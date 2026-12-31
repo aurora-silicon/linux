@@ -3,6 +3,7 @@
 config VIDEO_APPLE_SCALER
 	tristate "Apple Silicon scaler and colour-space converter"
 	depends on VIDEO_DEV
+	depends on MEDIA_CONTROLLER
 	depends on ARCH_APPLE || (COMPILE_TEST && 64BIT)
 	depends on OF_ADDRESS && IOMMU_API && PM
 	select V4L2_MEM2MEM_DEV
@@ -12,8 +13,8 @@ config VIDEO_APPLE_SCALER
 	  V4L2 memory-to-memory driver for the image scaler and
 	  colour-space converter (MSR) in Apple silicon SoCs (M1 to M5
 	  generations and A18 Pro). It converts between Y'CbCr (NV12,
-	  P010) and 32-bit RGB and scales; on M5 it also crops, rotates
-	  and mirrors.
+	  P010) and 32-bit RGB, scales, crops, composes, rotates and
+	  mirrors.
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called apple-scaler.

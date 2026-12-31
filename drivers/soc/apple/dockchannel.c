@@ -14,8 +14,10 @@
 #include <linux/list.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
+#include <linux/rcupdate.h>
 #include <linux/soc/apple/dockchannel.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -90,6 +92,7 @@ struct dockchannel_common {
 	int irq;
 
 	raw_spinlock_t lock;
+	bool frozen;
 	struct list_head channels;
 	void __iomem *irq_base;
 };
@@ -594,8 +597,10 @@ static void dockchannel_irq_unmask(struct irq_data *data)
 	u32 val;
 
 	raw_spin_lock_irqsave(&dcc->lock, flags);
-	val = readl_relaxed(dcc->irq_base + IRQ_MASK);
-	writel_relaxed(val | BIT(hwirq), dcc->irq_base + IRQ_MASK);
+	if (!dcc->frozen) {
+		val = readl_relaxed(dcc->irq_base + IRQ_MASK);
+		writel_relaxed(val | BIT(hwirq), dcc->irq_base + IRQ_MASK);
+	}
 	raw_spin_unlock_irqrestore(&dcc->lock, flags);
 }
 
@@ -630,19 +635,40 @@ static const struct irq_domain_ops dockchannel_irq_domain_ops = {
 static void dockchannel_teardown(struct device *dev,
 				 struct dockchannel_common *dcc)
 {
+	unsigned long flags;
 	int hwirq;
 
 	of_platform_depopulate(dev);
 
-	irq_set_chained_handler_and_data(dcc->irq, NULL, NULL);
+	raw_spin_lock_irqsave(&dcc->lock, flags);
+	writel_relaxed(0, dcc->irq_base + IRQ_MASK);
+	writel_relaxed(~0, dcc->irq_base + IRQ_FLAG);
+	/* Flush posted mask and ack writes before detaching the parent IRQ. */
+	readl(dcc->irq_base + IRQ_MASK);
+	raw_spin_unlock_irqrestore(&dcc->lock, flags);
+
+	/*
+	 * Detach the chained handler first (leaving handler_data valid for any
+	 * in-flight invocation), drain any running handler, and only then clear
+	 * handler_data before disposing child mappings and removing the domain.
+	 *
+	 * Chained flow handlers run in hardirq context (IRQ_NOTHREAD) without
+	 * setting IRQD_IRQ_INPROGRESS, and Apple AIC does not implement
+	 * IRQCHIP_STATE_ACTIVE, so synchronize_irq() alone cannot join a CPU
+	 * already executing dockchannel_irq(). Wait for an RCU grace period
+	 * after detaching the handler so every CPU already inside hardirq
+	 * dispatch finishes before handler_data, the IRQ domain, or MMIO
+	 * mappings are torn down.
+	 */
+	irq_set_chained_handler(dcc->irq, NULL);
+	synchronize_irq(dcc->irq);
+	synchronize_rcu();
+	irq_set_handler_data(dcc->irq, NULL);
 
 	for (hwirq = 0; hwirq < DOCKCHANNEL_MAX_IRQ; hwirq++)
 		irq_dispose_mapping(irq_find_mapping(dcc->domain, hwirq));
 
 	irq_domain_remove(dcc->domain);
-
-	writel_relaxed(0, dcc->irq_base + IRQ_MASK);
-	writel_relaxed(~0, dcc->irq_base + IRQ_FLAG);
 }
 
 /*
@@ -668,6 +694,7 @@ static int dockchannel_restore_noirq(struct device *dev)
 	}
 
 	raw_spin_lock_irqsave(&dcc->lock, flags);
+	WRITE_ONCE(dcc->frozen, false);
 	list_for_each_entry(dc, &dcc->channels, node) {
 		WRITE_ONCE(dc->rx_spurious, 0);
 		/* Order rx_spurious reset before arming the restore window. */
@@ -678,7 +705,26 @@ static int dockchannel_restore_noirq(struct device *dev)
 	return 0;
 }
 
+static int dockchannel_freeze_noirq(struct device *dev)
+{
+	struct dockchannel_common *dcc = dev_get_drvdata(dev);
+	unsigned long flags;
+
+	if (!pm_hibernate_is_loading())
+		return 0;
+
+	raw_spin_lock_irqsave(&dcc->lock, flags);
+	WRITE_ONCE(dcc->frozen, true);
+	writel_relaxed(0, dcc->irq_base + IRQ_MASK);
+	readl(dcc->irq_base + IRQ_MASK);
+	raw_spin_unlock_irqrestore(&dcc->lock, flags);
+	synchronize_hardirq(dcc->irq);
+	return 0;
+}
+
 static const struct dev_pm_ops dockchannel_pm_ops = {
+	.freeze_noirq = pm_sleep_ptr(dockchannel_freeze_noirq),
+	.thaw_noirq = pm_sleep_ptr(dockchannel_restore_noirq),
 	.restore_noirq = pm_sleep_ptr(dockchannel_restore_noirq),
 };
 

@@ -10,7 +10,9 @@
 /dts-v1/;
 
 #include "t8103.dtsi"
+#include "t8103-aurora.dtsi"
 #include "t8103-jxxx.dtsi"
+#include "t8103-jxxx-aurora.dtsi"
 
 / {
 	compatible = "apple,j274", "apple,t8103", "apple,arm-platform";
@@ -32,24 +34,19 @@
 	status = "okay";
 };
 
-/*
- * iBoot on Mac mini does not start AOP firmware (no internal mic, ALS, or lid),
- * so keep AOP disabled on J274 (matching live J473 M2 Mac mini findings).
- */
-&aop_mbox {
-	status = "disabled";
-};
-
-&aop_dart {
-	status = "disabled";
-};
-
-&aop_admac {
-	status = "disabled";
-};
-
+/* The Mac mini has the AOP but no internal microphones, light sensor or lid. */
 &aop {
-	status = "disabled";
+	audio {
+		status = "disabled";
+	};
+
+	als {
+		status = "disabled";
+	};
+
+	las {
+		status = "disabled";
+	};
 };
 
 &bluetooth0 {

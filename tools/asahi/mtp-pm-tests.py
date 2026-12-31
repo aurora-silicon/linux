@@ -4,7 +4,10 @@
 
 Checks notification order, suspend rollback, resume-error handling, that
 no actuator request is sent while the transport is suspended, the actuator
-mode asserted on resume and the multitouch enable work held across sleep. The old transport must compile and fail at runtime.
+mode asserted on resume and the multitouch enable work held across sleep.
+In a firmware-driven sleep, an interface the transport powers off (kiwi) is
+restarted from its workqueue after the wake, and the others are left alone.
+The old transport must compile and fail at runtime.
 """
 import argparse
 import os
@@ -60,7 +63,7 @@ static unsigned warnings;
 struct hid_haptic_device { int mode; void *wq; int auto_trigger_mutex; };
 struct delayed_work { bool pending; unsigned queued; };
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-struct work_struct { unsigned cancels, queued; bool pending; };
+struct work_struct { unsigned cancels, queued, flushes; bool pending; void (*run)(struct work_struct *); };
 struct magicmouse_click_work { struct work_struct press, release; };
 /* The old-mouse negative control uses a single pair. */
 #define haptic_press_work clicks[0].press
@@ -153,13 +156,51 @@ static bool queue_work(void *q, struct work_struct *w) {
     return true;
 }
 static void flush_workqueue(void *q) { (void)q; }
+/* Waits for a queued work item: it runs here, then is idle. */
+static void flush_work(struct work_struct *w) {
+    w->flushes++;
+    if (w->pending) {
+        w->pending = false;
+        if (w->run)
+            w->run(w);
+    }
+}
 static unsigned long msecs_to_jiffies(unsigned m) { return m; }
 static bool cancel_delayed_work_sync(struct delayed_work *w) { bool p = w->pending; w->pending = false; return p; }
 static bool schedule_delayed_work(struct delayed_work *w, unsigned long d) { w->queued++; w->pending = true; return true; }
 struct hid_device { struct magicmouse_sc *data; int id, type, bus; };
 static struct hid_device *input_get_drvdata(struct input_dev *d) { return d->data; }
-struct dchid_iface { struct hid_device *hid; };
-struct dockchannel_hid { struct dchid_iface *ifaces[MAX_INTERFACES]; bool suspended, host_asleep; };
+struct completion { bool done; };
+static void reinit_completion(struct completion *c) { c->done = false; }
+static bool completion_done(struct completion *c) { return c->done; }
+#define DCHID_POWER_STATE_OFF 0
+struct dchid_iface { struct hid_device *hid; const char *name; void *wq;
+    struct work_struct restart_work; struct completion ready; bool off_for_sleep;
+    bool own_lines_fw; unsigned power_offs; int power_off_error; };
+struct device;
+struct dockchannel_hid { struct dchid_iface *ifaces[MAX_INTERFACES]; bool suspended, host_asleep, use_rx_ring, ring_resync, ring_resynced;
+    struct device *dev; };
+/* The selection itself (own reset line, host-loaded firmware, ready) is covered
+ * by KUnit dchid_restart_after_sleep_selection_test; here it is one flag. */
+static bool dchid_needs_restart_after_sleep(struct dchid_iface *iface) {
+    return iface->own_lines_fw && completion_done(&iface->ready);
+}
+/* A restart left from the last wake has finished, and "ready" was re-armed, first. */
+static int dchid_pm2_set_power(struct dchid_iface *iface, int state) {
+    assert(state == DCHID_POWER_STATE_OFF && iface->off_for_sleep);
+    assert(!iface->restart_work.pending && !completion_done(&iface->ready));
+    iface->power_offs++;
+    return iface->power_off_error;
+}
+/* What dchid_restart_work() leaves once the chip answered. */
+static __attribute__((unused)) struct dchid_iface *kiwi;
+static __attribute__((unused)) unsigned restarts;
+static void restart_kiwi(struct work_struct *w) {
+    assert(w == &kiwi->restart_work);
+    kiwi->off_for_sleep = false;
+    kiwi->ready.done = true;
+    restarts++;
+}
 struct device { struct dockchannel_hid *data; };
 static struct dockchannel_hid *transport;
 static unsigned suspends[16], resumes[16], key_releases, palm_resets;
@@ -168,11 +209,20 @@ static void *dev_get_drvdata(struct device *d) { return d->data; }
 #define HOST_STATE_SLEEP 1
 #define HOST_STATE_AWAKE 2
 #define dev_warn(...) ((void)0)
-/* Not a firmware-driven suspend: the host state is never set here. */
-static bool pm_suspend_via_firmware(void) { return false; }
-static int dchid_host_state(struct dockchannel_hid *d, int state) { (void)d; (void)state; assert(0); return 0; }
-/* Sent only with the host state, in a firmware-driven suspend. */
-static void dchid_send_sleep_reports(struct dockchannel_hid *d) { (void)d; assert(0); }
+/* Firmware-driven (deep) sleep only when a case asks for it; s2idle otherwise. */
+static bool firmware_sleep;
+static unsigned host_states[3], sleep_reports;
+static bool pm_suspend_via_firmware(void) { return firmware_sleep; }
+/* False in the freeze and poweroff of a hibernation, which use the same callback. */
+static bool hibernation;
+static bool pm_suspend_in_progress(void) { return !hibernation; }
+/* The host state and sleep reports are sent only in a firmware-driven suspend. */
+static int dchid_host_state(struct dockchannel_hid *d, int state) {
+    (void)d; assert(firmware_sleep); host_states[state]++; return 0;
+}
+static void dchid_send_sleep_reports(struct dockchannel_hid *d) {
+    (void)d; assert(firmware_sleep); sleep_reports++;
+}
 static void *hid_get_drvdata(struct hid_device *d) { return d->data; }
 static void magicmouse_force_key(struct magicmouse_sc *m, bool down) {
     assert(!down); key_releases++;
@@ -350,6 +400,64 @@ int main(void) {
     magicmouse_haptic_resume(&m);
     assert(!m.active_click && !m.haptic_force.button_down);
 #endif
+#ifdef CHECK_FW_SLEEP_RESTART
+    /* Firmware-driven sleep: kiwi (own lines, host-loaded firmware, ready) is
+     * powered off after the HID drivers suspended, and the others are not. */
+    struct hid_device h5 = {.id = 5};
+    struct dchid_iface ik = {.hid = &h5, .name = "kiwi", .wq = &ik, .own_lines_fw = true,
+        .ready = {true}, .restart_work = {.run = restart_kiwi}};
+    kiwi = &ik; t.ifaces[5] = &ik; i0.ready.done = true;
+    unsigned flushed = i0.restart_work.flushes;     /* the s2idle cases above */
+    firmware_sleep = true;
+    assert(!dockchannel_hid_suspend(&d) && t.suspended && t.host_asleep);
+    assert(ik.off_for_sleep && !ik.ready.done && ik.power_offs == 1 && ik.restart_work.flushes == 1);
+    assert(!i0.off_for_sleep && !i0.power_offs && i0.ready.done && i0.restart_work.flushes == flushed + 1);
+    assert(suspends[5] == 1 && sleep_reports == 1 && host_states[HOST_STATE_SLEEP] == 1);
+    /* The wake queues the restart on kiwi's workqueue; it does not start the chip inline. */
+    assert(!dockchannel_hid_resume(&d) && !t.suspended && !t.host_asleep);
+    assert(host_states[HOST_STATE_AWAKE] == 1 && resumes[5] == 1);
+    assert(ik.restart_work.queued == 1 && ik.restart_work.pending && !restarts);
+    assert(!i0.restart_work.queued && !i4.restart_work.queued && !i8.restart_work.queued);
+    /* A restart still pending at the next sleep finishes before kiwi is powered off again. */
+    assert(!dockchannel_hid_suspend(&d));
+    assert(restarts == 1 && ik.power_offs == 2 && ik.off_for_sleep && !ik.ready.done);
+    assert(!dockchannel_hid_resume(&d) && ik.restart_work.queued == 2);
+    flush_work(&ik.restart_work);
+    assert(restarts == 2 && ik.ready.done && !ik.off_for_sleep);
+    /* Its power goes either way: a failed power-off still restarts after the wake. */
+    ik.power_off_error = -EIO;
+    assert(!dockchannel_hid_suspend(&d) && ik.off_for_sleep && ik.power_offs == 3);
+    assert(!dockchannel_hid_resume(&d) && ik.restart_work.queued == 3);
+    flush_work(&ik.restart_work);
+    ik.power_off_error = 0;
+    /* A HID driver refusing to suspend: kiwi keeps its power and nothing is restarted. */
+    suspend_error_at = 4;
+    assert(dockchannel_hid_suspend(&d) == -EBUSY && !t.suspended && !t.host_asleep);
+    assert(!ik.off_for_sleep && ik.ready.done && ik.power_offs == 3 && sleep_reports == 3);
+    suspend_error_at = -1;
+    /* Kiwi not ready (never started, or its restart failed): left alone. */
+    ik.ready.done = false;
+    assert(!dockchannel_hid_suspend(&d) && !ik.off_for_sleep && ik.power_offs == 3);
+    assert(!dockchannel_hid_resume(&d) && ik.restart_work.queued == 3);
+    ik.ready.done = true;
+    /* s2idle: kiwi would keep sending frames, so it is powered off and restarted
+     * too. The firmware is told nothing, and the others are left alone. */
+    firmware_sleep = false;
+    assert(!dockchannel_hid_suspend(&d) && t.suspended && !t.host_asleep);
+    assert(ik.off_for_sleep && !ik.ready.done && ik.power_offs == 4);
+    assert(!i0.off_for_sleep && !i0.power_offs && sleep_reports == 4);
+    assert(!dockchannel_hid_resume(&d) && ik.restart_work.queued == 4);
+    flush_work(&ik.restart_work);
+    assert(restarts == 4 && ik.ready.done && !ik.off_for_sleep);
+    /* Hibernation: the chip keeps its power; nothing is powered off or restarted. */
+    hibernation = true;
+    flushed = ik.restart_work.flushes;
+    assert(!dockchannel_hid_suspend(&d) && !t.host_asleep && !ik.off_for_sleep);
+    assert(ik.power_offs == 4 && ik.restart_work.flushes == flushed && sleep_reports == 4);
+    assert(!dockchannel_hid_resume(&d) && ik.restart_work.queued == 4 && ik.ready.done);
+    hibernation = false;
+    puts("MTP PM: power-off and restart of kiwi in both sleeps passed");
+#endif
     puts("MTP PM: HID notifications, rollback, all-interface resume, no request while suspended, haptic mode on resume and held enable work passed");
 }
 '''
@@ -397,11 +505,14 @@ def main():
                           '#define HAPTIC_CLICK_CALL(m, p, b) assert(!magicmouse_haptic_click((m), (p), (b)))\n')
             cases = CASES.replace('.haptic_force = {.button_down = true, .deep_down = true, .filt_max = 200}',
                                   '.haptic_force = {0}')
+        # Firmware-sleep power-off and restart, in transports that have it.
+        restart = ('#define CHECK_FW_SLEEP_RESTART\n' + function(source, 'dchid_power_off_for_sleep') + '\n'
+                   if 'static void dchid_power_off_for_sleep(' in source else '')
         c.write_text(PREFIX.replace('static int hid_driver_suspend', click_call + waveform + haptics +
                                     function(mouse, 'magicmouse_suspend') +
                                     '\nstatic int hid_driver_suspend', 1) +
                      function(mouse, 'magicmouse_resume') + function(mouse, 'magicmouse_reset_resume') + MIDDLE +
-                     function(source, 'dockchannel_hid_suspend') + '\n' +
+                     restart + function(source, 'dockchannel_hid_suspend') + '\n' +
                      function(source, 'dockchannel_hid_resume') + cases)
         subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra',
                         '-Wno-unused-parameter', '-Wno-unused-function',

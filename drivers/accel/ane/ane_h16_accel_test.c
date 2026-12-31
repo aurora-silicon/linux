@@ -7,6 +7,7 @@
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-fence-array.h>
+#include <linux/fdtable.h>
 #include <linux/fs.h>
 #include <linux/kthread.h>
 #include <linux/mman.h>
@@ -111,11 +112,28 @@ static void ane_h16_load_admission_test(struct kunit *test)
 	n->s.asleep = false;
 	n->filp.f_flags = 0;
 
-	/* Bit 0 is DRM_ANE_H16_LOAD_SURFACES; bit 1 is not defined. */
-	args.flags = BIT(1);
+	/* Bit 0 is LOAD_SURFACES, bit 1 is LOAD_EXTERNAL_SURFACES; bit 2 is undefined. */
+	args.flags = BIT(2);
 	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -EINVAL);
 	KUNIT_EXPECT_FALSE(test, n->f.loading);
+	/* LOAD_EXTERNAL_SURFACES requires non-zero ptr and bounded non-zero count. */
+	args.flags = DRM_ANE_H16_LOAD_EXTERNAL_SURFACES;
+	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -EINVAL);
+	args.external_surfaces_ptr = 1;
+	args.external_surface_count = 0;
+	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -EINVAL);
+	args.external_surface_count = DRM_ANE_H16_SURFACES_MAX + 1;
+	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -EINVAL);
+	args.external_surface_count = 2;
+	args.external_pad = 1;
+	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -EINVAL);
+	args.external_pad = 0;
+	/* Without LOAD_EXTERNAL_SURFACES, trailing external fields must be zero. */
 	args.flags = 0;
+	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -EINVAL);
+	args.external_surfaces_ptr = 0;
+	args.external_surface_count = 0;
+	KUNIT_EXPECT_FALSE(test, n->f.loading);
 
 	/* Multi-bank cap: 8 accepted (faults on dummy user ptr), 9 rejected before admission. */
 	args.bank_count = 8;
@@ -1536,7 +1554,7 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 	struct ane_h16_test_rpm_waker *w;
 	struct ane_h16_test_enter_holder *eh;
 	struct dma_buf *dmabuf;
-	struct dma_fence *out = NULL;
+	struct dma_fence *in, *out = NULL;
 	struct task_struct *thread;
 	void *in_cpu, *out_cpu;
 	unsigned long waited;
@@ -1596,7 +1614,14 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 	dma_buf_put(dmabuf);
 	flush_delayed_fput();
 
-	/* 4. H16_EXEC_SYNC wakes once, submits while unparked, then releases ref. */
+	/*
+	 * 4. H16_EXEC_SYNC wakes once, submits while unparked, then releases
+	 * the wake ref with no lock held. Gate worker dispatch on an unsignaled
+	 * input fence across submit so ane_h16_sync_work() cannot run on
+	 * another CPU and acquire s->lock while ane_h16_exec_sync_submit()
+	 * drops the wake ref, where mutex_is_locked() would observe the
+	 * worker's lock rather than the caller's.
+	 */
 	n->a.sync_wq = alloc_ordered_workqueue("ane-h16-test-rpm", 0);
 	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
 	KUNIT_ASSERT_EQ(test,
@@ -1605,17 +1630,24 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 			0);
 	n->s.quarantined = true;
 	KUNIT_ASSERT_TRUE(test, READ_ONCE(n->s.parked));
+	in = ane_h16_test_fence_create(test, dma_fence_context_alloc(1), 1);
 	KUNIT_EXPECT_EQ(test,
-			ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, NULL,
+			ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, in,
 						 &out, NULL),
 			0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&w->wakes), 4);
 	KUNIT_EXPECT_EQ(test, atomic_read(&w->puts), 4);
 	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(w->put_while_locked));
-	flush_workqueue(n->a.sync_wq);
 	if (out)
+		KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out));
+	dma_fence_signal(in);
+	dma_fence_put(in);
+	flush_workqueue(n->a.sync_wq);
+	if (out) {
+		KUNIT_EXPECT_TRUE(test, dma_fence_is_signaled(out));
 		dma_fence_put(out);
+	}
 	n->s.quarantined = false;
 
 	/*
@@ -2688,11 +2720,1122 @@ static void ane_h16_postclose_parked_coalesce_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->deferred_at_wake, (unsigned int)ARRAY_SIZE(filps));
 }
 
+/*
+ * GET_CAPS reports cap_flags with DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT for
+ * callers using the full 48-byte struct, and drm_ioctl() cleanly truncates
+ * without overflowing when callers pass legacy 40-byte or 32-byte structs.
+ */
+static void ane_h16_get_caps_test(struct kunit *test)
+{
+	static const struct ane_fw_platform soc = {
+		.chip_family = DRM_ANE_CHIP_H16,
+	};
+	static const size_t legacy_sizes[] = {
+		offsetof(struct drm_ane_get_caps, cap_flags),
+		offsetof(struct drm_ane_get_caps, h16_max_surfaces),
+	};
+	struct ane_fw_transport *tr;
+	struct ane_h16_session *s;
+	struct ane_h16_accel *a;
+	struct platform_device *pdev;
+	struct inode *inode;
+	struct file *filp;
+	struct drm_ane_get_caps caps;
+	u8 buf[64];
+	unsigned long user;
+	unsigned int i;
+	int ret;
+
+	KUNIT_EXPECT_EQ(test, sizeof(struct drm_ane_get_caps), 48UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct drm_ane_get_caps, h16_max_surfaces), 32UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct drm_ane_get_caps, cap_flags), 40UL);
+	KUNIT_EXPECT_EQ(test, sizeof(struct drm_ane_h16_surface_create), 16UL);
+	KUNIT_EXPECT_EQ(test, sizeof(struct drm_ane_h16_load), 248UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct drm_ane_h16_load, external_surfaces_ptr), 232UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct drm_ane_h16_load, external_surface_count), 240UL);
+	KUNIT_EXPECT_EQ(test, offsetof(struct drm_ane_h16_load, external_pad), 244UL);
+
+	tr = kunit_kzalloc(test, sizeof(*tr), GFP_KERNEL);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
+	filp = kunit_kzalloc(test, sizeof(*filp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tr);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, inode);
+	KUNIT_ASSERT_NOT_NULL(test, filp);
+	tr->soc = &soc;
+	s->transport = tr;
+
+	pdev = platform_device_register_simple("ane-h16-get-caps",
+					       PLATFORM_DEVID_AUTO, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ane_h16_test_pdev_unregister, pdev), 0);
+	a = ane_h16_accel_register_dev(&pdev->dev, s);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a);
+	KUNIT_ASSERT_NOT_NULL(test, a->drm.accel);
+	inode->i_rdev = MKDEV(ACCEL_MAJOR, a->drm.accel->index);
+	filp->f_op = &ane_h16_fops;
+	filp->f_flags = O_RDWR;
+	filp->f_mode = FMODE_READ | FMODE_WRITE;
+
+	ret = ane_h16_fops.open(inode, filp);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	user = kunit_vm_mmap(test, NULL, 0, PAGE_SIZE, PROT_READ | PROT_WRITE,
+			     MAP_ANONYMOUS | MAP_PRIVATE, 0);
+	KUNIT_ASSERT_TRUE(test, user && !IS_ERR_VALUE(user));
+
+	/* Full 48-byte struct returns cap_flags and leaves trailing canary intact. */
+	memset(buf, 0x5a, sizeof(buf));
+	memset(buf, 0, sizeof(caps));
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, buf, sizeof(buf)), 0);
+	KUNIT_ASSERT_EQ(test, drm_ioctl(filp, DRM_IOCTL_ANE_GET_CAPS, user), 0L);
+	KUNIT_ASSERT_EQ(test, copy_from_user(buf, (void __user *)user, sizeof(buf)), 0);
+	memcpy(&caps, buf, sizeof(caps));
+	KUNIT_EXPECT_EQ(test, caps.size, (u32)sizeof(caps));
+	KUNIT_EXPECT_EQ(test, caps.abi_version, (u32)DRM_ANE_ABI_V3);
+	KUNIT_EXPECT_EQ(test, caps.chip_family, (u32)DRM_ANE_CHIP_H16);
+	KUNIT_EXPECT_GT(test, caps.h16_max_surfaces, 0U);
+	KUNIT_EXPECT_GT(test, caps.h16_max_outputs, 0U);
+	KUNIT_EXPECT_EQ(test, caps.cap_flags,
+		       (u64)(DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT |
+			     DRM_ANE_CAP_H16_EXTERNAL_SURFACES));
+	KUNIT_EXPECT_FALSE(test, memchr_inv(buf + sizeof(caps), 0x5a,
+					    sizeof(buf) - sizeof(caps)));
+
+	/* Legacy 40-byte and 32-byte callers receive clean truncation with zero overflow. */
+	for (i = 0; i < ARRAY_SIZE(legacy_sizes); i++) {
+		size_t sz = legacy_sizes[i];
+		unsigned int cmd = _IOC(_IOC_READ | _IOC_WRITE, DRM_IOCTL_BASE,
+					DRM_COMMAND_BASE + DRM_ANE_GET_CAPS, sz);
+
+		memset(buf, 0x5a, sizeof(buf));
+		memset(buf, 0, sz);
+		KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, buf, sizeof(buf)), 0);
+		KUNIT_ASSERT_EQ(test, drm_ioctl(filp, cmd, user), 0L);
+		KUNIT_ASSERT_EQ(test, copy_from_user(buf, (void __user *)user, sizeof(buf)), 0);
+		memset(&caps, 0, sizeof(caps));
+		memcpy(&caps, buf, sz);
+		KUNIT_EXPECT_EQ(test, caps.size, (u32)sizeof(caps));
+		KUNIT_EXPECT_EQ(test, caps.abi_version, (u32)DRM_ANE_ABI_V3);
+		KUNIT_EXPECT_EQ(test, caps.chip_family, (u32)DRM_ANE_CHIP_H16);
+		if (sz >= offsetof(struct drm_ane_get_caps, cap_flags)) {
+			KUNIT_EXPECT_GT(test, caps.h16_max_surfaces, 0U);
+			KUNIT_EXPECT_GT(test, caps.h16_max_outputs, 0U);
+		}
+		KUNIT_EXPECT_FALSE(test, memchr_inv(buf + sz, 0x5a, sizeof(buf) - sz));
+	}
+
+	KUNIT_EXPECT_EQ(test, ane_h16_fops.release(inode, filp), 0);
+}
+
+struct ane_h16_test_surf_backend {
+	struct kunit *test;
+	struct ane_h16_session *s;
+	u64 next_dva;
+	bool fail_oom;
+	bool noncoherent;
+	unsigned int maps;
+	unsigned int unmaps;
+	unsigned int syncs_dev;
+	unsigned int syncs_cpu;
+	unsigned int wakes;
+};
+
+static int ane_h16_test_surf_map(void *ctx, size_t size, bool write,
+				 struct ane_fw_surface *out)
+{
+	struct ane_h16_test_surf_backend *b = ctx;
+	void *cpu;
+
+	if (b->fail_oom)
+		return -ENOMEM;
+	cpu = vmalloc(size);
+	if (!cpu)
+		return -ENOMEM;
+	memset(cpu, 0, size);
+	*out = (struct ane_fw_surface) {
+		.cpu = cpu,
+		.dva = b->next_dva,
+		.size = size,
+		.handle = b->noncoherent ? b->next_dva : 0,
+	};
+	b->next_dva += size;
+	b->maps++;
+	return 0;
+}
+
+static void ane_h16_test_surf_unmap(void *ctx, const struct ane_fw_surface *s)
+{
+	struct ane_h16_test_surf_backend *b = ctx;
+
+	b->unmaps++;
+	vfree(s->cpu);
+}
+
+static void ane_h16_test_surf_sync(void *ctx, const struct ane_fw_surface *s,
+				   bool for_device)
+{
+	struct ane_h16_test_surf_backend *b = ctx;
+
+	if (for_device)
+		b->syncs_dev++;
+	else
+		b->syncs_cpu++;
+}
+
+static int ane_h16_test_surf_wake(void *ctx, bool *held)
+{
+	struct ane_h16_test_surf_backend *b = ctx;
+
+	if (held)
+		*held = false;
+	b->wakes++;
+	WRITE_ONCE(b->s->parked, false);
+	WRITE_ONCE(b->s->asleep, false);
+	wake_up_all(&b->s->wake);
+	return 0;
+}
+
+static const struct ane_h16_session_ops ane_h16_test_surf_ops = {
+	.map = ane_h16_test_surf_map,
+	.unmap = ane_h16_test_surf_unmap,
+	.log = ane_h16_test_dummy_log,
+	.sync = ane_h16_test_surf_sync,
+	.wake = ane_h16_test_surf_wake,
+};
+
+static struct sg_table *ane_h16_test_foreign_map(struct dma_buf_attachment *attach,
+						 enum dma_data_direction dir)
+{
+	return ERR_PTR(-EOPNOTSUPP);
+}
+
+static void ane_h16_test_foreign_unmap(struct dma_buf_attachment *attach,
+				       struct sg_table *sgt,
+				       enum dma_data_direction dir)
+{
+}
+
+static void ane_h16_test_foreign_release(struct dma_buf *dmabuf)
+{
+}
+
+static const struct dma_buf_ops ane_h16_test_foreign_dmabuf_ops = {
+	.map_dma_buf = ane_h16_test_foreign_map,
+	.unmap_dma_buf = ane_h16_test_foreign_unmap,
+	.release = ane_h16_test_foreign_release,
+};
+
+/*
+ * DRM_IOCTL_ANE_H16_SURFACE_CREATE: size rounding, DRM_RDWR vs RO DART/file
+ * modes, non-coherent begin/end_cpu_access sync, parked-engine wake, and
+ * negative argument/OOM/quarantine handling.
+ */
+static void ane_h16_surface_create_uapi_test(struct kunit *test)
+{
+	struct ane_h16_load_node *n = ane_h16_load_node(test);
+	struct ane_fw_transport *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct ane_h16_test_surf_backend *b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	struct drm_ane_h16_surface_create args = {};
+	struct dma_buf *dmabuf;
+	struct ane_h16_dmabuf *d;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	t->soc = &ane_h16_test_soc;
+	t->ops = &ane_h16_test_submit_transport;
+	t->armed = true;
+	b->test = test;
+	b->s = &n->s;
+	b->next_dva = 0x200000000ULL;
+	b->noncoherent = true;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_init(&n->s, t, &ane_h16_test_surf_ops,
+						   b, NSEC_PER_SEC), 0);
+	mutex_init(&n->s.own_lock);
+	n->s.lock = &n->s.own_lock;
+	INIT_WORK(&n->a.wake_work, ane_h16_wake_work);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_wake_work_cancel,
+							&n->a.wake_work), 0);
+	WRITE_ONCE(n->a.wake_work_ready, true);
+
+	/* 1. Invalid arguments fail with -EINVAL without allocating. */
+	args.size = 0;
+	args.flags = DRM_CLOEXEC | DRM_RDWR;
+	KUNIT_EXPECT_EQ(test, ane_h16_surface_create_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
+	args.size = ANE_H16_SURFACE_BYTES_MAX + 1;
+	KUNIT_EXPECT_EQ(test, ane_h16_surface_create_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
+	args.size = SZ_16K;
+	args.flags = BIT(20);
+	KUNIT_EXPECT_EQ(test, ane_h16_surface_create_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
+	KUNIT_EXPECT_EQ(test, b->maps, 0U);
+
+	/* 2. RW creation rounds up to 16 KiB, sets DART write & O_RDWR, and syncs CPU access. */
+	args = (struct drm_ane_h16_surface_create) {
+		.size = SZ_16K + 123,
+		.flags = DRM_CLOEXEC | DRM_RDWR,
+	};
+	KUNIT_ASSERT_EQ(test, ane_h16_surface_create_ioctl(&n->a.drm, &args, &n->file), 0);
+	KUNIT_ASSERT_GE(test, args.fd, 0);
+	KUNIT_EXPECT_EQ(test, args.size, (u64)SZ_32K);
+	dmabuf = dma_buf_get(args.fd);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dmabuf);
+	KUNIT_EXPECT_PTR_EQ(test, dmabuf->ops, &ane_h16_dmabuf_rw_ops);
+	KUNIT_EXPECT_EQ(test, dmabuf->size, (size_t)SZ_32K);
+	KUNIT_EXPECT_TRUE(test, (dmabuf->file->f_mode & FMODE_WRITE) != 0);
+	d = dmabuf->priv;
+	KUNIT_ASSERT_NOT_NULL(test, d);
+	KUNIT_EXPECT_TRUE(test, d->writable);
+	KUNIT_EXPECT_TRUE(test, d->export->write);
+	KUNIT_EXPECT_TRUE(test, d->export->external);
+	KUNIT_EXPECT_EQ(test, d->export->surface.size, (size_t)SZ_32K);
+
+	/* Non-coherent CPU sync callbacks. */
+	KUNIT_EXPECT_EQ(test, dma_buf_begin_cpu_access(dmabuf, DMA_NONE), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dma_buf_end_cpu_access(dmabuf, DMA_NONE), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dma_buf_begin_cpu_access(dmabuf, DMA_FROM_DEVICE), 0);
+	KUNIT_EXPECT_EQ(test, b->syncs_cpu, 1U);
+	KUNIT_EXPECT_EQ(test, dma_buf_end_cpu_access(dmabuf, DMA_TO_DEVICE), 0);
+	KUNIT_EXPECT_GE(test, b->syncs_dev, 2U);
+
+	dma_buf_put(dmabuf);
+	KUNIT_EXPECT_EQ(test, close_fd(args.fd), 0);
+
+	/* 3. RO creation omits DRM_RDWR: DART RO, O_RDONLY, ro_ops. */
+	args = (struct drm_ane_h16_surface_create) {
+		.size = SZ_16K,
+		.flags = DRM_CLOEXEC,
+	};
+	KUNIT_ASSERT_EQ(test, ane_h16_surface_create_ioctl(&n->a.drm, &args, &n->file), 0);
+	KUNIT_ASSERT_GE(test, args.fd, 0);
+	dmabuf = dma_buf_get(args.fd);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dmabuf);
+	KUNIT_EXPECT_PTR_EQ(test, dmabuf->ops, &ane_h16_dmabuf_ro_ops);
+	KUNIT_EXPECT_FALSE(test, (dmabuf->file->f_mode & FMODE_WRITE) != 0);
+	d = dmabuf->priv;
+	KUNIT_EXPECT_FALSE(test, d->writable);
+	KUNIT_EXPECT_FALSE(test, d->export->write);
+	dma_buf_put(dmabuf);
+	KUNIT_EXPECT_EQ(test, close_fd(args.fd), 0);
+
+	/* 4. Parked engine: O_NONBLOCK returns -EAGAIN + async wake; blocking wakes cleanly. */
+	n->s.asleep = true;
+	n->s.parked = true;
+	n->filp.f_flags = O_NONBLOCK;
+	args = (struct drm_ane_h16_surface_create) {
+		.size = SZ_16K,
+		.flags = DRM_CLOEXEC | DRM_RDWR,
+	};
+	KUNIT_EXPECT_EQ(test, ane_h16_surface_create_ioctl(&n->a.drm, &args, &n->file), -EAGAIN);
+	flush_work(&n->a.wake_work);
+	KUNIT_EXPECT_EQ(test, b->wakes, 1U);
+	n->s.asleep = true;
+	n->s.parked = true;
+	n->filp.f_flags = 0;
+	KUNIT_ASSERT_EQ(test, ane_h16_surface_create_ioctl(&n->a.drm, &args, &n->file), 0);
+	KUNIT_EXPECT_EQ(test, b->wakes, 2U);
+	KUNIT_EXPECT_EQ(test, close_fd(args.fd), 0);
+
+	/* 5. Spare-first reuse works even when backend map fails OOM; new size -> -ENOMEM. */
+	flush_delayed_fput();
+	ane_h16_session_flush_exports(&n->s);
+	b->fail_oom = true;
+	args = (struct drm_ane_h16_surface_create) {
+		.size = SZ_32K,
+		.flags = DRM_CLOEXEC | DRM_RDWR,
+	};
+	KUNIT_ASSERT_EQ(test, ane_h16_surface_create_ioctl(&n->a.drm, &args, &n->file), 0);
+	KUNIT_EXPECT_EQ(test, args.size, (u64)SZ_32K);
+	KUNIT_EXPECT_EQ(test, close_fd(args.fd), 0);
+
+	args = (struct drm_ane_h16_surface_create) {
+		.size = SZ_64K,
+		.flags = DRM_CLOEXEC | DRM_RDWR,
+	};
+	KUNIT_EXPECT_EQ(test, ane_h16_surface_create_ioctl(&n->a.drm, &args, &n->file), -ENOMEM);
+	b->fail_oom = false;
+
+	n->s.quarantined = true;
+	KUNIT_EXPECT_EQ(test, ane_h16_surface_create_ioctl(&n->a.drm, &args, &n->file), -EIO);
+	n->s.quarantined = false;
+
+	flush_delayed_fput();
+	ane_h16_session_flush_exports(&n->s);
+	/* Trim remaining spares so vmalloc buffers are freed before test exit. */
+	mutex_lock(n->s.lock);
+	while (n->s.spare_count) {
+		struct ane_fw_surface s = n->s.spares[--n->s.spare_count].surface;
+
+		n->s.spare_bytes -= s.size;
+		ane_h16_test_surf_unmap(b, &s);
+	}
+	mutex_unlock(n->s.lock);
+}
+
+/*
+ * External surface fd import validation: O_RDONLY -> output (-EACCES),
+ * EXPORT_DMABUF output RO -> output (-EACCES), cross-session (-EINVAL),
+ * foreign dma-buf (-EINVAL), non-dma-buf (-EINVAL), undersized (-EINVAL),
+ * intra-program aliasing (-EINVAL), RO external input refuses writable
+ * EXPORT_DMABUF and copy-mode EXEC (-EACCES), and valid prefix-sliced import.
+ */
+static void ane_h16_external_surface_import_test(struct kunit *test)
+{
+	struct ane_h16_load_node *n = ane_h16_load_node(test);
+	struct ane_h16_load_node *other = ane_h16_load_node(test);
+	struct ane_fw_transport *t1 = kunit_kzalloc(test, sizeof(*t1), GFP_KERNEL);
+	struct ane_fw_transport *t2 = kunit_kzalloc(test, sizeof(*t2), GFP_KERNEL);
+	struct ane_h16_test_surf_backend *b1 = kunit_kzalloc(test, sizeof(*b1), GFP_KERNEL);
+	struct ane_h16_test_surf_backend *b2 = kunit_kzalloc(test, sizeof(*b2), GFP_KERNEL);
+	struct ane_h16_hwx *hwx = kunit_kzalloc(test, sizeof(*hwx), GFP_KERNEL);
+	struct drm_ane_h16_surface_create sc = {};
+	struct drm_ane_h16_load load_args = {};
+	struct ane_h16_external_surface *ext = NULL;
+	unsigned int ext_count = 0;
+	struct dma_buf_export_info foreign_info = {
+		.exp_name = "foreign",
+		.owner = THIS_MODULE,
+		.ops = &ane_h16_test_foreign_dmabuf_ops,
+		.size = SZ_64K,
+		.flags = O_RDWR | O_CLOEXEC,
+		.priv = (void *)1,
+	};
+	struct dma_buf *foreign_db, *exp_out_db, *ro_exp_db;
+	struct sync_file *sf;
+	struct dma_fence *sf_fence;
+	unsigned long user;
+	s32 fds[4];
+	int rw_fd, rw2_fd, ro_fd, small_fd, cross_fd, foreign_fd, non_db_fd, exp_out_fd;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_ASSERT_NOT_NULL(test, other);
+	KUNIT_ASSERT_NOT_NULL(test, t1);
+	KUNIT_ASSERT_NOT_NULL(test, t2);
+	KUNIT_ASSERT_NOT_NULL(test, b1);
+	KUNIT_ASSERT_NOT_NULL(test, b2);
+	KUNIT_ASSERT_NOT_NULL(test, hwx);
+	KUNIT_ASSERT_EQ(test, kunit_attach_mm(), 0);
+
+	t1->soc = &ane_h16_test_soc;
+	t1->armed = true;
+	b1->test = test;
+	b1->s = &n->s;
+	b1->next_dva = 0x300000000ULL;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_init(&n->s, t1, &ane_h16_test_surf_ops,
+						   b1, NSEC_PER_SEC), 0);
+	mutex_init(&n->s.own_lock);
+	n->s.lock = &n->s.own_lock;
+
+	t2->soc = &ane_h16_test_soc;
+	t2->armed = true;
+	b2->test = test;
+	b2->s = &other->s;
+	b2->next_dva = 0x400000000ULL;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_init(&other->s, t2, &ane_h16_test_surf_ops,
+						   b2, NSEC_PER_SEC), 0);
+	mutex_init(&other->s.own_lock);
+	other->s.lock = &other->s.own_lock;
+
+	user = kunit_vm_mmap(test, NULL, 0, PAGE_SIZE, PROT_READ | PROT_WRITE,
+			     MAP_ANONYMOUS | MAP_PRIVATE, 0);
+	KUNIT_ASSERT_TRUE(test, user && !IS_ERR_VALUE(user));
+
+	/* Create test surfaces: 64 KiB RW (prefix-sliceable), 64 KiB RO, 16 KiB RW, cross-session. */
+	sc = (struct drm_ane_h16_surface_create) { .size = SZ_64K, .flags = DRM_CLOEXEC | DRM_RDWR };
+	KUNIT_ASSERT_EQ(test, ane_h16_surface_create_ioctl(&n->a.drm, &sc, &n->file), 0);
+	rw_fd = sc.fd;
+	KUNIT_ASSERT_EQ(test, ane_h16_surface_create_ioctl(&n->a.drm, &sc, &n->file), 0);
+	rw2_fd = sc.fd;
+
+	sc = (struct drm_ane_h16_surface_create) { .size = SZ_64K, .flags = DRM_CLOEXEC };
+	KUNIT_ASSERT_EQ(test, ane_h16_surface_create_ioctl(&n->a.drm, &sc, &n->file), 0);
+	ro_fd = sc.fd;
+
+	sc = (struct drm_ane_h16_surface_create) { .size = SZ_16K, .flags = DRM_CLOEXEC | DRM_RDWR };
+	KUNIT_ASSERT_EQ(test, ane_h16_surface_create_ioctl(&n->a.drm, &sc, &n->file), 0);
+	small_fd = sc.fd;
+
+	sc = (struct drm_ane_h16_surface_create) { .size = SZ_64K, .flags = DRM_CLOEXEC | DRM_RDWR };
+	KUNIT_ASSERT_EQ(test, ane_h16_surface_create_ioctl(&other->a.drm, &sc, &other->file), 0);
+	cross_fd = sc.fd;
+
+	/* Foreign non-ANE dma-buf fd. */
+	foreign_db = dma_buf_export(&foreign_info);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, foreign_db);
+	foreign_fd = dma_buf_fd(foreign_db, O_CLOEXEC);
+	KUNIT_ASSERT_GE(test, foreign_fd, 0);
+
+	/* Non-dma-buf fd (a sync_file). */
+	sf_fence = ane_h16_test_fence_create(test, dma_fence_context_alloc(1), 1);
+	sf = sync_file_create(sf_fence);
+	KUNIT_ASSERT_NOT_NULL(test, sf);
+	non_db_fd = get_unused_fd_flags(O_CLOEXEC);
+	KUNIT_ASSERT_GE(test, non_db_fd, 0);
+	fd_install(non_db_fd, sf->file);
+	dma_fence_put(sf_fence);
+
+	/* Export an output surface (e->write == true, but O_RDONLY dma-buf) via EXPORT_DMABUF. */
+	{
+		struct ane_h16_export *tmp_exp;
+
+		KUNIT_ASSERT_EQ(test, ane_h16_test_surf_map(b1, SZ_64K, true, &n->p.regions[0]), 0);
+		n->p.session = &n->s;
+		n->p.created = true;
+		n->p.plan.count = 1;
+		n->p.plan.regions[0].permissions = 2;
+		n->p.surfaces[0] = &n->p.regions[0];
+		n->p.resources[0].permissions = 2;
+		n->p.resources[0].buffer.size = SZ_64K;
+		n->p.resource_count = 1;
+		n->f.program = &n->p;
+
+		exp_out_db = ane_h16_dmabuf_export_surface(&n->a, &n->f, false, 0, 0, DRM_CLOEXEC);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, exp_out_db);
+		exp_out_fd = dma_buf_fd(exp_out_db, O_CLOEXEC);
+		KUNIT_ASSERT_GE(test, exp_out_fd, 0);
+		/* Detach mock program and drop its own ref so closing exp_out_fd frees it. */
+		tmp_exp = n->p.exports[0];
+		n->p.exports[0] = NULL;
+		n->f.program = NULL;
+		ane_h16_export_put(tmp_exp);
+	}
+
+	/* 2-surface HWX (32 KiB input, 32 KiB output) for testing prefix-slicing & negatives. */
+	hwx->surface_count = 2;
+	hwx->surfaces[0].direction = 1;
+	hwx->surfaces[0].allocation = SZ_32K;
+	hwx->surfaces[1].direction = 2;
+	hwx->surfaces[1].allocation = SZ_32K;
+
+	load_args.flags = DRM_ANE_H16_LOAD_EXTERNAL_SURFACES;
+	load_args.external_surfaces_ptr = user;
+	load_args.external_surface_count = 2;
+
+	/* 1. Positive: 64 KiB RW surface bound to 32 KiB output + kernel-allocated input (-1). */
+	fds[0] = -1;
+	fds[1] = rw_fd;
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, fds, 2 * sizeof(s32)), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 1,
+							       &ext, &ext_count), 0);
+	KUNIT_EXPECT_EQ(test, ext_count, 2U);
+	KUNIT_EXPECT_NULL(test, ext[0].export);
+	KUNIT_EXPECT_NOT_NULL(test, ext[1].export);
+	KUNIT_EXPECT_TRUE(test, ext[1].writable);
+	ane_h16_release_external_surfaces(ext, ext_count);
+	ext = NULL;
+
+	/* 2. O_RDONLY surface fd bound as output -> -EACCES. */
+	fds[0] = -1;
+	fds[1] = ro_fd;
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, fds, 2 * sizeof(s32)), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 1,
+							       &ext, &ext_count), -EACCES);
+
+	/* 3. O_RDONLY output EXPORT_DMABUF (e->write == true, no FMODE_WRITE) as output -> -EACCES. */
+	fds[0] = -1;
+	fds[1] = exp_out_fd;
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, fds, 2 * sizeof(s32)), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 1,
+							       &ext, &ext_count), -EACCES);
+
+	/* 4. Cross-session fd -> -EINVAL. */
+	fds[0] = cross_fd;
+	fds[1] = -1;
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, fds, 2 * sizeof(s32)), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 1,
+							       &ext, &ext_count), -EINVAL);
+
+	/* 5. Foreign non-ANE dma-buf -> -EINVAL. */
+	fds[0] = foreign_fd;
+	fds[1] = -1;
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, fds, 2 * sizeof(s32)), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 1,
+							       &ext, &ext_count), -EINVAL);
+
+	/* 6. Non-dma-buf fd (sync_file) -> -EINVAL. */
+	fds[0] = non_db_fd;
+	fds[1] = -1;
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, fds, 2 * sizeof(s32)), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 1,
+							       &ext, &ext_count), -EINVAL);
+
+	/* 7. Undersized surface (16 KiB for 32 KiB slot) -> -EINVAL. */
+	fds[0] = small_fd;
+	fds[1] = -1;
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, fds, 2 * sizeof(s32)), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 1,
+							       &ext, &ext_count), -EINVAL);
+
+	/* 8. Intra-program aliasing: input == output -> -EINVAL. */
+	fds[0] = rw_fd;
+	fds[1] = rw_fd;
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, fds, 2 * sizeof(s32)), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 1,
+							       &ext, &ext_count), -EINVAL);
+
+	/* 9. Duplicate outputs on a 2-output HWX -> -EINVAL. */
+	hwx->surface_count = 3;
+	hwx->surfaces[2].direction = 2;
+	hwx->surfaces[2].allocation = SZ_32K;
+	load_args.external_surface_count = 3;
+	fds[0] = -1;
+	fds[1] = rw_fd;
+	fds[2] = rw_fd;
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, fds, 3 * sizeof(s32)), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 1,
+							       &ext, &ext_count), -EINVAL);
+
+	/* 10. Duplicate across 2 banks of one program -> -EINVAL; mismatched count -> -EINVAL. */
+	hwx->surface_count = 2;
+	load_args.external_surface_count = 3;
+	KUNIT_EXPECT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 2,
+							       &ext, &ext_count), -EINVAL);
+	load_args.external_surface_count = 4;
+	fds[0] = rw_fd;
+	fds[1] = -1;
+	fds[2] = rw_fd;
+	fds[3] = rw2_fd;
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, fds, 4 * sizeof(s32)), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_import_external_surfaces(&n->a, &load_args, hwx, 2,
+							       &ext, &ext_count), -EINVAL);
+
+	/* 11. RO external input refuses writable EXPORT_DMABUF and copy-mode EXEC (-EACCES). */
+	{
+		struct drm_ane_h16_buffer buf = { .size = SZ_32K };
+		struct ane_h16_user_buffer ubuf = { .write = false };
+		void *in_cpu = vmalloc(SZ_32K);
+
+		KUNIT_ASSERT_NOT_NULL(test, in_cpu);
+		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_vfree, in_cpu),
+				0);
+		n->p.regions[0] = (struct ane_fw_surface) {
+			.cpu = in_cpu, .dva = 0x3e0000000ULL, .size = SZ_32K,
+		};
+		n->p.surfaces[0] = &n->p.regions[0];
+		n->p.resources[0].permissions = 1;
+		n->p.resources[0].buffer.size = SZ_32K;
+		n->p.resource_count = 1;
+		n->p.ext_ro = BIT(0);
+		n->f.program = &n->p;
+
+		ro_exp_db = ane_h16_dmabuf_export_surface(&n->a, &n->f, false, 0, 0,
+							  DRM_CLOEXEC | DRM_RDWR);
+		KUNIT_EXPECT_EQ(test, PTR_ERR(ro_exp_db), -EACCES);
+		KUNIT_EXPECT_EQ(test, ane_h16_exec_fits(&n->f, 1, false, &buf, &ubuf), -EACCES);
+		KUNIT_EXPECT_EQ(test, ane_h16_exec_fits(&n->f, 1, true, NULL, NULL), 0);
+		n->f.program = NULL;
+		n->p.ext_ro = 0;
+	}
+
+	KUNIT_EXPECT_EQ(test, close_fd(rw_fd), 0);
+	KUNIT_EXPECT_EQ(test, close_fd(rw2_fd), 0);
+	KUNIT_EXPECT_EQ(test, close_fd(ro_fd), 0);
+	KUNIT_EXPECT_EQ(test, close_fd(small_fd), 0);
+	KUNIT_EXPECT_EQ(test, close_fd(cross_fd), 0);
+	KUNIT_EXPECT_EQ(test, close_fd(foreign_fd), 0);
+	KUNIT_EXPECT_EQ(test, close_fd(non_db_fd), 0);
+	KUNIT_EXPECT_EQ(test, close_fd(exp_out_fd), 0);
+
+	flush_delayed_fput();
+	ane_h16_session_flush_exports(&n->s);
+	ane_h16_session_flush_exports(&other->s);
+	mutex_lock(n->s.lock);
+	while (n->s.spare_count) {
+		struct ane_fw_surface s = n->s.spares[--n->s.spare_count].surface;
+
+		n->s.spare_bytes -= s.size;
+		ane_h16_test_surf_unmap(b1, &s);
+	}
+	mutex_unlock(n->s.lock);
+	mutex_lock(other->s.lock);
+	while (other->s.spare_count) {
+		struct ane_fw_surface s = other->s.spares[--other->s.spare_count].surface;
+
+		other->s.spare_bytes -= s.size;
+		ane_h16_test_surf_unmap(b2, &s);
+	}
+	mutex_unlock(other->s.lock);
+}
+
+struct ane_h16_test_opposite_worker {
+	struct ane_h16_accel *a;
+	struct ane_h16_accel_file *f;
+	struct completion go;
+	struct completion done;
+	struct dma_fence *fences[32];
+	int ret;
+};
+
+static int ane_h16_test_opposite_submit_fn(void *data)
+{
+	struct ane_h16_test_opposite_worker *w = data;
+	unsigned int i;
+
+	wait_for_completion(&w->go);
+	for (i = 0; i < ARRAY_SIZE(w->fences); i++) {
+		w->ret = ane_h16_exec_sync_submit(w->a, w->f, 2, 0, false, NULL,
+						  &w->fences[i], NULL);
+		if (w->ret)
+			break;
+	}
+	complete(&w->done);
+	return 0;
+}
+
+struct ane_h16_test_blocking_waiter {
+	struct drm_device *drm;
+	struct ane_h16_accel_file *f;
+	struct completion started;
+	struct completion done;
+	int ret;
+};
+
+static int ane_h16_test_blocking_waiter_fn(void *data)
+{
+	struct ane_h16_test_blocking_waiter *w = data;
+
+	complete(&w->started);
+	w->ret = ane_h16_exec_sync_blocking(w->drm, w->f, 2, 0, false, NULL);
+	complete(&w->done);
+	return 0;
+}
+
+/*
+ * Cross-file serialization over shared external surfaces:
+ * - File 1 binds (S0, S1) and File 2 binds (S1, S0) in opposite order.
+ * - Submitting Job 1 on File 1 (blocked on in1) then Job 2 on File 2 chains
+ *   Job 2 behind Job 1 with deduplicated prev dep (no F1<->F2 cycle).
+ * - Blocking and O_NONBLOCK exec on File 2 respect File 1's pending surface
+ *   fence outside s->lock, f->lock, and drm_dev_enter().
+ * - Concurrent opposite-order submits from 2 threads complete with zero cycles.
+ * - Canceling File 1 on close signals File 1 with -ECANCELED and unblocks
+ *   File 2's chained job cleanly.
+ */
+static void ane_h16_external_surface_sync_serialize_test(struct kunit *test)
+{
+	struct ane_h16_load_node *n = ane_h16_load_node(test);
+	struct ane_h16_accel_file *f2 = kunit_kzalloc(test, sizeof(*f2), GFP_KERNEL);
+	struct ane_h16_program *p2 = kunit_kzalloc(test, sizeof(*p2), GFP_KERNEL);
+	struct ane_fw_transport *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct ane_h16_test_surf_backend *b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	struct ane_h16_export *s0 = NULL, *s1 = NULL;
+	struct ane_h16_test_opposite_worker *w1, *w2;
+	struct ane_h16_test_blocking_waiter bw;
+	struct task_struct *th1, *th2, *bth;
+	struct dma_fence *in1, *out1 = NULL, *out2 = NULL;
+	u64 ctx = dma_fence_context_alloc(1);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_ASSERT_NOT_NULL(test, f2);
+	KUNIT_ASSERT_NOT_NULL(test, p2);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+
+	t->soc = &ane_h16_test_soc;
+	t->ops = &ane_h16_test_submit_transport;
+	t->armed = true;
+	b->test = test;
+	b->s = &n->s;
+	b->next_dva = 0x500000000ULL;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_init(&n->s, t, &ane_h16_test_surf_ops,
+						   b, NSEC_PER_SEC), 0);
+	mutex_init(&n->s.own_lock);
+	n->s.lock = &n->s.own_lock;
+
+	n->a.sync_wq = alloc_ordered_workqueue("ane-h16-test-ext-sync", 0);
+	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_wq_destroy,
+							n->a.sync_wq), 0);
+
+	mutex_init(&f2->lock);
+	init_rwsem(&f2->sync_rwsem);
+	spin_lock_init(&f2->sync_lock);
+	INIT_LIST_HEAD(&f2->sync_jobs);
+	init_waitqueue_head(&f2->sync_done);
+
+	/* Allocate two shared RW surfaces S0 and S1. */
+	mutex_lock(n->s.lock);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_surface_create_unlocked(&n->s, SZ_32K,
+								      true, &s0), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_surface_create_unlocked(&n->s, SZ_32K,
+								      true, &s1), 0);
+	mutex_unlock(n->s.lock);
+
+	/* Program 1 (on n->f): (S0, S1). */
+	n->p.session = &n->s;
+	n->p.created = true;
+	n->p.plan.count = 2;
+	n->p.regions[0] = s0->surface;
+	n->p.regions[1] = s1->surface;
+	n->p.exports[0] = s0;
+	n->p.exports[1] = s1;
+	n->p.surfaces[0] = &n->p.regions[0];
+	n->p.surfaces[1] = &n->p.regions[1];
+	n->p.resources[0].permissions = 1;
+	n->p.resources[0].buffer.size = SZ_32K;
+	n->p.resources[1].permissions = 2;
+	n->p.resources[1].buffer.size = SZ_32K;
+	n->p.resource_count = 2;
+	n->f.program = &n->p;
+
+	/* Program 2 (on f2): opposite order (S1, S0). */
+	p2->session = &n->s;
+	p2->created = true;
+	p2->plan.count = 2;
+	p2->regions[0] = s1->surface;
+	p2->regions[1] = s0->surface;
+	p2->exports[0] = s1;
+	p2->exports[1] = s0;
+	p2->surfaces[0] = &p2->regions[0];
+	p2->surfaces[1] = &p2->regions[1];
+	p2->resources[0].permissions = 1;
+	p2->resources[0].buffer.size = SZ_32K;
+	p2->resources[1].permissions = 2;
+	p2->resources[1].buffer.size = SZ_32K;
+	p2->resource_count = 2;
+	f2->program = p2;
+
+	/* 1. Job 2 on f2 chains behind Job 1 on n->f via shared S0/S1 (deduplicated). */
+	in1 = ane_h16_test_fence_create(test, ctx, 1);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, in1,
+						       &out1, NULL), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, f2, 2, 0, false, NULL,
+						       &out2, NULL), 0);
+	/* Neither job can run until in1 signals. */
+	usleep_range(2000, 4000);
+	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out1));
+	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out2));
+
+	dma_fence_signal(in1);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out1, false, HZ * 2), 0L);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out2, false, HZ * 2), 0L);
+	flush_workqueue(n->a.sync_wq);
+	KUNIT_EXPECT_NULL(test, s0->last_fence);
+	KUNIT_EXPECT_NULL(test, s1->last_fence);
+	dma_fence_put(in1);
+	dma_fence_put(out1);
+	dma_fence_put(out2);
+
+	/* 2. Blocking and O_NONBLOCK exec on f2 wait on n->f's pending surface fence. */
+	in1 = ane_h16_test_fence_create(test, ctx, 2);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, in1,
+						       &out1, NULL), 0);
+	/* O_NONBLOCK sees -EAGAIN immediately. */
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_blocking(&n->a.drm, f2, 2, 0, true, NULL),
+			-EAGAIN);
+	/* Blocking waiter sleeps outside locks until in1 signals and out1 finishes. */
+	bw = (struct ane_h16_test_blocking_waiter) { .drm = &n->a.drm, .f = f2 };
+	init_completion(&bw.started);
+	init_completion(&bw.done);
+	bth = kthread_run(ane_h16_test_blocking_waiter_fn, &bw, "ane-ext-blk");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, bth);
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&bw.started, HZ * 2), 0UL);
+	usleep_range(2000, 4000);
+	KUNIT_EXPECT_FALSE(test, completion_done(&bw.done));
+	/* Locks must not be held while waiting for the shared surface fence. */
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(n->s.lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&f2->lock));
+
+	dma_fence_signal(in1);
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&bw.done, HZ * 2), 0UL);
+	/* Mock program has no valid HWX resources, so run returns -EINVAL after waiting. */
+	KUNIT_EXPECT_EQ(test, bw.ret, -EINVAL);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out1, false, HZ * 2), 0L);
+	flush_workqueue(n->a.sync_wq);
+	dma_fence_put(in1);
+	dma_fence_put(out1);
+
+	/* 3. Concurrent opposite-order submits from 2 threads: zero cycles, zero deadlocks. */
+	w1 = kunit_kzalloc(test, sizeof(*w1), GFP_KERNEL);
+	w2 = kunit_kzalloc(test, sizeof(*w2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, w1);
+	KUNIT_ASSERT_NOT_NULL(test, w2);
+	w1->a = &n->a;
+	w1->f = &n->f;
+	w2->a = &n->a;
+	w2->f = f2;
+	init_completion(&w1->go);
+	init_completion(&w1->done);
+	init_completion(&w2->go);
+	init_completion(&w2->done);
+	th1 = kthread_run(ane_h16_test_opposite_submit_fn, w1, "ane-ext-sub1");
+	th2 = kthread_run(ane_h16_test_opposite_submit_fn, w2, "ane-ext-sub2");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, th1);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, th2);
+	complete(&w1->go);
+	complete(&w2->go);
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&w1->done, HZ * 5), 0UL);
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&w2->done, HZ * 5), 0UL);
+	KUNIT_EXPECT_EQ(test, w1->ret, 0);
+	KUNIT_EXPECT_EQ(test, w2->ret, 0);
+	for (i = 0; i < ARRAY_SIZE(w1->fences); i++) {
+		if (w1->fences[i]) {
+			KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(w1->fences[i], false, HZ * 5),
+					0L);
+			dma_fence_put(w1->fences[i]);
+		}
+		if (w2->fences[i]) {
+			KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(w2->fences[i], false, HZ * 5),
+					0L);
+			dma_fence_put(w2->fences[i]);
+		}
+	}
+	flush_workqueue(n->a.sync_wq);
+	KUNIT_EXPECT_NULL(test, s0->last_fence);
+	KUNIT_EXPECT_NULL(test, s1->last_fence);
+
+	/* 4. Canceling File 1 unblocks File 2's chained job cleanly. */
+	in1 = ane_h16_test_fence_create(test, ctx, 3);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, in1,
+						       &out1, NULL), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, f2, 2, 0, false, NULL,
+						       &out2, NULL), 0);
+	ane_h16_file_cancel_sync(&n->a, &n->f);
+	KUNIT_EXPECT_TRUE(test, dma_fence_is_signaled(out1));
+	KUNIT_EXPECT_EQ(test, out1->error, -ECANCELED);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out2, false, HZ * 2), 0L);
+	KUNIT_EXPECT_TRUE(test, dma_fence_is_signaled(out2));
+	flush_workqueue(n->a.sync_wq);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(n->f.sync_inflight), 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(f2->sync_inflight), 0U);
+	KUNIT_EXPECT_NULL(test, s0->last_fence);
+	KUNIT_EXPECT_NULL(test, s1->last_fence);
+
+	dma_fence_signal(in1);
+	dma_fence_put(in1);
+	dma_fence_put(out1);
+	dma_fence_put(out2);
+
+	ane_h16_export_put(s0);
+	ane_h16_export_put(s1);
+	ane_h16_session_flush_exports(&n->s);
+	mutex_lock(n->s.lock);
+	while (n->s.spare_count) {
+		struct ane_fw_surface s = n->s.spares[--n->s.spare_count].surface;
+
+		n->s.spare_bytes -= s.size;
+		ane_h16_test_surf_unmap(b, &s);
+	}
+	mutex_unlock(n->s.lock);
+}
+
+/*
+ * Cross-file cancellation on a shared surface must never allow later files to
+ * bypass an earlier still-pending job (dma_fence_chain serialization):
+ * - Variant A: F1(J1) -> F2(J2) -> F3(J3) on shared S; cancel F2 while J1 is
+ *   blocked -> J2 signals immediately with -ECANCELED, J3 stays blocked until
+ *   J1 completes, and S->last_fence clears cleanly afterward.
+ * - Variant B: F1(J1) -> F2(J2) on shared S; cancel F2 while J1 is blocked ->
+ *   J2 signals immediately, S->last_fence stays unsignaled (blocking/pending
+ *   check still sees it) until J1 completes, then clears to NULL.
+ * - Lazy EXPORT_DMABUF while a bank job is pending seeds e->last_fence, and
+ *   completing the job clears it so no zombie job stays pinned.
+ */
+static void ane_h16_external_surface_cancel_chain_test(struct kunit *test)
+{
+	struct ane_h16_load_node *n = ane_h16_load_node(test);
+	struct ane_fw_transport *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct ane_h16_test_surf_backend *b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	struct ane_h16_accel_file *f2 = kunit_kzalloc(test, sizeof(*f2), GFP_KERNEL);
+	struct ane_h16_accel_file *f3 = kunit_kzalloc(test, sizeof(*f3), GFP_KERNEL);
+	struct ane_h16_program *p2 = kunit_kzalloc(test, sizeof(*p2), GFP_KERNEL);
+	struct ane_h16_program *p3 = kunit_kzalloc(test, sizeof(*p3), GFP_KERNEL);
+	struct ane_h16_export *shared = NULL, *lazy_exp = NULL;
+	struct ane_fw_surface own_surf = {};
+	struct dma_fence *gate1, *gate2, *gate3, *out1, *out2, *out3, *pending;
+	struct dma_buf *lazy_db;
+	u64 ctx = dma_fence_context_alloc(1);
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	KUNIT_ASSERT_NOT_NULL(test, f2);
+	KUNIT_ASSERT_NOT_NULL(test, f3);
+	KUNIT_ASSERT_NOT_NULL(test, p2);
+	KUNIT_ASSERT_NOT_NULL(test, p3);
+
+	t->soc = &ane_h16_test_soc;
+	t->ops = &ane_h16_test_submit_transport;
+	t->armed = true;
+	b->test = test;
+	b->next_dva = 0x500000000ULL;
+	b->s = &n->s;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_init(&n->s, t, &ane_h16_test_surf_ops,
+						   b, NSEC_PER_SEC), 0);
+	mutex_init(&n->s.own_lock);
+	n->s.lock = &n->s.own_lock;
+
+	n->a.sync_wq = alloc_ordered_workqueue("ane-ext-cancel", WQ_HIGHPRI | WQ_MEM_RECLAIM);
+	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_wq_destroy,
+							n->a.sync_wq), 0);
+
+	mutex_init(&f2->lock);
+	spin_lock_init(&f2->sync_lock);
+	INIT_LIST_HEAD(&f2->sync_jobs);
+	init_waitqueue_head(&f2->sync_done);
+	init_rwsem(&f2->sync_rwsem);
+
+	mutex_init(&f3->lock);
+	spin_lock_init(&f3->sync_lock);
+	INIT_LIST_HEAD(&f3->sync_jobs);
+	init_waitqueue_head(&f3->sync_done);
+	init_rwsem(&f3->sync_rwsem);
+
+	mutex_lock(n->s.lock);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_surface_create_unlocked(&n->s, SZ_32K,
+								      true, &shared), 0);
+	mutex_unlock(n->s.lock);
+
+	/* Wire 3 programs on 3 files all sharing @shared on slot 0. */
+	n->p.session = &n->s;
+	n->p.created = true;
+	n->p.plan.count = 1;
+	n->p.regions[0] = shared->surface;
+	n->p.exports[0] = shared;
+	n->p.surfaces[0] = &n->p.regions[0];
+	n->p.resources[0].permissions = 2;
+	n->p.resources[0].buffer.size = SZ_32K;
+	n->p.resource_count = 1;
+	n->f.program = &n->p;
+
+	p2->session = &n->s;
+	p2->created = true;
+	p2->plan.count = 1;
+	p2->regions[0] = shared->surface;
+	p2->exports[0] = shared;
+	p2->surfaces[0] = &p2->regions[0];
+	p2->resources[0].permissions = 2;
+	p2->resources[0].buffer.size = SZ_32K;
+	p2->resource_count = 1;
+	f2->program = p2;
+
+	p3->session = &n->s;
+	p3->created = true;
+	p3->plan.count = 1;
+	p3->regions[0] = shared->surface;
+	p3->exports[0] = shared;
+	p3->surfaces[0] = &p3->regions[0];
+	p3->resources[0].permissions = 2;
+	p3->resources[0].buffer.size = SZ_32K;
+	p3->resource_count = 1;
+	f3->program = p3;
+
+	/* Variant A: F1(J1) -> F2(J2) -> F3(J3); cancel F2 while J1 is blocked. */
+	gate1 = ane_h16_test_fence_create(test, ctx, 1);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 1, 0, false, gate1,
+						       &out1, NULL), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, f2, 1, 0, false, NULL,
+						       &out2, NULL), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, f3, 1, 0, false, NULL,
+						       &out3, NULL), 0);
+
+	ane_h16_file_cancel_sync(&n->a, f2);
+	KUNIT_EXPECT_TRUE(test, dma_fence_is_signaled(out2));
+	KUNIT_EXPECT_EQ(test, out2->error, -ECANCELED);
+
+	/* J3 must stay blocked behind J1 even after F2's cancel work completes. */
+	flush_workqueue(n->a.sync_wq);
+	usleep_range(2000, 4000);
+	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out1));
+	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out3));
+	mutex_lock(n->s.lock);
+	KUNIT_EXPECT_NOT_NULL(test, shared->last_fence);
+	if (shared->last_fence)
+		KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(shared->last_fence));
+	mutex_unlock(n->s.lock);
+
+	/* Unblocking J1 lets J1 run first and then J3. */
+	dma_fence_signal(gate1);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out1, false, HZ * 2), 0L);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out3, false, HZ * 2), 0L);
+	flush_workqueue(n->a.sync_wq);
+	KUNIT_EXPECT_NULL(test, shared->last_fence);
+	dma_fence_put(gate1);
+	dma_fence_put(out1);
+	dma_fence_put(out2);
+	dma_fence_put(out3);
+
+	/* Variant B: F1(J1) -> F2(J2); cancel F2 while J1 is blocked. */
+	WRITE_ONCE(f2->closing, false);
+	gate2 = ane_h16_test_fence_create(test, ctx, 2);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 1, 0, false, gate2,
+						       &out1, NULL), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, f2, 1, 0, false, NULL,
+						       &out2, NULL), 0);
+	ane_h16_file_cancel_sync(&n->a, f2);
+	KUNIT_EXPECT_TRUE(test, dma_fence_is_signaled(out2));
+	KUNIT_EXPECT_EQ(test, out2->error, -ECANCELED);
+	flush_workqueue(n->a.sync_wq);
+
+	/* S->last_fence stays unsignaled and visible to blocking exec until J1 finishes. */
+	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out1));
+	mutex_lock(n->s.lock);
+	pending = ane_h16_get_surface_pending(&n->p, 0);
+	mutex_unlock(n->s.lock);
+	KUNIT_ASSERT_NOT_NULL(test, pending);
+	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(pending));
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_blocking(&n->a.drm, f3, 1, 0, true, NULL),
+			-EAGAIN);
+	dma_fence_put(pending);
+
+	dma_fence_signal(gate2);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out1, false, HZ * 2), 0L);
+	flush_workqueue(n->a.sync_wq);
+	KUNIT_EXPECT_NULL(test, shared->last_fence);
+	dma_fence_put(gate2);
+	dma_fence_put(out1);
+	dma_fence_put(out2);
+
+	/*
+	 * Lazy EXPORT_DMABUF while a bank job is pending seeds e->last_fence;
+	 * completing the job clears e->last_fence so no zombie job stays pinned.
+	 */
+	KUNIT_ASSERT_EQ(test, ane_h16_test_surf_map(b, SZ_32K, true, &own_surf), 0);
+	n->p.regions[0] = own_surf;
+	n->p.exports[0] = NULL;
+	n->p.plan.regions[0].permissions = 2;
+	gate3 = ane_h16_test_fence_create(test, ctx, 3);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 1, 0, false, gate3,
+						       &out1, NULL), 0);
+	lazy_db = ane_h16_dmabuf_export_surface(&n->a, &n->f, false, 0, 0, DRM_CLOEXEC);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, lazy_db);
+	lazy_exp = ((struct ane_h16_dmabuf *)lazy_db->priv)->export;
+	KUNIT_ASSERT_NOT_NULL(test, lazy_exp);
+	KUNIT_EXPECT_NOT_NULL(test, lazy_exp->last_fence);
+
+	dma_fence_signal(gate3);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out1, false, HZ * 2), 0L);
+	flush_workqueue(n->a.sync_wq);
+	KUNIT_EXPECT_NULL(test, lazy_exp->last_fence);
+
+	dma_fence_put(gate3);
+	dma_fence_put(out1);
+	dma_buf_put(lazy_db);
+	/* Drop mock program's own ref on lazy_exp created by lazy export. */
+	n->p.exports[0] = NULL;
+	ane_h16_export_put(lazy_exp);
+	ane_h16_export_put(shared);
+	flush_delayed_fput();
+	ane_h16_session_flush_exports(&n->s);
+	mutex_lock(n->s.lock);
+	while (n->s.spare_count) {
+		struct ane_fw_surface s = n->s.spares[--n->s.spare_count].surface;
+
+		n->s.spare_bytes -= s.size;
+		ane_h16_test_surf_unmap(b, &s);
+	}
+	mutex_unlock(n->s.lock);
+}
+
 static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_load_admission_test),
 	KUNIT_CASE(ane_h16_load_size_test),
 	KUNIT_CASE(ane_h16_accel_fops_test),
 	KUNIT_CASE(ane_h16_accel_open_test),
+	KUNIT_CASE(ane_h16_get_caps_test),
 	KUNIT_CASE(ane_h16_accel_user_pages_test),
 	KUNIT_CASE(ane_h16_accel_user_bounce_test),
 	KUNIT_CASE(ane_h16_accel_sysfs_test),
@@ -2714,6 +3857,10 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_mmap_nonblocking_entry_test),
 	KUNIT_CASE(ane_h16_mem_headroom_test),
 	KUNIT_CASE(ane_h16_postclose_parked_coalesce_test),
+	KUNIT_CASE(ane_h16_surface_create_uapi_test),
+	KUNIT_CASE(ane_h16_external_surface_import_test),
+	KUNIT_CASE(ane_h16_external_surface_sync_serialize_test),
+	KUNIT_CASE(ane_h16_external_surface_cancel_chain_test),
 	{}
 };
 

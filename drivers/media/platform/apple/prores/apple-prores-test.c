@@ -10,6 +10,7 @@
 #include <kunit/test.h>
 #include <linux/anon_inodes.h>
 #include <linux/bitfield.h>
+#include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/jiffies.h>
@@ -19,7 +20,10 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
+#include <media/v4l2-dev.h>
+#include <media/v4l2-event.h>
 #include <media/v4l2-fh.h>
+#include <media/v4l2-ioctl.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
@@ -486,8 +490,8 @@ static size_t apri_test_fill(u8 *data, u32 soc, const u32 *counts)
 
 /*
  * The containers of the engines outside the SCODEC block: an empty system
- * block, then core and wrapper rows (T6031/T6032: 65 and 35; T6041: 80 and
- * 47). Each is accepted only by its own layout.
+ * block, then core and wrapper rows (T6031/T6032: 65 and 35; T6041 and T6050:
+ * 80 and 47). Each is accepted only by its own layout.
  */
 static void apr_test_apri_standalone(struct kunit *test)
 {
@@ -496,6 +500,9 @@ static void apr_test_apri_standalone(struct kunit *test)
 	};
 	static const u32 t6041[APRI_T6041_BLOCKS] = {
 		0, APRI_CORE_COUNT, APRI_T6041_STANDALONE_WRAPPER_COUNT,
+	};
+	static const u32 t6050[APRI_T6041_BLOCKS] = {
+		0, APRI_CORE_COUNT, APRI_T6050_STANDALONE_WRAPPER_COUNT,
 	};
 	struct apr_init_data *init = kunit_kzalloc(test, sizeof(*init), GFP_KERNEL);
 	u8 *data = kunit_kzalloc(test, APRI_T6041_STANDALONE_FIRMWARE_SIZE,
@@ -534,6 +541,17 @@ static void apr_test_apri_standalone(struct kunit *test)
 	put_unaligned_le32(0x6041, data + 8);
 	/* A system row where the layout has none. */
 	put_unaligned_le32(1, data + 16 + 4);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6041_standalone, data, pos,
+					     init), -EINVAL);
+
+	/* T6050's has T6041's counts, and only the SoC field tells them apart. */
+	pos = apri_test_fill(data, 0x6050, t6050);
+	KUNIT_ASSERT_EQ(test, pos, (size_t)APRI_T6050_STANDALONE_FIRMWARE_SIZE);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6050_standalone, data, pos,
+					     init), 0);
+	for (block = 0; block < APRI_T6041_BLOCKS; block++)
+		KUNIT_EXPECT_EQ(test, init->blocks[block].count, t6050[block]);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6050, data, pos, init), -EINVAL);
 	KUNIT_EXPECT_EQ(test, apr_parse_init(&apri_t6041_standalone, data, pos,
 					     init), -EINVAL);
 }
@@ -1915,6 +1933,123 @@ static void apr_test_encoder_cmd_start_resumes_after_drain(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s->run_count, 1U);
 }
 
+static void apr_test_expect_same_colorimetry(struct kunit *test,
+					     const struct v4l2_pix_format_mplane *a,
+					     const struct v4l2_pix_format_mplane *b)
+{
+	KUNIT_EXPECT_EQ(test, a->colorspace, b->colorspace);
+	KUNIT_EXPECT_EQ(test, a->xfer_func, b->xfer_func);
+	KUNIT_EXPECT_EQ(test, a->ycbcr_enc, b->ycbcr_enc);
+	KUNIT_EXPECT_EQ(test, a->quantization, b->quantization);
+}
+
+/* CAPTURE follows the colours of OUTPUT, whatever the client asks of it. */
+static void apr_test_decode_colorimetry(struct kunit *test)
+{
+	struct v4l2_pix_format_mplane coded = {
+		.width = 1920, .height = 1080,
+		.pixelformat = V4L2_PIX_FMT_PRORES,
+	};
+	struct v4l2_pix_format_mplane raw = {
+		.width = 1920, .height = 1080,
+		.colorspace = V4L2_COLORSPACE_SMPTE170M,
+		.xfer_func = V4L2_XFER_FUNC_709,
+		.ycbcr_enc = V4L2_YCBCR_ENC_601,
+		.quantization = V4L2_QUANTIZATION_FULL_RANGE,
+	};
+
+	/* Nothing set: Rec. 709 on both, with no "default" left in either. */
+	apr_decode_fmts_kunit(&coded, NULL, 0, &raw);
+	KUNIT_EXPECT_EQ(test, coded.colorspace, V4L2_COLORSPACE_REC709);
+	KUNIT_EXPECT_EQ(test, coded.ycbcr_enc, V4L2_YCBCR_ENC_709);
+	KUNIT_EXPECT_EQ(test, coded.quantization, V4L2_QUANTIZATION_LIM_RANGE);
+	apr_test_expect_same_colorimetry(test, &raw, &coded);
+
+	/* An HDR stream after that. */
+	coded.colorspace = V4L2_COLORSPACE_BT2020;
+	coded.xfer_func = V4L2_XFER_FUNC_SMPTE2084;
+	coded.ycbcr_enc = V4L2_YCBCR_ENC_BT2020;
+	apr_decode_fmts_kunit(&coded, NULL, 0, &raw);
+	KUNIT_EXPECT_EQ(test, raw.colorspace, V4L2_COLORSPACE_BT2020);
+	KUNIT_EXPECT_EQ(test, raw.xfer_func, V4L2_XFER_FUNC_SMPTE2084);
+	apr_test_expect_same_colorimetry(test, &raw, &coded);
+
+	/* ProRes RAW is sensor data on both sides. */
+	coded.pixelformat = V4L2_PIX_FMT_PRORES_RAW;
+	apr_decode_fmts_kunit(&coded, NULL, 0, &raw);
+	KUNIT_EXPECT_EQ(test, coded.colorspace, V4L2_COLORSPACE_RAW);
+	apr_test_expect_same_colorimetry(test, &raw, &coded);
+}
+
+/* A frame header that names its colours wins over what the client set. */
+static void apr_test_stream_colorimetry(struct kunit *test)
+{
+	static const struct {
+		struct apr_prores_info info;
+		u32 colorspace, xfer_func, ycbcr_enc;
+	} cases[] = {
+		{ { .primaries = 1, .transfer = 1, .matrix = 1 },
+		  V4L2_COLORSPACE_REC709, V4L2_XFER_FUNC_709, V4L2_YCBCR_ENC_709 },
+		{ { .primaries = 6, .transfer = 1, .matrix = 6 },
+		  V4L2_COLORSPACE_SMPTE170M, V4L2_XFER_FUNC_709, V4L2_YCBCR_ENC_601 },
+		{ { .primaries = 5, .transfer = 1, .matrix = 6 },
+		  V4L2_COLORSPACE_470_SYSTEM_BG, V4L2_XFER_FUNC_709, V4L2_YCBCR_ENC_601 },
+		{ { .primaries = 9, .transfer = 16, .matrix = 9 },
+		  V4L2_COLORSPACE_BT2020, V4L2_XFER_FUNC_SMPTE2084, V4L2_YCBCR_ENC_BT2020 },
+		/* Hybrid log-gamma has no name in V4L2: the usual one for BT.2020. */
+		{ { .primaries = 9, .transfer = 18, .matrix = 9 },
+		  V4L2_COLORSPACE_BT2020, V4L2_XFER_FUNC_709, V4L2_YCBCR_ENC_BT2020 },
+		{ { .primaries = 12, .transfer = 2, .matrix = 1 },
+		  V4L2_COLORSPACE_DCI_P3, V4L2_XFER_FUNC_DCI_P3, V4L2_YCBCR_ENC_709 },
+		/* Only the matrix is given: the rest stays the client's. */
+		{ { .primaries = 2, .transfer = 2, .matrix = 9 },
+		  V4L2_COLORSPACE_SRGB, V4L2_XFER_FUNC_SRGB, V4L2_YCBCR_ENC_BT2020 },
+		/* Nothing given, as 2 or as 0. */
+		{ { .primaries = 2, .transfer = 2, .matrix = 2 },
+		  V4L2_COLORSPACE_SRGB, V4L2_XFER_FUNC_SRGB, V4L2_YCBCR_ENC_601 },
+		{ { },
+		  V4L2_COLORSPACE_SRGB, V4L2_XFER_FUNC_SRGB, V4L2_YCBCR_ENC_601 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct v4l2_pix_format_mplane raw = { .width = 1920, .height = 1080 };
+		struct v4l2_pix_format_mplane coded = {
+			.width = 1920, .height = 1080,
+			.pixelformat = V4L2_PIX_FMT_PRORES,
+			.colorspace = V4L2_COLORSPACE_SRGB,
+		};
+
+		apr_decode_fmts_kunit(&coded, &cases[i].info, 1, &raw);
+		KUNIT_EXPECT_EQ_MSG(test, raw.colorspace, cases[i].colorspace, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, raw.xfer_func, cases[i].xfer_func, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, raw.ycbcr_enc, cases[i].ycbcr_enc, "case %u", i);
+		KUNIT_EXPECT_EQ(test, raw.quantization, V4L2_QUANTIZATION_LIM_RANGE);
+		apr_test_expect_same_colorimetry(test, &raw, &coded);
+	}
+}
+
+/* A stream that names no colours does not inherit those of the one before. */
+static void apr_test_stream_colorimetry_reset(struct kunit *test)
+{
+	static const struct apr_prores_info streams[] = {
+		{ .primaries = 9, .transfer = 16, .matrix = 9 },
+		{ .primaries = 2, .transfer = 2, .matrix = 2 },
+	};
+	struct v4l2_pix_format_mplane raw = { .width = 1920, .height = 1080 };
+	struct v4l2_pix_format_mplane coded = {
+		.width = 1920, .height = 1080,
+		.pixelformat = V4L2_PIX_FMT_PRORES,
+		.colorspace = V4L2_COLORSPACE_SMPTE170M,
+	};
+
+	apr_decode_fmts_kunit(&coded, streams, ARRAY_SIZE(streams), &raw);
+	KUNIT_EXPECT_EQ(test, raw.colorspace, V4L2_COLORSPACE_SMPTE170M);
+	KUNIT_EXPECT_EQ(test, raw.xfer_func, V4L2_XFER_FUNC_709);
+	KUNIT_EXPECT_EQ(test, raw.ycbcr_enc, V4L2_YCBCR_ENC_601);
+	apr_test_expect_same_colorimetry(test, &raw, &coded);
+}
+
 struct apr_test_hw_state {
 	unsigned int reads;
 	unsigned int writes;
@@ -2537,6 +2672,264 @@ static void apr_test_suspend_cancels_watchdog_and_unwinds(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apr_suspend(dev), -EBUSY);
 }
 
+static void apr_test_release_ctrl_event_cleanup(void *data)
+{
+	v4l2_m2m_release(data);
+}
+
+static void apr_test_release_ctrl_event_dummy_run(void *priv)
+{
+}
+
+static void apr_test_release_unsubscribes_ctrl_events_before_ctrl_free(struct kunit *test)
+{
+	static const struct v4l2_m2m_ops dummy_ops = {
+		.device_run = apr_test_release_ctrl_event_dummy_run,
+	};
+	struct device *dev = kunit_device_register(test, "apple-prores-rel-test");
+	struct v4l2_m2m_dev *m2m_dev;
+	struct apr_dev *apr;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m_dev = v4l2_m2m_init(&dummy_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apr_test_release_ctrl_event_cleanup,
+						  m2m_dev),
+			0);
+
+	apr = apr_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apr_test_free_dev_action, apr),
+			0);
+
+	KUNIT_EXPECT_EQ(test, apr_kunit_release_with_ctrl_event(apr), 0);
+#ifdef CONFIG_DEBUG_MUTEXES
+	KUNIT_EXPECT_NE(test, debug_locks, 0);
+#endif
+}
+
+/* A decoder file on the driver's own ioctl, vb2 and m2m ops. */
+struct apr_test_dec {
+	struct file file;
+	struct v4l2_fh *fh;
+	const struct v4l2_ioctl_ops *ops;
+	struct mutex *lock;	/* the device's ioctl lock */
+};
+
+#define APR_TEST_OUT	V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+#define APR_TEST_CAP	V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+
+static void apr_test_dec_release(void *data)
+{
+	struct apr_test_dec *d = data;
+
+	d->fh->vdev->fops->release(&d->file);
+}
+
+static struct apr_test_dec *apr_test_dec_open(struct kunit *test, const char *name)
+{
+	static const u32 events[] = { V4L2_EVENT_EOS, V4L2_EVENT_SOURCE_CHANGE };
+	struct device *dev = kunit_device_register(test, name);
+	struct v4l2_event_subscription sub = {};
+	struct v4l2_format f = { .type = APR_TEST_OUT };
+	struct v4l2_m2m_dev *m2m_dev;
+	struct apr_test_dec *d;
+	struct apr_dev *apr;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64)), 0);
+	d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, d);
+	m2m_dev = apr_kunit_m2m_init();
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apr_test_release_m2m_action,
+							m2m_dev), 0);
+	apr = apr_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apr_test_free_dev_action,
+							apr), 0);
+	d->file.f_flags = O_NONBLOCK;
+	KUNIT_ASSERT_EQ(test, apr_kunit_open_decoder(apr, &d->file), 0);
+	d->fh = file_to_v4l2_fh(&d->file);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apr_test_dec_release, d), 0);
+	d->ops = d->fh->vdev->ioctl_ops;
+	d->lock = v4l2_m2m_get_src_vq(d->fh->m2m_ctx)->lock;
+
+	for (i = 0; i < ARRAY_SIZE(events); i++) {
+		sub.type = events[i];
+		KUNIT_ASSERT_EQ(test, d->ops->vidioc_subscribe_event(d->fh, &sub), 0);
+	}
+	f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_PRORES;
+	f.fmt.pix_mp.width = 640;
+	f.fmt.pix_mp.height = 480;
+	KUNIT_ASSERT_EQ(test, d->ops->vidioc_s_fmt_vid_out_mplane(&d->file, NULL, &f), 0);
+	return d;
+}
+
+static int apr_test_dec_reqbufs(struct apr_test_dec *d, u32 type, u32 count)
+{
+	struct v4l2_requestbuffers rb = {
+		.type = type,
+		.memory = V4L2_MEMORY_MMAP,
+		.count = count,
+	};
+
+	guard(mutex)(d->lock);
+	return d->ops->vidioc_reqbufs(&d->file, NULL, &rb);
+}
+
+static int apr_test_dec_stream(struct apr_test_dec *d, u32 type, bool on)
+{
+	guard(mutex)(d->lock);
+	return on ? d->ops->vidioc_streamon(&d->file, NULL, type) :
+		    d->ops->vidioc_streamoff(&d->file, NULL, type);
+}
+
+static int apr_test_dec_cmd(struct apr_test_dec *d, u32 cmd)
+{
+	struct v4l2_decoder_cmd dc = { .cmd = cmd };
+
+	guard(mutex)(d->lock);
+	return d->ops->vidioc_decoder_cmd(&d->file, NULL, &dc);
+}
+
+/*
+ * Queue buffer 0, on OUTPUT with a frame in it. VIDIOC_QBUF wants a file of a
+ * registered device; past that it does the same.
+ */
+static int apr_test_dec_qbuf(struct apr_test_dec *d, u32 type, const u8 *frame,
+			     size_t bytes)
+{
+	struct v4l2_plane plane = { .bytesused = bytes };
+	struct v4l2_buffer b = {
+		.type = type,
+		.memory = V4L2_MEMORY_MMAP,
+		.m.planes = &plane,
+		.length = 1,
+	};
+	struct v4l2_m2m_ctx *m2m = d->fh->m2m_ctx;
+	struct vb2_queue *vq = v4l2_m2m_get_vq(m2m, type);
+	int ret;
+
+	guard(mutex)(d->lock);
+	if (frame)
+		memcpy(vb2_plane_vaddr(vb2_get_buffer(vq, 0), 0), frame, bytes);
+	ret = vb2_qbuf(vq, NULL, &b);
+	if (!ret)
+		v4l2_m2m_try_schedule(m2m);
+	return ret;
+}
+
+static int apr_test_dec_dqbuf(struct apr_test_dec *d, u32 type, u32 *flags)
+{
+	struct v4l2_plane plane = {};
+	struct v4l2_buffer b = {
+		.type = type,
+		.memory = V4L2_MEMORY_MMAP,
+		.m.planes = &plane,
+		.length = 1,
+	};
+	int ret;
+
+	guard(mutex)(d->lock);
+	ret = d->ops->vidioc_dqbuf(&d->file, NULL, &b);
+	*flags = b.flags;
+	return ret;
+}
+
+/* The type of the next pending event, or 0. */
+static u32 apr_test_dec_event(struct apr_test_dec *d)
+{
+	struct v4l2_event ev = {};
+
+	return v4l2_event_dequeue(d->fh, &ev, true) ? 0 : ev.type;
+}
+
+/*
+ * Stream both queues, then queue one 320x240 frame for the 640x480 CAPTURE
+ * format and a STOP, before or while the resolution change is pending.
+ */
+static void apr_test_dec_drain_into_change(struct kunit *test, struct apr_test_dec *d,
+					   bool stop_first)
+{
+	size_t bytes;
+	const u8 *frame = apr_test_bitstream(test, false, &bytes);
+	u32 flags;
+
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_reqbufs(d, APR_TEST_OUT, 1), 0);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_reqbufs(d, APR_TEST_CAP, 1), 0);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_OUT, true), 0);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_CAP, true), 0);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_qbuf(d, APR_TEST_OUT, frame, bytes), 0);
+	if (stop_first)
+		KUNIT_ASSERT_EQ(test, apr_test_dec_cmd(d, V4L2_DEC_CMD_STOP), 0);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_qbuf(d, APR_TEST_CAP, NULL, 0), 0);
+	if (!stop_first)
+		KUNIT_ASSERT_EQ(test, apr_test_dec_cmd(d, V4L2_DEC_CMD_STOP), 0);
+
+	/* The change ends the old stream; the drain is not over. */
+	KUNIT_ASSERT_EQ(test, apr_test_dec_dqbuf(d, APR_TEST_CAP, &flags), 0);
+	KUNIT_EXPECT_TRUE(test, flags & V4L2_BUF_FLAG_LAST);
+	KUNIT_EXPECT_EQ(test, apr_test_dec_event(d), (u32)V4L2_EVENT_SOURCE_CHANGE);
+	KUNIT_EXPECT_EQ(test, apr_test_dec_event(d), 0U);
+	KUNIT_EXPECT_EQ(test, apr_test_dec_cmd(d, V4L2_DEC_CMD_START), -EBUSY);
+}
+
+/*
+ * A STOP with a frame of a new size still queued: the client restarts CAPTURE
+ * for the new size and then gets LAST and EOS with that frame. The test device
+ * has no runtime PM, so the frame fails before it reaches the engine.
+ */
+static void apr_test_drain_over_resolution_change(struct kunit *test)
+{
+	static const char * const names[] = { "apr-decoder-0", "apr-decoder-1" };
+	unsigned int i;
+	u32 flags;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		struct apr_test_dec *d = apr_test_dec_open(test, names[i]);
+
+		apr_test_dec_drain_into_change(test, d, i);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_CAP, false), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_reqbufs(d, APR_TEST_CAP, 0), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_reqbufs(d, APR_TEST_CAP, 1), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_qbuf(d, APR_TEST_CAP, NULL, 0), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_CAP, true), 0);
+
+		KUNIT_ASSERT_EQ(test, apr_test_dec_dqbuf(d, APR_TEST_OUT, &flags), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_dqbuf(d, APR_TEST_CAP, &flags), 0);
+		KUNIT_EXPECT_TRUE(test, flags & V4L2_BUF_FLAG_LAST);
+		KUNIT_EXPECT_EQ(test, apr_test_dec_event(d), (u32)V4L2_EVENT_EOS);
+	}
+}
+
+/* Stopping both queues, in either order, drops the drain with its frames. */
+static void apr_test_drain_ends_with_both_queues(struct kunit *test)
+{
+	static const char * const names[] = { "apr-decoder-0", "apr-decoder-1" };
+	unsigned int i;
+	u32 flags;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		struct apr_test_dec *d = apr_test_dec_open(test, names[i]);
+
+		apr_test_dec_drain_into_change(test, d, true);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, i ? APR_TEST_OUT :
+							  APR_TEST_CAP, false), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, i ? APR_TEST_CAP :
+							  APR_TEST_OUT, false), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_OUT, true), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_CAP, true), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_qbuf(d, APR_TEST_CAP, NULL, 0), 0);
+		KUNIT_EXPECT_EQ(test, apr_test_dec_dqbuf(d, APR_TEST_CAP, &flags), -EAGAIN);
+		KUNIT_EXPECT_EQ(test, apr_test_dec_event(d), 0U);
+	}
+}
+
 static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_qmat_regs),
 	KUNIT_CASE(apr_test_dc_scale),
@@ -2586,6 +2979,9 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_slice_count_u32_overflow),
 	KUNIT_CASE(apr_test_ring_advance_wrap_and_bounds),
 	KUNIT_CASE(apr_test_encoder_cmd_start_resumes_after_drain),
+	KUNIT_CASE(apr_test_decode_colorimetry),
+	KUNIT_CASE(apr_test_stream_colorimetry),
+	KUNIT_CASE(apr_test_stream_colorimetry_reset),
 	KUNIT_CASE(apr_test_watchdog_unpowered_no_mmio),
 	KUNIT_CASE(apr_test_watchdog_acked_retires_normally),
 	KUNIT_CASE(apr_test_watchdog_reset_ok_retires_uncertain),
@@ -2593,6 +2989,9 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_watchdog_failed_reset_parks_open_jobs),
 	KUNIT_CASE(apr_test_unbind_drains_ring),
 	KUNIT_CASE(apr_test_suspend_cancels_watchdog_and_unwinds),
+	KUNIT_CASE(apr_test_release_unsubscribes_ctrl_events_before_ctrl_free),
+	KUNIT_CASE(apr_test_drain_over_resolution_change),
+	KUNIT_CASE(apr_test_drain_ends_with_both_queues),
 	{}
 };
 

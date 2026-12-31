@@ -62,4 +62,40 @@ static inline int centauri_ftab_validate(const void *data, size_t size,
 	return 0;
 }
 
+/*
+ * Find the @tag entry in the FTAB directory of @image. On success store the
+ * entry's offset and length and return 0. Return -ENOENT when no entry has
+ * the tag, and -EINVAL for a malformed directory or an entry that does not
+ * lie past the directory and inside the image (inside 64 MiB if @sparse).
+ * It does not check the rkosftab magic or the ticket; see
+ * centauri_ftab_validate() for those.
+ */
+static inline int centauri_ftab_entry(const void *image, size_t size,
+				      const char tag[4], u32 *offset,
+				      u32 *length, bool sparse)
+{
+	u32 count, i, off, len;
+	const u8 *table = image;
+
+	if (size < 0x30 || memcmp(table + 0x24, "ftab", 4))
+		return -EINVAL;
+	count = get_unaligned_le32(table + 0x28);
+	if (!count || count > 256 || 0x30 + count * 16 > size)
+		return -EINVAL;
+	for (i = 0; i < count; i++) {
+		const u8 *entry = table + 0x30 + 16 * i;
+
+		if (memcmp(entry, tag, 4))
+			continue;
+		off = get_unaligned_le32(entry + 4);
+		len = get_unaligned_le32(entry + 8);
+		if (off < 0x30 + count * 16 || !len || (u64)off + len > (sparse ? SZ_64M : size))
+			return -EINVAL;
+		*offset = off;
+		*length = len;
+		return 0;
+	}
+	return -ENOENT;
+}
+
 #endif

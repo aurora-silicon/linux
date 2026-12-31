@@ -191,7 +191,7 @@ struct Context<'a> {
 }
 mod queue_test {
     use super::*;
-    struct Config { chip_id: u32, supports_render_scs: bool }
+    struct Config { num_clusters: u32, supports_render_scs: bool }
     impl Config { @WIDE@ }
     struct Queue { cfg: Config, accepted: [u64; 2], active_cores: u32, render_scs: [u16; 2] }
     const EBUSY: i32 = -16;
@@ -274,18 +274,18 @@ mod queue_test {
 
     #[test]
     fn wide_render_selector() {
-        for chip_id in [0x6031, 0x6030, 0x8122, 0x8132] {
-            let mut cfg = Config { chip_id, supports_render_scs: false };
-            assert!(!cfg.wide_render_scs(), "{chip_id:#x}");
+        for num_clusters in [4, 2, 1] {
+            let mut cfg = Config { num_clusters, supports_render_scs: false };
+            assert!(!cfg.wide_render_scs(), "{num_clusters}");
             cfg.supports_render_scs = true;
-            assert_eq!(cfg.wide_render_scs(), chip_id == 0x6031, "{chip_id:#x}");
+            assert_eq!(cfg.wide_render_scs(), num_clusters >= 4, "{num_clusters}");
         }
     }
 
     #[test]
     fn wide_render_reservation() {
         let mut q = Queue {
-            cfg: Config { chip_id: 0x6031, supports_render_scs: false },
+            cfg: Config { num_clusters: 4, supports_render_scs: false },
             accepted: [0; 2], active_cores: 40, render_scs: [0; 2],
         };
         let word = 0x0130000060010070;
@@ -330,7 +330,7 @@ mod queue_test {
         assert_eq!(rt_scs::pool_seeds(&geometry, 40, [1510, 0]), Ok(69632));
         assert_eq!(rt_scs::required_seeds(&geometry, u32::MAX, &[u16::MAX; 2]), Err(E2BIG));
         assert_eq!(rt_scs::required_seeds(&geometry, 0, &[989; 2]), Err(EINVAL));
-        q.cfg.chip_id = 0x6030;
+        q.cfg.num_clusters = 2;
         assert!(!q.submit_context(&vm).wide_render_scs);
         assert_eq!(q.reserve_render_scs([word; 2]), Err(E2BIG));
     }
@@ -485,7 +485,7 @@ fn render_refs() -> (encode::RenderRefs, encode::PassRefs, uapi::drm_asahi_cmd_r
 #[test]
 fn render_stage_words_land_in_the_ta_and_fs_register_slots_only() {
     let (r, p, u) = render_refs();
-    let geo = encode::Geometry::new(&u, p.heap_gva);
+    let geo = encode::Geometry::new_for(&u, p.heap_gva, 1, 16);
     let ta_rt = |words: &StageRt, layout: &ta::Layout| {
         let mut w = [0xa5; ta::WORK_SIZE]; let mut q = [0xa5; ta::SEQ_SIZE];
         encode::encode_ta_rt(layout, &r, &p, &u, &[0; 4], 1, 0x100, &geo, None, words, &mut w, &mut q); (w, q)
@@ -845,7 +845,7 @@ with tempfile.TemporaryDirectory(prefix='m4-rust-rt-') as name:
     # Existing synthetic queues model the standard window, including the 40-core
     # negative control. Only the explicit T6031 fixture gets the wide map.
     source = harness.replace('Config { supports_render_scs:',
-                             'Config { chip_id: 0, supports_render_scs:')
+                             'Config { num_clusters: 1, supports_render_scs:')
     source = source.replace('Context { vm: &vm, usc_base:',
                             'Context { wide_render_scs: false, vm: &vm, usc_base:')
     source = source.replace('@WIDE@', function(hw, 'wide_render_scs'))

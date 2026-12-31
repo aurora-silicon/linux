@@ -70,6 +70,8 @@ def generated():
     gpu = module('gpu-fw-gen')
     for path, name, *_ in gpu.BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name, *_ in gpu.AURORA_BINDINGS:
+        syms.add((f'drivers/gpu/drm/aurora/{path}', name))
     for path, name in module('gpu-struct-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-cluster-check').BINDINGS:
@@ -94,7 +96,7 @@ def generated():
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-ver-layout-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
-    ave = json.loads((ROOT / 'drivers/media/platform/apple/ave/ave-fw-facts.json').read_text())
+    ave = json.loads((ROOT / 'tools/aurora-fwabi/facts/ave/ave-fw-facts.json').read_text())
     preloads = module('ave-fw-gen').FIXED_PRELOADS
     for e in ave['builds']:
         key = f"AVE_FW_TEXT_CRC_{e['soc'].upper()}_{e['build'].upper()}"
@@ -109,12 +111,12 @@ def generated():
         syms.add(('drivers/gpu/drm/apple/version_utils.h', label))
     isp = module('isp-fw-gen')
     rules = isp.version_rules((ROOT / 'drivers/media/platform/apple/isp/isp-drv.c').read_text())
-    for r in json.loads((ROOT / 'drivers/media/platform/apple/isp/isp-fw-facts.json').read_text())['set_file_load']:
+    for r in json.loads((ROOT / 'tools/aurora-fwabi/facts/isp/isp-fw-facts.json').read_text())['set_file_load']:
         e = isp.admitted(rules, r['release'])
         if e:
             syms.add(('drivers/media/platform/apple/isp/isp-drv.h', e))
     paths.add('drivers/accel/ane/ane_fw_platform.c')
-    for r in json.loads((ROOT / 'drivers/accel/ane/ane-h16-preload-facts.json').read_text())['rules']:
+    for r in json.loads((ROOT / 'tools/aurora-fwabi/facts/ane/ane-h16-preload-facts.json').read_text())['rules']:
         syms.add(('drivers/accel/ane/ane_h16_boot_data.h', r['rule']))
     for name in module('ane-pin-check').check(ROOT)[1]:
         syms.add(('drivers/accel/ane/ane_fw_validate.h', name))
@@ -186,6 +188,10 @@ AURA_GATE = ('a version gate in aura (switch case, comparison or a profile\'s ad
 
 # (area, root, path regex, line regex (group 1 = symbol), status for an unbound match, owner/reason, input).
 RULES = [
+    ('GPU Aurora: InitData root version words', 'linux',
+     r'drivers/gpu/drm/aurora/.*\.rs$',
+     r'^(?:pub\(crate\) )?const (ROOT_VER_\w+): u64 = ',
+     'PLANNED', f'{OWNER}: bind the root word to its build and GPU in gpu-fw-gen.py', 'ipsw'),
     ('GPU table model: allocation sizes, version words, secondary kind', 'linux',
      r'drivers/gpu/drm/asahi/.*\.rs$',
      r'const (\w*(?:ALLOCATION_SIZES|VERSION_WORD|SECONDARY_KIND|INTERFACE_VERSION)\w*)\b(?!: usize)',

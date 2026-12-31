@@ -546,6 +546,7 @@ enum igc_state_t {
 	__IGC_TESTING,
 	__IGC_RESETTING,
 	__IGC_DOWN,
+	__IGC_DISABLED,
 };
 
 enum igc_tx_flags {

@@ -32,8 +32,9 @@ struct ane_h16_device {
 	struct ane_h16_boot boot;
 	struct { bool added; unsigned int offs; } genpd[5];
 	struct { void *cpu; size_t size; } heap_tail;
+	unsigned long preload_phys[2];
 	unsigned int powered, rtk, tx_read, tx_write;
-	bool engine_on, attached, rtk_failed, mode_stopped;
+	bool engine_on, sys_on, attached, rtk_failed, mode_stopped;
 	void *pristine_data, *dev, *domain;
 	struct device *dart[3];
 };
@@ -42,7 +43,7 @@ static unsigned int original[3][16];
 static unsigned char source[16], memory[16];
 static unsigned int saves, restores, cycles, attaches, released;
 static bool powered;
-enum failure { NONE, SAVE, CHILD, CYCLE, POWER, RESTORE, ATTACH };
+enum failure { NONE, SAVE, POWER_DOWN, CHILD, CYCLE, POWER, RESTORE, ATTACH };
 static enum failure fault;
 
 static void barrier(void *ctx) { (void)ctx; }
@@ -67,12 +68,15 @@ static int apple_dart_state_restore(struct device *d)
 	return 0;
 }
 
-static void ane_h16_power_down(struct ane_h16_device *h)
+static int ane_h16_power_down(struct ane_h16_device *h)
 {
+	if (fault == POWER_DOWN)
+		return -EBUSY;
 	for (unsigned int i = 1; i < h->powered; i++)
 		if (i != 2 || fault != CHILD)
 			h->genpd[i].offs++;
 	powered = false;
+	return 0;
 }
 
 static int ane_h16_sys_cycle(struct ane_h16_device *h)
@@ -162,6 +166,7 @@ int main(void)
 	run(false, true, true, NONE, 0, 0, 0, 0);
 	run(true, true, true, NONE, 0, 3, 1, 3);
 	run(true, false, true, SAVE, -EIO, 2, 0, 0);
+	run(true, false, true, POWER_DOWN, -EBUSY, 3, 0, 0);
 	run(true, false, true, CHILD, -EIO, 3, 0, 0);
 	run(true, false, true, CYCLE, -EBUSY, 3, 1, 3);
 	run(true, false, true, POWER, -EPERM, 3, 1, 0);

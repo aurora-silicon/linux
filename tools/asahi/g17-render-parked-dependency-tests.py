@@ -20,9 +20,9 @@ Preparation itself, allocation and the firmware are stubs. It checks that a slee
 - fails with the producer's error once a failed replay's fence signals, and not before;
 - gives up at one deadline, and at once when cancelled;
 
-and that the submitting ioctl falls back without waiting, that a busy pair keeps its own bound and
-wake-up, and that an attempt's queued completions are signalled off the device mutex before the
-next wait.
+and that the submitting ioctl falls back without waiting, that a busy pair waits as long as every
+other publication wait and wakes on the render domain, and that an attempt's queued completions
+are signalled off the device mutex before the next wait.
 
 Each `--mutation` restores an old behaviour or drops one part of the rule and must fail.
 """
@@ -66,6 +66,10 @@ def fixture():
     backend = waits + item(submit, 'fn render_with_lease(')
     clock = '\n'.join([
         constant(submit, 'CAPACITY_PAUSE_MIN_NS'), constant(submit, 'CAPACITY_PAUSE_MAX_NS'),
+        constant(submit, 'PUBLICATION_WAIT_NS'),
+        constant(submit, 'LONG_WAIT_NS').replace('crate::g17::job::TIMEOUT_MS',
+                                                  'crate::g17::timeout::POLL_MS'),
+        'static LONG_WAITS: AtomicU64 = AtomicU64::new(0);',
         '#[derive(Default)]', item(submit, 'struct WaitClock {'), item(submit, 'impl WaitClock {'),
         item(submit, 'fn recovery_wait_ns()')])
     queue = '\n'.join(item(compute, signature) for signature in [
@@ -89,7 +93,8 @@ def fixture():
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+macro_rules! pr_info { ($($t:tt)*) => {{ let _ = format!($($t)*); }}; }
 use std::sync::Arc;
 
 pub type Result<T = ()> = std::result::Result<T, i32>;
@@ -331,7 +336,7 @@ pub struct Shared {
 }
 impl Shared { fn queue_events(&self) { REQUESTED.with(|requested| requested.set(true)); } }
 pub struct Context;
-impl Context { fn is_current(&self) -> bool { true } }
+impl Context { fn is_current(&self) -> bool { true } fn id(&self) -> u32 { 0 } }
 
 ''' + clock + r'''
 
@@ -535,12 +540,14 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_pair_keeps_its_own_bound_and_wake_up() {
+    fn a_busy_pair_waits_as_long_as_capacity_and_wakes_on_the_render_domain() {
         let setup = parked(COMPUTE);
         setup.backend.refusal.set(Refusal::Busy);
-        at(rt::WORK_RING_WAIT_NS + 60 * MS, || panic!("a busy pair ends at its deadline"));
+        let bound = g17::preparation::QUEUE_WAIT_NS.min(recovery_wait_ns());
+        assert!(bound > 10 * rt::WORK_RING_WAIT_NS, "a compositor waits out more than one poll");
+        at(bound + 60 * MS, || panic!("a busy pair ends at its deadline"));
         assert_eq!(setup.publish(None), Err(ETIMEDOUT));
-        assert!(now() >= rt::WORK_RING_WAIT_NS);
+        assert!(now() >= bound);
         let (progress, renders) = setup.blocks();
         assert!(progress == 0 && renders != 0, "pair returns signal the render domain");
     }
@@ -569,15 +576,15 @@ MUTATIONS = {
               '                    } else if !sleep {\n                        return Err(FALLBACK);'),
              ('let mut progress = None;', 'let mut progress: Option<u64> = None;')],
     'renewed-clock': [(WAIT, WAIT.replace('&mut parked', '&mut WaitClock::default()'))],
-    'short-bound': [('self.wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?',
-                     'self.wait_deadline(clock, rt::WORK_RING_WAIT_NS)?')],
+    'short-bound': [('const PUBLICATION_WAIT_NS: u64 = crate::g17::preparation::QUEUE_WAIT_NS;',
+                     'const PUBLICATION_WAIT_NS: u64 = rt::WORK_RING_WAIT_NS;')],
     'render-domain': [('self.wait_domain(&self.shared.progress, sample, deadline, packet)',
                        'self.wait_domain(&self.shared.renders, sample, deadline, packet)')],
     'no-event-pass': [('        self.shared.queue_events();\n        self.wait_domain(&self.shared.progress,',
                        '        self.wait_domain(&self.shared.progress,')],
     'ioctl-waits': [('        if !sleep {\n            return Err(FALLBACK);\n        }\n'
-                     '        let deadline = self.wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?;',
-                     '        let deadline = self.wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?;'),
+                     '        let deadline = self.wait_deadline(clock, "compute dependency")?;',
+                     '        let deadline = self.wait_deadline(clock, "compute dependency")?;'),
                     ('                    } else if !sleep {\n                        return Err(FALLBACK);\n'
                      '                    } else if packet.completion.sources().is_some()',
                      '                    } else if packet.completion.sources().is_some()')],

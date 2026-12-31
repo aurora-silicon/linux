@@ -88,6 +88,7 @@ struct apple_mbox {
 	struct apple_mbox_msg rx_deferred;
 	bool rx_deferred_valid;
 	bool rx_flooded;
+	u8 rx_flood_streak;
 
 	/*
 	 * Minimum utilization (uclamp_min) a consumer asked the threaded receive

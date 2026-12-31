@@ -612,6 +612,9 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
 		if (idle && cooling->valid_mc < APPLE_PMP_GATED_HOLD_MC)
 			cooling->valid_ns = now;
 		ret = 0;
+	} else {
+		/* A failed read ends the hold. Require a fresh sample for recovery. */
+		cooling->valid_ns = 0;
 	}
 	apple_pmp_cooling_sample(&cooling->policy, now, *temperature, ret);
 	*governor = atomic_read(&cooling->state);
@@ -651,7 +654,8 @@ int asahi_g16_tvm_enable(struct device *dev)
 	of_node_put(gfx);
 	if (!tvm)
 		return 0;
-	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm")) {
+	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm") &&
+	    !of_device_is_compatible(tvm, "apple,t8122-gfx-tvm")) {
 		of_node_put(tvm);
 		return 0;
 	}
@@ -879,12 +883,33 @@ void asahi_g16_clpc_gpu_put(struct apple_clpc_gpu *gpu)
 	apple_clpc_gpu_put(gpu);
 }
 
-static unsigned int g16_vertex_clustering = 1;
-module_param(g16_vertex_clustering, uint, 0644);
-MODULE_PARM_DESC(g16_vertex_clustering,
-		 "G16: multi-cluster vertex clustering (0=off, 1=32x32 1x, 2=all 1x utiles, 3=all single-layer)");
+static int g16_vertex_clustering = -1;
 
-unsigned int asahi_g16_vertex_clustering(void)
+static int g16_vertex_clustering_set(const char *val,
+				     const struct kernel_param *kp)
+{
+	int v;
+	int ret = kstrtoint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (v < -1 || v > 3)
+		return -EINVAL;
+	WRITE_ONCE(g16_vertex_clustering, v);
+	return 0;
+}
+
+static const struct kernel_param_ops g16_vertex_clustering_ops = {
+	.set = g16_vertex_clustering_set,
+	.get = param_get_int,
+};
+
+module_param_cb(g16_vertex_clustering, &g16_vertex_clustering_ops,
+		&g16_vertex_clustering, 0644);
+MODULE_PARM_DESC(g16_vertex_clustering,
+		 "G16: multi-cluster vertex clustering (-1=per-GPU default, 0=off, 1=32x32 1x, 2=all 1x utiles, 3=all single-layer)");
+
+int asahi_g16_vertex_clustering(void)
 {
 	return READ_ONCE(g16_vertex_clustering);
 }

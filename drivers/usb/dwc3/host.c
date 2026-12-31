@@ -215,6 +215,9 @@ VISIBLE_IF_KUNIT unsigned int dwc3_host_xhci_properties(const struct dwc3 *dwc,
 	if (dwc->xhci_run_in_s2idle)
 		props[prop_idx++] = PROPERTY_ENTRY_BOOL("xhci-run-in-s2idle");
 
+	if (dwc->usb3_hub_no_u1)
+		props[prop_idx++] = PROPERTY_ENTRY_BOOL("xhci-usb3-hub-no-u1");
+
 	return prop_idx;
 }
 EXPORT_SYMBOL_IF_KUNIT(dwc3_host_xhci_properties);
@@ -287,12 +290,16 @@ int dwc3_host_init(struct dwc3 *dwc)
 	return 0;
 err:
 	platform_device_put(xhci);
+	dwc->xhci = NULL;
 	return ret;
 }
 EXPORT_SYMBOL_GPL(dwc3_host_init);
 
 void dwc3_host_exit(struct dwc3 *dwc)
 {
+	if (!dwc->xhci)
+		return;
+
 	if (dwc->sys_wakeup)
 		device_init_wakeup(&dwc->xhci->dev, false);
 

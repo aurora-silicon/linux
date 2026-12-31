@@ -69,7 +69,10 @@ FUNCTIONS = [
     "sio_ring_report_locked",
     "sio_process_report",
     "sio_device_config",
+    "sio_rtkit_shutdown",
     "sio_free_v9_shmem",
+    "sio_free_shmem",
+    "sio_has_sleep_engine_reset",
     "sio_can_runtime_suspend",
     "sio_remove",
     "sio_chan_busy",
@@ -85,16 +88,24 @@ MUTATIONS = {
         "(void)sio;\n\treturn true;",
     ),
     "admit-after-suspend-double-fail": (
-        "\t\tif (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL)) {\n"
-        "\t\t\tdev_err(dev, \"firmware did not come back\\n\");\n"
-        "\t\t\t/*\n"
-        "\t\t\t * Runtime PM returns dev to RPM_ACTIVE on suspend error:\n"
-        "\t\t\t * keep admission closed until RTKit restarts cleanly.\n"
-        "\t\t\t */\n"
-        "\t\t\tWRITE_ONCE(sio->rtk_unavailable, true);\n"
-        "\t\t}",
-        "\t\tif (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL))\n"
-        "\t\t\tdev_err(dev, \"firmware did not come back\\n\");",
+        "\t\tWRITE_ONCE(sio->rtk_unavailable, true);\n"
+        "\t\tgoto restart;",
+        "\t\tgoto restart;",
+    ),
+    "latch-suspend-error": (
+        "\t\t    !apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL))\n"
+        "\t\t\treturn -EBUSY;",
+        "\t\t    !apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL))\n"
+        "\t\t\treturn ret;",
+    ),
+    "keep-crashed-firmware": (
+        "if (!apple_rtkit_is_crashed(sio->rtk) &&\n"
+        "\t\t    !apple_rtkit_sleep_return(",
+        "if (!apple_rtkit_sleep_return(",
+    ),
+    "skip-suspend-restart": (
+        "\tsio_halt_cpu(sio);\n\tsio_resume(dev);\n",
+        "",
     ),
     "skip-rpm-get": (
         "ret = pm_runtime_get_if_active(sio->dev);",
@@ -142,14 +153,30 @@ MUTATIONS = {
         "\t\tmemset(siochan->error_cookies, 0, sizeof(siochan->error_cookies));",
     ),
     "skip-remove-mailbox-off": (
-        "\t\tapple_rtkit_mailbox_off(sio->rtk);\n",
-        "",
+        "\t\tapple_rtkit_mailbox_off(sio->rtk);\n"
+        "\t}\n"
+        "\tfor (i = 0; i < sio->nchannels; i++) {",
+        "\t}\n"
+        "\tfor (i = 0; i < sio->nchannels; i++) {",
     ),
     "skip-remove-shutdown": (
-        "\t\tif (sio->arrays) {\n"
-        "\t\t\tint err = apple_rtkit_shutdown(sio->rtk);",
-        "\t\tif (0 && sio->arrays) {\n"
-        "\t\t\tint err = apple_rtkit_shutdown(sio->rtk);",
+        "\t\tint err = sio_rtkit_shutdown(sio);\n"
+        "\n"
+        "\t\tif (err) {\n"
+        "\t\t\tdev_err(sio->dev,\n"
+        "\t\t\t\t\"SIO shutdown failed: %d; retaining DMA buffers\\n\",\n"
+        "\t\t\t\terr);\n"
+        "\t\t\tsio->rtk_shutdown_failed = true;\n"
+        "\t\t} else {\n"
+        "\t\t\tsio->rtk_stopped = true;\n"
+        "\t\t}",
+        "\t\tif (0) {\n"
+        "\t\t\tint err = sio_rtkit_shutdown(sio);\n"
+        "\t\t\tif (err)\n"
+        "\t\t\t\tsio->rtk_shutdown_failed = true;\n"
+        "\t\t\telse\n"
+        "\t\t\t\tsio->rtk_stopped = true;\n"
+        "\t\t}",
     ),
     "ignore-hib-off": (
         "\tif (READ_ONCE(sio->hib_off))\n"
@@ -232,6 +259,8 @@ def main():
         prelude += "#define SIO_CONFIG_LOCK\n"
     if "bool hib_off;" in sio_src:
         prelude += "#define SIO_HIB_OFF\n"
+    if "static void sio_free_shmem(" in sio_src:
+        prelude += "#define SIO_FREE_SHMEM\n"
     code = prelude + (
         Path(__file__).with_suffix(".c")
         .read_text()

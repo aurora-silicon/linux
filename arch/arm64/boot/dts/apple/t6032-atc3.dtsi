@@ -135,6 +135,8 @@
 		reg-names = "dwc3-core", "dwc3-apple";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1446 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		dr_mode = "otg";
 		usb-role-switch;
 		role-switch-default-mode = "host";

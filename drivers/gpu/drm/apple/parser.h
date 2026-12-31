@@ -58,7 +58,8 @@ struct dcp_parse_ctx {
 	bool pq_dsc;
 	/*
 	 * Safe DSC-required SDR timings may be chosen as the external default
-	 * mode (clocked DSC-capable external pipes; never unclocked engines).
+	 * mode (DSC-capable external pipes; never one that refuses DSC, see
+	 * dcp_unclocked_refuses_dsc()).
 	 */
 	bool dsc_default;
 	/*
@@ -203,6 +204,12 @@ struct dcp_display_mode {
 	 */
 	bool sdr_unsafe;
 	/*
+	 * The timing has SDR color elements and UnsafeColorElementIDs lists
+	 * every one of them, DSC or not: the firmware judges that the link to
+	 * the display cannot carry it. Outside the external SDR path.
+	 */
+	bool sdr_link_unsafe;
+	/*
 	 * The timing's DSCRequiredColorElementIDs lists its default SDR element
 	 * (color_mode_id) or its PQ element. Taken from the timing's own list:
 	 * colors[] keeps only the best DCP_MAX_COLOR_ENTRIES and can drop either.
@@ -252,6 +259,15 @@ struct dimension {
  */
 #define DCP_MAX_TIMING_MODES 1024
 
+/*
+ * The range of a backlight the DCP drives, in nits, as the display's
+ * DisplayAttributes give it (dcp_display_backlight_nits()); a @max_nits of 0
+ * for a display without one.
+ */
+struct dcp_display_backlight {
+	u32 min_nits, max_nits;
+};
+
 int parse(const void *blob, size_t size, struct dcp_parse_ctx *ctx);
 bool dcp_property_complete(const void *blob, size_t received, size_t advertised);
 #if IS_ENABLED(CONFIG_KUNIT)
@@ -289,17 +305,14 @@ int dcp_modes_withdraw(struct apple_dcp *dcp, u64 generation);
 
 int parse_array_count(const struct dcp_parse_ctx *handle, u32 *count);
 
-/* Caller serializes readers against replacement. */
-int replace_modes(struct dcp_parse_ctx *handle,
-		  struct dcp_display_mode **modes, unsigned int *count,
-		  int width_mm, int height_mm, unsigned int notch_height,
-		  bool internal);
 int parse_panel_metadata(struct dcp_parse_ctx *handle, struct dcp_display_metadata *out);
 int parse_panel_product_metadata(struct dcp_parse_ctx *handle,
 				 struct dcp_display_metadata *out);
 int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 			     int *height_mm, bool *backlight_control,
 			     u32 *bl_min, u32 *bl_max);
+struct dcp_display_backlight dcp_display_backlight_nits(bool backlight_control,
+							u32 bl_min, u32 bl_max);
 int parse_epic_service_init(struct dcp_parse_ctx *handle, const char **name,
 			    const char **class, s64 *unit, bool h17p_keys,
 			    bool epic_unit_first);
@@ -366,5 +379,9 @@ struct dcp_timing_id {
 
 int dcp_parse_timing_ids(const void *blob, size_t len, struct dcp_timing_id *out,
 			 unsigned int max);
+
+#ifdef CONFIG_DRM_APPLE_PARSER_KUNIT_TEST
+void *dcp_parser_alloc_string(size_t size);
+#endif
 
 #endif

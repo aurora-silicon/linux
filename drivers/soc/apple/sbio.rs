@@ -286,6 +286,63 @@ fn lockout_record_locked(raw: &[u8; LOCKOUT_RECORD_LEN]) -> bool {
         && u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) == LOCKOUT_LOCKED
 }
 
+/// How a cold restore that left matching unavailable is reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColdRestoreReport {
+    /// Nothing was ever enrolled: no saved master or user catacomb, an empty
+    /// host identity index and no identity listed by the enclave. Matching
+    /// starts after the first enrolment; this is not a failure.
+    NothingEnrolled,
+    /// Something was enrolled (or cannot be ruled out) but did not restore.
+    Unavailable,
+}
+
+/// Every enrolment saves the master catacomb (shared and per-account bag
+/// paths alike) and the shared path also the user catacomb and an index
+/// entry, so all three absent with no identity listed means none was made.
+/// An unreadable catacomb counts as present (`*_absent` is false then).
+fn cold_restore_report(
+    identities: Option<usize>,
+    master_absent: bool,
+    user_absent: bool,
+    indexed: usize,
+) -> ColdRestoreReport {
+    let none_listed = !matches!(identities, Some(n) if n > 0);
+    if none_listed && master_absent && user_absent && indexed == 0 {
+        ColdRestoreReport::NothingEnrolled
+    } else {
+        ColdRestoreReport::Unavailable
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_cold_restore_report)]
+mod cold_restore_report_tests {
+    use super::*;
+    use ColdRestoreReport::{NothingEnrolled, Unavailable};
+
+    #[test]
+    fn fresh_install_is_not_a_failure() {
+        // Fresh install: nothing saved, nothing indexed, the enclave lists
+        // none (or the list is not available yet).
+        assert_eq!(cold_restore_report(Some(0), true, true, 0), NothingEnrolled);
+        assert_eq!(cold_restore_report(None, true, true, 0), NothingEnrolled);
+    }
+
+    #[test]
+    fn saved_or_listed_enrolment_keeps_the_error() {
+        // A saved master or user catacomb, or an indexed print, means an
+        // enrolment exists that did not restore.
+        assert_eq!(cold_restore_report(Some(0), false, true, 0), Unavailable);
+        assert_eq!(cold_restore_report(Some(0), true, false, 0), Unavailable);
+        assert_eq!(cold_restore_report(Some(0), true, true, 1), Unavailable);
+        // The enclave lists an identity although nothing is saved.
+        assert_eq!(cold_restore_report(Some(2), true, true, 0), Unavailable);
+        // Unreadable catacombs are not "absent".
+        assert_eq!(cold_restore_report(None, false, false, 0), Unavailable);
+    }
+}
+
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[::kernel::macros::kunit_tests(apple_sep_touchid_lockout)]
 mod lockout_tests {
@@ -628,6 +685,58 @@ fn admissible_orphan_target(
     if *uuid == [0; bio::UUID_LEN] { return Err(EINVAL); }
     if !listed_linux.contains(uuid) { return Err(ENOENT); }
     Ok(())
+}
+
+/// What to tell the user when the enclave refuses the stored enrolment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RefusedAdvice {
+    /// The OS identity is explicit or Aura's Stage 2 attached the enclave and
+    /// answered its GET_OS_UUID: a refusal here is almost always an identity
+    /// lane mismatch (missing or stale aurora/sep-os-identity on the Stage 1
+    /// ESP). Enrolling again would put new fingerprints in the wrong lane and
+    /// orphan them once the mirror is fixed, so point at the mirror instead.
+    IdentityMirror,
+    /// The kernel itself answered with /chosen/apfs-preboot-uuid: the lane is
+    /// the one enrolment used, so the stored set really is gone.
+    EnrolAgain,
+}
+
+pub(crate) fn refused_enrolment_advice(
+    explicit_identity: bool,
+    stage2_handoff: bool,
+) -> RefusedAdvice {
+    if explicit_identity || stage2_handoff {
+        RefusedAdvice::IdentityMirror
+    } else {
+        RefusedAdvice::EnrolAgain
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_refused_enrolment_advice)]
+mod refused_advice_tests {
+    use super::RefusedAdvice::{EnrolAgain, IdentityMirror};
+    use super::*;
+
+    fn advice(explicit: bool, handoff: bool) -> RefusedAdvice {
+        refused_enrolment_advice(explicit, handoff)
+    }
+
+    #[test]
+    fn explicit_identity_points_at_the_mirror() {
+        assert_eq!(advice(true, false), IdentityMirror);
+    }
+
+    #[test]
+    fn stage2_handoff_points_at_the_mirror() {
+        assert_eq!(advice(false, true), IdentityMirror);
+        assert_eq!(advice(true, true), IdentityMirror);
+    }
+
+    #[test]
+    fn kernel_chosen_identity_without_handoff_says_enrol_again() {
+        assert_eq!(advice(false, false), EnrolAgain);
+    }
 }
 
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
@@ -1451,7 +1560,7 @@ impl SepData {
                 sensor::power_source().name()
             );
         } else if bound {
-            dev_info_ratelimited!(self.dev, "sensor: power via {}\n", sensor::power_source().name());
+            dev_dbg!(self.dev, "sensor: power via {}\n", sensor::power_source().name());
         }
     }
 
@@ -1619,7 +1728,7 @@ impl SepData {
             return;
         };
         match crate::sbio::ProtectedConfig::parse(&raw) {
-            Some(config) => dev_info_ratelimited!(
+            Some(config) => dev_dbg!(
                 self.dev,
                 "sbio: protected unlock for user {}: set={}, effective={}, admits an unlock match {}\n",
                 user.value(),
@@ -2146,6 +2255,12 @@ impl SepData {
         }
     }
 
+    /// True only when the catacomb is provably not saved anywhere (neither its
+    /// own file nor the host store); a read error is not "absent".
+    fn stored_catacomb_absent(&self, kind: u8, what: &CStr) -> bool {
+        matches!(self.read_stored(kind, what), Ok(None))
+    }
+
     fn save_all_components(&self, user: crate::sbio::UserId) -> bool {
         if self.bio_subject.lock().is_some() {
             return self.save_bag_user_components(user);
@@ -2422,7 +2537,7 @@ impl SepData {
             match result {
                 Ok(done) if done.status.is_ok()
                     && (self.profile.nonce_session || done.payload.is_empty()) => {
-                    dev_info_ratelimited!(self.dev, "sbio: communication initialization accepted\n");
+                    dev_dbg!(self.dev, "sbio: communication initialization accepted\n");
                 }
                 Ok(done) => {
                     self.sbio_ready.store(false, Relaxed);
@@ -2731,7 +2846,7 @@ impl SepData {
         // capture.
         if ok && !sensor::irq_available() {
             if sensor::irq_setup() {
-                dev_info_ratelimited!(self.dev, "sensor: data-ready interrupt configured\n");
+                dev_dbg!(self.dev, "sensor: data-ready interrupt configured\n");
             } else {
                 dev_err_ratelimited!(
                     self.dev,
@@ -2928,25 +3043,27 @@ impl SepData {
                 "Touch ID: the persisted identity keybag did not recover\n"
             );
             // Only the 13.5 key store records the UUID it generated. An M2
-            // Pro/Max uses it before system firmware 26.3 and variant 5 after.
+            // Pro/Max uses it through system firmware 26.3 and variant 5 after.
             if self.profile.key_store == profile::KeyStore::Variant5
                 && stored.uuid_provenance() == crate::keybag::UuidProvenance::AsGenerated
             {
                 dev_err_ratelimited!(
                     self.dev,
-                    "Touch ID: the keybag was made by the 13.5 key store, but this enclave speaks variant 5; if macOS was updated past 26.2, start Touch ID over (install-aurora-sep.sh --reset-touchid) and enrol again\n"
+                    "Touch ID: the keybag was made by the 13.5 key store, but this enclave speaks variant 5; if macOS was updated past 26.3, start Touch ID over (install-aurora-sep.sh --reset-touchid) and enrol again\n"
                 );
             }
-            // Only the variant-5 key store records the UUID read back from
-            // the bag on a warm-registration Mac. Firmware that selects the
-            // 13.5 key store for a bag variant 5 made is worth a report.
+            // On a warm-registration Mac the UUID read back from the bag is
+            // recorded by the variant-5 key store, and by the 13.5 one only
+            // after it refused to keep a bag (see crate::identity_create).
+            // Firmware that selects the 13.5 key store for a bag variant 5
+            // made is worth a report.
             if matches!(self.profile.key_store, profile::KeyStore::Sepos13 { .. })
                 && self.profile.bootstrap == profile::Bootstrap::WarmRegister
                 && stored.uuid_provenance() == crate::keybag::UuidProvenance::ReadBackFromBag
             {
                 dev_err_ratelimited!(
                     self.dev,
-                    "Touch ID: the keybag was made by the variant-5 key store, but this firmware selects the 13.5 one; please report this with the \"M2 Pro/Max on system firmware\" line\n"
+                    "Touch ID: failed to load the host-stored keybag (created either by the 13.5 fallback or by the variant-5 key store; if on M2 Pro/Max, please report this with the \"M2 Pro/Max on system firmware\" line)\n"
                 );
             }
             diag::keybag(diag::Keybag::Failed);
@@ -4326,7 +4443,7 @@ impl SepData {
             self.profile.nonce_session,
             matches!(self.profile.key_store, profile::KeyStore::Sepos13 { .. }),
         );
-        dev_info_ratelimited!(
+        dev_dbg!(
             self.dev,
             "sbio: registering sensor at bring-up stage {}{}\n",
             stage,
@@ -4873,10 +4990,18 @@ impl SepData {
                 Some(0) if self.stored_set_refused.load(Relaxed) => {
                     self.templates_restored.store(false, Relaxed);
                     diag::restore(diag::Restore::Refused);
-                    dev_err_ratelimited!(
-                        self.dev,
-                        "Touch ID: the enclave refused the stored enrolment; it cannot be restored and has to be enrolled again\n"
-                    );
+                    let explicit = module_parameters::os_uuid_hi.value() != 0
+                        || module_parameters::os_uuid_lo.value() != 0;
+                    match refused_enrolment_advice(explicit, self.handoff.is_some()) {
+                        RefusedAdvice::IdentityMirror => dev_err_ratelimited!(
+                            self.dev,
+                            "Touch ID: the enclave refused the stored enrolment, most likely because the OS identity it was given does not match the one it was enrolled under (aurora/sep-os-identity on the Stage 1 ESP); do NOT enrol again, that would orphan the stored fingerprints: run 'systemctl start aurora-sep-identity-mirror.service' as root and reboot\n"
+                        ),
+                        RefusedAdvice::EnrolAgain => dev_err_ratelimited!(
+                            self.dev,
+                            "Touch ID: the enclave refused the stored enrolment; it cannot be restored and has to be enrolled again\n"
+                        ),
+                    }
                 }
                 Some(0) => {
                     self.templates_restored.store(false, Relaxed);
@@ -5546,7 +5671,7 @@ impl SepData {
             let user = (msg.msg0 >> proto::MSG_DATA_SHIFT) as u32;
             let count = (msg.msg0 >> proto::MSG_TYPE_SHIFT) as u16;
             let plural = if count == 1 { "y" } else { "ies" };
-            dev_info_ratelimited!(
+            dev_dbg!(
                 self.dev,
                 "sbio: user {} now has {} enrolled identit{} in the enclave\n",
                 user,
@@ -5554,7 +5679,7 @@ impl SepData {
                 plural
             );
         } else if marker == SBIO_NOTIFY_DEVICE_LIST {
-            dev_info_ratelimited!(self.dev, "sbio: the enclave's biometric device list changed\n");
+            dev_dbg!(self.dev, "sbio: the enclave's biometric device list changed\n");
         } else if marker < transfer::MARKER_FIRST {
             dev_info_ratelimited!(self.dev, "sbio: unhandled notification, tag {:#04x}\n", marker);
         }
@@ -5635,10 +5760,10 @@ impl SepData {
         self.bio_lock_state_seq.fetch_add(1, Relaxed);
         let lockout = if state & LOCK_STATE_NEEDS_PASSWORD != 0 { "set" } else { "clear" };
         let n = lock_state_names(state);
-        // The enclave repeats a user's state after each query; log each
-        // user's state when it changes, and a repeat only at debug level.
+        // The enclave repeats a user's state after each query; distinguish
+        // state transitions from repeats in debug output.
         if self.lock_state_changed(word) {
-            dev_info_ratelimited!(
+            dev_dbg!(
                 self.dev,
                 "sbio: lock state of user {} is {:#06x} (lockout {}:{}{}{}{}{}{}{})\n",
                 user,
@@ -5924,6 +6049,7 @@ impl SepData {
                 guard.abort();
                 let _ = guard.take_done();
                 drop(guard);
+                self.left_unanswered.store(true, Relaxed);
                 return Err(ETIMEDOUT);
             }
             // A reply wait sleeps uninterruptibly: with a signal pending an
@@ -6024,6 +6150,7 @@ impl SepData {
             }
             if remaining == 0 {
                 drop(guard);
+                self.left_unanswered.store(true, Relaxed);
                 return Err(ETIMEDOUT);
             }
             // A reply wait sleeps uninterruptibly: with a signal pending an
@@ -6056,18 +6183,7 @@ impl SepData {
         slot: &Mutex<Option<shim::BioChardev>>,
         register: impl FnOnce() -> Result<shim::BioChardev>,
     ) -> Result<bool> {
-        if slot.lock().is_some() {
-            return Ok(false);
-        }
-        let dev = register()?;
-        let mut guard = slot.lock();
-        if guard.is_some() || self.shutting_down.load(Relaxed) {
-            drop(guard);
-            drop(dev);
-            return Ok(false);
-        }
-        *guard = Some(dev);
-        Ok(true)
+        crate::publish_slot(slot, &self.shutting_down, register)
     }
 
     pub(crate) fn register_bio(&self) -> Result<()> {
@@ -7295,6 +7411,7 @@ impl SepData {
     }
 
     fn bio_attest(&self, arg: usize) -> Result<bio::Handled> {
+        bio::require_admin()?;
         let user = kernel::uaccess::UserPtr::from_addr(arg);
         let req: bio::Attest =
             kernel::uaccess::UserSlice::new(user, core::mem::size_of::<bio::Attest>())
@@ -7359,10 +7476,10 @@ impl SepData {
         let match_context = crate::sbio::UserId::new(SBIO_PROBE_USER_ID)
             .map(|user| self.establish_scrd_match_context(user))
             .unwrap_or(false);
-        dev_info_ratelimited!(self.dev, "sbio: pre-restore special unlock {}, SCRD match context {}\n", unlocked, match_context);
+        dev_dbg!(self.dev, "sbio: pre-restore special unlock {}, SCRD match context {}\n", unlocked, match_context);
 
         let restored = self.restore_all_components();
-        dev_info_ratelimited!(self.dev, "sbio: cold-match preparation {}, component restore {}\n", prepared, restored);
+        dev_dbg!(self.dev, "sbio: cold-match preparation {}, component restore {}\n", prepared, restored);
         // Restore can replace the credential and the device's identity view.
         // Refresh both after loading J700's persistent components, before
         // admitting a verify operation.
@@ -7389,13 +7506,25 @@ impl SepData {
             self.device_view_synced.store(false, Relaxed);
         }
         if !candidate {
-            dev_err_ratelimited!(
-                self.dev,
-                "matching unavailable this boot: cold-match preparation, SCRD credential, Catacomb restore, or identity proof did not complete; template state is unproven\n"
+            let report = cold_restore_report(
+                identities,
+                self.stored_catacomb_absent(PRIVATE_TYPE_CATACOMB_MASTER, c"master catacomb"),
+                self.stored_catacomb_absent(PRIVATE_TYPE_CATACOMB_USER, c"user catacomb"),
+                self.bio_index.lock().total(),
             );
+            match report {
+                ColdRestoreReport::NothingEnrolled => dev_info_ratelimited!(
+                    self.dev,
+                    "no fingerprints enrolled yet; Touch ID matching starts after the first enrolment\n"
+                ),
+                ColdRestoreReport::Unavailable => dev_err_ratelimited!(
+                    self.dev,
+                    "matching unavailable this boot: cold-match preparation, SCRD credential, Catacomb restore, or identity proof did not complete; template state is unproven\n"
+                ),
+            }
             return;
         }
-        dev_info_ratelimited!(self.dev, "sbio: cold restore candidate ready; waiting for device-view proof\n");
+        dev_dbg!(self.dev, "sbio: cold restore candidate ready; waiting for device-view proof\n");
 
     }
 
@@ -7443,7 +7572,7 @@ impl SepData {
             return false;
         };
         material.snapshot_identity = Some(identity);
-        dev_info_ratelimited!(self.dev, "sks: snapshot identity bound to recovered and designated bag; generated lookup {}\n", generated_lookup);
+        dev_dbg!(self.dev, "sks: snapshot identity bound to recovered and designated bag; generated lookup {}\n", generated_lookup);
 
         true
     }
@@ -7515,7 +7644,7 @@ impl SepData {
             dev_warn_ratelimited!(self.dev, "sbio: identity list unavailable {}\n", when);
             return None;
         };
-        dev_info_ratelimited!(self.dev, "sbio: identity count {} {}\n", count, when);
+        dev_dbg!(self.dev, "sbio: identity count {} {}\n", count, when);
         Some(count)
     }
 

@@ -352,14 +352,22 @@ static void m1pmu_test_hw_map_m4(struct kunit *test)
 	struct arm_pmu *pmu = m1pmu_test_pmu(test, "apple,t6040-pmu");
 
 	KUNIT_EXPECT_EQ(test, m1pmu_test_map(test, pmu, PERF_TYPE_HARDWARE,
-					     PERF_COUNT_HW_CPU_CYCLES), 0x02);
+					     PERF_COUNT_HW_CPU_CYCLES), 0x011);
 	KUNIT_EXPECT_EQ(test, m1pmu_test_map(test, pmu, PERF_TYPE_HARDWARE,
-					     PERF_COUNT_HW_INSTRUCTIONS), 0x08);
+					     PERF_COUNT_HW_INSTRUCTIONS), 0x008);
 	KUNIT_EXPECT_EQ(test, m1pmu_test_map(test, pmu, PERF_TYPE_HARDWARE,
 					     PERF_COUNT_HW_BRANCH_INSTRUCTIONS),
-			0x21);
+			0x021);
 	KUNIT_EXPECT_EQ(test, m1pmu_test_map(test, pmu, PERF_TYPE_HARDWARE,
-					     PERF_COUNT_HW_BRANCH_MISSES), 0x22);
+					     PERF_COUNT_HW_BRANCH_MISSES), 0x022);
+	KUNIT_EXPECT_EQ(test,
+			m1pmu_test_map(test, pmu, PERF_TYPE_HARDWARE,
+				       PERF_COUNT_HW_STALLED_CYCLES_FRONTEND),
+			0x023);
+	KUNIT_EXPECT_EQ(test,
+			m1pmu_test_map(test, pmu, PERF_TYPE_HARDWARE,
+				       PERF_COUNT_HW_STALLED_CYCLES_BACKEND),
+			0x024);
 }
 
 static void m1pmu_test_hw_map_t6050(struct kunit *test)
@@ -380,24 +388,34 @@ static void m1pmu_test_hw_map_t6050(struct kunit *test)
 /* Generic events with no mapping, and out-of-range configs. */
 static void m1pmu_test_hw_map_unsupported(struct kunit *test)
 {
-	static const u64 unmapped[] = {
+	static const u64 always_unmapped[] = {
 		PERF_COUNT_HW_CACHE_REFERENCES,
 		PERF_COUNT_HW_CACHE_MISSES,
 		PERF_COUNT_HW_BUS_CYCLES,
+		PERF_COUNT_HW_REF_CPU_CYCLES,
+	};
+	static const u64 stall_events[] = {
 		PERF_COUNT_HW_STALLED_CYCLES_FRONTEND,
 		PERF_COUNT_HW_STALLED_CYCLES_BACKEND,
-		PERF_COUNT_HW_REF_CPU_CYCLES,
 	};
 	unsigned int i, j;
 
 	for (i = 0; i < ARRAY_SIZE(m1pmu_test_variants); i++) {
-		struct arm_pmu *pmu =
-			m1pmu_test_pmu(test, m1pmu_test_variants[i].compat);
+		const struct m1pmu_test_variant *v = &m1pmu_test_variants[i];
+		struct arm_pmu *pmu = m1pmu_test_pmu(test, v->compat);
 
-		for (j = 0; j < ARRAY_SIZE(unmapped); j++)
+		for (j = 0; j < ARRAY_SIZE(always_unmapped); j++)
 			KUNIT_EXPECT_EQ(test,
-					m1pmu_test_hw(test, pmu, unmapped[j]),
+					m1pmu_test_hw(test, pmu,
+						      always_unmapped[j]),
 					-ENOENT);
+		if (v->map_event != m4_pmu_map_event) {
+			for (j = 0; j < ARRAY_SIZE(stall_events); j++)
+				KUNIT_EXPECT_EQ(test,
+						m1pmu_test_hw(test, pmu,
+							      stall_events[j]),
+						-ENOENT);
+		}
 		KUNIT_EXPECT_EQ(test, m1pmu_test_hw(test, pmu, PERF_COUNT_HW_MAX),
 				-EINVAL);
 		/* A type that is neither generic nor this PMU's. */
@@ -408,31 +426,45 @@ static void m1pmu_test_hw_map_unsupported(struct kunit *test)
 }
 
 /*
- * Generic cache events. Only the L1D read miss may ever be mapped (it is
- * the one event with a known counter on every core), so leave it out.
+ * Generic cache events. M4 maps L1D, L1I, DTLB, ITLB and BPU events;
+ * other variants map at most L1D read misses.
  */
 static void m1pmu_test_cache_map(struct kunit *test)
 {
-	static const u64 unmapped[] = {
+	static const u64 always_unmapped[] = {
+		M1PMU_CACHE(LL, READ, MISS),
+		M1PMU_CACHE(NODE, PREFETCH, MISS),
+	};
+	static const u64 m4_only_mapped[] = {
 		M1PMU_CACHE(L1D, READ, ACCESS),
 		M1PMU_CACHE(L1D, WRITE, MISS),
 		M1PMU_CACHE(L1I, READ, MISS),
-		M1PMU_CACHE(LL, READ, MISS),
+		M1PMU_CACHE(DTLB, READ, ACCESS),
 		M1PMU_CACHE(DTLB, READ, MISS),
 		M1PMU_CACHE(ITLB, READ, MISS),
 		M1PMU_CACHE(BPU, READ, ACCESS),
-		M1PMU_CACHE(NODE, PREFETCH, MISS),
+		M1PMU_CACHE(BPU, READ, MISS),
 	};
 	unsigned int i, j;
 
 	for (i = 0; i < ARRAY_SIZE(m1pmu_test_variants); i++) {
-		struct arm_pmu *pmu =
-			m1pmu_test_pmu(test, m1pmu_test_variants[i].compat);
+		const struct m1pmu_test_variant *v = &m1pmu_test_variants[i];
+		struct arm_pmu *pmu = m1pmu_test_pmu(test, v->compat);
 
-		for (j = 0; j < ARRAY_SIZE(unmapped); j++)
+		for (j = 0; j < ARRAY_SIZE(always_unmapped); j++)
 			KUNIT_EXPECT_EQ(test,
-					m1pmu_test_cache(test, pmu, unmapped[j]),
+					m1pmu_test_cache(test, pmu,
+							 always_unmapped[j]),
 					-ENOENT);
+		for (j = 0; j < ARRAY_SIZE(m4_only_mapped); j++) {
+			int mapped = m1pmu_test_cache(test, pmu,
+						      m4_only_mapped[j]);
+
+			if (v->map_event == m4_pmu_map_event)
+				KUNIT_EXPECT_GE(test, mapped, 0);
+			else
+				KUNIT_EXPECT_EQ(test, mapped, -ENOENT);
+		}
 		KUNIT_EXPECT_EQ(test,
 				m1pmu_test_cache(test, pmu,
 						 PERF_COUNT_HW_CACHE_MAX),
@@ -759,28 +791,35 @@ static void m1pmu_test_m3(struct kunit *test)
 	}
 }
 
-/* M4: cycles only on 0, instructions on 1 or 2-7, the rest on 2-7. */
+/* M4: cycles on 0 or 2-7, instructions on 1 or 2-7, ALU/SIMD-ALU on 7 only. */
 static void m1pmu_test_m4_affinity(struct kunit *test)
 {
 	struct arm_pmu *pmu = m1pmu_test_pmu(test, "apple,t8140-pmu");
 	struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
 	unsigned int i;
 
-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x02), 0);
-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x02), -EAGAIN);
-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x08), 1);
-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x08), 2);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x011), 0);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x011), 2);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x008), 1);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x008), 3);
 
-	/* 16-bit selectors: 0x1008 is not INST_ALL. */
-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x1008), 3);
-	/* The M1 RETIRE_UOP pin to counter 7 does not apply here. */
-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x01), 4);
+	/* Counter-7-only events take 7 and refuse a second one. */
+	for (i = 0; i < ARRAY_SIZE(m4_pmu_pmc7_events); i++)
+		KUNIT_EXPECT_EQ(test,
+				m4_pmu_event_affinity(m4_pmu_pmc7_events[i]),
+				BIT(7));
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x0897), 7);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x089a), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x089f), -EAGAIN);
 
-	for (i = 5; i <= 7; i++)
-		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x03), i);
+	/* 16-bit selectors: 0x1008 is not INST_ALL; INST_LDST works on 2-7. */
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x1008), 4);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x089b), 5);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x05a3), 6);
+
 	/* Counters 8 and 9 are never handed out. */
-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x03), -EAGAIN);
-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x08), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x05a3), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x0008), -EAGAIN);
 	KUNIT_EXPECT_FALSE(test, test_bit(8, cpuc->used_mask));
 	KUNIT_EXPECT_FALSE(test, test_bit(9, cpuc->used_mask));
 }
@@ -855,7 +894,7 @@ static void m1pmu_test_t8152_affinity(struct kunit *test)
 /* The 2-7 and 7-only lists must not overlap, or the order would matter. */
 static bool m1pmu_test_in_pmc2_7(unsigned int event)
 {
-	return t6050_pmu_event_in(t6050_pmu_pmc2_7_events,
+	return apple_pmu_event_in(t6050_pmu_pmc2_7_events,
 				  ARRAY_SIZE(t6050_pmu_pmc2_7_events), event);
 }
 
@@ -920,11 +959,18 @@ static void m1pmu_test_pmuv3_map(struct kunit *test)
 			-EOPNOTSUPP);
 
 	KUNIT_EXPECT_EQ(test, m4->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_CPU_CYCLES),
-			0x02);
+			0x011);
 	KUNIT_EXPECT_EQ(test, m4->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_INST_RETIRED),
-			0x08);
+			0x008);
 	KUNIT_EXPECT_EQ(test, m4->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_BR_RETIRED),
-			0x21);
+			0x021);
+	KUNIT_EXPECT_EQ(test,
+			m4->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_BR_MIS_PRED_RETIRED),
+			0x022);
+	KUNIT_EXPECT_EQ(test, m4->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_L1D_CACHE),
+			0x004);
+	KUNIT_EXPECT_EQ(test, m4->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_STALL_BACKEND),
+			0x024);
 
 	KUNIT_EXPECT_EQ(test, m5->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_CPU_CYCLES),
 			0x011);
@@ -948,9 +994,11 @@ static void m1pmu_test_pmuv3_map(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, test_bit(ARMV8_PMUV3_PERFCTR_BR_MIS_PRED_RETIRED,
 					 m1->pmceid_bitmap));
 	KUNIT_EXPECT_EQ(test, bitmap_weight(m4->pmceid_bitmap,
-					    ARMV8_PMUV3_MAX_COMMON_EVENTS), 3);
-	KUNIT_EXPECT_FALSE(test, test_bit(ARMV8_PMUV3_PERFCTR_BR_MIS_PRED_RETIRED,
-					  m4->pmceid_bitmap));
+					    ARMV8_PMUV3_MAX_COMMON_EVENTS), 17);
+	KUNIT_EXPECT_TRUE(test, test_bit(ARMV8_PMUV3_PERFCTR_BR_MIS_PRED_RETIRED,
+					 m4->pmceid_bitmap));
+	KUNIT_EXPECT_TRUE(test, test_bit(ARMV8_PMUV3_PERFCTR_STALL_FRONTEND,
+					 m4->pmceid_bitmap));
 	KUNIT_EXPECT_EQ(test, bitmap_weight(m5->pmceid_bitmap,
 					    ARMV8_PMUV3_MAX_COMMON_EVENTS), 4);
 	KUNIT_EXPECT_TRUE(test, bitmap_empty(m1->pmceid_ext_bitmap,
@@ -1027,7 +1075,17 @@ static void m1pmu_test_sysfs(struct kunit *test)
 	m1pmu_test_expect_show(test, &m3_pmu_events_attr_group, "branches",
 			       "");
 	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
-			       "l1d-load-misses", "event=0x0003\n");
+			       "cycles", "event=0x0011\n");
+	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
+			       "l1d-load-misses", "event=0x05a3\n");
+	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
+			       "l1d-cache-refill", "event=0x0003\n");
+	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
+			       "loads", "event=0x0895\n");
+	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
+			       "l1i-cache-misses", "event=0x4006\n");
+	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
+			       "inst-int-alu", "event=0x0897\n");
 	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
 			       "branch-misses", "event=0x0022\n");
 	m1pmu_test_expect_show(test, &t6050_pmu_events_attr_group,
@@ -1072,6 +1130,242 @@ static void m1pmu_test_sysfs_events_round_trip(struct kunit *test)
 	}
 }
 
+struct m1pmu_irq_test_ctx {
+	u64 overflow;
+	unsigned int stop_calls;
+	unsigned int start_calls;
+	unsigned int clear_iact_calls;
+	unsigned int update_calls[M1_PMU_NR_COUNTERS];
+	unsigned int set_period_calls[M1_PMU_NR_COUNTERS];
+	unsigned int overflow_calls[M1_PMU_NR_COUNTERS];
+	int set_period_ret[M1_PMU_NR_COUNTERS];
+	u64 sample_period[M1_PMU_NR_COUNTERS];
+	struct pt_regs *sample_regs[M1_PMU_NR_COUNTERS];
+	struct perf_event *stop_on_overflow;
+	bool running;
+};
+
+static struct m1pmu_irq_test_ctx *m1pmu_irq_ctx;
+
+static u64 m1pmu_test_read_overflow(void)
+{
+	return m1pmu_irq_ctx->overflow;
+}
+
+static void m1pmu_test_clear_iact(void)
+{
+	m1pmu_irq_ctx->clear_iact_calls++;
+}
+
+static void m1pmu_test_pmu_stop(struct arm_pmu *cpu_pmu)
+{
+	m1pmu_irq_ctx->stop_calls++;
+	m1pmu_irq_ctx->running = false;
+}
+
+static void m1pmu_test_pmu_start(struct arm_pmu *cpu_pmu)
+{
+	m1pmu_irq_ctx->start_calls++;
+	m1pmu_irq_ctx->running = true;
+}
+
+static u64 m1pmu_test_event_update(struct perf_event *event)
+{
+	m1pmu_irq_ctx->update_calls[event->hw.idx]++;
+	return 0;
+}
+
+static int m1pmu_test_event_set_period(struct perf_event *event)
+{
+	int idx = event->hw.idx;
+
+	m1pmu_irq_ctx->set_period_calls[idx]++;
+	return m1pmu_irq_ctx->set_period_ret[idx];
+}
+
+static int m1pmu_test_event_overflow(struct perf_event *event,
+				     struct perf_sample_data *data,
+				     struct pt_regs *regs)
+{
+	int idx = event->hw.idx;
+
+	m1pmu_irq_ctx->overflow_calls[idx]++;
+	m1pmu_irq_ctx->sample_period[idx] = data->period;
+	m1pmu_irq_ctx->sample_regs[idx] = regs;
+	if (m1pmu_irq_ctx->stop_on_overflow)
+		m1pmu_irq_ctx->stop_on_overflow->hw.state |= PERF_HES_STOPPED;
+	return 0;
+}
+
+static const struct m1_pmu_irq_ops m1pmu_test_irq_ops = {
+	.read_overflow		= m1pmu_test_read_overflow,
+	.clear_iact		= m1pmu_test_clear_iact,
+	.event_update		= m1pmu_test_event_update,
+	.event_set_period	= m1pmu_test_event_set_period,
+	.event_overflow		= m1pmu_test_event_overflow,
+};
+
+static struct perf_event *m1pmu_test_slot_event(struct kunit *test,
+						struct arm_pmu *pmu,
+						struct pmu_hw_events *cpuc,
+						int idx, int state,
+						u64 last_period)
+{
+	struct perf_event *event;
+
+	event = m1pmu_test_event(test, pmu, PERF_TYPE_RAW, 0x02);
+	event->hw.idx = idx;
+	event->hw.state = state;
+	event->hw.last_period = last_period;
+	cpuc->events[idx] = event;
+	return event;
+}
+
+/* Only active events whose overflow bit is set in PMSR are updated. */
+static void m1pmu_test_handle_irq_filters_overflow(struct kunit *test)
+{
+	struct arm_pmu *pmu = m1pmu_test_pmu(test, "apple,firestorm-pmu");
+	struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
+	struct m1pmu_irq_test_ctx ctx = { .running = true };
+	struct pt_regs regs = { };
+	irqreturn_t ret;
+
+	pmu->stop = m1pmu_test_pmu_stop;
+	pmu->start = m1pmu_test_pmu_start;
+
+	m1pmu_test_slot_event(test, pmu, cpuc, 0, 0, 10000);
+	m1pmu_test_slot_event(test, pmu, cpuc, 1, 0, 50000);
+	m1pmu_test_slot_event(test, pmu, cpuc, 2,
+			      PERF_HES_STOPPED | PERF_HES_UPTODATE, 20000);
+	ctx.set_period_ret[0] = 1;
+	ctx.set_period_ret[1] = 1;
+	ctx.set_period_ret[2] = 1;
+	ctx.overflow = BIT_ULL(0) | BIT_ULL(2) | BIT_ULL(3);
+
+	m1pmu_irq_ctx = &ctx;
+	ret = __m1_pmu_handle_irq(pmu, cpuc, &regs, &m1pmu_test_irq_ops);
+	m1pmu_irq_ctx = NULL;
+
+	KUNIT_EXPECT_EQ(test, ret, IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.clear_iact_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, ctx.running);
+
+	KUNIT_EXPECT_EQ(test, ctx.update_calls[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx.set_period_calls[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx.overflow_calls[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx.sample_period[0], 10000ULL);
+	KUNIT_EXPECT_PTR_EQ(test, ctx.sample_regs[0], &regs);
+
+	/* Non-overflowed active counter and stopped counter stay untouched. */
+	KUNIT_EXPECT_EQ(test, ctx.update_calls[1], 0U);
+	KUNIT_EXPECT_EQ(test, ctx.set_period_calls[1], 0U);
+	KUNIT_EXPECT_EQ(test, ctx.overflow_calls[1], 0U);
+	KUNIT_EXPECT_EQ(test, ctx.update_calls[2], 0U);
+	KUNIT_EXPECT_EQ(test, ctx.set_period_calls[2], 0U);
+	KUNIT_EXPECT_EQ(test, ctx.overflow_calls[2], 0U);
+}
+
+/* Spurious, empty-slot, stopped-slot, or out-of-mask overflows return IRQ_NONE. */
+static void m1pmu_test_handle_irq_no_active_overflow(struct kunit *test)
+{
+	static const u64 masks[] = {
+		0,
+		BIT_ULL(2),
+		BIT_ULL(3),
+		BIT_ULL(8) | BIT_ULL(9),
+	};
+	unsigned int i, slot;
+
+	for (i = 0; i < ARRAY_SIZE(masks); i++) {
+		struct arm_pmu *pmu = m1pmu_test_pmu(test, "apple,t8140-pmu");
+		struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
+		struct m1pmu_irq_test_ctx ctx = { };
+		struct pt_regs regs = { };
+		irqreturn_t ret;
+
+		pmu->stop = m1pmu_test_pmu_stop;
+		pmu->start = m1pmu_test_pmu_start;
+
+		m1pmu_test_slot_event(test, pmu, cpuc, 1, 0, 1000);
+		m1pmu_test_slot_event(test, pmu, cpuc, 2,
+				      PERF_HES_STOPPED, 1000);
+		m1pmu_test_slot_event(test, pmu, cpuc, 8, 0, 1000);
+		ctx.overflow = masks[i];
+
+		m1pmu_irq_ctx = &ctx;
+		ret = __m1_pmu_handle_irq(pmu, cpuc, &regs,
+					  &m1pmu_test_irq_ops);
+		m1pmu_irq_ctx = NULL;
+
+		KUNIT_EXPECT_EQ_MSG(test, ret, IRQ_NONE, "mask 0x%llx",
+				    masks[i]);
+		KUNIT_EXPECT_EQ(test, ctx.clear_iact_calls, 1U);
+		KUNIT_EXPECT_EQ(test, ctx.stop_calls, 0U);
+		KUNIT_EXPECT_EQ(test, ctx.start_calls, 0U);
+		KUNIT_EXPECT_FALSE(test, ctx.running);
+		for (slot = 0; slot < M1_PMU_NR_COUNTERS; slot++) {
+			KUNIT_EXPECT_EQ(test, ctx.update_calls[slot], 0U);
+			KUNIT_EXPECT_EQ(test, ctx.set_period_calls[slot], 0U);
+			KUNIT_EXPECT_EQ(test, ctx.overflow_calls[slot], 0U);
+		}
+	}
+}
+
+/* Mid-period reload and sibling throttling during a multi-counter PMI. */
+static void m1pmu_test_handle_irq_multi_and_throttle(struct kunit *test)
+{
+	struct arm_pmu *pmu = m1pmu_test_pmu(test, "apple,icestorm-pmu");
+	struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
+	struct m1pmu_irq_test_ctx ctx = { .running = true };
+	struct perf_event *ev_b;
+	struct pt_regs regs = { };
+	irqreturn_t ret;
+
+	pmu->stop = m1pmu_test_pmu_stop;
+	pmu->start = m1pmu_test_pmu_start;
+
+	/* Overflowed counter whose period is not yet exhausted still handles IRQ. */
+	m1pmu_test_slot_event(test, pmu, cpuc, 0, 0, 10000);
+	ctx.set_period_ret[0] = 0;
+	ctx.overflow = BIT_ULL(0);
+
+	m1pmu_irq_ctx = &ctx;
+	ret = __m1_pmu_handle_irq(pmu, cpuc, &regs, &m1pmu_test_irq_ops);
+	m1pmu_irq_ctx = NULL;
+
+	KUNIT_EXPECT_EQ(test, ret, IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.clear_iact_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.update_calls[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx.set_period_calls[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx.overflow_calls[0], 0U);
+
+	/* If counter 0's overflow handler stops counter 1, skip counter 1. */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.running = true;
+	ev_b = m1pmu_test_slot_event(test, pmu, cpuc, 1, 0, 20000);
+	ctx.set_period_ret[0] = 1;
+	ctx.set_period_ret[1] = 1;
+	ctx.stop_on_overflow = ev_b;
+	ctx.overflow = BIT_ULL(0) | BIT_ULL(1);
+
+	m1pmu_irq_ctx = &ctx;
+	ret = __m1_pmu_handle_irq(pmu, cpuc, &regs, &m1pmu_test_irq_ops);
+	m1pmu_irq_ctx = NULL;
+
+	KUNIT_EXPECT_EQ(test, ret, IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.update_calls[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx.overflow_calls[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx.update_calls[1], 0U);
+	KUNIT_EXPECT_EQ(test, ctx.set_period_calls[1], 0U);
+	KUNIT_EXPECT_EQ(test, ctx.overflow_calls[1], 0U);
+}
+
 static struct kunit_case m1pmu_test_cases[] = {
 	KUNIT_CASE(m1pmu_test_match_table_complete),
 	KUNIT_CASE_PARAM(m1pmu_test_variant_init,
@@ -1102,6 +1396,9 @@ static struct kunit_case m1pmu_test_cases[] = {
 	KUNIT_CASE(m1pmu_test_pmuv3_placeable),
 	KUNIT_CASE(m1pmu_test_sysfs),
 	KUNIT_CASE(m1pmu_test_sysfs_events_round_trip),
+	KUNIT_CASE(m1pmu_test_handle_irq_filters_overflow),
+	KUNIT_CASE(m1pmu_test_handle_irq_no_active_overflow),
+	KUNIT_CASE(m1pmu_test_handle_irq_multi_and_throttle),
 	{}
 };
 

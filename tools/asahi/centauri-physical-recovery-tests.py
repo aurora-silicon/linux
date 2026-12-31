@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise N1 recovery with reset-hidden old PCI objects and retained DMA.
 
-Extract 16 production functions from this checkout; PCI core, provider hardware
+Extract production functions from this checkout; PCI core, provider hardware
 and scheduling are mocks. Negative controls must compile and fail a C assertion.
 This tests teardown/worker ownership, not physical sleep or fresh firmware boot.
 """
@@ -37,15 +37,9 @@ EDITS = {
     'unordered-pm-notifier': ('.priority = -1,', '.priority = 0,'),
     'host-reset-reused': ('force_recycle || reset_used ||',
                           'force_recycle || (false && reset_used) ||'),
-    'host-reset-not-recorded': ('\tmutex_lock(&cen_recovery_lock);\n'
-                                '\trw->teardown_active = false;\n'
-                                '\trw->force_recycle = false;\n'
-                                '\trw->fault_only = false;\n'
-                                '\trw->host_reset_used = true;\n',
-                                '\tmutex_lock(&cen_recovery_lock);\n'
-                                '\trw->teardown_active = false;\n'
-                                '\trw->force_recycle = false;\n'
-                                '\trw->fault_only = false;\n'),
+    'host-reset-not-recorded': ('\trw->host_reset_used = true;\n'
+                                '\tmutex_unlock(&cen_recovery_lock);\n',
+                                '\tmutex_unlock(&cen_recovery_lock);\n'),
     'sleep-keeps-reset-used': ('\t\trw->host_reset_used = false;\n', '\t\t(void)rw;\n'),
 }
 MUTATIONS = ('bound-guard-reverted', 'owner-guard-reverted', *OMISSIONS, *EDITS)
@@ -95,15 +89,17 @@ def generate(sources, mutation):
         'centauri_t6050_free_boot', 'centauri_t6050_beta_call',
         'centauri_t6050_domain_fence', 'centauri_t6050_quiesce',
         'centauri_t6050_remove', 'centauri_t6050_rewake_teardown',
-        'centauri_t6050_link_active', 'centauri_t6050_rewake_worker',
+        'centauri_t6050_link_active', 'centauri_t6050_run_rewake',
+        'centauri_t6050_rewake_worker',
         'centauri_t6050_pm_notify')]
+    count = len(chunks)
     start = source.index('static struct notifier_block cen_pm_nb = {')
     chunks.append(source[start:source.index('};', start) + 2])
     fixture = Path(__file__).with_suffix('.c').read_text()
     marker = '/* ACTUAL_FUNCTIONS */'
     if fixture.count(marker) != 1:
         raise ValueError('expected exactly one production insertion marker')
-    return fixture.replace(marker, '\n'.join(chunks))
+    return fixture.replace(marker, '\n'.join(chunks)), count
 
 
 def run(args, out):
@@ -111,7 +107,8 @@ def run(args, out):
     sources = {path: (ROOT / path).read_text() for path in (PCI, IPC, BT)}
     c = out / 'centauri-recovery.c'
     binary = out / 'centauri-recovery'
-    c.write_text(generate(sources, args.mutation))
+    model, count = generate(sources, args.mutation)
+    c.write_text(model)
     command = shlex.split(os.environ.get('CC', 'cc')) + [
         '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
         '-Wno-unused-parameter', '-g0', '-O1', str(c), '-o', str(binary)]
@@ -122,7 +119,7 @@ def run(args, out):
     (out / 'model.log').write_text(result.stdout + result.stderr)
     (out / 'result.json').write_text(json.dumps({
         'mutation': args.mutation, 'exit': result.returncode,
-        'extracted_functions': 16, 'compiler_command': command,
+        'extracted_functions': count, 'compiler_command': command,
         'sources': {path: hashlib.sha256(text.encode()).hexdigest()
                     for path, text in sources.items()},
     }, indent=2) + '\n')

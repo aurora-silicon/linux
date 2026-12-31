@@ -9,6 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = 'drivers/soc/apple/rtkit.c'
+INTERNAL = 'drivers/soc/apple/rtkit-internal.h'
 
 
 def function(source, name):
@@ -57,7 +58,7 @@ struct apple_rtkit {
 	bool retained_wake, retained_on_sent;
 	int boot_result;
 	unsigned int iop_power_state, ap_power_state;
-	bool crashed, pwrgate_wake_pending;
+	bool crashed, pwrgate_wake_pending, crashlog_retained;
 	unsigned long endpoints[APPLE_RTKIT_MAX_ENDPOINTS / 64];
 	int coreanalytics_completion;
 	int epmap_completion, iop_pwr_ack_completion, ap_pwr_ack_completion;
@@ -296,7 +297,7 @@ def main():
     parser.add_argument('--cc', default='cc')
     args = parser.parse_args()
     source = (ROOT / DRIVER).read_text()
-    code = PREFIX + constants(source)
+    code = PREFIX + constants((ROOT / INTERNAL).read_text() + source)
     # The IOP acknowledgment fails an ANS sleep transaction through it.
     code += function(source, 'apple_rtkit_ans_fail')
     code += function(source, 'apple_rtkit_management_rx_epmap_retained')

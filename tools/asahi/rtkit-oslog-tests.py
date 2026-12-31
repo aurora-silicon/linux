@@ -11,6 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = 'drivers/soc/apple/rtkit.c'
+INTERNAL = 'drivers/soc/apple/rtkit-internal.h'
 
 
 def function(source, name):
@@ -61,7 +62,7 @@ struct apple_rtkit {
  int sync_ack_fifo;
  int ioreport_lock, ioreport_state_lock;
  enum apple_rtkit_ioreport_state ioreport_state;
- bool sync_syslog_ack, syslog_inherited, crashlog_inherited, crashed, shutting_down;
+ bool sync_syslog_ack, syslog_inherited, crashlog_inherited, crashlog_retained, crashed, shutting_down;
  bool oslog_echo;
  u64 oslog_owed;
  /* Read only by the J714s firmware 27 sleep; a failed echo sets it. */
@@ -183,9 +184,15 @@ def main():
     parser.add_argument('--out', type=Path)
     parser.add_argument('--mutate', choices=['owed', 'policy', 'counter', 'reset', 'buffer'])
     args = parser.parse_args()
-    source = subprocess.check_output(['git', 'show', args.ref + ':' + DRIVER], cwd=ROOT, text=True) if args.ref else (ROOT / DRIVER).read_text()
+
+    def read(path):
+        if args.ref:
+            return subprocess.check_output(['git', 'show', args.ref + ':' + path], cwd=ROOT, text=True)
+        return (ROOT / path).read_text()
+
+    source = read(DRIVER)
     constants = '\n'.join(re.findall(r'^#define APPLE_RTKIT_OSLOG_.*$', source, re.M))
-    constants += '\n' + '\n'.join(re.findall(r'enum \{.*?\n\};', source, re.S)[:2])
+    constants += '\n' + '\n'.join(re.findall(r'enum \{.*?\n\};', read(INTERNAL) + source, re.S)[:2])
     # Older receivers have no LOG constant or inherited field writes.
     if not re.search(r'#define APPLE_RTKIT_OSLOG_LOG\s', constants):
         constants += '\n#define APPLE_RTKIT_OSLOG_LOG 2\n'

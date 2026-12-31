@@ -187,7 +187,7 @@ static void qspi_policy_gd_status(struct kunit *test)
 	/* The J700 GD25UF16E part: QE is set for good and BP0 by iBoot. */
 	KUNIT_EXPECT_TRUE(test, apple_qspi_gd_status_allows_write(0x00, 0x02, 0x1c));
 	KUNIT_EXPECT_TRUE(test, apple_qspi_gd_status_allows_write(0x04, 0x02, 0x1c));
-	/* The J775D GD25UF64E part: QE only, no block protection tolerated. */
+	/* The J775D GD25UF64E and J873g GD25UF80E parts: QE only, no block protection tolerated. */
 	KUNIT_EXPECT_TRUE(test, apple_qspi_gd_status_allows_write(0x00, 0x02, 0));
 	KUNIT_EXPECT_FALSE(test, apple_qspi_gd_status_allows_write(0x04, 0x02, 0));
 	/* SRP0, SRP1 and LB1 to LB3 stay as found and do not block a write. */
@@ -282,16 +282,18 @@ static void qspi_policy_parts(struct kunit *test)
 		{ 0xef, 0x65, 0x17 }, { 0xc2, 0x2b, 0x27 },
 		{ 0xef, 0x65, 0x15 }, { 0xc8, 0x83, 0x15 },
 		{ 0xc8, 0x83, 0x17 }, { 0xef, 0x65, 0x14 },
+		{ 0xc8, 0x83, 0x14 },
 	};
 	static const unsigned int sizes[] = { 0x800000, 0x800000, 0x200000, 0x200000,
-					      0x800000, 0x100000 };
+					      0x800000, 0x100000, 0x100000 };
 	static const unsigned int sfdp_sizes[] = { 0x800000, 0x800000, 0x200000, 0x200000,
-						   0x800000, 0x200000 };
-	static const unsigned char bp_ok[] = { 0, 0, 0x1c, 0x1c, 0, 0 };
+						   0x800000, 0x200000, 0x100000 };
+	static const unsigned char bp_ok[] = { 0, 0, 0x1c, 0x1c, 0, 0, 0 };
 	static const unsigned char unknown[][3] = {
 		{ 0xef, 0x65, 0x13 }, { 0xef, 0x65, 0x16 }, { 0xef, 0x40, 0x17 },
-		{ 0xc2, 0x2b, 0x28 }, { 0xc8, 0x60, 0x15 }, { 0xc8, 0x83, 0x16 },
-		{ 0xc8, 0x83, 0x18 }, { 0, 0, 0 }, { 0xff, 0xff, 0xff },
+		{ 0xc2, 0x2b, 0x28 }, { 0xc8, 0x60, 0x15 }, { 0xc8, 0x83, 0x13 },
+		{ 0xc8, 0x83, 0x16 }, { 0xc8, 0x83, 0x18 }, { 0, 0, 0 },
+		{ 0xff, 0xff, 0xff },
 	};
 	const struct apple_qspi_part *part;
 	unsigned int i;
@@ -311,6 +313,9 @@ static void qspi_policy_parts(struct kunit *test)
 	KUNIT_EXPECT_GT(test, 0x800000ULL, (unsigned long long)part->size);
 	/* The J873g 13-bank window fits 1 MiB; an oversized 2 MiB J700 window does not. */
 	part = apple_qspi_find_part(known[5]);
+	KUNIT_EXPECT_LE(test, 0xf4000ULL, (unsigned long long)part->size);
+	KUNIT_EXPECT_GT(test, 0x1f4000ULL, (unsigned long long)part->size);
+	part = apple_qspi_find_part(known[6]);
 	KUNIT_EXPECT_LE(test, 0xf4000ULL, (unsigned long long)part->size);
 	KUNIT_EXPECT_GT(test, 0x1f4000ULL, (unsigned long long)part->size);
 }
@@ -397,9 +402,10 @@ static void qspi_policy_sfdp(struct kunit *test)
 	h[3] = 'P';
 	h[8] = 0x84;	/* not the basic table */
 	KUNIT_EXPECT_EQ(test, apple_qspi_sfdp_basic_table(h), -1L);
-	/* 64 Mbit and 16 Mbit as bit counts minus one, and as a power of two. */
+	/* 64 Mbit, 16 Mbit and 8 Mbit as bit counts minus one, and as a power of two. */
 	KUNIT_EXPECT_EQ(test, apple_qspi_sfdp_size(0x03ffffff), 0x800000ULL);
 	KUNIT_EXPECT_EQ(test, apple_qspi_sfdp_size(0x00ffffff), 0x200000ULL);
+	KUNIT_EXPECT_EQ(test, apple_qspi_sfdp_size(0x007fffff), 0x100000ULL);
 	KUNIT_EXPECT_EQ(test, apple_qspi_sfdp_size(0x80000000 | 26), 0x800000ULL);
 	KUNIT_EXPECT_EQ(test, apple_qspi_sfdp_size(0x80000000 | 1), 0ULL);
 }

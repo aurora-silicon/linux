@@ -9,6 +9,7 @@
 #include <linux/cpu.h>
 #include <linux/cpu_cooling.h>
 #include <linux/cpufreq.h>
+#include <linux/cpuhotplug.h>
 #include <linux/cpumask.h>
 #include <linux/hwmon.h>
 #include <linux/hrtimer.h>
@@ -19,6 +20,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/percpu.h>
@@ -50,7 +52,7 @@
 #define APPLE_PMP_POWER_POLL_MS		500
 
 struct apple_pmp_cluster {
-	struct cpufreq_policy *policy;
+	struct cpufreq_policy *policy; /* NULL once cpufreq gave the cluster up */
 	struct thermal_cooling_device *cdev;
 	struct freq_qos_request guard;
 };
@@ -80,6 +82,7 @@ static struct {
 	int cached_error;
 	/* Gated-sensor hold state, CPU idle tracker, and zone-notify state. */
 	struct apple_pmp_gated_hold hold;
+	u64 first_by_ns; /* see apple_pmp_first_pending() */
 	struct apple_pmp_idle_tracker idle;
 	struct apple_pmp_zone_notify zone_notify;
 	bool fault_disabled;
@@ -95,8 +98,11 @@ static struct {
 	bool fast_timer_armed;
 	bool fast_poll;
 	bool owner; /* apple-soc-cpufreq's unmanaged cap is released */
+	bool cpuhp; /* apple_pmp_cpu_online() is installed */
+	bool smc_nb_registered;
 	bool critical_dumped;
 	bool ready;
+	bool setup_paused;
 	bool sleep_paused;
 	u64 sleep_paused_ns;
 } pmp_thermal = {
@@ -116,12 +122,12 @@ static int apple_pmp_power_status(char *buffer, const struct kernel_param *kp)
 
 	guard(mutex)(&pmp_thermal.lock);
 	return scnprintf(buffer, PAGE_SIZE,
-		"ns=%llu p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld filtered_mc=%d p_level=%u e_level=%u gpu_level=%u fault=%d error=%d budget=%d\n",
+		"ns=%llu p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld filtered_mc=%d p_level=%u e_level=%u gpu_level=%u fault=%d error=%d budget=%d smc_pressure=%u\n",
 		p->last_ns, pmp_thermal.rail_mw[0], pmp_thermal.rail_mw[1],
 		pmp_thermal.rail_mw[2], p->total_mw, p->sustainable_mw,
 		p->allowed_mw, p->credit_mj, p->filtered_mc,
 		p->level[0], p->level[1], p->level[2], p->fault, pmp_thermal.power_error,
-		!p->unbudgeted);
+		!p->unbudgeted, p->smc_pressure_events);
 }
 static const struct kernel_param_ops apple_pmp_power_status_ops = {
 	.get = apple_pmp_power_status,
@@ -294,7 +300,7 @@ static void apple_pmp_power_work(struct work_struct *work)
 		      (!held || pmp_thermal.gpu_published);
 		pmp_thermal.gpu_published = pub;
 		apple_pmp_gpu_publish(pmp_thermal.sensors, epoch,
-				      pub ? p->level[2] : 8,
+				      pub ? max(p->level[2], pmp_thermal.guard_level) : 8,
 				      pub ? p->last_ns : 0);
 	}
 	pr_debug("apple-pmp-thermal: power ns=%llu mc=%ld p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld p_level=%u e_level=%u gpu_level=%u error=%d\n",
@@ -368,6 +374,68 @@ struct apple_pmp_snapshot {
 	int errors[PMP_TEMP_CHANNELS];
 };
 
+/*
+ * A successful zero hotspot can be read directly or retained across
+ * -ENODATA. Keep the direct scan behind the last such result, including
+ * its channel masks. A direct read does not establish firmware progress.
+ * Counts cover sensor decisions, even if a later QoS error prevents use.
+ */
+static struct apple_pmp_zero_report {
+	u64 direct, held;
+	u64 source_ns, last_ns;
+	unsigned int valid_mask, zero_mask;
+	int last_qos_error;
+	bool last_held, source_cpus_idle, source_die_idle;
+} pmp_zero;
+
+static void apple_pmp_note_zero(const struct apple_pmp_snapshot *s, bool held,
+				bool cpus_idle, bool die_idle)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&pmp_thermal.lock);
+	pmp_zero.last_ns = s->finished_ns;
+	pmp_zero.last_qos_error = pmp_thermal.cached_error;
+	pmp_zero.last_held = held;
+	if (held) {
+		pmp_zero.held++;
+		return;
+	}
+
+	pmp_zero.direct++;
+	pmp_zero.source_ns = s->finished_ns;
+	pmp_zero.source_cpus_idle = cpus_idle;
+	pmp_zero.source_die_idle = die_idle;
+	pmp_zero.valid_mask = 0;
+	pmp_zero.zero_mask = 0;
+	for (i = 0; i < PMP_TEMP_CHANNELS; i++) {
+		if (s->errors[i])
+			continue;
+		pmp_zero.valid_mask |= BIT(i);
+		if (!s->values[i])
+			pmp_zero.zero_mask |= BIT(i);
+	}
+}
+
+static int apple_pmp_zero_status(char *buffer, const struct kernel_param *kp)
+{
+	struct apple_pmp_zero_report z;
+
+	scoped_guard(mutex, &pmp_thermal.lock)
+		z = pmp_zero;
+	return scnprintf(buffer, PAGE_SIZE,
+		"direct=%llu held=%llu source_ns=%llu last_ns=%llu "
+		"valid_mask=%#x zero_mask=%#x source_cpus_idle=%u source_die_idle=%u "
+		"last_held=%u last_qos_error=%d\n",
+		z.direct, z.held, z.source_ns, z.last_ns,
+		z.valid_mask, z.zero_mask, z.source_cpus_idle, z.source_die_idle,
+		z.last_held, z.last_qos_error);
+}
+static const struct kernel_param_ops apple_pmp_zero_status_ops = {
+	.get = apple_pmp_zero_status,
+};
+module_param_cb(zero_status, &apple_pmp_zero_status_ops, NULL, 0400);
+
 static int apple_pmp_sample_all(struct apple_pmp_snapshot *snapshot,
 				  long *value)
 {
@@ -424,11 +492,13 @@ static int apple_pmp_guard(unsigned int level)
 
 	for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++) {
 		struct apple_pmp_cluster *c = &pmp_thermal.clusters[i];
-
-		unsigned int low = c->policy->cpuinfo.min_freq;
-		unsigned int high = c->policy->cpuinfo.max_freq;
 		unsigned int power_level = pmp_thermal.power.level[i];
-		unsigned int effective;
+		unsigned int low, high, effective;
+
+		if (!c->policy)
+			continue;
+		low = c->policy->cpuinfo.min_freq;
+		high = c->policy->cpuinfo.max_freq;
 
 		if (!pmp_thermal.power.last_ns || ktime_get_ns() -
 		    pmp_thermal.power.last_ns > APPLE_PMP_POWER_STALE_NS)
@@ -454,7 +524,7 @@ static DEFINE_PER_CPU(struct apple_pmp_cpu_sample, apple_pmp_cpu_samples);
 /*
  * Integrate per-CPU idle accounting over at least APPLE_PMP_IDLE_WINDOW_NS so
  * brief wakeups do not look like sustained load. Runs outside pmp_thermal.lock
- * on the serialized poll_work thread so cpus_read_lock() never nests with it.
+ * on the serialized poll_work thread so the CPU hotplug lock never nests in it.
  */
 static bool apple_pmp_cpus_idle(u64 now)
 {
@@ -464,8 +534,15 @@ static bool apple_pmp_cpus_idle(u64 now)
 	if (!apple_pmp_idle_window_due(&pmp_thermal.idle, now))
 		return pmp_thermal.idle.cpus_idle;
 
+	/*
+	 * Never wait for CPU hotplug: the sample and the critical check come
+	 * after this. Count the CPUs as busy meanwhile, and look again at the
+	 * next poll.
+	 */
+	if (!cpus_read_trylock())
+		return false;
+
 	apple_pmp_idle_begin(&acc, pmp_thermal.idle.window_ns != 0);
-	cpus_read_lock();
 	for_each_possible_cpu(cpu) {
 		u64 wall = 0, idle = 0;
 		bool online = cpu_online(cpu);
@@ -486,7 +563,7 @@ static int apple_pmp_sample(bool cpus_idle)
 	struct apple_pmp_snapshot snapshot;
 	struct apple_pmp_cooling *cooling = &pmp_thermal.cooling;
 	long value = 0;
-	bool was_confirmed, die_idle;
+	bool was_confirmed, die_idle, first_pending;
 	unsigned int old_level, level, i;
 	int old_reason, channel = -1, raw_ret, ret, guard_ret;
 	u64 dark_ns;
@@ -496,6 +573,8 @@ static int apple_pmp_sample(bool cpus_idle)
 	old_level = pmp_thermal.guard_level;
 	old_reason = cooling->reason;
 	raw_ret = apple_pmp_sample_all(&snapshot, &value);
+	first_pending = apple_pmp_first_pending(&pmp_thermal.first_by_ns, raw_ret,
+						snapshot.finished_ns);
 	die_idle = apple_pmp_die_idle(cpus_idle, pmp_thermal.power_error,
 				      pmp_thermal.rail_mw[2]);
 	dark_ns = pmp_thermal.hold.dark_ns;
@@ -533,6 +612,10 @@ static int apple_pmp_sample(bool cpus_idle)
 	guard_ret = apple_pmp_guard(level);
 	if (guard_ret)
 		apple_pmp_guard(8);
+	if (pmp_thermal.gpu_published && pmp_thermal.gpu_epoch && pmp_thermal.power.last_ns &&
+	    pmp_thermal.guard_level > pmp_thermal.power.level[2])
+		apple_pmp_gpu_publish(pmp_thermal.sensors, pmp_thermal.gpu_epoch,
+				      pmp_thermal.guard_level, pmp_thermal.power.last_ns);
 	for (i = 0; i < PMP_TEMP_CHANNELS; i++)
 		if (!snapshot.errors[i] && snapshot.values[i] == value) {
 			channel = i;
@@ -559,15 +642,18 @@ static int apple_pmp_sample(bool cpus_idle)
 		break;
 	}
 	if (old_level != pmp_thermal.guard_level || old_reason != cooling->reason)
-		pr_info_ratelimited("apple-pmp-thermal: decision ns=%llu mc=%ld channel=%d error=%d previous_mc=%ld dt_ns=%llu projected_mc=%ld reason=%s hard=%d prediction=%u level=%u qos_error=%d\n",
+		pr_debug_ratelimited("apple-pmp-thermal: decision ns=%llu mc=%ld channel=%d error=%d previous_mc=%ld dt_ns=%llu projected_mc=%ld reason=%s hard=%d prediction=%u level=%u qos_error=%d\n",
 			snapshot.finished_ns, value, channel, ret, cooling->previous_mc,
 			cooling->dt_ns, cooling->projected_mc, reason, cooling->hard,
 			cooling->prediction, pmp_thermal.guard_level, guard_ret);
 	pmp_thermal.cached_mc = value;
 	pmp_thermal.cached_error = ret ?: guard_ret;
+	if (!ret && !value)
+		apple_pmp_note_zero(&snapshot, raw_ret == -ENODATA, cpus_idle, die_idle);
 	if (ret) {
-		pr_warn_ratelimited("apple-pmp-thermal: sensor error %d; CPU minimum caps retained\n",
-				    ret);
+		if (!first_pending)
+			pr_warn_ratelimited("apple-pmp-thermal: sensor error %d; CPU minimum caps retained\n",
+					    ret);
 		return ret;
 	}
 	ret = guard_ret;
@@ -587,7 +673,9 @@ static int apple_pmp_sample(bool cpus_idle)
 static int apple_pmp_get_temp(struct thermal_zone_device *zone, int *temp)
 {
 	guard(mutex)(&pmp_thermal.lock);
+	/* No sample or no reading yet, or a stale one: the core asks again in 250 ms. */
 	if (!pmp_thermal.cooling.last_ns ||
+	    pmp_thermal.cooling.last_ns < pmp_thermal.first_by_ns ||
 	    ktime_get_ns() - pmp_thermal.cooling.last_ns > 500000000ULL)
 		return -EAGAIN;
 	if (pmp_thermal.cached_error) {
@@ -716,6 +804,44 @@ static enum hrtimer_restart apple_pmp_poll_timer(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
+static const struct apple_pmp_cooling_limits *apple_pmp_board_limits(void)
+{
+	return apple_pmp_cooling_limits_for(!pmp_thermal.power.unbudgeted);
+}
+
+static int apple_pmp_smc_thermal_notify(struct notifier_block *nb,
+					unsigned long event, void *data)
+{
+	u64 now, epoch;
+	unsigned int events;
+
+	if (event != APPLE_SMC_THERMAL_SLEEP_DEMAND)
+		return NOTIFY_DONE;
+
+	guard(mutex)(&pmp_thermal.lock);
+	now = ktime_get_ns();
+	apple_pmp_power_smc_pressure(&pmp_thermal.power, now);
+	events = pmp_thermal.power.smc_pressure_events;
+	apple_pmp_guard(8);
+	if (pmp_thermal.sensors) {
+		epoch = pmp_thermal.gpu_epoch ?: apple_pmp_gpu_epoch(pmp_thermal.sensors);
+		if (epoch) {
+			pmp_thermal.gpu_epoch = epoch;
+			pmp_thermal.gpu_published = true;
+			apple_pmp_gpu_publish(pmp_thermal.sensors, epoch, 8, now);
+		}
+	}
+	WRITE_ONCE(pmp_thermal.fast_poll, true);
+	apple_pmp_poll_ensure_fast();
+	pr_warn_ratelimited("apple-pmp-thermal: SMC thermal pressure sleep demand (#%u), holding CPU/GPU at minimum for at least %llu s after the last demand. Power budget recovery can take minutes\n",
+			    events, APPLE_PMP_SMC_PRESSURE_HOLD_NS / NSEC_PER_SEC);
+	return NOTIFY_OK;
+}
+
+static struct notifier_block apple_pmp_smc_thermal_nb = {
+	.notifier_call = apple_pmp_smc_thermal_notify,
+};
+
 static int apple_pmp_change_mode(struct thermal_zone_device *zone,
 				 enum thermal_device_mode mode)
 {
@@ -734,7 +860,7 @@ static int apple_pmp_change_mode(struct thermal_zone_device *zone,
 	pmp_thermal.gpu_published = false;
 	apple_pmp_gpu_publish(pmp_thermal.sensors, 0, 8, 0);
 	apple_pmp_gated_hold_reset(&pmp_thermal.hold);
-	apple_pmp_cooling_init(&pmp_thermal.cooling);
+	apple_pmp_cooling_init_limits(&pmp_thermal.cooling, apple_pmp_board_limits());
 	WRITE_ONCE(pmp_thermal.fast_poll, true);
 	ret = apple_pmp_guard(8);
 	apple_pmp_poll_ensure_fast();
@@ -799,6 +925,23 @@ static const struct thermal_trip apple_pmp_trips[] = {
 	},
 };
 
+static const struct thermal_trip apple_pmp_trips_fanless[] = {
+	{
+		.temperature = APPLE_PMP_FANLESS_PASSIVE_MC,
+		.hysteresis = APPLE_PMP_HYST_MC,
+		.type = THERMAL_TRIP_PASSIVE,
+	},
+	{
+		.temperature = APPLE_PMP_FANLESS_TARGET_MC,
+		.hysteresis = 4000,
+		.type = THERMAL_TRIP_PASSIVE,
+	},
+	{
+		.temperature = APPLE_PMP_CRITICAL_MC,
+		.type = THERMAL_TRIP_CRITICAL,
+	},
+};
+
 static const struct thermal_zone_params apple_pmp_params = {
 	.governor_name = "step_wise",
 	.no_hwmon = true, /* Keep the existing six-channel hwmon ABI. */
@@ -818,6 +961,69 @@ static int apple_pmp_check_bindings(struct thermal_trip *trip, void *data)
 	return 0;
 }
 
+/*
+ * cpufreq waits for the last reference to a policy before it frees it, so leave
+ * nothing on the policy. The CPU hotplug lock, which hotplug itself holds when
+ * cpufreq calls, keeps this apart from setup and cleanup.
+ */
+static void apple_pmp_drop_cluster(struct apple_pmp_cluster *c)
+{
+	struct thermal_cooling_device *cdev;
+	struct cpufreq_policy *policy;
+
+	lockdep_assert_cpus_held();
+	scoped_guard(mutex, &pmp_thermal.lock) {
+		cdev = c->cdev;
+		policy = c->policy;
+		c->cdev = NULL;
+		c->policy = NULL;
+		if (freq_qos_request_active(&c->guard))
+			freq_qos_remove_request(&c->guard);
+	}
+	/* The thermal core takes pmp_thermal.lock inside its own locks. */
+	cpufreq_cooling_unregister(cdev);
+	if (policy)
+		cpufreq_cpu_put(policy);
+}
+
+/*
+ * cpufreq gives a cluster up when it fails to come online. Let go of it, and go
+ * on sampling and protecting the other one.
+ */
+static int apple_pmp_policy_notify(struct notifier_block *nb, unsigned long event,
+				   void *data)
+{
+	struct cpufreq_policy *policy = data;
+	unsigned int i;
+
+	if (event != CPUFREQ_REMOVE_POLICY)
+		return NOTIFY_DONE;
+
+	for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++) {
+		if (pmp_thermal.clusters[i].policy != policy)
+			continue;
+		apple_pmp_drop_cluster(&pmp_thermal.clusters[i]);
+		pr_err("apple-pmp-thermal: cpufreq gave up the cluster of CPU%u; its CPUs stay offline until cpufreq takes them, and then slow until this driver is bound again\n",
+		       policy->cpu);
+		return NOTIFY_OK;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block apple_pmp_policy_nb = {
+	.notifier_call = apple_pmp_policy_notify,
+};
+
+/*
+ * Without a policy nothing limits the speed of a cluster, so its CPUs must not
+ * run. cpufreq tries again whenever one of them is switched on, and holds a new
+ * policy at its unmanaged cap.
+ */
+static int apple_pmp_cpu_online(unsigned int cpu)
+{
+	return cpufreq_cpu_policy(cpu) ? 0 : -ENODEV;
+}
+
 /* Leaves every field reset, so a deferred setup can be attempted again. */
 static void apple_pmp_thermal_cleanup(void)
 {
@@ -826,10 +1032,17 @@ static void apple_pmp_thermal_cleanup(void)
 	apple_pmp_gpu_publish(pmp_thermal.sensors, 0, 8, 0);
 	/* Restore the cpufreq cap before this policy's own guard goes away. */
 	if (pmp_thermal.owner) {
+		cpus_read_lock();
 		for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++)
-			apple_soc_cpufreq_set_thermal_owner(pmp_thermal.clusters[i].policy,
-							    false);
+			if (pmp_thermal.clusters[i].policy)
+				apple_soc_cpufreq_set_thermal_owner(pmp_thermal.clusters[i].policy,
+								    false);
+		cpus_read_unlock();
 		pmp_thermal.owner = false;
+	}
+	if (pmp_thermal.smc_nb_registered) {
+		apple_smc_unregister_thermal_notifier(&apple_pmp_smc_thermal_nb);
+		pmp_thermal.smc_nb_registered = false;
 	}
 	if (pmp_thermal.power_polling) {
 		cancel_delayed_work_sync(&pmp_thermal.power_work);
@@ -853,17 +1066,13 @@ static void apple_pmp_thermal_cleanup(void)
 		thermal_zone_device_unregister(pmp_thermal.zone);
 		pmp_thermal.zone = NULL;
 	}
-	for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++) {
-		struct apple_pmp_cluster *c = &pmp_thermal.clusters[i];
-
-		cpufreq_cooling_unregister(c->cdev);
-		c->cdev = NULL;
-		if (freq_qos_request_active(&c->guard))
-			freq_qos_remove_request(&c->guard);
-		if (c->policy)
-			cpufreq_cpu_put(c->policy);
-		c->policy = NULL;
-	}
+	cpus_read_lock();
+	if (pmp_thermal.cpuhp)
+		cpuhp_remove_state_nocalls_cpuslocked(CPUHP_AP_ONLINE_DYN_END);
+	pmp_thermal.cpuhp = false;
+	for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++)
+		apple_pmp_drop_cluster(&pmp_thermal.clusters[i]);
+	cpus_read_unlock();
 
 	apple_pmp_gated_hold_reset(&pmp_thermal.hold);
 	apple_pmp_idle_tracker_reset(&pmp_thermal.idle);
@@ -872,6 +1081,7 @@ static void apple_pmp_thermal_cleanup(void)
 	pmp_thermal.failed_reader = NULL;
 	pmp_thermal.gpu_published = false;
 	pmp_thermal.sleep_paused_ns = 0;
+	pmp_thermal.setup_paused = false;
 	pmp_thermal.enabled = false;
 	pmp_thermal.ready = false;
 }
@@ -1046,27 +1256,38 @@ static int apple_pmp_thermal_setup(void)
 {
 	struct cpufreq_policy *policies[2];
 	struct thermal_zone_device *zone;
+	const struct thermal_trip *trips;
+	size_t n_trips;
 	unsigned int i;
+	bool unbudgeted;
 	int ret;
 
+	/* cpufreq cannot give a cluster up while this takes it over. */
+	cpus_read_lock();
 	ret = apple_pmp_discover_clusters(policies);
-	if (ret)
+	if (ret) {
+		cpus_read_unlock();
 		return ret;
+	}
 	for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++)
 		pmp_thermal.clusters[i].policy = policies[i];
-	if (apple_pmp_unbudgeted())
+	unbudgeted = apple_pmp_unbudgeted();
+	trips = unbudgeted ? apple_pmp_trips : apple_pmp_trips_fanless;
+	n_trips = unbudgeted ? ARRAY_SIZE(apple_pmp_trips) : ARRAY_SIZE(apple_pmp_trips_fanless);
+
+	if (unbudgeted)
 		apple_pmp_power_init_unbudgeted(&pmp_thermal.power);
 	else
 		apple_pmp_power_init(&pmp_thermal.power);
-	apple_pmp_cooling_init(&pmp_thermal.cooling);
+	apple_pmp_cooling_init_limits(&pmp_thermal.cooling, apple_pmp_board_limits());
 	pmp_thermal.guard_level = 8;
 	for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++) {
 		ret = apple_pmp_add_cluster(i);
 		if (ret)
 			goto fail;
 	}
-	zone = thermal_zone_device_register_with_trips("apple-pmp-die", apple_pmp_trips,
-						       ARRAY_SIZE(apple_pmp_trips), NULL,
+	zone = thermal_zone_device_register_with_trips("apple-pmp-die", trips,
+						       n_trips, NULL,
 						       &apple_pmp_thermal_ops, &apple_pmp_params,
 						       0, 0);
 	pmp_thermal.zone = zone;
@@ -1098,6 +1319,16 @@ static int apple_pmp_thermal_setup(void)
 		ret = -ENOMEM;
 		goto fail;
 	}
+	/*
+	 * The last dynamic state always comes after the one cpufreq got, so its
+	 * callback sees whether cpufreq took the CPU.
+	 */
+	ret = cpuhp_setup_state_nocalls_cpuslocked(CPUHP_AP_ONLINE_DYN_END,
+						   "thermal/apple-pmp:online",
+						   apple_pmp_cpu_online, NULL);
+	if (ret)
+		goto fail;
+	pmp_thermal.cpuhp = true;
 	/* Both guards start at the minimum frequency: hand over the cpufreq cap
 	 * before publishing live polling so a handoff failure never races with
 	 * PM suspend/resume.
@@ -1109,6 +1340,11 @@ static int apple_pmp_thermal_setup(void)
 		if (ret)
 			goto fail;
 	}
+	ret = apple_smc_register_thermal_notifier(&apple_pmp_smc_thermal_nb);
+	if (!ret)
+		pmp_thermal.smc_nb_registered = true;
+	else if (ret != -ENODEV)
+		goto fail;
 	pmp_thermal.power_polling = true;
 	pmp_thermal.polling = true;
 	WRITE_ONCE(pmp_thermal.fast_poll, true);
@@ -1117,13 +1353,18 @@ static int apple_pmp_thermal_setup(void)
 				   msecs_to_jiffies(APPLE_PMP_POWER_POLL_MS));
 		apple_pmp_poll_start();
 	}
-	pr_info("apple-pmp-thermal: T8132 provisional policy: CPU/GPU cooling from 106 C, target 110 C, full protection 115 C, three >=120 C samples for shutdown, 5 ms sampling from 95 C or while cooling (100 ms below), 100 ms governor, %s\n",
+	pr_info("apple-pmp-thermal: T8132 provisional policy: CPU/GPU cooling from %d C, target %d C, full protection %ld C, three >=120 C samples for shutdown, 5 ms sampling from %ld C or while cooling (100 ms below), 100 ms governor, %s\n",
+		trips[0].temperature / 1000, trips[1].temperature / 1000,
+		pmp_thermal.cooling.limits.full_cooling_mc / 1000,
+		pmp_thermal.cooling.limits.fast_poll_mc / 1000,
 		pmp_thermal.power.unbudgeted ?
 		"no power budget (fan cooled; rail faults still restrict)" :
 		"shared measured-rail power budget");
 	pmp_thermal.ready = true;
+	cpus_read_unlock();
 	return 0;
 fail:
+	cpus_read_unlock();
 	apple_pmp_thermal_cleanup();
 	return ret;
 }
@@ -1139,15 +1380,21 @@ static void apple_pmp_thermal_setup_work(struct work_struct *work)
 	 * deferred platform probes. Retry only this startup dependency while
 	 * cpufreq keeps its unmanaged QoS ceiling and no ownership is claimed.
 	 */
-	if (ret == -EPROBE_DEFER)
-		schedule_delayed_work(&pmp_thermal.setup_work, HZ);
-	else if (ret)
+	if (ret == -EPROBE_DEFER) {
+		if (!schedule_delayed_work(&pmp_thermal.setup_work, HZ)) {
+			guard(mutex)(&pmp_thermal.lifecycle_lock);
+			if (!pmp_thermal.ready)
+				pmp_thermal.setup_paused = true;
+		}
+	} else if (ret) {
 		pr_err("apple-pmp-thermal: setup failed: %d; cpufreq ownership retained\n", ret);
+	}
 }
 
 static int apple_pmp_thermal_probe(struct platform_device *pdev)
 {
 	const struct apple_pmp_sensor_data *sensors = dev_get_platdata(&pdev->dev);
+	int ret;
 
 	if (!sensors || !sensors->read || !sensors->dev)
 		return -EINVAL;
@@ -1156,10 +1403,12 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 		return -ENODEV;
 	pmp_thermal.sensors = sensors;
 	pmp_thermal.gpu_published = false;
+	pmp_thermal.setup_paused = false;
 	pmp_thermal.sleep_paused_ns = 0;
 	pmp_thermal.cached_error = -EAGAIN;
 	pmp_thermal.power_error = -EAGAIN;
 	apple_pmp_gated_hold_reset(&pmp_thermal.hold);
+	pmp_thermal.first_by_ns = 0;
 	apple_pmp_idle_tracker_reset(&pmp_thermal.idle);
 	apple_pmp_zone_notify_reset(&pmp_thermal.zone_notify);
 	WRITE_ONCE(pmp_thermal.fault_disabled, false);
@@ -1172,6 +1421,9 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&pmp_thermal.poll_work, apple_pmp_poll_work);
 	hrtimer_setup(&pmp_thermal.poll_timer, apple_pmp_poll_timer,
 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	ret = cpufreq_register_notifier(&apple_pmp_policy_nb, CPUFREQ_POLICY_NOTIFIER);
+	if (ret)
+		return ret;
 	device_enable_async_suspend(&pdev->dev);
 	schedule_delayed_work(&pmp_thermal.setup_work, 0);
 	return 0;
@@ -1185,7 +1437,18 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
  */
 static int apple_pmp_thermal_prepare(struct device *dev)
 {
+	bool setup_pending;
+
+	/*
+	 * Stop and disable deferred setup retries before taking lifecycle_lock
+	 * so a running setup_work cannot deadlock on the same lock and a late
+	 * -EPROBE_DEFER retry cannot re-arm setup_work across sleep.
+	 */
+	setup_pending = disable_delayed_work_sync(&pmp_thermal.setup_work);
+
 	guard(mutex)(&pmp_thermal.lifecycle_lock);
+	if (setup_pending && !pmp_thermal.ready)
+		pmp_thermal.setup_paused = true;
 	if (pmp_thermal.polling)
 		apple_pmp_poll_stop();
 	if (pmp_thermal.power_polling)
@@ -1199,11 +1462,14 @@ static int apple_pmp_thermal_prepare(struct device *dev)
 static void apple_pmp_thermal_complete(struct device *dev)
 {
 	struct apple_pmp_power_policy *p = &pmp_thermal.power;
+	bool resume_setup = false;
 
 	guard(mutex)(&pmp_thermal.lifecycle_lock);
 	if (!pmp_thermal.sleep_paused)
 		return;
 	pmp_thermal.sleep_paused = false;
+	resume_setup = pmp_thermal.setup_paused && !pmp_thermal.ready;
+	pmp_thermal.setup_paused = false;
 	scoped_guard(mutex, &pmp_thermal.lock) {
 		u64 now = ktime_get_ns();
 
@@ -1222,7 +1488,8 @@ static void apple_pmp_thermal_complete(struct device *dev)
 			    now - p->last_ns <= APPLE_PMP_POWER_STALE_NS) {
 				apple_pmp_gpu_publish(pmp_thermal.sensors,
 						      pmp_thermal.gpu_epoch,
-						      p->level[2], p->last_ns);
+						      max(p->level[2], pmp_thermal.guard_level),
+						      p->last_ns);
 			} else {
 				pmp_thermal.gpu_published = false;
 				apple_pmp_gpu_publish(pmp_thermal.sensors,
@@ -1231,6 +1498,9 @@ static void apple_pmp_thermal_complete(struct device *dev)
 			}
 		}
 	}
+	enable_delayed_work(&pmp_thermal.setup_work);
+	if (resume_setup)
+		schedule_delayed_work(&pmp_thermal.setup_work, 0);
 	if (pmp_thermal.power_polling)
 		queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,
 				   msecs_to_jiffies(APPLE_PMP_POWER_POLL_MS));
@@ -1248,6 +1518,8 @@ static void apple_pmp_thermal_remove(struct platform_device *pdev)
 	cancel_delayed_work_sync(&pmp_thermal.setup_work);
 	guard(mutex)(&pmp_thermal.lifecycle_lock);
 	apple_pmp_thermal_cleanup();
+	/* Only now: cpufreq waits for the references that the cleanup drops. */
+	cpufreq_unregister_notifier(&apple_pmp_policy_nb, CPUFREQ_POLICY_NOTIFIER);
 }
 
 /*

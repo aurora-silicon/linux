@@ -94,6 +94,8 @@
  * @floor_all_clients: a CPU memory floor is stored to every CPU client's
  *	entry (the E and P clusters), and no request entry is ever read
  * @floor_confirm: the first DVFS-STATE response follows a CPU memory floor
+ * @clpc_memory_floor: CPU memory floors are managed by the CLPC/PMC driver,
+ *	so an absent apple,cpu-memory-floor property is expected
  * @start_at_probe: with @starts_pmp, start the PMP once it is handed over,
  *	without waiting for a consumer to ask for it
  * @floor_through_sleep_entry: publish the CPU memory floor from .prepare to .suspend
@@ -124,6 +126,7 @@ struct apple_pmp_report_offsets {
 	bool floor_ordered_slots;
 	bool floor_all_clients;
 	bool floor_confirm;
+	bool clpc_memory_floor;
 	bool start_at_probe;
 	bool floor_through_sleep_entry;
 };
@@ -918,21 +921,39 @@ void apple_pmp_report_mark_crashed(struct device *pmp)
 EXPORT_SYMBOL_GPL(apple_pmp_report_mark_crashed);
 
 /*
- * Set once an apple-pmp instance tears down while firmware stays running on
- * retained DMA buffers. Lives in built-in pmp-report so retirement survives
- * unloading and reloading a modular apple-pmp driver until reboot.
+ * The PMPs, one per die, whose apple-pmp instance tore down while their firmware
+ * stays running on retained DMA buffers. Lives in built-in pmp-report so
+ * retirement survives unloading and reloading a modular apple-pmp driver until
+ * reboot. The other die's PMP isn't affected.
  */
-static atomic_t apple_pmp_retired = ATOMIC_INIT(0);
+static struct device_node *apple_pmp_retired[2];
 
-void apple_pmp_report_mark_retired(void)
+void apple_pmp_report_mark_retired(struct device *pmp)
 {
-	atomic_set_release(&apple_pmp_retired, 1);
+	struct device_node *old;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_pmp_retired); i++) {
+		old = cmpxchg_release(&apple_pmp_retired[i], NULL, pmp->of_node);
+		if (!old)
+			of_node_get(pmp->of_node);
+		if (!old || old == pmp->of_node)
+			return;
+	}
+	WARN_ONCE(1, "more PMPs retired than a SoC has dies\n");
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_mark_retired);
 
-bool apple_pmp_report_is_retired(void)
+bool apple_pmp_report_is_retired(struct device *pmp)
 {
-	return atomic_read_acquire(&apple_pmp_retired) != 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_pmp_retired); i++) {
+		/* Pairs with the release in apple_pmp_report_mark_retired(). */
+		if (pmp->of_node && smp_load_acquire(&apple_pmp_retired[i]) == pmp->of_node)
+			return true;
+	}
+	return false;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_is_retired);
 
@@ -993,7 +1014,6 @@ static int apple_pmp_report_wait_disp_14(struct device *supplier,
 static int apple_pmp_report_wait_t6030_14(struct device *supplier, unsigned int timeout_ms)
 {
 	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) ||
-	    !of_machine_is_compatible("apple,t6030") ||
 	    !of_device_is_compatible(supplier->of_node, "apple,t6030-pmp-v2"))
 		return -ENODEV;
 
@@ -1017,6 +1037,12 @@ static int apple_pmp_report_wait_t8122_14(struct device *supplier, unsigned int 
 					     timeout_ms);
 }
 
+static const struct of_device_id apple_pmp_t8122_25g83_report_match[] = {
+	{ .compatible = "apple,t8122-pmp-25g83-report" },
+	{ .compatible = "apple,j613-25g83-pmp-report" },
+	{}
+};
+
 /* The native 25G83 PMP starts through its supplier topology, after requests
  * are seeded. Its report is pinned against removal while readiness is read.
  */
@@ -1035,8 +1061,8 @@ int apple_pmp_report_wait_supplier_ready(struct device *supplier, unsigned int t
 			return apple_pmp_report_wait_t8122_14(supplier, timeout_ms);
 		return apple_pmp_report_wait_t6030_14(supplier, timeout_ms);
 	}
-	if (!np || !of_device_is_compatible(np, t8132 ?
-		"apple,t8132-pmp-v2-report" : "apple,j613-25g83-pmp-report")) {
+	if (!np || !(t8132 ? of_device_is_compatible(np, "apple,t8132-pmp-v2-report") :
+		     !!of_match_node(apple_pmp_t8122_25g83_report_match, np))) {
 		of_node_put(np);
 		return -ENODEV;
 	}
@@ -1306,14 +1332,11 @@ static int apple_pmp_native_records(struct apple_pmp_report *rep)
 
 		selected = !aurora_chosen_read_string(chosen, "j613-25g83-dcpext", &opt) &&
 			!strcmp(opt, "1") &&
-			of_device_is_compatible(rep->dev->of_node, "apple,j613-25g83-pmp-report");
+			of_match_node(apple_pmp_t8122_25g83_report_match, rep->dev->of_node);
 		of_node_put(chosen);
 		if (!selected)
 			return 0;
 	}
-	if (!of_machine_is_compatible("apple,j613") ||
-	    !of_device_is_compatible(rep->dev->of_node, "apple,j613-25g83-pmp-report"))
-		return -ENODEV;
 	for_each_compatible_node(pmp, NULL, "apple,t8122-pmp-v2") {
 		link = of_parse_phandle(pmp, "apple,pmp-report", 0);
 		if (link != rep->dev->of_node || !of_device_is_available(pmp)) {
@@ -2323,6 +2346,9 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 	ret = apple_pmp_dram_parse(dev_fwnode(dev), &rep->dram);
 	if (ret && ret != -ENODATA)
 		return dev_err_probe(dev, ret, "invalid DRAM description\n");
+	if (ret == -ENODATA)
+		dev_warn_once(dev,
+			      "DT missing DRAM bandwidth description; DRAM sysfs reporting disabled\n");
 	if (!ret) {
 		ret = devm_device_add_group(dev, &apple_pmp_dram_group);
 		if (ret)
@@ -2409,6 +2435,9 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t600x = {
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t602x = {
 	PMP_PTD_OFFSETS(0x200, 0x208),
+	.update = PMP_FLOOR_UPDATE_BASE,
+	.dvfs_first = 0x210,
+	.dvfs_count = 0x30,
 	.floor_ordered_slots = true,
 	.floor_all_clients = true,
 };
@@ -2451,18 +2480,30 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = {
 	.sleep_keep = BIT_ULL(16),
 };
 
+/*
+ * T8112, from its ADT ptd-range: SOC-DEV-PS-REQ at PTD index 0xa0 (read
+ * 0xa00, update 0x10000 + 0x500), SOC-DEV-PS-ACK at 0xa4 (0xa40),
+ * SOC-DEV-DVFS at 0xa8..0xb7 (16 entries), PMP-STATUS at 0x1 (0x10).
+ */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8112 = {
 	PMP_PTD_OFFSETS(0xa0, 0xa4),
+	.update = PMP_FLOOR_UPDATE_BASE,
+	.dvfs_first = 0xa8,
+	.dvfs_count = 16,
 	.defer_requests = true,
 };
 
 /*
  * T8122, from its ADT ptd-range: SOC-DEV-PS-REQ at PTD index 0x100 (read
  * 0x1000, update 0x10000 + 0x800), SOC-DEV-PS-ACK at 0x108 (0x1080),
- * PMP-STATUS at 0x1 (0x10). Its soc-device records are not in ID order.
+ * SOC-DEV-DVFS at 0x110..0x11f (16 entries), PMP-STATUS at 0x1 (0x10).
+ * Its soc-device records are not in ID order.
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = {
 	PMP_PTD_OFFSETS(0x100, 0x108),
+	.update = PMP_FLOOR_UPDATE_BASE,
+	.dvfs_first = 0x110,
+	.dvfs_count = 16,
 	.starts_pmp = true,
 	.name = "T8122",
 	.fallback = "chosen.aurora,t8122-dcp=0 in the boot loader's configuration",
@@ -2513,21 +2554,28 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8140 = {
 	.dvfs_count = 16,
 	.fast_die = PMP_FLOOR_READ(0x1c1),
 	.fast_die_lanes = 2,
+	.clpc_memory_floor = true,
 };
 
 /*
  * T6040 (M4 Pro, "t6041" die): PTD entries 1 (PMP-STATUS), 480
- * (SOC-DEV-PS-REQ), 488 (SOC-DEV-PS-ACK) and 600 (fast die-temperature
- * effort: E, P0, P1). Reads are 16 bytes per entry from the base, writes 8
- * bytes per entry from base + 0x10000. macOS treats any set bit of
- * PMP-STATUS as running, and writes no request before the PMP starts.
+ * (SOC-DEV-PS-REQ), 488 (SOC-DEV-PS-ACK), 496..543 (SOC-DEV-DVFS) and 600
+ * (fast die-temperature effort: E, P0, P1). Reads are 16 bytes per entry from
+ * the base, writes 8 bytes per entry from base + 0x10000; PTD words are read
+ * 64 bits wide. Any set bit of PMP-STATUS indicates running, and no request is
+ * written before the PMP starts.
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 	PMP_PTD_OFFSETS(480, 488),
+	.update = PMP_FLOOR_UPDATE_BASE,
+	.dvfs_first = 496,
+	.dvfs_count = 48,
 	.fast_die = PMP_FLOOR_READ(600),
 	.fast_die_lanes = 3,
+	.fast_die_wide = true,
 	.running_any = true,
 	.defer_requests = true,
+	.clpc_memory_floor = true,
 };
 
 /*
@@ -2550,6 +2598,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.fast_die_wide = true,
 	.running_any = true,
 	.defer_requests = true,
+	.clpc_memory_floor = true,
 };
 
 /*
@@ -2568,9 +2617,11 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8142 = {
 	.fast_die_wide = true,
 	.running_any = true,
 	.defer_requests = true,
+	.clpc_memory_floor = true,
 };
 
 static const struct of_device_id apple_pmp_report_of_match[] = {
+	{ .compatible = "apple,t8122-pmp-25g83-report", .data = &apple_pmp_offsets_j613_25g83 },
 	{ .compatible = "apple,j613-25g83-pmp-report", .data = &apple_pmp_offsets_j613_25g83 },
 	{ .compatible = "apple,t6000-pmp-v2-report", .data = &apple_pmp_offsets_t600x },
 	{ .compatible = "apple,t6020-pmp-v2-report", .data = &apple_pmp_offsets_t602x },
@@ -2598,6 +2649,7 @@ static struct platform_driver apple_pmp_report_driver = {
 		.pm = pm_sleep_ptr(&apple_pmp_report_pm_ops),
 		/* Power-domain providers are not intended for manual unbinding. */
 		.suppress_bind_attrs = true,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 
@@ -3005,7 +3057,6 @@ static int apple_pmp_report_t6030_gfx(struct device *supplier, const bool *enabl
 	int len = 0, ret = -ENODEV;
 
 	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) ||
-	    !of_machine_is_compatible("apple,t6030") ||
 	    !of_device_is_compatible(supplier->of_node, "apple,t6030-pmp-v2"))
 		return -ENODEV;
 
@@ -3262,6 +3313,36 @@ int apple_pmp_report_set_request(const struct device_node *report_np, unsigned i
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_set_request);
+
+/**
+ * apple_pmp_report_is_ready() - check whether a PMP report is bound and active
+ * @report_np: device tree node of the report region
+ *
+ * Return: true when the report is bound, not deferring requests (boot or system
+ * sleep), and the PMP is currently running; false otherwise.
+ */
+bool apple_pmp_report_is_ready(const struct device_node *report_np)
+{
+	struct apple_pmp_report *rep;
+	unsigned long flags;
+	bool ready = false;
+
+	if (!report_np)
+		return false;
+	rcu_read_lock();
+	rep = apple_pmp_report_find_rcu(report_np);
+	if (rep) {
+		spin_lock_irqsave(&rep->lock, flags);
+		ready = !rep->defer && (!rep->start || rep->start->ready);
+		spin_unlock_irqrestore(&rep->lock, flags);
+		if (ready)
+			ready = apple_pmp_report_running(rep);
+	}
+	rcu_read_unlock();
+
+	return ready;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_is_ready);
 
 static void apple_pmp_report_entry_restore(struct apple_pmp_report *rep,
 					   const struct apple_pmp_report_entry *ent,
@@ -3656,6 +3737,7 @@ static int apple_pmp_report_parse_dvfs(struct device *dev, const struct apple_pm
 				       struct apple_pmp_report_entry *ent)
 {
 	struct device_node *node = dev->of_node;
+	const char *label;
 	u32 levels[PMP_DVFS_CLASS_CELLS_MAX];
 	u32 dvfs[2];
 	int cells = 0;
@@ -3688,6 +3770,13 @@ static int apple_pmp_report_parse_dvfs(struct device *dev, const struct apple_pm
 	    dvfs[0] >= rep->offsets->dvfs_first + rep->offsets->dvfs_count ||
 	    !apple_pmp_dvfs_word(dvfs[1], levels, cells, &ent->dvfs_on))
 		return dev_err_probe(dev, -EINVAL, "invalid apple,dvfs\n");
+
+	if (rep->dev &&
+	    of_device_is_compatible(rep->dev->of_node, "apple,t6000-pmp-v2-report") &&
+	    of_property_read_bool(node, "apple,adt-dvfs") &&
+	    !of_property_read_string(node, "label", &label) &&
+	    !strcmp(label, "pmp-avd-sys"))
+		ent->dvfs_on = apple_pmp_t600x_avd_dvfs_word(ent->dvfs_on);
 
 	ent->dvfs_entry = dvfs[0];
 	return 0;

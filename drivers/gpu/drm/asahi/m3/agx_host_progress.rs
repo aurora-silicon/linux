@@ -4,7 +4,7 @@
 //! One serialized runtime writer calls record_completion only after proving
 //! retirement. Readers never touch MMIO, allocate, or acquire the runtime lock.
 use core::sync::atomic::{AtomicU64, Ordering};
-use kernel::time::{ClockSource, Monotonic};
+use kernel::time::{ClockId, Monotonic};
 
 pub(crate) struct Progress {
     // Odd epochs conservatively mean potentially outstanding device work.

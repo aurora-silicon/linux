@@ -526,7 +526,7 @@ impl Config {
                 }
             }
         }
-        let now_ns = <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+        let now_ns = <kernel::time::Monotonic as kernel::time::ClockId>::ktime_get() as u64;
         self.drain_stats_only(now_ns)
     }
 
