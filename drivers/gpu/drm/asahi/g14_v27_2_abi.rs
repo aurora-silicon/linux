@@ -1727,6 +1727,24 @@ pub(crate) const LAYOUT_G14G: Layout = Layout {
     firmware_log: false,
 };
 
+/// G13C on 26C62 inserts a four-byte forced-idle timeout before the two
+/// reserved words at hardware +0x2718. Keep the rest of the G13 block,
+/// including the trailing padding, and move both progress flags with it.
+const G13C_FORCED_IDLE_OFFSET: usize = 0x2718;
+/// Use the same five-second sleep budget as the G17 forced-idle path.
+const G13C_FORCED_IDLE_MS: u32 = 5_000;
+
+pub(crate) const LAYOUT_G13C_26C62: Layout = Layout {
+    firmware_word: 0x0c8a_8342_8396_04c8,
+    hardware_bytes: LAYOUT_G14G.hardware_bytes + 4,
+    hardware: &[
+        shift(0, G13C_FORCED_IDLE_OFFSET, 0),
+        shift(G13C_FORCED_IDLE_OFFSET, LAYOUT_G14G.hardware_bytes, 4),
+    ],
+    hardware_words: &[(G13C_FORCED_IDLE_OFFSET, G13C_FORCED_IDLE_MS)],
+    ..LAYOUT_G14G
+};
+
 /// G14X (T6020) firmware 27.2:
 ///
 /// - The root's version word is 0x0c8a836f049404b8; its low half is the runtime directory's
@@ -2209,7 +2227,7 @@ mod tests {
 
     #[test]
     fn hardware_words_are_aligned_words_inside_the_block() {
-        for layout in [&LAYOUT_G14G, &LAYOUT_G14X] {
+        for layout in [&LAYOUT_G14G, &LAYOUT_G14X, &LAYOUT_G13C_26C62] {
             for &(offset, _) in layout.hardware_words {
                 assert_eq!(offset % 4, 0);
                 assert!(offset + 4 <= layout.hardware_bytes);
@@ -2218,6 +2236,22 @@ mod tests {
         }
         assert_eq!(LAYOUT_G14X.hardware_words, &[(0xfe4, 1)]);
         assert!(LAYOUT_G14G.hardware_words.is_empty());
+    }
+
+    #[test]
+    fn g13c_26c62_moves_only_the_hardware_tail() {
+        let layout = &LAYOUT_G13C_26C62;
+        assert_eq!(layout.firmware_word, 0x0c8a_8342_8396_04c8);
+        assert_eq!(layout.hardware_words, &[(0x2718, 5000)]);
+        assert_eq!(layout.hardware_bytes, 0x278c);
+        for offset in 0..0x2788 {
+            let dest = if offset < 0x2718 { offset } else { offset + 4 };
+            assert_eq!(LAYOUT_G14G.hardware_at(offset), Some(offset));
+            assert_eq!(layout.hardware_at(offset), Some(dest));
+        }
+        assert_eq!(layout.hardware_at(0x2788), None);
+        assert_eq!(layout.hardware_at(0x277e), Some(0x2782));
+        assert_eq!(layout.hardware_at(0x2782), Some(0x2786));
     }
 
     #[test]

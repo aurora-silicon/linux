@@ -893,11 +893,25 @@ impl platform::Driver for AsahiPlatformDriver {
 
         // The loader advertises the supported wire layout independently of the image version.
         // The register description in HwConfig is the single source of handoff support.
-        if compat.as_slice() == [27, 2, 0] {
+        if matches!(compat.as_slice(), [27, 2, 0] | [27, 3, 0]) {
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
             {
                 let chip = cfg.v27_2.as_ref().ok_or(ENODEV)?;
-                return AsahiPlatformDriver::probe_g14_v27_2(pdev, cfg, chip);
+                let layout = if compat.as_slice() == [27, 3, 0] {
+                    // A fixed-length read alone would accept a longer tuple with this prefix.
+                    if fwnode.property_count_elem::<u32>(c"apple,firmware-compat")? != 3
+                        || fwnode.property_count_elem::<u32>(c"apple,firmware-version")? != 3
+                    {
+                        return Err(ENODEV);
+                    }
+                    let version: KVec<u32> = fwnode
+                        .property_read_array_vec(c"apple,firmware-version", 3)?
+                        .required_by(pdev.as_ref())?;
+                    crate::g14_v27_2::g13c_27_3_layout(cfg, version.as_slice())?
+                } else {
+                    crate::g14_v27_2::family_layout(cfg)?
+                };
+                return AsahiPlatformDriver::probe_g14_v27_2(pdev, cfg, chip, layout);
             }
             #[cfg(not(CONFIG_DRM_ASAHI_G14_V27_2))]
             return Err(ENODEV);
@@ -1026,15 +1040,16 @@ impl platform::Driver for AsahiPlatformDriver {
 }
 
 impl AsahiPlatformDriver {
-    /// G14 with firmware 27.2: start the firmware and register its DRM device.
+    /// Start the kernel-managed G13/G14 firmware and register its DRM device.
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     fn probe_g14_v27_2<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
         cfg: &'static hw::HwConfig,
         chip: &'static hw::HwConfigV27_2,
+        layout: &'static crate::g14_v27_2_abi::Layout,
     ) -> Result<AsahiPlatformDriverData<'bound>> {
         let crate::g14_v27_2::Started { backend, drm, binding, resources } =
-            crate::g14_v27_2::start(pdev, cfg, chip)?;
+            crate::g14_v27_2::start(pdev, cfg, chip, layout)?;
         let gpu = backend.clone() as Arc<dyn gpu::Gpu>;
         let stats = gpu.stats_snapshot();
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
@@ -1050,8 +1065,9 @@ impl AsahiPlatformDriver {
         };
         dev_info!(
             pdev.as_ref(),
-            "{:?} firmware 27.2 running; DRM device registered\n",
-            cfg.gpu_gen
+            "{:?} firmware running with InitData {:#x}; DRM device registered\n",
+            cfg.gpu_gen,
+            layout.firmware_word
         );
         let raw_dev = pdev.as_ref().as_raw();
         let raw_stats = match crate::sysfs_exports::register_qualified(
