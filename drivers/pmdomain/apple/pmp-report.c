@@ -170,6 +170,8 @@ struct apple_pmp_report {
 	 * while it's stopped for a system sleep.
 	 */
 	bool defer;
+	/* Requests whose acknowledgment the flush of the deferred ones gave up on. */
+	u64 unanswered;
 	/* Pre-replay hardware bits captured when deferred requests are flushed. */
 	u64 replayed_orig, replayed_mask;
 	/* The request word when a system sleep stopped the PMP. */
@@ -778,9 +780,11 @@ static void apple_pmp_report_ready_work(struct work_struct *work)
 	spin_unlock_irqrestore(&rep->lock, flags);
 
 	if (want && readq_poll_timeout(rep->base + offs->actual, val,
-				       (val & want) == want, 1000, 1000000))
+				       (val & want) == want, 1000, 1000000)) {
 		dev_warn(rep->dev, "PMP did not acknowledge requests %#llx (ack %#llx)\n",
 			 want, val);
+		WRITE_ONCE(rep->unanswered, want & ~val);
+	}
 	dev_info(rep->dev, "PMP running (status %#llx), requests %#llx\n",
 		 readq(rep->base + offs->status), want);
 	apple_pmp_report_t6050_boot(rep);
@@ -2035,7 +2039,9 @@ static int apple_pmp_start_wait(struct apple_pmp_start *st, u32 id,
 /*
  * For a report that defers requests until an independently started PMP runs:
  * check that the PMP was handed over, is running, has flushed its deferred
- * requests, and has both received and acknowledged @id.
+ * requests, and has both received and acknowledged @id. The flush waits for
+ * the acknowledgments itself: a request still without one after that is
+ * -ETIMEDOUT, so that callers don't each wait for it again.
  */
 static int apple_pmp_report_defer_ready(const struct apple_pmp_report *rep, u32 id)
 {
@@ -2051,8 +2057,10 @@ static int apple_pmp_report_defer_ready(const struct apple_pmp_report *rep, u32 
 		return -EIO;
 	tgt = readq(rep->base + rep->offsets->tgt_read);
 	actual = readq(rep->base + rep->offsets->actual);
-	if (!apple_pmp_report_fw_valid(rep) || !(tgt & BIT_ULL(id)) || !(actual & BIT_ULL(id)))
+	if (!apple_pmp_report_fw_valid(rep) || !(tgt & BIT_ULL(id)))
 		return -EIO;
+	if (!(actual & BIT_ULL(id)))
+		return READ_ONCE(rep->unanswered) & BIT_ULL(id) ? -ETIMEDOUT : -EIO;
 	return 0;
 }
 
@@ -2065,7 +2073,7 @@ static int apple_pmp_report_defer_ready(const struct apple_pmp_report *rep, u32 
  * call starts it. For a report that defers requests until an independently
  * started PMP runs, check whether the PMP is running and has acknowledged
  * @entry, returning -EIO while the PMP is still starting or has not yet
- * acknowledged the request.
+ * acknowledged the request, and -ETIMEDOUT once the report gave up on it.
  *
  * Context: Process context; sleeps.
  * Return: 0 once the PMP runs and has acknowledged @entry, -EPROBE_DEFER

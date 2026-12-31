@@ -183,6 +183,7 @@ struct apple_pmp_report {
 	/* Entries the PMP never acknowledges: a wake doesn't wait for them. */
 	u64 no_ack;
 	bool defer;
+	u64 unanswered;
 	bool crashed;
 	/* Firmware-driven sleep: the request word at its start, the DVFS words kept. */
 	u64 sleep_request, commit_owned;

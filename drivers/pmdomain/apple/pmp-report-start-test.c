@@ -750,6 +750,40 @@ static void pmp_ready_work_replay_test(struct kunit *test)
 	pst_drain(t);
 }
 
+/*
+ * The flush itself waits for the acknowledgments. A request the PMP left
+ * unanswered is then over for every display processor that asks about it in
+ * turn: -EIO would have each of them wait for it again. An answered request,
+ * a late acknowledgment and a request made since are not affected.
+ */
+static void pmp_ready_work_unanswered_test(struct kunit *test)
+{
+	struct apple_pmp_report_entry *ent;
+	struct pst *t = pst_new_dvfs(test, &ent, true);
+
+	t->rep.start = NULL;
+	t->rep.defer = true;
+	INIT_DELAYED_WORK(&t->rep.ready_work, apple_pmp_report_ready_work);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pst_cancel_ready_work, &t->rep), 0);
+	t->rep.known = PST_SEED;
+	t->rep.shadow = PST_SEED;
+	pst_write(t, pst_dvfs_offsets.status, PMP_REPORT_READY);
+	pst_write(t, pst_dvfs_offsets.actual, PST_ACK);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -EIO);
+
+	apple_pmp_report_ready_work(&t->rep.ready_work.work);
+	KUNIT_EXPECT_EQ(test, t->rep.ready_want, PST_SEED);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 0), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -ETIMEDOUT);
+
+	pst_write(t, pst_dvfs_offsets.tgt_read, PST_SEED | BIT_ULL(9));
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 9), -EIO);
+
+	pst_write(t, pst_dvfs_offsets.actual, PST_SEED);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), 0);
+	pst_drain(t);
+}
+
 static struct kunit_case pmp_start_cases[] = {
 	KUNIT_CASE(pmp_start_t6030_deferred_external_test),
 	KUNIT_CASE(pmp_start_t6030_external_first_test),
@@ -774,6 +808,7 @@ static struct kunit_case pmp_start_cases[] = {
 	KUNIT_CASE(pmp_start_nonseed_no_ack_skips_poll_test),
 	KUNIT_CASE(pmp_dvfs_sleep_release_test),
 	KUNIT_CASE(pmp_ready_work_replay_test),
+	KUNIT_CASE(pmp_ready_work_unanswered_test),
 	{}
 };
 
