@@ -1519,6 +1519,49 @@ static void apple_dart_test_resume_retained(struct kunit *test)
 			dart->hw->ttbr_valid | 0x1000);
 }
 
+/* What the radio's host is told, with the test device taken for one of this driver. */
+static int apple_dart_test_radio_usable(struct apple_dart *dart)
+{
+	struct device_driver *drv = dart->dev->driver;
+	int ret;
+
+	dart->dev->driver = &apple_dart_driver.driver;
+	ret = apple_dart_radio_usable(dart->dev);
+	dart->dev->driver = drv;
+	return ret;
+}
+
+/* A hibernation keeps the radio's DART on, and takes a display DART only when it is down. */
+static void apple_dart_test_hib_freeze(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_sleeping(test);
+
+	dart->managed_sids = BIT(1) | BIT(2);
+	/* A runtime suspend, which has no sleep target either. */
+	KUNIT_EXPECT_EQ(test, apple_dart_suspend(dart->dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, dart->s2idle_kept);
+	KUNIT_EXPECT_EQ(test, apple_dart_radio_usable(NULL), -ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_dart_radio_usable(dart->dev), -ENODEV);
+	dart->hib_freeze = true;
+	KUNIT_ASSERT_EQ(test, apple_dart_suspend(dart->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_radio_usable(dart), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_radio_usable(dart), 0);
+	/* Lost with a cold boot: not taken for kept. */
+	KUNIT_ASSERT_EQ(test, apple_dart_suspend(dart->dev), 0);
+	writel(0, dart->regs + DART_TTBR(dart, 2, 0));
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), -EIO);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_radio_usable(dart), -EIO);
+
+	dart->managed_sids = 0;
+	dart->preserve_display = true;
+	KUNIT_EXPECT_EQ(test, apple_dart_suspend(dart->dev), -EBUSY);
+	WRITE_ONCE(dart->host_off, true);
+	KUNIT_EXPECT_EQ(test, apple_dart_suspend(dart->dev), 0);
+	WRITE_ONCE(dart->host_off, false);
+	dart->hib_freeze = false;
+}
+
 static void apple_dart_test_resume_lost(struct kunit *test)
 {
 	struct apple_dart *dart = apple_dart_test_sleeping(test);
@@ -6753,6 +6796,7 @@ static void apple_dart_test_t6000_locked_sleep_restores_tunables(struct kunit *t
 }
 
 static struct kunit_case apple_dart_test_cases[] = {
+	KUNIT_CASE(apple_dart_test_hib_freeze),
 	KUNIT_CASE(apple_dart_test_v27_banks),
 	KUNIT_CASE(apple_dart_test_parse_own_tunables),
 	KUNIT_CASE(apple_dart_test_t8020_own_tunables_reset_and_resume),

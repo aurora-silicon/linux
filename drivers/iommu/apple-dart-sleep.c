@@ -61,6 +61,17 @@ static void apple_dart_sleep_unlink(void *data)
 	device_link_del(data);
 }
 
+/* The register that filters the T8132 radio's DART, only for the DART at its address. */
+static struct regmap *apple_dart_managed_gapf(struct apple_dart *dart)
+{
+	struct resource res;
+
+	if (of_address_to_resource(dart->dev->of_node, 0, &res) ||
+	    res.start != 0x490000000ULL || resource_size(&res) != 0x20000)
+		return ERR_PTR(-EINVAL);
+	return syscon_regmap_lookup_by_compatible("apple,t8132-ps-prot");
+}
+
 int apple_dart_sleep_bind(struct device *backend, struct device *client,
 			  struct apple_dart_sleep *sleep)
 {
@@ -87,12 +98,7 @@ int apple_dart_sleep_bind(struct device *backend, struct device *client,
 	s->dart = dart;
 	s->record = sleep;
 	if (dart->managed_sids) {
-		struct resource res;
-
-		if (of_address_to_resource(dart->dev->of_node, 0, &res) ||
-		    res.start != 0x490000000ULL || resource_size(&res) != 0x20000)
-			return -EINVAL;
-		s->gapf = syscon_regmap_lookup_by_compatible("apple,t8132-ps-prot");
+		s->gapf = apple_dart_managed_gapf(dart);
 		if (IS_ERR(s->gapf))
 			return PTR_ERR(s->gapf);
 	}
@@ -412,12 +418,14 @@ static int apple_dart_sleep_write_back(struct apple_dart_sleep_state *s)
 	dart_power_mask_errors(dart->regs, true);
 	ret = dart_power_write(dart->regs, 0x210, p->diag);
 	if (ret)
-		return ret;
+		goto unmask;
 	if (p->has_tz)
 		for (unsigned int i = 0; i < DART_POWER_TZ_WORDS; i++)
 			if ((apple_dart_readl(dart, dart_power_tz[i].offset) &
-			     dart_power_tz[i].mask) != p->tz[i])
-				return -EUCLEAN;
+			     dart_power_tz[i].mask) != p->tz[i]) {
+				ret = -EUCLEAN;
+				goto unmask;
+			}
 	for (unsigned int i = 0; i < DART_POWER_TUNABLES; i++) {
 		bool apf_locked = dart_power_tunables[i].offset >= 0x300 &&
 				  (protect & lock & BIT(2));
@@ -426,7 +434,7 @@ static int apple_dart_sleep_write_back(struct apple_dart_sleep_state *s)
 					dart_power_tunables[i].mask, p->tunable[i],
 					locked || apf_locked);
 		if (ret)
-			return ret;
+			goto unmask;
 	}
 	for (unsigned int sid = 0; sid < dart->num_streams; sid++) {
 		ret = dart_power_config(dart->regs, DART_TCR(dart, sid), ~0U,
@@ -434,13 +442,13 @@ static int apple_dart_sleep_write_back(struct apple_dart_sleep_state *s)
 			      dart_power_config(dart->regs, DART_TTBR(dart, sid, 0), ~0U,
 						s->ttbr[sid][0], locked);
 		if (ret)
-			return ret;
+			goto unmask;
 	}
 	ret = dart_power_flush(dart->regs, false)				    ?:
 		      dart_power_config(dart->regs, 0x228, ~0U, p->pair[0], locked) ?:
 		      dart_power_config(dart->regs, 0x22c, ~0U, p->pair[1], locked);
 	if (ret)
-		return ret;
+		goto unmask;
 	dart_power_mask_errors(dart->regs, false);
 	for (unsigned int i = 0; i < BITS_TO_U32(dart->num_streams); i++) {
 		ret = dart_power_write(dart->regs, dart->hw->enable_streams + 4 * i, s->enabled[i]);
@@ -448,6 +456,10 @@ static int apple_dart_sleep_write_back(struct apple_dart_sleep_state *s)
 			return ret;
 	}
 	return 0;
+
+unmask:
+	dart_power_mask_errors(dart->regs, false);
+	return ret;
 }
 
 /* Called after parent and port clocks, while PERST and endpoint BME stay held. */
@@ -479,6 +491,86 @@ int apple_dart_sleep_power_restore(struct apple_dart_sleep *sleep)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_dart_sleep_power_restore);
+
+/* At probe: apple_dart_managed_hib_save() may not allocate. */
+int apple_dart_managed_hib_init(struct apple_dart *dart)
+{
+	struct apple_dart_sleep_state *s;
+
+	if (!IS_ENABLED(CONFIG_HIBERNATION))
+		return 0;
+	s = devm_kzalloc(dart->dev, sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+	s->dart = dart;
+	s->gapf = apple_dart_managed_gapf(dart);
+	if (IS_ERR(s->gapf)) {
+		if (PTR_ERR(s->gapf) == -EPROBE_DEFER)
+			return dev_err_probe(dart->dev, -EPROBE_DEFER, "clock-protection bank\n");
+		/* Without it nothing is saved, and only a hibernation loses the radio. */
+		s->gapf = NULL;
+	}
+	dart->hib_state = s;
+	return 0;
+}
+
+/*
+ * Hibernation: the radio's DART stays on while the image is taken and written,
+ * so only record its registers, in the image. Its users are suspended by now.
+ * A failure is no reason to refuse: after a cold restore the radio stays off.
+ */
+void apple_dart_managed_hib_save(struct apple_dart *dart)
+{
+	struct apple_dart_sleep_state *s = dart->hib_state;
+	int ret;
+
+	if (!s)
+		return;
+	s->power.valid = false;
+	ret = apple_dart_sleep_snapshot(s, false) ?: apple_dart_sleep_power_capture(s);
+	if (ret)
+		dev_warn(dart->dev, "state not saved for hibernation: %d\n", ret);
+	else
+		dev_dbg(dart->dev, "state saved for hibernation\n");
+}
+
+/*
+ * Another boot loaded the image: the DART is as the boot loader or the kernel
+ * that loaded the image left it. Nothing uses it: the radio's link is normally
+ * down, and otherwise that kernel has stopped its users.
+ */
+int apple_dart_managed_hib_restore(struct apple_dart *dart)
+{
+	struct apple_dart_sleep_state *s = dart->hib_state;
+	int ret;
+
+	if (!s || !s->power.valid)
+		return -ENODATA;
+	s->power.valid = false;
+	ret = apple_dart_sleep_idle(s);
+	if (ret) {
+		dev_err(dart->dev, "not idle before its restore: %d\n", ret);
+		return ret;
+	}
+	for (unsigned int sid = 0; sid < dart->num_streams; sid++) {
+		if (!(apple_dart_readl(dart, dart->hw->enable_streams + 4 * (sid / 32)) &
+		      BIT(sid % 32)))
+			continue;
+		apple_dart_writel(dart, BIT(sid % 32),
+				  DART_T8110_DISABLE_STREAMS + 4 * (sid / 32));
+		/* Complete each stream-disable command before the next one. */
+		mb();
+		apple_dart_readl(dart, DART_T8110_DISABLE_STREAMS + 4 * (sid / 32));
+	}
+	/* This refuses with a stream still enabled. */
+	ret = apple_dart_sleep_write_back(s);
+	if (ret)
+		return ret;
+	/* The translations are in place before the host starts the link. */
+	dma_wmb();
+	dev_info(dart->dev, "set up again after hibernation\n");
+	return 0;
+}
 
 int apple_dart_sleep_seal(struct apple_dart_sleep *sleep)
 {
