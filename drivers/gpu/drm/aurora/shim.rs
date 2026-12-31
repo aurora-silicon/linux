@@ -8,7 +8,8 @@ mod core_shim;
 pub(crate) use core_shim::{
     classic_vertex_clustering, coarse_now_ns, cond_resched_or_fatal, display_prepare,
     dma_resv_trylock, mbox_check_lifecycle, mbox_get, mbox_start_cpu, mbox_stop_cpu,
-    memory_sysfs_register, psd_set, rtkit_boot_with_log, rtkit_set_rx_util_min, save_crash_log,
+    memory_limits_sysfs_register, memory_sysfs_register, psd_set, rtkit_boot_with_log,
+    rtkit_set_rx_util_min, save_crash_log,
     stage_a_sysfs_register, stage_a_sysfs_unregister, stats_sysfs_register, timer_counter,
     timer_freq, warn_render_target,
 };
