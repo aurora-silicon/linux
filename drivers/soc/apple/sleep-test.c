@@ -5724,7 +5724,7 @@ static void apple_sleep_test_t8142_alarm(struct kunit *test)
 	struct apple_sleep_soc *soc = kunit_kzalloc(test, sizeof(*soc), GFP_KERNEL);
 	struct apple_sleep_test_rtc rtc = { .counter = 1000 };
 	void *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
-	bool saved_ok = t8142_alarm_ok, saved_param = sleep_pmu_alarm;
+	bool saved_ok = t8142_alarm_ok;
 	u64 saved_counter = t8142_alarm_counter;
 	int saved_ret = t8142_post_ret;
 	u8 saved_alarm[4];
@@ -5738,7 +5738,6 @@ static void apple_sleep_test_t8142_alarm(struct kunit *test)
 	s->spmi = (void __iomem *)regs;
 	writel(M5_SPMI_RX_EMPTY, s->spmi + M5_SPMI_STATUS);
 	test->priv = &rtc;
-	sleep_pmu_alarm = true;
 	kunit_activate_static_stub(test, t8142_pmu, apple_sleep_test_rtc_xfer);
 
 	for (i = 0; i < ARRAY_SIZE(cases); i++) {
@@ -5756,7 +5755,6 @@ static void apple_sleep_test_t8142_alarm(struct kunit *test)
 
 	kunit_deactivate_static_stub(test, t8142_pmu);
 	test->priv = NULL;
-	sleep_pmu_alarm = saved_param;
 	t8142_alarm_ok = saved_ok;
 	t8142_alarm_counter = saved_counter;
 	t8142_post_ret = saved_ret;

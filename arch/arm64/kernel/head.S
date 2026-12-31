@@ -424,7 +424,7 @@ pen:	ldr	x4, [x3]
 	orr	x4, x4, #0x8000000000000000
 	msr_s	sys_reg(3, 5, 15, 6, 2), x4
 	/*
-	 * 2 = the sleep driver asked for the last WFI at EL1 (apple_sleep.el1_wfi=2): from EL2,
+	 * 2 = the sleep driver asked for the last WFI at EL1 (a SoC with el1_wfi): from EL2,
 	 * MMU off (as here), every exception masked, no traps, stage 2 off, fast IPIs acked.
 	 */
 	cmp	x5, #2
