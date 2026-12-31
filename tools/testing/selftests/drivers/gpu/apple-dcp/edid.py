@@ -1601,6 +1601,7 @@ struct apple_dcp {
     struct delayed_work link_recovery_wq;
     struct delayed_work hotplug_retrain_retry_wq;
     struct delayed_work hybrid_wq;
+    struct work_struct typec_dsc_wq;
     struct delayed_work hdmi_converter_off_wq;
     struct delayed_work peer_recall_wq;
     struct work_struct t8132_port_work;

@@ -757,6 +757,8 @@ static int dptxport_call_set_link_rate(struct apple_epic_service *s, const void 
     ((struct dptx_port *)s->cookie)->link_rate=((const struct dptxport_apcall_link_rate *)data)->link_rate; return 0;
 }
 static bool dcp_firmware_metadata_enabled(struct apple_dcp *d) { return d->hw.iomfb_method_profile==2; }
+/* No display in these scenarios is on a Type-C pipeline that could compress it. */
+static void __attribute__((unused)) dcp_typec_display_described(struct apple_dcp *d) { (void)d; }
 #define dcp_trace_metadata(d,p,v) ((void)0)
 '''
     callback_types='typedef u64 __le64;\n'+callback_types

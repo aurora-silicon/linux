@@ -587,7 +587,7 @@ struct apple_dcp {
 	struct delayed_work typec_relink_wq, announce_wq, external_stop_retry_wq, hdmi_settle_wq,
 			    hdmi_recheck_wq, link_recovery_wq, hotplug_retrain_retry_wq, hybrid_wq,
 			    hdmi_converter_off_wq, peer_recall_wq;
-	struct work_struct external_stop_work, tb_event_work;
+	struct work_struct external_stop_work, tb_event_work, typec_dsc_wq;
 	/* Takes a hybrid pipeline back for a fixed HDMI output (dcp_typec_hdmi_reclaim_work()) */
 	struct work_struct hdmi_reclaim_wq;
 	struct mutex tb_event_lock;

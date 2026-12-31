@@ -169,6 +169,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         'dcp_typec_follows_crtc','dcp_typec_owner_mask','dcp_typec_set_port_mask'))
     pos=actual.index('static int dcp_typec_route_deactivate(')
     deactivate_body=block(dcp,'static int dcp_typec_route_deactivate(')
+    extra+='    #ifndef KUNIT_STATIC_STUB_REDIRECT\n    #define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)\n    #endif\n'
     if 'dcp_fabric_hdmi_converter_idle(' in deactivate_body:
         # No pipeline in these scenarios has an HDMI converter to power down.
         extra+='    static void dcp_fabric_hdmi_converter_idle(struct apple_dcp *d) { (void)d; }\n'
@@ -471,7 +472,7 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
     struct platform_device { struct device dev; };
     struct apple_dcp { struct device *dev; struct apple_crtc *crtc; void *typec_connector; bool typec_cable_connected; };
     struct apple_dcp_typec_route { struct list_head port_link; struct apple_dcp *dcp; void *xbar; struct dcp_fabric_route core; bool selected; };
-    struct apple_dcp_typec_port { struct list_head link, routes; struct apple_dcp_typec_route *owner; void *connector_np; bool dp_wanted, dp_hpd, hpd, typec_yielded, busy_noted; };
+    struct apple_dcp_typec_port { struct list_head link, routes; struct apple_dcp_typec_route *owner; void *connector_np; bool dp_wanted, dp_hpd, hpd, typec_yielded, busy_noted, dsc_moved; };
     static struct list_head dcp_typec_ports = LIST_HEAD_INIT(dcp_typec_ports);
     static int dcp_typec_fabric_lock;
     static struct platform_device *to_platform_device(struct device *d) { return container_of(d, struct platform_device, dev); }

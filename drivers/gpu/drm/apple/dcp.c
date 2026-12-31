@@ -5137,6 +5137,7 @@ int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_disconnect, dcp, port);
 	if (dcp_is_retained_external(dcp)) {
 		ret = dcp_external_disconnect(dcp, false);
 		dcp_fabric_pmp_idle(dcp);
@@ -9287,6 +9288,7 @@ void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable)
 	}
 	disable_delayed_work_sync(&dcp->hotplug_retrain_retry_wq);
 	disable_delayed_work_sync(&dcp->hybrid_wq);
+	disable_work_sync(&dcp->typec_dsc_wq);
 	disable_delayed_work_sync(&dcp->peer_recall_wq);
 	disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
 	dcp_fabric_pmp_stop(dcp, release_cable ? "driver unbind" : "work disabled");
@@ -9309,6 +9311,7 @@ void dcp_enable_typec_work(struct apple_dcp *dcp)
 	enable_work(&dcp->t8132_port_work);
 	enable_delayed_work(&dcp->hotplug_retrain_retry_wq);
 	enable_delayed_work(&dcp->hybrid_wq);
+	enable_work(&dcp->typec_dsc_wq);
 	enable_delayed_work(&dcp->peer_recall_wq);
 	dcp_peer_recall_resume(dcp);
 	enable_delayed_work(&dcp->hdmi_converter_off_wq);
@@ -10527,6 +10530,7 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 		/* Its handler talks to the session this unbind leaves behind. */
 		if (dcp->hdmi_hpd_irq)
 			disable_irq(dcp->hdmi_hpd_irq);
+		disable_work_sync(&dcp->typec_dsc_wq);
 		disable_delayed_work_sync(&dcp->peer_recall_wq);
 		/* Its power-down releases the port over that session too. */
 		disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
