@@ -580,8 +580,20 @@ static bool dcp_rebalance_deactivate(void *data, void *entry)
 	    (dcp->typec_connector && dcp->typec_connector->connected)) {
 		ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
 		/* H17P external pipes keep their own stop recovery, as before. */
-		if (ret && !dcp_is_retained_external(dcp))
+		if (ret && !dcp_is_retained_external(dcp)) {
+			/*
+			 * The display was reported gone before the firmware
+			 * refused. A connect, which announces it again, skips a
+			 * port that is still connected: release it first, as
+			 * dcp_fabric_hdmi_sleep_release() does.
+			 */
+			if (port->dp_hpd) {
+				if (READ_ONCE(dcp->dptxport[0].connected))
+					dcp_dptx_disconnect(dcp, 0);
+				dcp_typec_port_attach(port);
+			}
 			return true;
+		}
 	}
 	port->hpd = false;
 	ctx.port = port;
