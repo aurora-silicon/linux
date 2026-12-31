@@ -61,6 +61,8 @@ def main():
         groups['isp-fw.c'] += ['apple_isp_isr_thread']
         if 'void apple_isp_firmware_flush(' in inputs['isp-fw.c']:
             groups['isp-fw.c'] += ['apple_isp_firmware_flush']
+        inputs['isp-drv.c'] = (DRIVER / 'isp-drv.c').read_text()
+        groups['isp-drv.c'] = ['apple_isp_remove']
     bodies = {n: function(inputs[f], n) for f, names in groups.items() for n in names}
     if args.suite == 'session' and 'apple_isp_video_error(isp);' in bodies['apple_isp_isr_thread']:
         bodies = {'apple_isp_video_error': function(
@@ -156,6 +158,9 @@ def main():
     if 'isp_append_meta(' in bodies.get('isp_submit_buffers', ''):
         bodies = {'isp_append_meta': function(
             (DRIVER / 'isp-v4l2.c').read_text(), 'isp_append_meta'), **bodies}
+    if 'isp_stream_set_running(isp)' in bodies.get('apple_isp_start_streaming', ''):
+        bodies = {'isp_stream_set_running': function(
+            (DRIVER / 'isp-v4l2.c').read_text(), 'isp_stream_set_running'), **bodies}
     if 'apple_isp_indicator_end(isp);' in bodies.get('apple_isp_stop_capture', ''):
         end_indicator = function((DRIVER / 'isp-cam.c').read_text(), 'apple_isp_indicator_end')
         bodies = {'apple_isp_indicator_end': end_indicator, **bodies}

@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Both dies use the external display power calls and GAPF layout of
+ * t6050-j716c-sleep-devices.dtsi. Each offset is local to its die.
+ * The second die starts with HDMI, then the three front ports.
+ */
+
+&dcpext0 {
+	apple,sleep-power-args = [01 00 00 01 01 00 00 00];
+	apple,sleep-a500-args = [00 01 00 00 00 00 00 00];
+};
+
+&dart_dcpext0 {
+	apple,gapf-slice = <0x500>;
+	apple,gapf-slice-values = <0x12 0x2>;
+};
+
+&dcpext1 {
+	apple,sleep-power-args = [01 00 00 01 01 00 00 00];
+	apple,sleep-a500-args = [00 01 00 00 00 00 00 00];
+};
+
+&dcpext1_dart {
+	apple,gapf-slice = <0x840>;
+	apple,gapf-slice-values = <0x12 0x2>;
+};
+
+&dcpext2 {
+	apple,sleep-power-args = [01 00 00 01 01 00 00 00];
+	apple,sleep-a500-args = [00 01 00 00 00 00 00 00];
+};
+
+&dcpext2_dart {
+	apple,gapf-slice = <0x6c0>;
+	apple,gapf-slice-values = <0x12 0x2>;
+};
+
+&dcpext3 {
+	apple,sleep-power-args = [01 00 00 01 01 00 00 00];
+	apple,sleep-a500-args = [00 01 00 00 00 00 00 00];
+};
+
+&dcpext3_dart {
+	apple,gapf-slice = <0x780>;
+	apple,gapf-slice-values = <0x12 0x2>;
+};
+
+&dcpext0_die1 {
+	apple,sleep-power-args = [01 00 00 01 01 00 00 00];
+	apple,sleep-a500-args = [00 01 00 00 00 00 00 00];
+};
+
+&dart_dcpext0_die1 {
+	apple,gapf-slice = <0x500>;
+	apple,gapf-slice-values = <0x12 0x2>;
+};
+
+&dcpext5 {
+	apple,sleep-power-args = [01 00 00 01 01 00 00 00];
+	apple,sleep-a500-args = [00 01 00 00 00 00 00 00];
+};
+
+&dcpext5_dart {
+	apple,gapf-slice = <0x840>;
+	apple,gapf-slice-values = <0x12 0x2>;
+};
+
+&dcpext6 {
+	apple,sleep-power-args = [01 00 00 01 01 00 00 00];
+	apple,sleep-a500-args = [00 01 00 00 00 00 00 00];
+};
+
+&dcpext6_dart {
+	apple,gapf-slice = <0x6c0>;
+	apple,gapf-slice-values = <0x12 0x2>;
+};
+
+&dcpext7 {
+	apple,sleep-power-args = [01 00 00 01 01 00 00 00];
+	apple,sleep-a500-args = [00 01 00 00 00 00 00 00];
+};
+
+&dcpext7_dart {
+	apple,gapf-slice = <0x780>;
+	apple,gapf-slice-values = <0x12 0x2>;
+};

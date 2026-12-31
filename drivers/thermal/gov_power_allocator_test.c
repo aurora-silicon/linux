@@ -171,6 +171,82 @@ static void power_allocator_test_timed_gain_bound(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->tzp.k_i, S32_MAX);
 }
 
+static void power_allocator_test_legacy_overshoot_gain(struct kunit *test)
+{
+	struct power_allocator_test_ctx *ctx = test->priv;
+	struct thermal_trip switch_on = { .temperature = 58000 };
+
+	/* Without an explicit overshoot range, k_po retains the legacy estimate. */
+	ctx->tzp.sustainable_power = 6000;
+	ctx->params.sustainable_power = 6000;
+	estimate_pid_constants(&ctx->tz, 6000, &switch_on, 95000);
+	KUNIT_EXPECT_EQ(test, ctx->tzp.k_po, 166);
+	KUNIT_EXPECT_EQ(test, ctx->tzp.k_pu, 332);
+	KUNIT_EXPECT_EQ(test, ctx->tzp.k_i, 33);
+}
+
+static void power_allocator_test_overshoot_range(struct kunit *test)
+{
+	struct power_allocator_test_ctx *ctx = test->priv;
+	struct thermal_trip switch_on = { .temperature = 58000 };
+	u32 budget;
+
+	/*
+	 * A 15 C overshoot span scales k_po without altering k_pu or k_i,
+	 * keeping below-control behavior unchanged while cutting the budget
+	 * below a single 3119 mW P-core well before 110 C.
+	 */
+	ctx->tzp.sustainable_power = 6000;
+	ctx->params.sustainable_power = 6000;
+	ctx->tzp.overshoot_range_mc = 15000;
+	estimate_pid_constants(&ctx->tz, 6000, &switch_on, 95000);
+	KUNIT_EXPECT_EQ(test, ctx->tzp.k_po, 409);
+	KUNIT_EXPECT_EQ(test, ctx->tzp.k_pu, 332);
+	KUNIT_EXPECT_EQ(test, ctx->tzp.k_i, 33);
+
+	reset_pid_controller(&ctx->params);
+	ctx->tz.temperature = 90000;
+	KUNIT_EXPECT_EQ(test, pid_controller(&ctx->tz, 95000, 12476), 7621U);
+
+	reset_pid_controller(&ctx->params);
+	ctx->tz.temperature = 95000;
+	KUNIT_EXPECT_EQ(test, pid_controller(&ctx->tz, 95000, 12476), 6000U);
+
+	/* Proportional term alone cuts below 3119 mW at 105 C and to 8 mW at 110 C. */
+	ctx->tzp.k_i = 0;
+	reset_pid_controller(&ctx->params);
+	ctx->tz.temperature = 105000;
+	budget = pid_controller(&ctx->tz, 95000, 12476);
+	KUNIT_EXPECT_EQ(test, budget, 2005U);
+	KUNIT_EXPECT_LT(test, budget, 3119U);
+
+	reset_pid_controller(&ctx->params);
+	ctx->tz.temperature = 110000;
+	KUNIT_EXPECT_EQ(test, pid_controller(&ctx->tz, 95000, 12476), 8U);
+
+	/* With default k_i restored, a single 110 C sample drives budget to 0. */
+	ctx->tzp.k_i = 33;
+	reset_pid_controller(&ctx->params);
+	ctx->tz.temperature = 110000;
+	KUNIT_EXPECT_EQ(test, pid_controller(&ctx->tz, 95000, 12476), 0U);
+
+	/* An explicit span wider than control - switch_on is honored too. */
+	ctx->tzp.overshoot_range_mc = 50000;
+	estimate_pid_constants(&ctx->tz, 6000, &switch_on, 95000);
+	KUNIT_EXPECT_EQ(test, ctx->tzp.k_po, 122);
+	KUNIT_EXPECT_EQ(test, ctx->tzp.k_pu, 332);
+}
+
+static void power_allocator_test_overshoot_gain_bound(struct kunit *test)
+{
+	struct power_allocator_test_ctx *ctx = test->priv;
+	struct thermal_trip switch_on = { .temperature = 58000 };
+
+	ctx->tzp.overshoot_range_mc = 1;
+	estimate_pid_constants(&ctx->tz, 2100000, &switch_on, 95000);
+	KUNIT_EXPECT_EQ(test, ctx->tzp.k_po, S32_MAX);
+}
+
 static struct kunit_case power_allocator_test_cases[] = {
 	KUNIT_CASE(power_allocator_test_no_positive_windup),
 	KUNIT_CASE(power_allocator_test_hot_integrates),
@@ -182,6 +258,9 @@ static struct kunit_case power_allocator_test_cases[] = {
 	KUNIT_CASE(power_allocator_test_legacy_gain),
 	KUNIT_CASE(power_allocator_test_timed_gain),
 	KUNIT_CASE(power_allocator_test_timed_gain_bound),
+	KUNIT_CASE(power_allocator_test_legacy_overshoot_gain),
+	KUNIT_CASE(power_allocator_test_overshoot_range),
+	KUNIT_CASE(power_allocator_test_overshoot_gain_bound),
 	{}
 };
 

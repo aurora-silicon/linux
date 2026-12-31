@@ -7,6 +7,7 @@
 void wbt_init_enable_default(struct gendisk *disk);
 void wbt_disable_default(struct gendisk *disk);
 void wbt_enable_default(struct gendisk *disk);
+void wbt_rotational_changed(struct gendisk *disk);
 
 u64 wbt_get_min_lat(struct request_queue *q);
 bool wbt_disabled(struct request_queue *q);
@@ -22,6 +23,10 @@ static inline void wbt_disable_default(struct gendisk *disk)
 {
 }
 static inline void wbt_enable_default(struct gendisk *disk)
+{
+}
+
+static inline void wbt_rotational_changed(struct gendisk *disk)
 {
 }
 

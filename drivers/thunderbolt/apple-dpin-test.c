@@ -567,6 +567,40 @@ static unsigned int sleep_step(struct apple_dpin_state *s, enum apple_dpin_event
 	return apple_dpin_step(s, &apple_dpin_m1, event, false, 0);
 }
 
+static void apple_dpin_sleep_retained_display(struct kunit *test)
+{
+	struct apple_dpin_state s = { .alive = true, .handed = true, .paused = true };
+	struct apple_dpin_tokens t = {};
+
+	KUNIT_ASSERT_TRUE(test, apple_dpin_token_request(&t, 1, true));
+	KUNIT_ASSERT_TRUE(test, apple_dpin_token_admit(&t, 1));
+	KUNIT_ASSERT_TRUE(test, apple_dpin_token_complete(&t, 1));
+	KUNIT_EXPECT_FALSE(test, apple_dpin_can_reoffer(&s, &t, 1));
+	apple_dpin_step(&s, &apple_dpin_m5, APPLE_DPIN_RESUME, true, 0);
+	KUNIT_EXPECT_TRUE(test, apple_dpin_reoffer_retry(&s, &t, 1, -EAGAIN, 1));
+	KUNIT_EXPECT_TRUE(test, apple_dpin_reoffer_retry(&s, &t, 1, -ENODEV, 2));
+	KUNIT_EXPECT_FALSE(test, apple_dpin_reoffer_retry(&s, &t, 1, 0, 3));
+	KUNIT_EXPECT_FALSE(test, apple_dpin_reoffer_retry(&s, &t, 1, -EIO, 1));
+	KUNIT_EXPECT_FALSE(test, apple_dpin_reoffer_retry(&s, &t, 1, -EAGAIN,
+							 APPLE_DP_FIRMWARE_TRIES));
+	KUNIT_EXPECT_TRUE(test, apple_dpin_can_reoffer(&s, &t, 1));
+	s.rearm = true;
+	KUNIT_EXPECT_FALSE(test, apple_dpin_reoffer_retry(&s, &t, 1, -EAGAIN, 1));
+	KUNIT_EXPECT_FALSE(test, apple_dpin_can_reoffer(&s, &t, 1));
+	s.rearm = false;
+	s.alive = false;
+	KUNIT_EXPECT_FALSE(test, apple_dpin_can_reoffer(&s, &t, 1));
+	s.alive = true;
+	KUNIT_ASSERT_TRUE(test, apple_dpin_token_request(&t, 1, false));
+	KUNIT_EXPECT_FALSE(test, apple_dpin_can_reoffer(&s, &t, 1));
+	KUNIT_ASSERT_TRUE(test, apple_dpin_token_request(&t, 2, true));
+	KUNIT_ASSERT_TRUE(test, apple_dpin_token_admit(&t, 2));
+	KUNIT_EXPECT_FALSE(test, apple_dpin_can_reoffer(&s, &t, 2));
+	KUNIT_ASSERT_TRUE(test, apple_dpin_token_complete(&t, 2));
+	KUNIT_EXPECT_FALSE(test, apple_dpin_can_reoffer(&s, &t, 1));
+	KUNIT_EXPECT_TRUE(test, apple_dpin_can_reoffer(&s, &t, 2));
+}
+
 static void apple_dpin_sleep_deferred_first(struct kunit *test)
 {
 	struct apple_dpin_state s = {};
@@ -1296,6 +1330,7 @@ static struct kunit_case apple_dpin_cases[] = {
 	KUNIT_CASE(apple_dpin_sleep_map_connect_pause),
 	KUNIT_CASE(apple_dpin_sleep_dprx_retention),
 	KUNIT_CASE(apple_dpin_sleep_nhi_replacement),
+	KUNIT_CASE(apple_dpin_sleep_retained_display),
 	KUNIT_CASE(apple_dpin_sleep_deferred_first),
 	KUNIT_CASE(apple_dpin_sleep_aborted_suspend),
 	KUNIT_CASE(apple_dpin_sleep_unplug_before_complete),

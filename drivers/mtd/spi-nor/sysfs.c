@@ -38,6 +38,12 @@ static ssize_t jedec_id_show(struct device *dev,
 	const u8 *id = nor->info->id ? nor->info->id->bytes : nor->id;
 	u8 id_len = nor->info->id ? nor->info->id->len : SPI_NOR_MAX_ID_LEN;
 
+	/* A manufacturer-only match omits both JEDEC device bytes. */
+	if (id_len == 1 && nor->id) {
+		id = nor->id;
+		id_len = 3;
+	}
+
 	return sysfs_emit(buf, "%*phN\n", id_len, id);
 }
 static DEVICE_ATTR_RO(jedec_id);

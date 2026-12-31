@@ -65,19 +65,11 @@ can lower the limit, never raise it. Without ``apple,fan-guard-keys`` there is
 no temperature guard and only the lease applies.
 
 A kernel thermal policy (the M5 GPU governor) sets the fans through
-macsmc_hwmon_fans_request() (every fan whose node names its mode, target,
-minimum and maximum keys, with or without apple,fan-manual-control) or
-macsmc_hwmon_fans_request_manual() (only fans with apple,fan-manual-control),
-as a share of each fan's range. Both use the same manual mode, leave fans
-userspace holds alone, and return their fans to the SMC at suspend, shutdown
-and removal like userspace's.
-
-When a board's Devicetree also gives ``apple,soc-die-fan-trip-millicelsius``,
-``apple,soc-die-fan-hysteresis-millicelsius`` and ``apple,soc-die-fan-hold-ms``
-beside a single key in ``apple,soc-die-keys``, ``macsmc_soc_die`` is registered
-with that active trip and ``macsmc_hwmon_hotspot_assist_policy()`` exposes the
-thresholds and hold time to hotspot fan assistance. Without those properties
-from the Devicetree, hotspot fan assistance stays off.
+macsmc_hwmon_fans_request(), as a share of each fan's range, on every fan
+whose node names its mode, target, minimum and maximum keys, with or without
+apple,fan-manual-control. It uses the same manual mode, leaves fans userspace
+holds alone, and its fans return to the SMC at suspend, shutdown and removal
+like userspace's.
 
 When the Devicetree gives ``apple,soc-die-passive-millicelsius`` and
 ``apple,soc-die-hot-millicelsius``, ``macsmc_soc_die`` also carries a passive

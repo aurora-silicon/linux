@@ -296,7 +296,7 @@ static void repeated_announcements(void)
     for(unsigned int variant=0;variant<2;variant++) {
         const char *provider=variant?native_class:class;
         assert(!prepare(0,0,name,provider));assert(!prepare(65536,65536,name,provider));
-        assert(!prepare(13,-1,name,provider));if(!variant)assert(!prepare(13,0,name,provider));
+        assert(!prepare(13,-1,name,provider));
         assert(!prepare(13,1,name,provider));assert(!prepare(13,13,NULL,provider));
         assert(!prepare(13,13,"dcpdp-service-epic",provider));
         announce(13,"wrong-compartment",provider,13);assert(opens==before && !d.dcpavserv.service);
@@ -309,9 +309,8 @@ static void repeated_announcements(void)
         announce(13,name,forged[variant],13);assert(opens==before && !d.dcpavserv.service);
     }
     /*
-     * AFKV2 on the classic DPAV endpoint: the M3/M4 Air external DCPs announce
-     * DCPDP13Service with EPICUnit 0 and a dynamic interface-id. Only that
-     * generic class (and the MCDP29xx converters) is admitted there.
+     * AFKV2 on the classic DPAV endpoint: both native DP and USB-C to HDMI
+     * services use EPICUnit 0 with a dynamic interface-id.
      */
     ep.endpoint=0x28;
     assert(!prepare(1,1,name,native_class));assert(!prepare(5,5,name,native_class));
@@ -323,11 +322,20 @@ static void repeated_announcements(void)
         s=prepare(channel,0,name,"DCPDP2XService");
         assert(s && "EPICUnit-0 DCPDP2XService must be admitted");afk_service_discard(s);
         assert(!prepare(channel,1,name,"DCPDP2XService") && "nonzero unit DCPDP2XService stays refused");
-        assert(!prepare(channel,0,name,class) && "AppleDCPDP2HDMI stays refused on 0x28");
+        s=prepare(channel,0,name,class);
+        assert(s && "EPICUnit-0 AppleDCPDP2HDMI must be admitted");afk_service_discard(s);
+        assert(!prepare(channel,channel,name,class) && "DP2HDMI unit must be zero on 0x28");
     }
     ep.endpoint=0x2c;assert(!prepare(5,0,name,native_class));ep.endpoint=0x2a;
     struct apple_epic_service *usbc=prepare(5,0,name,native_class); /* M4 Pro USB-C: unit 0 */
-    assert(usbc);afk_service_discard(usbc);assert(!prepare(5,0,name,"AppleDCPDP2HDMI"));assert(!prepare(5,1,name,native_class));
+    assert(usbc);afk_service_discard(usbc);assert(!prepare(5,1,name,native_class));
+    usbc=prepare(5,0,name,"AppleDCPDP2HDMI"); /* M5 Pro USB-C to HDMI: unit 0 */
+    assert(usbc);afk_service_discard(usbc);assert(!prepare(5,1,name,"AppleDCPDP2HDMI"));
+    usbc=prepare(21,0,name,"DCPDPService"); /* M4 Pro USB-C to HDMI dock: unit 0 */
+    assert(usbc);afk_service_discard(usbc);
+    assert(!prepare(21,1,name,"DCPDPService"));
+    assert(!prepare(21,21,name,"DCPDPService"));
+    assert(!prepare(0,0,name,"DCPDPService"));
     /* A DP2X tunnel provider on the V2 endpoint uses unit zero. */
     assert(!prepare(1,0,name,"DCPDP2XService"));
     d.dptx_tunnel=true;
@@ -823,7 +831,7 @@ int main(void)
     struct apple_epic_service s={.ep=&av,.users=1,.enabled=true,.channel=1};
     const char *name="dcpav-service-epic", *class="AppleDCPDP2HDMI";
     assert(!dcpavserv_prepare(&s,name,class,1));
-    assert(dcpavserv_prepare(&s,name,class,0)==-ENODEV);
+    assert(!dcpavserv_prepare(&s,name,class,0)); /* M5 Pro USB-C to HDMI */
     assert(dcpavserv_prepare(&s,name,class,3)==-ENODEV);
     assert(dcpavserv_prepare(&s,name,class,-1)==-ENODEV);
     assert(dcpavserv_prepare(&s,"dcpdp-service-epic",class,1)==-ENODEV);
@@ -859,9 +867,9 @@ int main(void)
     mutex_lock(&d.dcpavserv.lock); assert(!dcpavserv_edid_service_current(&d,epoch)); mutex_unlock(&d.dcpavserv.lock);
     drm_edid_free(e); assert(d.typec_generation==3 && d.dcpavserv.epoch==5 && hdr_bound==&s && s.users==2);
     s.enabled=false; dcpavserv_teardown(&s); assert(!hdr_bound && !s.users);
-    /* Firmware 27 MCDP29xx / MCDP2900 AV services bind HDR metadata on EP 0x28 too. */
+    /* Firmware 27 DP-to-HDMI AV services bind HDR metadata on EP 0x28 too. */
     av.endpoint=0x28; d.hw.iomfb_method_profile=0; s.enabled=true;
-    const char *v27_classes[] = {"AppleDCPMCDP29XX", "AppleDCPMCDP2900"};
+    const char *v27_classes[] = {"AppleDCPMCDP29XX", "AppleDCPMCDP2900", "AppleDCPDP2HDMI"};
     for (size_t i = 0; i < sizeof(v27_classes) / sizeof(v27_classes[0]); i++) {
         assert(!dcpavserv_prepare(&s, name, v27_classes[i], 0));
         dcpavserv_init(&s, name, v27_classes[i], 0);
@@ -869,13 +877,16 @@ int main(void)
         dcpavserv_teardown(&s);
         assert(!hdr_bound && !s.users);
     }
-    /* Firmware 27 T6050 PS190 AV service binds HDR metadata on EP 0x2a with unit 0. */
+    /* Firmware 27 PS190 and DCPDPService AV services bind HDR metadata on EP 0x2a with unit 0. */
     av.endpoint=0x2a; d.hw.iomfb_method_profile=0; s.enabled=true;
-    assert(!dcpavserv_prepare(&s, name, "AppleDCPPS190", 0));
-    dcpavserv_init(&s, name, "AppleDCPPS190", 0);
-    assert(hdr_bound == &s && s.users == 2);
-    dcpavserv_teardown(&s);
-    assert(!hdr_bound && !s.users);
+    const char *v2a_unit0_classes[] = {"AppleDCPPS190", "DCPDPService"};
+    for (size_t i = 0; i < sizeof(v2a_unit0_classes) / sizeof(v2a_unit0_classes[0]); i++) {
+        assert(!dcpavserv_prepare(&s, name, v2a_unit0_classes[i], 0));
+        dcpavserv_init(&s, name, v2a_unit0_classes[i], 0);
+        assert(hdr_bound == &s && s.users == 2);
+        dcpavserv_teardown(&s);
+        assert(!hdr_bound && !s.users);
+    }
     av.wire_v2=false; av.endpoint=0x28; d.hw.iomfb_method_profile=0;
     d.dcpavserv.enabled=false; assert(!dcpavserv_prepare(&s,name,NULL,0));
     assert(dcpavserv_prepare(&s,name,class,1)==-ENODEV);
@@ -1595,6 +1606,7 @@ struct apple_dcp {
     struct work_struct t8132_port_work;
     struct work_struct external_stop_work;
     struct work_struct tb_event_work;
+    struct work_struct hdmi_reclaim_wq;
     int relink;
     u32 tb_events;
     void *tb_event_route;

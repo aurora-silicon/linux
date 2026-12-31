@@ -15,7 +15,8 @@ the specification pages say (cores enabled).
 
   tree          the board has a device tree, and every tree of these chips has an entry here
   cpu-nodes     its /cpus hold cores 0..n-1 of every cluster, each with a cpu-map entry
-  sleep         a tree with a sleep controller has a profile that accepts this many CPUs
+  sleep         the enabled controller profile has room for the CPU inventory at probe
+                (not a check that every suspend mode is available on binned parts)
   gpu           a GPU driver has the chip, with at least this many core slots
   memory-controllers
                 a controller mask that is fixed in the driver is right for this part's
@@ -100,6 +101,12 @@ def fdt_nodes(blob):
             raise ValueError(f'bad device tree tag {tag}')
 
 
+def sleep_controller(nodes):
+    """Return the enabled controller's properties, including its ordered compatibles."""
+    return next((props for path, props in nodes if re.search(r'/sleep-controller(@|$)', path)
+                 and props.get('status', b'okay\0') in (b'okay\0', b'ok\0')), None)
+
+
 def dt_cpus(nodes):
     """{cluster (Aff1): {core (Aff0)}} of the /cpus nodes, and the cores missing in cpu-map"""
     clusters, handles, mapped = {}, {}, set()
@@ -145,6 +152,13 @@ class Drivers:
                 if clusters and cores:  # a chip without its own core count takes its Ultra's
                     self.asahi[int(part[9:15], 16)] = int(clusters[1]) * max(cores)
 
+        # Match the same profile as of_device_get_match_data(). A single header
+        # can describe both one- and two-die controllers with different limits.
+        sleep = (root / SLEEP / 'sleep.c').read_text()
+        table = sleep.split('apple_sleep_of_match[] = {', 1)[1].split('};', 1)[0]
+        self.sleep_profiles = dict(re.findall(
+            r'\.compatible\s*=\s*"([^"]+-sleep)",\s*\.data\s*=\s*&(\w+)', table))
+
     def gpu(self, soc, v):
         chip = int(soc['chip_id'], 16)
         if 'gpu_board' in soc:
@@ -164,13 +178,27 @@ class Drivers:
             return (f'{count} controllers fixed in {AURORA}, but {v["memory_gbs"]} of '
                     f'{top} GB/s suggests fewer are present')
 
-    def sleep(self, name, v):
+    def sleep(self, name, v, controller):
         path = self.root / SLEEP / f'sleep-{name.split("-")[0]}.h'
         text = path.read_text() if path.exists() else ''
-        for body in re.findall(r'struct apple_sleep_soc \w+ = \{(.*?)^\};', text, re.M | re.S):
-            limit = re.search(r'\.cpu_count = (\d+)', body)
-            if '.check_cpu_inventory = true' in body and limit and int(limit[1]) < sum(v['cpu']):
-                return f'{path.name} takes at most {limit[1]} CPUs'
+        profiles = dict(re.findall(r'struct apple_sleep_soc (\w+) = \{(.*?)^\};', text, re.M | re.S))
+        if not any('.check_cpu_inventory = true' in body for body in profiles.values()):
+            return
+        for compat in controller.get('compatible', b'').decode().split('\0'):
+            profile = self.sleep_profiles.get(compat)
+            if not profile:
+                continue
+            if profile not in profiles:
+                return f'{path.name} has no profile {profile} for {compat}'
+            body = profiles[profile]
+            if '.check_cpu_inventory = true' in body:
+                limit = re.search(r'\.cpu_count = (\d+)', body)
+                if not limit:
+                    return f'{profile} has no CPU count'
+                if int(limit[1]) < sum(v['cpu']):
+                    return f'{profile} takes at most {limit[1]} CPUs'
+            return
+        return f'no matching sleep profile in {path.name}'
 
 
 def tree_name(name, board):
@@ -202,8 +230,9 @@ def check(facts, root=ROOT, dtb_dir=None, aura=None):
             if dtb.exists():
                 nodes = trees[tree] = trees.get(tree) or fdt_nodes(dtb.read_bytes())
                 add('cpu-nodes', check_cpus(*dt_cpus(nodes), v))
-                if any(re.search(r'/sleep-controller(@|$)', p) for p, _ in nodes):
-                    add('sleep', drv.sleep(name, v))
+                controller = sleep_controller(nodes)
+                if controller is not None:
+                    add('sleep', drv.sleep(name, v, controller))
             else:
                 add('cpu-nodes', f'{dtb} not built')
         add('gpu', drv.gpu(soc, v))

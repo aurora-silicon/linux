@@ -373,16 +373,48 @@ static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
 
 /// # Safety
 ///
-/// Firmware holds the ledger until shutdown unregisters both attributes and
-/// drains their callbacks. Sysfs lends the callback an exclusive output page.
+/// `ctx` must point to a live `Firmware` throughout the callback; shutdown unregisters all
+/// sysfs attributes and drains their callbacks before `Firmware` drops. Sysfs lends the
+/// callback an exclusive output page.
 unsafe extern "C" fn memory_sysfs_show(ctx: *mut c_void, buf: *mut u8, cap: usize) -> isize {
+    if ctx.is_null() || buf.is_null() || cap == 0 {
+        return EINVAL.to_errno() as isize;
+    }
     // SAFETY: See the registration and lifetime contract above.
+    let fw = unsafe { &*ctx.cast::<Firmware>() };
+    // SAFETY: Sysfs supplies the output page and its length.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, cap) };
+    let mut w = BufWriter { buf: slice, pos: 0 };
+    let _ = fw.ledger().snapshot(&mut w);
+    let _ = fw.pool_arena_stats().write(&mut w);
+    w.pos as isize
+}
+
+/// # Safety
+///
+/// `ctx` must point to the registered ledger. Sysfs lends an exclusive output page.
+unsafe extern "C" fn limits_sysfs_show(ctx: *mut c_void, buf: *mut u8, cap: usize) -> isize {
+    // SAFETY: Firmware owns a ledger reference until sysfs callbacks have drained.
     let ledger = unsafe { &*ctx.cast::<crate::gem::Ledger>() };
     // SAFETY: Sysfs supplies the output page and its length.
     let slice = unsafe { core::slice::from_raw_parts_mut(buf, cap) };
     let mut w = BufWriter { buf: slice, pos: 0 };
-    let _ = ledger.snapshot(&mut w);
-    w.pos as isize
+    match ledger.commitment_percentages() {
+        [0, 0] => writeln!(w, "default"),
+        [device, client] => writeln!(w, "{device} {client}"),
+    }
+    .map_or(EINVAL.to_errno() as isize, |()| w.pos as isize)
+}
+
+/// # Safety
+///
+/// `ctx` must point to the registered ledger and `buf` must be readable for `len` bytes.
+unsafe extern "C" fn limits_sysfs_store(ctx: *mut c_void, buf: *const u8, len: usize) -> i32 {
+    // SAFETY: As in limits_sysfs_show, sysfs drains writers before teardown.
+    let ledger = unsafe { &*ctx.cast::<crate::gem::Ledger>() };
+    // SAFETY: The sysfs store buffer is immutable for the duration of the call.
+    let input = unsafe { core::slice::from_raw_parts(buf, len) };
+    kernel::error::from_result(|| ledger.set_commitment_limits(input).map(|()| 0))
 }
 
 /// # Safety
@@ -934,9 +966,17 @@ impl platform::Driver for AuroraPlatformDriver {
             fw.set_wedge_target(drm_aref.clone());
             if ledger.capacity != 0 {
                 if let Err(e) = crate::shim::memory_sysfs_register(
-                    raw_dev, Arc::as_ptr(&ledger).cast::<c_void>().cast_mut(), memory_sysfs_show,
+                    raw_dev, Arc::as_ptr(&fw).cast::<c_void>().cast_mut(), memory_sysfs_show,
                 ) {
                     dev_warn!(dev, "GPU memory accounting unavailable: {:?}\n", e);
+                }
+                if let Err(e) = crate::shim::memory_limits_sysfs_register(
+                    raw_dev,
+                    Arc::as_ptr(&ledger).cast::<c_void>().cast_mut(),
+                    limits_sysfs_show,
+                    limits_sysfs_store,
+                ) {
+                    dev_warn!(dev, "GPU commitment controls unavailable: {:?}\n", e);
                 }
             }
             if let Err(e) = crate::shim::stats_sysfs_register(

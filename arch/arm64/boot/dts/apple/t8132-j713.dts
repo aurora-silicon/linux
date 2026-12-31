@@ -13,6 +13,7 @@
 #include "t8132-aurora.dtsi"
 #include "t8132-j713-j715.dtsi"
 #include "t8132-j713-hwmon-rails.dtsi"
+#include "t8132-gpu-temp.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 
 / {

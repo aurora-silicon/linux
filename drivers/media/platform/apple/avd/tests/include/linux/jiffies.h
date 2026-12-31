@@ -3,4 +3,7 @@
 #define AVD_HOST_JIFFIES_H_
 #include <limits.h>
 #define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+#ifndef time_before
+#define time_before(a, b) ((long)((a) - (b)) < 0)
+#endif
 #endif

@@ -82,6 +82,7 @@ def check(root, output):
     #define kmalloc(n,g) malloc(n)
     #define EPIC_TYPE_COMMAND 3
     #define EPIC_CAT_COMMAND 3
+    #define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
     static int bitmap_find_free_region(unsigned long *p,int n,int order) {
         (void)order;for(int i=0;i<n;i++) if(!test_bit(i,p)) { *p|=1UL<<i;return i; } return -ENOSPC;
     }
