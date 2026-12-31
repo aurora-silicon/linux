@@ -130,6 +130,9 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY, DRM_AURORA_FEAT_COMPUTE_RESOURCES and
  * DRM_AURORA_FEAT_RENDER_RESOURCES_V2, and never with
  * DRM_AURORA_FEAT_RENDER_RAY_QUERY.
+ * On the base M5 (T8142), whose dispatches run Gen2 ray queries without this
+ * bit too, it reports the same for its render stages: Gen2 scratch, with the
+ * auxiliary word of a dispatch.
  *
  * DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH: firmware on a HAL100 device
  * accepts the HAL200 direct compute launch layout, including the
@@ -971,8 +974,10 @@ struct drm_aurora_attachment {
  * other packet type or device is refused with EOPNOTSUPP.
  *
  * With DRM_AURORA_FEAT_RAY_QUERY_RESOURCES, scratch on a packet without a
- * program list is refused with EINVAL, as are a nonzero auxiliary and a
- * scs_layout with cliques but neither user nor driver bytes.
+ * program list is refused with EINVAL. On a GPU with Gen1 registers, so are a
+ * nonzero auxiliary and a scs_layout with cliques but neither user nor driver
+ * bytes; in the render stages of the base M5, scratch without tables, tables
+ * without scratch, and an auxiliary other than 0 or 8..32 or without scratch.
  */
 
 /**
@@ -987,8 +992,9 @@ struct drm_aurora_ray_query {
 	 * (16:23), cliques (24:31), user bytes (32:47), driver bytes (48:63). */
 	__u64 scs_layout;
 	/* HAL300 compute: per-USC pages of the scratch's auxiliary storage, 0 or
-	 * 8..32. Render stage: the intersection table's auxiliary word, 0 or 8..32.
-	 * Zero otherwise, and with DRM_AURORA_FEAT_RAY_QUERY_RESOURCES.
+	 * 8..32, in the render stages of the base M5 too. Other render stages: the
+	 * intersection table's auxiliary word, 0 or 8..32. Zero otherwise, and with
+	 * DRM_AURORA_FEAT_RAY_QUERY_RESOURCES on a GPU with Gen1 registers.
 	 */
 	__u32 auxiliary;
 	__u32 pad;			/* MBZ */

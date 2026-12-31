@@ -3400,16 +3400,13 @@ fn encode_sksm_render_m5_ta(
     let deflake_stream = v.deflake_stream;
     let vdm = v.vdm;
     let emit_gtp = !a.j813 || hal400;
-    /* The vertex stage's ray queries: only the Gen1 register file runs them in renders (stock
-     * `build_ta_registers_len_into` and `tiling_with_scratch_into`,
-     * g17/fw/m5/render_registers.rs:219-310, 457-508). */
-    let ray = if a.g17p_regs { a.ray[0] } else { Default::default() };
-    let scs = ray.scratch.enabled();
-    let ift = ray.tables.gen1_words();
+    /* The vertex stage's ray queries, in the model of the board's register file. */
+    let ray = a.ray[0].words(a.g17p_regs);
+    let (scs, ift) = (ray.scs, ray.ift);
 
     let n_ta = {
         let mut rw = RegWriter::new(ta, 0x060);
-        if scs {
+        if scs && !hal400 {
             rw.push(0x17e1, 1);
         }
         if a.j813 && !hal400 {
@@ -3487,10 +3484,9 @@ fn encode_sksm_render_m5_ta(
         } else {
             regs!(rw;
                 0x1a099 => ift[0], 0x1a0a1 => ift[1], 0x1a069 => ift[2], 0x1a071 => ift[3],
-                0x1a0c9 => ift[4], 0x1a0d1 => ift[5], 0x101c9 => ray.scratch.size_word(),
-                0x0d471 => ray.scratch.tail_word(crate::rt::G17P_TAIL),
-                0x1a0f1 => ray.scratch.stack_word(), 0x1a149 => 0,
-                0x10799 => ray.scratch.window_word(),
+                0x1a0c9 => ift[4], 0x1a0d1 => ift[5], 0x101c9 => ray.size,
+                0x0d471 => ray.auxiliary, 0x1a0f1 => ray.stack, 0x1a149 => ray.driver,
+                0x10799 => ray.window,
             );
         }
         if a.mesh_storage != 0 {
@@ -3633,17 +3629,14 @@ fn encode_sksm_render_m5_fs(
     };
     let emit_gtp = !a.j813 || hal400;
     let stencil_word = v.stencil_word;
-    /* The fragment stage's ray queries, as the vertex stage's (stock
-     * `build_fragment_registers_into` and `fragment_main_silicon_into`,
-     * g17/fw/m5/render_registers.rs:304-400, 523-556). */
-    let ray = if a.g17p_regs { a.ray[1] } else { Default::default() };
-    let scs = ray.scratch.enabled();
-    let ift = ray.tables.gen1_words();
+    /* The fragment stage's ray queries, as the vertex stage's. */
+    let ray = a.ray[1].words(a.g17p_regs);
+    let (scs, ift) = (ray.scs, ray.ift);
 
     let n_f0 = {
         let mut rw = RegWriter::new(fs, 0x0a0);
         rw.push(if hal400 { 0x8139 } else { 0x01739 }, 1);
-        if scs {
+        if scs && !hal400 {
             rw.push(0x17e1, 1);
         }
         regs!(rw;
@@ -3668,7 +3661,7 @@ fn encode_sksm_render_m5_fs(
             );
         } else {
             let raster = if a.g17p_regs { 0x200 } else { 0x2000_0000_0200 };
-            rw.push(0x10791, raster | ray.scratch.window_word());
+            rw.push(0x10791, raster | ray.window);
         }
         rw.push(0x16098, a.heapmeta_va);
         if a.g17p_regs {
@@ -3725,9 +3718,8 @@ fn encode_sksm_render_m5_fs(
         } else {
             regs!(rw;
                 0x1a0a9 => ift[0], 0x1a0b1 => ift[1], 0x1a079 => ift[2], 0x1a081 => ift[3],
-                0x1a0d9 => ift[4], 0x1a0e1 => ift[5], 0x101c1 => ray.scratch.size_word(),
-                0x0d469 => ray.scratch.tail_word(crate::rt::G17P_TAIL),
-                0x1a0f9 => ray.scratch.stack_word(), 0x1a151 => 0,
+                0x1a0d9 => ift[4], 0x1a0e1 => ift[5], 0x101c1 => ray.size,
+                0x0d469 => ray.auxiliary, 0x1a0f9 => ray.stack, 0x1a151 => ray.driver,
             );
         }
         let pm_scratch = if hal400 { a.pm_scratch & !15 } else { a.pm_scratch };
@@ -3740,10 +3732,13 @@ fn encode_sksm_render_m5_fs(
         if hal400 {
             regs!(rw; 0x10251 => u64::from(a.fl_slot), 0x0a621 => 0, 0x8131 => 1);
         } else {
-            regs!(rw;
-                0x14048 => u64::from(a.fl_slot), 0x14080 => a.fs_status_va | 1, 0x01731 => 1,
-            );
-            if scs {
+            regs!(rw; 0x14048 => u64::from(a.fl_slot), 0x14080 => a.fs_status_va | 1);
+            /* The closing bracket: after 0x01731 with G17P's register file, before it on M5. */
+            if scs && !a.g17p_regs {
+                rw.push(0x17d9, 1);
+            }
+            rw.push(0x01731, 1);
+            if scs && a.g17p_regs {
                 rw.push(0x17d9, 1);
             }
         }
