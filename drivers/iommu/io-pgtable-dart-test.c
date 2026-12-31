@@ -906,6 +906,9 @@ struct dart_test_gl2_mock {
 	bool inject_clear_eagain_once;
 	bool inject_untype_ebusy_once;
 	u32 max_clear_chunk;
+	u32 quarantine_cap;
+	u32 quarantine_used;
+	u32 last_tlb_flush_seen;
 	u32 reported_tlbi_cap;
 	bool bad_teardown_order;
 };
@@ -1033,6 +1036,17 @@ static int dart_test_mock_write_range(phys_addr_t table_pa, u32 start_idx,
 	}
 	if (clear && m->max_clear_chunk && count > m->max_clear_chunk)
 		return -EAGAIN;
+	if (clear && m->quarantine_cap) {
+		struct dart_test *t = m->test->priv;
+
+		if (t->tlb_other != m->last_tlb_flush_seen) {
+			m->last_tlb_flush_seen = t->tlb_other;
+			m->quarantine_used = 0;
+		}
+		if (m->quarantine_used + count > m->quarantine_cap)
+			return -EAGAIN;
+		m->quarantine_used += count;
+	}
 	if (clear) {
 		m->write_range_clear_calls++;
 		for (i = 0; i < count; i++)
@@ -1239,6 +1253,70 @@ static void dart_test_gl2_dma_mediated_lifecycle(struct kunit *test)
 				   mock.write_range_clear_attempts - att0,
 				   t->tlb_other - tlb0);
 		}
+		mock.max_clear_chunk = 0;
+		mock.reported_tlbi_cap = 0;
+	}
+
+	/*
+	 * Simulate a 64-slot per-DART GL2 quarantine across a 240-page unmap:
+	 * dart_clear_range_mediated() must flush on -EAGAIN between chunks
+	 * and clear every PTE instead of returning a partial/zero unmap.
+	 */
+	{
+		unsigned int tlb0 = t->tlb_other;
+
+		mock.reported_tlbi_cap = 64;
+		mock.quarantine_cap = 64;
+		mock.quarantine_used = 0;
+		mock.last_tlb_flush_seen = t->tlb_other;
+		mapped = 0;
+		KUNIT_ASSERT_EQ(test,
+				ops->map_pages(ops, 1024 * SZ_16K, 0x80000000,
+					       SZ_16K, 240,
+					       IOMMU_READ | IOMMU_WRITE,
+					       GFP_KERNEL, &mapped),
+				0);
+		KUNIT_EXPECT_EQ(test, mapped, (size_t)(240 * SZ_16K));
+		KUNIT_EXPECT_EQ(test,
+				ops->unmap_pages(ops, 1024 * SZ_16K, SZ_16K,
+						 240, NULL),
+				(size_t)(240 * SZ_16K));
+		KUNIT_EXPECT_GE(test, t->tlb_other - tlb0, 3U);
+		KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, 1024 * SZ_16K), 0ULL);
+		KUNIT_EXPECT_EQ(test,
+				ops->iova_to_phys(ops, (1024 + 239) * SZ_16K),
+				0ULL);
+		mock.quarantine_cap = 0;
+		mock.quarantine_used = 0;
+		mock.reported_tlbi_cap = 0;
+	}
+
+	/*
+	 * Verify halving straight away after the first retry covers a 512 -> 1
+	 * backoff within DART_CLEAR_MAX_EAGAIN_FLUSHES (16) flushes.
+	 */
+	{
+		unsigned int tlb0 = t->tlb_other;
+
+		mock.reported_tlbi_cap = 512;
+		mock.max_clear_chunk = 1;
+		mapped = 0;
+		KUNIT_ASSERT_EQ(test,
+				ops->map_pages(ops, 1024 * SZ_16K, 0x80000000,
+					       SZ_16K, 512,
+					       IOMMU_READ | IOMMU_WRITE,
+					       GFP_KERNEL, &mapped),
+				0);
+		KUNIT_EXPECT_EQ(test, mapped, (size_t)(512 * SZ_16K));
+		KUNIT_EXPECT_EQ(test,
+				ops->unmap_pages(ops, 1024 * SZ_16K, SZ_16K,
+						 512, NULL),
+				(size_t)(512 * SZ_16K));
+		KUNIT_EXPECT_EQ(test, t->tlb_other - tlb0, 10U);
+		KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, 1024 * SZ_16K), 0ULL);
+		KUNIT_EXPECT_EQ(test,
+				ops->iova_to_phys(ops, (1024 + 511) * SZ_16K),
+				0ULL);
 		mock.max_clear_chunk = 0;
 		mock.reported_tlbi_cap = 0;
 	}

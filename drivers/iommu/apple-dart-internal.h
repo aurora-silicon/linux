@@ -657,8 +657,8 @@ struct apple_dart {
  * normal I/O ordering barrier on arm64, so add the barriers here for the
  * tunneled DART and leave all always-on DARTs on the normal fast path.
  */
-static inline int apple_dart_writel_addr(struct apple_dart *dart, u32 value,
-					 void __iomem *addr)
+static inline int __apple_dart_writel_addr(struct apple_dart *dart, u32 value,
+					   void __iomem *addr, bool log_eagain)
 {
 	int ret;
 
@@ -667,11 +667,18 @@ static inline int apple_dart_writel_addr(struct apple_dart *dart, u32 value,
 		return 0;
 	}
 	ret = apple_gl2_dma_dart_writel(value, addr);
-	if (unlikely(ret < 0) && dart->dev && dart->gl2_refuse_rs.interval &&
+	if (unlikely(ret < 0) && (log_eagain || ret != -EAGAIN) &&
+	    dart->dev && dart->gl2_refuse_rs.interval &&
 	    __ratelimit(&dart->gl2_refuse_rs))
 		dev_err(dart->dev, "GL2 MMIO write refused: off=%#tx val=%#x rc=%d\n",
 			addr - dart->regs, value, ret);
 	return ret;
+}
+
+static inline int apple_dart_writel_addr(struct apple_dart *dart, u32 value,
+					 void __iomem *addr)
+{
+	return __apple_dart_writel_addr(dart, value, addr, true);
 }
 
 static inline void apple_dart_writel(struct apple_dart *dart, u32 value,
@@ -688,8 +695,9 @@ static inline void apple_dart_writel(struct apple_dart *dart, u32 value,
 	}
 }
 
-static inline int apple_dart_writel_checked(struct apple_dart *dart, u32 value,
-					    u32 offset)
+static inline int __apple_dart_writel_checked(struct apple_dart *dart,
+					      u32 value, u32 offset,
+					      bool log_eagain)
 {
 	int ret;
 
@@ -699,12 +707,25 @@ static inline int apple_dart_writel_checked(struct apple_dart *dart, u32 value,
 		return 0;
 	}
 #endif
-	ret = apple_dart_writel_addr(dart, value, dart->regs + offset);
+	ret = __apple_dart_writel_addr(dart, value, dart->regs + offset,
+				       log_eagain);
 	if (unlikely(dart->tunneled)) {
 		mb();
 		isb();
 	}
 	return ret;
+}
+
+static inline int apple_dart_writel_checked(struct apple_dart *dart, u32 value,
+					    u32 offset)
+{
+	return __apple_dart_writel_checked(dart, value, offset, true);
+}
+
+static inline int apple_dart_writel_checked_quiet_eagain(struct apple_dart *dart,
+							 u32 value, u32 offset)
+{
+	return __apple_dart_writel_checked(dart, value, offset, false);
 }
 
 static inline u32 apple_dart_readl(struct apple_dart *dart, u32 offset)
