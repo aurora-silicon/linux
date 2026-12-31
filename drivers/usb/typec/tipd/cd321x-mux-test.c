@@ -119,6 +119,7 @@ struct cd321x_mux_test;
 struct cd321x_mux_test_phy {
 	struct cd321x_mux_test *test;
 	bool held;
+	bool fail_once;
 	bool prepare_held;
 	unsigned int quiescing;
 	bool safe_pending;
@@ -256,6 +257,11 @@ static int cd321x_mux_test_set(struct typec_mux_dev *mux, struct typec_mux_state
 		return -EAGAIN;
 	if (waits)
 		return -ENOSPC;
+	if (phy->fail_once) {
+		phy->fail_once = false;
+		phy->held = false;
+		return phy->held_ret;
+	}
 	return phy->held ? phy->held_ret : 0;
 }
 
@@ -676,6 +682,23 @@ static void cd321x_mux_keep_host_test(struct kunit *test)
 	cd321x_mux_test_settle(test, t);
 	KUNIT_EXPECT_EQ(test, t->cd.state.mode, TYPEC_DP_STATE_D);
 	KUNIT_EXPECT_EQ(test, t->stops, 0U);
+
+	/* Wake with unchanged pin D. A single refusal must retry in place. */
+	for (int i = 0; i < 2; i++) {
+		unsigned int refused = t->phy.refused;
+
+		KUNIT_ASSERT_EQ(test, tipd_prepare(tps->dev), 0);
+		t->phy.held_ret = i ? -ETIMEDOUT : -EAGAIN;
+		t->phy.held = true;
+		t->phy.fail_once = true;
+		tipd_complete(tps->dev);
+		cd321x_mux_test_settle(test, t);
+		KUNIT_EXPECT_EQ(test, t->phy.refused, refused + 1);
+		KUNIT_EXPECT_TRUE(test, t->cd.state_valid);
+		KUNIT_EXPECT_EQ(test, t->cd.state.mode, TYPEC_DP_STATE_D);
+		KUNIT_EXPECT_EQ(test, cd321x_mux_test_phase(t), CD321X_PM_RUNNING);
+		KUNIT_EXPECT_EQ(test, t->stops, 0U);
+	}
 
 	/* A genuine removal must still stop the host. */
 	t->status = 0;
