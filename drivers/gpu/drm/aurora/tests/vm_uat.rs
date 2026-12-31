@@ -2184,22 +2184,73 @@ mod suite {
     fn test_classic_vm_compute_pipes() {
         use fw::vm_pipe_blocker as blk;
         use kernel::dma_fence::RawDmaFence;
-        let ((a, b), none) = ((stamp_slot!(8), stamp_slot!(9)), [0u32; 0]);
-        let ((fa, _), (fb, _)) = (ok!(a.push(true)), ok!(b.push(true)));
+        let (a, b, c) = (stamp_slot!(8), stamp_slot!(9), stamp_slot!(10));
+        let none = [(0u32, 0u64); 0];
+        let ((fa, _), (fb, _), (fc, _)) = (ok!(a.push(true)), ok!(b.push(true)), ok!(c.push(true)));
         let ctx = |f: &kernel::dma_fence::Fence| shim::fence_context_seqno(f.raw()).0;
         let mut act = KVec::new();
         ok!(act.push((1u32, fa.clone()), GFP_KERNEL));
         ok!(act.push((2u32, fb.clone()), GFP_KERNEL));
-        eqs!(blk(&act, &none, 1, ctx(&fb), 1).flatten().map(|f| f.raw()) => Some(fa.raw()));
-        checks!(blk(&act, &none, 1, ctx(&fa), 1).is_none(),
+        eqs!(
+            blk(&act, &none, 1, ctx(&fb), 1).flatten().map(|f| f.raw()) => Some(fa.raw()),
+            /* Active pipe_a + publishing pipe_c blocks pipe_b on a 2-pipe GPU. */
+            blk(&act, &[(1, ctx(&fc))], 1, ctx(&fb), 2).flatten().map(|f| f.raw())
+                => Some(fa.raw()),
+            /* Anonymous claim (pipe 0) still conservatively counts as a distinct pipe. */
+            blk(&act, &[(1, 0)], 1, ctx(&fb), 2).flatten().map(|f| f.raw()) => Some(fa.raw()),
+        );
+        checks!(
+            blk(&act, &none, 1, ctx(&fa), 1).is_none(),
             blk(&act, &none, 1, ctx(&fb), 2).is_none(),
+            /* Active pipe_a also publishing a back-to-back burst must not falsely block pipe_b. */
+            blk(&act, &[(1, ctx(&fa))], 1, ctx(&fb), 2).is_none(),
             blk(&act, &none, 3, ctx(&fb), 1).is_none(),
-            matches!(blk(&act, &[3], 3, ctx(&fb), 1), Some(None)),
-            blk(&act, &[3], 3, ctx(&fb), 2).is_none());
+            matches!(blk(&act, &[(3, ctx(&fa))], 3, ctx(&fb), 1), Some(None)),
+            blk(&act, &[(3, ctx(&fa))], 3, ctx(&fb), 2).is_none(),
+            blk(&act, &[(3, ctx(&fa)), (3, ctx(&fa))], 3, ctx(&fb), 2).is_none(),
+        );
         for s in crate::chip::CHIPS.iter().filter(|s| s.is_classic()) {
             let expected = if s.is_classic_g15() && s.is_multicluster_host_block() { 1 } else { 2 };
             eqs!(s.vm_compute_pipes => expected);
         }
+        a.abort_all(ECANCELED);
+        b.abort_all(ECANCELED);
+        c.abort_all(ECANCELED);
+    }
+
+    #[test]
+    fn test_classic_pub_comps_per_pipe() {
+        use fw::vm_pipe_blocker as blk;
+        use kernel::dma_fence::RawDmaFence;
+        let (a, b, c) = (stamp_slot!(8), stamp_slot!(9), stamp_slot!(10));
+        let ((fa, _), (fb, _), (fc, _)) = (ok!(a.push(true)), ok!(b.push(true)), ok!(c.push(true)));
+        let (pa, pb, pc) = (
+            shim::fence_context_seqno(fa.raw()).0,
+            shim::fence_context_seqno(fb.raw()).0,
+            shim::fence_context_seqno(fc.raw()).0,
+        );
+        let empty: [(u32, kernel::dma_fence::Fence); 0] = [];
+        /* Pure publishing claims: two distinct pipes block a 3rd; self and same-pipe dedup. */
+        checks!(
+            blk(&empty, &[(1, pa), (1, pa)], 1, pb, 2).is_none(),
+            blk(&empty, &[(1, pa), (1, pc)], 1, pa, 2).is_none(),
+            matches!(blk(&empty, &[(1, pa), (1, pc)], 1, pb, 2), Some(None)),
+        );
+        /* ClassicEngineTrack integration: active pipe_a + back-to-back claim on pipe_a must admit
+         * pipe_b on a 2-pipe GPU; a distinct claim on pipe_c then blocks pipe_b on fa. */
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        let now = 1_000_000u64;
+        ok!(tr.note_compute_for_test(1, fa.clone(), false));
+        ok!(tr.claim_compute(1, pa, false, false));
+        checks!(tr.compute_local_blocker(1, pb, false, 2, now).is_none());
+        ok!(tr.claim_compute(1, pc, false, false));
+        eqs!(
+            tr.compute_local_blocker(1, pb, false, 2, now).flatten().map(|f| f.raw())
+                => Some(fa.raw()),
+        );
+        a.abort_all(ECANCELED);
+        b.abort_all(ECANCELED);
+        c.abort_all(ECANCELED);
     }
 
     /// The queues of a VM share a compute pipe exactly where the firmware runs one per VM.

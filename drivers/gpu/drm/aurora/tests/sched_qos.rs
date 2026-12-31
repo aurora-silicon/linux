@@ -1644,10 +1644,10 @@ mod suite {
         let mut tr = ok!(fw::ClassicEngineTrack::new());
         let now = 1_000_000u64;
         tr.note_contention(now);
-        ok!(tr.claim_compute(1, false, false));
+        ok!(tr.claim_compute(1, 10, false, false));
         assert!(tr.compute_share_blocker(1, false, false, 0, now).is_none());
         assert!(matches!(tr.compute_share_blocker(1, true, false, 0, now), Some(None)));
-        ok!(tr.claim_compute(1, false, false));
+        ok!(tr.claim_compute(1, 11, false, false));
         assert!(matches!(tr.compute_share_blocker(1, false, false, 0, now), Some(None)));
         assert!(tr.compute_share_blocker(2, false, false, 0, now).is_none());
 

@@ -1415,8 +1415,9 @@ impl Firmware {
                 &mut tr.active_renders, &mut tr.active_mesh,
             ] { list.clear(); }
             tr.comp_timing.clear();
+            tr.pub_comps.clear();
             for list in [
-                &mut tr.pub_comps, &mut tr.pub_rt, &mut tr.pub_long_comps,
+                &mut tr.pub_rt, &mut tr.pub_long_comps,
                 &mut tr.pub_renders, &mut tr.pub_mesh,
             ] {
                 list.clear();

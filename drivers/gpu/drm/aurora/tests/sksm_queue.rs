@@ -91,11 +91,11 @@ mod suite {
     #[test]
     fn test_classic_tracker_claim_capacity() {
         let mut tr = ok!(fw::ClassicEngineTrack::new());
-        for _ in 0..fw::CLASSIC_COMP_MAX_PIPES {
-            ok!(tr.claim_compute(1, true, false));
+        for i in 0..fw::CLASSIC_COMP_MAX_PIPES {
+            ok!(tr.claim_compute(1, (i + 1) as u64, true, false));
             ok!(tr.claim_render(1, true));
         }
-        eqs!(tr.claim_compute(1, true, false).err() => Some(ENOMEM),
+        eqs!(tr.claim_compute(1, 99, true, false).err() => Some(ENOMEM),
             tr.claim_render(1, true).err() => Some(ENOMEM));
         tr.release_render(1, true);
         ok!(tr.claim_render(1, true));
