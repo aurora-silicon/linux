@@ -1171,6 +1171,13 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 			duplicate_scope |= have_vert;
 			have_vert = true;
 			ret = parse_dimension(it.handle, &vert, timing_keys || internal);
+		} else if (!strcmp(key, "HorizontalPipeCount") ||
+			   !strcmp(key, "VerticalPipeCount")) {
+			s64 pipes;
+
+			ret = parse_int_bound_or_skip(it.handle, &pipes, 0, U32_MAX);
+			if (!ret && pipes > 1)
+				out->multi_pipe = true;
 		} else if (!strcmp(key, "MinimumVariableRefreshRate")) {
 			vrr_ambiguous |= !!(vrr_seen & 1);
 			vrr_seen |= 1;

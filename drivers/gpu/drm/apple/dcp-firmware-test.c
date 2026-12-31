@@ -596,6 +596,69 @@ static void dcp_firmware_t8132_per_node_handoff(struct kunit *test)
 }
 #endif
 
+/* An atomic commit may carry a timing over one engine's rate that is not offered. */
+static void dcp_peer_over_rate_check_v27(struct kunit *test)
+{
+	static const struct {
+		bool may_pair, multi_pipe, over_rate, enabling;
+		int ret;
+	} cases[] = {
+		{ false, false, false, true, 0 },
+		{ false, true, false, true, 0 },
+		{ false, false, true, true, 0 },
+		{ false, true, true, true, -EINVAL },
+		{ false, true, true, false, -EINVAL },
+		{ true, true, false, true, 0 },
+		{ true, false, true, true, 0 },
+		{ true, true, true, true, 0 },
+		{ true, false, true, false, -EINVAL },
+		{ true, true, true, false, -EINVAL },
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct drm_crtc_state *state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
+	struct dcp_display_mode *catalog = kunit_kzalloc(test, sizeof(*catalog), GFP_KERNEL);
+	struct device dev = { .init_name = "dcp-firmware-test" };
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	KUNIT_ASSERT_NOT_NULL(test, catalog);
+	catalog->mode = (struct drm_display_mode){
+		DRM_MODE("3840x2160", DRM_MODE_TYPE_DRIVER, 1380041, 3840, 3848, 3880, 3920, 0,
+			 2160, 2427, 2435, 2445, 0, 0)
+	};
+	dcp->dev = &dev;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp_modes_init(dcp);
+	spin_lock_init(&dcp->metadata.lock);
+	dcp->modes = catalog;
+	dcp->nr_modes = 1;
+	dcp->modes_admitted = true;
+	state->enable = true;
+	state->mode_changed = true;
+	drm_mode_copy(&state->adjusted_mode, &catalog->mode);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		dcp->hw.v27_dual_pipe_peer = cases[i].may_pair;
+		catalog->multi_pipe = cases[i].multi_pipe;
+		dcp->dptxport[0].caps.total_rate = 1400000000;
+		if (cases[i].over_rate)
+			dcp->dptxport[0].caps.total_rate = 1380000000;
+		state->active_changed = cases[i].enabling;
+		KUNIT_EXPECT_EQ_MSG(test, dcp_peer_check_v27(dcp, NULL, state), cases[i].ret,
+				    "case %u", i);
+		if (!cases[i].may_pair)
+			KUNIT_EXPECT_EQ_MSG(test,
+					    dcp_peer_mode_limited_v27(dcp, catalog->mode.clock,
+								      cases[i].multi_pipe),
+					    cases[i].ret == -EINVAL, "case %u", i);
+	}
+
+	/* The catalogue is the test's. */
+	dcp->modes = NULL;
+	dcp->nr_modes = 0;
+	dcp_modes_release(dcp);
+}
+
 /*
  * The T6030 internal panel on firmware 27 (a J516s's catalogue): the profile
  * keeps it at the timing iBoot left it at, as on T6050.  Its external
@@ -2388,6 +2451,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
 	KUNIT_CASE(dcp_ext_idle_hdmi_busy_guards),
 	KUNIT_CASE(dcp_ext_idle_audio_domains),
+	KUNIT_CASE(dcp_peer_over_rate_check_v27),
 	KUNIT_CASE(dcp_ext_idle_audio_dma_pin),
 	KUNIT_CASE(dcp_v27_ext_wake_transport_errors),
 	KUNIT_CASE(dcp_ext_idle_failed_suspend),
