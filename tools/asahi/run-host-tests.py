@@ -2824,8 +2824,12 @@ def run_all(args, work):
                        check=True, stdout=subprocess.DEVNULL)
         dtc = build / 'scripts/dtc/dtc'
     todo = jobs(work, conf.resolve(), dtc.resolve())
-    if args.only:
+    if args.only is not None:
+        if not args.only.strip():
+            sys.exit('--only requires a non-empty test-name substring')
         todo = [j for j in todo if args.only in j[0]]
+        if not todo:
+            sys.exit(f'no host-test jobs match --only {args.only!r}')
     git_dir = git_retry(work)
     print(f'{len(todo)} runs, {args.jobs} at a time, logs in {work}', flush=True)
     failed = []
