@@ -55,6 +55,8 @@ pub(crate) struct SksmRenderGraph {
     pub(super) tvb_blk_bytes: usize,
     pub(super) tvb_stride: u64,
     pub(super) tvb_growth: Arc<Mutex<tvb::Growth>>,
+    /// Highest sampled G17P TVB demand in blocks since the last reset/shrink/reclaim.
+    pub(super) tvb_peak_blocks: usize,
     pub(super) tvb_published: bool,
     pub(super) tvb_deferred: Option<Instant<Monotonic>>,
     pub(super) tvb_last_pub_ns: u64,
@@ -361,15 +363,13 @@ impl SksmRenderGraph {
             self.plan_pool_used = false;
         }
         drop(_gate);
-        let (grown, tvb_exts) = {
-            let mut tg = self.tvb_growth.lock();
-            (core::mem::take(&mut tg.grown), core::mem::take(&mut tg.exts))
-        };
+        let (grown, tvb_exts) = self.tvb_growth.lock().take_grown();
         self.note_heap(
             tvb::HeapEventKind::Reclaim, shim::timer_ns(), self.tvb_blocks + grown, 0, true,
             self.heap_words(),
         );
         self.tvb_deferred = None;
+        self.tvb_peak_blocks = 0;
         self.tvb_last_pub_ns = 0;
         self.pb_initialized = false;
         self.pb_token = self.fw.next_pb_token();
@@ -437,6 +437,7 @@ impl SksmRenderGraph {
         self.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
         self.pb_initialized = false;
         self.needs_reconfig = true;
+        self.tvb_peak_blocks = 0;
         self.tvb_last_pub_ns = shim::coarse_now_ns();
         self.fw.sync_and_tlbi_fw();
         Ok(())
@@ -668,12 +669,17 @@ impl SksmRenderGraph {
             self.tvb_published = false;
         }
     }
+    pub(crate) fn release_tvb_accounting(&mut self) {
+        self.tvb_peak_blocks = 0;
+        self.tvb_growth.lock().release_counted();
+    }
     pub(crate) fn unbind_vm(&mut self, vm: &Vm) {
         self.unpublish_tvb();
+        self.tvb_peak_blocks = 0;
         vm.unmap_internal_ranges(&self.client_ranges());
         self.targets.release(vm);
-        let growth = core::mem::take(&mut *self.tvb_growth.lock());
-        for ext in growth.exts { ext.discard(vm); }
+        let (_, exts) = self.tvb_growth.lock().take_grown();
+        for ext in exts { ext.discard(vm); }
         self.tvb_last_pub_ns = 0;
         if let Some(pool) = self.plan_pool.take() {
             if !self.is_m5 {
@@ -758,7 +764,23 @@ impl SksmRenderGraph {
         shim::dsb_sy();
         self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
     }
-    pub(super) fn g17p_auto_tvb_target(&self) -> Option<usize> {
+    pub(super) fn g17p_read_max_pages(&self) -> usize {
+        if self.is_m5 {
+            return 0;
+        }
+        self.pb_graph.sync_for_cpu(cmd::G17P_PB_MAX_PAGES_OFF, 64);
+        // SAFETY: `pb_graph` covers `G17P_PB_CONTROL + 0x80`; firmware writes `max_pages` at +0x40.
+        unsafe {
+            u32::from_le(core::ptr::read_volatile(
+                self.pb_graph.cpu.add(cmd::G17P_PB_MAX_PAGES_OFF).cast::<u32>(),
+            )) as usize
+        }
+    }
+    pub(super) fn g17p_live_peak_blocks(&self, blocks: usize) -> usize {
+        let live = g17p_tvb_used_blocks(self.g17p_read_max_pages(), blocks);
+        self.tvb_peak_blocks.max(live).min(blocks)
+    }
+    pub(super) fn g17p_auto_tvb_sample(&self) -> Option<(usize, usize)> {
         let blocks = self.tvb_blocks + self.tvb_growth.lock().grown;
         let max_blocks = self.pb_layout.normal_blocks;
         if blocks >= max_blocks { return None; }
@@ -767,14 +789,13 @@ impl SksmRenderGraph {
         if self.tvb_deferred.is_some_and(|t| Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY) {
             return None;
         }
-        self.pb_graph.sync_for_cpu(cmd::G17P_PB_MAX_PAGES_OFF, 64);
-        // SAFETY: `pb_graph` covers `G17P_PB_CONTROL + 0x80`; firmware writes `max_pages` at +0x40.
-        let used_pages = unsafe {
-            u32::from_le(core::ptr::read_volatile(
-                self.pb_graph .cpu .add(cmd::G17P_PB_MAX_PAGES_OFF) .cast::<u32>(),
-            ))
-        };
-        g17p_tvb_auto_target(used_pages as usize, blocks, max_blocks)
+        let used_pages = self.g17p_read_max_pages();
+        let target = g17p_tvb_auto_target(used_pages, blocks, max_blocks)?;
+        let used_blocks = g17p_tvb_used_blocks(used_pages, blocks);
+        Some((target, used_blocks))
+    }
+    pub(super) fn g17p_auto_tvb_target(&self) -> Option<usize> {
+        self.g17p_auto_tvb_sample().map(|(target, _)| target)
     }
     pub(super) fn tvb_growth(
         &mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, required: usize,
@@ -796,7 +817,9 @@ impl SksmRenderGraph {
         if step == TvbStep::Defer { self.tvb_deferred = Some(now); }
         step
     }
-    pub(super) fn install_tvb_growth(&self, blocks: usize, added: &[u64], idle: bool) -> Result {
+    pub(super) fn install_tvb_growth(
+        &self, blocks: usize, added: &[u64], idle: bool, reset_peak: bool,
+    ) -> Result {
         let size = self.pb_graph.size;
         let before = self.heap_words();
         self.pb_graph.sync_for_cpu(cmd::G17P_PB_CONTROL, 64);
@@ -817,6 +840,20 @@ impl SksmRenderGraph {
         put_u32(pb, cmd::G17P_PB_CONTROL + 4, grown.total);
         self.pb_graph.clean_range(cmd::G17P_PB_CONTROL, 64);
         shim::dsb_sy();
+        if reset_peak {
+            // SAFETY: `pb_graph` covers `G17P_PB_CONTROL + 0x80` (WC mapping). Requesting a
+            // firmware reset of `max_pages` (+0x40) via `Control::reset` (+0x60) is done only on
+            // idle growths that met the uncapped target (and fresh sibling presizing), matching
+            // `encode_sksm_pb_graph` / `reset_for_pool` and `drm/asahi` `sample_max_pages`.
+            // Busy growths skip `+0x60` (matching `drm/asahi` `busy_target`), and share-capped
+            // or partial idle growths also skip it so the unsupplied peak survives for retry.
+            unsafe {
+                let reset = self.pb_graph.cpu.add(cmd::G17P_PB_RESET_OFF);
+                core::ptr::write_volatile(reset.cast(), 1u32.to_le());
+            }
+            self.pb_graph.clean_range(cmd::G17P_PB_RESET_OFF, 4);
+            shim::dsb_sy();
+        }
         if let Some(pages) = grown.pages {
             self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
             let listed = pages as usize / cmd::G17P_PB_BLOCK_PAGES - added.len();
@@ -1122,7 +1159,10 @@ impl SksmRenderGraph {
         match Self::create(
             ddev, fw.clone(), slot_id, vm, spec, policy, owner_pid, ctx, render_stamp_slot,
         ) {
-            Ok(mut sr) => { sr.set_cluster_affinity(affinity); Ok(sr) }
+            Ok(mut sr) => {
+                sr.set_cluster_affinity(affinity);
+                Ok(sr)
+            }
             Err(e) => { fw.return_sksm_render_graph(slot_id, None); Err(e) }
         }
     }
@@ -1331,7 +1371,13 @@ impl SksmRenderGraph {
                 fl_ctrl: fw_ref.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
                 fl_state: fw_ref.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
                 bulk: None,
-                tvb_growth: Arc::pin_init(new_mutex!(tvb::Growth::default()), GFP_KERNEL)?,
+                tvb_growth: Arc::pin_init(
+                    new_mutex!(tvb::Growth::new(
+                        (!is_m5).then(|| fw_ref.g17p_tvb_budget())
+                    )),
+                    GFP_KERNEL,
+                )?,
+                tvb_peak_blocks: 0,
                 fw: fw_self, _retained_charge: zero_charge, slot_id, is_m5,
                 g17p_compact, is_v26b123, is_hal400, has_gtp, pb_initialized: false,
                 mapped_vm_id: 0, mapped_asid: vm.asid(),
@@ -1537,6 +1583,7 @@ impl SksmRenderGraph {
             self.install_idle_heap(0, primary, 0);
         }
         self.tvb_deferred = None;
+        self.tvb_peak_blocks = 0;
         let control_off: usize = if self.is_m5 { 0x300 } else { 0x20000 };
         // SAFETY: `pb_graph` covers `control_off + 0x80`.
         unsafe {
@@ -1613,6 +1660,7 @@ impl SksmRenderGraph {
                 &mut growth.grown,
                 || self.fw.next_pb_token(),
             )?;
+            growth.release_counted();
             self.clean_reset_heap();
             self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
             (freed_blocks, freed_exts)
@@ -1626,6 +1674,7 @@ impl SksmRenderGraph {
         self.needs_reconfig = meta.needs_reconfig;
         self.pb_token = meta.pb_token;
         self.tvb_deferred = None;
+        self.tvb_peak_blocks = 0;
         self.tvb_last_pub_ns = 0;
         Some((freed_blocks, freed_exts))
     }

@@ -1727,14 +1727,20 @@ impl Queue {
     }
 
     /// Run on one render pair for a while: drop the claim on a second one
-    /// ([`RENDER_SIBLING_BACKOFF_NS`]).
+    /// ([`RENDER_SIBLING_BACKOFF_NS`], or doubling [`g17p_tvb_pressure_backoff`] after repeated
+    /// G17P TVB presize failures).
     pub(super) fn back_off_render_sibling(&self) {
         {
             let mut g = self.inner.lock();
             if g.render_sibling.is_some() { return; }
             g.render_sibling_claimed = false;
-            g.render_sibling_backoff_until =
-                shim::timer_ns().saturating_add(RENDER_SIBLING_BACKOFF_NS);
+            let delay = if g.render_sibling_tvb_pressure {
+                g.render_sibling_tvb_pressure = false;
+                g17p_tvb_pressure_backoff(g.render_sibling_tvb_pressure_streak.saturating_sub(1))
+            } else {
+                RENDER_SIBLING_BACKOFF_NS
+            };
+            g.render_sibling_backoff_until = shim::timer_ns().saturating_add(delay);
         }
         self.unclaim_render_sibling_if_unclaimed();
     }
@@ -1778,12 +1784,24 @@ impl Queue {
             }
             if !self.render_sibling_vacatable(&g, true) { return false; }
             g.render_sibling_claimed = false;
+            let tvb_pressure = g.render_sibling_tvb_pressure;
+            g.render_sibling_tvb_pressure = false;
+            let explicit = backoff.or_else(|| {
+                (g.render_sibling_drop == SiblingDrop::Pressure && tvb_pressure).then(|| {
+                    g17p_tvb_pressure_backoff(
+                        g.render_sibling_tvb_pressure_streak.saturating_sub(1),
+                    )
+                })
+            });
             let (backoff, next_streak) = resolve_sibling_drop_backoff(
-                backoff,
+                explicit,
                 g.render_sibling_drop,
                 g.render_sibling_drop_streak,
                 g.render_sibling_renders,
             );
+            if !tvb_pressure && g.render_sibling_renders >= 64 {
+                g.render_sibling_tvb_pressure_streak = 0;
+            }
             g.render_sibling_drop_streak = next_streak;
             g.render_sibling_backoff_until = shim::timer_ns().saturating_add(backoff);
             let unused = g.forget_sibling(self.render_pairs);

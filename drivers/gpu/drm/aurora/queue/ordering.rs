@@ -38,13 +38,17 @@ pub(crate) const fn g17p_sibling_drop_streak(streak: u8, renders: u32) -> u8 {
 
 /// Whether a G17P render placed on one pair would go to a second, idle pair if the queue held
 /// one ([`render_pair`] with that pair added): only then is a second pair worth its graph and
-/// pool.
+/// pool. Serialized streams (`join.is_some()`) never claim a sibling: spilling a dependent render
+/// onto Pair 1 forces `g17p_cross_pair_waits` TA serialization behind Pair 0's FS anyway.
 pub(crate) fn g17p_sibling_demand(
     pair0: (usize, u64, bool), depth: usize, join: Option<usize>, burst: impl FnOnce() -> bool,
 ) -> bool {
+    if join.is_some() {
+        return false;
+    }
     let pairs = [pair0, (0, 0, false)];
-    render_pair(&pairs, depth, join, false) == 1 || (join.is_none() && burst()
-        && render_pair(&pairs, depth, join, true) == 1)
+    render_pair(&pairs, depth, None, false) == 1
+        || (burst() && render_pair(&pairs, depth, None, true) == 1)
 }
 pub(crate) fn compute_kick_count(is_m5: bool, shared: u64, local: u64) -> u32 {
     (if is_m5 { shared } else { local }) as u32
@@ -128,6 +132,23 @@ pub(crate) fn sksm_render_cluster_affinity(spec: &ChipSpec, pair: usize, cluster
 
 pub(crate) const fn render_depth(is_m5: bool, pairs: usize) -> usize {
     if pairs > 1 { 32 } else { sksm_render_slots(is_m5) }
+}
+
+/// Active render window depth for a queue configured with `render_pairs` and currently holding
+/// `held` usable pairs: G17P widens single-pair admission to `render_depth(false, 1) = 36` while
+/// no sibling is active and narrows to `32` with a sibling; M5 preserves `render_pairs`-based
+/// depth (`32` on dual-pair queues).
+pub(crate) const fn sksm_render_window_depth(
+    is_m5: bool, render_pairs: usize, held: usize,
+) -> usize {
+    render_depth(is_m5, if is_m5 { render_pairs } else { held })
+}
+
+/// Exponential backoff after repeated G17P sibling TVB pressure drops (`1 s` doubling up to
+/// `64 s`) so sustained multi-client arena contention does not spin rebuild cycles.
+pub(crate) const fn g17p_tvb_pressure_backoff(streak: u8) -> u64 {
+    let shift = if streak > 6 { 6 } else { streak };
+    RENDER_SIBLING_BACKOFF_NS.saturating_mul(1u64 << shift)
 }
 
 pub(crate) fn cross_pair_prior(cmd: &DecodedCmd, exact: bool) -> Option<u64> {
@@ -508,6 +529,22 @@ pub(crate) fn render_pair(
     pairs.iter().enumerate().min_by_key(|&(i, p)| (p.0, u64::MAX - p.1, i)).map_or(0, |(i, _)| i)
 }
 
+/// Like [`render_pair`], but when `spill_join` is `false` (G17P), a render with `join == Some(p)`
+/// stays on `p` even at `depth` instead of spilling onto the sibling, where
+/// `g17p_cross_pair_waits` would serialize TA behind `p`'s FS and `g17p_prefix_pair` would follow
+/// the spilled render onto the sibling for subsequent frames.
+pub(crate) fn render_pair_for(
+    pairs: &[(usize, u64, bool)], depth: usize, join: Option<usize>, spread: bool,
+    spill_join: bool,
+) -> usize {
+    if !spill_join {
+        if let Some(p) = join.filter(|&p| p < pairs.len()) {
+            return p;
+        }
+    }
+    render_pair(pairs, depth, join, spread)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Footprint {
     pub(super) ranges: ring::Attachments,
@@ -674,7 +711,7 @@ pub(crate) fn render_join<'a>(
 }
 
 pub(crate) fn clear_live_render_pair(live: &mut [Option<LiveRender>], pair: usize, pairs: usize) {
-    let per_pair = render_depth(true, pairs);
+    let Some(per_pair) = live.len().checked_div(pairs).filter(|&n| n != 0) else { return; };
     if pair < pairs {
         if let Some(slot) = live.get_mut(pair * per_pair..(pair + 1) * per_pair) {
             slot.fill(None);
@@ -686,7 +723,7 @@ pub(crate) fn find_live_render_overlap(
     live: &[Option<LiveRender>], pairs: usize, retired: [u64; RENDER_PAIRS_MAX],
     footprint: &Footprint, pair: Option<usize>, after: u64,
 ) -> Option<(usize, (u32, u64), u64)> {
-    let per_pair = render_depth(true, pairs);
+    let per_pair = live.len().checked_div(pairs).filter(|&n| n != 0)?;
     let entries = live.iter().enumerate().filter_map(|(i, e)| {
         let p = i / per_pair;
         if p >= pairs || p >= RENDER_PAIRS_MAX { return None; }

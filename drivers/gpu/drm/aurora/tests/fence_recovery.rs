@@ -1831,15 +1831,71 @@ mod suite {
     #[test]
     fn test_g17p_sibling_claim_demand() {
         use queue::{g17p_sibling_demand as dm, g17p_sibling_drop_backoff as bo,
-            g17p_sibling_drop_streak as st, render_depth};
-        let d = render_depth(true, 2);
-        // Prefix-1 renders join a non-full first pair: no claim, burst or not.
-        checks!(!dm((3, 5, true), d, Some(0), || true), dm((d, 5, true), d, Some(0), || false),
-            // Load placement fans out past a backlog of one while sustained.
-            !dm((0, 5, true), d, None, || false), !dm((1, 5, true), d, None, || false),
-            dm((2, 5, true), d, None, || false), !dm((2, 5, false), d, None, || false),
-            // An independent burst spreads at once.
-            dm((1, 5, true), d, None, || true), dm((0, 5, false), d, None, || true));
+            g17p_sibling_drop_streak as st, render_depth, render_pair_for,
+            sksm_render_window_depth as wdepth};
+        let d1 = render_depth(false, 1);
+        let d2 = render_depth(false, 2);
+        eqs!(
+            d1 => 36, d2 => 32,
+            // G17P widens single-pair depth to 36 while held == 1 and narrows to 32 with sibling;
+            // M5 dual-pair keeps depth 32 regardless of held so render_live stays sized at 64.
+            wdepth(false, 1, 1) => 36,
+            wdepth(false, 2, 1) => 36,
+            wdepth(false, 2, 2) => 32,
+            wdepth(true, 1, 1) => 64,
+            wdepth(true, 2, 1) => 32,
+            wdepth(true, 2, 2) => 32,
+        );
+        // Serialized streams (`join.is_some()`) NEVER claim a G17P sibling, even at single-pair
+        // depth 36 or dual-pair depth 32 and even during a burst.
+        for in_flight in [0usize, 1, 2, 3, d2, d1] {
+            checks!(
+                !dm((in_flight, 5, true), d1, Some(0), || false),
+                !dm((in_flight, 5, true), d1, Some(0), || true),
+                !dm((in_flight, 5, true), d2, Some(0), || false),
+                !dm((in_flight, 5, true), d2, Some(1), || true),
+            );
+        }
+        // Contrasting workload — genuinely independent (`join.is_none()`) work STILL claims a
+        // sibling once backlog > 1 while sustained, or immediately on an independent burst.
+        checks!(
+            !dm((0, 5, true), d1, None, || false), !dm((1, 5, true), d1, None, || false),
+            dm((2, 5, true), d1, None, || false), !dm((2, 5, false), d1, None, || false),
+            dm((1, 5, true), d1, None, || true), dm((0, 5, false), d1, None, || true),
+        );
+        // G17P (`spill_join = false`) stays on `join` even at `pairs[p].0 == d2`, preventing a
+        // serialized depth-32 burst from spilling onto Pair 1 and hijacking the next frame's
+        // prefix pair; M5 (`spill_join = true`) preserves depth-spill to the idle sibling.
+        let p0_full = [(d2, 10u64, true), (0usize, 9u64, true)];
+        let p1_full = [(0usize, 10u64, true), (d2, 11u64, true)];
+        eqs!(
+            render_pair_for(&p0_full, d2, Some(0), false, false) => 0,
+            render_pair_for(&p0_full, d2, Some(0), true, false) => 0,
+            render_pair_for(&p1_full, d2, Some(1), false, false) => 1,
+            render_pair_for(&p0_full, d2, Some(0), false, true) => 1,
+            render_pair_for(&p1_full, d2, Some(1), false, true) => 0,
+            // Independent (`join == None`) still fans out onto Pair 1 on G17P.
+            render_pair_for(&[(2, 10, true), (0, 9, true)], d2, None, false, false) => 1,
+            render_pair_for(&[(1, 10, true), (0, 9, true)], d2, None, true, false) => 1,
+        );
+        // Full 36-deep serialized stream with `held == 1` stays on Pair 0 with 0 sibling claims
+        // and 0 pair switches; independent burst with `held == 2` alternates [0, 1, 0, 1, 0, 1].
+        let mut ser_claims = 0usize;
+        for depth in 0..d1 {
+            if dm((depth, depth as u64, true), d1, Some(0), || true) {
+                ser_claims += 1;
+            }
+            eqs!(render_pair_for(&[(depth, depth as u64, true)], d1, Some(0), true, false) => 0);
+        }
+        eqs!(ser_claims => 0);
+        let (mut indep_pairs, mut picked) = ([(0usize, 0u64, true); 2], [0usize; 6]);
+        for i in 0..6usize {
+            let p = render_pair_for(&indep_pairs, d2, None, true, false);
+            picked[i] = p;
+            indep_pairs[p].0 += 1;
+            indep_pairs[p].1 = (i + 1) as u64;
+        }
+        eqs!(picked => [0, 1, 0, 1, 0, 1]);
         let s = 1_000_000_000u64;
         eqs!(bo(0) => 4 * s, bo(1) => 8 * s, bo(4) => 64 * s, bo(9) => 64 * s,
             st(0, 0) => 1, st(3, 63) => 4, st(255, 0) => 255, st(5, 64) => 0,

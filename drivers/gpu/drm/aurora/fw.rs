@@ -785,6 +785,8 @@ pub(crate) struct Firmware {
     sksm_park_turn: Mutex<()>,
     #[pin]
     sksm_target_arena: Mutex<VaArena>,
+    /// Device-wide G17P TVB grown-block and grown-heap counters for fair-share admission.
+    g17p_tvb_budget: Arc<crate::target::tvb::G17pTvbBudget>,
     #[pin]
     sksm_pool_arenas: Mutex<[VaArena; 2]>,
     #[pin]

@@ -581,8 +581,8 @@ pub(super) fn g17p_cross_pair_waits(
     }
     let partial = w.ta_fs[0].is_some() && ta_only.is_none();
     let other_live = g.render_live.as_ref().and_then(|live| {
-        let depth = render_depth(false, q.render_pairs);
-        live.get(other_pair * depth..(other_pair + 1) * depth)
+        let per_pair = live.len().checked_div(q.render_pairs).filter(|&n| n != 0)?;
+        live.get(other_pair * per_pair..(other_pair + 1) * per_pair)
     });
     let (ov_kick, ov_stamp) = g17p_cross_pair_overlap(
         &g.render_log,
@@ -971,16 +971,152 @@ pub(crate) const fn g17p_tvb_auto_target(
 /// can each pass it; firmware grow requests and mesh growth are not limited by it.
 pub(super) const G17P_TVB_ARENA_RESERVE_DIV: u64 = 4;
 
-/// `target` of an automatic G17P heap growth from `blocks`, cut so its extensions (`stride`
-/// bytes of VA per block) fit in the arena's largest free range (`largest_free` of
-/// `arena_bytes`) above the reserve. At most `blocks` when nothing fits.
+/// Measured G17P TVB usage in blocks (`ceil(used_pages / 4)`), clamped to the heap's live
+/// capacity `current_blocks` (firmware cannot allocate more pages than the heap holds).
+pub(crate) const fn g17p_tvb_used_blocks(used_pages: usize, current_blocks: usize) -> usize {
+    let used = used_pages.div_ceil(cmd::G17P_PB_BLOCK_PAGES);
+    if used > current_blocks { current_blocks } else { used }
+}
+
+/// Upper bound on synchronous G17P TVB presizing inside `presize_new_render_sibling` (on the
+/// KICK path). At `G17P_TVB_BLOCKS = 32` and `TVB_EXTENSION_BLOCKS = 64`, adding at most
+/// `512 - 32 = 480` blocks caps worst-case single-KICK presize work to 60 MiB backing / 75 MiB
+/// VA across at most 8 chunks (8 `sync_and_tlbi_fw` calls); any further growth up to
+/// `fair_share` happens incrementally via Pair 1's own `prepare_tvb_unlocked`.
+pub(crate) const G17P_SIBLING_PRESIZE_MAX_BLOCKS: usize = 512;
+
+/// Minimum heap divisor for G17P fair-share TVB capping: reserve half the arena for a sibling
+/// only when a dual-pair queue holds, has claimed, or recently demanded (`join == None`) a
+/// second pair, so serialized single-pair streams keep full arena headroom.
+pub(crate) const fn g17p_tvb_min_heaps(
+    render_pairs: usize, has_sibling: bool, sibling_claimed: bool, indep_demand_recent: bool,
+) -> usize {
+    if render_pairs > 1 && (has_sibling || sibling_claimed || indep_demand_recent) { 2 } else { 1 }
+}
+
+/// Fair-share automatic G17P TVB cap across `competing_heaps` grown/growing render graphs (at
+/// least `min_heaps`). Moving blocks between `free_bytes` and `grown_blocks * stride` leaves
+/// `(free_bytes + grown_bytes) - reserve` invariant across live grow/shrink transitions;
+/// quarantined graphs have already left `grown_blocks` while still occupying `sksm_target_arena`,
+/// which conservatively lowers the share until quarantine drains.
+pub(crate) const fn g17p_tvb_fair_share(
+    base_blocks: usize, arena_bytes: u64, free_bytes: u64, stride: u64,
+    grown_blocks: usize, competing_heaps: usize, min_heaps: usize,
+) -> usize {
+    if stride == 0 { return usize::MAX; }
+    let reserve = arena_bytes / G17P_TVB_ARENA_RESERVE_DIV;
+    let heaps = if competing_heaps > min_heaps { competing_heaps } else { min_heaps };
+    let heaps = if heaps == 0 { 1 } else { heaps } as u64;
+    let grown_bytes = (grown_blocks as u64).saturating_mul(stride);
+    let pool_bytes = free_bytes.saturating_add(grown_bytes).saturating_sub(reserve);
+    let share = pool_bytes / stride / heaps;
+    if share > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        base_blocks.saturating_add(share as usize)
+    }
+}
+
+/// `target` of an automatic G17P heap growth from `blocks`, cut to chunk-usable free space above
+/// the arena reserve (`min(free_bytes - reserve, chunk_free_bytes)`) and to `fair_share` across
+/// grown/growing render graphs (matching `drm/asahi` `growth_target`). `G17P_MESH_TVB_BLOCKS`
+/// and firmware `reply_tvb` grow requests are not capped here.
+#[allow(clippy::too_many_arguments)]
 pub(crate) const fn g17p_tvb_host_room(
-    target: usize, blocks: usize, arena_bytes: u64, largest_free: u64, stride: u64,
+    target: usize, blocks: usize, base_blocks: usize, arena_bytes: u64,
+    free_bytes: u64, chunk_free_bytes: u64, stride: u64,
+    grown_blocks: usize, competing_heaps: usize, min_heaps: usize,
 ) -> usize {
     if target <= blocks || stride == 0 { return target; }
-    let room = largest_free.saturating_sub(arena_bytes / G17P_TVB_ARENA_RESERVE_DIV) / stride;
-    let want = (target - blocks) as u64;
-    if room >= want { target } else { blocks + room as usize }
+    let reserve = arena_bytes / G17P_TVB_ARENA_RESERVE_DIV;
+    let above_reserve = free_bytes.saturating_sub(reserve);
+    let usable = if above_reserve < chunk_free_bytes { above_reserve } else { chunk_free_bytes };
+    let room = usable / stride;
+    let phys = if room > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        blocks.saturating_add(room as usize)
+    };
+    let fair = g17p_tvb_fair_share(
+        base_blocks, arena_bytes, free_bytes, stride, grown_blocks, competing_heaps, min_heaps,
+    );
+    let cap = if phys < fair { phys } else { fair };
+    let capped = if target < cap { target } else { cap };
+    if capped < blocks { blocks } else { capped }
+}
+
+/// Target TVB block count for a newly claimed G17P sibling pair when Pair 0 has `pair0_blocks`
+/// (base `base_blocks`, measured peak `pair0_peak_blocks <= pair0_blocks`).
+///
+/// - If Pair 0 has not grown (`pair0_blocks <= base_blocks`), returns `Some(base_blocks)`.
+/// - Otherwise, verifies that Pair 1's `fair_share` and chunk-usable room above the reserve can
+///   support Pair 1 growing to at least `min_healthy = min(floor(4 * est_peak / 3) + 1, pair0_blocks)`
+///   (leaving > 25% headroom clear of [`g17p_sibling_tvb_starved`], preventing spawn/drop loops).
+/// - Bounds the synchronous KICK-path presize to `min(max(2 * est_peak, base_blocks + 1),
+///   pair0_blocks, fair_share, G17P_SIBLING_PRESIZE_MAX_BLOCKS)` so a single KICK allocates at
+///   most 60 MiB / 8 chunks, while Pair 1's own automatic growth covers any larger working set
+///   incrementally up to `fair_share`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn g17p_sibling_tvb_target(
+    pair0_blocks: usize, pair0_peak_blocks: usize, base_blocks: usize,
+    arena_bytes: u64, free_bytes: u64, chunk_free_bytes: u64, stride: u64,
+    grown_blocks: usize, next_heaps: usize, min_heaps: usize,
+) -> Option<usize> {
+    if pair0_blocks <= base_blocks {
+        return Some(base_blocks);
+    }
+    let fair = g17p_tvb_fair_share(
+        base_blocks, arena_bytes, free_bytes, stride, grown_blocks, next_heaps, min_heaps,
+    );
+    let est_peak = if pair0_peak_blocks > 0 {
+        if pair0_peak_blocks < pair0_blocks { pair0_peak_blocks } else { pair0_blocks }
+    } else {
+        pair0_blocks.div_ceil(3)
+    };
+    let healthy_ceiling = (est_peak.saturating_mul(4) / 3).saturating_add(1);
+    let min_healthy = if healthy_ceiling < pair0_blocks { healthy_ceiling } else { pair0_blocks };
+    if fair <= base_blocks || fair < min_healthy {
+        return None;
+    }
+    let two_x = est_peak.saturating_mul(2);
+    let min_grow = base_blocks.saturating_add(1);
+    let need = if two_x > min_grow { two_x } else { min_grow };
+    let cap_p0 = if need < pair0_blocks { need } else { pair0_blocks };
+    let cap_fair = if cap_p0 < fair { cap_p0 } else { fair };
+    let want = if cap_fair < G17P_SIBLING_PRESIZE_MAX_BLOCKS {
+        cap_fair
+    } else {
+        G17P_SIBLING_PRESIZE_MAX_BLOCKS
+    };
+    if want <= base_blocks {
+        return None;
+    }
+    let check_room = if min_healthy > want { min_healthy } else { want };
+    let room = g17p_tvb_host_room(
+        check_room, base_blocks, base_blocks, arena_bytes, free_bytes, chunk_free_bytes,
+        stride, grown_blocks, next_heaps, min_heaps,
+    );
+    if room >= check_room { Some(want) } else { None }
+}
+
+/// Whether an active G17P sibling pair whose automatic TVB growth could not advance is genuinely
+/// TVB-starved behind Pair 0 and should be dropped under `SiblingDrop::Pressure`.
+///
+/// - A sibling already at or above `pair0_blocks` is not starved behind Pair 0.
+/// - A sibling still stuck at `base_blocks` while Pair 0 has grown is starved.
+/// - Once grown above `base_blocks`, require >= 75% occupancy (`used_blocks * 4 >= blocks * 3`,
+///   leaving < 25% headroom) so transient `Defer`s or small `fair_share` shifts while the sibling
+///   still has >= 25% headroom above its measured peak defer cleanly instead of oscillating.
+pub(crate) const fn g17p_sibling_tvb_starved(
+    blocks: usize, base_blocks: usize, pair0_blocks: usize, used_blocks: usize,
+) -> bool {
+    if pair0_blocks <= blocks {
+        return false;
+    }
+    if blocks <= base_blocks {
+        return true;
+    }
+    used_blocks.saturating_mul(4) >= blocks.saturating_mul(3)
 }
 
 pub(crate) const fn tvb_auto_step(
@@ -1024,7 +1160,7 @@ impl PendingExtensions<'_> {
                 core::mem::forget(ext);
             }
         }
-        growth.grown += added;
+        growth.add_grown(added);
     }
 }
 

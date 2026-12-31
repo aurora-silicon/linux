@@ -2253,6 +2253,7 @@ pub(crate) const G17P_PB_PAGE_LIST: usize = 0x8000;
 pub(crate) const G17P_PB_CONTROL: usize = 0x20000;
 pub(crate) const G17P_PB_BLOCK_TABLE: usize = 0x40000;
 pub(crate) const G17P_PB_MAX_PAGES_OFF: usize = G17P_PB_CONTROL + 0x40;
+pub(crate) const G17P_PB_RESET_OFF: usize = G17P_PB_CONTROL + 0x60;
 pub(crate) const G17P_PB_BLOCK_PAGES: usize = 4;
 
 #[inline]

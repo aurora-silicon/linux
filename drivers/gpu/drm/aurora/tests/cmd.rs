@@ -1070,16 +1070,157 @@ mod suite {
             s(48, 144, false, false, true) => T::Grow { idle: false },
             s(48, 144, true, true, true) => T::Hold, s(48, 144, true, false, false) => T::Defer,
             s(144, 144, true, false, true) => T::Hold);
-        /* Automatic growth leaves a quarter of the grown-target arena free (160 KiB stride). */
+        /* Automatic growth leaves a quarter of the grown-target arena free (160 KiB stride),
+         * respects chunk-usable free space, and caps high-water feedback to its fair share across
+         * grown/growing render graphs (matching `drm/asahi` `growth_target`). */
         let (arena, stride) = (0x3e00_0000u64, 0x28000u64);
+        let base_tvb = cmd::G17P_TVB_BLOCKS;
+        let presize_cap = queue::G17P_SIBLING_PRESIZE_MAX_BLOCKS;
         let r = queue::g17p_tvb_host_room;
-        eqs!(r(1000, 48, arena, arena, stride) => 1000,
-            r(48, 48, arena, 0, stride) => 48, r(40, 48, arena, 0, stride) => 40,
-            r(1000, 48, arena, arena / 4, stride) => 48,
-            r(1000, 48, arena, arena / 4 + 10 * stride, stride) => 58,
-            r(1000, 48, arena, arena / 4 + 10 * stride - 1, stride) => 57,
-            r(6000, 48, arena, arena, stride)
-                => 48 + (arena - arena / 4) as usize / stride as usize);
+        let fair = queue::g17p_tvb_fair_share;
+        let used_blks = queue::g17p_tvb_used_blocks;
+        let min_h = queue::g17p_tvb_min_heaps;
+        let sib = queue::g17p_sibling_tvb_target;
+        let starved = queue::g17p_sibling_tvb_starved;
+        let full_room = (arena - arena / 4) as usize / stride as usize;
+        eqs!(
+            base_tvb => 32,
+            presize_cap => 512,
+            // Used-block conversion always respects `used_blocks <= current_blocks`.
+            used_blks(0, base_tvb) => 0,
+            used_blks(1, base_tvb) => 1,
+            used_blks(4, base_tvb) => 1,
+            used_blks(5, base_tvb) => 2,
+            used_blks(4240, 2000) => 1060,
+            used_blks(4240, base_tvb) => base_tvb,
+            // Serialized single-pair stream (`render_pairs = 2`, no sibling/claim/indep demand)
+            // keeps `min_heaps = 1` so Pair 0 retains full arena headroom; dual-pair demand
+            // reserves half (`min_heaps = 2`).
+            min_h(1, false, false, false) => 1,
+            min_h(1, true, true, true) => 1,
+            min_h(2, false, false, false) => 1,
+            min_h(2, true, false, false) => 2,
+            min_h(2, false, true, false) => 2,
+            min_h(2, false, false, true) => 2,
+        );
+        // Serialized single-pair (`min_heaps = 1`, `competing_heaps = 1`) keeps full reserve-
+        // bounded headroom (covering heavy clustered passes like 2200+ block single-pair scenes).
+        eqs!(
+            r(1000, base_tvb, base_tvb, arena, arena, arena, stride, 0, 1, 1) => 1000,
+            r(base_tvb, base_tvb, base_tvb, arena, 0, 0, stride, 0, 1, 1) => base_tvb,
+            r(24, base_tvb, base_tvb, arena, 0, 0, stride, 0, 1, 1) => 24,
+            r(1000, base_tvb, base_tvb, arena, arena / 4, arena / 4, stride, 0, 1, 1) => base_tvb,
+            r(1000, base_tvb, base_tvb, arena, arena / 4 + 10 * stride, arena / 4 + 10 * stride, stride, 0, 1, 1) => base_tvb + 10,
+            r(1000, base_tvb, base_tvb, arena, arena / 4 + 10 * stride - 1, arena / 4 + 10 * stride - 1, stride, 0, 1, 1) => base_tvb + 9,
+            r(6000, base_tvb, base_tvb, arena, arena, arena, stride, 0, 1, 1) => base_tvb + full_room,
+        );
+        // Dual-pair (`min_heaps = 2`): Pair 0 alone caps automatic growth at half of the
+        // reserve-bounded pool (`dual_share = 32 + 4761 / 2 = 2412`) so Pair 1 has matching room.
+        let dual_share = base_tvb + full_room / 2;
+        eqs!(
+            fair(base_tvb, arena, arena, stride, 0, 1, 2) => dual_share,
+            r(6000, base_tvb, base_tvb, arena, arena, arena, stride, 0, 1, 2) => dual_share,
+        );
+        // Grow/shrink invariance & bounded synchronous KICK presizing: once Pair 0 has grown to
+        // `dual_share`, `free + G*stride` is invariant so `fair_share` stays `dual_share`.
+        // Pair 1 presizes to `2x` measured peak capped at `G17P_SIBLING_PRESIZE_MAX_BLOCKS` (512
+        // blocks = <= 60 MiB / 8 chunks in one KICK), while verifying arena room for Pair 1's
+        // subsequent incremental growth to `min_healthy` (>= 4/3 * peak + 1).
+        let p0_grown = dual_share - base_tvb;
+        let rem_free = arena - (p0_grown as u64) * stride;
+        let frag_chunks = 2 * ((rem_free / 2) / (64 * stride)) * (64 * stride)
+            + (rem_free / 2) % (64 * stride);
+        eqs!(
+            fair(base_tvb, arena, rem_free, stride, p0_grown, 2, 2) => dual_share,
+            r(6000, dual_share, base_tvb, arena, rem_free, frag_chunks, stride, p0_grown, 2, 2) => dual_share,
+            // Light/medium scene (`peak = 200`): presizes directly to 2x peak (`400 <= 512`).
+            sib(dual_share, 200, base_tvb, arena, rem_free, frag_chunks, stride, p0_grown, 2, 2) => Some(400),
+            // Heavy scene (`peak = 1000`): bounded to `presize_cap` (512) in the KICK path;
+            // subsequent kicks grow Pair 1 incrementally from 512 -> `dual_share` (2412).
+            sib(dual_share, 1000, base_tvb, arena, rem_free, frag_chunks, stride, p0_grown, 2, 2) => Some(presize_cap),
+            r(3000, presize_cap, base_tvb, arena, rem_free - ((presize_cap - base_tvb) as u64) * stride,
+              frag_chunks - ((presize_cap - base_tvb) as u64) * stride, stride,
+              p0_grown + (presize_cap - base_tvb), 2, 2) => dual_share,
+            // Un-grown Pair 0 needs no presize even in a tight arena.
+            sib(base_tvb, 0, base_tvb, arena, arena / 8, 0, stride, 0, 2, 2) => Some(base_tvb),
+        );
+        // Multi-graph fair-share behavior (`H = 5` and `H = 7` concurrent grown heaps): automatic
+        // feedback caps cleanly at `fair5` (984) and `fair7` (712) so competing heaps share the
+        // reserve-bounded pool fairly while firmware `reply_tvb` handles any scene spike above it.
+        let fair5 = fair(base_tvb, arena, arena, stride, 0, 5, 2);
+        let fair7 = fair(base_tvb, arena, arena, stride, 0, 7, 2);
+        let peak_pages = 3200usize; // 800 used blocks on a 1024-block heap (`used <= blocks`)
+        let peak_target = ok!(t(peak_pages, 1024, full));
+        checks!(peak_target == 2400, fair5 == base_tvb + full_room / 5, fair7 == base_tvb + full_room / 7);
+        eqs!(
+            r(peak_target, base_tvb, base_tvb, arena, arena, arena, stride, 0, 5, 2) => fair5,
+            r(peak_target, base_tvb, base_tvb, arena, arena, arena, stride, 0, 7, 2) => fair7,
+            // Already above `fair7` (e.g. via firmware `reply_tvb`): host growth holds cleanly.
+            r(peak_target, 1024, base_tvb, arena, arena, arena, stride, 0, 7, 2) => 1024,
+        );
+        // Multi-client claim/drop non-oscillation & 75% starvation hysteresis: when Pair 0 grew to
+        // `dual_share` (2412) before a 3rd grown heap arrived (`H = 3`, `fair3 = 1619 < pair0`),
+        // Pair 1 presizes (bounded to 512) and grows to `fair3` (1619 >= `min_healthy(1060) = 1414`).
+        // With `used = 1060` (65.5%) or `used = 1150` (71.0% < 75%), `g17p_sibling_tvb_starved`
+        // returns `false` so transient `Defer`s or `fair_share` jitter NEVER drop a healthy sibling.
+        let fair3 = fair(base_tvb, arena, rem_free, stride, p0_grown, 3, 2);
+        checks!(fair3 > 1414, fair3 < dual_share);
+        eqs!(
+            sib(dual_share, 1060, base_tvb, arena, rem_free, rem_free, stride, p0_grown, 3, 2) => Some(presize_cap),
+            starved(fair3, base_tvb, dual_share, 1060) => false,
+            starved(fair3, base_tvb, dual_share, 1150) => false,
+            // Exact 75% boundary hysteresis on a 512-block grown sibling: 383 (74.8%) defers
+            // cleanly, while 384 (75.0%) triggers Pressure drop when growth is blocked.
+            starved(presize_cap, base_tvb, dual_share, 383) => false,
+            starved(presize_cap, base_tvb, dual_share, 384) => true,
+            // Base-only sibling (32 blocks) while Pair 0 grew always triggers Pressure drop.
+            starved(base_tvb, base_tvb, dual_share, 20) => true,
+            // Sibling already at or above Pair 0 is never starved behind Pair 0.
+            starved(dual_share, base_tvb, dual_share, dual_share) => false,
+        );
+        // When Pair 0's measured peak (`1300`) needs `min_healthy = 1734 > fair3 (1619)`,
+        // `g17p_sibling_tvb_target` refuses (`None`) up front because Pair 1 at `fair3` would hit
+        // >= 75% occupancy (`1300 / 1619 = 80.3%`) and immediately starve.
+        eqs!(
+            sib(dual_share, 1300, base_tvb, arena, rem_free, rem_free, stride, p0_grown, 3, 2) => None,
+            // Refuses too when `fair` covers `min_healthy` (1414) but chunk-usable free space
+            // (800 blocks) cannot grow Pair 1 past its initial 512-block presize to `min_healthy`.
+            sib(dual_share, 1060, base_tvb, arena, rem_free, 800 * stride, stride, p0_grown, 2, 2) => None,
+        );
+        // Chunk-fragmentation honesty: when `free_bytes > reserve` but `chunk_free_bytes` cannot
+        // place Pair 1's chunks (Swiss-cheese gaps), `g17p_tvb_host_room` and
+        // `g17p_sibling_tvb_target` refuse rather than spawning a TVB-starved sibling.
+        eqs!(
+            r(1000, base_tvb, base_tvb, arena, rem_free, 10 * stride, stride, p0_grown, 2, 2) => base_tvb + 10,
+            sib(dual_share, 200, base_tvb, arena, rem_free, 10 * stride, stride, p0_grown, 2, 2) => None,
+        );
+        // Mandatory/firmware overshoot on Pair 0 leaving insufficient free room refuses a
+        // starved sibling (`None`) instead of spawning Pair 1 at 32 blocks.
+        let heavy_grown = 4200usize;
+        let tight_free = arena - (heavy_grown as u64) * stride;
+        eqs!(
+            sib(base_tvb + heavy_grown, 3000, base_tvb, arena, tight_free, tight_free, stride, heavy_grown, 2, 2) => None,
+            r(6000, base_tvb + heavy_grown, base_tvb, arena, tight_free, tight_free, stride, heavy_grown, 2, 2)
+                => base_tvb + heavy_grown,
+        );
+        // Multi-client fairness (`H = 3`, `H = 4`) and adversarial extreme/zero arithmetic safety.
+        eqs!(
+            fair(base_tvb, arena, arena, stride, 0, 3, 2) => base_tvb + full_room / 3,
+            fair(base_tvb, arena, arena, stride, 0, 4, 2) => base_tvb + full_room / 4,
+            fair(base_tvb, arena, 0, stride, 0, 0, 0) => base_tvb,
+            fair(base_tvb, u64::MAX, u64::MAX, stride, usize::MAX, 2, 2) => base_tvb + ((u64::MAX - u64::MAX / 4) / stride / 2) as usize,
+            fair(base_tvb, arena, arena, 0, 0, 2, 2) => usize::MAX,
+            r(500, base_tvb, base_tvb, arena, 0, 0, stride, 0, 2, 2) => base_tvb,
+        );
+        // TVB pressure backoff doubles from 1 s up to 64 s and saturates cleanly.
+        let s = 1_000_000_000u64;
+        eqs!(
+            queue::g17p_tvb_pressure_backoff(0) => s,
+            queue::g17p_tvb_pressure_backoff(1) => 2 * s,
+            queue::g17p_tvb_pressure_backoff(2) => 4 * s,
+            queue::g17p_tvb_pressure_backoff(6) => 64 * s,
+            queue::g17p_tvb_pressure_backoff(255) => 64 * s,
+        );
     }
 
     #[test]

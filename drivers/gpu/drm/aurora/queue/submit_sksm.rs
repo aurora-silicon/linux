@@ -530,7 +530,7 @@ impl Queue {
         cmd: &DecodedCmd, cmds: &[DecodedCmd], ci: usize,
         stamp_prep: &mut StampPrep, room: &mut Option<RingRoom<'_>>,
         room2: &mut Option<RingRoom<'_>>, rend_slot: &Arc<StampSlot>, rend_pair: usize,
-        wn: Option<WnClaim<'a>>, wn_share: Option<WnShare<'a>>,
+        rend_held: usize, wn: Option<WnClaim<'a>>, wn_share: Option<WnShare<'a>>,
         render_wn: &mut [SharedWn<'a>; RENDER_PAIRS_MAX],
         render_power: &mut Option<crate::fw::RenderPowerHold<'_>>,
         render_layout: Option<SksmTargetLayout>, mesh_storage: u64, prep_rgen: u64, drained: bool,
@@ -678,7 +678,7 @@ impl Queue {
                 } else if let Some(live) = g.render_live.as_ref() {
                     if !render_covered(cmd) {
                         if q.spec.is_m5_family() {
-                            let depth = render_depth(true, q.render_pairs);
+                            let depth = live.len() / q.render_pairs;
                             let start = rend_pair * depth;
                             deps.hazards[rend_pair] = prior_fragment(
                                 &live[start..start + depth], &fp, retired, stamp_val,
@@ -852,6 +852,7 @@ impl Queue {
         #[allow(clippy::too_many_arguments)]
         fn encode_render_descriptors(
             q: &Queue, sr: &mut SksmRenderGraph, cmd: &DecodedCmd, rend_pair: usize,
+            rend_held: usize,
             ta_desc_low_va: u64, fs_desc_low_va: u64, target_stamp: u32, ordinal: u64,
             kick_ts: u64, pass_seq: u8, pb_va: u64, kick_record_va: u64, ts_va: u64,
             state_cpu: *mut u8, state_gva: u64, rec_gva: u64, rec_cpu: *mut u8,
@@ -1008,7 +1009,7 @@ impl Queue {
                 fragment_busy,
                 fs_aux_control,
                 ta_notify: sksm_render_ta_notify(
-                    is_m5, q.render_pairs, ordinal, rend_in_flight, batch_renders, render_backlog,
+                    is_m5, rend_held, ordinal, rend_in_flight, batch_renders, render_backlog,
                 ),
                 work_state_word: wn_word,
                 ta_ids,
@@ -1058,7 +1059,8 @@ impl Queue {
             }
         }
         let (ta_rce, fs_rce) = encode_render_descriptors(
-            self, sr, cmd, rend_pair, ta_desc_low_va, fs_desc_low_va, target_stamp, ordinal,
+            self, sr, cmd, rend_pair, rend_held, ta_desc_low_va, fs_desc_low_va, target_stamp,
+            ordinal,
             kick_ts, pass_seq, pb_va, kick_record_va, ts_va, state_cpu, state_gva, rec_gva,
             rec_cpu, &layout, clear, render_meta, render_w, render_h, fragment_busy,
             if j813 { 0 } else { m5_order.fs_aux_control }, rend_in_flight, batch_renders,
@@ -1458,14 +1460,14 @@ impl Queue {
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
         fn record_sksm_render_live(
-            spec: &ChipSpec, render_pairs: usize, g: &mut QueueInner, cmd: &DecodedCmd,
+            render_pairs: usize, g: &mut QueueInner, cmd: &DecodedCmd,
             rend_pair: usize, stamp_val: u64, fs_qid_rec: u32, kick_ts: u64,
         ) {
             g.render_live_seq = g.render_live_seq.wrapping_add(1);
             let seq = g.render_live_seq;
             let has_fp = core::mem::take(&mut g.render_scratch_fp_valid);
             if let Some(live) = g.render_live.as_mut() {
-                let per_pair = render_depth(spec.is_m5_family(), render_pairs);
+                let per_pair = live.len() / render_pairs;
                 let slot = &mut live[rend_pair * per_pair + (stamp_val as usize) % per_pair];
                 if has_fp {
                     if let Some(fp) = g.render_scratch_fp.as_ref() {
@@ -1491,7 +1493,7 @@ impl Queue {
             }
         }
         record_sksm_render_live(
-            self.spec, self.render_pairs, g, cmd, rend_pair, stamp_val, fs_qid_rec, kick_ts,
+            self.render_pairs, g, cmd, rend_pair, stamp_val, fs_qid_rec, kick_ts,
         );
         if self.spec.firmware_render_cross_waits() && fw_waits.has_host_ts() {
             g.foreign_ts_writers.record(fw_waits);
@@ -1549,9 +1551,9 @@ impl Queue {
         ci: usize,
         from_ring: bool,
         unclaim_sibling: &mut bool,
-    ) -> Result<usize> {
+    ) -> Result<(usize, usize)> {
         if self.render_pairs <= 1 {
-            return Ok(0);
+            return Ok((0, 1));
         }
         let sibling_ready = if let Some(sib) = g.render_sibling.as_ref() {
             let need_mesh = self.spec.is_m5_family()
@@ -1579,9 +1581,9 @@ impl Queue {
         let join = overlap.or(prefix);
         let spread = g.render_sibling.is_some() && independent_render_burst(cmds, ci);
         let burst = || independent_render_burst(cmds, ci);
-        let rend_pair = self
+        let (rend_pair, rend_held) = self
             .pick_render_pair(g, join, spread, burst, sibling_ready, from_ring, unclaim_sibling)
-            .unwrap_or(0);
+            .unwrap_or((0, 1));
         if g17p && g.render_sibling.is_some() {
             let s = &G17P_PAIR_STATS;
             bump(match (overlap, prefix) {
@@ -1591,7 +1593,7 @@ impl Queue {
                 _ => &s.place_load,
             });
         }
-        Ok(rend_pair)
+        Ok((rend_pair, rend_held))
     }
 
     pub(super) fn compute_pending_of(&self, g: &QueueInner) -> [Option<Fence>; COMPUTE_CHANNELS_MAX] {
@@ -1667,7 +1669,6 @@ impl Queue {
     fn g17p_uncovered_overlap_fence(
         &self, g: &mut QueueInner, cmd: &DecodedCmd, other_pair: usize, slot: &StampSlot,
     ) -> Option<Fence> {
-        let depth = render_depth(false, self.render_pairs);
         let QueueInner {
             render_log,
             render_live,
@@ -1677,9 +1678,10 @@ impl Queue {
             render_scratch_fp_valid,
             ..
         } = g;
-        let other_live = render_live
-            .as_ref()
-            .and_then(|live| live.get(other_pair * depth..(other_pair + 1) * depth));
+        let other_live = render_live.as_ref().and_then(|live| {
+            let per_pair = live.len().checked_div(self.render_pairs).filter(|&n| n != 0)?;
+            live.get(other_pair * per_pair..(other_pair + 1) * per_pair)
+        });
         g17p_uncovered_overlap_wait(
             render_log,
             other_live,
@@ -1815,7 +1817,7 @@ impl Queue {
         sibling_ready: bool,
         from_kick: bool,
         unclaim_sibling: &mut bool,
-    ) -> Option<usize> {
+    ) -> Option<(usize, usize)> {
         let mut pairs = [(0usize, 0u64, false); RENDER_PAIRS_MAX];
         let own = &self.render_stamp_slot;
         pairs[0] = (own.in_flight(), g.render_order[0], own.sustained());
@@ -1849,16 +1851,30 @@ impl Queue {
                 bump(&G17P_PAIR_STATS.sibling_light);
                 false
             } else if !g17p_sibling_demand(
-                pairs[0], render_depth(true, RENDER_PAIRS_MAX), join, burst,
+                pairs[0], render_depth(false, 1), join, burst,
             ) {
                 bump(&G17P_PAIR_STATS.sibling_no_demand);
                 false
             } else {
-                let room = self.g17p_sibling_room();
-                if !room { bump(&G17P_PAIR_STATS.sibling_no_room); }
-                room
+                match self.g17p_sibling_room(g) {
+                    G17pSiblingRoom::Ready => true,
+                    G17pSiblingRoom::NoRoom => {
+                        bump(&G17P_PAIR_STATS.sibling_no_room);
+                        g.render_sibling_backoff_until =
+                            now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                        false
+                    }
+                    G17pSiblingRoom::Contended => {
+                        g.render_sibling_backoff_until =
+                            now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                        false
+                    }
+                }
             };
-            if want { g.render_sibling_claimed = self.try_claim_render_sibling(); }
+            if want && self.try_claim_render_sibling() {
+                g.render_sibling_claimed = true;
+                g.render_indep_demand_ns = now;
+            }
         }
         let sibling_claimed =
             g.render_sibling_claimed && g.render_sibling_drop == SiblingDrop::None;
@@ -1869,25 +1885,68 @@ impl Queue {
         );
         let spread = spread && g.render_sibling.is_some() && held == 2;
         let join = join.filter(|&p| p < held);
-        let pair =
-            render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join, spread);
+        let pair = render_pair_for(
+            &pairs[..held],
+            sksm_render_window_depth(is_m5, self.render_pairs, held),
+            join,
+            spread,
+            is_m5,
+        );
         if pair == 1 {
             g.render_sibling_used_ns = now;
+            if !is_m5 {
+                g.render_indep_demand_ns = now;
+            }
             g.render_sibling_renders = g.render_sibling_renders.saturating_add(1);
         }
         g.render_seq = g.render_seq.wrapping_add(1);
         g.render_order[pair] = g.render_seq;
-        Some(pair)
+        Some((pair, held))
     }
-    /// Whether the G17P pool window has room for this queue's second render pair's pool beside
-    /// a pool for every open queue, and no pool placement found it full lately.
-    fn g17p_sibling_room(&self) -> bool {
-        if self.fw.g17p_pool_pressure_recent() { return false; }
-        let Ok(blocks) = self.g17p_render_need() else { return false; };
-        if blocks == 0 { return true; }
-        let bytes = SksmPoolLayout::g17p_with_blocks(true, 0, blocks).total as u64;
-        let (free, largest) = self.fw.g17p_pool_room();
-        let open = self.fw.sksm_queue_count() as u64;
-        largest >= bytes && free >= bytes.saturating_mul(open.saturating_add(1))
+    /// Whether the G17P pool window and `sksm_target_arena` both have headroom for this queue's
+    /// second render pair beside open queues, and no pool placement found the window full lately.
+    /// Uses non-blocking arena room lookup because `Queue::inner` is held by callers, distinguishing
+    /// lock contention (`Contended`) from genuine lack of pool or arena room (`NoRoom`).
+    fn g17p_sibling_room(&self, g: &QueueInner) -> G17pSiblingRoom {
+        if self.fw.g17p_pool_pressure_recent() { return G17pSiblingRoom::NoRoom; }
+        let Ok(blocks) = self.g17p_render_need() else { return G17pSiblingRoom::NoRoom; };
+        if blocks != 0 {
+            let bytes = SksmPoolLayout::g17p_with_blocks(true, 0, blocks).total as u64;
+            let (free, largest) = self.fw.g17p_pool_room();
+            let open = self.fw.sksm_queue_count() as u64;
+            if largest < bytes || free < bytes.saturating_mul(open.saturating_add(1)) {
+                return G17pSiblingRoom::NoRoom;
+            }
+        }
+        if let Some(sr) = g.sksm_render.as_deref() {
+            let grown = sr.tvb_growth.lock().grown;
+            if grown > 0 {
+                let base = sr.tvb_blocks;
+                let pair0_blocks = base.saturating_add(grown);
+                let pair0_peak = sr.g17p_live_peak_blocks(pair0_blocks);
+                let chunk = (TVB_EXTENSION_BLOCKS as u64).saturating_mul(sr.tvb_stride);
+                let Some((arena_bytes, free_bytes, chunk_free_bytes)) =
+                    self.fw.try_target_arena_tvb_room(chunk, 0x8000)
+                else {
+                    return G17pSiblingRoom::Contended;
+                };
+                let (grown_blocks, grown_heaps) = self.fw.g17p_tvb_budget_snapshot();
+                let next_heaps = grown_heaps.saturating_add(1);
+                if g17p_sibling_tvb_target(
+                    pair0_blocks, pair0_peak, base, arena_bytes, free_bytes, chunk_free_bytes,
+                    sr.tvb_stride, grown_blocks, next_heaps, 2,
+                ).is_none() {
+                    return G17pSiblingRoom::NoRoom;
+                }
+            }
+        }
+        G17pSiblingRoom::Ready
     }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum G17pSiblingRoom {
+    Ready,
+    NoRoom,
+    Contended,
 }

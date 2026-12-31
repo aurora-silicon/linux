@@ -1697,7 +1697,28 @@ impl Firmware {
     }
 
     pub(crate) fn alloc_target_va(&self, bytes: u64, align: u64) -> Result<u64> {
-        self.sksm_target_arena.lock().alloc(bytes, align)
+        loop {
+            let need = {
+                let mut arena = self.sksm_target_arena.lock();
+                if arena.spare_capacity() > 0 {
+                    return arena.alloc_within_capacity(bytes, align);
+                }
+                arena
+                    .count()
+                    .saturating_add(1)
+                    .checked_next_power_of_two()
+                    .ok_or(ENOMEM)?
+                    .max(64)
+            };
+            // Pre-grow the range vector outside `sksm_target_arena` so lock holders never sleep
+            // in GFP_KERNEL reclaim while another thread inspects arena room.
+            let buf = KVec::with_capacity(need, GFP_KERNEL)?;
+            let mut arena = self.sksm_target_arena.lock();
+            arena.grow_used_storage(buf);
+            if arena.spare_capacity() > 0 {
+                return arena.alloc_within_capacity(bytes, align);
+            }
+        }
     }
 
     pub(crate) fn free_target_va(&self, gva: u64) { self.sksm_target_arena.lock().free(gva); }
@@ -1755,6 +1776,31 @@ impl Firmware {
     pub(crate) fn target_arena_bytes(&self) -> u64 { self.sksm_target_arena.lock().bytes() }
 
     pub(crate) fn target_arena_free(&self) -> u64 { self.sksm_target_arena.lock().largest_free() }
+
+    /// Snapshot `(arena_bytes, free_bytes, chunk_free_bytes)` of `sksm_target_arena` under one
+    /// lock for G17P TVB fair-share and chunk-fit admission.
+    pub(crate) fn target_arena_tvb_room(&self, chunk: u64, align: u64) -> (u64, u64, u64) {
+        let arena = self.sksm_target_arena.lock();
+        (arena.bytes(), arena.free_bytes(), arena.chunk_free_bytes(chunk, align))
+    }
+
+    /// Non-blocking variant of [`Self::target_arena_tvb_room`] for kick-time placement checks
+    /// called while `Queue::inner` is held.
+    pub(crate) fn try_target_arena_tvb_room(
+        &self, chunk: u64, align: u64,
+    ) -> Option<(u64, u64, u64)> {
+        let arena = self.sksm_target_arena.try_lock()?;
+        Some((arena.bytes(), arena.free_bytes(), arena.chunk_free_bytes(chunk, align)))
+    }
+
+    pub(crate) fn g17p_tvb_budget(&self) -> Arc<crate::target::tvb::G17pTvbBudget> {
+        self.g17p_tvb_budget.clone()
+    }
+
+    /// Snapshot `(grown_blocks, grown_heaps)` for G17P TVB fair-share accounting.
+    pub(crate) fn g17p_tvb_budget_snapshot(&self) -> (usize, usize) {
+        self.g17p_tvb_budget.snapshot()
+    }
 
     pub(crate) fn ledger(&self) -> &crate::gem::Ledger { &self.ledger }
 
@@ -1957,8 +2003,9 @@ impl Firmware {
     }
 
     pub(crate) fn quarantine_sksm_render_graph(
-        &self, slot_id: u32, g: KBox<crate::queue::SksmRenderGraph>,
+        &self, slot_id: u32, mut g: KBox<crate::queue::SksmRenderGraph>,
     ) {
+        g.release_tvb_accounting();
         g.ctx.poison();
         let mut q = self.quarantined_sksm_render.lock();
         match q.get_mut(slot_id as usize) {

@@ -206,6 +206,14 @@ struct QueueInner {
     /// Idle give-backs in a row of second pairs that took few renders
     /// ([`g17p_sibling_drop_backoff`]).
     render_sibling_drop_streak: u8,
+    /// Pending sibling drop/backoff originated from G17P TVB pressure (`prepare_tvb_unlocked`
+    /// or `presize_new_render_sibling`), selecting exponential TVB pressure backoff.
+    render_sibling_tvb_pressure: bool,
+    /// Consecutive G17P sibling TVB pressure drops/refusals without reaching 64 renders.
+    render_sibling_tvb_pressure_streak: u8,
+    /// When this queue last saw independent (`join.is_none()`) G17P sibling demand or ran on
+    /// Pair 1, so single-pair serialized streams keep full arena headroom (`min_heaps = 1`).
+    render_indep_demand_ns: u64,
     render_order: [u64; RENDER_PAIRS_MAX],
     render_seq: u64,
     ring_renders: u64,
@@ -403,6 +411,7 @@ impl QueueInner {
         self.forget_live(1, pairs, 0);
         self.render_log.clear_pair(1);
         self.render_sibling_drop = SiblingDrop::None;
+        self.render_sibling_tvb_pressure = false;
         unused
     }
     fn render_graph(&mut self, pair: usize) -> Result<&mut SksmRenderGraph> {
@@ -795,7 +804,7 @@ impl Queue {
         let (render_live, render_scratch_fp) = if spec.is_m5_family() || render_pairs > 1 {
             let mut live = KVVec::new();
             live.resize(
-                render_pairs * render_depth(spec.is_m5_family(), render_pairs),
+                render_pairs * sksm_render_window_depth(spec.is_m5_family(), render_pairs, 1),
                 None, GFP_KERNEL,
             )?;
             (Some(live), Some(Footprint::new_scratch()?))
@@ -907,6 +916,8 @@ impl Queue {
                     render_sibling_claimed: false,
                     render_sibling_used_ns: 0, render_sibling_drop: SiblingDrop::None,
                     render_sibling_renders: 0, render_sibling_drop_streak: 0,
+                    render_sibling_tvb_pressure: false, render_sibling_tvb_pressure_streak: 0,
+                    render_indep_demand_ns: 0,
                     render_order: [0; RENDER_PAIRS_MAX],
                     render_seq: 0, ring_renders: 0, renders_published: 0, render_log,
                     ring_computes: 0, computes_published: 0, comp_log, qid_claim: None,

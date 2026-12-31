@@ -995,6 +995,7 @@ impl Queue {
                                     g.render_sibling_used_ns = shim::timer_ns();
                                     g.render_sibling_renders = 0;
                                     g.render_sibling_drop = SiblingDrop::None;
+                                    g.render_sibling_tvb_pressure = false;
                                     g.render_live_forgotten[1] = 0;
                                     self.sync_has_sibling_stamps(&g);
                                     installed = true;
@@ -1046,9 +1047,13 @@ impl Queue {
                     /* An idle G17P second pair that cannot grow is given back: its renders run on
                      * the first pair. */
                     if sib_res.is_err() {
-                        if is_m5
-                            || !self.drop_idle_render_sibling(Some(RENDER_SIBLING_BACKOFF_NS))
-                        {
+                        let drop_backoff = if is_m5 {
+                            None
+                        } else {
+                            let tvb_p = self.inner.lock().render_sibling_tvb_pressure;
+                            (!tvb_p).then_some(RENDER_SIBLING_BACKOFF_NS)
+                        };
+                        if is_m5 || !self.drop_idle_render_sibling(drop_backoff) {
                             self.inner.lock().render_sibling_backoff_until =
                                 shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
                         }
@@ -1568,6 +1573,85 @@ impl Queue {
         render_targets: &[(SksmTargetLayout, uapi::drm_aurora_pkt_render)], need_m5_mesh: bool,
         max_m5_rend: Option<PoolGeometry>, g17p_blocks: usize,
     ) -> Result {
+        if !self.spec.is_m5_family() {
+            let (pair0_blocks, pair0_peak) = {
+                let g = self.inner.lock();
+                g.sksm_render.as_deref().map_or((sr.tvb_blocks, 0), |p0| {
+                    let blocks = p0.tvb_blocks.saturating_add(p0.tvb_growth.lock().grown);
+                    (blocks, p0.g17p_live_peak_blocks(blocks))
+                })
+            };
+            if pair0_blocks > sr.tvb_blocks {
+                let tvb_presize = (|| -> Result {
+                    let chunk = (TVB_EXTENSION_BLOCKS as u64).saturating_mul(sr.tvb_stride);
+                    let (arena_bytes, free_bytes, chunk_free_bytes) =
+                        self.fw.target_arena_tvb_room(chunk, 0x8000);
+                    let (grown_blocks, grown_heaps) = self.fw.g17p_tvb_budget_snapshot();
+                    let next_heaps = grown_heaps.saturating_add(1);
+                    let want_total = g17p_sibling_tvb_target(
+                        pair0_blocks, pair0_peak, sr.tvb_blocks, arena_bytes, free_bytes,
+                        chunk_free_bytes, sr.tvb_stride, grown_blocks, next_heaps, 2,
+                    ).ok_or(ENOSPC)?;
+                    let max_total = sr.pb_layout.slots.saturating_sub(1);
+                    let target_total = want_total.min(max_total);
+                    let add = target_total.saturating_sub(sr.tvb_blocks);
+                    if add > 0 {
+                        let need_bytes = (add as u64).saturating_mul(sr.tvb_blk_bytes as u64);
+                        let fits = ddev.registration_data_with(|reg| {
+                            reg.ledger.growth_fits(need_bytes)
+                                && reg.ledger.fits(need_bytes, shim::mem_headroom)
+                        });
+                        if !fits {
+                            return Err(ENOMEM);
+                        }
+                        let since = shim::timer_ns();
+                        let count = add.div_ceil(TVB_EXTENSION_BLOCKS);
+                        let mut made = PendingExtensions { vm: &self.vm, exts: KVec::new() };
+                        let mut added = KVec::new();
+                        sr.tvb_growth.lock().exts.reserve(count, GFP_KERNEL)?;
+                        made.exts.reserve(count, GFP_KERNEL)?;
+                        added.reserve(add, GFP_KERNEL)?;
+                        tvb_chunks(add, false, |n| {
+                            let ext = GrownObj::new_blocks(
+                                ddev, &self.fw, &self.vm, n, sr.tvb_blk_bytes, sr.tvb_stride,
+                            )?;
+                            let gva = ext.gva;
+                            if let Err(PushError(ext)) = made.exts.push_within_capacity(ext) {
+                                ext.discard(&self.vm);
+                                return Err(EIO);
+                            }
+                            for i in 0..n as u64 {
+                                added.push_within_capacity(gva + i * sr.tvb_stride)
+                                    .map_err(|_| EIO)?;
+                            }
+                            Ok(())
+                        })?;
+                        let mut guard = sr.tvb_growth.lock();
+                        let _gate = self.fw.kick_gate(true)?.ok_or(EAGAIN)?;
+                        if !self.fw.is_healthy() { return Err(EAGAIN); }
+                        sr.install_tvb_growth(sr.tvb_blocks, &added, true, true)?;
+                        made.commit(&mut guard, added.len());
+                        sr.tvb_last_pub_ns = shim::coarse_now_ns();
+                        sr.note_heap(
+                            tvb::HeapEventKind::IdleGrow, since, sr.tvb_blocks, added.len(), true,
+                            sr.heap_words(),
+                        );
+                        drop(guard);
+                        self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = tvb_presize {
+                    if e != EAGAIN {
+                        let mut g = self.inner.lock();
+                        g.render_sibling_tvb_pressure = true;
+                        g.render_sibling_tvb_pressure_streak =
+                            g.render_sibling_tvb_pressure_streak.saturating_add(1);
+                    }
+                    return Err(e);
+                }
+            }
+        }
         if g17p_blocks > sr.g17p_pool_blocks() {
             if g17p_blocks > crate::rt::G17P_MAX_BLOCKS { return Err(EINVAL); }
             let pool0 = SksmPoolLayout::g17p_with_blocks(true, 0, g17p_blocks);
@@ -2344,7 +2428,10 @@ impl Queue {
     ) -> Result {
         let is_m5 = self.spec.is_m5_family();
         let generation = self.fw.reset_generation();
-        let (growth, token, blocks, want, blk_bytes, stride, before, strict) = {
+        let (
+            growth, token, blocks, base_blocks, want, uncapped_target, blk_bytes, stride, before,
+            strict, used_blocks,
+        ) = {
             let mut attempt = 0u8;
             loop {
                 let reclaim_bytes = {
@@ -2354,6 +2441,18 @@ impl Queue {
                         _ => g.render_sibling.as_ref().map_or(0, |s| s.slot.in_flight()),
                     };
                     let want_tvb = g.want_tvb_promote;
+                    let has_sibling = g.render_sibling.is_some();
+                    let sibling_claimed = g.render_sibling_claimed;
+                    let now_ns = shim::timer_ns();
+                    let indep_recent = g.render_indep_demand_ns != 0
+                        && now_ns.saturating_sub(g.render_indep_demand_ns) < G17P_SIBLING_IDLE_NS;
+                    let pair0_blocks = if !is_m5 && pair == 1 {
+                        g.sksm_render.as_deref().map_or(0, |p0| {
+                            p0.tvb_blocks.saturating_add(p0.tvb_growth.lock().grown)
+                        })
+                    } else {
+                        0
+                    };
                     let Ok(sr) = g.render_graph(pair) else { return Ok(()); };
                     if is_m5 {
                         if sr.submitted == 0 || in_flight != 0 { return Ok(()); }
@@ -2397,26 +2496,56 @@ impl Queue {
                             }
                         }
                         break (
-                            sr.tvb_growth.clone(), sr.pb_token, blocks, target - blocks,
-                            sr.tvb_blk_bytes, sr.tvb_stride, Some(inventory), false,
+                            sr.tvb_growth.clone(), sr.pb_token, blocks, sr.tvb_blocks,
+                            target - blocks, target, sr.tvb_blk_bytes, sr.tvb_stride,
+                            Some(inventory), false, 0,
                         );
                     }
-                    let target = if mesh { G17P_MESH_TVB_BLOCKS } else if let Some(target) =
-                        sr.g17p_auto_tvb_target() {
-                        // Automatic growth never takes the device-wide grown-target arena (every
-                        // client's heap extensions and grown targets) below its reserve.
-                        let blocks = sr.tvb_blocks + sr.tvb_growth.lock().grown;
+                    let (target, uncapped_target, used_blocks) = if mesh {
+                        (G17P_MESH_TVB_BLOCKS, G17P_MESH_TVB_BLOCKS, 0)
+                    } else if let Some((target, used_blocks)) = sr.g17p_auto_tvb_sample() {
+                        sr.tvb_peak_blocks = sr.tvb_peak_blocks.max(used_blocks);
+                        // Automatic growth stays within chunk-usable free space above the arena
+                        // reserve and `fair_share` across grown/growing render graphs (matching
+                        // `drm/asahi` `growth_target`).
+                        let self_grown = sr.tvb_growth.lock().grown;
+                        let blocks = sr.tvb_blocks + self_grown;
+                        let chunk = (TVB_EXTENSION_BLOCKS as u64).saturating_mul(sr.tvb_stride);
+                        let (arena_bytes, free_bytes, chunk_free_bytes) =
+                            self.fw.target_arena_tvb_room(chunk, 0x8000);
+                        let (grown_blocks, grown_heaps) = self.fw.g17p_tvb_budget_snapshot();
+                        let competing_heaps = if self_grown > 0 {
+                            grown_heaps.max(1)
+                        } else {
+                            grown_heaps.saturating_add(1)
+                        };
+                        let min_heaps = g17p_tvb_min_heaps(
+                            self.render_pairs, has_sibling, sibling_claimed, indep_recent,
+                        );
                         let room = g17p_tvb_host_room(
-                            target, blocks, self.fw.target_arena_bytes(),
-                            self.fw.target_arena_free(), sr.tvb_stride,
+                            target, blocks, sr.tvb_blocks, arena_bytes, free_bytes,
+                            chunk_free_bytes, sr.tvb_stride, grown_blocks, competing_heaps,
+                            min_heaps,
                         );
                         if room <= blocks {
+                            if pair == 1
+                                && g17p_sibling_tvb_starved(
+                                    blocks, sr.tvb_blocks, pair0_blocks, used_blocks,
+                                )
+                            {
+                                g.render_sibling_drop = SiblingDrop::Pressure;
+                                g.render_sibling_tvb_pressure = true;
+                                g.render_sibling_tvb_pressure_streak =
+                                    g.render_sibling_tvb_pressure_streak.saturating_add(1);
+                                return Err(ENOSPC);
+                            }
                             sr.tvb_deferred = Some(Instant::<Monotonic>::now());
                             return Ok(());
                         }
-                        room
+                        (room, target, used_blocks)
                     } else { return Ok(()); };
                     let cur_blocks = sr.tvb_blocks + sr.tvb_growth.lock().grown;
+                    let base = sr.tvb_blocks;
                     let need_bytes = target
                         .saturating_sub(cur_blocks)
                         .saturating_mul(sr.tvb_blk_bytes) as u64;
@@ -2429,28 +2558,60 @@ impl Queue {
                         if need_reclaim {
                             Some(need_bytes)
                         } else {
-                            let TvbStep::Grow { idle } = sr.tvb_growth(ddev, target, mesh) else {
-                                return Ok(());
-                            };
-                            let guard = sr.tvb_growth.lock();
-                            let blocks = sr.tvb_blocks + guard.grown;
-                            if blocks >= target { return Ok(()); }
-                            break (
-                                sr.tvb_growth.clone(), sr.pb_token, blocks, target - blocks,
-                                sr.tvb_blk_bytes, sr.tvb_stride, None, mesh && idle,
-                            );
+                            match sr.tvb_growth(ddev, target, mesh) {
+                                TvbStep::Grow { idle } => {
+                                    let guard = sr.tvb_growth.lock();
+                                    let blocks = sr.tvb_blocks + guard.grown;
+                                    if blocks >= target { return Ok(()); }
+                                    break (
+                                        sr.tvb_growth.clone(), sr.pb_token, blocks, base,
+                                        target - blocks, uncapped_target, sr.tvb_blk_bytes,
+                                        sr.tvb_stride, None, mesh && idle, used_blocks,
+                                    );
+                                }
+                                TvbStep::Defer
+                                    if pair == 1
+                                        && !mesh
+                                        && g17p_sibling_tvb_starved(
+                                            cur_blocks, base, pair0_blocks, used_blocks,
+                                        ) =>
+                                {
+                                    g.render_sibling_drop = SiblingDrop::Pressure;
+                                    g.render_sibling_tvb_pressure = true;
+                                    g.render_sibling_tvb_pressure_streak =
+                                        g.render_sibling_tvb_pressure_streak.saturating_add(1);
+                                    return Err(ENOSPC);
+                                }
+                                _ => return Ok(()),
+                            }
                         }
                     } else {
-                        let TvbStep::Grow { idle } = sr.tvb_growth(ddev, target, mesh) else {
-                            return Ok(());
-                        };
-                        let guard = sr.tvb_growth.lock();
-                        let blocks = sr.tvb_blocks + guard.grown;
-                        if blocks >= target { return Ok(()); }
-                        break (
-                            sr.tvb_growth.clone(), sr.pb_token, blocks, target - blocks,
-                            sr.tvb_blk_bytes, sr.tvb_stride, None, mesh && idle,
-                        );
+                        match sr.tvb_growth(ddev, target, mesh) {
+                            TvbStep::Grow { idle } => {
+                                let guard = sr.tvb_growth.lock();
+                                let blocks = sr.tvb_blocks + guard.grown;
+                                if blocks >= target { return Ok(()); }
+                                break (
+                                    sr.tvb_growth.clone(), sr.pb_token, blocks, base,
+                                    target - blocks, uncapped_target, sr.tvb_blk_bytes,
+                                    sr.tvb_stride, None, mesh && idle, used_blocks,
+                                );
+                            }
+                            TvbStep::Defer
+                                if pair == 1
+                                    && !mesh
+                                    && g17p_sibling_tvb_starved(
+                                        cur_blocks, base, pair0_blocks, used_blocks,
+                                    ) =>
+                            {
+                                g.render_sibling_drop = SiblingDrop::Pressure;
+                                g.render_sibling_tvb_pressure = true;
+                                g.render_sibling_tvb_pressure_streak =
+                                    g.render_sibling_tvb_pressure_streak.saturating_add(1);
+                                return Err(ENOSPC);
+                            }
+                            _ => return Ok(()),
+                        }
                     }
                 };
                 if let Some(need_bytes) = reclaim_bytes {
@@ -2518,6 +2679,13 @@ impl Queue {
         })();
         let mut g = self.inner.lock();
         if g.closed != Closed::Open || self.vm.is_faulted() { return Ok(()); }
+        let pair0_blocks = if !is_m5 && !mesh && pair == 1 {
+            g.sksm_render.as_deref().map_or(0, |p0| {
+                p0.tvb_blocks.saturating_add(p0.tvb_growth.lock().grown)
+            })
+        } else {
+            0
+        };
         let Ok(sr) = g.render_graph(pair) else { return Ok(()); };
         if sr.pb_token != token || !Arc::ptr_eq(&growth, &sr.tvb_growth) { return Ok(()); }
         let mut guard = growth.lock();
@@ -2540,7 +2708,10 @@ impl Queue {
                     core::ptr::write_volatile(reset.cast(), 1u32.to_le());
                 }
                 shim::dsb_sy();
-            } else { sr.install_tvb_growth(blocks, &added, idle)?; }
+            } else {
+                let reset_peak = idle && blocks.saturating_add(added.len()) >= uncapped_target;
+                sr.install_tvb_growth(blocks, &added, idle, reset_peak)?;
+            }
             made.commit(&mut guard, added.len());
             sr.tvb_last_pub_ns = shim::coarse_now_ns();
             Ok(())
@@ -2556,7 +2727,19 @@ impl Queue {
         if grew {
             self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
         }
+        let sibling_starved = !is_m5 && !mesh && pair == 1 && !grew
+            && matches!(installed, Err(e) if e != EAGAIN)
+            && g17p_sibling_tvb_starved(blocks, base_blocks, pair0_blocks, used_blocks);
+        if sibling_starved {
+            g.render_sibling_drop = SiblingDrop::Pressure;
+            g.render_sibling_tvb_pressure = true;
+            g.render_sibling_tvb_pressure_streak =
+                g.render_sibling_tvb_pressure_streak.saturating_add(1);
+        }
         drop(g);
+        if sibling_starved {
+            return Err(ENOSPC);
+        }
         if strict && idle { installed?; }
         Ok(())
     }
