@@ -1887,12 +1887,21 @@ static void v27_opaque_x_primary_formats_test(struct kunit *test)
 	const u32 *fmts;
 	u32 n;
 
-	/* X as alpha, property sent and verified: alpha formats plus XR24 and XB24. */
+	/*
+	 * X as alpha, property sent and verified: full primary format list
+	 * including XR30 when supports_xrgb2101010 is true, and still without
+	 * XR30 when supports_xrgb2101010 is false.
+	 */
 	fmts = apple_plane_primary_formats(true, true, true, true, false, &n);
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_ARGB8888));
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_ABGR8888));
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_ARGB2101010));
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB2101010));
+
+	fmts = apple_plane_primary_formats(true, false, true, true, false, &n);
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_ARGB2101010));
 	KUNIT_EXPECT_FALSE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB2101010));
 

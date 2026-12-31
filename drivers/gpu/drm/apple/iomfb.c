@@ -517,7 +517,7 @@ u32 iomfb_v27_opaque_x_id(const struct apple_dcp *dcp)
 }
 
 /*
- * Whether this DCP's alpha-only primary offers XRGB8888 and XBGR8888 on the
+ * Whether this DCP's alpha-only primary offers XRGB formats on the
  * strength of the opaque-X property: only where the property is sent and
  * its id is verified for the build (iomfb_v27_opaque_x_verified()). Until
  * then the property is sent all the same, so its "set" or "refused" line
