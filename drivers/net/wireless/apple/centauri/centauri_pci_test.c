@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Included by centauri_pci.c to exercise the recovery/PM notifier state machine. */
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 
 static struct centauri *centauri_test_alloc(struct kunit *test)
@@ -616,6 +617,132 @@ static void centauri_control_sleep_no_ipc_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, centauri_control_sleep(c, false), -EIO);
 }
 
+static void centauri_test_wifi_unregister(struct centauri *c)
+{
+	c->wifi = NULL;
+}
+
+/* Function 0 on a bus without siblings, with the N1's IPC and Wi-Fi started. */
+static struct centauri *centauri_test_alloc_started(struct kunit *test,
+						    pci_channel_state_t state)
+{
+	struct centauri *c = centauri_test_alloc(test);
+	struct pci_bus *bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+
+	c->pdev = kunit_kzalloc(test, sizeof(*c->pdev), GFP_KERNEL);
+	/* Both types are opaque here. The IPC has no buffers, functions or vectors. */
+	c->ipc = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	c->wifi = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	KUNIT_ASSERT_NOT_NULL(test, c->pdev);
+	KUNIT_ASSERT_NOT_NULL(test, c->ipc);
+	KUNIT_ASSERT_NOT_NULL(test, c->wifi);
+	INIT_LIST_HEAD(&bus->devices);
+	c->pdev->bus = bus;
+	c->pdev->error_state = state;
+	c->link_ready = true;
+	kunit_activate_static_stub(test, centauri_wifi_unregister, centauri_test_wifi_unregister);
+	return c;
+}
+
+/*
+ * A restart on a port that its host has given up takes Wi-Fi down, so that no later sleep waits
+ * for the chip. It doesn't read the chip (there is no BAR here), and no other try follows.
+ */
+static void centauri_recover_given_up_port_test(struct kunit *test)
+{
+	struct centauri *c = centauri_test_alloc_started(test, pci_channel_io_perm_failure);
+
+	c->beta_fault = true;
+	centauri_recover_worker(&c->recover_work.work);
+	KUNIT_EXPECT_NULL(test, c->wifi);
+	KUNIT_EXPECT_FALSE(test, c->link_ready);
+	KUNIT_EXPECT_FALSE(test, c->restart_failed);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&c->recover_work));
+	KUNIT_EXPECT_EQ(test, c->recover_active, 0U);
+
+	/* Nor does the one-time start read it, if the sleep came before it. */
+	c->link_ready = true;
+	centauri_boot_worker(&c->boot_work.work);
+	KUNIT_EXPECT_FALSE(test, c->link_ready);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&c->boot_work));
+	KUNIT_EXPECT_EQ(test, c->recover_active, 0U);
+}
+
+/*
+ * Nor does debugfs read it before the restart has run. The status says so, and the boot steps
+ * refuse, also on a chip that was never started.
+ */
+static void centauri_status_given_up_port_test(struct kunit *test)
+{
+	struct centauri *c = centauri_test_alloc_started(test, pci_channel_io_perm_failure);
+	struct seq_file s = { .private = c, .size = SZ_512 };
+	u32 step;
+
+	s.buf = kunit_kzalloc(test, s.size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s.buf);
+	KUNIT_EXPECT_EQ(test, centauri_status_show(&s, NULL), 0);
+	KUNIT_EXPECT_NOT_NULL(test, strstr(s.buf, "endpoint reads disabled"));
+
+	c->ipc = NULL;
+	c->firmware = s.buf;
+	c->board = centauri_boards;
+	c->pdev->device = 0x1900;
+	for (step = 1; step <= 3; step++)
+		KUNIT_EXPECT_EQ(test, centauri_boot_step(c, step), -EBUSY);
+}
+
+static int centauri_test_enable_device(struct pci_host_bridge *bridge, struct pci_dev *pdev)
+{
+	return -EIO;
+}
+
+/* Loaded again behind such a port, the driver refuses before it enables its function. */
+static void centauri_probe_given_up_port_test(struct kunit *test)
+{
+	struct centauri *c = centauri_test_alloc_started(test, pci_channel_io_perm_failure);
+	struct pci_host_bridge *bridge = kunit_kzalloc(test, sizeof(*bridge), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	bridge->enable_device = centauri_test_enable_device;
+	c->pdev->bus->bridge = &bridge->dev;
+	device_initialize(&c->pdev->dev);
+	KUNIT_EXPECT_EQ(test, centauri_probe(c->pdev, centauri_ids), -ENODEV);
+}
+
+static int centauri_test_no_cfg_read(struct pci_bus *bus, unsigned int devfn, int where, int size,
+				     u32 *val)
+{
+	return PCIBIOS_DEVICE_NOT_FOUND;
+}
+
+static int centauri_test_no_cfg_write(struct pci_bus *bus, unsigned int devfn, int where, int size,
+				      u32 val)
+{
+	return PCIBIOS_DEVICE_NOT_FOUND;
+}
+
+static struct pci_ops centauri_test_no_cfg = {
+	.read = centauri_test_no_cfg_read,
+	.write = centauri_test_no_cfg_write,
+};
+
+/* A function that is only frozen after a PCIe error is no such case: its chip is read. */
+static void centauri_recover_frozen_function_test(struct kunit *test)
+{
+	struct centauri *c = centauri_test_alloc_started(test, pci_channel_io_frozen);
+	void *bar = kunit_kzalloc(test, 0x8004, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, bar);
+	c->bar = (__force void __iomem *)bar;
+	writel(2, c->bar + 0x8000);
+	c->pdev->bus->ops = &centauri_test_no_cfg;
+	KUNIT_EXPECT_EQ(test, centauri_stage(c), 2U);
+	/* Its DMA can't be shown to have stopped here, which ends the restart with a next try. */
+	KUNIT_EXPECT_EQ(test, centauri_recover(c), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, c->link_ready);
+}
+
 static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_pm_prepare_refuses_active_recovery_test),
 	KUNIT_CASE(centauri_pm_defers_and_requeues_recovery_test),
@@ -634,6 +761,10 @@ static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_board_table_test),
 	KUNIT_CASE(centauri_d3hot_pmctrl_test),
 	KUNIT_CASE(centauri_control_sleep_no_ipc_test),
+	KUNIT_CASE(centauri_recover_given_up_port_test),
+	KUNIT_CASE(centauri_status_given_up_port_test),
+	KUNIT_CASE(centauri_probe_given_up_port_test),
+	KUNIT_CASE(centauri_recover_frozen_function_test),
 	{}
 };
 

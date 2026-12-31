@@ -498,7 +498,7 @@ int centauri_start_ipc(struct centauri *c)
 	u32 stage;
 	int ret;
 
-	if (!c->firmware || !c->link_ready || c->ipc || readl(c->bar + 0x8000) != 1)
+	if (!c->firmware || !c->link_ready || c->ipc || centauri_stage(c) != 1)
 		return -EBUSY;
 	ipc = kzalloc(sizeof(*ipc), GFP_KERNEL);
 	if (!ipc)
@@ -739,7 +739,7 @@ static u32 control_sleep_status(struct centauri *c)
 bool centauri_control_running(struct centauri *c)
 {
 	return c->ipc && c->ipc->control.buffer && c->bar &&
-	       readl(c->bar + 0x8000) == 2 && readl(c->bar + 0x8050) == 2;
+	       centauri_stage(c) == 2 && readl(c->bar + 0x8050) == 2;
 }
 
 int centauri_control_sleep(struct centauri *c, bool asleep)
@@ -817,12 +817,15 @@ static void centauri_control_running_test(struct kunit *test)
 	struct centauri *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
 	struct centauri_ipc *ipc = kunit_kzalloc(test, sizeof(*ipc), GFP_KERNEL);
 	struct cen_buffer *buf = kunit_kzalloc(test, sizeof(*buf), GFP_KERNEL);
+	struct pci_dev *pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
 	void *bar = kunit_kzalloc(test, 0x8054, GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, c);
 	KUNIT_ASSERT_NOT_NULL(test, ipc);
 	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
 	KUNIT_ASSERT_NOT_NULL(test, bar);
+	c->pdev = pdev;
 
 	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
 
@@ -838,6 +841,12 @@ static void centauri_control_running_test(struct kunit *test)
 	writel(2, c->bar + 0x8000);
 	writel(2, c->bar + 0x8050);
 	KUNIT_EXPECT_TRUE(test, centauri_control_running(c));
+
+	/* Behind a port that was given up, whatever a read would return. */
+	pdev->error_state = pci_channel_io_perm_failure;
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+	KUNIT_EXPECT_EQ(test, centauri_control_sleep(c, true), -EIO);
+	pdev->error_state = pci_channel_io_normal;
 
 	/* Firmware halted with IPC kept (e.g. after 3 restarts or stuck DMA). */
 	writel(3, c->bar + 0x8000);

@@ -1149,6 +1149,30 @@ static struct centauri_wifi *centauri_test_data_alloc(struct kunit *test)
 	return wifi;
 }
 
+/*
+ * These debugfs files are there until the N1's restart has taken Wi-Fi down. Behind a port that
+ * its host has given up they don't read the chip: there is no BAR here.
+ */
+static void centauri_data_status_given_up_port_test(struct kunit *test)
+{
+	struct centauri_wifi *wifi = centauri_test_data_alloc(test);
+	struct pci_dev *pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	struct file *file = kunit_kzalloc(test, sizeof(*file), GFP_KERNEL);
+	loff_t pos = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_NOT_NULL(test, file);
+	pdev->error_state = pci_channel_io_perm_failure;
+	wifi->control->pdev = pdev;
+	wifi->a.bar = NULL;
+	file->private_data = wifi;
+
+	KUNIT_EXPECT_EQ(test, data_status_read(file, NULL, 0, &pos), 0);
+	mutex_lock(&wifi->lock);
+	KUNIT_EXPECT_EQ(test, data_probe_locked(wifi, 76, false), -EIO);
+	mutex_unlock(&wifi->lock);
+}
+
 /* Frames past the queue limit are dropped, and their buffers still go back. */
 static void centauri_rx_queue_limit_test(struct kunit *test)
 {
@@ -2348,6 +2372,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_ps_idle_rate_test),
 	KUNIT_CASE(centauri_ps_stopping_test),
 	KUNIT_CASE(centauri_eht_band_caps_test),
+	KUNIT_CASE(centauri_data_status_given_up_port_test),
 	KUNIT_CASE(centauri_rx_queue_limit_test),
 	KUNIT_CASE(centauri_rx_ring_wrap_test),
 	KUNIT_CASE(centauri_rx_budget_test),

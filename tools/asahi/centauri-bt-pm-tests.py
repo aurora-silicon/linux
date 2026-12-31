@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Host tests for btcentauri idle host-sleep and sleep/resume fault recovery.
 
-Compiles the actual cen_queue_fault_locked(), cen_fault_work(),
+Compiles the actual cen_state(), cen_queue_fault_locked(), cen_fault_work(),
 cen_transport_wake_locked(), cen_transport_sleep_locked(),
 cen_transport_sleep_unwind_locked(), cen_hci_open(), cen_hci_close(),
-cen_suspend(), and cen_resume() helpers from drivers/bluetooth/btcentauri.c
-with lightweight kernel stubs and verifies idle ACIPC host-sleep transitions,
-locking, and recovery when Beta's firmware leaves execution state 2.
+cen_hci_reset(), cen_suspend(), and cen_resume() helpers and the start of
+cen_probe() from drivers/bluetooth/btcentauri.c with lightweight kernel stubs
+and verifies idle ACIPC host-sleep transitions, locking, recovery when Beta's
+firmware leaves execution state 2, and that nothing reads the chip behind a PCIe
+port that its host has given up.
 """
 import argparse
 import os
@@ -48,6 +50,7 @@ STUBS = r'''
 typedef uint16_t u16;
 typedef uint32_t u32;
 
+#define U32_MAX UINT32_MAX
 #define HZ 250
 #define PCI_VENDOR_ID 0x00
 #define PCI_CAP_ID_MSI 5
@@ -64,14 +67,17 @@ typedef uint32_t u32;
 	((type *)((char *)(ptr) - offsetof(type, member)))
 #define dev_err(dev, fmt, ...) do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define dev_warn(dev, fmt, ...) do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
-#define dev_dbg(dev, fmt, ...) do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+/* As with dynamic debug on: the arguments are evaluated. */
+#define dev_dbg(dev, fmt, ...) do { (void)(dev); snprintf(NULL, 0, fmt, ##__VA_ARGS__); } while (0)
+#define bt_dev_err(hdev, fmt, ...) do { (void)(hdev); snprintf(NULL, 0, fmt, ##__VA_ARGS__); } while (0)
 
-struct device { int dummy; };
+struct device { struct device *parent; void *of_node; };
 struct pci_dev {
 	struct device dev;
-	void *drvdata;
+	void *drvdata, *bus;
 	u16 vendor;
 	bool msi_enabled;
+	unsigned int devfn;
 };
 struct hci_dev { void *drvdata; };
 struct work_struct { int queued; };
@@ -88,7 +94,7 @@ struct cen_sleep_msi {
 struct cen_bt {
 	struct pci_dev *pdev;
 	struct hci_dev *hdev;
-	void *bar;
+	void *bar, *arena;
 	int lock;
 	struct delayed_work poll;
 	struct delayed_work fault_work;
@@ -98,7 +104,9 @@ struct cen_bt {
 	bool transport_paused, transport_sleep_sent;
 	bool deep_d3;
 	u32 saved_memswap[3];
-	unsigned int idle_polls;
+	unsigned int idle_polls, tx_head, rx_head;
+	bool hrb_status_pending;
+	u16 hrb_sync_pending_wire, hrb_sync_pending_orig;
 	struct cen_sleep_msi sleep_msi;
 };
 
@@ -106,6 +114,7 @@ struct cen_bt {
 enum { system_power_efficient_wq = 1, system_freezable_wq };
 
 static struct cen_bt *active;
+static bool port_given_up;
 static unsigned int bar_exec, bar_ipc;
 static bool suspend_via_fw;
 static u32 pci_vendor_id_val;
@@ -134,11 +143,24 @@ static struct delayed_work *to_delayed_work(struct work_struct *work)
 	return container_of(work, struct delayed_work, work);
 }
 
+static bool pci_dev_is_disconnected(const struct pci_dev *pdev)
+{
+	assert(pdev == active->pdev);
+	return port_given_up;
+}
+
 static unsigned int cen_mock_readl(void *addr)
 {
+	assert(!port_given_up);
 	return (char *)addr - (char *)active->bar == 0x18 ? bar_exec : bar_ipc;
 }
 #define readl cen_mock_readl
+
+static unsigned int cen_tail(struct cen_bt *bt, unsigned int ring)
+{
+	(void)bt; (void)ring;
+	return 0;
+}
 
 static u32 cen_sleep_status(struct cen_bt *bt)
 {
@@ -233,6 +255,30 @@ static void apple_centauri_n1_beta_fault(struct pci_dev *pdev, const char *reaso
 	beta_fault_calls++;
 }
 
+/* What cen_probe() needs up to the point where it enables its function */
+struct pci_device_id { int dummy; };
+struct pci_host_bridge { struct device dev; };
+#define PCI_FUNC(devfn) ((devfn) & 7)
+#define GFP_KERNEL 0
+#define INIT_DELAYED_WORK(dw, fn) ((dw)->queued = 0)
+static struct pci_host_bridge host;
+
+static struct pci_host_bridge *pci_find_host_bridge(void *bus) { (void)bus; return &host; }
+static bool of_device_is_compatible(const void *np, const char *name)
+{
+	(void)np; (void)name;
+	return false;
+}
+static void *devm_kzalloc(struct device *dev, size_t size, int flags)
+{
+	(void)dev; (void)flags;
+	assert(size == sizeof(*active));
+	return active;
+}
+static void mutex_init(int *m) { *m = 0; }
+static void skb_queue_head_init(struct sk_buff_head *q) { q->purged = 0; }
+static int pcim_enable_device(struct pci_dev *pdev) { (void)pdev; return -EIO; }
+
 static int restore_pci_calls;
 static void cen_restore_pci(struct cen_bt *bt)
 {
@@ -256,7 +302,9 @@ static void reset_env(struct cen_bt *bt, struct pci_dev *pdev, struct hci_dev *h
 	bt->pdev = pdev;
 	bt->hdev = hdev;
 	bt->bar = bar;
+	bt->arena = bar;
 	active = bt;
+	port_given_up = false;
 	bt->ipc_requested = true;
 	bt->running = true;
 	bar_exec = 2;
@@ -538,7 +586,43 @@ int main(void)
 	assert(transport_wake_calls == 1 && poll_mod_calls == 1);
 	assert(!bt.lock);
 
-	printf("centauri-bt-pm-tests: PASS (14 cases)\n");
+	/* 15. The port is not back after the sleep and its host has given it up.
+	 * Until the N1's restart takes this driver away, nothing reads the chip:
+	 * not a later sleep, light or deep, not switching Bluetooth on, and not
+	 * the report of an HCI timeout. Bluetooth is off or on before the sleep.
+	 */
+	for (int on = 0; on < 2; on++) {
+		reset_env(&bt, &pdev, &hdev, bar);
+		if (!on)
+			assert(cen_hci_close(&hdev) == 0);
+		suspend_via_fw = true;
+		assert(cen_suspend(&pdev.dev) == 0);
+		port_given_up = true;
+		pci_vendor_id_val = ~0U;
+		assert(cen_resume(&pdev.dev) == 0);
+		assert(bt.faulted == on);
+		assert(cen_hci_open(&hdev) == -ENETDOWN);
+		assert(!bt.running && poll_mod_calls == 0);
+		cen_hci_reset(&hdev);
+		for (int deep = 0; deep < 2; deep++) {
+			suspend_via_fw = deep;
+			assert(cen_suspend(&pdev.dev) == 0);
+			assert(!bt.transport_sleep_sent && !bt.deep_d3);
+			assert(cen_resume(&pdev.dev) == 0);
+			assert(!bt.running && !bt.transport_paused);
+		}
+		assert(transport_sleep_calls == 1 && transport_wake_calls == 0);
+		assert(!bt.lock);
+	}
+
+	/* 16. Loaded again behind such a port, the driver refuses before it enables its function. */
+	reset_env(&bt, &pdev, &hdev, bar);
+	pdev.devfn = 2;
+	assert(cen_probe(&pdev, NULL) == -EIO);
+	port_given_up = true;
+	assert(cen_probe(&pdev, NULL) == -ENODEV);
+
+	printf("centauri-bt-pm-tests: PASS (16 cases)\n");
 	return 0;
 }
 '''
@@ -554,11 +638,18 @@ def main():
     # cen_poll() uses cen_queue_fault_locked() too; keep cen_queue_fault_locked
     # before cen_fault_work/cen_transport_*/cen_hci_*/cen_suspend/cen_resume.
     helpers = "\n".join(function(source, name) for name in (
-        "cen_queue_fault_locked", "cen_fault_work",
+        "cen_state", "cen_queue_fault_locked", "cen_fault_work",
         "cen_transport_wake_locked", "cen_transport_sleep_locked",
         "cen_transport_sleep_unwind_locked",
-        "cen_hci_open", "cen_hci_close",
+        "cen_hci_open", "cen_hci_close", "cen_hci_reset",
         "cen_suspend", "cen_resume"))
+    # The probe's start: nothing after the enabling is needed here.
+    probe, enable, _ = function(source, "cen_probe").partition(
+        "\tret = pcim_enable_device(pdev);\n\tif (ret)\n\t\treturn ret;\n")
+    assert enable, "cen_probe() enables its function in another way"
+    helpers += "\n" + probe + enable + "\t(void)id;\n\t(void)hdev;\n\treturn 0;\n}\n"
+    # Root can read the status file behind a given-up port, too.
+    assert "readl(" not in function(source, "cen_status_show"), "debugfs reads the chip"
     with tempfile.TemporaryDirectory(prefix="centauri-bt-pm-test-") as tmp:
         out = args.out or Path(tmp)
         out.mkdir(parents=True, exist_ok=True)
@@ -650,6 +741,31 @@ def main():
                     "\t\t\t}",
                     "\t\t\t(void)ipc;",
                     "cen_resume(&pdev.dev) == -EIO",
+                ),
+                "sleep-reads-given-up-port": (
+                    "cen_state(bt, 0x18) != 2 || cen_state(bt, 0) != 2)",
+                    "readl(bt->bar + 0x18) != 2 || readl(bt->bar) != 2)",
+                    "!port_given_up",
+                ),
+                "sleep-debug-line-reads-given-up-port": (
+                    "\t\tcen_state(bt, 0x18), cen_state(bt, 0), bt->sleep_msi.saved);",
+                    "\t\treadl(bt->bar + 0x18), readl(bt->bar), bt->sleep_msi.saved);",
+                    "!port_given_up",
+                ),
+                "timeout-report-reads-given-up-port": (
+                    "\t\texec = cen_state(bt, 0x18);\n\t\tipc = cen_state(bt, 0);\n",
+                    "\t\texec = readl(bt->bar + 0x18);\n\t\tipc = readl(bt->bar);\n",
+                    "!port_given_up",
+                ),
+                "open-polls-given-up-port": (
+                    "bt->faulted || pci_dev_is_disconnected(bt->pdev)) {",
+                    "bt->faulted) {",
+                    "cen_hci_open(&hdev) == -ENETDOWN",
+                ),
+                "probe-enables-behind-given-up-port": (
+                    "\tif (pci_dev_is_disconnected(pdev))\n\t\treturn -ENODEV;\n",
+                    "",
+                    "cen_probe(&pdev, NULL) == -ENODEV",
                 ),
                 "resume-closed-misses-resleep": (
                     "\t\t\t} else if (!bt->faulted && bt->transport_sleep_sent &&\n"
