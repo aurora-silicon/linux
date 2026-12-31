@@ -2722,7 +2722,8 @@ mod suite {
     }
 
     /// Both Classic generations map the GPU-only memory of a render pair cached, with the
-    /// leaf word drm/asahi uses there.
+    /// leaf word drm/asahi uses there. TPC maps cached only when no uncached firmware alias
+    /// exists (`tpc_fw == 0`).
     #[test]
     fn test_classic_gpu_only_pte() {
         eqs!(
@@ -2730,11 +2731,32 @@ mod suite {
             vm::CLASSIC_GPU_ONLY_PTE => 0x00c0_0000_0000_0c83,
             vm::classic_compute_pte(0) => uat::PTE_GPU_CACHED_RW,
             vm::classic_compute_pte(1) => uat::PTE_GPU_SHARED_RW,
-            vm::classic_compute_pte(2) => uat::PTE_GPU_SHARED_RW
+            vm::classic_compute_pte(2) => uat::PTE_GPU_SHARED_RW,
+            vm::classic_tpc_pte(0) => uat::PTE_GPU_CACHED_RW,
+            vm::classic_tpc_pte(0xffff_fc20_0040_0000) => uat::PTE_GPU_SHARED_RW
         );
         for (chip_id, g15) in [(0x8122u32, true), (0x6030, true), (0x6031, true), (0x8132, false)] {
             eqs!(ok!(chip::lookup_by_id(chip_id)).is_classic_g15() => g15);
         }
+
+        /* Verify recovery-scrub downgrade -> remap round-trip on a 2 MiB cached TPC range
+         * leaves all leaves cached without double-counting `l3_mapped`, and teardown reclaims. */
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+        let pg = chip::PAGE_SIZE as u64;
+        let tpc_pages = vm::CLASSIC_TPC_BYTES / chip::PAGE_SIZE;
+        let mut pas = ok!(KVec::with_capacity(tpc_pages, GFP_KERNEL));
+        for i in 0..tpc_pages {
+            ok!(pas.push(0x8_0000_0000u64 + (i as u64) * pg, GFP_KERNEL));
+        }
+        let va = vm::CLASSIC_RENDER_CLIENT_RANGES[6].0 + 0x20_0000;
+        let len = vm::CLASSIC_TPC_BYTES as u64;
+        ok!(pt.map_fw_pages(va, &pas, vm::classic_tpc_pte(0)));
+        eqs!(pt.downgrade_cached_range(va, len) => tpc_pages as u64);
+        eqs!(pt.downgrade_cached_range(va, len) => 0);
+        ok!(pt.map_fw_pages(va, &pas, vm::classic_tpc_pte(0)));
+        eqs!(pt.downgrade_cached_range(va, len) => tpc_pages as u64);
+        eqs!(pt.unmap_range(va, len) => tpc_pages as u64);
+        eqs!(pt.unmap_range(va, len) => 0);
     }
 
     #[test]

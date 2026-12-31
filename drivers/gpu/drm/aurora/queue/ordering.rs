@@ -244,6 +244,15 @@ pub(crate) const fn classic_compute_self_hold(
     }
 }
 
+/// Whether a Classic compute dispatch enables hardware shader-context scratch (SCS) state
+/// (`0x017e1`/`0x017d9`, `START_COMPUTE_SCS = 1`, SCS window registers, and an SCS UMA unit) and
+/// must stay isolated from non-SCS compute (`rt_compute_blocker`). Tables-only ray queries and
+/// non-SCS AS builds encode the identical disabled SCS state and base UMA manager as plain
+/// compute, while keeping the long execution deadline via `kick_long`.
+pub(crate) const fn classic_compute_uses_scs(scs_needed: u32, scratch: bool) -> bool {
+    scs_needed != 0 || scratch
+}
+
 /// The later of the renders the two stages of a HAL200 render name, unless it has retired.
 pub(crate) fn hal200_ta_through(
     log: &RenderLog, cmd: &DecodedCmd, pair: usize, retired: u64,
