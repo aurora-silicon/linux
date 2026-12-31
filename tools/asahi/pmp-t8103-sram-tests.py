@@ -30,6 +30,8 @@ typedef uint64_t u64;
 #define U64_MAX UINT64_MAX
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_load_acquire(p) (*(p))
+#define dma_wmb() ((void)0)
 #define BIT(n) (1U << (n))
 
 /* DEFINES */
@@ -44,6 +46,7 @@ struct apple_rtkit {
 	bool polled;
 	int send_err_at;
 	int send_err;
+	int async_send_err;
 	int poll_err_at;
 	int poll_err;
 	int poll_return;
@@ -62,6 +65,9 @@ struct apple_rtkit {
 	unsigned int polled_begin_calls;
 	unsigned int polled_end_calls;
 	unsigned int send_calls;
+	unsigned int async_send_calls;
+	u8 last_async_ep;
+	u64 last_async_msg;
 	unsigned int poll_calls;
 	unsigned int exchange_calls;
 	unsigned int sleep_return_calls;
@@ -86,12 +92,14 @@ struct t8103_pmp {
 	bool dcs_bw_active;
 	bool dcs_bw_owned;
 	struct apple_rtkit *rtk;
+	u64 shared_dma;
 	u32 *sram_buf;
 	u32 sram_off;
 	unsigned int sram_words;
 	bool sram_saved;
 	struct completion ready;
 	struct completion reply;
+	u64 expected;
 	int error;
 	bool sleep_registered;
 	bool rx_held;
@@ -122,6 +130,24 @@ static void dev_err(struct device *dev, const char *fmt, ...)
 {
 	(void)fmt;
 	dev->errors++;
+}
+
+static void dev_err_ratelimited(struct device *dev, const char *fmt, ...)
+{
+	(void)fmt;
+	dev->errors++;
+}
+
+static void dev_dbg(struct device *dev, const char *fmt, ...)
+{
+	(void)dev;
+	(void)fmt;
+}
+
+static void dev_dbg_ratelimited(struct device *dev, const char *fmt, ...)
+{
+	(void)dev;
+	(void)fmt;
 }
 
 static void dev_warn(struct device *dev, const char *fmt, ...)
@@ -222,8 +248,15 @@ static int apple_rtkit_polled_exchange(struct apple_rtkit *rtk, u8 ep, u64 msg,
 static int apple_rtkit_send_message(struct apple_rtkit *rtk, u8 ep, u64 msg,
 				    struct completion *c, bool atomic)
 {
-	(void)ep; (void)msg; (void)c;
-	assert(atomic && rtk->polled);
+	(void)c;
+	if (!atomic) {
+		assert(!rtk->polled);
+		rtk->async_send_calls++;
+		rtk->last_async_ep = ep;
+		rtk->last_async_msg = msg;
+		return rtk->async_send_err;
+	}
+	assert(rtk->polled);
 	/* The atomic mailbox sender only waits for TX, it cannot drain RX. */
 	if (rtk->tx_full)
 		return -ETIMEDOUT;
@@ -897,6 +930,61 @@ static void test_dcs_bw_counters(void)
 	free(buf);
 }
 
+static void test_fast_die_ack(void)
+{
+	struct device dev;
+	struct apple_rtkit rtk;
+	struct t8103_pmp p;
+	u32 *buf = calloc((PMP_SRAM_SIZE - 0x2c000U) / sizeof(u32), sizeof(u32));
+	u64 reply = 0xdeadbeefULL;
+
+	assert(buf);
+
+	/* 1. Normal runtime FAST_DIE 0x720 notification is answered with 0x730. */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	t8103_pmp_recv(&p, PMP_EP, PMP_OPC_FAST_DIE_NOTIFY << PMP_MSG_SHIFT);
+	assert(rtk.async_send_calls == 1);
+	assert(rtk.last_async_ep == PMP_EP);
+	assert(rtk.last_async_msg == (PMP_OPC_FAST_DIE_ACK << PMP_MSG_SHIFT));
+	assert(p.error == 0 && dev.errors == 0 && !t8103_pmp_deep_vetoed(&dev));
+
+	/* 2. FAST_DIE arriving during an awake query does not disturb p->expected. */
+	p.expected = (PMP_OPC_QUERY_RX << PMP_MSG_SHIFT) | 0x680000ULL;
+	p.reply.done = 0;
+	t8103_pmp_recv(&p, PMP_EP, PMP_OPC_FAST_DIE_NOTIFY << PMP_MSG_SHIFT);
+	assert(rtk.async_send_calls == 2);
+	assert(rtk.last_async_msg == (PMP_OPC_FAST_DIE_ACK << PMP_MSG_SHIFT));
+	assert(p.expected == ((PMP_OPC_QUERY_RX << PMP_MSG_SHIFT) | 0x680000ULL));
+	assert(p.reply.done == 0);
+	t8103_pmp_recv(&p, PMP_EP, p.expected);
+	assert(p.expected == 0 && p.reply.done == 1);
+
+	/* 3. Unrelated opcodes or endpoints send nothing. */
+	t8103_pmp_recv(&p, PMP_EP, PMP_OPC_EVENT << PMP_MSG_SHIFT);
+	t8103_pmp_recv(&p, PMP_EP + 1, PMP_OPC_FAST_DIE_NOTIFY << PMP_MSG_SHIFT);
+	assert(rtk.async_send_calls == 2);
+
+	/* 4. Failed FAST_DIE ACK latches p->error and vetoes deep sleep. */
+	rtk.async_send_err = -ETIMEDOUT;
+	t8103_pmp_recv(&p, PMP_EP, PMP_OPC_FAST_DIE_NOTIFY << PMP_MSG_SHIFT);
+	assert(p.error == -ETIMEDOUT && dev.errors == 1);
+	assert(t8103_pmp_deep_vetoed(&dev));
+
+	/* 5. Polled commit-time callback answers only PMP_EP 0x720 with 0x730. */
+	assert(t8103_pmp_polled_ack(&p, PMP_EP,
+				    PMP_OPC_FAST_DIE_NOTIFY << PMP_MSG_SHIFT, &reply));
+	assert(reply == (PMP_OPC_FAST_DIE_ACK << PMP_MSG_SHIFT));
+
+	reply = 0xdeadbeefULL;
+	assert(!t8103_pmp_polled_ack(&p, PMP_EP, PMP_OPC_EVENT << PMP_MSG_SHIFT, &reply));
+	assert(!t8103_pmp_polled_ack(&p, PMP_EP, PMP_OPC_FAST_DIE_ACK << PMP_MSG_SHIFT, &reply));
+	assert(!t8103_pmp_polled_ack(&p, PMP_EP + 1,
+				     PMP_OPC_FAST_DIE_NOTIFY << PMP_MSG_SHIFT, &reply));
+	assert(reply == 0xdeadbeefULL);
+
+	free(buf);
+}
+
 int main(void)
 {
 	test_fw_layout(0x2c000U, 3);
@@ -905,7 +993,8 @@ int main(void)
 	test_bad_headers();
 	test_sleep_health_and_poll();
 	test_dcs_bw_counters();
-	puts("T8103 PMP SRAM, sleep, and DCS counter tests passed");
+	test_fast_die_ack();
+	puts("T8103 PMP SRAM, sleep, DCS counter, and FAST_DIE tests passed");
 	return 0;
 }
 """
@@ -965,6 +1054,15 @@ def apply_mutation(funcs: str, mutation: str) -> str:
     elif mutation == "skip-dcs-filter-wr":
         old = "writel(PMP_DCS_BW_FILTER_WR, base + PMP_DCS_BW_STRIDE + PMP_DCS_BW_FILTER_OFF);"
         new = "writel(PMP_DCS_BW_FILTER_RD, base + PMP_DCS_BW_STRIDE + PMP_DCS_BW_FILTER_OFF);"
+    elif mutation == "drop-fast-die-recv-ack":
+        old = "case PMP_OPC_FAST_DIE_NOTIFY: {"
+        new = "case 0x7ffULL: {"
+    elif mutation == "wrong-fast-die-ack-opc":
+        old = "*reply = PMP_OPC_FAST_DIE_ACK << PMP_MSG_SHIFT;"
+        new = "*reply = PMP_OPC_FAST_DIE_NOTIFY << PMP_MSG_SHIFT;"
+    elif mutation == "drop-fast-die-polled-ack":
+        old = "if (ep != PMP_EP || (message >> PMP_MSG_SHIFT) != PMP_OPC_FAST_DIE_NOTIFY)"
+        new = "if (1 || ep != PMP_EP || (message >> PMP_MSG_SHIFT) != PMP_OPC_FAST_DIE_NOTIFY)"
     else:
         raise SystemExit(f"unknown mutation: {mutation}")
     mutated = funcs.replace(old, new)
@@ -979,20 +1077,26 @@ def main():
     args = parser.parse_args()
 
     source = SOURCE.read_text()
+    assert ".polled_ack = t8103_pmp_polled_ack," in source, "missing polled_ack hook in rtkit_ops"
     defines = re.findall(
         r"^#define (?:ASC_CPU_CONTROL|ASC_CPU_STATUS(?:_STOPPED|_IDLE|_DOWN)?|PMP_EP|"
+        r"PMP_MSG_SHIFT|PMP_OPC_(?:INIT_REQ|INIT_SHMEM|CAPS(?:_ACK)?|MAP(?:_ACK)?|"
+        r"READY|EVENT|QUERY_(?:TX|RX)|FAST_DIE_(?:NOTIFY|ACK))|"
         r"PMP_SLEEP_IDLE_US|PMP_SRAM_(?:SIZE|HDR_DATA_START|DATA_PAGE_MASK)|"
         r"PMP_DCS_(?:MAP_SIZE|CONTROL(?:_VAL)?|ENABLE|"
         r"BW_(?:FIRST_SLOT|MASK|SELECTOR|STRIDE|TRANSFER|FILTER_(?:OFF|RD|WR))))\s+[^\n]+",
         source, re.M,
     )
-    assert len(defines) == 22, f"expected 22 PMP/ASC/DCS defines, got {len(defines)}: {defines}"
+    assert len(defines) == 35, f"expected 35 PMP/ASC/DCS defines, got {len(defines)}: {defines}"
     rtkit = SOURCE.with_name("rtkit.c").read_text()
     defines += re.findall(r"^#define APPLE_RTKIT_POLLED_(?:STEP_US|LOOPS)\s+[^\n]+", rtkit, re.M)
 
     funcs = "\n".join([
         extract_function(rtkit, "static int apple_rtkit_polled_room("),
         extract_function(rtkit, "int apple_rtkit_polled_send("),
+        extract_function(source, "static int t8103_pmp_send_init("),
+        extract_function(source, "static bool t8103_pmp_polled_ack("),
+        extract_function(source, "static void t8103_pmp_recv("),
         extract_function(source, "static void t8103_pmp_crashed("),
         extract_function(source, "static bool t8103_pmp_dcs_bw_slots_match("),
         extract_function(source, "static bool t8103_pmp_dcs_bw_counting("),
