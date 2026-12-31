@@ -228,6 +228,10 @@ pub(crate) struct Allocator {
     published: AtomicBool,
     retired_submitted: AtomicU64,
     id: u32,
+    /// Freelist entries of a UMA pool that can't shrink.
+    seeds: u32,
+    /// [`Pools::hib_generation`] when a render or a hibernation last checked the seeding.
+    hib_generation: AtomicU32,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -461,6 +465,8 @@ impl Allocator {
             published: AtomicBool::new(false),
             retired_submitted: AtomicU64::new(0),
             id: hw_slot,
+            seeds: placement.seeds(),
+            hib_generation: AtomicU32::new(0),
         })
     }
     /// Whether this allocator has ever been published to firmware.
@@ -535,6 +541,11 @@ impl Allocator {
         let submitted = read64(&self.submitted, 0)?;
         Ok(submitted != 0 && submitted == self.retired_submitted.load(Ordering::Acquire))
     }
+    /// Whether a render that a recovery aborted used this allocator, once nothing is in flight: it
+    /// never retires. Its VM failed, so no render takes the allocator again.
+    pub(crate) fn abandoned(&self) -> bool {
+        self.published() && matches!(self.retired(), Ok(false))
+    }
     /// Whether the uncached submission counter accounts for `renders` additional renders
     /// reaching `target` beyond previously retired flights, and matches exact host conservation
     /// when `idle` drains render flights. The descriptor itself is ASC-cached (`FwCoherent`) so
@@ -573,6 +584,46 @@ impl Allocator {
     }
     pub(crate) fn heap_gva(&self) -> Result<u64> {
         gva(&self.heap)
+    }
+    /// Seeds the pool and its descriptor again if they were last used on a firmware that a
+    /// hibernation's power-off ended: what it had cached of them is lost. `generation` is the
+    /// current [`Pools::hib_generation`]. Allocates nothing: also called under the device lock.
+    pub(crate) fn hib_reseed(&self, generation: u32) -> Result {
+        if self.hib_generation.load(Ordering::Acquire) == generation {
+            return Ok(());
+        }
+        if self.published() {
+            if !self.retired()? {
+                return Err(EBUSY);
+            }
+            self.seed_again()?;
+        }
+        self.hib_generation.store(generation, Ordering::Release);
+        Ok(())
+    }
+    fn seed_again(&self) -> Result {
+        if let Some(uma) = self.uma.as_deref() {
+            let _pieces = uma.pieces.lock();
+            return self.reseed_uma(uma.pool_va, uma.backed.load(Ordering::Acquire));
+        }
+        let pool_va = gva(&self.pool)?;
+        super::slots::init_uma_pool(&self.state, &self.list, pool_va, self.seeds)?;
+        let mut image = buffer::uma_manager_image(
+            self.descriptor.va,
+            engine::RENDER_UMA_SLOT + self.id,
+            gva(&self.state)?,
+            gva(&self.list)?,
+            self.submitted.va,
+            self.seeds,
+            super::rt::freelist_records(self.seeds),
+        );
+        let completed = self.retired_submitted.load(Ordering::Acquire);
+        image[uma_manager::COMPLETED..uma_manager::COMPLETED + 8]
+            .copy_from_slice(&completed.to_le_bytes());
+        super::regs::wmb();
+        self.descriptor.write(0, &image)?;
+        super::regs::wmb();
+        Ok(())
     }
     /// True while this unit owns a shrinkable render UMA pool that is full.
     pub(crate) fn uma_can_shrink(&self) -> bool {
@@ -920,6 +971,13 @@ impl PoolSet {
             seeds,
         })
     }
+    /// Seeds every allocator again for a new firmware.
+    pub(crate) fn hib_reseed(&self, generation: u32) -> Result {
+        for unit in self.units.iter().filter(|unit| !unit.abandoned()) {
+            unit.hib_reseed(generation)?;
+        }
+        Ok(())
+    }
     /// Freelist entries of the set's UMA pools.
     pub(crate) fn seeds(&self) -> u32 {
         self.seeds
@@ -1058,6 +1116,9 @@ pub(crate) struct Pools {
     vm_last: [Option<Arc<PbEpoch>>; VM_LAST_ENTRIES],
     /// A closed VM's [`Self::vm_last`] entry was recorded since the last reclaim pass.
     closed_vm_last: bool,
+    /// Counts the hibernations that powered the machine off: each ended a firmware, with what it
+    /// had cached of the allocators ([`Allocator::hib_reseed`]).
+    hib_generation: u32,
 }
 /// Entries of [`Pools::vm_last`]: one per TTBAT user slot (ASIDs `1..=MAX_VMS`).
 const VM_LAST_ENTRIES: usize = sizes::MAX_VMS as usize + 1;
@@ -1087,6 +1148,7 @@ impl Pools {
             quarantined_epochs: [const { None }; sizes::PB_SLOTS],
             vm_last: [const { None }; VM_LAST_ENTRIES],
             closed_vm_last: false,
+            hib_generation: 0,
         }
     }
     /// Allocates [`Pools`] directly on the heap so probe/backend bring-up does not stage the
@@ -1118,6 +1180,7 @@ impl Pools {
                 quarantined_epochs: [const { None }; sizes::PB_SLOTS],
                 vm_last: [const { None }; VM_LAST_ENTRIES],
                 closed_vm_last: false,
+                hib_generation: 0,
             }),
             GFP_KERNEL,
         )?)
@@ -1714,6 +1777,15 @@ impl Pools {
         if let Some(keep) = self.keep.get_mut(k) {
             *keep = false;
         }
+    }
+    /// The number of the firmware since the boot, counted by hibernations.
+    pub(crate) fn hib_generation(&self) -> u32 {
+        self.hib_generation
+    }
+    /// A hibernation's power-off ended the firmware. Returns the new generation.
+    pub(crate) fn hib_advance(&mut self) -> u32 {
+        self.hib_generation = self.hib_generation.wrapping_add(1);
+        self.hib_generation
     }
     /// A firmware recovery started: no epoch bound so far is reused, also not by a render that
     /// retires after it (its binding no longer matches); each slot's next render starts fresh.

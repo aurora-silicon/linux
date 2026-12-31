@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Verify T8103 standalone CLPC DT wiring, J313 SMC notice, and binding enum."""
+"""Verify T8103 standalone CLPC DT wiring, GPU cap, J313 target/notice, and binding enum."""
 
 import argparse
 from pathlib import Path
@@ -11,11 +11,10 @@ ROOT = Path(__file__).resolve().parents[2]
 ALL_BOARDS = ("t8103-j313", "t8103-j274", "t8103-j293", "t8103-j456", "t8103-j457")
 OTHER_BOARDS = ("t8103-j274", "t8103-j293", "t8103-j456", "t8103-j457")
 BINDING = "Documentation/devicetree/bindings/soc/apple/apple,clpc.yaml"
+J313_LOW_POWER_MW = 7000
 FORBIDDEN_STATIC_PROPS = (
     "apple,low-power-frequency-max-mhz",
-    "apple,low-power-mw",
     "apple,high-power-mode",
-    "apple,low-power-gpu-cap",
 )
 
 
@@ -75,6 +74,14 @@ def compile_dtb(tree, output, dtc, board, mutation):
         text += "\n&clpc { /delete-property/ apple,low-power-smc-notice; };\n"
     elif mutation == "spill-other-board" and board == "t8103-j293":
         text += "\n&clpc { apple,low-power-smc-notice; };\n"
+    elif mutation == "drop-gpu-cap":
+        text += "\n&clpc { /delete-property/ apple,low-power-gpu-cap; };\n"
+    elif mutation == "drop-j313-lpm-mw" and board == "t8103-j313":
+        text += "\n&clpc { /delete-property/ apple,low-power-mw; };\n"
+    elif mutation == "wrong-j313-lpm-mw" and board == "t8103-j313":
+        text += "\n&clpc { apple,low-power-mw = <0>; };\n"
+    elif mutation == "spill-lpm-mw" and board == "t8103-j293":
+        text += f"\n&clpc {{ apple,low-power-mw = <{J313_LOW_POWER_MW}>; }};\n"
 
     subprocess.run([dtc, "-@", "-q", "-I", "dts", "-O", "dtb", "-o", str(dtb)],
                    input=text.encode("utf-8"), check=True)
@@ -117,12 +124,24 @@ def check_board(dtb, board):
         if has_prop(dtb, clpc_path, prop):
             raise AssertionError(f"{board}: unexpected static property {prop}")
 
+    if not has_prop(dtb, clpc_path, "apple,low-power-gpu-cap"):
+        raise AssertionError(f"{board}: missing apple,low-power-gpu-cap")
+
+    has_mw = has_prop(dtb, clpc_path, "apple,low-power-mw")
     has_notice = has_prop(dtb, clpc_path, "apple,low-power-smc-notice")
     if board == "t8103-j313":
+        if not has_mw:
+            raise AssertionError(f"{board}: missing apple,low-power-mw")
+        mw, = [int(x) for x in fdtget(dtb, clpc_path, "apple,low-power-mw", "u")]
+        if mw != J313_LOW_POWER_MW:
+            raise AssertionError(f"{board}: apple,low-power-mw = {mw}, expected {J313_LOW_POWER_MW}")
         if not has_notice:
             raise AssertionError(f"{board}: missing apple,low-power-smc-notice")
-    elif has_notice:
-        raise AssertionError(f"{board}: unexpected apple,low-power-smc-notice on untested board")
+    else:
+        if has_mw:
+            raise AssertionError(f"{board}: unexpected apple,low-power-mw on untested board")
+        if has_notice:
+            raise AssertionError(f"{board}: unexpected apple,low-power-smc-notice on untested board")
 
 
 def main():
@@ -140,6 +159,10 @@ def main():
             "hardcode-lpm-mhz",
             "drop-j313-notice",
             "spill-other-board",
+            "drop-gpu-cap",
+            "drop-j313-lpm-mw",
+            "wrong-j313-lpm-mw",
+            "spill-lpm-mw",
         ),
         help="Inject a single broken DT mutation (negative control)",
     )

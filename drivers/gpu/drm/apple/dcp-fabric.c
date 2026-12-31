@@ -274,22 +274,52 @@ u32 dcp_typec_owner_mask(struct apple_dcp_typec_route *route,
 				struct apple_connector *connector, bool tunnel)
 {
 	struct apple_dcp_typec_port *port = route->port;
+	struct apple_connector *secondary = port->secondary_connector;
 	u32 owner = drm_crtc_mask(&route->dcp->crtc->base);
 
-	if (!dcp_typec_follows_crtc(route->dcp))
+	/*
+	 * Even on firmware where a primary can follow its CRTC, a second
+	 * tunnel cannot (dcp_typec_follow_decide()). During replacement of
+	 * the primary tunnel its CRTC looks free. Do not offer it to the
+	 * surviving stream. Keep candidate_crtcs intact for the next route.
+	 */
+	if (!dcp_typec_follows_crtc(route->dcp) ||
+	    (tunnel && connector == secondary))
 		return owner;
-	if (tunnel && connector == port->connector && port->secondary_connector &&
-	    dcp_typec_ordered_dual_stream())
-		return dcp_fabric_primary_tunnel_mask(connector->candidate_crtcs, owner,
-						      port->secondary_connector->candidate_crtcs);
+	if (tunnel && connector == port->connector && secondary &&
+	    dcp_typec_ordered_dual_stream()) {
+		u32 held = secondary->port_encoder ? secondary->port_encoder->possible_crtcs :
+			   secondary->candidate_crtcs;
+
+		return dcp_fabric_primary_tunnel_mask(connector->candidate_crtcs, owner, held);
+	}
 	return connector->candidate_crtcs;
+}
+
+/*
+ * The primary may follow its CRTC, but not onto a held second stream.
+ * Recompute its choices both when the secondary binds and when it leaves;
+ * neither transition has to involve a modeset on the primary.
+ */
+static void dcp_typec_set_port_mask(struct apple_dcp_typec_port *port,
+				    struct apple_connector *connector, u32 mask)
+{
+	struct apple_dcp_typec_route *first = port->owner;
+
+	connector->port_encoder->possible_crtcs = mask;
+	if (connector == port->secondary_connector && first && first->tunnel &&
+	    first->dcp->crtc && port->connector && port->connector->port_encoder &&
+	    dcp_typec_ordered_dual_stream())
+		port->connector->port_encoder->possible_crtcs =
+			dcp_typec_owner_mask(first, port->connector, true);
 }
 
 static void dcp_typec_publish_owner(struct apple_dcp_typec_route *route,
 				    struct apple_connector *connector, bool tunnel)
 {
 	if (connector->port_encoder && route->dcp->crtc && !dcp_typec_fixed_crtcs())
-		connector->port_encoder->possible_crtcs = dcp_typec_owner_mask(route, connector, tunnel);
+		dcp_typec_set_port_mask(route->port, connector,
+					dcp_typec_owner_mask(route, connector, tunnel));
 }
 
 /*
@@ -645,6 +675,7 @@ int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_typec_route_activate, route, xbar);
 	if (!dcp_peer_claim_v27(route->dcp))
 		return -EBUSY;
 	ret = dcp_typec_route_take(route, xbar);
@@ -660,6 +691,12 @@ int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 	bool was_tunnel = route->tunnel;
 	bool ended_attachment;
 	int ret = 0;
+
+	if (route->port && route->port->dpms_off_unplug_held &&
+	    route->port->owner == route) {
+		route->port->dpms_off_unplug_held = false;
+		cancel_delayed_work(&route->port->dpms_off_unplug_wq);
+	}
 
 	dcp_tb_events_retire(dcp);
 
@@ -773,8 +810,7 @@ int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 
 		/* Unrouted: the port could go to any of its pipelines again. */
 		if (connector->port_encoder && !dcp_typec_fixed_crtcs())
-			connector->port_encoder->possible_crtcs =
-				connector->candidate_crtcs;
+			dcp_typec_set_port_mask(route->port, connector, connector->candidate_crtcs);
 	}
 	if (ended_attachment && dcp->fixed_connector) {
 		apple_connector_set_pipeline(dcp->fixed_connector,
@@ -852,17 +888,19 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	mutex_init(&dcp->pmp_req_lock);
 	INIT_DELAYED_WORK(&dcp->pmp_req_wq, dcp_pmp_work);
 	disable_delayed_work(&dcp->pmp_req_wq);
-	spin_lock_init(&dcp->hdmi_presence_lock);
+	raw_spin_lock_init(&dcp->hdmi_presence_lock);
 	dcp->hdmi_presence.state = DCP_FABRIC_ABSENT;
 	dcp->hdmi_presence_prev = DCP_FABRIC_ABSENT;
 	INIT_DELAYED_WORK(&dcp->hdmi_settle_wq, dcp_hdmi_settle_work);
 	INIT_DELAYED_WORK(&dcp->hdmi_recheck_wq, dcp_hdmi_recheck_work);
+	INIT_WORK(&dcp->hdmi_reclaim_wq, dcp_typec_hdmi_reclaim_work);
 	mutex_init(&dcp->hdmi_converter_lock);
 	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, dcp_hdmi_converter_off_work);
 	INIT_DELAYED_WORK(&dcp->hybrid_wq, dcp_hybrid_work);
 	INIT_DELAYED_WORK(&dcp->peer_recall_wq, dcp_peer_recall_work);
 	disable_delayed_work(&dcp->hdmi_settle_wq);
 	disable_delayed_work(&dcp->hdmi_recheck_wq);
+	disable_work(&dcp->hdmi_reclaim_wq);
 	disable_delayed_work(&dcp->hdmi_converter_off_wq);
 	disable_delayed_work(&dcp->hybrid_wq);
 	disable_delayed_work(&dcp->peer_recall_wq);
@@ -900,6 +938,7 @@ dcp_typec_port_get(struct device_node *connector_np)
 	}
 
 	INIT_LIST_HEAD(&port->routes);
+	INIT_DELAYED_WORK(&port->dpms_off_unplug_wq, dcp_typec_off_unplug_work);
 	port->connector_np = connector_np;
 
 	/*
@@ -1157,39 +1196,53 @@ static void dcp_typec_route_unregister(void *data)
 {
 	struct apple_dcp_typec_route *route = data;
 	struct apple_dcp_typec_port *port = route->port;
+	bool free_port = false;
 
 	typec_mux_unregister(route->typec_mux);
 
-	guard(mutex)(&dcp_typec_fabric_lock);
-	if (port->preferred_route == route)
-		port->preferred_route = NULL;
-	if (port->tb_last[0] == route)
-		port->tb_last[0] = NULL;
-	if (port->tb_last[1] == route)
-		port->tb_last[1] = NULL;
-	if (port->split_dcp == route->dcp)
-		dcp_tb_split_teardown_locked(port, true);
-	for (unsigned int i = 0; i < ARRAY_SIZE(port->slots); i++) {
-		struct apple_dcp *dcp = route->dcp;
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		if (port->preferred_route == route)
+			port->preferred_route = NULL;
+		if (port->tb_last[0] == route)
+			port->tb_last[0] = NULL;
+		if (port->tb_last[1] == route)
+			port->tb_last[1] = NULL;
+		if (port->split_dcp == route->dcp)
+			dcp_tb_split_teardown_locked(port, true);
+		for (unsigned int i = 0; i < ARRAY_SIZE(port->slots); i++) {
+			struct apple_dcp *dcp = route->dcp;
 
-		if (port->slots[i] != route)
-			continue;
-		if (route->tunnel)
-			dcp_tb_binding_retire(dcp, route);
-		if (port->hpd || dcp->typec_cable_connected)
-			dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
-		/* The primary stream's going drops the port's HPD, as before. */
-		if (!i)
-			port->hpd = false;
-		if (dcp_typec_route_deactivate(route) && dcp_is_retained_external(dcp))
-			return;
-		port->slots[i] = NULL;
+			if (port->slots[i] != route)
+				continue;
+			if (!i && port->dpms_off_unplug_held) {
+				port->dpms_off_unplug_held = false;
+				cancel_delayed_work(&port->dpms_off_unplug_wq);
+			}
+			if (route->tunnel)
+				dcp_tb_binding_retire(dcp, route);
+			if (port->hpd || dcp->typec_cable_connected)
+				dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+			/* The primary stream's going drops the port's HPD, as before. */
+			if (!i)
+				port->hpd = false;
+			if (dcp_typec_route_deactivate(route) && dcp_is_retained_external(dcp))
+				return;
+			port->slots[i] = NULL;
+		}
+		port->hpd = dcp_typec_port_owned(port);
+		list_del(&route->port_link);
+		dcp_typec_account_route(route, -1);
+		if (list_empty(&port->routes)) {
+			if (port->dpms_off_unplug_held) {
+				port->dpms_off_unplug_held = false;
+				cancel_delayed_work(&port->dpms_off_unplug_wq);
+			}
+			list_del(&port->link);
+			free_port = true;
+		}
 	}
-	port->hpd = dcp_typec_port_owned(port);
-	list_del(&route->port_link);
-	dcp_typec_account_route(route, -1);
-	if (list_empty(&port->routes)) {
-		list_del(&port->link);
+	if (free_port) {
+		disable_delayed_work_sync(&port->dpms_off_unplug_wq);
 		of_node_put(port->connector_np);
 		kfree(port);
 	}
@@ -1676,13 +1729,6 @@ void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp)
 			}
 		}
 	}
-}
-
-int dcp_typec_test_link(struct platform_device *pdev, bool enabled)
-{
-	guard(mutex)(&dcp_typec_fabric_lock);
-	return enabled ? dcp_dptx_connect_oob(pdev, 0) :
-			 dcp_dptx_disconnect_oob(pdev, 0);
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)

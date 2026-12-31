@@ -612,6 +612,9 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
 		if (idle && cooling->valid_mc < APPLE_PMP_GATED_HOLD_MC)
 			cooling->valid_ns = now;
 		ret = 0;
+	} else {
+		/* A failed read ends the hold. Require a fresh sample for recovery. */
+		cooling->valid_ns = 0;
 	}
 	apple_pmp_cooling_sample(&cooling->policy, now, *temperature, ret);
 	*governor = atomic_read(&cooling->state);

@@ -3885,6 +3885,7 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
                                  'apple_pcie_hold_domains',
                                  'apple_pcie_can_keep_link',
                                  'apple_pcie_keep_link',
+                                 'apple_pcie_links_live',
                                  'apple_pcie_adopted_links_ready',
                                  'apple_pcie_adopted_sleep_host',
                                  'apple_pcie_cfg_read_u32',

@@ -55,6 +55,8 @@ struct cpu_operations {
  * @cpu_stop:	Tell the hardware the calling CPU is stopping. The CPU keeps
  *		running, and stays coherent, until @cpu_off.
  * @cpu_off:	Power off the calling CPU, which must not return.
+ * @cpu_retain: Alternative to @cpu_off. Return only after an authorized
+ *              retained wake with the calling CPU restored to park state.
  * @cpu_on:	Start a CPU that @cpu_off powered off, at its reset vector.
  * @cpu_killed:	Optional hook run in cpu_kill() after the CPU reaches the park.
  * @cluster_on:	Optional hook run in cpu_boot() before @cpu_on for an off CPU.
@@ -68,6 +70,7 @@ struct spin_table_power_ops {
 	void (*cpu_restore)(u64 mpidr);
 	void	(*cpu_stop)(u64 mpidr);
 	void	(*cpu_off)(u64 mpidr);
+	void	(*cpu_retain)(u64 mpidr);
 	int	(*cpu_on)(u64 mpidr);
 	void	(*cpu_killed)(u64 mpidr);
 	int	(*cluster_on)(u64 mpidr);
@@ -96,6 +99,7 @@ void spin_table_pen_deep_el1(bool on);
 void spin_table_stop_finished(void);
 bool spin_table_cpus_stuck(void);
 bool spin_table_cpu_tracked_off(unsigned int cpu);
+bool spin_table_cpu_held(unsigned int cpu);
 #else
 static inline int spin_table_hold_parked(void)
 {
@@ -136,6 +140,11 @@ static inline int spin_table_set_power_ops(const struct spin_table_power_ops *op
 }
 
 static inline bool spin_table_cpu_tracked_off(unsigned int cpu)
+{
+	return false;
+}
+
+static inline bool spin_table_cpu_held(unsigned int cpu)
 {
 	return false;
 }
