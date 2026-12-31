@@ -1417,6 +1417,7 @@ static int t8122_raise_apcie(struct apple_sleep *s)
 	    !t8122.apcie_phy || !t8122.apcie_phy_ip)
 		return -ENODEV;
 
+	sleep_apcie_diag.step = "power";
 	ret = sleep_ps_raise_start(s, T8122_PS_APCIE);
 	ret |= sleep_ps_raise_start(s, T8122_PS_ANS);
 	ret |= sleep_ps_raise_start(s, T8122_PS_APCIE_GP);
@@ -1437,6 +1438,7 @@ static int t8122_raise_apcie(struct apple_sleep *s)
 	writel(0x239, t8122.apcie_clkgen + APCIE_CLK_CTRL);
 	writel(0x80000030, t8122.apcie_clkgen + APCIE_CLK_START);
 	writel(0x80000239, t8122.apcie_clkgen + APCIE_CLK_CTRL);
+	sleep_apcie_diag.step = "clock generator";
 	ret = readl_poll_timeout_atomic(t8122.apcie_clkgen + APCIE_CLK_CTRL, val,
 					!(val & APCIE_CLK_BUSY), 1, APCIE_POLL_US);
 	if (ret)
@@ -1453,10 +1455,12 @@ static int t8122_raise_apcie(struct apple_sleep *s)
 	writel(0x03010030, t8122.apcie_phy + 0x800c);
 	writel(0x0400c030, t8122.apcie_phy + 0x8010);
 	writel(readl(ctrl) | APCIE_PHY_CTRL_CLK0REQ, ctrl);
+	sleep_apcie_diag.step = "PHY clock 0";
 	ret = readl_poll_timeout_atomic(ctrl, val, val & APCIE_PHY_CTRL_CLK0ACK, 1, APCIE_POLL_US);
 	if (ret)
 		return ret;
 	writel(readl(ctrl) | APCIE_PHY_CTRL_CLK1REQ, ctrl);
+	sleep_apcie_diag.step = "PHY clock 1";
 	ret = readl_poll_timeout_atomic(ctrl, val, val & APCIE_PHY_CTRL_CLK1ACK, 1, APCIE_POLL_US);
 	if (ret)
 		return ret;
@@ -1469,6 +1473,7 @@ static int t8122_raise_apcie(struct apple_sleep *s)
 		t8122_port_lane_restore(i);
 
 	writel(readl(run) | APCIE_PHY_RUN_EN2, run);
+	sleep_apcie_diag.step = "PHY ready";
 	ret = readl_poll_timeout_atomic(ready, val, val & BIT(0), 1, APCIE_POLL_US);
 	if (ret)
 		return ret;
@@ -1477,6 +1482,7 @@ static int t8122_raise_apcie(struct apple_sleep *s)
 
 	writel(0x140, t8122.apcie_rc + APCIE_RC_READY_CFG);
 	writel(1, t8122.apcie_rc + APCIE_RC_READY_START);
+	sleep_apcie_diag.step = "root complex";
 	return readl_poll_timeout_atomic(t8122.apcie_rc + APCIE_RC_READY_STAT, val,
 					 val & BIT(0), 1, APCIE_POLL_US);
 }
@@ -1493,7 +1499,7 @@ static void t8122_port_start(void __iomem *port)
 	writel(3, port + T8122_APCIE_PORT_INTR2AXI);
 }
 
-static void t8122_port0_wake(struct apple_sleep *s)
+static int t8122_port0_wake(struct apple_sleep *s)
 {
 	static const struct { u32 off, val; } port0_init[] = {
 		{ 0x088, 0x00000110 }, { 0x100, 0xffffffff }, { 0x148, 0xffffffff },
@@ -1516,7 +1522,39 @@ static void t8122_port0_wake(struct apple_sleep *s)
 
 	writel(readl(t8122.apcie_axi + 0x600) | BIT(16), t8122.apcie_axi + 0x600);
 
-	sleep_apcie_port_clock(port, t8122.apcie_port[0].phy);
+	sleep_apcie_diag.step = "port 0 clock";
+	return sleep_apcie_port_clock(port, t8122.apcie_port[0].phy);
+}
+
+/* TEST ONLY: registers this wake has just used, and power words. */
+static void t8122_apcie_diag(struct apple_sleep *s, int shared, int port0)
+{
+	static const u16 ps[] = { 0x118, T8122_PS_APCIE, T8122_PS_ANS, T8122_PS_APCIE_GP,
+				  T8122_PS_APCIE_ST, T8122_PS_APCIE_PHY_SW };
+	unsigned int i;
+
+	sleep_apcie_diag.shared = shared;
+	sleep_apcie_diag.port0 = port0;
+	sleep_apcie_diag.clkgen = 0;
+	sleep_apcie_diag.ctrl = 0;
+	sleep_apcie_diag.run = 0;
+	sleep_apcie_diag.ready = 0;
+	sleep_apcie_diag.lane = 0;
+	sleep_apcie_diag.stat = 0;
+	sleep_apcie_diag.linksts = 0;
+	for (i = 0; i < ARRAY_SIZE(ps); i++)
+		sleep_apcie_diag.ps[i] = readl(s->ps + ps[i]);
+	/* Past the shared part everything below has answered already. */
+	if (!shared) {
+		sleep_apcie_diag.clkgen = readl(t8122.apcie_clkgen + APCIE_CLK_CTRL);
+		sleep_apcie_diag.ctrl = readl(t8122.apcie_phy + APCIE_PHY_CTRL);
+		sleep_apcie_diag.run = readl(t8122.apcie_phy + APCIE_PHY_RUN);
+		sleep_apcie_diag.ready = readl(t8122.apcie_phy + APCIE_PHY_READY);
+		sleep_apcie_diag.lane = readl(t8122.apcie_port[0].phy);
+		sleep_apcie_diag.stat = readl(t8122.apcie_port[0].port + APCIE_PORT_APPCLK);
+		sleep_apcie_diag.linksts = readl(t8122.apcie_port[0].port + 0x804);
+	}
+	sleep_apcie_diag.valid = true;
 }
 
 /*
@@ -1641,10 +1679,12 @@ static void t8122_sleep_wake(struct apple_sleep *s)
 	}
 
 	if (t8122.apcie_axi) {
-		int ret = t8122_raise_apcie(s);
+		int ret = t8122_raise_apcie(s), port0 = 0;
 
 		if (!ret && t8122.apcie_port[0].port && t8122.apcie_phy)
-			t8122_port0_wake(s);
+			port0 = t8122_port0_wake(s);
+		if (t8122.apcie_port[0].port && t8122.apcie_phy)
+			t8122_apcie_diag(s, ret, port0);
 		t8122_extra_ports_wake(s, ret);
 		sleep_ps_raise_finish(s, T8122_PS_APCIE);
 		sleep_ps_raise_finish(s, T8122_PS_ANS);
