@@ -49,6 +49,12 @@ SEP_TESTS = ROOT / 'tools/aurora-sep/tests'
 PASS = 'pass'
 KILL = 'kill'
 
+# A child killed by SIGKILL may be reported through a shell (128 + 9) or
+# through Python's SystemExit(child.returncode), which truncates -9 to 247.
+# Treat these ambiguous positive statuses conservatively, not as proof of
+# a successful negative control.
+SIGKILL_EXITS = (-signal.SIGKILL, 128 + signal.SIGKILL, (-signal.SIGKILL) & 0xff)
+
 # A killed mutant shows the failing control: a C assertion or abort (-6), or
 # a Rust panic (exit 101). A Python traceback means the harness itself broke.
 KILL_SIGN = re.compile(
@@ -2798,7 +2804,7 @@ def has_kill_sign(text):
 
 def is_kill(rc, text):
     """Return whether a mutation run died from a real control failure, not a compile or harness error."""
-    if rc in (0, 'timeout', -signal.SIGKILL):
+    if rc in (0, 'timeout') or rc in SIGKILL_EXITS:
         return False
     clean = ANSI_ESCAPE.sub('', text)
     if BROKEN_SIGN.search(clean) or BUILD_FAIL_SIGN.search(clean) or RUSTC_ICE_SIGN.search(clean):
@@ -2808,6 +2814,8 @@ def is_kill(rc, text):
 
 def died(rc):
     """Name a signal death: SIGKILL with no timeout is most often the out-of-memory killer, not a test failure."""
+    if rc in SIGKILL_EXITS[1:]:
+        return f'exit {rc} (possible wrapped SIGKILL: infrastructure failure, re-run it)'
     if not isinstance(rc, int) or rc >= 0:
         return ''
     try:
