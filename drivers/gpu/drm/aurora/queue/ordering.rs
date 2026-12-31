@@ -212,6 +212,12 @@ pub(crate) fn classic_ct_wait(owner: Option<u32>, fs_wait: Option<u32>) -> Optio
     owner.filter(|&ta| fs_wait.is_none_or(|fs| fs.wrapping_sub(ta) >= 0x8000_0000))
 }
 
+/// An AS build by itself uses the ordinary compute pool. Keep ray tables and every
+/// command using the kick's SCS pool isolated from ordinary compute.
+pub(crate) fn classic_compute_isolated(cmd: &DecodedCmd, scs: crate::rt::classic::Seeds) -> bool {
+    scs.needed != 0 || cmd.compute_ray.traces()
+}
+
 /// Whether a compute command's barrier on a Classic render also holds until firmware is done with
 /// the render's job, not only until its fragment stamp. The fragment stamp already covers what the
 /// render wrote, so only an InitBM holds, on the render waited for or on any in flight. The barrier

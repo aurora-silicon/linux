@@ -722,6 +722,66 @@ mod suite {
     }
 
     #[test]
+    fn test_classic_build_overlap() {
+        use kernel::dma_fence::RawDmaFence;
+
+        let mut build = ok!(ring::DecodedCmd::new_boxed());
+        build.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        build.compute.compute_flags = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD;
+        let plain = rt::classic::Seeds::default();
+        let isolated = queue::classic_compute_isolated(&build, plain);
+        checks!(!isolated);
+        let scs = ok!(rt::classic::Seeds::compute(16, 90));
+        checks!(queue::classic_compute_isolated(&build, scs));
+        build.compute_ray = ok!(rt::ComputeRay::new(
+            &mesa_ray_query(0, 0x10_0040_0000), rt::Tier::Classic,
+        ));
+        checks!(queue::classic_compute_isolated(&build, plain));
+
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        let (render, a, b, c) = (stamp_slot!(2), stamp_slot!(5), stamp_slot!(6), stamp_slot!(7));
+        let (fr, sr) = ok!(render.push(false));
+        let (fb, sb) = ok!(b.push(true));
+        ok!(tr.note_render_for_test(1, fr.clone(), false, false));
+        ok!(tr.note_compute_for_test(1, fb.clone(), false));
+        let (pa, pc) = (a.fence_context(), c.fence_context());
+        let now = 1_000_000;
+
+        // Two builds and their ordinary suffix share one FIFO beside live render and compute.
+        checks!(tr.compute_local_blocker(1, pa, true, 1, now).is_some());
+        checks!(tr.compute_local_blocker(1, pa, isolated, 2, now).is_none());
+        let (fa, sa) = ok!(a.push(true));
+        ok!(tr.note_compute_for_test(1, fa, isolated));
+        let (fa2, sa2) = ok!(a.push(true));
+        ok!(tr.note_compute_for_test(1, fa2, isolated));
+        checks!(tr.compute_local_blocker(1, pa, false, 2, now).is_none());
+        let (suffix, last) = ok!(a.push(true));
+        ok!(tr.note_compute_for_test(1, suffix.clone(), false));
+        let mut wait = None;
+        checks!(!tr.render_blockers(1, false, &mut wait), wait.is_none());
+        checks!(!shim::fence_is_signaled(fr.raw()), !shim::fence_is_signaled(fb.raw()));
+
+        // A third queue cannot steal either pipe. Mode-change wait picks the newest conflicting
+        // fence so earlier stamps on its pipe do not spuriously re-wake the worker.
+        checks!(tr.compute_local_blocker(1, pc, false, 2, now).is_some());
+        eqs!(a.retire_hardirq(sa, 1) => 1);
+        let blocker = ok!(ok!(tr.compute_local_blocker(1, pc, true, 1, now)));
+        eqs!(blocker.raw() => suffix.raw());
+        eqs!(a.retire_hardirq(sa2, 1) => 1);
+        checks!(tr.compute_local_blocker(1, pc, false, 2, now).is_some());
+        eqs!(a.retire_hardirq(last, 1) => 1);
+        checks!(tr.compute_local_blocker(1, pc, false, 2, now).is_none());
+        checks!(tr.compute_local_blocker(1, pc, true, 1, now).is_some());
+        let (fc, _) = ok!(c.push(true));
+        ok!(tr.note_compute_for_test(1, fc, false));
+        checks!(tr.compute_local_blocker(1, pa, false, 2, now).is_some());
+        c.abort_all(ECANCELED);
+        checks!(tr.compute_local_blocker(1, pa, false, 2, now).is_none());
+        eqs!(b.retire_hardirq(sb, 1) => 1, render.retire_hardirq(sr, 1) => 1);
+        checks!(tr.compute_local_blocker(1, pc, true, 1, now).is_none());
+    }
+
+    #[test]
     fn test_classic_rt_compute_rules() {
         use kernel::dma_fence::RawDmaFence;
         let (a, b) = (stamp_slot!(8), stamp_slot!(9));

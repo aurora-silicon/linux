@@ -345,28 +345,164 @@ mod suite {
         checks!(r(&mut h4, 60_000, 2000, false, false, Some(false)));
     }
 
-    /// A short command is not hung while another queue's long work holds the cores.
+    /// A short command is not hung while another queue's long work holds the cores, but same-VM
+    /// queues cannot mutually renew each other past their own execution budget.
     #[test] fn test_sksm_short_head_beside_long_work() {
-        use fw::{sksm_head_shares as shares, sksm_renewal as renew, HeadWatch, Renewal};
+        use fw::{
+            sksm_head_in_bounded_share as in_bounded, sksm_head_in_own_budget as in_budget,
+            sksm_head_shares as shares, sksm_head_watch as watch, sksm_renewal as renew,
+            HeadWatch, Renewal, SksmPeerHead as Peer, SKSM_SAME_VM_SHARED,
+        };
+        const FOREIGN: bool = true;
+        const SAME_VM: bool = false;
         const RENDER: bool = true;
         const COMPUTE: bool = false;
-        /* A short head shares with long work of either engine, never with short work. */
-        checks!(shares(false, [(RENDER, true)]), shares(false, [(COMPUTE, true)]),
-            shares(false, [(COMPUTE, false), (RENDER, true)]),
-            !shares(false, [(RENDER, false), (COMPUTE, false)]), !shares(false, []));
-        /* A long head shares with long compute only, as before. */
-        checks!(shares(true, [(COMPUTE, true)]), !shares(true, [(RENDER, true)]));
-        /* Both directions, as seen on J700: short compute beside a render that traces rays, and a
-         * short render beside compute that does. The first poll renews the short head, and one
-         * that really hangs still times out. */
+        const MS: u64 = 1_000_000;
+        const POLL: u64 = 2000 * MS;
+        let peer = |foreign, render, long, in_budget, bounded_share| Peer {
+            foreign, render, long, in_budget, bounded_share,
+        };
+        /* A short head shares with foreign long work of either engine, never with short work. */
+        checks!(
+            shares(false, 0, [peer(FOREIGN, RENDER, true, false, false)]),
+            shares(false, 0, [peer(FOREIGN, COMPUTE, true, false, false)]),
+            shares(false, 0, [
+                peer(FOREIGN, COMPUTE, false, true, false),
+                peer(FOREIGN, RENDER, true, false, false),
+            ]),
+            !shares(false, 0, [
+                peer(FOREIGN, RENDER, false, true, false),
+                peer(FOREIGN, COMPUTE, false, true, false),
+            ]),
+            !shares(false, 0, []),
+        );
+        /* A long head shares with foreign long compute, never with a long render, and with
+         * same-VM long compute while in budget or up to SKSM_SAME_VM_SHARED mutual renewals. */
+        checks!(
+            shares(true, 10, [peer(FOREIGN, COMPUTE, true, false, false)]),
+            !shares(true, 0, [peer(FOREIGN, RENDER, true, false, false)]),
+            shares(true, 10, [peer(SAME_VM, COMPUTE, true, true, false)]),
+            shares(true, 0, [peer(SAME_VM, COMPUTE, true, false, true)]),
+            shares(true, SKSM_SAME_VM_SHARED - 1, [peer(SAME_VM, COMPUTE, true, false, true)]),
+            !shares(true, SKSM_SAME_VM_SHARED, [peer(SAME_VM, COMPUTE, true, false, false)]),
+            !shares(true, 0, [peer(SAME_VM, RENDER, true, true, false)]),
+        );
+        /* A single same-VM long job keeps a short head alive only while inside its own budget;
+         * two same-VM long compute jobs also protect a short sibling in their bounded window. */
+        checks!(
+            shares(false, 0, [peer(SAME_VM, COMPUTE, true, true, true)]),
+            shares(false, 0, [peer(SAME_VM, RENDER, true, true, false)]),
+            !shares(false, 0, [peer(SAME_VM, COMPUTE, true, false, true)]),
+            !shares(false, 0, [peer(SAME_VM, RENDER, true, false, false)]),
+            shares(false, 0, [
+                peer(SAME_VM, COMPUTE, true, false, true),
+                peer(SAME_VM, COMPUTE, true, false, true),
+            ]),
+            !shares(false, 0, [
+                peer(SAME_VM, COMPUTE, true, false, false),
+                peer(SAME_VM, COMPUTE, true, false, true),
+            ]),
+        );
+        /* Odd 3000 ms allowance: polls at 2 s (Allowance), then 4/6/8/10 s (Execution) with
+         * next_expiry = 12 s. A short same-VM sibling sees in_budget through 11.999 s and drops
+         * at 12 s — matching the real watchdog timeout. */
+        let since = 1000 * MS;
+        let mut h3 = watch(since, None, POLL);
+        checks!(in_budget(&HeadWatch::default(), since, since + 500 * MS, 3000, true));
+        eqs!(renew(&mut h3, 2000, 3000, true, false, None) => Some(Renewal::Allowance));
+        h3.next_expiry = since + 4000 * MS;
+        for step in 1..=4u64 {
+            let at = (2 + step * 2) * 1000;
+            eqs!(renew(&mut h3, at, 3000, true, false, None) => Some(Renewal::Execution));
+            h3.next_expiry = since + (at + 2000) * MS;
+        }
+        checks!(
+            in_budget(&h3, since, since + 11_999 * MS, 3000, true),
+            !in_budget(&h3, since, since + 12_000 * MS, 3000, true),
+        );
+        /* Once kept alive by Renewal::Shared or foreign-blocker deferral (Excused/Deferred/
+         * Waiting), from_shared keeps in_budget false so same-VM siblings do not bounce back
+         * into own-budget sharing. */
+        eqs!(renew(&mut h3, 12_000, 3000, true, true, None) => Some(Renewal::Shared));
+        h3.next_expiry = since + 14_000 * MS;
+        checks!(!in_budget(&h3, since, since + 13_000 * MS, 3000, true));
+        eqs!(renew(&mut h3, 14_000, 3000, true, false, Some(false)) => Some(Renewal::Deferred));
+        h3.next_expiry = since + 16_000 * MS;
+        checks!(
+            !in_budget(&h3, since, since + 15_999 * MS, 3000, true),
+            !in_budget(&h3, since, since + 16_000 * MS, 3000, true),
+        );
+        /* Replay: pending Renewal::Replayed stays in_budget through its post-restart poll window,
+         * even when all 4 execution renewals were already spent before the restart. */
+        let mut carried = h3.account();
+        carried.origin = since;
+        let replay_at = since + 12_000 * MS;
+        let mut rep = watch(replay_at, Some(carried), POLL);
+        checks!(in_budget(&rep, replay_at, replay_at + 1000 * MS, 2000, true));
+        eqs!(renew(&mut rep, 14_000, 2000, true, false, None) => Some(Renewal::Replayed));
+        rep.next_expiry = replay_at + 4000 * MS;
+        checks!(
+            in_budget(&rep, replay_at, replay_at + 3999 * MS, 2000, true),
+            !in_budget(&rep, replay_at, replay_at + 4000 * MS, 2000, true),
+        );
+        /* Contrasting three-queue workload: two simultaneous same-VM long compute jobs plus a
+         * short same-VM render survive through 16 s (4 execution + 4 bounded sharing renewals =
+         * 18 s) and time out cleanly at 18 s whether render is polled first or last. */
+        for render_first in [true, false] {
+            let mut r = watch(since, None, POLL);
+            let (mut c1, mut c2) = (watch(since, None, POLL), watch(since, None, POLL));
+            let cpeer = |h: &HeadWatch, now: u64| peer(
+                SAME_VM, COMPUTE, true, in_budget(h, since, now, 2000, true),
+                in_bounded(h, since, now),
+            );
+            for step in 1..=8u64 {
+                let at = step * 2000;
+                let now = since + at * MS;
+                let want_c = if step <= 4 { Renewal::Execution } else { Renewal::Shared };
+                if render_first {
+                    let sr = shares(false, r.shared, [cpeer(&c1, now), cpeer(&c2, now)]);
+                    eqs!(renew(&mut r, at, 2000, false, sr, None) => Some(Renewal::Shared));
+                    r.next_expiry = now + POLL;
+                }
+                let s1 = shares(true, c1.shared, [cpeer(&c2, now)]);
+                eqs!(renew(&mut c1, at, 2000, true, s1, None) => Some(want_c));
+                c1.next_expiry = now + POLL;
+                let s2 = shares(true, c2.shared, [cpeer(&c1, now)]);
+                eqs!(renew(&mut c2, at, 2000, true, s2, None) => Some(want_c));
+                c2.next_expiry = now + POLL;
+                if !render_first {
+                    let sr = shares(false, r.shared, [cpeer(&c1, now), cpeer(&c2, now)]);
+                    eqs!(renew(&mut r, at, 2000, false, sr, None) => Some(Renewal::Shared));
+                    r.next_expiry = now + POLL;
+                }
+            }
+            let end = since + 18_000 * MS;
+            checks!(
+                !shares(false, r.shared, [cpeer(&c1, end), cpeer(&c2, end)]),
+                !shares(true, c1.shared, [cpeer(&c2, end)]),
+            );
+            eqs!(
+                renew(&mut r, 18_000, 2000, false, false, None) => None,
+                renew(&mut c1, 18_000, 2000, true, false, None) => None,
+            );
+        }
+        /* Both directions, as seen on J700: short compute beside a foreign render that traces
+         * rays, and a short render beside foreign compute that does. The first poll renews the
+         * short head, and one that really hangs still times out. */
         for (short_qid, long_qid, engine) in [(42, 15, RENDER), (21, 43, COMPUTE)] {
             let (short, busy) = (stamp_slot!(short_qid), stamp_slot!(long_qid));
             let (_s, _) = ok!(short.push(engine == RENDER));
             let (_b, stamp) = ok!(busy.push(engine == COMPUTE));
-            checks!(!shares(short.head_long(), [(engine, busy.head_long())]));
+            checks!(!shares(
+                short.head_long(), 0, [peer(FOREIGN, engine, busy.head_long(), true, false)],
+            ));
             busy.set_ray(stamp, true, false);
-            let (long, shared) =
-                (short.head_long(), shares(short.head_long(), [(engine, busy.head_long())]));
+            let (long, shared) = (
+                short.head_long(),
+                shares(
+                    short.head_long(), 0, [peer(FOREIGN, engine, busy.head_long(), true, false)],
+                ),
+            );
             checks!(!long, shared);
             let mut h = HeadWatch::default();
             for n in 1..=14u64 {
@@ -377,6 +513,144 @@ mod suite {
             short.abort_all(ENODATA);
             busy.abort_all(ENODATA);
         }
+    }
+
+    /// Render-first timeout on a VM still collects every distinct in-flight compute context of
+    /// that VM for immediate watchdog ContextKill, without touching idle or foreign slots.
+    #[test] fn test_sksm_timeout_collect_kills() {
+        let mut out: [Option<(u32, u32)>; 8] = [None; 8];
+        let n = fw::collect_sksm_timeout_kills(
+            37,
+            17,
+            [
+                (17, 37, 2, None),        /* timed-out render slot (lower QID, no kill_ctx) */
+                (28, 28, 3, Some(99)),    /* foreign VM compute in flight: must be ignored */
+                (48, 37, 1, Some(10)),    /* hung compute context A on same VM */
+                (49, 37, 2, Some(10)),    /* sibling compute sharing context A: deduplicated */
+                (50, 37, 0, Some(20)),    /* idle compute context on same VM: spared */
+                (51, 37, 1, Some(30)),    /* second hung compute context B on same VM */
+            ],
+            |a, b| a == b,
+            &mut out,
+        );
+        eqs!(n => 2, out[0] => Some((48, 10)), out[1] => Some((51, 30)), out[2] => None);
+        /* Direct compute-slot timeout still collects timed_out_ev even if in_flight dropped. */
+        let mut direct: [Option<(u32, u32)>; 4] = [None; 4];
+        let n2 = fw::collect_sksm_timeout_kills(
+            37,
+            48,
+            [(48, 37, 0, Some(10))],
+            |a, b| a == b,
+            &mut direct,
+        );
+        eqs!(n2 => 1, direct[0] => Some((48, 10)));
+    }
+
+    /// Watchdog ETIMEDOUT marks the timed-out slot so teardown uses the bounded failed-context
+    /// ContextKill path without overriding context-wide G17P ray-traversal sparing or skipping
+    /// scheduler-state release when work finishes draining during graph teardown.
+    #[test] fn test_sksm_timeout_release_failure() {
+        use fw::{sksm_kill_now as kill, KillNow::{Beside as B, Hold as H, Now as N}};
+        use queue::{
+            graph_release as gr, needs_late_scheduler_release as late_rel,
+            sksm_release_failure as agg, GraphRelease as GR, SksmReleaseFailure as F,
+        };
+        const MS: u64 = 1_000_000;
+        let idle = stamp_slot!(48);
+        checks!(!idle.timed_out());
+        idle.time_out_all(ETIMEDOUT);
+        checks!(!idle.timed_out());
+        let (_f1, _) = ok!(idle.push(true));
+        idle.abort_all(EIO);
+        checks!(!idle.timed_out());
+        let (_f2, _) = ok!(idle.push(true));
+        idle.time_out_all(ETIMEDOUT);
+        checks!(idle.timed_out());
+
+        /* Exercise the real context-wide aggregation used by release_held() and Queue::drop:
+         * a traversing compute slot protects its sibling render on G17P (and stays latched via
+         * spared_traversal for stray renders), while M5 never spares traversal. */
+        let trav_slot = stamp_slot!(49);
+        let (_ft, ts) = ok!(trav_slot.push(true));
+        trav_slot.set_ray(ts, true, true);
+        trav_slot.time_out_all(ETIMEDOUT);
+        let rend_slot = stamp_slot!(17);
+        let (_fr, _) = ok!(rend_slot.push(false));
+        rend_slot.time_out_all(ETIMEDOUT);
+        let timeout_trav = agg(
+            false,
+            [false],
+            [trav_slot.timed_out(), rend_slot.timed_out()],
+            [trav_slot.traversal_running(), false],
+            false,
+        );
+        let stray_after_spare = agg(false, [], [rend_slot.timed_out()], [false], true);
+        let m5_trav = agg(
+            true, [false], [trav_slot.timed_out()], [trav_slot.traversal_running()], true,
+        );
+        let timeout_only = agg(false, [false], [idle.timed_out()], [false], false);
+        let fault_trav = agg(false, [true], [false], [trav_slot.traversal_running()], false);
+        eqs!(
+            timeout_trav => F { compute_fault: false, timed_out: true, traversal: true },
+            stray_after_spare => F { compute_fault: false, timed_out: true, traversal: true },
+            m5_trav => F { compute_fault: false, timed_out: true, traversal: false },
+            timeout_only => F { compute_fault: false, timed_out: true, traversal: false },
+            fault_trav => F { compute_fault: true, timed_out: false, traversal: true },
+        );
+        checks!(
+            !F::NONE.kill_urgent(),
+            timeout_only.kill_urgent(),
+            timeout_trav.kill_urgent(),
+            fault_trav.kill_urgent(),
+        );
+        /* Timed-out non-M5 context kills immediately beside foreign render (e.g. compositor)
+         * and is bounded to SKSM_KILL_WAIT_LIMIT_NS (5 s) beside foreign compute. */
+        let u = timeout_only.kill_urgent();
+        eqs!(
+            kill(false, u, false, true, false, 0, true, false) => N,
+            kill(false, u, true, false, false, 4_999 * MS, true, false) => H,
+            kill(false, u, true, false, false, 5_000 * MS, true, false) => B,
+            kill(false, u, true, false, false, 0, true, true) => B,
+        );
+        /* Both the traversing compute slot and its undrained render sibling on the same G17P
+         * SksmContext stay kill: false unless a hardware compute fault occurred. */
+        eqs!(
+            gr(true, false, false, false, false, timeout_trav.compute_fault, timeout_trav.traversal)
+                => GR::Quarantine { kill: false },
+            gr(true, false, false, false, false, stray_after_spare.compute_fault,
+                stray_after_spare.traversal) => GR::Quarantine { kill: false },
+            gr(true, false, false, false, false, fault_trav.compute_fault, fault_trav.traversal)
+                => GR::Quarantine { kill: true },
+            gr(true, false, true, false, false, timeout_only.compute_fault, timeout_only.traversal)
+                => GR::Release,
+            gr(true, false, false, false, false, timeout_only.compute_fault, timeout_only.traversal)
+                => GR::Quarantine { kill: true },
+        );
+        /* Work draining after release_context() but during release_sksm_compute() leaves every
+         * graph released (quarantined_any = false) with ctx neither killed, poisoned nor released:
+         * late scheduler-state release must still run so the page is not recycled live. */
+        checks!(
+            late_rel(true, true, false, false, false, false),
+            !late_rel(false, true, false, false, false, false),
+            !late_rel(true, false, false, false, false, false),
+            !late_rel(true, true, true, false, false, false),
+            !late_rel(true, true, false, true, false, false),
+            !late_rel(true, true, false, false, true, false),
+            !late_rel(true, true, false, false, false, true),
+        );
+        /* Re-sampling across sequential graph releases clears stale traversal once the traversing
+         * compute graph drains cleanly (spared_traversal = false) so a hung render still kills,
+         * while latching a mid-drain compute fault keeps later graphs on the faulted kill path. */
+        let after_clean_comp = agg(false, [false], [true], [false], false);
+        let after_mid_fault = agg(false, [true], [true], [false], true);
+        eqs!(
+            after_clean_comp => F { compute_fault: false, timed_out: true, traversal: false },
+            after_mid_fault => F { compute_fault: true, timed_out: true, traversal: true },
+            gr(true, false, false, false, false, after_clean_comp.compute_fault,
+                after_clean_comp.traversal) => GR::Quarantine { kill: true },
+            gr(true, false, false, false, false, after_mid_fault.compute_fault,
+                after_mid_fault.traversal) => GR::Quarantine { kill: true },
+        );
     }
 
     #[test] fn test_g17p_progress_rule_j700_row() {

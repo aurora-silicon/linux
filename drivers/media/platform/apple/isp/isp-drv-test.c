@@ -818,6 +818,8 @@ static void isp_test_t8103_capture_controls(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_isp_has_power_line_freq(isp));
 	KUNIT_EXPECT_TRUE(test, apple_isp_has_sharpness(isp));
 	KUNIT_EXPECT_TRUE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_TRUE(test, apple_isp_has_wb(isp));
+	KUNIT_EXPECT_TRUE(test, apple_isp_has_lock_3a(isp));
 	KUNIT_EXPECT_TRUE(test, apple_isp_has_live_ctrls(isp));
 	KUNIT_EXPECT_EQ(test, isp->hw->fw_idle_ms, 5000U);
 
@@ -827,6 +829,8 @@ static void isp_test_t8103_capture_controls(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_isp_has_power_line_freq(isp));
 	KUNIT_EXPECT_FALSE(test, apple_isp_has_sharpness(isp));
 	KUNIT_EXPECT_FALSE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_wb(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_lock_3a(isp));
 	KUNIT_EXPECT_FALSE(test, apple_isp_has_live_ctrls(isp));
 
 	isp->hw = &apple_isp_hw_t8112;
@@ -834,10 +838,14 @@ static void isp_test_t8103_capture_controls(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_isp_has_power_line_freq(isp));
 	KUNIT_EXPECT_FALSE(test, apple_isp_has_sharpness(isp));
 	KUNIT_EXPECT_FALSE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_wb(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_lock_3a(isp));
 	KUNIT_EXPECT_FALSE(test, apple_isp_has_live_ctrls(isp));
 
 	isp->hw = &apple_isp_hw_t8132;
 	KUNIT_EXPECT_FALSE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_wb(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_lock_3a(isp));
 	KUNIT_EXPECT_FALSE(test, apple_isp_has_live_ctrls(isp));
 }
 

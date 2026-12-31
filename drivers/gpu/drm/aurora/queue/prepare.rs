@@ -744,7 +744,9 @@ impl Queue {
             )?;
             if let Built::Returned(sc) = built {
                 let qid = sc.qid;
-                if self.release_sksm_compute(sc, &self.stamp_slot, &mut None, false) {
+                if self.release_sksm_compute(
+                    sc, &self.stamp_slot, &mut None, &mut SksmReleaseFailure::NONE,
+                ) {
                     let _ = self.qid.compare_exchange(
                         qid, NO_QID, Ordering::AcqRel, Ordering::Acquire,
                     );
@@ -792,7 +794,9 @@ impl Queue {
                 },
             )?;
             if let Built::Returned(sr) = built {
-                if self.release_sksm_render(sr, &self.render_stamp_slot, &mut None, false) {
+                if self.release_sksm_render(
+                    sr, &self.render_stamp_slot, &mut None, SksmReleaseFailure::NONE,
+                ) {
                     self.vm.note_quarantine();
                 }
             }
@@ -926,7 +930,9 @@ impl Queue {
                                 (Some(sib), true)
                             };
                             if let Some(mut sib) = rejected {
-                                self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim, false);
+                                self.release_sksm_render(
+                                    sib.graph, &sib.slot, &mut sib.claim, SksmReleaseFailure::NONE,
+                                );
                             }
                             if failed {
                                 self.unclaim_render_sibling_if_unclaimed();
@@ -2439,7 +2445,9 @@ impl Queue {
     }
     pub(super) fn unbuild_compute_sibling(&self, mut sib: ComputeSibling) {
         let qid = sib.graph.qid;
-        if !self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim, false) {
+        if !self.release_sksm_compute(
+            sib.graph, &sib.slot, &mut sib.claim, &mut SksmReleaseFailure::NONE,
+        ) {
             self.fw.free_qid(qid);
         }
     }
