@@ -109,6 +109,8 @@ def main():
         ('m4', 'm4-power-gate', m4.gate, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-ext-wake', m4.ext_wake, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-ext-qualify', m4.ext_qualify, ((),), ('-Wno-unused-function',)),
+        ('m4', 'm4-buffer-lock', m4.buffers, ((),), ('-Wno-unused-function',)),
+        ('m4', 'm4-cold-restart-failure', m4.cold_failed, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-dart-consumer', m4.dart, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-panel-timing', m4.timing, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('m4', 'm4-abi-panel-split', m4.abi_panel_split, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),

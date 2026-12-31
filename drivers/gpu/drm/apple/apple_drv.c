@@ -110,6 +110,8 @@ struct apple_drm_private {
 	/* The notifier's output restore, run outside apple_drm_pm_lock. */
 	struct work_struct pm_resume_work;
 	bool hib_thaw_skipped;
+	/* After a cold restore: pm_resume_work starts the external outputs' sessions again. */
+	bool ext_cold;
 	/* See apple_drm_ioctl() and apple_drm_hold_check(). */
 	struct apple_drm_hold hold;
 };
@@ -4738,10 +4740,69 @@ static int apple_platform_thaw(struct device *dev)
 	return apple_platform_resume(dev);
 }
 
+/* Whether a T8132 panel waits for the PMP; with @restart, start its session now. */
+static bool apple_drm_m4_cold(struct apple_drm_private *apple, bool restart)
+{
+	struct drm_crtc *crtc;
+	bool cold = false;
+
+	drm_for_each_crtc(crtc, &apple->drm) {
+		struct apple_dcp *dcp;
+
+		if (t8132_ext_crtc(crtc))
+			continue;
+		dcp = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+		if (!iomfb_is_m4(dcp) || !iomfb_m4_cold_pending(dcp))
+			continue;
+		cold = true;
+		if (restart)
+			iomfb_m4_cold_restart(dcp);
+	}
+	return cold;
+}
+
+/*
+ * A T8132 session that was started again shows its startup surface. The replay puts a
+ * frame there for a CRTC that is on. One that was off when the image was made gets
+ * nothing: power its panel down, or it stays lit and refuses the next system sleep.
+ */
+static void apple_drm_m4_cold_blank(struct apple_drm_private *apple)
+{
+	struct drm_crtc *crtc;
+
+	drm_for_each_crtc(crtc, &apple->drm) {
+		struct apple_dcp *dcp;
+		bool active;
+		int ret;
+
+		if (t8132_ext_crtc(crtc))
+			continue;
+		dcp = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+		if (!iomfb_is_m4(dcp))
+			continue;
+		drm_modeset_lock(&crtc->mutex, NULL);
+		active = crtc->state && crtc->state->active;
+		drm_modeset_unlock(&crtc->mutex);
+		if (active)
+			continue;
+		ret = iomfb_m4_blank(dcp);
+		if (ret)
+			dev_warn(apple->drm.dev, "panel not powered down after the restore: %d\n",
+				 ret);
+	}
+}
+
 static int apple_platform_restore(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
+	/* The PMP is restored at PM_POST_HIBERNATION: the outputs come back after it. */
+	if (apple && !apple->aborted &&
+	    (apple_drm_m4_cold(apple, false) || t8132_ext_drm_cold(false))) {
+		apple->hib_thaw_skipped = true;
+		apple_drm_hold_set(&apple->hold, &apple->drm, true);
+		return 0;
+	}
 	if (apple) {
 		apple->hib_thaw_skipped = false;
 		apple_drm_hold_set(&apple->hold, &apple->drm, false);
@@ -4792,12 +4853,31 @@ static void apple_drm_pm_resume_work(struct work_struct *work)
 #ifdef CONFIG_HIBERNATION
 	/* The image was not entered, or was written and the power-off did not come. */
 	if (apple->hib_thaw_skipped) {
+		bool cold;
+
 		apple->hib_thaw_skipped = false;
+		cold = apple_drm_m4_cold(apple, true);
 		/* T6040 and T6041 commit there, without a suspended state. */
 		WRITE_ONCE(apple->hold.owner, current);
 		apple_platform_resume(apple->drm.dev);
 		WRITE_ONCE(apple->hold.owner, NULL);
+		if (cold)
+			apple_drm_m4_cold_blank(apple);
 		apple_drm_hold_set(&apple->hold, &apple->drm, false);
+	}
+	/*
+	 * The panel is back: now the external ones, then what the notifier left.
+	 * Programs run meanwhile, as before the replay after a deep sleep: the
+	 * outputs are still in the sleep. The resume above kept their CRTCs, whose
+	 * modes are checked against the list from before the sleep; an enable or
+	 * disable does nothing yet, a frame is refused, and hotplugs are held. The
+	 * replay then takes the state that is current. The DCPs take seconds to
+	 * start, which the panel does not have to wait for.
+	 */
+	if (apple->ext_cold) {
+		apple->ext_cold = false;
+		t8132_ext_drm_cold(true);
+		t8132_ext_drm_pm_event(PM_POST_HIBERNATION);
 	}
 #endif
 	if (apple->dark_held) {
@@ -4809,15 +4889,36 @@ static void apple_drm_pm_resume_work(struct work_struct *work)
 static int apple_drm_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
 	struct apple_drm_private *apple;
-	int ret;
+	bool ext_cold = false;
+	int ret = NOTIFY_DONE;
 
 	/* No restore queued by the last PM_POST_SUSPEND overlaps the next transition. */
 	if (action == PM_SUSPEND_PREPARE || action == PM_HIBERNATION_PREPARE ||
 	    action == PM_RESTORE_PREPARE)
 		flush_workqueue(apple_drm_pm_wq);
 
+	/*
+	 * External outputs whose sessions start again first: their replay waits
+	 * for that, after the panel (apple_drm_pm_resume_work()).
+	 */
+	if (IS_ENABLED(CONFIG_HIBERNATION) && action == PM_POST_HIBERNATION &&
+	    t8132_ext_drm_cold(false)) {
+		mutex_lock(&apple_drm_pm_lock);
+		list_for_each_entry(apple, &apple_drm_pm_list, pm_node) {
+			if (apple->hib_thaw_skipped && !ext_cold) {
+				apple->ext_cold = true;
+				ext_cold = true;
+			}
+		}
+		mutex_unlock(&apple_drm_pm_lock);
+	}
 	/* The T8132 external outputs' sleep handling (a no-op without them). */
-	ret = t8132_ext_drm_pm_event(action);
+	if (!ext_cold) {
+		/* No panel to wait for: their sessions start here. */
+		if (IS_ENABLED(CONFIG_HIBERNATION) && action == PM_POST_HIBERNATION)
+			t8132_ext_drm_cold(true);
+		ret = t8132_ext_drm_pm_event(action);
+	}
 	if (action != PM_POST_SUSPEND && action != PM_POST_HIBERNATION)
 		return ret;
 
