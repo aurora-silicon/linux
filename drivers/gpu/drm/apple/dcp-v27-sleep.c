@@ -1249,6 +1249,11 @@ static int dcp_v27_sleep_endpoints_check(struct apple_dcp *dcp)
  */
 static int dcp_v27_sleep_endpoints_open(struct apple_dcp *dcp)
 {
+	/* The sleep handshake needs the DISP0 ring, but has no iBoot display client. */
+	static const struct apple_epic_service_ops disp0[] = {
+		{ .name = "disp0-service", .announce_only = true },
+		{}
+	};
 	static const struct apple_epic_service_ops no_services[] = { {} };
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
 	struct apple_dcp_afkep *ep;
@@ -1272,7 +1277,9 @@ static int dcp_v27_sleep_endpoints_open(struct apple_dcp *dcp)
 			if (!s->ext_wq)
 				return -ENOMEM;
 		}
-		if (served)
+		if (id == DISP0_ENDPOINT)
+			ops = disp0;
+		else if (served)
 			ops = dcp_v27_ext_services;
 		else if (ext && id == AV_AUDIO_ENDPOINT_DESKTOP)
 			ops = dcp_v27_ext_av_services;
