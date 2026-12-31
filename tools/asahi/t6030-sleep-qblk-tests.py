@@ -10,11 +10,16 @@ import sys
 
 MUTATIONS = {
     "pcie-dart-offset": (
-        '\tt6030.qblk[T6030_QBLK_PCIE_DART0] = t6030_map_phandle(s, "apple,pcie-darts", 0);\n'
-        '\tt6030.qblk[T6030_QBLK_PCIE_DART1] = t6030_map_phandle(s, "apple,pcie-darts", 1);',
+        '\n'.join(
+            f'\tt6030.qblk[T6030_QBLK_PCIE_DART{i}] =\n'
+            f'\t\tt6030_map_phandle_med(s, "apple,pcie-darts", {i},\n'
+            f'\t\t\t\t      &t6030.qblk_mediated[T6030_QBLK_PCIE_DART{i}]);'
+            for i in range(2)
+        ),
         '\tfor (i = 0; i < 2; i++)\n'
         '\t\tt6030.qblk[T6030_QBLK_PCIE_DART0 + i] =\n'
-        '\t\t\tt6030_map_phandle(s, "apple,pcie-darts", i);',
+        '\t\t\tt6030_map_phandle_med(s, "apple,pcie-darts", i,\n'
+        '\t\t\t\t\t      &t6030.qblk_mediated[T6030_QBLK_PCIE_DART0 + i]);',
     ),
 }
 

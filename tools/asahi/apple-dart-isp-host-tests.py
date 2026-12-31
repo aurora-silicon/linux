@@ -84,6 +84,8 @@ CONSTANTS = (
 
 FUNCTIONS = (
     "apple_dart_hw_disable_dma",
+    "apple_dart_invalidate_each_stream",
+    "apple_dart_hw_write_ttbr_retry",
     "apple_dart_hw_clear_ttbr",
     "apple_dart_hw_clear_all_ttbrs",
     "apple_dart_hw_apply_remaps",
@@ -129,12 +131,21 @@ typedef u64 dma_addr_t;
 #define PTR_ERR(p) ((int)(intptr_t)(p))
 #define kfree(p) free(p)
 #define APPLE_DART_WRITER_CLOSED 2
+#define WARN_ON_ONCE(x) ((x) ? (abort(), true) : false)
 
 #define bitmap_zero(p, n) memset((p), 0, BITS_TO_LONGS(n) * sizeof(unsigned long))
 #define __set_bit(n, p) ((p)[(n) / 64] |= BIT((n) % 64))
 #define for_each_set_bit(b, map, n) \
 	for ((b) = 0; (b) < (int)(n); (b)++) \
 		if ((map)[(b) / 64] & BIT((b) % 64))
+
+static bool bitmap_empty(const unsigned long *map, unsigned int n)
+{
+	int bit;
+	for_each_set_bit(bit, map, n)
+		return false;
+	return true;
+}
 
 #define dev_err(dev, fmt, ...) ((void)(dev), errors_logged++)
 #define dev_dbg(dev, fmt, ...) ((void)(dev))
@@ -157,8 +168,10 @@ struct device_link {
 	bool active;
 };
 struct iommu_device { int unused; };
+struct iommu_group { int unused; };
 struct device {
 	void *iommu_priv;
+	struct iommu_group *iommu_group;
 	bool has_fwspec;
 	bool registered;
 };
@@ -194,6 +207,14 @@ struct apple_dart {
 	unsigned int version;
 	int num_streams;
 	bool locked;
+	bool gl2_has_remap;
+	bool gl2_unmediated;
+	bool gl2_tlbi_pending;
+	bool live_mtp;
+	uint16_t managed_sids;
+	struct device *m5_sleep_owner;
+	bool commands_gated;
+	bool pmp_wake_gated;
 	bool isp_host;
 	bool isp_sleep_lost;
 	bool full_errors;
@@ -208,7 +229,22 @@ struct apple_dart {
 	bool state_saved;
 	int lock;
 	struct device *sid2dev[DART_MAX_STREAMS];
+	unsigned int sid_users[DART_MAX_STREAMS];
 };
+
+static int apple_dart_groups_lock;
+
+static void mutex_lock(int *lock)
+{
+	assert(!*lock);
+	*lock = 1;
+}
+
+static void mutex_unlock(int *lock)
+{
+	assert(*lock);
+	*lock = 0;
+}
 
 static int *guard_enter(int *lock)
 {
@@ -251,6 +287,21 @@ static void apple_dart_writel(struct apple_dart *dart, u32 val, u32 offset)
 {
 	assert(offset + sizeof(u32) <= sizeof(dart->regs));
 	writel(val, dart->regs + offset);
+}
+
+/* The ISP host fixture models direct register writes without GL2 mediation. */
+static bool apple_gl2_dma_dart_active(void) { return false; }
+
+static int apple_dart_writel_checked(struct apple_dart *dart, u32 val, u32 offset)
+{
+	apple_dart_writel(dart, val, offset);
+	return 0;
+}
+
+static int apple_dart_writel_checked_quiet_eagain(struct apple_dart *dart,
+						  u32 val, u32 offset)
+{
+	abort();
 }
 
 static bool apple_dart_is_locked(struct apple_dart *dart)
@@ -464,6 +515,7 @@ static void test_runtime_restore_preserves_secure_sids(const struct apple_dart_h
 static void test_probe_managed_links(void)
 {
 	struct device isp_dev = { .has_fwspec = true, .registered = true };
+	struct iommu_group group = { 0 };
 	struct device d0_dev = { 0 }, d1_dev = { 0 }, d2_dev = { 0 };
 	struct apple_dart d0 = { .dev = &d0_dev, .isp_host = true };
 	struct apple_dart d1 = { .dev = &d1_dev, .isp_host = true, .num_streams = 16 };
@@ -521,7 +573,11 @@ static void test_probe_managed_links(void)
 	for (int i = 0; i < 3; i++)
 		assert(sim_links[i].flags == DL_FLAG_PM_RUNTIME);
 
+	/* The IOMMU core grouped the successfully probed device before release. */
+	isp_dev.iommu_group = &group;
+	d1.sid_users[6] = 1;
 	apple_dart_release_device(&isp_dev);
+	assert(!apple_dart_groups_lock && !d1.sid_users[6]);
 	assert(!d1.sid2dev[6]);
 	assert(sim_link_del_calls == 0);
 	assert(sim_link_remove_calls == 0);

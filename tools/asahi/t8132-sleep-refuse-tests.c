@@ -45,7 +45,7 @@ struct apple_sleep {
 	struct device *dev;
 	bool untested, dry_run, apcie_ports_unowned;
 	bool apcie_port_stopped, usb_down_ran, smc_woke_alone, smc_lid_wake_alone;
-	bool wd1_saved, mbox_lost;
+	bool wd1_saved, mbox_lost, ptmon_s2r;
 	u32 wd1_saved_ctl, wd1_saved_bite;
 	char *wdt;
 };
@@ -70,8 +70,11 @@ static bool apcie_ports_host_owned, enclave_bound;
 static bool sleep_debug_link_cut, sleep_deep_requested, sleep_untested_commit;
 static int sleep_lid_closed, sleep_radio_woke;
 static bool sleep_smc_woke_alone, sleep_plug_unconfirmed;
-static int sleep_cpus_awake;
-static const int *cpu_online_mask;
+struct cpumask { unsigned long bits; };
+static struct cpumask sleep_cpus_awake;
+static const struct cpumask online = { .bits = 0x15 };
+static const struct cpumask *cpu_online_mask = &online;
+static int resume_summaries;
 static int apple_sleep_wdt_lock;
 static bool apple_sleep_wd2_owned, via_firmware, ans_open;
 static ktime_t apple_sleep_wd2_deadline;
@@ -89,7 +92,7 @@ static bool panel_dark;
 
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
-#define cpumask_copy(d, s) ((void)(d), (void)(s))
+#define cpumask_copy(d, s) (*(d) = *(s))
 #define dev_info(d, ...) ((void)(d), printf(__VA_ARGS__))
 #define dev_warn(d, ...) ((void)(d), printf(__VA_ARGS__))
 #define dev_err(d, ...) ((void)(d), errors++, printf(__VA_ARGS__))
@@ -178,6 +181,13 @@ static void sleep_v27_scope_end(void)
 {
 }
 
+static void apple_gl2_ptmon_log_resume_summary(const struct cpumask *awake)
+{
+	assert(awake == &sleep_cpus_awake && awake->bits == cpu_online_mask->bits);
+	assert(!ans_open && !apple_sleep_wd2_owned && ops_begun == ops_ended);
+	resume_summaries++;
+}
+
 /* The host's probe: one port's preparation or DART that fails, and the actions it leaves. */
 static int fail_prepare, fail_dart, fail_group, fail_action;
 static int prepared, darts;
@@ -263,6 +273,7 @@ static void boot(void)
 	via_firmware = ans_open = apple_sleep_wd2_owned = false;
 	apple_sleep_wd2_deadline = 0;
 	armed = disarmed = pins_saved = ops_begun = ops_ended = errors = 0;
+	resume_summaries = 0;
 	memset(&host, 0, sizeof(host));
 	host.hw = &t8132_hw;
 	host.ports = PORTS;
@@ -293,11 +304,15 @@ static void pcie_remove(void)
 /* What suspend_devices_and_enter() does around a sleep that .begin refuses, or doesn't. */
 static int enter(suspend_state_t state)
 {
+	bool ptmon_sleep = state == PM_SUSPEND_MEM && apple_sleep->ptmon_s2r;
+	int before = resume_summaries;
 	int ret;
 
 	via_firmware = false;
+	sleep_cpus_awake.bits = 0;
 	ret = apple_sleep_begin(state);
 	apple_sleep_end();
+	assert(resume_summaries == before + (ptmon_sleep && !ret));
 	return ret;
 }
 
@@ -447,12 +462,27 @@ static void test_panel(void)
 	admitted();
 }
 
+/* J715 uses a managed radio host. Only an admitted firmware sleep reports the CPUs. */
+static void test_ptmon_summary(void)
+{
+	boot();
+	host.managed_sids = true;
+	sleep_probe(&t8132, true);
+	the_sleep.ptmon_s2r = true;
+	panel_dark = true;
+	refused();
+	panel_dark = false;
+	admitted();
+	assert(resume_summaries == 1);
+}
+
 int main(void)
 {
 	test_registered();
 	test_unregistered();
 	test_untouched();
 	test_panel();
+	test_ptmon_summary();
 	puts("T8132 deep-sleep refusal: PASS");
 	return 0;
 }

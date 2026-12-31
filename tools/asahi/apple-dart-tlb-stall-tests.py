@@ -32,12 +32,12 @@ FUNCTIONS = ('apple_dart_display_scanout', 'apple_dart_t8110_tlb_settled',
 OPTIONAL = {'apple_dart_display_scanout', 'apple_dart_t8110_tlb_settled',
             'apple_dart_t8110_tlb_wait'}
 DEFINES = ('DART_T8110_TLB_CMD', 'DART_T8110_TLB_CMD_BUSY', 'DART_T8110_TLB_CMD_OP',
-           'DART_T8110_TLB_CMD_OP_FLUSH_SID', 'DART_T8110_TLB_CMD_OP_FLUSH_UNLOCK',
+           'DART_T8110_TLB_CMD_OP_FLUSH_ALL', 'DART_T8110_TLB_CMD_OP_FLUSH_SID', 'DART_T8110_TLB_CMD_OP_FLUSH_UNLOCK',
            'DART_T8110_TLB_CMD_V2', 'DART_T8110_TLB_CMD_RANGE', 'DART_T8110_TLB_CMD_STT',
            'DART_T8110_TLB_START', 'DART_T8110_TLB_END', 'DART_T8110_FLUSH_BUSY_TIMEOUT',
            'DART_T8110_FLUSH_STALL_TIMEOUT', 'DART_T8110_FLUSH_STALL_POLL',
            'DART_T8110_TLB_CMD_STREAM', 'DART_T8110_CTC_FLUSH')
-OPTIONAL_DEFINES = {'DART_T8110_FLUSH_STALL_TIMEOUT', 'DART_T8110_FLUSH_STALL_POLL'}
+OPTIONAL_DEFINES = {'DART_T8110_TLB_CMD_OP_FLUSH_ALL', 'DART_T8110_FLUSH_STALL_TIMEOUT', 'DART_T8110_FLUSH_STALL_POLL'}
 CASES = ('fast', 'stall-after', 'stall-before', 'stuck', 'no-handoff', 'not-scanout',
          'not-range', 'ctc-flush', 'sleep-listed', 'superseded', 'gated', 'pmp-gated',
          'two-streams')
@@ -128,6 +128,15 @@ static void apple_dart_writel(struct apple_dart *dart, u32 value, u32 offset)
 	} else {
 		assert(!"unexpected register write");
 	}
+}
+
+static bool reject_command;
+static int apple_dart_writel_checked(struct apple_dart *dart, u32 value, u32 offset)
+{
+	if (reject_command && offset == DART_T8110_TLB_CMD)
+		return -EIO;
+	apple_dart_writel(dart, value, offset);
+	return 0;
 }
 
 static void udelay(unsigned long us)
@@ -320,7 +329,14 @@ int main(int argc, char **argv)
 	int ret;
 
 	reset(true);
-	if (!strcmp(c, "fast")) {
+	if (!strcmp(c, "reject-command")) {
+		reject_command = true;
+		assert(range() == -EIO);
+		assert(!commands && !dart.lock && !busy());
+		reject_command = false;
+		assert(!range() && commands == 1);
+		check_range_command(0, 0);
+	} else if (!strcmp(c, "fast")) {
 		/* An engine that answers at once: one command, the lock never let go mid-way. */
 		assert(!range());
 		assert(commands == 1 && lock_drops == 1 && !errors_logged && !infos_logged);
@@ -678,7 +694,10 @@ def main():
         source.write_text(code)
         subprocess.run(['cc', '-std=gnu11', '-O1', '-Wall', '-Werror', '-Wno-unused-function',
                         '-Wno-unused-variable', str(source), '-o', str(binary)], check=True)
-        for case in args.case or CASES + (('scanout-dt',) if tree else ()):
+        cases = CASES
+        if 'apple_dart_writel_checked(' in '\n'.join(bodies):
+            cases += ('reject-command',)
+        for case in args.case or cases + (('scanout-dt',) if tree else ()):
             run = subprocess.run([str(binary), case], capture_output=True, text=True)
             sys.stdout.write(run.stdout)
             sys.stdout.write(run.stderr)
