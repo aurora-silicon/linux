@@ -132,6 +132,14 @@ ASAHI_TESTS = {
     'drm-feature-bits-tests.py': [([], PASS)] + mutations(
         '--mutation', ('aurora-bit33-collision', 'asahi-enum-macro-collision',
                        'out-of-range', 'nonsingle-bit'), []),
+    'asahi-legacy-cooling-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-cooling-unregister',
+                                   'gate-stats-on-export',
+                                   'ignore-cooling-in-ceiling',
+                                   'allow-nonmonotonic-table',
+                                   'drop-idle-decay',
+                                   'round-up-power-to-state',
+                                   'clobber-sample-owner'), out()),
     'agx-coexistence-tests.py': [([], PASS)],
     'amdgpu-vcn-rlc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-vcn-header-bounds', 'drop-rlc-csb-enomem'), out()),
@@ -1858,7 +1866,9 @@ ASAHI_TESTS = {
                                    'drop-sleep-tested', 'drop-pcie-axi2af', 'drop-pmp-dart-dapf'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8103-j313-thermal-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
-        + mutations('--mutation', ('drop-cooling-cells', 'drop-sensor-cells',
+        + mutations('--mutation', ('drop-cooling-cells', 'drop-gpu-cooling-cells',
+                                   'drop-gpu-map', 'wrong-gpu-weight',
+                                   'drop-sensor-cells',
                                    'wrong-sensor-index', 'drop-sustainable-power',
                                    'drop-integral-tc', 'wrong-polling-delay',
                                    'wrong-polling-delay-passive', 'wrong-e-cap',
