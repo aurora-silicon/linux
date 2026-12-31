@@ -53,6 +53,7 @@ static const u32 ave_known_text_crc[] = {
 	AVE_FW_TEXT_CRC_T8122_26B123, /* encoder firmware macOS 27.2 26B123 / T8122 */
 	AVE_FW_TEXT_CRC_T6030_26B123, /* encoder firmware macOS 27.2 26B123 / T6030 */
 	AVE_FW_TEXT_CRC_T6031_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T6031 */
+	AVE_FW_TEXT_CRC_T6020_26B123, /* encoder firmware macOS 27.2 26B123 / T6020 */
 	AVE_FW_TEXT_CRC_T8112_26B123, /* encoder firmware macOS 27.2 26B123 / T8112 */
 	AVE_FW_TEXT_CRC_T8103_26B123, /* encoder firmware 9013.55.1, macOS 27.2 / T8103 */
 	AVE_FW_TEXT_CRC_T6000_26B123, /* encoder firmware macOS 27.2 26B123 / T6000 */
@@ -509,21 +510,23 @@ int ave_fw_probe(struct ave_dev *ave)
 			platform_get_resource_byname(pdev, IORESOURCE_MEM, "codec");
 
 		if (!codec_res)
-			return dev_err_probe(dev, -ENODEV,
+			return dev_err_probe(dev, -EINVAL,
 					     "missing T6031 codec resource\n");
 		ret = ave_t6031_check_resources(codec_res->start, ave->n_darts,
 						ave->dart_phys,
 						ave->dart_map_err);
 		if (ret < 0)
-			return dev_err_probe(dev, ret,
+			return dev_err_probe(dev, -EINVAL,
 					     "unexpected T6031 engine resources (codec %pa, %u DARTs)\n",
 					     &codec_res->start, ave->n_darts);
 		ave->engine_index = ret;
 	}
 
 	if (of_count_phandle_with_args(dev->of_node, "memory-region", NULL) !=
-	    2)
-		return dev_err_probe(dev, -ENODEV, "no preloaded firmware\n");
+	    2) {
+		dev_info(dev, "no preloaded firmware\n");
+		return -ENODEV;
+	}
 
 	ret = ave_fw_segment(ave, 0, &ave->text);
 	if (!ret)
@@ -538,18 +541,21 @@ int ave_fw_probe(struct ave_dev *ave)
 	if (ave->variant->build_count) {
 		build = ave_fw_find_build(ave->variant, ave->text.size,
 					  ave->data.size, 0);
-		if (!build)
-			return dev_err_probe(dev, -EINVAL,
-					     "unexpected firmware segment sizes (TEXT %#zx DATA %#zx)\n",
-					     ave->text.size, ave->data.size);
+		if (!build) {
+			dev_info(dev,
+				 "unexpected firmware segment sizes (TEXT %#zx DATA %#zx)\n",
+				 ave->text.size, ave->data.size);
+			return -ENODEV;
+		}
 		want_crc = build->text_crc;
 	} else if (!ave->variant->boot_qualified && !ave->variant->fw_text_size) {
 		/* A probe-only variant that pins no build takes any segment sizes. */
 	} else if (!ave_fw_sizes_match(ave->variant, ave->text.size,
 				       ave->data.size)) {
-		return dev_err_probe(dev, -EINVAL,
-				     "unexpected firmware segment sizes (TEXT %#zx DATA %#zx)\n",
-				     ave->text.size, ave->data.size);
+		dev_info(dev,
+			 "unexpected firmware segment sizes (TEXT %#zx DATA %#zx)\n",
+			 ave->text.size, ave->data.size);
+		return -ENODEV;
 	}
 	if ((ave->text.phys < ave->data.phys + ave->data.size &&
 	     ave->data.phys < ave->text.phys + ave->text.size) ||
@@ -580,17 +586,23 @@ int ave_fw_probe(struct ave_dev *ave)
 	if (ret)
 		return ret;
 	ret = ave_fw_dt_crc(ave, "aurora,ave-text-crc32", &want);
-	if (ret || text_crc != want)
-		return dev_err_probe(dev, -ENODEV,
-				     "firmware text differs from loader CRC\n");
+	if (ret || text_crc != want) {
+		dev_warn(dev, "firmware text differs from loader CRC\n");
+		return -ENODEV;
+	}
 	ret = ave_fw_text_id(ave, build, &text_crc);
+	if (ret == -ENODEV) {
+		dev_warn(dev, "firmware text link cell is not the DATA address\n");
+		return -ENODEV;
+	}
 	if (ret)
 		return dev_err_probe(dev, ret,
-				     "firmware text link cell is not the DATA address\n");
+				     "firmware text link cell check failed\n");
 	if (ave_fw_needs_data_alias(ave) &&
-	    !ave_fw_range_valid(ave->data_alias, ave->data.size))
-		return dev_err_probe(dev, -ENODEV,
-				     "firmware DATA alias is missing or invalid\n");
+	    !ave_fw_range_valid(ave->data_alias, ave->data.size)) {
+		dev_warn(dev, "firmware DATA alias is missing or invalid\n");
+		return -ENODEV;
+	}
 	known |= ave_fw_known_crc(text_crc);
 	if (build) {
 		const struct ave_fw_build *same_size =
@@ -602,10 +614,11 @@ int ave_fw_probe(struct ave_dev *ave)
 			want_crc = build->text_crc;
 		}
 	}
-	if (!known || (want_crc && text_crc != want_crc))
-		return dev_err_probe(dev, -ENODEV,
-				     "unsupported firmware (text CRC %08x)\n",
-				     text_crc);
+	if (!known || (want_crc && text_crc != want_crc)) {
+		dev_info(dev, "unsupported firmware (text CRC %08x)\n",
+			 text_crc);
+		return -ENODEV;
+	}
 	ave->text_crc = text_crc;
 	ave->layout = ave_layout_for_crc(text_crc);
 	if (build)
@@ -625,8 +638,8 @@ int ave_fw_probe(struct ave_dev *ave)
 	 */
 	ret = ave_fw_dt_crc(ave, "aurora,ave-data-crc32", &want);
 	if (ret || data_crc != want) {
-		ret = dev_err_probe(dev, -ENODEV,
-				    "firmware data is not in its boot state\n");
+		dev_warn(dev, "firmware data is not in its boot state\n");
+		ret = -ENODEV;
 		goto free_data;
 	}
 

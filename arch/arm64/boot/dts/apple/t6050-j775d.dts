@@ -192,6 +192,9 @@
 		 * the N1's ROM stage.
 		 */
 		reset-gpios = <&pinctrl_ap 80 GPIO_ACTIVE_LOW>;
+		/* pci-bridge0 function-warm_reset, same N1 sequence as J716c. */
+		apple,function-warm-reset = <&smc 0x62706c69 0x1000000>;
+		apple,warm-reset-writes = <0x00010001 17000>, <0x00010001 20000>;
 		status = "disabled";
 
 		#address-cells = <3>;
@@ -256,17 +259,30 @@
 		<0x8a8 4 0xffff0f 0x1>;
 };
 
+/*
+ * apcie0/pci-bridge2 and pci-bridge3 function-perst and
+ * t-refclk-to-perst. Both links are already up at handoff.
+ */
+&port02 {
+	apple,resume-perst-gpios = <&pinctrl_ap 82 GPIO_ACTIVE_LOW>;
+	apple,refclk-to-perst-us = <100>;
+};
+
+&port03 {
+	apple,resume-perst-gpios = <&pinctrl_ap 83 GPIO_ACTIVE_LOW>;
+	apple,refclk-to-perst-us = <200000>;
+};
+
 /* The pins this board's nodes name, and no others */
 &pinctrl_ap {
 	/*
-	 * Every pin reads cleanly, but only
-	 * the pins a node in this file names are exposed: 80 and 81 (PCIe ports 0 and 1's
-	 * PERST#, ADT pci-bridge0 and pci-bridge1 function-perst), 106 (amp IRQ), 107 (amp shutdown), 134 (jack IRQ)
-	 * and 139 (jack codec reset), from the ADT's audio-speaker and audio-codec-output.
+	 * Expose the four PCIe reset lines (80-83, pci-bridge0 through
+	 * pci-bridge3 function-perst), amp IRQ and shutdown (106-107),
+	 * jack IRQ (134) and jack codec reset (139).
 	 * A reserved line cannot be requested (gpiolib answers -EINVAL), so a node that
 	 * names a new pin of pinctrl_ap opens it here too.
 	 */
-	gpio-reserved-ranges = <0 80>, <82 24>, <108 26>, <135 4>, <140 81>;
+	gpio-reserved-ranges = <0 80>, <84 22>, <108 26>, <135 4>, <140 81>;
 };
 
 /*
@@ -821,4 +837,6 @@
 	status = "okay";
 };
 
+#include "t6050-j775d-display-sleep.dtsi"
 #include "t6050-desktop-wake-reasons.dtsi"
+#include "t6050-j775d-sleep.dtsi"

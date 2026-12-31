@@ -1031,6 +1031,9 @@ impl StatsChannel::ver {
                                     .max()
                                     .unwrap_or(0)
                                     .min(100);
+                                if let Some(gpu) = this.gpu.as_ref() {
+                                    gpu.cooling_note_util(util);
+                                }
                                 #[cfg(CONFIG_APPLE_PMP_REPORT)]
                                 let (start, hz) = this.busy.window_clock(timestamp.0);
                                 let busy = this.busy.utilization(timestamp.0, util);
@@ -1049,6 +1052,11 @@ impl StatsChannel::ver {
                                     if busy != 0 {
                                         this.snap.busy_ns.fetch_add(busy, Ordering::Relaxed);
                                     }
+                                }
+                            }
+                            StatsMsg::ver::PowerState { pstate, .. } => {
+                                if let Some(gpu) = this.gpu.as_ref() {
+                                    gpu.cooling_note_pstate(*pstate);
                                 }
                             }
                             StatsMsg::ver::PowerOn { .. } | StatsMsg::ver::PowerOff { .. } => {

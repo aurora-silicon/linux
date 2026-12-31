@@ -226,6 +226,43 @@ impl CtxReturnMark {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SksmSchedState {
+    pub(crate) slot: u8,
+    pub(crate) qids: u128,
+    pub(crate) killed: u32,
+}
+
+impl SksmSchedState {
+    pub(crate) fn decode(bytes: &[u8; 0x38]) -> Self {
+        let mut lo = [0u8; 8];
+        let mut hi = [0u8; 8];
+        let mut killed = [0u8; 4];
+        lo.copy_from_slice(&bytes[0x12..0x1a]);
+        hi.copy_from_slice(&bytes[0x1a..0x22]);
+        killed.copy_from_slice(&bytes[0x34..0x38]);
+        Self {
+            slot: bytes[0x01],
+            qids: u128::from(u64::from_le_bytes(lo)) | (u128::from(u64::from_le_bytes(hi)) << 64),
+            killed: u32::from_le_bytes(killed),
+        }
+    }
+
+    /// Whether firmware's live scheduler page still names only this context's queues
+    /// (`own_qids`, excluding reserved QIDs `0..=1` and any `foreign_qids`) and has not
+    /// already been detached (`slot == 0xff`) or marked killed (`killed != 0`).
+    pub(crate) const fn kill_valid(self, own_qids: u128, foreign_qids: u128) -> bool {
+        if self.slot == 0xff || self.killed != 0 {
+            return false;
+        }
+        let allowed = own_qids & !foreign_qids & !0b11;
+        if allowed == 0 {
+            return false;
+        }
+        (self.qids & allowed) != 0 && (self.qids & !allowed) == 0
+    }
+}
+
 #[pin_data(PinnedDrop)]
 pub(crate) struct SksmContext {
     pub(super) fw: Arc<Firmware>,
@@ -296,6 +333,20 @@ impl SksmContext {
         u128::from(self.qids[0].load(Ordering::Relaxed))
             | (u128::from(self.qids[1].load(Ordering::Relaxed)) << 64)
     }
+    pub(crate) fn read_sched_state(&self) -> Option<SksmSchedState> {
+        if self.page.cpu.is_null() || self.page.size < 0x38 {
+            return None;
+        }
+        self.page.sync_for_cpu(0, 0x38);
+        let mut bytes = [0u8; 0x38];
+        for (i, dst) in bytes.chunks_exact_mut(4).enumerate() {
+            // SAFETY: `self.page.cpu` covers at least 0x38 bytes of 4-byte aligned WC DMA memory.
+            let word = unsafe { core::ptr::read_volatile(self.page.cpu.cast::<u32>().add(i)) };
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        core::sync::atomic::fence(Ordering::Acquire);
+        Some(SksmSchedState::decode(&bytes))
+    }
     pub(crate) fn kill(self: &Arc<Self>, cookie: u64, post: bool, failed: bool) -> u64 {
         let _guard = self.kill_lock.lock();
         if self.released.load(Ordering::Acquire) { return 0; }
@@ -310,6 +361,11 @@ impl SksmContext {
         let _guard = self.kill_lock.lock();
         if self.kill_cookie.load(Ordering::Acquire) != 0 || self.released.load(Ordering::Acquire) {
             return None;
+        }
+        let Some(_gate) = self.fw.try_enter_kick_gate() else { return Some(false); };
+        let foreign_qids = self.fw.foreign_qids_for(self.scheduler_va());
+        if !self.read_sched_state().is_some_and(|st| st.kill_valid(self.qid_mask(), foreign_qids)) {
+            return Some(false);
         }
         let killed = self.fw.sksm_context_kill(self.scheduler_va(), cookie);
         if killed { self.poison(); self.kill_cookie.store(cookie, Ordering::Release); }
@@ -346,6 +402,9 @@ impl PinnedDrop for SksmContext {
         let qos_id = self.qos_id;
         // SAFETY: `page` (`FwObj`) is `Unpin` and `self` is being dropped.
         let this = unsafe { self.get_unchecked_mut() };
+        /* Clear the QoS table row before returning or parking `page` so firmware never reads a
+         * recycled or unmapped scheduler VA through the QoS owner array. */
+        this.fw.sksm_qos_release_id(qos_id, seen);
         if killed || poisoned {
             this.page.set_cached_return(0, true);
             if killed {
@@ -356,7 +415,6 @@ impl PinnedDrop for SksmContext {
             let fence = this.mark.fence(|| this.fw.control_fence());
             this.page.set_cached_return(fence, false);
         }
-        this.fw.sksm_qos_release_id(qos_id, seen);
     }
 }
 
@@ -803,6 +861,7 @@ impl SksmComputeGraph {
     }
     pub(crate) fn unbind_pinned_vm(&mut self) {
         if let Some(vm) = self.pinned_vm.take() {
+            vm.release_quarantined_sksm_wns(self.qid);
             vm.note_asid_fence(self.fw.control_fence());
             self.unbind_vm(&vm);
         }
@@ -816,6 +875,10 @@ impl SksmComputeGraph {
     /// only a sweep outside a recovery may set.
     pub(crate) fn lets_firmware_stop(&self, was_killed: impl Fn(u64) -> bool) -> bool {
         self.held_until_stop || self.observe_kill_ack(was_killed)
+    }
+
+    pub(crate) fn kill_scheduled(&self) -> bool {
+        self.held_until_stop || self.kill_cookie != 0
     }
 
     pub(super) fn v26_counters_settled(&self) -> bool {
@@ -986,7 +1049,6 @@ impl SksmComputeGraph {
         cmd::put_sksm_queue_record_policy(rec, self.is_m5, policy);
         self.graph.clean_range(0, 0xc0);
         self.policy = *policy;
-        if self.is_m5 { self.m5_installed = false; }
         self.needs_reconfig = true;
     }
     pub(super) fn set_owner(&mut self, owner_pid: u32) {
@@ -1409,7 +1471,21 @@ impl SksmComputeGraph {
             }
         }
     }
-    pub(super) fn is_drained(&self) -> bool {
+    pub(crate) fn clear_skipped_kill(&mut self, cookie: u64, detached: bool) -> Option<bool> {
+        if self.kill_cookie != cookie {
+            return None;
+        }
+        if detached && self.is_drained() {
+            self.kill_cookie = 0;
+            self.kill_acked.store(false, Ordering::Release);
+            self.kill_ack_rgen.store(0, Ordering::Release);
+            Some(false)
+        } else {
+            Some(true)
+        }
+    }
+
+    pub(crate) fn is_drained(&self) -> bool {
         if !self.owner_published() { return true; }
         if !self.items_consumed() { return false; }
         let Some(target) = self.last_target_stamp else { return true; };
@@ -1472,8 +1548,19 @@ pub(crate) const fn compute_fault_pending(
     !(consumed && (target == 0 || witness.wrapping_sub(target) < 0x8000_0000))
 }
 
+impl SksmComputeGraph {
+    pub(super) fn reclaimable_scratch_bytes(&self) -> u64 {
+        let mut bytes = self.bulk.as_ref().map_or(0, |b| b._charge.bytes());
+        if let Some(ref p) = self.grown_pool {
+            bytes = bytes.saturating_add(p.obj.mem().size() as u64);
+        }
+        bytes
+    }
+}
+
 impl PooledGraph for SksmComputeGraph {
     fn warm(&self) -> bool { self.bulk.is_some() }
+    fn warm_bytes(&self) -> u64 { self.bulk.as_ref().map_or(0, |b| b._charge.bytes()) }
     fn named_asid(&self) -> u32 { self.mapped_asid }
     fn firmware_done(&self) -> bool { self.is_drained() }
     fn shrink(&mut self) { self.free_bulk(); }

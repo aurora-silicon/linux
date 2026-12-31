@@ -771,13 +771,19 @@ static const struct dev_pm_ops t6050_aop_pm_ops = {
 	.suspend_late = pm_sleep_ptr(t6050_aop_suspend_late),
 };
 
+static const struct of_device_id t6050_aop_primary_match[] = {
+	{ .compatible = "apple,t6050-aop" },
+	{ .compatible = "apple,t8142-aop" },
+	{}
+};
+
 /* AOP2 becomes a consumer of AOP (the Rust apple_aop driver's device) for the PM core's order. */
 static void t6050_aop_order_before_aop(struct t6050_aop *aop)
 {
 	struct device_node *np;
 	struct platform_device *aop_pdev = NULL;
 
-	for_each_compatible_node(np, NULL, "apple,t6050-aop") {
+	for_each_matching_node(np, t6050_aop_primary_match) {
 		if (!of_device_is_available(np))
 			continue;
 		aop_pdev = of_find_device_by_node(np);
@@ -912,6 +918,7 @@ static int t6050_aop_probe(struct platform_device *pdev)
 static const struct of_device_id t6050_aop_of_match[] = {
 	/* AOP itself is the Rust apple_aop driver's (its setup port); AOP2 stays here. */
 	{ .compatible = "apple,t6050-aop2" },
+	{ .compatible = "apple,t8142-aop2" },
 	{}
 };
 

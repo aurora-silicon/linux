@@ -87,6 +87,7 @@ static int mt_runtime_rebuild(struct mt7932 *m)
 			d->control = cpu_to_le32((le32_to_cpu(d->control) & (BIT(30) | 0xffff)) |
 						(MT7932_RX_CAPACITY << 16));
 		}
+		q->partial = false;
 		q->head = q->tail = 0;
 		q->queued = q->count;
 	}

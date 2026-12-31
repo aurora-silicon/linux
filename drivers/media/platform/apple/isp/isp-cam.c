@@ -538,7 +538,13 @@ static unsigned int isp_append_size(struct isp_preset *presets, unsigned int num
 	return num;
 }
 
-static int isp_add_call_sizes(struct apple_isp *isp)
+/*
+ * The call sizes follow from the presets alone; the uncropped frame needs the
+ * sensor configs too. With a deferred start this runs at probe, before the
+ * video device is registered, and again once the camera is detected. Sizes
+ * already in the list are not added twice.
+ */
+int isp_add_call_sizes(struct apple_isp *isp)
 {
 	unsigned int sources = isp->num_presets, num = sources;
 	struct isp_preset *presets;
@@ -648,7 +654,7 @@ bool apple_isp_init_desk_view(struct apple_isp *isp)
 static bool fps60 = true;
 module_param(fps60, bool, 0644);
 MODULE_PARM_DESC(fps60,
-		 "T8132/T6041/T8142: offer 1920x1080, 1280x720 and 640x480 at 60 fps, from the sensor's 60 fps mode (default: on)");
+		 "T8132/T6041/T8142/T6050: offer 1920x1080, 1280x720 and 640x480 at 60 fps, from the sensor's 60 fps mode (default: on)");
 
 #define ISP_FRAME_RATE_FAST 60
 
@@ -1511,13 +1517,13 @@ static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch,
 /*
  * Tell auto exposure the mains frequency, so that it picks exposure times
  * that do not beat with lights on that supply. The firmware takes it in Hz,
- * 16.16 fixed point. macOS sends it on the H17 interface for every camera.
+ * 16.16 fixed point. macOS sends it for every camera.
  */
 static int isp_ch_configure_power_line(struct apple_isp *isp, u32 ch)
 {
 	u32 hz = 50;
 
-	if (isp->hw->fw_abi != ISP_FW_ABI_H17)
+	if (!apple_isp_has_power_line_freq(isp))
 		return 0;
 
 	if (isp->power_line_frequency &&
@@ -1869,6 +1875,32 @@ static int isp_ch_configure_h17_pipeline(struct apple_isp *isp, u32 ch,
 	return 0;
 }
 
+/*
+ * Apply user sharpening on legacy firmware via knob manual control
+ * (0x0a13 / 0x0a09 / 0x0a14), mirroring the H17 pipeline sequence.
+ * Leave manual control disabled on any error so AE/ISP defaults stay intact.
+ */
+static void isp_ch_configure_legacy_sharpness(struct apple_isp *isp, u32 ch)
+{
+	int err;
+
+	err = isp_cmd_ch_knob_manual_control(isp, ch, true);
+	if (err) {
+		dev_warn(isp->dev, "legacy knob manual enable failed: %d\n",
+			 err);
+		return;
+	}
+
+	err = isp_cmd_ch_sharpness_set(isp, ch, isp_sharpness(isp));
+	if (err)
+		dev_warn(isp->dev, "legacy sharpness failed: %d\n", err);
+
+	err = isp_cmd_ch_knob_manual_control(isp, ch, false);
+	if (err)
+		dev_warn(isp->dev, "legacy knob manual disable failed: %d\n",
+			 err);
+}
+
 static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_stream_format(isp);
@@ -1936,10 +1968,14 @@ select_config:
 	if (err)
 		return err;
 
-	if (h17 && !isp_is_p010(isp)) {
-		err = isp_ch_configure_h17_pipeline(isp, ch, &active);
-		if (err)
-			return err;
+	if (!isp_is_p010(isp)) {
+		if (h17) {
+			err = isp_ch_configure_h17_pipeline(isp, ch, &active);
+			if (err)
+				return err;
+		} else if (isp->hw->sharpness_ctrl) {
+			isp_ch_configure_legacy_sharpness(isp, ch);
+		}
 	}
 
 	err = isp_cmd_ch_crop_set(isp, ch, active.crop_offset.x,

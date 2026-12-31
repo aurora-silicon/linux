@@ -81,6 +81,11 @@ def controls(ROOT):
     #define TYPEC_DP_STATE_F 15
     #define DP_STATUS_HPD_STATE 1
     #define DP_STATUS_IRQ_HPD 2
+    #define DCP_TYPEC_OFF_UNPLUG_MS 3000
+    #define system_dfl_wq NULL
+    static unsigned long __attribute__((unused)) jiffies;
+    static unsigned long __attribute__((unused)) msecs_to_jiffies(unsigned long ms) { return ms; }
+    static bool __attribute__((unused)) queue_delayed_work(void *wq, void *w, unsigned long d) { (void)wq;(void)w;(void)d;return true; }
     #define DRM_MODE_CONNECTOR_USB 1
     #define MUX_IDLE_DISCONNECT -1
     #define symbol_get(fn) (&fn)
@@ -182,6 +187,8 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         available='''#define atomic_read(p) (*(p))
     #define spin_lock_irqsave(l,f) ((void)(l),(f)=0)
     #define spin_unlock_irqrestore(l,f) ((void)(l),(void)(f))
+    #define raw_spin_lock_irqsave(l,f) spin_lock_irqsave(l,f)
+    #define raw_spin_unlock_irqrestore(l,f) spin_unlock_irqrestore(l,f)
     static int dcp_ordered_dual_stream_routes, dcp_pinned_dual_stream_routes;
     '''+available
     actual=actual.replace(block(actual,'static bool dcp_typec_route_available('), 'static bool dcp_typec_route_fixed_output_busy(struct apple_dcp_typec_route *r) { (void)r;return false; }\n'+available+block(dcp,'static bool dcp_typec_route_available('),1)
@@ -190,6 +197,9 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     # route_set asks whether a tunnel holds any of the port's slots: the real helper.
     tunneled='#ifndef ARRAY_SIZE\n#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))\n#endif\n'+apple_function(ROOT,'dcp_typec_port_tunneled')
     tunneled += block(dcp, 'static int dcp_typec_unplug(')
+    hpd_low = apple_function(ROOT, 'dcp_typec_hpd_low_locked')
+    if hpd_low:
+        tunneled += '\n' + hpd_low
     route_apply=apple_function(ROOT,'dcp_typec_route_apply')
     if route_apply:
         # The ordinary SAFE fixture supplies a leaf for the T8142-only finish

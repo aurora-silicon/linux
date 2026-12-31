@@ -34,11 +34,14 @@ use crate::{
 };
 use core::any::Any;
 use core::num::NonZeroU64;
+use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 use kernel::{
+    c_str,
     dma_fence,
     error::code::*,
     new_mutex,
+    new_spinlock,
     prelude::*,
     sync::{
         lock::{
@@ -46,7 +49,8 @@ use kernel::{
             Guard, //
         },
         Arc,
-        Mutex, //
+        Mutex,
+        SpinLock, //
     },
     workqueue::{
         self,
@@ -358,6 +362,7 @@ where
     fence: dma_fence::Fence,
     _vm_job: Arc<mmu::VmJobGuard>,
     _vm_bind: Arc<mmu::VmBind>,
+    next: Option<KBox<dyn GenSubmittedWork>>,
 }
 
 pub(crate) trait GenSubmittedWork: Send + Sync {
@@ -369,31 +374,154 @@ pub(crate) trait GenSubmittedWork: Send + Sync {
     fn mark_error(&mut self, error: WorkError);
     fn complete(&mut self);
     fn get_fence(&self) -> dma_fence::Fence;
+    fn set_next(&mut self, next: Option<KBox<dyn GenSubmittedWork>>);
+    fn take_next(&mut self) -> Option<KBox<dyn GenSubmittedWork>>;
 }
 
-#[pin_data]
-struct SubmittedWorkContainer {
-    #[pin]
-    work: Work<Self>,
-    inner: KBox<dyn GenSubmittedWork>,
+/// Intrusive singly-linked list of retired commands waiting for deferred drop.
+///
+/// Reuses the `next` slot inside each already-allocated [`SubmittedWork`] so
+/// retiring commands under `WorkQueue::inner` or `dma_fence::SignallingGuard`
+/// requires zero heap allocations. Drops iteratively to keep stack depth O(1).
+#[derive(Default)]
+pub(crate) struct RetiredWorkList {
+    head: Option<KBox<dyn GenSubmittedWork>>,
 }
 
-impl_has_work! {
-    impl HasWork<Self> for SubmittedWorkContainer { self.work }
-}
+impl RetiredWorkList {
+    fn is_empty(&self) -> bool {
+        self.head.is_none()
+    }
 
-impl WorkItem for SubmittedWorkContainer {
-    type Pointer = Pin<KBox<SubmittedWorkContainer>>;
+    fn push(&mut self, mut item: KBox<dyn GenSubmittedWork>) {
+        let prev_next = item.take_next();
+        debug_assert!(prev_next.is_none());
+        item.set_next(self.head.take());
+        self.head = Some(item);
+    }
 
-    fn run(this: Pin<KBox<SubmittedWorkContainer>>) {
-        mod_pr_debug!("WorkQueue: Freeing command @ {:?}\n", this.inner.gpu_va());
+    fn pop(&mut self) -> Option<KBox<dyn GenSubmittedWork>> {
+        let mut node = self.head.take()?;
+        self.head = node.take_next();
+        Some(node)
+    }
+
+    /// Prepends all items from `batch` in reverse order, so a batch collected
+    /// via [`Self::push`] in completion order pops and drops in FIFO order.
+    fn append_reversed(&mut self, mut batch: Self) {
+        while let Some(node) = batch.pop() {
+            self.push(node);
+        }
     }
 }
 
-impl SubmittedWorkContainer {
-    fn inner_mut(self: Pin<&mut Self>) -> &mut KBox<dyn GenSubmittedWork> {
-        // SAFETY: inner does not require structural pinning.
-        unsafe { &mut self.get_unchecked_mut().inner }
+impl Drop for RetiredWorkList {
+    fn drop(&mut self) {
+        while let Some(node) = self.pop() {
+            mod_pr_debug!("WorkQueue: Freeing command @ {:?}\n", node.gpu_va());
+            drop(node);
+        }
+    }
+}
+
+struct RetireWq(NonNull<kernel::bindings::workqueue_struct>);
+
+// SAFETY: Kernel workqueues synchronize concurrent enqueues across CPUs.
+unsafe impl Send for RetireWq {}
+// SAFETY: Kernel workqueues synchronize concurrent enqueues across CPUs.
+unsafe impl Sync for RetireWq {}
+
+impl RetireWq {
+    fn new() -> Result<Self> {
+        // SAFETY: The name is NUL-terminated; `alloc_workqueue_flags` passes
+        // it as a `"%s"` format argument with `WQ_PERCPU` so cleanup runs on
+        // the already-awake local CPU without `WQ_UNBOUND` IPI wakeups.
+        let raw = unsafe {
+            kernel::bindings::alloc_workqueue_flags(
+                c_str!("aurora-wq-retire").as_char_ptr(),
+                kernel::bindings::wq_flags_WQ_PERCPU,
+            )
+        };
+        Ok(Self(NonNull::new(raw).ok_or(ENOMEM)?))
+    }
+
+    fn queue(&self) -> &workqueue::Queue {
+        // SAFETY: `self.0` stays valid until `Drop` destroys the workqueue.
+        unsafe { workqueue::Queue::from_raw(self.0.as_ptr()) }
+    }
+}
+
+impl Drop for RetireWq {
+    fn drop(&mut self) {
+        // SAFETY: Exclusively owned by `self`; `destroy_workqueue()` drains
+        // all pending and running cleanup work before freeing the queue.
+        unsafe { kernel::bindings::destroy_workqueue(self.0.as_ptr()) };
+    }
+}
+
+#[pin_data]
+struct RetireCleaner {
+    #[pin]
+    pending: SpinLock<RetiredWorkList>,
+    #[pin]
+    work: Work<Self>,
+}
+
+impl_has_work! {
+    impl HasWork<Self> for RetireCleaner { self.work }
+}
+
+impl WorkItem for RetireCleaner {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        loop {
+            let batch = {
+                let mut pending = this.pending.lock();
+                core::mem::take(&mut *pending)
+            };
+            if batch.is_empty() {
+                break;
+            }
+            drop(batch);
+        }
+    }
+}
+
+/// Per-device coalescing workqueue for dropping retired legacy GPU commands.
+///
+/// Commands are released strictly outside `WorkQueue::inner`, `rx_channels`,
+/// `aurora-legacy-rx`, and `dma_fence::SignallingGuard`, while coalescing all
+/// completions from an RX drain into a single local per-CPU worker execution.
+pub(crate) struct RetireQueue {
+    // Drop order is load-bearing: `wq` drains before `cleaner` is released.
+    wq: RetireWq,
+    cleaner: Arc<RetireCleaner>,
+}
+
+impl RetireQueue {
+    pub(crate) fn new() -> Result<Self> {
+        let cleaner = Arc::pin_init(
+            pin_init!(RetireCleaner {
+                pending <- new_spinlock!(RetiredWorkList::default(), "RetireCleaner::pending"),
+                work <- new_work!("RetireCleaner::work"),
+            }),
+            GFP_KERNEL,
+        )?;
+        let wq = RetireWq::new()?;
+        Ok(Self { wq, cleaner })
+    }
+
+    /// Hand off a batch of retired commands for asynchronous local-CPU drop.
+    ///
+    /// Performs no heap allocation and acquires only the leaf `pending`
+    /// spinlock, so callers may invoke it inside `dma_fence::SignallingGuard`.
+    pub(crate) fn retire(&self, batch: RetiredWorkList) {
+        if batch.is_empty() {
+            return;
+        }
+        self.cleaner.pending.lock().append_reversed(batch);
+        let _ = self.wq.queue().enqueue(self.cleaner.clone());
     }
 }
 
@@ -437,6 +565,14 @@ impl<O: OpaqueCommandObject, C: FnOnce(Option<WorkError>) + Send + Sync> GenSubm
     fn get_fence(&self) -> dma_fence::Fence {
         self.fence.clone()
     }
+
+    fn set_next(&mut self, next: Option<KBox<dyn GenSubmittedWork>>) {
+        self.next = next;
+    }
+
+    fn take_next(&mut self) -> Option<KBox<dyn GenSubmittedWork>> {
+        self.next.take()
+    }
 }
 
 /// Inner data for managing a single work queue.
@@ -452,7 +588,7 @@ struct WorkQueueInner {
     pipe_type: PipeType,
     size: u32,
     wptr: u32,
-    pending: KVec<Pin<KBox<SubmittedWorkContainer>>>,
+    pending: KVec<KBox<dyn GenSubmittedWork>>,
     /// The most recently completed command, held back from cleanup until a later command's stamp
     /// (or queue idle) proves the firmware is done with its descriptor. The firmware stores a
     /// command's completion stamps through the microsequence embedded in its descriptor, and keeps
@@ -460,7 +596,7 @@ struct WorkQueueInner {
     /// the descriptor at that point lets the firmware store through a stale/reused target and crash
     /// with a non-canonical pointer (seen on G13 under sustained CTS). Commands are retired in
     /// order, so observing a later command's stamp proves this one's firmware tail is done.
-    last_completed_work: Option<Pin<KBox<SubmittedWorkContainer>>>,
+    last_completed_work: Option<KBox<dyn GenSubmittedWork>>,
     last_token: Option<event::Token>,
     event: Option<event::Event>,
     order: WorkQueueOrder,
@@ -516,7 +652,7 @@ pub(crate) struct Job {
     wq: Arc<WorkQueue::ver>,
     event_info: QueueEventInfo::ver,
     start_value: EventValue,
-    pending: KVec<Pin<KBox<SubmittedWorkContainer>>>,
+    pending: KVec<KBox<dyn GenSubmittedWork>>,
     committed: bool,
     submitted: bool,
     event_count: usize,
@@ -580,26 +716,22 @@ impl Job::ver {
         let value = self.event_info.value.next();
         let vm_job = self.vm_job.clone();
         let vm_bind = self.vm_bind.clone();
-        self.pending.push(
-            KBox::try_pin_init(
-                try_pin_init!(SubmittedWorkContainer {
-                    work <- new_work!("SubmittedWorkWrapper::work"),
-                    inner: KBox::new(SubmittedWork::<_, _> {
-                        object: command,
-                        value,
-                        error: None,
-                        callback: Some(callback),
-                        wptr: 0,
-                        vm_slot,
-                        fence,
-                        _vm_job: vm_job,
-                        _vm_bind: vm_bind,
-                    }, GFP_KERNEL)?
-                }),
-                GFP_KERNEL,
-            )?,
+        let cmd: KBox<dyn GenSubmittedWork> = KBox::new(
+            SubmittedWork::<_, _> {
+                object: command,
+                value,
+                error: None,
+                callback: Some(callback),
+                wptr: 0,
+                vm_slot,
+                fence,
+                _vm_job: vm_job,
+                _vm_bind: vm_bind,
+                next: None,
+            },
             GFP_KERNEL,
         )?;
+        self.pending.push(cmd, GFP_KERNEL)?;
 
         Ok(())
     }
@@ -664,7 +796,7 @@ impl Job::ver {
         if inner.free_slots() > self.event_count && inner.free_space() > self.pending.len() {
             None
         } else if let Some(work) = inner.pending.first() {
-            Some(work.inner.get_fence())
+            Some(work.get_fence())
         } else {
             pr_err!(
                 "WorkQueue: Cannot submit, but queue is empty? {} > {}, {} > {} (pend={} ls={:#x?} lc={:#x?}) ev={:#x?} cur={:#x?} slot {:?}\n",
@@ -784,10 +916,10 @@ impl Job::ver {
         );
 
         for mut command in self.pending.drain(..) {
-            command.as_mut().inner_mut().set_wptr(wptr);
+            command.set_wptr(wptr);
 
             let next_wptr = (wptr + 1) % inner.size;
-            inner.info_mut().ring[wptr as usize] = command.inner.gpu_va().get();
+            inner.info_mut().ring[wptr as usize] = command.gpu_va().get();
             wptr = next_wptr;
 
             // Cannot fail: `pending` is pre-sized to `inner.size` and checked above.
@@ -878,33 +1010,42 @@ impl<'a> JobSubmission::ver<'a> {
                 .with(|raw, _inner| raw.cpu_wptr.store(wptr, Ordering::Release));
         });
 
-        let WorkQueueInner::ver {
-            wptr: inner_wptr,
-            new: inner_new,
-            pending: inner_pending,
-            order: inner_order,
-            ..
-        } = &mut *inner;
+        let mut retired = RetiredWorkList::default();
+        let res = {
+            let WorkQueueInner::ver {
+                wptr: inner_wptr,
+                new: inner_new,
+                pending: inner_pending,
+                order: inner_order,
+                ..
+            } = &mut *inner;
 
-        apply_job_send_outcome(
-            send_res,
-            inner_wptr,
-            wptr,
-            inner_new,
-            inner_order,
-            |order| {
-                order.publish(command_count as u64, end_value, end_event_seq);
-            },
-            |order, work_err| {
-                let new_len = inner_pending.len() - command_count;
-                for mut cmd in inner_pending.drain(new_len..) {
-                    cmd.as_mut().inner_mut().mark_error(work_err);
-                    cmd.as_mut().inner_mut().complete();
-                    workqueue::system_dfl().enqueue(cmd);
-                }
-                order.abort_committed(cmd_seq, command_count as u64);
-            },
-        )
+            apply_job_send_outcome(
+                send_res,
+                inner_wptr,
+                wptr,
+                inner_new,
+                inner_order,
+                |order| {
+                    order.publish(command_count as u64, end_value, end_event_seq);
+                },
+                |order, work_err| {
+                    let new_len = inner_pending.len() - command_count;
+                    for mut cmd in inner_pending.drain(new_len..) {
+                        cmd.mark_error(work_err);
+                        cmd.complete();
+                        retired.push(cmd);
+                    }
+                    order.abort_committed(cmd_seq, command_count as u64);
+                },
+            )
+        };
+        let event_manager = (!retired.is_empty()).then(|| inner.event_manager.clone());
+        drop(inner);
+        if let Some(event_manager) = event_manager {
+            event_manager.retire(retired);
+        }
+        res
     }
 
     pub(crate) fn abort_with_error(mut self, error: WorkError) {
@@ -914,13 +1055,19 @@ impl<'a> JobSubmission::ver<'a> {
         core::mem::forget(self);
 
         let new_len = inner.pending.len() - command_count;
+        let mut retired = RetiredWorkList::default();
         for mut cmd in inner.pending.drain(new_len..) {
-            cmd.as_mut().inner_mut().mark_error(error);
-            cmd.as_mut().inner_mut().complete();
-            workqueue::system_dfl().enqueue(cmd);
+            cmd.mark_error(error);
+            cmd.complete();
+            retired.push(cmd);
         }
 
         inner.order.abort_committed(cmd_seq, command_count as u64);
+        let event_manager = (!retired.is_empty()).then(|| inner.event_manager.clone());
+        drop(inner);
+        if let Some(event_manager) = event_manager {
+            event_manager.retire(retired);
+        }
     }
 
     pub(crate) fn pipe_type(&self) -> PipeType {
@@ -962,31 +1109,39 @@ impl Drop for Job::ver {
                 .abort_committed(self.event_info.cmd_seq, self.pending.len() as u64);
         }
 
+        let pipe_type = inner.pipe_type;
+        let mut retired = RetiredWorkList::default();
         let pending_empty = inner.pending.is_empty();
         if inner.order.release_job(pending_empty) {
-            mod_pr_debug!("WorkQueue({:?}): Dropping event\n", inner.pipe_type);
+            mod_pr_debug!("WorkQueue({:?}): Dropping event\n", pipe_type);
             // Queue is idle with all work completed; release any held completed command.
             if let Some(last_cmd) = inner.last_completed_work.take() {
-                workqueue::system_dfl().enqueue(last_cmd);
+                retired.push(last_cmd);
             }
             inner.event = None;
         }
-        mod_pr_debug!("WorkQueue({:?}): Dropped Job\n", inner.pipe_type);
+        let event_manager = (!retired.is_empty()).then(|| inner.event_manager.clone());
+        drop(inner);
+        if let Some(event_manager) = event_manager {
+            event_manager.retire(retired);
+        }
+        mod_pr_debug!("WorkQueue({:?}): Dropped Job\n", pipe_type);
     }
 }
 
 #[versions(AGX)]
 impl<'a> Drop for JobSubmission::ver<'a> {
     fn drop(&mut self) {
-        let inner = self.inner.as_mut().expect("No inner?");
+        let mut inner = self.inner.take().expect("No inner?");
         mod_pr_debug!("WorkQueue({:?}): Dropping JobSubmission\n", inner.pipe_type);
 
         let new_len = inner.pending.len() - self.command_count;
         // Job retains its guard until this submission drops the queue lock.
         // Defer dropping aborted commands off the queue lock and dma_fence
         // signalling section so allocation teardown cannot deadlock or reclaim.
+        let mut retired = RetiredWorkList::default();
         for cmd in inner.pending.drain(new_len..) {
-            workqueue::system_dfl().enqueue(cmd);
+            retired.push(cmd);
         }
 
         let pipe_type = inner.pipe_type;
@@ -1006,7 +1161,12 @@ impl<'a> Drop for JobSubmission::ver<'a> {
         inner
             .order
             .abort_committed(self.cmd_seq, self.command_count as u64);
-        mod_pr_debug!("WorkQueue({:?}): Dropped JobSubmission\n", inner.pipe_type);
+        let event_manager = (!retired.is_empty()).then(|| inner.event_manager.clone());
+        drop(inner);
+        if let Some(event_manager) = event_manager {
+            event_manager.retire(retired);
+        }
+        mod_pr_debug!("WorkQueue({:?}): Dropped JobSubmission\n", pipe_type);
     }
 }
 
@@ -1016,7 +1176,9 @@ impl Drop for WorkQueueInner::ver {
         // Release any command held back for the firmware's completion tail. The queue is being torn
         // down and its firmware context invalidated (below), so the firmware is done with it.
         if let Some(last_cmd) = self.last_completed_work.take() {
-            workqueue::system_dfl().enqueue(last_cmd);
+            let mut retired = RetiredWorkList::default();
+            retired.push(last_cmd);
+            self.event_manager.retire(retired);
         }
         // The firmware keeps referring to this queue until its context is invalidated. When the
         // queue's owner went away with work in flight, the queue is dropped as soon as that work
@@ -1332,11 +1494,11 @@ impl WorkQueue for WorkQueue::ver {
         let mut completed_commands: usize = 0;
 
         for cmd in inner.pending.iter() {
-            if cmd.inner.value() <= value {
+            if cmd.value() <= value {
                 mod_pr_debug!(
                     "WorkQueue({:?}): Command at value {:#x?} complete\n",
                     inner.pipe_type,
-                    cmd.inner.value()
+                    cmd.value()
                 );
                 completed_commands += 1;
             } else {
@@ -1348,7 +1510,7 @@ impl WorkQueue for WorkQueue::ver {
             return inner.pending.is_empty();
         }
 
-        let last_wptr = inner.pending[completed_commands - 1].inner.wptr();
+        let last_wptr = inner.pending[completed_commands - 1].wptr();
         let pipe_type = inner.pipe_type;
 
         // Hold back the most recently completed command: the firmware may still be storing its
@@ -1358,16 +1520,17 @@ impl WorkQueue for WorkQueue::ver {
         // below. This keeps at most one extra command (and its BufferManager slot) alive per queue,
         // released promptly, so it does not reintroduce the 127-queue limit that the original
         // deferred-free (commit 513cd1502fb9) hit.
+        let mut retired = RetiredWorkList::default();
         let mut last_cmd = inner.last_completed_work.take();
         for mut cmd in inner.pending.drain(..completed_commands) {
             mod_pr_debug!(
                 "WorkQueue({:?}): Queueing command @ {:?} for cleanup\n",
                 pipe_type,
-                cmd.inner.gpu_va()
+                cmd.gpu_va()
             );
-            cmd.as_mut().inner_mut().complete();
+            cmd.complete();
             if let Some(last_cmd) = last_cmd.replace(cmd) {
-                workqueue::system_dfl().enqueue(last_cmd);
+                retired.push(last_cmd);
             }
         }
         inner.last_completed_work = last_cmd;
@@ -1394,10 +1557,16 @@ impl WorkQueue for WorkQueue::ver {
             // descriptor including the held one. Release it now rather than pinning its slot until
             // the next submission or queue drop.
             if let Some(last_cmd) = inner.last_completed_work.take() {
-                workqueue::system_dfl().enqueue(last_cmd);
+                retired.push(last_cmd);
             }
             inner.event = None;
             inner.order.clear_event();
+        }
+
+        let event_manager = (!retired.is_empty()).then(|| inner.event_manager.clone());
+        drop(inner);
+        if let Some(event_manager) = event_manager {
+            event_manager.retire(retired);
         }
 
         empty
@@ -1428,8 +1597,8 @@ impl WorkQueue for WorkQueue::ver {
         );
 
         for cmd in inner.pending.iter_mut() {
-            if cmd.inner.value() <= value {
-                cmd.as_mut().inner_mut().mark_error(error);
+            if cmd.value() <= value {
+                cmd.mark_error(error);
             } else {
                 break;
             }
@@ -1467,25 +1636,29 @@ impl WorkQueue for WorkQueue::ver {
 
         // The GPU has failed, so the firmware will not touch any descriptor again: defer
         // releasing the held completed command off the lock and signalling path.
-        let held = inner.last_completed_work.take();
+        let mut retired = RetiredWorkList::default();
+        if let Some(held) = inner.last_completed_work.take() {
+            retired.push(held);
+        }
 
         if inner.order.pending_jobs == 0 {
             inner.event = None;
             inner.order.clear_event();
         }
 
+        let event_manager = (!retired.is_empty()).then(|| inner.event_manager.clone());
         core::mem::drop(inner);
-        if let Some(held) = held {
-            workqueue::system_dfl().enqueue(held);
+        if let Some(event_manager) = event_manager {
+            event_manager.retire(retired);
         }
 
         let pinned = !cmds.is_empty();
         if pinned {
             let _signalling = dma_fence::SignallingGuard::new();
             for mut cmd in cmds {
-                cmd.as_mut().inner_mut().quarantine_vm();
-                cmd.as_mut().inner_mut().mark_error(error);
-                cmd.as_mut().inner_mut().complete();
+                cmd.quarantine_vm();
+                cmd.mark_error(error);
+                cmd.complete();
                 // No confirmed GPU stop exists after a firmware crash; retain
                 // command resources until reboot.
                 core::mem::forget(cmd);
@@ -1530,10 +1703,83 @@ fn ring_reaches_done(wptr: u32, count: usize, size: u32, doneptr: u32) -> bool {
 mod tests {
     use super::{
         accept_completed_stamp, apply_job_send_outcome, can_submit_inline, ring_reaches_done,
-        WorkError, WorkQueueOrder, MAX_JOB_SLOTS,
+        GenSubmittedWork, RetireQueue, RetiredWorkList, WorkError, WorkQueueOrder, MAX_JOB_SLOTS,
     };
     use crate::event::EventValue;
-    use kernel::error::code::*;
+    use core::num::NonZeroU64;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use kernel::{
+        alloc::{flags::GFP_KERNEL, KBox, KVec},
+        error::code::*,
+        new_spinlock,
+        prelude::*,
+        sync::{Arc, SpinLock},
+    };
+
+    struct TestRetiredWork {
+        id: u32,
+        dropped: Arc<AtomicU32>,
+        order: Option<Arc<SpinLock<KVec<u32>>>>,
+        next: Option<KBox<dyn GenSubmittedWork>>,
+    }
+
+    impl TestRetiredWork {
+        fn new_boxed(
+            id: u32,
+            dropped: Arc<AtomicU32>,
+            order: Option<Arc<SpinLock<KVec<u32>>>>,
+        ) -> kernel::error::Result<KBox<dyn GenSubmittedWork>> {
+            Ok(KBox::new(
+                Self {
+                    id,
+                    dropped,
+                    order,
+                    next: None,
+                },
+                GFP_KERNEL,
+            )?)
+        }
+    }
+
+    impl Drop for TestRetiredWork {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::AcqRel);
+            if let Some(order) = &self.order {
+                let _ = order.lock().push_within_capacity(self.id);
+            }
+        }
+    }
+
+    impl GenSubmittedWork for TestRetiredWork {
+        fn gpu_va(&self) -> NonZeroU64 {
+            NonZeroU64::new(0x1000 + u64::from(self.id)).unwrap()
+        }
+
+        fn value(&self) -> EventValue {
+            EventValue::from_raw(self.id)
+        }
+
+        fn wptr(&self) -> u32 {
+            self.id
+        }
+
+        fn set_wptr(&mut self, _wptr: u32) {}
+        fn quarantine_vm(&self) {}
+        fn mark_error(&mut self, _error: WorkError) {}
+        fn complete(&mut self) {}
+
+        fn get_fence(&self) -> kernel::dma_fence::Fence {
+            unreachable!("TestRetiredWork::get_fence unused")
+        }
+
+        fn set_next(&mut self, next: Option<KBox<dyn GenSubmittedWork>>) {
+            self.next = next;
+        }
+
+        fn take_next(&mut self) -> Option<KBox<dyn GenSubmittedWork>> {
+            self.next.take()
+        }
+    }
 
     const BASE: EventValue = EventValue::from_raw(20 << 24);
 
@@ -1937,5 +2183,72 @@ mod tests {
         assert_eq!(aborted_err, None);
         assert_eq!(q.last_submitted, Some(j3_end));
         assert_eq!(q.published_event_seq, j3_e + 1);
+    }
+
+    #[test]
+    fn retired_work_list_preserves_batch_fifo_and_drops_iteratively() -> kernel::error::Result {
+        let dropped = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+        let order = Arc::pin_init(
+            new_spinlock!(KVec::with_capacity(4, GFP_KERNEL)?, "test_retire_order"),
+            GFP_KERNEL,
+        )?;
+        let mut batch = RetiredWorkList::default();
+        for id in [1u32, 2, 3, 4] {
+            batch.push(TestRetiredWork::new_boxed(
+                id,
+                dropped.clone(),
+                Some(order.clone()),
+            )?);
+        }
+        let mut shared = RetiredWorkList::default();
+        shared.append_reversed(batch);
+        assert_eq!(dropped.load(Ordering::Acquire), 0);
+        drop(shared);
+        assert_eq!(dropped.load(Ordering::Acquire), 4);
+        assert_eq!(order.lock().as_slice(), &[1, 2, 3, 4]);
+
+        // Dropping a deep list iteratively must not recurse on the kernel stack.
+        const DEEP: u32 = 2048;
+        let deep_dropped = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+        let mut deep = RetiredWorkList::default();
+        for id in 0..DEEP {
+            deep.push(TestRetiredWork::new_boxed(id, deep_dropped.clone(), None)?);
+        }
+        drop(deep);
+        assert_eq!(deep_dropped.load(Ordering::Acquire), DEEP);
+        Ok(())
+    }
+
+    #[test]
+    fn retire_queue_drains_coalesced_batches_on_drop() -> kernel::error::Result {
+        let dropped = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+        let rq = RetireQueue::new()?;
+
+        // Retiring an empty batch is a no-op.
+        rq.retire(RetiredWorkList::default());
+
+        // Retire multiple batches, including inside dma_fence::SignallingGuard
+        // (matching JobSubmission::drop abort paths).
+        const BATCHES: u32 = 8;
+        const PER_BATCH: u32 = 16;
+        for b in 0..BATCHES {
+            let mut batch = RetiredWorkList::default();
+            for i in 0..PER_BATCH {
+                batch.push(TestRetiredWork::new_boxed(
+                    b * PER_BATCH + i,
+                    dropped.clone(),
+                    None,
+                )?);
+            }
+            let signalling = kernel::dma_fence::SignallingGuard::new();
+            rq.retire(batch);
+            drop(signalling);
+        }
+
+        // Dropping RetireQueue destroys its workqueue and waits for every
+        // retired command to be dropped cleanly.
+        drop(rq);
+        assert_eq!(dropped.load(Ordering::Acquire), BATCHES * PER_BATCH);
+        Ok(())
     }
 }

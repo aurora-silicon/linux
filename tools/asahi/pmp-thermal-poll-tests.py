@@ -73,6 +73,7 @@ enum hrtimer_restart { HRTIMER_NORESTART = 0, HRTIMER_RESTART = 1 };
 #define U64_MAX UINT64_MAX
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#define max(a, b) ((a) > (b) ? (a) : (b))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define pr_info_ratelimited(...) discard(__VA_ARGS__)
@@ -279,6 +280,13 @@ static void apple_pmp_critical_dump(const struct apple_pmp_snapshot *snapshot,
 {
 	(void)snapshot; (void)reason; (void)value; (void)error;
 	assert(0);
+}
+
+static void apple_pmp_note_zero(const struct apple_pmp_snapshot *s, bool held,
+				bool cpus_idle, bool die_idle)
+{
+	assert(pmp_thermal.lock.locked == 1);
+	(void)s; (void)held; (void)cpus_idle; (void)die_idle;
 }
 
 static void apple_pmp_gpu_publish(const void *s, u64 epoch, unsigned int level, u64 ns)
