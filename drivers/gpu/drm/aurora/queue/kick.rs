@@ -1213,12 +1213,27 @@ impl Queue {
                         let local_render = !self.spec.is_m5_family() && is_compute
                             && ring::render_target(cmd).is_some();
                         let primary = if self.spec.is_classic() {
-                            local_render
+                            local_render && self.vm.latest_classic_render_fence().is_some()
                         } else {
                             local_render && self.render_busy(&g, 0)
                         };
                         let sibling = local_render && paired && self.render_busy(&g, 1);
-                        let representable = if self.spec.is_m5_family() { true } else {
+                        let representable = if self.spec.is_m5_family() {
+                            true
+                        } else if self.spec.is_classic() {
+                            if fw_waits.is_taken(is_compute, channel, prep_rgen) {
+                                true
+                            } else {
+                                let foreign = fw_waits.live_foreign_count(g17p_own_qid);
+                                let has_own = is_compute
+                                    && self.spec.shares_vm_compute_pipe()
+                                    && g17p_own_qid
+                                        .is_some_and(|qid| fw_waits.own_fence(qid).is_some());
+                                classic_fw_wait_representable(
+                                    is_compute, foreign, primary, has_own,
+                                )
+                            }
+                        } else {
                             let foreign = fw_waits.live_foreign_count(g17p_own_qid);
                             g17p_fw_wait_representable(foreign, primary || sibling)
                             && (!paired || !fw_waits.has_pending() || if is_compute {
@@ -1239,14 +1254,20 @@ impl Queue {
                             || (can_fw_wait && (!settled || !representable || host_ts_blocked)) {
                             let blocker = fw_waits.first_unsignalled().or_else(|| {
                                 if is_compute {
-                                    primary.then(|| self.render_stamp_slot.latest_pending())
-                                        .flatten()
-                                        .or_else(|| {
-                                            sibling.then(|| {
-                                                g.render_sibling.as_ref()
-                                                    .and_then(|s| s.slot.latest_pending())
-                                            }).flatten()
-                                        })
+                                    if self.spec.is_classic() {
+                                        primary
+                                            .then(|| self.vm.latest_classic_render_fence())
+                                            .flatten()
+                                    } else {
+                                        primary.then(|| self.render_stamp_slot.latest_pending())
+                                            .flatten()
+                                            .or_else(|| {
+                                                sibling.then(|| {
+                                                    g.render_sibling.as_ref()
+                                                        .and_then(|s| s.slot.latest_pending())
+                                                }).flatten()
+                                            })
+                                    }
                                 } else {
                                     let other = 1 - rend_pair;
                                     self.render_busy(&g, other).then(|| {
@@ -1808,12 +1829,20 @@ impl Queue {
                             )?
                         }
                     } else if self.spec.is_classic() {
-                        self.submit_classic_render(
+                        match self.submit_classic_render(
                             &mut g, &mut db, &mut head, prepared_ts, fw_waits, cmd, &cmds, ci,
                             &mut stamp_prep, &mut room, &mut room2, classic_render.take(),
-                            classic_guard.take(), render_scs, is_g15_abi,
+                            classic_guard.take(), render_scs, channel, can_fw_wait, is_g15_abi,
                             drained, long, has_replay, &mut _manager_freed,
-                        )?
+                        )? {
+                            ClassicRenderOutcome::Submitted(f) => f,
+                            ClassicRenderOutcome::Blocked(blocker) => {
+                                blocked = Some((
+                                    ci, tmp_cons, Some(blocker), KeepReason::FwSettle,
+                                ));
+                                continue 'cmds;
+                            }
+                        }
                     } else {
                         self.submit_sksm_render(
                             &mut g, &mut db, &mut head, prepared_ts, fw_waits, cmd,

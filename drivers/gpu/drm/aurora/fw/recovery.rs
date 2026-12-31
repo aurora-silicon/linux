@@ -1242,6 +1242,9 @@ impl Firmware {
                         e.slot.note_progress(now);
                     }
                 }
+                if e.slot.head_waiting_on_producer() {
+                    e.slot.note_progress(now);
+                }
                 let Some(since) = e.slot.progress_since() else { continue; };
                 if let Some(ms) = e.slot.head_timeout_ms() { w.timeout_ms = ms; }
                 if e.slot.head_long() { w.timeout_ms = classic_long_deadline_ms(w.timeout_ms); }

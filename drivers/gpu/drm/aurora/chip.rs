@@ -2641,6 +2641,7 @@ const fn classic_42(
             | CHIP_F_CLASSIC_PM
             | CHIP_F_ADT_OPPS
             | CHIP_F_ZLS_DEPTH_ONLY
+            | CHIP_F_RENDER_CROSS_WAITS
             | extra_flags,
         feed_floor_pct: 100,
         gpu_bound_rx_util_min: None,

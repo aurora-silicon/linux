@@ -650,6 +650,11 @@ enum ClassicComputeOutcome {
     Blocked(Fence),
 }
 
+enum ClassicRenderOutcome {
+    Submitted(Fence),
+    Blocked(Fence),
+}
+
 impl Queue {
     /// The compute QID this queue holds, [`NO_QID`] while it holds none.
     pub(crate) fn qid(&self) -> u32 { self.qid.load(Ordering::Acquire) }

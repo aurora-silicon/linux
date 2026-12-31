@@ -53,39 +53,29 @@ mod suite {
         v
     }
 
-    /// The fragment kick the tiling of each of a pair's renders waits for, on Classic and on a
-    /// HAL200 queue's only pair. A step is a render's `ta_prior_render` and `frag_prior_render`,
-    /// what the pair had retired by then and the wait, both as the render's place from 1. Kicks
-    /// start past `base`.
+    /// The fragment kick the tiling of each of a pair's renders waits for on a HAL200 queue's
+    /// only pair (which has no FS-ring fragment barrier and therefore inherits `TilingWaits`).
+    /// A step is a render's `ta_prior_render` and `frag_prior_render`, what the pair had retired
+    /// by then and the wait, both as the render's place from 1. Kicks start past `base`.
     fn check_tiling_waits(base: u64, steps: &[(u64, u64, u64, u64)]) {
         use queue::RenderMark;
-        for classic in [true, false] {
-            let mut log = ok!(queue::RenderLog::new());
-            let mut tiling = queue::TilingWaits::default();
-            let mut c = ring::DecodedCmd::zeroed();
-            for (seq, &(ta, frag, retired, want)) in (1u64..).zip(steps) {
-                c.rseq = seq;
-                c.render.ta_prior_render = ta;
-                c.render.frag_prior_render = frag;
-                /* A Classic kick is its stamp and the mark names the pipe. HAL200 has both. */
-                let stamp = if classic { 3 } else { 40 + seq };
-                let own = RenderMark { seq, kick: base + seq, stamp, pair: 0, initbm: false };
-                let at = |n: u64| (n != 0).then_some(base + n);
-                if classic {
-                    let got = queue::classic_ta_fs_wait(
-                        &log, &c, own, &mut tiling, base + retired, false,
-                    );
-                    eqs!(got => at(want).map(|kick| (kick as u32) << 8));
-                } else {
-                    let through = queue::hal200_ta_through(&log, &c, 0, 40 + retired);
-                    let newest = (own.kick - 1, stamp - 1);
-                    let got = queue::hal200_ta_fs_wait(
-                        &c, through, &mut tiling, newest, 40 + retired,
-                    );
-                    eqs!(got => at(want));
-                }
-                log.note(own);
-            }
+        let mut log = ok!(queue::RenderLog::new());
+        let mut tiling = queue::TilingWaits::default();
+        let mut c = ring::DecodedCmd::zeroed();
+        for (seq, &(ta, frag, retired, want)) in (1u64..).zip(steps) {
+            c.rseq = seq;
+            c.render.ta_prior_render = ta;
+            c.render.frag_prior_render = frag;
+            let stamp = 40 + seq;
+            let own = RenderMark { seq, kick: base + seq, stamp, pair: 0, initbm: false };
+            let at = |n: u64| (n != 0).then_some(base + n);
+            let through = queue::hal200_ta_through(&log, &c, 0, 40 + retired);
+            let newest = (own.kick - 1, stamp - 1);
+            let got = queue::hal200_ta_fs_wait(
+                &c, through, &mut tiling, newest, 40 + retired,
+            );
+            eqs!(got => at(want));
+            log.note(own);
         }
     }
 
@@ -2426,6 +2416,45 @@ mod suite {
         }
     }
 
+    /// On Classic, `classic_ta_fs_wait` tracks only `ta_prior_render` without inheriting
+    /// `TilingWaits`, while `classic_fs_prior_wait` places `frag_prior_render` on `CL_R_FS_RING_OFF`.
+    #[test]
+    fn test_classic_split_ta_fs_sequence() {
+        use queue::RenderMark;
+        for base in [0u64, 0xff_fffe, 0xff_fffd, 0xff_fffc] {
+            let mut log = ok!(queue::RenderLog::new());
+            let mut c = ring::DecodedCmd::zeroed();
+            let steps: &[(u64, u64, u64, u64, u64)] = &[
+                /* (ta, frag, retired, want_ta_kick, want_fs_kick) */
+                (0, 0, 0, 0, 0),
+                (0, 0, 0, 0, 0),
+                /* Render 3 waits on render 1 in TA (which also covers frag=2). */
+                (2, 2, 0, 1, 0),
+                /* Render 4 has ta=0, frag=2: TA does not inherit render 3's wait; FS waits on 2. */
+                (0, 2, 0, 0, 2),
+                /* Render 5 has ta=4, frag=1: TA waits on 1, FS waits on 4 (full TA || 3D). */
+                (4, 1, 0, 1, 4),
+                /* Render 6 has ta=0, frag=1: TA runs free, FS waits on 5. */
+                (0, 1, 0, 0, 5),
+                /* Render 7 with render 2 retired: ta=5 -> retired (None), frag=1 -> FS waits on 6. */
+                (5, 1, 2, 0, 6),
+            ];
+            for (seq, &(ta, frag, retired, want_ta, want_fs)) in (1u64..).zip(steps) {
+                c.rseq = seq;
+                c.render.ta_prior_render = ta;
+                c.render.frag_prior_render = frag;
+                let own = RenderMark { seq, kick: base + seq, stamp: 3, pair: 0, initbm: false };
+                let at = |n: u64| (n != 0).then_some(((base + n) as u32) << 8);
+                let got_ta = queue::classic_ta_fs_wait(&log, &c, own, base + retired, false);
+                let got_fs = queue::classic_fs_prior_wait(
+                    &log, &c, own, got_ta, base + retired, false,
+                );
+                eqs!(got_ta => at(want_ta), got_fs => at(want_fs));
+                log.note(own);
+            }
+        }
+    }
+
     #[test]
     fn test_sksm_long_job_execution_renewals() {
         use fw::{sksm_head_watch, sksm_renewal, HeadWatch, Renewal};
@@ -2491,11 +2520,11 @@ mod suite {
     fn test_classic_cross_queue_pin_and_adoption() {
         use kernel::dma_fence::RawDmaFence;
         use kernel::sync::Arc;
-        for chip_id in [0x8122u32, 0x6030, 0x6031, 0x8132] {
+        for chip_id in [0x8122u32, 0x6030, 0x6031, 0x6032, 0x6034, 0x8132] {
             let spec = ok!(chip::lookup_by_id(chip_id));
             checks!(
                 spec.firmware_cross_waits(),
-                !spec.firmware_render_cross_waits(),
+                spec.firmware_render_cross_waits(),
                 !spec.compute_visible_completion(),
             );
         }
@@ -2506,7 +2535,7 @@ mod suite {
 
         let prod_slot = stamp_slot!(21);
         let cons_slot = stamp_slot!(22);
-        let (pf, _) = ok!(prod_slot.push(true));
+        let (pf, p1) = ok!(prod_slot.push(true));
         let (cf, c_stamp) = ok!(cons_slot.push(true));
         fence::export_source(
             &pf,
@@ -2524,18 +2553,32 @@ mod suite {
             [const { None }; 2];
         /* Own event_id is skipped for compute self-waits. */
         eqs!(waits.peek_classic_sources(true, 0, Some(0x21), &mut out) => 0);
-        /* Foreign queue sees the source. */
+        /* Foreign queue sees the source; settling + marking taken records per-engine consumption
+         * for this reset generation only so subsequent cmds in a multi-cmd kick do not re-check
+         * already-emitted foreign waits against local barriers. */
+        assert!(waits.settled(true, 0, 7));
+        checks!(!waits.is_taken(true, 0, 7), !waits.is_taken(false, 0, 7));
         eqs!(waits.peek_classic_sources(true, 0, Some(0x22), &mut out) => 1);
         waits.mark_classic_taken(true, 0);
+        checks!(
+            waits.is_taken(true, 0, 7),
+            !waits.is_taken(false, 0, 7),
+            !waits.is_taken(true, 0, 8),
+        );
         eqs!(waits.peek_classic_sources(true, 0, Some(0x22), &mut out) => 0);
 
-        /* Pin held by consumer StampSlot drops to 0 on retirement. */
+        /* Pin held by consumer StampSlot drops to 0 on retirement; head_waiting_on_producer
+         * tracks unsignaled firmware producers so watchdog / long-compute accounting pauses. */
         pin.pins.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         let guard = fw::ClassicPipePinGuard(Arc::clone(&pin));
         eqs!(pin.pin_count() => 1);
+        checks!(!cons_slot.head_waiting_on_producer());
         cons_slot.set_producer(c_stamp, &pf);
         cons_slot.set_classic_pin(c_stamp, guard);
+        checks!(cons_slot.head_waiting_on_producer());
         eqs!(pin.pin_count() => 1);
+        eqs!(prod_slot.retire_hardirq(p1, 1) => 1);
+        checks!(!cons_slot.head_waiting_on_producer());
         eqs!(cons_slot.retire_hardirq(c_stamp, 1) => 1);
         eqs!(pin.pin_count() => 0);
         assert!(shim::fence_is_signaled(cf.raw()));
@@ -2586,7 +2629,37 @@ mod suite {
         let repinned = fw::pin_classic_producer_in(&table, 0x21, 43, 8);
         assert!(repinned.is_some());
         eqs!(pin.pin_count() => 1);
-        drop(repinned);
+        let guard = ok!(repinned);
+        checks!(!guard.is_render(), !guard.had_initbm());
+        eqs!(guard.barrier_stamp_va(false) => 0x70_0001_0000,
+             guard.barrier_stamp_va(true) => 0x70_0001_0000);
+        drop(guard);
+
+        /* Render producer pin: render->render uses fw_stamp_va, render->compute uses
+         * user_stamp_va, had_initbm tracks pending InitBM across stamps. */
+        let rpin = ok!(fw::ClassicPipePin::new_render(0x11, 0x70_0003_0000, 0x70_0004_0000));
+        rpin.had_initbm.store(true, core::sync::atomic::Ordering::Release);
+        rpin.rgen.store(9, core::sync::atomic::Ordering::Relaxed);
+        rpin.vm_id.store(44, core::sync::atomic::Ordering::Release);
+        let mut rtable: [Option<Arc<fw::ClassicPipePin>>; 0x12] = [const { None }; 0x12];
+        rtable[0x11] = Some(Arc::clone(&rpin));
+        let rguard = ok!(fw::pin_classic_producer_in(&rtable, 0x11, 44, 9));
+        checks!(rguard.is_render(), rguard.had_initbm());
+        eqs!(rguard.barrier_stamp_va(true) => 0x70_0004_0000,
+             rguard.barrier_stamp_va(false) => 0x70_0003_0000);
+        drop(rguard);
+
+        /* StampSlot::has_initbm_pending tracks active InitBM renders until retired. */
+        let rslot = stamp_slot!(0x71);
+        let live = ok!(Arc::new(core::sync::atomic::AtomicU32::new(0), GFP_KERNEL));
+        let (_rf1, rs1) = ok!(rslot.push(true));
+        checks!(!rslot.has_initbm_pending());
+        rslot.note_initbm(rs1, &live);
+        let (_rf2, rs2) = ok!(rslot.push(true));
+        checks!(rslot.has_initbm_pending());
+        eqs!(rslot.retire_hardirq(rs1, 1) => 1);
+        checks!(!rslot.has_initbm_pending());
+        eqs!(rslot.retire_hardirq(rs2, 2) => 1);
         eqs!(pin.pin_count() => 0);
     }
 

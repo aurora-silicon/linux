@@ -71,11 +71,36 @@ mod render_overlap_tests {
             Through::At(RenderMark { seq: 4, kick: 10, stamp: 1, pair: 1, initbm: false }),
         );
 
-        // 3. Non-M5 backlog caps firmware waits at 1 and rejects compute with busy local render.
-        assert_eq!(backlog_max_fw_waits(true, true, false, false), FW_WAITS);
-        assert_eq!(backlog_max_fw_waits(false, true, false, false), 1);
-        assert_eq!(backlog_max_fw_waits(false, true, true, false), 1);
-        assert_eq!(backlog_max_fw_waits(false, true, true, true), 0);
+        // 3. M5 allows FW_WAITS; Classic allows 2 (1 when local render busy); HAL200 caps at 1 (0 with local render).
+        assert_eq!(backlog_max_fw_waits(true, false, true, false, false), FW_WAITS);
+        assert_eq!(backlog_max_fw_waits(false, true, true, false, false), 2);
+        assert_eq!(backlog_max_fw_waits(false, true, true, true, false), 2);
+        assert_eq!(backlog_max_fw_waits(false, true, true, true, true), 1);
+        assert_eq!(backlog_max_fw_waits(false, true, false, false, false), 0);
+        assert_eq!(backlog_max_fw_waits(false, false, true, false, false), 1);
+        assert_eq!(backlog_max_fw_waits(false, false, true, true, false), 1);
+        assert_eq!(backlog_max_fw_waits(false, false, true, true, true), 0);
+
+        // 4. Classic firmware wait representability & TA ring entry budget.
+        assert!(classic_fw_wait_representable(false, 0, false, false));
+        assert!(classic_fw_wait_representable(false, 2, true, true));
+        assert!(!classic_fw_wait_representable(false, 3, false, false));
+        assert!(classic_fw_wait_representable(true, 2, false, false));
+        assert!(!classic_fw_wait_representable(true, 2, true, false));
+        assert!(classic_fw_wait_representable(true, 1, true, false));
+        assert!(classic_fw_wait_representable(true, 1, false, true));
+        assert!(!classic_fw_wait_representable(true, 1, true, true));
+        assert!(classic_fw_wait_representable(true, 0, true, true));
+        assert_eq!(classic_stamp_max(0x100, 0x200), 0x200);
+        assert_eq!(classic_stamp_max(0x200, 0x100), 0x200);
+        assert_eq!(classic_stamp_max(0xffff_ff00, 0x0000_0100), 0x0000_0100);
+        assert_eq!(classic_stamp_max(0x0000_0100, 0xffff_ff00), 0x0000_0100);
+        assert_eq!(classic_ta_non_cross_entries(false, false, false, false, false), 1);
+        assert_eq!(classic_ta_non_cross_entries(false, true, false, true, true), 4);
+        assert_eq!(classic_ta_non_cross_entries(true, false, false, false, false), 2);
+        assert_eq!(classic_ta_non_cross_entries(true, true, true, true, true), 4);
+        assert!(classic_ta_non_cross_entries(true, true, true, true, true)
+            <= crate::vm::CLASSIC_MAX_TA_RING_ENTRIES as usize);
     }
     #[test]
     fn test_hal200_fragment_wait() {
