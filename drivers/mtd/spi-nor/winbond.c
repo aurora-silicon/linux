@@ -413,6 +413,11 @@ static const struct flash_info winbond_nor_parts[] = {
 		.flags = SPI_NOR_HAS_LOCK | SPI_NOR_HAS_TB | SPI_NOR_TB_SR_BIT6 |
 			 SPI_NOR_4BIT_BP | SPI_NOR_HAS_CMP,
 	}, {
+		/* Boot flash of some Apple M6 Macs; the SFDP table can be blank */
+		.id = SNOR_ID(0xef, 0x65, 0x14),
+		.size = SZ_1M,
+		.no_sfdp_flags = SECT_4K,
+	}, {
 		/* W25Q16JV-M */
 		.id = SNOR_ID(0xef, 0x70, 0x15),
 		.name = "w25q16jv-im/jm",
