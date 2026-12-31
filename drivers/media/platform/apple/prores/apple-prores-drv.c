@@ -33,6 +33,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -41,6 +42,7 @@
 #include <linux/scatterlist.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/dart.h>
 #include <linux/spinlock.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -1619,6 +1621,9 @@ struct apr_parked {
 	struct file *file;
 };
 
+/* The M3 family's engines have two DARTs. */
+#define APR_MAX_DARTS	2
+
 struct apr_dev {
 	const struct apr_variant *variant;
 	struct device *dev;
@@ -1631,6 +1636,9 @@ struct apr_dev {
 	const struct apr_tunable *tunables[APRI_MAX_BLOCKS];
 	size_t num_tunables[APRI_MAX_BLOCKS];
 	struct reset_control *reset;
+	/* The engine's DARTs, restored after a reset. */
+	struct device *darts[APR_MAX_DARTS];
+	unsigned int num_darts;
 	struct dev_pm_domain_list *pd_list;
 	int irq[2];
 
@@ -1665,7 +1673,7 @@ struct apr_dev {
 	u32 done;		/* the engine has consumed the ring up to here */
 	u16 next_id;		/* id for the next decode job, never 0 */
 	bool ring_ready;	/* engine registers programmed since power-up */
-	bool broken;		/* timed out with no way to reset */
+	bool broken;		/* no reset, or its DARTs were not restored */
 	bool dma_quarantined;	/* unreset DMA backing/ring/stats retained */
 	bool hung;		/* ring state is inconsistent, reset now */
 	bool resetting;		/* the watchdog is resetting the engine */
@@ -1724,12 +1732,65 @@ VISIBLE_IF_KUNIT u32 apr_read(struct apr_dev *apr, u32 reg)
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_read);
 
+VISIBLE_IF_KUNIT int apr_reset_line(struct apr_dev *apr)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apr_reset_line, apr);
+	return reset_control_reset(apr->reset);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_reset_line);
+
+VISIBLE_IF_KUNIT int apr_dart_save(struct device *dart)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apr_dart_save, dart);
+	return apple_dart_state_save(dart);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_dart_save);
+
+VISIBLE_IF_KUNIT int apr_dart_restore(struct device *dart)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apr_dart_restore, dart);
+	return apple_dart_state_restore(dart);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_dart_restore);
+
+/*
+ * The reset line is a PMGR domain that also holds the engine's DARTs, so a
+ * reset clears their translations. Save them before it and restore them after
+ * it, as the scaler does. Returns whether the engine was reset, and so stopped
+ * its DMA. If a DART could not be saved or restored the engine is still reset,
+ * but refuses further jobs: they would only fault.
+ */
 VISIBLE_IF_KUNIT int apr_hw_reset(struct apr_dev *apr)
 {
+	bool saved[APR_MAX_DARTS] = {};
+	int ret, err, dart_err = 0;
+	unsigned long flags;
+	unsigned int i;
+
 	KUNIT_STATIC_STUB_REDIRECT(apr_hw_reset, apr);
 	if (!apr->reset)
 		return -ENODEV;
-	return reset_control_reset(apr->reset);
+	for (i = 0; i < apr->num_darts; i++) {
+		err = apr_dart_save(apr->darts[i]);
+		saved[i] = !err;
+		dart_err = dart_err ?: err;
+	}
+	ret = apr_reset_line(apr);
+	for (i = 0; i < apr->num_darts; i++) {
+		if (!saved[i])
+			continue;
+		err = apr_dart_restore(apr->darts[i]);
+		dart_err = dart_err ?: err;
+	}
+	if (dart_err) {
+		dev_err(apr->dev,
+			"DART not restored after a reset (%d), refusing further jobs\n",
+			dart_err);
+		spin_lock_irqsave(&apr->hw_lock, flags);
+		apr->broken = true;
+		spin_unlock_irqrestore(&apr->hw_lock, flags);
+	}
+	return ret;
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_hw_reset);
 
@@ -4045,6 +4106,43 @@ static bool apr_has_windows(struct device *dev, const struct apr_variant *v)
 	return true;
 }
 
+static void apr_put_dart(void *data)
+{
+	put_device(data);
+}
+
+/* Find every DART the engine uses: a reset clears all of them. */
+static int apr_get_darts(struct apr_dev *apr)
+{
+	struct device *dev = apr->dev;
+	struct of_phandle_args args;
+	struct platform_device *pdev;
+	unsigned int i, j;
+	int ret;
+
+	for (i = 0; !of_parse_phandle_with_args(dev->of_node, "iommus",
+						"#iommu-cells", i, &args); i++) {
+		pdev = of_find_device_by_node(args.np);
+		of_node_put(args.np);
+		if (!pdev)
+			return -EPROBE_DEFER;
+		for (j = 0; j < apr->num_darts; j++)
+			if (apr->darts[j] == &pdev->dev)
+				break;
+		if (j < apr->num_darts) {
+			put_device(&pdev->dev);
+			continue;
+		}
+		ret = devm_add_action_or_reset(dev, apr_put_dart, &pdev->dev);
+		if (ret)
+			return ret;
+		if (apr->num_darts == APR_MAX_DARTS)
+			return -EINVAL;
+		apr->darts[apr->num_darts++] = &pdev->dev;
+	}
+	return 0;
+}
+
 static int apr_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -4131,6 +4229,9 @@ static int apr_probe(struct platform_device *pdev)
 	/* Every buffer the engine touches goes through its DART. */
 	if (!device_iommu_mapped(dev))
 		return dev_err_probe(dev, -ENODEV, "no IOMMU\n");
+	ret = apr_get_darts(apr);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to find the DARTs\n");
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
 	if (ret)
 		return ret;
@@ -4315,6 +4416,17 @@ void apr_kunit_set_watchdog_state(struct apr_dev *apr, bool ring_ready,
 				 msecs_to_jiffies(60000));
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_kunit_set_watchdog_state);
+
+/* A reset line and two DARTs; the tests stub every access to them. */
+void apr_kunit_set_reset(struct apr_dev *apr, struct device *dart0,
+			 struct device *dart1)
+{
+	apr->reset = ERR_PTR(-ENODEV);
+	apr->darts[0] = dart0;
+	apr->darts[1] = dart1;
+	apr->num_darts = 2;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_set_reset);
 
 void apr_kunit_set_ring_ptrs(struct apr_dev *apr, u32 head, u32 done,
 			     u16 next_id, unsigned long progress)

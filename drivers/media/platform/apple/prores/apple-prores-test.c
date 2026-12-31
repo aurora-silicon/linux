@@ -2389,6 +2389,143 @@ static void apr_test_watchdog_reset_ok_retires_uncertain(struct kunit *test)
 	apr_kunit_vb2_release_mem(dec_dst);
 }
 
+struct apr_test_dart_state {
+	struct apr_test_hw_state hw;	/* first: the other stubs use it */
+	struct device *dart[2];
+	int save_err[2], reset_err, restore_err[2];
+	char log[16];
+	unsigned int n;
+};
+
+static void apr_test_dart_log(struct apr_test_dart_state *st, char c)
+{
+	if (st->n < sizeof(st->log) - 1)
+		st->log[st->n++] = c;
+}
+
+/* The log: a and b save the DARTs, ! resets the engine, A and B restore. */
+static int apr_test_stub_dart_save(struct device *dart)
+{
+	struct apr_test_dart_state *st = kunit_get_current_test()->priv;
+	unsigned int i = dart == st->dart[1];
+
+	apr_test_dart_log(st, 'a' + i);
+	return st->save_err[i];
+}
+
+static int apr_test_stub_reset_line(struct apr_dev *apr)
+{
+	struct apr_test_dart_state *st = kunit_get_current_test()->priv;
+
+	apr_test_dart_log(st, '!');
+	return st->reset_err;
+}
+
+static int apr_test_stub_dart_restore(struct device *dart)
+{
+	struct apr_test_dart_state *st = kunit_get_current_test()->priv;
+	unsigned int i = dart == st->dart[1];
+
+	apr_test_dart_log(st, 'A' + i);
+	return st->restore_err[i];
+}
+
+/* One job times out on an engine with a reset line and two DARTs. */
+static void apr_test_run_dart_reset(struct kunit *test,
+				    struct apr_test_dart_state *st,
+				    const char *log, bool want_broken)
+{
+	bool broken = !want_broken, quarantined = true;
+	struct apr_vb2_mem *src, *dst;
+	struct device *dev;
+	struct apr_dev *apr;
+	int ret;
+
+	dev = kunit_device_register(test, "apr-dart-reset");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	st->dart[0] = kunit_device_register(test, "apr-dart0");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, st->dart[0]);
+	st->dart[1] = kunit_device_register(test, "apr-dart1");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, st->dart[1]);
+
+	apr = apr_kunit_alloc_dev(dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	ret = kunit_add_action_or_reset(test, apr_test_free_dev_action, apr);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	apr_kunit_set_reset(apr, st->dart[0], st->dart[1]);
+
+	src = apr_kunit_alloc_mem(false, false);
+	dst = apr_kunit_alloc_mem(false, false);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+
+	test->priv = st;
+	kunit_activate_static_stub(test, apr_read, apr_test_stub_read);
+	kunit_activate_static_stub(test, apr_write, apr_test_stub_write);
+	kunit_activate_static_stub(test, apr_complete, apr_test_stub_complete);
+	kunit_activate_static_stub(test, apr_dart_save, apr_test_stub_dart_save);
+	kunit_activate_static_stub(test, apr_reset_line, apr_test_stub_reset_line);
+	kunit_activate_static_stub(test, apr_dart_restore,
+				   apr_test_stub_dart_restore);
+
+	apr_kunit_set_watchdog_state(apr, true, false, false);
+	apr_kunit_set_ring_ptrs(apr, APR_ENCODE_DESC_BYTES, 0, 1,
+				jiffies - 10 * HZ);
+	apr_kunit_queue_job(apr, false, 0, APR_ENCODE_DESC_BYTES, src, dst, NULL);
+	apr_kunit_run_watchdog(apr);
+
+	apr_kunit_get_watchdog_state(apr, NULL, &broken, NULL, NULL);
+	apr_kunit_get_quarantine_state(apr, &quarantined, NULL, NULL, NULL,
+				       NULL, NULL, NULL, 0);
+	KUNIT_EXPECT_STREQ(test, st->log, log);
+	KUNIT_EXPECT_EQ(test, broken, want_broken);
+	/* After a reset the buffers go back and the Mac can sleep. */
+	KUNIT_EXPECT_EQ(test, quarantined, st->reset_err != 0);
+	KUNIT_EXPECT_EQ(test, st->hw.completions, 1U);
+
+	apr_kunit_vb2_release_mem(src);
+	apr_kunit_vb2_release_mem(dst);
+}
+
+static void apr_test_reset_keeps_darts(struct kunit *test)
+{
+	struct apr_test_dart_state *st;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	apr_test_run_dart_reset(test, st, "ab!AB", false);
+}
+
+static void apr_test_reset_dart_restore_fails(struct kunit *test)
+{
+	struct apr_test_dart_state *st;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	st->restore_err[0] = -EIO;
+	apr_test_run_dart_reset(test, st, "ab!AB", true);
+}
+
+static void apr_test_reset_dart_save_fails(struct kunit *test)
+{
+	struct apr_test_dart_state *st;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	st->save_err[0] = -EBUSY;
+	apr_test_run_dart_reset(test, st, "ab!B", true);
+}
+
+static void apr_test_reset_fails_restores_darts(struct kunit *test)
+{
+	struct apr_test_dart_state *st;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	st->reset_err = -ETIMEDOUT;
+	apr_test_run_dart_reset(test, st, "ab!AB", true);
+}
+
 static void apr_test_watchdog_failed_reset_quarantines_dma(struct kunit *test)
 {
 	struct apr_test_hw_state *st;
@@ -2985,6 +3122,10 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_watchdog_unpowered_no_mmio),
 	KUNIT_CASE(apr_test_watchdog_acked_retires_normally),
 	KUNIT_CASE(apr_test_watchdog_reset_ok_retires_uncertain),
+	KUNIT_CASE(apr_test_reset_keeps_darts),
+	KUNIT_CASE(apr_test_reset_dart_restore_fails),
+	KUNIT_CASE(apr_test_reset_dart_save_fails),
+	KUNIT_CASE(apr_test_reset_fails_restores_darts),
 	KUNIT_CASE(apr_test_watchdog_failed_reset_quarantines_dma),
 	KUNIT_CASE(apr_test_watchdog_failed_reset_parks_open_jobs),
 	KUNIT_CASE(apr_test_unbind_drains_ring),
