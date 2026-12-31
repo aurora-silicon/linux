@@ -2344,6 +2344,24 @@ impl Drop for RenderPrepGuard<'_> {
     }
 }
 impl Cache {
+    /// Seeds this VM's render pools again for a new firmware. Nothing may be in flight.
+    pub(crate) fn hib_reseed(&self) -> Result {
+        let ready = self.ready.lock();
+        if let Some(arena) = ready.render.as_ref() {
+            arena.pools.hib_reseed()?;
+            if let Some(scs) = arena.scs.as_ref() {
+                scs.pools.hib_reseed()?;
+            }
+        }
+        let ext = self.pb_ext.lock().clone();
+        for arena in ext.iter().flatten() {
+            if !arena.allocator.abandoned() {
+                arena.allocator.hib_reseed_base()?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(
         factory: Factory,
         bind: mmu::VmBind,

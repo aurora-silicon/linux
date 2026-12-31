@@ -305,6 +305,10 @@ pub(crate) struct Shared {
     pub(crate) data: Range<u64>,
     /// Physical address of the accepted RTKit buffer, 0 before.
     pub(crate) rtkit_buffer: AtomicU64,
+    /// The mapping of that buffer and its physical address. A firmware that starts after a
+    /// hibernation names the buffer again.
+    rtkit_map: AtomicPtr<core::ffi::c_void>,
+    rtkit_mapped: AtomicU64,
     /// A firmware session whose start or backend start failed: retained, rings still drained.
     pub(crate) orphaned: AtomicBool,
     /// From a system sleep's `.prepare` until the firmware restarted: nothing reads its
@@ -336,6 +340,15 @@ pub(crate) struct Shared {
     sleep_ps: AtomicU32,
     /// Monotonic sleep/wake epoch for statistics telemetry invalidation across system sleep.
     pub(crate) sleep_epoch: AtomicU64,
+    /// A hibernation closed publication, with the firmware left running. Stays set on a kernel
+    /// restored after a power-off, where that firmware is gone.
+    pub(crate) hib_closed: AtomicBool,
+    /// Restored after a power-off with everything ready for a firmware that has yet to start.
+    hib_cold: AtomicBool,
+    /// The PM notifier is registered, which starts the firmware after a power-off.
+    pm_notified: AtomicBool,
+    /// A sleep lowered the domain of a GPU that a hibernation lost: `.complete` raises it again.
+    hib_lowered: AtomicBool,
     /// The stop left to a system sleep's commit, until `.complete` finishes it.
     sleep_commit: AtomicPtr<core::ffi::c_void>,
     /// Dedicated high-priority per-CPU workqueue for immediate completion polling.
@@ -836,6 +849,8 @@ impl Gpu {
                 started: AtomicBool::new(false),
                 data,
                 rtkit_buffer: AtomicU64::new(0),
+                rtkit_map: AtomicPtr::new(core::ptr::null_mut()),
+                rtkit_mapped: AtomicU64::new(0),
                 orphaned: AtomicBool::new(false),
                 sleeping: AtomicBool::new(false),
                 sleep_dark_held: AtomicBool::new(false),
@@ -851,6 +866,10 @@ impl Gpu {
                 active_render_vms,
                 sleep_ps: AtomicU32::new(0),
                 sleep_epoch: AtomicU64::new(0),
+                hib_closed: AtomicBool::new(false),
+                hib_cold: AtomicBool::new(false),
+                pm_notified: AtomicBool::new(false),
+                hib_lowered: AtomicBool::new(false),
                 sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
                 events,
                 events_unbound,

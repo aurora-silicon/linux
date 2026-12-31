@@ -535,6 +535,11 @@ impl Allocator {
         let submitted = read64(&self.submitted, 0)?;
         Ok(submitted != 0 && submitted == self.retired_submitted.load(Ordering::Acquire))
     }
+    /// Whether a render that a recovery aborted used this allocator, once nothing is in flight: it
+    /// never retires. Its VM failed, so no render takes the allocator again.
+    pub(crate) fn abandoned(&self) -> bool {
+        self.published() && matches!(self.retired(), Ok(false))
+    }
     /// Whether the uncached submission counter accounts for `renders` additional renders
     /// reaching `target` beyond previously retired flights, and matches exact host conservation
     /// when `idle` drains render flights. The descriptor itself is ASC-cached (`FwCoherent`) so
@@ -573,6 +578,42 @@ impl Allocator {
     }
     pub(crate) fn heap_gva(&self) -> Result<u64> {
         gva(&self.heap)
+    }
+    /// Seeds the pool and its descriptor again for a new firmware: what the old one had cached of
+    /// them is lost. `seeds` is the size of a pool that can't shrink.
+    fn hib_reseed(&self, seeds: u32) -> Result {
+        if !self.published() {
+            return Ok(());
+        }
+        if !self.retired()? {
+            return Err(EBUSY);
+        }
+        if let Some(uma) = self.uma.as_deref() {
+            let _pieces = uma.pieces.lock();
+            return self.reseed_uma(uma.pool_va, uma.backed.load(Ordering::Acquire));
+        }
+        let pool_va = gva(&self.pool)?;
+        super::slots::init_uma_pool(&self.state, &self.list, pool_va, seeds)?;
+        let mut image = buffer::uma_manager_image(
+            self.descriptor.va,
+            engine::RENDER_UMA_SLOT + self.id,
+            gva(&self.state)?,
+            gva(&self.list)?,
+            self.submitted.va,
+            seeds,
+            super::rt::freelist_records(seeds),
+        );
+        let completed = self.retired_submitted.load(Ordering::Acquire);
+        image[uma_manager::COMPLETED..uma_manager::COMPLETED + 8]
+            .copy_from_slice(&completed.to_le_bytes());
+        super::regs::wmb();
+        self.descriptor.write(0, &image)?;
+        super::regs::wmb();
+        Ok(())
+    }
+    /// As [`Self::hib_reseed`], for a recovery slot's allocator.
+    pub(crate) fn hib_reseed_base(&self) -> Result {
+        self.hib_reseed(Placement::Base.seeds())
     }
     /// True while this unit owns a shrinkable render UMA pool that is full.
     pub(crate) fn uma_can_shrink(&self) -> bool {
@@ -919,6 +960,13 @@ impl PoolSet {
             heap_blocks: self.heap_blocks,
             seeds,
         })
+    }
+    /// Seeds every allocator again for a new firmware.
+    pub(crate) fn hib_reseed(&self) -> Result {
+        for unit in self.units.iter().filter(|unit| !unit.abandoned()) {
+            unit.hib_reseed(self.seeds)?;
+        }
+        Ok(())
     }
     /// Freelist entries of the set's UMA pools.
     pub(crate) fn seeds(&self) -> u32 {

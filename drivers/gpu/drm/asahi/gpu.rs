@@ -3964,7 +3964,7 @@ impl GpuManagerPriv for GpuManager::ver {
 /// Whether `pm_hibernate_restored_cold()` indicates a cold restore.
 /// Both `1` (same-PA record) and negative errors such as `-ENODATA` (e.g. EFI
 /// physical KASLR relocation) fail safe as cold restores; only `0` is same-boot.
-fn hib_restore_is_cold(restored_cold: core::ffi::c_int) -> bool {
+pub(crate) fn hib_restore_is_cold(restored_cold: core::ffi::c_int) -> bool {
     restored_cold != 0
 }
 

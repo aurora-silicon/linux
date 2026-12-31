@@ -342,6 +342,20 @@ impl Registry {
         drop(state);
     }
 
+    /// Seeds the render pools of every bound VM again for a new firmware.
+    pub(crate) fn hib_reseed(&self) -> Result {
+        let mut live = KVec::with_capacity(hw::sizes::MAX_VMS as usize, GFP_KERNEL)?;
+        for state in self.vms.lock().iter() {
+            live.push_within_capacity(state.clone()).map_err(|_| ENOMEM)?;
+        }
+        for state in live.iter() {
+            if let Some(cache) = state.resources.as_ref() {
+                cache.hib_reseed()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Drops the registry's references to VMs whose client handle is closed.
     fn prune(&self) {
         loop {
