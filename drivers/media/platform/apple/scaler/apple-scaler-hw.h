@@ -104,8 +104,8 @@ struct asc_csc_desc {
  * @wide: samples are 16 bits in memory (more than 8 significant bits)
  * @lossless: Apple lossless compressed 4:2:0 in one buffer (asc_lossless_geom())
  * @msr23_only: offered only by the firmware-fronted MSR23 engine
- * @interchange: Apple Interchange compressed 4:2:0 in one buffer, read side
- *	only (asc_interchange_geom())
+ * @interchange: Apple Interchange compressed 4:2:0 in one buffer
+ *	(asc_interchange_geom())
  */
 struct asc_format {
 	u32 fourcc;
