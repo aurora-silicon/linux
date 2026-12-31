@@ -63,6 +63,8 @@ struct hardware {
 };
 
 struct delayed_work { unsigned int scheduled; };
+struct notifier_block { void *notifier_call; };
+struct platform_device { void *drvdata; };
 
 struct apple_isp {
 	int ipc_error, wait, fw_state, irq, vbq, buf_lock, video_lock;
@@ -73,6 +75,8 @@ struct apple_isp {
 	struct delayed_work fw_idle_work;
 	struct delayed_work fw_recover_work;
 	bool fw_recovering;
+	struct notifier_block pm_nb, pm_post_nb;
+	int resume_work, privacy, dcp_np, v4l2_dev;
 	struct isp_channel *chan_io, *chan_sm, *chan_tm, *chan_bt;
 	struct isp_channel *ipc_stale;
 	bool ipc_failed;
@@ -177,8 +181,11 @@ static int isp_cmd_ch_buffer_return(struct apple_isp *isp, int ch)
 	return 0;
 }
 
+static bool removing;
 static void apple_isp_wdt_stop(struct apple_isp *isp)
 {
+	/* First in a halt. The one in a removal does not hold video_lock. */
+	CHECK(!removing || !isp->fw_recover_work.scheduled);
 	watchdog_stops++;
 }
 
@@ -282,7 +289,8 @@ static bool irq_disabled;
 static int isp_stop_command_processor(struct apple_isp *isp)
 {
 	shutdown_called = true;
-	return 0;
+	/* As in the driver: firmware with an IPC error takes no stop command. */
+	return isp->ipc_error;
 }
 
 static void isp_disable_irq(struct apple_isp *isp)
@@ -341,14 +349,20 @@ static void isp_free_released_surfaces(struct apple_isp *isp)
 	freed_released++;
 }
 
-static void *system_dfl_wq;
+static int dfl_wq, freezable_wq;
+static void *system_dfl_wq = &dfl_wq, *system_freezable_wq = &freezable_wq;
 static unsigned int idle_schedules;
 static unsigned int msecs_to_jiffies(unsigned int ms) { return ms; }
 static bool mod_delayed_work(void *wq, struct delayed_work *work, unsigned int delay)
 {
+	work->scheduled++;
+	if (work == &synchronizing->fw_recover_work) {
+		/* It touches the hardware: never while the system sleeps. */
+		CHECK(wq == system_freezable_wq && delay == 500);
+		return false;
+	}
 	CHECK(wq == system_dfl_wq && delay == 1000);
 	CHECK(!irq_disabled && !synchronizing->ipc_quiescing);
-	work->scheduled++;
 	idle_schedules++;
 	return false;
 }
@@ -368,6 +382,22 @@ static int isp_ipc_resync(struct apple_isp *isp) { return 0; }
 static void isp_restore_fw_memory(struct apple_isp *isp) { }
 /* #1445's post-restart query; these fixtures never restart (fw.started is clear). */
 static int isp_check_restarted(struct apple_isp *isp) { CHECK(false); return 0; }
+
+/* What a removal does around the firmware is not under test here. */
+#define platform_get_drvdata(pdev) ((pdev)->drvdata)
+#define unregister_pm_notifier(nb) ((void)(nb))
+#define cancel_work_sync(work) ((void)(work))
+#define apple_isp_remove_video(isp) ((void)(isp))
+#define isp_ane_put(isp) ((void)(isp))
+#define apple_isp_free_video(isp) ((void)(isp))
+#define pm_runtime_disable(dev) ((void)(dev))
+#define apple_isp_free_firmware_surface(isp) ((void)(isp))
+#define apple_isp_free_iommu(isp) ((void)(isp))
+#define destroy_workqueue(wq) ((void)(wq))
+#define apple_isp_detach_genpd(isp) ((void)(isp))
+#define capture_privacy_release(privacy) ((void)(privacy))
+#define of_node_put(np) ((void)(np))
+#define v4l2_device_put(dev) ((void)(dev))
 /* DRIVER FUNCTIONS */
 int main(void)
 {
@@ -493,6 +523,31 @@ int main(void)
 	apple_isp_firmware_shutdown(&isp);
 	CHECK(isp.fw_state == ISP_FW_OFF && !isp.fw_idle);
 	CHECK(halts == before_halts + 2 && idle_schedules == 1);
+	/*
+	 * A system sleep stops idle firmware through the flush. A forced stop
+	 * there leaves the restart due that powers the camera module down.
+	 */
+	const struct hardware restart = { .resident_fw = true, .fw_restart = true,
+					  .fw_idle_ms = 1000 };
+	isp.hw = &restart;
+	isp.fw_state = ISP_FW_RUNNING;
+	isp.ipc_error = -EIO;
+	isp.fw_idle = true;
+	isp.fw_recover_work.scheduled = 0;
+	apple_isp_firmware_flush(&isp);
+	CHECK(isp.fw_state == ISP_FW_OFF && !isp.fw_idle);
+	CHECK(isp.fw_recover_work.scheduled == 1);
+	/* The same stop in a removal: no restart may run with its last halt. */
+	struct platform_device pdev = { .drvdata = &isp };
+
+	isp.fw_state = ISP_FW_RUNNING;
+	isp.fw_idle = true;
+	isp.fw_recover_work.scheduled = 0;
+	removing = true;
+	apple_isp_remove(&pdev);
+	removing = false;
+	CHECK(isp.fw_state == ISP_FW_OFF && !isp.fw_recover_work.scheduled);
+	isp.hw = &idle;
 	/* Restart only after fresh channels, with full receive turns restored. */
 	CHECK(isp.ipc_quiescing && isp.ipc_error == -EIO);
 	CHECK(!apple_isp_firmware_boot(&isp));

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Host boundaries for the extracted T6030 PMP selection and power bridge. */
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
@@ -84,6 +85,7 @@ struct apple_pmp_report_offsets {
 	/* Request deferral (T8112 only): T6030 never sets it. */
 	bool defer_requests;
 	const char *name, *fallback, *pwrstate;
+	bool floor_ordered_slots, floor_all_clients, floor_confirm;
 	bool start_at_probe;
 	bool floor_through_sleep_entry;
 	u64 sleep_keep;
@@ -189,11 +191,13 @@ static u64 passive_words[0x14000 / sizeof(u64)];
 static bool passive_present, passive_lockable, passive_data;
 
 static const char *machine;
-static const void *pmp_data;
-static struct device *pmp_device;
 /* Set only while the PMP is stopped for a system sleep, which this test never does. */
-static bool pmp_asleep;
-static bool pmp_restore_failed;
+static struct apple_pmp_bridge {
+	struct device *dev;
+	const void *data;
+	bool asleep;
+	bool restore_failed;
+} pmp_bridges[2];
 static int pmp_lock, ready_calls, add_calls, add_result;
 static int remove_calls;
 static int poll_calls, device_locked, power_calls, power_result, link_calls;
@@ -215,10 +219,27 @@ static void of_node_put(struct device_node *node)
 		node->refs--;
 	}
 }
+
+struct of_device_id {
+	const char *compatible;
+};
+
 static bool of_device_is_compatible(const struct device_node *node,
 				    const char *name)
 {
 	return node && node->compatible && !strcmp(node->compatible, name);
+}
+
+static const struct of_device_id *
+of_match_node(const struct of_device_id *matches,
+	      const struct device_node *node)
+{
+	if (!matches || !node)
+		return NULL;
+	for (; matches->compatible && matches->compatible[0]; matches++)
+		if (of_device_is_compatible(node, matches->compatible))
+			return matches;
+	return NULL;
 }
 static bool of_device_is_available(const struct device_node *node)
 {
@@ -477,7 +498,7 @@ static void lock_drop(struct lock_guard *guard)
 static int apple_pmp_send_power_command(const void *data, u8 command, u16 id,
 					u32 enabled)
 {
-	assert(data == pmp_data && command == 0x0f && id == 5 && enabled == 1);
+	assert(data == pmp_bridges[0].data && command == 0x0f && id == 5 && enabled == 1);
 	assert(pmp_lock == 1 && (start_calls == 1 || poll_calls == 1));
 	power_calls++;
 	return power_result;
@@ -492,13 +513,13 @@ static void queue_work(void *wq, int *work)
 }
 static int apple_pmp_report_check_t6030_gfx(struct device *dev)
 {
-	assert(dev == pmp_device && pmp_lock == 1);
+	assert(dev == pmp_bridges[0].dev && pmp_lock == 1);
 	gfx_check_calls++;
 	return gfx_check_result;
 }
 static int apple_pmp_report_set_t6030_gfx(struct device *dev, bool enabled)
 {
-	assert(dev == pmp_device && pmp_lock == 1);
+	assert(dev == pmp_bridges[0].dev && pmp_lock == 1);
 	(void)enabled;
 	gfx_set_calls++;
 	return 0;
@@ -545,7 +566,7 @@ static void reset(void)
 				      .child = &entry17 };
 	extra_report = (struct device_node){ 0 };
 	report25 = (struct device_node){
-		.compatible = "apple,j613-25g83-pmp-report", .available = true
+		.compatible = "apple,t8122-pmp-25g83-report", .available = true
 	};
 	entry7 =
 		(struct device_node){ .compatible =
@@ -593,8 +614,8 @@ static void reset(void)
 	apple_pmp_reports.first = &passive_rep;
 	machine = "apple,t6030";
 	gate_soc = &gate_t6030;
-	pmp_device = &supplier;
-	pmp_data = (void *)1;
+	pmp_bridges[0].dev = &supplier;
+	pmp_bridges[0].data = (void *)1;
 	ready_calls = add_calls = add_result = poll_calls = 0;
 	remove_calls = 0;
 	power_calls = power_result = link_calls = find_calls = 0;
@@ -705,9 +726,10 @@ int main(void)
 	RUN(passive_words[apple_pmp_offsets_t6030.actual / 8] |= BIT_ULL(9), 0,
 	    0, 1);
 	RUN(power_result = -EIO, -EIO, 0, 1);
-	RUN(machine = "apple,t8122", -ENODEV, 0, 0);
-	RUN(machine = "apple,t6031", -ENODEV, 0, 0);
-	RUN(machine = "apple,t8140", -ENODEV, 0, 0);
+	/* The PMP's compatible picks the wait, not the machine's. */
+	RUN(machine = "apple,t8122", 0, 0, 1);
+	RUN(machine = "apple,t6031", 0, 0, 1);
+	RUN(machine = "apple,t8140", 0, 0, 1);
 	RUN(supplier_node.compatible = "apple,t8122-pmp-v2", -ENODEV, 0, 0);
 	RUN(supplier_node.compatible = "apple,t6031-pmp-v2", -ENODEV, 0, 0);
 	RUN(report14.compatible = NULL, -ENODEV, 0, 0);
@@ -790,6 +812,11 @@ int main(void)
 	RUN(supplier_node.has_report = true; supplier_node.report_cells = 1;
 	    supplier_node.report = &report25; machine = "apple,t8122", 0, 0, 1);
 	assert(poll_calls == 1);
+	/* Legacy j613-25g83 compatible remains accepted. */
+	RUN(supplier_node.has_report = true; supplier_node.report_cells = 1;
+	    report25.compatible = "apple,j613-25g83-pmp-report";
+	    supplier_node.report = &report25; machine = "apple,t8122", 0, 0, 1);
+	assert(poll_calls == 1);
 	/* Preserve the existing native25 first-phandle behaviour as well. */
 	RUN(supplier_node.has_report = true; supplier_node.report_cells = 2;
 	    supplier_node.report = &report25, 0, 0, 1);
@@ -805,7 +832,7 @@ int main(void)
 	RUN(supplier_node.has_report = true; supplier_node.report_cells = 1;
 	    supplier_node.report = &report25;
 	    status_word = 0, -ETIMEDOUT, 0, 0);
-	RUN(pmp_data = NULL, -ENODEV, 0, 0);
+	RUN(pmp_bridges[0].data = NULL, -ENODEV, 0, 0);
 	/* GPU phandle changes are scoped, preserve existing good links, and fail closed. */
 	for (int soc = 0; soc < 3; soc++) {
 		struct of_changeset cs;

@@ -93,6 +93,9 @@ int main(void) {
         write(tmp, 'linux/errno.h', '#define EPROBE_DEFER 517\n#define ENODEV 19\n#define EINVAL 22\n#define EBUSY 16\n#define EIO 5\n#define ETIMEDOUT 110\n#define EAGAIN 11\n#define ERANGE 34\n')
         # The bridge takes the real DART header; only a T6030 PMP marks its DART for a system sleep.
         write(tmp, 'linux/bits.h', '#define BIT(n) (1UL << (n))\n')
+        write(tmp, 'linux/array_size.h', '#pragma once\n#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))\n')
+        write(tmp, 'linux/container_of.h', '#pragma once\n#include <stddef.h>\n'
+              '#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))\n')
         write(tmp, 'linux/err.h', '#pragma once\n#define ERR_PTR(e) ((void *)(long)(e))\n')
         write(tmp, 'linux/kconfig.h', '#define IS_REACHABLE(x) 1\n#define IS_ENABLED(x) 1\n')
         # The PMP's system-sleep callbacks live in the bridge; this harness never suspends.
@@ -137,6 +140,8 @@ int main(void) {
               'static inline void apple_sleep_coproc_set_ready(struct device *d, bool r) { assert(!"no system sleep here"); }\n'
               'static inline bool apple_sleep_coproc_stopped(struct device *d) { assert(!"no system sleep here"); return false; }\n'
               'static inline bool apple_sleep_commit_stops_coprocs(void) { assert(!"no system sleep here"); return false; }\n'
+              'static inline int devm_apple_sleep_deep_veto(struct device *d, bool (*v)(struct device *))\n'
+              '{ (void)d; (void)v; return 0; }\n'
               'static inline bool apple_sleep_dry_run(void) { assert(!"no system sleep here"); return false; }\n'
               'static inline int apple_sleep_coproc_wake_error(struct device *d) { assert(!"no system sleep here"); return -EIO; }\n')
         write(tmp, 'linux/soc/apple/pmp-display.h', '#include <stdbool.h>\nbool apple_pmp_display_retained_board(void);\n')
@@ -155,6 +160,7 @@ int main(void) {
 #include <string.h>
 #include <linux/types.h>
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
 enum dl_dev_state { DL_DEV_NO_DRIVER, DL_DEV_DRIVER_BOUND, DL_DEV_UNBINDING };
 struct dev_links_info { enum dl_dev_state status; };
 struct device_node { int id; };
@@ -201,8 +207,8 @@ static inline int of_property_match_string(const struct device_node*n,const char
         write(tmp, 'bridge.c', '''#include <stdio.h>
 #include "drivers/soc/apple/pmp-export.c"
 static int ready_result,send_result,calls;
-int apple_pmp_report_wait_supplier_ready(struct device*d,unsigned timeout){assert(d==pmp_device);assert(timeout==5000);return ready_result;}
-int apple_pmp_send_power_command(const void*data,u8 command,u16 id,u32 enabled){assert(data==pmp_data);calls++;return send_result;}
+int apple_pmp_report_wait_supplier_ready(struct device*d,unsigned timeout){assert(d==pmp_bridges[0].dev);assert(timeout==5000);return ready_result;}
+int apple_pmp_send_power_command(const void*data,u8 command,u16 id,u32 enabled){assert(data==pmp_bridges[0].data);calls++;return send_result;}
 int apple_pmp_report_check_t6030_gfx(struct device*d){assert(!"unexpected T6030 report on J613");return -EIO;}
 int apple_pmp_report_set_t6030_gfx(struct device*d,bool enabled){assert(!"unexpected T6030 report on J613");return -EIO;}
 bool apple_pmp_display_retained_board(void){return false;}
@@ -255,41 +261,41 @@ int main(void){
  assert(apple_pmp_link_device(&consumer)==0);assert(supplier.refs==0 && !supplier.locked);
  /* Successful DART restore allows PMP firmware restart. */
  stub_dart_present=true; stub_dart_restore_ret=0; dart_pdev.dev.refs=1;
- assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
+ assert(apple_pmp_pm_notify(&pmp_bridges[0].pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
  assert(stub_fail_restore_calls==0 && stub_restore_calls==1 && dart_pdev.dev.refs==0);
  /* Missing DART fails closed with -ENODEV and latches terminal restore failure. */
  stub_dart_present=false;
- assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
+ assert(apple_pmp_pm_notify(&pmp_bridges[0].pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
  assert(stub_fail_restore_calls==1 && stub_fail_restore_errno==-ENODEV && stub_restore_calls==1);
  assert(apple_pmp_set_device_power(0xf,8,1)==-EIO && calls==0);
  assert(apple_pmp_t6030_gpu_ready()==-EIO);
  /* Subsequent restore notifications stay failed closed even if DART reappears. */
  stub_dart_present=true; stub_dart_restore_ret=0; dart_pdev.dev.refs=1;
- assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
+ assert(apple_pmp_pm_notify(&pmp_bridges[0].pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
  assert(stub_fail_restore_calls==1 && stub_restore_calls==1 && dart_pdev.dev.refs==1);
  /* Re-registering resets the latch; DART restore error also fails closed. */
  apple_pmp_unregister(&data);
  assert(apple_pmp_register(&supplier,&data)==0);
  stub_dart_present=true; stub_dart_restore_ret=-EIO; dart_pdev.dev.refs=1;
- assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
+ assert(apple_pmp_pm_notify(&pmp_bridges[0].pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
  assert(stub_fail_restore_calls==2 && stub_fail_restore_errno==-EIO && stub_restore_calls==1 && dart_pdev.dev.refs==0);
  assert(apple_pmp_set_device_power(0xf,8,1)==-EIO && calls==0);
- /* Firmware-backed system sleep must refuse even if pmp_asleep was also left set. */
+ /* Firmware-backed system sleep must refuse even if the asleep flag was also left set. */
  stub_pm_suspend_via_firmware=true;
  assert(apple_pmp_suspend_late(&supplier)==-EIO);
- pmp_asleep=true;
+ pmp_bridges[0].asleep=true;
  assert(apple_pmp_suspend_late(&supplier)==-EIO);
- pmp_asleep=false;
+ pmp_bridges[0].asleep=false;
  stub_pm_suspend_via_firmware=false;
  /* Subsequent PM_HIBERNATION_PREPARE must not unpower the DART while failed closed. */
  stub_dart_present=true; dart_pdev.dev.refs=1;
- assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_HIBERNATION_PREPARE, NULL)==NOTIFY_DONE);
+ assert(apple_pmp_pm_notify(&pmp_bridges[0].pm_nb, PM_HIBERNATION_PREPARE, NULL)==NOTIFY_DONE);
  assert(dart_pdev.dev.refs==1);
  /* Rust restore failure on PM_POST_RESTORE also latches terminal failure. */
  apple_pmp_unregister(&data);
  assert(apple_pmp_register(&supplier,&data)==0);
  stub_dart_present=true; stub_dart_restore_ret=0; stub_restore_ret=-EIO; dart_pdev.dev.refs=1;
- assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_RESTORE, NULL)==NOTIFY_DONE);
+ assert(apple_pmp_pm_notify(&pmp_bridges[0].pm_nb, PM_POST_RESTORE, NULL)==NOTIFY_DONE);
  assert(stub_restore_calls==2 && dart_pdev.dev.refs==0);
  assert(apple_pmp_set_device_power(0xf,8,1)==-EIO && calls==0);
  stub_pm_suspend_via_firmware=true;
@@ -309,8 +315,17 @@ int main(void){
  send_result=0;assert(apple_pmp_set_device_power(0xf,8,1)==0);assert(calls==2);
  assert(apple_pmp_set_device_power(0xf,5,1)==0);assert(calls==3);
  assert(apple_pmp_set_device_power(0xe,5,0)==0);assert(calls==4);
- apple_pmp_unregister(&wrong);assert(pmp_data==&data);
- apple_pmp_unregister(&data);assert(!pmp_data && !pmp_device);assert(pm_notifiers==0);
+ /* A second die's PMP: the consumer links to the one it names, device power names none. */
+ {struct device die1={&wrong,true,false,0,{DL_DEV_DRIVER_BOUND},PTHREAD_MUTEX_INITIALIZER};int data1;
+ assert(apple_pmp_register(&die1,&data1)==0);assert(pm_notifiers==2);
+ link_adds=0;phandle=&wrong;assert(apple_pmp_link_device(&consumer)==0 && link_adds==1);
+ assert(die1.refs==0 && !die1.locked && supplier.refs==0);phandle=&n;
+ assert(apple_pmp_set_device_power(0xf,8,1)==-ENODEV);assert(calls==4);
+ apple_pmp_unregister(&data1);assert(pm_notifiers==1);
+ phandle=&wrong;assert(apple_pmp_link_device(&consumer)==-EPROBE_DEFER);phandle=&n;
+ assert(apple_pmp_set_device_power(0xf,8,1)==0);assert(calls==5);}
+ apple_pmp_unregister(&wrong);assert(pmp_bridges[0].data==&data);
+ apple_pmp_unregister(&data);assert(!pmp_bridges[0].data && !pmp_bridges[0].dev);assert(pm_notifiers==0);
  assert(apple_pmp_set_device_power(0xf,8,1)==-ENODEV);
  puts("production PMP bridge supplier/ready/ack controls: PASS");
 }
@@ -319,35 +334,41 @@ int main(void){
             '-I'+str(ROOT/'include'), '-I'+str(ROOT), str(tmp/'bridge.c'), '-o', str(tmp/'bridge'))
         run(str(tmp/'bridge'))
     if args.dtb_dir:
-        verify_dtbs(args.dtb_dir)
+        for model in ('j613', 'j615'):
+            verify_dtbs(args.dtb_dir, model)
 
 
-def verify_dtbs(directory):
-    new = directory/'t8122-j613-25g83.dtb'
-    old = directory/'t8122-j613.dtb'
+def verify_dtbs(directory, model):
+    new = directory/f't8122-{model}-25g83.dtb'
+    old = directory/f't8122-{model}.dtb'
     def get(path,node,prop,kind='s',required=True):
         result=subprocess.run(['fdtget','-t',kind,str(path),node,prop],capture_output=True,text=True)
         if required:
             assert result.returncode==0,(node,prop,result.stderr)
             return result.stdout.strip()
         return result.returncode==0
-    assert get(new,'/soc/dcp@28ec00000','apple,j613-25g83-profile','u')=='1'
-    assert get(new,'/soc/dcp@28ec00000','apple,firmware-compat','u')=='26 6 2'
-    nodes=['/soc/dcp@28ec00000','/soc/dcp@28ec00000/piodma','/soc/display-subsystem',
-           '/soc/mailbox@28ec08000','/soc/iommu@28d30c000','/soc/iommu@28d304000',
-           '/soc/pmp@2d0500000','/soc/mailbox@2d0c08000','/soc/iommu@2d0300000','/soc/pmp-report@2d03c0000']
+    dcp = get(new, '/aliases', 'dcp')
+    display = get(new, '/aliases', 'disp0')
+    pmp = get(new, '/aliases', 'pmp')
+    assert get(new, '/', 'compatible').split()[0] == f'apple,{model}'
+    assert get(new, dcp, 'apple,j613-25g83-profile', 'u') == '1'
+    assert get(new, dcp, 'apple,firmware-compat', 'u') == '26 6 2'
+    nodes = [dcp, dcp + '/piodma', display, '/soc/mailbox@28ec08000',
+             '/soc/iommu@28d30c000', '/soc/iommu@28d304000', pmp,
+             '/soc/mbox@2d0c08000', '/soc/iommu@2d0300000', '/soc/pmp_report@2d03c0000']
     for node in nodes:
         assert get(new,node,'status')=='disabled'
         assert not get(new,node,'apple,j613-25g83-mapping-handoff',required=False)
-    assert not get(old,'/soc/dcp@28ec00000','apple,j613-25g83-profile',required=False)
-    assert not get(new,'/soc/pmp@2d0500000','apple,tunable-uuid',required=False)
-    assert not get(new,'/soc/pmp@2d0500000','apple,board-id',required=False)
+    old_dcp = get(old, '/aliases', 'dcp')
+    assert not get(old, old_dcp, 'apple,j613-25g83-profile', required=False)
+    assert not get(new, pmp, 'apple,tunable-uuid', required=False)
+    assert not get(new, pmp, 'apple,board-id', required=False)
     # Find the compiled MTP node, independent of DTS source labels.
     proc=subprocess.run(['dtc','-I','dtb','-O','dts',str(new)],capture_output=True,text=True,check=True)
     assert 'apple,power-method = <0x02>;' in proc.stdout
     proc=subprocess.run(['dtc','-I','dtb','-O','dts',str(old)],capture_output=True,text=True,check=True)
     assert 'apple,power-method = <0x02>;' not in proc.stdout
-    print('compiled25/current14 profile/disabled topology/trackpad controls: PASS')
+    print(f'{model} compiled25/current14 profile/disabled topology/trackpad controls: PASS')
 
 
 if __name__=='__main__':

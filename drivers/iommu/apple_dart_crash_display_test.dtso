@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	kunit-dart-crash-display {
+		fw: fw-iommu {
+			#iommu-cells = <1>;
+		};
+
+		disp: disp-iommu {
+			#iommu-cells = <1>;
+		};
+
+		ext_fw: ext-fw-iommu {
+			#iommu-cells = <1>;
+		};
+
+		ext_disp: ext-disp-iommu {
+			#iommu-cells = <1>;
+		};
+
+		shared: shared-iommu {
+			#iommu-cells = <1>;
+		};
+
+		storage: storage-iommu {
+			#iommu-cells = <1>;
+		};
+
+		unused-iommu {
+			#iommu-cells = <1>;
+		};
+
+		display-subsystem {
+			compatible = "apple,display-subsystem";
+			iommus = <&disp 4>, <&ext_disp 4>;
+		};
+
+		internal {
+			dcp {
+				compatible = "apple,t6050-dcp", "apple,dcp";
+				iommus = <&fw 0>;
+
+				piodma {
+					iommus = <&disp 1>;
+				};
+			};
+		};
+
+		/* No generic compatible, as on T8132: found by its node name. */
+		external {
+			dcp {
+				compatible = "apple,t8132-dcpext";
+				iommus = <&ext_fw 0>;
+
+				piodma {
+					iommus = <&ext_disp 1>, <&shared 1>;
+				};
+			};
+		};
+
+		nvme {
+			iommus = <&storage 0>, <&shared 0>;
+		};
+	};
+};

@@ -40,7 +40,7 @@
 
 /* Governor policy, from the J613 measurements; the same on every SoC. */
 #define PMP_FLOOR_CPU_BUSY_PCT		80	/* any one CPU this busy is demand */
-#define PMP_FLOOR_CPU_SUM_PCT		90	/* ... or one cluster, in % of one CPU */
+#define PMP_FLOOR_CPU_SUM_PCT		90	/* ... or a cluster, in % of a CPU at full clock */
 #define PMP_FLOOR_GPU_BUSY_PCT		40	/* GPU work outstanding this share */
 #define PMP_FLOOR_RAISE_SAMPLES		2	/* consecutive demand samples */
 #define PMP_FLOOR_HOLD_MS		500	/* no demand this long drops it */
@@ -101,6 +101,7 @@ struct pmp_floor {
 	/* Counters. */
 	u64 samples, raises, drops, raise_ok, raise_unconfirmed;
 	u64 drop_ok, drop_unconfirmed, superseded, held_ns, raised_at;
+	u64 ps_reclaimed;
 };
 
 /* GPU busy state, pushed by the GPU driver on idle/busy edges. */
@@ -452,7 +453,7 @@ static void pmp_floor_sample_cpus(struct pmp_floor *f, u64 period,
 	memset(f->cluster_sum, 0, nr_cpu_ids * sizeof(*f->cluster_sum));
 	/* Sleepable worker only; exclude hotplug while reading idle counters.
 	 * A policy reference keeps related_cpus alive even if it is unpublished
-	 * during this sample. No policy pointer escapes the mask lookup.
+	 * during this sample. No policy pointer escapes the lookup and clock snapshot.
 	 */
 	cpus_read_lock();
 	for_each_possible_cpu(cpu)
@@ -472,13 +473,19 @@ static void pmp_floor_sample_cpus(struct pmp_floor *f, u64 period,
 			struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
 			/* A cluster is a cpufreq policy; without one, all CPUs are one. */
 			unsigned int key = pol ? cpumask_first(pol->related_cpus) : 0;
+			unsigned int share = pct;
 
-			if (pol)
+			if (pol) {
+				/* Fast switching updates cur without pol->rwsem. */
+				share = pmp_floor_clock_pct(pct, READ_ONCE(pol->cur),
+							    READ_ONCE(pol->max));
 				cpufreq_cpu_put(pol);
+			}
 
+			/* Keep single-CPU demand unweighted so one busy core still raises. */
 			*cpct = max(*cpct, pct);
 			if (key < nr_cpu_ids) {
-				f->cluster_sum[key] += pct;
+				f->cluster_sum[key] += share;
 				*csum = max(*csum, f->cluster_sum[key]);
 			}
 		}
@@ -839,6 +846,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *a, char 
 	n = sysfs_emit(buf,
 		       "admitted=%u enabled=%u faulted=%u stopped=%u suspended=%u why=%s\n"
 		       "raised=%u on=%#llx word=%#llx initial=%#llx writes=%llu all=%u clients=%u confirm=%u\n"
+		       "ps_mask=%#llx ps_claimed=%#llx ps_reclaimed=%llu\n"
 		       "dvfs_state=%#llx/%#llx/%#llx/%#llx\n"
 		       "raises=%llu drops=%llu rate_limited=%llu superseded=%llu\n"
 		       "raise_confirmed=%llu raise_unconfirmed=%llu drop_confirmed=%llu drop_unconfirmed=%llu last_confirm_us=%llu\n"
@@ -847,6 +855,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *a, char 
 		       f->admitted, f->enabled, f->faulted, f->stopped, f->suspended, f->why ?: "-",
 		       f->gov.raised, f->on, f->word, f->initial, f->writes,
 		       f->all, f->all ? f->layout.clients : 1, f->confirm,
+		       f->ps_mask, f->ps_claimed, f->ps_reclaimed,
 		       f->resp[0], f->resp[1], f->resp[2], f->resp[3],
 		       f->raises, f->drops, f->gov.rate_limited, f->superseded,
 		       f->raise_ok, f->raise_unconfirmed, f->drop_ok, f->drop_unconfirmed,
@@ -920,8 +929,12 @@ static int pmp_floor_probe(struct apple_pmp_report *rep)
 	int n, ret;
 	u64 on;
 
-	if (!of_property_present(dev->of_node, "apple,cpu-memory-floor"))
+	if (!of_property_present(dev->of_node, "apple,cpu-memory-floor")) {
+		if (!rep->offsets->clpc_memory_floor)
+			dev_warn_once(dev,
+				      "DT missing apple,cpu-memory-floor; CPU memory floor disabled\n");
 		return 0;
+	}
 	/* A bad floor description costs the floor only, never the report. */
 	n = of_property_count_u32_elems(dev->of_node, "apple,cpu-memory-floor");
 	if (n <= 0 || n > ARRAY_SIZE(cells) ||
@@ -1036,6 +1049,34 @@ static int pmp_floor_claim_ps(struct pmp_floor *f)
 		}
 	}
 	return 0;
+}
+
+/*
+ * After a system sleep: assert again the claimed CPU-client PS requests the
+ * PMP no longer has. A deep sleep can clear SOC-DEV-PS-REQ; the report's wake
+ * replays its request shadow, which holds these bits, so this normally finds
+ * none. ps_reclaimed counts the ones it did.
+ */
+static void pmp_floor_reclaim_ps(struct pmp_floor *f)
+{
+	struct apple_pmp_report *rep = f->rep;
+	unsigned int id;
+	u64 lost;
+	int ret;
+
+	lockdep_assert_held(&f->lock);
+	if (!f->ps_claimed || !apple_pmp_report_fw_valid(rep))
+		return;
+	lost = f->ps_claimed & ~readq(rep->base + rep->offsets->tgt_read);
+	for (id = 0; id < 64; id++) {
+		if (!(lost & BIT_ULL(id)))
+			continue;
+		f->ps_reclaimed++;
+		ret = apple_pmp_report_set_state(rep, id, true, false);
+		if (ret)
+			dev_warn(f->dev, "memory floor: PS request %u not acknowledged after resume (%d)\n",
+				 id, ret);
+	}
 }
 
 static void pmp_floor_unclaim_ps(struct pmp_floor *f)

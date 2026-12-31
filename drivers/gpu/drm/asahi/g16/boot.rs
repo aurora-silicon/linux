@@ -310,10 +310,12 @@ const RTKIT_OPS_BASE: bindings::apple_rtkit_ops = bindings::apple_rtkit_ops {
     recv_message: Some(rtkit_recv),
     recv_message_timed: None,
     recv_message_early: Some(rtkit_recv_early),
+    polled_ack: None,
     shmem_setup: None,
     shmem_setup_ep: Some(rtkit_shmem_setup),
     shmem_destroy: Some(rtkit_shmem_destroy),
     syslog_is_debug: None,
+    syslog_rx: None,
     protocol_version: 12,
 };
 
@@ -637,12 +639,7 @@ impl Session {
     pub(crate) fn set_generation(&self, value: u32) -> Result {
         // On G15S this word belongs to submit channel 0. The device-control
         // producer is supplied by its separate InitData pointer.
-        if self
-            .adt
-            .layout
-            .initdata
-            .is_some_and(|layout| layout.tx == super::fw::initdata::TxLayout::RingHeader)
-        {
+        if self.adt.layout.initdata.tx == super::fw::initdata::TxLayout::RingHeader {
             return Ok(());
         }
         if !self.booted {
@@ -1215,7 +1212,6 @@ pub(crate) fn start(
         built = Some(initdata::build(
             &d,
             &session.adt,
-            cfg,
             &session.regs,
             id.cores.count_ones(),
             session.idle_power_off(),

@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
 from sleep_test_utils import function  # noqa: E402
 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -23,11 +24,13 @@ def main():
         "drop-no-platform",
         "fallback-any-error",
         "drop-precheck-priority",
+        "dark-end-after-thaw",
+        "dark-end-every-pass",
     ))
     args = parser.parse_args()
 
     suspend = (ROOT / "kernel/power/suspend.c").read_text()
-    pcie = (ROOT / "drivers/pci/controller/pcie-apple.c").read_text()
+    pcie = pcie_source()
     acio = (ROOT / "drivers/thunderbolt/apple.c").read_text()
     dcp = (ROOT / "drivers/gpu/drm/apple/dcp.c").read_text()
     combo = (ROOT / "drivers/phy/apple/atc-t6050-combo.h").read_text()
@@ -66,22 +69,32 @@ def main():
             "apple_cio_pm_check_notify",
         )
     )
-    enter_fn = function(suspend, "enter_state")
+    enter_fn = function(suspend, "suspend_managed_devices") + function(suspend, "enter_state")
 
     if args.mutation == "drop-fallback":
         old = "if (error && state == PM_SUSPEND_MEM && pm_suspend_fallback_s2idle()) {"
         assert enter_fn.count(old) == 1
         enter_fn = enter_fn.replace(old, "if (false) {")
     elif args.mutation == "drop-no-platform":
-        old = "\t\tpm_set_suspend_no_platform();\n\t\terror = suspend_prepare(state);"
+        old = "\t\tpm_set_suspend_no_platform();\n\t\terror = suspend_prepare(state, managed);"
         assert enter_fn.count(old) == 1
-        enter_fn = enter_fn.replace(old, "\t\terror = suspend_prepare(state);")
+        enter_fn = enter_fn.replace(old, "\t\terror = suspend_prepare(state, managed);")
     elif args.mutation == "fallback-any-error":
         old = "if (error && state == PM_SUSPEND_MEM && pm_suspend_fallback_s2idle()) {"
         assert enter_fn.count(old) == 1
         enter_fn = enter_fn.replace(old, "if (error && state == PM_SUSPEND_MEM) {")
     elif args.mutation == "drop-precheck-priority":
         check_prio = 20
+    elif args.mutation in ("dark-end-after-thaw", "dark-end-every-pass"):
+        call = "blocking_notifier_call_chain(&pm_dark_wake_end_chain, 0, NULL);\n"
+        old = f"\t\tif (error)\n\t\t\t{call}"
+        thaw = "\tsuspend_finish();\n"
+        assert enter_fn.count(old) == 1 and enter_fn.count(thaw) == 1
+        if args.mutation == "dark-end-after-thaw":
+            enter_fn = enter_fn.replace(old, "").replace(
+                thaw, f"{thaw}\tif (error && entered_count > 1)\n\t\t{call}")
+        else:
+            enter_fn = enter_fn.replace(old, f"\t\t{call}")
 
     fixture = Path(__file__).with_suffix(".c").read_text()
     code = (

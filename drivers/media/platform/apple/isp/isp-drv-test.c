@@ -7,6 +7,8 @@
 
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/unaligned.h>
 
 /* Every address filter window must lie inside a window the firmware is mapped. */
@@ -383,7 +385,13 @@ static void isp_test_sensor_sysfs(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, buf, "imx958-uw\n");
 }
 
+static unsigned int isp_test_suspends;
 static unsigned int isp_test_restarts;
+
+static void isp_test_pm_suspend_stream(struct apple_isp *isp)
+{
+	isp_test_suspends++;
+}
 
 static void isp_test_pm_restart(struct apple_isp *isp)
 {
@@ -413,6 +421,7 @@ static void isp_test_pm_refused_sleep(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, isp);
 	isp->hw = &hw;
+	mutex_init(&isp->video_lock);
 	apple_isp_firmware_init(isp);
 	kunit_activate_static_stub(test, apple_isp_pm_restart, isp_test_pm_restart);
 	for (unsigned int r = 0; r < ARRAY_SIZE(runs); r++) {
@@ -435,10 +444,190 @@ static void isp_test_pm_refused_sleep(struct kunit *test)
 	}
 }
 
+/*
+ * Hibernation and restore transitions coordinate with the ANE peer the same
+ * way as suspend: pm_nb (priority 1) suspends an active stream ahead of the
+ * ANE's notifier, pm_post_nb (priority -1) arms and restarts after the ANE
+ * wakes, and a refusal between the two restarts from pm_nb. Also verify that
+ * apple_isp_pm_restart() clears fw_sleep_stopped when idle resident firmware
+ * was halted across sleep/hibernation with an ANE peer attached.
+ */
+static void isp_test_pm_hibernation(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {};
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+	static const struct {
+		const char *name;
+		unsigned long prep;
+		unsigned long post;
+		bool refused_between;
+	} runs[] = {
+		{ "hibernation", PM_HIBERNATION_PREPARE, PM_POST_HIBERNATION, false },
+		{ "hibernation refused between", PM_HIBERNATION_PREPARE,
+		  PM_POST_HIBERNATION, true },
+		{ "restore", PM_RESTORE_PREPARE, PM_POST_RESTORE, false },
+		{ "restore refused between", PM_RESTORE_PREPARE,
+		  PM_POST_RESTORE, true },
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->hw = &hw;
+	isp->ane = kunit_kzalloc(test, sizeof(int), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->ane);
+	mutex_init(&isp->video_lock);
+	INIT_WORK(&isp->resume_work, apple_isp_resume_work);
+	apple_isp_firmware_init(isp);
+
+	kunit_activate_static_stub(test, apple_isp_pm_suspend_stream,
+				   isp_test_pm_suspend_stream);
+	kunit_activate_static_stub(test, apple_isp_pm_restart,
+				   isp_test_pm_restart);
+
+	for (unsigned int r = 0; r < ARRAY_SIZE(runs); r++) {
+		isp_test_suspends = 0;
+		isp_test_restarts = 0;
+
+		apple_isp_pm_notify(&isp->pm_nb, runs[r].prep, NULL);
+		if (!runs[r].refused_between)
+			apple_isp_pm_post_notify(&isp->pm_post_nb,
+						 runs[r].prep, NULL);
+
+		apple_isp_pm_notify(&isp->pm_nb, runs[r].post, NULL);
+		if (!runs[r].refused_between)
+			apple_isp_pm_post_notify(&isp->pm_post_nb,
+						 runs[r].post, NULL);
+
+		KUNIT_EXPECT_EQ_MSG(test, isp_test_suspends, 1, "%s",
+				    runs[r].name);
+		KUNIT_EXPECT_EQ_MSG(test, isp_test_restarts, 1, "%s",
+				    runs[r].name);
+		KUNIT_EXPECT_FALSE_MSG(test, isp->pm_post_armed, "%s",
+				       runs[r].name);
+	}
+
+	/*
+	 * Idle resident firmware stopped for hibernation sets fw_sleep_stopped
+	 * without ISP_STATE_SLEEPING; apple_isp_resume() defers to the post
+	 * notifier when an ANE peer is attached, so apple_isp_pm_restart()
+	 * must schedule resume_work to clear fw_sleep_stopped.
+	 */
+	kunit_deactivate_static_stub(test, apple_isp_pm_restart);
+	isp->fw_sleep_stopped = true;
+	apple_isp_pm_post_notify(&isp->pm_post_nb, PM_HIBERNATION_PREPARE, NULL);
+	apple_isp_pm_post_notify(&isp->pm_post_nb, PM_POST_HIBERNATION, NULL);
+	flush_work(&isp->resume_work);
+	KUNIT_EXPECT_FALSE(test, isp->fw_sleep_stopped);
+	KUNIT_EXPECT_FALSE(test, isp->pm_post_armed);
+}
+
+struct isp_test_pm_start {
+	struct apple_isp isp;
+	struct work_struct work;
+	struct completion locked;
+};
+
+/* A stream start as far as the PM notifier sees it: it takes the ANE late. */
+static void isp_test_pm_start_work(struct work_struct *work)
+{
+	struct isp_test_pm_start *s = container_of(work, struct isp_test_pm_start, work);
+
+	mutex_lock(&s->isp.video_lock);
+	complete(&s->locked);
+	msleep(50);
+	/* Only compared with NULL. */
+	WRITE_ONCE(s->isp.ane, (struct apple_ane *)s);
+	mutex_unlock(&s->isp.video_lock);
+}
+
+/* A sleep that finds the first stream still starting stops it, too. */
+static void isp_test_pm_starting_stream(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {};
+	struct isp_test_pm_start *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->isp.hw = &hw;
+	mutex_init(&s->isp.video_lock);
+	apple_isp_firmware_init(&s->isp);
+	init_completion(&s->locked);
+	INIT_WORK(&s->work, isp_test_pm_start_work);
+	kunit_activate_static_stub(test, apple_isp_pm_suspend_stream,
+				   isp_test_pm_suspend_stream);
+
+	isp_test_suspends = 0;
+	schedule_work(&s->work);
+	wait_for_completion(&s->locked);
+	apple_isp_pm_notify(&s->isp.pm_nb, PM_SUSPEND_PREPARE, NULL);
+	flush_work(&s->work);
+	KUNIT_EXPECT_EQ(test, isp_test_suspends, 1);
+}
+
+struct isp_test_recover {
+	struct apple_isp isp;
+	unsigned int runs;
+};
+
+static void isp_test_recover_work(struct work_struct *work)
+{
+	struct isp_test_recover *r = container_of(to_delayed_work(work),
+						  struct isp_test_recover,
+						  isp.fw_recover_work);
+
+	r->runs++;
+}
+
+/*
+ * A forced stop leaves the camera module powered until fw_recover_work has
+ * run. A sleep must not drop that work: the prepare runs it, and one that
+ * becomes due later, in .suspend, is still due after the wake.
+ */
+static void isp_test_pm_forced_stop(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {};
+	static const unsigned long prepare[] = {
+		PM_SUSPEND_PREPARE, PM_HIBERNATION_PREPARE, PM_RESTORE_PREPARE,
+	};
+	struct isp_test_recover *r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	struct delayed_work *work;
+
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	work = &r->isp.fw_recover_work;
+	r->isp.hw = &hw;
+	mutex_init(&r->isp.video_lock);
+	apple_isp_firmware_init(&r->isp);
+	INIT_DELAYED_WORK(work, isp_test_recover_work);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(prepare); i++) {
+		r->runs = 0;
+		mod_delayed_work(system_freezable_wq, work, HZ * 60);
+		apple_isp_pm_notify(&r->isp.pm_nb, prepare[i], NULL);
+		KUNIT_EXPECT_EQ_MSG(test, r->runs, 1, "event %lu", prepare[i]);
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(work));
+	}
+
+	/* As .suspend does, when freezable work no longer runs. */
+	mod_delayed_work(system_freezable_wq, work, HZ * 60);
+	apple_isp_firmware_flush(&r->isp);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(work));
+	cancel_delayed_work_sync(work);
+}
+
 static void isp_test_t8122_peer_doorbell(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8122.peer_doorbell, 0x2a5468000ULL);
 	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8122.peer_doorbell_value, 0x10U);
+}
+
+static void isp_test_t6050_desk_view(struct kunit *test)
+{
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->hw = &apple_isp_hw_t6050;
+	KUNIT_ASSERT_TRUE(test, apple_isp_init_desk_view(isp));
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.output_dim.x, 1920U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.output_dim.y, 1440U);
+	KUNIT_EXPECT_FALSE(test, isp->hw->tile_gdc);
 }
 
 static void isp_test_t6030_peer_doorbell(struct kunit *test)
@@ -453,13 +642,120 @@ static void isp_test_t8140_peer_doorbell(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8140.peer_doorbell_value, 0x10U);
 }
 
+/*
+ * T8132's PMP clock and bandwidth scratch registers must match the established
+ * 64-bit MMIO addresses and lie inside the J604/J713 ISP DART DAPF windows
+ * (0x3803c0000..0x3803e4000 and 0x382824000..0x382824004) and their derived
+ * 16 KiB firmware MMIO mappings.
+ */
+static void isp_test_t8132_pmp_scratch(struct kunit *test)
+{
+	const unsigned int num = ARRAY_SIZE(isp_test_dapf_j713);
+	struct isp_mmio_window mmio[ARRAY_SIZE(isp_test_dapf_j713)];
+	unsigned int used = isp_dapf_mmio_windows(isp_test_dapf_j713, num, mmio);
+	bool clk_dapf = false, bw_dapf = false;
+	bool clk_mmio = false, bw_mmio = false;
+
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.clock_scratch, 0x3803d0ce0ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.clock_base, 0ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.clock_bit, 0U);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.clock_size, 8U);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.bandwidth_scratch, 0x382824000ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.bandwidth_base, 0ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.bandwidth_bit, 0U);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.bandwidth_size, 8U);
+
+	for (unsigned int i = 0; i < num; i++) {
+		const struct isp_dapf_window *w = &isp_test_dapf_j713[i];
+
+		if (apple_isp_hw_t8132.clock_scratch >= w->start &&
+		    apple_isp_hw_t8132.clock_scratch +
+		    apple_isp_hw_t8132.clock_size - 1 <= w->end)
+			clk_dapf = true;
+		/*
+		 * The ADT DAPF bandwidth window (0x382824000..0x382824004)
+		 * records the inclusive start address of both 32-bit halves
+		 * of the 8-byte register.
+		 */
+		if (apple_isp_hw_t8132.bandwidth_scratch >= w->start &&
+		    apple_isp_hw_t8132.bandwidth_scratch + 4 <= w->end)
+			bw_dapf = true;
+	}
+	KUNIT_EXPECT_TRUE(test, clk_dapf);
+	KUNIT_EXPECT_TRUE(test, bw_dapf);
+
+	for (unsigned int i = 0; i < used; i++) {
+		if (apple_isp_hw_t8132.clock_scratch >= mmio[i].base &&
+		    apple_isp_hw_t8132.clock_scratch +
+		    apple_isp_hw_t8132.clock_size <= mmio[i].base + mmio[i].size)
+			clk_mmio = true;
+		if (apple_isp_hw_t8132.bandwidth_scratch >= mmio[i].base &&
+		    apple_isp_hw_t8132.bandwidth_scratch +
+		    apple_isp_hw_t8132.bandwidth_size <= mmio[i].base + mmio[i].size)
+			bw_mmio = true;
+	}
+	KUNIT_EXPECT_TRUE(test, clk_mmio);
+	KUNIT_EXPECT_TRUE(test, bw_mmio);
+}
+
+static void isp_test_t6050_capture_modes(struct kunit *test)
+{
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->hw = &apple_isp_hw_t6050;
+	KUNIT_EXPECT_TRUE(test, isp->hw->meta_exposure);
+	KUNIT_EXPECT_EQ(test, apple_isp_fast_rate(isp, (struct coord){ 1920, 1080 }), 60U);
+	KUNIT_EXPECT_EQ(test, apple_isp_fast_rate(isp, (struct coord){ 1280, 720 }), 60U);
+	KUNIT_EXPECT_EQ(test, apple_isp_fast_rate(isp, (struct coord){ 2560, 1440 }), 0U);
+}
+
+static void isp_test_t8103_capture_controls(struct kunit *test)
+{
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->hw = &apple_isp_hw_t8103;
+	KUNIT_EXPECT_TRUE(test, isp->hw->meta_exposure);
+	KUNIT_EXPECT_TRUE(test, apple_isp_has_power_line_freq(isp));
+	KUNIT_EXPECT_TRUE(test, apple_isp_has_sharpness(isp));
+	KUNIT_EXPECT_TRUE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_TRUE(test, apple_isp_has_live_ctrls(isp));
+
+	/* Unflagged SoCs stay untouched until hardware-verified. */
+	isp->hw = &apple_isp_hw_t6000;
+	KUNIT_EXPECT_FALSE(test, isp->hw->meta_exposure);
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_power_line_freq(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_sharpness(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_live_ctrls(isp));
+
+	isp->hw = &apple_isp_hw_t8112;
+	KUNIT_EXPECT_FALSE(test, isp->hw->meta_exposure);
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_power_line_freq(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_sharpness(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_live_ctrls(isp));
+
+	isp->hw = &apple_isp_hw_t8132;
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_live_ctrls(isp));
+}
+
 static struct kunit_case isp_hw_test_cases[] = {
+	KUNIT_CASE(isp_test_t8103_capture_controls),
+	KUNIT_CASE(isp_test_t6050_capture_modes),
 	KUNIT_CASE(isp_test_firmware_lifetime),
 	KUNIT_CASE(isp_test_sensor_sysfs),
 	KUNIT_CASE(isp_test_pm_refused_sleep),
+	KUNIT_CASE(isp_test_pm_hibernation),
+	KUNIT_CASE(isp_test_pm_starting_stream),
+	KUNIT_CASE(isp_test_pm_forced_stop),
 	KUNIT_CASE(isp_test_t8122_peer_doorbell),
 	KUNIT_CASE(isp_test_t6030_peer_doorbell),
 	KUNIT_CASE(isp_test_t8140_peer_doorbell),
+	KUNIT_CASE(isp_test_t8132_pmp_scratch),
+	KUNIT_CASE(isp_test_t6050_desk_view),
 	{}
 };
 

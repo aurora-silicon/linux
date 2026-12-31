@@ -20,6 +20,7 @@
 #define TEST_REG_SYSTEM_POWER_STATE 0x20
 #define TEST_REG_POWER_STATUS	0x3f
 #define TEST_REG_RX_IDENTITY_SOP 0x48
+#define TEST_REG_DATA_STATUS	0x5f
 
 /*
  * The controller latches events in INT_EVENT1 until they are written to
@@ -31,9 +32,12 @@ struct cd321x_test_ctrl {
 	unsigned int interrupts;
 	unsigned int failing_event_reads;
 	unsigned int failing_clear_writes;
+	unsigned int failing_mask_reads;
 	unsigned int failing_status_reads;
 	unsigned int failing_identity_reads;
 	u32 status;
+	u32 data_status;
+	unsigned int data_reads;
 	u16 pwr_status;
 	struct usb_pd_identity identity;
 	/* A reset puts these at their defaults */
@@ -79,6 +83,10 @@ static int cd321x_test_read(void *context, const void *reg, size_t reg_size,
 		}
 		memcpy(val, &ctrl->latched, min(val_size, sizeof(ctrl->latched)));
 		break;
+	case TEST_REG_DATA_STATUS:
+		ctrl->data_reads++;
+		memcpy(val, &ctrl->data_status, min(val_size, sizeof(ctrl->data_status)));
+		break;
 	case TEST_REG_STATUS:
 		if (ctrl->failing_status_reads) {
 			ctrl->failing_status_reads--;
@@ -101,6 +109,10 @@ static int cd321x_test_read(void *context, const void *reg, size_t reg_size,
 		memcpy(val, &ctrl->power_state, 1);
 		break;
 	case TEST_REG_INT_MASK1:
+		if (ctrl->failing_mask_reads) {
+			ctrl->failing_mask_reads--;
+			return -ETIMEDOUT;
+		}
 		memcpy(val, &ctrl->int_mask, min(val_size, sizeof(ctrl->int_mask)));
 		break;
 	case TEST_REG_POWER_STATUS:
@@ -289,6 +301,43 @@ static void cd321x_irq_acknowledges_events_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
 	KUNIT_EXPECT_EQ(test, t->ctrl.latched, 0);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->cd.resume_work));
+}
+
+/* A power event is the first indication that this port became the host. */
+static void cd321x_irq_data_role_change_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	t->cd.tps.status = TPS_STATUS_PLUG_PRESENT;
+	t->cd.tps.data_status = TPS_DATA_STATUS_USB2_CONNECTION | TPS_DATA_STATUS_USB_DATA_ROLE;
+	t->ctrl.status = TPS_STATUS_PLUG_PRESENT | TPS_STATUS_DATAROLE;
+	t->ctrl.data_status = TPS_DATA_STATUS_USB2_CONNECTION;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_POWER_STATUS_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, t->cd.update_status.status, t->ctrl.status);
+	KUNIT_EXPECT_EQ(test, t->cd.update_status.data_status, t->ctrl.data_status);
+	KUNIT_EXPECT_EQ(test, t->ctrl.data_reads, 1U);
+
+	/* A second power event with the same role needs no extra read. */
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_POWER_STATUS_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, t->ctrl.data_reads, 1U);
+}
+
+/* A data event is the first indication that this port became a sink. */
+static void cd321x_irq_power_role_change_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	t->cd.tps.status = TPS_STATUS_PLUG_PRESENT | TPS_STATUS_PORTROLE;
+	t->cd.tps.pwr_status = TPS_POWER_STATUS_CONNECTION_MASK;
+	t->ctrl.status = TPS_STATUS_PLUG_PRESENT;
+	t->ctrl.pwr_status = TPS_POWER_STATUS_CONNECTION_MASK | TPS_POWER_STATUS_SOURCESINK_MASK;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, t->cd.update_status.status, t->ctrl.status);
+	KUNIT_EXPECT_EQ(test, t->cd.update_status.pwr_status, t->ctrl.pwr_status);
+	KUNIT_EXPECT_EQ(test, t->cd.tps.pwr_status, t->ctrl.pwr_status);
 }
 
 static void cd321x_failed_event_read_recovers_test(struct kunit *test)
@@ -504,6 +553,54 @@ static void cd321x_resume_acknowledges_events_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->ctrl.latched, 0);
 	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
 	KUNIT_EXPECT_EQ(test, t->ctrl.interrupts, 2U);
+}
+
+/*
+ * A port controller that wakes from sleep with INT_MASK1 cleared (while still
+ * in S0 and raising no unmasked event) must have its interrupt mask restored on
+ * resume, whereas an intact controller leaves setup_pending clear and does not
+ * force a reconnect.
+ */
+static void cd321x_resume_restores_wiped_int_mask_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+	struct device *dev = t->cd.tps.dev;
+	u64 expected = t->cd.tps.data->irq_mask1;
+
+	/* Intact wake keeps setup_pending false and does not force reconnect. */
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	tipd_complete(dev);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.setup_pending);
+	cd321x_test_recover(test, t);
+	KUNIT_EXPECT_EQ(test, t->ctrl.int_mask, expected);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.force_reconnect);
+
+	/* Wiped INT_MASK1 on wake schedules setup recovery and restores the mask. */
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->ctrl.power_state = 0;
+	t->ctrl.int_mask = 0;
+	tipd_complete(dev);
+	cd321x_test_recover(test, t);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.setup_pending);
+	KUNIT_EXPECT_TRUE(test, t->cd.pm.force_reconnect);
+	KUNIT_EXPECT_EQ(test, t->ctrl.int_mask, expected);
+	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, (u8)0);
+}
+
+/* A transient INT_MASK1 read error in complete() falls back to setup recovery. */
+static void cd321x_resume_mask_read_error_recovers_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+	struct device *dev = t->cd.tps.dev;
+	u64 expected = t->cd.tps.data->irq_mask1;
+
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->ctrl.int_mask = 0;
+	t->ctrl.failing_mask_reads = 1;
+	tipd_complete(dev);
+	cd321x_test_recover(test, t);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.setup_pending);
+	KUNIT_EXPECT_EQ(test, t->ctrl.int_mask, expected);
 }
 
 /* A polled controller whose plug event never reached the driver */
@@ -773,6 +870,8 @@ static void cd321x_cold_reset_refused_test(struct kunit *test)
 
 static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE(cd321x_irq_acknowledges_events_test),
+	KUNIT_CASE(cd321x_irq_data_role_change_test),
+	KUNIT_CASE(cd321x_irq_power_role_change_test),
 	KUNIT_CASE(cd321x_failed_event_read_recovers_test),
 	KUNIT_CASE(cd321x_failed_status_read_recovers_test),
 	KUNIT_CASE(cd321x_failed_read_after_giving_up_test),
@@ -784,6 +883,8 @@ static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE(cd321x_ack_retry_across_sleep_test),
 	KUNIT_CASE(cd321x_ack_retry_ends_on_removal_test),
 	KUNIT_CASE(cd321x_resume_acknowledges_events_test),
+	KUNIT_CASE(cd321x_resume_restores_wiped_int_mask_test),
+	KUNIT_CASE(cd321x_resume_mask_read_error_recovers_test),
 	KUNIT_CASE(cd321x_poll_finds_lost_plug_test),
 	KUNIT_CASE(cd321x_poll_finds_lost_unplug_test),
 	KUNIT_CASE(cd321x_poll_same_plug_test),

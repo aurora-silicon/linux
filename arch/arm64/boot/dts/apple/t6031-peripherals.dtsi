@@ -84,7 +84,6 @@
 		interrupts = <AIC_IRQ 0 1204 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_venc0_sys>;
-		status = "disabled";
 	};
 
 	dart_ave01: iommu@285040000 {
@@ -94,7 +93,6 @@
 		interrupts = <AIC_IRQ 0 1204 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_venc0_sys>;
-		status = "disabled";
 	};
 
 	dart_ave02: iommu@285020000 {
@@ -116,7 +114,6 @@
 		interrupts = <AIC_IRQ 0 1216 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_venc1_sys>;
-		status = "disabled";
 	};
 
 	dart_ave11: iommu@3c5040000 {
@@ -126,7 +123,6 @@
 		interrupts = <AIC_IRQ 0 1216 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_venc1_sys>;
-		status = "disabled";
 	};
 
 	dart_ave12: iommu@3c5020000 {
@@ -285,7 +281,7 @@
 		      <0x2 0x2a000000 0x0 0x200000>,
 		      <0x2 0x2c000000 0x0 0x200000>,
 		      <0x2 0x2e000000 0x0 0x200000>;
-		status = "disabled";
+		apple,boot-dma-devices = <&pmp>;
 	};
 
 	error_handler: error-handler@388c40000 {
@@ -810,7 +806,6 @@
 				<&ps_venc0_pipe5>, <&ps_venc0_me0>, <&ps_venc0_me1>;
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
 		iommus = <&dart_ave00 0>, <&dart_ave01 0>;
-		status = "disabled";
 	};
 
 	ave1: video-encoder@3c5100000 {
@@ -831,7 +826,6 @@
 				<&ps_venc1_pipe5>, <&ps_venc1_me0>, <&ps_venc1_me1>;
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
 		iommus = <&dart_ave10 0>, <&dart_ave11 0>;
-		status = "disabled";
 	};
 
 	ane0_dart0: iommu@3c9800000 {

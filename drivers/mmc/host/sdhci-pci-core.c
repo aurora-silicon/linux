@@ -960,7 +960,7 @@ static int glk_emmc_add_host(struct sdhci_pci_slot *slot)
 	if (ret)
 		return ret;
 
-	cq_host = devm_kzalloc(dev, sizeof(*cq_host), GFP_KERNEL);
+	cq_host = devm_kzalloc_obj(dev, *cq_host);
 	if (!cq_host) {
 		ret = -ENOMEM;
 		goto cleanup;
@@ -2172,13 +2172,11 @@ static struct sdhci_pci_slot *sdhci_pci_probe_slot(
 
 	host->irq = pdev->irq;
 
-	ret = pcim_iomap_regions(pdev, BIT(bar), mmc_hostname(host->mmc));
-	if (ret) {
+	host->ioaddr = pcim_iomap_region(pdev, bar, mmc_hostname(host->mmc));
+	if (IS_ERR(host->ioaddr)) {
 		dev_err(&pdev->dev, "cannot request region\n");
-		return ERR_PTR(ret);
+		return ERR_CAST(host->ioaddr);
 	}
-
-	host->ioaddr = pcim_iomap_table(pdev)[bar];
 
 	if (chip->fixes && chip->fixes->probe_slot) {
 		ret = chip->fixes->probe_slot(slot);
@@ -2199,6 +2197,12 @@ static struct sdhci_pci_slot *sdhci_pci_probe_slot(
 	if (device_property_read_u32(&pdev->dev, "cd-debounce-delay-ms",
 				     &cd_debounce_delay_ms))
 		cd_debounce_delay_ms = 200;
+
+	/* Keeps the core's default when the firmware node does not say */
+	device_property_read_u32(&pdev->dev, "power-off-delay-us",
+				 &host->mmc->ios.power_off_delay_us);
+	if (device_property_read_bool(&pdev->dev, "no-sd-cache"))
+		host->mmc->caps2 |= MMC_CAP2_NO_SD_CACHE;
 
 	if (slot->cd_idx >= 0) {
 		struct gpiod_lookup_table *cd_gpio_lookup_table;
@@ -2345,7 +2349,7 @@ static int sdhci_pci_probe(struct pci_dev *pdev,
 	if (ret)
 		return ret;
 
-	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
+	chip = devm_kzalloc_obj(&pdev->dev, *chip);
 	if (!chip)
 		return -ENOMEM;
 

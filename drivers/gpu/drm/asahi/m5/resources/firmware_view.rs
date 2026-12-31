@@ -20,12 +20,13 @@ impl FirmwareDataView {
     pub(super) fn new(dev: &AsahiDrmDevice) -> Result<Self> {
         let resource = dev.as_ref().as_ref().of_node().ok_or(EINVAL)?
             .reserved_mem_region_to_resource_byname(c_str!("gfx-data"))?;
-        if resource.size() != 0x134000 || resource.start() < 0x100_0000_0000
+        let size = resource.size().into_raw();
+        if size != 0x134000 || resource.start() < 0x100_0000_0000
             || resource.start() & 0x3fff != 0
-            || resource.start().checked_add(resource.size()).ok_or(EOVERFLOW)? > 0x104_0000_0000
-            || 0x127430 - 0x4c000 + 13 * 0x28 > resource.size() as usize
-            || 0x1257e0 - 0x4c000 + 13 * 8 > resource.size() as usize
-            || 0x178458 - 0x4c000 + 8 > resource.size() as usize {
+            || resource.start().checked_add(size).ok_or(EOVERFLOW)? > 0x104_0000_0000
+            || 0x127430 - 0x4c000 + 13 * 0x28 > size as usize
+            || 0x1257e0 - 0x4c000 + 13 * 8 > size as usize
+            || 0x178458 - 0x4c000 + 8 > size as usize {
             return Err(EINVAL);
         }
         let ctr: u64;

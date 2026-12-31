@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The power dcpext2 (t604x-dcpext2.dtsi) runs on where the T6040's DISPEXT2 is
+ * powered with the PMP's acknowledgment, as DISPEXT0 and DISPEXT1: the
+ * J614s and J773s. Everything here is disabled; the display gate enables it.
+ */
+
+/*
+ * PMP device-state acknowledgment for DISPEXT2: ADT iop-pmp-nub soc-device
+ * 20 (EXT2), request bit 19, as DISPEXT0 (18, report@11) and DISPEXT1 (19,
+ * report@12).
+ */
+&pmp_report {
+	pmp_dispext2: report@13 {
+		compatible = "apple,t6041-pmp-v2-report-entry",
+			     "apple,t6000-pmp-v2-report-entry";
+		reg = <0x13>;
+		label = "pmp-dispext2";
+		#power-domain-cells = <0>;
+		apple,irq-safe;
+		status = "disabled";
+	};
+};
+
+/*
+ * ADT DISPEXT2_SYS (0x5028004e0) parents: FAB7_SOC and the DISPEXT rail (the
+ * PMP request), as DISPEXT1_SYS. DISPEXT2_CPU (0x5028004f0) is a real power
+ * state here but, as for dcpext1, is not described: the DCP's own gate is
+ * the virtual DISPEXT2-CPU-V and FE is the last state the chain needs.
+ */
+&pmgr_aux {
+	ps_dispext2_sys: power-controller@4e0 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x4e0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "dispext2_sys";
+		power-domains = <&ps_fab7_soc>, <&pmp_dispext2>;
+		status = "disabled";
+	};
+
+	ps_dispext2_fe: power-controller@4e8 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x4e8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "dispext2_fe";
+		power-domains = <&ps_dispext2_sys>;
+		status = "disabled";
+	};
+};
+
+&dcpext2 {
+	power-domains = <&ps_dispext2_fe>;
+};
+
+&dcpext2_mbox {
+	power-domains = <&ps_dispext2_fe>;
+};
+
+&dispext2_dart {
+	power-domains = <&ps_dispext2_fe>;
+};
+
+&dcpext2_dart {
+	power-domains = <&ps_dispext2_fe>;
+};

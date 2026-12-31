@@ -62,7 +62,12 @@ static struct platform_device supplier;
 static struct device_node node;
 static struct device hwdev;
 static u8 memory[0x80000];
-static bool j613 = true, t8122 = true, compatible = true, uuid_ok = true;
+static bool compatible = true, uuid_ok = true, no_uuid, bad_address;
+#ifndef OLD_CONTROL
+static bool disabled;
+static unsigned int node_refs;
+#endif
+static struct device_node decoy;
 static bool no_node, no_parent, no_map, no_alloc, bad_resource, no_resource;
 static bool strict_reads = true, unstable, pause_read;
 static unsigned long reads;
@@ -92,19 +97,42 @@ static u32 readl(const void *p) {
 }
 static void *vmalloc(size_t n) { return no_alloc ? NULL : malloc(n); }
 static void vfree(void *p) { free(p); }
-static bool of_machine_is_compatible(const char *s) { return strcmp(s,"apple,j613") ? t8122 : j613; }
+#ifdef OLD_CONTROL
+static bool of_machine_is_compatible(const char *s) { return true; }
 static struct device_node *of_find_node_by_path(const char *s) { return no_node ? NULL : &node; }
-static int of_property_read_string(struct device_node *n, const char *s, const char **out) {
- *out = uuid_ok ? "EFD60284-7C58-33A9-8522-CB3366AF6040" : "wrong"; return 0;
-}
 static bool of_device_is_compatible(struct device_node *n, const char *s) { return compatible; }
 static void of_node_put(struct device_node *n) { }
-static int of_property_match_string(struct device_node *n, const char *a, const char *b) { return no_resource ? -1 : 0; }
+#else
+static void of_node_put(struct device_node *n) {
+ if (n) { assert(node_refs); node_refs--; }
+}
+static struct device_node *next_pmp(struct device_node *prev, const struct of_device_id *ids) {
+ assert(!strcmp(ids[0].compatible, "apple,t8122-pmp-v2"));
+ of_node_put(prev);
+ if (no_node || !compatible || prev == &node) return NULL;
+ node_refs++;
+ return prev ? &node : &decoy;
+}
+#define for_each_matching_node(n, ids) for (n = next_pmp(NULL, ids); n; n = next_pmp(n, ids))
+static bool of_device_is_available(struct device_node *n) { return !disabled; }
+#endif
+static int of_property_read_string(struct device_node *n, const char *s, const char **out) {
+ assert(!strcmp(s, "apple,tunable-uuid"));
+ if (no_uuid) return -EINVAL;
+ *out = uuid_ok ? "EFD60284-7C58-33A9-8522-CB3366AF6040" : "wrong"; return 0;
+}
+static int of_property_match_string(struct device_node *n, const char *a, const char *b) {
+ assert(!strcmp(a, "reg-names") && !strcmp(b, "pmp"));
+ return no_resource ? -1 : 0;
+}
 static int of_address_to_resource(struct device_node *n, int i, struct resource *r) {
- r->start = 0x2d0500000ULL + (bad_resource ? 4 : 0); r->end = r->start + window_size - 1; return 0;
+ if (bad_address) return -EINVAL;
+ r->start = 0x2d0500000ULL + (bad_resource || n == &decoy ? 4 : 0);
+ r->end = r->start + window_size - 1; return 0;
 }
 static uint64_t resource_size(struct resource *r) { return r->end - r->start + 1; }
 static struct platform_device *of_find_device_by_node(struct device_node *n) {
+ assert(n == &node);
  if (no_parent) return NULL;
  refs++; return &supplier;
 }
@@ -154,8 +182,9 @@ int main(void) {
  bad_resource = true; assert(pmp_j613_init() == 0);
  puts("original controls: unfinished/unbound supplier and changed type accepted"); return 0;
 #else
- j613 = false; assert(pmp_j613_init() == -ENODEV); j613 = true;
- t8122 = false; assert(pmp_j613_init() == -ENODEV); t8122 = true;
+ disabled = true; assert(pmp_j613_init() == -ENODEV); disabled = false;
+ no_uuid = true; assert(pmp_j613_init() == -ENODEV); no_uuid = false;
+ bad_address = true; assert(pmp_j613_init() == -ENODEV); bad_address = false;
  uuid_ok = false; assert(pmp_j613_init() == -ENODEV); uuid_ok = true;
  compatible = false; assert(pmp_j613_init() == -ENODEV); compatible = true;
  no_node = true; assert(pmp_j613_init() == -ENODEV); no_node = false;
@@ -165,7 +194,8 @@ int main(void) {
  assert(pmp_j613_init() == -ENODEV); window_size -= 4;
  no_resource = true; assert(pmp_j613_init() == -ENODEV); no_resource = false;
  no_map = true; assert(pmp_j613_init() == -ENOMEM && refs == 0); no_map = false;
- assert(pmp_j613_init() == 0 && refs == 1 && schedules == 1);
+ assert(!node_refs && !refs && !schedules && !reads);
+ assert(pmp_j613_init() == 0 && !node_refs && refs == 1 && schedules == 1);
  supplier.dev.bound = false; unsigned long before = reads;
  assert(scan() == -EAGAIN && reads == before); scan_fn(NULL);
  assert(schedules == 2 && registrations == 0); supplier.dev.bound = true;
@@ -247,9 +277,11 @@ def main():
         directory = Path(tmp)
         compile_run(source, directory, 'candidate')
         mutants = {
+            'disabled-pmp': source.replace('!of_device_is_available(node)', 'false'),
+            'wrong-window': source.replace('res.start == SRAM_BASE', 'true'),
             'unfinished-probe': source.replace('device_is_bound(&parent->dev)', 'parent->dev.driver'),
             'changed-record-type': source.replace('get_unaligned_le32(a + 4) != 6 ||', 'false ||'),
-            'oversized-resource': source.replace('resource_size(&res) != SRAM_SIZE', 'resource_size(&res) < SRAM_SIZE'),
+            'oversized-resource': source.replace('resource_size(&res) == SRAM_SIZE', 'resource_size(&res) >= SRAM_SIZE'),
         }
         for name, mutant in mutants.items():
             assert mutant != source

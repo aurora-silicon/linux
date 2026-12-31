@@ -261,7 +261,7 @@ impl Regs {
             let nonposted = r
                 .flags()
                 .contains(kernel::io::resource::Flags::IORESOURCE_MEM_NONPOSTED);
-            if offset + WINDOW as u64 > r.size() {
+            if offset + WINDOW as u64 > r.size().into_raw() {
                 return Err(EINVAL);
             }
             Mapping::device(r.start() + offset, WINDOW, nonposted)

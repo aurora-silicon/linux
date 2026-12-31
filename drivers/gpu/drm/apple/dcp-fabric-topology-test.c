@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Included by dcp-fabric.c to exercise its connector publication paths. */
+#include <linux/usb/typec_altmode.h>
+#include <linux/usb/typec_dp.h>
 #include <kunit/device.h>
 #include <kunit/of.h>
 #include <kunit/platform_device.h>
@@ -34,9 +36,11 @@ static void topology_cleanup(void *data)
 
 	for (i = 0; i < 2; i++)
 		cancel_work_sync(&t->dcp[i].tb_event_work);
-	for (p = 0; p < 3; p++)
+	for (p = 0; p < 3; p++) {
+		cancel_delayed_work_sync(&t->port[p].dpms_off_unplug_wq);
 		for (i = 0; i < 2; i++)
 			cancel_work_sync(&t->connector[p][i].bl_sync_wq);
+	}
 }
 
 static struct dcp_topology_test *topology_init(struct kunit *test)
@@ -69,6 +73,8 @@ static struct dcp_topology_test *topology_init(struct kunit *test)
 	}
 	for (p = 0; p < 3; p++) {
 		INIT_LIST_HEAD(&t->port[p].routes);
+		INIT_DELAYED_WORK(&t->port[p].dpms_off_unplug_wq,
+				  dcp_typec_off_unplug_work);
 		for (i = 0; i < 2; i++) {
 			struct apple_connector *connector = &t->connector[p][i];
 			struct apple_dcp_typec_route *route = &t->route[p][i];
@@ -443,6 +449,7 @@ static void topology_route_disable_cleanup_test(struct kunit *test)
 			kunit_add_action_or_reset(test, topology_route_node_put, route_np), 0);
 	refs = kref_read(&route_np->kobj.kref);
 
+	KUNIT_ASSERT_FALSE(test, of_property_present(route_np, "status"));
 	dcp_typec_routes_disable_dev(dev);
 	KUNIT_EXPECT_FALSE(test, of_device_is_available(route_np));
 	KUNIT_EXPECT_EQ(test, kref_read(&route_np->kobj.kref), refs);
@@ -453,6 +460,10 @@ static void topology_route_disable_cleanup_test(struct kunit *test)
 	dcp_typec_routes_disable_dev(dev);
 	KUNIT_EXPECT_PTR_EQ(test, of_find_property(route_np, "status", NULL), status);
 	KUNIT_EXPECT_EQ(test, kref_read(&route_np->kobj.kref), refs);
+
+	/* The permanent disable outlives its changeset, but not the test overlay. */
+	KUNIT_EXPECT_EQ(test, of_remove_property(route_np, status), 0);
+	KUNIT_EXPECT_TRUE(test, of_device_is_available(route_np));
 }
 
 /*
@@ -496,6 +507,9 @@ static struct topology_rgb8 *topology_rgb8_init(struct kunit *test)
 {
 	struct topology_rgb8 *t;
 	unsigned int p, i;
+
+	if (!IS_ENABLED(CONFIG_APPLE_T8122_FW26))
+		kunit_skip(test, "needs CONFIG_APPLE_T8122_FW26");
 
 	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, t);
@@ -669,6 +683,418 @@ static void topology_sleep_release_tunnel_test(struct kunit *test)
 	}
 }
 
+static bool topology_drm_registered;
+
+static bool topology_awaits_drm(struct apple_dcp_typec_port *port)
+{
+	return !topology_drm_registered;
+}
+
+static void topology_awaited_unlist(void *data)
+{
+	struct dcp_topology_test *t = data;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	list_del(&t->port[0].link);
+}
+
+/*
+ * A display that waits for the DRM device to register marks the pipeline it
+ * takes then, so that no wide display reserves that pipeline as its peer in
+ * the meantime; the mark goes when the display stops waiting.
+ */
+static void topology_awaited_pipeline_test(struct kunit *test)
+{
+	struct dcp_topology_test *t = topology_init(test);
+	struct apple_dcp_typec_port *port = &t->port[0];
+	struct apple_dcp *awaited;
+
+	topology_drm_registered = false;
+	kunit_activate_static_stub(test, dcp_typec_awaits_drm, topology_awaits_drm);
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		list_add_tail(&port->link, &dcp_typec_ports);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, topology_awaited_unlist, t), 0);
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+
+	/* DP alt mode without a sink: nothing waits. */
+	port->dp_wanted = true;
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[0].typec_awaited));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[1].typec_awaited));
+
+	/* The sink asserts HPD: the pipeline it will take is spoken for. */
+	port->dp_hpd = true;
+	dcp_typec_note_awaited();
+	KUNIT_ASSERT_NE(test, READ_ONCE(t->dcp[0].typec_awaited),
+			READ_ONCE(t->dcp[1].typec_awaited));
+	awaited = &t->dcp[READ_ONCE(t->dcp[1].typec_awaited)];
+
+	/* The sink goes before the DRM device registers. */
+	port->dp_hpd = false;
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[0].typec_awaited));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[1].typec_awaited));
+
+	/* The cable leaves DP alt mode before the DRM device registers. */
+	port->dp_hpd = true;
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(awaited->typec_awaited));
+	port->dp_wanted = false;
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[0].typec_awaited));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[1].typec_awaited));
+	port->dp_wanted = true;
+
+	/* Registered: the display is routed, nothing waits. */
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(awaited->typec_awaited));
+	topology_drm_registered = true;
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[0].typec_awaited));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[1].typec_awaited));
+
+	/* A routed display waits for nothing either. */
+	topology_drm_registered = false;
+	port->owner = &t->route[0][awaited - t->dcp];
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[0].typec_awaited));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp[1].typec_awaited));
+	port->owner = NULL;
+	port->dp_wanted = false;
+	port->dp_hpd = false;
+}
+
+struct topology_dpms_hpd {
+	struct dcp_topology_test *t;
+	struct typec_mux_dev *mux;
+	struct typec_altmode alt;
+	unsigned int unplugs;
+	unsigned int connects;
+	unsigned int activates;
+};
+
+static int topology_dpms_unplug_stub(struct platform_device *pdev, u32 port)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct topology_dpms_hpd *ctx = test->priv;
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	ctx->unplugs++;
+	WRITE_ONCE(dcp->typec_cable_connected, false);
+	WRITE_ONCE(dcp->typec_crtc_off, false);
+	if (dcp->typec_connector)
+		WRITE_ONCE(dcp->typec_connector->connected, false);
+	return 0;
+}
+
+static int topology_dpms_connect_stub(struct platform_device *pdev, u32 port)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct topology_dpms_hpd *ctx = test->priv;
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	ctx->connects++;
+	WRITE_ONCE(dcp->typec_cable_connected, true);
+	if (dcp->typec_connector)
+		WRITE_ONCE(dcp->typec_connector->connected, true);
+	return 0;
+}
+
+static int topology_dpms_activate_stub(struct apple_dcp_typec_route *route,
+				       struct mux_control *xbar)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct topology_dpms_hpd *ctx = test->priv;
+	struct apple_dcp *dcp = route->dcp;
+	struct apple_connector *connector = route->connector ?: route->port->connector;
+
+	ctx->activates++;
+	route->selected = true;
+	route->deactivate_xbar_done = true;
+	dcp->active_typec_route = route;
+	dcp->typec_connector = connector;
+	if (connector)
+		apple_connector_set_pipeline(connector, to_platform_device(dcp->dev));
+	return 0;
+}
+
+static bool topology_dpms_not_awaiting_drm(struct apple_dcp_typec_port *port)
+{
+	return false;
+}
+
+static void topology_dpms_mux_cleanup(void *data)
+{
+	typec_mux_unregister(data);
+}
+
+static struct topology_dpms_hpd *topology_dpms_hpd_init(struct kunit *test,
+							bool t8142_ext)
+{
+	struct topology_dpms_hpd *ctx;
+	struct dcp_topology_test *t = topology_init(test);
+	struct apple_dcp *dcp = &t->dcp[0];
+	struct apple_dcp_typec_port *port = &t->port[0];
+	struct apple_dcp_typec_route *route = &t->route[0][0];
+	struct apple_connector *connector = &t->connector[0][0];
+	struct typec_mux_desc desc = {};
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->t = t;
+	ctx->alt.svid = USB_TYPEC_DP_SID;
+	ctx->alt.mode = TYPEC_DP_STATE_C;
+	test->priv = ctx;
+
+	dcp->fw_compat = t8142_ext ? DCP_FIRMWARE_V_27_0 : DCP_FIRMWARE_V_13_5;
+	dcp->hw.typec_route_after_phy = t8142_ext;
+	dcp->typec_cable_connected = true;
+	dcp->dptxport[0].connected = t8142_ext;
+	dcp->active_typec_route = route;
+	dcp->typec_connector = connector;
+	route->connector = connector;
+	route->selected = true;
+	route->deactivate_xbar_done = true;
+	port->connector = connector;
+	port->owner = route;
+	port->dp_wanted = true;
+	port->dp_hpd = true;
+	port->hpd = true;
+	connector->connected = true;
+	apple_connector_set_pipeline(connector, t->pdev[0]);
+
+	desc.name = dev_name(&t->pdev[0]->dev);
+	desc.set = dcp_typec_route_set;
+	desc.prepare = dcp_typec_route_prepare;
+	desc.finish = dcp_typec_route_finish;
+	desc.commit = dcp_typec_route_commit;
+	desc.drvdata = route;
+	ctx->mux = typec_mux_register(&t->pdev[0]->dev, &desc);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->mux);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, topology_dpms_mux_cleanup,
+						  ctx->mux), 0);
+
+	kunit_activate_static_stub(test, dcp_dptx_unplug_oob, topology_dpms_unplug_stub);
+	kunit_activate_static_stub(test, dcp_dptx_connect_oob, topology_dpms_connect_stub);
+	kunit_activate_static_stub(test, dcp_typec_route_activate, topology_dpms_activate_stub);
+	kunit_activate_static_stub(test, dcp_typec_awaits_drm, topology_dpms_not_awaiting_drm);
+	return ctx;
+}
+
+static int topology_dpms_send_dp(struct topology_dpms_hpd *ctx, u32 status, u32 conf)
+{
+	struct typec_displayport_data dp = { .status = status, .conf = conf };
+	struct typec_mux_state state = {
+		.alt = &ctx->alt,
+		.mode = TYPEC_DP_STATE_C,
+		.data = &dp,
+	};
+
+	if (dcp_t8142_ext(&ctx->t->dcp[0]))
+		return dcp_typec_route_finish(ctx->mux, &state);
+	return dcp_typec_route_set(ctx->mux, &state);
+}
+
+/*
+ * Transient DPMS-off HPD=0 -> HPD=1 bounce (< 3 s): unplug and route teardown
+ * are held off, repeated HPD=0 does not move the deadline, and HPD=1 cancels
+ * the delayed unplug without calling dcp_dptx_connect_oob().
+ */
+static void topology_dpms_off_hpd_bounce_test(struct kunit *test)
+{
+	struct topology_dpms_hpd *ctx = topology_dpms_hpd_init(test, true);
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+	struct apple_dcp_typec_route *route = &ctx->t->route[0][0];
+	unsigned long deadline;
+
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->connects, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, route);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+	KUNIT_EXPECT_FALSE(test, port->dp_hpd);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->typec_connector->connected));
+	deadline = port->dpms_off_unplug_deadline;
+
+	/* Repeated HPD-low notification keeps the original deadline. */
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, 0, 1), 0);
+	KUNIT_EXPECT_EQ(test, port->dpms_off_unplug_deadline, deadline);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 0U);
+
+	/* HPD returns before 3 s: work cancelled, no reconnect OOB. */
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, DP_STATUS_HPD_STATE, 0), 0);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+	KUNIT_EXPECT_TRUE(test, port->dp_hpd);
+	KUNIT_EXPECT_TRUE(test, port->hpd);
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, route);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->connects, 0U);
+}
+
+/*
+ * Sustained DPMS-off HPD=0 (> 3 s): premature firing re-arms without
+ * unplugging; once the deadline expires, the worker completes unplug and
+ * route deactivation on deactivating pipes (and unplug + hpd=false on others).
+ */
+static void topology_dpms_off_sustained_hpd_low_test(struct kunit *test)
+{
+	struct topology_dpms_hpd *ctx = topology_dpms_hpd_init(test, true);
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+	struct apple_dcp_typec_route *route = &ctx->t->route[0][0];
+
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, 0, 0), 0);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_held);
+
+	/* Worker waking early (e.g. raced across HPD=1 -> HPD=0) must not unplug. */
+	port->dpms_off_unplug_deadline = jiffies + msecs_to_jiffies(2000);
+	dcp_typec_off_unplug_work(&port->dpms_off_unplug_wq.work);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, route);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_held);
+
+	/* Once the deadline expires, unplug and route deactivation run. */
+	cancel_delayed_work_sync(&port->dpms_off_unplug_wq);
+	port->dpms_off_unplug_deadline = jiffies - 1;
+	dcp_typec_off_unplug_work(&port->dpms_off_unplug_wq.work);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, NULL);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_FALSE(test, port->hpd);
+	KUNIT_EXPECT_FALSE(test, port->dp_hpd);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->t->connector[0][0].connected));
+
+	/* Non-deactivating pipe (13.5): unplug runs, owner stays, port->hpd clears. */
+	ctx = topology_dpms_hpd_init(test, false);
+	dcp = &ctx->t->dcp[0];
+	port = &ctx->t->port[0];
+	route = &ctx->t->route[0][0];
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, 0, 0), 0);
+	cancel_delayed_work_sync(&port->dpms_off_unplug_wq);
+	port->dpms_off_unplug_deadline = jiffies - 1;
+	dcp_typec_off_unplug_work(&port->dpms_off_unplug_wq.work);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, route);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_FALSE(test, port->hpd);
+	KUNIT_EXPECT_FALSE(test, port->dp_hpd);
+}
+
+/*
+ * Physical cable unplug (!is_dp or TYPEC_STATE_SAFE) while DPMS-off HPD-low is
+ * held must cancel the delayed work and unplug immediately.
+ */
+static void topology_dpms_off_physical_unplug_test(struct kunit *test)
+{
+	struct topology_dpms_hpd *ctx = topology_dpms_hpd_init(test, true);
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+	struct typec_mux_state usb_state = { .mode = TYPEC_STATE_USB };
+	struct typec_mux_state safe_state = { .mode = TYPEC_STATE_SAFE };
+
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, 0, 0), 0);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_held);
+
+	KUNIT_ASSERT_EQ(test, dcp_typec_route_finish(ctx->mux, &usb_state), 0);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, NULL);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+
+	/* TYPEC_STATE_SAFE prepare cancels held work and unplugs immediately. */
+	ctx = topology_dpms_hpd_init(test, true);
+	dcp = &ctx->t->dcp[0];
+	port = &ctx->t->port[0];
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, 0, 0), 0);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_held);
+
+	KUNIT_ASSERT_EQ(test, dcp_typec_route_prepare(ctx->mux, &safe_state), 0);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 1U);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+}
+
+/*
+ * Active CRTC (!typec_crtc_off) HPD=0 -> HPD=1 keeps immediate unplug, route
+ * deactivation, and reconnect behavior unchanged.
+ */
+static void topology_active_crtc_hpd_bounce_test(struct kunit *test)
+{
+	struct topology_dpms_hpd *ctx = topology_dpms_hpd_init(test, true);
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+	struct apple_dcp_typec_route *route = &ctx->t->route[0][0];
+
+	WRITE_ONCE(dcp->typec_crtc_off, false);
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, NULL);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, DP_STATUS_HPD_STATE, 0), 0);
+	KUNIT_EXPECT_EQ(test, ctx->activates, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->connects, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, route);
+	KUNIT_EXPECT_TRUE(test, port->hpd);
+	KUNIT_EXPECT_TRUE(test, port->dp_hpd);
+}
+
+/*
+ * CRTC wakes (dcp_poweron clears typec_crtc_off) during the 3 s grace window:
+ * - if HPD returns before 3 s, the delayed work is cancelled without unplug;
+ * - if HPD stays low past 3 s, the worker still completes the unplug so a
+ *   genuinely powered-off monitor does not remain stuck on the route.
+ */
+static void topology_dpms_poweron_during_grace_test(struct kunit *test)
+{
+	struct topology_dpms_hpd *ctx = topology_dpms_hpd_init(test, true);
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+	struct apple_dcp_typec_route *route = &ctx->t->route[0][0];
+
+	/* 1. Wake during grace window, then HPD returns before deadline. */
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, 0, 0), 0);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_held);
+
+	WRITE_ONCE(dcp->typec_crtc_off, false);
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, DP_STATUS_HPD_STATE, 0), 0);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, route);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->connects, 0U);
+
+	/* 2. Wake during grace window, but monitor stays off past 3 s. */
+	ctx = topology_dpms_hpd_init(test, true);
+	dcp = &ctx->t->dcp[0];
+	port = &ctx->t->port[0];
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, 0, 0), 0);
+
+	WRITE_ONCE(dcp->typec_crtc_off, false);
+	cancel_delayed_work_sync(&port->dpms_off_unplug_wq);
+	port->dpms_off_unplug_deadline = jiffies - 1;
+	dcp_typec_off_unplug_work(&port->dpms_off_unplug_wq.work);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, NULL);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->t->connector[0][0].connected));
+}
+
 static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_pipeline_identity_test),
 	KUNIT_CASE(topology_adopt_release_test),
@@ -679,6 +1105,12 @@ static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_route_disable_cleanup_test),
 	KUNIT_CASE(topology_rgb8_only_test),
 	KUNIT_CASE(topology_sleep_release_tunnel_test),
+	KUNIT_CASE(topology_awaited_pipeline_test),
+	KUNIT_CASE(topology_dpms_off_hpd_bounce_test),
+	KUNIT_CASE(topology_dpms_off_sustained_hpd_low_test),
+	KUNIT_CASE(topology_dpms_off_physical_unplug_test),
+	KUNIT_CASE(topology_active_crtc_hpd_bounce_test),
+	KUNIT_CASE(topology_dpms_poweron_during_grace_test),
 	{}
 };
 

@@ -52,6 +52,7 @@ struct nv_pmu_args_gp102 {
 #define NV_PMU_UNIT_CLK                                                    0x0d
 #define NV_PMU_UNIT_VOLT                                                   0x0e
 #define NV_PMU_UNIT_INIT_DGPU                                              0x0f
+#define NV_PMU_UNIT_FAN                                                    0x12
 #define NV_PMU_UNIT_PERF                                                   0x13
 #define NV_PMU_UNIT_THERM                                                  0x14
 #define NV_PMU_UNIT_PMGR                                                   0x18

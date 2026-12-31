@@ -15,8 +15,14 @@
 
 #define __maybe_unused
 #define __force
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define MAX_ERRNO 4095
+static inline bool IS_ERR(const void *ptr)
+{
+	return (uintptr_t)ptr >= (uintptr_t)-MAX_ERRNO;
+}
 #define BIT(nr) (1UL << (nr))
 #define GENMASK(h, l) (((~0UL) - (1UL << (l)) + 1) & (~0UL >> (64 - 1 - (h))))
 #define FIELD_PREP(mask, val) (((uint64_t)(val) << __builtin_ctzll(mask)) & (mask))
@@ -272,6 +278,7 @@ struct device {
 	int usage_count;
 	int disable_depth;
 	bool autosuspend_pending;
+	int runtime_error;
 };
 
 struct platform_device {
@@ -448,6 +455,7 @@ static inline bool bitmap_empty(const unsigned long *src, unsigned int nbits)
 #define MSG_ISSUE 0x6
 #define MSG_TERMINATE 0x8
 #define SIO_MAX_NINFLIGHT 4
+#define SIO_SHMEM_SIZE 0x1000
 #define SIO_NTAGS 16
 #define SIO_MAX_ERROR_COOKIES 16
 #define SIO_TERMINATE_TRIES 2
@@ -519,6 +527,13 @@ struct sio_chan {
 	wait_queue_head_t sync_wait;
 };
 
+struct sio_dma_arrays {
+	u32 segments;
+	u32 segment_size;
+	u32 responses;
+	u32 response_size;
+};
+
 struct sio_data {
 	/* Serialize access to the shared CONFIGURE record. */
 	struct mutex config_lock;
@@ -532,16 +547,23 @@ struct sio_data {
 	bool sleeping;
 	bool rpm_stopped;
 	bool rtk_unavailable;
+	bool hib_off;
+	bool hib_fw_running;
 	bool removing;
 	bool rtk_stopped;
 	bool rtk_shutdown_failed;
 	bool firmware_only;
 	bool commit_registered;
+	bool commit_stop_registered;
 	bool tables_mismatch;
-	const void *arrays;
+	const struct sio_dma_arrays *arrays;
 	u32 fifo_threshold;
 	u32 cfg_word4;
-	struct sio_shmem_chan_config shmem[2];
+	struct sio_shmem_chan_config shmem_storage[2];
+	void *shmem;
+	dma_addr_t shmem_iova;
+	void *responses;
+	dma_addr_t responses_iova;
 	struct {
 		unsigned long allocated[1];
 	} tags;
@@ -608,14 +630,26 @@ static u32 g_last_tx_residue;
 static bool g_fail_sleep_stop;
 static bool g_fail_sleep_return;
 static bool g_fail_resume;
+static bool g_crashed;
 static bool g_unregistered;
 static bool g_rpm_barrier;
 static int g_mailbox_off_calls;
 static int g_shutdown_calls;
 static int g_shutdown_at_mailbox_off;
+static int g_dma_free_calls;
 static int g_total_tasklet_kills;
 static int g_kills_at_mailbox_off;
 static struct sio_chan *g_sleep_stop_ch;
+
+static void dma_free_coherent(struct device *dev, size_t size, void *cpu_addr,
+			      dma_addr_t dma_handle)
+{
+	(void)dev;
+	(void)size;
+	(void)cpu_addr;
+	(void)dma_handle;
+	g_dma_free_calls++;
+}
 static void (*g_sleep_stop_hook)(struct sio_chan *ch);
 
 static inline void tasklet_kill(struct tasklet_struct *t)
@@ -710,15 +744,26 @@ static int pm_runtime_get_if_active(struct device *dev)
 	return 1;
 }
 
+/* rpm_suspend(): any error but these two makes every later resume fail. */
+static void rpm_finish_suspend(struct device *dev, int ret)
+{
+	dev->rpm_status = ret ? RPM_ACTIVE : RPM_SUSPENDED;
+	if (ret && ret != -EAGAIN && ret != -EBUSY)
+		dev->runtime_error = ret;
+}
+
 static int pm_runtime_resume_and_get(struct device *dev)
 {
 	int ret;
 
+	if (dev->runtime_error)
+		return -EINVAL;
 	if (dev->disable_depth > 0)
 		return -EACCES;
 	if (dev->rpm_status == RPM_SUSPENDING) {
-		ret = sio_suspend(dev);
-		dev->rpm_status = ret ? RPM_ACTIVE : RPM_SUSPENDED;
+		rpm_finish_suspend(dev, sio_suspend(dev));
+		if (dev->runtime_error)
+			return -EINVAL;
 	}
 	if (dev->rpm_status == RPM_SUSPENDED) {
 		dev->rpm_status = RPM_RESUMING;
@@ -774,6 +819,9 @@ static int apple_rtkit_sleep_stop(void *rtk, void *cpu_ctrl)
 		g_sleep_stop_ch = NULL;
 		hook(ch);
 	}
+	/* apple_rtkit_send_message() */
+	if (g_crashed)
+		return -EINVAL;
 	if (g_fail_sleep_stop)
 		return -ETIME;
 	return 0;
@@ -800,6 +848,7 @@ static int apple_rtkit_power_cycled_return(void *rtk, void *cpu_ctrl)
 	(void)rtk;
 	(void)cpu_ctrl;
 	g_resume_calls++;
+	g_crashed = false;
 	if (g_fail_resume)
 		return -ETIMEDOUT;
 	return 0;
@@ -889,7 +938,7 @@ static int sio_stop_quiet(struct sio_chan *siochan)
 static bool apple_rtkit_is_crashed(void *rtk)
 {
 	(void)rtk;
-	return false;
+	return g_crashed;
 }
 
 /* Active tags and a timed-out CONFIGURE are modeled separately. */
@@ -924,16 +973,15 @@ static void sio_free_dead(struct sio_chan *siochan)
 
 static void run_autosuspend(struct device *dev)
 {
-	int ret;
-
 	assert(dev->autosuspend_pending);
 	assert(dev->usage_count == 0);
 	assert(dev->rpm_status == RPM_ACTIVE);
 	dev->autosuspend_pending = false;
 	dev->rpm_status = RPM_SUSPENDING;
-	ret = sio_suspend(dev);
-	dev->rpm_status = ret ? RPM_ACTIVE : RPM_SUSPENDED;
+	rpm_finish_suspend(dev, sio_suspend(dev));
 }
+
+static int g_dummy_rtk;
 
 static void reset_env(struct sio_data *sio, struct device *dev, struct sio_hw_data *hw)
 {
@@ -948,9 +996,11 @@ static void reset_env(struct sio_data *sio, struct device *dev, struct sio_hw_da
 	dev->rpm_status = RPM_ACTIVE;
 	sio->hw = hw;
 	sio->dev = dev;
+	sio->rtk = &g_dummy_rtk;
 	sio->nchannels = 1;
 	sio->fifo_threshold = hw->fifo_threshold;
 	sio->cfg_word4 = hw->cfg_word4;
+	sio->shmem = sio->shmem_storage;
 
 	ch->host = sio;
 	ch->no = 0;
@@ -972,11 +1022,13 @@ static void reset_env(struct sio_data *sio, struct device *dev, struct sio_hw_da
 	g_fail_sleep_stop = false;
 	g_fail_sleep_return = false;
 	g_fail_resume = false;
+	g_crashed = false;
 	g_unregistered = false;
 	g_rpm_barrier = false;
 	g_mailbox_off_calls = 0;
 	g_shutdown_calls = 0;
 	g_shutdown_at_mailbox_off = 0;
+	g_dma_free_calls = 0;
 	g_total_tasklet_kills = 0;
 	g_kills_at_mailbox_off = 0;
 	g_sleep_stop_ch = NULL;
@@ -1337,7 +1389,7 @@ int main(void)
 	reset_env(&sio, &dev, &hw);
 	assert(sio_device_config(&ch->vc.chan, &cfg) == 0);
 	{
-		static const int dummy_arrays;
+		static const struct sio_dma_arrays dummy_arrays = { 1, 16, 1, 16 };
 		struct platform_device pdev = { .dev = dev };
 
 		sio.arrays = &dummy_arrays;
@@ -1354,15 +1406,56 @@ int main(void)
 	}
 
 	/*
-	 * 9. Runtime stop + sleep_return double-failure closes admission even
-	 *    though runtime PM returns the device to RPM_ACTIVE, until a
-	 *    confirmed RTKit restart succeeds.
+	 * 8b. One runtime stop fails and the firmware is still there: the next
+	 *     stream starts, and the next autosuspend stops it.
+	 */
+	reset_env(&sio, &dev, &hw);
+	assert(sio_device_config(&ch->vc.chan, &cfg) == 0);
+	g_fail_sleep_stop = true;
+	run_autosuspend(&dev);
+	assert(dev.rpm_status == RPM_ACTIVE);
+	assert(!sio.rtk_unavailable);
+	assert(g_reset_calls == 0);
+	g_fail_sleep_stop = false;
+	assert(sio_device_config(&ch->vc.chan, &cfg) == 0);
+	assert(g_config_calls == 2);
+	run_autosuspend(&dev);
+	assert(dev.rpm_status == RPM_SUSPENDED);
+	assert(sio.rpm_stopped);
+
+	/*
+	 * 8c. The firmware crashed. It still counts as running for
+	 *     apple_rtkit_sleep_return(), but takes no message: the runtime
+	 *     suspend halts it and restarts it from reset for the next stream.
+	 */
+	reset_env(&sio, &dev, &hw);
+	assert(sio_device_config(&ch->vc.chan, &cfg) == 0);
+	g_crashed = true;
+	g_release_stale_calls = 0;
+	run_autosuspend(&dev);
+	assert(!g_crashed);
+	assert(dev.rpm_status == RPM_ACTIVE);
+	assert(!sio.rtk_unavailable);
+	assert(g_mailbox_off_calls == 1);
+	assert(g_reset_calls == 1);
+	assert(g_resume_calls == 1);
+	assert(g_release_stale_calls == 1);
+	assert(sio_device_config(&ch->vc.chan, &cfg) == 0);
+	assert(g_config_calls == 2);
+
+	/*
+	 * 9. Runtime stop + sleep_return double-failure whose restart fails too
+	 *    closes admission even though runtime PM returns the device to
+	 *    RPM_ACTIVE, until a confirmed RTKit restart succeeds.
 	 */
 	reset_env(&sio, &dev, &hw);
 	assert(sio_device_config(&ch->vc.chan, &cfg) == 0);
 	g_fail_sleep_stop = true;
 	g_fail_sleep_return = true;
+	g_fail_resume = true;
 	run_autosuspend(&dev);
+	assert(g_stop_calls == 1);
+	assert(g_resume_calls == 1);
 	assert(dev.rpm_status == RPM_ACTIVE);
 	assert(!sio.rpm_stopped);
 	assert(sio.rtk_unavailable);
@@ -1395,9 +1488,11 @@ int main(void)
 	assert(dev.usage_count == 0);
 	assert(g_tx_freed == 2);
 
-	/* A failed RTKit restart keeps admission closed. */
-	g_fail_resume = true;
-	assert(sio_resume(&dev) == -ETIMEDOUT);
+	/* A failed RTKit restart keeps admission closed. Nothing is there to stop. */
+	run_autosuspend(&dev);
+	assert(g_stop_calls == 1);
+	assert(g_resume_calls == 2);
+	assert(dev.rpm_status == RPM_ACTIVE);
 	assert(sio.rtk_unavailable);
 	submit_cyclic_len(ch, 12, 0x2000);
 	sio_issue_pending(&ch->vc.chan);
@@ -1408,15 +1503,16 @@ int main(void)
 	assert(g_completed_callbacks == 2);
 	assert(g_tx_freed == 3);
 
-	/* Confirmed RTKit restart reopens admission. */
+	/* Confirmed RTKit restart reopens admission: the next refused stream leads to it. */
 	g_fail_sleep_stop = false;
 	g_fail_sleep_return = false;
 	g_fail_resume = false;
-	assert(sio_resume(&dev) == 0);
+	assert(sio_device_config(&ch->vc.chan, &cfg) == -EIO);
+	run_autosuspend(&dev);
 	assert(!sio.rtk_unavailable);
 	assert(!sio.rpm_stopped);
-	assert(g_reset_calls == 2);
-	assert(g_resume_calls == 2);
+	assert(g_reset_calls == 3);
+	assert(g_resume_calls == 3);
 
 	struct sio_tx *tx13 = submit_cyclic_len(ch, 13, 0x3000);
 
@@ -1439,10 +1535,11 @@ int main(void)
 	dev.rpm_status = RPM_SUSPENDING;
 	g_fail_sleep_stop = true;
 	g_fail_sleep_return = true;
+	g_fail_resume = true;
 	g_sleep_stop_ch = ch;
 	g_sleep_stop_hook = mid_suspend_issue_hook;
-	assert(sio_suspend(&dev) == -ETIME);
-	dev.rpm_status = RPM_ACTIVE;
+	rpm_finish_suspend(&dev, sio_suspend(&dev));
+	assert(dev.rpm_status == RPM_ACTIVE);
 	assert(sio.rtk_unavailable);
 	assert(ch->issue_wq.pending);
 	flush_work(&ch->issue_wq);
@@ -1478,7 +1575,117 @@ int main(void)
 	hw.commit_no_cpu_down = true;
 	assert(!sio_can_runtime_suspend(&sio));
 
-	printf("all 10 SIO runtime PM issue lifecycle scenarios passed\n");
+#ifdef SIO_HIB_OFF
+	/*
+	 * 11. Hibernation restore leaving SIO off until the next boot keeps
+	 *     admission closed across runtime suspend/resume and skips RTKit
+	 *     stop, restart, and shutdown.
+	 */
+	reset_env(&sio, &dev, &hw);
+	sio.hib_off = true;
+	sio.rtk_unavailable = true;
+	assert(sio_suspend(&dev) == 0);
+	assert(g_stop_calls == 0);
+	assert(!sio.rpm_stopped);
+	assert(sio.rtk_unavailable);
+
+	assert(sio_resume(&dev) == 0);
+	assert(g_reset_calls == 0);
+	assert(g_resume_calls == 0);
+	assert(sio.rtk_unavailable);
+	assert(sio.hib_off);
+
+	assert(sio_device_config(&ch->vc.chan, &cfg) == -EIO);
+	assert(dev.usage_count == 0);
+	assert(sio_set_idle(ch, &idle) == -EIO);
+	assert(dev.usage_count == 0);
+
+	submit_cyclic_len(ch, 21, 0x2000);
+	sio_issue_pending(&ch->vc.chan);
+	flush_work(&ch->issue_wq);
+	assert(g_issue_calls == 0);
+	assert(!ch->current_tx);
+	assert(!ch->tx_rpm_held);
+	assert(dev.usage_count == 0);
+	{
+		struct dma_tx_state txstate = { 0 };
+
+		assert(sio_tx_status(&ch->vc.chan, 21, &txstate) == DMA_ERROR);
+		assert(txstate.residue == 0x2000);
+	}
+	sio_synchronize(&ch->vc.chan);
+	assert(g_completed_callbacks == 1);
+
+	{
+		static const struct sio_dma_arrays dummy_arrays = { 1, 16, 1, 16 };
+		struct platform_device pdev = { .dev = dev };
+
+		sio.arrays = &dummy_arrays;
+		pdev.dev.drvdata = &sio;
+		sio.dev = &pdev.dev;
+		sio_remove(&pdev);
+		assert(sio.removing);
+		assert(g_shutdown_calls == 0);
+		assert(g_mailbox_off_calls == 0);
+		assert(!sio.rtk_shutdown_failed);
+
+		/* devres teardown must skip RTKit shutdown and still free v9 shmem. */
+		sio.shmem = sio.shmem_storage;
+		sio.responses = sio.shmem_storage;
+#ifdef SIO_FREE_SHMEM
+		sio_free_shmem(&sio);
+#else
+		sio_free_v9_shmem(&sio);
+#endif
+		assert(g_shutdown_calls == 0);
+		assert(g_dma_free_calls == 2);
+
+		/* If the SIO CPU failed to halt, DMA buffers must be retained. */
+		g_dma_free_calls = 0;
+		sio.shmem = sio.shmem_storage;
+		sio.responses = sio.shmem_storage;
+		sio.rtk_shutdown_failed = true;
+#ifdef SIO_FREE_SHMEM
+		sio_free_shmem(&sio);
+#else
+		sio_free_v9_shmem(&sio);
+#endif
+		assert(g_shutdown_calls == 0);
+		assert(g_dma_free_calls == 0);
+	}
+
+#ifdef SIO_FREE_SHMEM
+	/*
+	 * 11b. Non-array (!sio->arrays) active remove shuts down RTKit before
+	 *      mailbox_off and devres teardown frees the single SIO_SHMEM_SIZE buffer.
+	 */
+	reset_env(&sio, &dev, &hw);
+	assert(sio_device_config(&ch->vc.chan, &cfg) == 0);
+	{
+		struct platform_device pdev = { .dev = dev };
+
+		sio.arrays = NULL;
+		sio.shmem = sio.shmem_storage;
+		sio.shmem_iova = 0x4000;
+		pdev.dev.drvdata = &sio;
+		sio.dev = &pdev.dev;
+		sio_remove(&pdev);
+		assert(sio.removing);
+		assert(sio.rtk_stopped);
+		assert(g_shutdown_calls == 1);
+		assert(g_mailbox_off_calls == 1);
+		assert(g_shutdown_at_mailbox_off == 1);
+
+		sio_free_shmem(&sio);
+		assert(g_shutdown_calls == 1);
+		assert(g_dma_free_calls == 1);
+		assert(!sio.shmem);
+		assert(sio.shmem_iova == 0);
+	}
+#endif
+#endif
+
+	printf("all 11 SIO runtime PM issue lifecycle scenarios passed\n");
 #else
 	printf("all 6 SIO runtime PM issue lifecycle scenarios passed\n");
 #endif

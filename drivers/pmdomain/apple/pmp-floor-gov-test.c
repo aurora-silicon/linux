@@ -137,6 +137,22 @@ static void floor_busy(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, pmp_floor_cpu_demand(&defaults, 20, 80));
 }
 
+static void floor_cpu_clock(struct kunit *test)
+{
+	unsigned int light = 2 * pmp_floor_clock_pct(48, 600000, 3228000);
+
+	KUNIT_EXPECT_EQ(test, light, 16U);
+	KUNIT_EXPECT_FALSE(test, pmp_floor_cpu_demand(&defaults, 48, light));
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(48, 3228000, 3228000), 48U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(48, 1980000, 1980000), 48U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(48, 3228000, 1980000), 48U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(48, 0, 3228000), 48U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(48, 600000, 0), 48U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(48, 0, 0), 48U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(0, 600000, 3228000), 0U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(80, 100000000U, 200000000U), 40U);
+}
+
 static void floor_raise_hold_drop(struct kunit *test)
 {
 	struct pmp_floor_gov g = {};
@@ -285,18 +301,69 @@ static void floor_cpu_ps_mask(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pmp_floor_cpu_ps_mask(dev, sizeof(dev) - 1, ps_group), 0ULL);
 }
 
+/*
+ * J414c (T6021): seven records without a SOC-DEV-DVFS slot, then EACC0,
+ * PACC0, PACC1 and AGX. Its PS group holds both P clusters but not EACC0.
+ */
+static void floor_tables_t602x(struct kunit *test)
+{
+	static const char * const names[12] = {
+		"DCS", "AMCC", "IOA0", "IOA1", "IOA2", "IOA3", "IOA6",
+		"EACC0", "PACC0", "PACC1", "AGX", "ANE0",
+	};
+	static unsigned char dev[12 * PMP_FLOOR_REC_SIZE], rng[2 * PMP_FLOOR_RANGE_SIZE];
+	struct pmp_floor_layout l = {};
+	unsigned int i;
+
+	memset(dev, 0, sizeof(dev));
+	memset(rng, 0, sizeof(rng));
+	for (i = 0; i < 12; i++) {
+		unsigned char *rec = dev + i * PMP_FLOOR_REC_SIZE;
+
+		rec[0] = i + 1;
+		memcpy(rec + PMP_FLOOR_REC_NAME, names[i], strlen(names[i]));
+		if (i >= 7)
+			rec[PMP_FLOOR_REC_DVFS] = 2;
+	}
+	rng[0] = PMP_FLOOR_STATE_RANGE;
+	rng[PMP_FLOOR_RANGE_BASE] = 0x8;
+	rng[PMP_FLOOR_RANGE_COUNT] = 4;
+	memcpy(rng + PMP_FLOOR_RANGE_NAME, "DVFS-STATE", 10);
+	rng[PMP_FLOOR_RANGE_SIZE] = PMP_FLOOR_CPU_RANGE;
+	rng[PMP_FLOOR_RANGE_SIZE + PMP_FLOOR_RANGE_BASE] = 0x10;
+	rng[PMP_FLOOR_RANGE_SIZE + PMP_FLOOR_RANGE_BASE + 1] = 0x02;
+	rng[PMP_FLOOR_RANGE_SIZE + PMP_FLOOR_RANGE_COUNT] = 48;
+	memcpy(rng + PMP_FLOOR_RANGE_SIZE + PMP_FLOOR_RANGE_NAME, "SOC-DEV-DVFS", 12);
+
+	KUNIT_EXPECT_NULL(test, pmp_floor_tables_check_ordered(dev, sizeof(dev), rng,
+							       sizeof(rng), &l, true));
+	KUNIT_EXPECT_EQ(test, l.clients, 3U);
+	KUNIT_EXPECT_EQ(test, l.cpu_first, 0x210U);
+	KUNIT_EXPECT_EQ(test, l.state_first, 0x8U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_req_update(&l), 0x11088ULL);
+	KUNIT_EXPECT_EQ(test, pmp_floor_layout_end(&l), 0x11098ULL);
+	KUNIT_EXPECT_EQ(test, pmp_floor_cpu_ps_mask(dev, sizeof(dev), 0x07fffe01e3ffff00ULL),
+			BIT_ULL(8) | BIT_ULL(9));
+	/* A slot taken before the CPU clients moves theirs: refused. */
+	dev[6 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_DVFS] = 1;
+	KUNIT_EXPECT_NOT_NULL(test, pmp_floor_tables_check_ordered(dev, sizeof(dev), rng,
+								   sizeof(rng), &l, true));
+}
+
 static struct kunit_case pmp_floor_cases[] = {
 	KUNIT_CASE(floor_levels),
 	KUNIT_CASE(floor_shared_release),
 	KUNIT_CASE(floor_words),
 	KUNIT_CASE(floor_tables),
 	KUNIT_CASE(floor_busy),
+	KUNIT_CASE(floor_cpu_clock),
 	KUNIT_CASE(floor_raise_hold_drop),
 	KUNIT_CASE(floor_rate_limit),
 	KUNIT_CASE(floor_busy_large_counters),
 	KUNIT_CASE(floor_backwards_time_no_underflow),
 	KUNIT_CASE(floor_tables_duplicate_pacc1),
 	KUNIT_CASE(floor_cpu_ps_mask),
+	KUNIT_CASE(floor_tables_t602x),
 	{}
 };
 

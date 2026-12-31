@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Legacy transport split from avd-drv.c; Copyright The Asahi Linux Contributors. */
 #include <linux/delay.h>
-#include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/overflow.h>
 #include <linux/slab.h>
@@ -27,7 +26,7 @@ int avd_open_build_program(struct avd_ctx *ctx)
 	u32 *words, mask, start, fifo;
 	int ret;
 
-	if (!f || !job->segments)
+	if (!f || !job->segments || !job->max)
 		return -EINVAL;
 	/* The builder ran past the table or a segment; nothing fits. */
 	if (job->overflow || job->num >= job->max)
@@ -70,8 +69,7 @@ int avd_open_build_program(struct avd_ctx *ctx)
 	/* A mailbox retry may outlive the next preparation on this context. */
 	f->cmd[1] = avd_backend_is_qfw(avd) && ctx->coded_fmt_desc->ops->pp_kicks ?
 		    ctx->coded_fmt_desc->ops->pp_kicks(ctx) - 1 : 0;
-	kvfree(job->segments);
-	job->segments = NULL;
+	job->max = 0;
 	return 0;
 }
 
@@ -86,13 +84,13 @@ int avd_open_submit(struct avd_dev *avd, struct avd_frame *f)
 	u32 codec = f->cmd[0], vp = 0;
 	u32 *words = f->prog->cpu;
 	unsigned int i;
-	void __iomem *reg;
+	void __iomem *reg, *status_reg;
 	u32 max;
 
 	if (avd->compat_active)
 		return -EBUSY;
-	/* Native frame_ops require firmware-side PP chaining and tagged replies. */
-	if (ctx->coded_fmt_desc->frame_ops)
+	/* Native frame_ops-only codecs require firmware-side PP chaining. */
+	if (ctx->coded_fmt_desc->frame_ops && !ctx->coded_fmt_desc->ops)
 		return -EOPNOTSUPP;
 	if (codec > AVD_CODEC_AV1 || !words || !f->prog_words ||
 	    f->prog_words > f->prog->size / sizeof(u32))
@@ -108,6 +106,7 @@ int avd_open_submit(struct avd_dev *avd, struct avd_frame *f)
 		vp = avd->variant->vp_slot_base[codec];
 	avd->variant->configure_stream(avd, ctx->inst.addr, ctx->fifo_idx, vp);
 	reg = avd->ctrl + avd->variant->vp_slot_offset + vp * 4;
+	status_reg = avd->ctrl + avd->variant->submit_queue_status_offset + vp * 4;
 	avd->compat_active = f;
 	avd->compat_ctx = ctx;
 	avd->compat_pp_kicked = false;
@@ -115,24 +114,25 @@ int avd_open_submit(struct avd_dev *avd, struct avd_frame *f)
 	for (i = 0; i < f->prog_words; i++) {
 		/*
 		 * Never write the VP FIFO register without room in its queue: a
-		 * write the block cannot accept may stall the bus. The old driver
-		 * only looked between segments, and programs exceed the 128-word
-		 * queue. Wait a bounded time for room, then give the frame to
-		 * the watchdog instead of writing.
+		 * write the block cannot accept may stall the bus. Multi-tile
+		 * programs exceed the 128-word queue, and once full the VP only
+		 * drains words as it finishes tiles, which can take hundreds of
+		 * milliseconds. Wait up to the frame's deadline for room, then
+		 * give the frame to the watchdog instead of writing.
 		 */
 		if (max) {
-			u32 cur = readl(avd->ctrl +
-					avd->variant->submit_queue_status_offset + vp * 4);
+			u32 cur = readl(status_reg);
 
-			if (cur >= max &&
-			    readl_relaxed_poll_timeout(avd->ctrl +
-					avd->variant->submit_queue_status_offset + vp * 4,
-					cur, cur < max, 5, 2000)) {
-				dev_err_ratelimited(avd->dev,
-						    "VP%u queue full (%u/%u), not writing\n",
-						    vp, cur, max);
-				f->deadline = jiffies;
-				return 0;
+			while (cur >= max) {
+				if (time_after_eq(jiffies, READ_ONCE(f->deadline))) {
+					dev_err_ratelimited(avd->dev,
+							    "VP%u queue full (%u/%u), not writing\n",
+							    vp, cur, max);
+					f->deadline = jiffies;
+					return 0;
+				}
+				usleep_range(20, 50);
+				cur = readl_relaxed(status_reg);
 			}
 		}
 		writel(words[i], reg);

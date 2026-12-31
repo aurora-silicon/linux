@@ -600,7 +600,7 @@ pub(super) struct Memory {
     registers: Option<KernelObject>,
     m5_workspace: Option<KBox<fw::m5::render_registers::Workspace>>,
     m5_render_template: Option<KVBox<fw::m5::render_template::TemplateSlot>>,
-    render_template: Option<KBox<fw::render_template::TemplateSlot>>,
+    render_template: Option<KVBox<fw::render_template::TemplateSlot>>,
     pub(super) context: Arc<Context>,
     pub(super) installed_pool: Option<u8>,
     /// The M5 board ([`crate::g17::Shared::m5_board`]); `None` off M5.
@@ -872,9 +872,6 @@ impl Memory {
             read(fragment + 0x90, 1)?,
             read(fragment + 0x2160, 8)?,
         ])
-    }
-    pub(super) fn owners(&self) -> [Option<u64>; DEPTH] {
-        core::array::from_fn(|index| self.generations[index].as_ref().and_then(|g| g.ordinal()))
     }
     /// Grows the target objects to fit `layout`. A render that fits allocates nothing here: a
     /// replay prepares under the device lock, and an allocation failure would fail its groups.

@@ -5,8 +5,22 @@
 
 #include "ane_h16_boot_data.h"
 
+/* How far the booted firmware goes along with a stop. */
+enum sim_stop {
+	SIM_STOP_UNEXPECTED,
+	SIM_STOP_FULL,
+	/* POWER_DOWN is answered only once a report of its own was taken. */
+	SIM_STOP_REPORT,
+	SIM_STOP_NO_REPLY,
+	SIM_STOP_NO_DONE,
+	SIM_STOP_CPU_RUNS,
+};
+
 struct ane_h16_sim {
 	struct kunit *test;
+	enum sim_stop stop;
+	u32 stop_commands;
+	u32 status;
 	struct ane_h16_boot boot;
 	struct ane_h16_build build;
 	struct ane_h16_mmio mmio;
@@ -145,6 +159,8 @@ static u32 sim_read32(void *ctx, enum ane_h16_window w, u32 off)
 	if (w == ANE_H16_ENGINE) {
 		if (off == s->build.cpu_control)
 			return s->cpu;
+		if (off == s->build.cpu_control + 4 && s->status)
+			return s->status;
 		if (off == 0x197fffc)
 			return 0;
 		if (off >= s->soc.scratch && off < s->soc.scratch + 32)
@@ -198,6 +214,45 @@ static void sim_reply(struct ane_h16_sim *s)
 		put_unaligned_le16(7, command + 6);
 	put_unaligned_le64(0, slot + 16);
 	put_unaligned_le64(tx->dva | 1, slot);
+}
+
+static void sim_stopped_cpu(struct ane_h16_sim *s)
+{
+	s->scratch[0] = ANE_FW_STOP_DONE;
+	if (s->stop != SIM_STOP_CPU_RUNS)
+		s->status = 0x30002e;
+}
+
+/* STOP, answered on the ring, then POWER_DOWN, answered in the armed SCRATCH0. */
+static void sim_stop_command(struct ane_h16_sim *s)
+{
+	struct ane_fw_transport *t = &s->boot.transport;
+	struct ane_fw_transaction *tx = &t->pending[ANE_FW_IO];
+	u8 *slot;
+
+	KUNIT_EXPECT_EQ(s->test, s->cpu, s->build.run);
+	if (!s->stop_commands++) {
+		KUNIT_EXPECT_EQ(s->test, tx->id, (u16)ANE_FW_CMD_STOP);
+		KUNIT_EXPECT_EQ(s->test, tx->size, (size_t)ANE_FW_STOP_SIZE);
+		KUNIT_EXPECT_NE(s->test, s->scratch[0], (u32)ANE_FW_STOP_ARM);
+		if (s->stop != SIM_STOP_NO_REPLY)
+			sim_reply(s);
+		return;
+	}
+	KUNIT_EXPECT_EQ(s->test, s->stop_commands, 2U);
+	KUNIT_EXPECT_EQ(s->test, tx->id, (u16)ANE_FW_CMD_POWER_DOWN);
+	KUNIT_EXPECT_EQ(s->test, tx->size, (size_t)ANE_FW_POWER_DOWN_SIZE);
+	KUNIT_EXPECT_EQ(s->test, s->scratch[0], (u32)ANE_FW_STOP_ARM);
+	if (s->stop == SIM_STOP_NO_DONE)
+		return;
+	if (s->stop == SIM_STOP_REPORT) {
+		slot = ane_fw_transport_slot(t, ANE_FW_IO_T2H);
+		put_unaligned_le64(16, slot + 8);
+		put_unaligned_le64(0, slot + 16);
+		put_unaligned_le64(t->pool.dva + s->build.init_offset, slot);
+		return;
+	}
+	sim_stopped_cpu(s);
 }
 
 /* The firmware's channel table, as it publishes it in the IPC surface. */
@@ -295,6 +350,13 @@ static void sim_write32(void *ctx, enum ane_h16_window w, u32 off, u32 value)
 	if (w == ANE_H16_ENGINE && off == s->soc.doorbell) {
 		struct ane_fw_transport *t = &s->boot.transport;
 
+		if (s->stop) {
+			if (value == BIT(1))
+				sim_stop_command(s);
+			else if (value == BIT(6) && s->stop == SIM_STOP_REPORT)
+				sim_stopped_cpu(s);
+			return;
+		}
 		if (value == BIT(1)) {
 			struct ane_fw_transaction *tx = &t->pending[ANE_FW_IO];
 			unsigned int max_cmds = s->soc.peer_spill_dsid ? 6U : 4U;
@@ -1630,6 +1692,138 @@ static void ane_h16_startup_peer_mcache_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s->seen_dsid, 0xeU);
 }
 
+/* Boot, then ask the firmware, which goes along as far as @stop, to stop. */
+static int sim_boot_and_stop(struct kunit *test, enum sim_stop stop, u64 *took)
+{
+	struct ane_h16_sim *s = test->priv;
+	u64 start;
+	int ret;
+
+	KUNIT_ASSERT_EQ(test, ane_h16_run(&s->boot, ANE_H16_STARTUP), 0);
+	KUNIT_EXPECT_TRUE(test, ane_h16_stoppable(&s->boot));
+	s->stop = stop;
+	s->status = 0x30002d;
+	start = s->now;
+	ret = ane_h16_stop(&s->boot);
+	*took = s->now - start;
+	return ret;
+}
+
+static void ane_h16_stop_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+	u64 took;
+
+	KUNIT_EXPECT_EQ(test, sim_boot_and_stop(test, SIM_STOP_FULL, &took), 0);
+	KUNIT_EXPECT_EQ(test, s->stop_commands, 2U);
+	KUNIT_EXPECT_LE(test, took, 25 * NSEC_PER_MSEC);
+	KUNIT_EXPECT_EQ(test, s->boot.transport.error, 0);
+	KUNIT_EXPECT_FALSE(test, s->boot.transport.pending[ANE_FW_IO].active);
+	KUNIT_EXPECT_FALSE(test, s->boot.quarantined);
+}
+
+static void ane_h16_stop_report_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+	u64 took;
+
+	KUNIT_EXPECT_EQ(test, sim_boot_and_stop(test, SIM_STOP_REPORT, &took), 0);
+	KUNIT_EXPECT_EQ(test, s->stop_commands, 2U);
+	KUNIT_EXPECT_EQ(test, s->boot.transport.head[ANE_FW_IO_T2H], 1U %
+			s->boot.transport.channels[ANE_FW_IO_T2H].slots);
+}
+
+/* No reply to STOP: a bounded wait, no POWER_DOWN, and it is not asked again. */
+static void ane_h16_stop_no_reply_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+	u64 took;
+
+	KUNIT_EXPECT_EQ(test, sim_boot_and_stop(test, SIM_STOP_NO_REPLY, &took), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, s->stop_commands, 1U);
+	KUNIT_EXPECT_NE(test, s->scratch[0], (u32)ANE_FW_STOP_ARM);
+	KUNIT_EXPECT_LE(test, took, s->build.command_timeout_ns + 25 * NSEC_PER_MSEC);
+	KUNIT_EXPECT_EQ(test, ane_h16_stop(&s->boot), 1);
+	KUNIT_EXPECT_EQ(test, s->stop_commands, 1U);
+}
+
+static void ane_h16_stop_refused_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+	u64 took;
+
+	s->refuse_id = ANE_FW_CMD_STOP;
+	KUNIT_EXPECT_EQ(test, sim_boot_and_stop(test, SIM_STOP_FULL, &took), -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, s->stop_commands, 1U);
+	KUNIT_EXPECT_NE(test, s->scratch[0], (u32)ANE_FW_STOP_ARM);
+}
+
+/* POWER_DOWN without its answer in SCRATCH0. */
+static void ane_h16_stop_no_done_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+	u64 took;
+
+	KUNIT_EXPECT_EQ(test, sim_boot_and_stop(test, SIM_STOP_NO_DONE, &took), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, s->stop_commands, 2U);
+	KUNIT_EXPECT_GE(test, took, ANE_H16_STOP_DONE_NS);
+	KUNIT_EXPECT_LE(test, took, ANE_H16_STOP_DONE_NS + 25 * NSEC_PER_MSEC);
+	KUNIT_EXPECT_FALSE(test, s->boot.transport.pending[ANE_FW_IO].active);
+}
+
+/* POWER_DOWN answered, but the CPU never reports that it stopped. */
+static void ane_h16_stop_cpu_runs_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+	u64 took;
+
+	KUNIT_EXPECT_EQ(test, sim_boot_and_stop(test, SIM_STOP_CPU_RUNS, &took), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, s->stop_commands, 2U);
+	KUNIT_EXPECT_GE(test, took, ANE_H16_STOP_CPU_NS);
+	KUNIT_EXPECT_LE(test, took, ANE_H16_STOP_CPU_NS + 25 * NSEC_PER_MSEC);
+	KUNIT_EXPECT_FALSE(test, s->boot.transport.pending[ANE_FW_IO].active);
+}
+
+/* An engine that never booted, or failed, is powered off without a command. */
+static void ane_h16_stop_unhealthy_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+	struct ane_h16_boot *b = &s->boot;
+
+	KUNIT_EXPECT_EQ(test, ane_h16_stop(b), 1);
+	KUNIT_ASSERT_EQ(test, ane_h16_run(b, ANE_H16_STARTUP), 0);
+	s->stop = SIM_STOP_FULL;
+	b->quarantined = true;
+	KUNIT_EXPECT_EQ(test, ane_h16_stop(b), 1);
+	b->quarantined = false;
+	b->failed = true;
+	KUNIT_EXPECT_EQ(test, ane_h16_stop(b), 1);
+	b->failed = false;
+	b->starting = true;
+	KUNIT_EXPECT_EQ(test, ane_h16_stop(b), 1);
+	b->starting = false;
+	b->transport.error = -EPROTO;
+	KUNIT_EXPECT_EQ(test, ane_h16_stop(b), 1);
+	b->transport.error = 0;
+	b->transport.pending[ANE_FW_DATA_CHAIN].active = true;
+	KUNIT_EXPECT_EQ(test, ane_h16_stop(b), 1);
+	b->transport.pending[ANE_FW_DATA_CHAIN].active = false;
+	KUNIT_EXPECT_EQ(test, s->stop_commands, 0U);
+	KUNIT_EXPECT_TRUE(test, ane_h16_stoppable(b));
+}
+
+/* A startup that timed out leaves nothing that could answer a stop. */
+static void ane_h16_stop_failed_boot_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+
+	s->no_startup_reply = true;
+	KUNIT_EXPECT_EQ(test, ane_h16_run(&s->boot, ANE_H16_STARTUP), -ETIMEDOUT);
+	s->stop = SIM_STOP_FULL;
+	KUNIT_EXPECT_EQ(test, ane_h16_stop(&s->boot), 1);
+	KUNIT_EXPECT_EQ(test, s->stop_commands, 0U);
+}
+
 static struct kunit_case ane_h16_boot_cases[] = {
 	KUNIT_CASE(ane_h16_alloc_reuse_test),
 	KUNIT_CASE(ane_h16_happy_test),
@@ -1689,6 +1883,14 @@ static struct kunit_case ane_h16_boot_cases[] = {
 	KUNIT_CASE(ane_h16_resume_restart_test),
 	KUNIT_CASE(ane_h16_resume_restart_budget_test),
 	KUNIT_CASE(ane_h16_startup_peer_mcache_test),
+	KUNIT_CASE(ane_h16_stop_test),
+	KUNIT_CASE(ane_h16_stop_report_test),
+	KUNIT_CASE(ane_h16_stop_no_reply_test),
+	KUNIT_CASE(ane_h16_stop_refused_test),
+	KUNIT_CASE(ane_h16_stop_no_done_test),
+	KUNIT_CASE(ane_h16_stop_cpu_runs_test),
+	KUNIT_CASE(ane_h16_stop_unhealthy_test),
+	KUNIT_CASE(ane_h16_stop_failed_boot_test),
 	{}
 };
 

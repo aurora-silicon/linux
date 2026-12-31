@@ -330,6 +330,18 @@ static inline void afk_service_abort_waiters_locked(struct apple_epic_service *s
 	}
 }
 
+/*
+ * A successor has taken @service's place: retire it and wake its waiters, so
+ * that its slot is reclaimed once its last user lets go. The caller holds
+ * @service->lock.
+ */
+static inline void afk_service_replaced_locked(struct apple_epic_service *service)
+{
+	service->enabled = false;
+	service->torndown = true;
+	afk_service_abort_waiters_locked(service);
+}
+
 static inline void afk_service_abort_waiters(struct apple_epic_service *service)
 {
 	unsigned long flags;
@@ -363,11 +375,8 @@ static inline bool afk_service_supersede(struct apple_epic_service *service,
 	spin_lock_irqsave(&service->lock, flags);
 	superseded = service->ops == ops && !service->torndown &&
 		     service->channel != channel;
-	if (superseded) {
-		service->enabled = false;
-		service->torndown = true;
-		afk_service_abort_waiters_locked(service);
-	}
+	if (superseded)
+		afk_service_replaced_locked(service);
 	spin_unlock_irqrestore(&service->lock, flags);
 	return superseded;
 }
@@ -683,6 +692,7 @@ struct apple_dcp_afkep {
 	size_t ext26_command_bytes;
 	unsigned int ext26_command_count;
 	dma_addr_t bfr_dma;
+	bool bfr_owned;
 
 	struct afk_ringbuffer txbfr;
 	struct afk_ringbuffer rxbfr;
@@ -745,6 +755,10 @@ struct apple_dcp_afkep {
 
 	struct dentry *debugfs_entry;
 
+	/* Optional endpoint-specific cleanup run by afk_quiesce() after RX stops. */
+	void (*quiesce)(struct apple_dcp_afkep *ep);
+	void *quiesce_data;
+
 	bool match_epic_name;
 	/* Firmware 27: this endpoint's services end with the firmware's closed report. */
 	bool v27_closed_teardown;
@@ -798,6 +812,8 @@ int afk_pause_tx(struct apple_dcp_afkep *ep);
 int afk_pause_recheck(struct apple_dcp_afkep *ep);
 void afk_pause_rx(struct apple_dcp_afkep *ep);
 int afk_pause_rx_check(struct apple_dcp_afkep *ep);
+int afk_pause_rx_quiescent(struct apple_dcp_afkep *ep);
+void afk_discard_rx_ring(struct apple_dcp_afkep *ep);
 void afk_compact_rx_reset(struct apple_dcp_afkep *ep);
 void afk_resume_rx(struct apple_dcp_afkep *ep, bool replay);
 int afk_resume_tx(struct apple_dcp_afkep *ep);
@@ -824,6 +840,10 @@ int afk_send_command_timeout(struct apple_epic_service *service, u8 type,
 int afk_send_command_len(struct apple_epic_service *service, u8 type,
 			 const void *payload, size_t payload_len, void *output,
 			 size_t output_len, u32 *retcode, size_t *received);
+int afk_send_command_timeout_len(struct apple_epic_service *service, u8 type,
+				 const void *payload, size_t payload_len,
+				 void *output, size_t output_len, u32 *retcode,
+				 unsigned int timeout_ms, size_t *received);
 unsigned int afk_service_timeout_ms(struct apple_epic_service *service);
 int afk_service_call(struct apple_epic_service *service, u16 group, u32 command,
 		     const void *data, size_t data_len, size_t data_pad,
@@ -848,6 +868,7 @@ int afk_service_call_timeout_len(struct apple_epic_service *service, u16 group,
 				 size_t *received);
 bool afk_service_call_ring_unread(struct apple_epic_service *service, u16 group,
 				  u32 command, const void *data, size_t data_len);
+unsigned int afk_service_pending_cmds(struct apple_epic_service *service);
 int afk_service_call_nowait(struct apple_epic_service *service, u16 group,
 			    u32 command, const void *data, size_t data_len,
 			    size_t data_pad, size_t output_pad);
@@ -863,6 +884,12 @@ int afk_service_call_ticket(struct apple_epic_service *service, u16 group,
 int afk_send_command_with_reply_len(struct apple_epic_service *service, u8 type,
 		const void *payload, size_t payload_len, void *output,
 		size_t output_len, u32 *retcode, size_t *reply_len);
+int afk_send_command_with_reply_len_timeout(struct apple_epic_service *service,
+					    u8 type, const void *payload,
+					    size_t payload_len, void *output,
+					    size_t output_len, u32 *retcode,
+					    unsigned int timeout_ms,
+					    size_t *reply_len);
 int afk_service_call_with_reply_len(struct apple_epic_service *service,
 		u16 group, u32 command, const void *data, size_t data_len,
 		size_t data_pad, void *output, size_t output_len,

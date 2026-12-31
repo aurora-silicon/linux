@@ -30,7 +30,7 @@ struct device { bool enabled, suspended; unsigned supplier_refs; struct ave_dev 
     const void *of_node; void *pm_domain; };
 struct platform_device { struct device dev; };
 struct iommu_domain { unsigned type; };
-struct ave_dev { struct device *dev; const void *variant; int hw_lock;
+struct ave_dev { struct device *dev; const void *variant; int hw_lock, usage;
     void *codec, *mbox, *coproc, *pd_list; struct iommu_domain *domain; };
 struct dev_pm_domain_attach_data {
     const char *const *pd_names; unsigned num_pd_names, pd_flags;
@@ -43,56 +43,61 @@ struct dev_pm_domain_attach_data {
 #define DMA_BIT_MASK(x) ((UINT64_C(1) << (x)) - 1)
 #define IS_ERR(x) ((uintptr_t)(x) >= (uintptr_t)-4095)
 #define PTR_ERR(x) ((int)(intptr_t)(x))
-static const char *const ave_pd_names[] = {"dma", "pipe4", "pipe5", "me0", "me1", "perf"};
-static const char *const ave_core_pd_names[] = {"core", "perf"};
+static const char *const ave_pd_names[] = {"dma", "pipe4", "pipe5", "me0", "me1"};
+static const char *const ave_core_pd_names[] = {"core"};
 /* Whether the node lists "core" (T8152) and/or the optional "perf" domain. */
 static bool has_core, has_perf;
+static unsigned perf_attaches;
 static int of_property_match_string(const void *np, const char *prop, const char *str)
 {
     (void)np; (void)prop;
     if (!strcmp(str, "core"))
         return has_core ? 0 : -61;
-    if (!strcmp(str, "perf"))
-        return has_perf ? (has_core ? 1 : 5) : -61;
     return -61;
 }
 static struct ave_dev context;
 static struct iommu_domain domain = {.type = __IOMMU_DOMAIN_PAGING};
 static int attach_error, state_error, enable_error, fw_error, register_error;
-static unsigned registrations, fw_probes, fw_removes, state_updates;
+static unsigned registrations, fw_probes, fw_removes, state_updates,
+    attach_calls, ioremaps, dart_unmaps, kfrees, async_enables;
 static void *devm_kzalloc(struct device *d, size_t n, int f)
 { (void)d; (void)f; assert(n == sizeof(context)); return &context; }
+static void devm_kfree(struct device *d, const void *p)
+{ (void)d; assert(p == &context); kfrees++; }
 static const void *of_device_get_match_data(struct device *d) { return d; }
 static void mutex_init(int *m) { *m = 0; }
+static void ave_usage_init(int *u) { *u = 0; }
 static void platform_set_drvdata(struct platform_device *p, void *v) { p->dev.data = v; }
 static void *devm_platform_ioremap_resource_byname(struct platform_device *p, const char *n)
-{ (void)p; return (void *)n; }
+{ (void)p; ioremaps++; return (void *)n; }
 static struct iommu_domain *iommu_get_domain_for_dev(struct device *d)
 { (void)d; return &domain; }
 static int dma_set_mask_and_coherent(struct device *d, uint64_t mask)
 { (void)d; assert(mask == DMA_BIT_MASK(42)); return 0; }
 #define dev_err_probe(d, e, ...) (e)
+#define dev_info(d, ...) ((void)(d))
+#define EPROBE_DEFER 517
 static int devm_pm_domain_attach_list(struct device *d,
     const struct dev_pm_domain_attach_data *data, void **list)
 {
-    unsigned want = has_core ? (has_perf ? 2U : 1U) : (has_perf ? 6U : 5U);
+    unsigned want = has_core ? 1U : 5U;
     assert(!d->enabled && d->suspended);
     assert(data->num_pd_names == want && data->pd_flags == PD_FLAG_DEV_LINK_ON);
-    if (has_core)
-        assert(data->pd_names[0][0] == 'c' && (!has_perf || data->pd_names[1][0] == 'p'));
-    else
-        assert(data->num_pd_names < 6 || data->pd_names[5][0] == 'p');
+    /* A supplier is on whenever the encoder is, and the floor must not be. */
+    for (unsigned n = 0; n < want; n++)
+        assert(strcmp(data->pd_names[n], "perf"));
     assert(!*list);
+    attach_calls++;
     if (attach_error) return attach_error;
-    /* One virtual device per domain plus the two preactivated DART supplier links. */
-    d->supplier_refs = data->num_pd_names + 2;
+    /* Add one virtual device per domain on top of the two DART supplier links. */
+    d->supplier_refs += data->num_pd_names;
     *list = d;
     return data->num_pd_names;
 }
 static int pm_runtime_set_suspended(struct device *d)
 {
     assert(!d->enabled);
-    assert(fw_probes == 1 && !fw_error);
+    assert(fw_probes == 1 && (!fw_error || fw_error == -ENODEV));
     state_updates++;
     if (state_error) return state_error;
     d->suspended = true;
@@ -110,11 +115,16 @@ static int devm_pm_runtime_enable(struct device *d)
     d->enabled = true;
     return 0;
 }
+static bool pm_runtime_enabled(const struct device *d) { return d->enabled; }
+static bool pm_runtime_suspended(const struct device *d)
+{
+    return d->suspended && d->enabled;
+}
 static int ave_fw_probe(struct ave_dev *a)
 {
-    unsigned pds = has_core ? (has_perf ? 2U : 1U) : (has_perf ? 6U : 5U);
-    unsigned want = a->dev->pm_domain ? 2U : (pds + 2U);
-    assert(!a->dev->enabled && a->dev->supplier_refs == want);
+    /* Firmware probe runs before encoder power domains are attached/powered on. */
+    assert(!a->dev->enabled && a->dev->supplier_refs == 2U);
+    assert(!attach_calls && !perf_attaches && !ioremaps);
     fw_probes++;
     return fw_error;
 }
@@ -136,17 +146,28 @@ static int ave_v4l2_register(struct ave_dev *a)
     return 0;
 }
 static void ave_debugfs_init(struct ave_dev *a) { (void)a; }
+static void device_enable_async_suspend(struct device *d) { (void)d; async_enables++; }
 static int ave_map_darts(struct ave_dev *a) { (void)a; return 0; }
+static void ave_unmap_darts(struct ave_dev *a) { (void)a; dart_unmaps++; }
 static int ave_attach_dma_faults(struct ave_dev *a) { (void)a; return 0; }
+static int ave_attach_perf(struct ave_dev *a)
+{
+    assert(!a->dev->enabled && !a->dev->pm_domain);
+    if (has_perf)
+        perf_attaches++;
+    return 0;
+}
 '''
 
 CASES = r'''
 static void reset(struct platform_device *p)
 {
-    *p = (struct platform_device){.dev.suspended = true};
+    /* The IOMMU core links the two preactivated DART suppliers before probe. */
+    *p = (struct platform_device){.dev.suspended = true, .dev.supplier_refs = 2};
     context = (struct ave_dev){0};
     attach_error = state_error = enable_error = fw_error = register_error = 0;
-    registrations = fw_probes = fw_removes = state_updates = 0;
+    registrations = fw_probes = fw_removes = state_updates = perf_attaches = 0;
+    attach_calls = ioremaps = dart_unmaps = kfrees = async_enables = 0;
 }
 int main(void)
 {
@@ -154,11 +175,12 @@ int main(void)
     reset(&p);
     assert(ave_probe(&p) == 0);
     assert(state_updates == 1 && registrations == 1 && fw_probes == 1);
-    assert(p.dev.suspended && !p.dev.supplier_refs);
+    assert(p.dev.data == &context && p.dev.suspended && !p.dev.supplier_refs && !perf_attaches);
+    assert(attach_calls == 1 && ioremaps == 3 && !dart_unmaps && !kfrees && async_enables == 1);
     reset(&p);
     attach_error = -EIO;
     assert(ave_probe(&p) == -EIO);
-    assert(!state_updates && !p.dev.enabled && !registrations);
+    assert(!state_updates && !p.dev.enabled && !registrations && fw_removes == 1);
     reset(&p);
     state_error = -EBUSY;
     assert(ave_probe(&p) == -EBUSY);
@@ -167,35 +189,68 @@ int main(void)
     enable_error = -ENOMEM;
     assert(ave_probe(&p) == -ENOMEM);
     assert(!p.dev.supplier_refs && fw_probes == 1 && fw_removes == 1 && !registrations);
+    /* Missing or unsupported firmware (-ENODEV) binds inertly and releases the DARTs. */
     reset(&p);
-    fw_error = -EINVAL;
-    assert(ave_probe(&p) == -EINVAL);
-    assert(p.dev.supplier_refs == 7 && !state_updates && !p.dev.enabled && !registrations);
+    fw_error = -ENODEV;
+    assert(ave_probe(&p) == 0);
+    assert(!p.dev.data && pm_runtime_enabled(&p.dev) && pm_runtime_suspended(&p.dev) &&
+           !p.dev.supplier_refs);
+    assert(state_updates == 1 && !registrations && !fw_removes && async_enables == 1);
+    assert(!attach_calls && !perf_attaches && !ioremaps && dart_unmaps == 1 && kfrees == 1);
+    /* Single-domain node with missing firmware also enables runtime PM so genpd can power off. */
+    reset(&p);
+    p.dev.pm_domain = &domain;
+    fw_error = -ENODEV;
+    assert(ave_probe(&p) == 0);
+    assert(!p.dev.data && pm_runtime_enabled(&p.dev) && pm_runtime_suspended(&p.dev) &&
+           !p.dev.supplier_refs);
+    assert(state_updates == 1 && !registrations && dart_unmaps == 1 && kfrees == 1);
+    /* Inert path propagates pm_runtime_set_suspended() and devm_pm_runtime_enable() errors. */
+    reset(&p);
+    fw_error = -ENODEV;
+    state_error = -EBUSY;
+    assert(ave_probe(&p) == -EBUSY);
+    assert(!p.dev.data && !pm_runtime_enabled(&p.dev) && !pm_runtime_suspended(&p.dev) &&
+           !registrations && !async_enables);
+    reset(&p);
+    fw_error = -ENODEV;
+    enable_error = -ENOMEM;
+    assert(ave_probe(&p) == -ENOMEM);
+    assert(!p.dev.data && !pm_runtime_enabled(&p.dev) && !pm_runtime_suspended(&p.dev) &&
+           !p.dev.supplier_refs && !registrations && !async_enables);
+    /* Real firmware/DT/allocation/defer errors must fail probe rather than bind inertly. */
+    for (int i = 0; i < 4; i++) {
+        static const int errs[] = { -EINVAL, -ENOMEM, -EIO, -EPROBE_DEFER };
+        reset(&p);
+        fw_error = errs[i];
+        assert(ave_probe(&p) == errs[i]);
+        assert(p.dev.supplier_refs == 2 && !state_updates && !p.dev.enabled && !registrations);
+        assert(!attach_calls && !ioremaps && !dart_unmaps && !kfrees);
+    }
     reset(&p);
     register_error = -EIO;
     assert(ave_probe(&p) == -EIO);
     assert(!p.dev.supplier_refs && fw_removes == 1);
-    /* A node with the optional performance floor attaches it with the rest, and it is idle too. */
+    /* The optional performance floor is attached on its own, not as a supplier. */
     reset(&p);
     has_perf = true;
     assert(ave_probe(&p) == 0);
-    assert(!p.dev.supplier_refs);
+    assert(!p.dev.supplier_refs && perf_attaches == 1);
     has_perf = false;
     /* A single-domain node (T8152) already has dev->pm_domain attached by the core. */
     reset(&p);
     p.dev.pm_domain = &domain;
-    p.dev.supplier_refs = 2;
     assert(ave_probe(&p) == 0);
     assert(!context.pd_list && state_updates == 1 && !p.dev.supplier_refs);
-    /* A T8152 node with "core" + "perf" attaches both and starts suspended. */
+    /* The same for a T8152 node with "core" + "perf". */
     reset(&p);
     has_core = true;
     has_perf = true;
     assert(ave_probe(&p) == 0);
-    assert(context.pd_list && state_updates == 1 && !p.dev.supplier_refs);
+    assert(context.pd_list && state_updates == 1 && !p.dev.supplier_refs && perf_attaches == 1);
     has_core = false;
     has_perf = false;
-    puts("AVE probe PM: idle suppliers, immediate use, 10 cycles, 5 error paths, perf, core+perf and single-domain passed");
+    puts("AVE probe PM: idle suppliers, inert missing-FW release, immediate use, 10 cycles, error paths, perf, core+perf and single-domain passed");
 }
 '''
 
@@ -208,18 +263,21 @@ def main():
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     source = (args.source or ROOT / SOURCE).read_text()
+    bind_start = source.index('static int ave_bind_inert(')
+    bind_inert = source[bind_start:source.index('\n}', bind_start) + 2]
     start = source.index('static int ave_probe(')
     probe = source[start:source.index('\n}', start) + 2]
     if args.negative_control:
         old = '\tret = pm_runtime_set_suspended(dev);'
-        if probe.count(old) != 1:
+        if probe.count(old) != 1 or bind_inert.count(old) != 1:
             raise SystemExit('cannot locate the production fix for the negative control')
         probe = probe.replace(old, '\tret = 0;')
+        bind_inert = bind_inert.replace(old, '\tret = 0;')
     with tempfile.TemporaryDirectory(prefix='ave-probe-pm-') as tmp:
         out = args.out or Path(tmp)
         out.mkdir(parents=True, exist_ok=True)
         c = out / 'ave-probe-pm.c'
-        c.write_text(PREFIX + probe + CASES)
+        c.write_text(PREFIX + bind_inert + '\n\n' + probe + CASES)
         exe = out / 'ave-probe-pm'
         subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra',
                         '-Werror', '-Wno-unused-function', '-fsanitize=address,undefined',

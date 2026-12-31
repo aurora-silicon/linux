@@ -30,6 +30,7 @@ use super::super::render::{
     UscProgram,
 };
 use super::super::render_rt::RayQueryStage;
+use super::super::render_template::masked_pass;
 use super::super::{offset_va, work_key, ObjectIds};
 use super::render::{
     M53dCommandFields, M5RenderCommandInputs, M5StageCompletion, M5TaCommandFields, M5TaLinked3d,
@@ -419,7 +420,7 @@ impl Key {
             deflake,
         } = *args;
         dst.write(Self {
-            pass: Self::masked_pass(pass),
+            pass: masked_pass(pass),
             resources: Self::masked_resources(resources),
             ta: Self::masked_stage(ta),
             fragment: Self::masked_stage(fragment),
@@ -433,91 +434,6 @@ impl Key {
             dispatch,
             inputs: Self::masked_inputs(inputs),
         });
-    }
-
-    fn masked_pass(pass: &RenderPass) -> RenderPass {
-        let RenderPass {
-            width,
-            height,
-            layers,
-            utile_width,
-            utile_height,
-            samples_log2,
-            sample_size,
-            process_empty_tiles,
-            msaa_control,
-            ppp_control,
-            vdm_va: _,
-            scissor_va: _,
-            depth_bias_va: _,
-            depth_bias_is_int,
-            few_primitives,
-            mesh_output,
-            fragment_barriers,
-            stage_prefixes,
-            whole_attachments,
-            shader_writes_memory,
-            occlusion_query_va: _,
-            sampler_heap_va: _,
-            sampler_count: _,
-            zls_control,
-            depth_dimensions,
-            depth,
-            stencil,
-            depth_clear: _,
-            stencil_clear: _,
-            merge_upper_x,
-            merge_upper_y,
-            usc_base,
-            bg,
-            partial_bg,
-            eot_offset: _,
-            eot_rsrc_spec,
-            partial_eot_offset: _,
-            partial_eot_rsrc_spec,
-            rsrc_spec_hi,
-        } = *pass;
-        RenderPass {
-            width,
-            height,
-            layers,
-            utile_width,
-            utile_height,
-            samples_log2,
-            sample_size,
-            process_empty_tiles,
-            msaa_control,
-            ppp_control,
-            vdm_va: 0,
-            scissor_va: 0,
-            depth_bias_va: 0,
-            depth_bias_is_int,
-            few_primitives,
-            mesh_output,
-            fragment_barriers,
-            stage_prefixes,
-            whole_attachments,
-            shader_writes_memory,
-            occlusion_query_va: 0,
-            sampler_heap_va: 0,
-            sampler_count: 0,
-            zls_control,
-            depth_dimensions,
-            depth,
-            stencil,
-            depth_clear: 0,
-            stencil_clear: 0,
-            merge_upper_x,
-            merge_upper_y,
-            usc_base,
-            bg: UscProgram { offset: 0, ..bg },
-            partial_bg: UscProgram { offset: 0, ..partial_bg },
-            eot_offset: 0,
-            eot_rsrc_spec,
-            partial_eot_offset: 0,
-            partial_eot_rsrc_spec,
-            rsrc_spec_hi,
-        }
     }
 
     fn masked_resources(resources: &RenderResources) -> RenderResources {

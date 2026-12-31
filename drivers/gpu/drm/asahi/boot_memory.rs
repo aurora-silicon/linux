@@ -103,8 +103,14 @@ impl Carried {
             let res = node.reserved_mem_region_to_resource_byname(name)?;
             // A named mapping may already cover the shared table under any name.
             if let Some(table) = &l2 {
-                let end = res.start().checked_add(res.size()).ok_or(EINVAL)?;
-                let table_end = table.start().checked_add(table.size()).ok_or(EINVAL)?;
+                let end = res
+                    .start()
+                    .checked_add(res.size().into_raw())
+                    .ok_or(EINVAL)?;
+                let table_end = table
+                    .start()
+                    .checked_add(table.size().into_raw())
+                    .ok_or(EINVAL)?;
                 if res.start() <= table.start() && table_end <= end {
                     l2 = None;
                 } else if res.start() < table_end && table.start() < end {

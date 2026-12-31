@@ -35,6 +35,7 @@
 use crate::debug::*;
 use crate::fw::buffer;
 use crate::fw::types::*;
+use crate::queue::idle_pool::PoolActivity;
 use crate::queue::preempt_pool::{
     self,
     Outcome,
@@ -56,15 +57,17 @@ use core::sync::atomic::{
     AtomicBool,
     Ordering, //
 };
-use kernel::new_mutex;
 use kernel::prelude::*;
 use kernel::sync::{
     Arc,
     Mutex,
+    SpinLock,
     UniqueArc, //
 };
 use kernel::{
     c_str,
+    new_mutex,
+    new_spinlock,
     static_lock_class, //
 };
 
@@ -81,6 +84,31 @@ pub(crate) const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
 pub(crate) const PAGES_PER_BLOCK: usize = 4;
 /// Size of a buffer block.
 pub(crate) const BLOCK_SIZE: usize = PAGE_SIZE * PAGES_PER_BLOCK;
+
+/// The most blocks that a block list of `records` records can hold.
+///
+/// The firmware reads the list as a ring: its read index returns to 0 after the last record, and
+/// it takes blocks until that index equals `BlockControl::wptr`. If every record were in use,
+/// `wptr` would be `records`, which the index never reaches. The firmware would then keep adding
+/// blocks to the page list, past its end, until it faults. So one record always stays unused.
+const fn max_listed_blocks(records: usize) -> usize {
+    records.saturating_sub(1)
+}
+
+/// Computes the next synchronous TVB growth target, clamped to `max_blocks`.
+const fn sync_grow_target(cur_count: usize, max_blocks: usize) -> usize {
+    let target = cur_count.saturating_add(10);
+    if target < max_blocks {
+        target
+    } else {
+        max_blocks
+    }
+}
+
+/// Aligns a Tail Pointer Cache size up to the UAT page size, rejecting overflow.
+fn align_tpc_size(tpc_size: usize) -> Result<usize> {
+    Ok(tpc_size.checked_add(mmu::UAT_PGMSK).ok_or(EINVAL)? & !mmu::UAT_PGMSK)
+}
 
 /// Metadata about the tiling configuration for a scene. This is computed in the `render` module.
 /// based on dimensions, tile size, and other info.
@@ -295,16 +323,21 @@ impl Scene::ver {
 #[versions(AGX)]
 impl Drop for Scene::ver {
     fn drop(&mut self) {
-        let mut inner = self.object.buffer.inner.lock();
-        assert_ne!(inner.active_scenes, 0);
-        inner.active_scenes -= 1;
+        let released_slot = {
+            let mut inner = self.object.buffer.inner.lock();
+            assert_ne!(inner.active_scenes, 0);
+            inner.active_scenes -= 1;
 
-        if inner.active_scenes == 0 {
-            mod_pr_debug!(
-                "Buffer: no scenes left, dropping slot {}",
-                inner.active_slot.take().unwrap().slot()
-            );
-            inner.active_slot = None;
+            if inner.active_scenes == 0 {
+                inner.active_slot.take()
+            } else {
+                None
+            }
+        };
+
+        if let Some(slot) = released_slot {
+            mod_pr_debug!("Buffer: no scenes left, dropping slot {}\n", slot.slot());
+            core::mem::drop(slot);
         }
     }
 }
@@ -359,9 +392,8 @@ impl BufferG14V13_5 {
     }
 
     pub(crate) fn increment_parameter_counter(&self) {
-        self.increment();
-        let inner = self.inner.lock();
-        inner.info.counter.with(|raw, _| {
+        self.increment_by(1);
+        self.counter.obj.with(|raw, _| {
             crate::pgtable::clean_poc(core::ptr::from_ref(raw).cast(), core::mem::size_of_val(raw));
         });
         crate::pgtable::poc_barrier();
@@ -380,7 +412,7 @@ struct BufferInner {
     info: GpuObject<buffer::Info::ver>,
     ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
     ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>,
-    blocks: KVec<GpuOnlyArray<u8>>,
+    blocks: KVVec<GpuOnlyArray<u8>>,
     max_blocks: usize,
     max_blocks_nomemless: usize,
     mgr: BufferManager::ver,
@@ -397,10 +429,40 @@ struct BufferInner {
     num_clusters: usize,
 }
 
+fn increment_counter_raw(counter: &AtomicU32, count: u32) {
+    if count == 0 {
+        return;
+    }
+    // We could use fetch_add, but the non-LSE atomic sequence Rust produces
+    // confuses the hypervisor. Callers serialize via `BufferCounter::lock`.
+    let v = counter.load(Ordering::Relaxed);
+    counter.store(v.wrapping_add(count), Ordering::Relaxed);
+}
+
+#[pin_data]
+struct BufferCounter {
+    #[pin]
+    lock: SpinLock<()>,
+    obj: Arc<GpuObject<buffer::Counter>>,
+}
+
+impl BufferCounter {
+    fn increment_by(&self, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let _guard = self.lock.lock();
+        self.obj.with(|raw, _inner| {
+            increment_counter_raw(&raw.count, count);
+        });
+    }
+}
+
 /// Locked and reference counted TVB buffer.
 #[versions(AGX)]
 pub(crate) struct Buffer {
     inner: Arc<Mutex<BufferInner::ver>>,
+    counter: Arc<BufferCounter>,
 }
 
 /// Address space in which the parameter-buffer lists are visible to their consumers.
@@ -485,13 +547,15 @@ fn scene_scratch_matches(scratch: &buffer::SceneScratch, layout: SceneLayout) ->
 pub(crate) struct SceneScratchPool {
     #[pin]
     free: Mutex<Recycler<Pin<UniqueArc<SceneScratchShared>>, { preempt_pool::DEPTH }>>,
+    activity: Option<Arc<PoolActivity>>,
 }
 
 impl SceneScratchPool {
-    pub(crate) fn new() -> Result<Arc<Self>> {
+    pub(crate) fn new_with_activity(activity: Option<Arc<PoolActivity>>) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
                 free <- new_mutex!(Recycler::new(), "SceneScratchPool::free"),
+                activity,
             }),
             GFP_KERNEL,
         )
@@ -581,6 +645,9 @@ impl SceneScratchPool {
         };
         let vtx_done = SceneScratchVtxDone(shared.clone());
         let frag_done = SceneScratchFragDone(shared.clone());
+        if let Some(activity) = self.activity.as_ref() {
+            activity.note_acquire();
+        }
         Ok((
             vtx_done,
             frag_done,
@@ -589,6 +656,40 @@ impl SceneScratchPool {
                 pool: self.clone(),
             },
         ))
+    }
+
+    /// Returns whether the pool currently caches at least one retired scene scratch set.
+    ///
+    /// Acquires the pool mutex so workqueue checks cannot misreport a contended pool as empty.
+    pub(crate) fn has_cached(&self) -> bool {
+        !self.free.lock().is_empty()
+    }
+
+    /// Non-blocking check for cached scene scratch sets (safe for shrinker callbacks).
+    pub(crate) fn try_has_cached(&self) -> bool {
+        self.free
+            .try_lock()
+            .is_some_and(|guard| !guard.is_empty())
+    }
+
+    /// Non-blocking estimate of cached scene scratch bytes (safe for shrinker accounting).
+    pub(crate) fn cached_bytes(&self) -> usize {
+        let Some(guard) = self.free.try_lock() else {
+            return 0;
+        };
+        guard
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(item.scratch.byte_len()))
+    }
+
+    /// Frees all currently kept scene scratch sets outside the lock without closing the pool.
+    pub(crate) fn drain(&self) -> usize {
+        let kept = self.free.lock().drain();
+        let bytes = kept.iter().flatten().fold(0usize, |acc, item| {
+            acc.saturating_add(item.scratch.byte_len())
+        });
+        drop(kept);
+        bytes
     }
 
     /// Frees kept scene scratch sets and stops reuse, for queue teardown.
@@ -622,18 +723,20 @@ impl Drop for PooledSceneScratch {
         let Some(shared) = self.shared.take() else {
             return;
         };
-        let Some(buf) = Arc::into_unique_or_drop(shared) else {
-            return;
-        };
-        let outcome = if buf.vtx_completed.load(Ordering::Acquire)
-            && buf.frag_completed.load(Ordering::Acquire)
-        {
-            Outcome::Completed
-        } else {
-            Outcome::Failed
-        };
-        let keep = buf.scratch.byte_len() <= preempt_pool::MAX_POOLED_SCENE_BYTES;
-        preempt_pool::give_back_if(|| self.pool.free.lock(), buf, outcome, keep);
+        if let Some(buf) = Arc::into_unique_or_drop(shared) {
+            let outcome = if buf.vtx_completed.load(Ordering::Acquire)
+                && buf.frag_completed.load(Ordering::Acquire)
+            {
+                Outcome::Completed
+            } else {
+                Outcome::Failed
+            };
+            let keep = buf.scratch.byte_len() <= preempt_pool::MAX_POOLED_SCENE_BYTES;
+            preempt_pool::give_back_if(|| self.pool.free.lock(), buf, outcome, keep);
+        }
+        if let Some(activity) = self.pool.activity.as_ref() {
+            activity.note_release();
+        }
     }
 }
 
@@ -671,7 +774,8 @@ impl Buffer::ver {
         let max_size: usize = 862_322_688; // bytes
         let max_size_nomemless = max_size / 3;
 
-        let max_blocks = max_size / BLOCK_SIZE;
+        let block_records = max_size / BLOCK_SIZE;
+        let max_blocks = max_listed_blocks(block_records);
         let max_blocks_nomemless = max_size_nomemless / BLOCK_SIZE;
         let max_pages = max_blocks * PAGES_PER_BLOCK;
         let max_pages_nomemless = max_blocks_nomemless * PAGES_PER_BLOCK;
@@ -703,11 +807,19 @@ impl Buffer::ver {
             };
             (
                 lists.array_empty_tagged(max_pages, b"PLST")?,
-                lists.array_empty_tagged(max_blocks * 2, b"BLST")?,
+                lists.array_empty_tagged(block_records * 2, b"BLST")?,
             )
         };
         let block_ctl = alloc.shared.new_default::<buffer::BlockControl>()?;
-        let counter = alloc.shared.new_default::<buffer::Counter>()?;
+        let counter = Arc::new(alloc.shared.new_default::<buffer::Counter>()?, GFP_KERNEL)?;
+        let counter_ref = counter.clone();
+        let buffer_counter = Arc::pin_init(
+            pin_init!(BufferCounter {
+                lock <- new_spinlock!((), "Buffer::counter"),
+                obj: counter_ref,
+            }),
+            GFP_KERNEL,
+        )?;
         let info_alloc = if list_placement.info_in_private() {
             &mut alloc.private
         } else {
@@ -734,7 +846,7 @@ impl Buffer::ver {
                     page_list: inner.page_list.gpu_pointer(),
                     page_list_size: (4 * max_pages).try_into()?,
                     page_count: AtomicU32::new(0),
-                    max_blocks: max_blocks.try_into()?,
+                    max_blocks: block_records.try_into()?,
                     block_count: AtomicU32::new(0),
                     unk_38: 0x0,
                     block_list: inner.block_list.gpu_pointer(),
@@ -798,7 +910,7 @@ impl Buffer::ver {
                     info,
                     ualloc,
                     ualloc_priv,
-                    blocks: KVec::new(),
+                    blocks: KVVec::new(),
                     max_blocks,
                     max_blocks_nomemless,
                     mgr: mgr.clone(),
@@ -816,6 +928,7 @@ impl Buffer::ver {
                 }),
                 GFP_KERNEL,
             )?,
+            counter: buffer_counter,
         })
     }
 
@@ -856,9 +969,9 @@ impl Buffer::ver {
     pub(crate) fn sync_grow(&self) {
         let inner = self.inner.lock();
 
-        let cur_count = inner.blocks.len();
+        let target = sync_grow_target(inner.blocks.len(), inner.max_blocks);
         core::mem::drop(inner);
-        if self.ensure_blocks(cur_count + 10).is_err() {
+        if self.ensure_blocks(target).is_err() {
             pr_err!("BufferManager: Failed to grow buffer synchronously\n");
         }
     }
@@ -893,17 +1006,17 @@ impl Buffer::ver {
         let add_blocks = min_blocks - cur_count;
         let new_count = min_blocks;
 
-        let mut new_blocks: KVec<GpuOnlyArray<u8>> = KVec::new();
+        let mut new_blocks: KVVec<GpuOnlyArray<u8>> = KVVec::with_capacity(add_blocks, GFP_KERNEL)?;
+        inner.blocks.reserve(add_blocks, GFP_KERNEL)?;
 
         // Allocate the new blocks first, so if it fails they will be dropped
         let mut ualloc = inner.ualloc.lock();
         for _i in 0..add_blocks {
-            new_blocks.push(ualloc.array_gpuonly(BLOCK_SIZE)?, GFP_KERNEL)?;
+            new_blocks
+                .push(ualloc.array_gpuonly(BLOCK_SIZE)?, GFP_KERNEL)
+                .expect("push() failed after with_capacity()");
         }
         core::mem::drop(ualloc);
-
-        // Then actually commit them
-        inner.blocks.reserve(add_blocks, GFP_KERNEL)?;
 
         for (i, block) in new_blocks.into_iter().enumerate() {
             let page_num = (block.gpu_va().get() >> PAGE_SHIFT) as u32;
@@ -957,6 +1070,8 @@ impl Buffer::ver {
         tile_info: &TileInfo,
         pool: Option<&Arc<SceneScratchPool>>,
     ) -> Result<(Option<(SceneScratchVtxDone, SceneScratchFragDone)>, Scene::ver)> {
+        let mut evicted_owner: Option<Buffer::ver> = None;
+        let mut old_tpc: Option<Arc<GpuArray<u8>>> = None;
         let mut inner = self.inner.lock();
 
         let tilemap_size = tile_info.tilemap_size;
@@ -984,7 +1099,7 @@ impl Buffer::ver {
         let mut meta3_size = 0;
 
         let clustering_sizes = if inner.num_clusters > 1 {
-            let cfg = inner.cfg.clustering.as_ref().unwrap();
+            let cfg = inner.cfg.clustering.as_ref().ok_or(EINVAL)?;
 
             clmeta_size = tile_info.layermeta_size * cfg.max_splits;
             // Maybe: (4x4 macro tiles + 1 global page)*n, 32bit each (17*4*n)
@@ -1030,14 +1145,15 @@ impl Buffer::ver {
                 // priv seems to work and might be faster?
                 // Needs to be FW-writable anyway, so ualloc
                 // won't work.
+                let tpc_alloc_size = align_tpc_size(tpc_size)?;
                 let buf = Arc::new(
-                    inner.ualloc_priv.lock().array_empty_tagged(
-                        (tpc_size + mmu::UAT_PGMSK) & !mmu::UAT_PGMSK,
-                        b"TPC ",
-                    )?,
+                    inner
+                        .ualloc_priv
+                        .lock()
+                        .array_empty_tagged(tpc_alloc_size, b"TPC ")?,
                     GFP_KERNEL,
                 )?;
-                inner.tpc = Some(buf.clone());
+                old_tpc = inner.tpc.replace(buf.clone());
                 buf
             }
         };
@@ -1091,8 +1207,8 @@ impl Buffer::ver {
         if inner.active_slot.is_none() {
             assert_eq!(inner.active_scenes, 0);
 
-            let slot = inner.mgr.0.get_inner(inner.last_token, |inner, mgr| {
-                inner.owners[mgr.slot() as usize] = Some(self.clone());
+            let slot = inner.mgr.0.get_inner(inner.last_token, |mgr_inner, mgr| {
+                evicted_owner = mgr_inner.owners[mgr.slot() as usize].replace(self.clone());
                 Ok(())
             })?;
             rebind = slot.changed();
@@ -1105,33 +1221,32 @@ impl Buffer::ver {
 
         inner.active_scenes += 1;
 
-        Ok((
-            done,
-            Scene::ver {
-                object: scene,
-                slot: inner.active_slot.as_ref().unwrap().slot(),
-                rebind,
-                preempt2_off: inner.preempt1_size,
-                preempt3_off: inner.preempt1_size + inner.preempt2_size,
-                meta1_off: clmeta_size,
-                meta2_off: clmeta_size + meta1_size,
-                meta3_off: clmeta_size + meta1_size + meta2_size,
-                meta4_off: clmeta_size + meta1_size + meta2_size + meta3_size,
-            },
-        ))
+        let scene_out = Scene::ver {
+            object: scene,
+            slot: inner.active_slot.as_ref().unwrap().slot(),
+            rebind,
+            preempt2_off: inner.preempt1_size,
+            preempt3_off: inner.preempt1_size + inner.preempt2_size,
+            meta1_off: clmeta_size,
+            meta2_off: clmeta_size + meta1_size,
+            meta3_off: clmeta_size + meta1_size + meta2_size,
+            meta4_off: clmeta_size + meta1_size + meta2_size + meta3_size,
+        };
+        core::mem::drop(inner);
+        core::mem::drop(old_tpc);
+        core::mem::drop(evicted_owner);
+
+        Ok((done, scene_out))
     }
 
-    /// Increment the buffer manager usage count. Should we done once we know the Scene is ready
-    /// to be committed and used in commands submitted to the GPU.
-    pub(crate) fn increment(&self) {
-        let inner = self.inner.lock();
-        inner.info.counter.with(|raw, _inner| {
-            // We could use fetch_add, but the non-LSE atomic
-            // sequence Rust produces confuses the hypervisor.
-            // We have inner locked anyway, so this is not racy.
-            let v = raw.count.load(Ordering::Relaxed);
-            raw.count.store(v + 1, Ordering::Relaxed);
-        });
+    /// Increment the buffer manager usage count by `count` renders.
+    ///
+    /// Called at the `QueueJob::run()` commit point (under `dma_fence::SignallingGuard`)
+    /// so rejected ioctls and pre-publication aborts never drift the firmware counter.
+    /// Serialized by a dedicated spinlock rather than `self.inner` so it never nests
+    /// behind `GFP_KERNEL` allocations in `new_scene()` / `ensure_blocks_inner()`.
+    pub(crate) fn increment_by(&self, count: u32) {
+        self.counter.increment_by(count);
     }
 
     pub(crate) fn any_ref(&self) -> Arc<dyn core::any::Any + Send + Sync> {
@@ -1144,6 +1259,7 @@ impl Clone for Buffer::ver {
     fn clone(&self) -> Self {
         Buffer::ver {
             inner: self.inner.clone(),
+            counter: self.counter.clone(),
         }
     }
 }
@@ -1215,5 +1331,228 @@ impl BufferManager::ver {
 impl Clone for BufferManager::ver {
     fn clone(&self) -> Self {
         BufferManager::ver(self.0.clone())
+    }
+}
+
+#[kunit_tests(asahi_buffer_counter)]
+mod tests {
+    use super::{
+        align_tpc_size,
+        increment_counter_raw,
+        max_listed_blocks,
+        sync_grow_target,
+        BLOCK_SIZE, //
+    };
+    use crate::fw::types::GpuOnlyArray;
+    use crate::{
+        mmu,
+        slotalloc, //
+    };
+    use core::sync::atomic::{
+        AtomicBool,
+        AtomicU32,
+        AtomicUsize,
+        Ordering, //
+    };
+    use kernel::prelude::*;
+    use kernel::sync::Arc;
+    use kernel::{
+        c_str,
+        new_mutex,
+        new_spinlock,
+        static_lock_class, //
+    };
+
+    #[test]
+    fn buffer_counter_increment_by_zero_is_noop() {
+        let count = AtomicU32::new(7);
+        increment_counter_raw(&count, 0);
+        assert_eq!(count.load(Ordering::Relaxed), 7);
+    }
+
+    #[test]
+    fn buffer_counter_increment_by_batch_and_wrap() {
+        let count = AtomicU32::new(0);
+        increment_counter_raw(&count, 3);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+
+        count.store(u32::MAX - 1, Ordering::Relaxed);
+        increment_counter_raw(&count, 1);
+        assert_eq!(count.load(Ordering::Relaxed), u32::MAX);
+        increment_counter_raw(&count, 3);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn buffer_counter_spinlock_safe_under_signalling_guard() -> Result {
+        let lock = Arc::pin_init(new_spinlock!((), "Buffer::counter_kunit"), GFP_KERNEL)?;
+        let count = AtomicU32::new(10);
+
+        let _signalling = kernel::dma_fence::SignallingGuard::new();
+        let _guard = lock.lock();
+        increment_counter_raw(&count, 2);
+        assert_eq!(count.load(Ordering::Relaxed), 12);
+        Ok(())
+    }
+
+    /// Blocks a ring reader takes from `read` up to `wptr`, or `None` if it never gets there.
+    fn blocks_taken(records: usize, mut read: usize, wptr: usize) -> Option<usize> {
+        for taken in 0..=records {
+            if read == wptr {
+                return Some(taken);
+            }
+            read = (read + 1) % records;
+        }
+        None
+    }
+
+    #[test]
+    fn full_block_list_has_an_end() {
+        assert_eq!(max_listed_blocks(0), 0);
+        assert_eq!(max_listed_blocks(1), 0);
+        for records in [2, 64, 6579] {
+            let max = max_listed_blocks(records);
+            assert_eq!(blocks_taken(records, 0, max), Some(max));
+            assert_eq!(blocks_taken(records, max - 1, max), Some(1));
+            // One more block and the reader goes round for ever.
+            assert_eq!(blocks_taken(records, max, max + 1), None);
+        }
+    }
+
+    #[test]
+    fn sync_grow_target_clamps_to_max_blocks() {
+        assert_eq!(sync_grow_target(0, 100), 10);
+        assert_eq!(sync_grow_target(90, 100), 100);
+        assert_eq!(sync_grow_target(95, 100), 100);
+        assert_eq!(sync_grow_target(100, 100), 100);
+        assert_eq!(sync_grow_target(usize::MAX - 3, usize::MAX), usize::MAX);
+        assert_eq!(sync_grow_target(usize::MAX - 3, 6578), 6578);
+    }
+
+    #[test]
+    fn align_tpc_size_rounds_up_and_rejects_overflow() {
+        assert_eq!(align_tpc_size(0).ok(), Some(0));
+        assert_eq!(align_tpc_size(1).ok(), Some(mmu::UAT_PGSZ));
+        assert_eq!(align_tpc_size(mmu::UAT_PGSZ).ok(), Some(mmu::UAT_PGSZ));
+        assert_eq!(
+            align_tpc_size(mmu::UAT_PGSZ + 1).ok(),
+            Some(mmu::UAT_PGSZ * 2)
+        );
+        let max_valid = usize::MAX - mmu::UAT_PGMSK;
+        assert_eq!(align_tpc_size(max_valid).ok(), Some(max_valid));
+        assert_eq!(align_tpc_size(max_valid + 1).err(), Some(EINVAL));
+        assert_eq!(align_tpc_size(usize::MAX).err(), Some(EINVAL));
+    }
+
+    struct DropLockCheck {
+        inner_locked: Arc<AtomicBool>,
+        alloc_locked: Arc<AtomicBool>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for DropLockCheck {
+        fn drop(&mut self) {
+            assert!(!self.inner_locked.load(Ordering::Acquire));
+            assert!(!self.alloc_locked.load(Ordering::Acquire));
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct TestSlotItem;
+
+    struct TestMgrInner {
+        owners: KVec<Option<DropLockCheck>>,
+    }
+
+    impl slotalloc::SlotItem for TestSlotItem {
+        type Data = TestMgrInner;
+
+        fn release(&mut self, data: &mut Self::Data, slot: u32) {
+            data.owners[slot as usize] = None;
+        }
+    }
+
+    #[test]
+    fn evicted_owner_and_scene_slot_drop_outside_locks() -> Result {
+        let inner_locked = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let alloc_locked = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let drops = Arc::new(AtomicUsize::new(0), GFP_KERNEL)?;
+
+        let mut owners = KVec::with_capacity(1, GFP_KERNEL)?;
+        owners.push(
+            Some(DropLockCheck {
+                inner_locked: inner_locked.clone(),
+                alloc_locked: alloc_locked.clone(),
+                drops: drops.clone(),
+            }),
+            GFP_KERNEL,
+        )?;
+        let alloc = slotalloc::SlotAllocator::new(
+            1,
+            TestMgrInner { owners },
+            |_data, _slot| Some(TestSlotItem),
+            c_str!("BufferKunit::SlotAllocator"),
+            static_lock_class!(),
+            static_lock_class!(),
+        )?;
+        let buf_mutex = Arc::pin_init(
+            new_mutex!(None::<slotalloc::Guard<TestSlotItem>>),
+            GFP_KERNEL,
+        )?;
+
+        // Mirror Buffer::new_scene(): capture evicted owner inside get_inner() and drop
+        // it only after unlocking both SlotAllocator and BufferInner.
+        let mut evicted = None;
+        {
+            let mut guard = buf_mutex.lock();
+            inner_locked.store(true, Ordering::Release);
+            let slot = alloc.get_inner(None, |data, mgr| {
+                alloc_locked.store(true, Ordering::Release);
+                evicted = data.owners[mgr.slot() as usize].replace(DropLockCheck {
+                    inner_locked: inner_locked.clone(),
+                    alloc_locked: alloc_locked.clone(),
+                    drops: drops.clone(),
+                });
+                alloc_locked.store(false, Ordering::Release);
+                Ok(())
+            })?;
+            *guard = Some(slot);
+            inner_locked.store(false, Ordering::Release);
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        core::mem::drop(evicted);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        // Mirror Scene::drop(): take active_slot under BufferInner lock, drop BufferInner
+        // lock first, and release the slot guard outside BufferInner.
+        let released = {
+            let mut guard = buf_mutex.lock();
+            inner_locked.store(true, Ordering::Release);
+            let slot = guard.take();
+            inner_locked.store(false, Ordering::Release);
+            slot
+        };
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        core::mem::drop(released);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn tvb_block_list_reserve_full_capacity() -> Result {
+        let max_blocks = max_listed_blocks(862_322_688 / BLOCK_SIZE);
+        let max_bytes = max_blocks * core::mem::size_of::<GpuOnlyArray<u8>>();
+        // On 16 KiB pages, growing the TVB block vector exceeds order 3 (128 KiB),
+        // so both `blocks` and `new_blocks` use `KVVec` to allow vmalloc fallback.
+        assert!(max_bytes > 128 * 1024);
+
+        let mut blocks: KVVec<GpuOnlyArray<u8>> = KVVec::new();
+        blocks.reserve(2048, GFP_KERNEL)?;
+        blocks.reserve(max_blocks, GFP_KERNEL)?;
+        assert!(blocks.capacity() >= max_blocks);
+
+        let new_blocks: KVVec<GpuOnlyArray<u8>> = KVVec::with_capacity(max_blocks, GFP_KERNEL)?;
+        assert!(new_blocks.capacity() >= max_blocks);
+        Ok(())
     }
 }

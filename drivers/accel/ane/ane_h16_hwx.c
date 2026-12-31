@@ -1081,10 +1081,10 @@ EXPORT_SYMBOL_GPL(ane_h16_hwx_snapshot_create);
 
 /* Import exactly once before parsing or hashing. No userspace digest,
  * section list or resource IDs can substitute for this original container.
- * Callers supply an empty destination and retain it until all firmware
- * references end; importing alone grants no process or execution authority.
- * The copy is charged to the caller's memory cgroup for as long as it lives,
- * a loaded program's lifetime included.
+ * Callers supply an empty destination and destroy it once LOAD finishes
+ * copying the authenticated bytes into private read-only mappings; importing
+ * alone grants no process or execution authority. The copy is charged to the
+ * caller's memory cgroup while it lives.
  */
 int ane_h16_hwx_snapshot_from_user(const void __user *bytes, u64 size,
 				   struct ane_h16_hwx_snapshot *snapshot)

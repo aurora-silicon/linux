@@ -156,6 +156,7 @@ static void combo_pipe_fault(struct t6050_dp *dp, const char *what, int ret)
  */
 static bool combo_sleep_board(void)
 {
+	KUNIT_STATIC_STUB_REDIRECT(combo_sleep_board);
 	return apple_t6050_sleep_described();
 }
 
@@ -179,14 +180,19 @@ static int combo_stop(struct t6050_dp *dp, bool keep_aon)
 	atc_dp_tunnels_stop(dp);
 	if (dp->controller_active || dp->pipe_active)
 		return -EBUSY;
+	if (dp->domain[0].active && dp->domain[1].active)
+		apple_sleep_atc_state(dp->port, dp->banks[39], false);
 	ret = combo_quiesce(dp);
+	if (!ret && dp->domain[0].active && dp->domain[1].active)
+		apple_sleep_atc_state(dp->port, dp->banks[39], true);
 	if (!ret && dp->usb2_active) {
 		ret = apple_t6050_usb2_stop(&dp->usb_platform);
 		if (!ret)
 			dp->usb2_active = false;
 	}
 	/* The mode's own shutdown drops the wrapper; it is still held only if that did not run. */
-	if (!ret && combo_sleep_board())
+	if (!ret && (combo_sleep_board() || t6050_dp_managed_device_pm() ||
+		     dp->sleep_managed_domains))
 		ret = atc_domain_set(&dp->domain[2], false);
 	if (!ret && dp->ndomains > 3)
 		ret = atc_domain_set(&dp->domain[3], false);
@@ -200,6 +206,8 @@ static int combo_stop(struct t6050_dp *dp, bool keep_aon)
 		return ret < 0 ? ret : -EIO;
 	}
 	dp->aon_kept = keep_aon && dp->domain[0].active;
+	if (!combo_domains_held(dp))
+		dp->sleep_managed_domains = false;
 	dp->combo_mode = COMBO_SAFE;
 	return 0;
 }
@@ -207,6 +215,8 @@ static int combo_stop(struct t6050_dp *dp, bool keep_aon)
 static int combo_start(struct t6050_dp *dp, enum combo_mode mode)
 {
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(combo_start, dp, mode);
 
 	lockdep_assert_held(&dp->lock);
 	if (dp->faulted)
@@ -344,7 +354,9 @@ static int combo_mux(struct t6050_dp *dp, struct typec_mux_state *state)
 		return -EIO;
 	/* SAFE with a domain still held: a sleep kept it, and nothing came back on the port. */
 	if (mode == dp->combo_mode &&
-	    (mode == COMBO_SAFE ? !(combo_sleep_board() && combo_domains_held(dp)) :
+	    (mode == COMBO_SAFE ?
+	     !((combo_sleep_board() || dp->sleep_managed_domains) &&
+	       combo_domains_held(dp)) :
 	     dp->usb_prepared || dp->cio_prepared || dp->enabled))
 		return 0;
 	if (mode != COMBO_SAFE && dp->orientation == TYPEC_ORIENTATION_NONE)
@@ -368,6 +380,8 @@ static int combo_suspend_late(struct t6050_dp *dp)
 {
 	bool keep;
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(combo_suspend_late, dp);
 
 	guard(mutex)(&dp->lock);
 	dp->sleep_stopped = false;
@@ -394,9 +408,10 @@ static int combo_suspend_late(struct t6050_dp *dp)
 }
 
 /*
- * After a firmware sleep the PHY core and its CPU were powered off: nothing cached describes
- * the hardware any more, and no register is touched here. The domain references stay as they
- * are; the next mode request releases them and starts from cold.
+ * After a firmware sleep or cold hibernation restore the PHY core and its CPU
+ * were powered off: nothing cached describes the hardware any more, and no
+ * register is touched here. The domain references stay as they are; the next
+ * mode request releases them and starts from cold.
  */
 static void combo_resume_noirq(struct t6050_dp *dp)
 {
@@ -411,12 +426,19 @@ static void combo_resume_noirq(struct t6050_dp *dp)
 	dp->rate = -1;
 	memset(dp->voltage, 0, sizeof(dp->voltage));
 	memset(dp->pre, 0, sizeof(dp->pre));
+	memset(dp->tunnel_rate, 0, sizeof(dp->tunnel_rate));
+	dp->s2idle_clock_stops = 0;
 	dp->combo_mode = COMBO_SAFE;
 	dp->faulted = false;
+	if (t6050_dp_managed_device_pm())
+		dp->sleep_managed_domains = combo_domains_held(dp);
 }
 
-/* A sleep that was stopped for and did not happen: back to the mode the stop took down. */
-static void combo_resume(struct t6050_dp *dp)
+/*
+ * A sleep or poweroff that was stopped for and did not happen: back to the
+ * mode the stop took down.
+ */
+static void combo_resume(struct t6050_dp *dp, bool power_lost)
 {
 	int ret;
 
@@ -424,7 +446,7 @@ static void combo_resume(struct t6050_dp *dp)
 	if (!dp->sleep_stopped)
 		return;
 	dp->sleep_stopped = false;
-	if (pm_resume_via_firmware() || dp->faulted ||
+	if (power_lost || dp->faulted ||
 	    dp->sleep_mode == COMBO_SAFE || dp->combo_mode != COMBO_SAFE)
 		return;
 	ret = combo_start(dp, dp->sleep_mode);
