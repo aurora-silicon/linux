@@ -47,6 +47,7 @@ enum nl80211_band {NL80211_BAND_2GHZ,NL80211_BAND_5GHZ,NL80211_BAND_60GHZ,NL8021
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define lockdep_assert_held(x) ((void)0)
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define dev_err(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define dev_info_ratelimited(...) ((void)0)

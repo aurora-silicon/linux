@@ -107,6 +107,7 @@ static bool dcp_backlight_pending(struct apple_dcp *d){return false;}
 static unsigned dcp_backlight_retry_delay(struct apple_dcp *d){return 0;}
 static int iomfb_enqueue_opaque_x(struct apple_dcp *d){return 0;}
 static void dcp_v27_maybe_schedule_prc_cal_load(struct apple_dcp *d){}
+static void iomfb_v27_blm_mark_dirty(struct apple_dcp *d){}
 static unsigned flushed;
 static void iomfb_flush_h17p(struct apple_dcp *d,struct drm_crtc *c,struct drm_atomic_commit *s){assert(d->iomfb.next_scanout);flushed++;d->present_state_h17p.pending=true;}
 #define iomfb_flush_v27 iomfb_flush_h17p
@@ -119,7 +120,7 @@ static bool iomfb_pace_hold(struct apple_dcp *d,struct iomfb_transaction *t){ret
 struct iomfb_atomic_input {unsigned slots,shown;struct drm_framebuffer *fb[SWAP_SURFACES];bool primary_shown;};
 static void iomfb_atomic_input_put(struct iomfb_atomic_input *in)
 {for(int i=0;i<SWAP_SURFACES;i++){if(in->fb[i])drm_framebuffer_put(in->fb[i]);in->fb[i]=NULL;}}
-static int iomfb_atomic_input_get(struct iomfb_atomic_input *in,struct drm_crtc *c,struct drm_atomic_commit *s)
+static int iomfb_atomic_input_get(struct apple_dcp *d,struct iomfb_atomic_input *in,struct drm_crtc *c,struct drm_atomic_commit *s)
 {
  memset(in,0,sizeof(*in));
  for(int i=0;i<s->count;i++){

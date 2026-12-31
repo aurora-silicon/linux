@@ -140,6 +140,10 @@ static int die_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 	case __SMC_KEY('V', 'D', '0', 'R'):
 	case __SMC_KEY('I', 'D', '0', 'R'):
 	case __SMC_KEY('P', 'S', 'T', 'R'):
+	case __SMC_KEY('F', '0', 'A', 'c'):
+	case __SMC_KEY('F', '0', 'M', 'n'):
+	case __SMC_KEY('F', '0', 'M', 'x'):
+	case __SMC_KEY('F', '0', 'T', 'g'):
 		if (die_test_opt_err)
 			return die_test_opt_err;
 		value = die_test_opt_val;
@@ -463,6 +467,7 @@ static void macsmc_hwmon_test_sensor_cache_ttl(struct kunit *test)
 		struct macsmc_hwmon_sensor volt[1];
 		struct macsmc_hwmon_sensor curr[1];
 		struct macsmc_hwmon_sensor power[1];
+		struct macsmc_hwmon_fan fans[1];
 		struct macsmc_hwmon hwmon;
 	} *ctx;
 	struct macsmc_hwmon *hwmon;
@@ -480,6 +485,8 @@ static void macsmc_hwmon_test_sensor_cache_ttl(struct kunit *test)
 	hwmon->curr.count = ARRAY_SIZE(ctx->curr);
 	hwmon->power.sensors = ctx->power;
 	hwmon->power.count = ARRAY_SIZE(ctx->power);
+	hwmon->fan.fans = ctx->fans;
+	hwmon->fan.count = ARRAY_SIZE(ctx->fans);
 	hwmon->dev = kunit_device_register(test, "macsmc-cache-ttl");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hwmon->dev);
 	dev_set_drvdata(hwmon->dev, hwmon);
@@ -490,6 +497,10 @@ static void macsmc_hwmon_test_sensor_cache_ttl(struct kunit *test)
 	die_test_sensor(&ctx->volt[0], _SMC_KEY("VD0R"));
 	die_test_sensor(&ctx->curr[0], _SMC_KEY("ID0R"));
 	die_test_sensor(&ctx->power[0], _SMC_KEY("PSTR"));
+	die_test_sensor(&ctx->fans[0].now, _SMC_KEY("F0Ac"));
+	die_test_sensor(&ctx->fans[0].min, _SMC_KEY("F0Mn"));
+	die_test_sensor(&ctx->fans[0].max, _SMC_KEY("F0Mx"));
+	die_test_sensor(&ctx->fans[0].set, _SMC_KEY("F0Tg"));
 	kunit_activate_static_stub(test, apple_smc_read, die_test_read);
 
 	die_test_reads = 0;
@@ -515,40 +526,80 @@ static void macsmc_hwmon_test_sensor_cache_ttl(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, val, 50000L);
 	KUNIT_EXPECT_EQ(test, die_test_reads, 2U);
 
-	/* Voltage, current, and power stay uncached so live rails are always read. */
+	/* Voltage, current, power, and fan channels share the same TTL cache. */
 	die_test_reads = 0;
 	die_test_opt_val = DIE_TEST_F40;
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_in,
 						hwmon_in_input, 0, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 40000L);
+	KUNIT_EXPECT_TRUE(test, ctx->volt[0].cache_valid);
 	die_test_opt_val = DIE_TEST_F50;
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_in,
 						hwmon_in_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40000L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 1U);
+	ctx->volt[0].cache_jiffies -= MACSMC_HWMON_CACHE_TTL;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_in,
+						hwmon_in_input, 0, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 50000L);
-	KUNIT_EXPECT_FALSE(test, ctx->volt[0].cache_valid);
 	KUNIT_EXPECT_EQ(test, die_test_reads, 2U);
 
 	die_test_opt_val = DIE_TEST_F40;
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_curr,
 						hwmon_curr_input, 0, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 40000L);
+	KUNIT_EXPECT_TRUE(test, ctx->curr[0].cache_valid);
 	die_test_opt_val = DIE_TEST_F50;
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_curr,
 						hwmon_curr_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40000L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 3U);
+	ctx->curr[0].cache_jiffies -= MACSMC_HWMON_CACHE_TTL;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_curr,
+						hwmon_curr_input, 0, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 50000L);
-	KUNIT_EXPECT_FALSE(test, ctx->curr[0].cache_valid);
 	KUNIT_EXPECT_EQ(test, die_test_reads, 4U);
 
 	die_test_opt_val = DIE_TEST_F40;
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_power,
 						hwmon_power_input, 0, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 40000000L);
+	KUNIT_EXPECT_TRUE(test, ctx->power[0].cache_valid);
 	die_test_opt_val = DIE_TEST_F50;
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_power,
 						hwmon_power_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40000000L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 5U);
+	ctx->power[0].cache_jiffies -= MACSMC_HWMON_CACHE_TTL;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_power,
+						hwmon_power_input, 0, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, 50000000L);
-	KUNIT_EXPECT_FALSE(test, ctx->power[0].cache_valid);
 	KUNIT_EXPECT_EQ(test, die_test_reads, 6U);
+
+	die_test_opt_val = DIE_TEST_F40;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_fan,
+						hwmon_fan_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40L);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_fan,
+						hwmon_fan_target, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 8U);
+	die_test_opt_val = DIE_TEST_F50;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_fan,
+						hwmon_fan_input, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40L);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(hwmon->dev, hwmon_fan,
+						hwmon_fan_target, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 40L);
+	KUNIT_EXPECT_EQ(test, die_test_reads, 8U);
+
+	/* Resume invalidates all sensor caches (temp, electrical, and fan). */
+	macsmc_hwmon_invalidate_cache(hwmon);
+	KUNIT_EXPECT_FALSE(test, ctx->volt[0].cache_valid);
+	KUNIT_EXPECT_FALSE(test, ctx->curr[0].cache_valid);
+	KUNIT_EXPECT_FALSE(test, ctx->power[0].cache_valid);
+	KUNIT_EXPECT_FALSE(test, ctx->fans[0].now.cache_valid);
+	KUNIT_EXPECT_FALSE(test, ctx->fans[0].set.cache_valid);
 }
 
 static void macsmc_hwmon_test_sensor_cache_shared_die_hwmon(struct kunit *test)
@@ -1006,25 +1057,32 @@ static void hwmon_test_electrical(struct kunit *test, struct hwmon_test_bus *bus
 							      0, &label), 0);
 		KUNIT_EXPECT_STREQ(test, label, channels[i].name);
 		bus->sample = bus->fixed ? 0x18000 : 0x3fc00000; /* 1.5 */
+		macsmc_hwmon_invalidate_cache(hwmon);
 		KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), 0);
 		KUNIT_EXPECT_EQ(test, value, scale * 3 / 2);
 		bus->sample = 0;
+		macsmc_hwmon_invalidate_cache(hwmon);
 		KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), 0);
 		KUNIT_EXPECT_EQ(test, value, 0);
 		bus->sample = bus->fixed ? 1 : 0x37800000; /* 1/65536 */
+		macsmc_hwmon_invalidate_cache(hwmon);
 		KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), 0);
 		KUNIT_EXPECT_EQ(test, value, scale / 65536);
 		if (!bus->fixed) {
 			bus->sample = 0xbfc00000; /* -1.5 */
+			macsmc_hwmon_invalidate_cache(hwmon);
 			KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), 0);
 			KUNIT_EXPECT_EQ(test, value, -scale * 3 / 2);
 			bus->sample = 0x7f800000;
+			macsmc_hwmon_invalidate_cache(hwmon);
 			KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value),
 					-ENODATA);
 		}
 		bus->error = 2;
+		macsmc_hwmon_invalidate_cache(hwmon);
 		KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), -EIO);
 		bus->error = -ETIMEDOUT;
+		macsmc_hwmon_invalidate_cache(hwmon);
 		KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(dev, type, attr, 0, &value), -ETIMEDOUT);
 		bus->error = 0;
 		KUNIT_EXPECT_EQ(test, macsmc_hwmon_write(dev, type, attr, 0, 1), -EOPNOTSUPP);
@@ -1055,9 +1113,54 @@ static void macsmc_hwmon_test_cell_voltage(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(dev, hwmon_in, hwmon_in_input, 1, &value), 0);
 	KUNIT_EXPECT_EQ(test, value, 4350);
 	bus->error = -ETIMEDOUT;
+	macsmc_hwmon_invalidate_cache(hwmon);
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(dev, hwmon_in, hwmon_in_input, 1, &value),
 			-ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_is_visible(hwmon, hwmon_temp, hwmon_temp_input, 1), 0);
+}
+
+static void macsmc_hwmon_test_temp_no_data_marker(struct kunit *test)
+{
+	static const struct {
+		u32 sample;
+		int error;
+		long expected;
+	} cases[] = {
+		/* TTPD on J716s returns both of these finite floats. */
+		{ 0xcd924920, -ENODATA },	/* -306783232.0f */
+		{ 0xcd92491f, -ENODATA },	/* -306783200.0f */
+		{ 0xc3889354, -ENODATA },	/* -273151 mC */
+		{ 0xc3889334, 0, -273150 },
+		{ 0xc1200000, 0, -10000 },
+		/* 1024.0 C is the SMC no-reading marker (for example TNSz on K116s). */
+		{ 0x44800000, -ENODATA },	/* 1024.0f */
+		{ 0x447fffff, 0, 1023999 },	/* just below 1024.0f */
+		{ 0x44802000, 0, 1025000 },	/* 1025.0f */
+		{ 0x42360000, 0, 45500 },	/* 45.5f */
+		{ 0x00000000, 0, 0 },		/* 0.0f */
+	};
+	struct hwmon_test_bus *bus = hwmon_test_bus_init(test);
+	struct macsmc_hwmon *hwmon = hwmon_test_channels(test, bus);
+	struct device *dev = hwmon->hwmon_dev;
+	long value;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		int ret;
+
+		macsmc_hwmon_invalidate_cache(hwmon);
+		bus->sample = cases[i].sample;
+		ret = macsmc_hwmon_read(dev, hwmon_temp, hwmon_temp_input, 0, &value);
+		KUNIT_EXPECT_EQ_MSG(test, ret, cases[i].error, "sample %#x", cases[i].sample);
+		if (!ret && !cases[i].error)
+			KUNIT_EXPECT_EQ(test, value, cases[i].expected);
+	}
+
+	/* Non-temperature channels keep 1024.0 intact. */
+	macsmc_hwmon_invalidate_cache(hwmon);
+	bus->sample = 0x44800000;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_read(dev, hwmon_in, hwmon_in_input, 0, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 1024000L);
 }
 
 static void macsmc_hwmon_test_groups_of(struct kunit *test)
@@ -1125,6 +1228,7 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
 #ifdef MACSMC_TEST_OF
 	KUNIT_CASE(macsmc_hwmon_test_electrical_scaling),
 	KUNIT_CASE(macsmc_hwmon_test_cell_voltage),
+	KUNIT_CASE(macsmc_hwmon_test_temp_no_data_marker),
 	KUNIT_CASE(macsmc_hwmon_test_groups_of),
 #endif
 #if IS_ENABLED(CONFIG_THERMAL) && IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
@@ -1195,6 +1299,7 @@ struct macsmc_fan_test {
 	smc_key fail_read_key;
 	bool fail_unlock;
 	bool fail_relock;
+	bool auto_needs_unlock;
 	bool relock_stuck;
 	bool ftst_stuck;
 	u8 relock_mode;
@@ -1328,6 +1433,9 @@ static int fan_test_write(struct apple_smc *smc, smc_key key, const void *buf, s
 			t->refused++;
 			return -EIO;
 		}
+		if (!t->legacy && value == MACSMC_FAN_MODE_MANUAL &&
+		    t->auto_needs_unlock && !t->ftst)
+			return -EIO;
 		if (value == MACSMC_FAN_MODE_MANUAL && t->manual_busy[i]) {
 			t->manual_busy[i]--;
 			return -EIO;
@@ -2296,65 +2404,6 @@ static void macsmc_fan_test_spinning(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->hwmon.fan.manual, 0);
 }
 
-/* Manual-only kernel fan request touches only apple,fan-manual-control fans. */
-static void macsmc_fan_test_manual_only_request(struct kunit *test)
-{
-	struct macsmc_fan_test *t = test->priv;
-	struct macsmc_hwmon_fan_assist policy = {};
-	struct device dev = {};
-
-	dev_set_drvdata(&dev, &t->hwmon);
-	t->fans[0].attrs = HWMON_F_TARGET | HWMON_F_MIN | HWMON_F_MAX;
-	t->fans[1].attrs = HWMON_F_TARGET | HWMON_F_MIN | HWMON_F_MAX;
-	t->fans[0].manual_control = true;
-	t->fans[1].manual_control = false;
-	t->hwmon.fan_assist.trigger_mc = 98000;
-	t->hwmon.fan_assist.release_mc = 82000;
-	t->hwmon.fan_assist.hold_ms = 30000;
-	t->hwmon.fan_assist_valid = true;
-
-	KUNIT_ASSERT_EQ(test, macsmc_hwmon_hotspot_assist_policy(&dev, &policy), 0);
-	KUNIT_EXPECT_EQ(test, policy.trigger_mc, 98000);
-	KUNIT_EXPECT_EQ(test, policy.release_mc, 82000);
-	KUNIT_EXPECT_EQ(test, policy.hold_ms, 30000U);
-
-	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request_manual(&dev, 1000, 0), 5777);
-	KUNIT_EXPECT_EQ(test, t->mode[0], MACSMC_FAN_MODE_MANUAL);
-	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
-	KUNIT_EXPECT_EQ(test, t->mode[1], MACSMC_FAN_MODE_AUTO);
-	KUNIT_EXPECT_EQ(test, t->target[1], 0);
-	KUNIT_EXPECT_TRUE(test, t->fans[0].kernel);
-	KUNIT_EXPECT_FALSE(test, t->fans[1].kernel);
-	KUNIT_EXPECT_FALSE(test, t->fans[1].manual);
-	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request_manual(&dev, 0, 0), 0);
-	fan_test_released(test, t);
-
-	/* Manual-only release leaves a non-manual fan held by the unrestricted API. */
-	KUNIT_ASSERT_GT(test, macsmc_hwmon_fans_request(&dev, 500, 0), 0);
-	KUNIT_EXPECT_TRUE(test, t->fans[0].kernel);
-	KUNIT_EXPECT_TRUE(test, t->fans[1].kernel);
-	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request_manual(&dev, 0, 0), 0);
-	KUNIT_EXPECT_FALSE(test, t->fans[0].kernel);
-	KUNIT_EXPECT_FALSE(test, t->fans[0].manual);
-	KUNIT_EXPECT_TRUE(test, t->fans[1].kernel);
-	KUNIT_EXPECT_TRUE(test, t->fans[1].manual);
-	KUNIT_EXPECT_EQ(test, t->hwmon.fan.manual, 1);
-	KUNIT_EXPECT_TRUE(test, t->hwmon.fan.unlocked);
-	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
-	fan_test_released(test, t);
-
-	/* Without any manual-control fan, policy and boost return -ENODEV. */
-	t->fans[0].manual_control = false;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_hotspot_assist_policy(&dev, NULL), -ENODEV);
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fans_request_manual(&dev, 1000, 0), -ENODEV);
-	KUNIT_EXPECT_EQ(test, t->hwmon.fan.manual, 0);
-
-	/* Without DT-supplied trip thresholds, policy returns -ENODEV. */
-	t->fans[0].manual_control = true;
-	t->hwmon.fan_assist_valid = false;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_hotspot_assist_policy(&dev, NULL), -ENODEV);
-}
-
 /* Guard keys as the device tree lists them: TCMb and TVD0 both present. */
 static void fan_test_guard(struct macsmc_fan_test *t)
 {
@@ -2500,6 +2549,8 @@ static void macsmc_fan_test_posted_unbind(struct kunit *test)
 static void fan_test_watch(struct macsmc_fan_test *t)
 {
 	cancel_delayed_work_sync(&t->hwmon.fan.watch);
+	/* Model MACSMC_FAN_WATCH_MS (2000 ms >> 300 ms TTL) elapsing. */
+	macsmc_hwmon_invalidate_cache(&t->hwmon);
 	macsmc_hwmon_fans_watch(&t->hwmon.fan.watch.work);
 }
 
@@ -2902,6 +2953,8 @@ static void fan_test_sample(struct kunit *test, struct thermal_zone_device *tz,
 	t->temp[sensor] = value;
 	t->hwmon.die_cache_valid = false;
 	macsmc_hwmon_invalidate_cache(&t->hwmon);
+	if (t->hwmon.fan.temp_valid)
+		t->hwmon.fan.temp_jiffies -= msecs_to_jiffies(MACSMC_FAN_POLL_MS);
 	thermal_zone_device_update(tz, THERMAL_EVENT_UNSPECIFIED);
 	KUNIT_EXPECT_EQ(test, t->hwmon.fan.cooling_state, state);
 	fan_test_watch(t);
@@ -2942,6 +2995,7 @@ static void macsmc_fan_test_cooling_trips(struct kunit *test)
 		t->temp[1] = FAN_TEST_T80;
 		t->hwmon.die_cache_valid = false;
 		macsmc_hwmon_invalidate_cache(&t->hwmon);
+		t->hwmon.fan.temp_jiffies -= msecs_to_jiffies(MACSMC_FAN_POLL_MS);
 		thermal_zone_device_update(tz, THERMAL_EVENT_UNSPECIFIED);
 		fan_test_watch(t);
 	}
@@ -2961,19 +3015,153 @@ static void macsmc_fan_test_cooling_trips(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->ftst_writes, 2);
 }
 
+static int fan_test_profile;
+static unsigned int fan_test_profile_reads;
+
+static int fan_test_read_profile(struct macsmc_hwmon *hwmon)
+{
+	fan_test_profile_reads++;
+	return fan_test_profile;
+}
+
 static void macsmc_fan_test_cooling_profiles(struct kunit *test)
 {
 	struct macsmc_fan_test *t = test->priv;
 	struct macsmc_hwmon *hwmon = &t->hwmon;
 	struct thermal_cooling_device cdev = { .devdata = hwmon };
 	struct macsmc_hwmon_fans *fans = &hwmon->fan;
+	struct thermal_zone_device *tz;
 	int perf = PLATFORM_PROFILE_PERFORMANCE;
 	int balanced = PLATFORM_PROFILE_BALANCED;
 	int low = PLATFORM_PROFILE_LOW_POWER;
 
 	fan_test_cooling_init(test, t);
+
+	/* Neither die limits nor fan guard configured: fail safe to full curve. */
+	fans->guard_listed = false;
+	fans->guard_limit = 0;
 	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 80000), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 80000), 1000);
+	fans->guard_limit = 100000;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 80000), 1000);
+
+	/* Guard listed without a guard limit also fails safe. */
+	fans->guard_listed = true;
+	fans->guard_limit = 0;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 80000), 1000);
+
+	/*
+	 * Guard-only board (e.g. M1/M2/M4 Pro/Max with apple,fan-guard-millicelsius
+	 * and no apple,soc-die-passive-millicelsius): profile curves anchor at the
+	 * guard limit and honour fan_guard_c overrides.
+	 */
+	fans->guard_limit = 100000;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, -ENODEV, 80000), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, perf, 90000), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 80000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 90000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 95000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 100000), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 96000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 98000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 100000), 1000);
+	fan_guard_c = 90;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 80000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 85000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 90000), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 86000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 88000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 90000), 1000);
+	fan_guard_c = 120;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 90000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 95000), 500);
+	fan_guard_c = 0;
+
+	/* Guard-only macsmc_fan_get_temp() must read CLPC profile and limit demand. */
+	hwmon->die_count = 0;
+	fan_test_profile = balanced;
+	fan_test_profile_reads = 0;
+	kunit_activate_static_stub(test, macsmc_fan_read_profile, fan_test_read_profile);
+	tz = macsmc_fan_register(hwmon);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tz);
+	/* Enabling the zone runs an initial update; reset count and filter baseline. */
+	KUNIT_EXPECT_EQ(test, fan_test_profile_reads, 1U);
+	fan_test_profile_reads = 0;
+	fans->temp_valid = false;
+
+	/* 80 C in balanced: trip state is active (6), but ceiling is 0 so fans stay off. */
+	fan_test_sample(test, tz, 0, FAN_TEST_T80, 6);
+	KUNIT_EXPECT_EQ(test, fan_test_profile_reads, 1U);
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, 0U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_thermal_demand(hwmon), 0U);
+	fan_test_released(test, t);
+
+	/* 95 C in balanced: ceiling lifts to 500 permille (half RPM range). */
+	fan_test_sample(test, tz, 0, FAN_TEST_T95, 10);
+	KUNIT_EXPECT_EQ(test, fan_test_profile_reads, 2U);
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, 500U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_thermal_demand(hwmon), 500U);
+	KUNIT_EXPECT_LT(test, t->target[0], FAN_TEST_F5777);
+	KUNIT_EXPECT_GT(test, t->target[0], FAN_TEST_F3000);
+
+	/* Switching to low-power at 95 C drops ceiling back to 0 and releases fans. */
+	fan_test_profile = low;
+	fan_test_sample(test, tz, 0, FAN_TEST_T95, 10);
+	KUNIT_EXPECT_EQ(test, fan_test_profile_reads, 3U);
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, 0U);
+	fan_test_released(test, t);
+
+	/* 98 C in low-power: ceiling lifts to 500 permille. */
+	fan_test_sample(test, tz, 0, 0x42c40000, 10); /* 98.0f */
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, 500U);
+	KUNIT_EXPECT_LT(test, t->target[0], FAN_TEST_F5777);
+	KUNIT_EXPECT_GT(test, t->target[0], FAN_TEST_F3000);
+
+	/* Performance mode at 79 C (below trip 7's 80 C hysteresis) uses full curve. */
+	fan_test_profile = perf;
+	fan_test_sample(test, tz, 0, FAN_TEST_T79, 6);
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, 1000U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_thermal_demand(hwmon), 600U);
+	KUNIT_EXPECT_GT(test, t->target[0], FAN_TEST_F3000);
+
+	/* Cool both sensors below 59 C and stop zone polling before mutating limits. */
+	t->temp[1] = 0x42480000; /* 50.0f */
+	fan_test_sample(test, tz, 0, 0x42480000, 0); /* 50.0f */
+	fan_test_released(test, t);
+	thermal_zone_device_disable(tz);
+	fans->zone_disabled = false;
+	kunit_deactivate_static_stub(test, macsmc_fan_read_profile);
+	t->temp[0] = t->temp[1] = FAN_TEST_T60;
+	fans->temp_valid = false;
+	fans->profile_limit = 0;
+	hwmon->die_count = 2;
+
+	/* Both die_limits_valid and guard_listed: uses min(die_passive_mc, guard_limit). */
 	hwmon->die_limits_valid = true;
+	hwmon->die_passive_mc = 94000;
+	fans->guard_limit = 100000;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 84000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 89000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 94000), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 90000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 92000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 94000), 1000);
+
+	hwmon->die_passive_mc = 100000;
+	fans->guard_limit = 90000;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 80000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 85000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 90000), 1000);
+
+	/* Die limits without guard use die_passive_mc directly. */
+	fans->guard_listed = false;
+	fans->guard_limit = 0;
+	hwmon->die_passive_mc = 94000;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 89000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, 92000), 500);
+
+	fans->guard_listed = true;
+	fans->guard_limit = 100000;
 	hwmon->die_passive_mc = 100000;
 	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, -ENODEV, 80000), 1000);
 	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, perf, 90000), 1000);
@@ -3017,6 +3205,451 @@ static void macsmc_fan_test_cooling_profiles(struct kunit *test)
 	fan_test_released(test, t);
 }
 
+/*
+ * Disabling macsmc_fans while warm releases thermal fan ownership and disarms
+ * the guard for idle fans without disturbing userspace or GPU owners, and
+ * re-enabling while still warm restores active cooling cleanly.
+ */
+static void macsmc_fan_test_zone_disable(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct macsmc_hwmon *hwmon = &t->hwmon;
+	struct thermal_cooling_device cdev = { .devdata = hwmon };
+	struct thermal_zone_device *tz;
+	unsigned long state = 99;
+
+	fan_test_cooling_init(test, t);
+	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_fans_managed(hwmon->dev));
+
+	tz = macsmc_fan_register(hwmon);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tz);
+	KUNIT_EXPECT_TRUE(test, macsmc_hwmon_fans_managed(hwmon->dev));
+
+	/* Drive active cooling to state 6 at 80 C. */
+	t->temp[0] = FAN_TEST_T80;
+	t->temp[1] = FAN_TEST_T80;
+	hwmon->fan.temp_valid = false;
+	fan_test_sample(test, tz, 0, FAN_TEST_T80, 6);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].kernel);
+	KUNIT_EXPECT_GT(test, t->target[0], FAN_TEST_F3000);
+
+	/* Disabling while warm releases thermal ownership and stops guard trips. */
+	KUNIT_ASSERT_EQ(test, thermal_zone_device_disable(tz), 0);
+	KUNIT_EXPECT_TRUE(test, hwmon->fan.zone_disabled);
+	KUNIT_EXPECT_TRUE(test, macsmc_hwmon_fans_managed(hwmon->dev));
+	KUNIT_EXPECT_EQ(test, macsmc_fan_thermal_demand(hwmon), 0U);
+	KUNIT_ASSERT_EQ(test, macsmc_fan_get_state(&cdev, &state), 0);
+	KUNIT_EXPECT_EQ(test, state, 0UL);
+	fan_test_watch(t);
+	fan_test_released(test, t);
+
+	/* At 100 C with zone disabled and no manual fan, guard must stay disarmed. */
+	t->temp[0] = 0x42c80000; /* 100 C */
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, hwmon->fan.guard_hot);
+	fan_test_released(test, t);
+
+	/* Userspace and GPU ownership still work and remain guarded while disabled. */
+	t->temp[0] = FAN_TEST_T80;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(hwmon, 0, 2500), 0);
+	KUNIT_ASSERT_GT(test, macsmc_hwmon_fans_request(hwmon->dev, 500, 0), 0);
+	t->temp[0] = 0x42c80000; /* 100 C */
+	fan_test_watch(t);
+	KUNIT_EXPECT_TRUE(test, hwmon->fan.guard_hot);
+	t->temp[0] = FAN_TEST_T60;
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, hwmon->fan.guard_hot);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(hwmon, 0, 0), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(hwmon->dev, 0, 0), 0);
+	fan_test_released(test, t);
+
+	/*
+	 * Re-enabling while still at 80 C restores state 6 even though
+	 * step_wise sees an unchanged target.
+	 */
+	t->temp[0] = FAN_TEST_T80;
+	t->temp[1] = FAN_TEST_T80;
+	t->hwmon.die_cache_valid = false;
+	macsmc_hwmon_invalidate_cache(hwmon);
+	KUNIT_ASSERT_EQ(test, thermal_zone_device_enable(tz), 0);
+	KUNIT_EXPECT_FALSE(test, hwmon->fan.zone_disabled);
+	KUNIT_ASSERT_EQ(test, macsmc_fan_get_state(&cdev, &state), 0);
+	KUNIT_EXPECT_EQ(test, state, 6UL);
+	fan_test_watch(t);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].kernel);
+	KUNIT_EXPECT_GT(test, t->target[0], FAN_TEST_F3000);
+
+	/* Disabling then re-enabling after cooling to 50 C clears state to 0 cleanly. */
+	KUNIT_ASSERT_EQ(test, thermal_zone_device_disable(tz), 0);
+	fan_test_watch(t);
+	fan_test_released(test, t);
+	t->temp[0] = 0x42480000; /* 50 C */
+	t->temp[1] = 0x42480000; /* 50 C */
+	t->hwmon.die_cache_valid = false;
+	macsmc_hwmon_invalidate_cache(hwmon);
+	KUNIT_ASSERT_EQ(test, thermal_zone_device_enable(tz), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_fan_get_state(&cdev, &state), 0);
+	KUNIT_EXPECT_EQ(test, state, 0UL);
+	fan_test_watch(t);
+	fan_test_released(test, t);
+
+	/*
+	 * With real ramp_ms (30 s) and die at >= guard_limit (100 C),
+	 * disabling macsmc_fans releases thermal-only fans immediately instead
+	 * of lingering in ramp-down or trapping them in a guard hold.
+	 */
+	hwmon->fan.ramp_ms = MACSMC_FAN_RAMP_DOWN_MS;
+	t->temp[0] = FAN_TEST_T80;
+	t->temp[1] = FAN_TEST_T80;
+	hwmon->fan.temp_valid = false;
+	fan_test_sample(test, tz, 0, FAN_TEST_T80, 6);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].kernel);
+	KUNIT_EXPECT_GT(test, t->fans[0].ramp_permille, 0U);
+	t->temp[0] = 0x42c80000; /* 100 C */
+	macsmc_hwmon_invalidate_cache(hwmon);
+	KUNIT_ASSERT_EQ(test, thermal_zone_device_disable(tz), 0);
+	KUNIT_EXPECT_EQ(test, t->fans[0].ramp_permille, 0U);
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, hwmon->fan.guard_hot);
+	fan_test_released(test, t);
+	hwmon->fan.ramp_ms = 0;
+}
+
+/*
+ * Rapid sysfs temperature reads must not accelerate the rising EMA filter,
+ * while 3 s polls advance by 1/3, gaps >= 9 s snap to raw, jiffies wraparound
+ * is handled cleanly, and cooling or >= 95 C respond immediately.
+ */
+static void macsmc_fan_test_ema_time_based(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct macsmc_hwmon *hwmon = &t->hwmon;
+	struct macsmc_hwmon_fans *fans = &hwmon->fan;
+	unsigned long base = ULONG_MAX - msecs_to_jiffies(2000);
+	unsigned long now = base;
+	int temp;
+
+	/* First sample snaps to raw. */
+	fans->temp_valid = false;
+	temp = macsmc_fan_filter_temp(fans, 50000, now);
+	fans->temp_valid = true;
+	KUNIT_EXPECT_EQ(test, temp, 50000);
+
+	/* 20 rapid reads (< 1 s elapsed) at 80 C must not advance the filter. */
+	for (int i = 0; i < 20; i++) {
+		now = base + msecs_to_jiffies(i * 40);
+		temp = macsmc_fan_filter_temp(fans, 80000, now);
+		KUNIT_EXPECT_EQ(test, temp, 50000);
+	}
+
+	/* One 3 s poll (crossing jiffies wraparound) advances 50 C -> 60 C. */
+	now = base + msecs_to_jiffies(MACSMC_FAN_POLL_MS);
+	temp = macsmc_fan_filter_temp(fans, 80000, now);
+	KUNIT_EXPECT_EQ(test, temp, 60000);
+
+	/* Three 1 s steps advance smoothly without exceeding a single 3 s step. */
+	for (int i = 0; i < 3; i++) {
+		now += msecs_to_jiffies(MACSMC_FAN_EMA_STEP_MS);
+		temp = macsmc_fan_filter_temp(fans, 80000, now);
+	}
+	KUNIT_EXPECT_GT(test, temp, 65000);
+	KUNIT_EXPECT_LT(test, temp, 67000);
+
+	/* >= 9 s gap snaps to raw without overshooting. */
+	now += msecs_to_jiffies(MACSMC_FAN_EMA_TAU_MS + 5000);
+	temp = macsmc_fan_filter_temp(fans, 80000, now);
+	KUNIT_EXPECT_EQ(test, temp, 80000);
+
+	/* >= 95 C snaps immediately even with 0 ms elapsed. */
+	temp = macsmc_fan_filter_temp(fans, 95000, now);
+	KUNIT_EXPECT_EQ(test, temp, 95000);
+
+	/* Cooling snaps immediately even with 0 ms elapsed. */
+	temp = macsmc_fan_filter_temp(fans, 60000, now);
+	KUNIT_EXPECT_EQ(test, temp, 60000);
+}
+
+/*
+ * On boards with DT die_hot_mc above guard_limit, kernel-only active cooling
+ * defers the hard latch to die_hot_mc (with a 2-tick 100% boost at
+ * die_hot_mc - 2 C), while userspace ownership, mixed ownership, stale/stuck
+ * thermal polling, unreadable sensors, and fan_guard_c keep the strict guard.
+ */
+static void macsmc_fan_test_kernel_guard(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct macsmc_hwmon *hwmon = &t->hwmon;
+	struct macsmc_hwmon_fans *fans = &hwmon->fan;
+	struct thermal_zone_device *tz;
+
+	fan_test_cooling_init(test, t);
+	hwmon->die_limits_valid = true;
+	hwmon->die_passive_mc = 100000;
+	hwmon->die_hot_mc = 110000;
+	fans->guard_limit = 100000;
+	fans->guard_hyst = 10000;
+
+	fan_test_profile = PLATFORM_PROFILE_BALANCED;
+	kunit_activate_static_stub(test, macsmc_fan_read_profile, fan_test_read_profile);
+	tz = macsmc_fan_register(hwmon);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tz);
+
+	/* Warm up at 100 C in Balanced: kernel holds fans at 600 permille, no guard latch. */
+	t->temp[0] = 0x42c80000; /* 100 C */
+	t->temp[1] = 0x42c80000;
+	fans->temp_valid = false;
+	fans->slow_valid = false;
+	fan_test_sample(test, tz, 0, 0x42c80000, 10);
+	KUNIT_EXPECT_FALSE(test, fans->guard_hot);
+	KUNIT_EXPECT_FALSE(test, fans->kernel_boost);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].kernel);
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, MACSMC_FAN_BALANCED_CAP_PM);
+	KUNIT_EXPECT_LT(test, t->target[0], FAN_TEST_F5777);
+
+	/* 105 C still avoids the strict 100 C latch under fresh kernel-only control. */
+	t->temp[0] = 0x42d20000; /* 105 C */
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, fans->guard_hot);
+	KUNIT_EXPECT_FALSE(test, fans->kernel_boost);
+
+	/* Single 108 C tick warns without latching or boosting yet; second tick boosts 100%. */
+	t->temp[0] = 0x42d80000; /* 108 C */
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, fans->guard_hot);
+	KUNIT_EXPECT_FALSE(test, fans->kernel_boost);
+	KUNIT_EXPECT_EQ(test, fans->kernel_warn_count, 1U);
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, fans->guard_hot);
+	KUNIT_EXPECT_TRUE(test, fans->kernel_boost);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+
+	/* Dropping back to 100 C clears the boost without needing to cool below 90 C. */
+	t->temp[0] = 0x42c80000; /* 100 C */
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, fans->kernel_boost);
+	KUNIT_EXPECT_EQ(test, fans->kernel_warn_count, 0U);
+	KUNIT_EXPECT_LT(test, t->target[0], FAN_TEST_F5777);
+
+	/* Reaching die_hot_mc (110 C) immediately triggers the hard guard latch until < 90 C. */
+	t->temp[0] = 0x42dc0000; /* 110 C */
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_TRUE(test, fans->guard_hot);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+	t->temp[0] = FAN_TEST_T89;
+	t->temp[1] = FAN_TEST_T89;
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, fans->guard_hot);
+
+	/* Stale zone (> 10 s without a poll) falls back to strict 100 C guard latch. */
+	t->temp[0] = 0x42c80000; /* 100 C */
+	fans->temp_poll_jiffies = jiffies - msecs_to_jiffies(MACSMC_FAN_STALE_MS + 1000);
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_TRUE(test, fans->guard_hot);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+	t->temp[0] = FAN_TEST_T60;
+	t->temp[1] = FAN_TEST_T60;
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, fans->guard_hot);
+
+	/*
+	 * Stuck governor (cooling_state < max at >= 92 C past poll + watch
+	 * margin) latches at 100 C even when sysfs temp reads keep refreshing
+	 * temp_poll_jiffies via thermal_zone_get_temp().
+	 */
+	t->temp[0] = 0x42c80000; /* 100 C */
+	t->temp[1] = 0x42c80000;
+	fans->temp_valid = false;
+	fans->slow_valid = false;
+	fan_test_sample(test, tz, 0, 0x42c80000, 10);
+	fans->cooling_state = 1;
+	{
+		int ztemp;
+
+		KUNIT_ASSERT_EQ(test, thermal_zone_get_temp(tz, &ztemp), 0);
+		KUNIT_EXPECT_TRUE(test, fans->gov_lag_valid);
+		/* Within the 5 s poll + watch grace period, no false latch occurs. */
+		fans->gov_lag_since = jiffies - msecs_to_jiffies(MACSMC_FAN_POLL_MS);
+		fan_test_watch(t);
+		KUNIT_EXPECT_FALSE(test, fans->guard_hot);
+		fans->gov_lag_since = jiffies - msecs_to_jiffies(MACSMC_FAN_GOV_LAG_MS + 500);
+		/* Another live zone temp read refreshes temp_poll_jiffies, not gov_lag_since. */
+		KUNIT_ASSERT_EQ(test, thermal_zone_get_temp(tz, &ztemp), 0);
+	}
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_TRUE(test, fans->guard_hot);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+	fans->cooling_state = MACSMC_FAN_STATES;
+	fans->gov_lag_valid = false;
+	t->temp[0] = FAN_TEST_T60;
+	t->temp[1] = FAN_TEST_T60;
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, fans->guard_hot);
+
+	/* A user fan stuck in release_pending still requires the strict 100 C guard. */
+	t->temp[0] = FAN_TEST_T79;
+	t->temp[1] = FAN_TEST_T79;
+	fans->temp_valid = false;
+	fans->slow_valid = false;
+	fan_test_sample(test, tz, 0, FAN_TEST_T79, 6);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(hwmon, 0, 2500), 0);
+	t->fail_key = t->fans[0].mode.macsmc_key;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(hwmon, 0, 0), -EIO);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].release_pending);
+	KUNIT_EXPECT_FALSE(test, t->fans[0].kernel);
+	t->temp[0] = 0x42c80000; /* 100 C */
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	t->fail_key = 0;
+	KUNIT_EXPECT_TRUE(test, fans->guard_hot);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+	t->temp[0] = FAN_TEST_T60;
+	t->temp[1] = FAN_TEST_T60;
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, fans->guard_hot);
+
+	/* Unreadable guard sensor under fresh kernel-only control immediately latches guard. */
+	t->temp[0] = 0x42c80000; /* 100 C */
+	t->temp[1] = 0x42c80000;
+	fans->temp_valid = false;
+	fans->slow_valid = false;
+	fan_test_sample(test, tz, 0, 0x42c80000, 10);
+	t->temp_fails = true;
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_TRUE(test, fans->guard_hot);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+	t->temp_fails = false;
+	t->temp[0] = FAN_TEST_T60;
+	t->temp[1] = FAN_TEST_T60;
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, fans->guard_hot);
+
+	/* Mixed ownership (userspace holds fan 0, kernel holds fan 1) keeps strict 100 C latch. */
+	t->temp[0] = FAN_TEST_T79;
+	t->temp[1] = FAN_TEST_T79;
+	fans->temp_valid = false;
+	fans->slow_valid = false;
+	fan_test_sample(test, tz, 0, FAN_TEST_T79, 6);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(hwmon, 0, 2500), 0);
+	t->temp[0] = 0x42c80000; /* 100 C */
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_TRUE(test, fans->guard_hot);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+	t->temp[0] = FAN_TEST_T60;
+	t->temp[1] = FAN_TEST_T60;
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, fans->guard_hot);
+
+	/* Non-die guard sensor (TVD*) at 104 C drives proportional cooling even with cool die. */
+	hwmon->die_count = 1;
+	t->temps[1].die = false;
+	t->temps[1].guard = true;
+	t->temp[0] = 0x428c0000; /* 70 C die */
+	t->temp[1] = 0x42d00000; /* 104 C TVD* */
+	fans->temp_valid = false;
+	fans->slow_valid = false;
+	fan_test_sample(test, tz, 1, 0x42d00000, 10);
+	KUNIT_EXPECT_GE(test, fans->profile_limit, MACSMC_FAN_BALANCED_CAP_PM);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].kernel);
+
+	/* fan_guard_c override re-engages the strict latch at the lowered limit. */
+	fan_guard_c = 95;
+	macsmc_hwmon_invalidate_cache(hwmon);
+	fan_test_watch(t);
+	KUNIT_EXPECT_TRUE(test, fans->guard_hot);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+	fan_guard_c = 0;
+
+	/* Cleanup cleanly below 59 C. */
+	t->temp[0] = 0x42480000; /* 50 C */
+	t->temp[1] = 0x42480000;
+	fan_test_sample(test, tz, 0, 0x42480000, 0);
+	fan_test_released(test, t);
+	kunit_deactivate_static_stub(test, macsmc_fan_read_profile);
+}
+
+static void macsmc_fan_test_balanced_curve_and_offset(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct macsmc_hwmon *hwmon = &t->hwmon;
+	struct macsmc_hwmon_fans *fans = &hwmon->fan;
+	unsigned long base = ULONG_MAX - msecs_to_jiffies(2000);
+	unsigned long now = base;
+	int perf = PLATFORM_PROFILE_PERFORMANCE;
+	int balanced = PLATFORM_PROFILE_BALANCED;
+	int low = PLATFORM_PROFILE_LOW_POWER;
+	int slow;
+
+	fan_test_cooling_init(test, t);
+	hwmon->die_limits_valid = true;
+	hwmon->die_passive_mc = 100000;
+	hwmon->die_hot_mc = 110000;
+	fans->guard_limit = 100000;
+	fans->guard_hyst = 10000;
+
+	/* Balanced pre-spin shoulder (85..90 C -> 0..150) and cap (90..100 C -> 150..600). */
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit_with_slow(hwmon, balanced, 85000, 85000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit_with_slow(hwmon, balanced, 90000, 90000),
+			MACSMC_FAN_BALANCED_PRESPIN_PM);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit_with_slow(hwmon, balanced, 95000, 95000),
+			375);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit_with_slow(hwmon, balanced, 100000, 100000),
+			MACSMC_FAN_BALANCED_CAP_PM);
+
+	/* Brief spike to 108 C with cool slow average stays at the 600 permille cap. */
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit_with_slow(hwmon, balanced, 108000, 99000),
+			MACSMC_FAN_BALANCED_CAP_PM);
+	/* Sustained slow average above 100 C ramps smoothly 600 -> 1000 over 100..106 C. */
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit_with_slow(hwmon, balanced, 103000, 103000),
+			800);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit_with_slow(hwmon, balanced, 106000, 106000),
+			1000);
+
+	/* Low Power stays <= Balanced; Performance remains 1000. */
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit_with_slow(hwmon, low, 96000, 96000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit_with_slow(hwmon, low, 100000, 100000),
+			MACSMC_FAN_LOW_POWER_CAP_PM);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit_with_slow(hwmon, low, 106000, 106000), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit_with_slow(hwmon, perf, 85000, 85000), 1000);
+
+	/* Slow EMA ignores brief 3 s spike from 98 C -> 106 C (stays near 99.6 C, <= 100 C). */
+	fans->slow_valid = false;
+	slow = macsmc_fan_filter_slow_temp(fans, 98000, now);
+	KUNIT_EXPECT_EQ(test, slow, 98000);
+	now += msecs_to_jiffies(MACSMC_FAN_POLL_MS);
+	slow = macsmc_fan_filter_slow_temp(fans, 106000, now);
+	KUNIT_EXPECT_LT(test, slow, 100000);
+
+	/* GPU clamp target offset shifts the curve down (clamped to 6 C), never the guard. */
+	macsmc_hwmon_fans_set_target_offset(hwmon->dev, 4000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_target(hwmon), 96000L);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_limit(hwmon), 100000L);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit_with_slow(hwmon, balanced, 96000, 96000),
+			MACSMC_FAN_BALANCED_CAP_PM);
+	macsmc_hwmon_fans_set_target_offset(hwmon->dev, 20000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_target(hwmon), 94000L);
+	/* Target offset must never raise a lower fan_guard_c target. */
+	fan_guard_c = 60;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_target(hwmon), 60000L);
+	fan_guard_c = 0;
+	macsmc_hwmon_fans_set_target_offset(hwmon->dev, 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_target(hwmon), 100000L);
+}
+
 static void macsmc_fan_test_cooling_owners(struct kunit *test)
 {
 	struct macsmc_fan_test *t = test->priv;
@@ -3031,9 +3664,9 @@ static void macsmc_fan_test_cooling_owners(struct kunit *test)
 	target = t->target[0];
 	KUNIT_ASSERT_GT(test, macsmc_hwmon_fans_request(dev, 200, 0), 0);
 	KUNIT_EXPECT_EQ(test, t->target[0], target);
-	KUNIT_ASSERT_GT(test, macsmc_hwmon_fans_request_manual(dev, 1000, 0), 0);
+	KUNIT_ASSERT_GT(test, macsmc_hwmon_fans_request(dev, 1000, 0), 0);
 	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
-	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request_manual(dev, 0, 0), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(dev, 0, 0), 0);
 	KUNIT_EXPECT_EQ(test, t->target[0], target);
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
 	KUNIT_ASSERT_EQ(test, macsmc_fan_set_state(&cdev, 10), 0);
@@ -3493,6 +4126,8 @@ static void fan_test_run_retry(struct macsmc_fan_test *t)
 	struct delayed_work *watch = &t->hwmon.fan.watch;
 
 	KUNIT_ASSERT_TRUE(t->test, cancel_delayed_work_sync(watch));
+	/* Model MACSMC_FAN_WATCH_MS (2000 ms >> 300 ms TTL) elapsing. */
+	macsmc_hwmon_invalidate_cache(&t->hwmon);
 	macsmc_hwmon_fans_watch(&watch->work);
 }
 
@@ -3919,7 +4554,170 @@ static void macsmc_fan_test_guard_blocks_kernel_partial(struct kunit *test)
 	fan_test_released(test, t);
 }
 
+static void macsmc_fan_test_cache_write_and_guard(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+	unsigned int gen_before;
+	long hottest = 0;
+	long val = 0;
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	fan_test_guard(t);
+
+	/* Populate fan target cache, then verify write invalidates it immediately. */
+	t->target[0] = FAN_TEST_F1350;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_fan,
+						hwmon_fan_target, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 1350L);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].set.cache_valid);
+
+	gen_before = t->hwmon.cache_gen;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	KUNIT_EXPECT_NE(test, t->hwmon.cache_gen, gen_before);
+	KUNIT_EXPECT_FALSE(test, t->fans[0].set.cache_valid);
+	KUNIT_EXPECT_FALSE(test, t->fans[0].now.cache_valid);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_fan,
+						hwmon_fan_target, 0, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 2500L);
+
+	/* Cached guard reads share per-sensor temp entries populated by hwmon reads. */
+	t->temp[0] = FAN_TEST_T60;
+	t->temp[1] = FAN_TEST_T60;
+	macsmc_hwmon_invalidate_cache(&t->hwmon);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_temp,
+						hwmon_temp_input, 1, &val), 0);
+	KUNIT_EXPECT_TRUE(test, t->temps[0].cache_valid);
+	KUNIT_EXPECT_TRUE(test, t->temps[1].cache_valid);
+
+	t->temp[0] = FAN_TEST_T95;
+	scoped_guard(mutex, &t->hwmon.fan.lock) {
+		KUNIT_ASSERT_EQ(test, macsmc_hwmon_guard_hottest(&t->hwmon,
+								 &hottest, true), 0);
+		KUNIT_EXPECT_EQ(test, hottest, 60000L);
+		/* Explicit manual fan writes still read live guard temperature. */
+		KUNIT_ASSERT_EQ(test, macsmc_hwmon_guard_hottest(&t->hwmon,
+								 &hottest, false), 0);
+		KUNIT_EXPECT_EQ(test, hottest, 95000L);
+	}
+
+	t->temp[0] = FAN_TEST_T60;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), 0);
+	fan_test_released(test, t);
+}
+
+/*
+ * A live guard trip triggered while cool readings are still cached within TTL
+ * must not be prematurely released if the watch runs immediately afterwards.
+ */
+static void macsmc_fan_test_guard_hold_no_stale_release(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+	long val = 0;
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	fan_test_guard(t);
+
+	/* Populate fresh cool temperature caches below the 80 C release point. */
+	t->temp[0] = FAN_TEST_T60;
+	t->temp[1] = FAN_TEST_T60;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_temp,
+						hwmon_temp_input, 1, &val), 0);
+	KUNIT_EXPECT_TRUE(test, t->temps[0].cache_valid);
+	KUNIT_EXPECT_TRUE(test, t->temps[1].cache_valid);
+
+	/* Sudden spike trips the guard on a live read during a fan request. */
+	t->temp[0] = FAN_TEST_T95;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
+	fan_test_held(test, t);
+	KUNIT_EXPECT_FALSE(test, t->temps[0].cache_valid);
+	KUNIT_EXPECT_FALSE(test, t->temps[1].cache_valid);
+
+	/*
+	 * Even if another reader repopulates cool cached values while
+	 * guard_hot is active, the watch must read live temperatures before
+	 * releasing the guard.
+	 */
+	t->temp[0] = FAN_TEST_T60;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_temp,
+						hwmon_temp_input, 0, &val), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_read(&dev, hwmon_temp,
+						hwmon_temp_input, 1, &val), 0);
+	KUNIT_EXPECT_TRUE(test, t->temps[0].cache_valid);
+	KUNIT_EXPECT_TRUE(test, t->temps[1].cache_valid);
+	t->temp[0] = FAN_TEST_T95;
+
+	cancel_delayed_work_sync(&t->hwmon.fan.watch);
+	macsmc_hwmon_fans_watch(&t->hwmon.fan.watch.work);
+	fan_test_held(test, t);
+
+	/* Only once live temperature drops below release hysteresis does it clear. */
+	t->temp[0] = FAN_TEST_T79;
+	cancel_delayed_work_sync(&t->hwmon.fan.watch);
+	macsmc_hwmon_fans_watch(&t->hwmon.fan.watch.work);
+	fan_test_released(test, t);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
+}
+
+/*
+ * An AUTO fan that refuses MANUAL with -EIO (while Ftst is 0 at boot or during
+ * post-relock spin-down, or while a sibling fan is still spinning up) must
+ * assert Ftst and poll until MANUAL is accepted.
+ */
+static void macsmc_fan_test_auto_refused_unlocks(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+
+	/* Userspace target with F0Md=AUTO while Ftst=0. */
+	t->auto_needs_unlock = true;
+	t->mode[0] = MACSMC_FAN_MODE_AUTO;
+	t->ftst = 0;
+	t->manual_busy[0] = 2;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	KUNIT_EXPECT_EQ(test, t->ftst, 1);
+	KUNIT_EXPECT_EQ(test, t->ftst_writes, 1);
+	KUNIT_EXPECT_EQ(test, t->mode[0], MACSMC_FAN_MODE_MANUAL);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F2500);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), 0);
+	fan_test_released(test, t);
+
+	/* Guard hold when both fans read AUTO while Ftst=0. */
+	fan_test_guard(t);
+	t->mode[0] = MACSMC_FAN_MODE_AUTO;
+	t->mode[1] = MACSMC_FAN_MODE_AUTO;
+	t->ftst = 0;
+	t->manual_busy[0] = 1;
+	t->manual_busy[1] = 1;
+	t->temp[0] = FAN_TEST_T95;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
+	fan_test_held(test, t);
+	KUNIT_EXPECT_EQ(test, t->ftst, 1);
+	t->temp[0] = FAN_TEST_T60;
+	fan_test_watch(t);
+	fan_test_released(test, t);
+
+	/* Sibling fan in AUTO still busy with -EIO after Ftst=1. */
+	t->auto_needs_unlock = false;
+	t->mode[0] = MACSMC_FAN_MODE_SYSTEM;
+	t->mode[1] = MACSMC_FAN_MODE_SYSTEM;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	t->manual_busy[1] = 2;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 1, 2500), 0);
+	KUNIT_EXPECT_EQ(test, t->mode[1], MACSMC_FAN_MODE_MANUAL);
+	KUNIT_EXPECT_EQ(test, t->target[1], FAN_TEST_F2500);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 1, 0), 0);
+	fan_test_released(test, t);
+}
+
 static struct kunit_case macsmc_fan_test_cases[] = {
+	KUNIT_CASE(macsmc_fan_test_cache_write_and_guard),
+	KUNIT_CASE(macsmc_fan_test_guard_hold_no_stale_release),
 	KUNIT_CASE(macsmc_fan_test_fault_mask),
 	KUNIT_CASE(macsmc_fan_test_stopped_manual_busy),
 	KUNIT_CASE_SLOW(macsmc_fan_test_manual_busy_timeout),
@@ -3964,7 +4762,6 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_relock_readback_fails),
 	KUNIT_CASE_SLOW(macsmc_fan_test_relock_timeout),
 	KUNIT_CASE(macsmc_fan_test_relock_warm_auto),
-	KUNIT_CASE(macsmc_fan_test_manual_only_request),
 	KUNIT_CASE(macsmc_fan_test_no_limit_refuses),
 	KUNIT_CASE(macsmc_fan_test_guard_cool),
 	KUNIT_CASE(macsmc_fan_test_guard_hot_refuses),
@@ -3983,6 +4780,10 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 #if IS_ENABLED(CONFIG_THERMAL)
 	KUNIT_CASE(macsmc_fan_test_cooling_trips),
 	KUNIT_CASE(macsmc_fan_test_cooling_profiles),
+	KUNIT_CASE(macsmc_fan_test_zone_disable),
+	KUNIT_CASE(macsmc_fan_test_ema_time_based),
+	KUNIT_CASE(macsmc_fan_test_kernel_guard),
+	KUNIT_CASE(macsmc_fan_test_balanced_curve_and_offset),
 	KUNIT_CASE(macsmc_fan_test_cooling_owners),
 	KUNIT_CASE(macsmc_fan_test_cooling_guard_pm),
 	KUNIT_CASE(macsmc_fan_test_ramp_down),
@@ -4007,6 +4808,7 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_firmware_reclaim_guard),
 	KUNIT_CASE(macsmc_fan_test_guard_pending_no_relock),
 	KUNIT_CASE(macsmc_fan_test_guard_blocks_kernel_partial),
+	KUNIT_CASE(macsmc_fan_test_auto_refused_unlocks),
 	{}
 };
 

@@ -129,6 +129,17 @@ def mutations(flag, names, base, expect=KILL):
 
 # test file -> [(arguments, expectation)]. '{out}' is a fresh directory.
 ASAHI_TESTS = {
+    'drm-feature-bits-tests.py': [([], PASS)] + mutations(
+        '--mutation', ('aurora-bit33-collision', 'asahi-enum-macro-collision',
+                       'out-of-range', 'nonsingle-bit'), []),
+    'asahi-legacy-cooling-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-cooling-unregister',
+                                   'gate-stats-on-export',
+                                   'ignore-cooling-in-ceiling',
+                                   'allow-nonmonotonic-table',
+                                   'drop-idle-decay',
+                                   'round-up-power-to-state',
+                                   'clobber-sample-owner'), out()),
     'agx-coexistence-tests.py': [([], PASS)],
     'amdgpu-vcn-rlc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-vcn-header-bounds', 'drop-rlc-csb-enomem'), out()),
@@ -833,6 +844,7 @@ ASAHI_TESTS = {
     'agx-stats-busy-tests.py': [([], PASS), (['--negative-control'], PASS)],
     'atc-cio-sleep-tests.py': [(out('--output'), PASS)],
     'pcie-apple-msi-slice-tests.py': [([], PASS)],
+    'pcie-apple-managed-recovery-tests.py': [([], PASS)],
     'pcie-t6050-l2-timeout-tests.py': [([], PASS)] + mutations(
         '--mutation', ('revert-500ms', 'skip-l2-wait'), []),
     'atc-usb3-tests.py': [(out(), PASS), (out() + ['--mutations'], PASS)],
@@ -895,7 +907,13 @@ ASAHI_TESTS = {
     'brcmf-pcie-wowl-dt-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('deep-hot-any-irq', 'deep-hot-kept'), out()),
     'brcmf-pcie-reset-irq-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('remove-irq-after-reset', 'reset-irq-after-reset', 'remove-reset-after-detach'), out()),
+        + mutations('--mutation', ('remove-irq-after-reset', 'reset-irq-after-reset',
+                                   'remove-reset-after-detach', 'remove-no-passive',
+                                   'remove-no-srpwr-release', 'reset-no-pre-passive',
+                                   'reset-no-passive', 'setup-no-retry',
+                                   'setup-retry-absent', 'setup-retry-enomem',
+                                   'remove-no-fw-wait', 'setup-unbind-before-done',
+                                   'reset-no-unbinding-check'), out()),
     'brcmf-ps-nap-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('down-disarms', 'work-unlocked-gate', 'resume-no-write',
                                    'stop-after-teardown'), out()),
@@ -990,6 +1008,7 @@ ASAHI_TESTS = {
     'cio-wake-restart-tests.py': [(out('--output'), PASS)],
     'centauri-wifi-pm-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
+    'centauri-wifi-register-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-bt-arena-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-bt-pm-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
@@ -1016,7 +1035,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('fixed-2f000', 'include-text', 'drop-verify',
                                    'ignore-sram-keep', 'read-u64', 'skip-suspend-health',
                                    'skip-noreply-poll', 'skip-noreply-room',
-                                   'drop-resume-error-latch'), []),
+                                   'drop-resume-error-latch',
+                                   'drop-fast-die-recv-ack', 'wrong-fast-die-ack-opc',
+                                   'drop-fast-die-polled-ack'), []),
     'sio-rpm-issue-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('publish-while-suspended', 'skip-rpm-get',
                                      'drop-tx-pm-early', 'skip-issue-flush',
@@ -1026,6 +1047,9 @@ ASAHI_TESTS = {
                                      'skip-remove-mailbox-off',
                                      'skip-remove-shutdown',
                                      'admit-after-suspend-double-fail',
+                                     'latch-suspend-error',
+                                     'keep-crashed-firmware',
+                                     'skip-suspend-restart',
                                      'ignore-hib-off',
                                      'free-v9-shmem-ignores-hib-off'), out())
         + [(out() + ['--ref', 'a8d2f37caf8953f54470eb4d54bfb21e903846d3'], KILL)],
@@ -1111,7 +1135,9 @@ ASAHI_TESTS = {
     't8103-clpc-dt-tests.py': [(out() + ['--dtc', '{dtc}'], PASS)] + mutations(
         '--mutation', ('drop-clpc-compat', 'drop-generic-compat', 'drop-smc',
                        'wrong-power-key', 'hardcode-lpm-mhz',
-                       'drop-j313-notice', 'spill-other-board'),
+                       'drop-j313-notice', 'spill-other-board',
+                       'drop-gpu-cap', 'drop-j313-lpm-mw',
+                       'wrong-j313-lpm-mw', 'spill-lpm-mw'),
         out() + ['--dtc', '{dtc}']),
     # The old policy always disabled compute preemption.
     'compute-preempt-tests.py': [(out(), PASS),
@@ -1149,8 +1175,11 @@ ASAHI_TESTS = {
                                    'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring',
                                    'early-empty-retire', 'no-compute-recheck',
                                    'ignore-overlap-flag', 'pick-dependent-render',
-                                   'keep-recheck-on-stop', 'keep-pmp-floor-on-failure'), out()),
+                                   'keep-recheck-on-stop', 'keep-pmp-floor-on-failure',
+                                   'charge-stopped-compute', 'charge-stopped-render',
+                                   'drop-ended-compute', 'drop-ended-render'), out()),
     'g15-boot-filled-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    'g15-cluster-layout-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
                                  (out('--output') + ['--ref', 'ede99b3c1990b4a4a8c045fdf627a2bd0f14446a'], PASS)],
@@ -1268,6 +1297,9 @@ ASAHI_TESTS = {
                                    'failed-unnoted', 'succeeded-noted', 'signalled-kept',
                                    'owner-keeps-failures'), []),
     'g17-compute-deadline-tests.py': [([], PASS)],
+    'g17-post-pub-alloc-tests.py': [([], PASS)]
+        + mutations('--mutation', ('vacate-uses-gfp-kernel', 'clear-drops-capacity',
+                                   'published-sources-grows-out'), []),
     'g17-compute-growth-deadline-tests.py': [([], PASS)],
     'g17-render-template-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip_ta_vdm_patch',
@@ -1558,6 +1590,8 @@ ASAHI_TESTS = {
                                    'skip-tiling-prefix', 'skip-compute-resolve',
                                    'skip-eagain-fallback', 'skip-sibling-merge',
                                    'skip-borrowed-sibling', 'skip-tiling-sibling'), []),
+    'g17-m5-fan-boost-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-budget-release-pending',), out()),
     'g17-m5-governor-stop-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-stop-gate', 'drop-ineligible-restore',
                                    'drop-publish-retry'), out()),
@@ -1686,14 +1720,6 @@ ASAHI_TESTS = {
     'isp-preview-flow-tests.py': [([], PASS)],
     'isp-preview-tests.py': [([], PASS)],
     'isp-tests.py': [(['--suite', suite] + out(), PASS) for suite in ['session', 'buffers', 'receive', 'returns', 'queue']] + [(['--suite', suite, '--control', control] + out(), KILL) for suite, controls in [('session', ['send', 'overwrite', 'stop', 'reset']), ('buffers', ['rollback']), ('receive', ['drain']), ('returns', ['address', 'pool', 'duplicate', 'snapshot']), ('queue', ['queue-error'])] for control in controls],
-    'm5-hotspot-fans-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-fans'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-siblings'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-hotspot'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-trip'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-settable'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-provider-check'], KILL),
-                                    (out('--output') + ['--dtc', '{dtc}', '--mutation', 'drop-budget-release-pending'], KILL)],
     'mt7932-association-events-tests.py': [(out(), PASS)],
     'mt7932-connect-result-tests.py': [(out('--output'), PASS)],
     'mt7932-owe-retry-tests.py': [(out(), PASS)],
@@ -1832,6 +1858,9 @@ ASAHI_TESTS = {
     't6050-combo-usb2-role-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-usb2-mode-restart', 'drop-reset-restart',
                                    'drop-device-rollback', 'restart-dp2'), []),
+    't6050-ultra-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('wrong-display', 'wrong-pmic', 'alias-cpu', 'disable-sleep',
+                                   'enable-pmic', 'drop-rtc', 'alias-peripheral', 'alias-gates'), out('--output') + ['--dtc', '{dtc}']),
     't6050-pmu-rtc-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('smc-alarm-overlap', 'drop-pmu-irq', 'drop-rtc-aliases'),
                     out('--output') + ['--dtc', '{dtc}']),
@@ -1844,13 +1873,20 @@ ASAHI_TESTS = {
                                    'drop-sleep-tested', 'drop-pcie-axi2af', 'drop-pmp-dart-dapf'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8103-j313-thermal-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
-        + mutations('--mutation', ('drop-cooling-cells', 'drop-sensor-cells',
+        + mutations('--mutation', ('drop-cooling-cells', 'drop-gpu-cooling-cells',
+                                   'drop-gpu-map', 'wrong-gpu-weight',
+                                   'drop-sensor-cells',
                                    'wrong-sensor-index', 'drop-sustainable-power',
                                    'drop-integral-tc', 'wrong-polling-delay',
                                    'wrong-polling-delay-passive', 'wrong-e-cap',
                                    'spill-other-board', 'drop-soc-die-passive',
                                    'drop-soc-die-hot', 'wrong-soc-die-limits',
                                    'inverted-soc-die-limits'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't8103-j313-hwmon-rails-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-gpu-rail', 'wrong-gpu-label',
+                                   'drop-memory-rail', 'duplicate-key',
+                                   'include-static-budget', 'spill-other-board'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8132-air-pmp-dt-tests.py': [(['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('disable-pmp', 'disable-dcp', 'disable-request'),
@@ -2791,8 +2827,12 @@ def run_all(args, work):
                        check=True, stdout=subprocess.DEVNULL)
         dtc = build / 'scripts/dtc/dtc'
     todo = jobs(work, conf.resolve(), dtc.resolve())
-    if args.only:
+    if args.only is not None:
+        if not args.only.strip():
+            sys.exit('--only requires a non-empty test-name substring')
         todo = [j for j in todo if args.only in j[0]]
+        if not todo:
+            sys.exit(f'no host-test jobs match --only {args.only!r}')
     git_dir = git_retry(work)
     print(f'{len(todo)} runs, {args.jobs} at a time, logs in {work}', flush=True)
     failed = []

@@ -43,6 +43,8 @@ struct sn201202x_test {
 	unsigned int sleeps;
 	int sleep_error;
 	int wakeup_error;
+	/* MODE reads as zeros: the controller is not in a mode the driver knows */
+	bool bad_mode;
 	unsigned int wakeups;
 	bool irq_enabled_at_wakeup;
 	suspend_state_t saved_target;
@@ -109,7 +111,7 @@ static int sn201202x_test_read_cmd(struct spmi_controller *ctrl, u8 opcode, u8 s
 	else if (opcode == SPMI_CMD_READ && addr == 0x1f)
 		buf[0] = TPS_MAX_LEN;
 	else if (opcode == SPMI_CMD_EXT_READ && addr == 0x20 &&
-		 t->selected == TPS_REG_MODE)
+		 t->selected == TPS_REG_MODE && !t->bad_mode)
 		memcpy(buf, "APP ", min(len, 4));
 	else if (opcode == SPMI_CMD_EXT_READ && addr == 0x20 && t->events) {
 		if (t->selected == SN201202X_TEST_INT_EVENT1)
@@ -324,6 +326,56 @@ static void sn201202x_failed_wakeup_test(struct kunit *test)
 	/* Events are handled again once the controller answers. */
 	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
 	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), 0);
+}
+
+static bool sn201202x_test_irq_wake(struct sn201202x_test *t)
+{
+	return irqd_is_wakeup_set(irq_get_irq_data(t->irq));
+}
+
+/* A wakeup source without a sleep event filter: tipd_suspend() arms the event IRQ for wake. */
+static struct sn201202x_test *sn201202x_test_wake_armed_port(struct kunit *test)
+{
+	struct sn201202x_test *t = __sn201202x_test_port(test, false);
+
+	t->sn.cd.tps.wakeup = true;
+	KUNIT_ASSERT_EQ(test, device_init_wakeup(t->dev, true), 0);
+	return t;
+}
+
+static void sn201202x_wake_armed_failed_wakeup_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_wake_armed_port(test);
+	/* Without idle sleep the port keeps the bus's runtime PM reference from its probe */
+	int usage = atomic_read(&t->dev->power.usage_count);
+
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_ASSERT_TRUE(test, sn201202x_test_irq_wake(t));
+	t->wakeup_error = -EIO;
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), -EIO);
+	/* The wake arm is undone and the event interrupt enabled, as after a good resume. */
+	KUNIT_EXPECT_FALSE(test, sn201202x_test_irq_wake(t));
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), usage);
+}
+
+static void sn201202x_wake_armed_bad_mode_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_wake_armed_port(test);
+
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_ASSERT_TRUE(test, sn201202x_test_irq_wake(t));
+	t->bad_mode = true;
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), -ENODEV);
+	KUNIT_EXPECT_FALSE(test, sn201202x_test_irq_wake(t));
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+
+	/* A second sleep cycle stays balanced. */
+	t->bad_mode = false;
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+	KUNIT_EXPECT_FALSE(test, sn201202x_test_irq_wake(t));
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
 }
 
 static void sn201202x_rejected_sleep_test(struct kunit *test)
@@ -2361,6 +2413,8 @@ static void sn201202x_select_irq_test(struct kunit *test)
 static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_cycle_test),
 	KUNIT_CASE(sn201202x_failed_wakeup_test),
+	KUNIT_CASE(sn201202x_wake_armed_failed_wakeup_test),
+	KUNIT_CASE(sn201202x_wake_armed_bad_mode_test),
 	KUNIT_CASE(sn201202x_rejected_sleep_test),
 	KUNIT_CASE(sn201202x_unconfirmed_sleep_test),
 	KUNIT_CASE(sn201202x_unconfirmed_sleep_failed_wakeup_test),

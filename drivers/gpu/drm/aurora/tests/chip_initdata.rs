@@ -37,11 +37,12 @@ mod suite {
             eqs!(spec.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT) => on);
         }
         let compute = |s: &chip::ChipSpec| (s.compute_channels(), s.firmware_cross_waits(),
-            s.compute_visible_completion(), s.firmware_render_cross_waits());
+            s.compute_visible_completion(), s.firmware_render_cross_waits(),
+            s.compute_placement());
         for (id, cnt, var, board, comp) in [
-            (0x0b03_1100, 0x0011_020a, 'S', &chip::M5_J714, (3, true, true, true)),
-            (0x0b04_1100, 0x0011_040a, 'C', &chip::M5_J716C, (1, true, true, true)),
-            (0x0b06_1100, 0x0002_040a, 'D', &chip::M5_J775D, (1, false, false, false)),
+            (0x0b03_1100, 0x0011_020a, 'S', &chip::M5_J714, (3, true, true, true, true)),
+            (0x0b04_1100, 0x0011_040a, 'C', &chip::M5_J716C, (1, true, true, true, true)),
+            (0x0b06_1100, 0x0002_040a, 'D', &chip::M5_J775D, (1, true, true, true, false)),
         ] {
             let s = ok!(chip::select_t6050(id, cnt));
             eqs!((s.chip_id, s.gpu_variant) => (0x6050, var as u32), compute(s) => comp);
@@ -50,7 +51,7 @@ mod suite {
         for spec in chip::CHIPS.iter().filter(|s| s.m5.is_none()) {
             let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS);
             let comp = !spec.is_classic_or_tier3() || spec.is_classic();
-            eqs!(compute(spec) => (1, comp, false, cross));
+            eqs!(compute(spec) => (1, comp, false, cross, false));
         }
         checks!([(0x0b06_1100, 0x0001_040a), (0x0b04_1100, 0x0002_040a), (0x0a04_1100, 0x0001_040a)]
             .iter().all(|&(id, cnt)| chip::select_t6050(id, cnt).is_none()),
@@ -90,7 +91,9 @@ mod suite {
             ok!(chip::lookup_by_id(0x8122)).render_pairs() => 1,
             ok!(chip::lookup_by_id(0x6030)).render_pairs() => 1,
             rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
-            rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
+            rd(true, max.render_pairs()) => 32,
+            rd(false, 1) => queue::sksm_render_slots(false),
+            queue::sksm_render_slots(false) => 36, rd(false, 2) => 32);
         checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments,
             !ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
         /* Every other command set takes exact counts, M5's and later only on two pairs. */
@@ -309,7 +312,8 @@ mod suite {
             let mut data = initdata::InitData {
                 profile: prof, root: mk(&mut root, 0xffff_fc20_0010_8000),
                 region_a: mk(&mut reg_a, ra_va), fwctl: va(0xffff_fc20_0011_8000),
-                log_buf: empty(), bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+                log_buf: empty(), bundle: mk(&mut bundle, bva), sksm_rings: empty(),
+                priv_cluster: mk(&mut priv_c, pva),
                 hwdata_b: empty(), policy: mk(&mut policy, 0xffff_fc20_0012_0000),
                 qos: va(0xffff_fc20_0051_0000), zero_page: va(0xffff_fc20_0052_0000),
                 pb_desc: empty(), page_pool_desc: empty(), comp_ring0: va(0xffff_fc20_0060_0000),
@@ -401,7 +405,7 @@ mod suite {
         let mut data = initdata::InitData {
             profile: prof, root: mk(&mut root, fw_va(0x10_0000)),
             region_a: vb(fw_va(0x10_8000)), fwctl: vb(fw_va(0x11_0000)), log_buf,
-            bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+            bundle: mk(&mut bundle, bva), sksm_rings: e(), priv_cluster: mk(&mut priv_c, pva),
             hwdata_b: mk(&mut hwdata_b, fw_va(0x23_c000)),
             policy: mk(&mut policy, fw_va(0x24_8000)),
             qos: e(), zero_page: e(), pb_desc: e(), page_pool_desc: e(), comp_ring0: e(),
@@ -539,7 +543,7 @@ mod suite {
             let mut data = initdata::InitData {
                 profile: prof, root: mk(&mut root, fw_va(0x10_0000)),
                 region_a: vb(fw_va(0x10_8000)), fwctl: vb(fw_va(0x11_0000)), log_buf,
-                bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+                bundle: mk(&mut bundle, bva), sksm_rings: e(), priv_cluster: mk(&mut priv_c, pva),
                 hwdata_b: mk(&mut hwdata_b, fw_va(0x23_c000)),
                 policy: mk(&mut policy, fw_va(0x24_8000)),
                 qos: e(), zero_page: e(), pb_desc: e(), page_pool_desc: e(), comp_ring0: e(),
@@ -598,6 +602,124 @@ mod suite {
         eqs!(rd64(&root_4, 0) => abi::ROOT_VER_CLASSIC_G16G_27_2);
         check_words!(rd32, &glob_4; 0x0e2c => 3, 0x0e31 => 0, 0x09bc => 40, 0x09c0 => 2);
         check_words!(rd32, &pwr_4; 0x2f34 => 0, 0x6ac8 => 0, 0x62b4 => 0);
+    }
+
+    fn populate_classic_buffers(
+        spec: &'static chip::ChipSpec,
+    ) -> (KVVec<u8>, KVVec<u8>, KVVec<u8>) {
+        use core::ptr::null_mut as nm;
+        let prof = abi::select_profile(spec, None);
+        let mut opp = chip::OppTable::load(nm(), false, 720);
+        /* 11 G16G OPP states: ceiling = (11 - 1).clamp(1, 10) = 10 -> 1000 scaled. */
+        opp.count = 11;
+        let e = initdata::FwBuf::empty;
+        let mk = |v: &mut KVVec<u8>, gpu_va| initdata::FwBuf {
+            cpu: v.as_mut_ptr(), pages_ptr: core::ptr::null(), nr_pages: 0, gpu_va,
+            size: v.len(),
+        };
+        let vb = |gpu_va| initdata::FwBuf { gpu_va, ..e() };
+        let (mut root, mut bundle) = (wire_buf(prof.initdata_root_size), wire_buf(0x8000));
+        let mut priv_c = wire_buf(initdata::CLASSIC_PRIV_CLUSTER_SIZE);
+        let (mut hwdata_b, mut policy) =
+            (wire_buf(spec.classic_layout().power_alloc_bytes), wire_buf(0x4000));
+        let log_buf = initdata::FwBuf {
+            gpu_va: fw_va(0x11_8000), size: initdata::CLASSIC_LOG_BUF_SIZE, ..e()
+        };
+        let mut data = initdata::InitData {
+            profile: prof, root: mk(&mut root, fw_va(0x10_0000)),
+            region_a: vb(fw_va(0x10_8000)), fwctl: vb(fw_va(0x11_0000)), log_buf,
+            bundle: mk(&mut bundle, fw_va(0x12_c000)), sksm_rings: e(),
+            priv_cluster: mk(&mut priv_c, fw_va(0x13_8000)),
+            hwdata_b: mk(&mut hwdata_b, fw_va(0x23_c000)),
+            policy: mk(&mut policy, fw_va(0x24_8000)),
+            qos: e(), zero_page: e(), pb_desc: e(), page_pool_desc: e(), comp_ring0: e(),
+            comp_ring1: e(), lower_uma: vb(fw_va(0x25_0000)),
+            lower_param: vb(fw_va(0x25_c000)),
+            pri_ctrl_state: nm(), sec_ctrl_state: nm(), pri_devctl_ring: nm(),
+            sec_devctl_ring: nm(), event_state: nm(), event_ring: nm(), sec_event_state: nm(),
+            sec_event_ring: nm(), work_states: [nm(); 12], work_rings: [nm(); 12],
+            ready_ctrl_word: nm(), pri_devctl_prod: 0,
+        };
+        initdata::populate_classic_bundle(spec, 0, None, &opp, 10, &mut data);
+        (hwdata_b, bundle, policy)
+    }
+
+    #[test]
+    fn test_classic_t8132_g16g_gpu_telemetry() {
+        let t8132 = ok!(chip::lookup_by_id(0x8132));
+        let pva = fw_va(0x13_8000);
+        let layout = t8132.classic_layout();
+        checks!(t8132.is_classic(), layout.gpu_telemetry.is_some());
+        let telemetry = ok!(layout.gpu_telemetry);
+        checks!(crate::v27_2_abi::sensor_masks_valid(
+            telemetry.inventory, telemetry.inventory, 64, false
+        ));
+        let (hw, bundle, _ra) = populate_classic_buffers(t8132);
+        /* 27.2 G16G telemetry writes only the metrology-chain inventory mask and enable
+         * words; the fast-die sensor masks, fast-die limiter, controller target, POWER
+         * object and clamps stay at their stock values (clamps stay pinned as in stock:
+         * 0x22b0/0x22c8 = 0, 0x22c0/0x22c4 = 100 * ceiling = 1000 for an 11-state OPP
+         * table). */
+        check_words!(rd32, &hw;
+            0x3ba0 => 0x0000_6b79, 0x3ba4 => 0,
+            0x3ba8 => 1,
+            0x2278 => 0, 0x227c => 0, 0x2f28 => 0, 0x2f2c => 0,
+            0x2280 => 0, 0x2288 => 0, 0x229c => 0, 0x22a4 => 0, 0x22b4 => 0,
+            0x22b0 => 0, 0x22c0 => 1000, 0x22c4 => 1000, 0x22c8 => 0,
+            0x22d4 => 0, 0x2f30 => 0, 0x2f34 => 0,
+            0x2284 => 0, 0x6398 => 0, 0x6ac8 => 0,
+            0x63b0 => 0, 0x63b4 => 0, 0x63b8 => 0, 0x63bc => 0,
+            0x7000 => 0);
+        eqs!(rd64(&hw, 0x3b98) => pva + 0x140,
+             rd64(&hw, 0x6340) => 0,
+             rd32(&bundle, 0x3800 + 0xc8) => 0,
+             rd32(&bundle, 0x3800 + 0xcc) => 0,
+             rd32(&bundle, 0x3800 + 0xd8) => 0,
+             rd32(&bundle, 0x3800 + 0xdc) => 0);
+    }
+
+    #[test]
+    fn test_classic_gpu_telemetry_scope_and_validation() {
+        let telemetry = ok!(chip::CLASSIC_LAYOUT_G16G.gpu_telemetry);
+        for layout in [
+            &chip::CLASSIC_LAYOUT_G15G, &chip::CLASSIC_LAYOUT_G15S,
+            &chip::CLASSIC_LAYOUT_G15C, &chip::CLASSIC_LAYOUT_G15D,
+        ] {
+            checks!(layout.gpu_telemetry.is_none());
+        }
+        /* Un-opted and shifted layouts refuse the G16G legacy offsets (0x3b60 would
+         * relocate into G15C/G15D's two-word inventory mask at 0x4bc0). */
+        for layout in [
+            &chip::CLASSIC_LAYOUT_G15G, &chip::CLASSIC_LAYOUT_G15S,
+            &chip::CLASSIC_LAYOUT_G15C, &chip::CLASSIC_LAYOUT_G15D,
+        ] {
+            let mut pwr = ok!(KVVec::from_elem(0xa5u8, 0x8000, GFP_KERNEL));
+            initdata::classic_apply_gpu_telemetry(layout, telemetry, pwr.as_mut_slice());
+            checks!(pwr.iter().all(|&b| b == 0xa5));
+        }
+        /* Invalid inventory masks are refused before any byte is written: the mask must
+         * be non-empty, and die-1 bits are forbidden on this single-die part. */
+        for inventory in [[0u64, 0], [0x6b79, 1]] {
+            let bad = chip::ClassicGpuTelemetry { inventory };
+            let mut pwr = ok!(KVVec::from_elem(0xa5u8, 0x8000, GFP_KERNEL));
+            initdata::classic_apply_gpu_telemetry(
+                &chip::CLASSIC_LAYOUT_G16G, &bad, pwr.as_mut_slice()
+            );
+            checks!(pwr.iter().all(|&b| b == 0xa5));
+        }
+        /* Non-Classic SKSM parts (G16S/T6040, G16C/T6041) never apply the Classic telemetry
+         * words. */
+        for id in [0x6040u32, 0x6041] {
+            let spec = ok!(chip::lookup_by_id(id));
+            checks!(!spec.is_classic(), spec.classic.is_none());
+            let (hw, bundle, _ra) = populate_classic_buffers(spec);
+            check_words!(rd32, &hw;
+                0x3ba0 => 0, 0x3ba4 => 0, 0x3ba8 => 0,
+                0x2278 => 0, 0x2f28 => 0, 0x22d4 => 0);
+            check_words!(rd32, &bundle;
+                0x3800 + 0xc8 => 0, 0x3800 + 0xcc => 0,
+                0x3800 + 0xd8 => 0, 0x3800 + 0xdc => 0);
+        }
     }
 
     #[test]
@@ -743,6 +865,7 @@ mod suite {
                 ..initdata::FwBuf::empty()
             },
             bundle: mk_buf(&mut bundle, bva),
+            sksm_rings: initdata::FwBuf::empty(),
             priv_cluster: mk_buf(&mut priv_c, pva),
             hwdata_b: mk_buf(&mut hwdata_b, 0xffff_fc20_0023_c000),
             policy: mk_buf(&mut policy, 0xffff_fc20_0024_8000),
@@ -1087,6 +1210,7 @@ mod suite {
                 ..initdata::FwBuf::empty()
             },
             bundle: mk_buf(&mut bundle, 0xffff_fc20_0012_c000),
+            sksm_rings: initdata::FwBuf::empty(),
             priv_cluster: mk_buf(&mut priv_c, 0xffff_fc20_0013_8000),
             hwdata_b: mk_buf(&mut hwdata_b, 0xffff_fc20_0023_c000),
             policy: mk_buf(&mut policy, 0xffff_fc20_0024_8000),
@@ -1307,6 +1431,7 @@ mod suite {
                 ..initdata::FwBuf::empty()
             },
             bundle: mk_buf(&mut bundle, 0xffff_fc20_0012_c000),
+            sksm_rings: initdata::FwBuf::empty(),
             priv_cluster: mk_buf(&mut priv_c, 0xffff_fc20_0013_8000),
             hwdata_b: mk_buf(&mut hwdata_b, 0xffff_fc20_0023_c000),
             policy: mk_buf(&mut policy, 0xffff_fc20_0024_8000),
@@ -1615,13 +1740,24 @@ mod suite {
     fn test_demand_effort_chips() {
         let base = ok!(chip::lookup_by_id(0x8140));
         for ver in [[26, 6, 2], [27, 2, 0]] {
-            assert!(!chip::select_sksm_for_fw(base, ver).has_demand_effort());
+            let spec = chip::select_sksm_for_fw(base, ver);
+            assert!(!spec.has_demand_effort());
+            assert!(!spec.has_split_effort_hold());
         }
-        for id in [0x6050, 0x8142] {
-            assert!(ok!(chip::lookup_by_id(id)).has_demand_effort());
+        for id in [0x6050, 0x8142, 0x8152] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(spec.has_demand_effort());
+            assert!(spec.has_split_effort_hold());
         }
-        for id in [0x6040, 0x6041, 0x8132] {
-            assert!(!ok!(chip::lookup_by_id(id)).has_demand_effort());
+        for id in [0x6040, 0x6041] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(!spec.has_demand_effort());
+            assert!(spec.has_split_effort_hold());
+        }
+        for id in [0x8132, 0x8103] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(!spec.has_demand_effort());
+            assert!(!spec.has_split_effort_hold());
         }
     }
 
@@ -1802,6 +1938,10 @@ mod suite {
             core::ptr::eq(by_id, j813),
             j813.is_m5_family(), j704.is_m5_family(),
             j813.is_j813_forms(), j704.is_j813_forms(),
+            queue::sksm_ta_waits_all_queue_compute(j813),
+            queue::sksm_ta_waits_all_queue_compute(j704),
+            !queue::sksm_ta_waits_all_queue_compute(ok!(chip::lookup_by_id(0x6050))),
+            !queue::sksm_ta_waits_all_queue_compute(ok!(chip::lookup_by_id(0x8140))),
             !j813.has_sksm_gtp_slices(), !j704.has_sksm_gtp_slices(),
             j813.firmware_cross_waits(), j813.firmware_render_cross_waits(),
             j704.firmware_cross_waits(), j704.firmware_render_cross_waits(),
@@ -1891,7 +2031,8 @@ mod suite {
             let mut data = initdata::InitData {
                 profile: prof, root: mk(&mut root, 0xffff_fc20_0000_0000),
                 region_a: mk(&mut reg_a, ra_va), fwctl: va(0xffff_fc20_0011_8000),
-                log_buf: empty(), bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+                log_buf: empty(), bundle: mk(&mut bundle, bva), sksm_rings: empty(),
+                priv_cluster: mk(&mut priv_c, pva),
                 hwdata_b: empty(), policy: mk(&mut policy, 0xffff_fc20_0012_0000),
                 qos: va(0xffff_fc20_0051_0000), zero_page: va(0xffff_fc20_0052_0000),
                 pb_desc: empty(), page_pool_desc: empty(), comp_ring0: va(0xffff_fc20_0060_0000),

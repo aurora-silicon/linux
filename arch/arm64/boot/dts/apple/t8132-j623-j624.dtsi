@@ -109,6 +109,8 @@
 	};
 };
 
+#include "t8132-gpu-temp.dtsi"
+
 &avd_dart {
 	status = "okay";
 };

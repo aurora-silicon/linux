@@ -604,7 +604,9 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 			    (dp_data.status & DP_STATUS_HPD_STATE) &&
 			    (cd321x->dp_status & DP_STATUS_HPD_STATE);
 
-		if (cd321x->state_valid && cd321x->state.alt == cd321x->port_altmode_dp &&
+		/* A display that waits is sent again: the route may have taken it since. */
+		if (cd321x->state_valid && cd321x->display_route_active &&
+		    cd321x->state.alt == cd321x->port_altmode_dp &&
 		    cd321x->state.mode == mode && cd321x->dp_conf == dp_data.conf)
 			send = cd321x_dp_send(cd321x->dp_status, dp_data.status, hpd_pulse);
 		else
@@ -636,7 +638,7 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 		}
 		ret = cd321x_mux_set(cd321x, held);
 		*display_busy = cd321x_display_taken(ret);
-		if (!ret) {
+		if (!ret || *display_busy) {
 			cd321x->dp_status = dp_data.status;
 			cd321x->dp_conf = dp_data.conf;
 		}
@@ -656,16 +658,21 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 out:
 	/* Clear data since it's no longer used after typec_mux_set and points to the stack */
 	cd321x->state.data = NULL;
-	cd321x->state_valid = !ret;
-	if (ret) {
+	/*
+	 * A display that waits keeps its DP state: the PHY is set, and the DCP
+	 * route starts the display on its own later, without telling the port.
+	 * What the partner reports from then on is a change to that state.
+	 */
+	cd321x->state_valid = !ret || *display_busy;
+	if (*display_busy) {
+		/* The DCP route says which display waits; USB goes on. */
+		dev_dbg(tps->dev, "Type-C display waits for a free pipeline: %d\n", ret);
+	} else if (ret) {
 		/* The mux may have changed before the switch failed. */
 		cd321x->state = old_state;
 		/* A provider that is not ready yet asks for a retry. */
 		if (ret == -EAGAIN)
 			dev_dbg(tps->dev, "Type-C connection deferred\n");
-		/* The DCP route says which display waits; USB goes on. */
-		else if (cd321x_display_taken(ret))
-			dev_dbg(tps->dev, "Type-C display waits for a free pipeline: %d\n", ret);
 		else
 			cd321x_mux_failed(cd321x, "failed to configure Type-C connection", ret,
 					  *held);
@@ -680,7 +687,8 @@ out:
 /*
  * SN201202x with a display route in use and HPD staying high: pass on what
  * only the DP status showed since the last update, as the edge the final
- * state hides. The normal update that follows sends the final state.
+ * state hides. The normal update that follows sends the final state. A
+ * display that waited when it was last sent counts: it may run by now.
  *  - HPD went low: the display behind the converter was unplugged, and
  *    maybe another one plugged in. Send HPD low first, so that the display
  *    is released and read anew.
@@ -716,7 +724,8 @@ static int cd321x_dp_sid_replay(struct cd321x *cd321x,
  * SN201202x: the display route in use is about to go (unplug, a new partner,
  * or the partner leaving DP). Tell it HPD is low first, while the PHY still
  * runs the link, so that the display is released and its link taken down
- * before the PHY stops. The update that follows moves the PHY.
+ * before the PHY stops. The update that follows moves the PHY. A display that
+ * waited when it was last sent counts here too: it may run by now.
  */
 static int cd321x_dp_release_first(struct cd321x *cd321x, bool *held)
 {
@@ -724,8 +733,8 @@ static int cd321x_dp_release_first(struct cd321x *cd321x, bool *held)
 	struct typec_mux_state state;
 	int ret;
 
-	if (!cd321x_uses_dp_sid(&cd321x->tps) || !cd321x->display_route_active ||
-	    !cd321x->state_valid || cd321x->state.alt != cd321x->port_altmode_dp ||
+	if (!cd321x_uses_dp_sid(&cd321x->tps) || !cd321x->state_valid ||
+	    cd321x->state.alt != cd321x->port_altmode_dp ||
 	    !(cd321x->dp_status & DP_STATUS_HPD_STATE))
 		return 0;
 	dp_data.status = cd321x->dp_status & ~(DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD);
@@ -934,7 +943,6 @@ static void cd321x_update_work(struct work_struct *work)
 	bool dp_mode_changed = cd321x_dp_mode_changed(st.data_status,
 						       st.data_status_changed);
 	bool dp_connected = st.data_status & TPS_DATA_STATUS_DP_CONNECTION;
-	bool dp_route_was_active = cd321x->display_route_active;
 	struct cd321x_dp_update dp = {
 		.data_status = st.data_status,
 		.changed = st.data_status_changed,
@@ -1009,8 +1017,7 @@ static void cd321x_update_work(struct work_struct *work)
 		dp.irq_hpd |= st.dp_sid_irq;
 
 	/* The display goes before anything else on the port changes. */
-	if (dp_route_was_active &&
-	    (!new_connected || was_disconnected || !dp_connected || dp_mode_changed)) {
+	if (!new_connected || was_disconnected || !dp_connected || dp_mode_changed) {
 		ret = cd321x_dp_release_first(cd321x, &held);
 		if (ret)
 			goto retry;
@@ -1161,8 +1168,7 @@ static void cd321x_update_work(struct work_struct *work)
 		typec_altmode_update_active(tps->partner_altmode_dp, dp_connected);
 
 	/* Update the TypeC MUX/PHY state */
-	if (dp_route_was_active && dp_connected && !was_disconnected && !dp_mode_changed &&
-	    st.dp_sid_event) {
+	if (dp_connected && !was_disconnected && !dp_mode_changed && st.dp_sid_event) {
 		ret = cd321x_dp_sid_replay(cd321x, &st, &display_busy, &held);
 		if (ret && !display_busy)
 			goto retry;
@@ -1617,19 +1623,27 @@ retry:
  */
 #define CD321X_SLEEP_SSPS_LIMIT_MS	1000
 
+/* From here to the port's resume, a worker that gets the port lock leaves the port alone. */
+static void cd321x_gate(struct cd321x *cd321x)
+{
+	struct tps6598x *tps = &cd321x->tps;
+
+	lockdep_assert_held(&tps->lock);
+	cd321x_pm_prepare(&cd321x->pm);
+	tipd_boot_order_done(tps);
+	cd321x->state_valid = false;
+	cd321x->wake_apply = false;
+	cd321x->ssps_s3_sent = false;
+	cd321x->sleep_plug = tps->status & TPS_STATUS_PLUG_PRESENT;
+}
+
 static int cd321x_prepare(struct tps6598x *tps)
 {
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 	int ret = 0;
 
-	scoped_guard(mutex, &tps->lock) {
-		cd321x_pm_prepare(&cd321x->pm);
-		tipd_boot_order_done(tps);
-		cd321x->state_valid = false;
-		cd321x->wake_apply = false;
-		cd321x->ssps_s3_sent = false;
-		cd321x->sleep_plug = tps->status & TPS_STATUS_PLUG_PRESENT;
-	}
+	scoped_guard(mutex, &tps->lock)
+		cd321x_gate(cd321x);
 	/* Gate scheduling first; no worker may be drained under its mutex. */
 	cancel_delayed_work_sync(&cd321x->resume_work);
 	cancel_delayed_work_sync(&cd321x->update_work);
@@ -1833,11 +1847,11 @@ static void cd321x_rearm_work(struct work_struct *work)
 	cd321x_rearm_debug_link(cd321x);
 }
 
-static void cd321x_complete(struct tps6598x *tps)
+static void cd321x_complete_locked(struct cd321x *cd321x)
 {
-	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	struct tps6598x *tps = &cd321x->tps;
 
-	guard(mutex)(&tps->lock);
+	lockdep_assert_held(&tps->lock);
 	/*
 	 * The cut was a cold reset of this controller's firmware: its interrupt mask and power
 	 * state are back at their defaults, so set them up again whether or not an event comes.
@@ -1889,10 +1903,11 @@ static void cd321x_complete(struct tps6598x *tps)
 	 */
 	if (apple_sleep_debug_link_was_cut(tps->dev))
 		cd321x->rearm_pending = true;
-	if (cd321x->rearm_pending && !pm_dark_wake()) {
+	if (cd321x->rearm_pending) {
 		cd321x->rearm_tries = 0;
 		cd321x->rearm_resets = 0;
-		cd321x_rearm_debug_link(cd321x);
+		if (!pm_dark_wake())
+			cd321x_rearm_debug_link(cd321x);
 	}
 	if (cd321x_pm_resume(&cd321x->pm)) {
 		/* Not after a dark wake, which sleeps again at once, or a controller set up again */
@@ -1900,6 +1915,12 @@ static void cd321x_complete(struct tps6598x *tps)
 				     !cd321x->pm.setup_pending;
 		mod_delayed_work(system_freezable_wq, &cd321x->resume_work, 0);
 	}
+}
+
+static void cd321x_complete(struct tps6598x *tps)
+{
+	guard(mutex)(&tps->lock);
+	cd321x_complete_locked(container_of(tps, struct cd321x, tps));
 }
 
 static int cd321x_setup_read_state(void *ctx, u8 *state)
@@ -2255,7 +2276,7 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 	bool plug, power;
 	u64 event = 0;
-	u32 status;
+	u32 status, changed;
 	int ret;
 
 	if (tps->sleep_event && tps->sleep_event(tps))
@@ -2293,10 +2314,14 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 	if (!tps6598x_read_status(tps, &status))
 		goto err_lost;
 
-	/* A plug event can arrive without separate power or data updates. */
-	plug = (event & APPLE_CD_REG_INT_PLUG_EVENT) ||
-	       ((status ^ tps->status) & TPS_STATUS_PLUG_PRESENT);
-	power = plug || (event & CD321X_INT_POWER_EVENTS);
+	/*
+	 * A plug or role change can show up in STATUS before the event
+	 * for the corresponding register. Do not pair the new Type-C role
+	 * with the old USB role or power contract in the queued update.
+	 */
+	changed = status ^ tps->status;
+	plug = (event & APPLE_CD_REG_INT_PLUG_EVENT) || (changed & TPS_STATUS_PLUG_PRESENT);
+	power = plug || (changed & TPS_STATUS_PORTROLE) || (event & CD321X_INT_POWER_EVENTS);
 	if (power && !tps->data->read_power_status(tps))
 		goto err_lost;
 
@@ -2310,7 +2335,7 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 		}
 	}
 
-	if ((plug && (status & TPS_STATUS_PLUG_PRESENT)) ||
+	if (((plug || (changed & TPS_STATUS_DATAROLE)) && (status & TPS_STATUS_PLUG_PRESENT)) ||
 	    (event & (APPLE_CD_REG_INT_DATA_STATUS_UPDATE |
 		      (tipd_apple_irq_mask(tps) & SN201202X_INT_DP_SID_UPDATE)))) {
 		if (!tps->data->read_data_status(tps))
@@ -2451,7 +2476,7 @@ static int cd321x_tbt_notify(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
-/* ACIO -> USB role -> PHY SAFE, before tasks freeze. */
+/* ACIO -> USB role -> PHY SAFE, of a port that cd321x_gate() keeps its workers off. */
 static int cd321x_session_stop(struct cd321x *cd, bool sleep)
 {
 	struct tps6598x *tps = &cd->tps;
@@ -2463,10 +2488,7 @@ static int cd321x_session_stop(struct cd321x *cd, bool sleep)
 	bool active;
 	int ret;
 
-	ret = cd321x_prepare(tps);
-	if (ret)
-		return ret;
-	guard(mutex)(&tps->lock);
+	lockdep_assert_held(&tps->lock);
 	active = cd->state.mode == TYPEC_MODE_USB4 ||
 		 cd->state.alt == cd->port_altmode_tbt;
 	ret = typec_thunderbolt_switch_set(cd->tbt_switch, &data);
@@ -2485,57 +2507,94 @@ static int cd321x_session_stop(struct cd321x *cd, bool sleep)
 	return ret;
 }
 
-static void cd321x_session_restore(struct cd321x *cd)
+static void cd321x_session_work(struct work_struct *work)
 {
+	struct cd321x *cd = container_of(work, struct cd321x, session_work);
 	struct typec_thunderbolt_switch_data data = {
 		.state = TYPEC_THUNDERBOLT_SWITCH_WAKE,
 	};
 
-	scoped_guard(mutex, &cd->tps.lock) {
-		typec_thunderbolt_switch_set(cd->tbt_switch, &data);
-		if (cd->session_closed) {
-			atomic_set(&cd->restore_event, 1);
-			cd->session_closed = false;
-		}
+	guard(mutex)(&cd->tps.lock);
+	/* Or the next sleep has stopped the session again: that sleep's end restores it. */
+	if (!READ_ONCE(cd->session_restore) || cd->pm.phase == CD321X_PM_REMOVED)
+		return;
+	WRITE_ONCE(cd->session_restore, false);
+
+	typec_thunderbolt_switch_set(cd->tbt_switch, &data);
+	cd321x_complete_locked(cd);
+	/* The port may have been read since the resume, while the switch was still closed. */
+	if (cd->session_closed) {
+		cd->session_closed = false;
+		atomic_set(&cd->restore_event, 1);
+		mod_delayed_work(system_freezable_wq, &cd->resume_work, 0);
 	}
-	cd321x_complete(&cd->tps);
 }
 
+static void cd321x_session_restore(struct cd321x *cd)
+{
+	WRITE_ONCE(cd->session_restore, true);
+	queue_work(system_freezable_wq, &cd->session_work);
+}
+
+/* Before tasks freeze, with the port lock held. Returns the notifier's answer. */
+static int cd321x_session_sleep(struct cd321x *cd)
+{
+	int ret;
+
+	/*
+	 * Only a switch that asked for it is stopped from here, and only
+	 * for a sleep that powers it off: s2idle and freeze keep it up.
+	 */
+	if (!typec_thunderbolt_switch_sleep_stop(cd->tbt_switch))
+		return NOTIFY_DONE;
+
+	/* The last sleep's restore, if it is still queued, must not undo this stop. */
+	WRITE_ONCE(cd->session_restore, false);
+	cd321x_gate(cd);
+	ret = cd321x_session_stop(cd, true);
+	/* The PM core skips our POST_SUSPEND after a failed PREPARE. */
+	if (ret)
+		cd321x_session_restore(cd);
+	else
+		cd->session_pm_armed = true;
+	return notifier_from_errno(ret);
+}
+
+/* How long a sleep that has to stop the port waits for a worker that is changing it */
+#define CD321X_SLEEP_BUSY_MS	1000
+
+/*
+ * The notifier chain must never wait for good for the port lock, or for a worker that takes
+ * it. A worker holds the lock while it waits for the locks of the USB devices on the port, or
+ * disconnects them itself, and the disconnect of a device whose driver has a PM notifier
+ * (r8152, every Bluetooth adapter) waits in unregister_pm_notifier() for this chain to end.
+ * So a sleep that has to stop the port and finds it busy for too long is refused, and
+ * everything that follows a sleep is left to work.
+ */
 VISIBLE_IF_KUNIT int cd321x_session_pm(struct notifier_block *nb, unsigned long event, void *unused)
 {
 	struct cd321x *cd = container_of(nb, struct cd321x, session_pm);
-	int ret;
+	int locked, ret;
 
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
-		/*
-		 * Only a switch that asked for it is stopped from here, and only
-		 * for a sleep that powers it off: s2idle and freeze keep it up.
-		 */
-		scoped_guard(mutex, &cd->tps.lock)
-			cd->session_pm_armed =
-				typec_thunderbolt_switch_sleep_stop(cd->tbt_switch);
-		if (!cd->session_pm_armed)
+		if (!READ_ONCE(cd->tbt_pd_ordered))
 			return NOTIFY_DONE;
-		ret = cd321x_session_stop(cd, true);
-		if (ret) {
-			cd321x_session_restore(cd);
-			/* The PM core skips our POST_SUSPEND after a failed PREPARE. */
-			cd->session_pm_armed = false;
+		if (read_poll_timeout(mutex_trylock, locked, locked, 1000,
+				      CD321X_SLEEP_BUSY_MS * USEC_PER_MSEC, false, &cd->tps.lock)) {
+			dev_info(cd->tps.dev, "refusing system sleep: the port is busy\n");
+			return notifier_from_errno(-EBUSY);
 		}
-		return notifier_from_errno(ret);
+		ret = cd321x_session_sleep(cd);
+		mutex_unlock(&cd->tps.lock);
+		return ret;
 	case PM_POST_SUSPEND:
 		if (cd->session_pm_armed)
 			cd321x_session_restore(cd);
 		cd->session_pm_armed = false;
-		if (!pm_dark_wake()) {
-			guard(mutex)(&cd->tps.lock);
-			if (cd->rearm_pending) {
-				cd->rearm_tries = 0;
-				cd->rearm_resets = 0;
-				cd321x_rearm_debug_link(cd);
-			}
-		}
+		/* The work checks whether a link is to be rearmed. A retry that waits stays put. */
+		if (!pm_dark_wake())
+			queue_delayed_work(system_freezable_wq, &cd->rearm_work, 0);
 		break;
 	}
 	return NOTIFY_OK;
@@ -2584,6 +2643,7 @@ VISIBLE_IF_KUNIT void cd321x_stop_work(struct cd321x *cd321x)
 							     &cd321x->tbt_notifier);
 		cd321x->tbt_notifier_registered = false;
 	}
+	cancel_work_sync(&cd321x->session_work);
 	cancel_delayed_work_sync(&cd321x->resume_work);
 	cancel_delayed_work_sync(&cd321x->update_work);
 	cancel_delayed_work_sync(&cd321x->rearm_work);
@@ -2700,6 +2760,8 @@ static void cd321x_tbt_attach_work(struct work_struct *work)
 	scoped_guard(mutex, &tps->lock) {
 		cd321x->tbt_switch = sw;
 		cd321x->tbt_notifier_registered = true;
+		WRITE_ONCE(cd321x->tbt_pd_ordered,
+			   typec_thunderbolt_switch_pd_ordered_stop(sw));
 	}
 	typec_thunderbolt_switch_put(old);
 	dev_info(tps->dev, "USB4/Thunderbolt router bound%s, reapplying the cable state\n",
@@ -2753,6 +2815,7 @@ static void cd321x_shutdown(struct tps6598x *tps)
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 
 	disable_work_sync(&cd321x->tbt_attach_work);
+	disable_work_sync(&cd321x->session_work);
 	disable_delayed_work_sync(&cd321x->resume_work);
 	disable_delayed_work_sync(&cd321x->update_work);
 	disable_delayed_work_sync(&cd321x->rearm_work);
@@ -2765,6 +2828,7 @@ VISIBLE_IF_KUNIT void cd321x_init_work(struct cd321x *cd321x)
 	INIT_DELAYED_WORK(&cd321x->resume_work, cd321x_resume_work);
 	INIT_DELAYED_WORK(&cd321x->rearm_work, cd321x_rearm_work);
 	INIT_WORK(&cd321x->tbt_attach_work, cd321x_tbt_attach_work);
+	INIT_WORK(&cd321x->session_work, cd321x_session_work);
 	atomic_set(&cd321x->link_event, 0);
 	atomic_set(&cd321x->ready_event, 0);
 	atomic_set(&cd321x->restore_event, 0);
@@ -2831,6 +2895,7 @@ cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 		ret = PTR_ERR(cd321x->tbt_switch);
 		goto err_put_mux;
 	}
+	cd321x->tbt_pd_ordered = typec_thunderbolt_switch_pd_ordered_stop(cd321x->tbt_switch);
 
 	/*
 	 * A fixed host can register its SuperSpeed root after the mux provider.
@@ -3709,7 +3774,11 @@ VISIBLE_IF_KUNIT void tipd_shutdown_usb4(struct tps6598x *tps)
 		ordered = typec_thunderbolt_switch_pd_ordered_stop(cd->tbt_switch);
 	if (!ordered)
 		return;
-	ret = cd321x_session_stop(cd, false);
+	ret = cd321x_prepare(tps);
+	if (!ret) {
+		guard(mutex)(&tps->lock);
+		ret = cd321x_session_stop(cd, false);
+	}
 	if (ret)
 		dev_err(tps->dev, "USB4 shutdown incomplete: %d\n", ret);
 }

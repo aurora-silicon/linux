@@ -791,6 +791,10 @@ int dcp_typec_route_prepare(struct typec_mux_dev *mux,
 	port->applied_valid = false;
 	port->dp_wanted = false;
 	port->dp_hpd = false;
+	if (port->dpms_off_unplug_held) {
+		port->dpms_off_unplug_held = false;
+		cancel_delayed_work(&port->dpms_off_unplug_wq);
+	}
 	/* HPD absence alone is not proof of a completed firmware shutdown. */
 	if (dcp_is_retained_external(dcp)) {
 		scoped_guard(mutex, &dcp->external_lock) {
@@ -1052,6 +1056,99 @@ static int dcp_typec_unplug(void *ctx)
 	return dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
 }
 
+static int dcp_typec_hpd_low_locked(struct apple_dcp_typec_port *port)
+{
+	struct apple_dcp *dcp = port->owner->dcp;
+	int ret;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (port->dpms_off_unplug_held) {
+		port->dpms_off_unplug_held = false;
+		cancel_delayed_work(&port->dpms_off_unplug_wq);
+	}
+	if (port->hpd || dcp->typec_cable_connected ||
+	    (dcp->typec_connector && dcp->typec_connector->connected)) {
+		ret = dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
+		/* H17P external pipes keep their own stop recovery, as before. */
+		if (ret && !dcp_is_retained_external(dcp))
+			return ret;
+	}
+	/*
+	 * Desktop 26.x, firmware 27, and 14.7 native external pipes
+	 * can have fewer Type-C pipelines than USB-C ports. A sink
+	 * that went away while the port stays in DP alt mode (a dock
+	 * whose monitor was unplugged) must give back the pipeline,
+	 * its crossbar and the PHY, or a display on another port is
+	 * refused as busy. The route is taken again when HPD returns.
+	 */
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+	    dcp_is_v14_7_external(dcp) ||
+	    dcp_t6041_ext_v27(dcp) ||
+	    dcp_t8142_ext(dcp)) {
+		port->preferred_route = port->owner;
+		port->hpd = false;
+		/*
+		 * Not waiting for a pipeline either until HPD returns:
+		 * the pipeline just freed must not route this port again.
+		 */
+		port->dp_hpd = false;
+		ret = dcp_typec_route_deactivate(port->owner);
+		if (ret)
+			return ret;
+		port->owner = NULL;
+
+		/* The hybrid went back to a live HDMI display. */
+		if (dcp->hdmi_hpd && dcp->active && !READ_ONCE(dcp->hdmi_yielded) &&
+		    gpiod_get_value_cansleep(dcp->hdmi_hpd))
+			dcp_dptx_connect(dcp, 0);
+		dcp_typec_pipeline_freed();
+	}
+	return 0;
+}
+
+/*
+ * A direct DP-alt unplug held while the CRTC was powered off
+ * (dcp_typec_route_apply()): HPD stayed low past DCP_TYPEC_OFF_UNPLUG_MS, so
+ * the display is genuinely gone. Complete the unplug and route teardown.
+ */
+void dcp_typec_off_unplug_work(struct work_struct *work)
+{
+	struct apple_dcp_typec_port *port =
+		container_of(to_delayed_work(work), struct apple_dcp_typec_port,
+			     dpms_off_unplug_wq);
+	struct apple_dcp_typec_route *owner;
+	struct apple_dcp *dcp;
+	int ret;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!port->dpms_off_unplug_held)
+		return;
+	if (time_before(jiffies, port->dpms_off_unplug_deadline)) {
+		mod_delayed_work(system_dfl_wq, &port->dpms_off_unplug_wq,
+				 port->dpms_off_unplug_deadline - jiffies);
+		return;
+	}
+	port->dpms_off_unplug_held = false;
+	owner = port->owner;
+	if (!owner || owner->tunnel || port->dp_hpd || !port->dp_wanted)
+		return;
+	dcp = owner->dcp;
+	if (READ_ONCE(dcp->ext_dead) || !READ_ONCE(dcp->typec_cable_connected))
+		return;
+
+	dev_info(dcp->dev, "Type-C display unplugged while its CRTC was off\n");
+	ret = dcp_typec_hpd_low_locked(port);
+	if (ret) {
+		port->applied_valid = false;
+		return;
+	}
+	if (port->owner) {
+		port->hpd = false;
+		if (dcp_typec_keep_order())
+			dcp_typec_rebalance_locked(NULL, 0);
+	}
+}
+
 static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				 struct typec_mux_state *state)
 {
@@ -1120,47 +1217,49 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 	/* did the pairing pass count this port's direct stream so far? */
 	was_counted = port->dp_wanted && port->dp_hpd;
 
+	if (port->dpms_off_unplug_held && (hpd || !is_dp)) {
+		port->dpms_off_unplug_held = false;
+		cancel_delayed_work(&port->dpms_off_unplug_wq);
+	}
+
+	/*
+	 * Direct DP-alt sink whose CRTC is powered off (DPMS standby): many
+	 * monitors drop HPD briefly as they enter power-save, or the port
+	 * controller replays a coalesced HPD-low/high bounce. Hold off unplug
+	 * and route teardown for DCP_TYPEC_OFF_UNPLUG_MS so a standby bounce
+	 * does not disconnect and immediately reconnect DPTX while the CRTC
+	 * stays off.
+	 */
+	if (is_dp && port->owner && !port->owner->tunnel &&
+	    READ_ONCE(port->owner->dcp->typec_crtc_off) &&
+	    READ_ONCE(port->owner->dcp->typec_cable_connected)) {
+		if (!hpd) {
+			port->dp_wanted = true;
+			port->dp_hpd = false;
+			if (!port->dpms_off_unplug_held) {
+				dev_dbg(port->owner->dcp->dev,
+					"holding HPD-low unplug on powered-off Type-C output\n");
+				port->dpms_off_unplug_held = true;
+				port->dpms_off_unplug_deadline =
+					jiffies + msecs_to_jiffies(DCP_TYPEC_OFF_UNPLUG_MS);
+				queue_delayed_work(system_dfl_wq,
+						   &port->dpms_off_unplug_wq,
+						   msecs_to_jiffies(DCP_TYPEC_OFF_UNPLUG_MS));
+			}
+		} else {
+			port->dp_wanted = true;
+			port->dp_hpd = true;
+			port->hpd = true;
+		}
+		port->applied_valid = true;
+		return 0;
+	}
+
 	/* Keep a direct route until DCP acknowledges release of its display. */
 	if (!hpd && port->owner && !port->owner->tunnel) {
-		struct apple_dcp *dcp = port->owner->dcp;
-
-		if (port->hpd || dcp->typec_cable_connected ||
-		    (dcp->typec_connector && dcp->typec_connector->connected)) {
-			ret = dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
-			/* H17P external pipes keep their own stop recovery, as before. */
-			if (ret && !dcp_is_retained_external(dcp))
-				return ret;
-		}
-		/*
-		 * Desktop 26.x, firmware 27, and 14.7 native external pipes
-		 * can have fewer Type-C pipelines than USB-C ports. A sink
-		 * that went away while the port stays in DP alt mode (a dock
-		 * whose monitor was unplugged) must give back the pipeline,
-		 * its crossbar and the PHY, or a display on another port is
-		 * refused as busy. The route is taken again when HPD returns.
-		 */
-		if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-		    dcp_is_v14_7_external(dcp) ||
-		    dcp_t6041_ext_v27(dcp) ||
-		    dcp_t8142_ext(dcp)) {
-			port->preferred_route = port->owner;
-			port->hpd = false;
-			/*
-			 * Not waiting for a pipeline either until HPD returns:
-			 * the pipeline just freed must not route this port again.
-			 */
-			port->dp_hpd = false;
-			ret = dcp_typec_route_deactivate(port->owner);
-			if (ret)
-				return ret;
-			port->owner = NULL;
-
-			/* The hybrid went back to a live HDMI display. */
-			if (dcp->hdmi_hpd && dcp->active && !READ_ONCE(dcp->hdmi_yielded) &&
-			    gpiod_get_value_cansleep(dcp->hdmi_hpd))
-				dcp_dptx_connect(dcp, 0);
-			dcp_typec_pipeline_freed();
-		}
+		ret = dcp_typec_hpd_low_locked(port);
+		if (ret)
+			return ret;
 	}
 
 	if (!is_dp) {

@@ -21,6 +21,7 @@
 #include <linux/platform_device.h>
 #include <linux/of_device.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/sleep-ans.h>
 #include <linux/suspend.h>
 #include <linux/watchdog.h>
 
@@ -101,6 +102,8 @@ struct apple_wdt {
 	void __iomem *reconfig;
 	void __iomem *deadline;	/* optional SMC AP deadline */
 	unsigned long clk_rate;
+	bool managed_armed;
+	u32 managed_route, managed_bite, managed_bark;
 	bool wd1_hib_backstop;
 	bool hib_backstop;
 	/* the backstop is a live SMC deadline that probe found, see apple_wdt_ping() */
@@ -281,7 +284,7 @@ static int apple_wdt_start(struct watchdog_device *wdd)
 {
 	struct apple_wdt *wdt = to_apple_wdt(wdd);
 
-	if (apple_wdt_sleep_owned(wdd->parent))
+	if (READ_ONCE(wdt->managed_armed) || apple_wdt_sleep_owned(wdd->parent))
 		return 0;
 
 	apple_wdt_start_hw(wdt);
@@ -348,6 +351,9 @@ static int apple_wdt_ping(struct watchdog_device *wdd)
 {
 	struct apple_wdt *wdt = to_apple_wdt(wdd);
 	u32 cur_off;
+
+	if (READ_ONCE(wdt->managed_armed))
+		return 0;
 
 	/*
 	 * Next to an SMC deadline the everyday watchdog is WD1 and a sleep's
@@ -900,6 +906,99 @@ static int apple_wdt_resume(struct device *dev)
 	return 0;
 }
 
+/* Called during the noirq window, after the normal watchdog suspend.
+ * Never displace another owner. The normal resume restarts a running
+ * watchdog after the suspend callback has restored the stopped state.
+ */
+static bool apple_wdt_managed_route(u32 route)
+{
+	return (route & (APPLE_WDT_RECONFIG_MASK | APPLE_WDT_RECONFIG_HALT | BIT(17))) ==
+		APPLE_WDT_RECONFIG_WD2;
+}
+
+static int apple_wdt_managed(void *data, enum apple_managed_wd_step step, u32 *route, u32 *count)
+{
+	struct apple_wdt *wdt = data;
+	void __iomem *regs = wdt->regs;
+	u32 limit = apple_wdt_timeout_ticks(wdt, 60);
+	u32 ctrl, first;
+
+	if (!irqs_disabled() || !wdt->reconfig || wdt->deadline ||
+	    apple_wdt_sleep_owned(wdt->wdd.parent))
+		return -EPERM;
+	*route = readl(wdt->reconfig);
+	ctrl = readl(regs + APPLE_WDT_WD2_CTRL);
+	if (step == APPLE_MANAGED_WD_RETURN) {
+		if (!wdt->managed_armed || !apple_sleep_managed_owner() ||
+		    !apple_wdt_managed_route(*route) ||
+		    ctrl != (APPLE_WDT_CTRL_IRQ_EN | APPLE_WDT_CTRL_RESET_EN) ||
+		    readl(regs + APPLE_WDT_WD2_BITE_TIME) != limit ||
+		    readl(regs + APPLE_WDT_WD2_BARK_TIME) != limit / 4 * 3)
+			return -EIO;
+		*count = readl(regs + APPLE_WDT_WD2_CUR_TIME);
+		/* CPUs and storage have returned. A slow device resume must
+		 * not turn a successful wake into a watchdog reset.
+		 */
+		writel(0, regs + APPLE_WDT_WD2_CTRL);
+		if (readl(regs + APPLE_WDT_WD2_CTRL))
+			return -EIO;
+		writel(wdt->managed_bark, regs + APPLE_WDT_WD2_BARK_TIME);
+		writel(wdt->managed_bite, regs + APPLE_WDT_WD2_BITE_TIME);
+		apple_wdt_write_ap_config(wdt, wdt->managed_route);
+		WRITE_ONCE(wdt->managed_armed, false);
+		if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
+			apple_wdt_start_hw(wdt);
+		return 0;
+	}
+	if (step == APPLE_MANAGED_WD_CHECK) {
+		if (!wdt->managed_armed || !apple_wdt_managed_route(*route) ||
+		    ctrl != APPLE_WDT_CTRL_IRQ_EN ||
+		    readl(regs + APPLE_WDT_WD2_BARK_TIME) != limit)
+			return -EIO;
+		first = readl(regs + APPLE_WDT_WD2_CUR_TIME);
+		udelay(100);
+		*count = readl(regs + APPLE_WDT_WD2_CUR_TIME);
+		return *count > first && *count < limit / 2 ? 0 : -ETIMEDOUT;
+	}
+	if (step == APPLE_MANAGED_WD_OFF) {
+		if (!wdt->managed_armed)
+			return -EINVAL;
+		*count = readl(regs + APPLE_WDT_WD2_CUR_TIME);
+		writel(0, regs + APPLE_WDT_WD2_CTRL);
+		if (readl(regs + APPLE_WDT_WD2_CTRL) & APPLE_WDT_CTRL_IRQ_EN)
+			return -EIO;
+		writel(wdt->managed_bark, regs + APPLE_WDT_WD2_BARK_TIME);
+		writel(wdt->managed_bite, regs + APPLE_WDT_WD2_BITE_TIME);
+		apple_wdt_write_ap_config(wdt, wdt->managed_route);
+		wdt->managed_armed = false;
+		return readl(wdt->reconfig) == wdt->managed_route &&
+		       apple_wdt_managed_route(*route) && ctrl == APPLE_WDT_CTRL_IRQ_EN &&
+		       *count < limit ? 0 : -EIO;
+	}
+	if (step != APPLE_MANAGED_WD_ARM || ctrl || wdt->managed_armed || !limit ||
+	    wdt->wdd.max_hw_heartbeat_ms < 60000 ||
+	    (*route & (BIT(17) | APPLE_WDT_RECONFIG_HALT)) ||
+	    readl(regs + APPLE_WDT_WD1_CTRL) & APPLE_WDT_CTRL_RESET_EN)
+		return -EBUSY;
+	wdt->managed_route = *route;
+	wdt->managed_bite = readl(regs + APPLE_WDT_WD2_BITE_TIME);
+	wdt->managed_bark = readl(regs + APPLE_WDT_WD2_BARK_TIME);
+	wdt->managed_armed = true;
+	apple_wdt_wd2_arm(wdt, limit);
+	*route = readl(wdt->reconfig);
+	first = readl(regs + APPLE_WDT_WD2_CUR_TIME);
+	udelay(100);
+	*count = readl(regs + APPLE_WDT_WD2_CUR_TIME);
+	if (!apple_wdt_managed_route(*route) || *count <= first || *count >= limit / 2 ||
+	    readl(regs + APPLE_WDT_WD2_CTRL) != APPLE_WDT_CTRL_IRQ_EN ||
+	    readl(regs + APPLE_WDT_WD2_BARK_TIME) != limit ||
+	    readl(regs + APPLE_WDT_WD2_BITE_TIME) != U32_MAX) {
+		apple_wdt_managed(wdt, APPLE_MANAGED_WD_OFF, route, count);
+		return -EIO;
+	}
+	return 0;
+}
+
 static int apple_wdt_suspend(struct device *dev)
 {
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
@@ -921,6 +1020,13 @@ static int apple_wdt_suspend(struct device *dev)
 
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		apple_wdt_stop(&wdt->wdd);
+	if (apple_sleep_managed_ans()) {
+		int ret = apple_sleep_managed_wd_register(wdt, apple_wdt_managed);
+
+		if (ret)
+			apple_wdt_resume(dev);
+		return ret;
+	}
 
 	return 0;
 }

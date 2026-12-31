@@ -539,6 +539,7 @@ int snd_soc_suspend(struct device *dev)
 
 		snd_pcm_suspend_all(rtd->pcm);
 	}
+	dpcm_suspend_prepared(card);
 
 	snd_soc_card_suspend_pre(card);
 

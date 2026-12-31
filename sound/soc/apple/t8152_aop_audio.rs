@@ -1264,6 +1264,36 @@ impl T8152AopAudio {
         self.run(svc)
     }
 
+    /// The PCM `info` flags of a front-end on `svc`, without pause and resume
+    /// where every prepare starts a fresh serializer: the jack, and the
+    /// speakers when a sense ring is in use. The slots line up only then, and
+    /// a paused DMA restarted mid-frame would shift them. After a system
+    /// sleep the serializer is stopped as well, and the jack codec, reset by
+    /// the sleep, sets its clocks up for a capture only at a prepare.
+    fn fe_info(&self, svc: &Service, info: u32) -> u32 {
+        if svc.restart_on_prepare || (ptr::eq(svc, &self.spkr) && self.sense_ring.is_some()) {
+            info & !(bindings::SNDRV_PCM_INFO_PAUSE | bindings::SNDRV_PCM_INFO_RESUME)
+        } else {
+            info
+        }
+    }
+
+    /// A system sleep with the jack open: the sleep gates the serializer
+    /// leaves under a running service, so stop it first. The next prepare
+    /// starts it again. A failed stop leaves the service marked running, and
+    /// that prepare then stops it before it starts it.
+    fn jack_suspend(&self) {
+        for svc in [&self.cout, &self.cin] {
+            if !svc.running.load(Relaxed) {
+                continue;
+            }
+            match self.set_power(svc, POWER_STATE_PW0) {
+                Ok(()) => svc.running.store(false, Relaxed),
+                Err(e) => dev_err!(self.dev, "{}: pw0 failed: {:?}\n", svc.name, e),
+            }
+        }
+    }
+
     fn shutdown(&self, svc: &Service) {
         if svc.running.load(Relaxed) {
             if let Err(e) = self.set_power(svc, POWER_STATE_PW0) {
@@ -1436,6 +1466,18 @@ static HW_CFG_T6050: HwConfig = HwConfig {
     ap_leap: false,
 };
 
+/// J873s / J775c / J775d (T6050 desktop): one amplifier in one 32-bit slot,
+/// nothing sent back; the firmware powers the MCA leaves as on the other
+/// T6050 boards. Selected by `apple,speaker-amps = <1>` on the audio node.
+static HW_CFG_T6050_1AMP: HwConfig = HwConfig {
+    spkr_channels: 1,
+    sense_channels: 2,
+    sense_formats: FORMATS,
+    sense_ring: false,
+    ap_mca: false,
+    ap_leap: false,
+};
+
 /// J815 (MacBook Air 15-inch, M5): the same T8142 speaker stream with six
 /// amplifiers (ADT audio-speaker reg: 6 slots, mask 0x3f; 12 sense words,
 /// mask 0xfff), in ADT speaker-config order: left woofer 1, right woofer 1,
@@ -1449,6 +1491,18 @@ static HW_CFG_T8142_6AMP: HwConfig = HwConfig {
     ap_mca: true,
     ap_leap: true,
 };
+
+fn select_hw_cfg(base: &'static HwConfig, amps: Option<u32>) -> Result<&'static HwConfig> {
+    match amps {
+        None => Ok(base),
+        Some(1) if ptr::eq(base, &HW_CFG_T8152) => Ok(&HW_CFG_T8152),
+        Some(4) if ptr::eq(base, &HW_CFG_T8142) => Ok(&HW_CFG_T8142),
+        Some(6) if ptr::eq(base, &HW_CFG_T8142) => Ok(&HW_CFG_T8142_6AMP),
+        Some(1) if ptr::eq(base, &HW_CFG_T6050) => Ok(&HW_CFG_T6050_1AMP),
+        Some(6) if ptr::eq(base, &HW_CFG_T6050) => Ok(&HW_CFG_T6050),
+        Some(_) => Err(EINVAL),
+    }
+}
 
 /// # Safety
 ///
@@ -1706,14 +1760,10 @@ unsafe extern "C" fn asoc_pcm_open(
             bindings::dma_release_channel(chan);
         }
         data.service_put(svc);
-    } else if fe == 1 && playback && data.sense_ring.is_some() {
-        // The playback slots line up only when prepare starts a fresh
-        // serializer: a paused DMA restarted mid-frame would shift them.
+    } else {
         // SAFETY: `dmaengine_open` initialized the runtime above.
-        unsafe {
-            (*(*substream).runtime).hw.info &=
-                !(bindings::SNDRV_PCM_INFO_PAUSE | bindings::SNDRV_PCM_INFO_RESUME);
-        }
+        let hw = unsafe { &mut (*(*substream).runtime).hw };
+        hw.info = data.fe_info(svc, hw.info);
     }
     ret
 }
@@ -2064,7 +2114,9 @@ unsafe extern "C" fn be_shutdown(
 /// Called by ASoC on this driver's registered component.
 unsafe extern "C" fn asoc_suspend(component: *mut bindings::snd_soc_component) -> i32 {
     // SAFETY: by the caller's contract.
-    match unsafe { component_data(component) }.spkr_suspend() {
+    let data = unsafe { component_data(component) };
+    data.jack_suspend();
+    match data.spkr_suspend() {
         Ok(()) => 0,
         Err(e) => e.to_errno(),
     }
@@ -2671,23 +2723,20 @@ impl platform::Driver for T8152AopAudioDriver {
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let dev = ARef::<device::Device>::from(pdev.as_ref());
-        let mut cfg: &'static HwConfig = info.copied().unwrap_or(&HW_CFG_T8152);
-        // A machine whose speaker stream has more amplifiers than its SoC's
-        // default says so in its DT. Only shapes this driver knows are
-        // accepted: the firmware's stream must match the PCM exactly.
-        if let Some(amps) = dev
+        let base_cfg: &'static HwConfig = info.copied().unwrap_or(&HW_CFG_T8152);
+        // A machine whose speaker stream differs from its SoC's default says
+        // so in its DT. Only shapes this driver knows are accepted: the
+        // firmware's stream must match the PCM exactly.
+        let amps = dev
             .fwnode()
-            .and_then(|n| n.property_read::<u32>(c_str!("apple,speaker-amps")).optional())
-        {
-            cfg = match (amps, ptr::eq(cfg, &HW_CFG_T8142)) {
-                (4, true) => &HW_CFG_T8142,
-                (6, true) => &HW_CFG_T8142_6AMP,
-                _ => {
-                    dev_err!(dev, "unsupported apple,speaker-amps {}\n", amps);
-                    return Err(EINVAL);
-                }
-            };
-        }
+            .and_then(|n| n.property_read::<u32>(c_str!("apple,speaker-amps")).optional());
+        let cfg = match select_hw_cfg(base_cfg, amps) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                dev_err!(dev, "unsupported apple,speaker-amps {:?}\n", amps);
+                return Err(e);
+            }
+        };
         // SAFETY: this is a service device the AOP core registered.
         let adata = unsafe { <dyn AOP>::from_child(pdev.as_ref()) }?;
         // SAFETY: the AOP core sets the child's platform data to its EPIC service.
@@ -2847,6 +2896,10 @@ module_platform_driver! {
 #[kunit_tests(snd_soc_apple_t8152_aop_audio)]
 mod tests {
     use super::*;
+    use kernel::{
+        faux,
+        soc::apple::aop::{FakehidListener, ReportListener, SourceRing},
+    };
 
     const fn frames_ns(frames: u64) -> i64 {
         (frames * NSEC_PER_SEC / SENSE_RATE) as i64
@@ -3397,5 +3450,242 @@ mod tests {
             Ok(true)
         );
         assert_eq!(raises.get(), 3);
+    }
+
+    /// Stands in for the AOP firmware's audio service: takes every power
+    /// request, unless told to refuse them, and notes it.
+    #[pin_data]
+    struct FakeAop {
+        /// The device and the state of each request, in order.
+        #[pin]
+        requests: Mutex<KVec<(u32, u32)>>,
+        refuse: AtomicFlag,
+    }
+
+    impl FakeAop {
+        fn new() -> Result<Arc<Self>> {
+            Arc::pin_init(
+                pin_init!(FakeAop {
+                    requests <- new_mutex!(KVec::new()),
+                    refuse: AtomicFlag::new(false),
+                }),
+                GFP_KERNEL,
+            )
+        }
+
+        fn take_requests(&self) -> KVec<(u32, u32)> {
+            mem::take(&mut *self.requests.lock())
+        }
+    }
+
+    type SetPower = AudioSetDeviceProp<PowerRequest>;
+
+    impl AOP for FakeAop {
+        fn calibrate_motion(
+            &self,
+            _svc: &EPICService,
+            _write: &mut dyn FnMut() -> Result,
+        ) -> Result {
+            Err(ENODEV)
+        }
+        fn epic_call(&self, _svc: &EPICService, _subtype: u16, msg: &[u8]) -> Result<u32> {
+            if le_u32(msg, mem::offset_of!(SetPower, calltype))? != CALLTYPE_AUDIO_SET_PROP {
+                return Ok(0);
+            }
+            if self.refuse.load(Relaxed) {
+                return Err(ETIMEDOUT);
+            }
+            let dev_id = le_u32(msg, mem::offset_of!(SetPower, dev_id))?;
+            let state = mem::offset_of!(SetPower, data) + mem::offset_of!(PowerRequest, state);
+            self.requests
+                .lock()
+                .push((dev_id, le_u32(msg, state)?), GFP_KERNEL)?;
+            Ok(0)
+        }
+        /// The power state: always the one last asked for.
+        fn epic_call_ret(
+            &self,
+            _svc: &EPICService,
+            _subtype: u16,
+            _msg: &[u8],
+            ret_len: usize,
+        ) -> Result<(u32, KVec<u8>)> {
+            let state = self.requests.lock().last().ok_or(ENODEV)?.1;
+            let mut reply = KVec::from_elem(0u8, ret_len, GFP_KERNEL)?;
+            reply[4..8].copy_from_slice(&state.to_le_bytes());
+            Ok((0, reply))
+        }
+        fn add_fakehid_listener(
+            &self,
+            _svc: EPICService,
+            _listener: Arc<dyn FakehidListener>,
+        ) -> Result<()> {
+            Err(ENODEV)
+        }
+        fn remove_fakehid_listener(&self, _svc: &EPICService) -> bool {
+            false
+        }
+        fn add_report_listener(
+            &self,
+            _svc: EPICService,
+            _subtype: u16,
+            _listener: Arc<dyn ReportListener>,
+        ) -> Result<()> {
+            Err(ENODEV)
+        }
+        fn remove_report_listener(&self, _svc: &EPICService, _subtype: u16) -> bool {
+            false
+        }
+        fn source_ring(
+            &self,
+            _dev: &device::Device<device::Bound>,
+            _size: usize,
+        ) -> Result<Arc<SourceRing>> {
+            Err(ENODEV)
+        }
+        fn bound_ring(
+            &self,
+            _dev: &device::Device<device::Bound>,
+            _size: usize,
+            _bind: &mut dyn FnMut(u64, u64) -> Result<()>,
+        ) -> Result<Arc<SourceRing>> {
+            Err(ENODEV)
+        }
+        fn remove(&self) {}
+    }
+
+    fn fake_audio(
+        dev: &device::Device,
+        aop: &Arc<FakeAop>,
+        cfg: &'static HwConfig,
+    ) -> Result<Arc<T8152AopAudio>> {
+        let adata: Arc<dyn AOP> = aop.clone();
+        let sense_ring = cfg
+            .sense_ring
+            .then(|| SenseRing::new(cfg.sense_channels as usize * 2));
+        Arc::pin_init(
+            pin_init!(T8152AopAudio {
+                dev: dev.into(),
+                adata,
+                service: EPICService {
+                    channel: 0,
+                    endpoint: 0,
+                },
+                cout <- Service::new(from_fourcc(b"cout"), "cout", true),
+                cin <- Service::new(from_fourcc(b"cin "), "cin", true),
+                spkr <- Service::new(from_fourcc(b"spkr"), "spkr", false),
+                spkr_state <- new_mutex!(SpkrState::new()),
+                sense_ring,
+                mca: KVec::new(),
+                cfg,
+                hpai <- Service::new(from_fourcc(b"hpai"), "hpai", false),
+                leap: KVec::new(),
+                hpai_want_run: AtomicFlag::new(false),
+                hpai_gate: CaptureGate::new("hpai", apple_t8152_hpai_indicator_set),
+                hpai_start_work <- new_work!("T8152AopAudio::hpai_start_work"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// The jack's playback and headset microphone are open when the system
+    /// sleeps: the card's suspend stops both services, and the prepare after
+    /// the wake starts each of them once.
+    #[test]
+    fn jack_stops_for_a_sleep_and_prepare_restarts_it() -> Result {
+        const COUT: u32 = from_fourcc(b"cout");
+        const CIN: u32 = from_fourcc(b"cin ");
+
+        let reg = faux::Registration::new(c"t8152-aop-audio-kunit-sleep", None)?;
+        let aop = FakeAop::new()?;
+        let data = fake_audio(reg.as_ref().as_ref(), &aop, &HW_CFG_T8142)?;
+        let asoc = AsocContext::new(data.clone())?;
+        // SAFETY: all-zero is a valid `snd_soc_component`; `asoc_suspend`
+        // only follows its driver pointer.
+        let mut component: KBox<bindings::snd_soc_component> =
+            KBox::new(unsafe { mem::zeroed() }, GFP_KERNEL)?;
+        component.driver = &asoc.component;
+
+        for svc in [&data.cout, &data.cin] {
+            data.startup(svc)?;
+            data.prepare(svc)?;
+        }
+        aop.take_requests();
+
+        // SAFETY: the component's driver is this driver's descriptor.
+        assert_eq!(unsafe { asoc_suspend(&mut *component) }, 0);
+        assert_eq!(
+            aop.take_requests()[..],
+            [(COUT, POWER_STATE_PW0), (CIN, POWER_STATE_PW0)]
+        );
+        data.prepare(&data.cout)?;
+        data.prepare(&data.cin)?;
+        assert_eq!(
+            aop.take_requests()[..],
+            [(COUT, POWER_STATE_PWRD), (CIN, POWER_STATE_PWRD)]
+        );
+
+        // A stop the firmware did not take is made up for by the prepare.
+        data.shutdown(&data.cin);
+        aop.take_requests();
+        aop.refuse.store(true, Relaxed);
+        // SAFETY: as above.
+        assert_eq!(unsafe { asoc_suspend(&mut *component) }, 0);
+        aop.refuse.store(false, Relaxed);
+        data.prepare(&data.cout)?;
+        assert_eq!(
+            aop.take_requests()[..],
+            [(COUT, POWER_STATE_PW0), (COUT, POWER_STATE_PWRD)]
+        );
+
+        // Nothing is open: the sleep asks the firmware for nothing.
+        data.shutdown(&data.cout);
+        aop.take_requests();
+        // SAFETY: as above.
+        assert_eq!(unsafe { asoc_suspend(&mut *component) }, 0);
+        assert!(aop.take_requests().is_empty());
+        Ok(())
+    }
+
+    /// Only a stream that keeps its serializer across a prepare may be paused,
+    /// or resumed after a sleep, without one.
+    #[test]
+    fn streams_that_restart_on_prepare_do_not_resume() -> Result {
+        const RESUMES: u32 = bindings::SNDRV_PCM_INFO_PAUSE | bindings::SNDRV_PCM_INFO_RESUME;
+        const INFO: u32 = bindings::SNDRV_PCM_INFO_MMAP | RESUMES;
+
+        let reg = faux::Registration::new(c"t8152-aop-audio-kunit-info", None)?;
+        let aop = FakeAop::new()?;
+        for (cfg, spkr_resumes) in [(&HW_CFG_T8142, false), (&HW_CFG_T8152, true)] {
+            let data = fake_audio(reg.as_ref().as_ref(), &aop, cfg)?;
+            for (fe, playback, resumes) in
+                [(0, true, false), (0, false, false), (1, true, spkr_resumes)]
+            {
+                let svc = data.fe_service(fe, playback).ok_or(ENODEV)?;
+                let want = if resumes { INFO } else { INFO & !RESUMES };
+                assert_eq!(data.fe_info(svc, INFO), want);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn select_hw_cfg_speaker_amps() {
+        assert!(ptr::eq(select_hw_cfg(&HW_CFG_T6050, None).unwrap(), &HW_CFG_T6050));
+        assert!(ptr::eq(select_hw_cfg(&HW_CFG_T6050, Some(6)).unwrap(), &HW_CFG_T6050));
+        let t6050_1 = select_hw_cfg(&HW_CFG_T6050, Some(1)).unwrap();
+        assert!(ptr::eq(t6050_1, &HW_CFG_T6050_1AMP));
+        assert_eq!(t6050_1.spkr_channels, 1);
+        assert!(!t6050_1.sense_ring);
+        assert!(!t6050_1.ap_mca);
+        assert!(!t6050_1.ap_leap);
+        assert_eq!(select_hw_cfg(&HW_CFG_T6050, Some(4)).err(), Some(EINVAL));
+
+        assert!(ptr::eq(select_hw_cfg(&HW_CFG_T8142, Some(4)).unwrap(), &HW_CFG_T8142));
+        assert!(ptr::eq(select_hw_cfg(&HW_CFG_T8142, Some(6)).unwrap(), &HW_CFG_T8142_6AMP));
+        assert_eq!(select_hw_cfg(&HW_CFG_T8142, Some(1)).err(), Some(EINVAL));
+
+        assert!(ptr::eq(select_hw_cfg(&HW_CFG_T8152, Some(1)).unwrap(), &HW_CFG_T8152));
+        assert_eq!(select_hw_cfg(&HW_CFG_T8152, Some(6)).err(), Some(EINVAL));
     }
 }
