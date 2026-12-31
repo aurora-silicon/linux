@@ -29,6 +29,7 @@ names = (
     "apple_dart_sleep_tlb_idle",
     "apple_dart_sleep_idle",
     "apple_dart_sleep_power_off",
+    "apple_dart_sleep_write_back",
     "apple_dart_sleep_power_restore",
 )
 actual = "\n".join(extract(name) for name in names)

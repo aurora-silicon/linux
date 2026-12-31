@@ -386,56 +386,38 @@ fail:
 }
 EXPORT_SYMBOL_GPL(apple_dart_sleep_power_off);
 
-/* Called after parent and port clocks, while PERST and endpoint BME stay held. */
-int apple_dart_sleep_power_restore(struct apple_dart_sleep *sleep)
+/* Every register of a DART that is off or was reset, its streams last. */
+static int apple_dart_sleep_write_back(struct apple_dart_sleep_state *s)
 {
-	struct apple_dart_sleep_state *s;
-	struct apple_dart *dart;
-	struct dart_power_state *p;
+	struct apple_dart *dart = s->dart;
+	struct dart_power_state *p = &s->power;
 	u32 protect, lock;
 	bool locked;
-	int ret = apple_dart_sleep_valid(sleep);
+	int ret;
 
-	if (ret)
-		return ret;
-	s = sleep->private;
-	dart = s->dart;
-	p = &s->power;
-	if (in_interrupt() || irqs_disabled() || !sleep->sealed || sleep->verified ||
-	    !s->power_off || !p->valid || !READ_ONCE(dart->commands_gated) ||
-	    !READ_ONCE(dart->sleep_closed))
-		return -EPERM;
 	ret = apple_dart_sleep_gapf(s, s->gapf_on);
 	if (ret)
-		goto fail;
+		return ret;
 	for (unsigned int i = 0; i < BITS_TO_U32(dart->num_streams); i++)
-		if (apple_dart_readl(dart, dart->hw->enable_streams + 4 * i)) {
-			ret = -EBUSY;
-			goto fail;
-		}
-	if (dart_power_fault_pending(dart->regs, p)) {
-		ret = -EBUSY;
-		goto fail;
-	}
+		if (apple_dart_readl(dart, dart->hw->enable_streams + 4 * i))
+			return -EBUSY;
+	if (dart_power_fault_pending(dart->regs, p))
+		return -EBUSY;
 	protect = apple_dart_readl(dart, DART_T8110_PROTECT);
 	lock = apple_dart_readl(dart, DART_T8110_PROTECT_LOCK);
 	locked = protect & lock & BIT(0);
 	if ((lock & GENMASK(4, 3)) != (p->lock & GENMASK(4, 3)) ||
-	    !!(apple_dart_readl(dart, 0x4) & BIT(2)) != p->has_tz) {
-		ret = -EUCLEAN;
-		goto fail;
-	}
+	    !!(apple_dart_readl(dart, 0x4) & BIT(2)) != p->has_tz)
+		return -EUCLEAN;
 	dart_power_mask_errors(dart->regs, true);
 	ret = dart_power_write(dart->regs, 0x210, p->diag);
 	if (ret)
-		goto fail;
+		return ret;
 	if (p->has_tz)
 		for (unsigned int i = 0; i < DART_POWER_TZ_WORDS; i++)
 			if ((apple_dart_readl(dart, dart_power_tz[i].offset) &
-			     dart_power_tz[i].mask) != p->tz[i]) {
-				ret = -EUCLEAN;
-				goto fail;
-			}
+			     dart_power_tz[i].mask) != p->tz[i])
+				return -EUCLEAN;
 	for (unsigned int i = 0; i < DART_POWER_TUNABLES; i++) {
 		bool apf_locked = dart_power_tunables[i].offset >= 0x300 &&
 				  (protect & lock & BIT(2));
@@ -444,7 +426,7 @@ int apple_dart_sleep_power_restore(struct apple_dart_sleep *sleep)
 					dart_power_tunables[i].mask, p->tunable[i],
 					locked || apf_locked);
 		if (ret)
-			goto fail;
+			return ret;
 	}
 	for (unsigned int sid = 0; sid < dart->num_streams; sid++) {
 		ret = dart_power_config(dart->regs, DART_TCR(dart, sid), ~0U,
@@ -452,18 +434,41 @@ int apple_dart_sleep_power_restore(struct apple_dart_sleep *sleep)
 			      dart_power_config(dart->regs, DART_TTBR(dart, sid, 0), ~0U,
 						s->ttbr[sid][0], locked);
 		if (ret)
-			goto fail;
+			return ret;
 	}
 	ret = dart_power_flush(dart->regs, false)				    ?:
 		      dart_power_config(dart->regs, 0x228, ~0U, p->pair[0], locked) ?:
 		      dart_power_config(dart->regs, 0x22c, ~0U, p->pair[1], locked);
 	if (ret)
-		goto fail;
+		return ret;
 	dart_power_mask_errors(dart->regs, false);
 	for (unsigned int i = 0; i < BITS_TO_U32(dart->num_streams); i++) {
 		ret = dart_power_write(dart->regs, dart->hw->enable_streams + 4 * i, s->enabled[i]);
 		if (ret)
-			goto fail;
+			return ret;
+	}
+	return 0;
+}
+
+/* Called after parent and port clocks, while PERST and endpoint BME stay held. */
+int apple_dart_sleep_power_restore(struct apple_dart_sleep *sleep)
+{
+	struct apple_dart_sleep_state *s;
+	struct apple_dart *dart;
+	int ret = apple_dart_sleep_valid(sleep);
+
+	if (ret)
+		return ret;
+	s = sleep->private;
+	dart = s->dart;
+	if (in_interrupt() || irqs_disabled() || !sleep->sealed || sleep->verified ||
+	    !s->power_off || !s->power.valid || !READ_ONCE(dart->commands_gated) ||
+	    !READ_ONCE(dart->sleep_closed))
+		return -EPERM;
+	ret = apple_dart_sleep_write_back(s);
+	if (ret) {
+		sleep->result = ret;
+		return ret;
 	}
 	dma_wmb();
 	sleep->verified = true;
@@ -472,9 +477,6 @@ int apple_dart_sleep_power_restore(struct apple_dart_sleep *sleep)
 	/* Mapping writers acquire the same completed restore through this gate. */
 	smp_store_release(&dart->sleep_closed, false);
 	return 0;
-fail:
-	sleep->result = ret;
-	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_dart_sleep_power_restore);
 
