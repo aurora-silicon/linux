@@ -612,7 +612,7 @@ struct ave_params {
 	u32 bit_depth; /* zero also means the existing 8-bit API */
 	u32 initial_qp; /* CQ only; bit-rate modes use 26 */
 	bool speed; /* prioritize encoding speed over quality */
-	bool vui_color; /* emit HEVC SPS VUI signal-type and colour description */
+	bool vui_color; /* emit SPS VUI signal-type and colour description */
 	u8 vui_primaries; /* ITU-T H.273 colour_primaries */
 	u8 vui_transfer; /* ITU-T H.273 transfer_characteristics */
 	u8 vui_matrix; /* ITU-T H.273 matrix_coeffs */

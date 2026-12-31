@@ -135,7 +135,7 @@ u32 ave_cq_initial_qp(u32 quality)
 	return ave_cq_qp[min(quality, 100U)];
 }
 
-/* Map V4L2 colorimetry to ITU-T H.273 / H.265 Table E.3..E.5 VUI codes. */
+/* Map V4L2 colorimetry to ITU-T H.273 / H.264 / H.265 VUI codes. */
 static u8 ave_vui_primaries(enum v4l2_colorspace colorspace)
 {
 	switch (colorspace) {
@@ -223,7 +223,7 @@ void ave_sess_fill_vui(const struct ave_ctx *ctx, struct ave_params *p)
 	p->vui_matrix = 0;
 	p->vui_full_range = 0;
 
-	if (p->codec != AVE_CODEC_HEVC || !ctx->colorimetry_set ||
+	if (!ctx->colorimetry_set ||
 	    ctx->src_fmt.colorspace == V4L2_COLORSPACE_DEFAULT)
 		return;
 
