@@ -70,6 +70,12 @@ def compile_dtb(tree, output, dtc, board, mutation):
 
     if mutation == "drop-cooling-cells":
         text += "\n&cpu_p0 { /delete-property/ #cooling-cells; };\n"
+    elif mutation == "drop-gpu-cooling-cells":
+        text += "\n&gpu { /delete-property/ #cooling-cells; };\n"
+    elif mutation == "drop-gpu-map" and board == "t8103-j313":
+        text += "\n/ { thermal-zones { soc-die-thermal { cooling-maps { /delete-node/ map2; }; }; }; };\n"
+    elif mutation == "wrong-gpu-weight" and board == "t8103-j313":
+        text += "\n/ { thermal-zones { soc-die-thermal { cooling-maps { map2 { contribution = <512>; }; }; }; }; };\n"
     elif mutation == "drop-sensor-cells" and board == "t8103-j313":
         text += "\n&smc_hwmon { /delete-property/ #thermal-sensor-cells; };\n"
     elif mutation == "wrong-sensor-index" and board == "t8103-j313":
@@ -112,11 +118,11 @@ def compile_dtb(tree, output, dtc, board, mutation):
 
 
 def check_cpu_cooling_cells(dtb):
-    for label in E_CPUS + P_CPUS:
-        cpu = symbol(dtb, label)
-        cells = tuple(int(v) for v in fdtget(dtb, cpu, "#cooling-cells", "u"))
+    for label in E_CPUS + P_CPUS + ("gpu",):
+        node = symbol(dtb, label)
+        cells = tuple(int(v) for v in fdtget(dtb, node, "#cooling-cells", "u"))
         if cells != (2,):
-            raise AssertionError(f"{dtb.name}: {cpu}/#cooling-cells={cells}, expected (2,)")
+            raise AssertionError(f"{dtb.name}: {node}/#cooling-cells={cells}, expected (2,)")
 
 
 def check_soc_die_limits(dtb):
@@ -217,6 +223,7 @@ def check_j313(dtb):
 
     check_map("map0", P_CPUS, THERMAL_NO_LIMIT, 1024)
     check_map("map1", E_CPUS, 3, 3072)
+    check_map("map2", ("gpu",), THERMAL_NO_LIMIT, 1024)
 
 
 def check_other_board(dtb):
@@ -236,6 +243,9 @@ def main():
         "--mutation",
         choices=(
             "drop-cooling-cells",
+            "drop-gpu-cooling-cells",
+            "drop-gpu-map",
+            "wrong-gpu-weight",
             "drop-sensor-cells",
             "wrong-sensor-index",
             "drop-sustainable-power",

@@ -1866,7 +1866,9 @@ ASAHI_TESTS = {
                                    'drop-sleep-tested', 'drop-pcie-axi2af', 'drop-pmp-dart-dapf'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8103-j313-thermal-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
-        + mutations('--mutation', ('drop-cooling-cells', 'drop-sensor-cells',
+        + mutations('--mutation', ('drop-cooling-cells', 'drop-gpu-cooling-cells',
+                                   'drop-gpu-map', 'wrong-gpu-weight',
+                                   'drop-sensor-cells',
                                    'wrong-sensor-index', 'drop-sustainable-power',
                                    'drop-integral-tc', 'wrong-polling-delay',
                                    'wrong-polling-delay-passive', 'wrong-e-cap',
