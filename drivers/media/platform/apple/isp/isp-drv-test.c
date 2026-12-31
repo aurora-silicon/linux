@@ -719,17 +719,27 @@ static void isp_test_t8103_capture_controls(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, isp->hw->meta_exposure);
 	KUNIT_EXPECT_TRUE(test, apple_isp_has_power_line_freq(isp));
 	KUNIT_EXPECT_TRUE(test, apple_isp_has_sharpness(isp));
+	KUNIT_EXPECT_TRUE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_TRUE(test, apple_isp_has_live_ctrls(isp));
 
-	/* Unflagged legacy SoCs stay untouched until hardware-verified. */
+	/* Unflagged SoCs stay untouched until hardware-verified. */
 	isp->hw = &apple_isp_hw_t6000;
 	KUNIT_EXPECT_FALSE(test, isp->hw->meta_exposure);
 	KUNIT_EXPECT_FALSE(test, apple_isp_has_power_line_freq(isp));
 	KUNIT_EXPECT_FALSE(test, apple_isp_has_sharpness(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_live_ctrls(isp));
 
 	isp->hw = &apple_isp_hw_t8112;
 	KUNIT_EXPECT_FALSE(test, isp->hw->meta_exposure);
 	KUNIT_EXPECT_FALSE(test, apple_isp_has_power_line_freq(isp));
 	KUNIT_EXPECT_FALSE(test, apple_isp_has_sharpness(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_live_ctrls(isp));
+
+	isp->hw = &apple_isp_hw_t8132;
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_live_ctrls(isp));
 }
 
 static struct kunit_case isp_hw_test_cases[] = {

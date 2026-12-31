@@ -538,8 +538,12 @@ struct cd321x_status {
 struct cd321x {
 	struct notifier_block session_pm;
 	bool session_pm_registered;
+	/* The session was stopped for this sleep; only the notifier uses it */
 	bool session_pm_armed;
 	bool session_closed;
+	/* session_work is to restore the session; cleared under tps.lock */
+	bool session_restore;
+	struct work_struct session_work;
 	struct tps6598x tps;
 
 	struct tps6598x_dp_sid_status_reg dp_sid_status;
@@ -559,6 +563,8 @@ struct cd321x {
 	/* SN201202x: the partner's DP status is current for this DP connection */
 	bool dp_sid_valid;
 	struct typec_thunderbolt_switch *tbt_switch;
+	/* The PD driver stops tbt_switch; read without tps.lock by cd321x_session_pm() */
+	bool tbt_pd_ordered;
 	struct notifier_block tbt_notifier;
 	bool tbt_notifier_registered;
 	/* Router that had not bound at probe: look it up when a switch registers */
@@ -667,6 +673,7 @@ int tipd_prepare(struct device *dev);
 void tipd_complete(struct device *dev);
 int tipd_suspend(struct tps6598x *tps);
 int tipd_resume(struct tps6598x *tps);
+void tipd_resume_events(struct tps6598x *tps);
 void tipd_poll_stop(struct tps6598x *tps);
 void tipd_poll_start(struct tps6598x *tps);
 int tipd_usbw_locked(struct tps6598x *tps, u8 mode);

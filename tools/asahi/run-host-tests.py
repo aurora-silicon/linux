@@ -1032,7 +1032,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('fixed-2f000', 'include-text', 'drop-verify',
                                    'ignore-sram-keep', 'read-u64', 'skip-suspend-health',
                                    'skip-noreply-poll', 'skip-noreply-room',
-                                   'drop-resume-error-latch'), []),
+                                   'drop-resume-error-latch',
+                                   'drop-fast-die-recv-ack', 'wrong-fast-die-ack-opc',
+                                   'drop-fast-die-polled-ack'), []),
     'sio-rpm-issue-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('publish-while-suspended', 'skip-rpm-get',
                                      'drop-tx-pm-early', 'skip-issue-flush',
@@ -1875,6 +1877,11 @@ ASAHI_TESTS = {
                                    'spill-other-board', 'drop-soc-die-passive',
                                    'drop-soc-die-hot', 'wrong-soc-die-limits',
                                    'inverted-soc-die-limits'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't8103-j313-hwmon-rails-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-gpu-rail', 'wrong-gpu-label',
+                                   'drop-memory-rail', 'duplicate-key',
+                                   'include-static-budget', 'spill-other-board'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8132-air-pmp-dt-tests.py': [(['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('disable-pmp', 'disable-dcp', 'disable-request'),

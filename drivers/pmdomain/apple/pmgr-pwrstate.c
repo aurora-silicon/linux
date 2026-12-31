@@ -1043,6 +1043,58 @@ static bool apple_pmgr_ps_in_aon(struct device_node *node)
 	       res.start == APPLE_PMGR_T8140_AON_BASE;
 }
 
+static void apple_pmgr_ps_unlock_parents(struct apple_pmgr_ps *ps)
+{
+	struct gpd_link *link;
+
+	list_for_each_entry(link, &ps->genpd.child_links, child_node)
+		spin_unlock(&link->parent->slock);
+}
+
+static bool apple_pmgr_ps_trylock_parents(struct apple_pmgr_ps *ps)
+{
+	struct gpd_link *link;
+
+	list_for_each_entry(link, &ps->genpd.child_links, child_node) {
+		if (!spin_trylock(&link->parent->slock)) {
+			list_for_each_entry_continue_reverse(link, &ps->genpd.child_links,
+							     child_node)
+				spin_unlock(&link->parent->slock);
+			return false;
+		}
+	}
+
+	return true;
+}
+
+/*
+ * Lock a domain for a write to its word outside genpd's own transitions, and keep its
+ * parents from changing state meanwhile, as genpd only touches a child while the parents
+ * are settled. T8152's power state director relies on it: while it powers up the service
+ * msr, it switches the child msr_ase_core on and off itself and waits for each. Lowering
+ * the child under it leaves it waiting. It then aborts for good, and the SoC hangs.
+ *
+ * genpd takes a parent's lock with the child's held, one parent at a time. All of them are
+ * needed here, so only try, and start over without any lock if one is taken. The parents of
+ * an IRQ-safe domain are IRQ-safe: genpd refuses others.
+ */
+static void apple_pmgr_ps_lock_settled(struct apple_pmgr_ps *ps, unsigned long *flags)
+{
+	for (;;) {
+		spin_lock_irqsave(&ps->genpd.slock, *flags);
+		if (apple_pmgr_ps_trylock_parents(ps))
+			return;
+		spin_unlock_irqrestore(&ps->genpd.slock, *flags);
+		cpu_relax();
+	}
+}
+
+static void apple_pmgr_ps_unlock_settled(struct apple_pmgr_ps *ps, unsigned long flags)
+{
+	apple_pmgr_ps_unlock_parents(ps);
+	spin_unlock_irqrestore(&ps->genpd.slock, flags);
+}
+
 /*
  * By the noirq phase genpd has powered off what it is going to. A domain it has off
  * whose target is still on was raised by a coprocessor's firmware: on T8140 the AOP
@@ -1058,7 +1110,7 @@ static int apple_pmgr_ps_suspend_noirq(struct device *dev)
 	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed)
 		return 0;
 
-	spin_lock_irqsave(&ps->genpd.slock, flags);
+	apple_pmgr_ps_lock_settled(ps, &flags);
 	if (!regmap_read(ps->regmap, ps->offset, &reg)) {
 		/*
 		 * Off for genpd but still powered, as the loader left it (T8140
@@ -1078,7 +1130,7 @@ static int apple_pmgr_ps_suspend_noirq(struct device *dev)
 		ps->sleep_raised_by_other = ps->genpd.status == GENPD_STATE_OFF &&
 					    ps->sleep_target != APPLE_PMGR_PS_PWRGATE;
 	}
-	spin_unlock_irqrestore(&ps->genpd.slock, flags);
+	apple_pmgr_ps_unlock_settled(ps, flags);
 
 	return 0;
 }
@@ -1114,20 +1166,20 @@ static void apple_pmgr_ps_resync(struct device *dev, bool lower)
 	 * coprocessor is only waiting in WFI, as a display coprocessor's CPU does.
 	 */
 	if (ps->min_state && ps->min_state <= APPLE_PMGR_PS_ACTIVE) {
-		spin_lock_irqsave(&ps->genpd.slock, flags);
+		apple_pmgr_ps_lock_settled(ps, &flags);
 		if (!regmap_read(ps->regmap, ps->offset, &reg) &&
 		    FIELD_GET(APPLE_PMGR_PS_MIN, reg) != ps->min_state)
 			regmap_update_bits(ps->regmap, ps->offset,
 					   APPLE_PMGR_FLAGS | APPLE_PMGR_PS_MIN,
 					   FIELD_PREP(APPLE_PMGR_PS_MIN, ps->min_state));
-		spin_unlock_irqrestore(&ps->genpd.slock, flags);
+		apple_pmgr_ps_unlock_settled(ps, flags);
 	}
 
 	if (ps->inherited_on || ps->auto_managed || ps->sleep_driver_owned ||
 	    apple_sleep_domain_is_down(dev->of_node))
 		return;
 
-	spin_lock_irqsave(&ps->genpd.slock, flags);
+	apple_pmgr_ps_lock_settled(ps, &flags);
 	ret = regmap_read(ps->regmap, ps->offset, &reg);
 	if (!ret) {
 		if (ps->genpd.status == GENPD_STATE_OFF) {
@@ -1156,7 +1208,7 @@ static void apple_pmgr_ps_resync(struct device *dev, bool lower)
 		}
 	}
 unlock:
-	spin_unlock_irqrestore(&ps->genpd.slock, flags);
+	apple_pmgr_ps_unlock_settled(ps, flags);
 	if (ret)
 		dev_err(dev, "PS %s: resync after sleep failed: %d\n", ps->genpd.name, ret);
 }

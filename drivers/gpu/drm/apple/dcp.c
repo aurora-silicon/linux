@@ -5225,6 +5225,7 @@ static int __dcp_dptx_connect_oob(struct apple_dcp *dcp, u32 port, const u64 *dr
 
 int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_connect_oob, pdev, port);
 	return __dcp_dptx_connect_oob(platform_get_drvdata(pdev), port, NULL);
 }
 
@@ -5474,6 +5475,7 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 /* The display was unplugged, or lost its pipeline with no other to take it. */
 int dcp_dptx_unplug_oob(struct platform_device *pdev, u32 port)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_unplug_oob, pdev, port);
 	return dcp_dptx_drop_oob(pdev, port, true);
 }
 
@@ -7626,8 +7628,14 @@ int dcp_poweron(struct platform_device *pdev)
 	if (dcp_is_typec_output(dcp)) {
 		/* This CRTC now owns the current Type-C display session. */
 		dcp_typec_claim(dcp);
+		/*
+		 * Firmware 27 direct Type-C pipes keep DPTX connected across
+		 * DPMS off, so dcp_dptx_connect() is a no-op and no fresh
+		 * IOMFB hotplug arrives unless DPTX was withdrawn (e.g. S2R).
+		 */
 		wait_for_typec_hpd = READ_ONCE(dcp->typec_crtc_off) &&
-				    READ_ONCE(dcp->typec_cable_connected);
+				    READ_ONCE(dcp->typec_cable_connected) &&
+				    !READ_ONCE(dcp->dptxport[0].connected);
 		WRITE_ONCE(dcp->typec_crtc_off, false);
 		WRITE_ONCE(dcp->typec_follow_start, false);
 		/*
@@ -7998,6 +8006,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	}
 
 	if (dcp_typec_keep_dptx_on_dpms(dcp)) {
+		dcp_typec_crtc_turned_off(dcp);
 		cancel_delayed_work(&dcp->typec_reconnect_wq);
 		return _dcp_poweroff(dcp, false);
 	}
@@ -15322,9 +15331,6 @@ static int dcp_s2r_display_on(struct apple_dcp *dcp)
 	reinit_completion(&dcp->s2r_dart_done);
 	WRITE_ONCE(dcp->s2r_active, true);
 
-	if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
-		dcp_v27_upload_prc_cal_locked(dcp, true);
-
 	/* Out of band; either channel answered on macOS. */
 	ret = dcp_s2r_power(dcp, true, true, true);
 	if (ret) {
@@ -16477,8 +16483,6 @@ static void dcp_s2r_light_running(struct apple_dcp *dcp)
 
 	/* A pipe powered on outside iomfb_poweron(): the property is sent again. */
 	iomfb_opaque_x_restarted(dcp);
-	if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
-		dcp_v27_upload_prc_cal_locked(dcp, true);
 	dcp_s2r_find_darts(dcp);
 	WRITE_ONCE(dcp->s2r_dart_err, 0);
 	reinit_completion(&dcp->s2r_dart_done);
@@ -18517,8 +18521,11 @@ restore:
 	if (dcp->hdmi_hpd_irq && fw_runs)
 		dcp_hdmi_unplugged_in_sleep(dcp);
 	/* Observe future edges before sampling any edges lost in sleep. */
-	if (dcp->hdmi_hpd_irq)
+	if (dcp->hdmi_hpd_irq) {
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
+		if (fw_runs)
+			dcp_hdmi_replay_plug(dcp);
+	}
 	dcp_fabric_hdmi_converter_idle(dcp);
 	if (dcp->external_native)
 		enable_work(&dcp->external_audio_work);
@@ -20172,12 +20179,18 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext = {
 };
 #endif
 
-/* T6041 (M4 Pro/Max), desktop 26.6 firmware */
-static const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
+/* T6041 (M4 Pro/Max), desktop 26.6 or firmware 27 */
+VISIBLE_IF_KUNIT const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
 	.iboot_handoff = "apple,t6041-handoff",
 	.num_dptx_ports = 2,
 	.ready_timeout_ms = 10000,
 	.afk_name_fallback = true,
+	/*
+	 * Active replay (state 4) requires clearing panel refresh compensation
+	 * (property 114) before display power-on when no panel calibration
+	 * tables are loaded; see dcp_v27_idle_cache_disable_prc().
+	 */
+	.v27_idle_cache = true,
 	.fw27_xrgb_alpha_only = true,
 	.expected_regs = t6041_dcp_regs,
 	.num_expected_regs = ARRAY_SIZE(t6041_dcp_regs),
@@ -21163,6 +21176,8 @@ static int dcp_t6041_display_poweron(struct apple_dcp *dcp)
 		WRITE_ONCE(dcp->s2r_dart_err, 0);
 		reinit_completion(&dcp->s2r_dart_done);
 		WRITE_ONCE(dcp->s2r_active, true);
+		if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
+			dcp_v27_upload_prc_cal_locked(dcp, true);
 		ret = iomfb_s2r_power_v27(dcp, true, true, true);
 		if (ret) {
 			dcp_s2r_dart_end(dcp);

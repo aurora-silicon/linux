@@ -2328,6 +2328,107 @@ static void dcp_s2r_t8103_13_5_dpms_unbind(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
 }
 
+struct dcp_s2r_dpms_v27_ctx {
+	unsigned int poweroffs;
+	unsigned int powerons;
+	unsigned int dptx_connects;
+	bool complete_hpd_on_connect;
+};
+
+static bool dcp_s2r_v27_poweroff_stub(struct apple_dcp *dcp, bool pipe_unplugged)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_s2r_dpms_v27_ctx *dpms = test->priv;
+
+	dpms->poweroffs++;
+	return true;
+}
+
+static void dcp_s2r_v27_poweron_stub(struct apple_dcp *dcp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_s2r_dpms_v27_ctx *dpms = test->priv;
+
+	dpms->powerons++;
+}
+
+static int dcp_s2r_v27_dptx_connect_stub(struct apple_dcp *dcp, u32 port)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_s2r_dpms_v27_ctx *dpms = test->priv;
+
+	dpms->dptx_connects++;
+	if (dpms->complete_hpd_on_connect)
+		complete_all(&dcp->typec_iomfb_hpd_ready);
+	return 0;
+}
+
+/*
+ * Firmware 27 direct Type-C DPMS off keeps DPTX connected, so it must still
+ * mark typec_crtc_off = true for standby HPD-bounce suppression. On wake,
+ * dcp_poweron() must not wait for a fresh IOMFB hotplug while DPTX stayed
+ * connected, and must still wait when DPTX was withdrawn (e.g. after S2R).
+ */
+static void dcp_s2r_t8142_dcpext_dpms_off_on(struct kunit *test)
+{
+	struct dcp_s2r_dpms_v27_ctx dpms = {};
+	struct platform_device *pdev;
+	struct apple_dcp *dcp;
+	unsigned long start;
+
+	pdev = kunit_platform_device_alloc(test, "dcp-v27-dpms", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	platform_set_drvdata(pdev, dcp);
+	dcp->dev = &pdev->dev;
+	dcp->hw = apple_dcp_hw_t8142_dcpext;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp->typec_cable_connected = true;
+	dcp->dptxport[0].connected = true;
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->iomfb.lock);
+	spin_lock_init(&dcp->relink_lock);
+	init_completion(&dcp->typec_iomfb_hpd_ready);
+	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, dcp_s2r_test_noop_work);
+	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, dcp_s2r_test_noop_work);
+
+	test->priv = &dpms;
+	kunit_activate_static_stub(test, _dcp_poweroff, dcp_s2r_v27_poweroff_stub);
+	kunit_activate_static_stub(test, _dcp_poweron, dcp_s2r_v27_poweron_stub);
+	kunit_activate_static_stub(test, dcp_dptx_connect, dcp_s2r_v27_dptx_connect_stub);
+
+	/* 1. DPMS off marks typec_crtc_off while keeping DPTX connected. */
+	KUNIT_EXPECT_TRUE(test, dcp_crtc_poweroff(pdev));
+	KUNIT_EXPECT_EQ(test, dpms.poweroffs, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->typec_crtc_off));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->dptxport[0].connected));
+	KUNIT_EXPECT_FALSE(test, completion_done(&dcp->typec_iomfb_hpd_ready));
+
+	/* 2. DPMS wake with DPTX still connected must not stall on hpd_ready. */
+	start = jiffies;
+	KUNIT_EXPECT_EQ(test, dcp_poweron(pdev), 0);
+	KUNIT_EXPECT_LT(test, jiffies_to_msecs(jiffies - start), 1000U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_crtc_off));
+	KUNIT_EXPECT_EQ(test, dpms.dptx_connects, 1U);
+	KUNIT_EXPECT_EQ(test, dpms.powerons, 1U);
+	KUNIT_EXPECT_FALSE(test, completion_done(&dcp->typec_iomfb_hpd_ready));
+
+	/* 3. Wake after S2R (DPTX withdrawn) still waits for hpd_ready. */
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	WRITE_ONCE(dcp->dptxport[0].connected, false);
+	reinit_completion(&dcp->typec_iomfb_hpd_ready);
+	dpms.complete_hpd_on_connect = true;
+	KUNIT_EXPECT_EQ(test, dcp_poweron(pdev), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_crtc_off));
+	KUNIT_EXPECT_TRUE(test, completion_done(&dcp->typec_iomfb_hpd_ready));
+	KUNIT_EXPECT_EQ(test, dpms.dptx_connects, 2U);
+	KUNIT_EXPECT_EQ(test, dpms.powerons, 2U);
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t6020_gated_by_sleep_tested),
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
@@ -2353,6 +2454,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8103_warm_restart_wake_order),
 	KUNIT_CASE(dcp_s2r_t8142_dcpext_wake_resets_opaque_x),
 	KUNIT_CASE(dcp_s2r_t8142_dcpext_stop_rearms_hpd_ready),
+	KUNIT_CASE(dcp_s2r_t8142_dcpext_dpms_off_on),
 	KUNIT_CASE(dcp_s2r_t8140_retained_ext_stop_unchanged),
 	KUNIT_CASE(dcp_s2r_quiesce_refused_idle_no_retry),
 	KUNIT_CASE(dcp_s2r_quiesce_crashed_idle_skips_undo),

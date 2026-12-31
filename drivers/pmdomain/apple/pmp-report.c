@@ -921,21 +921,39 @@ void apple_pmp_report_mark_crashed(struct device *pmp)
 EXPORT_SYMBOL_GPL(apple_pmp_report_mark_crashed);
 
 /*
- * Set once an apple-pmp instance tears down while firmware stays running on
- * retained DMA buffers. Lives in built-in pmp-report so retirement survives
- * unloading and reloading a modular apple-pmp driver until reboot.
+ * The PMPs, one per die, whose apple-pmp instance tore down while their firmware
+ * stays running on retained DMA buffers. Lives in built-in pmp-report so
+ * retirement survives unloading and reloading a modular apple-pmp driver until
+ * reboot. The other die's PMP isn't affected.
  */
-static atomic_t apple_pmp_retired = ATOMIC_INIT(0);
+static struct device_node *apple_pmp_retired[2];
 
-void apple_pmp_report_mark_retired(void)
+void apple_pmp_report_mark_retired(struct device *pmp)
 {
-	atomic_set_release(&apple_pmp_retired, 1);
+	struct device_node *old;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_pmp_retired); i++) {
+		old = cmpxchg_release(&apple_pmp_retired[i], NULL, pmp->of_node);
+		if (!old)
+			of_node_get(pmp->of_node);
+		if (!old || old == pmp->of_node)
+			return;
+	}
+	WARN_ONCE(1, "more PMPs retired than a SoC has dies\n");
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_mark_retired);
 
-bool apple_pmp_report_is_retired(void)
+bool apple_pmp_report_is_retired(struct device *pmp)
 {
-	return atomic_read_acquire(&apple_pmp_retired) != 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_pmp_retired); i++) {
+		/* Pairs with the release in apple_pmp_report_mark_retired(). */
+		if (pmp->of_node && smp_load_acquire(&apple_pmp_retired[i]) == pmp->of_node)
+			return true;
+	}
+	return false;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_is_retired);
 

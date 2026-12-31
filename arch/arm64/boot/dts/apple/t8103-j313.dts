@@ -396,6 +396,8 @@
 	};
 };
 
+#include "t8103-j313-hwmon-rails.dtsi"
+
 / {
 	/*
 	 * Fanless: CPUs and GPU share one die and passive heat spreader. TCMb

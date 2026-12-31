@@ -613,7 +613,7 @@ static const struct ave_fw_build ave_t8142_builds[] = {
 	{ "26B123", 0x154000, 0x12c000, AVE_FW_TEXT_CRC_T8142_26B123 },
 };
 
-static const struct ave_variant ave_t8142 = {
+const struct ave_variant ave_t8142 = {
 	.regs = &ave_coproc_v40,
 	.fw_text_size = 0x154000,
 	.fw_data_size = 0x12c000,
@@ -629,6 +629,7 @@ static const struct ave_variant ave_t8142 = {
 	.text_crc = AVE_FW_TEXT_CRC_T8142_26A428,
 	.mbox_idle = 0x118,
 	.boot_qualified = true,
+	.hevc_8k = true,
 };
 
 /*

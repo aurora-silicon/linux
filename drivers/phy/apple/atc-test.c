@@ -3305,6 +3305,41 @@ static void atcphy_test_t8152_pipe_pending_rollback(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, atcphy_cio_in_mode(atcphy, APPLE_ATCPHY_MODE_OFF));
 }
 
+/*
+ * genpd looks at the device a domain hangs on. A PHY that a display processor
+ * drives through a light sleep has to put the device of each of its domains on
+ * the wakeup path, and none when nothing drives it.
+ */
+static void atcphy_test_t8152_pds_hold_awake(struct kunit *test)
+{
+	static const char * const names[] = {
+		"atcphy-test-pd0", "atcphy-test-pd1", "atcphy-test-pd2",
+	};
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	struct device *pd_devs[ARRAY_SIZE(names)];
+	struct dev_pm_domain_list pds = { .pd_devs = pd_devs, .num_pds = ARRAY_SIZE(names) };
+	unsigned int i;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP))
+		kunit_skip(test, "no wakeup path without CONFIG_PM_SLEEP");
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		pd_devs[i] = kunit_device_register(test, names[i]);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pd_devs[i]);
+	}
+	mutex_init(&atcphy->lock);
+	dev_set_drvdata(atcphy->dev, atcphy);
+	atcphy->cio_pds = &pds;
+
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		KUNIT_EXPECT_FALSE(test, device_awake_path(pd_devs[i]));
+
+	device_set_awake_path(atcphy->dev);
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		KUNIT_EXPECT_TRUE(test, device_awake_path(pd_devs[i]));
+}
+
 static int atcphy_test_t8152_lock_fail(struct apple_atcphy *atcphy)
 {
 	return -ETIMEDOUT;
@@ -3454,6 +3489,7 @@ static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_cio_idle),
 	KUNIT_CASE(atcphy_test_t8152_usb2_follows_mux),
 	KUNIT_CASE(atcphy_test_t8152_pipe_pending_rollback),
+	KUNIT_CASE(atcphy_test_t8152_pds_hold_awake),
 	KUNIT_CASE(atcphy_test_t8152_dp_usb3_stop_park_fail),
 	KUNIT_CASE(atcphy_test_t8152_dp_usb3_stop_port_off_fail),
 	KUNIT_CASE(atcphy_test_t8152_dp_usb3_sync_partial_rollback_retry),

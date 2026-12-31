@@ -22,6 +22,10 @@
  * under the hypervisor, five captures). AOP2 is therefore a consumer of AOP for the PM core, so
  * that its late suspend, which stops it, runs before AOP's, which stops AOP; the commit's pass
  * then finds it stopped. Without that link it is stopped in that pass, as before.
+ *
+ * A resume from disk finds the CPU stopped, as at boot: the firmware starts anew and every
+ * endpoint opens again, in buffers of its own. The kernel that loads the image leaves the CPU
+ * stopped for that.
  */
 
 #include <linux/bitfield.h>
@@ -118,6 +122,8 @@ struct t6050_aop {
 	int idle_ret;
 	/* Since a sleep's stop, until AP ON is answered after it */
 	bool asleep;
+	/* After a resume from disk: no session of this kernel's runs, nothing may be sent */
+	bool lost;
 	/* The wake: the endpoint whose answer is waited for, and the code that answers */
 	spinlock_t wake_lock;	/* serializes wake state, ring[].closed, and ring init metadata */
 	struct completion wake_answered;
@@ -562,9 +568,10 @@ static int t6050_aop_sleep_stop(void *data)
 	 * Not restarted after the last sleep: the firmware is still in that sleep's AP IDLE with
 	 * its endpoints closed, which is what this stop is for. Nothing more may be sent to it.
 	 */
-	if (aop->asleep || apple_rtkit_is_crashed(aop->rtk)) {
+	if (aop->lost || aop->asleep || apple_rtkit_is_crashed(aop->rtk)) {
 		aop->idle_ret = 0;
 		dev_warn(aop->dev, "sleep stop: nothing sent: %s\n",
+			 aop->lost ? "no session since the resume from disk" :
 			 aop->asleep ? "still in the last sleep's AP IDLE" : "the firmware crashed");
 		return 0;
 	}
@@ -759,16 +766,135 @@ static int t6050_aop_resume(struct device *dev)
 	stopped = apple_sleep_coproc_stopped(dev);
 	apple_sleep_coproc_set_ready(dev, false);
 	aop->stopped_late = false;
-	if (!stopped && !aop->asleep)
+	if (aop->lost || (!stopped && !aop->asleep))
 		return 0;
 	t6050_aop_restart(aop);
 
 	return 0;
 }
 
+/* Starts the halted CPU and opens its endpoints. The number of them, or an error. */
+static int t6050_aop_start(struct t6050_aop *aop)
+{
+	unsigned int i, started = 0;
+	int ret;
+
+	writel(AOP_CPU_CONTROL_RUN, aop->asc + AOP_CPU_CONTROL);
+	ret = apple_rtkit_boot(aop->rtk);
+	if (ret)
+		return ret;
+
+	/* One the firmware does not have is passed over. */
+	for (i = 0; i < aop->open_len; i++) {
+		u8 ep = aop->open_order[i];
+
+		if (apple_rtkit_start_ep(aop->rtk, ep))
+			continue;
+		started++;
+		t6050_aop_send(aop, ep, FIELD_PREP(AFK_TYPE, AFK_INIT) | aop->init_arg);
+	}
+
+	return started;
+}
+
+/*
+ * The kernel that loads a hibernation image is about to have its memory overwritten: if it
+ * started AOP2, the firmware stops here, as before a sleep, so that it writes to its rings no
+ * more. One that does not confirm its AP IDLE may still write, so the image is not loaded and
+ * the firmware is started again here: the PM core thaws no device whose freeze failed.
+ * An image being created needs nothing: its restore starts the firmware anew.
+ */
+static int t6050_aop_freeze(struct device *dev)
+{
+	struct t6050_aop *aop = dev_get_drvdata(dev);
+
+	if (!apple_rtkit_hib_restoring())
+		return 0;
+	t6050_aop_sleep_stop(aop);
+	if (aop->idle_ret && aop->asleep)
+		t6050_aop_restart(aop);
+
+	return aop->idle_ret;
+}
+
+/* The image was not loaded: go on with the firmware the freeze stopped. */
+static int t6050_aop_thaw(struct device *dev)
+{
+	struct t6050_aop *aop = dev_get_drvdata(dev);
+
+	if (!aop->lost && aop->asleep)
+		t6050_aop_restart(aop);
+
+	return 0;
+}
+
+/*
+ * The image's session is gone with the firmware's CPU halted, which reads nothing of it any
+ * more: no endpoint is open and none has a ring, as at probe.
+ */
+static void t6050_aop_forget_session(struct t6050_aop *aop)
+{
+	unsigned long flags;
+	int i;
+
+	for (i = 0; i < AOP_EP_COUNT; i++) {
+		struct t6050_aop_ring *r = &aop->ring[i];
+
+		if (r->buf)
+			dmam_free_coherent(aop->dev, r->size, r->buf, r->iova);
+	}
+	spin_lock_irqsave(&aop->wake_lock, flags);
+	memset(aop->ring, 0, sizeof(aop->ring));
+	aop->wake_ep = 0;
+	spin_unlock_irqrestore(&aop->wake_lock, flags);
+	aop->opened = 0;
+	aop->seen = 0;
+	aop->asleep = false;
+	aop->stopped_late = false;
+}
+
+/*
+ * A resume from disk is a cold boot: iBoot staged the firmware anew and left its CPU halted, and
+ * the kernel that loaded the image did not start it (see t6050_aop_probe). It is started again
+ * here as at probe. A CPU that runs belongs to that kernel's session, which its freeze stopped,
+ * and cannot be started over before a reboot: it is left alone.
+ */
+static int t6050_aop_restore(struct device *dev)
+{
+	struct t6050_aop *aop = dev_get_drvdata(dev);
+	u32 control = readl(aop->asc + AOP_CPU_CONTROL);
+	int ret;
+
+	if (control & AOP_CPU_CONTROL_RUN) {
+		aop->lost = true;
+		dev_warn(dev, "resume from disk: runs a session of the kernel that loaded the image (control %#x): left stopped until a reboot\n",
+			 control);
+		return 0;
+	}
+
+	ret = apple_rtkit_reinit(aop->rtk);
+	/* Nothing is received any more, or the CPU that would send it is halted. */
+	t6050_aop_forget_session(aop);
+	if (!ret)
+		ret = t6050_aop_start(aop);
+	aop->lost = ret < 0;
+	if (ret < 0)
+		dev_err(dev, "resume from disk: firmware didn't start: %d (control %#x)\n", ret,
+			readl(aop->asc + AOP_CPU_CONTROL));
+	else
+		dev_info(dev, "resume from disk: firmware started again (control %#x), %d endpoints started\n",
+			 readl(aop->asc + AOP_CPU_CONTROL), ret);
+
+	return 0;
+}
+
 static const struct dev_pm_ops t6050_aop_pm_ops = {
-	SYSTEM_SLEEP_PM_OPS(t6050_aop_suspend, t6050_aop_resume)
+	.suspend = pm_sleep_ptr(t6050_aop_suspend),
 	.suspend_late = pm_sleep_ptr(t6050_aop_suspend_late),
+	.resume = pm_sleep_ptr(t6050_aop_resume),
+	.freeze = pm_sleep_ptr(t6050_aop_freeze),
+	.thaw = pm_sleep_ptr(t6050_aop_thaw),
+	.restore = pm_sleep_ptr(t6050_aop_restore),
 };
 
 static const struct of_device_id t6050_aop_primary_match[] = {
@@ -839,9 +965,15 @@ static int t6050_aop_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct t6050_aop *aop;
-	unsigned int i, ep, started = 0;
 	u32 control;
-	int ret;
+	int ret, started;
+
+	/*
+	 * Not in a kernel that may still load a hibernation image: the firmware it starts
+	 * cannot be started again by the kernel in the image.
+	 */
+	if (pm_hibernate_resume_pending())
+		return -EPROBE_DEFER;
 
 	aop = devm_kzalloc(dev, sizeof(*aop), GFP_KERNEL);
 	if (!aop)
@@ -886,20 +1018,9 @@ static int t6050_aop_probe(struct platform_device *pdev)
 	aop->rtk = devm_apple_rtkit_init(dev, aop, "mbox", 0, &t6050_aop2_rtkit_ops);
 	if (IS_ERR(aop->rtk))
 		return dev_err_probe(dev, PTR_ERR(aop->rtk), "no RTKit\n");
-	writel(AOP_CPU_CONTROL_RUN, aop->asc + AOP_CPU_CONTROL);
-
-	ret = apple_rtkit_boot(aop->rtk);
-	if (ret)
-		return dev_err_probe(dev, ret, "firmware didn't start\n");
-
-	/* One the firmware does not have is passed over. */
-	for (i = 0; i < aop->open_len; i++) {
-		ep = aop->open_order[i];
-		if (apple_rtkit_start_ep(aop->rtk, ep))
-			continue;
-		started++;
-		t6050_aop_send(aop, ep, FIELD_PREP(AFK_TYPE, AFK_INIT) | aop->init_arg);
-	}
+	started = t6050_aop_start(aop);
+	if (started < 0)
+		return dev_err_probe(dev, started, "firmware didn't start\n");
 
 	ret = apple_sleep_coproc_register_first(dev, t6050_aop_commit_stop, aop);
 	if (ret)
@@ -909,7 +1030,7 @@ static int t6050_aop_probe(struct platform_device *pdev)
 	if (aop->registered)
 		t6050_aop_order_before_aop(aop);
 	device_enable_async_suspend(dev);
-	dev_info(dev, "firmware started (control %#x), %u endpoints started\n",
+	dev_info(dev, "firmware started (control %#x), %d endpoints started\n",
 		 readl(aop->asc + AOP_CPU_CONTROL), started);
 
 	return 0;
