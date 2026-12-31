@@ -7208,6 +7208,29 @@ pub mod g16 {
         uma_assert_pages(&o, unit, uma_shrink::FULL_PAGES);
     }
 
+    // A recovery aborted a render: its allocator never retires, and its VM failed. The seeding
+    // for a new firmware after a hibernation leaves that allocator out and does the others.
+    #[test]
+    fn hibernation_reseed_leaves_out_the_allocator_of_an_aborted_render() {
+        use g16::fw::buffer::uma_manager;
+        use g16::pools::PoolSet;
+        let mut o = Objects::new();
+        let pools = PoolSet::new(&mut o, &g16::object::Factory).unwrap();
+        let (aborted, retired) = (pools.unit(0).unwrap(), pools.unit(1).unwrap());
+        aborted.publish_batch(2, 1).unwrap();
+        retired.publish_batch(2, 1).unwrap();
+        retired.note_retired(2, 1).unwrap();
+        assert!(aborted.abandoned() && !retired.abandoned());
+        let desc = |unit: &g16::pools::Allocator| find_va(unit.refs().unwrap().uma_mgr[0]);
+        for unit in [aborted, retired] {
+            desc(unit).w32(0x20, 0x1234).unwrap();
+        }
+        pools.hib_reseed().unwrap();
+        assert_eq!(desc(aborted).r32(0x20).unwrap(), 0x1234);
+        assert_ne!(desc(retired).r32(0x20).unwrap(), 0x1234);
+        assert_eq!(desc(retired).r32(uma_manager::COMPLETED).unwrap(), 2);
+    }
+
     // A second render on a slot whose first is still in flight fails before it is visible. The
     // first one still needs what the slot holds for it, or it retires without its descriptor.
     #[test]

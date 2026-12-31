@@ -518,7 +518,7 @@ impl Shared {
     }
 
     /// Deliver userspace notification outside the device mutex and fence completion path.
-    fn notify_wedged(&self) {
+    pub(super) fn notify_wedged(&self) {
         if self.wedged.load(Ordering::Acquire) && !self.wedged_notified.swap(true, Ordering::AcqRel)
         {
             if let Err(error) = self.drm.report_wedged() {
