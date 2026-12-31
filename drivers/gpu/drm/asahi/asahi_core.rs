@@ -206,7 +206,7 @@ module! {
         },
         legacy_rx_util_min: i32 {
             default: -1,
-            description: "G13/G14: GPU event-drain utilization minimum (-1: auto, 0: off, 1..1024)",
+            description: "G13/G14: GPU event-drain util_min (-1: auto/profile, 0: off, 1..1024)",
         },
         compute_timeout_max_ms: u32 {
             default: 30000,

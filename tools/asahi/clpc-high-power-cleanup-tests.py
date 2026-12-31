@@ -59,6 +59,7 @@ static void __attribute__((unused)) timer_delete_sync(int *t) { (void)t; }
 #define dev_warn(...) (warnings++)
 enum platform_profile_option { PLATFORM_PROFILE_BALANCED, PLATFORM_PROFILE_LOW_POWER,
                                PLATFORM_PROFILE_PERFORMANCE };
+static enum platform_profile_option __attribute__((unused)) apple_clpc_current_profile = PLATFORM_PROFILE_BALANCED;
 struct list_head { struct list_head *next, *prev; };
 static bool __attribute__((unused)) list_empty(const struct list_head *head)
 {
@@ -251,6 +252,7 @@ static void reset(void) {
     c.ane_qos_khz = 1000; c.vote[0].state = c.vote[1].state = 3;
     c.high_power = true; c.profile = PLATFORM_PROFILE_BALANCED;
     gpu.profile = PLATFORM_PROFILE_BALANCED;
+    apple_clpc_current_profile = PLATFORM_PROFILE_BALANCED;
     cancels = smc_writes = warnings = queued = qos_removed = last_delay = 0;
     detached = debug_removed = floor_restored = notifier_removed = post_unreg_cancel = false;
     node_put = freed = cleanup = thermal_removed = false;
@@ -336,6 +338,18 @@ int main(void) {
     assert(gpu.profile == PLATFORM_PROFILE_BALANCED);
     stop(); assert(gpu.profile == PLATFORM_PROFILE_BALANCED);
 #endif
+#ifdef ACTIVE_PROFILE
+    reset();
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER));
+    assert(apple_clpc_current_profile == PLATFORM_PROFILE_LOW_POWER);
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE));
+    assert(apple_clpc_current_profile == PLATFORM_PROFILE_PERFORMANCE);
+    stop(); assert(apple_clpc_current_profile == PLATFORM_PROFILE_BALANCED);
+    reset(); smc_result = -EIO;
+    assert(apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE) == -EIO);
+    assert(apple_clpc_current_profile == PLATFORM_PROFILE_BALANCED);
+    stop(); assert(apple_clpc_current_profile == PLATFORM_PROFILE_BALANCED);
+#endif
 #ifdef LOW_POWER_NOTICE
     /* The Low Power notice: byte 76 in the same record, advisory, and cleared on removal. */
     reset(); c.low_power_notice = true; c.low_power_khz = 2220000;
@@ -413,6 +427,8 @@ def main():
         defines += '\n#define GPU_CAP_LEVEL 1'
     if 'apple_clpc_gpu_profile(' in source:
         defines += '\n#define GPU_PROFILE 1'
+    if 'apple_clpc_active_profile(' in source:
+        defines += '\n#define ACTIVE_PROFILE 1'
     if 'Withdraw all QoS requests while policy_nb' in source:
         defines += '\n#define QOS_LOCKED_WITHDRAW 1'
     if 'apple_clpc_cancel_slow_work_sync(' in source:

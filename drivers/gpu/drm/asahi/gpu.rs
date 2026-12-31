@@ -704,6 +704,7 @@ pub(crate) struct GpuManager {
     #[pin]
     rx_channels: Mutex<RxChannels::ver>,
     rx_work_state: AtomicU32,
+    rx_pace: legacy_rx::RxPace,
     #[pin]
     rx_work: Work<GpuManager::ver>,
     #[pin]
@@ -745,8 +746,8 @@ impl WorkItem for GpuManager::ver {
     type Pointer = Arc<Self>;
 
     fn run(this: Arc<Self>) {
-        let _util_min =
-            legacy_rx::UtilMinGuard::new(crate::module_parameters::legacy_rx_util_min.value());
+        let util_min_param = crate::module_parameters::legacy_rx_util_min.value();
+        let mut util_min = legacy_rx::UtilMinGuard::new(util_min_param, &this.rx_pace);
 
         loop {
             this.rx_work_state
@@ -754,6 +755,7 @@ impl WorkItem for GpuManager::ver {
             this.poll_rx_channels();
 
             if this.rx_work_state.load(Ordering::Acquire) & RX_WORK_PENDING != 0 {
+                util_min.maybe_raise(util_min_param, &this.rx_pace);
                 continue;
             }
             if this
@@ -763,6 +765,7 @@ impl WorkItem for GpuManager::ver {
             {
                 break;
             }
+            util_min.maybe_raise(util_min_param, &this.rx_pace);
         }
     }
 }
@@ -1684,6 +1687,7 @@ impl GpuManager::ver {
                 fwctl_channel <- new_mutex!(fwctl_channel, "fwctl_channel"),
                 rx_channels <- new_mutex!(KBox::<RxChannels::ver>::into_inner(rx_channels), "rx_channels"),
                 rx_work_state: AtomicU32::new(0),
+                rx_pace: legacy_rx::RxPace::new(),
                 rx_work <- new_work!("GpuManager::rx_work"),
                 tx_channels <- new_mutex!(KBox::<TxChannels::ver>::into_inner(tx_channels), "tx_channels"),
                 pipes,
@@ -2342,7 +2346,11 @@ impl Gpu for GpuManager::ver {
     /// an expiring capacity hint (see `wait_hint`), armed by that client's own
     /// submissions. The hint changes no task attribute or affinity.
     fn client_wait_hint(&self, client: &crate::wait_hint::WaitHint) -> Option<(u32, u32)> {
-        client.after_submit()
+        let hint = client.after_submit();
+        if hint.is_some() {
+            self.rx_pace.extend_until(client.armed_until_ns());
+        }
+        hint
     }
 
     fn stats_snapshot(&self) -> Option<Arc<stats::StatsSnapshot>> {

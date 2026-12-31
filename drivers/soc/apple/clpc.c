@@ -525,6 +525,7 @@ struct apple_clpc {
 static DEFINE_MUTEX(apple_clpc_clients_lock);
 static LIST_HEAD(apple_clpc_providers);
 static bool apple_clpc_driver_probed;
+static enum platform_profile_option apple_clpc_current_profile = PLATFORM_PROFILE_BALANCED;
 
 static void apple_clpc_gpu_free(struct kref *ref)
 {
@@ -747,6 +748,21 @@ enum platform_profile_option apple_clpc_gpu_profile(const struct apple_clpc_gpu 
 	return gpu ? READ_ONCE(gpu->profile) : PLATFORM_PROFILE_BALANCED;
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_profile);
+
+/**
+ * apple_clpc_active_profile() - Lockless read of the active platform profile
+ *
+ * Mirrors the active platform profile published by the CLPC platform-profile
+ * handler without holding a GPU handle or taking a mutex. Returns
+ * PLATFORM_PROFILE_BALANCED when no handler is active or after removal.
+ *
+ * Return: the active enum platform_profile_option.
+ */
+enum platform_profile_option apple_clpc_active_profile(void)
+{
+	return READ_ONCE(apple_clpc_current_profile);
+}
+EXPORT_SYMBOL_GPL(apple_clpc_active_profile);
 
 /**
  * apple_clpc_gpu_has_demand() - Whether CLPC uses this handle to drive memory/fabric demand
@@ -4111,6 +4127,7 @@ static void apple_clpc_stop(void *data)
 		WRITE_ONCE(clpc->gpu->cap_level, 0);
 		WRITE_ONCE(clpc->gpu->profile, PLATFORM_PROFILE_BALANCED);
 	}
+	WRITE_ONCE(apple_clpc_current_profile, PLATFORM_PROFILE_BALANCED);
 	/* The SMC keeps this mode after the driver's profile state is gone. */
 	mutex_lock(&clpc->sample_lock);
 	if ((clpc->high_power && clpc->high_power_sent) ||
@@ -4372,6 +4389,7 @@ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_opti
 		}
 	}
 	WRITE_ONCE(clpc->profile, profile);
+	WRITE_ONCE(apple_clpc_current_profile, profile);
 	if (clpc->gpu)
 		WRITE_ONCE(clpc->gpu->profile, profile);
 	if (low_profile != clpc->low_power) {
