@@ -48,6 +48,19 @@ def main():
     for name in ("unmap_gpuva", "sm_step_remap"):
         source = mmu[mmu.index("fn " + name):].split("\n    }", 1)[0]
         assert source.index(".unmap_pages(") < source.index("self.invalidate_or_defer("), name
+    # Restore must flush published contexts (including legacy handoff roots),
+    # failed legacy work must latch disable_reclaim, and legacy submit must
+    # restore before tracking queued_jobs via track_queued_job().
+    restore = body(residency, "restore_idle_pages")
+    assert restore.count("tlbi_published_contexts(") >= 4, "restore_idle_pages"
+    assert "tlbi_contexts_naming_root(" not in restore, "restore_idle_pages"
+    asahi = directory.parent
+    wq_src = (asahi / "workqueue.rs").read_text()
+    wq_mark = body(wq_src[wq_src.index("fn mark_error(&mut self, error: WorkError) {"):], "mark_error")
+    assert "self._vm_job.disable_reclaim()" in wq_mark, "workqueue mark_error"
+    q_src = (asahi / "queue/mod.rs").read_text()
+    q_submit = body(q_src[q_src.index("impl Queue for Queue::ver"):], "submit<'drm>")
+    assert q_submit.index("self.vm.retain_first_job()") < q_submit.index("gpu.track_queued_job()"), "queue submit order"
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "test.rs"
         path.write_text(fixture)

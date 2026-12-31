@@ -3446,6 +3446,7 @@ impl gpu::Gpu for Backend {
     fn is_crashed(&self) -> bool { !self.runtime.healthy() }
     fn get_params(&self, params: &mut uapi::drm_asahi_params_global) -> Result {
         <GpuManagerG14V13_5 as gpu::Gpu>::get_params(&self.graph, params)?;
+        params.features &= !(uapi::DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM as u64);
         params.max_commands_per_submission = crate::m3::agx_uapi::UAPI_MAX_HARDWARE_COMMANDS;
         params.max_attachments = crate::m3::agx_uapi::UAPI_MAX_ATTACHMENTS as u32;
         Ok(())

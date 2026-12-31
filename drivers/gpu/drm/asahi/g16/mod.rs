@@ -1132,6 +1132,14 @@ impl gpu::Gpu for Gpu {
         true
     }
 
+    fn supports_gem_residency(&self) -> bool {
+        true
+    }
+
+    fn supports_bounded_reclaim(&self) -> bool {
+        true
+    }
+
     fn queue_limits(&self) -> Option<uapi::drm_asahi_queue_limits> {
         Some(params::queue_limits())
     }

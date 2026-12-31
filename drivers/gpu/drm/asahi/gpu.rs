@@ -865,6 +865,15 @@ pub(crate) trait Gpu: Send + Sync {
     fn supports_vm_status(&self) -> bool {
         false
     }
+    /// Whether this GPU takes residency requests (`DRM_IOCTL_ASAHI_GEM_RESIDENCY`).
+    fn supports_gem_residency(&self) -> bool {
+        false
+    }
+    /// Whether large user allocations (>= 256 MiB) use bounded reclaim so userspace can evict
+    /// its BO cache and retry after ENOMEM instead of swapping out the rest of the system.
+    fn supports_bounded_reclaim(&self) -> bool {
+        false
+    }
     /// Limits for independently executing queues, if supported by this GPU.
     fn queue_limits(&self) -> Option<uapi::drm_asahi_queue_limits> {
         None
@@ -2403,9 +2412,21 @@ impl Gpu for GpuManager::ver {
     /// Render commands may make only their fragment half wait for earlier
     /// renders (DRM_ASAHI_RENDER_FRAGMENT_BARRIERS), and the fragment half
     /// does wait for them (DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS).
+    /// Legacy SUBMIT leaves output syncobjs untouched on every refusal, so
+    /// userspace can recover from restore ENOMEM without marking the context
+    /// or Vulkan device lost.
     fn backend_feature_flags(&self) -> u64 {
         u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)
             | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
+            | uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64
+    }
+
+    fn supports_gem_residency(&self) -> bool {
+        true
+    }
+
+    fn supports_bounded_reclaim(&self) -> bool {
+        true
     }
 
     /// A light submission completes in tens of microseconds, so its submitter
@@ -2783,6 +2804,7 @@ impl Gpu for GpuManager::ver {
         for (i, mask) in self.dyncfg.id.core_masks.iter().enumerate() {
             *(params.core_masks.get_mut(i).ok_or(EIO)?) = (*mask).into();
         }
+        params.features |= crate::mmu::idle_vm_reclaim_feature();
 
         Ok(())
     }
@@ -2796,7 +2818,9 @@ impl Gpu for GpuManager::ver {
     }
 
     fn new_vm(&self, kernel_range: Range<u64>) -> Result<mmu::Vm> {
-        self.uat.new_vm(self.ids.vm.next(), kernel_range)
+        self.uat
+            .new_vm(self.ids.vm.next(), kernel_range)?
+            .with_idle_reclaim()
     }
 
     fn new_queue(

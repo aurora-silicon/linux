@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! Pressure-only backing residency for idle G17 user VMs.
+//! Pressure-only backing residency for idle user VMs with a residency gate.
 //!
 //! This gate protects backing/address preparation as well as accepted jobs.
 //! Its writer never waits for active readers: reclaim skips the VM instead.

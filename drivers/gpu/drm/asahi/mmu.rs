@@ -3076,6 +3076,15 @@ impl Vm {
         Ok(self)
     }
 
+    /// Attach job lifetime tracking and idle-VM residency reclaim before sharing a newly created
+    /// user VM with queues, without a userspace VM status mirror or G17 shared-object footprints.
+    /// Used by legacy G13/G14 user VMs on firmware 12.3/13.5.
+    pub(crate) fn with_idle_reclaim(mut self) -> Result<Self> {
+        self.lifetime = Some(lifetime::VmLifetime::new()?);
+        self.residency = Some(residency::Gate::new()?);
+        Ok(self)
+    }
+
     /// The identifier this VM was created with (G15 keeps per-VM state keyed by it; G17 timeout
     /// attribution compares and logs VMs by it).
     pub(crate) fn id(&self) -> u64 {
