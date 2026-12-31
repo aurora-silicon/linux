@@ -2364,7 +2364,8 @@ static void ave_t6041_text_boot_word(struct kunit *test)
 	/*
 	 * T6050 26A428 and 26B123 set the per-boot TEXT word; 26C5035 and
 	 * 26B8125 have none set, share the larger TEXT segment, and speak
-	 * the 26A428 command layout (26B123 with per-frame rate control).
+	 * the 26A428 command layout (26B123 and 26B8125 with per-frame rate
+	 * control).
 	 */
 	KUNIT_ASSERT_EQ(test, ave_t6050.build_count, 4U);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[0].text_boot_word, off);
@@ -2385,6 +2386,8 @@ static void ave_t6041_text_boot_word(struct kunit *test)
 			    &ave_layout_26a428);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[3].text_boot_word, 0U);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[3].text_crc, AVE_FW_TEXT_CRC_T6050_26B8125);
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B8125),
+			    &ave_layout_t6050_26b123);
 	KUNIT_EXPECT_EQ(test, ave_t6050.text_link_cell, 0U);
 	for (u32 i = 0; i < size; i++)
 		text[i] = i * 7 + 3;
