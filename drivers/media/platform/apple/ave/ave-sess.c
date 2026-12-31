@@ -67,24 +67,31 @@ static const struct ave_level ave_h264_levels[] = {
 	{ 36864, 2073600, 240000 },
 };
 
-/* HEVC Table A-8 (Main tier), in V4L2 menu order (1, 2, 2.1 ... 5.1); samples. */
+/* HEVC Table A-8 (Main tier), in V4L2 menu order (1, 2, 2.1 ... 5.1, 5.2 ... 6.2); samples. */
 static const struct ave_level ave_hevc_levels[] = {
-	{ 36864, 552960, 128 },	       { 122880, 3686400, 1500 },
-	{ 245760, 7372800, 3000 },     { 552960, 16588800, 6000 },
-	{ 983040, 33177600, 10000 },   { 2228224, 66846720, 12000 },
-	{ 2228224, 133693440, 20000 }, { 8912896, 267386880, 25000 },
+	{ 36864, 552960, 128 },		  { 122880, 3686400, 1500 },
+	{ 245760, 7372800, 3000 },	  { 552960, 16588800, 6000 },
+	{ 983040, 33177600, 10000 },	  { 2228224, 66846720, 12000 },
+	{ 2228224, 133693440, 20000 },	  { 8912896, 267386880, 25000 },
 	{ 8912896, 534773760, 40000 },
+	/* Levels 5.2 to 6.2: only on variants with hevc_8k. */
+	{ 8912896, 1069547520, 60000 },	  { 35651584, 1069547520, 60000 },
+	{ 35651584, 2139095040, 120000 }, { 35651584, 4278190080ULL, 240000 },
 };
+
+#define AVE_HEVC_DEFAULT_LEVELS 9
 
 /*
  * The lowest level that fits the picture, rate and bit rate, or the
  * requested one if that is higher. Returned as the firmware's 1-based enum.
  */
-static int ave_pick_level(const struct ave_params *p, u32 requested)
+static int ave_pick_level(const struct ave_params *p, u32 requested, bool hevc_8k)
 {
 	bool hevc = p->codec == AVE_CODEC_HEVC;
 	const struct ave_level *t = hevc ? ave_hevc_levels : ave_h264_levels;
-	unsigned int n = hevc ? ARRAY_SIZE(ave_hevc_levels) : ARRAY_SIZE(ave_h264_levels);
+	unsigned int n = hevc ? (hevc_8k ? ARRAY_SIZE(ave_hevc_levels) :
+					   AVE_HEVC_DEFAULT_LEVELS) :
+				ARRAY_SIZE(ave_h264_levels);
 	u64 size = hevc ? (u64)p->cw * p->ch : p->mbs;
 	u64 side = hevc ? max(p->cw, p->ch) : max(p->cw, p->ch) / 16;
 	u32 kbps = DIV_ROUND_UP_ULL(p->bitrate, 1000);
@@ -232,6 +239,24 @@ void ave_sess_fill_vui(const struct ave_ctx *ctx, struct ave_params *p)
 	p->vui_color = p->vui_primaries != 2 || p->vui_transfer != 2 ||
 		       p->vui_matrix != 2 || p->vui_full_range;
 }
+
+/*
+ * Coded-data capacity of one frame: 1.5 bytes per (aligned) pixel, in 16 KiB
+ * pages. 10-bit sessions get a quarter more, as macOS sizes them. Constant
+ * quality can exceed the bit-rate modes' frame size; macOS sizes up to 2x.
+ */
+u32 ave_coded_cap(enum ave_codec codec, u32 width, u32 height, bool ten_bit, bool cq)
+{
+	u32 cap = ALIGN(3 * ALIGN(width, codec == AVE_CODEC_HEVC ? 32 : 16) *
+			ALIGN(height, 16) / 2, SZ_16K);
+
+	if (ten_bit)
+		cap = ALIGN(cap * 5 / 4, SZ_16K);
+	if (cq)
+		cap = ALIGN(cap * 2, SZ_16K);
+	return max_t(u32, cap, AVE_CODED_MIN);
+}
+
 static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 {
 	const struct ave_fw_layout *layout = ctx->ave->layout;
@@ -357,23 +382,19 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	    p->rc_mode != AVE_RC_CQ)
 		return -EOPNOTSUPP;
 
+	if (p->codec == AVE_CODEC_H264 &&
+	    (p->width > AVE_H264_MAX_DIM || p->height > AVE_H264_MAX_DIM))
+		return -EINVAL;
+
 	level = ave_pick_level(p, p->codec == AVE_CODEC_H264 ? ctx->h264_level :
-							       ctx->hevc_level);
+							       ctx->hevc_level,
+			       ave_hevc_8k_supported(ctx->ave));
 	if (level < 0)
 		return level;
 	p->level = level;
 
-	/* Coded-data capacity: 1.5 bytes per (aligned) pixel, 16 KiB pages. */
-	p->coded_cap = ALIGN(3 * (p->codec == AVE_CODEC_HEVC ? ALIGN(p->width, 32) :
-							       ALIGN(p->width, 16)) *
-			     ALIGN(p->height, 16) / 2, SZ_16K);
-	/* 10-bit sessions get a quarter more, as macOS sizes them. */
-	if (p->bit_depth == 10)
-		p->coded_cap = ALIGN(p->coded_cap * 5 / 4, SZ_16K);
-	/* Constant quality can exceed the bit-rate modes' frame size; macOS sizes up to 2x. */
-	if (p->rc_mode == AVE_RC_CQ)
-		p->coded_cap = ALIGN(p->coded_cap * 2, SZ_16K);
-	p->coded_cap = max_t(u32, p->coded_cap, AVE_CODED_MIN);
+	p->coded_cap = ave_coded_cap(p->codec, p->width, p->height, p->bit_depth == 10,
+				     p->rc_mode == AVE_RC_CQ);
 	if (ctx->ave->layout->counted && !ctx->ave->layout->any_gop &&
 	    (p->fps_num != 30ULL * p->fps_den ||
 	     (!p->bframes && (p->codec == AVE_CODEC_HEVC || (!baseline && !p->intra_only))))) {
@@ -2286,24 +2307,34 @@ static void ave_sess_level_and_fps_guard_test(struct kunit *test)
 	struct ave_params out = {};
 
 	/* Out-of-range requested level index must be rejected. */
-	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, ARRAY_SIZE(ave_h264_levels)),
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, ARRAY_SIZE(ave_h264_levels), false),
 			-EINVAL);
 	p.codec = AVE_CODEC_HEVC;
-	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, ARRAY_SIZE(ave_hevc_levels)),
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, AVE_HEVC_DEFAULT_LEVELS, false),
 			-EINVAL);
 
 	/* Zero fps_den or fps_num must fail with -EINVAL (no div-by-zero). */
 	p.fps_den = 0;
-	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false), -EINVAL);
 	p.fps_den = 1;
 	p.fps_num = 0;
-	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false), -EINVAL);
 
 	/* Valid params select a level within 1..ARRAY_SIZE. */
 	p.fps_num = 30;
-	KUNIT_EXPECT_GT(test, ave_pick_level(&p, 0), 0);
-	KUNIT_EXPECT_LE(test, ave_pick_level(&p, 0),
-			(int)ARRAY_SIZE(ave_hevc_levels));
+	KUNIT_EXPECT_GT(test, ave_pick_level(&p, 0, false), 0);
+	KUNIT_EXPECT_LE(test, ave_pick_level(&p, 0, false),
+			AVE_HEVC_DEFAULT_LEVELS);
+
+	/* 8K needs a level above 5.1, which only hevc_8k variants have. */
+	p.width = 7680;
+	p.height = 4320;
+	p.cw = 7680;
+	p.ch = 4320;
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false), -EINVAL);
+	KUNIT_EXPECT_GT(test, ave_pick_level(&p, 0, true), AVE_HEVC_DEFAULT_LEVELS);
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, ARRAY_SIZE(ave_hevc_levels), true),
+			-EINVAL);
 
 	/* ave_sess_params() must reject zero timeperframe numerator/denominator. */
 	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
