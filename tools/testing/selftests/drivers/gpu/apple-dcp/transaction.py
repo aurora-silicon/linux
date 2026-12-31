@@ -81,6 +81,11 @@ def controls(ROOT):
     #define TYPEC_DP_STATE_F 15
     #define DP_STATUS_HPD_STATE 1
     #define DP_STATUS_IRQ_HPD 2
+    #define DCP_TYPEC_OFF_UNPLUG_MS 3000
+    #define system_dfl_wq NULL
+    static unsigned long __attribute__((unused)) jiffies;
+    static unsigned long __attribute__((unused)) msecs_to_jiffies(unsigned long ms) { return ms; }
+    static bool __attribute__((unused)) queue_delayed_work(void *wq, void *w, unsigned long d) { (void)wq;(void)w;(void)d;return true; }
     #define DRM_MODE_CONNECTOR_USB 1
     #define MUX_IDLE_DISCONNECT -1
     #define symbol_get(fn) (&fn)
@@ -182,6 +187,9 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     # route_set asks whether a tunnel holds any of the port's slots: the real helper.
     tunneled='#ifndef ARRAY_SIZE\n#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))\n#endif\n'+apple_function(ROOT,'dcp_typec_port_tunneled')
     tunneled += block(dcp, 'static int dcp_typec_unplug(')
+    hpd_low = apple_function(ROOT, 'dcp_typec_hpd_low_locked')
+    if hpd_low:
+        tunneled += '\n' + hpd_low
     route_apply=apple_function(ROOT,'dcp_typec_route_apply')
     if route_apply:
         # The ordinary SAFE fixture supplies a leaf for the T8142-only finish
@@ -396,6 +404,7 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
     #include <stdio.h>
     #include <string.h>
     #define IS_ENABLED(x) 1
+    #define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
     #define READ_ONCE(x) (x)
     #define WRITE_ONCE(x,v) ((x)=(v))
     #define guard(k) (void)
