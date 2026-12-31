@@ -1313,8 +1313,10 @@ mod tests {
 #[kernel::macros::kunit_tests(aurora_vm_scs_map)]
 mod scs_map_tests {
     use super::{
-        classic_scs_pool_gva, classic_scs_pte, classic_scs_ranges, classic_scs_render_ranges,
-        unmap_ranges, Vm, CLASSIC_SCS_RENDER_POOL_GVA,
+        classic_compute_client_ranges, classic_compute_pte, classic_scs_pool_gva, classic_scs_pte,
+        classic_scs_ranges, classic_scs_render_ranges, unmap_ranges, Vm, CLASSIC_GPU_ONLY_PTE,
+        CLASSIC_SCS_RENDER_POOL_GVA, COMPUTE_CTX_STORE_BYTES, COMPUTE_PREEMPT_BYTES,
+        PB_HEAP_EXT_RANGES,
     };
     use crate::chip::PAGE_SIZE;
     use crate::uat::{PgTable, Uat, PTE_GPU_CACHED_RW, PTE_GPU_SHARED_RW};
@@ -1422,6 +1424,76 @@ mod scs_map_tests {
                 PgTable::free_pt_pages(core::ptr::null_mut(), freed);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_classic_compute_pool_cached_and_teardown() -> Result {
+        let spec = crate::chip::lookup_by_id(0x8132).ok_or(ENODEV)?;
+        let uat = Uat::new(core::ptr::null_mut(), spec)?;
+        let tlbis = || uat.tlbi_count.load(Ordering::Relaxed);
+        let ranges =
+            classic_compute_client_ranges(SEEDS, COMPUTE_PREEMPT_BYTES, COMPUTE_CTX_STORE_BYTES);
+
+        let mut pt = PgTable::new(core::ptr::null_mut())?;
+        map(&mut pt, &ranges, classic_compute_pte)?;
+        assert!(mapped_as(&pt, &ranges, |i| {
+            [
+                PTE_GPU_CACHED_RW, /* UMA shader-private pool */
+                PTE_GPU_SHARED_RW, /* freelist state */
+                PTE_GPU_SHARED_RW, /* page list */
+                PTE_GPU_SHARED_RW, /* preemption buffer */
+                PTE_GPU_SHARED_RW, /* context store */
+                PTE_GPU_SHARED_RW, /* auxiliary page */
+            ][i]
+        }));
+
+        let before = tlbis();
+        let mut steps = 0u64;
+        let freed = unmap_ranges(&uat, &ranges, |step| {
+            assert_eq!(tlbis() - before, steps);
+            if steps == 1 {
+                assert!(mapped_as(&pt, &ranges, |_| PTE_GPU_SHARED_RW));
+            }
+            step(&mut pt);
+            steps += 1;
+            2
+        });
+        assert_eq!(steps, 2);
+        assert_eq!(tlbis() - before, 2);
+        for &(va, _) in &ranges {
+            assert_eq!(pt.lookup(va), 0);
+        }
+        PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+        Ok(())
+    }
+
+    #[test]
+    fn test_classic_pb_ext_teardown_downgrades_first() -> Result {
+        let spec = crate::chip::lookup_by_id(0x8132).ok_or(ENODEV)?;
+        let uat = Uat::new(core::ptr::null_mut(), spec)?;
+        let tlbis = || uat.tlbi_count.load(Ordering::Relaxed);
+        let mut pt = PgTable::new(core::ptr::null_mut())?;
+        map(&mut pt, &PB_HEAP_EXT_RANGES, |_| CLASSIC_GPU_ONLY_PTE)?;
+        assert!(mapped_as(&pt, &PB_HEAP_EXT_RANGES, |_| PTE_GPU_CACHED_RW));
+
+        let before = tlbis();
+        let mut steps = 0u64;
+        let freed = unmap_ranges(&uat, &PB_HEAP_EXT_RANGES, |step| {
+            assert_eq!(tlbis() - before, steps);
+            if steps == 1 {
+                assert!(mapped_as(&pt, &PB_HEAP_EXT_RANGES, |_| PTE_GPU_SHARED_RW));
+            }
+            step(&mut pt);
+            steps += 1;
+            2
+        });
+        assert_eq!(steps, 2);
+        assert_eq!(tlbis() - before, 2);
+        for &(va, _) in &PB_HEAP_EXT_RANGES {
+            assert_eq!(pt.lookup(va), 0);
+        }
+        PgTable::free_pt_pages(core::ptr::null_mut(), freed);
         Ok(())
     }
 }

@@ -10,13 +10,13 @@ pub(crate) const COMPUTE_LIST_BYTES: usize = 0x0000_4000;
 
 pub(super) const UMA_SEEDS: usize = COMPUTE_POOL_BYTES / 0x1000;
 
-const COMPUTE_PREEMPT_BYTES: usize = 0x0000_4000;
+pub(super) const COMPUTE_PREEMPT_BYTES: usize = 0x0000_4000;
 
 const MAX_COMPUTE_PREEMPT_BYTES: usize = 0x0000_8000; /* 32 KiB (8 clusters, G15D) */
 
 const COMPUTE_AUX_BYTES: usize = 0x0000_4000;
 
-const COMPUTE_CTX_STORE_BYTES: usize = 0x0004_0000; /* 256 KiB (<=2 clusters) */
+pub(super) const COMPUTE_CTX_STORE_BYTES: usize = 0x0004_0000; /* 256 KiB (<=2 clusters) */
 
 const MAX_COMPUTE_CTX_STORE_BYTES: usize = 0x0010_0000; /* 1 MiB (8 clusters, G15D) */
 
@@ -280,6 +280,19 @@ pub(crate) const fn classic_scs_ranges(k: usize, seeds: u32) -> [(u64, u64); 6] 
 /// it can live in the GPU's L2 and the SLC. The CPU seeds the free list and the page list, and
 /// firmware shares the auxiliary page, so every other range stays uncached.
 pub(crate) const fn classic_scs_pte(i: usize) -> u64 {
+    if i == 0 {
+        PTE_GPU_CACHED_RW
+    } else {
+        PTE_GPU_SHARED_RW
+    }
+}
+
+/// Leaf attributes of range `i` of a Classic compute reservation (`ensure_classic_compute_mapped`).
+/// Range 0 is the UMA shader-private pool: only the GPU loads and stores it, with no CPU mapping
+/// and no firmware address, so it lives in the GPU's L2 and the SLC like `classic_scs_pte`. The
+/// remaining ranges hold CPU-seeded allocator state, page lists, preemption/context buffers, or
+/// firmware auxiliary pages and stay uncached.
+pub(crate) const fn classic_compute_pte(i: usize) -> u64 {
     if i == 0 {
         PTE_GPU_CACHED_RW
     } else {
@@ -635,7 +648,7 @@ impl Vm {
             pages[off + 2] = sl.aux_fw.pages.as_slice();
         }
         let n = 3 + 3 * slot_count;
-        self.map_internal_ranges(&ranges[..n], &pages[..n], |_| PTE_GPU_SHARED_RW)?;
+        self.map_internal_ranges(&ranges[..n], &pages[..n], classic_compute_pte)?;
         *self.classic_compute_state.lock() = Some(state);
         self.classic_compute_mapped.store(true, Ordering::Release);
         Ok(())
