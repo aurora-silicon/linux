@@ -71,6 +71,7 @@ struct avd_decoded_buffer {
  struct {struct vb2_v4l2_buffer vb;} base;
  struct avd_av1_cdfs *av1_cdfs;
  struct avd_buf av1_seg;
+ bool av1_saved;
  unsigned int bank;
  struct {unsigned short width,height,upscaled_width; size_t seg_size;} av1;
 };
@@ -151,7 +152,7 @@ static void inheritance(unsigned int residue,unsigned int mode,const char *neigh
  struct avd_decoded_buffer src={0},dst={0};struct avd_av1_ctx av1={0};struct avd_ctx ctx={.priv=&av1};struct avd_av1_run run={0};set_frame_ctx(&ctx);
  struct avd_av1_cdfs expected={0},saved={0},probabilities={0},output;
  dst.base.vb.vb2_buf.planes[0].length=dst_len;
- src.av1_cdfs=&saved;
+ src.av1_cdfs=&saved;src.av1_saved=true;
  src.av1.width=1919;src.av1.height=1079;src.av1.upscaled_width=1920;
  reference=&src;
  memset(&output,0xa5,sizeof(output));
@@ -252,14 +253,15 @@ static void segmap(unsigned char flags,unsigned char primary,unsigned int ref_w,
  assert(dst.av1.seg_size==seg);
  dst.av1_seg=(struct avd_buf){.cpu=map,.addr=0x310000000ULL,.size=seg};
  src.av1_seg=(struct avd_buf){.cpu=saved,.addr=0x320000000ULL,.size=ref_seg};
- src.av1.width=ref_w-1;src.av1.height=ref_h-1;src.av1.upscaled_width=ref_w;
+ src.av1.width=ref_w-1;src.av1.height=ref_h-1;src.av1.upscaled_width=ref_w;src.av1_saved=true;
  memset(map,0xa5,seg);
  for(size_t i=0;i<ref_seg;i++)saved[i]=(unsigned char)(i*7+1);
  reference=missing?&dst:&src;av1.bufs.no_prev_seg.addr=none;
  memset(&frame,0,sizeof(frame));frame.frame_width_minus_1=1919;frame.upscaled_width=1920;frame.frame_height_minus_1=1079;frame.frame_type=V4L2_AV1_INTER_FRAME;one_tile(30,17);
  frame.primary_ref_frame=primary;frame.ref_frame_idx[0]=0;frame.reference_frame_ts[0]=1000;frame.segmentation.flags=flags;
  run.base.bufs.dst=&dst.base.vb;run.base.y_out=0x120000000ULL;
- assert(avd_av1_run_preamble(&ctx,&run)==0);
+ /* A frame whose primary reference is missing is refused before it gets here. */
+ assert(avd_av1_run_preamble(&ctx,&run)==(missing?-EINVAL:0));
  lookup_calls=0;
  avd_av1_prepare_seg(&ctx,&run);
  assert(lookup_calls==(primary!=7));
@@ -316,7 +318,7 @@ def main():
     macros = src[src.index('#define AVD_CDFS_SIZE'):src.index('struct avd_av1_run {')]
     macros += re.search(r'^#define AV1_REF_SCALE_SHIFT[ \t]+\d+\n', src, re.M).group()
     macros += re.search(r'^#define AVD_AV1_MIN_FRAME[ \t]+\d+\n', src, re.M).group()
-    functions = {n: function(src, n) for n in ['avd_av1_ref_ts', 'avd_av1_default_cdf', 'avd_av1_writes_seg', 'avd_av1_ref_bank', 'avd_av1_prepare_prob', 'avd_av1_prepare_seg', 'avd_av1_seg_size', 'avd_color_size', 'avd_av1_check_tiles', 'avd_av1_check_tile_dim', 'avd_av1_check_tile_info', 'avd_av1_copy_tile_group_buf', 'avd_av1_copy_tile_group', 'avd_av1_seq_image_fmt', 'avd_av1_validate_sequence', 'avd_av1_check_frame_size', 'avd_av1_validate_frame', 'avd_av1_ref_scale_valid', 'avd_av1_check_refs', 'avd_av1_validate_run', 'avd_av1_run_preamble', 'avd_av1_adjust_decoded_fmt']}
+    functions = {n: function(src, n) for n in ['avd_av1_ref_ts', 'avd_av1_default_cdf', 'avd_av1_writes_seg', 'avd_av1_ref_bank', 'avd_av1_prepare_prob', 'avd_av1_prepare_seg', 'avd_av1_seg_size', 'avd_color_size', 'avd_av1_check_tiles', 'avd_av1_check_tile_dim', 'avd_av1_check_tile_info', 'avd_av1_copy_tile_group_buf', 'avd_av1_copy_tile_group', 'avd_av1_seq_image_fmt', 'avd_av1_validate_sequence', 'avd_av1_check_frame_size', 'avd_av1_validate_frame', 'avd_av1_ref_scale_valid', 'avd_av1_check_refs', 'avd_av1_get_dist', 'avd_av1_needs_saved', 'avd_av1_check_saved', 'avd_av1_validate_run', 'avd_av1_run_preamble', 'avd_av1_adjust_decoded_fmt']}
     # Each mutation names the extracted text it rewrites; a stale one is refused, never run as a no-op.
     mutations = {
         'round-up': (None, 'ALIGN_DOWN((dst), AVD_ALIGN)', 'ALIGN((dst), AVD_ALIGN)'),

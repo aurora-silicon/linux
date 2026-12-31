@@ -242,8 +242,10 @@ pixel hashes and performance must still be qualified on hardware.
 
 Only successful PP retirement copies coherent CDF output into the producer's
 CAPTURE tail, retaining the saved-reference ABI for subsequent pictures after
-bank reuse. Error/reset retirement discards output. Banks, FIFOs, CAPTURE and
-requests remain owned through PP; VP completion only publishes readiness.
+bank reuse. Error/reset retirement discards output, and a later picture that
+needs the CDFs, segment ids or motion field of that picture is refused. Banks,
+FIFOs, CAPTURE and requests remain owned through PP; VP completion only
+publishes readiness.
 The existing CPU-mappable CAPTURE requirement is retained. No CPU DMA sync is
 attempted on a CAPTURE allocation still owned by PP.
 
