@@ -3527,6 +3527,31 @@ static void ave_6070_h264_vui_colorimetry(struct kunit *test)
 	}
 }
 
+/* T8152 builds differ in Process size despite matching preload sizes. */
+static void ave_t8152_builds(struct kunit *test)
+{
+	const struct ave_variant *v = &ave_t8152;
+	const struct ave_fw_build *build;
+	u32 crc = AVE_FW_TEXT_CRC_T8152_26A428;
+
+	build = ave_fw_find_build(v, 0x14c000, 0x12c000, crc);
+	KUNIT_ASSERT_NOT_NULL(test, build);
+	KUNIT_EXPECT_EQ(test, build->text_boot_word, 0x4224U);
+	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(crc));
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(crc), &ave_layout_26a428);
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T8152_26B123),
+			    &ave_layout_26b123);
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T8152_26B7124),
+			    &ave_layout_26b123);
+
+	/* The same encoder version on T8142 does not qualify its image on T8152. */
+	KUNIT_EXPECT_NULL(test, ave_fw_find_build(v, 0x14c000, 0x12c000,
+						  AVE_FW_TEXT_CRC_T8142_26A428));
+	KUNIT_EXPECT_NULL(test, ave_fw_find_build(v, 0x154000, 0x12c000, crc));
+	KUNIT_EXPECT_NULL(test, ave_fw_find_build(v, 0x14c000, 0x130000, crc));
+	KUNIT_EXPECT_NULL(test, ave_fw_find_build(v, 0x14c000, 0x12c000, crc ^ 1));
+}
+
 /*
  * Gen 19 (T8152 / M6) widens the HEVC CTB from 32x32 to 64x64: verify Start
  * updates both SPS log2_diff_max_min_luma_coding_block_size (+0x6744) and PPS
@@ -3726,6 +3751,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t8103_cpu_dart_filter),
 	KUNIT_CASE(ave_t6050_cpu_dart_filter),
 	KUNIT_CASE(ave_empty_last_buf_metadata_reset),
+	KUNIT_CASE(ave_t8152_builds),
 	KUNIT_CASE(ave_gen19_hevc_ctb_qp_depth),
 	KUNIT_CASE(ave_6070_portrait),
 	KUNIT_CASE(ave_counted_h264_max_height),

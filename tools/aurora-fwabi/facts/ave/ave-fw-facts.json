@@ -218,6 +218,16 @@
    "text_size": "0xcc000",
    "data_size": "0x128000",
    "text_crc": "0xa82dae1d"
+  },
+  {
+   "soc": "t8152",
+   "build": "26A428",
+   "text_size": "0x14c000",
+   "data_size": "0x12c000",
+   "text_crc": "0xdb9ebab1",
+   "also": [
+    "26A434"
+   ]
   }
  ]
 }
