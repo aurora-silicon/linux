@@ -10,6 +10,7 @@
 #include <linux/firmware.h>
 #include <brcmu_wifi.h>
 #include <brcmu_utils.h>
+#include <brcm_hw_ids.h>
 #include "core.h"
 #include "bus.h"
 #include "debug.h"
@@ -558,6 +559,14 @@ struct brcmf_mp_device *brcmf_get_module_param(struct device *dev,
 	settings->feature_disable = brcmf_feature_disable;
 	settings->fcmode = brcmf_fcmode;
 	settings->roamoff = !!brcmf_roamoff;
+	/*
+	 * The firmware roaming engine on BCM4378/BCM4387 can drop the link
+	 * with BRCMF_E_LINK / BRCMF_E_REASON_LOW_RSSI and leave the join
+	 * engine wedged on the next connect. Leave roaming to the host on
+	 * these chips by default.
+	 */
+	if (chip == BRCM_CC_4378_CHIP_ID || chip == BRCM_CC_4387_CHIP_ID)
+		settings->roamoff = true;
 	settings->iapp = !!brcmf_iapp_enable;
 #ifdef DEBUG
 	settings->ignore_probe_fail = !!brcmf_ignore_probe_fail;
