@@ -13,6 +13,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/irqflags.h>
@@ -921,6 +922,23 @@ static bool dcp_v27_hdmi_replug(struct apple_dcp *dcp, bool down)
 	return true;
 }
 
+static void dcp_v27_hdmi_irq_disable(struct apple_dcp *dcp, struct dcp_v27_sleep *s)
+{
+	if (!s || !dcp->hdmi_hpd_irq || s->ext_hdmi_irq_disabled)
+		return;
+	disable_irq(dcp->hdmi_hpd_irq);
+	s->ext_hdmi_irq_disabled = true;
+}
+
+static bool dcp_v27_hdmi_irq_enable(struct apple_dcp *dcp, struct dcp_v27_sleep *s)
+{
+	if (!s || !dcp->hdmi_hpd_irq || !s->ext_hdmi_irq_disabled)
+		return false;
+	s->ext_hdmi_irq_disabled = false;
+	enable_irq(dcp->hdmi_hpd_irq);
+	return true;
+}
+
 /*
  * The ports take their state again: on a full wake, or when the sleep is given up, by this
  * processor's own suspend or by its restart. A released display comes back the same way in
@@ -952,6 +970,10 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 	 */
 	if (!s || s->phase != V27_FAILED)
 		dcp_fabric_hdmi_converter_idle(dcp);
+	/* An empty port had no link to restore. Sample it after unmasking HPD. */
+	if (dcp_v27_hdmi_irq_enable(dcp, s) && !hdmi && s->phase == V27_LIVE &&
+	    !dcp_ext_idle_failed_dark(dcp))
+		dcp_hdmi_replay_plug(dcp);
 	if (!s || !(wake ? s->ext_wake : s->ext_torn))
 		return;
 	if (wake)
@@ -1763,6 +1785,7 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		s->ext_failed_dark = failed_dark;
 		s->ext_idle_dark = idle_dark;
 		s->attempt++;
+		dcp_v27_hdmi_irq_disable(dcp, s);
 		ret = dcp_v27_sleep_register(dcp, s);
 		if (ret) {
 			s->ext_failed_dark = false;
@@ -1812,6 +1835,11 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		cancel_delayed_work_sync(&s->ext_watch);
 	}
 	if (dcp_v27_external(dcp) && dcp_t6050_ext_sleep) {
+		/*
+		 * Quiesce the fixed HDMI HPD interrupt before tearing down the
+		 * sink so edges cannot race release, suspend, or wake replug.
+		 */
+		dcp_v27_hdmi_irq_disable(dcp, s);
 		ret = dcp_v27_ext_release(dcp);
 		if (ret < 0)
 			return ret;
@@ -2096,9 +2124,16 @@ int dcp_v27_sleep_resume(struct apple_dcp *dcp)
 	int ret = dcp_v27_sleep_restart(dcp);
 
 	if (dark) {
-		if (!ret && idle_dark && !pm_dark_wake() && dcp->hdmi_hpd_irq) {
+		if (pm_dark_wake()) {
+			if (dcp->sleep_v27 && dcp->sleep_v27->ext_hdmi_irq_disabled)
+				dcp->sleep_v27->ext_dark_owed = true;
+			return ret;
+		}
+		dcp_v27_hdmi_irq_enable(dcp, dcp->sleep_v27);
+		if (!ret && idle_dark && dcp->hdmi_hpd_irq) {
 			dcp_fabric_hdmi_resume(dcp);
 			dcp_fabric_hdmi_converter_idle(dcp);
+			dcp_hdmi_replay_plug(dcp);
 		}
 		return ret;
 	}
