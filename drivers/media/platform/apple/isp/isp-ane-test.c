@@ -74,25 +74,30 @@ static void isp_test_ane_fallback(struct kunit *test)
 	isp->dev = kunit_device_register(test, "apple-isp-ane-test");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
 	/* No endpoint: a failed stream changes nothing. */
-	isp_ane_stream_failed(isp);
+	isp_ane_stream_failed(isp, -ETIME);
 	KUNIT_EXPECT_FALSE(test, isp->ane_failed);
 	/* An endpoint that worked for a stream: a later failure is not its fault. */
 	isp->ane_untested = true;
 	isp_ane_stream_started(isp);
-	isp_ane_stream_failed(isp);
+	isp_ane_stream_failed(isp, -ETIME);
+	KUNIT_EXPECT_FALSE(test, isp->ane_failed);
+	/* The app was killed, or memory ran out: not its fault either. */
+	isp->ane_untested = true;
+	isp_ane_stream_failed(isp, -EINTR);
+	isp_ane_stream_failed(isp, -ENOMEM);
 	KUNIT_EXPECT_FALSE(test, isp->ane_failed);
 	/* Set, then the stream failed (also after the firmware already stopped). */
 	isp->ane_untested = true;
 	isp->ane_set = true;
 	KUNIT_EXPECT_TRUE(test, isp_ane_mlvnr_usable(isp));
-	isp_ane_stream_failed(isp);
+	isp_ane_stream_failed(isp, -ETIME);
 	KUNIT_EXPECT_TRUE(test, isp->ane_failed);
 	/* Firmware still running keeps the endpoint set: a retry gets no MLVNR. */
 	KUNIT_EXPECT_FALSE(test, isp_ane_mlvnr_usable(isp));
 	isp->ane_failed = false;
 	isp->ane_untested = true;
 	isp->ane_set = false;
-	isp_ane_stream_failed(isp);
+	isp_ane_stream_failed(isp, -ETIME);
 	KUNIT_EXPECT_TRUE(test, isp->ane_failed);
 
 	/* A firmware stopped by force with the endpoint attached ends it too. */

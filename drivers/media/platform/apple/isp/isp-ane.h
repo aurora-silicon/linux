@@ -5,7 +5,7 @@
 #include "isp-drv.h"
 
 void isp_ane_attach(struct apple_isp *isp);
-void isp_ane_stream_failed(struct apple_isp *isp);
+void isp_ane_stream_failed(struct apple_isp *isp, int err);
 void isp_ane_stream_started(struct apple_isp *isp);
 bool isp_ane_mlvnr_usable(struct apple_isp *isp);
 void isp_ane_firmware_failed(struct apple_isp *isp);

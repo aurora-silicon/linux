@@ -267,9 +267,14 @@ void isp_ane_attach(struct apple_isp *isp)
  * The camera must work without MLVNR: a stream that fails to start with the
  * endpoint set (the firmware's ANE client asserting) stops the endpoint for
  * every later stream, until the driver is loaded again.
+ *
+ * @err is what the start failed with. An app killed while its set file was
+ * read (-EINTR) or a lack of memory says nothing about the endpoint.
  */
-void isp_ane_stream_failed(struct apple_isp *isp)
+void isp_ane_stream_failed(struct apple_isp *isp, int err)
 {
+	if (err == -EINTR || err == -ENOMEM)
+		return;
 	/* The firmware may already have stopped, with the endpoint. */
 	if (!isp->ane_untested || isp->ane_failed)
 		return;

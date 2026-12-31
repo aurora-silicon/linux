@@ -817,7 +817,7 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 	err = apple_isp_start_camera(isp);
 	if (err) {
 		dev_err(isp->dev, "failed to start camera: %d\n", err);
-		isp_ane_stream_failed(isp);
+		isp_ane_stream_failed(isp, err);
 		goto unadmit;
 	}
 
@@ -844,10 +844,15 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 		goto stop_camera;
 	}
 
+	/* Revoked since: a refusal here is not the ANE endpoint's fault. */
+	err = apple_isp_capture_admit(isp);
+	if (err)
+		goto stop_camera;
+
 	err = apple_isp_start_capture(isp);
 	if (err) {
 		dev_err(isp->dev, "failed to start capture: %d\n", err);
-		isp_ane_stream_failed(isp);
+		isp_ane_stream_failed(isp, err);
 		goto stop_camera;
 	}
 
@@ -864,7 +869,7 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 	err = isp_stream_set_running(isp);
 	if (err) {
 		if (READ_ONCE(isp->ipc_error))
-			isp_ane_stream_failed(isp);
+			isp_ane_stream_failed(isp, err);
 		apple_isp_stop_capture(isp);
 		goto stop_camera;
 	}
