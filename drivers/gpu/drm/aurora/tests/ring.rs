@@ -220,7 +220,7 @@ mod suite {
             [att(0x40_0000_0000, 0x10_0000), att(0x40_0100_0000, 0x1000)],
         );
         let one = ring::RenderLimits { attachments: false, ..two };
-        let (cmd, full) = (ok!(decode(&list, 2, &two)), [att(0x1000, 0x1000); 17]);
+        let (cmd, full) = (ok!(decode(&list, 2, &two)), [att(0x10_0000_4000, 0x1000); 17]);
         checks!(decode(&full[..16], 16, &two).is_ok());
         eqs!(ok!(cmd.attachments.ranges.get(..cmd.attachments.count))
                 => &[(0x40_0000_0000, 0x40_0010_0000), (0x40_0100_0000, 0x40_0100_1000)],
@@ -229,9 +229,12 @@ mod suite {
             decode(&[], 0, &two).err() => Some(EINVAL),
             decode(&full, 17, &two).err() => Some(EINVAL));
         for a in [
-            att(0x1000, 0), att(u64::MAX, 2),
-            uapi::drm_aurora_attachment { pad: 1, ..att(0x1000, 0x1000) },
-            uapi::drm_aurora_attachment { flags: 1, ..att(0x1000, 0x1000) },
+            att(0x10_0000_4000, 0), att(u64::MAX, 2),
+            att(0x1000, 0x1000),
+            att(two.vm_end - 0x1000, 0x2000),
+            att(0xffff_fc00_0000_0000, 0x1000),
+            uapi::drm_aurora_attachment { pad: 1, ..att(0x10_0000_4000, 0x1000) },
+            uapi::drm_aurora_attachment { flags: 1, ..att(0x10_0000_4000, 0x1000) },
         ] { eqs!(decode(&[a], 1, &two).err() => Some(EINVAL)); }
     }
 
@@ -2224,7 +2227,9 @@ mod suite {
                 eqs!(
                     zls(2048, 0x10_4000_0000, 0xffff_c001).err() => Some(EINVAL),
                     zls(2048, 0, 0xffff_c001).err() => Some(EINVAL),
+                    zls(2048, u64::MAX - 0x1000, 0xffff_c001).err() => Some(EINVAL),
                     zls(2, 0x10_4000_0000, 0x4002 | low).err() => Some(EINVAL),
+                    zls(1, 0x10_4000_0000, 0x0002 | low).err() => Some(EINVAL),
                 );
             }
         }
@@ -2235,8 +2240,50 @@ mod suite {
             depth_stride_bytes: 63 << 14,
             ..base_render
         };
-        checks!(pkt_decode_render(&lines, &m6).is_ok());
-        eqs!(pkt_decode_render(&lines, &m5).err() => Some(EINVAL));
+        let lines_stencil = Rend {
+            layers: 6,
+            stencil_base: chip::VM_END_42BIT - 6 * 0x2000,
+            stencil_stride_bytes: 63 << 14,
+            ..base_render
+        };
+        let lines_edge = Rend {
+            layers: 6,
+            depth_base: chip::VM_END_42BIT - 5 * 0x2000 - 0x80,
+            depth_stride_bytes: 63 << 14,
+            ..base_render
+        };
+        let lines_past = Rend {
+            layers: 6,
+            depth_base: chip::VM_END_42BIT - 5 * 0x2000,
+            depth_stride_bytes: 63 << 14,
+            ..base_render
+        };
+        checks!(
+            pkt_decode_render(&lines, &m6).is_ok(),
+            pkt_decode_render(&lines_stencil, &m6).is_ok(),
+            pkt_decode_render(&lines_edge, &m6).is_ok(),
+        );
+        eqs!(
+            pkt_decode_render(&lines, &m5).err() => Some(EINVAL),
+            pkt_decode_render(&lines_stencil, &m5).err() => Some(EINVAL),
+            pkt_decode_render(&lines_past, &m6).err() => Some(EINVAL),
+        );
+
+        /* Exercise checked_add overflow even when the start VA itself is below vm_end. */
+        let wrap = ring::RenderLimits { vm_end: u64::MAX, ..m5 };
+        let zls_wrap = Rend {
+            layers: 2,
+            depth_base: u64::MAX - 0x80,
+            depth_stride_bytes: 1,
+            ..base_render
+        };
+        eqs!(
+            pkt_decode_render(&zls_wrap, &wrap).err() => Some(EINVAL),
+            pkt_decode_render(
+                &Rend { sampler_heap: u64::MAX - 4, sampler_count: 1, ..base_render },
+                &wrap,
+            ).err() => Some(EINVAL),
+        );
 
         /* 4. Alignment on isp_dbias_base / isp_oclqry_base and sampler pair consistency. */
         let dbias4 = Rend { isp_dbias_base: 0x10_1000_1004, ..base_render };
@@ -2312,6 +2359,34 @@ mod suite {
             let c = Comp { cdm_ctrl_stream_base: b, cdm_ctrl_stream_end: e, ..Default::default() };
             eqs!(pkt_decode_compute(&c, &m1).err() => Some(EINVAL));
         }
+        let max_cnt = ring::MAX_SAMPLER_COUNT;
+        let max_bytes = u64::from(max_cnt) * 8;
+        checks!(
+            pkt_decode_render(
+                &Rend { sampler_heap: chip::VM_END_42BIT - 16, sampler_count: 2, ..base_render },
+                &m5,
+            ).is_ok(),
+            pkt_decode_render(
+                &Rend {
+                    sampler_heap: chip::VM_END_42BIT - max_bytes,
+                    sampler_count: max_cnt,
+                    ..base_render
+                },
+                &m5,
+            ).is_ok(),
+            pkt_decode_compute(
+                &Comp { sampler_heap: chip::VM_END_42BIT - 16, sampler_count: 2, ..base_comp },
+                &m5,
+            ).is_ok(),
+            pkt_decode_compute(
+                &Comp {
+                    sampler_heap: chip::VM_END_42BIT - max_bytes,
+                    sampler_count: max_cnt,
+                    ..base_comp
+                },
+                &m5,
+            ).is_ok(),
+        );
         eqs!(
             pkt_decode_compute(&Comp { sampler_count: 1, ..base_comp }, &m5).err() => Some(EINVAL),
             pkt_decode_compute(&Comp { sampler_heap: 0x20_0000_0000, ..base_comp }, &m5).err()
@@ -2324,21 +2399,44 @@ mod suite {
                 &Comp { sampler_heap: chip::TTB1_BASE_39BIT, sampler_count: 1, ..base_comp },
                 &m1,
             ).err() => Some(EINVAL),
+            pkt_decode_compute(
+                &Comp { sampler_heap: chip::VM_END_42BIT - 8, sampler_count: 2, ..base_comp },
+                &m5,
+            ).err() => Some(EINVAL),
+            pkt_decode_compute(
+                &Comp {
+                    sampler_heap: chip::VM_END_42BIT - max_bytes + 8,
+                    sampler_count: max_cnt,
+                    ..base_comp
+                },
+                &m5,
+            ).err() => Some(EINVAL),
+            pkt_decode_compute(
+                &Comp { sampler_heap: u64::MAX - 4, sampler_count: 1, ..base_comp },
+                &wrap,
+            ).err() => Some(EINVAL),
         );
 
-        /* 6. QUEUE_CREATE usc_exec_base bounds across 42-bit and 39-bit UAT chips. */
+        /* 6. QUEUE_CREATE usc_exec_base 4 GiB alignment and bounds across 42-bit / 39-bit chips. */
+        let win = 1u64 << 32;
+        let max_42 = (chip::VM_END_42BIT - win) & !(win - 1);
+        let max_39 = (chip::VM_END_39BIT - win) & !(win - 1);
         checks!(
             ring::valid_usc_exec_base(m5_spec, 0x10_0000_0000),
             ring::valid_usc_exec_base(m5_spec, 0x100_0000_0000),
-            ring::valid_usc_exec_base(m5_spec, chip::VM_END_42BIT - (1u64 << 32)),
+            ring::valid_usc_exec_base(m5_spec, max_42),
             ring::valid_usc_exec_base(m4_spec, 0x10_0000_0000),
             ring::valid_usc_exec_base(m1_spec, 0x10_0000_0000),
-            ring::valid_usc_exec_base(m1_spec, chip::VM_END_39BIT - (1u64 << 32)),
+            ring::valid_usc_exec_base(m1_spec, max_39),
         );
         for bad in [
             0u64,
             0x1000,
-            chip::VM_END_42BIT - (1u64 << 32) + 4,
+            0x11_0000_4000,
+            max_42 + 0x4000,
+            max_42 + win,
+            chip::VM_END_42BIT - win,
+            chip::VM_END_42BIT - win + 4,
             chip::VM_END_42BIT,
             chip::TTB1_BASE_42BIT,
             chip::TTB1_BASE_42BIT + 0x20_0000_0000,
@@ -2352,8 +2450,11 @@ mod suite {
         for bad in [
             0u64,
             0x1000,
+            0x11_0000_4000,
+            max_39 + 0x4000,
             0x6f_0000_0000,
-            chip::VM_END_39BIT - (1u64 << 32) + 4,
+            chip::VM_END_39BIT - win,
+            chip::VM_END_39BIT - win + 4,
             0x70_0000_0000,
             0x100_0000_0000,
             chip::TTB1_BASE_39BIT,
@@ -2402,6 +2503,7 @@ mod suite {
         );
         eqs!(
             decode_att(&mut buf, false, chip::TTB1_BASE_42BIT, 0x4000, &m5).err() => Some(EINVAL),
+            decode_att(&mut buf, false, 0x1000, 0x1000, &m5).err() => Some(EINVAL),
             decode_att(&mut buf, false, chip::TTB1_BASE_39BIT, 0x4000, &m1).err() => Some(EINVAL),
             decode_att(&mut buf, false, 0x70_0000_0000, 0x4000, &m1).err() => Some(EINVAL),
             decode_att(&mut buf, false, 0x1000, 0x1000, &m1).err() => Some(EINVAL),
@@ -2431,10 +2533,24 @@ mod suite {
         for bad_ray in [
             uapi::drm_aurora_ray_query { intersection_pool: chip::VM_END_42BIT, ..good_ray },
             uapi::drm_aurora_ray_query {
-                intersection_default_program: chip::VM_END_42BIT, ..good_ray
+                intersection_pool: chip::VM_END_42BIT - 0x4000,
+                intersection_pool_bytes: 0x8000,
+                ..good_ray
             },
             uapi::drm_aurora_ray_query {
                 intersection_pool: chip::TTB1_BASE_42BIT, ..good_ray
+            },
+            uapi::drm_aurora_ray_query {
+                intersection_default_program: chip::VM_END_42BIT, ..good_ray
+            },
+            uapi::drm_aurora_ray_query {
+                intersection_default_program: chip::TTB1_BASE_42BIT + 0x20_0000_0000, ..good_ray
+            },
+            uapi::drm_aurora_ray_query {
+                intersection_default_program: (1u64 << 63) | 0x100_1002_0000, ..good_ray
+            },
+            uapi::drm_aurora_ray_query {
+                intersection_default_program: 0x1000, ..good_ray
             },
         ] {
             eqs!(decode_comp_ray(&mut buf, &bad_ray).err() => Some(EINVAL));

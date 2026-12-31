@@ -632,6 +632,7 @@ mod suite {
         let (ssz, rsz) = (core::mem::size_of::<uapi::drm_aurora_sub_hdr>(), 40usize);
         let comp = |sampler_count| uapi::drm_aurora_pkt_compute {
             cdm_ctrl_stream_base: 0x10_0000_4000, cdm_ctrl_stream_end: 0x10_0000_8000,
+            sampler_heap: if sampler_count != 0 { 0x10_0001_0000 } else { 0 },
             sampler_count, ..Default::default()
         };
         let mut pkt = [0u8; 256];
