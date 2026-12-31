@@ -3640,7 +3640,9 @@ fn encode_sksm_render_m5_fs(
     let scs = ray.scratch.enabled();
     let ift = ray.tables.gen1_words();
 
-    let n_f0 = {
+    /* The command says where the first two parts of the main list end. Take that from the list:
+     * the last part is one write shorter without 0x160a8. */
+    let (n_f0_setup, n_f0_launch, n_f0) = {
         let mut rw = RegWriter::new(fs, 0x0a0);
         rw.push(if hal400 { 0x8139 } else { 0x01739 }, 1);
         if scs {
@@ -3747,12 +3749,14 @@ fn encode_sksm_render_m5_fs(
                 rw.push(0x17d9, 1);
             }
         }
+        let setup = rw.count;
         regs!(rw; 0x0a741 => 0, 0x16020 => 1);
+        let launch = rw.count;
         if emit_gtp {
             rw.push(0x160a8, 0x20);
         }
         rw.push(0x16068, 0x4_0000);
-        rw.finish_m5(a.fs_desc_low_va)
+        (setup, launch, rw.finish_m5(a.fs_desc_low_va))
     };
 
     let (m5_p_store_zls, m5_p_both, m5_p_load_zls) = if hal400 {
@@ -3852,8 +3856,8 @@ fn encode_sksm_render_m5_fs(
         q 0x038 => a.scene_end_va, q 0x040 => a.tilemap_va, q 0x048 => p.ppp_multisamplectl,
         d 0x050 => samples, d 0x054 => d.macro_size as u32,
         q 0x068 => u64::from(p.isp_merge_upper_x) | (u64::from(p.isp_merge_upper_y) << 32),
-        d 0x078 => (d.tiles_x * d.tiles_y) as u32, w 0x080 => (n_f0 - 4) as u16,
-        w 0x082 => (n_f0 - 2) as u16, w 0x084 => (n_f0 - 2) as u16, w 0x088 => n_f0 as u16,
+        d 0x078 => (d.tiles_x * d.tiles_y) as u32, w 0x080 => n_f0_setup as u16,
+        w 0x082 => n_f0_launch as u16, w 0x084 => n_f0_launch as u16, w 0x088 => n_f0 as u16,
         b 0x090 => a.pass_seq,
     );
 
@@ -3903,7 +3907,7 @@ fn encode_sksm_render_m5_fs(
     }
 
     [
-        Some((0x0a0, (n_f0 - 4) as u8)),
+        Some((0x0a0, n_f0_setup as u8)),
         Some((0x7c0, n_f1 as u8)),
         Some((0xee0, n_f2 as u8)),
         Some((0x1600, n_f3 as u8)),

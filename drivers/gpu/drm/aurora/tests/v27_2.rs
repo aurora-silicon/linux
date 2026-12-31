@@ -304,7 +304,7 @@ mod suite {
                  [0x38, 0x3a, 0x3c].map(|o| usize::from(rd16(&ta, o)))
                      => [ta_rq.len() - 3, ta_rq.len(), ta_rq.len()],
                  [0x80, 0x82, 0x84, 0x88].map(|o| usize::from(rd16(&fs, o)))
-                     => [fs_rq.len() - 4, fs_rq.len() - 2, fs_rq.len() - 2, fs_rq.len()],
+                     => [fs_rq.len() - 3, fs_rq.len() - 1, fs_rq.len() - 1, fs_rq.len()],
                  (ta1[0], fs1[0]) => (
                      ta0[0].map(|(o, n)| (o, n + 2 * v as u8)),
                      fs0[0].map(|(o, n)| (o, n + 2 * f as u8)),
