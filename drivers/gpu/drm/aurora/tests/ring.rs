@@ -426,11 +426,17 @@ mod suite {
         }
         let (mut long, n) = (ok!(RenderLog::new()), RENDER_LOG as u64 + 3);
         for seq in 1..=n { long.note(mk(seq, 0, 1000 + seq)); }
+        eqs!(long.through_live(3, 0, 3) => Through::Nothing,
+            long.through_live(3, 0, 2) => Through::Newest,
+            long.through_live_kick(3, 0, 1003) => Through::Nothing,
+            long.through_live_kick(3, 0, 1002) => Through::Newest);
         long.note(mk(2, 0, 9999));
         eqs!(long.through(n, 0) => Through::At(mk(n, 0, 1000 + n)),
             long.through(3, 0) => Through::Newest,
             long.through(4, 0) => Through::At(mk(4, 0, 1004)),
-            long.through(n, 1) => Through::Newest);
+            long.through(n, 1) => Through::Nothing,
+            long.through_live_kick(3, 0, 1003) => Through::Newest,
+            long.through_live_kick(3, 0, 9999) => Through::Nothing);
     }
 
     #[test]
@@ -509,7 +515,11 @@ mod suite {
         for seq in 1..=n { long.note(mk(seq, 0, 500 + seq)); }
         eqs!(long.through(3, 0) => CompThrough::Newest,
             long.through(4, 0) => CompThrough::At(mk(4, 0, 504)),
-            long.through(n, 1) => CompThrough::Newest);
+            long.through(n, 1) => CompThrough::Nothing,
+            long.through_live(3, 0, 3) => CompThrough::Nothing,
+            long.through_live(3, 0, 2) => CompThrough::Newest,
+            long.through_live_kick(3, 0, 503) => CompThrough::Nothing,
+            long.through_live_kick(3, 0, 502) => CompThrough::Newest);
         // Stale-slot hole guard: skipping seq LOG+1 must ignore 128-stale slot 1.
         let (mut ch, mut rh) = (ok!(ComputeLog::new()), ok!(RenderLog::new()));
         let rmk = |seq, pair, kick| RenderMark { seq, kick, stamp: seq, pair, initbm: false };

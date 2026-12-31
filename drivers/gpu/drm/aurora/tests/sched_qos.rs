@@ -869,13 +869,16 @@ mod suite {
             resolve_classic_comp_bar(&log, 2, true, pipe, 2) => None,
             resolve_classic_comp_bar(&log, 3, false, pipe, 0) => None
         );
-        // Age out seq 1..5 past COMPUTE_LOG (128): older target falls back to pipe.last_target.
+        // Age out seq 1..12 past COMPUTE_LOG (128): live aged-out targets fall back to
+        // pipe.last_target, while retired aged-out watermarks (evicted_kick = 12 <= 100) elide.
         for seq in 6..=140u64 {
             log.note(ComputeMark { seq, kick: seq, stamp: seq * 0x100, ch: 0 });
         }
         eqs!(
-            resolve_classic_comp_bar(&log, 2, true, Some((0x5000, 0x8c00, 15)), 100)
+            resolve_classic_comp_bar(&log, 2, true, Some((0x5000, 0x8c00, 15)), 5)
                 => Some((0x5000, 0x8c00, 15, u64::MAX)),
+            resolve_classic_comp_bar(&log, 2, true, Some((0x5000, 0x8c00, 15)), 100)
+                => None,
             resolve_classic_comp_bar(&log, 135, true, Some((0x5000, 0x8c00, 15)), 100)
                 => Some((0x5000, 135 * 0x100, 15, 135))
         );
