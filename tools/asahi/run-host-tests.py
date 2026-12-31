@@ -52,7 +52,7 @@ KILL = 'kill'
 # A killed mutant shows the failing control: a C assertion or abort (-6), or
 # a Rust panic (exit 101). A Python traceback means the harness itself broke.
 KILL_SIGN = re.compile(
-    r'FAIL line [0-9]+|Assertion (?:failed\b|[`\'"][^\n]+[\'"] failed\b)|": -6\b|"exit": 101\b|panicked at'
+    r'FAIL line [0-9]+|Assertion (?:failed\b|[`\'"][^\n]+[\'"] failed\b)|AssertionError:|": -6\b|"exit": 101\b|panicked at'
 )
 BROKEN_SIGN = re.compile(r'Traceback \(most recent call last\)')
 # Compiler diagnostics (GCC, Clang, rustc) may echo Assertion/FAIL text from

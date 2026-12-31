@@ -311,6 +311,18 @@ def run_subprocess_cases(mod):
                 '',
             ),
             (
+                'python-assertion-error',
+                'import sys; sys.stderr.write("AssertionError: non-contiguous qblk loop\\n"); sys.exit(1)',
+                True,
+                '',
+            ),
+            (
+                'python-traceback-assertion-error',
+                'import sys; sys.stderr.write("Traceback (most recent call last):\\n  File \"t.py\", line 1\\nAssertionError: crash\\n"); sys.exit(1)',
+                False,
+                'exit 1 without a control failure',
+            ),
+            (
                 'warning-then-assert',
                 'import sys; sys.stderr.write("/tmp/a.c:2:9: warning: unused variable \'x\'\\n'
                 '    2 |     int x = 0;\\n'
