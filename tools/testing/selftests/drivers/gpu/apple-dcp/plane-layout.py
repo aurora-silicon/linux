@@ -177,6 +177,7 @@ static bool dcp_is_ext26(struct apple_dcp *dcp) { return false; }
 static bool iomfb_ext26_backing_fresh(struct apple_dcp *dcp,struct drm_framebuffer *fb) { return true; }
 #define to_apple_plane_state(p) container_of(p,struct apple_plane_state,base)
 static struct drm_crtc_state crtc_state = { .mode = { .hdisplay = 3840, .vdisplay = 2160 } };
+static struct drm_crtc_state old_crtc_state = { .mode = { .hdisplay = 3840, .vdisplay = 2160 } };
 static struct drm_plane_state old_plane_state;
 /* The DCP surface of the plane under test carries element geometry. */
 static bool host_element_geometry;
@@ -187,6 +188,7 @@ static enum dcp_ind_plane_action dcp_ind_plane_check(struct drm_plane_state *o,s
 static int drm_atomic_set_crtc_for_plane(struct drm_plane_state *s,void *crtc) { abort(); }
 static void drm_atomic_set_fb_for_plane(struct drm_plane_state *s,struct drm_framebuffer *fb) { abort(); }
 static struct drm_plane_state *drm_atomic_get_old_plane_state(struct drm_atomic_commit *c,struct drm_plane *p) { return &old_plane_state; }
+static struct drm_crtc_state *drm_atomic_get_old_crtc_state(struct drm_atomic_commit *c,void *crtc) { return &old_crtc_state; }
 static struct drm_crtc_state *drm_atomic_get_new_crtc_state(struct drm_atomic_commit *c,void *crtc) { return &crtc_state; }
 static struct drm_plane_state *drm_atomic_get_new_plane_state(struct drm_atomic_commit *c,struct drm_plane *p) { return p->state; }
 static struct drm_crtc_state *drm_atomic_get_crtc_state(struct drm_atomic_commit *c,void *crtc) { return &crtc_state; }
@@ -315,6 +317,7 @@ static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm
         prefix += '#define HAS_HW_SCALING 0\n'
     # KUnit covers the rule itself (iomfb_v27_test.c); here the check has to ask it.
     prefix += '#define HAS_OVERLAY_BLOCKED %d\n' % ('apple_overlay_blocked(' in plane)
+    prefix += '#define HAS_INTERCHANGE_BLOCKED %d\n' % ('apple_interchange_blocked(' in plane)
     prefix += r'''
 #if HAS_OVERLAY_BLOCKED
 static bool host_overlay_blocked;
@@ -325,6 +328,20 @@ static bool apple_overlay_blocked(struct apple_dcp *dcp, const struct drm_atomic
     assert(dcp == &host_dcp_inst && commit && old == &old_plane_state && new->visible);
     host_overlay_asked++;
     return host_overlay_blocked;
+}
+#endif
+#if HAS_INTERCHANGE_BLOCKED
+static bool host_interchange_blocked;
+static unsigned int host_interchange_asked;
+static bool apple_interchange_blocked(struct apple_dcp *dcp, const struct drm_atomic_commit *commit,
+                                      const struct drm_crtc_state *old_cs,
+                                      const struct drm_crtc_state *new_cs,
+                                      const struct drm_plane_state *new)
+{
+    assert(dcp == &host_dcp_inst && commit && old_cs == &old_crtc_state &&
+           new_cs == &crtc_state && new->visible);
+    host_interchange_asked++;
+    return host_interchange_blocked;
 }
 #endif
 '''
@@ -590,6 +607,26 @@ int main(int argc,char **argv) {
 #endif
   return 0;
  }
+ if(!strcmp(test,"interchange-blocked")) {
+#if HAS_INTERCHANGE_BLOCKED
+  init(&fmt_XRGB8888,1920,1080,DRM_FORMAT_MOD_APPLE_INTERCHANGE);
+  host_interchange_blocked=true;
+  /* No display processor behind the CRTC: nobody to ask. */
+  assert(check()==0 && !host_interchange_asked);
+  host_crtc.dcp=&host_dcp_pdev;
+  assert(check()==-EINVAL && host_interchange_asked==1);
+  host_interchange_blocked=false;
+  assert(check()==0 && host_interchange_asked==2);
+  /* A non-visible plane takes no layer and is not asked. */
+  host_interchange_blocked=true;state.base.visible=false;
+  assert(check()==0 && host_interchange_asked==2);
+  host_interchange_blocked=false;
+  puts("PASS Interchange refused while capture indicator needs linear");
+#else
+  puts("SKIP historical reference without H17P Interchange yield");
+#endif
+  return 0;
+ }
  if(!strcmp(test,"h17p-external")) {
 #ifdef LEGACY_H17P_REF
   puts("SKIP historical reference without H17P external policy");
@@ -796,7 +833,8 @@ CASES = ('matrix', 'format-advertisement', 'linear-only-framework', 'gem-short',
          'linear-short', 'p030-avd-128x64', 'p030-avd-4k', 'p030-avd-8k', 'p030-extent',
          'p030-no-element-geometry', 'p030-misaligned-plane', 'p030-misaligned-offset',
          'p030-misaligned-dma', 'p230-interchange', 'nonvisible-fractional',
-         'nonvisible-valid', 'invisible-disable', 'overlay-xrgb', 'overlay-blocked', 'h17p-external', 'scale-bounds', 'scaled-plane')
+         'nonvisible-valid', 'invisible-disable', 'overlay-xrgb', 'overlay-blocked',
+         'interchange-blocked', 'h17p-external', 'scale-bounds', 'scaled-plane')
 MUTATIONS = {
     'callback-ignores-plane-modifiers': ('if (i == plane->modifier_count)', 'if (i == plane->modifier_count && false)'),
     'fractional-allowed': ('bits % block_pixels)', 'false)'),
@@ -819,6 +857,7 @@ MUTATIONS = {
     'hidden-overlay-refused': ('if (!state->visible || !state->fb) continue;', 'if (!state->fb) continue;'),
     'cursor-counted-as-overlay': ('else if (plane->type == DRM_PLANE_TYPE_OVERLAY)', 'else'),
     'overlay-block-ignored': ('if (target && apple_overlay_blocked(', 'if (target && false && apple_overlay_blocked('),
+    'interchange-block-ignored': ('if (target && apple_interchange_blocked(', 'if (target && false && apple_interchange_blocked('),
     'h17p-external-scale-allowed': ('if (target && (dcp_is_external_h17p(target) || target->hw.single_full_frame))', 'if (false)'),
     'single-full-frame-ignored': (' || target->hw.single_full_frame', ''),
     'h17p-primary-position-allowed': ('plane->type != DRM_PLANE_TYPE_PRIMARY,', 'true,'),

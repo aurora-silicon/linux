@@ -147,6 +147,11 @@ bool apple_overlay_blocked(struct apple_dcp *dcp,
 			   const struct drm_atomic_commit *commit,
 			   const struct drm_plane_state *old,
 			   const struct drm_plane_state *new);
+bool apple_interchange_blocked(struct apple_dcp *dcp,
+			       const struct drm_atomic_commit *commit,
+			       const struct drm_crtc_state *old_crtc_state,
+			       const struct drm_crtc_state *new_crtc_state,
+			       const struct drm_plane_state *new);
 const u32 *apple_plane_primary_formats(bool supports_l10r,
 				       bool supports_xrgb2101010,
 				       bool xrgb_is_alpha, bool xrgb_opaque_x,

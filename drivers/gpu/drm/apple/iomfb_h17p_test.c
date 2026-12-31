@@ -333,40 +333,61 @@ static void h17p_interchange_policy_test(struct kunit *test)
 	dcp->fw_compat = DCP_FIRMWARE_H17P;
 	set_bit(0, dcp->iomfb_surfaces);
 	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_interchange_yields_to_indicator(dcp));
 
 	/* Single-surface H17P opt-in allows Interchange. */
 	dcp->hw.supports_interchange = true;
 	KUNIT_EXPECT_TRUE(test, dcp_supports_interchange(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_interchange_yields_to_indicator(dcp));
 
-	/* A reserved capture indicator slot adds a second swap surface. */
+	/*
+	 * A single-plane H17P pipe with a reserved capture indicator keeps
+	 * Interchange when idle and yields to linear while the indicator runs.
+	 */
 	dcp->camera_ind.has_surf = true;
-	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_supports_interchange(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_interchange_yields_to_indicator(dcp));
 
-	/* Multiple DRM planes on H17P also stay linear-only. */
+	/* H17G has no H17P scanout snapshot to gate the indicator transition. */
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G;
+	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_interchange_yields_to_indicator(dcp));
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+
+	/* Multiple DRM planes on H17P stay linear-only. */
 	dcp->camera_ind.has_surf = false;
 	set_bit(1, dcp->iomfb_surfaces);
 	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
-
-	/* Non-H17P profiles keep Interchange even with the capture indicator. */
+	KUNIT_EXPECT_FALSE(test, dcp_interchange_yields_to_indicator(dcp));
 	dcp->camera_ind.has_surf = true;
+	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_interchange_yields_to_indicator(dcp));
+
+	/* Non-H17P profiles keep Interchange without yielding to the indicator. */
 	dcp->hw.supports_interchange = false;
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
 	KUNIT_EXPECT_TRUE(test, dcp_supports_interchange(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_interchange_yields_to_indicator(dcp));
 
 	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
 	KUNIT_EXPECT_TRUE(test, dcp_supports_interchange(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_interchange_yields_to_indicator(dcp));
 
-	/* T8140 updated to firmware 27 keeps the H17P limit. */
+	/* T8140 updated to firmware 27 keeps the H17P single-plane rule. */
 	dcp->hw.v27_variant = DCP_V27_VARIANT_H17P;
 	dcp->hw.supports_interchange = true;
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
 	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_interchange_yields_to_indicator(dcp));
 	dcp->camera_ind.has_surf = false;
 	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_interchange_yields_to_indicator(dcp));
 	clear_bit(1, dcp->iomfb_surfaces);
 	KUNIT_EXPECT_TRUE(test, dcp_supports_interchange(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_interchange_yields_to_indicator(dcp));
 	dcp->camera_ind.has_surf = true;
-	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_supports_interchange(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_interchange_yields_to_indicator(dcp));
 	dcp->hw.v27_variant = DCP_V27_VARIANT_COMMON;
 	dcp->hw.supports_interchange = false;
 
@@ -376,8 +397,10 @@ static void h17p_interchange_policy_test(struct kunit *test)
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
 	dcp->hw.linear_scanout_only = true;
 	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_interchange_yields_to_indicator(dcp));
 	dcp->hw.supports_interchange = true;
 	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_interchange_yields_to_indicator(dcp));
 }
 
 /* A pipe that cannot blend keeps surface 0 only, whatever the device tree lists. */

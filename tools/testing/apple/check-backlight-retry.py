@@ -100,6 +100,7 @@ static bool dcp_is_ext26(struct apple_dcp *d) {(void)d;return false;}
 static u32 iomfb_present_slots_h17p(struct apple_dcp *d,u32 id) {(void)d;(void)id;return 0;}
 static void iomfb_retire_slot_h17p(struct apple_dcp *d,struct iomfb_scanout_h17p *s,unsigned int slot) {(void)d;(void)s;(void)slot;}
 static void iomfb_settle_dropped_h17p(struct apple_dcp *d,u32 slots,u8 peer) {(void)d;(void)slots;(void)peer;}
+static void iomfb_indicator_transition_check_locked_h17p(struct apple_dcp *d,bool shown) {(void)d;(void)shown;}
 static bool iomfb_channels_idle(struct apple_dcp *d) {(void)d;return idle;}
 static int iomfb_enqueue_opaque_x(struct apple_dcp *d) {(void)d;return 0;}
 static unsigned iomfb_v27_opaque_x_id(struct apple_dcp *d) {(void)d;return 0;}

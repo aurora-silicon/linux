@@ -37,7 +37,7 @@ struct iomfb_scanout_h17p {
 struct apple_dcp {
     struct dcp_camera_indicator { bool has_surf; unsigned int surf; } camera_ind;
     struct { struct dcp_swap_submit_req_h17p h17p; } swap;
-    struct { int lock; struct iomfb_scanout_h17p *scanout, *next_scanout; } iomfb;
+    struct { int lock; struct iomfb_scanout_h17p *scanout, *next_scanout; bool ind_waiting_linear; } iomfb;
 };
 static void drm_framebuffer_put(struct drm_framebuffer *fb)
 {
@@ -66,6 +66,16 @@ static bool iomfb_dropped_holds_h17p(struct apple_dcp *dcp, unsigned int slot)
 {
     (void)dcp;
     (void)slot;
+    return false;
+}
+static bool dcp_interchange_yields_to_indicator(const struct apple_dcp *dcp)
+{
+    (void)dcp;
+    return false;
+}
+static bool iomfb_primary_compressed_locked_h17p(struct apple_dcp *dcp)
+{
+    (void)dcp;
     return false;
 }
 static bool iomfb_dropped_add_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout)

@@ -29,6 +29,7 @@
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_modeset_lock.h>
+#include <drm/drm_probe_helper.h>
 
 #include <kunit/static_stub.h>
 
@@ -256,6 +257,7 @@ void dcp_indicator_release(struct apple_dcp *dcp)
 	WRITE_ONCE(ci->bound, false);
 	ci->lit = false;
 	ci->want = (struct dcp_ind_presentation){};
+	ci->linear_nudge_gen = 0;
 	old_theme = ci->want_theme;
 	ci->want_theme = NULL;
 	ci->visible = (struct dcp_ind_visible){};
@@ -944,6 +946,52 @@ void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot
 	dcp_indicator_presented(dcp, frame);
 }
 
+void dcp_indicator_kick_work(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	unsigned long flags;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_indicator_kick_work, dcp);
+
+	spin_lock_irqsave(&ci->lock, flags);
+	if (ci->bound && ci->lit && ci->kick.func)
+		schedule_work(&ci->kick);
+	spin_unlock_irqrestore(&ci->lock, flags);
+}
+
+static void dcp_indicator_emit_hotplug(struct apple_dcp *dcp)
+{
+	struct apple_connector *con;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_indicator_emit_hotplug, dcp);
+
+	iomfb_v27_idle_cache_invalidate(dcp);
+	con = READ_ONCE(dcp->connector);
+	if (con)
+		drm_kms_helper_connector_hotplug_event(&con->base);
+}
+
+/*
+ * Prompt userspace once per request generation to re-evaluate modifiers and
+ * transition slot 0 from Interchange to linear on a single-plane H17P pipe.
+ */
+static void dcp_indicator_nudge_linear(struct apple_dcp *dcp, u64 gen)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	unsigned long flags;
+	bool notify = false;
+
+	spin_lock_irqsave(&ci->lock, flags);
+	if (ci->bound && ci->lit && ci->want.mask && ci->want.gen == gen &&
+	    ci->linear_nudge_gen != gen) {
+		ci->linear_nudge_gen = gen;
+		notify = true;
+	}
+	spin_unlock_irqrestore(&ci->lock, flags);
+	if (notify)
+		dcp_indicator_emit_hotplug(dcp);
+}
+
 /*
  * Present the CRTC again so that its next swap carries what is wanted now.
  * A commit of the CRTC and its planes, unchanged: the swap builder adds the
@@ -955,8 +1003,11 @@ static void dcp_indicator_kick(struct work_struct *work)
 	struct apple_dcp *dcp = container_of(ci, struct apple_dcp, camera_ind);
 	struct drm_modeset_acquire_ctx ctx;
 	struct drm_atomic_commit *state;
+	struct drm_plane_state *ps;
 	struct drm_crtc_state *cs;
 	struct drm_crtc *crtc;
+	bool nudge = false;
+	u64 nudge_gen = 0;
 	int ret;
 
 	if (!READ_ONCE(ci->bound) || !dcp->crtc)
@@ -968,6 +1019,8 @@ static void dcp_indicator_kick(struct work_struct *work)
 	drm_modeset_acquire_init(&ctx, 0);
 	state->acquire_ctx = &ctx;
 retry:
+	nudge = false;
+	nudge_gen = 0;
 	/*
 	 * A capture can open before the DRM device's first reset gives the CRTC
 	 * its state. Nothing is on the panel yet: not ready.
@@ -990,6 +1043,26 @@ retry:
 	ret = drm_atomic_add_affected_planes(state, crtc);
 	if (ret)
 		goto out;
+	if (dcp_interchange_yields_to_indicator(dcp)) {
+		unsigned long flags;
+		u32 want_mask;
+		u64 want_gen;
+
+		spin_lock_irqsave(&ci->lock, flags);
+		want_mask = ci->want.mask;
+		want_gen = ci->want.gen;
+		spin_unlock_irqrestore(&ci->lock, flags);
+
+		ps = crtc->primary ?
+		     drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
+		if (want_mask && ps && dcp_fb_is_interchange(ps->fb)) {
+			nudge = true;
+			nudge_gen = want_gen;
+			goto out;
+		}
+		if (!want_mask && !iomfb_indicator_live_h17p(dcp))
+			goto out;
+	}
 	ret = drm_atomic_commit(state);
 out:
 	if (ret == -EDEADLK) {
@@ -1003,6 +1076,8 @@ out:
 	drm_atomic_commit_put(state);
 	drm_modeset_drop_locks(&ctx);
 	drm_modeset_acquire_fini(&ctx);
+	if (nudge)
+		dcp_indicator_nudge_linear(dcp, nudge_gen);
 }
 
 /* ---- capture privacy provider ---- */
@@ -1049,6 +1124,8 @@ static int dcp_cp_show(struct capture_privacy_provider *p, u32 kinds, u64 gen,
 		.dx_pt = look->dx_pt,
 		.dy_pt = look->dy_pt,
 	};
+	if (!kinds)
+		ci->linear_nudge_gen = 0;
 	lit = ci->lit;
 	if (lit)
 		schedule_work(&ci->kick);
@@ -1312,6 +1389,8 @@ void dcp_indicator_crtc_lit(struct apple_dcp *dcp, bool lit)
 	ci = &dcp->camera_ind;
 	spin_lock_irqsave(&ci->lock, flags);
 	ci->lit = lit;
+	if (!lit)
+		ci->linear_nudge_gen = 0;
 	if (ci->cp_registered) {
 		if (lit)
 			dcp_indicator_notify_ready(&ci->cp);
@@ -1980,6 +2059,84 @@ static void dcp_indicator_bind_replays_lit_and_serializes_events_test(struct kun
 	capture_privacy_theme_put(theme);
 }
 
+static atomic_t dcp_ind_test_hotplug_runs;
+
+static void dcp_ind_test_emit_hotplug_stub(struct apple_dcp *dcp)
+{
+	atomic_inc(&dcp_ind_test_hotplug_runs);
+}
+
+static void dcp_indicator_h17p_nudge_linear_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct dcp_camera_indicator *ci;
+	struct capture_privacy_look look = {
+		.style = CAPTURE_PRIVACY_STYLE_AUTO,
+	};
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	dcp_indicator_init(dcp);
+	ci = &dcp->camera_ind;
+	INIT_WORK(&ci->notify, dcp_ind_test_notify_work);
+	INIT_WORK(&ci->kick, dcp_ind_test_kick_work);
+	ci->has_surf = true;
+	ci->bound = true;
+	ci->lit = true;
+
+	atomic_set(&dcp_ind_test_hotplug_runs, 0);
+	atomic_set(&dcp_ind_test_kick_runs, 0);
+	kunit_activate_static_stub(test, dcp_indicator_emit_hotplug,
+				   dcp_ind_test_emit_hotplug_stub);
+
+	/* Nudge emits once per request generation and ignores stale generations. */
+	KUNIT_EXPECT_EQ(test, dcp_cp_show(&ci->cp, DCP_IND_MASK_MIC, 1, &look), 0);
+	flush_work(&ci->kick);
+	dcp_indicator_nudge_linear(dcp, 99);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 0);
+	dcp_indicator_nudge_linear(dcp, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 1);
+	dcp_indicator_nudge_linear(dcp, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 1);
+
+	/* A new generation nudges again. */
+	KUNIT_EXPECT_EQ(test, dcp_cp_show(&ci->cp, DCP_IND_MASK_CAMERA, 2, &look), 0);
+	flush_work(&ci->kick);
+	dcp_indicator_nudge_linear(dcp, 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 2);
+
+	/* Stopping capture clears linear_nudge_gen so a later request nudges fresh. */
+	KUNIT_EXPECT_EQ(test, dcp_cp_show(&ci->cp, 0, 0, &look), 0);
+	flush_work(&ci->kick);
+	KUNIT_EXPECT_EQ(test, dcp_cp_show(&ci->cp, DCP_IND_MASK_MIC, 2, &look), 0);
+	flush_work(&ci->kick);
+	dcp_indicator_nudge_linear(dcp, 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 3);
+
+	/* Going dark clears linear_nudge_gen and suppresses nudges until relit. */
+	dcp_indicator_crtc_lit(dcp, false);
+	dcp_indicator_nudge_linear(dcp, 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 3);
+	dcp_indicator_crtc_lit(dcp, true);
+	dcp_indicator_nudge_linear(dcp, 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 4);
+
+	/* dcp_indicator_kick_work() queues while bound+lit, stays quiet after release. */
+	atomic_set(&dcp_ind_test_kick_runs, 0);
+	dcp_indicator_kick_work(dcp);
+	flush_work(&ci->kick);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_kick_runs), 1);
+
+	dcp_indicator_release(dcp);
+	atomic_set(&dcp_ind_test_kick_runs, 0);
+	dcp_indicator_kick_work(dcp);
+	flush_work(&ci->kick);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_kick_runs), 0);
+	dcp_indicator_nudge_linear(dcp, 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_hotplug_runs), 4);
+}
+
 static struct kunit_case dcp_indicator_release_test_cases[] = {
 	KUNIT_CASE(dcp_indicator_release_blocks_late_work_test),
 	KUNIT_CASE(dcp_indicator_v3_validate_and_release_test),
@@ -1987,6 +2144,7 @@ static struct kunit_case dcp_indicator_release_test_cases[] = {
 	KUNIT_CASE(dcp_indicator_v3_retry_colour_check_test),
 	KUNIT_CASE(dcp_indicator_bind_failure_rolls_back_bound_test),
 	KUNIT_CASE(dcp_indicator_bind_replays_lit_and_serializes_events_test),
+	KUNIT_CASE(dcp_indicator_h17p_nudge_linear_test),
 	{}
 };
 
