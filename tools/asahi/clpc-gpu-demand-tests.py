@@ -377,19 +377,26 @@ def main():
         'static bool apple_clpc_power_limited(',
         'static bool apple_clpc_board_limited(',
         'static bool apple_clpc_adapter_limited(',
+        'static bool apple_clpc_thermal_wanted(',
+        'static bool apple_clpc_thermal_limited(',
         'static unsigned long apple_clpc_slow_delay(',
         'static unsigned int apple_clpc_cpu_state(',
         'static unsigned int apple_clpc_busy_since(',
+        'static bool apple_clpc_cluster_is_low_cap(',
         'static void apple_clpc_cluster_step(',
+        'static unsigned int apple_clpc_cluster_level(',
         'static unsigned long apple_clpc_idle_step(',
+        'static u64 apple_clpc_cpu_idle_time(',
         'static void apple_clpc_idle_timer_fn(',
         'static void apple_clpc_seed_wake(',
         'static void apple_clpc_gpu_wake_init(',
         'static void apple_clpc_sample('])
     code = r'''
 #include <assert.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
+#define IS_BUILTIN(x) 0
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
@@ -538,6 +545,8 @@ struct apple_clpc {
  unsigned int low_power_khz;
  unsigned int low_power_mw;
  unsigned int adapter_gpu_cap_mw;
+ unsigned long thermal_until;
+ bool thermal_held;
  unsigned long power_next, adapter_next;
  void *smc_np;
  unsigned int nr_energy_regs;
@@ -604,9 +613,9 @@ static void t6041_from_dt(void) {
  u32 t6041_over_dcs[8] = {1, 2, 4, 7, 0, 0, 0, 3};
  u32 t6041_over_dcs6[8] = {1, 2, 4, 6, 0, 0, 0, 3};
  u32 t6041_over_soc[8] = {1, 2, 4, 5, 0, 0, 0, 4};
- u32 t6050_ok[8] = {1, 2, 4, 6, 0, 0, 0, 3};
- u32 t6050_over_dcs[8] = {1, 2, 4, 7, 0, 0, 0, 3};
- u32 t6050_over_soc[8] = {1, 2, 4, 6, 0, 0, 0, 4};
+ u32 t6050_ok[8] = {1, 4, 4, 6, 0, 2, 2, 3};
+ u32 t6050_over_dcs[8] = {1, 4, 4, 7, 0, 2, 2, 3};
+ u32 t6050_over_soc[8] = {1, 4, 4, 6, 0, 2, 2, 4};
  u32 busy[3] = {500, 160, 800};
 
  dt_warned = 0;
@@ -629,7 +638,9 @@ static void t6041_from_dt(void) {
  // T6050 rail max uses max(map[rail][top], gpu[rail], gpu_max[rail]): DCS 6 and fabric 3 from gpu_max[].
  assert(apple_clpc_dt_apply(NULL, &apple_clpc_hw_t6050, &out,
                             t6050_ok, 8, t6041_gpu_busy, 3));
- assert(dt_warned == 0 && out.gpu_busy[APPLE_CLPC_DCS][3] == 6 &&
+ assert(dt_warned == 0 && out.gpu_busy[APPLE_CLPC_DCS][1] == 4 &&
+        out.gpu_busy[APPLE_CLPC_SOC][1] == 2 &&
+        out.gpu_busy[APPLE_CLPC_DCS][3] == 6 &&
         out.gpu_busy[APPLE_CLPC_SOC][3] == 3);
  assert(!apple_clpc_dt_apply(NULL, &apple_clpc_hw_t6050, &out,
                              t6050_over_dcs, 8, t6041_gpu_busy, 3));
@@ -711,7 +722,7 @@ static void check_t8132_busy(void) {
 
 static struct apple_clpc_hw t6050_dt_hw;
 static void t6050_from_dt(void) {
- static const u8 cpu[2][4] = {{2, 4, 5, 5}, {1, 2, 2, 2}}, gpu[2][4] = {{1, 2, 4, 6}, {0, 0, 0, 3}};
+ static const u8 cpu[2][4] = {{2, 4, 5, 5}, {1, 2, 2, 2}}, gpu[2][4] = {{1, 4, 4, 6}, {0, 2, 2, 3}};
  int prev = dt_warned;
 
  dt_warned = 0;
@@ -735,10 +746,10 @@ static void check_t6050_busy(void) {
  gpu.active = false; jiffies = 6100; apple_clpc_sample(&c); assert(published == 0);
  gpu.active = true; gpu.busy_valid = true; gpu.busy = 159; jiffies = 6500;
  apple_clpc_sample(&c); assert(published == 0x01 && gpu.level == 0);
- gpu.busy = 160; jiffies = 6504; apple_clpc_sample(&c); assert(published == 0x02 && gpu.level == 1);
- gpu.busy = 499; jiffies = 6508; apple_clpc_sample(&c); assert(published == 0x02 && gpu.level == 1);
- gpu.busy = 500; jiffies = 6512; apple_clpc_sample(&c); assert(published == 0x04 && gpu.level == 2);
- gpu.busy = 799; jiffies = 6516; apple_clpc_sample(&c); assert(published == 0x04 && gpu.level == 2);
+ gpu.busy = 160; jiffies = 6504; apple_clpc_sample(&c); assert(published == 0x24 && gpu.level == 1);
+ gpu.busy = 499; jiffies = 6508; apple_clpc_sample(&c); assert(published == 0x24 && gpu.level == 1);
+ gpu.busy = 500; jiffies = 6512; apple_clpc_sample(&c); assert(published == 0x24 && gpu.level == 2);
+ gpu.busy = 799; jiffies = 6516; apple_clpc_sample(&c); assert(published == 0x24 && gpu.level == 2);
  gpu.busy = 800; jiffies = 6520; apple_clpc_sample(&c); assert(published == 0x36 && gpu.level == 3);
  gpu.busy = 100;
  for (jiffies = 6524; jiffies < 6920; jiffies += 4) {
@@ -856,7 +867,7 @@ static void check_t8152_sustain(void) {
  apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 0);
  apple_clpc_cluster_step(&c, &cl, 80, 25);
  assert(cl.request[APPLE_CLPC_DCS] == 4 && cl.request[APPLE_CLPC_SOC] == 2);
- /* Upper-half burst outside low-power lifts on the first busy sample. */
+ /* Top-quartile burst outside low-power lifts on the first busy sample. */
  cl.streak = 0;
  apple_clpc_cluster_step(&c, &cl, 80, 75);
  assert(cl.request[APPLE_CLPC_DCS] == 7 && cl.request[APPLE_CLPC_SOC] == 4);
@@ -1166,7 +1177,7 @@ static void check_t8140_sustain(void) {
  apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 0);
  apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 2);
  assert(cl.request[APPLE_CLPC_SOC] == 0);
- /* Upper-half burst on T8140's 4-core E-cluster reaches DCS 4 / SOC 0. */
+ /* Top-quartile burst on T8140's 4-core E-cluster lifts on the first busy sample. */
  cl.streak = 0;
  apple_clpc_cluster_step(&c, &cl, 80, 75);
  assert(cl.request[APPLE_CLPC_DCS] == 4 && cl.request[APPLE_CLPC_SOC] == 0);
@@ -1297,7 +1308,7 @@ static void check_t6050_cold_wake(void) {
  struct apple_clpc c;
  u64 seeded;
 
- // Upper half: the first sample after the kick asks.
+ // Top quartile (75-100%): the first sample after the kick asks.
  cold_start(&c, 80, false);
  apple_clpc_sample(&c);
  assert(c.clusters[0].busy == 100 && c.clusters[0].streak == 1);
@@ -1305,6 +1316,21 @@ static void check_t6050_cold_wake(void) {
  // A wake left over from before the last sample never moves the baselines back.
  seeded = cold_wall[0]; atomic_set(&c.idle_armed, APPLE_CLPC_IDLE_WOKEN + 0);
  apple_clpc_seed_wake(&c); assert(cold_wall[0] == seeded);
+
+ // Third quartile (50-74%): a single 4 ms spike stays suppressed (while
+ // staying sampled on time) and lifts on the second consecutive busy sample.
+ cold_start(&c, 60, false);
+ apple_clpc_sample(&c);
+ assert(c.clusters[0].busy == 100 && c.clusters[0].streak == 1 && published == 0 && !queued_idle);
+ cold_busy_sample(&c);
+ assert(published == 0x25 && c.clusters[0].streak == 2 && c.last_reason == 1);
+ // A single q=2 spike followed by quiet resets without lifting.
+ cold_start(&c, 60, false);
+ apple_clpc_sample(&c);
+ assert(c.clusters[0].streak == 1 && published == 0 && !queued_idle);
+ fake_wall[0] += 4000; fake_idle[0] += 4000; fake_wall[1] += 4000; fake_idle[1] += 4000;
+ jiffies += 4; apple_clpc_sample(&c);
+ assert(published == 0 && c.clusters[0].streak == 0 && queued_idle);
 
  // Lower half: three busy samples, each queued on time while the cluster ramps.
  cold_start(&c, 20, false);
@@ -1516,6 +1542,107 @@ static void check_gpu_noop_wake(void) {
  assert(wake_mod_calls == 0);
 }
 
+// Fleet-wide min_freq -> q=0 mapping across all apple-clpc SoCs without any
+// chip-ID gate: T8140 (33.7%), T8132 (31.1%), T6040/T6041 (39.4%/27.9%),
+// T8152 (30.1%-53.9%), plus non-min OPPs, policy->max caps, min==max single-OPP,
+// zero frequencies, and 32-bit multiplication overflow protection.
+static void check_cluster_min_freq_q0(void) {
+ struct apple_clpc c = { .has_pmc = true, .agent = 1, .mask = 3, .max_capacity_dmips = 1024 };
+ struct apple_clpc_cluster cl;
+ unsigned int level;
+ int i;
+ // T8140 (MacBook Neo A18 Pro): E-cluster 816/2424 MHz (33.7%), P 744/4044 (18.4%).
+ assert(apple_clpc_cluster_level(816000, 816000, 2424000, 2424000) == 0);
+ assert(apple_clpc_cluster_level(1140000, 816000, 2424000, 2424000) == 47);
+ assert(apple_clpc_cluster_level(744000, 744000, 4044000, 4044000) == 0);
+ // T8132 (M4): E-cluster 900/2892 MHz (31.1%).
+ assert(apple_clpc_cluster_level(900000, 900000, 2892000, 2892000) == 0);
+ assert(apple_clpc_cluster_level(1080000, 900000, 2892000, 2892000) == 37);
+ // T6040/T6041 (M4 Pro/Max): E 1020/2592 MHz (39.4%), P 1260/4512 MHz (27.9%).
+ assert(apple_clpc_cluster_level(1020000, 1020000, 2592000, 2592000) == 0);
+ assert(apple_clpc_cluster_level(1404000, 1020000, 2592000, 2592000) == 54);
+ assert(apple_clpc_cluster_level(1260000, 1260000, 4512000, 4512000) == 0);
+ assert(apple_clpc_cluster_level(1512000, 1260000, 4512000, 4512000) == 33);
+ assert(apple_clpc_cluster_level(1260000, 1260000, 2808000, 4512000) == 0);
+ assert(apple_clpc_cluster_level(2808000, 1260000, 2808000, 4512000) == 62);
+ assert(apple_clpc_cluster_level(3756000, 1260000, 4512000, 4512000) == 83);
+ // T8152 (M6): E 972/2940 (33.1%), high-floor E 1584/2940 (53.9%), P/M 1440/4788 (30.1%).
+ assert(apple_clpc_cluster_level(972000, 972000, 2940000, 2940000) == 0);
+ assert(apple_clpc_cluster_level(1152000, 972000, 2940000, 2940000) == 39);
+ assert(apple_clpc_cluster_level(1584000, 1584000, 2940000, 2940000) == 0);
+ assert(apple_clpc_cluster_level(1980000, 1584000, 2940000, 2940000) == 67);
+ assert(apple_clpc_cluster_level(1440000, 1440000, 4788000, 4788000) == 0);
+ assert(apple_clpc_cluster_level(1728000, 1440000, 4788000, 4788000) == 36);
+ // T8142/T6050 (300 MHz min OPP < 25%).
+ assert(apple_clpc_cluster_level(300000, 300000, 4608000, 4608000) == 0);
+ // Policy->max pinned to min_freq skips q=0 shortcut.
+ assert(apple_clpc_cluster_level(816000, 816000, 816000, 2424000) == 33);
+ assert(apple_clpc_cluster_level(1020000, 1020000, 1020000, 2592000) == 39);
+ assert(apple_clpc_cluster_level(1260000, 1260000, 1260000, 4512000) == 27);
+ assert(apple_clpc_cluster_level(1584000, 1584000, 1584000, 2940000) == 53);
+ assert(apple_clpc_cluster_level(816000, 816000, 0, 2424000) == 33);
+ // Single-OPP (min == max) is never demoted to q=0 even if policy_max > max_freq.
+ assert(apple_clpc_cluster_level(816000, 816000, 816000, 816000) == 100);
+ assert(apple_clpc_cluster_level(1020000, 1020000, 2592000, 1020000) == 100);
+ // Zero/boundary/overflow cases.
+ assert(apple_clpc_cluster_level(816000, 816000, 2424000, 0) == 0);
+ assert(apple_clpc_cluster_level(0, 0, 0, 0) == 0);
+ assert(apple_clpc_cluster_level(0, 0, 2424000, 2424000) == 0);
+ assert(apple_clpc_cluster_level(816000, 0, 2424000, 2424000) == 33);
+ assert(apple_clpc_cluster_level(815999, 816000, 2424000, 2424000) == 0);
+ assert(apple_clpc_cluster_level(3000000, 816000, 2424000, 2424000) == 100);
+ assert(apple_clpc_cluster_level(UINT_MAX / 2, 1000000, UINT_MAX, UINT_MAX) == 49);
+ assert(apple_clpc_cluster_level(UINT_MAX, 1000000, UINT_MAX, UINT_MAX) == 100);
+ // End-to-end rail votes across T8140, T8132, T6040, T6041, T8152.
+ c.hw = &apple_clpc_hw_t8140;
+ memset(&cl, 0, sizeof(cl));
+ cl.capacity_dmips = 712;
+ level = apple_clpc_cluster_level(816000, 816000, 2424000, 2424000);
+ for (i = 0; i < 3; i++)
+  apple_clpc_cluster_step(&c, &cl, APPLE_CLPC_BUSY_PCT, level);
+ assert(cl.request[APPLE_CLPC_DCS] == 1 && cl.request[APPLE_CLPC_SOC] == 0);
+ level = apple_clpc_cluster_level(1140000, 816000, 2424000, 2424000);
+ apple_clpc_cluster_step(&c, &cl, APPLE_CLPC_BUSY_PCT, level);
+ assert(cl.request[APPLE_CLPC_DCS] == 2 && cl.request[APPLE_CLPC_SOC] == 0);
+
+ c.hw = &apple_clpc_hw_t8132;
+ memset(&cl, 0, sizeof(cl));
+ cl.capacity_dmips = 668;
+ level = apple_clpc_cluster_level(900000, 900000, 2892000, 2892000);
+ for (i = 0; i < 3; i++)
+  apple_clpc_cluster_step(&c, &cl, APPLE_CLPC_BUSY_PCT, level);
+ assert(cl.request[APPLE_CLPC_DCS] == 1 && cl.request[APPLE_CLPC_SOC] == 0);
+
+ c.hw = &apple_clpc_hw_t6040;
+ memset(&cl, 0, sizeof(cl));
+ cl.capacity_dmips = 1024;
+ level = apple_clpc_cluster_level(1260000, 1260000, 4512000, 4512000);
+ for (i = 0; i < 3; i++)
+  apple_clpc_cluster_step(&c, &cl, APPLE_CLPC_BUSY_PCT, level);
+ assert(cl.request[APPLE_CLPC_DCS] == 1 && cl.request[APPLE_CLPC_SOC] == 0);
+ level = apple_clpc_cluster_level(1260000, 1260000, 1260000, 4512000);
+ apple_clpc_cluster_step(&c, &cl, APPLE_CLPC_BUSY_PCT, level);
+ assert(cl.request[APPLE_CLPC_DCS] == 2 && cl.request[APPLE_CLPC_SOC] == 1);
+
+ c.hw = &apple_clpc_hw_t6041;
+ memset(&cl, 0, sizeof(cl));
+ cl.capacity_dmips = 1024;
+ level = apple_clpc_cluster_level(1260000, 1260000, 4512000, 4512000);
+ for (i = 0; i < 3; i++)
+  apple_clpc_cluster_step(&c, &cl, APPLE_CLPC_BUSY_PCT, level);
+ assert(cl.request[APPLE_CLPC_DCS] == 1 && cl.request[APPLE_CLPC_SOC] == 0);
+
+ c.hw = &apple_clpc_hw_t8152;
+ memset(&cl, 0, sizeof(cl));
+ cl.capacity_dmips = 1024;
+ level = apple_clpc_cluster_level(1584000, 1584000, 2940000, 2940000);
+ apple_clpc_cluster_step(&c, &cl, APPLE_CLPC_BUSY_PCT, level);
+ apple_clpc_cluster_step(&c, &cl, APPLE_CLPC_BUSY_PCT, level);
+ assert(cl.request[APPLE_CLPC_DCS] == 0 && cl.request[APPLE_CLPC_SOC] == 0);
+ apple_clpc_cluster_step(&c, &cl, APPLE_CLPC_BUSY_PCT, level);
+ assert(cl.request[APPLE_CLPC_DCS] == 2 && cl.request[APPLE_CLPC_SOC] == 1);
+}
+
 int main(void) {
  // T6040's supplier is always powered: it must NEVER substitute for work.
  struct apple_clpc_gpu gpu={0};
@@ -1569,7 +1696,8 @@ int main(void) {
  check_t6050_cold_wake();
  check_t6040_ane();
  check_gpu_noop_wake();
- puts("PASS: T6040, T6041 and T8132 host demand; DT GPU busy share and down-step hold; T8140/T604x ANE, T6050 GPU beside running ANE, streaming, dense work, read errors and PMP backoff; idle release; T6050 cold wake");
+ check_cluster_min_freq_q0();
+ puts("PASS: T6040, T6041 and T8132 host demand; DT GPU busy share and down-step hold; T8140/T604x ANE, T6050 GPU beside running ANE, streaming, dense work, read errors and PMP backoff; idle release; T6050 cold wake; fleet min_freq q=0");
 }
 '''
     code = code.replace('#define APPLE_PMC_RAIL_SHIFT(r) ((r)*8)', rail_shift)
@@ -1635,6 +1763,9 @@ int main(void) {
                                                'if (q >= APPLE_CLPC_LEVELS / 2)')),
             ('lift-never', code.replace('if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power))',
                                         'if (false)')),
+            ('q2-lifts-on-first-sample', code.replace('q == APPLE_CLPC_LEVELS - 1 ? 1U : 2U', '1U')),
+            ('q2-needs-full-sustain', code.replace('if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power))',
+                                                   'if (q == APPLE_CLPC_LEVELS - 1 && !READ_ONCE(clpc->low_power))')),
             ('t8140-no-sustain', code.replace('\t.sustain = 3,\n\t.gpu_demand = true,', '\t.gpu_demand = true,')),
             ('t8140-ecluster-cap', code.replace('\t.sustain = 3,\n\t.gpu_demand = true,',
                                                 '\t.e_cluster_max_capacity = 720,\n\t.sustain = 3,\n\t.gpu_demand = true,')),
@@ -1660,6 +1791,14 @@ int main(void) {
                                                              'if (false && was_noop && !apple_clpc_gpu_wake_noop(gpu))')),
             ('gpu-noop-wake-ignores-clear-busy', code.replace('\tif (was_noop)\n\t\tmod_delayed_work(',
                                                               '\tif (false && was_noop)\n\t\tmod_delayed_work(')),
+            ('min-freq-q0-disabled', code.replace('if (min_freq && cur <= min_freq &&',
+                                                  'if (false && min_freq && cur <= min_freq &&')),
+            ('min-freq-q0-ignores-policy-max', code.replace('min_freq < policy_max && ',
+                                                            '((void)policy_max, true) && ')),
+            ('min-freq-q0-ignores-max-freq', code.replace(' && min_freq < max_freq)', ')')),
+            ('cluster-level-32bit-overflow', code.replace('div64_u64((u64)cur * 100, max_freq)',
+                                                          '(cur * 100 / max_freq)')),
+            ('cluster-level-unclamped-over-max', code.replace('\tif (cur >= max_freq)\n\t\treturn 100;\n', '')),
         ]:
             # A mutation that no longer matches the driver tests nothing.
             assert name == 'fixed' or text != code, 'stale mutation: ' + name

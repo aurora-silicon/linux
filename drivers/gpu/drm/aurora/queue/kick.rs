@@ -281,6 +281,7 @@ impl<'a> StampRollback<'a> {
     pub(super) fn commit(mut self) {
         self.armed = false;
         self.fw.note_pmp_gpu_busy();
+        self.fw.repoke_clpc_effort();
     }
 }
 
@@ -450,7 +451,7 @@ impl Queue {
             }
             break kick_state;
         };
-        let _resident = self.vm.enter_gpu(ddev.as_ref().as_ref())?;
+        let _resident = self.vm.enter_gpu(ddev)?;
         let (mut outputs, mut out) = match kick_state.pending.take() {
             Some(saved) if saved.matches(args) => (
                 saved.outputs, OutFenceLease { queue: self, fence: saved.fence },
@@ -561,7 +562,8 @@ impl Queue {
         }
         if !resumed {
             *outputs = Self::prepare_outputs(
-                file, out_syncs, self.spec.is_m5_family(), &self.progress_timeline,
+                file, out_syncs, Self::needs_timeline_inner_chain(self.spec),
+                &self.progress_timeline,
             )?;
             *out = OutFenceLease::take(self);
         }
@@ -621,6 +623,10 @@ impl Queue {
             file.set_syncobj_wait_hint(util_min, duration_ms);
         }
         Ok(())
+    }
+    #[inline]
+    pub(super) fn needs_timeline_inner_chain(spec: &'static ChipSpec) -> bool {
+        spec.is_m5_family()
     }
     pub(super) fn prepare_outputs(
         file: &kernel::drm::File<AuroraFile>, out_syncs: &[uapi::drm_aurora_sync],
@@ -691,7 +697,7 @@ impl Queue {
             Some(shim::OutFence::new().ok_or(ENOMEM)?)
         } else { None };
         let tl_node = if anchor_idx.is_some() {
-            Some(shim::TimelineNode::new().ok_or(ENOMEM)?)
+            Some(shim::TimelineNode::new_opt(track_waiters).ok_or(ENOMEM)?)
         } else { None };
         Ok(KickOutputs {
             stack: stack_out, len: stack_out_len, heap: heap_out,
@@ -868,6 +874,13 @@ impl Queue {
         };
         let mut unclaim_sibling = false;
         let mut stamp_nowait_oom = false;
+        let share_backlog =
+            ring_prod.is_none() && !self.spec.is_classic_or_tier3() && replay_from.is_none();
+        let mut completed_batch = if share_backlog {
+            core::mem::take(&mut g.completed_backlog)
+        } else {
+            KVec::new()
+        };
         let mut render_wn: [SharedWn<'_>; RENDER_PAIRS_MAX] =
             core::array::from_fn(|_| SharedWn::new(self.spec.is_m5_family()));
         let mut compute_wn: [SharedWn<'_>; COMPUTE_CHANNELS_MAX] =
@@ -934,6 +947,7 @@ impl Queue {
             'cmds: for (ci, cmd) in cmds.iter().enumerate() {
                 if let Some(b) = blocked.take() {
                     if head.is_some() { blocked = Some(b); return Err(EAGAIN); }
+                    close_shared_wns(&mut render_wn, &mut compute_wn);
                     db.flush();
                     self.plan_blocked(plan, &mut g, &cmds, b, &mut kick_index)?;
                 }
@@ -949,6 +963,7 @@ impl Queue {
                             plan.after_other(lane, g.newest_seq(o))
                         } else { None };
                         let why = hold.unwrap_or(KeepReason::BehindEngine);
+                        close_shared_wns(&mut render_wn, &mut compute_wn);
                         db.flush();
                         plan.keep(lane, cmd, None, (why, kick_index), after)?;
                         g.took(cmd);
@@ -971,7 +986,7 @@ impl Queue {
                         if shim::fence_error(p.raw()) < 0 { return Err(ECANCELED); }
                     }
                 }
-                let fence = 'retry: loop {
+                let (fence, admitted_ticket) = 'retry: loop {
                     let prep_rgen = self.fw.reset_generation();
                     let prep_sleep_epoch = self.fw.sleep_epoch();
                     if !self.fw.is_healthy() { return Err(EIO); }
@@ -1382,7 +1397,15 @@ impl Queue {
                                 );
                                 sc.needs_reconfig = true;
                                 sc.registered = None;
+                                sc.started = 0;
                                 sc.kick_parent.clear();
+                            }
+                            if sc.m5_install_end.is_some()
+                                || (sc.is_m5
+                                    && !self.spec.is_j813_forms()
+                                    && (!sc.m5_installed || sc.needs_reconfig))
+                            {
+                                close_shared_wns(&mut render_wn, &mut compute_wn);
                             }
                             match self.install_m5_compute(
                                 sc, &comp_slot, prep_rgen, wait_ms, ring_prod.is_some(), &mut db,
@@ -1396,6 +1419,9 @@ impl Queue {
                             }
                             let dslot = (sc.submitted as usize) % sc.desc_slots;
                             let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
+                            if !sc.slot_consumed(dslot, rslot) {
+                                close_shared_wns(&mut render_wn, &mut compute_wn);
+                            }
                             let (consumed, since) = self.await_consumed(
                                 || sc.slot_consumed(dslot, rslot), sc.consume_since,
                                 ring_prod.is_some(), "comp_slot_reuse", comp_qid,
@@ -1409,24 +1435,35 @@ impl Queue {
                             let query_access = cmd.compute.compute_flags
                                 & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS
                                 == 0;
-                            if let Some(next) = acquire_sksm_wn(
-                                &mut compute_wn[comp_ch], &self.fw, &self.vm, sc.ctx.wn_words(),
-                                &mut sc.wn_since, prep_rgen, query_access, ring_prod.is_some(),
-                                wait_ms, &mut db, &mut wn, &mut wn_share,
+                            if let Some(next) = acquire_sksm_wn_from(
+                                &mut compute_wn, comp_ch, &mut render_wn, &self.fw, &self.vm,
+                                sc.ctx.wn_words(), &mut sc.wn_since, prep_rgen, sc.ctx.va(),
+                                query_access, ring_prod.is_some(), wait_ms, &mut db, &mut wn,
+                                &mut wn_share,
                             )? {
                                 blocked = Some((ci, tmp_cons, next, KeepReason::Room));
                                 continue 'cmds;
                             }
-                            let (r, since) = self.await_room(
-                                SubmitRing::Sksm(usize::from(self.policy.prio) * 3 + 2), 1,
-                                sc.room_since, ring_prod.is_some(), &mut db,
-                            );
-                            sc.room_since = since;
-                            match r? {
-                                Awaited::Ready(r) => room = Some(r),
-                                Awaited::Pending(next_pass) => {
-                                    blocked = Some((ci, tmp_cons, next_pass, KeepReason::Room));
-                                    continue 'cmds;
+                            let comp_ring = SubmitRing::Sksm(usize::from(self.policy.prio) * 3 + 2);
+                            if let Some(r) = self.fw.try_reserve_room(comp_ring, 1)? {
+                                sc.room_since = None;
+                                room = Some(r);
+                            } else {
+                                drop(wn_share.take());
+                                close_shared_wns(&mut render_wn, &mut compute_wn);
+                                let (r, since) = self.await_room(
+                                    comp_ring, 1, sc.room_since, ring_prod.is_some(), &mut db,
+                                );
+                                sc.room_since = since;
+                                match r? {
+                                    Awaited::Ready(r) => {
+                                        if wn.is_none() { continue 'retry; }
+                                        room = Some(r);
+                                    }
+                                    Awaited::Pending(next_pass) => {
+                                        blocked = Some((ci, tmp_cons, next_pass, KeepReason::Room));
+                                        continue 'cmds;
+                                    }
                                 }
                             }
                         } else {
@@ -1451,6 +1488,13 @@ impl Queue {
                                 let need = self.g17p_render_need()?;
                                 if need > sr.g17p_pool_blocks() { return Err(ENOMEM); }
                             }
+                            if sr.m5_install_end.is_some()
+                                || (sr.is_m5
+                                    && !self.spec.is_j813_forms()
+                                    && (!sr.m5_installed || sr.needs_reconfig))
+                            {
+                                close_shared_wns(&mut render_wn, &mut compute_wn);
+                            }
                             match self.install_m5_render(
                                 sr, &rend_slot, prep_rgen, wait_ms, ring_prod.is_some(), &mut db,
                             )? {
@@ -1462,6 +1506,9 @@ impl Queue {
                                 }
                             }
                             let rec_slot = (sr.submitted as usize) % SKSM_RENDER_REC_SLOTS;
+                            if !sr.rec_consumed(rec_slot) {
+                                close_shared_wns(&mut render_wn, &mut compute_wn);
+                            }
                             let (consumed, since) = self.await_consumed(
                                 || sr.rec_consumed(rec_slot), sr.consume_since, ring_prod.is_some(),
                                 "rend_slot_reuse", sr.fs_qid, rend_slot.in_flight() as u32, &mut db,
@@ -1471,40 +1518,54 @@ impl Queue {
                                 blocked = Some((ci, tmp_cons, next_pass, KeepReason::Room));
                                 continue 'cmds;
                             }
-                            if let Some(next) = acquire_sksm_wn(
-                                &mut render_wn[rend_pair], &self.fw, &self.vm, sr.ctx.wn_words(),
-                                &mut sr.wn_since, prep_rgen, false, ring_prod.is_some(), wait_ms,
-                                &mut db, &mut wn, &mut wn_share,
+                            if let Some(next) = acquire_sksm_wn_from(
+                                &mut render_wn, rend_pair, &mut compute_wn, &self.fw, &self.vm,
+                                sr.ctx.wn_words(), &mut sr.wn_since, prep_rgen, sr.ctx.va(), false,
+                                ring_prod.is_some(), wait_ms, &mut db, &mut wn, &mut wn_share,
                             )? {
                                 blocked = Some((ci, tmp_cons, next, KeepReason::Room));
                                 continue 'cmds;
                             }
                             let ring = usize::from(self.policy.prio) * 3;
                             let shared_ring = sksm_render_uses_shared_work_ring(sr.is_m5);
-                            let (r, since) = self.await_fw(|| {
-                                    if shared_ring {
-                                        return Ok(self.fw
-                                            .try_reserve_room(SubmitRing::Sksm(ring + 2), 2)?
-                                            .map(|r| (r, None)));
+                            let try_render_room = || -> Result<Option<(RingRoom<'_>, Option<RingRoom<'_>>)>> {
+                                if shared_ring {
+                                    return Ok(self.fw
+                                        .try_reserve_room(SubmitRing::Sksm(ring + 2), 2)?
+                                        .map(|r| (r, None)));
+                                }
+                                let Some(ta) =
+                                    self.fw.try_reserve_room(SubmitRing::Sksm(ring + 1), 1)?
+                                else { return Ok(None); };
+                                Ok(self.fw.try_reserve_room(SubmitRing::Sksm(ring), 1)?
+                                    .map(|fs| (ta, Some(fs))))
+                            };
+                            if let Some((r, r2)) = try_render_room()? {
+                                sr.room_since = None;
+                                room = Some(r);
+                                room2 = r2;
+                            } else {
+                                drop(wn_share.take());
+                                close_shared_wns(&mut render_wn, &mut compute_wn);
+                                let (r, since) = self.await_fw(
+                                    try_render_room,
+                                    sr.room_since,
+                                    ring_prod.is_some(),
+                                    RING_ROOM_LIMIT_NS,
+                                    || EAGAIN,
+                                    &mut db,
+                                );
+                                sr.room_since = since;
+                                match r? {
+                                    Awaited::Ready((r, r2)) => {
+                                        if wn.is_none() { continue 'retry; }
+                                        room = Some(r);
+                                        room2 = r2;
                                     }
-                                    let Some(ta) =
-                                        self.fw.try_reserve_room(SubmitRing::Sksm(ring + 1), 1)?
-                                    else { return Ok(None); };
-                                    Ok(self.fw.try_reserve_room(SubmitRing::Sksm(ring), 1)?
-                                        .map(|fs| (ta, Some(fs))))
-                                },
-                                sr.room_since,
-                                ring_prod.is_some(),
-                                RING_ROOM_LIMIT_NS,
-                                || EAGAIN,
-                                &mut db,
-                            );
-                            sr.room_since = since;
-                            match r? {
-                                Awaited::Ready((r, r2)) => { room = Some(r); room2 = r2; }
-                                Awaited::Pending(next_pass) => {
-                                    blocked = Some((ci, tmp_cons, next_pass, KeepReason::Room));
-                                    continue 'cmds;
+                                    Awaited::Pending(next_pass) => {
+                                        blocked = Some((ci, tmp_cons, next_pass, KeepReason::Room));
+                                        continue 'cmds;
+                                    }
                                 }
                             }
                             let cur_sleep_epoch = self.fw.sleep_epoch();
@@ -1522,11 +1583,37 @@ impl Queue {
                                     continue 'cmds;
                                 }
                                 if sr.registered != Some(self.policy.prio) {
+                                    drop(wn_share.take());
+                                    close_shared_wns(&mut render_wn, &mut compute_wn);
                                     db.flush();
                                     render_power = Some(self.fw.hold_render_power()?);
+                                    if wn.is_none() {
+                                        if let Some(next) = acquire_sksm_wn_from(
+                                            &mut render_wn, rend_pair, &mut compute_wn, &self.fw,
+                                            &self.vm, sr.ctx.wn_words(), &mut sr.wn_since,
+                                            prep_rgen, sr.ctx.va(), false, ring_prod.is_some(),
+                                            wait_ms, &mut db, &mut wn, &mut wn_share,
+                                        )? {
+                                            blocked = Some((ci, tmp_cons, next, KeepReason::Room));
+                                            continue 'cmds;
+                                        }
+                                    }
                                 } else if waits {
+                                    drop(wn_share.take());
+                                    close_shared_wns(&mut render_wn, &mut compute_wn);
                                     db.flush();
                                     self.fw.retry_render_power_release();
+                                    if wn.is_none() {
+                                        if let Some(next) = acquire_sksm_wn_from(
+                                            &mut render_wn, rend_pair, &mut compute_wn, &self.fw,
+                                            &self.vm, sr.ctx.wn_words(), &mut sr.wn_since,
+                                            prep_rgen, sr.ctx.va(), false, ring_prod.is_some(),
+                                            wait_ms, &mut db, &mut wn, &mut wn_share,
+                                        )? {
+                                            blocked = Some((ci, tmp_cons, next, KeepReason::Room));
+                                            continue 'cmds;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1545,6 +1632,8 @@ impl Queue {
                             Ok(p) => p,
                             Err(e) => {
                                 if ring_prod.is_none() && e == ENOMEM { stamp_nowait_oom = true; }
+                                drop(wn_share.take());
+                                close_shared_wns(&mut render_wn, &mut compute_wn);
                                 db.flush();
                                 return Err(e);
                             }
@@ -1561,7 +1650,7 @@ impl Queue {
                             prio: self.policy.prio,
                         };
                         let claim = if is_compute {
-                            let pipe = shim::fence_context_seqno(self.failed.raw()).0;
+                            let pipe = self.stamp_slot.fence_context();
                             match self.fw.classic_begin_compute(
                                 self.vm.id, pipe, turn, classic_rt,
                                 self.classic_compute.as_ref().map_or(0, |c| c.owner.ewma_us()),
@@ -1608,6 +1697,7 @@ impl Queue {
                             }
                         }
                     } else { None };
+                    let mut admitted_ticket: Option<Ticket> = None;
                     let exclusive = cmd.traces_rays() || (!is_compute && cmd.render.render_flags
                                 & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT != 0);
                     if (exclusive || is_compute) && self.spec.sched_tier
@@ -1615,29 +1705,61 @@ impl Queue {
                         let lane = self.lane(cmd);
                         let mut ticket = g.mesh_ticket.get_mut(lane).and_then(Option::take)
                             .and_then(|(end, t)| (end == cmd.end_cons).then_some(t));
+                        let mut mesh_flushed = false;
                         let admitted = self.fw.admit_mesh(
                             self.vm.id, exclusive, &mut ticket, wait_ms, ring_prod.is_some(),
-                            || db.flush(),
+                            || {
+                                mesh_flushed = true;
+                                drop(wn_share.take());
+                                close_shared_wns(&mut render_wn, &mut compute_wn);
+                                db.flush();
+                            },
                         );
-                        if let Some(slot) = g.mesh_ticket.get_mut(lane) {
-                            *slot = ticket.map(|t| (cmd.end_cons, t));
-                        }
                         match admitted {
                             Ok(MeshAdmission::Behind(f)) => {
+                                if let Some(slot) = g.mesh_ticket.get_mut(lane) {
+                                    *slot = ticket.map(|t| (cmd.end_cons, t));
+                                }
                                 blocked = Some((ci, tmp_cons, f, KeepReason::Room));
                                 continue 'cmds;
                             }
-                            Ok(MeshAdmission::Admitted) => {}
+                            Ok(MeshAdmission::Admitted) => {
+                                if mesh_flushed && wn.is_none() {
+                                    if let Some(slot) = g.mesh_ticket.get_mut(lane) {
+                                        *slot = ticket.map(|t| (cmd.end_cons, t));
+                                    }
+                                    continue 'retry;
+                                }
+                                admitted_ticket = ticket;
+                            }
                             Err(e) => {
+                                /* Keep a retryable worker's place in line; `prune_mesh_tickets`
+                                 * drops it if this command is not requeued at the backlog head. */
+                                if let Some(slot) = g.mesh_ticket.get_mut(lane) {
+                                    *slot = ticket.map(|t| (cmd.end_cons, t));
+                                }
                                 if e == ENOMEM && head.is_some() { stamp_nowait_oom = true; }
                                 return Err(e);
                             }
                         }
                     }
-                    let Some(_kick_guard) = db.kick_gate(ring_prod.is_some())? else {
+                    let mut gate_flushed = false;
+                    let Some(_kick_guard) = db.kick_gate_with(ring_prod.is_some(), || {
+                        gate_flushed = true;
+                        drop(wn_share.take());
+                        close_shared_wns(&mut render_wn, &mut compute_wn);
+                    })? else {
                         blocked = Some((ci, tmp_cons, None, KeepReason::FwSettle));
                         continue 'cmds;
                     };
+                    if gate_flushed && !self.spec.is_classic() && wn.is_none() {
+                        if let Some(t) = admitted_ticket.take() {
+                            if let Some(slot) = g.mesh_ticket.get_mut(self.lane(cmd)) {
+                                *slot = Some((cmd.end_cons, t));
+                            }
+                        }
+                        continue 'retry;
+                    }
                     if !self.fw.is_healthy() { return Err(EIO); }
                     if self.vm.is_faulted() { return Err(EIO); }
                     /*
@@ -1647,6 +1769,8 @@ impl Queue {
                     if self.fw.reset_generation() != prep_rgen
                         || self.fw.sleep_epoch() != prep_sleep_epoch
                     {
+                        drop(wn_share.take());
+                        close_shared_wns(&mut render_wn, &mut compute_wn);
                         db.flush();
                         clpc_poked = false;
                         continue 'retry;
@@ -1656,6 +1780,7 @@ impl Queue {
                         clpc_poked = true;
                     }
                     let has_replay = replay.is_some();
+                    let rings_before = db.rings();
                     let fence = if is_compute {
                         if self.spec.is_classic() {
                             let compute = self.classic_compute.as_ref().ok_or(ENODEV)?;
@@ -1697,18 +1822,22 @@ impl Queue {
                             render_layout, mesh_storage, prep_rgen, drained, long, has_replay,
                         )?
                     };
+                    if !self.spec.is_classic()
+                        && should_close_shared_wns_after_submit(
+                            rings_before, db.rings(), db.is_pending(),
+                        )
+                    {
+                        close_shared_wns(&mut render_wn, &mut compute_wn);
+                    }
                     if !self.fw.is_healthy() && (is_compute || !self.spec.is_classic()) {
                         if is_compute {
                             comp_slot.abort_all(EIO);
                         } else { rend_slot.abort_all(EIO); }
                     }
-                    break 'retry fence;
+                    break 'retry (fence, admitted_ticket);
                 };
-                let lane = self.lane(cmd);
-                if let Some(slot) = g.mesh_ticket.get_mut(lane) {
-                    if slot.as_ref().is_some_and(|(end, _)| *end == cmd.end_cons) {
-                        if let Some((_, ticket)) = slot.take() { ticket.commit(&fence); }
-                    }
+                if let Some(ticket) = admitted_ticket {
+                    ticket.commit(&fence);
                 }
                 last_fence = Some(fence);
                 clpc_submitted = clpc_submitted.saturating_add(1);
@@ -1717,26 +1846,48 @@ impl Queue {
                 g.took(cmd);
                 g.advance_cons(cmd.end_cons);
             }
-            if !drained && (blocked.is_some() || !db.has_classic_render_pending()) { db.flush(); }
+            if !drained && (blocked.is_some() || !db.has_classic_render_pending()) {
+                close_shared_wns(&mut render_wn, &mut compute_wn);
+                db.flush();
+            }
             if let Some(b) = blocked.take() {
                 if head.is_some() { blocked = Some(b); return Err(EAGAIN); }
+                close_shared_wns(&mut render_wn, &mut compute_wn);
                 db.flush();
                 self.plan_blocked(plan, &mut g, &cmds, b, &mut kick_index)?;
             }
             g.advance_cons(tmp_cons);
-            if drained { return Ok(()); }
+            if drained {
+                if share_backlog {
+                    if let Some(h_ref) = head.as_ref() {
+                        let open_has_outputs = if h_ref.lane == LANE_RENDER {
+                            render_wn.iter().any(SharedWn::has_outputs)
+                        } else {
+                            compute_wn.iter().any(SharedWn::has_outputs)
+                        };
+                        if self.chain_completed_backlog(
+                            &mut g, &mut completed_batch, &mut head, fw_waits, db.is_pending(),
+                            open_has_outputs,
+                        ) {
+                            kick_long = false;
+                            continue;
+                        }
+                    }
+                }
+                return Ok(());
+            }
         })();
         if clpc_submitted > 1 {
             self.fw.note_clpc_submissions(clpc_submitted - 1);
         }
-        if res.is_err() || !plan.is_empty() { db.flush(); }
         drop(render_wn);
         drop(compute_wn);
+        if res.is_err() || !plan.is_empty() { db.flush(); }
         let mut kept: Option<Result<Fence>> = None;
         let mut requeued: Option<Next> = None;
         let res = match res {
             Err(e)
-                if head.is_none() && !plan.is_empty()
+                if ring_prod.is_some() && head.is_none() && !plan.is_empty()
                     && [EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(&e) => {
                 plan.held = [true; LANES];
                 match scratch.as_deref_mut() {
@@ -1760,7 +1911,11 @@ impl Queue {
             }
             other => other,
         };
-        let deferring = blocked.is_some() || head.is_some() || fw_waits.adopted || !plan.is_empty();
+        let deferring = blocked.is_some()
+            || head.is_some()
+            || !completed_batch.is_empty()
+            || fw_waits.adopted
+            || !plan.is_empty();
         if deferring {
             if let Some((_, _, blocker, reason)) = blocked.take() {
                 if let Some(mut h) = head.take() {
@@ -1780,14 +1935,18 @@ impl Queue {
                     h.gate = blocker;
                     Self::requeue_boxed(&mut g, h);
                 }
-            } else if head.is_none() && res.is_ok() && (!plan.is_empty() || fw_waits.untaken()) {
+            } else if ring_prod.is_some()
+                && head.is_none()
+                && res.is_ok()
+                && (!plan.is_empty() || fw_waits.untaken())
+            {
                 if plan.is_empty() { db.flush(); }
                 kept = Some(self.keep_suffix(
                     &mut g, plan, kick_index, prepared_ts, fw_waits, kick_no_query_access, out,
                 ));
             }
         }
-        if head.is_none() && last_fence.is_none()
+        if ring_prod.is_some() && head.is_none() && last_fence.is_none()
             && (res.is_err() || kept.as_ref().is_some_and(Result::is_err)) {
             g.ring_renders = kick_start_renders;
             g.ring_computes = kick_start_computes;
@@ -1797,12 +1956,15 @@ impl Queue {
             cmds_buf.clear();
             g.cmds_scratch = cmds_buf;
         }
+        if share_backlog && completed_batch.is_empty() {
+            g.completed_backlog = core::mem::take(&mut completed_batch);
+        }
         if let Err(e) = res.as_ref() {
-            if ![EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(e) {
-                g.mesh_ticket = [None, None];
-            } else if let Some(h) = head.take() {
-                Self::requeue_boxed(&mut g, h);
-                requeued = Some(Next::Retry);
+            if [EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(e) {
+                if let Some(h) = head.take() {
+                    Self::requeue_boxed(&mut g, h);
+                    requeued = Some(Next::Retry);
+                }
             }
         }
         let last_was_compute = g.last_was_compute;
@@ -1813,23 +1975,45 @@ impl Queue {
                 });
                 if unclaim_sibling { self.unclaim_render_sibling_if_unclaimed(); }
             };
-            if let Some(next) = requeued { finish(g, &mut db); return Ok(next); }
+            if let Some(next) = requeued {
+                g.prune_mesh_tickets();
+                finish(g, &mut db);
+                if !completed_batch.is_empty() {
+                    self.finish_completed_backlog(completed_batch);
+                }
+                return Ok(next);
+            }
             if let Some(mut h) = head.take() {
                 if matches!(res, Err(ENOMEM)) && stamp_nowait_oom && h.nowait_retries < 4 {
                     h.nowait_retries += 1;
                     Self::requeue_boxed(&mut g, h);
+                    g.prune_mesh_tickets();
                     finish(g, &mut db);
+                    if !completed_batch.is_empty() {
+                        self.finish_completed_backlog(completed_batch);
+                    }
                     if self.spec.is_classic() {
                         self.fw.classic_forget_waiter(self.id);
                     }
                     return Ok(Next::Later);
                 }
                 g.part_ended(&h);
+                g.prune_mesh_tickets();
                 finish(g, &mut db);
                 if self.spec.is_classic() && res.is_err() {
                     self.fw.classic_forget_waiter(self.id);
                 }
-                self.finish_deferred_boxed(h, res.err());
+                if !completed_batch.is_empty() {
+                    self.finish_deferred_and_batch(completed_batch, h, res.err());
+                } else {
+                    self.finish_deferred_boxed(h, res.err());
+                }
+                return Ok(Next::Done);
+            }
+            if !completed_batch.is_empty() {
+                g.prune_mesh_tickets();
+                finish(g, &mut db);
+                self.finish_completed_backlog(completed_batch);
                 return Ok(Next::Done);
             }
         }
@@ -1838,6 +2022,7 @@ impl Queue {
                 self.capture_pending(&mut g, &mut sc.pending_fences);
             }
         }
+        g.prune_mesh_tickets();
         unlock_then_ring(g, &mut db);
         if unclaim_sibling { self.unclaim_render_sibling_if_unclaimed(); }
         if let Some(kept) = kept {

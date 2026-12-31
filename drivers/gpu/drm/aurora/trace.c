@@ -105,3 +105,11 @@ void aurora_trace_pool_refused(u64 req_bytes, u32 req_blocks, u64 old_bytes,
 					  arena_used, arena_largest_free,
 					  arena_count, render, sibling, err);
 }
+
+void aurora_trace_restore_failed(u64 bytes, u32 vm_id, bool bounded_reclaim,
+				 u32 gfp_mask, s32 err)
+{
+	if (trace_aurora_restore_failed_enabled())
+		trace_aurora_restore_failed(bytes, vm_id, bounded_reclaim,
+					    gfp_mask, err);
+}

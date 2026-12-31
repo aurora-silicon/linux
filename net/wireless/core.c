@@ -24,6 +24,7 @@
 #include <linux/sched.h>
 #include <net/genetlink.h>
 #include <net/cfg80211.h>
+#include <kunit/visibility.h>
 #include "nl80211.h"
 #include "core.h"
 #include "sysfs.h"
@@ -43,6 +44,7 @@ MODULE_DESCRIPTION("wireless configuration support");
 MODULE_ALIAS_GENL_FAMILY(NL80211_GENL_NAME);
 
 DEFINE_MUTEX(cfg80211_mutex);
+EXPORT_SYMBOL_IF_CFG80211_KUNIT(cfg80211_mutex);
 
 /* RCU-protected (writes under both RTNL/cfg80211_mutex) */
 LIST_HEAD(cfg80211_rdev_list);
@@ -900,7 +902,7 @@ static bool wiphy_cipher_suites_valid(const struct wiphy *wiphy)
 	return true;
 }
 
-int wiphy_register(struct wiphy *wiphy)
+static int cfg80211_register_wiphy(struct wiphy *wiphy, struct net_device *dev)
 {
 	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
 	int res;
@@ -1303,10 +1305,22 @@ int wiphy_register(struct wiphy *wiphy)
 				break;
 		}
 	}
+	/*
+	 * Dumps take cfg80211_mutex, so one that is prompted by the NEW_WIPHY
+	 * above finds the interface as well.
+	 */
+	if (dev) {
+		scoped_guard(wiphy, wiphy)
+			res = cfg80211_register_netdevice(dev);
+	}
 	mutex_unlock(&cfg80211_mutex);
 	rtnl_unlock();
 
-	res = rfkill_register(rdev->wiphy.rfkill);
+	if (!res) {
+		res = rfkill_register(rdev->wiphy.rfkill);
+		if (res && dev)
+			unregister_netdev(dev);
+	}
 	if (res) {
 		rfkill_destroy(rdev->wiphy.rfkill);
 		rdev->wiphy.rfkill = NULL;
@@ -1316,7 +1330,28 @@ int wiphy_register(struct wiphy *wiphy)
 
 	return 0;
 }
+
+int wiphy_register(struct wiphy *wiphy)
+{
+	return cfg80211_register_wiphy(wiphy, NULL);
+}
 EXPORT_SYMBOL(wiphy_register);
+
+int wiphy_register_netdev(struct wiphy *wiphy, struct net_device *dev)
+{
+	/*
+	 * Check before anything is announced. With needs_free_netdev the core
+	 * would free @dev when a later step fails, but the caller owns it then.
+	 */
+	if (WARN_ON(!wiphy || !dev || !dev->ieee80211_ptr ||
+		    dev->ieee80211_ptr->wiphy != wiphy ||
+		    dev->needs_free_netdev ||
+		    !net_eq(dev_net(dev), wiphy_net(wiphy))))
+		return -EINVAL;
+
+	return cfg80211_register_wiphy(wiphy, dev);
+}
+EXPORT_SYMBOL(wiphy_register_netdev);
 
 void wiphy_rfkill_start_polling(struct wiphy *wiphy)
 {

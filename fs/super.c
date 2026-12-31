@@ -39,6 +39,7 @@
 #include <linux/user_namespace.h>
 #include <linux/fs_context.h>
 #include <linux/fserror.h>
+#include <linux/suspend.h>
 #include <uapi/linux/mount.h>
 #include "internal.h"
 
@@ -1218,10 +1219,13 @@ void emergency_thaw_all(void)
 }
 
 static const char *filesystems_freeze_ptr = "filesystems_freeze";
+/* Non-NULL policy token distinct from an ordinary freeze-all request. */
+static char freeze_storage;
 
 static void filesystems_freeze_callback(struct super_block *sb, void *freeze_all_ptr)
 {
-	if (!sb->s_op->freeze_fs && !sb->s_op->freeze_super)
+	if (!sb->s_op->freeze_fs && !sb->s_op->freeze_super &&
+	    (freeze_all_ptr != &freeze_storage || !sb->s_bdev || sb_rdonly(sb)))
 		return;
 
 	if (!freeze_all_ptr && !(sb->s_type->fs_flags & FS_POWER_FREEZE))
@@ -1250,9 +1254,22 @@ void filesystems_freeze(bool freeze_all)
 			 SUPER_ITER_UNLOCKED | SUPER_ITER_REVERSE);
 }
 
+#ifdef CONFIG_SUSPEND
+/* The controller will lose power. Include writable block filesystems
+ * without private freeze hooks, using the VFS writer drain and sync.
+ * The platform verifies SB_FREEZE_COMPLETE before stopping any device.
+ */
+void filesystems_freeze_storage(void)
+{
+	__iterate_supers(filesystems_freeze_callback, &freeze_storage,
+			 SUPER_ITER_UNLOCKED | SUPER_ITER_REVERSE);
+}
+#endif
+
 static void filesystems_thaw_callback(struct super_block *sb, void *unused)
 {
-	if (!sb->s_op->freeze_fs && !sb->s_op->freeze_super)
+	if (!sb->s_op->freeze_fs && !sb->s_op->freeze_super &&
+	    READ_ONCE(sb->s_writers.freeze_owner) != filesystems_freeze_ptr)
 		return;
 
 	if (!get_active_super(sb))

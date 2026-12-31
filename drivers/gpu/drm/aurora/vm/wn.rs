@@ -35,6 +35,7 @@ pub(crate) struct WnTable {
     pub(super) lease: [Option<WnLease>; SKSM_WN_COUNT],
     words: [u32; SKSM_WN_COUNT],
     owners: [u64; SKSM_WN_COUNT],
+    quarantined_qid: [u8; SKSM_WN_COUNT],
 }
 
 #[inline]
@@ -57,6 +58,7 @@ impl WnTable {
             lease: [None; SKSM_WN_COUNT],
             words: [0; SKSM_WN_COUNT],
             owners: [0; SKSM_WN_COUNT],
+            quarantined_qid: [u8::MAX; SKSM_WN_COUNT],
         }
     }
 
@@ -119,7 +121,82 @@ impl WnTable {
         if idx < SKSM_WN_COUNT {
             self.claimed &= !(1u64 << idx);
             self.lease[idx] = None;
+            self.quarantined_qid[idx] = u8::MAX;
         }
+    }
+
+    pub(crate) fn quarantine_of(&mut self, slot: *const StampSlot, qid: u32) {
+        let tag = u8::try_from(qid).ok().filter(|&q| q != u8::MAX);
+        for idx in 0..SKSM_WN_COUNT {
+            if self.lease[idx].is_some_and(|l| core::ptr::eq(l.slot, slot)) {
+                self.lease[idx] = None;
+                if let Some(q) = tag {
+                    self.quarantined_qid[idx] = q;
+                } else {
+                    self.claimed &= !(1u64 << idx);
+                    self.quarantined_qid[idx] = u8::MAX;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn release_quarantined(&mut self, qid: u32) {
+        let Ok(tag) = u8::try_from(qid) else { return; };
+        if tag == u8::MAX {
+            return;
+        }
+        for idx in 0..SKSM_WN_COUNT {
+            if self.quarantined_qid[idx] == tag {
+                self.quarantined_qid[idx] = u8::MAX;
+                self.lease[idx] = None;
+                self.claimed &= !(1u64 << idx);
+            }
+        }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn set_lease_for_test(&mut self, idx: usize, lease: WnLease) {
+        if idx < SKSM_WN_COUNT {
+            self.lease[idx] = Some(lease);
+        }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn extend_lease_for_test(&mut self, idx: usize, stamp: u64, min_comp: u32) {
+        if let Some(lease) = self.lease.get_mut(idx).and_then(Option::as_mut) {
+            lease.stamp = stamp;
+            lease.min_comp = min_comp;
+        }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn close_lease_for_test(&mut self, idx: usize) {
+        if let Some(lease) = self.lease.get_mut(idx).and_then(Option::as_mut) {
+            lease.open = false;
+        }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn lease_open_for_test(&self, idx: usize) -> bool {
+        self.lease
+            .get(idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|l| l.open)
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) const fn claimed_count_for_test(&self) -> u32 {
+        self.claimed.count_ones()
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) const fn is_claimed_for_test(&self, idx: usize) -> bool {
+        idx < SKSM_WN_COUNT && (self.claimed & (1u64 << idx)) != 0
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) const fn has_lease_for_test(&self, idx: usize) -> bool {
+        idx < SKSM_WN_COUNT && self.lease[idx].is_some()
     }
 }
 
@@ -188,8 +265,20 @@ impl Vm {
         for idx in 0..SKSM_WN_COUNT {
             if t.lease[idx].is_some_and(|l| core::ptr::eq(l.slot, slot)) {
                 t.lease[idx] = None;
+                t.quarantined_qid[idx] = u8::MAX;
                 t.claimed &= !(1u64 << idx);
             }
         }
+    }
+
+    /// Detach `slot`'s raw lease pointers when an undrained SKSM graph enters quarantine while
+    /// keeping its work-node slots claimed until the graph leaves quarantine (`qid`).
+    pub(crate) fn quarantine_sksm_wns_of(&self, slot: &StampSlot, qid: u32) {
+        self.sksm_wn.lock().quarantine_of(slot, qid);
+    }
+
+    /// Release work-node slots held on behalf of quarantined queue `qid`.
+    pub(crate) fn release_quarantined_sksm_wns(&self, qid: u32) {
+        self.sksm_wn.lock().release_quarantined(qid);
     }
 }
