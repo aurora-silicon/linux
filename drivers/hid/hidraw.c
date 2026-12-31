@@ -162,6 +162,11 @@ static ssize_t hidraw_send_report(struct file *file, const char __user *buffer, 
 				   HID_REQ_SET_REPORT, (u64)(long)file, false);
 
 out_free:
+	if (report_type == HID_OUTPUT_REPORT && ret > 0) {
+		struct hidraw_list *list = file->private_data;
+
+		WRITE_ONCE(list->wrote_output, true);
+	}
 	kfree(buf);
 out:
 	return ret;
@@ -224,7 +229,7 @@ static ssize_t hidraw_get_report(struct file *file, char __user *buffer, size_t 
 		goto out;
 	}
 
-	buf = kmalloc(count, GFP_KERNEL);
+	buf = kzalloc(count, GFP_KERNEL);
 	if (!buf) {
 		ret = -ENOMEM;
 		goto out;
@@ -332,7 +337,11 @@ static int hidraw_fasync(int fd, struct file *file, int on)
 {
 	struct hidraw_list *list = file->private_data;
 
-	if (hidraw_is_revoked(list))
+	/*
+	 * Removal (on == 0) must always go through: the VFS calls this on
+	 * close and the fasync_struct is otherwise leaked.
+	 */
+	if (on && hidraw_is_revoked(list))
 		return -ENODEV;
 
 	return fasync_helper(fd, file, on, &list->fasync);
@@ -354,7 +363,7 @@ static void drop_ref(struct hidraw *hidraw, int exists_bit)
 	if (!hidraw->open) {
 		if (!hidraw->exist) {
 			hidraw_table[hidraw->minor] = NULL;
-			kfree(hidraw);
+			kfree_rcu(hidraw, rcu);
 		} else {
 			/* close device for last reader */
 			hid_hw_close(hidraw->hid);
@@ -366,22 +375,30 @@ static void drop_ref(struct hidraw *hidraw, int exists_bit)
 static int hidraw_release(struct inode * inode, struct file * file)
 {
 	unsigned int minor = iminor(inode);
+	struct hidraw *hidraw;
 	struct hidraw_list *list = file->private_data;
 	unsigned long flags;
+	bool notify_close;
 
 	down_write(&minors_rwsem);
 
-	spin_lock_irqsave(&hidraw_table[minor]->list_lock, flags);
+	hidraw = hidraw_table[minor];
+	spin_lock_irqsave(&hidraw->list_lock, flags);
 	while (list->tail != list->head) {
 		kfree(list->buffer[list->tail].value);
 		list->buffer[list->tail].value = NULL;
 		list->tail = (list->tail + 1) & (HIDRAW_BUFFER_SIZE - 1);
 	}
 	list_del(&list->node);
-	spin_unlock_irqrestore(&hidraw_table[minor]->list_lock, flags);
+	spin_unlock_irqrestore(&hidraw->list_lock, flags);
+	notify_close = list->wrote_output && hidraw->exist;
 	kfree(list);
 
-	drop_ref(hidraw_table[minor], 0);
+	if (notify_close && hidraw->hid->driver &&
+	    hidraw->hid->driver->on_hidraw_close)
+		hidraw->hid->driver->on_hidraw_close(hidraw->hid);
+
+	drop_ref(hidraw, 0);
 
 	up_write(&minors_rwsem);
 	return 0;
@@ -569,10 +586,23 @@ static const struct file_operations hidraw_ops = {
 
 int hidraw_report_event(struct hid_device *hid, u8 *data, int len)
 {
-	struct hidraw *dev = hid->hidraw;
 	struct hidraw_list *list;
+	struct hidraw *dev;
 	int ret = 0;
 	unsigned long flags;
+
+	/*
+	 * The object is freed by hidraw_disconnect() with nothing excluding
+	 * this path: hid_hw_stop() carries no quiesce requirement and drivers
+	 * call it from workqueue context.  Hold the RCU read side so the
+	 * object cannot go away between the load and the unlock.
+	 */
+	rcu_read_lock();
+	dev = READ_ONCE(hid->hidraw);
+	if (!dev) {
+		rcu_read_unlock();
+		return 0;
+	}
 
 	spin_lock_irqsave(&dev->list_lock, flags);
 	list_for_each_entry(list, &dev->list, node) {
@@ -592,6 +622,7 @@ int hidraw_report_event(struct hid_device *hid, u8 *data, int len)
 	spin_unlock_irqrestore(&dev->list_lock, flags);
 
 	wake_up_interruptible(&dev->wait);
+	rcu_read_unlock();
 	return ret;
 }
 EXPORT_SYMBOL_GPL(hidraw_report_event);
@@ -635,6 +666,7 @@ int hidraw_connect(struct hid_device *hid)
 		kfree(dev);
 		goto out;
 	}
+	device_enable_async_suspend(dev->dev);
 
 	init_waitqueue_head(&dev->wait);
 	spin_lock_init(&dev->list_lock);
@@ -644,7 +676,11 @@ int hidraw_connect(struct hid_device *hid)
 	dev->minor = minor;
 
 	dev->exist = 1;
-	hid->hidraw = dev;
+	/*
+	 * Publish with a release so the initialisation above is visible to
+	 * an RCU reader that picks the pointer up without taking any lock.
+	 */
+	smp_store_release(&hid->hidraw, dev);
 
 	up_write(&minors_rwsem);
 out:
@@ -655,10 +691,25 @@ EXPORT_SYMBOL_GPL(hidraw_connect);
 
 void hidraw_disconnect(struct hid_device *hid)
 {
-	struct hidraw *hidraw = hid->hidraw;
+	struct hidraw *hidraw;
 
 	down_write(&minors_rwsem);
 
+	/*
+	 * Claim the object under the lock and detach it before dropping the
+	 * last reference.  Taking it outside lets two concurrent teardowns
+	 * capture the same pointer and both call drop_ref() on it.  Readers
+	 * that have not loaded the pointer yet now see NULL; readers that
+	 * already did are kept safe by the RCU grace period taken by
+	 * kfree_rcu() in drop_ref().
+	 */
+	hidraw = hid->hidraw;
+	if (!hidraw) {
+		up_write(&minors_rwsem);
+		return;
+	}
+
+	WRITE_ONCE(hid->hidraw, NULL);
 	drop_ref(hidraw, 1);
 
 	up_write(&minors_rwsem);

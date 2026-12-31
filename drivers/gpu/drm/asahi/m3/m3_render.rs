@@ -744,7 +744,7 @@ impl Render {
         if !crate::debug::debug_enabled(crate::debug::DebugFlags::SubmitTiming) {
             return Ok(());
         }
-        let now = <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get();
+        let now = <kernel::time::Monotonic as kernel::time::ClockId>::ktime_get();
         if self.last_progress_ns != 0 && now - self.last_progress_ns < 1_000_000_000
             && self.draw != 1 && self.draw % 128 != 0
             && !crate::debug::debug_enabled(crate::debug::DebugFlags::SubmitTiming) {

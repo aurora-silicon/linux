@@ -277,10 +277,9 @@ static struct resource *platform_get_resource_byname(struct platform_device *pde
 	return &fake_res;
 }
 static int pm_runtime_resume_and_get(struct device *d) { (void)d; return 0; }
-static int ane_h16_session_enter(struct ane_h16_session *s, bool wait)
+static int ane_fw_session_wake(void *ctx, bool *held)
 {
-	(void)wait;
-	mutex_lock(s->lock);
+	(void)ctx; (void)held;
 	return 0;
 }
 static int ane_h16_session_peer_set(struct ane_h16_session *s,

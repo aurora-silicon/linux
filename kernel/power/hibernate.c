@@ -33,7 +33,6 @@
 #include <linux/ktime.h>
 #include <linux/security.h>
 #include <linux/secretmem.h>
-#include <linux/of.h>
 #include <trace/events/power.h>
 
 #include "power.h"
@@ -91,8 +90,10 @@ static bool hibernate_restored;
  * whose hardware went through a boot, and PMSG_RECOVER in the kernel that
  * hibernated when hibernation is aborted before the image is created (a device
  * failed to freeze, a wakeup event).  True from the restore until the next
- * hibernation starts (hibernation_snapshot()); meant for code that runs after
- * the restore, such as the PM_POST_HIBERNATION notifiers.
+ * sleep, hibernation, or restore transition starts (PM_SUSPEND_PREPARE,
+ * PM_HIBERNATION_PREPARE, PM_RESTORE_PREPARE, or hibernation_snapshot());
+ * meant for code that runs after the restore, such as the PM_POST_HIBERNATION
+ * notifiers.
  */
 bool pm_hibernate_is_restored(void)
 {
@@ -146,6 +147,20 @@ int pm_hibernate_restored_cold(void)
 	return READ_ONCE(hibernate_restored_cold);
 }
 EXPORT_SYMBOL_GPL(pm_hibernate_restored_cold);
+
+/**
+ * hibernate_clear_restored - Clear restored-from-image state before a new transition.
+ *
+ * Called from the PM notifier chain helper at the start of PM_SUSPEND_PREPARE,
+ * PM_HIBERNATION_PREPARE, and PM_RESTORE_PREPARE, and at the entry to
+ * hibernation_snapshot(), so that a subsequent sleep or aborted hibernation
+ * does not observe stale restored state from an earlier restore.
+ */
+void hibernate_clear_restored(void)
+{
+	WRITE_ONCE(hibernate_restored, false);
+	WRITE_ONCE(hibernate_restored_cold, -ENODATA);
+}
 
 /* Set while this kernel loads a hibernation image, see pm_hibernate_is_loading(). */
 static bool hibernate_loading;
@@ -261,6 +276,9 @@ static const char *hibernation_platform_blocked_reason;
  * (hibernation_available() is false) and @reason is logged at the end of the
  * boot.  Only one check can be registered.
  *
+ * Without a check hibernation is allowed, so register it before user space can
+ * run (rootfs_initcall()) if images are unsafe until later in the boot.
+ *
  * pm_test dry runs are allowed (see hibernate()): every pm_test level stops
  * before create_image() takes a snapshot, so no image is written or restored.
  * They exercise the freezer and the device freeze/thaw callbacks that a real
@@ -298,7 +316,7 @@ static void hibernation_backstop_arm(const char *when)
 		pr_err("%s backstop not armed (%d); continuing\n", when, error);
 }
 
-static void hibernation_backstop_disarm(void)
+void hibernation_backstop_disarm(void)
 {
 	const struct hibernation_backstop *backstop = READ_ONCE(hibernation_backstop);
 
@@ -308,21 +326,20 @@ static void hibernation_backstop_disarm(void)
 
 static bool hibernation_platform_blocked(void)
 {
-	if (hibernation_platform_blocked_fn)
-		return hibernation_platform_blocked_fn();
-	/*
-	 * Apple silicon Macs run firmware on their coprocessors, which a
-	 * restore restarts; without platform code that says it is handled,
-	 * images stay refused there.
-	 */
-	return of_machine_is_compatible("apple,arm-platform");
+	return hibernation_platform_blocked_fn && hibernation_platform_blocked_fn();
+}
+
+__weak bool arch_hibernation_available(void)
+{
+	return true;
 }
 
 static bool hibernation_generic_available(void)
 {
 	return nohibernate == 0 &&
 		!security_locked_down(LOCKDOWN_HIBERNATION) &&
-		!secretmem_active() && !cxl_mem_active();
+		!secretmem_active() && !cxl_mem_active() &&
+		arch_hibernation_available();
 }
 
 bool hibernation_available(void)
@@ -335,8 +352,7 @@ static int __init hibernation_platform_report(void)
 {
 	if (hibernation_platform_blocked())
 		pr_info("disabled on this platform: %s\n",
-			hibernation_platform_blocked_reason ?:
-			"coprocessor firmware state is not restored from an image");
+			hibernation_platform_blocked_reason);
 	return 0;
 }
 late_initcall_sync(hibernation_platform_report);
@@ -657,8 +673,7 @@ int hibernation_snapshot(int platform_mode)
 	int error;
 
 	pm_suspend_clear_flags();
-	WRITE_ONCE(hibernate_restored, false);
-	WRITE_ONCE(hibernate_restored_cold, -ENODATA);
+	hibernate_clear_restored();
 	error = platform_begin(platform_mode);
 	if (error)
 		goto Close;
@@ -836,17 +851,16 @@ int hibernation_restore(int platform_mode)
 {
 	int error;
 
+	/*
+	 * Arm the backstop before dpm_suspend_start() so a hang inside
+	 * PMSG_QUIESCE still triggers a hardware reset; apple_wdt_freeze()
+	 * leaves an active hibernation backstop ticking across the jump.
+	 */
+	hibernation_backstop_arm("restore");
 	pm_prepare_console();
 	console_suspend_all();
 	error = dpm_suspend_start(PMSG_QUIESCE);
 	if (!error) {
-		/*
-		 * Arm the backstop once the devices are quiesced (so no driver
-		 * callback stops it) and the image is in memory. It runs on
-		 * across the jump, so a hang in the restore then resets the
-		 * machine within its bound.
-		 */
-		hibernation_backstop_arm("restore");
 		error = resume_target_kernel(platform_mode);
 		/*
 		 * The above should either succeed and jump to the new kernel,
@@ -1227,9 +1241,9 @@ int hibernate(void)
 	hibernate_release();
  Unlock:
 	/*
-	 * Back in the running system: the image was not written or this is a
-	 * test resume. After a real restore the watchdog's restore callback
-	 * has already disarmed the backstop.
+	 * Back in the running system: disarm any still-armed hibernation
+	 * backstop (from a failed write, test resume, or a real restore where
+	 * apple_wdt_restore() kept it armed through PM_POST_HIBERNATION).
 	 */
 	hibernation_backstop_disarm();
 	unlock_system_sleep(sleep_flags);
@@ -1896,3 +1910,7 @@ __setup("hibernate=", hibernate_setup);
 __setup("resumewait", resumewait_setup);
 __setup("resumedelay=", resumedelay_setup);
 __setup("nohibernate", nohibernate_setup);
+
+#if IS_ENABLED(CONFIG_PM_HIBERNATE_KUNIT_TEST)
+#include "hibernate-test.c"
+#endif

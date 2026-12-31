@@ -30,6 +30,7 @@ struct apple_dpin_policy {
 
 extern const struct apple_dpin_policy apple_dpin_disabled;
 extern const struct apple_dpin_policy apple_dpin_m1;
+extern const struct apple_dpin_policy apple_dpin_m1_shared_rate;
 extern const struct apple_dpin_policy apple_dpin_m2;
 extern const struct apple_dpin_policy apple_dpin_m3;
 extern const struct apple_dpin_policy apple_dpin_m4;
@@ -75,6 +76,19 @@ void apple_dpin_token_revoke(struct apple_dpin_tokens *tokens, u64 generation);
 bool apple_dpin_token_access(const struct apple_dpin_tokens *tokens, u64 generation);
 const char *apple_dpin_stale_binding(const struct apple_dpin_tokens *tokens, u64 generation);
 
+static inline bool apple_dpin_retained(const struct apple_dpin_state *s,
+					  const struct apple_dpin_tokens *t, u64 generation)
+{
+	return s->alive && s->handed && !s->rearm &&
+	       t->handed == generation && apple_dpin_token_access(t, generation);
+}
+
+static inline bool apple_dpin_can_reoffer(const struct apple_dpin_state *s,
+					  const struct apple_dpin_tokens *t, u64 generation)
+{
+	return !s->paused && apple_dpin_retained(s, t, generation);
+}
+
 enum apple_dpin_event {
 	APPLE_DPIN_UP,
 	APPLE_DPIN_REARM,
@@ -110,6 +124,16 @@ unsigned int apple_dpin_step(struct apple_dpin_state *state,
 			     const struct apple_dpin_policy *policy,
 			     enum apple_dpin_event event, bool mapped, int result);
 bool apple_dpin_readiness_retry(bool active, int result, unsigned int tries);
+
+/* A pause defers the retry to resume. A new generation cancels it. */
+static inline bool apple_dpin_reoffer_retry(const struct apple_dpin_state *s,
+					    const struct apple_dpin_tokens *t, u64 generation,
+					    int result, unsigned int tries)
+{
+	return apple_dpin_retained(s, t, generation) &&
+	       apple_dpin_readiness_retry(true, result, tries);
+}
+
 enum apple_dpin_flow apple_dpin_hooks(const struct apple_dpin_policy *policy,
 				      bool queue_present, bool display_enabled);
 bool apple_dpin_admission_blocked(const struct apple_dpin_state *state,

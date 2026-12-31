@@ -8,6 +8,7 @@
 #include <kunit/visibility.h>
 
 #include "dcp-link.h"
+#include "dcp-edr.h"
 #include "iomfb_v27.h"
 #include "iomfb_v12_3.h"
 #include "iomfb_v13_3.h"
@@ -93,6 +94,124 @@ void iomfb_serialize_present_v27_a407(struct dcp_swap_submit_req_v27_a407 *wire,
 	wire->unkoutbool_null = request->unkoutbool_null;
 	wire->unknown_pointer_null = request->unknown_pointer_null;
 	wire->unknown_output_null = request->unknown_output_null;
+}
+
+static_assert(offsetof(struct dcp_surface, unk_num) == 0x1f5);
+static_assert(offsetof(struct dcp_surface, unk_denom) == 0x1f9);
+
+/* Capability discovery is independent of the first active PQ commit. */
+bool iomfb_v27_linear_fp16(const struct apple_dcp *dcp, bool panel_edr)
+{
+	const struct dcp_method_entry *methods = dcp->v27_methods;
+
+	/*
+	 * Match the panel submission protocol, including variants whose
+	 * platform calls differ. A407 has a different surface layout.
+	 * The A120 readback is also required for panel curve handling.
+	 */
+	return panel_edr && !dcp->external && dcp->connector_type == DRM_MODE_CONNECTOR_eDP &&
+	       methods && !dcp->v27_a407 && methods[dcpep_v27_get_block_a120].tag[0] &&
+	       !memcmp(methods[dcpep_swap_submit].tag, "A458", 4);
+}
+
+static bool v27_surface_edr(const struct apple_dcp *dcp)
+{
+	return dcp->main_display && iomfb_v27_linear_fp16(dcp, dcp->output_edr);
+}
+
+static bool v27_pq_rgb(const struct dcp_surface *p)
+{
+	if (p->xfer_func != DCP_XFER_FUNC_PQ || p->colorspace != DCP_COLORSPACE_BT2020)
+		return false;
+
+	switch (p->format) {
+	case DCP_FORMAT_L10R:
+	case DCP_FORMAT_AhGR:
+	case DCP_FORMAT_BGRA:
+	case DCP_FORMAT_RGBA:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * A cursor move may leave the primary on screen. A change in headroom
+ * would invalidate the ratio of that retained plane. Defer the backlight
+ * reservation to the queued replay, which includes all pinned planes.
+ * Avoid pulling the primary's fences into cursor-only commits.
+ */
+bool iomfb_v27_retains_pq(const struct apple_dcp *dcp, u32 updated)
+{
+	const struct iomfb_scanout_h17p *shown;
+	unsigned int i;
+
+	if (!v27_surface_edr(dcp))
+		return false;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	shown = dcp->iomfb.scanout;
+	if (!shown)
+		return false;
+	for (i = 0; i < SWAP_SURFACES; i++)
+		if (!(updated & BIT(i)) && shown->fb[i] &&
+		    v27_pq_rgb(&shown->request.surf[i].base))
+			return true;
+	return false;
+}
+
+/*
+ * The 27.2 A458 panel path can use unit gain for PQ even with the
+ * reciprocal scale present on the swap. Its surface path divides the
+ * input scale by a rational. For a brightness request of white * H,
+ * send unit scale and H on each PQ surface. The result is 1/H whether
+ * the input scale comes from the swap or is implicitly one.
+ *
+ * Work on the serialized packet only. A fresh surface needs its ratio
+ * even when brightness did not change. Replays start with the original
+ * descriptor and follow the current ramp step without accumulating gain.
+ */
+bool iomfb_v27_scale_pq(struct apple_dcp *dcp, struct dcp_swap_submit_req_v27 *req)
+{
+	struct dcp_swap_v27 *s = &req->swap;
+	u32 hm = dcp->edr_hm, slots = 0;
+	unsigned int i;
+
+	if (!v27_surface_edr(dcp) || req->swap_null || !dcp->edr_sent ||
+	    !dcp->edr_sdr || hm <= DCP_EDR_UNITY || hm > dcp->panel.edr_ceiling ||
+	    hm > S32_MAX || dcp->edr_restart || READ_ONCE(dcp->edr_bl_off))
+		return false;
+
+	for (i = 0; i < SWAP_SURFACES; i++) {
+		const struct dcp_surface *p = &req->surf[i].base;
+
+		if (req->surf_null[i])
+			continue;
+		if (!(s->swap_enabled & BIT(i)))
+			return false;
+		if (!v27_pq_rgb(p))
+			continue;
+		if (p->unk_num || p->unk_denom)
+			return false;
+		slots |= BIT(i);
+	}
+	if (!slots)
+		return false;
+
+	if (s->brightness_update) {
+		if (!s->bl_flags[2] || !s->bl_flags[4] ||
+		    s->edr_scale != dcp_binary64_ratio(DCP_EDR_UNITY, hm) ||
+		    s->edr_headroom != dcp_binary64_ratio(hm, DCP_EDR_UNITY))
+			return false;
+		s->edr_scale = dcp_binary64_ratio(1, 1);
+	}
+	for (i = 0; i < SWAP_SURFACES; i++) {
+		if (!(slots & BIT(i)))
+			continue;
+		req->surf[i].base.unk_num = hm;
+		req->surf[i].base.unk_denom = DCP_EDR_UNITY;
+	}
+	return true;
 }
 
 struct dcp_h17p_hotplug_request {
@@ -262,6 +381,83 @@ static const struct dcp_method_entry dcp_methods_27_2[dcpep_num_methods] = {
 	 * firmware runs mode 1; A007(0) sets mode 0 (dcp_v27_set_cm_mode()).
 	 */
 	IOMFB_METHOD("A007", dcpep_v27_cm_mode_a007),
+	/* Block set/get: dcp_panel_clear_layer0_curve(). */
+	IOMFB_METHOD("A119", dcpep_v27_set_block_a119),
+	IOMFB_METHOD("A120", dcpep_v27_get_block_a120),
+};
+
+/*
+ * Firmware 27.2 on the H17P display processor (T8140, J700): the 27.2 table
+ * above with the platform method range A020-A044 renumbered. The H17P build
+ * has three methods fewer there (A020-A022 of the common build have no H17P
+ * counterpart) and numbers A023-A044 three lower; every other ID, and the
+ * request and reply size of every method, is that of the common 27.2 build.
+ * Measured statically on the macOS 27.2 restore image (26B123; 26B131 is the
+ * same) for Mac17,5: the request and reply size of each ID, compared with the
+ * common build's. iomfb_v27_test checks this table against that rule.
+ */
+static const struct dcp_method_entry dcp_methods_27_2_h17p[dcpep_num_methods] = {
+	IOMFB_METHOD("A000", dcpep_late_init_signal),
+	IOMFB_METHOD("A024", dcpep_setup_video_limits),
+	IOMFB_METHOD("A136", iomfbep_a131_pmu_service_matched),
+	IOMFB_METHOD("A137", iomfbep_a132_backlight_service_matched),
+	IOMFB_METHOD("A390", dcpep_set_create_dfb),
+	IOMFB_METHOD("A391", iomfbep_a358_vi_set_temperature_hint),
+	IOMFB_METHOD("A451", dcpep_start_signal),
+	IOMFB_METHOD("A456", dcpep_swap_start),
+	IOMFB_METHOD("A458", dcpep_swap_submit),
+	IOMFB_METHOD("A461", dcpep_set_display_device),
+	IOMFB_METHOD("A462", dcpep_is_main_display),
+	IOMFB_METHOD("A463", dcpep_set_digital_out_mode),
+	IOMFB_METHOD("A473", iomfbep_set_matrix),
+	IOMFB_METHOD("A477", iomfbep_get_color_remap_mode),
+	IOMFB_METHOD("A500", dcpep_set_parameter_dcp),
+	IOMFB_METHOD("A504", dcpep_create_default_fb),
+	IOMFB_METHOD("A034", dcpep_get_dfb_compression_info),
+	IOMFB_METHOD("A033", dcpep_get_dfb_info),
+	IOMFB_METHOD("A103", dcpep_get_dfb_layout),
+	IOMFB_METHOD("A503", dcpep_get_dfb_state),
+	IOMFB_METHOD("A104", dcpep_set_dfb_dimensions),
+	IOMFB_METHOD("A105", dcpep_commit_dfb_info),
+	IOMFB_METHOD("A032", dcpep_dfb_query),
+	IOMFB_METHOD("A385", dcpep_dfb_ready_query),
+	IOMFB_METHOD("A353", dcpep_pipe_query_353),
+	IOMFB_METHOD("A352", dcpep_pipe_set_352),
+	IOMFB_METHOD("A465", dcpep_pipe_cfg_415),
+	IOMFB_METHOD("A030", dcpep_pipe_cfg_031),
+	IOMFB_METHOD("A464", dcpep_pipe_cfg_414),
+	IOMFB_METHOD("A539", dcpep_pipe_query_478),
+	IOMFB_METHOD("A535", dcpep_pipe_query_474),
+	IOMFB_METHOD("A537", dcpep_pipe_set_476),
+	IOMFB_METHOD("A478", iomfbep_set_brightness_correction),
+	IOMFB_METHOD("A508", dcpep_enable_disable_video_power_savings),
+	IOMFB_METHOD("A516", dcpep_first_client_open),
+	IOMFB_METHOD("A517", iomfbep_last_client_close),
+	IOMFB_METHOD("A525", dcpep_set_display_refresh_properties),
+	IOMFB_METHOD("A528", dcpep_flush_supports_power),
+	IOMFB_METHOD("A529", iomfbep_abort_swaps_dcp),
+	IOMFB_METHOD("A534", dcpep_set_power_state),
+	IOMFB_METHOD("A533", dcpep_register_dfb_surface),
+	IOMFB_METHOD("A550", dcpep_unnamed_500),
+	IOMFB_METHOD("A115", dcpep_v27_sleep_a115),
+	IOMFB_METHOD("A492", dcpep_v27_wake_a442),
+	IOMFB_METHOD("A360", dcpep_v27_peer_a360),
+	IOMFB_METHOD("A361", dcpep_v27_peer_a361),
+	IOMFB_METHOD("A362", dcpep_v27_peer_a362),
+	IOMFB_METHOD("A364", dcpep_v27_peer_a364),
+	IOMFB_METHOD("A365", dcpep_v27_peer_a365),
+	IOMFB_METHOD("A366", dcpep_v27_peer_a366),
+	IOMFB_METHOD("A367", dcpep_v27_peer_a367),
+	IOMFB_METHOD("A368", dcpep_v27_peer_a368),
+	IOMFB_METHOD("A369", dcpep_v27_peer_a369),
+	IOMFB_METHOD("A370", dcpep_v27_peer_a370),
+	IOMFB_METHOD("A371", dcpep_v27_peer_a371),
+	IOMFB_METHOD("A372", dcpep_v27_peer_a372),
+	IOMFB_METHOD("A373", dcpep_v27_peer_a373),
+	IOMFB_METHOD("A499", dcpep_v27_peer_a449),
+	IOMFB_METHOD("A007", dcpep_v27_cm_mode_a007),
+	IOMFB_METHOD("A119", dcpep_v27_set_block_a119),
+	IOMFB_METHOD("A120", dcpep_v27_get_block_a120),
 };
 
 /*
@@ -298,6 +494,27 @@ static const struct dcp_method_entry dcp_methods_27_3[dcpep_num_methods] = {
 	IOMFB_METHOD("A534", dcpep_register_dfb_surface),
 };
 
+/*
+ * The table of @compat for the method variant of a display processor whose
+ * match data names one (struct apple_dcp_hw_data.v27_variant); NULL if the
+ * build has no table for that variant, so it is not started.
+ */
+const struct dcp_method_entry *iomfb_v27_variant_methods(const char *compat,
+							 enum dcp_v27_variant variant)
+{
+	switch (variant) {
+	case DCP_V27_VARIANT_COMMON:
+		return iomfb_v27_methods(compat);
+	case DCP_V27_VARIANT_H17P:
+		if (!strcmp(compat, "27.2.0"))
+			return dcp_methods_27_2_h17p;
+		return NULL;
+	case DCP_V27_VARIANT_NONE:
+		return NULL;
+	}
+	return NULL;
+}
+
 const struct dcp_method_entry *iomfb_v27_methods(const char *compat)
 {
 	if (!strcmp(compat, "27.0.0"))
@@ -332,7 +549,8 @@ const struct dcp_method_entry *iomfb_v27_methods(const char *compat)
  */
 u32 iomfb_v27_opaque_x_property(const struct dcp_method_entry *methods)
 {
-	if (methods == dcp_methods_27_2 || methods == dcp_methods_27_3)
+	if (methods == dcp_methods_27_2 || methods == dcp_methods_27_2_h17p ||
+	    methods == dcp_methods_27_3)
 		return 0x4f;
 	return 0;
 }
@@ -347,6 +565,29 @@ u32 iomfb_v27_opaque_x_property(const struct dcp_method_entry *methods)
 bool iomfb_v27_opaque_x_verified(const struct dcp_method_entry *methods)
 {
 	return methods && methods == dcp_methods_27_2;
+}
+
+/*
+ * Firmware 27 panel refresh compensation runtime property id. Runtime
+ * property numbering can shift between firmware builds, so only report an id
+ * for builds where 114 is verified to control refresh compensation (27.2).
+ */
+u32 iomfb_v27_prc_property(const struct dcp_method_entry *methods)
+{
+	if (methods == dcp_methods_27_2)
+		return 114;
+	return 0;
+}
+
+/*
+ * Firmware 27 runtime property id that turns the dither of the display output
+ * off (0) and on (1, the firmware's default). Only known for 27.2.
+ */
+u32 iomfb_v27_dither_property(const struct dcp_method_entry *methods)
+{
+	if (methods == dcp_methods_27_2)
+		return 31;
+	return 0;
 }
 
 /*
@@ -480,6 +721,7 @@ const char *iomfb_v27_missing_method(const struct dcp_method_entry *methods,
 
 #define iomfb_modeset_h17p iomfb_modeset_v27
 #define iomfb_flush_h17p iomfb_flush_v27
+#define iomfb_flush_input_h17p iomfb_flush_input_v27
 #define iomfb_poweron_h17p iomfb_poweron_v27
 #define iomfb_poweroff_h17p iomfb_poweroff_v27
 #define iomfb_sleep_h17p iomfb_sleep_v27
@@ -572,9 +814,10 @@ static bool trampoline_get_frequency_v27(struct apple_dcp *dcp, int tag,
 
 	if (index < dcp->num_firmware_clocks)
 		rate = clk_get_rate(dcp->firmware_clocks[index].clk);
-	else
+	else if (dcp->num_firmware_clocks)
 		dev_err(dcp->dev, "DCP requested undeclared provider clock index %u\n",
 			index);
+	/* Without a table (most external processors) 0 is the answer it expects. */
 	*(__le64 *)out = cpu_to_le64(rate);
 	return true;
 }
@@ -751,19 +994,31 @@ static bool trampoline_buffer_lifecycle_v27(struct apple_dcp *dcp, int tag,
 	return true;
 }
 
-static bool trampoline_ideal_screen_space_v27(struct apple_dcp *dcp, int tag,
-					    void *out, void *in)
+static u32 dcp_v27_ideal_screen_space(const char *dt_gamut,
+				      enum dcp_panel_gamut adt_gamut)
 {
-	const char *gamut;
-	u32 space = 1;
-
-	if (!of_property_read_string(dcp->dev->of_node,
-				     "apple,artwork-display-gamut", &gamut)) {
-		if (!strcmp(gamut, "P3"))
-			space = 2;
-		else if (!strcmp(gamut, "AdobeRGB"))
-			space = 3;
+	if (dt_gamut) {
+		if (!strcmp(dt_gamut, "P3"))
+			return 2;
+		if (!strcmp(dt_gamut, "AdobeRGB"))
+			return 3;
+		return 1;
 	}
+	if (adt_gamut == DCP_PANEL_GAMUT_DISPLAY_P3)
+		return 2;
+	return 1;
+}
+
+static bool trampoline_ideal_screen_space_v27(struct apple_dcp *dcp, int tag,
+					      void *out, void *in)
+{
+	const char *gamut = NULL;
+	u32 space;
+
+	if (of_property_read_string(dcp->dev->of_node,
+				    "apple,artwork-display-gamut", &gamut))
+		gamut = NULL;
+	space = dcp_v27_ideal_screen_space(gamut, dcp->panel.gamut);
 	*(__le32 *)out = cpu_to_le32(space);
 	return true;
 }
@@ -869,7 +1124,7 @@ static bool dcpep_cb_idle_caching_state_v27(struct apple_dcp *dcp, int tag,
 
 	if (prev != state) {
 		if (state == DCP_V27_IDLE_STATE_ACTIVE && replays == 1)
-			dev_info(dcp->dev,
+			dev_dbg(dcp->dev,
 				 "v27 idle cache active (mem=%u host=%u)\n",
 				 mem, uses_host);
 		else
@@ -892,6 +1147,7 @@ static bool dcpep_cb_idle_fence_create_v27(struct apple_dcp *dcp, int tag,
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 	grant = (dcp->v27_idle_registered || dcp->v27_idle_submitting) &&
 		!dcp->v27_idle_closed && !READ_ONCE(dcp->pipe_off) &&
+		!dcp_v27_idle_edr_active(dcp) &&
 		(!dcp->v27_idle_fences || state == DCP_V27_IDLE_FENCE_REFRESH);
 	if (grant)
 		dcp->v27_idle_fences++;
@@ -913,8 +1169,9 @@ static bool dcpep_cb_idle_fence_complete_v27(struct apple_dcp *dcp, int tag,
 	return true;
 }
 
-static bool dcpep_cb_idle_surface_release_v27(struct apple_dcp *dcp, int tag,
-					      void *out, void *in)
+VISIBLE_IF_KUNIT bool dcpep_cb_idle_surface_release_v27(struct apple_dcp *dcp,
+							int tag, void *out,
+							void *in)
 {
 	unsigned long flags;
 
@@ -923,6 +1180,8 @@ static bool dcpep_cb_idle_surface_release_v27(struct apple_dcp *dcp, int tag,
 	dcp->v27_idle_registered = false;
 	dcp->v27_idle_submitting = false;
 	dcp->v27_idle_dma_pinned = false;
+	dcp->v27_idle_reg_valid = false;
+	dcp->v27_idle_surf_id = 0;
 	dcp->v27_idle_fences = 0;
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 	iomfb_v27_idle_cache_retry(dcp);
@@ -967,7 +1226,7 @@ static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
 	[132] = trampoline_apply_suppression_v27,
 	[133] = trampoline_display_identity_v27,
 	[201] = trampoline_map_piodma,
-	[202] = trampoline_unmap_piodma,
+	[202] = trampoline_unmap_piodma_v26_6,
 	[206] = iomfbep_cb_match_pmu_service_2,
 	[207] = iomfbep_cb_match_backlight_service,
 	[204] = trampoline_ideal_screen_space_v27,
@@ -1018,11 +1277,14 @@ static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
 	[590] = trampoline_nop,
 
 	[592] = trampoline_nop,
+	/* 8-byte HDCP encryption-status notification, no reply. */
+	[593] = trampoline_nop,
 	[594] = trampoline_swap_complete,
 	[596] = trampoline_swap_complete_intent_gated,
 	[597] = trampoline_abort_swap_ap_gated,
 	[598] = trampoline_enable_backlight_message_ap_gated,
 	[599] = trampoline_nop,
+	[600] = trampoline_nop,
 	[601] = trampoline_false,
 	[602] = trampoline_false,
 	[603] = trampoline_nop,
@@ -1113,11 +1375,13 @@ static const struct {
 	[589] = { 0xe4, 0xe0 },
 	[590] = { 0x14, 0x0 },
 	[592] = { 0x0, 0x0 },
+	[593] = { 0x8, 0x0 },
 	[594] = { 0x730, 0x0 },
 	[596] = { 0x14, 0x0 },
 	[597] = { 0x4, 0x0 },
 	[598] = { 0x4, 0x0 },
 	[599] = { 0x4, 0x0 },
+	[600] = { 0x4, 0x0 },
 	[601] = { 0x0, 0x4 },
 	[602] = { 0x0, 0x4 },
 	[603] = { 0x0, 0x0 },
@@ -1139,3 +1403,7 @@ void iomfb_start_v27(struct apple_dcp *dcp)
 
 #undef DCP_FW_VER
 #undef DCP_FW
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+#include "iomfb-v27-piodma-test.c"
+#endif

@@ -103,6 +103,16 @@ patternProperties:
           Requires a nonzero polling-delay-passive. If omitted, the governor
           retains its existing estimate of k_pu divided by ten per poll.
 
+      overshoot-range-millicelsius:
+        minimum: 1
+        description: |
+          Overshoot temperature span, in millicelsius, used by the power
+          allocator governor to estimate its overshoot proportional gain k_po
+          as sustainable-power divided by this span. Useful when a zone has a
+          wide switch-on to control gap but a tighter overshoot margin above
+          control, without altering k_pu or k_i. If omitted, the governor
+          derives k_po from control minus switch-on as before.
+
       critical-samples:
         $ref: /schemas/types.yaml#/definitions/uint32
         minimum: 1

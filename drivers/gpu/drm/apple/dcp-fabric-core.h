@@ -50,6 +50,10 @@ struct dcp_fabric_pipeline {
 	bool fixed_busy;
 	bool fixed_recent;
 	bool owned;
+	/* it helps another pipeline drive a display too fast for one */
+	bool lent;
+	/* ... which shows such a mode now */
+	bool lent_active;
 	bool tunnel_held;
 	enum dcp_fabric_presence_state presence;
 	bool terminal;
@@ -72,6 +76,14 @@ struct dcp_fabric_route {
 struct dcp_fabric_plan {
 	struct dcp_fabric_route *target[2];
 	bool dark;
+	/* the second stream left the first's pipeline (dcp_fabric_second_yields()) */
+	bool second_yielded;
+	/* ... found none above it, and is planned on any */
+	bool second_any;
+	/* the first stream left the second's only pipeline (dcp_fabric_first_yields()) */
+	bool first_yielded;
+	/* ... found no other, and is planned on it */
+	bool first_any;
 };
 
 /* Input topology is immutable; only the separate plan records are written. */
@@ -99,6 +111,8 @@ struct dcp_fabric_policy {
 	bool follow;
 	/* a hybrid pipeline is not kept back for a fixed display */
 	bool hybrid_first;
+	/* no pipeline is free: consider the lent ones, to ask for one back */
+	bool recall;
 };
 
 enum dcp_fabric_wiring {
@@ -227,8 +241,9 @@ unsigned int dcp_fabric_fixed_steps(bool has_fixed, bool owned, bool needs_mux,
 				    enum dcp_fabric_fixed_step steps[2]);
 u32 dcp_fabric_connector_mask(bool dual_stream, bool bound, bool routed,
 			      unsigned int index, u32 candidates);
-u32 dcp_fabric_port_crtc_mask(bool secondary, bool ordered_dual, bool typec_only,
-			    u32 mask, u32 candidate);
+u32 dcp_fabric_routed_crtc_mask(unsigned int index);
+u32 dcp_fabric_port_crtc_mask(bool secondary, bool ordered_dual, u32 candidates,
+			      u32 typec_only, u32 carriers);
 
 /* An ordered dock's primary may move, but not onto the second stream's
  * only eligible CRTC. Never invalidate the primary's existing route.

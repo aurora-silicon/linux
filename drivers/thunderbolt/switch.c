@@ -16,10 +16,13 @@
 #include <linux/sched/signal.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
-#include <linux/soc/apple/sleep.h>
 #include <linux/string_helpers.h>
+#include <kunit/visibility.h>
 
 #include "tb.h"
+
+/* How long a hop is given to drain when a path is deactivated */
+#define TB_PORT_PENDING_TIMEOUT		500 /* ms */
 
 /* Switch NVM support */
 
@@ -497,10 +500,14 @@ int tb_port_state(struct tb_port *port)
  * * %1 - If the port is connected and in state %TB_PORT_UP.
  * * Negative errno - An error occurred.
  */
+#define TB_WAIT_PORT_TIMEOUT_MS	1000
+#define TB_WAIT_PORT_POLL_US	10000
+
 int tb_wait_for_port(struct tb_port *port, bool wait_if_unplugged)
 {
-	int retries = 10;
+	ktime_t deadline;
 	int state;
+
 	if (!port->cap_phy) {
 		tb_port_WARN(port, "does not have PHY\n");
 		return -EINVAL;
@@ -510,7 +517,8 @@ int tb_wait_for_port(struct tb_port *port, bool wait_if_unplugged)
 		return -EINVAL;
 	}
 
-	while (retries--) {
+	deadline = ktime_add_ms(ktime_get(), TB_WAIT_PORT_TIMEOUT_MS);
+	for (;;) {
 		state = tb_port_state(port);
 		switch (state) {
 		case TB_PORT_DISABLED:
@@ -522,7 +530,6 @@ int tb_wait_for_port(struct tb_port *port, bool wait_if_unplugged)
 				/* used during resume */
 				tb_port_dbg(port,
 					    "is unplugged (state: 7), retrying...\n");
-				msleep(100);
 				break;
 			}
 			tb_port_dbg(port, "is unplugged (state: 7)\n");
@@ -547,9 +554,12 @@ int tb_wait_for_port(struct tb_port *port, bool wait_if_unplugged)
 			tb_port_dbg(port,
 				    "is connected, link is not up (state: %d), retrying...\n",
 				    state);
-			msleep(100);
+			break;
 		}
 
+		if (ktime_after(ktime_get(), deadline))
+			break;
+		usleep_range(TB_WAIT_PORT_POLL_US, TB_WAIT_PORT_POLL_US + 2000);
 	}
 	tb_port_warn(port,
 		     "failed to reach state TB_PORT_UP. Ignoring port...\n");
@@ -716,6 +726,7 @@ static int tb_init_port(struct tb_port *port)
 	int cap;
 
 	INIT_LIST_HEAD(&port->list);
+	port->pp_timeout_msec = TB_PORT_PENDING_TIMEOUT;
 
 	/* Control adapter does not have configuration space */
 	if (!port->port)
@@ -1836,14 +1847,46 @@ static int disapprove_switch(struct device *dev, void *not_used)
 	return 0;
 }
 
+/* Whether withdrawing @sw's authorization lets the host act first (see below). */
+static bool tb_switch_disapprove_hooked(struct tb_switch *sw, unsigned int val)
+{
+	const struct tb_nhi_ops *ops = sw->tb->nhi->ops;
+
+	return !val && tb_route(sw) && ops && ops->pci_tunnel_disapprove_begin;
+}
+
 static int tb_switch_set_authorized(struct tb_switch *sw, unsigned int val)
 {
+	const struct tb_nhi_ops *ops = sw->tb->nhi->ops;
+	bool hooked = tb_switch_disapprove_hooked(sw, val), begun = false;
 	char envp_string[13];
-	int ret = -EINVAL;
+	int ret = -EINVAL, err;
 	char *envp[] = { envp_string, NULL };
 
-	if (!mutex_trylock(&sw->tb->lock))
+	/*
+	 * Withdrawing the authorization takes the router's PCIe tunnel down.
+	 * Let the host drop what it enumerated behind it first, while the
+	 * tunnel is still up, and without tb->lock: that runs PCI function
+	 * drivers' remove callbacks. authorized_store() has left the
+	 * attribute's active protection, so the router's removal under tb->lock
+	 * does not wait for this: take tb->lock without trylock, and check that
+	 * the router is still there. Both a hotplug and the domain's stop
+	 * unregister it under tb->lock.
+	 */
+	if (hooked) {
+		begun = ops->pci_tunnel_disapprove_begin(sw->tb->nhi, sw);
+		err = mutex_lock_interruptible(&sw->tb->lock);
+		if (err) {
+			ret = err;
+			goto end;
+		}
+		if (sw->is_unplugged || !device_is_registered(&sw->dev)) {
+			ret = -ENODEV;
+			goto unlock;
+		}
+	} else if (!mutex_trylock(&sw->tb->lock)) {
 		return restart_syscall();
+	}
 
 	if (!!sw->authorized == !!val)
 		goto unlock;
@@ -1887,6 +1930,9 @@ static int tb_switch_set_authorized(struct tb_switch *sw, unsigned int val)
 
 unlock:
 	mutex_unlock(&sw->tb->lock);
+end:
+	if (begun)
+		ops->pci_tunnel_disapprove_end(sw->tb->nhi, sw);
 	return ret;
 }
 
@@ -1895,6 +1941,8 @@ static ssize_t authorized_store(struct device *dev,
 				const char *buf, size_t count)
 {
 	struct tb_switch *sw = tb_to_switch(dev);
+	struct kernfs_node *kn = NULL;
+	struct tb *tb = NULL;
 	unsigned int val;
 	ssize_t ret;
 
@@ -1904,11 +1952,35 @@ static ssize_t authorized_store(struct device *dev,
 	if (val > 2)
 		return -EINVAL;
 
+	/*
+	 * The router's removal runs under tb->lock and waits for this store
+	 * to return. A host that drops its PCI functions before a
+	 * deauthorization waits for their drivers here, and those can wait for
+	 * tb->lock (a network driver takes rtnl_mutex, which thunderbolt_net
+	 * holds while it takes tb->lock): leave the active protection, as
+	 * sdev_store_delete() does. That keeps the router's struct only: hold
+	 * the domain too, which the NHI's removal waits for, so that tb->lock,
+	 * the NHI and its ops stay until this returns.
+	 */
+	if (tb_switch_disapprove_hooked(sw, val)) {
+		tb = tb_domain_get(sw->tb);
+		kn = sysfs_break_active_protection(&dev->kobj, &attr->attr);
+		if (!kn) {
+			tb_domain_put(tb);
+			return -ENODEV;
+		}
+	}
+
 	pm_runtime_get_sync(&sw->dev);
 	ret = tb_switch_set_authorized(sw, val);
 	pm_runtime_mark_last_busy(&sw->dev);
 	pm_runtime_put_autosuspend(&sw->dev);
 
+	if (kn) {
+		/* The last put may release the domain: not under kn->active. */
+		tb_domain_put(tb);
+		sysfs_unbreak_active_protection(kn);
+	}
 	return ret ? ret : count;
 }
 static DEVICE_ATTR_RW(authorized);
@@ -2499,6 +2571,14 @@ struct tb_switch *tb_switch_alloc(struct tb *tb, struct device *parent,
 	if (ret)
 		goto err_free_sw_ports;
 
+	if (upstream_port > sw->config.max_port_number ||
+	    (route && !upstream_port)) {
+		tb_warn(tb, "%llx: invalid upstream port %d (max %u)\n",
+			route, upstream_port, sw->config.max_port_number);
+		ret = -EINVAL;
+		goto err_free_sw_ports;
+	}
+
 	if (route)
 		atomic64_inc(&tb->remote_activity);
 
@@ -2846,19 +2926,62 @@ static int tb_switch_add_dma_port(struct tb_switch *sw)
 	return -ESHUTDOWN;
 }
 
-static void tb_switch_default_link_ports(struct tb_switch *sw)
+/*
+ * The DROM may link lanes one-sided, with the same link_nr, or to an adapter
+ * that is disabled or not a lane. Unlink those on both sides and leave the
+ * rest of the DROM in use.
+ */
+static void tb_switch_validate_link_ports(struct tb_switch *sw)
 {
 	int i;
 
 	for (i = 1; i <= sw->config.max_port_number; i++) {
 		struct tb_port *port = &sw->ports[i];
+		struct tb_port *peer = port->dual_link_port;
+
+		if (!peer) {
+			port->link_nr = 0;
+			continue;
+		}
+
+		if (peer < &sw->ports[1] ||
+		    peer > &sw->ports[sw->config.max_port_number] ||
+		    peer == port ||
+		    port->disabled || !tb_port_is_null(port) ||
+		    peer->disabled || !tb_port_is_null(peer) ||
+		    peer->dual_link_port != port ||
+		    port->link_nr == peer->link_nr) {
+			tb_sw_warn(sw,
+				   "clearing invalid dual link pairing on port %d\n",
+				   port->port);
+			if (peer >= &sw->ports[1] &&
+			    peer <= &sw->ports[sw->config.max_port_number] &&
+			    peer->dual_link_port == port) {
+				peer->dual_link_port = NULL;
+				peer->link_nr = 0;
+			}
+			port->dual_link_port = NULL;
+			port->link_nr = 0;
+		}
+	}
+}
+
+VISIBLE_IF_KUNIT void tb_switch_default_link_ports(struct tb_switch *sw)
+{
+	int i;
+
+	tb_switch_validate_link_ports(sw);
+
+	for (i = 1; i <= sw->config.max_port_number; i++) {
+		struct tb_port *port = &sw->ports[i];
 		struct tb_port *subordinate;
 
-		if (!tb_port_is_null(port))
+		if (port->disabled || !tb_port_is_null(port))
 			continue;
 
 		/* Check for the subordinate port */
 		if (i == sw->config.max_port_number ||
+		    sw->ports[i + 1].disabled ||
 		    !tb_port_is_null(&sw->ports[i + 1]))
 			continue;
 
@@ -3442,6 +3565,7 @@ int tb_switch_add(struct tb_switch *sw)
 		dev_err(&sw->dev, "failed to add device: %d\n", ret);
 		return ret;
 	}
+	device_enable_async_suspend(&sw->dev);
 
 	if (tb_route(sw)) {
 		dev_info(&sw->dev, "new device found, vendor=%#x device=%#x\n",
@@ -3514,6 +3638,8 @@ void tb_switch_remove(struct tb_switch *sw)
 		if (tb_port_has_remote(port)) {
 			tb_switch_remove(port->remote->sw);
 			port->remote = NULL;
+			if (port->dual_link_port)
+				port->dual_link_port->remote = NULL;
 		} else if (port->xdomain) {
 			port->xdomain->is_unplugged = true;
 			tb_xdomain_remove(port->xdomain);
@@ -3770,27 +3896,6 @@ void tb_switch_suspend(struct tb_switch *sw, bool runtime)
 #define PORT_CS_19_CIO_WAKES	GENMASK(19, 16)
 #define TB_CIO_MACOS_HOST_AFTER_DOCK_MS	12
 
-/*
- * TEST (sv6t9): when the last device router was given its sleep bit and when it reported
- * sleep ready. Nothing is printed in between: the host's part follows; the connection
- * manager prints it behind the host's request.
- */
-static struct {
-	u64 route;
-	ktime_t bit, ready;
-	int ret;
-} tb_cio_test_dock;
-
-void tb_switch_cio_test_dock(u64 *route, ktime_t *bit, ktime_t *ready, int *ret)
-{
-	*route = tb_cio_test_dock.route;
-	*bit = tb_cio_test_dock.bit;
-	*ready = tb_cio_test_dock.ready;
-	*ret = tb_cio_test_dock.ret;
-	/* Taken once a sleep: a later one without a dock reports none. */
-	memset(&tb_cio_test_dock, 0, sizeof(tb_cio_test_dock));
-}
-
 static int tb_switch_sleep_cio_frames(struct tb_switch *sw)
 {
 	struct tb_port *port;
@@ -3815,45 +3920,19 @@ static int tb_switch_sleep_cio_frames(struct tb_switch *sw)
 	ret = tb_sw_write(sw, &val, TB_CFG_SWITCH, ROUTER_CS_5, 1);
 	if (ret)
 		return ret;
-	tb_cio_test_dock.route = tb_route(sw);
-	tb_cio_test_dock.bit = ktime_get();
 	ret = usb4_switch_set_sleep(sw);
-	tb_cio_test_dock.ready = ktime_get();
-	tb_cio_test_dock.ret = ret;
-	if (!ret && apple_t6050_sleep_described())
+	if (!ret)
 		msleep(TB_CIO_MACOS_HOST_AFTER_DOCK_MS);
 	return ret;
 }
 
 /*
- * TEST (sv6u2): what tb_switch_cio_macos_host_state() found and left: the first link's two
- * LANE_ADP_CS_1 words read before and after its roles are given, and each DP IN adapter's
- * ADP_DP_CS_3 read before and after. Nothing is printed before the routers' frames: the
- * connection manager prints it behind the host's request, once its outcome is known.
+ * TEST (sv6u3): the last tb_switch_cio_pm_roles() that applied: the link's two LANE_ADP_CS_1
+ * words before and after. Each one prints its own line.
  */
 static struct {
-	struct tb_port *down, *up;
-	u32 down_was, down_now, up_was, up_now;
-	int lane_reads;
-	unsigned int n_dpin;
-	u8 dpin[4];
-	u32 dpin_was[4], dpin_now[4];
-	int ret;
-	bool set;
-	ktime_t at;
-} tb_cio_test_host;
-
-/*
- * TEST (sv6u3): the last tb_switch_cio_pm_roles() that applied: who called it, when, and
- * the link's two LANE_ADP_CS_1 words before and after. Each one prints its own line; the
- * last is printed again behind the host's request, against the words at the sleep entry.
- */
-static struct {
-	void *caller;
-	ktime_t at;
 	unsigned int count;
 	u32 down_was, down_now, up_was, up_now;
-	int ret;
 } tb_cio_test_roles;
 
 static void tb_cio_test_roles_words(struct tb_switch *sw, u32 *down, u32 *up)
@@ -3884,9 +3963,6 @@ static void tb_cio_test_roles_done(struct tb_switch *sw, int ret, void *caller)
 	u32 dt[3], ut[3];
 
 	tb_cio_test_roles_words(sw, &tb_cio_test_roles.down_now, &tb_cio_test_roles.up_now);
-	tb_cio_test_roles.caller = caller;
-	tb_cio_test_roles.at = ktime_get();
-	tb_cio_test_roles.ret = ret;
 	tb_cio_test_roles.count++;
 	tb_cio_test_roles_tmu(d, dt);
 	tb_cio_test_roles_tmu(u, ut);
@@ -3898,43 +3974,6 @@ static void tb_cio_test_roles_done(struct tb_switch *sw, int ret, void *caller)
 		   tb_cio_test_roles.up_was, tb_cio_test_roles.up_now,
 		   tb_cio_test_roles.up_now & LANE_ADP_CS_1_PMS ? "secondary" : "PRIMARY",
 		   dt[0], dt[1], dt[2], ut[0], ut[1], ut[2]);
-}
-
-static void tb_cio_test_host_lane(struct tb_port *down, struct tb_switch *sw, bool after)
-{
-	struct tb_port *up = tb_upstream_port(sw);
-	u32 d = 0, u = 0;
-
-	/* The first link only: J714s has one per port. */
-	if (tb_cio_test_host.down && tb_cio_test_host.down != down)
-		return;
-	tb_cio_test_host.down = down;
-	tb_cio_test_host.up = up;
-	tb_cio_test_host.lane_reads |=
-		tb_port_read(down, &d, TB_CFG_PORT, down->cap_phy + LANE_ADP_CS_1, 1) |
-		tb_port_read(up, &u, TB_CFG_PORT, up->cap_phy + LANE_ADP_CS_1, 1);
-	if (after) {
-		tb_cio_test_host.down_now = d;
-		tb_cio_test_host.up_now = u;
-	} else {
-		tb_cio_test_host.down_was = d;
-		tb_cio_test_host.up_was = u;
-	}
-}
-
-static void tb_cio_test_host_dpin(struct tb_port *port, u32 was)
-{
-	unsigned int n = tb_cio_test_host.n_dpin;
-	u32 now = was;
-
-	if (n >= ARRAY_SIZE(tb_cio_test_host.dpin))
-		return;
-	if (was & ADP_DP_CS_3_HPDC)
-		tb_port_read(port, &now, TB_CFG_PORT, port->cap_adap + ADP_DP_CS_3, 1);
-	tb_cio_test_host.dpin[n] = port->port;
-	tb_cio_test_host.dpin_was[n] = was;
-	tb_cio_test_host.dpin_now[n] = now;
-	tb_cio_test_host.n_dpin = n + 1;
 }
 
 /*
@@ -3957,18 +3996,13 @@ static int tb_switch_cio_macos_host_state(struct tb_switch *sw)
 {
 	struct tb_port *port;
 	unsigned int i;
-	u32 val, was;
+	u32 val;
 	int ret;
 
-	memset(&tb_cio_test_host, 0, sizeof(tb_cio_test_host));	/* TEST */
-	tb_cio_test_host.set = true;	/* TEST */
-	tb_cio_test_host.at = ktime_get();	/* TEST (sv6u3) */
 	tb_switch_for_each_port(sw, port) {
 		if (!tb_port_has_remote(port))
 			continue;
-		tb_cio_test_host_lane(port, port->remote->sw, false);	/* TEST */
 		ret = tb_switch_clx_pm_roles(port->remote->sw);
-		tb_cio_test_host_lane(port, port->remote->sw, true);	/* TEST */
 		if (ret)
 			return ret;
 	}
@@ -3979,82 +4013,14 @@ static int tb_switch_cio_macos_host_state(struct tb_switch *sw)
 		ret = tb_port_read(port, &val, TB_CFG_PORT, port->cap_adap + ADP_DP_CS_3, 1);
 		if (ret)
 			return ret;
-		was = val;	/* TEST */
-		if (!(val & ADP_DP_CS_3_HPDC)) {
-			tb_cio_test_host_dpin(port, was);	/* TEST */
+		if (!(val & ADP_DP_CS_3_HPDC))
 			continue;
-		}
 		val &= ~ADP_DP_CS_3_HPDC;
 		ret = tb_port_write(port, &val, TB_CFG_PORT, port->cap_adap + ADP_DP_CS_3, 1);
-		tb_cio_test_host_dpin(port, was);	/* TEST */
 		if (ret)
 			return ret;
 	}
 	return 0;
-}
-
-/*
- * TEST (sv6u2): printed behind the host's request. After a refusal the host router is awake
- * and its words are read once more (the device routers may be asleep or gone: not read);
- * after the firmware's sleep nothing more is read.
- */
-void tb_switch_cio_test_host(struct tb *tb, bool slept)
-{
-	char dpin[192] = "", again[192] = "";
-	struct tb_port *down = tb_cio_test_host.down;
-	size_t at = 0;
-	unsigned int i;
-	u32 val;
-
-	if (!tb_cio_test_host.set)
-		return;
-	for (i = 0; i < tb_cio_test_host.n_dpin; i++)
-		at += scnprintf(dpin + at, sizeof(dpin) - at, "%sDP IN %u ADP_DP_CS_3 %#x -> %#x%s",
-				i ? ", " : "", tb_cio_test_host.dpin[i],
-				tb_cio_test_host.dpin_was[i], tb_cio_test_host.dpin_now[i],
-				tb_cio_test_host.dpin_now[i] & ADP_DP_CS_3_HPDC ? " (STILL SET)" : "");
-	if (!tb_cio_test_host.n_dpin)
-		scnprintf(dpin, sizeof(dpin), "no DP IN adapter");
-	if (slept) {
-		scnprintf(again, sizeof(again), "the host router asleep: not read again");
-	} else {
-		at = scnprintf(again, sizeof(again), "read again behind the refusal:");
-		if (down && !tb_port_read(down, &val, TB_CFG_PORT, down->cap_phy + LANE_ADP_CS_1, 1))
-			at += scnprintf(again + at, sizeof(again) - at, " host LANE_ADP_CS_1 %#x (PM %s)",
-					val, val & LANE_ADP_CS_1_PMS ? "secondary" : "primary");
-		for (i = 0; i < tb_cio_test_host.n_dpin; i++) {
-			struct tb_port *port = &tb->root_switch->ports[tb_cio_test_host.dpin[i]];
-
-			if (!tb_port_read(port, &val, TB_CFG_PORT, port->cap_adap + ADP_DP_CS_3, 1))
-				at += scnprintf(again + at, sizeof(again) - at, ", DP IN %u ADP_DP_CS_3 %#x",
-						port->port, val);
-		}
-	}
-	tb_info(tb, "TEST sv6u2: the host router's adapters before the routers' sleep bits, as macOS has them (mxt6, mxt6b, four sleeps) (%d): link %llx:%u <-> %llx:%u PM roles: LANE_ADP_CS_1 %#x -> %#x on the host (PM %s), %#x -> %#x on the device router (PM %s) (reads %d) (macOS: 0x0822001e on the host, primary, set at its enumeration, and 0x4822001e on the dock, secondary; sv6u1: 0x4822001e on both, both secondary); HPD clear given back: %s (macOS: 0x200 read, 0x0 written one 12 ms period after its HPD clear; sv6u1: 0x200 left set); %s\n",
-		tb_cio_test_host.ret,
-		down ? tb_route(down->sw) : 0ULL, down ? down->port : 0,
-		tb_cio_test_host.up ? tb_route(tb_cio_test_host.up->sw) : 0ULL,
-		tb_cio_test_host.up ? tb_cio_test_host.up->port : 0,
-		tb_cio_test_host.down_was, tb_cio_test_host.down_now,
-		tb_cio_test_host.down_now & LANE_ADP_CS_1_PMS ? "SECONDARY" : "primary",
-		tb_cio_test_host.up_was, tb_cio_test_host.up_now,
-		tb_cio_test_host.up_now & LANE_ADP_CS_1_PMS ? "secondary" : "PRIMARY",
-		tb_cio_test_host.lane_reads, dpin, again);
-	/* TEST (sv6u3): the roles' last write before the sleep entry, and whether they held. */
-	if (tb_cio_test_roles.count)
-		tb_info(tb, "TEST sv6u3: the link's PM roles before the routers' sleep bits: last given %lld ms before the sleep entry by %pS (#%u since boot) (%d), leaving %#x on the host and %#x on the device router; at the sleep entry %#x and %#x: %s (macOS: given at each enumeration and again at the start of its sleep entry, 0.36 s before the dock's sleep bit; sv6u2: given only 25 ms before the request, its sleep not run)\n",
-			ktime_ms_delta(tb_cio_test_host.at, tb_cio_test_roles.at),
-			tb_cio_test_roles.caller, tb_cio_test_roles.count, tb_cio_test_roles.ret,
-			tb_cio_test_roles.down_now, tb_cio_test_roles.up_now,
-			tb_cio_test_host.down_was, tb_cio_test_host.up_was,
-			tb_cio_test_host.down_was == tb_cio_test_roles.down_now &&
-			tb_cio_test_host.up_was == tb_cio_test_roles.up_now ? "held" : "CHANGED");
-	else
-		tb_info(tb, "TEST sv6u3: the link's PM roles were never given at an enumeration, a wake or a sleep's prepare before the routers' sleep bits\n");
-	/* TEST (sv6u4): the CL states' last cycle, and the firmware's lines for it. */
-	tb_clx_test_sleep_report(tb, tb_cio_test_host.at);
-	/* Taken once a sleep. */
-	memset(&tb_cio_test_host, 0, sizeof(tb_cio_test_host));
 }
 
 /* TEST (J714s): set once a link's CL-state cycle fails; then the links get their roles only. */
@@ -4102,7 +4068,7 @@ int tb_switch_cio_pm_roles(struct tb_switch *sw)
 
 	if (!parent || tb_route(parent) || !(parent->quirks & QUIRK_NO_CLX) ||
 	    !(sw->tb->nhi->quirks & QUIRK_CIO_MACOS_FRAMES) || !tb_switch_is_usb4(parent) ||
-	    !tb_switch_is_usb4(sw) || !apple_t6050_sleep_described())
+	    !tb_switch_is_usb4(sw))
 		return 0;
 	/* TEST (sv6u3) */
 	tb_cio_test_roles_words(sw, &tb_cio_test_roles.down_was, &tb_cio_test_roles.up_was);
@@ -4140,9 +4106,8 @@ int tb_switch_suspend_cio(struct tb_switch *sw)
 	if (ret)
 		return ret;
 	if ((sw->tb->nhi->quirks & QUIRK_CIO_MACOS_FRAMES) && tb_switch_is_usb4(sw) &&
-	    !tb_route(sw) && apple_t6050_sleep_described()) {
+	    !tb_route(sw)) {
 		ret = tb_switch_cio_macos_host_state(sw);
-		tb_cio_test_host.ret = ret;	/* TEST */
 		if (ret)
 			return ret;
 	}

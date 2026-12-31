@@ -15,20 +15,21 @@ code='''
 #include <errno.h>
 typedef unsigned int u32;
 struct coord {int x,y;};
-struct isp_preset {int index;struct coord crop_offset,crop_size,output_dim;};
+struct isp_preset {int index;struct coord crop_offset,crop_size,output_dim;unsigned short max_rate;};
 struct isp_format {struct isp_preset *preset;int strides[2];};
-struct hw {int fw_abi;bool lpdp;};
-struct apple_isp {struct hw *hw;int temporal_filter;};
+struct hw {int fw_abi;bool lpdp;bool sharpness_ctrl;bool ae_bias_ctrl;};
+struct apple_isp {struct hw *hw;int temporal_filter;unsigned int frame_rate;};
 static struct isp_preset preset;
 static struct isp_format fmt={.preset=&preset};
 static struct isp_format *isp_get_format(struct apple_isp *i,u32 ch){return &fmt;}
 static struct isp_format *isp_get_stream_format(struct apple_isp *i){return &fmt;}
 static void isp_ch_desk_view(struct apple_isp *i,u32 ch){}
 #define ISP_FW_ABI_H17 1
+#define ISP_FRAME_RATE_DEFAULT 30
 #define ISP_MBNR_MODE_DISABLE 0
 #define ISP_MBNR_MODE_ENABLE 1
 #define CHECK(x) do {if(!(x)){fprintf(stderr,"failed %d\\n",__LINE__);return 1;}}while(0)
-static int mbnr_mode,temporal_start,history,enable,disable,pools,fail_disable;
+static int mbnr_mode,temporal_start,history,enable,disable,pools,fail_disable,legacy_sharpness,legacy_ae_bias;
 '''
 for constant in sorted(set(re.findall(r'\bCISP_\w+',body))):code+=f'#define {constant} 0\n'
 for name in names:
@@ -37,21 +38,35 @@ for name in names:
  effect={'isp_cmd_apple_ch_temporal_filter_start':'temporal_start++;','isp_cmd_apple_ch_motion_history_start':'history++;','isp_cmd_apple_ch_temporal_filter_enable':'enable++;','isp_cmd_apple_ch_temporal_filter_disable':'disable++;if(fail_disable)return -EIO;','isp_ch_configure_pools':'pools++;'}.get(name,'')
  code+='static int '+name+'(struct apple_isp *i,...){'+effect+'return 0;}\n'
 code += 'static bool isp_is_p010(struct apple_isp *i){return false;}\n'
+code += 'static bool isp_stream_is_desk(struct apple_isp *i){return false;}\n'
+code += 'static bool isp_cut_fast(struct apple_isp *i,struct coord dim,struct isp_preset *fast){return false;}\n'
 code += 'static bool isp_resolve_mlvnr_preset(struct apple_isp *i,const struct isp_preset *src,struct isp_preset *out){*out=*src;return false;}\n'
 code += 'static int isp_ch_configure_mlvnr(struct apple_isp *i,u32 ch,bool enable){return 0;}\n'
 code += 'static int isp_ch_configure_face_detection(struct apple_isp *i,u32 ch){return 0;}\n'
+code += 'static int isp_ch_configure_h17_pipeline(struct apple_isp *i,u32 ch,const struct isp_preset *a){mbnr_mode=1;return 0;}\n'
+code += 'static void isp_ch_configure_legacy_sharpness(struct apple_isp *i,u32 ch){legacy_sharpness++;}\n'
+code += 'static void isp_ch_configure_legacy_ae_bias(struct apple_isp *i,u32 ch){legacy_ae_bias++;}\n'
 code += 'static int isp_ch_configure_temporal_filter(struct apple_isp *i,u32 ch){temporal_start++;history++;enable++;return 0;}\n'
 code+=body+r'''
 int main(void){
  struct hw hw={0};struct apple_isp isp={.hw=&hw};
  for(int profile=0;profile<2;profile++){
-  temporal_start=history=enable=disable=pools=0;mbnr_mode=-1;
-  hw.fw_abi=profile;
+  temporal_start=history=enable=disable=pools=legacy_sharpness=legacy_ae_bias=0;mbnr_mode=-1;
+  hw.fw_abi=profile;hw.sharpness_ctrl=false;hw.ae_bias_ctrl=false;
   CHECK(!isp_ch_configure_capture(&isp,0));
   CHECK(mbnr_mode==1);
   CHECK(disable==0);
+  CHECK(legacy_sharpness==0);
+  CHECK(legacy_ae_bias==0);
   CHECK(temporal_start==1);CHECK(history==1);CHECK(enable==1);CHECK(pools==1);
  }
+ temporal_start=history=enable=disable=pools=legacy_sharpness=legacy_ae_bias=0;mbnr_mode=-1;
+ hw.fw_abi=0;hw.sharpness_ctrl=true;hw.ae_bias_ctrl=true;
+ CHECK(!isp_ch_configure_capture(&isp,0));
+ CHECK(mbnr_mode==1);
+ CHECK(legacy_sharpness==1);
+ CHECK(legacy_ae_bias==1);
+ CHECK(temporal_start==1);CHECK(history==1);CHECK(enable==1);CHECK(pools==1);
  puts("PASS: legacy and H17 capture setup enable MBNR and start the temporal filter once");return 0;
 }
 '''

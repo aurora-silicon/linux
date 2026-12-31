@@ -55,7 +55,8 @@ obj-y			:= filemap.o mempool.o oom_kill.o fadvise.o \
 			   mm_init.o percpu.o slab_common.o \
 			   compaction.o show_mem.o \
 			   interval_tree.o list_lru.o workingset.o \
-			   debug.o gup.o mmap_lock.o vma_init.o $(mmu-y)
+			   debug.o gup.o mmap_lock.o vma_init.o char-mem.o \
+			   $(mmu-y)
 
 # Give 'page_alloc' its own module-parameter namespace
 page-alloc-y := page_alloc.o
@@ -149,4 +150,10 @@ obj-$(CONFIG_EXECMEM_CONFINE) += execmem_confine.o
 obj-$(CONFIG_TMPFS_QUOTA) += shmem_quota.o
 obj-$(CONFIG_LAZY_MMU_MODE_KUNIT_TEST) += tests/lazy_mmu_mode_kunit.o
 obj-$(CONFIG_MEM_ALLOC_PROFILING) += alloc_tag.o
-obj-$(CONFIG_MM_SUBPAGE) += user-subpage.o
+ifdef CONFIG_MM_SUBPAGE
+obj-y += user-subpage.o user-subpage-memory.o user-subpage-rmap.o
+obj-$(CONFIG_USERFAULTFD) += user-subpage-uffd.o
+obj-$(CONFIG_SHMEM) += user-subpage-shmem.o
+obj-$(CONFIG_SWAP) += user-subpage-swap.o
+obj-$(CONFIG_TRANSPARENT_HUGEPAGE) += user-subpage-khugepaged.o
+endif

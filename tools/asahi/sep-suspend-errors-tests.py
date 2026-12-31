@@ -80,7 +80,7 @@ MUTATIONS = {
     'finish-without-physical': ('sep_pm_commit_finish', 'if (c->sent && !pm_resume_via_firmware())',
                                'if (false)'),
     'poll-after-callback': ('apple_mbox_poll_one', 'mbox->rx(mbox, msg, mbox->cookie);',
-                            'mbox->rx(mbox, msg, mbox->cookie);\n\t\tcontrol = readl_relaxed(mbox->regs + mbox->hw->i2a_control);'),
+                            'mbox->rx(mbox, msg, mbox->cookie);\n\t\t(void)readl_relaxed(mbox->regs + mbox->hw->i2a_control);'),
     'poll-unsupported': ('apple_mbox_poll_one', 'if (!apple_mbox_poll_one_supported(mbox))',
                          'if (false)'),
     'send-ready-counted': ('apple_mbox_send_ready',
@@ -121,6 +121,7 @@ typedef int64_t s64; typedef long long ktime_t;
 #define __iomem
 #define unlikely(x) (x)
 #define dev_err(...) ((void)0)
+#define dev_warn(...) ((void)0)
 #define dev_dbg(...) ((void)0)
 #define dev_info(...) ((void)0)
 #define might_sleep_if(x) ((void)0)
@@ -140,7 +141,8 @@ struct apple_mbox_hw {
 };
 struct apple_mbox {
     void *regs; struct apple_mbox_hw *hw; bool removing; int rx_lock, rx_hw_lock;
-    struct apple_mbox_msg rx_deferred; bool rx_deferred_valid;
+    struct apple_mbox_msg rx_deferred; bool rx_deferred_valid, rx_threaded;
+    struct { int role; } ascwrap_v6; /* the header's role enum is appended verbatim */
     void (*rx)(struct apple_mbox *, struct apple_mbox_msg, void *); void *cookie;
 };
 static struct device_node parent, node = { &parent };
@@ -159,7 +161,7 @@ static bool firmware, real_wake, pending_wake, late_wake, sleep_refuse_before_se
 static int domain_error, property_error, address_error, read_error, read_error_after;
 static int gate_after, reads, put_refs, maps, unmaps, lookups, prepares, restores;
 static int prepare_error, send_error, bulk_error, one_error, sends, closes;
-static int mailbox_reads, message_reads, forwarded, lock_depth;
+static int mailbox_reads, message_reads, forwarded, lock_depth, hw_lock_depth;
 static int resource_bytes, close_gate, early_gate, actual_gate;
 static bool message_in_lock, matched_read;
 static struct apple_mbox_msg queue[4];
@@ -168,6 +170,8 @@ static ktime_t now;
 static bool (*sep_pm_told)(void);
 static bool yes(void) { return true; }
 static bool no(void) { return false; }
+static bool apple_sleep_enclave_managed(void) { return false; }
+static bool apple_sleep_sep_stop_allowed(bool prepared) { return false; }
 static bool apple_sleep_sep_dev_disable(void) { return sep_dev_disable; }
 static bool pm_suspend_via_firmware(void) { return firmware; }
 static bool pm_resume_via_firmware(void) { return real_wake; }
@@ -208,12 +212,15 @@ static void lock_rx(void) {
     assert(lock_depth == 0); lock_depth++; message_in_lock = false;
 }
 static void unlock_rx(void) { assert(lock_depth == 1); lock_depth--; message_in_lock = false; }
+// rx_hw_lock nests inside rx_lock, and only the threaded/G17 pop path takes it.
+static void lock_rx_hw(void) { assert(lock_depth == 1 && hw_lock_depth == 0); hw_lock_depth++; }
+static void unlock_rx_hw(void) { assert(hw_lock_depth == 1); hw_lock_depth--; }
 #define spin_lock_irqsave(lock, flags) do { (flags) = 0; lock_rx(); } while (0)
 #define spin_unlock_irqrestore(lock, flags) do { (void)(flags); unlock_rx(); } while (0)
-#define raw_spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
-#define raw_spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
+#define raw_spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; lock_rx_hw(); } while (0)
+#define raw_spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); unlock_rx_hw(); } while (0)
 static void foreign_rx(struct apple_mbox *m, struct apple_mbox_msg msg, void *cookie) {
-    assert(cookie == &device); ++forwarded;
+    assert(cookie == &device); assert(lock_depth == 1 && !hw_lock_depth); ++forwarded;
 }
 static u32 readl_relaxed(void *p) {
     if (!hw.counted_fifo && p == (char *)mbox.regs + hw.a2i_control)
@@ -226,6 +233,8 @@ static u32 readl_relaxed(void *p) {
 }
 static struct apple_mbox_msg apple_mbox_read_msg(struct apple_mbox *m) {
     assert(!message_in_lock && !matched_read); assert(consumed < queued);
+    // The fixture selects the rx_hw_lock pop path only through rx_threaded.
+    assert(lock_depth == 1 && hw_lock_depth == m->rx_threaded);
     message_in_lock = true; ++message_reads;
     struct apple_mbox_msg msg = queue[consumed++];
     if ((msg.msg0 & 0xffffff) == 0x1234) matched_read = true;
@@ -278,7 +287,7 @@ void fixture(void) {
     domain_error = property_error = address_error = read_error = gate_after = reads = 0;
     put_refs = maps = unmaps = lookups = prepares = restores = sends = closes = 0;
     prepare_error = send_error = bulk_error = one_error = 0;
-    mailbox_reads = message_reads = forwarded = lock_depth = 0;
+    mailbox_reads = message_reads = forwarded = lock_depth = hw_lock_depth = 0;
     resource_bytes = 4; close_gate = 1; early_gate = 0; actual_gate = 0; read_error_after = 1;
     queued = consumed = 0; message_in_lock = matched_read = false; now = 0;
     fatal_armed = false; fatal_message[0] = 0; sep_pm_told = yes;
@@ -456,25 +465,35 @@ static void test_provider(void) {
     }
     fixture(); assert(apple_mbox_send_ready(&mbox));
     tx_ready = false; assert(!apple_mbox_send_ready(&mbox));
-    fixture(); parameter(14, 1);
-    assert(apple_mbox_poll_one_supported(&mbox));
-    assert(apple_mbox_send_ready(&mbox));
-    tx_ready = false; assert(!apple_mbox_send_ready(&mbox));
-    tx_ready = true;
-    assert(apple_mbox_poll_one(&mbox) == 0);
-    queue[queued++] = (struct apple_mbox_msg){0x7777, 0};
-    assert(apple_mbox_poll_one(&mbox) == 1 && consumed == 1 && forwarded == 1); balanced();
-    fixture(); mbox.removing = true; assert(apple_mbox_poll_one(&mbox) == -ENODEV);
-    assert(!mailbox_reads); balanced();
-    fixture(); mbox.rx = NULL; assert(apple_mbox_poll_one(&mbox) == 0); assert(!mailbox_reads);
-    fixture(); assert(apple_mbox_poll_one(&mbox) == 0);
-    assert(mailbox_reads == 1 && !message_reads && !forwarded); balanced();
-    fixture(); queue[queued++] = (struct apple_mbox_msg){0x7777, 0};
-    queue[queued++] = (struct apple_mbox_msg){0x8888, 0};
-    assert(apple_mbox_poll_one(&mbox) == 1);
-    assert(consumed == 1 && forwarded == 1 && mailbox_reads == 1 && message_reads == 1); balanced();
-    assert(apple_mbox_poll_one(&mbox) == 1);
-    assert(consumed == 2 && forwarded == 2 && mailbox_reads == 2 && message_reads == 2); balanced();
+    // Plain providers pop under rx_lock alone; threaded/G17 ones also take rx_hw_lock.
+    for (int threaded = 0; threaded < 2; ++threaded) {
+        fixture(); parameter(14, 1); mbox.rx_threaded = threaded;
+        assert(apple_mbox_poll_one_supported(&mbox));
+        assert(apple_mbox_send_ready(&mbox));
+        tx_ready = false; assert(!apple_mbox_send_ready(&mbox));
+        tx_ready = true;
+        assert(apple_mbox_poll_one(&mbox) == 0);
+        queue[queued++] = (struct apple_mbox_msg){0x7777, 0};
+        assert(apple_mbox_poll_one(&mbox) == 1 && consumed == 1 && forwarded == 1); balanced();
+        fixture(); mbox.rx_threaded = threaded; mbox.removing = true;
+        assert(apple_mbox_poll_one(&mbox) == -ENODEV); assert(!mailbox_reads); balanced();
+        fixture(); mbox.rx_threaded = threaded; mbox.rx = NULL;
+        assert(apple_mbox_poll_one(&mbox) == 0); assert(!mailbox_reads);
+        fixture(); mbox.rx_threaded = threaded; assert(apple_mbox_poll_one(&mbox) == 0);
+        assert(mailbox_reads == 1 && !message_reads && !forwarded); balanced();
+        fixture(); mbox.rx_threaded = threaded; queue[queued++] = (struct apple_mbox_msg){0x7777, 0};
+        queue[queued++] = (struct apple_mbox_msg){0x8888, 0};
+        assert(apple_mbox_poll_one(&mbox) == 1);
+        assert(consumed == 1 && forwarded == 1 && mailbox_reads == 1 && message_reads == 1); balanced();
+        assert(apple_mbox_poll_one(&mbox) == 1);
+        assert(consumed == 2 && forwarded == 2 && mailbox_reads == 2 && message_reads == 2); balanced();
+    }
+    // A message the hardirq deferred is popped first, with no MMIO, on the rx_hw_lock path.
+    fixture(); mbox.rx_threaded = true; queue[queued++] = (struct apple_mbox_msg){0x8888, 0};
+    mbox.rx_deferred = (struct apple_mbox_msg){0x7777, 0}; mbox.rx_deferred_valid = true;
+    assert(apple_mbox_poll_one(&mbox) == 1 && !mbox.rx_deferred_valid && forwarded == 1);
+    assert(!mailbox_reads && !message_reads && !consumed); balanced();
+    assert(apple_mbox_poll_one(&mbox) == 1 && consumed == 1 && forwarded == 2); balanced();
 }
 static void test_poll_contract(void) {
     fixture(); assert(sep_pm_wait_gated(&device, 5) == 1); int n = reads; assert(n > 1);
@@ -590,6 +609,7 @@ const PHASE_READY: u32 = 1;
 struct SepData {
     dev: kernel::device::Device, phase: AtomicU32, control: Lock<Control>, mbox: Lock<Option<Mbox>>,
     gate: Cell<pm::SleepGate>, sleep_rx_held: Flag, endpoint: Cell<bool>, control_wq: Wq,
+    shutting_down: AtomicBool, registered: AtomicBool,
     // T6041's suspend-time path (no sleep core commit); never taken here.
     sleep_at_suspend: AtomicBool,
 }
@@ -599,6 +619,7 @@ impl SepData {
             control: Lock(RefCell::new(Control { busy: false, wake_ok: true })),
             mbox: Lock(RefCell::new(Some(Mbox))), gate: Cell::new(pm::SleepGate::Open),
             sleep_rx_held: Flag(Cell::new(false)), endpoint: Cell::new(true), control_wq: Wq,
+            shutting_down: AtomicBool::new(false), registered: AtomicBool::new(true),
             sleep_at_suspend: AtomicBool::new(false) }
     }
     fn endpoint_present(&self, _: u32) -> bool { self.endpoint.get() }
@@ -712,6 +733,22 @@ fn failed_real_wake_stays_lost_and_refuses_new_firmware_sleep() {
     assert_eq!(count(5),0); assert_eq!(count(0),0);
 }
 #[test]
+fn inactive_session_refuses_sleep() {
+    reset();
+    let s = SepData::new();
+    s.shutting_down.store(true, Relaxed);
+    assert_eq!(s.sleep_enter(), Err(ENODEV));
+    assert!(events().is_empty());
+    assert_eq!(s.gate.get(), pm::SleepGate::Open);
+
+    reset();
+    let s = SepData::new();
+    s.registered.store(false, Relaxed);
+    assert_eq!(s.sleep_enter(), Err(ENODEV));
+    assert!(events().is_empty());
+    assert_eq!(s.gate.get(), pm::SleepGate::Open);
+}
+#[test]
 fn lost_and_gate_permissions_are_preserved() {
     for gate in [pm::SleepGate::Open,pm::SleepGate::Draining,pm::SleepGate::Told,pm::SleepGate::Lost] {
         assert_eq!(pm::SleepGate::from_u32(gate as u32),gate);
@@ -730,13 +767,16 @@ def sources(source, contracts, mutation):
     shim = (source / 'drivers/soc/apple/pm_shim.c').read_text()
     mailbox = (source / 'drivers/soc/apple/mailbox.c').read_text()
     sleep = (source / 'drivers/soc/apple/sleep.c').read_text()
+    mailbox_h = (source / 'include/linux/soc/apple/mailbox.h').read_text()
     iopoll = (contracts / 'include/linux/iopoll.h').read_text()
     names = {
         'shim': ['sep_ps_down', 'sep_pm_wait_gated', 'sep_pm_clear_dev_disable', 'sep_pm_dart_restore',
                  'sep_pm_commit_rx', 'sep_pm_commit_take_rx', 'sep_pm_commit_stop',
                  'sep_pm_commit_prepare', 'sep_pm_commit_finish', 'sep_pm_suspend_noirq'],
-        'mailbox': ['apple_mbox_tx_full', 'apple_mbox_rx_empty', 'apple_mbox_send_ready',
-                    'apple_mbox_poll_one_supported', 'apple_mbox_poll_one'],
+        'mailbox': ['apple_mbox_tx_full', 'apple_mbox_rx_empty', 'apple_mbox_is_g17',
+                    'apple_mbox_pop_fifo', 'apple_mbox_pop_hw_locked', 'apple_mbox_rx_uses_outer_lock',
+                    'apple_mbox_send_ready', 'apple_mbox_poll_one_supported', 'apple_mbox_poll_one',
+                    'apple_mbox_is_counted_fifo'],
         'sleep': ['apple_sleep_commit_stops_coprocs', 'apple_sleep_enclave_register',
                   'apple_sleep_enclave_unregister'],
         'pm': ['leave_for_commit', 'commit_finish', 'clear_dev_disable', 'dart_restore'],
@@ -752,9 +792,13 @@ def sources(source, contracts, mutation):
               'read_poll_timeout_atomic', 'readx_poll_timeout_atomic', 'readl_poll_timeout_atomic']
     c = C_PREFIX + '\n' + '\n'.join(macro(iopoll, n) for n in macros)
     c += '\n' + '\n'.join(re.search(r'^#define ' + n + r'\s+.*$', shim, re.M).group()
-                            for n in ['SEP_PM_POLL_US', 'SEP_PM_TIMEOUT_US', 'SEP_PS_ACTUAL'])
+                            for n in ['SEP_PM_POLL_US', 'SEP_PM_TIMEOUT_US',
+                                      'SEP_PS_AUTO_ENABLE', 'SEP_PS_ACTUAL',
+                                      'SEP_PS_TARGET'])
     start = shim.index('static struct sep_pm_commit {')
     c += '\n' + shim[start:shim.index('} sep_pm_commit;', start) + len('} sep_pm_commit;')]
+    start = mailbox_h.index('enum apple_mbox_ascwrap_v6_role {')
+    c += '\n' + mailbox_h[start:mailbox_h.index('};', start) + len('};')]
     # Use the actual provider helper, with only removal/capability dependency state
     # injected by send for the post-send negative-poll scenarios.
     c += '\n' + '\n'.join(bodies[n] for group in ['mailbox', 'sleep', 'shim'] for n in names[group])

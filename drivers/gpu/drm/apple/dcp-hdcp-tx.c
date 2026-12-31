@@ -6,8 +6,11 @@
 #include <linux/unaligned.h>
 #include <drm/display/drm_dp.h>
 #include <drm/display/drm_hdcp.h>
+#include <drm/drm_mode.h>
 
 #include "dcp-hdcp-tx.h"
+
+#define DCP_HDCP_MAX_CASCADE_DEPTH	4
 
 /* Each step names itself, so a failed attempt says where it stopped. */
 #define TX_READ(tx, reg, buf, len) \
@@ -41,6 +44,11 @@ static int tx_wait(struct dcp_hdcp_tx *tx, enum dcp_hdcp_auth_op op,
 		return ret;
 	if (TX_READ(tx, DP_HDCP_2_2_REG_RXSTATUS_OFFSET, &status, 1))
 		return -ETIMEDOUT;
+	if (HDCP_2_2_DP_RXSTATUS_REAUTH_REQ(status) ||
+	    HDCP_2_2_DP_RXSTATUS_LINK_FAILED(status)) {
+		tx->step = "check RxStatus";
+		return -EIO;
+	}
 	switch (op) {
 	case DCP_HDCP_AUTH_H_PRIME:
 		return HDCP_2_2_DP_RXSTATUS_H_PRIME(status) ? 0 : -ETIMEDOUT;
@@ -221,7 +229,7 @@ static int tx_receiver_list(struct dcp_hdcp_tx *tx)
 	u8 seq_num_v[HDCP_2_2_SEQ_NUM_LEN];
 	u8 v_prime[HDCP_2_2_V_PRIME_HALF_LEN];
 	u8 v[2 * HDCP_2_2_V_PRIME_HALF_LEN];
-	unsigned int count;
+	unsigned int count, i;
 	int ret;
 
 	ret = tx_wait(tx, DCP_HDCP_AUTH_LIST, HDCP_2_2_RECVID_LIST_TIMEOUT_MS);
@@ -247,6 +255,14 @@ static int tx_receiver_list(struct dcp_hdcp_tx *tx)
 		return -E2BIG;
 	tx->device_count = count;
 	tx->depth = HDCP_2_2_DEPTH(rxinfo[0]);
+	if (tx->depth > DCP_HDCP_MAX_CASCADE_DEPTH) {
+		tx->step = "check repeater depth";
+		return -E2BIG;
+	}
+	if (!tx->depth) {
+		tx->step = "check repeater depth";
+		return -EPROTO;
+	}
 	tx->legacy_downstream = HDCP_2_2_HDCP1_DEVICE_CONNECTED(rxinfo[1]) ||
 				HDCP_2_2_HDCP_2_0_REP_CONNECTED(rxinfo[1]);
 	/* The first list of a session carries seq_num_V 0. */
@@ -257,6 +273,13 @@ static int tx_receiver_list(struct dcp_hdcp_tx *tx)
 		      count * HDCP_2_2_RECEIVER_ID_LEN);
 	if (ret)
 		return ret;
+	for (i = 0; i < count; i++) {
+		if (!dcp_hdcp_receiver_id_valid(tx->ids +
+						i * HDCP_2_2_RECEIVER_ID_LEN)) {
+			tx->step = "check Receiver ID list";
+			return -EPROTO;
+		}
+	}
 	ret = tx_revocation(tx, tx->ids, count);
 	if (ret)
 		return ret;
@@ -276,11 +299,15 @@ static int tx_receiver_list(struct dcp_hdcp_tx *tx)
 /*
  * RepeaterAuth_Stream_Manage for the one stream, then Stream_Ready. A wrong
  * M' is retried once with the next seq_num_M, as the specification allows.
+ *
+ * Type 1 where every device downstream may have it. Told type 0, a repeater
+ * ends each session about a second after it starts, as a receiver does.
  */
 static int tx_stream_manage(struct dcp_hdcp_tx *tx)
 {
 	u8 msg[HDCP_2_2_SEQ_NUM_LEN + 2 + sizeof(struct hdcp2_streamid_type)];
 	u8 m_prime[HDCP_2_2_MPRIME_LEN];
+	u8 type = !tx->legacy_downstream;
 	int attempt, ret = -EACCES;
 
 	/* Type 1 must not reach an HDCP 1.x device or an HDCP 2.0 repeater. */
@@ -293,7 +320,7 @@ static int tx_stream_manage(struct dcp_hdcp_tx *tx)
 		put_unaligned_be24(tx->seq_num_m, msg);
 		put_unaligned_be16(1, msg + HDCP_2_2_SEQ_NUM_LEN);
 		msg[HDCP_2_2_SEQ_NUM_LEN + 2] = 0;		/* stream ID */
-		msg[HDCP_2_2_SEQ_NUM_LEN + 3] = tx->type;
+		msg[HDCP_2_2_SEQ_NUM_LEN + 3] = type;
 		ret = TX_WRITE(tx, DP_HDCP_2_2_REG_SEQ_NUM_M_OFFSET, msg,
 			       sizeof(msg));
 		if (ret)
@@ -304,7 +331,7 @@ static int tx_stream_manage(struct dcp_hdcp_tx *tx)
 		if (ret)
 			return ret;
 		ret = TX_SEP(tx, sep_repeater_stream)(tx->ctx, tx->channel, 0,
-						   tx->type, msg, m_prime);
+						   type, msg, m_prime);
 		tx->seq_num_m++;
 	}
 	if (!ret)
@@ -340,8 +367,16 @@ int dcp_hdcp_authenticate(struct dcp_hdcp_tx *tx)
 		if (!ret)
 			ret = tx_stream_manage(tx);
 	} else {
-		ret = TX_WRITE(tx, DP_HDCP_2_2_REG_STREAM_TYPE_OFFSET, &tx->type,
-			       sizeof(tx->type));
+		/*
+		 * The type is an input of the cipher, and the SEP encrypts
+		 * as type 1, the stricter one, whatever is asked for. Told
+		 * type 0, the receiver can't decrypt and reports lost
+		 * integrity.
+		 */
+		static const u8 type1 = DRM_MODE_HDCP_CONTENT_TYPE1;
+
+		ret = TX_WRITE(tx, DP_HDCP_2_2_REG_STREAM_TYPE_OFFSET, &type1,
+			       sizeof(type1));
 	}
 	if (ret)
 		return ret;

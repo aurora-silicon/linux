@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-source = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text()
+source = ((ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text() + '\n' +
+          (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-tunnel.c').read_text())
 header = (ROOT / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--drop-native26', action='store_true')
@@ -35,7 +36,7 @@ if args.drop_native26:
     assert link.count(old) == 1
     link = link.replace(old, '', 1)
 if args.drop_t8132:
-    old = '!dcp_is_t8132_ext(dcp) && '
+    old = '!dcp_t8132_ext_hw(dcp) && '
     assert link.count(old) == 1
     link = link.replace(old, '', 1)
 if args.drop_on_link:
@@ -44,6 +45,7 @@ if args.drop_on_link:
     link = link.replace(old, '', 1)
 
 pre = r'''
+#define IS_ENABLED(x) 1
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -70,7 +72,8 @@ static unsigned links, v27, locks;
 static struct mux_control *last;
 static bool last_up;
 static int fault;
-static bool of_machine_is_compatible(const char *name) { return !strcmp(machine, name); }
+/* The T6030 display crossbar block (dcp-fabric.c), present on the "apple,t6030" profile. */
+static bool dcp_fabric_t6030_xbar(void) { return !strcmp(machine, "apple,t6030"); }
 static bool of_device_is_compatible(const struct device_node *n, const char *name) {
     return !strcmp(n->compatible, name);
 }
@@ -79,15 +82,19 @@ static bool apple_t8132_dcpext_v27_2(const struct device_node *n) {
     return of_device_is_compatible(n, "apple,t8132-dcpext") && n->v27_2;
 }
 static void mock_guard(int *lock) { (void)lock; locks++; }
-/* The crossbar's export, include/linux/soc/apple/dp-tunnel.h, behind symbol_get(). */
+/* The crossbar's operations, include/linux/soc/apple/dp-tunnel.h. */
 static bool xbar_clocks_on_link, xbar_module = true;
-static unsigned queries, symbol_puts;
+static unsigned queries, ops_puts;
 static struct mux_control *queried;
 static bool apple_dpxbar_clocks_on_link(struct mux_control *mux) {
     queries++; queried = mux; return xbar_clocks_on_link;
 }
-#define symbol_get(sym) (xbar_module ? &(sym) : NULL)
-#define symbol_put(sym) do { symbol_puts++; } while (0)
+struct apple_dpxbar_ops { bool (*clocks_on_link)(struct mux_control *mux); };
+static const struct apple_dpxbar_ops *apple_dpxbar_get_ops(void) {
+    static const struct apple_dpxbar_ops ops = { apple_dpxbar_clocks_on_link };
+    return xbar_module ? &ops : NULL;
+}
+static void apple_dpxbar_put_ops(void) { ops_puts++; }
 #define guard(kind) mock_guard
 #define dev_warn(...) ((void)0)
 static int dcp_dpxbar_link(struct mux_control *xbar, bool up) {
@@ -99,7 +106,7 @@ static int dcp_direct_crossbar_link_t6050(struct apple_dcp *dcp, bool up) {
 '''
 cases = r'''
 static void reset(void) {
-    links = v27 = locks = queries = symbol_puts = 0; last = queried = NULL; last_up = false; fault = 0;
+    links = v27 = locks = queries = ops_puts = 0; last = queried = NULL; last_up = false; fault = 0;
 }
 int main(void) {
     struct device_node node = { .compatible = "apple,other-dcp" };
@@ -157,10 +164,29 @@ int main(void) {
     machine = "apple,other"; node.compatible = "apple,t8132-dcpext"; node.v27_2 = true;
     struct apple_dcp j773g = { .dev = &dev, .active_typec_route = &route,
                                .fw_compat = DCP_FIRMWARE_V_27_0, .desktop_external = true };
-    assert(!dcp_is_t8132_ext(&j773g));
+    assert(!dcp_is_t8132_ext(&j773g) && dcp_t8132_ext_hw(&j773g));
     reset(); assert(dcp_direct_crossbar_link(&j773g, true) == 0);
     assert(v27 == 0 && links == 1 && locks == 1 && j773g.direct_xbar_up == &a);
+
+    /*
+     * The Air's (J713) dcpexts on firmware 27.2: T8132 display hardware
+     * (dcp_t8132_ext_hw()), no M4 backend. A Type-C route whose crossbar
+     * clocks follow the link is linked here; without that, the T6050 path.
+     */
+    struct apple_dcp j713 = { .dev = &dev, .active_typec_route = &route,
+                              .fw_compat = DCP_FIRMWARE_V_27_0 };
+    assert(!dcp_is_t8132_ext(&j713) && dcp_t8132_ext_hw(&j713));
+    xbar_clocks_on_link = true;
+    reset(); assert(dcp_direct_crossbar_link(&j713, true) == 0);
+    assert(queries == 1 && v27 == 0 && links == 1 && last_up && j713.direct_xbar_up == &a);
+    reset(); assert(dcp_direct_crossbar_link(&j713, false) == 0);
+    assert(queries == 0 && links == 1 && !last_up && !j713.direct_xbar_up);
+    xbar_clocks_on_link = false;
+    reset(); assert(dcp_direct_crossbar_link(&j713, true) == 37);
+    assert(v27 == 1 && links == 0 && !j713.direct_xbar_up);
     node.v27_2 = false;
+    /* On the M4 26.6.2 path the same processor is both. */
+    assert(dcp_is_t8132_ext(&j713) && dcp_t8132_ext_hw(&j713));
 
     /*
      * Firmware 27 on a Type-C route: the crossbar decides. An output whose
@@ -173,7 +199,7 @@ int main(void) {
                              .fw_compat = DCP_FIRMWARE_V_27_0 };
     xbar_clocks_on_link = true;
     reset(); assert(dcp_direct_crossbar_link(&air, true) == 0);
-    assert(queries == 1 && queried == &a && symbol_puts == 1);
+    assert(queries == 1 && queried == &a && ops_puts == 1);
     assert(v27 == 0 && links == 1 && last == &a && last_up && air.direct_xbar_up == &a);
     /* Brought up that way, it is taken down that way without asking again. */
     reset(); assert(dcp_direct_crossbar_link(&air, false) == 0);
@@ -187,11 +213,11 @@ int main(void) {
 
     xbar_clocks_on_link = false;
     reset(); assert(dcp_direct_crossbar_link(&air, true) == 37);
-    assert(queries == 1 && symbol_puts == 1 && v27 == 1 && links == 0 && !air.direct_xbar_up);
+    assert(queries == 1 && ops_puts == 1 && v27 == 1 && links == 0 && !air.direct_xbar_up);
     /* No crossbar module, or a tunnel: not asked, the T6050 path. */
     xbar_clocks_on_link = true; xbar_module = false;
     reset(); assert(dcp_direct_crossbar_link(&air, true) == 37);
-    assert(queries == 0 && symbol_puts == 0 && v27 == 1 && links == 0);
+    assert(queries == 0 && ops_puts == 0 && v27 == 1 && links == 0);
     xbar_module = true; route.tunnel = true;
     reset(); assert(dcp_direct_crossbar_link(&air, true) == 37);
     assert(queries == 0 && v27 == 1 && links == 0);
@@ -202,14 +228,16 @@ int main(void) {
     reset(); assert(dcp_direct_crossbar_link(&unrelated, true) == 0);
     assert(links == 0 && locks == 0);
     puts("PASS production crossbar union, route/cache/error behavior, V27 precedence, "
-         "firmware-27 clocks-on-link crossbar (true/false/no module/tunnel), J773g 27.2 and unrelated exclusion");
+         "firmware-27 clocks-on-link crossbar (true/false/no module/tunnel), J773g 27.2, J713 27.2 "
+         "(hardware, not M4) and unrelated exclusion");
     return 0;
 }
 '''
 unit = pre + function(header, 'dcp_is_ext26') + '\n'
 unit += function(source, 'dcp_t6041_ext_v27') + '\n'
 unit += function(source, 'dcp_t8132_ext_m4_node') + '\n'
-unit += function(source, 'dcp_is_t8132_ext') + '\n' + clocks_on_link + '\n' + link + '\n' + cases
+unit += function(source, 'dcp_is_t8132_ext') + '\n'
+unit += function(source, 'dcp_t8132_ext_hw') + '\n' + clocks_on_link + '\n' + link + '\n' + cases
 with tempfile.TemporaryDirectory() as tmp:
     c = Path(tmp) / 'crossbar.c'
     binary = Path(tmp) / 'crossbar'

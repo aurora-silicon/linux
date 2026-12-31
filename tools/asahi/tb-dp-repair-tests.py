@@ -45,7 +45,7 @@ struct tb_nhi {unsigned long quirks;};
 #define BIT(n) (1UL<<(n))
 #define QUIRK_NO_SYSTEM_SLEEP BIT(5)
 struct tb {int lock;struct device dev;void*wq;struct tb_switch*root_switch;struct tb_nhi*nhi;};
-struct tb_cm {bool hotplug_active,resume_cleanup_pending;struct work_struct dp_tunnel_work;bool dp_tunnel_pending;struct work_struct dp_relink_run;bool dp_host_hold_shared;};
+struct tb_cm {bool hotplug_active,resume_cleanup_pending,cio_wake_aborted;struct work_struct dp_tunnel_work;bool dp_tunnel_pending;struct work_struct dp_relink_run;bool dp_host_hold_shared;};
 struct domain {struct tb tb;struct tb_cm cm;};
 _Static_assert(offsetof(struct domain,cm)==sizeof(struct tb),"mock private storage adjacency");
 #define INIT_WORK(w,handler) ((w)->fn=(handler))
@@ -82,6 +82,7 @@ static int tb_domain_unregister_unplugged_xdomains(struct tb*t){return unplugged
 static void tb_scan_switch(struct tb_switch*s){CHECK(lock_depth==1 && s);scan_calls++;}
 /* These cases never defer topology cleanup; the dock PM suite covers it. */
 static void tb_resume_cleanup(struct tb*t){CHECK(0);}
+static void tb_cio_abort_cleanup(struct tb*t){CHECK(0);}
 static void tb_restore_dp_resources(struct tb_switch*s){CHECK(lock_depth==1 && s);restore_calls++;}
 static void kref_get(struct kref*k){CHECK(k->count>0);k->count++;}
 static void kref_put(struct kref*k,void(*destroy)(struct kref*)){CHECK(k->count>0);if(!--k->count)destroy(k);}
@@ -115,7 +116,7 @@ static void tb_recalc_estimated_bandwidth(struct tb*t){}
 static struct tb*tb_domain_get(struct tb*t){CHECK(domain_refs>=1);domain_refs++;return t;}
 static void tb_domain_put(struct tb*t){CHECK(domain_refs>1);domain_refs--;}
 static bool queue_work(void*wq,struct work_struct*w){if(w->pending)return false;w->pending=true;return true;}
-static void tb_queue_dp_tunnels(struct tb*tb);
+void tb_queue_dp_tunnels(struct tb*tb);
 /* The TB_HOST_DP_SHARED_RATE re-link work is not queued in these cases. */
 static void tb_dp_relink_run(struct work_struct*w){CHECK(0);}
 /* No tunnel here was re-linked at a higher rate, and none waits for it. */

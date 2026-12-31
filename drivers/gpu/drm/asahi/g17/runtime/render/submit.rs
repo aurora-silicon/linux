@@ -44,7 +44,10 @@ impl Backend {
         // SUBMIT derived the layout and kept its window bytes on the command.
         crate::g17::pairs::for_window(self.pairs,
             packet.command.pair_window().map(|bytes| bytes as u64),
-            crate::g17::buffer::compact::WINDOW_BYTES)
+            self.shared.m5_board.map_or(
+                crate::g17::buffer::compact::WINDOW_BYTES,
+                |board| board.compact_window_bytes(),
+            ))
     }
 
     pub(in crate::g17) fn render_packet(
@@ -289,16 +292,36 @@ impl Backend {
             || firmware.queues.admission.spared_quarantined(self.owner))
     }
 
-    /// The deadline of the wait `clock` measures (WaitClock::deadline).
-    fn wait_deadline(&self, clock: &mut WaitClock, bound_ns: u64) -> Result<u64> {
+    /// The deadline of the wait `clock` measures (WaitClock::deadline): PUBLICATION_WAIT_NS.
+    ///
+    /// A publication still waiting after one poll is how a starved client (a compositor
+    /// whose frames stop) looks from here: name the wait `why`, once per wait.
+    fn wait_deadline(&self, clock: &mut WaitClock, why: &'static str) -> Result<u64> {
         let recovering = self.waiting_for_recovery()?;
-        Ok(clock.deadline(super::super::now_ns(), recovering, bound_ns))
+        let now = super::super::now_ns();
+        let deadline = clock.deadline(now, recovering, PUBLICATION_WAIT_NS);
+        if let Some(elapsed) = clock.crossed(now, LONG_WAIT_NS) {
+            let n = LONG_WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                pr_info!(
+                    "G17 render wait '{}' past {} ms: owner {} context {} recovering {} (long wait {})\n",
+                    why,
+                    elapsed / 1_000_000,
+                    self.owner,
+                    self.context.id(),
+                    recovering,
+                    n
+                );
+            }
+        }
+        Ok(deadline)
     }
 
     /// A pair is borrowed, still settling, waiting for firmware room or for the
     /// release of the scheduler it last ran for. Every pair return, retirement
     /// and teardown step signals the render domain, and each event pass does
-    /// while a publisher waits; the deadline is only the failure bound.
+    /// while a publisher waits; the deadline is only the failure bound. A pair settles
+    /// behind other clients' work, so the bound is that of a capacity wait.
     fn wait_render_busy(
         &self,
         clock: &mut WaitClock,
@@ -306,22 +329,22 @@ impl Backend {
         sleep: bool,
         packet: &Packet,
     ) -> Result {
-        self.wait_render_retirement(clock, observed, sleep, packet, super::super::WORK_RING_WAIT_NS)
+        self.wait_render_retirement(clock, observed, sleep, packet, "busy pair")
     }
 
-    /// [`Self::wait_render_busy`] bounded at `bound_ns`.
+    /// [`Self::wait_render_busy`], named `why` when it runs long.
     fn wait_render_retirement(
         &self,
         clock: &mut WaitClock,
         observed: &mut Option<u64>,
         sleep: bool,
         packet: &Packet,
-        bound_ns: u64,
+        why: &'static str,
     ) -> Result {
         if !sleep {
             return Err(FALLBACK);
         }
-        let deadline = self.wait_deadline(clock, bound_ns)?;
+        let deadline = self.wait_deadline(clock, why)?;
         // Sample, then retry once: only a refusal after the sample waits.
         let Some(sample) = observed.take() else {
             *observed = Some(self.shared.renders.observe());
@@ -345,7 +368,7 @@ impl Backend {
         if !sleep {
             return Err(FALLBACK);
         }
-        let deadline = self.wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?;
+        let deadline = self.wait_deadline(clock, "compute dependency")?;
         // Sample, then retry once: only a refusal after the sample waits.
         let Some(sample) = observed.take() else {
             *observed = Some(self.shared.progress.observe());
@@ -389,7 +412,7 @@ impl Backend {
         // longer than one poll under concurrent clients: wait as long as a compute queue
         // waits for capacity (and a render channel for its retirement).
         let remaining = self
-            .wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?
+            .wait_deadline(clock, "render capacity")?
             .saturating_sub(started);
         if remaining == 0 {
             return Err(EBUSY);
@@ -410,7 +433,7 @@ impl Backend {
     /// the caller may retry immediately; publishing a firmware release without
     /// freeing anything returns `false` and wakes the event worker so the
     /// caller waits for consumption instead of spinning.
-    fn reclaim_render_capacity(&self) -> Result<bool> {
+    pub(super) fn reclaim_render_capacity(&self) -> Result<bool> {
         let mut deferred = DeferredBatch::reclaim()?;
         // Idle pools go back only while the shared window is short.
         let pools = self.lower_window_short(self.render_lower_span());
@@ -438,6 +461,11 @@ impl Backend {
                     super::super::now_ns(),
                     0,
                 )?;
+                if pools && published == 0 && deferred.render.is_empty() {
+                    published += firmware
+                        .queues
+                        .vacate_shareable_compute_pool(&firmware.init, None)?;
+                }
                 if published != 0 {
                     fence(Ordering::SeqCst);
                     firmware.primary.notify(crate::g17::MSG_CONTROL_NOTIFY)?;
@@ -445,8 +473,9 @@ impl Backend {
             }
             Ok(published != 0)
         })();
+        // Backing that goes back to its owner, or client views alone, free nothing for others.
         let freed = !deferred.render.is_empty()
-            || !deferred.vacated.is_empty()
+            || deferred.vacated.iter().any(|vacated| vacated.frees_backing())
             || !deferred.bindings.is_empty();
         deferred.finish();
         if freed {
@@ -483,7 +512,7 @@ impl Backend {
             if !sleep {
                 return Err(FALLBACK);
             }
-            let deadline = self.wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?;
+            let deadline = self.wait_deadline(clock, "unpublished sources")?;
             self.shared.queue_events();
             self.wait_domain(&self.shared.progress, observed, deadline, packet)?;
         }
@@ -544,6 +573,9 @@ impl Backend {
                 return result;
             }
         }
+        if let Some(doorbells) = deferred.doorbells_mut() {
+            self.flush_inline_doorbell_inner(doorbells)?;
+        }
         let deferred = deferred.ensure()?;
         let mut busy = WaitClock::default();
         let mut capacity = WaitClock::default();
@@ -592,8 +624,7 @@ impl Backend {
                     };
                     match states.take() {
                         Some((prev, sample)) if prev == busy => {
-                            let deadline = self
-                                .wait_deadline(&mut state_clock, super::super::WORK_RING_WAIT_NS)?;
+                            let deadline = self.wait_deadline(&mut state_clock, "work state")?;
                             self.wait_domain(domain, sample, deadline, packet)?
                         }
                         _ => states = Some((busy, domain.observe())),
@@ -630,7 +661,7 @@ impl Backend {
                     // once its publications retire. Like a compute queue, it frees only as this
                     // context's earlier work retires, so wait as long.
                     self.wait_render_retirement(&mut channel, &mut seen, sleep, packet,
-                        crate::g17::preparation::QUEUE_WAIT_NS)?;
+                        "render channel")?;
                 }
                 Err(error) if !packet.is_published() && error == ENOSPC => {
                     self.wait_render_capacity(&mut seen, &mut capacity, sleep)?;
@@ -668,11 +699,12 @@ impl Backend {
                             .wait_closure(gate, since.saturating_add(recovery_wait_ns()))?;
                     } else if let Some((domain, observed)) = outer_wait.take() {
                         // No unclaimed room on the shared work ring: consumption or a
-                        // returned claim frees it.
+                        // returned claim frees it, which other clients' work holds for
+                        // longer than one poll.
                         if !sleep {
                             return Err(FALLBACK);
                         }
-                        let deadline = self.wait_deadline(&mut busy, super::super::WORK_RING_WAIT_NS)?;
+                        let deadline = self.wait_deadline(&mut busy, "shared work ring")?;
                         self.shared.queue_events();
                         self.wait_domain(&domain, observed, deadline, packet)?;
                     } else if error == EBUSY {
@@ -702,7 +734,12 @@ impl Backend {
         }
     }
 
-    pub(in crate::g17) fn try_render_early(&self, packet: &Arc<Packet>) -> bool {
+    pub(in crate::g17) fn try_render_early(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut super::super::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> bool {
         if self.backlog.load(Ordering::Acquire) != 0 || packet.has_host_dependencies() {
             return false;
         }
@@ -735,24 +772,40 @@ impl Backend {
             return true;
         }
         let mut deferred = self.publication_batch();
+        deferred.set_doorbell(doorbells, defer_doorbell);
         let result = self.render_with_lease(packet, Some(admission), &mut deferred);
+        let direct_handled = deferred.direct_handled();
         if matches!(result, Err(error) if error == FALLBACK) && !packet.is_published() {
             // Contention before anything became visible: the ioctl does not
             // sleep. Return the lease and the claim; the scheduler publishes
             // the command, and later ones wait behind it in the backlog.
             let lease = packet.completion.detach_render_lease();
             deferred.finish_batch();
+            drop(deferred);
+            self.flush_inline_doorbell_now(doorbells);
             drop(lease);
             packet.abandon_publication();
             return false;
         }
         self.release_outer(crate::g17::job::Engine::Render);
         let result = self.finish_publication_inline(packet, result, &mut deferred);
+        drop(deferred);
+        let result = if !direct_handled {
+            let flush = self.flush_inline_doorbell_inner(doorbells);
+            result.and(flush)
+        } else {
+            result
+        };
         packet.set_early_result(result);
         true
     }
 
-    pub(in crate::g17) fn try_render_queued(&self, packet: &Arc<Packet>) -> Option<Result> {
+    pub(in crate::g17) fn try_render_queued(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut super::super::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> Option<Result> {
         if !self.traversal_inline(packet)
             || packet.has_failed_input()
             || packet.completion.check_source_inputs().is_err()
@@ -788,10 +841,14 @@ impl Backend {
             return Some(Err(ECANCELED));
         }
         let mut deferred = self.publication_batch();
+        deferred.set_doorbell(doorbells, defer_doorbell);
         let result = self.render_with_lease(packet, Some(admission), &mut deferred);
+        let direct_handled = deferred.direct_handled();
         if matches!(result, Err(error) if error == FALLBACK) && !packet.is_published() {
             let lease = packet.completion.detach_render_lease();
             deferred.finish_batch();
+            drop(deferred);
+            self.flush_inline_doorbell_now(doorbells);
             drop(lease);
             packet.abandon_publication();
             return None;
@@ -799,7 +856,172 @@ impl Backend {
         self.release_outer(crate::g17::job::Engine::Render);
         self.release_backlog(packet);
         let result = self.finish_publication_inline(packet, result, &mut deferred);
+        drop(deferred);
+        let result = if !direct_handled {
+            let flush = self.flush_inline_doorbell_inner(doorbells);
+            result.and(flush)
+        } else {
+            result
+        };
         Some(result)
+    }
+
+    /// Attempts to publish `2..=MAX_LOAN_BATCH` consecutive ready queued render
+    /// packets admitted to the exact same render pair slot under a single
+    /// lend/return device-mutex pair. Returns `None` if fewer than 2 packets
+    /// qualify or packet 0 cannot publish directly, leaving all packets
+    /// untouched for `try_render_queued()`.
+    pub(in crate::g17) fn try_render_queued_batch(
+        &self,
+        packets: &[&Arc<Packet>],
+        doorbells: &mut super::super::InlineDoorbell,
+        drain_started: bool,
+        has_more_after_batch: bool,
+    ) -> Option<crate::g17::job::QueuedBatchOutcome> {
+        let cap = packets.len().min(crate::g17::job::MAX_LOAN_BATCH);
+        if cap < 2 {
+            return None;
+        }
+        let p0 = packets[0];
+        if !self.traversal_inline(p0)
+            || p0.has_failed_input()
+            || p0.completion.check_source_inputs().is_err()
+            || p0.check_firmware_producers().is_err()
+            || p0.completion.sources().is_some()
+            || p0.is_published()
+            || p0.cancel_requested()
+            || p0.completion.status().get() != 0
+            || self.admission_open().is_err()
+        {
+            return None;
+        }
+        let lease0 = self
+            .admission
+            .try_acquire_render(
+                self.owner,
+                self.render_pairs(p0).into(),
+                Request::of(p0),
+            )
+            .ok()
+            .flatten()?;
+        let slot = lease0.slot();
+        let priority0 = p0.context.policy().priority();
+
+        let mut leases: [Option<crate::g17::queue::admission::RenderLease>;
+            crate::g17::job::MAX_LOAN_BATCH] =
+            [const { None }; crate::g17::job::MAX_LOAN_BATCH];
+        leases[0] = Some(lease0);
+        let mut admitted = 1usize;
+
+        for &pkt in &packets[1..cap] {
+            if !self.traversal_inline(pkt)
+                || pkt.has_failed_input()
+                || pkt.completion.check_source_inputs().is_err()
+                || pkt.check_firmware_producers().is_err()
+                || pkt.completion.sources().is_some()
+                || pkt.is_published()
+                || pkt.cancel_requested()
+                || pkt.completion.status().get() != 0
+                || !Arc::ptr_eq(&pkt.context, &p0.context)
+                || pkt.context.policy().priority() != priority0
+            {
+                break;
+            }
+            let Some(lease_i) = self
+                .admission
+                .try_acquire_render(
+                    self.owner,
+                    self.render_pairs(pkt).into(),
+                    Request::of(pkt),
+                )
+                .ok()
+                .flatten()
+            else {
+                break;
+            };
+            // Stop extending immediately if admission routes this packet to a
+            // sibling slot (e.g. burst spreading) so it gets its own pair loan.
+            if lease_i.slot() != slot {
+                drop(lease_i);
+                break;
+            }
+            leases[admitted] = Some(lease_i);
+            admitted += 1;
+        }
+
+        if admitted < 2 {
+            drop(leases);
+            return None;
+        }
+
+        let mut claimed = 0usize;
+        for i in 0..admitted {
+            if !packets[i].begin_publication() {
+                break;
+            }
+            let Some(lease) = leases[i].take() else {
+                packets[i].abandon_publication();
+                break;
+            };
+            if packets[i].completion.attach_render_lease(lease).is_err() {
+                packets[i].abandon_publication();
+                break;
+            }
+            claimed += 1;
+        }
+        drop(leases);
+        if claimed < 2 {
+            for pkt in &packets[..claimed] {
+                let lease = pkt.completion.detach_render_lease();
+                drop(lease);
+                pkt.abandon_publication();
+            }
+            return None;
+        }
+
+        let mut deferred = self.publication_batch();
+        let more_after_claimed = has_more_after_batch || claimed < packets.len();
+        deferred.set_doorbell(doorbells, drain_started && more_after_claimed);
+        let outcome = self.render_direct_batch(
+            &packets[..claimed],
+            slot,
+            &mut deferred,
+            drain_started,
+            more_after_claimed,
+        );
+        let direct_handled = deferred.direct_handled();
+        let Some(mut outcome) = outcome else {
+            deferred.finish_batch();
+            drop(deferred);
+            self.flush_inline_doorbell_now(doorbells);
+            for pkt in &packets[..claimed] {
+                let lease = pkt.completion.detach_render_lease();
+                drop(lease);
+                pkt.abandon_publication();
+            }
+            return None;
+        };
+
+        for pkt in &packets[outcome.count..claimed] {
+            let lease = pkt.completion.detach_render_lease();
+            drop(lease);
+            pkt.abandon_publication();
+        }
+        self.release_outer(crate::g17::job::Engine::Render);
+        for i in 0..outcome.count {
+            self.release_backlog(packets[i]);
+            outcome.results[i] =
+                self.finish_publication_inline(packets[i], outcome.results[i], &mut deferred);
+        }
+        drop(deferred);
+        if !direct_handled {
+            if let Err(err) = self.flush_inline_doorbell_inner(doorbells) {
+                if outcome.count > 0 && outcome.results[outcome.count - 1].is_ok() {
+                    outcome.results[outcome.count - 1] = Err(err);
+                }
+            }
+        }
+        Some(outcome)
     }
 }
 
@@ -946,125 +1168,141 @@ impl crate::g17::Firmware {
         Ok(())
     }
 
-    fn resolve_render_inputs(
+    fn resolve_render_inputs<'a>(
         &mut self,
         target_qids: [u8; 2],
         packet: &Arc<Packet>,
-        sources: &Arc<crate::g17::sync_input::Sources>,
+        sources: &'a crate::g17::sync_input::Sources,
         dependencies: &mut crate::g17::queue::render::RenderDependencies,
-    ) -> Result<(KVec<crate::g17::sync_input::Hold>, u128, u64, u64, u64)> {
-        if !self.init.is_m5() {
+    ) -> Result<(
+        crate::g17::sync_input::SourceScratch<'a, crate::g17::sync_input::Hold>,
+        u128,
+        u64,
+        u64,
+        u64,
+    )> {
+        if (!self.init.is_m5() && !self.primary.state.shared.firmware_render_barriers)
+            || packet.context.execution_share_id() == 0
+        {
             return Err(EINVAL);
         }
         sources.check()?;
-        let mut holds = KVec::with_capacity(sources.sources.len(), GFP_KERNEL)?;
+        let mut holds = sources.take_holds();
         let mut waited_compute: u128 = 0;
         let mut render_sources: u64 = 0;
         let mut multi_sources: u64 = 0;
         let mut waited_sources: u64 = 0;
         let generation = self.recovery.generation();
-        for (index, source) in sources.sources.iter().enumerate() {
-            if source.submission.source_status()? {
-                continue;
-            }
-            // A source converted behind a pending host publication of its queue was chained at
-            // enqueue (`sync_input::Chain`): host ordering is the consumer's publication link,
-            // and the firmware orders the kicks. Any other pending source is unexpected here.
-            if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
-                return Err(EAGAIN);
-            }
-            let expected = usize::from(source.submission.unretired_members());
-            if expected == 0 {
+        let mut deps = core::mem::take(&mut self.queues.source_deps);
+        deps.clear();
+        let resolve = (|| -> Result {
+            for (index, source) in sources.sources.iter().enumerate() {
                 if source.submission.source_status()? {
                     continue;
                 }
-                return Err(EAGAIN);
-            }
-            let mut found_members: usize = 0;
-            let mut compute_deps: KVec<crate::g17::queue::compute::SourceDependency> = KVec::new();
-            for mut queue in self
-                .queues
-                .compute
-                .iter_mut()
-                .flatten()
-                .filter_map(|entry| entry.queue.as_deref_mut())
-            {
-                if let Some((matched, dep)) = queue.source_dependency_counted(
+                // A source converted behind a pending host publication of its queue was chained at
+                // enqueue (`sync_input::Chain`): host ordering is the consumer's publication link,
+                // and the firmware orders the kicks. Any other pending source is unexpected here.
+                if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
+                    return Err(EAGAIN);
+                }
+                let expected = usize::from(source.submission.unretired_members());
+                if expected == 0 {
+                    if source.submission.source_status()? {
+                        continue;
+                    }
+                    return Err(EAGAIN);
+                }
+                let mut found_members: usize = 0;
+                deps.clear();
+                for mut queue in self
+                    .queues
+                    .compute
+                    .iter_mut()
+                    .flatten()
+                    .filter_map(|entry| entry.queue.as_deref_mut())
+                {
+                    if let Some((matched, dep)) = queue.source_dependency_counted(
+                        source,
+                        packet.completion.status(),
+                        generation,
+                        &packet.context,
+                    )? {
+                        found_members += matched;
+                        deps.push_within_capacity(dep).map_err(|_| ENOMEM)?;
+                    }
+                }
+                let compute_end = deps.len();
+                let render_matched = self.queues.render.render_source_dependencies(
                     source,
                     packet.completion.status(),
                     generation,
                     &packet.context,
-                )? {
-                    found_members += matched;
-                    compute_deps.push(dep, GFP_KERNEL)?;
-                }
-            }
-            let mut render_deps: KVec<crate::g17::queue::compute::SourceDependency> = KVec::new();
-            let render_matched = self.queues.render.render_source_dependencies(
-                source,
-                packet.completion.status(),
-                generation,
-                &packet.context,
-                &mut render_deps,
-            )?;
-            if render_matched != 0 {
-                found_members += render_matched;
-                render_sources |= 1u64 << index;
-            }
-            if found_members == 0 && !source.submission.is_multi_member() {
-                if let Some(dep) =
-                    super::super::render_snapshot_dependency(source, generation, &packet.context)?
-                {
-                    found_members = 1;
+                    &mut deps,
+                )?;
+                if render_matched != 0 {
+                    found_members += render_matched;
                     render_sources |= 1u64 << index;
-                    render_deps.push(dep, GFP_KERNEL)?;
                 }
-            }
-            if source.submission.source_status()? {
-                drop(compute_deps);
-                drop(render_deps);
-                continue;
-            }
-            let needed = usize::from(source.submission.unretired_members());
-            if needed == 0 {
+                if found_members == 0 && !source.submission.is_multi_member() {
+                    use super::super::render_snapshot_dependency;
+                    if let Some(dep) =
+                        render_snapshot_dependency(source, generation, &packet.context)?
+                    {
+                        found_members = 1;
+                        render_sources |= 1u64 << index;
+                        deps.push_within_capacity(dep).map_err(|_| ENOMEM)?;
+                    }
+                }
                 if source.submission.source_status()? {
-                    drop(compute_deps);
-                    drop(render_deps);
+                    deps.clear();
                     continue;
                 }
-                return Err(EAGAIN);
-            }
-            if found_members < needed {
-                return Err(EAGAIN);
-            }
-            if source.submission.is_multi_member() {
-                multi_sources |= 1u64 << index;
-            }
-            for (_, dependency, _, _, hold, same_execution) in compute_deps {
-                if !same_execution {
-                    return Err(EINVAL);
+                let needed = usize::from(source.submission.unretired_members());
+                if needed == 0 {
+                    if source.submission.source_status()? {
+                        deps.clear();
+                        continue;
+                    }
+                    return Err(EAGAIN);
                 }
-                dependencies.push_input_source(dependency, false)?;
-                waited_compute |= 1u128 << dependency.qid();
-                waited_sources |= 1u64 << index;
-                holds.push(hold, GFP_KERNEL)?;
-            }
-            for (_, dependency, _, _, hold, same_execution) in render_deps {
-                if !same_execution {
-                    return Err(EINVAL);
+                if found_members < needed {
+                    return Err(EAGAIN);
                 }
-                // Tiling (`target_qids[0]`) does not implicitly wait on its own pair's fragment
-                // kick (`target_qids[1]`), so always emit the barrier; skip taking a self-pair
-                // reader hold because this render itself pins the pair until retirement.
-                dependencies.push_input_source(dependency, true)?;
-                waited_sources |= 1u64 << index;
-                if dependency.qid() != target_qids[1] {
-                    holds.push(hold, GFP_KERNEL)?;
-                } else {
-                    drop(hold);
+                if source.submission.is_multi_member() {
+                    multi_sources |= 1u64 << index;
+                }
+                for (dep_idx, (_, dependency, _, _, hold, same_execution)) in
+                    deps.drain(..).enumerate()
+                {
+                    if !same_execution {
+                        return Err(EINVAL);
+                    }
+                    if dep_idx < compute_end {
+                        dependencies.push_input_source(dependency, false)?;
+                        waited_compute |= 1u128 << dependency.qid();
+                        waited_sources |= 1u64 << index;
+                        holds.push_within_capacity(hold).map_err(|_| ENOMEM)?;
+                    } else {
+                        // Tiling (`target_qids[0]`) does not implicitly wait on its own pair's
+                        // fragment kick (`target_qids[1]`), so always emit the barrier; skip
+                        // taking a self-pair reader hold because this render itself pins the
+                        // pair until retirement.
+                        dependencies.push_input_source(dependency, true)?;
+                        waited_sources |= 1u64 << index;
+                        if dependency.qid() != target_qids[1] {
+                            holds.push_within_capacity(hold).map_err(|_| ENOMEM)?;
+                        } else {
+                            drop(hold);
+                        }
+                    }
                 }
             }
-        }
+            Ok(())
+        })();
+        deps.clear();
+        self.queues.source_deps = deps;
+        resolve?;
         Ok((holds, waited_compute, render_sources, multi_sources, waited_sources))
     }
 
@@ -1094,9 +1332,10 @@ impl crate::g17::Firmware {
         let mut dependencies = self.queues.render_dependencies(owner, packet, state)?;
         dependencies.sibling_in_flight = self.queues.sibling_render_in_flight(slot, owner);
         packet.check_firmware_producers()?;
-        let resolved_sources = if let Some(sources) = packet.completion.sources().cloned() {
+        let resolved_sources = if let Some(sources) = packet.completion.sources() {
             let pair_qids = self.queues.render.entry(slot)?.pair.as_ref().ok_or(EIO)?.qids();
-            let resolved = self.resolve_render_inputs(pair_qids, packet, &sources, &mut dependencies)?;
+            let resolved =
+                self.resolve_render_inputs(pair_qids, packet, sources, &mut dependencies)?;
             Some((sources, resolved))
         } else {
             None
@@ -1239,6 +1478,18 @@ fn recovery_wait_ns() -> u64 {
     u64::from(crate::g17::timeout::RECOVERY_WAIT_MS) * 1_000_000
 }
 
+/// The bound of every wait a render publication makes for room that other clients hold
+/// (a pair, the work state, the shared work ring, a render channel, capacity, a compute
+/// dependency). Its expiry fails the publication with ETIMEDOUT, which latches the whole VM
+/// as lost, and a client's submit failure is fatal to it: a compositor whose frame waited out
+/// one watchdog poll behind other clients lost its device. The bound is a capacity wait's.
+const PUBLICATION_WAIT_NS: u64 = crate::g17::preparation::QUEUE_WAIT_NS;
+
+/// How long a render publication waits before `wait_deadline` names the wait: one poll.
+const LONG_WAIT_NS: u64 = crate::g17::job::TIMEOUT_MS as u64 * 1_000_000;
+/// Long render waits reported so far (`wait_deadline`), for rate limiting.
+static LONG_WAITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// First pause of a render capacity wait (WaitClock::pause_ns).
 const CAPACITY_PAUSE_MIN_NS: u64 = 50_000;
 /// Longest pause of a render capacity wait: a 2 s wait makes at most about
@@ -1254,6 +1505,8 @@ struct WaitClock {
     pauses: u32,
     /// The immediate retry after a reclaim is used up until the next pause.
     retried: bool,
+    /// The wait was reported long (crossed).
+    reported: bool,
 }
 
 impl WaitClock {
@@ -1266,6 +1519,17 @@ impl WaitClock {
         first
             .saturating_add(recovery_wait_ns())
             .min(self.calm.saturating_add(bound_ns))
+    }
+
+    /// The time waited, the first time a call at `now` finds the wait at least `after_ns`
+    /// old; `None` before that and on every later call.
+    fn crossed(&mut self, now: u64, after_ns: u64) -> Option<u64> {
+        let elapsed = now.saturating_sub(self.first?);
+        if self.reported || elapsed < after_ns {
+            return None;
+        }
+        self.reported = true;
+        Some(elapsed)
     }
 
     /// Whether a refusal after a reclaim that returned something retries at
@@ -1314,6 +1578,26 @@ mod tests {
         clock.deadline(100, true, BOUND);
         let limit = 100 + recovery_wait_ns();
         assert_eq!(clock.deadline(limit - 1, true, BOUND), limit);
+    }
+
+    #[test]
+    fn a_publication_wait_outlasts_the_poll_that_failed_a_compositor() {
+        let poll = LONG_WAIT_NS;
+        let mut clock = WaitClock::default();
+        let deadline = clock.deadline(0, false, PUBLICATION_WAIT_NS);
+        assert!(deadline >= 10 * poll);
+    }
+
+    #[test]
+    fn a_long_wait_is_reported_once_past_the_threshold() {
+        let mut clock = WaitClock::default();
+        // A wait that has not begun is never long.
+        assert!(clock.crossed(100, 50).is_none());
+        clock.deadline(100, false, BOUND);
+        assert!(clock.crossed(149, 50).is_none());
+        assert!(clock.crossed(160, 50) == Some(60));
+        // Reported once per wait.
+        assert!(clock.crossed(500, 50).is_none());
     }
 
     #[test]

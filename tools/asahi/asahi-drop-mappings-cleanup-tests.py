@@ -48,7 +48,7 @@ def build_harness(mmu_src):
     fn_now = extract_fn(mmu_src, '    fn drop_mappings_now(&self, gem: &gem::Object) -> Result {')
     fn_before = extract_fn(
         mmu_src,
-        '    fn drop_mappings_before(&self, gem: &gem::Object, sequence: u64) -> Result {',
+        '    fn drop_mappings_before(&self, gem: &gem::Object, sequence: u64, busy: bool) -> Result {',
     )
     return '''#![allow(dead_code, unused_variables, unused_mut)]
 use std::cell::{Cell, RefCell};
@@ -95,10 +95,19 @@ impl VmOpResources {
     fn without_gpuvas() -> Self { Self }
 }
 
-struct StepContext;
-impl StepContext {
+struct StepContext<'a> {
+    lifetime: Option<&'a ()>,
+}
+impl StepContext<'_> {
     fn new(_dev: Option<()>, _prot: Prot, _res: &mut VmOpResources) -> Result<Self> {
-        Ok(Self)
+        Ok(Self { lifetime: None })
+    }
+}
+
+struct MappingCommit(Rc<Cell<bool>>);
+impl Drop for MappingCommit {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }
 
@@ -133,9 +142,17 @@ struct UniqueGpuVm {
     defer_queue: Rc<RefCell<Vec<Rc<gem::Object>>>>,
     newest_bind: u64,
     unmap_err: Option<i32>,
+    batching: bool,
 }
 
 impl UniqueGpuVm {
+    fn with_deferred_tlbi(&mut self, unmap: impl FnOnce(&mut Self) -> Result) -> Result {
+        self.batching = true;
+        let result = unmap(self);
+        self.batching = false;
+        result
+    }
+
     fn find_bo(&self, gem: &gem::Object) -> Option<GpuVmBo> {
         let mapped = self.mapped.borrow();
         let obj = mapped.as_ref()?;
@@ -151,6 +168,7 @@ impl UniqueGpuVm {
     }
 
     fn bo_unmap(&mut self, _ctx: &mut StepContext, _bo: &GpuVmBo) -> Result {
+        assert!(self.batching);
         if let Some(err) = self.unmap_err {
             return Err(err);
         }
@@ -167,6 +185,7 @@ struct VmExec {
 
 impl Drop for VmExec {
     fn drop(&mut self) {
+        assert!(!self.unique_gpuvm.batching);
         self.lock_held.set(false);
     }
 }
@@ -188,6 +207,7 @@ impl GpuVm {
                 defer_queue: self.defer_queue.clone(),
                 newest_bind: self.newest_bind.get(),
                 unmap_err: self.unmap_err.get(),
+                batching: false,
             },
             lock_held: self.lock_held.clone(),
         })
@@ -196,6 +216,8 @@ impl GpuVm {
 
 struct Vm {
     dev: (),
+    lifetime: Option<Box<()>>,
+    committing: Rc<Cell<bool>>,
     gpuvm: GpuVm,
     cleanup_calls: Cell<usize>,
     low_mem_calls: Cell<usize>,
@@ -206,6 +228,8 @@ impl Vm {
     fn new() -> Self {
         Self {
             dev: (),
+            lifetime: Some(Box::new(())),
+            committing: Rc::new(Cell::new(false)),
             gpuvm: GpuVm {
                 mapped: Rc::new(RefCell::new(None)),
                 defer_queue: Rc::new(RefCell::new(Vec::new())),
@@ -225,12 +249,18 @@ impl Vm {
     }
 
     fn enter_retirement_residency(&self) -> () {}
+    fn mapping_commit(&self) -> Result<Option<MappingCommit>> {
+        assert!(self.gpuvm.lock_held.get(), "commit started without vm_exec");
+        assert!(!self.committing.replace(true));
+        Ok(Some(MappingCommit(self.committing.clone())))
+    }
     fn untrack_shared_object(&self, _gem: &gem::Object) {}
     fn untrack_shared_object_before(&self, _gem: &gem::Object, _seq: u64) {}
 
     fn bo_deferred_cleanup(&self) {
         // Must never drain deferred GEM puts while VM reservations are held.
         assert!(!self.gpuvm.lock_held.get(), "bo_deferred_cleanup called with vm_exec held");
+        assert!(!self.committing.get(), "bo_deferred_cleanup called during a mapping commit");
         self.cleanup_calls.set(self.cleanup_calls.get() + 1);
         self.gpuvm.defer_queue.borrow_mut().clear();
     }
@@ -242,7 +272,7 @@ impl Vm {
         Ok(())
     }
 
-    fn drop_mappings_filtered(&self, _gem: &gem::Object, _seq: u64) -> Result {
+    fn drop_mappings_filtered(&self, _gem: &gem::Object, _seq: u64, _busy: bool) -> Result {
         self.filtered_calls.set(self.filtered_calls.get() + 1);
         self.gpuvm.mapped.borrow_mut().take();
         self.bo_deferred_cleanup();
@@ -273,17 +303,19 @@ fn main() {
 
     // Case 2: Deferred lifetime path drop_mappings_before() must also drain bo_defer
     // promptly after releasing vm_exec and bo.
-    let vm2 = Vm::new();
-    let cached2 = gem::Object::new(80, committed.clone(), limit).unwrap();
-    vm2.bind(&cached2, 5);
-    vm2.drop_mappings_before(&cached2, 5).unwrap();
-    drop(cached2);
-    assert_eq!(vm2.gpuvm.defer_queue.borrow().len(), 0, "bo_defer leaked after drop_mappings_before");
-    assert_eq!(committed.get(), 0, "memacct charge leaked after drop_mappings_before");
-    let next2 = gem::Object::new(40, committed.clone(), limit)
-        .expect("GEM_CREATE OOM after cache clear (drop_mappings_before)");
-    drop(next2);
-    assert_eq!(committed.get(), 0);
+    for busy in [false, true] {
+        let vm2 = Vm::new();
+        let cached2 = gem::Object::new(80, committed.clone(), limit).unwrap();
+        vm2.bind(&cached2, 5);
+        vm2.drop_mappings_before(&cached2, 5, busy).unwrap();
+        drop(cached2);
+        assert_eq!(vm2.gpuvm.defer_queue.borrow().len(), 0, "bo_defer leaked after drop_mappings_before");
+        assert_eq!(committed.get(), 0, "memacct charge leaked after drop_mappings_before");
+        let next2 = gem::Object::new(40, committed.clone(), limit)
+            .expect("GEM_CREATE OOM after cache clear (drop_mappings_before)");
+        drop(next2);
+        assert_eq!(committed.get(), 0);
+    }
 
     println!("drop_mappings deferred cleanup tests PASS");
 }
@@ -299,7 +331,7 @@ def mutate(src, mutation):
         assert mutated != fn
         return src.replace(fn, mutated, 1)
     if mutation == 'skip-before-cleanup':
-        fn = extract_fn(src, '    fn drop_mappings_before(&self, gem: &gem::Object, sequence: u64) -> Result {')
+        fn = extract_fn(src, '    fn drop_mappings_before(&self, gem: &gem::Object, sequence: u64, busy: bool) -> Result {')
         mutated = fn.replace('        self.bo_deferred_cleanup();\n', '', 1)
         assert mutated != fn
         return src.replace(fn, mutated, 1)

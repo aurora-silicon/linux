@@ -47,11 +47,25 @@ void mt_restart_debugfs_init(struct mt7932 *m)
  */
 void mt_request_recovery(struct mt7932 *m, const char *why)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&m->response_lock, flags);
+	mt_request_recovery_locked(m, why);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+}
+
+void mt_request_recovery_locked(struct mt7932 *m, const char *why)
+{
+	lockdep_assert_held(&m->response_lock);
 	if (!READ_ONCE(m->ready) || READ_ONCE(m->stopping) || test_and_set_bit(0, &m->recovery))
 		return;
 	dev_warn(&m->pdev->dev, "%s, which only a reset settles: restarting the radio (restart %d)\n",
 		 why, mt_note_restart());
-	schedule_work(&m->recover_work);
+	m->idle.match_enabled = false;
+	if (m->idle.requested)
+		m->idle_recover = true;
+	else
+		schedule_work(&m->recover_work);
 }
 
 void mt_recover_work(struct work_struct *work)
@@ -84,6 +98,10 @@ void mt_stop_host(struct mt7932 *m)
 		complete_all(&m->disconnect_done);
 		complete_all(&m->discovery_done);
 		complete_all(&m->scan_done);
+		if (m->connect_held) {
+			m->connect_held = false;
+			schedule_work(&m->connect_work);
+		}
 	}
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	mutex_unlock(&m->command_mutex);
@@ -121,8 +139,9 @@ void mt_stop_host(struct mt7932 *m)
 	/* After every worker that may ask for it. */
 	cancel_work_sync(&m->recover_work);
 	/* With all producers joined, this is the sole owner of any remainder. */
-	scan = m->scan_request;
+	scan = m->scan_request ?: m->scan_held;
 	m->scan_request = NULL;
+	m->scan_held = NULL;
 	if (scan)
 		cfg80211_scan_done(scan, &info);
 	if (m->connect_bss) {

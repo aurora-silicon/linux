@@ -49,10 +49,14 @@ struct dcpavserv {
 	/*
 	 * An EDID read the firmware answered without data: probe again for
 	 * the instance edid_retry_epoch, a few times (dcpavserv_edid_retry()).
+	 * Hard failures (-EIO, etc.) are capped per service instance epoch
+	 * so repeated GETCONNECTOR probes cannot hammer a broken AV service.
 	 */
 	struct delayed_work edid_retry_wq;
 	u64 edid_retry_epoch;
 	unsigned int edid_retries;
+	u64 edid_fail_epoch;
+	unsigned int edid_failures;
 };
 
 /*
@@ -79,5 +83,7 @@ void dpavservep_detach(struct apple_dcp *dcp);
 int dcpavserv_edid_retry_init(struct apple_dcp *dcp);
 bool dcpavserv_edid_retry(struct apple_dcp *dcp, u64 epoch);
 void dcpavserv_edid_retry_reset(struct apple_dcp *dcp);
+bool dcpavserv_edid_failed(struct apple_dcp *dcp, u64 epoch);
+void dcpavserv_edid_record_failure(struct apple_dcp *dcp, u64 epoch);
 
 #endif /* _DRM_APPLE_EPIC_DPAVSERV_H */

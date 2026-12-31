@@ -27,7 +27,6 @@ void tb_ctl_start(struct tb_ctl *ctl);
 void tb_ctl_stop(struct tb_ctl *ctl);
 void tb_ctl_free(struct tb_ctl *ctl);
 void tb_ctl_frames_exit(void);
-int tb_ctl_frames_sleep_check(struct tb_ctl *ctl, char *buf, size_t size);
 
 /* configuration commands */
 
@@ -142,5 +141,12 @@ int tb_cfg_read(struct tb_ctl *ctl, void *buffer, u64 route, u32 port,
 int tb_cfg_write(struct tb_ctl *ctl, const void *buffer, u64 route, u32 port,
 		 enum tb_cfg_space space, u32 offset, u32 length);
 int tb_cfg_get_upstream_port(struct tb_ctl *ctl, u64 route);
+
+#if IS_ENABLED(CONFIG_KUNIT)
+bool tb_cfg_match(const struct tb_cfg_request *req, const struct ctl_pkg *pkg);
+#endif
+#if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+size_t tb_test_ctl_size(void);
+#endif
 
 #endif

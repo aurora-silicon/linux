@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Deep sleep (suspend to RAM) on the K116c (16-inch PROLED XDR, M5 Max, firmware 27.2): the
+ * T6050 Max profile first described on the J716c, with the K boards' differences: the display
+ * coprocessor's method table and secure mailbox, the AP pins, the port controllers' rules and
+ * the four parked clock words.
+ *
+ * The K116c ADT (27.2) has the K114s's and K116s's values in pci-bridge0's function-warm_reset,
+ * hpm5, aop2, sio, pmp0's segment-ranges and dcp-exclave-mailbox, and a gpio0 without
+ * no-restore-gpio-pins. The clock-protection slices of the SEP, PMP0, SIO, APCIE0, DCP and DISP0
+ * DARTs are the J716c's. So are the AP wake sources, except 321 (GFX wake bit 1), which only the
+ * ADT lists, as on the J714c.
+ *
+ * The commit schedule, SMC spacings and the clock, CPM, PMC and PHY programming are inherited;
+ * no ADT gives them.
+ *
+ * Included last by the board file.
+ */
+
+#include "t6050-j716c-sleep.dtsi"
+#include "t6050-j716c-sleep-full.dtsi"
+
+&sleep {
+	/* The display coprocessors take the sleep through their firmware 27 method table */
+	apple,display-method-sleep;
+	/* The K boards' ADT gpio0 has no no-restore-gpio-pins: every AP pin is put back */
+	apple,pinctrl-skip-pins = <>;
+	/* The clock words are parked with 0x80100000, as macOS does on the K116s */
+	apple,seq-commit-sio =
+		<0x0 17 0x290 0x400024f>,
+		<0x0 17 0x2a0 0x400024f>,
+		<0x1 51 0xa0 0x0>,
+		<0x0 51 0xa0 0x80100000>,
+		<0x1 51 0xa0 0x0>,
+		<0x1 51 0xa4 0x0>,
+		<0x0 51 0xa4 0x80100000>,
+		<0x1 51 0xa4 0x0>,
+		<0x1 51 0x94 0x0>,
+		<0x0 51 0x94 0x80100000>,
+		<0x1 51 0x94 0x0>,
+		<0x1 51 0x90 0x0>,
+		<0x0 51 0x90 0x80100000>,
+		<0x1 51 0x90 0x0>;
+};
+
+&hpm0 {
+	apple,sleep-ssps-rules;
+};
+
+&hpm1 {
+	apple,sleep-ssps-rules;
+};
+
+&hpm2 {
+	apple,sleep-ssps-rules;
+};
+
+&hpm5 {
+	apple,sleep-ssps-rules;
+};
+
+/*
+ * The display coprocessor's secure mailbox (ADT /arm-io/dcp-exclave-mailbox,
+ * iop,secure-rtbuddy-proxy, reg 0x4cae7c000), as on the K114s and K116s.
+ */
+&{/soc@200000000} {
+	dcp_secure_mbox: mailbox@4cae7c000 {
+		compatible = "apple,t6050-secure-rtbuddy-proxy", "apple,secure-rtbuddy-proxy";
+		reg = <0x4 0xcae7c000 0x0 0x4000>;
+		#mbox-cells = <0>;
+	};
+};
+
+&dcp {
+	apple,secure-mbox = <&dcp_secure_mbox>;
+};
+
+/* The J716c files size its own panel, with rows below a camera housing. */
+&panel {
+	/delete-property/ adj-height-mm;
+};
+
+/* GPU: the PS automatic state (bits 27:24) its domain is raised with after a sleep, as on J716c */
+&sgx {
+	apple,sleep-ps-auto = <0xf>;
+};

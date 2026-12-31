@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! Classic GPU support for T8132 G16G (25G83 and 26B123), T6030 G15S (26B123) and T8122 G15G
-//! (26B123). T6031 G15C (26B123) is admitted and not started yet (see [`hw::t6031`]).
+//! Classic GPU support for T8132 G16G (25G83 and 26B123), T6030 G15S, T6031 G15C and T8122 G15G
+//! (26B123).
 //!
 //! Classic firmware uses one ring per engine (TA, FS, compute) and expresses ordering through
 //! in-ring barrier records that wait on another queue's stamp, unlike the G17 kick-ring/QID
@@ -24,8 +24,8 @@
 //! - [`Gpu`] implements [`crate::gpu::Gpu`]: GET_PARAMS identity, VM creation (`new_vm`),
 //!   queues (`new_queue`, see [`queue`]) and timestamp buffers.
 //! - User VMs are shared-layer [`mmu::Vm`]s on a [`mmu::Uat::new_adopted`] UAT with tracked
-//!   status ([`mmu::Vm::with_tracked_status`]); `file.rs` handles VM_BIND, GEM, syncobjs,
-//!   VM_STATUS(_MIRROR) and MADVISE.
+//!   status and idle-VM residency reclaim ([`mmu::Vm::with_status`]); `file.rs` handles VM_BIND,
+//!   GEM, syncobjs, VM_STATUS(_MIRROR), GEM_RESIDENCY and MADVISE.
 //!
 //! # Locking
 //!
@@ -171,6 +171,13 @@ impl platform::Driver for Driver {
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let cfg = *info.ok_or(ENODEV)?;
+        if !crate::driver::g15_g16_enabled(pdev.as_ref(), cfg.handoff_property) {
+            dev_dbg!(
+                pdev.as_ref(),
+                "G16: skipping probe by generation policy\n"
+            );
+            return Err(ENODEV);
+        }
         if cfg.needs_handoff_marker && !adt::claims(pdev.as_ref(), cfg) {
             return Err(ENODEV);
         }
@@ -212,8 +219,9 @@ const FEED_WORK: u64 = 3;
 const UNBOUND_POLL_WORK: u64 = 4;
 /// Work item ID of the idle render UMA pool shrink work (`5000` ms).
 const UMA_SHRINK_WORK: u64 = 5;
-/// Capacity hint for `drm_syncobj_wait` during active submit bursts (mirroring G17's wait hint).
-const WAIT_UTIL_MIN: u32 = 512;
+/// Capacity hint for `drm_syncobj_wait` during active submit bursts (strictly above M3 Max
+/// T6031 E-core cpu_capacity=550 so `util_fits_cpu()` steers active waiters onto P-cores).
+const WAIT_UTIL_MIN: u32 = 768;
 const WAIT_HINT_MS: u32 = 8;
 const WAIT_HINT_GAP_NS: u64 = 4_000_000;
 const WAIT_HINT_STREAK_ON: u32 = 8;
@@ -297,6 +305,10 @@ pub(crate) struct Shared {
     pub(crate) data: Range<u64>,
     /// Physical address of the accepted RTKit buffer, 0 before.
     pub(crate) rtkit_buffer: AtomicU64,
+    /// The mapping of that buffer and its physical address. A firmware that starts after a
+    /// hibernation names the buffer again.
+    rtkit_map: AtomicPtr<core::ffi::c_void>,
+    rtkit_mapped: AtomicU64,
     /// A firmware session whose start or backend start failed: retained, rings still drained.
     pub(crate) orphaned: AtomicBool,
     /// From a system sleep's `.prepare` until the firmware restarted: nothing reads its
@@ -328,6 +340,20 @@ pub(crate) struct Shared {
     sleep_ps: AtomicU32,
     /// Monotonic sleep/wake epoch for statistics telemetry invalidation across system sleep.
     pub(crate) sleep_epoch: AtomicU64,
+    /// A hibernation closed publication, with the firmware left running. Stays set on a kernel
+    /// restored after a power-off, where that firmware is gone.
+    pub(crate) hib_closed: AtomicBool,
+    /// Restored after a power-off with everything ready for a firmware that has yet to start.
+    hib_cold: AtomicBool,
+    /// The PM notifier is registered, which starts the firmware after a power-off.
+    pm_notified: AtomicBool,
+    /// A sleep lowered the domain of a GPU that a hibernation lost: `.complete` raises it again.
+    hib_lowered: AtomicBool,
+    /// Jobs that arrive while the firmware starts after a power-off, when `state` is empty.
+    /// `None` at any other time. Taken with `state` held. The result is the engine's answer once
+    /// it was asked.
+    #[pin]
+    hib_jobs: Mutex<Option<KVec<(Arc<job::Job>, Result)>>>,
     /// The stop left to a system sleep's commit, until `.complete` finishes it.
     sleep_commit: AtomicPtr<core::ffi::c_void>,
     /// Dedicated high-priority per-CPU workqueue for immediate completion polling.
@@ -336,6 +362,9 @@ pub(crate) struct Shared {
     pub(crate) events_unbound: OwnedQueue,
     /// Dedicated unbound workqueue for asynchronous off-lock pass-slot WC scrubbing.
     pub(crate) scrub_wq: OwnedQueue,
+    /// Dedicated unbound workqueue that grows a VM's render memory again
+    /// (`resources::Cache::grow_ext`). Sleep drains it.
+    pub(crate) grow_wq: OwnedQueue,
     /// Host-refill CPU frequency floor actuator (mirroring G17's feed worker).
     pub(crate) feed: Arc<feed::Feed>,
     /// Dedicated unbound workqueue for cpufreq `FREQ_QOS_MIN` updates outside `Shared::state`.
@@ -454,7 +483,14 @@ impl Shared {
         unit: &pools::Allocator,
         f: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
-        let state = self.state.lock();
+        let mut state = self.state.lock();
+        // The firmware starts after a hibernation: wait for it, a refusal would count as a loss
+        // of the device for this VM.
+        while state.is_none() && self.hib_jobs.lock().is_some() {
+            drop(state);
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(1));
+            state = self.state.lock();
+        }
         let Some(fw) = state.as_deref() else {
             return Ok(None);
         };
@@ -466,6 +502,24 @@ impl Shared {
             return Ok(None);
         }
         f().map(Some)
+    }
+
+    /// Runs `f` under `self.state` if the device is healthy and no render slot was ever
+    /// quarantined. The lock keeps every publication out until `f` is done.
+    pub(crate) fn with_unharmed_firmware<T>(
+        &self,
+        f: impl FnOnce(&mut Firmware) -> T,
+    ) -> Option<T> {
+        let mut state = self.state.lock();
+        let fw = state.as_deref_mut()?;
+        if self.crashed.load(Ordering::Acquire)
+            || fw.recovery.failed().is_some()
+            || fw.slots.quarantined_render_mask() != 0
+            || fw.pools.quarantined_mask() != 0
+        {
+            return None;
+        }
+        Some(f(fw))
     }
 
     /// Arms the idle UMA shrink delayed work item on `system_dfl` after `delay_ms` ms
@@ -485,8 +539,9 @@ impl Shared {
 
     /// Runs on `system_dfl` outside `self.state`: shrinks the base UMA pools of every open VM
     /// that has been render-idle for at least `IDLE_SHRINK_MS` (5 s) and whose descriptors firmware
-    /// can't reach. Re-arms only for VMs still counting those 5 s down; later GPU work re-arms it
-    /// for the rest, so an idle GPU runs it at most once more.
+    /// can't reach, and releases its demand-grown render memory. Re-arms only for VMs still
+    /// counting those 5 s down; later GPU work re-arms it for the rest, so an idle GPU runs it at
+    /// most once more.
     #[inline(never)]
     fn run_uma_shrink(self: Arc<Self>) {
         let shrink_ms = pools::uma_shrink::IDLE_SHRINK_MS;
@@ -520,8 +575,11 @@ impl Shared {
     pub(crate) fn note_submitter(&self) {
         let cpu = kernel::cpu::CpuId::current();
         self.submitter.store(cpu.as_u32(), Ordering::Relaxed);
+        // `events_unbound` is only queued when pipelined (`active_flights >= 2`). Avoid taking
+        // global `wq_pool_mutex` via `apply_workqueue_attrs()` on idle/depth-1 SUBMIT ioctls.
         let pinned = self.unbound_cluster_cpu.load(Ordering::Acquire);
-        if pinned != cpu.as_u32()
+        if self.active_flights.load(Ordering::Relaxed) >= 1
+            && pinned != cpu.as_u32()
             && !kernel::cpu::CpuId::from_u32(pinned)
                 .is_some_and(|p| kernel::cpumask::Cpumask::cluster_of(p).test(cpu))
             && self
@@ -768,6 +826,7 @@ impl Gpu {
         let events_unbound =
             OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_events_unbound"), true)?;
         let scrub_wq = OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_scrub"), false)?;
+        let grow_wq = OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_grow"), false)?;
         let feed = feed::Feed::new()?;
         let feed_wq = OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_feed"), false)?;
         let active_render_vms = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
@@ -802,6 +861,8 @@ impl Gpu {
                 started: AtomicBool::new(false),
                 data,
                 rtkit_buffer: AtomicU64::new(0),
+                rtkit_map: AtomicPtr::new(core::ptr::null_mut()),
+                rtkit_mapped: AtomicU64::new(0),
                 orphaned: AtomicBool::new(false),
                 sleeping: AtomicBool::new(false),
                 sleep_dark_held: AtomicBool::new(false),
@@ -817,10 +878,16 @@ impl Gpu {
                 active_render_vms,
                 sleep_ps: AtomicU32::new(0),
                 sleep_epoch: AtomicU64::new(0),
+                hib_closed: AtomicBool::new(false),
+                hib_cold: AtomicBool::new(false),
+                pm_notified: AtomicBool::new(false),
+                hib_lowered: AtomicBool::new(false),
+                hib_jobs <- new_mutex!(None, "g16::Shared::hib_jobs"),
                 sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
                 events,
                 events_unbound,
                 scrub_wq,
+                grow_wq,
                 feed,
                 feed_wq,
                 vms: vms_shared,
@@ -856,6 +923,9 @@ impl Gpu {
         if let Err(error) = shared.start_engine() {
             dev_warn!(dev.as_ref(), "G16: no aurora-g16 debugfs ({:?})\n", error);
         }
+        // Run an initial idle poll so housekeeping samples thermal telemetry and arms
+        // backstop confirmation/release without waiting for the first userspace submission.
+        shared.poll_now();
         let stats = Arc::new(
             crate::stats::StatsSnapshot {
                 qualified_reader: Some(crate::stats::QualifiedReader::G16(stats::Reader(
@@ -950,11 +1020,22 @@ impl Firmware {
             let compute_cmds = resources::ComputeCmds::new()?;
             let render_uma_pool = resources::RenderUmaPool::new()?;
             let pb_record_pool = resources::PbRecordPool::new()?;
+            let compute_layout = booted.init.abi.compute();
+            let cluster_meta_size = if cfg.supports_vertex_clustering(booted.init.abi) {
+                hw::cluster_meta_capacity(cfg.num_clusters)
+            } else {
+                0
+            };
             let private_factory = booted.objects.private_factory(
                 render_cmds,
                 compute_cmds,
                 render_uma_pool,
                 pb_record_pool,
+                compute_layout,
+                cfg.supports_render_scs,
+                cfg.wide_render_scs(),
+                cfg.render_seeds,
+                cluster_meta_size,
             );
             let graph = graph::Graphs::finish(dev, graph_session, &private_factory)?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;
@@ -1020,6 +1101,19 @@ impl Firmware {
         }
         Ok((firmware, private_factory, client_aliases))
     }
+}
+
+// VM_CREATE also supplies the range used by the file's kernel allocators.
+// User bind exclusions alone cannot keep those allocations out of the wide map.
+fn check_scs_kernel_range(wide: bool, range: &Range<u64>) -> Result {
+    if wide
+        && vm::reserved_ranges()
+            .iter()
+            .any(|r| range.start < r.end && r.start < range.end)
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
 }
 
 impl gpu::Gpu for Gpu {
@@ -1096,13 +1190,14 @@ impl gpu::Gpu for Gpu {
         true
     }
 
-    /// G16 programs no fault mode into the firmware: an unmapped shader access behaves as the
-    /// firmware's default fault mode makes it. `fault_control` (default 0xb) stays the opt-out.
-    fn soft_faults(&self) -> bool {
+    // params::fill() reports DRM_ASAHI_FEATURE_SPARSE_TILES.
+    fn sparse_tiles(&self) -> bool {
         true
     }
 
-    fn prepare_new_objects(&self) -> bool {
+    /// G16 programs no fault mode into the firmware: an unmapped shader access behaves as the
+    /// firmware's default fault mode makes it. `fault_control` (default 0xb) stays the opt-out.
+    fn soft_faults(&self) -> bool {
         true
     }
 
@@ -1112,6 +1207,7 @@ impl gpu::Gpu for Gpu {
     }
 
     fn new_vm(&self, kernel_range: Range<u64>) -> Result<mmu::Vm> {
+        check_scs_kernel_range(self.cfg.wide_render_scs(), &kernel_range)?;
         vm::new_vm(self, kernel_range, 0, None)
     }
     fn new_vm_for_file(
@@ -1120,6 +1216,7 @@ impl gpu::Gpu for Gpu {
         file_id: u64,
         memory: &Arc<crate::memacct::Client>,
     ) -> Result<mmu::Vm> {
+        check_scs_kernel_range(self.cfg.wide_render_scs(), &kernel_range)?;
         vm::new_vm(self, kernel_range, file_id, Some(memory.clone()))
     }
     fn vm_closed(&self, vm: &mmu::Vm) {

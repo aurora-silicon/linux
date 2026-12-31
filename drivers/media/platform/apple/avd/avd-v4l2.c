@@ -13,6 +13,7 @@
 
 #include <kunit/visibility.h>
 #include <linux/pm_runtime.h>
+#include <linux/slab.h>
 
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
@@ -329,7 +330,7 @@ static const struct avd_ctrls avd_hevc_ctrls = {
 	.num_ctrls = ARRAY_SIZE(avd_hevc_ctrl_descs),
 };
 
-static const struct avd_decoded_fmt_desc avd_hevc_decoded_fmts[] = {
+static const struct avd_decoded_fmt_desc avd_h264_hevc_decoded_fmts[] = {
 	{
 		.fourcc = V4L2_PIX_FMT_NV12,
 		.image_fmt = AVD_IMG_FMT_420_8BIT,
@@ -411,33 +412,6 @@ static const struct avd_ctrls avd_h264_ctrls = {
 	.num_ctrls = ARRAY_SIZE(avd_h264_ctrl_descs),
 };
 
-static const struct avd_decoded_fmt_desc avd_h264_decoded_fmts[] = {
-	{
-		.fourcc = V4L2_PIX_FMT_NV12,
-		.image_fmt = AVD_IMG_FMT_420_8BIT,
-	},
-	{
-		.fourcc = V4L2_PIX_FMT_P010,
-		.image_fmt = AVD_IMG_FMT_420_10BIT,
-	},
-	{
-		.fourcc = V4L2_PIX_FMT_NV16,
-		.image_fmt = AVD_IMG_FMT_422_8BIT,
-	},
-	{
-		.fourcc = V4L2_PIX_FMT_P210,
-		.image_fmt = AVD_IMG_FMT_422_10BIT,
-	},
-	{
-		.fourcc = V4L2_PIX_FMT_APPLE_AX12,
-		.image_fmt = AVD_IMG_FMT_420_8BIT,
-	},
-	{
-		.fourcc = V4L2_PIX_FMT_APPLE_AX03,
-		.image_fmt = AVD_IMG_FMT_420_10BIT,
-	},
-};
-
 static const struct avd_ctrl_desc avd_vp9_ctrl_descs[] = {
 	{
 		.cfg.id = V4L2_CID_STATELESS_VP9_FRAME,
@@ -461,7 +435,7 @@ static const struct avd_ctrls avd_vp9_ctrls = {
 };
 
 /* VP9 profiles 0 and 2 only; avd_vp9_try_ctrl() refuses the others. */
-static const struct avd_decoded_fmt_desc avd_vp9_decoded_fmts[] = {
+static const struct avd_decoded_fmt_desc avd_vp9_av1_decoded_fmts[] = {
 	{
 		.fourcc = V4L2_PIX_FMT_NV12,
 		.image_fmt = AVD_IMG_FMT_420_8BIT,
@@ -481,25 +455,6 @@ static const struct avd_decoded_fmt_desc avd_vp9_decoded_fmts[] = {
 };
 
 /* AV1 Main profile 4:2:0 only; avd_av1_try_ctrl() refuses the others. */
-static const struct avd_decoded_fmt_desc avd_av1_decoded_fmts[] = {
-	{
-		.fourcc = V4L2_PIX_FMT_NV12,
-		.image_fmt = AVD_IMG_FMT_420_8BIT,
-	},
-	{
-		.fourcc = V4L2_PIX_FMT_P010,
-		.image_fmt = AVD_IMG_FMT_420_10BIT,
-	},
-	{
-		.fourcc = V4L2_PIX_FMT_APPLE_AX12,
-		.image_fmt = AVD_IMG_FMT_420_8BIT,
-	},
-	{
-		.fourcc = V4L2_PIX_FMT_APPLE_AX03,
-		.image_fmt = AVD_IMG_FMT_420_10BIT,
-	},
-};
-
 static const struct avd_ctrl_desc avd_av1_ctrl_descs[] = {
 	{
 		.cfg.id = V4L2_CID_STATELESS_AV1_SEQUENCE,
@@ -528,6 +483,18 @@ static const struct avd_ctrl_desc avd_av1_ctrl_descs[] = {
 			.def = 1,
 		},
 	},
+	{
+		/* Kept by avd-av1.c, see update_dec_buf_info(). */
+		.cfg = {
+			.id = V4L2_CID_APPLE_AVD_AV1_REFRESH_UNUSED,
+			.name = "AV1 Refresh Frame Flags Unused",
+			.type = V4L2_CTRL_TYPE_BOOLEAN,
+			.flags = V4L2_CTRL_FLAG_READ_ONLY,
+			.max = 1,
+			.step = 1,
+			.def = 1,
+		},
+	},
 };
 
 static const struct avd_ctrls avd_av1_ctrls = {
@@ -548,9 +515,10 @@ static const struct avd_coded_fmt_desc avd_coded_fmts[] = {
 		},
 		.ctrls = &avd_hevc_ctrls,
 		.ops = &avd_hevc_fmt_ops,
-		.num_decoded_fmts = ARRAY_SIZE(avd_hevc_decoded_fmts),
+		.frame_ops = &avd_hevc_frame_ops,
+		.num_decoded_fmts = ARRAY_SIZE(avd_h264_hevc_decoded_fmts),
 		.subsystem_flags = VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF,
-		.decoded_fmts = avd_hevc_decoded_fmts,
+		.decoded_fmts = avd_h264_hevc_decoded_fmts,
 		.capability = AVD_CAPABILITY_HEVC,
 	},
 	{
@@ -565,8 +533,9 @@ static const struct avd_coded_fmt_desc avd_coded_fmts[] = {
 		},
 		.ctrls = &avd_h264_ctrls,
 		.ops = &avd_h264_fmt_ops,
-		.num_decoded_fmts = ARRAY_SIZE(avd_h264_decoded_fmts),
-		.decoded_fmts = avd_h264_decoded_fmts,
+		.frame_ops = &avd_h264_frame_ops,
+		.num_decoded_fmts = ARRAY_SIZE(avd_h264_hevc_decoded_fmts),
+		.decoded_fmts = avd_h264_hevc_decoded_fmts,
 		.subsystem_flags = VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF,
 		.capability = AVD_CAPABILITY_H264,
 	},
@@ -582,8 +551,9 @@ static const struct avd_coded_fmt_desc avd_coded_fmts[] = {
 		},
 		.ctrls = &avd_vp9_ctrls,
 		.ops = &avd_vp9_fmt_ops,
-		.num_decoded_fmts = ARRAY_SIZE(avd_vp9_decoded_fmts),
-		.decoded_fmts = avd_vp9_decoded_fmts,
+		.frame_ops = &avd_vp9_frame_ops,
+		.num_decoded_fmts = ARRAY_SIZE(avd_vp9_av1_decoded_fmts),
+		.decoded_fmts = avd_vp9_av1_decoded_fmts,
 		.capability = AVD_CAPABILITY_VP9,
 	},
 	{
@@ -598,8 +568,9 @@ static const struct avd_coded_fmt_desc avd_coded_fmts[] = {
 		},
 		.ctrls = &avd_av1_ctrls,
 		.ops = &avd_av1_fmt_ops,
-		.num_decoded_fmts = ARRAY_SIZE(avd_av1_decoded_fmts),
-		.decoded_fmts = avd_av1_decoded_fmts,
+		.frame_ops = &avd_av1_frame_ops,
+		.num_decoded_fmts = ARRAY_SIZE(avd_vp9_av1_decoded_fmts),
+		.decoded_fmts = avd_vp9_av1_decoded_fmts,
 		.capability = AVD_CAPABILITY_AV1,
 	},
 };
@@ -1183,6 +1154,9 @@ static void avd_buf_cleanup(struct vb2_buffer *vb)
 
 	wait_event(ctx->ref_wait, !READ_ONCE(buf->pins));
 	memset(&buf->comp, 0, sizeof(buf->comp));
+	kfree(buf->av1_cdfs);
+	buf->av1_cdfs = NULL;
+	avd_buf_free(ctx->dev, &buf->av1_seg);
 }
 
 static void avd_buf_queue(struct vb2_buffer *vb)
@@ -1222,6 +1196,9 @@ static int avd_start_streaming(struct vb2_queue *q, unsigned int count)
 	/* A new stream gets a fresh hardware error budget. */
 	ctx->hw_errors = 0;
 	ctx->broken = false;
+	ctx->frame_refused = false;
+	/* An H.264 stream can end on a slice that left no dependency. */
+	ctx->next_dep = AVD_DEP_PREV_DONE;
 
 	desc = ctx->coded_fmt_desc;
 	if (WARN_ON(!desc)) {
@@ -1298,6 +1275,8 @@ static void avd_stop_streaming(struct vb2_queue *q)
 		/* Drop a job table left over from a frame that never finished. */
 		kvfree(ctx->job.segments);
 		ctx->job.segments = NULL;
+		ctx->job.max = 0;
+		ctx->job.cap = 0;
 	} else {
 		/* vb2 forgets every CAPTURE timestamp after this returns. */
 		avd_ref_withdraw_all(ctx);
@@ -1359,6 +1338,38 @@ int avd_check_ix_grid(struct avd_ctx *ctx, u32 width, u32 height)
 		return -EINVAL;
 	}
 	return 0;
+}
+
+void avd_frame_run_init(struct avd_ctx *ctx, struct avd_frame *f,
+			struct avd_run *run)
+{
+	struct avd_decoded_buffer *dst;
+
+	memset(run, 0, sizeof(*run));
+
+	run->bufs.src = f->src;
+	run->bufs.dst = f->dst;
+
+	run->coded_in =
+		vb2_dma_contig_plane_dma_addr(&run->bufs.src->vb2_buf, 0);
+	run->y_out = vb2_dma_contig_plane_dma_addr(&run->bufs.dst->vb2_buf, 0);
+	run->uv_out = run->y_out +
+		      ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline *
+			      ctx->decoded_fmt.fmt.pix_mp.height;
+
+	run->comp_out = run->y_out + ctx->comp.start_offset;
+	ctx->decomp =
+		!avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat);
+
+	dst = vb2_to_avd_decoded_buf(&run->bufs.dst->vb2_buf);
+	memcpy(&dst->comp, &ctx->comp, sizeof(ctx->comp));
+
+	if (avd_fifo_size(ctx->decoded_fmt.fmt.pix_mp.width,
+			  ctx->decoded_fmt.fmt.pix_mp.height) > ctx->fifo_size)
+		run->setup_err = -EINVAL;
+
+	v4l2_m2m_buf_copy_metadata(run->bufs.src, run->bufs.dst);
+	avd_ref_publish(ctx, dst, run->bufs.src->vb2_buf.timestamp);
 }
 
 void avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)

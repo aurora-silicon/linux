@@ -131,7 +131,7 @@ trivial_gpustruct!(Stats);
 #[derive(Debug)]
 pub(crate) struct Info {
     pub(crate) block_ctl: GpuObject<BlockControl>,
-    pub(crate) counter: GpuObject<Counter>,
+    pub(crate) counter: Arc<GpuObject<Counter>>,
     pub(crate) page_list: GpuArray<u32>,
     pub(crate) block_list: GpuArray<u32>,
 }

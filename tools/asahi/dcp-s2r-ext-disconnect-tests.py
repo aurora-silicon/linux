@@ -24,9 +24,23 @@ ROOT = Path(__file__).resolve().parents[2]
 DCP = "drivers/gpu/drm/apple/dcp.c"
 
 MUTATIONS = {
+    "ignore-release-hold": (
+        "\t\t\tif (dcp_t8132_port_held_locked(dcp))\n\t\t\t\treturn -EBUSY;\n",
+        "",
+    ),
+    "skip-owed-release": (
+        "\t\t\tif (dcp->dptxport[0].release_owed) {",
+        "\t\t\tif (false && dcp->dptxport[0].release_owed) {",
+    ),
     # Old bug: route every s2r_ext pipe through dcp_external_disconnect().
     "always-external": (
+        "\t/* The connects are drained above: what they left unanswered goes first. */\n"
+        "\tsettle = ktime_add_ms(ktime_get(), DCP_V27_EXT_WITHDRAW_MS);\n"
+        "\tdcp_s2r_ext_dptx_settle(dcp, settle, \"before the withdrawal\");\n"
         "\tret = dcp_s2r_ext_disconnect(dcp);\n",
+        "\t/* The connects are drained above: what they left unanswered goes first. */\n"
+        "\tsettle = ktime_add_ms(ktime_get(), DCP_V27_EXT_WITHDRAW_MS);\n"
+        "\tdcp_s2r_ext_dptx_settle(dcp, settle, \"before the withdrawal\");\n"
         "\tret = dcp_external_disconnect(dcp, false);\n",
     ),
     # Cap firmware-27 HPD-low wait at 1 s instead of DCP_V27_EXT_WITHDRAW_MS.
@@ -94,7 +108,17 @@ typedef uint32_t u32;
 #define DCP_FIRMWARE_V_27_0 27
 #define DCP_FIRMWARE_H17P 17
 #define dev_warn(...) ((void)0)
-#define scoped_guard(kind, lock) for (int _once = (assert(!*(lock)), *(lock) = 1, 1); _once; *(lock) = 0, _once = 0)
+static int *mutex_enter(int *lock)
+{
+	assert(!*lock);
+	*lock = 1;
+	return lock;
+}
+static void mutex_exit(int **lock) { **lock = 0; }
+#define scoped_guard(kind, lock) \
+	for (bool once = true; once;) \
+		for (int *held __attribute__((cleanup(mutex_exit))) = mutex_enter(lock); \
+		     once; once = false)
 
 struct device { int unused; };
 struct completion { bool done; };
@@ -102,6 +126,7 @@ struct apple_epic_service { u32 port; };
 struct dptx_port {
 	struct apple_epic_service *service;
 	bool connected;
+	bool release_owed;
 };
 struct apple_dcp {
 	struct device *dev;
@@ -112,6 +137,8 @@ struct apple_dcp {
 	struct dptx_port dptxport[2];
 	bool retained_external;
 	bool typec_output;
+	bool t8132_fw27;
+	bool release_pending;
 	bool typec_cable_connected;
 	bool typec_crtc_off;
 	struct completion typec_iomfb_hpd_ready;
@@ -154,6 +181,20 @@ static void reset_mocks(struct apple_dcp *dcp)
 static void reinit_completion(struct completion *c) { c->done = false; }
 static bool dcp_is_retained_external(struct apple_dcp *dcp) { return dcp->retained_external; }
 static bool dcp_is_typec_output(struct apple_dcp *dcp) { return dcp->typec_output; }
+static bool dcp_t8132_fw27(struct apple_dcp *dcp) { return dcp->t8132_fw27; }
+static bool dcp_t8132_port_held_locked(struct apple_dcp *dcp)
+{
+	assert(dcp->hpd_mutex);
+	return dcp->release_pending;
+}
+static void dcp_t8132_settle_locked(struct apple_dcp *dcp) { assert(dcp->hpd_mutex); }
+static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
+{
+	assert(dcp->hpd_mutex);
+	note("R");
+	dcp->dptxport[port].release_owed = false;
+	return 0;
+}
 static bool dptx_service_available(struct dptx_port *p) { return p->service != NULL; }
 static void av_service_disconnect(struct apple_dcp *dcp) { (void)dcp; note("A"); }
 
@@ -364,6 +405,27 @@ int main(void)
 		assert(!dcp.dptxport[0].connected);
 	}
 
+	/* T8132 must keep firmware running if a release reply is pending. */
+	{
+		struct apple_dcp dcp = {
+			.dev = &dev,
+			.fw_compat = DCP_FIRMWARE_V_27_0,
+			.t8132_fw27 = true,
+			.release_pending = true,
+			.dptxport = { { .service = &svc0 } },
+		};
+		reset_mocks(&dcp);
+		assert(suspend_disconnect_call(&dcp) == -EBUSY);
+		assert(strcmp(trace, "") == 0);
+
+		/* A refused release is owed even when HPD is already low. */
+		dcp.release_pending = false;
+		dcp.dptxport[0].release_owed = true;
+		assert(suspend_disconnect_call(&dcp) == 0);
+		assert(strcmp(trace, "R") == 0);
+		assert(!dcp.dptxport[0].release_owed);
+	}
+
 	return 0;
 }
 """
@@ -380,7 +442,8 @@ def main():
         assert source.count(old) == 1, f"mutation {args.mutation!r} did not match once"
         source = source.replace(old, new, 1)
 
-    define = re.search(r"^#define DCP_V27_EXT_WITHDRAW_MS\t\d+$", source, re.M)
+    define = re.search(r"^#define DCP_V27_EXT_WITHDRAW_MS\t+\d+$",
+                       (ROOT / DCP).with_name("dcp-internal.h").read_text(), re.M)
     assert define, "missing DCP_V27_EXT_WITHDRAW_MS"
 
     suspend = function(source, "dcp_s2r_ext_suspend")

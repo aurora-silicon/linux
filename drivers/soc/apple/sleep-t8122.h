@@ -133,11 +133,6 @@ static const u32 t8122_ps_macos_off[] = {
 	0x268, 0x270, 0x2f8, 0x300, 0x308, 0x378, 0x380, 0x388, 0x390, 0x3b8,
 };
 
-static const u32 t8122_ps_aon_all[] = {
-	0x0, 0x58, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88,
-	0x90, 0x98, 0xa0, 0xa8, 0xb0, 0xb8, 0xc0, 0xc8,
-};
-
 static const u32 t8122_ps_wake_order[] = {
 	0xc00, 0x100, 0x110, 0x118, 0x120, 0x128, 0x130, 0x3f0,
 	0x3f8, 0x440, 0x448, 0x450, 0x458, 0x4a0, 0x400, 0x408,
@@ -226,6 +221,7 @@ static struct {
 		u32 lane_saved[ARRAY_SIZE(t8122_phy_ip_words)];
 	} apcie_port[T8122_APCIE_PORTS];
 	unsigned long apcie_failed;
+	u32 apcie_lane_cfg;	/* See sleep_apcie_lane_cfg() */
 	u32 apcie_axi_ports;	/* The AXI bridge's word with each port's bits */
 	u32 notify_saved[2];
 	bool notify_staged;
@@ -634,12 +630,16 @@ static void t8122_clean_state_poc(struct apple_sleep *s)
 	t8122_clean_range_slc((unsigned long)&t8122, (unsigned long)(&t8122 + 1));
 	if (s->mbox)
 		t8122_clean_range_slc((unsigned long)s->mbox, (unsigned long)(s->mbox + 1));
-	if (s->ps_commit && s->soc->ps_all.count)
+	if (s->ps_commit && s->ps_all.count)
 		t8122_clean_range_slc((unsigned long)s->ps_commit,
-				      (unsigned long)(s->ps_commit + s->soc->ps_all.count));
-	if (s->ps_aon_commit && s->soc->ps_aon_all.count)
+				      (unsigned long)(s->ps_commit + s->ps_all.count));
+	if (s->ps_aon_commit && s->ps_aon_all.count)
 		t8122_clean_range_slc((unsigned long)s->ps_aon_commit,
-				      (unsigned long)(s->ps_aon_commit + s->soc->ps_aon_all.count));
+				      (unsigned long)(s->ps_aon_commit + s->ps_aon_all.count));
+	/* Read from the ADT at the probe, so in memory, not in the image */
+	if (s->ps_aon_all.count)
+		t8122_clean_range_slc((unsigned long)s->ps_aon_all.offset,
+				      (unsigned long)(s->ps_aon_all.offset + s->ps_aon_all.count));
 	if (s->ps_on_saved && s->soc->ps_macos_on.count)
 		t8122_clean_range_slc((unsigned long)s->ps_on_saved,
 				      (unsigned long)(s->ps_on_saved + s->soc->ps_macos_on.count));
@@ -1125,6 +1125,8 @@ static void t8122_apcie_down(struct apple_sleep *s)
 		return;
 	}
 
+	t8122.apcie_lane_cfg = sleep_apcie_lane_cfg(t8122.apcie_rc, true, t8122.apcie_lane_cfg);
+
 	axi600 = t8122.apcie_axi + 0x600;
 	clk = t8122.apcie_clkgen + APCIE_CLK_CTRL;
 	ctrl = t8122.apcie_phy + APCIE_PHY_CTRL;
@@ -1430,7 +1432,7 @@ static int t8122_raise_apcie(struct apple_sleep *s)
 		if (t8122.apcie_port[i].saved)
 			writel(t8122.apcie_axi_ports, t8122.apcie_axi + 0x600);
 
-	writel(0, t8122.apcie_rc + APCIE_RC_ZERO);
+	writel(t8122.apcie_lane_cfg, t8122.apcie_rc + APCIE_RC_ZERO);
 
 	writel(0x239, t8122.apcie_clkgen + APCIE_CLK_CTRL);
 	writel(0x80000030, t8122.apcie_clkgen + APCIE_CLK_START);
@@ -1753,7 +1755,8 @@ static const struct apple_sleep_soc t8122_sleep_soc = {
 		.apcie_sys_gp = T8122_PS_ANS,
 	},
 	.ps_all = SLEEP_WORDS(t8122_ps_all),
-	.ps_aon_all = SLEEP_WORDS(t8122_ps_aon_all),
+	/* Every word the board's ADT marks in "ps-aon" (J433/J434 also have 0xc000-0xc050) */
+	.ps_adt = true,
 	.ps_wake_order = SLEEP_WORDS(t8122_ps_wake_order),
 	.ps_aon_wake_order = SLEEP_WORDS(t8122_ps_aon_wake_order),
 	.ps_macos_on = SLEEP_WORDS(t8122_ps_macos_on),

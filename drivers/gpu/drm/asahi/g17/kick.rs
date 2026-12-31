@@ -674,11 +674,14 @@ impl PreparedKick<'_> {
     }
 }
 
-impl Queue {
-    pub(crate) fn compute(alloc: &Allocator<'_>, id: Id) -> Result<Self> {
-        if id.engine != DataMaster::Compute {
-            return Err(EINVAL);
-        }
+/// Storage of a compute queue's kick ring, allocated before a QID is reserved for it.
+pub(crate) struct ComputeRing {
+    high: mmu::KernelMapping,
+    low: KernelObject,
+}
+
+impl ComputeRing {
+    pub(crate) fn new(alloc: &Allocator<'_>) -> Result<Self> {
         let low = alloc.lower(
             KICK_RING_SIZE,
             mmu::UAT_PGSZ as u64,
@@ -693,12 +696,24 @@ impl Queue {
             mmu::PROT_FW_SHARED_RW,
         )?;
         fence(Ordering::SeqCst);
-        Ok(Self {
+        Ok(Self { high, low })
+    }
+
+    pub(crate) fn map_client(&self, vm: &mmu::Vm) -> Result<mmu::KernelMapping> {
+        self.low.map_alias(vm, self.low.gpu_va(), CLIENT_KICK_PROT)
+    }
+}
+
+impl Queue {
+    /// Binds `ring` to the QID of `id`: stores only.
+    pub(crate) fn compute(ring: ComputeRing, id: Id) -> Self {
+        let ComputeRing { high, low } = ring;
+        Self {
             backing: Backing::Compute { high, low },
             id,
             timestamp: KickTimestamp::FIRST,
             previous: None,
-        })
+        }
     }
 
     /// Retired storage of a never-written ring is reused first. The returned view of the ring

@@ -3,7 +3,6 @@
  * Exactly one untagged request is in flight; invalid replies fail the epoch.
  */
 #include <linux/bits.h>
-#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/io.h>
@@ -86,6 +85,25 @@ static int pmp_vote_begin(struct pmp_power_vote *s, enum pmp_power_kind kind)
 		return s->error;
 	if (s->pending)
 		return -EBUSY;
+	s->pending = kind;
+	return 1;
+}
+
+/*
+ * As pmp_vote_begin() for a PMP that started anew: a vote held so far was given to
+ * the one before it, and is sent again. A refused request changes nothing.
+ */
+static int pmp_vote_begin_again(struct pmp_power_vote *s, enum pmp_power_kind kind)
+{
+	if (kind <= PMP_POWER_NONE || kind >= PMP_POWER_COUNT)
+		return -EINVAL;
+	if (s->provider_error)
+		return s->provider_error;
+	if (s->error)
+		return s->error;
+	if (s->pending)
+		return -EBUSY;
+	s->held[kind] = false;
 	s->pending = kind;
 	return 1;
 }
@@ -210,7 +228,6 @@ struct apple_pmp_display {
 	int (*send)(const void *, u64);
 	struct mutex request;
 	spinlock_t lock;
-	struct completion reply;
 	struct pmp_power_vote vote;
 	struct device_link *link[PMP_POWER_COUNT];
 	bool agx_table_valid;
@@ -270,7 +287,6 @@ struct apple_pmp_display *apple_pmp_display_register(struct device *dev,
 	p->agx_table_valid = !j713 || j713_agx_table(table, size);
 	mutex_init(&p->request);
 	spin_lock_init(&p->lock);
-	init_completion(&p->reply);
 	/* The bridge has no teardown: keep it and the PMP until reboot. */
 	__module_get(THIS_MODULE);
 	pm_runtime_get_noresume(dev);
@@ -293,23 +309,6 @@ void apple_pmp_display_fail(struct apple_pmp_display *p, int error)
 		p->vote.provider_error = error < 0 ? error : -EIO;
 	pmp_vote_fail(&p->vote, p->vote.provider_error);
 	spin_unlock_irqrestore(&p->lock, flags);
-	complete_all(&p->reply);
-}
-
-bool apple_pmp_display_receive(struct apple_pmp_display *p, u8 endpoint, u64 word)
-{
-	unsigned long flags;
-
-	if (!p || ((word >> 48) & 0xff) != 0x21)
-		return false; /* Normal registry traffic belongs to pmp-core.rs. */
-	spin_lock_irqsave(&p->lock, flags);
-	/* The waiter arbitrates timeout under this same lock. An accepted
-	 * reply must not be overwritten by the waiter reaching its deadline.
-	 */
-	pmp_vote_reply(&p->vote, endpoint, word);
-	spin_unlock_irqrestore(&p->lock, flags);
-	complete_all(&p->reply);
-	return true; /* This is a reply; never send an ACK for it. */
 }
 
 static struct apple_pmp_display *pmp_power_consumer(struct device *consumer,
@@ -409,7 +408,8 @@ static int pmp_power_check(struct device *consumer, enum pmp_power_kind kind, bo
 	return ret;
 }
 
-static int pmp_power_get(struct device *consumer, enum pmp_power_kind kind)
+/* With @retake the vote is sent again also if it counts as held. */
+static int pmp_power_get(struct device *consumer, enum pmp_power_kind kind, bool retake)
 {
 	struct apple_pmp_display *p = pmp_power_consumer(consumer, kind);
 	u64 request = kind == PMP_POWER_AGX ? PMP_AGX_REQUEST : PMP_DISP_REQUEST;
@@ -430,9 +430,7 @@ static int pmp_power_get(struct device *consumer, enum pmp_power_kind kind)
 		goto out;
 	}
 	spin_lock_irqsave(&p->lock, flags);
-	/* Reset before publishing pending: an immediate reply must not be lost. */
-	reinit_completion(&p->reply);
-	ret = pmp_vote_begin(&p->vote, kind);
+	ret = retake ? pmp_vote_begin_again(&p->vote, kind) : pmp_vote_begin(&p->vote, kind);
 	spin_unlock_irqrestore(&p->lock, flags);
 	if (ret <= 0)
 		goto out;
@@ -486,7 +484,6 @@ static int pmp_power_put(struct device *consumer, enum pmp_power_kind kind)
 		goto out;
 	}
 	spin_lock_irqsave(&p->lock, flags);
-	reinit_completion(&p->reply);
 	ret = pmp_vote_begin_release(&p->vote, kind);
 	spin_unlock_irqrestore(&p->lock, flags);
 	if (ret <= 0)
@@ -538,7 +535,7 @@ EXPORT_SYMBOL_GPL(apple_pmp_j713_display_check_release);
 
 int apple_pmp_j713_display_get(struct device *consumer)
 {
-	return apple_pmp_j713_board() ? pmp_power_get(consumer, PMP_POWER_DISP) : -ENODEV;
+	return apple_pmp_j713_board() ? pmp_power_get(consumer, PMP_POWER_DISP, false) : -ENODEV;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_j713_display_get);
 
@@ -550,6 +547,16 @@ EXPORT_SYMBOL_GPL(apple_pmp_j713_display_put);
 
 int apple_pmp_j713_gpu_get(struct device *consumer)
 {
-	return apple_pmp_j713_board() ? pmp_power_get(consumer, PMP_POWER_AGX) : -ENODEV;
+	return apple_pmp_j713_board() ? pmp_power_get(consumer, PMP_POWER_AGX, false) : -ENODEV;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_j713_gpu_get);
+
+/*
+ * The AGX vote for a PMP that started anew after a hibernation's power-off: the
+ * restored image has it as held, by a PMP session that is gone.
+ */
+int apple_pmp_j713_gpu_retake(struct device *consumer)
+{
+	return apple_pmp_j713_board() ? pmp_power_get(consumer, PMP_POWER_AGX, true) : -ENODEV;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_j713_gpu_retake);

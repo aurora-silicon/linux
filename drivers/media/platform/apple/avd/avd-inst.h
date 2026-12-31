@@ -97,8 +97,8 @@
 #define AVD_OP_DBLK			FIELD_PREP(GENMASK(31, 20), 0x2da)
 #define AVD_OP_DBLK_FLAG_SAO_CHROMA(v)	FIELD_PREP(BIT(6), !!(v))
 #define AVD_OP_DBLK_FLAG_SAO_LUMA(v)	FIELD_PREP(BIT(7), !!(v))
-#define AVD_OP_DBLK_OFF0(v)		FIELD_PREP(GENMASK(11, 8), v)
-#define AVD_OP_DBLK_OFF1(v)		FIELD_PREP(GENMASK(16, 12), v)
+#define AVD_OP_DBLK_OFF0(v)		FIELD_PREP(GENMASK(11, 8), (v) & 0xf)
+#define AVD_OP_DBLK_OFF1(v)		FIELD_PREP(GENMASK(15, 12), (v) & 0xf)
 #define AVD_OP_DBLK_FLAG_EN(v)		FIELD_PREP(BIT(16), !!(v))
 #define AVD_OP_DBLK_FLAG_FULL_EN(v)	FIELD_PREP(BIT(17), !!(v))
 #define AVD_OP_DBLK_FLAG_TILES_EN(v)	FIELD_PREP(BIT(18), !!(v))
@@ -175,15 +175,6 @@ static inline u32 avd_fifo_size(u32 width, u32 height)
 
 	size = (size + AVD_FIFO_ALIGN - 1) & ~(u64)(AVD_FIFO_ALIGN - 1);
 	return size > AVD_FIFO_MIN_SIZE ? size : AVD_FIFO_MIN_SIZE;
-}
-
-static inline u32 swrap(u32 x, u32 w)
-{
-	return x & (w - 1);
-}
-static inline bool boolify(u32 v)
-{
-	return !!(v);
 }
 
 static inline void push(struct avd_ctx *ctx, u32 inst)
