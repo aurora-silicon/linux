@@ -331,7 +331,7 @@ static int apple_isp_start_capture(struct apple_isp *isp)
 }
 
 /* The ANE endpoint's fallback bookkeeping (isp-ane.c) has no part in these paths. */
-static void isp_ane_stream_failed(struct apple_isp *isp)
+static void isp_ane_stream_failed(struct apple_isp *isp, int err)
 {
 }
 
