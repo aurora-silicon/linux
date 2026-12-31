@@ -52,9 +52,14 @@ struct apple_pwm {
  * turned on from off at a low duty it stays dark although the output runs
  * (linux#5932: 96/255 stays dark, 112/255 lights, and once lit any duty
  * keeps it lit). Such an output, "apple,enable-pulse" in the device tree,
- * starts at half duty for APPLE_PWM_ENABLE_PULSE_MS before its own duty.
+ * starts at half duty for APPLE_PWM_ENABLE_PULSE_US before its own duty.
+ * At 50 ms the bright flash is visible even at 26/255, and at 1 ms a
+ * brief flash is still visible at 2/255-3/255 (where 50% duty is 42-64x
+ * the target). 200 us eliminates the visible flash down to 2/255 while
+ * still giving 5 periods of margin at 25 kHz (on K114s, even a single
+ * shadowed 40 us period lit the logo).
  */
-#define APPLE_PWM_ENABLE_PULSE_MS	50
+#define APPLE_PWM_ENABLE_PULSE_US	200
 
 static bool apple_pwm_needs_enable_pulse(bool enable_pulse, bool driving,
 					 u64 on_cycles, u64 total_cycles)
@@ -109,7 +114,8 @@ static int apple_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 			       APPLE_PWM_CTRL_UPDATE,
 			       fpwm->base + APPLE_PWM_CTRL);
 			fpwm->enable_pulses++;
-			msleep(APPLE_PWM_ENABLE_PULSE_MS);
+			usleep_range(APPLE_PWM_ENABLE_PULSE_US,
+				     APPLE_PWM_ENABLE_PULSE_US + 50);
 		}
 
 		writel(on_cycles, fpwm->base + APPLE_PWM_ON_CYCLES);
