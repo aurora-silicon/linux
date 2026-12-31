@@ -60,6 +60,10 @@ def main():
                  'AVE_MCTF_BUFS', 'AVE_MCTF_IN_BUFS', 'AVE_MCTF_OUT_BUFS',
                  'AVE_MCTF_POOL_LENT', 'AVE_MCTF_POOL_READY'):
         code += re.search(r'^#define ' + name + r'\s+[^\n]+', header, re.M)[0] + '\n'
+    for name in ('AVE_6070_LOWRES_RESULTS',):
+        m = re.search(r'^#define ' + name + r'\s+[^\n]+', header, re.M)
+        if m:
+            code += m[0] + '\n'
     code += source((src / 'ave-regs.h').read_text())
     code += 'struct vb2_v4l2_buffer;\n'
     code += source((src / 'ave-cmp420.h').read_text())

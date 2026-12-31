@@ -404,7 +404,8 @@ struct ave_buf_req {
 };
 
 #define AVE_MAX_BUF_REQS \
-	(3 + 6 * AVE_MAX_REFS + 4 + 4 * AVE_NEIGHBOUR_SETS + \
+	(3 + 5 * AVE_MAX_REFS + AVE_6070_LOWRES_RESULTS + 4 + \
+	 4 * AVE_NEIGHBOUR_SETS + \
 	 2 * AVE_ENTROPY_SETS * AVE_TILE_BUFS + 4 + 4 * AVE_MAX_SLOTS)
 
 static int ave_buf_req_cmp(const void *a, const void *b)
@@ -450,6 +451,8 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 	unsigned int n = 0;
 	int ret = 0;
 
+	static_assert(AVE_6070_LOWRES_RESULTS >= AVE_MAX_REFS,
+		      "ref_d array must hold AVE_MAX_REFS entries");
 	r = kcalloc(AVE_MAX_BUF_REQS, sizeof(*r), GFP_KERNEL);
 	if (!r)
 		return -ENOMEM;
@@ -862,10 +865,11 @@ static void ave_sess_free_bufs(struct ave_dev *ave, struct ave_session *sess)
 		ave_free(ave, &sess->ref_a[i]);
 		ave_free(ave, &sess->ref_b[i]);
 		ave_free(ave, &sess->ref_c[i]);
-		ave_free(ave, &sess->ref_d[i]);
 		ave_free(ave, &sess->ref_e[i]);
 		ave_free(ave, &sess->ref_f[i]);
 	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(sess->ref_d); i++)
+		ave_free(ave, &sess->ref_d[i]);
 	ave_free(ave, &sess->mb);
 	for (unsigned int i = 0; i < 2; i++)
 		ave_free(ave, &sess->mb_extra[i]);
@@ -1061,8 +1065,9 @@ static void ave_sess_log_map(struct ave_dev *ave, struct ave_session *sess)
 		ave_log_buf(ave, "ref_a", i, &sess->ref_a[i]);
 		ave_log_buf(ave, "ref_b", i, &sess->ref_b[i]);
 		ave_log_buf(ave, "ref_c", i, &sess->ref_c[i]);
-		ave_log_buf(ave, "ref_d", i, &sess->ref_d[i]);
 	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(sess->ref_d); i++)
+		ave_log_buf(ave, "ref_d", i, &sess->ref_d[i]);
 	for (int set = 0; set < AVE_ENTROPY_SETS; set++)
 		for (int i = 0; i < AVE_TILE_BUFS; i++) {
 			ave_log_buf(ave, "tile", set * AVE_TILE_BUFS + i,

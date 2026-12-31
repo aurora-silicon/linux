@@ -60,8 +60,9 @@ static void ave_test_session(struct ave_session *sess, enum ave_codec codec,
 		ave_test_buf(&sess->ref_a[i], &index);
 		ave_test_buf(&sess->ref_b[i], &index);
 		ave_test_buf(&sess->ref_c[i], &index);
-		ave_test_buf(&sess->ref_d[i], &index);
 	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(sess->ref_d); i++)
+		ave_test_buf(&sess->ref_d[i], &index);
 	ave_test_buf(&sess->mb, &index);
 	for (unsigned int set = 0; set < AVE_NEIGHBOUR_SETS; set++) {
 		ave_test_buf(&sess->row_a[set], &index);
@@ -639,12 +640,17 @@ static void ave_6070_start_process_fields(struct kunit *test)
 			KUNIT_EXPECT_EQ(test,
 					get_unaligned_le32(start + sl->param_sets.size),
 					sess->param_sets.size);
-			for (unsigned int i = 0; i < AVE_6070_LOWRES_RESULTS; i++)
-				KUNIT_EXPECT_EQ(test,
-						get_unaligned_le64(start +
-								     sl->lfs_result.address +
-								     8 * i),
-						sess->ref_d[i].dma);
+			KUNIT_EXPECT_EQ(test, sl->lfs_result.entries,
+					AVE_6070_LOWRES_RESULTS);
+			for (unsigned int bank = 0; bank < sl->lfs_result.banks; bank++) {
+				u32 off = sl->lfs_result.address +
+					  bank * sl->lfs_result.bank_stride;
+
+				for (unsigned int i = 0; i < AVE_6070_LOWRES_RESULTS; i++)
+					KUNIT_EXPECT_EQ(test,
+							get_unaligned_le64(start + off + 8 * i),
+							sess->ref_d[i].dma);
+			}
 			KUNIT_EXPECT_EQ(test,
 					get_unaligned_le32(start + sl->fps.denominator), 1U);
 			KUNIT_EXPECT_EQ(test,
@@ -835,6 +841,11 @@ static void ave_6070_start_process_fields(struct kunit *test)
 			KUNIT_EXPECT_EQ(test, get_unaligned_le32(process + pl->force_key),
 					1U);
 			KUNIT_EXPECT_EQ(test, process[pl->first_process], 0U);
+			for (unsigned int i = 0; i < AVE_6070_LOWRES_RESULTS; i++)
+				KUNIT_EXPECT_EQ(test,
+						get_unaligned_le64(process +
+								   pl->lowres_results + 8 * i),
+						sess->ref_d[i].dma);
 			if (codec == AVE_CODEC_H264) {
 				KUNIT_EXPECT_EQ(test,
 						get_unaligned_le32(process + pl->avg_variance),
@@ -1482,6 +1493,8 @@ static void ave_6070_variants(struct kunit *test)
 	KUNIT_EXPECT_LE(
 		test, t->process_offset + AVE_IPC_PROC_BUFS * t->process_bytes,
 		t->smalloc_offset);
+	KUNIT_EXPECT_EQ(test, ave_layout_6070_11_1.max_sessions,
+			(u8)AVE_MAX_SESSIONS);
 	KUNIT_EXPECT_LE(test, t->smalloc_offset + t->smalloc_bytes,
 			t->ipc_bytes);
 	KUNIT_EXPECT_LE(test, t->smalloc_bytes,

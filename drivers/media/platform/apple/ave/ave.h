@@ -650,7 +650,7 @@ struct ave_frame_result {
 #define AVE_TILE_BUFS 8
 #define AVE_ENTROPY_SETS 4
 #define AVE_NEIGHBOUR_SETS 4
-#define AVE_6070_LOWRES_RESULTS 4
+#define AVE_6070_LOWRES_RESULTS 8
 #define AVE_6070_AVC_ENTROPY_TILES 2
 
 /* H.265 QpBdOffsetY/C for 10-bit (6 * (10 - 8)). */
@@ -678,7 +678,7 @@ struct ave_session {
 	struct ave_buf ref_b[AVE_MAX_REFS];
 	struct ave_buf ref_c[AVE_MAX_REFS];
 	size_t ref_c_meta;
-	struct ave_buf ref_d[AVE_MAX_REFS];
+	struct ave_buf ref_d[AVE_6070_LOWRES_RESULTS];
 	struct ave_buf ref_e[AVE_MAX_REFS];
 	struct ave_buf ref_f[AVE_MAX_REFS];
 	struct ave_buf mb;
