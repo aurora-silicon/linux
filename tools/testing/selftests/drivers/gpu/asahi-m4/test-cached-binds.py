@@ -35,7 +35,45 @@ mmu = (ASAHI / 'mmu.rs').read_text()
 life = (ASAHI / 'mmu/lifetime.rs').read_text()
 
 fixture = (ASAHI.parents[3] / 'tools/testing/selftests/drivers/gpu/asahi-m4/cached-binds.rs').read_text()
+# Exercise the driver's GL2 drain wrapper with a host stand-in for the monitor.
+fixture = fixture.replace('mod mem {', 'mod mem {\n    /* @drain */', 1)
+fixture += r'''
+mod pgtable {
+    pub fn gl2_active() -> bool { true }
+}
+static GL2_DIRTY: AtomicBool = AtomicBool::new(false);
+#[no_mangle]
+extern "C" fn asahi_gl2_uat_drain_if_dirty() {
+    GL2_DIRTY.store(false, Ordering::Relaxed);
+}
+
+#[test]
+fn contextless_unmaps_drain_gl2_even_without_a_tlb_invalidation() {
+    for (firmware, m4_adopted) in [(UatFirmware::Handoff, true),
+                                 (UatFirmware::Handoff, false),
+                                 (UatFirmware::PublishedRoots {}, false)] {
+        let roots = std::array::from_fn(|_| SlotTTBS { ttb0: AtomicU64::new(0) });
+        let mut inner = VmInner {
+            is_kernel: false, page_table: PageTable, slot: None, deferred_tlbi: None,
+            uat_inner: Arc::new(UatInner {
+                firmware, m4_adopted, shared: Mutex(StdMutex::new(UatShared(roots))),
+            }),
+        };
+        GL2_DIRTY.store(true, Ordering::Relaxed);
+        inner.invalidate_or_defer(PG, PG);
+        assert!(!GL2_DIRTY.load(Ordering::Relaxed), "immediate unmap left pages pinned");
+
+        inner.deferred_tlbi = Some(KVec::new());
+        GL2_DIRTY.store(true, Ordering::Relaxed);
+        inner.invalidate_or_defer(PG, PG);
+        assert!(GL2_DIRTY.load(Ordering::Relaxed), "batch drained before flush");
+        inner.flush_deferred_tlbi();
+        assert!(!GL2_DIRTY.load(Ordering::Relaxed), "flushed batch left pages pinned");
+    }
+}
+'''
 parts = {
+    'drain': fns((ASAHI / 'mem.rs').read_text(), 'tlbi_drain_gl2'),
     'state': item(life, 'struct State {'),
     'state_impl': item(life, 'impl State {'),
     'closed_object': item(life, 'struct ClosedObject {'),
