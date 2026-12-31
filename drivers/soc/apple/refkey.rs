@@ -301,7 +301,7 @@ impl SepData {
             }
             crate::der::encode_refkey_set(&items).ok()?
         };
-        let cout = match self.sks_send(self.sks_req_refkey(handle, &create_der)) {
+        let cout = match self.sks_send_refkey(self.sks_req_refkey(handle, &create_der)) {
             Some(out) => out,
             None => {
                 dev_warn_ratelimited!(self.dev, "sks: ref-key create got no usable reply\n");
@@ -1098,7 +1098,7 @@ impl SepData {
         items.push((b"d", RV::Octets(sealed)), GFP_KERNEL).ok()?;
         items.push((b"rk", RV::Der(refkey_blob)), GFP_KERNEL).ok()?;
         let der = crate::der::encode_refkey_set(&items).ok()?;
-        let out = self.sks_send(self.sks_req_refkey(handle.value(), &der))?;
+        let out = self.sks_send_refkey(self.sks_req_refkey(handle.value(), &der))?;
         if out.reply.status != 0 {
             dev_info_refusal!(
                 self.dev,
