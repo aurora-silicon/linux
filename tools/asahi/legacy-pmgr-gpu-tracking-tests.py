@@ -564,6 +564,7 @@ impl ClpcCap {{
 
 struct FakeGpuManager {{
     clpc: Option<ClpcCap>,
+    cooling: Option<ClpcCap>,
     crashed: AtomicBool,
     queued_jobs: AtomicU32,
     pmgr_active_jobs: AtomicU32,
@@ -576,6 +577,7 @@ impl FakeGpuManager {{
     fn new() -> Arc<Self> {{
         Arc::new(Self {{
             clpc: Some(ClpcCap {{ active: AtomicBool::new(false), before_idle: Mutex::new(None) }}),
+            cooling: Some(ClpcCap {{ active: AtomicBool::new(false), before_idle: Mutex::new(None) }}),
             crashed: AtomicBool::new(false),
             queued_jobs: AtomicU32::new(0),
             pmgr_active_jobs: AtomicU32::new(0),
@@ -640,6 +642,9 @@ impl FakeGpuManager {{
     fn clpc_active(&self) -> bool {{
         self.clpc.as_ref().unwrap().active.load(Ordering::SeqCst)
     }}
+    fn cooling_active(&self) -> bool {{
+        self.cooling.as_ref().unwrap().active.load(Ordering::SeqCst)
+    }}
 }}
 
 fn test_clpc_activity_follows_active_jobs() {{
@@ -649,11 +654,14 @@ fn test_clpc_activity_follows_active_jobs() {{
     let second = mgr.acquire_pmgr_busy().unwrap();
     drop(first);
     assert!(mgr.clpc_active(), "a job is still on the GPU");
+    assert!(mgr.cooling_active(), "cooling must still see the GPU active");
     drop(second);
     assert!(!mgr.clpc_active());
+    assert!(!mgr.cooling_active());
     PMGR_NEXT_ERR.store(ENODEV.0, Ordering::SeqCst);
     assert!(mgr.acquire_pmgr_busy().is_err());
     assert!(!mgr.clpc_active(), "a failed start must not leave the GPU reported busy");
+    assert!(!mgr.cooling_active(), "a failed start must not leave cooling reported busy");
     // A job that starts between the last one's end and its idle report stays reported.
     let started = Arc::new(Mutex::new(None));
     let (other, slot) = (mgr.clone(), started.clone());

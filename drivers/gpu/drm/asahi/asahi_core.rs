@@ -10,6 +10,7 @@ mod bind_tables;
 mod buffer;
 mod channel;
 mod cleanup;
+mod cooling;
 mod debug;
 mod driver;
 #[path = "../aurora/fw_compat.rs"]

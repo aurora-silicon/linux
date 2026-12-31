@@ -132,6 +132,14 @@ ASAHI_TESTS = {
     'drm-feature-bits-tests.py': [([], PASS)] + mutations(
         '--mutation', ('aurora-bit33-collision', 'asahi-enum-macro-collision',
                        'out-of-range', 'nonsingle-bit'), []),
+    'asahi-legacy-cooling-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-cooling-unregister',
+                                   'gate-stats-on-export',
+                                   'ignore-cooling-in-ceiling',
+                                   'allow-nonmonotonic-table',
+                                   'drop-idle-decay',
+                                   'round-up-power-to-state',
+                                   'clobber-sample-owner'), out()),
     'agx-coexistence-tests.py': [([], PASS)],
     'amdgpu-vcn-rlc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-vcn-header-bounds', 'drop-rlc-csb-enomem'), out()),
