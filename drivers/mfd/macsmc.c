@@ -2259,7 +2259,7 @@ static const struct apple_sleep_smc_saved_ops apple_smc_saved_ops = {
  * transport is the saved lane: no scheduler, jiffies, IRQ worker or SRAM reuse
  * is needed after the peer stops. Unrelated notifications are retained until
  * resume, except on gen 1, whose are drained once the AP's power-down is
- * answered.
+ * answered. With one retained this returns 1, as .commit_notice does.
  */
 static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 {
@@ -2300,7 +2300,7 @@ static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 		goto out;
 	mdelay(SMC_SLEEP_ARM_MS);
 	smc->ap_notified = true;
-	ret = apple_rtkit_m5_saved_ap_power(smc->rtk, false, sent, ack);
+	ret = apple_smc_saved_ap_idle(smc, sent, ack);
 	if (!ret) {
 		/* Gen 1: what the SMC posted with its answer, out of the mailbox first */
 		if (apple_sleep_smc_gen1_keys())
@@ -2309,7 +2309,7 @@ static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 	}
 out:
 	smc->saved_notice_error = ret;
-	return ret;
+	return ret ?: apple_smc_saved_event(smc);
 }
 
 static int apple_smc_sleep_saved_write_u32(void *data, u32 key, u32 value)
