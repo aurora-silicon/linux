@@ -5559,7 +5559,8 @@ static void dcp_note_edid(struct apple_connector *connector, const struct drm_ed
  * before the first), the size of its mode list, the published EDID's maker, product and CRC,
  * and the mode. Printed once per connection and again when any of it changes, so that a
  * display that returns from a sleep with another link, list or mode shows in the log.
- * Only for a processor whose hardware description asks for it (T6050's external ones).
+ * Only for a processor whose hardware description asks for it (T6050's and T8152's external
+ * ones).
  */
 void dcp_link_report(struct apple_dcp *dcp, const struct drm_display_mode *mode)
 {
