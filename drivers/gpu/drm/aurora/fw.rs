@@ -142,7 +142,7 @@ use self::pm::{
 };
 pub(crate) use self::recovery::{
     sksm_recovery_phase_off, restart_blamed_qid, HeadWatch, sksm_allowance_ms, ProgressWatch,
-    SksmWatch, SksmWedgeTracker, FailedHead,
+    SksmWatch, SksmWedgeTracker, FailedHead, GoneHeads,
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::recovery::{
@@ -517,10 +517,11 @@ pub(crate) struct SlotEntry {
 impl SlotEntry {
     /// The caller holds the slots lock across the idle check and removal. A graph being
     /// quarantined has no more submitters, but its pending stamps can still retire in IRQ. Work
-    /// the watchdog failed keeps its entry too: it holds up other VMs until it is off the GPU.
+    /// the watchdog failed keeps its entry too: it holds up other VMs until it is off the GPU, and
+    /// `gone` remembers it for a while after that.
     pub(crate) fn detach(
         entry: &mut Option<Self>, ev: u32, active: &ActiveSlotMask, aliases: &AuxSlotAliases,
-        mode: SlotFinish,
+        gone: &mut GoneHeads, now: u64, mode: SlotFinish,
     ) -> Option<Self> {
         let e = entry.as_ref()?;
         if matches!(mode, SlotFinish::IfIdle) && (e.slot.in_flight() != 0 || e.failed.is_some()) {
@@ -529,6 +530,7 @@ impl SlotEntry {
         active.clear(ev);
         let ent = entry.take()?;
         aliases.clear_for(ent.aux_qid, ev);
+        gone.keep(&ent, now);
         Some(ent)
     }
 
@@ -829,6 +831,9 @@ pub(crate) struct Firmware {
     event7_logged: AtomicBool,
     #[pin]
     slots: SpinLockIrq<KBox<[Option<SlotEntry>; MAX_QIDS as usize]>>,
+    /// Taken inside `slots`.
+    #[pin]
+    gone_heads: SpinLockIrq<GoneHeads>,
     active_slots: ActiveSlotMask,
     aux_slot_aliases: AuxSlotAliases,
     #[pin]
@@ -1003,7 +1008,8 @@ impl Firmware {
         let (ent, idle) = {
             let mut slots = self.slots.lock();
             let ent = SlotEntry::detach(
-                &mut slots[ev as usize], ev, &self.active_slots, &self.aux_slot_aliases, mode,
+                &mut slots[ev as usize], ev, &self.active_slots, &self.aux_slot_aliases,
+                &mut self.gone_heads.lock(), crate::fence::now_ns(), mode,
             );
             (ent, slots[ev as usize].as_ref().is_some_and(|e| e.slot.in_flight() == 0))
         };
@@ -1190,6 +1196,9 @@ impl Firmware {
                     user_stamp_cpu, asid, aux_qid, reg_gen, watch, tiling_seen,
                     head: HeadWatch::default(), failed: None,
                 });
+                if let Some(old) = old.as_ref() {
+                    self.gone_heads.lock().keep(old, crate::fence::now_ns());
+                }
                 if alias_aux {
                     self.aux_slot_aliases.set(aux_qid, ev);
                 }

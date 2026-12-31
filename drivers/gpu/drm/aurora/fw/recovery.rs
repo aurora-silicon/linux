@@ -135,21 +135,56 @@ pub(crate) struct HeadWatch {
 /// then it holds up other VMs' younger work as before.
 #[derive(Clone, Copy)]
 pub(crate) struct FailedHead {
+    asid: u32,
     /// The oldest publication that was failed.
     published: u64,
     /// The newest stamp that was failed, and the reset generation it was failed in.
     stamp: u64,
     rgen: u64,
-    /// When it was first seen off the GPU, 0 before.
-    gone_at: u64,
+    /// When it was first seen off the GPU.
+    gone_at: Option<u64>,
+}
+
+impl FailedHead {
+    /// Whether younger work of other VMs is excused for it: it is on the GPU, or left it less than
+    /// a poll ago, so that they get a poll with the GPU free.
+    fn holds(&self, now: u64) -> bool {
+        self.gone_at.is_none_or(|at| now.saturating_sub(at) < SKSM_POLL_NS)
+    }
+}
+
+/// Failed work whose slot is released, one entry per VM. A graph leaves quarantine in the same pass
+/// that sees its kill, so the poll that waiting work gets after it must outlive the slot entry.
+#[derive(Default)]
+pub(crate) struct GoneHeads([Option<FailedHead>; 8]);
+
+impl GoneHeads {
+    /// Takes over what `old`, an entry that is removed or replaced, knows about failed work. A slot
+    /// is only given up once the GPU is done with it, so work not seen gone before is gone `now`.
+    pub(crate) fn keep(&mut self, old: &SlotEntry, now: u64) {
+        let Some(mut f) = old.failed.filter(|f| f.holds(now)) else { return; };
+        f.gone_at = f.gone_at.or(Some(now));
+        // The entry of the same VM, else a free one, else the one that is gone the longest.
+        let Some(entry) = self.0.iter_mut()
+            .min_by_key(|h| h.map(|h| (h.asid != f.asid, h.gone_at)).unwrap_or((true, None)))
+        else { return; };
+        if let Some(h) = entry.filter(|h| h.asid == f.asid && h.holds(now)) {
+            f.published = f.published.min(h.published);
+            f.gone_at = f.gone_at.max(h.gone_at);
+        }
+        *entry = Some(f);
+    }
 }
 
 impl SlotEntry {
     /// Fails everything pending on this slot for the watchdog.
     pub(crate) fn time_out(&mut self, err: Error, rgen: u64) {
         if let Some(published) = self.slot.head_published() {
-            let stamp = self.slot.current_stamp();
-            self.failed = Some(FailedHead { published, stamp, rgen, gone_at: 0 });
+            let published = self.failed.filter(|f| f.gone_at.is_none())
+                .map_or(published, |f| f.published.min(published));
+            self.failed = Some(FailedHead {
+                asid: self.asid, published, stamp: self.slot.current_stamp(), rgen, gone_at: None,
+            });
         }
         self.slot.time_out_all(err);
     }
@@ -157,28 +192,27 @@ impl SlotEntry {
     /// Notes when the failed work left the GPU: its last stamp landed, the kill of its context is
     /// done, or the GPU restarted.
     pub(crate) fn settle_failed(&mut self, now: u64, hw_stamp: u64, killed: bool, rgen: u64) {
-        let Some(f) = self.failed.as_mut().filter(|f| f.gone_at == 0) else { return; };
+        let Some(f) = self.failed.as_mut().filter(|f| f.gone_at.is_none()) else { return; };
         let ahead = (hw_stamp as u32).wrapping_sub(f.stamp as u32) & 0x00ff_ffff;
-        if ahead < 0x0080_0000 || killed || rgen != f.rgen { f.gone_at = now; }
+        if ahead < 0x0080_0000 || killed || rgen != f.rgen { f.gone_at = Some(now); }
     }
 }
 
 /// Renews `head`, the command `own` of VM `asid`, while another VM's older failed work can still
-/// hold it up: work that is on the GPU, or left it less than `poll_ns` ago, so that `own` gets a
-/// poll with the GPU free. It counts as a deferral, so that work which hangs itself, or waits for a
-/// command that is never killed, still fails. Returns that other VM too.
+/// hold it up. It counts as a deferral, so that work which hangs itself, or waits for a command
+/// that is never killed, still fails. Returns that other VM too.
 pub(crate) fn sksm_renewal_behind_failed(
-    head: &mut HeadWatch, slots: &[Option<SlotEntry>], asid: u32, own: u64, now: u64, poll_ns: u64,
+    head: &mut HeadWatch, slots: &[Option<SlotEntry>], gone: &GoneHeads, asid: u32, own: u64,
+    now: u64,
 ) -> Option<(Renewal, u32)> {
     if head.deferrals >= SKSM_MAX_RENEWALS { return None; }
-    let (_, blocker) = slots.iter().flatten().filter(|o| o.asid != asid)
-        .filter_map(|o| Some((o.failed?, o.asid)))
-        .filter(|(f, _)| f.published < own)
-        .filter(|(f, _)| f.gone_at == 0 || now.saturating_sub(f.gone_at) < poll_ns)
-        .min_by_key(|(f, _)| f.published)?;
+    let listed = slots.iter().flatten().filter_map(|o| o.failed);
+    let blocker = Iterator::chain(listed, gone.0.iter().flatten().copied())
+        .filter(|f| f.asid != asid && f.published < own && f.holds(now))
+        .min_by_key(|f| f.published)?;
     head.deferrals += 1;
     head.from_shared = true;
-    Some((Renewal::BehindFailed, blocker))
+    Some((Renewal::BehindFailed, blocker.asid))
 }
 
 impl HeadWatch {
@@ -528,6 +562,8 @@ struct SksmTimeout {
 const SKSM_WATCHDOG_KILL: u64 = 1 << 63;
 
 const SKSM_POLL_MS: u32 = 2000;
+
+const SKSM_POLL_NS: u64 = SKSM_POLL_MS as u64 * 1_000_000;
 
 const SKSM_DEFAULT_ALLOWANCE_MS: u32 = SKSM_POLL_MS;
 
@@ -1468,7 +1504,8 @@ impl Firmware {
     pub(super) fn settle_failed_heads(&self) {
         let (now, rgen) = (crate::fence::now_ns(), self.reset_generation());
         let mut slots = self.slots.lock();
-        for e in slots.iter_mut().flatten().filter(|e| e.failed.is_some_and(|f| f.gone_at == 0)) {
+        let on_gpu = |e: &&mut SlotEntry| e.failed.is_some_and(|f| f.gone_at.is_none());
+        for e in slots.iter_mut().flatten().filter(on_gpu) {
             let killed = e.watch.as_ref().and_then(|w| w.sksm.as_ref())
                 .is_some_and(|w| self.was_cookie_killed(w.ctx.kill_cookie()));
             let hw_stamp = Self::completion_stamp(e);
@@ -1483,7 +1520,7 @@ impl Firmware {
         facts: RetireFacts,
     ) -> SksmHead {
         const NS_PER_MS: u64 = 1_000_000;
-        let poll_ns = u64::from(SKSM_POLL_MS) * NS_PER_MS;
+        let poll_ns = SKSM_POLL_NS;
         let live = |at: u64| at != 0 && now.saturating_sub(at) < SKSM_LIVENESS_NS;
         let Some(e) = slots[i].as_ref() else { return SksmHead::Idle; };
         let Some(since) = e.slot.progress_since() else {
@@ -1553,7 +1590,7 @@ impl Firmware {
                 &mut head, at_head_ms, allowance, long, shared, blocker.map(|(_, inside)| inside),
             ).or_else(|| {
                 let (why, b) = sksm_renewal_behind_failed(
-                    &mut head, &slots[..], asid, own, now, poll_ns,
+                    &mut head, &slots[..], &self.gone_heads.lock(), asid, own, now,
                 )?;
                 blocker_asid = Some(b);
                 Some(why)
