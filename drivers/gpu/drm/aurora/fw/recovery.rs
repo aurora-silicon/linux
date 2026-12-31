@@ -126,6 +126,7 @@ pub(crate) struct HeadWatch {
     pub(crate) from_shared: bool,
     pub(crate) shared: u8,
     pub(crate) deferrals: u8,
+    pub(crate) behind_failed: u8,
     pub(crate) excused: u32,
     pub(crate) execution: u8,
 }
@@ -199,18 +200,19 @@ impl SlotEntry {
 }
 
 /// Renews `head`, the command `own` of VM `asid`, while another VM's older failed work can still
-/// hold it up. It counts as a deferral, so that work which hangs itself, or waits for a command
-/// that is never killed, still fails. Returns that other VM too.
+/// hold it up. This has a limit, so that work which hangs itself, or waits for a command that is
+/// never killed, still fails. The limit is not the one of the deferrals, so that work which waited
+/// those out before the failure is renewed too. Returns that other VM as well.
 pub(crate) fn sksm_renewal_behind_failed(
     head: &mut HeadWatch, slots: &[Option<SlotEntry>], gone: &GoneHeads, asid: u32, own: u64,
     now: u64,
 ) -> Option<(Renewal, u32)> {
-    if head.deferrals >= SKSM_MAX_RENEWALS { return None; }
+    if head.behind_failed >= SKSM_MAX_RENEWALS { return None; }
     let listed = slots.iter().flatten().filter_map(|o| o.failed);
     let blocker = Iterator::chain(listed, gone.0.iter().flatten().copied())
         .filter(|f| f.asid != asid && f.published < own && f.holds(now))
         .min_by_key(|f| f.published)?;
-    head.deferrals += 1;
+    head.behind_failed += 1;
     head.from_shared = true;
     Some((Renewal::BehindFailed, blocker.asid))
 }
@@ -219,7 +221,7 @@ impl HeadWatch {
     pub(crate) fn account(&self) -> crate::fence::WatchAccount {
         crate::fence::WatchAccount {
             origin: self.origin, shared: self.shared, deferrals: self.deferrals,
-            excused: self.excused, execution: self.execution,
+            behind_failed: self.behind_failed, excused: self.excused, execution: self.execution,
         }
     }
 }
@@ -235,6 +237,7 @@ pub(crate) fn sksm_head_watch(
         head.replayed = true;
         head.shared = a.shared;
         head.deferrals = a.deferrals;
+        head.behind_failed = a.behind_failed;
         head.excused = a.excused;
         head.execution = a.execution;
     }
@@ -554,6 +557,7 @@ struct SksmTimeout {
     allowance_ms: u32,
     shared: u8,
     deferrals: u8,
+    behind_failed: u8,
     excused: u32,
     failed_commands: usize,
     failed_render_mask: u128,
@@ -1611,7 +1615,8 @@ impl Firmware {
                 Some(SksmTimeout {
                     asid, ev: i as u32, render: w.is_some_and(|w| w.render), at_head_ms,
                     allowance_ms: allowance, shared: head.shared, deferrals: head.deferrals,
-                    excused: head.excused, failed_commands: 0, failed_render_mask: 0,
+                    behind_failed: head.behind_failed, excused: head.excused, failed_commands: 0,
+                    failed_render_mask: 0,
                 })
             }
         };
@@ -1689,11 +1694,11 @@ impl Firmware {
             Renewal::BehindFailed => "behind another VM's failed command",
         };
         dev_info!(dev,
-            "watchdog renewed a {} command of asid {} (QID {}): {} (blocker asid {}); at the head {} ms, allowance {} ms, sharing renewals {}/{}, deferrals {}/{}, excused {}/{}\n",
+            "watchdog renewed a {} command of asid {} (QID {}): {} (blocker asid {}); at the head {} ms, allowance {} ms, sharing renewals {}/{}, deferrals {}/{}, behind failed work {}/{}, excused {}/{}\n",
             if render { "render" } else { "compute" }, asid, qid, reason,
             blocker.map_or(-1, i64::from), at_head_ms, allowance_ms,
             head.shared, SKSM_SHARED_RENEWALS, head.deferrals, SKSM_MAX_RENEWALS,
-            head.excused, SKSM_EXCUSE_LIMIT,
+            head.behind_failed, SKSM_MAX_RENEWALS, head.excused, SKSM_EXCUSE_LIMIT,
         );
     }
 
@@ -1704,10 +1709,10 @@ impl Firmware {
         let dev = self.dev();
         if let Some(dev) = dev {
             dev_warn!(dev,
-                "watchdog gave up on a {} command of asid {} (QID {}): at the head {} ms, allowance {} ms, sharing renewals {}/{}, deferrals {}/{}, excused {}/{}\n",
+                "watchdog gave up on a {} command of asid {} (QID {}): at the head {} ms, allowance {} ms, sharing renewals {}/{}, deferrals {}/{}, behind failed work {}/{}, excused {}/{}\n",
                 if t.render { "render" } else { "compute" }, t.asid, t.ev, t.at_head_ms,
                 t.allowance_ms, t.shared, SKSM_SHARED_RENEWALS, t.deferrals, SKSM_MAX_RENEWALS,
-                t.excused, SKSM_EXCUSE_LIMIT,
+                t.behind_failed, SKSM_MAX_RENEWALS, t.excused, SKSM_EXCUSE_LIMIT,
             );
             dev_warn!(dev,
                 "GPU work of a client failed (ETIMEDOUT, asid {}, {} commands in flight); the client sees a lost device\n",

@@ -878,6 +878,7 @@ pub(crate) struct WatchAccount {
     pub(crate) origin: u64,
     pub(crate) shared: u8,
     pub(crate) deferrals: u8,
+    pub(crate) behind_failed: u8,
     pub(crate) excused: u32,
     pub(crate) execution: u8,
 }

@@ -362,7 +362,7 @@ mod suite {
         ok!(slots[0].as_mut().ok_or(EINVAL)).time_out(ETIMEDOUT, 0);
         eqs!(game.head_published() => None, game.in_flight() => 0);
         let mut h = new_head();
-        eqs!(poll(&slots, &gone, &mut h, frame, 2005) => held, h.deferrals => 1);
+        eqs!(poll(&slots, &gone, &mut h, frame, 2005) => held, h.behind_failed => 1);
         checks!(h.from_shared);
 
         /* An older frame, and the failed VM itself, do not wait for it. */
@@ -385,20 +385,28 @@ mod suite {
         ok!(detach(&mut slots[0], &mut gone, 7001, SlotFinish::Always).ok_or(EINVAL));
         checks!(slots[0].is_none());
         eqs!(poll(&slots, &gone, &mut new_head(), frame - 1, 8005) => None,
-            poll(&slots, &gone, &mut h, frame, 8005) => held, h.deferrals => 4,
+            poll(&slots, &gone, &mut h, frame, 8005) => held, h.behind_failed => 4,
             poll(&slots, &gone, &mut new_head(), frame + 1, 8999) => held,
             poll(&slots, &gone, &mut h, frame, 10_005) => None,
             poll(&slots, &gone, &mut new_head(), frame + 1, 10_005) => None);
 
-        /* Without a kill the grace ends after eight polls. */
+        /* Without a kill the grace ends after eight polls. They are counted on their own: a frame
+         * that waited all its deferrals out before the failure gets them too, and a restart does
+         * not give them again. */
         let (game, mut h) = (stamp_slot!(65), new_head());
         let (_hung, hung_stamp) = ok!(game.push(false));
+        for n in 0..9 {
+            let why = if n < 8 { Renewal::Deferred } else { Renewal::Waiting };
+            eqs!(sksm_renewal(&mut h, 2000 + n, 2000, false, false, Some(false)) => Some(why));
+        }
         slots[0] = Some(SlotEntry::for_vm_test(game.clone(), GAME));
         ok!(slots[0].as_mut().ok_or(EINVAL)).time_out(ETIMEDOUT, 0);
         for n in 0..8 {
             eqs!(poll(&slots, &gone, &mut h, u64::MAX, 20_005 + n * 2000) => held);
         }
-        eqs!(poll(&slots, &gone, &mut h, u64::MAX, 36_005) => None);
+        eqs!((h.deferrals, h.behind_failed) => (8, 8),
+            watch(0, Some(h.account()), POLL).behind_failed => 8,
+            poll(&slots, &gone, &mut h, u64::MAX, 36_005) => None);
 
         /* Work that finished after all, or that a restart took, left the GPU as well. */
         for (stamp, rgen) in [(hung_stamp, 0), (hung_stamp - 1, 1)] {
