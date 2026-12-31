@@ -16,6 +16,7 @@ struct hci_sync_kunit_priv {
 	unsigned int close_calls;
 	struct sk_buff *send_rsp;
 	struct completion *send_entered;
+	struct completion sent;
 	bool complete_on_send;
 	unsigned int create_conn_calls;
 	int connect_status;
@@ -551,19 +552,41 @@ static void hci_sync_kunit_connect_cfm(struct hci_conn *conn, u8 status)
 	priv->connect_status = status;
 }
 
+static bdaddr_t hci_sync_kunit_dst = { { 6, 5, 4, 3, 2, 1 } };
+
 static int hci_sync_kunit_connect_acl(struct hci_dev *hdev, u16 timeout)
 {
-	bdaddr_t dst = { { 6, 5, 4, 3, 2, 1 } };
 	struct hci_conn *conn;
 
 	hci_dev_lock(hdev);
-	conn = hci_connect_acl(hdev, &dst, BT_SECURITY_LOW, HCI_AT_NO_BONDING,
-			       CONN_REASON_L2CAP_CHAN, timeout);
+	conn = hci_connect_acl(hdev, &hci_sync_kunit_dst, BT_SECURITY_LOW,
+			       HCI_AT_NO_BONDING, CONN_REASON_L2CAP_CHAN,
+			       timeout);
 	if (!IS_ERR(conn))
 		conn->connect_cfm_cb = hci_sync_kunit_connect_cfm;
 	hci_dev_unlock(hdev);
 
 	return PTR_ERR_OR_ZERO(conn);
+}
+
+/* A powered BR/EDR controller that is set up for sleep */
+static struct hci_dev *
+hci_sync_kunit_suspended_dev(struct kunit *test,
+			     struct hci_sync_kunit_priv **priv)
+{
+	struct hci_dev *hdev = hci_sync_kunit_alloc_dev(test, priv);
+
+	hci_sync_kunit_mark_up(hdev);
+	hci_dev_set_flag(hdev, HCI_BREDR_ENABLED);
+	hdev->acl_mtu = 1021;
+	init_completion(&(*priv)->sent);
+	(*priv)->send_entered = &(*priv)->sent;
+	(*priv)->connect_status = -1;
+
+	KUNIT_ASSERT_EQ(test, hci_suspend_dev(hdev), 0);
+	KUNIT_ASSERT_TRUE(test, hdev->suspended);
+
+	return hdev;
 }
 
 /*
@@ -574,23 +597,13 @@ static int hci_sync_kunit_connect_acl(struct hci_dev *hdev, u16 timeout)
  */
 static void hci_connect_acl_while_suspended_test(struct kunit *test)
 {
-	DECLARE_COMPLETION_ONSTACK(sent);
 	struct hci_sync_kunit_priv *priv;
-	struct hci_dev *hdev = hci_sync_kunit_alloc_dev(test, &priv);
+	struct hci_dev *hdev = hci_sync_kunit_suspended_dev(test, &priv);
 	unsigned long start, resume_time;
-
-	hci_sync_kunit_mark_up(hdev);
-	hci_dev_set_flag(hdev, HCI_BREDR_ENABLED);
-	hdev->acl_mtu = 1021;
-	priv->send_entered = &sent;
-	priv->connect_status = -1;
-
-	KUNIT_ASSERT_EQ(test, hci_suspend_dev(hdev), 0);
-	KUNIT_ASSERT_TRUE(test, hdev->suspended);
 
 	/* The device does not answer: nothing completes the command. */
 	KUNIT_ASSERT_EQ(test, hci_sync_kunit_connect_acl(hdev, 2 * HZ), 0);
-	if (!wait_for_completion_timeout(&sent, HZ / 5))
+	if (!wait_for_completion_timeout(&priv->sent, HZ / 5))
 		flush_work(&hdev->cmd_sync_work);
 
 	start = jiffies;
@@ -608,13 +621,67 @@ static void hci_connect_acl_while_suspended_test(struct kunit *test)
 	priv->create_conn_calls = 0;
 	KUNIT_EXPECT_EQ(test, hci_sync_kunit_connect_acl(hdev, HZ / 10), 0);
 	flush_work(&hdev->cmd_sync_work);
+	flush_work(&hdev->cmd_work);
 	KUNIT_EXPECT_EQ(test, priv->create_conn_calls, 1U);
 
 	hci_dev_lock(hdev);
 	hci_conn_hash_flush(hdev);
 	hci_dev_unlock(hdev);
 	flush_workqueue(hdev->workqueue);
-	priv->send_entered = NULL;
+}
+
+/*
+ * Change the connection once hci_acl_create_conn_sync() has started and waits
+ * for hdev->lock. It is not ours to fail then and must survive.
+ */
+static void hci_sync_kunit_suspended_conn_taken(struct kunit *test, u8 state,
+						u8 abort_reason)
+{
+	struct hci_sync_kunit_priv *priv;
+	struct hci_dev *hdev = hci_sync_kunit_suspended_dev(test, &priv);
+	struct hci_conn *conn;
+	int err;
+
+	/* cmd_sync_work needs this lock to run the queued connection. */
+	hci_req_sync_lock(hdev);
+	err = hci_sync_kunit_connect_acl(hdev, HZ / 10);
+	hci_dev_lock(hdev);
+	hci_req_sync_unlock(hdev);
+	msleep(50);
+	conn = hci_conn_hash_lookup_ba(hdev, ACL_LINK, &hci_sync_kunit_dst);
+	if (conn) {
+		conn->state = state;
+		conn->abort_reason = abort_reason;
+	}
+	hci_dev_unlock(hdev);
+	flush_work(&hdev->cmd_sync_work);
+	flush_work(&hdev->cmd_work);
+
+	KUNIT_EXPECT_EQ(test, err, 0);
+	KUNIT_EXPECT_NOT_NULL(test, conn);
+	KUNIT_EXPECT_EQ(test, priv->create_conn_calls, 0U);
+	KUNIT_EXPECT_EQ(test, priv->connect_status, -1);
+
+	hci_dev_lock(hdev);
+	KUNIT_EXPECT_PTR_EQ(test, conn,
+			    hci_conn_hash_lookup_ba(hdev, ACL_LINK,
+						    &hci_sync_kunit_dst));
+	hci_conn_hash_flush(hdev);
+	hci_dev_unlock(hdev);
+	flush_workqueue(hdev->workqueue);
+}
+
+/* The device connected to us: that connection uses the same hci_conn. */
+static void hci_connect_acl_suspended_incoming_test(struct kunit *test)
+{
+	hci_sync_kunit_suspended_conn_taken(test, BT_CONFIG, 0);
+}
+
+/* hci_abort_conn() marked it: abort_conn_sync() reports the reason. */
+static void hci_connect_acl_suspended_abort_test(struct kunit *test)
+{
+	hci_sync_kunit_suspended_conn_taken(test, BT_OPEN,
+					    HCI_ERROR_REMOTE_USER_TERM);
 }
 
 static struct kunit_case hci_sync_test_cases[] = {
@@ -626,6 +693,8 @@ static struct kunit_case hci_sync_test_cases[] = {
 	KUNIT_CASE(hci_cmd_sync_eintr_cleanup_test),
 	KUNIT_CASE(hci_cmd_sync_cancel_serialization_test),
 	KUNIT_CASE(hci_connect_acl_while_suspended_test),
+	KUNIT_CASE(hci_connect_acl_suspended_incoming_test),
+	KUNIT_CASE(hci_connect_acl_suspended_abort_test),
 	{}
 };
 

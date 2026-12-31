@@ -7827,11 +7827,13 @@ static int hci_acl_create_conn_sync(struct hci_dev *hdev, void *data)
 
 	/* Don't page while suspended: hci_resume_dev() would have to wait for
 	 * the page to end, and the Connection Complete event can wake up the
-	 * host.
+	 * host. Leave conn alone if it is being aborted, or if the device has
+	 * connected to us in the meantime.
 	 */
 	if (hdev->suspended) {
 		hci_dev_lock(hdev);
-		if (hci_conn_valid(hdev, conn))
+		if (hci_conn_valid(hdev, conn) && !conn->abort_reason &&
+		    (conn->state == BT_OPEN || conn->state == BT_CLOSED))
 			hci_conn_failed(conn, HCI_ERROR_LOCAL_HOST_TERM);
 		hci_dev_unlock(hdev);
 		return -EHOSTDOWN;
