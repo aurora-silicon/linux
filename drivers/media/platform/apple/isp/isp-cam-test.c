@@ -2338,6 +2338,168 @@ static void isp_test_legacy_power_line_and_sharpness(struct kunit *test)
 				      CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE), 0);
 }
 
+static void isp_test_ae_bias_table_and_legacy_setup(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_t8103 = {
+		.gen = ISP_GEN_T8103,
+		.fw_abi = ISP_FW_ABI_LEGACY,
+		.meta_size = ISP_META_SIZE_T8103,
+		.meta_exposure = true,
+		.power_line_freq = true,
+		.sharpness_ctrl = true,
+		.ae_bias_ctrl = true,
+		.live_ctrls = true,
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX248_1820_01);
+	struct isp_test_nv12_trace *trace;
+	int meter_idx, bias_idx, stab_idx;
+
+	/* Menu and Q8.8 table are strictly monotonic with exact EV anchors. */
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_qmenu[0], -2000LL);
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_qmenu[ISP_AE_BIAS_DEFAULT], 0LL);
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_qmenu[ISP_AE_BIAS_NUM - 1], 2000LL);
+	for (unsigned int k = 1; k < ISP_AE_BIAS_NUM; k++) {
+		KUNIT_EXPECT_GT(test, isp_ae_bias_qmenu[k],
+				isp_ae_bias_qmenu[k - 1]);
+		KUNIT_EXPECT_GT(test, isp_ae_bias_q8[k], isp_ae_bias_q8[k - 1]);
+	}
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_from_index(0), 0x0040U);
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_from_index(3), 0x0080U);
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_from_index(ISP_AE_BIAS_DEFAULT),
+			ISP_H17_AE_BIAS_NEUTRAL);
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_from_index(9), 0x0200U);
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_from_index(12), 0x0400U);
+	/* Out-of-range indices fall back safely to neutral 1.0x. */
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_from_index(-1),
+			ISP_H17_AE_BIAS_NEUTRAL);
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_from_index(ISP_AE_BIAS_NUM),
+			ISP_H17_AE_BIAS_NEUTRAL);
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+	isp->hw = &hw_t8103;
+	isp->temporal_filter = 0;
+
+	/* Without ae_bias control, legacy T8103 setup sends neutral 0x100. */
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	meter_idx = isp_test_find(trace, CISP_CMD_APPLE_CH_AE_METERING_MODE_SET);
+	bias_idx = isp_test_find(trace, CISP_CMD_CH_AE_BIAS_EXPOSURE_SET);
+	stab_idx = isp_test_find(trace, CISP_CMD_CH_AE_STABILITY_SET);
+	KUNIT_ASSERT_GE(test, meter_idx, 0);
+	KUNIT_ASSERT_GE(test, bias_idx, 0);
+	KUNIT_ASSERT_GE(test, stab_idx, 0);
+	KUNIT_EXPECT_GT(test, bias_idx, meter_idx);
+	KUNIT_EXPECT_LT(test, bias_idx, stab_idx);
+	KUNIT_EXPECT_EQ(test, trace->size[bias_idx], 0x14U);
+	KUNIT_EXPECT_EQ(test, trace->word[bias_idx][0], ISP_H17_AE_BIAS_NEUTRAL);
+	KUNIT_EXPECT_EQ(test, trace->word[bias_idx][1], 0U);
+
+	/* Custom -1.0 EV and +2.0 EV propagate to CISP_CMD_CH_AE_BIAS_EXPOSURE_SET. */
+	isp->ae_bias = v4l2_ctrl_new_int_menu(&isp->ctrl_handler, NULL,
+					      V4L2_CID_AUTO_EXPOSURE_BIAS,
+					      ISP_AE_BIAS_NUM - 1,
+					      ISP_AE_BIAS_DEFAULT,
+					      isp_ae_bias_qmenu);
+	KUNIT_ASSERT_NOT_NULL(test, isp->ae_bias);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->ae_bias, 3), 0);
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	bias_idx = isp_test_find(trace, CISP_CMD_CH_AE_BIAS_EXPOSURE_SET);
+	KUNIT_ASSERT_GE(test, bias_idx, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[bias_idx][0], 0x0080U);
+
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->ae_bias, 12), 0);
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	bias_idx = isp_test_find(trace, CISP_CMD_CH_AE_BIAS_EXPOSURE_SET);
+	KUNIT_ASSERT_GE(test, bias_idx, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[bias_idx][0], 0x0400U);
+
+	/* Non-IPC error on AE_BIAS_EXPOSURE_SET warns without aborting setup. */
+	memset(trace, 0, sizeof(*trace));
+	trace->fail_opcode = CISP_CMD_CH_AE_BIAS_EXPOSURE_SET;
+	trace->fail_err = -EIO;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	KUNIT_EXPECT_GE(test, isp_test_find(trace, CISP_CMD_CH_AE_STABILITY_SET), 0);
+}
+
+static void isp_test_live_ctrl_helpers(struct kunit *test)
+{
+	static const u32 sharp_run[][2] = {
+		{ CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE, 0x10 },
+		{ CISP_CMD_CH_SHARPNESS_SET, 0x14 },
+		{ CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE, 0x10 },
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX248_1820_01);
+	struct isp_test_nv12_trace *trace;
+	int i;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+
+	/* AE bias live helper */
+	KUNIT_EXPECT_EQ(test, apple_isp_set_ae_bias(isp, 9), 0);
+	KUNIT_ASSERT_EQ(test, trace->count, 1U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0],
+			(u32)CISP_CMD_CH_AE_BIAS_EXPOSURE_SET);
+	KUNIT_EXPECT_EQ(test, trace->size[0], 0x14U);
+	KUNIT_EXPECT_EQ(test, trace->word[0][0], 0x0200U);
+	KUNIT_EXPECT_EQ(test, trace->word[0][1], 0U);
+
+	/* Sharpness live helper: success + error unwind */
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, apple_isp_set_sharpness(isp, 0xe0), 0);
+	KUNIT_EXPECT_EQ(test, trace->count, ARRAY_SIZE(sharp_run));
+	isp_test_expect_run(test, trace, sharp_run, ARRAY_SIZE(sharp_run));
+	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0xe0U);
+
+	memset(trace, 0, sizeof(*trace));
+	trace->fail_opcode = CISP_CMD_CH_SHARPNESS_SET;
+	trace->fail_err = -EIO;
+	KUNIT_EXPECT_EQ(test, apple_isp_set_sharpness(isp, 0x40), -EIO);
+	isp_test_expect_run(test, trace, sharp_run, ARRAY_SIZE(sharp_run));
+
+	memset(trace, 0, sizeof(*trace));
+	trace->fail_opcode = CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE;
+	trace->fail_err = -EIO;
+	KUNIT_EXPECT_EQ(test, apple_isp_set_sharpness(isp, 0x40), -EIO);
+	KUNIT_EXPECT_EQ(test, trace->count, 1U);
+
+	/* Power-line frequency live helper */
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test,
+			apple_isp_set_power_line(isp,
+						 V4L2_CID_POWER_LINE_FREQUENCY_60HZ),
+			0);
+	KUNIT_ASSERT_EQ(test, trace->count, 1U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0],
+			(u32)CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET);
+	KUNIT_EXPECT_EQ(test, trace->word[0][0], 60U << 16);
+
+	/* Exposure priority live helper tracks active stream frame rate */
+	memset(trace, 0, sizeof(*trace));
+	isp->frame_rate = 30;
+	KUNIT_EXPECT_EQ(test, apple_isp_set_exposure_priority(isp, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_isp_set_exposure_priority(isp, false), 0);
+	isp->desk_frame_rate = 25;
+	isp->active_vbq = &isp->desk_vbq;
+	KUNIT_EXPECT_EQ(test, apple_isp_set_exposure_priority(isp, false), 0);
+	isp->active_vbq = NULL;
+	KUNIT_ASSERT_EQ(test, trace->count, 3U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0],
+			(u32)CISP_CMD_CH_AE_FRAME_RATE_MIN_SET);
+	KUNIT_EXPECT_EQ(test, trace->word[0][0],
+			(u32)(ISP_FRAME_RATE_MIN * ISP_FRAME_RATE_SCALE));
+	KUNIT_EXPECT_EQ(test, trace->word[1][0],
+			(u32)(30U * ISP_FRAME_RATE_SCALE));
+	KUNIT_EXPECT_EQ(test, trace->word[2][0],
+			(u32)(25U * ISP_FRAME_RATE_SCALE));
+}
+
 static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_call_crop),
 	KUNIT_CASE(isp_test_call_crop_bounds),
@@ -2367,6 +2529,8 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_power_line_frequency),
 	KUNIT_CASE(isp_test_sharpness_control),
 	KUNIT_CASE(isp_test_legacy_power_line_and_sharpness),
+	KUNIT_CASE(isp_test_ae_bias_table_and_legacy_setup),
+	KUNIT_CASE(isp_test_live_ctrl_helpers),
 	KUNIT_CASE(isp_test_snf_radial),
 	KUNIT_CASE(isp_test_setfile_platform_select),
 	KUNIT_CASE(isp_test_indicator_refusal_keeps_channel_stopped),

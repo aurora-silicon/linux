@@ -1400,6 +1400,8 @@ static const struct apple_isp_hw apple_isp_hw_t8103 = {
 	.meta_exposure = true,
 	.power_line_freq = true,
 	.sharpness_ctrl = true,
+	.ae_bias_ctrl = true,
+	.live_ctrls = true,
 };
 
 static const struct apple_isp_hw apple_isp_hw_t6000 = {
