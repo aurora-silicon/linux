@@ -1281,3 +1281,159 @@ int main(void)
     return 0;
 }
 '''
+
+
+def t8140_v27_idle_cache(root):
+    apple = root / 'drivers/gpu/drm/apple'
+    dcp_c = (apple / 'dcp.c').read_text()
+    internal = (apple / 'dcp-internal.h').read_text()
+    prelude = _v27_prelude(root).replace(
+        '''struct apple_dcp_hw_data {
+    enum dcp_firmware_version firmware_compat;
+    int v27_variant; /* enum dcp_v27_variant, declared later with iomfb.h */
+};''',
+        '''typedef uint8_t u8;
+typedef uint64_t u64;
+struct resource { u64 start, end; };
+#define DEFINE_RES_MEM(s, n) { .start = (s), .end = (s) + (n) - 1 }
+#define READ_ONCE(x) (x)
+#define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
+#define DPTX_ENDPOINT_V2 0x2c
+#define DPAVSERV_ENDPOINT_V2 0x2a
+static const unsigned dcp_s2r_t8140;
+static const unsigned dcp_s2r_t8140_ext;
+struct apple_dcp_hw_data {
+    enum dcp_firmware_version firmware_compat;
+    int v27_variant; /* enum dcp_v27_variant, declared later with iomfb.h */
+    int iomfb_method_profile;
+    unsigned num_dptx_ports;
+    u8 dptx_endpoint, dpavserv_endpoint;
+    const struct resource *firmware_clock;
+    u32 firmware_display_windows, firmware_scratch, firmware_request;
+    const void *s2r_layout;
+    bool external_processor, adopt_live_session, dptx_controller;
+    bool sink_metadata_edid, fw27_no_clock_ids, ext_failsafe;
+    bool s2r, s2r_ext, s2r_no_secure_port;
+    bool v27_idle_cache, supports_interchange, linear_scanout_only;
+    bool single_full_frame, surface_element_geometry;
+};''',
+        1,
+    )
+    clock_start = dcp_c.index('static const struct resource t8140_firmware_clock')
+    clock = dcp_c[clock_start:dcp_c.index(';', clock_start) + 1]
+    profiles = clock + '\n' + '\n'.join(
+        block(dcp_c, marker) + ';' for marker in (
+            'const struct apple_dcp_hw_data apple_dcp_hw_t8140 =',
+            'const struct apple_dcp_hw_data apple_dcp_hw_t8140_external =',
+            'const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 =',
+        )
+    )
+    has_panel = block(dcp_c, 'bool dcp_has_panel(')
+    helpers = '\n'.join(
+        block(internal, marker) for marker in (
+            'static inline bool dcp_v27_prc_cal_needed(',
+            'static inline u32 dcp_v27_prc_property(',
+            'static inline bool dcp_v27_idle_cache_supported(',
+            'static inline bool dcp_v27_blm_settle_supported(',
+            'static inline bool dcp_v27_idle_cache_disable_prc(',
+        )
+    )
+    return prelude + r'''
+struct apple_dcp_panel {
+    u32 width_mm;
+    bool has_mini_led;
+};
+struct apple_dcp {
+    struct apple_dcp_hw_data hw;
+    enum dcp_firmware_version fw_compat;
+    const struct dcp_method_entry *v27_methods;
+    struct apple_dcp_panel panel;
+    bool external;
+    bool main_display;
+    bool prc_cal_uploaded;
+};
+static bool iomfb_is_m4(const struct apple_dcp *dcp)
+{
+    (void)dcp;
+    return false;
+}
+''' + has_panel + '\n' + profiles + '\n' + helpers + r'''
+int main(void)
+{
+    struct device_node node = {
+        .compatible = "apple,t8140-dcp",
+        .fw = { 27, 2, 0 },
+        .fw_cells = 3,
+        .compat = { 27, 2, 0 },
+        .compat_cells = 3,
+    };
+    struct device dev = {
+        .of_node = &node,
+        .hw = &apple_dcp_hw_t8140,
+        .driver = (const void *)1,
+    };
+    unsigned int num_missing = 0;
+    const struct dcp_method_entry *m272_h17p;
+    struct apple_dcp dcp = {
+        .hw = apple_dcp_hw_t8140,
+        .fw_compat = DCP_FIRMWARE_V_27_0,
+        .main_display = true,
+        .panel = { .width_mm = 286, .has_mini_led = false },
+    };
+
+    /* T8140 internal LCD panel admits FW 27.2 H17P and enables idle cache without PRC. */
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    m272_h17p = iomfb_v27_variant_methods("27.2.0", apple_dcp_hw_t8140.v27_variant);
+    assert(m272_h17p && !iomfb_v27_missing_method(m272_h17p, &num_missing));
+    assert(num_missing == 0);
+    assert(iomfb_v27_prc_property(m272_h17p) == 0);
+
+    dcp.v27_methods = m272_h17p;
+    assert(apple_dcp_hw_t8140.v27_idle_cache);
+    assert(dcp_has_panel(&dcp));
+    assert(dcp_v27_idle_cache_supported(&dcp));
+    assert(!dcp_v27_prc_cal_needed(&dcp));
+    assert(!dcp_v27_idle_cache_disable_prc(&dcp));
+    assert(!dcp_v27_blm_settle_supported(&dcp));
+
+    /* Non-FW27 firmware (H17P 26.x) selects DCP_FIRMWARE_H17P and skips idle cache. */
+    node.fw[0] = 26; node.fw[1] = 6; node.fw[2] = 2;
+    node.compat[0] = 26; node.compat[1] = 6; node.compat[2] = 2;
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_H17P);
+    dcp.fw_compat = DCP_FIRMWARE_H17P;
+    assert(!dcp_v27_idle_cache_supported(&dcp));
+
+    /* Unsupported 27.x releases without an H17P table are refused and skip idle cache. */
+    node.fw[0] = 27; node.fw[1] = 0; node.fw[2] = 0;
+    node.compat[0] = 27; node.compat[1] = 0; node.compat[2] = 0;
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
+    dcp.fw_compat = DCP_FIRMWARE_UNKNOWN;
+    assert(!dcp_v27_idle_cache_supported(&dcp));
+
+    /* External displays stay excluded by main_display, panel presence, and external hw data. */
+    dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+    dcp.main_display = false;
+    assert(!dcp_v27_idle_cache_supported(&dcp));
+    dcp.main_display = true;
+
+    dcp.panel.width_mm = 0;
+    assert(!dcp_has_panel(&dcp));
+    assert(!dcp_v27_idle_cache_supported(&dcp));
+    dcp.panel.width_mm = 286;
+
+    dcp.hw = apple_dcp_hw_t8140_external;
+    assert(!dcp.hw.v27_idle_cache);
+    assert(!dcp_v27_idle_cache_supported(&dcp));
+
+    dcp.hw = apple_dcp_hw_t8140_dcpext_v27;
+    assert(!dcp.hw.v27_idle_cache);
+    assert(!dcp_v27_idle_cache_supported(&dcp));
+
+    /* Uncalibrated mini-LED on H17P (no verified PRC property id) stays off. */
+    dcp.hw = apple_dcp_hw_t8140;
+    dcp.panel.has_mini_led = true;
+    assert(!dcp_v27_idle_cache_supported(&dcp));
+    puts("PASS T8140 v27 idle cache enables on FW 27 LCD internal panel and skips non-FW27/external");
+    return 0;
+}
+'''

@@ -2624,6 +2624,9 @@ void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			struct drm_atomic_commit *state, u64 cursor_seq,
 			bool cursor_off, u64 overlay_seq, bool overlay_off);
 extern const struct apple_dcp_hw_data apple_dcp_hw_t6041;
+extern const struct apple_dcp_hw_data apple_dcp_hw_t8140;
+extern const struct apple_dcp_hw_data apple_dcp_hw_t8140_external;
+extern const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27;
 #endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
