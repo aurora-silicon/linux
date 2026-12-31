@@ -38,14 +38,22 @@ struct drm_gem_shmem_object {
 	bool reclaimable_cpu_mappings;
 
 	/**
-	 * @pages_bounded_reclaim: Populate the backing with direct reclaim that
-	 * neither swaps nor writes back (no __GFP_IO or __GFP_FS): clean page
-	 * cache is released, and the allocation fails quickly and without the
-	 * OOM killer when nothing clean is left. Set before
-	 * drm_gem_shmem_init(). Drivers that pin large objects in one go and
-	 * can fail the request cheaply may opt in.
+	 * @pages_bounded_reclaim: Populate the initial backing with direct
+	 * reclaim that neither swaps nor writes back (no __GFP_IO or __GFP_FS):
+	 * clean page cache is released, and the allocation fails quickly and
+	 * without the OOM killer when nothing clean is left. Set before
+	 * drm_gem_shmem_init(). Cleared automatically once the backing has been
+	 * populated or released from idle so post-eviction restores can reclaim
+	 * and swap normally. Drivers that pin large objects in one go and can
+	 * fail the request cheaply may opt in.
 	 */
 	bool pages_bounded_reclaim;
+
+	/**
+	 * @huge_compact_misses: Consecutive huge-folio compaction misses on
+	 * revocable CPU faults, protected by base.resv.
+	 */
+	u8 huge_compact_misses;
 
 	/**
 	 * @pages_changed: Optional. Called under base.resv whenever the number

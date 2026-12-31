@@ -1168,127 +1168,141 @@ impl crate::g17::Firmware {
         Ok(())
     }
 
-    fn resolve_render_inputs(
+    fn resolve_render_inputs<'a>(
         &mut self,
         target_qids: [u8; 2],
         packet: &Arc<Packet>,
-        sources: &Arc<crate::g17::sync_input::Sources>,
+        sources: &'a crate::g17::sync_input::Sources,
         dependencies: &mut crate::g17::queue::render::RenderDependencies,
-    ) -> Result<(KVec<crate::g17::sync_input::Hold>, u128, u64, u64, u64)> {
+    ) -> Result<(
+        crate::g17::sync_input::SourceScratch<'a, crate::g17::sync_input::Hold>,
+        u128,
+        u64,
+        u64,
+        u64,
+    )> {
         if (!self.init.is_m5() && !self.primary.state.shared.firmware_render_barriers)
             || packet.context.execution_share_id() == 0
         {
             return Err(EINVAL);
         }
         sources.check()?;
-        let mut holds = KVec::with_capacity(sources.sources.len(), GFP_KERNEL)?;
+        let mut holds = sources.take_holds();
         let mut waited_compute: u128 = 0;
         let mut render_sources: u64 = 0;
         let mut multi_sources: u64 = 0;
         let mut waited_sources: u64 = 0;
         let generation = self.recovery.generation();
-        for (index, source) in sources.sources.iter().enumerate() {
-            if source.submission.source_status()? {
-                continue;
-            }
-            // A source converted behind a pending host publication of its queue was chained at
-            // enqueue (`sync_input::Chain`): host ordering is the consumer's publication link,
-            // and the firmware orders the kicks. Any other pending source is unexpected here.
-            if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
-                return Err(EAGAIN);
-            }
-            let expected = usize::from(source.submission.unretired_members());
-            if expected == 0 {
+        let mut deps = core::mem::take(&mut self.queues.source_deps);
+        deps.clear();
+        let resolve = (|| -> Result {
+            for (index, source) in sources.sources.iter().enumerate() {
                 if source.submission.source_status()? {
                     continue;
                 }
-                return Err(EAGAIN);
-            }
-            let mut found_members: usize = 0;
-            let mut compute_deps: KVec<crate::g17::queue::compute::SourceDependency> = KVec::new();
-            for mut queue in self
-                .queues
-                .compute
-                .iter_mut()
-                .flatten()
-                .filter_map(|entry| entry.queue.as_deref_mut())
-            {
-                if let Some((matched, dep)) = queue.source_dependency_counted(
+                // A source converted behind a pending host publication of its queue was chained at
+                // enqueue (`sync_input::Chain`): host ordering is the consumer's publication link,
+                // and the firmware orders the kicks. Any other pending source is unexpected here.
+                if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
+                    return Err(EAGAIN);
+                }
+                let expected = usize::from(source.submission.unretired_members());
+                if expected == 0 {
+                    if source.submission.source_status()? {
+                        continue;
+                    }
+                    return Err(EAGAIN);
+                }
+                let mut found_members: usize = 0;
+                deps.clear();
+                for mut queue in self
+                    .queues
+                    .compute
+                    .iter_mut()
+                    .flatten()
+                    .filter_map(|entry| entry.queue.as_deref_mut())
+                {
+                    if let Some((matched, dep)) = queue.source_dependency_counted(
+                        source,
+                        packet.completion.status(),
+                        generation,
+                        &packet.context,
+                    )? {
+                        found_members += matched;
+                        deps.push_within_capacity(dep).map_err(|_| ENOMEM)?;
+                    }
+                }
+                let compute_end = deps.len();
+                let render_matched = self.queues.render.render_source_dependencies(
                     source,
                     packet.completion.status(),
                     generation,
                     &packet.context,
-                )? {
-                    found_members += matched;
-                    compute_deps.push(dep, GFP_KERNEL)?;
-                }
-            }
-            let mut render_deps: KVec<crate::g17::queue::compute::SourceDependency> = KVec::new();
-            let render_matched = self.queues.render.render_source_dependencies(
-                source,
-                packet.completion.status(),
-                generation,
-                &packet.context,
-                &mut render_deps,
-            )?;
-            if render_matched != 0 {
-                found_members += render_matched;
-                render_sources |= 1u64 << index;
-            }
-            if found_members == 0 && !source.submission.is_multi_member() {
-                if let Some(dep) =
-                    super::super::render_snapshot_dependency(source, generation, &packet.context)?
-                {
-                    found_members = 1;
+                    &mut deps,
+                )?;
+                if render_matched != 0 {
+                    found_members += render_matched;
                     render_sources |= 1u64 << index;
-                    render_deps.push(dep, GFP_KERNEL)?;
                 }
-            }
-            if source.submission.source_status()? {
-                drop(compute_deps);
-                drop(render_deps);
-                continue;
-            }
-            let needed = usize::from(source.submission.unretired_members());
-            if needed == 0 {
+                if found_members == 0 && !source.submission.is_multi_member() {
+                    use super::super::render_snapshot_dependency;
+                    if let Some(dep) =
+                        render_snapshot_dependency(source, generation, &packet.context)?
+                    {
+                        found_members = 1;
+                        render_sources |= 1u64 << index;
+                        deps.push_within_capacity(dep).map_err(|_| ENOMEM)?;
+                    }
+                }
                 if source.submission.source_status()? {
-                    drop(compute_deps);
-                    drop(render_deps);
+                    deps.clear();
                     continue;
                 }
-                return Err(EAGAIN);
-            }
-            if found_members < needed {
-                return Err(EAGAIN);
-            }
-            if source.submission.is_multi_member() {
-                multi_sources |= 1u64 << index;
-            }
-            for (_, dependency, _, _, hold, same_execution) in compute_deps {
-                if !same_execution {
-                    return Err(EINVAL);
+                let needed = usize::from(source.submission.unretired_members());
+                if needed == 0 {
+                    if source.submission.source_status()? {
+                        deps.clear();
+                        continue;
+                    }
+                    return Err(EAGAIN);
                 }
-                dependencies.push_input_source(dependency, false)?;
-                waited_compute |= 1u128 << dependency.qid();
-                waited_sources |= 1u64 << index;
-                holds.push(hold, GFP_KERNEL)?;
-            }
-            for (_, dependency, _, _, hold, same_execution) in render_deps {
-                if !same_execution {
-                    return Err(EINVAL);
+                if found_members < needed {
+                    return Err(EAGAIN);
                 }
-                // Tiling (`target_qids[0]`) does not implicitly wait on its own pair's fragment
-                // kick (`target_qids[1]`), so always emit the barrier; skip taking a self-pair
-                // reader hold because this render itself pins the pair until retirement.
-                dependencies.push_input_source(dependency, true)?;
-                waited_sources |= 1u64 << index;
-                if dependency.qid() != target_qids[1] {
-                    holds.push(hold, GFP_KERNEL)?;
-                } else {
-                    drop(hold);
+                if source.submission.is_multi_member() {
+                    multi_sources |= 1u64 << index;
+                }
+                for (dep_idx, (_, dependency, _, _, hold, same_execution)) in
+                    deps.drain(..).enumerate()
+                {
+                    if !same_execution {
+                        return Err(EINVAL);
+                    }
+                    if dep_idx < compute_end {
+                        dependencies.push_input_source(dependency, false)?;
+                        waited_compute |= 1u128 << dependency.qid();
+                        waited_sources |= 1u64 << index;
+                        holds.push_within_capacity(hold).map_err(|_| ENOMEM)?;
+                    } else {
+                        // Tiling (`target_qids[0]`) does not implicitly wait on its own pair's
+                        // fragment kick (`target_qids[1]`), so always emit the barrier; skip
+                        // taking a self-pair reader hold because this render itself pins the
+                        // pair until retirement.
+                        dependencies.push_input_source(dependency, true)?;
+                        waited_sources |= 1u64 << index;
+                        if dependency.qid() != target_qids[1] {
+                            holds.push_within_capacity(hold).map_err(|_| ENOMEM)?;
+                        } else {
+                            drop(hold);
+                        }
+                    }
                 }
             }
-        }
+            Ok(())
+        })();
+        deps.clear();
+        self.queues.source_deps = deps;
+        resolve?;
         Ok((holds, waited_compute, render_sources, multi_sources, waited_sources))
     }
 
@@ -1318,9 +1332,10 @@ impl crate::g17::Firmware {
         let mut dependencies = self.queues.render_dependencies(owner, packet, state)?;
         dependencies.sibling_in_flight = self.queues.sibling_render_in_flight(slot, owner);
         packet.check_firmware_producers()?;
-        let resolved_sources = if let Some(sources) = packet.completion.sources().cloned() {
+        let resolved_sources = if let Some(sources) = packet.completion.sources() {
             let pair_qids = self.queues.render.entry(slot)?.pair.as_ref().ok_or(EIO)?.qids();
-            let resolved = self.resolve_render_inputs(pair_qids, packet, &sources, &mut dependencies)?;
+            let resolved =
+                self.resolve_render_inputs(pair_qids, packet, sources, &mut dependencies)?;
             Some((sources, resolved))
         } else {
             None

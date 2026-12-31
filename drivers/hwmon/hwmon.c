@@ -231,19 +231,44 @@ static int hwmon_thermal_set_trips(struct thermal_zone_device *tz, int low, int 
 
 static const struct thermal_zone_device_ops hwmon_thermal_ops = {
 	.get_temp = hwmon_thermal_get_temp,
+};
+
+static const struct thermal_zone_device_ops hwmon_thermal_ops_trips = {
+	.get_temp = hwmon_thermal_get_temp,
 	.set_trips = hwmon_thermal_set_trips,
 };
+
+static bool hwmon_thermal_has_set_trips(const struct hwmon_chip_info *chip,
+					void *drvdata, u32 config, int index)
+{
+	if (!chip->ops->write)
+		return false;
+
+	if ((config & HWMON_T_MIN) &&
+	    (hwmon_is_visible(chip->ops, drvdata, hwmon_temp,
+			      hwmon_temp_min, index) & 0222))
+		return true;
+
+	if ((config & HWMON_T_MAX) &&
+	    (hwmon_is_visible(chip->ops, drvdata, hwmon_temp,
+			      hwmon_temp_max, index) & 0222))
+		return true;
+
+	return false;
+}
 
 static void hwmon_thermal_remove_sensor(void *data)
 {
 	list_del(data);
 }
 
-static int hwmon_thermal_add_sensor(struct device *dev, int index)
+static int hwmon_thermal_add_sensor(struct device *dev, int index,
+				    bool has_set_trips)
 {
 	struct hwmon_device *hwdev = to_hwmon_device(dev);
 	struct hwmon_thermal_data *tdata;
 	struct thermal_zone_device *tzd;
+	const struct thermal_zone_device_ops *ops;
 	int err;
 
 	tdata = devm_kzalloc_obj(dev, *tdata);
@@ -252,9 +277,9 @@ static int hwmon_thermal_add_sensor(struct device *dev, int index)
 
 	tdata->dev = dev;
 	tdata->index = index;
+	ops = has_set_trips ? &hwmon_thermal_ops_trips : &hwmon_thermal_ops;
 
-	tzd = devm_thermal_of_zone_register(dev, index, tdata,
-					    &hwmon_thermal_ops);
+	tzd = devm_thermal_of_zone_register(dev, index, tdata, ops);
 	if (IS_ERR(tzd)) {
 		if (PTR_ERR(tzd) != -ENODEV)
 			return PTR_ERR(tzd);
@@ -292,6 +317,7 @@ static int hwmon_thermal_register_sensors(struct device *dev)
 			continue;
 
 		for (j = 0; info[i]->config[j]; j++) {
+			bool has_set_trips;
 			int err;
 
 			if (!(info[i]->config[j] & HWMON_T_INPUT) ||
@@ -299,7 +325,10 @@ static int hwmon_thermal_register_sensors(struct device *dev)
 					      hwmon_temp_input, j))
 				continue;
 
-			err = hwmon_thermal_add_sensor(dev, j);
+			has_set_trips = hwmon_thermal_has_set_trips(chip, drvdata,
+								    info[i]->config[j],
+								    j);
+			err = hwmon_thermal_add_sensor(dev, j, has_set_trips);
 			if (err)
 				return err;
 		}

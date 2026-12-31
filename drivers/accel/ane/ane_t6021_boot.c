@@ -257,6 +257,7 @@ static void ane_boot_wait(void *ctx)
 static void ane_boot_phase(void *ctx, const char *what)
 {
 	struct ane_t6021_boot_mmio *mm = ctx;
+	DEFINE_DYNAMIC_DEBUG_METADATA(drain, "BOOT-PHASE %s\n");
 
 	/* bounded phase marker: one line per block boundary (never
 	 * per-poll), for crash attribution. It is a debug message: turn
@@ -264,9 +265,14 @@ static void ane_boot_phase(void *ctx, const char *what)
 	 * see it there. The short drain lets the line reach a local or
 	 * remote console BEFORE the risky write it announces: if the
 	 * write kills the machine, the marker must already be out.
+	 * The drain is only for a line that is printed: it has its own
+	 * dynamic debug site with the marker's format, so a query that
+	 * turns the marker on (format, func or file) turns the drain on
+	 * with it, and a boot with the marker off does not wait.
 	 */
 	dev_dbg(mm->ane->dev, "BOOT-PHASE %s\n", what);
-	msleep(30);
+	if (DYNAMIC_DEBUG_BRANCH(drain))
+		msleep(30);
 }
 
 /* S5 prepare — runs strictly AFTER poll A (fw alive), BEFORE the

@@ -3,10 +3,11 @@
  * Apple Silicon JPEG encoder and decoder, V4L2 memory-to-memory.
  *
  * The encoder takes full-range YUV in one buffer (NV12 for 4:2:0, NV16 for
- * 4:2:2, NV24 for 4:4:4 and GREY for greyscale) and produces baseline JPEG
- * with the standard Huffman tables. The decoder,
- * a second video device on the same engine, takes baseline JPEG and
- * produces NV12, NV16 or NV24. One job runs at a time; the engine is reset
+ * 4:2:2, NV24 for 4:4:4 and GREY for greyscale), or 32-bit packed RGB on
+ * legacy32/wide64 engines, and produces baseline JPEG with the standard
+ * Huffman tables. The decoder, a second video device on the same engine,
+ * takes baseline JPEG and produces NV12, NV16, NV24, or (on legacy32/wide64
+ * engines) 32-bit packed RGB. One job runs at a time; the engine is reset
  * before each job and the completion interrupt ends it. Register layout:
  * see apple-jpeg-hw.h.
  */
@@ -91,6 +92,8 @@ struct apple_jpeg_ctx {
 	struct v4l2_ctrl_handler hdl;
 	struct v4l2_ctrl *quality;
 	struct v4l2_ctrl *restart;
+	struct v4l2_ctrl *subsampling;	/* encoder RGB chroma subsampling */
+	struct v4l2_ctrl *alpha;	/* decoder RGB alpha byte */
 	struct v4l2_pix_format_mplane src;	/* raw, OUTPUT queue */
 	struct v4l2_pix_format_mplane dst;	/* JPEG, CAPTURE queue */
 	u32 dst_keep;		/* JPEG buffer size S_FMT(CAPTURE) returned */
@@ -343,19 +346,59 @@ static void aj_watchdog(struct work_struct *work)
 	aj_recover(jpeg, NULL, true);
 }
 
-/* The raw formats, in apple_jpeg_subsampling order. */
-static const u32 aj_raw_fmts[] = {
-	V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV16, V4L2_PIX_FMT_NV24, V4L2_PIX_FMT_GREY,
+/* Encoder raw formats: YUV planar first (in apple_jpeg_subsampling order), then RGB32. */
+struct aj_enc_fmt {
+	u32 fourcc;
+	enum apple_jpeg_pixel_format pixfmt;
+	enum apple_jpeg_subsampling subsampling;
 };
 
-/* The subsampling of a raw format this engine takes; 4:2:0 for any other. */
-static enum apple_jpeg_subsampling aj_subsampling(const struct apple_jpeg *jpeg, u32 fourcc)
+static const struct aj_enc_fmt aj_enc_fmts[] = {
+	{ V4L2_PIX_FMT_NV12,   AJ_PIXFMT_YUV_PLANAR, AJ_SUBSAMPLING_420  },
+	{ V4L2_PIX_FMT_NV16,   AJ_PIXFMT_YUV_PLANAR, AJ_SUBSAMPLING_422  },
+	{ V4L2_PIX_FMT_NV24,   AJ_PIXFMT_YUV_PLANAR, AJ_SUBSAMPLING_444  },
+	{ V4L2_PIX_FMT_GREY,   AJ_PIXFMT_YUV_PLANAR, AJ_SUBSAMPLING_GREY },
+	{ V4L2_PIX_FMT_ABGR32, AJ_PIXFMT_ABGR32,     AJ_SUBSAMPLING_420  },
+	{ V4L2_PIX_FMT_XBGR32, AJ_PIXFMT_XBGR32,     AJ_SUBSAMPLING_420  },
+	{ V4L2_PIX_FMT_RGBA32, AJ_PIXFMT_RGBA32,     AJ_SUBSAMPLING_420  },
+	{ V4L2_PIX_FMT_RGBX32, AJ_PIXFMT_RGBX32,     AJ_SUBSAMPLING_420  },
+	{ V4L2_PIX_FMT_ARGB32, AJ_PIXFMT_ARGB32,     AJ_SUBSAMPLING_420  },
+	{ V4L2_PIX_FMT_XRGB32, AJ_PIXFMT_XRGB32,     AJ_SUBSAMPLING_420  },
+	{ V4L2_PIX_FMT_BGRA32, AJ_PIXFMT_BGRA32,     AJ_SUBSAMPLING_420  },
+	{ V4L2_PIX_FMT_BGRX32, AJ_PIXFMT_BGRX32,     AJ_SUBSAMPLING_420  },
+};
+
+static bool aj_enc_fmt_supported(const struct apple_jpeg *jpeg,
+				 const struct aj_enc_fmt *f)
 {
-	for (unsigned int s = 0; s < ARRAY_SIZE(aj_raw_fmts); s++)
-		if (aj_raw_fmts[s] == fourcc &&
-		    apple_jpeg_has_subsampling(jpeg->variant->layout, s))
-			return s;
-	return AJ_SUBSAMPLING_420;
+	if (!jpeg || !jpeg->variant)
+		return false;
+	if (f->pixfmt == AJ_PIXFMT_YUV_PLANAR)
+		return apple_jpeg_has_subsampling(jpeg->variant->layout, f->subsampling);
+	return apple_jpeg_has_rgb(jpeg->variant->layout);
+}
+
+static const struct aj_enc_fmt *aj_find_enc_fmt(const struct apple_jpeg *jpeg, u32 fourcc)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(aj_enc_fmts); i++)
+		if (aj_enc_fmts[i].fourcc == fourcc &&
+		    aj_enc_fmt_supported(jpeg, &aj_enc_fmts[i]))
+			return &aj_enc_fmts[i];
+	return NULL;
+}
+
+static enum apple_jpeg_subsampling aj_ctrl_to_subsampling(int ctrl_val)
+{
+	switch (ctrl_val) {
+	case V4L2_JPEG_CHROMA_SUBSAMPLING_444:
+		return AJ_SUBSAMPLING_444;
+	case V4L2_JPEG_CHROMA_SUBSAMPLING_422:
+		return AJ_SUBSAMPLING_422;
+	case V4L2_JPEG_CHROMA_SUBSAMPLING_GRAY:
+		return AJ_SUBSAMPLING_GREY;
+	default:
+		return AJ_SUBSAMPLING_420;
+	}
 }
 
 /* Start a built job, or fail it; called with hw_lock held, which it drops. */
@@ -404,8 +447,10 @@ static void aj_enc_run(struct apple_jpeg_ctx *ctx)
 	struct vb2_v4l2_buffer *src, *dst;
 	struct apple_jpeg_layout layout;
 	struct apple_jpeg_job job;
+	const struct aj_enc_fmt *fmt;
 	unsigned long flags;
 	enum apple_jpeg_subsampling ss;
+	bool rgb;
 	dma_addr_t y;
 	int n, ret;
 
@@ -419,17 +464,27 @@ static void aj_enc_run(struct apple_jpeg_ctx *ctx)
 	}
 
 	y = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0);
-	ss = aj_subsampling(jpeg, ctx->src.pixelformat);
-	apple_jpeg_raw_layout(ctx->src.width, ctx->src.height, ss, &layout);
+	fmt = aj_find_enc_fmt(jpeg, ctx->src.pixelformat) ?: &aj_enc_fmts[0];
+	rgb = fmt->pixfmt != AJ_PIXFMT_YUV_PLANAR;
+	if (rgb) {
+		ss = ctx->subsampling ?
+		     aj_ctrl_to_subsampling(v4l2_ctrl_g_ctrl(ctx->subsampling)) :
+		     AJ_SUBSAMPLING_420;
+		apple_jpeg_rgb_layout(ctx->src.width, ctx->src.height, &layout);
+	} else {
+		ss = fmt->subsampling;
+		apple_jpeg_raw_layout(ctx->src.width, ctx->src.height, ss, &layout);
+	}
 	job = (struct apple_jpeg_job){
 		.width = ctx->src.width,
 		.height = ctx->src.height,
 		.subsampling = ss,
+		.pixfmt = fmt->pixfmt,
 		.luma_stride = layout.bytesperline,
 		.chroma_stride = layout.chroma_stride,
 		.luma = y,
-		/* GREY has no chroma plane: point plane 1 at the luma. */
-		.chroma = ss == AJ_SUBSAMPLING_GREY ? y : y + layout.chroma_offset,
+		/* Single-plane inputs (RGB, GREY) have no chroma plane. */
+		.chroma = (rgb || ss == AJ_SUBSAMPLING_GREY) ? y : y + layout.chroma_offset,
 		/* The engine's single input bound: the end of the negotiated surface. */
 		.input_end = y + layout.sizeimage - 1,
 		.output = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0),
@@ -452,17 +507,41 @@ static void aj_enc_run(struct apple_jpeg_ctx *ctx)
 	aj_start(jpeg, ctx, n, flags);
 }
 
-/* The raw decode outputs, in apple_jpeg_subsampling order. */
-static const u32 aj_dec_fmts[] = {
-	V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV16, V4L2_PIX_FMT_NV24,
+/* Decoder raw outputs: YUV planar first (in apple_jpeg_subsampling order), then RGB32. */
+struct aj_dec_fmt {
+	u32 fourcc;
+	enum apple_jpeg_pixel_format pixfmt;
+	enum apple_jpeg_subsampling out;
 };
 
-static enum apple_jpeg_subsampling aj_dec_out(u32 fourcc)
+static const struct aj_dec_fmt aj_dec_fmts[] = {
+	{ V4L2_PIX_FMT_NV12,   AJ_PIXFMT_YUV_PLANAR, AJ_SUBSAMPLING_420 },
+	{ V4L2_PIX_FMT_NV16,   AJ_PIXFMT_YUV_PLANAR, AJ_SUBSAMPLING_422 },
+	{ V4L2_PIX_FMT_NV24,   AJ_PIXFMT_YUV_PLANAR, AJ_SUBSAMPLING_444 },
+	{ V4L2_PIX_FMT_ABGR32, AJ_PIXFMT_ABGR32,     AJ_SUBSAMPLING_444 },
+	{ V4L2_PIX_FMT_XBGR32, AJ_PIXFMT_XBGR32,     AJ_SUBSAMPLING_444 },
+	{ V4L2_PIX_FMT_RGBA32, AJ_PIXFMT_RGBA32,     AJ_SUBSAMPLING_444 },
+	{ V4L2_PIX_FMT_RGBX32, AJ_PIXFMT_RGBX32,     AJ_SUBSAMPLING_444 },
+};
+
+static bool aj_dec_fmt_supported(const struct apple_jpeg_variant *v,
+				 enum apple_jpeg_subsampling coded,
+				 const struct aj_dec_fmt *f)
 {
-	for (unsigned int s = 0; s < ARRAY_SIZE(aj_dec_fmts); s++)
-		if (aj_dec_fmts[s] == fourcc)
-			return s;
-	return AJ_SUBSAMPLING_420;
+	if (f->pixfmt == AJ_PIXFMT_YUV_PLANAR)
+		return apple_jpeg_can_decode(v, coded, f->out);
+	return apple_jpeg_can_decode_pixfmt(v, coded, f->pixfmt);
+}
+
+static const struct aj_dec_fmt *aj_find_dec_fmt(const struct apple_jpeg_variant *v,
+						enum apple_jpeg_subsampling coded,
+						u32 fourcc)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(aj_dec_fmts); i++)
+		if (aj_dec_fmts[i].fourcc == fourcc &&
+		    aj_dec_fmt_supported(v, coded, &aj_dec_fmts[i]))
+			return &aj_dec_fmts[i];
+	return NULL;
 }
 
 static bool aj_dec_same(const struct apple_jpeg_dec_header *a,
@@ -478,7 +557,9 @@ static void aj_dec_run(struct apple_jpeg_ctx *ctx)
 	struct apple_jpeg_dec_layout layout;
 	struct apple_jpeg_dec_job job;
 	struct apple_jpeg_dec_buf *buf;
+	const struct aj_dec_fmt *fmt;
 	unsigned long flags;
+	bool rgb;
 	dma_addr_t out;
 	int n, ret;
 
@@ -491,18 +572,29 @@ static void aj_dec_run(struct apple_jpeg_ctx *ctx)
 		aj_finish(jpeg, ctx, ret);
 		return;
 	}
+	fmt = aj_find_dec_fmt(jpeg->variant, buf->hdr.coded, ctx->dst.pixelformat);
+	if (!fmt) {
+		aj_finish(jpeg, ctx, -EOPNOTSUPP);
+		return;
+	}
+	rgb = fmt->pixfmt != AJ_PIXFMT_YUV_PLANAR;
 	out = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
 	job = (struct apple_jpeg_dec_job){
 		.width = buf->hdr.width,
 		.height = buf->hdr.height,
 		.coded = buf->hdr.coded,
-		.out = aj_dec_out(ctx->dst.pixelformat),
+		.out = fmt->out,
+		.pixfmt = fmt->pixfmt,
+		.alpha = ctx->alpha ? v4l2_ctrl_g_ctrl(ctx->alpha) : 0xff,
 		.input = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0),
 		.input_size = vb2_plane_size(&src->vb2_buf, 0),
 		.luma = out,
 		.output_end = out + vb2_plane_size(&dst->vb2_buf, 0) - 1,
 	};
-	apple_jpeg_dec_layout(job.width, job.height, job.coded, job.out, &layout);
+	if (rgb)
+		apple_jpeg_dec_rgb_layout(job.width, job.height, job.coded, &layout);
+	else
+		apple_jpeg_dec_layout(job.width, job.height, job.coded, job.out, &layout);
 	/* The CAPTURE format must be this JPEG's, and the buffer must hold it. */
 	if (!aj_dec_same(&buf->hdr, &ctx->cfg) ||
 	    layout.bytesperline != ctx->dst.plane_fmt[0].bytesperline ||
@@ -511,7 +603,7 @@ static void aj_dec_run(struct apple_jpeg_ctx *ctx)
 		aj_finish(jpeg, ctx, -ENOSPC);
 		return;
 	}
-	job.chroma = out + layout.chroma_offset;
+	job.chroma = rgb ? out : out + layout.chroma_offset;
 	job.luma_stride = layout.bytesperline;
 	job.chroma_stride = layout.chroma_stride;
 
@@ -616,34 +708,44 @@ static const struct v4l2_m2m_ops aj_m2m_ops = {
  * passes the camera's colorimetry through and gives up when S_FMT returns
  * another one.
  */
-static void aj_fill_colorimetry(struct v4l2_pix_format_mplane *pix)
+static void aj_fill_colorimetry(struct v4l2_pix_format_mplane *pix, bool rgb)
 {
 	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT ||
 	    pix->colorspace > V4L2_COLORSPACE_DCI_P3) {
 		pix->colorspace = V4L2_COLORSPACE_SRGB;
-		pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
+		pix->ycbcr_enc = rgb ? V4L2_YCBCR_ENC_DEFAULT : V4L2_YCBCR_ENC_601;
 		pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
 		pix->xfer_func = V4L2_XFER_FUNC_SRGB;
 		return;
 	}
-	if (pix->ycbcr_enc > V4L2_YCBCR_ENC_SMPTE240M)
+	if (rgb) {
 		pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
-	if (pix->quantization > V4L2_QUANTIZATION_LIM_RANGE)
-		pix->quantization = V4L2_QUANTIZATION_DEFAULT;
+		pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	} else {
+		if (pix->ycbcr_enc > V4L2_YCBCR_ENC_SMPTE240M)
+			pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+		if (pix->quantization > V4L2_QUANTIZATION_LIM_RANGE)
+			pix->quantization = V4L2_QUANTIZATION_DEFAULT;
+	}
 	if (pix->xfer_func > V4L2_XFER_FUNC_SMPTE2084)
 		pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 }
 
-/* Raw input: Y rows then interleaved CbCr rows in one buffer. */
-static void aj_fill_raw(const struct apple_jpeg *jpeg, struct v4l2_pix_format_mplane *pix)
+/* Raw input: single-buffer YUV (Y then CbCr) or 32-bit packed RGB. */
+VISIBLE_IF_KUNIT void aj_fill_raw(const struct apple_jpeg *jpeg,
+				  struct v4l2_pix_format_mplane *pix)
 {
-	enum apple_jpeg_subsampling ss = aj_subsampling(jpeg, pix->pixelformat);
-	u32 w = clamp_t(u32, ALIGN(pix->width, 2), AJ_MIN_SIZE, AJ_MAX_SIZE);
+	const struct aj_enc_fmt *fmt = aj_find_enc_fmt(jpeg, pix->pixelformat) ?: &aj_enc_fmts[0];
+	bool rgb = fmt->pixfmt != AJ_PIXFMT_YUV_PLANAR;
+	u32 w = ALIGN(clamp_t(u32, pix->width, AJ_MIN_SIZE, AJ_MAX_SIZE), 2);
 	u32 h = clamp_t(u32, pix->height, AJ_MIN_SIZE, AJ_MAX_SIZE);
 	struct apple_jpeg_layout layout;
 
-	apple_jpeg_raw_layout(w, h, ss, &layout);
-	pix->pixelformat = aj_raw_fmts[ss];
+	if (rgb)
+		apple_jpeg_rgb_layout(w, h, &layout);
+	else
+		apple_jpeg_raw_layout(w, h, fmt->subsampling, &layout);
+	pix->pixelformat = fmt->fourcc;
 	pix->width = w;
 	pix->height = h;
 	pix->field = V4L2_FIELD_NONE;
@@ -654,8 +756,9 @@ static void aj_fill_raw(const struct apple_jpeg *jpeg, struct v4l2_pix_format_mp
 	/* Chroma follows the visible luma rows; the tail covers the MCU rows. */
 	pix->plane_fmt[0].bytesperline = layout.bytesperline;
 	pix->plane_fmt[0].sizeimage = layout.sizeimage;
-	aj_fill_colorimetry(pix);
+	aj_fill_colorimetry(pix, rgb);
 }
+EXPORT_SYMBOL_IF_KUNIT(aj_fill_raw);
 
 /*
  * The coded format follows the raw one. @keep is a JPEG buffer size already
@@ -666,11 +769,18 @@ static void aj_fill_coded(const struct apple_jpeg *jpeg,
 			  struct v4l2_pix_format_mplane *dst,
 			  const struct v4l2_pix_format_mplane *src, u32 keep)
 {
-	enum apple_jpeg_subsampling s = aj_subsampling(jpeg, src->pixelformat);
+	const struct aj_enc_fmt *fmt = aj_find_enc_fmt(jpeg, src->pixelformat) ?: &aj_enc_fmts[0];
+	bool rgb = fmt->pixfmt != AJ_PIXFMT_YUV_PLANAR;
+	/* RGB inputs can switch subsampling via control; budget worst-case 4:4:4. */
+	enum apple_jpeg_subsampling s = rgb ? AJ_SUBSAMPLING_444 : fmt->subsampling;
 
 	*dst = *src;
 	dst->pixelformat = V4L2_PIX_FMT_JPEG;
 	dst->num_planes = 1;
+	if (rgb) {
+		dst->ycbcr_enc = V4L2_YCBCR_ENC_601;
+		dst->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	}
 	memset(dst->plane_fmt, 0, sizeof(dst->plane_fmt));
 	dst->plane_fmt[0].sizeimage = apple_jpeg_coded_size(src->width, src->height, s, keep);
 }
@@ -687,11 +797,11 @@ static int aj_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc *f
 	const struct apple_jpeg *jpeg = aj_file_to_ctx(file)->jpeg;
 	unsigned int n = 0;
 
-	for (unsigned int s = 0; s < ARRAY_SIZE(aj_raw_fmts); s++) {
-		if (!apple_jpeg_has_subsampling(jpeg->variant->layout, s))
+	for (unsigned int i = 0; i < ARRAY_SIZE(aj_enc_fmts); i++) {
+		if (!aj_enc_fmt_supported(jpeg, &aj_enc_fmts[i]))
 			continue;
 		if (n++ == f->index) {
-			f->pixelformat = aj_raw_fmts[s];
+			f->pixelformat = aj_enc_fmts[i].fourcc;
 			return 0;
 		}
 	}
@@ -710,10 +820,9 @@ static int aj_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdesc *f
 static int aj_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *fs)
 {
 	const struct apple_jpeg *jpeg = aj_file_to_ctx(file)->jpeg;
-	bool raw = aj_subsampling(jpeg, fs->pixel_format) != AJ_SUBSAMPLING_420 ||
-		   fs->pixel_format == V4L2_PIX_FMT_NV12;
 
-	if (fs->index || (fs->pixel_format != V4L2_PIX_FMT_JPEG && !raw))
+	if (fs->index || (fs->pixel_format != V4L2_PIX_FMT_JPEG &&
+			  !aj_find_enc_fmt(jpeg, fs->pixel_format)))
 		return -EINVAL;
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fs->stepwise = (struct v4l2_frmsize_stepwise){
@@ -887,20 +996,26 @@ static struct apple_jpeg_dec_header aj_dec_stream(const struct apple_jpeg_ctx *c
 
 /*
  * Raw CAPTURE: the MCU-padded (coded) size, which the engine writes; the
- * visible size is the compose rectangle. JPEG is full-range BT.601.
+ * visible size is the compose rectangle. JPEG is full-range BT.601; RGB
+ * outputs are converted to full-range sRGB in hardware.
  */
 static void aj_dec_fill_cap(const struct apple_jpeg_ctx *ctx, struct v4l2_pix_format_mplane *pix)
 {
 	const struct apple_jpeg_variant *v = ctx->jpeg->variant;
 	struct apple_jpeg_dec_header hdr = aj_dec_stream(ctx);
-	enum apple_jpeg_subsampling out = aj_dec_out(pix->pixelformat);
+	const struct aj_dec_fmt *fmt = aj_find_dec_fmt(v, hdr.coded, pix->pixelformat);
 	struct apple_jpeg_dec_layout l;
+	bool rgb;
 
-	if (aj_dec_fmts[out] != pix->pixelformat || !apple_jpeg_can_decode(v, hdr.coded, out))
-		out = aj_dec_native(hdr.coded);
-	apple_jpeg_dec_layout(hdr.width, hdr.height, hdr.coded, out, &l);
+	if (!fmt)
+		fmt = &aj_dec_fmts[aj_dec_native(hdr.coded)];
+	rgb = fmt->pixfmt != AJ_PIXFMT_YUV_PLANAR;
+	if (rgb)
+		apple_jpeg_dec_rgb_layout(hdr.width, hdr.height, hdr.coded, &l);
+	else
+		apple_jpeg_dec_layout(hdr.width, hdr.height, hdr.coded, fmt->out, &l);
 	memset(pix, 0, sizeof(*pix));
-	pix->pixelformat = aj_dec_fmts[out];
+	pix->pixelformat = fmt->fourcc;
 	pix->width = l.coded_width;
 	pix->height = l.coded_height;
 	pix->field = V4L2_FIELD_NONE;
@@ -908,7 +1023,7 @@ static void aj_dec_fill_cap(const struct apple_jpeg_ctx *ctx, struct v4l2_pix_fo
 	pix->plane_fmt[0].bytesperline = l.bytesperline;
 	pix->plane_fmt[0].sizeimage = l.sizeimage;
 	pix->colorspace = V4L2_COLORSPACE_SRGB;
-	pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
+	pix->ycbcr_enc = rgb ? V4L2_YCBCR_ENC_DEFAULT : V4L2_YCBCR_ENC_601;
 	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
 	pix->xfer_func = V4L2_XFER_FUNC_SRGB;
 }
@@ -946,7 +1061,7 @@ static void aj_dec_take(struct apple_jpeg_ctx *ctx, const struct apple_jpeg_dec_
 	ctx->cfg = *hdr;
 	ctx->cfg_valid = true;
 	ctx->stalled = false;
-	ctx->dst.pixelformat = aj_dec_fmts[aj_dec_native(hdr->coded)];
+	ctx->dst.pixelformat = aj_dec_fmts[aj_dec_native(hdr->coded)].fourcc;
 	aj_dec_fill_cap(ctx, &ctx->dst);
 }
 
@@ -989,23 +1104,22 @@ static int aj_dec_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdes
 {
 	struct apple_jpeg_ctx *ctx = aj_file_to_ctx(file);
 	struct apple_jpeg_dec_header hdr;
-	enum apple_jpeg_subsampling native;
-	unsigned int n = 0;
+	unsigned int native, n = 0;
 
 	aj_dec_adopt(ctx);
 	hdr = aj_dec_stream(ctx);
 	native = aj_dec_native(hdr.coded);
 
 	if (!f->index) {
-		f->pixelformat = aj_dec_fmts[native];
+		f->pixelformat = aj_dec_fmts[native].fourcc;
 		return 0;
 	}
-	for (unsigned int s = 0; s < ARRAY_SIZE(aj_dec_fmts); s++) {
-		if (s == native ||
-		    !apple_jpeg_can_decode(ctx->jpeg->variant, hdr.coded, s))
+	for (unsigned int i = 0; i < ARRAY_SIZE(aj_dec_fmts); i++) {
+		if (i == native ||
+		    !aj_dec_fmt_supported(ctx->jpeg->variant, hdr.coded, &aj_dec_fmts[i]))
 			continue;
 		if (++n == f->index) {
-			f->pixelformat = aj_dec_fmts[s];
+			f->pixelformat = aj_dec_fmts[i].fourcc;
 			return 0;
 		}
 	}
@@ -1014,8 +1128,11 @@ static int aj_dec_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdes
 
 static int aj_dec_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *fs)
 {
+	const struct apple_jpeg *jpeg = aj_file_to_ctx(file)->jpeg;
+
 	if (fs->index || (fs->pixel_format != V4L2_PIX_FMT_JPEG &&
-			  aj_dec_fmts[aj_dec_out(fs->pixel_format)] != fs->pixel_format))
+			  !aj_find_dec_fmt(jpeg->variant, AJ_SUBSAMPLING_420,
+					   fs->pixel_format)))
 		return -EINVAL;
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fs->stepwise = (struct v4l2_frmsize_stepwise){ 1, AJ_MAX_SIZE, 1, 1, AJ_MAX_SIZE, 1 };
@@ -1084,9 +1201,9 @@ static int aj_dec_g_selection(struct file *file, void *priv, struct v4l2_selecti
 	switch (s->target) {
 	case V4L2_SEL_TGT_COMPOSE:
 	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
-	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
 		s->r = (struct v4l2_rect){ 0, 0, hdr.width, hdr.height };
 		return 0;
+	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
 	case V4L2_SEL_TGT_COMPOSE_PADDED:
 		s->r = (struct v4l2_rect){ 0, 0, ctx->dst.width, ctx->dst.height };
 		return 0;
@@ -1360,6 +1477,11 @@ static int aj_init_queue(struct apple_jpeg_ctx *ctx, struct vb2_queue *q, u32 ty
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	q->lock = &ctx->jpeg->lock;
 	q->dev = ctx->jpeg->dev;
+	/*
+	 * The decoder also reads from the picture it writes. An imported DMA-BUF
+	 * is mapped for the queue direction only, and the DART faults the read.
+	 */
+	q->bidirectional = ctx->dec && V4L2_TYPE_IS_CAPTURE(type);
 	return vb2_queue_init(q);
 }
 
@@ -1398,11 +1520,15 @@ static int aj_open(struct file *file)
 	ctx->src.height = 1080;
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
 
-	v4l2_ctrl_handler_init(&ctx->hdl, 2);
+	v4l2_ctrl_handler_init(&ctx->hdl, ctx->dec ? 1 : 3);
 	if (ctx->dec) {
 		aj_dec_fill_out(&ctx->src);
 		ctx->dst.pixelformat = V4L2_PIX_FMT_NV12;
 		aj_dec_fill_cap(ctx, &ctx->dst);
+		if (apple_jpeg_has_rgb(jpeg->variant->layout))
+			ctx->alpha = v4l2_ctrl_new_std(&ctx->hdl, &aj_ctrl_ops,
+						       V4L2_CID_ALPHA_COMPONENT,
+						       0, 255, 1, 255);
 	} else {
 		ctx->src.pixelformat = V4L2_PIX_FMT_NV12;
 		aj_fill_raw(jpeg, &ctx->src);
@@ -1411,6 +1537,16 @@ static int aj_open(struct file *file)
 						 V4L2_CID_JPEG_COMPRESSION_QUALITY, 1, 100, 1, 75);
 		ctx->restart = v4l2_ctrl_new_std(&ctx->hdl, &aj_ctrl_ops,
 						 V4L2_CID_JPEG_RESTART_INTERVAL, 0, U16_MAX, 1, 0);
+		if (apple_jpeg_has_rgb(jpeg->variant->layout)) {
+			u64 mask = BIT_ULL(V4L2_JPEG_CHROMA_SUBSAMPLING_411) |
+				   BIT_ULL(V4L2_JPEG_CHROMA_SUBSAMPLING_410);
+
+			ctx->subsampling = v4l2_ctrl_new_std_menu(&ctx->hdl, &aj_ctrl_ops,
+								  V4L2_CID_JPEG_CHROMA_SUBSAMPLING,
+								  V4L2_JPEG_CHROMA_SUBSAMPLING_GRAY,
+								  mask,
+								  V4L2_JPEG_CHROMA_SUBSAMPLING_420);
+		}
 	}
 	if (ctx->hdl.error) {
 		ret = ctx->hdl.error;
@@ -1942,6 +2078,41 @@ void aj_kunit_get_dec_state(struct apple_jpeg_ctx *ctx, bool *stalled,
 	spin_unlock_irqrestore(&ctx->drain_lock, flags);
 }
 EXPORT_SYMBOL_IF_KUNIT(aj_kunit_get_dec_state);
+
+int aj_kunit_queue_init(struct apple_jpeg_ctx *ctx, bool dec,
+			struct vb2_queue *src, struct vb2_queue *dst)
+{
+	ctx->dec = dec;
+	return aj_queue_init(ctx, src, dst);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_queue_init);
+
+int aj_kunit_dec_selection(struct apple_jpeg_ctx *ctx, u32 width, u32 height,
+			   struct v4l2_selection *s)
+{
+	struct file file = { .private_data = &ctx->fh };
+
+	ctx->src.width = width;
+	ctx->src.height = height;
+	aj_dec_fill_cap(ctx, &ctx->dst);
+	return aj_dec_g_selection(&file, NULL, s);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_dec_selection);
+
+void aj_kunit_fill_coded(const struct apple_jpeg *jpeg,
+			 struct v4l2_pix_format_mplane *dst,
+			 const struct v4l2_pix_format_mplane *src, u32 keep)
+{
+	aj_fill_coded(jpeg, dst, src, keep);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_fill_coded);
+
+void aj_kunit_dec_fill_cap(const struct apple_jpeg_ctx *ctx,
+			   struct v4l2_pix_format_mplane *pix)
+{
+	aj_dec_fill_cap(ctx, pix);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_dec_fill_cap);
 
 int aj_kunit_release_with_ctrl_event(struct apple_jpeg *jpeg)
 {

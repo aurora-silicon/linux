@@ -228,13 +228,7 @@ fn collect_perf(dev: &device::Device, adt: &Adt<'_>, sgx: usize, out: &mut GpuAd
         out.perf_mv[i] = le32(core, 8 * i + 4).ok_or(EINVAL)?;
         out.sram_mv[i] = le32(sram, 8 * i + 4).ok_or(EINVAL)?;
         if !(100..=1100).contains(&out.perf_mv[i]) || !(100..=1100).contains(&out.sram_mv[i]) {
-            dev_err!(
-                dev,
-                "ADT perf-state {} voltage {}/{} mV out of range\n",
-                i,
-                out.perf_mv[i],
-                out.sram_mv[i]
-            );
+            dev_err!(dev, "ADT perf-state {} voltage out of range\n", i);
             return Err(EINVAL);
         }
     }

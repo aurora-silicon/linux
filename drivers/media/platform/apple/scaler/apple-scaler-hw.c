@@ -9,6 +9,7 @@
  * values the engine is driven with for those layouts.
  */
 #include <linux/array_size.h>
+#include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/errno.h>
 #include <linux/export.h>
@@ -93,12 +94,12 @@ static const struct asc_format asc_formats[] = {
 		.sampling = 0x46, .swizzle = ASC_SWIZZLE_CBCR, .planes = 2,
 		.bpp = { 1, 2 }, .hsub = 2, .vsub = 2, .yuv = true, .lossless = true,
 	}, {
-		/* Apple Interchange 8-bit 4:2:0 (RDMA input only, MSR23). */
+		/* Apple Interchange 8-bit 4:2:0 (MSR23). */
 		.fourcc = V4L2_PIX_FMT_APPLE_AX12, .layout = 0xc, .code = 0x78,
 		.planes = 2, .bpp = { 1, 2 }, .hsub = 2, .vsub = 2,
 		.yuv = true, .msr23_only = true, .interchange = true,
 	}, {
-		/* Apple Interchange 10-bit 4:2:0 dense (RDMA input only, MSR23). */
+		/* Apple Interchange 10-bit 4:2:0 dense (MSR23). */
 		.fourcc = V4L2_PIX_FMT_APPLE_AX03, .layout = 0xc, .code = 0x7c,
 		.planes = 2, .bpp = { 2, 4 }, .hsub = 2, .vsub = 2,
 		.yuv = true, .wide = true, .msr23_only = true, .interchange = true,
@@ -353,9 +354,16 @@ static void asc_emit_image(struct asc_emit *e, const struct asc_dma_regs *r,
 			   const struct asc_image *img)
 {
 	const struct asc_format *f = img->fmt;
+	u32 bw = img->buf_width ?: img->width;
+	u32 bh = img->buf_height ?: img->height;
 	/* Plane 2 is never used; the engine still takes it at luma size. */
-	u32 pw[3] = { img->width, img->width / f->hsub, img->width };
-	u32 ph[3] = { img->height, img->height / f->vsub, img->height };
+	u32 pw[3] = { bw, bw / f->hsub, bw };
+	u32 ph[3] = { bh, bh / f->vsub, bh };
+	u32 off[3] = {
+		img->top << 16 | img->left,
+		(img->top / f->vsub) << 16 | (img->left / f->hsub),
+		0,
+	};
 	unsigned int i, nplanes = f->planes == 1 ? 3 : f->planes;
 
 	asc_emit(e, r->layout, f->layout);
@@ -389,13 +397,13 @@ static void asc_emit_image(struct asc_emit *e, const struct asc_dma_regs *r,
 		}
 	}
 	for (i = 0; i < 3; i++)
-		asc_emit(e, r->offset + 4 * i, 0);
+		asc_emit(e, r->offset + 4 * i, i < f->planes ? off[i] : 0);
 	asc_emit(e, r->swizzle, f->swizzle);
 	asc_emit(e, r->size, img->width);
 	asc_emit(e, r->size + 4, img->height);
 	for (i = 0; i < 3; i++) {
-		asc_emit(e, r->plane_width + 4 * i, f->planes == 1 ? img->width : pw[i]);
-		asc_emit(e, r->plane_height + 4 * i, f->planes == 1 ? img->height : ph[i]);
+		asc_emit(e, r->plane_width + 4 * i, f->planes == 1 ? bw : pw[i]);
+		asc_emit(e, r->plane_height + 4 * i, f->planes == 1 ? bh : ph[i]);
 	}
 }
 
@@ -689,13 +697,19 @@ static void asc_emit_axis(struct asc_emit *e, const struct asc_job *job, bool ho
 {
 	u32 base = horizontal ? 0x2000 : 0x1000;
 	unsigned int taps = horizontal ? 15 : 9, t, s;
-	u32 in = horizontal ? job->src.width : job->src.height;
-	u32 out = horizontal ? job->dst.width : job->dst.height;
+	u32 sw, sh;
+	u32 in, out;
 	u32 flags = job->src.fmt->yuv && job->src.fmt->hsub > 1 ? BIT(1) : 0;
-	u32 step = asc_scale_ratio(in, out), inv = asc_scale_ratio(out, in);
+	u32 step, inv;
 	const struct asc_filter *f = NULL;
 	bool sub_to_sub = flags && job->dst.fmt->yuv && job->dst.fmt->hsub > 1;
 	s32 init = 0, cinit;
+
+	asc_job_src_dims(job, &sw, &sh);
+	in = horizontal ? sw : sh;
+	out = horizontal ? job->dst.width : job->dst.height;
+	step = asc_scale_ratio(in, out);
+	inv = asc_scale_ratio(out, in);
 
 	if (in != out) {
 		f = asc_filter_for(step);
@@ -772,13 +786,43 @@ static void asc_emit_csc(struct asc_emit *e, const struct asc_csc *csc)
 /* Control words the engine is driven with for every job on macOS. */
 static const struct asc_reg asc_job_fixed[] = {
 	{ 0x000e4, 0x00000000 }, { 0x000e8, 0x00000038 }, { 0x00124, 0x00000000 },
-	{ 0x00380, 0x00000000 }, { 0x03000, 0x00000000 }, { 0x07418, 0xffffffff },
+	{ 0x03000, 0x00000000 }, { 0x07418, 0xffffffff },
 	{ 0x16000, 0x00000000 }, { 0x16004, 0x244024c0 }, { 0x16080, 0x00000000 },
 	{ 0x16084, 0x0b710367 }, { 0x16088, 0x00000128 }, { 0x16504, 0x02000500 },
 	{ 0x16508, 0x00003200 }, { 0x1651c, 0x00851400 }, { 0x16534, 0x00000008 },
 	{ 0x16568, 0x00250500 }, { 0x16588, 0x00496513 }, { 0x16600, 0x00000015 },
 	{ 0x16800, 0x00000000 }, { 0x25080, 0x00000000 },
 };
+
+/*
+ * Orientation control at ASC_FLIP_ROTATE (0x380): bits 1:0 encode clockwise
+ * quarter turns (0, 90, 180, 270), bit 2 mirrors top-to-bottom, and bit 3
+ * mirrors left-to-right. Reduce every (rotate, hflip, vflip) combination to
+ * its canonical D4 representation (clockwise rotation followed by mirroring
+ * the rotated picture).
+ */
+static u32 asc_job_orient(const struct asc_job *job)
+{
+	unsigned int rot = job->rotate / 90;
+	bool h = job->hflip, v = job->vflip;
+
+	if (h && v) {
+		rot = (rot + 2) & 3;
+		h = false;
+		v = false;
+	}
+	if (rot == 2 && (h || v)) {
+		rot = 0;
+		swap(h, v);
+	}
+	if (rot == 3 && (h || v)) {
+		rot = 1;
+		swap(h, v);
+	}
+	return FIELD_PREP(ASC_FLIP_ROTATE_ROT_MASK, rot) |
+	       (v ? ASC_FLIP_ROTATE_VFLIP : 0) |
+	       (h ? ASC_FLIP_ROTATE_HFLIP : 0);
+}
 
 /*
  * The MSR20 generation (M4, M4 Pro/Max, A18 Pro) has a control block at
@@ -794,13 +838,24 @@ static const struct asc_reg asc_job_fixed_msr20[] = {
 static bool asc_image_ok(const struct asc_image *img, bool msr10)
 {
 	const struct asc_format *f = img->fmt;
+	u32 bw, bh;
 	unsigned int i;
 	u64 min_stride;
 
 	if (!f || f->msr23_only || !f->hsub || !f->vsub || !f->planes ||
 	    f->planes > ASC_MAX_PLANES || !img->width || !img->height)
 		return false;
-	if (img->width % f->hsub || img->height % f->vsub)
+	if (!!img->buf_width != !!img->buf_height)
+		return false;
+	bw = img->buf_width ?: img->width;
+	bh = img->buf_height ?: img->height;
+	if (img->left > U16_MAX || img->top > U16_MAX ||
+	    img->left > bw || img->width > bw - img->left ||
+	    img->top > bh || img->height > bh - img->top)
+		return false;
+	if (img->width % f->hsub || img->height % f->vsub ||
+	    bw % f->hsub || bh % f->vsub ||
+	    img->left % f->hsub || img->top % f->vsub)
 		return false;
 	if (msr10) {
 		for (i = 0; i < f->planes; i++) {
@@ -811,9 +866,12 @@ static bool asc_image_ok(const struct asc_image *img, bool msr10)
 		}
 	}
 	if (f->lossless) {
-		u64 tx = DIV_ROUND_UP_ULL(img->width, 32);
-		u64 ty = DIV_ROUND_UP_ULL(img->height, 32);
+		u64 tx = DIV_ROUND_UP_ULL(bw, 32);
+		u64 ty = DIV_ROUND_UP_ULL(bh, 32);
 		u64 grid, y_pitch, c_pitch, bytes;
+
+		if (img->left || img->top || img->width != bw || img->height != bh)
+			return false;
 
 		if (tx > U32_MAX / 1024 || ty > U32_MAX / 1024)
 			return false;
@@ -825,11 +883,11 @@ static bool asc_image_ok(const struct asc_image *img, bool msr10)
 			return false;
 		return img->stride[0] >= y_pitch && img->stride[1] >= c_pitch;
 	}
-	if (check_mul_overflow((u64)img->width, (u64)f->bpp[0], &min_stride) ||
+	if (check_mul_overflow((u64)bw, (u64)f->bpp[0], &min_stride) ||
 	    img->stride[0] < min_stride)
 		return false;
 	if (f->planes > 1) {
-		u64 cw = img->width / f->hsub;
+		u64 cw = bw / f->hsub;
 
 		if (check_mul_overflow(cw, (u64)f->bpp[1], &min_stride) ||
 		    img->stride[1] < min_stride)
@@ -852,14 +910,21 @@ int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max
 	const struct asc_format *s, *d;
 	struct asc_emit e = { .w = w, .max = max };
 	unsigned int i;
+	u32 sw, sh;
 
 	if (!job || (!w && max) || (job->msr10 && job->msr20))
 		return -EINVAL;
+	if (job->rotate % 90 || job->rotate > 270)
+		return -EINVAL;
+	/* Destination compose is applied to dst.dva by the caller. */
+	if (job->dst.left || job->dst.top || job->dst.buf_width || job->dst.buf_height)
+		return -EINVAL;
 	s = job->src.fmt;
 	d = job->dst.fmt;
+	asc_job_src_dims(job, &sw, &sh);
 	if (!asc_image_ok(&job->src, job->msr10) || !asc_image_ok(&job->dst, job->msr10) ||
-	    !asc_scale_ok(job->src.width, job->dst.width) ||
-	    !asc_scale_ok(job->src.height, job->dst.height))
+	    !asc_scale_ok(sw, job->dst.width) ||
+	    !asc_scale_ok(sh, job->dst.height))
 		return -EINVAL;
 	/* The lossless layouts are converted at 1:1 only. */
 	if ((s->lossless || d->lossless) && asc_job_scaled(job))
@@ -871,6 +936,7 @@ int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max
 	asc_emit(&e, ASC_CSC_CTRL, ASC_CSC_CTRL_BYPASS);
 	asc_emit_image(&e, job->msr10 ? &asc_rdma_msr10 : &asc_rdma, &job->src);
 	asc_emit_image(&e, job->msr10 ? &asc_wdma_msr10 : &asc_wdma, &job->dst);
+	asc_emit(&e, ASC_FLIP_ROTATE, asc_job_orient(job));
 	asc_emit_memory(&e, job);
 	/*
 	 * Alpha fill: constant opaque alpha for R'G'B' written from a source

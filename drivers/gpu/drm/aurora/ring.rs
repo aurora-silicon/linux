@@ -18,6 +18,23 @@ use crate::rt;
 
 pub(crate) const MAX_PKT_BYTES: u32 = uapi::DRM_AURORA_MAX_PKT_BYTES;
 pub(crate) const MAX_SAMPLER_COUNT: u32 = 0x10000;
+const SAMPLER_BYTES: u64 = 8;
+/// Units of a ZLS layer stride: bits 31:14 count them, minus one.
+const ZLS_PAGE_BYTES: u64 = 0x4000;
+const ZLS_LINE_BYTES: u64 = 0x80;
+
+/// Checks that `QUEUE_CREATE.usc_exec_base` places its 4 GiB USC shader execution window
+/// `[base, base + 2^32)` strictly within `[spec.vm_start, spec.vm_end)`.
+#[inline]
+pub(crate) const fn valid_usc_exec_base(spec: &crate::chip::ChipSpec, base: u64) -> bool {
+    if base < spec.vm_start {
+        return false;
+    }
+    match base.checked_add(1u64 << 32) {
+        Some(end) => end <= spec.vm_end,
+        None => false,
+    }
+}
 
 const PROCESS_EMPTY_TILES: u32 =
     uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
@@ -29,11 +46,12 @@ const NO_VERTEX_CLUSTERING: u32 =
     uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
 const WHOLE_ATTACHMENTS: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
 const MESH_OUTPUT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT;
+const SPLIT_EMPTY_TILES: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
 /// Render flags every tier takes before capability checks (stock g16/command.rs:573-592,
 /// g17/command.rs:65-72).
 const BASE_RENDER_FLAGS: u32 = PROCESS_EMPTY_TILES | DBIAS_IS_INT | FEW_PRIMITIVES;
 /// Render flags every SKSM tier takes.
-const RENDER_FLAGS: u32 = BASE_RENDER_FLAGS | MESH_OUTPUT;
+const RENDER_FLAGS: u32 = BASE_RENDER_FLAGS | MESH_OUTPUT | SPLIT_EMPTY_TILES;
 /// Render flags only the HAL300 command set takes (stock g17/command.rs:69, 842-849).
 const M5_RENDER_FLAGS: u32 = SHADER_WRITES | WHOLE_ATTACHMENTS;
 
@@ -102,6 +120,9 @@ const _: () = {
 pub(crate) struct RenderLimits {
     /// Tile buffer bytes a utile may use: sample size x utile area x samples.
     pub(crate) max_tile_buffer: u32,
+    /// Legal user GPU virtual address range `[vm_start, vm_end)` for this chip's UAT width.
+    pub(crate) vm_start: u64,
+    pub(crate) vm_end: u64,
     /// 8 samples per pixel (M5).
     pub(crate) samples8: bool,
     /// Classic: the ISP scissor base is 4-byte aligned, `ppp_ctrl`, `zls_ctrl` and
@@ -112,6 +133,8 @@ pub(crate) struct RenderLimits {
     pub(crate) scratch_va: Option<(u64, u64)>,
     /// Classic G15/G16 depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
     pub(crate) zls_depth_only: bool,
+    /// HAL400: a depth or stencil layer stride with bit 0 clear counts 128-byte lines.
+    pub(crate) zls_line_stride: bool,
     /// The render flags the tier takes.
     pub(crate) render_flags: u32,
     /// The compute flags the tier takes.
@@ -135,6 +158,9 @@ pub(crate) struct RenderLimits {
     /// live shader-core count and SMA directory lane span; 0 on non-HAL400 chips.
     pub(crate) g18_compute_uscs: u32,
     pub(crate) g18_compute_dir_lanes: u32,
+    /// HAL400 compute packets may bring ray-query scratch
+    /// (`DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY`, [`g18_ray_query`]).
+    pub(crate) g18_ray_query: bool,
 }
 
 impl RenderLimits {
@@ -162,14 +188,15 @@ impl RenderLimits {
                 } else {
                     0
                 };
-                let scratch = if spec.is_tier3() { VERTEX_SCRATCH } else { 0 };
+                /* Tier 3 has its own render encoder, which doesn't know SPLIT_EMPTY_TILES. */
+                let tier = if spec.is_tier3() { VERTEX_SCRATCH } else { SPLIT_EMPTY_TILES };
                 (
-                    BASE_RENDER_FLAGS | mesh | clustering | scratch,
+                    BASE_RENDER_FLAGS | mesh | clustering | tier,
                     as_build | NO_QUERY_ACCESS | visible,
                 )
             }
             crate::chip::CmdAbi::SksmHal300 | crate::chip::CmdAbi::SksmHal400 => {
-                let hints = if spec.compute_visible_completion() {
+                let hints = if spec.compute_placement() {
                     COST_MASK
                 } else {
                     0
@@ -180,10 +207,13 @@ impl RenderLimits {
         };
         Self {
             max_tile_buffer: spec.max_tile_buffer_bytes,
+            vm_start: spec.vm_start,
+            vm_end: spec.vm_end,
             samples8: spec.has_flag(crate::chip::CHIP_F_SAMPLES8),
             classic: spec.cmd_abi == crate::chip::CmdAbi::Classic,
             scratch_va: spec.is_tier3().then_some((spec.vm_start, spec.vm_end)),
             zls_depth_only: spec.supports_zls_depth_only(),
+            zls_line_stride: spec.is_hal400(),
             render_flags,
             compute_flags,
             attachments: spec.has_flag(crate::chip::CHIP_F_RENDER_ATTACHMENTS),
@@ -201,6 +231,7 @@ impl RenderLimits {
             } else {
                 0
             },
+            g18_ray_query: g18_ray_query(spec, g18_ray_query_param()),
         }
     }
 
@@ -227,6 +258,79 @@ impl RenderLimits {
         limits
     }
 
+    /// Render packets take `DRM_AURORA_RENDER_SPLIT_EMPTY_TILES`
+    /// (`DRM_AURORA_FEAT_SPLIT_EMPTY_TILES`).
+    pub(crate) fn takes_split_empty_tiles(&self) -> bool {
+        self.render_flags & SPLIT_EMPTY_TILES != 0
+    }
+
+    #[inline]
+    const fn va_in_user_range(&self, va: u64) -> bool {
+        va >= self.vm_start && va < self.vm_end
+    }
+
+    #[inline]
+    const fn opt_va_in_user_range(&self, va: u64) -> bool {
+        va == 0 || self.va_in_user_range(va)
+    }
+
+    /// Whether every layer of a depth, stencil or compression metadata surface starts in the user
+    /// range. The registers take `base` and `stride` as they are, so a zero `base` is stepped too.
+    /// A stride counts 16 KiB pages with bit 0 set. With it clear, it counts 128-byte lines if
+    /// `lines`; elsewhere nothing sends that form for an array, and it is bounded as pages.
+    /// The last layer's size isn't known here, but the gap from `vm_end` to TTB1 (64 GiB or more)
+    /// is larger than any layer.
+    #[inline]
+    const fn zls_ok(&self, base: u64, stride: u32, layers: u16, lines: bool) -> bool {
+        let unit = if lines && stride & 1 == 0 {
+            ZLS_LINE_BYTES
+        } else {
+            ZLS_PAGE_BYTES
+        };
+        /* At most 2^32 * 2^16. */
+        let span = ((stride >> 14) as u64 + 1) * unit * (layers.saturating_sub(1) as u64);
+        if stride & 0x3ffe != 0 || !self.opt_va_in_user_range(base) {
+            return false;
+        }
+        match base.checked_add(span) {
+            Some(last) => last < self.vm_end,
+            None => false,
+        }
+    }
+
+    #[inline]
+    const fn sampler_ok(&self, heap: u64, count: u32) -> bool {
+        if (heap == 0) != (count == 0) {
+            return false;
+        }
+        if count == 0 {
+            return true;
+        }
+        if !self.va_in_user_range(heap) {
+            return false;
+        }
+        match heap.checked_add((count as u64) * SAMPLER_BYTES) {
+            Some(end) => end <= self.vm_end,
+            None => false,
+        }
+    }
+
+    #[inline]
+    fn check_ray_tables(&self, t: &rt::Tables) -> Result {
+        if !t.enabled() {
+            return Ok(());
+        }
+        let end = t.pool.checked_add(t.pool_bytes).ok_or(EINVAL)?;
+        if t.pool < self.vm_start || end > self.vm_end {
+            return Err(EINVAL);
+        }
+        let code = t.default_program & 0x0000_ffff_ffff_ffff;
+        if code != 0 && !self.va_in_user_range(code) {
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
+
     fn check(&self, r: &uapi::drm_aurora_pkt_render) -> Result {
         let samples_ok = matches!(r.samples, 1 | 2 | 4) || (self.samples8 && r.samples == 8);
         let utile_ok = matches!(
@@ -244,14 +348,33 @@ impl RenderLimits {
             self.max_tile_buffer
         };
         let scissor_align = if self.classic { 3 } else { 7 };
+        let oclqry_align = if self.classic && self.scratch_va.is_none() {
+            15
+        } else {
+            7
+        };
+        let vdm_compact_bad = self.scratch_va.is_none()
+            && crate::cmd::try_compact_va(r.vdm_ctrl_stream_base).is_none();
         if !samples_ok
             || !utile_ok
             || r.layers == 0
             || tile_buffer > u64::from(max_tile_buffer)
             || r.vdm_ctrl_stream_base == 0
             || r.vdm_ctrl_stream_base & 3 != 0
+            || !self.va_in_user_range(r.vdm_ctrl_stream_base)
+            || vdm_compact_bad
             || r.isp_scissor_base == 0
             || r.isp_scissor_base & scissor_align != 0
+            || !self.va_in_user_range(r.isp_scissor_base)
+            || r.isp_dbias_base & scissor_align != 0
+            || !self.opt_va_in_user_range(r.isp_dbias_base)
+            || r.isp_oclqry_base & oclqry_align != 0
+            || !self.opt_va_in_user_range(r.isp_oclqry_base)
+            || !self.zls_ok(r.depth_base, r.depth_stride_bytes, r.layers, self.zls_line_stride)
+            || !self.zls_ok(r.depth_comp_base, r.depth_comp_stride_bytes, r.layers, true)
+            || !self.zls_ok(r.stencil_base, r.stencil_stride_bytes, r.layers, self.zls_line_stride)
+            || !self.zls_ok(r.stencil_comp_base, r.stencil_comp_stride_bytes, r.layers, true)
+            || !self.sampler_ok(r.sampler_heap, r.sampler_count)
         {
             return Err(EINVAL);
         }
@@ -299,7 +422,10 @@ impl RenderLimits {
             || base & 3 != 0
             || end & 3 != 0
             || empty_bad
+            || !self.va_in_user_range(base)
+            || end > self.vm_end
             || (self.classic && end - base > 1 << 31)
+            || !self.sampler_ok(c.sampler_heap, c.sampler_count)
         {
             return Err(EINVAL);
         }
@@ -312,10 +438,13 @@ impl RenderLimits {
     /// An M5-like chip, for tests.
     pub(crate) const KUNIT: Self = Self {
         max_tile_buffer: 65536,
+        vm_start: crate::chip::VM_START_DEFAULT,
+        vm_end: crate::chip::VM_END_42BIT,
         samples8: true,
         classic: false,
         scratch_va: None,
         zls_depth_only: false,
+        zls_line_stride: false,
         render_flags: RENDER_FLAGS | M5_RENDER_FLAGS,
         compute_flags: M5_COMPUTE_FLAGS | COST_MASK,
         attachments: true,
@@ -325,7 +454,19 @@ impl RenderLimits {
         render_ray: false,
         g18_compute_uscs: 0,
         g18_compute_dir_lanes: 0,
+        g18_ray_query: false,
     };
+}
+
+/// The `g18_ray_query` module parameter, set only while the module loads.
+pub(crate) fn g18_ray_query_param() -> bool {
+    crate::module_parameters::g18_ray_query.value() == 1
+}
+
+/// Whether `spec` is a HAL400 chip whose compute packets may bring ray-query scratch. The driver
+/// side isn't conformant yet, so it takes `param`, the `g18_ray_query` module parameter.
+pub(crate) fn g18_ray_query(spec: &crate::chip::ChipSpec, param: bool) -> bool {
+    param && spec.is_hal400() && rt_tier(spec) != rt::Tier::None
 }
 
 /// The command set `spec`'s compute ray queries are checked and encoded for: stock runs ray
@@ -825,8 +966,12 @@ pub(crate) fn decode_packet_into(
                     return Err(EINVAL);
                 }
                 out.attachments = decode_attachments(pkt, pay_off, pay_len, sub.count)?;
-                if is_compute {
-                    for &(start, end) in &out.attachments.ranges[..out.attachments.count] {
+                let hw_forwarded = is_compute || limits.classic;
+                for &(start, end) in &out.attachments.ranges[..out.attachments.count] {
+                    if end > limits.vm_end || (hw_forwarded && start < limits.vm_start) {
+                        return Err(EINVAL);
+                    }
+                    if is_compute {
                         let sl = start / 0x80;
                         let el = end.div_ceil(0x80);
                         if el >= (1u64 << 41) || el - sl > u64::from(u32::MAX) {
@@ -887,12 +1032,15 @@ pub(crate) fn decode_packet_into(
                     read_pod(pkt, pay_off + i * rt::RAY_QUERY_SIZE).ok_or(EINVAL)
                 };
                 if compute {
-                    out.compute_ray = rt::ComputeRay::new(&entry(0)?, limits.ray)?;
+                    let ray = rt::ComputeRay::new(&entry(0)?, limits.ray)?;
+                    limits.check_ray_tables(&ray.tables)?;
+                    out.compute_ray = ray;
                 } else {
-                    out.render_ray = [
-                        rt::StageRay::new(&entry(0)?, limits.ray)?,
-                        rt::StageRay::new(&entry(1)?, limits.ray)?,
-                    ];
+                    let vtx = rt::StageRay::new(&entry(0)?, limits.ray)?;
+                    let frag = rt::StageRay::new(&entry(1)?, limits.ray)?;
+                    limits.check_ray_tables(&vtx.tables)?;
+                    limits.check_ray_tables(&frag.tables)?;
+                    out.render_ray = [vtx, frag];
                 }
                 out.has_ray = true;
             }
@@ -960,7 +1108,7 @@ pub(crate) fn decode_packet_into(
             res.policy
                 .plan(&demand, res.priority, ray.gen2.pages(), ray.auxiliary)?;
     } else if out.compute_ray.gen2.enabled() {
-        if limits.g18_compute_uscs != 0 && out.has_resources {
+        if limits.g18_ray_query && limits.g18_compute_uscs != 0 && out.has_resources {
             crate::hal400::add_compute_scs_to_plan(
                 &mut out.compute_plan,
                 out.compute_ray.gen2.pages(),

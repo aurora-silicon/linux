@@ -88,7 +88,7 @@ pub(crate) const FEATURE_PASSWORD: u32 = 4;
 /// while the bag is loaded (the wrapped bag carries no count and the
 /// enclave keeps no anti-replay record for it), so a FIDO PIN retry budget
 /// built on it would not be root-proof. aurora-fido offers no PIN without it.
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) const FEATURE_PERSISTENT_ATTEMPTS: u32 = 8;
 /// `INFO.features`: the authorization-context requests (`SEP_KEY_CTX_*`)
 /// are accepted, as `key_device` gates them.
@@ -116,17 +116,9 @@ pub(crate) const SYSKEY_PUB_MAX: usize = 128;
 pub(crate) const SYSKEY_CERT_MAX: usize = 16256;
 
 /// System key types (`skt` wire values).
-#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
-pub(crate) const SYSKEY_SIK: u32 = crate::refkey::SYSKEY_SIK;
 pub(crate) const ATTEST_KEY_UIK: u32 = crate::refkey::ATTEST_KEY_UIK;
-#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
-pub(crate) const SYSKEY_OIK: u32 = crate::refkey::SYSKEY_OIK;
 pub(crate) const ATTEST_KEY_DAK: u32 = crate::refkey::ATTEST_KEY_DAK;
-#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
-pub(crate) const SYSKEY_SDAK: u32 = crate::refkey::SYSKEY_SDAK;
-/// System key generations (`skg` wire values): factory (1, SIK) and committed (2).
-#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
-pub(crate) const SYSKEY_GEN_FACTORY: u32 = crate::refkey::SYSKEY_GEN_FACTORY;
+/// The committed system key generation (`skg` wire value).
 pub(crate) const ATTEST_GEN_COMMITTED: u32 = crate::refkey::ATTEST_GEN_COMMITTED;
 
 /// `CREATE` flag: signing needs a Touch ID match of a currently enrolled
@@ -837,7 +829,7 @@ pub(crate) fn read_request(cmd: u32, arg: usize) -> Result<KeyRequest> {
     })
 }
 
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn info() -> Info {
     info_for(false)
 }
@@ -3044,6 +3036,7 @@ mod one_op_tests {
 #[::kernel::macros::kunit_tests(apple_sep_key_fuzz)]
 mod fuzz_tests {
     use super::*;
+    use crate::refkey::{SYSKEY_GEN_FACTORY, SYSKEY_OIK, SYSKEY_SDAK, SYSKEY_SIK};
     use kernel::transmute::AsBytes;
 
     /// A small deterministic generator, so a failure replays.

@@ -103,12 +103,23 @@ MUTATIONS = {
     'stale-managed-on-unplug': ('\tsubstream->managed_buffer_alloc = 0;\n\n'
                                 '\thave_dma = !cpriv->open_unplugged;',
                                 '\thave_dma = !cpriv->open_unplugged;'),
+    # Leave the buffer of an unplugged output without a limit.
+    'no-void-limit': ('\t\thw.buffer_bytes_max = DCPAUD_VOID_BUFFER_MAX;\n', ''),
     # Fail to re-arm managed_buffer_alloc when reopening plugged after an unplugged open.
     'no-rearm-managed-on-plug': ('\t\t} else {\n'
                                  '\t\t\tsubstream->managed_buffer_alloc = 1;\n'
                                  '\t\t}',
                                  '\t\t}'),
+    # Open a display ADMAC's output without telling clients it reads ahead.
+    'no-read-ahead': ('\t\tdcpaud_refine_read_ahead(dcpaud->chan, &hw);\n', ''),
+    # Hold an SIO output to the display ADMAC's read-ahead limits too.
+    'read-ahead-on-sio': ('\tif (dcpaud_chan_is_sio(chan))\n\t\treturn;\n', ''),
 }
+
+def define(text, name):
+    match = re.search(r'^#define ' + name + r'\b.*\n', text, re.M)
+    assert match, name
+    return match.group(0)
 
 def block(text, start):
     opening = text.index('{', start)
@@ -155,6 +166,7 @@ typedef unsigned long dma_addr_t;
 #define SNDRV_PCM_INFO_MMAP_VALID 2u
 #define SNDRV_PCM_INFO_INTERLEAVED 4u
 #define SNDRV_PCM_INFO_RESUME 8u
+#define SNDRV_PCM_INFO_BATCH 16u
 #define SNDRV_PCM_HW_PARAM_FORMAT 0
 #define SNDRV_PCM_HW_PARAM_CHANNELS 1
 #define SNDRV_PCM_HW_PARAM_RATE 2
@@ -166,6 +178,7 @@ typedef unsigned long dma_addr_t;
 #define DMA_MEM_TO_DEV 1
 #define DMA_SLAVE_BUSWIDTH_4_BYTES 4
 #define DCPAUD_PERIODS_MAX 64
+#define DCPAUD_VOID_BUFFER_MAX (32UL * 1024UL * 1024UL)
 #define UNPLUGGED_FORMATS 0x700u
 #define PLUGGED_FORMATS 0x7u
 #define MAX_ALLOC_PER_CARD (32UL * 1024UL * 1024UL)
@@ -269,6 +282,8 @@ static bool dcp_audiosrv_replaced(struct device *d, u64 gen)
 	}
 	return replaced;
 }
+static bool chan_is_sio;
+static bool dcpaud_chan_is_sio(struct dma_chan *c) { return chan_is_sio; }
 static int dcpaud_rule_format(void *p, void *r) { return 0; }
 static int dcpaud_rule_channels(void *p, void *r) { return 0; }
 static int dcpaud_rule_rate(void *p, void *r) { return 0; }
@@ -459,11 +474,19 @@ int main(void)
 	CHECK(!c.open_unplugged && rules == 3 && dma_inits == 1 && dma_pins == 1 && dma_opens == 1 && !dma_releases && reads == 1);
 	CHECK(sub.managed_buffer_alloc && sub.dma_buffer.dev.type == SNDRV_DMA_TYPE_DEV_IRAM);
 	CHECK(rt.hw.formats == PLUGGED_FORMATS && dcpaud_connection_up(&c) && !d.data_lock.held);
+	CHECK((rt.hw.info & SNDRV_PCM_INFO_BATCH) && rt.hw.period_bytes_min == 2 * DCPAUD_ADMAC_FIFO_BYTES);
+
+	name = "plugged, SIO channel";
+	chan_is_sio = true;
+	CHECK(run(true, 0, 0, 0, false, false, &d, &c, &rt, &sub) == 0);
+	CHECK(!c.open_unplugged && !(rt.hw.info & SNDRV_PCM_INFO_BATCH) && rt.hw.period_bytes_min < DCPAUD_ADMAC_FIFO_BYTES);
+	chan_is_sio = false;
 
 	name = "unplugged";
 	CHECK(run(false, -ENODEV, 0, 0, false, false, &d, &c, &rt, &sub) == 0);
 	CHECK(c.open_unplugged && !sub.managed_buffer_alloc && !rules && !reads && !dma_inits && !dma_pins && !dma_opens && !dma_releases);
 	CHECK(rt.hw.formats == UNPLUGGED_FORMATS && !dcpaud_connection_up(&c));
+	CHECK(rt.hw.buffer_bytes_max == DCPAUD_VOID_BUFFER_MAX && rt.hw.period_bytes_max == DCPAUD_VOID_BUFFER_MAX);
 
 	name = "replaced, successor plugged";
 	CHECK(run(true, 0, -EINVAL, 0, true, true, &d, &c, &rt, &sub) == 0);
@@ -494,6 +517,7 @@ int main(void)
 	name = "service gone";
 	CHECK(run(true, 0, -ENODEV, 0, false, false, &d, &c, &rt, &sub) == 0);
 	CHECK(c.open_unplugged && !sub.managed_buffer_alloc && !rules && rt.hw.formats == UNPLUGGED_FORMATS);
+	CHECK(rt.hw.buffer_bytes_max == DCPAUD_VOID_BUFFER_MAX);
 	CHECK(dma_inits == 1 && dma_releases == 1 && !dma_pins && !dma_opens && !rt.private_data);
 	/* hw_free and native start test only this: the sink is not this open's */
 	CHECK(!dcpaud_connection_up(&c) && !d.data_lock.held);
@@ -699,6 +723,8 @@ def main():
             function(source, 'dcpaud_connection_up') +
             function(source, 'dcpaud_free_void_buffer') +
             function(source, 'dcpaud_alloc_void_buffer') +
+            '\n' + define(source, 'DCPAUD_ADMAC_FIFO_BYTES') +
+            function(source, 'dcpaud_refine_read_ahead') +
             function(source, 'dcp_pcm_open') +
             function(source, 'dcp_pcm_close') +
             function(source, 'dcp_pcm_hw_params') +

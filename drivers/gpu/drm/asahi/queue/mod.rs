@@ -492,6 +492,8 @@ pub(crate) struct Queue {
     tvb_init_seq: u64,
     /// Firmware epoch this queue was created for (sampled from `vm`'s UAT).
     fw_epoch: u32,
+    /// Lazy idle and memory-pressure reclaimer for this queue's scratch pools.
+    pool_reclaimer: Arc<idle_pool::QueuePoolReclaimer>,
 }
 
 #[versions(AGX)]
@@ -510,6 +512,16 @@ pub(crate) struct QueueInner {
     id: u64,
     #[ver(V >= V13_0B4)]
     counter: AtomicU64,
+}
+
+/// Decrement a job fence pending counter without underflowing below zero.
+///
+/// Returns `Some(remaining)` on success, or `None` if the counter was already `0`.
+fn decrement_pending(pending: &AtomicU64) -> Option<u64> {
+    pending
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_sub(1))
+        .ok()
+        .map(|prev| prev - 1)
 }
 
 #[versions(AGX)]
@@ -549,7 +561,13 @@ impl JobFence::ver {
     }
 
     fn command_complete(self: &FenceObject<Self>) {
-        let remain = self.pending.fetch_sub(1, Ordering::AcqRel) - 1;
+        let Some(remain) = decrement_pending(&self.pending) else {
+            pr_warn!(
+                "JobFence[{}]: command_complete called with pending == 0\n",
+                self.id
+            );
+            return;
+        };
         mod_pr_debug!(
             "JobFence[{}]: Command complete (remain: {})\n",
             self.id,
@@ -987,27 +1005,36 @@ impl sched::JobImpl for QueueJob::ver {
                 job.sleep_admit = Some(admit);
             }
 
-            let has_work = job.sj_frag.is_some() || job.sj_vtx.is_some() || job.sj_comp.is_some();
-
-            // Confirm display and non-tiered fabric/DCS rails and record GPU
-            // activity in apple-pmgr-misc only once dependencies have resolved,
-            // before taking workqueue locks or exposing commands to firmware.
-            let pmgr_busy = if has_work {
-                Some(gpu.acquire_pmgr_busy()?)
-            } else {
-                None
-            };
-
-            if job.op_guard.is_none() {
-                job.op_guard = Some(gpu.start_op()?);
-            }
-
             // Take all subqueue jobs together before calling any fallible
             // submit(), so an early error aborts every subqueue synchronously
             // instead of splitting cleanup between run() and QueueJob::drop().
             let mut frag_job = job.sj_frag.as_mut().and_then(|sj| sj.job.take());
             let mut vtx_job = job.sj_vtx.as_mut().and_then(|sj| sj.job.take());
             let mut comp_job = job.sj_comp.as_mut().and_then(|sj| sj.job.take());
+            let has_work = frag_job.is_some() || vtx_job.is_some() || comp_job.is_some();
+
+            // Confirm display and non-tiered fabric/DCS rails, record GPU
+            // activity in apple-pmgr-misc, and populate the pre-allocated fence
+            // ownership slot BEFORE entering `SignallingGuard` or taking any
+            // `WorkQueue::inner` lock. Reverse declaration drop order then
+            // guarantees any rollback (including `submit()` error or
+            // `gpu.is_crashed()`) releases workqueue locks and exits the
+            // signalling scope before dropping `PublishedPmgrGuard`.
+            let published_guard = if has_work {
+                let busy = gpu.acquire_pmgr_busy()?;
+                let slot = job.pmgr_guard_slot.take().ok_or(ENOMEM)?;
+                Some(KBox::write(
+                    slot,
+                    gpu::PublishedPmgrGuard::new(busy, job.sleep_admit.take()),
+                ))
+            } else {
+                job.sleep_admit = None;
+                None
+            };
+
+            if job.op_guard.is_none() {
+                job.op_guard = Some(gpu.start_op()?);
+            }
 
             // Annotate the publication critical section identically across both
             // drm_sched worker and inline-submit callers so lockdep enforces the
@@ -1034,25 +1061,6 @@ impl sched::JobImpl for QueueJob::ver {
                 mod_dev_dbg!(job.dev, "QueueJob {}: Submit compute\n", job.id);
                 Some(wqjob.submit()?)
             } else {
-                None
-            };
-
-            // Populate the pre-allocated fence ownership slot without allocating
-            // while rollback is still safe.
-            let published_guard = if let Some(busy) = pmgr_busy {
-                if frag_sub.is_some() || vtx_sub.is_some() || comp_sub.is_some() {
-                    let slot = job.pmgr_guard_slot.take().ok_or(ENOMEM)?;
-                    Some(KBox::write(
-                        slot,
-                        gpu::PublishedPmgrGuard::new(busy, job.sleep_admit.take()),
-                    ))
-                } else {
-                    drop(busy);
-                    job.sleep_admit = None;
-                    None
-                }
-            } else {
-                job.sleep_admit = None;
                 None
             };
 
@@ -1315,6 +1323,18 @@ impl Queue::ver {
         // context is invalidated, instead of freeing it with the last command.
         gpu_context.retain(KBox::new(notifier.clone(), GFP_KERNEL)?)?;
 
+        let pool_activity = idle_pool::PoolActivity::new()?;
+        let preempt_pool = compute::PreemptPool::new_with_activity(Some(pool_activity.clone()))?;
+        let aux_fb_pool = compute::PreemptPool::new_with_activity(Some(pool_activity.clone()))?;
+        let scene_pool = buffer::SceneScratchPool::new_with_activity(Some(pool_activity.clone()))?;
+        let pool_reclaimer = idle_pool::QueuePoolReclaimer::new(
+            scene_pool.clone(),
+            aux_fb_pool.clone(),
+            preempt_pool.clone(),
+            ualloc.clone(),
+            pool_activity,
+        )?;
+
         let mut ret = Queue::ver {
             dev: dev.clone(),
             entities,
@@ -1339,12 +1359,13 @@ impl Queue::ver {
             tvb_seq: 0,
             tvb_init_seq: 0,
             fw_epoch,
+            pool_reclaimer,
             inner: QueueInner::ver {
                 dev: dev.clone(),
                 ualloc,
-                preempt_pool: compute::PreemptPool::new()?,
-                aux_fb_pool: compute::PreemptPool::new()?,
-                scene_pool: buffer::SceneScratchPool::new()?,
+                preempt_pool,
+                aux_fb_pool,
+                scene_pool,
                 gpu_context,
                 buffer,
                 notifier_list: Arc::new(notifier_list, GFP_KERNEL)?,
@@ -1407,6 +1428,8 @@ impl Queue::ver {
                 WQ_SIZE,
             )?,
         });
+
+        ret.pool_reclaimer.register()?;
 
         mod_dev_dbg!(dev, "[Queue {}] Queue created\n", id);
         Ok(ret)
@@ -1483,6 +1506,88 @@ fn build_attachments(reader: &mut Reader<'_>, size: usize) -> Result<microseq::A
     }
 
     Ok(attachments)
+}
+
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+struct Pass1Summary {
+    nr_commands: u32,
+    last_compute: u32,
+    last_render: u32,
+    nr_render: u32,
+    nr_compute: u32,
+    max_tvb_blocks: usize,
+}
+
+fn command_allows_barriers(cmd_type: u32) -> bool {
+    matches!(
+        cmd_type,
+        uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER
+            | uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE
+    )
+}
+
+fn header_has_barriers(header: &uapi::drm_asahi_cmd_header) -> bool {
+    header.vdm_barrier != uapi::DRM_ASAHI_BARRIER_NONE as u16
+        || header.cdm_barrier != uapi::DRM_ASAHI_BARRIER_NONE as u16
+}
+
+fn scan_pass1_commands<F>(cmdbuf: &mut Reader<'_>, mut render_tvb_blocks: F) -> Result<Pass1Summary>
+where
+    F: FnMut(&uapi::drm_asahi_cmd_render) -> Result<usize>,
+{
+    let mut out = Pass1Summary::default();
+
+    while !cmdbuf.is_empty() {
+        let header: uapi::drm_asahi_cmd_header = cmdbuf.read()?;
+        let payload_size = header.size as usize;
+        let cmd_type = u32::from(header.cmd_type);
+
+        if !command_allows_barriers(cmd_type) && header_has_barriers(&header) {
+            return Err(EINVAL);
+        }
+
+        match cmd_type {
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER => {
+                let render: uapi::drm_asahi_cmd_render = cmdbuf
+                    .read_supported(payload_size, RENDER_SUPPORTED_SIZE)
+                    .inspect_err(|_| {
+                        cls_pr_debug!(Errors, "Unsupported render command fields\n")
+                    })?;
+                out.max_tvb_blocks = out.max_tvb_blocks.max(render_tvb_blocks(&render)?);
+            }
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE => {
+                let _compute: uapi::drm_asahi_cmd_compute = cmdbuf
+                    .read_supported(payload_size, COMPUTE_SUPPORTED_SIZE)
+                    .inspect_err(|_| {
+                        cls_pr_debug!(Errors, "Unsupported compute command fields\n")
+                    })?;
+            }
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS
+            | uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS
+            | uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_COMPUTE_ATTACHMENTS => {
+                let _ = build_attachments(cmdbuf, payload_size)?;
+            }
+            _ => {
+                cls_pr_debug!(Errors, "Unknown command type {}\n", header.cmd_type);
+                return Err(EINVAL);
+            }
+        }
+        out.nr_commands += 1;
+
+        match cmd_type {
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER => {
+                out.last_render = out.nr_commands;
+                out.nr_render += 1;
+            }
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE => {
+                out.last_compute = out.nr_commands;
+                out.nr_compute += 1;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(out)
 }
 
 /// Status of `fence`: 0 while pending, 1 once signalled without error, a negative errno once
@@ -1659,61 +1764,16 @@ impl Queue for Queue::ver {
         // generate. We could calculate that in the second pass since we don't
         // need until much later, but it's convenient to gather everything at
         // the same time.
-        let mut nr_commands = 0;
-        let mut last_compute = 0;
-        let mut last_render = 0;
-        let mut nr_render = 0;
-        let mut nr_compute = 0;
-        let mut max_tvb_blocks = 0usize;
-
-        while !cmdbuf.is_empty() {
-            let header: uapi::drm_asahi_cmd_header = cmdbuf.read()?;
-            let payload_size = header.size as usize;
-            match u32::from(header.cmd_type) {
-                uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER => {
-                    let render: uapi::drm_asahi_cmd_render = cmdbuf.read_up_to(payload_size)?;
-                    if render
-                        .ts_frag_end_copies
-                        .iter()
-                        .any(|ts| ts.handle != 0 || ts.offset != 0)
-                    {
-                        return Err(EINVAL);
-                    }
-                    max_tvb_blocks = max_tvb_blocks
-                        .max(QueueInner::ver::render_min_tvb_blocks(&gpu, &render)?);
-                }
-                uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE => {
-                    let compute: uapi::drm_asahi_cmd_compute = cmdbuf.read_up_to(payload_size)?;
-                    if compute
-                        .ts_end_copies
-                        .iter()
-                        .any(|ts| ts.handle != 0 || ts.offset != 0)
-                    {
-                        return Err(EINVAL);
-                    }
-                }
-                uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS
-                | uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS
-                | uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_COMPUTE_ATTACHMENTS => {
-                    attachment_count(payload_size)?;
-                    cmdbuf.skip(payload_size);
-                }
-                _ => cmdbuf.skip(payload_size),
-            }
-            nr_commands += 1;
-
-            match u32::from(header.cmd_type) {
-                uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER => {
-                    last_render = nr_commands;
-                    nr_render += 1;
-                }
-                uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE => {
-                    last_compute = nr_commands;
-                    nr_compute += 1;
-                }
-                _ => {}
-            }
-        }
+        let Pass1Summary {
+            nr_commands: _,
+            last_compute,
+            last_render,
+            nr_render,
+            nr_compute,
+            max_tvb_blocks,
+        } = scan_pass1_commands(&mut cmdbuf, |render| {
+            QueueInner::ver::render_min_tvb_blocks(&gpu, render)
+        })?;
 
         // Validate the number of hardware commands, ignoring software commands
         let nr_hw_commands = nr_render + nr_compute;
@@ -1939,6 +1999,14 @@ impl Queue for Queue::ver {
             for (queue_idx, index) in [header.vdm_barrier, header.cdm_barrier].iter().enumerate() {
                 if *index == uapi::DRM_ASAHI_BARRIER_NONE as u16 {
                     continue;
+                }
+                if !command_allows_barriers(u32::from(header.cmd_type)) {
+                    cls_pr_debug!(
+                        Errors,
+                        "Barriers are not allowed on command type {}\n",
+                        header.cmd_type
+                    );
+                    return Err(EINVAL);
                 }
                 if let Some(event) = events[queue_idx].get(*index as usize).ok_or_else(|| {
                     cls_pr_debug!(Errors, "Invalid barrier #{}: {}\n", queue_idx, index);
@@ -2205,6 +2273,7 @@ impl Queue for Queue::ver {
             job.id
         );
         job.push();
+        self.pool_reclaimer.note_submit();
 
         if let Some(tvb) = tvb {
             self.tvb_seq = tvb.seq;
@@ -2248,21 +2317,22 @@ impl Queue for Queue::ver {
 mod tests {
     use super::{
         aggregate_previous_status, attachment_count, build_attachments, can_submit_inline,
-        fence_status, init_was_lost, prune_tvb_uses, run_committed_subqueues, PublishFence,
-        SubmitKind, TvbJob, TvbShared, TvbUse, FENCE_CTX_COUNT,
+        command_allows_barriers, decrement_pending, fence_status, init_was_lost, prune_tvb_uses,
+        run_committed_subqueues, scan_pass1_commands, PublishFence, SubmitKind, TvbJob, TvbShared,
+        TvbUse, FENCE_CTX_COUNT, RENDER_SUPPORTED_SIZE,
     };
     use crate::util::Reader;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-    use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence, UserFence};
+    use kernel::dma_fence::{
+        Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence, SignallingGuard, UserFence,
+    };
     use kernel::drm::sched;
     use kernel::prelude::*;
-    use kernel::sync::{Arc, LockClassKey};
+    use kernel::sync::Arc;
     use kernel::time::{delay::fsleep, Delta};
     use kernel::{c_str, faux, uapi};
 
     use TvbUse::{Done, FailedPublished as FailPub, FailedUnpublished as FailUnpub, Pending};
-
-    static TEST_FENCE_KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
 
     struct DummyHwFence(SubmitKind);
 
@@ -2554,7 +2624,7 @@ mod tests {
         let contexts = FenceContexts::new(
             FENCE_CTX_COUNT,
             c_str!("asahi_pub_kunit"),
-            TEST_FENCE_KEY,
+            kernel::static_lock_class!(),
         )?;
 
         // Producer R1 commits event_seq = 1, then aborts before publishing.
@@ -2591,8 +2661,11 @@ mod tests {
     fn separate_timelines_preserve_contexts_and_independent_progress() -> Result {
         let reg = faux::Registration::new(c_str!("asahi-queue-ctx-kunit"), None)?;
         let dev: &kernel::device::Device<kernel::device::Bound> = reg.as_ref().as_ref();
-        let contexts =
-            FenceContexts::new(FENCE_CTX_COUNT, c_str!("asahi_ctx_kunit"), TEST_FENCE_KEY)?;
+        let contexts = FenceContexts::new(
+            FENCE_CTX_COUNT,
+            c_str!("asahi_ctx_kunit"),
+            kernel::static_lock_class!(),
+        )?;
         let submit_wq = Arc::new(
             kernel::workqueue::OwnedQueue::new_ordered_reclaim(c_str!("asahi_kunit_sched"))?,
             GFP_KERNEL,
@@ -2632,7 +2705,11 @@ mod tests {
         let mut ent_m = sched::Entity::new(&sched_m, sched::Priority::Kernel)?;
 
         // External blocker holds Render #1 in drm_sched before run().
-        let ext_ctx = FenceContexts::new(1, c_str!("asahi_ext_kunit"), TEST_FENCE_KEY)?;
+        let ext_ctx = FenceContexts::new(
+            1,
+            c_str!("asahi_ext_kunit"),
+            kernel::static_lock_class!(),
+        )?;
         let ext_blocker: UserFence<DummyHwFence> =
             ext_ctx.new_fence(0, DummyHwFence(SubmitKind::Render))?.into();
 
@@ -2914,6 +2991,158 @@ mod tests {
         assert_eq!(err, None);
         assert_eq!(steps.get(), 10_111);
     }
+
+    #[test]
+    fn decrement_pending_guards_zero_underflow() {
+        let pending = AtomicU64::new(2);
+        assert_eq!(decrement_pending(&pending), Some(1));
+        assert_eq!(decrement_pending(&pending), Some(0));
+        assert_eq!(decrement_pending(&pending), None);
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn pass1_rejects_unknown_cmd_truncated_attachments_and_barriers() -> Result {
+        fn push_bytes<T: Copy>(buf: &mut KVec<u8>, val: &T) -> Result {
+            let ptr = core::ptr::from_ref(val).cast::<u8>();
+            // SAFETY: `val` is a valid plain-old-data UAPI struct of `size_of::<T>()` bytes.
+            let slice = unsafe { core::slice::from_raw_parts(ptr, core::mem::size_of::<T>()) };
+            for &b in slice {
+                buf.push(b, GFP_KERNEL)?;
+            }
+            Ok(())
+        }
+
+        let none = uapi::DRM_ASAHI_BARRIER_NONE as u16;
+
+        // Unknown command type must be rejected in Pass 1 before any TVB side effects.
+        let mut raw = KVec::new();
+        let bad_cmd = uapi::drm_asahi_cmd_header {
+            cmd_type: 99,
+            size: 4,
+            vdm_barrier: none,
+            cdm_barrier: none,
+        };
+        push_bytes(&mut raw, &bad_cmd)?;
+        for _ in 0..4 {
+            raw.push(0, GFP_KERNEL)?;
+        }
+        let mut reader = Reader::new(&raw);
+        assert_eq!(scan_pass1_commands(&mut reader, |_| Ok(1)), Err(EINVAL));
+
+        // Truncated SET_FRAGMENT_ATTACHMENTS payload must fail in Pass 1 instead of
+        // being skipped past EOF.
+        let mut raw = KVec::new();
+        let att_hdr = uapi::drm_asahi_cmd_header {
+            cmd_type: uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS as u16,
+            size: core::mem::size_of::<uapi::drm_asahi_attachment>() as u16,
+            vdm_barrier: none,
+            cdm_barrier: none,
+        };
+        push_bytes(&mut raw, &att_hdr)?;
+        raw.push(0, GFP_KERNEL)?;
+        let mut reader = Reader::new(&raw);
+        assert_eq!(scan_pass1_commands(&mut reader, |_| Ok(1)), Err(EINVAL));
+
+        // SET_*_ATTACHMENTS with a non-NONE barrier (including index 0) must be rejected.
+        let mut raw = KVec::new();
+        let att_bar_hdr = uapi::drm_asahi_cmd_header {
+            cmd_type: uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS as u16,
+            size: 0,
+            vdm_barrier: 0,
+            cdm_barrier: none,
+        };
+        push_bytes(&mut raw, &att_bar_hdr)?;
+        let mut reader = Reader::new(&raw);
+        assert_eq!(scan_pass1_commands(&mut reader, |_| Ok(1)), Err(EINVAL));
+        assert!(!command_allows_barriers(
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS
+        ));
+        assert!(!command_allows_barriers(
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS
+        ));
+        assert!(!command_allows_barriers(
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_COMPUTE_ATTACHMENTS
+        ));
+        assert!(command_allows_barriers(
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER
+        ));
+        assert!(command_allows_barriers(
+            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE
+        ));
+
+        // Valid attachment record followed by a valid render command passes Pass 1.
+        let mut raw = KVec::new();
+        push_bytes(&mut raw, &att_hdr)?;
+        let att = uapi::drm_asahi_attachment {
+            pointer: 0x10000,
+            size: 256,
+            flags: 0,
+            pad: 0,
+        };
+        push_bytes(&mut raw, &att)?;
+        let render_hdr = uapi::drm_asahi_cmd_header {
+            cmd_type: uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER as u16,
+            size: RENDER_SUPPORTED_SIZE as u16,
+            vdm_barrier: 0,
+            cdm_barrier: none,
+        };
+        push_bytes(&mut raw, &render_hdr)?;
+        for _ in 0..RENDER_SUPPORTED_SIZE {
+            raw.push(0, GFP_KERNEL)?;
+        }
+        let mut reader = Reader::new(&raw);
+        let summary = scan_pass1_commands(&mut reader, |_| Ok(4))?;
+        assert_eq!(summary.nr_commands, 2);
+        assert_eq!(summary.nr_render, 1);
+        assert_eq!(summary.last_render, 2);
+        assert_eq!(summary.nr_compute, 0);
+        assert_eq!(summary.max_tvb_blocks, 4);
+
+        Ok(())
+    }
+
+    #[test]
+    fn published_guard_drops_outside_signalling_and_subqueue_locks() {
+        struct DropRecorder<'a> {
+            log: &'a core::cell::RefCell<[u8; 3]>,
+            pos: &'a core::cell::Cell<usize>,
+            tag: u8,
+        }
+        impl Drop for DropRecorder<'_> {
+            fn drop(&mut self) {
+                let idx = self.pos.get();
+                self.log.borrow_mut()[idx] = self.tag;
+                self.pos.set(idx + 1);
+            }
+        }
+
+        let log = core::cell::RefCell::new([0u8; 3]);
+        let pos = core::cell::Cell::new(0usize);
+        let res: Result = (|| {
+            let _published_guard = DropRecorder {
+                log: &log,
+                pos: &pos,
+                tag: 3,
+            };
+            let _signalling_scope = DropRecorder {
+                log: &log,
+                pos: &pos,
+                tag: 2,
+            };
+            let _signalling = SignallingGuard::new();
+            let _wq_sub = DropRecorder {
+                log: &log,
+                pos: &pos,
+                tag: 1,
+            };
+            Err(ENODEV)
+        })();
+
+        assert_eq!(res, Err(ENODEV));
+        // WorkQueue lock (1) and SignallingGuard (2) drop strictly before PublishedPmgrGuard (3).
+        assert_eq!(*log.borrow(), [1, 2, 3]);
+    }
 }
 
 #[versions(AGX)]
@@ -2925,11 +3154,837 @@ impl Drop for Queue::ver {
         // dropping one unmaps the user range at once, and the firmware then faults on the
         // next access of the running job and times out. Let the submitted work finish first.
         self.wait_submitted();
-        self.inner.preempt_pool.close();
-        self.inner.aux_fb_pool.close();
-        self.inner.scene_pool.close();
+        self.pool_reclaimer.close();
     }
 }
 
 /// How long a closing queue waits for its submitted work to finish.
 const QUEUE_CLOSE_WAIT_MS: u32 = 5000;
+
+pub(crate) mod idle_pool {
+    //! Idle and memory-pressure reclamation for per-queue scratch and preemption pools.
+    //!
+    //! Legacy G13/G14 render and compute queues cache retired GPU-mapped scratch buffers
+    //! (`SceneScratchPool`, `aux_fb_pool`, `preempt_pool`) to avoid per-submission allocation and
+    //! zeroing overhead. Without idle trimming, a client that drew once and sits idle retains those
+    //! buffers and their backing VM heap blocks until its queues close.
+    //!
+    //! Each queue attaches a [`QueuePoolReclaimer`] that arms a one-shot delayed work lazily on
+    //! submission and drains all cached pools plus unused `HeapAllocator` backing blocks once the
+    //! queue has been idle for [`preempt_pool::IDLE_TRIM_NS`] (30 s). Once drained, the work stops
+    //! with zero periodic wakeups until the queue submits again. Under memory pressure or
+    //! `drop_caches`, a single module-wide shrinker expedites eligible queues' existing work items
+    //! to run immediately with the [`preempt_pool::PRESSURE_IDLE_NS`] (5 s) grace period so all
+    //! pool draining and VM backing unmaps happen asynchronously outside direct reclaim.
+
+    use super::compute;
+    use super::preempt_pool::{
+        self,
+        IdleTrimDecision,
+        IDLE_TRIM_MS,
+        IDLE_TRIM_NS,
+        PRESSURE_IDLE_NS, //
+    };
+    use crate::alloc::{
+        self,
+        Allocator, //
+    };
+    use crate::buffer;
+    use core::sync::atomic::{
+        AtomicBool,
+        AtomicU64,
+        AtomicUsize,
+        Ordering, //
+    };
+    use kernel::bindings;
+    use kernel::page::PAGE_SIZE;
+    use kernel::prelude::*;
+    use kernel::sync::{
+        Arc,
+        Mutex, //
+    };
+    use kernel::time::{
+        msecs_to_jiffies,
+        ClockId,
+        Jiffies,
+        Monotonic, //
+    };
+    use kernel::workqueue::{
+        self,
+        DelayedWork,
+        RawWorkItem,
+        Work,
+        WorkItem, //
+    };
+    use kernel::{
+        c_str,
+        impl_has_delayed_work,
+        new_delayed_work, //
+    };
+
+    /// Linux `SHRINK_STOP` (`~0UL`): end this shrinker pass without synchronous progress.
+    const SHRINK_STOP: kernel::ffi::c_ulong = kernel::ffi::c_ulong::MAX;
+
+    /// Required GFP flags before tearing down shmem-backed GEM buffers via the shrinker.
+    const GFP_FS_IO_MASK: bindings::gfp_t =
+        ((1 as bindings::gfp_t) << bindings::___GFP_FS_BIT)
+            | ((1 as bindings::gfp_t) << bindings::___GFP_IO_BIT);
+
+    fn reclaim_allows_fs_io(gfp_mask: bindings::gfp_t) -> bool {
+        (gfp_mask & GFP_FS_IO_MASK) == GFP_FS_IO_MASK
+    }
+
+    fn now_ns() -> u64 {
+        <Monotonic as ClockId>::ktime_get() as u64
+    }
+
+    /// Lock-free activity tracker shared between a queue's pools and its [`QueuePoolReclaimer`].
+    ///
+    /// Pools hold only a reference to this counter (never back to [`QueuePoolReclaimer`]),
+    /// avoiding `Arc` reference cycles. `in_flight` uses `SeqCst` so the Dekker handoff with
+    /// `QueuePoolReclaimer::armed` cannot miss a concurrent submission or buffer return.
+    pub(crate) struct PoolActivity {
+        last_active_ns: AtomicU64,
+        in_flight: AtomicUsize,
+    }
+
+    impl PoolActivity {
+        pub(crate) fn new() -> Result<Arc<Self>> {
+            Ok(Arc::new(
+                Self {
+                    last_active_ns: AtomicU64::new(now_ns()),
+                    in_flight: AtomicUsize::new(0),
+                },
+                GFP_KERNEL,
+            )?)
+        }
+
+        pub(crate) fn note_acquire(&self) {
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
+            self.last_active_ns.store(now_ns(), Ordering::Release);
+        }
+
+        pub(crate) fn note_release(&self) {
+            self.last_active_ns.store(now_ns(), Ordering::Release);
+            let prev = self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            debug_assert!(prev > 0);
+        }
+
+        pub(crate) fn note_submit(&self) {
+            self.last_active_ns.store(now_ns(), Ordering::Release);
+        }
+
+        pub(crate) fn in_flight(&self) -> usize {
+            self.in_flight.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn last_active_ns(&self) -> u64 {
+            self.last_active_ns.load(Ordering::Acquire)
+        }
+    }
+
+    /// Operations on the pools and allocator owned by one queue.
+    pub(crate) trait IdlePoolTarget: Send + Sync {
+        /// Exact check for cached buffers (workqueue context, acquires pool locks).
+        fn has_cached(&self) -> bool;
+        /// Non-blocking check for cached buffers (shrinker callbacks, strictly `try_lock`).
+        fn try_has_cached(&self) -> bool;
+        /// Non-blocking estimate of cached bytes (safe for shrinker `count_objects`).
+        fn cached_bytes(&self) -> usize;
+        /// Drains cached pools and trims unused allocator backing blocks (workqueue context).
+        fn trim_idle(&self) -> usize;
+        /// Closes all pools permanently and trims unused backing blocks on queue teardown.
+        fn close_pools(&self);
+    }
+
+    struct LegacyQueuePools {
+        scene_pool: Arc<buffer::SceneScratchPool>,
+        aux_fb_pool: Arc<compute::PreemptPool>,
+        preempt_pool: Arc<compute::PreemptPool>,
+        ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
+    }
+
+    impl IdlePoolTarget for LegacyQueuePools {
+        fn has_cached(&self) -> bool {
+            self.scene_pool.has_cached()
+                || self.aux_fb_pool.has_cached()
+                || self.preempt_pool.has_cached()
+        }
+
+        fn try_has_cached(&self) -> bool {
+            self.scene_pool.try_has_cached()
+                || self.aux_fb_pool.try_has_cached()
+                || self.preempt_pool.try_has_cached()
+        }
+
+        fn cached_bytes(&self) -> usize {
+            self.scene_pool
+                .cached_bytes()
+                .saturating_add(self.aux_fb_pool.cached_bytes())
+                .saturating_add(self.preempt_pool.cached_bytes())
+        }
+
+        fn trim_idle(&self) -> usize {
+            let drained = self
+                .scene_pool
+                .drain()
+                .saturating_add(self.aux_fb_pool.drain())
+                .saturating_add(self.preempt_pool.drain());
+            let trimmed = self.ualloc.lock().trim_unused_blocks();
+            trimmed.max(drained)
+        }
+
+        fn close_pools(&self) {
+            self.preempt_pool.close();
+            self.aux_fb_pool.close();
+            self.scene_pool.close();
+            self.ualloc.lock().trim_unused_blocks();
+        }
+    }
+
+    kernel::sync::global_lock! {
+        // SAFETY: Module initialization initializes this lock before registering platform adapters.
+        unsafe(uninit) static IDLE_POOLS: Mutex<KVec<Arc<QueuePoolReclaimer>>> = KVec::new();
+    }
+
+    static IDLE_POOLS_READY: AtomicBool = AtomicBool::new(false);
+
+    /// Initializes the global registry of queue pool reclaimers.
+    ///
+    /// # Safety
+    ///
+    /// Called exactly once per module instance, before any platform driver or queue is created.
+    pub(crate) unsafe fn init() {
+        // SAFETY: Single-call module initialization ordering established by `DriverModule::init`.
+        unsafe { IDLE_POOLS.init() };
+        IDLE_POOLS_READY.store(true, Ordering::Release);
+    }
+
+    fn next_registry_capacity(cap: usize) -> Result<usize> {
+        if cap == 0 {
+            Ok(4)
+        } else {
+            cap.checked_mul(2).ok_or(ENOMEM)
+        }
+    }
+
+    /// Registers `pool` in `IDLE_POOLS` without allocating under `IDLE_POOLS`'s mutex.
+    fn register_pool(pool: &Arc<QueuePoolReclaimer>) -> Result {
+        if !IDLE_POOLS_READY.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut need_cap = {
+            let mut pools = IDLE_POOLS.lock();
+            if pools.push_within_capacity(pool.clone()).is_ok() {
+                return Ok(());
+            }
+            next_registry_capacity(pools.capacity())?
+        };
+        loop {
+            let mut grown = KVec::with_capacity(need_cap, GFP_KERNEL)?;
+            let (done, next, old) = {
+                let mut pools = IDLE_POOLS.lock();
+                if pools.len() < grown.capacity() {
+                    let mut old = core::mem::take(&mut *pools);
+                    for entry in old.drain_all() {
+                        let res = grown.push_within_capacity(entry);
+                        debug_assert!(res.is_ok());
+                    }
+                    let res = grown.push_within_capacity(pool.clone());
+                    debug_assert!(res.is_ok());
+                    *pools = grown;
+                    (true, 0, Some(old))
+                } else if pools.push_within_capacity(pool.clone()).is_ok() {
+                    (true, 0, Some(grown))
+                } else {
+                    (false, next_registry_capacity(pools.capacity())?, Some(grown))
+                }
+            };
+            drop(old);
+            if done {
+                return Ok(());
+            }
+            need_cap = next;
+        }
+    }
+
+    fn unregister_pool(pool: &Arc<QueuePoolReclaimer>) {
+        if !IDLE_POOLS_READY.load(Ordering::Acquire) {
+            return;
+        }
+        let removed = {
+            let mut pools = IDLE_POOLS.lock();
+            pools
+                .iter()
+                .position(|entry| Arc::ptr_eq(entry, pool))
+                .map(|idx| pools.swap_remove(idx))
+        };
+        drop(removed);
+    }
+
+    /// Per-queue lazy idle reclaimer for cached render/compute scratch pools.
+    #[pin_data]
+    pub(crate) struct QueuePoolReclaimer {
+        target: KBox<dyn IdlePoolTarget>,
+        activity: Arc<PoolActivity>,
+        idle_ns: u64,
+        pressure_idle_ns: u64,
+        armed: AtomicBool,
+        pressure_requested: AtomicBool,
+        closed: AtomicBool,
+        #[pin]
+        work: DelayedWork<Self>,
+    }
+
+    impl_has_delayed_work! {
+        impl HasDelayedWork<Self> for QueuePoolReclaimer { self.work }
+    }
+
+    impl WorkItem for QueuePoolReclaimer {
+        type Pointer = Arc<Self>;
+
+        fn run(this: Arc<Self>) {
+            let pressure = this.pressure_requested.swap(false, Ordering::SeqCst);
+            let closed = this.closed.load(Ordering::SeqCst);
+            let in_flight = this.activity.in_flight() > 0;
+            let has_cached = this.target.has_cached();
+            let decision = preempt_pool::reclaim_work_decision(
+                closed,
+                in_flight,
+                has_cached,
+                pressure,
+                now_ns(),
+                this.activity.last_active_ns(),
+                this.idle_ns,
+                this.pressure_idle_ns,
+            );
+
+            match decision {
+                IdleTrimDecision::Reschedule(rem_ns) => {
+                    let delay_ms = rem_ns
+                        .div_ceil(1_000_000)
+                        .clamp(1, u64::from(IDLE_TRIM_MS)) as u32;
+                    let delay = if this.pressure_requested.load(Ordering::SeqCst) {
+                        0
+                    } else {
+                        msecs_to_jiffies(delay_ms)
+                    };
+                    // If `enqueue_delayed` returns `Err`, the work is either already pending
+                    // (e.g., expedited concurrently by pressure reclaim) or disabled by `close()`.
+                    let _ = workqueue::system_dfl().enqueue_delayed(this, delay);
+                    return;
+                }
+                IdleTrimDecision::Trim => {
+                    let _ = this.target.trim_idle();
+                }
+                IdleTrimDecision::Done => {}
+            }
+
+            // Release `armed` with SeqCst and recheck pressure/activity/cache so a concurrent
+            // submit, buffer return, or pressure kick that saw `armed == true` never strands
+            // cached buffers.
+            this.armed.store(false, Ordering::SeqCst);
+            if !this.closed.load(Ordering::SeqCst) {
+                if this.pressure_requested.load(Ordering::SeqCst) {
+                    this.arm_with_delay_jiffies(0);
+                } else if this.activity.in_flight() > 0 || this.target.has_cached() {
+                    this.arm_with_delay(this.idle_ms());
+                }
+            }
+        }
+    }
+
+    impl QueuePoolReclaimer {
+        /// Creates an unregistered reclaimer for a legacy queue's scratch pools.
+        ///
+        /// Call [`Self::register`] only once the owning queue is fully constructed so partial
+        /// initialization errors cannot leak a registration in `IDLE_POOLS`.
+        pub(crate) fn new(
+            scene_pool: Arc<buffer::SceneScratchPool>,
+            aux_fb_pool: Arc<compute::PreemptPool>,
+            preempt_pool: Arc<compute::PreemptPool>,
+            ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
+            activity: Arc<PoolActivity>,
+        ) -> Result<Arc<Self>> {
+            let target: KBox<dyn IdlePoolTarget> = KBox::new(
+                LegacyQueuePools {
+                    scene_pool,
+                    aux_fb_pool,
+                    preempt_pool,
+                    ualloc,
+                },
+                GFP_KERNEL,
+            )?;
+            Self::new_with_target(target, activity, IDLE_TRIM_NS, PRESSURE_IDLE_NS)
+        }
+
+        fn new_with_target(
+            target: KBox<dyn IdlePoolTarget>,
+            activity: Arc<PoolActivity>,
+            idle_ns: u64,
+            pressure_idle_ns: u64,
+        ) -> Result<Arc<Self>> {
+            Ok(Arc::pin_init(
+                pin_init!(Self {
+                    target,
+                    activity,
+                    idle_ns,
+                    pressure_idle_ns,
+                    armed: AtomicBool::new(false),
+                    pressure_requested: AtomicBool::new(false),
+                    closed: AtomicBool::new(false),
+                    work <- new_delayed_work!("QueuePoolReclaimer::work"),
+                }),
+                GFP_KERNEL,
+            )?)
+        }
+
+        /// Registers this reclaimer with the module-wide memory-pressure shrinker.
+        pub(crate) fn register(self: &Arc<Self>) -> Result {
+            register_pool(self)
+        }
+
+        fn idle_ms(&self) -> u32 {
+            self.idle_ns
+                .div_ceil(1_000_000)
+                .clamp(1, u64::from(u32::MAX)) as u32
+        }
+
+        fn arm_with_delay_jiffies(self: &Arc<Self>, delay: Jiffies) {
+            if self.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            self.armed.store(true, Ordering::SeqCst);
+            if self.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = workqueue::system_dfl().enqueue_delayed(self.clone(), delay);
+        }
+
+        fn arm_with_delay(self: &Arc<Self>, delay_ms: u32) {
+            self.arm_with_delay_jiffies(msecs_to_jiffies(delay_ms));
+        }
+
+        /// Records a queue submission and lazily arms the one-shot idle trim work if not yet armed.
+        pub(crate) fn note_submit(self: &Arc<Self>) {
+            self.activity.note_submit();
+            if !self.armed.load(Ordering::SeqCst) {
+                self.arm_with_delay(self.idle_ms());
+            }
+        }
+
+        fn pressure_reclaimable_pages(&self, now: u64) -> usize {
+            if self.pressure_requested.load(Ordering::Acquire) {
+                return 0;
+            }
+            if !preempt_pool::pressure_reclaim_eligible(
+                self.closed.load(Ordering::Acquire),
+                self.activity.in_flight() > 0,
+                self.target.try_has_cached(),
+                now,
+                self.activity.last_active_ns(),
+            ) {
+                return 0;
+            }
+            self.target.cached_bytes().div_ceil(PAGE_SIZE)
+        }
+
+        /// Expedites this queue's delayed work item to run immediately on `system_dfl_wq` with
+        /// the 5 s memory-pressure threshold.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure `self.work` has not been disabled by `disable_delayed_work_sync`
+        /// (e.g., by holding `IDLE_POOLS`, which mutually excludes `unregister_pool` in `close()`).
+        unsafe fn request_pressure_trim(self: &Arc<Self>) -> bool {
+            if self.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            if self.pressure_requested.swap(true, Ordering::SeqCst) {
+                return false;
+            }
+            self.armed.store(true, Ordering::SeqCst);
+            // SAFETY: Caller guarantees `self.work` is not disabled here, so
+            // `mod_delayed_work_on` returns `false` iff it newly queued `self.work` (consuming
+            // the cloned `Arc`) and `true` iff `self.work` was already pending and only had its
+            // timer moved to 0 (keeping the existing ref and dropping the temporary clone while
+            // the caller still retains a live reference).
+            let _ = unsafe {
+                <Arc<Self> as RawWorkItem<0>>::__enqueue(self.clone(), |work| {
+                    let dwork = kernel::container_of!(work, bindings::delayed_work, work);
+                    !bindings::mod_delayed_work_on(
+                        bindings::wq_misc_consts_WORK_CPU_UNBOUND as kernel::ffi::c_int,
+                        bindings::system_dfl_wq,
+                        dwork,
+                        0,
+                    )
+                })
+            };
+            true
+        }
+
+        /// Unregisters from the shrinker, cancels and joins any pending idle work, closes all pools
+        /// permanently, and trims unused allocator backing blocks.
+        pub(crate) fn close(self: &Arc<Self>) {
+            self.closed.store(true, Ordering::SeqCst);
+            unregister_pool(self);
+            // SAFETY: `self.work` is this pinned `Arc`'s initialized `DelayedWork` field.
+            // `unregister_pool` completed above, so `ShrinkerOwner::scan` can no longer call
+            // `mod_delayed_work_on` on this entry. `disable_delayed_work_sync` prevents future
+            // enqueues, cancels any pending timer, and joins an in-flight callback.
+            let cancelled = unsafe {
+                let work = Work::raw_get(DelayedWork::raw_as_work(&self.work));
+                let delayed = kernel::container_of!(work, bindings::delayed_work, work);
+                bindings::disable_delayed_work_sync(delayed)
+            };
+            if cancelled {
+                // SAFETY: The cancelled pending callback owned exactly one `Arc` reference
+                // transferred by `enqueue_delayed`/`mod_delayed_work_on` that can no longer run.
+                drop(unsafe { Arc::from_raw(Arc::as_ptr(self)) });
+            }
+            self.pressure_requested.store(false, Ordering::SeqCst);
+            self.armed.store(false, Ordering::SeqCst);
+            self.target.close_pools();
+        }
+    }
+
+    /// Module-wide shrinker that kicks idle queue scratch pool reclaimers under memory pressure.
+    pub(crate) struct ShrinkerOwner {
+        raw: *mut bindings::shrinker,
+    }
+
+    // SAFETY: Shrinker registration lifetime is owned uniquely by `DriverModule` and drained
+    // synchronously via `shrinker_free()` in `Drop`.
+    unsafe impl Send for ShrinkerOwner {}
+    // SAFETY: Callbacks use only lock-free/try_lock access to `IDLE_POOLS`.
+    unsafe impl Sync for ShrinkerOwner {}
+
+    impl ShrinkerOwner {
+        pub(crate) fn new() -> Result<Self> {
+            // SAFETY: Static NUL-terminated format string without format specifiers.
+            let raw =
+                unsafe {
+                    bindings::shrinker_alloc(0, c_str!("aurora-idle-queue-pools").as_char_ptr())
+                };
+            if raw.is_null() {
+                return Err(ENOMEM);
+            }
+            // SAFETY: Newly allocated, unregistered shrinker is exclusively owned here.
+            unsafe {
+                (*raw).count_objects = Some(Self::count);
+                (*raw).scan_objects = Some(Self::scan);
+                (*raw).seeks = 2;
+                (*raw).batch = 0;
+                bindings::shrinker_register(raw);
+            }
+            Ok(Self { raw })
+        }
+
+        unsafe extern "C" fn count(
+            _raw: *mut bindings::shrinker,
+            sc: *mut bindings::shrink_control,
+        ) -> kernel::ffi::c_ulong {
+            if !IDLE_POOLS_READY.load(Ordering::Acquire) {
+                return 0;
+            }
+            // SAFETY: The shrinker core supplies a live initialized `shrink_control`.
+            let gfp_mask = unsafe { (*sc).gfp_mask };
+            if !reclaim_allows_fs_io(gfp_mask) {
+                return 0;
+            }
+            let Some(pools) = IDLE_POOLS.try_lock() else {
+                return 0;
+            };
+            let now = now_ns();
+            let mut pages = 0usize;
+            for pool in pools.iter() {
+                pages = pages.saturating_add(pool.pressure_reclaimable_pages(now));
+            }
+            pages as kernel::ffi::c_ulong
+        }
+
+        unsafe extern "C" fn scan(
+            _raw: *mut bindings::shrinker,
+            sc: *mut bindings::shrink_control,
+        ) -> kernel::ffi::c_ulong {
+            if !IDLE_POOLS_READY.load(Ordering::Acquire) {
+                return SHRINK_STOP;
+            }
+            // SAFETY: The shrinker core supplies a live initialized `shrink_control`.
+            let (gfp_mask, target) = unsafe { ((*sc).gfp_mask, (*sc).nr_to_scan as usize) };
+            if !reclaim_allows_fs_io(gfp_mask) {
+                return SHRINK_STOP;
+            }
+            if target == 0 {
+                return 0;
+            }
+
+            // Walk `IDLE_POOLS` in place without taking out-of-lock `Arc` clones or freeing
+            // buffers synchronously inside direct reclaim: `IDLE_POOLS` keeps every entry alive
+            // (so the final `Arc` can never drop here) and mutually excludes `unregister_pool` in
+            // `close()` while we expedite eligible work items onto `system_dfl_wq`.
+            let Some(pools) = IDLE_POOLS.try_lock() else {
+                return SHRINK_STOP;
+            };
+            let now = now_ns();
+            for pool in pools.iter() {
+                if pool.pressure_reclaimable_pages(now) > 0 {
+                    // SAFETY: Holding `IDLE_POOLS` prevents `unregister_pool` /
+                    // `disable_delayed_work_sync` in `close()` from starting on `pool`.
+                    unsafe { pool.request_pressure_trim() };
+                }
+            }
+
+            // Zero pages were freed synchronously; the expedited workqueue items drain pools and
+            // unmap backing blocks outside direct reclaim. Return `SHRINK_STOP` to end this pass.
+            SHRINK_STOP
+        }
+    }
+
+    impl Drop for ShrinkerOwner {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                // SAFETY: Unregisters and drains all active callbacks before tearing down registry.
+                unsafe { bindings::shrinker_free(self.raw) };
+                self.raw = core::ptr::null_mut();
+            }
+            if IDLE_POOLS_READY.swap(false, Ordering::AcqRel) {
+                let leftover = core::mem::take(&mut *IDLE_POOLS.lock());
+                drop(leftover);
+            }
+        }
+    }
+
+    #[kernel::macros::kunit_tests(asahi_idle_pool)]
+    mod tests {
+        use super::*;
+        use kernel::time::{
+            delay::fsleep,
+            Delta, //
+        };
+
+        struct MockState {
+            cached_bytes: AtomicUsize,
+            idle_trims: AtomicUsize,
+            closed: AtomicBool,
+            dropped: AtomicBool,
+        }
+
+        struct MockPools {
+            state: Arc<MockState>,
+        }
+
+        impl IdlePoolTarget for MockPools {
+            fn has_cached(&self) -> bool {
+                self.state.cached_bytes.load(Ordering::Acquire) > 0
+            }
+
+            fn try_has_cached(&self) -> bool {
+                self.has_cached()
+            }
+
+            fn cached_bytes(&self) -> usize {
+                self.state.cached_bytes.load(Ordering::Acquire)
+            }
+
+            fn trim_idle(&self) -> usize {
+                self.state.idle_trims.fetch_add(1, Ordering::AcqRel);
+                self.state.cached_bytes.swap(0, Ordering::AcqRel)
+            }
+
+            fn close_pools(&self) {
+                self.state.closed.store(true, Ordering::Release);
+                self.state.cached_bytes.store(0, Ordering::Release);
+            }
+        }
+
+        impl Drop for MockPools {
+            fn drop(&mut self) {
+                self.state.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        fn make_mock(
+            idle_ns: u64,
+            pressure_idle_ns: u64,
+        ) -> Result<(Arc<QueuePoolReclaimer>, Arc<PoolActivity>, Arc<MockState>)> {
+            let state = Arc::new(
+                MockState {
+                    cached_bytes: AtomicUsize::new(0),
+                    idle_trims: AtomicUsize::new(0),
+                    closed: AtomicBool::new(false),
+                    dropped: AtomicBool::new(false),
+                },
+                GFP_KERNEL,
+            )?;
+            let activity = PoolActivity::new()?;
+            let target: KBox<dyn IdlePoolTarget> = KBox::new(
+                MockPools {
+                    state: state.clone(),
+                },
+                GFP_KERNEL,
+            )?;
+            let reclaimer = QueuePoolReclaimer::new_with_target(
+                target,
+                activity.clone(),
+                idle_ns,
+                pressure_idle_ns,
+            )?;
+            Ok((reclaimer, activity, state))
+        }
+
+        #[test]
+        fn idle_timer_trims_stops_and_rearms_after_wakeup() -> Result {
+            let (reclaimer, activity, state) = make_mock(20_000_000, PRESSURE_IDLE_NS)?;
+
+            // Simulate a submission that populates the cache and retires.
+            activity.note_acquire();
+            state.cached_bytes.store(512 * 1024, Ordering::Release);
+            reclaimer.note_submit();
+            assert!(reclaimer.armed.load(Ordering::SeqCst));
+
+            // While in_flight > 0, the timer must defer trimming.
+            fsleep(Delta::from_millis(50));
+            assert_eq!(state.idle_trims.load(Ordering::Acquire), 0);
+            assert_eq!(state.cached_bytes.load(Ordering::Acquire), 512 * 1024);
+
+            // Once the command retires, the delayed work trims and disarms itself.
+            activity.note_release();
+            for _ in 0..40 {
+                if state.idle_trims.load(Ordering::Acquire) > 0
+                    && !reclaimer.armed.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                fsleep(Delta::from_millis(10));
+            }
+            assert_eq!(state.idle_trims.load(Ordering::Acquire), 1);
+            assert_eq!(state.cached_bytes.load(Ordering::Acquire), 0);
+            assert!(!reclaimer.armed.load(Ordering::SeqCst));
+
+            // A later wakeup repopulates and trims cleanly a second time.
+            activity.note_acquire();
+            state.cached_bytes.store(256 * 1024, Ordering::Release);
+            reclaimer.note_submit();
+            activity.note_release();
+            for _ in 0..40 {
+                if state.idle_trims.load(Ordering::Acquire) >= 2
+                    && !reclaimer.armed.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                fsleep(Delta::from_millis(10));
+            }
+            assert_eq!(state.idle_trims.load(Ordering::Acquire), 2);
+            assert_eq!(state.cached_bytes.load(Ordering::Acquire), 0);
+            assert!(!reclaimer.armed.load(Ordering::SeqCst));
+
+            reclaimer.close();
+            assert!(state.closed.load(Ordering::Acquire));
+            drop(reclaimer);
+            assert!(state.dropped.load(Ordering::Acquire));
+            Ok(())
+        }
+
+        #[test]
+        fn close_cancels_pending_work_without_leaking_arc() -> Result {
+            // Long idle delay ensures work is still pending when close() runs.
+            let (reclaimer, activity, state) = make_mock(IDLE_TRIM_NS, PRESSURE_IDLE_NS)?;
+            activity.note_acquire();
+            state.cached_bytes.store(512 * 1024, Ordering::Release);
+            reclaimer.note_submit();
+            activity.note_release();
+            assert!(reclaimer.armed.load(Ordering::SeqCst));
+
+            reclaimer.close();
+            assert!(state.closed.load(Ordering::Acquire));
+            assert!(!reclaimer.armed.load(Ordering::SeqCst));
+
+            // If disable_delayed_work_sync failed to release the queued Arc ref, MockPools would
+            // leak and `state.dropped` would stay false here.
+            drop(reclaimer);
+            assert!(state.dropped.load(Ordering::Acquire));
+            Ok(())
+        }
+
+        #[test]
+        fn pressure_kick_defers_trim_to_workqueue_and_respects_gfp_mask() -> Result {
+            let gfp_fs = (1 as bindings::gfp_t) << bindings::___GFP_FS_BIT;
+            let gfp_io = (1 as bindings::gfp_t) << bindings::___GFP_IO_BIT;
+            assert!(reclaim_allows_fs_io(bindings::GFP_KERNEL));
+            assert!(reclaim_allows_fs_io(gfp_fs | gfp_io));
+            assert!(!reclaim_allows_fs_io(gfp_io));
+            assert!(!reclaim_allows_fs_io(gfp_fs));
+            assert!(!reclaim_allows_fs_io(bindings::GFP_NOWAIT));
+
+            // 30 s normal idle timer, 20 ms pressure threshold so the async worker trims well
+            // before the normal timer fires.
+            let (reclaimer, activity, state) = make_mock(IDLE_TRIM_NS, 20_000_000)?;
+            let t0 = activity.last_active_ns();
+            state.cached_bytes.store(1024 * 1024, Ordering::Release);
+
+            // Before 5 s shrinker accounting grace period: nothing countable.
+            assert_eq!(
+                reclaimer.pressure_reclaimable_pages(t0 + PRESSURE_IDLE_NS - 1),
+                0
+            );
+
+            // While in_flight > 0: ineligible even past 5 s.
+            activity.note_acquire();
+            assert_eq!(reclaimer.pressure_reclaimable_pages(t0 + IDLE_TRIM_NS), 0);
+            activity.note_release();
+
+            // Past 5 s with in_flight == 0: counted cleanly.
+            let t1 = activity.last_active_ns();
+            let expected_pages = (1024 * 1024usize).div_ceil(PAGE_SIZE);
+            assert_eq!(
+                reclaimer.pressure_reclaimable_pages(t1 + PRESSURE_IDLE_NS),
+                expected_pages
+            );
+
+            // Arm the 30 s idle timer, wait past the 20 ms mock pressure threshold, then kick via
+            // `request_pressure_trim` (expediting the existing 30 s delayed work to delay 0).
+            reclaimer.note_submit();
+            assert!(reclaimer.armed.load(Ordering::SeqCst));
+            fsleep(Delta::from_millis(30));
+            assert_eq!(state.idle_trims.load(Ordering::Acquire), 0);
+
+            // SAFETY: `reclaimer.close()` has not been called yet, so `work` is not disabled.
+            assert!(unsafe { reclaimer.request_pressure_trim() });
+            for _ in 0..40 {
+                if state.idle_trims.load(Ordering::Acquire) > 0
+                    && !reclaimer.armed.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                fsleep(Delta::from_millis(10));
+            }
+            assert_eq!(state.idle_trims.load(Ordering::Acquire), 1);
+            assert_eq!(state.cached_bytes.load(Ordering::Acquire), 0);
+            assert!(!reclaimer.pressure_requested.load(Ordering::SeqCst));
+            assert!(!reclaimer.armed.load(Ordering::SeqCst));
+
+            reclaimer.close();
+            drop(reclaimer);
+            assert!(state.dropped.load(Ordering::Acquire));
+            Ok(())
+        }
+
+        #[test]
+        fn unregistered_reclaimer_drops_cleanly_without_close() -> Result {
+            // Simulates a partial Queue::ver::new() failure before QueuePoolReclaimer::register().
+            let (reclaimer, _activity, state) = make_mock(IDLE_TRIM_NS, PRESSURE_IDLE_NS)?;
+            drop(reclaimer);
+            assert!(state.dropped.load(Ordering::Acquire));
+
+            // Registered reclaimers are removed from IDLE_POOLS on close() without leaking.
+            let (reg_reclaimer, _reg_activity, reg_state) =
+                make_mock(IDLE_TRIM_NS, PRESSURE_IDLE_NS)?;
+            reg_reclaimer.register()?;
+            reg_reclaimer.close();
+            drop(reg_reclaimer);
+            assert!(reg_state.dropped.load(Ordering::Acquire));
+            Ok(())
+        }
+    }
+}

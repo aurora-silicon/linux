@@ -119,12 +119,12 @@ static bool isp_p010_buffer_matches(const struct isp_format *fmt,
 }
 
 /*
- * A metadata buffer starts with a table of section offsets. On H17 firmware
- * the fourth section opens with the frame's exposure: the integration time in
- * microseconds (le32 at 0) and the total sensor gain in 1/256 steps, 256 for
- * unity (le16 at 6). Observed on T6040, T8140 and T8142 with AE converging
- * under a fixed scene and with the frame rate capping the integration time,
- * and the same on the T8122 and T6030 running 27.2 firmware.
+ * A metadata buffer starts with a table of section offsets. The fourth section
+ * opens with the frame's exposure: the integration time in microseconds (le32
+ * at 0) and the total sensor gain in 1/256 steps, 256 for unity (le16 at 6).
+ * Observed on T6040, T8140 and T8142 with AE converging under a fixed scene
+ * and with the frame rate capping the integration time, on T8122 and T6030
+ * running 27.2 firmware, and on T8103 running 13.5 firmware.
  */
 #define ISP_META_SECTIONS		0x10
 #define ISP_META_SECTION_EXPOSURE	3
@@ -650,19 +650,16 @@ static void isp_vb2_buf_queue(struct vb2_buffer *vb)
 	struct isp_buffer *buf =
 		container_of(vb, struct isp_buffer, vb.vb2_buf);
 	unsigned long flags;
-	bool empty;
 
 	spin_lock_irqsave(&isp->buf_lock, flags);
-	empty = list_empty(&isp->bufs_pending) &&
-		list_empty(&isp->bufs_submitted);
 	list_add_tail(&buf->link, &isp->bufs_pending);
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 
-	/* Userspace can hold every vb2 buffer while the ISP uses the reserve. */
 	if (test_bit(ISP_STATE_STREAMING, &isp->state) &&
-	    (!isp->active_vbq || isp->active_vbq == vb->vb2_queue) &&
-	    (isp->discard[0] || isp_supports_p010(isp) || !empty)) {
-		if (isp->discard[0] && apple_isp_stream_broken(isp))
+	    (!isp->active_vbq || isp->active_vbq == vb->vb2_queue)) {
+		/* A revoked stream gives the ISP no more buffers. */
+		if (READ_ONCE(isp->privacy_revoked) ||
+		    (isp->discard[0] && apple_isp_stream_broken(isp)))
 			return;
 		if (isp_submit_buffers(isp, false)) {
 			/*
@@ -776,6 +773,28 @@ err_free:
 	return -ENOMEM;
 }
 
+/*
+ * Enter the streaming state unless the start was overtaken by an error. Pairs
+ * with the receive thread's error notification and with the revoke callback:
+ * both set their flag first and fail the queue under buf_lock only once the
+ * state is set, so either they see the state or this sees the flag.
+ */
+static int isp_stream_set_running(struct apple_isp *isp)
+{
+	unsigned long flags;
+	int err;
+
+	spin_lock_irqsave(&isp->buf_lock, flags);
+	err = READ_ONCE(isp->ipc_error);
+	if (!err && isp->capture_indicator_asserted && READ_ONCE(isp->privacy_revoked))
+		err = -EIO;
+	if (!err)
+		set_bit(ISP_STATE_STREAMING, &isp->state);
+	spin_unlock_irqrestore(&isp->buf_lock, flags);
+
+	return err;
+}
+
 static int apple_isp_start_streaming(struct apple_isp *isp)
 {
 	unsigned long flags;
@@ -842,14 +861,10 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 		}
 	}
 
-	/* Pair with the receive thread's error notification under buf_lock. */
-	spin_lock_irqsave(&isp->buf_lock, flags);
-	err = READ_ONCE(isp->ipc_error);
-	if (!err)
-		set_bit(ISP_STATE_STREAMING, &isp->state);
-	spin_unlock_irqrestore(&isp->buf_lock, flags);
+	err = isp_stream_set_running(isp);
 	if (err) {
-		isp_ane_stream_failed(isp);
+		if (READ_ONCE(isp->ipc_error))
+			isp_ane_stream_failed(isp);
 		apple_isp_stop_capture(isp);
 		goto stop_camera;
 	}
@@ -902,6 +917,7 @@ static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 	v4l2_ctrl_grab(isp->exposure_priority, true);
 	v4l2_ctrl_grab(isp->power_line_frequency, true);
 	v4l2_ctrl_grab(isp->face_detect, true);
+	v4l2_ctrl_grab(isp->sharpness, true);
 
 	err = apple_isp_start_streaming(isp);
 	if (err) {
@@ -911,6 +927,7 @@ static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 		v4l2_ctrl_grab(isp->exposure_priority, false);
 		v4l2_ctrl_grab(isp->power_line_frequency, false);
 		v4l2_ctrl_grab(isp->face_detect, false);
+		v4l2_ctrl_grab(isp->sharpness, false);
 		isp_vb2_release_buffers(isp, VB2_BUF_STATE_QUEUED);
 	}
 
@@ -935,6 +952,7 @@ static void isp_vb2_stop_streaming(struct vb2_queue *q)
 	v4l2_ctrl_grab(isp->exposure_priority, false);
 	v4l2_ctrl_grab(isp->power_line_frequency, false);
 	v4l2_ctrl_grab(isp->face_detect, false);
+	v4l2_ctrl_grab(isp->sharpness, false);
 }
 
 int apple_isp_video_suspend(struct apple_isp *isp)
@@ -1777,23 +1795,32 @@ int apple_isp_setup_video(struct apple_isp *isp)
 	 * to 15 fps in low light rather than raise the gain, which lowers
 	 * the noise; clearing exposure priority holds the frame rate.
 	 */
-	v4l2_ctrl_handler_init(&isp->ctrl_handler, 5);
+	v4l2_ctrl_handler_init(&isp->ctrl_handler, 6);
 	isp->exposure_priority =
 		v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
 				  V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0, 1, 1,
 				  isp->hw->fw_abi == ISP_FW_ABI_H17);
 	/*
-	 * The H17 firmware's auto exposure avoids mains flicker at the given
-	 * frequency. 50 Hz is the default, as on macOS when it does not know
-	 * the country; userspace sets 60 Hz where the mains runs at 60 Hz.
+	 * Auto exposure avoids mains flicker at the given frequency. 50 Hz is
+	 * the default, as on macOS when it does not know the country;
+	 * userspace sets 60 Hz where the mains runs at 60 Hz.
 	 */
-	if (isp->hw->fw_abi == ISP_FW_ABI_H17)
+	if (apple_isp_has_power_line_freq(isp))
 		isp->power_line_frequency =
 			v4l2_ctrl_new_std_menu(&isp->ctrl_handler, NULL,
 					       V4L2_CID_POWER_LINE_FREQUENCY,
 					       V4L2_CID_POWER_LINE_FREQUENCY_60HZ,
 					       BIT(V4L2_CID_POWER_LINE_FREQUENCY_DISABLED),
 					       V4L2_CID_POWER_LINE_FREQUENCY_50HZ);
+	/*
+	 * Firmware sharpening, applied when a stream starts. 0x80 is neutral
+	 * and the default; above it detail lost to the noise reduction comes
+	 * back, at the cost of some residual noise in low light.
+	 */
+	if (apple_isp_has_sharpness(isp))
+		isp->sharpness = v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
+						   V4L2_CID_SHARPNESS, 0, 255,
+						   1, 0x80);
 	if (isp->hw->meta_exposure)
 		isp_init_exposure_ctrls(isp);
 	if (isp->hw->fw_abi == ISP_FW_ABI_H17 && isp->hw->peer_doorbell &&

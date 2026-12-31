@@ -22,6 +22,16 @@
 #define ASC_CSC_COEF(row, col)		(0x3814 + 4 * (3 * (row) + (col)))
 #define ASC_CSC_POST_OFFSET(i)		(0x3838 + 4 * (i))
 
+/* Rotation and mirroring control (direct-MMIO engines). */
+#define ASC_FLIP_ROTATE			0x00380
+#define   ASC_FLIP_ROTATE_ROT_MASK	GENMASK(1, 0)
+#define   ASC_FLIP_ROTATE_ROT_0		0
+#define   ASC_FLIP_ROTATE_ROT_90	1
+#define   ASC_FLIP_ROTATE_ROT_180	2
+#define   ASC_FLIP_ROTATE_ROT_270	3
+#define   ASC_FLIP_ROTATE_VFLIP		BIT(2)
+#define   ASC_FLIP_ROTATE_HFLIP		BIT(3)
+
 /* Matrix coefficients are signed Q3.12. */
 #define ASC_CSC_COEF_SHIFT		12
 /* Offsets are signed fractions of full scale: 1.0 = 1 << 24, 26-bit field. */
@@ -36,6 +46,8 @@
 #define ASC_DDA_MAX			((1 << ASC_RATIO_SHIFT) - 4)
 /* Largest scale factor either way, per axis (the filter bins end at 4). */
 #define ASC_MAX_SCALE			4
+/* Smallest picture or selection dimension on direct-MMIO engines. */
+#define ASC_MIN_SIZE			16
 
 /* Polyphase filter: a 9-tap kernel, 32 phases per source pixel. */
 #define ASC_FILTER_TAPS			9
@@ -153,8 +165,12 @@ struct asc_reg {
 /**
  * struct asc_image - one side of a job
  * @fmt: pixel format
- * @width: width in pixels
- * @height: height in pixels
+ * @width: active width in pixels
+ * @height: active height in pixels
+ * @buf_width: full buffer width in pixels (0 means @width; source crop only)
+ * @buf_height: full buffer height in pixels (0 means @height; source crop only)
+ * @left: horizontal crop origin in pixels (source crop only)
+ * @top: vertical crop origin in pixels (source crop only)
  * @dva: DMA address of each colour plane
  * @meta: DMA address of each plane's metadata (lossless formats)
  * @stride: bytes per line of each colour plane (lossless: per row of tiles)
@@ -163,6 +179,10 @@ struct asc_image {
 	const struct asc_format *fmt;
 	u32 width;
 	u32 height;
+	u32 buf_width;
+	u32 buf_height;
+	u32 left;
+	u32 top;
 	u64 dva[ASC_MAX_PLANES];
 	u64 meta[ASC_MAX_PLANES];
 	u32 stride[ASC_MAX_PLANES];
@@ -174,6 +194,9 @@ struct asc_image {
  * @dst: image written
  * @csc: colour conversion, or NULL to pass components through
  * @transform_id: tag the engine carries for this job
+ * @rotate: clockwise rotation in degrees: 0, 90, 180 or 270
+ * @hflip: mirror the result left to right, after the rotation
+ * @vflip: mirror the result top to bottom, after the rotation
  * @msr10: the engine uses the MSR10 32-bit DMA address register layout
  * @msr20: the engine has the MSR20-generation control block
  */
@@ -182,11 +205,30 @@ struct asc_job {
 	struct asc_image dst;
 	const struct asc_csc *csc;
 	u32 transform_id;
+	u16 rotate;
+	bool hflip, vflip;
 	bool msr10;	/* engine uses the MSR10 32-bit DMA address register layout */
 	bool msr20;	/* engine has the MSR20-generation control block */
 };
 
 int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max);
+
+static inline bool asc_rotate_quarter(u16 rotate)
+{
+	return rotate == 90 || rotate == 270;
+}
+
+/* Source active dimensions as the scaler sees them, after quarter-turn rotation. */
+static inline void asc_job_src_dims(const struct asc_job *job, u32 *w, u32 *h)
+{
+	if (asc_rotate_quarter(job->rotate)) {
+		*w = job->src.height;
+		*h = job->src.width;
+	} else {
+		*w = job->src.width;
+		*h = job->src.height;
+	}
+}
 
 /* Can one axis go from @in to @out pixels? */
 static inline bool asc_scale_ok(u32 in, u32 out)
@@ -197,7 +239,10 @@ static inline bool asc_scale_ok(u32 in, u32 out)
 
 static inline bool asc_job_scaled(const struct asc_job *job)
 {
-	return job->src.width != job->dst.width || job->src.height != job->dst.height;
+	u32 sw, sh;
+
+	asc_job_src_dims(job, &sw, &sh);
+	return sw != job->dst.width || sh != job->dst.height;
 }
 
 const struct asc_format *asc_find_format(u32 fourcc);
@@ -251,6 +296,8 @@ int asc_runtime_resume(struct device *dev);
 int asc_force_suspend(struct device *dev);
 int asc_suspend(struct device *dev);
 int asc_resume(struct device *dev);
+unsigned int asc_ase_off_left_us(ktime_t off_at, ktime_t now);
+int asc_watch_ase(struct device *dev, struct device *ase_dev);
 int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	      const struct msr23_job *job,
 	      struct vb2_buffer *src, struct vb2_buffer *dst);
@@ -260,6 +307,7 @@ struct apple_scaler *asc_kunit_alloc_dev(struct device *dev,
 					 bool fw_fronted, void __iomem *regs,
 					 resource_size_t regs_size);
 void asc_kunit_free_dev(struct apple_scaler *asc);
+void asc_kunit_stay_on(struct apple_scaler *asc);
 struct v4l2_device *asc_kunit_v4l2_dev(struct apple_scaler *asc);
 struct mutex *asc_kunit_lock(struct apple_scaler *asc);
 struct work_struct *asc_kunit_attach_msr23(struct apple_scaler *asc);
@@ -267,6 +315,10 @@ struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
 					     struct v4l2_m2m_ctx *m2m_ctx);
 int asc_kunit_g_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s);
 int asc_kunit_s_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s);
+int asc_kunit_s_fmt_out(struct apple_scaler_ctx *ctx, struct v4l2_format *f);
+int asc_kunit_s_fmt_cap(struct apple_scaler_ctx *ctx, struct v4l2_format *f);
+int asc_kunit_image(struct asc_image *img, const struct v4l2_pix_format_mplane *pix,
+		    struct vb2_buffer *vb, const struct v4l2_rect *rect, bool is_dst);
 struct v4l2_pix_format_mplane *asc_kunit_q_fmt(struct apple_scaler_ctx *ctx, u32 type);
 void asc_kunit_set_active(struct apple_scaler *asc, struct apple_scaler_ctx *ctx);
 struct apple_scaler_ctx *asc_kunit_get_active(struct apple_scaler *asc);
@@ -275,13 +327,16 @@ struct delayed_work *asc_kunit_watchdog(struct apple_scaler *asc);
 void asc_kunit_device_run(struct apple_scaler_ctx *ctx);
 irqreturn_t asc_kunit_irq(struct apple_scaler *asc);
 void asc_kunit_run_watchdog(struct apple_scaler *asc);
+struct v4l2_ctrl_handler *asc_kunit_init_ctrls(struct apple_scaler_ctx *ctx);
 struct v4l2_ctrl_handler *asc_kunit_init_msr23_ctx(struct apple_scaler_ctx *ctx);
 void asc_kunit_free_ctrls(struct apple_scaler_ctx *ctx);
+const struct asc_reg *asc_kunit_writes(struct apple_scaler *asc);
 int asc_kunit_msr23_prepare_job(struct apple_scaler_ctx *ctx,
 				struct media_request *req,
 				struct msr23_job *job);
 void asc_kunit_msr23_set_state(struct apple_scaler *asc, bool probed, bool started);
 bool asc_kunit_msr23_started(struct apple_scaler *asc);
+bool asc_kunit_msr23_held(struct apple_scaler *asc);
 void asc_kunit_msr23_run_work(struct apple_scaler *asc, struct apple_scaler_ctx *ctx);
 #endif
 

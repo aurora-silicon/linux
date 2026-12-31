@@ -45,6 +45,32 @@ pub(crate) const LOW_COMPUTE_POOL_PAGE_LIST: u64 = 0x70_0200_0000;
 /// Primary StatusA offset inside `priv_cluster` for Common 26B123 (`0x00f180`).
 pub(crate) const COMMON26B123_PRI_STATUS_A_OFF: usize = 0x00f180;
 
+/// Dedicated write-combined `PTE_FW_SHARED_RW` ring buffer for M5-family SKSM.
+/// Holds the 12 work rings (`256 * 24 B = 0x1800 B` each, 2 KiB / 128 B aligned)
+/// plus page-aligned primary and secondary DevCtl rings (`256 * 64 B = 0x4000 B`
+/// each), keeping ASC-hot firmware-private bundle objects (`HwData`, `Views`,
+/// `Policy`, `MainConfig`) in `PTE_FW_CACHED_RW`.
+pub(crate) const SKSM_WORK_RING_STRIDE: usize = 0x1800;
+pub(crate) const SKSM_PRI_DEVCTL_RING_OFF: usize = 0x14000;
+pub(crate) const SKSM_SEC_DEVCTL_RING_OFF: usize = 0x18000;
+pub(crate) const SKSM_RINGS_SIZE: usize = 0x1c000;
+
+const _: () = {
+    assert!(SKSM_WORK_RING_STRIDE == 256 * core::mem::size_of::<SksmWorkSlot>());
+    assert!(SKSM_WORK_RING_STRIDE % 128 == 0);
+    assert!(12 * SKSM_WORK_RING_STRIDE <= SKSM_PRI_DEVCTL_RING_OFF);
+    assert!(SKSM_PRI_DEVCTL_RING_OFF % PAGE_SIZE == 0);
+    assert!(
+        SKSM_PRI_DEVCTL_RING_OFF + 256 * core::mem::size_of::<FwDevctlRec>()
+            <= SKSM_SEC_DEVCTL_RING_OFF
+    );
+    assert!(SKSM_SEC_DEVCTL_RING_OFF % PAGE_SIZE == 0);
+    assert!(
+        SKSM_SEC_DEVCTL_RING_OFF + 256 * core::mem::size_of::<FwDevctlRec>() == SKSM_RINGS_SIZE
+    );
+    assert!(SKSM_RINGS_SIZE % PAGE_SIZE == 0);
+};
+
 pub(crate) fn populate_mmio_regmap(
     spec: &ChipSpec, sgx_phys: u64, uat: Option<&Uat>, hw: &mut [u8],
 ) {
@@ -323,6 +349,7 @@ pub(crate) struct InitData {
     pub(crate) fwctl: FwBuf,
     pub(crate) log_buf: FwBuf,
     pub(crate) bundle: FwBuf,
+    pub(crate) sksm_rings: FwBuf,
     pub(crate) priv_cluster: FwBuf,
     pub(crate) hwdata_b: FwBuf,
     pub(crate) policy: FwBuf,
@@ -1732,32 +1759,39 @@ pub(crate) fn populate_sksm_bundle(
         wr!(buf; q o => p[0], q o + 8 => p[1], q o + 16 => p[2], q o + 24 => p[3]);
     };
 
+    let split_rings = out.sksm_rings.gpu_va != 0
+        && !out.sksm_rings.cpu.is_null()
+        && out.sksm_rings.size >= SKSM_RINGS_SIZE;
+    let rva = out.sksm_rings.gpu_va;
+
     for ch in 0..12 {
         let st_va = pva + GRID_OFFS[ch] as u64;
-        let ring_off = work_offs[ch] + sh_delta;
-        put_ch(
-            bundle,
-            pri_mc_off,
-            ch,
-            [st_va, st_va + 0x10, st_va + 0x20, bva + ring_off as u64],
-        );
-        // SAFETY: offsets are inside `priv_cluster` and `bundle` allocations.
+        let (ring_va, ring_cpu) = if split_rings {
+            let off = ch * SKSM_WORK_RING_STRIDE;
+            // SAFETY: `split_rings` verified `sksm_rings.size >= SKSM_RINGS_SIZE >= 12 * 0x1800`.
+            (rva + off as u64, unsafe { out.sksm_rings.cpu.add(off) })
+        } else {
+            let ring_off = work_offs[ch] + sh_delta;
+            // SAFETY: `ring_off` is inside the `bundle` allocation.
+            (bva + ring_off as u64, unsafe { out.bundle.cpu.add(ring_off) })
+        };
+        put_ch(bundle, pri_mc_off, ch, [st_va, st_va + 0x10, st_va + 0x20, ring_va]);
+        // SAFETY: `GRID_OFFS[ch]` is inside `priv_cluster`; `ring_cpu` was checked above.
         unsafe {
             out.work_states[ch] = out.priv_cluster.cpu.add(GRID_OFFS[ch]).cast();
-            out.work_rings[ch] = out.bundle.cpu.add(ring_off).cast();
+            out.work_rings[ch] = ring_cpu.cast();
         }
     }
-    put_ch(
-        bundle,
-        pri_mc_off,
-        12,
-        [
-            pva + 0x300,
-            pva + 0x310,
-            pva + 0x320,
-            bva + (pri_mc_off + 0x4c0) as u64,
-        ],
-    );
+    let (pri_devctl_va, pri_devctl_cpu) = if split_rings {
+        // SAFETY: `split_rings` verified `sksm_rings.size >= SKSM_RINGS_SIZE`.
+        (rva + SKSM_PRI_DEVCTL_RING_OFF as u64, unsafe {
+            out.sksm_rings.cpu.add(SKSM_PRI_DEVCTL_RING_OFF)
+        })
+    } else {
+        // SAFETY: `pri_mc_off + 0x4c0` is inside the `bundle` allocation.
+        (bva + (pri_mc_off + 0x4c0) as u64, unsafe { out.bundle.cpu.add(pri_mc_off + 0x4c0) })
+    };
+    put_ch(bundle, pri_mc_off, 12, [pva + 0x300, pva + 0x310, pva + 0x320, pri_devctl_va]);
     let psa = pva + pri_status_a_off as u64;
     put_ch(bundle, pri_mc_off, 13, [psa + 0x40, psa + 0x2c0, psa + 0x80, psa + 0x4ac0]);
     put_ch(bundle, pri_mc_off, 14, [psa + 0x240, psa + 0xa6ac0, psa + 0x280, psa + 0xafac0]);
@@ -1784,7 +1818,16 @@ pub(crate) fn populate_sksm_bundle(
         q sec_mc_off + 0x010 => bva + rep_off as u64,
     );
     let sc = pva + sec_ctrl_off as u64;
-    put_ch(bundle, sec_mc_off, 12, [sc, sc + 0x10, sc + 0x20, bva + (sec_mc_off + 0x4c0) as u64]);
+    let (sec_devctl_va, sec_devctl_cpu) = if split_rings {
+        // SAFETY: `split_rings` verified `sksm_rings.size >= SKSM_RINGS_SIZE`.
+        (rva + SKSM_SEC_DEVCTL_RING_OFF as u64, unsafe {
+            out.sksm_rings.cpu.add(SKSM_SEC_DEVCTL_RING_OFF)
+        })
+    } else {
+        // SAFETY: `sec_mc_off + 0x4c0` is inside the `bundle` allocation.
+        (bva + (sec_mc_off + 0x4c0) as u64, unsafe { out.bundle.cpu.add(sec_mc_off + 0x4c0) })
+    };
+    put_ch(bundle, sec_mc_off, 12, [sc, sc + 0x10, sc + 0x20, sec_devctl_va]);
     let ssa = pva + sec_status_a_off as u64;
     put_ch(bundle, sec_mc_off, 13, [ssa + 0x40, ssa + 0x2c0, ssa + 0x80, ssa + 0x4ac0]);
     put_ch(bundle, sec_mc_off, 14, [ssa + 0x240, ssa + 0xa6ac0, ssa + 0x280, ssa + 0xafac0]);
@@ -1796,14 +1839,20 @@ pub(crate) fn populate_sksm_bundle(
         q sec_mc_off + if is_m5 { 0x481 } else { 0x471 } => bva + policy_off as u64,
     );
 
-    wr!(bundle;
-        d pri_mc_off + 0x4c0 => if is_m5 {
-            abi::DEVCTL_M5_OPEN_PRI
-        } else {
-            abi::DEVCTL_HAL200_OPEN_PRI
-        },
-        d sec_mc_off + 0x4c0 => abi::DEVCTL_SKSM_OPEN_SEC,
-    );
+    let open_pri = if is_m5 { abi::DEVCTL_M5_OPEN_PRI } else { abi::DEVCTL_HAL200_OPEN_PRI };
+    if split_rings {
+        // SAFETY: `sksm_rings` is its own allocation and this is its only live slice.
+        let rings = unsafe { out.sksm_rings.as_mut_slice() };
+        wr!(rings;
+            d SKSM_PRI_DEVCTL_RING_OFF => open_pri,
+            d SKSM_SEC_DEVCTL_RING_OFF => abi::DEVCTL_SKSM_OPEN_SEC,
+        );
+    } else {
+        wr!(bundle;
+            d pri_mc_off + 0x4c0 => open_pri,
+            d sec_mc_off + 0x4c0 => abi::DEVCTL_SKSM_OPEN_SEC,
+        );
+    }
     wr!(priv_buf; d 0x300 + 0x20 => 1, d sec_ctrl_off + 0x20 => 1);
     out.pri_devctl_prod = 1;
 
@@ -1937,12 +1986,12 @@ pub(crate) fn populate_sksm_bundle(
         }
     }
 
-    // SAFETY: offsets are inside `priv_cluster` and `bundle` allocations.
+    // SAFETY: offsets are inside `priv_cluster`, `bundle`, or `sksm_rings` allocations.
     unsafe {
         out.pri_ctrl_state = out.priv_cluster.cpu.add(0x300).cast();
         out.sec_ctrl_state = out.priv_cluster.cpu.add(sec_ctrl_off).cast();
-        out.pri_devctl_ring = out.bundle.cpu.add(pri_mc_off + 0x4c0).cast();
-        out.sec_devctl_ring = out.bundle.cpu.add(sec_mc_off + 0x4c0).cast();
+        out.pri_devctl_ring = pri_devctl_cpu.cast();
+        out.sec_devctl_ring = sec_devctl_cpu.cast();
         out.event_state = out.priv_cluster.cpu.add(pri_status_a_off + 0x40).cast();
         out.event_ring = out.priv_cluster.cpu.add(pri_status_a_off + 0x2c0).cast();
         out.sec_event_state = out.priv_cluster.cpu.add(sec_status_a_off + 0x40).cast();

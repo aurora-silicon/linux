@@ -122,7 +122,13 @@ int main(void) {
     assert(ave_suspend(&d) == 0 && s.stopped && mctf.stopped);
     assert(ave_resume(&d) == 0 && !s.stopped && !mctf.stopped);
     assert(mctf.pauses == 2 && mctf.restarts == 2 && wakes == 8);
-    puts("AVE PM: normal/repeated sleep, halt refusal, error propagation, rollback, retry, boot-buffer release, hung-stop retention and MCTF sync passed");
+    /* An inert device bound without firmware has NULL drvdata and sleeps as a no-op. */
+    unsigned p0 = s.pauses, r0 = s.restarts, c0 = closes, h0 = halts, w0 = wakes;
+    struct device inert = {.data = NULL};
+    assert(ave_suspend(&inert) == 0);
+    assert(ave_resume(&inert) == 0);
+    assert(s.pauses == p0 && s.restarts == r0 && closes == c0 && halts == h0 && wakes == w0);
+    puts("AVE PM: normal/repeated sleep, halt refusal, error propagation, rollback, retry, boot-buffer release, hung-stop retention, MCTF sync and inert no-op passed");
 }
 '''
 

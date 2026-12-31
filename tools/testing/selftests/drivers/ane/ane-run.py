@@ -147,7 +147,10 @@ def main():
     parser.add_argument("--device", help="accel node; default: the first ABI 3 node")
     parser.add_argument("--strict", action="store_true", help="verify every full surface")
     args = parser.parse_args()
-    if args.strict and (args.runs < 1 or args.max_ulp < 0 or not args.case):
+    if args.runs < 1 or args.max_ulp < 0:
+        print("FAIL: need positive runs and nonnegative tolerance")
+        return KSFT_FAIL
+    if args.strict and not args.case:
         print("FAIL: strict mode needs cases, positive runs and nonnegative tolerance")
         return KSFT_FAIL
 
