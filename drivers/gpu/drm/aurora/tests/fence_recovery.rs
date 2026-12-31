@@ -53,39 +53,29 @@ mod suite {
         v
     }
 
-    /// The fragment kick the tiling of each of a pair's renders waits for, on Classic and on a
-    /// HAL200 queue's only pair. A step is a render's `ta_prior_render` and `frag_prior_render`,
-    /// what the pair had retired by then and the wait, both as the render's place from 1. Kicks
-    /// start past `base`.
+    /// The fragment kick the tiling of each of a pair's renders waits for on a HAL200 queue's
+    /// only pair (which has no FS-ring fragment barrier and therefore inherits `TilingWaits`).
+    /// A step is a render's `ta_prior_render` and `frag_prior_render`, what the pair had retired
+    /// by then and the wait, both as the render's place from 1. Kicks start past `base`.
     fn check_tiling_waits(base: u64, steps: &[(u64, u64, u64, u64)]) {
         use queue::RenderMark;
-        for classic in [true, false] {
-            let mut log = ok!(queue::RenderLog::new());
-            let mut tiling = queue::TilingWaits::default();
-            let mut c = ring::DecodedCmd::zeroed();
-            for (seq, &(ta, frag, retired, want)) in (1u64..).zip(steps) {
-                c.rseq = seq;
-                c.render.ta_prior_render = ta;
-                c.render.frag_prior_render = frag;
-                /* A Classic kick is its stamp and the mark names the pipe. HAL200 has both. */
-                let stamp = if classic { 3 } else { 40 + seq };
-                let own = RenderMark { seq, kick: base + seq, stamp, pair: 0, initbm: false };
-                let at = |n: u64| (n != 0).then_some(base + n);
-                if classic {
-                    let got = queue::classic_ta_fs_wait(
-                        &log, &c, own, &mut tiling, base + retired, false,
-                    );
-                    eqs!(got => at(want).map(|kick| (kick as u32) << 8));
-                } else {
-                    let through = queue::hal200_ta_through(&log, &c, 0, 40 + retired);
-                    let newest = (own.kick - 1, stamp - 1);
-                    let got = queue::hal200_ta_fs_wait(
-                        &c, through, &mut tiling, newest, 40 + retired,
-                    );
-                    eqs!(got => at(want));
-                }
-                log.note(own);
-            }
+        let mut log = ok!(queue::RenderLog::new());
+        let mut tiling = queue::TilingWaits::default();
+        let mut c = ring::DecodedCmd::zeroed();
+        for (seq, &(ta, frag, retired, want)) in (1u64..).zip(steps) {
+            c.rseq = seq;
+            c.render.ta_prior_render = ta;
+            c.render.frag_prior_render = frag;
+            let stamp = 40 + seq;
+            let own = RenderMark { seq, kick: base + seq, stamp, pair: 0, initbm: false };
+            let at = |n: u64| (n != 0).then_some(base + n);
+            let through = queue::hal200_ta_through(&log, &c, 0, 40 + retired);
+            let newest = (own.kick - 1, stamp - 1);
+            let got = queue::hal200_ta_fs_wait(
+                &c, through, &mut tiling, newest, 40 + retired,
+            );
+            eqs!(got => at(want));
+            log.note(own);
         }
     }
 
@@ -1745,9 +1735,11 @@ mod suite {
             ok!(c4_slot_push(&slot, c, t));
         }
         let (_, s5) = ok!(c4_slot_push(&slot, false, T::G17pRender(tail.as_ptr())));
+        // The unset TA pair still has a valid, earlier FS interval [100, 200).
+        let early = unset[3] - unset[2];
         eqs!(slot.retire_hardirq(s5, 1) => 5, usage.ns(ENGINE_COMPUTE) => 1_000_000_000,
             usage.ns(ENGINE_TILING) => ns(freq / 2),
-            usage.ns(ENGINE_RENDER) => 3_000_000_000 + ns(freq / 4));
+            usage.ns(ENGINE_RENDER) => ns(3 * freq + freq / 4 + early));
     }
 
     #[test]
@@ -1904,6 +1896,155 @@ mod suite {
     }
 
     #[test]
+    fn test_fdinfo_compute_admission() {
+        use fence::{FwTimes, ENGINE_COMPUTE, ENGINE_RENDER};
+        // A 7161.5 us admission span includes 6412.5 us waiting for FS.
+        // The same 749 us must be charged in either IRQ order.
+        let start = 1000u64;
+        let ready = start + 153_900;
+        let end = ready + 17_976;
+        let pass = [10, 20, start, ready];
+        for consumer_first in [false, true] {
+            let (usage, comp) = c4_usage_slot!();
+            let rend = stamp_slot!(9);
+            rend.set_usage(usage.clone());
+            let (_, r) = ok!(c4_slot_push(&rend, false, FwTimes::M5Render(pass.as_ptr())));
+            // Render stamp slots use the queue ID, the dependency uses the FS ID.
+            let fs = Some(fence::EngineKick::new(5));
+            let ptr = core::ptr::null();
+            checks!(rend.set_submit_meta(r, fs, 11, false, false, ptr, None).is_none());
+            let (_, c) = ok!(c4_slot_push(&comp, true, FwTimes::M5Compute([start, end])));
+            let src = Some(usage.wait_for(3, 12, 0, &[(5, 11, 1)]));
+            checks!(comp.set_submit_meta(c, src, 12, false, false, ptr, None).is_none());
+            if !consumer_first {
+                eqs!(rend.retire_hardirq(r, 1) => 1);
+            }
+            eqs!(usage.ns(ENGINE_COMPUTE) => 0);
+            let mut raw = (0, 0, false);
+            let n = comp.retire_hardirq_with_feed(c, 1, |s, e, measured| raw = (s, e, measured));
+            eqs!(n => 1);
+            checks!(raw == (start, end, true));
+            if consumer_first {
+                eqs!(usage.ns(ENGINE_COMPUTE) => 0, rend.retire_hardirq(r, 1) => 1);
+            }
+            eqs!(usage.ns(ENGINE_COMPUTE) => 749_000, usage.ns(ENGINE_RENDER) => 6_412_500);
+        }
+    }
+
+    #[test]
+    fn test_fdinfo_compute_late_waits() {
+        use fence::{FwTimes, ENGINE_COMPUTE};
+        let (usage, comp) = c4_usage_slot!();
+        let sib = stamp_slot!(4);
+        sib.set_usage(usage.clone());
+        let (_, p) = ok!(c4_slot_push(&comp, true, FwTimes::M5Compute([24, 120])));
+        let ptr = core::ptr::null();
+        let src = Some(fence::EngineKick::new(3));
+        checks!(comp.set_submit_meta(p, src, 7, false, false, ptr, None).is_none());
+        let (_, s) = ok!(c4_slot_push(&sib, true, FwTimes::M5Compute([240, 360])));
+        let src = Some(fence::EngineKick::new(4));
+        checks!(sib.set_submit_meta(s, src, 7, false, false, ptr, None).is_none());
+        let (_, c) = ok!(c4_slot_push(&comp, true, FwTimes::M5Compute([0; 2])));
+        let src = Some(usage.wait_for(3, 8, 7, &[(4, 7, 1)]));
+        checks!(comp.set_submit_meta(c, src, 8, false, false, ptr, None).is_none());
+        eqs!(comp.retire_hardirq(c, 1) => 2, usage.ns(ENGINE_COMPUTE) => 4000);
+        comp.note_compute_record(8, 48, 408);
+        eqs!(usage.ns(ENGINE_COMPUTE) => 4000, sib.retire_hardirq(s, 1) => 1);
+        comp.note_compute_record(8, 48, 480);
+        eqs!(usage.ns(ENGINE_COMPUTE) => 11_000);
+    }
+
+    #[test]
+    fn test_fdinfo_multi_pipe_union() {
+        use fence::{FwTimes, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING};
+        let (usage, a) = c4_usage_slot!();
+        let b = stamp_slot!(4);
+        b.set_usage(usage.clone());
+        // Newer pipe first, then a gap, a bridge, and a nested interval.
+        // TA, FS and CDM may legitimately run concurrently.
+        for (slot, s, e, total) in [
+            (&a, 8, 12, 4), (&b, 1, 5, 8), (&a, 3, 10, 11), (&b, 4, 6, 11),
+            (&b, 1, 12, 11), (&a, 12, 14, 13), (&b, 20, 23, 16),
+        ] {
+            let pass = [s * 24, e * 24, s * 24, e * 24];
+            let compute = FwTimes::M5Compute([s * 24, e * 24]);
+            ok!(c4_slot_push(slot, true, compute));
+            let (_, r) = ok!(c4_slot_push(slot, false, FwTimes::M5Render(pass.as_ptr())));
+            eqs!(slot.retire_hardirq(r, 1) => 2);
+            for engine in [ENGINE_TILING, ENGINE_RENDER, ENGINE_COMPUTE] {
+                eqs!(usage.ns(engine) => total * 1000);
+            }
+        }
+    }
+
+    #[test]
+    fn test_fdinfo_invalid_and_wrap() {
+        use fence::{FwTimes, ENGINE_COMPUTE};
+        let (usage, slot) = c4_usage_slot!();
+        let wrap = 1u64 << 54;
+        for ticks in [[0, 0], [0, 240], [100, 0], [10, 10], [200, 100],
+            [wrap - 24, 24], [1, u64::MAX]] {
+            let (_, c) = ok!(c4_slot_push(&slot, true, FwTimes::M5Compute(ticks)));
+            eqs!(slot.retire_hardirq(c, 1) => 1, usage.ns(ENGINE_COMPUTE) => 0);
+        }
+        for ticks in [[wrap - 48, wrap - 24], [24, 48], [48, 72]] {
+            let (_, c) = ok!(c4_slot_push(&slot, true, FwTimes::M5Compute(ticks)));
+            eqs!(slot.retire_hardirq(c, 1) => 1);
+        }
+        eqs!(usage.ns(ENGINE_COMPUTE) => 3000);
+    }
+
+    #[test]
+    fn test_fdinfo_late_kick_wrap() {
+        use fence::{FwTimes, ENGINE_COMPUTE};
+        let (usage, slot) = c4_usage_slot!();
+        let (_, c) = ok!(c4_slot_push(&slot, true, FwTimes::M5Compute([0; 2])));
+        slot.set_kick(c, 1u64 << 40);
+        eqs!(slot.retire_hardirq(c, 1) => 1, usage.ns(ENGINE_COMPUTE) => 0);
+        // A zero low word is valid only for a real outstanding kick.
+        slot.note_compute_record(0, 0, 48);
+        slot.note_compute_record(0, 48, 24);
+        slot.note_compute_record(0, 24, 48);
+        slot.note_compute_record(0, 48, 72);
+        eqs!(usage.ns(ENGINE_COMPUTE) => 1000);
+    }
+
+    #[test]
+    fn test_fdinfo_disjoint_bursts() {
+        use fence::{FwTimes, ENGINE_COMPUTE};
+        let (usage, slot) = c4_usage_slot!();
+        let n = fence::STAMP_RING_SIZE as u64 + 4;
+        for i in 1..=n {
+            let start = i * 48;
+            let ticks = [start, start + 24];
+            let (_, c) = ok!(c4_slot_push(&slot, true, FwTimes::M5Compute(ticks)));
+            eqs!(slot.retire_hardirq(c, 1) => 1, usage.ns(ENGINE_COMPUTE) => i * 1000);
+        }
+        // Dropping old spans must not allow an old duplicate to count twice.
+        let (_, c) = ok!(c4_slot_push(&slot, true, FwTimes::M5Compute([48, 72])));
+        eqs!(slot.retire_hardirq(c, 1) => 1, usage.ns(ENGINE_COMPUTE) => n * 1000);
+    }
+
+    #[test]
+    fn test_fdinfo_unresolved_wait() {
+        use fence::{FwTimes, ENGINE_COMPUTE};
+        let (usage, slot) = c4_usage_slot!();
+        let ptr = core::ptr::null();
+        let src = Some(usage.wait_for(3, 1, 0, &[(5, 1, 1)]));
+        let (_, c) = ok!(c4_slot_push(&slot, true, FwTimes::M5Compute([24, 240])));
+        checks!(slot.set_submit_meta(c, src, 1, false, false, ptr, None).is_none());
+        // Lose the producer and fill the bounded wait table before retirement.
+        for kick in 2..=fence::STAMP_RING_SIZE as u64 + 2 {
+            let _ = usage.wait_for(3, kick, 0, &[(5, kick, 1)]);
+        }
+        eqs!(slot.retire_hardirq(c, 1) => 1, usage.ns(ENGINE_COMPUTE) => 0);
+        let (_, next) = ok!(c4_slot_push(&slot, true, FwTimes::M5Compute([240, 264])));
+        let independent = Some(fence::EngineKick::new(4));
+        checks!(slot.set_submit_meta(next, independent, 1, false, false, ptr, None).is_none());
+        eqs!(slot.retire_hardirq(next, 1) => 1, usage.ns(ENGINE_COMPUTE) => 1000);
+    }
+
+    #[test]
     fn test_m5_compute_record_ticks() {
         use fence::{EngineTime, FwTimes, ENGINE_COMPUTE};
         let freq = fence::COMMAND_TIMESTAMP_HZ;
@@ -1918,7 +2059,7 @@ mod suite {
             Some(s)
         };
         let hw = |s: u64| s & 0x00ff_ffff;
-        let usage = ok!(kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL));
+        let usage = ok!(EngineTime::new(true));
         let slot = ok!(mk(33));
         slot.set_usage(usage.clone());
         let (s1, s2) = (
@@ -1939,7 +2080,7 @@ mod suite {
         g17p.note_compute_record(0x9, 2000, 2000 + freq);
         checks!(!g17p.awaits_compute_record(hw(s3)));
 
-        let late = ok!(kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL));
+        let late = ok!(EngineTime::new(false));
         g17p.set_usage(late.clone());
         let s4 = ok!(push(&g17p, FwTimes::G17pCompute([0; 2]), 0x200_0000_000a));
         eqs!(g17p.retire_hardirq(hw(s4), 1) => 2, late.ns(ENGINE_COMPUTE) => 1_000_000_000);
@@ -1950,10 +2091,242 @@ mod suite {
     }
 
     #[test]
+    fn test_compute_record_preemption_preserves_earliest_start() {
+        use fence::{EngineTime, FwTimes, ENGINE_COMPUTE, ENGINE_RENDER};
+        use kernel::dma_fence::RawDmaFence;
+        let freq = fence::COMMAND_TIMESTAMP_HZ;
+        let mk = |id| kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(id, core::ptr::null_mut()), GFP_KERNEL,
+        );
+        let push = |slot: &fence::StampSlot, ft: FwTimes, kick: u64| {
+            let (_, s) = Value::value(
+                slot.push_full(&mut Value::value(slot.prepare(true))?, None, ft),
+            )?;
+            slot.set_kick(s, kick);
+            Some(s)
+        };
+        let hw = |s: u64| s & 0x00ff_ffff;
+        let encode_ctrl = |qid: usize, kick: u64| -> u64 {
+            ((qid as u64 & 0x7f) << 9)
+                | ((kick & 0xff) << 48)
+                | (((kick >> 8) & 0xffff_ffff) << 16)
+        };
+
+        // 1. Two-record preemption for M5Compute and G17pCompute (in-order and out-of-order).
+        let usage = ok!(EngineTime::new(true));
+        let slot = ok!(mk(40));
+        slot.set_usage(usage.clone());
+        let s1 = ok!(push(&slot, FwTimes::M5Compute([0; 2]), 0x100_0000_0011));
+        let s2 = ok!(push(&slot, FwTimes::M5Compute([0; 2]), 0x100_0000_0012));
+        slot.note_compute_record(0x11, 1000, 1000 + freq / 4);
+        slot.note_compute_record(0x11, 1000 + freq / 2, 1000 + freq);
+        // Out-of-order arrival still keeps earliest non-zero start and latest end.
+        let t2 = 1000 + 2 * freq;
+        slot.note_compute_record(0x12, t2 + freq / 2, t2 + freq);
+        slot.note_compute_record(0x12, t2, t2 + freq / 4);
+        checks!(!slot.awaits_compute_record(hw(s2)));
+        eqs!(slot.retire_hardirq(s2, 1) => 2, usage.ns(ENGINE_COMPUTE) => 2_000_000_000);
+        let _ = s1;
+
+        let g17p_usage = ok!(EngineTime::new(false));
+        let g17p = ok!(mk(41));
+        g17p.set_usage(g17p_usage.clone());
+        let sg = ok!(push(&g17p, FwTimes::G17pCompute([0; 2]), 0x200_0000_0021));
+        g17p.note_compute_record(0x21, 2000, 2000 + freq / 4);
+        g17p.note_compute_record(0x21, 2000 + freq * 3 / 4, 2000 + freq);
+        checks!(!g17p.awaits_compute_record(hw(sg)));
+        eqs!(g17p.retire_hardirq(sg, 1) => 1, g17p_usage.ns(ENGINE_COMPUTE) => 1_000_000_000);
+
+        // 2. In-place start overwrite across CompScan::fold_step + note_compute_record,
+        //    preserving awaits_compute_record() invariance until end != 0.
+        let fold_usage = ok!(EngineTime::new(true));
+        let fslot = ok!(mk(42));
+        fslot.set_usage(fold_usage.clone());
+        let sf1 = ok!(push(&fslot, FwTimes::M5Compute([0; 2]), 0x300_0000_0031));
+        let sf2 = ok!(push(&fslot, FwTimes::M5Compute([0; 2]), 0x300_0000_0032));
+        let sf3 = ok!(push(&fslot, FwTimes::M5Compute([0; 2]), 0x300_0000_0033));
+        let mut scan = ok!(fw::CompScan::new_for_test(8));
+        let mut ring = [(0u64, 0u64, 0u64); 8];
+        let c1 = encode_ctrl(7, 0x31);
+        eqs!(fw::decode_compute_record_control(c1) => (7, 0x31));
+        let deliver = |ctrl: u64, start: u64, end: u64| {
+            let (qid, kick) = fw::decode_compute_record_control(ctrl);
+            if qid == 7 {
+                fslot.note_compute_record(kick, start, end);
+            }
+        };
+
+        // Poll 1: control visible, start=0, end=0 -> stays awaited.
+        ring[0] = (c1, 0, 0);
+        scan.fold_step(|at| ring[at], deliver);
+        checks!(fslot.awaits_compute_record(hw(sf1)));
+
+        // Poll 2: kick starts (start=1000, end=0) -> latches first_start, still awaited.
+        ring[0] = (c1, 1000, 0);
+        scan.fold_step(|at| ring[at], deliver);
+        checks!(fslot.awaits_compute_record(hw(sf1)));
+
+        // Poll 3: preempted & resumed in-place (start overwritten to 1000 + freq/2, end=0).
+        ring[0] = (c1, 1000 + freq / 2, 0);
+        scan.fold_step(|at| ring[at], deliver);
+        checks!(fslot.awaits_compute_record(hw(sf1)));
+
+        // Poll 4: finishes (end = 1000 + freq) -> delivers earliest start 1000, clears awaited.
+        ring[0] = (c1, 1000 + freq / 2, 1000 + freq);
+        scan.fold_step(|at| ring[at], deliver);
+        checks!(!fslot.awaits_compute_record(hw(sf1)));
+
+        // Record first seen with non-zero start and end=0, then overwritten in-place and finished.
+        let c2 = encode_ctrl(7, 0x32);
+        let t2 = 1000 + 2 * freq;
+        ring[1] = (c2, t2, 0);
+        scan.fold_step(|at| ring[at], deliver);
+        checks!(fslot.awaits_compute_record(hw(sf2)));
+        ring[1] = (c2, t2 + freq * 3 / 4, t2 + freq);
+        scan.fold_step(|at| ring[at], deliver);
+        checks!(!fslot.awaits_compute_record(hw(sf2)));
+
+        // Resync path also preserves latched first_start and does not leak across slot reuse.
+        let c3_old = encode_ctrl(7, 0x99);
+        ring[2] = (c3_old, 50, 0);
+        scan.fold_step(|at| ring[at], deliver);
+        let c3 = encode_ctrl(7, 0x33);
+        let t3 = 1000 + 4 * freq;
+        ring[2] = (c3, t3, 0);
+        scan.resync(|at| ring[at], deliver);
+        checks!(fslot.awaits_compute_record(hw(sf3)));
+        ring[2] = (c3, t3 + freq / 2, t3 + freq);
+        scan.resync(|at| ring[at], deliver);
+        checks!(!fslot.awaits_compute_record(hw(sf3)));
+
+        eqs!(fslot.retire_hardirq(sf3, 1) => 3, fold_usage.ns(ENGINE_COMPUTE) => 3_000_000_000);
+
+        // 3. Long-running unfinished kick is not evicted by >COMP_UNFINISHED sequential
+        //    short kicks that finish and leave holes, and mid-resume end < start stays latched.
+        let hole_usage = ok!(EngineTime::new(true));
+        let hslot = ok!(mk(43));
+        hslot.set_usage(hole_usage.clone());
+        let sh_long = ok!(push(&hslot, FwTimes::M5Compute([0; 2]), 0x400_0000_0040));
+        let mut hscan = ok!(fw::CompScan::new_for_test(16));
+        let mut hring = [(0u64, 0u64, 0u64); 16];
+        let mut delivered: (u64, u64, u64) = (0, 0, 0);
+        let c_long = encode_ctrl(7, 0x40);
+        let t_long = 10_000;
+        hring[0] = (c_long, t_long, 0);
+        hscan.fold_step(|at| hring[at], |c, s, e| {
+            delivered = (c, s, e);
+            let (qid, kick) = fw::decode_compute_record_control(c);
+            if qid == 7 { hslot.note_compute_record(kick, s, e); }
+        });
+        for i in 1usize..=10 {
+            let cs = encode_ctrl(8, 0x50 + i as u64);
+            let ts = t_long + (i as u64) * (freq / 10);
+            hring[i] = (cs, ts, 0);
+            hscan.fold_step(|at| hring[at], |_, _, _| {});
+            hring[i] = (cs, ts, ts + freq / 20);
+            hscan.fold_step(|at| hring[at], |_, _, _| {});
+        }
+        // Mid-resume inverted timestamps (end < start) stay awaited and keep t_long.
+        hring[0] = (c_long, t_long + freq / 2, t_long + freq / 4);
+        hscan.fold_step(|at| hring[at], |c, s, e| {
+            delivered = (c, s, e);
+            let (qid, kick) = fw::decode_compute_record_control(c);
+            if qid == 7 { hslot.note_compute_record(kick, s, e); }
+        });
+        checks!(hslot.awaits_compute_record(hw(sh_long)));
+        // Final completion delivers latched t_long and final end.
+        hring[0] = (c_long, t_long + freq / 2, t_long + freq);
+        hscan.fold_step(|at| hring[at], |c, s, e| {
+            delivered = (c, s, e);
+            let (qid, kick) = fw::decode_compute_record_control(c);
+            if qid == 7 { hslot.note_compute_record(kick, s, e); }
+        });
+        eqs!(delivered => (c_long, t_long, t_long + freq));
+        checks!(!hslot.awaits_compute_record(hw(sh_long)));
+        eqs!(hslot.retire_hardirq(sh_long, 1) => 1, hole_usage.ns(ENGINE_COMPUTE) => 1_000_000_000);
+
+        // 4. Late completion after retirement still preserves latched first_start via late_kicks.
+        let late_usage = ok!(EngineTime::new(true));
+        let lslot = ok!(mk(44));
+        lslot.set_usage(late_usage.clone());
+        let sl = ok!(push(&lslot, FwTimes::M5Compute([0; 2]), 0x500_0000_0061));
+        let mut lscan = ok!(fw::CompScan::new_for_test(8));
+        let mut lring = [(0u64, 0u64, 0u64); 8];
+        let cl = encode_ctrl(7, 0x61);
+        lring[0] = (cl, 5000, 0);
+        lscan.fold_step(|at| lring[at], |c, s, e| {
+            let (qid, kick) = fw::decode_compute_record_control(c);
+            if qid == 7 { lslot.note_compute_record(kick, s, e); }
+        });
+        // Retire before end arrives -> enters late_kicks, EngineTime still 0.
+        eqs!(lslot.retire_hardirq(sl, 1) => 1, late_usage.ns(ENGINE_COMPUTE) => 0);
+        lring[0] = (cl, 5000 + freq / 2, 5000 + freq);
+        lscan.fold_step(|at| lring[at], |c, s, e| {
+            let (qid, kick) = fw::decode_compute_record_control(c);
+            if qid == 7 { lslot.note_compute_record(kick, s, e); }
+        });
+        eqs!(late_usage.ns(ENGINE_COMPUTE) => 1_000_000_000);
+
+        // 5. Invalid kick/start/end inputs do not corrupt unpublished or awaited entries,
+        //    while G17pCompute start == end (unexecuted) remains accepted.
+        let islot = ok!(mk(45));
+        let (f_unpub, s_unpub) = ok!(islot.push_full(
+            &mut ok!(islot.prepare(true)),
+            None,
+            FwTimes::M5Compute([0; 2]),
+        ));
+        islot.note_compute_record(0, 100, 200);
+        checks!(islot.awaits_compute_record(hw(s_unpub)));
+        islot.set_kick(s_unpub, 0x600_0000_0071);
+        islot.note_compute_record(0x71, 100, 0);
+        islot.note_compute_record(0x71, 200, 100);
+        checks!(islot.awaits_compute_record(hw(s_unpub)));
+        let _ = f_unpub;
+        eqs!(islot.retire_hardirq(s_unpub, 1) => 1);
+
+        let g17p_unexec = ok!(mk(46));
+        let (f_unexec, s_unexec) = ok!(g17p_unexec.push_full(
+            &mut ok!(g17p_unexec.prepare(true)),
+            None,
+            FwTimes::G17pCompute([0; 2]),
+        ));
+        g17p_unexec.set_kick(s_unexec, 0x700_0000_0072);
+        g17p_unexec.note_compute_record(0x72, 3000, 3000);
+        checks!(!g17p_unexec.awaits_compute_record(hw(s_unexec)));
+        eqs!(g17p_unexec.retire_hardirq(s_unexec, 1) => 1);
+        eqs!(shim::fence_error(f_unexec.raw()) => ENODATA.to_errno());
+
+        // 6. Wrapped 40-bit kick (low word 0) with a firmware wait dependency and preemption:
+        //    fdinfo excludes the wait before FS end without losing pre-preemption execution,
+        //    while raw timestamps preserve the earliest start.
+        let wait_usage = ok!(EngineTime::new(true));
+        let wrend = ok!(mk(47));
+        let wcomp = ok!(mk(48));
+        wrend.set_usage(wait_usage.clone());
+        wcomp.set_usage(wait_usage.clone());
+        let wpass = [10, 20, 1000, 1000 + freq / 4];
+        let (_, wr) = ok!(c4_slot_push(&wrend, false, FwTimes::M5Render(wpass.as_ptr())));
+        let ptr = core::ptr::null();
+        let fs = Some(fence::EngineKick::new(5));
+        checks!(wrend.set_submit_meta(wr, fs, 11, false, false, ptr, None).is_none());
+        let (_, wc) = ok!(c4_slot_push(&wcomp, true, FwTimes::M5Compute([0; 2])));
+        let wsrc = Some(wait_usage.wait_for(3, 1u64 << 40, 0, &[(5, 11, 1)]));
+        checks!(wcomp.set_submit_meta(wc, wsrc, 1u64 << 40, false, false, ptr, None).is_none());
+        wcomp.note_compute_record(0, 1000, 1000 + freq / 2);
+        wcomp.note_compute_record(0, 1000 + 3 * freq / 4, 1000 + freq);
+        checks!(!wcomp.awaits_compute_record(hw(wc)));
+        eqs!(wrend.retire_hardirq(wr, 1) => 1, wait_usage.ns(ENGINE_RENDER) => 250_000_000);
+        let mut wraw = (0, 0, false);
+        eqs!(wcomp.retire_hardirq_with_feed(wc, 1, |s, e, m| wraw = (s, e, m)) => 1);
+        checks!(wraw == (1000, 1000 + freq, true));
+        eqs!(wait_usage.ns(ENGINE_COMPUTE) => 750_000_000);
+    }
+
+    #[test]
     fn test_classic_fw_times_charge_engine_time() {
         use fence::{EngineTime, FwTimes, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING};
         let freq = fence::COMMAND_TIMESTAMP_HZ;
-        let usage = ok!(kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL));
+        let usage = ok!(EngineTime::new(false));
         let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new(3, core::ptr::null_mut()), GFP_KERNEL,
         ));
@@ -2064,6 +2437,45 @@ mod suite {
         }
     }
 
+    /// On Classic, `classic_ta_fs_wait` tracks only `ta_prior_render` without inheriting
+    /// `TilingWaits`, while `classic_fs_prior_wait` places `frag_prior_render` on `CL_R_FS_RING_OFF`.
+    #[test]
+    fn test_classic_split_ta_fs_sequence() {
+        use queue::RenderMark;
+        for base in [0u64, 0xff_fffe, 0xff_fffd, 0xff_fffc] {
+            let mut log = ok!(queue::RenderLog::new());
+            let mut c = ring::DecodedCmd::zeroed();
+            let steps: &[(u64, u64, u64, u64, u64)] = &[
+                /* (ta, frag, retired, want_ta_kick, want_fs_kick) */
+                (0, 0, 0, 0, 0),
+                (0, 0, 0, 0, 0),
+                /* Render 3 waits on render 1 in TA (which also covers frag=2). */
+                (2, 2, 0, 1, 0),
+                /* Render 4 has ta=0, frag=2: TA does not inherit render 3's wait; FS waits on 2. */
+                (0, 2, 0, 0, 2),
+                /* Render 5 has ta=4, frag=1: TA waits on 1, FS waits on 4 (full TA || 3D). */
+                (4, 1, 0, 1, 4),
+                /* Render 6 has ta=0, frag=1: TA runs free, FS waits on 5. */
+                (0, 1, 0, 0, 5),
+                /* Render 7 with render 2 retired: ta=5 -> retired (None), frag=1 -> FS waits on 6. */
+                (5, 1, 2, 0, 6),
+            ];
+            for (seq, &(ta, frag, retired, want_ta, want_fs)) in (1u64..).zip(steps) {
+                c.rseq = seq;
+                c.render.ta_prior_render = ta;
+                c.render.frag_prior_render = frag;
+                let own = RenderMark { seq, kick: base + seq, stamp: 3, pair: 0, initbm: false };
+                let at = |n: u64| (n != 0).then_some(((base + n) as u32) << 8);
+                let got_ta = queue::classic_ta_fs_wait(&log, &c, own, base + retired, false);
+                let got_fs = queue::classic_fs_prior_wait(
+                    &log, &c, own, got_ta, base + retired, false,
+                );
+                eqs!(got_ta => at(want_ta), got_fs => at(want_fs));
+                log.note(own);
+            }
+        }
+    }
+
     #[test]
     fn test_sksm_long_job_execution_renewals() {
         use fw::{sksm_head_watch, sksm_renewal, HeadWatch, Renewal};
@@ -2129,11 +2541,11 @@ mod suite {
     fn test_classic_cross_queue_pin_and_adoption() {
         use kernel::dma_fence::RawDmaFence;
         use kernel::sync::Arc;
-        for chip_id in [0x8122u32, 0x6030, 0x6031, 0x8132] {
+        for chip_id in [0x8122u32, 0x6030, 0x6031, 0x6032, 0x6034, 0x8132] {
             let spec = ok!(chip::lookup_by_id(chip_id));
             checks!(
                 spec.firmware_cross_waits(),
-                !spec.firmware_render_cross_waits(),
+                spec.firmware_render_cross_waits(),
                 !spec.compute_visible_completion(),
             );
         }
@@ -2144,7 +2556,7 @@ mod suite {
 
         let prod_slot = stamp_slot!(21);
         let cons_slot = stamp_slot!(22);
-        let (pf, _) = ok!(prod_slot.push(true));
+        let (pf, p1) = ok!(prod_slot.push(true));
         let (cf, c_stamp) = ok!(cons_slot.push(true));
         fence::export_source(
             &pf,
@@ -2162,18 +2574,32 @@ mod suite {
             [const { None }; 2];
         /* Own event_id is skipped for compute self-waits. */
         eqs!(waits.peek_classic_sources(true, 0, Some(0x21), &mut out) => 0);
-        /* Foreign queue sees the source. */
+        /* Foreign queue sees the source; settling + marking taken records per-engine consumption
+         * for this reset generation only so subsequent cmds in a multi-cmd kick do not re-check
+         * already-emitted foreign waits against local barriers. */
+        assert!(waits.settled(true, 0, 7));
+        checks!(!waits.is_taken(true, 0, 7), !waits.is_taken(false, 0, 7));
         eqs!(waits.peek_classic_sources(true, 0, Some(0x22), &mut out) => 1);
         waits.mark_classic_taken(true, 0);
+        checks!(
+            waits.is_taken(true, 0, 7),
+            !waits.is_taken(false, 0, 7),
+            !waits.is_taken(true, 0, 8),
+        );
         eqs!(waits.peek_classic_sources(true, 0, Some(0x22), &mut out) => 0);
 
-        /* Pin held by consumer StampSlot drops to 0 on retirement. */
+        /* Pin held by consumer StampSlot drops to 0 on retirement; head_waiting_on_producer
+         * tracks unsignaled firmware producers so watchdog / long-compute accounting pauses. */
         pin.pins.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         let guard = fw::ClassicPipePinGuard(Arc::clone(&pin));
         eqs!(pin.pin_count() => 1);
+        checks!(!cons_slot.head_waiting_on_producer());
         cons_slot.set_producer(c_stamp, &pf);
         cons_slot.set_classic_pin(c_stamp, guard);
+        checks!(cons_slot.head_waiting_on_producer());
         eqs!(pin.pin_count() => 1);
+        eqs!(prod_slot.retire_hardirq(p1, 1) => 1);
+        checks!(!cons_slot.head_waiting_on_producer());
         eqs!(cons_slot.retire_hardirq(c_stamp, 1) => 1);
         eqs!(pin.pin_count() => 0);
         assert!(shim::fence_is_signaled(cf.raw()));
@@ -2224,7 +2650,37 @@ mod suite {
         let repinned = fw::pin_classic_producer_in(&table, 0x21, 43, 8);
         assert!(repinned.is_some());
         eqs!(pin.pin_count() => 1);
-        drop(repinned);
+        let guard = ok!(repinned);
+        checks!(!guard.is_render(), !guard.had_initbm());
+        eqs!(guard.barrier_stamp_va(false) => 0x70_0001_0000,
+             guard.barrier_stamp_va(true) => 0x70_0001_0000);
+        drop(guard);
+
+        /* Render producer pin: render->render uses fw_stamp_va, render->compute uses
+         * user_stamp_va, had_initbm tracks pending InitBM across stamps. */
+        let rpin = ok!(fw::ClassicPipePin::new_render(0x11, 0x70_0003_0000, 0x70_0004_0000));
+        rpin.had_initbm.store(true, core::sync::atomic::Ordering::Release);
+        rpin.rgen.store(9, core::sync::atomic::Ordering::Relaxed);
+        rpin.vm_id.store(44, core::sync::atomic::Ordering::Release);
+        let mut rtable: [Option<Arc<fw::ClassicPipePin>>; 0x12] = [const { None }; 0x12];
+        rtable[0x11] = Some(Arc::clone(&rpin));
+        let rguard = ok!(fw::pin_classic_producer_in(&rtable, 0x11, 44, 9));
+        checks!(rguard.is_render(), rguard.had_initbm());
+        eqs!(rguard.barrier_stamp_va(true) => 0x70_0004_0000,
+             rguard.barrier_stamp_va(false) => 0x70_0003_0000);
+        drop(rguard);
+
+        /* StampSlot::has_initbm_pending tracks active InitBM renders until retired. */
+        let rslot = stamp_slot!(0x71);
+        let live = ok!(Arc::new(core::sync::atomic::AtomicU32::new(0), GFP_KERNEL));
+        let (_rf1, rs1) = ok!(rslot.push(true));
+        checks!(!rslot.has_initbm_pending());
+        rslot.note_initbm(rs1, &live);
+        let (_rf2, rs2) = ok!(rslot.push(true));
+        checks!(rslot.has_initbm_pending());
+        eqs!(rslot.retire_hardirq(rs1, 1) => 1);
+        checks!(!rslot.has_initbm_pending());
+        eqs!(rslot.retire_hardirq(rs2, 2) => 1);
         eqs!(pin.pin_count() => 0);
     }
 
@@ -2504,5 +2960,135 @@ mod suite {
 
         tl_b.detach();
         tl.detach();
+    }
+
+    #[test]
+    fn test_j813_last_fragment_lifecycle() {
+        let ts = 0x12_3456_789au64;
+        let tok = fw::j813_fragment_token(77, ts | (0xffu64 << 40));
+        eqs!(
+            tok => (77u64 << 40) | ts,
+            fw::j813_fragment_qid(0) => None,
+            fw::j813_fragment_qid(tok) => Some(77),
+        );
+
+        let mut last = 0u64;
+        checks!(!fw::j813_clear_last_fragment_mask(&mut last, u128::MAX));
+        eqs!(last => 0);
+
+        /* Unrelated QIDs never clear a live cross-pair barrier. */
+        last = tok;
+        checks!(!fw::j813_clear_last_fragment_mask(&mut last, (1u128 << 11) | (1u128 << 29)));
+        eqs!(last => tok);
+
+        /* Matching QID in mask clears the stale barrier. */
+        checks!(fw::j813_clear_last_fragment_mask(&mut last, (1u128 << 29) | (1u128 << 77)));
+        eqs!(last => 0);
+
+        /* QID 0 with non-zero kick_ts is encoded as non-zero and clears cleanly on bit 0. */
+        last = fw::j813_fragment_token(0, 1);
+        eqs!(fw::j813_fragment_qid(last) => Some(0));
+        checks!(
+            !fw::j813_clear_last_fragment_mask(&mut last, 1u128 << 1),
+            fw::j813_clear_last_fragment_mask(&mut last, 1u128 << 0),
+        );
+        eqs!(last => 0);
+
+        /* Out-of-range QID (>= 128) is ignored without shifting overflow. */
+        last = fw::j813_fragment_token(128, 5);
+        checks!(!fw::j813_clear_last_fragment_mask(&mut last, u128::MAX));
+        eqs!(last => fw::j813_fragment_token(128, 5));
+    }
+
+    #[test]
+    fn test_sksm_wedge_tracker() {
+        use fw::{
+            SksmWedgeAction, SksmWedgeTracker, SKSM_WEDGE_MAX_GAP_NS, SKSM_WEDGE_MIN_ASIDS,
+            SKSM_WEDGE_MIN_SPAN_NS, SKSM_WEDGE_MIN_TIMEOUTS,
+        };
+        const S: u64 = 1_000_000_000;
+
+        /* 1. Single-client timeout and simultaneous multi-client cascade (< MIN_SPAN) never
+         *    trigger premature fail-stop. */
+        let mut tr = SksmWedgeTracker::new();
+        eqs!(
+            tr.note_timeout(18, 10 * S, 8 * S, 1) => SksmWedgeAction::Continue,
+            tr.note_timeout(38, 10 * S + 2_000_000, 8 * S, 1) => SksmWedgeAction::Continue,
+            tr.note_timeout(5, 10 * S + 50_000_000, 8 * S, 1) => SksmWedgeAction::Continue,
+            tr.note_timeout(9, 10 * S + SKSM_WEDGE_MIN_SPAN_NS - 1, 8 * S, 1)
+                => SksmWedgeAction::Continue,
+        );
+
+        /* 2. Reaching MIN_SPAN across >= MIN_ASIDS with zero completions escalates. */
+        eqs!(
+            tr.note_timeout(11, 10 * S + SKSM_WEDGE_MIN_SPAN_NS, 8 * S, 1)
+                => SksmWedgeAction::Escalate {
+                    distinct_asids: 5,
+                    timeouts: 5,
+                    elapsed_ms: SKSM_WEDGE_MIN_SPAN_NS / 1_000_000,
+                }
+        );
+
+        /* 3. Any GPU completion resets the wedge window immediately. */
+        tr.observe_progress(11 * S, 1);
+        eqs!(
+            tr.note_timeout(21, 20 * S, 11 * S, 1) => SksmWedgeAction::Continue,
+            tr.note_timeout(22, 20 * S + SKSM_WEDGE_MIN_SPAN_NS, 12 * S, 1)
+                => SksmWedgeAction::Continue,
+        );
+
+        /* 4. A GPU recovery (rgen advance) starts a fresh window instead of escalating. */
+        let mut tr_rgen = SksmWedgeTracker::new();
+        eqs!(
+            tr_rgen.note_timeout(1, 10 * S, 5 * S, 3) => SksmWedgeAction::Continue,
+            tr_rgen.note_timeout(2, 13 * S, 5 * S, 3) => SksmWedgeAction::Continue,
+            tr_rgen.note_timeout(3, 10 * S + SKSM_WEDGE_MIN_SPAN_NS, 5 * S, 4)
+                => SksmWedgeAction::Continue,
+        );
+
+        /* 5. Two unrelated buggy shaders separated by > MAX_GAP_NS on an idle GPU never stitch
+         *    into a false wedge. */
+        let mut tr_gap = SksmWedgeTracker::new();
+        eqs!(
+            tr_gap.note_timeout(1, 10 * S, 5 * S, 1) => SksmWedgeAction::Continue,
+            tr_gap.note_timeout(2, 12 * S, 5 * S, 1) => SksmWedgeAction::Continue,
+            tr_gap.note_timeout(3, 12 * S + SKSM_WEDGE_MAX_GAP_NS + 1, 5 * S, 1)
+                => SksmWedgeAction::Continue,
+        );
+
+        /* 6. Single restarting client reusing the same ASID escalates once MIN_TIMEOUTS and
+         *    MIN_SPAN are both met with zero completions. */
+        let mut tr_reuse = SksmWedgeTracker::new();
+        eqs!(
+            tr_reuse.note_timeout(7, 10 * S, 0, 0) => SksmWedgeAction::Continue,
+            tr_reuse.note_timeout(7, 12 * S, 0, 0) => SksmWedgeAction::Continue,
+            tr_reuse.note_timeout(7, 14 * S, 0, 0) => SksmWedgeAction::Continue,
+            tr_reuse.note_timeout(7, 10 * S + SKSM_WEDGE_MIN_SPAN_NS, 0, 0)
+                => SksmWedgeAction::Escalate {
+                    distinct_asids: 1,
+                    timeouts: SKSM_WEDGE_MIN_TIMEOUTS,
+                    elapsed_ms: SKSM_WEDGE_MIN_SPAN_NS / 1_000_000,
+                }
+        );
+
+        /* 7. Exact boundary: MIN_ASIDS distinct ASIDs at MIN_SPAN escalates (3 timeouts). */
+        let mut tr_exact = SksmWedgeTracker::new();
+        eqs!(
+            tr_exact.note_timeout(1, 100 * S, 50 * S, 2) => SksmWedgeAction::Continue,
+            tr_exact.note_timeout(2, 103 * S, 50 * S, 2) => SksmWedgeAction::Continue,
+            tr_exact.note_timeout(3, 100 * S + SKSM_WEDGE_MIN_SPAN_NS, 50 * S, 2)
+                => SksmWedgeAction::Escalate {
+                    distinct_asids: SKSM_WEDGE_MIN_ASIDS,
+                    timeouts: 3,
+                    elapsed_ms: SKSM_WEDGE_MIN_SPAN_NS / 1_000_000,
+                }
+        );
+
+        /* 8. Explicit reset (Stage A park / recovery) clears active state. */
+        tr_exact.reset();
+        eqs!(
+            tr_exact.note_timeout(4, 100 * S + SKSM_WEDGE_MIN_SPAN_NS + S, 50 * S, 2)
+                => SksmWedgeAction::Continue
+        );
     }
 }

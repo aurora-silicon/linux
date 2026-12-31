@@ -24,7 +24,7 @@ use crate::chip::{ChipSpec, DEFAULT_RING_BYTES, MAX_RING_BYTES, MIN_RING_BYTES, 
 use crate::cmd::{
     self, ClassicGeometry, ClassicPassRefs, ClassicRenderRefs, ComputeEncodeParams, SksmComputeArgs,
     SksmPolicy, SksmRenderArgs, SKSM_G17P_COMPUTE_BLOCKS, SKSM_G17P_RENDER_BLOCKS,
-    SKSM_ITEM_RING_ENTRIES, SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
+    SKSM_G17P_PB_SCRATCH_SLOTS, SKSM_ITEM_RING_ENTRIES, SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
 };
 use crate::driver::AuroraDrmDevice;
 use crate::fence::{
@@ -82,7 +82,6 @@ pub(crate) use reclaim::*;
 pub(crate) use sksm_compute::*;
 pub(crate) use sksm_layout::*;
 pub(crate) use sksm_render::*;
-pub(in crate::queue) use submit_classic::*;
 pub(crate) use waits::*;
 
 const MAX_IN_SYNCS: usize = 2048;
@@ -227,6 +226,9 @@ struct QueueInner {
     /// part is in it. It is allocated with the queue, as the worker must not reclaim. Only the
     /// worker takes it, and `close_backlog()` once the worker has ended.
     head_box: Option<KBox<MaybeUninit<Deferred>>>,
+    /// Preallocated batch buffer for deferred items completed during one backlog WorkNode-sharing
+    /// pass, so the backlog worker resolves them after releasing `inner` without allocating.
+    completed_backlog: KVec<CompletedBacklog>,
     worker: Option<shim::Backlog>,
     want_tvb_promote: bool,
     ring_vmap_ptr: *mut u8,
@@ -236,8 +238,31 @@ struct QueueInner {
 // SAFETY: pointers refer to pinned GEM shmem vmaps owned by `Queue` for its lifetime.
 unsafe impl Send for QueueInner {}
 
+/// Drop a parked `Behind` mesh ticket unless its `end_cons` still matches the command at the
+/// head of its lane's backlog.
+pub(crate) fn prune_mesh_ticket_slot(
+    slot: &mut Option<(u32, Ticket)>,
+    head_end_cons: Option<u32>,
+) {
+    let keep = slot
+        .as_ref()
+        .is_some_and(|(end, _)| head_end_cons == Some(*end));
+    if !keep {
+        *slot = None;
+    }
+}
+
 impl QueueInner {
     fn kept_any(&self) -> bool { self.backlog.iter().any(|b| !b.is_empty()) }
+    fn prune_mesh_tickets(&mut self) {
+        for lane in 0..LANES {
+            let head_end = self.backlog[lane]
+                .first()
+                .and_then(|d| d.cmds.get(d.next))
+                .map(|c| c.end_cons);
+            prune_mesh_ticket_slot(&mut self.mesh_ticket[lane], head_end);
+        }
+    }
     fn newest_seq(&self, lane: usize) -> Option<u64> {
         let held = self.backlog.get(lane).is_some_and(|b| !b.is_empty());
         held.then(|| self.lane_seq.get(lane).map_or(0, |s| s.saturating_sub(1)))
@@ -625,6 +650,11 @@ enum ClassicComputeOutcome {
     Blocked(Fence),
 }
 
+enum ClassicRenderOutcome {
+    Submitted(Fence),
+    Blocked(Fence),
+}
+
 impl Queue {
     /// The compute QID this queue holds, [`NO_QID`] while it holds none.
     pub(crate) fn qid(&self) -> u32 { self.qid.load(Ordering::Acquire) }
@@ -649,6 +679,9 @@ impl Queue {
         usage: &Arc<EngineTime>, mem: &Arc<gem::FileMem>, req_ring_bytes: u32,
     ) -> Result<Arc<Self>> {
         let policy = SksmPolicy::of(priority, spec.is_m5_family())?;
+        if !ring::valid_usc_exec_base(spec, usc_exec_base) {
+            return Err(EINVAL);
+        }
         let owner_pid =
             u32::try_from(kernel::current!().group_leader().pid()).map_err(|_| EOVERFLOW)?;
         let sksm_ctx = if spec.is_classic_or_tier3() {
@@ -672,6 +705,11 @@ impl Queue {
         let sksm_siblings = KVec::with_capacity(COMPUTE_CHANNELS_MAX, GFP_KERNEL)?;
         let backlog = [Fifo::with_capacity(FIFO_KEEP)?, Fifo::with_capacity(FIFO_KEEP)?];
         let head_box = KBox::<Deferred>::new_uninit(GFP_KERNEL)?;
+        let completed_backlog = if spec.is_classic_or_tier3() {
+            KVec::new()
+        } else {
+            KVec::with_capacity(BACKLOG_WN_BATCH_CAP, GFP_KERNEL)?
+        };
         let mut retained = [KVVec::new(), KVVec::new()];
         let mut replay_members = KVec::new();
         if !spec.is_classic() && !spec.is_m5_family() {
@@ -820,7 +858,8 @@ impl Queue {
                     replay_seen: [0; 2], drain_wait_since: [0; 2],
                     destroyed: false, closed: Closed::Open, cmds_scratch, retained,
                     replay_members, mesh_ticket: [None, None], backlog, lane_seq: [1; LANES],
-                    lane_done: [0; LANES], head_box: Some(head_box), worker: None,
+                    lane_done: [0; LANES], head_box: Some(head_box), completed_backlog,
+                    worker: None,
                     want_tvb_promote: false,
                     ring_vmap_ptr: ring_ptr, progress_vmap_ptr: prog_ptr,
                 }),

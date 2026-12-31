@@ -883,11 +883,28 @@ static bool apple_soc_cpufreq_lazy_write(struct apple_cpu_priv *priv, u64 reg,
 	return true;
 }
 
+/*
+ * Delay for the lazy verify backstop timer. During a rapid restore dwell
+ * (verify_from_restore), keep the 1 ms dwell so idle entries wait before
+ * re-parking; otherwise arm beyond one tick so tick_nohz_get_sleep_length()
+ * on CONFIG_HZ <= 250 kernels does not retain the scheduler tick before the
+ * idle hook cancels the timer inline, and so park_now()'s APPLE_PARK_MIN_IDLE_NS
+ * check is not self-blocked by the timer it is about to cancel.
+ */
+static u64 apple_soc_cpufreq_verify_delay_ns(const struct apple_cpu_priv *priv)
+{
+	if (priv->verify_from_restore)
+		return APPLE_DVFS_VERIFY_LAZY_NS;
+
+	return max_t(u64, APPLE_DVFS_VERIFY_LAZY_NS,
+		     (u64)TICK_NSEC + NSEC_PER_MSEC);
+}
+
 /* Called with priv->lock held. */
 static void apple_soc_cpufreq_verify_later(struct apple_cpu_priv *priv)
 {
 	hrtimer_start_range_ns(&priv->verify_timer,
-			       ns_to_ktime(APPLE_DVFS_VERIFY_LAZY_NS),
+			       ns_to_ktime(apple_soc_cpufreq_verify_delay_ns(priv)),
 			       APPLE_DVFS_VERIFY_SLACK_NS, HRTIMER_MODE_REL_HARD);
 }
 
@@ -1689,7 +1706,10 @@ static int apple_soc_cpufreq_unpark(struct apple_cpu_priv *priv, bool last)
 		apple_soc_cpufreq_lazy_issue(priv, reg, pstate);
 		apple_soc_cpufreq_park_flush(priv);
 		priv->unpark_time = priv->write_time;
-		priv->verify_from_restore = true;
+		priv->verify_from_restore =
+			ktime_before(priv->write_time,
+				     ktime_add_ns(priv->park_time,
+						  APPLE_PARK_MIN_IDLE_NS));
 		priv->restores++;
 		restored = true;
 	}
@@ -2227,7 +2247,7 @@ static void apple_fast_die_arm(struct apple_fast_die *fd)
 	    (fd->per_cpu && fd->limit >= fd->max))
 		return;
 
-	fd->polling = true;
+	WRITE_ONCE(fd->polling, true);
 	hrtimer_start(&fd->poll, apple_fast_die_interval(fd),
 		      HRTIMER_MODE_REL_SOFT);
 }
@@ -2344,7 +2364,7 @@ static enum hrtimer_restart apple_fast_die_poll(struct hrtimer *t)
 
 	spin_lock(&fd->lock);
 	if (fd->stopping || fd->suspended) {
-		fd->polling = false;
+		WRITE_ONCE(fd->polling, false);
 		spin_unlock(&fd->lock);
 		return HRTIMER_NORESTART;
 	}
@@ -2354,7 +2374,7 @@ static enum hrtimer_restart apple_fast_die_poll(struct hrtimer *t)
 		hrtimer_forward_now(t, apple_fast_die_interval(fd));
 		restart = HRTIMER_RESTART;
 	} else {
-		fd->polling = false;
+		WRITE_ONCE(fd->polling, false);
 	}
 	spin_unlock(&fd->lock);
 
@@ -2383,10 +2403,23 @@ static void apple_fast_die_tick(struct timer_list *t)
 {
 	struct apple_fast_die_timer *ft = timer_container_of(ft, t, timer);
 	struct apple_fast_die *fd = ft->fd;
+	struct apple_cpu_priv *priv = fd->policy ? fd->policy->driver_data : NULL;
 	unsigned long step = apple_fast_die_tick_jiffies();
 	unsigned long now = jiffies;
-	bool claimed = apple_fast_die_claim_sample(fd, now, step);
+	bool claimed;
 	unsigned long next;
+
+	/*
+	 * Skip sampling when the non-deferrable hrtimer is already polling,
+	 * or while the cluster is parked at its slowest OPP and cannot be
+	 * throttled any lower.
+	 */
+	if (READ_ONCE(fd->polling) || (priv && READ_ONCE(priv->parked))) {
+		mod_timer(t, now + step);
+		return;
+	}
+
+	claimed = apple_fast_die_claim_sample(fd, now, step);
 
 	/*
 	 * The first busy CPU of the cluster to run in a polling window takes
@@ -2583,7 +2616,7 @@ static void apple_fast_die_suspend(struct apple_fast_die *fd)
 
 	spin_lock_bh(&fd->lock);
 	fd->suspended = true;
-	fd->polling = false;
+	WRITE_ONCE(fd->polling, false);
 	spin_unlock_bh(&fd->lock);
 
 	hrtimer_cancel(&fd->poll);

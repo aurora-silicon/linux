@@ -69,16 +69,16 @@ def main():
             "apple_cio_pm_check_notify",
         )
     )
-    enter_fn = function(suspend, "enter_state")
+    enter_fn = function(suspend, "suspend_managed_devices") + function(suspend, "enter_state")
 
     if args.mutation == "drop-fallback":
         old = "if (error && state == PM_SUSPEND_MEM && pm_suspend_fallback_s2idle()) {"
         assert enter_fn.count(old) == 1
         enter_fn = enter_fn.replace(old, "if (false) {")
     elif args.mutation == "drop-no-platform":
-        old = "\t\tpm_set_suspend_no_platform();\n\t\terror = suspend_prepare(state);"
+        old = "\t\tpm_set_suspend_no_platform();\n\t\terror = suspend_prepare(state, managed);"
         assert enter_fn.count(old) == 1
-        enter_fn = enter_fn.replace(old, "\t\terror = suspend_prepare(state);")
+        enter_fn = enter_fn.replace(old, "\t\terror = suspend_prepare(state, managed);")
     elif args.mutation == "fallback-any-error":
         old = "if (error && state == PM_SUSPEND_MEM && pm_suspend_fallback_s2idle()) {"
         assert enter_fn.count(old) == 1
