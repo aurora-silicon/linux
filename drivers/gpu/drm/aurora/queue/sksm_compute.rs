@@ -361,7 +361,7 @@ impl SksmContext {
     }
     pub(crate) fn qid_mask(&self) -> u128 { self.qids.named() }
     /// The QIDs whose pending work is this context's own. Another thread may give one back at any
-    /// time, so read this with the firmware's slots locked.
+    /// time, so compare it only with slots that are locked, or registered before it was read.
     pub(crate) fn held_qids(&self) -> u128 { self.qids.held() }
     pub(crate) fn read_sched_state(&self) -> Option<SksmSchedState> {
         if self.page.cpu.is_null() || self.page.size < 0x38 {

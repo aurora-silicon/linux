@@ -265,6 +265,25 @@ mod render_overlap_tests {
         assert_eq!((qids.named(), qids.held()), (all, (1 << 40) | (1 << 65)));
     }
     #[test]
+    fn test_kill_waits_for_the_next_owner_of_a_qid() {
+        let bit = |qid: u32| 1u128 << qid;
+        let masks = crate::fw::QuarantinedKillMasks {
+            ignore_slots: bit(40) | bit(64) | bit(65), before: 10, ..Default::default()
+        };
+        /* A graph in quarantine that is done, or whose own kill is held, doesn't hold a kill. */
+        for qids in [bit(40), bit(64) | bit(65), bit(65)] {
+            assert!(masks.skips(0, qids, 9));
+            /* Such a graph gave its QIDs back since, and their next owner runs. */
+            for reg_gen in [10, 11] { assert!(!masks.skips(0, qids, reg_gen)); }
+        }
+        assert!(!masks.skips(0, bit(41), 9));
+        /* The context's own list is read with the slots locked, so it holds for every slot. */
+        for reg_gen in [9, 10] {
+            assert!(masks.skips(bit(41), bit(41), reg_gen));
+            assert!(masks.skips(bit(67), bit(66) | bit(67), reg_gen));
+        }
+    }
+    #[test]
     fn test_g17p_parking_gate() {
         let mut tier3 = 0usize;
         let mut classic = 0usize;
