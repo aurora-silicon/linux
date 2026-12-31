@@ -821,27 +821,32 @@ static void v27_idle_flush_scaled_mode_test(struct kunit *test)
 	/* Part of the framebuffer, or output beyond the panel. */
 	req->swap.src_rect[0].w = 80;
 	req->swap.dst_rect[0] = v27_test_rect;
-	iomfb_v27_flush_idle_blm(dcp, &mode, &panel, true, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &mode, &panel, true,
+				 false, false, 0, 0, fb, req);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
 	req->swap.src_rect[0].w = 96;
 	req->swap.dst_rect[0].x = 1;
-	iomfb_v27_flush_idle_blm(dcp, &mode, &panel, true, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &mode, &panel, true,
+				 false, false, 0, 0, fb, req);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
 	req->swap.dst_rect[0] = v27_test_rect;
 	req->swap.dst_rect[0].y = U32_MAX;
-	iomfb_v27_flush_idle_blm(dcp, &mode, &panel, true, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &mode, &panel, true,
+				 false, false, 0, 0, fb, req);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
 
 	/* A letterboxed frame is cached with its borders. */
 	req->swap.dst_rect[0] = (struct dcp_rect){ .y = 8, .w = 64, .h = 48 };
-	iomfb_v27_flush_idle_blm(dcp, &mode, &panel, true, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &mode, &panel, true,
+				 false, false, 0, 0, fb, req);
 	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_pending_valid);
 	KUNIT_EXPECT_MEMEQ(test, &dcp->v27_idle_pending_dst, &v27_test_rect,
 			   sizeof(v27_test_rect));
 
 	/* The full-screen frame goes out as the native replay does. */
 	req->swap.dst_rect[0] = v27_test_rect;
-	iomfb_v27_flush_idle_blm(dcp, &mode, &panel, true, fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &mode, &panel, true,
+				 false, false, 0, 0, fb, req);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_pending_valid);
 	iomfb_v27_idle_cache_on_displayed(dcp);
 	v27_replay_drive_submit(t);
