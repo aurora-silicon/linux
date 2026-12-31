@@ -129,6 +129,8 @@ def mutations(flag, names, base, expect=KILL):
 
 # test file -> [(arguments, expectation)]. '{out}' is a fresh directory.
 ASAHI_TESTS = {
+    'xe-mmio-subpage-tests.py': [([], PASS)] + mutations(
+        '--mutation', ('native-stride', 'drop-offset'), []),
     'drm-feature-bits-tests.py': [([], PASS)] + mutations(
         '--mutation', ('aurora-bit33-collision', 'asahi-enum-macro-collision',
                        'out-of-range', 'nonsingle-bit'), []),
