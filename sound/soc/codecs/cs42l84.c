@@ -62,6 +62,12 @@ enum cs42l84_dcid_status {
 	CS42L84_DCID_IO_ERROR,
 };
 
+enum cs42l84_hp_output_mode {
+	CS42L84_HP_MODE_1VRMS = 0,
+	CS42L84_HP_MODE_HICAP,
+	CS42L84_HP_MODE_LOW_Z,
+};
+
 struct cs42l84_dcid_result {
 	enum cs42l84_dcid_status status;
 	unsigned int generation;
@@ -87,6 +93,12 @@ struct cs42l84_private {
 	struct gpio_desc *reset_gpio;
 	struct snd_soc_jack *jack;
 	struct mutex irq_lock;
+	/*
+	 * Leaf lock protecting dac_powered, stream_use, sleep_reset, dcid,
+	 * hp_mode, hp_vol_boost, hp_mode_dirty, and dac_vol. Never held across
+	 * snd_soc_jack_report() or any irq_lock / dapm_mutex acquisition.
+	 */
+	struct mutex mode_lock;
 	u8 tip_state;
 	u8 ring_state;
 	int pll_config;
@@ -108,6 +120,14 @@ struct cs42l84_private {
 	struct delayed_work remote_poll_work;
 	struct cs42l84_dcid_result dcid;
 	unsigned int dcid_generation;
+	enum cs42l84_hp_output_mode hp_mode;
+	u8 hp_vol_boost;
+	bool hp_mode_dirty;
+	bool dac_powered;
+	u8 cp_ldo_trim_base;
+	bool cp_ldo_trim_valid;
+	int dac_vol[2];
+	bool dac_vol_valid;
 	unsigned long *written_regs;
 	bool sleep_quiescing;
 	bool hp_adc_up_pending;
@@ -221,14 +241,144 @@ static int cs42l84_init_regmap(struct i2c_client *i2c_client,
 	return 0;
 }
 
+static int cs42l84_hw_dac_vol(int user_vol, u8 boost)
+{
+	if (user_vol <= CS42L84_DAC_VOL_MIN)
+		return CS42L84_DAC_VOL_MIN;
+
+	return clamp_t(int, user_vol + boost,
+		       CS42L84_DAC_VOL_MIN, CS42L84_DAC_VOL_MAX);
+}
+
+/*
+ * Regmap updates its cache before invoking the bus write. If the bus write
+ * fails, drop the register from the cache so subsequent reads and
+ * regmap_update_bits() retries observe the real codec state instead of
+ * treating the unwritten value as already applied.
+ */
+static int cs42l84_reg_write_drop_on_err(struct regmap *regmap,
+					 unsigned int reg, unsigned int val)
+{
+	int ret = regmap_write(regmap, reg, val);
+
+	if (ret < 0)
+		regcache_drop_region(regmap, reg, reg);
+
+	return ret;
+}
+
+static int cs42l84_reg_update_bits_drop_on_err(struct regmap *regmap,
+					       unsigned int reg,
+					       unsigned int mask,
+					       unsigned int val, bool *change)
+{
+	int ret = regmap_update_bits_check(regmap, reg, mask, val, change);
+
+	if (ret < 0)
+		regcache_drop_region(regmap, reg, reg);
+
+	return ret;
+}
+
+/* Called with mode_lock held. */
+static int cs42l84_write_dac_vol_locked(struct cs42l84_private *cs42l84,
+					int vola, int volb)
+{
+	int hw_a = cs42l84_hw_dac_vol(vola, cs42l84->hp_vol_boost);
+	int hw_b = cs42l84_hw_dac_vol(volb, cs42l84->hp_vol_boost);
+	bool chg = false, updated = false;
+	int ret, ret2;
+
+	ret = cs42l84_reg_update_bits_drop_on_err(cs42l84->regmap,
+						  CS42L84_FRZ_CTL,
+						  CS42L84_FRZ_CTL_ENGAGE,
+						  CS42L84_FRZ_CTL_ENGAGE, &chg);
+	if (ret < 0)
+		goto bail;
+	updated |= chg;
+
+	ret = cs42l84_reg_update_bits_drop_on_err(cs42l84->regmap,
+						  CS42L84_DAC_CHA_VOL_LSB,
+						  0xff, hw_a & 0xff, &chg);
+	if (ret < 0)
+		goto bail;
+	updated |= chg;
+
+	ret = cs42l84_reg_update_bits_drop_on_err(cs42l84->regmap,
+						  CS42L84_DAC_CHA_VOL_MSB,
+						  0xff, (hw_a >> 8) & 0x01,
+						  &chg);
+	if (ret < 0)
+		goto bail;
+	updated |= chg;
+
+	ret = cs42l84_reg_update_bits_drop_on_err(cs42l84->regmap,
+						  CS42L84_DAC_CHB_VOL_LSB,
+						  0xff, hw_b & 0xff, &chg);
+	if (ret < 0)
+		goto bail;
+	updated |= chg;
+
+	ret = cs42l84_reg_update_bits_drop_on_err(cs42l84->regmap,
+						  CS42L84_DAC_CHB_VOL_MSB,
+						  0xff, (hw_b >> 8) & 0x01,
+						  &chg);
+	if (ret < 0)
+		goto bail;
+	updated |= chg;
+	ret = updated ? 1 : 0;
+
+bail:
+	ret2 = cs42l84_reg_update_bits_drop_on_err(cs42l84->regmap,
+						   CS42L84_FRZ_CTL,
+						   CS42L84_FRZ_CTL_ENGAGE, 0,
+						   NULL);
+	if (ret2 < 0 && ret >= 0)
+		ret = ret2;
+
+	return ret;
+}
+
+static int cs42l84_read_hw_dac_vol(struct cs42l84_private *cs42l84,
+				   int *vola, int *volb)
+{
+	unsigned int lsb, msb;
+	int a, b, ret;
+
+	ret = regmap_read(cs42l84->regmap, CS42L84_DAC_CHA_VOL_LSB, &lsb);
+	if (ret < 0)
+		return ret;
+	ret = regmap_read(cs42l84->regmap, CS42L84_DAC_CHA_VOL_MSB, &msb);
+	if (ret < 0)
+		return ret;
+	a = lsb | ((msb & 1) << 8);
+	if (a & BIT(8))
+		a |= ~((int)(BIT(8) - 1));
+
+	ret = regmap_read(cs42l84->regmap, CS42L84_DAC_CHB_VOL_LSB, &lsb);
+	if (ret < 0)
+		return ret;
+	ret = regmap_read(cs42l84->regmap, CS42L84_DAC_CHB_VOL_MSB, &msb);
+	if (ret < 0)
+		return ret;
+	b = lsb | ((msb & 1) << 8);
+	if (b & BIT(8))
+		b |= ~((int)(BIT(8) - 1));
+
+	*vola = a;
+	*volb = b;
+	return 0;
+}
+
 static int cs42l84_put_dac_vol(struct snd_kcontrol *kctl,
-			struct snd_ctl_elem_value *val)
+			       struct snd_ctl_elem_value *val)
 {
 	struct snd_soc_component *component = snd_kcontrol_chip(kctl);
-	struct soc_mixer_control *mc = (struct soc_mixer_control *) kctl->private_value;
+	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(component);
+	struct soc_mixer_control *mc = (struct soc_mixer_control *)kctl->private_value;
 	long range = mc->max - mc->min;
-	int vola, volb;
-	int ret, ret2, updated = 0;
+	int vola, volb, ret;
+	bool changed;
 
 	/* Check the user values as longs, before they are narrowed to int. */
 	if (val->value.integer.value[0] < 0 || val->value.integer.value[0] > range ||
@@ -246,78 +396,43 @@ static int cs42l84_put_dac_vol(struct snd_kcontrol *kctl,
 				 val->value.integer.value[1] > mc->platform_max))
 		return -EINVAL;
 
-	ret = snd_soc_component_update_bits(component, CS42L84_FRZ_CTL,
-					    CS42L84_FRZ_CTL_ENGAGE,
-					    CS42L84_FRZ_CTL_ENGAGE);
+	guard(mutex)(&cs42l84->mode_lock);
+	changed = !cs42l84->dac_vol_valid ||
+		  cs42l84->dac_vol[0] != vola ||
+		  cs42l84->dac_vol[1] != volb;
+
+	ret = cs42l84_write_dac_vol_locked(cs42l84, vola, volb);
 	if (ret < 0)
-		goto bail;
-	updated |= ret;
+		return ret;
 
-	ret = snd_soc_component_update_bits(component, CS42L84_DAC_CHA_VOL_LSB,
-					    0xff, vola & 0xff);
-	if (ret < 0)
-		goto bail;
-	updated |= ret;
+	cs42l84->dac_vol[0] = vola;
+	cs42l84->dac_vol[1] = volb;
+	cs42l84->dac_vol_valid = true;
 
-	ret = snd_soc_component_update_bits(component, CS42L84_DAC_CHA_VOL_MSB,
-					    0xff, (vola >> 8) & 0x01);
-	if (ret < 0)
-		goto bail;
-	updated |= ret;
-
-	ret = snd_soc_component_update_bits(component, CS42L84_DAC_CHB_VOL_LSB,
-					    0xff, volb & 0xff);
-	if (ret < 0)
-		goto bail;
-	updated |= ret;
-
-	ret = snd_soc_component_update_bits(component, CS42L84_DAC_CHB_VOL_MSB,
-					    0xff, (volb >> 8) & 0x01);
-	if (ret < 0)
-		goto bail;
-	ret |= updated;
-
-bail:
-	ret2 = snd_soc_component_update_bits(component, CS42L84_FRZ_CTL,
-					     CS42L84_FRZ_CTL_ENGAGE, 0);
-	if (ret2 < 0 && ret >= 0)
-		ret = ret2;
-
-	return ret;
+	return (ret > 0 || changed) ? 1 : 0;
 }
 
 static int cs42l84_get_dac_vol(struct snd_kcontrol *kctl,
-			struct snd_ctl_elem_value *val)
+			       struct snd_ctl_elem_value *val)
 {
 	struct snd_soc_component *component = snd_kcontrol_chip(kctl);
-	struct soc_mixer_control *mc = (struct soc_mixer_control *) kctl->private_value;
-	int vola, volb;
-	int ret;
+	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(component);
+	struct soc_mixer_control *mc = (struct soc_mixer_control *)kctl->private_value;
+	int vola, volb, ret;
 
-	ret = snd_soc_component_read(component, CS42L84_DAC_CHA_VOL_LSB);
-	if (ret < 0)
-		return ret;
-	vola = ret;
-
-	ret = snd_soc_component_read(component, CS42L84_DAC_CHA_VOL_MSB);
-	if (ret < 0)
-		return ret;
-	vola |= (ret & 1) << 8;
-
-	ret = snd_soc_component_read(component, CS42L84_DAC_CHB_VOL_LSB);
-	if (ret < 0)
-		return ret;
-	volb = ret;
-
-	ret = snd_soc_component_read(component, CS42L84_DAC_CHB_VOL_MSB);
-	if (ret < 0)
-		return ret;
-	volb |= (ret & 1) << 8;
-
-	if (vola & BIT(8))
-		vola |= ~((int)(BIT(8) - 1));
-	if (volb & BIT(8))
-		volb |= ~((int)(BIT(8) - 1));
+	guard(mutex)(&cs42l84->mode_lock);
+	if (cs42l84->dac_vol_valid) {
+		vola = cs42l84->dac_vol[0];
+		volb = cs42l84->dac_vol[1];
+	} else {
+		ret = cs42l84_read_hw_dac_vol(cs42l84, &vola, &volb);
+		if (ret < 0)
+			return ret;
+		if (vola > CS42L84_DAC_VOL_MIN)
+			vola = max(CS42L84_DAC_VOL_MIN, vola - cs42l84->hp_vol_boost);
+		if (volb > CS42L84_DAC_VOL_MIN)
+			volb = max(CS42L84_DAC_VOL_MIN, volb - cs42l84->hp_vol_boost);
+	}
 
 	val->value.integer.value[0] = vola - mc->min;
 	val->value.integer.value[1] = volb - mc->min;
@@ -347,13 +462,38 @@ static int cs42l84_dcid_impedance_get(struct snd_kcontrol *kctl,
 	struct snd_soc_component *component = snd_kcontrol_chip(kctl);
 	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(component);
 
-	guard(mutex)(&cs42l84->irq_lock);
+	guard(mutex)(&cs42l84->mode_lock);
 	if (cs42l84->dcid.status == CS42L84_DCID_OK)
 		ucontrol->value.integer.value[0] =
 			min_t(u32, cs42l84->dcid.r_headphone_ohms,
 			      CS42L84_DCID_MAX_REPORTED_OHMS);
 	else
 		ucontrol->value.integer.value[0] = 0;
+
+	return 0;
+}
+
+static const char * const cs42l84_hp_mode_texts[] = {
+	[CS42L84_HP_MODE_1VRMS] = "1 Vrms",
+	[CS42L84_HP_MODE_HICAP] = "High Capacitance",
+	[CS42L84_HP_MODE_LOW_Z] = "Low Impedance",
+};
+
+static int cs42l84_hp_mode_info(struct snd_kcontrol *kctl,
+				struct snd_ctl_elem_info *uinfo)
+{
+	return snd_ctl_enum_info(uinfo, 1, ARRAY_SIZE(cs42l84_hp_mode_texts),
+				 cs42l84_hp_mode_texts);
+}
+
+static int cs42l84_hp_mode_get(struct snd_kcontrol *kctl,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kctl);
+	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(component);
+
+	guard(mutex)(&cs42l84->mode_lock);
+	ucontrol->value.enumerated.item[0] = cs42l84->hp_mode;
 
 	return 0;
 }
@@ -380,6 +520,13 @@ static const struct snd_kcontrol_new cs42l84_snd_controls[] = {
 		.access = SNDRV_CTL_ELEM_ACCESS_READ,
 		.info = cs42l84_dcid_impedance_info,
 		.get = cs42l84_dcid_impedance_get,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Output Mode",
+		.access = SNDRV_CTL_ELEM_ACCESS_READ,
+		.info = cs42l84_hp_mode_info,
+		.get = cs42l84_hp_mode_get,
 	},
 };
 
@@ -446,13 +593,35 @@ static int cs42l84_hp_adc_ev(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
+static void cs42l84_dac_event(struct cs42l84_private *cs42l84, int event)
+{
+	if (event == SND_SOC_DAPM_PRE_PMU || event == SND_SOC_DAPM_POST_PMD) {
+		guard(mutex)(&cs42l84->mode_lock);
+		cs42l84->dac_powered = (event == SND_SOC_DAPM_PRE_PMU);
+	}
+
+	cs42l84_hp_adc_settle_event(cs42l84, event);
+}
+
+static int cs42l84_dac_ev(struct snd_soc_dapm_widget *w,
+			  struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(component);
+
+	cs42l84_dac_event(cs42l84, event);
+
+	return 0;
+}
+
 static const struct snd_soc_dapm_widget cs42l84_dapm_widgets[] = {
 	/* Playback Path */
 	SND_SOC_DAPM_OUTPUT("HP"),
 	SND_SOC_DAPM_DAC_E("DAC", NULL, CS42L84_MSM_BLOCK_EN2,
 			   CS42L84_MSM_BLOCK_EN2_DAC_SHIFT, 0,
-			   cs42l84_hp_adc_ev,
-			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU),
+			   cs42l84_dac_ev,
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+			   SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_MUX("DACA Select", SND_SOC_NOPM, 0, 0, &cs42l84_daca_mux_ctrl),
 	SND_SOC_DAPM_MUX("DACB Select", SND_SOC_NOPM, 0, 0, &cs42l84_dacb_mux_ctrl),
 	SND_SOC_DAPM_AIF_IN("SDIN1", NULL, 0, CS42L84_ASP_RX_EN, CS42L84_ASP_RX_EN_CH1_SHIFT, 0),
@@ -546,11 +715,15 @@ static int cs42l84_dcid_debugfs_show(struct seq_file *s, void *data)
 {
 	struct cs42l84_private *cs42l84 = s->private;
 	struct cs42l84_dcid_result res;
-	unsigned int dac_ctl1 = 0, fullsc_comp = 0;
-	bool regs_valid = false;
+	enum cs42l84_hp_output_mode hp_mode;
+	u8 hp_vol_boost;
+	unsigned int dac_ctl1 = 0, fullsc_comp = 0, cp_trim = 0;
+	bool regs_valid = false, cp_valid = false;
 
-	guard(mutex)(&cs42l84->irq_lock);
+	guard(mutex)(&cs42l84->mode_lock);
 	res = cs42l84->dcid;
+	hp_mode = cs42l84->hp_mode;
+	hp_vol_boost = cs42l84->hp_vol_boost;
 	if (!cs42l84->sleep_reset) {
 		int r1, r2;
 
@@ -558,9 +731,13 @@ static int cs42l84_dcid_debugfs_show(struct seq_file *s, void *data)
 		r2 = regmap_read(cs42l84->regmap, CS42L84_HPOUT_FULLSC_COMP,
 				 &fullsc_comp);
 		regs_valid = !r1 && !r2;
+		cp_valid = !regmap_read(cs42l84->regmap,
+					CS42L84_CP_LDO_VREF_TRIM, &cp_trim);
 	}
 
 	seq_printf(s, "status: %s\n", cs42l84_dcid_status_name(res.status));
+	seq_printf(s, "output_mode: %s\n", cs42l84_hp_mode_texts[hp_mode]);
+	seq_printf(s, "vol_boost_half_db: %u\n", hp_vol_boost);
 	seq_printf(s, "generation: %u\n", res.generation);
 	seq_printf(s, "timestamp_ns: %lld\n", ktime_to_ns(res.timestamp));
 	seq_printf(s, "range: %u\n", res.range);
@@ -579,6 +756,8 @@ static int cs42l84_dcid_debugfs_show(struct seq_file *s, void *data)
 		seq_printf(s, "dac_ctl1: %#04x\n", dac_ctl1);
 		seq_printf(s, "fullsc_comp: %#04x\n", fullsc_comp);
 	}
+	if (cp_valid)
+		seq_printf(s, "cp_ldo_trim: %#04x\n", cp_trim);
 
 	return 0;
 }
@@ -603,6 +782,7 @@ static ssize_t cs42l84_dcid_debugfs_write(struct file *file,
 
 	if (trigger) {
 		guard(mutex)(&cs42l84->irq_lock);
+		guard(mutex)(&cs42l84->mode_lock);
 		cs42l84_dcid_measure_locked(cs42l84, false);
 	}
 
@@ -964,6 +1144,8 @@ static int cs42l84_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(component);
 	unsigned int regval;
 	int ret;
+
+	guard(mutex)(&cs42l84->mode_lock);
 
 	if (mute) {
 		bool playback_active = (stream == SNDRV_PCM_STREAM_PLAYBACK) &&
@@ -1527,7 +1709,7 @@ unwind:
  * Measurement-only headphone load impedance acquisition. Requires the plug to
  * be present and the DAC to be off; never powers down a running DAC and never
  * alters DAC output-voltage or volume-compensation registers.
- * Called with irq_lock held.
+ * Called with irq_lock and mode_lock held.
  */
 static int cs42l84_dcid_measure_locked(struct cs42l84_private *cs42l84,
 				       bool poll_ring)
@@ -1588,6 +1770,7 @@ static int cs42l84_dcid_measure_locked(struct cs42l84_private *cs42l84,
 		return ret;
 	}
 	if ((reg & CS42L84_MSM_BLOCK_EN2_DAC) ||
+	    cs42l84->dac_powered ||
 	    (cs42l84->stream_use & BIT(SNDRV_PCM_STREAM_PLAYBACK))) {
 		res.status = CS42L84_DCID_DAC_BUSY;
 		cs42l84->dcid = res;
@@ -1688,6 +1871,251 @@ restore_outer:
 		dev_dbg(cs42l84->dev, "DCID measurement did not complete: %d\n", ret);
 
 	return ret;
+}
+
+static enum cs42l84_hp_output_mode
+cs42l84_dcid_classify_mode(const struct cs42l84_dcid_result *res)
+{
+	if (res->status != CS42L84_DCID_OK)
+		return CS42L84_HP_MODE_1VRMS;
+
+	if (res->delta > CS42L84_DCID_HICAP_DELTA_MAX ||
+	    res->r_headphone_ohms > CS42L84_DCID_HICAP_MIN_OHMS)
+		return CS42L84_HP_MODE_HICAP;
+
+	return CS42L84_HP_MODE_LOW_Z;
+}
+
+static u8 cs42l84_hp_mode_vol_boost(enum cs42l84_hp_output_mode mode)
+{
+	if (mode == CS42L84_HP_MODE_LOW_Z)
+		return CS42L84_DAC_VOL_BOOST_LOW_Z;
+
+	return 0;
+}
+
+/*
+ * Best-effort revert to the 1 Vrms baseline. Drops the internal DAC volume
+ * boost first so output level falls before rails change, then clears full-scale
+ * compensation, lowers DAC_CTL1 to 1 Vrms, and restores charge-pump and
+ * slew-rate trims without stopping on an early I2C error. If any write fails,
+ * hp_mode_dirty remains set so a subsequent unplug or resume retries.
+ * Called with mode_lock held.
+ */
+static int cs42l84_revert_output_mode_locked(struct cs42l84_private *cs42l84)
+{
+	struct regmap *regmap = cs42l84->regmap;
+	int err = 0, ret;
+
+	if (cs42l84->sleep_reset)
+		return -EBUSY;
+
+	cs42l84->hp_vol_boost = 0;
+	if (cs42l84->dac_vol_valid) {
+		ret = cs42l84_write_dac_vol_locked(cs42l84,
+						   cs42l84->dac_vol[0],
+						   cs42l84->dac_vol[1]);
+		if (ret < 0)
+			err = ret;
+	}
+
+	ret = cs42l84_reg_update_bits_drop_on_err(regmap,
+						  CS42L84_HPOUT_FULLSC_COMP,
+						  CS42L84_HPOUT_FULLSC_COMP_MASK,
+						  0, NULL);
+	if (ret && !err)
+		err = ret;
+
+	ret = cs42l84_reg_update_bits_drop_on_err(regmap, CS42L84_DAC_CTL1,
+						  CS42L84_DAC_CTL1_HP_MODE_MASK,
+						  CS42L84_DAC_CTL1_HP_MODE_1VRMS,
+						  NULL);
+	if (ret && !err)
+		err = ret;
+
+	if (cs42l84->cp_ldo_trim_valid) {
+		ret = cs42l84_reg_write_drop_on_err(regmap,
+						    CS42L84_CP_LDO_VREF_TRIM,
+						    cs42l84->cp_ldo_trim_base);
+		if (ret && !err)
+			err = ret;
+	}
+
+	ret = cs42l84_reg_write_drop_on_err(regmap, CS42L84_HPOUT_SR_MODE1,
+					    CS42L84_HPOUT_SR_MODE_DEFAULT);
+	if (ret && !err)
+		err = ret;
+	ret = cs42l84_reg_write_drop_on_err(regmap, CS42L84_HPOUT_SR_MODE2,
+					    CS42L84_HPOUT_SR_MODE_DEFAULT);
+	if (ret && !err)
+		err = ret;
+	ret = cs42l84_reg_write_drop_on_err(regmap, CS42L84_HPOUT_SR_CTL1,
+					    CS42L84_HPOUT_SR_CTL1_DEFAULT);
+	if (ret && !err)
+		err = ret;
+	ret = cs42l84_reg_update_bits_drop_on_err(regmap, CS42L84_HPOUT_SR_TRIM,
+						  CS42L84_HPOUT_SR_TRIM_HICAP,
+						  0, NULL);
+	if (ret && !err)
+		err = ret;
+
+	cs42l84->hp_mode = CS42L84_HP_MODE_1VRMS;
+	cs42l84->hp_mode_dirty = (err != 0);
+
+	return err;
+}
+
+/*
+ * Program the headphone output stage, charge-pump trim, slew-rate trims, and
+ * internal DAC volume boost for @mode.
+ *
+ * Entering any non-1 Vrms mode requires the DAC to be powered off and idle
+ * (serialized with DAPM power-up and stream unmute via mode_lock), writes
+ * slew-rate trims before raising rails, and unwinds back to 1 Vrms if any
+ * register write fails. Reverting to 1 Vrms is always permitted.
+ * Called with mode_lock held.
+ */
+static int cs42l84_apply_output_mode_locked(struct cs42l84_private *cs42l84,
+					    enum cs42l84_hp_output_mode mode)
+{
+	struct regmap *regmap = cs42l84->regmap;
+	unsigned int reg, dac_mode;
+	u8 sr_mode, sr_ctl1, sr_trim_val, boost;
+	int ret;
+
+	if (cs42l84->sleep_reset)
+		return -EBUSY;
+
+	if (mode == CS42L84_HP_MODE_1VRMS)
+		return cs42l84_revert_output_mode_locked(cs42l84);
+
+	if (cs42l84->dac_powered ||
+	    (cs42l84->stream_use & BIT(SNDRV_PCM_STREAM_PLAYBACK)))
+		return -EBUSY;
+
+	ret = regmap_read(regmap, CS42L84_MSM_BLOCK_EN2, &reg);
+	if (ret)
+		return ret;
+	if (reg & CS42L84_MSM_BLOCK_EN2_DAC)
+		return -EBUSY;
+
+	switch (mode) {
+	case CS42L84_HP_MODE_HICAP:
+		dac_mode = CS42L84_DAC_CTL1_HP_MODE_HICAP;
+		sr_mode = CS42L84_HPOUT_SR_MODE_HICAP;
+		sr_ctl1 = CS42L84_HPOUT_SR_CTL1_HICAP;
+		sr_trim_val = CS42L84_HPOUT_SR_TRIM_HICAP;
+		break;
+	case CS42L84_HP_MODE_LOW_Z:
+		dac_mode = CS42L84_DAC_CTL1_HP_MODE_LOW_Z;
+		sr_mode = CS42L84_HPOUT_SR_MODE_DEFAULT;
+		sr_ctl1 = CS42L84_HPOUT_SR_CTL1_DEFAULT;
+		sr_trim_val = 0;
+		break;
+	default:
+		return cs42l84_revert_output_mode_locked(cs42l84);
+	}
+
+	boost = cs42l84_hp_mode_vol_boost(mode);
+	cs42l84->hp_mode_dirty = true;
+
+	ret = cs42l84_reg_write_drop_on_err(regmap, CS42L84_HPOUT_SR_MODE1,
+					    sr_mode);
+	if (ret)
+		goto unwind;
+	ret = cs42l84_reg_write_drop_on_err(regmap, CS42L84_HPOUT_SR_MODE2,
+					    sr_mode);
+	if (ret)
+		goto unwind;
+	ret = cs42l84_reg_write_drop_on_err(regmap, CS42L84_HPOUT_SR_CTL1,
+					    sr_ctl1);
+	if (ret)
+		goto unwind;
+	ret = cs42l84_reg_update_bits_drop_on_err(regmap, CS42L84_HPOUT_SR_TRIM,
+						  CS42L84_HPOUT_SR_TRIM_HICAP,
+						  sr_trim_val, NULL);
+	if (ret)
+		goto unwind;
+
+	if (cs42l84->cp_ldo_trim_valid) {
+		unsigned int trim = cs42l84->cp_ldo_trim_base;
+
+		if (mode == CS42L84_HP_MODE_LOW_Z)
+			trim = min_t(unsigned int,
+				     trim + CS42L84_CP_LDO_VREF_LOW_Z_OFFSET,
+				     0xff);
+		ret = cs42l84_reg_write_drop_on_err(regmap,
+						    CS42L84_CP_LDO_VREF_TRIM,
+						    trim);
+		if (ret)
+			goto unwind;
+	}
+
+	ret = cs42l84_reg_update_bits_drop_on_err(regmap,
+						  CS42L84_HPOUT_FULLSC_COMP,
+						  CS42L84_HPOUT_FULLSC_COMP_MASK,
+						  0, NULL);
+	if (ret)
+		goto unwind;
+
+	ret = cs42l84_reg_update_bits_drop_on_err(regmap, CS42L84_DAC_CTL1,
+						  CS42L84_DAC_CTL1_HP_MODE_MASK,
+						  dac_mode, NULL);
+	if (ret)
+		goto unwind;
+
+	cs42l84->hp_vol_boost = boost;
+	if (cs42l84->dac_vol_valid) {
+		ret = cs42l84_write_dac_vol_locked(cs42l84,
+						   cs42l84->dac_vol[0],
+						   cs42l84->dac_vol[1]);
+		if (ret < 0)
+			goto unwind;
+	}
+
+	cs42l84->hp_mode = mode;
+	cs42l84->hp_mode_dirty = false;
+
+	dev_dbg(cs42l84->dev,
+		"Headphone output mode: %s (DAC_CTL1 %#04x, boost +%u.%u dB)\n",
+		cs42l84_hp_mode_texts[mode], dac_mode,
+		boost / 2, (boost % 2) * 5);
+
+	return 0;
+
+unwind:
+	cs42l84_revert_output_mode_locked(cs42l84);
+	return ret;
+}
+
+static void cs42l84_init_hp_output(struct cs42l84_private *cs42l84)
+{
+	struct regmap *regmap = cs42l84->regmap;
+	unsigned int val;
+	int vola, volb;
+
+	if (!regmap_read(regmap, CS42L84_CP_LDO_VREF_TRIM, &val)) {
+		cs42l84->cp_ldo_trim_base = val;
+		cs42l84->cp_ldo_trim_valid = true;
+	}
+
+	/* Common output-stage slew-rate trim configuration */
+	regmap_write(regmap, CS42L84_HPOUT_SR_COMMON_1L, CS42L84_HPOUT_SR_COMMON_LO_VAL);
+	regmap_write(regmap, CS42L84_HPOUT_SR_COMMON_1H, CS42L84_HPOUT_SR_COMMON_HI_VAL);
+	regmap_write(regmap, CS42L84_HPOUT_SR_COMMON_2L, CS42L84_HPOUT_SR_COMMON_LO_VAL);
+	regmap_write(regmap, CS42L84_HPOUT_SR_COMMON_2H, CS42L84_HPOUT_SR_COMMON_HI_VAL);
+	regmap_write(regmap, CS42L84_HPOUT_SR_COMMON_3L, CS42L84_HPOUT_SR_COMMON_LO_VAL);
+	regmap_write(regmap, CS42L84_HPOUT_SR_COMMON_3H, CS42L84_HPOUT_SR_COMMON_HI_VAL);
+	regmap_write(regmap, CS42L84_HPOUT_SR_COMMON_CFG, CS42L84_HPOUT_SR_COMMON_CFG_VAL);
+	regmap_update_bits(regmap, CS42L84_HPOUT_SR_TRIM,
+			   CS42L84_HPOUT_SR_TRIM_COMMON,
+			   CS42L84_HPOUT_SR_TRIM_COMMON);
+
+	if (!cs42l84_read_hw_dac_vol(cs42l84, &vola, &volb)) {
+		cs42l84->dac_vol[0] = vola;
+		cs42l84->dac_vol[1] = volb;
+		cs42l84->dac_vol_valid = true;
+	}
 }
 
 static void cs42l84_revert_hs(struct cs42l84_private *cs42l84);
@@ -1794,9 +2222,10 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 	/* DCID measures against the pin that carries the headset ground */
 	cs42l84->hs_gnd_sel = sw == CS42L84_HS_SWITCH_GND_HS4 ?
 			      CS42L84_DCID_GND_HS4 : CS42L84_DCID_GND_HS3;
-	cs42l84_dcid_measure_locked(cs42l84,
-				    cs42l84->tip_state == CS42L84_PLUG ||
-				    cs42l84->ring_state == CS42L84_PLUG);
+	scoped_guard(mutex, &cs42l84->mode_lock)
+		cs42l84_dcid_measure_locked(cs42l84,
+					    cs42l84->tip_state == CS42L84_PLUG ||
+					    cs42l84->ring_state == CS42L84_PLUG);
 
 	/*
 	 * Plug IRQs were masked during DCID; re-check live plug sense so an
@@ -1812,6 +2241,20 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 		return;
 	}
 
+	scoped_guard(mutex, &cs42l84->mode_lock) {
+		if (cs42l84->dcid.status != CS42L84_DCID_DAC_BUSY &&
+		    (cs42l84->dcid.status == CS42L84_DCID_OK ||
+		     cs42l84->hp_mode != CS42L84_HP_MODE_1VRMS ||
+		     cs42l84->hp_mode_dirty)) {
+			enum cs42l84_hp_output_mode mode;
+
+			mode = cs42l84_dcid_classify_mode(&cs42l84->dcid);
+			cs42l84_apply_output_mode_locked(cs42l84, mode);
+		} else if (cs42l84->hp_mode_dirty) {
+			cs42l84_revert_output_mode_locked(cs42l84);
+		}
+	}
+
 	snd_soc_jack_report(cs42l84->jack, cs42l84->hs_type, SND_JACK_HEADSET);
 	if (cs42l84->hs_type == SND_JACK_HEADSET)
 		cs42l84_remote_start(cs42l84);
@@ -1820,7 +2263,11 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 static void cs42l84_revert_hs(struct cs42l84_private *cs42l84)
 {
 	cs42l84_remote_stop(cs42l84);
-	cs42l84_dcid_reset_locked(cs42l84);
+	scoped_guard(mutex, &cs42l84->mode_lock) {
+		cs42l84_dcid_reset_locked(cs42l84);
+		if (cs42l84->hp_mode != CS42L84_HP_MODE_1VRMS || cs42l84->hp_mode_dirty)
+			cs42l84_revert_output_mode_locked(cs42l84);
+	}
 
 	/* Power down HSBIAS */
 	regmap_update_bits(cs42l84->regmap,
@@ -2112,6 +2559,7 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
 	cs42l84->hs_gnd_sel = CS42L84_DCID_GND_HS3;
 	i2c_set_clientdata(i2c_client, cs42l84);
 	mutex_init(&cs42l84->irq_lock);
+	mutex_init(&cs42l84->mode_lock);
 
 	ret = cs42l84_init_regmap(i2c_client, cs42l84);
 	if (ret) {
@@ -2182,6 +2630,8 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
 
 	dev_info(&i2c_client->dev,
 		 "Cirrus Logic CS42L84, Revision: %02X\n", reg & 0xFF);
+
+	cs42l84_init_hp_output(cs42l84);
 
 	cs42l84->ring_detect = device_property_read_bool(&i2c_client->dev,
 							 "cirrus,ring-sense-detect");
@@ -2488,7 +2938,8 @@ static int cs42l84_power_down(struct device *dev)
 	regcache_cache_only(cs42l84->regmap, true);
 	regcache_mark_dirty(cs42l84->regmap);
 	gpiod_set_value_cansleep(cs42l84->reset_gpio, 0);
-	cs42l84->sleep_reset = true;
+	scoped_guard(mutex, &cs42l84->mode_lock)
+		cs42l84->sleep_reset = true;
 	mutex_unlock(&cs42l84->irq_lock);
 
 	return 0;
@@ -2506,7 +2957,8 @@ static void cs42l84_resume_plug_detect(struct cs42l84_private *cs42l84)
 {
 	unsigned int reg;
 
-	cs42l84->sleep_reset = false;
+	scoped_guard(mutex, &cs42l84->mode_lock)
+		cs42l84->sleep_reset = false;
 
 	/*
 	 * cs42l84_ring_detect_init() and the cache sync wrote the detect
@@ -2576,7 +3028,10 @@ static int cs42l84_resume(struct device *dev)
 			   CS42L84_CCM_CTL4_REFCLK_EN, 0);
 	regmap_update_bits(cs42l84->regmap, CS42L84_DAC_CTL1,
 			   CS42L84_DAC_CTL1_UNMUTE, 0);
-	cs42l84->stream_use = 0;
+	scoped_guard(mutex, &cs42l84->mode_lock) {
+		cs42l84->stream_use = 0;
+		cs42l84->dac_powered = false;
+	}
 	cs42l84->hp_adc_up_pending = false;
 
 	/* Out of reset, as in probe */
