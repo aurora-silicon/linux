@@ -15,6 +15,7 @@ extern "C" {
     fn sep_store_open_internal_block(label: *const c_char, writable: c_int) -> *mut c_void;
     fn sep_store_close(handle: *mut c_void);
     fn sep_store_size(handle: *mut c_void) -> i64;
+    fn sep_store_on_initramfs(handle: *mut c_void) -> bool;
     fn sep_store_read(handle: *mut c_void, off: i64, buf: *mut c_void, len: usize) -> c_long;
     fn sep_store_write(handle: *mut c_void, off: i64, buf: *const c_void, len: usize) -> c_long;
     fn sep_store_sync(handle: *mut c_void) -> c_int;
@@ -116,6 +117,13 @@ impl StoreFile {
             return Err(ENODEV);
         }
         Ok(StoreFile { handle })
+    }
+
+    /// Whether the file is on the initramfs (an initrd's copy) rather than
+    /// the real root.
+    pub(crate) fn on_initramfs(&self) -> bool {
+        // SAFETY: `handle` is live per the type invariant.
+        unsafe { sep_store_on_initramfs(self.handle) }
     }
 
     pub(crate) fn size(&self) -> Result<u64> {

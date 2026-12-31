@@ -136,13 +136,14 @@ impl Slot{fn path(self)->&'static CStr{c"unused"}}
 enum UuidProvenance{Generated,Readback}
 impl UuidProvenance{fn from_state(n:u32)->Option<Self>{match n{1=>Some(Self::Generated),3=>Some(Self::Readback),_=>None}}}
 struct NoStoredKeyBag{slot:Slot}
-struct StoredKeyBag{wrapped:KVec<u8>,uuid:[u8;16],secret:Secret,provenance:UuidProvenance,key_store_variant:Option<u32>}
+struct StoredKeyBag{wrapped:KVec<u8>,uuid:[u8;16],secret:Secret,provenance:UuidProvenance,key_store_variant:Option<u32>,on_initramfs:bool}
 enum State{Present(StoredKeyBag),Absent(NoStoredKeyBag)}
 thread_local!{static IMAGE:RefCell<Vec<u8>>=const{RefCell::new(Vec::new())};}
 mod shim{
  use super::*;pub struct StoreFile;
  impl StoreFile{
   pub fn open_readonly(_: &CStr)->Result<Self>{Ok(Self)}
+  pub fn on_initramfs(&self)->bool{false}
   pub fn size(&self)->Result<u64>{Ok(IMAGE.with(|v|v.borrow().len() as u64))}
   pub fn read_exact(&self,at:u64,out:&mut[u8])->Result<()>{
    IMAGE.with(|v|{let v=v.borrow();let Some(s)=v.get(at as usize..at as usize+out.len())else{return Err(EIO)};out.copy_from_slice(s);Ok(())})
@@ -329,7 +330,7 @@ OUTCOME
 #[derive(Clone,Copy,PartialEq,Eq,Debug)] enum UuidProvenance{AsGenerated,ReadBackFromBag}
 PROVENANCE
 struct NoStoredKeyBag{slot:Slot}
-struct StoredKeyBag{wrapped:KVec<u8>,uuid:[u8;16],secret:Secret,provenance:UuidProvenance,key_store_variant:Option<u32>}
+struct StoredKeyBag{wrapped:KVec<u8>,uuid:[u8;16],secret:Secret,provenance:UuidProvenance,key_store_variant:Option<u32>,on_initramfs:bool}
 STORED
 enum State{Present(StoredKeyBag),Absent(NoStoredKeyBag)}
 struct SnapshotIdentity;
@@ -354,6 +355,7 @@ mod shim{
    assert!(held(),"an in-place write without the record lock");
    match OPEN_ERR.with(|e|e.get()){0=>Self::open_readonly(c""),e=>Err(e)}
   }
+  pub fn on_initramfs(&self)->bool{false}
   pub fn size(&self)->Result<u64>{Ok(IMAGE.with(|v|v.borrow().len() as u64))}
   pub fn read_exact(&self,at:u64,out:&mut[u8])->Result<()>{
    IMAGE.with(|v|{let v=v.borrow();let Some(s)=v.get(at as usize..at as usize+out.len())else{return Err(EIO)};out.copy_from_slice(s);Ok(())})
@@ -429,8 +431,8 @@ mod profile{
 }
 mod keybag{
  pub const UUID_LEN:usize=16;
- pub struct StoredKeyBag(pub Option<u32>);
- impl StoredKeyBag{pub fn key_store_variant(&self)->Option<u32>{self.0}}
+ pub struct StoredKeyBag(pub Option<u32>,pub bool);
+ impl StoredKeyBag{pub fn key_store_variant(&self)->Option<u32>{self.0}pub fn read_from_initrd(&self)->bool{self.1}}
 }
 mod sks{pub type KeyBagHandle=u32;}
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
@@ -444,10 +446,12 @@ impl SepData{
  fn record_identity_key_store(&self,_:&keybag::StoredKeyBag){self.records.set(self.records.get()+1);}
  METHOD
 }
-fn run(stored:Option<u32>,keystore_only:bool,load_ok:bool)->(core::result::Result<(u32,[u8;16]),RecoverFailure>,u32,u32){
+// keystore_only is the attach phase; from_initrd is where the bag was read.
+fn run_from(stored:Option<u32>,keystore_only:bool,from_initrd:bool,load_ok:bool)->(core::result::Result<(u32,[u8;16]),RecoverFailure>,u32,u32){
  let s=SepData{profile:&P13,dev:(),keystore_only:AtomicBool::new(keystore_only),load_ok,loads:Cell::new(0),records:Cell::new(0)};
- let r=s.sks_recover_detailed(&keybag::StoredKeyBag(stored));(r,s.loads.get(),s.records.get())
+ let r=s.sks_recover_detailed(&keybag::StoredKeyBag(stored,from_initrd));(r,s.loads.get(),s.records.get())
 }
+fn run(stored:Option<u32>,in_initrd:bool,load_ok:bool)->(core::result::Result<(u32,[u8;16]),RecoverFailure>,u32,u32){run_from(stored,in_initrd,in_initrd,load_ok)}
 fn main(){
  // The guard: another store's bag is never sent to the enclave.
  let (r,loads,records)=run(Some(5),false,true);
@@ -458,6 +462,11 @@ fn main(){
  let (r,loads,records)=run(None,false,true);assert!(r.is_ok());assert_eq!((loads,records),(1,1),"unrecorded bag not recorded");
  // Not in the key-store-only initrd, and not after a failed load.
  assert_eq!(run(None,true,true).2,0,"recorded in the initrd");
+ // Where the bag was read decides, not the attach phase: the root's bag read
+ // after switch_root but before attach finished is recorded, and an initrd
+ // copy never is.
+ assert_eq!(run_from(None,true,false,true).2,1,"the root's bag not recorded before attach finished");
+ assert_eq!(run_from(None,false,true,true).2,0,"an initrd copy recorded");
  let (r,_,records)=run(None,false,false);assert!(r.is_err());assert_eq!(records,0,"recorded a bag that did not load");
  println!("recover cases passed");
 }
@@ -757,7 +766,8 @@ class Preservation(unittest.TestCase):
         early=method[:m.start()]+m.group(3)+m.group(1)+method[m.end():]
         for old in (method.replace('if !profile::speaks_key_store(','if profile::speaks_key_store(',1),
                     method.replace('stored.key_store_variant().is_none() && ','',1),
-                    method.replace(' && !self.keystore_only.load(Relaxed)','',1),
+                    method.replace(' && !stored.read_from_initrd()','',1),
+                    method.replace('!stored.read_from_initrd()','!self.keystore_only.load(Relaxed)',1),
                     early):
             self.assertNotEqual(old,method)
             self.run_rust(make(old),should_pass=False)
@@ -781,7 +791,7 @@ class Preservation(unittest.TestCase):
         # failed keybag reaches diag.
         at=bringup.index('if let Err(failure) = self.sks_init_endpoint()')
         init=bringup[at:]
-        self.assertIn('endpoint_init_advice(&self.recover_context(), failure)',init)
+        self.assertIn('endpoint_init_advice(&self.recover_context(None), failure)',init)
         self.assertRegex(init,r'if advice\.keybag_failed\(\) \{\s*diag::keybag\(diag::Keybag::Failed\);')
         # The ref-key wrapper: None on failure, advice from the real failure
         # and stored bag, diag only for a failed keybag, and present again
@@ -802,8 +812,8 @@ class Preservation(unittest.TestCase):
         mutants=[
             (bringup.replace(gate,'if true {',1),wrapper),
             (bringup,wrapper.replace(gate,'if true {',1)),
-            (bringup.replace('endpoint_init_advice(&self.recover_context(), failure)',
-                             'endpoint_init_advice(&RecoverContext { probed_keystore_only: self.key_store_from_record, ..self.recover_context() }, failure)',1),wrapper),
+            (bringup.replace('endpoint_init_advice(&self.recover_context(None), failure)',
+                             'endpoint_init_advice(&RecoverContext { probed_keystore_only: self.key_store_from_record, ..self.recover_context(None) }, failure)',1),wrapper),
             (bringup,wrapper.replace('self.recover_advice(failure, stored)','self.recover_advice(RecoverFailure::Refused, stored)',1)),
             (bringup,wrapper[:wrapper.rindex('.ok()')]+'.unwrap_or_default()\n    }'),
             (bringup,wrapper.replace('            .inspect(|_| crate::diag::keybag(crate::diag::Keybag::Present))\n','',1)),
@@ -814,6 +824,24 @@ class Preservation(unittest.TestCase):
             self.assertTrue(b!=bringup or w!=wrapper)
             with self.assertRaises(AssertionError):
                 self.check_wiring(b,w)
+
+    def check_recover_context(self,ctx,advice):
+        # Whether a refused bag is the initrd's copy follows the file that was
+        # read, carried with the bag, never the attach phase.
+        self.assertIn('loading_initrd_copy: loaded.is_some_and(|stored| stored.read_from_initrd()),',ctx)
+        self.assertNotIn('keystore_only.load',ctx)
+        self.assertIn('self.recover_context(Some(stored))',advice)
+
+    def test_recover_context_takes_the_loads_provenance(self):
+        sbio=(ROOT/'sbio.rs').read_text()
+        ctx=body(sbio,'    pub(crate) fn recover_context(')
+        advice=body(sbio,'    pub(crate) fn recover_advice(')
+        self.check_recover_context(ctx,advice)
+        for c,a in ((ctx.replace('loaded.is_some_and(|stored| stored.read_from_initrd())','self.keystore_only.load(Relaxed)',1),advice),
+                    (ctx,advice.replace('self.recover_context(Some(stored))','self.recover_context(None)',1))):
+            self.assertTrue(c!=ctx or a!=advice)
+            with self.assertRaises(AssertionError):
+                self.check_recover_context(c,a)
 
     def check_activation_diag(self,activate):
         # A bag Touch ID did not load never stays "present": failed advice

@@ -1235,10 +1235,10 @@ impl SepData {
             }
         }
         let loaded = self.sks_load_identity_keybag(stored)?;
-        // Not in the key-store-only initrd: it reads the initrd's copy, which
-        // the root's replaces after attach; the root's is recorded by the
-        // first load after that.
-        if stored.key_store_variant().is_none() && !self.keystore_only.load(Relaxed) {
+        // Not the initrd's copy: the root's replaces it after switch_root, and
+        // is recorded by the first load of it, whether or not attach has
+        // finished by then.
+        if stored.key_store_variant().is_none() && !stored.read_from_initrd() {
             self.record_identity_key_store(stored);
         }
         Ok(loaded)

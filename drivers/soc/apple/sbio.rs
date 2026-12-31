@@ -674,8 +674,10 @@ pub(crate) struct RecoverContext {
     pub(crate) key_store_from_record: bool,
     pub(crate) at_probe: profile::RecordAtProbe,
     pub(crate) probed_keystore_only: bool,
-    /// This load read the key-store-only initrd's copy of the record: until
-    /// attach, not probe (`probed_keystore_only` stays set after attach).
+    /// The bag that did not load was read from the initrd's copy of the
+    /// record ([`keybag::StoredKeyBag::read_from_initrd`]): before
+    /// switch_root, whether or not attach has finished. `probed_keystore_only`
+    /// says where probe ran instead.
     pub(crate) loading_initrd_copy: bool,
 }
 
@@ -938,9 +940,10 @@ mod recover_advice_tests {
     }
 
     #[test]
-    fn after_attach_the_roots_bag_is_not_the_initrd_copy() {
-        // Probe ran in the initrd, but attach since switched to the root's
-        // record: a refusal is about the root's bag again.
+    fn the_roots_bag_is_not_the_initrd_copy() {
+        // Probe ran in the initrd, but this load read the root's record (after
+        // switch_root, whether or not attach has finished): a refusal is about
+        // the root's bag again.
         let after_attach = RecoverContext {
             loading_initrd_copy: false,
             ..cx(&T6020_SEPOS13, true, Recorded(2), true)
@@ -3139,7 +3142,7 @@ impl SepData {
                 self.dev,
                 "bringup: key-store endpoint init failed; the key store stays closed\n"
             );
-            let advice = endpoint_init_advice(&self.recover_context(), failure);
+            let advice = endpoint_init_advice(&self.recover_context(None), failure);
             match advice {
                 EndpointInitAdvice::StartOver => dev_err_ratelimited!(
                     self.dev,
@@ -3337,8 +3340,10 @@ impl SepData {
         Ok(())
     }
 
-    /// What probe and this boot know, for [`recover_failure_advice`].
-    pub(crate) fn recover_context(&self) -> RecoverContext {
+    /// What probe and this boot know, for [`recover_failure_advice`] on
+    /// `loaded`, the bag that did not load (`None` when no bag was loaded,
+    /// as for endpoint init).
+    pub(crate) fn recover_context(&self, loaded: Option<&keybag::StoredKeyBag>) -> RecoverContext {
         // Only a record probe read can choose the profile.
         debug_assert!(
             !self.key_store_from_record
@@ -3349,7 +3354,7 @@ impl SepData {
             key_store_from_record: self.key_store_from_record,
             at_probe: self.keybag_at_probe,
             probed_keystore_only: self.probed_keystore_only,
-            loading_initrd_copy: self.keystore_only.load(Relaxed),
+            loading_initrd_copy: loaded.is_some_and(|stored| stored.read_from_initrd()),
         }
     }
 
@@ -3358,7 +3363,11 @@ impl SepData {
         failure: crate::sks::RecoverFailure,
         stored: &keybag::StoredKeyBag,
     ) -> RecoverAdvice {
-        recover_failure_advice(&self.recover_context(), failure, stored.uuid_provenance())
+        recover_failure_advice(
+            &self.recover_context(Some(stored)),
+            failure,
+            stored.uuid_provenance(),
+        )
     }
 
     pub(crate) fn log_recover_failure_advice(&self, advice: RecoverAdvice) {

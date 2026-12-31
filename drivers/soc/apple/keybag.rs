@@ -159,9 +159,18 @@ pub(crate) struct StoredKeyBag {
     secret: crate::Secret,
     provenance: UuidProvenance,
     key_store_variant: Option<u32>,
+    on_initramfs: bool,
 }
 
 impl StoredKeyBag {
+    /// Whether this copy was read from the initramfs: the key-store-only
+    /// initrd's copy, which the real root's replaces after switch_root. Taken
+    /// from the file that was read, not from the attach phase, which ends
+    /// only after switch_root.
+    pub(crate) fn read_from_initrd(&self) -> bool {
+        self.on_initramfs
+    }
+
     /// The key store that made the bag, as the first word of that store's own
     /// CREATE_KEYBAG (not the form the create took; see
     /// [`crate::identity_create::recorded_key_store`]), always in 1..=255;
@@ -315,6 +324,7 @@ pub(crate) fn read(slot: Slot) -> Result<State> {
         secret,
         provenance,
         key_store_variant,
+        on_initramfs: file.on_initramfs(),
     }))
 }
 
@@ -744,6 +754,7 @@ mod tests {
             secret: crate::Secret(secret),
             provenance: UuidProvenance::ReadBackFromBag,
             key_store_variant,
+            on_initramfs: false,
         })
     }
 
