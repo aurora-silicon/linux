@@ -23,6 +23,7 @@ pub(crate) const SLEEP_F_COMMIT_RAISES: u32 = 1 << 3;
 pub(crate) const SLEEP_F_STRICT_RAISE_POLL: u32 = 1 << 4;
 pub(crate) const SLEEP_F_BUSY_TOLERANT_LOWER: u32 = 1 << 5;
 pub(crate) const SLEEP_F_PREPARE_DISABLE_AUTO: u32 = 1 << 6;
+pub(crate) const SLEEP_F_COMMIT_SRAM: u32 = 1 << 8;
 // Firmware has already idled the GPU. Only the ASC needs a commit-time stop.
 pub(crate) const SLEEP_F_IDLE_OFF: u32 = 1 << 9;
 
@@ -36,6 +37,9 @@ pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
         flags |= SLEEP_F_CLASSIC | SLEEP_F_STRICT_RAISE_POLL;
         if spec.is_classic_g16() && spec.has_flag(CHIP_F_AXI2AF) {
             flags |= SLEEP_F_BUSY_TOLERANT_LOWER;
+        }
+        if matches!(spec.sleep_stop, SleepStop::Commit) && spec.sleep_sram.is_some() {
+            flags |= SLEEP_F_COMMIT_SRAM;
         }
     } else {
         if spec.has_flag(CHIP_F_DUAL_ASC) {
@@ -72,7 +76,7 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
                     && spec.has_flag(CHIP_F_AXI2AF))
                     || (spec.hal_gen == 100
                         && spec.is_classic_g15()
-                        && !spec.is_multicluster_host_block())
+                        && (!spec.is_multicluster_host_block() || spec.sleep_sram.is_some()))
             }
         }
     } else if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
@@ -253,7 +257,7 @@ impl FabricSnapshot {
     }
 }
 
-/// Per-device SGX SRAM snapshot for `SleepStop::Prepare` devices (e.g. T6030).
+/// Per-device SGX SRAM snapshot for chips with a `SleepSram` window (T6030, T6031).
 pub(crate) struct SramSnapshot {
     words: KVVec<u64>,
     restore_words: usize,
@@ -305,7 +309,8 @@ pub(crate) struct StageAQuiescence {
     pub(crate) quarantined_classic_render: u32,
     pub(crate) quarantined_sksm_comp: u32,
     pub(crate) quarantined_sksm_render: u32,
-    /// Of the quarantined SKSM graphs, those whose context firmware has killed. They stay mapped.
+    /// Of the quarantined SKSM graphs, those whose context firmware has killed. They stay mapped
+    /// until the ASC stops on deep sleep, when `stage_a_park_sksm()` reclaims them.
     pub(crate) settled_sksm: u32,
     pub(crate) held_kills: u32,
     pub(crate) address_space_leaked: bool,
@@ -333,7 +338,8 @@ impl StageAQuiescence {
 
     /// True only when zero active work, nothing unsettled in quarantine, no leaked address
     /// spaces, no active recovery, and live healthy firmware are confirmed (live DRM clients
-    /// and VMs allowed). A settled graph may never leave the quarantine, so it must not refuse.
+    /// and VMs allowed). A settled graph cannot leave quarantine while firmware still runs, so
+    /// it must not refuse deep sleep; `stage_a_park_sksm()` reclaims it once the ASC stops.
     #[inline]
     pub(crate) const fn is_quiescent_live(&self) -> bool {
         self.active_kicks == 0

@@ -62,6 +62,35 @@
 #define T8112_AGX_FABRIC	0x205000000ULL
 static const u32 t8112_agx_regs[] = { 0x0, 0x34, 0x38, 0x400, 0x600, 0x738, 0x798, 0x800 };
 
+/*
+ * CPU complex ACC registers programmed by the boot loader (APSC snooze,
+ * APSC sleep p-state entry, cluster enable, and AMX/PPT throttlers) that
+ * reset when E/P clusters power off in deep sleep. Leaving P-cluster APSC
+ * snooze (0x000f8 BIT(40)) clear causes P-CPM power-gating to stall
+ * ps_ane_base (0xc018) at 0x30f until a P-core wakes.
+ */
+#define T8112_ACC_E		0x210e20000ULL
+#define T8112_ACC_P		0x211e20000ULL
+#define T8112_ACC_LEN		0x60000
+
+struct t8112_acc_reg {
+	u32 off;
+	bool p_only;
+};
+
+static const struct t8112_acc_reg t8112_acc_regs[] = {
+	{ 0x00078, true  }, /* P-cluster PPT throttler */
+	{ 0x000f8, false }, /* APSC snooze (BIT(40)) */
+	{ 0x20250, false }, /* AMX throttler */
+	{ 0x20270, false }, /* PPT/LLC throttler */
+	{ 0x240f8, false }, /* cluster CPM/ACC enable */
+	{ 0x28400, false }, /* PPT throttler */
+	{ 0x28408, false }, /* PPT throttler */
+	{ 0x28b30, true  }, /* P-cluster PPT throttler */
+	{ 0x5ffe8, false }, /* APSC sleep p-state lo */
+	{ 0x5fff0, false }, /* APSC sleep p-state hi */
+};
+
 static const u32 t8112_mux_park[] = { 0x40040, 0x40048, 0x40044, 0x40038, 0x40034 };
 static const u32 t8112_tvm[] = { 0x400, 0x800, 0xc00, 0x000 };
 static const u32 t8112_auto_off[] = { 0x1b0, 0x1a8, 0x1b8 };
@@ -114,6 +143,9 @@ static const u32 t8112_ps_aon_wake_order[] = {
 #define T8112_PS_PCIE_REF	0x198
 #define T8112_PS_RMX0		0x350
 #define T8112_PS_RMX1		0x358
+#define T8112_PS_DISPDFR_FE	0x3e0
+#define T8112_PS_DISPDFR_BE	0x3e8
+#define T8112_PS_MIPI_DSI	0x3f0
 #define T8112_PS_DISPEXT_SYS	0x380
 #define T8112_PS_DISPEXT_FE	0x388
 #define T8112_PS_DISPEXT_CPU0	0x3c8
@@ -136,6 +168,9 @@ static const u32 t8112_commit_off[] = {
 	T8112_PS_ATC1_COMMON,
 	T8112_PS_ATC0_PCIE,
 	T8112_PS_ATC0_COMMON,
+	T8112_PS_MIPI_DSI,
+	T8112_PS_DISPDFR_BE,
+	T8112_PS_DISPDFR_FE,
 	T8112_PS_RMX0,
 	T8112_PS_RMX1,
 	T8112_PS_PMP,
@@ -173,6 +208,9 @@ static struct {
 	u32 agx_saved[ARRAY_SIZE(t8112_agx_regs)];
 	bool agx_saved_valid;
 	int gfx_wake_err;
+	void __iomem *acc[2];
+	u64 acc_saved[2][ARRAY_SIZE(t8112_acc_regs)];
+	bool acc_saved_valid;
 	void __iomem *ed[2][4];
 	u32 notify_saved;
 	bool notify_staged;
@@ -301,13 +339,13 @@ static int t8112_sleep_map_regs(struct apple_sleep *s)
 	t8112.pmp_mbox = t8103_ioremap(s, T8103_PMP_MBOX, 0x1000);
 	t8112.nco = t8103_ioremap(s, T8103_NCO, T8103_NCO_CHANS * T8103_NCO_STRIDE);
 	t8112.agx_fabric = t8103_ioremap(s, T8112_AGX_FABRIC, 0x1000);
+	t8112.acc[0] = t8103_ioremap(s, T8112_ACC_E, T8112_ACC_LEN);
+	t8112.acc[1] = t8103_ioremap(s, T8112_ACC_P, T8112_ACC_LEN);
 	{
 		struct device_node *np = of_find_compatible_node(NULL, NULL, "apple,agx-t8112");
 		if (np) {
-			if (devm_add_action_or_reset(s->dev, apple_sleep_put_node, np))
-				return -ENOMEM;
-			s->gpu_np = np;
 			t8112.gpu = of_find_device_by_node(np);
+			of_node_put(np);
 		}
 		if (t8112.gpu &&
 		    devm_add_action_or_reset(s->dev, apple_sleep_put_device, &t8112.gpu->dev))
@@ -656,6 +694,42 @@ static void t8112_mcc_channel_stop(void)
 	t8112_mcc_clear_bits32(t8112.mcc[4] + 0x588);
 }
 
+static void t8112_acc_save(void)
+{
+	unsigned int c, i;
+
+	t8112.acc_saved_valid = false;
+	for (c = 0; c < ARRAY_SIZE(t8112.acc); c++) {
+		if (!t8112.acc[c])
+			continue;
+		for (i = 0; i < ARRAY_SIZE(t8112_acc_regs); i++) {
+			if (t8112_acc_regs[i].p_only && !c)
+				continue;
+			t8112.acc_saved[c][i] = readq(t8112.acc[c] + t8112_acc_regs[i].off);
+		}
+	}
+	t8112.acc_saved_valid = true;
+}
+
+static void t8112_acc_restore(struct apple_sleep *s)
+{
+	unsigned int c, i;
+
+	if (!t8112.acc_saved_valid)
+		return;
+	t8112.acc_saved_valid = false;
+	for (c = 0; c < ARRAY_SIZE(t8112.acc); c++) {
+		if (!t8112.acc[c] || (c ? s->cluster_p_ret : s->cluster_e_ret))
+			continue;
+		for (i = 0; i < ARRAY_SIZE(t8112_acc_regs); i++) {
+			if (t8112_acc_regs[i].p_only && !c)
+				continue;
+			writeq(t8112.acc_saved[c][i],
+			       t8112.acc[c] + t8112_acc_regs[i].off);
+		}
+	}
+}
+
 static void t8112_sleep_commit_regs(struct apple_sleep *s)
 {
 	bool pcore;
@@ -759,6 +833,7 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	for (i = 0; i < ARRAY_SIZE(t8112_auto_off); i++)
 		t8112.auto_saved[i] = readl(s->ps + t8112_auto_off[i]);
 	t8112.spmi_vec_saved = readl(s->spmi + T8103_SPMI_VEC_ENABLE);
+	t8112_acc_save();
 	t8112.commit_saved = true;
 
 	aic_sleep_mask_all();
@@ -880,11 +955,15 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 						     !(val & T8103_CLUSTER_BUSY), 1,
 						     CLUSTER_TIMEOUT_US);
 	writel(CLUSTER_ON, s->cluster + T8112_CLUSTER_P);
+	s->cluster_p_ret = readl_poll_timeout_atomic(s->cluster + T8112_CLUSTER_P, val,
+						     !(val & T8103_CLUSTER_BUSY), 1,
+						     CLUSTER_TIMEOUT_US);
 
 	writel(PWRGATE_ON, s->pwrgate + s->soc->pwrgate_wake[0]);
 	writel(PWRGATE_ON, s->pwrgate + s->soc->pwrgate_wake[1]);
 
 	if (t8112.commit_saved) {
+		t8112_acc_restore(s);
 		for (i = ARRAY_SIZE(t8112_auto_off) - 1; i >= 0; i--)
 			if (t8112.auto_saved[i] & PS_AUTO_ENABLE)
 				writel(t8112.auto_saved[i], s->ps + t8112_auto_off[i]);
@@ -937,7 +1016,7 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 		}
 
 		/*
-		 * Restore parent domains (GPIO, APCIE, PMP, RMX, ATC, GFX) parents-first;
+		 * Restore parent domains (GPIO, APCIE, PMP, RMX, ATC, GFX, DFR) parents-first;
 		 * leave DISP0/DISPEXT/ISP to their own drivers' resume paths.
 		 */
 		for (i = ARRAY_SIZE(t8112_commit_off) - 1; i >= 0; i--) {
@@ -1242,7 +1321,10 @@ static const struct apple_sleep_soc t8112_sleep_soc = {
 	.pwrgate_wake = { 0x000, 0x040 },
 	.pwrgate_cpm = { T8112_PWRGATE_E, T8112_PWRGATE_P },
 	.ndisp = 1,
+	.display_power_dt = true,
 	.display_legacy_no_wake = true,
+	.display_13_5_wake = true,
+	.display_13_5_ext_untested = true,
 	.nmcc = 4,
 	.pmu_usid = 0xe,
 	/* Stowe PMU on nub-spmi0:0e (info-leg_scrpad = 0xf700, boot-stage = 0xf701). */

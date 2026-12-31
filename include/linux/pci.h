@@ -670,7 +670,8 @@ struct pci_host_bridge {
 	void (*pm_state_change)(struct pci_host_bridge *bridge, struct pci_dev *dev);
 	/*
 	 * True while the host owns configuration recovery for a device
-	 * unavailable during system resume. Called as early as noirq.
+	 * unavailable during system resume. Also queried at suspend_noirq
+	 * for suspend-to-idle if config is already inaccessible.
 	 * The host must restore it or arrange its re-enumeration.
 	 */
 	bool (*resume_config_unavailable)(struct pci_host_bridge *bridge,
@@ -679,6 +680,7 @@ struct pci_host_bridge {
 	unsigned int	ignore_reset_delay:1;	/* For entire hierarchy */
 	unsigned int	no_ext_tags:1;		/* No Extended Tags */
 	unsigned int	no_inc_mrrs:1;		/* No Increase MRRS */
+	unsigned int	mps_performance:1;	/* "Performance" MPS/MRRS policy */
 	unsigned int	native_aer:1;		/* OS may use PCIe AER */
 	unsigned int	native_pcie_hotplug:1;	/* OS may use PCIe hotplug */
 	unsigned int	native_shpc_hotplug:1;	/* OS may use SHPC hotplug */

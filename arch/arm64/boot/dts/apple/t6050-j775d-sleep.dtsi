@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * J775d PMGR inventory. The second CPU die repeats the first die's banks
+ * at the PMGR die stride. There is no internal display in the DCP list.
+ */
+/ {
+	sleep: sleep-controller@280688000 {
+		compatible = "apple,t6050-ultra-sleep";
+		reg = <0x02 0x80688000 0 0x4000>,
+		      <0x42 0x80688000 0 0x4000>,
+		      <0x02 0x80620000 0 0x4000>,
+		      <0x42 0x80620000 0 0x4000>,
+		      <0x02 0x8062c000 0 0x4000>,
+		      <0x42 0x8062c000 0 0x4000>,
+		      <0x02 0x88004000 0 0x4000>,
+		      <0x42 0x88004000 0 0x4000>,
+		      <0x23 0x88004000 0 0x4000>,
+		      <0x63 0x88004000 0 0x4000>,
+		      <0x02 0x84240000 0 0x20000>,
+		      <0x42 0x84240000 0 0x20000>,
+		      <0x02 0x84e00000 0 0x4000>,
+		      <0x42 0x84e00000 0 0x4000>,
+		      <0x02 0x803f0000 0 0x4000>,
+		      <0x42 0x803f0000 0 0x4000>,
+		      <0x02 0x80920000 0 0x4000>,
+		      <0x42 0x80920000 0 0x4000>;
+		reg-names = "cpu-start", "cpu-start-die1", "cluster", "cluster-die1",
+			    "pwrgate", "pwrgate-die1", "wake", "wake-die1",
+			    "wake-gfx", "wake-gfx-die1", "ptd", "ptd-die1",
+			    "pmp-asc", "pmp-asc-die1", "gapf", "gapf-die1",
+			    "peripheral-gates", "peripheral-gates-die1";
+		apple,display-coprocessors = <&dcpext0>, <&dcpext1>, <&dcpext2>, <&dcpext3>,
+					     <&dcpext0_die1>, <&dcpext5>, <&dcpext6>, <&dcpext7>;
+		apple,display-pmgrs = <&pmgr0>, <&pmgr0_die1>;
+		apple,peripheral-pmgrs = <&pmgr1>, <&pmgr1_die1>;
+		apple,memory-pmgrs = <&pmgr4>, <&pmgr4_die1>;
+		/* Physical inventory only. Front HPMs use A2 on the first die. */
+		apple,spmi-controllers = <&nub_spmi0>, <&nub_spmi1>, <&nub_spmi2>,
+					 <&nub_spmi3>, <&nub_spmi4>, <&nub_spmi_a0>,
+					 <&nub_spmi_a2>, <&aop_spmi0>,
+					 <&nub_spmi0_die1>, <&nub_spmi1_die1>,
+					 <&nub_spmi2_die1>, <&nub_spmi3_die1>,
+					 <&nub_spmi4_die1>;
+		/* /arm-io/pmgr ap-wake-sources, with source 321 in the GFX bank. */
+		apple,wake-enable = <16 18 28 30 38 39 62 65 69 71 72 73 74 76 122 127
+				     147 148 149 150 151 152 153 154 171 183 290>;
+		apple,wake-enable-gfx = <1>;
+
+		status = "okay";
+	};
+};
+
+&{/soc@200000000} {
+	/* Only the boot CPU bypasses the PMGR start that enables its gate. */
+	power-gate@28062c000 {
+		compatible = "apple,t6050-cluster-pwrgate", "apple,cluster-pwrgate";
+		reg = <0x2 0x8062c000 0x0 0x4>;
+
+		status = "okay";
+	};
+};
