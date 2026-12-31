@@ -127,6 +127,21 @@ pub(crate) const fn classic_comp_ring_ready(
     }
 }
 
+/// Returns `true` when the Classic 256-entry compute work ring has headroom (`rd`) and
+/// (when `slot_used`) firmware has both dequeued (`rd`) and completed `COMPUTE_FINALIZE` (`dn`)
+/// for the previous occupant of `cslot`, so overwriting per-slot work buffers is safe.
+#[inline]
+pub(crate) const fn classic_comp_slot_ready(
+    head: u32, dn: u32, rd: u32, slot_head: u32, slot_used: bool,
+) -> bool {
+    if slot_used {
+        classic_comp_ring_ready(head, rd, slot_head, true)
+            && classic_comp_ring_ready(head, dn, slot_head, true)
+    } else {
+        classic_comp_ring_ready(head, rd, slot_head, false)
+    }
+}
+
 /// Lifetime pin for a Classic compute pipe whose `fw_scratch` stamp VA and `event_id`
 /// are referenced by an in-flight cross-queue firmware barrier.
 pub(crate) struct ClassicPipePin {
@@ -207,14 +222,15 @@ impl ClassicCompPipe {
     #[inline]
     pub(crate) fn ring_slot_ready(&self, cslot: usize) -> bool {
         let s = cslot % CL_WORK_SLOTS;
-        // SAFETY: `CL_QSTATE_OFF + 0x30 + 4 <= CL_PIPE_SCRATCH_BYTES`.
-        let rd = unsafe {
-            u32::from_le(core::ptr::read_volatile(
-                self.fw_scratch.cpu.add(CL_QSTATE_OFF + 0x30).cast::<u32>(),
-            ))
+        // SAFETY: `CL_QSTATE_OFF + 0x34 <= CL_PIPE_SCRATCH_BYTES`.
+        let (dn, rd) = unsafe {
+            let qs = self.fw_scratch.cpu.add(CL_QSTATE_OFF);
+            let dn = u32::from_le(core::ptr::read_volatile(qs.cast::<u32>()));
+            let rd = u32::from_le(core::ptr::read_volatile(qs.add(0x30).cast::<u32>()));
+            (dn, rd)
         };
         let used = (self.slot_used & (1u64 << s)) != 0;
-        classic_comp_ring_ready(self.head, rd, self.slot_head[s], used)
+        classic_comp_slot_ready(self.head, dn, rd, self.slot_head[s], used)
     }
 }
 

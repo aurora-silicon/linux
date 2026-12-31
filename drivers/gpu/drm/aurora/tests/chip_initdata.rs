@@ -235,6 +235,31 @@ mod suite {
     }
 
     #[test]
+    fn test_classic_comp_slot_ready_dn() {
+        let full = 0xff - fw::CLASSIC_MAX_COMP_RING_ENTRIES;
+        /* Slot reuse requires both dequeue (rd) and COMPUTE_FINALIZE completion (dn). */
+        checks!(
+            /* rd has reached slot_head, but dn still lags behind rd -> NOT ready. */
+            !fw::classic_comp_slot_ready(240, 0, 5, 5, true),
+            fw::classic_comp_slot_ready(240, 5, 5, 5, true),
+            /* Wrap-around across the 256-entry ring boundary with dn lagging behind rd. */
+            !fw::classic_comp_slot_ready(229, 245, 250, 250, true),
+            fw::classic_comp_slot_ready(229, 250, 250, 250, true),
+            !fw::classic_comp_slot_ready(10, 136, 140, 140, true),
+            fw::classic_comp_slot_ready(10, 140, 140, 140, true),
+            /* rd still behind slot_head -> NOT ready. */
+            !fw::classic_comp_slot_ready(128, 0, 0, 2, true),
+            /* dn lagging > (255 - CLASSIC_MAX_COMP_RING_ENTRIES) behind head -> NOT ready. */
+            fw::classic_comp_slot_ready(full, 0, 10, 0, true),
+            !fw::classic_comp_slot_ready(full + 1, 0, 10, 0, true),
+            /* Unused slot checks only ring headroom against rd, ignoring dn. */
+            fw::classic_comp_slot_ready(128, 0, 126, 126, false),
+            fw::classic_comp_slot_ready(full, 0, 0, 0, false),
+            !fw::classic_comp_slot_ready(full + 1, 0, 0, 0, false),
+        );
+    }
+
+    #[test]
     fn test_v26b123_telemetry_decoders() {
         use t6040_v26b123::{
             v26b123_next_temp_gen, v26b123_power_mw, v26b123_target_freq_hz, v26b123_temp_step,
