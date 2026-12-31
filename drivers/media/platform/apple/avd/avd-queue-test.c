@@ -304,6 +304,104 @@ static void avd_open_submit_needs_fifo(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, avd->compat_active);
 }
 
+struct avd_open_drain_work {
+	struct delayed_work work;
+	u32 *status;
+};
+
+static void avd_open_drain_work_fn(struct work_struct *work)
+{
+	struct avd_open_drain_work *d = container_of(to_delayed_work(work),
+						     struct avd_open_drain_work,
+						     work);
+
+	WRITE_ONCE(*d->status, 127);
+}
+
+static void avd_test_noop_configure(struct avd_dev *avd, dma_addr_t addr,
+				    u8 fifo_idx, u32 vp_slot)
+{
+}
+
+static void avd_open_submit_waits_for_vp_room(struct kunit *test)
+{
+	static const struct avd_variant variant = {
+		.vp_slot_base = { 0, 1, 2, 3 },
+		.vp_slot_offset = 0x100,
+		.submit_queue_max_offset = 0x200,
+		.submit_queue_status_offset = 0x300,
+		.configure_stream = avd_test_noop_configure,
+	};
+	static const struct avd_coded_fmt_desc desc = {};
+	const unsigned int vp = variant.vp_slot_base[AVD_CODEC_AV1];
+	const unsigned int vp_idx = (variant.vp_slot_offset + vp * 4) / sizeof(u32);
+	const unsigned int max_idx = (variant.submit_queue_max_offset + vp * 4) / sizeof(u32);
+	const unsigned int status_idx =
+		(variant.submit_queue_status_offset + vp * 4) / sizeof(u32);
+	struct avd_open_drain_work drain;
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct avd_frame *f;
+	struct avd_buf *prog;
+	unsigned long deadline;
+	u32 *regs, *words;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	prog = kunit_kzalloc(test, sizeof(*prog), GFP_KERNEL);
+	regs = kunit_kzalloc(test, 0x400, GFP_KERNEL);
+	words = kunit_kcalloc(test, 2, sizeof(*words), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, prog);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_NOT_NULL(test, words);
+
+	avd->dev = kunit_device_register(test, "avd-open-queue-wait");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	avd->variant = &variant;
+	avd->ctrl = (__force void __iomem *)regs;
+	avd->capabilities = BIT(AVD_CODEC_AV1);
+
+	words[0] = 0x11110001;
+	words[1] = 0x22220002;
+	ctx->dev = avd;
+	ctx->coded_fmt_desc = &desc;
+	ctx->inst.cpu = words;
+	prog->cpu = words;
+	prog->size = 2 * sizeof(*words);
+	f->ctx = ctx;
+	f->prog = prog;
+	f->prog_words = 2;
+	f->cmd[0] = AVD_CODEC_AV1;
+
+	/* Queue frees up after 20 ms (> old 2 ms poll), before the frame deadline. */
+	regs[max_idx] = 128;
+	regs[status_idx] = 128;
+	deadline = jiffies + msecs_to_jiffies(500);
+	f->deadline = deadline;
+	INIT_DELAYED_WORK(&drain.work, avd_open_drain_work_fn);
+	drain.status = &regs[status_idx];
+	queue_delayed_work(system_dfl_wq, &drain.work, msecs_to_jiffies(20));
+
+	KUNIT_EXPECT_EQ(test, avd_open_submit(avd, f), 0);
+	cancel_delayed_work_sync(&drain.work);
+	KUNIT_EXPECT_EQ(test, regs[vp_idx], words[1]);
+	KUNIT_EXPECT_EQ(test, f->deadline, deadline);
+
+	/* A permanently full queue stops at the frame deadline without writing. */
+	avd->compat_active = NULL;
+	regs[vp_idx] = 0;
+	regs[status_idx] = 128;
+	f->deadline = jiffies + msecs_to_jiffies(20);
+
+	KUNIT_EXPECT_EQ(test, avd_open_submit(avd, f), 0);
+	KUNIT_EXPECT_EQ(test, regs[vp_idx], 0U);
+	KUNIT_EXPECT_TRUE(test, time_after_eq(jiffies, f->deadline));
+}
+
 static unsigned int avd_test_compat_submits;
 
 static void avd_test_compat_submit(struct avd_ctx *ctx)
@@ -1139,6 +1237,43 @@ static void avd_mixed_vp_vp9(struct kunit *test)
 	avd_mixed_vp_check(test, V4L2_PIX_FMT_VP9_FRAME);
 }
 
+static unsigned int avd_test_worker_runs;
+
+/* The worker asks for the capacity after its last retirement pass. */
+static unsigned int avd_test_kick_in_worker(struct avd_dev *avd)
+{
+	if (!avd_test_worker_runs++)
+		mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+	return 1;
+}
+
+/* A kick queued while the worker runs must not wait for the watchdog. */
+static void avd_completion_during_worker(struct kunit *test)
+{
+	static const struct avd_backend_ops backend = {
+		.name = "test",
+		.max_inflight = avd_test_kick_in_worker,
+	};
+	struct avd_dev *avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	avd->dev = kunit_device_register(test, "avd-worker-kick");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	avd_pm_init(avd, &backend, NULL);
+	KUNIT_ASSERT_EQ(test, avd_queue_init(avd), 0);
+	avd->frames[0].state = AVD_FRAME_SUBMITTED;
+	avd->frames[0].deadline = jiffies + msecs_to_jiffies(10000);
+	avd->inflight = 1;
+	avd_test_worker_runs = 0;
+
+	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+	flush_work(&avd->queue_work.work);
+	/* The kick is queued, not on the watchdog timer, so this waits for it. */
+	flush_work(&avd->queue_work.work);
+	KUNIT_EXPECT_EQ(test, avd_test_worker_runs, 2U);
+	cancel_delayed_work_sync(&avd->queue_work);
+}
+
 static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_slots_and_tags),
 	KUNIT_CASE(avd_tag_wrap),
@@ -1149,12 +1284,14 @@ static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_dispatch_reservation),
 	KUNIT_CASE(avd_submit_order),
 	KUNIT_CASE(avd_open_submit_needs_fifo),
+	KUNIT_CASE(avd_open_submit_waits_for_vp_room),
 	KUNIT_CASE(avd_open_drain_clears_compat_ctx),
 	KUNIT_CASE(avd_open_reset_clears_compat_ctx),
 	KUNIT_CASE(avd_preparing_state_invariants),
 	KUNIT_CASE(avd_dst_fence_multiplane_and_dedup),
 	KUNIT_CASE(avd_dst_fence_ww_contention_and_lock_order),
 	KUNIT_CASE(avd_cleanup_serializes_retiring_frame),
+	KUNIT_CASE(avd_completion_during_worker),
 	KUNIT_CASE(avd_apple_submit_validates_fp),
 	KUNIT_CASE(avd_apple_complete_reply_skips_null_ctx),
 	KUNIT_CASE(avd_qfw_vp_done_flag_test),

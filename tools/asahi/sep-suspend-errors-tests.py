@@ -170,6 +170,8 @@ static ktime_t now;
 static bool (*sep_pm_told)(void);
 static bool yes(void) { return true; }
 static bool no(void) { return false; }
+static bool apple_sleep_enclave_managed(void) { return false; }
+static bool apple_sleep_sep_stop_allowed(bool prepared) { return false; }
 static bool apple_sleep_sep_dev_disable(void) { return sep_dev_disable; }
 static bool pm_suspend_via_firmware(void) { return firmware; }
 static bool pm_resume_via_firmware(void) { return real_wake; }

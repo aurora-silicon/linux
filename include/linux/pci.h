@@ -670,7 +670,8 @@ struct pci_host_bridge {
 	void (*pm_state_change)(struct pci_host_bridge *bridge, struct pci_dev *dev);
 	/*
 	 * True while the host owns configuration recovery for a device
-	 * unavailable during system resume. Called as early as noirq.
+	 * unavailable during system resume. Also queried at suspend_noirq
+	 * for suspend-to-idle if config is already inaccessible.
 	 * The host must restore it or arrange its re-enumeration.
 	 */
 	bool (*resume_config_unavailable)(struct pci_host_bridge *bridge,

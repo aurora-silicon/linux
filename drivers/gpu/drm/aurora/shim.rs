@@ -8,7 +8,8 @@ mod core_shim;
 pub(crate) use core_shim::{
     classic_vertex_clustering, coarse_now_ns, cond_resched_or_fatal, display_prepare,
     dma_resv_trylock, mbox_check_lifecycle, mbox_get, mbox_start_cpu, mbox_stop_cpu,
-    memory_sysfs_register, psd_set, rtkit_boot_with_log, rtkit_set_rx_util_min, save_crash_log,
+    memory_limits_sysfs_register, memory_sysfs_register, psd_set, rtkit_boot_with_log,
+    rtkit_set_rx_util_min, save_crash_log,
     stage_a_sysfs_register, stage_a_sysfs_unregister, stats_sysfs_register, timer_counter,
     timer_freq, warn_render_target,
 };
@@ -33,11 +34,11 @@ pub(crate) use work::{max_cap_selftest, mbox_irq_selftest};
 mod mem;
 
 pub(crate) use mem::{
-    available_bytes, clean_range, clean_range_nodsb, dma_alloc, dma_free, dsb_ld, dsb_st, dsb_sy,
-    flush_inval_range, fw_free, gem_set_ro_mmap, gem_vmap, gem_vunmap, huge_mnt_create,
-    mem_headroom, mem_unmap, memremap, pt_alloc, sys_ram_bytes, tlbi_aside1os, tlbi_pages_nodsb,
-    tlbi_rvae1os_range_nodsb, tlbi_vmalle1os, uat_cont_enabled, uat_stat_add, vma_allow,
-    vma_revoke,
+    clean_range, clean_range_nodsb, dma_alloc, dma_free, dsb_ld, dsb_st, dsb_sy, flush_inval_range,
+    fw_free, gem_reclaim_state, gem_set_ro_mmap, gem_vmap, gem_vunmap, huge_mnt_create,
+    mem_headroom, mem_unmap, memremap, pt_alloc, swap_free_bytes, sys_ram_bytes, tlbi_aside1os,
+    tlbi_pages_nodsb, tlbi_rvae1os_range_nodsb, tlbi_vmalle1os, uat_cont_enabled, uat_stat_add,
+    vma_allow, vma_revoke,
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use mem::{
@@ -53,10 +54,11 @@ use kernel::prelude::*;
 
 mod clpc;
 pub(crate) use clpc::{
-    clpc_clear_busy, clpc_note_submissions, clpc_poke_effort, clpc_power_cap, clpc_power_cap_level,
-    clpc_profile, clpc_quiesce, clpc_set_busy, clpc_set_effort, clpc_set_power_mw, fans_request,
-    feed_qos_alloc, feed_qos_apply, feed_qos_begin_stop, feed_qos_destroy, zone_passive, zone_temp,
-    ClpcCtx, ClpcGuard, FeedQosCtx,
+    clpc_clear_busy, clpc_drained, clpc_note_submissions, clpc_poke_effort, clpc_poke_seq,
+    clpc_power_cap, clpc_power_cap_level, clpc_profile, clpc_quiesce, clpc_repoke_effort,
+    clpc_set_busy, clpc_set_effort, clpc_set_in_flight_cb, clpc_set_power_mw, fans_managed,
+    fans_request, fans_set_target_offset, feed_qos_alloc, feed_qos_apply, feed_qos_begin_stop,
+    feed_qos_destroy, zone_passive, zone_temp, ClpcCtx, ClpcGuard, FeedQosCtx,
 };
 
 mod fence;
@@ -158,6 +160,13 @@ extern "C" {
         arena_count: u32,
         render: bool,
         sibling: bool,
+        err: i32,
+    );
+    fn aurora_trace_restore_failed(
+        bytes: u64,
+        vm_id: u32,
+        bounded_reclaim: bool,
+        gfp_mask: u32,
         err: i32,
     );
 }
@@ -919,6 +928,20 @@ pub(crate) fn trace_pool_refused(
             sibling,
             err,
         );
+    }
+}
+
+#[inline]
+pub(crate) fn trace_restore_failed(
+    bytes: u64,
+    vm_id: u32,
+    bounded_reclaim: bool,
+    gfp_mask: u32,
+    err: i32,
+) {
+    // SAFETY: static-key tracepoint helper with plain scalar arguments.
+    unsafe {
+        aurora_trace_restore_failed(bytes, vm_id, bounded_reclaim, gfp_mask, err);
     }
 }
 

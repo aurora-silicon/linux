@@ -1429,14 +1429,16 @@ static int apple_atomic_check(struct drm_device *dev,
 	}
 
 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
-		struct platform_device *dcp_pdev = to_apple_crtc(crtc)->dcp;
-		struct apple_dcp *dcp = dcp_pdev ? platform_get_drvdata(dcp_pdev) : NULL;
+		struct platform_device *dcp_pdev;
+		struct apple_dcp *dcp;
 		struct drm_plane_state *plane_state;
 
 		if (t8132_ext_crtc(crtc) || !crtc->primary)
 			continue;
 		if (!crtc_state->enable || !crtc_state->active)
 			continue;
+		dcp_pdev = to_apple_crtc(crtc)->dcp;
+		dcp = dcp_pdev ? platform_get_drvdata(dcp_pdev) : NULL;
 		/*
 		 * A CTM-only commit would otherwise submit an empty swap
 		 * (swap_enabled == 0), skipping EDR state and leaving idle cache
@@ -2969,13 +2971,15 @@ static int apple_connector_attach_underscan(struct drm_connector *connector)
 
 static int apple_connector_attach_scaling_mode(struct drm_connector *connector)
 {
-	u32 mask = dcp_scaling_mode_mask(connector->connector_type);
 	u8 def = dcp_default_scaling_mode(connector->connector_type);
 	int ret;
 
-	ret = drm_connector_attach_scaling_mode_property(connector, mask);
-	if (ret)
-		return ret;
+	if (dcp_has_scaling_mode_property(connector->connector_type)) {
+		ret = drm_connector_attach_scaling_mode_property(connector,
+								 dcp_scaling_mode_mask());
+		if (ret)
+			return ret;
+	}
 	WRITE_ONCE(to_apple_connector(connector)->scaling_mode, def);
 	if (connector->state)
 		connector->state->scaling_mode = def;

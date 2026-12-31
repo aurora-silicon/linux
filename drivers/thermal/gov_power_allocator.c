@@ -170,8 +170,15 @@ static void estimate_pid_constants(struct thermal_zone_device *tz,
 	if (!temperature_threshold)
 		return;
 
-	tz->tzp->k_po = int_to_frac(sustainable_power) /
-		temperature_threshold;
+	if (tz->tzp->overshoot_range_mc) {
+		u64 gain = div_u64(int_to_frac((u64)sustainable_power),
+				   tz->tzp->overshoot_range_mc);
+
+		tz->tzp->k_po = min_t(u64, gain, S32_MAX);
+	} else {
+		tz->tzp->k_po = int_to_frac(sustainable_power) /
+			temperature_threshold;
+	}
 
 	tz->tzp->k_pu = int_to_frac(2 * sustainable_power) /
 		temperature_threshold;

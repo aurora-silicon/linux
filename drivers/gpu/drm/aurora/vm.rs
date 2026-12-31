@@ -69,7 +69,7 @@ pub(crate) use self::classic_render::{
     CLASSIC_TILEMAP_BYTES, PB_HEAP_BLOCK_BYTES, CLASSIC_CT_BYTES, CLASSIC_REINIT_IDLE,
     classic_render_client_ranges, ClassicRenderManagers, ClassicRenderPool,
     classic_render_drained, OpenPairStep, classic_uma_qword, ClassicRenderLock,
-    VmClassicRenderState,
+    VmClassicRenderState, CLASSIC_MAX_TA_RING_ENTRIES,
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::classic_render::{
@@ -78,7 +78,7 @@ pub(crate) use self::classic_render::{
     classic_pb_ext_index,
     CLASSIC_CT_PTE, classic_gpu_only_pte, CLASSIC_PASS_SLOT_BYTES, classic_render_base_bytes,
     classic_render_pool_bytes, CLASSIC_RENDER_BASE_BYTES, CLASSIC_RENDER_POOL_BYTES,
-    classic_render_target_slots, CLASSIC_RENDER_CLIENT_RANGES, CLASSIC_MAX_TA_RING_ENTRIES,
+    classic_render_target_slots, CLASSIC_RENDER_CLIENT_RANGES,
     CLASSIC_MAX_FS_RING_ENTRIES, prepare_unlocked, kick_lease, hold_idle_pair,
     classic_ready_inline, classic_uma_seed_qword, classic_recovery_scrub, classic_initbm,
     CLASSIC_SLOT_SPIN_ITERS, CLASSIC_SLOT_SETTLE_LIMIT_NS, ClassicSlotSettle,
@@ -106,6 +106,10 @@ use self::mappings::{
     MAX_COALESCED_TLBI_RANGES, DISJOINT_RUN_UNORDERED_CAP, reclaim_bind_batch_pt, TsVmapEntry,
 };
 pub(crate) use self::residency::Residency;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) use self::residency::{
+    idle_timers_elapsed, pick_victim_by_target, IDLE_RECLAIM_MS, RESTORE_BACKOFF_MS,
+};
 use self::tier3::VmTier3RenderScratch;
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::wn::SKSM_WN_COUNT;
@@ -381,6 +385,7 @@ pub(crate) struct Vm {
     active_queues: AtomicU32,
     residency: Residency,
     last_submit: AtomicU64,
+    last_restore: AtomicU64,
     ledger: Arc<gem::Ledger>,
     file_mem: Arc<gem::FileMem>,
     quarantined: AtomicBool,
@@ -540,6 +545,7 @@ impl Vm {
                 active_queues: AtomicU32::new(0),
                 residency: Residency::new(),
                 last_submit: AtomicU64::new(0),
+                last_restore: AtomicU64::new(0),
                 ledger: ledger.clone(),
                 file_mem: file_mem.clone(),
                 quarantined: AtomicBool::new(false),
@@ -616,6 +622,12 @@ impl Vm {
     #[inline]
     pub(crate) fn uid(&self) -> u64 {
         self.uid
+    }
+
+    /// Arch-timer tick of this VM's most recent GPU submission (0 if never submitted).
+    #[inline]
+    pub(crate) fn last_submit(&self) -> u64 {
+        self.last_submit.load(Ordering::Relaxed)
     }
 
     /// The ASID this VM's work runs under: stable while a queue is attached (`attach_queue`).
@@ -897,7 +909,27 @@ impl Vm {
     /// Charge an object of this VM whose size its client's commands choose, before it is
     /// allocated. ENOMEM refuses it.
     pub(crate) fn charge_grown(&self, bytes: u64) -> Result<gem::MemReservation> {
-        gem::MemReservation::grown(&self.ledger, bytes, &self.file_mem, shim::available_bytes)
+        gem::MemReservation::grown(&self.ledger, bytes, &self.file_mem, shim::mem_headroom)
+    }
+
+    /// As [`Self::charge_grown`], running shortfall reclaim and rechecking once on headroom
+    /// shortfall before refusing with `ENOMEM`. Must be called outside `self.inner`.
+    pub(crate) fn charge_grown_with_reclaim(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        bytes: u64,
+    ) -> Result<gem::MemReservation> {
+        gem::MemReservation::grown_with_reclaim(
+            &self.ledger,
+            bytes,
+            &self.file_mem,
+            shim::mem_headroom,
+            |adm| {
+                ddev.registration_data_with(|reg| {
+                    reg.idle.reclaim_shortfall(reg, Some(self.uid), adm);
+                });
+            },
+        )
     }
 
     fn grown_pages(&self, bytes: usize) -> Result<GrownPages> {

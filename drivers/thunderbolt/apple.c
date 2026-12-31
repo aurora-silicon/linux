@@ -447,10 +447,17 @@ MODULE_PARM_DESC(dpin_mode_value,
 
 /* Immutable identity for one callback handoff; freed only after provider drain. */
 struct apple_dpin_binding {
+	struct apple_dp_tunnel_binding handoff;
 	struct apple_dpin_ctx *ctx;
 	u64 generation;
 	typeof(apple_dcp_tb_dp_tunnel) *tunnel; /* owns the provider module reference */
 };
+
+static const struct apple_dpin_binding *
+apple_dpin_from_handoff(struct apple_dp_tunnel_binding *handoff)
+{
+	return container_of(handoff, struct apple_dpin_binding, handoff);
+}
 
 /*
  * The ATC's DP IN adapter blocks ("atcN-dpin0..3" in the Apple device tree).
@@ -787,7 +794,7 @@ static bool apple_dpin_request(struct apple_dpin_ctx *c, u64 generation, bool ac
 /* Called by appledrm from DCP's Activate/Deactivate calls. */
 static int apple_dpin_dcp_set_active(void *data, bool active)
 {
-	const struct apple_dpin_binding *binding = data;
+	const struct apple_dpin_binding *binding = apple_dpin_from_handoff(data);
 	struct apple_dpin_ctx *c = binding->ctx;
 	int ret;
 
@@ -818,7 +825,7 @@ static int apple_dpin_dcp_set_active(void *data, bool active)
 
 bool apple_dp_tunnel_binding_live(void *data)
 {
-	const struct apple_dpin_binding *binding = data;
+	const struct apple_dpin_binding *binding = apple_dpin_from_handoff(data);
 	struct apple_dpin_ctx *c = binding->ctx;
 
 	guard(mutex)(&c->lock);
@@ -827,13 +834,34 @@ bool apple_dp_tunnel_binding_live(void *data)
 }
 EXPORT_SYMBOL_GPL(apple_dp_tunnel_binding_live);
 
+/* The fabric releases a display while the connection manager retains
+ * the tunnel. Remember only its generation, never the provider pointer.
+ */
+static int apple_dpin_sleep_release(struct apple_dp_tunnel_binding *handoff)
+{
+	const struct apple_dpin_binding *binding = apple_dpin_from_handoff(handoff);
+	struct apple_dpin_ctx *c;
+
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return -EINVAL;
+	c = binding->ctx;
+	guard(mutex)(&c->lock);
+	if (!c->state.alive || !c->state.handed || !c->state.paused ||
+	    c->tokens.handed != binding->generation ||
+	    !apple_dpin_token_access(&c->tokens, binding->generation))
+		return -ESTALE;
+	c->sleep_reoffer = binding->generation;
+	c->reoffer_tries = 0;
+	return 0;
+}
+
 /*
  * The binding's revocation (apple_dpin_release_binding()) takes the same
  * lock, so it comes before @call, which then does not run, or after it.
  */
 int apple_dp_tunnel_binding_call(void *data, int (*call)(void *arg), void *arg)
 {
-	const struct apple_dpin_binding *binding = data;
+	const struct apple_dpin_binding *binding = apple_dpin_from_handoff(data);
 	struct apple_dpin_ctx *c = binding->ctx;
 
 	guard(mutex)(&c->lock);
@@ -866,7 +894,7 @@ static int apple_dpin_provider_invoke(void *data, bool active)
 
 	return binding->tunnel(c->acio->connector_np, c->idx, binding->generation, active,
 			       active ? apple_dpin_dcp_set_active : NULL,
-			       active ? binding : NULL);
+			       active ? &binding->handoff : NULL);
 }
 
 static void apple_dpin_provider_put(void *data)
@@ -1071,9 +1099,12 @@ static void apple_dpin_retry_fn(struct work_struct *work)
 						struct apple_dpin_ctx, retry);
 	unsigned int actions;
 
-	scoped_guard(mutex, &c->lock)
+	scoped_guard(mutex, &c->lock) {
 		actions = apple_dpin_step(&c->state, c->acio->dp,
 					  APPLE_DPIN_RETRY, !!c->regs, 0);
+		if (c->sleep_reoffer && !c->state.paused)
+			actions |= APPLE_DPIN_QUEUE;
+	}
 	if (actions & APPLE_DPIN_QUEUE)
 		queue_work(c->acio->dp_wq, &c->work);
 }
@@ -1092,6 +1123,39 @@ static void apple_dpin_work_fn(struct work_struct *work)
 	unsigned int actions;
 	u64 generation;
 	int ret;
+
+	/* dp_wq serializes the binding with teardown. This is an existing
+	 * handoff with a held provider reference. No new request or token.
+	 */
+	binding = NULL;
+	scoped_guard(mutex, &c->lock) {
+		if (c->sleep_reoffer && !c->state.paused) {
+			generation = c->sleep_reoffer;
+			c->sleep_reoffer = 0;
+			if (apple_dpin_can_reoffer(&c->state, &c->tokens, generation) &&
+			    c->binding && c->binding->generation == generation &&
+			    apple_dpin_provider_held(c->binding))
+				binding = c->binding;
+		}
+	}
+	if (binding) {
+		ret = apple_dpin_provider_invoke(binding, true);
+		/* A retained handoff already owns a provider reference and a
+		 * completed token. Retry only the call, never acquire either
+		 * again. Do not block other adapters on the ordered queue.
+		 */
+		guard(mutex)(&c->lock);
+		if (apple_dpin_reoffer_retry(&c->state, &c->tokens, generation, ret,
+					     ++c->reoffer_tries)) {
+			c->sleep_reoffer = generation;
+			if (!c->state.paused)
+				mod_delayed_work(c->acio->dp_wq, &c->retry,
+						 msecs_to_jiffies(APPLE_DP_CONNECT_WAIT_MS));
+		} else if (ret && ret != -ESTALE) {
+			dev_warn(c->acio->dev, "dpin%u retained tunnel reoffer failed: %d\n",
+				 c->idx, ret);
+		}
+	}
 
 	for (;;) {
 		scoped_guard(mutex, &c->lock) {
@@ -1118,6 +1182,7 @@ static void apple_dpin_work_fn(struct work_struct *work)
 		binding = kzalloc_obj(*binding);
 		deferred = false;
 		if (binding) {
+			binding->handoff.sleep_release = apple_dpin_sleep_release;
 			binding->ctx = c;
 			binding->generation = generation;
 			ret = apple_dpin_up(c, binding, &deferred);
@@ -1922,16 +1987,19 @@ static void apple_nhi_pci_tunnel_disapprove_end(struct tb_nhi *nhi, struct tb_sw
 }
 
 /*
- * T6040: the host router's USB3 tunnel carries the port's USB controller, whose
- * PIPE is on the Type-C PHY's dummy while the PHY is in CIO. The PHY moves it
- * to the router for as long as the tunnel is up.
+ * T6040 and T8132: the host router's USB3 tunnel carries the port's USB
+ * controller, whose PIPE is on the Type-C PHY's dummy while the PHY is in CIO.
+ * The PHY moves it to the router for as long as the tunnel is up.
  */
 static int apple_nhi_usb3_tunnel_changed(struct tb_nhi *nhi, bool active)
 {
 	struct apple_cio *acio = nhi_to_anhi(nhi)->acio;
 	int ret;
 
-	ret = apple_t6040_cio_usb3_tunnel(acio->t6040_phy, active);
+	if (acio->t6040_phy)
+		ret = apple_t6040_cio_usb3_tunnel(acio->t6040_phy, active);
+	else
+		ret = apple_atcphy_cio_usb3_tunnel(acio->atc_phy, active);
 	if (ret == -ENODEV)
 		return 0;
 	if (ret)
@@ -2939,7 +3007,7 @@ static void apple_dpin_resume_retries(struct apple_cio *acio)
 		guard(mutex)(&c->lock);
 		actions = apple_dpin_step(&c->state, acio->dp,
 					  APPLE_DPIN_RESUME, !!c->regs, 0);
-		if (actions & APPLE_DPIN_QUEUE)
+		if ((actions & APPLE_DPIN_QUEUE) || c->sleep_reoffer)
 			queue_work(acio->dp_wq, &c->work);
 		if (actions & APPLE_DPIN_ARM_RETRY)
 			mod_delayed_work(acio->dp_wq, &c->retry,
@@ -4542,6 +4610,9 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 /* The T6050 firmware sleep, selected by the sleep driver's profile and mem_sleep. */
 static bool apple_cio_t6050_sleep(struct apple_cio *acio)
 {
+	if (apple_sleep_router_managed())
+		return acio->hw == &apple_cio_t6050_hw && READ_ONCE(t6050_sleep_teardown) &&
+		       READ_ONCE(t6050_sleep_pcie) == 1;
 	return apple_t6050_sleep_described() &&
 	       READ_ONCE(t6050_sleep_teardown) && acio->hw == &apple_cio_t6050_hw &&
 	       apple_sleep_v27_late() && !pm_suspend_default_s2idle() &&
@@ -4785,7 +4856,7 @@ static int apple_cio_sleep_teardown(struct apple_cio *acio, bool hibernation,
 	 * reopens it.
 	 */
 	if (READ_ONCE(acio->pcie_tunnel_requested) || acio->pcie_tunnel_populated) {
-		mode = removes ? 1 : READ_ONCE(t6050_sleep_pcie);
+		mode = removes || apple_sleep_router_managed() ? 1 : READ_ONCE(t6050_sleep_pcie);
 		/*
 		 * The T6050 firmware sleep takes the router's power whatever is behind
 		 * it. The tunnelled functions go first and in order, while the tunnel
@@ -4958,6 +5029,8 @@ static bool apple_cio_sleep_tears_down(struct apple_cio *acio)
 {
 	if (READ_ONCE(s2idle_teardown) || apple_cio_sleep_removes_domains(acio))
 		return true;
+	if (apple_sleep_router_managed())
+		return apple_cio_t6050_sleep(acio) && !READ_ONCE(acio->sleep_in_place);
 	/* A "freeze" is a suspend-to-idle with deep as the default too: the port stays up. */
 	if (pm_suspend_no_platform())
 		return false;
@@ -5360,7 +5433,8 @@ static int apple_cio_sleep_dp_entry_locked(struct apple_cio *acio, bool *paused)
 		return -EBUSY;
 	acio->sleep_dp_undo = false;
 	acio->sleep_dp_released = 0;
-	if (!apple_cio_t6050_sleep(acio) || pm_suspend_no_platform() ||
+	if (!apple_cio_t6050_sleep(acio) ||
+	    (pm_suspend_no_platform() && !apple_sleep_router_managed()) ||
 	    acio->removing || acio->resume_recovery_failed || !acio->current_cable_info)
 		return 0;
 	if (!apple_cio_sleep_tears_down(acio)) {
@@ -5616,6 +5690,16 @@ static int apple_cio_probe(struct platform_device *pdev)
 		acio->t6040_phy = devm_phy_optional_get(dev, NULL);
 		if (IS_ERR(acio->t6040_phy))
 			return dev_err_probe(dev, PTR_ERR(acio->t6040_phy),
+					     "Unable to get the Type-C PHY\n");
+	} else {
+		/*
+		 * A T8132 router names its port's Type-C PHY "cio"; the PHY
+		 * tells whether it is one that takes the USB3 tunnel
+		 * (linux/phy/apple-atc.h). Without the entry, no tunnelled USB3.
+		 */
+		acio->atc_phy = devm_of_phy_optional_get(dev, acio->np, "cio");
+		if (IS_ERR(acio->atc_phy))
+			return dev_err_probe(dev, PTR_ERR(acio->atc_phy),
 					     "Unable to get the Type-C PHY\n");
 	}
 

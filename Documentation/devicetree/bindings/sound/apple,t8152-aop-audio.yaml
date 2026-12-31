@@ -121,11 +121,12 @@ properties:
 
   apple,speaker-amps:
     $ref: /schemas/types.yaml#/definitions/uint32
-    enum: [4, 6]
+    enum: [1, 4, 6]
     description:
-      Number of speaker amplifiers on the firmware's speaker stream (one
-      playback slot and a voltage/current sense pair each), when it differs
-      from the SoC's default (T8142 - 4).
+      Number of speaker amplifiers on the firmware's speaker stream, when it
+      differs from the SoC's default (T8152 - 1, T8142 - 4, T6050 - 6). Single-
+      amplifier streams carry one playback slot without V/I sense; multi-
+      amplifier streams carry one playback slot and a V/I sense pair each.
 
 required:
   - compatible

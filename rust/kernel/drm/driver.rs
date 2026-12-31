@@ -99,6 +99,18 @@ pub struct AllocOps {
     >,
 }
 
+impl AllocOps {
+    /// Returns whether this memory manager exposes `dumb_create`.
+    pub const fn has_dumb_create(&self) -> bool {
+        self.dumb_create.is_some()
+    }
+
+    /// Returns whether this memory manager exposes `gem_prime_import_sg_table`.
+    pub const fn has_prime_import_sg_table(&self) -> bool {
+        self.gem_prime_import_sg_table.is_some()
+    }
+}
+
 /// Trait for memory manager implementations. Implemented internally.
 pub trait AllocImpl: super::private::Sealed + drm::gem::IntoGEMObject {
     /// The [`Driver`] implementation for this [`AllocImpl`].

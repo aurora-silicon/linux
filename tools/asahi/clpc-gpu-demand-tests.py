@@ -377,12 +377,16 @@ def main():
         'static bool apple_clpc_power_limited(',
         'static bool apple_clpc_board_limited(',
         'static bool apple_clpc_adapter_limited(',
+        'static bool apple_clpc_thermal_wanted(',
+        'static bool apple_clpc_thermal_limited(',
         'static unsigned long apple_clpc_slow_delay(',
         'static unsigned int apple_clpc_cpu_state(',
         'static unsigned int apple_clpc_busy_since(',
+        'static bool apple_clpc_cluster_is_low_cap(',
         'static void apple_clpc_cluster_step(',
         'static unsigned int apple_clpc_cluster_level(',
         'static unsigned long apple_clpc_idle_step(',
+        'static u64 apple_clpc_cpu_idle_time(',
         'static void apple_clpc_idle_timer_fn(',
         'static void apple_clpc_seed_wake(',
         'static void apple_clpc_gpu_wake_init(',
@@ -392,6 +396,7 @@ def main():
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
+#define IS_BUILTIN(x) 0
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
@@ -540,6 +545,8 @@ struct apple_clpc {
  unsigned int low_power_khz;
  unsigned int low_power_mw;
  unsigned int adapter_gpu_cap_mw;
+ unsigned long thermal_until;
+ bool thermal_held;
  unsigned long power_next, adapter_next;
  void *smc_np;
  unsigned int nr_energy_regs;

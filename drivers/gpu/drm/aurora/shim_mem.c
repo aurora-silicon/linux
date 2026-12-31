@@ -11,6 +11,7 @@
 #include <linux/memcontrol.h>
 #include <linux/mm.h>
 #include <linux/mm_subpage.h>
+#include <linux/module.h>
 #include <linux/page-flags.h>
 #include <linux/percpu.h>
 #include <linux/sched.h>
@@ -78,3 +79,8 @@ void *aurora_memcg_active(void)
 	return NULL;
 #endif
 }
+
+#if defined(CONFIG_KUNIT) && defined(CONFIG_CPU_FREQ)
+/* Rust #[kunit_tests] in shim/clpc.rs calls freq_constraints_init(). */
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
+#endif

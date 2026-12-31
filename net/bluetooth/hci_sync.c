@@ -7825,6 +7825,20 @@ static int hci_acl_create_conn_sync(struct hci_dev *hdev, void *data)
 	if (!hci_conn_valid(hdev, conn) || conn->abort_reason)
 		return -ECANCELED;
 
+	/* Don't page while suspended: hci_resume_dev() would have to wait for
+	 * the page to end, and the Connection Complete event can wake up the
+	 * host. Leave conn alone if it is being aborted, or if the device has
+	 * connected to us in the meantime.
+	 */
+	if (hdev->suspended) {
+		hci_dev_lock(hdev);
+		if (hci_conn_valid(hdev, conn) && !conn->abort_reason &&
+		    (conn->state == BT_OPEN || conn->state == BT_CLOSED))
+			hci_conn_failed(conn, HCI_ERROR_LOCAL_HOST_TERM);
+		hci_dev_unlock(hdev);
+		return -EHOSTDOWN;
+	}
+
 	/* Many controllers disallow HCI Create Connection while it is doing
 	 * HCI Inquiry. So we cancel the Inquiry first before issuing HCI Create
 	 * Connection. This may cause the MGMT discovering state to become false

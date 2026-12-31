@@ -466,6 +466,12 @@ static int centauri_pm_notify(struct notifier_block *nb, unsigned long action,
 	return NOTIFY_DONE;
 }
 
+/* False once a stopped firmware stays stopped: no warm reset, or the restart limit is reached. */
+bool centauri_can_restart(struct centauri *c)
+{
+	return c->warm_reset && !READ_ONCE(c->recover_gave_up);
+}
+
 /*
  * The Wi-Fi code saw a sign of a stopped firmware: an Alpha execution stage other than 2,
  * a command ring the firmware no longer drains, or a command timeout. The worker looks
@@ -473,7 +479,7 @@ static int centauri_pm_notify(struct notifier_block *nb, unsigned long action,
  */
 void centauri_recovery_request(struct centauri *c, const char *why)
 {
-	if (!c->warm_reset || READ_ONCE(c->removing) || READ_ONCE(c->recover_gave_up))
+	if (!centauri_can_restart(c) || READ_ONCE(c->removing))
 		return;
 	if (centauri_queue_recovery(c, 2 * HZ) && c->pdev)
 		dev_warn(&c->pdev->dev, "firmware fault (%s); checking again in 2 s\n", why);
