@@ -1401,6 +1401,8 @@ static const struct apple_isp_hw apple_isp_hw_t8103 = {
 	.power_line_freq = true,
 	.sharpness_ctrl = true,
 	.ae_bias_ctrl = true,
+	.wb_ctrl = true,
+	.lock_3a_ctrl = true,
 	.live_ctrls = true,
 	.fw_idle_ms = 5000,
 };
