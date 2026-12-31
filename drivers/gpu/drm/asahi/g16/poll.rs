@@ -304,7 +304,7 @@ impl Shared {
         self.notify_wedged();
     }
 
-    fn submit_locked(
+    pub(super) fn submit_locked(
         self: &Arc<Self>,
         firmware: &mut Firmware,
         job: Arc<Job>,
@@ -427,7 +427,13 @@ impl Shared {
         let mut done = Completions::new();
         let (accepted, scrubs) = {
             let mut state = self.state.lock();
-            let firmware = state.as_deref_mut().ok_or(ENODEV)?;
+            let Some(firmware) = state.as_deref_mut() else {
+                // The firmware starts after a hibernation: `hib_start` hands the job over.
+                return match &mut *self.hib_jobs.lock() {
+                    Some(waiting) => Ok(waiting.push((job, Ok(())), GFP_NOWAIT)?),
+                    None => Err(ENODEV),
+                };
+            };
             let res = self.submit_locked(firmware, job, &mut done);
             let allow_stage = firmware.recovery.failed().is_none()
                 && !firmware.engine.frozen

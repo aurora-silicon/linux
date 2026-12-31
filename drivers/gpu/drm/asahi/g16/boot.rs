@@ -617,6 +617,11 @@ impl Session {
         read(&self.regs).map(Some)
     }
 
+    /// Whether the last start switched PMGR automatic power management on.
+    pub(crate) fn auto_pm_enabled(&self) -> bool {
+        self.auto_pm_enabled
+    }
+
     /// Whether the boot power policy sent in [`run`] lets the firmware power the GPU off on its
     /// own while idle. False while the firmware holds the GPU powered, so it cannot cycle power
     /// between commands. A retained genpd vote keeps the target active; automatic mode, where
