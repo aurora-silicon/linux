@@ -633,7 +633,7 @@ pub(crate) enum RecoverAdvice {
     /// enclave refused the bag with it.
     RecordedStoreRefused,
     /// An unrecorded bag the 13.5 store made, refused by the variant-5 store:
-    /// an M2 Pro/Max enrolled on 26.2 or earlier, then updated.
+    /// an M2 Pro/Max enrolled on 26.3 or earlier, then updated.
     MadeBySepos13,
     /// The 13.5 store on a warm-registration Mac refused a bag whose UUID was
     /// read back (the #7798 fallback, or the variant-5 store): worth a report.
@@ -3410,7 +3410,7 @@ impl SepData {
             ),
             RecoverAdvice::MadeBySepos13 => dev_err_ratelimited!(
                 self.dev,
-                "identity keybag: the keybag was made by the 13.5 key store, but this enclave speaks variant 5; if macOS was updated past 26.2, start Touch ID over (install-aurora-sep.sh --reset-touchid) and enrol again\n"
+                "identity keybag: the keybag was made by the 13.5 key store, but this enclave speaks variant 5; if macOS was updated past 26.3, start Touch ID over (install-aurora-sep.sh --reset-touchid) and enrol again\n"
             ),
             RecoverAdvice::ReportFallback => dev_err_ratelimited!(
                 self.dev,
