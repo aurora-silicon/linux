@@ -3,14 +3,13 @@ Date:		December 2026
 Contact:	dri-devel@lists.freedesktop.org
 Description:
 		Read-only snapshot of drm_aurora memory accounting on GPUs
-		with private shmem reclaim (Classic G15/G16 and SKSM
-		HAL200/HAL300). Each line contains a key and a
+		with private shmem reclaim. Each line contains a key and a
 		decimal byte count separated by a space. Ignore unknown
 		keys. Reads of different counters can race with allocations.
 
 		limit and client_limit are the aggregate and per-file
-		ceilings reported by GET_INFO. The device allows seven
-		eighths of RAM. A single file leaves another 1/32 of RAM
+		ceilings reported by GET_INFO. By default the device allows
+		seven eighths of RAM. A single file leaves another 1/32 of RAM
 		for other clients. An idle object retains its commitment until
 		it is freed. Actual allocations also depend on available
 		memory and the requesting task's memory cgroup.
@@ -31,3 +30,26 @@ Description:
 		Aliases, partial unmaps and rebindings can make these
 		cumulative counts differ. Releasing DMA backing preserves
 		contents and need not immediately free physical RAM.
+
+What:		/sys/class/drm/card*/device/gpu_mem_limits_pct
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Owner-only control of commitment ceilings on drm_aurora GPUs
+		with private shmem reclaim. Read or write "default" for the
+		original byte limits, or a device percentage followed by one
+		space and a per-file percentage. Each is one or two decimal
+		digits in the range 1 to 99. Percentages are shares of system
+		RAM at probe, rounded down to bytes. The device ceiling cannot
+		exceed the default. The gap between ceilings must leave at
+		least the default reserve for other files (1/32 of RAM).
+
+		For example, "80 70" limits the device to 80% and each open
+		DRM file to 70%. Both limits take effect together for new
+		charges, including on already open files. Invalid writes
+		change neither limit. Existing commitments remain charged
+		until released, even if they exceed the new limits.
+
+		Read gpu_memory or query DRM_IOCTL_AURORA_GET_INFO again for
+		the effective byte limits. This control does not change the
+		fixed pin limits, physical headroom checks or reclaim policy.

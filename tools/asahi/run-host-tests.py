@@ -1172,7 +1172,9 @@ ASAHI_TESTS = {
                                    'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring',
                                    'early-empty-retire', 'no-compute-recheck',
                                    'ignore-overlap-flag', 'pick-dependent-render',
-                                   'keep-recheck-on-stop', 'keep-pmp-floor-on-failure'), out()),
+                                   'keep-recheck-on-stop', 'keep-pmp-floor-on-failure',
+                                   'charge-stopped-compute', 'charge-stopped-render',
+                                   'drop-ended-compute', 'drop-ended-render'), out()),
     'g15-boot-filled-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-cluster-layout-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g15-display-order-tests.py': [([], PASS)],
@@ -1877,6 +1879,11 @@ ASAHI_TESTS = {
                                    'spill-other-board', 'drop-soc-die-passive',
                                    'drop-soc-die-hot', 'wrong-soc-die-limits',
                                    'inverted-soc-die-limits'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't8103-j313-hwmon-rails-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-gpu-rail', 'wrong-gpu-label',
+                                   'drop-memory-rail', 'duplicate-key',
+                                   'include-static-budget', 'spill-other-board'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8132-air-pmp-dt-tests.py': [(['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('disable-pmp', 'disable-dcp', 'disable-request'),
@@ -2726,7 +2733,9 @@ def run(job, timeout, git_dir=None):
         ok = rc == 0
         why = '' if ok else died(rc) or f'exit {rc}'
     else:
-        ok = rc not in (0, 'timeout') and KILL_SIGN.search(text) and not BROKEN_SIGN.search(text)
+        # SIGKILL is an infrastructure failure even if a partial log contains a failure marker.
+        ok = (rc not in (0, 'timeout', -signal.SIGKILL) and KILL_SIGN.search(text)
+              and not BROKEN_SIGN.search(text))
         why = '' if ok else (f'mutant survived (exit {rc})' if rc == 0 else died(rc) or f'exit {rc} without a control failure')
     return label, bool(ok), why, took, d / 'log'
 
@@ -2817,8 +2826,12 @@ def run_all(args, work):
                        check=True, stdout=subprocess.DEVNULL)
         dtc = build / 'scripts/dtc/dtc'
     todo = jobs(work, conf.resolve(), dtc.resolve())
-    if args.only:
+    if args.only is not None:
+        if not args.only.strip():
+            sys.exit('--only requires a non-empty test-name substring')
         todo = [j for j in todo if args.only in j[0]]
+        if not todo:
+            sys.exit(f'no host-test jobs match --only {args.only!r}')
     git_dir = git_retry(work)
     print(f'{len(todo)} runs, {args.jobs} at a time, logs in {work}', flush=True)
     failed = []

@@ -136,7 +136,7 @@ brcmf_fil_cmd_data(struct brcmf_if *ifp, u32 cmd, void *data, u32 len, bool set,
 			  fwerr);
 		err = -EBADE;
 	}
-	if (ifp->fwil_fwerr)
+	if (!fwerr_out && ifp->fwil_fwerr)
 		return fwerr < 0 ? fwerr : err;
 
 	return err;
@@ -250,12 +250,15 @@ brcmf_fil_iovar_data_set(struct brcmf_if *ifp, const char *name, const void *dat
 BRCMF_EXPORT_SYMBOL_GPL(brcmf_fil_iovar_data_set);
 
 s32
-brcmf_fil_iovar_data_get(struct brcmf_if *ifp, const char *name, void *data,
-			 u32 len)
+brcmf_fil_iovar_data_get_fwerr(struct brcmf_if *ifp, const char *name,
+			       void *data, u32 len, s32 *fwerr_out)
 {
 	struct brcmf_pub *drvr = ifp->drvr;
 	s32 err;
 	u32 buflen;
+
+	if (fwerr_out)
+		*fwerr_out = 0;
 
 	mutex_lock(&drvr->proto_block);
 
@@ -283,6 +286,8 @@ brcmf_fil_iovar_data_get(struct brcmf_if *ifp, const char *name, void *data,
 					brcmf_dbg(FIL, "Failed: error=%d\n",
 						  err);
 				} else {
+					if (fwerr_out)
+						*fwerr_out = fwerr;
 					if (fwerr) {
 						brcmf_dbg(FIL,
 							  "Firmware error: %s (%d)\n",
@@ -292,7 +297,7 @@ brcmf_fil_iovar_data_get(struct brcmf_if *ifp, const char *name, void *data,
 							  fwerr);
 						err = -EBADE;
 					}
-					if (ifp->fwil_fwerr)
+					if (!fwerr_out && ifp->fwil_fwerr)
 						err = fwerr < 0 ? fwerr : err;
 				}
 			}
@@ -308,7 +313,7 @@ brcmf_fil_iovar_data_get(struct brcmf_if *ifp, const char *name, void *data,
 		} else {
 			err = brcmf_fil_cmd_data(ifp, BRCMF_C_GET_VAR,
 						 drvr->proto_buf, buflen,
-						 false, NULL);
+						 false, fwerr_out);
 			if (err == 0 && len)
 				memcpy(data, drvr->proto_buf, len);
 		}
@@ -326,6 +331,13 @@ brcmf_fil_iovar_data_get(struct brcmf_if *ifp, const char *name, void *data,
 
 	mutex_unlock(&drvr->proto_block);
 	return err;
+}
+
+s32
+brcmf_fil_iovar_data_get(struct brcmf_if *ifp, const char *name, void *data,
+			 u32 len)
+{
+	return brcmf_fil_iovar_data_get_fwerr(ifp, name, data, len, NULL);
 }
 BRCMF_EXPORT_SYMBOL_GPL(brcmf_fil_iovar_data_get);
 
@@ -671,6 +683,11 @@ static int brcmf_fwil_test_query_dcmd(struct brcmf_pub *drvr, int ifidx,
 	st->calls++;
 	if (st->write_fwerr)
 		*fwerr = st->fwerr;
+	if (!st->ret && st->reply_len) {
+		u32 copy = min_t(u32, len, st->reply_len);
+
+		memcpy(buf, st->reply, copy);
+	}
 	return st->ret;
 }
 
@@ -1077,6 +1094,88 @@ static void brcmf_fwil_test_invalid_names_bsscfg_and_null_data(struct kunit *tes
 	KUNIT_EXPECT_EQ(test, st.calls, 0U);
 }
 
+static void brcmf_fwil_test_iovar_get_fwerr(struct kunit *test)
+{
+	static const s32 colliding_bcme[] = {
+		-5, -9, -12, -14, -19, -22, -23, -52,
+	};
+	struct brcmf_fwil_test_state st = {
+		.write_fwerr = true,
+	};
+	struct brcmf_proto proto = {
+		.query_dcmd = brcmf_fwil_test_query_dcmd,
+	};
+	struct brcmf_bus bus_if = { .state = BRCMF_BUS_UP };
+	struct brcmf_pub *drvr;
+	struct brcmf_if ifp = {};
+	int use_len;
+	size_t i;
+
+	drvr = brcmf_fwil_test_alloc_drvr(test, &bus_if, &proto);
+	proto.pd = &st;
+	ifp.drvr = drvr;
+
+	for (use_len = 0; use_len < 2; use_len++) {
+		u32 val;
+		s32 err, fwerr;
+
+		proto.query_dcmd_len = use_len ?
+				       brcmf_fwil_test_query_dcmd_len : NULL;
+
+		/* Transport error must leave fwerr == 0 even if proto sets *fwerr. */
+		st.ret = -EBUSY;
+		st.fwerr = -14;
+		fwerr = -99;
+		val = 0;
+		err = brcmf_fil_iovar_int_get_fwerr(&ifp, "mfp", &val, &fwerr);
+		KUNIT_EXPECT_EQ(test, err, -EBUSY);
+		KUNIT_EXPECT_EQ(test, fwerr, 0);
+
+		/* Transport -EBADE keeps fwerr == 0 so callers distinguish it from firmware. */
+		st.ret = -EBADE;
+		st.fwerr = -14;
+		fwerr = -99;
+		err = brcmf_fil_iovar_int_get_fwerr(&ifp, "mfp", &val, &fwerr);
+		KUNIT_EXPECT_EQ(test, err, -EBADE);
+		KUNIT_EXPECT_EQ(test, fwerr, 0);
+
+		/* Colliding BCME_* firmware errors report err == -EBADE and exact fwerr. */
+		st.ret = 0;
+		for (i = 0; i < ARRAY_SIZE(colliding_bcme); i++) {
+			st.fwerr = colliding_bcme[i];
+			fwerr = 0;
+			ifp.fwil_fwerr = true;
+			err = brcmf_fil_iovar_int_get_fwerr(&ifp, "mfp", &val,
+							    &fwerr);
+			ifp.fwil_fwerr = false;
+			KUNIT_EXPECT_EQ(test, err, -EBADE);
+			KUNIT_EXPECT_EQ(test, fwerr, colliding_bcme[i]);
+		}
+
+		/* Positive firmware status reports err == -EBADE and preserves fwerr. */
+		st.fwerr = 7;
+		fwerr = 0;
+		err = brcmf_fil_iovar_int_get_fwerr(&ifp, "mfp", &val, &fwerr);
+		KUNIT_EXPECT_EQ(test, err, -EBADE);
+		KUNIT_EXPECT_EQ(test, fwerr, 7);
+
+		/* Success decodes little-endian u32 (and zeroes short tail on query_dcmd_len). */
+		st.fwerr = 0;
+		st.reply[0] = 0x34;
+		st.reply[1] = 0x12;
+		st.reply[2] = 0x00;
+		st.reply[3] = 0x00;
+		st.reply_len = use_len ? 2 : 4;
+		st.received = 2;
+		val = 0xffffffffU;
+		fwerr = -99;
+		err = brcmf_fil_iovar_int_get_fwerr(&ifp, "mfp", &val, &fwerr);
+		KUNIT_EXPECT_EQ(test, err, 0);
+		KUNIT_EXPECT_EQ(test, fwerr, 0);
+		KUNIT_EXPECT_EQ(test, val, 0x1234U);
+	}
+}
+
 static struct kunit_case brcmf_fwil_test_cases[] = {
 	KUNIT_CASE(brcmf_fwil_test_transport_error_with_fwerr),
 	KUNIT_CASE(brcmf_fwil_test_iovar_overflow_and_null),
@@ -1086,6 +1185,7 @@ static struct kunit_case brcmf_fwil_test_cases[] = {
 	KUNIT_CASE(brcmf_fwil_test_short_reply_zeroes_tail),
 	KUNIT_CASE(brcmf_fwil_test_positive_fwerr_and_oversize_dcmd),
 	KUNIT_CASE(brcmf_fwil_test_invalid_names_bsscfg_and_null_data),
+	KUNIT_CASE(brcmf_fwil_test_iovar_get_fwerr),
 	{}
 };
 

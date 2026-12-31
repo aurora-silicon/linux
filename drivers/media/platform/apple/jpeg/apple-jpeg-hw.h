@@ -78,6 +78,7 @@
 #define AJ_DEC_RIGHT_SAMPLES		0x10
 #define AJ_DEC_BOTTOM_SAMPLES		0x14
 #define AJ_DEC_SCALE			0x18
+#define  AJ_DEC_SCALE_MAX_SHIFT		3	/* 1/1, 1/2, 1/4, 1/8 */
 #define AJ_DEC_PIXEL_FORMAT		0x1c
 #define  AJ_DEC_FMT_444			0	/* Y plane, CbCr plane */
 #define  AJ_DEC_FMT_422			1
@@ -88,6 +89,7 @@
 #define  AJ_DEC_RGBA_ORDER_BGRA		0	/* B, G, R, A in memory */
 #define  AJ_DEC_RGBA_ORDER_RGBA		1	/* R, G, B, A in memory */
 #define AJ_DEC_RGBA_ALPHA		0x28
+#define AJ_DEC_PLANAR_CHROMA_HALVING	0x2c
 #define AJ_JPEG_IO_FLAGS		0x1000
 #define  AJ_IO_FLAGS_ORDER		(BIT(4) | BIT(5))
 #define  AJ_IO_FLAGS_422		1
@@ -213,6 +215,16 @@ enum apple_jpeg_pixel_format {
 static inline bool apple_jpeg_has_rgb(const struct apple_jpeg_reg_layout *layout)
 {
 	return layout && !layout->t6050_job;
+}
+
+static inline bool apple_jpeg_has_dec_scale(const struct apple_jpeg_reg_layout *layout)
+{
+	return layout && !layout->t6050_job;
+}
+
+static inline u32 apple_jpeg_scaled_dim(u32 dim, u8 scale_shift)
+{
+	return dim ? ((dim - 1) >> scale_shift) + 1 : 0;
 }
 
 static inline bool apple_jpeg_pixfmt_is_rgb(enum apple_jpeg_pixel_format fmt)
@@ -406,6 +418,7 @@ struct apple_jpeg_dec_job {
 	enum apple_jpeg_subsampling coded;	/* the JPEG's sampling */
 	enum apple_jpeg_subsampling out;	/* the raw output's (YUV planar) */
 	enum apple_jpeg_pixel_format pixfmt;
+	u8 scale_shift;		/* 0: 1/1, 1: 1/2, 2: 1/4, 3: 1/8 */
 	u8 alpha;		/* constant alpha byte for ABGR32/RGBA32 */
 	u64 input;
 	u32 input_size;		/* the whole input buffer, not just the payload */
@@ -443,8 +456,15 @@ struct apple_jpeg_dec_header {
 };
 
 int apple_jpeg_parse_header(void *buf, size_t len, struct apple_jpeg_dec_header *hdr);
+void apple_jpeg_dec_layout_scaled(u32 width, u32 height,
+				  enum apple_jpeg_subsampling coded,
+				  enum apple_jpeg_subsampling out, u8 scale_shift,
+				  struct apple_jpeg_dec_layout *l);
 void apple_jpeg_dec_layout(u32 width, u32 height, enum apple_jpeg_subsampling coded,
 			   enum apple_jpeg_subsampling out, struct apple_jpeg_dec_layout *l);
+void apple_jpeg_dec_rgb_layout_scaled(u32 width, u32 height,
+				      enum apple_jpeg_subsampling coded, u8 scale_shift,
+				      struct apple_jpeg_dec_layout *l);
 void apple_jpeg_dec_rgb_layout(u32 width, u32 height, enum apple_jpeg_subsampling coded,
 			       struct apple_jpeg_dec_layout *l);
 bool apple_jpeg_can_decode(const struct apple_jpeg_variant *variant,
@@ -479,6 +499,10 @@ void aj_kunit_fill_coded(const struct apple_jpeg *jpeg,
 			 struct v4l2_pix_format_mplane *dst,
 			 const struct v4l2_pix_format_mplane *src, u32 keep);
 void aj_kunit_dec_fill_cap(const struct apple_jpeg_ctx *ctx,
+			   struct v4l2_pix_format_mplane *pix);
+int aj_kunit_dec_try_fmt_cap(struct apple_jpeg_ctx *ctx,
+			     struct v4l2_pix_format_mplane *pix);
+int aj_kunit_dec_s_fmt_cap(struct apple_jpeg_ctx *ctx,
 			   struct v4l2_pix_format_mplane *pix);
 int aj_streamoff(struct file *file, void *priv, enum v4l2_buf_type type);
 struct apple_jpeg_ctx *aj_kunit_start_job(struct apple_jpeg *jpeg, struct file *file,

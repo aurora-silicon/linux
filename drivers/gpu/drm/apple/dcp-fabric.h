@@ -186,6 +186,7 @@ void dcp_fabric_pmp_start(struct apple_dcp *dcp);
 int dcp_pmp_entry_request(const struct device_node *entry, bool on);
 #endif
 void dcp_fabric_hdmi_resume(struct apple_dcp *dcp);
+void dcp_hdmi_replay_plug(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_reinit(struct apple_dcp *dcp, const char *why);
 int dcp_fabric_hdmi_retry(struct apple_dcp *dcp);
 void dcp_dp2hdmi_record_edge(struct apple_dcp *dcp);
@@ -205,7 +206,5 @@ int dcp_ext_idle_wake(struct apple_dcp *dcp);
 void dcp_ext_idle_kick(struct apple_dcp *dcp);
 bool dcp_is_external_h17p(const struct apple_dcp *dcp);
 bool dcp_is_retained_external(struct apple_dcp *dcp);
-
-int dcp_typec_test_link(struct platform_device *pdev, bool enabled);
 
 #endif /* __APPLE_DCP_FABRIC_H__ */

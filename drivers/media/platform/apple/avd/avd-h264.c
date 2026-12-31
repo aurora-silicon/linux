@@ -621,6 +621,17 @@ static bool avd_h264_ref_is_intra(struct avd_ctx *ctx, struct vb2_buffer *vb,
 	return valid;
 }
 
+VISIBLE_IF_KUNIT u32
+avd_h264_dblk_inst(const struct v4l2_ctrl_h264_slice_params *sl)
+{
+	return AVD_OP_DBLK |
+	       AVD_OP_DBLK_FLAG_FULL_EN(sl->disable_deblocking_filter_idc == 0) |
+	       AVD_OP_DBLK_FLAG_EN(sl->disable_deblocking_filter_idc != 1) |
+	       AVD_OP_DBLK_OFF1(sl->slice_beta_offset_div2) |
+	       AVD_OP_DBLK_OFF0(sl->slice_alpha_c0_offset_div2);
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_h264_dblk_inst);
+
 static void stream_slice_data(struct avd_ctx *ctx, struct avd_h264_run *run,
 			      dma_addr_t data_dma, u32 data_len, u8 bit_off)
 {
@@ -659,14 +670,7 @@ static void stream_slice_data(struct avd_ctx *ctx, struct avd_h264_run *run,
 				       sl->slice_qp_delta),
 	     "slc_a70_cmd_quant_param");
 
-	push(AVD_OP_DBLK |
-		     AVD_OP_DBLK_FLAG_FULL_EN(
-			     sl->disable_deblocking_filter_idc == 0) |
-		     AVD_OP_DBLK_FLAG_EN(sl->disable_deblocking_filter_idc !=
-					 1) |
-		     AVD_OP_DBLK_OFF1(sl->slice_beta_offset_div2) |
-		     AVD_OP_DBLK_OFF0(sl->slice_alpha_c0_offset_div2),
-	     "slc_a74_cmd_deblocking_filter");
+	push(avd_h264_dblk_inst(sl), "slc_a74_cmd_deblocking_filter");
 
 	if (sl->slice_type == V4L2_H264_SLICE_TYPE_P ||
 	    sl->slice_type == V4L2_H264_SLICE_TYPE_B) {
@@ -2200,12 +2204,7 @@ static int avd_h264_t6040_fill_slice(struct avd_ctx *ctx,
 			   AVD_OP_QP |
 			   AVD_OP_QP_VAL(26 + pps->pic_init_qp_minus26 +
 					 sl->slice_qp_delta));
-	avd_t6040_put_le32(dst_sl, 0x394,
-			   AVD_OP_DBLK |
-			   AVD_OP_DBLK_FLAG_FULL_EN(sl->disable_deblocking_filter_idc == 0) |
-			   AVD_OP_DBLK_FLAG_EN(sl->disable_deblocking_filter_idc != 1) |
-			   AVD_OP_DBLK_OFF1(sl->slice_beta_offset_div2) |
-			   AVD_OP_DBLK_OFF0(sl->slice_alpha_c0_offset_div2));
+	avd_t6040_put_le32(dst_sl, 0x394, avd_h264_dblk_inst(sl));
 
 	if (b_slice && !col_intra) {
 		dma_addr_t mv_color_addr = run->addresses.mv_color;

@@ -227,9 +227,11 @@
 		 * triplet; the middle key is listed, as on M3: under load it
 		 * tracks the PMP's die hotspot within about 2 C, while the
 		 * first key reads 8-11 C lower. E cluster: Te05 Te09 Te0H Te0S;
-		 * P cluster: Tp01 ... Tp1R. The GPU (Tg) keys are left out:
-		 * they hold a fixed placeholder while Linux drives the GPU.
-		 * Keys the running SMC lacks are skipped at probe.
+		 * P cluster: Tp01 ... Tp1R. The GPU die sensors are the
+		 * temperature-Tg0* children in t8132-gpu-temp.dtsi (not in
+		 * this 32-key list); they read a powered-down placeholder
+		 * below 10 C while the GPU is off. Keys the running SMC lacks
+		 * are skipped at probe.
 		 */
 		apple,soc-die-keys = "Te05", "Te09", "Te0H", "Te0S",
 				     "Tp01", "Tp05", "Tp09", "Tp0D", "Tp0V",

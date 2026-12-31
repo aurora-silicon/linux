@@ -45,6 +45,7 @@
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/thermal.h>
+#include <linux/units.h>
 #include <linux/workqueue.h>
 
 #define MAX_LABEL_LENGTH	32
@@ -2048,7 +2049,8 @@ static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 		if (ret)
 			return ret;
 		/* A powered-down sensor or the 1024 C marker is not a temperature. */
-		if (*val == MACSMC_TEMP_NO_DATA_MC ||
+		if (*val < ABSOLUTE_ZERO_MILLICELSIUS ||
+		    *val == MACSMC_TEMP_NO_DATA_MC ||
 		    (sensor->has_no_data_below && *val < sensor->no_data_below))
 			return -ENODATA;
 		break;

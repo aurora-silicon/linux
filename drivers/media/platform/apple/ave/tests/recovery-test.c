@@ -39,6 +39,9 @@ static void init(void)
 	mapping_frees = mapping_unmaps = mapping_detaches = 0;
 	submit_result = 0;
 	test_ctrl_addr = (char *)coproc + regs.ctrl;
+	test_boot_arg_addr = (char *)coproc + regs.boot_arg;
+	power_cycles = power_goes_at = 0;
+	pm_resume_err = 0;
 	ave.dev = &dev;
 	dev.drvdata = &ave;
 	ave.variant = &variant;
@@ -592,6 +595,85 @@ static void session_lifetime(void)
 	ave_sess_destroy(&ctx[0]);
 	assert(freed == 2 && !ave.failed_sessions);
 }
+
+#ifdef TEST_AVE_REAP_FIRST
+/* One ended session, its memory kept, the coprocessor halted and still powered. */
+static struct ave_session *ended_session(void)
+{
+	struct ave_session *sess;
+
+	init();
+	sess = calloc(1, sizeof(*sess));
+	assert(sess);
+	sess->handed = true;
+	sess->hdr.cpu = (void *)1;
+	ctx[0].sess = sess;
+	ave.fw_ever_ran = true;
+	ave.fw_state = AVE_FW_RUNNING;
+	ave_sess_destroy(&ctx[0]);
+	ave.fw_state = AVE_FW_HALTED;
+	*(u32 *)test_boot_arg_addr = 0x10000;
+	mailbox[AVE_MBOX_SCRATCH(0) / 4] = AVE_BOOT_MAGIC;
+	assert(!freed && ave.failed_sessions == sess);
+	return sess;
+}
+
+/* An ended session's memory goes before the next session allocates its own. */
+static void make_room_for_next_session(void)
+{
+	struct ave_session *sess;
+
+	/* The power goes at the third try: freed there, not before. */
+	ended_session();
+	power_goes_at = 2;
+	ave_session_make_room(&ctx[1]);
+	assert(power_cycles == 2 && freed == 1 && !ave.failed_sessions);
+	assert(!dev.refs && ave.fw_state == AVE_FW_HALTED);
+	/* The mailbox is left for the restart, which needs no power cycle more. */
+	assert(mailbox[AVE_MBOX_SCRATCH(0) / 4] == AVE_BOOT_MAGIC);
+	mutex_lock(&ave.hw_lock);
+	assert(!ave_fw_prepare_restart(&ave));
+	mutex_unlock(&ave.hw_lock);
+	assert(!mailbox[AVE_MBOX_SCRATCH(0) / 4] && freed == 1);
+
+	/* Nothing kept: the power is not touched. */
+	power_cycles = 0;
+	ave_session_make_room(&ctx[1]);
+	assert(!power_cycles && !dev.refs);
+
+	/* The power never goes: nothing is freed, no reference leaks. */
+	sess = ended_session();
+	ave_session_make_room(&ctx[1]);
+	assert(power_cycles == AVE_RESTART_TRIES - 1 && !dev.refs);
+	assert(!freed && ave.failed_sessions == sess);
+
+	/* It cannot resume, at first or between two tries. */
+	pm_resume_err = -EIO;
+	ave_session_make_room(&ctx[1]);
+	assert(!freed && !dev.refs && ave.failed_sessions == sess);
+	pm_resume_err = 0;
+
+	/* Another session runs: its memory and the kept one's stay, no cycle. */
+	power_cycles = 0;
+	ave.sessions[0] = &ctx[0];
+	ave.fw_state = AVE_FW_RUNNING;
+	ave_session_make_room(&ctx[1]);
+	assert(!power_cycles && !dev.refs && !freed && ave.failed_sessions == sess);
+	ave.sessions[0] = NULL;
+
+	/* Broken firmware is stopped by its recovery, not here. */
+	ave.fw_state = AVE_FW_BROKEN;
+	ave_session_make_room(&ctx[1]);
+	assert(!power_cycles && !freed && ave.fw_state == AVE_FW_BROKEN);
+
+	/* After that recovery the reset is confirmed here. */
+	ave.fw_state = AVE_FW_RECOVERING;
+	power_goes_at = 1;
+	ave_session_make_room(&ctx[1]);
+	assert(power_cycles == 1 && freed == 1 && !ave.failed_sessions);
+	assert(ave.fw_state == AVE_FW_HALTED && !dev.refs);
+}
+#endif
 
 /* A BOOT_ARG that did not hold its boot value proves nothing: never reap. */
 static void unusable_witness(void)
@@ -1665,6 +1747,10 @@ int main(void)
 	failed_start();
 	strict_6070_recovery();
 	restart_after_scratch_halt();
+#ifdef TEST_AVE_REAP_FIRST
+	make_room_for_next_session();
+	puts("ok: ended sessions' memory freed before the next session allocates");
+#endif
 	buffer_failure();
 	sleep_guarantees();
 	recovery_failures();

@@ -359,6 +359,7 @@ impl Firmware {
                 sksm_clpc_deadline_ns: None,
                 effective: 1,
                 ready: false,
+                cooling_load_active: false,
             },
             GFP_KERNEL,
         )?;

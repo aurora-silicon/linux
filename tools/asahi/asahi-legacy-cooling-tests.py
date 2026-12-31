@@ -304,19 +304,19 @@ def build_rust_harness(cooling_rs_src: str, cooling_c_src: str, gpu_rs_src: str,
     gpu_update = extract_item(gpu_rs_src, '    fn update_globals(&self) {')
     gpu_report = extract_item(gpu_rs_src, '    fn report_clpc_activity(&self) {')
     stats_ch_impl = extract_item(channel_rs_src, 'impl StatsChannel::ver {')
-    chan_poll = extract_item(stats_ch_impl, '    pub(crate) fn poll(&mut self) {')
+    chan_poll = extract_item(stats_ch_impl, '    pub(crate) fn poll(&mut self) -> bool {')
 
     if mutation == 'drop-cooling-unregister':
         assert 'cooling.unregister();' in gpu_shutdown
         gpu_shutdown = gpu_shutdown.replace('cooling.unregister();', 'let _ = cooling;', 1)
 
     if mutation == 'gate-stats-on-export':
-        needle = 'if let Some(gpu) = self.gpu.as_ref() {\n                                gpu.cooling_note_util(util);\n                            }'
+        needle = 'if let Some(gpu) = this.gpu.as_ref() {\n                                    gpu.cooling_note_util(util);\n                                }'
         assert needle in chan_poll
         chan_poll = chan_poll.replace(needle, '', 1)
         chan_poll = chan_poll.replace(
-            'if export {\n                                self.snap.util1.store',
-            'if export {\n                                if let Some(gpu) = self.gpu.as_ref() { gpu.cooling_note_util(util); }\n                                self.snap.util1.store',
+            'if export {\n                                    this.snap.util1.store',
+            'if export {\n                                    if let Some(gpu) = this.gpu.as_ref() { gpu.cooling_note_util(util); }\n                                    this.snap.util1.store',
             1,
         )
 
@@ -347,7 +347,7 @@ def build_rust_harness(cooling_rs_src: str, cooling_c_src: str, gpu_rs_src: str,
     pstate_unconditional = (
         'gpu.cooling_note_pstate(*pstate);' in chan_poll
         and chan_poll.index('gpu.cooling_note_pstate(*pstate);')
-        < chan_poll.index('self.snap.pstate.store(*pstate')
+        < chan_poll.index('this.snap.pstate.store(*pstate')
     )
     c_guards_ok = (
         '#if IS_ENABLED(CONFIG_THERMAL)' in cooling_c_src

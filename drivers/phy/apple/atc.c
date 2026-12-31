@@ -6107,6 +6107,22 @@ static void atcphy_cio_pds_off(struct apple_atcphy *atcphy)
 		pm_runtime_put_sync(pds->pd_devs[i - 1]);
 }
 
+/*
+ * A DCP whose firmware runs through a sleep keeps driving the DP PHY, and has put
+ * the PHY on the wakeup path (dcp_sleep_hold_phys()). That keeps a power domain on
+ * that hangs on the PHY's device itself. These hang on devices of their own, which
+ * nothing else marks.
+ */
+static void atcphy_cio_pds_hold_awake(struct apple_atcphy *atcphy)
+{
+	struct dev_pm_domain_list *pds = atcphy->cio_pds;
+
+	if (!pds || !device_awake_path(atcphy->dev))
+		return;
+	for (unsigned int i = 0; i < pds->num_pds; i++)
+		device_set_awake_path(pds->pd_devs[i]);
+}
+
 /* The power and reset block as its power-up leaves it, with its domains on */
 static bool atcphy_cio_idle(struct apple_atcphy *atcphy)
 {
@@ -10308,6 +10324,7 @@ static int atcphy_suspend(struct device *dev)
 {
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
 
+	atcphy_cio_pds_hold_awake(atcphy);
 	if (atcphy->hw->gen != ATCPHY_GENERATION_T8132 || !atcphy->t8132_ss) {
 		guard(mutex)(&atcphy->lock);
 		atcphy->pd_hold_sleep = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
@@ -10711,6 +10728,7 @@ static const struct atcphy_hw atcphy_hw_t8140 = {
 static const struct atcphy_hw atcphy_hw_t8142 = {
 	.configure_post_tunable = atcphy_configure_post_tunable_all_modes,
 	.gen = ATCPHY_GENERATION_T8122,
+	.no_ss_device = true,
 	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
 	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
 	.pipe_mux_clk = PIPEHANDLER_MUX_CTRL_CLK_T8142,

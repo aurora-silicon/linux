@@ -1486,6 +1486,8 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_resume(struct device *dev)
 		tipd_usb_wake(tps, false);
 		err = tipd_resume(tps);
 	} else {
+		/* Not woken: still drop the wake arm and start the poll again. */
+		tipd_resume_events(tps);
 		/* It can't say whether a cable came or went. */
 		apple_sleep_plug_changed(dev);
 	}

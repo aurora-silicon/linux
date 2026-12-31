@@ -140,9 +140,11 @@ struct apple_scaler_ctx {
 	struct v4l2_pix_format_mplane src;	/* OUTPUT queue */
 	struct v4l2_pix_format_mplane dst;	/* CAPTURE queue */
 	/*
-	 * The CAPTURE colorimetry asked for (an RGB -> YUV conversion target),
-	 * whichever queue is set first.
+	 * The CAPTURE colorimetry asked for (an RGB -> YUV target or explicit
+	 * V4L2_PIX_FMT_FLAG_SET_CSC override on direct-MMIO), whichever queue
+	 * is set first.
 	 */
+	bool dst_csc_req;
 	u32 dst_ycbcr_req, dst_quant_req;
 	u32 dst_width_req, dst_height_req;
 	u32 sequence;
@@ -523,15 +525,26 @@ static void asc_device_run(void *priv)
 		asc_finish(asc, ctx, ret);
 		return;
 	}
-	if (job.src.fmt->yuv != job.dst.fmt->yuv) {
-		const struct v4l2_pix_format_mplane *y = job.src.fmt->yuv ? &ctx->src : &ctx->dst;
+	{
+		struct asc_csc_desc sdesc = {
+			.yuv = job.src.fmt->yuv,
+			.enc = ctx->src.ycbcr_enc,
+			.quant = ctx->src.quantization,
+		};
+		struct asc_csc_desc ddesc = {
+			.yuv = job.dst.fmt->yuv,
+			.enc = ctx->dst.ycbcr_enc,
+			.quant = ctx->dst.quantization,
+		};
 
-		ret = asc_csc_compute(y->ycbcr_enc, y->quantization, job.src.fmt->yuv, &csc);
-		if (ret) {
-			asc_finish(asc, ctx, ret);
-			return;
+		if (asc_csc_needed(&sdesc, &ddesc)) {
+			ret = asc_csc_compute_pair(&sdesc, &ddesc, &csc);
+			if (ret) {
+				asc_finish(asc, ctx, ret);
+				return;
+			}
+			job.csc = &csc;
 		}
-		job.csc = &csc;
 	}
 
 	spin_lock_irqsave(&asc->hw_lock, flags);
@@ -668,11 +681,33 @@ static void asc_preserve_msr23_stride(struct v4l2_pix_format_mplane *pix,
 	}
 }
 
+static bool asc_ycbcr_enc_ok(u32 enc)
+{
+	switch (enc) {
+	case V4L2_YCBCR_ENC_601:
+	case V4L2_YCBCR_ENC_709:
+	case V4L2_YCBCR_ENC_XV601:
+	case V4L2_YCBCR_ENC_XV709:
+	case V4L2_YCBCR_ENC_BT2020:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool asc_quant_ok(u32 quant)
+{
+	return quant == V4L2_QUANTIZATION_FULL_RANGE ||
+	       quant == V4L2_QUANTIZATION_LIM_RANGE;
+}
+
 static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplane *pix,
 		    const struct v4l2_pix_format_mplane *ref, u32 default_fourcc)
 {
 	const struct asc_format *f = asc_find_format(pix->pixelformat);
 	const struct asc_format *rf = ref ? asc_find_format(ref->pixelformat) : NULL;
+	bool mmio_csc = !asc->variant->fw_fronted &&
+			(!ref || (pix->flags & V4L2_PIX_FMT_FLAG_SET_CSC));
 	u32 w = pix->width, h = pix->height;
 	struct v4l2_pix_format_mplane in = *pix;
 
@@ -733,23 +768,46 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 		pix->xfer_func = in.xfer_func;
 	}
 	if (f->yuv) {
-		pix->ycbcr_enc = in.ycbcr_enc;
-		if (rf && rf->yuv)
-			pix->ycbcr_enc = ref->ycbcr_enc;
-		if (pix->ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
-			pix->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
-		/* Only the encodings the matrix can express. */
-		if (pix->ycbcr_enc != V4L2_YCBCR_ENC_601 && pix->ycbcr_enc != V4L2_YCBCR_ENC_709 &&
-		    pix->ycbcr_enc != V4L2_YCBCR_ENC_BT2020)
-			pix->ycbcr_enc = V4L2_YCBCR_ENC_709;
-		pix->quantization = in.quantization;
-		if (rf && rf->yuv)
-			pix->quantization = ref->quantization;
-		if (pix->quantization == V4L2_QUANTIZATION_DEFAULT)
-			pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
+		u32 def_enc = (rf && rf->yuv) ? ref->ycbcr_enc :
+			      V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
+		u32 def_quant;
+
+		if (!asc_ycbcr_enc_ok(def_enc))
+			def_enc = V4L2_YCBCR_ENC_709;
+		if (asc->variant->fw_fronted) {
+			pix->ycbcr_enc = (rf && rf->yuv) ? ref->ycbcr_enc : in.ycbcr_enc;
+			if (pix->ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
+				pix->ycbcr_enc = def_enc;
+			if (!asc_ycbcr_enc_ok(pix->ycbcr_enc))
+				pix->ycbcr_enc = V4L2_YCBCR_ENC_709;
+		} else if (mmio_csc && asc_ycbcr_enc_ok(in.ycbcr_enc)) {
+			pix->ycbcr_enc = in.ycbcr_enc;
+		} else {
+			pix->ycbcr_enc = def_enc;
+		}
+
+		def_quant = (rf && rf->yuv && asc_quant_ok(ref->quantization)) ?
+			    ref->quantization :
+			    V4L2_MAP_QUANTIZATION_DEFAULT(false, pix->colorspace, pix->ycbcr_enc);
+		if (asc->variant->fw_fronted) {
+			pix->quantization = (rf && rf->yuv) ? ref->quantization : in.quantization;
+			if (!asc_quant_ok(pix->quantization))
+				pix->quantization = def_quant;
+		} else if (mmio_csc && asc_quant_ok(in.quantization)) {
+			pix->quantization = in.quantization;
+		} else {
+			pix->quantization = def_quant;
+		}
 	} else {
+		u32 def_quant = (!asc->variant->fw_fronted && rf && !rf->yuv &&
+				 asc_quant_ok(ref->quantization)) ?
+				ref->quantization : V4L2_QUANTIZATION_FULL_RANGE;
+
 		pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
-		pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+		if (mmio_csc && asc_quant_ok(in.quantization))
+			pix->quantization = in.quantization;
+		else
+			pix->quantization = def_quant;
 	}
 	if (pix->xfer_func == V4L2_XFER_FUNC_DEFAULT)
 		pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
@@ -821,6 +879,11 @@ static int asc_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 			continue;
 		if (n++ == f->index) {
 			f->pixelformat = fmt->fourcc;
+			if (!asc->variant->fw_fronted && V4L2_TYPE_IS_CAPTURE(f->type)) {
+				f->flags |= V4L2_FMT_FLAG_CSC_QUANTIZATION;
+				if (fmt->yuv)
+					f->flags |= V4L2_FMT_FLAG_CSC_YCBCR_ENC;
+			}
 			return 0;
 		}
 	}
@@ -873,6 +936,7 @@ static int asc_try_fmt_pair(const struct apple_scaler_ctx *ctx,
 	 * The old OUTPUT may have supplied different bounds or colorimetry.
 	 */
 	*dst = ctx->dst;
+	dst->flags = ctx->dst_csc_req ? V4L2_PIX_FMT_FLAG_SET_CSC : 0;
 	dst->ycbcr_enc = ctx->dst_ycbcr_req;
 	dst->quantization = ctx->dst_quant_req;
 	if (!ctx->asc->variant->fw_fronted) {
@@ -937,8 +1001,19 @@ static int asc_s_fmt_cap_ctx(struct apple_scaler_ctx *ctx, struct v4l2_format *f
 	ret = asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ABGR32);
 	if (ret)
 		return ret;
-	ctx->dst_ycbcr_req = req.ycbcr_enc;
-	ctx->dst_quant_req = req.quantization;
+	if (ctx->asc->variant->fw_fronted) {
+		ctx->dst_csc_req = false;
+		ctx->dst_ycbcr_req = req.ycbcr_enc;
+		ctx->dst_quant_req = req.quantization;
+	} else if (req.flags & V4L2_PIX_FMT_FLAG_SET_CSC) {
+		ctx->dst_csc_req = true;
+		ctx->dst_ycbcr_req = req.ycbcr_enc;
+		ctx->dst_quant_req = req.quantization;
+	} else {
+		ctx->dst_csc_req = false;
+		ctx->dst_ycbcr_req = V4L2_YCBCR_ENC_DEFAULT;
+		ctx->dst_quant_req = V4L2_QUANTIZATION_DEFAULT;
+	}
 	ctx->dst_width_req = req.width;
 	ctx->dst_height_req = req.height;
 	spin_lock(&ctx->sel_lock);
@@ -1442,8 +1517,8 @@ static int asc_open(struct file *file)
 	asc_fill(ctx->asc, &ctx->src, NULL, V4L2_PIX_FMT_NV12M);
 	ctx->dst.width = 1920;
 	ctx->dst.height = 1080;
-	ctx->dst.pixelformat = V4L2_PIX_FMT_ABGR32;
-	asc_fill(ctx->asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ABGR32);
+	ctx->dst.pixelformat = V4L2_PIX_FMT_NV12M;
+	asc_fill(ctx->asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_NV12M);
 	ctx->crop = asc_full_rect(&ctx->src);
 	ctx->compose = asc_full_rect(&ctx->dst);
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
@@ -2236,9 +2311,15 @@ static void msr23_pic(struct msr23_pic *p, const struct v4l2_pix_format_mplane *
 
 static enum v4l2_ycbcr_encoding msr23_enc(const struct v4l2_pix_format_mplane *f)
 {
-	if (f->ycbcr_enc == V4L2_YCBCR_ENC_601 || f->ycbcr_enc == V4L2_YCBCR_ENC_BT2020)
-		return f->ycbcr_enc;
-	return V4L2_YCBCR_ENC_709;
+	switch (f->ycbcr_enc) {
+	case V4L2_YCBCR_ENC_601:
+	case V4L2_YCBCR_ENC_XV601:
+		return V4L2_YCBCR_ENC_601;
+	case V4L2_YCBCR_ENC_BT2020:
+		return V4L2_YCBCR_ENC_BT2020;
+	default:
+		return V4L2_YCBCR_ENC_709;
+	}
 }
 
 static bool msr23_full(const struct v4l2_pix_format_mplane *f)

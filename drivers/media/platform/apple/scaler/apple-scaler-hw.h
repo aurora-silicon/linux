@@ -76,12 +76,25 @@ struct asc_csc {
 };
 
 /**
+ * struct asc_csc_desc - colour space and range of one side of a conversion
+ * @yuv: true for Y'CbCr, false for R'G'B'
+ * @enc: Y'CbCr matrix encoding (ignored when @yuv is false)
+ * @quant: quantization range (full or limited)
+ */
+struct asc_csc_desc {
+	bool yuv;
+	enum v4l2_ycbcr_encoding enc;
+	enum v4l2_quantization quant;
+};
+
+/**
  * struct asc_format - a pixel format the engine reads and writes
  * @fourcc: V4L2 pixel format
  * @layout: layout class (source 0x180 / destination 0x280)
  * @code: format code (source 0x184; destination 0x284 without bit 15)
  * @sampling: subsampling descriptor (source 0x188 / destination 0x288 without bit 15)
- * @swizzle: component order (source 0x1f8 / destination 0x2d8)
+ * @swizzle: RDMA component order (source 0x1d4 on MSR10 / 0x1f8 on MSR12+)
+ * @wswizzle: WDMA component order (destination 0x2c0 on MSR10 / 0x2d8 on MSR12+)
  * @planes: colour planes (each needs its own DMA address)
  * @bpp: bytes per sample position of each plane, at that plane's resolution
  * @hsub: horizontal chroma subsampling of plane 1
@@ -100,6 +113,7 @@ struct asc_format {
 	u32 code;
 	u32 sampling;
 	u32 swizzle;
+	u32 wswizzle;
 	u8 planes;
 	u8 bpp[2];
 	u8 hsub;
@@ -248,6 +262,11 @@ static inline bool asc_job_scaled(const struct asc_job *job)
 const struct asc_format *asc_find_format(u32 fourcc);
 const struct asc_format *asc_format_by_index(unsigned int index);
 
+bool asc_csc_needed(const struct asc_csc_desc *src,
+		    const struct asc_csc_desc *dst);
+int asc_csc_compute_pair(const struct asc_csc_desc *src,
+			 const struct asc_csc_desc *dst,
+			 struct asc_csc *csc);
 int asc_csc_compute(enum v4l2_ycbcr_encoding enc,
 		    enum v4l2_quantization quant, bool yuv_to_rgb,
 		    struct asc_csc *csc);
