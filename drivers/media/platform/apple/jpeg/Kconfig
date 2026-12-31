@@ -13,11 +13,12 @@ config VIDEO_APPLE_JPEG
 	  decoder) for the JPEG engine in M1 Pro/Max/Ultra, M2 and later
 	  Apple SoCs and the A18 Pro.
 	  The encoder takes full-range NV12 (4:2:0), NV16 (4:2:2), NV24
-	  (4:4:4) or GREY (greyscale). The
-	  device compatible selects the register layout and address width;
-	  unrecognized revisions are refused. On M4 Pro/Max (and M4) and
-	  A18 Pro engines a second video device decodes baseline JPEG to
-	  NV12, NV16 or NV24.
+	  (4:4:4), GREY (greyscale), or (on M1-M4 and A18 Pro engines) packed
+	  4:2:2 YUV (UYVY, YUYV, YVYU, VYUY) and 32-bit packed RGB. The device
+	  compatible selects the register layout and address width; unrecognized
+	  revisions are refused. A second video device decodes baseline JPEG to
+	  NV12, NV16, NV24, or (on M1-M4 and A18 Pro engines) GREY, packed
+	  4:2:2 YUV (UYVY, YUYV), and 32-bit packed RGB.
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called apple-jpeg.

@@ -13,6 +13,8 @@
 #include "t6001-aurora.dtsi"
 #include "t600x-j375.dtsi"
 #include "t600x-j375-aurora.dtsi"
+#include "t600x-pcie-power.dtsi"
+#include "t600x-studio-pcie-power.dtsi"
 #include "mac-studio-sd.dtsi"
 
 / {

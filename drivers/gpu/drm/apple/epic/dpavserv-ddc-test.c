@@ -84,8 +84,10 @@ static void dpavddc_result(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcpav_i2c_result(0, 0, reply, size - 1, true, out, 12), -EPROTO);
 	KUNIT_EXPECT_EQ(test, dcpav_i2c_result(0, 0, reply, size, false, out, 0), -EPROTO);
 
-	/* The firmware's status: the sink did not answer (0xe0114000). */
+	/* The firmware's status: the sink did not answer (0xe0114000 / 0xe0114103). */
 	put_unaligned_le32(0xe0114000, reply + DCPAV_I2C_R_STATUS);
+	KUNIT_EXPECT_EQ(test, dcpav_i2c_result(0, 0, reply, size, true, out, 12), -EREMOTEIO);
+	put_unaligned_le32(0xe0114103, reply + DCPAV_I2C_R_STATUS);
 	KUNIT_EXPECT_EQ(test, dcpav_i2c_result(0, 0, reply, size, true, out, 12), -EREMOTEIO);
 	put_unaligned_le32(0, reply + DCPAV_I2C_R_STATUS);
 	KUNIT_EXPECT_EQ(test, dcpav_i2c_result(0, 1, reply, size, true, out, 12), -EIO);
@@ -389,6 +391,144 @@ static void dpavddc_xfer_quiescing_and_refcount(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&pdev->dev.kobj.kref), 1U);
 }
 
+struct dpavddc_afk_stub_state {
+	unsigned int v2_calls;
+	unsigned int legacy_calls;
+	unsigned int last_timeout_ms;
+	u32 fw_status;
+};
+
+static struct dpavddc_afk_stub_state *dpavddc_afk_state;
+
+static void dpavddc_clear_afk_state(void *data)
+{
+	dpavddc_afk_state = NULL;
+}
+
+static int dpavddc_stub_afk_common(bool wire_v2, const void *payload,
+				   size_t payload_len, void *output,
+				   size_t output_len, u32 *retcode,
+				   unsigned int timeout_ms, size_t *out_len)
+{
+	struct dpavddc_afk_stub_state *state = dpavddc_afk_state;
+	size_t copy = min(payload_len, output_len);
+
+	if (wire_v2)
+		state->v2_calls++;
+	else
+		state->legacy_calls++;
+	state->last_timeout_ms = timeout_ms;
+
+	memcpy(output, payload, copy);
+	if (state->fw_status && copy >= DCPAV_I2C_HEADER)
+		put_unaligned_le32(state->fw_status, output + DCPAV_I2C_R_STATUS);
+	if (retcode)
+		*retcode = 0;
+	if (out_len)
+		*out_len = copy;
+	return 0;
+}
+
+static int dpavddc_stub_afk_v2(struct apple_epic_service *service, u8 type,
+			       const void *payload, size_t payload_len,
+			       void *output, size_t output_len, u32 *retcode,
+			       unsigned int timeout_ms, size_t *received)
+{
+	return dpavddc_stub_afk_common(true, payload, payload_len, output,
+				       output_len, retcode, timeout_ms,
+				       received);
+}
+
+static int dpavddc_stub_afk_legacy(struct apple_epic_service *service, u8 type,
+				   const void *payload, size_t payload_len,
+				   void *output, size_t output_len,
+				   u32 *retcode, unsigned int timeout_ms,
+				   size_t *reply_len)
+{
+	return dpavddc_stub_afk_common(false, payload, payload_len, output,
+				       output_len, retcode, timeout_ms,
+				       reply_len);
+}
+
+static void dpavddc_i2c_timeout_and_adapter(struct kunit *test)
+{
+	struct drm_device *drm;
+	struct apple_connector *con;
+	struct i2c_adapter *adap = dpavddc_setup_adapter(test, &drm, &con);
+	struct apple_dcp *dcp;
+	struct apple_dcp_afkep *ep;
+	struct apple_epic_service *svc;
+	struct dpavddc_afk_stub_state *state;
+	u8 buf[12] = {};
+
+	KUNIT_EXPECT_EQ(test, adap->timeout, msecs_to_jiffies(DCPAV_I2C_TIMEOUT_MS));
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	ep = kunit_kzalloc(test, sizeof(*ep), GFP_KERNEL);
+	svc = kunit_kzalloc(test, sizeof(*svc), GFP_KERNEL);
+	state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ep);
+	KUNIT_ASSERT_NOT_NULL(test, svc);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+
+	mutex_init(&dcp->dcpavserv.lock);
+	spin_lock_init(&svc->lock);
+	ep->dcp = dcp;
+	svc->ep = ep;
+	svc->enabled = true;
+	dcp->dcpavserv.service = svc;
+	dcp->dcpavserv.enabled = true;
+	dcp->dcpavserv.epoch = 1;
+
+	dpavddc_afk_state = state;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dpavddc_clear_afk_state, NULL),
+			0);
+	kunit_activate_static_stub(test, afk_send_command_timeout_len,
+				   dpavddc_stub_afk_v2);
+	kunit_activate_static_stub(test, afk_send_command_with_reply_len_timeout,
+				   dpavddc_stub_afk_legacy);
+
+	/* AFKv2: default and smaller hw.afk_timeout_ms use DCPAV_I2C_TIMEOUT_MS. */
+	ep->wire_v2 = true;
+	dcp->hw.afk_timeout_ms = 0;
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, 0x37, 0x51, buf, sizeof(buf)), 0);
+	KUNIT_EXPECT_EQ(test, state->v2_calls, 1U);
+	KUNIT_EXPECT_EQ(test, state->legacy_calls, 0U);
+	KUNIT_EXPECT_EQ(test, state->last_timeout_ms, DCPAV_I2C_TIMEOUT_MS);
+
+	dcp->hw.afk_timeout_ms = 3000;
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, 0x37, 0x51, buf, sizeof(buf)), 0);
+	KUNIT_EXPECT_EQ(test, state->last_timeout_ms, DCPAV_I2C_TIMEOUT_MS);
+
+	/* A larger processor timeout is preserved, not shortened. */
+	dcp->hw.afk_timeout_ms = 15000;
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, 0x37, 0x51, buf, sizeof(buf)), 0);
+	KUNIT_EXPECT_EQ(test, state->last_timeout_ms, 15000U);
+
+	/* Unanswered DDC/CI probe status propagates as -EREMOTEIO. */
+	dcp->hw.afk_timeout_ms = 0;
+	state->fw_status = 0xe0114103;
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, 0x37, 0x51, buf, sizeof(buf)),
+			-EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, state->last_timeout_ms, DCPAV_I2C_TIMEOUT_MS);
+
+	/* Legacy AFK: same timeout floor and status mapping. */
+	ep->wire_v2 = false;
+	state->fw_status = 0;
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, 0x37, 0x51, buf, sizeof(buf)), 0);
+	KUNIT_EXPECT_EQ(test, state->legacy_calls, 1U);
+	KUNIT_EXPECT_EQ(test, state->last_timeout_ms, DCPAV_I2C_TIMEOUT_MS);
+
+	dcp->hw.afk_timeout_ms = 15000;
+	state->fw_status = 0xe0114103;
+	KUNIT_EXPECT_EQ(test, dcpavserv_i2c(dcp, true, 0x37, 0x51, buf, sizeof(buf)),
+			-EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, state->legacy_calls, 2U);
+	KUNIT_EXPECT_EQ(test, state->last_timeout_ms, 15000U);
+}
+
 static struct kunit_case dpavddc_test_cases[] = {
 	KUNIT_CASE(dpavddc_write_layout),
 	KUNIT_CASE(dpavddc_read_layout),
@@ -399,6 +539,7 @@ static struct kunit_case dpavddc_test_cases[] = {
 	KUNIT_CASE(dpavddc_xfer_null_dcp),
 	KUNIT_CASE(dpavddc_xfer_drm_unplug),
 	KUNIT_CASE(dpavddc_xfer_quiescing_and_refcount),
+	KUNIT_CASE(dpavddc_i2c_timeout_and_adapter),
 	{}
 };
 

@@ -226,6 +226,25 @@ struct TxChan(*mut bindings::dma_chan);
 // channel.
 unsafe impl Send for TxChan {}
 
+/// Deferred `dma_slave_config` saved by `pcm_hw_params` while a deferred playback stop keeps
+/// the DMA channel running on silence.
+struct PendingTxCfg(bindings::dma_slave_config);
+
+impl PendingTxCfg {
+    fn new(mut cfg: bindings::dma_slave_config) -> Self {
+        // Keep no borrowed client pointer across the deferred window; apple-admac
+        // clears `peripheral_config` the same way when saving its copy.
+        cfg.peripheral_config = ptr::null_mut();
+        cfg.peripheral_size = 0;
+        Self(cfg)
+    }
+}
+
+// SAFETY: `peripheral_config` is always null and all remaining fields of
+// `bindings::dma_slave_config` are plain integers, enums, or bool; accessed only under
+// `Service::state`.
+unsafe impl Send for PendingTxCfg {}
+
 /// A firmware audio service: attachment, power-state users and whether the serializer runs.
 struct ServiceState {
     attached: bool,
@@ -239,6 +258,8 @@ struct ServiceState {
     sequence: u32,
     /// The held playback DMA channel while the front-end is open.
     tx_chan: TxChan,
+    /// Playback DMA config deferred until the channel's deferred stop finishes.
+    pending_tx_cfg: Option<PendingTxCfg>,
 }
 
 #[pin_data]
@@ -289,6 +310,7 @@ impl Service {
                     stop_state: StopState::Clean,
                     sequence: 0,
                     tx_chan: TxChan(ptr::null_mut()),
+                    pending_tx_cfg: None,
                 }),
             }),
             GFP_KERNEL,
@@ -296,14 +318,43 @@ impl Service {
     }
 
     fn set_tx_chan(&self, chan: *mut bindings::dma_chan) {
-        self.state.lock().tx_chan = TxChan(chan);
+        let mut st = self.state.lock();
+        st.tx_chan = TxChan(chan);
+        st.pending_tx_cfg = None;
     }
 
-    fn clear_tx_chan(&self, chan: *mut bindings::dma_chan) {
+    /// Defers `cfg` when `chan` is still running a deferred stop so `pcm_hw_params` never
+    /// reprograms a live ADMAC channel; otherwise clears any stale deferred config.
+    fn defer_or_clear_tx_config(
+        &self,
+        chan: *mut bindings::dma_chan,
+        cfg: bindings::dma_slave_config,
+    ) -> bool {
         let mut st = self.state.lock();
+        tx_config_defer_step(&mut st, self.tx_stop_deferred(chan), cfg)
+    }
+
+    /// Takes any deferred DMA config once `chan` is no longer running a deferred stop.
+    fn take_pending_tx_config(
+        &self,
+        chan: *mut bindings::dma_chan,
+    ) -> Option<bindings::dma_slave_config> {
+        let mut st = self.state.lock();
+        tx_config_take_step(&mut st, self.tx_stop_deferred(chan))
+    }
+
+    /// Brings down any running serializer or deferred playback channel, clears pending DMA
+    /// state, and detaches `tx_chan` before `pcm_close` releases the channel.
+    fn stop_before_tx_release(&self, chan: *mut bindings::dma_chan) {
+        let mut st = self.state.lock();
+        if self.tx_stop_deferred(chan) || st.running {
+            self.stop_locked(&mut st);
+        }
+        st.pending_tx_cfg = None;
         if st.tx_chan.0 == chan {
             st.tx_chan = TxChan(ptr::null_mut());
         }
+        self.tx_started.store(false, Ordering::Release);
     }
 
     fn call_ret<T>(&self, msg: &T, ret_len: usize) -> Result<KVec<u8>> {
@@ -658,35 +709,46 @@ impl Service {
             cfg.copy_from_slice(&ret[4..4 + MCA_CONFIG_LEN]);
             Ok(cfg)
         };
-        let mut cfg = read()?;
-        let div = u32::from(cfg[MCA_CLKGEN_DIV]);
-        let count = le32_at(&cfg, MCA_SYNC_COUNT).ok_or(EIO)?;
-        let freq = mca_mclk_freq(div, count, rate).ok_or(EINVAL)?;
-        if le32_at(&cfg, MCA_MCLK_FREQ) == Some(freq) {
-            return Ok(());
-        }
-        cfg[MCA_MCLK_FREQ..MCA_MCLK_FREQ + 4].copy_from_slice(&freq.to_le_bytes());
-
-        let idle_res = self.set_power(st, STATE_IDLE, 0);
-        // Dropping `cout` to `idle` powers down the shared `base-ns` ADMAC and resets `REG_CTL`.
-        // Clear `ctl_programmed` and mark the channel lost immediately, before returning to `pw1 `
-        // or taking an error path, so neither a failed clock switch nor a concurrent `spkr`/`cin`
-        // channel allocation sees stale controller state.
-        if !st.tx_chan.0.is_null() {
-            // SAFETY: `st.tx_chan` is registered in `pcm_open` and cleared under `self.state`
-            // before `pcm_close` releases the channel; `set_clock_rate` runs with the channel
-            // stopped and `self.state` held.
-            unsafe { bindings::apple_admac_chan_lost(st.tx_chan.0) };
-        }
-        idle_res?;
-        let ret = self
-            .aop
-            .epic_wrapped_call(&AudioSetMcaConfig::new(self.dev_id, PROP_MCA_CONFIG, cfg));
-        // Back to `pw1 ` whatever the write did: the stream's startup left the serializer there.
-        self.set_power(st, STATE_PW1, 0)?;
-        match ret? {
-            0 => {}
-            rc => {
+        let res = clock_rate_step(
+            st,
+            rate,
+            read,
+            |st| self.set_power_detailed(st, STATE_IDLE, 0),
+            |st| {
+                // Dropping `cout` to `idle` powers down the shared `base-ns` ADMAC and resets
+                // `REG_CTL`. Clear `ctl_programmed` and mark the channel lost immediately,
+                // before returning to `pw1 ` or taking an error path, so neither a failed clock
+                // switch nor a concurrent `spkr`/`cin` channel allocation sees stale controller
+                // state.
+                if !st.tx_chan.0.is_null() {
+                    // SAFETY: `st.tx_chan` is registered in `pcm_open` and cleared under
+                    // `self.state` before `pcm_close` releases the channel; `set_clock_rate`
+                    // runs with the channel stopped and `self.state` held.
+                    unsafe { bindings::apple_admac_chan_lost(st.tx_chan.0) };
+                }
+            },
+            |cfg| {
+                self.aop.epic_wrapped_call(&AudioSetMcaConfig::new(
+                    self.dev_id,
+                    PROP_MCA_CONFIG,
+                    cfg,
+                ))
+            },
+            |st| self.set_power_detailed(st, STATE_PW1, 0),
+        );
+        match res {
+            Ok(None) => Ok(()),
+            Ok(Some(freq)) => {
+                dev_dbg!(
+                    self.aop.dev,
+                    "{}: {} Hz frames, MCLK {} Hz\n",
+                    self.tag,
+                    rate,
+                    freq
+                );
+                Ok(())
+            }
+            Err(ClockRateError::Refused(rc)) => {
                 dev_err!(
                     self.aop.dev,
                     "{} clock record for {} Hz refused: {:#x}\n",
@@ -694,28 +756,28 @@ impl Service {
                     rate,
                     rc
                 );
-                return Err(EINVAL);
+                Err(EINVAL)
             }
+            Err(ClockRateError::ReadbackMismatch { got, expected }) => {
+                dev_err!(
+                    self.aop.dev,
+                    "{} clock record reads back {:?} Hz, not {} Hz\n",
+                    self.tag,
+                    got,
+                    expected
+                );
+                Err(EIO)
+            }
+            Err(ClockRateError::Error(e)) => Err(e),
         }
-        let now = le32_at(&read()?, MCA_MCLK_FREQ);
-        if now != Some(freq) {
-            dev_err!(
-                self.aop.dev,
-                "{} clock record reads back {:?} Hz, not {} Hz\n",
-                self.tag,
-                now,
-                freq
-            );
-            return Err(EIO);
-        }
-        dev_dbg!(
-            self.aop.dev,
-            "{}: {} Hz frames, MCLK {} Hz\n",
-            self.tag,
-            rate,
-            freq
-        );
-        Ok(())
+    }
+
+    /// Transitions the serializer into `pwrd` and records `stop_state` on failure so `put()`
+    /// skips redundant `idle` RPCs after timeouts and probes unconfirmed readbacks safely.
+    fn start_to_pwrd(&self, st: &mut ServiceState) -> Result<()> {
+        start_to_pwrd_step(st, |st| {
+            self.set_power_detailed(st, STATE_PWRD, self.pwrd_param)
+        })
     }
 
     /// `pwrd`: the firmware starts the serializer clocks (before the amps or the codec unmute).
@@ -742,9 +804,7 @@ impl Service {
                     if self.dev_id == AUDIO_DEV_COUT {
                         self.set_clock_rate(st, self.rate.load(Ordering::Relaxed))?;
                     }
-                    self.set_power(st, STATE_PWRD, self.pwrd_param)?;
-                    st.running = true;
-                    Ok(())
+                    self.start_to_pwrd(st)
                 }
             },
         )
@@ -756,11 +816,10 @@ impl Service {
         // serializer last delivered.
         ring.stop();
         ring.start(&self.aop.dev)?;
-        if let Err(e) = self.set_power(st, STATE_PWRD, self.pwrd_param) {
+        if let Err(e) = self.start_to_pwrd(st) {
             ring.stop();
             return Err(e);
         }
-        st.running = true;
         Ok(())
     }
 
@@ -807,13 +866,138 @@ impl Service {
         }
         match &self.ring {
             Some(ring) => self.start_with_ring(&mut st, ring),
-            None => {
-                self.set_power(&mut st, STATE_PWRD, self.pwrd_param)?;
-                st.running = true;
-                Ok(())
-            }
+            None => self.start_to_pwrd(&mut st),
         }
     }
+}
+
+enum ClockRateError {
+    Error(Error),
+    Refused(u32),
+    ReadbackMismatch { got: Option<u32>, expected: u32 },
+}
+
+fn tx_config_defer_step(
+    st: &mut ServiceState,
+    tx_stop_deferred: bool,
+    cfg: bindings::dma_slave_config,
+) -> bool {
+    if tx_stop_deferred {
+        st.pending_tx_cfg = Some(PendingTxCfg::new(cfg));
+        true
+    } else {
+        st.pending_tx_cfg = None;
+        false
+    }
+}
+
+fn tx_config_take_step(
+    st: &mut ServiceState,
+    tx_stop_deferred: bool,
+) -> Option<bindings::dma_slave_config> {
+    if tx_stop_deferred {
+        None
+    } else {
+        st.pending_tx_cfg.take().map(|c| c.0)
+    }
+}
+
+fn start_to_pwrd_step<S>(st: &mut ServiceState, set_power_pwrd: S) -> Result<()>
+where
+    S: FnOnce(&mut ServiceState) -> core::result::Result<(), SetPowerError>,
+{
+    match set_power_pwrd(st) {
+        Ok(()) => {
+            st.stop_state = StopState::Clean;
+            st.running = true;
+            Ok(())
+        }
+        Err(e) => {
+            st.stop_state = e.stop_state();
+            Err(e.into_error())
+        }
+    }
+}
+
+/// Executes `Service::set_clock_rate`'s `idle -> chan_lost -> write -> pw1 -> readback`
+/// transition under `st`, propagating `StopState` on power/EPIC timeouts.
+fn clock_rate_step<R, I, L, W, P>(
+    st: &mut ServiceState,
+    rate: u32,
+    mut read: R,
+    set_power_idle: I,
+    mark_chan_lost: L,
+    write_cfg: W,
+    set_power_pw1: P,
+) -> core::result::Result<Option<u32>, ClockRateError>
+where
+    R: FnMut() -> Result<[u8; MCA_CONFIG_LEN]>,
+    I: FnOnce(&mut ServiceState) -> core::result::Result<(), SetPowerError>,
+    L: FnOnce(&mut ServiceState),
+    W: FnOnce([u8; MCA_CONFIG_LEN]) -> Result<u32>,
+    P: FnOnce(&mut ServiceState) -> core::result::Result<(), SetPowerError>,
+{
+    let mut cfg = match read() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            if e == ETIMEDOUT {
+                st.stop_state = StopState::RequestTimedOut;
+            }
+            return Err(ClockRateError::Error(e));
+        }
+    };
+    let div = u32::from(cfg[MCA_CLKGEN_DIV]);
+    let count = le32_at(&cfg, MCA_SYNC_COUNT).ok_or(ClockRateError::Error(EIO))?;
+    let freq = mca_mclk_freq(div, count, rate).ok_or(ClockRateError::Error(EINVAL))?;
+    if le32_at(&cfg, MCA_MCLK_FREQ) == Some(freq) {
+        return Ok(None);
+    }
+    cfg[MCA_MCLK_FREQ..MCA_MCLK_FREQ + 4].copy_from_slice(&freq.to_le_bytes());
+
+    let idle_res = set_power_idle(st);
+    mark_chan_lost(st);
+    if let Err(e) = idle_res {
+        st.stop_state = e.stop_state();
+        return Err(ClockRateError::Error(e.into_error()));
+    }
+
+    let write_res = write_cfg(cfg);
+    if write_res == Err(ENODEV) {
+        return Err(ClockRateError::Error(ENODEV));
+    }
+    // Back to `pw1 ` whatever the write did: the stream's startup left the serializer there
+    // and the open ADMAC channel needs the fabric powered before release.
+    match set_power_pw1(st) {
+        Ok(()) => st.stop_state = StopState::Clean,
+        Err(e) => {
+            st.stop_state = e.stop_state();
+            return Err(ClockRateError::Error(e.into_error()));
+        }
+    }
+
+    match write_res {
+        Ok(0) => {}
+        Ok(rc) => return Err(ClockRateError::Refused(rc)),
+        Err(e) => return Err(ClockRateError::Error(e)),
+    }
+
+    let after = match read() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            if e == ETIMEDOUT {
+                st.stop_state = StopState::RequestTimedOut;
+            }
+            return Err(ClockRateError::Error(e));
+        }
+    };
+    let now = le32_at(&after, MCA_MCLK_FREQ);
+    if now != Some(freq) {
+        return Err(ClockRateError::ReadbackMismatch {
+            got: now,
+            expected: freq,
+        });
+    }
+    Ok(Some(freq))
 }
 
 /// Whether `Service::run` restarts a running serializer through `pw1 ` and finishes any deferred
@@ -1665,15 +1849,12 @@ unsafe extern "C" fn pcm_close(
             return 0;
         }
     }
-    // A stop still deferred (no hw_free ran) ends before the channel is released, after the
-    // serializer is down. Clear `tx_chan` under `Service::state` before releasing the channel.
+    // Any running serializer or deferred stop (no hw_free ran) ends before the channel is
+    // released, and `tx_chan` / pending config are cleared under `Service::state`.
     if matches!(stream.svc, Svc::Spkr | Svc::Cout) && !stream.ring {
         // SAFETY: the dmaengine runtime was set up by `pcm_open`.
         let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
-        if svc.tx_stop_deferred(chan) {
-            svc.stop();
-        }
-        svc.clear_tx_chan(chan);
+        svc.stop_before_tx_release(chan);
     }
     // The channel goes first, with the fabric still powered by this front-end's reference. SAFETY:
     // the dmaengine runtime was set up by `pcm_open`.
@@ -1712,12 +1893,20 @@ unsafe extern "C" fn pcm_hw_params(
         cfg.src_port_window_size = 4;
     }
     // SAFETY: `chan` is the live channel behind this substream.
-    unsafe {
-        match (*(*chan).device).device_config {
-            Some(f) => f(chan, &mut cfg),
-            None => ENOSYS.to_errno(),
+    let Some(device_config) = (unsafe { (*(*chan).device).device_config }) else {
+        return ENOSYS.to_errno();
+    };
+    // A deferred playback stop keeps the channel transferring silence until the serializer drops
+    // to `pw1 `: do not rewrite live ADMAC registers mid-transfer. Apply in `pcm_prepare` once
+    // the deferred stop has finished.
+    // SAFETY: as for `pcm_open`.
+    if let Some(svc) = unsafe { playback_tx(component, substream) } {
+        if svc.defer_or_clear_tx_config(chan, cfg) {
+            return 0;
         }
     }
+    // SAFETY: `chan` is the live, stopped channel behind this substream.
+    unsafe { device_config(chan, &mut cfg) }
 }
 
 /// The service behind the playback front-end, `None` for every other stream.
@@ -1818,6 +2007,20 @@ unsafe extern "C" fn pcm_prepare(
     // SAFETY: as for `pcm_open`.
     if let Some(svc) = unsafe { playback_tx(component, substream) } {
         svc.finish_tx_stop_if_down();
+        // SAFETY: the dmaengine runtime was set up by `pcm_open`.
+        let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
+        if let Some(mut cfg) = svc.take_pending_tx_config(chan) {
+            // SAFETY: `chan` is live and stopped (`tx_stop_deferred` was false).
+            let ret = unsafe {
+                match (*(*chan).device).device_config {
+                    Some(f) => f(chan, &mut cfg),
+                    None => ENOSYS.to_errno(),
+                }
+            };
+            if ret < 0 {
+                return ret;
+            }
+        }
     }
     0
 }
@@ -2459,6 +2662,7 @@ mod tests {
             stop_state: StopState::Clean,
             sequence: 0,
             tx_chan: TxChan(ptr::null_mut()),
+            pending_tx_cfg: None,
         };
 
         // Initial prepare on a sense-less speaker starts the serializer directly.
@@ -2555,6 +2759,7 @@ mod tests {
             stop_state: StopState::Clean,
             sequence: 0,
             tx_chan: TxChan(ptr::null_mut()),
+            pending_tx_cfg: None,
         };
         let mut deferred_tx = true;
         let mut quiesced = false;
@@ -2597,5 +2802,244 @@ mod tests {
         assert_eq!(mca_mclk_freq(1, 63, 96000), Some(6_144_000));
         assert_eq!(mca_mclk_freq(0, 63, 44100), None);
         assert_eq!(mca_mclk_freq(1, u32::MAX, 48000), None);
+    }
+
+    fn test_service_state() -> ServiceState {
+        ServiceState {
+            attached: true,
+            users: 1,
+            running: false,
+            resume_run: false,
+            stop_state: StopState::Clean,
+            sequence: 0,
+            tx_chan: TxChan(ptr::null_mut()),
+            pending_tx_cfg: None,
+        }
+    }
+
+    fn test_mca_record(mclk_hz: u32) -> [u8; MCA_CONFIG_LEN] {
+        let mut cfg = [0u8; MCA_CONFIG_LEN];
+        cfg[MCA_MCLK_FREQ..MCA_MCLK_FREQ + 4].copy_from_slice(&mclk_hz.to_le_bytes());
+        cfg[MCA_CLKGEN_DIV] = 1;
+        cfg[MCA_SYNC_COUNT..MCA_SYNC_COUNT + 4].copy_from_slice(&63u32.to_le_bytes());
+        cfg
+    }
+
+    #[test]
+    fn cout_hw_params_defers_dma_config_while_tx_stop_deferred() {
+        let mut st = test_service_state();
+        let mut cfg = bindings::dma_slave_config::default();
+        cfg.dst_port_window_size = 4;
+
+        // While a deferred TX stop is running, hw_params must defer device_config.
+        assert!(tx_config_defer_step(&mut st, true, cfg));
+        assert!(st.pending_tx_cfg.is_some());
+
+        // Prepare must not apply the config while the deferred stop is still active.
+        assert!(tx_config_take_step(&mut st, true).is_none());
+        assert!(st.pending_tx_cfg.is_some());
+
+        // Once finish_tx_stop completes, prepare takes and applies the saved config once.
+        let taken = tx_config_take_step(&mut st, false).unwrap();
+        assert_eq!(taken.dst_port_window_size, 4);
+        assert!(taken.peripheral_config.is_null());
+        assert_eq!(taken.peripheral_size, 0);
+        assert!(tx_config_take_step(&mut st, false).is_none());
+
+        // A direct hw_params on a stopped channel clears any stale pending config.
+        assert!(tx_config_defer_step(&mut st, true, cfg));
+        assert!(!tx_config_defer_step(&mut st, false, cfg));
+        assert!(st.pending_tx_cfg.is_none());
+    }
+
+    #[test]
+    fn cout_clock_rate_ordering_and_timeout_stop_state() {
+        use core::cell::Cell;
+
+        // 1. Matching rate is a no-op.
+        let mut st = test_service_state();
+        let touched = Cell::new(false);
+        let res = clock_rate_step(
+            &mut st,
+            48000,
+            || Ok(test_mca_record(3_072_000)),
+            |_| {
+                touched.set(true);
+                Ok(())
+            },
+            |_| touched.set(true),
+            |_| {
+                touched.set(true);
+                Ok(0)
+            },
+            |_| {
+                touched.set(true);
+                Ok(())
+            },
+        );
+        assert!(matches!(res, Ok(None)));
+        assert!(!touched.get());
+        assert!(st.stop_state == StopState::Clean);
+
+        // 2. Rate switch runs read -> idle -> chan_lost -> write -> pw1 -> readback.
+        let seq: [Cell<u8>; 6] = [
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+        ];
+        let len = Cell::new(0usize);
+        let push = |ev: u8| {
+            let i = len.get();
+            seq[i].set(ev);
+            len.set(i + 1);
+        };
+        let current = Cell::new(test_mca_record(3_072_000));
+        let res = clock_rate_step(
+            &mut st,
+            44100,
+            || {
+                push(1);
+                Ok(current.get())
+            },
+            |_| {
+                push(2);
+                Ok(())
+            },
+            |_| push(3),
+            |cfg| {
+                push(4);
+                current.set(cfg);
+                Ok(0)
+            },
+            |_| {
+                push(5);
+                Ok(())
+            },
+        );
+        assert!(matches!(res, Ok(Some(2_822_400))));
+        assert!(st.stop_state == StopState::Clean);
+        assert_eq!(len.get(), 6);
+        assert_eq!(
+            [
+                seq[0].get(),
+                seq[1].get(),
+                seq[2].get(),
+                seq[3].get(),
+                seq[4].get(),
+                seq[5].get()
+            ],
+            [1, 2, 3, 4, 5, 1]
+        );
+
+        // 3. idle timeout still marks channel lost and records RequestTimedOut.
+        let mut st = test_service_state();
+        let mut lost = false;
+        let mut wrote = false;
+        let res = clock_rate_step(
+            &mut st,
+            96000,
+            || Ok(test_mca_record(3_072_000)),
+            |_| Err(SetPowerError::Request(ETIMEDOUT)),
+            |_| lost = true,
+            |_| {
+                wrote = true;
+                Ok(0)
+            },
+            |_| Ok(()),
+        );
+        assert!(matches!(res, Err(ClockRateError::Error(e)) if e == ETIMEDOUT));
+        assert!(lost);
+        assert!(!wrote);
+        assert!(st.stop_state == StopState::RequestTimedOut);
+
+        // 4. Firmware refusal still restores pw1 cleanly and returns Refused.
+        let mut st = test_service_state();
+        let mut restored_pw1 = false;
+        let res = clock_rate_step(
+            &mut st,
+            96000,
+            || Ok(test_mca_record(3_072_000)),
+            |_| Ok(()),
+            |_| {},
+            |_| Ok(0xe000_0001),
+            |_| {
+                restored_pw1 = true;
+                Ok(())
+            },
+        );
+        assert!(matches!(res, Err(ClockRateError::Refused(0xe000_0001))));
+        assert!(restored_pw1);
+        assert!(st.stop_state == StopState::Clean);
+
+        // 5. pw1 timeout after idle records RequestTimedOut so put() skips idle.
+        let mut st = test_service_state();
+        let res = clock_rate_step(
+            &mut st,
+            96000,
+            || Ok(test_mca_record(3_072_000)),
+            |_| Ok(()),
+            |_| {},
+            |_| Err(ETIMEDOUT),
+            |_| Err(SetPowerError::Request(ETIMEDOUT)),
+        );
+        assert!(matches!(res, Err(ClockRateError::Error(e)) if e == ETIMEDOUT));
+        assert!(st.stop_state == StopState::RequestTimedOut);
+
+        // 6. Initial read timeout records RequestTimedOut.
+        let mut st = test_service_state();
+        let res = clock_rate_step(
+            &mut st,
+            96000,
+            || Err(ETIMEDOUT),
+            |_| Ok(()),
+            |_| {},
+            |_| Ok(0),
+            |_| Ok(()),
+        );
+        assert!(matches!(res, Err(ClockRateError::Error(e)) if e == ETIMEDOUT));
+        assert!(st.stop_state == StopState::RequestTimedOut);
+
+        // 7. Transport ENODEV on write skips pw1.
+        let mut st = test_service_state();
+        let mut called_pw1 = false;
+        let res = clock_rate_step(
+            &mut st,
+            96000,
+            || Ok(test_mca_record(3_072_000)),
+            |_| Ok(()),
+            |_| {},
+            |_| Err(ENODEV),
+            |_| {
+                called_pw1 = true;
+                Ok(())
+            },
+        );
+        assert!(matches!(res, Err(ClockRateError::Error(e)) if e == ENODEV));
+        assert!(!called_pw1);
+    }
+
+    #[test]
+    fn start_to_pwrd_propagates_stop_state() {
+        let mut st = test_service_state();
+        assert!(
+            start_to_pwrd_step(&mut st, |_| Err(SetPowerError::Request(ETIMEDOUT)))
+                == Err(ETIMEDOUT)
+        );
+        assert!(!st.running);
+        assert!(st.stop_state == StopState::RequestTimedOut);
+
+        let mut st = test_service_state();
+        assert!(
+            start_to_pwrd_step(&mut st, |_| Err(SetPowerError::Mismatch(STATE_PW1))) == Err(EIO)
+        );
+        assert!(!st.running);
+        assert!(st.stop_state == StopState::ReadbackUnconfirmed);
+
+        assert!(start_to_pwrd_step(&mut st, |_| Ok(())).is_ok());
+        assert!(st.running);
+        assert!(st.stop_state == StopState::Clean);
     }
 }

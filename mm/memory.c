@@ -7083,10 +7083,16 @@ retry_pud:
 	if (pud_trans_unstable(vmf.pud))
 		goto retry_pud;
 
-	if (subpage_pmd_mm(mm) && pmd_none(*vmf.pmd)) {
-		ret = do_anonymous_subpage_pmd(&vmf);
-		if (ret != VM_FAULT_FALLBACK)
-			return ret;
+	if (subpage_pmd_mm(mm) && vma_is_anonymous(vma)) {
+		pmd_t orig_pmd = pmdp_get_lockless(vmf.pmd);
+
+		if (pmd_none(orig_pmd) ||
+		    (pmd_present(orig_pmd) && !pmd_trans_huge(orig_pmd))) {
+			vmf.orig_pmd = orig_pmd;
+			ret = do_anonymous_subpage_pmd(&vmf);
+			if (ret != VM_FAULT_FALLBACK)
+				return ret;
+		}
 	}
 	if (pmd_none(*vmf.pmd) &&
 	    thp_vma_allowable_order(vma, vm_flags, TVA_PAGEFAULT, PMD_ORDER)) {

@@ -24,6 +24,8 @@ MUTATIONS = {
     "enclave-missing-ignored": ("sleep_enclave_missing_for", "!bound", "false"),
     # An internal panel that was not handed over goes dark in a deep sleep all the same.
     "panel-ignored": ("sleep_panel_refuses", "apple_sleep_panel_not_handed_over()", "false"),
+    # An unbound running must_stop coprocessor is not vetoed before tasks freeze.
+    "unbound-coproc-ignored": ("apple_sleep_deep_vetoed", "sleep_gate_unbound_running(s)", "NULL"),
     # Cold hibernation restore leaves stale enclave_bound set until async rebind.
     "cold-restore-keeps-enclave": ("sep_pm_notify", "apple_sleep_enclave_bound(false);", ";"),
     # An enclave that no longer answers is told to sleep all the same.
@@ -47,7 +49,8 @@ pmp = (root / "drivers/soc/apple/pmp-t8103.c").read_text()
 core = (root / "kernel/power/suspend.c").read_text()
 acio = (root / "drivers/thunderbolt/apple.c").read_text()
 
-functions = {name: function(core, name) for name in ("pm_suspend",)}
+functions = {name: function(core, name) for name in
+             ("suspend_set_managed_mem", "enter_managed_mem", "pm_suspend")}
 functions |= {
     name: function(sleep, name)
     for name in (

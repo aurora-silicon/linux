@@ -20,6 +20,11 @@ struct device_node;
 struct mux_control;
 struct phy;
 
+/* The router drains callbacks before retiring a binding. */
+struct apple_dp_tunnel_binding {
+	int (*sleep_release)(struct apple_dp_tunnel_binding *binding);
+};
+
 /*
  * appledrm: route a display pipeline to (active) or away from (!active) the
  * crossbar output of DP IN adapter @dpin (0-3) of the router wired to
@@ -39,7 +44,8 @@ struct phy;
  */
 int apple_dcp_tb_dp_tunnel(struct device_node *connector_np, unsigned int dpin,
 			   u64 generation, bool active,
-			   int (*set_active)(void *binding, bool active), void *binding);
+			   int (*set_active)(void *binding, bool active),
+			   struct apple_dp_tunnel_binding *binding);
 
 /*
  * Thunderbolt glue: is the tunnel handed to appledrm with @binding still

@@ -175,6 +175,109 @@ static void locate_t8142_selftest(void)
 	free(sram);
 }
 
+/*
+ * T8112 keeps 12 0x8c-byte records whose 1-based index sits at +0x00, Q6
+ * sample at +0x24, current-valid flag at +0x30, and lowercase name at +0x7c,
+ * immediately followed by the temp-sensor bootargs table.
+ */
+static void locate_t8112_selftest(void)
+{
+	const struct apple_pmp_temp_record *records = apple_pmp_t8112_temp_records;
+	const struct apple_pmp_temp_format *fmt = &apple_pmp_temp_fmt_t8112;
+	const unsigned int count = ARRAY_SIZE(apple_pmp_t8112_temp_records);
+	const size_t size = 0x80000;
+	const u32 base = 0x52318;
+	u8 *sram = calloc(1, size);
+	struct apple_pmp_temp_map map;
+	long mc = 0;
+	int channel = -1;
+
+	assert(sram);
+	assert(count == 12);
+
+	/* String table preceding the records (0x14 stride) must be ignored. */
+	for (unsigned int i = 0; i < count; i++) {
+		u8 *entry = sram + 0x50a80 + i * 0x14;
+
+		memcpy(entry, records[i].name, 7);
+		store32(entry - 4, i + 1);
+	}
+
+	/* Place the 12 T8112 records, with AGX/E sensors inactive (valid=0). */
+	for (unsigned int i = 0; i < count; i++) {
+		u8 *record = sram + base + i * fmt->stride;
+
+		store32(record, i + 1);
+		memcpy(record + fmt->name_offset, records[i].name, 7);
+		if (i >= 2 && i <= 9) {
+			store32(record + fmt->sample_offset, (40 + i) * 64);
+			store32(record + fmt->valid_offset, 1);
+		}
+	}
+	/* Bootargs table immediately follows the 12th record (no overlap). */
+	memcpy(sram + base + count * fmt->stride + 0x30, "Ta000m", 7);
+
+	apple_pmp_temp_map_init_fmt(&map, records, count, fmt);
+	assert(apple_pmp_temp_hotspot_map(sram, &map, &mc) == -ENODATA);
+	assert(!apple_pmp_temp_locate_records_fmt(sram, 0x2f000, size, records,
+						  count, fmt, &map));
+	assert(map.fmt == fmt);
+	for (unsigned int i = 0; i < count; i++) {
+		assert(map.offset[i] == base + i * fmt->stride);
+		if (i >= 2 && i <= 9) {
+			assert(!apple_pmp_temp_sample_map(sram, &map, i, &mc));
+			assert(mc == (40 + (long)i) * 1000);
+		} else {
+			assert(apple_pmp_temp_sample_map(sram, &map, i, &mc) == -ENODATA);
+		}
+	}
+	assert(apple_pmp_temp_sample_map(sram, &map, count, &mc) == -ENODATA);
+	assert(!apple_pmp_temp_hotspot_channel_map(sram, &map, &mc, &channel));
+	assert(mc == 49000 && channel == 9);
+
+	/* Corrupting the 1-based record index fails closed with -EIO. */
+	store32(sram + base + 2 * fmt->stride, 99);
+	assert(apple_pmp_temp_sample_map(sram, &map, 2, &mc) == -EIO);
+	assert(apple_pmp_temp_locate_records_fmt(sram, 0x2f000, size, records,
+						 count, fmt, &map) == -ENOENT);
+	free(sram);
+}
+
+/*
+ * Newer T8112 PMP firmware (e.g. 27.2) may publish the 12 T8112 records in
+ * the 0x44-byte / 0xa4-stride format rather than the 13.5 0x8c-byte layout.
+ */
+static void locate_t8112_fallback_selftest(void)
+{
+	const struct apple_pmp_temp_record *records = apple_pmp_t8112_temp_records;
+	const unsigned int count = ARRAY_SIZE(apple_pmp_t8112_temp_records);
+	const size_t size = 0x80000;
+	const u32 base = 0x58000;
+	u8 *sram = calloc(1, size);
+	struct apple_pmp_temp_map map;
+	long mc = 0;
+
+	assert(sram);
+	for (unsigned int i = 0; i < count; i++) {
+		u8 *rec = sram + base + i * PMP_TEMP_RECORD_STRIDE;
+
+		memcpy(rec, records[i].name, 7);
+		store32(rec + PMP_TEMP_SAMPLE_OFFSET, (32 + i) * 64);
+		store32(rec + PMP_TEMP_VALID_OFFSET, 1);
+	}
+	assert(apple_pmp_temp_locate_records_fmt(sram, 0x37000, size, records,
+						 count, &apple_pmp_temp_fmt_t8112,
+						 &map) == -ENOENT);
+	assert(!apple_pmp_temp_locate_records_fmt(sram, 0x37000, size, records,
+						  count, &apple_pmp_temp_fmt_legacy,
+						  &map));
+	assert(map.fmt == &apple_pmp_temp_fmt_legacy);
+	assert(!apple_pmp_temp_sample_map(sram, &map, 0, &mc) && mc == 32000);
+	assert(!apple_pmp_temp_sample_map(sram, &map, count - 1, &mc) &&
+	       mc == (long)(32 + count - 1) * 1000);
+	free(sram);
+}
+
 int main(int argc, char **argv)
 {
 	int raw;
@@ -187,6 +290,8 @@ int main(int argc, char **argv)
 		locate_selftest();
 		locate_five_record_selftest();
 		locate_t8142_selftest();
+		locate_t8112_selftest();
+		locate_t8112_fallback_selftest();
 		puts("Production PMP hotspot, missing-record and record-location checks passed");
 		return 0;
 	}

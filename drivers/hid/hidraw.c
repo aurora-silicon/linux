@@ -162,6 +162,11 @@ static ssize_t hidraw_send_report(struct file *file, const char __user *buffer, 
 				   HID_REQ_SET_REPORT, (u64)(long)file, false);
 
 out_free:
+	if (report_type == HID_OUTPUT_REPORT && ret > 0) {
+		struct hidraw_list *list = file->private_data;
+
+		WRITE_ONCE(list->wrote_output, true);
+	}
 	kfree(buf);
 out:
 	return ret;
@@ -370,22 +375,30 @@ static void drop_ref(struct hidraw *hidraw, int exists_bit)
 static int hidraw_release(struct inode * inode, struct file * file)
 {
 	unsigned int minor = iminor(inode);
+	struct hidraw *hidraw;
 	struct hidraw_list *list = file->private_data;
 	unsigned long flags;
+	bool notify_close;
 
 	down_write(&minors_rwsem);
 
-	spin_lock_irqsave(&hidraw_table[minor]->list_lock, flags);
+	hidraw = hidraw_table[minor];
+	spin_lock_irqsave(&hidraw->list_lock, flags);
 	while (list->tail != list->head) {
 		kfree(list->buffer[list->tail].value);
 		list->buffer[list->tail].value = NULL;
 		list->tail = (list->tail + 1) & (HIDRAW_BUFFER_SIZE - 1);
 	}
 	list_del(&list->node);
-	spin_unlock_irqrestore(&hidraw_table[minor]->list_lock, flags);
+	spin_unlock_irqrestore(&hidraw->list_lock, flags);
+	notify_close = list->wrote_output && hidraw->exist;
 	kfree(list);
 
-	drop_ref(hidraw_table[minor], 0);
+	if (notify_close && hidraw->hid->driver &&
+	    hidraw->hid->driver->on_hidraw_close)
+		hidraw->hid->driver->on_hidraw_close(hidraw->hid);
+
+	drop_ref(hidraw, 0);
 
 	up_write(&minors_rwsem);
 	return 0;

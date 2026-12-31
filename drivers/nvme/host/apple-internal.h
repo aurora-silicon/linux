@@ -120,6 +120,7 @@ struct apple_nvme_hw {
 	bool has_queue_count;
 	blk_features_t ns_features;
 	bool has_separate_nvmmu;
+	bool nvmmu_aliased_in_nvme;
 	/*
 	 * T6040: the linear submission queue doorbells are in the NVMMU block
 	 * (the "nvme" block ends at 0x10000), and LINEAR_SQ_CTRL is left as the
@@ -167,6 +168,8 @@ struct apple_nvme_late_cqe_ops {
 #endif
 
 struct apple_nvme {
+	int shutdown_result;
+	int stop_result;
 	struct device *dev;
 	struct apple_nvme_m5_sleep m5;
 	struct kref ref;
@@ -300,10 +303,23 @@ void apple_nvme_quarantine(struct apple_nvme *anv, int error);
 void apple_nvme_keep_link_powered(struct apple_nvme *anv);
 
 /* apple-m5-sleep.c */
+void apple_nvme_m5_freeze_admin(struct apple_nvme *anv);
+void apple_nvme_m5_unfreeze_admin(struct apple_nvme *anv);
 void apple_nvme_m5_fail_locked(struct apple_nvme *anv, int error);
 int apple_nvme_m5_prepare(struct apple_nvme *anv);
+int apple_nvme_emergency_shutdown(struct apple_nvme *anv, u32 *status);
 int apple_nvme_m5_suspend_late(struct apple_nvme *anv);
 int apple_nvme_m5_resume_early(struct apple_nvme *anv);
 int apple_nvme_m5_resume(struct apple_nvme *anv);
+
+#if IS_ENABLED(CONFIG_NVME_APPLE_KUNIT_TEST)
+struct block_device;
+struct page;
+
+bool apple_nvme_m5_managed_ans(void);
+bool apple_nvme_m5_rtkit_running(struct apple_nvme *anv);
+int apple_nvme_m5_read_media_page(struct block_device *bdev, struct page *page);
+int apple_nvme_m5_check_media(struct apple_nvme *anv, bool resume);
+#endif
 
 #endif

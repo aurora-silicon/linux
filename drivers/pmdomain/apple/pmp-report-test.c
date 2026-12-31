@@ -350,6 +350,24 @@ static void pmp_dvfs_words(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_pmp_dvfs_word(0, NULL, 0, NULL));
 }
 
+static void pmp_t600x_avd_dvfs_word(struct kunit *test)
+{
+	/* Legacy bootloader word (class 0x21 only): mirror into main level. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_t600x_avd_dvfs_word(0x2000000200000000ULL),
+			0x2000000200000002ULL);
+	/* Updated bootloader word (main level already set): unchanged. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_t600x_avd_dvfs_word(0x2000000200000002ULL),
+			0x2000000200000002ULL);
+	/* Explicit lower main level: preserved. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_t600x_avd_dvfs_word(0x2000000200000001ULL),
+			0x2000000200000001ULL);
+	/* Other class without class 0x21, or bare valid word: unchanged. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_t600x_avd_dvfs_word(0x2002000000000000ULL),
+			0x2002000000000000ULL);
+	KUNIT_EXPECT_EQ(test, apple_pmp_t600x_avd_dvfs_word(0x2000000000000000ULL),
+			0x2000000000000000ULL);
+}
+
 static struct kunit_case apple_pmp_report_cases[] = {
 	KUNIT_CASE(pmp_ranges_t6030),
 	KUNIT_CASE(pmp_request_word_replay),
@@ -368,6 +386,7 @@ static struct kunit_case apple_pmp_report_cases[] = {
 	KUNIT_CASE(pmp_bootargs_reject_truncation),
 	KUNIT_CASE(pmp_bootargs_reject_integer_width),
 	KUNIT_CASE(pmp_dvfs_words),
+	KUNIT_CASE(pmp_t600x_avd_dvfs_word),
 	{}
 };
 

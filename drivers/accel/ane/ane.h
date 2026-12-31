@@ -113,6 +113,14 @@ struct ane_device {
 	/* Fault-drain DMA backing, retained until completion or a safe reset. */
 	struct ane_dart_scratch scratch[ANE_DART_SCRATCH_MAX];
 	int scratch_pages;
+	/*
+	 * Host-backed scratch page IOVAs whose unmap or DART TLB invalidation
+	 * failed: kept fail-closed so neither the host BO nor a future fault
+	 * drain can reuse or remap over a live scratch PTE or stale TLB entry.
+	 */
+	u64 retained_scratch_iova[ANE_DART_SCRATCH_MAX];
+	int retained_scratch_pages;
+	bool retained_scratch_overflow;
 	bool removed;
 
 	/*
@@ -305,6 +313,7 @@ int ane_dart_scratch_slot(struct ane_device *ane, u64 iova, u64 size,
 int ane_submit_check_sizes(const struct drm_ane_submit *args, size_t cmd_size,
 			   size_t btsp_size);
 void ane_release_preserved_pages(struct page **pages, u32 npages);
+void ane_mm_release_retained(struct ane_device *ane);
 #endif
 
 /*

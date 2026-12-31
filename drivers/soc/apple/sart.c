@@ -853,13 +853,15 @@ int apple_sart_replay(struct apple_sart *sart)
 }
 EXPORT_SYMBOL_GPL(apple_sart_replay);
 
-int apple_sart_sleep_validate(struct apple_sart *sart)
+static int apple_sart_validate(struct apple_sart *sart, bool managed)
 {
 	unsigned long irqflags;
 	int i, ret = 0;
 
 	spin_lock_irqsave(&sart->lock, irqflags);
-	if (sart->ops != &sart_ops_v4 || !sart->saved_valid) {
+	if (sart->ops != &sart_ops_v4 ||
+	    (managed ? (!sart->early_pending || sart->saved_early || sart->saved_valid) :
+		     !sart->saved_valid)) {
 		spin_unlock_irqrestore(&sart->lock, irqflags);
 		return -EOPNOTSUPP;
 	}
@@ -905,7 +907,20 @@ int apple_sart_sleep_validate(struct apple_sart *sart)
 	spin_unlock_irqrestore(&sart->lock, irqflags);
 	return ret;
 }
+
+int apple_sart_sleep_validate(struct apple_sart *sart)
+{
+	return apple_sart_validate(sart, false);
+}
 EXPORT_SYMBOL_GPL(apple_sart_sleep_validate);
+
+int apple_sart_managed_validate(struct apple_sart *sart)
+{
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE || pm_suspend_via_firmware())
+		return -EOPNOTSUPP;
+	return apple_sart_validate(sart, true);
+}
+EXPORT_SYMBOL_GPL(apple_sart_managed_validate);
 
 static int apple_sart_restore_noirq(struct device *dev)
 {

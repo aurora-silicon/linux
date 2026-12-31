@@ -1572,7 +1572,10 @@ void apple_isp_firmware_init(struct apple_isp *isp)
 	INIT_DELAYED_WORK(&isp->fw_recover_work, apple_isp_fw_recover_work);
 }
 
-/* Stop idling firmware now, and wait for a stop that was due. */
+/*
+ * Stop idling firmware now, and wait for a stop that was due. If a stop was
+ * forced, fw_recover_work stays due: the camera module still has power.
+ */
 void apple_isp_firmware_flush(struct apple_isp *isp)
 {
 	if (isp->hw->fw_idle_ms) {
@@ -1582,8 +1585,6 @@ void apple_isp_firmware_flush(struct apple_isp *isp)
 			apple_isp_firmware_halt(isp);
 		mutex_unlock(&isp->video_lock);
 	}
-	/* Last: the halt above may have scheduled it. */
-	cancel_delayed_work_sync(&isp->fw_recover_work);
 }
 
 /*
@@ -1607,8 +1608,9 @@ bool apple_isp_firmware_halt(struct apple_isp *isp)
 	isp->fw_idle = false;
 	isp->fw_state = isp->hw->resident_fw && !isp->hw->fw_restart ?
 				ISP_FW_DEAD : ISP_FW_OFF;
+	/* Freezable: a restart due when the system sleeps runs after the wake. */
 	if (forced && isp->hw->fw_restart && !isp->fw_recovering)
-		mod_delayed_work(system_dfl_wq, &isp->fw_recover_work,
+		mod_delayed_work(system_freezable_wq, &isp->fw_recover_work,
 				 msecs_to_jiffies(500));
 	return forced;
 }
