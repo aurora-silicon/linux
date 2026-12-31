@@ -2132,12 +2132,6 @@ static void dcp_firmware_clock_disp_bases(struct kunit *test)
 			0x302820000ULL);
 }
 
-/*
- * T8140 external DCP on firmware 27.2 uses the H17P 27.2 method table,
- * the 4-window + firmware_clock bandwidth aperture (0x302828000), failsafe
- * degradation, and the static DISPEXT0 S2R power layout so deep sleep can
- * stop and restart it cleanly.
- */
 /* T8112's panel keeps still pictures on firmware 27; its external DCP does not. */
 static void dcp_firmware_27_t8112_idle_cache(struct kunit *test)
 {
@@ -2162,6 +2156,12 @@ static void dcp_firmware_27_t8112_idle_cache(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_dcp_hw_t8112_dcpext.v27_idle_cache);
 }
 
+/*
+ * T8140 external DCP on firmware 27.2 uses the H17P 27.2 method table,
+ * the 4-window + firmware_clock bandwidth aperture (0x302828000), failsafe
+ * degradation, and the static DISPEXT0 S2R power layout so deep sleep can
+ * stop and restart it cleanly.
+ */
 static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
 {
 	static const char reg_names[] =
