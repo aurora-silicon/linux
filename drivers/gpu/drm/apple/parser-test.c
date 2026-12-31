@@ -961,6 +961,47 @@ static void parser_sdr_default_rgb(struct kunit *test)
 	}
 }
 
+/* A timing that takes more than one engine in either direction says so. */
+static void parser_multi_pipe(struct kunit *test)
+{
+	static const struct {
+		s64 horizontal, vertical;
+		bool multi;
+	} counts[] = { { 1, 1, false }, { 2, 1, true }, { 1, 2, true } };
+	struct parser_record record = valid_record(7, 100);
+	struct dcp_display_mode *modes;
+	struct dcp_parse_ctx ctx;
+	unsigned int count;
+
+	for (int i = 0; i < ARRAY_SIZE(counts); i++) {
+		struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, blob);
+		put_unaligned_le32(0xd3, blob->data);
+		blob->size = 4;
+		blob_tag(blob, 2, 1);
+		blob_tag(blob, 1, 8);
+		blob_bool(blob, "IsVirtual", false);
+		blob_int(blob, "ID", record.id);
+		blob_int(blob, "Score", record.score);
+		blob_dimension(blob, "HorizontalAttributes", &record, false);
+		blob_dimension(blob, "VerticalAttributes", &record, true);
+		blob_int(blob, "HorizontalPipeCount", counts[i].horizontal);
+		blob_int(blob, "VerticalPipeCount", counts[i].vertical);
+		blob_key(blob, "ColorModes");
+		blob_tag(blob, 2, 1);
+		blob_sdr_color(blob, 101, 20, DCP_COLORIMETRY_RGB);
+
+		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+		ctx.dcp = &parser_dcp;
+		modes = enumerate_modes(&ctx, &count, 500, 300, 0, false, false);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+		KUNIT_ASSERT_EQ(test, count, 1U);
+		KUNIT_EXPECT_EQ(test, modes[0].multi_pipe, counts[i].multi);
+		kfree(modes);
+	}
+}
+
 static void parser_color_presence(struct kunit *test)
 {
 	struct parser_record record = valid_record(7, 10);
@@ -3943,6 +3984,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_legacy_ties),
 	KUNIT_CASE(parser_color_presence),
 	KUNIT_CASE(parser_sdr_default_rgb),
+	KUNIT_CASE(parser_multi_pipe),
 	KUNIT_CASE(parser_geometry),
 	KUNIT_CASE(parser_bad_geometry),
 	KUNIT_CASE(parser_horizontal_rate),
