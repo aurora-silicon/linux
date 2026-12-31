@@ -7059,11 +7059,13 @@ struct apple_sleep_test_t8103_rtc {
 	struct apple_sleep_soc soc;
 	struct apple_sleep_smc_policy policy;
 	u8 regs[16];
+	u8 mask_expect_hi;
 	unsigned int reads;
 	unsigned int writes;
-	unsigned int fail_write;
+	unsigned int fail_write_mask;
 	bool unread;
 	bool ctl_bit1_written;
+	bool mask_hi_clobbered;
 	u32 vec_acks;
 	int notice;
 };
@@ -7085,10 +7087,15 @@ static int apple_sleep_test_t8103_rtc_xfer(struct apple_sleep *s, u8 opcode, u16
 		memcpy(rd, t->regs + off, len);
 		return 0;
 	}
-	if (++t->writes == t->fail_write)
+	t->writes++;
+	if (t->writes < BITS_PER_TYPE(t->fail_write_mask) &&
+	    (t->fail_write_mask & BIT(t->writes)))
 		return -EIO;
 	if (address == T8103_RTC_CTL && (*wr & BIT(1)))
 		t->ctl_bit1_written = true;
+	if (address == T8103_RTC_MASK &&
+	    (*wr & ~T8103_RTC_MASK_ALARM) != t->mask_expect_hi)
+		t->mask_hi_clobbered = true;
 	/* Dedicated Sera W1C EVENT register at 0xd00c (BIT(0)). */
 	if (address == T8103_RTC_EVENT)
 		t->regs[off] &= ~(*wr);
@@ -7130,12 +7137,14 @@ static void apple_sleep_test_t8103_rtc_set(struct apple_sleep_test_t8103_rtc *t,
 	t->regs[T8103_RTC_CTL - T8103_RTC_CTL] = alarm ? 0x41 : 0x01;
 	t->regs[T8103_RTC_EVENT - T8103_RTC_CTL] = event;
 	t->regs[T8103_RTC_MASK - T8103_RTC_CTL] = !alarm;
+	t->mask_expect_hi = 0;
 	t->notice = notice;
 	t->reads = 0;
 	t->writes = 0;
-	t->fail_write = 0;
+	t->fail_write_mask = 0;
 	t->unread = false;
 	t->ctl_bit1_written = false;
+	t->mask_hi_clobbered = false;
 	t->vec_acks = 0;
 }
 
@@ -7157,10 +7166,12 @@ static void apple_sleep_test_t8103_rtc_expect_soon(struct kunit *test,
 	u64 alarm = (u64)apple_sleep_test_t8103_rtc_compare(t) << 16;
 
 	KUNIT_EXPECT_TRUE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_TRUE(test, t8103_sleep.rtc_wake_used);
 	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_CTL - T8103_RTC_CTL], 0x41);
-	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_MASK - T8103_RTC_CTL], 0);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_MASK - T8103_RTC_CTL], t->mask_expect_hi);
 	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_EVENT - T8103_RTC_CTL], 0);
 	KUNIT_EXPECT_FALSE(test, t->ctl_bit1_written);
+	KUNIT_EXPECT_FALSE(test, t->mask_hi_clobbered);
 	KUNIT_EXPECT_EQ(test, t->vec_acks & T8103_SPMI_VEC_RTC, (u32)T8103_SPMI_VEC_RTC);
 	KUNIT_EXPECT_GE(test, t->s.timer_at, t->s.rtc.at);
 	KUNIT_EXPECT_GT(test, alarm, timer + (2 << 16));
@@ -7250,6 +7261,8 @@ static void apple_sleep_test_t8103_event_alarm(struct kunit *test)
 
 	/* 3. Event consumed with a far-future user alarm: brought forward, restored in pmu_wake. */
 	apple_sleep_test_t8103_rtc_set(t, later, 0, 1);
+	t->mask_expect_hi = 0xa0;
+	t->regs[T8103_RTC_MASK - T8103_RTC_CTL] = 0xa0;
 	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
 	apple_sleep_test_t8103_rtc_expect_soon(test, t);
 	t->regs[T8103_RTC_EVENT - T8103_RTC_CTL] = T8103_RTC_EVENT_ALARM;
@@ -7258,20 +7271,40 @@ static void apple_sleep_test_t8103_event_alarm(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
 	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_wake_used);
 	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_CTL - T8103_RTC_CTL], 0x41);
-	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_MASK - T8103_RTC_CTL], 0);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_MASK - T8103_RTC_CTL], 0xa0);
 	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_EVENT - T8103_RTC_CTL], 0);
 	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), later);
 	KUNIT_EXPECT_FALSE(test, t->ctl_bit1_written);
+	KUNIT_EXPECT_FALSE(test, t->mask_hi_clobbered);
 	KUNIT_EXPECT_EQ(test, t->vec_acks & T8103_SPMI_VEC_RTC, (u32)T8103_SPMI_VEC_RTC);
 
-	/* 4. Imminent future unfired user alarm is left untouched. */
+	/* 4. Imminent future unfired user alarms with >1 s headroom are left untouched. */
 	apple_sleep_test_t8103_rtc_set(t, SLEEP_TEST_RTC_SECS + 5, 0, 1);
 	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
 	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_wake_used);
 	KUNIT_EXPECT_EQ(test, t->writes, 0U);
 	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), SLEEP_TEST_RTC_SECS + 5U);
 
-	/* 5. Expired or already-fired user alarms lost their edge at E12: arm soon anyway. */
+	apple_sleep_test_t8103_rtc_set(t, SLEEP_TEST_RTC_SECS + 2, 0, 1);
+	put_unaligned_le16(0, t->regs + T8103_RTC_COUNTER - T8103_RTC_CTL);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_wake_used);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), SLEEP_TEST_RTC_SECS + 2U);
+
+	/*
+	 * 5. Sub-second boundary alarm (counter + 1 at 0xfff0, ~0.24 ms left) can
+	 * fire before WFI and have its wake latch cleared: arm soon instead.
+	 */
+	apple_sleep_test_t8103_rtc_set(t, SLEEP_TEST_RTC_SECS + 1, 0, 1);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	apple_sleep_test_t8103_rtc_expect_soon(test, t);
+	t8103_sleep_ops.pmu_wake(&t->s);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), SLEEP_TEST_RTC_SECS + 1U);
+
+	/* 6. Expired or already-fired user alarms lost their edge at E12: arm soon anyway. */
 	apple_sleep_test_t8103_rtc_set(t, over, 0, 1);
 	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
 	apple_sleep_test_t8103_rtc_expect_soon(test, t);
@@ -7284,7 +7317,7 @@ static void apple_sleep_test_t8103_event_alarm(struct kunit *test)
 	t8103_sleep_ops.pmu_wake(&t->s);
 	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), SLEEP_TEST_RTC_SECS + 4U);
 
-	/* 6. Unreadable RTC refuses to guess and records failure for pmu_wake. */
+	/* 7. Unreadable RTC refuses to guess and records failure for pmu_wake. */
 	apple_sleep_test_t8103_rtc_set(t, later, 0, 1);
 	t->unread = true;
 	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
@@ -7295,12 +7328,13 @@ static void apple_sleep_test_t8103_event_alarm(struct kunit *test)
 	t8103_sleep_ops.pmu_wake(&t->s);
 	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_event_lost);
 
-	/* 7. Any write failure while arming rolls back to the user's saved alarm. */
+	/* 8. Any write failure while arming rolls back to the user's saved alarm. */
 	for (i = 1; i <= 6; i++) {
 		apple_sleep_test_t8103_rtc_set(t, later, 0, 1);
-		t->fail_write = i;
+		t->fail_write_mask = BIT(i);
 		KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
 		KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+		KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_wake_used);
 		KUNIT_EXPECT_TRUE(test, t8103_sleep.rtc_event_lost);
 		KUNIT_EXPECT_EQ(test, t8103_sleep.rtc_arm_ret, -EIO);
 		KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), later);
@@ -7310,7 +7344,45 @@ static void apple_sleep_test_t8103_event_alarm(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_event_lost);
 	}
 
-	/* 8. SMC notice transport error propagates without arming RTC. */
+	/* 9. Transient rollback failure keeps s->rtc.ours so wake retries restore. */
+	apple_sleep_test_t8103_rtc_set(t, later, 0, 1);
+	t->fail_write_mask = BIT(5) | BIT(6);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	KUNIT_EXPECT_TRUE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_wake_used);
+	KUNIT_EXPECT_TRUE(test, t8103_sleep.rtc_event_lost);
+	KUNIT_EXPECT_EQ(test, t8103_sleep.rtc_arm_ret, -EIO);
+	KUNIT_EXPECT_NE(test, apple_sleep_test_t8103_rtc_compare(t), later);
+	t8103_rtc_wake_restore(&t->s);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_EQ(test, t8103_sleep.rtc_restore_ret, 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), later);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_CTL - T8103_RTC_CTL], 0x41);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_MASK - T8103_RTC_CTL], 0);
+	t->writes = 0;
+	t8103_sleep_ops.pmu_wake(&t->s);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_event_lost);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_wake_used);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+
+	/* 10. Transient syscore wake restore failure is retried by pmu_wake. */
+	apple_sleep_test_t8103_rtc_set(t, later, 0, 1);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	apple_sleep_test_t8103_rtc_expect_soon(test, t);
+	t->writes = 0;
+	t->fail_write_mask = BIT(1);
+	t8103_rtc_wake_restore(&t->s);
+	KUNIT_EXPECT_TRUE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_EQ(test, t8103_sleep.rtc_restore_ret, -EIO);
+	t8103_sleep_ops.pmu_wake(&t->s);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_wake_used);
+	KUNIT_EXPECT_EQ(test, t8103_sleep.rtc_restore_ret, 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), later);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_CTL - T8103_RTC_CTL], 0x41);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_MASK - T8103_RTC_CTL], 0);
+
+	/* 11. SMC notice transport error propagates without arming RTC. */
 	apple_sleep_test_t8103_rtc_set(t, 0, 0, -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), -ETIMEDOUT);
 	KUNIT_EXPECT_FALSE(test, t->s.smc_event_taken);

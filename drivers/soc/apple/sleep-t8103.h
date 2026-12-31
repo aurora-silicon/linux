@@ -766,9 +766,10 @@ static bool t8103_rtc_alarm_armed(u8 control, u8 masked)
 static int t8103_rtc_restore_regs(struct apple_sleep *s)
 {
 	u8 ctl_off = (s->rtc.ctl & ~T8103_RTC_CTL_ARMED) | T8103_RTC_CTL_MONITOR;
+	u8 mask_off = s->rtc.mask | T8103_RTC_MASK_ALARM;
 	int ret;
 
-	ret = t8103_pmu_write(s, T8103_RTC_MASK, T8103_RTC_MASK_ALARM);
+	ret = t8103_pmu_write(s, T8103_RTC_MASK, mask_off);
 	if (!ret)
 		ret = t8103_pmu_write(s, T8103_RTC_CTL, ctl_off);
 	if (!ret)
@@ -789,16 +790,17 @@ static int t8103_rtc_restore_regs(struct apple_sleep *s)
  * If apple_sleep_smc_late_notice() consumed an SMC notification past the last
  * refusal (s->smc_event_taken), SMC.OutboxNotEmpty will not wake the SoC.
  * Bring Sera's PMU RTC alarm forward (unless a user's future alarm is already
- * due within SLEEP_RTC_SOON_SECS + SLEEP_RTC_NEAR_SECS) so NUB.SPMI0Sw3IRQ
- * wakes the SoC in 2-3 s. Runs print-free inside commit_regs before WFI.
+ * due within SLEEP_RTC_SOON_SECS + SLEEP_RTC_NEAR_SECS with over a full second
+ * of headroom) so NUB.SPMI0Sw3IRQ wakes the SoC in 2-3 s. Runs print-free
+ * inside commit_regs before WFI.
  */
 static void t8103_rtc_event_alarm(struct apple_sleep *s)
 {
 	struct t8103_sleep *t = &t8103_sleep;
 	u8 ticks[8] = {}, compare[4] = {}, control, masked, event;
-	u8 ctl_off, ctl_on;
+	u8 ctl_off, ctl_on, mask_off, mask_on;
 	bool due_ahead;
-	u64 at, counter;
+	u64 at, now_ticks;
 	int ret;
 
 	s->rtc.read = false;
@@ -833,23 +835,28 @@ static void t8103_rtc_event_alarm(struct apple_sleep *s)
 	}
 
 	sleep_rtc_found(s, at, control, masked, compare, ticks);
-	counter = get_unaligned_le64(ticks) >> 16;
+	s->timer_at = __arch_counter_get_cntpct();
+	now_ticks = s->rtc.ticks +
+		    div_u64((s->timer_at - s->rtc.at) << 16, arch_timer_get_cntfrq());
 	/*
-	 * An already-passed or already-fired alarm has lost its SPMI edge when
-	 * E12 acknowledged T8103_SPMI_VEC_RTC; treat only a strictly future,
-	 * unfired alarm as due to fire on its own.
+	 * An already-passed, already-fired, or <1 s-away alarm can lose its
+	 * SPMI edge to E12's T8103_SPMI_VEC_RTC ack or the post-E13 wake-latch
+	 * clears before WFI. Advance s->rtc.ticks to s->timer_at (matching
+	 * sleep_rtc_wake_soon()) and require over a full second of headroom
+	 * before trusting the existing alarm to wake the SoC on its own.
 	 */
 	due_ahead = t8103_rtc_alarm_armed(control, masked) &&
 		    !(event & T8103_RTC_EVENT_ALARM) &&
-		    (s32)(get_unaligned_le32(compare) - (u32)counter) > 0;
-	s->timer_at = __arch_counter_get_cntpct();
+		    (s32)(get_unaligned_le32(compare) - (u32)(now_ticks >> 16)) > 1;
 	sleep_rtc_wake_soon(s, s->timer_at, compare, &due_ahead);
 	if (!s->rtc.ours)
 		return;
 
 	ctl_off = (s->rtc.ctl & ~T8103_RTC_CTL_ARMED) | T8103_RTC_CTL_MONITOR;
 	ctl_on = s->rtc.ctl | T8103_RTC_CTL_ARMED | T8103_RTC_CTL_MONITOR;
-	ret = t8103_pmu_write(s, T8103_RTC_MASK, T8103_RTC_MASK_ALARM);
+	mask_off = s->rtc.mask | T8103_RTC_MASK_ALARM;
+	mask_on = s->rtc.mask & ~T8103_RTC_MASK_ALARM;
+	ret = t8103_pmu_write(s, T8103_RTC_MASK, mask_off);
 	if (!ret)
 		ret = t8103_pmu_write(s, T8103_RTC_CTL, ctl_off);
 	if (!ret)
@@ -860,15 +867,21 @@ static void t8103_rtc_event_alarm(struct apple_sleep *s)
 				     compare, NULL, sizeof(compare));
 	}
 	if (!ret)
-		ret = t8103_pmu_write(s, T8103_RTC_MASK, 0);
+		ret = t8103_pmu_write(s, T8103_RTC_MASK, mask_on);
 	if (!ret)
 		ret = t8103_pmu_write(s, T8103_RTC_CTL, ctl_on);
 	if (ret) {
-		t8103_rtc_restore_regs(s);
-		s->rtc.ours = false;
+		/*
+		 * Keep s->rtc.ours set if rollback fails transiently so wake
+		 * retries restoring the user's saved Sera RTC registers.
+		 */
+		if (!t8103_rtc_restore_regs(s))
+			s->rtc.ours = false;
 		t->rtc_arm_ret = ret;
 		t->rtc_event_lost = true;
+		return;
 	}
+	t->rtc_wake_used = true;
 }
 
 /*
@@ -881,19 +894,20 @@ static void t8103_rtc_wake_restore(struct apple_sleep *s)
 
 	if (!s->rtc.ours)
 		return;
-	s->rtc.ours = false;
 	t->rtc_restore_ret = t8103_rtc_restore_regs(s);
-	t->rtc_wake_used = true;
+	if (!t->rtc_restore_ret)
+		s->rtc.ours = false;
 }
 
 /*
  * At .pmu_wake (before devices resume): log any late-SMC-event RTC wake or arm
  * failure recorded during commit/wake, and restore Sera RTC under the SPMI bus
- * lock if syscore wake did not already do so.
+ * lock if syscore wake did not already restore it cleanly.
  */
 static void t8103_pmu_wake(struct apple_sleep *s)
 {
 	struct t8103_sleep *t = &t8103_sleep;
+	int restore_ret;
 
 	if (t->rtc_event_lost) {
 		t->rtc_event_lost = false;
@@ -909,16 +923,17 @@ static void t8103_pmu_wake(struct apple_sleep *s)
 		t->rtc_restore_ret = t8103_rtc_restore_regs(s);
 		if (locked)
 			apple_spmi_fifo_unlock(s->pmu_bus);
-		t->rtc_wake_used = true;
 	}
-	if (!t->rtc_wake_used)
-		return;
-	t->rtc_wake_used = false;
-	dev_info(s->dev,
-		 "an SMC event came in the sleep's last steps: the PMU's alarm was set to wake for it\n");
-	if (t->rtc_restore_ret)
+	if (t->rtc_wake_used) {
+		t->rtc_wake_used = false;
+		dev_info(s->dev,
+			 "an SMC event came in the sleep's last steps: the PMU's alarm was set to wake for it\n");
+	}
+	restore_ret = t->rtc_restore_ret;
+	t->rtc_restore_ret = 0;
+	if (restore_ret)
 		dev_warn(s->dev, "the RTC's alarm not put back after the wake: %d\n",
-			 t->rtc_restore_ret);
+			 restore_ret);
 }
 
 static bool t8103_sleep_cpu_valid(u64 mpidr)
