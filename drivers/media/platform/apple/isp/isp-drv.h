@@ -627,6 +627,8 @@ struct apple_isp {
 	struct list_head bufs_pending;
 	struct list_head bufs_submitted;
 	struct list_head bufs_returned;
+	/* Returned and acknowledged while no stream runs. */
+	struct list_head bufs_held;
 	/* Driver-owned NV12 targets, separate from the vb2 lists. */
 	struct isp_surf *discard[ISP_MIN_FRAMES];
 	struct list_head recycle;
