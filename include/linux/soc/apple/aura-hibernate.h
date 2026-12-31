@@ -25,8 +25,14 @@ int aura_hibernate_reprobe_after_thaw(struct device *dev);
 
 #ifdef CONFIG_APPLE_AURA_HIBERNATE
 int aura_hibernate_boot_chosen_u64(const char *name, u64 *val);
+int aura_hibernate_boot_region(struct device_node *np, unsigned int index, u64 *phys, u64 *size);
 #else
 static inline int aura_hibernate_boot_chosen_u64(const char *name, u64 *val) { return -ENODEV; }
+static inline int aura_hibernate_boot_region(struct device_node *np, unsigned int index,
+					     u64 *phys, u64 *size)
+{
+	return -ENODEV;
+}
 #endif
 
 #endif
