@@ -615,6 +615,8 @@ impl Queue {
             }
             return Ok(prepared_ts);
         }
+        // Before the fast check: it would accept graphs a cold hibernation left behind.
+        self.reset_stale_cold_hib_graphs();
         let g17p_rend_blocks = if renders { self.g17p_render_need()? } else { 0 };
         let has_render_burst = || {
             render_count >= 2

@@ -207,6 +207,9 @@ ASAHI_TESTS = {
                        'drop-wait-event', 'snapshot-after-poll',
                        'drop-post-event-fine-fallback',
                        'drop-acquire-barrier'], []),
+    'aurora-hib-cold-halt-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('no-halt', 'secondary-runs-on', 'primary-runs-on',
+                                   'no-register-halt', 'receive-left-open', 'halt-always'), out()),
     'aurora-wake-output-tests.py': [(out(), PASS)],
     'nouveau-bar-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',
@@ -761,12 +764,12 @@ ASAHI_TESTS = {
                            (out() + ['--old-ref', 'a0e5cf151159'], KILL)]
         + mutations('--mutation', ('ignore-sleep-handoff', 'wd1-suspend-stops', 'no-bark-in-start',
                                    'no-status-clear', 'reconfig-before-bark', 'register-after-arm',
-                                   'hwrunning-after-arm', 'no-wd1-adopt',
+                                   'hwrunning-after-arm', 'no-wd1-adopt', 'adopt-without-pending',
                                    'no-t6050-wake-restore', 'wd1-hib-no-arm',
-                                   'thaw-clobbers-backstop',
+                                   'thaw-clobbers-backstop', 'thaw-keeps-lost-backstop',
                                    'no-deadline-wd1-adopt', 'deadline-sleep-keeps-wd1',
                                    'deadline-sleep-full-stop',
-                                   'deadline-sleep-no-ping'), out()),
+                                   'deadline-sleep-no-ping', 'route-off-boot-word'), out()),
     # 9250adf4c15e8 recycles busnum before USB_BUS_REMOVE and notifies outside usb_bus_idr_lock.
     'usb-bus-notify-order-tests.py': [(out(), PASS),
                                       (out() + ['--old-ref', '9250adf4c15e8'], KILL)]
@@ -777,8 +780,26 @@ ASAHI_TESTS = {
                                      (out() + ['--old-ref', 'c80d78247f3de9d7444bf903207d472f26585af4'], KILL)]
         + mutations('--mutation', ('writer-free-always', 'writer-ignore-map-page',
                                    'free-unchecked', 'no-flush'), out()),
+    # Drivers that wait for a resume go on once init leaves the initramfs without one.
+    'hibernate-exit-page-tests.py': [([], PASS)],
+    'hibernate-resume-wait-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-wait', 'clear-at-once', 'time-limit', 'look-once',
+                                   'no-trigger', 'no-lock', 'wait-for-lock', 'lock-leak',
+                                   'not-cancelled', 'not-pending', 'root-ref-leak',
+                                   'late-clear'), []),
+    # What depends on them waits with them; all other devices keep the deferred probe timeout.
+    'deferred-probe-resume-tests.py': [([], PASS)]
+        + mutations('--mutation', ('count-through', 'hold-all', 'supplier-only', 'any-supplier',
+                                   'supplier-leak', 'not-registered', 'never-done',
+                                   'not-retried', 'no-time', 'expired-time', 'no-extension',
+                                   'no-turn', 'in-sleep', 'in-attempt'), []),
     'hibernate-layout-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('hash-zero-rel', 'rel-nomap-not-kept',
+        + mutations('--mutation', ('sep-session-not-hashed',
+                                   'sep-session-presence-only',
+                                   'sep-session-iova-not-hashed',
+                                   'hash-zero-rel', 'rel-nomap-not-kept',
+                                   'release-address-by-value',
+                                   'release-address-presence-only',
                                    'mbox-nomap-not-kept', 'no-t8103-exclude',
                                    'reject-identity-dma-ranges',
                                    'layout-not-required', 'sep-handoff-ignored',
@@ -837,6 +858,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('admit-driver-map', 'map-node-admits', 'commit-prepared-bind',
                                    'commit-bind', 'uncharged-driver-map',
                                    'wrong-scope', 'wrong-budget', 'wrong-operation'), out()),
+    'asahi-reserved-links-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('snapshot-unconfined', 'restore-unconfined', 'confine-any',
+                                   'write-before-check'), out()),
     'asahi-stats-raw-tests.py': [([], PASS)],
     'user-subpage-rmap-gfp-tests.py': [([], PASS)]
         + mutations('--mutation', ('force-nowait', 'prepare-nowait',
@@ -965,7 +989,7 @@ ASAHI_TESTS = {
     'bt-mgmt-le-coded-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ignore-broken-le-coded',), out()),
     'macsmc-session-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('stale-generation', 'skip-rail-check'), out()),
+        + mutations('--mutation', ('stale-generation', 'skip-rail-check', 'keep-lane'), out()),
     'cio-native-tests.py': [(out('--output'), PASS)],
     'centauri-awdl-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-awdl-suspend-tests.py': [(out(), PASS)]
@@ -1074,6 +1098,16 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('always-external', 'short-timeout', 'abort-on-hpd-err',
                                      'no-restore-crtc-off', 'no-hpd-rearm', 'skip-retained',
                                      'skip-split'), []),
+    # The external DCP's hibernation restore checks the always-on power word first.
+    'dcp-hib-ext27-power-tests.py': [([], PASS)]
+        + mutations('--mutation', ('always-on', 'late-reset', 'stale-idle-power', 'stale-fw-down',
+                                     'stale-paused'), []),
+    # .freeze holds its mailbox and link work; .restore_early drops the old session.
+    'dcp-hib-ext27-hold-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-hold', 'link-work-left', 'idle-timer-left',
+                                     'idle-still-armed', 'wake-for-image', 'wake-while-held',
+                                     'no-early', 'read-early', 'no-pmp-resume',
+                                     'external-dart-deferred', 'no-thaw'), []),
     # Primary DCPs with external outputs route to dcp_s2r_ext_capable().
     'dcp-s2r-primary-ext-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',
@@ -1905,6 +1939,9 @@ ASAHI_TESTS = {
                                    'mbox-lost-ignored', 'enclave-missing-ignored',
                                    'panel-ignored',
                                    'cold-restore-keeps-enclave', 'enclave-silent-ignored',
+                                   'keystore-only-ignored', 'used-session-ignored',
+                                   'image-session-ignored', 'claim-not-recorded', 'claim-kept',
+                                   'image-kept', 'waiting-probe-forgotten', 'used-released',
                                    'pmp-error-ignored',
                                    'pmp-stopped-ignored', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.

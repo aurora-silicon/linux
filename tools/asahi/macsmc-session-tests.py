@@ -22,7 +22,12 @@ typedef uint32_t __le32;
 struct device_node { int dummy; };
 struct device { bool driver; };
 struct platform_device { struct device dev; };
-struct apple_smc { uint64_t bind_gen; int boot_stage; int mutex; };
+struct apple_smc {
+	uint64_t bind_gen;
+	int boot_stage, mutex, saved_fault, saved_restore_error;
+	bool saved_pending, saved_blocked, saved_recovery, saved_scope, saved_committed;
+	bool atomic_pending, ap_notified;
+};
 struct apple_smc_key_info { int size, type_code, flags; };
 
 static struct platform_device supplier = { .dev.driver = true };
@@ -44,6 +49,9 @@ static const unsigned int apple_pmp_power_keys[] = { 0, 1, 2 };
 #define atomic64_inc_return(p) (++*(p))
 #define dev_err_probe(dev, err, ...) (err)
 #define dev_err(...) ((void)0)
+#define dev_info(...) ((void)0)
+#define guard(type) (void)
+#define smp_store_release(p, v) (*(p) = (v))
 #define dev_get_drvdata(dev) ((void)(dev), &chip)
 #define apple_rtkit_reinit(rtk) 0
 #define apple_rtkit_wake(rtk) 0
@@ -99,7 +107,13 @@ int main(void)
 
 	/* Same key count, but one key changed type in the next session. */
 	bad_type = true;
+	chip.saved_pending = chip.saved_blocked = chip.saved_recovery = true;
+	chip.atomic_pending = chip.ap_notified = true;
+	chip.saved_fault = -EIO;
 	assert(apple_smc_restore(&supplier.dev) == 0);
+	/* Nor does a command the image left in flight hold the new session's lane. */
+	assert(!chip.saved_pending && !chip.saved_blocked && !chip.saved_recovery);
+	assert(!chip.atomic_pending && !chip.ap_notified && !chip.saved_fault);
 	assert(apple_pmp_power_read_rails(mw) == -EINVAL);
 	assert(queries == 6 && reads == 6);
 	bad_type = false;
@@ -131,16 +145,19 @@ int main(void)
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--out', type=Path)
-    parser.add_argument('--mutation', choices=['stale-generation', 'skip-rail-check'])
+    parser.add_argument('--mutation', choices=['stale-generation', 'skip-rail-check', 'keep-lane'])
     args = parser.parse_args()
     smc = (ROOT / 'drivers/mfd/macsmc.c').read_text()
     thermal = (ROOT / 'drivers/thermal/apple-pmp-thermal.c').read_text()
     body = ''.join(function(smc, name) for name in
-                   ('apple_smc_start', 'apple_smc_restore', 'apple_smc_thaw'))
+                   ('apple_smc_reset_lane', 'apple_smc_start', 'apple_smc_restore',
+                    'apple_smc_thaw'))
     body += function(thermal, 'apple_pmp_power_read_rails')
     if args.mutation == 'stale-generation':
         body = body.replace('smc->bind_gen = atomic64_inc_return(&apple_smc_bind_gen);', '')
         body = body.replace('smc->bind_gen = 0;', '')
+    if args.mutation == 'keep-lane':
+        body = body.replace('\tapple_smc_reset_lane(smc);', '\t(void)apple_smc_reset_lane;')
     if args.mutation == 'skip-rail-check':
         body = body.replace('smc->bind_gen != pmp_thermal.validated_smc_gen',
                             '!pmp_thermal.validated_smc_gen')

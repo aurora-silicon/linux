@@ -136,7 +136,8 @@ struct cen_bt {
 	u8 hrb_last_link_type;
 	u32 scan_dup_rewritten, accept_list_hidden;
 	bool dup_filter_fallback;
-	bool transport_paused, transport_sleep_sent, deep_d3;
+	bool transport_paused, transport_sleep_sent, deep_d3, cold_restored;
+	bool absent;	/* function 2 is gone until the N1 boots again */
 	u32 saved_memswap[3];
 	/* MSI backed by a DMA buffer, outside the PCI core's IRQ allocation. */
 	struct {
@@ -1215,7 +1216,7 @@ static int cen_hci_open(struct hci_dev *hdev)
 	struct cen_bt *bt = hci_get_drvdata(hdev);
 
 	mutex_lock(&bt->lock);
-	if (bt->removing || bt->faulted) {
+	if (bt->removing || bt->faulted || bt->absent) {
 		mutex_unlock(&bt->lock);
 		return -ENETDOWN;
 	}
@@ -1256,7 +1257,7 @@ static void cen_hci_reset(struct hci_dev *hdev)
 	bt->hrb_sync_pending_wire = 0;
 	bt->hrb_sync_pending_orig = 0;
 	paused = READ_ONCE(bt->transport_paused);
-	if (!paused && bt->bar && bt->arena) {
+	if (!paused && !bt->absent && bt->bar && bt->arena) {
 		exec = readl(bt->bar + 0x18);
 		ipc = readl(bt->bar);
 		bt_dev_err(hdev,
@@ -1560,6 +1561,10 @@ out:
 static void cen_stop(struct cen_bt *bt)
 {
 	cancel_delayed_work_sync(&bt->poll);
+	if (READ_ONCE(bt->cold_restored)) {
+		dma_free_coherent(&bt->pdev->dev, CEN_ARENA_SIZE, bt->arena, bt->dma);
+		return;
+	}
 	pci_clear_master(bt->pdev);
 	/* Retain any published arena after detaching until a fresh firmware boot. */
 	if (bt->ipc_requested || !pci_wait_for_pending_transaction(bt->pdev))
@@ -1574,8 +1579,12 @@ static int cen_status_show(struct seq_file *s, void *unused)
 	unsigned int i;
 
 	mutex_lock(&bt->lock);
-	seq_printf(s, "exec=%u ipc=%u running=%u tx_head=%u tx_consumed=%u rx_head=%u rx_consumed=%u queued=%u\n",
-		   readl(bt->bar + 0x18), readl(bt->bar), bt->running,
+	if (bt->absent)
+		seq_puts(s, "function absent; endpoint reads disabled\n");
+	else
+		seq_printf(s, "exec=%u ipc=%u ", readl(bt->bar + 0x18), readl(bt->bar));
+	seq_printf(s, "running=%u tx_head=%u tx_consumed=%u rx_head=%u rx_consumed=%u queued=%u\n",
+		   bt->running,
 		   bt->tx_head, cen_tail(bt, 1), bt->rx_head, cen_tail(bt, 7),
 		   skb_queue_len(&bt->txq));
 	seq_printf(s, "peripheral_exec=%u peripheral_ipc=%u sleep_status=%u transport_paused=%u\n",
@@ -1660,6 +1669,9 @@ static int cen_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return ret;
 	bt->bar = pcim_iomap_table(pdev)[0];
+	/* A bind by hand can find the N1 in its ROM: no BAR read then */
+	if (!pci_device_is_present(pdev))
+		return -ENODEV;
 	/*
 	 * The function appears with the N1's IPC start, before Beta's firmware runs.
 	 * apple_centauri attaches it again once that firmware is up.
@@ -1784,6 +1796,14 @@ static int cen_suspend(struct device *dev)
 	u16 flags;
 	int cap, ret;
 
+	/*
+	 * Another sleep before the N1 was booted again: function 2 still does not
+	 * exist and the transport is stopped. Leave both to the unbind.
+	 */
+	if (bt->absent) {
+		device_set_awake_path(dev);
+		return pci_save_state(pdev);
+	}
 	mutex_lock(&bt->lock);
 	WRITE_ONCE(bt->transport_paused, true);
 	mutex_unlock(&bt->lock);
@@ -1909,6 +1929,8 @@ static int cen_resume_noirq(struct device *dev)
 	struct pci_dev *pdev = bt->pdev;
 	u32 id = 0;
 
+	if (bt->absent)
+		return 0;
 	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) || id == ~0U)
 		return 0;
 
@@ -1924,16 +1946,16 @@ static int cen_resume(struct device *dev)
 	u32 id = 0;
 	int ret;
 
+	if (bt->absent)
+		return 0;
 	if (pci_read_config_dword(bt->pdev, PCI_VENDOR_ID, &id) || id == ~0U) {
 		bt->deep_d3 = false;
 		bt->sleep_msi.saved = false;
 		bt->transport_sleep_sent = false;
 		mutex_lock(&bt->lock);
+		bt->absent = true;
 		WRITE_ONCE(bt->transport_paused, false);
-		if (bt->running) {
-			bt->running = false;
-			cen_queue_fault_locked(bt);
-		}
+		cen_queue_fault_locked(bt);
 		mutex_unlock(&bt->lock);
 		return 0;
 	}
@@ -1967,9 +1989,58 @@ static int cen_resume(struct device *dev)
 	return 0;
 }
 
+#ifdef CONFIG_HIBERNATION
+/*
+ * After a cold hibernation restore, the boot loader reset the N1 chip into its
+ * single-function ROM personality, so function 2 does not exist yet until the
+ * Control driver's recovery re-boots the chip and rescans it. Avoid touching
+ * the stale BAR or MSI capability; keep transport paused until function 0
+ * unbinds this instance and re-attaches Beta after IPC startup. Until then
+ * nothing answers a command: refuse them, or the HCI core's resume waits for
+ * its 2 s command timeout and holds up the end of the restore and the unbind.
+ */
+static int cen_restore_noirq(struct device *dev)
+{
+	if (pm_hibernate_restored_cold())
+		return 0;
+	return cen_resume_noirq(dev);
+}
+
+static int cen_restore(struct device *dev)
+{
+	struct cen_bt *bt = pci_get_drvdata(to_pci_dev(dev));
+
+	if (!pm_hibernate_restored_cold())
+		return cen_resume(dev);
+
+	mutex_lock(&bt->lock);
+	WRITE_ONCE(bt->cold_restored, true);
+	bt->absent = true;
+	WRITE_ONCE(bt->transport_paused, true);
+	bt->transport_sleep_sent = false;
+	bt->running = false;
+	mutex_unlock(&bt->lock);
+	dev_dbg(dev, "hibernation restore: awaiting N1 Control re-boot of Beta\n");
+	return 0;
+}
+#endif
+
 static const struct dev_pm_ops cen_pm_ops = {
-	SYSTEM_SLEEP_PM_OPS(cen_suspend, cen_resume)
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(cen_suspend_noirq, cen_resume_noirq)
+	.suspend = pm_sleep_ptr(cen_suspend),
+	.resume = pm_sleep_ptr(cen_resume),
+	.freeze = pm_sleep_ptr(cen_suspend),
+	.thaw = pm_sleep_ptr(cen_resume),
+	.poweroff = pm_sleep_ptr(cen_suspend),
+#ifdef CONFIG_HIBERNATION
+	.restore = cen_restore,
+	.restore_noirq = cen_restore_noirq,
+#else
+	.restore = pm_sleep_ptr(cen_resume),
+	.restore_noirq = pm_sleep_ptr(cen_resume_noirq),
+#endif
+	.suspend_noirq = pm_sleep_ptr(cen_suspend_noirq),
+	.resume_noirq = pm_sleep_ptr(cen_resume_noirq),
+	.thaw_noirq = pm_sleep_ptr(cen_resume_noirq),
 };
 
 static const struct pci_device_id cen_ids[] = {

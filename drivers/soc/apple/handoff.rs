@@ -2,6 +2,8 @@
 //! Inherit Aura's running SEP session. A bad descriptor must stop probe:
 //! replaying even one registration can strand the enclave until reboot.
 
+use core::ops::Deref;
+
 use crate::{dt, proto, shmem, EndpointTable, OolPair, MAX_ENDPOINTS, OOL_SIZE_XARM, SKS_ALLOC};
 use kernel::{bindings, device, error::to_result, prelude::*, soc::apple::mailbox::Message};
 
@@ -55,15 +57,15 @@ pub(crate) struct SepHandoff {
 }
 
 impl SepHandoff {
-    pub(crate) fn parse<'a>(get: impl Fn(&CStr) -> Result<&'a [u8]>) -> Result<Self> {
+    pub(crate) fn parse<B: Deref<Target = [u8]>>(get: impl Fn(&CStr) -> Result<B>) -> Result<Self> {
         let word = |key: &CStr| -> Result<u32> {
             Ok(u32::from_be_bytes(
-                get(key)?.try_into().map_err(|_| EINVAL)?,
+                (*get(key)?).try_into().map_err(|_| EINVAL)?,
             ))
         };
         let addr = |key: &CStr| -> Result<u64> {
             Ok(u64::from_be_bytes(
-                get(key)?.try_into().map_err(|_| EINVAL)?,
+                (*get(key)?).try_into().map_err(|_| EINVAL)?,
             ))
         };
         let region = |pa, iova, size| -> Result<HandoffRegion> {
@@ -84,7 +86,7 @@ impl SepHandoff {
             return Err(EINVAL);
         }
         let mut endpoints = KVec::new();
-        endpoints.extend_from_slice(ids, GFP_KERNEL)?;
+        endpoints.extend_from_slice(&ids, GFP_KERNEL)?;
         let raw = get(c"discovered-messages")?;
         if raw.len() % 8 != 0 || raw.len() / 8 > MAX_DISCOVERY_MESSAGES {
             return Err(EINVAL);
@@ -120,9 +122,9 @@ impl SepHandoff {
             sks_seq: word(c"sks-seq")?,
             mbl_pa: addr(c"mbl-pa")?,
             mbl_size: word(c"mbl-size")? as usize,
-            csr_slot_uuid: get(c"csr-slot-uuid")?.try_into().map_err(|_| EINVAL)?,
+            csr_slot_uuid: (*get(c"csr-slot-uuid")?).try_into().map_err(|_| EINVAL)?,
             csr_slot_flags: word(c"csr-slot-flags")?,
-            csr_digest: get(c"csr-digest")?.try_into().map_err(|_| EINVAL)?,
+            csr_digest: (*get(c"csr-digest")?).try_into().map_err(|_| EINVAL)?,
             measured_boot_log: KVec::new(),
         };
         h.validate()?;
@@ -519,7 +521,7 @@ mod tests {
             let be = flags.to_be_bytes();
             let h = SepHandoff::parse(|k| {
                 if k == c"csr-slot-flags" {
-                    Ok(&be)
+                    Ok(&be[..])
                 } else {
                     fixture(k)
                 }
@@ -607,7 +609,7 @@ mod tests {
         assert!(MblHeader::parse(&padded, &h).is_err());
         let mut ro = SepHandoff::parse(|k| {
             if k == c"csr-slot-flags" {
-                Ok(&[0; 4])
+                Ok(&[0u8; 4][..])
             } else {
                 fixture(k)
             }

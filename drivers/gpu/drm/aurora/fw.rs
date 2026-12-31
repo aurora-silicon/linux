@@ -57,11 +57,9 @@ mod submit;
 mod telemetry;
 mod tier3;
 
+pub(crate) use self::boot::{sksm_gating_clear_stage, sksm_j813_defer_eps, SksmGatingClear};
 #[cfg(CONFIG_KUNIT = "y")]
-pub(crate) use self::boot::{
-    sksm_j813_defer_eps, sksm_v26b123_defer_eps, SksmGatingClear, sksm_gating_clear_stage,
-    rtkit_shmem_aligned_size,
-};
+pub(crate) use self::boot::{rtkit_shmem_aligned_size, sksm_v26b123_defer_eps};
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::classic::{
     CL_PIPE_SCRATCH_BYTES, CL_PIPE_CACHED_BYTES, CL_WORK_BASE_GVA, CL_WORK_TOTAL_BYTES,
@@ -116,7 +114,7 @@ pub(crate) use self::events::{
 pub(crate) use self::events::CompScan;
 #[cfg(not(CONFIG_KUNIT = "y"))]
 use self::events::CompScan;
-use self::events::COMP_RECORDS;
+use self::events::{COMP_RECORDS, COMP_UNFINISHED};
 pub(crate) use self::memory::{
     SKSM_COMP_QID_BASE, SKSM_COMP_GRAPH_SLOTS, KilledSchedPages, avoid_mask, pick_qid,
     PooledGraph, IdlePool, ShrinkStep, FwObj, CachedFamily, SKSM_RENDER_QUEUE_SIZE, FwPool,
@@ -485,6 +483,7 @@ struct OwnedInitData {
     _v26: Option<KBox<V26Buffers>>,
     bundle_idx: Option<usize>,
     sksm_rings_idx: Option<usize>,
+    compute_sched_idx: Option<usize>,
     comp_ring0_idx: Option<usize>,
     comp_ring1_idx: Option<usize>,
     data: InitData,
@@ -547,6 +546,8 @@ pub(crate) struct Firmware {
     raw_dev: *mut bindings::device,
     spec: &'static ChipSpec,
     profile: &'static AbiProfile,
+    topo: KBox<Topology>,
+    opp: KBox<OppTable>,
     uat: Arc<Uat>,
     ledger: Arc<crate::gem::Ledger>,
     #[pin]
@@ -840,7 +841,11 @@ pub(crate) struct Firmware {
     sleep_refused: AtomicBool,
     s2idle_paused: AtomicBool,
     sleep_epoch: AtomicU64,
+    cold_hib_epoch: AtomicU64,
     hib_state: AtomicU8,
+    /// A resume from disk power-cycled the GPU: the boot that resumed the image staged its
+    /// firmware anew and left the ASC CPUs halted, so teardown must not touch the hardware.
+    hib_lost: AtomicBool,
 }
 
 pub(crate) struct ClientOpenGuard(Arc<Firmware>);
@@ -878,6 +883,7 @@ fn new_owned_init_data(profile: &'static AbiProfile) -> Result<KBox<OwnedInitDat
             _v26: None,
             bundle_idx: None,
             sksm_rings_idx: None,
+            compute_sched_idx: None,
             comp_ring0_idx: None,
             comp_ring1_idx: None,
             data: InitData {
@@ -1293,9 +1299,14 @@ impl Firmware {
             fsleep(Delta::from_micros(200));
         }
         shim::delayed_work_cancel(self.m5_idle_work());
+        let lost = self.hib_lost.load(Ordering::Acquire);
         {
             let _tx = self.sksm_tx.lock();
-            self.release_m5_gating_hold();
+            if lost {
+                self.m5_gating_held.store(false, Ordering::Release);
+            } else {
+                self.release_m5_gating_hold();
+            }
         }
         /* Phase A: Quiesce GFX first then GFX1 on Classic; reversed on SKSM. */
         let idle_allowed = self.spec.idle_power_off();
@@ -1334,30 +1345,39 @@ impl Firmware {
                 }
             }
         }
-        /* Phase B: Mask mailbox RX and stop ASC CPUs (Secondary then Primary on SKSM). */
-        if !sec.is_null() {
-            // SAFETY: `sec` is valid until `apple_rtkit_free`.
-            unsafe { bindings::apple_rtkit_set_recv_enabled(sec, false) };
-        }
-        let _ = shim::mbox_stop_cpu(self.mbox_sec);
-        if !pri.is_null() {
-            // SAFETY: `pri` is valid until `apple_rtkit_free`.
-            unsafe { bindings::apple_rtkit_set_recv_enabled(pri, false) };
-        }
-        if !shim::mbox_stop_cpu(self.mbox_pri) { self.halt_asc_cpu(); }
-        if !pri.is_null() && shutdown_writes_g17_gating(self.spec) {
-            self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0, 0x4, true);
-        }
-        self.halted.store(true, Ordering::Release);
-        /* Disable G17 GPU-to-fabric bridge AFTER both ASC CPUs stop and BEFORE
-         * apple_rtkit_free releases mailbox power references (required for M5 reprobe). */
-        if !is_classic && self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
-            && !self.sgx_base.is_null() && self.sgx_size >= (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64
-        {
-            for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
-                self.sgx_rmw32(off, 1, 0, false);
+        /* Phase B: Mask mailbox RX and stop ASC CPUs (Secondary then Primary on SKSM). After a
+         * resume from disk the boot left the hardware as at power-on, which the next probe
+         * expects: forget the CPUs and touch nothing. */
+        if lost {
+            self.uat.detach();
+            shim::mbox_forget_cpu(self.mbox_sec);
+            shim::mbox_forget_cpu(self.mbox_pri);
+            self.halted.store(true, Ordering::Release);
+        } else {
+            if !sec.is_null() {
+                // SAFETY: `sec` is valid until `apple_rtkit_free`.
+                unsafe { bindings::apple_rtkit_set_recv_enabled(sec, false) };
             }
-            shim::dsb_sy();
+            let _ = shim::mbox_stop_cpu(self.mbox_sec);
+            if !pri.is_null() {
+                // SAFETY: `pri` is valid until `apple_rtkit_free`.
+                unsafe { bindings::apple_rtkit_set_recv_enabled(pri, false) };
+            }
+            if !shim::mbox_stop_cpu(self.mbox_pri) { self.halt_asc_cpu(); }
+            if !pri.is_null() && shutdown_writes_g17_gating(self.spec) {
+                self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0, 0x4, true);
+            }
+            self.halted.store(true, Ordering::Release);
+            /* Disable G17 GPU-to-fabric bridge AFTER both ASC CPUs stop and BEFORE
+             * apple_rtkit_free releases mailbox power references (required for M5 reprobe). */
+            if !is_classic && self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
+                && !self.sgx_base.is_null() && self.sgx_size >= (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64
+            {
+                for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
+                    self.sgx_rmw32(off, 1, 0, false);
+                }
+                shim::dsb_sy();
+            }
         }
         for (rtk, cookie_slot) in [(sec, &self.cookie_sec), (pri, &self.cookie_pri)] {
             if !rtk.is_null() {

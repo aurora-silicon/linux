@@ -415,6 +415,15 @@
 		status = "disabled";
 	};
 
+	/* The power states in use are in the board files. */
+	pmgr_nub: power-management@388280000 {
+		compatible = "apple,t8142-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+		reg = <0x3 0x88280000 0 0x4000>;
+		apple,aon-pmgr;
+		#address-cells = <1>;
+		#size-cells = <1>;
+	};
+
 	/*
 	 * The CPU clusters' power-gate enables, in /arm-io/pmgr reg[34]: E at
 	 * +0x0 and P at +0x60, the offsets T8132 has and the two words

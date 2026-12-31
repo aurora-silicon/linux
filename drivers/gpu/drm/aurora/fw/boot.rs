@@ -199,12 +199,18 @@ static SKSM_RTKIT_OPS: bindings::apple_rtkit_ops = rtkit_ops(
 );
 
 impl Firmware {
+    #[inline(never)]
+    fn box_topology(topo: &Topology) -> Result<KBox<Topology>> {
+        Ok(KBox::new(*topo, GFP_KERNEL)?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn boot(
         raw_dev: *mut bindings::device, profile: &'static AbiProfile,
-        spec: &'static ChipSpec, topo: &Topology, opp: &OppTable, uat: Arc<Uat>,
+        spec: &'static ChipSpec, topo: &Topology, opp: KBox<OppTable>, uat: Arc<Uat>,
         ledger: Arc<crate::gem::Ledger>, asc: IoRegion, sgx: IoRegion,
     ) -> Result<Arc<Self>> {
+        let topo_box = Self::box_topology(topo)?;
         let pool = FwPool::new(raw_dev, spec, uat.clone())?;
         let directory = kernel::debugfs::Dir::new(c"drm-aurora");
         let view = CachedPoolView(pool.clone());
@@ -380,7 +386,7 @@ impl Firmware {
         let pool_windows = crate::queue::sksm_pool_windows(spec, topo.num_clusters_total);
         let fw = Arc::pin_init(
             pin_init!(Self {
-                raw_dev, spec, profile, uat, ledger,
+                raw_dev, spec, profile, topo: topo_box, opp, uat, ledger,
                 _cached_pool <- directory.read_only_file(c"cached_pool", view),
                 debugfs_state, _debugfs_files: debugfs_files,
                 pool, _sgx: sgx, _asc: asc, sgx_phys, sgx_base, sgx_size, asc_base, asc_size,
@@ -560,7 +566,9 @@ impl Firmware {
                 sleep_paused: AtomicBool::new(false), sleep_drained: AtomicBool::new(false),
                 sleep_refused: AtomicBool::new(false), s2idle_paused: AtomicBool::new(false),
                 sleep_epoch: AtomicU64::new(0),
+                cold_hib_epoch: AtomicU64::new(0),
                 hib_state: AtomicU8::new(crate::sleep::HibState::Running as u8),
+                hib_lost: AtomicBool::new(false),
             }),
             GFP_KERNEL,
         )?;
@@ -587,7 +595,7 @@ impl Firmware {
                 &fw.tier3_recheck_timer,
                 shim::hrtimer_alloc(tier3_recheck_timer_cb, ctx).cast(),
             )?;
-            fw.boot_tier3(topo, &fw._asc, &fw._sgx)?;
+            fw.boot_tier3(&fw.topo, &fw._asc, &fw._sgx)?;
         } else if spec.is_classic() {
             add_work(&fw.classic_reclaim_work, classic_reclaim_work_cb)?;
             add_work(&fw.classic_doorbell_work, classic_doorbell_work_cb)?;
@@ -597,7 +605,7 @@ impl Firmware {
                 &fw.classic_coalesce_timer,
                 shim::hrtimer_alloc(classic_coalesce_timer_cb, ctx).cast(),
             )?;
-            fw.boot_classic(topo, opp, &fw._asc)?;
+            fw.boot_classic(&fw.topo, &fw.opp, &fw._asc)?;
         } else {
             let rtw = shim::rt_worker_alloc();
             put_ptr(&fw.sksm_rt_worker, rtw.cast())?;
@@ -610,7 +618,7 @@ impl Firmware {
                 add_dwork(&fw.m5_idle_work, m5_gating_idle_work_cb)?;
                 add_dwork(&fw.m5_thermal_work, m5_thermal_work_cb)?;
             }
-            fw.boot_sksm(topo, opp, &fw._asc)?;
+            fw.boot_sksm(&fw.topo, &fw.opp, &fw._asc)?;
         }
         if fw.crashed.load(Ordering::Acquire) != 0 {
             fw.shutdown();
@@ -962,8 +970,10 @@ impl Firmware {
             put_u64(cs, 0x30, 0x0000_0000_ff00_0000);
         }
         let compute_sched_gpu_va = compute_sched.gpu_va;
-        mark_clean(owned._objs.len());
+        let compute_sched_idx = owned._objs.len();
+        mark_clean(compute_sched_idx);
         owned._objs.push(compute_sched, GFP_KERNEL)?;
+        owned.compute_sched_idx = Some(compute_sched_idx);
         let desc = || { self.pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true) };
         owned.data.pb_desc = push_buf(&mut owned._objs, desc()?)?;
         let pp_obj = if self.spec.is_hal400() {
@@ -1454,7 +1464,7 @@ impl Firmware {
         Ok(())
     }
 
-    fn sksm_postboot_hw_setup(&self) {
+    pub(super) fn sksm_postboot_hw_setup(&self) {
         if self.sgx_base.is_null() || self.spec.is_j813_forms() { return; }
         if self.spec.has_flag(CHIP_F_M5_FW_PREP)
             && self.sgx_size >= (regs::SGX_G17_M5_PREP + 4) as u64 {
@@ -1482,7 +1492,7 @@ impl Firmware {
         self.v26_temp_need_bump.store(true, Ordering::Release);
     }
 
-    fn start_sksm_eps(rtk: *mut bindings::apple_rtkit) -> Result {
+    pub(super) fn start_sksm_eps(rtk: *mut bindings::apple_rtkit) -> Result {
         // SAFETY: `rtk` is live.
         unsafe {
             to_result(bindings::apple_rtkit_start_ep(rtk, regs::EP_FIRMWARE))?;
@@ -1490,7 +1500,7 @@ impl Firmware {
         }
     }
 
-    fn start_sksm_asc(
+    pub(super) fn start_sksm_asc(
         rtk: *mut bindings::apple_rtkit, mbox: *mut AppleMbox, asc: Option<&IoRegion>,
         start_eps: bool, use_boot: bool,
     ) -> Result {
@@ -1696,7 +1706,7 @@ impl Firmware {
         Ok(())
     }
 
-    fn send_sksm_initdata(
+    pub(super) fn send_sksm_initdata(
         &self, rtk: *mut bindings::apple_rtkit, root_va: u64, await_ack: bool,
     ) -> Result {
         if self.crashed.load(Ordering::Acquire) != 0 { return Err(EIO); }

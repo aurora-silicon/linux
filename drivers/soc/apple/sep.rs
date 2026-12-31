@@ -1895,6 +1895,41 @@ impl MailCallback for SepData {
 
 struct SepDriver(Arc<SepData>, attach::Attribute);
 
+/// The probe's claim on the boot's SEP session, against a hibernation image loaded meanwhile: the
+/// restored kernel would need the same session, and the xART store as it was. Dropped before
+/// [`Self::used`], it gives the session back.
+struct SessionClaim;
+
+impl SessionClaim {
+    /// Fails with `EPROBE_DEFER` while an image is being loaded.
+    fn new() -> Result<Self> {
+        #[cfg(CONFIG_APPLE_AURA_HIBERNATE)]
+        // SAFETY: only reads and sets a state under its own lock.
+        kernel::error::to_result(unsafe { bindings::aura_hibernate_sep_session_claim() })?;
+        Ok(Self)
+    }
+
+    /// Records in built-in code that this kernel uses the session from now on. The record
+    /// outlives a failed probe and an unloaded module.
+    fn used(self) {
+        #[cfg(CONFIG_APPLE_AURA_HIBERNATE)]
+        // SAFETY: as above.
+        unsafe {
+            bindings::aura_hibernate_sep_session_used()
+        };
+    }
+}
+
+impl Drop for SessionClaim {
+    fn drop(&mut self) {
+        #[cfg(CONFIG_APPLE_AURA_HIBERNATE)]
+        // SAFETY: as above. It changes nothing once the session is used.
+        unsafe {
+            bindings::aura_hibernate_sep_session_release()
+        };
+    }
+}
+
 // Deliberately not exported as a module alias: udev must not load the driver
 // on its own. The loader service loads it once the iBoot system container's
 // partition link exists, which the xART store needs at probe, and only after
@@ -1917,7 +1952,20 @@ impl platform::Driver for SepDriver {
         pdev: &'bound platform::Device<device::Core<'_>>,
         _info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        // The session the boot loader hands over, or the one registration it
+        // leaves to Linux, is the restored kernel's: do not use it up in the
+        // kernel that only loads the image. An initrd that needs the key store
+        // to reach the image cannot wait for it.
         let dev: &device::Device<device::Core<'_>> = pdev.as_ref();
+        // SAFETY: `dev` is the registered device that is being probed.
+        if !attach::requested()
+            && unsafe { bindings::driver_deferred_probe_wait_resume(dev.as_raw()) }
+        {
+            return Err(EPROBE_DEFER);
+        }
+        // A resume may still be asked for from here on, and this probe is not blocked by it: one
+        // of the two gets the session, before anything of it or of the xART store is touched.
+        let session = SessionClaim::new()?;
         let sep_node = dt::DtNode::of_device(dev).ok_or(ENODEV)?;
 
         // J700's SEP DART window starts above 4 GiB. Leave the proven masks
@@ -1928,6 +1976,7 @@ impl platform::Driver for SepDriver {
         }
 
         if dt::registration_already_sent(&sep_node) {
+            session.used();
             dev_err_ratelimited!(
                 dev,
                 "the SEP was already booted or registered on this boot by an earlier load (marker property present). Linux cannot reset it and the handoff cannot be repeated, so reloading the driver is not supported: reboot to attach again. Not probing.\n"
@@ -1962,6 +2011,8 @@ impl platform::Driver for SepDriver {
         if let Some(h) = &data.handoff {
             h.replay(|msg, fields| data.on_discovery(msg, fields));
         }
+        // From the first message on the boot's one session is this kernel's.
+        session.used();
         *data.mbox.lock() = Some(Mailbox::new_byname(dev, c"mbox", data.clone())?);
         // Once the mailbox is installed, `data.mbox` and the mailbox RX
         // callback form an `Arc<SepData>` cycle; any error return below must
