@@ -113,6 +113,7 @@ def build_harness(mutation=None):
         'pump': extract_item(rt_impl, '    fn pump(&self, state: &mut State) {'),
         'publish_compute': extract_item(rt_impl, '    fn publish_compute('),
         'publish_render': extract_item(rt_impl, '    fn publish_render('),
+        'charge': extract_item(rt_impl, '    fn charge('),
         'retire_slot': extract_item(rt_impl, '    fn retire_slot(&self, state: &mut State, slot: usize) {'),
         'retire_render': extract_item(rt_impl, '    fn retire_render(&self, state: &mut State) -> Result {'),
         'retire_render_head': extract_item(rt_impl, '    fn retire_render_head('),
@@ -143,10 +144,7 @@ def build_harness(mutation=None):
     assert _old_ts in rt_methods['publish_render']
     rt_methods['publish_render'] = rt_methods['publish_render'].replace(
         _old_ts, '        let timestamps = packet.render_timestamp_addresses(index);\n', 1)
-    _old_pub = """            if flight.doomed.is_none() {
-                self.publish_render_stamps(state, &flight);
-            }
-"""
+    _old_pub = '                self.publish_render_stamps(state, &flight);\n'
     assert _old_pub in rt_methods['retire_render_head']
     rt_methods['retire_render_head'] = rt_methods['retire_render_head'].replace(_old_pub, '', 1)
 
@@ -225,6 +223,20 @@ def build_harness(mutation=None):
         old = '        pmp_floor_gpu_activity(false);\n'
         assert old in rt_methods['fail_all']
         rt_methods['fail_all'] = rt_methods['fail_all'].replace(old, '', 1)
+    elif mutation in ('charge-stopped-compute', 'drop-ended-compute'):
+        old = 'if !done.stopped {'
+        assert old in rt_methods['service_locked']
+        rt_methods['service_locked'] = rt_methods['service_locked'].replace(
+            old, 'if true {' if mutation.startswith('charge') else 'if done.doomed.is_none() {', 1)
+    elif mutation == 'charge-stopped-render':
+        old = 'if flight.ended[FRAGMENT] || ('
+        assert old in rt_methods['retire_render_head']
+        rt_methods['retire_render_head'] = rt_methods['retire_render_head'].replace(
+            old, 'if true || (', 1)
+    elif mutation == 'drop-ended-render':
+        old = 'flight.ended = ['
+        assert old in rt_methods['blame']
+        rt_methods['blame'] = rt_methods['blame'].replace(old, 'let _unused = [', 1)
     elif mutation == 'shared-unlink-wait':
         old = 'let budget = usize::from(paired);'
         assert old in rt_methods['free_slots']
@@ -617,6 +629,9 @@ mod gpu {{
             self.published_mask ^= 1u64 << slot;
         }}
         pub fn retire(&self, _slot: usize) -> Result<bool> {{ Ok(true) }}
+        pub fn stage_times(&self, slot: usize) -> Result<[u64; 2]> {{
+            Ok([slot as u64 + 1, slot as u64 + 2])
+        }}
         pub fn registered(&self, slot: usize) -> Result<bool> {{
             self.registered_reads.set(self.registered_reads.get() + 1);
             Ok(self.registered_mask & (1u64 << slot) != 0)
@@ -794,6 +809,7 @@ mod render {{
         pub last_buffer_op: StdMutex<Option<Option<BufferOp>>>,
         pub fail_prepare: StdMutex<Option<Error>>,
         pub last_served: AtomicU64,
+        pub charged: StdMutex<Vec<(crate::Engine, [u64; 2])>>,
     }}
     impl QueueRender {{
         pub fn new() -> Arc<Self> {{
@@ -805,7 +821,11 @@ mod render {{
                 last_buffer_op: StdMutex::new(None),
                 fail_prepare: StdMutex::new(None),
                 last_served: AtomicU64::new(0),
+                charged: StdMutex::new(Vec::new()),
             }})
+        }}
+        pub fn charge(&self, engine: crate::Engine, times: [u64; 2]) {{
+            self.charged.lock().unwrap().push((engine, times));
         }}
         pub fn last_served(&self) -> u64 {{
             self.last_served.load(Ordering::Relaxed)
@@ -891,6 +911,9 @@ struct GpuVa(u64);
 impl GpuVa {{
     fn get(&self) -> u64 {{ self.0 }}
 }}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Engine {{ Vertex, Fragment, Compute }}
 
 struct Blamed {{ owner: u64, stamps: [u32; 2], stopped: Option<u64> }}
 
@@ -1197,6 +1220,7 @@ struct Inflight {{
     ordinal: u64,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
+    stopped: bool,
     _bind: mmu::VmBind,
 }}
 
@@ -1219,6 +1243,7 @@ struct RenderFlight {{
     fragment: FragmentFlight,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
+    ended: [bool; 2],
 }}
 
 
@@ -2444,6 +2469,82 @@ fn test_deferred_fragment_is_published_only_after_a_successful_predecessor() {{
     }}
 }}
 
+fn times(slot: usize) -> [u64; 2] {{ [slot as u64 + 1, slot as u64 + 2] }}
+
+fn retire_compute(rt: &Runtime, count: u32) {{
+    let g = rt.state.lock();
+    let root = &g.as_ref().unwrap().root;
+    root.compute_stamp.store(0x100 * count, Ordering::SeqCst);
+    root.compute_retired.store(count, Ordering::SeqCst);
+}}
+
+fn test_every_compute_command_but_the_stopped_one_is_charged_once() {{
+    for stopped in [None, Some(0x100), Some(0x200), Some(0x300)] {{
+        reset_clock();
+        let rt = Runtime::new();
+        let queue = render::QueueRender::new();
+        let mut pkt = Packet::compute(mmu::Vm::new(1), 3);
+        Arc::get_mut(&mut pkt).unwrap().render_queue = Some(queue.clone());
+        assert_eq!(rt.submit(pkt.clone()), Ok(()));
+        let slots: Vec<_> = rt.state.lock().as_ref().unwrap().inflight.iter()
+            .map(|f| (f.stamp.raw(), f.slot)).collect();
+        assert_eq!(slots.len(), 3);
+        rt.service();
+        assert_eq!(queue.charged.lock().unwrap().len(), 0, "running commands are not charged");
+        if let Some(stamp) = stopped {{
+            // The commands before it have ended, but no service pass has seen them yet.
+            retire_compute(&rt, stamp / 0x100 - 1);
+            let mut g = rt.state.lock();
+            let s = g.as_mut().unwrap();
+            assert_eq!(rt.advance(s), Ok(()));
+            s.kept.reserve(1, GFP_KERNEL).unwrap();
+            assert!(rt.blame(s, EIO, g14_v27_2_abi::Stopped::Compute(stamp), None).is_ok());
+        }}
+        retire_compute(&rt, 3);
+        rt.service();
+        rt.service();
+        let expected: Vec<_> = slots.iter().filter(|(stamp, _)| Some(*stamp) != stopped)
+            .map(|(_, slot)| (Engine::Compute, times(*slot))).collect();
+        assert_eq!(*queue.charged.lock().unwrap(), expected);
+    }}
+}}
+
+fn test_only_ended_stages_of_a_stopped_render_are_charged() {{
+    // Which stages had written their stamp when the recovery blamed the render, if one did.
+    // Their retired positions advance only afterwards.
+    for ended in [None, Some([false, false]), Some([true, false]), Some([false, true]),
+                  Some([true, true])] {{
+        reset_clock();
+        let rt = Runtime::new();
+        let queue = render::QueueRender::new();
+        assert_eq!(rt.submit(Packet::render(mmu::Vm::new(1), queue.clone())), Ok(()));
+        let slots = {{
+            let mut g = rt.state.lock();
+            let s = g.as_mut().unwrap();
+            if let Some(ended) = ended {{
+                for dm in [TILER, FRAGMENT] {{
+                    if ended[dm] {{
+                        let stamp = s.rendering[0].stamps[dm].raw();
+                        s.root.render_stamps[dm].store(stamp, Ordering::SeqCst);
+                    }}
+                }}
+                s.kept.reserve(1, GFP_KERNEL).unwrap();
+                assert!(rt.blame(s, EIO, g14_v27_2_abi::Stopped::Render, Some(0)).is_ok());
+            }}
+            // The render leaves its queues.
+            s.root.render_done_flags[TILER].store(true, Ordering::SeqCst);
+            s.root.render_done_flags[FRAGMENT].store(true, Ordering::SeqCst);
+            s.rendering[0].slots
+        }};
+        rt.service();
+        rt.service();
+        let ran = ended.unwrap_or([true, true]);
+        let expected: Vec<_> = [(TILER, Engine::Vertex), (FRAGMENT, Engine::Fragment)].into_iter()
+            .filter(|(dm, _)| ran[*dm]).map(|(dm, engine)| (engine, times(slots[dm]))).collect();
+        assert_eq!(*queue.charged.lock().unwrap(), expected);
+    }}
+}}
+
 fn test_a_pause_ends_with_published_work_only() {{
     // `State::idle` and `TickWatch` decide whether agx_stats may show the last power tick.
     reset_clock();
@@ -2840,6 +2941,8 @@ fn main() {{
     test_compute_burst_leaves_budget_for_paired_render();
     test_clpc_cap_holds_the_performance_ceiling();
     test_a_pause_ends_with_published_work_only();
+    test_every_compute_command_but_the_stopped_one_is_charged_once();
+    test_only_ended_stages_of_a_stopped_render_are_charged();
     test_render_transient_ebusy_precheck_retries_without_prepare_churn();
     test_render_transient_ebusy_after_prepare_unwinds_cleanly();
     test_partial_irq_wakes_service_before_retry_timer();
@@ -2860,7 +2963,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 35 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 38 cases passed");
 }}
 '''
 
