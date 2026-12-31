@@ -4602,8 +4602,37 @@ install_all() {
   m3_pro_mesa_status || exit $?
 }
 
+# update-m1n1's configuration as it was before the first install (snapshot_boot_state): the
+# saved copy, or no file if there was none. Without either record this Mac's settings are its
+# owner's, for example after an earlier --uninstall: take out only what m1n1_update wrote. A
+# MacBook Neo can't boot without its own M1N1= in there.
+restore_update_m1n1_conf() {
+  local text
+  if [[ -f $STATE/update-m1n1.default.saved ]]; then
+    $sudo cp "$STATE/update-m1n1.default.saved" "$UPDATE_M1N1_CONF"
+  elif [[ -e $STATE/update-m1n1.absent ]]; then
+    $sudo rm -f "$UPDATE_M1N1_CONF"
+  elif [[ -f $UPDATE_M1N1_CONF ]]; then
+    text=$($sudo sed -e '/^# aurora-sep: build m1n1/,/^DTBS=/d' \
+      -e '/^DTBS=.*linux-aurora/d' "$UPDATE_M1N1_CONF" && printf x)
+    text=${text%x}
+    if [[ $text =~ [^[:space:]] ]]; then
+      printf '%s' "$text" | root_put "$UPDATE_M1N1_CONF"
+    else
+      $sudo rm -f "$UPDATE_M1N1_CONF"
+    fi
+  fi
+}
+
 uninstall_all() {
   local previous=linux-asahi m3_mode=none neo_restore=0 max_variant=0 max_m1n1=0
+  # The aurora-sep package makes this directory readable by root only. Every record in it would
+  # look missing, and this Mac's own boot settings would not be put back.
+  if [[ -d $STATE && ! (-r $STATE && -x $STATE) ]]; then
+    die "$STATE, which records how this Mac booted before, can't be read by this user. Nothing was
+    uninstalled. Run it as root:
+      curl -fsSL $PUBLIC_RELEASE_URL/install-aurora-sep.sh | sudo bash -s -- --uninstall"
+  fi
   if is_neo && [[ -f $STATE/neo-before.json ]]; then neo_restore=1; fi
   require_supported_soc "Uninstalling, which rebuilds boot.bin with the stock m1n1,"
   # An M3 Max on its boot loader variant gets the boot.bin it booted before the variant back,
@@ -4683,11 +4712,7 @@ uninstall_all() {
   # A kernel-only M3's boot.bin and update-m1n1 configuration were never
   # changed; only this script's freeze comes off, at the end.
   if [[ $(boot_chain) != grub && $m3_mode != kernel ]] && ((!neo_restore)); then
-    if [[ -f $STATE/update-m1n1.default.saved ]]; then
-      $sudo cp "$STATE/update-m1n1.default.saved" "$UPDATE_M1N1_CONF"
-    else
-      $sudo rm -f "$UPDATE_M1N1_CONF"
-    fi
+    restore_update_m1n1_conf
     $sudo update-m1n1 || warn "update-m1n1 failed; boot.bin still has the aurora m1n1"
   fi
 
@@ -4697,11 +4722,7 @@ uninstall_all() {
     [[ -f $STATE/grub.default.saved ]] && $sudo cp "$STATE/grub.default.saved" /etc/default/grub
     m3_persistent_remove
     if [[ $m3_mode != kernel ]] && ((!neo_restore)); then
-      if [[ -f $STATE/update-m1n1.default.saved ]]; then
-        $sudo cp "$STATE/update-m1n1.default.saved" "$UPDATE_M1N1_CONF"
-      else
-        $sudo rm -f "$UPDATE_M1N1_CONF"
-      fi
+      restore_update_m1n1_conf
       $sudo update-m1n1
     fi
     $sudo systemctl disable aurora-sep-fallback-modules.service 2>/dev/null || true
@@ -8992,20 +9013,7 @@ m3max_bootbin_record() {
 # one without the DTBS block m1n1_update wrote for the variant's rebuilds. Then frozen by this
 # script (m3_freeze), so no kernel or m1n1 update rebuilds the boot.bin that was put back.
 m3max_conf_kernel_only() {
-  local text
-  if [[ -f $STATE/update-m1n1.default.saved ]]; then
-    $sudo install -m 644 "$STATE/update-m1n1.default.saved" "$UPDATE_M1N1_CONF"
-  elif [[ -e $STATE/update-m1n1.absent ]]; then
-    $sudo rm -f "$UPDATE_M1N1_CONF"
-  elif [[ -f $UPDATE_M1N1_CONF ]]; then
-    text=$($sudo sed -e '/^# aurora-sep: build m1n1/,/^DTBS=/d' -e '/^DTBS=/d' "$UPDATE_M1N1_CONF" && printf x)
-    text=${text%x}
-    if [[ $text =~ [^[:space:]] ]]; then
-      printf '%s' "$text" | root_put "$UPDATE_M1N1_CONF"
-    else
-      $sudo rm -f "$UPDATE_M1N1_CONF"
-    fi
-  fi
+  restore_update_m1n1_conf
   m3_freeze
 }
 
