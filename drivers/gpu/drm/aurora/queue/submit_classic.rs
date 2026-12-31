@@ -208,7 +208,7 @@ impl Queue {
         for slot in cross_pins.iter_mut() {
             let Some((pin, src, prod_fence)) = slot.take() else { continue; };
             let bar_off = cb_off + (usize::from(prior_render_bar.is_some()) + cross_bar_count) * 0x40;
-            let hold = is_g15_abi || self.fw.classic_initbm_in_flight();
+            let hold = classic_fs_compute_hold(false, self.fw.classic_initbm_in_flight());
             // SAFETY: `bar_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
             unsafe {
                 push_classic_barrier(
