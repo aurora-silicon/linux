@@ -157,7 +157,7 @@ def build_source(mutation: str | None) -> str:
     elif mutation == 'skip-shared-l2-clean':
         fw_sync_range = replace_once(
             fw_sync_range,
-            'pgtable::clean_poc(\n                core::ptr::from_ref(&shared[dirty_first]).cast::<u8>(),\n                count * size_of::<u64>(),\n            );',
+            'pgtable::clean_poc(\n                    core::ptr::from_ref(&shared[dirty_first]).cast::<u8>(),\n                    count * size_of::<u64>(),\n                );',
             'let _ = (dirty_first, count);',
             mutation,
         )
@@ -323,6 +323,15 @@ fn init_ram() {{
 
 mod pgtable {{
     use super::*;
+
+    // G14 uses direct stores and explicit PoC maintenance in this fixture.
+    pub fn gl2_active() -> bool {{ false }}
+    pub fn gl2_write_entry(_: PhysicalAddr, _: u32, _: u64, _: u32, _: bool, _: bool) -> Result {{
+        unreachable!("unexpected GL2 table write on G14")
+    }}
+    pub fn gl2_set_ttb(_: PhysicalAddr, _: u32, _: u64, _: u64, _: bool) -> Result {{
+        unreachable!("unexpected GL2 slot write on G14")
+    }}
 
     pub unsafe fn with_root_entries<R>(
         _reserved: Option<&()>,

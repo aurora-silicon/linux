@@ -275,6 +275,11 @@ impl Mem {
 fn clean_invalidate_poc(_: *mut u8, _: usize) {}
 fn clean_poc(_: *const u8, _: usize) {}
 fn poc_barrier() {}
+mod pgtable {
+    use super::*;
+    pub static MEDIATED: AtomicBool = AtomicBool::new(false);
+    pub fn gl2_active() -> bool { MEDIATED.load(Ordering::Relaxed) }
+}
 mod device {
     use super::*;
     pub struct Device {
@@ -461,6 +466,24 @@ fn main() {
     }
     let absent = device(5, c"", 0, 0);
     assert_eq!(boot_memory::count(&boot_memory::prepare(&absent).unwrap()), 1);
+    // Under GL2, neither the separately discovered L2 nor a named table
+    // belongs in the CPU snapshot. Ordinary firmware memory still does.
+    pgtable::MEDIATED.store(true, Ordering::Relaxed);
+    for name in [c"ttbs", c"shared-l2", c"l2-pagetables", c"pagetables-l2"] {
+        let dev = device(0, name, 0, PAGE as usize);
+        assert!(matches!(boot_memory::prepare(&dev), Err(ENOENT)));
+    }
+    let dev = device(0, c"other", PAGE, PAGE as usize);
+    let memory = boot_memory::prepare(&dev).unwrap();
+    assert_eq!(boot_memory::count(&memory), 1);
+    unsafe {
+        *table().add(192 * 8) = 3;
+        *table().offset(PAGE) = 7;
+    }
+    assert_eq!(memory.put_back(), 1);
+    assert_eq!(unsafe { *table().offset(PAGE) }, 0);
+    assert_eq!(map(), Err(EBUSY));
+    pgtable::MEDIATED.store(false, Ordering::Relaxed);
     for name in [c"shared-l2", c"l2-pagetables", c"other"] {
         for (offset, size, expected) in [(0, PAGE, 2), (-PAGE, 3 * PAGE, 2), (PAGE, PAGE, 3)] {
             let dev = device(0, name, offset, size as usize);
@@ -519,7 +542,8 @@ fn main() {
 '''
 
 if mutation == 'skip-l2':
-    rust = rust.replace('if extra == 1 {', 'if false {')
+    assert rust.count('if extra == 1 && !gl2_uat {') == 1
+    rust = rust.replace('if extra == 1 && !gl2_uat {', 'if false {')
 elif mutation == 'double-map':
     rust = rust.replace('l2 = None;', '();')
 elif mutation == 'allow-reusable':

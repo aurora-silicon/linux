@@ -7,7 +7,8 @@ runtime state-machine paths from:
   - drivers/gpu/drm/asahi/slotalloc.rs (`SlotAllocator::{get,get_inner,try_get,
     rollback_guard,get_inner_impl}`, `Drop for Guard`)
   - drivers/gpu/drm/asahi/mmu.rs (`Uat::{bind,try_bind,bind_inner}`,
-    `Drop for VmBind`, `binding_wire_generation`, `application_ttb1`)
+    `UatShared::write_ttb_slot`, `Drop for VmBind`, `binding_wire_generation`,
+    `application_ttb1`)
   - drivers/gpu/drm/asahi/g14_v27_2.rs (`COMMAND_TIMEOUT_MS`, `STOP_DRAIN_MS`,
     `RETIRE_WAIT_US`, `RESOURCE_RETRY_MS`, `PublishError`, `State` helpers,
     `Runtime::{submit,withdraw,fail_all,acknowledge,free_slots,try_bind_vm,
@@ -96,6 +97,7 @@ def build_harness(mutation=None):
         extract_item(mmu_src, '    pub(crate) fn try_bind(&self, vm: &Vm)', attributes=True)
     )
     mmu_bind_inner = extract_item(mmu_src, '    fn bind_inner(&self, vm: &Vm, wait: bool)')
+    mmu_write_ttb_slot = extract_item(mmu_src, '    fn write_ttb_slot(')
     mmu_vmbind_drop = extract_item(mmu_src, 'impl Drop for VmBind {')
     mmu_wire_gen = extract_item(mmu_src, 'const fn binding_wire_generation(')
     mmu_app_ttb1 = extract_item(mmu_src, 'const fn application_ttb1(')
@@ -545,6 +547,18 @@ mod mmu {{
     const TTBR_ASID_SHIFT: usize = 48;
     type PhysicalAddr = u64;
 
+    // G14 publishes the slot directly. Keep the production dispatch and
+    // reject any unexpected request for a mediated write.
+    mod pgtable {{
+        use super::*;
+        pub fn gl2_active() -> bool {{ false }}
+        pub fn gl2_set_ttb(_: PhysicalAddr, _: u32, _: u64, _: u64, _: bool) -> Result {{
+            unreachable!("unexpected GL2 slot write on G14")
+        }}
+    }}
+    struct TtbRegion {{ base: PhysicalAddr }}
+    struct Quirks {{ clean_tables: bool }}
+
     pub struct SlotItemUnit;
     impl SlotItem for SlotItemUnit {{
         type Data = ();
@@ -573,6 +587,9 @@ mod mmu {{
 
     pub struct UatShared {{
         pub ttbs: [SlotTTBS; 64],
+        ttbs_rgn: TtbRegion,
+        clean_poc: bool,
+        quirks: Quirks,
         pub map_kernel_to_user: bool,
         pub kernel_ttb1: u64,
         pub binding_generations: [u64; 64],
@@ -580,6 +597,7 @@ mod mmu {{
         pub owned_user_roots: [u64; 64],
     }}
     impl UatShared {{
+{mmu_write_ttb_slot}
         pub fn ttbs(&self) -> &[SlotTTBS; 64] {{ &self.ttbs }}
         pub fn handoff(&self) -> Handoff {{ Handoff }}
         pub fn publish_slot(&self, _idx: usize) {{}}
@@ -672,6 +690,9 @@ mod mmu {{
                     firmware,
                     m4_adopted: false,
                     shared: Mutex::new(UatShared {{
+                        ttbs_rgn: TtbRegion {{ base: 0 }},
+                        clean_poc: false,
+                        quirks: Quirks {{ clean_tables: false }},
                         ttbs: core::array::from_fn(|_| SlotTTBS {{
                             ttb0: AtomicU64::new(0),
                             ttb1: AtomicU64::new(0),

@@ -3,10 +3,11 @@
 """Run the page-table charge of driver mappings and binds, actual bodies, at the memory limits.
 
 The harness compiles from drivers/gpu/drm/asahi/pgtable.rs the page-table walk (walk(),
-walk_inner(), free_table()) with alloc_pages(), prepare_map(), prepare_driver_map(), charge_to()
+walk_leaves(), walk_inner(), free_table()) with alloc_pages(), prepare_map(), prepare_driver_map(), charge_to()
 and Drop; from memacct.rs Ledger::reserve(), Charge::transfer(), Usage, try_add_within() and
 sub(); and from mmu.rs VmInner::map_node(), which makes every mapping of the driver in a
-client's address space. They run against a model of the page allocator that counts live pages.
+client's address space. The fixture counts live pages with direct stores and with a model
+of successful GL2 table operations. The prepared leaf writer is a stand-in in both cases.
 
 What it shows:
 - at the client's limit and at the device's, map_node() succeeds: its tables are allocated and
@@ -103,9 +104,11 @@ impl<T: PartialEq> KVec<T> {
 }
 // The page allocator: fake physical addresses inside the 42-bit output range.
 #[repr(C, align(16384))]
-struct Frame([u8; 16384]);
+struct Frame([Pte; UAT_NPTE]);
 thread_local! {
     static FRAMES: std::cell::RefCell<HashMap<u64, Box<Frame>>> = Default::default();
+    static GL2: Cell<bool> = const { Cell::new(false) };
+    static LEVELS: std::cell::RefCell<HashMap<u64, u32>> = Default::default();
     static NEXT: Cell<u64> = const { Cell::new(0x8_0000_0000) };
     /// Pages the allocator still has.
     static ROOM: Cell<usize> = const { Cell::new(usize::MAX) };
@@ -118,7 +121,8 @@ impl Page {
         ROOM.set(ROOM.get() - 1);
         let phys = NEXT.get();
         NEXT.set(phys + 16384);
-        FRAMES.with(|f| f.borrow_mut().insert(phys, Box::new(Frame([0; 16384]))));
+        let frame = Box::new(Frame([const { Pte::new(0) }; UAT_NPTE]));
+        FRAMES.with(|f| f.borrow_mut().insert(phys, frame));
         Ok(Page(phys))
     }
     fn phys(&self) -> u64 { self.0 }
@@ -128,12 +132,42 @@ impl Page {
     fn with_pointer_into_page<T>(&self, offset: usize, len: usize,
                                  f: impl FnOnce(*mut u8) -> Result<T>) -> Result<T> {
         assert!(offset + len <= 16384);
-        let p = FRAMES.with(|m| m.borrow_mut().get_mut(&self.0).expect("live page").0.as_mut_ptr());
+        // GL2 callbacks can update the same atomic slots while the walker holds a shared view.
+        let p = FRAMES.with(|m| m.borrow()[&self.0].0.as_ptr().cast::<u8>().cast_mut());
         f(unsafe { p.add(offset) })
     }
 }
 impl Drop for Page {
-    fn drop(&mut self) { assert!(FRAMES.with(|f| f.borrow_mut().remove(&self.0)).is_some(), "double free"); }
+    fn drop(&mut self) {
+        assert!(!LEVELS.with(|m| m.borrow().contains_key(&self.0)), "free of typed table");
+        assert!(FRAMES.with(|f| f.borrow_mut().remove(&self.0)).is_some(), "double free");
+    }
+}
+fn gl2_active() -> bool { GL2.get() }
+fn gl2_retype_pt(pa: u64, level: u32, root: bool, _: bool) -> Result {
+    assert!(gl2_active() && (level as usize) < UAT_LEVELS);
+    assert_eq!(root, level as usize == UAT_LEVELS - 1);
+    assert!(FRAMES.with(|m| m.borrow().contains_key(&pa)));
+    assert_eq!(LEVELS.with(|m| m.borrow_mut().insert(pa, level)), None);
+    Ok(())
+}
+fn gl2_untype_pt(pa: u64) -> Result {
+    assert!(gl2_active() && LEVELS.with(|m| m.borrow_mut().remove(&pa)).is_some());
+    Ok(())
+}
+fn gl2_write_entry(pa: u64, index: u32, pte: u64, level: u32, _: bool, _: bool) -> Result {
+    assert!(gl2_active());
+    assert_eq!(LEVELS.with(|m| m.borrow()[&pa]), level);
+    FRAMES.with(|m| m.borrow()[&pa].0[index as usize].store(pte, Ordering::Release));
+    Ok(())
+}
+fn gl2_write_range(pa: u64, start: u32, count: u32, mode: u32, arg2: u64, arg3: u64,
+                   allow_mmio: bool, clean: bool) -> Result {
+    assert_eq!((mode, arg2, arg3), (GL2_UAT_RANGE_CLEAR, 0, 0));
+    for i in start..start + count {
+        gl2_write_entry(pa, i, 0, 0, allow_mmio, clean)?;
+    }
+    Ok(())
 }
 struct ReservedTables;
 impl ReservedTables { fn contains(&self, _: u64) -> bool { false } }
@@ -201,6 +235,9 @@ const LEAF_SPAN: u64 = PG << UAT_LVBIT;
 fn vm(ledger: &'static Ledger, client: &Arc<Client>) -> VmInner {
     ROOM.set(usize::MAX);
     let ttb = Page::alloc_page(GFP_KERNEL | __GFP_ZERO).unwrap().into_phys();
+    if gl2_active() {
+        gl2_retype_pt(ttb, (UAT_LEVELS - 1) as u32, true, false).unwrap();
+    }
     let mut page_table = UatPageTable {
         ttb, ttb_owned: true, retained: false, reserved: None, native_gpu: false, driver_tables: None,
         va_range: 0..1u64 << 42, ias_mask: (1u64 << 42) - 1, oas_mask: (1u64 << 42) - 1,
@@ -214,10 +251,7 @@ fn node(start: u64, size: u64) -> mm::Node<(), KernelMappingInner> {
     mm::Node { start, inner: KernelMappingInner { mapped_size: size as usize }, a: std::marker::PhantomData }
 }
 fn clear(vm: &mut VmInner, range: Range<u64>) {
-    vm.page_table.walk(range, SKIP, false, true, |_, ptes| {
-        for pte in ptes { pte.store(0, Ordering::Relaxed); }
-        Ok(())
-    }).unwrap();
+    vm.page_table.discard_partial_map(range).unwrap();
 }
 fn at_limit(name: &str, limits: Limits) {
     let ledger: &'static Ledger = Box::leak(Box::new(Ledger::new()));
@@ -339,11 +373,16 @@ fn refused_transfers() {
 fn main() {
     refused_comparisons();
     refused_transfers();
-    at_limit("client limit", Limits { device: 0, client: PG });
-    at_limit("device limit", Limits { device: PG, client: 0 });
-    at_limit("both limits", Limits { device: PG, client: PG });
-    below_the_limits();
-    other_errors();
+    for mediated in [false, true] {
+        GL2.set(mediated);
+        at_limit("client limit", Limits { device: 0, client: PG });
+        at_limit("device limit", Limits { device: PG, client: 0 });
+        at_limit("both limits", Limits { device: PG, client: PG });
+        below_the_limits();
+        other_errors();
+        assert!(LEVELS.with(|m| m.borrow().is_empty()));
+        println!("ok: table charge and rollback with GL2={mediated}");
+    }
     println!("ok: driver mappings are charged and not refused at the limits, binds are refused");
 }
 '''
@@ -366,8 +405,9 @@ def source_checks(mmu):
 def harness(text):
     pt, acct, mmu = text['pgtable.rs'], text['memacct.rs'], text['mmu.rs']
     consts = '\n'.join(re.search(rf'^(?:pub\(crate\) )?const {name}: [^;]*;', pt, re.M).group(0) for name in (
-        'UAT_PGBIT', 'UAT_PGSZ', 'UAT_PGMSK', 'PTE_BIT', 'PTE_SIZE', 'UAT_NPTE', 'UAT_LVBIT', 'UAT_LVSZ',
-        'UAT_LVMSK', 'UAT_LEVELS', 'PTE_TYPE_BITS', 'PTE_TYPE_LEAF_TABLE'))
+        'UAT_PGBIT', 'UAT_PGSZ', 'UAT_PGMSK', 'PTE_BIT', 'PTE_SIZE', 'UAT_NPTE', 'UAT_LVBIT',
+        'UAT_LVSZ', 'UAT_LVMSK', 'UAT_LEVELS', 'PTE_TYPE_BITS', 'PTE_TYPE_LEAF_TABLE',
+        'GL2_UAT_RANGE_CLEAR'))
     # A tree without the driver path walks with a bool.
     missing = optional(pt, 'enum Missing {')
     if missing:
@@ -376,7 +416,8 @@ def harness(text):
         missing = 'const SKIP: bool = false;\n'
     table = item(pt, 'pub(crate) struct UatPageTable {').replace('crate::memacct::', '')
     methods = [item(pt, 'pub(crate) fn charge_to('), item(pt, 'fn with_pages<F>('), item(pt, 'fn walk<F>('),
-               item(pt, 'fn walk_inner<F>('), item(pt, 'fn cleans_poc('), item(pt, 'fn free_table('),
+               item(pt, 'fn walk_leaves<F>('), item(pt, 'fn walk_inner<F>('),
+               item(pt, 'fn cleans_poc('), item(pt, 'fn free_table('),
                item(pt, 'pub(crate) fn alloc_pages('), item(pt, 'pub(crate) fn prepare_map('),
                item(pt, 'pub(crate) fn ensure_unmapped('), item(pt, 'pub(crate) fn discard_partial_map('),
                optional(pt, 'pub(crate) fn prepare_driver_map('), optional(pt, 'fn prepare_tables(')]
