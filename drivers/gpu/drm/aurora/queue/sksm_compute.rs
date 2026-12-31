@@ -1493,6 +1493,7 @@ impl SksmComputeGraph {
             QuarantineExit::Free => {
                 fw.finish_slot(qid);
                 g.unbind_pinned_vm();
+                g.ctx.qids.give_back(qid);
                 drop(g);
                 fw.free_qid(qid);
             }

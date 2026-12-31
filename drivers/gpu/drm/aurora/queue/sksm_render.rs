@@ -1636,6 +1636,7 @@ impl SksmRenderGraph {
                 fw.clear_j813_last_fragment_qid(g.fs_qid);
                 fw.finish_slot(g.fs_qid);
                 g.unbind_pinned_vm();
+                for qid in g.qids() { g.ctx.qids.give_back(qid); }
                 drop(g);
                 fw.return_sksm_render_graph(slot_id, None);
             }

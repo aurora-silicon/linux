@@ -1678,6 +1678,7 @@ impl Queue {
             GraphRelease::Free => {
                 self.fw.finish_slot(qid);
                 sc.unbind_vm(&self.vm);
+                sc.ctx.qids.give_back(qid);
                 drop(sc);
                 return false;
             }
@@ -1762,6 +1763,7 @@ impl Queue {
                 fw.clear_idle_fl_slot(slot_id);
                 fw.finish_slot(sr.fs_qid);
                 sr.unbind_vm(vm);
+                for qid in sr.qids() { sr.ctx.qids.give_back(qid); }
                 drop(sr);
                 fw.return_sksm_render_graph(slot_id, None);
                 return false;
