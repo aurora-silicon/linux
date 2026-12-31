@@ -1834,6 +1834,11 @@ impl Queue for Queue::ver {
             self.tvb_users.reserve(1, GFP_KERNEL)?;
         }
 
+        // Restore any evicted user mappings and retain the VM's job guard
+        // before `track_queued_job()` raises `queued_jobs`, so slow swap-in
+        // cannot delay hibernation quiesce.
+        let vm_job = Arc::new(self.vm.retain_first_job()?, GFP_KERNEL)?;
+
         // Track every queued scheduler job from submit until QueueJob drop
         // (before allocating workqueue events) so hibernation quiesce and cold
         // restart never race a queued job, while deferring `gpu.start_op()` to
@@ -1856,7 +1861,6 @@ impl Queue for Queue::ver {
             GFP_KERNEL,
         )?;
 
-        let vm_job = Arc::new(self.vm.retain_first_job()?, GFP_KERNEL)?;
         let vm_bind = Arc::new(gpu.bind_vm(&self.vm)?, GFP_KERNEL)?;
         let vm_slot = vm_bind.slot();
 
