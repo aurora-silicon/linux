@@ -1282,14 +1282,17 @@ static void centauri_tx_inflight_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, index_read(wifi, 3, 25), DATA_TX_INFLIGHT_MAX);
 	KUNIT_EXPECT_EQ(test, wifi->data_tx_capped, 1);
 
-	/* One completion that covers the first 64 frames. */
+	/* One completion that covers the first 64 frames, with TR25 consumed. */
 	put_unaligned_le32(25 << 16 | BIT(8), entry);
 	put_unaligned_le16(64, entry + 4);
 	put_unaligned_le16(64, entry + 9);
+	index_write(wifi, 1, 25, 64);
 	index_write(wifi, 0, 192, 1);
 	drain_data_tx(wifi);
 	KUNIT_EXPECT_EQ(test, wifi->data_tx_completed, 64);
 	KUNIT_EXPECT_EQ(test, wifi->data_tx_submitted, DATA_TX_INFLIGHT_MAX + 64);
+	KUNIT_EXPECT_EQ(test, index_read(wifi, 3, 25),
+			(DATA_TX_INFLIGHT_MAX + 64) % DATA_TX_SLOTS);
 	KUNIT_EXPECT_EQ(test, skb_queue_len(&wifi->data_tx_queue), 80 - 64);
 	KUNIT_EXPECT_EQ(test, wifi->data_tx_bad, 0);
 
