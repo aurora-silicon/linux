@@ -137,6 +137,22 @@ static void floor_busy(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, pmp_floor_cpu_demand(&defaults, 20, 80));
 }
 
+static void floor_cpu_clock(struct kunit *test)
+{
+	unsigned int light = 2 * pmp_floor_clock_pct(48, 600000, 3228000);
+
+	KUNIT_EXPECT_EQ(test, light, 16U);
+	KUNIT_EXPECT_FALSE(test, pmp_floor_cpu_demand(&defaults, 48, light));
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(48, 3228000, 3228000), 48U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(48, 1980000, 1980000), 48U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(48, 3228000, 1980000), 48U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(48, 0, 3228000), 48U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(48, 600000, 0), 48U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(48, 0, 0), 48U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(0, 600000, 3228000), 0U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_clock_pct(80, 100000000U, 200000000U), 40U);
+}
+
 static void floor_raise_hold_drop(struct kunit *test)
 {
 	struct pmp_floor_gov g = {};
@@ -340,6 +356,7 @@ static struct kunit_case pmp_floor_cases[] = {
 	KUNIT_CASE(floor_words),
 	KUNIT_CASE(floor_tables),
 	KUNIT_CASE(floor_busy),
+	KUNIT_CASE(floor_cpu_clock),
 	KUNIT_CASE(floor_raise_hold_drop),
 	KUNIT_CASE(floor_rate_limit),
 	KUNIT_CASE(floor_busy_large_counters),

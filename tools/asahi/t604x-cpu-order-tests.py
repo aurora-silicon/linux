@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-BOARDS = {'t6040-j614s': 5, 't6040-j616s': 5, 't6040-j616s-tether': 5, 't6041-j616c': 6}
+BOARDS = {'t6040-j614s': 5, 't6040-j616s': 5, 't6041-j616c': 6}
 
 
 def check(dtb, board, cores):

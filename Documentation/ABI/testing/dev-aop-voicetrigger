@@ -31,7 +31,8 @@ Description:
 			            capture privacy indicator was not confirmed
 			EIO         the AOP refused a request
 			EPIPE       capture privacy revoked the indicator
-			EBUSY       another AOP service is the wake source
+			EBUSY       another AOP service is the wake source, or
+			            an earlier stop has not been confirmed yet
 			ENODEV      the device was unbound, the AOP has no
 			            audio service, or the panel cannot show
 			            the capture privacy indicator

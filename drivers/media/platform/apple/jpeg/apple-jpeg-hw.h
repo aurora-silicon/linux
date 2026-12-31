@@ -31,6 +31,7 @@
 #define  AJ_MODE_IDLE			0x743
 #define  AJ_MODE_ENCODE			0x74f
 #define  AJ_MODE_DECODE			0x757
+#define  AJ_MODE_CSC			BIT(5)	/* colour-space conversion block */
 #define AJ_DEBUG_STATUS			0x00c
 #define AJ_IRQ_MASK			0x020
 #define AJ_STATUS			0x024
@@ -62,7 +63,9 @@
 #define AJ_PX_PLANE1_TILE_V		0x084
 #define AJ_PX_PLANE1_STRIDE		0x088
 #define AJ_T6050_PX_MODE		0x08c	/* T6050: the input's chroma layout */
+#define AJ_PIXEL_FORMAT_RGB888		2	/* 32-bit packed 8-bit RGBx */
 #define AJ_PIXEL_FORMAT_YUV_PLANES	4
+#define AJ_PIXEL_FORMAT_YUV_LINEAR	5	/* 16-bit packed 8-bit YUV 4:2:2 */
 #define AJ_T6050_PRE_ENCODE		0x1dc	/* T6050: cleared before MODE_ENCODE */
 #define AJ_T6050_ENC_CTRL		0x334
 #define  AJ_T6050_ENC_CTRL_ENCODE	0x35
@@ -76,10 +79,21 @@
 #define AJ_DEC_RIGHT_SAMPLES		0x10
 #define AJ_DEC_BOTTOM_SAMPLES		0x14
 #define AJ_DEC_SCALE			0x18
+#define  AJ_DEC_SCALE_MAX_SHIFT		3	/* 1/1, 1/2, 1/4, 1/8 */
 #define AJ_DEC_PIXEL_FORMAT		0x1c
 #define  AJ_DEC_FMT_444			0	/* Y plane, CbCr plane */
 #define  AJ_DEC_FMT_422			1
 #define  AJ_DEC_FMT_420			2
+#define  AJ_DEC_FMT_YUV422_LINEAR	3	/* single-plane packed 4:2:2 YUV */
+#define  AJ_DEC_FMT_RGBA8888		5	/* single-plane 32-bit RGBx/RGBA */
+#define AJ_DEC_YUV422_ORDER		0x20
+#define  AJ_DEC_YUV422_ORDER_UYVY	0	/* Cb, Y0, Cr, Y1 in memory */
+#define  AJ_DEC_YUV422_ORDER_YUYV	1	/* Y0, Cb, Y1, Cr in memory */
+#define AJ_DEC_RGBA_ORDER		0x24
+#define  AJ_DEC_RGBA_ORDER_BGRA		0	/* B, G, R, A in memory */
+#define  AJ_DEC_RGBA_ORDER_RGBA		1	/* R, G, B, A in memory */
+#define AJ_DEC_RGBA_ALPHA		0x28
+#define AJ_DEC_PLANAR_CHROMA_HALVING	0x2c
 #define AJ_JPEG_IO_FLAGS		0x1000
 #define  AJ_IO_FLAGS_ORDER		(BIT(4) | BIT(5))
 #define  AJ_IO_FLAGS_422		1
@@ -175,13 +189,77 @@ extern const struct apple_jpeg_variant apple_jpeg_t8122;
 extern const struct apple_jpeg_variant apple_jpeg_t8140;
 extern const struct apple_jpeg_variant apple_jpeg_t8152;
 
-/* Chroma subsampling of the raw input, which the JPEG keeps. */
+/* Chroma subsampling of the raw input or the coded JPEG bitstream. */
 enum apple_jpeg_subsampling {
 	AJ_SUBSAMPLING_420,	/* NV12 */
 	AJ_SUBSAMPLING_422,	/* NV16 */
 	AJ_SUBSAMPLING_444,	/* NV24 */
 	AJ_SUBSAMPLING_GREY,	/* GREY */
 };
+
+/*
+ * Raw surface pixel format for encode input and decode output.
+ * Zero selects the two-plane YUV (or single-plane GREY) layout matching
+ * @subsampling / @out; the non-zero values select single-plane 32-bit packed
+ * RGB (with hardware full-range BT.601 colour conversion) or single-plane
+ * 16-bit packed YUV 4:2:2 on legacy32 and wide64 layouts (!t6050_job).
+ */
+enum apple_jpeg_pixel_format {
+	AJ_PIXFMT_YUV_PLANAR = 0,
+	AJ_PIXFMT_ABGR32,	/* B, G, R, A in memory */
+	AJ_PIXFMT_XBGR32,	/* B, G, R, X in memory */
+	AJ_PIXFMT_RGBA32,	/* R, G, B, A in memory */
+	AJ_PIXFMT_RGBX32,	/* R, G, B, X in memory */
+	AJ_PIXFMT_ARGB32,	/* A, R, G, B in memory (encode only) */
+	AJ_PIXFMT_XRGB32,	/* X, R, G, B in memory (encode only) */
+	AJ_PIXFMT_BGRA32,	/* A, B, G, R in memory (encode only) */
+	AJ_PIXFMT_BGRX32,	/* X, B, G, R in memory (encode only) */
+	AJ_PIXFMT_UYVY,		/* Cb, Y0, Cr, Y1 in memory */
+	AJ_PIXFMT_YUYV,		/* Y0, Cb, Y1, Cr in memory */
+	AJ_PIXFMT_YVYU,		/* Y0, Cr, Y1, Cb in memory (encode only) */
+	AJ_PIXFMT_VYUY,		/* Cr, Y0, Cb, Y1 in memory (encode only) */
+};
+
+static inline bool apple_jpeg_has_rgb(const struct apple_jpeg_reg_layout *layout)
+{
+	return layout && !layout->t6050_job;
+}
+
+static inline bool apple_jpeg_has_yuv422_packed(const struct apple_jpeg_reg_layout *layout)
+{
+	return layout && !layout->t6050_job;
+}
+
+static inline bool apple_jpeg_has_dec_grey(const struct apple_jpeg_reg_layout *layout)
+{
+	return layout && !layout->t6050_job;
+}
+
+static inline bool apple_jpeg_has_dec_scale(const struct apple_jpeg_reg_layout *layout)
+{
+	return layout && !layout->t6050_job;
+}
+
+static inline u32 apple_jpeg_scaled_dim(u32 dim, u8 scale_shift)
+{
+	return dim ? ((dim - 1) >> scale_shift) + 1 : 0;
+}
+
+static inline bool apple_jpeg_pixfmt_is_rgb(enum apple_jpeg_pixel_format fmt)
+{
+	return fmt >= AJ_PIXFMT_ABGR32 && fmt <= AJ_PIXFMT_BGRX32;
+}
+
+static inline bool apple_jpeg_pixfmt_is_yuv422_packed(enum apple_jpeg_pixel_format fmt)
+{
+	return fmt >= AJ_PIXFMT_UYVY && fmt <= AJ_PIXFMT_VYUY;
+}
+
+static inline bool apple_jpeg_pixfmt_can_decode(enum apple_jpeg_pixel_format fmt)
+{
+	return (fmt >= AJ_PIXFMT_ABGR32 && fmt <= AJ_PIXFMT_RGBX32) ||
+	       fmt == AJ_PIXFMT_UYVY || fmt == AJ_PIXFMT_YUYV;
+}
 
 bool apple_jpeg_has_subsampling(const struct apple_jpeg_reg_layout *layout,
 				enum apple_jpeg_subsampling s);
@@ -204,6 +282,7 @@ struct apple_jpeg_job {
 	u32 width;
 	u32 height;
 	enum apple_jpeg_subsampling subsampling;
+	enum apple_jpeg_pixel_format pixfmt;
 	u32 luma_stride;
 	u32 chroma_stride;
 	u64 luma;
@@ -277,6 +356,52 @@ static inline void apple_jpeg_raw_layout(u32 width, u32 height,
 	l->sizeimage = min_t(u64, size, U32_MAX);
 }
 
+/*
+ * Single-plane 32-bit RGB encoder input. Pad the stride to 16 pixels (64 bytes)
+ * and the rows to the tallest MCU (16 rows for 4:2:0) so the chroma subsampling
+ * control can switch between 4:4:4, 4:2:2, 4:2:0 and greyscale without
+ * reallocating buffers.
+ */
+static inline void apple_jpeg_rgb_layout(u32 width, u32 height,
+					 struct apple_jpeg_layout *l)
+{
+	u64 bpl, rows, size;
+
+	if (!l)
+		return;
+	if (check_mul_overflow(ALIGN((u64)width, 16), 4ULL, &bpl))
+		bpl = U32_MAX;
+	rows = ALIGN((u64)height, 16);
+	if (check_mul_overflow(bpl, rows, &size))
+		size = U32_MAX;
+	l->bytesperline = min_t(u64, bpl, U32_MAX);
+	l->chroma_stride = 0;
+	l->chroma_offset = 0;
+	l->sizeimage = min_t(u64, size, U32_MAX);
+}
+
+/*
+ * Single-plane 16-bit packed YUV 4:2:2 encoder input (UYVY, YUYV, YVYU, VYUY).
+ * Pad the stride to 16 pixels (32 bytes) and the rows to the 8-row 4:2:2 MCU.
+ */
+static inline void apple_jpeg_yuv422_layout(u32 width, u32 height,
+					    struct apple_jpeg_layout *l)
+{
+	u64 bpl, rows, size;
+
+	if (!l)
+		return;
+	if (check_mul_overflow(ALIGN((u64)width, 16), 2ULL, &bpl))
+		bpl = U32_MAX;
+	rows = ALIGN((u64)height, 8);
+	if (check_mul_overflow(bpl, rows, &size))
+		size = U32_MAX;
+	l->bytesperline = min_t(u64, bpl, U32_MAX);
+	l->chroma_stride = 0;
+	l->chroma_offset = 0;
+	l->sizeimage = min_t(u64, size, U32_MAX);
+}
+
 /* A kept CAPTURE size above the worst case is honoured up to this. */
 #define APPLE_JPEG_CODED_LIMIT		SZ_64M
 
@@ -337,7 +462,10 @@ struct apple_jpeg_dec_job {
 	u32 width;
 	u32 height;
 	enum apple_jpeg_subsampling coded;	/* the JPEG's sampling */
-	enum apple_jpeg_subsampling out;	/* the raw output's */
+	enum apple_jpeg_subsampling out;	/* the raw output's (YUV planar) */
+	enum apple_jpeg_pixel_format pixfmt;
+	u8 scale_shift;		/* 0: 1/1, 1: 1/2, 2: 1/4, 3: 1/8 */
+	u8 alpha;		/* constant alpha byte for ABGR32/RGBA32 */
 	u64 input;
 	u32 input_size;		/* the whole input buffer, not just the payload */
 	u64 luma;
@@ -374,11 +502,28 @@ struct apple_jpeg_dec_header {
 };
 
 int apple_jpeg_parse_header(void *buf, size_t len, struct apple_jpeg_dec_header *hdr);
+void apple_jpeg_dec_layout_scaled(u32 width, u32 height,
+				  enum apple_jpeg_subsampling coded,
+				  enum apple_jpeg_subsampling out, u8 scale_shift,
+				  struct apple_jpeg_dec_layout *l);
 void apple_jpeg_dec_layout(u32 width, u32 height, enum apple_jpeg_subsampling coded,
 			   enum apple_jpeg_subsampling out, struct apple_jpeg_dec_layout *l);
+void apple_jpeg_dec_rgb_layout_scaled(u32 width, u32 height,
+				      enum apple_jpeg_subsampling coded, u8 scale_shift,
+				      struct apple_jpeg_dec_layout *l);
+void apple_jpeg_dec_rgb_layout(u32 width, u32 height, enum apple_jpeg_subsampling coded,
+			       struct apple_jpeg_dec_layout *l);
+void apple_jpeg_dec_yuv422_layout_scaled(u32 width, u32 height,
+					 enum apple_jpeg_subsampling coded, u8 scale_shift,
+					 struct apple_jpeg_dec_layout *l);
+void apple_jpeg_dec_yuv422_layout(u32 width, u32 height, enum apple_jpeg_subsampling coded,
+				  struct apple_jpeg_dec_layout *l);
 bool apple_jpeg_can_decode(const struct apple_jpeg_variant *variant,
 			   enum apple_jpeg_subsampling coded,
 			   enum apple_jpeg_subsampling out);
+bool apple_jpeg_can_decode_pixfmt(const struct apple_jpeg_variant *variant,
+				  enum apple_jpeg_subsampling coded,
+				  enum apple_jpeg_pixel_format pixfmt);
 int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 			    const struct apple_jpeg_dec_job *job,
 			    struct apple_jpeg_write *w, unsigned int max);
@@ -391,6 +536,8 @@ struct file;
 enum v4l2_buf_type;
 struct v4l2_m2m_dev;
 struct v4l2_m2m_ctx;
+struct v4l2_pix_format_mplane;
+struct v4l2_selection;
 struct v4l2_device;
 
 void aj_write(struct apple_jpeg *jpeg, u32 reg, u32 val);
@@ -398,6 +545,19 @@ u32 aj_read(struct apple_jpeg *jpeg, u32 reg);
 void aj_finish(struct apple_jpeg *jpeg, struct apple_jpeg_ctx *ctx, int err);
 int aj_reset(struct apple_jpeg *jpeg);
 int aj_verify_power_off(struct apple_jpeg *jpeg);
+void aj_fill_raw(const struct apple_jpeg *jpeg, struct v4l2_pix_format_mplane *pix);
+void aj_kunit_fill_coded(const struct apple_jpeg *jpeg,
+			 struct v4l2_pix_format_mplane *dst,
+			 const struct v4l2_pix_format_mplane *src, u32 keep);
+void aj_kunit_dec_fill_cap(const struct apple_jpeg_ctx *ctx,
+			   struct v4l2_pix_format_mplane *pix);
+int aj_kunit_dec_try_fmt_cap(struct apple_jpeg_ctx *ctx,
+			     struct v4l2_pix_format_mplane *pix);
+int aj_kunit_dec_s_fmt_cap(struct apple_jpeg_ctx *ctx,
+			   struct v4l2_pix_format_mplane *pix);
+void aj_kunit_dec_take(struct apple_jpeg_ctx *ctx,
+		       const struct apple_jpeg_dec_header *hdr,
+		       struct v4l2_pix_format_mplane *dst);
 int aj_streamoff(struct file *file, void *priv, enum v4l2_buf_type type);
 struct apple_jpeg_ctx *aj_kunit_start_job(struct apple_jpeg *jpeg, struct file *file,
 					  struct v4l2_m2m_ctx *m2m_ctx);
@@ -430,6 +590,10 @@ void aj_kunit_set_dec_state(struct apple_jpeg_ctx *ctx, bool stalled,
 void aj_kunit_stop_streaming(struct vb2_queue *q);
 void aj_kunit_get_dec_state(struct apple_jpeg_ctx *ctx, bool *stalled,
 			    bool *cap_restart, bool *change_last);
+int aj_kunit_queue_init(struct apple_jpeg_ctx *ctx, bool dec,
+			struct vb2_queue *src, struct vb2_queue *dst);
+int aj_kunit_dec_selection(struct apple_jpeg_ctx *ctx, u32 width, u32 height,
+			   struct v4l2_selection *s);
 int aj_kunit_release_with_ctrl_event(struct apple_jpeg *jpeg);
 #endif
 

@@ -17,6 +17,7 @@ struct hidraw {
 	struct device *dev;
 	spinlock_t list_lock;
 	struct list_head list;
+	struct rcu_head rcu;
 };
 
 struct hidraw_report {
@@ -33,6 +34,7 @@ struct hidraw_list {
 	struct list_head node;
 	struct mutex read_mutex;
 	bool revoked;
+	bool wrote_output;
 };
 
 #ifdef CONFIG_HIDRAW

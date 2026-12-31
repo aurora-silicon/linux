@@ -12,13 +12,27 @@ use kernel::error::{
 use kernel::uapi;
 
 pub(crate) const COMPACT_USER_BASE: u64 = 0x10_0000_0000;
+/// Exclusive upper bound of the 39-bit compact VA aperture (`0x10_0000_0000..0x90_0000_0000`).
+pub(crate) const COMPACT_VA_END: u64 = COMPACT_USER_BASE + (1u64 << 39);
+
+/// Returns the 39-bit offset from [`COMPACT_USER_BASE`] if `va` lies within
+/// `[COMPACT_USER_BASE, COMPACT_VA_END)`. Rejects lower addresses (which would alias into
+/// kernel-owned compact ranges once hardware adds [`COMPACT_USER_BASE`]) and upper addresses
+/// (which would overflow the 39-bit register field into control bits).
+#[inline]
+pub(crate) const fn try_compact_va(va: u64) -> Option<u64> {
+    if va >= COMPACT_USER_BASE && va < COMPACT_VA_END {
+        Some(va - COMPACT_USER_BASE)
+    } else {
+        None
+    }
+}
 
 #[inline]
 pub(crate) const fn compact_va(va: u64) -> u64 {
-    if va >= COMPACT_USER_BASE {
-        va - COMPACT_USER_BASE
-    } else {
-        va
+    match try_compact_va(va) {
+        Some(off) => off,
+        None => 0,
     }
 }
 
@@ -481,7 +495,8 @@ pub(crate) fn encode_sksm_compute_m5_for(
         };
 
     let scratch = a.ray.gen2;
-    let scs = scratch.enabled();
+    /* G17P's register file takes the Gen1 scratch, whose enablement decode matched to Gen2. */
+    let scs = if a.g17p_regs { a.ray.gen1.enabled() } else { scratch.enabled() };
     let ift = a.ray.tables.m5_words();
     let window_disp = (if hal400 && !scs { 0x00ff_0000 } else { scratch.window_word() })
         | (u64::from(a.matrix_ops) << 25);
@@ -505,25 +520,23 @@ pub(crate) fn encode_sksm_compute_m5_for(
     };
 
     let (ckpt, total) = if a.g17p_regs {
+        /* The Gen1 register file under the M5 layout (stock g17/fw/m5/compute.rs `populate`):
+         * the Gen1 table words, scratch size, tail, stack and window. Decode refused an
+         * auxiliary override and a layout the two scratch models disagree on. */
+        let gen1 = a.ray.gen1;
+        let ift = a.ray.tables.gen1_words();
         let mut rw = RegWriter::new(d, 0x040);
         if scs {
             rw.push(0x17d9, 1);
         }
-        let aux_word = if a.ray.auxiliary != 0 {
-            u64::from(a.ray.auxiliary)
-        } else if scs {
-            8
-        } else {
-            0
-        };
         regs!(rw;
             0x1a510 => pre, 0x1a420 => a.cdm_base_va, 0x1a4d0 => pre + preempt_state,
             0x1a4d8 => pre + preempt_state + 8, 0x1a4e0 => pre + preempt_state + 16,
             0x1a4e8 => pre + preempt_state + 24, 0x1a440 => 0x1_5402_4201, 0x1a458 => dispatch,
             0x101d9 => 0x1c, 0x1a089 => ift[0], 0x1a091 => ift[1], 0x1a059 => ift[2],
             0x1a061 => ift[3], 0x1a0b9 => ift[4], 0x1a0c1 => ift[5],
-            0x101d1 => scratch.size_word(), 0x0d479 => aux_word,
-            0x1a0e9 => scratch.stack_word(), 0x107a1 => scratch.window_word(),
+            0x101d1 => gen1.size_word(), 0x0d479 => gen1.tail_word(crate::rt::G17P_TAIL),
+            0x1a0e9 => gen1.stack_word(), 0x107a1 => gen1.window_word(),
             0x0a599 => a.resource_policy, 0x0d411 => 0x0002_0000_0001, 0x1a540 => obj_ids,
             0x014a9 => obj_ids, 0x0a351 => obj_ids, 0x10201 => key, 0x10428 => key,
             0x14028 => u64::from(a.free_list_slot), 0x14070 => a.usage_gva | 1,
@@ -1547,6 +1560,33 @@ fn classic_put_render_meta(
     );
 }
 
+/// Whether the first segment of a split pass visits tiles without geometry when it stores.
+const CLASSIC_FS_FIRST_SEGMENT_EMPTY_TILES: usize = 0xba8;
+/// Whether the last segment of a split pass visits tiles without geometry. Must be 0 or 1.
+const CLASSIC_FS_LAST_SEGMENT_EMPTY_TILES: usize = 0xbac;
+
+/// Pass the two empty-tile flags on to the segments of a split pass.
+///
+/// When the tiler heap fills up, the firmware renders the pass in segments. The empty-tile bit of
+/// `tile_mode` only holds for a pass that isn't split; the segments take it from these words. If
+/// they are zero, a tile without geometry is neither cleared (first segment) nor resolved or
+/// stored at the end (last segment). The segments in between always skip such tiles.
+///
+/// `PROCESS_EMPTY_TILES` asks for both. `SPLIT_EMPTY_TILES` asks for the first one only, so that
+/// what the pass clears is in memory for the segments after it.
+///
+/// Template reuse scrubs this range, so write it again for every submission.
+#[inline]
+pub(crate) fn classic_put_segment_empty_tiles(w: &mut [u8], pkt: &uapi::drm_aurora_pkt_render) {
+    let empty = pkt.render_flags
+        & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES
+        != 0;
+    wr!(w;
+        d CLASSIC_FS_FIRST_SEGMENT_EMPTY_TILES => u32::from(empty || split_empty_tiles(pkt)),
+        d CLASSIC_FS_LAST_SEGMENT_EMPTY_TILES => u32::from(empty),
+    );
+}
+
 #[inline]
 fn classic_put_inline_uma(
     q: &mut [u8], off: usize, r: &ClassicRenderRefs, eng: usize, eng_byte: bool,
@@ -1822,6 +1862,7 @@ pub(crate) fn encode_classic_fs_attachments(q: &mut [u8], is_g15s: bool, ranges:
     }
 }
 
+#[cfg(CONFIG_KUNIT = "y")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_classic_fs_v26(
     w: &mut [u8], q: &mut [u8], is_g15s: bool, r: &ClassicRenderRefs, p: &ClassicPassRefs,
@@ -1951,6 +1992,7 @@ pub(crate) fn encode_classic_fs_v26_for(
         q 0xa1c => peot_va, q 0xa28 => (bgobjvals << 32) | u64::from(pkt.depth_clear_value),
         q 0xa50 => u64::from(pkt.isp_zls_pixels),
     );
+    classic_put_segment_empty_tiles(w, pkt);
     classic_put_render_meta(w, 0xbc0, r, 1, target);
     wr!(w;
         q 0xc10 => p.scene + 0x620, q 0xc18 => p.scene + 0x628, q 0xc46 => r.uma_mgr,
@@ -1995,6 +2037,7 @@ pub(crate) const SKSM_FS_QOS_CLASS: u8 = 0x18;
 pub(crate) const SKSM_G17P_RENDER_BLOCKS: usize = 44;
 pub(crate) const SKSM_PB_SCENES: usize = 0x50;
 pub(crate) const SKSM_PB_FIRST_SCENE: usize = 1;
+pub(crate) const SKSM_G17P_PB_SCRATCH_SLOTS: usize = 0x24;
 
 static OBJECTS: AtomicU32 = AtomicU32::new(1);
 
@@ -2230,6 +2273,8 @@ impl PbLayout {
         )
     }
 
+    /// Whether a drained heap of `blocks` blocks can grow. Its inventory may hold fewer blocks than
+    /// the heap owns: [`Self::m5_idle_heap`] counts only those.
     pub(crate) fn m5_idle_inventory(
         self,
         [total, committed, read, reset]: [u32; 4],
@@ -2240,7 +2285,12 @@ impl PbLayout {
             && total == committed
             && total < slots
             && read < slots
-            && (total + slots - read) % slots <= blocks as u32
+            && self.m5_listed_blocks(total, read) <= blocks
+    }
+
+    /// The number of blocks in a heap's inventory. Both counters are below `slots`.
+    pub(crate) fn m5_listed_blocks(self, total: u32, read: u32) -> usize {
+        (total as usize + self.slots - read as usize) % self.slots
     }
 
     pub(crate) fn m5_idle_heap(
@@ -2267,7 +2317,8 @@ impl PbLayout {
                 page(i * M5_PB_BLOCK_PAGES + p, first + p as u32);
             }
         }
-        let pages = ((blocks + added) * M5_PB_BLOCK_PAGES) as u32;
+        // Only what the page list holds: entries past its end are 0 or left from an older list.
+        let pages = (available * M5_PB_BLOCK_PAGES) as u32;
         if blocks == 0 {
             for i in pages as usize..self.slots * M5_PB_BLOCK_PAGES {
                 page(i, 0);
@@ -2305,10 +2356,10 @@ pub(crate) fn encode_sksm_pb_growth(
         return Err(ENOSPC);
     }
     let page = |va: u64| -> Option<u32> {
-        if va < COMPACT_USER_BASE || va % 0x8000 != 0 {
+        if va % 0x8000 != 0 {
             return None;
         }
-        u32::try_from(compact_va(va) / 0x8000)
+        u32::try_from(try_compact_va(va)? / 0x8000)
             .ok()
             .filter(|p| p.checked_add(PAGES as u32 - 1).is_some())
     };
@@ -2339,7 +2390,8 @@ pub(crate) fn encode_sksm_pb_growth(
             put_u32(pb, G17P_PB_PAGE_LIST + (ordinal * PAGES + p) * 4, first + p as u32);
         }
     }
-    let pages = (target * PAGES) as u32;
+    // Only what the page list holds: entries past its end are 0 or left from an older list.
+    let pages = (available.min(target) * PAGES) as u32;
     wr!(pb; d 0x34 => pages, d 0x3c => total, d 0x40 => read as u32, d 0x54 => pages - 1);
     Ok(SksmPbGrowth {
         total,
@@ -2347,7 +2399,7 @@ pub(crate) fn encode_sksm_pb_growth(
     })
 }
 
-pub(crate) fn encode_sksm_pb_page_list(out: &mut [u8], layout: PbLayout, block_gvas: &[u64]) {
+fn encode_sksm_pb_page_list(out: &mut [u8], layout: PbLayout, block_gvas: &[u64]) {
     let PbLayout {
         pages_off,
         page_bytes,
@@ -2381,10 +2433,10 @@ pub(crate) fn encode_sksm_pb_shrink(
         return Err(EINVAL);
     }
     let page = |va: u64| -> Option<u32> {
-        if va < COMPACT_USER_BASE || va % 0x8000 != 0 {
+        if va % 0x8000 != 0 {
             return None;
         }
-        u32::try_from(compact_va(va) / 0x8000)
+        u32::try_from(try_compact_va(va)? / 0x8000)
             .ok()
             .filter(|p| p.checked_add(pages_per_blk as u32 - 1).is_some())
     };
@@ -2476,7 +2528,7 @@ pub(crate) fn encode_sksm_pb_graph(
             G17P_PB_BLOCK_PAGES,
             G17P_PB_BLOCK_SLOTS,
             layout.normal_blocks,
-            0x24,
+            SKSM_G17P_PB_SCRATCH_SLOTS,
             0x20,
             4,
         )
@@ -2519,6 +2571,27 @@ pub(crate) fn encode_sksm_pb_graph(
         d 0x58 => block_bytes, q 0x64 => fw_va + counter_off as u64, d 0x7c => max_pages,
         d 0x80 => normal_pages, q 0x84 => discard_off,
     );
+}
+
+/// Size in bytes of one firmware scene entry in the SKSM `pb_graph` scene table.
+pub(crate) const SKSM_PB_SCENE_BYTES: usize = 0x80;
+
+/// Resets the firmware-mutable fields of one `0x80`-byte SKSM `pb_graph` scene
+/// entry while preserving the four host-initialized static pointers (`+0x00`
+/// `metric_client`, `+0x08` `metric_fw`, `+0x28` `scratch`, `+0x40` `stats_va`).
+///
+/// Firmware writes per-render state into `+0x10` (scene page count), `+0x48`
+/// (`used`), and `+0x54` (bit 3 = `0x08`, set on partial render). Leaving
+/// `+0x54` non-zero across slot reuse makes the next overflowing render on this
+/// scene slot skip `LOAD_OP_CLEAR` and dispatch the partial-reload register
+/// array on its first segment.
+#[inline]
+pub(crate) fn reset_sksm_pb_scene(scene: &mut [u8; SKSM_PB_SCENE_BYTES], generation: u64) {
+    scene[0x10..0x28].fill(0);
+    scene[0x30..0x40].fill(0);
+    scene[0x48..0x4c].fill(0);
+    scene[0x4c..0x54].copy_from_slice(&generation.to_le_bytes());
+    scene[0x54..0x80].fill(0);
 }
 
 #[inline(never)]
@@ -2679,6 +2752,7 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) j813: bool,
     pub(crate) g17p_regs: bool,
     pub(crate) g18_has_resources: bool,
+    pub(crate) g18_usc_required: [u64; 2],
     pub(crate) mesh_class: u8,
     pub(crate) mesh_storage: u64,
     pub(crate) ray: [crate::rt::StageRay; 2],
@@ -2893,6 +2967,12 @@ pub(crate) fn encode_sksm_render_v25g83_with(
     encode_sksm_render_hal200::<true>(ta, fs, a, ta_mode_1)
 }
 
+/// Whether the first segment has to visit tiles without geometry if the hardware splits the render,
+/// also when an unsplit render skips them (`DRM_AURORA_RENDER_SPLIT_EMPTY_TILES`).
+fn split_empty_tiles(p: &uapi::drm_aurora_pkt_render) -> bool {
+    p.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES != 0
+}
+
 #[inline(always)]
 fn encode_sksm_render_hal200<const V25G83: bool>(
     ta: &mut [u8],
@@ -3097,7 +3177,8 @@ fn encode_sksm_render_hal200<const V25G83: bool>(
     {
         let mut rw = RegWriter::new(fs, 0x7c0);
         regs!(rw;
-            0x15379 => p.partial_eot.rsrc_spec, 0x15381 => d.peot_va, 0x10039 => d.tile_config,
+            0x15379 => p.partial_eot.rsrc_spec, 0x15381 => d.peot_va,
+            0x10039 => d.tile_config | (u64::from(split_empty_tiles(p)) << 16),
             0x15359 => 0x20, 0x15331 => p.depth_base, 0x153c9 => p.depth_comp_base,
             0x15341 => p.stencil_base, 0x153d9 => p.stencil_comp_base,
             0x15421 => u64::from(p.depth_stride_bytes),
@@ -3319,9 +3400,15 @@ fn encode_sksm_render_m5_ta(
     let deflake_stream = v.deflake_stream;
     let vdm = v.vdm;
     let emit_gtp = !a.j813 || hal400;
+    /* The vertex stage's ray queries, in the model of the board's register file. */
+    let ray = a.ray[0].words(a.g17p_regs);
+    let (scs, ift) = (ray.scs, ray.ift);
 
     let n_ta = {
         let mut rw = RegWriter::new(ta, 0x060);
+        if scs && !hal400 {
+            rw.push(0x17e1, 1);
+        }
         if a.j813 && !hal400 {
             rw.push(0x1748, 1);
         }
@@ -3396,9 +3483,10 @@ fn encode_sksm_render_m5_ta(
             );
         } else {
             regs!(rw;
-                0x1a099 => 0, 0x1a0a1 => 0, 0x1a069 => 0, 0x1a071 => 0, 0x1a0c9 => 0,
-                0x1a0d1 => 0, 0x101c9 => 0, 0x0d471 => 0, 0x1a0f1 => 8, 0x1a149 => 0,
-                0x10799 => 0x00ff_0000,
+                0x1a099 => ift[0], 0x1a0a1 => ift[1], 0x1a069 => ift[2], 0x1a071 => ift[3],
+                0x1a0c9 => ift[4], 0x1a0d1 => ift[5], 0x101c9 => ray.size,
+                0x0d471 => ray.auxiliary, 0x1a0f1 => ray.stack, 0x1a149 => ray.driver,
+                0x10799 => ray.window,
             );
         }
         if a.mesh_storage != 0 {
@@ -3417,6 +3505,9 @@ fn encode_sksm_render_m5_ta(
             regs!(rw;
                 0x14320 => key, 0x14308 => u64::from(a.fl_slot), 0x14318 => a.ta_status_va | 1,
             );
+            if scs {
+                rw.push(0x17d9, 1);
+            }
             if a.j813 {
                 rw.push(0x1740, 1);
             }
@@ -3449,7 +3540,7 @@ fn encode_sksm_render_m5_ta(
         q 0x937 => v.tail_descriptor,
     );
     if hal400 {
-        wr!(ta; d 0x892 => 1, q 0x91e => crate::hal400::RENDER_USC_REQUIRED[0]);
+        wr!(ta; d 0x892 => 1, q 0x91e => a.g18_usc_required[0]);
     } else {
         wr!(ta; q 0x93f => a.ta_usage_fw_va, q 0x947 => ctx_token);
         if a.j813 {
@@ -3538,12 +3629,20 @@ fn encode_sksm_render_m5_fs(
     };
     let emit_gtp = !a.j813 || hal400;
     let stencil_word = v.stencil_word;
+    /* The fragment stage's ray queries, as the vertex stage's. */
+    let ray = a.ray[1].words(a.g17p_regs);
+    let (scs, ift) = (ray.scs, ray.ift);
 
-    let n_f0 = {
+    /* The command says where the first two parts of the main list end. Take that from the list:
+     * the last part is one write shorter without 0x160a8. */
+    let (n_f0_setup, n_f0_launch, n_f0) = {
         let mut rw = RegWriter::new(fs, 0x0a0);
+        rw.push(if hal400 { 0x8139 } else { 0x01739 }, 1);
+        if scs && !hal400 {
+            rw.push(0x17e1, 1);
+        }
         regs!(rw;
-            if hal400 { 0x8139 } else { 0x01739 } => 1, 0x10009 => d.utile_config,
-            0x15379 => p.eot.rsrc_spec, 0x15381 => v.eot_va,
+            0x10009 => d.utile_config, 0x15379 => p.eot.rsrc_spec, 0x15381 => v.eot_va,
         );
         if !a.g17p_regs {
             regs!(rw; 0x153b1 => p.eot.rsrc_spec << 32, 0x153b9 => v.eot_va);
@@ -3563,7 +3662,8 @@ fn encode_sksm_render_m5_fs(
                 0x10791 => 0x2000_00ff_03ef,
             );
         } else {
-            rw.push(0x10791, if a.g17p_regs { 0x00ff_0200 } else { 0x2000_00ff_0200 });
+            let raster = if a.g17p_regs { 0x200 } else { 0x2000_0000_0200 };
+            rw.push(0x10791, raster | ray.window);
         }
         rw.push(0x16098, a.heapmeta_va);
         if a.g17p_regs {
@@ -3619,8 +3719,9 @@ fn encode_sksm_render_m5_fs(
             );
         } else {
             regs!(rw;
-                0x1a0a9 => 0, 0x1a0b1 => 0, 0x1a079 => 0, 0x1a081 => 0, 0x1a0d9 => 0,
-                0x1a0e1 => 0, 0x101c1 => 0, 0x0d469 => 0, 0x1a0f9 => 8, 0x1a151 => 0,
+                0x1a0a9 => ift[0], 0x1a0b1 => ift[1], 0x1a079 => ift[2], 0x1a081 => ift[3],
+                0x1a0d9 => ift[4], 0x1a0e1 => ift[5], 0x101c1 => ray.size,
+                0x0d469 => ray.auxiliary, 0x1a0f9 => ray.stack, 0x1a151 => ray.driver,
             );
         }
         let pm_scratch = if hal400 { a.pm_scratch & !15 } else { a.pm_scratch };
@@ -3633,16 +3734,24 @@ fn encode_sksm_render_m5_fs(
         if hal400 {
             regs!(rw; 0x10251 => u64::from(a.fl_slot), 0x0a621 => 0, 0x8131 => 1);
         } else {
-            regs!(rw;
-                0x14048 => u64::from(a.fl_slot), 0x14080 => a.fs_status_va | 1, 0x01731 => 1,
-            );
+            regs!(rw; 0x14048 => u64::from(a.fl_slot), 0x14080 => a.fs_status_va | 1);
+            /* The closing bracket: after 0x01731 with G17P's register file, before it on M5. */
+            if scs && !a.g17p_regs {
+                rw.push(0x17d9, 1);
+            }
+            rw.push(0x01731, 1);
+            if scs && a.g17p_regs {
+                rw.push(0x17d9, 1);
+            }
         }
+        let setup = rw.count;
         regs!(rw; 0x0a741 => 0, 0x16020 => 1);
+        let launch = rw.count;
         if emit_gtp {
             rw.push(0x160a8, 0x20);
         }
         rw.push(0x16068, 0x4_0000);
-        rw.finish_m5(a.fs_desc_low_va)
+        (setup, launch, rw.finish_m5(a.fs_desc_low_va))
     };
 
     let (m5_p_store_zls, m5_p_both, m5_p_load_zls) = if hal400 {
@@ -3669,7 +3778,8 @@ fn encode_sksm_render_m5_fs(
     } else {
         empty_flag && (p.bg.rsrc_spec & (1 << 6)) != 0
     };
-    let store_empty = store_flag || p.depth_base != 0 || p.stencil_base != 0;
+    let store_empty =
+        store_flag || split_empty_tiles(p) || p.depth_base != 0 || p.stencil_base != 0;
     let load_empty = if hal400 {
         d.samples_log2 > 0 || empty_flag
     } else {
@@ -3741,8 +3851,8 @@ fn encode_sksm_render_m5_fs(
         q 0x038 => a.scene_end_va, q 0x040 => a.tilemap_va, q 0x048 => p.ppp_multisamplectl,
         d 0x050 => samples, d 0x054 => d.macro_size as u32,
         q 0x068 => u64::from(p.isp_merge_upper_x) | (u64::from(p.isp_merge_upper_y) << 32),
-        d 0x078 => (d.tiles_x * d.tiles_y) as u32, w 0x080 => (n_f0 - 4) as u16,
-        w 0x082 => (n_f0 - 2) as u16, w 0x084 => (n_f0 - 2) as u16, w 0x088 => n_f0 as u16,
+        d 0x078 => (d.tiles_x * d.tiles_y) as u32, w 0x080 => n_f0_setup as u16,
+        w 0x082 => n_f0_launch as u16, w 0x084 => n_f0_launch as u16, w 0x088 => n_f0 as u16,
         b 0x090 => a.pass_seq,
     );
 
@@ -3776,7 +3886,7 @@ fn encode_sksm_render_m5_fs(
     );
     if hal400 {
         wr!(fs;
-            q 0x21b8 => crate::hal400::RENDER_USC_REQUIRED[1],
+            q 0x21b8 => a.g18_usc_required[1],
             d 0x21f9 => 1,
             b 0x21fd => 1,
         );
@@ -3792,7 +3902,7 @@ fn encode_sksm_render_m5_fs(
     }
 
     [
-        Some((0x0a0, (n_f0 - 4) as u8)),
+        Some((0x0a0, n_f0_setup as u8)),
         Some((0x7c0, n_f1 as u8)),
         Some((0xee0, n_f2 as u8)),
         Some((0x1600, n_f3 as u8)),

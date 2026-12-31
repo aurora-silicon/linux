@@ -106,13 +106,16 @@ def main():
              function(report, "int apple_pmp_report_wait_supplier_ready("),
              function(report, "static struct apple_pmp_report *apple_pmp_report_of_entry("),
              function(report, "int apple_pmp_report_check_t6030_ack("),
+             function(export, "static struct apple_pmp_bridge *apple_pmp_bridge_of("),
+             function(export, "static struct apple_pmp_bridge *apple_pmp_only_bridge("),
              function(export, "int apple_pmp_link_device("),
              function(export, "int apple_pmp_set_device_power(")]
     offsets = re.search(r'static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = \{.*?\n\};', report, re.S)
     offsets_t6031 = re.search(r'static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = \{.*?\n\};', report, re.S)
     offsets_t8122 = re.search(r'static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = \{.*?\n\};', report, re.S)
-    assert offsets and offsets_t6031 and offsets_t8122
-    code = offsets.group() + "\n" + offsets_t6031.group() + "\n" + offsets_t8122.group() + "\n" + "\n".join(helpers) + "\n" + function(report, "static int apple_pmp_start_wait(") + "\n" + function(report, "int apple_pmp_report_wait_ready(") + "\n" + "\n".join(parts)
+    match_25g83 = re.search(r'static const struct of_device_id apple_pmp_t8122_25g83_report_match\[\] = \{.*?\n\};', report, re.S)
+    assert offsets and offsets_t6031 and offsets_t8122 and match_25g83
+    code = offsets.group() + "\n" + offsets_t6031.group() + "\n" + offsets_t8122.group() + "\n" + match_25g83.group() + "\n" + "\n".join(helpers) + "\n" + function(report, "static int apple_pmp_start_wait(") + "\n" + function(report, "int apple_pmp_report_wait_ready(") + "\n" + "\n".join(parts)
     # Existing managed-start consumers must remain byte-identical.
     consumers = ["int apple_pmp_report_wait_ready(", "static int apple_pmp_start_wait("]
     consumer_hashes = {name: digest(function(report, name)) for name in consumers}
@@ -158,8 +161,8 @@ def main():
             ("gate-phandle-shape", 'of_property_count_u32_elems(gpu, "apple,pmp") != 1', "false"),
             ("gate-hold-once", "&& ce->prop == prop)", "&& false)"),
             ("serialized-command", "\tguard(mutex)(&pmp_lock);", "\t(void)&pmp_lock;"),
-            ("gfx-check-error", "ret = apple_pmp_report_check_t6030_gfx(pmp_device);",
-             "ret = (apple_pmp_report_check_t6030_gfx(pmp_device), 0);"),
+            ("gfx-check-error", "ret = apple_pmp_report_check_t6030_gfx(b->dev);",
+             "ret = (apple_pmp_report_check_t6030_gfx(b->dev), 0);"),
         ]
         for name, old, new in mutations:
             assert code.count(old) == 1, (name, code.count(old))

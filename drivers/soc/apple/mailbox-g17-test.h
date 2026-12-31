@@ -3,6 +3,8 @@
  * The receive FIFO never empties and the send FIFO never gains space.
  */
 #include <kunit/test.h>
+#include <linux/kthread.h>
+#include <linux/sched/signal.h>
 
 static void apple_g17_test_rx(struct apple_mbox *mbox,
 			      struct apple_mbox_msg msg, void *cookie)
@@ -407,11 +409,90 @@ static void apple_v4_outer_lock_drain_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, popped.msg1, 0x25U);
 }
 
+struct apple_mbox_sigkill_ctx {
+	struct apple_mbox *mbox;
+	struct apple_mbox_msg msg;
+	struct completion ready;
+	struct completion go;
+	struct completion done;
+	int ret;
+};
+
+static int apple_mbox_sigkill_sender(void *data)
+{
+	struct apple_mbox_sigkill_ctx *ctx = data;
+
+	allow_signal(SIGKILL);
+	complete(&ctx->ready);
+	wait_for_completion(&ctx->go);
+	ctx->ret = apple_mbox_send(ctx->mbox, ctx->msg, false);
+	complete(&ctx->done);
+	return 0;
+}
+
+static void apple_mbox_tx_wait_ignores_sigkill_test(struct kunit *test)
+{
+	const struct apple_mbox_hw hw = {
+		.a2i_control = 0,
+		.a2i_send0 = 8,
+		.a2i_send1 = 16,
+		.control_full = BIT(16),
+	};
+	struct apple_mbox mbox = {
+		.hw = &hw,
+		.irq_send_empty = 0,
+		.tx_irq_unmasked = true,
+	};
+	struct apple_mbox_sigkill_ctx ctx = {
+		.mbox = &mbox,
+		.msg = { .msg0 = 0x008300000000000aULL, .msg1 = 0x21 },
+		.ret = -EINVAL,
+	};
+	struct task_struct *task;
+	void *regs = kunit_kzalloc(test, 32, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	mbox.regs = (void __iomem *)regs;
+	writel(BIT(16), mbox.regs);
+	spin_lock_init(&mbox.tx_lock);
+	init_completion(&mbox.tx_empty);
+	init_completion(&ctx.ready);
+	init_completion(&ctx.go);
+	init_completion(&ctx.done);
+
+	task = kthread_create(apple_mbox_sigkill_sender, &ctx,
+			      "mbox-sigkill-kunit");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	get_task_struct(task);
+	wake_up_process(task);
+
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx.ready, 2 * HZ), 0UL);
+	send_sig(SIGKILL, task, 1);
+	complete(&ctx.go);
+
+	/* Pending SIGKILL must not abort the TX FIFO wait with -ERESTARTSYS. */
+	msleep(20);
+	KUNIT_EXPECT_FALSE(test, completion_done(&ctx.done));
+
+	writel(0, mbox.regs);
+	complete_all(&mbox.tx_empty);
+
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx.done, 2 * HZ), 0UL);
+	put_task_struct(task);
+
+	KUNIT_EXPECT_EQ(test, ctx.ret, 0);
+	KUNIT_EXPECT_EQ(test, readq_relaxed(mbox.regs + hw.a2i_send0), ctx.msg.msg0);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_MBOX_MSG1_MSG,
+					readq_relaxed(mbox.regs + hw.a2i_send1)),
+			ctx.msg.msg1);
+}
+
 static struct kunit_case apple_g17_stall_cases[] = {
 	KUNIT_CASE(apple_g17_rx_flood_bounded_test),
 	KUNIT_CASE(apple_g17_hardirq_fast_defer_and_flood_test),
 	KUNIT_CASE(apple_g17_v8_excluded_test),
 	KUNIT_CASE(apple_g17_tx_stall_bounded_test),
+	KUNIT_CASE(apple_mbox_tx_wait_ignores_sigkill_test),
 	KUNIT_CASE(apple_g17_rx_util_min_test),
 	KUNIT_CASE(apple_v4_outer_lock_drain_test),
 	{ }

@@ -397,6 +397,10 @@
 		 */
 		apple,pinctrl = <&pinctrl>;
 		apple,pinctrl-skip-pins = <190 191 192>;
+		/* ADT /arm-io/pmgr ap-wake-sources unmasked across S2R */
+		apple,wake-enable = <13 15 25 27 28 41 44 48 50 51 52 53 55
+				     101 106 126 127 128 129 130 131 132 133
+				     155 167>;
 		/* Only on a board whose sleep has been tested. */
 		status = "disabled";
 	};
@@ -607,7 +611,10 @@
 	/*
 	 * The DebugUSB DockChannel serial channel. Binding it disturbs the
 	 * speaker amplifiers (I2C timeouts, TDM clock faults), so it stays
-	 * disabled outside the tether variant.
+	 * disabled. For a debug console, set it to "okay" in the board's .dts
+	 * and disable the nodes of USB-C port 0, which the debug host then
+	 * owns: hpm0, atcphy0, atcphy0_mbox, dwc3_0, dwc3_0_dart_0 and
+	 * dwc3_0_dart_1.
 	 */
 	dcuart: serial@50883c000 {
 		compatible = "apple,dockchannel-uart";
@@ -998,4 +1005,17 @@
 
 &sio_mbox {
 	status = "okay";
+};
+
+/*
+ * Save and restore the SEP DART configuration registers around firmware-driven
+ * system sleep before notifying the enclave, matching t6041.dtsi.
+ */
+&sep_dart {
+	apple,sleep-prepare = <0x80 0xa102>, <0x704 0xffffffff>;
+	apple,sleep-restore = <0x210 0x0>, <0x20c 0x800005f5>,
+			      <0x220 0xf0f0f>, <0x224 0x80808>,
+			      <0x300 0x1>, <0x318 0x1>;
+	apple,sleep-restore-late = <0x80 0x8000>, <0x228 0x3f3f3f3f>,
+				   <0x22c 0x1010101>;
 };

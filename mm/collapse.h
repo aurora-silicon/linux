@@ -118,4 +118,38 @@ struct collapse_control {
 	pgoff_t scan_pgoff;
 };
 
+static inline int collapse_test_exit(struct mm_struct *mm)
+{
+	return atomic_read(&mm->mm_users) == 0;
+}
+
+static inline int collapse_test_exit_or_disable(struct mm_struct *mm)
+{
+	return collapse_test_exit(mm) ||
+		mm_flags_test(MMF_DISABLE_THP_COMPLETELY, mm);
+}
+
+enum scan_result alloc_charge_folio(struct folio **foliop, struct mm_struct *mm,
+		struct collapse_control *cc, unsigned int order);
+pgtable_t alloc_deposit_pte_table(struct mm_struct *mm);
+
+#ifdef CONFIG_MM_SUBPAGE_PMD
+enum scan_result collapse_scan_subpage_pmd(struct vm_area_struct *vma,
+		unsigned long addr, struct collapse_control *cc);
+enum scan_result collapse_subpage_pmd(struct mm_struct *mm, unsigned long addr,
+		struct collapse_control *cc);
+#else
+static inline enum scan_result collapse_scan_subpage_pmd(struct vm_area_struct *vma,
+		unsigned long addr, struct collapse_control *cc)
+{
+	return SCAN_FAIL;
+}
+
+static inline enum scan_result collapse_subpage_pmd(struct mm_struct *mm,
+		unsigned long addr, struct collapse_control *cc)
+{
+	return SCAN_FAIL;
+}
+#endif
+
 #endif	/* __MM_COLLAPSE_H */

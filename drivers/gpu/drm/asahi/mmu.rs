@@ -841,6 +841,9 @@ struct StepContext<'ctx> {
 
     /// Sequence assigned by the successful map for its related metadata.
     bind_sequence: u64,
+
+    /// Set where jobs may be running: holds the objects that lose a GPU-cached mapping.
+    lifetime: Option<&'ctx lifetime::VmLifetime>,
 }
 
 impl<'ctx> StepContext<'ctx> {
@@ -854,7 +857,16 @@ impl<'ctx> StepContext<'ctx> {
             prot,
             resources,
             bind_sequence: 0,
+            lifetime: None,
         })
+    }
+
+    /// See [`lifetime::VmLifetime::hold`].
+    fn hold_if_cached(&self, va: &gpuvm::GpuVa<VmInner>) -> Result {
+        match self.lifetime {
+            Some(lifetime) if u32::from(va.flags()) & GPUVA_CACHED != 0 => lifetime.hold(va.obj()),
+            _ => Ok(()),
+        }
     }
 
     /// Finds one of our pre-allocated VAs.
@@ -1024,8 +1036,9 @@ impl gpuvm::DriverGpuVm for VmInner {
     fn sm_step_unmap<'op, 'ctx>(
         &mut self,
         op: OpUnmap<'op, Self>,
-        _ctx: &mut Self::SmContext<'ctx>,
+        ctx: &mut Self::SmContext<'ctx>,
     ) -> Result<OpUnmapped<'op, Self>, Error> {
+        ctx.hold_if_cached(op.va())?;
         self.unmap_gpuva(op.va())?;
 
         let (op_unmapped, _va_removed) = op.remove();
@@ -1044,6 +1057,7 @@ impl gpuvm::DriverGpuVm for VmInner {
         let orig_invalidated = op.va_to_unmap().flags().contains(GpuVaFlag::INVALIDATED);
         let has_prev = op.prev().is_some();
         let has_next = op.next().is_some();
+        ctx.hold_if_cached(op.va_to_unmap())?;
 
         // Only unmap the hole between prev/next, if they exist
         let unmap_start = if let Some(op) = op.prev() {
@@ -1113,26 +1127,7 @@ impl gpuvm::DriverGpuVm for VmInner {
             // leaves through the uncached downgrade before unmapping;
             // surviving pieces keep `orig_prot`.
             if orig_prot.is_gpu_cached() {
-                if let Err(err) = self
-                    .page_table
-                    .reprot_pages(unmap_start..unmap_end, orig_prot.as_uncached())
-                {
-                    dev_err!(
-                        self.dev.as_ref(),
-                        "MMU: cached downgrade {:#x}:{:#x} failed: {:?}\n",
-                        unmap_start,
-                        unmap_end,
-                        err
-                    );
-                    return Err(err);
-                }
-                if let Some(asid) = self.slot() {
-                    mem::sync();
-                    self.tlbi_range(asid as u8, unmap_start, unmap_range as usize);
-                    mem::sync();
-                }
-                mem::sync();
-                self.tlbi_contexts_naming_root(unmap_start, unmap_range as usize);
+                self.downgrade_gpu_cached(unmap_start..unmap_end, orig_prot)?;
             }
             self.page_table.unmap_pages(unmap_start..unmap_end)?;
         }
@@ -1203,6 +1198,37 @@ impl VmInner {
         Ok(tile)
     }
 
+    /// Remaps the GPU-cached leaves of `range` uncached and invalidates their translations, which
+    /// has to happen before they are unmapped ([`Prot::is_gpu_cached`]). The caller holds the
+    /// mapping mutation guard, but not the M4 upper lock: this takes it for the leaf writes, and
+    /// the invalidation reads the TTBAT under the same mutex.
+    fn downgrade_gpu_cached(&mut self, range: Range<u64>, prot: Prot) -> Result {
+        let size = (range.end - range.start) as usize;
+        let upper = self.uat_inner.lock_m4_upper(self.is_kernel)?;
+        let result = self
+            .page_table
+            .reprot_pages(range.clone(), prot.as_uncached());
+        drop(upper);
+        if let Err(err) = result {
+            dev_err!(
+                self.dev.as_ref(),
+                "MMU: cached downgrade {:#x}:{:#x} failed: {:?}\n",
+                range.start,
+                range.end,
+                err
+            );
+            return Err(err);
+        }
+        if let Some(asid) = self.slot() {
+            mem::sync();
+            self.tlbi_range(asid as u8, range.start, size);
+            mem::sync();
+        }
+        mem::sync();
+        self.tlbi_contexts_naming_root(range.start, size);
+        Ok(())
+    }
+
     /// Remove hardware leaves for one complete user GPUVA without allocating.
     fn unmap_gpuva(&mut self, va: &gpuvm::GpuVa<Self>) -> Result {
         mod_dev_dbg!(
@@ -1222,27 +1248,7 @@ impl VmInner {
             // same teardown `remap_uncached_only` gives kernel mappings.
             if u32::from(va.flags()) & GPUVA_CACHED != 0 {
                 let prot = va.data().prot.unwrap_or(PROT_GPU_SHARED_RW);
-                let va_end = va.addr() + va.length();
-                if let Err(err) = self
-                    .page_table
-                    .reprot_pages(va.addr()..va_end, prot.as_uncached())
-                {
-                    dev_err!(
-                        self.dev.as_ref(),
-                        "MMU: cached downgrade {:#x}:{:#x} failed: {:?}\n",
-                        va.addr(),
-                        va_end,
-                        err
-                    );
-                    return Err(err);
-                }
-                if let Some(asid) = self.slot() {
-                    mem::sync();
-                    self.tlbi_range(asid as u8, va.addr(), va.length() as usize);
-                    mem::sync();
-                }
-                mem::sync();
-                self.tlbi_contexts_naming_root(va.addr(), va.length() as usize);
+                self.downgrade_gpu_cached(va.addr()..va.addr() + va.length(), prot)?;
             }
             self.page_table
                 .unmap_pages(va.addr()..(va.addr() + va.length()))?;
@@ -1439,6 +1445,12 @@ impl VmInner {
             return;
         }
 
+        self.tlbi_published_contexts(iova, size);
+    }
+
+    /// Invalidate a VA range in every TTBAT context that names this Vm's root as its lower half,
+    /// including legacy G13/G14 handoff roots whose ordinary paths flush the bound slot instead.
+    pub(super) fn tlbi_published_contexts(&self, iova: u64, size: usize) {
         let contexts = self
             .uat_inner
             .lock()
@@ -2336,6 +2348,13 @@ impl Drop for KernelMapping {
             self.size()
         );
 
+        let _mutation = owner.mapping_mutation();
+        // The firmware cannot reach a GPU-only cached leaf, so there is nothing for it to flush,
+        // but the leaf still takes the downgrade. A failure is logged; the unmap below reports
+        // and handles whatever is left.
+        if self.0.prot.is_gpu_cached() {
+            let _ = owner.downgrade_gpu_cached(self.iova_range(), self.0.prot);
+        }
         let upper_handoff = match self.0.uat_inner.lock_m4_upper(owner.is_kernel) {
             Ok(guard) => guard,
             Err(error) => {
@@ -2347,7 +2366,6 @@ impl Drop for KernelMapping {
                 return;
             }
         };
-        let _mutation = owner.mapping_mutation();
         let unmap_err = owner.page_table.unmap_pages(self.iova_range()).err();
         if unmap_err.is_some() {
             if self.0.uat_inner.m4_adopted {
@@ -2709,6 +2727,36 @@ pub(crate) struct Uat {
 }
 
 impl Handoff {
+    /// Lock the handoff region from firmware access, returning `Err(ETIMEDOUT)`
+    /// if the firmware holds it past `timeout`.
+    fn try_lock(&self, timeout: Delta) -> Result {
+        let start = Instant::<Monotonic>::now();
+        self.lock_ap.store(1, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+
+        while self.lock_fw.load(Ordering::Relaxed) != 0 {
+            if start.elapsed() >= timeout {
+                self.lock_ap.store(0, Ordering::Release);
+                pr_err!("Handoff: timed out waiting for firmware lock\n");
+                return Err(ETIMEDOUT);
+            }
+            if self.turn.load(Ordering::Relaxed) != 0 {
+                self.lock_ap.store(0, Ordering::Relaxed);
+                while self.turn.load(Ordering::Relaxed) != 0 {
+                    if start.elapsed() >= timeout {
+                        pr_err!("Handoff: timed out waiting for firmware turn\n");
+                        return Err(ETIMEDOUT);
+                    }
+                    core::hint::spin_loop()
+                }
+                self.lock_ap.store(1, Ordering::Relaxed);
+                fence(Ordering::SeqCst);
+            }
+        }
+        fence(Ordering::Acquire);
+        Ok(())
+    }
+
     /// Lock the handoff region from firmware access
     fn lock(&self) {
         self.lock_ap.store(1, Ordering::Relaxed);
@@ -2776,15 +2824,16 @@ impl Handoff {
     fn wait_for_firmware(&self) -> Result {
         let start = Instant::<Monotonic>::now();
         const TIMEOUT: Delta = Delta::from_millis(1000);
+        const LOCK_TIMEOUT: Delta = Delta::from_millis(200);
 
-        self.lock();
+        self.try_lock(LOCK_TIMEOUT)?;
         while start.elapsed() < TIMEOUT {
             if self.magic_fw.load(Ordering::Relaxed) == PPL_MAGIC {
                 break;
             } else {
                 self.unlock();
                 fsleep(Delta::from_millis(10));
-                self.lock();
+                self.try_lock(LOCK_TIMEOUT)?;
             }
         }
 
@@ -3024,6 +3073,15 @@ impl Vm {
             GFP_KERNEL,
         )?);
         self.lifetime = Some(lifetime::VmLifetime::new()?);
+        Ok(self)
+    }
+
+    /// Attach job lifetime tracking and idle-VM residency reclaim before sharing a newly created
+    /// user VM with queues, without a userspace VM status mirror or G17 shared-object footprints.
+    /// Used by legacy G13/G14 user VMs on firmware 12.3/13.5.
+    pub(crate) fn with_idle_reclaim(mut self) -> Result<Self> {
+        self.lifetime = Some(lifetime::VmLifetime::new()?);
+        self.residency = Some(residency::Gate::new()?);
         Ok(self)
     }
 
@@ -3718,6 +3776,9 @@ impl Vm {
 
         // Mapping needs a complete context
         let mut ctx = StepContext::new(Some(device.as_ref().as_ref()), prot, &mut resources)?;
+        ctx.lifetime = self.lifetime.as_deref();
+        // Runs after the commit and the reservation taken below are released.
+        let _holds = kernel::types::ScopeGuard::new(|| self.release_idle_holds());
 
         // SAFETY: Vm construction does not retain its initial UniqueRefGpuVm;
         // every subsequent access to VM data is serialized by the exec lock.
@@ -3876,16 +3937,15 @@ impl Vm {
         Ok(KernelMapping(ManuallyDrop::new(node)))
     }
 
-    /// Whether this VM's firmware qualifies cached user binds
-    /// (`DRM_ASAHI_BIND_CACHED`). On G17 (`PublishedRoots`: T6040/M4 Pro,
-    /// T6050/M5) and G18/T8152 (`is_no_peer`), GPU-only (`AP_GPU`) cached
-    /// leaves are downgraded to uncached + TLB-invalidated before unmap.
+    /// Whether this VM takes cached user binds (`DRM_ASAHI_BIND_CACHED`). Unmapping one makes its
+    /// GPU-only leaves uncached and invalidates them before they go, in every context that names
+    /// this VM's root. The driver has to know those contexts, so this is the condition of
+    /// [`VmInner::tlbi_contexts_naming_root`]: a contextless handoff UAT refuses the flag.
+    ///
+    /// The firmware's caches do not matter here. It has no access to these leaves
+    /// ([`Prot::is_gpu_cached`]), so an adopted M4 UAT, which cannot flush them, needs no flush.
     pub(crate) fn cached_user_binds(&self) -> bool {
-        // An adopted VM carries no qualified teardown for cached mappings at
-        // all (the Drop path retains them), so the flag stays refused there.
-        (self.uat_inner.firmware.is_no_peer()
-            || matches!(self.uat_inner.firmware, UatFirmware::PublishedRoots { .. }))
-            && !self.uat_inner.m4_adopted
+        self.uat_inner.firmware != UatFirmware::Handoff || self.uat_inner.m4_adopted
     }
 
     /// Unmap everything in an address range.
@@ -3927,6 +3987,9 @@ impl Vm {
         let _residency = self.enter_retirement_residency();
         let mut resources = VmOpResources::for_unmap()?;
         let mut ctx = StepContext::new(dev, Prot::default(), &mut resources)?;
+        ctx.lifetime = self.lifetime.as_deref();
+        // Runs after the commit and the reservation taken below are released.
+        let _holds = kernel::types::ScopeGuard::new(|| self.release_idle_holds());
 
         // SAFETY: Vm construction does not retain its initial UniqueRefGpuVm;
         // every subsequent access to VM data is serialized by the exec lock.
@@ -3991,12 +4054,18 @@ impl Vm {
         Ok(())
     }
 
-    fn drop_mappings_before(&self, gem: &gem::Object, sequence: u64) -> Result {
+    /// Removes the mappings of `gem` that are not newer than `sequence`. If the VM is `busy` with
+    /// jobs, this is a mapping commit like a VM_BIND: it is refused while a failed job may still
+    /// run, and holds the object if a job could have written through a GPU-cached mapping.
+    fn drop_mappings_before(&self, gem: &gem::Object, sequence: u64, busy: bool) -> Result {
         let _residency = self.enter_retirement_residency();
         // Removing whole mappings only does unmaps, so no preallocated VAs
         // are needed for the indexed path.
         let mut resources = VmOpResources::without_gpuvas();
         let mut ctx = StepContext::new(None, Prot::default(), &mut resources)?;
+        if busy {
+            ctx.lifetime = self.lifetime.as_deref();
+        }
 
         // The BO's newest sequence is checked under the same lock as binds. If
         // it is not newer than the close, every mapping belongs to that close
@@ -4004,7 +4073,7 @@ impl Vm {
         // SAFETY: See `lock_vm()`.
         let mut vm_exec = match unsafe { self.gpuvm.exec_lock_vm(None, false) } {
             Err(error) if error == ENOMEM => {
-                return self.drop_mappings_filtered(gem, sequence);
+                return self.drop_mappings_filtered(gem, sequence, busy);
             }
             result => result?,
         };
@@ -4014,9 +4083,10 @@ impl Vm {
         if bo.data().newest_bind.load(Ordering::Relaxed) > sequence {
             drop(vm_exec);
             drop(bo);
-            return self.drop_mappings_filtered(gem, sequence);
+            return self.drop_mappings_filtered(gem, sequence, busy);
         }
 
+        let commit = if busy { self.mapping_commit()? } else { None };
         mod_dev_dbg!(self.dev, "MMU: deferred bo_unmap\n");
         let result = vm_exec
             .unique_gpuvm
@@ -4025,29 +4095,40 @@ impl Vm {
             self.untrack_shared_object_before(gem, sequence);
         }
         drop(vm_exec);
+        drop(commit);
         drop(bo);
         self.bo_deferred_cleanup();
         if result == Err(ENOMEM) {
-            return self.drop_mappings_filtered(gem, sequence);
+            return self.drop_mappings_filtered(gem, sequence, busy);
         }
         result
     }
 
     /// A newer binding shares the BO list, so select the closed generation by
     /// walking the VM without allocating. This is also the ENOMEM fallback.
-    fn drop_mappings_filtered(&self, gem: &gem::Object, sequence: u64) -> Result {
+    fn drop_mappings_filtered(&self, gem: &gem::Object, sequence: u64, busy: bool) -> Result {
+        let mut resources = VmOpResources::without_gpuvas();
+        let mut ctx = StepContext::new(None, Prot::default(), &mut resources)?;
+        if busy {
+            ctx.lifetime = self.lifetime.as_deref();
+        }
         let mut inner = self.gpuvm.lock_inner();
+        let commit = if busy { self.mapping_commit()? } else { None };
         let result = inner.with_deferred_tlbi(|inner| {
             inner.unmap_object_where(
                 gem,
                 |va| va.data().bind_sequence <= sequence,
-                VmInner::unmap_gpuva,
+                |inner, va| {
+                    ctx.hold_if_cached(va)?;
+                    inner.unmap_gpuva(va)
+                },
             )
         });
         if result.is_ok() {
             self.untrack_shared_object_before(gem, sequence);
         }
         drop(inner);
+        drop(commit);
         self.bo_deferred_cleanup();
         result
     }
@@ -4684,6 +4765,30 @@ impl Uat {
             }
         }
         Ok(())
+    }
+
+    /// Writes the roots of the bound VMs back to a TTBAT that a power-off cleared. No firmware
+    /// may run. Returns how many there are.
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    pub(crate) fn hib_restore_bindings(&self) -> Result<usize> {
+        let mut transaction = self.inner.lock_handoff()?;
+        let inner = transaction.shared_mut();
+        let mut bound = 0;
+        for index in UAT_USER_CTX_START..UAT_NUM_CTX {
+            let lower = inner.owned_user_roots[index];
+            if lower == 0 {
+                continue;
+            }
+            let upper = application_ttb1(inner.application_upper(), index);
+            let slot = &inner.ttbs()[index];
+            slot.ttb0.store(lower, Ordering::Release);
+            slot.ttb1.store(upper, Ordering::Release);
+            inner.publish_slot(index);
+            bound += 1;
+        }
+        drop(transaction);
+        mem::sync();
+        Ok(bound)
     }
 
     /// Allocates a stable application context without changing the VM bind slot.

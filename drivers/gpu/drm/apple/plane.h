@@ -26,6 +26,7 @@ struct apple_plane {
 
 #define to_apple_plane(x) container_of(x, struct apple_plane, base)
 
+struct apple_dcp;
 struct dcp_fb_reference;
 struct drm_framebuffer;
 struct drm_format_info;
@@ -99,6 +100,7 @@ int apple_surface_describe(struct drm_framebuffer *fb, bool premultiplied,
 			   enum drm_color_encoding encoding, enum drm_color_range range,
 			   u32 surface_id, bool element_geometry,
 			   struct dcp_surface *surf, u64 *iova);
+bool apple_crtc_overlays_xrgb8888(const struct drm_crtc_state *crtc_state);
 struct drm_framebuffer *apple_plane_scanout_fb(struct drm_plane_state *state);
 struct drm_framebuffer *apple_plane_reserve_fb(struct drm_plane_state *state);
 void apple_cursor_queue_job(struct drm_plane *plane,
@@ -141,6 +143,10 @@ struct drm_plane *apple_plane_init_v26_6(struct drm_device *dev,
 
 #if IS_ENABLED(CONFIG_KUNIT)
 extern const struct drm_plane_helper_funcs apple_primary_plane_helper_funcs;
+bool apple_overlay_blocked(struct apple_dcp *dcp,
+			   const struct drm_atomic_commit *commit,
+			   const struct drm_plane_state *old,
+			   const struct drm_plane_state *new);
 const u32 *apple_plane_primary_formats(bool supports_l10r,
 				       bool supports_xrgb2101010,
 				       bool xrgb_is_alpha, bool xrgb_opaque_x,

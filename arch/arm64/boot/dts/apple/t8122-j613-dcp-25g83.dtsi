@@ -30,7 +30,7 @@
 
 /* Reuse the complete Asahi PMP topology, with this profile left disabled. */
 &pmp_report {
-	compatible = "apple,j613-25g83-pmp-report";
+	compatible = "apple,t8122-pmp-25g83-report", "apple,j613-25g83-pmp-report";
 	/* The native PMP names its report instead (apple,pmp-report). */
 	/delete-property/ apple,pmp;
 	status = "disabled";

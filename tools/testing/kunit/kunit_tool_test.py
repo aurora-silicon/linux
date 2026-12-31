@@ -303,6 +303,113 @@ class KUnitParserTest(unittest.TestCase):
 		self.assertEqual('kunit-resource-test', result.subtests[0].name)
 		self.assertEqual(result.counts.errors, 0)
 
+	def test_interrupted_subtest_header(self):
+		interrupted_log = _test_data_path('test_interrupted_subtest_header.log')
+		with open(interrupted_log) as file:
+			result = kunit_parser.parse_run_tests(file.readlines(), stdout)
+		self.assertEqual(kunit_parser.TestStatus.SUCCESS, result.status)
+		self.assertEqual(result.counts, kunit_parser.TestCounts(passed=3, errors=0))
+		self.assertEqual(['first_suite', 'second_suite'],
+			[suite.name for suite in result.subtests])
+		self.assertContains('cfg80211: failed to load regulatory.db',
+			result.subtests[0].log)
+
+	def test_interrupted_param_test_header(self):
+		output = """
+		KTAP version 1
+		1..1
+		    KTAP version 1
+		    # Subtest: suite
+		    1..2
+		        KTAP version 1
+		cfg80211: failed to load regulatory.db
+		        # Subtest: param_case
+		        ok 1 param_1
+		        ok 2 param_2
+		    ok 1 param_case
+		    ok 2 case
+		ok 1 suite
+		"""
+		result = kunit_parser.parse_run_tests(output.splitlines(), stdout)
+		self.assertEqual(kunit_parser.TestStatus.SUCCESS, result.status)
+		self.assertEqual(result.counts, kunit_parser.TestCounts(passed=3, errors=0))
+		self.assertEqual(['param_case', 'case'],
+			[test.name for test in result.subtests[0].subtests])
+
+	def test_nameless_parent_with_diagnostic(self):
+		# The name of the nested test must not end up on its parent.
+		for plan in ('1..2', ''):
+			output = f"""
+			KTAP version 1
+			1..1
+			  KTAP version 1
+			  # a diagnostic line
+			  {plan}
+			    # Subtest: nested
+			    1..1
+			    ok 1 case_1
+			  ok 1 nested
+			  not ok 2 case_2
+			not ok 1 parent
+			"""
+			with self.subTest(plan=plan):
+				result = kunit_parser.parse_run_tests(output.splitlines(), stdout)
+				self.assertEqual(kunit_parser.TestStatus.FAILURE, result.status)
+				parent = result.subtests[0]
+				# Without a plan the parser does not find the end of the parent.
+				self.assertEqual('parent' if plan else '', parent.name)
+				self.assertEqual(['nested', 'case_2'],
+					[test.name for test in parent.subtests[:2]])
+
+	# How the kernel prints two suites, the second one with a parameterized test.
+	first_suite = ['KTAP version 1', '1..2', '    KTAP version 1', '    # Subtest: first',
+		       '    1..1', '    ok 1 case', 'ok 1 first']
+	last_suite = ['    KTAP version 1', '    # Subtest: last', '    # module: last', '    1..2',
+		      '    ok 1 case', '        KTAP version 1', '        # Subtest: param_case',
+		      '        ok 1 param_1', '        ok 2 param_2', '    ok 2 param_case',
+		      '# last: pass:2 fail:0 skip:0 total:2', 'ok 2 last']
+
+	def test_crash_in_last_suite(self):
+		# The kernel can die after each line but the last. Whether the end
+		# is noticed must not depend on a message in an earlier header.
+		panic = ['Kernel panic - not syncing: Oops: Fatal exception']
+		message = ['cfg80211: failed to load regulatory.db']
+		for first in (self.first_suite, self.first_suite[:3] + message + self.first_suite[3:]):
+			for printed in range(len(self.last_suite)):
+				log = first + self.last_suite[:printed] + panic
+				with self.subTest(log=log):
+					result = kunit_parser.parse_run_tests(log, stdout)
+					self.assertEqual(kunit_parser.TestStatus.TEST_CRASHED,
+						result.status)
+					self.assertEqual(kunit_parser.TestStatus.SUCCESS,
+						result.subtests[0].status)
+					# Right after the plan both cases are missing. Otherwise
+					# one case is, or only the end of the suite.
+					after_plan = log[-2] == '    1..2'
+					self.assertEqual(2 if after_plan else 1, result.counts.crashed)
+
+	def test_end_of_log_is_no_crash(self):
+		passed = kunit_parser.TestStatus.SUCCESS
+		skipped = kunit_parser.TestStatus.SKIPPED
+		one_suite = ['KTAP version 1', '1..1'] + self.first_suite[2:]
+		skipped_cases = [line + ' # SKIP filtered by speed > slow' if ' ok 1 ' in line else line
+				 for line in one_suite[:-1]] + ['ok 1 first # SKIP']
+		# Valid KTAP, but not from KUnit: the parent has no name and no plan.
+		no_name_no_plan = ['KTAP version 1', '1..1', '  KTAP version 1', '  ok 1 case', 'ok 1 parent']
+		nested = no_name_no_plan[:2] + ['  ' + line for line in no_name_no_plan] + ['ok 1 outer']
+		for name, log, status in (
+				('all suites', self.first_suite + self.last_suite, passed),
+				('last suite skipped', self.first_suite + ['ok 2 last # SKIP no device'], passed),
+				('one suite left by the filter', one_suite, passed),
+				('all cases skipped by the filter', skipped_cases, skipped),
+				('no name and no plan', no_name_no_plan, passed),
+				('no name and no plan, nested', nested, passed)):
+			for end in ([], ['reboot: Restarting system'], ['reboot: System halted']):
+				with self.subTest(name=name, end=end):
+					result = kunit_parser.parse_run_tests(log + end, stdout)
+					self.assertEqual(status, result.status)
+					self.assertEqual(result.counts.crashed, 0)
+
 	def test_prefix_poundsign(self):
 		pound_log = _test_data_path('test_pound_sign.log')
 		with open(pound_log) as file:
@@ -771,6 +878,13 @@ class KUnitMainTest(unittest.TestCase):
 
 	def test_exec_passes_args_fail(self):
 		self.linux_source_mock.run_kernel = mock.Mock(return_value=[])
+		with self.assertRaises(SystemExit) as e:
+			kunit.main(['exec'])
+		self.assertEqual(e.exception.code, 1)
+
+	def test_exec_crash_in_last_suite(self):
+		log = KUnitParserTest.first_suite + KUnitParserTest.last_suite[:-1]
+		self.linux_source_mock.run_kernel = mock.Mock(return_value=log)
 		with self.assertRaises(SystemExit) as e:
 			kunit.main(['exec'])
 		self.assertEqual(e.exception.code, 1)

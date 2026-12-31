@@ -12,11 +12,12 @@ import tempfile
 # python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sleep_test_utils as x  # noqa: E402
+from pcie_apple_source import pcie_source  # noqa: E402
 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 root = Path(__file__).resolve().parents[2]
 radio = (root / "drivers/pci/controller/pcie-apple-radio.c").read_text()
-pcie = (root / "drivers/pci/controller/pcie-apple.c").read_text()
+pcie = pcie_source()
 constants = (
     "PORT_INTMSK",
     "PORT_APPCLK",

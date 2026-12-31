@@ -1799,6 +1799,7 @@ impl RenderArena {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn set_dirty(&self, k: usize, tpc: u64, tilemap: u64) -> Result {
         let pass = self.passes.get(k).ok_or(EINVAL)?;
         if tpc > pass.tpc.size as u64 || tilemap > pass.tilemap.size as u64 {
@@ -2238,6 +2239,35 @@ impl Standby {
         (r_target + add_count as usize).saturating_sub(b_target + free_unbound)
     }
 
+    /// Reserves `count` epochs for `heap_blocks` if the pool and the caller's own `fresh` epochs
+    /// cover them, moving in only the fresh ones that are needed. Otherwise changes nothing and
+    /// returns how many more epochs the caller has to allocate.
+    ///
+    /// Until then `fresh` stays private: an epoch in the pool that isn't reserved yet is surplus to
+    /// `Cache::release_reserved()`, which could trim one for each one the caller adds.
+    fn reserve_with(
+        &mut self,
+        fresh: &mut KVec<Arc<PbEpoch>>,
+        heap_blocks: u32,
+        count: u32,
+    ) -> usize {
+        let missing = self
+            .compat_deficit(heap_blocks, count)
+            .max((self.reserved as usize + count as usize).saturating_sub(self.epochs.len()));
+        if missing > fresh.len() {
+            return missing - fresh.len();
+        }
+        for _ in 0..missing {
+            // Every epoch holds one of the `budget::LIMIT` permits, which is also the capacity.
+            if let Some(epoch) = fresh.pop() {
+                let pushed = self.epochs.push_within_capacity(epoch).is_ok();
+                debug_assert!(pushed);
+            }
+        }
+        self.add_reserved(heap_blocks, count);
+        0
+    }
+
     fn pop_evictable(&mut self, only_incompatible_with: Option<u32>) -> Option<Arc<PbEpoch>> {
         if let Some(target) = only_incompatible_with {
             let idx = self.epochs.iter().position(|e| {
@@ -2314,6 +2344,24 @@ impl Drop for RenderPrepGuard<'_> {
     }
 }
 impl Cache {
+    /// Seeds this VM's render pools again for a new firmware. Nothing may be in flight.
+    pub(crate) fn hib_reseed(&self, generation: u32) -> Result {
+        let ready = self.ready.lock();
+        if let Some(arena) = ready.render.as_ref() {
+            arena.pools.hib_reseed(generation)?;
+            if let Some(scs) = arena.scs.as_ref() {
+                scs.pools.hib_reseed(generation)?;
+            }
+        }
+        let ext = self.pb_ext.lock().clone();
+        for arena in ext.iter().flatten() {
+            if !arena.allocator.abandoned() {
+                arena.allocator.hib_reseed(generation)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(
         factory: Factory,
         bind: mmu::VmBind,
@@ -3180,8 +3228,11 @@ impl Cache {
             enum StandbyStep {
                 Done,
                 Evict(Arc<PbEpoch>),
-                Alloc(u32),
+                Alloc(usize),
             }
+            // Not in the pool until they cover the reservation (`Standby::reserve_with()`). Never
+            // held while waiting: another submission may need their permits to go on.
+            let mut fresh = KVec::new();
             let mut remaining = kernel::time::msecs_to_jiffies(10_000);
             loop {
                 let step = {
@@ -3192,12 +3243,17 @@ impl Cache {
                     {
                         return Err(EIO);
                     }
-                    let needed = match standby
+                    match standby
                         .reserved
                         .checked_add(render_count)
                         .filter(|&n| n <= super::budget::LIMIT)
                     {
-                        Some(n) => n,
+                        Some(_) => {}
+                        None if !fresh.is_empty() => {
+                            drop(standby);
+                            fresh.clear();
+                            continue;
+                        }
                         None => {
                             standby.waiters += 1;
                             let waited = self
@@ -3221,21 +3277,19 @@ impl Cache {
                                         .reserved
                                         .checked_add(render_count)
                                         .filter(|&n| n <= super::budget::LIMIT)
-                                        .ok_or(EBUSY)?
+                                        .ok_or(EBUSY)?;
                                 }
                             }
                         }
-                    };
-                    let deficit = standby
-                        .compat_deficit(target_heap_blocks, render_count)
-                        .max((needed as usize).saturating_sub(standby.epochs.len()));
-                    if deficit == 0 {
-                        standby.add_reserved(target_heap_blocks, render_count);
+                    }
+                    let missing =
+                        standby.reserve_with(&mut fresh, target_heap_blocks, render_count);
+                    if missing == 0 {
                         StandbyStep::Done
                     } else if let Some(stale) = standby.pop_evictable(Some(target_heap_blocks)) {
                         StandbyStep::Evict(stale)
                     } else {
-                        StandbyStep::Alloc(deficit as u32)
+                        StandbyStep::Alloc(missing)
                     }
                 };
                 match step {
@@ -3244,10 +3298,20 @@ impl Cache {
                         drop(stale);
                         continue;
                     }
-                    StandbyStep::Alloc(deficit) => {
-                        let mut epochs = super::budget::Budget::reserve(&self.budget, deficit)?;
-                        let mut fresh = KVec::with_capacity(deficit as usize, GFP_KERNEL)?;
-                        for _ in 0..deficit {
+                    StandbyStep::Alloc(missing) => {
+                        let count = missing as u32;
+                        let mut epochs = if fresh.is_empty() {
+                            super::budget::Budget::reserve(&self.budget, count)?
+                        } else if let Ok(epochs) =
+                            super::budget::Budget::try_reserve(&self.budget, count)
+                        {
+                            epochs
+                        } else {
+                            fresh.clear();
+                            continue;
+                        };
+                        fresh.reserve(missing, GFP_KERNEL)?;
+                        for _ in 0..missing {
                             fresh.push(
                                 PbEpoch::new_for(
                                     &self.factory,
@@ -3258,20 +3322,6 @@ impl Cache {
                                 GFP_KERNEL,
                             )?;
                         }
-                        let mut overflow = KVec::with_capacity(fresh.len(), GFP_KERNEL)?;
-                        {
-                            let mut standby = self.standby.lock();
-                            let closed = self.closed.load(Ordering::Acquire);
-                            for epoch in fresh {
-                                if closed {
-                                    let _ = overflow.push_within_capacity(epoch);
-                                } else if let Err(err) = standby.epochs.push_within_capacity(epoch)
-                                {
-                                    let _ = overflow.push_within_capacity(err.0);
-                                }
-                            }
-                        }
-                        drop(overflow);
                     }
                 }
             }
@@ -3520,6 +3570,12 @@ impl Prepared {
             .and_then(SetOnce::as_ref)
             .map(|arena| &arena.allocator)
             .ok_or(EINVAL)
+    }
+    /// Seeds allocator slot `k` again if a hibernation ended the firmware it was last used on.
+    /// [`super::vm::Registry::hib_reseed`] does that for open VMs. A VM closed before the
+    /// hibernation is no longer in the registry, but may still have a render that waits.
+    pub(crate) fn hib_reseed_pb(&self, k: usize, generation: u32) -> Result {
+        self.pb_allocator(k)?.hib_reseed(generation)
     }
     pub(crate) fn prepare_pb_in_flight(
         &self,

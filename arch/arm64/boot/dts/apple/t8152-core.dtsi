@@ -23,6 +23,20 @@
 		clock-output-names = "clkref";
 	};
 
+	/*
+	 * The USB controllers' suspend clock. The ADT does not give its rate.
+	 * macOS's driver sets 0xd as the number of its periods in a 16 kHz
+	 * period on T8140, T6040 and T6050, so it is above 192 kHz and at most
+	 * 208 kHz there. That number is right for the J873g too: with it, a
+	 * suspended port hears a wakeup that it misses with the reset value.
+	 */
+	clk_usb_suspend: clock-usb-suspend {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <200000>;
+		clock-output-names = "clk_usb_suspend";
+	};
+
 	cpus {
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -97,6 +111,9 @@
 			#cooling-cells = <2>;
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			enable-method = "spin-table";
+			i-cache-size = <0x28000>;
+			d-cache-size = <0x18000>;
+			next-level-cache = <&l2_cache_0>;
 			operating-points-v2 = <&m6_e_opp>;
 			performance-domains = <&m6_e_cpufreq>;
 		};
@@ -109,6 +126,9 @@
 			#cooling-cells = <2>;
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			enable-method = "spin-table";
+			i-cache-size = <0x28000>;
+			d-cache-size = <0x18000>;
+			next-level-cache = <&l2_cache_0>;
 			operating-points-v2 = <&m6_e_opp>;
 			performance-domains = <&m6_e_cpufreq>;
 		};
@@ -121,6 +141,9 @@
 			#cooling-cells = <2>;
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			enable-method = "spin-table";
+			i-cache-size = <0x28000>;
+			d-cache-size = <0x18000>;
+			next-level-cache = <&l2_cache_0>;
 			operating-points-v2 = <&m6_e_opp>;
 			performance-domains = <&m6_e_cpufreq>;
 		};
@@ -133,6 +156,9 @@
 			#cooling-cells = <2>;
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			enable-method = "spin-table";
+			i-cache-size = <0x28000>;
+			d-cache-size = <0x18000>;
+			next-level-cache = <&l2_cache_0>;
 			operating-points-v2 = <&m6_e_opp>;
 			performance-domains = <&m6_e_cpufreq>;
 		};
@@ -145,6 +171,9 @@
 			#cooling-cells = <2>;
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			enable-method = "spin-table";
+			i-cache-size = <0x28000>;
+			d-cache-size = <0x18000>;
+			next-level-cache = <&l2_cache_0>;
 			operating-points-v2 = <&m6_e_opp>;
 			performance-domains = <&m6_e_cpufreq>;
 		};
@@ -157,6 +186,9 @@
 			#cooling-cells = <2>;
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			enable-method = "spin-table";
+			i-cache-size = <0x28000>;
+			d-cache-size = <0x18000>;
+			next-level-cache = <&l2_cache_0>;
 			operating-points-v2 = <&m6_e_opp>;
 			performance-domains = <&m6_e_cpufreq>;
 		};
@@ -169,6 +201,9 @@
 			#cooling-cells = <2>;
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			enable-method = "spin-table";
+			i-cache-size = <0x30000>;
+			d-cache-size = <0x20000>;
+			next-level-cache = <&l2_cache_p0>;
 			operating-points-v2 = <&m6_pm_opp>;
 			performance-domains = <&m6_pm_cpufreq>;
 		};
@@ -181,6 +216,9 @@
 			#cooling-cells = <2>;
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			enable-method = "spin-table";
+			i-cache-size = <0x30000>;
+			d-cache-size = <0x20000>;
+			next-level-cache = <&l2_cache_p1>;
 			operating-points-v2 = <&m6_pm_opp>;
 			performance-domains = <&m6_pm_cpufreq>;
 		};
@@ -193,6 +231,9 @@
 			#cooling-cells = <2>;
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			enable-method = "spin-table";
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+			next-level-cache = <&l2_cache_m>;
 			operating-points-v2 = <&m6_pm_opp>;
 			performance-domains = <&m6_pm_cpufreq>;
 		};
@@ -205,6 +246,9 @@
 			#cooling-cells = <2>;
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			enable-method = "spin-table";
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+			next-level-cache = <&l2_cache_m>;
 			operating-points-v2 = <&m6_pm_opp>;
 			performance-domains = <&m6_pm_cpufreq>;
 		};
@@ -217,6 +261,9 @@
 			#cooling-cells = <2>;
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			enable-method = "spin-table";
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+			next-level-cache = <&l2_cache_m>;
 			operating-points-v2 = <&m6_pm_opp>;
 			performance-domains = <&m6_pm_cpufreq>;
 		};
@@ -229,8 +276,61 @@
 			#cooling-cells = <2>;
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			enable-method = "spin-table";
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+			next-level-cache = <&l2_cache_m>;
 			operating-points-v2 = <&m6_pm_opp>;
 			performance-domains = <&m6_pm_cpufreq>;
+		};
+
+		/*
+		 * Caches measured on J873g (T8152):
+		 * - E-cores (CLIDR_EL1 2 levels): 160 KiB L1I, 96 KiB L1D,
+		 *   8 MiB unified L2 shared across cluster0.
+		 * - P-cores (CLIDR_EL1 3 levels): 192 KiB L1I, 128 KiB L1D,
+		 *   1 MiB private unified L2 each, backed by a 16 MiB unified
+		 *   cluster cache.
+		 * - M-cores (CLIDR_EL1 2 levels): 128 KiB L1I, 64 KiB L1D,
+		 *   backed by the same physical 16 MiB cluster cache as the
+		 *   P-cores. Described with a separate cache-level = <2> node
+		 *   so both tiers match CLIDR_EL1 without colliding level-2
+		 *   cache IDs with cpu6's private L2 in cacheinfo.
+		 */
+		l2_cache_0: l2-cache-0 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-size = <0x800000>;
+			cache-unified;
+		};
+
+		l2_cache_p0: l2-cache-p0 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-size = <0x100000>;
+			cache-unified;
+			next-level-cache = <&l3_cache_p>;
+		};
+
+		l2_cache_p1: l2-cache-p1 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-size = <0x100000>;
+			cache-unified;
+			next-level-cache = <&l3_cache_p>;
+		};
+
+		l3_cache_p: l3-cache-p {
+			compatible = "cache";
+			cache-level = <3>;
+			cache-size = <0x1000000>;
+			cache-unified;
+		};
+
+		l2_cache_m: l2-cache-m {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-size = <0x1000000>;
+			cache-unified;
 		};
 	};
 
