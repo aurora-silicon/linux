@@ -67,6 +67,11 @@ int apple_dart_dcp_dispext_state(struct device_node *consumer);
 int apple_dart_dcp_power_check(struct device *dev);
 int apple_dart_dcp_power_off(struct device *dev);
 int apple_dart_dcp_power_on(struct device *dev);
+/*
+ * Instead of the power-on when the kernel was resumed from disk by a cold boot:
+ * the boot loader's new tables checked and this kernel's slots put back.
+ */
+int apple_dart_dcp_cold_adopt(struct device *dev);
 
 /*
  * Remappable host windows in SID0 of an external display DART: one or two
@@ -89,6 +94,7 @@ static inline int apple_dart_dcp_check(struct device *dev) { return -EOPNOTSUPP;
 static inline int apple_dart_dcp_power_check(struct device *dev) { return -EOPNOTSUPP; }
 static inline int apple_dart_dcp_power_off(struct device *dev) { return -EOPNOTSUPP; }
 static inline int apple_dart_dcp_power_on(struct device *dev) { return -EOPNOTSUPP; }
+static inline int apple_dart_dcp_cold_adopt(struct device *dev) { return -EOPNOTSUPP; }
 static inline int apple_dart_dcp_check_buffer(struct device *dev, dma_addr_t iova, size_t size)
 {
 	return -EOPNOTSUPP;

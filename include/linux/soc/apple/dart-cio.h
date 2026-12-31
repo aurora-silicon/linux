@@ -80,4 +80,17 @@ static inline int apple_dart_cio_finish(struct apple_dart_cio *s)
 }
 
 #endif
+
+/*
+ * Instead of on, after a resume from disk through a cold boot: the boot loader
+ * has set the DART up again. Only for a DART whose streams are borrowed.
+ */
+#if IS_REACHABLE(CONFIG_APPLE_DART) && IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
+int apple_dart_cio_cold_adopt(struct apple_dart_cio *state);
+#else
+static inline int apple_dart_cio_cold_adopt(struct apple_dart_cio *s)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 #endif

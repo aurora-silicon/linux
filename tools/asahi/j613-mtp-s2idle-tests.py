@@ -30,7 +30,7 @@ pre=r'''
 static int pm_suspend_target_state=1;
 struct device {void *data,*of_node;bool awake;};
 struct hw {unsigned tcr_bypass;};
-struct apple_dart {bool live_mtp,live_mtp_sleep,sleep_passthrough_failed,pmp_sleep_managed,pmp_wake_gated,cio_sleep,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip,display_unpowered,locked,restore_pending,restore_resume_pending,hib_live_restored,hib_freeze;struct hw *hw;unsigned tcr;};
+struct apple_dart {bool live_mtp,live_mtp_sleep,sleep_passthrough_failed,pmp_sleep_managed,pmp_wake_gated,cio_sleep,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip,display_unpowered,locked,restore_pending,restore_resume_pending,hib_live_restored,hib_freeze,host_off,host_off_cold,cio_down,borrowed;struct hw *hw;unsigned tcr;};
 struct apple_rtkit_helper {bool adopted;void *rtk;unsigned char *asc_base;};
 static void *dev_get_drvdata(struct device *d){return d->data;}
 static unsigned apple_dart_readl(struct apple_dart *d,unsigned sid){assert(sid==1);return d->tcr;}
@@ -56,6 +56,10 @@ struct dev_pm_ops {
  pm_fn suspend_noirq,resume_noirq,freeze_noirq,thaw_noirq,poweroff_noirq,restore_noirq;
 };
 static bool hib_defer;
+static int restored_cold;
+static bool apple_dart_restored_cold(void){return restored_cold!=0;}
+static bool apple_dart_cio_down(struct apple_dart *d){return d->cio_down;}
+static bool apple_dart_has_borrowed(struct apple_dart *d){return d->borrowed;}
 static bool apple_dart_hib_defer_reimport(void *node){return hib_defer;}
 static unsigned display_irq_disabled;
 static void apple_dart_display_irq_disable(struct apple_dart *d){assert(d);display_irq_disabled++;}
@@ -135,7 +139,17 @@ int main(void){
  a.display_unpowered=false;a.restore_pending=false;
  a.locked=true;hib_defer=true;
  assert(!pm->restore(&d)&&a.restore_pending&&display_irq_disabled==2&&forced_resume==2);
- a.locked=false;hib_defer=false;a.restore_pending=false;
+ // A borrowed display DART is adopted again by its DCP, not imported here.
+ hib_defer=false;a.restore_pending=false;a.borrowed=true;a.tcr=3;forced_resume=1;
+ assert(pm->restore(&d)==8&&!a.restore_pending&&forced_resume==2);
+ a.locked=a.borrowed=false;
+ // A DART that was off in the image is noted, only if another boot loaded the image.
+ a.host_off=true;assert(pm->restore(&d)==8&&!a.host_off_cold);
+ restored_cold=1;assert(pm->restore(&d)==8&&a.host_off_cold);
+ // Also if that is not known, as its DCP takes it.
+ a.host_off_cold=false;restored_cold=-ENODATA;assert(pm->restore(&d)==8&&a.host_off_cold);restored_cold=1;
+ a.host_off=a.host_off_cold=false;a.cio_down=true;assert(pm->restore(&d)==8&&a.host_off_cold);
+ a.cio_down=a.host_off_cold=false;restored_cold=0;forced_resume=2;
  assert(pm->freeze_noirq==apple_dart_hib_freeze_noirq&&pm->thaw_noirq==apple_dart_hib_thaw_noirq);
  assert(pm->poweroff_noirq==apple_dart_sys_suspend_noirq&&pm->restore_noirq==apple_dart_hib_restore_noirq);
  a.keep_live=false;

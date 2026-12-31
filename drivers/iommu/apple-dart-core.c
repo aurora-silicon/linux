@@ -34,6 +34,7 @@
 #include <linux/minmax.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/soc/apple/aura-hibernate.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/dart-cio.h>
 #include <linux/soc/apple/dart-sleep.h>
@@ -5175,6 +5176,94 @@ static int apple_dart_dcp_shared_flush(struct apple_dart_dcp *dcp)
 
 #include "apple-dart-dcp-shared.h"
 #include "apple-dart-dcp-scanout.h"
+
+/*
+ * After a resume from disk through a cold boot: where that boot put the
+ * firmware's memory, for every borrowed stream. Before apple_dart_cold_tables().
+ */
+static int apple_dart_cold_regions(struct apple_dart *dart)
+{
+	struct apple_dart_dcp *streams[] = { dart->dcp, dart->frontend[0], dart->frontend[1] };
+	int ret = 0;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(streams) && !ret; i++)
+		if (streams[i])
+			ret = apple_dart_dcp_refresh_regions(streams[i]);
+	return ret;
+}
+
+/*
+ * The boot loader set the DART up again, locked and live: check that every
+ * borrowed stream is as this kernel adopted it, then put this kernel's slots
+ * back and flush. Nothing is written unless all of them pass. Under
+ * apple_dart_host_lock(), the DART powered and its commands open. @why names
+ * the step that failed.
+ */
+static int apple_dart_cold_tables(struct apple_dart *dart, unsigned int *slots, const char **why)
+{
+	struct apple_dart_dcp *streams[] = { dart->dcp, dart->frontend[0], dart->frontend[1] };
+	int ret = 0;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(streams); i++) {
+		if (!streams[i])
+			continue;
+		*why = "registers";
+		if (!apple_dart_dcp_registers(streams[i]))
+			return -EIO;
+		*why = "tables";
+		ret = apple_dart_dcp_republish_check(streams[i]);
+		if (ret)
+			return ret;
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(streams); i++)
+		if (streams[i])
+			*slots += apple_dart_dcp_republish(streams[i]);
+	/*
+	 * SID23's slots were vacant and are not cached, as when
+	 * apple_dart_dcp_map() first fills one. The frontends are flushed
+	 * as after any change of their mappings.
+	 */
+	*why = "flush";
+	if (dart->frontend[0])
+		ret = apple_dart_dcp_flush(dart->frontend[0]);
+	if (!ret && dart->frontend[1])
+		ret = apple_dart_dcp_shared_flush(dart->frontend[1]);
+	return ret;
+}
+
+/*
+ * Adopt the borrowed streams of a powered-down external display DART again
+ * (apple_dart_cio_cold_adopt()). The flushes need its commands, so they are
+ * open afterwards. @why names the step that failed.
+ */
+int apple_dart_cold_streams(struct apple_dart *dart, unsigned int *slots, const char **why)
+{
+	unsigned long flags;
+	int ret;
+
+	*why = "no borrowed stream";
+	if (!apple_dart_has_borrowed(dart))
+		return -ENODEV;
+	*why = "firmware regions";
+	ret = apple_dart_cold_regions(dart);
+	if (ret)
+		return ret;
+	scoped_guard(spinlock_irqsave, &dart->lock)
+		WRITE_ONCE(dart->commands_gated, false);
+	apple_dart_host_lock(dart, &flags);
+	ret = apple_dart_cold_tables(dart, slots, why);
+	if (!ret)
+		WRITE_ONCE(dart->host_off_cold, false);
+	apple_dart_host_unlock(dart, flags);
+	return ret;
+}
+
+/* Close the DART's commands again and retire its borrowed streams. */
+void apple_dart_cold_failed(struct apple_dart *dart, const char *why, int error)
+{
+	apple_dart_quiesce_commands(dart->dev);
+	apple_dart_fail_borrowed(dart, "resume from disk: %s (%d)", why, error);
+}
 #endif /* CONFIG_APPLE_DART_J713_DCP */
 
 static DEFINE_MUTEX(apple_dart_groups_lock);
@@ -9815,6 +9904,15 @@ static int apple_dart_isp_host_restore(struct apple_dart *dart)
 	return 0;
 }
 
+/* Whether another boot loaded this kernel's image. Not known: taken as so. */
+static bool __maybe_unused apple_dart_restored_cold(void)
+{
+#if IS_ENABLED(CONFIG_APPLE_DART_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_dart_restored_cold);
+#endif
+	return pm_hibernate_restored_cold() != 0;
+}
+
 static __maybe_unused int apple_dart_resume(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
@@ -10697,6 +10795,10 @@ static int apple_dart_restore(struct device *dev)
 	struct apple_dart *dart = dev_get_drvdata(dev);
 	int ret;
 
+	/* Before anything maps or unmaps again: see apple_dart_dcp_root_kept(). */
+	if ((READ_ONCE(dart->host_off) || apple_dart_cio_down(dart)) &&
+	    apple_dart_restored_cold())
+		WRITE_ONCE(dart->host_off_cold, true);
 	/*
 	 * No register of a block its consumer took down can be read before it
 	 * is up. Locked display and PMP DARTs also defer: the boot loader
@@ -10714,7 +10816,8 @@ static int apple_dart_restore(struct device *dev)
 	}
 	ret = apple_dart_system_resume(dev);
 	dart->hib_live_restored = false;
-	if (ret || !dart->locked)
+	/* A borrowed display DART: its DCP adopts it again (apple_dart_dcp_cold_adopt()). */
+	if (ret || !dart->locked || apple_dart_has_borrowed(dart))
 		return ret;
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
@@ -11207,6 +11310,63 @@ int apple_dart_dcp_power_on(struct device *dev)
 	return dart ? apple_dart_host_power_on(dart) : -ENODEV;
 }
 EXPORT_SYMBOL_GPL(apple_dart_dcp_power_on);
+
+/*
+ * Instead of apple_dart_host_power_on() after a resume from disk, for a DART
+ * powered down when the image was taken. The boot that loaded the image was a
+ * cold one: the boot loader set the DART up again, locked, with the streams on
+ * and the DCP using them, and rebuilt the inherited tables without the slots
+ * this kernel had added. Check that it is otherwise the DART this kernel
+ * adopted and put those slots back. The DART is live: no stream is stopped, no
+ * inherited entry is written, and nothing is written at all unless every
+ * stream passes. On failure its borrowed streams are retired.
+ */
+static int apple_dart_host_cold_adopt(struct apple_dart *dart)
+{
+	unsigned int slots = 0;
+	unsigned long flags;
+	const char *why;
+	int ret;
+
+	if (!READ_ONCE(dart->host_off))
+		return -EALREADY;
+	why = "firmware regions";
+	ret = apple_dart_cold_regions(dart);
+	if (ret)
+		goto fail;
+	why = "commands";
+	ret = apple_dart_resume_commands(dart->dev);
+	if (ret)
+		goto fail;
+
+	/* One step for the streams' page-table updates, as in apple_dart_host_power_on(). */
+	apple_dart_host_lock(dart, &flags);
+	ret = apple_dart_cold_tables(dart, &slots, &why);
+	if (!ret) {
+		dart->host_off_slept = false;
+		WRITE_ONCE(dart->host_off_cold, false);
+		WRITE_ONCE(dart->host_off, false);
+		spin_lock(&dart->pm_gate_lock);
+		dart->pm_unverified = false;
+		spin_unlock(&dart->pm_gate_lock);
+	}
+	apple_dart_host_unlock(dart, flags);
+	if (ret)
+		goto fail;
+	dev_info(dart->dev, "adopted again after a resume from disk: %u slots put back\n", slots);
+	return 0;
+fail:
+	apple_dart_fail_borrowed(dart, "resume from disk: %s (%d)", why, ret);
+	return ret;
+}
+
+int apple_dart_dcp_cold_adopt(struct device *dev)
+{
+	struct apple_dart *dart = apple_dart_dcp_consumer(dev);
+
+	return dart ? apple_dart_host_cold_adopt(dart) : -ENODEV;
+}
+EXPORT_SYMBOL_GPL(apple_dart_dcp_cold_adopt);
 
 /*
  * J713 external DCP: whether an adopted external display DART kept its
