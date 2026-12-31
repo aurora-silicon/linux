@@ -87,16 +87,6 @@ def options(path):
     return {line for line in (ROOT / path).read_text().splitlines() if line and not line.startswith('#')}
 
 
-def workflow_pr_paths_re():
-    wf = (ROOT / '.github/workflows/apple-build-kunit.yml').read_text()
-    block = wf.split('  pull_request:', 1)[1].split('  push:', 1)[0]
-    globs = re.findall(r"^      - '([^']+)'$", block, re.M)
-    return re.compile('|'.join(
-        '.*'.join(re.escape(part).replace(r'\*', '[^/]*') for part in g.split('**'))
-        for g in globs
-    ))
-
-
 def kunit_makefile_sources():
     """Map CONFIG_* test symbols to the tracked .c/.rs files their Makefiles build."""
     sources = {}
@@ -104,7 +94,7 @@ def kunit_makefile_sources():
                                capture_output=True, text=True).stdout.splitlines()
     for mk in makefiles:
         directory = str(Path(mk).parent)
-        text = (ROOT / mk).read_text(errors='replace')
+        text = (ROOT / mk).read_text(errors='replace').replace('\\\n', ' ')
         for m in re.finditer(r'obj-\$\((CONFIG_[A-Z0-9_]+)\)\s*\+=\s*([^\n#]+)', text):
             sym, objs = m.group(1), m.group(2).split()
             for obj in objs:
@@ -129,7 +119,7 @@ class Suites(unittest.TestCase):
         cls.tree = subprocess.run(['git', 'ls-files', '*kunitconfig*', '*kunit.config'], cwd=ROOT, check=True,
                                   capture_output=True, text=True).stdout.splitlines()
         cls.listed = [*UPSTREAM, *IN_SUITE, *BY_HAND]
-        cls.wf_re = workflow_pr_paths_re()
+        cls.wf_re = cls.mod.workflow_pr_paths_re(ROOT / cls.mod.SELF[0])
         cls.mk_sources = kunit_makefile_sources()
 
     def test_every_config_is_run_or_listed(self):
@@ -185,7 +175,8 @@ class Suites(unittest.TestCase):
     def test_suite_kunit_tests_are_selected(self):
         """Every KUnit test source built by a suite's kunitconfig must trigger CI and select that suite."""
         missing = []
-        for name, cfg, _, _, _ in self.mod.SUITES:
+        for name, cfg, _, _, extra in self.mod.SUITES:
+            globs = [a for a in extra if not a.startswith('--')]
             for line in options(cfg):
                 m = re.match(r'^(CONFIG_[A-Z0-9_]+)=(?:y|m)$', line)
                 if not m:
@@ -194,6 +185,13 @@ class Suites(unittest.TestCase):
                 if sym == 'CONFIG_KUNIT' or ('KUNIT' not in sym and 'TEST' not in sym):
                     continue
                 for src in sorted(self.mk_sources.get(sym, ())):
+                    stem = Path(src).stem
+                    if globs and not any(
+                        self.mod.match(stem, [g]) or
+                        self.mod.match(stem.replace('_', '-'), [g.replace('_', '-')])
+                        for g in globs
+                    ):
+                        continue
                     names, _ = self.mod.plan([src])
                     if name not in names:
                         missing.append(f'{src} ({sym} in {name}): plan selected {names}')
@@ -208,7 +206,9 @@ class Suites(unittest.TestCase):
             names, _ = self.mod.plan([f])
             self.assertIn('drm-shmem', names, f)
             self.assertIsNotNone(self.wf_re.fullmatch(f), f)
+        self.assertIn('--build_dir=.kunit-16k', self.mod.BY_NAME['drm-shmem'][4])
         self.assertIn('--kconfig_add=CONFIG_ARM64_16K_PAGES=y', self.mod.BY_NAME['drm-shmem'][4])
+        self.assertIn('--qemu_args=-m 512', self.mod.BY_NAME['drm-shmem'][4])
         self.assertIn('drm_gem_shmem*', self.mod.BY_NAME['drm-shmem'][4])
 
         for f in ('drivers/mmc/host/sdhci-pci-gli.c',

@@ -49,7 +49,8 @@ SUITES = [
     ('drm-shmem', 'drivers/gpu/drm/tests/.kunitconfig', False,
      ['drivers/gpu/drm/drm_gem_shmem_helper.c', 'drivers/gpu/drm/tests/drm_gem_shmem_test.c',
       'drivers/gpu/drm/tests/.kunitconfig'],
-     ['--kconfig_add=CONFIG_ARM64_16K_PAGES=y', 'drm_gem_shmem*']),
+     ['--build_dir=.kunit-16k', '--kconfig_add=CONFIG_ARM64_16K_PAGES=y',
+      '--qemu_args=-m 512', 'drm_gem_shmem*']),
     ('macsmc', 'drivers/mfd/macsmc.kunitconfig', False,
      ['drivers/mfd/macsmc*', 'drivers/power/supply/macsmc*', 'include/linux/mfd/macsmc*'] + RTKIT, []),
     ('apple-spmi-nvmem', 'drivers/nvmem/apple-spmi-nvmem.kunitconfig', False, ['drivers/nvmem/apple-spmi*'], []),
@@ -277,13 +278,18 @@ def plan(files, full=False):
     return [s[0] for s in SUITES if s[0] in picked], why
 
 
-def untriggered():
-    """Files and configs of a suite that the workflow's pull_request paths miss."""
-    with open(SELF[0]) as fh:
+def workflow_pr_paths_re(path=SELF[0]):
+    """Compile apple-build-kunit.yml pull_request.paths globs into a full-match regex."""
+    with open(path) as fh:
         block = fh.read().split('  pull_request:', 1)[1].split('  push:', 1)[0]
     globs = re.findall(r"^      - '([^']+)'$", block, re.M)
-    paths = re.compile('|'.join('.*'.join(re.escape(part).replace(r'\*', '[^/]*') for part in g.split('**'))
-                                for g in globs))
+    return re.compile('|'.join('.*'.join(re.escape(part).replace(r'\*', '[^/]*') for part in g.split('**'))
+                               for g in globs))
+
+
+def untriggered():
+    """Files and configs of a suite that the workflow's pull_request paths miss."""
+    paths = workflow_pr_paths_re()
     tree = subprocess.run(['git', 'ls-files'], check=True, capture_output=True, text=True).stdout.split('\n')
     configs = {s[1] for s in SUITES}
     pats = [p for s in SUITES for p in s[3]]
