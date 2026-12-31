@@ -229,7 +229,7 @@ static void v14_ext_vrr_withdrawn(struct kunit *test)
 	dcp_v14_vrr_apply(s->dcp, &state);
 	KUNIT_ASSERT_TRUE(test, iomfb_v14_7_vrr_enabled(s->dcp));
 	scoped_guard(mutex, &s->v14->lock)
-		dcp_v14_external_published(s->v14, "ColorElements", 0, true);
+		dcp_v14_external_published(s->v14, "ColorElements", NULL, 0, true);
 	KUNIT_EXPECT_FALSE(test, s->v14->mode_live);
 	KUNIT_EXPECT_FALSE(test, iomfb_v14_7_vrr_enabled(s->dcp));
 }
