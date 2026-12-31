@@ -154,6 +154,8 @@
 #define GL2_PT_FEAT_DMA_NVMMU		BIT_ULL(27)
 #define GL2_PT_FEAT_DMA_GPU_UAT		BIT_ULL(28)
 #define GL2_PT_FEAT_PRE_ADOPT_WRITE	BIT_ULL(29)
+/* Bits 30..33 reserved for mediated hibernation, sticky GXF lock, SEP, fTPM NV */
+#define GL2_PT_FEAT_DIAG_NO_EAGAIN	BIT_ULL(34)
 
 /* Capability selectors for GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		0ULL
@@ -645,6 +647,7 @@ struct apple_gl2_ptmon_kstats {
 	u64 total_calls;
 	u64 total_errors;
 	u64 dma_eagain_retries;
+	u64 cmpxchg_eagain_retries;
 };
 
 struct apple_gl2_ptmon_refusal {
