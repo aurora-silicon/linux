@@ -1134,7 +1134,10 @@ mod suite {
         };
         for is_m5 in [false, true] {
             for qid in 32..64u32 {
-                let (lay, mut k) = (queue::SksmComputeLayout::new(is_m5, qid), KVec::new());
+                let lay = ok!(queue::SksmComputeLayout::new_for_spec(
+                    is_m5, false, false, 2, 0, 0, qid,
+                ));
+                let mut k = KVec::new();
                 for m in CM.iter().filter(|m| !m.bulk) {
                     ok!(k.push(lay.range(m.obj), GFP_KERNEL));
                 }
@@ -1154,7 +1157,8 @@ mod suite {
         }
         /* 4-cluster non-M5 SKSM (T6041) 0x80000 operand state stays disjoint from CompObj::Pool. */
         for qid in 32..64u32 {
-            let lay = queue::SksmComputeLayout::new_for_clusters(false, true, 4, qid);
+            let lay =
+                ok!(queue::SksmComputeLayout::new_for_spec(false, true, false, 4, 0, 0, qid));
             let mut k = KVec::new();
             for m in CM.iter().filter(|m| !m.bulk) {
                 ok!(k.push(lay.range(m.obj), GFP_KERNEL));

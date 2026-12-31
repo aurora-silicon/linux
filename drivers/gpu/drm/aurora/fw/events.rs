@@ -6,22 +6,26 @@ use super::*;
 
 pub(crate) const WAIT_UTIL_MIN_BASE: u32 = 512;
 
-pub(crate) const WAIT_UTIL_MIN_CAP: u32 = 896;
-
+/// Minimum `uclamp_min` floor that steers latency-sensitive GPU waiters and workers onto
+/// top-capacity CPUs on asymmetric systems (`0 < max_non_top < top`), without inflating the
+/// P-cluster DVFS floor above what placement requires.
+///
+/// Both `util_fits_cpu()` and `rt_task_fits_capacity()` compare `uclamp_min` directly against
+/// CPU capacity with no margin, so `max_non_top + 1` makes every non-top CPU a misfit while
+/// preserving maximum thermal headroom below `top` and avoiding spurious OPP/CLPC bumps.
 pub(crate) const fn top_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
-    if top == 0 || max_non_top == 0 || max_non_top >= top { return WAIT_UTIL_MIN_BASE; }
-    if max_non_top < WAIT_UTIL_MIN_BASE {
-        return if WAIT_UTIL_MIN_BASE < top { WAIT_UTIL_MIN_BASE } else { max_non_top + 1 };
+    if top == 0 || max_non_top == 0 || max_non_top >= top {
+        return WAIT_UTIL_MIN_BASE;
     }
-    let mid = max_non_top + (top - max_non_top) / 2;
-    let capped = if mid > WAIT_UTIL_MIN_CAP { WAIT_UTIL_MIN_CAP } else { mid };
-    if capped > max_non_top { capped } else { max_non_top + 1 }
+    max_non_top + 1
 }
 
 pub(crate) const fn backlog_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
     if top == 0 || max_non_top == 0 || max_non_top >= top {
         0
-    } else { top_cpu_util_min(max_non_top, top) }
+    } else {
+        top_cpu_util_min(max_non_top, top)
+    }
 }
 
 pub(crate) const SYNCOBJ_WAIT_HINT_SHORT_MS: u32 = 8;
@@ -159,6 +163,65 @@ impl Iterator for ActiveSlotIter {
             self.word_idx += 1;
         }
         None
+    }
+}
+
+const _: () = assert!((MAX_QIDS as usize) < u8::MAX as usize);
+
+/// Lock-free auxiliary-QID to primary-slot alias table (e.g., render TA event ID -> registered
+/// FS slot). Updated under `Firmware::slots`, read locklessly in hardirq.
+pub(crate) struct AuxSlotAliases {
+    primary: [AtomicU8; MAX_QIDS as usize],
+}
+
+impl AuxSlotAliases {
+    pub(crate) const fn new() -> Self {
+        Self {
+            primary: [const { AtomicU8::new(u8::MAX) }; MAX_QIDS as usize],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, aux_qid: u32, primary_qid: u32) {
+        if aux_qid < MAX_QIDS && primary_qid < MAX_QIDS && aux_qid != primary_qid {
+            self.primary[aux_qid as usize].store(primary_qid as u8, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_for(&self, aux_qid: u32, primary_qid: u32) {
+        if aux_qid < MAX_QIDS && primary_qid < MAX_QIDS {
+            let cell = &self.primary[aux_qid as usize];
+            if cell.load(Ordering::Relaxed) == primary_qid as u8 {
+                cell.store(u8::MAX, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resolve(&self, ev: u32) -> u32 {
+        if ev < MAX_QIDS {
+            let alias = self.primary[ev as usize].load(Ordering::Acquire);
+            if alias != u8::MAX {
+                return u32::from(alias);
+            }
+        }
+        ev
+    }
+
+    #[inline]
+    pub(crate) fn resolve_mask(&self, mut raw: u128) -> u128 {
+        const_assert!(MAX_QIDS <= u128::BITS);
+        let mut resolved = 0u128;
+        while raw != 0 {
+            let ev = raw.trailing_zeros();
+            raw &= raw - 1;
+            let primary = self.resolve(ev);
+            if primary < MAX_QIDS {
+                resolved |= 1u128 << primary;
+            }
+        }
+        resolved
     }
 }
 
@@ -403,10 +466,23 @@ const COMP_RECORD_BYTES: usize = 0x40;
 
 const COMP_TIME_MASK: u64 = 0x003f_ffff_ffff_ffff;
 
-pub(super) struct CompScan {
+pub(crate) fn decode_compute_record_control(control: u64) -> (usize, u64) {
+    let qid = ((control >> 9) & 0x7f) as usize;
+    let kick =
+        (((control >> 8) & 0x00ff_ffff_ff00) | ((control >> 48) & 0xff)) & 0xff_ffff_ffff;
+    (qid, kick)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct UnfinishedCompRecord {
+    pub(super) at: usize,
+    pub(super) first_start: u64,
+}
+
+pub(crate) struct CompScan {
     pub(super) next: usize,
     pub(super) seen: KVec<u64>,
-    pub(super) unfinished: [Option<usize>; COMP_UNFINISHED],
+    pub(super) unfinished: [Option<UnfinishedCompRecord>; COMP_UNFINISHED],
     pub(super) resynced_at: u64,
 }
 
@@ -417,10 +493,101 @@ impl CompScan {
         Self { next: 0, seen: KVec::new(), unfinished: [None; COMP_UNFINISHED], resynced_at: 0 }
     }
 
-    fn read_again(&mut self, at: usize) {
-        if self.unfinished.contains(&Some(at)) { return; }
-        self.unfinished.rotate_right(1);
-        self.unfinished[0] = Some(at);
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn new_for_test(slots: usize) -> Result<Self> {
+        let seen = KVec::from_elem(0u64, slots, GFP_KERNEL)?;
+        Ok(Self { seen, ..Self::empty() })
+    }
+
+    fn read_again(&mut self, at: usize, start: u64) {
+        if let Some(u) = self.unfinished.iter_mut().flatten().find(|u| u.at == at) {
+            u.first_start = crate::fence::merge_earliest_start(u.first_start, start);
+            return;
+        }
+        let drop_at = self.unfinished.iter().position(Option::is_none)
+            .unwrap_or(COMP_UNFINISHED - 1);
+        self.unfinished[..=drop_at].rotate_right(1);
+        self.unfinished[0] = Some(UnfinishedCompRecord { at, first_start: start });
+    }
+
+    fn take_unfinished(&mut self, at: usize) -> Option<UnfinishedCompRecord> {
+        for slot in &mut self.unfinished {
+            if slot.is_some_and(|u| u.at == at) {
+                return slot.take();
+            }
+        }
+        None
+    }
+
+    pub(crate) fn fold_step(
+        &mut self,
+        mut read_record: impl FnMut(usize) -> (u64, u64, u64),
+        mut on_complete: impl FnMut(u64, u64, u64),
+    ) {
+        let cap = self.seen.len();
+        if cap == 0 {
+            return;
+        }
+        for i in 0..COMP_UNFINISHED {
+            let Some(u) = self.unfinished[i] else { continue; };
+            let (control, start, end) = read_record(u.at);
+            if control != self.seen[u.at] {
+                self.unfinished[i] = None;
+            } else if start != 0 && end >= start {
+                self.unfinished[i] = None;
+                let earliest = crate::fence::merge_earliest_start(u.first_start, start);
+                on_complete(control, earliest, end);
+            } else if start != 0 {
+                self.unfinished[i] = Some(UnfinishedCompRecord {
+                    at: u.at,
+                    first_start: crate::fence::merge_earliest_start(u.first_start, start),
+                });
+            }
+        }
+        for _ in 0..cap {
+            let at = self.next;
+            let (control, start, end) = read_record(at);
+            if control == self.seen[at] { break; }
+            self.seen[at] = control;
+            self.next = (at + 1) % cap;
+            self.take_unfinished(at);
+            if control == 0 { continue; }
+            if start == 0 || end < start {
+                self.read_again(at, start);
+            } else {
+                on_complete(control, start, end);
+            }
+        }
+    }
+
+    pub(crate) fn resync(
+        &mut self,
+        mut read_record: impl FnMut(usize) -> (u64, u64, u64),
+        mut on_complete: impl FnMut(u64, u64, u64),
+    ) {
+        let cap = self.seen.len();
+        if cap == 0 {
+            return;
+        }
+        let mut newest: Option<(usize, u64)> = None;
+        for at in 0..cap {
+            let (control, start, end) = read_record(at);
+            let old_seen = self.seen[at];
+            self.seen[at] = control;
+            if control != old_seen {
+                self.take_unfinished(at);
+            }
+            if control == 0 { continue; }
+            if newest.is_none_or(|(_, latest)| end > latest) { newest = Some((at, end)); }
+            if start != 0 && end >= start {
+                let first_start = self.take_unfinished(at).map_or(0, |u| u.first_start);
+                let earliest = crate::fence::merge_earliest_start(first_start, start);
+                on_complete(control, earliest, end);
+            } else {
+                self.read_again(at, start);
+            }
+        }
+        self.next = newest.map_or(0, |(at, _)| (at + 1) % cap);
     }
 }
 
@@ -471,6 +638,40 @@ pub(crate) unsafe fn take_event(
     unsafe { core::ptr::write_volatile(consumer, cons.to_le()) };
     shim::dsb_sy();
     Some((tag, words))
+}
+
+#[inline]
+pub(crate) fn any_active_slot_in_flight_except(
+    active: &ActiveSlotMask, slots: &[Option<SlotEntry>], ignore_mask: u128,
+    mut clear_idle: impl FnMut(u32, &StampSlot),
+) -> bool {
+    const_assert!(MAX_QIDS <= u128::BITS);
+    for idx in active.snapshot().iter() {
+        let Some(ent) = slots.get(idx).and_then(Option::as_ref) else {
+            active.clear(idx as u32);
+            continue;
+        };
+        if ent.slot.in_flight() > 0 {
+            if (ignore_mask & (1u128 << idx)) == 0 {
+                return true;
+            }
+            continue;
+        }
+        clear_idle(idx as u32, &ent.slot);
+    }
+    false
+}
+
+#[inline]
+pub(crate) fn slots_work_left_except(
+    active: &ActiveSlotMask, slots: &[Option<SlotEntry>], ignore_mask: u128,
+) -> (usize, usize) {
+    const_assert!(MAX_QIDS <= u128::BITS);
+    active.snapshot().iter()
+        .filter(|&idx| (ignore_mask & (1u128 << idx)) == 0)
+        .filter_map(|idx| slots.get(idx).and_then(Option::as_ref))
+        .map(|ent| ent.slot.in_flight()).filter(|&n| n > 0)
+        .fold((0, 0), |(jobs, queues), n| (jobs + n, queues + 1))
 }
 
 impl Firmware {
@@ -555,18 +756,22 @@ impl Firmware {
     }
 
     #[inline]
-    pub(super) fn any_active_in_flight_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
-        for idx in self.active_slots.snapshot().iter() {
-            let Some(ent) = slots[idx].as_ref() else {
-                self.active_slots.clear(idx as u32);
-                continue;
-            };
-            if ent.slot.in_flight() > 0 {
-                return true;
-            }
-            self.clear_slot_if_idle(idx as u32, &ent.slot);
-        }
-        false
+    pub(super) fn any_active_in_flight_locked_except(
+        &self, slots: &[Option<SlotEntry>; MAX_QIDS as usize], ignore_mask: u128,
+    ) -> bool {
+        any_active_slot_in_flight_except(
+            &self.active_slots,
+            slots.as_slice(),
+            ignore_mask,
+            |ev, slot| self.clear_slot_if_idle(ev, slot),
+        )
+    }
+
+    #[inline]
+    pub(super) fn any_active_in_flight_locked(
+        &self, slots: &[Option<SlotEntry>; MAX_QIDS as usize],
+    ) -> bool {
+        self.any_active_in_flight_locked_except(slots, 0)
     }
 
     #[inline]
@@ -588,13 +793,34 @@ impl Firmware {
     }
 
     #[inline]
+    pub(super) fn idle_fl_slot_retired_locked(
+        &self, slots: &[Option<SlotEntry>; MAX_QIDS as usize], entry: &IdleFlEntry,
+    ) -> bool {
+        if self.active_slots.is_set(entry.fs_qid) {
+            return false;
+        }
+        let Some(ent) = slots.get(entry.fs_qid as usize).and_then(Option::as_ref) else {
+            return false;
+        };
+        ent.slot.in_flight() == 0
+            && idle_fl_entry_retired(
+                ent.slot.retired_lockless(),
+                ent.slot.settled_unfinished(entry.stamp),
+                entry.stamp,
+                self.reset_generation(),
+                entry.rgen,
+            )
+    }
+
+    #[inline]
     fn maybe_queue_idle_fl_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
-        if !sksm_idle_render_freelist_release(self.spec) || self.any_render_in_flight_locked(slots)
+        if !sksm_idle_render_freelist_release(self.spec)
+            || self.is_classic_recovering()
+            || self.any_render_in_flight_locked(slots)
         {
             return false;
         }
-        let queued = self.idle_fl.lock().queue_armed_if(|q| !self.active_slots.is_set(q));
-        queued
+        self.idle_fl.lock().queue_armed_if(|entry| self.idle_fl_slot_retired_locked(slots, entry))
     }
 
     #[inline(never)]
@@ -628,6 +854,7 @@ impl Firmware {
         let mut render_retired = false;
         let mut retired = 0u32;
         let mut drained = false;
+        let mut clpc_seq = 0u64;
         let mut queue_idle_fl = false;
         let mut batch = crate::fence::SignalBatch::new();
         while remaining != 0 {
@@ -679,7 +906,10 @@ impl Firmware {
                     }
                 }
                 if remaining == 0 {
-                    drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
+                    if retired != 0 {
+                        clpc_seq = self.clpc_poke_seq();
+                        drained = !self.any_active_in_flight_locked(&slots);
+                    }
                     queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
                 }
             }
@@ -687,9 +917,12 @@ impl Firmware {
         }
         if drained {
             self.maybe_clear_pmp_gpu_busy();
-            self.sksm_clpc_busy_drained();
+            self.sksm_clpc_busy_drained(clpc_seq);
         }
-        if retired != 0 { self.note_m5_busy(); }
+        if retired != 0 {
+            self.sksm_last_retire_ns.fetch_max(now_ns, Ordering::Release);
+            self.note_m5_busy();
+        }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
     }
 
@@ -740,7 +973,9 @@ impl Firmware {
                         let [w0, w1, w2, w3, ..] = words;
                         let events = [w0, w1, w2, w3];
                         self.fold_compute_records(&events);
-                        let mask = Self::event_mask_to_u128(events);
+                        let mask = self.aux_slot_aliases.resolve_mask(
+                            Self::event_mask_to_u128(events),
+                        );
                         if mask != 0 {
                             saw_stamp_event = true;
                             retired_mask |= self.retire_events_hardirq(mask, gpu_ts);
@@ -1044,7 +1279,7 @@ impl Firmware {
 
     fn completion_stamp(ent: &SlotEntry) -> u64 {
         let fs = ent.user_stamp_cpu as *mut u8;
-        let ta = ent.watch.as_ref().filter(|w| w.sksm.is_some()).map_or(0, |w| w.tiling_stamp_cpu);
+        let ta = ent.watch.as_ref().map_or(0, |w| w.tiling_stamp_cpu);
         if ta == 0 {
             // SAFETY: the slots lock pins the registered cell.
             return unsafe { Self::read_user_stamp(ent) };
@@ -1077,26 +1312,10 @@ impl Firmware {
         if scan.seen.len() != COMP_RECORDS { return; }
         let slots = self.slots.lock();
         core::sync::atomic::fence(Ordering::Acquire);
-        for i in 0..COMP_UNFINISHED {
-            let Some(at) = scan.unfinished[i] else { continue; };
-            let (control, start, end) = Self::compute_record(ring, at);
-            if control != scan.seen[at] {
-                scan.unfinished[i] = None;
-            } else if start != 0 && end != 0 {
-                scan.unfinished[i] = None;
-                Self::hand_compute_record(&slots[..], control, start, end);
-            }
-        }
-        for _ in 0..COMP_RECORDS {
-            let at = scan.next;
-            let (control, start, end) = Self::compute_record(ring, at);
-            if control == scan.seen[at] { break; }
-            scan.seen[at] = control;
-            scan.next = (at + 1) % COMP_RECORDS;
-            if start == 0 || end == 0 {
-                scan.read_again(at);
-            } else { Self::hand_compute_record(&slots[..], control, start, end); }
-        }
+        scan.fold_step(
+            |at| Self::compute_record(ring, at),
+            |control, start, end| Self::hand_compute_record(&slots[..], control, start, end),
+        );
         let missing = events.iter().enumerate().any(|(w, &mask)| {
             (0..32).filter(|b| mask & (1 << b) != 0).any(|b| {
                 slots.get(w * 32 + b).and_then(Option::as_ref).is_some_and(|ent| {
@@ -1110,17 +1329,10 @@ impl Firmware {
         if !missing || now.wrapping_sub(scan.resynced_at) < shim::timer_freq() / 10 { return; }
         scan.resynced_at = now;
         core::sync::atomic::fence(Ordering::Acquire);
-        let mut newest: Option<(usize, u64)> = None;
-        for at in 0..COMP_RECORDS {
-            let (control, start, end) = Self::compute_record(ring, at);
-            scan.seen[at] = control;
-            if control == 0 { continue; }
-            if newest.is_none_or(|(_, latest)| end > latest) { newest = Some((at, end)); }
-            if start != 0 && end != 0 {
-                Self::hand_compute_record(&slots[..], control, start, end);
-            } else { scan.read_again(at); }
-        }
-        scan.next = newest.map_or(0, |(at, _)| (at + 1) % COMP_RECORDS);
+        scan.resync(
+            |at| Self::compute_record(ring, at),
+            |control, start, end| Self::hand_compute_record(&slots[..], control, start, end),
+        );
     }
 
     fn compute_record(ring: *mut u8, at: usize) -> (u64, u64, u64) {
@@ -1135,9 +1347,7 @@ impl Firmware {
     }
 
     fn hand_compute_record(slots: &[Option<SlotEntry>], control: u64, start: u64, end: u64) {
-        let qid = ((control >> 9) & 0x7f) as usize;
-        let kick =
-            (((control >> 8) & 0x00ff_ffff_ff00) | ((control >> 48) & 0xff)) & 0xff_ffff_ffff;
+        let (qid, kick) = decode_compute_record_control(control);
         if let Some(ent) = slots.get(qid).and_then(Option::as_ref) {
             ent.slot.note_compute_record(kick, start, end);
         }
@@ -1165,6 +1375,7 @@ impl Firmware {
         let mut any_retired = false;
         let mut render_retired = false;
         let mut drained = false;
+        let mut clpc_seq = 0u64;
         let mut queue_idle_fl = false;
         let mut batch = crate::fence::SignalBatch::new();
         while remaining != 0 {
@@ -1212,8 +1423,12 @@ impl Firmware {
                     }
                 }
                 if remaining == 0 {
-                    drained = (self.spec.is_classic_or_tier3() || any_retired)
-                        && !self.any_active_in_flight_locked(&slots);
+                    if self.spec.is_classic_or_tier3() || any_retired {
+                        if any_retired {
+                            clpc_seq = self.clpc_poke_seq();
+                        }
+                        drained = !self.any_active_in_flight_locked(&slots);
+                    }
                     queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
                 }
             }
@@ -1225,17 +1440,24 @@ impl Firmware {
                 self.classic_wake_next_waiter();
             }
         }
+        if !classic && any_retired {
+            self.sksm_last_retire_ns.fetch_max(now_ns, Ordering::Release);
+        }
         if drained {
             if classic { self.classic_power_drained(); }
             self.maybe_clear_pmp_gpu_busy();
-            self.sksm_clpc_busy_drained();
+            self.sksm_clpc_busy_drained(clpc_seq);
         }
         if queue_idle_fl { queue_work(&self.sksm_event_work); }
         retired_mask
     }
 
     pub(super) fn any_work_in_flight(&self) -> bool {
+        self.any_work_in_flight_except(0)
+    }
+
+    pub(super) fn any_work_in_flight_except(&self, ignore_mask: u128) -> bool {
         let slots = self.slots.lock();
-        self.any_active_in_flight_locked(&slots)
+        self.any_active_in_flight_locked_except(&slots, ignore_mask)
     }
 }

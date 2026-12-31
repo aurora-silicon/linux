@@ -928,7 +928,8 @@ retry:
 	}
 
 	/* A request made while DPMS is off is restored on the enable swap. */
-	if (dcp_backlight_desktop(dcp) && !crtc_state->active)
+	if (!crtc_state->active &&
+	    (dcp_backlight_desktop(dcp) || READ_ONCE(dcp->s2r_fw_down)))
 		goto out;
 
 	/* Re-present the current scanout when brightness is the only change. */
@@ -982,7 +983,7 @@ int dcp_backlight_update(struct apple_dcp *dcp)
 	 *       defer this hopefully until it becomes irrelevant due to proper
 	 *       drm integrated backlight handling
 	 */
-	if (!READ_ONCE(dcp->mode_state.valid))
+	if (!READ_ONCE(dcp->mode_state.valid) || READ_ONCE(dcp->s2r_fw_down))
 		return 0;
 
 	/* Wait 1 vblank cycle in the hope an atomic swap has already updated
@@ -1045,6 +1046,17 @@ static void dcp_dac_fade_work(struct work_struct *work)
 	if (READ_ONCE(dcp->quiescing) || READ_ONCE(dcp->crashed))
 		return;
 	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	if (READ_ONCE(dcp->s2r_fw_down)) {
+		if (b->ramp.running) {
+			b->ramp = (struct dcp_bl_ramp) {};
+			b->off = !b->fade_to;
+			b->level_q16 = b->fade_to * DCP_BL_NIT;
+			b->dac = calculate_dac(dcp, b->level_q16);
+			b->update = true;
+		}
+		spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+		return;
+	}
 	dcp_dac_fade_step(dcp);
 	running = b->ramp.running;
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
@@ -1067,7 +1079,8 @@ static bool dcp_dac_fade_starts(struct apple_dcp *dcp, u32 nits)
 	struct dcp_brightness *b = &dcp->brightness;
 
 	return dcp_has_panel(dcp) && READ_ONCE(dcp->mode_state.valid) &&
-	       b->level_q16 && nits && b->level_q16 != nits * DCP_BL_NIT;
+	       !READ_ONCE(dcp->s2r_fw_down) && b->level_q16 && nits &&
+	       b->level_q16 != nits * DCP_BL_NIT;
 }
 
 static int dcp_set_brightness(struct backlight_device *bd)
@@ -1755,11 +1768,48 @@ static void dcp_backlight_resend_power_cycle_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, state->dirty);
 }
 
+static void dcp_backlight_fw_down_defers_dac_update_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct dcp_brightness *b;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	spin_lock_init(&dcp->backlight.lock);
+	b = &dcp->brightness;
+
+	dcp->panel.width_mm = 286;
+	b->maximum = 420;
+	b->level_q16 = 200 * DCP_BL_NIT;
+	b->dac = calculate_dac(dcp, b->level_q16);
+	b->update = true;
+	WRITE_ONCE(dcp->mode_state.valid, true);
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+
+	/* Powered-off firmware defers update without committing and skips fade start. */
+	KUNIT_EXPECT_FALSE(test, dcp_dac_fade_starts(dcp, 300));
+	KUNIT_EXPECT_EQ(test, dcp_backlight_update(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, b->update);
+
+	/* An active DAC ramp snaps directly to fade_to when firmware powers down. */
+	b->fade_to = 350;
+	b->ramp.running = true;
+	b->update = false;
+	dcp_dac_fade_work(&b->fade_work.work);
+	KUNIT_EXPECT_FALSE(test, b->ramp.running);
+	KUNIT_EXPECT_FALSE(test, b->off);
+	KUNIT_EXPECT_EQ(test, b->level_q16, 350U * DCP_BL_NIT);
+	KUNIT_EXPECT_EQ(test, b->dac, calculate_dac(dcp, 350U * DCP_BL_NIT));
+	KUNIT_EXPECT_TRUE(test, b->update);
+}
+
 static struct kunit_case dcp_backlight_ops_cases[] = {
 	KUNIT_CASE(dcp_backlight_select_ops_test),
 	KUNIT_CASE(dcp_backlight_v27_wake_preserves_blank_test),
 	KUNIT_CASE(dcp_backlight_off_before_registration_test),
 	KUNIT_CASE(dcp_backlight_resend_power_cycle_test),
+	KUNIT_CASE(dcp_backlight_fw_down_defers_dac_update_test),
 	{}
 };
 

@@ -144,7 +144,13 @@
 #include "apple-typec-ports-01.dtsi"
 
 &port00 {
+	compatible = "pciclass,0604";
 	pwren-gpios = <&smc_gpio 13 GPIO_ACTIVE_HIGH>;
+	vpcie3v3-supply = <&pcie0_port0_power>;
+
+	pcie0_port0_power: regulator {
+		regulator-name = "pcie0-port0";
+	};
 };
 
 &wifi0 {

@@ -315,7 +315,7 @@ def build_harness(mutation=None):
     elif mutation == 'no-rollback-on-eagain':
         old = (
             '            Err(err) => {\n'
-            '                self.pmgr_active_jobs.fetch_sub(1, Ordering::Release);\n'
+            '                self.end_pmgr_busy();\n'
             '                Err(err)\n'
             '            }'
         )
@@ -406,6 +406,10 @@ def build_harness(mutation=None):
         )
         .replace('GpuManager::ver', 'FakeGpuManager')
         .replace('crate::pmgr::GpuBusy', 'GpuBusy')
+    )
+    report_fn = extract_item(gpu_src, '    fn report_clpc_activity(&self) {')
+    end_busy_fn = extract_item(gpu_src, '    fn end_pmgr_busy(&self) {').replace(
+        '{\n', '{\n        record("end_pmgr_busy");\n', 1
     )
     admit_fn = (
         extract_item(gpu_src, '    pub(crate) fn try_admit_for_sleep(')
@@ -540,7 +544,27 @@ struct SleepGateState {{
     fence: Option<FakeFence>,
 }}
 
+/// The CLPC's GPU handle (`ClpcCap` in pmgr.rs), recording the last reported activity.
+/// `before_idle` runs once ahead of an idle report, as a job starting on another CPU would.
+struct ClpcCap {{
+    active: AtomicBool,
+    before_idle: Mutex<Option<Box<dyn FnOnce()>>>,
+}}
+impl ClpcCap {{
+    fn set_active(&self, active: bool) {{
+        if !active {{
+            let hook = self.before_idle.lock().unwrap().take();
+            if let Some(hook) = hook {{
+                hook();
+            }}
+        }}
+        self.active.store(active, Ordering::SeqCst);
+    }}
+}}
+
 struct FakeGpuManager {{
+    clpc: Option<ClpcCap>,
+    cooling: Option<ClpcCap>,
     crashed: AtomicBool,
     queued_jobs: AtomicU32,
     pmgr_active_jobs: AtomicU32,
@@ -552,6 +576,8 @@ struct FakeGpuManager {{
 impl FakeGpuManager {{
     fn new() -> Arc<Self> {{
         Arc::new(Self {{
+            clpc: Some(ClpcCap {{ active: AtomicBool::new(false), before_idle: Mutex::new(None) }}),
+            cooling: Some(ClpcCap {{ active: AtomicBool::new(false), before_idle: Mutex::new(None) }}),
             crashed: AtomicBool::new(false),
             queued_jobs: AtomicU32::new(0),
             pmgr_active_jobs: AtomicU32::new(0),
@@ -612,6 +638,41 @@ impl FakeGpuManager {{
 
 {admit_fn}
 {acquire_fn}
+{report_fn}
+    fn clpc_active(&self) -> bool {{
+        self.clpc.as_ref().unwrap().active.load(Ordering::SeqCst)
+    }}
+    fn cooling_active(&self) -> bool {{
+        self.cooling.as_ref().unwrap().active.load(Ordering::SeqCst)
+    }}
+}}
+
+fn test_clpc_activity_follows_active_jobs() {{
+    reset_pmgr();
+    let mgr = FakeGpuManager::new();
+    let first = mgr.acquire_pmgr_busy().unwrap();
+    let second = mgr.acquire_pmgr_busy().unwrap();
+    drop(first);
+    assert!(mgr.clpc_active(), "a job is still on the GPU");
+    assert!(mgr.cooling_active(), "cooling must still see the GPU active");
+    drop(second);
+    assert!(!mgr.clpc_active());
+    assert!(!mgr.cooling_active());
+    PMGR_NEXT_ERR.store(ENODEV.0, Ordering::SeqCst);
+    assert!(mgr.acquire_pmgr_busy().is_err());
+    assert!(!mgr.clpc_active(), "a failed start must not leave the GPU reported busy");
+    assert!(!mgr.cooling_active(), "a failed start must not leave cooling reported busy");
+    // A job that starts between the last one's end and its idle report stays reported.
+    let started = Arc::new(Mutex::new(None));
+    let (other, slot) = (mgr.clone(), started.clone());
+    *mgr.clpc.as_ref().unwrap().before_idle.lock().unwrap() = Some(Box::new(move || {{
+        *slot.lock().unwrap() = Some(other.acquire_pmgr_busy().unwrap());
+    }}));
+    drop(mgr.acquire_pmgr_busy().unwrap());
+    assert!(mgr.clpc_active(), "a stale idle report hid a running job");
+    let held = started.lock().unwrap().take();
+    drop(held);
+    assert!(!mgr.clpc_active());
 }}
 
 impl GpuManagerPriv for FakeGpuManager {{
@@ -627,11 +688,7 @@ impl GpuManagerPriv for FakeGpuManager {{
         record("end_queued_job");
     }}
 
-    fn end_pmgr_busy(&self) {{
-        let prev = self.pmgr_active_jobs.fetch_sub(1, Ordering::Release);
-        assert!(prev > 0, "pmgr_active_jobs underflow");
-        record("end_pmgr_busy");
-    }}
+{end_busy_fn}
 
     fn end_sleep_admit(&self) {{
         let prev = self.sleep_admitted_jobs.fetch_sub(1, Ordering::Release);
@@ -928,6 +985,7 @@ fn main() {{
     test_structural_invariants();
     test_tracking_probe_and_unbind();
     test_busy_refcount_and_drop_order();
+    test_clpc_activity_follows_active_jobs();
     test_sleep_gate_admission_and_inline_bypass();
     test_postpub_doorbell_error_retains_pmgr_until_fence_release();
     test_errors_and_crashed_rollback();

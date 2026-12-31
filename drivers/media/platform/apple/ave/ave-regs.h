@@ -139,9 +139,6 @@
 #define AVE_TOKEN_BASE			300	/* the first Open carries 400 */
 #define AVE_CLIENT_STEP			10
 
-/* Completes sent to drain a session */
-#define AVE_DRAIN_COMPLETES		4
-
 #define AVE_CONFIG_BYTES		0x78
 #define AVE_CONFIG_ALL_UNITS		0x20
 #define AVE_CONFIG_OPT_A		0x49

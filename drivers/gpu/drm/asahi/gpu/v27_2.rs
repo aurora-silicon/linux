@@ -642,7 +642,7 @@ pub(crate) enum FirmwareEvent {
     /// attributed the stop to, -1 for none.
     Timeout { slot: i32 },
     Grow(GrowRequest),
-    ChannelError,
+    ChannelError([u32; 4]),
     Notification,
 }
 
@@ -653,8 +653,7 @@ pub(crate) struct ControlReply<'a> {
 }
 
 impl ControlReply<'_> {
-    pub(crate) fn grow(self, request: GrowRequest, granted: bool) -> Result {
-        let record = request.reply(granted);
+    pub(crate) fn send(self, record: [u32; 16]) -> Result {
         let at = self.cursor as usize * core::mem::size_of_val(&record);
         for (index, word) in record.into_iter().enumerate() {
             self.ring.shared_index(at + index * 4)?.store(word, Ordering::Relaxed);
@@ -1249,7 +1248,9 @@ impl RootV27_2 {
             EventKind::Timeout => FirmwareEvent::Timeout {
                 slot: word(g14_v27_2_abi::TIMEOUT_SLOT_OFFSET)? as i32,
             },
-            EventKind::ChannelError => FirmwareEvent::ChannelError,
+            EventKind::ChannelError => FirmwareEvent::ChannelError([
+                word(4)?, word(8)?, word(0x0c)?, word(0x10)?,
+            ]),
             EventKind::Notification => FirmwareEvent::Notification,
         };
         Ok(Some((read, kind, event)))
@@ -2070,6 +2071,14 @@ impl RootV27_2 {
             // Shared across G13 and G14 so G13 keeps the same 100-poll TA interval (0x99c).
             // A word without a known place in the family's Globals stays zero.
             for (offset, value) in g14_v27_2_abi::GLOBALS_PROGRESS {
+                if let Some(offset) = layout.globals_at(offset) {
+                    put32(data, offset, value);
+                }
+            }
+            let (soft, kill) = g14_v27_2_abi::compute_watchdog_limits(
+                crate::g14_v27_2::allow_render_compute_overlap(cfg),
+            );
+            for (offset, value) in [(0x9c8usize, soft), (0x9cc, kill)] {
                 if let Some(offset) = layout.globals_at(offset) {
                     put32(data, offset, value);
                 }

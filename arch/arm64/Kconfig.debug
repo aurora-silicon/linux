@@ -56,9 +56,11 @@ config MM_SUBPAGE_PMD
 	depends on ARM64_USER4K_EXPERIMENTAL && ARM64_16K_PAGES
 	depends on TRANSPARENT_HUGEPAGE && ARM64_CONTPTE
 	help
-	  Use the 2048kB anonymous THP policy for write faults in empty,
-	  aligned 4K PMDs. Retain a 4K table for allocation-free demotion.
-	  This does not enable file mappings or background collapse.
+	  Use the 2048kB anonymous THP policy for faults in empty, aligned
+	  4K PMDs. Retain a 4K table for allocation-free demotion.
+	  khugepaged and MADV_COLLAPSE copy private 4K pages into a block
+	  when a mapping only reached 2 MiB after its first fault, or when
+	  an earlier block was split. This does not enable file mappings.
 	  Leave disabled unless testing mixed-granule block mappings.
 
 config ARM64_CPUINFO_KUNIT_TEST

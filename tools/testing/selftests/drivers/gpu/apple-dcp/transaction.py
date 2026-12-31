@@ -81,6 +81,11 @@ def controls(ROOT):
     #define TYPEC_DP_STATE_F 15
     #define DP_STATUS_HPD_STATE 1
     #define DP_STATUS_IRQ_HPD 2
+    #define DCP_TYPEC_OFF_UNPLUG_MS 3000
+    #define system_dfl_wq NULL
+    static unsigned long __attribute__((unused)) jiffies;
+    static unsigned long __attribute__((unused)) msecs_to_jiffies(unsigned long ms) { return ms; }
+    static bool __attribute__((unused)) queue_delayed_work(void *wq, void *w, unsigned long d) { (void)wq;(void)w;(void)d;return true; }
     #define DRM_MODE_CONNECTOR_USB 1
     #define MUX_IDLE_DISCONNECT -1
     #define symbol_get(fn) (&fn)
@@ -110,6 +115,9 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static bool drm_unregistered;
     struct apple_dcp_typec_port;
     static bool dcp_typec_awaits_drm(struct apple_dcp_typec_port *p) { (void)p; return drm_unregistered; }
+    /* Which pipeline a waiting display will take is recomputed; counted here. */
+    static int awaited_notes;
+    static void dcp_typec_note_awaited(void) { awaited_notes++; }
     static __attribute__((unused)) struct apple_dcp_typec_route *dcp_typec_lowest_free(struct apple_dcp_typec_port *p) { (void)p;return &route; }
     static struct apple_dcp_typec_route * __attribute__((unused)) dcp_typec_free_route(struct apple_dcp_typec_port *p) { (void)p;return &route; }
     /* No panel pipe with a Type-C route among these: nothing is handed back or moved. */
@@ -179,6 +187,8 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         available='''#define atomic_read(p) (*(p))
     #define spin_lock_irqsave(l,f) ((void)(l),(f)=0)
     #define spin_unlock_irqrestore(l,f) ((void)(l),(void)(f))
+    #define raw_spin_lock_irqsave(l,f) spin_lock_irqsave(l,f)
+    #define raw_spin_unlock_irqrestore(l,f) spin_unlock_irqrestore(l,f)
     static int dcp_ordered_dual_stream_routes, dcp_pinned_dual_stream_routes;
     '''+available
     actual=actual.replace(block(actual,'static bool dcp_typec_route_available('), 'static bool dcp_typec_route_fixed_output_busy(struct apple_dcp_typec_route *r) { (void)r;return false; }\n'+available+block(dcp,'static bool dcp_typec_route_available('),1)
@@ -187,6 +197,9 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     # route_set asks whether a tunnel holds any of the port's slots: the real helper.
     tunneled='#ifndef ARRAY_SIZE\n#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))\n#endif\n'+apple_function(ROOT,'dcp_typec_port_tunneled')
     tunneled += block(dcp, 'static int dcp_typec_unplug(')
+    hpd_low = apple_function(ROOT, 'dcp_typec_hpd_low_locked')
+    if hpd_low:
+        tunneled += '\n' + hpd_low
     route_apply=apple_function(ROOT,'dcp_typec_route_apply')
     if route_apply:
         # The ordinary SAFE fixture supplies a leaf for the T8142-only finish
@@ -254,6 +267,15 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
       assert(ret==-ENOSPC&&!port.owner&&!route.selected&&connect_calls==0&&port.dp_wanted&&port.dp_hpd&&port.drm_wait_noted&&!port.applied_valid);
       data.status=DP_STATUS_HPD_STATE|DP_STATUS_IRQ_HPD;
       assert(typec_mux_set(&mux,&dp)==-ENOSPC&&!port.owner&&!route.selected&&connect_calls==0&&sink_irqs==0);
+      /* Unplugged while it waits: the pipeline it would have taken is no longer spoken for. */
+      int notes=awaited_notes;
+      struct typec_mux_state safe={.mode=TYPEC_STATE_SAFE};
+      ret=typec_mux_set(&mux,&safe);
+      fprintf(stderr,"unplugged before registration: ret=%d wanted=%d dp_hpd=%d notes=%d->%d\n",ret,port.dp_wanted,port.dp_hpd,notes,awaited_notes);
+      assert(ret==0&&!port.owner&&!port.dp_wanted&&!port.dp_hpd&&awaited_notes==notes+1);
+      /* Plugged in again, it waits as before. */
+      data.status=DP_STATUS_HPD_STATE;notes=awaited_notes;
+      assert(typec_mux_set(&mux,&dp)==-ENOSPC&&!port.owner&&port.dp_wanted&&port.dp_hpd&&awaited_notes==notes+1);
       /* Registered: the next state routes it as before (connecting is not modeled: dcp_typec_port_attach() is a stub). */
       drm_unregistered=false;data.status=DP_STATUS_HPD_STATE;
       ret=typec_mux_set(&mux,&dp);
@@ -451,6 +473,10 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
     static int infos;
     static void dev_info(struct device *d, const char *fmt, ...) { (void)d; (void)fmt; infos++; }
     static bool dcp_typec_keep_order(void) { return false; }
+    #define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
+    /* The pipelines waiting displays will take are recomputed at registration; counted here. */
+    static int awaited_notes;
+    static void dcp_typec_note_awaited(void) { awaited_notes++; }
     static void dcp_typec_rebalance_locked(struct apple_dcp_typec_port *p, unsigned dpin) { (void)p; (void)dpin; assert(!"no pairing pass on single-stream wiring"); }
     /* the port's first route nobody has selected */
     static struct apple_dcp_typec_route *dcp_typec_free_route(struct apple_dcp_typec_port *port) {
@@ -506,7 +532,9 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
      assert(!pipe_port.owner && connects == 0);
      drm.registered = true;
      assert(!dcp_typec_awaits_drm(&pipe_port));
+     assert(awaited_notes == 0);
      dcp_typec_reorder();
+     assert(awaited_notes == 1);
      fprintf(stderr, "after registration: pipe owner=%p selected=%d hpd=%d connects=%d\n", (void *)pipe_port.owner, pipe_route.selected, pipe_port.hpd, connects);
      assert(pipe_port.owner == &pipe_route && pipe_route.selected && pipe_port.hpd && connects == 1 && connected[0] == &pipe_pdev.dev && pipe.typec_cable_connected);
      /* Nothing left waiting: a second pass does nothing. */

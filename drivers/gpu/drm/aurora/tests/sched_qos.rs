@@ -676,6 +676,7 @@ mod suite {
         use queue::{
             can_coalesce_classic_render, may_defer_classic_doorbell as defer,
             resolve_classic_comp_bar, ClassicRenderSubmit, ComputeLog, ComputeMark,
+            CLASSIC_RENDER_COALESCE_MAX_CMDS as WAVE_MAX,
             CLASSIC_RENDER_COALESCE_MAX_RING_ENTRIES as CAP,
         };
         let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
@@ -716,8 +717,8 @@ mod suite {
             );
         }
 
-        // Warm 14-pass chain crossing 256-entry ring wraparound: 2 TX records total, enqueued
-        // on the tail pass while both doorbells remain deferred until unlock.
+        // Warm 14-pass chain from idle crossing 256-entry ring wraparound: zero solo pass-0 wave,
+        // 2 TX records total enqueued on the tail pass while both doorbells defer until unlock.
         let mb_warm = FakeMailbox::new();
         {
             let (mut db, g) = (queue::DoorbellBatch::new(&mb_warm), FakeQueueLock::lock(&mb_warm));
@@ -726,7 +727,7 @@ mod suite {
                 ta_h = (ta_h + 3) & 0xff;
                 fs_h = (fs_h + 2) & 0xff;
                 let next = (pass + 1 < 14).then_some(&rc);
-                let d = defer(true, false, false, next, true);
+                let d = defer(pass > 0, false, false, next, true);
                 let coalesce = d && next.is_some();
                 db.publish_classic_render(
                     mk(fs_h, ta_h, false, 3, 2, (pass + 1) as u64), 1, 0, coalesce, d, false,
@@ -739,6 +740,59 @@ mod suite {
                 mb_warm.rh() => (2, 0),
                 mb_warm.tx_rec(0) => Some((1, 0x1000, (252 + 28) & 0xff, 0x71, false)),
                 mb_warm.tx_rec(1) => Some((0, 0x2000, (250 + 42) & 0xff, 0x70, false))
+            );
+        }
+
+        // Warm 56-pass multi-chunk render stream across a 32-command KICK_BATCH boundary:
+        // splits strictly at WAVE_MAX = 24 (`24 + 24 + 8`), ringing Wave 1 immediately at pass 24,
+        // staying open across chunk boundary 32, ringing Wave 2 at pass 48, and flushing the
+        // 8-pass tail on unlock.
+        eqs!(WAVE_MAX => 24);
+        let mb_wave = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb_wave), FakeQueueLock::lock(&mb_wave));
+            let (mut ta_h, mut fs_h) = (0u16, 0u16);
+            for pass in 0..56usize {
+                ta_h = (ta_h + 1) & 0xff;
+                fs_h = (fs_h + 2) & 0xff;
+                let in_chunk_end = pass == 31 || pass == 55;
+                let drained = pass >= 32;
+                let next = (!in_chunk_end).then_some(&rc);
+                let mid_wave_more = !drained && next.is_none();
+                let d = mid_wave_more || defer(pass > 0, false, false, next, drained);
+                let coalesce = d && (next.is_some() || mid_wave_more);
+                db.publish_classic_render(
+                    mk(fs_h, ta_h, false, 1, 2, (pass + 1) as u64), 1, 0, coalesce, d, false,
+                );
+                if pass == 22 {
+                    eqs!(mb_wave.tx_len.get() => 0, mb_wave.rh() => (0, 1));
+                    checks!(db.has_classic_render_pending());
+                } else if pass == 23 {
+                    // Wave 1 (24 passes) emitted and rung immediately.
+                    eqs!(mb_wave.tx_len.get() => 2, mb_wave.rh() => (2, 0));
+                    checks!(!db.has_classic_render_pending());
+                } else if pass == 31 {
+                    // Wave 2 stays open across chunk boundary 32 with 8 passes buffered.
+                    eqs!(mb_wave.tx_len.get() => 2, mb_wave.rh() => (2, 1));
+                    checks!(db.has_classic_render_pending());
+                } else if pass == 47 {
+                    // Wave 2 (24 passes) emitted and rung immediately.
+                    eqs!(mb_wave.tx_len.get() => 4, mb_wave.rh() => (4, 0));
+                    checks!(!db.has_classic_render_pending());
+                }
+            }
+            // Tail Wave 3 (8 passes) enqueued on pass 55, doorbells deferred until unlock.
+            eqs!(mb_wave.tx_len.get() => 6, mb_wave.rh() => (4, 1));
+            queue::unlock_then_ring(g, &mut db);
+            eqs!(
+                mb_wave.tx_len.get() => 6,
+                mb_wave.rh() => (6, 0),
+                mb_wave.tx_rec(0) => Some((1, 0x1000, 48, 0x71, false)),
+                mb_wave.tx_rec(1) => Some((0, 0x2000, 24, 0x70, false)),
+                mb_wave.tx_rec(2) => Some((1, 0x1000, 96, 0x71, false)),
+                mb_wave.tx_rec(3) => Some((0, 0x2000, 48, 0x70, false)),
+                mb_wave.tx_rec(4) => Some((1, 0x1000, 112, 0x71, false)),
+                mb_wave.tx_rec(5) => Some((0, 0x2000, 56, 0x70, false))
             );
         }
 
