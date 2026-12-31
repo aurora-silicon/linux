@@ -3129,6 +3129,35 @@ mod suite {
     }
 
     #[test]
+    fn test_classic_governor_current_load_pct() {
+        use power::{Governor, FLOOR, RAMP_WINDOW_NS as R, WINDOW_NS as W};
+        const TOP: u32 = 8;
+        const T: u64 = 1_000_000_000;
+
+        let mut g = Governor::new(TOP);
+        eqs!(g.govern(T, TOP, false) => FLOOR, g.current_load_pct(T, false) => 0);
+        /* A cold burst reports its live load before the first window closes, while
+         * `average` has not moved yet (the case the cooling device must not miss). */
+        g.busy(T);
+        eqs!(g.current_load_pct(T + R, true) => 100, g.average => 0);
+        eqs!(g.govern(T + W, TOP, true) => TOP, g.current_load_pct(T + W, true) => 100);
+        /* Idle falls back to the smoothed average, which decays with the governor. */
+        g.idle(T + W);
+        eqs!(g.current_load_pct(T + W, false) => g.average);
+        checks!(g.current_load_pct(T + W, false) > 0);
+        eqs!(g.govern(T + 6 * W, TOP, false) => FLOOR, g.current_load_pct(T + 6 * W, false) => 0);
+        /* A busy engine never reports below its smoothed average. */
+        let mut h = Governor::new(TOP);
+        eqs!(h.govern(T, TOP, false) => FLOOR);
+        h.busy(T);
+        eqs!(h.govern(T + W, TOP, true) => TOP);
+        h.idle(T + W + W / 2);
+        h.busy(T + 2 * W - 1);
+        let avg = h.average;
+        checks!(h.current_load_pct(T + 2 * W - 1, true) >= avg);
+    }
+
+    #[test]
     fn test_classic_governor_out_of_order_timestamp_no_wrap() {
         use power::{ClpcBusyShare, Governor, FLOOR, WINDOW_NS as W};
 
