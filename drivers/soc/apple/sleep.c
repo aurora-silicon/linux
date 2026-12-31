@@ -6795,11 +6795,29 @@ static void sleep_ps_report_off(struct apple_sleep *s, const char *name,
 		dev_dbg(s->dev, "%s: all words on at the commit were on at the wake\n", name);
 }
 
+/* TEST ONLY: what the T8122 wake found on the shared PCIe part, printed once devices resume. */
+static struct {
+	const char *step;
+	int shared, port0;
+	bool valid;
+	u32 clkgen, ctrl, run, ready, lane, stat, linksts, ps[6];
+} sleep_apcie_diag;
+
 static void sleep_ps_rewake_report(struct apple_sleep *s)
 {
 	const struct apple_sleep_words *all = &s->ps_all, *aon = &s->ps_aon_all;
 	int i;
 
+	if (sleep_apcie_diag.valid)
+		dev_info(s->dev,
+			 "TEST: PCIe wake: last step \"%s\", shared %d, port 0 %d; clkgen %#x ctrl %#x run %#x ready %#x lane %#x port %#x/%#x; ps 0x118 %#x 0x3f0 %#x ans %#x gp %#x st %#x phy %#x\n",
+			 sleep_apcie_diag.step, sleep_apcie_diag.shared, sleep_apcie_diag.port0,
+			 sleep_apcie_diag.clkgen, sleep_apcie_diag.ctrl, sleep_apcie_diag.run,
+			 sleep_apcie_diag.ready, sleep_apcie_diag.lane, sleep_apcie_diag.stat,
+			 sleep_apcie_diag.linksts, sleep_apcie_diag.ps[0], sleep_apcie_diag.ps[1],
+			 sleep_apcie_diag.ps[2], sleep_apcie_diag.ps[3], sleep_apcie_diag.ps[4],
+			 sleep_apcie_diag.ps[5]);
+	sleep_apcie_diag.valid = false;
 	sleep_ps_report_off(s, "PMGR", all, s->ps_commit, s->ps_woke);
 	sleep_ps_report_off(s, "AON PMGR", aon, s->ps_aon_commit, s->ps_aon_woke);
 
