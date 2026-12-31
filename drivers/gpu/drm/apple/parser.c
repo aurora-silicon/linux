@@ -936,7 +936,12 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 
 				fill_color_mode(&color, &cmode);
 				if (rank > best_rgb_rank ||
-				    (rank == best_rgb_rank && color.score > out->sdr_rgb.score)) {
+				    (rank == best_rgb_rank &&
+				     (color.score > out->sdr_rgb.score ||
+				      (color.score == out->sdr_rgb.score &&
+				       color.depth == out->sdr_rgb.depth &&
+				       color.range == DCP_COLOR_YCBCR_RANGE_FULL &&
+				       out->sdr_rgb.range != DCP_COLOR_YCBCR_RANGE_FULL)))) {
 					out->sdr_rgb = color;
 					best_rgb_rank = rank;
 				}
