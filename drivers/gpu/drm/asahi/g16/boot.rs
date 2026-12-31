@@ -310,6 +310,7 @@ const RTKIT_OPS_BASE: bindings::apple_rtkit_ops = bindings::apple_rtkit_ops {
     recv_message: Some(rtkit_recv),
     recv_message_timed: None,
     recv_message_early: Some(rtkit_recv_early),
+    polled_ack: None,
     shmem_setup: None,
     shmem_setup_ep: Some(rtkit_shmem_setup),
     shmem_destroy: Some(rtkit_shmem_destroy),

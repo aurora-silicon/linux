@@ -64,7 +64,7 @@ static DECLARE_SWAIT_QUEUE_HEAD(s2idle_wait_head);
 
 /* A built-in platform can own CPU and syscore transitions in
  * its noirq callbacks and use the s2idle device ordering. Don't replace
- * native suspend ops or change the user's selected mode.
+ * native suspend ops.
  */
 static const struct platform_s2idle_ops *managed_owner;
 static int (*managed_select)(void);
@@ -89,6 +89,13 @@ int suspend_set_managed_mem(const struct platform_s2idle_ops *owner, int (*selec
 	     (mem_sleep_current == PM_SUSPEND_MEM && mem_sleep_default == PM_SUSPEND_MEM))) {
 		managed_select = select;
 		smp_store_release(&managed_owner, owner);
+		/*
+		 * Match suspend_set_ops() at boot. A late registration must
+		 * leave any mode userspace already selected alone.
+		 */
+		if (mem_sleep_default == PM_SUSPEND_MAX && system_state < SYSTEM_RUNNING)
+			mem_sleep_current = PM_SUSPEND_MEM;
+
 		/* Publish the managed owner before advertising deep in sysfs. */
 		smp_store_release(&mem_sleep_states[PM_SUSPEND_MEM],
 				  mem_sleep_labels[PM_SUSPEND_MEM]);
@@ -828,6 +835,7 @@ static int enter_managed_mem(void)
  */
 int pm_suspend(suspend_state_t state)
 {
+	bool use_s2idle = false;
 	int error;
 
 	if (state <= PM_SUSPEND_ON || state >= PM_SUSPEND_MAX)
@@ -846,8 +854,12 @@ int pm_suspend(suspend_state_t state)
 		if (mutex_trylock(&system_transition_mutex)) {
 			if (s2idle_ops == managed_owner && !suspend_ops &&
 			    pm_test_level == TEST_NONE && !cxl_mem_active())
-				error = managed_owner->suspend_mem(enter_managed_mem);
+				error = managed_owner->suspend_mem(enter_managed_mem, &use_s2idle);
 			mutex_unlock(&system_transition_mutex);
+		}
+		if (!error && use_s2idle) {
+			pr_info("managed deep sleep vetoed, suspending to idle\n");
+			error = enter_state(PM_SUSPEND_TO_IDLE, false);
 		}
 	} else {
 		error = enter_state(state, false);

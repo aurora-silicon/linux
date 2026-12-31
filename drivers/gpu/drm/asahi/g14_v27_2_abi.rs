@@ -421,7 +421,7 @@ pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0xe28, 3),
 ];
 
-/// On G13S with render/compute overlap enabled, the 27.2 compute switch and
+/// With render/compute overlap enabled (G13S and G13C), the 27.2 compute switch and
 /// kill watchdogs tick in milliseconds; raise them to match drm/aurora's G13
 /// limits so 1.5 s dispatches complete beside drawing while staying below the
 /// 5 s host command timeout.

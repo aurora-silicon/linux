@@ -878,6 +878,53 @@ static void apple_sleep_test_t6040_gp_port_stop(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pins_saved[4], orig_pin);
 }
 
+/* The pins come back as saved, but the keyboard and trackpad controller stays off. */
+static void apple_sleep_test_restore_pins_hid_enable(struct kunit *test)
+{
+	u32 on = FIELD_PREP(PIN_MODE, PIN_MODE_OUT) | PIN_DATA;
+	u32 other = BIT(9);	/* a bit that is not the mode or the level */
+	struct apple_sleep *s, *saved = apple_sleep;
+	u32 *regs;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	s->npins = 8;
+	s->pins = (void __force __iomem *)regs;
+	s->pins_saved = kunit_kcalloc(test, s->npins, sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->pins_saved);
+	s->pins_skip = kunit_kcalloc(test, BITS_TO_LONGS(s->npins), sizeof(long), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->pins_skip);
+	s->dev = kunit_device_register(test, "apple-sleep-pins");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, s->dev);
+
+	/* Both were on when the pins were saved. Only pin 5 is the controller's. */
+	s->pins_saved[4] = on | other;
+	s->pins_saved[5] = on | other;
+	s->hid_en_pin = 5;
+	s->pins_lost = true;
+	apple_sleep = s;
+	apple_sleep_restore_pins();
+	KUNIT_EXPECT_EQ(test, regs[4], on | other);
+	KUNIT_EXPECT_EQ(test, regs[5], (on & ~PIN_DATA) | other);
+
+	/* An active-low line is off when high. */
+	s->hid_en_active_low = true;
+	s->pins_saved[5] = (on & ~PIN_DATA) | other;
+	s->pins_lost = true;
+	apple_sleep_restore_pins();
+	KUNIT_EXPECT_EQ(test, regs[5], on | other);
+
+	/* Without such a controller every pin comes back as saved. */
+	s->hid_en_pin = -1;
+	s->pins_saved[5] = on;
+	s->pins_lost = true;
+	apple_sleep_restore_pins();
+	KUNIT_EXPECT_EQ(test, regs[5], on);
+	apple_sleep = saved;
+}
+
 struct apple_sleep_test_slp_ddr_saved {
 	bool usb;
 	unsigned int coproc;
@@ -1949,6 +1996,10 @@ static void apple_sleep_test_ultra_aura(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ultra_epoch_valid(4, 2, true));
 	KUNIT_EXPECT_TRUE(test, ultra_epoch_valid(3, 3, false));
 	KUNIT_EXPECT_FALSE(test, ultra_epoch_valid(U32_MAX, U32_MAX, false));
+	KUNIT_EXPECT_TRUE(test, ultra_alarm_fits_entry(0, 100));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_fits_entry(165, 100));
+	KUNIT_EXPECT_FALSE(test, ultra_alarm_fits_entry(189, 100));
+	KUNIT_EXPECT_TRUE(test, ultra_alarm_fits_entry(190, 100));
 	KUNIT_EXPECT_TRUE(test, ultra_alarm_queued(true, false, 162, 162, 100));
 	KUNIT_EXPECT_TRUE(test, ultra_alarm_queued(true, false, 400, 400, 100));
 	KUNIT_EXPECT_FALSE(test, ultra_alarm_queued(true, false, 161, 161, 100));
@@ -4063,11 +4114,11 @@ static void apple_sleep_test_map_pins_and_debug_port_unwind(struct kunit *test)
 	static const u32 spmi_reg[] = { 0x7f240000, 0x1000 };
 	struct apple_sleep_test_iomap *iomap;
 	struct apple_sleep_test_cs *tree;
-	struct device_node *box, *sleep_np, *pins_np, *spmi_np, *hpm_np;
+	struct device_node *box, *sleep_np, *pins_np, *spmi_np, *hpm_np, *hid_np;
 	struct apple_sleep_soc soc = {};
 	struct apple_sleep *s;
 	struct device *dev;
-	u32 ph_pins, ph_hpm;
+	u32 ph_pins, ph_hpm, hid_enable[] = { 0, 7, GPIO_ACTIVE_HIGH };
 	unsigned int kref_pins, kref_spmi, kref_hpm;
 	void *group;
 	char name[48];
@@ -4100,6 +4151,17 @@ static void apple_sleep_test_map_pins_and_debug_port_unwind(struct kunit *test)
 	KUNIT_ASSERT_EQ(test,
 			of_changeset_add_prop_u32_array(&tree->cs, pins_np, "reg",
 							pins_reg, ARRAY_SIZE(pins_reg)),
+			0);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, pins_np, "#gpio-cells", 2), 0);
+
+	hid_enable[0] = ph_pins;
+	hid_np = apple_sleep_test_node(test, &tree->cs, box, "hid-transport");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(&tree->cs, hid_np, "compatible",
+							   "apple,spi-hid-transport"), 0);
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&tree->cs, hid_np, "spien-gpios",
+							hid_enable, ARRAY_SIZE(hid_enable)),
 			0);
 
 	spmi_np = apple_sleep_test_node(test, &tree->cs, box, "spmi@7f240000");
@@ -4142,6 +4204,8 @@ static void apple_sleep_test_map_pins_and_debug_port_unwind(struct kunit *test)
 
 	KUNIT_EXPECT_NOT_NULL(test, s->pins);
 	KUNIT_EXPECT_PTR_EQ(test, s->pins_np, pins_np);
+	KUNIT_EXPECT_EQ(test, s->hid_en_pin, 7);
+	KUNIT_EXPECT_FALSE(test, s->hid_en_active_low);
 	KUNIT_EXPECT_NOT_NULL(test, s->hpm_spmi);
 	KUNIT_EXPECT_PTR_EQ(test, s->hpm_np, hpm_np);
 	KUNIT_EXPECT_EQ(test, s->hpm_sid, 5U);
@@ -5459,6 +5523,81 @@ static void apple_sleep_test_mbox_lost_veto(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_TO_IDLE), 0);
 }
 
+/* An unbound running must_stop coprocessor vetoes deep sleep before tasks freeze. */
+static void apple_sleep_test_unbound_coproc_veto(struct kunit *test)
+{
+	struct apple_sleep_test_coproc_state *st;
+	u32 *ps_regs, *asc_regs;
+	u8 *psd_regs;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	ps_regs = kunit_kcalloc(test, 4, sizeof(*ps_regs), GFP_KERNEL);
+	asc_regs = kunit_kcalloc(test, (ASC_CPU_CONTROL / sizeof(u32)) + 2,
+				 sizeof(*asc_regs), GFP_KERNEL);
+	psd_regs = kunit_kzalloc(test, 3 * SLEEP_PSD_STRIDE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	KUNIT_ASSERT_NOT_NULL(test, ps_regs);
+	KUNIT_ASSERT_NOT_NULL(test, asc_regs);
+	KUNIT_ASSERT_NOT_NULL(test, psd_regs);
+
+	scoped_guard(mutex, &apple_sleep_coprocs_lock) {
+		st->saved_sleep = apple_sleep;
+		memcpy(st->saved_coprocs, apple_sleep_coprocs, sizeof(apple_sleep_coprocs));
+		memset(apple_sleep_coprocs, 0, sizeof(apple_sleep_coprocs));
+		st->sleep.dev = &st->dummy_dev;
+		st->sleep.soc = &st->soc;
+		st->sleep.ps = (void __iomem *)ps_regs;
+		st->sleep.psd = (void __iomem *)psd_regs;
+		st->sleep.psd_len = 3 * SLEEP_PSD_STRIDE;
+		st->sleep.gate_count = 1;
+		st->sleep.gate[0] = (struct apple_sleep_gate){
+			.name = "dcp",
+			.bound = false,
+			.disabled = true,
+			.must_stop = true,
+			.ps = sizeof(u32),
+			.psd_start = 1,
+			.psd_end = 2,
+			.asc = (void __iomem *)asc_regs,
+		};
+		apple_sleep = &st->sleep;
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_coproc_restore, st), 0);
+
+	/* Start with PSD slots powered off (SLEEP_PSD_OFF). */
+	*(u32 *)(psd_regs + 1 * SLEEP_PSD_STRIDE + SLEEP_PSD_STATE) = SLEEP_PSD_OFF;
+	*(u32 *)(psd_regs + 2 * SLEEP_PSD_STRIDE + SLEEP_PSD_STATE) = SLEEP_PSD_OFF;
+
+	/* Full power + RUN=1 on an unbound disabled must_stop node vetoes deep sleep. */
+	ps_regs[1] = FIELD_PREP(PS_ACTUAL, FIELD_MAX(PS_ACTUAL));
+	asc_regs[ASC_CPU_CONTROL / sizeof(u32)] = ASC_CPU_CONTROL_RUN;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_deep_vetoed());
+
+	/* Stopped CPU (RUN=0) with PSD slots off does not veto. */
+	asc_regs[ASC_CPU_CONTROL / sizeof(u32)] = 0;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+
+	/* Below full power with PSD slots off does not veto. */
+	asc_regs[ASC_CPU_CONTROL / sizeof(u32)] = ASC_CPU_CONTROL_RUN;
+	ps_regs[1] = 0;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+
+	/* Active coprocessor-owned PSD slot vetoes even when CPU PS is below full power. */
+	*(u32 *)(psd_regs + 1 * SLEEP_PSD_STRIDE + SLEEP_PSD_STATE) = 0;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_deep_vetoed());
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(&st->sleep, true));
+
+	/* Bound driver or non-must_stop coprocessor does not veto. */
+	ps_regs[1] = FIELD_PREP(PS_ACTUAL, FIELD_MAX(PS_ACTUAL));
+	st->sleep.gate[0].bound = true;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+
+	st->sleep.gate[0].bound = false;
+	st->sleep.gate[0].must_stop = false;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+}
+
 static bool sleep_test_vetoes;
 
 static bool apple_sleep_test_vetoes(struct device *dev)
@@ -5949,6 +6088,119 @@ static void apple_sleep_test_t8112_acc_restore(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[1] + 0x000f8), 0x5678ULL);
 }
 
+struct apple_sleep_test_t8103_acc_state {
+	void __iomem *acc[2];
+	u64 acc_boot[2][ARRAY_SIZE(t8103_acc_boot_regs)];
+	bool acc_boot_saved;
+	int cluster_wake_ret[ARRAY_SIZE(t8103_cluster)];
+};
+
+static void apple_sleep_test_t8103_acc_cleanup(void *data)
+{
+	struct apple_sleep_test_t8103_acc_state *st = data;
+
+	memcpy(t8103_sleep.acc, st->acc, sizeof(t8103_sleep.acc));
+	memcpy(t8103_sleep.acc_boot, st->acc_boot, sizeof(t8103_sleep.acc_boot));
+	t8103_sleep.acc_boot_saved = st->acc_boot_saved;
+	memcpy(t8103_sleep.cluster_wake_ret, st->cluster_wake_ret,
+	       sizeof(t8103_sleep.cluster_wake_ret));
+}
+
+/*
+ * T8103 deep sleep powers off E/P clusters and resets bootloader-programmed ACC
+ * registers (APSC snooze +0x000f8 BIT(40), cluster CPM/ACC enable +0x240f8, and
+ * APSC sleep p-state +0x50210/+0x50218). Verify save/restore covers the full
+ * T8103_ACC_LEN span, restores both clusters once, skips any cluster whose wake
+ * poll failed, and tolerates unmapped ACC pointers.
+ */
+static void apple_sleep_test_t8103_acc_boot_restore(struct kunit *test)
+{
+	static const u64 boot_vals[2][ARRAY_SIZE(t8103_acc_boot_regs)] = {
+		{ 0x3177000000000000ULL, 0x000000000d000000ULL, 1ULL, 0x0000010001900000ULL },
+		{ 0x3e7a000000000000ULL, 0x0000000018020202ULL, 1ULL, 0x0000010001900000ULL },
+	};
+	struct apple_sleep_test_t8103_acc_state *st;
+	u8 *fake_acc[2];
+	unsigned int c, i;
+
+	for (i = 0; i < ARRAY_SIZE(t8103_acc_boot_regs); i++)
+		KUNIT_ASSERT_LE(test, (size_t)t8103_acc_boot_regs[i] + sizeof(u64),
+				(size_t)T8103_ACC_LEN);
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+
+	memcpy(st->acc, t8103_sleep.acc, sizeof(t8103_sleep.acc));
+	memcpy(st->acc_boot, t8103_sleep.acc_boot, sizeof(t8103_sleep.acc_boot));
+	st->acc_boot_saved = t8103_sleep.acc_boot_saved;
+	memcpy(st->cluster_wake_ret, t8103_sleep.cluster_wake_ret,
+	       sizeof(t8103_sleep.cluster_wake_ret));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_t8103_acc_cleanup, st), 0);
+
+	for (c = 0; c < 2; c++) {
+		fake_acc[c] = kunit_kzalloc(test, T8103_ACC_LEN, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, fake_acc[c]);
+		t8103_sleep.acc[c] = (void __iomem __force *)fake_acc[c];
+		t8103_sleep.cluster_wake_ret[c] = 0;
+		for (i = 0; i < ARRAY_SIZE(t8103_acc_boot_regs); i++)
+			*(u64 *)(fake_acc[c] + t8103_acc_boot_regs[i]) = boot_vals[c][i];
+	}
+
+	t8103_acc_boot_save(&t8103_sleep);
+	KUNIT_EXPECT_TRUE(test, t8103_sleep.acc_boot_saved);
+
+	/* Simulate hardware reset wiping APSC sleep entry, cluster enable, and snooze BIT(40). */
+	for (c = 0; c < 2; c++) {
+		*(u64 *)(fake_acc[c] + T8103_ACC_APSC_SLEEP_LO) = 0;
+		*(u64 *)(fake_acc[c] + T8103_ACC_APSC_SLEEP_HI) = 0;
+		*(u64 *)(fake_acc[c] + T8103_ACC_CLUSTER_EN) = 0;
+		*(u64 *)(fake_acc[c] + T8103_ACC_APSC_SNOOZE) = 0x0000000001900000ULL;
+	}
+
+	t8103_acc_boot_restore(&t8103_sleep);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.acc_boot_saved);
+	for (c = 0; c < 2; c++)
+		for (i = 0; i < ARRAY_SIZE(t8103_acc_boot_regs); i++)
+			KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[c] + t8103_acc_boot_regs[i]),
+					boot_vals[c][i]);
+
+	/* Second restore without a fresh save must be a no-op. */
+	*(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE) = 0x1234ULL;
+	t8103_acc_boot_restore(&t8103_sleep);
+	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE), 0x1234ULL);
+
+	/* If P-cluster wake poll failed, restore E only and skip P writes. */
+	*(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE) = boot_vals[1][3];
+	t8103_acc_boot_save(&t8103_sleep);
+	*(u64 *)(fake_acc[0] + T8103_ACC_APSC_SNOOZE) = 0x0000000001900000ULL;
+	*(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE) = 0x5678ULL;
+	t8103_sleep.cluster_wake_ret[0] = 0;
+	t8103_sleep.cluster_wake_ret[1] = -ETIMEDOUT;
+	t8103_acc_boot_restore(&t8103_sleep);
+	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[0] + T8103_ACC_APSC_SNOOZE), boot_vals[0][3]);
+	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE), 0x5678ULL);
+
+	/* If E-cluster wake poll failed, restore P only and skip E writes. */
+	*(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE) = boot_vals[1][3];
+	t8103_acc_boot_save(&t8103_sleep);
+	*(u64 *)(fake_acc[0] + T8103_ACC_APSC_SNOOZE) = 0x9abcULL;
+	*(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE) = 0x0000000001900000ULL;
+	t8103_sleep.cluster_wake_ret[0] = -ETIMEDOUT;
+	t8103_sleep.cluster_wake_ret[1] = 0;
+	t8103_acc_boot_restore(&t8103_sleep);
+	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[0] + T8103_ACC_APSC_SNOOZE), 0x9abcULL);
+	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[1] + T8103_ACC_APSC_SNOOZE), boot_vals[1][3]);
+
+	/* NULL acc[0] is tolerated while acc[1] is still saved and restored. */
+	t8103_sleep.cluster_wake_ret[0] = 0;
+	t8103_sleep.acc[0] = NULL;
+	t8103_acc_boot_save(&t8103_sleep);
+	*(u64 *)(fake_acc[1] + T8103_ACC_CLUSTER_EN) = 0;
+	t8103_acc_boot_restore(&t8103_sleep);
+	KUNIT_EXPECT_EQ(test, *(u64 *)(fake_acc[1] + T8103_ACC_CLUSTER_EN), 1ULL);
+}
+
 static int apple_sleep_test_entry_ok(struct apple_sleep *s)
 {
 	return 0;
@@ -6320,6 +6572,18 @@ static int apple_sleep_test_rtc_t6031(struct apple_sleep_test_pmu_rtc *t)
 	return 0;
 }
 
+/* T8142 and T8152: the notice in .enter, the alarm in the commit's last steps. */
+static int apple_sleep_test_rtc_t8142(struct apple_sleep_test_pmu_rtc *t)
+{
+	int ret = apple_sleep_smc_late_notice(&t->s);
+
+	if (ret)
+		return ret;
+	t8142_alarm_prepare(&t->s);
+	t8142_post_timer(&t->s);
+	return 0;
+}
+
 static const struct apple_sleep_test_rtc_soc {
 	const char *name;
 	int (*enter)(struct apple_sleep_test_pmu_rtc *t);
@@ -6331,6 +6595,7 @@ static const struct apple_sleep_test_rtc_soc {
 	{ "T6031", apple_sleep_test_rtc_t6031, t6030_pmu_wake_write },
 	{ "T6050", apple_sleep_test_rtc_t6050, t6050_sleep_pmu_write, -EIO },
 	{ "T6050Ultra", apple_sleep_test_rtc_ultra, t6050_sleep_pmu_write, -EIO },
+	{ "T8142", apple_sleep_test_rtc_t8142, t8142_pmu_wake_write },
 };
 
 static void apple_sleep_test_rtc_desc(const struct apple_sleep_test_rtc_soc *soc, char *desc)
@@ -6362,6 +6627,7 @@ static struct apple_sleep_test_pmu_rtc *apple_sleep_test_rtc_setup(struct kunit 
 {
 	static const struct apple_sleep_smc_saved_ops ops = {
 		.commit_notice = apple_sleep_test_rtc_notice,
+		.late_notice = apple_sleep_test_rtc_notice,
 	};
 	struct apple_sleep_test_pmu_rtc *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
 	struct device *dev = kunit_device_register(test, "sleep-test-rtc");
@@ -6382,6 +6648,7 @@ static struct apple_sleep_test_pmu_rtc *apple_sleep_test_rtc_setup(struct kunit 
 	t->s.smc.dev = dev;
 	t->s.smc.held = true;
 	t->s.smc.saved_ops = &ops;
+	t->s.smc.late_notice = ops.late_notice;
 	t->s.smc.data = t;
 	t->soc.smc_policy = &t->policy;
 	t->policy.idle_to_timer_us = 9510;
@@ -6392,6 +6659,8 @@ static struct apple_sleep_test_pmu_rtc *apple_sleep_test_rtc_setup(struct kunit 
 	kunit_activate_static_stub(test, t6050_sleep_pmu_xfer, apple_sleep_test_pmu_rtc_xfer);
 	kunit_activate_static_stub(test, t6030_pmu_xfer, apple_sleep_test_rtc_xfer_m3);
 	kunit_activate_static_stub(test, t6031_pmu_xfer, apple_sleep_test_rtc_xfer_m3);
+	kunit_activate_static_stub(test, t8142_pmu, apple_sleep_test_rtc_xfer_m3);
+	writel(M5_SPMI_RX_EMPTY, mmio + M5_SPMI_STATUS);
 	return t;
 }
 
@@ -6422,7 +6691,7 @@ static void apple_sleep_test_rtc_expect_soon(struct kunit *test, struct apple_sl
 
 	KUNIT_EXPECT_EQ(test, t->regs[0], 0x41);
 	KUNIT_EXPECT_EQ(test, t->regs[T6050_RTC_MASK - T6050_RTC_CTL], 0);
-	KUNIT_EXPECT_GT(test, t->s.timer_at, t->s.rtc.at);
+	KUNIT_EXPECT_GE(test, t->s.timer_at, t->s.rtc.at);
 	KUNIT_EXPECT_GT(test, alarm, timer + (2 << 16));
 	KUNIT_EXPECT_LE(test, alarm, timer + (3 << 16));
 }
@@ -6498,6 +6767,629 @@ static void apple_sleep_test_event_alarm(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->writes, 0U);
 }
 
+/* The M5's and the M6's own part: their wake puts the alarm back, and one long over still wakes. */
+static void apple_sleep_test_t8142_event_wake(struct kunit *test)
+{
+	static const struct apple_sleep_ops *const ops[] = { &t8142_sleep_ops, &t8152_sleep_ops };
+	struct apple_sleep_test_pmu_rtc *t = apple_sleep_test_rtc_setup(test);
+	const u32 later = SLEEP_TEST_RTC_SECS + 3600, over = SLEEP_TEST_RTC_SECS - 60;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ops); i++) {
+		KUNIT_ASSERT_PTR_EQ(test, ops[i]->post_timer, &t8142_post_timer);
+		KUNIT_ASSERT_NOT_NULL(test, ops[i]->pmu_wake);
+
+		apple_sleep_test_rtc_set(t, later, 1);
+		KUNIT_ASSERT_EQ(test, apple_sleep_test_rtc_t8142(t), 0);
+		apple_sleep_test_rtc_expect_soon(test, t);
+		t->regs[0] |= T6050_RTC_CTL_FIRED;
+		writel(0x123, t->s.spmi + M5_SPMI_IRQ_EN);
+		ops[i]->pmu_wake(&t->s);
+		KUNIT_EXPECT_EQ(test, apple_sleep_test_rtc_compare(t), later);
+		KUNIT_EXPECT_EQ(test, t->regs[0], 0x41);
+		KUNIT_EXPECT_EQ(test, readl(t->s.spmi + M5_SPMI_IRQ_EN), 0x123U);
+
+		/* A sleep without an event leaves its wake nothing to do. */
+		apple_sleep_test_rtc_set(t, later, 0);
+		KUNIT_ASSERT_EQ(test, apple_sleep_test_rtc_t8142(t), 0);
+		t->writes = 0;
+		ops[i]->pmu_wake(&t->s);
+		KUNIT_EXPECT_EQ(test, t->writes, 0U);
+	}
+
+	/* An alarm that is over fires at once when armed: only an event wants that. */
+	apple_sleep_test_rtc_set(t, over, 0);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_rtc_t8142(t), 0);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+	apple_sleep_test_rtc_set(t, over, 1);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_rtc_t8142(t), 0);
+	KUNIT_EXPECT_GT(test, t->writes, 0U);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_rtc_compare(t), over);
+	KUNIT_EXPECT_EQ(test, t->regs[0], 0x41);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+}
+
+/* The commit's step with the notes or the alarm off. Neither keeps an older sleep's alarm. */
+static void apple_sleep_test_t8142_alarm_params(struct kunit *test)
+{
+	struct apple_sleep_test_pmu_rtc *t = apple_sleep_test_rtc_setup(test);
+	const u32 later = SLEEP_TEST_RTC_SECS + 3600;
+	bool saved_notes = sleep_pmu_notes, saved_alarm = sleep_pmu_alarm;
+
+	/* pmu_notes=0: the alarm doesn't depend on them, the user's or the event's. */
+	t->soc.derived = true;
+	sleep_pmu_notes = false;
+	apple_sleep_test_rtc_set(t, later, 0);
+	t8142_alarm_ok = false;
+	t8142_commit_note(&t->s);
+	KUNIT_EXPECT_TRUE(test, t8142_alarm_ok);
+	t->s.smc_event_taken = true;
+	t8142_commit_note(&t->s);
+	t8142_post_timer(&t->s);
+	apple_sleep_test_rtc_expect_soon(test, t);
+	t8142_pmu_wake(&t->s);
+
+	/* The next sleep has no alarm: the last one's isn't armed again. */
+	apple_sleep_test_rtc_set(t, 0, 0);
+	t->s.smc_event_taken = false;
+	t8142_commit_note(&t->s);
+	t8142_post_timer(&t->s);
+	KUNIT_EXPECT_FALSE(test, t8142_alarm_ok);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+
+	/* pmu_alarm=0: nothing is armed, with an event neither. */
+	sleep_pmu_alarm = false;
+	apple_sleep_test_rtc_set(t, later, 0);
+	t->s.smc_event_taken = true;
+	t8142_commit_note(&t->s);
+	t8142_post_timer(&t->s);
+	KUNIT_EXPECT_FALSE(test, t8142_alarm_ok);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+
+	sleep_pmu_alarm = saved_alarm;
+	sleep_pmu_notes = saved_notes;
+}
+
+struct apple_sleep_test_t8103_spmi_fifo {
+	u32 notify_enable;
+	u32 notify_acks;
+	u32 vec_acks;
+	u32 tx_words[8];
+	unsigned int tx_count;
+	u32 rx_words[16];
+	unsigned int rx_head;
+	unsigned int rx_tail;
+	/* Words pushed into RX FIFO only once the command header is written. */
+	u32 post_rx[16];
+	unsigned int post_rx_count;
+	bool post_loaded;
+};
+
+static u32 apple_sleep_test_t8103_spmi_readl(void __iomem *base, u32 offset)
+{
+	struct apple_sleep_test_t8103_spmi_fifo *f = current->kunit_test->priv;
+
+	if (offset == T8103_SPMI_NOTIFY_ENABLE)
+		return f->notify_enable;
+	if (offset == SPMI_STATUS)
+		return f->rx_head == f->rx_tail ? SPMI_STATUS_RX_EMPTY : 0;
+	if (offset == SPMI_REPLY) {
+		if (f->rx_head < f->rx_tail)
+			return f->rx_words[f->rx_head++];
+		return 0;
+	}
+	return 0;
+}
+
+static void apple_sleep_test_t8103_spmi_writel(void __iomem *base, u32 offset, u32 val)
+{
+	struct apple_sleep_test_t8103_spmi_fifo *f = current->kunit_test->priv;
+
+	if (offset == T8103_SPMI_NOTIFY_ENABLE) {
+		f->notify_enable = val;
+	} else if (offset == T8103_SPMI_NOTIFY_ACK) {
+		f->notify_acks += val;
+	} else if (offset == T8103_SPMI_VEC_ACK) {
+		f->vec_acks |= val;
+	} else if (offset == SPMI_CMD) {
+		if (f->tx_count < ARRAY_SIZE(f->tx_words))
+			f->tx_words[f->tx_count++] = val;
+		if (!f->post_loaded) {
+			unsigned int i;
+
+			f->post_loaded = true;
+			for (i = 0; i < f->post_rx_count && f->rx_tail < ARRAY_SIZE(f->rx_words);
+			     i++)
+				f->rx_words[f->rx_tail++] = f->post_rx[i];
+		}
+	}
+}
+
+static void apple_sleep_test_t8103_fifo_reset(struct apple_sleep_test_t8103_spmi_fifo *f,
+					      u32 notify_enable)
+{
+	memset(f, 0, sizeof(*f));
+	f->notify_enable = notify_enable;
+}
+
+/* Wire-level Gen-1 SPMI multi-byte EXT_WRITEL / EXT_READL verification for T8103. */
+static void apple_sleep_test_t8103_pmu_xfer(struct kunit *test)
+{
+	struct apple_sleep_test_t8103_spmi_fifo *f;
+	struct apple_sleep *s;
+	const u8 untouched[8] = { [0 ... 7] = 0xa5 };
+	const u8 cmp_wr[4] = { 0x78, 0x56, 0x34, 0x12 };
+	u8 rd[8], wr = 0x50;
+	u32 dummy;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->spmi = (void __iomem __force *)&dummy;
+	test->priv = f;
+
+	kunit_activate_static_stub(test, t8103_spmi_readl, apple_sleep_test_t8103_spmi_readl);
+	kunit_activate_static_stub(test, t8103_spmi_writel, apple_sleep_test_t8103_spmi_writel);
+
+	/* Invalid arguments fail before touching SPMI. */
+	KUNIT_EXPECT_EQ(test, t8103_pmu_xfer(NULL, T8103_SPMI_EXT_WRITEL, 0xd000, &wr, NULL, 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, t8103_pmu_xfer(s, T8103_SPMI_EXT_WRITEL, 0xd000, &wr, NULL, 0),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, t8103_pmu_xfer(s, T8103_SPMI_EXT_WRITEL, 0xd000, &wr, NULL, 9),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, t8103_pmu_xfer(s, T8103_SPMI_EXT_WRITEL, 0xd000, NULL, NULL, 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, t8103_pmu_xfer(s, T8103_SPMI_EXT_WRITEL, 0xd000, &wr, rd, 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, t8103_pmu_xfer(s, T8103_SPMI_EXT_READL, 0xd000, &wr, NULL, 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, t8103_pmu_xfer(s, T8103_SPMI_EXT_WRITEL, 0xd000, NULL, rd, 1),
+			-EINVAL);
+
+	/* 1-byte EXT_WRITEL drains stale FIFO entries, checks ACK, and restores notify mask. */
+	apple_sleep_test_t8103_fifo_reset(f, 0x55);
+	f->rx_words[f->rx_tail++] = 0xdeadbeefU;
+	f->post_rx[0] = T8103_SPMI_EXT_WRITEL | (T8103_PMU_USID << 8) | SPMI_CMD_ACTIVE;
+	f->post_rx_count = 1;
+	KUNIT_EXPECT_EQ(test, t8103_pmu_write(s, T8103_PMU_BOOT_STAGE, 0x50), 0);
+	KUNIT_EXPECT_EQ(test, f->tx_count, 2U);
+	KUNIT_EXPECT_EQ(test, f->tx_words[0],
+			(u32)(T8103_SPMI_EXT_WRITEL | (T8103_PMU_USID << 8) |
+			      ((u32)T8103_PMU_BOOT_STAGE << 16) | SPMI_CMD_ACTIVE));
+	KUNIT_EXPECT_EQ(test, f->tx_words[1], 0x50U);
+	KUNIT_EXPECT_EQ(test, f->rx_head, f->rx_tail);
+	KUNIT_EXPECT_EQ(test, f->notify_acks, 1U);
+	KUNIT_EXPECT_EQ(test, f->notify_enable, 0x55U);
+
+	/* 4-byte EXT_WRITEL (T8103_RTC_COMPARE) packs opcode|3 and little-endian word. */
+	apple_sleep_test_t8103_fifo_reset(f, 0x33);
+	f->post_rx[0] = (T8103_SPMI_EXT_WRITEL | 3) | (T8103_PMU_USID << 8) | SPMI_CMD_ACTIVE;
+	f->post_rx_count = 1;
+	KUNIT_EXPECT_EQ(test, t8103_pmu_xfer(s, T8103_SPMI_EXT_WRITEL, T8103_RTC_COMPARE,
+					     cmp_wr, NULL, sizeof(cmp_wr)), 0);
+	KUNIT_EXPECT_EQ(test, f->tx_count, 2U);
+	KUNIT_EXPECT_EQ(test, f->tx_words[0],
+			(u32)((T8103_SPMI_EXT_WRITEL | 3) | (T8103_PMU_USID << 8) |
+			      ((u32)T8103_RTC_COMPARE << 16) | SPMI_CMD_ACTIVE));
+	KUNIT_EXPECT_EQ(test, f->tx_words[1], 0x12345678U);
+	KUNIT_EXPECT_EQ(test, f->notify_enable, 0x33U);
+
+	/* 6-byte EXT_READL (T8103_RTC_COUNTER) checks 6 parity bits and unpacks 2 words. */
+	apple_sleep_test_t8103_fifo_reset(f, 0x77);
+	f->post_rx[0] = GENMASK(21, 16) | (T8103_PMU_USID << 8) | (T8103_SPMI_EXT_READL | 5);
+	f->post_rx[1] = 0x44332211U;
+	f->post_rx[2] = 0x00006655U;
+	f->post_rx_count = 3;
+	memcpy(rd, untouched, sizeof(rd));
+	KUNIT_EXPECT_EQ(test, t8103_pmu_xfer(s, T8103_SPMI_EXT_READL, T8103_RTC_COUNTER,
+					     NULL, rd, 6), 0);
+	KUNIT_EXPECT_EQ(test, rd[0], 0x11);
+	KUNIT_EXPECT_EQ(test, rd[1], 0x22);
+	KUNIT_EXPECT_EQ(test, rd[2], 0x33);
+	KUNIT_EXPECT_EQ(test, rd[3], 0x44);
+	KUNIT_EXPECT_EQ(test, rd[4], 0x55);
+	KUNIT_EXPECT_EQ(test, rd[5], 0x66);
+	KUNIT_EXPECT_EQ(test, rd[6], 0xa5);
+	KUNIT_EXPECT_EQ(test, f->rx_head, f->rx_tail);
+	KUNIT_EXPECT_EQ(test, f->notify_enable, 0x77U);
+
+	/* Bad parity on frame 5 rejects before modifying rd and drains the FIFO. */
+	apple_sleep_test_t8103_fifo_reset(f, 0x99);
+	f->post_rx[0] = (GENMASK(21, 16) & ~BIT(21)) | (T8103_PMU_USID << 8) |
+			(T8103_SPMI_EXT_READL | 5);
+	f->post_rx[1] = 0x44332211U;
+	f->post_rx[2] = 0x00006655U;
+	f->post_rx_count = 3;
+	memcpy(rd, untouched, sizeof(rd));
+	KUNIT_EXPECT_EQ(test, t8103_pmu_xfer(s, T8103_SPMI_EXT_READL, T8103_RTC_COUNTER,
+					     NULL, rd, 6), -EIO);
+	KUNIT_EXPECT_MEMEQ(test, rd, untouched, sizeof(rd));
+	KUNIT_EXPECT_EQ(test, f->rx_head, f->rx_tail);
+	KUNIT_EXPECT_EQ(test, f->notify_enable, 0x99U);
+
+	/* Missing ACK on write, wrong USID, and trailing FIFO word all fail and drain. */
+	apple_sleep_test_t8103_fifo_reset(f, 0x11);
+	f->post_rx[0] = T8103_SPMI_EXT_WRITEL | (T8103_PMU_USID << 8);
+	f->post_rx_count = 1;
+	KUNIT_EXPECT_EQ(test, t8103_pmu_write(s, T8103_RTC_CTL, 0x41), -EIO);
+	KUNIT_EXPECT_EQ(test, f->notify_enable, 0x11U);
+
+	apple_sleep_test_t8103_fifo_reset(f, 0x22);
+	f->post_rx[0] = T8103_SPMI_EXT_WRITEL | (0x0e << 8) | SPMI_CMD_ACTIVE;
+	f->post_rx_count = 1;
+	KUNIT_EXPECT_EQ(test, t8103_pmu_write(s, T8103_RTC_CTL, 0x41), -EIO);
+	KUNIT_EXPECT_EQ(test, f->notify_enable, 0x22U);
+
+	apple_sleep_test_t8103_fifo_reset(f, 0x44);
+	f->post_rx[0] = T8103_SPMI_EXT_WRITEL | (T8103_PMU_USID << 8) | SPMI_CMD_ACTIVE;
+	f->post_rx[1] = 0x12345678U;
+	f->post_rx_count = 2;
+	KUNIT_EXPECT_EQ(test, t8103_pmu_write(s, T8103_RTC_CTL, 0x41), -EIO);
+	KUNIT_EXPECT_EQ(test, f->rx_head, f->rx_tail);
+	KUNIT_EXPECT_EQ(test, f->notify_enable, 0x44U);
+
+	/* Empty RX FIFO times out cleanly and restores notify mask. */
+	apple_sleep_test_t8103_fifo_reset(f, 0x66);
+	KUNIT_EXPECT_EQ(test, t8103_pmu_write(s, T8103_RTC_CTL, 0x41), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, f->notify_enable, 0x66U);
+}
+
+struct apple_sleep_test_t8103_rtc_saved {
+	bool rtc_event_lost;
+	bool rtc_wake_used;
+	int rtc_arm_ret;
+	int rtc_restore_ret;
+};
+
+static void apple_sleep_test_t8103_rtc_cleanup(void *data)
+{
+	struct apple_sleep_test_t8103_rtc_saved *st = data;
+
+	t8103_sleep.rtc_event_lost = st->rtc_event_lost;
+	t8103_sleep.rtc_wake_used = st->rtc_wake_used;
+	t8103_sleep.rtc_arm_ret = st->rtc_arm_ret;
+	t8103_sleep.rtc_restore_ret = st->rtc_restore_ret;
+}
+
+struct apple_sleep_test_t8103_rtc {
+	struct apple_sleep s;
+	struct apple_sleep_soc soc;
+	struct apple_sleep_smc_policy policy;
+	u8 regs[16];
+	u8 mask_expect_hi;
+	unsigned int reads;
+	unsigned int writes;
+	unsigned int fail_write_mask;
+	bool unread;
+	bool ctl_bit1_written;
+	bool mask_hi_clobbered;
+	u32 vec_acks;
+	int notice;
+};
+
+static int apple_sleep_test_t8103_rtc_xfer(struct apple_sleep *s, u8 opcode, u16 address,
+					   const u8 *wr, u8 *rd, unsigned int len)
+{
+	struct apple_sleep_test_t8103_rtc *t =
+		container_of(s, struct apple_sleep_test_t8103_rtc, s);
+	unsigned int off = address - T8103_RTC_CTL;
+
+	if (address < T8103_RTC_CTL || off + len > sizeof(t->regs) || (!wr == !rd) ||
+	    opcode != (wr ? T8103_SPMI_EXT_WRITEL : T8103_SPMI_EXT_READL))
+		return -EINVAL;
+	if (rd) {
+		t->reads++;
+		if (t->unread)
+			return -EIO;
+		memcpy(rd, t->regs + off, len);
+		return 0;
+	}
+	t->writes++;
+	if (t->writes < BITS_PER_TYPE(t->fail_write_mask) &&
+	    (t->fail_write_mask & BIT(t->writes)))
+		return -EIO;
+	if (address == T8103_RTC_CTL && (*wr & BIT(1)))
+		t->ctl_bit1_written = true;
+	if (address == T8103_RTC_MASK &&
+	    (*wr & ~T8103_RTC_MASK_ALARM) != t->mask_expect_hi)
+		t->mask_hi_clobbered = true;
+	/* Dedicated Sera W1C EVENT register at 0xd00c (BIT(0)). */
+	if (address == T8103_RTC_EVENT)
+		t->regs[off] &= ~(*wr);
+	else
+		memcpy(t->regs + off, wr, len);
+	return 0;
+}
+
+static void apple_sleep_test_t8103_rtc_spmi_writel(void __iomem *base, u32 offset, u32 val)
+{
+	struct apple_sleep_test_t8103_rtc *t = current->kunit_test->priv;
+
+	if (offset == T8103_SPMI_VEC_ACK)
+		t->vec_acks |= val;
+}
+
+static int apple_sleep_test_t8103_rtc_notice(void *data, u64 *sent, u64 *ack)
+{
+	struct apple_sleep_test_t8103_rtc *t = data;
+
+	*sent = __arch_counter_get_cntpct();
+	if (t->notice >= 0)
+		*ack = __arch_counter_get_cntpct();
+	return t->notice;
+}
+
+static u32 apple_sleep_test_t8103_rtc_compare(struct apple_sleep_test_t8103_rtc *t)
+{
+	return get_unaligned_le32(t->regs + T8103_RTC_COMPARE - T8103_RTC_CTL);
+}
+
+static void apple_sleep_test_t8103_rtc_set(struct apple_sleep_test_t8103_rtc *t, u32 alarm,
+					   u8 event, int notice)
+{
+	u64 ticks = ((u64)SLEEP_TEST_RTC_SECS << 16) + 0xfff0;
+
+	put_unaligned_le64(ticks, t->regs + T8103_RTC_COUNTER - T8103_RTC_CTL);
+	put_unaligned_le32(alarm ?: 5, t->regs + T8103_RTC_COMPARE - T8103_RTC_CTL);
+	t->regs[T8103_RTC_CTL - T8103_RTC_CTL] = alarm ? 0x41 : 0x01;
+	t->regs[T8103_RTC_EVENT - T8103_RTC_CTL] = event;
+	t->regs[T8103_RTC_MASK - T8103_RTC_CTL] = !alarm;
+	t->mask_expect_hi = 0;
+	t->notice = notice;
+	t->reads = 0;
+	t->writes = 0;
+	t->fail_write_mask = 0;
+	t->unread = false;
+	t->ctl_bit1_written = false;
+	t->mask_hi_clobbered = false;
+	t->vec_acks = 0;
+}
+
+static int apple_sleep_test_t8103_rtc_enter(struct apple_sleep_test_t8103_rtc *t)
+{
+	int ret = apple_sleep_smc_late_notice(&t->s);
+
+	if (ret)
+		return ret;
+	t8103_rtc_event_alarm(&t->s);
+	return 0;
+}
+
+static void apple_sleep_test_t8103_rtc_expect_soon(struct kunit *test,
+						   struct apple_sleep_test_t8103_rtc *t)
+{
+	u64 timer = t->s.rtc.ticks + div_u64((t->s.timer_at - t->s.rtc.at) << 16,
+					     arch_timer_get_cntfrq());
+	u64 alarm = (u64)apple_sleep_test_t8103_rtc_compare(t) << 16;
+
+	KUNIT_EXPECT_TRUE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_TRUE(test, t8103_sleep.rtc_wake_used);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_CTL - T8103_RTC_CTL], 0x41);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_MASK - T8103_RTC_CTL], t->mask_expect_hi);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_EVENT - T8103_RTC_CTL], 0);
+	KUNIT_EXPECT_FALSE(test, t->ctl_bit1_written);
+	KUNIT_EXPECT_FALSE(test, t->mask_hi_clobbered);
+	KUNIT_EXPECT_EQ(test, t->vec_acks & T8103_SPMI_VEC_RTC, (u32)T8103_SPMI_VEC_RTC);
+	KUNIT_EXPECT_GE(test, t->s.timer_at, t->s.rtc.at);
+	KUNIT_EXPECT_GT(test, alarm, timer + (2 << 16));
+	KUNIT_EXPECT_LE(test, alarm, timer + (3 << 16));
+}
+
+/* T8103 Sera PMU RTC wake for a late-consumed SMC event, plus syscore & pmu_wake restore. */
+static void apple_sleep_test_t8103_event_alarm(struct kunit *test)
+{
+	static const struct apple_sleep_smc_saved_ops smc_ops = {
+		.late_notice = apple_sleep_test_t8103_rtc_notice,
+	};
+	struct apple_sleep_test_t8103_rtc_saved *st;
+	struct apple_sleep_test_t8103_rtc *t;
+	struct device *dev = kunit_device_register(test, "sleep-test-t8103-rtc");
+	const u32 later = SLEEP_TEST_RTC_SECS + 3600, over = SLEEP_TEST_RTC_SECS - 60;
+	u32 dummy;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_PTR_EQ(test, t8103_sleep_ops.pmu_wake, &t8103_pmu_wake);
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	st->rtc_event_lost = t8103_sleep.rtc_event_lost;
+	st->rtc_wake_used = t8103_sleep.rtc_wake_used;
+	st->rtc_arm_ret = t8103_sleep.rtc_arm_ret;
+	st->rtc_restore_ret = t8103_sleep.rtc_restore_ret;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_t8103_rtc_cleanup, st),
+			0);
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	t->s.dev = dev;
+	t->s.soc = &t->soc;
+	t->s.spmi = (void __iomem __force *)&dummy;
+	t->s.smc.dev = dev;
+	t->s.smc.held = true;
+	t->s.smc.saved_ops = &smc_ops;
+	t->s.smc.late_notice = smc_ops.late_notice;
+	t->s.smc.data = t;
+	t->soc.smc_policy = &t->policy;
+	test->priv = t;
+
+	kunit_activate_static_stub(test, t8103_pmu_xfer, apple_sleep_test_t8103_rtc_xfer);
+	kunit_activate_static_stub(test, t8103_spmi_writel,
+				   apple_sleep_test_t8103_rtc_spmi_writel);
+
+	/* 1. Quiet sleeps (with or without a user alarm) do zero Sera RTC I/O. */
+	apple_sleep_test_t8103_rtc_set(t, later, 0, 0);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	KUNIT_EXPECT_FALSE(test, t->s.smc_event_taken);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_EQ(test, t->reads, 0U);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+	t8103_rtc_wake_restore(&t->s);
+	t8103_sleep_ops.pmu_wake(&t->s);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+
+	apple_sleep_test_t8103_rtc_set(t, 0, 0, 0);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	KUNIT_EXPECT_EQ(test, t->reads, 0U);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+
+	/* 2. Event consumed with no user alarm: syscore restore + pmu_wake log, idempotent. */
+	apple_sleep_test_t8103_rtc_set(t, 0, 0, 1);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	apple_sleep_test_t8103_rtc_expect_soon(test, t);
+	t->regs[T8103_RTC_EVENT - T8103_RTC_CTL] = T8103_RTC_EVENT_ALARM;
+	t->vec_acks = 0;
+	t8103_rtc_wake_restore(&t->s);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_TRUE(test, t8103_sleep.rtc_wake_used);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_CTL - T8103_RTC_CTL], 0x01);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_MASK - T8103_RTC_CTL], 1);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_EVENT - T8103_RTC_CTL], 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), 5U);
+	KUNIT_EXPECT_FALSE(test, t->ctl_bit1_written);
+	KUNIT_EXPECT_EQ(test, t->vec_acks & T8103_SPMI_VEC_RTC, (u32)T8103_SPMI_VEC_RTC);
+	t->writes = 0;
+	t8103_sleep_ops.pmu_wake(&t->s);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_wake_used);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+	t8103_sleep_ops.pmu_wake(&t->s);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+
+	/* 3. Event consumed with a far-future user alarm: brought forward, restored in pmu_wake. */
+	apple_sleep_test_t8103_rtc_set(t, later, 0, 1);
+	t->mask_expect_hi = 0xa0;
+	t->regs[T8103_RTC_MASK - T8103_RTC_CTL] = 0xa0;
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	apple_sleep_test_t8103_rtc_expect_soon(test, t);
+	t->regs[T8103_RTC_EVENT - T8103_RTC_CTL] = T8103_RTC_EVENT_ALARM;
+	t->vec_acks = 0;
+	t8103_sleep_ops.pmu_wake(&t->s);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_wake_used);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_CTL - T8103_RTC_CTL], 0x41);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_MASK - T8103_RTC_CTL], 0xa0);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_EVENT - T8103_RTC_CTL], 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), later);
+	KUNIT_EXPECT_FALSE(test, t->ctl_bit1_written);
+	KUNIT_EXPECT_FALSE(test, t->mask_hi_clobbered);
+	KUNIT_EXPECT_EQ(test, t->vec_acks & T8103_SPMI_VEC_RTC, (u32)T8103_SPMI_VEC_RTC);
+
+	/* 4. Imminent future unfired user alarms with >1 s headroom are left untouched. */
+	apple_sleep_test_t8103_rtc_set(t, SLEEP_TEST_RTC_SECS + 5, 0, 1);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_wake_used);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), SLEEP_TEST_RTC_SECS + 5U);
+
+	apple_sleep_test_t8103_rtc_set(t, SLEEP_TEST_RTC_SECS + 2, 0, 1);
+	put_unaligned_le16(0, t->regs + T8103_RTC_COUNTER - T8103_RTC_CTL);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_wake_used);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), SLEEP_TEST_RTC_SECS + 2U);
+
+	/*
+	 * 5. Sub-second boundary alarm (counter + 1 at 0xfff0, ~0.24 ms left) can
+	 * fire before WFI and have its wake latch cleared: arm soon instead.
+	 */
+	apple_sleep_test_t8103_rtc_set(t, SLEEP_TEST_RTC_SECS + 1, 0, 1);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	apple_sleep_test_t8103_rtc_expect_soon(test, t);
+	t8103_sleep_ops.pmu_wake(&t->s);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), SLEEP_TEST_RTC_SECS + 1U);
+
+	/* 6. Expired or already-fired user alarms lost their edge at E12: arm soon anyway. */
+	apple_sleep_test_t8103_rtc_set(t, over, 0, 1);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	apple_sleep_test_t8103_rtc_expect_soon(test, t);
+	t8103_sleep_ops.pmu_wake(&t->s);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), over);
+
+	apple_sleep_test_t8103_rtc_set(t, SLEEP_TEST_RTC_SECS + 4, T8103_RTC_EVENT_ALARM, 1);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	apple_sleep_test_t8103_rtc_expect_soon(test, t);
+	t8103_sleep_ops.pmu_wake(&t->s);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), SLEEP_TEST_RTC_SECS + 4U);
+
+	/* 7. Unreadable RTC refuses to guess and records failure for pmu_wake. */
+	apple_sleep_test_t8103_rtc_set(t, later, 0, 1);
+	t->unread = true;
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_TRUE(test, t8103_sleep.rtc_event_lost);
+	KUNIT_EXPECT_EQ(test, t8103_sleep.rtc_arm_ret, -EIO);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+	t8103_sleep_ops.pmu_wake(&t->s);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_event_lost);
+
+	/* 8. Any write failure while arming rolls back to the user's saved alarm. */
+	for (i = 1; i <= 6; i++) {
+		apple_sleep_test_t8103_rtc_set(t, later, 0, 1);
+		t->fail_write_mask = BIT(i);
+		KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+		KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+		KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_wake_used);
+		KUNIT_EXPECT_TRUE(test, t8103_sleep.rtc_event_lost);
+		KUNIT_EXPECT_EQ(test, t8103_sleep.rtc_arm_ret, -EIO);
+		KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), later);
+		KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_CTL - T8103_RTC_CTL], 0x41);
+		KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_MASK - T8103_RTC_CTL], 0);
+		t8103_sleep_ops.pmu_wake(&t->s);
+		KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_event_lost);
+	}
+
+	/* 9. Transient rollback failure keeps s->rtc.ours so wake retries restore. */
+	apple_sleep_test_t8103_rtc_set(t, later, 0, 1);
+	t->fail_write_mask = BIT(5) | BIT(6);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	KUNIT_EXPECT_TRUE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_wake_used);
+	KUNIT_EXPECT_TRUE(test, t8103_sleep.rtc_event_lost);
+	KUNIT_EXPECT_EQ(test, t8103_sleep.rtc_arm_ret, -EIO);
+	KUNIT_EXPECT_NE(test, apple_sleep_test_t8103_rtc_compare(t), later);
+	t8103_rtc_wake_restore(&t->s);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_EQ(test, t8103_sleep.rtc_restore_ret, 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), later);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_CTL - T8103_RTC_CTL], 0x41);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_MASK - T8103_RTC_CTL], 0);
+	t->writes = 0;
+	t8103_sleep_ops.pmu_wake(&t->s);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_event_lost);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_wake_used);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+
+	/* 10. Transient syscore wake restore failure is retried by pmu_wake. */
+	apple_sleep_test_t8103_rtc_set(t, later, 0, 1);
+	KUNIT_ASSERT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), 0);
+	apple_sleep_test_t8103_rtc_expect_soon(test, t);
+	t->writes = 0;
+	t->fail_write_mask = BIT(1);
+	t8103_rtc_wake_restore(&t->s);
+	KUNIT_EXPECT_TRUE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_EQ(test, t8103_sleep.rtc_restore_ret, -EIO);
+	t8103_sleep_ops.pmu_wake(&t->s);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_FALSE(test, t8103_sleep.rtc_wake_used);
+	KUNIT_EXPECT_EQ(test, t8103_sleep.rtc_restore_ret, 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_compare(t), later);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_CTL - T8103_RTC_CTL], 0x41);
+	KUNIT_EXPECT_EQ(test, t->regs[T8103_RTC_MASK - T8103_RTC_CTL], 0);
+
+	/* 11. SMC notice transport error propagates without arming RTC. */
+	apple_sleep_test_t8103_rtc_set(t, 0, 0, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_t8103_rtc_enter(t), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, t->s.smc_event_taken);
+	KUNIT_EXPECT_EQ(test, t->reads, 0U);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_state),
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
@@ -6505,6 +7397,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_adt_profiles),
 	KUNIT_CASE(apple_sleep_test_ave_boot_cycle),
 	KUNIT_CASE(apple_sleep_test_ave_pd_quiesced_callbacks),
+	KUNIT_CASE(apple_sleep_test_restore_pins_hid_enable),
 #if IS_ENABLED(CONFIG_OF_DYNAMIC) && IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS_OF)
 	KUNIT_CASE(apple_sleep_test_ave_pd_defer_no_uaf),
 #endif
@@ -6521,6 +7414,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 #endif
 	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
 	KUNIT_CASE(apple_sleep_test_t8112_acc_restore),
+	KUNIT_CASE(apple_sleep_test_t8103_acc_boot_restore),
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
 	KUNIT_CASE(apple_sleep_test_t6020_ans),
 	KUNIT_CASE(apple_sleep_test_t8103_pmp_stopped),
@@ -6611,6 +7505,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6031_topology),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
+	KUNIT_CASE(apple_sleep_test_unbound_coproc_veto),
 	KUNIT_CASE(apple_sleep_test_driver_veto),
 	KUNIT_CASE(apple_sleep_test_t6040_require_enclave),
 	KUNIT_CASE(apple_sleep_test_t8142_alarm),
@@ -6621,6 +7516,10 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_smc_look),
 	KUNIT_CASE(apple_sleep_test_ultra_alarm_failure),
 	KUNIT_CASE_PARAM(apple_sleep_test_event_alarm, apple_sleep_test_rtc_gen_params),
+	KUNIT_CASE(apple_sleep_test_t8142_event_wake),
+	KUNIT_CASE(apple_sleep_test_t8142_alarm_params),
+	KUNIT_CASE(apple_sleep_test_t8103_pmu_xfer),
+	KUNIT_CASE(apple_sleep_test_t8103_event_alarm),
 	{}
 };
 

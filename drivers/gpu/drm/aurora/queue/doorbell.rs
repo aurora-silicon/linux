@@ -26,6 +26,7 @@ pub(crate) struct DeferredDoorbell<H> {
     pub(super) hold: Option<H>,
     pub(super) classic_mask: u8,
     pub(super) classic_hold: Option<H>,
+    pub(super) rings: u32,
 }
 
 impl<H> DeferredDoorbell<H> {
@@ -36,9 +37,12 @@ impl<H> DeferredDoorbell<H> {
             hold: None,
             classic_mask: 0,
             classic_hold: None,
+            rings: 0,
         }
     }
     pub(crate) fn is_pending(&self) -> bool { self.pending_len != 0 || self.classic_mask != 0 }
+    pub(crate) const fn rings(&self) -> u32 { self.rings }
+    pub(crate) fn note_hw_ring(&mut self) { self.rings = self.rings.wrapping_add(1); }
     pub(crate) fn has_classic_hold(&self) -> bool { self.classic_hold.is_some() }
     pub(crate) fn hold_classic(&mut self, hold: Option<H>) {
         if self.classic_hold.is_none() { self.classic_hold = hold; }
@@ -79,6 +83,7 @@ impl<H> DeferredDoorbell<H> {
                     self.flush(&mut ring)
                 } else {
                     let mut res = self.flush(&mut ring);
+                    self.rings = self.rings.wrapping_add(1);
                     if let Err(e) = ring(key) {
                         if res.is_ok() {
                             res = Err(e);
@@ -95,6 +100,7 @@ impl<H> DeferredDoorbell<H> {
         let hold = self.hold.take();
         let mut res = Ok(());
         for key in keys.into_iter().take(len).flatten() {
+            self.rings = self.rings.wrapping_add(1);
             if let Err(e) = ring(key) {
                 if res.is_ok() {
                     res = Err(e);
@@ -120,10 +126,12 @@ impl<H> DeferredDoorbell<H> {
         // Preserve FS-before-TA ordering when TA rings immediately after a deferred FS.
         if ch == 0 && (self.classic_mask & (1u8 << 1)) != 0 {
             self.classic_mask &= !(1u8 << 1);
+            self.rings = self.rings.wrapping_add(1);
             res = ring(1);
         }
         self.classic_mask &= !(1u8 << ch);
         if res.is_ok() {
+            self.rings = self.rings.wrapping_add(1);
             res = ring(ch);
         }
         if self.classic_mask == 0 {
@@ -142,6 +150,7 @@ impl<H> DeferredDoorbell<H> {
         // Ring FS (1) before TA (0) so FS barriers are armed before TA starts, then Compute (2).
         for ch in [1u32, 0u32, 2u32] {
             if (mask & (1u8 << ch)) != 0 {
+                self.rings = self.rings.wrapping_add(1);
                 if let Err(e) = ring(ch) {
                     if res.is_ok() { res = Err(e); }
                 }
@@ -186,6 +195,40 @@ pub(crate) const fn sksm_compute_cfg_identity_update(
         true
     } else {
         is_first || needs_reconfig
+    }
+}
+
+/// Compute work-slot `first` and updated `started` ring mask for `prio`.
+/// M5 tracks only the active priority ring so switching `prio A -> B -> A`
+/// re-signals activation on return to `A`; older SKSM keeps the visited set.
+#[inline]
+pub(crate) const fn sksm_work_ring_activation(started: u8, prio: u8, is_m5: bool) -> (bool, u8) {
+    let ring = 1u8 << (prio & 3);
+    let first = (started & ring) == 0;
+    let next = if is_m5 { ring } else { started | ring };
+    (first, next)
+}
+
+/// Whether an M5 compute host-port transaction must rewrite the KSM queue
+/// configuration before advancing.
+#[inline]
+pub(crate) const fn m5_compute_ksm_configure(
+    is_first: bool, sleep_reconfig: bool, work_first: bool, registered: Option<u8>, prio: u8,
+) -> bool {
+    let matches = match registered {
+        Some(p) => p == prio,
+        None => false,
+    };
+    is_first || sleep_reconfig || work_first || !matches
+}
+
+/// Whether an M5 render pair KSM configuration rewrite must invalidate a
+/// prior priority registration (`0x21080`/`0x21078`) before programming `prio`.
+#[inline]
+pub(crate) const fn m5_render_ksm_invalidate(registered: Option<u8>, prio: u8) -> bool {
+    match registered {
+        Some(p) => p != prio,
+        None => false,
     }
 }
 
@@ -439,6 +482,8 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
             || self.classic_render_pending.is_some()
             || self.classic_compute_pending.is_some()
     }
+    pub(crate) const fn rings(&self) -> u32 { self.state.rings() }
+    pub(crate) fn note_hw_ring(&mut self) { self.state.note_hw_ring(); }
     pub(crate) fn has_classic_render_pending(&self) -> bool {
         self.classic_render_pending.is_some()
     }
@@ -678,10 +723,13 @@ impl<'a> DoorbellPort for &'a Firmware {
 pub(super) type KickDoorbells<'a> = DoorbellBatch<&'a Firmware>;
 
 impl<'a> DoorbellBatch<&'a Firmware> {
-    pub(super) fn kick_gate(&mut self, from_kick: bool) -> Result<Option<KickGateGuard<'a>>> {
+    pub(super) fn kick_gate_with(
+        &mut self, from_kick: bool, before_flush: impl FnOnce(),
+    ) -> Result<Option<KickGateGuard<'a>>> {
         let fw: &'a Firmware = self.port;
         if self.is_pending() {
             if let Some(gate) = fw.kick_gate(true)? { return Ok(Some(gate)); }
+            before_flush();
             self.flush();
         }
         fw.kick_gate(from_kick)

@@ -100,6 +100,7 @@ struct apple_sleep_smc_saved_ops {
 	 * more, so the sleep driver has to.
 	 */
 	int (*commit_notice)(void *data, u64 *sent, u64 *ack);
+	/* Without a .commit_notice, 1 means the same here. */
 	int (*late_notice)(void *data, u64 *sent, u64 *ack);
 	int (*end)(void *data);
 	/*

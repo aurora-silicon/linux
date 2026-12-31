@@ -10,6 +10,9 @@ pub(crate) struct ClassicPower {
     pub(super) sksm_clpc_deadline_ns: Option<u64>,
     pub(super) effective: u32,
     pub(super) ready: bool,
+    /// The cooling device was last told the GPU is busy: a drain must schedule a service
+    /// pass so it sees the engine go idle (drm/asahi g16 `Cooling::load_active`).
+    pub(super) cooling_load_active: bool,
 }
 
 /// Task-context Classic thermal cooling / backstop telemetry state. Serialized under its own
@@ -171,6 +174,7 @@ pub(crate) struct M5ThermalState {
     was_clamped: bool,
     pub(crate) fans_active: bool,
     pub(crate) fans_profile: Option<M5PowerProfile>,
+    pub(crate) fans_offset_mc: u32,
     last_profile: M5PowerProfile,
 }
 
@@ -217,7 +221,7 @@ impl M5ThermalState {
             rise_avg_mc_per_s: Self::RISE_UNKNOWN_MC_PER_S,
             recent_power_mw: [0; Self::POWER_SAMPLES], power_index: 0, last_step_ns: 0,
             target_offset_mc: 0, target_offset_ns: 0, was_clamped: false, fans_active: false,
-            fans_profile: None, last_profile: M5PowerProfile::Balanced,
+            fans_profile: None, fans_offset_mc: 0, last_profile: M5PowerProfile::Balanced,
         }
     }
 
@@ -264,12 +268,20 @@ impl M5ThermalState {
         }
     }
 
-    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    pub(crate) const fn desired_fan_target_offset_mc(&self, fans_managed: bool, idle: bool) -> u32 {
+        if fans_managed && !idle && self.target_offset_mc > 0 {
+            self.target_offset_mc as u32
+        } else {
+            0
+        }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) const fn converged_mw(&self) -> i64 {
         self.converged_mw
     }
 
-    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) const fn ceiling_mw(&self) -> i64 {
         self.ceiling_mw
     }
@@ -291,8 +303,8 @@ impl M5ThermalState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
         &mut self, target_mc: Option<i32>, live_budget_mw: u32, fallback_max_mw: u32, power_mw: u32,
-        clamped: bool, cap_mw: u32, profile: M5PowerProfile, temp_mc: Option<i32>, idle: bool,
-        now_ns: u64,
+        clamped: bool, cap_mw: u32, profile: M5PowerProfile, temp_mc: Option<i32>,
+        fans_managed: bool, idle: bool, now_ns: u64,
     ) -> (Option<u32>, Option<M5FanRequest>) {
         let Some(base_target_mc) = (!idle).then_some(target_mc).flatten() else {
             self.last_step_ns = now_ns;
@@ -345,16 +357,20 @@ impl M5ThermalState {
         let fan_start_mc = Self::fan_start_mc(profile, target);
         let fan_release_mc = fan_start_mc.saturating_sub(Self::FAN_RELEASE_HYST_MC);
         let profile_changed = self.fans_active && self.fans_profile != Some(profile);
-        let fan_req = match temp_mc {
-            Some(temp) => match Self::fan_curve_permille(profile, target, temp) {
-                Some(permille) => Some(M5FanRequest { permille, immediate: profile_changed }),
-                None if self.fans_active && (temp < fan_release_mc || profile_changed) => {
-                    Some(M5FanRequest { permille: 0, immediate: true })
-                }
+        let fan_req = if fans_managed {
+            self.fans_active.then_some(M5FanRequest { permille: 0, immediate: true })
+        } else {
+            match temp_mc {
+                Some(temp) => match Self::fan_curve_permille(profile, target, temp) {
+                    Some(permille) => Some(M5FanRequest { permille, immediate: profile_changed }),
+                    None if self.fans_active && (temp < fan_release_mc || profile_changed) => {
+                        Some(M5FanRequest { permille: 0, immediate: true })
+                    }
+                    None => None,
+                },
+                None if self.fans_active => Some(M5FanRequest { permille: 0, immediate: true }),
                 None => None,
-            },
-            None if self.fans_active => Some(M5FanRequest { permille: 0, immediate: true }),
-            None => None,
+            }
         };
         if self.max_mw == 0 {
             self.active = false;
@@ -484,11 +500,17 @@ pub(crate) fn m5_history_slot(
 }
 
 pub(crate) const fn sksm_ring_ptes(spec: &ChipSpec) -> (u64, u64) {
-    if spec.is_sksm_v26b123() {
-        (PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW)
-    } else if spec.is_m5_family() {
+    if spec.is_m5_family() {
         (PTE_FW_CACHED_RW, PTE_GPU_FW_SHARED_RW)
     } else { (PTE_FW_CACHED_RW, PTE_FW_CACHED_RW) }
+}
+
+pub(crate) const fn sksm_work_ring_pte(spec: &ChipSpec) -> u64 {
+    if spec.is_m5_family() {
+        PTE_FW_SHARED_RW
+    } else {
+        PTE_FW_CACHED_RW
+    }
 }
 
 /// PMGR automatic PM on the GFX domain, for a firmware that gates the GPU through it
@@ -783,10 +805,18 @@ impl Firmware {
         }
         let mut c = self.classic_cooling.lock();
         let (ready, was_busy) = {
-            let p = self.classic_power.lock();
+            let mut p = self.classic_power.lock();
+            if !p.ready {
+                /* Not started, or fail-stopped (`floor_classic_power()` queues this pass):
+                 * the GPU draws no power the thermal governor should count. */
+                p.cooling_load_active = false;
+            }
             (p.ready, p.gov.is_busy())
         };
-        if !ready { return; }
+        if !ready {
+            shim::cooling_clear_load(c.cooling);
+            return;
+        }
         let force_sample = !publishing && core::mem::take(&mut c.force_sample);
         let cooling_now = crate::fence::now_ns();
         let (has_cooling, cooling_level, cooling_due_ns, idle_poll_ns) = if c.cooling.is_null() {
@@ -873,6 +903,13 @@ impl Firmware {
                 p.clpc_busy.on_service(now, busy)
             };
             let is_busy_after = p.gov.is_busy();
+            if has_cooling {
+                /* After `busy(now)`, so an idle-to-busy publication reports the GPU active,
+                 * with the live load rather than the lagging window average. */
+                let load = p.gov.current_load_pct(now, is_busy_after);
+                shim::cooling_update_load(c.cooling, target, load, is_busy_after);
+                p.cooling_load_active = is_busy_after;
+            }
             let mut next = power::classic_next_check(
                 p.gov.next_check(now, limit),
                 p.clpc_busy.next_check(now),
@@ -955,6 +992,15 @@ impl Firmware {
                 p.gov.next_check(now, p.gov.top),
                 p.clpc_busy.next_check(now),
             );
+            /* The cooling device still counts the GPU as busy. This runs in hardirq and
+             * cannot take `classic_cooling`, so make sure a service pass reports the idle
+             * edge within `SAMPLE_NS` even when neither the governor nor CLPC has a
+             * deadline (drm/asahi g16 `needs_drain_poll()`). */
+            let next = if p.cooling_load_active {
+                Some(next.map_or(power::SAMPLE_NS, |ns| ns.min(power::SAMPLE_NS)))
+            } else {
+                next
+            };
             (next, clpc_action)
         };
         self.apply_classic_clpc_busy(clpc_action);
@@ -1010,8 +1056,11 @@ impl Firmware {
             st.fans_active = false;
             st.fans_profile = None;
         }
+        let clear_offset = st.fans_offset_mc != 0;
+        st.fans_offset_mc = 0;
         self.debugfs_state.set_thermal(st.active, st.budget_mw, st.max_mw, st.fans_active, 0, 0);
         drop(st);
+        if clear_offset { shim::fans_set_target_offset(0); }
         let clpc = self.clpc_ctx.lock().clone();
         if let Some(clpc) = clpc { shim::clpc_set_power_mw(clpc.raw(), 0); }
     }
@@ -1070,10 +1119,11 @@ impl Firmware {
             (0, M5PowerProfile::Balanced)
         };
         let temp_mc = target_mc.and_then(|_| m5_hotspot_temp_mc());
+        let fans_managed = target_mc.is_some() && shim::fans_managed();
         let mut st = self.m5_thermal.lock();
         let (pub_budget, fan_req) = st.step(
             target_mc, live_budget, self.spec.max_power_budget, power_mw, clamped, cap_mw, profile,
-            temp_mc, idle, now_ns,
+            temp_mc, fans_managed, idle, now_ns,
         );
         if let Some(budget_mw) = pub_budget { self.publish_m5_power_budget(budget_mw); }
         if let Some(req) = fan_req {
@@ -1092,11 +1142,15 @@ impl Firmware {
                 if !st.fans_active { st.fans_profile = None; }
             }
         }
+        let desired_offset = st.desired_fan_target_offset_mc(fans_managed, idle);
+        let update_offset = (desired_offset != st.fans_offset_mc).then_some(desired_offset);
+        if let Some(off) = update_offset { st.fans_offset_mc = off; }
         let rearm = !idle || st.fans_active || (st.max_mw != 0 && st.budget_mw != st.max_mw);
         self.debugfs_state.set_thermal(
             st.active, st.budget_mw, st.max_mw, st.fans_active, cap_mw, profile as u32,
         );
         drop(st);
+        if let Some(off) = update_offset { shim::fans_set_target_offset(off); }
         if !self.is_healthy() {
             self.m5_thermal_armed.store(false, Ordering::Release);
             self.release_m5_thermal_outputs();
@@ -1648,6 +1702,10 @@ impl Firmware {
             p.effective
         };
         self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
+        /* The cooling device may still count the GPU as busy. Clearing it needs
+         * `classic_cooling`, which this path may not be able to take, so queue a service
+         * pass: it sees `ready == false` and clears the load. */
+        shim::delayed_work_mod(self.classic_power_work(), 0);
         let mut written = 0usize;
         if !globals.is_null() {
             // SAFETY: Globals live until `Firmware` drops; selectors sit in first 0x100 B.

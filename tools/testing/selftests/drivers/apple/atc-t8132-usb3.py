@@ -131,7 +131,8 @@ struct apple_atcphy {
     int mode, typec_mode, pipe_state, lock;
     struct { void *regs, *resource; struct apple_tunable *tunable; } t8132_banks[6];
     struct { struct apple_tunable *lane_usb3[2], *usb2phy_reg_dflt, *usb3_dp; } tunables;
-    struct { void *core, *usb2phy, *usb2phy_reg, *pipehandler; } regs;
+    struct { void *core, *usb2phy, *usb2phy_reg, *pipehandler, *dp_clock; } regs;
+    struct { u32 rate, lanes; } dp_t8152;
 };
 enum phy_mode { PHY_MODE_INVALID, PHY_MODE_USB_HOST, PHY_MODE_USB_DEVICE };
 struct phy;
@@ -255,6 +256,12 @@ atcphy_get_mode_config(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (v
 static inline bool pm_runtime_status_suspended(struct device *d) { (void)d; return rpm_suspended; }
 static inline int atcphy_restore_after_pd_off(struct apple_atcphy *a) { (void)a; return 0; }
 static inline bool atcphy_t8152_resume_fw(struct apple_atcphy *a) { (void)a; return false; }
+static inline bool atcphy_cio_mode_is_dp(enum atcphy_mode m) { (void)m; return false; }
+static inline void atcphy_cio_pds_off(struct apple_atcphy *a) { (void)a; assert(0); }
+static inline void atcphy_cio_pds_hold_awake(struct apple_atcphy *a) { (void)a; }
+static inline int atcphy_cio_start(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
+static inline bool atcphy_t8152_dp_lanes_lost(struct apple_atcphy *a) { (void)a; return false; }
+static inline int atcphy_t8152_dp_start(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
 static inline void atcphy_rpm_sync_locked(struct apple_atcphy *a) { (void)a; }
 static int atcphy_configure_t8132(struct apple_atcphy *atcphy, enum atcphy_mode mode);
 static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode) { return atcphy_configure_t8132(atcphy, mode); }

@@ -6893,6 +6893,27 @@ static inline struct wiphy *wiphy_new(const struct cfg80211_ops *ops,
  */
 int wiphy_register(struct wiphy *wiphy);
 
+/**
+ * wiphy_register_netdev - register a wiphy together with its only interface
+ *
+ * @wiphy: The wiphy to register.
+ * @dev: The netdev to register with it. Its ieee80211_ptr must be set up for
+ *	@wiphy, it must be in the same network namespace, and needs_free_netdev
+ *	must not be set.
+ *
+ * For drivers without the add_virtual_intf() operation: userspace cannot add
+ * an interface to such a wiphy, and may give up on one that it finds without
+ * any. With wiphy_register() followed by register_netdev() there is a time in
+ * which it can. Here an interface dump that follows the announcement of the
+ * wiphy always includes @dev.
+ *
+ * On success, undo with unregister_netdev() and wiphy_unregister(). On failure
+ * neither is registered, and the caller still owns both.
+ *
+ * Return: 0 on success or a negative error code.
+ */
+int wiphy_register_netdev(struct wiphy *wiphy, struct net_device *dev);
+
 /* this is a define for better error reporting (file/line) */
 #define lockdep_assert_wiphy(wiphy) lockdep_assert_held(&(wiphy)->mtx)
 

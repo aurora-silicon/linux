@@ -176,7 +176,7 @@ static suspend_state_t entered = PM_SUSPEND_ON;
 static int enter_error, saved_errno = 1;
 
 struct platform_s2idle_ops {
-	int (*suspend_mem)(int (*enter)(void));
+	int (*suspend_mem)(int (*enter)(void), bool *use_s2idle);
 	int (*enter_mem)(int (*suspend_devices)(void));
 };
 
@@ -185,6 +185,7 @@ static DEFINE_MUTEX(system_transition_mutex);
 static int (*managed_select)(void);
 static const char *mem_sleep_states[PM_SUSPEND_MAX];
 static suspend_state_t mem_sleep_current, mem_sleep_default;
+static enum { SYSTEM_SCHEDULING, SYSTEM_RUNNING } system_state;
 #define smp_load_acquire(ptr) (*(ptr))
 /* Single-threaded fixture for managed owner and label publication. */
 #define smp_store_release(ptr, value) (*(ptr) = (value))
@@ -216,8 +217,13 @@ static void unlock_system_sleep(unsigned int flags)
 	mutex_unlock(&system_transition_mutex);
 }
 
+static unsigned int entries;
+static bool entered_managed;
+
 static int enter_state(suspend_state_t state, bool managed)
 {
+	entries++;
+	entered_managed = managed;
 	assert(system_transition_mutex.held == managed);
 	entered = state;
 	return enter_error;
@@ -249,11 +255,18 @@ static bool apcie_ports_host_owned;
 static bool enclave_bound;
 static unsigned int asked;
 static bool panel_dark;
+static const char *unbound_running;
 
 /* The device tree's part is in the driver's KUnit tests. */
 static bool __maybe_unused apple_sleep_panel_not_handed_over(void)
 {
 	return panel_dark;
+}
+
+static __maybe_unused const char *sleep_gate_unbound_running(struct apple_sleep *s)
+{
+	(void)s;
+	return unbound_running;
 }
 
 struct apple_rtkit {
@@ -433,22 +446,65 @@ static int managed_suspend(int (*enter)(void))
 	return enter();
 }
 
+static bool veto_managed;
+
+static int managed_request(int (*enter)(void), bool *use_s2idle)
+{
+	assert(system_transition_mutex.held);
+	if (veto_managed) {
+		*use_s2idle = true;
+		return 0;
+	}
+	return enter();
+}
+
 static int managed_select_test(void) { return 0; }
 
 static void check_managed_suspend(void)
 {
 	static const struct platform_s2idle_ops ops = {
-		.suspend_mem = managed_suspend,
+		.suspend_mem = managed_request,
 		.enter_mem = managed_suspend,
 	};
 
-	s2idle_ops = &ops;
+	/* Only successful registration during boot may choose the default. */
 	mem_sleep_default = PM_SUSPEND_MAX;
 	mem_sleep_current = PM_SUSPEND_TO_IDLE;
+	assert(suspend_set_managed_mem(&ops, managed_select_test) == -EBUSY);
+	assert(mem_sleep_current == PM_SUSPEND_TO_IDLE);
+	s2idle_ops = &ops;
+	assert(!suspend_set_managed_mem(&ops, managed_select_test));
+	assert(mem_sleep_current == PM_SUSPEND_MEM);
+	/* An early veto uses ordinary s2idle outside the managed lock. */
+	veto_managed = true;
+	assert(pm_suspend(mem_sleep_current) == 0);
+	assert(!entered_managed && entered == PM_SUSPEND_TO_IDLE);
+	assert(mem_sleep_current == PM_SUSPEND_MEM);
+	veto_managed = false;
+	/* An error after starting a transition must never retry. */
+	enter_error = -EBUSY;
+	assert(pm_suspend(mem_sleep_current) == -EBUSY);
+	assert(entered_managed && entries == 2);
+	enter_error = 0;
+	managed_owner = NULL;
+	mem_sleep_states[PM_SUSPEND_MEM] = NULL;
+
+	/* Keep mem_sleep_default=s2idle, and leave a late user choice alone. */
+	mem_sleep_default = PM_SUSPEND_TO_IDLE;
+	mem_sleep_current = PM_SUSPEND_TO_IDLE;
+	assert(!suspend_set_managed_mem(&ops, managed_select_test));
+	assert(mem_sleep_current == PM_SUSPEND_TO_IDLE);
+	assert(mem_sleep_states[PM_SUSPEND_MEM] == mem_sleep_labels[PM_SUSPEND_MEM]);
+	managed_owner = NULL;
+	mem_sleep_states[PM_SUSPEND_MEM] = NULL;
+	mem_sleep_default = PM_SUSPEND_MAX;
+	system_state = SYSTEM_RUNNING;
 	assert(!suspend_set_managed_mem(&ops, managed_select_test));
 	assert(mem_sleep_current == PM_SUSPEND_TO_IDLE);
 	managed_owner = NULL;
 	mem_sleep_states[PM_SUSPEND_MEM] = NULL;
+	system_state = SYSTEM_SCHEDULING;
+
 	mem_sleep_current = PM_SUSPEND_MEM;
 	assert(suspend_set_managed_mem(&ops, managed_select_test) == -EBUSY);
 	assert(!managed_owner && !mem_sleep_states[PM_SUSPEND_MEM]);
@@ -615,6 +671,13 @@ int main(void)
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "driver leaving, enclave not asked: deep");
 	unbind(&sep);
 	assert(list_empty(&sleep_deep_vetoes) && !sep_pm_silent_lock.held);
+
+	/* An unbound running must_stop coprocessor vetoes deep sleep up front. */
+	unbound_running = "dcp";
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "unbound running coproc: s2idle");
+	assert(strstr(logged, "deep sleep vetoed: dcp runs unbound"));
+	unbound_running = NULL;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "unbound coproc stopped: deep");
 
 	/* A USB4 port asks its PCIe tunnel each time. */
 	port.drvdata = &acio;

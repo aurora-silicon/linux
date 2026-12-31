@@ -269,7 +269,11 @@ pub(crate) struct SksmContext {
     pub(super) page: FwObj,
     pub(super) mark: CtxReturnMark,
     pub(super) poisoned: AtomicBool,
+    pub(super) failed: AtomicBool,
+    pub(super) traversal_spared: AtomicBool,
+    pub(super) qids_released: AtomicBool,
     pub(super) _charge: gem::MemReservation,
+    pub(super) asid: core::sync::atomic::AtomicU32,
     pub(super) qids: [core::sync::atomic::AtomicU64; 2],
     pub(super) qos_id: u8,
     #[pin]
@@ -283,7 +287,7 @@ pub(crate) struct SksmContext {
 impl SksmContext {
     #[inline(never)]
     pub(super) fn new(
-        ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>, asid: u32,
     ) -> Result<Arc<Self>> {
         let mut page = fw.alloc_sksm_context_page_nosync()?;
         if fw.is_killed_sched_page(page.gpu_va) {
@@ -303,7 +307,11 @@ impl SksmContext {
                 page,
                 mark: CtxReturnMark::new(),
                 poisoned: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+                traversal_spared: AtomicBool::new(false),
+                qids_released: AtomicBool::new(false),
                 _charge: charge,
+                asid: core::sync::atomic::AtomicU32::new(asid),
                 qos_id,
                 qids: [
                     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
@@ -317,6 +325,17 @@ impl SksmContext {
             GFP_KERNEL,
         )
     }
+    pub(crate) fn asid(&self) -> u32 { self.asid.load(Ordering::Acquire) }
+    pub(crate) fn set_asid(&self, asid: u32) { self.asid.store(asid, Ordering::Release); }
+    pub(crate) fn note_failed(&self) { self.failed.store(true, Ordering::Release); }
+    pub(crate) fn is_failed(&self) -> bool { self.failed.load(Ordering::Acquire) }
+    pub(super) fn note_traversal_spared(&self) {
+        self.traversal_spared.store(true, Ordering::Release);
+    }
+    pub(super) fn traversal_spared(&self) -> bool {
+        self.traversal_spared.load(Ordering::Acquire)
+    }
+    pub(super) fn note_qids_released(&self) { self.qids_released.store(true, Ordering::Release); }
     pub(crate) fn scheduler_va(&self) -> u64 { self.page.gpu_va }
     pub(super) fn va(&self) -> u64 { self.page.gpu_va }
     pub(super) fn work_head_va(&self) -> u64 { self.page.gpu_va + 0x8100 }
@@ -333,6 +352,9 @@ impl SksmContext {
         u128::from(self.qids[0].load(Ordering::Relaxed))
             | (u128::from(self.qids[1].load(Ordering::Relaxed)) << 64)
     }
+    pub(crate) fn active_qid_mask(&self) -> u128 {
+        if self.qids_released.load(Ordering::Acquire) { 0 } else { self.qid_mask() }
+    }
     pub(crate) fn read_sched_state(&self) -> Option<SksmSchedState> {
         if self.page.cpu.is_null() || self.page.size < 0x38 {
             return None;
@@ -348,16 +370,19 @@ impl SksmContext {
         Some(SksmSchedState::decode(&bytes))
     }
     pub(crate) fn kill(self: &Arc<Self>, cookie: u64, post: bool, failed: bool) -> u64 {
+        if failed { self.note_failed(); }
         let _guard = self.kill_lock.lock();
         if self.released.load(Ordering::Acquire) { return 0; }
         self.poison();
         let held = self.kill_cookie.load(Ordering::Acquire);
         if held != 0 || !post { return held; }
+        let failed = failed || self.is_failed();
         self.kill_cookie.store(cookie, Ordering::Release);
         self.fw.kill_or_hold(self, cookie, failed);
         cookie
     }
     pub(crate) fn watchdog_kill(&self, cookie: u64) -> Option<bool> {
+        self.note_failed();
         let _guard = self.kill_lock.lock();
         if self.kill_cookie.load(Ordering::Acquire) != 0 || self.released.load(Ordering::Acquire) {
             return None;
@@ -368,10 +393,14 @@ impl SksmContext {
             return Some(false);
         }
         let killed = self.fw.sksm_context_kill(self.scheduler_va(), cookie);
-        if killed { self.poison(); self.kill_cookie.store(cookie, Ordering::Release); }
+        if killed {
+            self.poison();
+            self.kill_cookie.store(cookie, Ordering::Release);
+        }
         Some(killed)
     }
-    pub(super) fn release_scheduler_state(self: &Arc<Self>, fallback_cookie: u64) {
+    pub(super) fn release_scheduler_state(self: &Arc<Self>, fallback_cookie: u64, failed: bool) {
+        if failed { self.note_failed(); }
         let _guard = self.kill_lock.lock();
         if self.kill_cookie.load(Ordering::Acquire) != 0 || self.released.load(Ordering::Acquire) {
             return;
@@ -381,13 +410,15 @@ impl SksmContext {
             self.mark.note_released(self.fw.sksm_control_witnessed());
         } else {
             self.poison();
+            let failed = failed || self.is_failed();
             self.kill_cookie.store(fallback_cookie, Ordering::Release);
-            self.fw.kill_or_hold(self, fallback_cookie, false);
+            self.fw.kill_or_hold(self, fallback_cookie, failed);
         }
     }
     pub(super) fn note_published(&self) { self.mark.expose(); self.published.store(true, Ordering::Relaxed); }
     pub(crate) fn poison(&self) { self.poisoned.store(true, Ordering::Release); }
     pub(super) fn poisoned(&self) -> bool { self.poisoned.load(Ordering::Acquire) }
+    pub(super) fn released(&self) -> bool { self.released.load(Ordering::Acquire) }
     pub(super) fn kill_cookie(&self) -> u64 { self.kill_cookie.load(Ordering::Acquire) }
     pub(super) fn killed(&self) -> bool { self.kill_cookie() != 0 }
 }
@@ -877,6 +908,10 @@ impl SksmComputeGraph {
         self.held_until_stop || self.observe_kill_ack(was_killed)
     }
 
+    pub(crate) fn kill_scheduled(&self) -> bool {
+        self.held_until_stop || self.kill_cookie != 0
+    }
+
     pub(super) fn v26_counters_settled(&self) -> bool {
         !self.pool_used || self.freelist_counters_settled()
     }
@@ -894,7 +929,7 @@ impl SksmComputeGraph {
     /// still undrained/unsettled after a recovery restart). If `ctx` already carries a kill
     /// cookie, attaches it immediately under the lock; otherwise reserves `seed` on
     /// `self.kill_cookie` so no concurrent sweep can recycle or re-pick the graph while
-    /// `ctx.kill(seed, true, false)` runs outside the quarantine lock.
+    /// `ctx.kill(seed, true, ctx.is_failed())` runs outside the quarantine lock.
     pub(crate) fn begin_v26b123_kill_escalation(
         &mut self, cur_rgen: u64,
     ) -> Option<(Arc<SksmContext>, u64)> {
@@ -1030,6 +1065,7 @@ impl SksmComputeGraph {
             sc.binding_start = sc.submitted;
             sc.m5_cfg_published = false;
             stamp_slot.set_base(sc.stamp_base);
+            ctx.set_asid(vm.asid());
             fw.register_slot(
                 qid, stamp_slot.clone(), (sc.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
                 vm.asid(), u32::MAX, Some(sksm_compute_watch(qid, sc.is_m5, ctx)),
@@ -1045,7 +1081,6 @@ impl SksmComputeGraph {
         cmd::put_sksm_queue_record_policy(rec, self.is_m5, policy);
         self.graph.clean_range(0, 0xc0);
         self.policy = *policy;
-        if self.is_m5 { self.m5_installed = false; }
         self.needs_reconfig = true;
     }
     pub(super) fn set_owner(&mut self, owner_pid: u32) {
@@ -1222,6 +1257,7 @@ impl SksmComputeGraph {
         ctx.note_qid(qid);
         pool.install(&g.fw, fl_slot, &g.fl_ctrl, &g.fl_state);
         g.fw.sync_and_tlbi_fw();
+        ctx.set_asid(vm.asid());
         g.fw.register_slot(
             qid, stamp_slot.clone(), (g.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF, vm.asid(),
             u32::MAX, Some(sksm_compute_watch(qid, g.is_m5, &g.ctx)),
@@ -1545,8 +1581,19 @@ pub(crate) const fn compute_fault_pending(
     !(consumed && (target == 0 || witness.wrapping_sub(target) < 0x8000_0000))
 }
 
+impl SksmComputeGraph {
+    pub(super) fn reclaimable_scratch_bytes(&self) -> u64 {
+        let mut bytes = self.bulk.as_ref().map_or(0, |b| b._charge.bytes());
+        if let Some(ref p) = self.grown_pool {
+            bytes = bytes.saturating_add(p.obj.mem().size() as u64);
+        }
+        bytes
+    }
+}
+
 impl PooledGraph for SksmComputeGraph {
     fn warm(&self) -> bool { self.bulk.is_some() }
+    fn warm_bytes(&self) -> u64 { self.bulk.as_ref().map_or(0, |b| b._charge.bytes()) }
     fn named_asid(&self) -> u32 { self.mapped_asid }
     fn firmware_done(&self) -> bool { self.is_drained() }
     fn shrink(&mut self) { self.free_bulk(); }

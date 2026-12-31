@@ -43,6 +43,8 @@ int apple_pcie_tunnel_cio_finish(struct device *dev);
  * bring-up of the port had its link up, or 0.
  */
 #if IS_REACHABLE(CONFIG_PCIE_APPLE)
+/* Caller holds the PCI rescan/remove lock. No runtime PM or config access. */
+bool apple_pcie_radio_peers_ready(struct pci_dev *bridge);
 struct apple_pcie_radio_managed *apple_pcie_radio_managed_get(struct pci_dev *bridge);
 /* Detach the other endpoints first, while a refusal can leave the radio live. */
 int apple_pcie_radio_managed_detach(struct apple_pcie_radio_managed *managed);
@@ -60,6 +62,10 @@ int apple_pcie_t6050_port_recycle(struct pci_dev *bridge);
 void apple_pcie_t6050_sleep_reset(struct pci_dev *control, u8 retired_fns);
 void apple_pcie_t6050_sleep_keep_alive(struct pci_dev *bridge);
 #else
+static inline bool apple_pcie_radio_peers_ready(struct pci_dev *bridge)
+{
+	return false;
+}
 static inline struct apple_pcie_radio_managed *apple_pcie_radio_managed_get(struct pci_dev *bridge)
 {
 	return NULL;

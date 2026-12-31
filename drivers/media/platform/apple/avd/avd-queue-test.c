@@ -1237,6 +1237,43 @@ static void avd_mixed_vp_vp9(struct kunit *test)
 	avd_mixed_vp_check(test, V4L2_PIX_FMT_VP9_FRAME);
 }
 
+static unsigned int avd_test_worker_runs;
+
+/* The worker asks for the capacity after its last retirement pass. */
+static unsigned int avd_test_kick_in_worker(struct avd_dev *avd)
+{
+	if (!avd_test_worker_runs++)
+		mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+	return 1;
+}
+
+/* A kick queued while the worker runs must not wait for the watchdog. */
+static void avd_completion_during_worker(struct kunit *test)
+{
+	static const struct avd_backend_ops backend = {
+		.name = "test",
+		.max_inflight = avd_test_kick_in_worker,
+	};
+	struct avd_dev *avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	avd->dev = kunit_device_register(test, "avd-worker-kick");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	avd_pm_init(avd, &backend, NULL);
+	KUNIT_ASSERT_EQ(test, avd_queue_init(avd), 0);
+	avd->frames[0].state = AVD_FRAME_SUBMITTED;
+	avd->frames[0].deadline = jiffies + msecs_to_jiffies(10000);
+	avd->inflight = 1;
+	avd_test_worker_runs = 0;
+
+	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+	flush_work(&avd->queue_work.work);
+	/* The kick is queued, not on the watchdog timer, so this waits for it. */
+	flush_work(&avd->queue_work.work);
+	KUNIT_EXPECT_EQ(test, avd_test_worker_runs, 2U);
+	cancel_delayed_work_sync(&avd->queue_work);
+}
+
 static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_slots_and_tags),
 	KUNIT_CASE(avd_tag_wrap),
@@ -1254,6 +1291,7 @@ static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_dst_fence_multiplane_and_dedup),
 	KUNIT_CASE(avd_dst_fence_ww_contention_and_lock_order),
 	KUNIT_CASE(avd_cleanup_serializes_retiring_frame),
+	KUNIT_CASE(avd_completion_during_worker),
 	KUNIT_CASE(avd_apple_submit_validates_fp),
 	KUNIT_CASE(avd_apple_complete_reply_skips_null_ctx),
 	KUNIT_CASE(avd_qfw_vp_done_flag_test),

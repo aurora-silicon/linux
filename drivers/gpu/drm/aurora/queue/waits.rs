@@ -15,11 +15,13 @@ pub(crate) fn fw_wait_merge(have: &mut [Option<FwSource>], src: FwSource) -> Opt
     Some((i, true))
 }
 
-pub(super) fn sksm_compute_watch(qid: u32, is_m5: bool, ctx: &Arc<SksmContext>) -> crate::fw::ProgressWatch {
+pub(super) fn sksm_compute_watch(
+    qid: u32, is_m5: bool, ctx: &Arc<SksmContext>,
+) -> crate::fw::ProgressWatch {
     crate::fw::ProgressWatch {
         timeout_ms: 0, tiling_stamp_cpu: 0, unit: qid,
         sksm: Some(crate::fw::SksmWatch {
-            render: false, ctx_va: ctx.scheduler_va(), kill_ctx: is_m5.then(|| ctx.clone()),
+            render: false, ctx: ctx.clone(), watchdog_kill: is_m5,
         }),
     }
 }
@@ -32,7 +34,7 @@ pub(super) fn sksm_render_watch(graph: &SksmRenderGraph) -> crate::fw::ProgressW
         } else { 0 },
         unit: graph.fs_qid,
         sksm: Some(crate::fw::SksmWatch {
-            render: true, ctx_va: graph.ctx.scheduler_va(), kill_ctx: None,
+            render: true, ctx: graph.ctx.current().clone(), watchdog_kill: false,
         }),
     }
 }
@@ -144,6 +146,11 @@ impl FwWaits {
             n += 1;
         }
         n
+    }
+    pub(crate) fn is_taken(&self, compute: bool, channel: usize, rgen: u64) -> bool {
+        self.adopted
+            && self.generation == rgen
+            && self.taken[usize::from(!compute)] & (1 << channel) != 0
     }
     pub(crate) fn mark_classic_taken(&mut self, compute: bool, channel: usize) {
         if self.adopted {
@@ -529,6 +536,7 @@ pub(super) struct WnShare<'a> {
     pub(super) idx: usize,
     pub(super) word: u32,
     pub(super) rgen: u64,
+    pub(super) ctx_va: u64,
     pub(super) len: usize,
     pub(super) kicks: u32,
     pub(super) outputs: bool,
@@ -550,23 +558,55 @@ impl<'a> SharedWn<'a> {
     pub(super) fn new(is_m5: bool) -> Self {
         Self { open: None, limit: wn_batch_limit(is_m5) }
     }
-    pub(super) fn take_share(&mut self, rgen: u64, query_access: bool) -> Option<WnShare<'a>> {
+    pub(super) fn take_share(
+        &mut self, rgen: u64, ctx_va: u64, query_access: bool,
+    ) -> Option<WnShare<'a>> {
         let share = self.open.take()?;
-        (share.rgen == rgen && !wn_split_before(share.len, self.limit, share.outputs, query_access))
+        (share.rgen == rgen
+            && share.ctx_va == ctx_va
+            && !wn_split_before(share.len, self.limit, share.outputs, query_access))
             .then_some(share)
     }
+    pub(super) fn close(&mut self) {
+        self.open = None;
+    }
+    pub(super) fn has_outputs(&self) -> bool {
+        self.open.as_ref().is_some_and(|s| s.outputs)
+    }
+}
+
+#[inline(always)]
+pub(super) fn close_shared_wns(render_wn: &mut [SharedWn<'_>], compute_wn: &mut [SharedWn<'_>]) {
+    for s in render_wn.iter_mut() {
+        s.close();
+    }
+    for s in compute_wn.iter_mut() {
+        s.close();
+    }
+}
+
+/// Whether open shared WorkNodes must be closed right after an SKSM submission.
+/// Any hardware doorbell ring or direct KSM advance (`rings_after != rings_before`), or
+/// leaving the submission without a deferred doorbell (`!db_pending`), means firmware may
+/// already observe the published WorkNode so no subsequent command may mutate `wn_cnt`.
+#[inline(always)]
+pub(crate) const fn should_close_shared_wns_after_submit(
+    rings_before: u32, rings_after: u32, db_pending: bool,
+) -> bool {
+    rings_after != rings_before || !db_pending
 }
 
 impl<'a> WnTurn<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn commit(
-        self, slot: &StampSlot, stamp: u64, ctx_cpu: *mut u8, rgen: u64, outputs: bool, kicks: u32,
+        self, slot: &StampSlot, stamp: u64, ctx_cpu: *mut u8, ctx_va: u64, rgen: u64,
+        outputs: bool, kicks: u32,
     ) -> (WnShare<'a>, Option<u32>) {
         match self {
             Self::Own(claim) => {
                 let vm = claim.vm;
                 let (word, idx) = claim.keep(slot, stamp, ctx_cpu, kicks);
-                let share = WnShare { vm, idx, word, rgen, len: 1, kicks, outputs };
+                let share = WnShare { vm, idx, word, rgen, ctx_va, len: 1, kicks, outputs };
                 (share, None)
             }
             Self::Shared(mut share) => {
@@ -641,13 +681,36 @@ pub(super) enum WnClaimed<'a> {
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn acquire_sksm_wn<'a>(
-    shared: &mut SharedWn<'a>, fw: &Firmware, vm: &'a Vm, wn_words: &WnWords,
-    wn_since: &mut Option<u64>, prep_rgen: u64, query_access: bool, from_kick: bool, wait_ms: u32,
+pub(super) fn acquire_sksm_wn_from<'a>(
+    primary: &mut [SharedWn<'a>], active: usize, other: &mut [SharedWn<'a>],
+    fw: &Firmware, vm: &'a Vm, wn_words: &WnWords, wn_since: &mut Option<u64>,
+    prep_rgen: u64, ctx_va: u64, query_access: bool, from_kick: bool, wait_ms: u32,
     db: &mut KickDoorbells<'_>, wn: &mut Option<WnClaim<'a>>, wn_share: &mut Option<WnShare<'a>>,
 ) -> Result<Option<Option<Fence>>> {
-    *wn_share = shared.take_share(prep_rgen, query_access);
+    // Switching engines (render <-> compute) closes the other engine's open WNs before
+    // fast-path claiming so completed leases can be reclaimed and never stay `open == true`.
+    for s in other.iter_mut() {
+        s.close();
+    }
+    *wn_share = primary[active].take_share(prep_rgen, ctx_va, query_access);
     if wn_share.is_none() {
+        // `take_share` already closed `primary[active]`'s prior lease on split. Close any
+        // peer in `primary` on reset-generation change or query access while preserving
+        // same-generation dual-pair alternating shares (`P0 -> P1 -> P0 -> P1`).
+        for s in primary.iter_mut() {
+            if s.open.as_ref().is_some_and(|o| o.rgen != prep_rgen || query_access) {
+                s.close();
+            }
+        }
+        if let Some((idx, word)) = wn_words.claim_with(|owner, next| vm.claim_sksm_wn(owner, next))
+        {
+            *wn_since = None;
+            *wn = Some(WnClaim { vm, idx, word });
+            return Ok(None);
+        }
+        // Close any other open shared WorkNodes before waiting or flushing doorbells so
+        // completed leases can be reclaimed immediately and no WorkNode stays open across flush.
+        close_shared_wns(primary, other);
         match claim_sksm_wn(fw, vm, wn_words, wn_since, from_kick, wait_ms, db)? {
             WnClaimed::Claimed(c) => *wn = Some(c),
             WnClaimed::Busy(next) => return Ok(Some(next)),

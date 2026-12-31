@@ -126,6 +126,11 @@ s32 brcmf_fil_iovar_data_set_fwerr(struct brcmf_if *ifp, const char *name,
 				   const void *data, u32 len, s32 *fwerr);
 s32 brcmf_fil_iovar_data_set(struct brcmf_if *ifp, const char *name,
 			     const void *data, u32 len);
+/* Like brcmf_fil_iovar_data_get(), also returning the firmware status.
+ * The status is zero when the command could not be sent or transport failed.
+ */
+s32 brcmf_fil_iovar_data_get_fwerr(struct brcmf_if *ifp, const char *name,
+				   void *data, u32 len, s32 *fwerr_out);
 s32 brcmf_fil_iovar_data_get(struct brcmf_if *ifp, const char *name, void *data,
 			     u32 len);
 s32 brcmf_fil_iovar_data_get_len(struct brcmf_if *ifp, const char *name,
@@ -147,6 +152,20 @@ s32 brcmf_fil_iovar_int_set(struct brcmf_if *ifp, const char *name, u32 data)
 
 	return brcmf_fil_iovar_data_set(ifp, name, &data_le, sizeof(data_le));
 }
+
+static inline
+s32 brcmf_fil_iovar_int_get_fwerr(struct brcmf_if *ifp, const char *name,
+				  u32 *data, s32 *fwerr_out)
+{
+	s32 err;
+
+	err = brcmf_fil_iovar_data_get_fwerr(ifp, name, data, sizeof(*data),
+					     fwerr_out);
+	if (err == 0)
+		*data = le32_to_cpu(*(__le32 *)data);
+	return err;
+}
+
 static inline
 s32 brcmf_fil_iovar_int_get(struct brcmf_if *ifp, const char *name, u32 *data)
 {
