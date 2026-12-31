@@ -480,6 +480,7 @@ static const struct ave_variant ave_t8132_25g83 = {
 	.device_type = 24,
 	.lfs_ref_scale = 2,
 	.boot_qualified = true,
+	.hevc_8k = true,
 };
 
 /*
@@ -507,6 +508,7 @@ const struct ave_variant ave_t8132 = {
 	.device_type = 23,
 	.lfs_ref_scale = 2,
 	.boot_qualified = true,
+	.hevc_8k = true,
 	.next_build = &ave_t8132_25g83,
 };
 
