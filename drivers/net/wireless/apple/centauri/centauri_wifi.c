@@ -54,15 +54,15 @@
  */
 #define DATA_RX_QUEUE_LIMIT (2 * DATA_RX_SLOTS)
 #define DATA_TX_BUFFER (SZ_16M + SZ_8M)
-#define DATA_TX_SLOTS 2048
+#define DATA_TX_SLOTS 128
 /*
  * Frames waiting for a ring slot, and frames the firmware holds until it
- * reports them sent. Too few in flight leave the radio idle between bursts;
- * more than keep it busy only add delay, because every flow shares this queue.
- * The values are the T6050 driver's.
+ * reports them sent. Keep the TX ring and in-flight cap at the stock 128/64/64
+ * bounds so bidirectional uploads do not starve concurrent downloads for air
+ * time, while keeping the 2048-slot RX pool for EHT block-ack reordering.
  */
-#define DATA_TX_QUEUE_LIMIT 128
-#define DATA_TX_INFLIGHT_MAX 512
+#define DATA_TX_QUEUE_LIMIT 64
+#define DATA_TX_INFLIGHT_MAX 64
 #define DATA_TX_PACING_SHIFT 7
 
 #define CEN_CMD_GET_WAKE_REASON 39
