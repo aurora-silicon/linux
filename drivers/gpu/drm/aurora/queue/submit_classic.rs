@@ -10,10 +10,29 @@ pub(super) type ClassicRenderGuard<'a> = kernel::sync::lock::Guard<
     kernel::sync::lock::mutex::MutexBackend,
 >;
 
+/// Clean all entries appended by one command before publishing the head.
+/// The reserved command fits in at most five entries of a 256-entry ring.
+/// Adjacent entries usually share a cache line. Split only at the ring wrap.
+#[inline]
+fn clean_classic_ring(ring: &FwObj, ring_off: usize, start: u32, end: u32) {
+    let start = (start & 0xff) as usize;
+    let end = (end & 0xff) as usize;
+    if end > start {
+        ring.clean_range_nodsb(ring_off + start * 8, (end - start) * 8);
+    } else if end < start {
+        ring.clean_range_nodsb(ring_off + start * 8, (256 - start) * 8);
+        if end != 0 {
+            ring.clean_range_nodsb(ring_off, end * 8);
+        }
+    }
+}
+
+/// The caller cleans the appended span before publishing the new head.
+///
 /// # Safety
 /// `ring` must cover a 256-entry (`0x800` bytes) Classic work ring at `ring_off`.
 #[inline(always)]
-pub(super) unsafe fn push_classic_ring(ring: &FwObj, ring_off: usize, head: &mut u32, val: u64) {
+unsafe fn push_classic_ring(ring: &FwObj, ring_off: usize, head: &mut u32, val: u64) {
     let idx = (*head & 0xff) as usize;
     *head = (*head + 1) & 0xff;
     let off = ring_off + idx * 8;
@@ -21,14 +40,13 @@ pub(super) unsafe fn push_classic_ring(ring: &FwObj, ring_off: usize, head: &mut
     unsafe {
         core::ptr::write_volatile(ring.cpu.add(off).cast::<u64>(), val.to_le());
     }
-    ring.clean_range_nodsb(off, 8);
 }
 
 /// # Safety
 /// `bar_off + 0x40 <= work.size` and `ring` must cover a 256-entry ring at `ring_off`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn push_classic_barrier(
+unsafe fn push_classic_barrier(
     work: &FwObj, bar_off: usize, ring: &FwObj, ring_off: usize, head: &mut u32, wait_va: u64,
     wait_val: u32, wait_ev: u32, target_stamp: u32, initbm: bool,
 ) {
@@ -236,6 +254,7 @@ impl Queue {
         // SAFETY: ring lies inside `fw_cached`, threshold and qstate inside `fw_scratch`.
         unsafe {
             push_classic_ring(cached, CL_RING_OFF, &mut c_head, work_fw_va);
+            clean_classic_ring(cached, CL_RING_OFF, c_head_before, c_head);
             pipe.head = c_head;
             pipe.slot_head[cslot] = c_head;
             pipe.slot_used |= 1u64 << cslot;
@@ -417,6 +436,7 @@ impl Queue {
         let target_stamp = mark.classic_target();
         let is_first_r = !pipe.registered;
         let prev_submitted = pipe.submitted;
+        let prev_rgen = pipe.last_rgen;
         let draw_uuid = self.fw.classic_next_draw_uuid();
         pipe.submitted = pipe.submitted.wrapping_add(1);
         pipe.next_slot = (rslot + 1) % active_slots;
@@ -485,7 +505,17 @@ impl Queue {
             );
         }
         self.vm.mark_binding_published();
-        let (ta_comp_t, frag_comp_t) = ring::render_compute_targets(cmd);
+        let targets = ring::render_compute_targets(cmd);
+        let (ta_comp_t, frag_comp_t) = if db.has_classic_render_pending()
+            && render_in_flight
+            && !mode_changed
+            && prev_rgen == prepared_rgen
+            && !initbm_live
+        {
+            db.classic_render_compute_targets(pipe.pair_id, prev_submitted, targets)
+        } else {
+            targets
+        };
         let ta_comp_bar = ta_comp_t.and_then(|seq| {
             resolve_classic_comp_bar(
                 &g.comp_log, seq, comp_in_flight, comp_pipe_info, comp_retired,
@@ -561,21 +591,8 @@ impl Queue {
                 ta_waited_kick = kick;
             }
         }
-        // SAFETY: `CL_R_TA_RING_OFF` lies in `rgc`; threshold & qstate lie inside `rg`.
-        unsafe {
-            push_classic_ring(rgc, CL_R_TA_RING_OFF, &mut ta_head, prefs.ta_work);
-            pipe.ta_head = ta_head;
-            core::ptr::write_volatile(
-                rg.cpu.add(CL_R_THRESHOLD_OFF).cast::<u64>(), stamp_val.to_le(),
-            );
-            core::ptr::write_volatile(
-                rg.cpu.add(CL_R_THRESHOLD_OFF + 8).cast::<u64>(), stamp_val.to_le(),
-            );
-            shim::dsb_sy();
-            core::ptr::write_volatile(
-                rg.cpu.add(CL_R_TA_QSTATE_OFF + 0x40).cast::<u32>(), ta_head.to_le(),
-            );
-        }
+        // SAFETY: `CL_R_TA_RING_OFF` covers a 256-entry ring in `rgc`.
+        unsafe { push_classic_ring(rgc, CL_R_TA_RING_OFF, &mut ta_head, prefs.ta_work) };
         let fs_head_before = pipe.fs_head;
         let mut fs_head = fs_head_before;
         if let Some((va, target, ev, kick)) = frag_comp_bar {
@@ -604,12 +621,27 @@ impl Queue {
                 );
             }
         }
-        // SAFETY: `CL_R_FS_RING_OFF` lies in `rgc`; `CL_R_FS_QSTATE_OFF` lies in `rg`.
+        // SAFETY: The FS ring lies in `rgc`. Both thresholds and queue states lie in `rg`.
         unsafe {
             push_classic_ring(rgc, CL_R_FS_RING_OFF, &mut fs_head, acq.scene_fw + 0x340);
             push_classic_ring(rgc, CL_R_FS_RING_OFF, &mut fs_head, prefs.fs_work);
+            clean_classic_ring(rgc, CL_R_TA_RING_OFF, ta_head_before, ta_head);
+            clean_classic_ring(rgc, CL_R_FS_RING_OFF, fs_head_before, fs_head);
+            pipe.ta_head = ta_head;
             pipe.fs_head = fs_head;
+            core::ptr::write_volatile(
+                rg.cpu.add(CL_R_THRESHOLD_OFF).cast::<u64>(), stamp_val.to_le(),
+            );
+            core::ptr::write_volatile(
+                rg.cpu.add(CL_R_THRESHOLD_OFF + 8).cast::<u64>(), stamp_val.to_le(),
+            );
+            // Complete both rings' cache cleans before making either head visible.
             shim::dsb_sy();
+            core::ptr::write_volatile(
+                rg.cpu.add(CL_R_TA_QSTATE_OFF + 0x40).cast::<u32>(), ta_head.to_le(),
+            );
+            // Only the two write-combined head stores need ordering here.
+            shim::dsb_st();
             core::ptr::write_volatile(
                 rg.cpu.add(CL_R_FS_QSTATE_OFF + 0x40).cast::<u32>(), fs_head.to_le(),
             );
@@ -638,6 +670,8 @@ impl Queue {
             fs_entries,
             pair_id: pipe.pair_id,
             seq: pipe.submitted,
+            ta_compute: targets.0.unwrap_or(0),
+            fs_compute: targets.1.unwrap_or(0),
         };
         let ioctl_coalesce = !coalesce_tx
             && next_cmd.is_none()

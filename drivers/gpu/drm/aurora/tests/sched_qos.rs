@@ -685,6 +685,7 @@ mod suite {
                 fs_qinfo_va: 0x1000, ta_qinfo_va: 0x2000, fs_head: fs_h, ta_head: ta_h,
                 fs_event_id: 0x71, ta_event_id: 0x70, new_queue: new_q,
                 ta_entries: ta_e, fs_entries: fs_e, pair_id: 0, seq,
+                ta_compute: 0, fs_compute: 0,
             }
         };
 
@@ -879,6 +880,35 @@ mod suite {
             resolve_classic_comp_bar(&log, 135, true, Some((0x5000, 0x8c00, 15)), 100)
                 => Some((0x5000, 135 * 0x100, 15, 135))
         );
+    }
+
+    #[test]
+    fn test_classic_render_wave_compute_waits() {
+        let mb = FakeMailbox::new();
+        let mut db = queue::DoorbellBatch::new(&mb);
+        let render = |seq, ta_compute, fs_compute| queue::ClassicRenderSubmit {
+            fs_qinfo_va: 0x1000, ta_qinfo_va: 0x2000,
+            fs_head: 2 * seq as u16, ta_head: seq as u16,
+            fs_event_id: 0x71, ta_event_id: 0x70, new_queue: false,
+            ta_entries: 1, fs_entries: 2, pair_id: 0, seq, ta_compute, fs_compute,
+        };
+        let both = (Some(5), Some(5));
+        assert_eq!(db.classic_render_compute_targets(0, 0, both), both);
+        db.publish_classic_render(render(1, 3, 5), 1, 0, true, true, false);
+        // An earlier FS wait cannot be used to release TA.
+        assert_eq!(db.classic_render_compute_targets(0, 1, both), (Some(5), None));
+        assert_eq!(db.classic_render_compute_targets(0, 1, (Some(3), Some(6))), (None, Some(6)));
+        // A pass with no dependencies does not erase the earlier waits.
+        db.publish_classic_render(render(2, 0, 0), 1, 0, true, true, false);
+        assert_eq!(db.classic_render_compute_targets(0, 2, both), (Some(5), None));
+        db.publish_classic_render(render(3, 6, 0), 1, 0, true, true, false);
+        assert_eq!(db.classic_render_compute_targets(0, 3, (Some(6), Some(6))), (None, None));
+        // A different pair, a peer submission or a flush ends reuse.
+        assert_eq!(db.classic_render_compute_targets(1, 3, both), both);
+        assert_eq!(db.classic_render_compute_targets(0, 4, both), both);
+        db.flush();
+        assert_eq!(db.classic_render_compute_targets(0, 3, both), both);
+        eqs!(mb.tx_len.get() => 2, mb.rh() => (2, 0));
     }
 
     #[test]

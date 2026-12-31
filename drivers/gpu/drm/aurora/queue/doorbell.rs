@@ -408,6 +408,9 @@ pub(crate) struct ClassicRenderSubmit {
     pub(crate) fs_entries: u32,
     pub(crate) pair_id: u32,
     pub(crate) seq: u64,
+    // Queue-local compute ordinals covered by the pending TA and FS rings.
+    pub(crate) ta_compute: u64,
+    pub(crate) fs_compute: u64,
 }
 
 #[inline]
@@ -487,6 +490,26 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
     pub(crate) fn has_classic_render_pending(&self) -> bool {
         self.classic_render_pending.is_some()
     }
+
+    /// A wait gates all later entries on its ring. Each FS also waits for its own
+    /// TA, so a TA wait covers both stages, but an FS wait never covers tiling.
+    /// A compute submission flushes the pending render record before it changes
+    /// the queue's compute log. Keep the proof local to that record.
+    pub(crate) fn classic_render_compute_targets(
+        &self, pair: u32, submitted: u64, targets: (Option<u64>, Option<u64>),
+    ) -> (Option<u64>, Option<u64>) {
+        let Some(pending) = &self.classic_render_pending else { return targets };
+        let rec = &pending.rec;
+        if rec.pair_id != pair || rec.seq != submitted {
+            return targets;
+        }
+        let (ta, fs) = targets;
+        (
+            ta.filter(|&seq| seq > rec.ta_compute),
+            fs.filter(|&seq| seq > rec.fs_compute.max(rec.ta_compute)),
+        )
+    }
+
     pub(super) fn enqueue_pending_classic_render(&mut self, defer_doorbell: bool) {
         let Some(mut p) = self.classic_render_pending.take() else { return; };
         let port = &self.port;
@@ -637,6 +660,8 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
             if p.cmds < CLASSIC_RENDER_COALESCE_MAX_CMDS
                 && can_coalesce_classic_render(&p.rec, &rec, init_buffer)
             {
+                p.rec.ta_compute = p.rec.ta_compute.max(rec.ta_compute);
+                p.rec.fs_compute = p.rec.fs_compute.max(rec.fs_compute);
                 p.rec.fs_head = rec.fs_head;
                 p.rec.ta_head = rec.ta_head;
                 p.rec.seq = rec.seq;
