@@ -667,6 +667,7 @@ int tipd_prepare(struct device *dev);
 void tipd_complete(struct device *dev);
 int tipd_suspend(struct tps6598x *tps);
 int tipd_resume(struct tps6598x *tps);
+void tipd_resume_events(struct tps6598x *tps);
 void tipd_poll_stop(struct tps6598x *tps);
 void tipd_poll_start(struct tps6598x *tps);
 int tipd_usbw_locked(struct tps6598x *tps, u8 mode);
