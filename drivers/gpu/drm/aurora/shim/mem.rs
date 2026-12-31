@@ -885,7 +885,7 @@ pub(crate) fn memcg_active() -> *mut c_void {
 // ---------------------------------------------------------------------------
 
 static UAT_CONT_PTE: AtomicU32 = AtomicU32::new(1);
-static UAT_HUGE_SHMEM: AtomicU32 = AtomicU32::new(0);
+static UAT_HUGE_SHMEM: AtomicU32 = AtomicU32::new(1);
 static UAT_STATS: [AtomicI64; 6] = [
     AtomicI64::new(0),
     AtomicI64::new(0),
@@ -1083,7 +1083,7 @@ aurora_uint_param!(
     "drm_aurora.uat_huge_shmem",
     UAT_HUGE_SHMEM,
     0o444,
-    "Enable huge=within_size shmem tmpfs mount for GEM BOs at probe (0=off, 1=on, default=0)"
+    "Enable huge=within_size shmem tmpfs mount for GEM BOs at probe (0=off, 1=on, default=1)"
 );
 
 aurora_uat_stat_param!(
@@ -1156,8 +1156,8 @@ pub(crate) fn uat_stat_get(id: u32) -> i64 {
 }
 
 /// Must be called single-threaded during device probe before `drm_dev_register()`.
-/// Creates a `huge=within_size` shmem tmpfs mount at probe only when explicitly
-/// opted in via `uat_huge_shmem=1`.
+/// Creates a `huge=within_size` shmem tmpfs mount at probe unless disabled via
+/// `uat_huge_shmem=0`, paired with `huge_compact_order` targeting 2 MiB folios.
 pub(crate) fn huge_mnt_create(ddev: *mut bindings::drm_device) {
     if ddev.is_null() || UAT_HUGE_SHMEM.load(Ordering::Relaxed) == 0 {
         return;
@@ -1191,7 +1191,7 @@ pub(crate) fn huge_mnt_create(ddev: *mut bindings::drm_device) {
         // SAFETY: `ddev->dev` is the live parent device during probe.
         let raw_dev = unsafe { (*ddev).dev };
         if ret != 0 {
-            if !raw_dev.is_null() {
+            if ret != -(bindings::EOPNOTSUPP as c_int) && !raw_dev.is_null() {
                 // SAFETY: `raw_dev` is valid for the duration of probe.
                 let dev: &kernel::device::Device =
                     unsafe { kernel::device::Device::from_raw(raw_dev) };
@@ -1214,22 +1214,6 @@ pub(crate) fn huge_mnt_create(ddev: *mut bindings::drm_device) {
                     configured
                 );
             }
-        }
-    }
-
-    #[cfg(not(CONFIG_TRANSPARENT_HUGEPAGE))]
-    {
-        // SAFETY: `ddev->dev` is the live parent device during probe.
-        let raw_dev = unsafe { (*ddev).dev };
-        if !raw_dev.is_null() {
-            // SAFETY: `raw_dev` is valid for the duration of probe.
-            let dev: &kernel::device::Device =
-                unsafe { kernel::device::Device::from_raw(raw_dev) };
-            dev_warn!(
-                dev,
-                "drm_aurora: huge shmem mount failed ({})\n",
-                -(bindings::EOPNOTSUPP as c_int)
-            );
         }
     }
 }
