@@ -648,6 +648,8 @@ struct apple_sleep_ops {
 
 	/* Optional: the SoC's own register map, in place of the common one */
 	int (*map_regs)(struct apple_sleep *s);
+	/* Optional: attach SoC power domains before publishing ops; may defer. */
+	int (*init_domains)(struct apple_sleep *s);
 	int (*begin)(struct apple_sleep *s);
 	/*
 	 * Optional: what the sleep lowers before the first stop. It comes after every check, as
@@ -18139,6 +18141,12 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, apple_sleep_gates_release, s);
 	if (ret)
 		return ret;
+
+	if (s->soc->ops->init_domains) {
+		ret = s->soc->ops->init_domains(s);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot attach power domains\n");
+	}
 
 	platform_set_drvdata(pdev, s);
 
