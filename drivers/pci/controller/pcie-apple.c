@@ -920,6 +920,7 @@ static int apple_pcie_radio_check_cold(struct apple_pcie_port *port);
 static bool apple_pcie_s2r_reinit(struct apple_pcie *pcie);
 static bool apple_pcie_deep_cuts_links(struct apple_pcie *pcie);
 static bool apple_pcie_deep_loses_disk(struct device *dev);
+static bool apple_pcie_wifi_link_lost(struct device *dev);
 static int apple_pcie_disk_check_register(struct apple_pcie *pcie);
 static int apple_pcie_disk_recheck(struct device *dev);
 static void apple_pcie_s2r_keep_rc_setup(struct apple_pcie_port *port);
@@ -7997,6 +7998,9 @@ static int apple_pcie_probe(struct platform_device *pdev)
 			ret = apple_pcie_disk_check_register(pcie);
 		if (ret)
 			dev_warn(dev, "no deep sleep check for disks below this host: %d\n", ret);
+		ret = devm_apple_sleep_deep_veto(dev, apple_pcie_wifi_link_lost);
+		if (ret)
+			dev_warn(dev, "no deep sleep check for a lost Wi-Fi link: %d\n", ret);
 	}
 
 	apple_radio_register(pdev, pcie);
@@ -8231,6 +8235,45 @@ static bool apple_pcie_deep_loses_disk(struct device *dev)
 	dev_info(dev, "%u of %u disk(s) below this host in use, and a deep sleep cuts their link\n",
 		 use.open, use.disks);
 	return true;
+}
+
+static int apple_pcie_fn_is_wifi(struct pci_dev *pdev, void *data)
+{
+	bool *wifi = data;
+
+	/* From the probe: nothing is read from a function that is gone. */
+	*wifi |= pdev->class >> 8 == PCI_CLASS_NETWORK_OTHER;
+	return *wifi;
+}
+
+/*
+ * A Wi-Fi port whose link did not come back from an earlier sleep stays down until the next
+ * boot. A deep sleep with it in that state may not wake: a MacBook Air (M3) went down and had
+ * to be powered off. Suspend to idle until then, whether or not a driver is still bound.
+ */
+static bool apple_pcie_wifi_link_lost(struct device *dev)
+{
+	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
+	struct apple_pcie_port *port;
+	struct apple_pcie *pcie;
+	bool lost = false;
+
+	if (!bridge || !bridge->bus)
+		return false;
+	pcie = pci_host_bridge_priv(bridge);
+	list_for_each_entry(port, &pcie->ports, entry) {
+		struct pci_dev *rp;
+
+		if (!READ_ONCE(port->hib_config_blocked))
+			continue;
+		rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
+		if (rp && rp->subordinate)
+			pci_walk_bus(rp->subordinate, apple_pcie_fn_is_wifi, &lost);
+		pci_dev_put(rp);
+	}
+	if (lost)
+		dev_info(dev, "the Wi-Fi link was lost in an earlier sleep: no deep sleep until a restart\n");
+	return lost;
 }
 
 /*
@@ -12343,6 +12386,13 @@ static int apple_pcie_prepare(struct device *dev)
 
 	if (pcie && pcie->t8122_native && apple_sleep_t8122_failed_ports())
 		return -EIO;
+
+	/*
+	 * The link was lost in a dark wake, and this is the same deep sleep going on: the veto
+	 * was asked before it. Refuse it, the next suspend goes to s2idle.
+	 */
+	if (pcie && pm_suspend_target_state == PM_SUSPEND_MEM && apple_pcie_wifi_link_lost(dev))
+		return -ENODEV;
 
 	/*
 	 * A host-owned PCIe-C DART sleeps only inside the NHI's deep-sleep

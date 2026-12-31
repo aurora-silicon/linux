@@ -815,6 +815,53 @@ static void apple_pcie_s2r_rc_setup_match_test(struct kunit *test)
 	KUNIT_EXPECT_GT(test, found, 0U);
 }
 
+static void apple_pcie_wifi_link_lost_test(struct kunit *test)
+{
+	struct platform_device *host;
+	struct pci_host_bridge *bridge;
+	struct pci_bus *root_bus, *bus;
+	struct apple_pcie_port *port;
+	struct pci_dev *rp, *fn;
+	struct apple_pcie *pcie;
+
+	bridge = kunit_kzalloc(test, sizeof(*bridge) + sizeof(*pcie), GFP_KERNEL);
+	root_bus = kunit_kzalloc(test, sizeof(*root_bus), GFP_KERNEL);
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	KUNIT_ASSERT_NOT_NULL(test, root_bus);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	INIT_LIST_HEAD(&root_bus->devices);
+	INIT_LIST_HEAD(&bus->devices);
+	bridge->bus = root_bus;
+	pcie = pci_host_bridge_priv(bridge);
+	INIT_LIST_HEAD(&pcie->ports);
+	port->idx = 1;
+	list_add_tail(&port->entry, &pcie->ports);
+
+	host = kunit_platform_device_alloc(test, "apple-pcie-wifi-host", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, host);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, host), 0);
+	platform_set_drvdata(host, bridge);
+
+	rp = apple_pcie_test_fn(test, root_bus, PCI_DEVFN(1, 0), PCI_EXP_TYPE_ROOT_PORT);
+	/* pci_get_slot() takes a reference */
+	device_initialize(&rp->dev);
+	rp->subordinate = bus;
+	fn = apple_pcie_test_fn(test, bus, PCI_DEVFN(0, 0), PCI_EXP_TYPE_ENDPOINT);
+	fn->class = PCI_CLASS_NETWORK_OTHER << 8;
+
+	/* A Wi-Fi port that is up */
+	KUNIT_EXPECT_FALSE(test, apple_pcie_wifi_link_lost(&host->dev));
+	/* Given up on after a sleep */
+	port->hib_config_blocked = true;
+	KUNIT_EXPECT_TRUE(test, apple_pcie_wifi_link_lost(&host->dev));
+	/* Another kind of function there, such as a card reader, keeps its deep sleep. */
+	fn->class = PCI_CLASS_SYSTEM_SDHCI << 8;
+	KUNIT_EXPECT_FALSE(test, apple_pcie_wifi_link_lost(&host->dev));
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_disk_veto_hosts_test),
 #ifdef CONFIG_BLOCK
@@ -836,6 +883,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_hib_l1ss_locking_test),
 	KUNIT_CASE(apple_pcie_l1ss_dark_resuspend_test),
 	KUNIT_CASE(apple_pcie_s2r_rc_setup_match_test),
+	KUNIT_CASE(apple_pcie_wifi_link_lost_test),
 	{}
 };
 
