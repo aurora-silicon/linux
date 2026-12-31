@@ -7925,6 +7925,70 @@ static void apple_sleep_test_ane0_hold_failed(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->ane0.genpd.power_on(&t->ane0.genpd), -ENODEV);
 }
 
+enum { T6000_SAVE_TEST_DOMAINS = 6 };
+
+struct apple_sleep_test_t6000_saved {
+	struct t6000_sleep sleep;
+	struct t6000_domain domains[T6000_SAVE_TEST_DOMAINS];
+};
+
+static void apple_sleep_test_t6000_domains_restore(void *data)
+{
+	struct apple_sleep_test_t6000_saved *saved = data;
+
+	t6000_sleep = saved->sleep;
+	memcpy(t6000_domains, saved->domains, sizeof(saved->domains));
+}
+
+static void apple_sleep_test_t6000_auto_gated_save(struct kunit *test)
+{
+	struct apple_sleep_test_t6000_saved *saved;
+	u32 regs[T6000_SAVE_TEST_DOMAINS] = {
+		PS_AUTO_ENABLE | 0xf,				/* auto-gated display FE */
+		PS_AUTO_ENABLE | 0xf,				/* auto-gated SIO/fabric */
+		PS_AUTO_ENABLE | FIELD_PREP(PS_ACTUAL, 4) | 0xf, /* clock-gated */
+		PS_AUTO_ENABLE,					/* TARGET=0, off */
+		0xf,						/* TARGET=0xf, no AUTO_ENABLE */
+		PS_AUTO_ENABLE | 4,				/* intermediate TARGET=4 */
+	};
+
+	if (t6000_sleep.ptd || t6000_sleep.ndomains)
+		kunit_skip(test, "live t6000 sleep state present");
+
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	saved->sleep = t6000_sleep;
+	memcpy(saved->domains, t6000_domains, sizeof(saved->domains));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_t6000_domains_restore,
+						  saved), 0);
+
+	memset(&t6000_sleep, 0, sizeof(t6000_sleep));
+	memset(t6000_domains, 0, sizeof(saved->domains));
+	t6000_sleep.ndomains = T6000_SAVE_TEST_DOMAINS;
+	for (unsigned int i = 0; i < T6000_SAVE_TEST_DOMAINS; i++)
+		t6000_domains[i].reg = (void __iomem __force *)&regs[i];
+	t6000_domains[0].save_at_begin = true;
+
+	/* T6000 promotes auto-gated TARGET=0xf domains at both .begin and commit. */
+	t6000_domains_save(true);
+	KUNIT_EXPECT_EQ(test, t6000_domains[0].saved, PS_AUTO_ENABLE | PS_ACTUAL | 0xf);
+	KUNIT_EXPECT_EQ(test, t6000_domains[1].saved, 0U);
+	t6000_domains_save(false);
+	KUNIT_EXPECT_EQ(test, t6000_domains[1].saved, PS_AUTO_ENABLE | PS_ACTUAL | 0xf);
+	KUNIT_EXPECT_EQ(test, t6000_domains[2].saved, regs[2]);
+	KUNIT_EXPECT_EQ(test, t6000_domains[3].saved, regs[3]);
+	KUNIT_EXPECT_EQ(test, t6000_domains[4].saved, regs[4]);
+	KUNIT_EXPECT_EQ(test, t6000_domains[5].saved, regs[5]);
+
+	/* T6001 leaves the raw snapshot words unchanged. */
+	t6000_sleep.is_t6001 = true;
+	t6000_domains_save(true);
+	t6000_domains_save(false);
+	for (unsigned int i = 0; i < T6000_SAVE_TEST_DOMAINS; i++)
+		KUNIT_EXPECT_EQ(test, t6000_domains[i].saved, regs[i]);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_state),
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
@@ -8068,6 +8132,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t8142_alarm_params),
 	KUNIT_CASE(apple_sleep_test_t8103_pmu_xfer),
 	KUNIT_CASE(apple_sleep_test_t8103_event_alarm),
+	KUNIT_CASE(apple_sleep_test_t6000_auto_gated_save),
 	{}
 };
 
