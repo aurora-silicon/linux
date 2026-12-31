@@ -601,6 +601,7 @@ struct ave_params {
 	u32 gop;
 	u32 rc_mode; /* AVE_RC_* */
 	u32 bitrate;
+	u32 bitrate_max; /* what the highest level allows */
 	u32 bitrate_peak; /* 0: default twice the average bit rate */
 	u32 limit_bytes; /* 0: no data-rate limit */
 	s32 min_qp;
