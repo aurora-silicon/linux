@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise MGLRU aging with and without the arm64 page-table write backend.
 
-Compile the actual vmscan decision and no-walk sequence update. Count requests
-for a page-table walk in the host fixture, including forced aging. A mediated
-walk can hold the page-table lock across thousands of synchronous calls.
+Compile the arm64 and generic pgtable predicates, the vmscan decision and the
+no-walk sequence update. Count requests for page-table walks during normal
+and forced aging.
 """
 import argparse
 import os
@@ -50,7 +50,12 @@ static int allocations, walks, advances;
 #define lruvec_memcg(v) (&group)
 #define get_mm_list(cg) (&(cg)->list)
 #define get_mm_state(v) (&(v)->state)
+#ifndef __always_inline
+#define __always_inline inline
+#endif
+#ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
 #define arm64_pgtable_write_hooks_enabled() hooks
+#endif
 #define arch_has_hw_pte_young() hw_young
 #define get_cap(cap) walk_cap
 
@@ -99,6 +104,9 @@ int main(void)
 #ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
         hooks = i & 1;
         expected &= !hooks;
+        assert(arch_wants_mglru_mm_walk() == !hooks);
+#else
+        assert(arch_wants_mglru_mm_walk());
 #endif
         struct lruvec v = { .lrugen.max_seq = 5, .state = {4, &task, &task} };
         allocations = walks = advances = 0;
@@ -125,20 +133,39 @@ def function(source, name):
     return source[start:source.index("\n}", start) + 2]
 
 
+def walk_predicates():
+    arm64 = (ROOT / "arch/arm64/include/asm/pgtable.h").read_text()
+    generic = (ROOT / "include/linux/pgtable.h").read_text()
+    # Reproduce the header order and let the real guards select the hook.
+    guard = "#ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS\n"
+    arch_start = arm64.index(guard + "#define arch_wants_mglru_mm_walk ")
+    arch_end = arm64.index("\n}", arch_start) + 2
+    default_start = generic.index("#ifndef arch_wants_mglru_mm_walk\n")
+    default_end = generic.index("\n#endif", default_start) + len("\n#endif")
+    return (arm64[arch_start:arch_end] + "\n#endif\n" +
+            generic[default_start:default_end] + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mutation", choices=["ignore-hooks", "skip-advance"])
+    parser.add_argument("--mutation", choices=[
+        "ignore-hooks", "deny-default", "skip-predicate", "skip-advance"])
     args = parser.parse_args()
     source = (ROOT / "mm/vmscan.c").read_text()
+    predicates = walk_predicates()
     body = "\n".join(function(source, name) for name in
                      ("should_walk_mmu", "iterate_mm_list_nowalk", "try_to_inc_max_seq"))
     if args.mutation == "ignore-hooks":
-        body = body.replace("arm64_pgtable_write_hooks_enabled()", "false")
+        predicates = predicates.replace("arm64_pgtable_write_hooks_enabled()", "false")
+    elif args.mutation == "deny-default":
+        predicates = predicates.replace("return true;", "return false;")
+    elif args.mutation == "skip-predicate":
+        body = body.replace("arch_wants_mglru_mm_walk()", "true")
     elif args.mutation == "skip-advance":
         body = body.replace("goto done;", "return success;", 1)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "aging.c"
-        path.write_text(PRELUDE + body + CASES)
+        path.write_text(PRELUDE + predicates + body + CASES)
         exe = path.with_suffix("")
         for options in (["-DCONFIG_ARM64_PGTABLE_WRITE_HOOKS"], []):
             subprocess.run([os.environ.get("HOSTCC", "cc"), "-std=c11", "-Wall", "-Werror",

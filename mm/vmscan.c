@@ -2843,17 +2843,8 @@ DEFINE_STATIC_KEY_ARRAY_FALSE(lru_gen_caps, NR_LRU_GEN_CAPS);
 
 static bool should_walk_mmu(void)
 {
-#ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
-	/*
-	 * Under GL2 page-table mediation, clearing AF on every PTE traps into
-	 * GL2 via unbatched cmpxchg under the PTL spinlock. Fall back to
-	 * iterate_mm_list_nowalk() + bounded lru_gen_look_around() instead of
-	 * scanning entire address spaces with unbatched hypercalls.
-	 */
-	if (arm64_pgtable_write_hooks_enabled())
-		return false;
-#endif
-	return arch_has_hw_pte_young() && get_cap(LRU_GEN_MM_WALK);
+	return arch_has_hw_pte_young() && get_cap(LRU_GEN_MM_WALK) &&
+	       arch_wants_mglru_mm_walk();
 }
 
 static bool should_clear_pmd_young(void)

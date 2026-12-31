@@ -682,6 +682,14 @@ static inline bool arch_has_hw_pte_young(void)
 }
 #endif
 
+#ifndef arch_wants_mglru_mm_walk
+/* Allow architectures with expensive accessed-bit updates to avoid bulk aging. */
+static __always_inline bool arch_wants_mglru_mm_walk(void)
+{
+	return true;
+}
+#endif
+
 #ifndef exec_folio_order
 /*
  * Returns preferred minimum folio order for executable file-backed memory. Must

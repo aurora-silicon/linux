@@ -2265,6 +2265,17 @@ static inline void clear_young_dirty_ptes(struct vm_area_struct *vma,
 #endif /* CONFIG_ARM64_CONTPTE */
 
 #ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
+#define arch_wants_mglru_mm_walk arch_wants_mglru_mm_walk
+static __always_inline bool arch_wants_mglru_mm_walk(void)
+{
+	/*
+	 * Under GL2 mediation each accessed-bit clear makes a synchronous
+	 * call while holding the page-table lock. Prefer local look-around
+	 * to a full address-space scan when write hooks are active.
+	 */
+	return !arm64_pgtable_write_hooks_enabled();
+}
+
 #define arch_can_batch_clear_ptes arch_can_batch_clear_ptes
 static __always_inline bool arch_can_batch_clear_ptes(void)
 {
