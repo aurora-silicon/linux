@@ -2733,7 +2733,9 @@ def run(job, timeout, git_dir=None):
         ok = rc == 0
         why = '' if ok else died(rc) or f'exit {rc}'
     else:
-        ok = rc not in (0, 'timeout') and KILL_SIGN.search(text) and not BROKEN_SIGN.search(text)
+        # SIGKILL is an infrastructure failure even if a partial log contains a failure marker.
+        ok = (rc not in (0, 'timeout', -signal.SIGKILL) and KILL_SIGN.search(text)
+              and not BROKEN_SIGN.search(text))
         why = '' if ok else (f'mutant survived (exit {rc})' if rc == 0 else died(rc) or f'exit {rc} without a control failure')
     return label, bool(ok), why, took, d / 'log'
 
