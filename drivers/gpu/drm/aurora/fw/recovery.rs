@@ -1247,7 +1247,13 @@ impl Firmware {
                 if e.slot.head_long() { w.timeout_ms = classic_long_deadline_ms(w.timeout_ms); }
                 let deadline = since.saturating_add(u64::from(w.timeout_ms) * 1_000_000);
                 if now > deadline {
-                    stalled = Some((w, e.asid, e.slot.in_flight()));
+                    // SAFETY: `e` is registered under `slots`, pinning `user_stamp_cpu`.
+                    let hw_stamp = unsafe { Self::read_user_stamp(e) };
+                    let retired = e.slot.retired_lockless();
+                    let tiling_stamp = e.tiling_seen;
+                    stalled = Some((
+                        w, e.asid, e.slot.in_flight(), hw_stamp, retired, tiling_stamp,
+                    ));
                     break;
                 }
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
@@ -1273,7 +1279,7 @@ impl Firmware {
         if !self.spec.is_classic() {
             self.sksm_wedge.lock().observe_progress(last_retire_ns, self.reset_generation());
         }
-        if let Some((watch, asid, in_flight)) = stalled {
+        if let Some((watch, asid, in_flight, hw_stamp, retired, tiling_stamp)) = stalled {
             if self.is_classic_recovering() {
                 shim::delayed_work_arm(w, watch.timeout_ms.max(1));
                 return;
@@ -1284,11 +1290,25 @@ impl Firmware {
                 return;
             }
             if let Some(dev) = self.dev() {
-                let what = if watch.tiling_stamp_cpu != 0 { "render pair" } else { "compute pipe" };
-                dev_warn!(dev,
-                    "{} GPU {} {} command has no completion-stamp progress for {} ms (asid {}, {} in flight); execution may still be active\n",
-                    self.spec.name, what, watch.unit, watch.timeout_ms, asid, in_flight,
-                );
+                if watch.tiling_stamp_cpu != 0 {
+                    dev_warn!(dev,
+                        "{} GPU render pair {} command has no completion-stamp progress for {} ms (asid {}, {} in flight, stamp {:#x}, tiling {:#x}, retired {:#x}); execution may still be active\n",
+                        self.spec.name, watch.unit, watch.timeout_ms, asid, in_flight,
+                        hw_stamp, tiling_stamp, retired,
+                    );
+                } else if let Some((dn, rd, wr)) = self.classic_comp_qstate_snapshot(watch.unit) {
+                    dev_warn!(dev,
+                        "{} GPU compute pipe {} command has no completion-stamp progress for {} ms (asid {}, {} in flight, stamp {:#x}, retired {:#x}, qstate dn={} rd={} wr={}); execution may still be active\n",
+                        self.spec.name, watch.unit, watch.timeout_ms, asid, in_flight,
+                        hw_stamp, retired, dn, rd, wr,
+                    );
+                } else {
+                    dev_warn!(dev,
+                        "{} GPU compute pipe {} command has no completion-stamp progress for {} ms (asid {}, {} in flight, stamp {:#x}, retired {:#x}); execution may still be active\n",
+                        self.spec.name, watch.unit, watch.timeout_ms, asid, in_flight,
+                        hw_stamp, retired,
+                    );
+                }
             }
             self.fail_stop_with(
                 ETIMEDOUT,

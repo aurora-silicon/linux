@@ -134,17 +134,19 @@ pub(crate) struct ClassicPipePin {
     pub(crate) vm_id: AtomicU32,
     pub(crate) event_id: u32,
     pub(crate) user_stamp_va: u64,
+    pub(crate) qstate_cpu: usize,
     pub(crate) rgen: AtomicU64,
 }
 
 impl ClassicPipePin {
-    pub(crate) fn new(event_id: u32, user_stamp_va: u64) -> Result<Arc<Self>> {
+    pub(crate) fn new(event_id: u32, user_stamp_va: u64, qstate_cpu: usize) -> Result<Arc<Self>> {
         Ok(Arc::new(
             Self {
                 pins: AtomicU32::new(0),
                 vm_id: AtomicU32::new(0),
                 event_id,
                 user_stamp_va,
+                qstate_cpu,
                 rgen: AtomicU64::new(0),
             },
             GFP_KERNEL,
@@ -2394,6 +2396,26 @@ impl Firmware {
         pin_classic_producer_in(&table[..], event_id, vm_id, rgen)
     }
 
+    /// Snapshot `(dn, rd, wr)` from `CL_QSTATE_OFF` of a Classic compute producer for timeout
+    /// diagnostics (cold error path only).
+    pub(super) fn classic_comp_qstate_snapshot(&self, event_id: u32) -> Option<(u32, u32, u32)> {
+        let table = self.classic_producers.lock();
+        let pin = table.get(event_id as usize)?.as_ref()?;
+        if pin.qstate_cpu == 0 {
+            return None;
+        }
+        let qs_cpu = pin.qstate_cpu as *mut u8;
+        // SAFETY: `classic_producers` is cleared in `shutdown()` before either
+        // `quarantined_classic_comp` or `classic_comp_pipes` drops `fw_scratch`, and
+        // `CL_QSTATE_OFF + 0x60 <= CL_PIPE_SCRATCH_BYTES`.
+        unsafe {
+            let dn = u32::from_le(core::ptr::read_volatile(qs_cpu.cast::<u32>()));
+            let rd = u32::from_le(core::ptr::read_volatile(qs_cpu.add(0x30).cast::<u32>()));
+            let wr = u32::from_le(core::ptr::read_volatile(qs_cpu.add(0x40).cast::<u32>()));
+            Some((dn, rd, wr))
+        }
+    }
+
     pub(crate) fn checkout_classic_comp_pipe(&self, qid: u32) -> Result<KBox<ClassicCompPipe>> {
         if (qid as usize) >= CLASSIC_COMP_MAX_PIPES { return Err(EINVAL); }
         let mut waited = 0u32;
@@ -2456,7 +2478,10 @@ impl Firmware {
         fw_cached.clean_all();
         shim::dsb_sy();
         let comp_template = crate::template::ClassicComputeTemplate::new()?;
-        let pin = ClassicPipePin::new(event_id, base + CL_USER_STAMP_OFF as u64)?;
+        let pin = ClassicPipePin::new(
+            event_id, base + CL_USER_STAMP_OFF as u64,
+            (fw_scratch.cpu as usize) + CL_QSTATE_OFF,
+        )?;
         self.register_classic_producer(&pin);
         Ok(KBox::new(
             ClassicCompPipe {

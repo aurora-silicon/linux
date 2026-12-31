@@ -467,6 +467,32 @@ mod suite {
         }
     }
 
+    /// Compute-to-compute barriers on G15 class-2 compute queues hold until producer job finish
+    /// (+0x3c = 1) so firmware does not decline hang recovery, while G16 stays stamp-only outside
+    /// InitBM and render-to-compute (FS -> C) stays stamp-only on both.
+    #[test]
+    fn test_classic_comp_compute_barrier_type() {
+        let record = |is_g15_abi, initbm_live| {
+            let mut b = [0xffu8; 0x40];
+            let hold = queue::classic_comp_compute_hold(is_g15_abi, initbm_live);
+            cmd::encode_classic_barrier(&mut b, 0xffff_ff80_0012_3400, 0x500, 19, 0x700, hold);
+            b
+        };
+        let word = |b: &[u8; 0x40], at: usize| {
+            u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+        };
+        let g16_stamp_only = record(false, false);
+        eqs!(word(&g16_stamp_only, 0) => 4, word(&g16_stamp_only, 0x14) => 0x500,
+             word(&g16_stamp_only, 0x20) => 19, word(&g16_stamp_only, 0x24) => 0x700,
+             word(&g16_stamp_only, 0x3c) => 0);
+        for (is_g15_abi, initbm_live) in [(true, false), (false, true), (true, true)] {
+            let held = record(is_g15_abi, initbm_live);
+            eqs!(word(&held, 0x3c) => 1);
+            checks!(held[..0x3c] == g16_stamp_only[..0x3c]);
+        }
+        checks!(!queue::classic_fs_compute_hold(false, false));
+    }
+
     #[test]
     fn test_sksm_policy_matches_stock() {
         use uapi::{

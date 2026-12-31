@@ -220,6 +220,16 @@ pub(crate) const fn classic_fs_compute_hold(producer_initbm: bool, initbm_live: 
     producer_initbm || initbm_live
 }
 
+/// Whether a compute-to-compute barrier on Classic 27.2 also holds until firmware finishes the
+/// producer job (`+0x3c = 1`), rather than waiting on its user stamp alone.
+///
+/// Classic compute queues are class 2 (`encode_classic_qinfo`); on G15 firmware, admitting a
+/// dependent compute behind another compute with only a type-0 stamp wait makes firmware decline
+/// hang recovery (`drm/asahi/g15/engine.rs`). Hold on G15 ABI and whenever an InitBM is in flight.
+pub(crate) const fn classic_comp_compute_hold(is_g15_abi: bool, initbm_live: bool) -> bool {
+    is_g15_abi || initbm_live
+}
+
 /// The later of the renders the two stages of a HAL200 render name, unless it has retired.
 pub(crate) fn hal200_ta_through(
     log: &RenderLog, cmd: &DecodedCmd, pair: usize, retired: u64,

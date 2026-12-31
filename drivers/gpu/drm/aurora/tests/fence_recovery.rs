@@ -2499,7 +2499,7 @@ mod suite {
                 !spec.compute_visible_completion(),
             );
         }
-        let pin = ok!(fw::ClassicPipePin::new(0x21, 0x70_0001_0000));
+        let pin = ok!(fw::ClassicPipePin::new(0x21, 0x70_0001_0000, 0));
         eqs!(pin.pin_count() => 0);
         pin.rgen.store(7, core::sync::atomic::Ordering::Relaxed);
         pin.vm_id.store(42, core::sync::atomic::Ordering::Release);
@@ -2562,7 +2562,7 @@ mod suite {
         table[0x21] = Some(Arc::clone(&pin));
 
         /* vm_id == 0 must always be rejected even if the pin itself holds vm_id == 0. */
-        let zero_pin = ok!(fw::ClassicPipePin::new(0x20, 0x70_0002_0000));
+        let zero_pin = ok!(fw::ClassicPipePin::new(0x20, 0x70_0002_0000, 0));
         table[0x20] = Some(Arc::clone(&zero_pin));
         assert!(fw::pin_classic_producer_in(&table, 0x20, 0, 0).is_none());
 
