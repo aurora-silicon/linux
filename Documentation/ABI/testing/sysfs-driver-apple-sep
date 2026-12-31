@@ -190,7 +190,11 @@ Description:
 		========	==============================================
 
 		The boot-time bring-up decides it once the key store is
-		open, and it stays "unknown" if the key store never opens.
+		open. If the key store does not open, it stays "unknown",
+		except when the identity keybag's record chose the key store
+		and the enclave refused to open it outside the key-store-only
+		initrd: then it is "failed", and the kernel log says to
+		start Touch ID over.
 
 What:		/sys/bus/platform/devices/<unit>.sep/diag/sensor
 Date:		October 2026
