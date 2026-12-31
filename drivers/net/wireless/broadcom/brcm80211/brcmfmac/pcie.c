@@ -1513,11 +1513,15 @@ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo)
 {
 	struct pci_dev *pdev = devinfo->pdev;
 	struct brcmf_bus *bus = dev_get_drvdata(&pdev->dev);
+	bool present;
 	u32 status;
 	u32 count;
 
 	if (!devinfo->irq_allocated)
 		return;
+
+	/* Without its link, an access to the chip can stop the whole machine. */
+	present = !pci_channel_offline(pdev) && pci_device_is_present(pdev);
 
 	brcmf_pcie_disable_irq_wake(devinfo);
 	if (devinfo->wakeup_created) {
@@ -1529,7 +1533,9 @@ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo)
 	devinfo->wowl_deep_hot = false;
 	if (bus)
 		bus->wowl_s2idle_only = false;
-	brcmf_pcie_intr_disable(devinfo);
+	WRITE_ONCE(devinfo->irq_ready, false);
+	if (present)
+		brcmf_pcie_intr_disable(devinfo);
 	free_irq(pdev->irq, devinfo);
 	pci_disable_msi(pdev);
 
@@ -1542,8 +1548,10 @@ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo)
 	if (devinfo->in_irq)
 		brcmf_err(bus, "Still in IRQ (processing) !!!\n");
 
-	status = brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->mailboxint);
-	brcmf_pcie_write_pcie32(devinfo, devinfo->reginfo->mailboxint, status);
+	if (present) {
+		status = brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->mailboxint);
+		brcmf_pcie_write_pcie32(devinfo, devinfo->reginfo->mailboxint, status);
+	}
 
 	devinfo->irq_allocated = false;
 }
@@ -4300,7 +4308,14 @@ static int brcmf_pcie_pm_restore(struct device *dev)
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
 	brcmf_chip_detach(devinfo->ci);
 	devinfo->ci = NULL;
+	/* The console of the old session: nothing to read, and maybe no link to read it over. */
+	devinfo->shared.console.base_addr = 0;
 	brcmf_pcie_remove(pdev);
+	/* Without its link, an access to the chip can stop the whole machine. */
+	if (pci_channel_offline(pdev) || !pci_device_is_present(pdev)) {
+		pci_err(pdev, "no link after hibernation, Wi-Fi stays off\n");
+		return -ENODEV;
+	}
 	err = brcmf_pcie_probe(pdev, NULL);
 	if (err)
 		__brcmf_err(NULL, __func__, "probe after restore failed, err=%d\n", err);

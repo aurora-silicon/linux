@@ -42,6 +42,7 @@ typedef uint32_t u32;
 #define PCI_D3hot 3
 #define brcmf_dbg(...) ((void)0)
 #define brcmf_err(...) ((void)0)
+#define WRITE_ONCE(x, v) ((x) = (v))
 
 struct device_node { bool wakeup_source, interrupts, interrupts_ext, hot; };
 struct device { void *drvdata; struct device_node *of_node; bool may_wakeup; };
@@ -51,11 +52,13 @@ struct brcmf_pciedev_info {
 	struct pci_dev *pdev;
 	const struct brcmf_pcie_reginfo *reginfo;
 	bool have_msi, irq_allocated, in_irq, wakeup_created, wakeup_capable;
-	bool wowl_irq, wowl_deep_hot;
+	bool wowl_irq, wowl_deep_hot, irq_ready;
 };
 struct brcmf_bus { bool wowl_wake, wowl_s2idle_only; };
 
 static struct brcmf_bus *dev_get_drvdata(struct device *d) { return d->drvdata; }
+static bool pci_channel_offline(struct pci_dev *p) { (void)p; return false; }
+static bool pci_device_is_present(struct pci_dev *p) { (void)p; return true; }
 static void brcmf_pcie_intr_disable(struct brcmf_pciedev_info *d) { (void)d; }
 static void brcmf_pcie_disable_irq_wake(struct brcmf_pciedev_info *d) { (void)d; }
 static bool pci_pme_capable(struct pci_dev *p, int s) { (void)p; (void)s; return false; }

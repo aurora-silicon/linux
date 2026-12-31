@@ -231,6 +231,8 @@ static unsigned log_n;
 static bool detached_state;
 static bool reset_work_cancelled;
 static bool pci_lsc_written;
+static bool link_down;
+static unsigned int chip_accesses;
 static u32 cc_watchdog;
 static u32 cc_intstatus;
 
@@ -255,12 +257,13 @@ static struct device *get_device(struct device *d) { dev_refs++; return d; }
 static void put_device(struct device *d) { (void)d; assert(dev_refs > 0); dev_refs--; }
 static bool apple_radio_sleep_owned(struct device *d) { (void)d; return false; }
 static bool pci_present = true;
-static bool pci_device_is_present(struct pci_dev *pdev) { (void)pdev; return pci_present; }
+static bool pci_device_is_present(struct pci_dev *pdev) { (void)pdev; return pci_present && !link_down; }
 static unsigned int retry_resets;
 
 static void brcmf_pcie_bus_console_read(struct brcmf_pciedev_info *d, bool e) { (void)d; (void)e; }
 static void brcmf_pcie_fwcon_timer(struct brcmf_pciedev_info *d, bool a) { (void)d; (void)a; }
-static void brcmf_pcie_intr_disable(struct brcmf_pciedev_info *d) { d->irq_ready = false; }
+static bool pci_channel_offline(struct pci_dev *p) { (void)p; return false; }
+static void brcmf_pcie_intr_disable(struct brcmf_pciedev_info *d) { d->irq_ready = false; chip_accesses++; }
 static void brcmf_pcie_disable_irq_wake(struct brcmf_pciedev_info *d) { (void)d; }
 static void synchronize_irq(int irq) { (void)irq; }
 static void device_wakeup_disable(struct device *d) { (void)d; }
@@ -324,8 +327,8 @@ static void brcmf_chip_set_passive(struct brcmf_chip *ci) { (void)ci; record(EV_
 static void brcmf_chip_srpwr_release(struct brcmf_chip *ci) { if (ci) record(EV_SRPWR_RELEASE, NULL); }
 static void brcmf_release_module_param(void *s) { (void)s; }
 static void brcmf_pcie_select_core(struct brcmf_pciedev_info *d, u32 id) { (void)d; (void)id; }
-static u32 brcmf_pcie_read_pcie32(struct brcmf_pciedev_info *d, u32 r) { (void)d; (void)r; return 0; }
-static void brcmf_pcie_write_pcie32(struct brcmf_pciedev_info *d, u32 r, u32 v) { (void)d; (void)r; (void)v; }
+static u32 brcmf_pcie_read_pcie32(struct brcmf_pciedev_info *d, u32 r) { (void)d; (void)r; chip_accesses++; return 0; }
+static void brcmf_pcie_write_pcie32(struct brcmf_pciedev_info *d, u32 r, u32 v) { (void)d; (void)r; (void)v; chip_accesses++; }
 static struct brcmf_core *brcmf_chip_get_chipcommon(struct brcmf_chip *ci) { return &ci->cc; }
 static struct brcmf_core *brcmf_chip_get_core(struct brcmf_chip *ci, u32 id) { (void)id; return &ci->pcie2; }
 static int pci_read_config_dword(struct pci_dev *p, int w, u32 *v) { (void)p; (void)w; *v = 2; return 0; }
@@ -484,6 +487,7 @@ static void check_remove(u32 cc_rev, bool has_ci)
 		.ci = has_ci ? &chip : NULL,
 		.reginfo = &reginfo,
 		.irq_allocated = true,
+		.irq_ready = true,
 	};
 	struct brcmf_pciedev buspub = { .devinfo = &devinfo };
 	struct brcmf_bus bus = {
@@ -493,10 +497,14 @@ static void check_remove(u32 cc_rev, bool has_ci)
 	};
 
 	reset_log();
+	chip_accesses = 0;
 	init_completion(&devinfo.fw_done);
 	complete_all(&devinfo.fw_done);
 	pdev.dev.drvdata = &bus;
 	brcmf_pcie_remove(&pdev);
+	/* A restore without a link removes the device after ci is gone. */
+	assert(!devinfo.irq_ready);
+	assert(!link_down == !!chip_accesses);
 
 	assert(reset_work_cancelled);
 	assert(!devinfo.irq_allocated);
@@ -881,6 +889,9 @@ int main(void)
 	check_remove(68, true);
 	check_remove(54, true);
 	check_remove(68, false);
+	link_down = true;
+	check_remove(68, false);
+	link_down = false;
 	check_reset(68);
 	check_reset(54);
 	check_setup(-EINVAL, 0);
@@ -889,7 +900,7 @@ int main(void)
 	check_setup_no_retry_guards();
 	check_remove_waits_for_setup();
 	check_reset_aborts_when_unbinding();
-	printf("11/11 brcmf PCIe reset, remove and firmware setup controls PASS\n");
+	printf("12/12 brcmf PCIe reset, remove and firmware setup controls PASS\n");
 	return 0;
 }
 '''
