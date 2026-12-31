@@ -13,6 +13,11 @@ pub(crate) const CL_THRESHOLD_OFF: usize = 0x0080;
 
 pub(crate) const CL_QSTATE_OFF: usize = 0x0100;
 
+/// Per-work-slot 16-byte firmware ITS pair inside `fw_scratch` (64-byte stride x 64 slots).
+pub(crate) const CL_ITS_OFF: usize = 0x1000;
+
+pub(crate) const CL_ITS_STRIDE: usize = 0x40;
+
 pub(crate) const CL_PIPE_CACHED_BYTES: usize = 0x8000;
 
 pub(crate) const CL_FW_STAMP_OFF: usize = 0x0000;
@@ -25,7 +30,9 @@ pub(crate) const CL_NOTIFIER_OFF: usize = 0x1000;
 
 pub(crate) const CL_QINFO_OFF: usize = 0x2000;
 
-const _: () = assert!(CL_QSTATE_OFF + 0x80 <= CL_PIPE_SCRATCH_BYTES);
+const _: () = assert!(CL_QSTATE_OFF + 0x80 <= CL_ITS_OFF);
+
+const _: () = assert!(CL_ITS_OFF + CL_WORK_SLOTS * CL_ITS_STRIDE <= CL_PIPE_SCRATCH_BYTES);
 
 const _: () = assert!(CL_RING_OFF + 256 * 8 <= CL_NOTIFIER_OFF);
 
@@ -127,18 +134,25 @@ pub(crate) const fn classic_comp_ring_ready(
     }
 }
 
-/// Lifetime pin for a Classic compute pipe whose `fw_scratch` stamp VA and `event_id`
-/// are referenced by an in-flight cross-queue firmware barrier.
+/// Lifetime pin for a Classic compute pipe whose `fw_scratch` stamp VA, `qstate`
+/// CPU pointer, and `event_id` are referenced by in-flight cross-queue barriers
+/// and cross-pipe compute slot quiescence checks.
 pub(crate) struct ClassicPipePin {
     pub(crate) pins: AtomicU32,
     pub(crate) vm_id: AtomicU32,
     pub(crate) event_id: u32,
     pub(crate) user_stamp_va: u64,
     pub(crate) rgen: AtomicU64,
+    pub(crate) fence_ctx: AtomicU64,
+    pub(crate) qstate_cpu: usize,
 }
 
 impl ClassicPipePin {
-    pub(crate) fn new(event_id: u32, user_stamp_va: u64) -> Result<Arc<Self>> {
+    pub(crate) fn new_compute(
+        event_id: u32,
+        user_stamp_va: u64,
+        qstate_cpu: usize,
+    ) -> Result<Arc<Self>> {
         Ok(Arc::new(
             Self {
                 pins: AtomicU32::new(0),
@@ -146,9 +160,16 @@ impl ClassicPipePin {
                 event_id,
                 user_stamp_va,
                 rgen: AtomicU64::new(0),
+                fence_ctx: AtomicU64::new(0),
+                qstate_cpu,
             },
             GFP_KERNEL,
         )?)
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn new(event_id: u32, user_stamp_va: u64) -> Result<Arc<Self>> {
+        Self::new_compute(event_id, user_stamp_va, 0)
     }
 
     #[inline]
@@ -215,6 +236,23 @@ impl ClassicCompPipe {
         };
         let used = (self.slot_used & (1u64 << s)) != 0;
         classic_comp_ring_ready(self.head, rd, self.slot_head[s], used)
+    }
+
+    #[inline]
+    pub(crate) fn slot_its_fw_va(&self, cslot: usize) -> u64 {
+        let s = cslot % CL_WORK_SLOTS;
+        self.fw_scratch.gpu_va + (CL_ITS_OFF + s * CL_ITS_STRIDE) as u64
+    }
+
+    #[inline]
+    pub(crate) fn clear_slot_its(&self, cslot: usize) {
+        let s = cslot % CL_WORK_SLOTS;
+        let off = CL_ITS_OFF + s * CL_ITS_STRIDE;
+        // SAFETY: `CL_ITS_OFF + CL_WORK_SLOTS * CL_ITS_STRIDE <= CL_PIPE_SCRATCH_BYTES`
+        // and `fw_scratch` is an uncached WC page owned by this pipe.
+        unsafe {
+            core::ptr::write_bytes(self.fw_scratch.cpu.add(off), 0, 16);
+        }
     }
 }
 
@@ -1892,6 +1930,33 @@ pub(crate) fn clear_classic_producer_vm(
     pin: &ClassicPipePin,
 ) {
     pin.vm_id.store(0, Ordering::Release);
+    pin.fence_ctx.store(0, Ordering::Release);
+}
+
+/// Returns the `qstate` CPU pointer for `table[event_id]` when the pin still belongs to an
+/// active compute pipe matching `(event_id, pipe_ctx, rgen)`; returns `None` when the pipe has
+/// already been returned or recycled (and is therefore quiescent).
+#[inline]
+pub(crate) fn classic_producer_qstate_cpu_in(
+    table: &[Option<Arc<ClassicPipePin>>],
+    event_id: u32,
+    pipe_ctx: u64,
+    rgen: u64,
+) -> Option<usize> {
+    let idx = event_id as usize;
+    if pipe_ctx == 0 || idx >= table.len() {
+        return None;
+    }
+    let pin = table[idx].as_ref()?;
+    if pin.event_id != event_id
+        || pin.vm_id.load(Ordering::Acquire) == 0
+        || pin.rgen.load(Ordering::Acquire) != rgen
+        || pin.fence_ctx.load(Ordering::Acquire) != pipe_ctx
+        || pin.qstate_cpu == 0
+    {
+        return None;
+    }
+    Some(pin.qstate_cpu)
 }
 
 impl Firmware {
@@ -2456,27 +2521,39 @@ impl Firmware {
         fw_cached.clean_all();
         shim::dsb_sy();
         let comp_template = crate::template::ClassicComputeTemplate::new()?;
-        let pin = ClassicPipePin::new(event_id, base + CL_USER_STAMP_OFF as u64)?;
-        self.register_classic_producer(&pin);
-        Ok(KBox::new(
+        let qstate_cpu = (fw_scratch.cpu as usize) + CL_QSTATE_OFF;
+        let pin = ClassicPipePin::new_compute(
+            event_id,
+            base + CL_USER_STAMP_OFF as u64,
+            qstate_cpu,
+        )?;
+        let pipe = KBox::new(
             ClassicCompPipe {
                 qid, event_id, fw_scratch, fw_cached, work_obj, work_gva, head: 0, submitted: 0,
                 stamp_base: 0, last_target: 0, last_rgen: 0, slot_head: [0; CL_WORK_SLOTS],
                 slot_used: 0, registered: false, pin, comp_template,
             },
             GFP_KERNEL,
-        )?)
+        )?;
+        self.register_classic_producer(&pipe.pin);
+        Ok(pipe)
     }
 
     pub(crate) fn return_classic_comp_pipe(&self, mut pipe: KBox<ClassicCompPipe>) {
-        // Clear vm_id under the leaf producer-table lock before recycling so active
-        // consumers cannot re-pin and pin_classic_producer cannot race 0 -> 1.
+        // Clear vm_id and fence_ctx under the leaf producer-table lock before recycling so
+        // active consumers cannot re-pin and pin_classic_producer cannot race 0 -> 1.
+        let qid = pipe.qid as usize;
         {
-            let table = self.classic_producers.lock();
+            let mut table = self.classic_producers.lock();
             clear_classic_producer_vm(&table[..], &pipe.pin);
+            if qid >= CLASSIC_COMP_MAX_PIPES {
+                let idx = pipe.pin.event_id as usize;
+                if idx < table.len() {
+                    table[idx] = None;
+                }
+            }
         }
         pipe.clear_slots();
-        let qid = pipe.qid as usize;
         if qid < CLASSIC_COMP_MAX_PIPES { self.classic_comp_pipes.lock()[qid] = Some(pipe); }
     }
 
@@ -2756,6 +2833,36 @@ impl Firmware {
                 (pipe.submitted != 0).then_some(pipe.last_target),
             )
         }
+    }
+
+    /// Returns `true` when the Classic compute pipe identified by `(event_id, pipe_ctx, rgen)`
+    /// is no longer executing `COMPUTE_FINALIZE` (`0x0c`) for a prior command from `pipe_ctx`.
+    ///
+    /// A compute fence on `CL_USER_STAMP_OFF` signals on microsequence opcode `0x03`, before
+    /// firmware finishes `COMPUTE_FINALIZE` (`0x0c`) and advances `qstate.dn` to `qstate.wr`.
+    /// Cross-pipe slot handovers must wait for `dn == wr && rd == wr` before reclaiming the
+    /// previous pipe's scratch or SCS unit.
+    pub(crate) fn classic_comp_pipe_quiescent(
+        &self,
+        event_id: u32,
+        pipe_ctx: u64,
+        rgen: u64,
+    ) -> bool {
+        if !self.spec.is_classic() || self.stopped() {
+            return true;
+        }
+        if self.is_classic_recovering() {
+            return false;
+        }
+        let table = self.classic_producers.lock();
+        let Some(qs_cpu) = classic_producer_qstate_cpu_in(&table[..], event_id, pipe_ctx, rgen)
+        else {
+            return true;
+        };
+        // SAFETY: `pin` is registered in `classic_producers` and `Firmware::shutdown()` clears
+        // `classic_producers` before dropping `classic_comp_pipes` or `quarantined_classic_comp`,
+        // so `qs_cpu` stays valid while `classic_producers` is locked.
+        Self::classic_qstate_state(qs_cpu as *mut u8, core::ptr::null_mut(), None).0
     }
 
     fn classic_quarantine_idle(
