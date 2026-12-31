@@ -784,11 +784,14 @@ class Preservation(unittest.TestCase):
         self.assertIn('endpoint_init_advice(&self.recover_context(), failure)',init)
         self.assertRegex(init,r'if advice\.keybag_failed\(\) \{\s*diag::keybag\(diag::Keybag::Failed\);')
         # The ref-key wrapper: None on failure, advice from the real failure
-        # and stored bag, diag only for a failed keybag.
+        # and stored bag, diag only for a failed keybag, and present again
+        # after a load that worked (never from the failure path).
         self.assertRegex(wrapper,r'\.ok\(\)\s*\}\s*$')
         self.assertIn('self.recover_advice(failure, stored)',wrapper)
         self.assertRegex(wrapper,r'if advice\.keybag_failed\(\) \{\s*crate::diag::keybag\(crate::diag::Keybag::Failed\);')
-        self.assertNotIn('Keybag::Present',wrapper)
+        self.assertRegex(wrapper,r'\.inspect\(\|_\| crate::diag::keybag\(crate::diag::Keybag::Present\)\)')
+        self.assertEqual(wrapper.count('Keybag::Present'),1)
+        self.assertNotIn('Keybag::Present',wrapper[wrapper.index('.inspect_err('):])
 
     def test_bringup_and_wrapper_wiring(self):
         bringup=body((ROOT/'sbio.rs').read_text(),'    pub(crate) fn run_keystore_bringup(')
@@ -803,6 +806,9 @@ class Preservation(unittest.TestCase):
                              'endpoint_init_advice(&RecoverContext { probed_keystore_only: self.key_store_from_record, ..self.recover_context() }, failure)',1),wrapper),
             (bringup,wrapper.replace('self.recover_advice(failure, stored)','self.recover_advice(RecoverFailure::Refused, stored)',1)),
             (bringup,wrapper[:wrapper.rindex('.ok()')]+'.unwrap_or_default()\n    }'),
+            (bringup,wrapper.replace('            .inspect(|_| crate::diag::keybag(crate::diag::Keybag::Present))\n','',1)),
+            (bringup,wrapper.replace('crate::diag::keybag(crate::diag::Keybag::Failed);',
+                                     'crate::diag::keybag(crate::diag::Keybag::Failed);\n                }\n                if true {\n                    crate::diag::keybag(crate::diag::Keybag::Present);',1)),
         ]
         for b,w in mutants:
             self.assertTrue(b!=bringup or w!=wrapper)

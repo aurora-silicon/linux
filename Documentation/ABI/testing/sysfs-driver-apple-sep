@@ -178,7 +178,10 @@ Description:
 				persisted, or the bring-up created one. This does
 				not say that it loads; Touch ID activation loads
 				it, and changes this to "failed" or "unloaded"
-				if that fails.
+				if that fails. A trusted-key, ref-key or
+				attestation load that finds it broken changes
+				this to "failed" too, and any later load that
+				works changes it back to "present".
 		missing		None is persisted and none was provisioned.
 		failed		Provisioning, reading or loading it failed.
 		unloaded	(ABI 4) Touch ID activation did not load it

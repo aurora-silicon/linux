@@ -1186,7 +1186,10 @@ impl SepData {
     /// Loads the stored identity keybag; `None` if it did not load, after
     /// logging that it did not load for `label` and any advice (see
     /// [`Self::sks_recover_detailed`] for why), and reporting a failed keybag
-    /// as Touch ID activation does. For the trusted-key and ref-key callers;
+    /// as Touch ID activation does. A load that works reports the keybag
+    /// present again, so an earlier failure does not outlive it. Any other
+    /// failure leaves diag as it is: a passing failure here must not hide a
+    /// Touch ID load that worked. For the trusted-key and ref-key callers;
     /// Touch ID activation calls [`Self::sks_recover_detailed`].
     pub(crate) fn sks_recover(
         &self,
@@ -1194,6 +1197,7 @@ impl SepData {
         label: &CStr,
     ) -> Option<(crate::sks::KeyBagHandle, [u8; keybag::UUID_LEN])> {
         self.sks_recover_detailed(stored)
+            .inspect(|_| crate::diag::keybag(crate::diag::Keybag::Present))
             .inspect_err(|&failure| {
                 dev_err_ratelimited!(self.dev, "identity keybag did not load for {}\n", label);
                 let advice = self.recover_advice(failure, stored);
