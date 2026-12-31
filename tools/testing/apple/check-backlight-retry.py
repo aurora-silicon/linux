@@ -104,6 +104,7 @@ static bool iomfb_channels_idle(struct apple_dcp *d) {(void)d;return idle;}
 static int iomfb_enqueue_opaque_x(struct apple_dcp *d) {(void)d;return 0;}
 static unsigned iomfb_v27_opaque_x_id(struct apple_dcp *d) {(void)d;return 0;}
 static void iomfb_discard_pending(struct apple_dcp *d) {(void)d;discarded++;}
+static void dcp_swap_watchdog_cancel(struct apple_dcp *d) {(void)d;}
 static bool list_empty(struct list_head *l) {return l->empty;}
 static void cancel_delayed_work(struct delayed_work *w) {(void)w;}
 static void schedule_work(struct work_struct *w) {assert(w->id==1);scheduled++;}

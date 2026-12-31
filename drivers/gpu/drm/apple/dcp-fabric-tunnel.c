@@ -849,6 +849,8 @@ int dcp_tunnel_dpin_activate(struct apple_dcp *dcp, u32 unit, bool active)
  */
 bool dcp_tb_services_ready(struct apple_dcp *dcp)
 {
+	if (dcp_ext_crashed(dcp))
+		return false;
 	/*
 	 * An adopted T8132 dcpext, once its IOMFB session is up. The
 	 * acquire pairs with the DPTX RemotePort publication, as below.
@@ -931,7 +933,9 @@ static int dcp_tb_candidate(void *data)
 	 * back on other connectors. Not for one lent to another display meanwhile, which would
 	 * lose its fast mode while other pipelines may be free.
 	 */
-	if (port->tb_last[stream] && dcp_peer_lent_v27(port->tb_last[stream]->dcp, &lent_active))
+	if (port->tb_last[stream] &&
+	    (dcp_peer_lent_v27(port->tb_last[stream]->dcp, &lent_active) ||
+	     dcp_ext_crashed(port->tb_last[stream]->dcp)))
 		port->tb_last[stream] = NULL;
 	if (!ordered && port->tb_last[stream] && time_before(jiffies, port->tb_last_until[stream])) {
 		struct dcp_fabric_policy policy = {
