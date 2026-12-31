@@ -268,6 +268,15 @@ pub(crate) struct ClassicHandoff {
     pub(crate) seg_flags: [u32; 3],
 }
 
+/// Classic GPU temperature telemetry configuration.  The masks are per-die sensor
+/// bitmaps validated against the single-die 64-entry Classic sensor table with
+/// `v27_2_abi::sensor_masks_valid()` before they are programmed.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ClassicGpuTelemetry {
+    /// Metrology-chain sensor inventory masks per die (legacy 0x3b58).
+    pub(crate) inventory: [u64; 2],
+}
+
 /// Data-driven Classic 27.2 (`26B123`) InitData and command-stream layout parameters.
 /// Every per-part difference (root version word, cluster voltage lanes, CS/AFR tables,
 /// GLOBALS/POWER_PERFORMANCE sensor-table growth, and compute/FS scaling words) lives here.
@@ -305,6 +314,9 @@ pub(crate) struct ClassicLayout {
     pub(crate) power_temp_shift: usize,
     /// Page-aligned allocation size for POWER_PERFORMANCE (`hwdata_b`).
     pub(crate) power_alloc_bytes: usize,
+    /// GPU temperature telemetry configuration, if this Classic layout programs one.
+    /// Other Classic parts keep `None` and their existing firmware defaults.
+    pub(crate) gpu_telemetry: Option<&'static ClassicGpuTelemetry>,
     /// Skip the `0x279e` ceiling slot that lies inside G15C's wider sensor tables.
     pub(crate) power_skip_tail_ceiling: bool,
     /// Require machine ADT power-sampling parameters (`gpu-pwr-sample-period-aic-clks` and
@@ -343,6 +355,14 @@ const G16_HANDOFF: ClassicHandoff = ClassicHandoff {
     seg_flags: [0x1, 0x10, 0x0],
 };
 
+/// T8132 G16G 27.2 GPU temperature telemetry: metrology-chain inventory mask 0x6b79
+/// (bits 0, 3, 4, 5, 6, 8, 9, 11, 13, 14, matching the macOS `mtr-polynom-fuse-agx`
+/// sensor indices).  T8132 is single-die, so the die-1 mask is zero.  The fast-die sensor
+/// selection masks and the fast-die limiter stay at their firmware defaults.
+static CLASSIC_G16G_GPU_TELEMETRY: ClassicGpuTelemetry = ClassicGpuTelemetry {
+    inventory: [0x0000_6b79, 0],
+};
+
 pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G16G_27_2,
     // Aura's M4 loader publishes the segment layout without apple,firmware-compat.
@@ -363,6 +383,7 @@ pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
     power_ctrl_shift: 0,
     power_temp_shift: 0,
     power_alloc_bytes: 0x8000,
+    gpu_telemetry: Some(&CLASSIC_G16G_GPU_TELEMETRY),
     power_skip_tail_ceiling: false,
     require_power_sampling: false,
     max_mesh_workgroups: 1024,
@@ -404,6 +425,7 @@ pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
     power_ctrl_shift: 0,
     power_temp_shift: 0,
     power_alloc_bytes: 0x8000,
+    gpu_telemetry: None,
     power_skip_tail_ceiling: false,
     require_power_sampling: false,
     max_mesh_workgroups: 128,
@@ -436,6 +458,7 @@ pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
     power_ctrl_shift: 0,
     power_temp_shift: 0,
     power_alloc_bytes: 0x8000,
+    gpu_telemetry: None,
     power_skip_tail_ceiling: false,
     require_power_sampling: false,
     max_mesh_workgroups: 1024,
@@ -472,6 +495,7 @@ pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
     power_ctrl_shift: 0x408,
     power_temp_shift: 0x1018,
     power_alloc_bytes: 0xc000,
+    gpu_telemetry: None,
     power_skip_tail_ceiling: true,
     require_power_sampling: true,
     max_mesh_workgroups: 0,
@@ -2641,6 +2665,7 @@ const fn classic_42(
             | CHIP_F_CLASSIC_PM
             | CHIP_F_ADT_OPPS
             | CHIP_F_ZLS_DEPTH_ONLY
+            | CHIP_F_RENDER_CROSS_WAITS
             | extra_flags,
         feed_floor_pct: 100,
         gpu_bound_rx_util_min: None,

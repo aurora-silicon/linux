@@ -211,7 +211,6 @@ for path, call in [
         ('poll.rs', 'else if firmware.power.utilization.decaying() {'),
         ('power.rs', 'if idle && self.power.clpc_hold.expire(now) {'),
         ('recovery.rs', 'self.power.release_clpc_now();'),
-        ('sleep.rs', 'firmware.power.release_clpc_now();'),
         ('poll.rs', 'shared.feed.note_flight(f.published_ns, now);'),
         ('mod.rs', 'self.feed.begin_shutdown();'),
         ('sleep.rs', 'self.feed.pause();'),
@@ -221,7 +220,9 @@ for path, call in [
     assert (G16/path).read_text().count(call) == 1, (path, call)
 assert (G16/'poll.rs').read_text().count('self.arm_idle_power_poll(firmware);') == 3
 assert (G16/'poll.rs').read_text().count('self.queue_feed();') == 3
-assert (G16/'sleep.rs').read_text().count('feed.resume();') == 3
+assert (G16/'sleep.rs').read_text().count('feed.resume();') == 4
+# At a sleep and at a hibernation.
+assert (G16/'sleep.rs').read_text().count('firmware.power.release_clpc_now();') == 2
 print('Governor and CPU feed actuator connected at publication, drain, power service, sleep and idle re-arm')
 print(json.dumps(report,indent=2))
 

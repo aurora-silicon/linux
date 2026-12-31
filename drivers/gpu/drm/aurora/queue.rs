@@ -650,6 +650,11 @@ enum ClassicComputeOutcome {
     Blocked(Fence),
 }
 
+enum ClassicRenderOutcome {
+    Submitted(Fence),
+    Blocked(Fence),
+}
+
 impl Queue {
     /// The compute QID this queue holds, [`NO_QID`] while it holds none.
     pub(crate) fn qid(&self) -> u32 { self.qid.load(Ordering::Acquire) }
@@ -679,11 +684,6 @@ impl Queue {
         }
         let owner_pid =
             u32::try_from(kernel::current!().group_leader().pid()).map_err(|_| EOVERFLOW)?;
-        let sksm_ctx = if spec.is_classic_or_tier3() {
-            None
-        } else {
-            Some(SksmContext::new(ddev, &fw)?)
-        };
         let ring_bytes = if req_ring_bytes == 0 { DEFAULT_RING_BYTES } else { req_ring_bytes };
         if !(MIN_RING_BYTES..=MAX_RING_BYTES).contains(&ring_bytes) || !ring_bytes.is_power_of_two()
         {
@@ -691,6 +691,11 @@ impl Queue {
         }
         let (witnessed, names) = fw.asid_pick_state();
         let attach = QueueAttach::new(vm.clone(), fw.clone(), witnessed, names)?;
+        let sksm_ctx = if spec.is_classic_or_tier3() {
+            None
+        } else {
+            Some(SksmContext::new(ddev, &fw, vm.asid())?)
+        };
         let budget = QueueBudget::new()?;
         let total_ring_bo_size = ring_bytes as usize;
         let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
@@ -942,7 +947,14 @@ impl PinnedDrop for Queue {
         };
         let released = held.map(|held| self.release_held(held));
         let stray_quarantined = stray.is_some_and(|sr| {
-            self.release_sksm_render(sr, &self.render_stamp_slot, &mut None, false)
+            let failure = sksm_release_failure(
+                self.spec.is_m5_family(),
+                [],
+                [self.render_stamp_slot.timed_out()],
+                [self.stamp_slot.traversal_running()],
+                self.sksm_ctx.as_ref().is_some_and(|c| c.traversal_spared()),
+            );
+            self.release_sksm_render(sr, &self.render_stamp_slot, &mut None, failure)
         });
         self.progress_timeline.detach();
         self.stamp_slot.drain_retired_timestamps();

@@ -142,42 +142,42 @@ impl TilingWaits {
     }
 }
 
-/// The fragment stamp a Classic render's tiling waits for, if any. When the tiler heap overflows,
-/// a partial render runs this render's fragment work while it still tiles, so tiling that names a
-/// render waits for the later of the two stages' renders. A pair's fragment ring runs in order, so
-/// one stamp covers that render and those before it. InitBM takes the place of the wait of the
-/// render that carries it. `own` is this render and `retired` the last kick the pair retired.
+/// The fragment stamp a Classic render's tiling waits for, if any.
+///
+/// Classic 27.2 firmware serializes OOM partial renders behind active prior GPU work
+/// (`DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS`), and [`classic_fs_prior_wait`] carries
+/// fragment-stage dependencies on `CL_R_FS_RING_OFF`. Tiling therefore waits only for
+/// `ta_prior_render` so tiling can overlap earlier fragment passes that only feed later
+/// fragment stages. InitBM takes the place of the wait of the render that carries it.
+/// `own` is this render and `retired` the last kick the pair retired.
 pub(crate) fn classic_ta_fs_wait(
-    log: &RenderLog, cmd: &DecodedCmd, own: RenderMark, tiling: &mut TilingWaits, retired: u64,
-    initbm_live: bool,
+    log: &RenderLog, cmd: &DecodedCmd, own: RenderMark, retired: u64, initbm_live: bool,
 ) -> Option<u32> {
+    if cmd.render.ta_prior_render == 0 || own.initbm {
+        return None;
+    }
     let newest = own.kick.saturating_sub(1);
-    let target = if !render_covered(cmd) {
-        None
-    } else if initbm_live {
-        Some(newest)
+    let kick = if initbm_live {
+        (newest > retired).then_some(newest)
     } else {
-        let back = cmd.rseq.saturating_sub(render_prefix_target(cmd));
-        match same_pair_log_through(log, cmd.rseq, back, 0) {
+        match same_pair_log_through(log, cmd.rseq, cmd.render.ta_prior_render, 0) {
             Through::Nothing => None,
             // A mark of an earlier pipe names no stamp this one has to reach.
             Through::At(m) if m.initbm || m.stamp != own.stamp || m.kick >= own.kick => {
-                Some(newest)
+                (newest > retired).then_some(newest)
             }
             Through::At(m) => (m.kick > retired).then_some(m.kick),
-            Through::Newest => Some(newest),
+            Through::Newest => (newest > retired).then_some(newest),
         }
-    };
-    let named = cmd.render.ta_prior_render != 0 && !own.initbm;
-    tiling.next(named, target, (newest, newest), retired)
-        .map(|kick| RenderMark { kick, ..own }.classic_target())
+    }?;
+    Some(RenderMark { kick, ..own }.classic_target())
 }
 
 /// The fragment stamp a Classic render's fragment stage explicitly waits for on `CL_R_FS_RING_OFF`,
-/// if any. When `ta_prior_render == 0` and `frag_prior_render != 0`, tiling can overlap prior
-/// fragment work (`classic_ta_fs_wait` returns `None` or an older inherited stamp), so the fragment
-/// ring carries an explicit barrier on `rrefs.fw_stamp[1]` unless `fs_wait` already holds tiling at
-/// or past that render.
+/// if any. When `frag_prior_render` names a newer render than `ta_prior_render` (including when
+/// `ta_prior_render == 0`), tiling can overlap prior fragment work (`classic_ta_fs_wait` returns
+/// `None` or an older stamp), so the fragment ring carries an explicit barrier on
+/// `rrefs.fw_stamp[1]` unless `fs_wait` already holds tiling at or past that render.
 pub(crate) fn classic_fs_prior_wait(
     log: &RenderLog, cmd: &DecodedCmd, own: RenderMark, fs_wait: Option<u32>, retired: u64,
     initbm_live: bool,
@@ -212,6 +212,12 @@ pub(crate) fn classic_ct_wait(owner: Option<u32>, fs_wait: Option<u32>) -> Optio
     owner.filter(|&ta| fs_wait.is_none_or(|fs| fs.wrapping_sub(ta) >= 0x8000_0000))
 }
 
+/// An AS build by itself uses the ordinary compute pool. Keep ray tables and every
+/// command using the kick's SCS pool isolated from ordinary compute.
+pub(crate) fn classic_compute_isolated(cmd: &DecodedCmd, scs: crate::rt::classic::Seeds) -> bool {
+    scs.needed != 0 || cmd.compute_ray.traces()
+}
+
 /// Whether a compute command's barrier on a Classic render also holds until firmware is done with
 /// the render's job, not only until its fragment stamp. The fragment stamp already covers what the
 /// render wrote, so only an InitBM holds, on the render waited for or on any in flight. The barrier
@@ -232,10 +238,10 @@ pub(crate) fn hal200_ta_through(
     }
 }
 
-/// The fragment kick the tiling of a HAL200 render waits for on a queue's only pair, if any, as
-/// [`classic_ta_fs_wait`]. No dependency class of its kicks holds fragment work for the completion
-/// of the pair's previous fragment, so tiling carries that wait. `through` is what
-/// [`hal200_ta_through`] found and `newest` the kick and stamp of the pair's previous render.
+/// The fragment kick the tiling of a HAL200 render waits for on a queue's only pair, if any. No
+/// dependency class of its kicks holds fragment work for the completion of the pair's previous
+/// fragment, so tiling carries that wait. `through` is what [`hal200_ta_through`] found and
+/// `newest` the kick and stamp of the pair's previous render.
 pub(crate) fn hal200_ta_fs_wait(
     cmd: &DecodedCmd, through: Through, tiling: &mut TilingWaits, newest: (u64, u64), retired: u64,
 ) -> Option<u64> {
@@ -285,11 +291,51 @@ pub(super) fn render_covered(cmd: &ring::DecodedCmd) -> bool {
     cmd.render.ta_prior_render != 0 || cmd.render.frag_prior_render != 0
 }
 
+pub(crate) const fn classic_stamp_max(a: u32, b: u32) -> u32 {
+    if b.wrapping_sub(a) < 0x8000_0000 { b } else { a }
+}
+
+/// Upper bound on non-cross-queue entries pushed to `CL_R_TA_RING_OFF` for a Classic render pass
+/// (1 work entry plus optional FS wait, InitBM + its compute barrier, or cluster wait + TA
+/// compute barrier). Used before `StampSlot::push_full` to keep total TA ring entries within
+/// `CLASSIC_MAX_TA_RING_ENTRIES` (5).
+pub(crate) fn classic_ta_non_cross_entries(
+    initbm: bool, has_fs_wait: bool, has_init_bar: bool, has_ct_wait: bool, has_ta_comp_bar: bool,
+) -> usize {
+    1 + usize::from(has_fs_wait)
+        + if initbm {
+            1 + usize::from(has_init_bar)
+        } else {
+            usize::from(has_ct_wait) + usize::from(has_ta_comp_bar)
+        }
+}
+
+/// Whether a Classic queue's cross-queue firmware waits fit in both the ring entry budget
+/// (`CLASSIC_MAX_COMP_RING_ENTRIES = 3` for compute; `CLASSIC_MAX_TA_RING_ENTRIES = 5` checked
+/// per-pass for render) and `StampEntry`'s 2-slot producer / pin capacity.
+pub(crate) fn classic_fw_wait_representable(
+    is_compute: bool, live_foreign: usize, has_local_render_producer: bool, has_own_fence: bool,
+) -> bool {
+    if is_compute {
+        let reserved = usize::from(has_local_render_producer) + usize::from(has_own_fence);
+        live_foreign <= 2usize.saturating_sub(reserved)
+    } else {
+        live_foreign <= 2
+    }
+}
+
 pub(super) fn backlog_max_fw_waits(
-    is_m5: bool, render_cross_waits: bool, is_compute: bool, local_render_busy: bool,
+    is_m5: bool, is_classic: bool, render_cross_waits: bool, is_compute: bool,
+    local_render_busy: bool,
 ) -> usize {
     if is_m5 && render_cross_waits {
         FW_WAITS
+    } else if is_classic {
+        if !is_compute {
+            if render_cross_waits { 2 } else { 0 }
+        } else {
+            2usize.saturating_sub(usize::from(local_render_busy))
+        }
     } else if !is_compute && render_cross_waits {
         1
     } else if is_compute && !local_render_busy {

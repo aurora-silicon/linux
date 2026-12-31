@@ -44,6 +44,29 @@ static void afk_compact_header_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, afk_validate_h17p_header(record, sizeof(record)));
 }
 
+static void afk_announce_only_test(struct kunit *test)
+{
+	static const struct apple_epic_service_ops services[] = {
+		{ .name = "disp0-service", .announce_only = true },
+		{}
+	};
+	struct apple_dcp_afkep *ep = test->priv;
+	u8 name[32] = "disp0-service";
+	unsigned int i;
+
+	ep->wire_v2 = true;
+	ep->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ep->endpoint = DISP0_ENDPOINT;
+	ep->ops = services;
+
+	/* Repeated announcements must leave the existing channel alone. */
+	for (i = 0; i < 2 * AFK_MAX_CHANNEL; i++)
+		afk_recv_handle_init(ep, 3, name, sizeof(name));
+	KUNIT_EXPECT_EQ(test, ep->num_channels, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, afk_epic_find_service(ep, 1), &ep->services[0]);
+	KUNIT_EXPECT_NULL(test, afk_epic_find_service(ep, 3));
+}
+
 static void afk_short_epic_test(struct kunit *test)
 {
 	struct apple_dcp_afkep *ep = test->priv;
@@ -690,6 +713,7 @@ static struct kunit_case afk_parser_cases[] = {
 	KUNIT_CASE(afk_t8152_dptx_short_reply_test),
 #endif
 	KUNIT_CASE(afk_compact_header_test),
+	KUNIT_CASE(afk_announce_only_test),
 	KUNIT_CASE(afk_short_epic_test),
 	KUNIT_CASE(afk_short_reply_test),
 	KUNIT_CASE(afk_reply_index_test),

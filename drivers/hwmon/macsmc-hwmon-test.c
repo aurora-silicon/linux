@@ -1126,6 +1126,12 @@ static void macsmc_hwmon_test_temp_no_data_marker(struct kunit *test)
 		int error;
 		long expected;
 	} cases[] = {
+		/* TTPD on J716s returns both of these finite floats. */
+		{ 0xcd924920, -ENODATA },	/* -306783232.0f */
+		{ 0xcd92491f, -ENODATA },	/* -306783200.0f */
+		{ 0xc3889354, -ENODATA },	/* -273151 mC */
+		{ 0xc3889334, 0, -273150 },
+		{ 0xc1200000, 0, -10000 },
 		/* 1024.0 C is the SMC no-reading marker (for example TNSz on K116s). */
 		{ 0x44800000, -ENODATA },	/* 1024.0f */
 		{ 0x447fffff, 0, 1023999 },	/* just below 1024.0f */

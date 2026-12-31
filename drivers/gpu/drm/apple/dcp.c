@@ -3558,10 +3558,9 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 	/*
 	 * Send nothing while too much is unanswered: the reconnect work tries
 	 * again, for a connect made outside it too. What it does not retry is
-	 * not held back: the tunnels it connects only once, and fixed HDMI.
+	 * not held back: T8132 dcpext and fixed HDMI.
 	 */
-	if (dcp_is_typec_output(dcp) &&
-	    !dcp_uses_t6020_tunnel_flow(dcp) && !dcp_t8132_ext_hw(dcp) &&
+	if (dcp_is_typec_output(dcp) && !dcp_t8132_ext_hw(dcp) &&
 	    (!dcp->dptxport[port].connected || dcp->dptxport[port].release_timed_out) &&
 	    afk_service_pending_cmds(dcp->dptxport[port].service) >= DPTX_RECONNECT_MAX_PENDING) {
 		dev_dbg(dcp->dev, "DPTX port %u: too many calls unanswered to connect\n", port);
@@ -4534,7 +4533,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 	unsigned long started = jiffies;
 	u32 generation;
 	unsigned int tries, limit;
-	bool recovery;
+	bool recovery, t6020;
 	int ret;
 
 	/*
@@ -4557,7 +4556,9 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 			return;
 		generation = dcp->typec_reconnect_generation;
 		session = dcp->typec_reconnect_session;
-		recovery = dcp->typec_reconnect_recovery;
+		/* T6020 attaches inline. Its retries must not undo a later DPMS off. */
+		t6020 = dcp_uses_t6020_tunnel_flow(dcp);
+		recovery = dcp->typec_reconnect_recovery || t6020;
 	}
 
 	if (dcp_typec_sessionless(dcp)) {
@@ -4578,7 +4579,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 				return;
 		}
 	}
-	if (!ret)
+	if (!ret || (t6020 && ret == -ESTALE))
 		return;
 	/* A display held for this link will not get ready. */
 	if (READ_ONCE(dcp->external_error))
@@ -4592,8 +4593,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 	 * the event that ends what kept it (dcp_typec_resume_locked())
 	 * connects again.
 	 */
-	limit = dcp_uses_t6020_tunnel_flow(dcp) || dcp_t8132_ext_hw(dcp) ?
-		1 : DPTX_RECONNECT_RETRIES;
+	limit = dcp_t8132_ext_hw(dcp) ? 1 : DPTX_RECONNECT_RETRIES;
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		if (generation != dcp->typec_reconnect_generation)
 			return;
@@ -5225,6 +5225,7 @@ static int __dcp_dptx_connect_oob(struct apple_dcp *dcp, u32 port, const u64 *dr
 
 int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_connect_oob, pdev, port);
 	return __dcp_dptx_connect_oob(platform_get_drvdata(pdev), port, NULL);
 }
 
@@ -5474,6 +5475,7 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 /* The display was unplugged, or lost its pipeline with no other to take it. */
 int dcp_dptx_unplug_oob(struct platform_device *pdev, u32 port)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_unplug_oob, pdev, port);
 	return dcp_dptx_drop_oob(pdev, port, true);
 }
 
@@ -7626,8 +7628,14 @@ int dcp_poweron(struct platform_device *pdev)
 	if (dcp_is_typec_output(dcp)) {
 		/* This CRTC now owns the current Type-C display session. */
 		dcp_typec_claim(dcp);
+		/*
+		 * Firmware 27 direct Type-C pipes keep DPTX connected across
+		 * DPMS off, so dcp_dptx_connect() is a no-op and no fresh
+		 * IOMFB hotplug arrives unless DPTX was withdrawn (e.g. S2R).
+		 */
 		wait_for_typec_hpd = READ_ONCE(dcp->typec_crtc_off) &&
-				    READ_ONCE(dcp->typec_cable_connected);
+				    READ_ONCE(dcp->typec_cable_connected) &&
+				    !READ_ONCE(dcp->dptxport[0].connected);
 		WRITE_ONCE(dcp->typec_crtc_off, false);
 		WRITE_ONCE(dcp->typec_follow_start, false);
 		/*
@@ -7998,6 +8006,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	}
 
 	if (dcp_typec_keep_dptx_on_dpms(dcp)) {
+		dcp_typec_crtc_turned_off(dcp);
 		cancel_delayed_work(&dcp->typec_reconnect_wq);
 		return _dcp_poweroff(dcp, false);
 	}
@@ -11303,6 +11312,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext_v27 = {
  *   (dcp_s2r_layout_from_dt()). It has no secure mailbox.
  * - v27_idle_cache: static-frame idle caching reaches active state 4 with
  *   measured display power savings on J713.
+ * - fw27_xrgb_x_alpha: sends opaque-X (A352 0x4f = 0) on firmware 27.2 so
+ *   8-bit XRGB primaries scan out opaque and expose the hardware cursor plane.
  */
 static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
 	.firmware_dma_bits = 41,
@@ -11313,6 +11324,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
 	.s2r_no_secure_port = true,
 	.afk_name_fallback = true,
 	.v27_idle_cache = true,
+	.fw27_xrgb_x_alpha = true,
 };
 
 /*
@@ -11325,9 +11337,10 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
  * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
  * and cyans black on the panel): their primaries offer alpha formats only
  * unless opaque-X is verified for the build. The T6050, T8152 (J804),
- * T8122 (J615) and T6030 panels, and T8142 external processors, blend X as
- * alpha too while offering XRGB (linux#4453, linux#7914, linux#8483) and
- * are verified to accept A352 0x4f on firmware 27.2.
+ * T8122 (J615), T6030 and T8132 (J713) panels, and T8142 external
+ * processors, blend X as alpha too while offering XRGB (linux#4453,
+ * linux#7914, linux#8483) and are verified to accept A352 0x4f on
+ * firmware 27.2.
  * Other chips (e.g. T8112/J493) refuse 0x4f, so fw27_xrgb_x_alpha stays
  * opt-in per verified chip.
  */
@@ -15322,9 +15335,6 @@ static int dcp_s2r_display_on(struct apple_dcp *dcp)
 	reinit_completion(&dcp->s2r_dart_done);
 	WRITE_ONCE(dcp->s2r_active, true);
 
-	if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
-		dcp_v27_upload_prc_cal_locked(dcp, true);
-
 	/* Out of band; either channel answered on macOS. */
 	ret = dcp_s2r_power(dcp, true, true, true);
 	if (ret) {
@@ -16477,8 +16487,6 @@ static void dcp_s2r_light_running(struct apple_dcp *dcp)
 
 	/* A pipe powered on outside iomfb_poweron(): the property is sent again. */
 	iomfb_opaque_x_restarted(dcp);
-	if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
-		dcp_v27_upload_prc_cal_locked(dcp, true);
 	dcp_s2r_find_darts(dcp);
 	WRITE_ONCE(dcp->s2r_dart_err, 0);
 	reinit_completion(&dcp->s2r_dart_done);
@@ -18517,8 +18525,11 @@ restore:
 	if (dcp->hdmi_hpd_irq && fw_runs)
 		dcp_hdmi_unplugged_in_sleep(dcp);
 	/* Observe future edges before sampling any edges lost in sleep. */
-	if (dcp->hdmi_hpd_irq)
+	if (dcp->hdmi_hpd_irq) {
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
+		if (fw_runs)
+			dcp_hdmi_replay_plug(dcp);
+	}
 	dcp_fabric_hdmi_converter_idle(dcp);
 	if (dcp->external_native)
 		enable_work(&dcp->external_audio_work);
@@ -18772,7 +18783,6 @@ static void dcp_hib_quiesce(struct apple_dcp *dcp)
 
 	/* Start over as from probe: clear the surfaces on the first swap. */
 	dcp->surfaces_cleared = false;
-	dcp->have_swap_complete = false;
 	dcp->last_swap_id = 0;
 	if (dcp_hib_is_13_5(dcp)) {
 		WRITE_ONCE(dcp->pipe_off, false);
@@ -19921,6 +19931,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8112 = {
 	.map_reg_dart = true,
 	.s2r_disp_dart_with_dcp = true,
 	.s2r_layout = &dcp_s2r_t8112,
+	.v27_idle_cache = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8112_dcpext = {
@@ -20172,12 +20183,18 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext = {
 };
 #endif
 
-/* T6041 (M4 Pro/Max), desktop 26.6 firmware */
-static const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
+/* T6041 (M4 Pro/Max), desktop 26.6 or firmware 27 */
+VISIBLE_IF_KUNIT const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
 	.iboot_handoff = "apple,t6041-handoff",
 	.num_dptx_ports = 2,
 	.ready_timeout_ms = 10000,
 	.afk_name_fallback = true,
+	/*
+	 * Active replay (state 4) requires clearing panel refresh compensation
+	 * (property 114) before display power-on when no panel calibration
+	 * tables are loaded; see dcp_v27_idle_cache_disable_prc().
+	 */
+	.v27_idle_cache = true,
 	.fw27_xrgb_alpha_only = true,
 	.expected_regs = t6041_dcp_regs,
 	.num_expected_regs = ARRAY_SIZE(t6041_dcp_regs),
@@ -20358,7 +20375,6 @@ static struct platform_driver apple_platform_driver = {
 	.shutdown	= dcp_platform_shutdown,
 	.driver	= {
 		.name = "apple-dcp",
-		.dev_groups = dcp_peer_probe_groups,
 		.of_match_table	= of_match,
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.pm = pm_sleep_ptr(&dcp_platform_pm_ops),
@@ -21163,6 +21179,8 @@ static int dcp_t6041_display_poweron(struct apple_dcp *dcp)
 		WRITE_ONCE(dcp->s2r_dart_err, 0);
 		reinit_completion(&dcp->s2r_dart_done);
 		WRITE_ONCE(dcp->s2r_active, true);
+		if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
+			dcp_v27_upload_prc_cal_locked(dcp, true);
 		ret = iomfb_s2r_power_v27(dcp, true, true, true);
 		if (ret) {
 			dcp_s2r_dart_end(dcp);

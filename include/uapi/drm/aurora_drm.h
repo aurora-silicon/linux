@@ -148,18 +148,20 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR: a render stage can count back to an
  * earlier render on this queue, as a compute packet does: the stage waits for
  * that render and those before it, and can start while later ones still run.
- * The kernel may wait for more. On Classic and HAL200, tiling with a non-zero
- * ta_prior_render waits for the later of the renders the two counts name, and
- * with a ta_prior_render of 0 waits for the render frag_prior_render names
- * when a render with a non-zero ta_prior_render came between the two (except
- * on a HAL200 queue with two render pairs). On V26B123 HAL200 firmware (where
- * the TA fragment_busy interlock must remain 0), a render that fills the tiler
- * heap runs fragment work (a partial render) while it still tiles, so without
- * that tiling wait a partial render can run before the render frag_prior_render
- * names has ended. On Classic, fragment-only render priors emit an explicit
- * fragment-stage barrier and partial renders stay ordered behind prior fragment
- * work; HAL200 firmware that honors the TA fragment_busy interlock keeps
- * partial renders ordered likewise (DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS).
+ * The kernel may wait for more. On Classic, tiling waits only for the render
+ * ta_prior_render names, fragment-only render priors emit an explicit
+ * fragment-stage barrier, and partial renders stay ordered behind prior
+ * fragment work (DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS). On HAL200, tiling
+ * with a non-zero ta_prior_render waits for the later of the renders the two
+ * counts name, and with a ta_prior_render of 0 waits for the render
+ * frag_prior_render names when a render with a non-zero ta_prior_render came
+ * between the two (except on a HAL200 queue with two render pairs). On V26B123
+ * HAL200 firmware (where the TA fragment_busy interlock must remain 0), a render
+ * that fills the tiler heap runs fragment work (a partial render) while it
+ * still tiles, so without that tiling wait a partial render can run before the
+ * render frag_prior_render names has ended; HAL200 firmware that honors the TA
+ * fragment_busy interlock keeps partial renders ordered likewise
+ * (DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS).
  * On HAL300 and HAL400, tiling honors its own render count on the same render
  * pair while fragment dependencies and overlapping attachment writes remain
  * ordered on the fragment stage. On the other pair, overlapping attachment

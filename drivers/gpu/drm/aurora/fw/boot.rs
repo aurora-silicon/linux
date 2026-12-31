@@ -179,6 +179,7 @@ const fn rtkit_ops(flags: u32) -> bindings::apple_rtkit_ops {
         recv_message: Some(rtkit_recv_cb),
         recv_message_timed: None,
         recv_message_early: Some(rtkit_recv_early_cb),
+        polled_ack: None,
         shmem_setup: Some(rtkit_shmem_setup_cb),
         shmem_setup_ep: None,
         shmem_destroy: Some(rtkit_shmem_destroy_cb),
@@ -358,6 +359,7 @@ impl Firmware {
                 sksm_clpc_deadline_ns: None,
                 effective: 1,
                 ready: false,
+                cooling_load_active: false,
             },
             GFP_KERNEL,
         )?;
@@ -723,8 +725,6 @@ impl Firmware {
         for (va, buf) in [
             (initdata::LOW_PB_DESCRIPTORS, &data.pb_desc),
             (initdata::LOW_PAGE_POOL_DESCRIPTORS, &data.page_pool_desc),
-            (initdata::LOW_COMPLETION_RINGS[0], &data.comp_ring0),
-            (initdata::LOW_COMPLETION_RINGS[1], &data.comp_ring1),
         ] { self.uat.map_lower_fw_pages(va, buf.pages(), PTE_GPU_SHARED_RW)?; }
         let profile = v26::v26b123_profile(cal_chip.clusters)?;
         let mut scratch = KBox::init(
@@ -926,14 +926,16 @@ impl Firmware {
         };
         if is_m5 { mark_clean(bundle_idx); }
         if cal.is_some() {
+            let fw_wc = |size| self.pool.alloc_raw_wc(size, PTE_FW_CACHED_RW, true);
+            let fw_page = || fw_wc(0x4000);
             let mut views = KVec::with_capacity(5, GFP_KERNEL)?;
-            for _ in 0..5 { views.push(page()?, GFP_KERNEL)?; }
+            for _ in 0..5 { views.push(fw_page()?, GFP_KERNEL)?; }
             owned._v26 = Some(KBox::try_init(
                 try_init!(V26Buffers {
-                    hwdata: wc(v26::V26B123_HWDATA_ALLOC_SIZE)?,
+                    hwdata: fw_wc(v26::V26B123_HWDATA_ALLOC_SIZE)?,
                     power_cfg: wc(v26::V26B123_POWER_CONFIG_ALLOC_SIZE)?,
                     power_state: wc(v26::V26B123_POWER_STATE_ALLOC_SIZE)?, policy: page()?,
-                    aon: page()?, aux: page()?, fw_area: page()?,
+                    aon: fw_page()?, aux: fw_page()?, fw_area: fw_page()?,
                     views,
                 }? Error),
                 GFP_KERNEL,
@@ -972,7 +974,7 @@ impl Firmware {
         owned.data.page_pool_desc = push_buf(&mut owned._objs, pp_obj)?;
         let alloc_ring = |low_va, size| -> Result<FwObj> {
             let mut ring = self.pool.alloc(size, completion_pte)?;
-            if !is_m5 && cal.is_none() {
+            if !is_m5 {
                 self.uat.map_lower_fw_pages(low_va, &ring.pages, PTE_GPU_SHARED_RW)?;
                 ring.lower_va = low_va;
             }

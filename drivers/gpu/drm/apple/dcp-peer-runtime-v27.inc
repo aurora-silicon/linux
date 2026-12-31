@@ -230,7 +230,7 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 	      dcp_peer_prepare_v27(dcp, peer, min_vrr);
 	if (ret)
 		goto peer_unlock;
-	ret = dcp_peer_install_video_v27(dcp, peer, timing, color, 4);
+	ret = dcp_peer_install_video_v27(dcp, peer, timing, color);
 	if (!ret) {
 		dcp_peer_finish_v27(dcp, peer);
 		if (dcp->output_pq && dcp_is_typec_output(dcp))
@@ -260,12 +260,18 @@ clear_transition:
 	return ret;
 }
 
-/* A timing faster than one engine's pixel rate: only a pair drives it. */
-bool dcp_peer_needs_pair_v27(struct apple_dcp *dcp, u32 clock_khz)
+/* A timing faster than one engine's nominal pixel rate. */
+static bool dcp_peer_over_rate_v27(struct apple_dcp *dcp, u32 clock_khz)
 {
 	u64 rate = dcp->dptxport[0].caps.total_rate;
 
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && rate && (u64)clock_khz * 1000 > rate;
+}
+
+/* Where engines can pair, only a pair drives such a timing. */
+bool dcp_peer_needs_pair_v27(struct apple_dcp *dcp, u32 clock_khz)
+{
+	return dcp_peer_may_pair_v27(dcp) && dcp_peer_over_rate_v27(dcp, clock_khz);
 }
 
 /*
@@ -292,10 +298,16 @@ u32 dcp_peer_split_width_v27(struct apple_dcp *dcp)
 	return dcp->peer_frames.active ? dcp->peer_tiling.width : 0;
 }
 
-/* A timing only a pair drives, while the platform limit leaves no pair. */
-bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz)
+/*
+ * A timing only a pair drives, while the platform limit leaves no pair. Where
+ * engines cannot pair, one over the rate that the firmware spreads over
+ * several pipes (@multi_pipe): it leaves the others to one engine.
+ */
+bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz, bool multi_pipe)
 {
-	if (!dcp_peer_needs_pair_v27(dcp, clock_khz))
+	if (!dcp_peer_may_pair_v27(dcp))
+		return multi_pipe && dcp_peer_over_rate_v27(dcp, clock_khz);
+	if (!dcp_peer_over_rate_v27(dcp, clock_khz))
 		return false;
 	guard(mutex)(&dcp_peer_lock);
 	return dcp_peer_limited_locked(dcp, NULL, NULL);
@@ -308,7 +320,9 @@ bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz)
  * A CRTC being enabled reserves its peer when the link comes up, in
  * dcp_poweron() after this check; iomfb_modeset() refuses the timing then
  * if no peer was reserved. While the platform limit leaves the display no
- * pair, a paired timing is refused whatever the peer's state.
+ * pair, a paired timing is refused whatever the peer's state. Where engines
+ * cannot pair, one that takes several pipes is refused as well: the DRM core
+ * does not ask dcp_mode_valid() about the mode of a commit.
  */
 int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 		       struct drm_crtc_state *crtc_state)
@@ -317,18 +331,21 @@ int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 	u64 rate = dcp->dptxport[0].caps.total_rate;
 	struct drm_crtc_state *peer_state;
 	struct drm_crtc *peer_crtc;
-	bool pair;
+	bool pair, limited;
 
 	if (!crtc_state->enable || !drm_atomic_crtc_needs_modeset(crtc_state) ||
 	    dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !rate)
 		return 0;
 	pair = dcp_peer_needs_pair_v27(dcp, phys->clock);
+	limited = !pair && dcp_peer_mode_limited_v27(dcp, phys->clock,
+						     dcp_mode_multi_pipe(dcp, phys));
 	dev_info(dcp->dev, "mode %ux%u@%u: %u kHz against one engine's %llu Hz: %s\n",
 		 phys->hdisplay, phys->vdisplay,
 		 drm_mode_vrefresh(phys), phys->clock, rate,
-		 pair ? "needs the pair" : "one engine");
+		 pair ? "needs the pair" : limited ? "needs several engines" :
+		 dcp_peer_over_rate_v27(dcp, phys->clock) ? "left to the firmware" : "one engine");
 	if (!pair)
-		return 0;
+		return limited ? -EINVAL : 0;
 	scoped_guard(mutex, &dcp_peer_lock) {
 		struct apple_dcp *peer = dcp->peer_reserved;
 		unsigned int displays, engines;

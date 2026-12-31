@@ -648,6 +648,8 @@ struct apple_sleep_ops {
 
 	/* Optional: the SoC's own register map, in place of the common one */
 	int (*map_regs)(struct apple_sleep *s);
+	/* Optional: attach SoC power domains before publishing ops; may defer. */
+	int (*init_domains)(struct apple_sleep *s);
 	int (*begin)(struct apple_sleep *s);
 	/*
 	 * Optional: what the sleep lowers before the first stop. It comes after every check, as
@@ -8287,6 +8289,9 @@ static void t8132_wake(struct apple_sleep *s)
 
 static int apple_sleep_smc_late_notice(struct apple_sleep *s)
 {
+	int ret;
+
+	s->smc_event_taken = false;
 	if (!s->soc->smc_policy && !apple_sleep_smc_defer_notice())
 		return 0;
 	if (!s->smc.dev || !s->smc.late_notice)
@@ -8294,7 +8299,9 @@ static int apple_sleep_smc_late_notice(struct apple_sleep *s)
 	if ((s->soc->early_context || apple_sleep_smc_defer_notice()) &&
 	    (!s->smc.saved_ops || !s->smc.held))
 		return -EBUSY;
-	return s->smc.late_notice(s->smc.data, &s->smc_idle_sent, &s->smc_idle_ack);
+	ret = s->smc.late_notice(s->smc.data, &s->smc_idle_sent, &s->smc_idle_ack);
+	s->smc_event_taken = ret > 0;
+	return min(ret, 0);
 }
 
 /* Past the point of no return: one pmVC write alone, as macOS's after ANS. */
@@ -18135,6 +18142,12 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	if (s->soc->ops->init_domains) {
+		ret = s->soc->ops->init_domains(s);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot attach power domains\n");
+	}
+
 	platform_set_drvdata(pdev, s);
 
 	ret = spin_table_set_power_ops(s->soc->ops->cpu_prepare ? &sleep_cpu_prepared_power_ops :
@@ -18802,24 +18815,28 @@ static int t8142_pmu(struct apple_sleep *s, u32 mask, u8 opcode, u16 address, co
 static void t8142_alarm_prepare(struct apple_sleep *s)
 {
 	u32 mask = s->soc->spmi_notify_sleep;
+	u64 at = __arch_counter_get_cntpct();
 	u8 ticks[8] = {}, control, masked;
 
 	t8142_alarm_ok = false;
 	t8142_post_ret = -ENODATA;
+	s->rtc.read = false;
 	if (!s->spmi || !READ_ONCE(sleep_pmu_alarm))
-		return;
+		goto soon; /* The RTC isn't read: it only says that an event is lost. */
 	t6050_sleep_pmu_drain(s);
 	/*
 	 * A cancelled alarm keeps its compare: only the control and the mask say that it is off.
-	 * Armed again after the timer, it would wake the Mac at a time nobody asked for.
+	 * Armed again after the timer, it would wake the Mac at a time nobody asked for. An event
+	 * of the SMC's that was read needs the RTC either way (sleep_rtc_wake_soon()).
 	 */
 	if (!t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_CTL, NULL, &control, 1) &&
 	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_MASK, NULL, &masked, 1) &&
-	    t6050_rtc_alarm_armed(control, masked) &&
+	    (s->smc_event_taken || t6050_rtc_alarm_armed(control, masked)) &&
 	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE, NULL, t8142_alarm, 4) &&
 	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COUNTER, NULL, ticks, 6)) {
 		t8142_alarm_counter = get_unaligned_le64(ticks) >> 16;
-		t8142_alarm_ok = true;
+		t8142_alarm_ok = t6050_rtc_alarm_armed(control, masked);
+		sleep_rtc_found(s, at, control, masked, t8142_alarm, ticks);
 	}
 	t6050_sleep_pmu_drain(s);
 	/*
@@ -18827,13 +18844,19 @@ static void t8142_alarm_prepare(struct apple_sleep *s)
 	 * from an earlier sleep or boot stays in the PMU). Armed again it fires at once and the
 	 * sleep ends within a second (J815: woken by NUB.SPMI0.SW3 after 0.3 s, counter 21934583,
 	 * compare 21932395). Leave the RTC as it is for this sleep, as with pmu_alarm=0: a key,
-	 * the trackpad, the lid or the power button still wake it.
+	 * the trackpad, the lid or the power button still wake it. For an event that was read, a
+	 * sleep that ends at once is what is wanted.
 	 */
-	if (t8142_alarm_ok && get_unaligned_le32(t8142_alarm) <= t8142_alarm_counter) {
+	if (t8142_alarm_ok && !s->smc_event_taken &&
+	    get_unaligned_le32(t8142_alarm) <= t8142_alarm_counter) {
 		pr_info("apple-sleep: T8142 PMU alarm %u already passed (counter %llu): not re-armed\n",
 			get_unaligned_le32(t8142_alarm), t8142_alarm_counter);
 		t8142_alarm_ok = false;
 	}
+soon:
+	/* The timer comes a few milliseconds from here. */
+	s->timer_at = __arch_counter_get_cntpct();
+	sleep_rtc_wake_soon(s, s->timer_at, t8142_alarm, &t8142_alarm_ok);
 }
 
 static void t8142_post_timer(struct apple_sleep *s)
@@ -18862,6 +18885,37 @@ static void t8142_post_timer(struct apple_sleep *s)
 	if (!ret)
 		sleep_spmi_alarm_wake_arm(s);
 	t8142_post_ret = ret;
+}
+
+static int t8142_pmu_wake_write(struct apple_sleep *s, u16 address, const u8 *val,
+				unsigned int len)
+{
+	u32 mask = readl(s->spmi + M5_SPMI_IRQ_EN) & ~M5_SPMI_IRQ_DONE;
+	int ret = t8142_pmu(s, mask, T6050_SPMI_EXT_WRITEL, address, val, NULL, len);
+
+	/* The SPMI driver runs next: a late reply is waited for here, and drained. */
+	if (ret)
+		udelay(T6050_PMU_LATE_REPLY_US);
+	return ret;
+}
+
+/* After the wake, before any device resumes: the RTC as its driver left it. */
+static void t8142_pmu_wake(struct apple_sleep *s)
+{
+	bool locked, skip;
+	u32 enable;
+
+	if (!s->rtc.ours)
+		return;
+	dev_info(s->dev, "an SMC event came in the sleep's last steps: the PMU's alarm was set to wake for it\n");
+	locked = sleep_pmu_lock(s, true, &skip);
+	enable = readl(s->spmi + M5_SPMI_IRQ_EN);
+	t6050_sleep_pmu_drain(s);
+	sleep_rtc_restore(s, t8142_pmu_wake_write);
+	t6050_sleep_pmu_drain(s);
+	writel(enable, s->spmi + M5_SPMI_IRQ_EN);
+	if (locked)
+		apple_spmi_fifo_unlock(s->pmu_bus);
 }
 
 /*
@@ -18996,8 +19050,10 @@ static void t8142_commit_note(struct apple_sleep *s)
 	u8 flags = 0, src = 0xff;
 	int i;
 
-	if (!sleep_notes_on(s))
+	if (!sleep_notes_on(s)) {
+		t8142_alarm_prepare(s); /* Not a note: the alarm has its own parameter. */
 		return;
+	}
 	if (s->cpus_stop_ret)
 		flags |= 0x01;
 	/* 0x02 and 0x04 were the SoC and DCS perf-state steps, which are gone. */
@@ -19780,6 +19836,7 @@ static const struct apple_sleep_ops t8142_sleep_ops = {
 	.post_timer = t8142_post_timer,
 	.macos_off_at_commit = t8142_macos_off_at_commit,
 	.wake = t8142_wake,
+	.pmu_wake = t8142_pmu_wake,
 	.aic_mask_all = aic_sleep_mask_all,
 	.aic_ack = aic_sleep_ack,
 	.aic_restore = aic_sleep_restore,

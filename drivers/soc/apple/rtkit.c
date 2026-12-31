@@ -4072,8 +4072,9 @@ static int apple_rtkit_polled_room(struct apple_rtkit *rtk)
 }
 
 /*
- * Only what an idle needs: the state acks, notifications answered as they come, and OSLOG
- * counters echoed, without which the firmware takes no AP power notice.
+ * Only what an idle needs: the state acks, notifications answered as they come,
+ * OSLOG counters echoed, and any application-endpoint notification whose
+ * firmware blocks power-down until the host replies.
  */
 static void apple_rtkit_polled_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg, void *cookie)
 {
@@ -4096,6 +4097,18 @@ static void apple_rtkit_polled_rx(struct apple_mbox *mbox, struct apple_mbox_msg
 			rtk->ap_power_state = state;
 	} else if (apple_rtkit_notification_msg(ep, msg.msg0)) {
 		apple_rtkit_polled_echo(rtk, msg);
+	} else if (ep >= APPLE_RTKIT_APP_ENDPOINT_START &&
+		   rtk->ops->polled_ack) {
+		u64 reply;
+
+		if (rtk->ops->polled_ack(rtk->cookie, ep, msg.msg0, &reply)) {
+			struct apple_mbox_msg ack = {
+				.msg0 = reply,
+				.msg1 = ep,
+			};
+
+			apple_rtkit_polled_echo(rtk, ack);
+		}
 	}
 	if (!matched)
 		return;
