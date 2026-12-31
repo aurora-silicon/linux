@@ -5,6 +5,7 @@
 #include <linux/ioport.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_irq.h>
 
 #include <kunit/test.h>
 
@@ -270,6 +271,106 @@ static struct kunit_suite of_platform_claim_suite = {
 };
 kunit_test_suite(of_platform_claim_suite);
 #endif /* CONFIG_OF_ADDRESS */
+
+#if IS_ENABLED(CONFIG_OF_IRQ) && IS_ENABLED(CONFIG_OF_KOBJ)
+static const __be32 of_irq_test_cells[] = { cpu_to_be32(1) };
+static const __be32 of_irq_test_no_cells[] = { 0 };
+
+/* A controller with two levels of nodes below it that have no interrupt-map. */
+struct of_irq_test_tree {
+	struct device_node ctrl, bus, dev;
+	struct property ctrl_props[3], bus_props[1], dev_props[1];
+};
+
+static struct of_irq_test_tree *of_irq_test_tree(struct kunit *test)
+{
+	struct of_irq_test_tree *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	t->ctrl_props[0] = (struct property){ .name = "interrupt-controller",
+		.next = &t->ctrl_props[1] };
+	t->ctrl_props[1] = (struct property){ .name = "#interrupt-cells",
+		.length = sizeof(of_irq_test_cells), .value = (void *)of_irq_test_cells,
+		.next = &t->ctrl_props[2] };
+	t->ctrl_props[2] = (struct property){ .name = "#address-cells",
+		.length = sizeof(of_irq_test_no_cells), .value = (void *)of_irq_test_no_cells };
+	t->bus_props[0] = t->ctrl_props[1];
+	t->bus_props[0].next = NULL;
+	t->dev_props[0] = t->bus_props[0];
+
+	t->ctrl.properties = t->ctrl_props;
+	t->bus.properties = t->bus_props;
+	t->dev.properties = t->dev_props;
+	t->bus.parent = &t->ctrl;
+	t->dev.parent = &t->bus;
+	t->ctrl.full_name = "ctrl";
+	t->bus.full_name = "bus";
+	t->dev.full_name = "dev";
+	of_node_init(&t->ctrl);
+	of_node_init(&t->bus);
+	of_node_init(&t->dev);
+	return t;
+}
+
+/* The controller that was found is returned, with the one reference taken. */
+static void of_irq_test_parse(struct kunit *test, struct of_irq_test_tree *t,
+			      struct device_node *start)
+{
+	struct of_phandle_args args = { .np = start, .args_count = 1, .args = { 5 } };
+
+	KUNIT_ASSERT_EQ(test, of_irq_parse_raw(NULL, &args), 0);
+	KUNIT_EXPECT_PTR_EQ(test, args.np, &t->ctrl);
+	KUNIT_EXPECT_EQ(test, args.args_count, 1);
+	KUNIT_EXPECT_EQ(test, args.args[0], 5);
+	KUNIT_EXPECT_EQ(test, kref_read(&t->ctrl.kobj.kref), 2);
+	KUNIT_EXPECT_EQ(test, kref_read(&t->bus.kobj.kref), 1);
+	KUNIT_EXPECT_EQ(test, kref_read(&t->dev.kobj.kref), 1);
+}
+
+static void of_irq_parse_raw_at_controller(struct kunit *test)
+{
+	struct of_irq_test_tree *t = of_irq_test_tree(test);
+
+	of_irq_test_parse(test, t, &t->ctrl);
+}
+
+static void of_irq_parse_raw_from_child(struct kunit *test)
+{
+	struct of_irq_test_tree *t = of_irq_test_tree(test);
+
+	of_irq_test_parse(test, t, &t->bus);
+}
+
+static void of_irq_parse_raw_from_grandchild(struct kunit *test)
+{
+	struct of_irq_test_tree *t = of_irq_test_tree(test);
+
+	of_irq_test_parse(test, t, &t->dev);
+}
+
+/* A node without #interrupt-cells is skipped before the walk starts. */
+static void of_irq_parse_raw_skips_node_without_cells(struct kunit *test)
+{
+	struct of_irq_test_tree *t = of_irq_test_tree(test);
+
+	t->bus.properties = NULL;
+	of_irq_test_parse(test, t, &t->bus);
+}
+
+static struct kunit_case of_irq_test_cases[] = {
+	KUNIT_CASE(of_irq_parse_raw_at_controller),
+	KUNIT_CASE(of_irq_parse_raw_from_child),
+	KUNIT_CASE(of_irq_parse_raw_from_grandchild),
+	KUNIT_CASE(of_irq_parse_raw_skips_node_without_cells),
+	{}
+};
+
+static struct kunit_suite of_irq_suite = {
+	.name = "of_irq",
+	.test_cases = of_irq_test_cases,
+};
+kunit_test_suite(of_irq_suite);
+#endif /* CONFIG_OF_IRQ && CONFIG_OF_KOBJ */
 
 kunit_test_suites(
 	&of_dtb_suite, &of_address_suite,
