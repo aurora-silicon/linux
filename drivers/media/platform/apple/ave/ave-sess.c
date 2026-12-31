@@ -9,6 +9,7 @@
  *
  * Copyright The Aurora Silicon Contributors
  */
+#include <linux/bitops.h>
 #include <linux/crc32.h>
 #include <linux/device.h>
 #include <linux/jiffies.h>
@@ -1612,6 +1613,435 @@ static bool ave_valid_h264_sps(const u8 *nal, size_t len)
 	return true;
 }
 
+#define AVE_H264_SPS_MAX_RBSP	192
+#define AVE_H264_SPS_VUI_SLACK	10
+#define AVE_H264_SPS_MAX_NAL	296
+
+struct ave_sps_rbsp {
+	u8 b[AVE_H264_SPS_MAX_RBSP];
+	unsigned int n, pos;
+};
+
+static int ave_sps_rbsp_bit(struct ave_sps_rbsp *r)
+{
+	int bit;
+
+	if (r->pos >= r->n * 8)
+		return -1;
+	bit = (r->b[r->pos / 8] >> (7 - r->pos % 8)) & 1;
+	r->pos++;
+	return bit;
+}
+
+static s64 ave_sps_rbsp_ue(struct ave_sps_rbsp *r)
+{
+	unsigned int zeros = 0;
+	u64 v = 0;
+	int bit;
+
+	while ((bit = ave_sps_rbsp_bit(r)) == 0)
+		if (++zeros > 31)
+			return -1;
+	if (bit < 0)
+		return -1;
+	for (unsigned int i = 0; i < zeros; i++) {
+		bit = ave_sps_rbsp_bit(r);
+		if (bit < 0)
+			return -1;
+		v = v << 1 | bit;
+	}
+	return (s64)((1ULL << zeros) - 1 + v);
+}
+
+static bool ave_sps_rbsp_se(struct ave_sps_rbsp *r, s64 *out)
+{
+	s64 u = ave_sps_rbsp_ue(r);
+	s64 v;
+
+	if (u < 0)
+		return false;
+	v = (u & 1) ? ((u + 1) >> 1) : -(u >> 1);
+	if (v < S32_MIN || v > S32_MAX)
+		return false;
+	*out = v;
+	return true;
+}
+
+static bool ave_sps_rbsp_skip_scaling_list(struct ave_sps_rbsp *r,
+					   unsigned int size)
+{
+	int last_scale = 8, next_scale = 8;
+
+	for (unsigned int i = 0; i < size; i++) {
+		if (next_scale) {
+			s64 delta;
+
+			if (!ave_sps_rbsp_se(r, &delta) ||
+			    delta < -128 || delta > 127)
+				return false;
+			next_scale = (last_scale + delta + 256) & 0xff;
+		}
+		last_scale = next_scale ? next_scale : last_scale;
+	}
+	return true;
+}
+
+/* ITU-T H.264 Table A-1 MaxDpbMbs for valid level_idc values (0 if invalid). */
+static u32 ave_h264_max_dpb_mbs(u8 profile_idc, u8 constraint, u8 level_idc)
+{
+	if (level_idc == 9 ||
+	    (level_idc == 11 && (constraint & 0x10) &&
+	     !ave_h264_high_profile(profile_idc)))
+		return 396; /* Level 1b */
+
+	switch (level_idc) {
+	case 10:
+		return 396;
+	case 11:
+		return 900;
+	case 12:
+	case 13:
+	case 20:
+		return 2376;
+	case 21:
+		return 4752;
+	case 22:
+	case 30:
+		return 8100;
+	case 31:
+		return 18000;
+	case 32:
+		return 20480;
+	case 40:
+	case 41:
+		return 32768;
+	case 42:
+		return 34816;
+	case 50:
+		return 110400;
+	case 51:
+	case 52:
+		return 184320;
+	case 60:
+	case 61:
+	case 62:
+		return 696320;
+	default:
+		return 0;
+	}
+}
+
+static bool ave_sps_rbsp_put_bits(struct ave_sps_rbsp *r, u32 val,
+				  unsigned int bits)
+{
+	if (r->pos + bits > sizeof(r->b) * 8)
+		return false;
+	for (unsigned int i = bits; i > 0; i--) {
+		if (val & BIT(i - 1))
+			r->b[r->pos / 8] |= BIT(7 - r->pos % 8);
+		r->pos++;
+	}
+	return true;
+}
+
+static bool ave_sps_rbsp_put_ue(struct ave_sps_rbsp *r, u32 val)
+{
+	u32 code = val + 1;
+	unsigned int bits = fls(code);
+
+	return ave_sps_rbsp_put_bits(r, 0, bits - 1) &&
+	       ave_sps_rbsp_put_bits(r, code, bits);
+}
+
+/*
+ * Rewrite an H.264 SPS NAL unit (without start code) that lacks VUI parameters
+ * to append a minimal VUI bitstream_restriction block signalling
+ * max_num_reorder_frames = 0 while preserving all pre-VUI bits and the
+ * spec-inferred max_dec_frame_buffering for the stream's level and picture
+ * dimensions (ITU-T H.264 7.3.2.1.1, Table A-1, Annex E.1.1 / E.2.1).
+ *
+ * Returns the rewritten NAL length (> 0), or 0 if the SPS already carries VUI,
+ * already has pic_order_cnt_type == 2, is malformed/oversized, or does not fit
+ * in @out_cap.
+ */
+static size_t ave_h264_sps_add_zero_reorder(const u8 *nal, size_t nal_len,
+					    u8 *out, size_t out_cap)
+{
+	struct ave_sps_rbsp r;
+	u8 profile_idc, constraint, level_idc;
+	unsigned int zeros = 0, vui_pos;
+	u32 max_dpb_mbs, refs, width_mbs_m1, height_mu_m1, frame_mbs, dpb;
+	int frame_mbs_only, crop, vui, bit;
+	size_t rbsp_len, out_len = 0;
+	bool high;
+	s64 v;
+
+	if (nal_len < 5 || (nal[0] & 0x9f) != 7 || !(nal[0] & 0x60))
+		return 0;
+
+	/* Unescape NAL payload into bounded RBSP buffer (ITU-T H.264 7.3.1). */
+	r.n = 0;
+	r.pos = 0;
+	for (size_t i = 1; i < nal_len; i++) {
+		u8 b = nal[i];
+
+		if (zeros >= 2) {
+			if (b < 3)
+				return 0;
+			if (b == 3) {
+				if (i + 1 >= nal_len || nal[i + 1] > 3)
+					return 0;
+				zeros = 0;
+				continue;
+			}
+		}
+		if (r.n >= AVE_H264_SPS_MAX_RBSP - AVE_H264_SPS_VUI_SLACK)
+			return 0;
+		r.b[r.n++] = b;
+		zeros = b ? 0 : zeros + 1;
+	}
+	if (r.n < 4)
+		return 0;
+
+	profile_idc = r.b[0];
+	constraint = r.b[1];
+	level_idc = r.b[2];
+	high = ave_h264_high_profile(profile_idc);
+	if (!high && profile_idc != 66 && profile_idc != 77 && profile_idc != 88)
+		return 0;
+	if (constraint & 0x03)
+		return 0;
+	max_dpb_mbs = ave_h264_max_dpb_mbs(profile_idc, constraint, level_idc);
+	if (!max_dpb_mbs)
+		return 0;
+
+	r.pos = 24;
+	v = ave_sps_rbsp_ue(&r); /* seq_parameter_set_id */
+	if (v < 0 || v > 31)
+		return 0;
+
+	if (high) {
+		s64 chroma_fmt = ave_sps_rbsp_ue(&r); /* chroma_format_idc */
+
+		if (chroma_fmt < 0 || chroma_fmt > 3)
+			return 0;
+		if (chroma_fmt == 3 && ave_sps_rbsp_bit(&r) < 0)
+			return 0; /* separate_colour_plane_flag */
+		v = ave_sps_rbsp_ue(&r); /* bit_depth_luma_minus8 */
+		if (v < 0 || v > 6)
+			return 0;
+		v = ave_sps_rbsp_ue(&r); /* bit_depth_chroma_minus8 */
+		if (v < 0 || v > 6)
+			return 0;
+		if (ave_sps_rbsp_bit(&r) < 0) /* qpprime_y_zero_transform_bypass */
+			return 0;
+		bit = ave_sps_rbsp_bit(&r); /* seq_scaling_matrix_present_flag */
+		if (bit < 0)
+			return 0;
+		if (bit) {
+			unsigned int n_lists = chroma_fmt != 3 ? 8 : 12;
+
+			for (unsigned int i = 0; i < n_lists; i++) {
+				bit = ave_sps_rbsp_bit(&r);
+				if (bit < 0)
+					return 0;
+				if (bit && !ave_sps_rbsp_skip_scaling_list(&r,
+									   i < 6 ? 16 : 64))
+					return 0;
+			}
+		}
+	}
+
+	v = ave_sps_rbsp_ue(&r); /* log2_max_frame_num_minus4 */
+	if (v < 0 || v > 12)
+		return 0;
+
+	v = ave_sps_rbsp_ue(&r); /* pic_order_cnt_type */
+	if (v < 0 || v > 2)
+		return 0;
+	if (v == 2)
+		return 0; /* POC type 2 already implies zero reordering */
+	if (v == 0) {
+		v = ave_sps_rbsp_ue(&r); /* log2_max_pic_order_cnt_lsb_minus4 */
+		if (v < 0 || v > 12)
+			return 0;
+	} else {
+		s64 dummy, cycle;
+
+		if (ave_sps_rbsp_bit(&r) < 0) /* delta_pic_order_always_zero */
+			return 0;
+		if (!ave_sps_rbsp_se(&r, &dummy) || /* offset_for_non_ref_pic */
+		    !ave_sps_rbsp_se(&r, &dummy))   /* offset_for_top_to_bottom */
+			return 0;
+		cycle = ave_sps_rbsp_ue(&r); /* num_ref_frames_in_poc_cycle */
+		if (cycle < 0 || cycle > 255)
+			return 0;
+		for (s64 i = 0; i < cycle; i++)
+			if (!ave_sps_rbsp_se(&r, &dummy))
+				return 0;
+	}
+
+	v = ave_sps_rbsp_ue(&r); /* max_num_ref_frames */
+	if (v < 0 || v > 16)
+		return 0;
+	refs = v;
+
+	if (ave_sps_rbsp_bit(&r) < 0) /* gaps_in_frame_num_value_allowed */
+		return 0;
+
+	v = ave_sps_rbsp_ue(&r); /* pic_width_in_mbs_minus1 */
+	if (v < 0 || v > 1023)
+		return 0;
+	width_mbs_m1 = v;
+
+	v = ave_sps_rbsp_ue(&r); /* pic_height_in_map_units_minus1 */
+	if (v < 0 || v > 1023)
+		return 0;
+	height_mu_m1 = v;
+
+	frame_mbs_only = ave_sps_rbsp_bit(&r);
+	if (frame_mbs_only < 0)
+		return 0;
+	if (!frame_mbs_only && ave_sps_rbsp_bit(&r) < 0) /* mb_adaptive_ff */
+		return 0;
+
+	if (ave_sps_rbsp_bit(&r) < 0) /* direct_8x8_inference_flag */
+		return 0;
+
+	crop = ave_sps_rbsp_bit(&r); /* frame_cropping_flag */
+	if (crop < 0)
+		return 0;
+	if (crop) {
+		for (unsigned int i = 0; i < 4; i++) {
+			v = ave_sps_rbsp_ue(&r);
+			if (v < 0 || v > 16384)
+				return 0;
+		}
+	}
+
+	vui_pos = r.pos;
+	vui = ave_sps_rbsp_bit(&r); /* vui_parameters_present_flag */
+	if (vui != 0)
+		return 0; /* preserve existing VUI/HRD or bail on truncation */
+
+	/* Strictly require canonical rbsp_trailing_bits() right after VUI=0. */
+	if (ave_sps_rbsp_bit(&r) != 1) /* rbsp_stop_one_bit */
+		return 0;
+	while (r.pos % 8)
+		if (ave_sps_rbsp_bit(&r) != 0)
+			return 0;
+	if (r.pos != r.n * 8)
+		return 0;
+
+	frame_mbs = (width_mbs_m1 + 1) * (height_mu_m1 + 1) *
+		    (2 - frame_mbs_only);
+	dpb = min_t(u32, 16, max_dpb_mbs / frame_mbs);
+	if (dpb < refs)
+		dpb = refs;
+
+	/* Preserve all bits before vui_pos; clear from vui_pos onward. */
+	{
+		unsigned int rem = vui_pos % 8;
+
+		r.b[vui_pos / 8] = rem ? (r.b[vui_pos / 8] & (0xffU << (8 - rem))) : 0;
+	}
+	if (vui_pos / 8 + 1 < sizeof(r.b))
+		memset(r.b + vui_pos / 8 + 1, 0, sizeof(r.b) - (vui_pos / 8 + 1));
+	r.pos = vui_pos;
+
+	/*
+	 * Append minimal VUI (Annex E.1.1 / E.2.1): all optional VUI sections
+	 * absent except bitstream_restriction_flag = 1 with spec defaults and
+	 * max_num_reorder_frames = 0, max_dec_frame_buffering = inferred DPB.
+	 */
+	if (!ave_sps_rbsp_put_bits(&r, 1, 1) ||  /* vui_parameters_present */
+	    !ave_sps_rbsp_put_bits(&r, 0, 8) ||  /* aspect_ratio..pic_struct */
+	    !ave_sps_rbsp_put_bits(&r, 1, 1) ||  /* bitstream_restriction */
+	    !ave_sps_rbsp_put_bits(&r, 1, 1) ||  /* mv_over_pic_boundaries */
+	    !ave_sps_rbsp_put_ue(&r, 2) ||       /* max_bytes_per_pic_denom */
+	    !ave_sps_rbsp_put_ue(&r, 1) ||       /* max_bits_per_mb_denom */
+	    !ave_sps_rbsp_put_ue(&r, 15) ||      /* log2_max_mv_length_h */
+	    !ave_sps_rbsp_put_ue(&r, 15) ||      /* log2_max_mv_length_v */
+	    !ave_sps_rbsp_put_ue(&r, 0) ||       /* max_num_reorder_frames */
+	    !ave_sps_rbsp_put_ue(&r, dpb) ||     /* max_dec_frame_buffering */
+	    !ave_sps_rbsp_put_bits(&r, 1, 1))    /* rbsp_stop_one_bit */
+		return 0;
+
+	rbsp_len = DIV_ROUND_UP(r.pos, 8);
+	if (out_cap < 1)
+		return 0;
+	out[out_len++] = nal[0];
+	zeros = 0;
+	for (size_t i = 0; i < rbsp_len; i++) {
+		u8 b = r.b[i];
+
+		if (zeros >= 2 && b <= 3) {
+			if (out_len >= out_cap)
+				return 0;
+			out[out_len++] = 3;
+			zeros = 0;
+		}
+		if (out_len >= out_cap)
+			return 0;
+		out[out_len++] = b;
+		zeros = b ? 0 : zeros + 1;
+	}
+	return out_len;
+}
+
+/*
+ * Rewrite eligible H.264 SPS NAL units in an Annex B buffer in place,
+ * respecting @room. Leaves any ineligible, already-VUI, malformed, or
+ * over-capacity SPS untouched.
+ */
+static size_t ave_h264_patch_annexb_sps(u8 *buf, size_t len, size_t room)
+{
+	u8 patched[AVE_H264_SPS_MAX_NAL];
+	size_t i = 0;
+
+	if (len > room)
+		return len;
+
+	while (i + 3 < len) {
+		size_t nal_start, next_sc, nal_end, orig_len, new_len;
+
+		if (buf[i] || buf[i + 1] || buf[i + 2] != 1) {
+			i++;
+			continue;
+		}
+		nal_start = i + 3;
+		next_sc = len;
+		for (size_t j = nal_start; j + 2 < len; j++) {
+			if (!buf[j] && !buf[j + 1] && buf[j + 2] == 1) {
+				next_sc = j;
+				break;
+			}
+		}
+
+		if ((buf[nal_start] & 0x1f) == 7) {
+			/* Preserve leading 0x00 of a following 4-byte start code. */
+			nal_end = next_sc;
+			while (nal_end > nal_start && !buf[nal_end - 1])
+				nal_end--;
+			orig_len = nal_end - nal_start;
+			new_len = ave_h264_sps_add_zero_reorder(buf + nal_start,
+								orig_len,
+								patched,
+								sizeof(patched));
+			if (new_len &&
+			    (new_len <= orig_len || new_len - orig_len <= room - len)) {
+				memmove(buf + nal_start + new_len,
+					buf + nal_end, len - nal_end);
+				memcpy(buf + nal_start, patched, new_len);
+				len = len - orig_len + new_len;
+				next_sc = next_sc - orig_len + new_len;
+			}
+		}
+		i = next_sc;
+	}
+	return len;
+}
+
 /*
  * Check that @nal begins with a syntactically valid HEVC VPS (ITU-T H.265
  * 7.3.1.2, 7.3.2.1, 7.4.2.2, 7.4.3.1).
@@ -1849,6 +2279,7 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 	struct ave_slot *s = &sess->slot[slot];
 	const struct ave_fw_layout *fw = ctx->ave->layout;
 	bool hevc = sess->p.codec == AVE_CODEC_HEVC;
+	bool zero_reorder_h264 = !hevc && sess->p.reorder_off && !sess->p.bframes;
 	u8 *out = vb2_plane_vaddr(&dst->vb2_buf, 0);
 	size_t room = vb2_plane_size(&dst->vb2_buf, 0);
 	const u8 *meta = s->meta.cpu;
@@ -1913,9 +2344,15 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 		}
 	}
 	if (ps) {
+		if (zero_reorder_h264 && result.coded_bytes <= room &&
+		    ps <= room - result.coded_bytes)
+			ps = ave_h264_patch_annexb_sps(out, ps,
+						       room - result.coded_bytes);
 		if (ps <= sizeof(sess->param_sets_cache)) {
 			memcpy(sess->param_sets_cache, out, ps);
 			sess->param_sets_cache_len = ps;
+		} else {
+			sess->param_sets_cache_len = 0;
 		}
 	} else if (sess->param_sets_cache_len &&
 		   result.coded_bytes && s->coded.cpu &&
@@ -1974,6 +2411,14 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 	memcpy(out + ps + result.slice_header_bytes, s->coded.cpu,
 	       result.coded_bytes);
 	len = ps + (size_t)result.slice_header_bytes + result.coded_bytes;
+	if (zero_reorder_h264) {
+		size_t coded_off = ps + (size_t)result.slice_header_bytes;
+
+		len = coded_off +
+		      ave_h264_patch_annexb_sps(out + coded_off,
+						result.coded_bytes,
+						room - coded_off);
+	}
 
 	if (!ave_starts_annexb(out, len))
 		ave_sess_dump(ctx, s, "not Annex B");
@@ -2692,6 +3137,323 @@ static void ave_sess_cbr_rate_drop_test(struct kunit *test)
 	}
 }
 
+static void ave_sess_h264_vui_zero_reorder_test(struct kunit *test)
+{
+	/* Reporter B=0 Main@L3.1 1280x720 (refs=1, POC=0, no VUI -> DPB=5). */
+	static const u8 sps_b0_in[] = {
+		0x27, 0x4d, 0x00, 0x1f, 0xab, 0x40, 0x28, 0x02, 0xdc, 0x80,
+	};
+	static const u8 sps_b0_out[] = {
+		0x27, 0x4d, 0x00, 0x1f, 0xab, 0x40, 0x28, 0x02,
+		0xdd, 0x00, 0xda, 0x08, 0x04, 0x26, 0x80,
+	};
+	/* Reporter B=3 Main@L3.1 1280x720 (refs=4, POC=0): must stay unchanged. */
+	static const u8 sps_b3_in[] = {
+		0x27, 0x4d, 0x00, 0x1f, 0xab, 0x28, 0x0a, 0x00, 0xb7, 0x20,
+	};
+	/* High@L4.2 1250x1448 cropped (refs=1, POC=0, no VUI -> DPB=4). */
+	static const u8 sps_high_in[] = {
+		0x67, 0x64, 0x00, 0x2a, 0xac, 0x56, 0x80, 0x4f,
+		0x02, 0xdf, 0x88, 0x95,
+	};
+	static const u8 sps_high_out[] = {
+		0x67, 0x64, 0x00, 0x2a, 0xac, 0x56, 0x80, 0x4f,
+		0x02, 0xdf, 0x88, 0x96, 0x01, 0xb4, 0x10, 0x08, 0x4b,
+	};
+	/* High@L4.2 with seq_scaling_matrix_present_flag=1 (DPB=4). */
+	static const u8 sps_scale_in[] = {
+		0x67, 0x64, 0x00, 0x2a, 0xad, 0x84, 0x40, 0x2b,
+		0x40, 0x27, 0x81, 0x6f, 0xc4, 0x4a, 0x80,
+	};
+	static const u8 sps_scale_out[] = {
+		0x67, 0x64, 0x00, 0x2a, 0xad, 0x84, 0x40, 0x2b,
+		0x40, 0x27, 0x81, 0x6f, 0xc4, 0x4b, 0x00, 0xda,
+		0x08, 0x04, 0x25, 0x80,
+	};
+	/* High@L4.0 1920x1080 with byte-aligned vui_pos % 8 == 0 (DPB=4). */
+	static const u8 sps_align_in[] = {
+		0x67, 0x64, 0x00, 0x28, 0xac, 0xc8, 0x80, 0x78,
+		0x02, 0x27, 0xe5, 0x40,
+	};
+	static const u8 sps_align_out[] = {
+		0x67, 0x64, 0x00, 0x28, 0xac, 0xc8, 0x80, 0x78,
+		0x02, 0x27, 0xe5, 0x80, 0x6d, 0x04, 0x02, 0x12, 0xc0,
+	};
+	/* Main@L3.1 1280x720 with POC=1 and EPB 00 00 03 (DPB=5). */
+	static const u8 sps_epb_in[] = {
+		0x27, 0x4d, 0x00, 0x1f, 0xa4, 0x00, 0x00, 0x03,
+		0x02, 0x00, 0x00, 0x05, 0x11, 0x00, 0xa0, 0x0b, 0x72,
+	};
+	static const u8 sps_epb_out[] = {
+		0x27, 0x4d, 0x00, 0x1f, 0xa4, 0x00, 0x00, 0x03,
+		0x02, 0x00, 0x00, 0x05, 0x11, 0x00, 0xa0, 0x0b,
+		0x74, 0x03, 0x68, 0x20, 0x10, 0x9a,
+	};
+	/* Existing VUI (vui_parameters_present_flag=1): must stay untouched. */
+	static const u8 sps_has_vui[] = {
+		0x67, 0x64, 0x00, 0x2a, 0xac, 0x56, 0x80, 0x4f,
+		0x02, 0xdf, 0x88, 0x96, 0x6c, 0x04,
+	};
+	/* Malformed controls. */
+	static const u8 sps_trunc[] = { 0x27, 0x4d, 0x00, 0x1f, 0xab };
+	static const u8 sps_bad_stop[] = {
+		0x27, 0x4d, 0x00, 0x1f, 0xab, 0x40, 0x28, 0x02, 0xdc, 0x00,
+	};
+	static const u8 sps_trailing[] = {
+		0x27, 0x4d, 0x00, 0x1f, 0xab, 0x40, 0x28, 0x02, 0xdc, 0x80, 0x00,
+	};
+	static const u8 sps_bad_level[] = {
+		0x27, 0x4d, 0x00, 0x75, 0xab, 0x40, 0x28, 0x02, 0xdc, 0x80,
+	};
+	static const u8 sps_zero_ref_idc[] = {
+		0x07, 0x4d, 0x00, 0x1f, 0xab, 0x40, 0x28, 0x02, 0xdc, 0x80,
+	};
+	static const u8 sps_raw_zero3[] = {
+		0x27, 0x4d, 0x00, 0x1f, 0xa4, 0x00, 0x00, 0x00,
+		0x02, 0x00, 0x00, 0x05, 0x11, 0x00, 0xa0, 0x0b, 0x72,
+	};
+	static const u8 pps_nal[] = { 0x00, 0x00, 0x00, 0x01, 0x28, 0xee, 0x3c, 0xb0 };
+	static const u8 sc4[] = { 0x00, 0x00, 0x00, 0x01 };
+	u8 out[64], buf[128], expected[128];
+	struct device *dev;
+	struct ave_dev *ave;
+	struct ave_ctx *ctx;
+	struct ave_session *sess;
+	struct ave_fw_layout *layout;
+	struct ave_sess_test_vb2 *dst;
+	u8 *meta, *coded, *param_sets;
+	size_t n, exp_ps_len;
+	bool key = false;
+
+	/* 1. Single-NAL rewriter exact outputs across profile/POC/EPB/alignment. */
+	n = ave_h264_sps_add_zero_reorder(sps_b0_in, sizeof(sps_b0_in), out, sizeof(out));
+	KUNIT_EXPECT_EQ(test, n, sizeof(sps_b0_out));
+	KUNIT_EXPECT_MEMEQ(test, out, sps_b0_out, sizeof(sps_b0_out));
+
+	n = ave_h264_sps_add_zero_reorder(sps_high_in, sizeof(sps_high_in), out, sizeof(out));
+	KUNIT_EXPECT_EQ(test, n, sizeof(sps_high_out));
+	KUNIT_EXPECT_MEMEQ(test, out, sps_high_out, sizeof(sps_high_out));
+
+	n = ave_h264_sps_add_zero_reorder(sps_scale_in, sizeof(sps_scale_in), out, sizeof(out));
+	KUNIT_EXPECT_EQ(test, n, sizeof(sps_scale_out));
+	KUNIT_EXPECT_MEMEQ(test, out, sps_scale_out, sizeof(sps_scale_out));
+
+	n = ave_h264_sps_add_zero_reorder(sps_align_in, sizeof(sps_align_in), out, sizeof(out));
+	KUNIT_EXPECT_EQ(test, n, sizeof(sps_align_out));
+	KUNIT_EXPECT_MEMEQ(test, out, sps_align_out, sizeof(sps_align_out));
+
+	n = ave_h264_sps_add_zero_reorder(sps_epb_in, sizeof(sps_epb_in), out, sizeof(out));
+	KUNIT_EXPECT_EQ(test, n, sizeof(sps_epb_out));
+	KUNIT_EXPECT_MEMEQ(test, out, sps_epb_out, sizeof(sps_epb_out));
+
+	/* 2. Existing VUI, malformed inputs, and tight out_cap return 0. */
+	KUNIT_EXPECT_EQ(test,
+			ave_h264_sps_add_zero_reorder(sps_has_vui, sizeof(sps_has_vui),
+						      out, sizeof(out)),
+			(size_t)0);
+	KUNIT_EXPECT_EQ(test,
+			ave_h264_sps_add_zero_reorder(sps_trunc, sizeof(sps_trunc),
+						      out, sizeof(out)),
+			(size_t)0);
+	KUNIT_EXPECT_EQ(test,
+			ave_h264_sps_add_zero_reorder(sps_bad_stop, sizeof(sps_bad_stop),
+						      out, sizeof(out)),
+			(size_t)0);
+	KUNIT_EXPECT_EQ(test,
+			ave_h264_sps_add_zero_reorder(sps_trailing, sizeof(sps_trailing),
+						      out, sizeof(out)),
+			(size_t)0);
+	KUNIT_EXPECT_EQ(test,
+			ave_h264_sps_add_zero_reorder(sps_bad_level, sizeof(sps_bad_level),
+						      out, sizeof(out)),
+			(size_t)0);
+	KUNIT_EXPECT_EQ(test,
+			ave_h264_sps_add_zero_reorder(sps_zero_ref_idc, sizeof(sps_zero_ref_idc),
+						      out, sizeof(out)),
+			(size_t)0);
+	KUNIT_EXPECT_EQ(test,
+			ave_h264_sps_add_zero_reorder(sps_raw_zero3, sizeof(sps_raw_zero3),
+						      out, sizeof(out)),
+			(size_t)0);
+	KUNIT_EXPECT_EQ(test,
+			ave_h264_sps_add_zero_reorder(sps_b0_in, sizeof(sps_b0_in),
+						      out, sizeof(sps_b0_out) - 1),
+			(size_t)0);
+
+	/* 3. Annex B patcher handles repeated SPS + PPS and tight room safely. */
+	n = 0;
+	memcpy(buf + n, sc4, sizeof(sc4));
+	n += sizeof(sc4);
+	memcpy(buf + n, sps_b0_in, sizeof(sps_b0_in));
+	n += sizeof(sps_b0_in);
+	memcpy(buf + n, sc4, sizeof(sc4));
+	n += sizeof(sc4);
+	memcpy(buf + n, sps_b0_in, sizeof(sps_b0_in));
+	n += sizeof(sps_b0_in);
+	memcpy(buf + n, pps_nal, sizeof(pps_nal));
+	n += sizeof(pps_nal);
+
+	/* Room too small for even one expansion leaves buffer untouched. */
+	memcpy(expected, buf, n);
+	KUNIT_EXPECT_EQ(test, ave_h264_patch_annexb_sps(buf, n, n + 4), n);
+	KUNIT_EXPECT_MEMEQ(test, buf, expected, n);
+	/* len > room guard must not underflow. */
+	KUNIT_EXPECT_EQ(test, ave_h264_patch_annexb_sps(buf, n, n - 1), n);
+	KUNIT_EXPECT_MEMEQ(test, buf, expected, n);
+
+	/* Ample room rewrites both repeated SPS NALs and keeps PPS intact. */
+	n = ave_h264_patch_annexb_sps(buf, n, sizeof(buf));
+	exp_ps_len = 0;
+	memcpy(expected + exp_ps_len, sc4, sizeof(sc4));
+	exp_ps_len += sizeof(sc4);
+	memcpy(expected + exp_ps_len, sps_b0_out, sizeof(sps_b0_out));
+	exp_ps_len += sizeof(sps_b0_out);
+	memcpy(expected + exp_ps_len, sc4, sizeof(sc4));
+	exp_ps_len += sizeof(sc4);
+	memcpy(expected + exp_ps_len, sps_b0_out, sizeof(sps_b0_out));
+	exp_ps_len += sizeof(sps_b0_out);
+	memcpy(expected + exp_ps_len, pps_nal, sizeof(pps_nal));
+	exp_ps_len += sizeof(pps_nal);
+	KUNIT_EXPECT_EQ(test, n, exp_ps_len);
+	KUNIT_EXPECT_MEMEQ(test, buf, expected, exp_ps_len);
+
+	/* 4. End-to-end ave_sess_output() tests (6070 param_sets + cache + controls). */
+	dev = kunit_device_register(test, "ave-sess-vui-test");
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	layout = kunit_kzalloc(test, sizeof(*layout), GFP_KERNEL);
+	dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	meta = kunit_kzalloc(test, 0x200, GFP_KERNEL);
+	coded = kunit_kzalloc(test, 64, GFP_KERNEL);
+	param_sets = kunit_kzalloc(test, 64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+	KUNIT_ASSERT_NOT_NULL(test, layout);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	KUNIT_ASSERT_NOT_NULL(test, meta);
+	KUNIT_ASSERT_NOT_NULL(test, coded);
+	KUNIT_ASSERT_NOT_NULL(test, param_sets);
+
+	layout->kind = AVE_LAYOUT_6070;
+	layout->result[0].coded_bytes = 0x10;
+	layout->result[0].parameter_set_bytes = 0x14;
+	ave->dev = dev;
+	ave->layout = layout;
+	ctx->ave = ave;
+	ctx->sess = sess;
+	sess->p.codec = AVE_CODEC_H264;
+	sess->p.coded_cap = 128;
+	sess->p.rc_mode = AVE_RC_CQ;
+	sess->p.fps_num = 30;
+	sess->p.fps_den = 1;
+	sess->p.reorder_off = true;
+	sess->p.bframes = 0;
+	sess->param_sets.cpu = param_sets;
+	sess->param_sets.size = 64;
+	sess->slot[0].meta.cpu = meta;
+	sess->slot[0].meta.size = 0x200;
+	sess->slot[0].coded.cpu = coded;
+	sess->slot[0].coded.size = 64;
+
+	/* Prepare 6070 param_sets = [sc4 + sps_b0_in + pps_nal] (22B) and 8B IDR slice. */
+	n = 0;
+	memcpy(param_sets + n, sc4, sizeof(sc4));
+	n += sizeof(sc4);
+	memcpy(param_sets + n, sps_b0_in, sizeof(sps_b0_in));
+	n += sizeof(sps_b0_in);
+	memcpy(param_sets + n, pps_nal, sizeof(pps_nal));
+	n += sizeof(pps_nal);
+
+	exp_ps_len = 0;
+	memcpy(expected + exp_ps_len, sc4, sizeof(sc4));
+	exp_ps_len += sizeof(sc4);
+	memcpy(expected + exp_ps_len, sps_b0_out, sizeof(sps_b0_out));
+	exp_ps_len += sizeof(sps_b0_out);
+	memcpy(expected + exp_ps_len, pps_nal, sizeof(pps_nal));
+	exp_ps_len += sizeof(pps_nal);
+
+	coded[0] = 0;
+	coded[1] = 0;
+	coded[2] = 0;
+	coded[3] = 1;
+	coded[4] = 0x65;
+	coded[5] = 0x88;
+	coded[6] = 0x84;
+	coded[7] = 0x21;
+
+	/* 4a. B=0 IDR: rewrites SPS in param_sets and caches rewritten SPS+PPS. */
+	put_unaligned_le32(8, meta + 0x10);
+	put_unaligned_le32(n, meta + 0x14);
+	ave_sess_test_init_dst(dst);
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_TRUE(test, key);
+	KUNIT_EXPECT_EQ(test, sess->param_sets_cache_len, exp_ps_len);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0),
+			exp_ps_len + 8);
+	KUNIT_EXPECT_MEMEQ(test, dst->payload, expected, exp_ps_len);
+	KUNIT_EXPECT_MEMEQ(test, dst->payload + exp_ps_len, coded, 8);
+
+	/* 4b. Subsequent IDR without fresh param_sets replays rewritten cache. */
+	put_unaligned_le32(0, meta + 0x14);
+	ave_sess_test_init_dst(dst);
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_TRUE(test, key);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0),
+			exp_ps_len + 8);
+	KUNIT_EXPECT_MEMEQ(test, dst->payload, expected, exp_ps_len);
+
+	/* 4c. Tight dst room: leaves original param_sets untouched without error. */
+	put_unaligned_le32(n, meta + 0x14);
+	ave_sess_test_init_dst(dst);
+	dst->vbuf.vb2_buf.planes[0].length = n + 8;
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0), n + 8);
+	KUNIT_EXPECT_MEMEQ(test, dst->payload, param_sets, n);
+
+	/* 4d. B=3 control (reorder_off=false, bframes=3): byte-for-byte unchanged. */
+	memcpy(param_sets + sizeof(sc4), sps_b3_in, sizeof(sps_b3_in));
+	sess->p.reorder_off = false;
+	sess->p.bframes = 3;
+	sess->param_sets_cache_len = 0;
+	ave_sess_test_init_dst(dst);
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0), n + 8);
+	KUNIT_EXPECT_MEMEQ(test, dst->payload, param_sets, n);
+
+	/* 4e. Non-zero-reorder control (!reorder_off && !bframes): unchanged. */
+	memcpy(param_sets + sizeof(sc4), sps_b0_in, sizeof(sps_b0_in));
+	sess->p.reorder_off = false;
+	sess->p.bframes = 0;
+	sess->param_sets_cache_len = 0;
+	ave_sess_test_init_dst(dst);
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0), n + 8);
+	KUNIT_EXPECT_MEMEQ(test, dst->payload, param_sets, n);
+
+	/* 4f. Inline SPS in coded buffer is rewritten when reorder_off && !bframes. */
+	sess->p.reorder_off = true;
+	sess->p.bframes = 0;
+	sess->param_sets_cache_len = 0;
+	memcpy(coded, param_sets, n);
+	coded[n] = 0;
+	coded[n + 1] = 0;
+	coded[n + 2] = 0;
+	coded[n + 3] = 1;
+	coded[n + 4] = 0x65;
+	coded[n + 5] = 0x88;
+	put_unaligned_le32(n + 6, meta + 0x10);
+	put_unaligned_le32(0, meta + 0x14);
+	ave_sess_test_init_dst(dst);
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_TRUE(test, key);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0),
+			exp_ps_len + 6);
+	KUNIT_EXPECT_MEMEQ(test, dst->payload, expected, exp_ps_len);
+}
+
 static struct kunit_case ave_sess_kunit_cases[] = {
 	KUNIT_CASE(ave_sess_starved_test),
 	KUNIT_CASE(ave_sess_dump_bounds_test),
@@ -2701,6 +3463,7 @@ static struct kunit_case ave_sess_kunit_cases[] = {
 	KUNIT_CASE(ave_sess_reply_done_fifo_cap_test),
 	KUNIT_CASE(ave_sess_find_params_test),
 	KUNIT_CASE(ave_sess_cbr_rate_drop_test),
+	KUNIT_CASE(ave_sess_h264_vui_zero_reorder_test),
 	{}
 };
 
