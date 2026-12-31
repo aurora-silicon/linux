@@ -349,6 +349,11 @@ pub(crate) struct Shared {
     pm_notified: AtomicBool,
     /// A sleep lowered the domain of a GPU that a hibernation lost: `.complete` raises it again.
     hib_lowered: AtomicBool,
+    /// Jobs that arrive while the firmware starts after a power-off, when `state` is empty.
+    /// `None` at any other time. Taken with `state` held. The result is the engine's answer once
+    /// it was asked.
+    #[pin]
+    hib_jobs: Mutex<Option<KVec<(Arc<job::Job>, Result)>>>,
     /// The stop left to a system sleep's commit, until `.complete` finishes it.
     sleep_commit: AtomicPtr<core::ffi::c_void>,
     /// Dedicated high-priority per-CPU workqueue for immediate completion polling.
@@ -478,7 +483,14 @@ impl Shared {
         unit: &pools::Allocator,
         f: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
-        let state = self.state.lock();
+        let mut state = self.state.lock();
+        // The firmware starts after a hibernation: wait for it, a refusal would count as a loss
+        // of the device for this VM.
+        while state.is_none() && self.hib_jobs.lock().is_some() {
+            drop(state);
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(1));
+            state = self.state.lock();
+        }
         let Some(fw) = state.as_deref() else {
             return Ok(None);
         };
@@ -870,6 +882,7 @@ impl Gpu {
                 hib_cold: AtomicBool::new(false),
                 pm_notified: AtomicBool::new(false),
                 hib_lowered: AtomicBool::new(false),
+                hib_jobs <- new_mutex!(None, "g16::Shared::hib_jobs"),
                 sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
                 events,
                 events_unbound,

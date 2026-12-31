@@ -40,6 +40,8 @@ use crate::gpu::HibRestoreContain;
 /// Time work in flight gets to finish before the sleep is refused.
 const DRAIN_NS: u64 = 3_000_000_000;
 const DRAIN_TICK_MS: i64 = 2;
+/// Jobs that can wait for the firmware's start after a hibernation without an allocation.
+const HIB_JOBS: usize = 128;
 
 extern "C" {
     fn asahi_g16_tvm_enable(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
@@ -737,6 +739,47 @@ impl Shared {
         self.notify_wedged();
     }
 
+    /// Starts the firmware without the device lock, which is also taken where fences are
+    /// signalled: the start waits for the PMP and for RTKit, whose worker allocates. Nothing else
+    /// finds the firmware meanwhile, and new jobs wait in `hib_jobs`. Also returns whether the
+    /// start switched the domain's automatic power management on.
+    fn hib_start(
+        self: &Arc<Self>,
+        loader: Option<&super::regs::Mapping>,
+    ) -> (Result, bool) {
+        // Before the locks: under them the list can only grow without reclaim, and a failure costs
+        // a program its queue. If this allocation fails, the list grows as it is filled.
+        let jobs = KVec::with_capacity(HIB_JOBS, GFP_KERNEL).unwrap_or_default();
+        let mut firmware = {
+            let mut state = self.state.lock();
+            let Some(firmware) = state.take() else {
+                return (Err(ENODEV), false);
+            };
+            *self.hib_jobs.lock() = Some(jobs);
+            firmware
+        };
+        let result = firmware.hib_start(loader);
+        let automatic = firmware.session.auto_pm_enabled();
+        let mut done = Completions::new();
+        let jobs = {
+            let mut state = self.state.lock();
+            let mut jobs = self.hib_jobs.lock().take().unwrap_or_default();
+            // Publication is still closed: these only join the engine's queue, in order.
+            for (job, accepted) in jobs.iter_mut() {
+                *accepted = self.submit_locked(&mut firmware, job.clone(), &mut done);
+            }
+            *state = Some(firmware);
+            jobs
+        };
+        job::complete_all(done);
+        for (job, accepted) in jobs {
+            if let Err(error) = accepted {
+                job.refused(error);
+            }
+        }
+        (result, automatic)
+    }
+
     /// After the PMP's own restore: starts the firmware and reopens publication.
     fn hib_cold_start(self: &Arc<Self>) {
         if !self.hib_cold.swap(false, Ordering::AcqRel) {
@@ -751,15 +794,14 @@ impl Shared {
         let loader = table
             .map(|(phys, size)| super::regs::Mapping::write_combined(phys, size))
             .transpose();
-        let result = match &loader {
-            Ok(loader) => match self.state.lock().as_deref_mut() {
-                Some(firmware) => firmware.hib_start(loader.as_ref()),
-                None => Err(ENODEV),
-            },
-            Err(error) => Err(*error),
+        let (result, automatic) = match &loader {
+            Ok(loader) => self.hib_start(loader.as_ref()),
+            Err(error) => (Err(*error), false),
         };
         // Also after a failure. As after a sleep, before the PMP's request is set.
-        self.hib_auto_on();
+        if !automatic {
+            self.hib_auto_on();
+        }
         self.sleep_epoch.fetch_add(1, Ordering::AcqRel);
         match result {
             Ok(()) => {
