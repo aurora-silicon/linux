@@ -246,6 +246,11 @@ static void apple_pcie_port_writel(struct apple_pcie_port *port, u32 val, u32 of
 	}
 }
 
+static void apple_pcie_port_disable_irq(struct apple_pcie_port *port)
+{
+	port->irq_enabled = false;
+}
+
 static void apple_pcie_port_enable_irq(struct apple_pcie_port *port)
 {
 	bool link_up = port->link_up_after_polls &&
@@ -455,8 +460,8 @@ def apply_mutation(src: str, mutation: str | None) -> str:
     if not mutation:
         return src
     if mutation == "unmask-before-link-up":
-        old = "\t\tret = apple_pcie_hib_port_start(pcie, port);\n\t\tif (ret)\n\t\t\tapple_pcie_hib_port_failed(pcie, port, ret);"
-        new = "\t\tret = apple_pcie_hib_port_start(pcie, port);\n\t\tif (ret) {\n\t\t\tapple_pcie_hib_port_failed(pcie, port, ret);\n\t\t\tcontinue;\n\t\t}\n\t\tapple_pcie_port_enable_irq(port);"
+        old = "\t\tret = apple_pcie_hib_port_start(pcie, port);\n\t\tif (ret)\n\t\t\tapple_pcie_hib_port_failed(pcie, port, \"S2R\", ret);"
+        new = "\t\tret = apple_pcie_hib_port_start(pcie, port);\n\t\tif (ret) {\n\t\t\tapple_pcie_hib_port_failed(pcie, port, \"S2R\", ret);\n\t\t\tcontinue;\n\t\t}\n\t\tapple_pcie_port_enable_irq(port);"
         assert old in src
         return src.replace(old, new, 1)
     if mutation == "skip-link-up-ack":

@@ -38,8 +38,9 @@ struct pci_dev {
 	struct device dev;
 	u16 command;
 	int writes;
-	bool fail_write, state_saved;
+	bool fail_write, state_saved, disconnected;
 };
+static bool pci_dev_is_disconnected(struct pci_dev *p) { return p->disconnected; }
 struct apple_radio_sleep;
 struct apple_pcie_port {
 	bool hib_config_blocked;
@@ -306,6 +307,10 @@ int main(void)
 	assert(apple_pcie_radio_prepare(NULL) == -ENODEV && begins == 1);
 	fw_suspend = false;
 	assert(!apple_pcie_radio_prepare(NULL) && begins == 1);
+	/* The same for a single function that was not restored. */
+	fresh();
+	bt.disconnected = true;
+	assert(apple_pcie_radio_prepare(NULL) == -ENODEV && !begins);
 	fresh();
 	assert(apple_radio_seal(&s, 8) == -ESTALE);
 	assert(!wifi.writes);

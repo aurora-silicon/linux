@@ -1064,6 +1064,9 @@ int apple_pcie_radio_prepare(struct device *dev)
 
 		if (!ep->driver || strcmp(ep->driver->name, drivers[i]))
 			return -ENODEV;
+		/* Not restored after a hibernation: it can't take part. */
+		if (pci_dev_is_disconnected(s->fn[i].pdev))
+			return -ENODEV;
 	}
 	return apple_radio_begin(s, s->generation + 1);
 }

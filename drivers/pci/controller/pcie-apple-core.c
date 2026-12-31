@@ -13346,12 +13346,14 @@ static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_por
 	return ret;
 }
 
-/* A cold port the noirq bring-up has given up on: its functions stay unreachable. */
+/* A port given up on after a hibernation: its functions stay unreachable. */
 static void apple_pcie_hib_port_failed(struct apple_pcie *pcie, struct apple_pcie_port *port,
-				       int ret)
+				       const char *what, int ret)
 {
-	dev_err(pcie->dev, "S2R: %pOF link not back (%d), its functions stay unreachable\n",
-		port->np, ret);
+	dev_err(pcie->dev, "%s: %pOF not back (%d), its functions stay unreachable\n",
+		what, port->np, ret);
+	/* On again already if only the bridge was not restored. */
+	apple_pcie_port_disable_irq(port);
 	apple_pcie_port_writel(port, ~0, PORT_INTMSK);
 	apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
 	WRITE_ONCE(port->hib_config_blocked, true);
@@ -13388,7 +13390,7 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 			continue;
 		ret = apple_pcie_hib_radio_usable(pcie, port);
 		if (ret) {
-			apple_pcie_hib_port_failed(pcie, port, ret);
+			apple_pcie_hib_port_failed(pcie, port, "S2R", ret);
 			continue;
 		}
 		rmw_set(PORT_APPCLK_EN, port->base + PORT_APPCLK);
@@ -13401,7 +13403,7 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 		if (!ret)
 			ret = apple_pcie_setup_refclk(pcie, port);
 		if (ret < 0)
-			apple_pcie_hib_port_failed(pcie, port, ret);
+			apple_pcie_hib_port_failed(pcie, port, "S2R", ret);
 	}
 	/* Tpvperl of at least 100 ms when powering up, Tperst-clk of 100 us otherwise */
 	if (powered)
@@ -13420,7 +13422,7 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 		rmw_set(PORT_PERST_OFF, port->base + pcie->hw->port_perst);
 		ret = gpiod_set_value_cansleep(port->perst_gpio, 0);
 		if (ret)
-			apple_pcie_hib_port_failed(pcie, port, ret);
+			apple_pcie_hib_port_failed(pcie, port, "S2R", ret);
 	}
 
 	list_for_each_entry(port, &pcie->ports, entry) {
@@ -13429,12 +13431,12 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 		ret = readl_relaxed_poll_timeout(port->base + PORT_STATUS, stat,
 						 stat & PORT_STATUS_READY, 100, 250000);
 		if (ret < 0) {
-			apple_pcie_hib_port_failed(pcie, port, ret);
+			apple_pcie_hib_port_failed(pcie, port, "S2R", ret);
 			continue;
 		}
 		ret = apple_pcie_hib_port_start(pcie, port);
 		if (ret)
-			apple_pcie_hib_port_failed(pcie, port, ret);
+			apple_pcie_hib_port_failed(pcie, port, "S2R", ret);
 	}
 
 	/*
@@ -13470,7 +13472,7 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 		dev_err(pcie->dev, "S2R: %pOF status %#x link %#x after training\n",
 			port->np, apple_pcie_port_readl(port, PORT_STATUS),
 			apple_pcie_port_readl(port, PORT_LINKSTS));
-		apple_pcie_hib_port_failed(pcie, port, -ETIMEDOUT);
+		apple_pcie_hib_port_failed(pcie, port, "S2R", -ETIMEDOUT);
 	}
 }
 
@@ -13528,7 +13530,7 @@ static void apple_pcie_hib_ports_up_noirq(struct apple_pcie *pcie)
 				continue;
 			ret = apple_pcie_hib_port_up(pcie, port, true);
 			if (ret)
-				apple_pcie_hib_port_failed(pcie, port, ret);
+				apple_pcie_hib_port_failed(pcie, port, "S2R", ret);
 			else
 				port->hib_retrained = true;
 		}
@@ -13780,7 +13782,7 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 			if (ret) {
 				dev_err(dev, "%s: %pOF has a link, but the radio's DART is not usable\n",
 					what, port->np);
-				apple_pcie_hib_port_failed(pcie, port, ret);
+				apple_pcie_hib_port_failed(pcie, port, what, ret);
 				continue;
 			}
 			if (!require_fw_resume)
@@ -13794,13 +13796,7 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 		}
 		ret = apple_pcie_hib_port_up(pcie, port, false);
 		if (ret) {
-			dev_err(dev, "%s: %pOF link not back (%d), its functions stay unreachable\n",
-				what, port->np, ret);
-			apple_pcie_port_writel(port, ~0, PORT_INTMSK);
-			apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
-			WRITE_ONCE(port->hib_config_blocked, true);
-			apple_pcie_hib_disconnect_port(pcie, port);
-			port->hib_cold = false;
+			apple_pcie_hib_port_failed(pcie, port, what, ret);
 			/* Its interrupt can stay asserted with nothing pending: leave it off. */
 			continue;
 		}
@@ -13832,13 +13828,20 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 		else
 			fn->port->hib_retrained = true;
 	}
+	/* Nothing behind a bridge that isn't restored, or had no saved state, can be used. */
+	list_for_each_entry(port, &pcie->ports, entry)
+		if (port->hib_cold && !port->hib_retrained)
+			apple_pcie_hib_port_failed(pcie, port, what, -EIO);
 	list_for_each_entry(fn, &pcie->hib_fns, entry) {
 		if (pci_is_root_bus(fn->pdev->bus) || !fn->port->hib_retrained)
 			continue;
 		ret = apple_pcie_hib_restore_fn(fn);
-		if (ret)
+		if (ret) {
 			pci_warn(fn->pdev, "%s: PCI configuration restore failed: %d\n",
 				 what, ret);
+			/* Its driver may not use it: its BARs may be unset. */
+			pci_dev_set_disconnected(fn->pdev, NULL);
+		}
 	}
 	apple_pcie_hib_free_fns(pcie);
 	list_for_each_entry(port, &pcie->ports, entry)
