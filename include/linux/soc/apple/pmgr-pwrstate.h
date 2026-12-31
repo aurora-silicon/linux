@@ -13,6 +13,7 @@ int apple_pmgr_ps_handoff(struct device_node *np, u32 live, u32 *saved);
 void apple_pmgr_ps_invalidate_handoff(struct device_node *np);
 int apple_pmgr_ps_verify_off(struct device *consumer);
 int apple_pmgr_ps_cycle(struct device_node *np);
+int apple_pmgr_ps_reapply_idle_bridge(struct device_node *np);
 int apple_pmgr_ps_verify_state(struct device *domain_dev, bool on);
 int apple_pmgr_ps_set_auto_pm(struct device *consumer, bool enable);
 int apple_pmgr_ps_set_sleep_driver_owned(struct device *domain_dev);
@@ -49,6 +50,10 @@ static inline int apple_pmgr_ps_set_sleep_driver_owned(struct device *domain_dev
 	return -EOPNOTSUPP;
 }
 static inline int apple_pmgr_ps_cycle(struct device_node *np) { return -EOPNOTSUPP; }
+static inline int apple_pmgr_ps_reapply_idle_bridge(struct device_node *np)
+{
+	return -EOPNOTSUPP;
+}
 static inline int apple_pmgr_ps_consumer_check(struct device *consumer) { return -EOPNOTSUPP; }
 static inline int apple_pmgr_ps_consumer_off(struct device *consumer) { return -EOPNOTSUPP; }
 static inline int apple_pmgr_ps_consumer_on(struct device *consumer) { return -EOPNOTSUPP; }

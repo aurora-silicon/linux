@@ -58,12 +58,81 @@ mod suite {
     #[test]
     fn test_sksm_ring_ptes() {
         let (single, g17p) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x8140)));
-        eqs!(fw::sksm_ring_ptes(single) => (uat::PTE_FW_SHARED_RW, uat::PTE_GPU_FW_SHARED_RW),
+        eqs!(fw::sksm_ring_ptes(single) => (uat::PTE_FW_CACHED_RW, uat::PTE_FW_CACHED_RW),
+            fw::sksm_work_ring_pte(single) => uat::PTE_FW_CACHED_RW,
             fw::render_queue_pte(single, 0) => uat::PTE_FW_SHARED_RW,
-            fw::sksm_ring_ptes(g17p) => (uat::PTE_FW_CACHED_RW, uat::PTE_FW_CACHED_RW));
+            fw::sksm_ring_ptes(g17p) => (uat::PTE_FW_CACHED_RW, uat::PTE_FW_CACHED_RW),
+            fw::sksm_work_ring_pte(g17p) => uat::PTE_FW_CACHED_RW);
         for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
-            eqs!(fw::sksm_ring_ptes(spec) => (uat::PTE_FW_CACHED_RW, uat::PTE_GPU_FW_SHARED_RW));
+            eqs!(fw::sksm_ring_ptes(spec) => (uat::PTE_FW_CACHED_RW, uat::PTE_GPU_FW_SHARED_RW),
+                fw::sksm_work_ring_pte(spec) => uat::PTE_FW_SHARED_RW);
         }
+    }
+
+    #[test]
+    fn test_m5_sksm_split_bundle_rings() {
+        use core::ptr::null_mut as nul;
+        let spec = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
+        let topo = chip::Topology::discover(spec, nul(), 0, false);
+        let opp = chip::OppTable::load(nul(), false, 720);
+        let mk = |v: &mut KVVec<u8>, gpu_va: u64| initdata::FwBuf {
+            cpu: v.as_mut_ptr(), pages_ptr: core::ptr::null(), nr_pages: 0, gpu_va, size: v.len(),
+        };
+        let empty = initdata::FwBuf::empty;
+        let va = |gpu_va| initdata::FwBuf { gpu_va, ..empty() };
+        let (bva, rva, pva) = (
+            0xffff_fc20_0013_4000u64, 0xffff_fc20_0018_0000u64, 0xffff_fc20_0020_0000u64,
+        );
+        let (mut root, mut reg_a, mut bundle, mut rings, mut priv_c, mut policy) = (
+            wire_buf(0xc000), wire_buf(0x4000), wire_buf(0x34000),
+            wire_buf(initdata::SKSM_RINGS_SIZE), wire_buf(0x180000), wire_buf(0x4000),
+        );
+        let rings_base = rings.as_mut_ptr();
+        let mut data = initdata::InitData {
+            profile: &abi::PROFILE_HAL300_27_2, root: mk(&mut root, 0xffff_fc20_0010_8000),
+            region_a: mk(&mut reg_a, 0xffff_fc20_0011_0000), fwctl: va(0xffff_fc20_0011_8000),
+            log_buf: empty(), bundle: mk(&mut bundle, bva), sksm_rings: mk(&mut rings, rva),
+            priv_cluster: mk(&mut priv_c, pva), hwdata_b: empty(),
+            policy: mk(&mut policy, 0xffff_fc20_0012_0000), qos: va(0xffff_fc20_0051_0000),
+            zero_page: va(0xffff_fc20_0052_0000), pb_desc: empty(), page_pool_desc: empty(),
+            comp_ring0: va(0xffff_fc20_0060_0000), comp_ring1: empty(),
+            lower_uma: va(0xffff_fc20_0050_0000), lower_param: empty(),
+            pri_ctrl_state: nul(), sec_ctrl_state: nul(), pri_devctl_ring: nul(),
+            sec_devctl_ring: nul(), event_state: nul(), event_ring: nul(),
+            sec_event_state: nul(), sec_event_ring: nul(), work_states: [nul(); 12],
+            work_rings: [nul(); 12], ready_ctrl_word: nul(), pri_devctl_prod: 0,
+        };
+        initdata::populate_sksm_bundle(spec, &topo, None, &opp, &mut data);
+        let (pri_mc, sec_mc) = (0x2a400usize, 0x2e8c0usize);
+        // MainConfigs, HwData, Views, Report, and Policy remain inside cached `bundle`.
+        check_words!(rd64, &root; 0x18 => bva + pri_mc as u64, 0x8018 => bva + sec_mc as u64);
+        check_words!(rd64, &bundle;
+            pri_mc => bva, pri_mc + 0x008 => bva + 0x18340,
+            pri_mc + 0x254 => bva + 0x2880, pri_mc + 0x254 + 4 * 8 => bva + 0x17b40,
+            sec_mc => bva, sec_mc + 0x481 => bva + 0x5380,
+            pri_mc + 0x20 + 12 * 32 + 24 => rva + initdata::SKSM_PRI_DEVCTL_RING_OFF as u64,
+            sec_mc + 0x20 + 12 * 32 + 24 => rva + initdata::SKSM_SEC_DEVCTL_RING_OFF as u64,
+        );
+        // Boot DevCtl records land in `sksm_rings`, not `bundle`.
+        check_words!(rd32, &rings;
+            initdata::SKSM_PRI_DEVCTL_RING_OFF => abi::DEVCTL_M5_OPEN_PRI,
+            initdata::SKSM_SEC_DEVCTL_RING_OFF => abi::DEVCTL_SKSM_OPEN_SEC,
+        );
+        check_words!(rd32, &bundle; pri_mc + 0x4c0 => 0, sec_mc + 0x4c0 => 0);
+        // All 12 work rings point into `sksm_rings`, 128 B aligned and non-overlapping.
+        for ch in 0..12usize {
+            let off = ch * initdata::SKSM_WORK_RING_STRIDE;
+            eqs!(rd64(&bundle, pri_mc + 0x20 + ch * 32 + 24) => rva + off as u64);
+            // SAFETY: `off < SKSM_RINGS_SIZE == rings.len()`.
+            checks!(data.work_rings[ch].cast::<u8>() == unsafe { rings_base.add(off) });
+        }
+        // SAFETY: offsets are inside `rings`.
+        checks!(
+            data.pri_devctl_ring.cast::<u8>()
+                == unsafe { rings_base.add(initdata::SKSM_PRI_DEVCTL_RING_OFF) },
+            data.sec_devctl_ring.cast::<u8>()
+                == unsafe { rings_base.add(initdata::SKSM_SEC_DEVCTL_RING_OFF) },
+        );
     }
 
     #[test]
@@ -170,7 +239,8 @@ mod suite {
         for (start, pgs, prot) in [(0, 4, c_rw), (6, 2, VM_RW), (10, 2, c_ro)] {
             pt.write_user(base + start * PG, pgs * PG, prot, |i| phys(start + i as u64));
             maps.insert(base + start * PG, vm::VmMapping {
-                size: pgs * PG, bo_offset: 0, prot, single_page: false, evicted: false, _bo: None,
+                size: pgs * PG, bo_offset: 0, prot, single_page: false, allow_cont: false,
+                evicted: false, kunit_bo_key: 0, _bo: None,
             });
         }
         eqs!(maps.count_overlapping_cached(base + 5 * PG, 4 * PG) => (1, false),
@@ -398,7 +468,8 @@ mod suite {
     fn test_vm_mapping_trim_and_split() {
         const PG: u64 = 0x4000;
         let mk = |size, bo_offset, single_page| vm::VmMapping {
-            size, bo_offset, prot: VM_RW, single_page, evicted: false, _bo: None,
+            size, bo_offset, prot: VM_RW, single_page, allow_cont: false, evicted: false,
+            kunit_bo_key: 0, _bo: None,
         };
         let span = |m: Option<(u64, &vm::VmMapping)>| m.map(|(s, m)| (s, m.size, m.bo_offset));
         let mut maps = vm::Mappings::new();
@@ -449,7 +520,8 @@ mod suite {
             if xorshift64(&mut seed, 3) != 0 {
                 let bo_offset = xorshift64(&mut seed, 64) * PG;
                 maps.insert(va, vm::VmMapping {
-                    size, bo_offset, prot: id, single_page: false, evicted: false, _bo: None,
+                    size, bo_offset, prot: id, single_page: false, allow_cont: false,
+                    evicted: false, kunit_bo_key: 0, _bo: None,
                 });
                 for p in first..first + len {
                     *ok!(model.get_mut(p as usize)) = Some((id, bo_offset + (p - first) * PG));
@@ -645,7 +717,7 @@ mod suite {
         let (m5, g17p) = (ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8140)));
         let page = chip::PAGE_SIZE as u64;
         for (spec, is_m5, ckib, rkib) in [
-            (g17p, false, 23_616, 56_992), (m5, true, 40_976, 23_392),
+            (g17p, false, 23_616, 57_632), (m5, true, 40_976, 23_392),
         ] {
             let mut all: KVec<(u64, u64)> = KVec::new();
             let mut check = |cl: &[(u64, u64)], lo: &[(u64, u64)]| {
@@ -658,7 +730,7 @@ mod suite {
                 }
             };
             for qid in 32..64u32 {
-                let lay = CLay::new(is_m5, qid);
+                let lay = ok!(CLay::new_for_spec(is_m5, false, false, 2, 0, 0, qid));
                 check(&lay.client_ranges(), &lay.lower_ranges());
                 eqs!(lay.pinned_bytes() => ckib * 1024);
             }
@@ -938,7 +1010,8 @@ mod suite {
             let va = base + n * PG;
             pt.write_user(va, PG, prot, |_| data);
             maps.insert(va, vm::VmMapping {
-                size: PG, bo_offset: n * PG, prot, single_page: false, evicted: false, _bo: None,
+                size: PG, bo_offset: n * PG, prot, single_page: false, allow_cont: false,
+                evicted: false, kunit_bo_key: 0, _bo: None,
             });
         }
         let flushes = core::cell::Cell::new(0);
@@ -963,8 +1036,14 @@ mod suite {
     #[test] fn test_private_memory_headroom() {
         let gib = 1u64 << 30;
         let ledger = gem::Ledger::new(67 * gib, 50 * gib).with_private_heap(100 * gib);
-        checks!(ledger.fits(gib, || 0), !ledger.fits(51 * gib, || 52 * gib),
-            ledger.fits(51 * gib, || 55 * gib));
+        let h = |avail| gem::MemHeadroom { avail, swap_free: 0, evictable_anon: 0 };
+        // Physical headroom is enforced even below 50% of RAM (no 50%-RAM bypass).
+        checks!(
+            !ledger.fits(gib, || h(0)),
+            ledger.fits(gib, || h(5 * gib)),
+            !ledger.fits(51 * gib, || h(52 * gib)),
+            ledger.fits(51 * gib, || h(55 * gib)),
+        );
     }
 
     #[test] fn test_private_memory_budget() {
@@ -1110,15 +1189,23 @@ mod suite {
             gem::Ledger::new(67 * mib, 50 * mib).with_private_heap(100 * mib), GFP_KERNEL));
         let (a, b) = (ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)),
             ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)));
-        let grow = |file, bytes, free| gem::MemReservation::grown(&ledger, bytes, file, || free);
+        let grow = |file, bytes, free| {
+            gem::MemReservation::grown(&ledger, bytes, file, || gem::MemHeadroom {
+                avail: free,
+                swap_free: 0,
+                evictable_anon: 0,
+            })
+        };
         let own = ok!(gem::MemReservation::user(&ledger, 20 * mib, &a));
-        let first = ok!(grow(&a, 30 * mib, 0));
+        // Even below 50% RAM, physical headroom is enforced: avail=0 refuses 30 MiB.
+        eqs!(grow(&a, 30 * mib, 0).err() => Some(ENOMEM), ledger.refused_count() => 1);
+        let first = ok!(grow(&a, 30 * mib, 40 * mib));
         eqs!((a.grown(), a.unreclaimable()) => (30 * mib, 20 * mib),
             ledger.totals() => (20 * mib, 30 * mib));
         /* Past half of RAM in all, a large one must leave the reserve of 3 MiB. */
-        eqs!(grow(&a, 10 * mib, 11 * mib).err() => Some(ENOMEM), ledger.refused_count() => 1);
+        eqs!(grow(&a, 10 * mib, 11 * mib).err() => Some(ENOMEM), ledger.refused_count() => 2);
         let second = ok!(grow(&a, 20 * mib, 100 * mib));
-        eqs!(grow(&a, 1, 100 * mib).err() => Some(ENOMEM), ledger.refused_count() => 2);
+        eqs!(grow(&a, 1, 100 * mib).err() => Some(ENOMEM), ledger.refused_count() => 3);
         /* The reserve is for a small client, as far as memory is there at all. */
         eqs!(grow(&b, 2 * mib, 2 * mib - 1).err() => Some(ENOMEM),
             grow(&b, 4 * mib, 6 * mib).err() => Some(ENOMEM));
@@ -1574,6 +1661,46 @@ mod suite {
     }
 
     #[test]
+    fn test_wn_table_quarantine_retains_slots_without_dangling_lease() {
+        let mut table = vm::WnTable::new();
+        let owner_a = queue::WnWords::new();
+        let owner_b = queue::WnWords::new();
+        let comp = 0u32;
+        let slot_a = stamp_slot!(44);
+        let (idx_a, _) = ok!(owner_a.claim_with(|o, next| table.claim_for(o, next)));
+        table.set_lease_for_test(
+            idx_a,
+            vm::WnLease {
+                slot: core::ptr::from_ref(&*slot_a),
+                stamp: 1,
+                comp: core::ptr::from_ref(&comp),
+                min_comp: 1,
+                open: false,
+            },
+        );
+        checks!(table.is_claimed_for_test(idx_a), table.has_lease_for_test(idx_a));
+
+        /* Quarantining detaches the raw StampSlot pointer immediately while keeping idx_a held. */
+        table.quarantine_of(core::ptr::from_ref(&*slot_a), 44);
+        drop(slot_a);
+        checks!(table.is_claimed_for_test(idx_a), !table.has_lease_for_test(idx_a));
+
+        /* Another queue on the same VM must not reclaim the quarantined slot idx_a. */
+        for _ in 0..8 {
+            let (idx_b, _) = ok!(owner_b.claim_with(|o, next| table.claim_for(o, next)));
+            checks!(idx_b != idx_a);
+            table.release(idx_b);
+        }
+        checks!(table.is_claimed_for_test(idx_a));
+
+        /* Releasing quarantine for an unrelated QID keeps idx_a claimed; QID 44 frees it. */
+        table.release_quarantined(45);
+        checks!(table.is_claimed_for_test(idx_a));
+        table.release_quarantined(44);
+        checks!(!table.is_claimed_for_test(idx_a));
+    }
+
+    #[test]
     fn test_classic_pair_map_cost() {
         let (p, pages) = (core::ptr::null_mut(), vm::CLASSIC_RENDER_POOL_BYTES / 16384);
         let (mut pt, mut list) = (ok!(uat::PgTable::new(p)), KVVec::<u64>::new());
@@ -1705,6 +1832,352 @@ mod suite {
         checks!(is_sig(point.raw()),
             queue::next_wait(&mut gate, &mut pubs, &mut failed).is_none(), failed);
         drop(ch); slot.abort_all(ECANCELED);
+    }
+
+    #[test]
+    fn test_cross_queue_multipart_kept_and_deep_timeline() {
+        use kernel::dma_fence::{Fence, FenceChain, RawDmaFence};
+        use kernel::drm::syncobj::SyncObj;
+        use queue::{
+            kept_lane_mask, publication_waits as pub_w, settle_inputs as settle, FwWaits,
+            KeepPlan, KeepReason, LANE_COMPUTE, LANE_RENDER,
+        };
+        use shim::{
+            fence_is_signaled as is_sig, fence_leaves as leaves, kept_backlog_dominates as dom,
+            out_keep_lanes, out_resolve as res,
+        };
+        const VM: u32 = 5;
+        const Q: u64 = 111;
+        const R_MASK: u8 = 1 << LANE_RENDER;
+        const C_MASK: u8 = 1 << LANE_COMPUTE;
+        const BOTH: u8 = R_MASK | C_MASK;
+
+        /* Verify kept_lane_mask across single-part, multi-part single-lane, and mixed kicks. */
+        let mut cmd = ring::DecodedCmd::zeroed();
+        cmd.end_cons = 64;
+        let mut p_rend = KeepPlan::new([true; 2]);
+        ok!(p_rend.keep(LANE_RENDER, &cmd, None, (KeepReason::Barrier, 0), None));
+        eqs!(kept_lane_mask(&p_rend.parts) => R_MASK);
+        let mut p_comp_multi = KeepPlan::new([true; 2]);
+        ok!(p_comp_multi.keep(LANE_COMPUTE, &cmd, None, (KeepReason::Barrier, 0), None));
+        ok!(p_comp_multi.keep(
+            LANE_COMPUTE, &cmd, None, (KeepReason::Barrier, 1), Some(queue::After::Seq(1)),
+        ));
+        eqs!(p_comp_multi.parts.len() => 2, kept_lane_mask(&p_comp_multi.parts) => C_MASK);
+        let mut p_mixed = KeepPlan::new([true; 2]);
+        ok!(p_mixed.keep(LANE_RENDER, &cmd, None, (KeepReason::Barrier, 0), None));
+        ok!(p_mixed.keep(LANE_COMPUTE, &cmd, None, (KeepReason::Barrier, 1), None));
+        eqs!(kept_lane_mask(&p_mixed.parts) => BOTH);
+
+        /* Verify lane-mask domination predicate (including disjoint-lane non-domination). */
+        checks!(
+            dom(Q, R_MASK, 1, Q, R_MASK, 2),
+            dom(Q, C_MASK, 1, Q, C_MASK, 2),
+            dom(Q, BOTH, 1, Q, BOTH, 2),
+            dom(Q, R_MASK, 1, Q, BOTH, 2),
+            dom(Q, C_MASK, 1, Q, BOTH, 2),
+            !dom(Q, BOTH, 1, Q, R_MASK, 2),
+            !dom(Q, BOTH, 1, Q, C_MASK, 2),
+            !dom(Q, R_MASK, 1, Q, C_MASK, 2),
+            !dom(Q, C_MASK, 1, Q, R_MASK, 2),
+            !dom(Q, BOTH, 2, Q, BOTH, 1),
+            !dom(Q, BOTH, 1, Q + 1, BOTH, 2),
+            !dom(0, BOTH, 1, 0, BOTH, 2),
+        );
+
+        /*
+         * Deep M5 cumulative timeline: 3 published hardware slots (comp0, rend0, rend1) +
+         * 45 kept kicks wrapped in exported anchor_out containers (> AURORA_FENCE_STACK_MAX=32)
+         * mixing 0b11, 0b10, and 0b01 kicks, ending with pt=47 (0b11) and pt=48 (0b10).
+         */
+        let (comp0, rend0, rend1) = (stamp_slot!(38), stamp_slot!(2), stamp_slot!(4));
+        let tl = ok!(SyncObj::new_kunit());
+        let mk_src = |qid: u32, ts: u64, render: bool| fence::FwSource {
+            qid, ts, render, vm: VM, gen: 0, has_host_ts: true,
+        };
+        let ((fc0, _), (fr0, _), (fr1, _)) = (
+            ok!(comp0.push(true)), ok!(rend0.push(false)), ok!(rend1.push(false)),
+        );
+        fence::export_source(&fc0, mk_src(38, 0x10, false));
+        fence::export_source(&fr0, mk_src(2, 0x20, true));
+        fence::export_source(&fr1, mk_src(4, 0x30, true));
+        for (pt, f) in [(1u64, &fc0), (2, &fr0), (3, &fr1)] {
+            let ao = ok!(shim::OutFence::new()).arm_exported(&[f.raw()], None, pt == 1);
+            tl.add_point(ok!(FenceChain::new()), &ao, pt);
+        }
+        let mut kept = KVec::<Fence>::new();
+        for pt in 4..=48u64 {
+            let k = ok!(shim::OutFence::new()).defer();
+            let lanes = if pt == 47 {
+                BOTH
+            } else if pt == 48 {
+                C_MASK
+            } else {
+                match pt % 3 { 0 => BOTH, 1 => C_MASK, _ => R_MASK }
+            };
+            out_keep_lanes(&k, VM, Q, lanes, pt);
+            let ao = ok!(shim::OutFence::new()).arm_exported(&[k.raw()], None, false);
+            tl.add_point(ok!(FenceChain::new()), &ao, pt);
+            ok!(kept.push(k, GFP_KERNEL));
+        }
+        let point = ok!(ok!(ok!(tl.fence_get()).chain_find_seqno(48)));
+        let raw = |l: &Option<Fence>| l.as_ref().map(|l| l.raw());
+        let mut lv = [const { None }; 8];
+        /* 3 published slots + 2 kept leaves (pt=47 BOTH and pt=48 C_MASK) = 5 <= FW_WAITS (8). */
+        eqs!(leaves(&point, &mut lv) => Some(5));
+        let k47 = ok!(kept.get(43)).raw();
+        let k48 = ok!(kept.get(44)).raw();
+        checks!(
+            lv[..5].iter().any(|l| raw(l) == Some(k47)),
+            lv[..5].iter().any(|l| raw(l) == Some(k48)),
+        );
+        let (mut waits, mut fw) = (KVec::new(), FwWaits::new());
+        checks!(
+            !fw.adopt(&point, VM, true),
+            ok!(pub_w(&point, VM, true, &mut waits, GFP_KERNEL)),
+        );
+        eqs!(waits.len() => 2);
+        let (w0, w1) = (ok!(waits.first()).clone(), ok!(waits.get(1)).clone());
+
+        /* Resolve all 45 kept kicks in FIFO order with fresh render + compute FwSources. */
+        let mut latest_r0 = fr0.clone();
+        let mut latest_r1 = fr1.clone();
+        for (idx, k) in kept.iter().enumerate() {
+            let seq = (idx + 4) as u64;
+            let (latest_c, _) = ok!(comp0.push(true));
+            fence::export_source(&latest_c, mk_src(38, 0x100 + seq, false));
+            if idx % 2 == 0 {
+                let (nr0, _) = ok!(rend0.push(false));
+                fence::export_source(&nr0, mk_src(2, 0x200 + seq, true));
+                latest_r0 = nr0;
+            } else {
+                let (nr1, _) = ok!(rend1.push(false));
+                fence::export_source(&nr1, mk_src(4, 0x300 + seq, true));
+                latest_r1 = nr1;
+            }
+            res(k, &[latest_c.raw(), latest_r0.raw(), latest_r1.raw()], None);
+        }
+        checks!(is_sig(w0.raw()), is_sig(w1.raw()));
+
+        /* Consumer wakes on publication and turns the 48-submit chain into FW barriers. */
+        let (mut inputs, mut after, mut failed) = (KVec::new(), KVec::new(), false);
+        ok!(inputs.push(point.clone(), GFP_KERNEL));
+        settle(&mut inputs, &mut after, &mut failed, true, true, &mut fw, VM, 0);
+        checks!(after.is_empty(), !failed, fw.untaken());
+        eqs!(fw.live_count() => 3);
+        let mut cdeps = [(0u32, 0u64, 0u64); 8];
+        eqs!(fw.take(true, 0, &mut cdeps) => 3);
+        checks!(
+            cdeps[..3].contains(&(38, 0x100 + 48, 1)),
+            cdeps[..3].contains(&(2, 0x200 + 48, 1)),
+            cdeps[..3].contains(&(4, 0x300 + 47, 1)),
+        );
+        let mut rdeps = [(0u32, 0u64, 0u64); 8];
+        eqs!(fw.take(false, 0, &mut rdeps) => 3);
+        checks!(
+            rdeps[..3].contains(&(38, 0x100 + 48, 1)),
+            rdeps[..3].contains(&(2, 0x200 + 48, 2)),
+            rdeps[..3].contains(&(4, 0x300 + 47, 2)),
+        );
+
+        /* Pair-cover: older BOTH (seq 1) is covered by newer R_MASK (seq 2) + C_MASK (seq 3). */
+        let tl2 = ok!(SyncObj::new_kunit());
+        let (kb, kr, kc) = (
+            ok!(shim::OutFence::new()).defer(),
+            ok!(shim::OutFence::new()).defer(),
+            ok!(shim::OutFence::new()).defer(),
+        );
+        out_keep_lanes(&kb, VM, Q, BOTH, 1);
+        out_keep_lanes(&kr, VM, Q, R_MASK, 2);
+        out_keep_lanes(&kc, VM, Q, C_MASK, 3);
+        for (pt, f) in [(1u64, &kb), (2, &kr), (3, &kc)] {
+            tl2.add_point(ok!(FenceChain::new()), f, pt);
+        }
+        let p2 = ok!(ok!(ok!(tl2.fence_get()).chain_find_seqno(3)));
+        let mut lv2 = [const { None }; 8];
+        eqs!(leaves(&p2, &mut lv2) => Some(2));
+        checks!(
+            lv2[..2].iter().any(|l| raw(l) == Some(kr.raw())),
+            lv2[..2].iter().any(|l| raw(l) == Some(kc.raw())),
+            !lv2[..2].iter().any(|l| raw(l) == Some(kb.raw())),
+        );
+        for f in [&kb, &kr, &kc] { res(f, &[], Some(ECANCELED)); }
+        for s in [&comp0, &rend0, &rend1] { s.abort_all(ECANCELED); }
+    }
+
+    #[test]
+    fn test_cross_queue_r4_negative_and_mutation() {
+        use kernel::dma_fence::{Fence, FenceChain, RawDmaFence};
+        use kernel::drm::syncobj::SyncObj;
+        use queue::{
+            publication_waits as pub_w, settle_inputs as settle, FwWaits, LANE_COMPUTE, LANE_RENDER,
+        };
+        use shim::{fence_leaves as leaves, out_keep_lanes, out_resolve as res};
+        const VM: u32 = 7;
+        const Q: u64 = 200;
+        const R_MASK: u8 = 1 << LANE_RENDER;
+        const C_MASK: u8 = 1 << LANE_COMPUTE;
+        const BOTH: u8 = R_MASK | C_MASK;
+
+        let (comp, rend0, rend1) = (stamp_slot!(40), stamp_slot!(10), stamp_slot!(12));
+
+        /* R4b negative: compute without COMPUTE_VISIBLE_COMPLETION (no FwSource) is rejected. */
+        let (unvis, _) = ok!(comp.push(true));
+        let (mut fw, mut waits, mut inputs) = (FwWaits::new(), KVec::new(), KVec::new());
+        let mut failed = false;
+        checks!(
+            !fw.adopt(&unvis, VM, true),
+            !ok!(pub_w(&unvis, VM, true, &mut waits, GFP_KERNEL)),
+        );
+        ok!(inputs.push(unvis.clone(), GFP_KERNEL));
+        settle(&mut inputs, &mut waits, &mut failed, true, true, &mut fw, VM, 0);
+        eqs!((waits.len(), inputs.len()) => (1, 0));
+        checks!(!fw.untaken());
+
+        /* R4d negative: foreign VM fence is rejected even when FwSource is exported. */
+        let (foreign, _) = ok!(comp.push(true));
+        fence::export_source(&foreign, c4_fw_src(40, 0x55, VM + 1));
+        let (mut fw, mut waits) = (FwWaits::new(), KVec::new());
+        checks!(
+            !fw.adopt(&foreign, VM, true),
+            !ok!(pub_w(&foreign, VM, true, &mut waits, GFP_KERNEL)),
+        );
+
+        /* R4b negative: has_host_ts source rejected unless consumer declares no_query_access. */
+        let (ts_f, _) = ok!(comp.push(true));
+        fence::export_source(&ts_f, fence::FwSource {
+            qid: 40, ts: 0x66, render: false, vm: VM, gen: 0, has_host_ts: true,
+        });
+        let mut fw = FwWaits::new();
+        checks!(!fw.adopt(&ts_f, VM, false), fw.adopt(&ts_f, VM, true));
+
+        /* R4d negative: stale reset generation is rejected by settled(). */
+        checks!(!fw.settled(true, 0, 1));
+
+        /* R4d negative: cancelled middle kept kick (with live in-flight child) in a dominated
+         * chain must prevent FW conversion and fall back to host wait, and a cancelled head
+         * must propagate ECANCELED through its publication fence. */
+        let tl_err = ok!(SyncObj::new_kunit());
+        let mut kept_err = KVec::<Fence>::new();
+        for pt in 1..=10u64 {
+            let k = ok!(shim::OutFence::new()).defer();
+            out_keep_lanes(&k, VM, Q, BOTH, pt);
+            let ao = ok!(shim::OutFence::new()).arm_exported(&[k.raw()], None, false);
+            tl_err.add_point(ok!(FenceChain::new()), &ao, pt);
+            ok!(kept_err.push(k, GFP_KERNEL));
+        }
+        let pt_err = ok!(ok!(ok!(tl_err.fence_get()).chain_find_seqno(10)));
+        let mut waits = KVec::new();
+        checks!(ok!(pub_w(&pt_err, VM, true, &mut waits, GFP_KERNEL)));
+        eqs!(waits.len() => 1);
+        let (live_c, _) = ok!(comp.push(true));
+        fence::export_source(&live_c, c4_fw_src(40, 0x99, VM));
+        for (i, k) in kept_err.iter().enumerate() {
+            if i == 4 {
+                res(k, &[live_c.raw()], Some(ECANCELED));
+            } else {
+                let (ok_f, _) = ok!(comp.push(true));
+                fence::export_source(&ok_f, c4_fw_src(40, 0x100 + i as u64, VM));
+                res(k, &[ok_f.raw()], None);
+            }
+        }
+        let mut lv = [const { None }; 8];
+        eqs!(leaves(&pt_err, &mut lv) => None);
+        let (mut inputs, mut host_w, mut fw, mut failed) =
+            (KVec::new(), KVec::new(), FwWaits::new(), false);
+        ok!(inputs.push(pt_err.clone(), GFP_KERNEL));
+        settle(&mut inputs, &mut host_w, &mut failed, true, true, &mut fw, VM, 0);
+        checks!(!fw.untaken());
+        eqs!((host_w.len(), inputs.len()) => (1, 0));
+
+        let head_fail = ok!(shim::OutFence::new()).defer();
+        out_keep_lanes(&head_fail, VM, Q, BOTH, 11);
+        let mut waits_h = KVec::new();
+        checks!(ok!(pub_w(&head_fail, VM, true, &mut waits_h, GFP_KERNEL)));
+        res(&head_fail, &[], Some(ECANCELED));
+        let (mut gate_h, mut failed_h) = (None, false);
+        checks!(queue::next_wait(&mut gate_h, &mut waits_h, &mut failed_h).is_none(), failed_h);
+
+        /* R4a mutation check: disjoint single-lane kept kicks must NOT collapse to 1 leaf. */
+        let tl_disjoint = ok!(SyncObj::new_kunit());
+        let (kr, kc) = (ok!(shim::OutFence::new()).defer(), ok!(shim::OutFence::new()).defer());
+        out_keep_lanes(&kr, VM, Q, R_MASK, 1);
+        out_keep_lanes(&kc, VM, Q, C_MASK, 2);
+        tl_disjoint.add_point(ok!(FenceChain::new()), &kr, 1);
+        tl_disjoint.add_point(ok!(FenceChain::new()), &kc, 2);
+        let pt_dj = ok!(ok!(ok!(tl_disjoint.fence_get()).chain_find_seqno(2)));
+        let mut lv_dj = [const { None }; 8];
+        eqs!(leaves(&pt_dj, &mut lv_dj) => Some(2));
+        res(&kr, &[], Some(ECANCELED));
+        res(&kc, &[], Some(ECANCELED));
+
+        /* R4a completeness: multi-engine fan-out (2 render pairs + compute) exports all 3 deps. */
+        let ((c_ok, _), (r0_ok, _), (r1_ok, _)) = (
+            ok!(comp.push(true)), ok!(rend0.push(false)), ok!(rend1.push(false)),
+        );
+        fence::export_source(&c_ok, c4_fw_src(40, 0x200, VM));
+        fence::export_source(&r0_ok, fence::FwSource { render: true, ..c4_fw_src(10, 0x201, VM) });
+        fence::export_source(&r1_ok, fence::FwSource { render: true, ..c4_fw_src(12, 0x202, VM) });
+        let fanout = ok!(shim::OutFence::new()).arm(&[c_ok.raw(), r0_ok.raw(), r1_ok.raw()], None);
+        let mut fw_fan = FwWaits::new();
+        checks!(fw_fan.adopt(&fanout, VM, true));
+        eqs!(fw_fan.live_count() => 3);
+        let mut deps = [(0u32, 0u64, 0u64); 8];
+        eqs!(fw_fan.take(true, 0, &mut deps) => 3);
+
+        for s in [&comp, &rend0, &rend1] { s.abort_all(ECANCELED); }
+    }
+
+    #[test]
+    fn test_kept_backlog_every_arrival_order() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        use shim::{fence_leaves as leaves, out_keep_lanes, out_resolve as res};
+        // SAFETY: the caller holds a reference to `f`.
+        let refs = |f: &Fence| unsafe {
+            core::ptr::read_volatile(&raw const (*f.raw()).refcount.refcount.refs.counter)
+        };
+        const N: usize = 4;
+        for combo in 0..81usize {
+            let lanes: [u8; N] =
+                core::array::from_fn(|i| ((combo / [1, 3, 9, 27][i]) % 3) as u8 + 1);
+            for p in 0..256usize {
+                let order: [usize; N] = core::array::from_fn(|i| (p >> (2 * i)) & 3);
+                if (0..N).any(|i| !order.contains(&i)) { continue; }
+                let mut k: [Option<Fence>; N] = [const { None }; N];
+                for (i, s) in k.iter_mut().enumerate() {
+                    let f = ok!(shim::OutFence::new()).defer();
+                    out_keep_lanes(&f, 3, 5, lanes[i], i as u64 + 1);
+                    *s = Some(f);
+                }
+                let r = |i: usize| k[i].as_ref().map_or(core::ptr::null_mut(), |f| f.raw());
+                let all = ok!(shim::OutFence::new())
+                    .arm(&[r(order[0]), r(order[1]), r(order[2]), r(order[3])], None);
+                let before: [i32; N] = core::array::from_fn(|i| k[i].as_ref().map_or(0, refs));
+                let mut lv = [const { None }; 8];
+                let n = ok!(leaves(&all, &mut lv));
+                let kept: [bool; N] = core::array::from_fn(|i| {
+                    lv[..n].iter().flatten().any(|l| l.raw() == r(i))
+                });
+                let covered = (0..N).all(|i| (0..2).all(|l| {
+                    lanes[i] >> l & 1 == 0 || (i..N).any(|j| kept[j] && lanes[j] >> l & 1 != 0)
+                }));
+                checks!(covered, n <= 2);
+                drop(lv);
+                let after: [i32; N] = core::array::from_fn(|i| k[i].as_ref().map_or(0, refs));
+                checks!(before == after);
+                for f in k.iter().flatten() { res(f, &[], None); }
+            }
+        }
+
+        // Signaled error leaf nested inside an unsignaled AuroraOut must abort the walk.
+        let slot_ok = stamp_slot!(90);
+        let slot_err = stamp_slot!(91);
+        let ((f_live, _), (f_err, _)) = (ok!(slot_ok.push(true)), ok!(slot_err.push(true)));
+        slot_err.abort_all(ECANCELED);
+        let nested = ok!(shim::OutFence::new()).arm(&[f_err.raw(), f_live.raw()], None);
+        let mut lv = [const { None }; 8];
+        eqs!(leaves(&nested, &mut lv) => None);
+        slot_ok.abort_all(ECANCELED);
     }
 
     #[test]
@@ -1936,13 +2409,14 @@ mod suite {
         let arena = vm::M5_CANONICAL_RESV_END - target::M5_POOL_ARENA_START;
         let bof = |b, n| ok!(ok!(PoolGeometry::g17s(b, n)).backing_bytes());
         let (full_pro, full_max, def_u) = (bof(j714, 0x400), bof(j716c, 0x400), bof(ultra, DEF_B));
+        let comp = ok!(queue::SksmComputeLayout::new_for_spec(true, false, false, 2, 0, 0, 32));
         eqs!(
             full_pro => 0x80_0000 + 0x4000 + 0x1_0000_0000,
             full_max => 0x100_0000 + 0x4000 + 0x2_0000_0000,
             bof(j714, DEF_B) => 0x80_0000 + 0x4000 + 8 * 0x40_0000,
             bof(j716c, DEF_B) => 0x100_0000 + 0x4000 + 8 * 0x80_0000,
             def_u => 0x3f_f000 * 8 + 0x4000 + 8 * 0x100_0000,
-            queue::SksmComputeLayout::new(true, 32).pinned_bytes() => bof(chip::m5_board(), DEF_B),
+            comp.pinned_bytes() => bof(chip::m5_board(), DEF_B),
         );
         checks!(
             full_pro as u64 * 8 <= arena, full_max as u64 * 4 <= arena,
@@ -2740,5 +3214,236 @@ mod suite {
             .is_err(),
             uat::validate_reserved_extents(&[(lim - 0x4000, 0x8000)], oas).is_err(),
         );
+    }
+
+    #[test]
+    fn test_vm_alias_tracking_and_footprint_fast_path() {
+        const PG: u64 = 0x4000;
+        let mk = |size, bo_offset, single_page, key| vm::VmMapping {
+            size,
+            bo_offset,
+            prot: VM_RW,
+            single_page,
+            allow_cont: false,
+            evicted: false,
+            kunit_bo_key: key,
+            _bo: None,
+        };
+        let mut maps = vm::Mappings::new();
+        let mut dead: KVVec<kernel::sync::aref::ARef<gem::AuroraBo>> = KVVec::new();
+        ok!(maps.reserve(16, GFP_KERNEL));
+        checks!(!maps.has_aliases());
+
+        // 1) Distinct single-VA mappings stay unaliased and do not bump epoch.
+        let u1 = maps.insert(0x10_0000, mk(4 * PG, 0, false, 1));
+        let u2 = maps.insert(0x20_0000, mk(4 * PG, 0, false, 2));
+        checks!(
+            !u1.live_alias,
+            !u1.epoch_bump,
+            !u2.live_alias,
+            !u2.epoch_bump,
+            !maps.has_aliases(),
+        );
+
+        // 2) Mapping BO 1 at a second VA transitions 1 -> 2 and trips live_alias + epoch_bump.
+        let u_alias = maps.insert(0x30_0000, mk(4 * PG, 0, false, 1));
+        checks!(u_alias.live_alias, u_alias.epoch_bump, maps.has_aliases());
+        // Removing one alias transitions 2 -> 1 and clears has_aliases().
+        checks!(maps.clear(0x30_0000, 4 * PG, &mut dead), !maps.has_aliases());
+
+        // 3) Partial unbind in the middle splits BO 1 into two mappings (1 -> 2 -> 1).
+        checks!(maps.clear(0x10_0000 + PG, PG, &mut dead), maps.has_aliases());
+        // Head-trimming the right split keeps count at 2.
+        checks!(maps.clear(0x10_0000 + 2 * PG, PG, &mut dead), maps.has_aliases());
+        // Removing the right split returns BO 1 to 1 mapping.
+        checks!(maps.clear(0x10_0000 + 3 * PG, PG, &mut dead), !maps.has_aliases());
+
+        // 4) Single-page mapping always enables alias resolution until unbound.
+        let u_sp = maps.insert(0x40_0000, mk(8 * PG, 0, true, 3));
+        checks!(u_sp.live_alias, u_sp.epoch_bump, maps.has_aliases());
+        checks!(maps.clear(0x40_0000, 8 * PG, &mut dead), !maps.has_aliases());
+
+        // 5) Missing BO-count reservation latches fail-closed fallback, and take_all() resets it.
+        let mut fb_maps = vm::Mappings::new();
+        ok!(fb_maps.reserve_map_only(2, GFP_KERNEL));
+        let u_fb = fb_maps.insert(0x10_0000, mk(4 * PG, 0, false, 7));
+        checks!(u_fb.live_alias, u_fb.epoch_bump, fb_maps.has_aliases());
+        let (_old_tree, _old_bo) = fb_maps.take_all();
+        checks!(!fb_maps.has_aliases());
+        let u_dup2 = maps.insert(0x50_0000, mk(4 * PG, 0, false, 2));
+        checks!(u_dup2.live_alias, u_dup2.epoch_bump, maps.has_aliases());
+        let (_old_tree2, _old_bo2) = maps.take_all();
+        checks!(!maps.has_aliases());
+
+        // 5b) Contrasting map-only stream (48 distinct BOs without unmaps): spare refills keep
+        //     average Vm::inner passes near 1 (at most 1 refill per SPARE_MAP_NODES maps).
+        let passes = ok!(vm::Mappings::kunit_simulate_map_only_refill_passes(48));
+        checks!(passes <= 48 + 4);
+
+        // 5c) Temporal unmap + remap of the same BO at a new VA bumps alias_epoch (so footprints
+        //     spanning the unmap/remap fail closed) while mapping a fresh BO at that VA does not.
+        let mut tmaps = vm::Mappings::new();
+        ok!(tmaps.reserve(8, GFP_KERNEL));
+        let mut epoch = 0u64;
+        let u_x_a = tmaps.insert(0x10_0000, mk(4 * PG, 0, false, 10));
+        checks!(!u_x_a.live_alias, !u_x_a.epoch_bump, !tmaps.has_aliases());
+        let att = |s, e| {
+            let mut a = ring::Attachments { ranges: [(0, 0); ring::MAX_ATTACHMENTS], count: 1 };
+            a.ranges[0] = (s, e);
+            a
+        };
+        let fp_x_a = queue::Footprint::with_objects(
+            att(0x10_0000, 0x10_0000 + 4 * PG),
+            vm::ObjectSpans::unaliased(epoch),
+        );
+        // Unmap BO 10 from VA A (1 -> 0 latches ever_unmapped).
+        checks!(tmaps.clear(0x10_0000, 4 * PG, &mut dead), !tmaps.has_aliases());
+        // Mapping a fresh BO 11 at VA B must NOT bump epoch -> no false overlap with fp_x_a.
+        let u_y_b = tmaps.insert(0x20_0000, mk(4 * PG, 0, false, 11));
+        checks!(!u_y_b.live_alias, !u_y_b.epoch_bump, !tmaps.has_aliases());
+        if u_y_b.epoch_bump {
+            epoch += 1;
+        }
+        let fp_y_b = queue::Footprint::with_objects(
+            att(0x20_0000, 0x20_0000 + 4 * PG),
+            vm::ObjectSpans::unaliased(epoch),
+        );
+        checks!(!fp_x_a.overlaps(&fp_y_b));
+        // Remapping previously-unmapped BO 10 at VA C bumps epoch (without live_alias) -> overlap!
+        let u_x_c = tmaps.insert(0x30_0000, mk(4 * PG, 0, false, 10));
+        checks!(!u_x_c.live_alias, u_x_c.epoch_bump, !tmaps.has_aliases());
+        if u_x_c.epoch_bump {
+            epoch += 1;
+        }
+        let fp_x_c = queue::Footprint::with_objects(
+            att(0x30_0000, 0x30_0000 + 4 * PG),
+            vm::ObjectSpans::unaliased(epoch),
+        );
+        checks!(fp_x_a.overlaps(&fp_x_c));
+
+        // 6) Footprint::overlaps() fast-path & fail-closed alias-transition matrix.
+        let fast_e0_a = queue::Footprint::with_objects(
+            att(0x1_0000, 0x2_0000),
+            vm::ObjectSpans::unaliased(0),
+        );
+        let fast_e0_b = queue::Footprint::with_objects(
+            att(0x3_0000, 0x4_0000),
+            vm::ObjectSpans::unaliased(0),
+        );
+        let fast_e0_ov = queue::Footprint::with_objects(
+            att(0x1_8000, 0x2_8000),
+            vm::ObjectSpans::unaliased(0),
+        );
+        let fast_e1_b = queue::Footprint::with_objects(
+            att(0x3_0000, 0x4_0000),
+            vm::ObjectSpans::unaliased(1),
+        );
+        let mut resolved_b = vm::ObjectSpans::empty();
+        resolved_b.push(1, 0, PG);
+        let fp_resolved_b = queue::Footprint::with_objects(att(0x3_0000, 0x4_0000), resolved_b);
+        let fp_unmapped_b = queue::Footprint::with_objects(
+            att(0x3_0000, 0x4_0000),
+            vm::ObjectSpans::empty(),
+        );
+
+        checks!(
+            // Same unaliased epoch + disjoint VAs -> disjoint.
+            !fast_e0_a.overlaps(&fast_e0_b),
+            // Overlapping VAs still overlap on fast path.
+            fast_e0_a.overlaps(&fast_e0_ov),
+            // Different alias epochs (transient alias created in between) -> fail closed.
+            fast_e0_a.overlaps(&fast_e1_b),
+            // Mixed fast + resolved with backing objects -> fail closed in both directions.
+            fast_e0_a.overlaps(&fp_resolved_b),
+            fp_resolved_b.overlaps(&fast_e0_a),
+            // Mixed fast + resolved with zero backing objects -> no false hazard.
+            !fast_e0_a.overlaps(&fp_unmapped_b),
+        );
+
+        // 7) Footprint::copy_into() preserves both unaliased and resolved object spans.
+        let mut dst = queue::Footprint::empty();
+        fp_resolved_b.copy_into(&mut dst);
+        checks!(dst.overlaps(&fp_resolved_b), dst.overlaps(&fast_e0_a));
+        fast_e0_b.copy_into(&mut dst);
+        checks!(!dst.overlaps(&fast_e0_a), dst.overlaps(&fast_e1_b));
+    }
+
+    #[test]
+    fn test_classic_waiter_blocked_respects_vm_pipe_limit() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let now = 1_000_000u64;
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        tr.note_contention(now);
+
+        let slot_a = stamp_slot!(10);
+        let slot_b = stamp_slot!(11);
+        let slot_c = stamp_slot!(12);
+        let (fa, sa) = ok!(slot_a.push(true));
+        let (fb, sb) = ok!(slot_b.push(true));
+        let (fc_dummy, _) = ok!(slot_c.push(true));
+        let pipe_a = shim::fence_context_seqno(fa.raw()).0;
+        let pipe_c = shim::fence_context_seqno(fc_dummy.raw()).0;
+
+        /* VM 1 fills vm_compute_pipes = 1 with non-RT compute on pipe_a; another pipe
+         * (pipe_c) parked on its gate under contention must NOT be immediately woken. */
+        ok!(tr.note_compute_for_test(1, fa.clone(), false));
+        let q_c = fw::ClassicTurn { queue: 7, prio: 2 };
+        let short = fw::ClassicWaitKind::Compute { rt: false };
+        checks!(tr.compute_local_blocker(1, pipe_c, false, 1, now).is_some());
+        let gate_c = ok!(tr.register_waiter_compute(
+            q_c, 1, short, 500, pipe_c, 1, Some(fa.clone()), now,
+        ));
+        let mut wakes: [Option<Fence>; 2] = [None, None];
+        eqs!(tr.take_next_wakes(now, &mut wakes).0 => 0);
+        checks!(!shim::fence_is_signaled(gate_c.raw()), tr.next_grace_delay_ns(now).is_none());
+
+        /* Once pipe_a retires, unswept &self callers (next_grace_delay_ns -> waiter_blocked ->
+         * vm_pipe_blocker) immediately see pipe_a signaled and report ready-to-wake, then
+         * take_next_wakes wakes pipe_c exactly once. */
+        eqs!(slot_a.retire_hardirq(sa, 1) => 1);
+        eqs!(tr.next_grace_delay_ns(now) => Some(0));
+        eqs!(tr.take_next_wakes(now, &mut wakes).0 => 1);
+        ok!(wakes[0].take()).signal();
+        checks!(shim::fence_is_signaled(gate_c.raw()));
+
+        /* A signaled fence on pipe_a must neither block pipe_c nor mask an active pipe_b. */
+        let mut mixed = KVec::new();
+        ok!(mixed.push((1u32, fa), GFP_KERNEL));
+        ok!(mixed.push((1u32, fb.clone()), GFP_KERNEL));
+        eqs!(
+            fw::vm_pipe_blocker(&mixed, &[], 1, pipe_a, 1).flatten().map(|f| f.raw())
+                => Some(fb.raw()),
+        );
+        checks!(fw::vm_pipe_blocker(&mixed, &[], 1, pipe_c, 2).is_none());
+
+        /* Same invariant for 2-pipe GPUs (G15G/G16G): 2 active pipes block a 3rd pipe. */
+        let (fa2, sa2) = ok!(slot_a.push(true));
+        ok!(tr.note_compute_for_test(1, fa2, false));
+        ok!(tr.note_compute_for_test(1, fb.clone(), false));
+        let gate_c2 = ok!(tr.register_waiter_compute(
+            q_c, 1, short, 500, pipe_c, 2, Some(fb.clone()), now + 1_000,
+        ));
+        eqs!(tr.take_next_wakes(now + 1_000, &mut wakes).0 => 0);
+        checks!(!shim::fence_is_signaled(gate_c2.raw()));
+        eqs!(slot_b.retire_hardirq(sb, 1) => 1);
+        eqs!(tr.take_next_wakes(now + 2_000, &mut wakes).0 => 1);
+        ok!(wakes[0].take()).signal();
+        checks!(shim::fence_is_signaled(gate_c2.raw()));
+
+        /* Same pipe as active compute (pipe_a) is NOT blocked by vm_pipe_blocker
+         * once q_c's woken grace window has elapsed. */
+        let t3 = now + 2_000 + fw::CLASSIC_WAITER_GRACE_NS;
+        let q_a = fw::ClassicTurn { queue: 5, prio: 2 };
+        let gate_a = ok!(tr.register_waiter_compute(
+            q_a, 1, short, 500, pipe_a, 1, None, t3,
+        ));
+        eqs!(tr.take_next_wakes(t3, &mut wakes).0 => 1);
+        ok!(wakes[0].take()).signal();
+        checks!(shim::fence_is_signaled(gate_a.raw()));
+
+        /* Cleanup. */
+        eqs!(slot_a.retire_hardirq(sa2, 2) => 1);
+        slot_c.abort_all(ECANCELED);
     }
 }

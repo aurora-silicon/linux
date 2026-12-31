@@ -236,7 +236,7 @@ def structural(mutation):
             'self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())',
             '&& self.context.execution_share_id() != 0')
 
-    direct_resolve = item(runtime, 'fn resolve_direct_sources(')
+    direct_resolve = item(runtime, "fn resolve_direct_sources<'a>(")
     direct_resolve = mutate(direct_resolve, '''                if published.render && !same_execution {
                     return None;
                 }''', '', mutation, 'direct-render-ignores-exec-share')
@@ -264,21 +264,21 @@ def structural(mutation):
     consumer = item(runtime, 'fn publish_compute_inputs(')
     consumer = mutate(consumer, '                    source.submission.note_firmware_consumer();\n', '',
                       mutation, 'consumer-unmarked')
-    consumer = mutate(consumer, '''            if found_members < needed {
-                return Err(EAGAIN);
-            }''', '', mutation, 'multi-skips-member-count-check')
+    consumer = mutate(consumer, '''                if found_members < needed {
+                    return Err(EAGAIN);
+                }''', '', mutation, 'multi-skips-member-count-check')
     consumer = mutate(consumer, 'merged.insert_kick_order(dependency)?;',
                       'merged.insert(sequence, dependency)?;',
                       mutation, 'publish-inputs-zero-seq')
-    consumer = mutate(consumer, '''                if render_sources & (1u64 << index) != 0 && !same_execution {
-                    return Err(EINVAL);
-                }''', '', mutation, 'publish-render-ignores-exec-share')
+    consumer = mutate(consumer, '''                    if render_sources & (1u64 << index) != 0 && !same_execution {
+                        return Err(EINVAL);
+                    }''', '', mutation, 'publish-render-ignores-exec-share')
     ordered('runtime.rs', consumer,
             'merged.insert_kick_order(*dependency)?;',
             'queue.source_dependency_counted(', 'render_source_dependencies(',
             'render_snapshot_dependency(source, generation, &packet.context)?',
             'if source.submission.source_status()? {',
-            'if found_members < needed {\n                return Err(EAGAIN);',
+            'if found_members < needed {\n                    return Err(EAGAIN);',
             'if render_sources & (1u64 << index) != 0 && !same_execution {',
             'merged.insert_kick_order(dependency)?;',
             'self.publish_compute_raw(', 'if packet.is_published() {',
@@ -633,8 +633,8 @@ impl Submission {{
     }}
     {host(sub_ready_fences)}
     {host(sub_set_published)}
-    {host(sub_set_published_multi).replace("else if state.published_multi.push(source, GFP_KERNEL).is_err() {\n            self.published_epoch.store(0, Ordering::Release);\n            return;\n        }", "else { state.published_multi.push(source); }")}
-    {host(sub_published_sources).replace("KVec<PublishedSource>", "Vec<PublishedSource>").replace("return out.push(source.clone(), GFP_KERNEL).is_ok();", "out.push(source.clone()); return true;").replace("if out.reserve(state.published_multi.len(), GFP_KERNEL).is_err() {\n            return false;\n        }", "out.reserve(state.published_multi.len());").replace("if out.push_within_capacity(source.clone()).is_err() {\n                out.clear();\n                return false;\n            }", "out.push(source.clone());")}
+    {host(sub_set_published_multi).replace("else if state.published_multi.push_within_capacity(source).is_err() {\n            self.published_epoch.store(0, Ordering::Release);\n            return;\n        }", "else { state.published_multi.push(source); }")}
+    {host(sub_published_sources).replace("KVec<PublishedSource>", "Vec<PublishedSource>").replace("return out.push_within_capacity(source.clone()).is_ok();", "if out.len() == out.capacity() { return false; } out.push(source.clone()); return true;").replace("if out.push_within_capacity(source.clone()).is_err() {\n                out.clear();\n                return false;\n            }", "out.push(source.clone());")}
     {host(sub_set_ready)}
 }}
 struct FakeAggregate(Arc<Submission>);
@@ -1007,7 +1007,7 @@ fn main() {{
     }});
     assert!(sub2.published_source(7).is_none(), "multi-member source must not publish a single-kick snapshot");
     assert!(!sub2.has_published_epoch(7), "partial multi-member source must not expose published_epoch before all members publish");
-    let mut multi_out = Vec::new();
+    let mut multi_out = Vec::with_capacity(2);
     assert!(!sub2.published_sources(7, &mut multi_out));
     sub2.set_published(PublishedSource {{
         epoch: 7, published: 100, dependency: KickDependency {{ qid: 6, kick: 100 }}, stamp_va: 0,

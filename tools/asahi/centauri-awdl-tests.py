@@ -71,6 +71,7 @@ typedef uint32_t __le32;
 #define CEN_AWDL_OTA_TLV_ARPA 0x10U
 #define CEN_AWDL_OTA_TLV_VERSION 0x15U
 #define CEN_AWDL_OTA_TLV_ELECTION_V2 0x18U
+#define CEN_AWDL_DISTANCE_MAX 10U
 #define CEN_AWDL_OTA_TLV_SERVICE_PARAMS 0x06U
 #define CEN_AWDL_OTA_TLV_HT_CAPS 0x07U
 #define CEN_AWDL_OTA_TLV_IE_CONTAINER 0x11U
@@ -129,6 +130,7 @@ static inline __attribute__((unused)) bool ether_addr_equal(const u8 *a, const u
 	return !memcmp(a, b, ETH_ALEN);
 }
 #define HZ 250
+#define U16_MAX 0xffffU
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 
 static inline size_t strscpy(char *dst, const char *src, size_t size)
@@ -240,6 +242,22 @@ struct centauri_awdl {
 	u16 svc_tlvs_len;
 	u16 svc_sui;
 };
+
+/* The one channel this country does not allow */
+static unsigned int closed_channel;
+
+static bool centauri_wifi_channel_closed(const struct centauri_wifi *wifi,
+					 unsigned int number)
+{
+	(void)wifi;
+	return number == closed_channel;
+}
+
+/* No data in these tests; centauri_awdl_meet_peer_test in KUnit covers it. */
+static void cen_awdl_meet_data_peer(struct centauri_awdl *awdl)
+{
+	(void)awdl;
+}
 '''
 
 TESTS = r'''
@@ -330,14 +348,23 @@ int main(void)
 		memset(&st, 0, sizeof(st));
 		cen_awdl_follow_station_chanseq(&st, 149);
 		assert(st.master_channel == 6);
-		for (unsigned int i = 0; i < 16; i++)	/* as traced: ch 6 in slot 8 only */
+		for (unsigned int i = 0; i < 16; i++)	/* 6, 44, 149 in slots 8-10 */
 			assert(le16_to_cpu(st.chanseq.channels[i]) ==
-			       (i == 8 ? ((81U << 8) | 6) : ((128U << 8) | 149)));
+			       (i == 8 ? ((81U << 8) | 6) :
+				i == 9 ? ((128U << 8) | 44) : ((128U << 8) | 149)));
 		assert(st.chanseq.step_count == 3 && st.chanseq.encoding == 3);
 		cen_awdl_follow_station_chanseq(&st, 11);
 		assert(st.master_channel == 11);
-		assert(le16_to_cpu(st.chanseq.channels[8]) == ((81U << 8) | 11));
-		assert(st.chanseq.channels[4] == 0 && st.chanseq.channels[12] == 0);
+		for (unsigned int i = 0; i < 16; i++)	/* the same on 2.4 GHz */
+			assert(le16_to_cpu(st.chanseq.channels[i]) ==
+			       (i == 8 ? ((81U << 8) | 6) :
+				i == 9 ? ((128U << 8) | 44) :
+				i == 10 ? ((128U << 8) | 149) : ((81U << 8) | 11)));
+		closed_channel = 149;	/* the station's there where it is not allowed */
+		cen_awdl_follow_station_chanseq(&st, 11);
+		assert(le16_to_cpu(st.chanseq.channels[9]) == ((128U << 8) | 44));
+		assert(le16_to_cpu(st.chanseq.channels[10]) == ((81U << 8) | 11));
+		closed_channel = 0;
 		cen_awdl_follow_station_chanseq(&st, 0);
 		assert(st.chanseq.channels[4] == 0);
 		assert(le16_to_cpu(st.chanseq.channels[12]) == ((128U << 8) | 149));
@@ -715,6 +742,7 @@ int main(void)
 	assert(le16_to_cpu(pinfo.chanseq.channels[8]) == (6 | 0x51 << 8));
 	assert(pinfo.has_election);
 	assert(pinfo.distance_from_top == 2);
+	assert(memcmp(pinfo.parent, peer_mac, ETH_ALEN) == 0);
 	assert(pinfo.top_master_metric == 521 && pinfo.self_metric == 300);
 	assert(memcmp(pinfo.top_master, peer_mac, ETH_ALEN) == 0);
 
@@ -824,10 +852,15 @@ int main(void)
 		memcpy(awdl.election.top_master, fake_dev.dev_addr, ETH_ALEN);
 		awdl.election.top_master_metric = cpu_to_le32(0x500);
 		assert(cen_awdl_parse_action_frame(af, af_len, &pinfo));
-		ret_lose = cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, &parent);
+		ret_lose = cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, false, &parent);
 		assert(ret_lose == -EAGAIN);
+		/* The parent we follow already only has to win against ourselves. */
+		awdl.election.self_metric = cpu_to_le32(65);
+		assert(cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, true, &parent) == 0);
+		awdl.election.self_metric = cpu_to_le32(0x500);
+		assert(cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, true, &parent) == -EAGAIN);
 		awdl.election.top_master_metric = cpu_to_le32(100);
-		ret_win = cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, &parent);
+		ret_win = cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, false, &parent);
 		assert(ret_win == 0);
 		assert(memcmp(parent.addr, peer_mac, ETH_ALEN) == 0);
 		assert(memcmp(parent.top_master, peer_mac, ETH_ALEN) == 0);
@@ -838,20 +871,28 @@ int main(void)
 		assert(parent.aw_seq == 0x9643 && parent.channel == 6);
 
 		memcpy(pinfo.top_master, fake_dev.dev_addr, ETH_ALEN);
-		ret_self = cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, &parent);
+		ret_self = cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, false, &parent);
 		assert(ret_self == -EAGAIN);
 		memcpy(pinfo.top_master, peer_mac, ETH_ALEN);
 
+		/* One that follows us, and one too many hops away */
+		memcpy(pinfo.parent, fake_dev.dev_addr, ETH_ALEN);
+		assert(cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, false, &parent) == -EAGAIN);
+		memcpy(pinfo.parent, peer_mac, ETH_ALEN);
+		pinfo.distance_from_top = CEN_AWDL_DISTANCE_MAX;
+		assert(cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, false, &parent) == -EAGAIN);
+		pinfo.distance_from_top = 1;
+
 		pinfo.aw_ext_length = 8;
-		ret_ext = cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, &parent);
+		ret_ext = cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, false, &parent);
 		assert(ret_ext == -EINVAL);
 		pinfo.aw_ext_length = 16;
 		pinfo.presence = 0;
-		ret_pres = cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, &parent);
+		ret_pres = cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, false, &parent);
 		assert(ret_pres == -EINVAL);
 		pinfo.presence = 4;
 		rt.has_timestamp = false;
-		ret_nots = cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, &parent);
+		ret_nots = cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, false, &parent);
 		assert(ret_nots == -ENODATA);
 		rt.has_timestamp = true;
 
@@ -862,7 +903,7 @@ int main(void)
 		 */
 		u8 adv[CEN_AWDL_EXTRA_ELECTION_LEN];
 
-		assert(cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, &parent) == 0);
+		assert(cen_awdl_parent_from_frame(&awdl, &pinfo, &rt, false, &parent) == 0);
 		awdl.extra_election[16] = 0;
 		cen_awdl_build_advert(&awdl, &parent, adv);
 		assert(adv[8] == 1 && adv[9] == CEN_AWDL_SYNC_ROLE_ELECTION);
@@ -1024,6 +1065,7 @@ def main():
             extract_fn(c_src, "cen_awdl_encode_channel"),
             extract_fn(c_src, "cen_awdl_build_default_chanseq"),
             extract_fn(c_src, "cen_awdl_build_station_chanseq"),
+            extract_fn(c_src, "cen_awdl_lower_of_pair"),
             extract_fn(c_src, "cen_awdl_follow_station_chanseq"),
             extract_fn(c_src, "cen_awdl_refollow_station"),
             extract_fn(c_src, "cen_awdl_sync_build"),
@@ -1147,14 +1189,14 @@ def main():
             ),
             (
                 "station-chanseq-ignored",
-                "\t\tcen_awdl_build_station_chanseq(&awdl->chanseq, c);",
-                "\t\tcen_awdl_build_station_chanseq(&awdl->chanseq, 36);",
+                "\t\tcen_awdl_build_station_chanseq(awdl, c);",
+                "\t\tcen_awdl_build_station_chanseq(awdl, 36);",
                 "st.chanseq.channels[i]",
             ),
             (
-                "station-chanseq-blocks",
-                "\t\tseq->channels[i] = cpu_to_le16(cen_awdl_encode_channel(i == 8 ? 6 : ch));",
-                "\t\tseq->channels[i] = cpu_to_le16(cen_awdl_encode_channel((i >> 2) == 2 ? 6 : ch));",
+                "station-common-slots-moved",
+                "\t\tseq->channels[8 + i] =",
+                "\t\tseq->channels[12 + i] =",
                 "i == 8 ?",
             ),
             (

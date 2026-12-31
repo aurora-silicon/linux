@@ -30,10 +30,13 @@ const GAP_NS: u64 = 4_000_000;
 const STREAK_ON: u32 = 8;
 /// How long the hint stays armed after the last back-to-back submission.
 const LINGER_NS: u64 = 8_000_000;
+/// Matches `ASAHI_CLPC_PROFILE_LOW_POWER` in `g17/clpc.h`.
+const PROFILE_LOW_POWER: u32 = 1;
 
 #[cfg(not(test))]
 extern "C" {
     fn asahi_min_cpu_capacity() -> u32;
+    fn asahi_clpc_active_profile() -> u32;
 }
 
 /// The arming state of one client's syncobj wait hint.
@@ -90,6 +93,27 @@ impl WaitHint {
         (util_min > 0).then_some((util_min, HINT_MS))
     }
 
+    /// Records a successful submission under the active platform profile
+    /// (`asahi_clpc_active_profile()` encoding): in `low-power` mode the hint
+    /// is skipped so waits stay on E-cores.
+    fn note_submit_for_profile(
+        &self,
+        now_ns: u64,
+        smallest_capacity: u32,
+        profile: u32,
+    ) -> Option<(u32, u32)> {
+        if profile == PROFILE_LOW_POWER {
+            return None;
+        }
+        self.note_submit(now_ns, smallest_capacity)
+    }
+
+    /// Monotonic deadline (ns) until which this client's burst hint is armed
+    /// (0 if never armed).
+    pub(crate) fn armed_until_ns(&self) -> u64 {
+        self.until_ns.load(Ordering::Relaxed)
+    }
+
     /// Records a successful submission and returns the hint for the submitting client, if armed.
     /// Call once per successful submission.
     #[cfg(not(test))]
@@ -97,10 +121,15 @@ impl WaitHint {
         if !cfg!(CONFIG_UCLAMP_TASK) {
             return None;
         }
+        // SAFETY: Lockless read of the active CLPC platform profile.
+        let profile = unsafe { asahi_clpc_active_profile() };
+        if profile == PROFILE_LOW_POWER {
+            return None;
+        }
         let now = <Monotonic as ClockId>::ktime_get() as u64;
         // SAFETY: The helper only reads the per-CPU capacity table.
         let smallest = unsafe { asahi_min_cpu_capacity() };
-        self.note_submit(now, smallest)
+        self.note_submit_for_profile(now, smallest, profile)
     }
 }
 
@@ -257,6 +286,45 @@ mod tests {
         assert_eq!(paced.last_ns.load(Ordering::Relaxed), 116 * MS);
         assert_eq!(paced.until_ns.load(Ordering::Relaxed), 0);
     }
+
+    #[test]
+    fn low_power_profile_skips_wait_hint_boost() {
+        let h = WaitHint::new();
+        // Even a continuous back-to-back burst never arms in low-power mode.
+        for i in 0..16u64 {
+            assert_eq!(
+                h.note_submit_for_profile(10 * MS + i * MS, M1_SMALLEST, PROFILE_LOW_POWER),
+                None
+            );
+        }
+        assert_eq!(h.armed_until_ns(), 0);
+
+        // Switching to balanced (0) allows a normal burst to arm.
+        for i in 0..(STREAK_ON - 1) {
+            assert_eq!(
+                h.note_submit_for_profile(50 * MS + u64::from(i) * MS, M1_SMALLEST, 0),
+                None
+            );
+        }
+        let arm_t = 50 * MS + u64::from(STREAK_ON - 1) * MS;
+        assert_eq!(
+            h.note_submit_for_profile(arm_t, M1_SMALLEST, 0),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(h.armed_until_ns(), arm_t + LINGER_NS);
+
+        // Performance (2) also permits the armed hint.
+        assert_eq!(
+            h.note_submit_for_profile(arm_t + MS, M1_SMALLEST, 2),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+
+        // Switching back to low-power immediately suppresses the hint.
+        assert_eq!(
+            h.note_submit_for_profile(arm_t + 2 * MS, M1_SMALLEST, PROFILE_LOW_POWER),
+            None
+        );
+    }
 }
 
 // Placed strictly after `#[cfg(test)] mod tests` so host test harness
@@ -321,5 +389,38 @@ mod kunit_tests {
             Some((M1_SMALLEST, HINT_MS))
         );
         assert_eq!(h.until_ns.load(Ordering::Relaxed), last + MS + LINGER_NS);
+    }
+
+    #[test]
+    fn low_power_profile_skips_wait_hint_boost() {
+        let h = WaitHint::new();
+        for i in 0..16u64 {
+            assert_eq!(
+                h.note_submit_for_profile(10 * MS + i * MS, M1_SMALLEST, PROFILE_LOW_POWER),
+                None
+            );
+        }
+        assert_eq!(h.armed_until_ns(), 0);
+
+        for i in 0..(STREAK_ON - 1) {
+            assert_eq!(
+                h.note_submit_for_profile(50 * MS + u64::from(i) * MS, M1_SMALLEST, 0),
+                None
+            );
+        }
+        let arm_t = 50 * MS + u64::from(STREAK_ON - 1) * MS;
+        assert_eq!(
+            h.note_submit_for_profile(arm_t, M1_SMALLEST, 0),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(h.armed_until_ns(), arm_t + LINGER_NS);
+        assert_eq!(
+            h.note_submit_for_profile(arm_t + MS, M1_SMALLEST, 2),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(
+            h.note_submit_for_profile(arm_t + 2 * MS, M1_SMALLEST, PROFILE_LOW_POWER),
+            None
+        );
     }
 }

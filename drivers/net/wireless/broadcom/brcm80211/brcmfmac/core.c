@@ -1514,7 +1514,7 @@ void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if)
 	 * reset waits for the interrupt thread, which may want the lock to
 	 * report a crash.
 	 *
-	 * Set up only by brcmf_attach(), once the firmware has loaded.
+	 * Initialized by brcmf_alloc() before firmware setup begins.
 	 */
 	if (drvr && drvr->bus_reset.func)
 		cancel_work_sync(&drvr->bus_reset);
@@ -1542,6 +1542,25 @@ void brcmf_bus_setup_end(struct brcmf_bus *bus_if)
 	mutex_lock(&bus_if->bus_reset_lock);
 	bus_if->setup_running = false;
 	mutex_unlock(&bus_if->bus_reset_lock);
+}
+
+/*
+ * Atomically end a failed setup and queue a recovery reset. When removal is
+ * already underway, keep setup_running set so no reset can race teardown.
+ */
+bool brcmf_bus_retry_reset(struct brcmf_bus *bus_if)
+{
+	bool queued = false;
+
+	mutex_lock(&bus_if->bus_reset_lock);
+	if (bus_if->drvr && bus_if->drvr->bus_reset.func && !bus_if->removing) {
+		bus_if->setup_running = false;
+		queue_work(system_freezable_wq, &bus_if->drvr->bus_reset);
+		queued = true;
+	}
+	mutex_unlock(&bus_if->bus_reset_lock);
+
+	return queued;
 }
 
 static void brcmf_core_bus_reset(struct work_struct *work)
@@ -1770,8 +1789,6 @@ static int brcmf_bus_started(struct brcmf_pub *drvr, struct cfg80211_ops *ops)
 #endif
 #endif /* CONFIG_INET */
 
-	INIT_WORK(&drvr->bus_reset, brcmf_core_bus_reset);
-
 	/* populate debugfs */
 	brcmf_debugfs_add_entry(drvr, "revinfo", brcmf_revinfo_read);
 	debugfs_create_file("reset", 0600, brcmf_debugfs_get_devdir(drvr), drvr,
@@ -1817,6 +1834,8 @@ int brcmf_alloc(struct device *dev, struct brcmf_mp_device *settings)
 	drvr->bus_if = dev_get_drvdata(dev);
 	drvr->bus_if->drvr = drvr;
 	drvr->settings = settings;
+	mutex_init(&drvr->proto_block);
+	INIT_WORK(&drvr->bus_reset, brcmf_core_bus_reset);
 
 	return 0;
 }
@@ -1832,8 +1851,6 @@ int brcmf_attach(struct device *dev)
 
 	for (i = 0; i < ARRAY_SIZE(drvr->if2bss); i++)
 		drvr->if2bss[i] = BRCMF_BSSIDX_INVALID;
-
-	mutex_init(&drvr->proto_block);
 
 	/* Link to bus module */
 	drvr->hdrlen = 0;
@@ -2510,9 +2527,30 @@ static void brcmf_bus_reset_waits_for_setup_test(struct kunit *test)
 	brcmf_bus_cancel_reset_work(&ctx->bus);
 }
 
+static void brcmf_bus_retry_reset_test(struct kunit *test)
+{
+	struct brcmf_test_reset *ctx =
+		brcmf_test_reset_init(test, brcmf_test_reset_begins_setup);
+
+	/* Ending a failed setup atomically queues a recovery reset. */
+	brcmf_bus_setup_begin(&ctx->bus);
+	KUNIT_EXPECT_TRUE(test, brcmf_bus_retry_reset(&ctx->bus));
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->started, 5 * HZ), 0);
+	flush_work(&ctx->drvr.bus_reset);
+	KUNIT_EXPECT_EQ(test, ctx->runs, 1);
+
+	/* Once removal starts, retry refuses and leaves setup_running set. */
+	brcmf_bus_cancel_reset_work(&ctx->bus);
+	brcmf_bus_setup_begin(&ctx->bus);
+	KUNIT_EXPECT_FALSE(test, brcmf_bus_retry_reset(&ctx->bus));
+	KUNIT_EXPECT_TRUE(test, ctx->bus.setup_running);
+	KUNIT_EXPECT_FALSE(test, work_pending(&ctx->drvr.bus_reset));
+}
+
 static struct kunit_case brcmf_bus_reset_cases[] = {
 	KUNIT_CASE(brcmf_bus_cancel_reset_drops_lock_test),
 	KUNIT_CASE(brcmf_bus_reset_waits_for_setup_test),
+	KUNIT_CASE(brcmf_bus_retry_reset_test),
 	{}
 };
 

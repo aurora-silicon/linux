@@ -5000,6 +5000,228 @@ static void apple_dart_test_iova_to_dva_hw_ias(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, U64_MAX, &dva), -ERANGE);
 }
 
+/*
+ * Unlocked 42-bit T8122 dcpext_dart keeps a 36-bit low allocator window on
+ * OS 14.7 while boot-loader firmware direct mappings live at 0x10040000000
+ * (1 TiB + 1 GiB). Without direct_max, the finalized 3-level domain rejects
+ * 0x10040000000 with -ERANGE; when direct_max covers the firmware segment,
+ * the domain widens to 41 bits (4-level) while keeping the low DMA aperture
+ * and rejecting unrelated bit-41 prefixes.
+ */
+static void apple_dart_test_t8122_dcpext_window(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_t8110(test, "apple-dart-t8122-dcpext");
+	struct apple_dart_master_cfg master = {};
+	struct apple_dart_domain *dd;
+	struct iommu_iotlb_gather gather;
+	const u64 fw_iova = 0x10040000000ULL;
+	const u64 dma_iova = 0x800000000ULL;
+	size_t mapped = 0;
+	u64 dva = 0;
+
+	dart->pgsize = SZ_16K;
+	dart->ias = 42;
+	dart->oas = 42;
+	dart->four_level = true;
+	dart->locked = false;
+	dart->num_streams = 32;
+	master.stream_maps[0].dart = dart;
+	__set_bit(5, master.stream_maps[0].sidmap);
+
+	/* Without high direct mappings, the low 36-bit window stays 3-level and rejects bit 40. */
+	master.dma_min = dma_iova;
+	master.dma_max = dma_iova + 0x7ffff0000ULL - 1;
+	dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dd);
+	mutex_init(&dd->init_lock);
+	dd->domain.type = IOMMU_DOMAIN_DMA;
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(dd, &master), 0);
+	KUNIT_EXPECT_EQ(test, dd->mask, DMA_BIT_MASK(36));
+	KUNIT_EXPECT_EQ(test, apple_dart_map_pages(&dd->domain, fw_iova, SZ_1M, SZ_16K, 1,
+						   IOMMU_READ | IOMMU_WRITE, GFP_KERNEL,
+						   &mapped), -ERANGE);
+	free_io_pgtable_ops(dd->pgtbl_ops);
+
+	/* High firmware direct mapping widens the table to 41 bits with low aperture. */
+	master.direct_max = fw_iova + SZ_16K - 1;
+	dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dd);
+	mutex_init(&dd->init_lock);
+	dd->domain.type = IOMMU_DOMAIN_DMA;
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(dd, &master), 0);
+	KUNIT_EXPECT_EQ(test, dd->mask, DMA_BIT_MASK(41));
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_start, dma_iova);
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_end, dma_iova + 0x7ffff0000ULL - 1);
+	mapped = 0;
+	KUNIT_EXPECT_EQ(test, apple_dart_map_pages(&dd->domain, fw_iova, SZ_1M, SZ_16K, 1,
+						   IOMMU_READ | IOMMU_WRITE, GFP_KERNEL,
+						   &mapped), 0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_phys(&dd->domain, fw_iova),
+			(phys_addr_t)SZ_1M);
+	mapped = 0;
+	KUNIT_EXPECT_EQ(test, apple_dart_map_pages(&dd->domain, dma_iova, SZ_2M, SZ_16K, 1,
+						   IOMMU_READ | IOMMU_WRITE, GFP_KERNEL,
+						   &mapped), 0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_phys(&dd->domain, dma_iova),
+			(phys_addr_t)SZ_2M);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(dd, fw_iova ^ BIT_ULL(41), &dva),
+			-ERANGE);
+	iommu_iotlb_gather_init(&gather);
+	KUNIT_EXPECT_EQ(test, apple_dart_unmap_pages(&dd->domain, fw_iova, SZ_16K, 1,
+						     &gather), (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, apple_dart_unmap_pages(&dd->domain, dma_iova, SZ_16K, 1,
+						     &gather), (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_phys(&dd->domain, fw_iova), 0);
+	free_io_pgtable_ops(dd->pgtbl_ops);
+	pm_runtime_disable(dart->dev);
+}
+
+/*
+ * IOMMU_RESV_TRANSLATED stores the physical address in region->start and the
+ * IOVA/DVA in region->dva. High-PA / low-DVA translated regions (such as
+ * J813/T8142 ISP firmware carveouts above 1 TiB DRAM mapped at low DVAs) must
+ * NOT widen an unlocked 4-level DART out of its 3-level window, while high-DVA
+ * translated regions (>1 TiB region->dva) and high IOMMU_RESV_DIRECT regions
+ * must widen it.
+ */
+static void apple_dart_test_direct_resv_max(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_t8110(test, "apple-dart-resv-max");
+	struct apple_dart_master_cfg master = {};
+	struct apple_dart_domain *dd;
+	struct iommu_resv_region isp_fw0 = {
+		.start = 0x10000ef0000ULL,
+		.dva = 0x0,
+		.length = 0xd68000,
+		.type = IOMMU_RESV_TRANSLATED,
+	};
+	struct iommu_resv_region isp_fw1 = {
+		.start = 0x100025dc000ULL,
+		.dva = 0xd68000,
+		.length = 0x984000,
+		.type = IOMMU_RESV_TRANSLATED,
+	};
+	struct iommu_resv_region isp_heap = {
+		.start = 0x103dc4e4000ULL,
+		.dva = 0x16ec000,
+		.length = 0x114000,
+		.type = IOMMU_RESV_TRANSLATED,
+	};
+	struct iommu_resv_region high_resv = {
+		.start = 0x20000000000ULL,
+		.length = SZ_16K,
+		.type = IOMMU_RESV_RESERVED,
+	};
+	struct iommu_resv_region zero_direct = {
+		.start = 0x20000000000ULL,
+		.length = 0,
+		.type = IOMMU_RESV_DIRECT,
+	};
+	struct iommu_resv_region wrap_tr = {
+		.start = 0x100000000ULL,
+		.dva = U64_MAX - SZ_16K + 1,
+		.length = SZ_32K,
+		.type = IOMMU_RESV_TRANSLATED,
+	};
+	struct iommu_resv_region high_tr = {
+		.start = 0x120000000ULL,
+		.dva = 0x10040000000ULL,
+		.length = SZ_16K,
+		.type = IOMMU_RESV_TRANSLATED,
+	};
+	struct iommu_resv_region high_direct = {
+		.start = 0x10080000000ULL,
+		.length = SZ_16K,
+		.type = IOMMU_RESV_DIRECT,
+	};
+	struct iommu_resv_region high_relax = {
+		.start = 0x100c0000000ULL,
+		.length = SZ_16K,
+		.type = IOMMU_RESV_DIRECT_RELAXABLE,
+	};
+	LIST_HEAD(regions);
+	u32 na, ns;
+
+	dart->pgsize = SZ_16K;
+	dart->ias = 42;
+	dart->oas = 42;
+	dart->four_level = true;
+	dart->locked = false;
+	dart->num_streams = 32;
+	master.stream_maps[0].dart = dart;
+	__set_bit(0, master.stream_maps[0].sidmap);
+
+	/* High-PA / low-DVA translated regions must keep a 35-bit DART 3-level. */
+	list_add_tail(&isp_fw0.list, &regions);
+	list_add_tail(&isp_fw1.list, &regions);
+	list_add_tail(&isp_heap.list, &regions);
+	list_add_tail(&high_resv.list, &regions);
+	list_add_tail(&zero_direct.list, &regions);
+	list_add_tail(&wrap_tr.list, &regions);
+
+	master.dma_min = 0;
+	master.dma_max = DMA_BIT_MASK(35);
+	master.direct_max = apple_dart_resv_regions_direct_max(&regions);
+	KUNIT_EXPECT_EQ(test, master.direct_max, (dma_addr_t)0x17fffffULL);
+
+	dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dd);
+	mutex_init(&dd->init_lock);
+	dd->domain.type = IOMMU_DOMAIN_DMA;
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(dd, &master), 0);
+	KUNIT_EXPECT_EQ(test, dd->mask, DMA_BIT_MASK(35));
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_start, 0);
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_end, DMA_BIT_MASK(35));
+	free_io_pgtable_ops(dd->pgtbl_ops);
+
+	/* High-DVA (>1 TiB) translated region widens an unlocked 4-level DART. */
+	INIT_LIST_HEAD(&regions);
+	list_add_tail(&high_tr.list, &regions);
+	master.dma_min = 0x800000000ULL;
+	master.dma_max = 0x800000000ULL + 0x7ffff0000ULL - 1;
+	master.direct_max = apple_dart_resv_regions_direct_max(&regions);
+	KUNIT_EXPECT_EQ(test, master.direct_max, (dma_addr_t)(0x10040000000ULL + SZ_16K - 1));
+
+	dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dd);
+	mutex_init(&dd->init_lock);
+	dd->domain.type = IOMMU_DOMAIN_DMA;
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(dd, &master), 0);
+	KUNIT_EXPECT_EQ(test, dd->mask, DMA_BIT_MASK(41));
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_start, 0x800000000ULL);
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_end,
+			0x800000000ULL + 0x7ffff0000ULL - 1);
+	free_io_pgtable_ops(dd->pgtbl_ops);
+
+	/* Direct and direct-relaxable regions use region->start. */
+	list_add_tail(&high_direct.list, &regions);
+	KUNIT_EXPECT_EQ(test, apple_dart_resv_regions_direct_max(&regions),
+			(dma_addr_t)(0x10080000000ULL + SZ_16K - 1));
+	list_add_tail(&high_relax.list, &regions);
+	KUNIT_EXPECT_EQ(test, apple_dart_resv_regions_direct_max(&regions),
+			(dma_addr_t)(0x100c0000000ULL + SZ_16K - 1));
+
+	/* End-to-end OF path picks the translated DVA end rather than phys. */
+	if (!of_property_read_u32(of_root, "#address-cells", &na) && na == 2 &&
+	    !of_property_read_u32(of_root, "#size-cells", &ns) && ns == 2) {
+		struct device_node *np __free(device_node) = NULL;
+		struct device *dev;
+
+		KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, apple_dart_ave_text_test), 0);
+		np = of_find_node_by_path("/kunit-ave-bus/encoder");
+		KUNIT_ASSERT_NOT_NULL(test, np);
+		dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, dev);
+		dev->of_node = np;
+		KUNIT_EXPECT_EQ(test, apple_dart_direct_resv_max(dev),
+				(dma_addr_t)0x10000287fffULL);
+	}
+
+	pm_runtime_disable(dart->dev);
+}
+
 static void apple_dart_test_mtp_narrow_validation(struct kunit *test)
 {
 	struct apple_dart *dart = apple_dart_test_tunnel(test);
@@ -5745,7 +5967,479 @@ static void apple_dart_test_fault(struct kunit *test)
 	pm_runtime_disable(dart->dev);
 }
 
+static void apple_dart_test_v27_banks(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, apple_dart_v27_id(0x48a340000ULL, false, false));
+	KUNIT_EXPECT_FALSE(test, apple_dart_v27_id(0x48a340000ULL, false, true));
+	KUNIT_EXPECT_TRUE(test, apple_dart_v27_id(0x2b2300000ULL, true, true));
+	KUNIT_EXPECT_TRUE(test, apple_dart_v27_id(0x42b2340000ULL, false, true));
+	KUNIT_EXPECT_TRUE(test, apple_dart_v27_id(0x4306300000ULL, true, true));
+	KUNIT_EXPECT_FALSE(test, apple_dart_v27_id(0x42b2340000ULL, false, false));
+	KUNIT_EXPECT_FALSE(test, apple_dart_v27_id(0x42b2340000ULL, true, true));
+	KUNIT_EXPECT_FALSE(test, apple_dart_v27_id(0x42b2180000ULL, true, true));
+	KUNIT_EXPECT_FALSE(test, apple_dart_v27_id(0x82b2340000ULL, false, true));
+}
+
+#ifdef CONFIG_SUSPEND
+struct apple_dart_test_managed_pm_ctx {
+	struct apple_dart dart;
+	unsigned int suspend_calls;
+	unsigned int resume_calls;
+};
+
+static bool apple_dart_test_managed_pm_active;
+
+static bool apple_dart_test_managed_device_pm_stub(void)
+{
+	return apple_dart_test_managed_pm_active;
+}
+
+static int apple_dart_test_managed_runtime_suspend(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+	struct apple_dart_test_managed_pm_ctx *ctx =
+		container_of(dart, struct apple_dart_test_managed_pm_ctx, dart);
+
+	ctx->suspend_calls++;
+	return 0;
+}
+
+static int apple_dart_test_managed_runtime_resume(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+	struct apple_dart_test_managed_pm_ctx *ctx =
+		container_of(dart, struct apple_dart_test_managed_pm_ctx, dart);
+
+	ctx->resume_calls++;
+	return 0;
+}
+
+static const struct dev_pm_ops apple_dart_test_managed_pm_ops = {
+	.runtime_suspend = apple_dart_test_managed_runtime_suspend,
+	.runtime_resume = apple_dart_test_managed_runtime_resume,
+};
+
+struct apple_dart_test_pm_env {
+	suspend_state_t saved_target;
+};
+
+static void apple_dart_test_pm_env_cleanup(void *data)
+{
+	struct apple_dart_test_pm_env *env = data;
+
+	apple_dart_test_managed_pm_active = false;
+	pm_suspend_clear_flags();
+	pm_suspend_target_state = env->saved_target;
+}
+
+static void apple_dart_test_pm_env_init(struct kunit *test, bool managed,
+					suspend_state_t target)
+{
+	struct apple_dart_test_pm_env *env;
+
+	env = kunit_kzalloc(test, sizeof(*env), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, env);
+	env->saved_target = pm_suspend_target_state;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_test_pm_env_cleanup, env),
+			0);
+
+	pm_suspend_clear_flags();
+	pm_suspend_target_state = target;
+	apple_dart_test_managed_pm_active = managed;
+	kunit_activate_static_stub(test, apple_dart_managed_device_pm,
+				   apple_dart_test_managed_device_pm_stub);
+}
+
+static void apple_dart_test_managed_pm_dev_cleanup(void *data)
+{
+	struct device *dev = data;
+
+	pm_runtime_put_noidle(dev);
+	pm_runtime_put_noidle(dev);
+	pm_runtime_disable(dev);
+}
+
+static struct apple_dart_test_managed_pm_ctx *
+apple_dart_test_managed_pm_create(struct kunit *test, const char *name)
+{
+	struct apple_dart_test_managed_pm_ctx *ctx;
+	struct device_driver *drv;
+	struct device *dev;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	drv = kunit_driver_create(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drv);
+	drv->pm = &apple_dart_test_managed_pm_ops;
+	dev = kunit_device_register_with_driver(test, name, drv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev_set_drvdata(dev, &ctx->dart);
+
+	ctx->dart.dev = dev;
+	ctx->dart.regs = (__force void __iomem *)kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->dart.regs);
+	ctx->dart.hw = &apple_dart_hw_t8110;
+	ctx->dart.version = 0x0204;
+	ctx->dart.num_streams = 1;
+	ctx->dart.pgsize = SZ_16K;
+	spin_lock_init(&ctx->dart.lock);
+	spin_lock_init(&ctx->dart.managed_lock);
+
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
+	/* Keep usage_count > 1 so pm_runtime_force_suspend() invokes runtime_suspend. */
+	pm_runtime_get_noresume(dev);
+	pm_runtime_get_noresume(dev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_dart_test_managed_pm_dev_cleanup, dev),
+			0);
+	return ctx;
+}
+
+static void apple_dart_test_expect_rpm_usable(struct kunit *test, struct device *dev)
+{
+	KUNIT_EXPECT_EQ(test, (unsigned int)dev->power.disable_depth, 0U);
+	KUNIT_EXPECT_FALSE(test, dev->power.needs_force_resume);
+	KUNIT_EXPECT_EQ(test, pm_runtime_resume_and_get(dev), 0);
+	pm_runtime_put_noidle(dev);
+}
+#endif
+
+static void apple_dart_test_managed_pm_failed_restore(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	struct apple_dart_test_managed_pm_ctx *ctx;
+	struct device *dev;
+
+	apple_dart_test_pm_env_init(test, false, PM_SUSPEND_TO_IDLE);
+	ctx = apple_dart_test_managed_pm_create(test, "apple-dart-failed-restore");
+	dev = ctx->dart.dev;
+	ctx->dart.sleep_passthrough_failed = true;
+
+	/* An already suspended DART gets no runtime suspend callback. */
+	pm_runtime_disable(dev);
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_suspended(dev), 0);
+	pm_runtime_enable(dev);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(dev), 0);
+	KUNIT_ASSERT_TRUE(test, pm_runtime_suspended(dev));
+
+	/* Managed deep sleep uses the same target, but must refuse the handoff. */
+	apple_dart_test_managed_pm_active = true;
+	KUNIT_EXPECT_EQ(test, apple_dart_pm_suspend(dev), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->suspend_calls, 0U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)dev->power.disable_depth, 0U);
+#else
+	kunit_skip(test, "needs CONFIG_SUSPEND");
+#endif
+}
+
+static void apple_dart_test_managed_pm_display_sleep(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	struct apple_dart_test_managed_pm_ctx *ctx;
+	struct device *dev;
+	unsigned int cycle;
+
+	apple_dart_test_pm_env_init(test, true, PM_SUSPEND_TO_IDLE);
+	ctx = apple_dart_test_managed_pm_create(test, "apple-dart-managed-display");
+	dev = ctx->dart.dev;
+
+	for (cycle = 0; cycle < 2; cycle++) {
+		pm_suspend_clear_flags();
+
+		/* dpm_suspend: managed=true, via_fw=false, display still live. */
+		KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(dev), 0);
+		KUNIT_EXPECT_EQ(test, ctx->suspend_calls, 0U);
+		KUNIT_EXPECT_EQ(test, (unsigned int)dev->power.disable_depth, 0U);
+		KUNIT_EXPECT_FALSE(test, dev->power.needs_force_resume);
+
+		/* s2idle_ops.prepare powers displays down and marks DART dark. */
+		WRITE_ONCE(ctx->dart.display_dark, true);
+
+		/* dpm_suspend_noirq skips dark display DART without forcing RPM down. */
+		KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend_noirq(dev), 0);
+		KUNIT_EXPECT_TRUE(test, ctx->dart.v27_noirq_skip);
+		KUNIT_EXPECT_EQ(test, ctx->suspend_calls, 0U);
+		KUNIT_EXPECT_EQ(test, (unsigned int)dev->power.disable_depth, 0U);
+
+		/* s2idle_ops.prepare_late commits to firmware and wakes. */
+		pm_set_suspend_via_firmware();
+		pm_set_resume_via_firmware();
+
+		/* dpm_resume_noirq consumes v27_noirq_skip without touching RPM. */
+		KUNIT_ASSERT_EQ(test, apple_dart_pm_resume_noirq(dev), 0);
+		KUNIT_EXPECT_FALSE(test, ctx->dart.v27_noirq_skip);
+		KUNIT_EXPECT_EQ(test, ctx->resume_calls, 0U);
+		KUNIT_EXPECT_EQ(test, (unsigned int)dev->power.disable_depth, 0U);
+
+		/* s2idle_ops.restore brings displays back and clears display_dark. */
+		WRITE_ONCE(ctx->dart.display_dark, false);
+
+		/* dpm_resume must stay balanced and leave runtime PM enabled. */
+		KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(dev), 0);
+		KUNIT_EXPECT_EQ(test, ctx->resume_calls, 0U);
+		apple_dart_test_expect_rpm_usable(test, dev);
+	}
+#else
+	kunit_skip(test, "needs CONFIG_SUSPEND");
+#endif
+}
+
+static void apple_dart_test_managed_pm_nondisplay_and_keep_live(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	struct apple_dart_test_managed_pm_ctx *sep, *usb, *cio;
+
+	apple_dart_test_pm_env_init(test, true, PM_SUSPEND_TO_IDLE);
+	sep = apple_dart_test_managed_pm_create(test, "apple-dart-managed-sep");
+	usb = apple_dart_test_managed_pm_create(test, "apple-dart-managed-usb");
+	cio = apple_dart_test_managed_pm_create(test, "apple-dart-managed-cio");
+	usb->dart.keep_live = true;
+	usb->dart.dev->power.wakeup_path = false;
+	cio->dart.cio_sleep = true;
+	cio->dart.cio_active = true;
+
+	/* dpm_suspend keeps live coprocessors and stopped USB/CIO DARTs until noirq. */
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(sep->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(usb->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(cio->dart.dev), 0);
+	KUNIT_EXPECT_FALSE(test, device_awake_path(usb->dart.dev));
+	KUNIT_EXPECT_EQ(test, sep->suspend_calls, 0U);
+	KUNIT_EXPECT_EQ(test, usb->suspend_calls, 0U);
+	KUNIT_EXPECT_EQ(test, cio->suspend_calls, 0U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)sep->dart.dev->power.disable_depth, 0U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)usb->dart.dev->power.disable_depth, 0U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)cio->dart.dev->power.disable_depth, 0U);
+
+	/* dpm_suspend_noirq forces all three down symmetrically. */
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend_noirq(sep->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend_noirq(usb->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend_noirq(cio->dart.dev), 0);
+	KUNIT_EXPECT_EQ(test, sep->suspend_calls, 1U);
+	KUNIT_EXPECT_EQ(test, usb->suspend_calls, 1U);
+	KUNIT_EXPECT_EQ(test, cio->suspend_calls, 1U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)sep->dart.dev->power.disable_depth, 1U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)usb->dart.dev->power.disable_depth, 1U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)cio->dart.dev->power.disable_depth, 1U);
+
+	pm_set_suspend_via_firmware();
+	pm_set_resume_via_firmware();
+
+	/* dpm_resume_noirq restores all three before early resume. */
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume_noirq(sep->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume_noirq(usb->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume_noirq(cio->dart.dev), 0);
+	KUNIT_EXPECT_EQ(test, sep->resume_calls, 1U);
+	KUNIT_EXPECT_EQ(test, usb->resume_calls, 1U);
+	KUNIT_EXPECT_EQ(test, cio->resume_calls, 1U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)sep->dart.dev->power.disable_depth, 0U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)usb->dart.dev->power.disable_depth, 0U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)cio->dart.dev->power.disable_depth, 0U);
+
+	/* dpm_resume is a no-op with runtime PM enabled and usable. */
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(sep->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(usb->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(cio->dart.dev), 0);
+	KUNIT_EXPECT_EQ(test, sep->resume_calls, 1U);
+	KUNIT_EXPECT_EQ(test, usb->resume_calls, 1U);
+	KUNIT_EXPECT_EQ(test, cio->resume_calls, 1U);
+	apple_dart_test_expect_rpm_usable(test, sep->dart.dev);
+	apple_dart_test_expect_rpm_usable(test, usb->dart.dev);
+	apple_dart_test_expect_rpm_usable(test, cio->dart.dev);
+#else
+	kunit_skip(test, "needs CONFIG_SUSPEND");
+#endif
+}
+
+static void apple_dart_test_managed_pm_aborts(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	struct apple_dart_test_managed_pm_ctx *disp, *other;
+
+	apple_dart_test_pm_env_init(test, true, PM_SUSPEND_TO_IDLE);
+	disp = apple_dart_test_managed_pm_create(test, "apple-dart-managed-abort-disp");
+	other = apple_dart_test_managed_pm_create(test, "apple-dart-managed-abort-other");
+
+	/* Stage 1: abort in dpm_suspend / dpm_suspend_late / s2idle_ops.prepare (no noirq). */
+	pm_suspend_clear_flags();
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(disp->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(other->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(disp->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(other->dart.dev), 0);
+	KUNIT_EXPECT_EQ(test, disp->suspend_calls, 0U);
+	KUNIT_EXPECT_EQ(test, disp->resume_calls, 0U);
+	KUNIT_EXPECT_EQ(test, other->suspend_calls, 0U);
+	KUNIT_EXPECT_EQ(test, other->resume_calls, 0U);
+	apple_dart_test_expect_rpm_usable(test, disp->dart.dev);
+	apple_dart_test_expect_rpm_usable(test, other->dart.dev);
+
+	/* Stage 2: abort in dpm_suspend_noirq or prepare_late before pm_set_suspend_via_firmware. */
+	pm_suspend_clear_flags();
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(disp->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(other->dart.dev), 0);
+	WRITE_ONCE(disp->dart.display_dark, true);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend_noirq(disp->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend_noirq(other->dart.dev), 0);
+	KUNIT_EXPECT_TRUE(test, disp->dart.v27_noirq_skip);
+	KUNIT_EXPECT_EQ(test, (unsigned int)disp->dart.dev->power.disable_depth, 0U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)other->dart.dev->power.disable_depth, 1U);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume_noirq(disp->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume_noirq(other->dart.dev), 0);
+	KUNIT_EXPECT_FALSE(test, disp->dart.v27_noirq_skip);
+	WRITE_ONCE(disp->dart.display_dark, false);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(disp->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(other->dart.dev), 0);
+	KUNIT_EXPECT_EQ(test, disp->suspend_calls, 0U);
+	KUNIT_EXPECT_EQ(test, disp->resume_calls, 0U);
+	KUNIT_EXPECT_EQ(test, other->suspend_calls, 1U);
+	KUNIT_EXPECT_EQ(test, other->resume_calls, 1U);
+	apple_dart_test_expect_rpm_usable(test, disp->dart.dev);
+	apple_dart_test_expect_rpm_usable(test, other->dart.dev);
+
+	/* Stage 3: abort in prepare_late after pm_set_suspend_via_firmware (no firmware wake). */
+	pm_suspend_clear_flags();
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(disp->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(other->dart.dev), 0);
+	WRITE_ONCE(disp->dart.display_dark, true);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend_noirq(disp->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend_noirq(other->dart.dev), 0);
+	pm_set_suspend_via_firmware();
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume_noirq(disp->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume_noirq(other->dart.dev), 0);
+	KUNIT_EXPECT_FALSE(test, disp->dart.v27_noirq_skip);
+	WRITE_ONCE(disp->dart.display_dark, false);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(disp->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(other->dart.dev), 0);
+	KUNIT_EXPECT_EQ(test, disp->suspend_calls, 0U);
+	KUNIT_EXPECT_EQ(test, disp->resume_calls, 0U);
+	KUNIT_EXPECT_EQ(test, other->suspend_calls, 2U);
+	KUNIT_EXPECT_EQ(test, other->resume_calls, 2U);
+	apple_dart_test_expect_rpm_usable(test, disp->dart.dev);
+	apple_dart_test_expect_rpm_usable(test, other->dart.dev);
+
+	/* Stage 4: display_dark set after noirq forced suspend still balances disable_depth. */
+	pm_suspend_clear_flags();
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(disp->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend_noirq(disp->dart.dev), 0);
+	KUNIT_EXPECT_FALSE(test, disp->dart.v27_noirq_skip);
+	KUNIT_EXPECT_EQ(test, (unsigned int)disp->dart.dev->power.disable_depth, 1U);
+	WRITE_ONCE(disp->dart.display_dark, true);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume_noirq(disp->dart.dev), 0);
+	KUNIT_EXPECT_EQ(test, (unsigned int)disp->dart.dev->power.disable_depth, 0U);
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(disp->dart.dev), 0);
+	WRITE_ONCE(disp->dart.display_dark, false);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(disp->dart.dev), 0);
+	KUNIT_EXPECT_EQ(test, disp->suspend_calls, 1U);
+	KUNIT_EXPECT_EQ(test, disp->resume_calls, 1U);
+	apple_dart_test_expect_rpm_usable(test, disp->dart.dev);
+#else
+	kunit_skip(test, "needs CONFIG_SUSPEND");
+#endif
+}
+
+static void apple_dart_test_s2idle_and_single_die_pm_symmetry(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	struct apple_dart_test_managed_pm_ctx *norm, *dark, *usb;
+
+	/* Ordinary s2idle: managed=false, via_fw=false. */
+	apple_dart_test_pm_env_init(test, false, PM_SUSPEND_TO_IDLE);
+	norm = apple_dart_test_managed_pm_create(test, "apple-dart-s2idle-norm");
+	dark = apple_dart_test_managed_pm_create(test, "apple-dart-s2idle-dark");
+	usb = apple_dart_test_managed_pm_create(test, "apple-dart-s2idle-usb");
+	WRITE_ONCE(dark->dart.display_dark, true);
+	usb->dart.keep_live = true;
+	usb->dart.dev->power.wakeup_path = false;
+
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(norm->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(dark->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(usb->dart.dev), 0);
+	KUNIT_EXPECT_EQ(test, (unsigned int)norm->dart.dev->power.disable_depth, 1U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)dark->dart.dev->power.disable_depth, 1U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)usb->dart.dev->power.disable_depth, 0U);
+	KUNIT_EXPECT_TRUE(test, device_awake_path(usb->dart.dev));
+
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend_noirq(norm->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend_noirq(dark->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend_noirq(usb->dart.dev), 0);
+	KUNIT_EXPECT_FALSE(test, dark->dart.v27_noirq_skip);
+	KUNIT_EXPECT_EQ(test, (unsigned int)norm->dart.dev->power.disable_depth, 1U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)dark->dart.dev->power.disable_depth, 1U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)usb->dart.dev->power.disable_depth, 0U);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume_noirq(norm->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume_noirq(dark->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume_noirq(usb->dart.dev), 0);
+	KUNIT_EXPECT_EQ(test, (unsigned int)norm->dart.dev->power.disable_depth, 1U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)dark->dart.dev->power.disable_depth, 1U);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(norm->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(dark->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(usb->dart.dev), 0);
+	KUNIT_EXPECT_EQ(test, norm->suspend_calls, 1U);
+	KUNIT_EXPECT_EQ(test, norm->resume_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dark->suspend_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dark->resume_calls, 1U);
+	KUNIT_EXPECT_EQ(test, usb->suspend_calls, 0U);
+	KUNIT_EXPECT_EQ(test, usb->resume_calls, 0U);
+	apple_dart_test_expect_rpm_usable(test, norm->dart.dev);
+	apple_dart_test_expect_rpm_usable(test, dark->dart.dev);
+	apple_dart_test_expect_rpm_usable(test, usb->dart.dev);
+
+	/* Single-die PM_SUSPEND_MEM: managed=false, via_fw=true from .begin. */
+	pm_suspend_clear_flags();
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	pm_set_suspend_via_firmware();
+	usb->dart.dev->power.wakeup_path = false;
+
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(norm->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(dark->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend(usb->dart.dev), 0);
+	KUNIT_EXPECT_FALSE(test, device_awake_path(usb->dart.dev));
+	KUNIT_EXPECT_EQ(test, (unsigned int)norm->dart.dev->power.disable_depth, 0U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)dark->dart.dev->power.disable_depth, 0U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)usb->dart.dev->power.disable_depth, 0U);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend_noirq(norm->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend_noirq(dark->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_suspend_noirq(usb->dart.dev), 0);
+	KUNIT_EXPECT_TRUE(test, dark->dart.v27_noirq_skip);
+	KUNIT_EXPECT_EQ(test, (unsigned int)norm->dart.dev->power.disable_depth, 1U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)dark->dart.dev->power.disable_depth, 0U);
+	KUNIT_EXPECT_EQ(test, (unsigned int)usb->dart.dev->power.disable_depth, 1U);
+
+	pm_set_resume_via_firmware();
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume_noirq(norm->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume_noirq(dark->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume_noirq(usb->dart.dev), 0);
+	KUNIT_EXPECT_FALSE(test, dark->dart.v27_noirq_skip);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(norm->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(dark->dart.dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_pm_resume(usb->dart.dev), 0);
+	KUNIT_EXPECT_EQ(test, norm->suspend_calls, 2U);
+	KUNIT_EXPECT_EQ(test, norm->resume_calls, 2U);
+	KUNIT_EXPECT_EQ(test, dark->suspend_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dark->resume_calls, 1U);
+	KUNIT_EXPECT_EQ(test, usb->suspend_calls, 1U);
+	KUNIT_EXPECT_EQ(test, usb->resume_calls, 1U);
+	apple_dart_test_expect_rpm_usable(test, norm->dart.dev);
+	apple_dart_test_expect_rpm_usable(test, dark->dart.dev);
+	apple_dart_test_expect_rpm_usable(test, usb->dart.dev);
+#else
+	kunit_skip(test, "needs CONFIG_SUSPEND");
+#endif
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
+	KUNIT_CASE(apple_dart_test_v27_banks),
+	KUNIT_CASE(apple_dart_test_managed_pm_failed_restore),
+	KUNIT_CASE(apple_dart_test_managed_pm_display_sleep),
+	KUNIT_CASE(apple_dart_test_managed_pm_nondisplay_and_keep_live),
+	KUNIT_CASE(apple_dart_test_managed_pm_aborts),
+	KUNIT_CASE(apple_dart_test_s2idle_and_single_die_pm_symmetry),
 	KUNIT_CASE(apple_dart_test_dcp_adt_target),
 	KUNIT_CASE(apple_dart_test_client_links),
 	KUNIT_CASE(apple_dart_test_display_only),
@@ -5825,6 +6519,8 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_retained_mtp_translated_ias),
 	KUNIT_CASE(apple_dart_test_piodma_window),
 	KUNIT_CASE(apple_dart_test_iova_to_dva_hw_ias),
+	KUNIT_CASE(apple_dart_test_t8122_dcpext_window),
+	KUNIT_CASE(apple_dart_test_direct_resv_max),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_validation),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_transition),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_dapf_range),

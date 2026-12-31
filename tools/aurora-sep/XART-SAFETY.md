@@ -297,13 +297,15 @@ sends CREATE_KEYBAG and replaces it once the enclave answers. If a later
 boot finds the intent, a bag may exist that nothing names, so the driver
 does not create another ("identity keybag state is ambiguous: EEXIST").
 
-The intent records how many entries Linux's list had. Every new session
-record is listed before it is written, so if the list has not grown, the
-create left nothing and a later boot sends it again ("creating the identity
-keybag again"). An intent from an older kernel records no length, and is
-sent again only while the list is empty. That is wrong only for a create
-sent with the guard off that did keep a record. It then leaves one unnamed
-bag, as `install-aurora-sep.sh --reset-touchid` does.
+The intent records how many entries Linux's list had when `xart_guard` is on,
+or the writable xART store's max revision when `xart_guard` is off (such as on
+M1 Macs and the MacBook Neo). Every new guarded session record is listed before
+it is written, and every xART write monotonically increments the store's max
+revision, so if the recorded value is unchanged at load on a later boot, the
+create left nothing and the driver sends it again ("creating the identity
+keybag again"). An intent from an older kernel records no length, and is sent
+again only while a guarded list is empty. An unguarded intent without a
+recorded revision stays ambiguous.
 
 ### What `aurora-sep-ready` reports
 
