@@ -546,6 +546,37 @@ static void stream_weights(struct avd_ctx *ctx, struct avd_hevc_run *run,
 	}
 }
 
+VISIBLE_IF_KUNIT u32
+avd_hevc_dblk_inst(const struct v4l2_ctrl_hevc_sps *sps,
+		   const struct v4l2_ctrl_hevc_pps *pps,
+		   const struct v4l2_ctrl_hevc_slice_params *sl)
+{
+	u64 sl_fl = sl->flags;
+	bool dblk_en = !(sl_fl &
+			 V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_DEBLOCKING_FILTER_DISABLED);
+	bool lf_slices = !!(sl_fl &
+			    V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED);
+	bool lf_tiles = !(pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED) ||
+			!!(pps->flags &
+			   V4L2_HEVC_PPS_FLAG_LOOP_FILTER_ACROSS_TILES_ENABLED);
+
+	return AVD_OP_DBLK |
+	       AVD_OP_DBLK_FLAG_SAO_CHROMA(sl_fl &
+					   V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_CHROMA) |
+	       AVD_OP_DBLK_FLAG_SAO_LUMA(sl_fl &
+					 V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA) |
+	       AVD_OP_DBLK_OFF0(sl->slice_tc_offset_div2) |
+	       AVD_OP_DBLK_OFF1(sl->slice_beta_offset_div2) |
+	       AVD_OP_DBLK_FLAG_EN(dblk_en) |
+	       AVD_OP_DBLK_FLAG_FULL_EN(lf_slices) |
+	       AVD_OP_DBLK_FLAG_TILES_EN(lf_tiles) |
+	       AVD_OP_DBLK_FLAG_PCM_EN((sps->flags &
+					V4L2_HEVC_SPS_FLAG_PCM_ENABLED) &&
+				       !(sps->flags &
+					 V4L2_HEVC_SPS_FLAG_PCM_LOOP_FILTER_DISABLED));
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_dblk_inst);
+
 static void stream_slice_dqtblk(struct avd_ctx *ctx, struct avd_hevc_run *run,
 				const struct v4l2_ctrl_hevc_slice_params *sl)
 {
@@ -561,37 +592,7 @@ static void stream_slice_dqtblk(struct avd_ctx *ctx, struct avd_hevc_run *run,
 				      sl->slice_cr_qp_offset),
 	     "slc_bcc_cmd_quantization");
 
-	push(AVD_OP_DBLK |
-		     AVD_OP_DBLK_FLAG_SAO_CHROMA(
-			     sl->flags &
-			     V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_CHROMA) |
-		     AVD_OP_DBLK_FLAG_SAO_LUMA(
-			     sl->flags &
-			     V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA) |
-		     AVD_OP_DBLK_OFF0(sl->slice_tc_offset_div2) |
-		     AVD_OP_DBLK_OFF1(sl->slice_beta_offset_div2) |
-		     /* i wonder what this should actually be */
-		     AVD_OP_DBLK_FLAG_EN(
-			     !(sl->flags &
-			       V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_DEBLOCKING_FILTER_DISABLED) &&
-			     (sps->flags &
-				      V4L2_HEVC_SPS_FLAG_STRONG_INTRA_SMOOTHING_ENABLED ||
-			      sl->flags &
-				      V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA ||
-			      pps->flags &
-				      (V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_OVERRIDE_ENABLED |
-				       V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_CONTROL_PRESENT))) |
-		     AVD_OP_DBLK_FLAG_FULL_EN(
-			     sl->flags &
-			     V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED) |
-		     AVD_OP_DBLK_FLAG_TILES_EN(
-			     !(pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED) ||
-			     (pps->flags &
-			      V4L2_HEVC_PPS_FLAG_LOOP_FILTER_ACROSS_TILES_ENABLED)) |
-		     AVD_OP_DBLK_FLAG_PCM_EN(
-			     (sps->flags & V4L2_HEVC_SPS_FLAG_PCM_ENABLED) &&
-			     !(sps->flags &
-			       V4L2_HEVC_SPS_FLAG_PCM_LOOP_FILTER_DISABLED)),
+	push(avd_hevc_dblk_inst(sps, pps, sl),
 	     "slc_bd0_cmd_deblocking_filter");
 
 	if (sl->slice_type == V4L2_HEVC_SLICE_TYPE_B ||
@@ -2090,37 +2091,7 @@ static int avd_hevc_t6040_fill_slice(struct avd_ctx *ctx,
 	     AVD_OP_QP_VAL(pps->init_qp_minus26 + 26 + sl->slice_qp_delta) |
 	     AVD_OP_QP_CB_OFF(pps->pps_cb_qp_offset + sl->slice_cb_qp_offset) |
 	     AVD_OP_QP_CR_OFF(pps->pps_cr_qp_offset + sl->slice_cr_qp_offset);
-	{
-		u64 sl_fl = sl->flags;
-		bool dblk_en = !(sl_fl &
-				 V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_DEBLOCKING_FILTER_DISABLED) &&
-			       ((sps->flags & V4L2_HEVC_SPS_FLAG_STRONG_INTRA_SMOOTHING_ENABLED) ||
-				(sl_fl & V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA) ||
-				(pps->flags &
-				 (V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_OVERRIDE_ENABLED |
-				  V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_CONTROL_PRESENT)));
-		bool lf_slices =
-			!!(sl_fl &
-			   V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED);
-
-		bool lf_tiles =
-			!(pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED) ||
-			!!(pps->flags & V4L2_HEVC_PPS_FLAG_LOOP_FILTER_ACROSS_TILES_ENABLED);
-
-		dblk = AVD_OP_DBLK |
-		       AVD_OP_DBLK_FLAG_SAO_CHROMA(sl_fl &
-						   V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_CHROMA) |
-		       AVD_OP_DBLK_FLAG_SAO_LUMA(sl_fl &
-						 V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA) |
-		       AVD_OP_DBLK_OFF0(sl->slice_tc_offset_div2) |
-		       AVD_OP_DBLK_OFF1(sl->slice_beta_offset_div2) |
-		       AVD_OP_DBLK_FLAG_EN(dblk_en) |
-		       AVD_OP_DBLK_FLAG_FULL_EN(lf_slices) |
-		       AVD_OP_DBLK_FLAG_TILES_EN(lf_tiles) |
-		       AVD_OP_DBLK_FLAG_PCM_EN((sps->flags & V4L2_HEVC_SPS_FLAG_PCM_ENABLED) &&
-					       !(sps->flags &
-						 V4L2_HEVC_SPS_FLAG_PCM_LOOP_FILTER_DISABLED));
-	}
+	dblk = avd_hevc_dblk_inst(sps, pps, sl);
 	avd_t6040_put_le32(dst_sl, 0x148, qp);
 	avd_t6040_put_le32(dst_sl, 0x14c, dblk);
 
