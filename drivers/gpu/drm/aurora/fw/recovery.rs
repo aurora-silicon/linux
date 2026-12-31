@@ -130,6 +130,57 @@ pub(crate) struct HeadWatch {
     pub(crate) execution: u8,
 }
 
+/// Work the watchdog failed. Its slot is emptied and its client told at once, but the GPU keeps a
+/// hung command until its context is killed, which for a render is when its owner closes. Until
+/// then it holds up other VMs' younger work as before.
+#[derive(Clone, Copy)]
+pub(crate) struct FailedHead {
+    /// The oldest publication that was failed.
+    published: u64,
+    /// The newest stamp that was failed, and the reset generation it was failed in.
+    stamp: u64,
+    rgen: u64,
+    /// When it was first seen off the GPU, 0 before.
+    gone_at: u64,
+}
+
+impl SlotEntry {
+    /// Fails everything pending on this slot for the watchdog.
+    pub(crate) fn time_out(&mut self, err: Error, rgen: u64) {
+        if let Some(published) = self.slot.head_published() {
+            let stamp = self.slot.current_stamp();
+            self.failed = Some(FailedHead { published, stamp, rgen, gone_at: 0 });
+        }
+        self.slot.time_out_all(err);
+    }
+
+    /// Notes when the failed work left the GPU: its last stamp landed, the kill of its context is
+    /// done, or the GPU restarted.
+    pub(crate) fn settle_failed(&mut self, now: u64, hw_stamp: u64, killed: bool, rgen: u64) {
+        let Some(f) = self.failed.as_mut().filter(|f| f.gone_at == 0) else { return; };
+        let ahead = (hw_stamp as u32).wrapping_sub(f.stamp as u32) & 0x00ff_ffff;
+        if ahead < 0x0080_0000 || killed || rgen != f.rgen { f.gone_at = now; }
+    }
+}
+
+/// Renews `head`, the command `own` of VM `asid`, while another VM's older failed work can still
+/// hold it up: work that is on the GPU, or left it less than `poll_ns` ago, so that `own` gets a
+/// poll with the GPU free. It counts as a deferral, so that work which hangs itself, or waits for a
+/// command that is never killed, still fails. Returns that other VM too.
+pub(crate) fn sksm_renewal_behind_failed(
+    head: &mut HeadWatch, slots: &[Option<SlotEntry>], asid: u32, own: u64, now: u64, poll_ns: u64,
+) -> Option<(Renewal, u32)> {
+    if head.deferrals >= SKSM_MAX_RENEWALS { return None; }
+    let (_, blocker) = slots.iter().flatten().filter(|o| o.asid != asid)
+        .filter_map(|o| Some((o.failed?, o.asid)))
+        .filter(|(f, _)| f.published < own)
+        .filter(|(f, _)| f.gone_at == 0 || now.saturating_sub(f.gone_at) < poll_ns)
+        .min_by_key(|(f, _)| f.published)?;
+    head.deferrals += 1;
+    head.from_shared = true;
+    Some((Renewal::BehindFailed, blocker))
+}
+
 impl HeadWatch {
     pub(crate) fn account(&self) -> crate::fence::WatchAccount {
         crate::fence::WatchAccount {
@@ -165,6 +216,7 @@ pub(crate) enum Renewal {
     Excused,
     Deferred,
     Waiting,
+    BehindFailed,
 }
 
 /// Maximum sharing renewals two same-VM long compute heads may grant each other once both have
@@ -1297,6 +1349,7 @@ impl Firmware {
         let mut timeout_kills_len = 0usize;
         let mut next: Option<u64> = None;
         let last_retire_ns;
+        self.settle_failed_heads();
         {
             let mut slots = self.slots.lock();
             let mut facts = RetireFacts::default();
@@ -1354,7 +1407,7 @@ impl Firmware {
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
             if let Some(t) = timed_out.as_mut() {
-                timeout_kills_len = self.fail_sksm_vm(&slots, t, &mut timeout_kills);
+                timeout_kills_len = self.fail_sksm_vm(&mut slots, t, &mut timeout_kills);
             }
         }
         if let Some(t) = timed_out.as_ref() {
@@ -1408,6 +1461,18 @@ impl Firmware {
         if let Some(deadline) = next {
             let ms = deadline.saturating_sub(now).div_ceil(1_000_000).max(1);
             shim::delayed_work_arm(w, u32::try_from(ms).unwrap_or(u32::MAX));
+        }
+    }
+
+    /// Runs on each watchdog tick and after each acknowledged kill.
+    pub(super) fn settle_failed_heads(&self) {
+        let (now, rgen) = (crate::fence::now_ns(), self.reset_generation());
+        let mut slots = self.slots.lock();
+        for e in slots.iter_mut().flatten().filter(|e| e.failed.is_some_and(|f| f.gone_at == 0)) {
+            let killed = e.watch.as_ref().and_then(|w| w.sksm.as_ref())
+                .is_some_and(|w| self.was_cookie_killed(w.ctx.kill_cookie()));
+            let hw_stamp = Self::completion_stamp(e);
+            e.settle_failed(now, hw_stamp, killed, rgen);
         }
     }
 
@@ -1483,9 +1548,16 @@ impl Firmware {
                     (o.asid, inside)
                 });
             let at_head_ms = at_head / NS_PER_MS;
+            let mut blocker_asid = blocker.map(|(b, _)| b);
             let renewal = sksm_renewal(
                 &mut head, at_head_ms, allowance, long, shared, blocker.map(|(_, inside)| inside),
-            );
+            ).or_else(|| {
+                let (why, b) = sksm_renewal_behind_failed(
+                    &mut head, &slots[..], asid, own, now, poll_ns,
+                )?;
+                blocker_asid = Some(b);
+                Some(why)
+            });
             if let Some(why) = renewal {
                 head.next_expiry = now.saturating_add(poll_ns);
                 e.slot.set_head_watch(head.account());
@@ -1493,7 +1565,7 @@ impl Firmware {
                     let render = e.watch.as_ref().and_then(|w| w.sksm.as_ref())
                         .is_some_and(|w| w.render);
                     self.log_sksm_renewal(
-                        why, render, asid, i, at_head_ms, allowance, &head, blocker.map(|(b, _)| b),
+                        why, render, asid, i, at_head_ms, allowance, &head, blocker_asid,
                     );
                 }
                 None
@@ -1515,7 +1587,7 @@ impl Firmware {
 
     fn fail_sksm_vm(
         &self,
-        slots: &[Option<SlotEntry>; MAX_QIDS as usize],
+        slots: &mut [Option<SlotEntry>; MAX_QIDS as usize],
         t: &mut SksmTimeout,
         kills: &mut [Option<(u32, Arc<crate::queue::SksmContext>)>; SKSM_COMP_GRAPH_SLOTS],
     ) -> usize {
@@ -1535,8 +1607,9 @@ impl Firmware {
             kills,
         );
         let mut marked = false;
-        for (qid, o) in slots.iter().enumerate() {
-            let Some(o) = o.as_ref() else { continue; };
+        let rgen = self.reset_generation();
+        for (qid, o) in slots.iter_mut().enumerate() {
+            let Some(o) = o.as_mut() else { continue; };
             let Some(sksm) = o.watch.as_ref().and_then(|w| w.sksm.as_ref()) else { continue; };
             if o.asid != t.asid { continue; }
             sksm.ctx.note_failed();
@@ -1554,7 +1627,7 @@ impl Firmware {
                 }
             }
             t.failed_commands += o.slot.in_flight();
-            o.slot.time_out_all(ETIMEDOUT);
+            o.time_out(ETIMEDOUT, rgen);
             o.slot.kick_worker();
         }
         kill_count
@@ -1576,6 +1649,7 @@ impl Firmware {
             Renewal::Waiting => {
                 "behind another VM's older command, past its deferrals; that one's watchdog settles it"
             }
+            Renewal::BehindFailed => "behind another VM's failed command",
         };
         dev_info!(dev,
             "watchdog renewed a {} command of asid {} (QID {}): {} (blocker asid {}); at the head {} ms, allowance {} ms, sharing renewals {}/{}, deferrals {}/{}, excused {}/{}\n",

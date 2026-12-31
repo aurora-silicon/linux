@@ -324,6 +324,87 @@ mod suite {
         checks!(r(&mut h4, 60_000, 2000, false, false, Some(false)));
     }
 
+    /// A hung render stays on the GPU after the watchdog failed its VM, until the kill of its
+    /// context. The desktop's frame behind it must outlive that, not fail milliseconds later.
+    #[test] fn test_sksm_watchdog_failed_head_holds_waiters() {
+        use fw::{
+            sksm_head_watch as watch, sksm_renewal, sksm_renewal_behind_failed as behind_failed,
+            ActiveSlotMask, AuxSlotAliases, HeadWatch, Renewal, SlotEntry, SlotFinish,
+        };
+        const MS: u64 = 1_000_000;
+        const POLL: u64 = 2000 * MS;
+        const GAME: u32 = 5;
+        const DESKTOP: u32 = 3;
+        let (game, desktop) = (stamp_slot!(65), stamp_slot!(67));
+        let (_hung, hung_stamp) = ok!(game.push(false));
+        let (_frame, _) = ok!(desktop.push(false));
+        let frame = ok!(desktop.head_published().ok_or(EINVAL));
+        /* What the watchdog decides for the desktop's frame, at its head since 5 ms, at `ms`. */
+        let poll = |slots: &[Option<SlotEntry>], h: &mut HeadWatch, own: u64, ms: u64| {
+            sksm_renewal(h, ms - 5, 2000, false, false, None).or_else(|| {
+                let (why, vm) = behind_failed(h, slots, DESKTOP, own, ms * MS, POLL)?;
+                (vm == GAME).then_some(why)
+            })
+        };
+        let new_head = || watch(5 * MS, None, POLL);
+        let mut slots = [
+            Some(SlotEntry::for_vm_test(game.clone(), GAME)),
+            Some(SlotEntry::for_vm_test(desktop.clone(), DESKTOP)),
+        ];
+
+        /* The game's render expires first; 5 ms later the frame behind it does. */
+        ok!(slots[0].as_mut().ok_or(EINVAL)).time_out(ETIMEDOUT, 0);
+        eqs!(game.head_published() => None, game.in_flight() => 0);
+        let mut h = new_head();
+        eqs!(poll(&slots, &mut h, frame, 2005) => Some(Renewal::BehindFailed), h.deferrals => 1);
+        checks!(h.from_shared);
+
+        /* An older frame, and the failed VM itself, do not wait for it. */
+        eqs!(poll(&slots, &mut new_head(), frame - 1, 2005) => None,
+            behind_failed(&mut new_head(), &slots, GAME, frame, 2005 * MS, POLL) => None);
+
+        /* The game closes: its emptied slot stays listed until the graph leaves quarantine. */
+        let (active, aliases) = (ActiveSlotMask::new(), AuxSlotAliases::new());
+        checks!(SlotEntry::detach(&mut slots[0], 65, &active, &aliases, SlotFinish::IfIdle)
+            .is_none(), slots[0].is_some());
+        eqs!(poll(&slots, &mut h, frame, 4005) => Some(Renewal::BehindFailed));
+
+        /* No kill yet, and the stamp has not landed. */
+        ok!(slots[0].as_mut().ok_or(EINVAL)).settle_failed(5000 * MS, hung_stamp - 1, false, 0);
+        eqs!(poll(&slots, &mut h, frame, 6005) => Some(Renewal::BehindFailed));
+
+        /* The kill is done at 7 s. The frame gets one more poll; one that is still not done two
+         * seconds later hangs itself, and so does one that comes later. */
+        ok!(slots[0].as_mut().ok_or(EINVAL)).settle_failed(7000 * MS, hung_stamp - 1, true, 0);
+        ok!(slots[0].as_mut().ok_or(EINVAL)).settle_failed(8000 * MS, hung_stamp - 1, true, 0);
+        eqs!(poll(&slots, &mut h, frame, 8005) => Some(Renewal::BehindFailed), h.deferrals => 4,
+            poll(&slots, &mut h, frame, 10_005) => None,
+            poll(&slots, &mut new_head(), frame + 1, 10_005) => None);
+        ok!(SlotEntry::detach(&mut slots[0], 65, &active, &aliases, SlotFinish::Always)
+            .ok_or(EINVAL));
+
+        /* Without a kill the grace ends after eight polls. */
+        let (game, mut h) = (stamp_slot!(65), new_head());
+        let (_hung, hung_stamp) = ok!(game.push(false));
+        slots[0] = Some(SlotEntry::for_vm_test(game.clone(), GAME));
+        ok!(slots[0].as_mut().ok_or(EINVAL)).time_out(ETIMEDOUT, 0);
+        for n in 0..8 {
+            eqs!(poll(&slots, &mut h, u64::MAX, 2005 + n * 2000) => Some(Renewal::BehindFailed));
+        }
+        eqs!(poll(&slots, &mut h, u64::MAX, 18_005) => None);
+
+        /* Work that finished after all, or that a restart took, left the GPU as well. */
+        for (stamp, rgen) in [(hung_stamp, 0), (hung_stamp - 1, 1)] {
+            let e = ok!(slots[0].as_mut().ok_or(EINVAL));
+            ok!(game.push(false));
+            e.time_out(ETIMEDOUT, 0);
+            e.settle_failed(3000 * MS, stamp + u64::from(rgen == 0), false, rgen);
+            eqs!(poll(&slots, &mut new_head(), u64::MAX, 4000) => Some(Renewal::BehindFailed),
+                poll(&slots, &mut new_head(), u64::MAX, 5000) => None);
+        }
+        desktop.abort_all(ENODATA);
+    }
+
     /// A short command is not hung while another queue's long work holds the cores, but same-VM
     /// queues cannot mutually renew each other past their own execution budget.
     #[test] fn test_sksm_short_head_beside_long_work() {
