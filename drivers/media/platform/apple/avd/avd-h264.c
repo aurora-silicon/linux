@@ -478,11 +478,27 @@ static void stream_hdr(struct avd_ctx *ctx, struct avd_h264_run *run)
 #define DEFAULT_WEIGHT_DENOM \
 	(AVD_OP_WEIGHTS_HDR_LUMA(5) | AVD_OP_WEIGHTS_HDR_CHROMA(5))
 
+/*
+ * ITU-T H.264 8.4.3.2 scales the 8-bit syntax offset to sample precision
+ * (offset << (BitDepth - 8)). Unlike HEVC, AVD H.264 hardware consumes
+ * AVD_OP_OFFSETS_OFFSET directly in sample precision without an internal
+ * bit-depth shift.
+ */
+VISIBLE_IF_KUNIT u32 avd_h264_weight_offset_inst(s32 offset,
+						 u8 bit_depth_minus8)
+{
+	u32 scaled = ((u32)offset << min_t(u8, bit_depth_minus8, 8)) & 0xffff;
+
+	return AVD_OP_OFFSETS | AVD_OP_OFFSETS_OFFSET(scaled);
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_h264_weight_offset_inst);
+
 static void stream_weights(struct avd_ctx *ctx, struct avd_h264_run *run)
 {
 	int luma_denom, chroma_denom;
 	struct v4l2_h264_weight_factors factors;
 	const struct v4l2_ctrl_h264_pred_weights *weights = run->pred_weights;
+	const struct v4l2_ctrl_h264_sps *sps = run->sps;
 	const struct v4l2_ctrl_h264_pps *pps = run->pps;
 	const struct v4l2_ctrl_h264_slice_params *sl = run->slice_params;
 
@@ -527,9 +543,8 @@ static void stream_weights(struct avd_ctx *ctx, struct avd_h264_run *run)
 					     AVD_OP_WEIGHTS_WEIGHT(
 						     factors.luma_weight[i]),
 				     "slc_luma_weights");
-				push(AVD_OP_OFFSETS |
-					     AVD_OP_OFFSETS_OFFSET(
-						     factors.luma_offset[i]),
+				push(avd_h264_weight_offset_inst(factors.luma_offset[i],
+								 sps->bit_depth_luma_minus8),
 				     "slc_luma_offsets");
 			}
 
@@ -543,9 +558,8 @@ static void stream_weights(struct avd_ctx *ctx, struct avd_h264_run *run)
 					     AVD_OP_WEIGHTS_WEIGHT(
 						     factors.chroma_weight[i][0]),
 				     "slc_chroma_weights[0]");
-				push(AVD_OP_OFFSETS |
-					     AVD_OP_OFFSETS_OFFSET(
-						     factors.chroma_offset[i][0]),
+				push(avd_h264_weight_offset_inst(factors.chroma_offset[i][0],
+								 sps->bit_depth_chroma_minus8),
 				     "slc_chroma_offsets[0]");
 				push(AVD_OP_WEIGHTS | AVD_OP_WEIGHTS_IDENT(3) |
 					     AVD_OP_WEIGHTS_LIST_IDX(y) |
@@ -553,9 +567,8 @@ static void stream_weights(struct avd_ctx *ctx, struct avd_h264_run *run)
 					     AVD_OP_WEIGHTS_WEIGHT(
 						     factors.chroma_weight[i][1]),
 				     "slc_chroma_weights[1]");
-				push(AVD_OP_OFFSETS |
-					     AVD_OP_OFFSETS_OFFSET(
-						     factors.chroma_offset[i][1]),
+				push(avd_h264_weight_offset_inst(factors.chroma_offset[i][1],
+								 sps->bit_depth_chroma_minus8),
 				     "slc_chroma_offsets[1]");
 			}
 		}
@@ -2048,6 +2061,7 @@ static void avd_h264_t6040_fill_hdr(struct avd_ctx *ctx,
 }
 
 static int avd_h264_t6040_fill_weights(u8 *dst_sl,
+				       const struct v4l2_ctrl_h264_sps *sps,
 				       const struct v4l2_ctrl_h264_pps *pps,
 				       const struct v4l2_ctrl_h264_slice_params *sl,
 				       const struct v4l2_ctrl_h264_pred_weights *weights)
@@ -2057,6 +2071,8 @@ static int avd_h264_t6040_fill_weights(u8 *dst_sl,
 	bool default_weights = pps->weighted_bipred_idc == 2 && !pred_weight_req;
 	u32 luma_l2 = default_weights ? 0 : weights->luma_log2_weight_denom;
 	u32 chroma_l2 = default_weights ? 0 : weights->chroma_log2_weight_denom;
+	u8 luma_shift = sps->bit_depth_luma_minus8;
+	u8 chroma_shift = sps->bit_depth_chroma_minus8;
 	int luma_denom, chroma_denom;
 	unsigned int wp = 0;
 
@@ -2088,12 +2104,17 @@ static int avd_h264_t6040_fill_weights(u8 *dst_sl,
 						   AVD_OP_WEIGHTS_INDEX(i) |
 						   AVD_OP_WEIGHTS_WEIGHT(f->luma_weight[i]));
 				avd_t6040_put_le32(dst_sl, 0x210 + wp * 4,
-						   AVD_OP_OFFSETS |
-						   AVD_OP_OFFSETS_OFFSET(f->luma_offset[i]));
+						   avd_h264_weight_offset_inst(f->luma_offset[i],
+									       luma_shift));
 				wp++;
 			}
 			if (f->chroma_weight[i][0] != chroma_denom || f->chroma_offset[i][0] ||
 			    f->chroma_weight[i][1] != chroma_denom || f->chroma_offset[i][1]) {
+				u32 off0 = avd_h264_weight_offset_inst(f->chroma_offset[i][0],
+								       chroma_shift);
+				u32 off1 = avd_h264_weight_offset_inst(f->chroma_offset[i][1],
+								       chroma_shift);
+
 				if (wp + 2 > AVD_T6040_H264_MAX_WEIGHTS)
 					return -EINVAL;
 				avd_t6040_put_le32(dst_sl, 0x90 + wp * 4,
@@ -2101,18 +2122,14 @@ static int avd_h264_t6040_fill_weights(u8 *dst_sl,
 						   AVD_OP_WEIGHTS_LIST_IDX(y) |
 						   AVD_OP_WEIGHTS_INDEX(i) |
 						   AVD_OP_WEIGHTS_WEIGHT(f->chroma_weight[i][0]));
-				avd_t6040_put_le32(dst_sl, 0x210 + wp * 4,
-						   AVD_OP_OFFSETS |
-						   AVD_OP_OFFSETS_OFFSET(f->chroma_offset[i][0]));
+				avd_t6040_put_le32(dst_sl, 0x210 + wp * 4, off0);
 				wp++;
 				avd_t6040_put_le32(dst_sl, 0x90 + wp * 4,
 						   AVD_OP_WEIGHTS | AVD_OP_WEIGHTS_IDENT(3) |
 						   AVD_OP_WEIGHTS_LIST_IDX(y) |
 						   AVD_OP_WEIGHTS_INDEX(i) |
 						   AVD_OP_WEIGHTS_WEIGHT(f->chroma_weight[i][1]));
-				avd_t6040_put_le32(dst_sl, 0x210 + wp * 4,
-						   AVD_OP_OFFSETS |
-						   AVD_OP_OFFSETS_OFFSET(f->chroma_offset[i][1]));
+				avd_t6040_put_le32(dst_sl, 0x210 + wp * 4, off1);
 				wp++;
 			}
 		}
@@ -2195,7 +2212,8 @@ static int avd_h264_t6040_fill_slice(struct avd_ctx *ctx,
 			}
 		}
 
-		ret = avd_h264_t6040_fill_weights(dst_sl, pps, sl, run->pred_weights);
+		ret = avd_h264_t6040_fill_weights(dst_sl, run->sps, pps, sl,
+						  run->pred_weights);
 		if (ret)
 			return ret;
 	}
