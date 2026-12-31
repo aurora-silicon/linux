@@ -251,6 +251,15 @@ pub(crate) struct ComputePlanFields {
     pub(crate) register_pair: [u32; 2],
 }
 
+/// Per-render HAL400 resource fields carried inside `RenderPlan`.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct RenderPlanFields {
+    /// Combined TA + 3D per-USC chunk demand for HAL400 `PoolCtrl.chunks[1]`.
+    pub(crate) chunk_demand: u32,
+    /// Per-stage `[TA, 3D]` USC required budgets in 1 MiB UMA blocks (`0` = default).
+    pub(crate) usc_required_blocks: [u16; 2],
+}
+
 /// Monotonic high-water-mark for a HAL400 compute queue's private-memory pool.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct ComputePoolHwm {
@@ -380,7 +389,8 @@ impl ComputeDemand {
         }
         let scratch = raw.scratch_bytes.max(raw.spectpr_scratch_bytes);
         let scratch = scratch.checked_add(15)? & !15;
-        if scratch > 0xffff * 4 || raw.constant_scratch_bytes > 0xffff * 4 {
+        let constant_scratch = raw.constant_scratch_bytes.checked_add(15)? & !15;
+        if scratch > 0xffff * 4 || constant_scratch > 0xffff * 4 {
             return None;
         }
         let shared_scale = if raw.version == 2 { 1u32 } else { 4u32 };
@@ -398,7 +408,7 @@ impl ComputeDemand {
         }
         Some(Self {
             scratch_bytes: scratch,
-            constant_scratch_bytes: raw.constant_scratch_bytes,
+            constant_scratch_bytes: constant_scratch,
             registers_32: (raw.registers_16 + 1) / 2,
             ipr_bytes: raw.staging_16 * 2,
             constant_ipr_bytes: raw.constant_staging_16 * 2,
@@ -600,9 +610,6 @@ pub(crate) fn plan_compute_uapi(
 
     let (min_bytes, _, _) = size_one(false)?;
     let (ideal_bytes, ideal_regs, chunk_demand) = size_one(true)?;
-    if demand.constant_scratch_bytes != 0 {
-        return Err(EOPNOTSUPP);
-    }
     let blocks = usize::try_from(ideal_bytes / (UMA_BLOCK_BYTES as u64)).map_err(|_| ENOSPC)?;
     let geometry = crate::resources::PoolGeometry::g18(blocks, uscs, dir_lanes)?;
     let header_u32 = header as u32;
@@ -678,7 +685,8 @@ pub(crate) fn add_compute_scs_to_plan(
     Ok(())
 }
 
-const G18_RENDER_SCRATCH_MAX_TILE_BYTES: u32 = 8192;
+const G18_RENDER_SCRATCH_MAX_TILE_BYTES: u32 = 131072;
+const G18_RENDER_SCRATCH_MAX_MSAA_TILE_BYTES: u32 = 98304;
 
 #[derive(Clone, Copy)]
 struct GraphicsProgram {
@@ -725,20 +733,23 @@ fn size_render_stage(
     desc: &[u32; 23],
     minimum: bool,
     uscs: u32,
+    floor_word: u64,
 ) -> Result<RenderStageSizing> {
     let d = desc.map(u64::from);
     let h = &d[8..16];
-    let header = h.iter().sum::<u64>()
+    let header = (h.iter().sum::<u64>()
         + d[16]
         + ((h[1] + 131) >> 7)
         + ((h[2] + h[3] + 127) >> 7)
         + ((h[4] + h[5] + 127) >> 7)
-        + ((h[6] + h[2] + h[7] + d[16] + 127) >> 7);
+        + ((h[6] + h[2] + h[7] + d[16] + 127) >> 7))
+        .max(floor_word >> 16);
     let (first, counter) = if minimum {
         (d[1], d[0] + d[19])
     } else {
         (d[5], d[4] + d[1] + d[19])
     };
+    let first = first.max(floor_word & 0xffff);
     let uscs64 = u64::from(uscs);
     let max_chunks = (UMA_MAX_BYTES / 0x1_0000 / uscs64) * 64;
     let chunks = (counter + header + 3 + 63) & !63;
@@ -774,8 +785,8 @@ fn render_scratch_descriptors(
             *a = (*a).max(*b);
         }
     }
-    let kib = (tile_bytes + 1023) / 1024;
-    let pages = (tile_bytes + 8191) / 8192;
+    let kib = tile_bytes.div_ceil(1024);
+    let pages = tile_bytes.div_ceil(8192);
     let mut passed = main;
     passed[0x44 / 4] = passed[0x44 / 4].checked_add(kib)?;
     passed[0x84 / 4] = passed[0x84 / 4].checked_add(kib.checked_mul(11)?)?;
@@ -792,8 +803,23 @@ fn render_scratch_descriptors(
     Some((ta, d3))
 }
 
-/// Validate a HAL400 graphics-scratch sub-block and select TA (`0xa5e9`) and
-/// 3D (`0xa5f1`) launch resource words that fit the owned render UMA pool.
+/// Combine `[TA, 3D]` stage UMA requirements into a shared render pool
+/// budget (total bytes and per-USC chunks), bounded by `UMA_MAX_BYTES`.
+fn combine_render_stages(stages: &[RenderStageSizing; 2], uscs: u32) -> Option<(u64, u32)> {
+    let uscs64 = u64::from(uscs);
+    let max_chunks = (UMA_MAX_BYTES / 0x1_0000 / uscs64) * 64;
+    let total_chunks = stages[0].chunks_per_usc.checked_add(stages[1].chunks_per_usc)?;
+    let total_bytes = stages[0].bytes.checked_add(stages[1].bytes)?;
+    if u64::from(total_chunks) > max_chunks || total_bytes == 0 || total_bytes > UMA_MAX_BYTES {
+        return None;
+    }
+    Some((total_bytes, total_chunks))
+}
+
+/// Validate a HAL400 graphics-scratch sub-block and derive TA (`0xa5e9`) and
+/// 3D (`0xa5f1`) launch resource words plus the render UMA pool sizing
+/// (selecting ideal when both stages fit within `UMA_MAX_BYTES`, otherwise
+/// falling back to native minimum).
 #[inline(never)]
 pub(crate) fn plan_render_scratch_uapi(
     raw: &uapi::drm_aurora_g18_render_resources,
@@ -803,19 +829,30 @@ pub(crate) fn plan_render_scratch_uapi(
     if uscs == 0 || uscs > UMA_MAX_USCS {
         return Err(EINVAL);
     }
-    if pkt.samples != 1
-        || pkt.layers != 1
-        || pkt.utile_width_px != 32
-        || pkt.utile_height_px != 32
+    if !matches!(pkt.samples, 1 | 2 | 4)
+        || pkt.layers == 0
+        || !matches!(
+            (pkt.utile_width_px, pkt.utile_height_px),
+            (16, 16) | (32, 16) | (32, 32)
+        )
     {
-        return Err(EOPNOTSUPP);
+        return Err(EINVAL);
     }
-    let tile_bytes = 32u32 * 32u32 * u32::from(pkt.sample_size_bytes);
+    let tile_bytes = u32::from(pkt.utile_width_px)
+        .checked_mul(u32::from(pkt.utile_height_px))
+        .and_then(|v| v.checked_mul(u32::from(pkt.samples)))
+        .and_then(|v| v.checked_mul(u32::from(pkt.sample_size_bytes)))
+        .ok_or(EINVAL)?;
+    let max_tile_bytes = if pkt.samples > 1 {
+        G18_RENDER_SCRATCH_MAX_MSAA_TILE_BYTES
+    } else {
+        G18_RENDER_SCRATCH_MAX_TILE_BYTES
+    };
     if raw.version != 1
         || raw.flags != 3
         || raw.reserved != [0; 4]
         || tile_bytes == 0
-        || tile_bytes > G18_RENDER_SCRATCH_MAX_TILE_BYTES
+        || tile_bytes > max_tile_bytes
     {
         return Err(EINVAL);
     }
@@ -854,31 +891,45 @@ pub(crate) fn plan_render_scratch_uapi(
     }
     let (ta_desc, d3_desc) =
         render_scratch_descriptors(vertex, fragment, &tiles, tile_bytes).ok_or(EINVAL)?;
-    let ideal = [
-        size_render_stage(&ta_desc, false, uscs)?,
-        size_render_stage(&d3_desc, false, uscs)?,
-    ];
-    let minimum = [
-        size_render_stage(&ta_desc, true, uscs)?,
-        size_render_stage(&d3_desc, true, uscs)?,
-    ];
-    let owned_bytes = (DEFAULT_RENDER_BLOCKS as u64) * (UMA_BLOCK_BYTES as u64);
-    let owned_chunks = RENDER_CHUNK_COUNTERS[1];
-    let fits = |stages: &[RenderStageSizing; 2]| {
-        stages
-            .iter()
-            .all(|s| s.bytes <= owned_bytes && s.chunks_per_usc <= owned_chunks)
-    };
-    let selected = if fits(&ideal) {
-        ideal
-    } else if fits(&minimum) {
-        minimum
+    /*
+     * Multisampled renders require at least the native MSAA4 fragment size
+     * class/count floor (`MSAA4_FRAGMENT_RESOURCE_WORD`); below it small
+     * 8B/16B MSAA passes fault into firmware recovery.
+     */
+    let fs_floor = if pkt.samples > 1 {
+        MSAA4_FRAGMENT_RESOURCE_WORD
     } else {
-        return Err(ENOSPC);
+        0
     };
+    let ideal = match (
+        size_render_stage(&ta_desc, false, uscs, 0),
+        size_render_stage(&d3_desc, false, uscs, fs_floor),
+    ) {
+        (Ok(ta), Ok(d3)) => Some([ta, d3]),
+        _ => None,
+    };
+    let minimum = [
+        size_render_stage(&ta_desc, true, uscs, 0)?,
+        size_render_stage(&d3_desc, true, uscs, fs_floor)?,
+    ];
+    let (min_bytes, min_chunks) = combine_render_stages(&minimum, uscs).ok_or(ENOSPC)?;
+    let (selected, selected_bytes, selected_chunks) = match ideal
+        .and_then(|stages| combine_render_stages(&stages, uscs).map(|c| (stages, c)))
+    {
+        Some((stages, (bytes, chunks))) => (stages, bytes, chunks),
+        None => (minimum, min_bytes, min_chunks),
+    };
+    let default_bytes = (DEFAULT_RENDER_BLOCKS as u64) * (UMA_BLOCK_BYTES as u64);
+    let pool_bytes = selected_bytes.max(default_bytes);
+    let pool_chunks = selected_chunks.max(RENDER_CHUNK_COUNTERS[1]);
+    let blk = UMA_BLOCK_BYTES as u64;
+    let usc_required_blocks = [
+        u16::try_from(selected[0].bytes / blk).map_err(|_| ENOSPC)?,
+        u16::try_from(selected[1].bytes / blk).map_err(|_| ENOSPC)?,
+    ];
     Ok(crate::resources::RenderPlan {
-        minimum_bytes: minimum[0].bytes.max(minimum[1].bytes),
-        ideal_bytes: selected[0].bytes.max(selected[1].bytes),
+        minimum_bytes: min_bytes,
+        ideal_bytes: pool_bytes,
         stages: [
             crate::resources::StagePlan {
                 resource_flags: selected[0].resource_word,
@@ -890,5 +941,9 @@ pub(crate) fn plan_render_scratch_uapi(
             },
         ],
         mesh_class: crate::resources::MESH_CLASS_NONE,
+        g18: RenderPlanFields {
+            chunk_demand: pool_chunks,
+            usc_required_blocks,
+        },
     })
 }

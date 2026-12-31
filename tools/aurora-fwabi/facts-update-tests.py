@@ -35,10 +35,10 @@ def module(name):
 
 up = module('facts-update')
 FILES = {
-    'ane': 'drivers/accel/ane/ane-fw-facts.json',
-    'ave': 'drivers/media/platform/apple/ave/ave-fw-facts.json',
-    'gpu': 'drivers/gpu/drm/asahi/gpu-fw-facts.json',
-    'dcp': 'drivers/gpu/drm/apple/dcp-fw-facts.json',
+    'ane': 'tools/aurora-fwabi/facts/ane/ane-fw-facts.json',
+    'ave': 'tools/aurora-fwabi/facts/ave/ave-fw-facts.json',
+    'gpu': 'tools/aurora-fwabi/facts/asahi/gpu-fw-facts.json',
+    'dcp': 'tools/aurora-fwabi/facts/dcp/dcp-fw-facts.json',
 }
 
 

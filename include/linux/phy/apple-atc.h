@@ -66,6 +66,12 @@ int apple_atcphy_cio_prepare(struct phy *phy);
 int apple_atcphy_cio_off(struct phy *phy);
 int apple_atcphy_cio_on(struct phy *phy);
 int apple_atcphy_cio_finish(struct phy *phy);
+/*
+ * T8132: the router's USB3 tunnel for the port's USB controller is up (@on) or about to
+ * go; the controller's PIPE follows it. -EAGAIN when @on and the PHY is not in CIO,
+ * -ENODEV when @phy is not a T8132 Type-C PHY.
+ */
+int apple_atcphy_cio_usb3_tunnel(struct phy *phy, bool on);
 #else
 static inline int apple_atcphy_sleep_prepare(struct phy *usb2_phy)
 {
@@ -134,6 +140,11 @@ static inline int apple_atcphy_cio_finish(struct phy *phy)
 	return -EOPNOTSUPP;
 }
 
+static inline int apple_atcphy_cio_usb3_tunnel(struct phy *phy, bool on)
+{
+	return -ENODEV;
+}
+
 #endif
 
 /*
@@ -176,6 +187,8 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step);
  * reset; xHCI then starts over, and the USB core reset-resumes the devices. Process context
  * only: a mode's start boots the PHY's CPU.
  *
+ * SUPPORTED: 0 if this machine's PHY can do it at all, whatever its lanes run now. Changes
+ * nothing.
  * PREPARE, before any device suspends: 0 if the port can sleep so now.
  * ENTER, once xHCI has suspended: -EBUSY, with nothing touched, if the port changed since.
  * RESULT, before xHCI resumes: 0 if the PHY never took the controller down (or already
@@ -187,6 +200,7 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step);
  * FINISH ends what PREPARE took on; a controller still in reset stays for a later RESULT.
  */
 enum apple_t6050_usb_sleep {
+	APPLE_T6050_USB_SLEEP_SUPPORTED,
 	APPLE_T6050_USB_SLEEP_PREPARE,
 	APPLE_T6050_USB_SLEEP_ENTER,
 	APPLE_T6050_USB_SLEEP_RESULT,

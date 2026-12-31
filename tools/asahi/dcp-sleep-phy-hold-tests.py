@@ -23,7 +23,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-DCP = "drivers/gpu/drm/apple/dcp-fabric.c"
+DCP = "drivers/gpu/drm/apple/dcp-fabric-pm.c"
 
 MUTATIONS = {
     # Forget the Type-C route's PHY (the USB-C output of a primary DCP).

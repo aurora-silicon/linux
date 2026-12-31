@@ -2374,15 +2374,10 @@ static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
  *    1TB     101        10GB
  *   10TB     320        32GB
  */
-static bool inactive_is_low(struct lruvec *lruvec, enum lru_list inactive_lru)
+static bool inactive_ratio_is_low(unsigned long inactive, unsigned long active)
 {
-	enum lru_list active_lru = inactive_lru + LRU_ACTIVE;
-	unsigned long inactive, active;
 	unsigned long inactive_ratio;
 	unsigned long gb;
-
-	inactive = lruvec_page_state(lruvec, NR_LRU_BASE + inactive_lru);
-	active = lruvec_page_state(lruvec, NR_LRU_BASE + active_lru);
 
 	gb = (inactive + active) >> (30 - PAGE_SHIFT);
 	if (gb)
@@ -2391,6 +2386,29 @@ static bool inactive_is_low(struct lruvec *lruvec, enum lru_list inactive_lru)
 		inactive_ratio = 1;
 
 	return inactive * inactive_ratio < active;
+}
+
+static bool inactive_is_low(struct lruvec *lruvec, enum lru_list inactive_lru)
+{
+	enum lru_list active_lru = inactive_lru + LRU_ACTIVE;
+	unsigned long inactive, active;
+
+	inactive = lruvec_page_state(lruvec, NR_LRU_BASE + inactive_lru);
+	active = lruvec_page_state(lruvec, NR_LRU_BASE + active_lru);
+
+	return inactive_ratio_is_low(inactive, active);
+}
+
+static bool lruvec_inactive_is_low(struct lruvec *lruvec,
+				   enum lru_list inactive_lru, int zid)
+{
+	enum lru_list active_lru = inactive_lru + LRU_ACTIVE;
+	unsigned long inactive, active;
+
+	inactive = lruvec_lru_size(lruvec, inactive_lru, zid);
+	active = lruvec_lru_size(lruvec, active_lru, zid);
+
+	return inactive_ratio_is_low(inactive, active);
 }
 
 enum scan_balance {
@@ -6348,10 +6366,15 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 	/*
 	 * Even if we did not try to evict anon pages at all, we want to
-	 * rebalance the anon lru active/inactive ratio.
+	 * rebalance the anon lru active/inactive ratio. Use synchronous
+	 * per-lruvec sizes rather than rate-limited rstat so a fast memcg
+	 * burst that drains inactive_anon within the flush window still
+	 * deactivates active_anon before declaring OOM.
 	 */
 	if (can_age_anon_pages(lruvec, sc) &&
-	    inactive_is_low(lruvec, LRU_INACTIVE_ANON))
+	    (lruvec_inactive_is_low(lruvec, LRU_INACTIVE_ANON, sc->reclaim_idx) ||
+	     (sc->force_deactivate &&
+	      lruvec_lru_size(lruvec, LRU_ACTIVE_ANON, sc->reclaim_idx))))
 		shrink_active_list(SWAP_CLUSTER_MAX, lruvec,
 				   sc, LRU_ACTIVE_ANON);
 }

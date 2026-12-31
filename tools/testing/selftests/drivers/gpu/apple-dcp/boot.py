@@ -103,7 +103,7 @@ def syslog(root):
     # The policy covers both DCP transports, the internal panel's and the
     # external H17P one. It demotes only the known records it matches, so other
     # records, other firmware and other RTKit clients keep info logging.
-    assert '.syslog_is_debug = dcp_rtk_syslog_is_debug' in block(dcp, 'static struct apple_rtkit_ops rtkit_ops =')
+    assert '.syslog_is_debug = dcp_rtk_syslog_is_debug' in block(dcp, 'struct apple_rtkit_ops dcp_rtkit_ops =')
     assert '.syslog_is_debug = dcp_rtk_syslog_is_debug' in block(dcp, 'static const struct apple_rtkit_ops external_h17p_rtkit_ops =')
     return r'''
 #include <assert.h>
@@ -118,6 +118,7 @@ typedef uint64_t u64;
 struct buffer { size_t size; unsigned char *buffer; bool iomem, is_mapped; };
 struct apple_rtkit_ops {
     bool (*syslog_is_debug)(void *, const char *, const char *);
+    void (*syslog_rx)(void *, const char *, const char *);
 };
 struct apple_rtkit {
     void *dev, *cookie;
@@ -447,7 +448,7 @@ static bool dcp_ext26_admitted(struct device_node *np) { return ext26; }
 def v27_panel_handoff(root):
     source = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
     profiles = ('t6030', 't8122', 't6031', 't6041')
-    match = '\n'.join(block(source, f'static const struct apple_dcp_hw_data apple_dcp_hw_{soc} =')
+    match = '\n'.join(block(source, f'const struct apple_dcp_hw_data apple_dcp_hw_{soc} =')
                       + ';' for soc in profiles)
     profile = block(source, 'static void dcp_apply_dt_profile(')
     internal = (root / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()

@@ -106,6 +106,16 @@ pub(crate) const PTE_CONT: u64 = 1 << 52;
 pub(crate) const CONT_PAGES: usize = 128;
 pub(crate) const CONT_SIZE: u64 = (CONT_PAGES * PAGE_SIZE) as u64;
 pub(crate) const CONT_MASK: u64 = CONT_SIZE - 1;
+/// Maximum whole 2 MiB `PTE_CONT` groups coalesced behind a single Break-Before-Make
+/// ASID TLBI (`64 * 2 MiB = 128 MiB` per `tlbi aside1os`).
+const BBM_BATCH_GROUPS: usize = 64;
+const _: () = assert!(PT_ENTRIES / CONT_PAGES == 16);
+
+#[derive(Clone, Copy)]
+enum ContUpdate {
+    Reprot(u64),
+    DowngradeCached,
+}
 
 const UAT_STAT_CONT_BLOCKS: u32 = 0;
 const UAT_STAT_CONT_SPLITS: u32 = 1;
@@ -323,6 +333,8 @@ pub(crate) struct PgTable {
     last_clean_addr: usize,
     #[cfg(CONFIG_KUNIT = "y")]
     last_clean_len: usize,
+    #[cfg(CONFIG_KUNIT = "y")]
+    drop_seq: *const AtomicU32,
 }
 
 /// An L3 table every entry of which is one user leaf, `MAP_ZERO`'s or `MAP_SCRATCH`'s. A sparse
@@ -353,6 +365,7 @@ pub(crate) struct PtAllocNeed {
     pub(crate) pages: usize,
     pub(crate) l2_indices: usize,
     pub(crate) freed_pt: usize,
+    recent_l3: crate::bind_tables::RecentLeafTables,
 }
 
 type L2Index = (KVec<*mut u64>, KVec<u16>);
@@ -513,6 +526,11 @@ impl PgTable {
         } else {
             KVec::new()
         };
+        let freed_pt = if accounted {
+            KVec::with_capacity(SPARE_TABLES, gfp)?
+        } else {
+            KVec::new()
+        };
         let (l1_cpu, l1_dma) = if accounted {
             shim::pt_alloc(dev).ok_or(ENOMEM)?
         } else {
@@ -537,7 +555,7 @@ impl PgTable {
             need_full_tlbi: false,
             cont_blocks: 0,
             l2,
-            freed_pt: KVec::new(),
+            freed_pt,
             spare,
             const_l3: [None; 2],
             #[cfg(CONFIG_KUNIT = "y")]
@@ -548,6 +566,8 @@ impl PgTable {
             last_clean_addr: 0,
             #[cfg(CONFIG_KUNIT = "y")]
             last_clean_len: 0,
+            #[cfg(CONFIG_KUNIT = "y")]
+            drop_seq: core::ptr::null(),
         })
     }
 
@@ -619,7 +639,9 @@ impl PgTable {
         self.cont_blocks = self.cont_blocks.saturating_sub(1);
         shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, -1);
         shim::uat_stat_add(UAT_STAT_CONT_SPLITS, 1);
-        self.need_full_tlbi = true;
+        if self.live_asid == 0 {
+            self.need_full_tlbi = true;
+        }
     }
 
     /// The constant table slot `(tbl, dma)` links, if it links one.
@@ -715,6 +737,9 @@ impl PgTable {
                 break;
             }
         }
+        if freed.is_empty() {
+            self.attach_freed_pt_buf(&mut freed);
+        }
         freed
     }
 
@@ -774,7 +799,12 @@ impl PgTable {
     }
 
     /// Take deferred empty page-table pages (L3 and L2) to free strictly AFTER TLBI completes.
+    /// When empty, return a zero-capacity `KVec` so `self.freed_pt` retains its capacity across
+    /// subsequent binds.
     pub(crate) fn take_freed_pt(&mut self) -> KVec<(*mut u8, u64)> {
+        if self.freed_pt.is_empty() {
+            return KVec::new();
+        }
         core::mem::take(&mut self.freed_pt)
     }
 
@@ -797,21 +827,75 @@ impl PgTable {
         self.l1_is_wb = is_wb;
     }
 
+    fn ensure_l1_points_to(&self, idx: usize, dma: u64) {
+        if self.l1_cpu.is_null() {
+            return;
+        }
+        // SAFETY: `idx < self.l1_count` and `l1_cpu` is a valid L1 table.
+        let cur = unsafe { core::ptr::read_volatile(self.l1_cpu.add(idx)) };
+        let addr = dma & PTE_ADDR_MASK;
+        if (cur & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)
+            || (cur & PTE_ADDR_MASK) != addr
+        {
+            let pte = addr | PTE_VALID | PTE_TABLE;
+            // SAFETY: `idx < self.l1_count` and `l1_cpu` is a valid L1 table.
+            unsafe { core::ptr::write_volatile(self.l1_cpu.add(idx), pte) };
+            if self.clean_tables {
+                // SAFETY: `l1_cpu.add(idx)` is inside the L1 page.
+                shim::clean_range(unsafe { self.l1_cpu.add(idx).cast::<u8>() }, 8);
+            }
+        }
+    }
+
+    pub(crate) fn pin_l2(&mut self, idx: usize) {
+        if let Some(Some(entry)) = self.l2.get_mut(idx) {
+            entry.pinned = true;
+        }
+    }
+
+    pub(crate) fn has_l2(&self, idx: usize) -> bool {
+        self.l2.get(idx).is_some_and(Option::is_some)
+    }
+
+    /// Adopt an externally-owned L2 table `(cpu, dma)` at `l1[idx]`.
+    ///
+    /// Returns `Ok(true)` if `(cpu, dma)` was installed as the new L2 mapping, or
+    /// `Ok(false)` if `l2[idx]` already tracks the same physical `dma` page (in which
+    /// case the existing canonical mapping and ownership are retained and pinned so a
+    /// live L2 page is never self-freed or leaked).
+    ///
+    /// When replacing a previously host-owned L2 page with a different physical `dma`,
+    /// the retired L2 page is queued onto `self.freed_pt` so the caller can free it
+    /// strictly after L1 mirroring and TLBI complete.
     pub(crate) fn adopt_l2(
         &mut self,
         idx: usize,
         cpu: *mut u64,
         dma: u64,
         migrate: bool,
-    ) -> Result {
-        if idx >= self.l1_count {
+    ) -> Result<bool> {
+        if idx >= self.l1_count || cpu.is_null() {
             return Err(EINVAL);
         }
-        let (mut l3_cpu, mut l3_mapped) = self.alloc_l3_index()?;
-        let mut active_l3 = 0u16;
+        if let Some(ref mut old) = self.l2[idx] {
+            if old.dma == dma {
+                old.pinned = true;
+                if !old.cpu.is_null() {
+                    shim::clean_range(old.cpu.cast::<u8>(), PAGE_SIZE);
+                }
+                self.ensure_l1_points_to(idx, dma);
+                return Ok(false);
+            }
+        }
 
-        if let Some(old) = self.l2[idx].take() {
-            if migrate && !old.cpu.is_null() && old.cpu != cpu {
+        let gfp = self.gfp();
+        let (l3_cpu, l3_mapped, active_l3, retired) = if let Some(old) = self.l2[idx].as_ref() {
+            let needs_free = !old.borrowed && !old.cpu.is_null();
+            if needs_free {
+                self.freed_pt.reserve(1, gfp)?;
+            }
+            let old = self.l2[idx].take().ok_or(EINVAL)?;
+            if migrate && !old.cpu.is_null() {
                 for j in 0..PT_ENTRIES {
                     // SAFETY: both `old.cpu` and `cpu` are 16 KiB L2 tables.
                     let e = unsafe { core::ptr::read_volatile(old.cpu.add(j)) };
@@ -821,15 +905,15 @@ impl PgTable {
                     }
                 }
             }
-            l3_cpu = old.l3_cpu;
-            l3_mapped = old.l3_mapped;
-            active_l3 = old.active_l3;
-            if !old.borrowed && !old.cpu.is_null() && old.cpu != cpu {
-                shim::dma_free(self.dev, PAGE_SIZE, old.cpu.cast::<u8>(), old.dma);
-                self.pt_pages = self.pt_pages.saturating_sub(1);
-            }
-        }
+            let retired = needs_free.then_some((old.cpu.cast::<u8>(), old.dma));
+            (old.l3_cpu, old.l3_mapped, old.active_l3, retired)
+        } else {
+            let (l3_cpu, l3_mapped) = self.alloc_l3_index()?;
+            (l3_cpu, l3_mapped, 0u16, None)
+        };
 
+        shim::clean_range(cpu.cast::<u8>(), PAGE_SIZE);
+        self.ensure_l1_points_to(idx, dma);
         self.l2[idx] = Some(L2Entry {
             cpu,
             dma,
@@ -839,8 +923,11 @@ impl PgTable {
             l3_cpu,
             l3_mapped,
         });
-        shim::clean_range(cpu.cast::<u8>(), PAGE_SIZE);
-        Ok(())
+        if let Some(page) = retired {
+            let _ = self.freed_pt.push_within_capacity(page);
+            self.pt_pages = self.pt_pages.saturating_sub(1);
+        }
+        Ok(true)
     }
 
     fn ensure_l2_with(&mut self, idx: usize, pinned: bool, src: &mut PtSource<'_>) -> Result<u64> {
@@ -961,7 +1048,9 @@ impl PgTable {
             if whole || start < va || end - start < slot {
                 let l3_missing =
                     l2_missing || self.l2[l1].as_ref().is_some_and(|e| e.l3_cpu[l2].is_null());
-                if l3_missing {
+                // All tables are prepared before any leaf is written or reclaimed.
+                // Only count requests for a private L3, never a whole shared slot.
+                if l3_missing && need.recent_l3.insert(start) {
                     need.pages = need.pages.saturating_add(1);
                 }
             }
@@ -1035,7 +1124,7 @@ impl PgTable {
                                 .is_some()),
                 ),
             };
-            if needs {
+            if needs && need.recent_l3.insert(start) {
                 if l2_missing && (*seen_l1 & (1u64 << l1)) == 0 {
                     *seen_l1 |= 1u64 << l1;
                     need.l2_indices = need.l2_indices.saturating_add(1);
@@ -1239,15 +1328,32 @@ impl PgTable {
     /// gives the physical address of page `i`, asked for in increasing order. Never fails and
     /// never stops on a signal, so a range is either written completely or, if `prepare` failed,
     /// not at all.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn write_user(
         &mut self,
         va: u64,
         size: u64,
         prot: u32,
+        phys: impl FnMut(usize) -> u64,
+    ) {
+        self.write_user_with_cont(va, size, prot, true, phys);
+    }
+
+    /// Write user leaf entries over `[va, va + size)`, which `prepare` has covered, with explicit
+    /// control over whether aligned 2 MiB contiguous runs may form `PTE_CONT` groups. Callers
+    /// whose mappings may undergo live partial sub-range rebinds (such as `VM_BIND` sparse
+    /// resources) pass `allow_cont = false` so 16 KiB leaves are emitted and partial tile
+    /// rebinds never trigger a live `PTE_CONT` BBM split.
+    pub(crate) fn write_user_with_cont(
+        &mut self,
+        va: u64,
+        size: u64,
+        prot: u32,
+        allow_cont: bool,
         mut phys: impl FnMut(usize) -> u64,
     ) {
         let leaf_template = self.store_pte(encode_user_pte(0, prot));
-        self.write_leaves(va, size, None, true, |i| {
+        self.write_leaves(va, size, None, allow_cont, |i| {
             (phys(i) & PTE_ADDR_MASK) | leaf_template
         });
     }
@@ -1264,7 +1370,211 @@ impl PgTable {
         self.write_leaves(va, size, Some(c), false, |_| c.pte);
     }
 
-    /// Outlined 2 MiB `PTE_CONT` leaf-write path so the default `uat_cont_pte == 0` frame of
+    /// Rewrite whole 2 MiB `PTE_CONT` groups already cleared to 0 and cleaned to PoC: issue one
+    /// barrier + ASID TLBI, write all new `PTE_CONT` entries, clean them, and finish with one
+    /// barrier.
+    fn flush_cont_bbm_batch(
+        &mut self,
+        tbls: &[*mut u64],
+        bases: &[u16],
+        new0s: &[u64],
+    ) {
+        if tbls.is_empty() {
+            return;
+        }
+        shim::dsb_sy();
+        self.bbm_tlbi();
+        for i in 0..tbls.len() {
+            let tbl = tbls[i];
+            let base = usize::from(bases[i]);
+            let new0 = new0s[i];
+            for k in 0..CONT_PAGES {
+                // SAFETY: `base + k < PT_ENTRIES` and `tbl` is a valid L3 page.
+                unsafe {
+                    core::ptr::write_volatile(
+                        tbl.add(base + k),
+                        new0 + (k as u64) * (PAGE_SIZE as u64),
+                    )
+                };
+            }
+            if self.clean_tables {
+                // SAFETY: `[base .. base + CONT_PAGES)` lies within the L3 page.
+                self.clean_leaves(unsafe { tbl.add(base).cast::<u8>() }, CONT_PAGES * 8);
+            }
+        }
+        shim::dsb_sy();
+        if self.live_asid == 0 {
+            self.need_full_tlbi = true;
+        }
+    }
+
+    /// Outlined `PTE_CONT`-aware attribute rewrite for `reprot_user` and `downgrade_cached_range`.
+    /// Batches up to `BBM_BATCH_GROUPS` whole 2 MiB `PTE_CONT` groups across L3 tables behind a
+    /// single Break-Before-Make ASID TLBI while keeping `cond_resched()` outside any zeroed BBM
+    /// window. Dropping `PTE_ATTR_CACHED` clears `PTE_CONT` in the same BBM pass so the teardown
+    /// `clear_range()` / scratch overwrite that immediately follows needs no extra full-ASID TLBI.
+    #[inline(never)]
+    fn reprot_or_downgrade_cont(&mut self, va: u64, size: u64, mode: ContUpdate) -> u64 {
+        const ATTR_MASK: u64 = 3 << 2;
+        let total_pages = (size / (PAGE_SIZE as u64)) as usize;
+        let mut idx = 0usize;
+        let mut rewritten = 0u64;
+        let mut tbls = [core::ptr::null_mut::<u64>(); BBM_BATCH_GROUPS];
+        let mut new0s = [0u64; BBM_BATCH_GROUPS];
+        let mut bases = [0u16; BBM_BATCH_GROUPS];
+        let mut batch_len = 0usize;
+
+        while idx < total_pages {
+            if idx != 0 && batch_len == 0 {
+                shim::cond_resched();
+            }
+            let cur = va + (idx as u64) * (PAGE_SIZE as u64);
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let run = (PT_ENTRIES - l3).min(total_pages - idx);
+            idx += run;
+            let Some((tbl, prev_mapped)) = self.l2[l1]
+                .as_ref()
+                .map(|entry| (entry.l3_cpu[l2], entry.l3_mapped[l2]))
+            else {
+                continue;
+            };
+            if tbl.is_null() || prev_mapped == 0 {
+                continue;
+            }
+            let mut pos = l3;
+            let end = l3 + run;
+            while pos < end {
+                let g_base = pos & !(CONT_PAGES - 1);
+                let g_end = (g_base + CONT_PAGES).min(end);
+                let whole = pos == g_base && g_end == g_base + CONT_PAGES;
+                // SAFETY: `g_base < PT_ENTRIES` and `tbl` is valid.
+                let g0 = unsafe { core::ptr::read_volatile(tbl.add(g_base)) };
+                if (g0 & (PTE_VALID | PTE_CONT)) == (PTE_VALID | PTE_CONT) {
+                    let next0 = match mode {
+                        ContUpdate::Reprot(tmpl) => {
+                            let drops_cache = (g0 & ATTR_MASK) == PTE_ATTR_CACHED
+                                && (tmpl & ATTR_MASK) != PTE_ATTR_CACHED;
+                            let keep_cont = if drops_cache { 0 } else { PTE_CONT };
+                            let new0 = (g0 & PTE_ADDR_MASK) | keep_cont | tmpl;
+                            if whole {
+                                rewritten += CONT_PAGES as u64;
+                                if new0 == g0 {
+                                    pos = g_end;
+                                    continue;
+                                }
+                                Some((new0, drops_cache))
+                            } else {
+                                None
+                            }
+                        }
+                        ContUpdate::DowngradeCached => {
+                            if (g0 & ATTR_MASK) != PTE_ATTR_CACHED {
+                                pos = g_end;
+                                continue;
+                            }
+                            if whole {
+                                rewritten += CONT_PAGES as u64;
+                                Some(((g0 & !(ATTR_MASK | PTE_CONT)) | PTE_ATTR_UNCACHED, true))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some((new0, drop_cont)) = next0 {
+                        for k in 0..CONT_PAGES {
+                            // SAFETY: `g_base + k < PT_ENTRIES` and `tbl` is valid.
+                            unsafe { core::ptr::write_volatile(tbl.add(g_base + k), 0) };
+                        }
+                        if self.clean_tables {
+                            // SAFETY: `[g_base .. g_base + CONT_PAGES)` lies within the L3 page.
+                            shim::clean_range_nodsb(
+                                unsafe { tbl.add(g_base).cast::<u8>() },
+                                CONT_PAGES * 8,
+                            );
+                        }
+                        if drop_cont {
+                            self.cont_blocks = self.cont_blocks.saturating_sub(1);
+                            shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, -1);
+                        }
+                        tbls[batch_len] = tbl;
+                        new0s[batch_len] = new0;
+                        bases[batch_len] = g_base as u16;
+                        batch_len += 1;
+                        if batch_len == BBM_BATCH_GROUPS {
+                            self.flush_cont_bbm_batch(
+                                &tbls[..batch_len],
+                                &bases[..batch_len],
+                                &new0s[..batch_len],
+                            );
+                            batch_len = 0;
+                            shim::cond_resched();
+                        }
+                        pos = g_end;
+                        continue;
+                    }
+                    if batch_len != 0 {
+                        self.flush_cont_bbm_batch(
+                            &tbls[..batch_len],
+                            &bases[..batch_len],
+                            &new0s[..batch_len],
+                        );
+                        batch_len = 0;
+                    }
+                    self.bbm_split_cont_group(tbl, g_base);
+                }
+                let mut dirty = 0u16;
+                let mut first_dirty = 0usize;
+                let mut last_dirty = 0usize;
+                for slot in pos..g_end {
+                    // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
+                    let old = unsafe { core::ptr::read_volatile(tbl.add(slot)) };
+                    let new_pte = match mode {
+                        ContUpdate::Reprot(tmpl) if (old & PTE_VALID) != 0 => {
+                            Some((old & PTE_ADDR_MASK) | tmpl)
+                        }
+                        ContUpdate::DowngradeCached
+                            if (old & PTE_VALID) != 0 && (old & ATTR_MASK) == PTE_ATTR_CACHED =>
+                        {
+                            Some((old & !ATTR_MASK) | PTE_ATTR_UNCACHED)
+                        }
+                        _ => None,
+                    };
+                    if let Some(pte) = new_pte {
+                        // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
+                        unsafe { core::ptr::write_volatile(tbl.add(slot), pte) };
+                        if dirty == 0 {
+                            first_dirty = slot;
+                        }
+                        last_dirty = slot;
+                        dirty += 1;
+                    }
+                }
+                if dirty != 0 {
+                    rewritten += u64::from(dirty);
+                    if self.clean_tables {
+                        // SAFETY: `[first_dirty ..= last_dirty]` lies within the L3 page.
+                        self.clean_leaves(
+                            unsafe { tbl.add(first_dirty).cast::<u8>() },
+                            (last_dirty - first_dirty + 1) * 8,
+                        );
+                    }
+                }
+                pos = g_end;
+            }
+        }
+        if batch_len != 0 {
+            self.flush_cont_bbm_batch(
+                &tbls[..batch_len],
+                &bases[..batch_len],
+                &new0s[..batch_len],
+            );
+        }
+        rewritten
+    }
+
+    /// Outlined 2 MiB `PTE_CONT` leaf-write path so the `< 2 MiB` / non-cont fast path of
     /// `write_leaves` does not reserve the 1 KiB `vals` buffer on the stack.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -1284,25 +1594,61 @@ impl PgTable {
         if cont_en && run >= CONT_PAGES && (l3 & (CONT_PAGES - 1)) != 0 {
             shim::uat_stat_add(UAT_STAT_MISS_ALIGN, 1);
         }
-        let mut pos = l3;
         let end = l3 + run;
         let mut newly_mapped = 0u16;
+        /* Batch Break-Before-Make across all whole live `PTE_CONT` groups in this L3 table before
+         * consuming the page stream so overwriting a large contiguous BO issues one ASID TLBI per
+         * 32 MiB instead of one per 2 MiB group. Non-contiguous groups are handled per group only
+         * if promoted to `PTE_CONT` over existing valid PTEs (never when `!was_cont && !is_cont`).
+         */
+        let mut broken_mask = 0u16;
+        if prev_mapped != 0 && self.cont_blocks != 0 {
+            let mut p = l3;
+            while p < end {
+                let g_base = p & !(CONT_PAGES - 1);
+                let g_end = (g_base + CONT_PAGES).min(end);
+                let whole = p == g_base && g_end == g_base + CONT_PAGES;
+                if whole {
+                    // SAFETY: `g_base < PT_ENTRIES` and `tbl` is valid.
+                    let g0 = unsafe { core::ptr::read_volatile(tbl.add(g_base)) };
+                    if (g0 & (PTE_VALID | PTE_CONT)) == (PTE_VALID | PTE_CONT) {
+                        for k in 0..CONT_PAGES {
+                            // SAFETY: `g_base + k < PT_ENTRIES` and `tbl` is valid.
+                            unsafe { core::ptr::write_volatile(tbl.add(g_base + k), 0) };
+                        }
+                        if self.clean_tables {
+                            // SAFETY: `[g_base .. g_base + CONT_PAGES)` lies within the L3 page.
+                            shim::clean_range_nodsb(
+                                unsafe { tbl.add(g_base).cast::<u8>() },
+                                CONT_PAGES * 8,
+                            );
+                        }
+                        self.cont_blocks = self.cont_blocks.saturating_sub(1);
+                        shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, -1);
+                        broken_mask |= 1u16 << (g_base / CONT_PAGES);
+                    }
+                }
+                p = g_end;
+            }
+            if broken_mask != 0 {
+                shim::dsb_sy();
+                self.bbm_tlbi();
+            }
+        }
+        let mut pos = l3;
         let mut vals = [0u64; CONT_PAGES];
         while pos < end {
             let g_base = pos & !(CONT_PAGES - 1);
             let g_end = (g_base + CONT_PAGES).min(end);
             let seg = g_end - pos;
             let whole = pos == g_base && seg == CONT_PAGES;
-            // SAFETY: `g_base < PT_ENTRIES` and `tbl` is valid.
-            let g0 = if prev_mapped != 0 {
-                unsafe { core::ptr::read_volatile(tbl.add(g_base)) }
-            } else {
-                0
-            };
-            let was_cont =
-                prev_mapped != 0 && (g0 & (PTE_VALID | PTE_CONT)) == (PTE_VALID | PTE_CONT);
-            if !whole && was_cont {
-                self.bbm_split_cont_group(tbl, g_base);
+            let was_broken = whole && (broken_mask & (1u16 << (g_base / CONT_PAGES))) != 0;
+            if !whole && prev_mapped != 0 && self.cont_blocks != 0 {
+                // SAFETY: `g_base < PT_ENTRIES` and `tbl` is valid.
+                let g0 = unsafe { core::ptr::read_volatile(tbl.add(g_base)) };
+                if (g0 & (PTE_VALID | PTE_CONT)) == (PTE_VALID | PTE_CONT) {
+                    self.bbm_split_cont_group(tbl, g_base);
+                }
             }
             if whole && cont_en {
                 let base_i = idx + (pos - l3);
@@ -1313,14 +1659,18 @@ impl PgTable {
                 let pa_aligned = (v0 & PTE_ADDR_MASK & CONT_MASK) == 0;
                 let is_cont =
                     pa_aligned && (1..CONT_PAGES).all(|k| vals[k] == v0 + (k as u64) * pg);
-                if prev_mapped != 0 {
-                    let mut had_valid = false;
-                    let mut added = 0u16;
-                    if was_cont {
-                        had_valid = true;
+                if !was_broken {
+                    if prev_mapped == 0 {
+                        newly_mapped = newly_mapped.saturating_add(CONT_PAGES as u16);
+                    } else if prev_mapped == PT_ENTRIES as u16 {
+                        if is_cont {
+                            self.bbm_break_cont_group(tbl, g_base);
+                        }
                     } else {
+                        let mut had_valid = false;
+                        let mut added = 0u16;
                         for k in 0..CONT_PAGES {
-                            // SAFETY: `g_base + k < PT_ENTRIES`.
+                            // SAFETY: `g_base + k < PT_ENTRIES` and `tbl` is valid.
                             let old = unsafe { core::ptr::read_volatile(tbl.add(g_base + k)) };
                             if (old & PTE_VALID) != 0 {
                                 had_valid = true;
@@ -1328,17 +1678,11 @@ impl PgTable {
                                 added += 1;
                             }
                         }
-                    }
-                    if had_valid {
-                        self.bbm_break_cont_group(tbl, g_base);
-                        if was_cont {
-                            self.cont_blocks = self.cont_blocks.saturating_sub(1);
-                            shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, -1);
+                        newly_mapped = newly_mapped.saturating_add(added);
+                        if is_cont && had_valid {
+                            self.bbm_break_cont_group(tbl, g_base);
                         }
                     }
-                    newly_mapped = newly_mapped.saturating_add(added);
-                } else {
-                    newly_mapped = newly_mapped.saturating_add(CONT_PAGES as u16);
                 }
                 let cont_bit = if is_cont { PTE_CONT } else { 0 };
                 for (k, &v) in vals.iter().enumerate() {
@@ -1348,22 +1692,18 @@ impl PgTable {
                 if is_cont {
                     self.cont_blocks += 1;
                     shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, 1);
-                    self.need_full_tlbi = true;
-                } else if !pa_aligned {
-                    shim::uat_stat_add(UAT_STAT_MISS_PA_ALIGN, 1);
-                } else {
-                    shim::uat_stat_add(UAT_STAT_MISS_CONTIG, 1);
+                } else if vals[1] != v0 || vals[CONT_PAGES - 1] != v0 {
+                    if !pa_aligned {
+                        shim::uat_stat_add(UAT_STAT_MISS_PA_ALIGN, 1);
+                    } else {
+                        shim::uat_stat_add(UAT_STAT_MISS_CONTIG, 1);
+                    }
                 }
             } else {
-                if whole && was_cont {
-                    self.bbm_break_cont_group(tbl, g_base);
-                    self.cont_blocks = self.cont_blocks.saturating_sub(1);
-                    shim::uat_stat_add(UAT_STAT_CONT_BLOCKS, -1);
-                }
                 let base_i = idx + (pos - l3);
                 for j in 0..seg {
                     let val = pte(base_i + j);
-                    if prev_mapped != 0 && !(whole && was_cont) {
+                    if prev_mapped != 0 && !was_broken {
                         // SAFETY: `pos + j < PT_ENTRIES` and `tbl` is valid.
                         let old = unsafe { core::ptr::read_volatile(tbl.add(pos + j)) };
                         if (old & PTE_VALID) == 0 {
@@ -1393,9 +1733,11 @@ impl PgTable {
     /// set) over `[va, va + size)`, which `prepare` has covered: each L3 table's run of entries
     /// at once, cleaned once without a barrier (the caller's barrier and TLB invalidation follow).
     /// With `link`, a whole slot without a table of its own links that constant table instead, its
-    /// L2 entries cleaned once per L2 table. Only `write_user` passes `allow_cont = true` so
-    /// firmware and constant mappings never take the `PTE_CONT` path. Never fails and never stops
-    /// on a signal.
+    /// L2 entries cleaned once per L2 table. Callers pass `allow_cont = true` only for whole-BO
+    /// mappings (`BIND_ON_CREATE`) that do not undergo live partial sub-range rebinds; `VM_BIND`,
+    /// constant, and firmware writes pass `allow_cont = false` so they never form new `PTE_CONT`
+    /// groups while accounted user tables still run BBM when overwriting pre-existing `PTE_CONT`
+    /// entries. Never fails and never stops on a signal.
     fn write_leaves(
         &mut self,
         va: u64,
@@ -1451,8 +1793,13 @@ impl PgTable {
                 idx += run;
                 continue;
             }
-            /* Fast 2 MiB PTE_CONT path for accounted user VMs (leaves kernel FW tables on 16 KiB). */
-            if allow_cont && link.is_none() && (cont_en || self.cont_blocks != 0) {
+            /* Fast 2 MiB PTE_CONT path for accounted user VMs (leaves kernel FW tables on 16 KiB).
+             * Skip the outlined path for `< 2 MiB` / non-cont writes into empty L3s (or when no
+             * `PTE_CONT` blocks exist), while still entering it with `cont_en = false` if an
+             * accounted user write overlaps pre-existing `PTE_CONT` entries that require BBM. */
+            if (cont_en && run >= CONT_PAGES)
+                || (self.accounted && self.cont_blocks != 0 && prev_mapped != 0)
+            {
                 self.write_leaves_cont(tbl, l1, l2, l3, run, prev_mapped, idx, cont_en, &mut pte);
                 idx += run;
                 continue;
@@ -1676,6 +2023,9 @@ impl PgTable {
             return 0;
         }
         let leaf_template = self.store_pte(encode_user_pte(0, prot));
+        if self.cont_blocks != 0 {
+            return self.reprot_or_downgrade_cont(va, size, ContUpdate::Reprot(leaf_template));
+        }
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
         let mut idx = 0usize;
         let mut rewritten = 0u64;
@@ -1696,76 +2046,6 @@ impl PgTable {
                 continue;
             };
             if tbl.is_null() || prev_mapped == 0 {
-                continue;
-            }
-            if self.cont_blocks != 0 {
-                let mut pos = l3;
-                let end = l3 + run;
-                while pos < end {
-                    let g_base = pos & !(CONT_PAGES - 1);
-                    let g_end = (g_base + CONT_PAGES).min(end);
-                    let whole = pos == g_base && g_end == g_base + CONT_PAGES;
-                    // SAFETY: `g_base < PT_ENTRIES` and `tbl` is valid.
-                    let g0 = unsafe { core::ptr::read_volatile(tbl.add(g_base)) };
-                    if (g0 & (PTE_VALID | PTE_CONT)) == (PTE_VALID | PTE_CONT) {
-                        if whole {
-                            let new0 = (g0 & (PTE_ADDR_MASK | PTE_CONT)) | leaf_template;
-                            if new0 != g0 {
-                                self.bbm_break_cont_group(tbl, g_base);
-                                for k in 0..CONT_PAGES {
-                                    // SAFETY: `g_base + k < PT_ENTRIES`.
-                                    unsafe {
-                                        core::ptr::write_volatile(
-                                            tbl.add(g_base + k),
-                                            new0 + (k as u64) * (PAGE_SIZE as u64),
-                                        )
-                                    };
-                                }
-                                if self.clean_tables {
-                                    // SAFETY: inside L3 page.
-                                    self.clean_leaves(
-                                        unsafe { tbl.add(g_base).cast::<u8>() },
-                                        CONT_PAGES * 8,
-                                    );
-                                }
-                                shim::dsb_sy();
-                                self.need_full_tlbi = true;
-                            }
-                            rewritten += CONT_PAGES as u64;
-                            pos = g_end;
-                            continue;
-                        }
-                        self.bbm_split_cont_group(tbl, g_base);
-                    }
-                    let mut dirty = 0u16;
-                    let mut first_dirty = 0usize;
-                    let mut last_dirty = 0usize;
-                    for slot in pos..g_end {
-                        // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
-                        let old = unsafe { core::ptr::read_volatile(tbl.add(slot)) };
-                        if (old & PTE_VALID) != 0 {
-                            let pte = (old & PTE_ADDR_MASK) | leaf_template;
-                            // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
-                            unsafe { core::ptr::write_volatile(tbl.add(slot), pte) };
-                            if dirty == 0 {
-                                first_dirty = slot;
-                            }
-                            last_dirty = slot;
-                            dirty += 1;
-                        }
-                    }
-                    if dirty != 0 {
-                        rewritten += u64::from(dirty);
-                        if self.clean_tables {
-                            // SAFETY: inside L3 page.
-                            self.clean_leaves(
-                                unsafe { tbl.add(first_dirty).cast::<u8>() },
-                                (last_dirty - first_dirty + 1) * 8,
-                            );
-                        }
-                    }
-                    pos = g_end;
-                }
                 continue;
             }
             let mut rewritten_in_l3 = 0u16;
@@ -1812,6 +2092,9 @@ impl PgTable {
         if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
             return 0;
         }
+        if self.cont_blocks != 0 {
+            return self.reprot_or_downgrade_cont(va, size, ContUpdate::DowngradeCached);
+        }
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
         let mut idx = 0usize;
         let mut rewritten = 0u64;
@@ -1832,78 +2115,6 @@ impl PgTable {
                 continue;
             };
             if tbl.is_null() || prev_mapped == 0 {
-                continue;
-            }
-            if self.cont_blocks != 0 {
-                let mut pos = l3;
-                let end = l3 + run;
-                while pos < end {
-                    let g_base = pos & !(CONT_PAGES - 1);
-                    let g_end = (g_base + CONT_PAGES).min(end);
-                    let whole = pos == g_base && g_end == g_base + CONT_PAGES;
-                    // SAFETY: `g_base < PT_ENTRIES` and `tbl` is valid.
-                    let g0 = unsafe { core::ptr::read_volatile(tbl.add(g_base)) };
-                    if (g0 & (PTE_VALID | PTE_CONT)) == (PTE_VALID | PTE_CONT) {
-                        if (g0 & ATTR_MASK) != PTE_ATTR_CACHED {
-                            pos = g_end;
-                            continue;
-                        }
-                        if whole {
-                            let new0 = (g0 & !ATTR_MASK) | PTE_ATTR_UNCACHED;
-                            self.bbm_break_cont_group(tbl, g_base);
-                            for k in 0..CONT_PAGES {
-                                // SAFETY: `g_base + k < PT_ENTRIES`.
-                                unsafe {
-                                    core::ptr::write_volatile(
-                                        tbl.add(g_base + k),
-                                        new0 + (k as u64) * (PAGE_SIZE as u64),
-                                    )
-                                };
-                            }
-                            if self.clean_tables {
-                                // SAFETY: inside L3 page.
-                                self.clean_leaves(
-                                    unsafe { tbl.add(g_base).cast::<u8>() },
-                                    CONT_PAGES * 8,
-                                );
-                            }
-                            shim::dsb_sy();
-                            self.need_full_tlbi = true;
-                            rewritten += CONT_PAGES as u64;
-                            pos = g_end;
-                            continue;
-                        }
-                        self.bbm_split_cont_group(tbl, g_base);
-                    }
-                    let mut dirty = 0u16;
-                    let mut first_dirty = 0usize;
-                    let mut last_dirty = 0usize;
-                    for slot in pos..g_end {
-                        // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
-                        let old = unsafe { core::ptr::read_volatile(tbl.add(slot)) };
-                        if (old & PTE_VALID) != 0 && (old & ATTR_MASK) == PTE_ATTR_CACHED {
-                            let pte = (old & !ATTR_MASK) | PTE_ATTR_UNCACHED;
-                            // SAFETY: `slot < PT_ENTRIES` and `tbl` is valid.
-                            unsafe { core::ptr::write_volatile(tbl.add(slot), pte) };
-                            if dirty == 0 {
-                                first_dirty = slot;
-                            }
-                            last_dirty = slot;
-                            dirty += 1;
-                        }
-                    }
-                    if dirty != 0 {
-                        rewritten += u64::from(dirty);
-                        if self.clean_tables {
-                            // SAFETY: inside L3 page.
-                            self.clean_leaves(
-                                unsafe { tbl.add(first_dirty).cast::<u8>() },
-                                (last_dirty - first_dirty + 1) * 8,
-                            );
-                        }
-                    }
-                    pos = g_end;
-                }
                 continue;
             }
             let mut seen_valid = 0u16;
@@ -2300,6 +2511,12 @@ impl Drop for PgTable {
         if !self.borrowed_l1 && !self.l1_cpu.is_null() {
             shim::dma_free(self.dev, PAGE_SIZE, self.l1_cpu.cast::<u8>(), self.l1_dma);
         }
+        #[cfg(CONFIG_KUNIT = "y")]
+        if !self.drop_seq.is_null() {
+            let seq = UAT_DROP_ORDER_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+            // SAFETY: test-only pointer to a live stack `AtomicU32` outliving `PgTable`.
+            unsafe { (*self.drop_seq).store(seq, Ordering::Release) };
+        }
     }
 }
 
@@ -2400,15 +2617,97 @@ struct AsidState {
     owners: [u64; MAX_ASIDS],
 }
 
+#[cfg(CONFIG_KUNIT = "y")]
+static UAT_DROP_ORDER_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// RAII guard for an optional `memremap`ped firmware L2 page table from
+/// `post_wake_adopt_published_roots()`. Declared after `kernel_pt` in `Uat` so
+/// Rust's deterministic drop order completes `PgTable::drop` (which reads
+/// borrowed L2 entries via `L2Entry::l3_dma`) before unmapping.
+struct AdoptedL2Remap {
+    ptr: AtomicU64,
+    is_wb: bool,
+    #[cfg(CONFIG_KUNIT = "y")]
+    drop_seq: AtomicU64,
+}
+
+impl AdoptedL2Remap {
+    fn new(is_wb: bool) -> Self {
+        Self {
+            ptr: AtomicU64::new(0),
+            is_wb,
+            #[cfg(CONFIG_KUNIT = "y")]
+            drop_seq: AtomicU64::new(0),
+        }
+    }
+
+    fn replace(&self, new_ptr: *mut u8) -> *mut u8 {
+        self.ptr.swap(new_ptr as usize as u64, Ordering::AcqRel) as usize as *mut u8
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn current(&self) -> *mut u8 {
+        self.ptr.load(Ordering::Acquire) as usize as *mut u8
+    }
+}
+
+impl Drop for AdoptedL2Remap {
+    fn drop(&mut self) {
+        #[cfg(CONFIG_KUNIT = "y")]
+        {
+            let p = *self.drop_seq.get_mut() as usize as *const AtomicU32;
+            if !p.is_null() {
+                let seq = UAT_DROP_ORDER_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+                // SAFETY: test-only pointer to a live stack `AtomicU32` outliving `Uat`.
+                unsafe { (*p).store(seq, Ordering::Release) };
+            }
+        }
+        let remap = *self.ptr.get_mut() as usize as *mut u8;
+        if !remap.is_null() {
+            shim::mem_unmap(remap, self.is_wb);
+        }
+    }
+}
+
+fn range_touches_l1(va_rel: u64, size: u64, l1_count: usize, target_l1: usize) -> bool {
+    if size == 0 || target_l1 >= l1_count {
+        return false;
+    }
+    let Some(last) = va_rel.checked_add(size - 1) else {
+        return false;
+    };
+    let first_l1 = (va_rel >> L1_SHIFT) as usize;
+    let last_l1 = (last >> L1_SHIFT) as usize;
+    let mask = l1_count - 1;
+    if last_l1.saturating_sub(first_l1) >= l1_count {
+        return true;
+    }
+    for l1 in first_l1..=last_l1 {
+        if (l1 & mask) == target_l1 {
+            return true;
+        }
+    }
+    false
+}
+
 #[pin_data(PinnedDrop)]
 pub(crate) struct Uat {
     dev: *mut bindings::device,
     spec: &'static ChipSpec,
+    /// Declared before `_mem_*` and `adopted_l2_remap` so Rust's declaration-order
+    /// drop completes `PgTable::drop` while every borrowed L1/L2 mapping is live.
+    #[pin]
+    pub(crate) kernel_pt: Mutex<KBox<PgTable>>,
+    #[pin]
+    pub(crate) kernel_lower_pt: Mutex<KBox<PgTable>>,
     _mem_ttbs: Option<ReservedRegion>,
     _mem_handoff: Option<ReservedRegion>,
     _mem_pagetables: Option<ReservedRegion>,
     _mem_l2_pagetables: Option<ReservedRegion>,
     _mem_shared_l2: Option<ReservedRegion>,
+    /// Optional `memremap` pointer from `post_wake_adopt_published_roots()`, unmapped on drop
+    /// after `kernel_pt` has finished dropping.
+    adopted_l2_remap: AdoptedL2Remap,
     pub(crate) dt_uat: [u8; 4],
     ttbat_cpu: *mut TtbatEntry,
     ttbat_dma: u64,
@@ -2431,8 +2730,6 @@ pub(crate) struct Uat {
     pub(crate) zero_page_dma: u64,
     pub(crate) scratch_page_cpu: *mut u8,
     pub(crate) scratch_page_dma: u64,
-    /// Optional `memremap` pointer from `post_wake_adopt_published_roots()`, unmapped on drop.
-    adopted_l2_remap: AtomicU64,
     /// AP-side IRQ-disabling spinlock serializing Dekker `ppl_lock`..`ppl_unlock` across CPUs
     /// and hard-IRQ `while_gpu_powered()` callers.
     #[pin]
@@ -2444,11 +2741,9 @@ pub(crate) struct Uat {
     empty_ttb1_dma: u64,
     #[pin]
     asids: SpinLockIrq<AsidState>,
-    #[pin]
-    pub(crate) kernel_pt: Mutex<KBox<PgTable>>,
-    #[pin]
-    pub(crate) kernel_lower_pt: Mutex<KBox<PgTable>>,
     pub(crate) tlbi_count: AtomicU64,
+    pub(crate) tlbi_asid_count: AtomicU64,
+    pub(crate) tlbi_barrier_count: AtomicU64,
     /// One bit per ASID: a command naming its root's current incarnation went to firmware
     /// (`mark_binding_published`; stock `binding_published`).
     binding_published: AtomicU64,
@@ -2487,6 +2782,42 @@ impl Drop for EmptyTtb1Guard {
             shim::dma_free(self.dev, PAGE_SIZE, self.cpu, self.dma);
         }
     }
+}
+
+/// Unmap `ranges` in two steps: downgrade any GPU-cached (`PTE_ATTR_CACHED`) leaves to
+/// `PTE_ATTR_UNCACHED` and invalidate the TLB before clearing them and invalidating again,
+/// returning emptied page tables to free strictly after the final TLBI.
+fn unmap_pt_ranges_two_step(
+    ranges: &[(u64, u64)],
+    mut locked: impl FnMut(&mut dyn FnMut(&mut PgTable)),
+    mut tlbi: impl FnMut(),
+) -> KVec<(*mut u8, u64)> {
+    let mut downgraded = false;
+    locked(&mut |pt| {
+        for &(va, size) in ranges {
+            if va != 0 && size != 0 && pt.downgrade_cached_range(va, size) != 0 {
+                downgraded = true;
+            }
+        }
+        if downgraded {
+            shim::dsb_sy();
+        }
+    });
+    if downgraded {
+        tlbi();
+    }
+    let mut freed = KVec::new();
+    locked(&mut |pt| {
+        for &(va, size) in ranges {
+            if va != 0 && size != 0 {
+                let _ = pt.unmap_range(va, size);
+            }
+        }
+        shim::dsb_sy();
+        freed = pt.take_freed_pt();
+    });
+    tlbi();
+    freed
 }
 
 impl Uat {
@@ -2693,13 +3024,7 @@ impl Uat {
         if let Some(ref sl2) = mem_shared_l2 {
             if kpt.l1_count > 2 {
                 shim::zero_region(sl2.cpu, PAGE_SIZE, sl2.is_wb);
-                kpt.adopt_l2(2, sl2.cpu.cast::<u64>(), sl2.phys, false)?;
-                let pte = (sl2.phys & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
-                // SAFETY: `l1_count > 2`.
-                unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(2), pte) };
-                shim::clean_range(sl2.cpu, PAGE_SIZE);
-                // SAFETY: inside L1 page.
-                shim::clean_range(unsafe { kpt.l1_cpu.add(2).cast::<u8>() }, 8);
+                let _ = kpt.adopt_l2(2, sl2.cpu.cast::<u64>(), sl2.phys, false)?;
             }
         } else if spec.uat_mode != UatMode::PublishedRoots && kpt.l1_count > 2 {
             kpt.prealloc_l2(2)?;
@@ -2767,11 +3092,14 @@ impl Uat {
             pin_init!(Self {
                 dev,
                 spec,
+                kernel_pt <- new_mutex!(kpt),
+                kernel_lower_pt <- new_mutex!(klpt),
                 _mem_ttbs: mem_ttbs,
                 _mem_handoff: mem_handoff,
                 _mem_pagetables: mem_pagetables,
                 _mem_l2_pagetables: mem_l2_pagetables,
                 _mem_shared_l2: mem_shared_l2,
+                adopted_l2_remap: AdoptedL2Remap::new(pt_wb),
                 dt_uat,
                 ttbat_cpu,
                 ttbat_dma,
@@ -2794,7 +3122,6 @@ impl Uat {
                 zero_page_dma,
                 scratch_page_cpu,
                 scratch_page_dma,
-                adopted_l2_remap: AtomicU64::new(0),
                 ppl_ap_lock <- new_spinlock_irq!(()),
                 empty_ttb1_cpu,
                 empty_ttb1_dma,
@@ -2807,9 +3134,9 @@ impl Uat {
                     incarnations: [0; MAX_ASIDS],
                     owners: [0; MAX_ASIDS],
                 }),
-                kernel_pt <- new_mutex!(kpt),
-                kernel_lower_pt <- new_mutex!(klpt),
                 tlbi_count: AtomicU64::new(0),
+                tlbi_asid_count: AtomicU64::new(0),
+                tlbi_barrier_count: AtomicU64::new(0),
                 binding_published: AtomicU64::new(0),
                 live_vms: AtomicU32::new(0),
                 address_space_leaked: AtomicBool::new(false),
@@ -2831,9 +3158,23 @@ impl Uat {
         size: u64,
         attrs: u64,
     ) -> Result {
-        self.kernel_pt
-            .lock()
-            .map_fw_range(va_rel, phys, size, attrs)
+        let (res, stale_remap) = {
+            let mut kpt = self.kernel_pt.lock();
+            let mut stale_remap = core::ptr::null_mut();
+            if self.spec.uat_mode == UatMode::PublishedRoots
+                && kpt.l1_count > 2
+                && !kpt.has_l2(2)
+                && range_touches_l1(va_rel, size, kpt.l1_count, 2)
+            {
+                let (_, remap) = self.adopt_published_l2_locked(&mut kpt)?;
+                stale_remap = remap;
+            }
+            (kpt.map_fw_range(va_rel, phys, size, attrs), stale_remap)
+        };
+        if !stale_remap.is_null() {
+            shim::mem_unmap(stale_remap, self.pagetables_wb);
+        }
+        res
     }
 
     pub(crate) fn map_kernel_fw_pages(&self, va_rel: u64, pages: &[u64], attrs: u64) -> Result {
@@ -2868,34 +3209,37 @@ impl Uat {
         }
     }
 
-    pub(crate) fn map_lower_fw_range(&self, va: u64, phys: u64, size: u64, attrs: u64) -> Result {
-        self.kernel_lower_pt
-            .lock()
-            .map_fw_range(va, phys, size, attrs)
-    }
-
     pub(crate) fn map_lower_fw_pages(&self, va: u64, pages: &[u64], attrs: u64) -> Result {
         self.kernel_lower_pt.lock().map_fw_pages(va, pages, attrs)
+    }
+
+    pub(crate) fn map_lower_fw_pages_with(
+        &self,
+        va: u64,
+        pages: &[u64],
+        attr_for: impl FnMut(usize) -> u64,
+    ) -> Result {
+        self.kernel_lower_pt
+            .lock()
+            .map_fw_pages_with(va, pages, attr_for)
     }
 
     pub(crate) fn unmap_lower_fw_range(&self, va: u64, size: u64) {
         self.unmap_lower_fw_ranges(&[(va, size)]);
     }
 
-    /// Unmap several lower-table ranges under one lock and one TLBI, freeing emptied tables
-    /// only after the invalidation.
+    /// Unmap several lower-table ranges under the lower-table lock, downgrading any
+    /// GPU-cached leaves to uncached with a TLBI before clearing them and issuing the
+    /// final TLBI, freeing emptied tables only after invalidation.
     pub(crate) fn unmap_lower_fw_ranges(&self, ranges: &[(u64, u64)]) {
-        let freed = {
-            let mut klpt = self.kernel_lower_pt.lock();
-            for &(va, size) in ranges {
-                if va != 0 && size != 0 {
-                    let _ = klpt.unmap_range(va, size);
-                }
-            }
-            shim::dsb_sy();
-            klpt.take_freed_pt()
-        };
-        self.tlbi_all();
+        let freed = unmap_pt_ranges_two_step(
+            ranges,
+            |step| {
+                let mut klpt = self.kernel_lower_pt.lock();
+                step(&mut klpt);
+            },
+            || self.tlbi_all(),
+        );
         PgTable::free_pt_pages(self.dev, freed);
     }
 
@@ -3126,9 +3470,7 @@ impl Uat {
         Err(ETIMEDOUT)
     }
 
-    /// PublishedRoots post-wake adoption of firmware's L1[2] L2 table + dual-ASC mirror.
-    pub(crate) fn post_wake_adopt_published_roots(&self) -> Result<([u64; 3], u64)> {
-        let mut kpt = self.kernel_pt.lock();
+    fn adopt_published_l2_locked(&self, kpt: &mut PgTable) -> Result<([u64; 3], *mut u8)> {
         if !self.pagetables_cpu.is_null() && self.pagetables_wb {
             shim::flush_inval_range(self.pagetables_cpu, self.pagetables_size as usize);
         } else if kpt.l1_is_wb {
@@ -3147,52 +3489,80 @@ impl Uat {
             ]
         };
 
+        let mut stale_remap: *mut u8 = core::ptr::null_mut();
         if kpt.l1_count > 2 && (roots[2] & (PTE_VALID | PTE_TABLE)) == (PTE_VALID | PTE_TABLE) {
             let fw_l2_pa = roots[2] & PTE_ADDR_MASK;
-            let mut new_remap: *mut u8 = core::ptr::null_mut();
-            let offset = |base: u64, size: u64| {
-                (base != 0 && fw_l2_pa >= base && fw_l2_pa + PAGE_SIZE as u64 <= base + size)
-                    .then(|| (fw_l2_pa - base) as usize)
-            };
-            let fw_l2_cpu = if let Some(off) = offset(self.pagetables_phys, self.pagetables_size) {
-                self.pagetables_cpu.wrapping_add(off).cast::<u64>()
-            } else if let Some(off) = offset(self.l2_pagetables_phys, self.l2_pagetables_size) {
-                self.l2_pagetables_cpu.wrapping_add(off).cast::<u64>()
-            } else {
-                let mapped = shim::memremap(fw_l2_pa, PAGE_SIZE, self.pagetables_wb);
-                if mapped.is_null() {
-                    return Err(ENOMEM);
-                }
-                new_remap = mapped;
-                mapped.cast::<u64>()
-            };
-            if let Err(e) = kpt.adopt_l2(2, fw_l2_cpu, fw_l2_pa, true) {
-                if !new_remap.is_null() {
-                    shim::mem_unmap(new_remap, self.pagetables_wb);
-                }
-                return Err(e);
-            }
-            if !new_remap.is_null() {
-                let prev = self
-                    .adopted_l2_remap
-                    .swap(new_remap as usize as u64, Ordering::AcqRel)
-                    as usize as *mut u8;
-                if !prev.is_null() {
-                    shim::mem_unmap(prev, self.pagetables_wb);
+            if fw_l2_pa != 0 {
+                if kpt.l2_dma(2) == fw_l2_pa {
+                    kpt.pin_l2(2);
+                } else {
+                    let mut new_remap: *mut u8 = core::ptr::null_mut();
+                    let offset = |base: u64, size: u64| {
+                        (base != 0
+                            && fw_l2_pa >= base
+                            && fw_l2_pa + PAGE_SIZE as u64 <= base + size)
+                            .then(|| (fw_l2_pa - base) as usize)
+                    };
+                    let fw_l2_cpu = if let Some(off) =
+                        offset(self.pagetables_phys, self.pagetables_size)
+                    {
+                        self.pagetables_cpu.wrapping_add(off).cast::<u64>()
+                    } else if let Some(off) =
+                        offset(self.l2_pagetables_phys, self.l2_pagetables_size)
+                    {
+                        self.l2_pagetables_cpu.wrapping_add(off).cast::<u64>()
+                    } else {
+                        let mapped = shim::memremap(fw_l2_pa, PAGE_SIZE, self.pagetables_wb);
+                        if mapped.is_null() {
+                            return Err(ENOMEM);
+                        }
+                        new_remap = mapped;
+                        mapped.cast::<u64>()
+                    };
+                    match kpt.adopt_l2(2, fw_l2_cpu, fw_l2_pa, true) {
+                        Ok(true) => {
+                            stale_remap = self.adopted_l2_remap.replace(new_remap);
+                        }
+                        Ok(false) => {
+                            if !new_remap.is_null() {
+                                shim::mem_unmap(new_remap, self.pagetables_wb);
+                            }
+                        }
+                        Err(e) => {
+                            if !new_remap.is_null() {
+                                shim::mem_unmap(new_remap, self.pagetables_wb);
+                            }
+                            return Err(e);
+                        }
+                    }
                 }
             }
         }
+        Ok((roots, stale_remap))
+    }
 
-        if !self.spec.has_flag(crate::chip::CHIP_F_UAT_MERGED_ROOTS) {
-            for i in 3..kpt.l1_count {
-                // SAFETY: inside L1 page.
-                unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(i), 0) };
+    /// PublishedRoots post-wake adoption of firmware's L1[2] L2 table + dual-ASC mirror.
+    pub(crate) fn post_wake_adopt_published_roots(&self) -> Result<([u64; 3], u64)> {
+        let (roots, fw_l2, freed, stale_remap) = {
+            let mut kpt = self.kernel_pt.lock();
+            let (roots, stale_remap) = self.adopt_published_l2_locked(&mut kpt)?;
+
+            if !self.spec.has_flag(crate::chip::CHIP_F_UAT_MERGED_ROOTS) {
+                for i in 3..kpt.l1_count {
+                    // SAFETY: inside L1 page.
+                    unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(i), 0) };
+                }
+                shim::clean_range(kpt.l1_cpu.cast::<u8>(), PAGE_SIZE);
             }
-            shim::clean_range(kpt.l1_cpu.cast::<u8>(), PAGE_SIZE);
-        }
-        let fw_l2 = kpt.l2_dma(2);
-        drop(kpt);
+            let fw_l2 = kpt.l2_dma(2);
+            let freed = kpt.take_freed_pt();
+            (roots, fw_l2, freed, stale_remap)
+        };
         self.sync_and_mirror();
+        if !stale_remap.is_null() {
+            shim::mem_unmap(stale_remap, self.pagetables_wb);
+        }
+        PgTable::free_pt_pages(self.dev, freed);
         Ok((roots, fw_l2))
     }
 
@@ -3357,38 +3727,92 @@ impl Uat {
         true
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn asid_is_live(&self, asid: u32) -> bool {
+        if asid < self.spec.first_user_asid || asid > self.spec.last_user_asid {
+            return false;
+        }
+        let slot = asid as usize;
+        let allocated = (self.asids.lock().bitmap & (1u64 << slot)) != 0;
+        // SAFETY: `slot < MAX_ASIDS` and `ttbat_cpu` is live for `&self`.
+        let ttb0 = unsafe { core::ptr::read_volatile(&raw const (*self.ttbat_cpu.add(slot)).ttb0) };
+        allocated && ttb0 != 0
+    }
+
     #[inline]
     pub(crate) fn tlbi_all(&self) {
         self.tlbi_count.fetch_add(1, Ordering::Relaxed);
+        self.tlbi_barrier_count.fetch_add(1, Ordering::Relaxed);
         shim::tlbi_vmalle1os();
     }
 
     #[inline]
     pub(crate) fn tlbi_asid(&self, asid: u32) {
         self.tlbi_count.fetch_add(1, Ordering::Relaxed);
+        self.tlbi_asid_count.fetch_add(1, Ordering::Relaxed);
+        self.tlbi_barrier_count.fetch_add(1, Ordering::Relaxed);
         shim::tlbi_aside1os(asid);
     }
 
-    pub(crate) fn tlbi_range(&self, asid: u32, va: u64, size: u64) {
-        self.tlbi_count.fetch_add(1, Ordering::Relaxed);
-        if self.spec.has_flag(crate::chip::CHIP_F_PAGE_TLBI) {
-            /* One `tlbi vae1os` per page, the whole ASID past 2048 pages (stock mem.rs
-             * `tlbi_pages`, `PAGE_TLBI_MAX_PAGES`). */
-            let first = va >> PAGE_SHIFT;
-            let end = (va + size + (PAGE_SIZE as u64 - 1)) >> PAGE_SHIFT;
-            if end - first > 2048 {
-                shim::tlbi_aside1os(asid);
-            } else {
-                shim::tlbi_pages(asid, va, size);
+    /// Invalidate a slice of half-open `[start, end)` VA spans for `asid` under a single
+    /// leading/trailing `dsb sy` barrier pair, falling back to an ASID flush if the combined
+    /// page count reaches the chip's range-TLBI limit.
+    pub(crate) fn tlbi_ranges(&self, asid: u32, spans: &[(u64, u64)]) {
+        if spans.is_empty() {
+            return;
+        }
+        let page_tlbi = self.spec.has_flag(crate::chip::CHIP_F_PAGE_TLBI);
+        let mut total_pages = 0u64;
+        let mut non_empty = 0u64;
+        for &(start, end) in spans {
+            if end <= start {
+                continue;
             }
+            non_empty += 1;
+            let pages = if page_tlbi {
+                /* One `tlbi vae1os` per page, the whole ASID past 2048 pages (stock mem.rs
+                 * `tlbi_pages`, `PAGE_TLBI_MAX_PAGES`). */
+                let first = start >> PAGE_SHIFT;
+                let last = (end - 1) >> PAGE_SHIFT;
+                last.saturating_sub(first).saturating_add(1)
+            } else {
+                (end - start) >> PAGE_SHIFT
+            };
+            total_pages = total_pages.saturating_add(pages);
+            if (page_tlbi && total_pages > 2048) || (!page_tlbi && total_pages >= 2048) {
+                self.tlbi_asid(asid);
+                return;
+            }
+        }
+        if non_empty == 0 {
             return;
         }
-        let pages = size >> PAGE_SHIFT;
-        if pages >= 2048 {
-            shim::tlbi_aside1os(asid);
+        self.tlbi_count.fetch_add(non_empty, Ordering::Relaxed);
+        self.tlbi_barrier_count.fetch_add(1, Ordering::Relaxed);
+        shim::dsb_sy();
+        for &(start, end) in spans {
+            if end <= start {
+                continue;
+            }
+            let size = end - start;
+            if page_tlbi {
+                shim::tlbi_pages_nodsb(asid, start, size);
+            } else {
+                shim::tlbi_rvae1os_range_nodsb(asid, start, size);
+            }
+        }
+        shim::dsb_sy();
+    }
+
+    pub(crate) fn tlbi_range(&self, asid: u32, va: u64, size: u64) {
+        if size == 0 {
             return;
         }
-        shim::tlbi_rvae1os_range(asid, va, size);
+        let end = va.saturating_add(size);
+        if end <= va {
+            return;
+        }
+        self.tlbi_ranges(asid, &[(va, end)]);
     }
 }
 
@@ -3413,10 +3837,6 @@ pub(crate) fn user_ttb1_entry(
 #[pinned_drop]
 impl PinnedDrop for Uat {
     fn drop(self: Pin<&mut Self>) {
-        let remap = self.adopted_l2_remap.swap(0, Ordering::AcqRel) as usize as *mut u8;
-        if !remap.is_null() {
-            shim::mem_unmap(remap, self.pagetables_wb);
-        }
         shim::dma_free(
             self.dev,
             PAGE_SIZE,
@@ -3449,9 +3869,11 @@ impl PinnedDrop for Uat {
 #[kernel::macros::kunit_tests(aurora_uat_fastpath)]
 mod tests {
     use super::{
-        encode_user_pte, PgTable, CONST_ZERO, L2_SHIFT, PTE_ADDR_MASK, PTE_VALID, PT_ENTRIES,
+        encode_fw_pte, encode_user_pte, unmap_pt_ranges_two_step, PgTable, CONST_ZERO, L2_SHIFT,
+        PTE_ADDR_MASK, PTE_GPU_CACHED_RW, PTE_GPU_SHARED_RW, PTE_VALID, PT_ENTRIES,
     };
     use crate::chip::PAGE_SIZE;
+    use core::cell::RefCell;
     use kernel::uapi;
 
     const PG: u64 = PAGE_SIZE as u64;
@@ -3787,25 +4209,31 @@ mod tests {
             crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS),
             base_blocks + 2
         );
-        assert!(pt.take_need_full_tlbi());
+        /* Invalid -> PTE_CONT needs no full-ASID TLBI so pure MAPs keep deferred range TLBI. */
+        assert!(!pt.take_need_full_tlbi());
         assert_ne!(pt.lookup(va) & PTE_CONT, 0);
         assert_ne!(pt.lookup(va + (CONT_PAGES as u64 - 1) * PG) & PTE_CONT, 0);
 
-        /* Whole-group reprot preserves PTE_CONT. */
+        /* Whole-group reprot keeping caching preserves PTE_CONT. */
         assert_eq!(pt.reprot_user(va, CONT_SIZE, VM_RO | VM_CA), CONT_PAGES as u64);
         assert_eq!(pt.cont_blocks, 2);
         assert_ne!(pt.lookup(va) & PTE_CONT, 0);
         assert_eq!(pt.lookup(va) & ATTR_MASK, PTE_ATTR_CACHED);
         assert!(pt.take_need_full_tlbi());
 
-        /* Whole-group downgrade preserves PTE_CONT and drops caching. */
+        /* Whole-group downgrade drops both caching and PTE_CONT in the same BBM sequence so
+         * the teardown clear/overwrite that follows needs no extra full-ASID TLBI. */
         assert_eq!(pt.downgrade_cached_range(va, CONT_SIZE), CONT_PAGES as u64);
-        assert_eq!(pt.cont_blocks, 2);
-        assert_ne!(pt.lookup(va) & PTE_CONT, 0);
+        assert_eq!(pt.cont_blocks, 1);
+        assert_eq!(pt.lookup(va) & PTE_CONT, 0);
         assert_eq!(pt.lookup(va) & ATTR_MASK, PTE_ATTR_UNCACHED);
         assert!(pt.take_need_full_tlbi());
 
         /* Partial downgrade on an already-uncached PTE_CONT group is a no-op without splitting. */
+        pt.write_user(va, CONT_SIZE, VM_RW, |i| pa + (i as u64) * PG);
+        assert_eq!(pt.cont_blocks, 2);
+        assert_ne!(pt.lookup(va) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va) & ATTR_MASK, PTE_ATTR_UNCACHED);
         assert_eq!(pt.downgrade_cached_range(va + PG, 4 * PG), 0);
         assert_eq!(pt.cont_blocks, 2);
         assert_ne!(pt.lookup(va) & PTE_CONT, 0);
@@ -3820,7 +4248,7 @@ mod tests {
         );
         assert_ne!(pt.lookup(va) & PTE_CONT, 0);
         assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, pa2);
-        assert!(pt.take_need_full_tlbi());
+        assert!(!pt.take_need_full_tlbi());
 
         /* Overwriting a live PTE_CONT group with force_cont=false (1 -> 0 toggle) clears PTE_CONT. */
         pt.force_cont = Some(false);
@@ -3838,7 +4266,7 @@ mod tests {
         pt.force_cont = Some(true);
         pt.write_user(va, CONT_SIZE, VM_RW | VM_CA, |i| pa + (i as u64) * PG);
         assert_eq!(pt.cont_blocks, 2);
-        assert!(pt.take_need_full_tlbi());
+        assert!(!pt.take_need_full_tlbi());
         assert_eq!(pt.reprot_user(va, PG, VM_RO | VM_CA), 1);
         assert_eq!(pt.cont_blocks, 1);
         assert_eq!(pt.lookup(va) & PTE_CONT, 0);
@@ -3922,5 +4350,640 @@ mod tests {
             crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS),
             base_blocks
         );
+    }
+
+    #[test]
+    fn test_unmap_lower_two_step_cached_pool_split() {
+        for native_gpu in [false, true] {
+            let mut pt = PgTable::new(core::ptr::null_mut()).unwrap();
+            pt.native_gpu = native_gpu;
+            let pt = RefCell::new(pt);
+
+            /* Model an SKSM pool split: 2 uncached table pages followed by 2 cached block pages. */
+            let va_pool = 0x10_0200_0000u64;
+            let va_uncached = 0x10_0208_0000u64;
+            let pool_pages = [
+                0x4000_0000u64,
+                0x4000_4000u64,
+                0x4000_8000u64,
+                0x4000_c000u64,
+            ];
+            let uncached_pages = [0x5000_0000u64, 0x5000_4000u64];
+
+            assert!(pt
+                .borrow_mut()
+                .map_fw_pages_with(va_pool, &pool_pages, |i| {
+                    if i < 2 {
+                        PTE_GPU_SHARED_RW
+                    } else {
+                        PTE_GPU_CACHED_RW
+                    }
+                })
+                .is_ok());
+            assert!(pt
+                .borrow_mut()
+                .map_fw_pages(va_uncached, &uncached_pages, PTE_GPU_SHARED_RW)
+                .is_ok());
+
+            let exp_init = [
+                pt.borrow()
+                    .store_pte(encode_fw_pte(pool_pages[0], PTE_GPU_SHARED_RW)),
+                pt.borrow()
+                    .store_pte(encode_fw_pte(pool_pages[1], PTE_GPU_SHARED_RW)),
+                pt.borrow()
+                    .store_pte(encode_fw_pte(pool_pages[2], PTE_GPU_CACHED_RW)),
+                pt.borrow()
+                    .store_pte(encode_fw_pte(pool_pages[3], PTE_GPU_CACHED_RW)),
+            ];
+            for (i, &want) in exp_init.iter().enumerate() {
+                assert_eq!(pt.borrow().lookup(va_pool + (i as u64) * PG), want);
+            }
+
+            let exp_downgraded = pool_pages
+                .map(|pa| pt.borrow().store_pte(encode_fw_pte(pa, PTE_GPU_SHARED_RW)));
+            let exp_uncached = uncached_pages
+                .map(|pa| pt.borrow().store_pte(encode_fw_pte(pa, PTE_GPU_SHARED_RW)));
+
+            let mut tlbis = 0u32;
+            let freed = unmap_pt_ranges_two_step(
+                &[(va_pool, 4 * PG), (va_uncached, 2 * PG)],
+                |step| step(&mut *pt.borrow_mut()),
+                || {
+                    tlbis += 1;
+                    let tbl = pt.borrow();
+                    if tlbis == 1 {
+                        /* First TLBI must happen after cached tail downgrade and before clear. */
+                        for (i, &want) in exp_downgraded.iter().enumerate() {
+                            assert_eq!(tbl.lookup(va_pool + (i as u64) * PG), want);
+                        }
+                        for (i, &want) in exp_uncached.iter().enumerate() {
+                            assert_eq!(tbl.lookup(va_uncached + (i as u64) * PG), want);
+                        }
+                    } else {
+                        /* Second TLBI must happen after every leaf is cleared. */
+                        for i in 0..4u64 {
+                            assert_eq!(tbl.lookup(va_pool + i * PG), 0);
+                        }
+                        for i in 0..2u64 {
+                            assert_eq!(tbl.lookup(va_uncached + i * PG), 0);
+                        }
+                    }
+                },
+            );
+            assert_eq!(tlbis, 2);
+            PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+
+            /* Uncached-only unmap skips the downgrade TLBI and issues one TLBI after clear. */
+            assert!(pt
+                .borrow_mut()
+                .map_fw_pages(va_uncached, &uncached_pages, PTE_GPU_SHARED_RW)
+                .is_ok());
+            let mut tlbis = 0u32;
+            let freed = unmap_pt_ranges_two_step(
+                &[(va_uncached, 2 * PG)],
+                |step| step(&mut *pt.borrow_mut()),
+                || {
+                    tlbis += 1;
+                    let tbl = pt.borrow();
+                    assert_eq!(tbl.lookup(va_uncached), 0);
+                    assert_eq!(tbl.lookup(va_uncached + PG), 0);
+                },
+            );
+            assert_eq!(tlbis, 1);
+            PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+            free_pt(&mut *pt.borrow_mut());
+        }
+    }
+
+    #[test]
+    fn test_adopt_l2_same_dma_alias_no_self_free() {
+        use super::{L1_SHIFT, PTE_FW_SHARED_RW};
+
+        let mut pt = PgTable::new(core::ptr::null_mut()).unwrap();
+        let va = 2u64 << L1_SHIFT;
+        let phys = 0x4000_0000u64;
+        assert!(pt.map_fw_range(va, phys, PG, PTE_FW_SHARED_RW).is_ok());
+
+        let orig_cpu = pt.l2[2].as_ref().unwrap().cpu;
+        let orig_dma = pt.l2_dma(2);
+        let orig_pt_pages = pt.pt_pages;
+        assert!(!orig_cpu.is_null());
+        assert_ne!(orig_dma, 0);
+        assert!(!pt.l2[2].as_ref().unwrap().borrowed);
+        assert!(!pt.l2[2].as_ref().unwrap().pinned);
+
+        /* Pass a distinct CPU virtual pointer aliasing the same physical L2 DMA address. */
+        let (alias_cpu, alias_dma) = crate::shim::dma_alloc(core::ptr::null_mut(), PAGE_SIZE)
+            .expect("alias scratch page");
+        assert_ne!(alias_cpu.cast::<u64>(), orig_cpu);
+
+        let adopted = pt
+            .adopt_l2(2, alias_cpu.cast::<u64>(), orig_dma, true)
+            .unwrap();
+        assert!(!adopted);
+        assert!(pt.take_freed_pt().is_empty());
+        assert_eq!(pt.pt_pages, orig_pt_pages);
+        assert_eq!(pt.l2_dma(2), orig_dma);
+        {
+            let e = pt.l2[2].as_ref().unwrap();
+            assert_eq!(e.cpu, orig_cpu);
+            assert!(!e.borrowed);
+            assert!(e.pinned);
+        }
+        assert_eq!(pt.lookup(va), encode_fw_pte(phys, PTE_FW_SHARED_RW));
+
+        /* Unmapping the leaf must keep the now-pinned L2 linked. */
+        assert_eq!(pt.clear_range(va, PG), 1);
+        assert!(!pt.reclaim_empty(va, PG));
+        assert_eq!(pt.l2_dma(2), orig_dma);
+        free_pt(&mut pt);
+        drop(pt);
+        crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, alias_cpu, alias_dma);
+    }
+
+    #[test]
+    fn test_adopt_l2_replace_defers_free_after_l1_update() {
+        use super::{L1_SHIFT, PTE_FW_SHARED_RW, PTE_TABLE};
+
+        let mut pt = PgTable::new(core::ptr::null_mut()).unwrap();
+        let va = (2u64 << L1_SHIFT) + 3 * PG;
+        let phys = 0x5000_0000u64;
+        assert!(pt.map_fw_range(va, phys, PG, PTE_FW_SHARED_RW).is_ok());
+
+        let old_cpu = pt.l2[2].as_ref().unwrap().cpu;
+        let old_dma = pt.l2_dma(2);
+        let l3_dma = pt.l3_dma_of(va);
+        let orig_pt_pages = pt.pt_pages;
+        assert_ne!(l3_dma, 0);
+
+        let (fw_cpu, fw_dma) = crate::shim::dma_alloc(core::ptr::null_mut(), PAGE_SIZE)
+            .expect("simulated firmware L2 page");
+        assert_ne!(fw_dma, old_dma);
+
+        /* Pre-populate an unrelated firmware L2 entry to verify migration preserves it. */
+        let fw_sentinel = 0x8_0000_0000u64 | PTE_VALID | PTE_TABLE;
+        // SAFETY: slot 7 is within the 16 KiB simulated L2 page.
+        unsafe { core::ptr::write_volatile(fw_cpu.cast::<u64>().add(7), fw_sentinel) };
+
+        let adopted = pt
+            .adopt_l2(2, fw_cpu.cast::<u64>(), fw_dma, true)
+            .unwrap();
+        assert!(adopted);
+        assert_eq!(pt.l2_dma(2), fw_dma);
+        assert_eq!(pt.pt_pages, orig_pt_pages - 1);
+        {
+            let e = pt.l2[2].as_ref().unwrap();
+            assert_eq!(e.cpu, fw_cpu.cast::<u64>());
+            assert!(e.borrowed);
+            assert!(e.pinned);
+        }
+
+        /* L1[2] must now point to the adopted L2 table before the old L2 is reclaimed. */
+        // SAFETY: `l1_cpu` has at least 4 entries.
+        let l1_desc = unsafe { core::ptr::read_volatile(pt.l1_cpu.add(2)) };
+        assert_eq!(l1_desc, (fw_dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE);
+
+        /* Host L3 entry was migrated and existing firmware slot 7 was preserved. */
+        assert_eq!(pt.l3_dma_of(va), l3_dma);
+        assert_eq!(pt.lookup(va), encode_fw_pte(phys, PTE_FW_SHARED_RW));
+        // SAFETY: slot 7 is within the 16 KiB simulated L2 page.
+        assert_eq!(
+            unsafe { core::ptr::read_volatile(fw_cpu.cast::<u64>().add(7)) },
+            fw_sentinel
+        );
+
+        /* Replaced host L2 page must be deferred on `freed_pt` (never freed inline before TLBI). */
+        let freed = pt.take_freed_pt();
+        assert_eq!(freed.len(), 1);
+        assert_eq!(freed[0], (old_cpu.cast::<u8>(), old_dma));
+
+        /* Re-adopting the same physical `fw_dma` via another CPU alias is a safe no-op. */
+        let (alias_cpu, alias_dma) = crate::shim::dma_alloc(core::ptr::null_mut(), PAGE_SIZE)
+            .expect("second alias page");
+        assert!(!pt
+            .adopt_l2(2, alias_cpu.cast::<u64>(), fw_dma, true)
+            .unwrap());
+        assert!(pt.take_freed_pt().is_empty());
+        assert_eq!(pt.l2[2].as_ref().unwrap().cpu, fw_cpu.cast::<u64>());
+
+        /* Simulate post-TLBI free of the retired host L2, then clean up borrowed L2 after drop. */
+        PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+        drop(pt);
+        crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, alias_cpu, alias_dma);
+        crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, fw_cpu, fw_dma);
+    }
+
+    #[test]
+    fn test_post_wake_adopt_published_roots_same_dma_and_replace() {
+        use super::{Uat, L1_SHIFT, PTE_FW_SHARED_RW, PTE_TABLE};
+
+        let spec = crate::chip::lookup_by_id(0x6050).expect("M5 Max PublishedRoots spec");
+        let uat = Uat::new(core::ptr::null_mut(), spec).expect("Uat::new");
+        let va = 2u64 << L1_SHIFT;
+        let phys = 0x6000_0000u64;
+
+        /* Case A: host maps into L1[2] before firmware publishes a separate root. */
+        assert!(uat
+            .map_kernel_fw_range(va, phys, PG, PTE_FW_SHARED_RW)
+            .is_ok());
+        let (host_cpu, host_dma) = {
+            let kpt = uat.kernel_pt.lock();
+            (kpt.l2[2].as_ref().unwrap().cpu, kpt.l2_dma(2))
+        };
+        assert_ne!(host_dma, 0);
+
+        let (roots, fw_l2) = uat.post_wake_adopt_published_roots().unwrap();
+        assert_eq!(fw_l2, host_dma);
+        assert_eq!(roots[2] & PTE_ADDR_MASK, host_dma);
+        assert!(uat.adopted_l2_remap.current().is_null());
+        {
+            let kpt = uat.kernel_pt.lock();
+            let e = kpt.l2[2].as_ref().unwrap();
+            assert_eq!(e.cpu, host_cpu);
+            assert!(!e.borrowed);
+            assert!(e.pinned);
+            assert_eq!(kpt.lookup(va), encode_fw_pte(phys, PTE_FW_SHARED_RW));
+        }
+
+        /* Case B: firmware overwrites L1[2] with a distinct L2 root; post-wake adopts it,
+         * migrates host entries, mirrors/TLBIs, and drains the retired host L2. */
+        let (fw_cpu, fw_dma) = crate::shim::dma_alloc(core::ptr::null_mut(), PAGE_SIZE)
+            .expect("simulated firmware L2");
+        assert_ne!(fw_dma, host_dma);
+        {
+            let kpt = uat.kernel_pt.lock();
+            // SAFETY: `l1_cpu` has at least 3 entries.
+            unsafe {
+                core::ptr::write_volatile(
+                    kpt.l1_cpu.add(2),
+                    (fw_dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE,
+                );
+            }
+        }
+
+        let (roots2, fw_l2_2) = uat.post_wake_adopt_published_roots().unwrap();
+        assert_eq!(fw_l2_2, fw_dma);
+        assert_eq!(roots2[2] & PTE_ADDR_MASK, fw_dma);
+        let first_remap = uat.adopted_l2_remap.current();
+        assert!(!first_remap.is_null());
+        {
+            let mut kpt = uat.kernel_pt.lock();
+            assert!(kpt.take_freed_pt().is_empty());
+            assert!(kpt.l2[2].as_ref().unwrap().borrowed);
+            assert!(kpt.l2[2].as_ref().unwrap().pinned);
+            assert_eq!(kpt.lookup(va), encode_fw_pte(phys, PTE_FW_SHARED_RW));
+        }
+
+        /* Calling post-wake adoption again for the same fw_dma keeps the existing remap intact. */
+        let (_, fw_l2_3) = uat.post_wake_adopt_published_roots().unwrap();
+        assert_eq!(fw_l2_3, fw_dma);
+        assert_eq!(uat.adopted_l2_remap.current(), first_remap);
+
+        drop(uat);
+        crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, fw_cpu, fw_dma);
+
+        /* Case C: firmware published L1[2] before an early RTKit map_kernel_fw_range;
+         * map_kernel_fw_range adopts firmware's root instead of overwriting l1_cpu[2]. */
+        let uat2 = Uat::new(core::ptr::null_mut(), spec).expect("Uat::new 2");
+        let (fw_cpu2, fw_dma2) = crate::shim::dma_alloc(core::ptr::null_mut(), PAGE_SIZE)
+            .expect("simulated firmware L2 2");
+        {
+            let kpt = uat2.kernel_pt.lock();
+            assert!(!kpt.has_l2(2));
+            // SAFETY: `l1_cpu` has at least 3 entries.
+            unsafe {
+                core::ptr::write_volatile(
+                    kpt.l1_cpu.add(2),
+                    (fw_dma2 & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE,
+                );
+            }
+        }
+        assert!(uat2
+            .map_kernel_fw_range(va, 0x7000_0000, PG, PTE_FW_SHARED_RW)
+            .is_ok());
+        {
+            let kpt = uat2.kernel_pt.lock();
+            assert_eq!(kpt.l2_dma(2), fw_dma2);
+            // SAFETY: `l1_cpu` has at least 3 entries.
+            let l1_desc = unsafe { core::ptr::read_volatile(kpt.l1_cpu.add(2)) };
+            assert_eq!(l1_desc & PTE_ADDR_MASK, fw_dma2);
+            assert_eq!(kpt.lookup(va), encode_fw_pte(0x7000_0000, PTE_FW_SHARED_RW));
+        }
+        drop(uat2);
+        crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, fw_cpu2, fw_dma2);
+    }
+
+    #[test]
+    fn test_uat_drop_order_pgtable_before_remaps() {
+        use super::{Uat, L1_SHIFT, PTE_FW_SHARED_RW, PTE_TABLE};
+        use core::sync::atomic::{AtomicU32, Ordering};
+
+        let spec = crate::chip::lookup_by_id(0x6050).expect("M5 Max PublishedRoots spec");
+        let uat = Uat::new(core::ptr::null_mut(), spec).expect("Uat::new");
+        let (fw_cpu, fw_dma) = crate::shim::dma_alloc(core::ptr::null_mut(), PAGE_SIZE)
+            .expect("simulated firmware L2");
+        {
+            let kpt = uat.kernel_pt.lock();
+            // SAFETY: `l1_cpu` has at least 3 entries.
+            unsafe {
+                core::ptr::write_volatile(
+                    kpt.l1_cpu.add(2),
+                    (fw_dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE,
+                );
+            }
+        }
+        let (_, fw_l2) = uat.post_wake_adopt_published_roots().unwrap();
+        assert_eq!(fw_l2, fw_dma);
+        assert!(!uat.adopted_l2_remap.current().is_null());
+
+        /* Populate a live L3 table under borrowed L1[2] so PgTable::drop reads entry.l3_dma(). */
+        let va = 2u64 << L1_SHIFT;
+        assert!(uat
+            .map_kernel_fw_range(va, 0x4000_0000, PG, PTE_FW_SHARED_RW)
+            .is_ok());
+
+        let kpt_seq = AtomicU32::new(0);
+        let klpt_seq = AtomicU32::new(0);
+        let remap_seq = AtomicU32::new(0);
+        uat.kernel_pt.lock().drop_seq = &raw const kpt_seq;
+        uat.kernel_lower_pt.lock().drop_seq = &raw const klpt_seq;
+        uat.adopted_l2_remap
+            .drop_seq
+            .store(&raw const remap_seq as usize as u64, Ordering::Release);
+
+        drop(uat);
+
+        let k = kpt_seq.load(Ordering::Acquire);
+        let kl = klpt_seq.load(Ordering::Acquire);
+        let r = remap_seq.load(Ordering::Acquire);
+        assert!(k > 0);
+        assert!(kl > k);
+        assert!(r > kl);
+
+        crate::shim::dma_free(core::ptr::null_mut(), PAGE_SIZE, fw_cpu, fw_dma);
+    }
+
+    #[test]
+    fn test_cont_pte_default_and_batched_bbm() {
+        use super::{
+            CONT_PAGES, CONT_SIZE, PTE_ADDR_MASK, PTE_ATTR_CACHED, PTE_ATTR_UNCACHED, PTE_CONT,
+            UAT_STAT_BBM_TLBI, UAT_STAT_CONT_BLOCKS, UAT_STAT_CONT_SPLITS, UAT_STAT_MISS_CONTIG,
+            UAT_STAT_MISS_PA_ALIGN,
+        };
+        const ATTR_MASK: u64 = 3 << 2;
+        let base_blocks = crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS);
+
+        /* Default module parameter (`force_cont == None`) must emit 2 MiB PTE_CONT blocks
+         * while keeping `< 2 MiB` writes into empty L3 tables on the non-cont fast path. */
+        let mut pt = PgTable::new_user(core::ptr::null_mut()).unwrap();
+        pt.native_gpu = true;
+        pt.live_asid = 1;
+
+        let va_small = 0x20_0000_0000u64;
+        assert!(pt.prepare(va_small, 4 * PG).is_ok());
+        pt.write_user(va_small, 4 * PG, VM_RW | VM_CA, |i| {
+            0x6000_0000 + (i as u64) * PG
+        });
+        assert_eq!(pt.cont_blocks, 0);
+        assert_eq!(pt.l3_mapped_of(va_small), 4);
+        assert_eq!(pt.lookup(va_small) & PTE_CONT, 0);
+        assert_eq!(pt.unmap_range(va_small, 4 * PG), 4);
+
+        /* Map 20 contiguous 2 MiB groups (40 MiB, spanning two L3 tables) with default config. */
+        let groups = 20u32;
+        let groups_u64 = u64::from(groups);
+        let span = groups_u64 * CONT_SIZE;
+        let va = 0x10_0000_0000u64;
+        let pa = 0x4000_0000u64;
+        let pa2 = 0x8000_0000u64;
+        assert!(pt.prepare(va, span).is_ok());
+        let tlbi_map = crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI);
+        pt.write_user(va, span, VM_RW | VM_CA, |i| pa + (i as u64) * PG);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), tlbi_map);
+        assert_eq!(pt.cont_blocks, groups);
+        assert_eq!(
+            crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS),
+            base_blocks + i64::from(groups)
+        );
+        assert!(!pt.take_need_full_tlbi());
+
+        /* Batched multi-L3 reprot_user (keeping caching) across all 20 groups must issue 1 BBM
+         * TLBI, preserve PTE_CONT, and avoid a second full-ASID TLBI when live_asid != 0. */
+        let tlbi0 = crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI);
+        assert_eq!(
+            pt.reprot_user(va, span, VM_RO | VM_CA),
+            groups_u64 * CONT_PAGES as u64
+        );
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), tlbi0 + 1);
+        assert_eq!(pt.cont_blocks, groups);
+        assert!(!pt.take_need_full_tlbi());
+        assert_ne!(pt.lookup(va) & PTE_CONT, 0);
+        assert_ne!(pt.lookup(va + (groups_u64 - 1) * CONT_SIZE) & PTE_CONT, 0);
+        assert_eq!(
+            pt.lookup(va + (groups_u64 - 1) * CONT_SIZE) & ATTR_MASK,
+            PTE_ATTR_CACHED
+        );
+
+        /* Batched overwrite of 4 live PTE_CONT groups in one L3 issues 1 BBM TLBI, not 4. */
+        let tlbi1 = crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI);
+        pt.write_user(va, 4 * CONT_SIZE, VM_RW | VM_CA, |i| pa2 + (i as u64) * PG);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), tlbi1 + 1);
+        assert_eq!(pt.cont_blocks, groups);
+        assert_eq!(pt.l3_mapped_of(va), PT_ENTRIES as u16);
+        assert_ne!(pt.lookup(va) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, pa2);
+        assert_eq!(pt.lookup(va + 3 * CONT_SIZE) & PTE_ADDR_MASK, pa2 + 3 * CONT_SIZE);
+        assert!(!pt.take_need_full_tlbi());
+
+        /* Mixed range: leading partial (group 0) + 2 whole groups (1, 2) + trailing partial
+         * (group 3) splits only groups 0 and 3 and batches groups 1 and 2 behind 1 BBM TLBI,
+         * dropping PTE_CONT on all 4 downgraded groups. */
+        let splits0 = crate::shim::uat_stat_get(UAT_STAT_CONT_SPLITS);
+        let tlbi2 = crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI);
+        let mixed_va = va + (CONT_PAGES as u64 - 2) * PG;
+        let mixed_pages = 2 + 2 * CONT_PAGES as u64 + 3;
+        assert_eq!(pt.downgrade_cached_range(mixed_va, mixed_pages * PG), mixed_pages);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_CONT_SPLITS), splits0 + 2);
+        /* 2 splits (groups 0 and 3) + 1 batched BBM TLBI (groups 1 and 2) = 3 total. */
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), tlbi2 + 3);
+        assert_eq!(pt.cont_blocks, groups - 4);
+        assert!(!pt.take_need_full_tlbi());
+        assert_eq!(pt.lookup(va) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va) & ATTR_MASK, PTE_ATTR_CACHED);
+        assert_eq!(pt.lookup(mixed_va) & ATTR_MASK, PTE_ATTR_UNCACHED);
+        assert_eq!(pt.lookup(va + CONT_SIZE) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va + CONT_SIZE) & ATTR_MASK, PTE_ATTR_UNCACHED);
+        assert_eq!(pt.lookup(va + 2 * CONT_SIZE) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va + 2 * CONT_SIZE) & ATTR_MASK, PTE_ATTR_UNCACHED);
+        assert_eq!(pt.lookup(va + 3 * CONT_SIZE) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va + 3 * CONT_SIZE + 2 * PG) & ATTR_MASK, PTE_ATTR_UNCACHED);
+        assert_eq!(pt.lookup(va + 3 * CONT_SIZE + 3 * PG) & ATTR_MASK, PTE_ATTR_CACHED);
+
+        /* Overwriting existing non-PTE_CONT valid PTEs with PA-misaligned (!is_cont) pages or
+         * repeated single-page scratch mappings must issue 0 BBM TLBIs, and repeated single-page
+         * mappings must not inflate PA-align / contiguity miss counters. */
+        let tlbi_noncont = crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI);
+        let pa_miss0 = crate::shim::uat_stat_get(UAT_STAT_MISS_PA_ALIGN);
+        let contig_miss0 = crate::shim::uat_stat_get(UAT_STAT_MISS_CONTIG);
+        pt.write_user(va + CONT_SIZE, CONT_SIZE, VM_RW, |i| {
+            pa + PG + (i as u64) * PG
+        });
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), tlbi_noncont);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_MISS_PA_ALIGN), pa_miss0 + 1);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_MISS_CONTIG), contig_miss0);
+
+        pt.write_user(va + 2 * CONT_SIZE, CONT_SIZE, VM_RW, |_| pa + PG);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), tlbi_noncont);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_MISS_PA_ALIGN), pa_miss0 + 1);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_MISS_CONTIG), contig_miss0);
+
+        /* Promoting existing valid 16 KiB PTEs to 2 MiB PTE_CONT must still issue 1 BBM TLBI. */
+        pt.write_user(va + CONT_SIZE, CONT_SIZE, VM_RW | VM_CA, |i| {
+            pa + (i as u64) * PG
+        });
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), tlbi_noncont + 1);
+        assert_ne!(pt.lookup(va + CONT_SIZE) & PTE_CONT, 0);
+        assert_eq!(pt.cont_blocks, groups - 3);
+
+        /* Batched multi-L3 downgrade_cached_range across the remaining 16 cached PTE_CONT groups
+         * issues 1 BBM TLBI, drops PTE_CONT, and leaves clear_range without a full-ASID TLBI. */
+        let tlbi3 = crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI);
+        assert_eq!(
+            pt.downgrade_cached_range(va + 4 * CONT_SIZE, (groups_u64 - 4) * CONT_SIZE),
+            (groups_u64 - 4) * CONT_PAGES as u64
+        );
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), tlbi3 + 1);
+        assert_eq!(pt.cont_blocks, 1);
+        assert!(!pt.take_need_full_tlbi());
+        assert_eq!(pt.lookup(va + 4 * CONT_SIZE) & PTE_CONT, 0);
+        assert_eq!(
+            pt.lookup(va + (groups_u64 - 1) * CONT_SIZE) & ATTR_MASK,
+            PTE_ATTR_UNCACHED
+        );
+        assert_eq!(
+            pt.clear_range(va + 4 * CONT_SIZE, (groups_u64 - 4) * CONT_SIZE),
+            (groups_u64 - 4) * CONT_PAGES as u64
+        );
+        assert!(!pt.take_need_full_tlbi());
+
+        /* Batched overwrite of live PTE_CONT groups with force_cont=false clears PTE_CONT
+         * in 1 TLBI. */
+        pt.write_user(va + 4 * CONT_SIZE, 2 * CONT_SIZE, VM_RW | VM_CA, |i| {
+            pa + (i as u64) * PG
+        });
+        assert_eq!(pt.cont_blocks, 3);
+        pt.force_cont = Some(false);
+        let tlbi4 = crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI);
+        pt.write_user(va + 4 * CONT_SIZE, 2 * CONT_SIZE, VM_RW, |i| {
+            pa2 + (i as u64) * PG
+        });
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), tlbi4 + 1);
+        assert_eq!(pt.cont_blocks, 1);
+        assert_eq!(pt.lookup(va + 4 * CONT_SIZE) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va + 5 * CONT_SIZE) & PTE_CONT, 0);
+
+        /* Whole-group clear on remaining live PTE_CONT group must still set need_full_tlbi. */
+        assert_eq!(pt.clear_range(va + CONT_SIZE, CONT_SIZE), CONT_PAGES as u64);
+        assert!(pt.take_need_full_tlbi());
+        assert_eq!(pt.cont_blocks, 0);
+        assert_eq!(pt.unmap_range(va, span), 5 * CONT_PAGES as u64);
+        assert_eq!(
+            crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS),
+            base_blocks
+        );
+        free_pt(&mut pt);
+    }
+
+    #[test]
+    fn test_cont_pte_allow_cont_policy() {
+        use super::{
+            CONT_PAGES, CONT_SIZE, PTE_ADDR_MASK, PTE_CONT, UAT_STAT_BBM_TLBI,
+            UAT_STAT_CONT_BLOCKS, UAT_STAT_CONT_SPLITS, UAT_STAT_MISS_ALIGN, UAT_STAT_MISS_CONTIG,
+            UAT_STAT_MISS_PA_ALIGN,
+        };
+        let base_blocks = crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS);
+        let mut pt = PgTable::new_user(core::ptr::null_mut()).unwrap();
+        pt.native_gpu = true;
+        pt.live_asid = 3;
+
+        let va = 0x24_0000_0000u64;
+        let pa = 0x8_0000_0000u64;
+        let pa2 = 0x9_0000_0000u64;
+        let scratch = 0xa_0000_4000u64;
+        pt.prepare(va, 2 * CONT_SIZE).unwrap();
+
+        /* 1. Sparse / VM_BIND path (`allow_cont = false`) never forms PTE_CONT even on
+         *    2 MiB-aligned contiguous physical memory, and never increments miss counters. */
+        let miss_pa0 = crate::shim::uat_stat_get(UAT_STAT_MISS_PA_ALIGN);
+        let miss_cg0 = crate::shim::uat_stat_get(UAT_STAT_MISS_CONTIG);
+        let miss_al0 = crate::shim::uat_stat_get(UAT_STAT_MISS_ALIGN);
+        let tlbi0 = crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI);
+        let splits0 = crate::shim::uat_stat_get(UAT_STAT_CONT_SPLITS);
+        pt.write_user_with_cont(va, 2 * CONT_SIZE, VM_RW | VM_CA, false, |i| {
+            pa + (i as u64) * PG
+        });
+        assert_eq!(pt.cont_blocks, 0);
+        assert_eq!(pt.lookup(va) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va + CONT_SIZE) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, pa);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS), base_blocks);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_MISS_PA_ALIGN), miss_pa0);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_MISS_CONTIG), miss_cg0);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_MISS_ALIGN), miss_al0);
+
+        /* Partial 64 KiB (4-page) tile rebind inside that 2 MiB sparse mapping touches zero
+         * neighbour entries and issues zero BBM splits / TLBIs. */
+        assert_eq!(pt.clear_range(va + 4 * PG, 4 * PG), 4);
+        pt.write_user_with_cont(va + 4 * PG, 4 * PG, VM_RW | VM_CA, false, |i| {
+            pa2 + (i as u64) * PG
+        });
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_CONT_SPLITS), splits0);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), tlbi0);
+        assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, pa);
+        assert_eq!(pt.lookup(va + 3 * PG) & PTE_ADDR_MASK, pa + 3 * PG);
+        assert_eq!(pt.lookup(va + 4 * PG) & PTE_ADDR_MASK, pa2);
+        assert_eq!(pt.lookup(va + 8 * PG) & PTE_ADDR_MASK, pa + 8 * PG);
+        assert_eq!(pt.clear_range(va, 2 * CONT_SIZE), 2 * CONT_PAGES as u64);
+
+        /* 2. Whole-BO BIND_ON_CREATE (`allow_cont = true`) forms 2 MiB PTE_CONT groups, and an
+         *    `allow_cont = false` overwrite (e.g. evict_user_mappings_to_scratch on an uncached
+         *    mapping) still runs batched BBM before replacing them with 16 KiB scratch leaves. */
+        pt.write_user_with_cont(va, 2 * CONT_SIZE, VM_RW, true, |i| pa + (i as u64) * PG);
+        assert_eq!(pt.cont_blocks, 2);
+        assert_ne!(pt.lookup(va) & PTE_CONT, 0);
+        assert_ne!(pt.lookup(va + CONT_SIZE) & PTE_CONT, 0);
+
+        let tlbi1 = crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI);
+        let miss_pa1 = crate::shim::uat_stat_get(UAT_STAT_MISS_PA_ALIGN);
+        pt.write_user_with_cont(va, 2 * CONT_SIZE, VM_RW, false, |_| scratch);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), tlbi1 + 1);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_MISS_PA_ALIGN), miss_pa1);
+        assert_eq!(pt.cont_blocks, 0);
+        assert_eq!(pt.lookup(va) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, scratch);
+        assert_eq!(pt.lookup(va + CONT_SIZE) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va + CONT_SIZE) & PTE_ADDR_MASK, scratch);
+
+        /* 3. Partial `allow_cont = false` overwrite of a live PTE_CONT group still splits via BBM
+         *    and leaves neighbours valid on 16 KiB entries. */
+        assert_eq!(pt.clear_range(va, 2 * CONT_SIZE), 2 * CONT_PAGES as u64);
+        pt.write_user_with_cont(va, CONT_SIZE, VM_RW, true, |i| pa + (i as u64) * PG);
+        assert_eq!(pt.cont_blocks, 1);
+        let tlbi2 = crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI);
+        let splits2 = crate::shim::uat_stat_get(UAT_STAT_CONT_SPLITS);
+        pt.write_user_with_cont(va + 4 * PG, 4 * PG, VM_RW, false, |i| {
+            pa2 + (i as u64) * PG
+        });
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_CONT_SPLITS), splits2 + 1);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_BBM_TLBI), tlbi2 + 1);
+        assert_eq!(pt.cont_blocks, 0);
+        assert_eq!(pt.lookup(va) & PTE_CONT, 0);
+        assert_eq!(pt.lookup(va) & PTE_ADDR_MASK, pa);
+        assert_eq!(pt.lookup(va + 4 * PG) & PTE_ADDR_MASK, pa2);
+        assert_eq!(pt.lookup(va + 8 * PG) & PTE_ADDR_MASK, pa + 8 * PG);
+
+        assert_eq!(pt.unmap_range(va, 2 * CONT_SIZE), CONT_PAGES as u64);
+        assert_eq!(crate::shim::uat_stat_get(UAT_STAT_CONT_BLOCKS), base_blocks);
+        free_pt(&mut pt);
     }
 }

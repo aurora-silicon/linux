@@ -62,6 +62,8 @@ struct device { struct apple_dcp *d; };
 static int invalidations, cancellations, disables; static bool firmware;
 static void *dev_get_drvdata(struct device *v) { return v->d; }
 static bool pm_suspend_via_firmware(void) { return firmware; }
+static bool managed;
+static bool apple_sleep_v27_managed(struct device *dev) { return managed; }
 static bool dcp_v27_sleep_selected(struct apple_dcp *d) { return d->v27; }
 static bool dcp_v27_early_selected(struct apple_dcp *d) { return d->early; }
 static int dpms_prepares, dpms_deep; /* calls, last deep argument */
@@ -85,6 +87,8 @@ int main(void) {
  firmware=false; assert(dcp_platform_prepare(&dev)==42 && dpms_prepares==n+2 && !dpms_deep && invalidations==1);
  d.early=false; firmware=true; assert(dcp_platform_prepare(&dev)==42 && dpms_prepares==n+3 && !dpms_deep);
  d.v27=true; assert(dcp_platform_prepare(&dev)==0 && dpms_prepares==n+4 && dpms_deep && invalidations==2);
+ firmware=false; managed=true;
+ assert(dcp_platform_prepare(&dev)==0 && dpms_prepares==n+5 && dpms_deep && invalidations==3);
 }
 '''
 for label, body, negative in [('prepare', prefix, False),
@@ -94,7 +98,7 @@ for label, body, negative in [('prepare', prefix, False),
                               ('prepare-late-only-dpms', prefix.replace('dcp_v27_dpms_prepare(dcp, deep_v27 || early)', 'dcp_v27_dpms_prepare(dcp, deep_v27)'), True)]:
     run(label, pre + body + '\nreturn 42;\n}\n' + tests, negative)
 
-sleep = (A / 'dcp-v27-sleep.inc').read_text()
+sleep = (A / 'dcp-v27-sleep.c').read_text()
 endpoints = re.search(r'static const u8 v27_sleep_endpoints\[\] = \{.*?\};\n', sleep, re.S)[0]
 check = function(sleep, 'dcp_v27_sleep_endpoints_check')
 opener = function(sleep, 'dcp_v27_sleep_endpoints_open')

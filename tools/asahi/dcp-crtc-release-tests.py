@@ -9,7 +9,9 @@ import sys
 
 APPLE = Path(__file__).resolve().parents[2] / 'drivers/gpu/drm/apple'
 src = {f: (APPLE / f).read_text()
-       for f in ('apple_drv.c', 'dcp.c', 'dcp-fabric.c', 'dcp-relink.h', 'dcp-fabric-effects.h', 'iomfb.c')}
+       for f in ('apple_drv.c', 'dcp.c', 'dcp-ext-link.c', 'dcp-fabric.c',
+                 'dcp-fabric-route.c', 'dcp-fabric-tunnel.c', 'dcp-fabric-hdmi.c',
+                 'dcp-fabric-pm.c', 'dcp-relink.h', 'dcp-fabric-effects.h', 'iomfb.c')}
 
 
 def function(f, name):
@@ -31,21 +33,22 @@ if '--keep-on-unplug' in sys.argv:
     mutate('dcp.c', 'return dcp_dptx_drop_oob(pdev, port, true);',
            'return dcp_dptx_drop_oob(pdev, port, false);')
 if '--release-on-sleep' in sys.argv:
-    mutate('dcp-fabric.c', '\t\tif (READ_ONCE(dcp_fabric_sleeping))\n', '\t\tif (false)\n')
+    mutate('dcp-fabric-tunnel.c', '\t\tif (READ_ONCE(dcp_fabric_sleeping))\n', '\t\tif (false)\n')
 if '--release-at-prepare' in sys.argv:
-    mutate('dcp-fabric.c', '\t\tif (READ_ONCE(dcp_fabric_sleeping))\n',
+    mutate('dcp-fabric-tunnel.c', '\t\tif (READ_ONCE(dcp_fabric_sleeping))\n',
            '\t\tif (pm_suspend_target_state != PM_SUSPEND_ON)\n')
 if '--keep-after-sleep' in sys.argv:
-    mutate('dcp-fabric.c', 'WRITE_ONCE(dcp_fabric_sleeping, false);', '')
+    mutate('dcp-fabric-pm.c', 'WRITE_ONCE(dcp_fabric_sleeping, false);', '')
 if '--keep-on-safe' in sys.argv:
     # The call in the port's SAFE state: the first of the fabric's unplug calls.
-    src['dcp-fabric.c'] = src['dcp-fabric.c'].replace('dcp_dptx_unplug_oob(', 'dcp_dptx_disconnect_oob(', 1)
+    src['dcp-fabric-route.c'] = src['dcp-fabric-route.c'].replace('dcp_dptx_unplug_oob(', 'dcp_dptx_disconnect_oob(', 1)
 if '--ignore-replug' in sys.argv:
     mutate('iomfb.c', "\t      READ_ONCE(dcp->typec_cable_connected)) && conn->state)",
            "\t      false) && conn->state)")
 
 # Who ends a display (its CRTC is released) and who only its link. A new caller has to choose.
-ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_unplug', 'dcp_typec_route_prepare', 'dcp_typec_route_apply',
+ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_unplug', 'dcp_typec_route_prepare',
+        'dcp_typec_hpd_low_locked', 'dcp_typec_route_apply',
         'dcp_hybrid_work', 'dcp_tb_release_locked', 'dcp_typec_pipeline_changed'}
 KEEPS = {'dcp_dptx_sink_irq', 'dcp_sink_irq_drop', 'dcp_link_recovery_work', 'dcp_typec_relink_work',
          'dcp_typec_move_starved_locked', 'dcp_typec_move_off_hybrid_locked',
@@ -67,7 +70,7 @@ for f, text in src.items():
 
 # The port drivers' notifiers take tunnels down at PREPARE: this one has to come first.
 if not re.search(r'dcp_fabric_pm_nb = \{\s*\.notifier_call = dcp_fabric_pm_notify,\s*\.priority = INT_MAX,',
-                 src['dcp-fabric.c']):
+                 src['dcp-fabric-pm.c']):
     print('FAIL line 0: dcp_fabric_pm_nb does not come first', file=sys.stderr)
     sys.exit(1)
 
@@ -124,6 +127,8 @@ struct notifier_block { int unused; };
 static bool dcp_fabric_sleeping;
 
 struct device { int unused; };
+static bool router_teardown;
+static bool apple_sleep_v27_router_teardown(struct device *dev) { return router_teardown; }
 struct apple_dcp;
 struct platform_device { struct device dev; struct apple_dcp *dcp; };
 struct work_struct { bool pending; };
@@ -347,10 +352,10 @@ static void dcp_external_retry(struct apple_dcp *d, const char *why, int err, in
 dcp_src = src['dcp.c']
 body += dcp_src[dcp_src.index('static int dcp_sink_irq_forward('):
                 dcp_src.index('};', dcp_src.index('static const struct dcp_fabric_sink_irq_ops dcp_sink_irq_ops')) + 2]
-for f, name in (('dcp.c', sink_irq), ('dcp.c', 'dcp_link_recovery_work'),
+for f, name in (('dcp.c', sink_irq), ('dcp-ext-link.c', 'dcp_link_recovery_work'),
                 ('dcp.c', 'dcp_typec_relink_work'),
-                ('dcp-fabric.c', 'dcp_fabric_pm_notify'),
-                ('dcp-fabric.c', 'dcp_tb_release_locked'),
+                ('dcp-fabric-pm.c', 'dcp_fabric_pm_notify'),
+                ('dcp-fabric-tunnel.c', 'dcp_tb_release_locked'),
                 ('apple_drv.c', 'apple_connector_oob_hotplug')):
     body += function(f, name) + '\n'
 # One translation unit: the exported ones are static here.
@@ -446,6 +451,14 @@ int main(void)
 	reset(); port.slots[0] = &route; dcp_fabric_pm_notify(NULL, PM_SUSPEND_PREPARE, NULL);
 	check("one taken down at a system sleep's PREPARE keeps it",
 	      !dcp_tb_release_locked(&port, 0) && !con.release_crtc_wq.pending && !releases);
+	/* Managed router teardown precedes setting the target sleep state. */
+	reset(); port.slots[0] = &route; dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp_fabric_pm_notify(NULL, PM_SUSPEND_PREPARE, NULL);
+	router_teardown = true;
+	check("a managed teardown marks the tunnel for restore and keeps the CRTC",
+	      !dcp_tb_release_locked(&port, 0) && dcp.sleep_v27_torn &&
+	      !con.release_crtc_wq.pending && !releases);
+	router_teardown = false;
 	/* A router that sleeps in place: from its device's suspend. */
 	reset(); port.slots[0] = &route; dcp_fabric_pm_notify(NULL, PM_SUSPEND_PREPARE, NULL);
 	pm_suspend_target_state = PM_SUSPEND_MEM;

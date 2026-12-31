@@ -358,7 +358,7 @@ def main() -> int:
         function(dcp_src, r"^static bool dcp_coproc_running\([^\n]*\n\{"),
         function(dcp_src, r"^static bool dcp_unbind_wakes_ext_idle\([^\n]*\n\{"),
         function(dcp_src, r"^static void dcp_rtkit_free\([^\n]*\n\{"),
-        function(dcp_src, r"^static void dcp_release_rtkit\([^\n]*\n\{"),
+        function(dcp_src, r"^void dcp_release_rtkit\([^\n]*\n\{"),
         function(iomfb_src, r"^void DCP_FW_NAME\(iomfb_shutdown\)\([^\n]*\n\{"),
     ])
 

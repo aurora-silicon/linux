@@ -123,13 +123,6 @@ int dcp_tunnel_crossbar_up(struct apple_dcp *dcp, u32 unit);
 int dcp_tunnel_crossbar_down(struct apple_dcp *dcp, u32 unit);
 int dcp_direct_crossbar_link(struct apple_dcp *dcp, bool up);
 int dcp_dpxbar_link(struct mux_control *mux, bool up);
-/*
- * T6030 ATC PHY: keep the source owning the pixel clock across rate changes
- * and stop (linux/soc/apple/dp-tunnel.h, 170-usb). Declared here until that
- * header has it; called through symbol_get() only.
- */
-int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
-				    unsigned int dpin, u8 rate);
 int dcp_tunnel_set_rate(struct apple_dcp *dcp, struct phy *phy, u32 unit,
 			u32 link_rate);
 int dcp_tunnel_dpin_activate(struct apple_dcp *dcp, u32 unit, bool active);
@@ -194,7 +187,7 @@ int dcp_pmp_entry_request(const struct device_node *entry, bool on);
 #endif
 void dcp_fabric_hdmi_resume(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_reinit(struct apple_dcp *dcp, const char *why);
-void dcp_fabric_hdmi_retry(struct apple_dcp *dcp);
+int dcp_fabric_hdmi_retry(struct apple_dcp *dcp);
 void dcp_dp2hdmi_record_edge(struct apple_dcp *dcp);
 bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_converter_sleep_off(struct apple_dcp *dcp);
