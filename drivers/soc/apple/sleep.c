@@ -2272,7 +2272,7 @@ static int sleep_apcie_perst_index(const struct apple_sleep *s, unsigned int pin
 {
 	unsigned int i;
 
-	if (!s->soc->apcie_ports_host || !s->apcie_ports_unowned ||
+	if (!s->soc || !s->soc->apcie_ports_host || !s->apcie_ports_unowned ||
 	    !READ_ONCE(apcie_ports_host_owned))
 		return -1;
 	for (i = 0; i < s->napcie_ports; i++)
