@@ -1445,6 +1445,12 @@ impl VmInner {
             return;
         }
 
+        self.tlbi_published_contexts(iova, size);
+    }
+
+    /// Invalidate a VA range in every TTBAT context that names this Vm's root as its lower half,
+    /// including legacy G13/G14 handoff roots whose ordinary paths flush the bound slot instead.
+    pub(super) fn tlbi_published_contexts(&self, iova: u64, size: usize) {
         let contexts = self
             .uat_inner
             .lock()

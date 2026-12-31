@@ -943,13 +943,13 @@ impl Vm {
                 let end = map.addr.checked_add(map.range).ok_or(EOVERFLOW)?;
                 let _mutation = inner.mapping_mutation();
                 inner.page_table.discard_partial_map(map.addr..end)?;
-                inner.tlbi_contexts_naming_root(map.addr, map.range as usize);
+                inner.tlbi_published_contexts(map.addr, map.range as usize);
                 let prot = map.inner.prot.ok_or(EINVAL)?;
                 if super::is_sparse_tile(map.flags) {
                     // A tile fill has no GEM pages to restore: reinstall it.
                     let _change = inner.mapping_mutation();
                     inner.map_sparse_tile(map.addr..end, prot)?;
-                    inner.tlbi_contexts_naming_root(map.addr, map.range as usize);
+                    inner.tlbi_published_contexts(map.addr, map.range as usize);
                     inner.set_invalidated(map.addr, map.range, false)?;
                     return Ok(());
                 }
@@ -992,7 +992,7 @@ impl Vm {
                 // physical SG segment. Keep the preceding break-before-make
                 // invalidation; the error path clears and flushes the entire
                 // range if any map operation (including a partial one) fails.
-                inner.tlbi_contexts_naming_root(map.addr, map.range as usize);
+                inner.tlbi_published_contexts(map.addr, map.range as usize);
                 inner.set_invalidated(map.addr, map.range, false)?;
 
                 Ok(())
@@ -1006,7 +1006,7 @@ impl Vm {
                 let end = map.addr.checked_add(map.range).ok_or(EOVERFLOW)?;
                 let _mutation = inner.mapping_mutation();
                 inner.page_table.discard_partial_map(map.addr..end)?;
-                inner.tlbi_contexts_naming_root(map.addr, map.range as usize);
+                inner.tlbi_published_contexts(map.addr, map.range as usize);
                 return Err(error);
             }
         }
