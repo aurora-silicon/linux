@@ -251,6 +251,44 @@ mod render_overlap_tests {
             assert_eq!(parked.retire_hardirq(u64::from(at.wrapping_add(1) & 0xff_ffff), 0), 1);
         }
     }
+    /// What others keep of a queue, its render marks, WorkNode leases and firmware waits, goes by
+    /// its own stamps and fences, which a park leaves as they are.
+    #[test]
+    fn test_parked_queue_settles_for_others() {
+        let slot =
+            Arc::pin_init(StampSlot::new_with_base(1, 40, core::ptr::null_mut()), GFP_KERNEL)
+                .unwrap();
+        let (comp, retired) = (1u32.to_le(), || [slot.retired_lockless(), u64::MAX]);
+        let (mut log, mut wns) = (RenderLog::new().unwrap(), crate::vm::WnTable::new());
+        let (mut waits, mut wn_next) = (FwWaits::new(), 0x40u32);
+        /* One render before the park and one after it, on a graph that is far behind. */
+        for seq in [1u64, 2] {
+            let (fence, stamp) = slot.push(false).unwrap();
+            log.note(RenderMark { seq, kick: seq * 0x100, stamp, pair: 0, initbm: false });
+            let (idx, _) = wns.claim_for(1, &mut wn_next).unwrap();
+            wns.set_lease_for_test(idx, crate::vm::WnLease {
+                slot: core::ptr::from_ref(&*slot), stamp, comp: core::ptr::from_ref(&comp),
+                min_comp: 1, open: false,
+            });
+            fence::export_source(&fence, fence::FwSource {
+                qid: 70, ts: seq, render: true, vm: 7, gen: 1, has_host_ts: false,
+            });
+            assert!(waits.adopt(&fence, 7, false));
+            let (other, _) = wns.claim_for(1, &mut wn_next).unwrap();
+            assert!(wns.has_lease_for_test(idx) && waits.settled(true, 0, 1));
+            assert!(waits.has_pending());
+            assert_eq!(log.latest_pair(seq, retired()), Some(0));
+
+            assert_eq!(slot.retire_hardirq(stamp, 1), 1);
+            assert!(carry_stamp(&slot, 7, &[]));
+            wns.release(other);
+            let (other, _) = wns.claim_for(1, &mut wn_next).unwrap();
+            wns.release(other);
+            assert!(!wns.has_lease_for_test(idx) && waits.settled(true, 0, 1));
+            assert!(!waits.has_pending());
+            assert_eq!(log.latest_pair(seq, retired()), None);
+        }
+    }
     #[test]
     fn test_context_gives_back_qids() {
         let qids = CtxQids::new();
