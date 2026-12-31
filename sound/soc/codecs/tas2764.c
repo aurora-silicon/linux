@@ -832,6 +832,10 @@ static int tas2764_mute(struct snd_soc_dai *dai, int mute, int direction)
 		mutex_lock(&group->lock);
 
 	if (!mute) {
+		if (tas2764_amp_off(tas2764)) {
+			ret = -EIO;
+			goto out_unlock;
+		}
 		/* A mute's ramp-down still running is waited out before unmute */
 		tas2764_wait_ramp(tas2764);
 

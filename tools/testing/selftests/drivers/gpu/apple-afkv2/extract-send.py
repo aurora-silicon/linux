@@ -9,7 +9,12 @@ import pathlib
 import re
 import sys
 
-source = pathlib.Path(sys.argv[1]).read_text()
+source_path = pathlib.Path(sys.argv[1])
+source = source_path.read_text()
+for unit in ("afk-compact.c", "afk-epic.c", "afk-cmd.c"):
+    sibling = source_path.with_name(unit)
+    if sibling.exists():
+        source += "\n" + sibling.read_text()
 
 
 header = pathlib.Path(sys.argv[1]).with_name("afk.h").read_text()
@@ -27,6 +32,8 @@ def header_inline(name):
 
 
 def function(pattern, what):
+    if pattern.startswith("static "):
+        pattern = r"(?:static |VISIBLE_IF_KUNIT )?" + pattern[len("static "):]
     match = re.search(r"^" + pattern + r"\([^;]*?\)\n\{", source, re.M)
     if not match:
         raise RuntimeError("production " + what + " not found")
@@ -34,7 +41,7 @@ def function(pattern, what):
     while depth:
         depth += (source[end] == "{") - (source[end] == "}")
         end += 1
-    return source[match.start():end] + "\n"
+    return re.sub(r"^VISIBLE_IF_KUNIT ", "", source[match.start():end]) + "\n"
 
 
 prefix = r'''
@@ -81,6 +88,7 @@ struct epic_service_call {
 #endif
 #define spin_lock(l) do { assert(!*(l)); *(l)=1; } while(0)
 #define spin_unlock(l) do { assert(*(l)); *(l)=0; } while(0)
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define spin_lock_irqsave(l,f) do { assert(!*(l)); *(l)=1; (f)=0; } while(0)
 #define spin_unlock_irqrestore(l,f) do { assert(*(l)); *(l)=0; (void)(f); } while(0)
 #define mutex_lock(l) do { assert(!*(l)); *(l)=1; } while(0)
@@ -844,6 +852,7 @@ bodies = [function(r"static void afk_ticket_set", "ticket record"),
           function(r"static int afk_send_command_common", "command sender"),
           function(r"static int afk_send_command_timeout_len", "length-aware sender"),
           function(r"static int afk_send_command_ticket", "ticketed sender"),
+          function(r"int afk_send_command_with_reply_len_timeout", "legacy reply-length timeout sender"),
           function(r"int afk_send_command_with_reply_len", "legacy reply-length sender"),
           function(r"static void afk_recv_handle_reply", "reply completer")]
 ticket = re.sub(r"^#include.*\n", "", pathlib.Path(sys.argv[1]).with_name("afk-ticket.h").read_text(), flags=re.M)

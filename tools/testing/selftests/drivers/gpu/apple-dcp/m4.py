@@ -1290,7 +1290,8 @@ struct iomfb_m4 {
     struct dcp_m4_runtime *runtime;
     struct delayed_work backlight_work;
     bool bl_enable_resend;
-    ktime_t last_flip;
+    ktime_t last_flip,level_sent,frame_sent;
+    bool may_hold_level;
     bool external;
     u64 ctm[9];
     bool ctm_set,ctm_pending;
@@ -1392,6 +1393,7 @@ static int iomfb_m4_power_ungate(struct iomfb_m4 *dcp)
 static int iomfb_m4_check_frame(const struct dcp_m4_frame *f)
 { return dcp_m4_frame_check(f); }
 static unsigned order,failure,publications;
+static s64 swap_ns; /* how long a swap takes */
 static u32 carried_nits;
 static bool carried_brightness;
 static __attribute__((unused)) bool carried_edr_scale_flag,carried_edr_headroom_flag;
@@ -1421,6 +1423,7 @@ static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
     struct dcp_m4_swap_state swap={0};
     u32 before=r->dcp->owner->backlight.state.actual_q16;
     assert(r->dcp->lock==1);
+    clock_ns+=swap_ns;
     event('S');
     if (!r->dcp->owner->output_edr && !r->dcp->owner->edr_hm && !r->dcp->owner->edr_sent)
         assert(!edr);
@@ -1457,6 +1460,7 @@ static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
 }
 ''' + functions + '\n' + bl_wait + '\n' + '\n'.join(block(backend, name) for name in (
         'static int dcp_m4_runtime_backlight_enable(',
+        'static bool iomfb_m4_hold_level(',
         'static int iomfb_m4_swap(', 'static s64 iomfb_m4_adapt_clamp(',
         'static void iomfb_m4_matrix_lost(', 'static void iomfb_m4_panel_power_off(',
         'static void iomfb_m4_matrix(', 'static int iomfb_m4_send_matrix(',
@@ -1857,6 +1861,152 @@ int main(void)
     (void)cache_kicks; (void)carried_nits; (void)carried_brightness;
 
     puts("PASS panel_adaptation format, clamping, idle no-op, gated deferral, P->M->S wake, and error handling");
+    return 0;
+}
+'''
+
+
+def backlight_cadence(root):
+    """A changing level must not keep 60 fps content at 30 fps, and still lands."""
+    return backend(root) + r'''
+#define MS 1000000LL
+static struct drm_format_info fmt = {.format = DRM_FORMAT_XRGB8888, .num_planes = 1};
+static struct drm_framebuffer fb = {.format = &fmt, .width = 2560, .height = 1664,
+                                    .pitches = {10240}, .refs = 1};
+static struct apple_dcp owner;
+static struct iomfb_m4 dcp = {.owner = &owner};
+static struct dcp_m4_runtime runtime = {.dcp = &dcp, .wq = (void *)2};
+
+/* A frame @ms after the previous one, asked to bring @nits; true if it did. */
+static bool frame_after(unsigned ms, u32 nits)
+{
+    events[0] = 0;
+    clock_ns += ms * MS;
+    assert(!dcp_bl_request(&owner.backlight.state, nits, false, false));
+    assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
+    assert(carried_brightness == (owner.backlight.state.actual_q16 == nits * DCP_BL_NIT));
+    return carried_brightness;
+}
+
+/* As the workqueue: PENDING is clear when the callback runs. */
+static void run_bl_work(void)
+{
+    dcp.backlight_work.pending = false;
+    iomfb_m4_backlight_work(&dcp.backlight_work.work);
+}
+
+int main(void)
+{
+    order = 1;
+    owner.v26_6 = &dcp;
+    dcp.runtime = &runtime;
+    assert(!dcp_bl_init(&owner.backlight.state, 500, true, 120, false, 0));
+    clock_ns = 1000 * MS;
+
+    /* 60 Hz: every frame carries its level. */
+    assert(frame_after(0, 200));
+    for (u32 i = 1; i < 20; i++)
+        assert(frame_after(16, 200 + i));
+    /* One missed refresh: that frame leaves it, the next one has it at any pace. */
+    assert(!frame_after(33, 230) && dcp_backlight_pending(&owner));
+    assert(dcp.backlight_work.pending);
+    assert(frame_after(33, 230) && !dcp_backlight_pending(&owner));
+    /* 30 fps content: no more, until two frames come closer together. */
+    for (u32 i = 0; i < 10; i++)
+        assert(frame_after(33, 240 + i));
+    assert(frame_after(16, 255) && !frame_after(33, 256) && frame_after(16, 256));
+    /* The window: 25 ms up to, not including, 50 ms. */
+    assert(frame_after(24, 260));
+    assert(!frame_after(25, 261) && frame_after(16, 261));
+    assert(!frame_after(49, 262) && frame_after(16, 262));
+    assert(frame_after(50, 263));
+    assert(frame_after(5000, 264));
+    /* A frame without a level holds nothing back. */
+    assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
+    assert(!carried_brightness);
+    assert(frame_after(33, 265));
+
+    /* The last frame leaves its level: the worker sends it, right behind or not. */
+    dcp.backlight_work.pending = false;
+    assert(!frame_after(33, 300) && dcp.backlight_work.pending);
+    unsigned swaps = dcp.brightness_swaps;
+    clock_ns += DCP_M4_BL_FLIP_WAIT_MS * MS;
+    run_bl_work();
+    assert(dcp.brightness_swaps == swaps + 1 && carried_nits == 300);
+    assert(owner.backlight.state.actual_q16 == 300 * DCP_BL_NIT);
+    assert(!dcp_bl_request(&owner.backlight.state, 301, false, false));
+    clock_ns += 33 * MS;
+    run_bl_work();
+    assert(dcp.brightness_swaps == swaps + 2 && carried_nits == 301);
+
+    /* A blank carries its zero, and the first frame after it the level. */
+    assert(frame_after(16, 310));
+    assert(!dcp_backlight_dpms(&owner, false));
+    clock_ns += 33 * MS;
+    assert(!iomfb_m4_blank(&owner));
+    assert(carried_brightness && !carried_nits && !dcp.level_sent);
+    assert(!dcp_backlight_dpms(&owner, true));
+    clock_ns += 33 * MS;
+    assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
+    assert(carried_brightness && carried_nits == 310);
+    mutex_lock(&dcp.lock);
+    iomfb_m4_panel_power_off(&dcp);
+    mutex_unlock(&dcp.lock);
+    assert(!dcp.level_sent);
+
+    /* The time between sends counts, not from the end of one to the next. */
+    assert(frame_after(5000, 320) && frame_after(16, 321));
+    swap_ns = 12 * MS;
+    assert(frame_after(8, 322) && !frame_after(16, 323));
+    swap_ns = 0;
+
+    /*
+     * The panel as measured on J713: 30 ms after a frame with a level, unless
+     * another was sent first, comes a pass that makes a frame sent within 4 ms
+     * of it a refresh late. The level changes on every frame. 60 fps content,
+     * whose next frame comes 33 ms after a late one, starts with one missed
+     * refresh. 30 fps content is sent every 33 ms, late or not.
+     */
+    for (unsigned fps = 60; fps >= 30; fps -= 30) {
+        unsigned late = 0, uneven = 0;
+        s64 sent = 0, pass;
+        bool slipped = true;
+
+        frame_after(5000, 100);
+        assert(frame_after(16, 101));
+        pass = 30;
+        for (u32 i = 0; i < 120; i++) {
+            unsigned gap = slipped || fps == 30 ? 33 : 16;
+            bool before = slipped;
+
+            sent += gap;
+            slipped = pass >= 0 && sent >= pass && sent < pass + 4;
+            late += slipped;
+            uneven += slipped != before;
+            pass = frame_after(gap, 102 + i) ? sent + 30 : -1;
+        }
+        if (fps == 60)
+            assert(late == 1);
+        else
+            assert(uneven == 2 && late == 119);
+    }
+
+    /* An EDR change sets the level without a new one, and counts as a level. */
+    assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
+    assert(!carried_brightness && !dcp.level_sent);
+    owner.panel.peak_nits = 1600;
+    owner.panel.edr_ceiling = 16000;
+    owner.output_edr = true;
+    assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
+    assert(carried_brightness && dcp.level_sent);
+    dcp.backlight_work.pending = false;
+
+    (void)scheduled; (void)cancelled; (void)ungates; (void)ons_at_ungate;
+    (void)power_offs; (void)power_ons; (void)matrix_calls; (void)adapt_queued;
+    (void)deferred_kicks; (void)cache_kicks;
+    puts("PASS a level change leaves 60 fps content at 60 fps after a missed refresh");
+    puts("PASS a level change leaves 30 fps content evenly spaced");
+    puts("PASS a held level goes out with the next frame, or alone when none comes");
     return 0;
 }
 '''

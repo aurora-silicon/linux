@@ -404,6 +404,9 @@ static inline bool ane_fw_cold_handoff_valid(const struct ane_fw_handoff *h,
 	       ane_fw_cold_pmgr_soc_valid(h->pmgr, soc, true);
 }
 
+/* The clean_stop module parameter, for the H16 and H17 backends. */
+extern bool ane_fw_stop_enabled;
+
 int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platform *soc);
 int ane_fw_staged_bind(struct platform_device *pdev);
 bool ane_fw_staged_bound(struct device *dev);

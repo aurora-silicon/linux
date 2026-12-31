@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
-/* T8122/T8132 GFX TVM gate, a parent of the PMGR GFX power domain. */
+/*
+ * T8122/T8132 GFX TVM gate, a parent of the PMGR GFX power domain, and the
+ * T8132/T8142 SoC, DCS and display TVM blocks.
+ */
 #include <linux/bitops.h>
 #include <linux/debugfs.h>
 #include <linux/io.h>
@@ -24,9 +27,15 @@
  *
  * Each domain exposes its enable bit at +0x000 BIT(0) and active status bit
  * at +0x3e0 BIT(1). Lookup tables are pre-loaded by iBoot before OS handoff.
+ *
+ * T8142 has the same three blocks at a stride of 0x1000 ("soc", "dcs", "disp"),
+ * with the status word at +0x2a0 and the active bit at BIT(0), and no GFX one:
+ * its GFX domain has no TVM gate for the kernel to operate.
  */
-#define APPLE_TVM_STATUS_OFF		0x3e0
-#define APPLE_TVM_STATUS_ACTIVE		BIT(1)
+#define T8132_TVM_STATUS_OFF		0x3e0
+#define T8142_TVM_STATUS_OFF		0x2a0
+#define T8132_TVM_STATUS_ACTIVE		BIT(1)
+#define T8142_TVM_STATUS_ACTIVE		BIT(0)
 #define APPLE_TVM_POLL_US		10
 #define APPLE_TVM_TIMEOUT_US		200000
 
@@ -57,6 +66,12 @@ static const struct apple_tvm_dom_desc apple_tvm_dom_descs[APPLE_TVM_DOM_MAX] = 
 	},
 };
 
+struct apple_tvm_soc {
+	u32 status_off;	/* status word in each auxiliary window */
+	u32 status_active;	/* set in the status word while the margin applies */
+	bool gfx_gate;	/* the first resource is the GFX control word */
+};
+
 struct apple_tvm_dom {
 	void __iomem *base;
 	bool boot_enabled;
@@ -66,6 +81,7 @@ struct apple_tvm_dom {
 struct apple_gfx_tvm {
 	struct generic_pm_domain genpd;
 	struct device *dev;
+	const struct apple_tvm_soc *soc;
 	void __iomem *reg;
 	struct mutex lock; /* serializes auxiliary TVM state and MMIO */
 	struct dentry *debugfs;
@@ -120,7 +136,7 @@ static int apple_tvm_dom_write_locked(struct apple_gfx_tvm *tvm,
 	const struct apple_tvm_dom_desc *desc = &apple_tvm_dom_descs[id];
 	struct apple_tvm_dom *dom = &tvm->doms[id];
 	void __iomem *ctrl_reg = dom->base;
-	void __iomem *status_reg = dom->base + APPLE_TVM_STATUS_OFF;
+	void __iomem *status_reg = dom->base + tvm->soc->status_off;
 	u32 cur, next, val, status;
 	int ret;
 
@@ -140,7 +156,7 @@ static int apple_tvm_dom_write_locked(struct apple_gfx_tvm *tvm,
 
 	if (!enable) {
 		ret = read_poll_timeout(apple_tvm_readl, status,
-					!(status & APPLE_TVM_STATUS_ACTIVE),
+					!(status & tvm->soc->status_active),
 					APPLE_TVM_POLL_US,
 					APPLE_TVM_TIMEOUT_US, false,
 					status_reg);
@@ -230,7 +246,7 @@ static void apple_tvm_aux_init(struct platform_device *pdev,
 						   desc->reg_name);
 		if (!res)
 			continue;
-		if (resource_size(res) < APPLE_TVM_STATUS_OFF + sizeof(u32)) {
+		if (resource_size(res) < tvm->soc->status_off + sizeof(u32)) {
 			dev_warn(dev, "ignoring undersized %s resource (%pR)\n",
 				 desc->label, res);
 			continue;
@@ -250,11 +266,14 @@ static void apple_tvm_aux_init(struct platform_device *pdev,
 static int apple_tvm_status_show(struct seq_file *s, void *unused)
 {
 	struct apple_gfx_tvm *tvm = s->private;
-	u32 gfx_ctrl = readl(tvm->reg);
 	unsigned int i;
 
-	seq_printf(s, "%-8s: ctrl=0x%08x en=%d genpd\n",
-		   "gfx-tvm", gfx_ctrl, !!(gfx_ctrl & GFX_TVM_ENABLE));
+	if (tvm->reg) {
+		u32 gfx_ctrl = readl(tvm->reg);
+
+		seq_printf(s, "%-8s: ctrl=0x%08x en=%d genpd\n",
+			   "gfx-tvm", gfx_ctrl, !!(gfx_ctrl & GFX_TVM_ENABLE));
+	}
 
 	mutex_lock(&tvm->lock);
 	for (i = 0; i < APPLE_TVM_DOM_MAX; i++) {
@@ -264,11 +283,11 @@ static int apple_tvm_status_show(struct seq_file *s, void *unused)
 		if (!dom->base)
 			continue;
 		ctrl = readl(dom->base);
-		status = readl(dom->base + APPLE_TVM_STATUS_OFF);
+		status = readl(dom->base + tvm->soc->status_off);
 		seq_printf(s, "%-8s: ctrl=0x%08x en=%d status=0x%08x active=%d\n",
 			   apple_tvm_dom_descs[i].label,
 			   ctrl, !!(ctrl & GFX_TVM_ENABLE),
-			   status, !!(status & APPLE_TVM_STATUS_ACTIVE));
+			   status, !!(status & tvm->soc->status_active));
 	}
 	mutex_unlock(&tvm->lock);
 
@@ -299,19 +318,13 @@ static int apple_gfx_tvm_off(struct generic_pm_domain *genpd)
 	return apple_gfx_tvm_set(genpd, false);
 }
 
-static int apple_gfx_tvm_probe(struct platform_device *pdev)
+static int apple_gfx_tvm_gate_init(struct platform_device *pdev,
+				   struct apple_gfx_tvm *tvm)
 {
 	struct device *dev = &pdev->dev;
-	struct apple_gfx_tvm *tvm;
 	bool active;
 	int ret;
 
-	tvm = devm_kzalloc(dev, sizeof(*tvm), GFP_KERNEL);
-	if (!tvm)
-		return -ENOMEM;
-	tvm->dev = dev;
-	mutex_init(&tvm->lock);
-	platform_set_drvdata(pdev, tvm);
 	tvm->reg = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(tvm->reg))
 		return PTR_ERR(tvm->reg);
@@ -327,9 +340,30 @@ static int apple_gfx_tvm_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	ret = of_genpd_add_provider_simple(dev->of_node, &tvm->genpd);
-	if (ret) {
+	if (ret)
 		pm_genpd_remove(&tvm->genpd);
-		return ret;
+
+	return ret;
+}
+
+static int apple_gfx_tvm_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct apple_gfx_tvm *tvm;
+	int ret;
+
+	tvm = devm_kzalloc(dev, sizeof(*tvm), GFP_KERNEL);
+	if (!tvm)
+		return -ENOMEM;
+	tvm->dev = dev;
+	tvm->soc = of_device_get_match_data(dev);
+	mutex_init(&tvm->lock);
+	platform_set_drvdata(pdev, tvm);
+
+	if (tvm->soc->gfx_gate) {
+		ret = apple_gfx_tvm_gate_init(pdev, tvm);
+		if (ret)
+			return ret;
 	}
 
 	apple_tvm_aux_init(pdev, tvm);
@@ -448,9 +482,22 @@ static const struct dev_pm_ops apple_gfx_tvm_pm_ops = {
 	.complete = pm_sleep_ptr(apple_gfx_tvm_complete),
 };
 
+static const struct apple_tvm_soc t8132_tvm_soc = {
+	.status_off = T8132_TVM_STATUS_OFF,
+	.status_active = T8132_TVM_STATUS_ACTIVE,
+	.gfx_gate = true,
+};
+
+static const struct apple_tvm_soc t8142_tvm_soc = {
+	.status_off = T8142_TVM_STATUS_OFF,
+	.status_active = T8142_TVM_STATUS_ACTIVE,
+	.gfx_gate = false,
+};
+
 static const struct of_device_id apple_gfx_tvm_match[] = {
-	{ .compatible = "apple,t8122-gfx-tvm" },
-	{ .compatible = "apple,t8132-gfx-tvm" },
+	{ .compatible = "apple,t8122-gfx-tvm", .data = &t8132_tvm_soc },
+	{ .compatible = "apple,t8132-gfx-tvm", .data = &t8132_tvm_soc },
+	{ .compatible = "apple,t8142-tvm", .data = &t8142_tvm_soc },
 	{ }
 };
 
@@ -481,6 +528,8 @@ struct apple_tvm_test_state {
 	bool fw_suspend;
 	bool fw_resume;
 	bool cold_restore;
+	unsigned int status_word;
+	u32 status_active;
 	unsigned int reads;
 	unsigned int writes;
 };
@@ -526,9 +575,9 @@ static void apple_tvm_test_writel(u32 val, void __iomem *reg)
 		st->mem[idx][0] = val;
 		if (!st->status_stuck[idx]) {
 			u32 status = (val & GFX_TVM_ENABLE) ?
-				     APPLE_TVM_STATUS_ACTIVE : 0;
+				     st->status_active : 0;
 
-			st->mem[idx][APPLE_TVM_STATUS_OFF / sizeof(u32)] = status;
+			st->mem[idx][st->status_word] = status;
 		}
 		return;
 	}
@@ -553,6 +602,7 @@ static bool apple_tvm_test_restored_cold(void)
 static struct apple_gfx_tvm *apple_tvm_test_setup(struct kunit *test,
 						  struct apple_tvm_test_state **out_st)
 {
+	const struct apple_tvm_soc *soc = *(const struct apple_tvm_soc *const *)test->param_value;
 	struct apple_tvm_test_state *st;
 	struct apple_gfx_tvm *tvm;
 	struct device *dev;
@@ -560,12 +610,15 @@ static struct apple_gfx_tvm *apple_tvm_test_setup(struct kunit *test,
 
 	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, st);
+	st->status_word = soc->status_off / sizeof(u32);
+	st->status_active = soc->status_active;
 	dev = kunit_device_register(test, "apple-gfx-tvm-test");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	tvm = kunit_kzalloc(test, sizeof(*tvm), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, tvm);
 
 	tvm->dev = dev;
+	tvm->soc = soc;
 	mutex_init(&tvm->lock);
 	dev_set_drvdata(dev, tvm);
 
@@ -710,7 +763,7 @@ static void apple_gfx_tvm_suspend_abort_complete_test(struct kunit *test)
 	/* Register accepts writes again before dpm_complete() runs. */
 	st->status_stuck[APPLE_TVM_DOM_DCS] = false;
 	st->ctrl_reject_enable[APPLE_TVM_DOM_DCS] = false;
-	st->mem[APPLE_TVM_DOM_DCS][APPLE_TVM_STATUS_OFF / sizeof(u32)] = 0;
+	st->mem[APPLE_TVM_DOM_DCS][st->status_word] = 0;
 
 	apple_gfx_tvm_complete(tvm->dev);
 	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DCS].active);
@@ -757,7 +810,7 @@ static void apple_gfx_tvm_suspend_failed_rollback_resume_test(struct kunit *test
 
 	st->status_stuck[APPLE_TVM_DOM_DCS] = false;
 	st->ctrl_reject_enable[APPLE_TVM_DOM_DCS] = false;
-	st->mem[APPLE_TVM_DOM_DCS][APPLE_TVM_STATUS_OFF / sizeof(u32)] = 0;
+	st->mem[APPLE_TVM_DOM_DCS][st->status_word] = 0;
 
 	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_resume(tvm->dev), 0);
 	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DCS].active);
@@ -770,7 +823,7 @@ static void apple_gfx_tvm_suspend_failed_rollback_resume_test(struct kunit *test
 	 * resume reconciles the hardware register back to enabled.
 	 */
 	st->mem[APPLE_TVM_DOM_DCS][0] = 0;
-	st->mem[APPLE_TVM_DOM_DCS][APPLE_TVM_STATUS_OFF / sizeof(u32)] = 0;
+	st->mem[APPLE_TVM_DOM_DCS][st->status_word] = 0;
 	tvm->doms[APPLE_TVM_DOM_DCS].active = true;
 	st->fw_resume = true;
 
@@ -841,7 +894,7 @@ static void apple_gfx_tvm_hibernation_test(struct kunit *test)
 	 */
 	for (i = 0; i < APPLE_TVM_DOM_MAX; i++) {
 		st->mem[i][0] = 0;
-		st->mem[i][APPLE_TVM_STATUS_OFF / sizeof(u32)] = 0;
+		st->mem[i][st->status_word] = 0;
 	}
 	st->cold_restore = true;
 	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_pm_ops.restore(tvm->dev), 0);
@@ -854,7 +907,7 @@ static void apple_gfx_tvm_hibernation_test(struct kunit *test)
 
 	/* If a domain rejects enable during restore(), complete() retries it. */
 	st->mem[APPLE_TVM_DOM_DCS][0] = 0;
-	st->mem[APPLE_TVM_DOM_DCS][APPLE_TVM_STATUS_OFF / sizeof(u32)] = 0;
+	st->mem[APPLE_TVM_DOM_DCS][st->status_word] = 0;
 	st->ctrl_reject_enable[APPLE_TVM_DOM_DCS] = true;
 	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_pm_ops.restore(tvm->dev), 0);
 	KUNIT_EXPECT_FALSE(test, tvm->doms[APPLE_TVM_DOM_DCS].active);
@@ -870,12 +923,29 @@ static void apple_gfx_tvm_hibernation_test(struct kunit *test)
 	apple_tvm_test_ctx = NULL;
 }
 
+static const struct apple_tvm_soc *const apple_tvm_test_socs[] = {
+	&t8132_tvm_soc,
+	&t8142_tvm_soc,
+};
+
+static void apple_tvm_soc_get_desc(const struct apple_tvm_soc *const *soc, char *desc)
+{
+	snprintf(desc, KUNIT_PARAM_DESC_SIZE, "status at %#x", (*soc)->status_off);
+}
+
+KUNIT_ARRAY_PARAM(apple_tvm_soc, apple_tvm_test_socs, apple_tvm_soc_get_desc);
+
 static struct kunit_case apple_gfx_tvm_cases[] = {
-	KUNIT_CASE(apple_gfx_tvm_suspend_resume_test),
-	KUNIT_CASE(apple_gfx_tvm_suspend_partial_timeout_test),
-	KUNIT_CASE(apple_gfx_tvm_suspend_abort_complete_test),
-	KUNIT_CASE(apple_gfx_tvm_suspend_failed_rollback_resume_test),
-	KUNIT_CASE(apple_gfx_tvm_hibernation_test),
+	KUNIT_CASE_PARAM(apple_gfx_tvm_suspend_resume_test,
+			 apple_tvm_soc_gen_params),
+	KUNIT_CASE_PARAM(apple_gfx_tvm_suspend_partial_timeout_test,
+			 apple_tvm_soc_gen_params),
+	KUNIT_CASE_PARAM(apple_gfx_tvm_suspend_abort_complete_test,
+			 apple_tvm_soc_gen_params),
+	KUNIT_CASE_PARAM(apple_gfx_tvm_suspend_failed_rollback_resume_test,
+			 apple_tvm_soc_gen_params),
+	KUNIT_CASE_PARAM(apple_gfx_tvm_hibernation_test,
+			 apple_tvm_soc_gen_params),
 	{}
 };
 

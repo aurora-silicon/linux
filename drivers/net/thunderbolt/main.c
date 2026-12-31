@@ -27,6 +27,7 @@
 #include <linux/uuid.h>
 #include <linux/workqueue.h>
 
+#include <net/busy_poll.h>
 #include <net/gro.h>
 #include <net/ip6_checksum.h>
 #include <net/page_pool/helpers.h>
@@ -1039,6 +1040,7 @@ static void tbnet_rx_deliver(struct tbnet *net, struct sk_buff *skb)
 			INIT_LIST_HEAD(&net->napi.gro.rx_list);
 			net->napi.gro.rx_count = 0;
 		}
+		skb_mark_napi_id(skb, &net->napi);
 		netif_receive_skb(skb);
 		return;
 	}

@@ -27,6 +27,7 @@ Device registration
 	wiphy_new
 	wiphy_read_of_freq_limits
 	wiphy_register
+	wiphy_register_netdev
 	wiphy_unregister
 	wiphy_free
 	wiphy_name

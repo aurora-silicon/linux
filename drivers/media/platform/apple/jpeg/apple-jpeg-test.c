@@ -2535,6 +2535,475 @@ static void apple_jpeg_oversized_format_test(struct kunit *test)
 	}
 }
 
+static void apple_jpeg_rgb_layout_test(struct kunit *test)
+{
+	struct apple_jpeg_layout rl;
+	struct apple_jpeg_dec_layout dl;
+
+	/* Encoder RGB32 pads width to 16 pixels (64 B) and height to 16 rows. */
+	apple_jpeg_rgb_layout(1920, 1080, &rl);
+	KUNIT_EXPECT_EQ(test, rl.bytesperline, 7680U);
+	KUNIT_EXPECT_EQ(test, rl.chroma_stride, 0U);
+	KUNIT_EXPECT_EQ(test, rl.chroma_offset, 0U);
+	KUNIT_EXPECT_EQ(test, rl.sizeimage, 7680U * 1088U);
+
+	apple_jpeg_rgb_layout(318, 157, &rl);
+	KUNIT_EXPECT_EQ(test, rl.bytesperline, 1280U);
+	KUNIT_EXPECT_EQ(test, rl.sizeimage, 1280U * 160U);
+
+	/* Saturation on u32 overflow and NULL safety. */
+	apple_jpeg_rgb_layout(65535, 65535, &rl);
+	KUNIT_EXPECT_EQ(test, rl.bytesperline, 65536U * 4U);
+	KUNIT_EXPECT_EQ(test, rl.sizeimage, U32_MAX);
+	apple_jpeg_rgb_layout(U32_MAX, U32_MAX, &rl);
+	KUNIT_EXPECT_EQ(test, rl.bytesperline, U32_MAX);
+	KUNIT_EXPECT_EQ(test, rl.sizeimage, U32_MAX);
+	apple_jpeg_rgb_layout(640, 480, NULL);
+
+	/* Decoder RGB32 pads coded_width to 16 and coded_height to coded MCU rows. */
+	apple_jpeg_dec_rgb_layout(317, 157, AJ_SUBSAMPLING_420, &dl);
+	KUNIT_EXPECT_EQ(test, dl.coded_width, 320U);
+	KUNIT_EXPECT_EQ(test, dl.coded_height, 160U);
+	KUNIT_EXPECT_EQ(test, dl.bytesperline, 1280U);
+	KUNIT_EXPECT_EQ(test, dl.chroma_stride, 0U);
+	KUNIT_EXPECT_EQ(test, dl.chroma_offset, 0U);
+	KUNIT_EXPECT_EQ(test, dl.sizeimage, 1280U * 160U);
+
+	apple_jpeg_dec_rgb_layout(317, 157, AJ_SUBSAMPLING_444, &dl);
+	KUNIT_EXPECT_EQ(test, dl.coded_width, 320U);
+	KUNIT_EXPECT_EQ(test, dl.coded_height, 160U);
+	KUNIT_EXPECT_EQ(test, dl.bytesperline, 1280U);
+
+	apple_jpeg_dec_rgb_layout(317, 150, AJ_SUBSAMPLING_422, &dl);
+	KUNIT_EXPECT_EQ(test, dl.coded_height, 152U);
+	KUNIT_EXPECT_EQ(test, dl.sizeimage, 1280U * 152U);
+
+	apple_jpeg_dec_rgb_layout(65535, 65535, AJ_SUBSAMPLING_420, &dl);
+	KUNIT_EXPECT_EQ(test, dl.coded_width, 65536U);
+	KUNIT_EXPECT_EQ(test, dl.sizeimage, U32_MAX);
+	apple_jpeg_dec_rgb_layout(640, 480, AJ_SUBSAMPLING_420, NULL);
+}
+
+static void apple_jpeg_rgb_encode_job_test(struct kunit *test)
+{
+	static const struct {
+		enum apple_jpeg_pixel_format fmt;
+		u8 pos[4];
+	} fmts[] = {
+		{ AJ_PIXFMT_ABGR32, { 2, 1, 0, 3 } },
+		{ AJ_PIXFMT_XBGR32, { 2, 1, 0, 3 } },
+		{ AJ_PIXFMT_RGBA32, { 0, 1, 2, 3 } },
+		{ AJ_PIXFMT_RGBX32, { 0, 1, 2, 3 } },
+		{ AJ_PIXFMT_ARGB32, { 1, 2, 3, 0 } },
+		{ AJ_PIXFMT_XRGB32, { 1, 2, 3, 0 } },
+		{ AJ_PIXFMT_BGRA32, { 3, 2, 1, 0 } },
+		{ AJ_PIXFMT_BGRX32, { 3, 2, 1, 0 } },
+	};
+	static const struct {
+		enum apple_jpeg_subsampling ss;
+		u32 codec, io, tile_w, tile_h, halve_h, halve_v, mcu_w;
+	} modes[] = {
+		{ AJ_SUBSAMPLING_420, AJ_CODEC_420, AJ_IO_FLAGS_420, 8, 16, 1, 1, 16 },
+		{ AJ_SUBSAMPLING_422, AJ_CODEC_422, AJ_IO_FLAGS_422, 8, 8, 1, 0, 16 },
+		{ AJ_SUBSAMPLING_444, AJ_CODEC_444, AJ_IO_FLAGS_444, 4, 8, 0, 0, 8 },
+		{ AJ_SUBSAMPLING_GREY, AJ_CODEC_GREY, AJ_IO_FLAGS_GREY, 4, 8, 0, 0, 8 },
+	};
+	static const u32 exp_matrix[11] = {
+		0x4d, 0x96, 0x1d,
+		0xffffffd5, 0xffffffab, 0x80,
+		0x80, 0xffffff95, 0xffffffeb,
+		0x0, 0x80,
+	};
+	const struct apple_jpeg_reg_layout *layouts[] = {
+		apple_jpeg_t6000.layout, apple_jpeg_t8140.layout,
+	};
+	struct apple_jpeg_write *w = kunit_kcalloc(test, APPLE_JPEG_MAX_WRITES, sizeof(*w),
+						   GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_rgb(apple_jpeg_t6000.layout));
+	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_rgb(apple_jpeg_t8140.layout));
+	KUNIT_EXPECT_FALSE(test, apple_jpeg_has_rgb(apple_jpeg_t6050.layout));
+	KUNIT_EXPECT_FALSE(test, apple_jpeg_has_rgb(NULL));
+
+	for (unsigned int li = 0; li < ARRAY_SIZE(layouts); li++) {
+		const struct apple_jpeg_reg_layout *l = layouts[li];
+
+		for (unsigned int fi = 0; fi < ARRAY_SIZE(fmts); fi++) {
+			for (unsigned int mi = 0; mi < ARRAY_SIZE(modes); mi++) {
+				struct apple_jpeg_layout rl;
+				struct apple_jpeg_job job = {
+					.width = 318,
+					.height = 157,
+					.subsampling = modes[mi].ss,
+					.pixfmt = fmts[fi].fmt,
+					.quality = 85,
+				};
+				int n, open_idx;
+
+				apple_jpeg_rgb_layout(job.width, job.height, &rl);
+				job.luma_stride = rl.bytesperline;
+				job.luma = l->dma_addr_bits == 32 ? 0x100000 : 0x10000100000ULL;
+				job.input_end = job.luma + rl.sizeimage - 1;
+				job.output = l->dma_addr_bits == 32 ? 0x1000000 : 0x10001000000ULL;
+				job.output_size = 0x200000;
+
+				n = apple_jpeg_build_job(l, &job, w, APPLE_JPEG_MAX_WRITES);
+				KUNIT_ASSERT_GT(test, n, 0);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_MODE),
+						(u32)(AJ_MODE_ENCODE | AJ_MODE_CSC));
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_CODEC),
+						modes[mi].codec);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_USE_PLANE1), 0U);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_MCUS_W),
+						DIV_ROUND_UP(job.width, modes[mi].mcu_w));
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_MCUS_H),
+						DIV_ROUND_UP(job.height, modes[mi].tile_h));
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_WIDTH_M1),
+						4 * job.width - 1);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_HEIGHT_M1),
+						job.height - 1);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_TILE_H),
+						modes[mi].tile_w);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_TILE_V),
+						modes[mi].tile_h);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_CHROMA_HALVE_H),
+						modes[mi].halve_h);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_CHROMA_HALVE_V),
+						modes[mi].halve_v);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, l->encode_format),
+						(u32)AJ_PIXEL_FORMAT_RGB888);
+				for (unsigned int c = 0; c < 4; c++)
+					KUNIT_EXPECT_EQ(test,
+							apple_jpeg_last(w, n,
+									l->component_pos_base +
+									4 * c),
+							(u32)fmts[fi].pos[c]);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, l->convert_cs), 1U);
+				for (unsigned int m = 0; m < ARRAY_SIZE(exp_matrix); m++)
+					KUNIT_EXPECT_EQ(test,
+							apple_jpeg_last(w, n,
+									l->matrix_base + 4 * m),
+							exp_matrix[m]);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, l->input_plane1),
+						lower_32_bits(job.luma));
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_JPEG_IO_FLAGS),
+						(u32)(AJ_IO_FLAGS_ORDER | modes[mi].io));
+
+				/* Plane-1 geometry/stride stay at defaults after MODE_OPEN. */
+				open_idx = apple_jpeg_index(w, n, 1, AJ_MODE);
+				KUNIT_ASSERT_GT(test, open_idx, 0);
+				for (u32 reg = AJ_PX_PLANE1_WIDTH_M1; reg <= AJ_PX_PLANE1_STRIDE;
+				     reg += 4)
+					KUNIT_EXPECT_EQ(test,
+							apple_jpeg_index(w, n, open_idx + 1, reg),
+							-1);
+			}
+		}
+	}
+
+	/* Rejection paths: T6050, invalid pixfmt, short stride/input_end, >32-bit DMA. */
+	{
+		struct apple_jpeg_layout rl;
+		struct apple_jpeg_job job = {
+			.width = 318,
+			.height = 157,
+			.subsampling = AJ_SUBSAMPLING_420,
+			.pixfmt = AJ_PIXFMT_ABGR32,
+			.luma = 0x100000,
+			.output = 0x1000000,
+			.output_size = 0x200000,
+			.quality = 75,
+		};
+
+		apple_jpeg_rgb_layout(job.width, job.height, &rl);
+		job.luma_stride = rl.bytesperline;
+		job.input_end = job.luma + rl.sizeimage - 1;
+
+		KUNIT_EXPECT_EQ(test,
+				apple_jpeg_build_job(apple_jpeg_t6050.layout, &job, w,
+						     APPLE_JPEG_MAX_WRITES),
+				-EOPNOTSUPP);
+		job.pixfmt = AJ_PIXFMT_BGRX32 + 1;
+		KUNIT_EXPECT_EQ(test,
+				apple_jpeg_build_job(apple_jpeg_t6000.layout, &job, w,
+						     APPLE_JPEG_MAX_WRITES),
+				-EINVAL);
+		job.pixfmt = AJ_PIXFMT_ABGR32;
+		job.luma_stride = 4 * job.width;	/* smaller than ALIGN(width, 16) * 4 */
+		KUNIT_EXPECT_EQ(test,
+				apple_jpeg_build_job(apple_jpeg_t6000.layout, &job, w,
+						     APPLE_JPEG_MAX_WRITES),
+				-EINVAL);
+		job.luma_stride = rl.bytesperline;
+		job.input_end--;
+		KUNIT_EXPECT_EQ(test,
+				apple_jpeg_build_job(apple_jpeg_t6000.layout, &job, w,
+						     APPLE_JPEG_MAX_WRITES),
+				-EINVAL);
+		job.input_end = job.luma + rl.sizeimage - 1;
+		job.luma |= BIT_ULL(32);
+		job.input_end = job.luma + rl.sizeimage - 1;
+		KUNIT_EXPECT_EQ(test,
+				apple_jpeg_build_job(apple_jpeg_t6000.layout, &job, w,
+						     APPLE_JPEG_MAX_WRITES),
+				-ERANGE);
+	}
+}
+
+static void apple_jpeg_rgb_decode_job_test(struct kunit *test)
+{
+	static const struct {
+		enum apple_jpeg_pixel_format fmt;
+		u32 order;
+		bool has_alpha;
+	} fmts[] = {
+		{ AJ_PIXFMT_ABGR32, AJ_DEC_RGBA_ORDER_BGRA, true },
+		{ AJ_PIXFMT_XBGR32, AJ_DEC_RGBA_ORDER_BGRA, false },
+		{ AJ_PIXFMT_RGBA32, AJ_DEC_RGBA_ORDER_RGBA, true },
+		{ AJ_PIXFMT_RGBX32, AJ_DEC_RGBA_ORDER_RGBA, false },
+	};
+	static const struct {
+		enum apple_jpeg_subsampling coded;
+		u32 codec, tile_w, tile_h, dbl_h, dbl_v, mcu_w;
+	} modes[] = {
+		{ AJ_SUBSAMPLING_420, AJ_CODEC_420, 8, 16, 1, 1, 16 },
+		{ AJ_SUBSAMPLING_422, AJ_CODEC_422, 8, 8, 1, 0, 16 },
+		{ AJ_SUBSAMPLING_444, AJ_CODEC_444, 4, 8, 0, 0, 8 },
+		{ AJ_SUBSAMPLING_GREY, AJ_CODEC_GREY, 4, 8, 0, 0, 8 },
+	};
+	const struct apple_jpeg_variant *variants[] = {
+		&apple_jpeg_t6000, &apple_jpeg_t8140,
+	};
+	struct apple_jpeg_write *w = kunit_kcalloc(test, APPLE_JPEG_MAX_WRITES, sizeof(*w),
+						   GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	for (unsigned int vi = 0; vi < ARRAY_SIZE(variants); vi++) {
+		const struct apple_jpeg_variant *v = variants[vi];
+		const struct apple_jpeg_reg_layout *l = v->layout;
+		u32 base = l->decode_block_base;
+
+		for (unsigned int fi = 0; fi < ARRAY_SIZE(fmts); fi++) {
+			for (unsigned int mi = 0; mi < ARRAY_SIZE(modes); mi++) {
+				struct apple_jpeg_dec_layout dl;
+				struct apple_jpeg_dec_job job = {
+					.width = 317,
+					.height = 157,
+					.coded = modes[mi].coded,
+					.pixfmt = fmts[fi].fmt,
+					.alpha = 0x5a,
+					.input = l->dma_addr_bits == 32 ?
+						 0x100000 : 0x10000100000ULL,
+					.input_size = 0x80000,
+					.luma = l->dma_addr_bits == 32 ?
+						0x1000000 : 0x10001000000ULL,
+				};
+				int n, open_idx;
+
+				KUNIT_EXPECT_TRUE(test,
+						  apple_jpeg_can_decode_pixfmt(v, job.coded,
+									       job.pixfmt));
+				apple_jpeg_dec_rgb_layout(job.width, job.height, job.coded, &dl);
+				job.luma_stride = dl.bytesperline;
+				job.output_end = job.luma + dl.sizeimage - 1;
+
+				n = apple_jpeg_build_decode(v, &job, w, APPLE_JPEG_MAX_WRITES);
+				KUNIT_ASSERT_GT(test, n, 0);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_MODE),
+						(u32)(AJ_MODE_DECODE | AJ_MODE_CSC));
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_CODEC),
+						modes[mi].codec);
+				KUNIT_EXPECT_EQ(test,
+						apple_jpeg_last(w, n, base + AJ_DEC_PIXEL_FORMAT),
+						(u32)AJ_DEC_FMT_RGBA8888);
+				KUNIT_EXPECT_EQ(test,
+						apple_jpeg_last(w, n, base + AJ_DEC_RGBA_ORDER),
+						fmts[fi].order);
+				KUNIT_EXPECT_EQ(test,
+						apple_jpeg_last(w, n, base + AJ_DEC_RGBA_ALPHA),
+						fmts[fi].has_alpha ? 0x5aU : 0xffU);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_USE_PLANE1), 0U);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_MCUS_W),
+						DIV_ROUND_UP(job.width, modes[mi].mcu_w));
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_MCUS_H),
+						DIV_ROUND_UP(job.height, modes[mi].tile_h));
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_WIDTH_M1),
+						4 * job.width - 1);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_HEIGHT_M1),
+						job.height - 1);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_TILE_H),
+						modes[mi].tile_w);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_TILE_V),
+						modes[mi].tile_h);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_CHROMA_HALVE_H), 0U);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_CHROMA_HALVE_V), 0U);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_CHROMA_DOUBLE_H),
+						modes[mi].dbl_h);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_CHROMA_DOUBLE_V),
+						modes[mi].dbl_v);
+				KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, l->output_start1),
+						lower_32_bits(job.luma));
+
+				open_idx = apple_jpeg_index(w, n, 1, AJ_MODE);
+				KUNIT_ASSERT_GT(test, open_idx, 0);
+				for (u32 reg = AJ_PX_PLANE1_WIDTH_M1; reg <= AJ_PX_PLANE1_STRIDE;
+				     reg += 4)
+					KUNIT_EXPECT_EQ(test,
+							apple_jpeg_index(w, n, open_idx + 1, reg),
+							-1);
+			}
+		}
+	}
+
+	/* Rejection paths: T6050, encode-only ARGB32/BGRA32, invalid pixfmt, bounds. */
+	{
+		struct apple_jpeg_dec_layout dl;
+		struct apple_jpeg_dec_job job = {
+			.width = 317,
+			.height = 157,
+			.coded = AJ_SUBSAMPLING_420,
+			.pixfmt = AJ_PIXFMT_ABGR32,
+			.alpha = 0xff,
+			.input = 0x100000,
+			.input_size = 0x80000,
+			.luma = 0x1000000,
+		};
+
+		apple_jpeg_dec_rgb_layout(job.width, job.height, job.coded, &dl);
+		job.luma_stride = dl.bytesperline;
+		job.output_end = job.luma + dl.sizeimage - 1;
+
+		KUNIT_EXPECT_FALSE(test, apple_jpeg_can_decode_pixfmt(&apple_jpeg_t6050,
+								      AJ_SUBSAMPLING_420,
+								      AJ_PIXFMT_ABGR32));
+		KUNIT_EXPECT_FALSE(test, apple_jpeg_can_decode_pixfmt(&apple_jpeg_t6000,
+								      AJ_SUBSAMPLING_420,
+								      AJ_PIXFMT_ARGB32));
+		KUNIT_EXPECT_EQ(test,
+				apple_jpeg_build_decode(&apple_jpeg_t6050, &job, w,
+							APPLE_JPEG_MAX_WRITES),
+				-EOPNOTSUPP);
+		job.pixfmt = AJ_PIXFMT_ARGB32;
+		KUNIT_EXPECT_EQ(test,
+				apple_jpeg_build_decode(&apple_jpeg_t6000, &job, w,
+							APPLE_JPEG_MAX_WRITES),
+				-EOPNOTSUPP);
+		job.pixfmt = AJ_PIXFMT_BGRX32 + 1;
+		KUNIT_EXPECT_EQ(test,
+				apple_jpeg_build_decode(&apple_jpeg_t6000, &job, w,
+							APPLE_JPEG_MAX_WRITES),
+				-EINVAL);
+		job.pixfmt = AJ_PIXFMT_ABGR32;
+		job.luma_stride -= 4;
+		KUNIT_EXPECT_EQ(test,
+				apple_jpeg_build_decode(&apple_jpeg_t6000, &job, w,
+							APPLE_JPEG_MAX_WRITES),
+				-EINVAL);
+		job.luma_stride = dl.bytesperline;
+		job.output_end--;
+		KUNIT_EXPECT_EQ(test,
+				apple_jpeg_build_decode(&apple_jpeg_t6000, &job, w,
+							APPLE_JPEG_MAX_WRITES),
+				-EINVAL);
+		job.output_end = job.luma + dl.sizeimage - 1;
+		job.luma |= 4;
+		KUNIT_EXPECT_EQ(test,
+				apple_jpeg_build_decode(&apple_jpeg_t6000, &job, w,
+							APPLE_JPEG_MAX_WRITES),
+				-EINVAL);
+		job.luma = BIT_ULL(32) | 0x1000000;
+		job.output_end = job.luma + dl.sizeimage - 1;
+		KUNIT_EXPECT_EQ(test,
+				apple_jpeg_build_decode(&apple_jpeg_t6000, &job, w,
+							APPLE_JPEG_MAX_WRITES),
+				-ERANGE);
+	}
+}
+
+static void apple_jpeg_rgb_v4l2_fmt_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "apple-jpeg-rgb-fmt");
+	struct apple_jpeg *jpeg;
+	struct apple_jpeg_ctx *dec_ctx;
+	struct v4l2_pix_format_mplane src, dst, cap;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	jpeg = aj_kunit_alloc_dev(dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg),
+			0);
+
+	/* Legacy32 / wide64 accept RGB32 with DEFAULT ycbcr_enc and 4:4:4 coded budget. */
+	aj_kunit_set_variant(jpeg, &apple_jpeg_t6000);
+	src = (struct v4l2_pix_format_mplane){
+		.width = 318,
+		.height = 157,
+		.pixelformat = V4L2_PIX_FMT_ABGR32,
+	};
+	aj_fill_raw(jpeg, &src);
+	KUNIT_EXPECT_EQ(test, src.pixelformat, (u32)V4L2_PIX_FMT_ABGR32);
+	KUNIT_EXPECT_EQ(test, src.plane_fmt[0].bytesperline, 1280U);
+	KUNIT_EXPECT_EQ(test, src.plane_fmt[0].sizeimage, 1280U * 160U);
+	KUNIT_EXPECT_EQ(test, src.colorspace, (u32)V4L2_COLORSPACE_SRGB);
+	KUNIT_EXPECT_EQ(test, src.ycbcr_enc, (u8)V4L2_YCBCR_ENC_DEFAULT);
+	KUNIT_EXPECT_EQ(test, src.quantization, (u8)V4L2_QUANTIZATION_FULL_RANGE);
+
+	aj_kunit_fill_coded(jpeg, &dst, &src, 0);
+	KUNIT_EXPECT_EQ(test, dst.pixelformat, (u32)V4L2_PIX_FMT_JPEG);
+	KUNIT_EXPECT_EQ(test, dst.ycbcr_enc, (u8)V4L2_YCBCR_ENC_601);
+	KUNIT_EXPECT_EQ(test, dst.quantization, (u8)V4L2_QUANTIZATION_FULL_RANGE);
+	KUNIT_EXPECT_EQ(test, dst.plane_fmt[0].sizeimage,
+			apple_jpeg_coded_size(318, 157, AJ_SUBSAMPLING_444, 0));
+
+	/* T6050 falls back from RGB32 to NV12 on encoder OUTPUT. */
+	aj_kunit_set_variant(jpeg, &apple_jpeg_t6050);
+	src = (struct v4l2_pix_format_mplane){
+		.width = 320,
+		.height = 240,
+		.pixelformat = V4L2_PIX_FMT_ABGR32,
+	};
+	aj_fill_raw(jpeg, &src);
+	KUNIT_EXPECT_EQ(test, src.pixelformat, (u32)V4L2_PIX_FMT_NV12);
+	KUNIT_EXPECT_EQ(test, src.ycbcr_enc, (u8)V4L2_YCBCR_ENC_601);
+
+	/* Decoder CAPTURE negotiates RGBA32 on legacy32, rejects ARGB32 and T6050 RGB32. */
+	dec_ctx = aj_kunit_alloc_dec_ctx(jpeg);
+	KUNIT_ASSERT_NOT_NULL(test, dec_ctx);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aj_test_free_dec_ctx_action, dec_ctx),
+			0);
+	aj_kunit_set_variant(jpeg, &apple_jpeg_t6000);
+	cap = (struct v4l2_pix_format_mplane){ .pixelformat = V4L2_PIX_FMT_RGBA32 };
+	/* aj_dec_fill_cap uses ctx->src when cfg_valid is false; seed size via selection helper. */
+	{
+		struct v4l2_selection s = {
+			.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+			.target = V4L2_SEL_TGT_COMPOSE,
+		};
+
+		KUNIT_ASSERT_EQ(test, aj_kunit_dec_selection(dec_ctx, 317, 157, &s), 0);
+	}
+	aj_kunit_dec_fill_cap(dec_ctx, &cap);
+	KUNIT_EXPECT_EQ(test, cap.pixelformat, (u32)V4L2_PIX_FMT_RGBA32);
+	KUNIT_EXPECT_EQ(test, cap.width, 320U);
+	KUNIT_EXPECT_EQ(test, cap.height, 160U);
+	KUNIT_EXPECT_EQ(test, cap.plane_fmt[0].bytesperline, 1280U);
+	KUNIT_EXPECT_EQ(test, cap.plane_fmt[0].sizeimage, 1280U * 160U);
+	KUNIT_EXPECT_EQ(test, cap.ycbcr_enc, (u8)V4L2_YCBCR_ENC_DEFAULT);
+
+	cap = (struct v4l2_pix_format_mplane){ .pixelformat = V4L2_PIX_FMT_ARGB32 };
+	aj_kunit_dec_fill_cap(dec_ctx, &cap);
+	KUNIT_EXPECT_EQ(test, cap.pixelformat, (u32)V4L2_PIX_FMT_NV12);
+	KUNIT_EXPECT_EQ(test, cap.ycbcr_enc, (u8)V4L2_YCBCR_ENC_601);
+
+	aj_kunit_set_variant(jpeg, &apple_jpeg_t6050);
+	cap = (struct v4l2_pix_format_mplane){ .pixelformat = V4L2_PIX_FMT_ABGR32 };
+	aj_kunit_dec_fill_cap(dec_ctx, &cap);
+	KUNIT_EXPECT_EQ(test, cap.pixelformat, (u32)V4L2_PIX_FMT_NV12);
+}
+
 static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_hwrev_test),
 	KUNIT_CASE(apple_jpeg_layout_test),
@@ -2576,6 +3045,10 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_low_quality_quant_job_test),
 	KUNIT_CASE(apple_jpeg_decode_chroma_stride_tile_bound_test),
 	KUNIT_CASE(apple_jpeg_release_unsubscribes_ctrl_events_before_ctrl_free_test),
+	KUNIT_CASE(apple_jpeg_rgb_layout_test),
+	KUNIT_CASE(apple_jpeg_rgb_encode_job_test),
+	KUNIT_CASE(apple_jpeg_rgb_decode_job_test),
+	KUNIT_CASE(apple_jpeg_rgb_v4l2_fmt_test),
 	{ }
 };
 

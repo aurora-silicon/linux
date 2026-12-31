@@ -195,8 +195,20 @@
 	apple,display-power = <&dcp_power>;
 };
 
-/* Temperature sensors present in the J616s SMC key table but absent on J614s. */
 &smc_hwmon {
+	/*
+	 * Guard manual fan speeds with TCMz (hottest CPU die sensor) and the
+	 * seven GPU die sensors in t6040-gpu-thermal.dtsi (whose
+	 * apple,no-data-below-millicelsius properties skip powered-off GPU
+	 * placeholders). The 100 C limit sits 15 C below the 115 C CPU passive
+	 * trip (matching the other MacBook Pros), with 10 C hysteresis.
+	 */
+	apple,fan-guard-keys = "TCMz", "Tg05", "Tg0S", "Tg0Y", "Tg0k",
+			       "Tg0z", "Tg1V", "Tg1l";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
+	/* Temperature sensors present in the J616s SMC key table but absent on J614s. */
 	temperature-TDCR {
 		apple,key-id = "TDCR";
 		label = "SMC TDCR";

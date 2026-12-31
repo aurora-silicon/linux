@@ -66,6 +66,12 @@ int apple_atcphy_cio_prepare(struct phy *phy);
 int apple_atcphy_cio_off(struct phy *phy);
 int apple_atcphy_cio_on(struct phy *phy);
 int apple_atcphy_cio_finish(struct phy *phy);
+/*
+ * T8132: the router's USB3 tunnel for the port's USB controller is up (@on) or about to
+ * go; the controller's PIPE follows it. -EAGAIN when @on and the PHY is not in CIO,
+ * -ENODEV when @phy is not a T8132 Type-C PHY.
+ */
+int apple_atcphy_cio_usb3_tunnel(struct phy *phy, bool on);
 #else
 static inline int apple_atcphy_sleep_prepare(struct phy *usb2_phy)
 {
@@ -132,6 +138,11 @@ static inline int apple_atcphy_cio_on(struct phy *phy)
 static inline int apple_atcphy_cio_finish(struct phy *phy)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline int apple_atcphy_cio_usb3_tunnel(struct phy *phy, bool on)
+{
+	return -ENODEV;
 }
 
 #endif

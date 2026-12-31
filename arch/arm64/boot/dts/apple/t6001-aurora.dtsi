@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Aurora companion device tree overlay for the Apple T6001 "M1 Max" SoC
+ *
+ * Included immediately after upstream t6001.dtsi (and from t6000-aurora.dtsi
+ * with APPLE_T6000_SUBSET defined) to add downstream-only nodes, property
+ * overrides, PMGR additions, and SoC sub-includes.
+ */
+
+#ifndef GPU_REPEAT
+# define GPU_REPEAT(x) <x x x x>
+#endif
+
+#define APPLE_T600X_NON_ULTRA
+
+#ifndef APPLE_T6000_SUBSET
+/*
+ * The PMP manages system power states on every M1 Max: m1n1 boots it, it
+ * takes over the fabric and DCS p-states, and the GPU's AGX vote, the CPU
+ * memory floor and the AVD, JPEG, scaler and video encoder report to it.
+ * The PMP firmware, its DVFS domain table and the report layout are the
+ * SoC's, the same on every T6001 board.
+ */
+#define APPLE_USE_PMP
+#endif
+
+#include "t600x-common-aurora.dtsi"
+
+&{/soc} {
+	/* Required to get >32-bit DMA via DARTs */
+	dma-ranges = <0 0 0 0 0xffffffff 0xffffc000>;
+};
+
+#define DIE
+#define DIE_NO 0
+#define SOC_NODE {/soc}
+
+#include "t600x-die0-aurora.dtsi"
+#include "t600x-dieX-aurora.dtsi"
+
+&SOC_NODE {
+#include "t600x-pciec.dtsi"
+};
+
+#include "t600x-gpio-pins-aurora.dtsi"
+#include "t600x-pmgr-aurora.dtsi"
+
+#undef DIE
+#undef DIE_NO
+#undef SOC_NODE
+
+&pmp {
+	apple,pio-ranges = <0x2 0x82000000 0x0 0x1000000>,
+		<0x3 0x4000000 0x0 0x1000000>,
+		<0x3 0x83000000 0x0 0x1000000>,
+		<0x4 0x2000000 0x0 0x1000000>,
+		<0x2 0x10e70000 0x0 0x90000>,
+		<0x2 0x11e70000 0x0 0x90000>,
+		<0x2 0x12e70000 0x0 0x90000>,
+		<0x4 0x82000000 0x0 0x1000000>,
+		<0x5 0x2000000 0x0 0x1000000>;
+};
+
+&gpu {
+	compatible = "apple,agx-t6001", "apple,agx-g13c", "apple,agx-g13s";
+};
+
+/*
+ * The external DCPs' firmware runs through s2idle and a sleep given up, and the DCP puts
+ * itself on the wakeup path for it. With APPLE_USE_PMP this entry is dcpext1's power domain:
+ * keep it, and the dispext1 power states under it, on then. dispext0's and disp0's entries
+ * have that from apple,always-on.
+ */
+&pmp_report_dispext1 {
+	apple,sleep-wakeup-path;
+};
+
+#ifndef APPLE_T6000_SUBSET
+/*
+ * The Max memory controllers and South PMGR. Do not fall back to the
+ * four-controller T6000 sequence. reg and reg-names replace the inherited
+ * arrays as a pair. A board that sleeps enables it.
+ */
+&sleep {
+	compatible = "apple,t6001-sleep";
+	reg = <0x2 0x8e080000 0x0 0x1000>,
+	      <0x2 0x8e580000 0x0 0x1000>,
+	      <0x2 0x92280000 0x0 0x1000>,
+	      <0x2 0x8e0d4000 0x0 0x14>,
+	      <0x2 0x8e098000 0x0 0x24>,
+	      <0x2 0x925c4000 0x0 0x4>,
+	      <0x2 0x922b0000 0x0 0x40>,
+	      <0x2 0x92004000 0x0 0x40>,
+	      <0x2 0x8e0cc200 0x0 0x4>,
+	      <0x2 0x10e20000 0x0 0x29000>,
+	      <0x2 0x11e20000 0x0 0x29000>,
+	      <0x2 0x12e20000 0x0 0x29000>,
+	      <0x2 0x8e038000 0x0 0x200>,
+	      <0x2 0x8e224000 0x0 0x4>,
+	      <0x2 0x8e20c800 0x0 0x4>,
+	      <0x5 0x8c008000 0x0 0x300>,
+	      <0x2 0x00000000 0x0 0x160000>,
+	      <0x2 0x01000000 0x0 0x160000>,
+	      <0x2 0x02000000 0x0 0x160000>,
+	      <0x2 0x03000000 0x0 0x160000>,
+	      <0x2 0x8e3c0000 0x0 0x19000>,
+	      <0x2 0x920a1300 0x0 0x100>,
+	      <0x2 0x8e680000 0x0 0x1000>,
+	      <0x2 0x04000000 0x0 0x160000>,
+	      <0x2 0x05000000 0x0 0x160000>,
+	      <0x2 0x06000000 0x0 0x160000>,
+	      <0x2 0x07000000 0x0 0x160000>;
+	reg-names = "ps", "ps-east", "ps-aon",
+		    "cpu-start", "cluster", "commit",
+		    "wdt", "wake", "sep-pg",
+		    "acc0", "acc1", "acc2",
+		    "clkgen", "pll0", "dcs", "apcie-q",
+		    "amcc0", "amcc1", "amcc2", "amcc3",
+		    "ptd", "spmi", "ps-south",
+		    "amcc4", "amcc5", "amcc6", "amcc7";
+	status = "disabled";
+};
+
+/*
+ * DRAM interface class for M1 Max: 512-bit LPDDR5-6400, the 400 GB/s class.
+ * As on T6000, width and maximum rate are inferred from topology and the
+ * published bandwidth class, and lower-state rates remain unqualified; the
+ * PMP's DVFS domain table lists four DCS states. State IDs below describe
+ * firmware DCS states, not PMGR codes.
+ *
+ * The report only validates this description and publishes it read-only
+ * (its dram/ sysfs group); nothing else reads it.
+ */
+/ {
+	dram_opp: opp-table-dram {
+		compatible = "operating-points-v2-apple-dram";
+		opp-shared;
+
+		opp-0 {
+			opp-level = <0>;
+		};
+
+		opp-1 {
+			opp-level = <1>;
+		};
+
+		opp-2 {
+			opp-level = <2>;
+		};
+
+		opp-3 {
+			opp-level = <3>;
+			opp-hz = /bits/ 64 <3200000000>;
+			apple,data-rate = /bits/ 64 <6400000000>;
+		};
+	};
+};
+
+&pmp_report {
+	operating-points-v2 = <&dram_opp>;
+	apple,dram-type = "lpddr5";
+	apple,data-bus-width = <512>;
+	apple,dcs-state-count = <4>;
+	apple,peak-bandwidth-bytes-per-second = /bits/ 64 <409600000000>;
+	apple,bandwidth-class-bytes-per-second = /bits/ 64 <400000000000>;
+};
+
+#ifdef APPLE_USE_PMP
+/*
+ * With the PMP managing DCS and fabric, CPU-only load stays at the idle
+ * memory state; the CPU clients' floor raises it while the CPUs are busy:
+ * request class 0x21 (DRAM) at 3 and class 0x25 (fabric) at 2, the top of
+ * the four DCS and three fabric states in this SoC's PMP DVFS domain table,
+ * as on T6000.
+ *
+ * The video encoder, AVD, the JPEG codecs and the scaler also report to the
+ * PMP while they are powered. The bootloader fills each entry's performance
+ * levels from this machine's ADT (apple,adt-dvfs); an entry it leaves
+ * unfilled sends the power request only.
+ */
+&pmp_report {
+	apple,pmp-tables = <&pmp>;
+	apple,cpu-memory-floor = <0x21 3 0x25 2>;
+};
+
+/*
+ * Both &ave (via ps_venc_dma -> ps_venc_sys) and &ave1 (via ps_venc1_dma ->
+ * ps_venc1_sys) already power their own subsystem domains. Drop the parent
+ * ps_venc_sys link from pmp_report_venc_sys so it acts as a pure PMP DVFS
+ * vote domain; otherwise AVE1 activity holds AVE0's ps_venc_sys on and
+ * prevents AVE0 from cold-power-cycling its coprocessor between sessions
+ * (triggering "firmware did not answer (status 0x2e)" on AVE0).
+ */
+&pmp_report_venc_sys {
+	/delete-property/ power-domains;
+	apple,adt-dvfs;
+	status = "okay";
+};
+
+&pmp_report_avd_sys {
+	apple,adt-dvfs;
+};
+
+&pmp_report_jpg {
+	apple,adt-dvfs;
+};
+
+&pmp_report_msr0 {
+	apple,adt-dvfs;
+	status = "okay";
+};
+
+#endif
+
+#include "t6001-peripherals.dtsi"
+#include "t6001-aux-spmi.dtsi"
+#include "t6001-display-extra.dtsi"
+
+/*
+ * The die 0 video encoder is the M1 Pro's: the bootloader hands it the
+ * firmware iBoot preloads, and without that handoff the driver refuses
+ * the reservation and the encoder stays off.
+ */
+&ave_dart0 {
+	status = "okay";
+};
+
+&ave_dart1 {
+	status = "okay";
+};
+
+&ave {
+	status = "okay";
+#ifdef APPLE_USE_PMP
+	power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
+			<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>,
+			<&pmp_report_venc_sys>;
+	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
+#endif
+};
+
+#ifdef APPLE_USE_PMP
+/*
+ * On T6001, AVE1 and MSR1 share the AVEMSR0_AVE (domain 0xd) and AVEMSR0_MSR
+ * (domain 0xe) PMP DVFS domains with AVE0 and MSR0 respectively, and the
+ * ADT's tunable-soc-device entries for AVE1 (0x1f) and MSR1 (0x20) carry no
+ * independent DVFS request flags. Reference the primary PMP report nodes as
+ * additional performance domains (mirroring jpeg0/jpeg1 sharing
+ * pmp_report_jpg) while keeping AVE1/MSR1 on their own local power domains.
+ */
+&ave1 {
+	power-domains = <&ps_venc1_dma>, <&ps_venc1_pipe4>,
+			<&ps_venc1_pipe5>, <&ps_venc1_me0>, <&ps_venc1_me1>,
+			<&pmp_report_venc_sys>;
+	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
+};
+
+&scaler0 {
+	power-domains = <&pmp_report_msr0>, <&ps_msr0_ase_core>;
+};
+
+&scaler1 {
+	power-domains = <&ps_msr1>, <&ps_msr1_ase_core>, <&pmp_report_msr0>;
+};
+#endif
+#endif

@@ -465,6 +465,14 @@ impl FenceContexts {
         self.new_fence_in(context, inner, FenceMemory::new(flags)?)
     }
 
+    /// Return the `dma_fence` context ID for `context`.
+    pub fn context_id(&self, context: u32) -> Result<u64> {
+        if context >= self.count {
+            return Err(EINVAL);
+        }
+        Ok(self.start + u64::from(context))
+    }
+
     /// Create a fence in memory which was allocated before. The fence gets its sequence
     /// number here, not when the memory was allocated.
     pub fn new_fence_in<T: FenceOps>(
@@ -473,7 +481,7 @@ impl FenceContexts {
         inner: T,
         memory: FenceMemory<T>,
     ) -> Result<UniqueFence<T>> {
-        if context > self.count {
+        if context >= self.count {
             return Err(EINVAL);
         }
 
