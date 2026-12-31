@@ -7815,17 +7815,28 @@ bool apple_pcie_t6050_recycle_lock(struct pci_dev *bridge)
 {
 	struct apple_pcie *pcie = apple_pcie_t6050_from_bridge(bridge);
 
-	if (!apple_pcie_t6050_is_radio_bridge(pcie, bridge))
+	if (!apple_pcie_t6050_is_radio_bridge(pcie, bridge)) {
+		if (bridge)
+			pci_dbg(bridge, "N1 recycle unavailable: not the radio bridge\n");
 		return false;
+	}
 	if (!IS_REACHABLE(CONFIG_MFD_MACSMC) || !pcie->t6050_warm.count ||
-	    pcie->t6050_lost || READ_ONCE(pcie->t6050_down))
+	    pcie->t6050_lost || READ_ONCE(pcie->t6050_down)) {
+		pci_dbg(bridge, "N1 recycle unavailable: warm reset or link state\n");
 		return false;
-	if (!apple_sleep_radio_port_ready())
+	}
+	if (!apple_sleep_radio_port_ready()) {
+		pci_dbg(bridge, "N1 recycle unavailable: sleep resources not ready\n");
 		return false;
-	if (!apple_pcie_t6050_ensure_dart(pcie))
+	}
+	if (!apple_pcie_t6050_ensure_dart(pcie)) {
+		pci_dbg(bridge, "N1 recycle unavailable: DART not ready\n");
 		return false;
-	if (!apple_smc_warm_reset_lock(&pcie->t6050_warm))
+	}
+	if (!apple_smc_warm_reset_lock(&pcie->t6050_warm)) {
+		pci_dbg(bridge, "N1 recycle unavailable: SMC warm reset unavailable\n");
 		return false;
+	}
 	pcie->t6050_smc_locked = true;
 	return true;
 }
