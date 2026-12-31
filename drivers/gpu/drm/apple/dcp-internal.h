@@ -1112,8 +1112,8 @@ struct apple_dcp {
 	/*
 	 * This panel's firmware is known to blend XRGB's X byte as alpha: the
 	 * alpha-only primaries above, and panels verified to accept opaque-X
-	 * on firmware 27 (T6050 linux#4453, T8152, T8122 linux#7914). Where
-	 * the opaque-X property is sent on firmware 27.
+	 * on firmware 27 (T6050 linux#4453, T8152, T8122 linux#7914, T6030,
+	 * T8132). Where the opaque-X property is sent on firmware 27.
 	 */
 	bool xrgb_x_alpha;
 	bool external;
@@ -1364,8 +1364,6 @@ struct apple_dcp {
 
 	/* swap id of the last completed swap */
 	u32 last_swap_id;
-	/* last_swap_id is only meaningful after the first swap completes */
-	bool have_swap_complete;
 	/* swap id of the last started swap */
 	u32 started_swap_id;
 	/*
@@ -3210,7 +3208,6 @@ void dcp_queue_typec_reconnect_locked(struct apple_dcp *dcp, unsigned long delay
 extern struct mutex dcp_peer_lock;
 extern struct rw_semaphore dcp_peer_retire_rwsem;
 extern wait_queue_head_t dcp_peer_stop_wq;
-extern const struct attribute_group *dcp_peer_probe_groups[];
 struct device *dcp_peer_idle_get_locked(struct apple_dcp *peer);
 void dcp_peer_idle_put_locked(struct apple_dcp *peer);
 void dcp_peer_idle_drain(struct apple_dcp *dcp);

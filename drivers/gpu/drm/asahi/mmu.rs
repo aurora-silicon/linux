@@ -4752,6 +4752,30 @@ impl Uat {
         Ok(())
     }
 
+    /// Writes the roots of the bound VMs back to a TTBAT that a power-off cleared. No firmware
+    /// may run. Returns how many there are.
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    pub(crate) fn hib_restore_bindings(&self) -> Result<usize> {
+        let mut transaction = self.inner.lock_handoff()?;
+        let inner = transaction.shared_mut();
+        let mut bound = 0;
+        for index in UAT_USER_CTX_START..UAT_NUM_CTX {
+            let lower = inner.owned_user_roots[index];
+            if lower == 0 {
+                continue;
+            }
+            let upper = application_ttb1(inner.application_upper(), index);
+            let slot = &inner.ttbs()[index];
+            slot.ttb0.store(lower, Ordering::Release);
+            slot.ttb1.store(upper, Ordering::Release);
+            inner.publish_slot(index);
+            bound += 1;
+        }
+        drop(transaction);
+        mem::sync();
+        Ok(bound)
+    }
+
     /// Allocates a stable application context without changing the VM bind slot.
     /// Both roots and the generation remain unchanged for the lease's lifetime.
     ///

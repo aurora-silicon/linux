@@ -1297,8 +1297,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 		goto halt_firmware;
 	}
 
-	if ((isp->hw->fw_idle_ms && isp->hw->resident_fw) ||
-	    isp->hw->peer_doorbell) {
+	if (isp->hw->fw_idle_ms || isp->hw->peer_doorbell) {
 		isp->pm_nb.notifier_call = apple_isp_pm_notify;
 		/* Around the ANE's notifier, see apple_isp_pm_notify(). */
 		isp->pm_nb.priority = 1;
@@ -1314,6 +1313,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 	return 0;
 
 halt_firmware:
+	apple_isp_firmware_flush(isp);
 	apple_isp_firmware_halt(isp);
 disable_rpm:
 	/* A forced stop, also in the camera detection, schedules a restart. */
@@ -1401,7 +1401,10 @@ static const struct apple_isp_hw apple_isp_hw_t8103 = {
 	.power_line_freq = true,
 	.sharpness_ctrl = true,
 	.ae_bias_ctrl = true,
+	.wb_ctrl = true,
+	.lock_3a_ctrl = true,
 	.live_ctrls = true,
+	.fw_idle_ms = 5000,
 };
 
 static const struct apple_isp_hw apple_isp_hw_t6000 = {
@@ -1748,6 +1751,7 @@ static const struct apple_isp_hw apple_isp_hw_t8132 = {
 	.shared_size = 0xdec00000,
 	.fw_restore = true,
 	.deferred_start = true,
+	.fw_idle_ms = 5000,
 	.desk_view = true,
 	.tile_gdc = true,
 	.fps60 = true,
@@ -2015,18 +2019,6 @@ static __maybe_unused int apple_isp_suspend(struct device *dev)
 	if (power_lost)
 		apple_isp_stop_resident(isp, true);
 	apple_isp_firmware_flush(isp);
-
-	/*
-	 * A stream stopped for suspend-to-idle has stopped firmware that starts
-	 * again, too. Its start from .resume never gets the firmware's first
-	 * boot message; from process context it does. Restart it there, as
-	 * after a sleep that powered the SoC down.
-	 */
-	mutex_lock(&isp->video_lock);
-	if (isp->hw->fw_restart && isp->fw_state == ISP_FW_OFF &&
-	    test_bit(ISP_STATE_SLEEPING, &isp->state))
-		isp->fw_sleep_stopped = true;
-	mutex_unlock(&isp->video_lock);
 	return 0;
 }
 
@@ -2055,25 +2047,16 @@ static __maybe_unused int apple_isp_resume(struct device *dev)
 	struct apple_isp *isp = dev_get_drvdata(dev);
 
 	/*
-	 * Firmware stopped for the sleep starts again in process context: its
-	 * handshake here held up the whole resume. A stream that ran across the
-	 * sleep restarts from a freezable work item, once tasks thaw; without one
-	 * the firmware starts at the next stream.
+	 * Restarting a stream boots the ISP firmware, loads its setfile and
+	 * (when capture privacy is active) waits for the display to confirm
+	 * the indicator, which stalls system resume and cannot complete while
+	 * tasks are frozen. Restart it from a freezable work item once tasks
+	 * thaw; with an ANE peer, wait for its PM_POST_SUSPEND notifier first.
 	 */
-	if (isp->fw_sleep_stopped) {
-		/* With an ANE, after its own resume: apple_isp_pm_post_notify(). */
+	if (isp->fw_sleep_stopped || test_bit(ISP_STATE_SLEEPING, &isp->state)) {
 		if (!READ_ONCE(isp->ane))
 			queue_work(system_freezable_wq, &isp->resume_work);
-		return 0;
 	}
-	/*
-	 * Starting a stream attaches the ANE endpoint, which waits for the
-	 * ANE to wake at PM_POST_SUSPEND: that comes after this resume, so
-	 * restart from apple_isp_pm_post_notify() instead.
-	 */
-	if (READ_ONCE(isp->ane) && test_bit(ISP_STATE_SLEEPING, &isp->state))
-		return 0;
-	apple_isp_video_resume(isp);
 
 	return 0;
 }
@@ -2122,8 +2105,13 @@ static void apple_isp_shutdown(struct platform_device *pdev)
 {
 	struct apple_isp *isp = platform_get_drvdata(pdev);
 
-	if (!isp || !isp->hw->fw_restore)
+	if (!isp)
 		return;
+	cancel_work_sync(&isp->resume_work);
+	if (!isp->hw->fw_restore) {
+		apple_isp_firmware_flush(isp);
+		return;
+	}
 	/* A stream that still runs is stopped cleanly first, as for hibernation */
 	apple_isp_video_suspend(isp);
 	apple_isp_firmware_flush(isp);

@@ -1383,7 +1383,8 @@ static void avd_av1_prepare_seg(struct avd_ctx *ctx, struct avd_av1_run *run)
 	seg = dst->av1_seg.cpu;
 	run->addresses.seg = dst->av1_seg.addr;
 
-	if (frame->primary_ref_frame != AV1_PRIMARY_REF_NONE) {
+	/* The same frames as in avd_av1_prepare_prob(), see avd_av1_needs_saved(). */
+	if (!avd_av1_default_cdf(frame)) {
 		ref = avd_get_ref_buf(ctx, &dst->base.vb,
 				      avd_av1_ref_ts(frame,
 						     frame->ref_frame_idx
@@ -1808,6 +1809,69 @@ static int avd_av1_check_refs(struct avd_ctx *ctx,
 	return 0;
 }
 
+/*
+ * Whether @frame cannot be parsed without what its reference picture @i saved:
+ * the CDFs and segment ids of the primary reference, and the motion fields that
+ * motion field estimation projects (AV1 7.9.2). Error resilient frames read
+ * none of it, so they can follow a lost picture.
+ */
+static bool avd_av1_needs_saved(const struct v4l2_ctrl_av1_sequence *seq,
+				const struct v4l2_ctrl_av1_frame *frame,
+				unsigned int i)
+{
+	unsigned int ref = V4L2_AV1_REF_LAST_FRAME + i;
+
+	if (!avd_av1_default_cdf(frame) && frame->primary_ref_frame == i)
+		return true;
+	if (!(frame->flags & V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS))
+		return false;
+
+	switch (ref) {
+	case V4L2_AV1_REF_LAST_FRAME:
+	case V4L2_AV1_REF_LAST2_FRAME:
+		return true;
+	case V4L2_AV1_REF_BWDREF_FRAME:
+	case V4L2_AV1_REF_ALTREF2_FRAME:
+	case V4L2_AV1_REF_ALTREF_FRAME:
+		return avd_av1_get_dist(seq, frame->order_hints[ref],
+					frame->order_hint) > 0;
+	default:
+		return false;
+	}
+}
+
+/*
+ * A picture that was refused, or cut off by a reset, saved nothing: its buffer
+ * still has the state of the picture before it. Parsed with that, a frame is
+ * garbage, which can make the decoder fail and needs a reset that other streams
+ * feel too. Refuse the frame instead. It saves nothing either, so this goes on
+ * until a frame needs none of the lost state.
+ */
+static int avd_av1_check_saved(struct avd_ctx *ctx,
+			       const struct avd_av1_run *run)
+{
+	struct avd_av1_stream *stream = ((struct avd_av1_ctx *)ctx->priv)->stream;
+	const struct v4l2_ctrl_av1_frame *frame = run->frame;
+
+	for (unsigned int i = 0; i < V4L2_AV1_REFS_PER_FRAME; i++) {
+		u64 ts = avd_av1_ref_ts(frame, frame->ref_frame_idx[i]);
+		struct avd_decoded_buffer *ref;
+		struct vb2_buffer *vb;
+
+		if (!avd_av1_needs_saved(run->seq, frame, i))
+			continue;
+		vb = ts == U64_MAX ? NULL : avd_find_ref(ctx, ts);
+		if (!vb)
+			return -EINVAL;
+		/* A picture in flight has its state in its bank. */
+		ref = vb2_to_avd_decoded_buf(vb);
+		if (!ref->av1_saved && !avd_av1_ref_bank(stream, ref))
+			return -EINVAL;
+	}
+
+	return 0;
+}
+
 static int avd_av1_validate_run(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
 	struct avd_av1_stream *av1_ctx = ((struct avd_av1_ctx *)ctx->priv)->stream;
@@ -1870,6 +1934,8 @@ static int avd_av1_validate_run(struct avd_ctx *ctx, struct avd_av1_run *run)
 		return ret;
 
 	ret = avd_av1_check_refs(ctx, run);
+	if (!ret)
+		ret = avd_av1_check_saved(ctx, run);
 	if (ret)
 		return ret;
 
@@ -1910,6 +1976,7 @@ static int avd_av1_validate_run(struct avd_ctx *ctx, struct avd_av1_run *run)
 static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
 	avd_run_preamble(ctx, &run->base);
+	vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf)->av1_saved = false;
 	if (run->base.setup_err)
 		return run->base.setup_err;
 
@@ -2221,6 +2288,7 @@ static void avd_av1_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src,
 					memcpy(buf->av1_cdfs,
 					       bank->codec.bufs.probs_out.cpu,
 					       AVD_CDFS_SIZE);
+				buf->av1_saved = true;
 			}
 			WRITE_ONCE(bank->busy, false);
 			WRITE_ONCE(bank->dst, NULL);
@@ -2489,6 +2557,7 @@ static int avd_av1_frame_prepare(struct avd_ctx *ctx, struct avd_frame *f)
 		return -EOPNOTSUPP;
 
 	avd_frame_run_init(ctx, f, &run.base);
+	vb2_to_avd_decoded_buf(&run.base.bufs.dst->vb2_buf)->av1_saved = false;
 	if (run.base.setup_err)
 		return run.base.setup_err;
 
@@ -3621,6 +3690,15 @@ int avd_av1_kunit_noncoherent_state(unsigned int nbanks,
 	res->error_preserved_cdf =
 		avd_av1_kunit_mem_is(dst[2]->av1_cdfs, 0x77, AVD_CDFS_SIZE) &&
 		!stream->bank[0].busy && !dst[2]->bank;
+
+	/* The next frame can follow dst[1], but not dst[2] or a missing picture. */
+	res->saved_ref_accepted = !avd_av1_check_saved(ctx, &run);
+	frame->reference_frame_ts[0] = 1002;
+	res->lost_ref_refused = avd_av1_check_saved(ctx, &run) == -EINVAL;
+	frame->reference_frame_ts[0] = 1003;
+	res->missing_ref_refused = avd_av1_check_saved(ctx, &run) == -EINVAL;
+	frame->reference_frame_ts[0] = 1001;
+	avd_frame_put_refs(building);
 
 	/* Segmentation disabled must zero dst[2]->av1_seg cleanly. */
 	memset(dst[2]->av1_seg.cpu, 0xff, seg_size);

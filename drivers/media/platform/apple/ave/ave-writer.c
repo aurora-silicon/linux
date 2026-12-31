@@ -559,7 +559,15 @@ static void ave_start_put8(u8 *cmd, u32 off, u8 val)
 #define AVE_HEVC_VUI_COLOUR_PRIMARIES		0x20	/* u32 */
 #define AVE_HEVC_VUI_TRANSFER_CHAR		0x24	/* u32 */
 #define AVE_HEVC_VUI_MATRIX_COEFFS		0x28	/* u32 */
-#define AVE_HEVC_VUI_VIDEO_FORMAT_UNSPECIFIED	5
+/* H.264 SPS VUI fields relative to l->h264_vui (ITU-T H.264 Annex E, 6070). */
+#define AVE_H264_VUI_VIDEO_SIGNAL_PRESENT	0x03	/* u8 */
+#define AVE_H264_VUI_VIDEO_FORMAT		0x04	/* u32 */
+#define AVE_H264_VUI_FULL_RANGE			0x08	/* u32 */
+#define AVE_H264_VUI_COLOUR_DESC_PRESENT	0x0c	/* u8 */
+#define AVE_H264_VUI_COLOUR_PRIMARIES		0x10	/* u32 */
+#define AVE_H264_VUI_TRANSFER_CHAR		0x14	/* u32 */
+#define AVE_H264_VUI_MATRIX_COEFFS		0x18	/* u32 */
+#define AVE_VUI_VIDEO_FORMAT_UNSPECIFIED	5
 
 /* HEVC Start constants (H.265 A.3 and 7.4.3.2). */
 #define AVE_6070_HEVC_INPUT_CHROMA_FROM_SPS 16 /* bits [4:2] = 4: use SPS format */
@@ -1004,7 +1012,22 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 		ave_start_put32(cmd, l->h264_frame_only, 1);
 		ave_start_put32(cmd, l->h264_direct, 1);
 		ave_start_put8(cmd, l->h264_vui,
-			       fw->kind == AVE_LAYOUT_6070 && p->bframes);
+			       fw->kind == AVE_LAYOUT_6070 &&
+			       (p->bframes || p->vui_color));
+		if (fw->kind == AVE_LAYOUT_6070 && l->h264_vui && p->vui_color) {
+			cmd[l->h264_vui + AVE_H264_VUI_VIDEO_SIGNAL_PRESENT] = 1;
+			ave_put32(cmd, l->h264_vui + AVE_H264_VUI_VIDEO_FORMAT,
+				  AVE_VUI_VIDEO_FORMAT_UNSPECIFIED);
+			ave_put32(cmd, l->h264_vui + AVE_H264_VUI_FULL_RANGE,
+				  p->vui_full_range);
+			cmd[l->h264_vui + AVE_H264_VUI_COLOUR_DESC_PRESENT] = 1;
+			ave_put32(cmd, l->h264_vui + AVE_H264_VUI_COLOUR_PRIMARIES,
+				  p->vui_primaries);
+			ave_put32(cmd, l->h264_vui + AVE_H264_VUI_TRANSFER_CHAR,
+				  p->vui_transfer);
+			ave_put32(cmd, l->h264_vui + AVE_H264_VUI_MATRIX_COEFFS,
+				  p->vui_matrix);
+		}
 		/*
 		 * Reordered streams publish bitstream_restriction (E.2.1): one
 		 * reordered picture, two decoded pictures buffered, and no motion
@@ -1148,7 +1171,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 		cmd[l->hevc_vui + AVE_HEVC_VUI_PRESENT] = 1;
 		cmd[l->hevc_vui + AVE_HEVC_VUI_VIDEO_SIGNAL_PRESENT] = 1;
 		ave_put32(cmd, l->hevc_vui + AVE_HEVC_VUI_VIDEO_FORMAT,
-			  AVE_HEVC_VUI_VIDEO_FORMAT_UNSPECIFIED);
+			  AVE_VUI_VIDEO_FORMAT_UNSPECIFIED);
 		ave_put32(cmd, l->hevc_vui + AVE_HEVC_VUI_FULL_RANGE,
 			  p->vui_full_range);
 		cmd[l->hevc_vui + AVE_HEVC_VUI_COLOUR_DESC_PRESENT] = 1;
