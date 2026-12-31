@@ -646,6 +646,43 @@ static void owner_remove(struct mm_subpage_owner *owner)
 	}
 }
 
+static bool try_put_anon_vma_nonfinal(struct anon_vma *anon_vma)
+{
+	return atomic_add_unless(&anon_vma->refcount, -1, 1);
+}
+
+static bool owner_try_release_anon_vmas(struct mm_subpage_owner *owner)
+{
+	bool deferred = false;
+	unsigned int i;
+
+	if (owner->anon_root) {
+		if (try_put_anon_vma_nonfinal(owner->anon_root))
+			owner->anon_root = NULL;
+		else
+			deferred = true;
+	}
+	if (owner->rmap) {
+		bool rmap_deferred = false;
+
+		for (i = 0; i < (PAGE_SIZE >> owner->shift); i++) {
+			if (!owner->rmap[i].root)
+				continue;
+			if (try_put_anon_vma_nonfinal(owner->rmap[i].root))
+				owner->rmap[i].root = NULL;
+			else
+				rmap_deferred = true;
+		}
+		if (!rmap_deferred) {
+			kfree(owner->rmap);
+			owner->rmap = NULL;
+		} else {
+			deferred = true;
+		}
+	}
+	return !deferred;
+}
+
 static void owner_free_rmap(struct mm_subpage_owner *owner)
 {
 	unsigned int i;
@@ -685,8 +722,12 @@ static void owner_free(struct mm_subpage_owner *owner, bool put_folio)
 		/* Last slot reference, or wholly unissued supply. */
 		folio_put(folio);
 	}
-	if (owner->anon_root || owner->rmap) {
-		/* Any final anon-vma put can sleep, including a linear owner's. */
+	/*
+	 * Drop non-final anon_vma references inline without touching any locks.
+	 * Defer to a worker only when an owner holds the final reference whose
+	 * release may acquire anon_vma->rwsem and sleep.
+	 */
+	if (!owner_try_release_anon_vmas(owner)) {
 		INIT_WORK(&owner->free_work, owner_free_work);
 		queue_work(system_dfl_wq, &owner->free_work);
 	} else {
@@ -837,19 +878,29 @@ int mm_subpage_bind_rmap(struct mm_subpage *slot, struct vm_area_struct *vma,
 		struct mm_subpage_rmap *map = &owner->rmap[slot->index];
 
 		if (map->root && map->root != vma->anon_vma->root) {
-			/* A final anon_vma put may sleep; the caller can hold a PTL. */
-			spin_unlock_irqrestore(&pool->lock, flags);
-			retired = owner_kcalloc(owner, 1, sizeof(*retired), gfp);
-			if (!retired)
-				return -ENOMEM;
-			INIT_WORK(&retired->work, subpage_put_retired_root);
-			spin_lock_irqsave(&pool->lock, flags);
-			map = &owner->rmap[slot->index];
-			if (map->root && map->root != vma->anon_vma->root) {
-				retired->root = map->root;
+			if (try_put_anon_vma_nonfinal(map->root)) {
+				map->root = NULL;
 			} else {
-				kfree(retired);
-				retired = NULL;
+				/* A final anon_vma put may sleep; the caller can hold a PTL. */
+				spin_unlock_irqrestore(&pool->lock, flags);
+				retired = owner_kcalloc(owner, 1, sizeof(*retired), gfp);
+				if (!retired)
+					return -ENOMEM;
+				INIT_WORK(&retired->work, subpage_put_retired_root);
+				spin_lock_irqsave(&pool->lock, flags);
+				map = &owner->rmap[slot->index];
+				if (map->root && map->root != vma->anon_vma->root) {
+					if (try_put_anon_vma_nonfinal(map->root)) {
+						map->root = NULL;
+						kfree(retired);
+						retired = NULL;
+					} else {
+						retired->root = map->root;
+					}
+				} else {
+					kfree(retired);
+					retired = NULL;
+				}
 			}
 		}
 		if (map->root != vma->anon_vma->root) {
@@ -979,8 +1030,12 @@ int mm_subpage_move_commit(struct mm_subpage_move *move)
 void mm_subpage_move_finish(struct mm_subpage_move *move)
 {
 	if (move->committed) {
-		if (move->retired)
-			queue_work(system_dfl_wq, &move->retired->work);
+		if (move->retired) {
+			if (try_put_anon_vma_nonfinal(move->retired->root))
+				kfree(move->retired);
+			else
+				queue_work(system_dfl_wq, &move->retired->work);
+		}
 	} else {
 		/* The locked destination VMA still holds this root. */
 		if (move->root_changed)
@@ -1850,6 +1905,7 @@ void __split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
 	/* Pair with lockless table walks, as in pmd_install(). */
 	smp_wmb();
 	pmd_populate(mm, pmd, table);
+	count_vm_event(THP_SPLIT_PMD);
 out:
 	spin_unlock(ptl);
 }

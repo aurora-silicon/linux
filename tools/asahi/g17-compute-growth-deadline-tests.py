@@ -146,7 +146,8 @@ fn main(){
   let b=Backend{owner:1,context:Context,shared:Shared{preparations:Gate,progress:Available,channels:Available,crashed:AtomicBool::new(false),state:State(Mutex::new(Some(Box::new(Firmware{uat:(),init:(),primary:Primary,queues:Registry{compute:vec![Some(Entry{reservation:ComputeReservation,queue:QueueSlot::new(Some(Box::new(Queue{fresh})))})]}}))))}};
   let check=||{if cancel&&now_ns()>=10_000_000{Err(ECANCELED)}else{Ok(())}};
   let admission=Admission::new(20_000_000,&check);
-  assert_eq!(b.grow_compute(42,&admission),Err(if cancel{ECANCELED}else{EBUSY}),"growth must propagate cancel/deadline");
+  let mut deferred=DeferredBatch;
+  assert_eq!(b.grow_compute(42,&admission,&mut deferred),Err(if cancel{ECANCELED}else{EBUSY}),"growth must propagate cancel/deadline");
   assert_eq!(now_ns(),if cancel{10_000_000}else{20_000_000});
   assert!(ABORTED.load(Ordering::SeqCst));assert!(!ALIAS.load(Ordering::SeqCst)&&!PAGES.load(Ordering::SeqCst));
   assert_eq!(RESERVED.load(Ordering::SeqCst),!fresh,"only unpublished QIDs may return without firmware release");

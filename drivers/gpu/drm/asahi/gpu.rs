@@ -68,6 +68,7 @@ use kernel::{
 };
 
 use crate::alloc::Allocator;
+use crate::cooling::{effective_ceiling_pstate, ThermalCooling};
 use crate::debug::*;
 use crate::driver::{
     AsahiDevRef,
@@ -81,6 +82,10 @@ use crate::fw::channels::{
 use crate::fw::types::{
     U32,
     U64, //
+};
+use crate::pmgr::{
+    clpc_ceiling,
+    ClpcCap, //
 };
 use crate::{
     alloc,
@@ -336,13 +341,45 @@ const MAX_FW_ALLOC_GARBAGE_BYTES: usize = 16 * 1024 * 1024;
 /// This works out to 16K of memory in the garbage list (8 bytes each), which keeps us
 /// within the safe range for kmalloc (on 16K page systems).
 const MAX_FW_ALLOC_GARBAGE_OBJECTS: usize = 2048;
+/// Number of [`GpuManager::alloc`] calls over which the garbage covered by one flush is reclaimed.
+///
+/// Returning a full garbage list to the range allocator in one go takes milliseconds, all of it on
+/// the submission path of whichever client crossed the limit. A fixed number of steps keeps each
+/// one short (64 objects for a full list) and bounds the garbage that builds up meanwhile.
+const GARBAGE_RECLAIM_STEPS: usize = 32;
+
+/// The garbage of one allocator that a firmware cache flush has covered, so that it is safe to
+/// reuse. This is always the oldest part of the garbage list: objects freed after the flush are
+/// appended behind it and wait for the next one.
+#[derive(Default)]
+struct FlushedGarbage {
+    remaining: usize,
+    step: usize,
+}
+
+impl FlushedGarbage {
+    /// A flush just covered the oldest `count` garbage objects.
+    fn new(count: usize) -> Self {
+        Self {
+            remaining: count,
+            step: count.div_ceil(GARBAGE_RECLAIM_STEPS),
+        }
+    }
+
+    /// Takes the number of objects to reclaim in the next step.
+    fn next_step(&mut self) -> usize {
+        let count = self.remaining.min(self.step);
+        self.remaining -= count;
+        count
+    }
+}
 
 /// What [`GpuManager::alloc`] does with the freed firmware-private objects it holds.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum GarbageAction {
     /// Under the collection limits: keep holding them.
     Keep,
-    /// Over a limit: flush the firmware cache, then make them reusable.
+    /// Over a limit: flush the firmware cache, then make them reusable step by step.
     Collect,
     /// Over a limit, but this manager has no device-control channel to flush the firmware
     /// cache with. Reusing the memory could hand the firmware stale cached lines, so it stays
@@ -399,6 +436,26 @@ pub(crate) struct KernelAllocators {
     #[allow(dead_code)]
     pub(crate) gpu: alloc::DefaultAllocator,
     pub(crate) gpu_ro: alloc::DefaultAllocator,
+    private_flushed: FlushedGarbage,
+    gpu_ro_flushed: FlushedGarbage,
+}
+
+impl KernelAllocators {
+    /// Records a firmware cache flush that covered the oldest `private` and `gpu_ro` garbage
+    /// objects of the respective allocators.
+    fn garbage_flushed(&mut self, private: usize, gpu_ro: usize) {
+        self.private_flushed = FlushedGarbage::new(private);
+        self.gpu_ro_flushed = FlushedGarbage::new(gpu_ro);
+    }
+
+    /// Reclaims the next step of flushed garbage. Returns `false` if there was none left.
+    fn reclaim_flushed_garbage(&mut self) -> bool {
+        let private = self.private_flushed.next_step();
+        let gpu_ro = self.gpu_ro_flushed.next_step();
+        self.private.collect_garbage(private);
+        self.gpu_ro.collect_garbage(gpu_ro);
+        private != 0 || gpu_ro != 0
+    }
 }
 
 /// What [`GpuManager::build_graph`] builds the records for.
@@ -593,6 +650,12 @@ pub(crate) struct GpuManager {
     dev: AsahiDevRef,
     cfg: &'static hw::HwConfig,
     dyncfg: hw::DynConfig,
+    /// The CLPC's GPU cap, told when `pmgr_active_jobs` leaves or reaches zero.
+    clpc: Option<ClpcCap>,
+    /// Thermal cooling device / power_allocator actor for legacy 12.x/13.x firmware.
+    cooling: Option<ThermalCooling>,
+    /// Last P-state ceiling written into `initdata.globals.max_pstate_scaled*`.
+    last_ceiling_pstate: AtomicU32,
     pub(crate) initdata: fw::types::GpuObject<fw::initdata::InitData::ver>,
     uat: mmu::Uat,
     /// The firmware's timestamp aperture in the kernel VM, where timestamp buffers are bound.
@@ -641,6 +704,7 @@ pub(crate) struct GpuManager {
     #[pin]
     rx_channels: Mutex<RxChannels::ver>,
     rx_work_state: AtomicU32,
+    rx_pace: legacy_rx::RxPace,
     #[pin]
     rx_work: Work<GpuManager::ver>,
     #[pin]
@@ -682,8 +746,8 @@ impl WorkItem for GpuManager::ver {
     type Pointer = Arc<Self>;
 
     fn run(this: Arc<Self>) {
-        let _util_min =
-            legacy_rx::UtilMinGuard::new(crate::module_parameters::legacy_rx_util_min.value());
+        let util_min_param = crate::module_parameters::legacy_rx_util_min.value();
+        let mut util_min = legacy_rx::UtilMinGuard::new(util_min_param, &this.rx_pace);
 
         loop {
             this.rx_work_state
@@ -691,6 +755,7 @@ impl WorkItem for GpuManager::ver {
             this.poll_rx_channels();
 
             if this.rx_work_state.load(Ordering::Acquire) & RX_WORK_PENDING != 0 {
+                util_min.maybe_raise(util_min_param, &this.rx_pace);
                 continue;
             }
             if this
@@ -700,6 +765,7 @@ impl WorkItem for GpuManager::ver {
             {
                 break;
             }
+            util_min.maybe_raise(util_min_param, &this.rx_pace);
         }
     }
 }
@@ -954,6 +1020,11 @@ pub(crate) trait GpuManager: Send + Sync {
     /// Release the queue structures of invalidated contexts after firmware reports that all data
     /// masters are powered off.
     fn fw_power_off(&self);
+    /// Record the latest firmware-reported GPU performance state for thermal cooling.
+    fn cooling_note_pstate(&self, pstate: u32);
+    /// Record the latest firmware-reported GPU utilization (0..=100) for thermal cooling and
+    /// refresh firmware globals if the effective P-state ceiling changed.
+    fn cooling_note_util(&self, util: u32);
 }
 
 /// Hibernation-restore containment, independent of GPU generation.
@@ -1152,9 +1223,10 @@ impl GpuManager::ver {
         dev: &AsahiDrmDevice,
         res: &regs::Resources<'_>,
         cfg: &'static hw::HwConfig,
+        clpc: Option<ClpcCap>,
     ) -> Result<Arc<GpuManager::ver>> {
         let uat = Self::make_uat(dev, cfg)?;
-        let mgr = Self::build_graph(dev, res, cfg, uat, GraphProfile::Native)?;
+        let mgr = Self::build_graph(dev, res, cfg, uat, GraphProfile::Native, clpc)?;
         let rtkit =
             rtkit::RtKit::<GpuManager::ver>::new(dev.as_ref().as_ref(), None, 0, mgr.clone())?;
 
@@ -1177,6 +1249,7 @@ impl GpuManager::ver {
         cfg: &'static hw::HwConfig,
         uat: KBox<mmu::Uat>,
         profile: GraphProfile,
+        clpc: Option<ClpcCap>,
     ) -> Result<Arc<GpuManager::ver>> {
         let dyncfg = Self::make_dyncfg(dev, res, cfg, &uat)?;
         let (private_end, timestamp_range, shared_wc) = match profile {
@@ -1247,6 +1320,8 @@ impl GpuManager::ver {
                 fmt!("Kernel GPU RO Shared"),
                 true,
             )?,
+            private_flushed: FlushedGarbage::default(),
+            gpu_ro_flushed: FlushedGarbage::default(),
         };
 
         let event_manager = Self::make_event_manager(&mut alloc)?;
@@ -1267,8 +1342,24 @@ impl GpuManager::ver {
                 false,
             )?);
 
-        let mut mgr = Self::make_mgr(dev, cfg, dyncfg, uat, alloc, event_manager, initdata,
-                                     timestamp_range)?;
+        let cooling = match profile {
+            GraphProfile::Native => ThermalCooling::new(dev.as_ref().as_ref(), &dyncfg.pwr),
+            #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+            GraphProfile::G14V27_2 => None,
+        };
+
+        let mut mgr = Self::make_mgr(
+            dev,
+            cfg,
+            dyncfg,
+            clpc,
+            cooling,
+            uat,
+            alloc,
+            event_manager,
+            initdata,
+            timestamp_range,
+        )?;
 
         {
             let fwctl = mgr.fwctl_channel.lock();
@@ -1318,12 +1409,11 @@ impl GpuManager::ver {
             .zip(&mgr.pipes.frag)
             .zip(&mgr.pipes.comp)
         {
+            let vtx = v.lock().to_raw();
+            let frag = f.lock().to_raw();
+            let comp = c.lock().to_raw();
             p_pipes.push(
-                fw::initdata::raw::PipeChannels::ver {
-                    vtx: v.lock().to_raw(),
-                    frag: f.lock().to_raw(),
-                    comp: c.lock().to_raw(),
-                },
+                fw::initdata::raw::PipeChannels::ver { vtx, frag, comp },
                 GFP_KERNEL,
             )?;
         }
@@ -1450,6 +1540,8 @@ impl GpuManager::ver {
         dev: &AsahiDrmDevice,
         cfg: &'static hw::HwConfig,
         dyncfg: KBox<hw::DynConfig>,
+        clpc: Option<ClpcCap>,
+        cooling: Option<ThermalCooling>,
         uat: KBox<mmu::Uat>,
         mut alloc: KernelAllocators,
         event_manager: Arc<event::EventManager>,
@@ -1551,11 +1643,16 @@ impl GpuManager::ver {
         let sleep_fence_ctx =
             dma_fence::FenceContexts::new(1, SLEEP_GATE_NAME, SLEEP_GATE_CLASS_KEY)?;
 
+        let last_ceiling_pstate = AtomicU32::new(dyncfg.pwr.perf_max_pstate);
+
         let x = UniqueArc::pin_init(
             try_pin_init!(GpuManager::ver {
                 dev: dev.into(),
                 cfg,
                 dyncfg: KBox::<hw::DynConfig>::into_inner(dyncfg),
+                clpc,
+                cooling,
+                last_ceiling_pstate,
                 initdata: KBox::<fw::types::GpuObject<fw::initdata::InitData::ver>>::into_inner(initdata),
                 uat: KBox::<mmu::Uat>::into_inner(uat),
                 timestamp_range,
@@ -1590,6 +1687,7 @@ impl GpuManager::ver {
                 fwctl_channel <- new_mutex!(fwctl_channel, "fwctl_channel"),
                 rx_channels <- new_mutex!(KBox::<RxChannels::ver>::into_inner(rx_channels), "rx_channels"),
                 rx_work_state: AtomicU32::new(0),
+                rx_pace: legacy_rx::RxPace::new(),
                 rx_work <- new_work!("GpuManager::rx_work"),
                 tx_channels <- new_mutex!(KBox::<TxChannels::ver>::into_inner(tx_channels), "tx_channels"),
                 pipes,
@@ -2035,15 +2133,50 @@ impl GpuManager::ver {
 
         // Count the job before confirming PMGR rails so concurrent sleep drain
         // never observes zero while `apple_pmgr_gpu_busy_get()` is in flight.
-        self.pmgr_active_jobs.fetch_add(1, Ordering::AcqRel);
+        if self.pmgr_active_jobs.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.report_clpc_activity();
+        }
         match crate::pmgr::GpuBusy::acquire() {
             Ok(busy) => Ok(PmgrBusyGuard {
                 busy: Some(busy),
                 mgr: self.clone(),
             }),
             Err(err) => {
-                self.pmgr_active_jobs.fetch_sub(1, Ordering::Release);
+                self.end_pmgr_busy();
                 Err(err)
+            }
+        }
+    }
+
+    /// Computes the combined CLPC and thermal-cooling P-state ceiling, or `None` when neither
+    /// controller is attached.
+    fn desired_ceiling_pstate(&self) -> Option<u32> {
+        let pwr = &self.dyncfg.pwr;
+        let clpc = self.clpc.as_ref().map(|clpc| {
+            let (level, max_level) = clpc.level();
+            clpc_ceiling(pwr.perf_max_pstate, level, max_level)
+        });
+        let cooling = self.cooling.as_ref().map(ThermalCooling::ceiling_pstate);
+        effective_ceiling_pstate(pwr.perf_base_pstate, pwr.perf_max_pstate, clpc, cooling)
+    }
+
+    /// Tells the CLPC and thermal cooling device whether any job is on the GPU, after
+    /// `pmgr_active_jobs` left or reached zero. Edges race on different CPUs, so the count is read
+    /// again after each report: whoever reports last reports the current state.
+    fn report_clpc_activity(&self) {
+        if self.clpc.is_none() && self.cooling.is_none() {
+            return;
+        }
+        loop {
+            let active = self.pmgr_active_jobs.load(Ordering::Acquire) != 0;
+            if let Some(clpc) = &self.clpc {
+                clpc.set_active(active);
+            }
+            if let Some(cooling) = &self.cooling {
+                cooling.set_active(active);
+            }
+            if (self.pmgr_active_jobs.load(Ordering::Acquire) != 0) == active {
+                return;
             }
         }
     }
@@ -2129,8 +2262,7 @@ impl GpuManager::ver {
         );
 
         // The invalidation does a cache flush, so it is okay to collect garbage
-        guard.private.collect_garbage(garbage_count);
-        guard.gpu_ro.collect_garbage(garbage_count_gpuro);
+        guard.garbage_flushed(garbage_count, garbage_count_gpuro);
 
         Ok(())
     }
@@ -2214,7 +2346,11 @@ impl Gpu for GpuManager::ver {
     /// an expiring capacity hint (see `wait_hint`), armed by that client's own
     /// submissions. The hint changes no task attribute or affinity.
     fn client_wait_hint(&self, client: &crate::wait_hint::WaitHint) -> Option<(u32, u32)> {
-        client.after_submit()
+        let hint = client.after_submit();
+        if hint.is_some() {
+            self.rx_pace.extend_until(client.armed_until_ns());
+        }
+        hint
     }
 
     fn stats_snapshot(&self) -> Option<Arc<stats::StatsSnapshot>> {
@@ -2256,6 +2392,16 @@ impl Gpu for GpuManager::ver {
         core::mem::drop(guard);
 
         self.kick_firmware()?;
+        if let Some(cooling) = &self.cooling {
+            if let Err(err) = cooling.register() {
+                dev_warn!(
+                    self.dev.as_ref(),
+                    "thermal cooling registration failed: {:?}\n",
+                    err
+                );
+            }
+            self.update_globals();
+        }
         Ok(())
     }
 
@@ -2263,6 +2409,9 @@ impl Gpu for GpuManager::ver {
         let was_crashed = self.crashed.swap(true, Ordering::AcqRel);
         self.sleep_sealed.store(true, Ordering::Release);
         self.sleep_unpause();
+        if let Some(cooling) = &self.cooling {
+            cooling.unregister();
+        }
 
         // Fail any active workqueues so waiters do not hang across unbind.
         self.event_manager.fail_all(workqueue::WorkError::NoDevice);
@@ -2466,6 +2615,9 @@ impl Gpu for GpuManager::ver {
             return Err(Error::from_errno(ret));
         }
         self.sleep_commit.store(data, Ordering::Release);
+        if let Some(cooling) = &self.cooling {
+            cooling.clear_load();
+        }
         Ok(())
     }
 
@@ -2524,6 +2676,7 @@ impl Gpu for GpuManager::ver {
         match ret {
             Ok(()) => {
                 let _ = self.kick_firmware();
+                self.update_globals();
             }
             Err(e) => {
                 dev_err!(
@@ -2687,6 +2840,9 @@ impl Gpu for GpuManager::ver {
                 && (!drain_queued
                     || (self.queued_jobs() == 0 && self.event_manager.live_slots() == 0))
             {
+                if let Some(cooling) = &self.cooling {
+                    cooling.clear_load();
+                }
                 return Ok(());
             }
             fsleep(Delta::from_millis(5));
@@ -2712,6 +2868,9 @@ impl Gpu for GpuManager::ver {
                 active
             );
             return Err(EBUSY);
+        }
+        if let Some(cooling) = &self.cooling {
+            cooling.clear_load();
         }
         Ok(())
     }
@@ -2905,6 +3064,7 @@ impl Gpu for GpuManager::ver {
             }
             self.sleep_sealed.store(false, Ordering::Release);
             let kick = self.kick_firmware();
+            self.update_globals();
             dev_info!(
                 self.dev.as_ref(),
                 "s2r: GPU firmware restarted warm (real {}, idle {} us, kick {:?})\n",
@@ -3027,6 +3187,9 @@ impl GpuManager::ver {
 
         if let Some(tables) = tables {
             *self.hib_tables.lock() = Some(tables);
+        }
+        if let Some(cooling) = &self.cooling {
+            cooling.clear_load();
         }
         self.hib_frozen.store(true, Ordering::Release);
         Ok(())
@@ -3172,6 +3335,7 @@ impl GpuManager::ver {
 
         self.sleep_sealed.store(false, Ordering::Release);
         self.kick_firmware()?;
+        self.update_globals();
         Ok(())
     }
 }
@@ -3211,6 +3375,7 @@ impl HibRestoreContain for GpuManager::ver {
         if !self.is_crashed() {
             self.sleep_sealed.store(false, Ordering::Release);
             let _ = self.kick_firmware();
+            self.update_globals();
         }
     }
 
@@ -3286,8 +3451,21 @@ impl GpuManager for GpuManager::ver {
             timeout = 5000;
         }
 
+        // Combine CLPC and thermal-cooling ceilings, taking the stricter limit
+        // clamped to [perf_base_pstate, perf_max_pstate].
+        let ceiling_pstate = self.desired_ceiling_pstate();
+        if let Some(pstate) = ceiling_pstate {
+            self.last_ceiling_pstate.store(pstate, Ordering::Relaxed);
+        }
+        let ceiling = ceiling_pstate.map(|pstate| 100 * pstate);
+
         self.initdata.globals.with(|raw, _inner| {
             raw.idle_off_delay_ms.store(timeout, Ordering::Relaxed);
+            if let Some(ceiling) = ceiling {
+                raw.max_pstate_scaled.store(ceiling, Ordering::Relaxed);
+                raw.max_pstate_scaled_2.store(ceiling, Ordering::Relaxed);
+                raw.max_pstate_scaled_3.store(ceiling, Ordering::Relaxed);
+            }
         });
     }
 
@@ -3343,6 +3521,11 @@ impl GpuManager for GpuManager::ver {
         }
 
         let mut guard = self.alloc.lock();
+        // Use up what the last flush covered before considering another one.
+        if guard.reclaim_flushed_garbage() {
+            return guard;
+        }
+
         let (garbage_count, garbage_bytes) = guard.private.garbage();
         let (ro_garbage_count, ro_garbage_bytes) = guard.gpu_ro.garbage();
 
@@ -3376,8 +3559,7 @@ impl GpuManager for GpuManager::ver {
                 if self.flush_fw_cache().is_err() {
                     dev_err!(self.dev.as_ref(), "Failed to flush FW cache\n");
                 } else {
-                    guard.private.collect_garbage(garbage_count);
-                    guard.gpu_ro.collect_garbage(ro_garbage_count);
+                    guard.garbage_flushed(garbage_count, ro_garbage_count);
                 }
             }
         }
@@ -3655,6 +3837,24 @@ impl GpuManager for GpuManager::ver {
         );
         core::mem::drop(released);
     }
+
+    fn cooling_note_pstate(&self, pstate: u32) {
+        if let Some(cooling) = &self.cooling {
+            cooling.set_pstate(pstate);
+        }
+    }
+
+    fn cooling_note_util(&self, util: u32) {
+        let Some(cooling) = &self.cooling else {
+            return;
+        };
+        cooling.set_util(util);
+        if let Some(pstate) = self.desired_ceiling_pstate() {
+            if self.last_ceiling_pstate.load(Ordering::Relaxed) != pstate {
+                self.update_globals();
+            }
+        }
+    }
 }
 
 #[versions(AGX)]
@@ -3675,7 +3875,9 @@ impl GpuManagerPriv for GpuManager::ver {
     }
 
     fn end_pmgr_busy(&self) {
-        self.pmgr_active_jobs.fetch_sub(1, Ordering::Release);
+        if self.pmgr_active_jobs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.report_clpc_activity();
+        }
     }
 
     fn end_sleep_admit(&self) {
@@ -3805,6 +4007,24 @@ mod tests {
             garbage_action(OVER_BYTES, OVER_COUNT, false),
             GarbageAction::Hold
         );
+    }
+
+    #[test]
+    fn flushed_garbage_is_reclaimed_in_bounded_steps() {
+        assert_eq!(FlushedGarbage::default().next_step(), 0);
+
+        for count in [0, 1, 100, MAX_FW_ALLOC_GARBAGE_OBJECTS + 1, 100_000] {
+            let mut flushed = FlushedGarbage::new(count);
+            let mut reclaimed = 0;
+            for _ in 0..GARBAGE_RECLAIM_STEPS {
+                let step = flushed.next_step();
+                assert!(step <= count.div_ceil(GARBAGE_RECLAIM_STEPS));
+                reclaimed += step;
+            }
+            // Everything the flush covered, and nothing freed after it.
+            assert_eq!(reclaimed, count);
+            assert_eq!(flushed.next_step(), 0);
+        }
     }
 
     #[test]

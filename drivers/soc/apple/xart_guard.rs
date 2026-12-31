@@ -262,27 +262,37 @@ impl Drop for BootPolicyWindow {
     }
 }
 
-/// Linux's list as an unfinished create's intent recorded it.
+/// What an unfinished create's intent recorded so a later boot can tell
+/// whether the create left any xART record behind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unfinished {
     /// Written by a driver that did not record it.
     Unmarked,
-    /// No guard ran with a list.
+    /// No guard ran with a list and no xART revision was recorded.
     Unguarded,
-    /// The list had this many entries.
+    /// The guard's list had this many entries.
     Guarded(u64),
+    /// No guard ran; the writable xART store's max revision before CREATE_KEYBAG.
+    Revision(u64),
 }
 
 /// Whether an unfinished create may be sent again, given the entries in
-/// Linux's list at load (`None` without a list). Every new session record is
-/// listed before it is written, so an unchanged list means the create left
-/// nothing; an unmarked intent needs an empty list.
-pub(crate) fn may_retry_create(unfinished: Unfinished, listed: Option<u64>) -> bool {
-    match (unfinished, listed) {
-        (_, None) => false,
-        (Unfinished::Guarded(then), Some(now)) => now == then,
-        (Unfinished::Unmarked, Some(now)) => now == 0,
-        (Unfinished::Unguarded, Some(_)) => false,
+/// Linux's list at load (`None` without a list) and the writable xART store's
+/// max revision at load (`None` without a writable store). Every new guarded
+/// session record is listed before it is written, and every xART write
+/// monotonically increments the store's max revision, so an unchanged value
+/// proves the create left nothing behind; an unmarked intent needs an empty
+/// guarded list.
+pub(crate) fn may_retry_create(
+    unfinished: Unfinished,
+    listed: Option<u64>,
+    revision: Option<u64>,
+) -> bool {
+    match unfinished {
+        Unfinished::Guarded(then) => listed == Some(then),
+        Unfinished::Unmarked => listed == Some(0),
+        Unfinished::Revision(then) => revision == Some(then),
+        Unfinished::Unguarded => false,
     }
 }
 
@@ -1561,25 +1571,38 @@ mod tests {
     #[test]
     fn a_create_that_listed_nothing_may_be_sent_again() {
         // The list did not grow since the intent: the enclave kept nothing.
-        assert!(may_retry_create(Unfinished::Guarded(0), Some(0)));
-        assert!(may_retry_create(Unfinished::Guarded(3), Some(3)));
+        assert!(may_retry_create(Unfinished::Guarded(0), Some(0), Some(10)));
+        assert!(may_retry_create(Unfinished::Guarded(3), Some(3), Some(10)));
         // It did: a record of that create may exist.
-        assert!(!may_retry_create(Unfinished::Guarded(3), Some(4)));
+        assert!(!may_retry_create(Unfinished::Guarded(3), Some(4), Some(10)));
         // A list shorter than at the intent was rolled back or replaced.
-        assert!(!may_retry_create(Unfinished::Guarded(3), Some(2)));
+        assert!(!may_retry_create(Unfinished::Guarded(3), Some(2), Some(10)));
         // No guard, or no list, now: nothing proves it.
-        assert!(!may_retry_create(Unfinished::Guarded(3), None));
-        assert!(!may_retry_create(Unfinished::Unmarked, None));
-        // Sent without a guard: the enclave's records were never listed.
-        assert!(!may_retry_create(Unfinished::Unguarded, Some(0)));
-        assert!(!may_retry_create(Unfinished::Unguarded, None));
+        assert!(!may_retry_create(Unfinished::Guarded(3), None, Some(10)));
+        assert!(!may_retry_create(Unfinished::Unmarked, None, Some(10)));
+        // Sent without a guard or recorded revision: nothing proves it.
+        assert!(!may_retry_create(Unfinished::Unguarded, Some(0), Some(10)));
+        assert!(!may_retry_create(Unfinished::Unguarded, None, Some(10)));
+    }
+
+    #[test]
+    fn an_unguarded_create_with_unchanged_revision_may_be_sent_again() {
+        // No xART write occurred since before CREATE_KEYBAG was sent.
+        assert!(may_retry_create(Unfinished::Revision(31965), None, Some(31965)));
+        assert!(may_retry_create(Unfinished::Revision(31965), Some(0), Some(31965)));
+        // Any xART write (from Linux or macOS) advanced max_revision: refuse.
+        assert!(!may_retry_create(Unfinished::Revision(31965), None, Some(31966)));
+        // Lower revision (unexpected rollback/different store): refuse.
+        assert!(!may_retry_create(Unfinished::Revision(31965), None, Some(31964)));
+        // Read-only or unavailable xART store: refuse.
+        assert!(!may_retry_create(Unfinished::Revision(31965), None, None));
     }
 
     #[test]
     fn an_older_intent_may_be_sent_again_only_with_an_empty_list() {
         // A create the guard refused before intents recorded the list.
-        assert!(may_retry_create(Unfinished::Unmarked, Some(0)));
-        assert!(!may_retry_create(Unfinished::Unmarked, Some(1)));
+        assert!(may_retry_create(Unfinished::Unmarked, Some(0), Some(10)));
+        assert!(!may_retry_create(Unfinished::Unmarked, Some(1), Some(10)));
     }
 
     #[test]

@@ -107,7 +107,7 @@ struct apple_atcphy {
     enum atcphy_mode mode;
     enum atcphy_pipehandler_state pipe_state;
     enum atcphy_mode typec_mode;
-    bool pipe_pending, t8103_dummy_pending, t8103_usb3_retry, t8103_usb3_workaround, mode_dirty, pipe_dirty, usb_off_pending;
+    bool pipe_pending, t8103_dummy_pending, t8103_usb3_retry, t8103_usb3_workaround, mode_dirty, pipe_dirty, usb_off_pending, cio_usb3_tunnel;
     bool host_active, dwc3_running, usb3_port_off, dp_only, ss_tunables, fixed_usb2, fixed_usb3, t8140_dp_tunables, dp_tunables, cio_only, usb3_tunables;
     /* Fixed SuperSpeed lanes: their start before the reset release is modeled. */
     bool fixed_ss;
@@ -872,8 +872,8 @@ def generation_scope(source, root):
             ("t8112", "t8112.dtsi", "ATCPHY_GENERATION_T8103"),
             ("t602x", "t602x-dieX.dtsi", "ATCPHY_GENERATION_T8103"),
             ("t8122", "t8122-aurora.dtsi", "ATCPHY_GENERATION_T8122"),
-            ("t6030", "t6030.dtsi", "ATCPHY_GENERATION_T8122"),
-            ("t6031", "t6031-dieX.dtsi", "ATCPHY_GENERATION_T8122"),
+            ("t6030", "t6030-aurora.dtsi", "ATCPHY_GENERATION_T8122"),
+            ("t6031", "t6031-dieX-aurora.dtsi", "ATCPHY_GENERATION_T8122"),
             ("t8140", "t8140-aurora.dtsi", "ATCPHY_GENERATION_T8122"),
             ("t8142", "t8142-j813-usb.dtsi", "ATCPHY_GENERATION_T8122")):
         text = (root / "arch/arm64/boot/dts/apple" / filename).read_text()

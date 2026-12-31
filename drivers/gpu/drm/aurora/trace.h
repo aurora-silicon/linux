@@ -261,6 +261,66 @@ TRACE_EVENT(aurora_memory_refused,
 		  __entry->overflow)
 );
 
+/* SKSM pool placement or growth refusal. */
+TRACE_EVENT(aurora_pool_refused,
+	TP_PROTO(u64 req_bytes, u32 req_blocks, u64 old_bytes,
+		 u64 arena_used, u64 arena_largest_free,
+		 u32 arena_count, bool render, bool sibling, s32 err),
+	TP_ARGS(req_bytes, req_blocks, old_bytes, arena_used, arena_largest_free,
+		arena_count, render, sibling, err),
+	TP_STRUCT__entry(
+		__field(u64, req_bytes)
+		__field(u32, req_blocks)
+		__field(u64, old_bytes)
+		__field(u64, arena_used)
+		__field(u64, arena_largest_free)
+		__field(u32, arena_count)
+		__field(bool, render)
+		__field(bool, sibling)
+		__field(s32, err)
+	),
+	TP_fast_assign(
+		__entry->req_bytes = req_bytes;
+		__entry->req_blocks = req_blocks;
+		__entry->old_bytes = old_bytes;
+		__entry->arena_used = arena_used;
+		__entry->arena_largest_free = arena_largest_free;
+		__entry->arena_count = arena_count;
+		__entry->render = render;
+		__entry->sibling = sibling;
+		__entry->err = err;
+	),
+	TP_printk("engine=%s role=%s req_bytes=%llu req_blocks=%u old_bytes=%llu arena_used=%llu arena_largest_free=%llu arena_count=%u err=%d",
+		  __entry->render ? "render" : "compute",
+		  __entry->sibling ? "sibling" : "primary",
+		  __entry->req_bytes, __entry->req_blocks, __entry->old_bytes,
+		  __entry->arena_used, __entry->arena_largest_free,
+		  __entry->arena_count, __entry->err)
+);
+
+/* Evicted private BO restore failure in Vm::enter_gpu(). */
+TRACE_EVENT(aurora_restore_failed,
+	TP_PROTO(u64 bytes, u32 vm_id, bool bounded_reclaim, u32 gfp_mask, s32 err),
+	TP_ARGS(bytes, vm_id, bounded_reclaim, gfp_mask, err),
+	TP_STRUCT__entry(
+		__field(u64, bytes)
+		__field(u32, vm_id)
+		__field(bool, bounded_reclaim)
+		__field(u32, gfp_mask)
+		__field(s32, err)
+	),
+	TP_fast_assign(
+		__entry->bytes = bytes;
+		__entry->vm_id = vm_id;
+		__entry->bounded_reclaim = bounded_reclaim;
+		__entry->gfp_mask = gfp_mask;
+		__entry->err = err;
+	),
+	TP_printk("vm=%u bytes=%llu bounded=%d gfp=%#x err=%d",
+		  __entry->vm_id, __entry->bytes, __entry->bounded_reclaim,
+		  __entry->gfp_mask, __entry->err)
+);
+
 #endif
 
 #undef TRACE_INCLUDE_PATH

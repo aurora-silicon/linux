@@ -716,6 +716,7 @@ struct apple_dart_master_cfg {
 	 */
 	dma_addr_t dma_min;
 	dma_addr_t dma_max;
+	dma_addr_t direct_max;
 
 	struct apple_dart_stream_map stream_maps[MAX_DARTS_PER_DEVICE];
 };

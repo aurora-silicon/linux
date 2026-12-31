@@ -2,6 +2,7 @@
 /* Copyright 2026 Ryan Murray */
 
 #include <kunit/platform_device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
@@ -995,6 +996,40 @@ static void dropped_present_fixed_hdmi_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->mode_state.valid));
 }
 
+static int unplugged_hdmi_hpd_stub(struct apple_dcp *dcp)
+{
+	return 0;
+}
+
+/*
+ * The HDMI cable is pulled with a present in flight: the firmware swallows the
+ * present, and the desktop turns the CRTC off.  No Type-C unplug counts this
+ * one, but the power-off must leave the present to the watchdog all the same.
+ */
+static void unplugged_poweroff_fixed_hdmi_test(struct kunit *test)
+{
+	struct dropped_test *t = unplug_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	/* Only the stub looks at it. */
+	dcp->hdmi_hpd = (struct gpio_desc *)1;
+	kunit_activate_static_stub(test, dcp_fixed_hdmi_hpd_level,
+				   unplugged_hdmi_hpd_stub);
+	KUNIT_ASSERT_FALSE(test, dcp_is_typec_output(dcp));
+
+	dropped_test_present(test, t, 0, &t->fb[1]);
+	t->unplugged = true;
+	dcp_poweroff(t->pdev);
+
+	KUNIT_EXPECT_EQ(test, iomfb_queue_settle(dcp, DROPPED_SETTLE_JIFFIES), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_TRUE(test, t->present[0].released);
+	KUNIT_EXPECT_TRUE(test, dcp_present_was_retired_h17p(&dcp->present_state_h17p,
+							     t->present[0].swap_id));
+	flush_delayed_work(&dcp->swap_watchdog_wq);
+}
+
 /* A built-in panel keeps its swaps unwatched, as before. */
 static void panel_swap_unwatched_test(struct kunit *test)
 {
@@ -1631,7 +1666,7 @@ static void atomic_sleep_v27_closed_race_no_crash_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, iomfb_queue(dcp, &pres), -EAGAIN);
 	KUNIT_EXPECT_EQ(test, iomfb_queue(dcp, &ctrl), -EBUSY);
 
-	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false);
+	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false, 0, false);
 	flush_work(&dcp->vblank_wq);
 
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
@@ -1643,7 +1678,7 @@ static void atomic_sleep_v27_closed_race_no_crash_test(struct kunit *test)
 		WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_LIVE);
 		dcp->iomfb.stopped = true;
 	}
-	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false);
+	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false, 0, false);
 	flush_work(&dcp->vblank_wq);
 
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
@@ -1671,6 +1706,7 @@ static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(unplug_reported_late_test),
 	KUNIT_CASE(unqueued_unplugged_session_test),
 	KUNIT_CASE(dropped_present_fixed_hdmi_test),
+	KUNIT_CASE(unplugged_poweroff_fixed_hdmi_test),
 	KUNIT_CASE(panel_swap_unwatched_test),
 	KUNIT_CASE(h17p_external_primary_test),
 	KUNIT_CASE(dropped_present_buffers_test),

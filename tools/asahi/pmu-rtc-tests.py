@@ -30,13 +30,33 @@ MUTATIONS = {
                    '.offset_in_seconds = true,\n\t.max_delay = APPLE_PMU_RTC_MAX_DELAY,'),
     'abbey-limit': ('.event_bit = BIT(1),\n\t.monitor_bit = BIT(0),\n\t/* As far as the comparator reaches: macOS\'s own deep-sleep wakes use it. */\n\t.max_delay = U32_MAX,',
                     '.event_bit = BIT(1),\n\t.monitor_bit = BIT(0),\n\t.max_delay = APPLE_PMU_RTC_MAX_DELAY,'),
-    'sera-limit': ('.event_bit = BIT(0),\n\t.monitor_bit = BIT(0),\n\t/* As far as the comparator reaches: firmware-driven deep sleep wakes use it. */\n\t.max_delay = U32_MAX,',
-                   '.event_bit = BIT(0),\n\t.monitor_bit = BIT(0),\n\t.max_delay = APPLE_PMU_RTC_MAX_DELAY,'),
+    'sera-limit': ('static const struct apple_pmu_rtc_hw apple_pmu_rtc_sera = {\n'
+                   '\t.base = 0xd000,\n\t.control = 0x00,\n\t.counter = 0x02,\n'
+                   '\t.compare = 0x08,\n\t.mask = 0x0e,\n\t.event = 0x0c,\n'
+                   '\t.event_bit = BIT(0),\n\t.monitor_bit = BIT(0),\n'
+                   '\t/* As far as the comparator reaches: firmware-driven deep sleep wakes use it. */\n'
+                   '\t.max_delay = U32_MAX,',
+                   'static const struct apple_pmu_rtc_hw apple_pmu_rtc_sera = {\n'
+                   '\t.base = 0xd000,\n\t.control = 0x00,\n\t.counter = 0x02,\n'
+                   '\t.compare = 0x08,\n\t.mask = 0x0e,\n\t.event = 0x0c,\n'
+                   '\t.event_bit = BIT(0),\n\t.monitor_bit = BIT(0),\n'
+                   '\t.max_delay = APPLE_PMU_RTC_MAX_DELAY,'),
+    'stowe-limit': ('static const struct apple_pmu_rtc_hw apple_pmu_rtc_stowe = {\n'
+                    '\t.base = 0xf800,\n\t.control = 0x00,\n\t.counter = 0x02,\n'
+                    '\t.compare = 0x08,\n\t.mask = 0x0e,\n\t.event = 0x0c,\n'
+                    '\t.event_bit = BIT(0),\n\t.monitor_bit = BIT(0),\n'
+                    '\t/* As far as the comparator reaches: firmware-driven deep sleep wakes use it. */\n'
+                    '\t.max_delay = U32_MAX,',
+                    'static const struct apple_pmu_rtc_hw apple_pmu_rtc_stowe = {\n'
+                    '\t.base = 0xf800,\n\t.control = 0x00,\n\t.counter = 0x02,\n'
+                    '\t.compare = 0x08,\n\t.mask = 0x0e,\n\t.event = 0x0c,\n'
+                    '\t.event_bit = BIT(0),\n\t.monitor_bit = BIT(0),\n'
+                    '\t.max_delay = APPLE_PMU_RTC_MAX_DELAY,'),
     'set-no-round': ('(counter + BIT(APPLE_PMU_RTC_HZ_SHIFT - 1))', '(counter)'),
-    'set-negative': ('if (offset < 0 || offset', 'if (offset'),
+    'set-negative': ('if (offset <= 0 || offset', 'if (offset'),
     'validate-no-carry': ('now = ((s64)counter + off) >> APPLE_PMU_RTC_HZ_SHIFT;',
                           'now = (s64)(counter >> APPLE_PMU_RTC_HZ_SHIFT) + (off >> APPLE_PMU_RTC_HZ_SHIFT);'),
-    'init-disarm-on-io': ('if (error != -ETIME && error != -ERANGE)',
+    'init-disarm-on-io': ('if (error != -ETIME && error != -ERANGE && error != -EINVAL)',
                           'if (0)'),
     'init-sentinel': ('if (comparator >= APPLE_PMU_RTC_SENTINEL_MIN) {',
                       'if (0) {'),
@@ -335,7 +355,7 @@ static void run_variant(int v) {
     alarm.time.seconds = 1100;
     assert(apple_pmu_rtc_set_alarm(&dev, &alarm) == -ETIME);
     alarm.time.seconds = 4701;
-    if (v != BAKU && v != ABBEY && v != SERA) {
+    if (v != BAKU && v != ABBEY && v != SERA && v != STOWE) {
         /*
          * With counter=100.75 s and offset=1000.5 s, read_time() reports 1101 s,
          * so 4701 s is exactly max_delay (3600 s) ahead and must succeed (and
@@ -366,7 +386,7 @@ static void run_variant(int v) {
         assert(!apple_pmu_rtc_alarm_enable(&dev, 0));
         set_counter((100ULL << 16) + 49152);
     } else {
-        /* Baku, Abbey and Sera: as far as the 32-bit comparator reaches outside the sentinel windows. */
+        /* Baku, Abbey, Sera and Stowe: as far as the 32-bit comparator reaches outside the sentinel windows. */
         const s64 modern_off = 1773764409LL; /* 2026-03-17T15:00:09Z */
         const u32 below_wall_cmp = (u32)(APPLE_PMU_RTC_WALL_SENTINEL_MIN - 1000 - 1);
         assert(!apple_pmu_rtc_validate_alarm(&rtc, 3701, &ticks));
@@ -458,8 +478,8 @@ static void run_variant(int v) {
     assert(!apple_pmu_rtc_init_alarm(&rtc));
     assert(!(map.bytes[map.ctrl] & 0x40) && !(map.bytes[map.event] & map.bit));
     assert(map.bytes[map.mask] & 1);
-    /* Valid > 3600 s alarms on Baku, Abbey and Sera are preserved across probe/reprobe. */
-    if (v == BAKU || v == ABBEY || v == SERA) {
+    /* Valid > 3600 s alarms on Baku, Abbey, Sera and Stowe are preserved across probe/reprobe. */
+    if (v == BAKU || v == ABBEY || v == SERA || v == STOWE) {
         struct rtc_wkalrm long_alarm = { .enabled = true };
         const s64 modern_off = 1773764409LL;
         u32 below_wall_sentinel = (u32)(APPLE_PMU_RTC_WALL_SENTINEL_MIN - 1000 - 1);
@@ -561,7 +581,7 @@ static void run_variant(int v) {
             map.bytes[map.event] |= map.bit;
             map.bytes[map.mask] = 0;
             memcpy(map.bytes + map.compare, &j700_cmp, 4);
-            if (v == BAKU || v == ABBEY || v == SERA) {
+            if (v == BAKU || v == ABBEY || v == SERA || v == STOWE) {
                 offset.error = -EIO;
                 assert(apple_pmu_rtc_init_alarm(&rtc) == -EIO);
                 assert((map.bytes[map.ctrl] & 0x40) && !(map.bytes[map.mask] & 1));
@@ -654,8 +674,8 @@ static void run_variant(int v) {
             edge_alarm.time.seconds = 1000 + (s64)U32_MAX;
             assert(apple_pmu_rtc_set_alarm(&dev, &edge_alarm) == -ERANGE);
             assert(!(map.bytes[map.ctrl] & 0x40));
-            /* Same +3601 s delay from U32_MAX - 7202 lands below sentinel window on Baku/Abbey/Sera. */
-            if (v == BAKU || v == ABBEY || v == SERA) {
+            /* Same +3601 s delay from U32_MAX - 7202 lands below sentinel window on Baku/Abbey/Sera/Stowe. */
+            if (v == BAKU || v == ABBEY || v == SERA || v == STOWE) {
                 const s64 modern_off = 1773764409LL;
                 reset(v);
                 set_wall_offset(modern_off);

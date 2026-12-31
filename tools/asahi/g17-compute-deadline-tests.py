@@ -177,7 +177,7 @@ impl Backend{
  }
  // The real ensure_compute forwards the original context into this allocation
  // boundary. Each success loses its binding before the publication mutex.
- fn build_compute(&self,_:usize,admission:&Admission<'_>)->Result{
+ fn build_compute(&self,_:usize,admission:&Admission<'_>,_:&mut DeferredBatch)->Result{
   admission.check()?;CALLS.fetch_add(1,Ordering::SeqCst);advance(500_000_000);Ok(())
  }
 ''' + ensure + '\n' + packet + r'''
@@ -240,11 +240,11 @@ fn main(){
  let check=||Ok(());NOW.store(WORK_RING_WAIT_NS,Ordering::SeqCst);
  let admission=Admission::new(WORK_RING_WAIT_NS,&check);
  assert!(matches!(b.shared.preparations.enter_until(&admission),Err(EBUSY)),"spent budget before available gate");
- assert_eq!(b.ensure_compute(0,&admission),Err(EBUSY),"spent budget before nested admission");
+ assert_eq!(b.ensure_compute(0,&admission,&mut DeferredBatch::default()),Err(EBUSY),"spent budget before nested admission");
  // A pending drain witness extends a shorter admission to the recovery wait.
  MODE.store(2,Ordering::SeqCst);NOW.store(0,Ordering::SeqCst);
  let admission=Admission::new(WORK_RING_WAIT_NS,&check);
- assert_eq!(b.ensure_compute(0,&admission),Err(EBUSY));
+ assert_eq!(b.ensure_compute(0,&admission,&mut DeferredBatch::default()),Err(EBUSY));
  assert!(now_ns()>=RECOVERY_WAIT_NS&&now_ns()<=RECOVERY_WAIT_NS+10_000_000,"a pending witness waits out the recovery extension");
  for cancel in [false,true] {
   NOW.store(0,Ordering::SeqCst);CLOSED.store(true,Ordering::SeqCst);
