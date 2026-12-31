@@ -477,10 +477,14 @@ pub(crate) fn rt_tier(spec: &crate::chip::ChipSpec) -> rt::Tier {
 }
 
 /// Whether `spec`'s renders take ray-query stages: where their queue reserves the scratch
-/// ([`render_scs_reserved`]) or their resource list sizes it ([`rt::Tier::Gen1Resources`]), never
-/// on M5 (`render_ray_query: false`).
+/// ([`render_scs_reserved`]) or their resource list sizes it ([`rt::Tier::Gen1Resources`], and the
+/// T8142 of [`rt::Tier::M5`], the only one of that tier whose render registers were verified).
 pub(crate) fn render_ray(spec: &crate::chip::ChipSpec) -> bool {
-    rt_tier(spec) == rt::Tier::Gen1Resources || render_scs_reserved(spec)
+    match rt_tier(spec) {
+        rt::Tier::Gen1Resources => true,
+        rt::Tier::M5 => spec.chip_id == 0x8142,
+        _ => render_scs_reserved(spec),
+    }
 }
 
 /// Whether `spec`'s queues reserve their renders' ray-query scratch at creation

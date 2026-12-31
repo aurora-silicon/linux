@@ -49,10 +49,33 @@ SEP_TESTS = ROOT / 'tools/aurora-sep/tests'
 PASS = 'pass'
 KILL = 'kill'
 
+# A child killed by SIGKILL may be reported through a shell (128 + 9) or
+# through Python's SystemExit(child.returncode), which truncates -9 to 247.
+# Treat these ambiguous positive statuses conservatively, not as proof of
+# a successful negative control.
+SIGKILL_EXITS = (-signal.SIGKILL, 128 + signal.SIGKILL, (-signal.SIGKILL) & 0xff)
+
 # A killed mutant shows the failing control: a C assertion or abort (-6), or
 # a Rust panic (exit 101). A Python traceback means the harness itself broke.
-KILL_SIGN = re.compile(r'FAIL line [0-9]+|Assertion|": -6\b|"exit": 101\b|panicked at')
+KILL_SIGN = re.compile(
+    r'FAIL line [0-9]+|Assertion (?:failed\b|[`\'"][^\n]+[\'"] failed\b)|AssertionError:|": -6\b|"exit": 101\b|panicked at'
+)
 BROKEN_SIGN = re.compile(r'Traceback \(most recent call last\)')
+BUILD_FAIL_SIGN = re.compile(r'^\s*BUILD FAILED\s*$', re.MULTILINE)
+RUSTC_ICE_SIGN = re.compile(r"thread 'rustc' panicked at|internal compiler error:")
+# Compiler diagnostics (GCC, Clang, rustc) may echo Assertion/FAIL text from
+# source snippets or static_assert messages without running the built control.
+# Runtime diagnostics like UBSan's `file:line:col: runtime error:` stay allowed.
+ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*[mK]')
+COMPILER_DIAG = re.compile(
+    r'^\s*(?:[^\n:]+:[0-9]+(?::[0-9]+)?:\s*(?:fatal\s+)?(?:error|warning|note)(?:\[[^\]]+\])?:'
+    r'|(?:error|warning|note|help)\[E[0-9]+\]:)'
+)
+RUSTC_BARE_DIAG = re.compile(r'^\s*(?:error|warning|note|help):')
+RUSTC_LOC = re.compile(r'^\s*-->\s+[^\n:]+:[0-9]+:[0-9]+')
+RUSTC_NOTE = re.compile(r'^\s*=\s*(?:note|help):')
+COMPILER_GUTTER = re.compile(r'^\s*(?:[0-9]*|\.{2,3})\s*\|')
+COMPILER_CARET = re.compile(r'^\s*[\^~][\^~\s]*$')
 
 # A partial (treeless or blobless) clone fetches the trees and blobs of an old revision from the remote on demand, one
 # connection per test. Many tests at once can lose such a fetch to the network ("SSL connection timeout", then "could
@@ -129,6 +152,7 @@ def mutations(flag, names, base, expect=KILL):
 
 # test file -> [(arguments, expectation)]. '{out}' is a fresh directory.
 ASAHI_TESTS = {
+    'test-run-host-tests.py': [([], PASS)],
     'drm-feature-bits-tests.py': [([], PASS)] + mutations(
         '--mutation', ('aurora-bit33-collision', 'asahi-enum-macro-collision',
                        'out-of-range', 'nonsingle-bit'), []),
@@ -864,6 +888,9 @@ ASAHI_TESTS = {
     # The old revision wraps the PP kick count of 256 and more tiles.
     'avd-pp-count-tests.py': [([], PASS),
                               (['--ref', '255761f1d55f8dcf3e2c24d17095439237ad6f72'], KILL)],
+    # Every built-in V4L2 ENUM_FMT description must fit its UAPI buffer.
+    'v4l2-fmtdesc-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('overlong-description',), out()),
     'bcm4377-completion-tests.py': [([], PASS)],
     'bcm4377-periph-sleep-tests.py': [([], PASS)],
     # The old revision is the board-gated one (J493 only), before the chip flag.
@@ -1172,7 +1199,9 @@ ASAHI_TESTS = {
                                    'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring',
                                    'early-empty-retire', 'no-compute-recheck',
                                    'ignore-overlap-flag', 'pick-dependent-render',
-                                   'keep-recheck-on-stop', 'keep-pmp-floor-on-failure'), out()),
+                                   'keep-recheck-on-stop', 'keep-pmp-floor-on-failure',
+                                   'charge-stopped-compute', 'charge-stopped-render',
+                                   'drop-ended-compute', 'drop-ended-render'), out()),
     'g15-boot-filled-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-cluster-layout-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g15-display-order-tests.py': [([], PASS)],
@@ -1697,7 +1726,7 @@ ASAHI_TESTS = {
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
                        'root-populate', 'uncharged-compute', 'charged-kit'], []),
     'asahi-idle-vm-reclaim-feature-tests.py': [([], PASS)] + mutations(
-        '--mutation', ['drop-g16', 'drop-g17', 'drop-m5', 'report-g15'], []),
+        '--mutation', ['drop-g16', 'drop-g17', 'drop-m5', 'drop-legacy', 'report-g15', 'leak-27-2'], []),
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(
         '--mutation', ['skip-populate', 'skip-g16-ledger', 'no-unregister',
                        'late-unregister', 'every-bind-looks',
@@ -1877,6 +1906,11 @@ ASAHI_TESTS = {
                                    'spill-other-board', 'drop-soc-die-passive',
                                    'drop-soc-die-hot', 'wrong-soc-die-limits',
                                    'inverted-soc-die-limits'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't8103-j313-hwmon-rails-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-gpu-rail', 'wrong-gpu-label',
+                                   'drop-memory-rail', 'duplicate-key',
+                                   'include-static-budget', 'spill-other-board'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8132-air-pmp-dt-tests.py': [(['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('disable-pmp', 'disable-dcp', 'disable-request'),
@@ -2726,13 +2760,62 @@ def run(job, timeout, git_dir=None):
         ok = rc == 0
         why = '' if ok else died(rc) or f'exit {rc}'
     else:
-        ok = rc not in (0, 'timeout') and KILL_SIGN.search(text) and not BROKEN_SIGN.search(text)
+        # SIGKILL is an infrastructure failure even if a partial log contains a failure marker.
+        ok = is_kill(rc, text)
         why = '' if ok else (f'mutant survived (exit {rc})' if rc == 0 else died(rc) or f'exit {rc} without a control failure')
     return label, bool(ok), why, took, d / 'log'
 
 
+def _is_rustc_bare_diag(lines, index):
+    if not RUSTC_BARE_DIAG.match(lines[index]):
+        return False
+    j = index + 1
+    while j < len(lines) and lines[j].startswith((' ', '\t')) and lines[j].strip():
+        if RUSTC_LOC.match(lines[j]):
+            return True
+        j += 1
+    return j < len(lines) and bool(RUSTC_LOC.match(lines[j]))
+
+
+def has_kill_sign(text):
+    """Return whether text reports a runtime control failure outside compiler diagnostics."""
+    lines = ANSI_ESCAPE.sub('', text).splitlines()
+    in_diag = False
+    in_header = False
+    for i, line in enumerate(lines):
+        nxt = lines[i + 1] if i + 1 < len(lines) else ''
+        if COMPILER_DIAG.match(line) or _is_rustc_bare_diag(lines, i):
+            in_diag = True
+            in_header = True
+            continue
+        if in_diag:
+            if (COMPILER_GUTTER.match(line) or RUSTC_LOC.match(line) or RUSTC_NOTE.match(line)
+                    or COMPILER_CARET.match(line) or COMPILER_CARET.match(nxt)):
+                in_header = False
+                continue
+            if in_header and line.startswith((' ', '\t')) and line.strip():
+                continue
+            in_diag = False
+            in_header = False
+        if KILL_SIGN.search(line):
+            return True
+    return False
+
+
+def is_kill(rc, text):
+    """Return whether a mutation run died from a real control failure, not a compile or harness error."""
+    if rc in (0, 'timeout') or rc in SIGKILL_EXITS:
+        return False
+    clean = ANSI_ESCAPE.sub('', text)
+    if BROKEN_SIGN.search(clean) or BUILD_FAIL_SIGN.search(clean) or RUSTC_ICE_SIGN.search(clean):
+        return False
+    return has_kill_sign(clean)
+
+
 def died(rc):
     """Name a signal death: SIGKILL with no timeout is most often the out-of-memory killer, not a test failure."""
+    if rc in SIGKILL_EXITS[1:]:
+        return f'exit {rc} (possible wrapped SIGKILL: infrastructure failure, re-run it)'
     if not isinstance(rc, int) or rc >= 0:
         return ''
     try:
@@ -2817,8 +2900,12 @@ def run_all(args, work):
                        check=True, stdout=subprocess.DEVNULL)
         dtc = build / 'scripts/dtc/dtc'
     todo = jobs(work, conf.resolve(), dtc.resolve())
-    if args.only:
+    if args.only is not None:
+        if not args.only.strip():
+            sys.exit('--only requires a non-empty test-name substring')
         todo = [j for j in todo if args.only in j[0]]
+        if not todo:
+            sys.exit(f'no host-test jobs match --only {args.only!r}')
     git_dir = git_retry(work)
     print(f'{len(todo)} runs, {args.jobs} at a time, logs in {work}', flush=True)
     failed = []

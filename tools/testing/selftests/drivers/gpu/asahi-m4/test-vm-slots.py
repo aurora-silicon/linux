@@ -221,6 +221,7 @@ mod resources {
             Arc::new(Self(b, l), 0)
         }
         pub fn close(&self) {}
+        pub fn hib_reseed(&self, _generation: u32) -> Result { Ok(()) }
         pub fn renders_unpublished(&self) -> bool { false }
     }
 }

@@ -780,6 +780,7 @@ static const struct apple_sleep_ops t8152_sleep_ops = {
 	.post_timer = t8142_post_timer,
 	.macos_off_at_commit = t8152_macos_off_at_commit,
 	.wake = t8152_wake,
+	.pmu_wake = t8142_pmu_wake,
 	.aic_mask_all = aic_sleep_mask_all,
 	.aic_ack = aic_sleep_ack,
 	.aic_restore = aic_sleep_restore,

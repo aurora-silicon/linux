@@ -67,24 +67,31 @@ static const struct ave_level ave_h264_levels[] = {
 	{ 36864, 2073600, 240000 },
 };
 
-/* HEVC Table A-8 (Main tier), in V4L2 menu order (1, 2, 2.1 ... 5.1); samples. */
+/* HEVC Table A-8 (Main tier), in V4L2 menu order (1, 2, 2.1 ... 5.1, 5.2 ... 6.2); samples. */
 static const struct ave_level ave_hevc_levels[] = {
-	{ 36864, 552960, 128 },	       { 122880, 3686400, 1500 },
-	{ 245760, 7372800, 3000 },     { 552960, 16588800, 6000 },
-	{ 983040, 33177600, 10000 },   { 2228224, 66846720, 12000 },
-	{ 2228224, 133693440, 20000 }, { 8912896, 267386880, 25000 },
+	{ 36864, 552960, 128 },		  { 122880, 3686400, 1500 },
+	{ 245760, 7372800, 3000 },	  { 552960, 16588800, 6000 },
+	{ 983040, 33177600, 10000 },	  { 2228224, 66846720, 12000 },
+	{ 2228224, 133693440, 20000 },	  { 8912896, 267386880, 25000 },
 	{ 8912896, 534773760, 40000 },
+	/* Levels 5.2 to 6.2: only on variants with hevc_8k. */
+	{ 8912896, 1069547520, 60000 },	  { 35651584, 1069547520, 60000 },
+	{ 35651584, 2139095040, 120000 }, { 35651584, 4278190080ULL, 240000 },
 };
+
+#define AVE_HEVC_DEFAULT_LEVELS 9
 
 /*
  * The lowest level that fits the picture, rate and bit rate, or the
  * requested one if that is higher. Returned as the firmware's 1-based enum.
  */
-static int ave_pick_level(const struct ave_params *p, u32 requested)
+static int ave_pick_level(const struct ave_params *p, u32 requested, bool hevc_8k)
 {
 	bool hevc = p->codec == AVE_CODEC_HEVC;
 	const struct ave_level *t = hevc ? ave_hevc_levels : ave_h264_levels;
-	unsigned int n = hevc ? ARRAY_SIZE(ave_hevc_levels) : ARRAY_SIZE(ave_h264_levels);
+	unsigned int n = hevc ? (hevc_8k ? ARRAY_SIZE(ave_hevc_levels) :
+					   AVE_HEVC_DEFAULT_LEVELS) :
+				ARRAY_SIZE(ave_h264_levels);
 	u64 size = hevc ? (u64)p->cw * p->ch : p->mbs;
 	u64 side = hevc ? max(p->cw, p->ch) : max(p->cw, p->ch) / 16;
 	u32 kbps = DIV_ROUND_UP_ULL(p->bitrate, 1000);
@@ -128,7 +135,7 @@ u32 ave_cq_initial_qp(u32 quality)
 	return ave_cq_qp[min(quality, 100U)];
 }
 
-/* Map V4L2 colorimetry to ITU-T H.273 / H.265 Table E.3..E.5 VUI codes. */
+/* Map V4L2 colorimetry to ITU-T H.273 / H.264 / H.265 VUI codes. */
 static u8 ave_vui_primaries(enum v4l2_colorspace colorspace)
 {
 	switch (colorspace) {
@@ -216,7 +223,7 @@ void ave_sess_fill_vui(const struct ave_ctx *ctx, struct ave_params *p)
 	p->vui_matrix = 0;
 	p->vui_full_range = 0;
 
-	if (p->codec != AVE_CODEC_HEVC || !ctx->colorimetry_set ||
+	if (!ctx->colorimetry_set ||
 	    ctx->src_fmt.colorspace == V4L2_COLORSPACE_DEFAULT)
 		return;
 
@@ -232,6 +239,24 @@ void ave_sess_fill_vui(const struct ave_ctx *ctx, struct ave_params *p)
 	p->vui_color = p->vui_primaries != 2 || p->vui_transfer != 2 ||
 		       p->vui_matrix != 2 || p->vui_full_range;
 }
+
+/*
+ * Coded-data capacity of one frame: 1.5 bytes per (aligned) pixel, in 16 KiB
+ * pages. 10-bit sessions get a quarter more, as macOS sizes them. Constant
+ * quality can exceed the bit-rate modes' frame size; macOS sizes up to 2x.
+ */
+u32 ave_coded_cap(enum ave_codec codec, u32 width, u32 height, bool ten_bit, bool cq)
+{
+	u32 cap = ALIGN(3 * ALIGN(width, codec == AVE_CODEC_HEVC ? 32 : 16) *
+			ALIGN(height, 16) / 2, SZ_16K);
+
+	if (ten_bit)
+		cap = ALIGN(cap * 5 / 4, SZ_16K);
+	if (cq)
+		cap = ALIGN(cap * 2, SZ_16K);
+	return max_t(u32, cap, AVE_CODED_MIN);
+}
+
 static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 {
 	const struct ave_fw_layout *layout = ctx->ave->layout;
@@ -357,23 +382,19 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	    p->rc_mode != AVE_RC_CQ)
 		return -EOPNOTSUPP;
 
+	if (p->codec == AVE_CODEC_H264 &&
+	    (p->width > AVE_H264_MAX_DIM || p->height > AVE_H264_MAX_DIM))
+		return -EINVAL;
+
 	level = ave_pick_level(p, p->codec == AVE_CODEC_H264 ? ctx->h264_level :
-							       ctx->hevc_level);
+							       ctx->hevc_level,
+			       ave_hevc_8k_supported(ctx->ave));
 	if (level < 0)
 		return level;
 	p->level = level;
 
-	/* Coded-data capacity: 1.5 bytes per (aligned) pixel, 16 KiB pages. */
-	p->coded_cap = ALIGN(3 * (p->codec == AVE_CODEC_HEVC ? ALIGN(p->width, 32) :
-							       ALIGN(p->width, 16)) *
-			     ALIGN(p->height, 16) / 2, SZ_16K);
-	/* 10-bit sessions get a quarter more, as macOS sizes them. */
-	if (p->bit_depth == 10)
-		p->coded_cap = ALIGN(p->coded_cap * 5 / 4, SZ_16K);
-	/* Constant quality can exceed the bit-rate modes' frame size; macOS sizes up to 2x. */
-	if (p->rc_mode == AVE_RC_CQ)
-		p->coded_cap = ALIGN(p->coded_cap * 2, SZ_16K);
-	p->coded_cap = max_t(u32, p->coded_cap, AVE_CODED_MIN);
+	p->coded_cap = ave_coded_cap(p->codec, p->width, p->height, p->bit_depth == 10,
+				     p->rc_mode == AVE_RC_CQ);
 	if (ctx->ave->layout->counted && !ctx->ave->layout->any_gop &&
 	    (p->fps_num != 30ULL * p->fps_den ||
 	     (!p->bframes && (p->codec == AVE_CODEC_HEVC || (!baseline && !p->intra_only))))) {
@@ -1816,6 +1837,40 @@ int ave_sess_decode_result(const struct ave_fw_layout *fw, enum ave_codec codec,
 }
 
 /*
+ * Scan the coded picture (and HEVC slice header, when separate) before
+ * prepending parameter sets. Returns false when the result sizes or buffers
+ * are invalid so the main path reports -EPROTO.
+ */
+static bool ave_coded_scan_nals(const struct ave_session *sess,
+				struct ave_slot *s,
+				const struct ave_frame_result *result,
+				bool hevc, bool *key, bool *params)
+{
+	bool filler = false;
+
+	*key = false;
+	*params = false;
+	if (!result->coded_bytes || !s->coded.cpu ||
+	    result->coded_bytes > sess->p.coded_cap ||
+	    result->coded_bytes > s->coded.size ||
+	    (!hevc && result->slice_header_bytes) ||
+	    result->slice_header_bytes > AVE_SHDR_ENTRY_BYTES)
+		return false;
+
+	if (hevc && result->slice_header_bytes) {
+		const struct ave_buf *shdr = ave_slot_shdr(s);
+
+		if (!shdr->cpu || result->slice_header_bytes > shdr->size)
+			return false;
+		ave_scan_nals(shdr->cpu, result->slice_header_bytes, true,
+			      key, params, &filler);
+	}
+	ave_scan_nals(s->coded.cpu, result->coded_bytes, hevc,
+		      key, params, &filler);
+	return true;
+}
+
+/*
  * Assemble the access unit of @slot into @dst.  Older layouts place optional
  * parameter sets in the result buffer.  6070 writes them into the dedicated
  * session buffer and reports their bit count in the per-frame result.  HEVC
@@ -1872,14 +1927,29 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 	}
 
 	if (fw->kind == AVE_LAYOUT_6070 && result.parameter_set_bytes) {
+		bool coded_key = false, coded_params = false;
+
 		if (!sess->param_sets.cpu ||
 		    result.parameter_set_bytes > sess->param_sets.size ||
-		    result.parameter_set_bytes > room ||
 		    !ave_starts_annexb(sess->param_sets.cpu,
 				       result.parameter_set_bytes))
 			return -EPROTO;
-		memcpy(out, sess->param_sets.cpu, result.parameter_set_bytes);
-		ps = result.parameter_set_bytes;
+		/*
+		 * 6070 reports the session parameter-set length on every frame
+		 * result, not only keyframes. Emit parameter sets on the first
+		 * output frame and on keyframes that do not already carry them
+		 * inline, matching the 9003/26A428 contract and avoiding
+		 * redundant VPS/SPS/PPS headers on P and B frames.
+		 */
+		if (ave_coded_scan_nals(sess, s, &result, hevc, &coded_key,
+					&coded_params) &&
+		    (!ctx->dst_sequence || coded_key) && !coded_params) {
+			if (result.parameter_set_bytes > room)
+				return -EPROTO;
+			memcpy(out, sess->param_sets.cpu,
+			       result.parameter_set_bytes);
+			ps = result.parameter_set_bytes;
+		}
 	} else if (fw->kind != AVE_LAYOUT_6070) {
 		at = ave_find_params(meta, s->meta.size, hevc);
 		if (at >= 0) {
@@ -2183,6 +2253,191 @@ static void ave_sess_output_bounds_test(struct kunit *test)
 			13U);
 }
 
+static void ave_sess_6070_param_sets_test(struct kunit *test)
+{
+	static const u8 h264_ps[] = {
+		0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9,
+		0x00, 0x00, 0x00, 0x01, 0x68, 0xee, 0x3c, 0x80,
+	};
+	static const u8 h264_idr[] = { 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21 };
+	static const u8 h264_p[] = { 0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x24, 0x00 };
+	static const u8 h264_b[] = { 0x00, 0x00, 0x00, 0x01, 0x01, 0xa0, 0x00, 0x00 };
+	static const u8 hevc_ps[] = {
+		0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff,
+		0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03,
+		0x00, 0x00, 0x03, 0x00, 0x5d, 0xac, 0x09,
+		0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60,
+		0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc0, 0x73, 0xc0,
+	};
+	static const u8 hevc_shdr_idr[] = { 0x00, 0x00, 0x00, 0x01, 0x28, 0x01, 0xaf };
+	static const u8 hevc_shdr_p[] = { 0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xd0 };
+	static const u8 hevc_shdr_b[] = { 0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xe0 };
+	static const u8 hevc_body[] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+	struct device *dev;
+	struct ave_dev *ave;
+	struct ave_ctx *ctx;
+	struct ave_session *sess;
+	struct ave_sess_test_vb2 *dst;
+	u8 *meta, *ps_buf, *coded, *shdr;
+	bool key = false;
+
+	dev = kunit_device_register(test, "ave-sess-6070-ps-test");
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	meta = kunit_kzalloc(test, 0x400, GFP_KERNEL);
+	ps_buf = kunit_kzalloc(test, 128, GFP_KERNEL);
+	coded = kunit_kzalloc(test, 64, GFP_KERNEL);
+	shdr = kunit_kzalloc(test, 64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	KUNIT_ASSERT_NOT_NULL(test, meta);
+	KUNIT_ASSERT_NOT_NULL(test, ps_buf);
+	KUNIT_ASSERT_NOT_NULL(test, coded);
+	KUNIT_ASSERT_NOT_NULL(test, shdr);
+
+	ave->dev = dev;
+	ave->layout = &ave_layout_6070_11_1;
+	ctx->ave = ave;
+	ctx->sess = sess;
+	sess->p.coded_cap = 64;
+	sess->p.rc_mode = AVE_RC_VBR;
+	sess->p.fps_num = 30;
+	sess->p.fps_den = 1;
+	sess->param_sets.cpu = ps_buf;
+	sess->param_sets.size = 128;
+	sess->slot[0].meta.cpu = meta;
+	sess->slot[0].meta.size = 0x400;
+	sess->slot[0].coded.cpu = coded;
+	sess->slot[0].coded.size = 64;
+	sess->slot[0].aux.cpu = shdr;
+	sess->slot[0].aux.size = 64;
+
+	/* H.264 on 6070: firmware reports parameter_set_bits on every frame. */
+	sess->p.codec = AVE_CODEC_H264;
+	memcpy(ps_buf, h264_ps, sizeof(h264_ps));
+	put_unaligned_le32(sizeof(h264_ps) * 8, meta + 0x98);
+	put_unaligned_le32(sizeof(h264_idr), meta + 0x180);
+
+	/* Frame 0 (IDR): SPS/PPS prepended and cached. */
+	ctx->dst_sequence = 0;
+	memcpy(coded, h264_idr, sizeof(h264_idr));
+	ave_sess_test_init_dst(dst);
+	KUNIT_ASSERT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_TRUE(test, key);
+	KUNIT_EXPECT_FALSE(test, sess->slot[0].bframe);
+	KUNIT_EXPECT_EQ(test, sess->param_sets_cache_len, sizeof(h264_ps));
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0),
+			sizeof(h264_ps) + sizeof(h264_idr));
+	KUNIT_EXPECT_MEMEQ(test, dst->payload, h264_ps, sizeof(h264_ps));
+
+	/* Frame 1 (P): parameter_set_bits still non-zero, must not prepend SPS/PPS. */
+	ctx->dst_sequence = 1;
+	memcpy(coded, h264_p, sizeof(h264_p));
+	put_unaligned_le32(sizeof(h264_p), meta + 0x180);
+	ave_sess_test_init_dst(dst);
+	KUNIT_ASSERT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_FALSE(test, key);
+	KUNIT_EXPECT_FALSE(test, sess->slot[0].bframe);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0),
+			sizeof(h264_p));
+	KUNIT_EXPECT_MEMEQ(test, dst->payload, h264_p, sizeof(h264_p));
+
+	/* Frame 2 (B): must not prepend SPS/PPS and must still detect B-frame. */
+	ctx->dst_sequence = 2;
+	memcpy(coded, h264_b, sizeof(h264_b));
+	put_unaligned_le32(sizeof(h264_b), meta + 0x180);
+	ave_sess_test_init_dst(dst);
+	KUNIT_ASSERT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_FALSE(test, key);
+	KUNIT_EXPECT_TRUE(test, sess->slot[0].bframe);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0),
+			sizeof(h264_b));
+
+	/* Frame 5 (forced/GOP IDR): SPS/PPS prepended again. */
+	ctx->dst_sequence = 5;
+	memcpy(coded, h264_idr, sizeof(h264_idr));
+	put_unaligned_le32(sizeof(h264_idr), meta + 0x180);
+	ave_sess_test_init_dst(dst);
+	KUNIT_ASSERT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_TRUE(test, key);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0),
+			sizeof(h264_ps) + sizeof(h264_idr));
+
+	/* Frame 6 (IDR with parameter_set_bits == 0): replayed from cache. */
+	ctx->dst_sequence = 6;
+	put_unaligned_le32(0, meta + 0x98);
+	ave_sess_test_init_dst(dst);
+	KUNIT_ASSERT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_TRUE(test, key);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0),
+			sizeof(h264_ps) + sizeof(h264_idr));
+
+	/* Corrupt param_sets header still fails with -EPROTO even on P-frames. */
+	ctx->dst_sequence = 7;
+	memcpy(coded, h264_p, sizeof(h264_p));
+	put_unaligned_le32(sizeof(h264_ps) * 8, meta + 0x98);
+	ps_buf[0] = 0xff;
+	ave_sess_test_init_dst(dst);
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), -EPROTO);
+
+	/* HEVC on 6070: IDR carries VPS/SPS/PPS, P and B omit them, B detected. */
+	sess->p.codec = AVE_CODEC_HEVC;
+	sess->param_sets_cache_len = 0;
+	sess->hevc_extra_bits = 0;
+	memcpy(ps_buf, hevc_ps, sizeof(hevc_ps));
+	memcpy(coded, hevc_body, sizeof(hevc_body));
+	put_unaligned_le32(sizeof(hevc_ps) * 8, meta + 0x98);
+	put_unaligned_le32(sizeof(hevc_body), meta + 0x180);
+
+	/* Frame 0 (HEVC IDR): VPS/SPS/PPS + slice header + body. */
+	ctx->dst_sequence = 0;
+	memcpy(shdr, hevc_shdr_idr, sizeof(hevc_shdr_idr));
+	put_unaligned_le32(sizeof(hevc_shdr_idr), meta + 0x398);
+	ave_sess_test_init_dst(dst);
+	KUNIT_ASSERT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_TRUE(test, key);
+	KUNIT_EXPECT_FALSE(test, sess->slot[0].bframe);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0),
+			sizeof(hevc_ps) + sizeof(hevc_shdr_idr) + sizeof(hevc_body));
+
+	/* Frame 1 (HEVC P): no VPS/SPS/PPS, slice header + body only. */
+	ctx->dst_sequence = 1;
+	memcpy(shdr, hevc_shdr_p, sizeof(hevc_shdr_p));
+	put_unaligned_le32(sizeof(hevc_shdr_p), meta + 0x398);
+	ave_sess_test_init_dst(dst);
+	KUNIT_ASSERT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_FALSE(test, key);
+	KUNIT_EXPECT_FALSE(test, sess->slot[0].bframe);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0),
+			sizeof(hevc_shdr_p) + sizeof(hevc_body));
+
+	/* Frame 2 (HEVC B): no VPS/SPS/PPS, B-frame still detected via cached PPS bits. */
+	ctx->dst_sequence = 2;
+	memcpy(shdr, hevc_shdr_b, sizeof(hevc_shdr_b));
+	put_unaligned_le32(sizeof(hevc_shdr_b), meta + 0x398);
+	ave_sess_test_init_dst(dst);
+	KUNIT_ASSERT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_FALSE(test, key);
+	KUNIT_EXPECT_TRUE(test, sess->slot[0].bframe);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0),
+			sizeof(hevc_shdr_b) + sizeof(hevc_body));
+
+	/* Frame 5 (HEVC forced/GOP IDR): VPS/SPS/PPS prepended again. */
+	ctx->dst_sequence = 5;
+	memcpy(shdr, hevc_shdr_idr, sizeof(hevc_shdr_idr));
+	put_unaligned_le32(sizeof(hevc_shdr_idr), meta + 0x398);
+	ave_sess_test_init_dst(dst);
+	KUNIT_ASSERT_EQ(test, ave_sess_output(ctx, 0, &dst->vbuf, &key), 0);
+	KUNIT_EXPECT_TRUE(test, key);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vbuf.vb2_buf, 0),
+			sizeof(hevc_ps) + sizeof(hevc_shdr_idr) + sizeof(hevc_body));
+}
+
 struct ave_sess_mctf_stub_state {
 	unsigned int calls;
 	int fail_first;
@@ -2286,24 +2541,34 @@ static void ave_sess_level_and_fps_guard_test(struct kunit *test)
 	struct ave_params out = {};
 
 	/* Out-of-range requested level index must be rejected. */
-	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, ARRAY_SIZE(ave_h264_levels)),
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, ARRAY_SIZE(ave_h264_levels), false),
 			-EINVAL);
 	p.codec = AVE_CODEC_HEVC;
-	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, ARRAY_SIZE(ave_hevc_levels)),
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, AVE_HEVC_DEFAULT_LEVELS, false),
 			-EINVAL);
 
 	/* Zero fps_den or fps_num must fail with -EINVAL (no div-by-zero). */
 	p.fps_den = 0;
-	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false), -EINVAL);
 	p.fps_den = 1;
 	p.fps_num = 0;
-	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false), -EINVAL);
 
 	/* Valid params select a level within 1..ARRAY_SIZE. */
 	p.fps_num = 30;
-	KUNIT_EXPECT_GT(test, ave_pick_level(&p, 0), 0);
-	KUNIT_EXPECT_LE(test, ave_pick_level(&p, 0),
-			(int)ARRAY_SIZE(ave_hevc_levels));
+	KUNIT_EXPECT_GT(test, ave_pick_level(&p, 0, false), 0);
+	KUNIT_EXPECT_LE(test, ave_pick_level(&p, 0, false),
+			AVE_HEVC_DEFAULT_LEVELS);
+
+	/* 8K needs a level above 5.1, which only hevc_8k variants have. */
+	p.width = 7680;
+	p.height = 4320;
+	p.cw = 7680;
+	p.ch = 4320;
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false), -EINVAL);
+	KUNIT_EXPECT_GT(test, ave_pick_level(&p, 0, true), AVE_HEVC_DEFAULT_LEVELS);
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, ARRAY_SIZE(ave_hevc_levels), true),
+			-EINVAL);
 
 	/* ave_sess_params() must reject zero timeperframe numerator/denominator. */
 	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
@@ -2665,6 +2930,7 @@ static struct kunit_case ave_sess_kunit_cases[] = {
 	KUNIT_CASE(ave_sess_starved_test),
 	KUNIT_CASE(ave_sess_dump_bounds_test),
 	KUNIT_CASE(ave_sess_output_bounds_test),
+	KUNIT_CASE(ave_sess_6070_param_sets_test),
 	KUNIT_CASE(ave_sess_mctf_borrow_rollback_test),
 	KUNIT_CASE(ave_sess_level_and_fps_guard_test),
 	KUNIT_CASE(ave_sess_reply_done_fifo_cap_test),

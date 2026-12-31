@@ -973,8 +973,7 @@ impl AuroraFile {
         reg.topo
             .fill_device_info(reg.spec, reg.fw.fw_version(), args);
         if reg.ledger.capacity != 0 {
-            args.memory_limit = reg.ledger.capacity;
-            args.client_memory_limit = reg.ledger.client_capacity();
+            (args.memory_limit, args.client_memory_limit) = reg.ledger.commitment_limits();
         }
         /* Every queue takes the hint; only SKSM queues use it (sharing WorkNodes). */
         args.feat_compat |=

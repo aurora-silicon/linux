@@ -693,6 +693,9 @@ static void avd_av1_expect_noncoherent_state(struct kunit *test,
 	KUNIT_EXPECT_TRUE(test, res.updated_cdf_survived);
 	KUNIT_EXPECT_TRUE(test, res.preserved_cdf_survived);
 	KUNIT_EXPECT_TRUE(test, res.error_preserved_cdf);
+	KUNIT_EXPECT_TRUE(test, res.saved_ref_accepted);
+	KUNIT_EXPECT_TRUE(test, res.lost_ref_refused);
+	KUNIT_EXPECT_TRUE(test, res.missing_ref_refused);
 	KUNIT_EXPECT_TRUE(test, res.seg_off_capture);
 	KUNIT_EXPECT_TRUE(test, res.hw_seg_copied);
 	KUNIT_EXPECT_TRUE(test, res.cpu_seg_survived);

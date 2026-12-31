@@ -39,6 +39,9 @@ static void init(void)
 	mapping_frees = mapping_unmaps = mapping_detaches = 0;
 	submit_result = 0;
 	test_ctrl_addr = (char *)coproc + regs.ctrl;
+	test_boot_arg_addr = (char *)coproc + regs.boot_arg;
+	power_cycles = power_goes_at = 0;
+	pm_resume_err = 0;
 	ave.dev = &dev;
 	dev.drvdata = &ave;
 	ave.variant = &variant;
@@ -56,6 +59,14 @@ static void init(void)
 	}
 }
 
+/* The session owns one of the device's runtime PM references. */
+static void session_holds_pm(struct ave_session *sess)
+{
+#ifdef TEST_AVE_SESSION_PM
+	sess->pm_held = true;
+#endif
+}
+
 static void owners(void)
 {
 	for (unsigned int i = 0; i < 2; i++) {
@@ -66,6 +77,7 @@ static void owners(void)
 		ctx[i].sess->p.codec = AVE_CODEC_H264;
 		ctx[i].sess->hdr.cpu = (void *)1;
 		ave.sessions[i] = &ctx[i];
+		session_holds_pm(ctx[i].sess);
 		dev.refs++;
 	}
 	ave.fw_state = AVE_FW_RUNNING;
@@ -243,6 +255,69 @@ static void sleep_guarantees(void)
 	assert(suspends == 8 && resumes == 6);
 	assert(!ave_resume(&dev) && resumes == 8);
 }
+
+#ifdef TEST_AVE_OWN_SUSPEND
+/*
+ * System sleep closes every session. One that stays idle afterwards must not
+ * keep the encoder powered: the halted coprocessor restarts only once its
+ * power went away, so another client's session would never start.
+ */
+static void sleep_drops_idle_pm(void)
+{
+	init();
+	owners();
+	mutex_lock(&ave.hw_lock);
+	driver_v4l2_suspend(&ave);
+	mutex_unlock(&ave.hw_lock);
+	assert(!ave_session_count(&ave) && ave.fw_state == AVE_FW_HALTED);
+	assert(ctx[0].sess->resume && ctx[1].sess->resume);
+	assert(!dev.refs);
+
+	/* The next frame opens the session again, with a reference. */
+	ave.fw_state = AVE_FW_RUNNING;
+	assert(!driver_session_reopen(&ctx[0]));
+	assert(dev.refs == 1 && !ctx[0].sess->resume && ave_session_count(&ave) == 1);
+
+	/* Without power the session stays closed and owns nothing. */
+	pm_resume_err = -EIO;
+	assert(driver_session_reopen(&ctx[1]) == -EIO);
+	assert(dev.refs == 1 && ctx[1].sess->resume);
+
+	/* Closing the file of the idle client leaves the other's reference. */
+	pm_resume_err = 0;
+	ave_session_end(&ctx[1]);
+	assert(!ctx[1].sess && dev.refs == 1);
+	ave_session_end(&ctx[0]);
+	assert(!ctx[0].sess && !dev.refs);
+
+	stop_seen = power_seen = true;
+	mutex_lock(&ave.hw_lock);
+	ave_sess_reap(&ave);
+	mutex_unlock(&ave.hw_lock);
+	assert(!ave.failed_sessions);
+
+	/* Frames the firmware still has: its recovery needs the reference. */
+	init();
+	owners();
+	ctx[0].sess->slot[0].busy = true;
+	ctx[0].sess->busy = 1;
+	mutex_lock(&ave.hw_lock);
+	driver_v4l2_suspend(&ave);
+	mutex_unlock(&ave.hw_lock);
+	assert(dev.refs == 1);
+	ave_session_end(&ctx[0]);
+	assert(!dev.refs);
+	pm_resume_err = -EIO;
+	ave_session_end(&ctx[1]);
+	assert(!ctx[1].sess && !dev.refs);
+	pm_resume_err = 0;
+	stop_seen = power_seen = true;
+	mutex_lock(&ave.hw_lock);
+	ave_sess_reap(&ave);
+	mutex_unlock(&ave.hw_lock);
+	assert(!ave.failed_sessions);
+}
+#endif
 
 static void recovery_failures(void)
 {
@@ -592,6 +667,85 @@ static void session_lifetime(void)
 	ave_sess_destroy(&ctx[0]);
 	assert(freed == 2 && !ave.failed_sessions);
 }
+
+#ifdef TEST_AVE_REAP_FIRST
+/* One ended session, its memory kept, the coprocessor halted and still powered. */
+static struct ave_session *ended_session(void)
+{
+	struct ave_session *sess;
+
+	init();
+	sess = calloc(1, sizeof(*sess));
+	assert(sess);
+	sess->handed = true;
+	sess->hdr.cpu = (void *)1;
+	ctx[0].sess = sess;
+	ave.fw_ever_ran = true;
+	ave.fw_state = AVE_FW_RUNNING;
+	ave_sess_destroy(&ctx[0]);
+	ave.fw_state = AVE_FW_HALTED;
+	*(u32 *)test_boot_arg_addr = 0x10000;
+	mailbox[AVE_MBOX_SCRATCH(0) / 4] = AVE_BOOT_MAGIC;
+	assert(!freed && ave.failed_sessions == sess);
+	return sess;
+}
+
+/* An ended session's memory goes before the next session allocates its own. */
+static void make_room_for_next_session(void)
+{
+	struct ave_session *sess;
+
+	/* The power goes at the third try: freed there, not before. */
+	ended_session();
+	power_goes_at = 2;
+	ave_session_make_room(&ctx[1]);
+	assert(power_cycles == 2 && freed == 1 && !ave.failed_sessions);
+	assert(!dev.refs && ave.fw_state == AVE_FW_HALTED);
+	/* The mailbox is left for the restart, which needs no power cycle more. */
+	assert(mailbox[AVE_MBOX_SCRATCH(0) / 4] == AVE_BOOT_MAGIC);
+	mutex_lock(&ave.hw_lock);
+	assert(!ave_fw_prepare_restart(&ave));
+	mutex_unlock(&ave.hw_lock);
+	assert(!mailbox[AVE_MBOX_SCRATCH(0) / 4] && freed == 1);
+
+	/* Nothing kept: the power is not touched. */
+	power_cycles = 0;
+	ave_session_make_room(&ctx[1]);
+	assert(!power_cycles && !dev.refs);
+
+	/* The power never goes: nothing is freed, no reference leaks. */
+	sess = ended_session();
+	ave_session_make_room(&ctx[1]);
+	assert(power_cycles == AVE_RESTART_TRIES - 1 && !dev.refs);
+	assert(!freed && ave.failed_sessions == sess);
+
+	/* It cannot resume, at first or between two tries. */
+	pm_resume_err = -EIO;
+	ave_session_make_room(&ctx[1]);
+	assert(!freed && !dev.refs && ave.failed_sessions == sess);
+	pm_resume_err = 0;
+
+	/* Another session runs: its memory and the kept one's stay, no cycle. */
+	power_cycles = 0;
+	ave.sessions[0] = &ctx[0];
+	ave.fw_state = AVE_FW_RUNNING;
+	ave_session_make_room(&ctx[1]);
+	assert(!power_cycles && !dev.refs && !freed && ave.failed_sessions == sess);
+	ave.sessions[0] = NULL;
+
+	/* Broken firmware is stopped by its recovery, not here. */
+	ave.fw_state = AVE_FW_BROKEN;
+	ave_session_make_room(&ctx[1]);
+	assert(!power_cycles && !freed && ave.fw_state == AVE_FW_BROKEN);
+
+	/* After that recovery the reset is confirmed here. */
+	ave.fw_state = AVE_FW_RECOVERING;
+	power_goes_at = 1;
+	ave_session_make_room(&ctx[1]);
+	assert(power_cycles == 1 && freed == 1 && !ave.failed_sessions);
+	assert(ave.fw_state == AVE_FW_HALTED && !dev.refs);
+}
+#endif
 
 /* A BOOT_ARG that did not hold its boot value proves nothing: never reap. */
 static void unusable_witness(void)
@@ -1344,6 +1498,7 @@ static void dual_engine_independent_pm(void)
 	ctx1.sess->slot[0].issue_gen = 1;
 	ctx1.sess->busy = 1;
 	ave1.sessions[0] = &ctx1;
+	session_holds_pm(ctx1.sess);
 	dev1.refs = 1;
 
 	owners();
@@ -1665,8 +1820,15 @@ int main(void)
 	failed_start();
 	strict_6070_recovery();
 	restart_after_scratch_halt();
+#ifdef TEST_AVE_REAP_FIRST
+	make_room_for_next_session();
+	puts("ok: ended sessions' memory freed before the next session allocates");
+#endif
 	buffer_failure();
 	sleep_guarantees();
+#ifdef TEST_AVE_OWN_SUSPEND
+	sleep_drops_idle_pm();
+#endif
 	recovery_failures();
 	busy_ring_deadline();
 	quiet_ring_deadline();
@@ -1677,6 +1839,9 @@ int main(void)
 	dual_engine_independent_pm();
 	t6031_reply_freshness();
 	puts("ok: strict T6031 DART audit, dual-engine independent PM, reply freshness");
+#endif
+#ifdef TEST_AVE_OWN_SUSPEND
+	puts("ok: idle sessions closed for sleep give their PM reference back");
 #endif
 	puts("ok: recovery ownership, queues, quarantine, reset proof, rate limit, "
 	     "PM rollback, DATA, IPC deadline and interrupt wait, MMAP/dma-buf release ordering, "

@@ -334,9 +334,12 @@ properties:
   apple,rtkit-running:
     type: boolean
     description:
-      Set by the loader when an earlier stage already completed RTKit
+      Set by the loader when it or an earlier stage already completed RTKit
       HELLO/EPMAP on a T8152 external display coprocessor and handed it over
-      running, so the kernel adopts the running session instead of waking it.
+      running, with its application endpoints stopped, so the kernel adopts the
+      running session instead of waking it. Without the property there is no
+      session, and the kernel has to wake the coprocessor. The main one's state
+      is in /chosen (apple,dcp-rtkit-running).
 
   apple,rtkit-handoff:
     $ref: /schemas/types.yaml#/definitions/string

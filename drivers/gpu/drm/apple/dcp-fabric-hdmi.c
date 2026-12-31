@@ -618,6 +618,17 @@ void dcp_hdmi_converter_off_work(struct work_struct *work)
 	dcp_ext_idle_kick(dcp);
 }
 
+/*
+ * Masking the GPIO during sleep can lose a rising edge. Once the IRQ is
+ * enabled again, let its thread recheck the level and take the usual
+ * fabric lock before connecting a newly attached sink.
+ */
+void dcp_hdmi_replay_plug(struct apple_dcp *dcp)
+{
+	if (!READ_ONCE(dcp->dptxport[0].connected) && dcp_hdmi_port_attached(dcp))
+		irq_wake_thread(dcp->hdmi_hpd_irq, dcp);
+}
+
 /* Caller enables the HPD IRQ first; a later edge invalidates this sample. */
 static u64 dcp_resume_presence_edge(void *ctx)
 {

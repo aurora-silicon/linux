@@ -393,7 +393,7 @@ static void *devm_kmemdup(struct device *dev, const void *src, size_t len, unsig
     (void)dev; (void)src; (void)len; (void)gfp;
     return NULL;
 }
-static const struct apple_dcp_hw_data *of_device_get_match_data(struct device *dev)
+static const struct apple_dcp_hw_data *dcp_hw_data(struct device *dev)
 {
     return dev->hw;
 }
@@ -448,7 +448,7 @@ static bool dcp_ext26_admitted(struct device_node *np) { return ext26; }
 def v27_panel_handoff(root):
     source = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
     profiles = ('t6030', 't8122', 't6031', 't6041')
-    match = '\n'.join(block(source, f'static const struct apple_dcp_hw_data apple_dcp_hw_{soc} =')
+    match = '\n'.join(block(source, f'const struct apple_dcp_hw_data apple_dcp_hw_{soc} =')
                       + ';' for soc in profiles)
     profile = block(source, 'static void dcp_apply_dt_profile(')
     internal = (root / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()
