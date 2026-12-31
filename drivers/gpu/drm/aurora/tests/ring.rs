@@ -1497,6 +1497,22 @@ mod suite {
         );
     }
 
+    /// Classic 27.2 Class-2 compute queues require a same-pipe Hold barrier on uncached
+    /// `fw_stamp_va` whenever an earlier compute of the same reset generation is still in flight
+    /// and no `FS->C` or cross-queue barrier already precedes the work item.
+    #[test]
+    fn test_classic_compute_self_hold() {
+        eqs!(
+            queue::classic_compute_self_hold(false, false, true, true, true, 0x309d00) => Some(0x309d00),
+            queue::classic_compute_self_hold(true, false, true, true, true, 0x309d00) => None,
+            queue::classic_compute_self_hold(false, true, true, true, true, 0x309d00) => None,
+            queue::classic_compute_self_hold(false, false, false, true, true, 0x309d00) => None,
+            queue::classic_compute_self_hold(false, false, true, false, true, 0x309d00) => None,
+            queue::classic_compute_self_hold(false, false, true, true, false, 0x309d00) => None,
+            queue::classic_compute_self_hold(false, false, true, true, true, 0) => None
+        );
+    }
+
     /// Tiling that names a render on HAL200's only pair waits for the later of the two stages'.
     #[test]
     fn test_hal200_one_pair_ta_wait() {

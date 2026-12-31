@@ -220,6 +220,30 @@ pub(crate) const fn classic_fs_compute_hold(producer_initbm: bool, initbm_live: 
     producer_initbm || initbm_live
 }
 
+/// The previous compute's FW stamp to wait on with a same-pipe Hold barrier before emitting
+/// another Classic 27.2 compute command on the same pipe, if any. Class-2 compute queues run
+/// consecutive computes concurrently without an explicit barrier, and Classic 27.2 firmware
+/// can otherwise scan past unbarriered computes into a trailing `FS->C` barrier and stall
+/// without starting them. Matches `asahi/g15` by emitting the same-pipe Hold barrier only
+/// when no `FS->C` or cross-queue barrier already precedes this work item (avoiding back-to-back
+/// barriers carrying the same target stamp).
+pub(crate) const fn classic_compute_self_hold(
+    has_prior_render: bool,
+    has_cross_bar: bool,
+    comp_in_flight: bool,
+    registered: bool,
+    same_rgen: bool,
+    prev_target: u32,
+) -> Option<u32> {
+    if !has_prior_render && !has_cross_bar && comp_in_flight && registered && same_rgen
+        && prev_target != 0
+    {
+        Some(prev_target)
+    } else {
+        None
+    }
+}
+
 /// The later of the renders the two stages of a HAL200 render name, unless it has retired.
 pub(crate) fn hal200_ta_through(
     log: &RenderLog, cmd: &DecodedCmd, pair: usize, retired: u64,

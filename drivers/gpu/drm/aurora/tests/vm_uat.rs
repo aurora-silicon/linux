@@ -868,12 +868,17 @@ mod suite {
             shim::classic_vertex_clustering() => -1
         );
         checks!(
-            fw::CL_QSTATE_OFF + 0x80 <= fw::CL_PIPE_SCRATCH_BYTES,
+            fw::CL_USER_STAMP_OFF + 0x40 <= fw::CL_FW_STAMP_OFF,
+            fw::CL_FW_STAMP_OFF + 0x40 <= fw::CL_THRESHOLD_OFF,
+            fw::CL_QSTATE_OFF + 0x80 <= fw::CL_RING_OFF,
+            fw::CL_RING_OFF + 256 * 8 <= fw::CL_NOTIFIER_OFF,
+            fw::CL_NOTIFIER_OFF + 0x600 <= fw::CL_PIPE_SCRATCH_BYTES,
             fw::CL_QINFO_OFF + 0x24c0 <= fw::CL_PIPE_CACHED_BYTES,
-            fw::CL_R_FS_QSTATE_OFF + 0x80 <= fw::CL_R_GRAPH_BYTES,
-            fw::CL_R_FS_FW_STAMP_OFF + 0x80 <= fw::CL_R_TA_FW_STAMP_OFF,
-            fw::CL_R_TA_FW_STAMP_OFF + 0x80 <= fw::CL_R_TA_JOB_LIST_OFF,
-            fw::CL_R_FS_RING_OFF + 256 * 8 <= fw::CL_R_TA_NOTIFIER_OFF,
+            fw::CL_R_FS_FW_STAMP_OFF + 0x40 <= fw::CL_R_TA_FW_STAMP_OFF,
+            fw::CL_R_TA_FW_STAMP_OFF + 0x40 <= fw::CL_R_THRESHOLD_OFF,
+            fw::CL_R_FS_QSTATE_OFF + 0x80 <= fw::CL_R_TA_RING_OFF,
+            fw::CL_R_TA_RING_OFF + 256 * 8 <= fw::CL_R_FS_RING_OFF,
+            fw::CL_R_FS_RING_OFF + 256 * 8 <= fw::CL_R_GRAPH_BYTES,
             fw::CL_R_TA_NOTIFIER_OFF + 0x600 <= fw::CL_R_FS_NOTIFIER_OFF,
             fw::CL_R_FS_NOTIFIER_OFF + 0x600 <= fw::CL_R_TA_QINFO_OFF,
             fw::CL_R_FS_QINFO_OFF + 0x24c0 <= fw::CL_R_CACHED_BYTES

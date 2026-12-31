@@ -4,30 +4,39 @@
 
 use super::*;
 
-/* Classic compute pipe: uncached WC status page vs ASC-cached (0x443) work/queue graph. */
+/* Classic compute pipe: uncached WC status/ring/stamp/notifier page vs ASC-cached (0x443)
+ * write-once queue graph (`job_list`, `qinfo`). */
 pub(crate) const CL_PIPE_SCRATCH_BYTES: usize = 0x4000;
 
 pub(crate) const CL_USER_STAMP_OFF: usize = 0x0000;
+
+pub(crate) const CL_FW_STAMP_OFF: usize = 0x0040;
 
 pub(crate) const CL_THRESHOLD_OFF: usize = 0x0080;
 
 pub(crate) const CL_QSTATE_OFF: usize = 0x0100;
 
-pub(crate) const CL_PIPE_CACHED_BYTES: usize = 0x8000;
-
-pub(crate) const CL_FW_STAMP_OFF: usize = 0x0000;
-
-pub(crate) const CL_JOB_LIST_OFF: usize = 0x0100;
-
 pub(crate) const CL_RING_OFF: usize = 0x0200;
 
 pub(crate) const CL_NOTIFIER_OFF: usize = 0x1000;
 
+pub(crate) const CL_PIPE_CACHED_BYTES: usize = 0x8000;
+
+pub(crate) const CL_JOB_LIST_OFF: usize = 0x0100;
+
 pub(crate) const CL_QINFO_OFF: usize = 0x2000;
 
-const _: () = assert!(CL_QSTATE_OFF + 0x80 <= CL_PIPE_SCRATCH_BYTES);
+const _: () = assert!(CL_USER_STAMP_OFF + 0x40 <= CL_FW_STAMP_OFF);
+
+const _: () = assert!(CL_FW_STAMP_OFF + 0x40 <= CL_THRESHOLD_OFF);
+
+const _: () = assert!(CL_QSTATE_OFF + 0x80 <= CL_RING_OFF);
 
 const _: () = assert!(CL_RING_OFF + 256 * 8 <= CL_NOTIFIER_OFF);
+
+const _: () = assert!(CL_NOTIFIER_OFF + 0x600 <= CL_PIPE_SCRATCH_BYTES);
+
+const _: () = assert!(CL_JOB_LIST_OFF + 0x80 <= CL_QINFO_OFF);
 
 const _: () = assert!(CL_QINFO_OFF + 0x24c0 <= CL_PIPE_CACHED_BYTES);
 
@@ -42,12 +51,17 @@ pub(crate) const CL_WORK_TOTAL_BYTES: usize = CL_WORK_SLOTS * CL_WORK_SLOT_STRID
 /// Maximum ring entries a single Classic compute submit can append (up to 2 barriers + 1 work).
 pub(crate) const CLASSIC_MAX_COMP_RING_ENTRIES: u32 = 3;
 
-/* Classic render pipe: uncached WC status page vs ASC-cached (0x443) work/notifier graph. */
+/* Classic render pipe: uncached WC status/ring/stamp page vs ASC-cached (0x443)
+ * write-once queue/notifier graph. */
 pub(crate) const CL_R_GRAPH_BYTES: usize = 0x4000;
 
 pub(crate) const CL_R_TA_USER_STAMP_OFF: usize = 0x0000;
 
 pub(crate) const CL_R_FS_USER_STAMP_OFF: usize = 0x0040;
+
+pub(crate) const CL_R_FS_FW_STAMP_OFF: usize = 0x0080;
+
+pub(crate) const CL_R_TA_FW_STAMP_OFF: usize = 0x00c0;
 
 pub(crate) const CL_R_THRESHOLD_OFF: usize = 0x0100;
 
@@ -55,19 +69,15 @@ pub(crate) const CL_R_TA_QSTATE_OFF: usize = 0x0140;
 
 pub(crate) const CL_R_FS_QSTATE_OFF: usize = 0x01c0;
 
+pub(crate) const CL_R_TA_RING_OFF: usize = 0x0800;
+
+pub(crate) const CL_R_FS_RING_OFF: usize = 0x1000;
+
 pub(crate) const CL_R_CACHED_BYTES: usize = 0x8000;
-
-pub(crate) const CL_R_FS_FW_STAMP_OFF: usize = 0x0000;
-
-pub(crate) const CL_R_TA_FW_STAMP_OFF: usize = 0x0080;
 
 pub(crate) const CL_R_TA_JOB_LIST_OFF: usize = 0x0100;
 
 pub(crate) const CL_R_FS_JOB_LIST_OFF: usize = 0x0180;
-
-pub(crate) const CL_R_TA_RING_OFF: usize = 0x0800;
-
-pub(crate) const CL_R_FS_RING_OFF: usize = 0x1000;
 
 pub(crate) const CL_R_TA_NOTIFIER_OFF: usize = 0x2000;
 
@@ -77,13 +87,17 @@ pub(crate) const CL_R_TA_QINFO_OFF: usize = 0x3000;
 
 pub(crate) const CL_R_FS_QINFO_OFF: usize = 0x5800;
 
-const _: () = assert!(CL_R_FS_QSTATE_OFF + 0x80 <= CL_R_GRAPH_BYTES);
+const _: () = assert!(CL_R_FS_FW_STAMP_OFF + 0x40 <= CL_R_TA_FW_STAMP_OFF);
 
-const _: () = assert!(CL_R_FS_FW_STAMP_OFF + 0x80 <= CL_R_TA_FW_STAMP_OFF);
+const _: () = assert!(CL_R_TA_FW_STAMP_OFF + 0x40 <= CL_R_THRESHOLD_OFF);
 
-const _: () = assert!(CL_R_TA_FW_STAMP_OFF + 0x80 <= CL_R_TA_JOB_LIST_OFF);
+const _: () = assert!(CL_R_FS_QSTATE_OFF + 0x80 <= CL_R_TA_RING_OFF);
 
-const _: () = assert!(CL_R_FS_RING_OFF + 256 * 8 <= CL_R_TA_NOTIFIER_OFF);
+const _: () = assert!(CL_R_TA_RING_OFF + 256 * 8 <= CL_R_FS_RING_OFF);
+
+const _: () = assert!(CL_R_FS_RING_OFF + 256 * 8 <= CL_R_GRAPH_BYTES);
+
+const _: () = assert!(CL_R_FS_JOB_LIST_OFF + 0x80 <= CL_R_TA_NOTIFIER_OFF);
 
 const _: () = assert!(CL_R_TA_NOTIFIER_OFF + 0x600 <= CL_R_FS_NOTIFIER_OFF);
 
@@ -2430,8 +2444,8 @@ impl Firmware {
         let cbase = fw_cached.gpu_va;
         let threshold_va = base + CL_THRESHOLD_OFF as u64;
         let qstate_va = base + CL_QSTATE_OFF as u64;
+        let ring_va = base + CL_RING_OFF as u64;
         let job_list_va = cbase + CL_JOB_LIST_OFF as u64;
-        let ring_va = cbase + CL_RING_OFF as u64;
         let qinfo_va = cbase + CL_QINFO_OFF as u64;
         let sched_ctx_va = self.classic_sched_ctx_va();
         // SAFETY: `fw_scratch.cpu` (`0x4000`) and `fw_cached.cpu` (`0x8000`) are distinct DMA objs.
@@ -2439,15 +2453,15 @@ impl Firmware {
             let s = core::slice::from_raw_parts_mut(fw_scratch.cpu, CL_PIPE_SCRATCH_BYTES);
             put_u64(s, CL_THRESHOLD_OFF, 1);
             put_u32(s, CL_QSTATE_OFF + 0x50, 256); /* CAP */
-            let c = core::slice::from_raw_parts_mut(fw_cached.cpu, CL_PIPE_CACHED_BYTES);
-            put_u64(c, CL_JOB_LIST_OFF + 0x08, job_list_va);
             for eng in 0..3usize {
                 let off = CL_NOTIFIER_OFF + eng * 0x200;
                 crate::cmd::encode_classic_notifier(
-                    &mut c[off..off + 0x118], threshold_va + (eng as u64) * 8, 1,
+                    &mut s[off..off + 0x118], threshold_va + (eng as u64) * 8, 1,
                 );
             }
-            put_u64(c, CL_NOTIFIER_OFF + 0x400, threshold_va);
+            put_u64(s, CL_NOTIFIER_OFF + 0x400, threshold_va);
+            let c = core::slice::from_raw_parts_mut(fw_cached.cpu, CL_PIPE_CACHED_BYTES);
+            put_u64(c, CL_JOB_LIST_OFF + 0x08, job_list_va);
             crate::cmd::encode_classic_qinfo(
                 &mut c[CL_QINFO_OFF..CL_QINFO_OFF + 0x24c0], is_g15_abi, qstate_va, ring_va,
                 job_list_va, qinfo_va, sched_ctx_va,
@@ -2524,10 +2538,10 @@ impl Firmware {
             let r_thresh_va = rbase + CL_R_THRESHOLD_OFF as u64;
             let ta_qs_va = rbase + CL_R_TA_QSTATE_OFF as u64;
             let fs_qs_va = rbase + CL_R_FS_QSTATE_OFF as u64;
+            let ta_rg_va = rbase + CL_R_TA_RING_OFF as u64;
+            let fs_rg_va = rbase + CL_R_FS_RING_OFF as u64;
             let ta_jl_va = rcbase + CL_R_TA_JOB_LIST_OFF as u64;
             let fs_jl_va = rcbase + CL_R_FS_JOB_LIST_OFF as u64;
-            let ta_rg_va = rcbase + CL_R_TA_RING_OFF as u64;
-            let fs_rg_va = rcbase + CL_R_FS_RING_OFF as u64;
             let ta_qi_va = rcbase + CL_R_TA_QINFO_OFF as u64;
             let fs_qi_va = rcbase + CL_R_FS_QINFO_OFF as u64;
             let sched_ctx_va = self.classic_sched_ctx_va();
