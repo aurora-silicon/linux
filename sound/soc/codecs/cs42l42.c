@@ -1268,6 +1268,29 @@ static void cs42l42_resume_unmute_work(struct work_struct *work)
 	}
 }
 
+/*
+ * Switch to the internal oscillator.
+ * SCLK must remain running until after this clock switch.
+ * Without a source of clock the I2C bus doesn't work.
+ */
+static void cs42l42_switch_to_osc_locked(struct snd_soc_component *component)
+{
+	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
+
+	lockdep_assert_held(&cs42l42->stream_lock);
+
+	regmap_multi_reg_write(cs42l42->regmap, cs42l42_to_osc_seq,
+			       ARRAY_SIZE(cs42l42_to_osc_seq));
+
+	/* Must disconnect PLL before stopping it */
+	snd_soc_component_update_bits(component, CS42L42_MCLK_SRC_SEL,
+				      CS42L42_MCLK_SRC_SEL_MASK, 0);
+	usleep_range(100, 200);
+
+	snd_soc_component_update_bits(component, CS42L42_PLL_CTL1,
+				      CS42L42_PLL_START_MASK, 0);
+}
+
 int cs42l42_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 {
 	struct snd_soc_component *component = dai->component;
@@ -1288,26 +1311,11 @@ int cs42l42_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 						      CS42L42_HP_ANA_BMUTE_MASK);
 
 		cs42l42->stream_use &= ~(1 << stream);
-		if (!cs42l42->stream_use) {
-			/*
-			 * Switch to the internal oscillator.
-			 * SCLK must remain running until after this clock switch.
-			 * Without a source of clock the I2C bus doesn't work.
-			 */
-			regmap_multi_reg_write(cs42l42->regmap, cs42l42_to_osc_seq,
-					       ARRAY_SIZE(cs42l42_to_osc_seq));
-
-			/* Must disconnect PLL before stopping it */
-			snd_soc_component_update_bits(component,
-						      CS42L42_MCLK_SRC_SEL,
-						      CS42L42_MCLK_SRC_SEL_MASK,
-						      0);
-			usleep_range(100, 200);
-
-			snd_soc_component_update_bits(component, CS42L42_PLL_CTL1,
-						      CS42L42_PLL_START_MASK, 0);
-		}
+		if (!cs42l42->stream_use)
+			cs42l42_switch_to_osc_locked(component);
 	} else {
+		cs42l42->resume_unmute_dai = dai;
+
 		/*
 		 * ASoC's card resume unmutes the playback DAIs that were
 		 * active at suspend while the card is still below D0 and the
@@ -1321,7 +1329,6 @@ int cs42l42_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 		 */
 		if (!cs42l42->sdw_peripheral &&
 		    snd_power_get_state(component->card->snd_card) != SNDRV_CTL_POWER_D0) {
-			cs42l42->resume_unmute_dai = dai;
 			clear_bit(stream, &cs42l42->resume_unmute_clocked);
 			set_bit(stream, &cs42l42->resume_unmute);
 			return 0;
@@ -2754,6 +2761,35 @@ static const struct reg_sequence __maybe_unused cs42l42_shutdown_seq[] = {
 	REG_SEQ0(CS42L42_PWR_CTL1,		0xFF)
 };
 
+/*
+ * ASoC's card suspend mutes the playback streams only, so a capture stream that
+ * is open over the sleep still has the codec on SCLK, and the clock registers in
+ * the cache with it. The codec comes out of reset on its oscillator with the PLL
+ * stopped. Writing those registers back would select the PLL before it runs, and
+ * without a clock the codec does not answer on I2C. Go back to the oscillator
+ * here, as the stream's mute does, and hold its unmute until the host has
+ * triggered it again. A SoundWire codec is clocked by its bus and has no trigger.
+ */
+static void cs42l42_suspend_streams(struct cs42l42_private *cs42l42)
+{
+	int stream;
+
+	guard(mutex)(&cs42l42->stream_lock);
+
+	if (cs42l42->sdw_peripheral || !cs42l42->stream_use)
+		return;
+
+	for_each_pcm_streams(stream) {
+		if (!(cs42l42->stream_use & BIT(stream)))
+			continue;
+		clear_bit(stream, &cs42l42->resume_unmute_clocked);
+		set_bit(stream, &cs42l42->resume_unmute);
+	}
+
+	cs42l42->stream_use = 0;
+	cs42l42_switch_to_osc_locked(cs42l42->resume_unmute_dai->component);
+}
+
 int cs42l42_suspend(struct device *dev)
 {
 	struct cs42l42_private *cs42l42 = dev_get_drvdata(dev);
@@ -2765,8 +2801,9 @@ int cs42l42_suspend(struct device *dev)
 	if (!cs42l42->init_done)
 		return 0;
 
-	/* ASoC has muted the streams by now, which drops a held resume unmute */
+	/* ASoC has muted the playback streams by now, which drops a held resume unmute */
 	cancel_work_sync(&cs42l42->resume_unmute_work);
+	cs42l42_suspend_streams(cs42l42);
 
 	/*
 	 * Wait for threaded irq handler to be idle and stop it processing

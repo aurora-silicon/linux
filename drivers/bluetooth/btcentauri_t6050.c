@@ -13,6 +13,7 @@
 #include <linux/property.h>
 #include <linux/random.h>
 #include <linux/sizes.h>
+#include <linux/soc/apple/sleep-ans.h>
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
@@ -1043,15 +1044,17 @@ static int cen_hci_open(struct hci_dev *hdev)
  * Remote wake has one route: across s2idle the N1 stays in D0 on its kept link
  * and Beta signals PME from D0 (cen_suspend_noirq). A firmware sleep keeps the
  * N1 only for Wi-Fi's WoWLAN and otherwise tears Bluetooth down, so it offers
- * no Bluetooth wake. HCI asks before the sleep state is chosen, so this goes by
- * the default.
+ * no Bluetooth wake. HCI asks before pm_suspend_target_state is set.
+ * A veto can select idle for this attempt only. Managed deep sleep
+ * also uses the no-platform device ordering, but tears down the link.
  */
 static bool cen_hci_wakeup(struct hci_dev *hdev)
 {
 	struct cen_bt *bt = hci_get_drvdata(hdev);
+	bool idle = pm_suspend_default_s2idle() ||
+		    (pm_suspend_no_platform() && !apple_sleep_managed_owner());
 
-	return device_may_wakeup(&bt->pdev->dev) && pm_suspend_default_s2idle() &&
-	       pci_pme_capable(bt->pdev, PCI_D0);
+	return idle && device_may_wakeup(&bt->pdev->dev) && pci_pme_capable(bt->pdev, PCI_D0);
 }
 
 static int cen_hci_close(struct hci_dev *hdev)

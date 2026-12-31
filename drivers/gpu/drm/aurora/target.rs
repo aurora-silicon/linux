@@ -58,6 +58,58 @@ const _: () = {
     assert!(META_SLOT_BYTES % PAGE_SIZE as u64 == 0);
 };
 
+/// Active `(offset, len)` sub-ranges inside one `META_SLOT_BYTES` per-render clustering metadata
+/// copy (`gtp[4..8]`) that the TA tiler reads and writes:
+/// - `gtp[4]` (`0x0000`, `0x1c948`): cluster state, `groups * 0x300 + 0x680`
+/// - `gtp[5]` (`0x4000`, `0x1c888`): cluster scratch, `max(groups * 0x5c0, 0x2800 / 0xa00)`
+/// - `gtp[6]` (`0x8000`, `0x16c41`/`0x1ca40`): PB groups,
+///   `max((pb_pages.div_ceil(0x1800) + 1) * 8 * 64, 0x1c00)` (128-byte aligned)
+/// - `gtp[7]` (`0xc000`, `0x1c920`): tiler trailer, `0x4000` for >2 clusters (`0x80` otherwise)
+///
+/// Sizing takes the max of stock `TargetSlices` and multi-cluster `ClassicClusterLayout` floors so
+/// 4-cluster T6041 TA hardware never sees stale state across renders while skipping the unused
+/// inter-slice gaps and the 176 KiB trailing padding past `gtp[7] + 0x4000`. The backing object is
+/// zero-initialized at allocation (`__GFP_ZERO`), and each range is bounded by its slice capacity.
+pub(crate) const fn meta_clear_ranges(num_clusters: u32, max_pb_pages: u64) -> [(usize, usize); 4] {
+    const OFF4: usize = (M5_TAIL_SLICES[1].1 - META_TAIL_OFF) as usize;
+    const OFF5: usize = (M5_TAIL_SLICES[2].1 - META_TAIL_OFF) as usize;
+    const OFF6: usize = (M5_TAIL_SLICES[3].1 - META_TAIL_OFF) as usize;
+    const OFF7: usize = (M5_TAIL_SLICES[4].1 - META_TAIL_OFF) as usize;
+    const CAP4: u64 = (OFF5 - OFF4) as u64;
+    const CAP5: u64 = (OFF6 - OFF5) as u64;
+    const CAP6: u64 = (OFF7 - OFF6) as u64;
+    const CAP7: u64 = META_SLOT_BYTES - (OFF7 as u64);
+    const GTP5_MIN_2C: u64 = 0xa00;
+    const GTP5_MIN_4C: u64 = 0x2800;
+    const GTP6_MIN: u64 = 0x1c00;
+    const GTP7_MIN_2C: u64 = 0x80;
+    const GTP7_MIN_4C: u64 = 0x4000;
+    const _: () = {
+        assert!(M5_TAIL_SLICES[1].0 == 4);
+        assert!(M5_TAIL_SLICES[2].0 == 5);
+        assert!(M5_TAIL_SLICES[3].0 == 6);
+        assert!(M5_TAIL_SLICES[4].0 == 7);
+        assert!(GTP5_MIN_4C <= CAP5);
+        assert!(GTP6_MIN <= CAP6);
+        assert!(GTP7_MIN_4C <= CAP7);
+    };
+
+    let groups = if num_clusters == 0 { 1u64 } else { num_clusters as u64 };
+    let len4_raw = align_up(sat_add(sat_mul(groups, 0x300), 0x680), 64);
+    let len4 = if len4_raw > CAP4 { CAP4 } else { len4_raw } as usize;
+    let gtp5_stock = sat_mul(groups, 0x5c0);
+    let gtp5_floor = if groups > 2 { GTP5_MIN_4C } else { GTP5_MIN_2C };
+    let len5_raw = align_up(if gtp5_stock > gtp5_floor { gtp5_stock } else { gtp5_floor }, 64);
+    let len5 = if len5_raw > CAP5 { CAP5 } else { len5_raw } as usize;
+    let pages = if max_pb_pages == 0 { 1u64 } else { max_pb_pages };
+    let pb_groups = sat_add(pages.div_ceil(0x1800), 1);
+    let gtp6_stock = sat_mul(pb_groups, 8 * M5_SEGMENTS);
+    let len6_raw = align_up(if gtp6_stock > GTP6_MIN { gtp6_stock } else { GTP6_MIN }, 128);
+    let len6 = if len6_raw > CAP6 { CAP6 } else { len6_raw } as usize;
+    let len7 = (if groups > 2 { GTP7_MIN_4C } else { GTP7_MIN_2C }) as usize;
+    [(OFF4, len4), (OFF5, len5), (OFF6, len6), (OFF7, len7)]
+}
+
 /// Grown records and TPC objects take GPU VA directly above the render graphs' compact slices
 /// (`SksmRenderLayout`, which end here), in the part of the compact window userspace leaves the
 /// kernel: on M5 from their client VM's own window (`Vm::alloc_window_va`), as stock maps a render
@@ -276,15 +328,25 @@ impl TpcGeometry {
 }
 
 /// M5 compute graphs' default pools, in the canonical range every M5 VM keeps from user binds
-/// (`vm.rs`), above the compute and render control rings: one slot of `M5_DEFAULT_POOL_SLOT`
-/// bytes per compute QID (`qid & 31`) from here. A slot holds stock's eight blocks and the
-/// directory over the board's inventory on every board: 40 MiB on the M5 Pro, 80 MiB on the M5
-/// Max and about 160 MiB on the M5 Ultra (16 MiB blocks, a 32 MiB directory).
-pub(crate) const M5_DEFAULT_POOLS: u64 = 0x84_0000_0000;
+/// (`vm.rs`), directly above the compute and render control rings: one slot of
+/// `M5_DEFAULT_POOL_SLOT` bytes per compute QID (`qid & 31`) from here (32 * 256 MiB = 8 GiB,
+/// `[0x82_0000_0000, 0x84_0000_0000)`). A slot holds stock's eight blocks and the directory over
+/// the board's inventory on every board: 40 MiB on the M5 Pro, 80 MiB on the M5 Max and about
+/// 160 MiB on the M5 Ultra (16 MiB blocks, a 32 MiB directory).
+pub(crate) const M5_DEFAULT_POOLS: u64 = 0x82_0000_0000;
 pub(crate) const M5_DEFAULT_POOL_SLOT: u64 = 0x1000_0000;
-/// Start of the arena of M5 compute pools grown for a plan: after the default pools, to the
-/// canonical range's end.
+/// Start of the unified M5/M6 dynamic SKSM pool arena: directly above the default compute pool
+/// slots to the canonical reservation's end (`[0x84_0000_0000, 0x90_0000_0000)`, 48 GiB). Render
+/// pools allocate bottom-up and grown compute pools allocate top-down so both engines share all
+/// 48 GiB dynamically without mixed-size fragmentation.
 pub(crate) const M5_POOL_ARENA_START: u64 = M5_DEFAULT_POOLS + 32 * M5_DEFAULT_POOL_SLOT;
+pub(crate) const M5_POOL_ARENA: core::ops::Range<u64> =
+    M5_POOL_ARENA_START..crate::vm::M5_CANONICAL_RESV_END;
+const _: () = {
+    assert!(M5_DEFAULT_POOLS == 0x82_0000_0000);
+    assert!(M5_POOL_ARENA_START == 0x84_0000_0000);
+    assert!(M5_POOL_ARENA.end - M5_POOL_ARENA.start == 48u64 << 30);
+};
 
 /// G17P: the window the compute and render pools grown for ray queries share
 /// (`SksmComputeGraph::grow_g17p_pool`, `SksmRenderGraph::ensure_g17p_render_pool`), as stock
@@ -381,6 +443,48 @@ impl VaArena {
         Ok(Some(at))
     }
 
+    /// Reserve `bytes` (a whole number of pages) at the highest address aligned to `align` (a
+    /// power of two, at least a page) that has room. `ENOMEM` when no free range is large enough.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn alloc_top(&mut self, bytes: u64, align: u64) -> Result<u64> {
+        self.try_alloc_top(bytes, align)?.ok_or(ENOMEM)
+    }
+
+    /// As `alloc_top`, `None` when no free range is large enough.
+    pub(crate) fn try_alloc_top(&mut self, bytes: u64, align: u64) -> Result<Option<u64>> {
+        if bytes == 0
+            || bytes % PAGE_SIZE as u64 != 0
+            || !align.is_power_of_two()
+            || align < PAGE_SIZE as u64
+        {
+            return Err(EINVAL);
+        }
+        for i in (0..=self.used.len()).rev() {
+            let gap_end = if i == self.used.len() {
+                self.end
+            } else {
+                self.used[i].0
+            };
+            let gap_start = if i == 0 {
+                self.start
+            } else {
+                self.used[i - 1].1
+            };
+            if gap_end < bytes {
+                continue;
+            }
+            let at = (gap_end - bytes) & !(align - 1);
+            if at >= gap_start {
+                self.used.reserve(1, GFP_KERNEL)?;
+                self.used
+                    .insert_within_capacity(i, (at, at + bytes))
+                    .map_err(|_| ENOMEM)?;
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether `gva` is in the arena's span.
     pub(crate) fn contains(&self, gva: u64) -> bool {
         (self.start..self.end).contains(&gva)
@@ -402,6 +506,46 @@ impl VaArena {
             at = e;
         }
         best.max(self.end - at)
+    }
+
+    /// Total allocated bytes in the arena.
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.used.iter().map(|&(s, e)| e - s).sum()
+    }
+
+    /// Number of active allocations in the arena.
+    #[inline]
+    pub(crate) fn count(&self) -> usize {
+        self.used.len()
+    }
+}
+
+/// Snapshot of SKSM dynamic pool arena occupancy for `gpu_memory` sysfs and refusal diagnostics.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PoolArenaStats {
+    pub(crate) bytes: u64,
+    pub(crate) used: u64,
+    pub(crate) largest_free: u64,
+    pub(crate) count: usize,
+}
+
+impl PoolArenaStats {
+    pub(crate) fn from_arenas(arenas: &[&VaArena]) -> Self {
+        let mut out = Self::default();
+        for a in arenas {
+            out.bytes = out.bytes.saturating_add(a.bytes());
+            out.used = out.used.saturating_add(a.used_bytes());
+            out.largest_free = out.largest_free.max(a.largest_free());
+            out.count = out.count.saturating_add(a.count());
+        }
+        out
+    }
+
+    pub(crate) fn write(&self, w: &mut impl core::fmt::Write) -> core::fmt::Result {
+        writeln!(w, "pool_arena_bytes {}", self.bytes)?;
+        writeln!(w, "pool_arena_used {}", self.used)?;
+        writeln!(w, "pool_arena_largest_free {}", self.largest_free)?;
+        writeln!(w, "pool_arena_count {}", self.count)
     }
 }
 
@@ -512,14 +656,58 @@ const WHOLE: Place = Place::Whole {
 enum VaFrom {
     /// The device's grown-target arena (`Firmware::alloc_target_va`).
     Targets,
-    /// The M5 compute pools' arena (`Firmware::alloc_pool_va`).
-    Pools,
-    /// The M5 render pools' arena (`Firmware::alloc_render_pool_va`).
-    RenderPools,
-    /// The G17P pool window (`Firmware::alloc_g17p_pool_va`).
-    G17pPools,
+    /// The device's unified SKSM dynamic pool arena (`Firmware::alloc_sksm_pool_va`), bottom-up
+    /// for render pools and top-down for grown compute pools.
+    SksmPool { top_down: bool },
     /// The client VM's own window (`Vm::alloc_window_va`): the object is mapped there only.
     Window,
+}
+
+/// GPU VA reserved in the unified SKSM pool arena before charging or allocating backing pages.
+/// Dropping an unconsumed guard returns the VA to the arena cleanly.
+pub(crate) struct PoolVaGuard {
+    fw: Arc<Firmware>,
+    gva: u64,
+    armed: bool,
+}
+
+impl PoolVaGuard {
+    pub(crate) fn reserve(
+        fw: &Arc<Firmware>,
+        bytes: u64,
+        align: u64,
+        top_down: bool,
+    ) -> Result<Self> {
+        let gva = fw.alloc_sksm_pool_va(bytes, align, top_down)?.ok_or(ENOSPC)?;
+        Ok(Self {
+            fw: fw.clone(),
+            gva,
+            armed: true,
+        })
+    }
+
+    fn into_va(mut self) -> u64 {
+        self.armed = false;
+        self.gva
+    }
+}
+
+impl Drop for PoolVaGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.fw.free_sksm_pool_va(self.gva);
+        }
+    }
+}
+
+/// Alignment required for a dynamic SKSM pool in GPU VA on `fw`.
+#[inline]
+pub(crate) fn sksm_pool_align(fw: &Firmware) -> u64 {
+    if fw.spec().is_hal400() {
+        crate::hal400::UMA_BLOCK_BYTES as u64
+    } else {
+        PAGE_SIZE as u64
+    }
 }
 
 /// A grown records or TPC object (or an M5 compute pool grown for a plan, an M5 render pool, or a
@@ -633,76 +821,34 @@ impl GrownObj {
         }
     }
 
-    /// Allocate, charge and map a compute pool of `bytes` (page aligned), grown for an M5 plan or
-    /// a G17P dispatch's ray-traversal scratch, at VA from the pools' arena. The prefix
-    /// `[0, table_bytes)` stays uncached (`PTE_GPU_SHARED_RW`) for CPU-seeded tables and the
-    /// backing blocks `[table_bytes, bytes)` map GPU L2 + SLC write-back cached
-    /// (`PTE_GPU_CACHED_RW`). On failure nothing stays mapped, reserved or charged.
-    pub(crate) fn new_pool(
+    /// Allocate, charge and map a dynamic SKSM compute or render pool of `bytes` (page aligned)
+    /// using a GPU VA already reserved via [`PoolVaGuard::reserve`] (bottom-up for render pools,
+    /// top-down for compute pools). The prefix `[0, table_bytes)` stays uncached
+    /// (`PTE_GPU_SHARED_RW`) for CPU-seeded tables and the backing blocks `[table_bytes, bytes)`
+    /// map GPU L2 + SLC write-back cached (`PTE_GPU_CACHED_RW`). On failure nothing stays mapped,
+    /// reserved or charged.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_sksm_pool_with_va(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
         vm: &Vm,
+        va: PoolVaGuard,
         bytes: u64,
         table_bytes: usize,
+        render: bool,
     ) -> Result<Self> {
-        let place = if fw.spec().is_hal400() {
-            Place::Whole {
-                align: crate::hal400::UMA_BLOCK_BYTES as u64,
-            }
-        } else {
-            WHOLE
+        let place = Place::Whole {
+            align: sksm_pool_align(fw),
         };
-        Self::alloc(
+        Self::alloc_with_va(
             ddev,
             fw,
             vm,
-            VaFrom::Pools,
+            VaFrom::SksmPool { top_down: !render },
             bytes,
             GrownAccess::PoolSplit { table_bytes },
             place,
-        )
-    }
-
-    /// G17P: a compute or render pool grown for ray queries, at VA from the G17P pool window,
-    /// with `[0, table_bytes)` uncached and `[table_bytes, bytes)` GPU-cached.
-    /// ENOSPC, with nothing allocated, while the window has no room for it: the caller waits for
-    /// another pool to go, as stock's placement in its lower window is refused and waited for
-    /// (`place_lower`, g17/freelist.rs:317-366). On any other failure nothing stays mapped,
-    /// reserved or charged.
-    pub(crate) fn new_g17p_pool(
-        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        fw: &Arc<Firmware>,
-        vm: &Vm,
-        bytes: u64,
-        table_bytes: usize,
-    ) -> Result<Self> {
-        Self::alloc(
-            ddev,
-            fw,
-            vm,
-            VaFrom::G17pPools,
-            bytes,
-            GrownAccess::PoolSplit { table_bytes },
-            WHOLE,
-        )
-    }
-
-    /// As `new_pool`, at VA from the render-pool arena, for an M5 render pool's backing.
-    pub(crate) fn new_render_pool(
-        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        fw: &Arc<Firmware>,
-        vm: &Vm,
-        bytes: u64,
-        table_bytes: usize,
-    ) -> Result<Self> {
-        Self::alloc(
-            ddev,
-            fw,
-            vm,
-            VaFrom::RenderPools,
-            bytes,
-            GrownAccess::PoolSplit { table_bytes },
-            WHOLE,
+            Some(va),
         )
     }
 
@@ -716,6 +862,20 @@ impl GrownObj {
         bytes: u64,
         access: GrownAccess,
         place: Place,
+    ) -> Result<Self> {
+        Self::alloc_with_va(ddev, fw, vm, from, bytes, access, place, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_with_va(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        vm: &Vm,
+        from: VaFrom,
+        bytes: u64,
+        access: GrownAccess,
+        place: Place,
+        reserved_va: Option<PoolVaGuard>,
     ) -> Result<Self> {
         if let GrownAccess::PoolSplit { table_bytes } = access {
             if !matches!(place, Place::Whole { .. })
@@ -742,18 +902,14 @@ impl GrownObj {
             Place::Whole { align } => (bytes, align),
         };
         let size = usize::try_from(bytes).map_err(|_| ENOMEM)?;
-        /* A G17P pool takes its VA before its pages, so a full window allocates nothing (stock
-         * refuses a placement it refused before without allocating again, `place_lower`). */
-        let g17p_va = if from == VaFrom::G17pPools {
-            Some(fw.alloc_g17p_pool_va(span)?.ok_or(ENOSPC)?)
-        } else {
-            None
-        };
-        let release = |e: Error| {
-            if let Some(va) = g17p_va {
-                fw.free_g17p_pool_va(va);
-            }
-            e
+        /* Reserve GPU VA before charging memory or allocating/zeroing pages for all SKSM pool
+         * allocations so VA contention fails immediately with ENOSPC without wasting RAM. */
+        let mut pool_va = match from {
+            VaFrom::SksmPool { top_down } => Some(match reserved_va {
+                Some(va) => va,
+                None => PoolVaGuard::reserve(fw, span, align, top_down)?,
+            }),
+            _ => None,
         };
         let charge = match place {
             /* Blocks of a tile heap: a render can't do without them, or the caller asked
@@ -761,24 +917,21 @@ impl GrownObj {
             Place::Blocks { .. } => {
                 ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, bytes))
             }
-            Place::Whole { .. } => vm.charge_grown(bytes).map_err(release)?,
+            Place::Whole { .. } => vm.charge_grown_with_reclaim(ddev, bytes)?,
         };
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = ddev.as_ref().as_ref();
         let mem = if access == GrownAccess::CpuUncached {
             PinnedPages::new_mapped(bound_dev.as_raw(), size)
         } else {
             PinnedPages::new(bound_dev.as_raw(), size)
-        }
-        .map_err(release)?;
+        }?;
         if mem.size() as u64 != bytes {
-            return Err(release(EINVAL));
+            return Err(EINVAL);
         }
         let gva = match from {
             VaFrom::Targets => fw.alloc_target_va(span, align)?,
-            VaFrom::Pools => fw.alloc_pool_va(span, align)?,
             VaFrom::Window => vm.alloc_window_va(span, align)?,
-            VaFrom::RenderPools => fw.alloc_render_pool_va(span, align)?,
-            VaFrom::G17pPools => g17p_va.ok_or(EINVAL)?,
+            VaFrom::SksmPool { .. } => pool_va.take().ok_or(EINVAL)?.into_va(),
         };
         let obj = Self {
             fw: fw.clone(),
@@ -847,17 +1000,9 @@ impl Drop for GrownObj {
                 self.fw.unmap_lower_range(self.gva, self.bytes);
                 self.fw.free_target_va(self.gva);
             }
-            VaFrom::Pools => {
+            VaFrom::SksmPool { .. } => {
                 self.fw.unmap_lower_range(self.gva, self.bytes);
-                self.fw.free_pool_va(self.gva);
-            }
-            VaFrom::RenderPools => {
-                self.fw.unmap_lower_range(self.gva, self.bytes);
-                self.fw.free_render_pool_va(self.gva);
-            }
-            VaFrom::G17pPools => {
-                self.fw.unmap_lower_range(self.gva, self.bytes);
-                self.fw.free_g17p_pool_va(self.gva);
+                self.fw.free_sksm_pool_va(self.gva);
             }
             VaFrom::Window => {}
         }
@@ -1247,6 +1392,21 @@ impl SksmTargets {
     /// or past a GPU recovery. Never allocates.
     pub(crate) fn release(&mut self, vm: &Vm) {
         self.take_all().discard(vm);
+    }
+
+    /// Bytes pinned by this graph's grown target objects (records, TPC, meta, retired).
+    pub(crate) fn pinned_bytes(&self) -> u64 {
+        let mut bytes = 0u64;
+        for obj in [self.records.as_ref(), self.tpc.as_ref(), self.meta.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            bytes = bytes.saturating_add(obj.mem.size() as u64);
+        }
+        for (obj, _) in self.retired.iter() {
+            bytes = bytes.saturating_add(obj.mem.size() as u64);
+        }
+        bytes
     }
 
     /// Detach all grown target objects without allocating or acquiring `vm.inner`, resetting

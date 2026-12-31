@@ -10,7 +10,10 @@
 /dts-v1/;
 
 #include "t6020.dtsi"
+#include "t6020-aurora.dtsi"
 #include "t602x-j414-j416.dtsi"
+#include "t602x-j414-j416-aurora.dtsi"
+#include "t602x-j414-j416-hwmon.dtsi"
 
 / {
 	compatible = "apple,j414s", "apple,t6020", "apple,arm-platform";
@@ -55,6 +58,28 @@
 			     126 127 128 129 130 131 132 133 223>;
 	apple,sleep-tested;
 	status = "okay";
+};
+
+/*
+ * Same SMC fan behaviour and sensor keys as J416s: no Ftst unlock key, the
+ * GPU sensor keys read back -EIO and are hidden, so watch TCMz (SoC die)
+ * while a fan is in manual mode.
+ *
+ * The 100 C limit sits 5 C below the 105 C control trip of the CPU thermal
+ * zones, with 10 C hysteresis.
+ */
+&smc_hwmon {
+	apple,fan-guard-keys = "TCMz";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
+	fan-f0ac {
+		apple,fan-manual-control;
+	};
+
+	fan-f1ac {
+		apple,fan-manual-control;
+	};
 };
 
 #include "t6020-peripherals.dtsi"

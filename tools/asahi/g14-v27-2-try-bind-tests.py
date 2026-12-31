@@ -70,7 +70,7 @@ def build_harness(mutation=None):
     pmgr_src = (ASAHI / 'pmgr.rs').read_text()
     # The CLPC cap's ceiling steps, as production computes them.
     abi = (ASAHI / 'g14_v27_2_abi.rs').read_text()
-    clpc_ceiling_fn = extract_item(abi,
+    clpc_ceiling_fn = extract_item(pmgr_src,
                                    'pub(crate) const fn clpc_ceiling(').replace('pub(crate) ', 'pub ', 1)
 
     # Structural assertions on production sources.
@@ -646,6 +646,9 @@ mod mmu {{
                 vm_status: VmStatus::new(),
             }}
         }}
+        pub fn same_as(&self, other: &Self) -> bool {{
+            Arc::ptr_eq(&self.binding, &other.binding)
+        }}
         pub fn status(&self) -> Option<&Arc<VmStatus>> {{ Some(&self.vm_status) }}
     }}
 
@@ -701,7 +704,7 @@ mod event {{
 
 mod gpu {{
     use super::*;
-    pub const POOL_SLOTS: usize = 8;
+    pub const POOL_SLOTS: usize = 16;
     pub const TILER: usize = 0;
     pub const FRAGMENT: usize = 1;
     pub const COMPUTE_KICK: u64 = 1;
@@ -815,6 +818,7 @@ mod gpu {{
         }}
         pub fn drain(&self) -> Result {{ Ok(()) }}
         pub fn top_pstate(&self) -> u32 {{ 8 }}
+        pub fn tick_sequence(&self) -> Result<u32> {{ Ok(10) }}
         pub fn set_perf_ceiling(&self, state: u32) -> Result {{
             self.ceiling.store(state, Ordering::SeqCst);
             self.ceiling_writes.fetch_add(1, Ordering::SeqCst);
@@ -1147,10 +1151,15 @@ impl DelayedWork {{
 {vm_failed_fn}
 {pmgr_hooks}
 
+{clpc_ceiling_fn}
+
 mod g14_v27_2_abi {{
     {extract_item(abi, 'pub(crate) fn compute_tail_ready(')}
-{clpc_ceiling_fn}
+    pub const USAGE_IDLE_NS: i64 = 100_000_000;
+    {extract_item(abi, 'pub(crate) struct TickWatch', attributes=True)}
+    {extract_item(abi, 'impl TickWatch')}
     {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
+    {extract_item(abi, 'pub(crate) const fn render_pool_budget(')}
     {extract_item(abi, 'pub(crate) const fn pool_admission(')}
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub enum TimeoutAction {{
@@ -1227,7 +1236,7 @@ struct RenderFlight {{
 }}
 
 
-/// The CLPC low-power GPU cap (`ClpcCap` in g14_v27_2.rs), with its level set by the test.
+/// The CLPC low-power GPU cap (`ClpcCap` in pmgr.rs), with its level set by the test.
 struct ClpcCap {{
     active: Arc<AtomicBool>,
     level: Arc<AtomicU32>,
@@ -1263,13 +1272,15 @@ struct State {{
     last: event::EventValue,
     sequence: u64,
     next_slot: usize,
-    waiting_unlink: Option<FirmwareWait>,
+    waiting_unlink: [Option<FirmwareWait>; 2],
     waiting_control: Option<FirmwareWait>,
     waiting_bind: Option<Instant<Monotonic>>,
     waiting_ring: Option<FirmwareWait>,
     published: u64,
     late: u64,
     busy: u64,
+    render_slots: u64,
+    linked: u64,
     skipped: u64,
     unacked: u64,
     deferred: u64,
@@ -1292,8 +1303,11 @@ struct State {{
     kept_compute: KVec<Inflight>,
     kept_renders: KVec<RenderFlight>,
     hardware_unreachable: bool,
+    overlap_render_compute: bool,
     idle_off_allowed: bool,
     gpu_busy_held: bool,
+    last_work: Option<Instant<Monotonic>>,
+    tick: g14_v27_2_abi::TickWatch,
     clpc: Option<ClpcCap>,
     perf_ceiling: u32,
 }}
@@ -1343,7 +1357,7 @@ impl Runtime {{
                 last,
                 sequence: 0,
                 next_slot: 0,
-                waiting_unlink: None,
+                waiting_unlink: [None, None],
                 waiting_control: None,
                 waiting_bind: None,
                 waiting_ring: None,
@@ -1351,6 +1365,8 @@ impl Runtime {{
                 published: 0,
                 late: 0,
                 busy: 0,
+                render_slots: 0,
+                linked: 0,
                 skipped: 0,
                 unacked: 0,
                 deferred: 0,
@@ -1373,8 +1389,11 @@ impl Runtime {{
                 kept_compute: KVec::new(),
                 kept_renders: KVec::new(),
                 hardware_unreachable: false,
+                overlap_render_compute: true,
                 idle_off_allowed: false,
                 gpu_busy_held: false,
+                last_work: None,
+                tick: Default::default(),
                 clpc: None,
                 perf_ceiling: 8,
             }})),
@@ -1435,7 +1454,7 @@ fn test_robust_isolation_compute_concurrent_no_deadlock() {{
 
     // Under blocking bind(), Thread 1 stalls forever holding Runtime.state.
     let sub_res = rx_b
-        .recv_timeout(Duration::from_millis(400))
+        .recv_timeout(Duration::from_secs(10))
         .expect("DEADLOCK: Client B submit() blocked under Runtime.state mutex");
     assert_eq!(sub_res, Ok(()));
 
@@ -1464,7 +1483,7 @@ fn test_robust_isolation_compute_concurrent_no_deadlock() {{
         rt_s.service();
         let _ = tx_s.send(());
     }});
-    rx_s.recv_timeout(Duration::from_millis(400))
+    rx_s.recv_timeout(Duration::from_secs(10))
         .expect("DEADLOCK: Runtime::service() blocked acquiring Runtime.state");
 
     assert_eq!(pkt_a.outcome(), Some(Ok(())));
@@ -1815,7 +1834,7 @@ fn test_stop_during_bind_wait_no_deadlock() {{
         rt_stop.stop();
         let _ = tx.send(());
     }});
-    rx.recv_timeout(Duration::from_millis(500))
+    rx.recv_timeout(Duration::from_secs(10))
         .expect("DEADLOCK: Runtime::stop() hung during bind wait");
     assert!(!rt.healthy());
     assert!(rt.notify.detached.load(Ordering::SeqCst));

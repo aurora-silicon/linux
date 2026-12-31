@@ -11,15 +11,17 @@ bodies are extracted verbatim. This is not a firmware or hardware test.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
-from importlib.machinery import SourceFileLoader
 ROOT = Path(__file__).resolve().parents[2]
-extract = SourceFileLoader('supplier_test', str(ROOT / 'tools/asahi/t6030-pmp-supplier-tests.py')).load_module()
+spec = importlib.util.spec_from_file_location('supplier_test', ROOT / 'tools/asahi/t6030-pmp-supplier-tests.py')
+extract = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(extract)
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)

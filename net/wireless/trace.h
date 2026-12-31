@@ -3898,17 +3898,20 @@ TRACE_EVENT(cfg80211_scan_done,
 		MAC_ENTRY(tsf_bssid)
 	),
 	TP_fast_assign(
+		__entry->n_channels = request ? request->req.n_channels : 0;
 		if (request) {
 			memcpy(__get_dynamic_array(ie), request->req.ie,
 			       request->req.ie_len);
 			memcpy(__entry->rates, request->req.rates,
-			       NUM_NL80211_BANDS);
+			       sizeof(__entry->rates));
 			__entry->wdev_id = request->req.wdev ?
 					request->req.wdev->identifier : 0;
 			if (request->req.wiphy)
 				MAC_ASSIGN(wiphy_mac,
 					   request->req.wiphy->perm_addr);
 			__entry->no_cck = request->req.no_cck;
+		} else {
+			memset(__entry->rates, 0, sizeof(__entry->rates));
 		}
 		if (info) {
 			__entry->aborted = info->aborted;

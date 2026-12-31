@@ -11,10 +11,10 @@ maintainers:
 
 description: |
   Secondary always-on processor register banks and transport interrupts.
-  The processor uses a distinct stream in the primary AOP DART. On T6050 the
-  host starts the processor and talks to it over its RTKit mailbox; the node
-  then has the ASC wrapper's registers and the mailbox provider, which has
-  the transport interrupts.
+  The processor uses a distinct stream in the primary AOP DART. On T6050 and
+  T8142 the host starts the processor and talks to it over its RTKit mailbox;
+  the node then has the ASC wrapper's registers and the mailbox provider,
+  which has the transport interrupts.
 
 properties:
   compatible:
@@ -23,6 +23,7 @@ properties:
           - enum:
               - apple,t6050-aop2
               - apple,t8140-aop2
+              - apple,t8142-aop2
           - const: apple,aop2
 
   reg:
@@ -134,7 +135,9 @@ allOf:
       properties:
         compatible:
           contains:
-            const: apple,t6050-aop2
+            enum:
+              - apple,t6050-aop2
+              - apple,t8142-aop2
       required:
         - mboxes
     then:

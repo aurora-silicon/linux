@@ -916,6 +916,9 @@ impl platform::Driver for AsahiPlatformDriver {
             return Err(ENODEV);
         };
 
+        // Before any GPU MMIO or firmware start: a CLPC that has not probed defers the GPU.
+        let clpc = crate::pmgr::ClpcCap::get(pdev.as_ref())?;
+
         // SAFETY: The selected SoC's UAT output width bounds all device DMA.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(cfg.uat_oas)?)? };
 
@@ -950,19 +953,19 @@ impl platform::Driver for AsahiPlatformDriver {
 
         let gpu = match manager_kind {
             LegacyGpuManagerKind::G13V12_3 => {
-                gpu::GpuManagerG13V12_3::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
+                gpu::GpuManagerG13V12_3::new(&drm, &resources, cfg, clpc)? as Arc<dyn gpu::Gpu>
             }
             LegacyGpuManagerKind::G14V12_4 => {
-                gpu::GpuManagerG14V12_4::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
+                gpu::GpuManagerG14V12_4::new(&drm, &resources, cfg, clpc)? as Arc<dyn gpu::Gpu>
             }
             LegacyGpuManagerKind::G13V13_5 => {
-                gpu::GpuManagerG13V13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
+                gpu::GpuManagerG13V13_5::new(&drm, &resources, cfg, clpc)? as Arc<dyn gpu::Gpu>
             }
             LegacyGpuManagerKind::G14V13_5 => {
-                gpu::GpuManagerG14V13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
+                gpu::GpuManagerG14V13_5::new(&drm, &resources, cfg, clpc)? as Arc<dyn gpu::Gpu>
             }
             LegacyGpuManagerKind::G14XV13_5 => {
-                gpu::GpuManagerG14XV13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
+                gpu::GpuManagerG14XV13_5::new(&drm, &resources, cfg, clpc)? as Arc<dyn gpu::Gpu>
             }
         };
         let asc = asc_guard.dismiss();
@@ -1033,6 +1036,7 @@ impl AsahiPlatformDriver {
         let crate::g14_v27_2::Started { backend, drm, binding, resources } =
             crate::g14_v27_2::start(pdev, cfg, chip)?;
         let gpu = backend.clone() as Arc<dyn gpu::Gpu>;
+        let stats = gpu.stats_snapshot();
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
         // SAFETY: The registration is stored in the platform data and unregistered when it is
         // dropped, after the backend has stopped the firmware.
@@ -1049,11 +1053,12 @@ impl AsahiPlatformDriver {
             "{:?} firmware 27.2 running; DRM device registered\n",
             cfg.gpu_gen
         );
-        // This backend has no statistics snapshot: `agx_stats` reads "unsupported".
-        // `gpu_memory` and `gpu_mem_limit_pct` show and set the memory ledger, which does
-        // not depend on the backend.
         let raw_dev = pdev.as_ref().as_raw();
-        let raw_stats = match crate::sysfs_exports::register(raw_dev, core::ptr::null(), false) {
+        let raw_stats = match crate::sysfs_exports::register_qualified(
+            raw_dev,
+            stats.as_ref().map_or(core::ptr::null(), Arc::as_ptr),
+            stats.is_some() && module_parameters::stats_export.value() != 0,
+        ) {
             Ok(handle) => handle,
             Err(error) => {
                 backend.stop();
@@ -1074,7 +1079,7 @@ impl AsahiPlatformDriver {
             g14_v27_2: Some(backend),
             raw_dev,
             raw_stats,
-            stats: None,
+            stats,
         })
     }
 

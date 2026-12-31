@@ -999,6 +999,9 @@ static void apple_isp_pm_restart(struct apple_isp *isp)
  * idle ISP off before the kernel sleeps: the sleep then finds it off, as
  * after a stream.
  *
+ * Firmware that had to be forced off left the camera module and its light on.
+ * The restart that turns them off runs here, not after the sleep.
+ *
  * With an ANE peer, a stream stops here too: the ANE powers off at its own
  * PM_SUSPEND_PREPARE / PM_HIBERNATION_PREPARE / PM_RESTORE_PREPARE, which
  * runs after this one (pm_nb.priority 1), and the ISP firmware must have let
@@ -1030,6 +1033,7 @@ static int apple_isp_pm_notify(struct notifier_block *nb, unsigned long event,
 		if (ane)
 			apple_isp_pm_suspend_stream(isp);
 		apple_isp_firmware_flush(isp);
+		flush_delayed_work(&isp->fw_recover_work);
 		break;
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
@@ -1280,6 +1284,11 @@ static int apple_isp_probe(struct platform_device *pdev)
 			dev_err(dev, "failed to detect camera: %d\n", err);
 			goto disable_rpm;
 		}
+	} else {
+		/* Clients may list the sizes before the first stream detects it. */
+		err = isp_add_call_sizes(isp);
+		if (err)
+			goto disable_rpm;
 	}
 
 	err = apple_isp_setup_video(isp);
@@ -1288,8 +1297,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 		goto halt_firmware;
 	}
 
-	if ((isp->hw->fw_idle_ms && isp->hw->resident_fw) ||
-	    isp->hw->peer_doorbell) {
+	if (isp->hw->fw_idle_ms || isp->hw->peer_doorbell) {
 		isp->pm_nb.notifier_call = apple_isp_pm_notify;
 		/* Around the ANE's notifier, see apple_isp_pm_notify(). */
 		isp->pm_nb.priority = 1;
@@ -1343,6 +1351,8 @@ static void apple_isp_remove(struct platform_device *pdev)
 	apple_isp_remove_video(isp);
 	/* Stop resident firmware before freeing what it may still use. */
 	apple_isp_firmware_flush(isp);
+	/* A restart that is due must not boot the firmware during the halt. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
 	apple_isp_firmware_halt(isp);
 	/* A forced stop schedules a restart: none after the last halt. */
 	cancel_delayed_work_sync(&isp->fw_recover_work);
@@ -1386,6 +1396,11 @@ static const struct apple_isp_hw apple_isp_hw_t8103 = {
 	.scl1 = false,
 	.lpdp = false,
 	.meta_size = ISP_META_SIZE_T8103,
+	.meta_exposure = true,
+	.power_line_freq = true,
+	.sharpness_ctrl = true,
+	.ae_bias_ctrl = true,
+	.live_ctrls = true,
 };
 
 static const struct apple_isp_hw apple_isp_hw_t6000 = {
@@ -1732,6 +1747,7 @@ static const struct apple_isp_hw apple_isp_hw_t8132 = {
 	.shared_size = 0xdec00000,
 	.fw_restore = true,
 	.deferred_start = true,
+	.fw_idle_ms = 5000,
 	.desk_view = true,
 	.tile_gdc = true,
 	.fps60 = true,
@@ -1871,7 +1887,10 @@ static const struct apple_isp_hw apple_isp_hw_t6050 = {
 	.mbox_extra_enables = true,
 	.scl1 = true,
 	.meta_size = ISP_META_SIZE_T8140,
+	.meta_exposure = true,
+	.fps60 = true,
 	.capture_meta_size = ISP_CAPTURE_META_SIZE_T8140,
+	.desk_view = true,
 	.fw_mmio = apple_isp_fw_mmio_t6050,
 	.num_fw_mmio = ARRAY_SIZE(apple_isp_fw_mmio_t6050),
 	.dapf = apple_isp_dapf_t6050,

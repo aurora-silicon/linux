@@ -1021,7 +1021,15 @@ static int t6030_spmi_xfer(void __iomem *spmi, u8 usid, u32 mask, u8 opcode, u16
 static int t6030_pmu_xfer(struct apple_sleep *s, u32 mask, u8 opcode, u16 address,
 			  const u8 *wr, u8 *rd, unsigned int len)
 {
+	KUNIT_STATIC_STUB_REDIRECT(t6030_pmu_xfer, s, mask, opcode, address, wr, rd, len);
 	return t6030_spmi_xfer(s->spmi, s->soc->pmu_usid, mask, opcode, address, wr, rd, len);
+}
+
+/* At the wake. The caller puts the interrupt mask back. */
+static int t6030_pmu_wake_write(struct apple_sleep *s, u16 address, const u8 *val, unsigned int len)
+{
+	return t6030_pmu_xfer(s, readl(s->spmi + SPMI_NOTIFY_ENABLE) & ~T6030_SPMI_DONE,
+			      T6030_SPMI_EXT_WRITEL, address, val, NULL, len);
 }
 
 /* Read and clear boot PMU stage/status latches at probe */
@@ -1061,16 +1069,19 @@ static void t6030_last_pmu_reads(struct apple_sleep *s)
 static void t6030_alarm_snapshot(struct apple_sleep *s, u32 runtime_mask)
 {
 	u32 mask = runtime_mask & ~T6030_SPMI_DONE;
-	u8 ctl = 0, rmask = 0, ticks[6] = {};
+	u64 at = __arch_counter_get_cntpct();
+	u8 ctl = 0, rmask = 0, ticks[8] = {};
 	u32 compare, now;
 
 	t6030.alarm_valid = false;
+	s->rtc.read = false;
 	if (t6030_pmu_xfer(s, mask, T6030_SPMI_EXT_READL, T6030_RTC_CTL, NULL, &ctl, 1) ||
 	    t6030_pmu_xfer(s, mask, T6030_SPMI_EXT_READL, T6030_RTC_MASK, NULL, &rmask, 1) ||
 	    t6030_pmu_xfer(s, mask, T6030_SPMI_EXT_READL, T6030_RTC_COMPARE, NULL,
 			   t6030.alarm_compare, 4) ||
 	    t6030_pmu_xfer(s, mask, T6030_SPMI_EXT_READL, T6030_RTC_COUNTER, NULL, ticks, 6))
 		goto out;
+	sleep_rtc_found(s, at, ctl, rmask, t6030.alarm_compare, ticks);
 	compare = get_unaligned_le32(t6030.alarm_compare);
 	now = get_unaligned_le32(ticks + 2);
 	t6030.alarm_valid = (ctl & T6030_RTC_CTL_ARMED) && !(rmask & BIT(0)) &&
@@ -2510,6 +2521,13 @@ static void t6030_mtp_dart_quiet(void)
 	readl(d + T6030_DART_704);
 }
 
+/* The earliest S2R timer the SMC's AP IDLE allows, and what .pre_commit waits for */
+static u64 t6030_sleep_timer_at(struct apple_sleep *s)
+{
+	return s->smc_idle_sent + (u64)arch_timer_get_cntfrq() *
+	       s->soc->smc_policy->idle_to_timer_us / USEC_PER_SEC;
+}
+
 static int t6030_sleep_commit_notice(struct apple_sleep *s)
 {
 	int ret;
@@ -2529,6 +2547,7 @@ static int t6030_sleep_commit_notice(struct apple_sleep *s)
 		return ret;
 	if (!s->smc_idle_sent || s->smc_idle_ack < s->smc_idle_sent)
 		return -EPROTO;
+	sleep_rtc_wake_soon(s, t6030_sleep_timer_at(s), t6030.alarm_compare, &t6030.alarm_valid);
 	t6030_mtp_dart_quiet();
 	return 0;
 }
@@ -2673,8 +2692,7 @@ static void t6030_sleep_commit_regs(struct apple_sleep *s)
 
 static void t6030_sleep_pre_commit(struct apple_sleep *s)
 {
-	u64 at = s->smc_idle_sent + (u64)arch_timer_get_cntfrq() *
-		 s->soc->smc_policy->idle_to_timer_us / USEC_PER_SEC;
+	u64 at = t6030_sleep_timer_at(s);
 
 	t6030_sleep_clean(s);
 	while (__arch_counter_get_cntpct() < at)
@@ -3301,6 +3319,7 @@ static void t6030_sleep_pmu_wake(struct apple_sleep *s)
 			     T6030_RTC_CTL, NULL, &ctl, 1);
 	t6030_pmu_xfer(s, runtime & ~T6030_SPMI_DONE, T6030_SPMI_EXT_WRITEL, 0xf801,
 		       &stage, NULL, 1);
+	sleep_rtc_restore(s, t6030_pmu_wake_write);
 	writel(runtime, s->spmi + SPMI_NOTIFY_ENABLE);
 	t6030_last_pmu_reads(s);
 	if (ret)
