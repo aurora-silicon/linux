@@ -37,10 +37,12 @@ def main():
                           visitor, re.S)
         assert guard, name
         # The visitor must read every alias before the first flag/PTE mutation,
-        # keep the SG lease until invalidation succeeds and then release backing.
+        # keep the SG lease until invalidation succeeds, drop uat.shared before
+        # unmapping/freeing backing, and then release backing.
         positions = [guard.start(), visitor.index("invalidate_private_bo_mappings"),
                      visitor.index("discard_partial_map"), visitor.index("tlbi_context_mask"),
-                     visitor.index("*segments = None"), visitor.index("object." + release)]
+                     visitor.index("drop(shared)"), visitor.index("*segments = None"),
+                     visitor.index("object." + release)]
         assert positions == sorted(positions), name
         fixture = fixture.replace(f'unimplemented!("{name}")', guard[1])
     for name in ("unmap_gpuva", "sm_step_remap"):

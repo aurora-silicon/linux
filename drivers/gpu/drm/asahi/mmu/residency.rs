@@ -725,10 +725,6 @@ impl Vm {
             return 0;
         };
         let uat = inner.uat_inner.clone();
-        let Some(shared) = uat.shared.try_lock() else {
-            return 0;
-        };
-        let contexts = shared.contexts_naming_root(inner.ttb(), inner.uat_inner.m4_adopted);
         let mut purged = 0usize;
         // SAFETY: The private reservation excludes binding edits and restoration.
         // Callbacks change PTEs/flags only; all aliases stay linked.
@@ -755,14 +751,22 @@ impl Vm {
             // the next WILLNEED would report the contents retained. Record the
             // eviction so the gate restores those aliases before the next job.
             let mut mutated = false;
-            let invalidated = inner.invalidate_private_bo_mappings(bo, |inner, start, range| {
-                mutated = true;
-                let end = start.checked_add(range).ok_or(EOVERFLOW)?;
-                let _change = inner.mapping_mutation();
-                inner.page_table.discard_partial_map(start..end)?;
-                inner.tlbi_context_mask(start, range as usize, contexts);
-                Ok(())
-            });
+            let invalidated = {
+                let Some(shared) = uat.shared.try_lock() else {
+                    return Ok(true);
+                };
+                let contexts = shared.contexts_naming_root(inner.ttb(), inner.uat_inner.m4_adopted);
+                let result = inner.invalidate_private_bo_mappings(bo, |inner, start, range| {
+                    mutated = true;
+                    let end = start.checked_add(range).ok_or(EOVERFLOW)?;
+                    let _change = inner.mapping_mutation();
+                    inner.page_table.discard_partial_map(start..end)?;
+                    inner.tlbi_context_mask(start, range as usize, contexts);
+                    Ok(())
+                });
+                drop(shared);
+                result
+            };
             if let Err(error) = invalidated {
                 if mutated {
                     gate.note_evicted();
@@ -783,7 +787,6 @@ impl Vm {
             }
             Ok(purged < target)
         }) };
-        drop(shared);
         drop(inner);
         purged
     }
@@ -819,10 +822,6 @@ impl Vm {
             return purged;
         };
         let uat = inner.uat_inner.clone();
-        let Some(shared) = uat.shared.try_lock() else {
-            return purged;
-        };
-        let contexts = shared.contexts_naming_root(inner.ttb(), inner.uat_inner.m4_adopted);
         let mut unpinned = 0usize;
         // Kept objects go in a second pass, when the first left the target unmet.
         for keep_pass in [false, true] {
@@ -857,14 +856,24 @@ impl Vm {
                 // been invalidated and their device translations flushed. A
                 // contended cursor or PTE failure retains backing and the touched
                 // INVALIDATED prefix for restoration or a later reclaim attempt.
-                inner.invalidate_private_bo_mappings(bo, |inner, start, range| {
-                    reclaim.mark_changed();
-                    let end = start.checked_add(range).ok_or(EOVERFLOW)?;
-                    let _change = inner.mapping_mutation();
-                    inner.page_table.discard_partial_map(start..end)?;
-                    inner.tlbi_context_mask(start, range as usize, contexts);
-                    Ok(())
-                })?;
+                let invalidated = {
+                    let Some(shared) = uat.shared.try_lock() else {
+                        return Ok(true);
+                    };
+                    let contexts =
+                        shared.contexts_naming_root(inner.ttb(), inner.uat_inner.m4_adopted);
+                    let result = inner.invalidate_private_bo_mappings(bo, |inner, start, range| {
+                        reclaim.mark_changed();
+                        let end = start.checked_add(range).ok_or(EOVERFLOW)?;
+                        let _change = inner.mapping_mutation();
+                        inner.page_table.discard_partial_map(start..end)?;
+                        inner.tlbi_context_mask(start, range as usize, contexts);
+                        Ok(())
+                    });
+                    drop(shared);
+                    result
+                };
+                invalidated?;
                 {
                     let Some(mut segments) = bo.data().segments.try_lock() else {
                         return Ok(true);
@@ -881,7 +890,6 @@ impl Vm {
                 Ok(unpinned < target)
             }) };
         }
-        drop(shared);
         drop(inner);
 
         purged + unpinned
