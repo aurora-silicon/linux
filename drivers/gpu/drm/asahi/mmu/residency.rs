@@ -650,6 +650,14 @@ impl Vm {
             .transpose()
     }
 
+    /// Whether this VM has no latched device loss or failed legacy work.
+    fn reclaim_healthy(&self) -> bool {
+        self.lifetime
+            .as_ref()
+            .is_some_and(|lifetime| !lifetime.reclaim_disabled())
+            && self.status.as_ref().is_none_or(|status| status.get() == 0)
+    }
+
     /// The pages reclaim could release now: with `kept`, those of the idle objects userspace
     /// asked to keep resident; without, those of the other idle objects and of every object
     /// whose contents userspace advised away, kept or not.
@@ -657,11 +665,7 @@ impl Vm {
         let Some(gate) = self.residency.as_ref() else {
             return 0;
         };
-        if self
-            .status
-            .as_ref()
-            .is_none_or(|status| status.get() != 0)
-        {
+        if !self.reclaim_healthy() {
             return 0;
         }
         let idle = gate.idle();
@@ -714,11 +718,7 @@ impl Vm {
         let Some(gate) = self.residency.as_ref() else {
             return 0;
         };
-        if self
-            .status
-            .as_ref()
-            .is_none_or(|status| status.get() != 0)
-        {
+        if !self.reclaim_healthy() {
             return 0;
         }
         let Some(mut inner) = self.gpuvm.try_lock_private() else {
@@ -807,10 +807,7 @@ impl Vm {
             return purged;
         };
         // Error fences cannot prove firmware ownership ended.
-        if self
-            .status
-            .as_ref()
-            .is_none_or(|status| status.get() != 0)
+        if !self.reclaim_healthy()
             || !self
                 .lifetime
                 .as_ref()
