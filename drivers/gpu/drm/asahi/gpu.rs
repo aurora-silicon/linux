@@ -1380,12 +1380,11 @@ impl GpuManager::ver {
             .zip(&mgr.pipes.frag)
             .zip(&mgr.pipes.comp)
         {
+            let vtx = v.lock().to_raw();
+            let frag = f.lock().to_raw();
+            let comp = c.lock().to_raw();
             p_pipes.push(
-                fw::initdata::raw::PipeChannels::ver {
-                    vtx: v.lock().to_raw(),
-                    frag: f.lock().to_raw(),
-                    comp: c.lock().to_raw(),
-                },
+                fw::initdata::raw::PipeChannels::ver { vtx, frag, comp },
                 GFP_KERNEL,
             )?;
         }

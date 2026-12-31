@@ -110,6 +110,7 @@ struct DriverModule {
     _g18: kernel::driver::Registration<kernel::platform::Adapter<g18::probe::Driver>>,
     #[pin]
     _driver: kernel::driver::Registration<kernel::platform::Adapter<driver::AsahiPlatformDriver>>,
+    _idle_pools: queue::idle_pool::ShrinkerOwner,
     _legacy_rx: legacy_rx::QueueOwner,
     _cleanup: cleanup::QueueOwner,
     #[cfg(CONFIG_DRM_ASAHI_G15)]
@@ -125,6 +126,8 @@ impl kernel::InPlaceModule for DriverModule {
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { mmu::residency_init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
+        unsafe { queue::idle_pool::init() };
+        // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { g17::exec_share::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { g17::init() };
@@ -132,6 +135,7 @@ impl kernel::InPlaceModule for DriverModule {
             // Initialize the queue first, before registration can invoke probe.
             _cleanup: cleanup::QueueOwner::new()?,
             _legacy_rx: legacy_rx::QueueOwner::new()?,
+            _idle_pools: queue::idle_pool::ShrinkerOwner::new()?,
             #[cfg(CONFIG_DRM_ASAHI_G15)]
             _g15 <- kernel::driver::Registration::new(c"aurora-g15", module),
             _driver <- kernel::driver::Registration::new(
