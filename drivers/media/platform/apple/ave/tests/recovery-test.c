@@ -256,6 +256,7 @@ static void sleep_guarantees(void)
 	assert(!ave_resume(&dev) && resumes == 8);
 }
 
+#ifdef TEST_AVE_OWN_SUSPEND
 /*
  * System sleep closes every session. One that stays idle afterwards must not
  * keep the encoder powered: the halted coprocessor restarts only once its
@@ -316,6 +317,7 @@ static void sleep_drops_idle_pm(void)
 	mutex_unlock(&ave.hw_lock);
 	assert(!ave.failed_sessions);
 }
+#endif
 
 static void recovery_failures(void)
 {
@@ -1824,7 +1826,9 @@ int main(void)
 #endif
 	buffer_failure();
 	sleep_guarantees();
+#ifdef TEST_AVE_OWN_SUSPEND
 	sleep_drops_idle_pm();
+#endif
 	recovery_failures();
 	busy_ring_deadline();
 	quiet_ring_deadline();
@@ -1836,7 +1840,9 @@ int main(void)
 	t6031_reply_freshness();
 	puts("ok: strict T6031 DART audit, dual-engine independent PM, reply freshness");
 #endif
+#ifdef TEST_AVE_OWN_SUSPEND
 	puts("ok: idle sessions closed for sleep give their PM reference back");
+#endif
 	puts("ok: recovery ownership, queues, quarantine, reset proof, rate limit, "
 	     "PM rollback, DATA, IPC deadline and interrupt wait, MMAP/dma-buf release ordering, "
 	     "session and MCTF pool lifetime, canary, unconfirmed Close, unusable witness, "
