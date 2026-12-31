@@ -1995,13 +1995,17 @@ void dcpaud_before_modeset(struct platform_device *pdev)
 				dcpaud_release_dma_locked(dcpaud);
 		}
 	}
-	/* A held link keeps its service open, as one a stream left. */
+	/*
+	 * A held link keeps its service open, as one a stream left. So does a PCM
+	 * opened since: it found the service open, and closes it itself.
+	 */
 	if (!held) {
-		scoped_guard(mutex, &substream->pcm->open_mutex) {
-			if (!substream->ref_count)
-				dcpaud_release_dma(dcpaud);
+		guard(mutex)(&substream->pcm->open_mutex);
+		guard(mutex)(&dcpaud->link_lock);
+		if (!substream->ref_count && !dcpaud_link_busy_locked(dcpaud)) {
+			dcpaud_release_dma_locked(dcpaud);
+			dcp_audiosrv_close(dcpaud->dcp_dev);
 		}
-		dcp_audiosrv_close(dcpaud->dcp_dev);
 	}
 out:
 	if (ret && ret != -EBUSY)
