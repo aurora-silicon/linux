@@ -781,7 +781,8 @@ static void apple_radio_ports_irq(struct apple_radio_sleep *s, bool enable)
 	for (unsigned int i = 0; i < s->nothers; i++) {
 		if (!enable)
 			apple_pcie_port_disable_irq(s->other[i].port);
-		else if (!READ_ONCE(s->other[i].port->link_failed))
+		else if (!READ_ONCE(s->other[i].port->link_failed) &&
+			 !READ_ONCE(s->other[i].port->hib_config_blocked))
 			apple_pcie_port_enable_irq(s->other[i].port);
 	}
 }
@@ -1052,6 +1053,9 @@ int apple_pcie_radio_prepare(struct device *dev)
 		return 0;
 	if (!s || !s->bound || s->generation == U64_MAX)
 		return -EBUSY;
+	/* Given up after a hibernation. A later refusal turns its interrupt on again. */
+	if (READ_ONCE(s->port->hib_config_blocked))
+		return -ENODEV;
 	/* Without its DART held, another port would not come back. */
 	if (s->ports_pending)
 		return -EBUSY;

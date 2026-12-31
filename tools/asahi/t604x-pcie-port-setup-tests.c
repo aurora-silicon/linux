@@ -45,10 +45,12 @@ struct hw_info {
 	u32 port_refclk, port_perst;
 };
 struct pci_config_window { char *win; };
+struct apple_radio { struct { struct device *provider; } dart; };
 struct apple_pcie {
 	struct device *dev;
 	const struct hw_info *hw;
 	struct pci_config_window *cfg;
+	struct apple_radio *radio;
 };
 struct apple_pcie_port {
 	struct apple_pcie *pcie;
@@ -58,7 +60,7 @@ struct apple_pcie_port {
 	struct device *cold_dart;
 	struct apple_tunable *sleep_tables[4];
 	u32 saved_link_mode, saved_link_width, saved_lnkcap;
-	bool saved_rc_valid;
+	bool saved_rc_valid, managed;
 };
 /* ACTUAL_WORDS */
 struct apple_sleep {
@@ -158,6 +160,8 @@ static void apple_pcie_port_enable_cg(struct apple_pcie *p, struct apple_pcie_po
 static void apple_pcie_tunnel_restore_irq_hw(struct apple_pcie_port *p) { }
 static void apple_pcie_hib_rid2sid(struct apple_pcie *p, struct apple_pcie_port *q) { }
 static int apple_dart_host_restart(struct device *d) { return 0; }
+static int radio_dart;
+static int apple_dart_radio_usable(struct device *d) { return radio_dart; }
 
 /* The J614s' Wi-Fi port, as its loader publishes it */
 static struct apple_tunable tables[4] = {
@@ -292,6 +296,19 @@ int main(void)
 	assert(!port.saved_rc_valid && !apple_pcie_hib_port_start(&pcie, &port) && started);
 	assert(warned == 1 && (DBI(0x7c) & 0x3ff) == 0x44);
 
-	puts("T604x PCIe port setup: 6 cases passed");
+	/* The managed radio's port is used only if its DART came back; others don't ask */
+	bad_table = false;
+	port = cycle();
+	radio_dart = -EIO;
+	assert(!apple_pcie_hib_radio_usable(&pcie, &port));
+	port.managed = true;
+	assert(apple_pcie_hib_radio_usable(&pcie, &port) == -ENODEV);
+	pcie.radio = &(struct apple_radio){ { &host } };
+	assert(apple_pcie_hib_radio_usable(&pcie, &port) == -EIO);
+	radio_dart = 0;
+	assert(!apple_pcie_hib_radio_usable(&pcie, &port));
+	pcie.radio = NULL;
+
+	puts("T604x PCIe port setup: 7 cases passed");
 	return 0;
 }

@@ -145,6 +145,7 @@ struct apple_pcie_port {
 	int start_calls;
 	int disconnect_calls;
 	int refclk_ret;
+	int radio_ret;
 };
 
 struct apple_pcie {
@@ -278,6 +279,12 @@ static void usleep_range(unsigned long min, unsigned long max)
 })
 
 #define dev_err(dev, fmt, ...) do { (void)(dev); } while (0)
+
+static int apple_pcie_hib_radio_usable(struct apple_pcie *pcie, struct apple_pcie_port *port)
+{
+	(void)pcie;
+	return port->radio_ret;
+}
 
 /* PRODUCTION_CODE */
 
@@ -420,6 +427,23 @@ int main(void)
 	assert(!p0.hib_config_blocked && p0.hib_link_up && p0.disconnect_calls == 0);
 	assert(!p1.hib_config_blocked && p1.hib_link_up && p1.disconnect_calls == 0);
 	assert(!p2.hib_config_blocked && p2.hib_link_up && p2.disconnect_calls == 0);
+
+	/* 5. The radio's DART did not come back: its slot gets no power, the other port trains. */
+	memset(&pcie, 0, sizeof(pcie));
+	pcie.dev = &dev;
+	pcie.hw = &hw;
+	INIT_LIST_HEAD(&pcie.ports);
+	memset(&pwren0, 0, sizeof(pwren0));
+	memset(&pwren1, 0, sizeof(pwren1));
+	init_port(&pcie, &p0, &np0, &perst0, &pwren0, 0, 1);
+	init_port(&pcie, &p1, &np1, &perst1, &pwren1, 1, 1);
+	p0.radio_ret = -EIO;
+
+	apple_pcie_hib_ports_phased(&pcie);
+
+	assert(pwren0.value == 0 && p0.start_calls == 0 && !p0.irq_enabled);
+	assert(p0.hib_config_blocked && !p0.hib_link_up && p0.disconnect_calls == 1);
+	assert(pwren1.value == 1 && p1.hib_retrained && p1.irq_enabled);
 
 	printf("pcie-apple-phased-resume-tests: all assertions passed\n");
 	return 0;

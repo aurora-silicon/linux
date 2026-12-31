@@ -1750,7 +1750,8 @@ ASAHI_TESTS = {
     'pcie-apple-phased-resume-tests.py': [([], PASS)]
         + mutations('--mutation', ('unmask-before-link-up', 'skip-link-up-ack'), []),
     'pcie-apple-pwren-link-tests.py': [([], PASS)]
-        + mutations('--mutation', ('drop-boot-trained-gpios',
+        + mutations('--mutation', ('cold-radio-config-open',
+                                   'drop-boot-trained-gpios',
                                    'wrong-reset-direction',
                                    'drop-aux-phased-guard',
                                    'drop-asis-enoent',

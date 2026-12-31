@@ -63,9 +63,11 @@ def check_pm_ops_wiring(src: str) -> None:
 def build_production(src: str) -> str:
     fns = [
         "apple_pcie_s2r_reinit",
+        "apple_pcie_hib_reinit",
         "apple_pcie_rc_running",
         "apple_pcie_hib_save",
         "apple_pcie_hib_restore_noirq",
+        "apple_pcie_hib_radio_usable",
         "apple_pcie_hib_port_failed",
         "apple_pcie_hib_ports_up_noirq",
         "apple_pcie_hib_enable_irqs",
@@ -200,6 +202,7 @@ struct apple_pcie_port {
 	int idx;
 	bool irq_disabled;
 	bool sleep_clock_failed;
+	bool managed;
 	bool hib_link_up;
 	bool hib_cold;
 	bool hib_config_blocked;
@@ -233,6 +236,10 @@ struct apple_pcie_hib_fn {
 	struct apple_pcie_port *port;
 };
 
+struct apple_radio { struct { struct device *provider; } dart; };
+static int g_radio_usable;
+static int apple_dart_radio_usable(struct device *dev) { (void)dev; return g_radio_usable; }
+
 struct apple_pcie {
 	struct device *dev;
 	uint8_t *base;
@@ -243,6 +250,7 @@ struct apple_pcie {
 	struct list_head hib_fns;
 	bool managed_sids;
 	void *piodma_supplier;
+	struct apple_radio *radio;
 	bool hib_saved;
 };
 
@@ -549,6 +557,7 @@ static void init_host(struct apple_pcie *pcie, struct device *dev,
 
 int main(void)
 {
+	struct apple_radio radio = {0};
 	struct apple_pcie pcie;
 	struct device dev;
 	struct device cold_dart = { .id = 99 };
@@ -620,6 +629,49 @@ int main(void)
 	assert(port.reg_intmsk == 0x55aaU);
 	assert(port.irq_disabled == false);
 	assert(pcie.hib_saved == false);
+
+	/* 2b. The managed radio's host: no part in a firmware sleep, but saved and restored here */
+	reset_globals();
+	hw = (struct hw_info){ .s2r_noirq = true };
+	init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+	pcie.managed_sids = true;
+	assert(apple_pcie_freeze_noirq(&dev) == 0);
+	assert(pcie.hib_saved == false);
+	pcie.radio = &radio;
+	port.managed = true;
+	assert(!apple_pcie_s2r_reinit(&pcie));
+	assert(apple_pcie_freeze_noirq(&dev) == 0);
+	assert(pcie.hib_saved == true);
+	port.reg_linksts = 0;
+	g_fw_resume = false;
+	assert(apple_pcie_restore_noirq(&dev) == 0);
+	assert(port.hib_cold == true);
+	assert(apple_pcie_restore(&dev) == 0);
+	assert(port.port_up_calls == 1);
+	assert(port.irq_disabled == false);
+	assert(pcie.hib_saved == false);
+
+	/* 2c. Its link is up (a loading kernel started it): not used without its DART either */
+	for (int ready = 0; ready < 2; ready++) {
+		reset_globals();
+		hw = (struct hw_info){ .s2r_noirq = true };
+		init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+		pcie.managed_sids = true;
+		pcie.radio = &radio;
+		port.managed = true;
+		g_radio_usable = ready ? 0 : -EIO;
+		assert(apple_pcie_freeze_noirq(&dev) == 0);
+		assert(apple_pcie_restore_noirq(&dev) == 0);
+		assert(port.hib_cold == false);
+		assert(apple_pcie_restore(&dev) == 0);
+		assert(port.port_up_calls == 0);
+		assert(port.rid2sid_calls == ready);
+		assert(port.disconnect_calls == !ready);
+		assert(port.hib_config_blocked == !ready);
+		assert(port.irq_disabled == !ready);
+		assert(ready || port.reg_intmsk == ~0U);
+	}
+	g_radio_usable = 0;
 
 	/* 3. Thaw / snapshot abort clears hib_saved and re-enables port IRQ */
 	reset_globals();
