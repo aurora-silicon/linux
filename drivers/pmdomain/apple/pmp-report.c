@@ -170,8 +170,13 @@ struct apple_pmp_report {
 	 * while it's stopped for a system sleep.
 	 */
 	bool defer;
-	/* Requests whose acknowledgment the flush of the deferred ones gave up on. */
-	u64 unanswered;
+	/*
+	 * Requests that the flush of the deferred ones handed to the PMP and that
+	 * did not change since, and whether the flush gave up waiting for them.
+	 * A request made anew leaves @flushed, so an old timeout is never its own.
+	 */
+	u64 flushed;
+	bool flush_timeout;
 	/* Pre-replay hardware bits captured when deferred requests are flushed. */
 	u64 replayed_orig, replayed_mask;
 	/* The request word when a system sleep stopped the PMP. */
@@ -776,6 +781,8 @@ static void apple_pmp_report_ready_work(struct work_struct *work)
 #if IS_ENABLED(CONFIG_APPLE_PMP_REPORT_START_KUNIT_TEST)
 	rep->ready_want = want;
 #endif
+	WRITE_ONCE(rep->flush_timeout, false);
+	WRITE_ONCE(rep->flushed, want);
 	WRITE_ONCE(rep->defer, false);
 	spin_unlock_irqrestore(&rep->lock, flags);
 
@@ -783,7 +790,7 @@ static void apple_pmp_report_ready_work(struct work_struct *work)
 				       (val & want) == want, 1000, 1000000)) {
 		dev_warn(rep->dev, "PMP did not acknowledge requests %#llx (ack %#llx)\n",
 			 want, val);
-		WRITE_ONCE(rep->unanswered, want & ~val);
+		WRITE_ONCE(rep->flush_timeout, true);
 	}
 	dev_info(rep->dev, "PMP running (status %#llx), requests %#llx\n",
 		 readq(rep->base + offs->status), want);
@@ -829,6 +836,7 @@ void apple_pmp_report_sleep(struct device *pmp, bool at_commit)
 			    ~((at_commit ? rep->commit_owned : 0) | offs->sleep_keep);
 		if (withdrawn)
 			writeq(rep->sleep_request & ~withdrawn, rep->base + offs->tgt_write);
+		WRITE_ONCE(rep->flushed, 0);
 		WRITE_ONCE(rep->defer, true);
 		spin_unlock_irqrestore(&rep->lock, flags);
 
@@ -880,6 +888,7 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 			apple_pmp_report_replay_dvfs(rep);
 			want = rep->shadow & ~rep->no_ack;
 		}
+		WRITE_ONCE(rep->flushed, 0);
 		WRITE_ONCE(rep->defer, false);
 		spin_unlock_irqrestore(&rep->lock, flags);
 
@@ -2040,8 +2049,8 @@ static int apple_pmp_start_wait(struct apple_pmp_start *st, u32 id,
  * For a report that defers requests until an independently started PMP runs:
  * check that the PMP was handed over, is running, has flushed its deferred
  * requests, and has both received and acknowledged @id. The flush waits for
- * the acknowledgments itself: a request still without one after that is
- * -ETIMEDOUT, so that callers don't each wait for it again.
+ * the acknowledgments itself: a request it handed over that still has none
+ * after that is -ETIMEDOUT, so that callers don't each wait for it again.
  */
 static int apple_pmp_report_defer_ready(const struct apple_pmp_report *rep, u32 id)
 {
@@ -2059,9 +2068,11 @@ static int apple_pmp_report_defer_ready(const struct apple_pmp_report *rep, u32 
 	actual = readq(rep->base + rep->offsets->actual);
 	if (!apple_pmp_report_fw_valid(rep) || !(tgt & BIT_ULL(id)))
 		return -EIO;
-	if (!(actual & BIT_ULL(id)))
-		return READ_ONCE(rep->unanswered) & BIT_ULL(id) ? -ETIMEDOUT : -EIO;
-	return 0;
+	if (actual & BIT_ULL(id))
+		return 0;
+	if (READ_ONCE(rep->flush_timeout) && (READ_ONCE(rep->flushed) & BIT_ULL(id)))
+		return -ETIMEDOUT;
+	return -EIO;
 }
 
 /**
@@ -2694,6 +2705,8 @@ static int apple_pmp_report_set_state_snap(struct apple_pmp_report *rep, u32 id,
 		return -EBUSY;
 	}
 	rep->known |= bit_val;
+	if (!!(rep->shadow & bit_val) != enable)
+		WRITE_ONCE(rep->flushed, rep->flushed & ~bit_val);
 	if (enable)
 		rep->shadow |= bit_val;
 	else
@@ -3352,6 +3365,8 @@ static void apple_pmp_report_entry_restore(struct apple_pmp_report *rep,
 		rep->known |= bit;
 	else
 		rep->known &= ~bit;
+	if (!!(rep->shadow & bit) != snap->prev_shadow)
+		WRITE_ONCE(rep->flushed, rep->flushed & ~bit);
 	if (snap->prev_shadow)
 		rep->shadow |= bit;
 	else
@@ -3591,6 +3606,7 @@ int apple_pmp_report_entry_withdraw_polled(const struct device_node *entry)
 		spin_lock_irqsave(&rep->lock, flags);
 		rep->known |= bit;
 		rep->shadow &= ~bit;
+		WRITE_ONCE(rep->flushed, rep->flushed & ~bit);
 		if (apple_sleep_pmp_sram_ok()) {
 			val = readq(rep->base + rep->offsets->tgt_read);
 			if (val & bit)
