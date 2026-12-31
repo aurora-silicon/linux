@@ -6,6 +6,7 @@
  */
 
 #include <kunit/device.h>
+#include <kunit/platform_device.h>
 #include <kunit/test.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
@@ -350,8 +351,8 @@ static void isp_test_firmware_lifetime(struct kunit *test)
 					      match->compatible);
 		/* Only firmware that starts again idles before it stops. */
 		if (hw->fw_idle_ms)
-			KUNIT_EXPECT_TRUE_MSG(test, hw->fw_restore || hw->fw_restart, "%s",
-					      match->compatible);
+			KUNIT_EXPECT_TRUE_MSG(test, !hw->resident_fw || hw->fw_restart,
+					      "%s", match->compatible);
 		/* The fallback keeps restartable firmware resident. */
 		if (hw->resident_fallback)
 			KUNIT_EXPECT_TRUE_MSG(test, hw->fw_restore && hw->num_dapf,
@@ -612,6 +613,103 @@ static void isp_test_pm_forced_stop(struct kunit *test)
 	cancel_delayed_work_sync(work);
 }
 
+struct isp_test_resume {
+	struct apple_isp isp;
+	unsigned int runs;
+};
+
+static void isp_test_resume_work_fn(struct work_struct *work)
+{
+	struct isp_test_resume *r = container_of(work, struct isp_test_resume,
+						 isp.resume_work);
+
+	mutex_lock(&r->isp.video_lock);
+	r->isp.fw_sleep_stopped = false;
+	r->runs++;
+	mutex_unlock(&r->isp.video_lock);
+}
+
+/*
+ * apple_isp_resume() never restarts a stream synchronously inside .resume():
+ * it defers active streams (ISP_STATE_SLEEPING) and sleep-stopped resident
+ * firmware to system_freezable_wq unless an ANE peer defers restart to
+ * apple_isp_pm_post_notify(). apple_isp_shutdown() cancels pending resume
+ * and idle work on !fw_restore hardware as well.
+ */
+static void isp_test_pm_async_resume(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct device *dev;
+	struct isp_test_resume *r;
+	struct apple_isp *isp;
+
+	pdev = kunit_platform_device_alloc(test, "apple-isp-pm-test", -1);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+	dev = &pdev->dev;
+
+	r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	isp = &r->isp;
+	isp->dev = dev;
+	isp->hw = &apple_isp_hw_t8103;
+	mutex_init(&isp->video_lock);
+	INIT_WORK(&isp->resume_work, isp_test_resume_work_fn);
+	apple_isp_firmware_init(isp);
+	platform_set_drvdata(pdev, isp);
+
+	/* Idle wake without an active stream or stopped resident fw is a no-op. */
+	r->runs = 0;
+	KUNIT_EXPECT_EQ(test, apple_isp_resume(dev), 0);
+	flush_work(&isp->resume_work);
+	KUNIT_EXPECT_EQ(test, r->runs, 0);
+
+	/*
+	 * Hold video_lock across apple_isp_resume(): resume_work blocks on it,
+	 * proving .resume() returns without calling apple_isp_video_resume()
+	 * synchronously even on SMP.
+	 */
+	set_bit(ISP_STATE_SLEEPING, &isp->state);
+	mutex_lock(&isp->video_lock);
+	KUNIT_EXPECT_EQ(test, apple_isp_resume(dev), 0);
+	KUNIT_EXPECT_EQ(test, r->runs, 0);
+	mutex_unlock(&isp->video_lock);
+	flush_work(&isp->resume_work);
+	KUNIT_EXPECT_EQ(test, r->runs, 1);
+
+	/* With an ANE peer attached, .resume() leaves restart to pm_post_nb. */
+	r->runs = 0;
+	isp->ane = kunit_kzalloc(test, sizeof(int), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->ane);
+	KUNIT_EXPECT_EQ(test, apple_isp_resume(dev), 0);
+	flush_work(&isp->resume_work);
+	KUNIT_EXPECT_EQ(test, r->runs, 0);
+	isp->ane = NULL;
+	clear_bit(ISP_STATE_SLEEPING, &isp->state);
+
+	/* Sleep-stopped resident firmware clears fw_sleep_stopped via resume_work. */
+	isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->dev = dev;
+	isp->hw = &apple_isp_hw_t8103;
+	mutex_init(&isp->video_lock);
+	INIT_WORK(&isp->resume_work, apple_isp_resume_work);
+	apple_isp_firmware_init(isp);
+	platform_set_drvdata(pdev, isp);
+	isp->fw_sleep_stopped = true;
+	KUNIT_EXPECT_EQ(test, apple_isp_resume(dev), 0);
+	flush_work(&isp->resume_work);
+	KUNIT_EXPECT_FALSE(test, isp->fw_sleep_stopped);
+
+	/* Shutdown on !fw_restore hardware cancels pending idle work cleanly. */
+	isp->fw_state = ISP_FW_OFF;
+	isp->fw_idle = false;
+	mod_delayed_work(system_dfl_wq, &isp->fw_idle_work, HZ * 60);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&isp->fw_idle_work));
+	apple_isp_shutdown(pdev);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&isp->fw_idle_work));
+}
+
 static void isp_test_t8122_peer_doorbell(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8122.peer_doorbell, 0x2a5468000ULL);
@@ -721,6 +819,7 @@ static void isp_test_t8103_capture_controls(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_isp_has_sharpness(isp));
 	KUNIT_EXPECT_TRUE(test, apple_isp_has_ae_bias(isp));
 	KUNIT_EXPECT_TRUE(test, apple_isp_has_live_ctrls(isp));
+	KUNIT_EXPECT_EQ(test, isp->hw->fw_idle_ms, 5000U);
 
 	/* Unflagged SoCs stay untouched until hardware-verified. */
 	isp->hw = &apple_isp_hw_t6000;
@@ -751,6 +850,7 @@ static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_pm_hibernation),
 	KUNIT_CASE(isp_test_pm_starting_stream),
 	KUNIT_CASE(isp_test_pm_forced_stop),
+	KUNIT_CASE(isp_test_pm_async_resume),
 	KUNIT_CASE(isp_test_t8122_peer_doorbell),
 	KUNIT_CASE(isp_test_t6030_peer_doorbell),
 	KUNIT_CASE(isp_test_t8140_peer_doorbell),
