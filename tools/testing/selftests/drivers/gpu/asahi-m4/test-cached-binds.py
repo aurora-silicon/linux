@@ -59,7 +59,7 @@ parts = {
     'context': fns(mmu, 'hold_if_cached'),
     'inner': fns(mmu, 'downgrade_gpu_cached', 'unmap_gpuva', 'invalidate_or_defer',
                  'flush_deferred_tlbi', 'tlbi_range', 'tlbi_contexts_naming_root',
-                 'tlbi_context_mask'),
+                 'tlbi_published_contexts', 'tlbi_context_mask').replace('pub(super) fn ', 'fn '),
     'roots': fns(mmu, 'contexts_naming_root'),
     'tagged_root': fns(mmu, 'tagged_root'),
     'steps': fns(mmu, 'sm_step_unmap', 'sm_step_remap'),
