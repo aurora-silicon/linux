@@ -1247,7 +1247,10 @@ impl Firmware {
                 if e.slot.head_long() { w.timeout_ms = classic_long_deadline_ms(w.timeout_ms); }
                 let deadline = since.saturating_add(u64::from(w.timeout_ms) * 1_000_000);
                 if now > deadline {
-                    stalled = Some((w, e.asid, e.slot.in_flight()));
+                    // SAFETY: `e` is registered under `slots`, pinning `user_stamp_cpu`.
+                    let hw_stamp = unsafe { Self::read_user_stamp(e) };
+                    let retired = e.slot.retired_lockless();
+                    stalled = Some((w, e.asid, e.slot.in_flight(), hw_stamp, retired));
                     break;
                 }
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
@@ -1273,7 +1276,7 @@ impl Firmware {
         if !self.spec.is_classic() {
             self.sksm_wedge.lock().observe_progress(last_retire_ns, self.reset_generation());
         }
-        if let Some((watch, asid, in_flight)) = stalled {
+        if let Some((watch, asid, in_flight, hw_stamp, retired)) = stalled {
             if self.is_classic_recovering() {
                 shim::delayed_work_arm(w, watch.timeout_ms.max(1));
                 return;
@@ -1286,9 +1289,36 @@ impl Firmware {
             if let Some(dev) = self.dev() {
                 let what = if watch.tiling_stamp_cpu != 0 { "render pair" } else { "compute pipe" };
                 dev_warn!(dev,
-                    "{} GPU {} {} command has no completion-stamp progress for {} ms (asid {}, {} in flight); execution may still be active\n",
-                    self.spec.name, what, watch.unit, watch.timeout_ms, asid, in_flight,
+                    "{} GPU {} {} command has no completion-stamp progress for {} ms (asid {}, {} in flight, hw_stamp {:#x}, retired {}); execution may still be active\n",
+                    self.spec.name, what, watch.unit, watch.timeout_ms, asid, in_flight, hw_stamp, retired,
                 );
+                if watch.tiling_stamp_cpu == 0 {
+                    self.dump_classic_comp_timeout(dev, watch.unit, retired, in_flight);
+                    self.dump_classic_tx_state(dev, watch.unit);
+                }
+                let slots = self.slots.lock();
+                for (ev, entry) in slots.iter().enumerate() {
+                    let Some(e) = entry.as_ref() else { continue; };
+                    let infl = e.slot.in_flight();
+                    if infl == 0 && e.asid != asid { continue; }
+                    // SAFETY: `e` is registered under `slots`, pinning `user_stamp_cpu`.
+                    let hw = unsafe { Self::read_user_stamp(e) };
+                    let ret = e.slot.retired_lockless();
+                    let til_live = e.watch.as_ref().map_or(0, |ww| {
+                        if ww.tiling_stamp_cpu != 0 {
+                            // SAFETY: watched tiling stamp lives while slot is registered.
+                            unsafe { Self::read_stamp_word(ww.tiling_stamp_cpu as *mut u8) }
+                        } else {
+                            0
+                        }
+                    });
+                    let is_ren = e.watch.as_ref().is_some_and(|ww| ww.tiling_stamp_cpu != 0);
+                    dev_warn!(
+                        dev,
+                        "classic diag slot ev={} aux={} asid={} kind={} in_flight={} hw_stamp={:#x} til_seen={:#x} til_live={:#x} retired={}\n",
+                        ev, e.aux_qid, e.asid, if is_ren { "render" } else { "compute" }, infl, hw, e.tiling_seen, til_live, ret,
+                    );
+                }
             }
             self.fail_stop_with(
                 ETIMEDOUT,

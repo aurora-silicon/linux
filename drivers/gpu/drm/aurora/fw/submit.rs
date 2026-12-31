@@ -645,6 +645,64 @@ impl Firmware {
         }
     }
 
+    pub(super) fn dump_classic_tx_state(&self, dev: &kernel::device::Device, event_id: u32) {
+        let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
+        let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
+        let qid = event_id.saturating_sub(15) as usize;
+        let (prod, res, pend, comp_seq, cons, recs) = {
+            let tx = self.classic_tx.lock();
+            let prod = [tx.prod[0], tx.prod[1], tx.prod[2]];
+            let res = [tx.reserved[0], tx.reserved[1], tx.reserved[2]];
+            let pend = match tx.coalesce.pending {
+                None => (0u8, 0u16, 0u8),
+                Some(PendingClassicTx::Compute { head, event_id: ev, .. }) => (1u8, head, ev),
+                Some(PendingClassicTx::Render { ta_head, ta_event_id: ev, .. }) => (2u8, ta_head, ev),
+            };
+            let comp_seq = tx.compute_tx.enqueued.get(qid).copied().unwrap_or(0);
+            let mut cons = [0u32; 3];
+            let mut recs = [(0u32, 0u64, 0u16, 0u8, 0u8); 6];
+            if !priv_cpu.is_null() {
+                for ch in 0..3usize {
+                    // SAFETY: `0x400 + ch * 0x40` lies inside `priv_cluster`.
+                    cons[ch] = unsafe {
+                        u32::from_le(core::ptr::read_volatile(priv_cpu.add(0x400 + ch * 0x40).cast::<u32>())) & 0xff
+                    };
+                }
+                let rg_off = 0x31000 + CLASSIC_TX_COMPUTE * 0x2000;
+                for i in 0..6usize {
+                    let idx = prod[CLASSIC_TX_COMPUTE].wrapping_sub((6 - i) as u32) & 0xff;
+                    let rec_off = rg_off + ring_hdr + (idx as usize) * 0x18;
+                    // SAFETY: offsets lie inside `priv_cluster`.
+                    unsafe {
+                        let p = priv_cpu.add(rec_off);
+                        let qlo = u32::from_le(core::ptr::read_volatile(p.add(0x08).cast::<u32>()));
+                        let qhi = u32::from_le(core::ptr::read_volatile(p.add(0x0c).cast::<u32>()));
+                        let head = u16::from_le(core::ptr::read_volatile(p.add(0x14).cast::<u16>()));
+                        let ev = core::ptr::read_volatile(p.add(0x16));
+                        let flags = core::ptr::read_volatile(p.add(0x17));
+                        recs[i] = (idx, u64::from(qlo) | (u64::from(qhi) << 32), head, ev, flags);
+                    }
+                }
+            }
+            (prod, res, pend, comp_seq, cons, recs)
+        };
+        dev_warn!(
+            dev,
+            "classic diag tx: prod=({},{},{}) cons=({},{},{}) res=({},{},{}) pend=(k={},h={},ev={}) comp_seq[{}]={} waiters={} retry={:#x}\n",
+            prod[0], prod[1], prod[2], cons[0], cons[1], cons[2], res[0], res[1], res[2],
+            pend.0, pend.1, pend.2, qid, comp_seq,
+            self.classic_waiter_count.load(Ordering::Acquire),
+            self.classic_doorbell_retry_mask.load(Ordering::Acquire),
+        );
+        for (idx, qva, head, ev, fl) in recs {
+            dev_warn!(
+                dev,
+                "classic diag tx2[{}]: qinfo={:#x} head={} ev={} fl={:#x}\n",
+                idx, qva, head, ev, fl,
+            );
+        }
+    }
+
     pub(super) fn discard_classic_tx_coalesced(&self) {
         let mut tx = self.classic_tx.lock();
         let tx = &mut **tx;

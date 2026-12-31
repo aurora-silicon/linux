@@ -138,10 +138,27 @@ pub(crate) struct ClassicPipePin {
     pub(crate) event_id: u32,
     pub(crate) user_stamp_va: u64,
     pub(crate) rgen: AtomicU64,
+    pub(crate) scratch_cpu: usize,
+    pub(crate) cached_cpu: usize,
+    pub(crate) work_cpu: usize,
+    pub(crate) work_gpu_va: u64,
+    pub(crate) fw_stamp_va: u64,
 }
 
 impl ClassicPipePin {
     pub(crate) fn new(event_id: u32, user_stamp_va: u64) -> Result<Arc<Self>> {
+        Self::new_with_diag(event_id, user_stamp_va, 0, 0, 0, 0, 0)
+    }
+
+    pub(crate) fn new_with_diag(
+        event_id: u32,
+        user_stamp_va: u64,
+        scratch_cpu: usize,
+        cached_cpu: usize,
+        work_cpu: usize,
+        work_gpu_va: u64,
+        fw_stamp_va: u64,
+    ) -> Result<Arc<Self>> {
         Ok(Arc::new(
             Self {
                 pins: AtomicU32::new(0),
@@ -149,6 +166,11 @@ impl ClassicPipePin {
                 event_id,
                 user_stamp_va,
                 rgen: AtomicU64::new(0),
+                scratch_cpu,
+                cached_cpu,
+                work_cpu,
+                work_gpu_va,
+                fw_stamp_va,
             },
             GFP_KERNEL,
         )?)
@@ -2459,7 +2481,15 @@ impl Firmware {
         fw_cached.clean_all();
         shim::dsb_sy();
         let comp_template = crate::template::ClassicComputeTemplate::new()?;
-        let pin = ClassicPipePin::new(event_id, base + CL_USER_STAMP_OFF as u64)?;
+        let pin = ClassicPipePin::new_with_diag(
+            event_id,
+            base + CL_USER_STAMP_OFF as u64,
+            fw_scratch.cpu as usize,
+            fw_cached.cpu as usize,
+            work_obj.cpu as usize,
+            work_obj.gpu_va,
+            cbase + CL_FW_STAMP_OFF as u64,
+        )?;
         self.register_classic_producer(&pin);
         Ok(KBox::new(
             ClassicCompPipe {
@@ -2469,6 +2499,110 @@ impl Firmware {
             },
             GFP_KERNEL,
         )?)
+    }
+
+    pub(super) fn dump_classic_comp_timeout(
+        &self,
+        dev: &kernel::device::Device,
+        event_id: u32,
+        retired: u64,
+        in_flight: usize,
+    ) {
+        let pin = {
+            let table = self.classic_producers.lock();
+            table.get(event_id as usize).and_then(|s| s.clone())
+        };
+        let Some(pin) = pin else { return; };
+        if pin.scratch_cpu == 0 || pin.cached_cpu == 0 || pin.work_cpu == 0 {
+            return;
+        }
+        let sc = pin.scratch_cpu as *const u8;
+        let cc = pin.cached_cpu as *mut u8;
+        let wc = pin.work_cpu as *const u8;
+        shim::flush_inval_range(cc, CL_PIPE_CACHED_BYTES);
+        let rd32 = |p: *const u8, off: usize| -> u32 {
+            // SAFETY: caller guarantees `off + 4` is in bounds of the pinned DMA object.
+            unsafe { u32::from_le(core::ptr::read_volatile(p.add(off).cast::<u32>())) }
+        };
+        let rd64_u32 = |p: *const u8, off: usize| -> u64 {
+            let lo = u64::from(rd32(p, off));
+            let hi = u64::from(rd32(p, off + 4));
+            lo | (hi << 32)
+        };
+        let user_stamp = rd32(sc, CL_USER_STAMP_OFF);
+        let fw_stamp = rd32(cc.cast_const(), CL_FW_STAMP_OFF);
+        let thresh = rd64_u32(sc, CL_THRESHOLD_OFF);
+        let dn = rd32(sc, CL_QSTATE_OFF);
+        let rd = rd32(sc, CL_QSTATE_OFF + 0x30);
+        let wr = rd32(sc, CL_QSTATE_OFF + 0x40);
+        let cap = rd32(sc, CL_QSTATE_OFF + 0x50);
+        let notif_ctx = rd32(sc, CL_NOTIFIER_OFF + 0x400 + 0x24);
+        let (fi, fa, fc) = self.classic_read_fault_regs();
+        dev_warn!(
+            dev,
+            "classic diag ev {}: user_stamp={:#x} (va={:#x}) fw_stamp={:#x} (va={:#x}) thresh={} qstate(dn={} rd={} wr={} cap={}) notif_ctx={:#x} fault=({:#x},{:#x},{}) retired={} in_flight={}\n",
+            event_id, user_stamp, pin.user_stamp_va, fw_stamp, pin.fw_stamp_va, thresh, dn, rd, wr, cap, notif_ctx, fi, fa, fc, retired, in_flight,
+        );
+        let span = (wr.wrapping_sub(dn) & 0xff).min(15) as i32;
+        for delta in -2i32..=span {
+            let idx = (dn as i32).wrapping_add(delta) as u32 & 0xff;
+            let va = rd64_u32(cc.cast_const(), CL_RING_OFF + (idx as usize) * 8);
+            if va >= pin.work_gpu_va && va < pin.work_gpu_va + CL_WORK_TOTAL_BYTES as u64 {
+                let rel = (va - pin.work_gpu_va) as usize;
+                let slot = rel / CL_WORK_SLOT_STRIDE;
+                let off = rel % CL_WORK_SLOT_STRIDE;
+                if off >= 0x3000 {
+                    let b_op = rd32(wc, rel);
+                    let b_sva = rd64_u32(wc, rel + 0x04);
+                    let b_wait = rd32(wc, rel + 0x14);
+                    let b_ev = rd32(wc, rel + 0x20);
+                    let b_own = rd32(wc, rel + 0x24);
+                    let b_hold = rd32(wc, rel + 0x3c);
+                    dev_warn!(
+                        dev,
+                        "classic diag ring[{}]: BARRIER slot={} off={:#x} op={} wait_va={:#x} wait={:#x} ev={} own={:#x} hold={}\n",
+                        idx, slot, off, b_op, b_sva, b_wait, b_ev, b_own, b_hold,
+                    );
+                } else {
+                    let w_off = slot * CL_WORK_SLOT_STRIDE;
+                    let st = rd32(wc, w_off + 0x810);
+                    let cidx = rd32(wc, w_off + 0x938);
+                    let ts0 = rd64_u32(wc, w_off + 0x7ec);
+                    let ts1 = rd64_u32(wc, w_off + 0x7f4);
+                    let cdm_end = rd64_u32(wc, w_off + 0x7a0);
+                    let w76c = rd32(wc, w_off + 0x76c);
+                    let w770 = rd32(wc, w_off + 0x770);
+                    let w82c = rd32(wc, w_off + 0x82c);
+                    dev_warn!(
+                        dev,
+                        "classic diag ring[{}]: WORK slot={} stamp={:#x} cidx={} ticks=({:#x}..{:#x}) cdm_end={:#x} w76c={:#x} w770={:#x} w82c={:#x}\n",
+                        idx, slot, st, cidx, ts0, ts1, cdm_end, w76c, w770, w82c,
+                    );
+                }
+            } else {
+                dev_warn!(dev, "classic diag ring[{}]: va={:#x}\n", idx, va);
+            }
+        }
+        let min_st = (retired as u32).wrapping_mul(0x100);
+        let max_st = (retired.wrapping_add(in_flight as u64 + 1) as u32).wrapping_mul(0x100);
+        for slot in 0..CL_WORK_SLOTS {
+            let w_off = slot * CL_WORK_SLOT_STRIDE;
+            let st = rd32(wc, w_off + 0x810);
+            if st.wrapping_sub(min_st) <= max_st.wrapping_sub(min_st) {
+                let cidx = rd32(wc, w_off + 0x938);
+                let ts0 = rd64_u32(wc, w_off + 0x7ec);
+                let ts1 = rd64_u32(wc, w_off + 0x7f4);
+                let cdm_end = rd64_u32(wc, w_off + 0x7a0);
+                let w76c = rd32(wc, w_off + 0x76c);
+                let w770 = rd32(wc, w_off + 0x770);
+                let w82c = rd32(wc, w_off + 0x82c);
+                dev_warn!(
+                    dev,
+                    "classic diag slot[{}]: stamp={:#x} (delta={}) cidx={} ticks=({:#x}..{:#x}) cdm_end={:#x} w76c={:#x} w770={:#x} w82c={:#x}\n",
+                    slot, st, st.wrapping_sub(min_st) / 0x100, cidx, ts0, ts1, cdm_end, w76c, w770, w82c,
+                );
+            }
+        }
     }
 
     pub(crate) fn return_classic_comp_pipe(&self, mut pipe: KBox<ClassicCompPipe>) {
