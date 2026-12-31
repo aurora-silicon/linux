@@ -325,9 +325,18 @@ static int copy_thread_gcs(struct task_struct *p,
 	return 0;
 }
 
+static void gcs_reset_thread(struct task_struct *task)
+{
+	task->thread.gcs_base = 0;
+	task->thread.gcs_size = 0;
+	task->thread.gcspr_el0 = 0;
+}
+
 #else
 
 static void flush_gcs(void) { }
+static void gcs_reset_thread(struct task_struct *task) { }
+
 static int copy_thread_gcs(struct task_struct *p,
 			   const struct kernel_clone_args *args)
 {
@@ -344,6 +353,12 @@ void flush_thread(void)
 	flush_tagged_addr_state();
 	flush_poe();
 	flush_gcs();
+}
+
+void exit_thread(struct task_struct *tsk)
+{
+	/* Failed fork after copy_thread(); deactivate_mm() does not run. */
+	gcs_free(tsk);
 }
 
 void arch_release_task_struct(struct task_struct *tsk)
@@ -530,6 +545,8 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 
 		p->thread.cpu_context.x19 = (unsigned long)args->fn;
 		p->thread.cpu_context.x20 = (unsigned long)args->fn_arg;
+		/* Kernel threads sharing the parent's mm must not free its GCS. */
+		gcs_reset_thread(p);
 
 		if (system_supports_poe())
 			p->thread.por_el0 = POR_EL0_INIT;
@@ -784,19 +801,24 @@ int arch_prctl_mem_model_set(struct task_struct *t, unsigned long val)
 		return 0;
 
 	if (alternative_has_cap_unlikely(ARM64_HAS_TSO_APPLE)) {
+		u64 actlr;
+
 		WARN_ON(!system_has_actlr_state());
 
-		switch (val) {
-		case PR_SET_MEM_MODEL_TSO:
-			t->thread.actlr |= ACTLR_APPLE_TSO;
-			break;
-		case PR_SET_MEM_MODEL_DEFAULT:
-			t->thread.actlr &= ~ACTLR_APPLE_TSO;
-			break;
-		default:
+		if (val != PR_SET_MEM_MODEL_TSO &&
+		    val != PR_SET_MEM_MODEL_DEFAULT)
 			return -EINVAL;
-		}
-		write_sysreg(t->thread.actlr, actlr_el1);
+
+		/* The task switch saves the live ACTLR_EL1, so update it atomically */
+		preempt_disable();
+		actlr = read_sysreg(actlr_el1);
+		if (val == PR_SET_MEM_MODEL_TSO)
+			actlr |= ACTLR_APPLE_TSO;
+		else
+			actlr &= ~ACTLR_APPLE_TSO;
+		write_sysreg(actlr, actlr_el1);
+		t->thread.actlr = actlr;
+		preempt_enable();
 		return 0;
 	}
 

@@ -323,6 +323,11 @@ mod sparse_tile {
 }
 
 const LEAF_SPAN: u64 = 2048 * 16384;
+mod pgtable {
+    pub(crate) const UAT_LEAF_SHIFT: usize = super::LEAF_SPAN.trailing_zeros() as usize;
+}
+#[path = "BIND_TABLES_RS"]
+mod bind_tables;
 
 #[derive(Default, Clone, PartialEq, Eq, Debug)]
 struct Tables(BTreeSet<u64>);
@@ -487,19 +492,13 @@ fn read_only_fills_never_name_the_writable_sink() {
 
 
 def preflight():
-    """The preflight loop of `commit_prepared_user_bind_batch`."""
+    """The preflight setup and loop of `commit_prepared_user_bind_batch`."""
     commit = item("mmu/bind.rs", "pub(crate) fn commit_prepared_user_bind_batch(")
-    body = commit[commit.index("let batch_result = (|| {"):]
-    start = body.index("for op in batch.ops.iter() {")
-    depth = 0
-    for end in range(body.index("{", start), len(body)):
-        depth += (body[end] == "{") - (body[end] == "}")
-        if not depth:
-            loop = body[start:end + 1]
-            break
+    body = commit.split("let batch_result = (|| {", 1)[1]
+    apply_start = body.index("for op in batch.ops.iter_mut()")
     # It must run before the first operation commits.
-    assert body.index(loop) < body.index("for op in batch.ops.iter_mut()") < body.index("sm_map")
-    return loop
+    assert body.index("for op in batch.ops.iter() {") < apply_start < body.index("sm_map")
+    return body[:apply_start]
 
 
 def check_backends():
@@ -548,6 +547,7 @@ def main():
     source = source.replace("FLAG_VALUES", "".join("const %s: u32 = %#x;\n" % kv
                                                     for kv in flags.items()))
     batch = BATCH.replace("SPARSE_TILE_FN", item("mmu.rs", "fn sparse_tile(&mut self, prot: Prot)"))
+    batch = batch.replace("BIND_TABLES_RS", str(ASAHI.parent / "aurora/bind_tables.rs"))
     batch = batch.replace("PREFLIGHT", preflight())
     with tempfile.TemporaryDirectory(prefix="asahi-sparse-tile-") as directory:
         rustc(directory, "flags", source, "--test")

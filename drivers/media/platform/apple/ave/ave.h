@@ -26,8 +26,10 @@
 #include <media/videobuf2-v4l2.h>
 
 #include "ave-sizes.h"
+#include "ave-perf.h"
 #include "ave-recovery.h"
 #include "ave-dma.h"
+#include "ave-usage.h"
 
 struct debugfs_blob_wrapper;
 struct dentry;
@@ -232,6 +234,11 @@ enum ave_opcode {
 /* The M3 Pro (T6030) build preloaded by the macOS 27.2 (26B123) stub. */
 #define AVE_FW_TEXT_CRC_T6030_26B123 0xbe797089
 /*
+ * The M2 Pro (T6020) build preloaded by the macOS 27.2 (26B123) stub:
+ * TEXT 0x13c000 (unchanged across boots), DATA 0x134000.
+ */
+#define AVE_FW_TEXT_CRC_T6020_26B123 0xc600702e
+/*
  * The M2 (T8112) build preloaded by the macOS 27.2 (26B123) stub, with the
  * per-boot word at TEXT 0x4224 zeroed.
  */
@@ -435,6 +442,9 @@ struct ave_dev {
 	void __iomem *mbox;
 	void __iomem *coproc;
 	struct dev_pm_domain_list *pd_list;
+	/* Optional "perf" domain, NULL if absent; perf_rate guarded by hw_lock */
+	struct device *perf_dev;
+	struct ave_perf_rate perf_rate;
 	struct iommu_domain *domain;
 	struct apple_ave_dma_faults *dma_faults;
 
@@ -454,6 +464,7 @@ struct ave_dev {
 
 	/* hw_lock protects recovery history and quarantined DMA allocations. */
 	struct ave_recovery_history recovery;
+	struct ave_usage usage;
 	unsigned int recovery_count;
 	struct ave_session *failed_sessions;
 	/* encoder sessions on failed_sessions (MCTF ones hold only the pool) */
@@ -639,7 +650,7 @@ struct ave_frame_result {
 #define AVE_TILE_BUFS 8
 #define AVE_ENTROPY_SETS 4
 #define AVE_NEIGHBOUR_SETS 4
-#define AVE_6070_LOWRES_RESULTS 4
+#define AVE_6070_LOWRES_RESULTS 8
 #define AVE_6070_AVC_ENTROPY_TILES 2
 
 /* H.265 QpBdOffsetY/C for 10-bit (6 * (10 - 8)). */
@@ -667,7 +678,7 @@ struct ave_session {
 	struct ave_buf ref_b[AVE_MAX_REFS];
 	struct ave_buf ref_c[AVE_MAX_REFS];
 	size_t ref_c_meta;
-	struct ave_buf ref_d[AVE_MAX_REFS];
+	struct ave_buf ref_d[AVE_6070_LOWRES_RESULTS];
 	struct ave_buf ref_e[AVE_MAX_REFS];
 	struct ave_buf ref_f[AVE_MAX_REFS];
 	struct ave_buf mb;
@@ -716,7 +727,7 @@ struct ave_session {
 	bool handed; /* Start sent: the firmware knows the buffers */
 	bool nudged; /* Complete sent because input stopped */
 	unsigned long progress; /* jiffies of the last frame sent or answered */
-	unsigned long last_sent; /* jiffies of the last frame sent */
+	unsigned long answer_time; /* longest wait for an answer so far, in jiffies */
 };
 
 struct ave_ctx {
@@ -796,7 +807,7 @@ static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 	return container_of(file_to_v4l2_fh(file), struct ave_ctx, fh);
 }
 
-extern const struct ave_variant ave_t6000, ave_t6022, ave_t6030, ave_t6031,
+extern const struct ave_variant ave_t6000, ave_t6020, ave_t6022, ave_t6030, ave_t6031,
 	ave_t6031_probe_only, ave_t6041, ave_t6050, ave_t8103, ave_t8112,
 	ave_t8122, ave_t8132, ave_t8140, ave_m3;
 
@@ -956,8 +967,10 @@ void ave_v4l2_unregister(struct ave_dev *ave);
 enum ave_codec ave_ctx_codec(struct ave_ctx *ctx);
 int ave_session_index(struct ave_dev *ave, struct ave_ctx *ctx);
 int ave_session_reopen(struct ave_ctx *ctx);
+void ave_perf_frame(struct ave_ctx *ctx, unsigned int passes);
 void ave_job_fail(struct ave_ctx *ctx, int err);
 void ave_v4l2_mark_empty_last(struct vb2_v4l2_buffer *dst, u32 sequence);
+int ave_release(struct file *file);
 
 /* ave-mctf.c, ave-mctf-v4l2.c */
 bool ave_mctf_has_stream(const struct ave_dev *ave, u32 stream);

@@ -14,9 +14,9 @@
 //! `Sizes::geometry`), `fw/m5/pool.rs` (`PoolGeometry::g17s`) and `render_resources.rs`
 //! (`M5Policy::{new, plan_compute, plan}`, `Programs::{parse, validate, demands}`), including
 //! every constant, with the mesh and object stages of `Programs::parse_v2` and
-//! `RenderDemand::include_mesh`, and a dispatch's ray-query scratch
-//! (`RenderBudget::compute_scs_requirements`, `M5Policy::plan_compute_scs`). Render-stage
-//! scratch stays out: Mesa never asks for it, and drm/aurora refuses it.
+//! `RenderDemand::include_mesh`, and the ray-query scratch of a dispatch
+//! (`RenderBudget::compute_scs_requirements`, `M5Policy::plan_compute_scs`) and of a render's
+//! stages (`RenderBudget::render_scs_requirements`).
 
 use kernel::prelude::*;
 use kernel::uapi;
@@ -334,6 +334,29 @@ pub(crate) struct RenderPlan {
     /// The render's mesh class (stock `Programs::mesh_class`): [`MESH_CLASS_NONE`],
     /// [`MESH_CLASS_MESH`] or [`MESH_CLASS_TASK`].
     pub(crate) mesh_class: u8,
+    pub(crate) g18: crate::hal400::RenderPlanFields,
+}
+
+impl RenderPlan {
+    /// Per-stage `[TA, 3D]` USC required byte budgets for HAL400 render descriptors,
+    /// floored at `hal400::RENDER_USC_REQUIRED`.
+    pub(crate) const fn g18_usc_required(&self) -> [u64; 2] {
+        let blk = crate::hal400::UMA_BLOCK_BYTES as u64;
+        let ta = (self.g18.usc_required_blocks[0] as u64) * blk;
+        let fs = (self.g18.usc_required_blocks[1] as u64) * blk;
+        [
+            if ta > crate::hal400::RENDER_USC_REQUIRED[0] {
+                ta
+            } else {
+                crate::hal400::RENDER_USC_REQUIRED[0]
+            },
+            if fs > crate::hal400::RENDER_USC_REQUIRED[1] {
+                fs
+            } else {
+                crate::hal400::RENDER_USC_REQUIRED[1]
+            },
+        ]
+    }
 }
 
 /// A render without a mesh stage.
@@ -685,16 +708,31 @@ impl Budget {
     /// g17/fw/m5/pool_budget.rs:75-94).
     fn compute_scs_requirements(
         &self,
-        mut request: Requirements,
+        request: Requirements,
         pages: u16,
         auxiliary_pages: u32,
     ) -> Result<Requirements> {
+        self.scs_requirements(request, pages, auxiliary_pages.max(8))
+    }
+
+    /// Render SCS storage, `pages` the larger request of the two stages, as compute's but without
+    /// a tail of its own (stock `RenderBudget::render_scs_requirements` with no auxiliary
+    /// allocation, g17/fw/m5/pool_budget.rs:96-111): only Gen1 registers run render-stage
+    /// scratch, and the Gen2 envelope in `pages` exceeds it by twice the Gen1 tail
+    /// ([`crate::rt::GEN2_ENVELOPE_PAGES`]).
+    fn render_scs_requirements(&self, request: Requirements, pages: u16) -> Result<Requirements> {
+        self.scs_requirements(request, pages, 0)
+    }
+
+    fn scs_requirements(
+        &self,
+        mut request: Requirements,
+        pages: u16,
+        tail_pages: u32,
+    ) -> Result<Requirements> {
         if pages != 0 {
             let small = u64::from(pages);
-            let per_core = add(
-                add(small, small.div_ceil(256))?,
-                u64::from(auxiliary_pages.max(8)),
-            )?;
+            let per_core = add(add(small, small.div_ceil(256))?, u64::from(tail_pages))?;
             let bytes = mul(mul(per_core, u64::from(self.active_cores))?, 4096)?;
             request.minimum_bytes = add(request.minimum_bytes, bytes)?;
             request.ideal_bytes = add(request.ideal_bytes, bytes)?;
@@ -760,6 +798,8 @@ pub(crate) struct PoolGeometry {
     pub(crate) pages: u32,
     pub(crate) directory_bytes: usize,
     pub(crate) freelist_bytes: usize,
+    /// Required HAL400 render per-USC chunk counter (`PoolCtrl.chunks[1]`); `0` for non-HAL400.
+    pub(crate) g18_chunks: u32,
 }
 
 impl PoolGeometry {
@@ -789,13 +829,14 @@ impl PoolGeometry {
             pages,
             directory_bytes,
             freelist_bytes,
+            g18_chunks: 0,
         })
     }
 
     /// HAL400 (G18G) UMA block-pool geometry: 1 MiB blocks behind a 1 MiB-aligned
     /// sparse directory and 16 KiB block-list table span.
-    pub(crate) fn g18(blocks: usize, uscs: u32) -> Result<Self> {
-        let plan = crate::hal400::UmaPlan::for_uscs(uscs)?;
+    pub(crate) fn g18(blocks: usize, uscs: u32, dir_lanes: u32) -> Result<Self> {
+        let plan = crate::hal400::UmaPlan::for_topology(uscs, dir_lanes)?;
         let block_bytes = crate::hal400::UMA_BLOCK_BYTES;
         if blocks == 0 || blocks > plan.block_count as usize {
             return Err(EINVAL);
@@ -811,7 +852,22 @@ impl PoolGeometry {
             pages,
             directory_bytes: plan.block_list_off,
             freelist_bytes: plan.table_bytes.checked_sub(plan.block_list_off).ok_or(EINVAL)?,
+            g18_chunks: 0,
         })
+    }
+
+    /// HAL400 (G18G) render UMA block-pool geometry carrying the required
+    /// per-USC chunk counter (`PoolCtrl.chunks[1]`), floored at
+    /// `hal400::RENDER_CHUNK_COUNTERS[1]`.
+    pub(crate) fn g18_render(
+        blocks: usize,
+        chunks: u32,
+        uscs: u32,
+        dir_lanes: u32,
+    ) -> Result<Self> {
+        let mut geom = Self::g18(blocks, uscs, dir_lanes)?;
+        geom.g18_chunks = chunks.max(crate::hal400::RENDER_CHUNK_COUNTERS[1]);
+        Ok(geom)
     }
 
     /// Bytes of one backing holding the directory, the block list and every block.
@@ -904,11 +960,13 @@ impl M5Policy {
     /// Plan a render of a queue of firmware priority class `priority` that runs `programs`
     /// (stock `M5Policy::plan` and `Programs::demands`): each stage's resource flags, and its
     /// thread-context cap, the stage's pressure over the resident kicks between 96 and 512;
-    /// and the pool the whole render needs.
+    /// and the pool the whole render needs, with `scs_pages` of ray-query scratch per core for
+    /// the larger request of its stages (none: zero).
     pub(crate) fn plan_render(
         &self,
         programs: impl Iterator<Item = Result<RenderProgram>>,
         priority: u8,
+        scs_pages: u16,
     ) -> Result<RenderPlan> {
         let (budget, active_kicks) = match priority {
             0 => (&self.render_budgets[0], RENDER_ACTIVE_KICKS[0]),
@@ -932,12 +990,15 @@ impl M5Policy {
             })
         };
         let stages = [stage(&tiling)?, stage(&fragment)?];
-        let (minimum_bytes, ideal_bytes) = budget.sizes(tiling.render_requirements(&fragment)?)?;
+        let request =
+            budget.render_scs_requirements(tiling.render_requirements(&fragment)?, scs_pages)?;
+        let (minimum_bytes, ideal_bytes) = budget.sizes(request)?;
         Ok(RenderPlan {
             minimum_bytes,
             ideal_bytes,
             stages,
             mesh_class: MESH_CLASS_NONE,
+            g18: crate::hal400::RenderPlanFields::default(),
         })
     }
 
@@ -967,7 +1028,7 @@ impl M5Policy {
             },
         };
         let program = RenderProgram::Fragment(FragmentStorage::default(), tile);
-        self.plan_render(core::iter::once(Ok(program)), priority)
+        self.plan_render(core::iter::once(Ok(program)), priority, 0)
     }
 
     /// The board whose pool geometry and policy this planner implements.
@@ -1041,13 +1102,13 @@ mod tests {
         // Fragment sets the minimum, vertex the ideal. Both contribute to
         // the reservation: either stage alone rounds to 11 MiB at priority 2.
         for (priority, minimum, ideal) in [(0, 9u64, 77u64), (2, 12, 79)] {
-            let plan = policy.plan_render([Ok(vertex), Ok(fragment)].into_iter(), priority)?;
+            let plan = policy.plan_render([Ok(vertex), Ok(fragment)].into_iter(), priority, 0)?;
             assert_eq!(plan.minimum_bytes, minimum << 20);
             assert_eq!(plan.ideal_bytes, ideal << 20);
             assert_eq!(plan.stages[0].resource_flags, 0xd4b);
             assert_eq!(plan.stages[1].resource_flags, 0x1_0104_054b);
             let reversed = [Ok(fragment), Ok(vertex), Ok(fragment)];
-            assert_eq!(policy.plan_render(reversed.into_iter(), priority)?, plan);
+            assert_eq!(policy.plan_render(reversed.into_iter(), priority, 0)?, plan);
         }
         // A later program must still fit the secondary storage field.
         let oversized = RenderProgram::Vertex(FragmentStorage {
@@ -1055,7 +1116,7 @@ mod tests {
             ..Default::default()
         });
         let invalid = [Ok(vertex), Ok(fragment), Ok(oversized)];
-        assert_eq!(policy.plan_render(invalid.into_iter(), 2), Err(EINVAL));
+        assert_eq!(policy.plan_render(invalid.into_iter(), 2, 0), Err(EINVAL));
         Ok(())
     }
 
@@ -1075,7 +1136,7 @@ mod tests {
             ..Default::default()
         };
         let explicit = RenderProgram::Fragment(FragmentStorage::default(), tile);
-        let plan = policy.plan_render(core::iter::once(Ok(explicit)), 1)?;
+        let plan = policy.plan_render(core::iter::once(Ok(explicit)), 1, 0)?;
         assert_eq!(policy.plan_render_pass_floor(&pkt, 1)?, plan);
         assert_eq!(policy.plan_render_pass_floor(&pkt, 4), Err(EINVAL));
         Ok(())

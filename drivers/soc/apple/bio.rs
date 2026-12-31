@@ -83,7 +83,7 @@ const STATUS_LOCAL: u32 = 0;
 pub(crate) const ENROL_POLL_RETRY: u32 = 5;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Zeroable)]
 pub(crate) struct Identity {
     uuid: [u8; UUID_LEN],
     label: [u8; LABEL_LEN],
@@ -108,6 +108,7 @@ struct Info {
 }
 
 #[repr(C)]
+#[derive(Zeroable)]
 struct List {
     count: u32,
     reserved: u32,
@@ -404,6 +405,18 @@ impl ResultToken {
             return false;
         }
         self.nonce == *nonce && self.identity == *identity
+    }
+
+    fn wipe(&mut self) {
+        crate::image::wipe(&mut self.bytes);
+        crate::image::wipe(&mut self.nonce);
+        crate::image::wipe(&mut self.identity);
+    }
+}
+
+impl Drop for ResultToken {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 
@@ -731,12 +744,12 @@ fn get_info(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
 /// (without a label: the account's records are fprintd's, by identity).
 /// fprintd deletes any of its prints a list lacks, so a list without the
 /// accounts' identities would delete prints a match still answers.
-fn listed(index: &IdentityIndex, accounts: &[[u8; UUID_LEN]]) -> List {
-    let mut out = List {
-        count: 0,
-        reserved: 0,
-        id: [Identity::ZERO; MAX_IDENTITIES],
-    };
+///
+/// A list is 4.5 KiB: it is built in a zeroed allocation, not on the ioctl's
+/// kernel stack.
+fn listed(index: &IdentityIndex, accounts: &[[u8; UUID_LEN]]) -> Result<KBox<List>> {
+    let mut boxed = KBox::<List>::zeroed(GFP_KERNEL)?;
+    let out: &mut List = &mut boxed;
     for entry in index.entries.iter() {
         if out.count as usize >= MAX_IDENTITIES {
             break;
@@ -754,15 +767,15 @@ fn listed(index: &IdentityIndex, accounts: &[[u8; UUID_LEN]]) -> List {
         out.id[out.count as usize] = Identity { uuid: *uuid, label: [0; LABEL_LEN] };
         out.count += 1;
     }
-    out
+    Ok(boxed)
 }
 
 fn list(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
-    let out = listed(ctx.index, ctx.account_identities);
+    let out = listed(ctx.index, ctx.account_identities)?;
 
     UserSlice::new(user, core::mem::size_of::<List>())
         .writer()
-        .write(&out)?;
+        .write(&*out)?;
     ok()
 }
 
@@ -800,14 +813,14 @@ mod list_accounts_tests {
         let shared = Identity { uuid: [1; UUID_LEN], label: [b'x'; LABEL_LEN] };
         assert!(index.insert(shared).is_ok());
         let accounts = [[2; UUID_LEN], [1; UUID_LEN], [0; UUID_LEN], [2; UUID_LEN], [3; UUID_LEN]];
-        let out = listed(&index, &accounts);
+        let out = listed(&index, &accounts).unwrap();
         assert_eq!(out.count, 3);
         assert_eq!(out.id[0].uuid, [1; UUID_LEN]);
         assert_eq!(out.id[0].label, [b'x'; LABEL_LEN]);
         assert_eq!(out.id[1].uuid, [2; UUID_LEN]);
         assert_eq!(out.id[1].label, [0; LABEL_LEN]);
         assert_eq!(out.id[2].uuid, [3; UUID_LEN]);
-        assert_eq!(listed(&index, &[]).count, 1);
+        assert_eq!(listed(&index, &[]).unwrap().count, 1);
     }
 }
 
@@ -1195,15 +1208,21 @@ pub(crate) fn verify_finish(
     session: &mut Session,
     epoch: u64,
     outcome: VerifyOutcome,
-    token_bytes: [u8; TOKEN_LEN],
+    mut token_bytes: [u8; TOKEN_LEN],
 ) -> bool {
     if !worker_is_current(session, epoch) {
+        crate::image::wipe(&mut token_bytes);
         return false;
     }
-    let Op::Verify { nonce, terminal, .. } = &mut session.op else {
+    let Op::Verify {
+        nonce, terminal, ..
+    } = &mut session.op
+    else {
+        crate::image::wipe(&mut token_bytes);
         return false;
     };
     if terminal.is_some() {
+        crate::image::wipe(&mut token_bytes);
         return false;
     }
 
@@ -1211,6 +1230,7 @@ pub(crate) fn verify_finish(
         VerifyOutcome::Matched(evidence) => Some(ResultToken::mint(evidence, nonce, token_bytes)),
         VerifyOutcome::NoMatch | VerifyOutcome::Failed(_) => None,
     };
+    crate::image::wipe(&mut token_bytes);
 
     *terminal = Some(outcome);
     session.token = minted;
@@ -1298,11 +1318,13 @@ fn verify_poll_report(session: &Session) -> Result<(VerifyPoll, bool)> {
 
 fn verify_poll(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
     // Spend the token only after the copy to user succeeds; a fault must not lose a match.
-    let (out, consume_token) = verify_poll_report(ctx.session)?;
+    let (mut out, consume_token) = verify_poll_report(ctx.session)?;
 
-    UserSlice::new(user, core::mem::size_of::<VerifyPoll>())
+    let write_res = UserSlice::new(user, core::mem::size_of::<VerifyPoll>())
         .writer()
-        .write(&out)?;
+        .write(&out);
+    crate::image::wipe(&mut out.token);
+    write_res?;
     if consume_token {
         ctx.session.token = None;
     }
@@ -1348,6 +1370,7 @@ pub(crate) fn abort_capture(session: &mut Session) -> bool {
         }
         _ => return false,
     }
+    session.generation = session.generation.saturating_add(1);
     session.token = None;
     session.unseen = true;
     true
@@ -1370,7 +1393,7 @@ pub(crate) fn idle_for_mutation(session: &Session) -> bool {
 
 fn delete(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
     require_admin()?;
-    if !ctx.session.op.may_start() {
+    if !idle_for_mutation(ctx.session) {
         return Err(EBUSY);
     }
     let request: Delete = UserSlice::new(user, core::mem::size_of::<Delete>())
@@ -1402,7 +1425,7 @@ fn delete(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
 
 fn delete_all(ctx: &mut Context<'_>) -> Result<Handled> {
     require_admin()?;
-    if !ctx.session.op.may_start() {
+    if !idle_for_mutation(ctx.session) {
         return Err(EBUSY);
     }
 
@@ -1567,6 +1590,69 @@ mod verify_start_tests {
         assert!(ctx.session.ready());
         let (poll2, _) = verify_poll_report(ctx.session).unwrap();
         assert_eq!(poll2.state as u32, State::Progress as u32);
+    }
+
+    #[test]
+    fn result_token_wipe_zeroes_secret_fields() {
+        let evidence = MatchEvidence::from_enclave_reply([0xab; UUID_LEN]);
+        let mut token = ResultToken::mint(&evidence, &[0xcd; NONCE_LEN], [0xef; TOKEN_LEN]);
+        assert_eq!(token.bytes, [0xef; TOKEN_LEN]);
+        token.wipe();
+        assert_eq!(token.bytes, [0u8; TOKEN_LEN]);
+        assert_eq!(token.nonce, [0u8; NONCE_LEN]);
+        assert_eq!(token.identity, [0u8; UUID_LEN]);
+    }
+
+    #[test]
+    fn abort_capture_bumps_generation_and_blocks_stale_worker() {
+        let mut session = Session::new();
+        let index = IdentityIndex::new();
+        assert!(open(&mut session).is_ok());
+
+        let mut ctx = make_ctx(&mut session, &index);
+        assert!(verify_start_request(&mut ctx, &account_req(1000, 7)).is_ok());
+        let epoch = ctx.session.worker_epoch.unwrap();
+        assert!(worker_is_current(ctx.session, epoch));
+
+        assert!(abort_capture(ctx.session));
+        assert_eq!(ctx.session.generation, epoch.saturating_add(1));
+        assert!(!worker_is_current(ctx.session, epoch));
+        assert!(!capture_is_live(ctx.session, epoch));
+        assert!(!capture_guide(ctx.session, epoch, Guidance::Lift));
+        assert!(!verify_finish(
+            ctx.session,
+            epoch,
+            VerifyOutcome::Matched(MatchEvidence::from_enclave_reply([0x33; UUID_LEN])),
+            [0x44; TOKEN_LEN],
+        ));
+        assert!(ctx.session.token.is_none());
+
+        worker_stopped(ctx.session, epoch);
+        assert!(ctx.session.worker_epoch.is_none());
+    }
+
+    #[test]
+    fn delete_and_delete_all_refuse_active_worker_epoch() {
+        let mut session = Session::new();
+        let index = IdentityIndex::new();
+        assert!(open(&mut session).is_ok());
+
+        let mut ctx = make_ctx(&mut session, &index);
+        assert!(verify_start_request(&mut ctx, &account_req(1000, 9)).is_ok());
+        let epoch = ctx.session.worker_epoch.unwrap();
+
+        // After cancel or suspend abort, op.may_start() is true while the old
+        // worker epoch is still stopping; mutations must fail with EBUSY.
+        assert!(abort_capture(ctx.session));
+        assert!(ctx.session.op.may_start());
+        assert!(ctx.session.worker_epoch.is_some());
+        assert!(!idle_for_mutation(ctx.session));
+        assert_eq!(delete(&mut ctx, UserPtr::from_addr(0)).err(), Some(EBUSY));
+        assert_eq!(delete_all(&mut ctx).err(), Some(EBUSY));
+
+        worker_stopped(ctx.session, epoch);
+        assert!(idle_for_mutation(ctx.session));
+        assert!(delete_all(&mut ctx).is_ok());
     }
 }
 

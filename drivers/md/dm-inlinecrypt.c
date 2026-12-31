@@ -74,9 +74,51 @@ static void inlinecrypt_dtr(struct dm_target *ti)
 			blk_crypto_evict_key(ctx->dev->bdev, &ctx->key);
 		dm_put_device(ti, ctx->dev);
 	}
-	kfree(ctx->key_ref);
+	kfree_sensitive(ctx->key_ref);
 	kfree_sensitive(ctx->cipher_string);
 	kfree_sensitive(ctx);
+	ti->private = NULL;
+}
+
+static int inlinecrypt_parse_u64_len(const char *s, size_t len, u64 *out)
+{
+	u64 val = 0;
+	size_t i;
+
+	if (!len)
+		return -EINVAL;
+
+	for (i = 0; i < len; i++) {
+		if (s[i] < '0' || s[i] > '9')
+			return -EINVAL;
+		if (check_mul_overflow(val, (u64)10, &val) ||
+		    check_add_overflow(val, (u64)(s[i] - '0'), &val))
+			return -EINVAL;
+	}
+
+	*out = val;
+	return 0;
+}
+
+static int inlinecrypt_parse_u64(const char *s, u64 *out)
+{
+	return inlinecrypt_parse_u64_len(s, strlen(s), out);
+}
+
+static int inlinecrypt_parse_u32_len(const char *s, size_t len, u32 *out)
+{
+	u64 val;
+
+	if (inlinecrypt_parse_u64_len(s, len, &val) || val > U32_MAX)
+		return -EINVAL;
+
+	*out = val;
+	return 0;
+}
+
+static int inlinecrypt_parse_u32(const char *s, u32 *out)
+{
+	return inlinecrypt_parse_u32_len(s, strlen(s), out);
 }
 
 #ifdef CONFIG_KEYS
@@ -153,33 +195,35 @@ static int inlinecrypt_get_keyring_key(const char *key_string, u8 *key_bytes,
 
 static int get_key_size(char **key_string)
 {
-	char *colon, dummy;
-	int ret;
+	char *colon;
+	u32 key_size;
 
 	if (*key_string[0] != ':') {
-		ret = strlen(*key_string);
+		size_t key_hex_size = strlen(*key_string);
 
-		if (ret > 2 * BLK_CRYPTO_MAX_ANY_KEY_SIZE
-			|| ret  % 2
-			|| !ret) {
+		if (key_hex_size > 2 * BLK_CRYPTO_MAX_ANY_KEY_SIZE ||
+		    key_hex_size % 2 || !key_hex_size) {
 			DMERR("Invalid keysize");
 			return -EINVAL;
 		}
-		return ret >> 1;
+		return key_hex_size >> 1;
 	}
 
 	/* look for next ':' in key string */
-	colon = strpbrk(*key_string + 1, ":");
+	colon = strchr(*key_string + 1, ':');
 	if (!colon)
 		return -EINVAL;
 
-	if (sscanf(*key_string + 1, "%u%c", &ret, &dummy) != 2 || dummy != ':')
+	if (inlinecrypt_parse_u32_len(*key_string + 1,
+				      colon - (*key_string + 1),
+				      &key_size) ||
+	    key_size > INT_MAX)
 		return -EINVAL;
 
 	/* remaining key string should be :<logon|user>:<key_desc> */
 	*key_string = colon;
 
-	return ret;
+	return key_size;
 }
 
 #else
@@ -192,14 +236,13 @@ static int inlinecrypt_get_keyring_key(const char *key_string, u8 *key_bytes,
 
 static int get_key_size(char **key_string)
 {
-	int key_hex_size = strlen(*key_string);
+	size_t key_hex_size = strlen(*key_string);
 
 	if (*key_string[0] == ':')
 		return -EINVAL;
 
-	if (key_hex_size > 2 * BLK_CRYPTO_MAX_ANY_KEY_SIZE
-		|| key_hex_size  % 2
-		|| !key_hex_size) {
+	if (key_hex_size > 2 * BLK_CRYPTO_MAX_ANY_KEY_SIZE ||
+	    key_hex_size % 2 || !key_hex_size) {
 		DMERR("Invalid keysize");
 		return -EINVAL;
 	}
@@ -239,21 +282,22 @@ static int inlinecrypt_ctr_optional(struct dm_target *ti,
 {
 	struct inlinecrypt_ctx *ctx = ti->private;
 	struct dm_arg_set as;
-	static const struct dm_arg _args[] = {
-		{0, 4, "Invalid number of feature args"},
-	};
-	unsigned int opt_params;
+	u32 opt_params;
 	const char *opt_string;
 	bool iv_large_sectors = false;
-	char dummy;
-	int err;
+	bool have_key_type = false, have_sector_size = false;
+	u32 sector_size;
 
 	as.argc = argc;
 	as.argv = argv;
 
-	err = dm_read_arg_group(_args, &as, &opt_params, &ti->error);
-	if (err)
-		return err;
+	/* This is the final group. Never ignore a trailing key type. */
+	opt_string = dm_shift_arg(&as);
+	if (!opt_string || inlinecrypt_parse_u32(opt_string, &opt_params) ||
+	    opt_params > 4 || as.argc != opt_params) {
+		ti->error = "Invalid number of feature args";
+		return -EINVAL;
+	}
 
 	while (opt_params--) {
 		opt_string = dm_shift_arg(&as);
@@ -263,30 +307,39 @@ static int inlinecrypt_ctr_optional(struct dm_target *ti,
 		}
 		if (str_has_prefix(opt_string, "keytype:")) {
 			const char *val = opt_string + strlen("keytype:");
-
-			if (!*val) {
-				ti->error = "Invalid block key type";
-				return -EINVAL;
-			}
+			enum blk_crypto_key_type key_type;
 
 			if (!strcmp(val, "raw")) {
-				ctx->key_type = BLK_CRYPTO_KEY_TYPE_RAW;
+				key_type = BLK_CRYPTO_KEY_TYPE_RAW;
 			} else if (!strcmp(val, "hw-wrapped")) {
-				ctx->key_type = BLK_CRYPTO_KEY_TYPE_HW_WRAPPED;
+				key_type = BLK_CRYPTO_KEY_TYPE_HW_WRAPPED;
 			} else {
 				ti->error = "Invalid block key type";
 				return -EINVAL;
 			}
+			if (have_key_type && key_type != ctx->key_type) {
+				ti->error = "Conflicting key types";
+				return -EINVAL;
+			}
+			ctx->key_type = key_type;
+			have_key_type = true;
 		} else if (!strcmp(opt_string, "allow_discards")) {
 			ti->num_discard_bios = 1;
-		} else if (sscanf(opt_string, "sector_size:%u%c",
-				  &ctx->sector_size, &dummy) == 1) {
-			if (ctx->sector_size < SECTOR_SIZE ||
-			    ctx->sector_size > 4096 ||
-			    !is_power_of_2(ctx->sector_size)) {
+		} else if (str_has_prefix(opt_string, "sector_size:")) {
+			const char *val = opt_string + strlen("sector_size:");
+
+			if (inlinecrypt_parse_u32(val, &sector_size) ||
+			    sector_size < SECTOR_SIZE || sector_size > 4096 ||
+			    !is_power_of_2(sector_size)) {
 				ti->error = "Invalid sector_size";
 				return -EINVAL;
 			}
+			if (have_sector_size && sector_size != ctx->sector_size) {
+				ti->error = "Conflicting sector sizes";
+				return -EINVAL;
+			}
+			ctx->sector_size = sector_size;
+			have_sector_size = true;
 		} else if (!strcmp(opt_string, "iv_large_sectors")) {
 			iv_large_sectors = true;
 		} else {
@@ -331,20 +384,21 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	const struct dm_inlinecrypt_cipher *cipher;
 	u8 key_bytes[BLK_CRYPTO_MAX_ANY_KEY_SIZE];
 	unsigned int dun_bytes;
-	unsigned long long tmpll;
+	u64 start;
 	char *key_arg;
-	char dummy;
 	int err;
 
 	if (argc < 5) {
 		ti->error = "Not enough arguments";
-		return -EINVAL;
+		err = -EINVAL;
+		goto out;
 	}
 
 	ctx = kzalloc_obj(*ctx);
 	if (!ctx) {
 		ti->error = "Out of memory";
-		return -ENOMEM;
+		err = -ENOMEM;
+		goto out;
 	}
 	ti->private = ctx;
 
@@ -387,7 +441,7 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	}
 
 	/* <iv_offset> */
-	if (sscanf(argv[2], "%llu%c", &ctx->iv_offset, &dummy) != 1) {
+	if (inlinecrypt_parse_u64(argv[2], &ctx->iv_offset)) {
 		ti->error = "Invalid iv_offset sector";
 		err = -EINVAL;
 		goto bad;
@@ -402,13 +456,13 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	}
 
 	/* <start> */
-	if (sscanf(argv[4], "%llu%c", &tmpll, &dummy) != 1 ||
-	    tmpll != (sector_t)tmpll) {
+	if (inlinecrypt_parse_u64(argv[4], &start) ||
+	    start != (sector_t)start) {
 		ti->error = "Invalid start sector";
 		err = -EINVAL;
 		goto bad;
 	}
-	ctx->start = tmpll;
+	ctx->start = start;
 
 	/* optional arguments */
 	ctx->sector_size = SECTOR_SIZE;
@@ -460,6 +514,9 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 bad:
 	inlinecrypt_dtr(ti);
 out:
+	/* Wipe the original token, including any keyring size prefix. */
+	if (argc > 1)
+		memzero_explicit(argv[1], strlen(argv[1]));
 	memzero_explicit(key_bytes, sizeof(key_bytes));
 	return err;
 }

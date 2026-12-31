@@ -1,11 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0
 
-# The Rust DRM scheduler bindings are part of the built-in kernel crate,
-# so DRM_SCHED must be built in, not modular like DRM_ASAHI.
-config RUST_DRM_SCHED
-	bool
-	select DRM_SCHED
-
 config DRM_ASAHI
 	tristate "Aurora (DRM support for Apple AGX GPUs)"
 	depends on RUST
@@ -25,7 +19,9 @@ config DRM_ASAHI
 
 	  May coexist with DRM_AURORA in the same kernel: when both are
 	  enabled, this driver remains the default on M1 and M2 (G13/G14)
-	  while yielding M3 and later (G15/G16/G17/G18) to drm_aurora.
+	  and on M3/M4 (G15/G16) with firmware older than 27.2, and on M5
+	  with 25G76 firmware when DRM_ASAHI_M5 is enabled. Otherwise
+	  M3 and later yield to drm_aurora.
 	  The aurora.g13_g14_support and aurora.g15_plus_support module
 	  parameters override the default per-generation binding at boot.
 

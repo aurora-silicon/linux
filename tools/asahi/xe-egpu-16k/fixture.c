@@ -47,10 +47,10 @@ typedef uint64_t uint64_t;
 #define xe_tile_assert(tile, cond) do { (void)(tile); assert(cond); } while (0)
 #define xe_tile_err(tile, fmt, ...) do { (void)(tile); } while (0)
 
-enum i915_gtt_view_type {
-	I915_GTT_VIEW_NORMAL = 0,
-	I915_GTT_VIEW_ROTATED,
-	I915_GTT_VIEW_REMAPPED,
+enum intel_gtt_view_type {
+	INTEL_GTT_VIEW_NORMAL = 0,
+	INTEL_GTT_VIEW_ROTATED,
+	INTEL_GTT_VIEW_REMAPPED,
 };
 
 struct intel_display {
@@ -63,16 +63,16 @@ struct intel_framebuffer {
 
 struct intel_fb_view {
 	struct {
-		enum i915_gtt_view_type type;
+		enum intel_gtt_view_type type;
 		struct {
 			u32 plane_alignment;
 		} remapped;
 	} gtt;
 };
 
-static bool i915_gtt_view_is_remapped(const typeof(((struct intel_fb_view *)0)->gtt) *gtt)
+static bool intel_gtt_view_is_remapped(const typeof(((struct intel_fb_view *)0)->gtt) *gtt)
 {
-	return gtt->type == I915_GTT_VIEW_REMAPPED;
+	return gtt->type == INTEL_GTT_VIEW_REMAPPED;
 }
 
 static bool intel_fb_needs_pot_stride_remap(const struct intel_framebuffer *fb)
@@ -294,13 +294,13 @@ static void test_remapped_plane_alignment(void)
 	struct intel_framebuffer fb = { .pot_stride_remap = true };
 	struct intel_fb_view view;
 
-	intel_fb_view_init(&display, &view, I915_GTT_VIEW_REMAPPED, &fb);
+	intel_fb_view_init(&display, &view, INTEL_GTT_VIEW_REMAPPED, &fb);
 	/* DPT/GGTT entries are 4 KiB tiles regardless of 16 KiB host PAGE_SIZE. */
 	assert(view.gtt.remapped.plane_alignment == SZ_2M / SZ_4K);
 	assert(view.gtt.remapped.plane_alignment == 512U);
 
 	fb.pot_stride_remap = false;
-	intel_fb_view_init(&display, &view, I915_GTT_VIEW_REMAPPED, &fb);
+	intel_fb_view_init(&display, &view, INTEL_GTT_VIEW_REMAPPED, &fb);
 	assert(view.gtt.remapped.plane_alignment == 0U);
 }
 

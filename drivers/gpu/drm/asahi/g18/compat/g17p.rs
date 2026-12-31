@@ -37,7 +37,7 @@ fn g17p_fw_data_start(dev: &device::Device) -> Option<u64> {
     let start = resource.start();
     if start == 0
         || start & (UAT_PGMSK as u64) != 0
-        || resource.size() < G17P_GFX_LINK_DATA_END - G17P_GFX_LINK_DATA_BASE
+        || resource.size().into_raw() < G17P_GFX_LINK_DATA_END - G17P_GFX_LINK_DATA_BASE
     {
         return None;
     }

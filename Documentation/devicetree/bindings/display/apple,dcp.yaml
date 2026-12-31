@@ -41,6 +41,7 @@ properties:
               - apple,t8122-dcpext
               - apple,t6050-dcpext
               - apple,t8142-dcpext
+              - apple,t8152-dcpext
           - const: apple,dcpext
       - description:
           T6034 (M3 Max) external display coprocessor, compatible with the
@@ -330,6 +331,13 @@ properties:
     maxItems: 5
     description: Loader-provided firmware ABI version used for IOMFB selection.
 
+  apple,rtkit-running:
+    type: boolean
+    description:
+      Set by the loader when an earlier stage already completed RTKit
+      HELLO/EPMAP on a T8152 external display coprocessor and handed it over
+      running, so the kernel adopts the running session instead of waking it.
+
   apple,rtkit-handoff:
     $ref: /schemas/types.yaml#/definitions/string
     enum:
@@ -401,6 +409,13 @@ properties:
       has verified and locked the inherited DART mappings for handoff. The
       T8122 display gate enables the internal display nodes only when this
       marker is present.
+
+  apple,display-mux-arbitration:
+    type: boolean
+    description:
+      Indicates that Type-C PD controllers sharing external display mux routes
+      with this display coprocessor defer route attachment until the coldplug
+      display changeset finishes or falls back.
 
   apple,t8122-dcpext-firmware-ready:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -929,7 +944,7 @@ allOf:
         - properties:
             compatible:
               contains:
-                const: apple,t8152-dcp
+                enum: ['apple,t8152-dcp', 'apple,t8152-dcpext']
         - not:
             properties:
               status:
@@ -947,7 +962,7 @@ allOf:
             contains:
               enum: ['apple,t6050-dcp', 'apple,t6050-dcpext',
                      'apple,t8142-dcp', 'apple,t8142-dcpext',
-                     'apple,t8152-dcp']
+                     'apple,t8152-dcp', 'apple,t8152-dcpext']
     then:
       properties:
         clocks:
@@ -979,7 +994,7 @@ allOf:
               contains:
                 enum: ['apple,t6050-dcp', 'apple,t6050-dcpext',
                        'apple,t8142-dcp', 'apple,t8142-dcpext',
-                       'apple,t8152-dcp']
+                       'apple,t8152-dcp', 'apple,t8152-dcpext']
       then:
         properties:
           apple,clock-ids: false
@@ -1053,7 +1068,7 @@ allOf:
           contains:
             enum: ['apple,t8140-dcp', 'apple,t8140-dcpext',
                    'apple,t6050-dcp', 'apple,t6050-dcpext',
-                   'apple,t8152-dcp']
+                   'apple,t8152-dcp', 'apple,t8152-dcpext']
     then:
       properties:
         resets: false

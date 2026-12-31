@@ -98,7 +98,7 @@
 
 /* Per-SoC controller differences, from the compatible. */
 struct apple_qspi_soc {
-	/* T8140: data reads of any shape pass straight to the controller. */
+	/* Multi-IO SoCs expose dual/quad SPI-NOR reads through spi-mem. */
 	bool multi_io_reads;
 };
 
@@ -153,9 +153,15 @@ static bool apple_qspi_opcode_is_read(u8 opcode)
 	case 0x03: /* READ */
 	case 0x0b: /* FAST_READ */
 	case 0x3b: /* READ_1_1_2 */
+	case 0xbb: /* READ_1_2_2 */
 	case 0x6b: /* READ_1_1_4 */
+	case 0xeb: /* READ_1_4_4 */
 	case 0x13: /* READ_4B */
 	case 0x0c: /* FAST_READ_4B */
+	case 0x3c: /* READ_1_1_2_4B */
+	case 0xbc: /* READ_1_2_2_4B */
+	case 0x6c: /* READ_1_1_4_4B */
+	case 0xec: /* READ_1_4_4_4B */
 	case 0x05: /* RDSR */
 	case 0x35: /* RDCR / RDSR2 */
 	case 0x15: /* RDSR3 */
@@ -171,7 +177,7 @@ static bool apple_qspi_opcode_is_read(u8 opcode)
 struct apple_qspi {
 	/* Every write-path request goes through the verified NVRAM policy. */
 	bool nvram_policy;
-	/* T8140: data reads of any shape pass straight to the controller. */
+	/* Multi-IO SoCs expose dual/quad data reads while keeping policy checks. */
 	bool nvram_window;
 	/* The nvram partition [window_start, window_end). */
 	u64 window_start;
@@ -1133,10 +1139,7 @@ static int apple_qspi_mem_exec_op(struct spi_mem *mem, const struct spi_mem_op *
 	struct apple_qspi *qspi = spi_controller_get_devdata(ctlr);
 	int ret;
 
-	/* T8140 keeps its multi-line data reads; spi-mem serializes them. */
-	if (!qspi->nvram_policy || (qspi->nvram_window &&
-				    op->data.dir == SPI_MEM_DATA_IN &&
-				    op->data.nbytes))
+	if (!qspi->nvram_policy)
 		ret = apple_qspi_transfer_op(mem, op);
 	else
 		ret = apple_qspi_exec_op(mem, op);
@@ -1610,6 +1613,13 @@ struct apple_qspi_test_state {
 	bool reset_saw_irq_disabled;
 	bool track_irq_lock;
 	bool complete_on_start;
+	bool emulate_flash;
+	u8 jedec[3];
+	u32 txfifo_words[8];
+	unsigned int txfifo_count;
+	u8 wire_opcodes[8];
+	unsigned int wire_count;
+	u32 rx_word;
 	int reg_ctlr_ret;
 };
 
@@ -1650,6 +1660,15 @@ static u32 apple_qspi_test_p_read(struct apple_qspi *qspi, u32 reg)
 		return st->p_irq_status;
 	if (reg == APPLE_QSPI_P_QSTATUS)
 		return st->p_qstatus;
+	if (st->emulate_flash && reg == APPLE_QSPI_P_RXFIFO) {
+		u32 avail = FIELD_GET(APPLE_QSPI_P_QSTATUS_RX_AVAIL,
+				      st->p_qstatus);
+
+		if (avail)
+			st->p_qstatus = FIELD_PREP(APPLE_QSPI_P_QSTATUS_RX_AVAIL,
+						   avail - 1);
+		return st->rx_word;
+	}
 	return 0;
 }
 
@@ -1666,6 +1685,9 @@ static void apple_qspi_test_p_write(struct apple_qspi *qspi, u32 reg, u32 val)
 		st->irq_status_unlocked_accesses++;
 	if (reg == APPLE_QSPI_P_IRQ_STATUS)
 		st->p_irq_status &= ~val;
+	if (st->emulate_flash && reg == APPLE_QSPI_P_TXFIFO &&
+	    st->txfifo_count < ARRAY_SIZE(st->txfifo_words))
+		st->txfifo_words[st->txfifo_count++] = val;
 }
 
 static u32 apple_qspi_test_c_read(struct apple_qspi *qspi, u32 reg)
@@ -1706,6 +1728,32 @@ static void apple_qspi_test_c_write(struct apple_qspi *qspi, u32 reg, u32 val)
 	if (st->complete_on_start && reg == APPLE_QSPI_C_CONTROL &&
 	    (val & APPLE_QSPI_C_CONTROL_START))
 		st->c_irq_status |= APPLE_QSPI_C_IRQ_COMPLETE;
+	if (st->emulate_flash && reg == APPLE_QSPI_C_CONTROL &&
+	    (val & APPLE_QSPI_C_CONTROL_START)) {
+		u32 desc = st->txfifo_count >= 1 ? st->txfifo_words[0] : 0;
+		u32 len = st->txfifo_count >= 2 ? st->txfifo_words[1] : 0;
+		u8 opcode = st->txfifo_count >= 3 ?
+			    (st->txfifo_words[2] & 0xff) : 0;
+
+		if (st->wire_count < ARRAY_SIZE(st->wire_opcodes))
+			st->wire_opcodes[st->wire_count++] = opcode;
+		if (desc & APPLE_QSPI_CMD_RX) {
+			u32 words = DIV_ROUND_UP(len, 4);
+
+			if (opcode == 0x9f)
+				st->rx_word = st->jedec[0] |
+					      ((u32)st->jedec[1] << 8) |
+					      ((u32)st->jedec[2] << 16);
+			else
+				st->rx_word = 0x11223344;
+			st->p_qstatus = FIELD_PREP(APPLE_QSPI_P_QSTATUS_RX_AVAIL,
+						   words);
+		} else {
+			st->p_qstatus = 0;
+		}
+		st->txfifo_count = 0;
+		st->c_irq_status |= APPLE_QSPI_C_IRQ_COMPLETE;
+	}
 }
 
 static u32 apple_qspi_test_c_read_ctrl(struct apple_qspi *qspi)
@@ -2087,6 +2135,140 @@ static void apple_qspi_test_shape_multi_io_dummy(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_qspi_poll_sleep_us(4), 5U);
 }
 
+static bool apple_qspi_test_sent_opcode(const struct apple_qspi_test_state *st,
+					u8 opcode)
+{
+	unsigned int i;
+
+	for (i = 0; i < st->wire_count; i++) {
+		if (st->wire_opcodes[i] == opcode)
+			return true;
+	}
+	return false;
+}
+
+static void apple_qspi_test_multi_io_read_policy(struct kunit *test)
+{
+	struct apple_qspi_test_state *st = apple_qspi_test_setup(test);
+	struct spi_controller *ctlr;
+	struct spi_device *spidev;
+	struct spi_mem *mem;
+	struct apple_qspi *qspi;
+	struct spi_mem_op op;
+	u8 *rx_buf;
+	size_t i;
+	static const struct {
+		u8 opcode;
+		u8 addr_bytes;
+		u8 addr_width;
+		u8 dummy_bytes;
+		u8 dummy_width;
+		u8 data_width;
+	} multi_reads[] = {
+		{ 0x3b, 3, 1, 1, 1, 2 },
+		{ 0xbb, 3, 2, 1, 2, 2 },
+		{ 0x6b, 3, 1, 1, 1, 4 },
+		{ 0xeb, 3, 4, 3, 4, 4 },
+		{ 0x3c, 4, 1, 1, 1, 2 },
+		{ 0xbc, 4, 2, 1, 2, 2 },
+		{ 0x6c, 4, 1, 1, 1, 4 },
+		{ 0xec, 4, 4, 3, 4, 4 },
+	};
+
+	st->pdev = platform_device_alloc("apple-qspi-policy", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_NULL(test, st->pdev);
+	st->devres_grp = devres_open_group(&st->pdev->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st->devres_grp);
+
+	ctlr = devm_spi_alloc_host(&st->pdev->dev, sizeof(*qspi));
+	KUNIT_ASSERT_NOT_NULL(test, ctlr);
+	qspi = spi_controller_get_devdata(ctlr);
+	qspi->dev = &st->pdev->dev;
+	qspi->irq = 42;
+	qspi->tx_depth = 16;
+	qspi->rx_depth = 16;
+	qspi->nvram_policy = true;
+	qspi->nvram_window = true;
+	spin_lock_init(&qspi->lock);
+	init_completion(&qspi->done);
+	st->qspi = qspi;
+	st->emulate_flash = true;
+
+	spidev = kunit_kzalloc(test, sizeof(*spidev), GFP_KERNEL);
+	mem = kunit_kzalloc(test, sizeof(*mem), GFP_KERNEL);
+	rx_buf = kunit_kzalloc(test, 4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, spidev);
+	KUNIT_ASSERT_NOT_NULL(test, mem);
+	KUNIT_ASSERT_NOT_NULL(test, rx_buf);
+	spidev->controller = ctlr;
+	spidev->max_speed_hz = 25000000;
+	spidev->mode = SPI_RX_DUAL | SPI_RX_QUAD | SPI_TX_DUAL | SPI_TX_QUAD;
+	mem->spi = spidev;
+
+	/* Macronix boot NOR: 0x35 (EQIO) must be blocked even on multi-IO SoCs. */
+	st->jedec[0] = APPLE_QSPI_MFR_MACRONIX;
+	st->jedec[1] = 0x2b;
+	st->jedec[2] = 0x27;
+	st->wire_count = 0;
+	op = (struct spi_mem_op)SPI_MEM_OP(SPI_MEM_OP_CMD(0x35, 1),
+					   SPI_MEM_OP_NO_ADDR,
+					   SPI_MEM_OP_NO_DUMMY,
+					   SPI_MEM_OP_DATA_IN(1, rx_buf, 1));
+	KUNIT_EXPECT_EQ(test, apple_qspi_mem_exec_op(mem, &op), -EOPNOTSUPP);
+	KUNIT_EXPECT_TRUE(test, apple_qspi_test_sent_opcode(st, 0x9f));
+	KUNIT_EXPECT_FALSE(test, apple_qspi_test_sent_opcode(st, 0x35));
+
+	/* Non-read opcodes disguised with DATA_IN must never reach the wire. */
+	st->wire_count = 0;
+	op = (struct spi_mem_op)SPI_MEM_OP(SPI_MEM_OP_CMD(0xc7, 1),
+					   SPI_MEM_OP_NO_ADDR,
+					   SPI_MEM_OP_NO_DUMMY,
+					   SPI_MEM_OP_DATA_IN(1, rx_buf, 1));
+	KUNIT_EXPECT_EQ(test, apple_qspi_mem_exec_op(mem, &op), -EACCES);
+	KUNIT_EXPECT_EQ(test, st->wire_count, 0U);
+
+	st->wire_count = 0;
+	op = (struct spi_mem_op)SPI_MEM_OP(SPI_MEM_OP_CMD(0x06, 1),
+					   SPI_MEM_OP_NO_ADDR,
+					   SPI_MEM_OP_NO_DUMMY,
+					   SPI_MEM_OP_DATA_IN(1, rx_buf, 1));
+	KUNIT_EXPECT_EQ(test, apple_qspi_mem_exec_op(mem, &op), -EACCES);
+	KUNIT_EXPECT_EQ(test, st->wire_count, 0U);
+
+	/* Winbond boot NOR: 0x35 (RDSR2) remains admitted after JEDEC check. */
+	st->jedec[0] = 0xef;
+	st->jedec[1] = 0x65;
+	st->jedec[2] = 0x17;
+	st->wire_count = 0;
+	op = (struct spi_mem_op)SPI_MEM_OP(SPI_MEM_OP_CMD(0x35, 1),
+					   SPI_MEM_OP_NO_ADDR,
+					   SPI_MEM_OP_NO_DUMMY,
+					   SPI_MEM_OP_DATA_IN(1, rx_buf, 1));
+	KUNIT_EXPECT_EQ(test, apple_qspi_mem_exec_op(mem, &op), 0);
+	KUNIT_EXPECT_TRUE(test, apple_qspi_test_sent_opcode(st, 0x9f));
+	KUNIT_EXPECT_TRUE(test, apple_qspi_test_sent_opcode(st, 0x35));
+
+	/* Standard 3-byte and 4-byte dual/quad reads remain admitted on multi-IO SoCs. */
+	for (i = 0; i < ARRAY_SIZE(multi_reads); i++) {
+		st->wire_count = 0;
+		op = (struct spi_mem_op)
+			SPI_MEM_OP(SPI_MEM_OP_CMD(multi_reads[i].opcode, 1),
+				   SPI_MEM_OP_ADDR(multi_reads[i].addr_bytes, 0x1000,
+						   multi_reads[i].addr_width),
+				   SPI_MEM_OP_DUMMY(multi_reads[i].dummy_bytes,
+						    multi_reads[i].dummy_width),
+				   SPI_MEM_OP_DATA_IN(4, rx_buf,
+						      multi_reads[i].data_width));
+		KUNIT_EXPECT_EQ_MSG(test, apple_qspi_mem_exec_op(mem, &op), 0,
+				    "opcode %#x", multi_reads[i].opcode);
+		KUNIT_EXPECT_EQ_MSG(test, st->wire_count, 1U,
+				    "opcode %#x", multi_reads[i].opcode);
+		KUNIT_EXPECT_TRUE_MSG(test,
+				      apple_qspi_test_sent_opcode(st, multi_reads[i].opcode),
+				      "opcode %#x", multi_reads[i].opcode);
+	}
+}
+
 static struct kunit_case apple_qspi_test_cases[] = {
 	KUNIT_CASE(apple_qspi_test_irq_serializes_status_under_lock),
 	KUNIT_CASE(apple_qspi_test_incomplete_transfer_resets_hw),
@@ -2094,6 +2276,7 @@ static struct kunit_case apple_qspi_test_cases[] = {
 	KUNIT_CASE(apple_qspi_test_suspend_resume_masks_irq_without_rpm),
 	KUNIT_CASE(apple_qspi_test_of_match_table),
 	KUNIT_CASE(apple_qspi_test_shape_multi_io_dummy),
+	KUNIT_CASE(apple_qspi_test_multi_io_read_policy),
 	{}
 };
 

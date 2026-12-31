@@ -110,31 +110,41 @@ static bool avd_kopsia_poll_once(struct avd_kopsia *k)
 	}
 
 	vp = avd->variant->vp_slot_base[f->cmd[0]];
-	status = readl(avd->ctrl + KOPSIA_STATUS(vp));
-	if (status & KOPSIA_ERROR) {
-		writel(KOPSIA_ERROR, avd->ctrl + KOPSIA_STATUS(vp));
-		avd_status(avd, vp);
-		avd_open_complete(avd, vp);
-		mutex_unlock(&avd->pm.hw_lock);
-		mutex_unlock(&avd->queue_mutex);
-		return false;
-	}
-	if (status & KOPSIA_DONE) {
-		writel(KOPSIA_DONE, avd->ctrl + KOPSIA_STATUS(vp));
-		avd_open_complete(avd, 0x100 | vp);
-	}
-	status = readl(avd->ctrl + KOPSIA_STATUS(KOPSIA_PP));
-	if (status & KOPSIA_ERROR) {
-		writel(KOPSIA_ERROR, avd->ctrl + KOPSIA_STATUS(KOPSIA_PP));
-		dev_err_ratelimited(avd->dev, "Kopsia PP error status %#x\n", status);
-		avd_open_complete(avd, KOPSIA_PP);
-		mutex_unlock(&avd->pm.hw_lock);
-		mutex_unlock(&avd->queue_mutex);
-		return false;
-	}
-	if (status & KOPSIA_DONE) {
-		writel(KOPSIA_DONE, avd->ctrl + KOPSIA_STATUS(KOPSIA_PP));
-		avd_open_complete(avd, 0x1000);
+	if (!avd->compat_pp_kicked) {
+		status = readl(avd->ctrl + KOPSIA_STATUS(vp));
+		if (status & KOPSIA_ERROR) {
+			writel(KOPSIA_ERROR, avd->ctrl + KOPSIA_STATUS(vp));
+			avd_status(avd, vp);
+			avd_open_complete(avd, vp);
+			mutex_unlock(&avd->pm.hw_lock);
+			mutex_unlock(&avd->queue_mutex);
+			return false;
+		}
+		if (status & KOPSIA_DONE) {
+			writel(KOPSIA_DONE, avd->ctrl + KOPSIA_STATUS(vp));
+			/*
+			 * Discard any surplus PP DONE latched by an earlier
+			 * multi-kick picture before kicking this frame's PP,
+			 * and wait for the next poll to observe this frame's
+			 * completion.
+			 */
+			writel(KOPSIA_DONE, avd->ctrl + KOPSIA_STATUS(KOPSIA_PP));
+			avd_open_complete(avd, 0x100 | vp);
+		}
+	} else {
+		status = readl(avd->ctrl + KOPSIA_STATUS(KOPSIA_PP));
+		if (status & KOPSIA_ERROR) {
+			writel(KOPSIA_ERROR, avd->ctrl + KOPSIA_STATUS(KOPSIA_PP));
+			dev_err_ratelimited(avd->dev, "Kopsia PP error status %#x\n", status);
+			avd_open_complete(avd, KOPSIA_PP);
+			mutex_unlock(&avd->pm.hw_lock);
+			mutex_unlock(&avd->queue_mutex);
+			return false;
+		}
+		if (status & KOPSIA_DONE) {
+			writel(KOPSIA_DONE, avd->ctrl + KOPSIA_STATUS(KOPSIA_PP));
+			avd_open_complete(avd, 0x1000);
+		}
 	}
 	active = avd->compat_active != NULL;
 	mutex_unlock(&avd->pm.hw_lock);
@@ -267,8 +277,87 @@ static void avd_kopsia_poll_pp_error_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, avd->compat_active, &f);
 }
 
+static unsigned int avd_kopsia_test_pp_kicks;
+
+static void avd_kopsia_test_submit(struct avd_ctx *ctx)
+{
+	avd_kopsia_test_pp_kicks++;
+}
+
+static void avd_kopsia_poll_stale_pp_done_test(struct kunit *test)
+{
+	struct avd_variant variant = {
+		.vp_slot_base = { 0, 1, 2, 3 },
+	};
+	static const struct avd_coded_fmt_ops codec_ops = {
+		.submit = avd_kopsia_test_submit,
+	};
+	static const struct avd_coded_fmt_desc fmt_desc = {
+		.ops = &codec_ops,
+	};
+	struct avd_ctx *ctx;
+	struct avd_dev *avd;
+	struct avd_kopsia k = {};
+	struct avd_frame *f;
+	u32 *regs;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	regs = kunit_kzalloc(test, 0x400, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	ctx->coded_fmt_desc = &fmt_desc;
+
+	avd->dev = kunit_device_register(test, "avd-kopsia-stale-pp-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	mutex_init(&avd->queue_mutex);
+	mutex_init(&avd->pm.hw_lock);
+	spin_lock_init(&avd->queue_lock);
+	INIT_DELAYED_WORK(&avd->queue_work, avd_kopsia_test_noop_work);
+	avd->variant = &variant;
+	avd->ctrl = (__force void __iomem *)regs;
+
+	f = &avd->frames[0];
+	f->ctx = ctx;
+	f->tag = 0;
+	f->state = AVD_FRAME_SUBMITTED;
+	f->cmd[0] = AVD_CODEC_AV1;
+	f->deadline = jiffies + HZ;
+	avd->compat_active = f;
+	avd->compat_pp_kicked = false;
+
+	k.avd = avd;
+	k.running = true;
+	avd->backend_priv = &k;
+	avd_kopsia_test_pp_kicks = 0;
+
+	/*
+	 * Stale KOPSIA_DONE latched on PP from an earlier multi-kick frame must
+	 * be cleared before kicking PP and must not complete the new frame in
+	 * the same poll pass as VP DONE.
+	 */
+	regs[KOPSIA_STATUS(3) / sizeof(u32)] = KOPSIA_DONE;
+	regs[KOPSIA_STATUS(KOPSIA_PP) / sizeof(u32)] = KOPSIA_DONE | BIT(8);
+	KUNIT_EXPECT_TRUE(test, avd_kopsia_poll_once(&k));
+	KUNIT_EXPECT_EQ(test, avd_kopsia_test_pp_kicks, 1U);
+	KUNIT_EXPECT_TRUE(test, avd->compat_pp_kicked);
+	KUNIT_EXPECT_PTR_EQ(test, avd->compat_active, f);
+	KUNIT_EXPECT_EQ(test, f->state, AVD_FRAME_SUBMITTED);
+	KUNIT_EXPECT_EQ(test, regs[KOPSIA_STATUS(KOPSIA_PP) / sizeof(u32)], KOPSIA_DONE);
+
+	/* The subsequent poll observes this frame's PP completion. */
+	regs[KOPSIA_STATUS(KOPSIA_PP) / sizeof(u32)] = KOPSIA_DONE;
+	KUNIT_EXPECT_FALSE(test, avd_kopsia_poll_once(&k));
+	KUNIT_EXPECT_FALSE(test, avd->compat_pp_kicked);
+	KUNIT_EXPECT_NULL(test, avd->compat_active);
+	KUNIT_EXPECT_EQ(test, f->state, AVD_FRAME_DONE);
+	cancel_delayed_work_sync(&avd->queue_work);
+}
+
 static struct kunit_case avd_kopsia_test_cases[] = {
 	KUNIT_CASE(avd_kopsia_poll_pp_error_test),
+	KUNIT_CASE(avd_kopsia_poll_stale_pp_done_test),
 	{}
 };
 

@@ -55,6 +55,7 @@ struct dcp_v26_event {
 	struct list_head list;
 	u32 kind;
 	u32 size;
+	bool nested;
 	u64 message;
 	/* When the message came in, before any queueing. */
 	ktime_t time;
@@ -94,19 +95,20 @@ static void link_fail(struct dcp_v26_link *link)
 
 	if (!link->failed)
 		dev_err(link->dev, "DCP link stopped; firmware buffers are kept until reboot\n");
-	link->failed = true;
+	WRITE_ONCE(link->failed, true);
 	/* Nothing dequeues events from a failed link. */
 	list_for_each_entry_safe(e, next, &link->events, list) {
 		list_del(&e->list);
 		kfree(e);
 	}
-	link->event_count = 0;
+	WRITE_ONCE(link->event_count, 0);
+	WRITE_ONCE(link->outer_replies, 0);
 	wake_up(&link->wait);
 }
 
 /* Called with the lock held. */
-static void link_event(struct dcp_v26_link *link, u32 kind, u64 message, ktime_t time,
-		       const void *data, u32 size)
+static void link_event(struct dcp_v26_link *link, u32 kind, bool nested,
+		       u64 message, ktime_t time, const void *data, u32 size)
 {
 	struct dcp_v26_event *e;
 
@@ -122,12 +124,18 @@ static void link_event(struct dcp_v26_link *link, u32 kind, u64 message, ktime_t
 	}
 	e->kind = kind;
 	e->size = size;
+	e->nested = nested;
 	e->message = message;
 	e->time = time;
 	if (size)
 		memcpy(e->data, data, size);
 	list_add_tail(&e->list, &link->events);
-	link->event_count++;
+	if (kind == DCP_V26_EVENT_REPLY && !nested) {
+		WRITE_ONCE(link->outer_replies, link->outer_replies + 1);
+		/* Order outer_replies ahead of event_count for lockless wait checks. */
+		smp_wmb();
+	}
+	WRITE_ONCE(link->event_count, link->event_count + 1);
 	wake_up(&link->wait);
 	if (link->idle_work)
 		queue_work(system_dfl_wq, link->idle_work);
@@ -162,13 +170,14 @@ void dcp_v26_link_reset(struct dcp_v26_link *link)
 		list_del(&e->list);
 		kfree(e);
 	}
-	link->event_count = 0;
+	WRITE_ONCE(link->event_count, 0);
+	WRITE_ONCE(link->outer_replies, 0);
 	link->callback_count = 0;
 	link->callback_depth = 0;
 	memset(link->calls, 0, sizeof(link->calls));
 	memset(link->callbacks, 0, sizeof(link->callbacks));
 	memset(link->handling, 0, sizeof(link->handling));
-	link->failed = false;
+	WRITE_ONCE(link->failed, false);
 	mutex_unlock(&link->lock);
 }
 
@@ -297,16 +306,25 @@ void dcp_v26_link_receive(struct dcp_v26_link *link, u64 message)
 	dma_rmb();
 
 	if (message & BIT_ULL(6)) {
-		/* The reply to the innermost call, echoed in place. */
-		nested = link->calls[1].active;
-		if (stream || !link->calls[nested].active ||
-		    link->calls[nested].remote != remote ||
-		    apple_dcp_link_stream_layout(APPLE_DCP_LINK_SIDE_AP, 0, remote, &layout))
+		/*
+		 * Match the innermost active call on the reply's side: when an
+		 * outer call and a nested call run on opposite sides (separate
+		 * firmware threads), the outer reply may arrive first.
+		 */
+		if (stream)
+			goto error;
+		if (link->calls[1].active && link->calls[1].remote == remote)
+			nested = true;
+		else if (link->calls[0].active && link->calls[0].remote == remote)
+			nested = false;
+		else
+			goto error;
+		if (apple_dcp_link_stream_layout(APPLE_DCP_LINK_SIDE_AP, 0, remote, &layout))
 			goto error;
 		if (memcmp(link->rpc + layout.local_offset + link->calls[nested].offset,
 			   &link->calls[nested].header, sizeof(link->calls[nested].header)))
 			goto error;
-		link_event(link, DCP_V26_EVENT_REPLY, message, now,
+		link_event(link, DCP_V26_EVENT_REPLY, nested, message, now,
 			   link->rpc + layout.local_offset + link->calls[nested].offset,
 			   link->calls[nested].size);
 		link->calls[nested].active = false;
@@ -329,7 +347,7 @@ void dcp_v26_link_receive(struct dcp_v26_link *link, u64 message)
 	link->callback_count++;
 	dev_dbg(link->dev, "callback %#x in %u out %u\n",
 		view.call, view.input_size, view.output_size);
-	link_event(link, DCP_V26_EVENT_CALLBACK, message, now,
+	link_event(link, DCP_V26_EVENT_CALLBACK, false, message, now,
 		   link->rpc + layout.remote_offset + view.offset, view.total_size);
 	goto out;
 error:
@@ -447,25 +465,53 @@ out:
 	return ret;
 }
 
+static bool link_has_event(struct dcp_v26_link *link, bool skip_outer_reply)
+{
+	unsigned int count = READ_ONCE(link->event_count);
+
+	if (!skip_outer_reply)
+		return count != 0;
+	/* Pair with smp_wmb() in link_event() before reading outer_replies. */
+	smp_rmb();
+	return count > READ_ONCE(link->outer_replies);
+}
+
 /* Uninterruptible: an abandoned call would leave the firmware mid-call. */
-static struct dcp_v26_event *link_next_event(struct dcp_v26_link *link, unsigned long timeout)
+static struct dcp_v26_event *link_next_event(struct dcp_v26_link *link,
+					     unsigned long timeout,
+					     bool skip_outer_reply)
 {
 	struct dcp_v26_event *e;
+	unsigned long rem = timeout;
 
-	if (!wait_event_timeout(link->wait,
-				READ_ONCE(link->event_count) || READ_ONCE(link->failed),
-				timeout))
-		return ERR_PTR(-ETIMEDOUT);
-	mutex_lock(&link->lock);
-	if (link->failed || list_empty(&link->events)) {
+	for (;;) {
+		rem = wait_event_timeout(link->wait,
+					 link_has_event(link, skip_outer_reply) ||
+					 READ_ONCE(link->failed),
+					 rem);
+		if (!rem)
+			return ERR_PTR(-ETIMEDOUT);
+		mutex_lock(&link->lock);
+		if (link->failed) {
+			mutex_unlock(&link->lock);
+			return ERR_PTR(-EIO);
+		}
+		list_for_each_entry(e, &link->events, list) {
+			if (skip_outer_reply &&
+			    e->kind == DCP_V26_EVENT_REPLY && !e->nested)
+				continue;
+			list_del(&e->list);
+			WRITE_ONCE(link->event_count, link->event_count - 1);
+			if (e->kind == DCP_V26_EVENT_REPLY && !e->nested)
+				WRITE_ONCE(link->outer_replies,
+					   link->outer_replies - 1);
+			mutex_unlock(&link->lock);
+			return e;
+		}
 		mutex_unlock(&link->lock);
-		return ERR_PTR(-EIO);
+		if (!timeout)
+			return ERR_PTR(-ETIMEDOUT);
 	}
-	e = list_first_entry(&link->events, struct dcp_v26_event, list);
-	list_del(&e->list);
-	link->event_count--;
-	mutex_unlock(&link->lock);
-	return e;
 }
 
 static int link_callback(struct dcp_v26_link *link, struct dcp_v26_event *e,
@@ -504,7 +550,7 @@ static int link_callback(struct dcp_v26_link *link, struct dcp_v26_event *e,
 int dcp_v26_link_pump(struct dcp_v26_link *link, unsigned long timeout,
 		      dcp_v26_callback_fn callback, void *cookie)
 {
-	struct dcp_v26_event *e = link_next_event(link, timeout);
+	struct dcp_v26_event *e = link_next_event(link, timeout, false);
 	int ret;
 
 	if (IS_ERR(e))
@@ -591,7 +637,9 @@ retry:
 		return ret;
 
 	while (time_before(jiffies, deadline)) {
-		struct dcp_v26_event *e = link_next_event(link, max_t(long, deadline - jiffies, 0));
+		struct dcp_v26_event *e = link_next_event(link,
+							  max_t(long, deadline - jiffies, 0),
+							  nested);
 		struct apple_dcp_link_rpc_header *h;
 
 		if (IS_ERR(e)) {

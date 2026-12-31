@@ -117,7 +117,7 @@ config STARFIVE_STARLINK_PMU
 
 config ANDES_CUSTOM_PMU
 	bool "Andes custom PMU support"
-	depends on ARCH_RENESAS && RISCV_ALTERNATIVE && RISCV_PMU_SBI
+	depends on ARCH_RENESAS && RISCV_PMU_SBI
 	default y
 	help
 	  The Andes cores implement the PMU overflow extension very
@@ -284,7 +284,7 @@ config APPLE_MCC_PMU
 	  Count the bytes read from and written to DRAM on Apple SoCs with
 	  the counters of the memory controller, as a system PMU named
 	  apple_mcc. The counts are estimates scaled up from one DRAM
-	  channel or one controller plane.
+	  channel, or from one controller plane per die.
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called apple_mcc_pmu.

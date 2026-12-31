@@ -257,6 +257,14 @@ properties:
       Controller is limited to send MMC commands during
       initialization.
 
+  no-sd-cache:
+    $ref: /schemas/types.yaml#/definitions/flag
+    description:
+      The controller cannot carry the CMD49 writes that enable and flush
+      an SD card's cache reliably; the cache is left off for every card.
+      Other CMD49 writes, such as Power Off Notification, are not covered
+      by this property.
+
   fixed-emmc-driver-type:
     description:
       For non-removable eMMC, enforce this driver type. The value is
@@ -274,6 +282,16 @@ properties:
       regardless of whether pwrseq-simple is used. Default to 10ms if
       not available.
     default: 10
+
+  power-off-delay-us:
+    description:
+      Delay in microseconds after card power is deasserted during a power
+      cycle to allow time for proper power discharge. Larger values can be
+      configured to work around hardware issues such as slow RC discharge
+      on MMC VDD rails.
+    minimum: 0
+    maximum: 10000000
+    default: 1000
 
   supports-cqe:
     $ref: /schemas/types.yaml#/definitions/flag

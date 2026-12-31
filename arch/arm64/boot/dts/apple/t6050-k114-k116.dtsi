@@ -72,10 +72,11 @@
 		 * The rear Apple logo, ADT /arm-io/pwm1/bklb-backlight: default-hz 25000.
 		 * Keep whatever state the boot loader left it in. The ADT's brightness
 		 * mapping (nits-to-pwm-percentage, calibrated per device through syscfg
-		 * CGBl) is policy for user space, and its use-enable-pulse is not
-		 * handled yet. As on macOS, it is lit only while the built-in panel is:
-		 * appledrm's "apple-panel" trigger turns it off with the panel (lid
-		 * closed, DPMS off) and back on at the level it was bound with.
+		 * CGBl) is policy for user space; its use-enable-pulse is
+		 * apple,enable-pulse on &fpwm1. As on macOS, it is lit only while the
+		 * built-in panel is: appledrm's "apple-panel" trigger turns it off
+		 * with the panel (lid closed, DPMS off) and back on at the level it
+		 * was bound with.
 		 */
 		led-1 {
 			pwms = <&fpwm1 0 40000>;
@@ -237,6 +238,9 @@
 		bus-range = <2 2>;
 		/* Down at boot: the kernel trains it, powering the reader first */
 		apple,link-trained-by-bootloader;
+		/* GL9755 needs no warm-firmware power-off hold and uses PCIe CEM Tpvperl */
+		apple,pwren-off-ms = <0>;
+		apple,pwren-on-ms = <100>;
 		/* ADT pcie-sdreader function-sd_pwr_en: SMC pcIO output 3 below */
 		pwren-gpios = <&smc_pcio 3 GPIO_ACTIVE_HIGH>;
 		/* PERST#: ADT pci-bridge1 function-perst, GPIO 81 */
@@ -297,30 +301,13 @@
 };
 
 /*
- * SMC sensors, as on J714s: the shared fan, power, voltage and current keys,
- * plus temperature key discovery in t6050-die0.dtsi.
- *
- * The four boards' ADTs carry the same SMC node; all four are dual-fan
- * MacBook Pros like J714s and J716s. The T6050 SMC spells the fan mode keys
- * F0md/F1md and drives the fans itself (no apple,fan-manual-control). The
- * keys are read on K116s; on K114c, K114s and K116c they are assumed the same.
+ * SMC sensors. The four boards' ADTs carry the same SMC node; the keys are read on K116s, and on
+ * K114c, K114s and K116c they are assumed the same.
  */
-#include "hwmon-common.dtsi"
-#include "hwmon-fan-dual.dtsi"
-#include "hwmon-laptop.dtsi"
+#include "t6050-hwmon-laptop.dtsi"
 
 &smc_hwmon {
 	status = "okay";
-	/delete-node/ temperature-th0x;
-	/delete-node/ temperature-tb0t;
-	/delete-node/ temperature-tchp;
-	/delete-node/ temperature-tw0p;
-	fan-f0ac {
-		apple,fan-mode = "F0md";
-	};
-	fan-f1ac {
-		apple,fan-mode = "F1md";
-	};
 };
 
 /*
@@ -337,6 +324,8 @@
 };
 
 &fpwm1 {
+	/* The logo's LED driver stays dark if started at a low duty (linux#5932). */
+	apple,enable-pulse;
 	status = "okay";
 };
 
@@ -414,7 +403,7 @@
 		 * functions, muxed by the transport node's pinctrl-0. The ADT also
 		 * names an SMC power reference (pKW4('rCIO', 0x20000)) and the TSRC
 		 * clock source. A board enables the interface once its settings have
-		 * been tested (the K114c so far).
+		 * been tested.
 		 */
 		kiwi: kiwi {
 			status = "disabled";
@@ -490,6 +479,7 @@
 &clpc {
 	apple,high-power-mode;
 	apple,low-power-smc-notice;
+	apple,power-key-id = "PHPC";
 };
 
 &aop_accel {

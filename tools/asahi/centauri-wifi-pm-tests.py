@@ -17,7 +17,7 @@ import tempfile
 
 
 def block(source, name):
-    match = re.search(r"^(?:static )?(?:int|void|bool) " + re.escape(name) + r"\(", source, re.M)
+    match = re.search(r"^(?:static )?(?:int|void|bool|irqreturn_t) " + re.escape(name) + r"\(", source, re.M)
     if not match:
         raise RuntimeError(f"Production function {name} missing")
     brace = source.index("{", match.start())
@@ -49,6 +49,9 @@ typedef uint32_t u32;
 #define CEN_HOST_EVENTS_FULL 91
 #define TX_BUFFER 2048
 #define TR_BASE 0
+#define RING_SPAN 8192
+#define HZ 100
+#define IRQ_HANDLED 1
 #define dma_rmb() ((void)0)
 #define dma_wmb() ((void)0)
 #define dev_err(...) ((void)0)
@@ -59,9 +62,25 @@ typedef uint32_t u32;
 #define time_after(a, b) time_before(b, a)
 #define time_after_eq(a, b) (!time_before(a, b))
 static unsigned long jiffies;
+typedef int irqreturn_t;
 struct centauri_t6050_wifi;
-struct pci_dev { int dev; };
-struct centauri_t6050 { struct pci_dev *pdev; struct centauri_t6050_wifi *wifi; bool removing; };
+struct device { int unused; };
+struct pci_bus { struct pci_dev *self; };
+struct pci_dev { struct device dev; struct pci_bus *bus; u16 vendor; };
+struct centauri_t6050_irqs { struct pci_dev *pdev; unsigned int count; };
+struct centauri_t6050_rewake { bool beta_fallback; };
+struct centauri_t6050 {
+    struct pci_dev *pdev;
+    struct centauri_t6050_wifi *wifi;
+    struct centauri_t6050_rewake *recovery;
+    struct centauri_t6050_irqs alpha_irqs;
+    void *ipc, *firmware, *descriptor;
+    u8 *bar;
+    int boot_lock, boot_phase;
+    u32 saved_pci_id[2], saved_memswap[2][3];
+    bool removing, firmware_sleep, firmware_kept, control_sleep_sent, keep_alive_pme;
+    bool alpha_irq_wake;
+};
 struct wiphy { struct centauri_t6050_wifi *wifi; };
 struct net_device { int unused; };
 struct cfg80211_wowlan { bool any; };
@@ -91,12 +110,19 @@ struct centauri_t6050_wifi {
     u8 *reply_buffer;
     size_t reply_capacity, reply_size;
     struct centauri_wifi_disconnect_receipt pm_disconnect;
+    struct wiphy *wiphy;
+    int scan_request, ps_work, ps_pending, rx_napi, data_irq[2];
+    struct { unsigned long last_unicast; } ps_rx, ps_tx;
+    unsigned long station_signal_at;
+    bool irq_ready, rx_napi_on, ps_suppressed;
+    u32 rx_seen[5];
+    u16 rx_next[5], rx_head[5];
 };
 static const u16 ring_size[5] = {0, 64};
 static unsigned int doorbells, drains, notifications, consumer, tx_drain_rounds, info_logs;
 static unsigned int reads, index_reads, reports, applies, fault_reports;
-static bool rtnl_held, fail_firmware_report, consume_commands;
-#define ASSERT_RTNL() assert(rtnl_held)
+static bool wiphy_held, fail_firmware_report, consume_commands;
+#define lockdep_assert_wiphy(wiphy) assert(wiphy_held)
 static void dev_info(const void *dev, const char *fmt, ...)
 { (void)dev; (void)fmt; info_logs++; }
 static u16 firmware_status, last_cmd6_tlv280_len, mock_fw_transient_status;
@@ -204,19 +230,72 @@ static void netif_wake_queue(struct net_device *netdev) { (void)netdev; }
 static void schedule_work(int *work) { (void)work; }
 static void firmware_report(struct centauri_t6050_wifi *wifi, u32 id, u8 *buffer, int *blob)
 {
-    assert(wifi->lock && rtnl_held && id == 19);
+    assert(wifi->lock && wiphy_held && id == 19);
     assert(buffer == wifi->hw_channels && blob == &wifi->hw_channels_blob);
     reports++;
     if (fail_firmware_report)
         command_fault(wifi);
 }
 static void channels_apply(struct centauri_t6050_wifi *wifi)
-{ assert(wifi->lock && rtnl_held); applies++; }
+{ assert(wifi->lock && wiphy_held); applies++; }
+
+/* The PCI function's suspend and resume. The model's sleep is s2idle: the link stays up. */
+enum { PM_SUSPEND_ON, PM_SUSPEND_TO_IDLE };
+enum { CEN_BOOT_READY, CEN_BOOT_FAILED, CEN_BOOT_STOPPED };
+#define PCI_VENDOR_ID 0
+#define APPLE_SLEEP_RADIO_WAKE_WIFI 0
+#define dev_warn(...) ((void)0)
+#define smp_mb() ((void)0)
+#define smp_load_acquire(p) (*(p))
+#define to_pci_dev(d) ((struct pci_dev *)(d))
+#define pci_get_drvdata(p) ((void)(p), &control)
+#define pci_irq_vector(p, i) ((void)(p), (int)(i))
+#define synchronize_irq(irq) ((void)(irq))
+#define netif_tx_disable(netdev) ((void)(netdev))
+#define cancel_delayed_work_sync(work) ((void)(work))
+#define schedule_delayed_work(work, delay) ((void)(work))
+#define napi_synchronize(napi) ((void)(napi))
+#define napi_schedule(napi) ((void)(napi))
+#define data_rx_schedule(wifi) ((void)(wifi))
+#define atomic_set(p, v) (*(p) = (v))
+#define atomic_read(p) (*(p))
+#define rtnl_lock() ((void)0)
+#define rtnl_unlock() ((void)0)
+static struct centauri_t6050 control;
+static int pm_suspend_target_state;
+static unsigned int armed_irqs, wake_events, recoveries;
+static bool may_wakeup, awake_path;
+static void wiphy_lock(struct wiphy *wiphy) { (void)wiphy; assert(!wiphy_held); wiphy_held = true; }
+static void wiphy_unlock(struct wiphy *wiphy) { (void)wiphy; assert(wiphy_held); wiphy_held = false; }
+static bool pm_suspend_via_firmware(void) { return false; }
+static bool apple_centauri_sleep_reboot(struct pci_dev *p) { (void)p; return false; }
+static bool device_may_wakeup(struct device *dev) { (void)dev; return may_wakeup; }
+static void device_set_awake_path(struct device *dev) { (void)dev; awake_path = true; }
+static int enable_irq_wake(int irq) { assert(!(armed_irqs & BIT(irq))); armed_irqs |= BIT(irq); return 0; }
+static void disable_irq_wake(int irq) { assert(armed_irqs & BIT(irq)); armed_irqs &= ~BIT(irq); }
+static void pm_wakeup_hard_event(struct device *dev) { (void)dev; wake_events++; }
+static int pci_save_state(struct pci_dev *p) { (void)p; return 0; }
+static void apple_centauri_sleep_recovery_needed(struct pci_dev *p, int error)
+{ (void)p; assert(error); recoveries++; }
+static int deep_sleep_only(void) { assert(!"deep sleep path in s2idle"); return 0; }
+#define centauri_t6050_failed_sleep_ok(...) deep_sleep_only()
+#define centauri_t6050_free_boot(c) deep_sleep_only()
+#define centauri_t6050_ipc_alpha_dev(c) (deep_sleep_only(), (struct pci_dev *)NULL)
+#define centauri_t6050_ipc_control_sleep(c, asleep) deep_sleep_only()
+#define centauri_t6050_save_memswap(p, saved) deep_sleep_only()
+#define centauri_t6050_quiesce(c) deep_sleep_only()
+#define centauri_t6050_smc_writes(bridge, name) deep_sleep_only()
+#define centauri_t6050_aspm_disable(c) deep_sleep_only()
+#define centauri_t6050_queue_rewake(p) deep_sleep_only()
+#define pci_read_config_dword(p, where, value) (*(value) = deep_sleep_only())
+#define apple_pcie_t6050_sleep_keep_alive(bridge) deep_sleep_only()
+#define apple_pcie_t6050_sleep_reset(p, functions) deep_sleep_only()
+#define apple_sleep_radio_wake_set(radio, on) deep_sleep_only()
+static int cen_recovery_lock;
 '''
 
 TESTS = r'''
-static struct pci_dev pdev;
-static struct centauri_t6050 control;
+static struct pci_dev pdev, alpha;
 static struct centauri_t6050_wifi wifi;
 static struct wiphy wiphy;
 static struct net_device netdev;
@@ -230,10 +309,14 @@ static void reset(void)
     wifi.a.window = window;
     wifi.a.bar = bar;
     wifi.connected = true;
+    wifi.wiphy = &wiphy;
     wiphy.wifi = &wifi;
+    pm_suspend_target_state = PM_SUSPEND_ON;
+    armed_irqs = wake_events = recoveries = 0;
+    may_wakeup = awake_path = false;
     doorbells = drains = notifications = consumer = tx_drain_rounds = info_logs = 0;
     reads = index_reads = reports = applies = fault_reports = 0;
-    rtnl_held = fail_firmware_report = consume_commands = false;
+    wiphy_held = fail_firmware_report = consume_commands = false;
     firmware_status = last_cmd6_tlv280_len = mock_fw_transient_status = 0;
     mock_reply_command = 131073;
     mock_fw_max_events = last_cmd6_tlv280_count = 0;
@@ -300,7 +383,7 @@ static void test_deferred_regulatory(void)
     wifi.configured = true;
     wifi.host_sleep_sent = wifi.transport_sleep_sent = true;
     mock_reply_command = 0;
-    rtnl_held = true;
+    wiphy_held = true;
     wifi_regulatory(&wiphy, &world);
     wifi_regulatory(&wiphy, &ca);
     wifi_regulatory(&wiphy, &us);
@@ -347,13 +430,13 @@ static void test_deferred_regulatory(void)
     reset();
     wifi.configured = true;
     wifi.stopping = true;
-    rtnl_held = true;
+    wiphy_held = true;
     wifi_regulatory(&wiphy, &us);
     assert(!doorbells && !reports && applies == 1);
     reset();
     wifi.configured = true;
     transport_mode = LOST;
-    rtnl_held = true;
+    wiphy_held = true;
     wifi_regulatory(&wiphy, &us);
     assert(!doorbells && !reports && !wifi.command_failed && applies == 1);
 
@@ -433,8 +516,91 @@ static void test_optional_query(void)
     assert(jiffies >= 1500 && wifi.command_failed && fault_reports == 1);
 }
 
+/* The host-power state (0 awake, 1 associated sleep) of the last command sent. */
+static u16 host_state_sent(void)
+{
+    const u8 *packet = window + TX_BUFFER +
+                       (wifi.command_head + ring_size[1] - 1) % ring_size[1] * BUFFER_SIZE;
+    u32 command_id;
+    u16 state;
+
+    memcpy(&command_id, packet + 0x14, sizeof(command_id));
+    assert(command_id == 6);
+    memcpy(&state, packet + 24, sizeof(state));
+    return state;
+}
+
+/* cfg80211's suspend, then the PCI function's, of an s2idle. */
+static void s2idle(bool any)
+{
+    struct cfg80211_wowlan wowlan = { .any = true };
+
+    reset();
+    wifi.configured = wifi.irq_ready = may_wakeup = true;
+    control.alpha_irqs = (struct centauri_t6050_irqs) { .pdev = &alpha, .count = 3 };
+    mock_reply_command = 0;
+    pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+    assert(call_registered_suspend(&wiphy, any ? &wowlan : NULL) == 0);
+}
+
+static void test_armed_s2idle(void)
+{
+    /* Tell the firmware before its MSIs become wake sources, and leave ACIPC awake. */
+    s2idle(true);
+    assert(centauri_t6050_suspend(&pdev.dev) == 0);
+    assert(wifi.host_sleep_sent && host_state_sent() == 1);
+    assert(!wifi.transport_sleep_sent && armed_irqs == 7 && awake_path && !wake_events);
+    /* The transport is paused, but an event from the firmware still ends the sleep. */
+    centauri_t6050_alpha_irq(0, &control);
+    assert(wake_events == 1);
+    assert(centauri_t6050_resume(&pdev.dev) == 0);
+    assert(!wifi.host_sleep_sent && host_state_sent() == 0);
+    assert(!armed_irqs && !recoveries && wifi.connected && !wifi.pm_wowlan_armed);
+    assert(!wifi.transport_paused && !wifi.tx_paused && !wifi.data_paused);
+    centauri_t6050_alpha_irq(0, &control);
+    assert(wake_events == 1);
+
+    /* An event that came before the MSIs were armed refuses the sleep. */
+    s2idle(true);
+    window[2 * RING_SPAN + 15] = 4;
+    wifi.rx_head[3] = 1;
+    assert(centauri_t6050_suspend(&pdev.dev) == -EBUSY);
+    assert(!armed_irqs && host_state_sent() == 0 && !wifi.transport_paused);
+
+    /* The old done flag of a slot that is not posted again yet is no event. */
+    s2idle(true);
+    window[2 * RING_SPAN + 15] = 4;
+    assert(centauri_t6050_suspend(&pdev.dev) == 0);
+    assert(armed_irqs == 7);
+    assert(centauri_t6050_resume(&pdev.dev) == 0);
+
+    /* A refused host sleep costs the wake, not the sleep, and leaves the link in use. */
+    s2idle(true);
+    firmware_status = 1;
+    assert(centauri_t6050_suspend(&pdev.dev) == 0);
+    assert(!armed_irqs && !awake_path && !wifi.host_sleep_sent);
+    assert(!wifi.tx_paused && !wifi.data_paused);
+    firmware_status = 0;
+    assert(centauri_t6050_resume(&pdev.dev) == 0);
+    assert(!recoveries && !wifi.pm_wowlan_armed && wifi.connected);
+
+    /* A failed host wake restarts the N1. */
+    s2idle(true);
+    assert(centauri_t6050_suspend(&pdev.dev) == 0);
+    transport_mode = LOST;
+    assert(centauri_t6050_resume(&pdev.dev) == 0);
+    assert(recoveries == 1 && !armed_irqs && !wifi.pm_wowlan_armed);
+
+    /* Without WoWLAN nothing is sent or armed. */
+    s2idle(false);
+    assert(centauri_t6050_suspend(&pdev.dev) == 0);
+    assert(centauri_t6050_resume(&pdev.dev) == 0);
+    assert(!doorbells && !armed_irqs && !awake_path && !recoveries);
+}
+
 int main(void)
 {
+    test_armed_s2idle();
     test_registered_pm_contract();
     test_host_sleep_gate();
     test_deferred_regulatory();
@@ -642,6 +808,7 @@ def main():
     root = args.source_root or Path(__file__).resolve().parents[2]
     source = (args.wifi_source or root / "drivers/net/wireless/apple/centauri/t6050/centauri_wifi.c").read_text()
     core = (root / "net/wireless/core.c").read_text()
+    pci = (root / "drivers/net/wireless/apple/centauri/t6050/centauri_pci.c").read_text()
     receipt = re.search(r"struct centauri_wifi_disconnect_receipt \{.*?\n\};", source, re.S)
     if not receipt:
         raise RuntimeError("Production receipt structure missing")
@@ -653,11 +820,21 @@ def main():
              "centauri_t6050_wifi_stalled",
              "centauri_t6050_wifi_mark_failed", "centauri_t6050_wifi_pm_complete",
              "alpha_host_power_send", "alpha_host_power", "country_set",
-             "alpha_resume_locked", "wifi_regulatory", "wifi_suspend"]
+             "alpha_resume_locked", "wifi_regulatory", "wifi_suspend",
+             "control_pending", "refill_ready", "refill_pending",
+             "centauri_t6050_alpha_irq",
+             "centauri_t6050_wifi_event_pending", "data_tx_open", "ps_restart",
+             "alpha_suspend",
+             "centauri_t6050_wifi_suspend", "centauri_t6050_wifi_resume",
+             "s2idle_resume_can_kick", "centauri_t6050_wifi_s2idle_resume"]
+    pci_names = ["centauri_t6050_alpha_set_irq_wake", "centauri_t6050_s2idle_wake",
+                 "centauri_t6050_s2idle_sleep", "centauri_t6050_suspend",
+                 "centauri_t6050_resume"]
     has_resume = bool(re.search(r"^static int wifi_resume\(", source, re.M))
     if has_resume:
         names.append("wifi_resume")
-    production = "\n\n".join(block(source, name) for name in names)
+    production = "\n\n".join([block(source, name) for name in names] +
+                             [block(pci, name) for name in pci_names])
     ops = re.search(r"static const struct cfg80211_ops wifi_ops = \{(.*?)\n\};", source, re.S)
     registration = re.search(r"\.suspend\s*=\s*(\w+)", ops.group(1)) if ops else None
     suspend = registration.group(1) if registration else "NULL"
@@ -723,6 +900,19 @@ static int call_registered_resume(struct wiphy *wiphy)
          "command_payload_consumed(wifi, slot)) {", "(command_payload_consumed(wifi, slot) || true)) {"),
         ("ordinary-command-given-up", "if (wifi->command_probe &&\n\t\t    time_after(",
          "if (time_after("),
+        ("s2idle-host-awake",
+         "ret = centauri_t6050_wifi_suspend(c);\n\tif (ret) {", "ret = 0;\n\tif (ret) {"),
+        ("s2idle-transport-sleep", "if (pm_suspend_via_firmware()) {",
+         "if (!pm_suspend_via_firmware()) {"),
+        ("s2idle-paused-event-lost",
+         "if (READ_ONCE(c->alpha_irq_wake))\n\t\tpm_wakeup_hard_event",
+         "if (!wifi->transport_paused && READ_ONCE(c->alpha_irq_wake))\n\t\tpm_wakeup_hard_event"),
+        ("s2idle-early-event-lost", "!ret && centauri_t6050_wifi_event_pending(c)", "false"),
+        ("s2idle-stale-done-flag", "slot != READ_ONCE(wifi->rx_head[ring]) &&", "true &&"),
+        ("s2idle-refused-host-sleep",
+         "s2idle without WoWLAN\\n\",\n\t\t\t ret);\n\t\treturn 0;",
+         "s2idle without WoWLAN\\n\",\n\t\t\t ret);\n\t\treturn ret;"),
+        ("s2idle-failed-wake-kept", "apple_centauri_sleep_recovery_needed(c->pdev, ret);\n", ""),
     ]
     failures = {
         'lost-suspend-error': 'centauri_t6050_wifi_pm_error(&control) == expected',
@@ -737,6 +927,13 @@ static int call_registered_resume(struct wiphy *wiphy)
         'ignored-regulatory-transport-loss': 'alpha_resume_locked(&wifi) == -EIO',
         'optional-query-held-payload': 'command_reply(&wifi, 9, NULL, 0, NULL, NULL, NULL) == -ETIMEDOUT',
         'ordinary-command-given-up': 'command_reply(&wifi, 43, NULL, 0, NULL, NULL, NULL) == -ETIMEDOUT',
+        's2idle-host-awake': 'wifi.host_sleep_sent && host_state_sent() == 1',
+        's2idle-transport-sleep': 'wifi->lock && !asleep',
+        's2idle-paused-event-lost': 'wake_events == 1',
+        's2idle-early-event-lost': 'centauri_t6050_suspend(&pdev.dev) == -EBUSY',
+        's2idle-stale-done-flag': 'centauri_t6050_suspend(&pdev.dev) == 0',
+        's2idle-refused-host-sleep': 'centauri_t6050_suspend(&pdev.dev) == 0',
+        's2idle-failed-wake-kept': 'recoveries == 1',
     }
     for name, before, after in negative_controls if args.negative_controls else []:
         if before not in production:

@@ -168,7 +168,7 @@ mod feature_tests {
 }
 
 fn now_ns() -> u64 {
-    <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64
+    <kernel::time::Monotonic as kernel::time::ClockId>::ktime_get() as u64
 }
 
 #[derive(Default)]

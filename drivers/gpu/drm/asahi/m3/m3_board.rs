@@ -396,13 +396,13 @@ pub(crate) fn admit(pdev: &platform::Device<Core<'_>>, soc: &Soc) -> Result<Reso
         let res = pdev
             .resource_by_name(name)
             .ok_or_else(|| refuse("missing register window", EINVAL))?;
-        if res.start() != base || res.size() < min_size {
+        if res.start() != base || res.size().into_raw() < min_size {
             dev_info!(
                 dev,
                 "M3: not admitted: {:?} window {:#x}+{:#x}, need {:#x}+{:#x} or larger\n",
                 name,
                 res.start(),
-                res.size(),
+                res.size().into_raw(),
                 base,
                 min_size
             );
@@ -439,7 +439,7 @@ pub(crate) fn admit(pdev: &platform::Device<Core<'_>>, soc: &Soc) -> Result<Reso
         })?;
         regions[i] = Region {
             base: res.start(),
-            size: res.size(),
+            size: res.size().into_raw(),
         };
     }
     dev_info!(dev, "M3: reserved resources {:?}\n", regions);

@@ -1176,6 +1176,10 @@
 	/*
 	 * The always-on GPIO bank (ADT /arm-io/nub-gpio0, 61 pins). Its power
 	 * state is in the always-on PMGR.
+	 *
+	 * The AP takes none of its interrupts (AIC 819-825): the AOP firmware
+	 * owns some of its pins and interrupt registers, and a chained handler
+	 * here would see their pending bits without a handler of ours.
 	 */
 	pinctrl_nub: pinctrl@5081e4000 {
 		compatible = "apple,t6041-pinctrl", "apple,t8103-pinctrl";
@@ -1187,16 +1191,7 @@
 		gpio-ranges = <&pinctrl_nub 0 0 61>;
 		apple,npins = <61>;
 
-		interrupt-controller;
-		#interrupt-cells = <2>;
 		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 819 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 820 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 821 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 822 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 823 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 824 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 825 IRQ_TYPE_LEVEL_HIGH>;
 		status = "disabled";
 	};
 
@@ -1439,7 +1434,7 @@
 		status = "disabled";
 
 		mtp_hid: input@0 {
-			compatible = "apple,t6041-dockchannel-hid", "apple,dockchannel-hid";
+			compatible = "apple,dockchannel-hid";
 			reg = <0x0000 0x1000>,
 			      <0x4000 0x1000>,
 			      <0x8000 0x1000>,
@@ -1693,6 +1688,7 @@
 		resets = <&atcphy0>;
 		phys = <&atcphy0 PHY_TYPE_USB2>, <&atcphy0 PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";
+		snps,usb3_lpm_capable;
 		status = "disabled";
 	};
 
@@ -1777,6 +1773,7 @@
 		resets = <&atcphy1>;
 		phys = <&atcphy1 PHY_TYPE_USB2>, <&atcphy1 PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";
+		snps,usb3_lpm_capable;
 		status = "disabled";
 	};
 
@@ -1861,6 +1858,7 @@
 		resets = <&atcphy2>;
 		phys = <&atcphy2 PHY_TYPE_USB2>, <&atcphy2 PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";
+		snps,usb3_lpm_capable;
 		status = "disabled";
 	};
 

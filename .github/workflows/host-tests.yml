@@ -4,7 +4,8 @@ name: Host tests
 # and old-code controls), the apple-dcp, apple-afkv2, asahi-g15 and asahi-m4
 # selftests and the host-runnable selftests in tools/testing/selftests/drivers/apple.
 # They extract production code from this tree and build it on the host, so a
-# driver change can break them while the kernel build stays green.
+# driver change can break them while the kernel build stays green. The tests of
+# scripts/ci run here too: one fails when no KUnit job runs a new kunitconfig.
 
 # Pull requests skip it only when they change nothing but documentation, the
 # SEP tools (sep-source.yml) or other workflows: the tests read drivers,
@@ -56,14 +57,6 @@ jobs:
         with:
           python-version: '3.14'
 
-      - name: Cache the Rust toolchain
-        # PR events only, so main runs never restore from a PR cache scope.
-        if: startsWith(github.event_name, 'pull_request')
-        uses: actions/cache@v4
-        with:
-          path: ~/.rustup/toolchains/${{ env.RUST_VERSION }}-x86_64-unknown-linux-gnu
-          key: ${{ github.event_name }}-rustup-${{ runner.os }}-${{ env.RUST_VERSION }}
-
       - name: Pin the host toolchains
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
@@ -112,6 +105,15 @@ jobs:
 
       - name: Run the host tests
         run: python3 -I tools/asahi/run-host-tests.py --jobs "$(nproc)" --work "$RUNNER_TEMP/host-tests"
+
+      - name: Test the upstreamability lint and the KUnit suite table
+        if: ${{ !cancelled() }}
+        run: |
+          rc=0
+          for t in upstreamability-lint apple-kunit; do
+            python3 -I "scripts/ci/$t-test.py" || rc=1
+          done
+          exit $rc
 
       - name: Show memory and out-of-memory kills after a failure
         # A test killed by SIGKILL with no timeout is most often the OOM killer (an infrastructure failure, re-run it).

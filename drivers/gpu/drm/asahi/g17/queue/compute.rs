@@ -1226,6 +1226,9 @@ impl Queue {
     pub(crate) fn in_flight(&self) -> bool {
         (self.active.len != 0 || self.configuration.is_some()) && !self.quarantined
     }
+    pub(crate) fn quarantined(&self) -> bool {
+        self.quarantined
+    }
     /// Per-queue consumer wait (see compute_replay).
     pub(crate) fn consumer_wait(&mut self, now: u64) -> u64 {
         now.saturating_sub(*self.consumer_wait_since.get_or_insert(now))
@@ -3281,6 +3284,21 @@ impl Graph {
         self.record_ref(slot, offset, window, &value)
     }
 
+    fn record_va(&self, slot: Option<usize>, offset: usize, window: usize) -> Result<u64> {
+        let (object, start) = if let Some(slot) = slot {
+            let (object, stride): (&KernelObject, usize) = if offset == ANNOUNCE {
+                (&self.records, RECORD_STRIDE)
+            } else {
+                (&self.cached_records, CACHED_RECORD_STRIDE)
+            };
+            (object, record_start(slot, offset, window, stride)?)
+        } else {
+            let start = record_start(0, offset, window, GRAPH_SIZE - 0x6800)?;
+            (&self.graph, 0x6800 + start)
+        };
+        Ok(object.gpu_va() + start as u64)
+    }
+
     fn record_ref<T: Copy>(
         &mut self,
         slot: Option<usize>,
@@ -3769,19 +3787,17 @@ impl Queue {
                 None
             };
             let cursors = match snapshot { Some(cursors) => cursors, None => self.graph.cursors()? };
-            let mut wait_vas = KVec::with_capacity(native.len(), GFP_KERNEL)?;
             for (index, wait) in native.iter().enumerate() {
                 let record = wait.bytes(
                     crate::g17::fw::stamp_value(kick_timestamp.get() as u32),
                     packet.order.sequence,
                 );
-                let address = self.graph.record(
+                self.graph.record(
                     record_slot,
                     NATIVE_WAIT_OFFSET + index * NATIVE_WAIT_STRIDE,
                     NATIVE_WAIT_STRIDE,
                     record,
                 )?;
-                wait_vas.push(address, GFP_KERNEL)?;
             }
             let kick_ring_va = self.kick.low_va();
             let prepared_kick = self.kick.prepare_entry(&kick_args)?;
@@ -3852,7 +3868,12 @@ impl Queue {
                 let target = self.pool.reserve_submission()?;
                 producer = (|| -> Result<u32> {
                     let mut before_descriptor = cursors.producer;
-                    for &wait in &wait_vas {
+                    for index in 0..native.len() {
+                        let wait = self.graph.record_va(
+                            record_slot,
+                            NATIVE_WAIT_OFFSET + index * NATIVE_WAIT_STRIDE,
+                            NATIVE_WAIT_STRIDE,
+                        )?;
                         before_descriptor = self.graph.append(before_descriptor, wait, || {
                             packet.mark_published();
                             visible = true;

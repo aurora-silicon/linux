@@ -13,12 +13,16 @@
  * of kernel memory. Nothing touches hardware.
  */
 
+#include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/irq_sim.h>
 #include <linux/kthread.h>
+#include <linux/ktime.h>
+#include <linux/preempt.h>
+#include <linux/smp.h>
 
 #define DCT_FIFO_SIZE	16
 #define DCT_LOG		256
@@ -1334,6 +1338,263 @@ static void dct_rx_spurious_restore_window(struct kunit *test)
 	list_del_init(&ctx->dc.node);
 }
 
+struct dct_teardown_ctx {
+	u8 *irqregs;
+	unsigned int parent_irq;
+	u32 mask_at_detach;
+	u32 flag_at_detach;
+	void *handler_data_at_detach;
+	atomic_t armed;
+	atomic_t detach_seen;
+	atomic_t detach_recorded;
+	atomic_t handler_entered;
+	atomic_t handler_exited;
+	atomic_t saw_cleared_in_handler;
+	call_single_data_t csd;
+};
+
+static void dct_parent_irq_mask(struct irq_data *d)
+{
+	struct dct_teardown_ctx *tctx = irq_data_get_irq_chip_data(d);
+
+	if (!tctx || !atomic_read_acquire(&tctx->armed))
+		return;
+	if (atomic_cmpxchg(&tctx->detach_seen, 0, 1) == 0) {
+		tctx->mask_at_detach = READ_ONCE(*(u32 *)(tctx->irqregs + IRQ_MASK));
+		tctx->flag_at_detach = READ_ONCE(*(u32 *)(tctx->irqregs + IRQ_FLAG));
+		tctx->handler_data_at_detach = irq_data_get_irq_handler_data(d);
+		atomic_set_release(&tctx->detach_recorded, 1);
+	}
+}
+
+static void dct_parent_irq_unmask(struct irq_data *d)
+{
+}
+
+static const struct irq_chip dct_parent_irqchip = {
+	.name = "dockchannel-kunit-parent",
+	.irq_mask = dct_parent_irq_mask,
+	.irq_unmask = dct_parent_irq_unmask,
+};
+
+static int dct_parent_irq_map(struct irq_domain *d, unsigned int virq,
+			      irq_hw_number_t hw)
+{
+	irq_set_chip_data(virq, d->host_data);
+	irq_set_chip_and_handler(virq, &dct_parent_irqchip, handle_level_irq);
+	return 0;
+}
+
+static const struct irq_domain_ops dct_parent_domain_ops = {
+	.map = dct_parent_irq_map,
+};
+
+struct dct_teardown_fixture {
+	struct device *dev;
+	struct dockchannel_common dcc;
+	struct dct_teardown_ctx tctx;
+	struct fwnode_handle *parent_fwnode;
+	struct fwnode_handle *child_fwnode;
+	struct irq_domain *parent_domain;
+	unsigned int parent_irq;
+	unsigned int child_irq;
+};
+
+static void dct_teardown_fixture_init(struct kunit *test,
+				      struct dct_teardown_fixture *fx,
+				      const char *dev_name)
+{
+	struct dct_ctx *ctx = test->priv;
+
+	fx->dev = kunit_device_register(test, dev_name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fx->dev);
+
+	fx->parent_fwnode = irq_domain_alloc_named_fwnode("dockchannel-kunit-parent");
+	KUNIT_ASSERT_NOT_NULL(test, fx->parent_fwnode);
+	fx->child_fwnode = irq_domain_alloc_named_fwnode("dockchannel-kunit-child");
+	KUNIT_ASSERT_NOT_NULL(test, fx->child_fwnode);
+
+	fx->tctx.irqregs = ctx->irqregs;
+	fx->parent_domain = irq_domain_create_linear(fx->parent_fwnode, 1,
+						     &dct_parent_domain_ops,
+						     &fx->tctx);
+	KUNIT_ASSERT_NOT_NULL(test, fx->parent_domain);
+
+	fx->parent_irq = irq_create_mapping(fx->parent_domain, 0);
+	KUNIT_ASSERT_GT(test, fx->parent_irq, 0U);
+	fx->tctx.parent_irq = fx->parent_irq;
+
+	raw_spin_lock_init(&fx->dcc.lock);
+	INIT_LIST_HEAD(&fx->dcc.channels);
+	fx->dcc.dev = fx->dev;
+	fx->dcc.irq = fx->parent_irq;
+	fx->dcc.irq_base = (void __force __iomem *)ctx->irqregs;
+
+	fx->dcc.domain = irq_domain_create_linear(fx->child_fwnode,
+						  DOCKCHANNEL_MAX_IRQ,
+						  &dockchannel_irq_domain_ops,
+						  &fx->dcc);
+	KUNIT_ASSERT_NOT_NULL(test, fx->dcc.domain);
+
+	fx->child_irq = irq_create_mapping(fx->dcc.domain, 0);
+	KUNIT_ASSERT_GT(test, fx->child_irq, 0U);
+
+	WRITE_ONCE(*(u32 *)(ctx->irqregs + IRQ_MASK), BIT(0) | BIT(1));
+	WRITE_ONCE(*(u32 *)(ctx->irqregs + IRQ_FLAG), 0U);
+
+	irq_set_handler_data(fx->parent_irq, &fx->dcc);
+	irq_set_chained_handler(fx->parent_irq, dockchannel_irq);
+}
+
+static void dct_teardown_fixture_cleanup(struct dct_teardown_fixture *fx,
+					 bool teardown_ran)
+{
+	atomic_set(&fx->tctx.armed, 0);
+	if (!teardown_ran) {
+		if (fx->parent_irq) {
+			irq_set_chained_handler(fx->parent_irq, NULL);
+			synchronize_irq(fx->parent_irq);
+			synchronize_rcu();
+			irq_set_handler_data(fx->parent_irq, NULL);
+		}
+		if (fx->child_irq)
+			irq_dispose_mapping(fx->child_irq);
+		if (fx->dcc.domain)
+			irq_domain_remove(fx->dcc.domain);
+	}
+	if (fx->parent_irq) {
+		irq_set_chip_data(fx->parent_irq, NULL);
+		irq_dispose_mapping(fx->parent_irq);
+	}
+	if (fx->parent_domain)
+		irq_domain_remove(fx->parent_domain);
+	if (fx->child_fwnode)
+		irq_domain_free_fwnode(fx->child_fwnode);
+	if (fx->parent_fwnode)
+		irq_domain_free_fwnode(fx->parent_fwnode);
+}
+
+/*
+ * Regression test: dockchannel_teardown() must mask and ack hardware IRQs
+ * before detaching the chained parent handler, and keep handler_data intact
+ * while detaching so an in-flight chained flow handler cannot dereference NULL.
+ */
+static void dct_teardown_masks_before_detach(struct kunit *test)
+{
+	struct dct_teardown_fixture *fx;
+
+	fx = kunit_kzalloc(test, sizeof(*fx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fx);
+
+	dct_teardown_fixture_init(test, fx, "dockchannel-teardown-order");
+
+	atomic_set_release(&fx->tctx.armed, 1);
+	dockchannel_teardown(fx->dev, &fx->dcc);
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&fx->tctx.detach_recorded), 1);
+	KUNIT_EXPECT_EQ(test, fx->tctx.mask_at_detach, 0U);
+	KUNIT_EXPECT_EQ(test, fx->tctx.flag_at_detach, ~0U);
+	KUNIT_EXPECT_PTR_EQ(test, fx->tctx.handler_data_at_detach, &fx->dcc);
+	KUNIT_EXPECT_PTR_EQ(test, irq_get_handler_data(fx->parent_irq), NULL);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(*(u32 *)(fx->tctx.irqregs + IRQ_MASK)), 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(*(u32 *)(fx->tctx.irqregs + IRQ_FLAG)), ~0U);
+
+	dct_teardown_fixture_cleanup(fx, true);
+}
+
+static void dct_teardown_inflight_ipi(void *data)
+{
+	struct dct_teardown_ctx *tctx = data;
+	u64 deadline = ktime_get_mono_fast_ns() + 100ULL * NSEC_PER_MSEC;
+
+	/*
+	 * Execute in hardirq context on another CPU, matching a chained flow
+	 * handler on Apple AIC (IRQ_NOTHREAD, no IRQD_IRQ_INPROGRESS).
+	 */
+	atomic_set_release(&tctx->handler_entered, 1);
+	while (!atomic_read_acquire(&tctx->detach_recorded) &&
+	       ktime_get_mono_fast_ns() < deadline)
+		cpu_relax();
+	/*
+	 * Hold hardirq context briefly past detach so a teardown that does not
+	 * drain in-flight chained flows races ahead to clear handler_data and
+	 * remove the IRQ domain.
+	 */
+	deadline = ktime_get_mono_fast_ns() + 5ULL * NSEC_PER_MSEC;
+	while (ktime_get_mono_fast_ns() < deadline)
+		cpu_relax();
+	if (!irq_get_handler_data(tctx->parent_irq))
+		atomic_set(&tctx->saw_cleared_in_handler, 1);
+	atomic_set_release(&tctx->handler_exited, 1);
+}
+
+/*
+ * Regression test: dockchannel_teardown() must drain any in-flight hardirq
+ * chained flow handler on another CPU before clearing handler_data and
+ * tearing down the IRQ domain.
+ */
+static void dct_teardown_drains_inflight_hardirq(struct kunit *test)
+{
+	struct dct_teardown_fixture *fx;
+	unsigned int cpu, other_cpu = nr_cpu_ids;
+	bool handler_exited_before_return;
+	u64 deadline;
+	int ret;
+
+	if (num_online_cpus() < 2)
+		kunit_skip(test, "requires >= 2 online CPUs for cross-CPU hardirq drain test");
+
+	fx = kunit_kzalloc(test, sizeof(*fx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fx);
+
+	dct_teardown_fixture_init(test, fx, "dockchannel-teardown-drain");
+	INIT_CSD(&fx->tctx.csd, dct_teardown_inflight_ipi, &fx->tctx);
+
+	migrate_disable();
+	for_each_online_cpu(cpu) {
+		if (cpu != smp_processor_id()) {
+			other_cpu = cpu;
+			break;
+		}
+	}
+	if (other_cpu >= nr_cpu_ids) {
+		migrate_enable();
+		dct_teardown_fixture_cleanup(fx, false);
+		kunit_skip(test, "no peer online CPU found");
+	}
+
+	ret = smp_call_function_single_async(other_cpu, &fx->tctx.csd);
+	if (ret) {
+		migrate_enable();
+		dct_teardown_fixture_cleanup(fx, false);
+		KUNIT_FAIL_AND_ABORT(test, "smp_call_function_single_async failed: %d", ret);
+	}
+
+	deadline = ktime_get_mono_fast_ns() + 500ULL * NSEC_PER_MSEC;
+	while (!atomic_read_acquire(&fx->tctx.handler_entered) &&
+	       ktime_get_mono_fast_ns() < deadline)
+		cpu_relax();
+
+	atomic_set_release(&fx->tctx.armed, 1);
+	dockchannel_teardown(fx->dev, &fx->dcc);
+	handler_exited_before_return = atomic_read_acquire(&fx->tctx.handler_exited) != 0;
+
+	/* Ensure the peer IPI finishes before cleaning up fx even on failure. */
+	deadline = ktime_get_mono_fast_ns() + 500ULL * NSEC_PER_MSEC;
+	while (!atomic_read_acquire(&fx->tctx.handler_exited) &&
+	       ktime_get_mono_fast_ns() < deadline)
+		cpu_relax();
+	migrate_enable();
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&fx->tctx.handler_entered), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&fx->tctx.handler_exited), 1);
+	KUNIT_EXPECT_TRUE(test, handler_exited_before_return);
+	KUNIT_EXPECT_EQ(test, atomic_read(&fx->tctx.saw_cleared_in_handler), 0);
+	KUNIT_EXPECT_PTR_EQ(test, irq_get_handler_data(fx->parent_irq), NULL);
+
+	dct_teardown_fixture_cleanup(fx, true);
+}
+
 static struct kunit_case dockchannel_test_cases[] = {
 	KUNIT_CASE(dct_send_whole_words),
 	KUNIT_CASE(dct_send_tail_bytes),
@@ -1371,6 +1632,8 @@ static struct kunit_case dockchannel_test_cases[] = {
 	KUNIT_CASE(dct_irqchip_ack),
 	KUNIT_CASE(dct_irqchip_concurrent_mask_unmask),
 	KUNIT_CASE(dct_rx_spurious_restore_window),
+	KUNIT_CASE(dct_teardown_masks_before_detach),
+	KUNIT_CASE(dct_teardown_drains_inflight_hardirq),
 	{}
 };
 

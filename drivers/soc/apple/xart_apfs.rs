@@ -6,6 +6,9 @@
 //! This is deliberately not a general APFS implementation. Unsupported tree
 //! shapes, encryption, fragmented files, and bad metadata fail closed. In
 //! particular, finding an extent does not authorize raw writes to that file.
+//!
+//! Built only when `CONFIG_APPLE_SEP_XART_APFS` is enabled and wired into
+//! `xart_store` through [`crate::xart_store::ExtentResolver`].
 
 use crate::shim;
 use kernel::prelude::*;
@@ -44,6 +47,7 @@ const NODE_NOHEADER: u16 = 0x10;
 const OMAP_DELETED: u32 = 0x1;
 const OMAP_ENCRYPTED: u32 = 0x4;
 const KEY_TYPE_SHIFT: u32 = 60;
+const OBJ_ID_MASK: u64 = (1 << KEY_TYPE_SHIFT) - 1;
 const REC_INODE: u64 = 3;
 const REC_FILE_EXTENT: u64 = 8;
 const REC_DIR: u64 = 9;
@@ -212,7 +216,12 @@ fn node_entry(node: &[u8], index: usize, fixed: bool) -> Result<(&[u8], &[u8])> 
         .ok_or(EINVAL)?;
     let table_len = le16(node, 42)? as usize;
     let key_start = toc.checked_add(table_len).ok_or(EINVAL)?;
-    let val_end = BLOCK - if flags & NODE_ROOT != 0 { ROOT_INFO_SIZE } else { 0 };
+    let val_end = BLOCK
+        - if flags & NODE_ROOT != 0 {
+            ROOT_INFO_SIZE
+        } else {
+            0
+        };
     let stride = if fixed { 4 } else { 8 };
     let table_bytes = count.checked_mul(stride).ok_or(EINVAL)?;
     if key_start > val_end || toc.checked_add(table_bytes).ok_or(EINVAL)? > key_start {
@@ -244,15 +253,10 @@ fn node_entry(node: &[u8], index: usize, fixed: bool) -> Result<(&[u8], &[u8])> 
     Ok((&node[ks..ke], &node[vs..ve]))
 }
 
-fn omap_lookup<I: ApfsIo>(
-    file: &I,
-    size: u64,
-    omap_paddr: u64,
-    oid: u64,
-    xid: u64,
-) -> Result<u64> {
+fn omap_lookup<I: ApfsIo>(file: &I, size: u64, omap_paddr: u64, oid: u64, xid: u64) -> Result<u64> {
     let omap = read_object(file, size, omap_paddr)?;
     if le64(&omap, 8)? != omap_paddr
+        || le64(&omap, 16)? > xid
         || le32(&omap, 24)? != PHYSICAL | TYPE_OMAP
         || le32(&omap, 40)? != PHYSICAL | TYPE_BTREE
     {
@@ -261,6 +265,7 @@ fn omap_lookup<I: ApfsIo>(
     let tree_paddr = le64(&omap, 48)?;
     let tree = read_object(file, size, tree_paddr)?;
     if le64(&tree, 8)? != tree_paddr
+        || le64(&tree, 16)? > xid
         || le32(&tree, 24)? != PHYSICAL | TYPE_BTREE
         || le32(&tree, 28)? != SUBTYPE_OMAP
     {
@@ -268,10 +273,16 @@ fn omap_lookup<I: ApfsIo>(
     }
     validate_root_leaf(&tree, true)?;
     let mut selected: Option<(u64, u32, u32, u64)> = None;
+    let mut previous: Option<(u64, u64)> = None;
     for i in 0..le32(&tree, 36)? as usize {
         let (key, val) = node_entry(&tree, i, true)?;
+        let key_oid = le64(key, 0)?;
         let key_xid = le64(key, 8)?;
-        if le64(key, 0)? == oid && key_xid <= xid && selected.is_none_or(|v| key_xid > v.0) {
+        if previous.is_some_and(|p| p >= (key_oid, key_xid)) {
+            return Err(EINVAL);
+        }
+        previous = Some((key_oid, key_xid));
+        if key_oid == oid && key_xid <= xid && selected.is_none_or(|v| key_xid > v.0) {
             selected = Some((key_xid, le32(val, 0)?, le32(val, 4)?, le64(val, 8)?));
         }
     }
@@ -283,6 +294,16 @@ fn omap_lookup<I: ApfsIo>(
         return Err(EINVAL);
     }
     Ok(paddr)
+}
+
+/// The header of a file-system tree key: the record type in the top bits and
+/// the object ID below. An ID that reaches into the type bits would match a
+/// record of another type, so it is refused.
+fn fs_key(kind: u64, id: u64) -> Result<u64> {
+    if id & !OBJ_ID_MASK != 0 {
+        return Err(EINVAL);
+    }
+    Ok((kind << KEY_TYPE_SHIFT) | id)
 }
 
 fn is_gigalocker_name(name: &[u8]) -> bool {
@@ -386,7 +407,7 @@ fn validate_gl_inode(val: &[u8]) -> Result<(u64, u64)> {
             if len < 24 || dstream_size.is_some() {
                 return Err(EINVAL);
             }
-            if le64(fields, data + 16)? != 0 {
+            if le64(fields, data + 8)? != FILE_SIZE || le64(fields, data + 16)? != 0 {
                 return Err(ENOTSUPP);
             }
             dstream_size = Some(le64(fields, data)?);
@@ -463,7 +484,7 @@ fn xart_extent<I: ApfsIo>(
             }
         }
     }
-    let gl_file = gl_file.ok_or(ENODATA)?;
+    let inode_key = fs_key(REC_INODE, gl_file.ok_or(ENODATA)?)?;
     let mut private_id: Option<u64> = None;
     let mut inode_flags: Option<u64> = None;
     for i in 0..count {
@@ -471,7 +492,7 @@ fn xart_extent<I: ApfsIo>(
         if key.len() < 8 {
             return Err(EINVAL);
         }
-        if le64(key, 0)? != ((REC_INODE << KEY_TYPE_SHIFT) | gl_file) {
+        if le64(key, 0)? != inode_key {
             continue;
         }
         if key.len() != 8 {
@@ -484,13 +505,14 @@ fn xart_extent<I: ApfsIo>(
         inode_flags = Some(flags);
     }
     let private_id = private_id.ok_or(ENODATA)?;
+    let extent_key = fs_key(REC_FILE_EXTENT, private_id)?;
     let mut extent: Option<u64> = None;
     for i in 0..count {
         let (key, val) = node_entry(&root, i, false)?;
         if key.len() < 8 {
             return Err(EINVAL);
         }
-        if le64(key, 0)? != ((REC_FILE_EXTENT << KEY_TYPE_SHIFT) | private_id) {
+        if le64(key, 0)? != extent_key {
             continue;
         }
         if key.len() != 16 || val.len() < 24 {
@@ -615,6 +637,15 @@ pub(crate) fn locate(file: &shim::StoreFile, writes_enabled: bool) -> Result<u64
     locate_io(file, writes_enabled)
 }
 
+/// In-kernel APFS [`crate::xart_store::ExtentResolver`] implementation.
+pub(crate) struct ApfsExtentResolver;
+
+impl crate::xart_store::ExtentResolver<shim::StoreFile> for ApfsExtentResolver {
+    fn resolve_extent(&self, file: &shim::StoreFile, writes_enabled: bool) -> Result<u64> {
+        locate(file, writes_enabled)
+    }
+}
+
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[::kernel::macros::kunit_tests(apple_sep_xart_apfs)]
 mod tests {
@@ -736,7 +767,12 @@ mod tests {
         put16(&mut b, 40, 0);
         put16(&mut b, 42, table_len as u16);
         let key_start = 56 + table_len;
-        let val_end = BLOCK - if flags & NODE_ROOT != 0 { ROOT_INFO_SIZE } else { 0 };
+        let val_end = BLOCK
+            - if flags & NODE_ROOT != 0 {
+                ROOT_INFO_SIZE
+            } else {
+                0
+            };
         let mut ko = 0usize;
         let mut vo = 0usize;
         for (i, (k, v)) in entries.iter().enumerate() {
@@ -763,16 +799,26 @@ mod tests {
         hashed_dir: bool,
         dir_extra_byte: bool,
         dir_kind: u16,
+        dir_file_id: u64,
+        inode_key_type: u64,
         inode_extra_key_byte: bool,
         inode_mode: u16,
         inode_bsd_flags: u32,
         inode_internal_flags: u64,
         include_dstream: bool,
         dstream_size: u64,
+        dstream_alloced_size: u64,
         dstream_crypto_id: u64,
+        inode_private_id: u64,
+        extent_key_type: u64,
         extent_extra_key_byte: bool,
         extent_paddr: u64,
         extent_crypto_id: u64,
+        container_omap_xid: u64,
+        container_omap_tree_xid: u64,
+        vol_omap_xid: u64,
+        vol_omap_tree_xid: u64,
+        vol_omap_extra_entry: Option<(u64, u64, u64)>,
         vol_omap_flags: u32,
         vol_omap_paddr_override: Option<u64>,
         fs_node_flags: u16,
@@ -786,16 +832,26 @@ mod tests {
                 hashed_dir: true,
                 dir_extra_byte: false,
                 dir_kind: DT_REG,
+                dir_file_id: TEST_GL_INO,
+                inode_key_type: REC_INODE,
                 inode_extra_key_byte: false,
                 inode_mode: S_IFREG | 0o600,
                 inode_bsd_flags: 0,
                 inode_internal_flags: 0,
                 include_dstream: true,
                 dstream_size: FILE_SIZE,
+                dstream_alloced_size: FILE_SIZE,
                 dstream_crypto_id: 0,
+                inode_private_id: TEST_GL_PRIVATE_ID,
+                extent_key_type: REC_FILE_EXTENT,
                 extent_extra_key_byte: false,
                 extent_paddr: TEST_GL_EXTENT_PADDR,
                 extent_crypto_id: 0,
+                container_omap_xid: TEST_XID,
+                container_omap_tree_xid: TEST_XID,
+                vol_omap_xid: TEST_XID,
+                vol_omap_tree_xid: TEST_XID,
+                vol_omap_extra_entry: None,
                 vol_omap_flags: 0,
                 vol_omap_paddr_override: None,
                 fs_node_flags: NODE_ROOT | NODE_LEAF,
@@ -843,7 +899,7 @@ mod tests {
             set_header(
                 &mut comap,
                 TEST_CONTAINER_OMAP_PADDR,
-                TEST_XID,
+                self.container_omap_xid,
                 PHYSICAL | TYPE_OMAP,
                 0,
             );
@@ -865,7 +921,7 @@ mod tests {
             set_header(
                 &mut comap_tree,
                 TEST_CONTAINER_OMAP_TREE_PADDR,
-                TEST_XID,
+                self.container_omap_tree_xid,
                 PHYSICAL | TYPE_BTREE,
                 SUBTYPE_OMAP,
             );
@@ -876,7 +932,7 @@ mod tests {
             set_header(
                 &mut vomap,
                 TEST_VOL_OMAP_PADDR,
-                TEST_XID,
+                self.vol_omap_xid,
                 PHYSICAL | TYPE_OMAP,
                 0,
             );
@@ -894,12 +950,22 @@ mod tests {
             let root_paddr = self.vol_omap_paddr_override.unwrap_or(TEST_FS_ROOT_PADDR);
             push_bytes(&mut v, &root_paddr.to_le_bytes())?;
             vomap_entries.push((k, v), GFP_KERNEL)?;
+            if let Some((extra_oid, extra_xid, extra_paddr)) = self.vol_omap_extra_entry {
+                let mut ek = KVec::new();
+                push_bytes(&mut ek, &extra_oid.to_le_bytes())?;
+                push_bytes(&mut ek, &extra_xid.to_le_bytes())?;
+                let mut ev = KVec::new();
+                push_bytes(&mut ev, &0u32.to_le_bytes())?;
+                push_bytes(&mut ev, &(BLOCK as u32).to_le_bytes())?;
+                push_bytes(&mut ev, &extra_paddr.to_le_bytes())?;
+                vomap_entries.push((ek, ev), GFP_KERNEL)?;
+            }
             let mut vomap_tree =
                 make_btree_node(&vomap_entries, NODE_ROOT | NODE_LEAF | NODE_FIXED, true)?;
             set_header(
                 &mut vomap_tree,
                 TEST_VOL_OMAP_TREE_PADDR,
-                TEST_XID,
+                self.vol_omap_tree_xid,
                 PHYSICAL | TYPE_BTREE,
                 SUBTYPE_OMAP,
             );
@@ -914,7 +980,7 @@ mod tests {
                 &mut ev,
                 &((1u64 << 60) | (FILE_SIZE / BLOCK as u64)).to_le_bytes(),
             )?;
-            push_bytes(&mut ev, &TEST_GL_PRIVATE_ID.to_le_bytes())?;
+            push_bytes(&mut ev, &self.inode_private_id.to_le_bytes())?;
             push_bytes(&mut ev, &1u32.to_le_bytes())?;
             extref_entries.push((ek, ev), GFP_KERNEL)?;
             let mut extref_tree = make_btree_node(&extref_entries, NODE_ROOT | NODE_LEAF, false)?;
@@ -954,7 +1020,10 @@ mod tests {
 
             // 1) REC_DIR entry in ROOT_DIR.
             let mut dk = KVec::new();
-            push_bytes(&mut dk, &((REC_DIR << KEY_TYPE_SHIFT) | ROOT_DIR).to_le_bytes())?;
+            push_bytes(
+                &mut dk,
+                &((REC_DIR << KEY_TYPE_SHIFT) | ROOT_DIR).to_le_bytes(),
+            )?;
             let name_len = (self.name.len() + 1) as u32;
             if self.hashed_dir {
                 push_bytes(&mut dk, &name_len.to_le_bytes())?;
@@ -967,7 +1036,7 @@ mod tests {
                 dk.push(0, GFP_KERNEL)?;
             }
             let mut dv = KVec::new();
-            push_bytes(&mut dv, &TEST_GL_INO.to_le_bytes())?;
+            push_bytes(&mut dv, &self.dir_file_id.to_le_bytes())?;
             push_bytes(&mut dv, &0u64.to_le_bytes())?;
             push_bytes(&mut dv, &self.dir_kind.to_le_bytes())?;
             fs_entries.push((dk, dv), GFP_KERNEL)?;
@@ -976,7 +1045,7 @@ mod tests {
             let mut ik = KVec::new();
             push_bytes(
                 &mut ik,
-                &((REC_INODE << KEY_TYPE_SHIFT) | TEST_GL_INO).to_le_bytes(),
+                &((self.inode_key_type << KEY_TYPE_SHIFT) | TEST_GL_INO).to_le_bytes(),
             )?;
             if self.inode_extra_key_byte {
                 ik.push(0, GFP_KERNEL)?;
@@ -984,7 +1053,7 @@ mod tests {
             let mut iv = KVec::new();
             iv.resize(INODE_XFIELDS, 0, GFP_KERNEL)?;
             put64(&mut iv, 0, ROOT_DIR);
-            put64(&mut iv, 8, TEST_GL_PRIVATE_ID);
+            put64(&mut iv, 8, self.inode_private_id);
             put64(&mut iv, 48, self.inode_internal_flags);
             put32(&mut iv, 68, self.inode_bsd_flags);
             put16(&mut iv, 80, self.inode_mode);
@@ -996,7 +1065,7 @@ mod tests {
                 iv.push(0, GFP_KERNEL)?;
                 push_bytes(&mut iv, &40u16.to_le_bytes())?;
                 push_bytes(&mut iv, &self.dstream_size.to_le_bytes())?;
-                push_bytes(&mut iv, &self.dstream_size.to_le_bytes())?;
+                push_bytes(&mut iv, &self.dstream_alloced_size.to_le_bytes())?;
                 push_bytes(&mut iv, &self.dstream_crypto_id.to_le_bytes())?;
                 push_bytes(&mut iv, &0u64.to_le_bytes())?;
                 push_bytes(&mut iv, &0u64.to_le_bytes())?;
@@ -1010,7 +1079,7 @@ mod tests {
             let mut fk = KVec::new();
             push_bytes(
                 &mut fk,
-                &((REC_FILE_EXTENT << KEY_TYPE_SHIFT) | TEST_GL_PRIVATE_ID).to_le_bytes(),
+                &((self.extent_key_type << KEY_TYPE_SHIFT) | TEST_GL_PRIVATE_ID).to_le_bytes(),
             )?;
             push_bytes(&mut fk, &0u64.to_le_bytes())?;
             if self.extent_extra_key_byte {
@@ -1157,6 +1226,100 @@ mod tests {
             Ok(TEST_GL_EXTENT_PADDR * BLOCK as u64)
         );
         assert_eq!(locate_io(&img6, true), Err(ENOTSUPP));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_ids_that_spill_into_the_key_type() -> Result<()> {
+        // The directory entry's inode number carries type bits 0x4, so its
+        // inode lookup would match a type 0x7 (REC_INODE | 0x4) record.
+        let mut cfg = FixtureCfg::valid();
+        cfg.dir_file_id = (0x4 << KEY_TYPE_SHIFT) | TEST_GL_INO;
+        cfg.inode_key_type = REC_INODE | 0x4;
+        let img = cfg.build()?;
+        assert_eq!(locate_io(&img, false), Err(EINVAL));
+        assert_eq!(locate_io(&img, true), Err(EINVAL));
+
+        // The inode's private ID carries type bit 0x1, so its extent lookup
+        // would match a REC_DIR (REC_FILE_EXTENT | 0x1) record.
+        let mut cfg2 = FixtureCfg::valid();
+        cfg2.inode_private_id = (0x1 << KEY_TYPE_SHIFT) | TEST_GL_PRIVATE_ID;
+        cfg2.extent_key_type = REC_DIR;
+        let img2 = cfg2.build()?;
+        assert_eq!(locate_io(&img2, false), Err(EINVAL));
+        assert_eq!(locate_io(&img2, true), Err(EINVAL));
+
+        // Type bits that are already set in the key type alias instead: the
+        // inode number with bit 60 still builds a REC_INODE key, and the
+        // private ID with bit 63 still builds a REC_FILE_EXTENT key, each
+        // for the valid record with the low 60 bits.
+        let mut cfg3 = FixtureCfg::valid();
+        cfg3.dir_file_id = (0x1 << KEY_TYPE_SHIFT) | TEST_GL_INO;
+        let img3 = cfg3.build()?;
+        assert_eq!(locate_io(&img3, false), Err(EINVAL));
+        assert_eq!(locate_io(&img3, true), Err(EINVAL));
+
+        let mut cfg4 = FixtureCfg::valid();
+        cfg4.inode_private_id = (0x8 << KEY_TYPE_SHIFT) | TEST_GL_PRIVATE_ID;
+        let img4 = cfg4.build()?;
+        assert_eq!(locate_io(&img4, false), Err(EINVAL));
+        assert_eq!(locate_io(&img4, true), Err(EINVAL));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_future_omap_xid_unordered_or_duplicate_omap_keys_and_bad_alloced_size() -> Result<()>
+    {
+        // Future-xid container omap and container omap tree.
+        let mut cfg = FixtureCfg::valid();
+        cfg.container_omap_xid = TEST_XID + 1;
+        assert_eq!(locate_io(&cfg.build()?, false), Err(EINVAL));
+
+        let mut cfg2 = FixtureCfg::valid();
+        cfg2.container_omap_tree_xid = TEST_XID + 1;
+        assert_eq!(locate_io(&cfg2.build()?, false), Err(EINVAL));
+
+        // Future-xid volume omap and volume omap tree.
+        let mut cfg3 = FixtureCfg::valid();
+        cfg3.vol_omap_xid = TEST_XID + 1;
+        assert_eq!(locate_io(&cfg3.build()?, false), Err(EINVAL));
+
+        let mut cfg4 = FixtureCfg::valid();
+        cfg4.vol_omap_tree_xid = TEST_XID + 1;
+        assert_eq!(locate_io(&cfg4.build()?, false), Err(EINVAL));
+
+        // Duplicate (oid, xid) entry in OMAP leaf pointing at a conflicting block.
+        let mut cfg5 = FixtureCfg::valid();
+        cfg5.vol_omap_extra_entry = Some((TEST_FS_ROOT_OID, TEST_XID, TEST_FS_ROOT_PADDR + 1));
+        assert_eq!(locate_io(&cfg5.build()?, false), Err(EINVAL));
+
+        // Unsorted OMAP leaf entries (lower oid or lower xid for same oid).
+        let mut cfg6 = FixtureCfg::valid();
+        cfg6.vol_omap_extra_entry = Some((TEST_FS_ROOT_OID - 1, TEST_XID, TEST_FS_ROOT_PADDR + 1));
+        assert_eq!(locate_io(&cfg6.build()?, false), Err(EINVAL));
+
+        let mut cfg7 = FixtureCfg::valid();
+        cfg7.vol_omap_extra_entry = Some((TEST_FS_ROOT_OID, TEST_XID - 1, TEST_FS_ROOT_PADDR + 1));
+        assert_eq!(locate_io(&cfg7.build()?, false), Err(EINVAL));
+
+        // Strictly ascending extra OMAP entry remains valid.
+        let mut cfg8 = FixtureCfg::valid();
+        cfg8.vol_omap_extra_entry = Some((TEST_FS_ROOT_OID + 1, TEST_XID, TEST_FS_ROOT_PADDR + 1));
+        assert_eq!(
+            locate_io(&cfg8.build()?, false),
+            Ok(TEST_GL_EXTENT_PADDR * BLOCK as u64)
+        );
+
+        // Mismatched XFIELD_DSTREAM alloced_size (< FILE_SIZE and > FILE_SIZE).
+        let mut cfg9 = FixtureCfg::valid();
+        cfg9.dstream_alloced_size = FILE_SIZE - BLOCK as u64;
+        assert_eq!(locate_io(&cfg9.build()?, false), Err(ENOTSUPP));
+        assert_eq!(locate_io(&cfg9.build()?, true), Err(ENOTSUPP));
+
+        let mut cfg10 = FixtureCfg::valid();
+        cfg10.dstream_alloced_size = FILE_SIZE + BLOCK as u64;
+        assert_eq!(locate_io(&cfg10.build()?, false), Err(ENOTSUPP));
+        assert_eq!(locate_io(&cfg10.build()?, true), Err(ENOTSUPP));
         Ok(())
     }
 }

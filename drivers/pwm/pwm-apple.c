@@ -17,8 +17,10 @@
 #include <linux/pwm.h>
 #include <linux/io.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/math64.h>
 #include <linux/pm_runtime.h>
+#include <linux/of.h>
 
 #define APPLE_PWM_CTRL        0x00
 #define APPLE_PWM_ON_CYCLES   0x1c
@@ -40,7 +42,26 @@ struct apple_pwm {
 	u32 ctrl;
 	bool enabled;
 	bool zero_duty;
+	bool enable_pulse;
+	unsigned int enable_pulses;
 };
+
+/*
+ * The driver behind some outputs (the K114s/K116s rear logo, ADT
+ * bklb-backlight use-enable-pulse) only starts up from a pulse wide enough:
+ * turned on from off at a low duty it stays dark although the output runs
+ * (linux#5932: 96/255 stays dark, 112/255 lights, and once lit any duty
+ * keeps it lit). Such an output, "apple,enable-pulse" in the device tree,
+ * starts at half duty for APPLE_PWM_ENABLE_PULSE_MS before its own duty.
+ */
+#define APPLE_PWM_ENABLE_PULSE_MS	50
+
+static bool apple_pwm_needs_enable_pulse(bool enable_pulse, bool driving,
+					 u64 on_cycles, u64 total_cycles)
+{
+	return enable_pulse && !driving && on_cycles > 0 &&
+	       on_cycles < total_cycles / 2;
+}
 
 static inline struct apple_pwm *to_apple_pwm(struct pwm_chip *chip)
 {
@@ -76,6 +97,20 @@ static int apple_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 						 state->period, NSEC_PER_SEC) - on_cycles;
 		if (off_cycles > 0xFFFFFFFF)
 			off_cycles = 0xFFFFFFFF;
+
+		if (apple_pwm_needs_enable_pulse(fpwm->enable_pulse, fpwm->enabled,
+						 on_cycles, on_cycles + off_cycles)) {
+			u64 total = on_cycles + off_cycles;
+
+			writel(total / 2, fpwm->base + APPLE_PWM_ON_CYCLES);
+			writel(total - total / 2, fpwm->base + APPLE_PWM_OFF_CYCLES);
+			writel(APPLE_PWM_CTRL_ENABLE |
+			       APPLE_PWM_CTRL_OUTPUT_ENABLE |
+			       APPLE_PWM_CTRL_UPDATE,
+			       fpwm->base + APPLE_PWM_CTRL);
+			fpwm->enable_pulses++;
+			msleep(APPLE_PWM_ENABLE_PULSE_MS);
+		}
 
 		writel(on_cycles, fpwm->base + APPLE_PWM_ON_CYCLES);
 		writel(off_cycles, fpwm->base + APPLE_PWM_OFF_CYCLES);
@@ -227,6 +262,8 @@ static int apple_pwm_probe(struct platform_device *pdev)
 	fpwm->clkrate = clk_get_rate(fpwm->clk);
 	if (!fpwm->clkrate || fpwm->clkrate > NSEC_PER_SEC)
 		return dev_err_probe(&pdev->dev, -EINVAL, "pwm clock out of range");
+
+	fpwm->enable_pulse = of_property_read_bool(dev->of_node, "apple,enable-pulse");
 
 	chip->ops = &apple_pwm_ops;
 	platform_set_drvdata(pdev, chip);

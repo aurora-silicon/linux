@@ -129,6 +129,7 @@
 #include "t8142-j813-isp.dtsi"
 #include "t8142-j813-n1.dtsi"
 #include "t8142-j813-audio.dtsi"
+#include "t8142-speakers-quad.dtsi"
 #include "t8142-hwmon.dtsi"
 #include "t8142-j813-hwmon-rails.dtsi"
 
@@ -199,6 +200,15 @@
 		/* The same touch states and path IDs as the J815's pad. */
 		apple,touch-states;
 	};
+};
+
+&dcp {
+	/*
+	 * Primary (0, zpos 1), cursor (1, zpos 2) and a linear overlay below
+	 * the primary (2, zpos 0). Slot 3 is the capture indicator, which the
+	 * overlay makes room for: DCP blends three layers.
+	 */
+	apple,iomfb-surfaces = <1 1 1 0>;
 };
 
 /* Unexposed chassis port instances remain described and disabled. */

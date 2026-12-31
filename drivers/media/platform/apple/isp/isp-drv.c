@@ -999,6 +999,9 @@ static void apple_isp_pm_restart(struct apple_isp *isp)
  * idle ISP off before the kernel sleeps: the sleep then finds it off, as
  * after a stream.
  *
+ * Firmware that had to be forced off left the camera module and its light on.
+ * The restart that turns them off runs here, not after the sleep.
+ *
  * With an ANE peer, a stream stops here too: the ANE powers off at its own
  * PM_SUSPEND_PREPARE / PM_HIBERNATION_PREPARE / PM_RESTORE_PREPARE, which
  * runs after this one (pm_nb.priority 1), and the ISP firmware must have let
@@ -1017,14 +1020,20 @@ static int apple_isp_pm_notify(struct notifier_block *nb, unsigned long event,
 			       void *unused)
 {
 	struct apple_isp *isp = container_of(nb, struct apple_isp, pm_nb);
+	bool ane;
 
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
 	case PM_RESTORE_PREPARE:
-		if (READ_ONCE(isp->ane))
+		/* Wait for a stream that is starting: it may be the first to take the ANE. */
+		mutex_lock(&isp->video_lock);
+		ane = isp->ane;
+		mutex_unlock(&isp->video_lock);
+		if (ane)
 			apple_isp_pm_suspend_stream(isp);
 		apple_isp_firmware_flush(isp);
+		flush_delayed_work(&isp->fw_recover_work);
 		break;
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
@@ -1275,6 +1284,11 @@ static int apple_isp_probe(struct platform_device *pdev)
 			dev_err(dev, "failed to detect camera: %d\n", err);
 			goto disable_rpm;
 		}
+	} else {
+		/* Clients may list the sizes before the first stream detects it. */
+		err = isp_add_call_sizes(isp);
+		if (err)
+			goto disable_rpm;
 	}
 
 	err = apple_isp_setup_video(isp);
@@ -1338,6 +1352,8 @@ static void apple_isp_remove(struct platform_device *pdev)
 	apple_isp_remove_video(isp);
 	/* Stop resident firmware before freeing what it may still use. */
 	apple_isp_firmware_flush(isp);
+	/* A restart that is due must not boot the firmware during the halt. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
 	apple_isp_firmware_halt(isp);
 	/* A forced stop schedules a restart: none after the last halt. */
 	cancel_delayed_work_sync(&isp->fw_recover_work);
@@ -1381,6 +1397,9 @@ static const struct apple_isp_hw apple_isp_hw_t8103 = {
 	.scl1 = false,
 	.lpdp = false,
 	.meta_size = ISP_META_SIZE_T8103,
+	.meta_exposure = true,
+	.power_line_freq = true,
+	.sharpness_ctrl = true,
 };
 
 static const struct apple_isp_hw apple_isp_hw_t6000 = {
@@ -1728,6 +1747,7 @@ static const struct apple_isp_hw apple_isp_hw_t8132 = {
 	.fw_restore = true,
 	.deferred_start = true,
 	.desk_view = true,
+	.tile_gdc = true,
 	.fps60 = true,
 };
 
@@ -1780,6 +1800,7 @@ static const struct apple_isp_hw apple_isp_hw_t8142 = {
 	.lpdp = true,
 	.meta_size = ISP_META_SIZE_T8140,
 	.meta_exposure = true,
+	.desk_view = true,
 	.fps60 = true,
 
 	.fw_iova_mask = GENMASK_ULL(35, 0),
@@ -1794,12 +1815,13 @@ static const struct apple_isp_hw apple_isp_hw_t8142 = {
 	.capture_meta_size = ISP_CAPTURE_META_SIZE_T8140,
 	.resident_fw = true,
 	/*
-	 * As on T6040: the firmware starts at probe to detect the camera and
-	 * stops again, each stream starts it from its own memory, and it stays
-	 * up for 5 s after a stream. The coprocessor is quiesced before its
-	 * domains go off.
+	 * As on T8140: defer the first firmware boot until a client opens the
+	 * camera, restart each stream from its own memory, and keep it up for
+	 * 5 s after a stream. The coprocessor is quiesced before its domains
+	 * go off.
 	 */
 	.fw_restart = true,
+	.deferred_start = true,
 	.fw_idle_ms = 5000,
 	/* The J813 IMX958 runs the xx24 setfile 2224_01, as T6040 does. */
 	.setfile_stride_fixup = true,
@@ -1863,7 +1885,10 @@ static const struct apple_isp_hw apple_isp_hw_t6050 = {
 	.mbox_extra_enables = true,
 	.scl1 = true,
 	.meta_size = ISP_META_SIZE_T8140,
+	.meta_exposure = true,
+	.fps60 = true,
 	.capture_meta_size = ISP_CAPTURE_META_SIZE_T8140,
+	.desk_view = true,
 	.fw_mmio = apple_isp_fw_mmio_t6050,
 	.num_fw_mmio = ARRAY_SIZE(apple_isp_fw_mmio_t6050),
 	.dapf = apple_isp_dapf_t6050,

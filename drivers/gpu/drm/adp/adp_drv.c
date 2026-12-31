@@ -455,7 +455,7 @@ static const struct drm_crtc_funcs adp_crtc_funcs = {
 	.destroy = drm_crtc_cleanup,
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
-	.reset = drm_atomic_helper_crtc_reset,
+	.atomic_create_state = drm_atomic_helper_crtc_create_state,
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
 	.enable_vblank = adp_crtc_enable_vblank,
@@ -647,8 +647,10 @@ static int adp_drm_bind(struct device *dev)
 		return err;
 
 	err = drm_dev_register(&adp->drm, 0);
-	if (err)
+	if (err) {
+		free_irq(adp->fe_irq, adp);
 		return err;
+	}
 
 	return 0;
 }

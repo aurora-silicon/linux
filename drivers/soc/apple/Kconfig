@@ -4,10 +4,45 @@ if ARCH_APPLE || COMPILE_TEST
 
 menu "Apple SoC drivers"
 
+#
+# What the M3 MacBook Air needs only on macOS 26.6.2 firmware. Firmware 27.2 on
+# the same machines does not use it. To retire it, delete the option together
+# with:
+#
+#  - the objects, device trees and Kconfig entries that depend on it;
+#  - code under dcp_is_ext26() and DCP_FIRMWARE_V_26_6 in drivers/gpu/drm/apple
+#    (not DCP_FIRMWARE_V_26_6_DESKTOP, which is M4), the ext26 fields,
+#    iomfb_ext26.inc, dcpext26-wire.h, dcpext26-lifecycle.h and j613-25g83.h;
+#  - linux/soc/apple/j613-display.h and its callers in drivers/usb/typec (mux.c
+#    and tipd/core.c) and apple_drv.c: its stubs keep them building unnoticed;
+#  - the apple,j613-25g83-pmp-report support in pmp-report.c, and Profile::Extended
+#    in drivers/gpu/drm/asahi/m3: both are built without the option too, unused;
+#  - the 25G83 device tree bindings, and the tests of all this in tools/asahi.
+#
+# Two checks do not depend on the option and stay on without it. The 25G83 check
+# in display-gate.c only refuses such a machine. j613_26_6_2() in the SEP driver
+# follows the OS firmware version and guards the shared xART store.
+#
+config APPLE_T8122_FW26
+	bool "M3 MacBook Air support for macOS 26.6.2 firmware"
+	depends on OF
+	default y
+	help
+	  Support the M3 MacBook Air while its firmware is still macOS 26.6.2.
+	  On J613: the built-in and external displays, the PMP sensors and
+	  the GPU. On J615, by an explicit boot option: the built-in display
+	  and the PMP sensors.
+
+	  Without it, such a machine keeps the boot framebuffer and has no
+	  GPU until its firmware is updated to 27.2. Machines already on 27.2
+	  and all other Macs are not affected.
+
+	  If unsure, say Y.
+
 config APPLE_J613_DISPLAY_SYNC
 	bool
 	default y
-	depends on OF
+	depends on APPLE_T8122_FW26
 	help
 	  Built-in arbitration between the J613 display handoff and USB PD.
 	  State survives an absent, failed or later-loaded display module.
@@ -98,36 +133,10 @@ config APPLE_MAILBOX
 
 	  Say Y here if you have an Apple SoC.
 
-config APPLE_MCC_BOOT_DMA
-	bool
-
-config APPLE_MCC
-	tristate "Apple T8140, T6040 and T6050 system level cache"
-	select APPLE_MCC_BOOT_DMA
-	depends on ARCH_APPLE || COMPILE_TEST
-	depends on OF
-	default ARCH_APPLE
-	help
-	  The boot firmware of the Apple T8140, T6040 and T6050 SoCs enables
-	  the system level cache without letting it allocate. This driver
-	  allows allocation once the devices that took over DMA from the
-	  bootloader are bound.
-
-	  Say 'y' or 'm' here if you have an Apple T8140, T6040 or T6050 SoC.
-
-config APPLE_MCC_KUNIT_TEST
-	bool "KUnit tests for Apple MCC allocation and unwind" if !KUNIT_ALL_TESTS
-	depends on APPLE_MCC=y && KUNIT=y
-	default KUNIT_ALL_TESTS
-	help
-	  Test allocation failure after a plane has been enabled, and cache
-	  handoff on shutdown, using simulated registers. Verify that failure
-	  also cleans up the plane whose state is uncertain. These tests do not
-	  access physical hardware and are only useful for kernel developers.
-
 config APPLE_PMGR_MISC
 	tristate "Apple SoC PMGR miscellaneous support"
 	depends on PM
+	select APPLE_DISPLAY_OPS
 	select INTERCONNECT
 	help
 	  The PMGR block in Apple SoCs provides high-level power state
@@ -157,16 +166,6 @@ config APPLE_PMGR_FABRIC_KUNIT_TEST
 	  tree lookup of the governor's bandwidth voters, on simulated
 	  registers and a test device tree fragment. No hardware is accessed;
 	  only useful for kernel developers.
-
-config APPLE_CLUSTER_PWRGATE
-	bool "Apple SoC CPU cluster power gates"
-	depends on OF
-	default ARCH_APPLE
-	help
-	  Sets the power-gate enable of each CPU cluster the device tree
-	  lists, early in boot. Without it, a core that the boot loader
-	  started and PMGR never powered on, such as the boot CPU, only
-	  clock-gates in WFI.
 
 config APPLE_SOC_SLEEP
 	bool "Apple SoC system sleep at EL2"
@@ -293,6 +292,23 @@ config APPLE_SART_KUNIT_TEST
 	  not whole pages and of the bootloader's entries, and what a
 	  firmware-driven sleep saves, restores and refuses. The tests touch
 	  no hardware.
+
+	  If unsure, say N.
+
+config APPLE_DISPLAY_OPS
+	tristate
+
+config APPLE_DISPLAY_OPS_KUNIT_TEST
+	bool "KUnit tests for the Apple display provider operations" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y
+	depends on APPLE_DISPLAY_OPS=y
+	default KUNIT_ALL_TESTS
+	help
+	  Test how the Apple display driver finds the operations of the
+	  display crossbar, the DP PHYs and the PMGR fabric control: without
+	  a provider, with one, and while a provider's module unloads during
+	  a call. Also check that the built-in providers registered. The
+	  tests touch no hardware.
 
 	  If unsure, say N.
 
@@ -426,6 +442,22 @@ config APPLE_SEP
 
 	  Say Y here if you have an Apple silicon Mac.
 
+config APPLE_SEP_XART_APFS
+	bool "In-kernel APFS extent resolution for Apple SEP"
+	depends on APPLE_SEP
+	default y
+	help
+	  Locate the xART gigalocker (.gl) extent and factory Touch ID sensor
+	  records directly from the iBoot System Container using the driver's
+	  narrow, read-only APFS metadata parser.
+
+	  When disabled, in-kernel APFS parsing is omitted and opening the xART
+	  store fails closed with -EOPNOTSUPP. Because the driver has no
+	  external xART extent source yet, disabling this option causes
+	  apple_sep probe to fail (disabling Touch ID, hwrng, and trusted keys).
+
+	  Say Y here on Apple silicon Macs.
+
 config APPLE_SEP_KUNIT_TEST
 	bool "KUnit tests for the Apple SEP driver" if !KUNIT_ALL_TESTS
 	depends on APPLE_SEP && KUNIT
@@ -486,11 +518,12 @@ config APPLE_T8132_PLATFORM_HANDOFF
 	depends on OF_DYNAMIC && OF_FLATTREE
 	default y if APPLE_PMP
 	help
-	  Supply missing cache and PMC descriptions, and the J713 board's PMGR
-	  availability/ownership policy, for the original loader tree before devices
-	  are populated. Native memory-controller descriptions take precedence.
-	  Required for that legacy tree to keep inaccessible PMGR domains from
-	  probing; kernels using the complete J713 DT do not require this adapter.
+	  Supply missing cache and PMC descriptions, the availability of PMGR
+	  domains that state none, and which domains belong to the firmware,
+	  before devices are populated.
+	  Native memory-controller descriptions take precedence. Required for
+	  such trees to keep inaccessible PMGR domains from probing; a tree that
+	  describes all of this does not require this adapter.
 
 config APPLE_T8132_PLATFORM_KUNIT_TEST
 	tristate "KUnit tests for T8132 platform descriptions" if !KUNIT_ALL_TESTS
@@ -498,7 +531,7 @@ config APPLE_T8132_PLATFORM_KUNIT_TEST
 	default KUNIT_ALL_TESTS
 	help
 	  Check live OF descriptions after the compatibility initcall runs.
-	  Tests require a J713 description; a QEMU fixture can supply a legacy
+	  Tests require a T8132 description; a QEMU fixture can supply a legacy
 	  tree without enabling any Apple hardware drivers. These tests only
 	  read metadata and never access the described MMIO resources.
 
@@ -555,6 +588,18 @@ config APPLE_AURA_HIBERNATE
 	  running boot loader. The refusal is part of the hibernation
 	  support of these machines, so the option cannot be turned off.
 
+config APPLE_AURA_HIBERNATE_KUNIT_TEST
+	bool "KUnit tests for the ranges kept out of a hibernation image" if !KUNIT_ALL_TESTS
+	depends on APPLE_AURA_HIBERNATE && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Tests which reserved memory ranges are kept out of the hibernation
+	  image on Apple SoCs under aura: ranges a device or the hypervisor
+	  owns stay out, ranges the kernel uses as ordinary memory go in.
+	  The tests need no Apple hardware.
+
+	  If unsure, say N.
+
 config APPLE_DISPLAY_GATE
 	bool "Apple internal display enable gate"
 	depends on ARCH_APPLE || (COMPILE_TEST && KUNIT)
@@ -588,6 +633,9 @@ config APPLE_DISPLAY_GATE
 	  driver starts its firmware only after this native display is up, so
 	  a native display that is not handed over or does not come up also
 	  keeps the GPU off for that boot.
+
+	  T6034 (M3 Max with 14 CPU cores) is served the same way, for the
+	  internal display on 27.2 firmware only.
 
 	  On T6041 (M4 Pro) device trees it enables the internal display nodes
 	  only when the boot loader has handed the running display coprocessor
