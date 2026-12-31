@@ -538,7 +538,7 @@ impl SlotEntry {
     pub(crate) fn for_test(slot: Arc<StampSlot>, aux_qid: u32) -> Self {
         Self {
             slot, m5_compute: false, user_stamp_cpu: 0, asid: 0, aux_qid, reg_gen: 0,
-            watch: None, tiling_seen: 0, head: HeadWatch::default(),
+            watch: None, tiling_seen: 0, head: HeadWatch::default(), classic_wait: ClassicWait::default(),
         }
     }
 }
