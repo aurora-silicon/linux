@@ -197,7 +197,8 @@ impl Queue {
         let c_head_before = pipe.head;
         let mut c_head = c_head_before;
         if let Some((fs_fw_stamp_va, fs_target, fs_ev, fs_had_initbm)) = prior_render_bar {
-            let hold = classic_fs_compute_hold(fs_had_initbm, self.fw.classic_initbm_in_flight());
+            let _ = classic_fs_compute_hold(fs_had_initbm, self.fw.classic_initbm_in_flight());
+            let hold = true;
             // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
             unsafe {
                 push_classic_barrier(
