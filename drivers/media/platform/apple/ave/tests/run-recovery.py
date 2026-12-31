@@ -54,6 +54,8 @@ def main():
         code += '#define TEST_AVE_DUAL_ENGINE 1\n'
     if 'input_mem[2]' in header:
         code += '#define TEST_AVE_MPLANE 1\n'
+    if 'pm_held;' in header:
+        code += '#define TEST_AVE_SESSION_PM 1\n'
     code += source(recovery)
     for name in ('AVE_MAX_SLOTS', 'AVE_MAX_REFS', 'AVE_TILE_BUFS',
                  'AVE_ENTROPY_SETS', 'AVE_NEIGHBOUR_SETS', 'AVE_MAX_SESSIONS',
@@ -136,6 +138,15 @@ def main():
             if args.ref and name == 'ave_session_quiesce' and 'ave_session_quiesce(' not in text:
                 continue
             code += function(text, name)
+    # The boundary replaces ave_v4l2_suspend(); test the driver's own as well.
+    # Older drivers restart the coprocessor through other helpers.
+    v4l2 = (src / 'ave-v4l2.c').read_text()
+    if not args.ref or 'ave_session_cycled(' in v4l2:
+        code += '#define TEST_AVE_OWN_SUSPEND 1\n'
+        code += function(v4l2, 'ave_v4l2_suspend').replace(
+            'void ave_v4l2_suspend(', 'static void driver_v4l2_suspend(')
+        code += function(v4l2, 'ave_session_reopen').replace(
+            'int ave_session_reopen(', 'static int driver_session_reopen(')
     if has_data_alias_helper:
         code += '#define TEST_AVE_DATA_ALIAS_HELPER 1\n'
     code += (here / 'recovery-test.c').read_text()
