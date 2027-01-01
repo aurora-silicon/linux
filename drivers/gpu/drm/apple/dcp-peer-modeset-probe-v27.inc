@@ -43,29 +43,12 @@ static int dcp_peer_probe_power(struct apple_dcp *dcp, struct apple_dcp *peer,
 static void dcp_peer_sync_retired_v27(struct apple_dcp *dcp,
 				      struct apple_dcp *peer)
 {
-	u32 retired[IOMFB_DROPPED_MAX];
-	unsigned int i, count;
-	bool has_aborted;
-	u32 aborted_id;
+	struct dcp_present_state_h17p owner;
 
-	scoped_guard(mutex, &dcp->iomfb.lock) {
-		count = dcp->present_state_h17p.nr_retired;
-		for (i = 0; i < count && i < IOMFB_DROPPED_MAX; i++)
-			retired[i] = dcp->present_state_h17p.retired[i];
-		has_aborted = dcp->present_state_h17p.has_last_aborted;
-		aborted_id = dcp->present_state_h17p.last_aborted;
-	}
-	if (!count && !has_aborted)
-		return;
-	scoped_guard(mutex, &peer->iomfb.lock) {
-		for (i = 0; i < count && i < IOMFB_DROPPED_MAX; i++)
-			dcp_present_record_retired_h17p(&peer->present_state_h17p,
-							retired[i]);
-		if (has_aborted) {
-			peer->present_state_h17p.has_last_aborted = true;
-			peer->present_state_h17p.last_aborted = aborted_id;
-		}
-	}
+	scoped_guard(mutex, &dcp->iomfb.lock)
+		owner = dcp->present_state_h17p;
+	guard(mutex)(&peer->iomfb.lock);
+	dcp_present_record_peer_h17p(&peer->present_state_h17p, &owner);
 }
 
 static int dcp_peer_probe_quiesce(struct apple_dcp *dcp, struct apple_dcp *peer,

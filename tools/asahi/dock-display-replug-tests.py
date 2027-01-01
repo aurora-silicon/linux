@@ -55,7 +55,8 @@ FABRIC = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text()
 
 SOURCES = {'dcp': DCP, 'iomfb': IOMFB, 'h17p': H17P, 'fabric': FABRIC}
 FUNCTIONS = [
-    ('fabric', 'dcp_is_typec_output'), ('h17p', 'dcp_present_retire_h17p'),
+    ('fabric', 'dcp_is_typec_output'),
+    ('h17p', 'dcp_present_record_retired_h17p'), ('h17p', 'dcp_present_retire_h17p'),
     ('iomfb', 'iomfb_uses_queue'), ('iomfb', 'iomfb_present_begun_h17p'),
     ('dcp', 'dcp_swap_watchdog_arm'), ('dcp', 'dcp_swap_watchdog_keep'),
     ('dcp', 'dcp_swap_watchdog_cancel'), ('dcp', 'dcp_swap_watchdog_complete'),
@@ -133,6 +134,7 @@ PRE = r'''
 #include <string.h>
 typedef uint64_t u64;
 typedef uint32_t u32;
+typedef int32_t s32;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define KUNIT_STATIC_STUB_REDIRECT(...) do { } while (0)
@@ -146,7 +148,6 @@ static unsigned long jiffies;
 static unsigned long msecs_to_jiffies(unsigned int ms) { return ms; }
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 #define xchg(p, v) ({ __typeof__(*(p)) __o = *(p); *(p) = (v); __o; })
-#define IOMFB_DROPPED_MAX 4
 
 /* Locks, with what another thread holding or waiting for one does. */
 struct mutex { int held; void (*before)(void); void (*after)(void); };
@@ -201,11 +202,10 @@ struct apple_crtc { int unused; };
 struct dcp_present_state_h17p {
 	bool pending, accepted;
 	u32 swap_id;
-	unsigned int nr_retired;
-	u32 retired[IOMFB_DROPPED_MAX];
+	bool has_retired;
+	u32 first_retired, last_retired;
 	u64 attachment;
 };
-enum iomfb_retire_result { IOMFB_RETIRE_NONE, IOMFB_RETIRE_FULL, IOMFB_RETIRE_DONE };
 struct iomfb_scanout_h17p { int link; };
 struct apple_dcp {
 	void *dev;
