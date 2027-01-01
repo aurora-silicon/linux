@@ -5,27 +5,33 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
+  arm16k:
     strategy:
       fail-fast: false
-      matrix: {kind: [plain]}
+      matrix: {kind: [fixed, unfixed]}
     runs-on: do-aurora-x64-16x32
     timeout-minutes: 60
+    env: {ARCH: arm64, CROSS_COMPILE: aarch64-linux-gnu-}
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false, fetch-depth: 1}
+      - if: matrix.kind == 'unfixed'
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/aurora-silicon/linux/5b56066ed4d8189c22208f9006c6eade9469cfc8/mm/page_io.c" -o mm/page_io.c
       - run: |
+          grep -c "Drop the old copy" mm/page_io.c | tee /tmp/has || true
+          test "$(cat /tmp/has)" = "${{ matrix.kind == 'fixed' && '1' || '0' }}"
+          git diff --stat
           bash scripts/ci/apple-apt-update.sh
-          sudo apt-get install -y -o Acquire::Retries=3 bc bison flex gcc libelf-dev libssl-dev make
+          sudo apt-get install -y -o Acquire::Retries=3 bc bison flex gcc gcc-aarch64-linux-gnu libelf-dev libssl-dev make
       - name: Config
         run: |
-          make -s x86_64_defconfig kvm_guest.config
-          on="DETECT_HUNG_TASK PSI SWAP ZSWAP ZSMALLOC ZRAM ZRAM_BACKEND_LZO ZRAM_BACKEND_ZSTD ZRAM_BACKEND_LZ4 ZRAM_MULTI_COMP ZRAM_WRITEBACK ZRAM_TRACK_ENTRY_ACTIME CRYPTO_LZO CRYPTO_ZSTD CRYPTO_LZ4 CRYPTO_XTS CRYPTO_AES CRYPTO_AES_NI_INTEL CRYPTO_ESSIV CRYPTO_SHA256 CRYPTO_USER_API_SKCIPHER CRYPTO_USER_API_HASH MD BLK_DEV_DM DM_CRYPT BLK_DEV_LOOP VIRTIO_BLK VIRTIO_PCI EXT4_FS BTRFS_FS TMPFS DEVTMPFS DEVTMPFS_MOUNT NET_9P NET_9P_VIRTIO 9P_FS 9P_FS_POSIX_ACL LRU_GEN SERIAL_8250_CONSOLE RD_ZSTD MAGIC_SYSRQ HZ_1000 TMPFS_XATTR USER_NS"
-          ./scripts/config $(printf -- '-e %s ' $on) -d LRU_GEN_ENABLED -d WERROR -d KASAN -d PROVE_LOCKING --set-val DEFAULT_HUNG_TASK_TIMEOUT 30 -d DEBUG_INFO_BTF --set-val FRAME_WARN 0
+          make -s defconfig
+          on="ARM64_16K_PAGES SWAP ZSWAP ZSMALLOC ZRAM ZRAM_BACKEND_LZO ZRAM_BACKEND_ZSTD CRYPTO_LZO CRYPTO_ZSTD VIRTIO_BLK VIRTIO_PCI DEVTMPFS DEBUG_FS PSI DETECT_HUNG_TASK SERIAL_AMBA_PL011_CONSOLE"
+          ./scripts/config -d ARM64_4K_PAGES $(printf -- '-e %s ' $on) -d WERROR -d DEBUG_INFO_BTF -e DEBUG_INFO_NONE
           make -s olddefconfig
-          for o in $on; do grep -q "^CONFIG_$o=y" .config || echo "NOT BUILT IN: $o"; done
-          ! for o in ZSWAP ZRAM ZRAM_MULTI_COMP DM_CRYPT BLK_DEV_LOOP BTRFS_FS EXT4_FS NET_9P_VIRTIO 9P_FS PSI VIRTIO_BLK; do grep -q "^CONFIG_$o=y" .config || echo "$o"; done | grep .
-      - run: make -j"$(nproc)" -s bzImage
-      - run: mkdir out && cp arch/x86/boot/bzImage .config System.map out/ && mv out/.config out/config
+          ! for o in $on; do grep -q "^CONFIG_$o=y" .config || echo "$o"; done | grep .
+      - run: make -j"$(nproc)" -s Image
+      - run: mkdir out && cp arch/arm64/boot/Image .config System.map mm/page_io.c out/ && mv out/.config out/config
       - uses: actions/upload-artifact@v4
-        with: {name: '${{ matrix.kind }}-x86', path: out, retention-days: 7}
+        with: {name: '${{ matrix.kind }}-arm16k', path: out, retention-days: 7}
