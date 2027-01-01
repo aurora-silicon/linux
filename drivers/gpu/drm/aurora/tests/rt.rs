@@ -232,8 +232,8 @@ mod suite {
     }
 
     /// The render encoder puts these words into the stage's own registers, between the brackets
-    /// 0x17e1 and 0x17d9. The fragment stage's closing one is right before 0x01731, where the
-    /// checkpoint index points; no other register moves, and the other stage does not change.
+    /// 0x17e1 and 0x17d9. The fragment stage's closing one is right before 0x01731, the last
+    /// write of the list's first part; no other register moves, and the other stage does not change.
     #[test]
     fn test_m5_render_ray_words_and_order() {
         const TA_TBL: [u32; 6] = [0x1a099, 0x1a0a1, 0x1a069, 0x1a071, 0x1a0c9, 0x1a0d1];
@@ -266,7 +266,7 @@ mod suite {
                             .eq(plain.iter().map(|r| r.0)),
                         on || rq.iter().eq(plain.iter()));
             }
-            eqs!(at(&fs_rq, 0x1731) => Some(usize::from(rd16(&fs, 0x80))));
+            eqs!(at(&fs_rq, 0x1731).map(|i| i + 1) => Some(usize::from(rd16(&fs, 0x80))));
             if vertex {
                 check_rt_tbl(&ta_rq, TA_TBL, stage.tables.m5_words());
                 check_rt_regs(&ta_rq, &[
