@@ -2357,8 +2357,95 @@ static void dcp_ext_idle_fixed_phy_balance(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
 }
 
+static void dcp_firmware_j313_brightness_cap(struct kunit *test)
+{
+	static const char j313_compat[] = "apple,panel-j313\0apple,panel";
+	static const char j293_compat[] = "apple,panel-j293\0apple,panel";
+	struct property j313_prop = {
+		.name = "compatible",
+		.length = sizeof(j313_compat),
+		.value = (void *)j313_compat,
+	};
+	struct property j293_prop = {
+		.name = "compatible",
+		.length = sizeof(j293_compat),
+		.value = (void *)j293_compat,
+	};
+	struct device_node j313_np = { .properties = &j313_prop };
+	struct device_node j293_np = { .properties = &j293_prop };
+	struct device dev = { .init_name = "dcp-j313-cap-test" };
+	struct dcp_panel_identity *identity =
+		kunit_kzalloc(test, sizeof(*identity), GFP_KERNEL);
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	static const enum dcp_firmware_version capped_fws[] = {
+		DCP_FIRMWARE_V_12_3,
+		DCP_FIRMWARE_V_13_5,
+		DCP_FIRMWARE_V_14_7_TEMPLATE,
+	};
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, identity);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+
+	/* Pre-27 firmware retains the 394-nit cap on J313. */
+	for (i = 0; i < ARRAY_SIZE(capped_fws); i++) {
+		dcp->fw_compat = capped_fws[i];
+		dcp->panel_identity = NULL;
+		dcp->brightness.maximum = 420;
+		dcp->brightness.nits = 410;
+		dcp_panel_apply_j313_cap(dcp, &j313_np);
+		KUNIT_EXPECT_EQ(test, dcp->brightness.maximum, DCP_J313_MAX_NITS);
+		KUNIT_EXPECT_EQ(test, dcp->brightness.nits, (int)DCP_J313_MAX_NITS);
+	}
+
+	/* Firmware 27.x preserves the DT 420-nit maximum on J313. */
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->panel_identity = NULL;
+	dcp->brightness.maximum = 420;
+	dcp->brightness.nits = 410;
+	dcp_panel_apply_j313_cap(dcp, &j313_np);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.maximum, 420U);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.nits, 410);
+
+	/* Panel identity match obeys the same firmware gate. */
+	strscpy(identity->metadata.name, "J313", sizeof(identity->metadata.name));
+	dcp->panel_identity = identity;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->brightness.maximum = 420;
+	dcp->brightness.nits = 420;
+	dcp_panel_apply_j313_cap(dcp, NULL);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.maximum, DCP_J313_MAX_NITS);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.nits, (int)DCP_J313_MAX_NITS);
+
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->brightness.maximum = 420;
+	dcp->brightness.nits = 420;
+	dcp_panel_apply_j313_cap(dcp, NULL);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.maximum, 420U);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.nits, 420);
+
+	/* Other panels keep their DT maximum on all firmware versions. */
+	dcp->panel_identity = NULL;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->brightness.maximum = 525;
+	dcp->brightness.nits = 500;
+	dcp_panel_apply_j313_cap(dcp, &j293_np);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.maximum, 525U);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.nits, 500);
+
+	/* A J313 panel already at or below 394 nits is left untouched. */
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->brightness.maximum = 300;
+	dcp->brightness.nits = 250;
+	dcp_panel_apply_j313_cap(dcp, &j313_np);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.maximum, 300U);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.nits, 250);
+}
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
+	KUNIT_CASE(dcp_firmware_j313_brightness_cap),
 	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
 	KUNIT_CASE(dcp_firmware_27_method_admission),
 	KUNIT_CASE(dcp_firmware_27_empty_clock_table),
