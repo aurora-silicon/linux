@@ -233,5 +233,51 @@ class ResultCheck(unittest.TestCase):
                     self.assertEqual(rc, expected_rc, buf.getvalue())
 
 
+class HeaderSelection(unittest.TestCase):
+    def mentioned(self, files):
+        mod = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            for name, text in files.items():
+                f = root / name
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(text)
+            subprocess.run(['git', 'add', '--all'], cwd=root, check=True)
+            cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                with mock.patch.object(mod, 'open', wraps=open, create=True) as reader:
+                    found = mod.mentioned_headers()
+                reads = [call.args[0] for call in reader.call_args_list]
+            finally:
+                os.chdir(cwd)
+        return mod, found, reads
+
+    def test_shared_sources_are_read_once(self):
+        shared = 'drivers/mfd/macsmc-fixture.c'
+        other = 'drivers/mfd/macsmc-other.c'
+        unrelated = 'drivers/fixture-other.c'
+        mod, found, reads = self.mentioned({
+            shared: '#include <linux/shared.h>\n#include <linux/a.h>\n',
+            other: '#include <linux/shared.h>\n',
+            unrelated: '#include <linux/unrelated.h>\n',
+        })
+        owners = [s[0] for s in mod.SUITES if mod.match(shared, s[3])]
+        self.assertGreater(len(owners), 1)
+        self.assertEqual(sorted(reads), sorted([shared, other]))
+        for suite in found:
+            expected = 'linux/a.h\nlinux/shared.h' if suite in owners else ''
+            self.assertEqual(found[suite], expected, suite)
+
+    def test_tracked_names_with_spaces_and_unicode(self):
+        src = 'drivers/gpu/drm/apple/file with space-é.c'
+        mod, found, reads = self.mentioned({src: '#include <linux/fixture.h>\n'})
+        owners = [s[0] for s in mod.SUITES if mod.match(src, s[3])]
+        self.assertGreater(len(owners), 1)
+        self.assertEqual(reads, [src])
+        self.assertEqual([s for s, text in found.items() if text == 'linux/fixture.h'], owners)
+
+
 if __name__ == '__main__':
     unittest.main()
