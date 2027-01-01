@@ -13,7 +13,7 @@ DRIVER = ROOT / 'drivers/net/wireless/broadcom/brcm80211/brcmfmac'
 
 
 def function(source, name):
-    match = re.search(r'^static int ' + name + r'\([^;]*?\)\s*\{', source, re.M)
+    match = re.search(r'^static (?:int|bool) ' + name + r'\([^;]*?\)\s*\{', source, re.M)
     if not match:
         raise ValueError('Missing function ' + name)
     end = source.index('{', match.start()) + 1
@@ -48,6 +48,13 @@ typedef uint8_t u8; typedef uint32_t u32; typedef uint32_t __be32;
 #define setbit(a, i) (((u8 *)(a))[(i) / 8] |= 1 << ((i) % 8))
 #define test_bit(n, p) ((*(p) >> (n)) & 1)
 #define bphy_err(d, ...) ((void)(d))
+#define ETH_ALEN 6
+struct list_head { struct list_head *next; };
+#define list_for_each_entry(pos, head, member) \
+	for (struct list_head *at = (head)->next; \
+	     at != (head) && (pos = (void *)((char *)at - offsetof(__typeof__(*pos), member)), 1); at = at->next)
+static bool is_zero_ether_addr(const u8 *a) { return !memcmp(a, (u8[ETH_ALEN]){ 0 }, ETH_ALEN); }
+static bool ether_addr_equal(const u8 *a, const u8 *b) { return !memcmp(a, b, ETH_ALEN); }
 enum { BRCMF_VIF_STATUS_CONNECTING, BRCMF_VIF_STATUS_CONNECTED };
 enum { BRCMF_C_GET_PM, BRCMF_C_SET_PM };
 enum { PM_FAST = 2 };
@@ -61,18 +68,23 @@ struct cfg80211_wowlan { bool magic_pkt; };
 struct brcmf_bus { int dummy; };
 struct brcmf_fweh_info { size_t event_mask_len; };
 struct brcmf_pub { struct brcmf_fweh_info *fweh; struct brcmf_bus *bus_if; };
-struct brcmf_cfg80211_profile { bool roam_unkeyed; };
-struct brcmf_cfg80211_vif { struct brcmf_cfg80211_profile profile; unsigned long sme_state; };
+struct brcmf_cfg80211_profile { u8 bssid[ETH_ALEN], link_bssid[ETH_ALEN]; bool link_keyed, roam_unkeyed; };
+struct brcmf_cfg80211_vif { struct brcmf_cfg80211_profile profile; unsigned long sme_state; struct list_head list; };
 struct brcmf_if { struct brcmf_cfg80211_vif *vif; void *ndev; };
 struct brcmf_cfg80211_wowl {
 	bool active, lpas;
 	u32 pre_pmmode, pre_arp_ol, pre_arpoe, pre_ndoe, pre_nolinkup, pre_pkt_filter_mode;
 	u8 *lpas_event_mask; size_t lpas_event_mask_len;
 };
-struct brcmf_cfg80211_info { struct wiphy *wiphy; struct brcmf_pub *pub; struct brcmf_cfg80211_wowl wowl; };
+struct brcmf_cfg80211_info {
+	struct wiphy *wiphy; struct brcmf_pub *pub; struct brcmf_cfg80211_wowl wowl; struct list_head vif_list;
+};
 
 /* The firmware's side: its event mask, and whether it has the event_msgs_ext request. */
 static u8 fw_mask[MASK_LEN]; static bool fw_ext;
+/* Events the driver has not handled yet. With late_event one comes in while the firmware takes a new mask. */
+static bool event_queued, late_event;
+static bool brcmf_fweh_idle(struct brcmf_pub *p) { (void)p; return !event_queued; }
 
 static bool brcmf_feat_is_enabled(struct brcmf_if *i, enum brcmf_feat_id f) { (void)i; (void)f; return fw_ext; }
 static int brcmf_fil_iovar_data_get(struct brcmf_if *i, const char *name, void *data, u32 len)
@@ -89,6 +101,7 @@ static int brcmf_fil_iovar_data_set(struct brcmf_if *i, const char *name, const 
 	const struct brcmf_eventmsgs_ext_le *m = data;
 
 	(void)i; assert(!strcmp(name, fw_ext ? "event_msgs_ext" : "event_msgs"));
+	event_queued |= late_event;
 	if (!fw_ext) { assert(len == MASK_LEN); memcpy(fw_mask, data, len); return 0; }
 	assert(len == sizeof(*m) + MASK_LEN && m->command == EVENTMSGS_SET_MASK && m->len == MASK_LEN);
 	memcpy(fw_mask, m->mask, MASK_LEN); return 0;
@@ -100,9 +113,7 @@ static int brcmf_fil_iovar_int_set(struct brcmf_if *i, const char *n, u32 v) { (
 static int brcmf_fil_cmd_int_get(struct brcmf_if *i, u32 c, u32 *v) { (void)i; (void)c; *v = 0; return 0; }
 static int brcmf_fil_cmd_int_set(struct brcmf_if *i, u32 c, u32 v) { (void)i; (void)c; (void)v; return 0; }
 static bool brcmf_is_apmode_operating(struct wiphy *w) { (void)w; return false; }
-static struct brcmf_cfg80211_vif vif;
-static bool brcmf_get_vif_state_any(struct brcmf_cfg80211_info *c, unsigned long state)
-{ (void)c; return test_bit(state, &vif.sme_state); }
+static struct brcmf_cfg80211_vif vif, other;
 static int brcmf_configure_arp_nd_offload(struct brcmf_if *i, bool on) { (void)i; (void)on; return 0; }
 static void brcmf_bus_wowl_config(struct brcmf_bus *b, bool on) { (void)b; (void)on; }
 static int brcmf_lpas_own_ip4(void *n, __be32 *a, int max) { (void)n; (void)a; (void)max; return 0; }
@@ -130,7 +141,7 @@ static void print_events(const char *when)
 	printf("\n");
 }
 
-/* argv: <has event_msgs_ext> <handshake that is still needed> <events that are on while awake> */
+/* argv: <has event_msgs_ext> <what the sleep starts in> <events that are on while awake> */
 int main(int argc, char **argv)
 {
 	struct brcmf_fweh_info fweh = { .event_mask_len = MASK_LEN };
@@ -140,15 +151,30 @@ int main(int argc, char **argv)
 	struct brcmf_if ifp = { .vif = &vif };
 	struct brcmf_cfg80211_info cfg = { .wiphy = &wiphy, .pub = &pub };
 	struct cfg80211_wowlan trig = { .magic_pkt = true };
+	const u8 here[ETH_ALEN] = { 2, 1 }, there[ETH_ALEN] = { 2, 2 };
+	const char *in = argv[2];
 
 	fw_ext = atoi(argv[1]);
+	cfg.vif_list.next = &vif.list; vif.list.next = &other.list; other.list.next = &cfg.vif_list;
+	/* Joined, as the link event and the join leave it: no key renewal yet. */
 	vif.sme_state = 1 << BRCMF_VIF_STATUS_CONNECTED;
-	if (!strcmp(argv[2], "join"))
+	memcpy(vif.profile.bssid, here, ETH_ALEN);
+	memcpy(vif.profile.link_bssid, here, ETH_ALEN);
+	vif.profile.link_keyed = !strcmp(in, "renewed");
+	if (!strcmp(in, "join"))
 		vif.sme_state |= 1 << BRCMF_VIF_STATUS_CONNECTING;
-	vif.profile.roam_unkeyed = !strcmp(argv[2], "roam");
+	if (!strcmp(in, "other-join"))
+		other.sme_state = 1 << BRCMF_VIF_STATUS_CONNECTING;
+	if (!strcmp(in, "roam-linked"))
+		memcpy(vif.profile.link_bssid, there, ETH_ALEN);
+	vif.profile.roam_unkeyed = !strcmp(in, "roam");
+	other.profile.roam_unkeyed = !strcmp(in, "other-roam");
+	event_queued = !strcmp(in, "event-queued");
+	late_event = !strcmp(in, "event-late");
 	for (int i = 3; i < argc; i++)
 		setbit(fw_mask, atoi(argv[i]));
 	assert(!brcmf_configure_lpas(&cfg, &ifp, &trig) && cfg.wowl.lpas);
+	late_event = false;
 	print_events("asleep");
 	assert(!brcmf_restore_lpas(&cfg, &ifp) && !cfg.wowl.lpas);
 	print_events("awake");
@@ -157,11 +183,18 @@ int main(int argc, char **argv)
 '''
 
 MUTATIONS = {
-    'renewal-wakes': ('ifp->vif->profile.roam_unkeyed ||', 'true ||'),
-    'roam-forgotten': ('ifp->vif->profile.roam_unkeyed ||', 'false ||'),
-    'join-forgotten': ('brcmf_get_vif_state_any(cfg, BRCMF_VIF_STATUS_CONNECTING)', 'false'),
+    'renewal-wakes': ('!is_zero_ether_addr(profile->link_bssid)', 'true || !is_zero_ether_addr(profile->link_bssid)'),
+    'unkeyed-link-wakes': ('profile->roam_unkeyed)', 'profile->roam_unkeyed || !profile->link_keyed)'),
+    'roam-forgotten': ('profile->roam_unkeyed)', 'false)'),
+    'join-forgotten': ('test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state)', 'false'),
+    'linked-roam-forgotten': ('!ether_addr_equal(profile->link_bssid, profile->bssid)', 'false'),
+    'queue-ignored': ('!brcmf_fweh_idle(cfg->pub)', 'false'),
+    'late-event-ignored': ('!handshake && brcmf_lpas_handshake_pending(cfg)', 'false'),
     'link-loss-forgotten': ('BRCMF_E_DEAUTH_IND)', 'BRCMF_E_DEAUTH)'),
 }
+# What the sleep starts in, and whether it still needs the supplicant event.
+STATES = {'joined': False, 'renewed': False, 'join': True, 'roam': True, 'roam-linked': True,
+          'other-join': True, 'other-roam': True, 'event-queued': True, 'event-late': True}
 
 
 def main():
@@ -175,6 +208,8 @@ def main():
     event = {name: int(val) for name, val in
              re.findall(r'\bBRCMF_ENUM_DEF\((\w+), (\d+)\)', (DRIVER / 'fweh.h').read_text())}
     configure = function(cfg, 'brcmf_configure_lpas')
+    if 'brcmf_lpas_handshake_pending(' in configure:
+        configure = function(cfg, 'brcmf_lpas_handshake_pending') + configure
     if args.mutation:
         old, new = MUTATIONS[args.mutation]
         if configure.count(old) != 1:
@@ -207,15 +242,15 @@ def main():
                         '-fno-sanitize-recover=all', str(source), '-o', str(exe)], check=True)
         fails = []
         for request in ('event_msgs', 'event_msgs_ext'):
-            for handshake in ('none', 'join', 'roam'):
-                name = '%s, handshake: %s' % (request, handshake)
-                done = subprocess.run([str(exe), str(int(request == 'event_msgs_ext')), handshake]
+            for state, needed in STATES.items():
+                name = '%s, %s' % (request, state)
+                done = subprocess.run([str(exe), str(int(request == 'event_msgs_ext')), state]
                                       + [str(e) for e in sorted(awake)], capture_output=True, text=True)
                 if done.returncode:
                     fails.append('%s: exit %d, %s' % (name, done.returncode, done.stderr[:200]))
                     continue
                 got = {line.split()[0]: {int(e) for e in line.split()[1:]} for line in done.stdout.splitlines()}
-                want = {'asleep': link_loss | (set() if handshake == 'none' else {psk_sup}), 'awake': awake}
+                want = {'asleep': link_loss | ({psk_sup} if needed else set()), 'awake': awake}
                 for when in want:
                     if got[when] != want[when]:
                         fails.append('%s, %s: events %s, want %s' % (name, when, sorted(got[when]), sorted(want[when])))

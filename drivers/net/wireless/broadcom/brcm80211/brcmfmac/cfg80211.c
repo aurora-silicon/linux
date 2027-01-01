@@ -5718,6 +5718,31 @@ static int brcmf_restore_lpas(struct brcmf_cfg80211_info *cfg,
 	return ret;
 }
 
+/*
+ * Whether a join or a roam still waits for its handshake. An event that is not
+ * handled yet may be the one that tells, so that counts as waiting too.
+ */
+static bool brcmf_lpas_handshake_pending(struct brcmf_cfg80211_info *cfg)
+{
+	struct brcmf_cfg80211_profile *profile;
+	struct brcmf_cfg80211_vif *vif;
+
+	if (!brcmf_fweh_idle(cfg->pub))
+		return true;
+	list_for_each_entry(vif, &cfg->vif_list, list) {
+		profile = &vif->profile;
+		if (test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state) ||
+		    profile->roam_unkeyed)
+			return true;
+		/* A roam brings its link up before it is reported. */
+		if (test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state) &&
+		    !is_zero_ether_addr(profile->link_bssid) &&
+		    !ether_addr_equal(profile->link_bssid, profile->bssid))
+			return true;
+	}
+	return false;
+}
+
 static int brcmf_configure_lpas(struct brcmf_cfg80211_info *cfg,
 				struct brcmf_if *ifp,
 				struct cfg80211_wowlan *trig)
@@ -5731,6 +5756,7 @@ static int brcmf_configure_lpas(struct brcmf_cfg80211_info *cfg,
 	bool events_changed = false;
 	bool pm_changed = false;
 	bool lpas_attempted = false;
+	bool handshake;
 	__be32 ip4[BRCMF_LPAS_MAX_IP4];
 	int n_ip4, err;
 
@@ -5833,11 +5859,10 @@ static int brcmf_configure_lpas(struct brcmf_cfg80211_info *cfg,
 	/*
 	 * A join or a roam that still waits for its handshake needs the
 	 * supplicant event. Otherwise it only says that the firmware renewed
-	 * its keys, and must not wake the host. Events are still handled up to
-	 * here, so check this last.
+	 * its keys, and must not wake the host.
 	 */
-	if (ifp->vif->profile.roam_unkeyed ||
-	    brcmf_get_vif_state_any(cfg, BRCMF_VIF_STATUS_CONNECTING)) {
+	handshake = brcmf_lpas_handshake_pending(cfg);
+	if (handshake) {
 		err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len,
 						  BRCMF_E_PSK_SUP);
 		if (err)
@@ -5847,6 +5872,17 @@ static int brcmf_configure_lpas(struct brcmf_cfg80211_info *cfg,
 	if (err)
 		goto rollback;
 	events_changed = true;
+
+	/* A roam may have started before the firmware took the new mask. */
+	if (!handshake && brcmf_lpas_handshake_pending(cfg)) {
+		err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len,
+						  BRCMF_E_PSK_SUP);
+		if (err)
+			goto rollback;
+		err = brcmf_lpas_eventmask_set(ifp, sleep_mask, mask_len);
+		if (err)
+			goto rollback;
+	}
 
 	wowl->lpas_event_mask = saved_mask;
 	wowl->lpas_event_mask_len = mask_len;
