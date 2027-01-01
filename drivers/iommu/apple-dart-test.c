@@ -5674,6 +5674,11 @@ static struct {
 	u32 ttbr_3lvl_a;
 	u32 ttbr_3lvl_b;
 	u32 flushed_sids;
+	u32 inv_sids[2];
+	u32 inv_ttbr0[2];
+	u32 inv_ttbr5[2];
+	unsigned int inv_calls;
+	unsigned int tcr_writes;
 	unsigned int violations;
 } apple_dart_test_hib_obs;
 
@@ -5684,6 +5689,17 @@ static bool apple_dart_test_hib_loading_true(void)
 
 static int apple_dart_test_hib_inv_etimedout(struct apple_dart_stream_map *stream_map)
 {
+	struct apple_dart *dart = stream_map->dart;
+	unsigned int idx = apple_dart_test_hib_obs.inv_calls++;
+
+	if (idx < ARRAY_SIZE(apple_dart_test_hib_obs.inv_sids)) {
+		apple_dart_test_hib_obs.inv_sids[idx] =
+			(u32)stream_map->sidmap[0];
+		apple_dart_test_hib_obs.inv_ttbr0[idx] =
+			readl(dart->regs + DART_TTBR(dart, 0, 0));
+		apple_dart_test_hib_obs.inv_ttbr5[idx] =
+			readl(dart->regs + DART_TTBR(dart, 5, 0));
+	}
 	return -ETIMEDOUT;
 }
 
@@ -5698,6 +5714,10 @@ static void apple_dart_test_hib_check_writel(struct apple_dart *dart,
 					     u32 value, u32 offset)
 {
 	unsigned int sid;
+
+	if (offset >= DART_TCR(dart, 0) &&
+	    offset < DART_TCR(dart, dart->num_streams))
+		apple_dart_test_hib_obs.tcr_writes++;
 
 	if (offset == DART_T8110_TLB_CMD &&
 	    FIELD_GET(DART_T8110_TLB_CMD_OP, value) ==
@@ -5975,31 +5995,67 @@ static void apple_dart_test_hib_live_consumer(struct kunit *test)
 			(u32)(BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(5)));
 
 	/*
-	 * A TLB invalidation failure after programming the sink must fail
-	 * closed while keeping hib_sink_parked set so thaw_noirq unparks back
-	 * to the saved stream tables.
+	 * A TLB invalidation failure after programming the sink must roll back
+	 * inline inside freeze_noirq (PM core skips thaw_noirq when
+	 * freeze_noirq fails), restoring saved stream tables, clearing
+	 * hib_sink_parked and hib_parked_sids, and attempting a best-effort
+	 * TLB flush before returning the error.
 	 */
 	orig_hw = dart->hw;
 	hw_fail = *orig_hw;
 	hw_fail.invalidate_tlb = apple_dart_test_hib_inv_etimedout;
 	dart->hw = &hw_fail;
 	apple_dart_test_hib_obs.flushed_sids = 0;
+	apple_dart_test_hib_obs.inv_calls = 0;
 	KUNIT_EXPECT_EQ(test, apple_dart_hib_freeze_noirq(dart->dev),
 			-ETIMEDOUT);
 	dart->hw = orig_hw;
 	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.violations, 0U);
-	KUNIT_EXPECT_TRUE(test, dart->hib_sink_parked);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.inv_calls, 2U);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.inv_sids[0],
+			(u32)(BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(5)));
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.inv_ttbr0[0], sink_4lvl);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.inv_ttbr5[0], sink_3lvl);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.inv_sids[1],
+			(u32)(BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(5)));
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.inv_ttbr0[1], ttbr0_orig);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.inv_ttbr5[1], ttbr5_orig);
+	KUNIT_EXPECT_FALSE(test, dart->hib_sink_parked);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(dart->hib_parked_sids,
+					     dart->num_streams));
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 0, 0)),
-			sink_4lvl);
+			ttbr0_orig);
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), tcr_4l);
+	for (sid = 1; sid <= 3; sid++)
+		KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, sid)),
+				remap0);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 4)),
+			dart->hw->tcr_disabled);
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 5, 0)),
-			sink_3lvl);
+			ttbr5_orig);
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 5)), tcr_3l);
 
+	/*
+	 * Subsequent thaw_noirq is a safe no-op, and apple_dart_resume() sees
+	 * retained state and never resets a live consumer (even without
+	 * retained_mtp_narrowed).
+	 */
 	apple_dart_test_hib_obs.flushed_sids = 0;
+	apple_dart_test_hib_obs.tcr_writes = 0;
 	KUNIT_ASSERT_EQ(test, apple_dart_hib_thaw_noirq(dart->dev), 0);
-	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.violations, 0U);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.flushed_sids, 0U);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.tcr_writes, 0U);
 	KUNIT_EXPECT_FALSE(test, dart->hib_sink_parked);
+
+	dart->retained_mtp_narrow = false;
+	dart->retained_mtp_narrowed = false;
+	apple_dart_test_hib_obs.flushed_sids = 0;
+	apple_dart_test_hib_obs.tcr_writes = 0;
+	KUNIT_ASSERT_EQ(test, apple_dart_resume(dart->dev), 0);
+	dart->retained_mtp_narrow = true;
+	dart->retained_mtp_narrowed = true;
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.violations, 0U);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.tcr_writes, 0U);
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 0, 0)),
 			ttbr0_orig);
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), tcr_4l);
@@ -6009,8 +6065,6 @@ static void apple_dart_test_hib_live_consumer(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 5, 0)),
 			ttbr5_orig);
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 5)), tcr_3l);
-	KUNIT_EXPECT_EQ(test, apple_dart_test_hib_obs.flushed_sids,
-			(u32)(BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(5)));
 
 	/*
 	 * Restore after swsusp_arch_resume(): verify cross-depth (4L sink ->

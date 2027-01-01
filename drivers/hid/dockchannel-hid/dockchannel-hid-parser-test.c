@@ -721,7 +721,7 @@ static void dchid_ring_cold_restore_order_test(struct kunit *test)
 	indices[1] = 0x10;
 	dchid->ring_read = 0x10;
 	dchid->ring_restore_pending = true;
-	KUNIT_EXPECT_EQ(test, dchid_register_ring(dchid), 15);
+	KUNIT_EXPECT_EQ(test, dchid_register_ring(dchid), 0);
 	KUNIT_EXPECT_EQ(test, dchid_comm_stub.count, 3U);
 	KUNIT_EXPECT_EQ(test, dchid_comm_stub.cmds[0], (u8)CMD_REGISTER_RING);
 	KUNIT_EXPECT_TRUE(test, dchid_comm_stub.ring_reg[0]);
@@ -730,7 +730,7 @@ static void dchid_ring_cold_restore_order_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dchid_comm_stub.cmds[2], (u8)CMD_REGISTER_RING);
 	KUNIT_EXPECT_TRUE(test, dchid_comm_stub.ring_reg[2]);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dchid->ring_registered));
-	KUNIT_EXPECT_EQ(test, dchid->ring_error, 15);
+	KUNIT_EXPECT_EQ(test, dchid->ring_error, 0);
 }
 
 static int dchid_stub_cold_restore_state;

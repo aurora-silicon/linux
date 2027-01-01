@@ -10347,6 +10347,27 @@ static void apple_dart_hib_program_stream(struct apple_dart *dart,
 	apple_dart_writel(dart, want_tcr, DART_TCR(dart, sid));
 }
 
+static void apple_dart_hib_unpark_streams(struct apple_dart *dart,
+					  struct apple_dart_stream_map *stream_map)
+{
+	unsigned int sid;
+
+	lockdep_assert_held(&dart->lock);
+
+	dart->hib_sink_parked = false;
+	for_each_set_bit(sid, dart->hib_parked_sids, dart->num_streams) {
+		apple_dart_hib_program_stream(dart, sid, dart->save_tcr[sid],
+					      dart->save_ttbr[sid]);
+		__set_bit(sid, stream_map->sidmap);
+	}
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		if ((dart->save_tcr[sid] & DART_T8110_TCR_REMAP_ENABLE) ||
+		    test_bit(sid, dart->remapped))
+			__set_bit(sid, stream_map->sidmap);
+	}
+	bitmap_zero(dart->hib_parked_sids, dart->num_streams);
+}
+
 static int apple_dart_hib_freeze_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
@@ -10354,15 +10375,19 @@ static int apple_dart_hib_freeze_noirq(struct device *dev)
 	phys_addr_t l0_pa = __pa_symbol(apple_dart_hib_sink_l0);
 	phys_addr_t l1_pa = __pa_symbol(apple_dart_hib_sink_l1);
 	u32 ttbr_3lvl, ttbr_4lvl;
+	bool park = false;
 	unsigned int sid;
 	int ret;
 
 	dart->hib_live_restored = false;
-	if (!apple_dart_hib_is_loading() || !dart->hib_live_consumer ||
-	    bitmap_empty(dart->hib_live_sids, dart->num_streams))
+	if (apple_dart_hib_is_loading()) {
+		scoped_guard(spinlock_irqsave, &dart->lock)
+			park = dart->hib_live_consumer &&
+			       !bitmap_empty(dart->hib_live_sids,
+					     dart->num_streams);
+	}
+	if (!park)
 		return apple_dart_sys_suspend_noirq(dev);
-
-	apple_dart_save_state(dart);
 
 	apple_dart_hib_sink_init(dart->four_level);
 	ttbr_3lvl = dart->hw->ttbr_valid |
@@ -10375,52 +10400,66 @@ static int apple_dart_hib_freeze_noirq(struct device *dev)
 	 * sibling stream on this DART, while keeping remapped streams pointed
 	 * at their parked target and flushing all parked and remapped TLBs.
 	 */
-	bitmap_zero(dart->hib_parked_sids, dart->num_streams);
-	for (sid = 0; sid < dart->num_streams; sid++) {
-		u32 orig_tcr = dart->save_tcr[sid];
+	scoped_guard(spinlock_irqsave, &dart->lock) {
+		apple_dart_save_state(dart);
+		bitmap_zero(dart->hib_parked_sids, dart->num_streams);
+		for (sid = 0; sid < dart->num_streams; sid++) {
+			u32 orig_tcr = dart->save_tcr[sid];
 
-		if (orig_tcr & DART_T8110_TCR_REMAP_ENABLE) {
-			unsigned int dst = FIELD_GET(DART_T8110_TCR_REMAP, orig_tcr);
+			if (orig_tcr & DART_T8110_TCR_REMAP_ENABLE) {
+				unsigned int dst = FIELD_GET(DART_T8110_TCR_REMAP,
+							     orig_tcr);
 
-			__set_bit(sid, stream_map.sidmap);
-			if (test_bit(sid, dart->hib_live_sids) &&
-			    dst < dart->num_streams &&
-			    !(dart->save_tcr[dst] & DART_T8110_TCR_REMAP_ENABLE))
-				__set_bit(dst, dart->hib_parked_sids);
-			continue;
+				__set_bit(sid, stream_map.sidmap);
+				if (test_bit(sid, dart->hib_live_sids) &&
+				    dst < dart->num_streams &&
+				    !(dart->save_tcr[dst] & DART_T8110_TCR_REMAP_ENABLE))
+					__set_bit(dst, dart->hib_parked_sids);
+				continue;
+			}
+			if (test_bit(sid, dart->remapped))
+				__set_bit(sid, stream_map.sidmap);
+			if ((orig_tcr & dart->hw->tcr_enabled) ||
+			    test_bit(sid, dart->hib_live_sids))
+				__set_bit(sid, dart->hib_parked_sids);
 		}
-		if (test_bit(sid, dart->remapped))
+
+		for_each_set_bit(sid, dart->hib_parked_sids, dart->num_streams) {
+			u32 orig_tcr = dart->save_tcr[sid];
+			u32 sink_ttbr[DART_MAX_TTBR] = {};
+			u32 sink_tcr;
+			bool sid_4lvl;
+
+			if (orig_tcr & dart->hw->tcr_enabled)
+				sid_4lvl = dart->four_level &&
+					   (orig_tcr & dart->hw->tcr_4level);
+			else
+				sid_4lvl = dart->four_level;
+
+			sink_ttbr[0] = sid_4lvl ? ttbr_4lvl : ttbr_3lvl;
+			sink_tcr = dart->hw->tcr_enabled |
+				   (sid_4lvl ? dart->hw->tcr_4level : 0);
+			apple_dart_hib_program_stream(dart, sid, sink_tcr,
+						      sink_ttbr);
 			__set_bit(sid, stream_map.sidmap);
-		if ((orig_tcr & dart->hw->tcr_enabled) ||
-		    test_bit(sid, dart->hib_live_sids))
-			__set_bit(sid, dart->hib_parked_sids);
+		}
 	}
 
-	for_each_set_bit(sid, dart->hib_parked_sids, dart->num_streams) {
-		u32 orig_tcr = dart->save_tcr[sid];
-		u32 sink_ttbr[DART_MAX_TTBR] = {};
-		u32 sink_tcr;
-		bool sid_4lvl;
-
-		if (orig_tcr & dart->hw->tcr_enabled)
-			sid_4lvl = dart->four_level &&
-				   (orig_tcr & dart->hw->tcr_4level);
-		else
-			sid_4lvl = dart->four_level;
-
-		sink_ttbr[0] = sid_4lvl ? ttbr_4lvl : ttbr_3lvl;
-		sink_tcr = dart->hw->tcr_enabled |
-			   (sid_4lvl ? dart->hw->tcr_4level : 0);
-		apple_dart_hib_program_stream(dart, sid, sink_tcr, sink_ttbr);
-		__set_bit(sid, stream_map.sidmap);
-	}
-
-	dart->hib_sink_parked = true;
 	ret = dart->hw->invalidate_tlb(&stream_map);
 	if (ret) {
+		/*
+		 * PM core does not add a failed freeze_noirq device to
+		 * dpm_noirq_list, so thaw_noirq will not run; unpark inline.
+		 */
+		bitmap_zero(stream_map.sidmap, dart->num_streams);
+		scoped_guard(spinlock_irqsave, &dart->lock)
+			apple_dart_hib_unpark_streams(dart, &stream_map);
+		(void)dart->hw->invalidate_tlb(&stream_map);
 		dev_err(dev, "hibernation: live consumer sink TLB flush failed: %d\n", ret);
 		return ret;
 	}
+	scoped_guard(spinlock_irqsave, &dart->lock)
+		dart->hib_sink_parked = true;
 	dev_info(dev, "hibernation: parked live consumer stream(s) onto nosave sink\n");
 	return 0;
 }
@@ -10429,24 +10468,17 @@ static int apple_dart_hib_thaw_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 	struct apple_dart_stream_map stream_map = { .dart = dart };
-	unsigned int sid;
+	bool unparked = false;
 	int ret;
 
-	if (!dart->hib_sink_parked)
+	scoped_guard(spinlock_irqsave, &dart->lock) {
+		if (dart->hib_sink_parked) {
+			apple_dart_hib_unpark_streams(dart, &stream_map);
+			unparked = true;
+		}
+	}
+	if (!unparked)
 		return apple_dart_sys_resume_noirq(dev);
-
-	dart->hib_sink_parked = false;
-	for_each_set_bit(sid, dart->hib_parked_sids, dart->num_streams) {
-		apple_dart_hib_program_stream(dart, sid, dart->save_tcr[sid],
-					      dart->save_ttbr[sid]);
-		__set_bit(sid, stream_map.sidmap);
-	}
-	for (sid = 0; sid < dart->num_streams; sid++) {
-		if ((dart->save_tcr[sid] & DART_T8110_TCR_REMAP_ENABLE) ||
-		    test_bit(sid, dart->remapped))
-			__set_bit(sid, stream_map.sidmap);
-	}
-	bitmap_zero(dart->hib_parked_sids, dart->num_streams);
 
 	ret = dart->hw->invalidate_tlb(&stream_map);
 	if (ret)

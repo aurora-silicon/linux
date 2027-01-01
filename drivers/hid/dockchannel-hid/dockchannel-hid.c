@@ -895,6 +895,8 @@ static int dchid_register_ring(struct dockchannel_hid *dchid)
 			WRITE_ONCE(dchid->ring_registered, true);
 			mutex_unlock(&dchid->ring_rx_lock);
 			cmd_ret = dchid_comm_cmd(dchid, &msg, sizeof(msg));
+			if (cmd_ret >= 0)
+				cmd_ret = 0;
 			dchid->ring_error = cmd_ret;
 		}
 		ret = cmd_ret;
@@ -3033,10 +3035,7 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 		if (!dchid->ring)
 			return -ENOMEM;
 	}
-	ret = apple_dart_hib_mark_live_consumer(dev);
-	if (ret)
-		dev_dbg(dev, "could not mark DART as live hibernation consumer: %d\n",
-			ret);
+
 	/*
 	 * Freeze interface creation across system sleep so the HID devices
 	 * stay stable while the suspend and resume callbacks walk them.
@@ -3051,6 +3050,11 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 		destroy_workqueue(dchid->new_iface_wq);
 		return -EIO;
 	}
+
+	ret = apple_dart_hib_mark_live_consumer(dev);
+	if (ret)
+		dev_dbg(dev, "could not mark DART as live hibernation consumer: %d\n",
+			ret);
 
 	dev_dbg(dchid->dev, "Initialized, awaiting packets\n");
 	platform_set_drvdata(pdev, dchid);
