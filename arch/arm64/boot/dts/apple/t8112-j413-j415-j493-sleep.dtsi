@@ -34,8 +34,9 @@
 };
 
 /*
- * A USB-C display across a deep sleep: untested on 13.5.0, and on 27.2 the
- * J413 has been seen to cold-boot on the wake. Sleep lightly while one is attached.
+ * A USB-C display across a deep sleep: untested on 13.5.0 and on J415/J493
+ * 27.2; sleep lightly while one is attached. J413 on 27.2 deletes this
+ * property (verified in #7130).
  */
 &dcpext {
 	apple,display-lost-in-deep-sleep;
