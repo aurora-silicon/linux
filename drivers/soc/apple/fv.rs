@@ -2169,10 +2169,7 @@ unsafe extern "C" fn kernel_new_media_key(
 /// Invoked only through the registered `sep_fv_ops` dispatch (which holds the
 /// registration lock): `context` is the pointer passed to `sep_fv_register_v2`
 /// and is still registered; `rev_out` is valid for writes of one `u64`.
-unsafe extern "C" fn kernel_xart_kind1_revision(
-    context: *mut c_void,
-    rev_out: *mut u64,
-) -> c_int {
+unsafe extern "C" fn kernel_xart_kind1_revision(context: *mut c_void, rev_out: *mut u64) -> c_int {
     let result: Result<()> = (|| {
         if rev_out.is_null() {
             return Err(EINVAL);

@@ -2701,6 +2701,7 @@ static int ptmon_hibernate_snapshot_finalize(void *hdr_buf, size_t max_len,
 		smp_ret = smp_call_function_single(0, ptmon_hib_finalize_cpu0, &ctx, 1);
 	}
 	if (smp_ret) {
+		ptmon_hibernate_snapshot_abort();
 		pr_err("hibernate: failed to dispatch HIBERNATE_FINALIZE on CPU 0 (%d)\n",
 		       smp_ret);
 		return smp_ret;
