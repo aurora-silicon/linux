@@ -382,10 +382,6 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	 */
 	p->bitrate_max = ave_max_bitrate(p, ave_hevc_8k_supported(ctx->ave));
 	p->bitrate = min(ctx->bitrate, p->bitrate_max);
-	if (p->bitrate != ctx->bitrate && ctx->bitrate_mode != V4L2_MPEG_VIDEO_BITRATE_MODE_CQ)
-		dev_info_ratelimited(ctx->ave->dev,
-				     "bit rate limited to %u from %u bit/s, the most the encoder's highest level allows\n",
-				     p->bitrate, ctx->bitrate);
 	if (ctx->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CQ) {
 		/* One QP for every frame, no data-rate limit, as macOS sets it. */
 		p->rc_mode = AVE_RC_CQ;
@@ -434,7 +430,21 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 			 p->bframes ? "with" : "no");
 		return -EOPNOTSUPP;
 	}
+	if (p->bitrate != ctx->bitrate && ctx->bitrate_mode != V4L2_MPEG_VIDEO_BITRATE_MODE_CQ)
+		dev_info_ratelimited(ctx->ave->dev,
+				     "bit rate limited to %u from %u bit/s, the most the encoder's highest level allows\n",
+				     p->bitrate, ctx->bitrate);
 	return 0;
+}
+
+/*
+ * The bit rate for the next picture. A change during the stream may go up to
+ * the encoder's highest level, also when the stream started at a lower one:
+ * its level stays as it is, and clients that start low and go up keep working.
+ */
+u32 ave_sess_frame_bitrate(struct ave_ctx *ctx)
+{
+	return min_not_zero(READ_ONCE(ctx->bitrate), ctx->sess->p.bitrate_max);
 }
 
 /*
@@ -2604,6 +2614,56 @@ static void ave_sess_bitrate_cap_test(struct kunit *test)
 	}
 }
 
+/* The bit rate control is changed while the stream runs. */
+static void ave_sess_live_bitrate_test(struct kunit *test)
+{
+	static const struct {
+		u32 pixelformat, start, live, want;
+		bool hevc_8k;
+	} cases[] = {
+		/* Starts at level 4 (12 Mbit/s), may go up to level 5.1. */
+		{ V4L2_PIX_FMT_HEVC, 5000000, 30000000, 30000000 },
+		{ V4L2_PIX_FMT_HEVC, 5000000, 50000000, 40000000 },
+		{ V4L2_PIX_FMT_HEVC, 50000000, 100000000, 40000000 },
+		{ V4L2_PIX_FMT_HEVC, 50000000, 5000000, 5000000 },
+		{ V4L2_PIX_FMT_HEVC, 5000000, 100000000, 100000000, true },
+		{ V4L2_PIX_FMT_H264, 5000000, 100000000, 100000000 },
+	};
+	struct ave_variant *variant = kunit_kzalloc(test, sizeof(*variant), GFP_KERNEL);
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, variant);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	ave->layout = &ave_layout_9003_78_0;
+	ave->variant = variant;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+		struct ave_session *sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, ctx);
+		KUNIT_ASSERT_NOT_NULL(test, sess);
+		variant->hevc_8k = cases[i].hevc_8k;
+		ctx->ave = ave;
+		ctx->sess = sess;
+		ctx->src_fmt.pixelformat = V4L2_PIX_FMT_NV12;
+		ctx->src_fmt.width = 1920;
+		ctx->src_fmt.height = 1080;
+		ctx->dst_fmt.pixelformat = cases[i].pixelformat;
+		ctx->timeperframe = (struct v4l2_fract){ 1, 30 };
+		ctx->h264_profile = V4L2_MPEG_VIDEO_H264_PROFILE_MAIN;
+		ctx->bitrate_mode = V4L2_MPEG_VIDEO_BITRATE_MODE_VBR;
+		ctx->bitrate = cases[i].start;
+
+		KUNIT_ASSERT_EQ_MSG(test, ave_sess_params(ctx, &sess->p), 0, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, ave_sess_frame_bitrate(ctx), sess->p.bitrate,
+				    "case %u", i);
+		ctx->bitrate = cases[i].live;
+		KUNIT_EXPECT_EQ_MSG(test, ave_sess_frame_bitrate(ctx), cases[i].want,
+				    "case %u", i);
+	}
+}
+
 static void ave_sess_level_and_fps_guard_test(struct kunit *test)
 {
 	struct ave_params p = {
@@ -3015,6 +3075,7 @@ static struct kunit_case ave_sess_kunit_cases[] = {
 	KUNIT_CASE(ave_sess_6070_param_sets_test),
 	KUNIT_CASE(ave_sess_mctf_borrow_rollback_test),
 	KUNIT_CASE(ave_sess_bitrate_cap_test),
+	KUNIT_CASE(ave_sess_live_bitrate_test),
 	KUNIT_CASE(ave_sess_level_and_fps_guard_test),
 	KUNIT_CASE(ave_sess_reply_done_fifo_cap_test),
 	KUNIT_CASE(ave_sess_find_params_test),

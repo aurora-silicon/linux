@@ -1533,8 +1533,7 @@ static int ave_encode_one(struct ave_ctx *ctx)
 	ret = ave_sess_input(ctx, slot, src, &input_y, &input_uv);
 	if (!ret)
 		ret = ave_cmd_process(ctx, slot, src, input_y, input_uv,
-				      min_not_zero(READ_ONCE(ctx->bitrate),
-						   sess->p.bitrate_max),
+				      ave_sess_frame_bitrate(ctx),
 				      xchg(&ctx->force_key_frame, false), last);
 	if (ret) {
 		v4l2_m2m_buf_done(src, VB2_BUF_STATE_ERROR);

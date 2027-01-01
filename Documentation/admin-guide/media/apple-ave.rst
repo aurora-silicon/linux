@@ -105,6 +105,9 @@ Limits
   ``EINVAL``. A higher bit rate is lowered to the limit, with a line in the kernel
   log when the stream starts. The level controls set a minimum, and the driver
   raises it as needed.
+- The level is chosen when the stream starts and does not change after that. A
+  bit rate set during the stream is only held to the highest level's limit, so it
+  can be above what the stream's own level allows.
 - Each encoder runs two streams at a time, or one with the firmware of macOS
   13.5. One more fails with ``EBUSY``.
 - A queue has at most 16 buffers. The CAPTURE queue gets fewer for large
