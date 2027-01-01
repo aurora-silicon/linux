@@ -7208,6 +7208,69 @@ pub mod g16 {
         uma_assert_pages(&o, unit, uma_shrink::FULL_PAGES);
     }
 
+    // A recovery aborted a render: its allocator never retires, and its VM failed. The seeding
+    // for a new firmware after a hibernation leaves that allocator out and does the others.
+    #[test]
+    fn hibernation_reseed_leaves_out_the_allocator_of_an_aborted_render() {
+        use g16::fw::buffer::uma_manager;
+        use g16::pools::PoolSet;
+        let mut o = Objects::new();
+        let pools = PoolSet::new(&mut o, &g16::object::Factory).unwrap();
+        let (aborted, retired) = (pools.unit(0).unwrap(), pools.unit(1).unwrap());
+        aborted.publish_batch(2, 1).unwrap();
+        retired.publish_batch(2, 1).unwrap();
+        retired.note_retired(2, 1).unwrap();
+        assert!(aborted.abandoned() && !retired.abandoned());
+        let desc = |unit: &g16::pools::Allocator| find_va(unit.refs().unwrap().uma_mgr[0]);
+        for unit in [aborted, retired] {
+            desc(unit).w32(0x20, 0x1234).unwrap();
+        }
+        pools.hib_reseed(1).unwrap();
+        assert_eq!(desc(aborted).r32(0x20).unwrap(), 0x1234);
+        assert_ne!(desc(retired).r32(0x20).unwrap(), 0x1234);
+        assert_eq!(desc(retired).r32(uma_manager::COMPLETED).unwrap(), 2);
+    }
+
+    // The render of a closed VM seeds its allocator itself when it is the first on the firmware
+    // that a hibernation started, and later renders leave the seeding alone.
+    #[test]
+    fn allocator_is_seeded_once_for_each_firmware_after_a_hibernation() {
+        use g16::pools::{PoolSet, Pools};
+        let mut o = Objects::new();
+        let pools = PoolSet::new(&mut o, &g16::object::Factory).unwrap();
+        let dev = crate::driver::AsahiDrmDevice(crate::device::Device);
+        let mut fw = Pools::new(&dev);
+        let (used, fresh) = (pools.unit(0).unwrap(), pools.unit(1).unwrap());
+        let desc = |unit: &g16::pools::Allocator| find_va(unit.refs().unwrap().uma_mgr[0]);
+        let cursor = |unit: &g16::pools::Allocator| desc(unit).r32(0x20).unwrap();
+        let seeded = cursor(used);
+
+        // Before any hibernation nothing is written, also not while a render is in flight.
+        used.publish_batch(2, 1).unwrap();
+        desc(used).w32(0x20, 0x1234).unwrap();
+        used.hib_reseed(fw.hib_generation()).unwrap();
+        assert_eq!(cursor(used), 0x1234);
+        // Never under a render that didn't retire.
+        let generation = fw.hib_advance();
+        assert_eq!(used.hib_reseed(generation), Err(EBUSY));
+        assert_eq!(cursor(used), 0x1234);
+        used.note_retired(2, 1).unwrap();
+        used.hib_reseed(generation).unwrap();
+        assert_eq!(cursor(used), seeded);
+        // The second render follows while the first is in flight.
+        used.publish_batch(4, 1).unwrap();
+        desc(used).w32(0x20, 0x1234).unwrap();
+        used.hib_reseed(generation).unwrap();
+        assert_eq!(cursor(used), 0x1234);
+
+        // One whose first render comes after the hibernation keeps the seed it was made with.
+        fresh.hib_reseed(generation).unwrap();
+        fresh.publish_batch(2, 1).unwrap();
+        desc(fresh).w32(0x20, 0x1234).unwrap();
+        fresh.hib_reseed(generation).unwrap();
+        assert_eq!(cursor(fresh), 0x1234);
+    }
+
     // A second render on a slot whose first is still in flight fails before it is visible. The
     // first one still needs what the slot holds for it, or it retires without its descriptor.
     #[test]

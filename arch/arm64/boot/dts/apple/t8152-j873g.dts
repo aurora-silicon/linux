@@ -22,6 +22,13 @@
 	aurora,minimal-boot;
 
 	aliases {
+		dcp = &dcp;
+		dcpext0 = &dcpext0;
+		dcpext1 = &dcpext1;
+		disp0 = &display;
+		disp0-piodma = &disp0_piodma;
+		dispext0-piodma = &dispext0_piodma;
+		dispext1-piodma = &dispext1_piodma;
 		rtc0 = &smc_rtc;
 		rtc1 = &pmu_rtc;
 		serial0 = &dockchannel;
@@ -29,6 +36,58 @@
 		sep = &sep;
 		/* aura's dt_setup_sio(): firmware segments + protocol-10 tables */
 		sio = &sio;
+	};
+
+	display: display-subsystem {
+		compatible = "apple,t8152-display-subsystem", "apple,display-subsystem";
+		iommus = <&disp0_dart 0>;
+		phandle = <&display>;
+		status = "disabled";
+	};
+
+	/* ADT /arm-io/disp0 clock-ids (361, 433) from clock-frequencies. */
+	dcp_fw_clk361: clock-dcp-firmware-361 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <712000000>;
+		clock-output-names = "dcp_firmware_361";
+	};
+
+	dcp_fw_clk433: clock-dcp-firmware-433 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <402280000>;
+		clock-output-names = "dcp_firmware_433";
+	};
+
+	/* ADT /arm-io/dispext0 clock-ids (365, 434) from clock-frequencies. */
+	dcpext0_fw_clk365: clock-dcpext0-firmware-365 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <937500000>;
+		clock-output-names = "dcpext0_firmware_365";
+	};
+
+	dcpext0_fw_clk434: clock-dcpext0-firmware-434 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+		clock-output-names = "dcpext0_firmware_434";
+	};
+
+	/* ADT /arm-io/dispext1 clock-ids (369, 435) from clock-frequencies. */
+	dcpext1_fw_clk369: clock-dcpext1-firmware-369 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <937500000>;
+		clock-output-names = "dcpext1_firmware_369";
+	};
+
+	dcpext1_fw_clk435: clock-dcpext1-firmware-435 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+		clock-output-names = "dcpext1_firmware_435";
 	};
 
 	chosen {
@@ -310,6 +369,7 @@
 			      <3 0x0de00000 0 0x120000>;
 			reg-names = "smc", "sram";
 			mboxes = <&smc_mbox>;
+			apple,notifications;
 
 			/* The SMC PMU's event names (J873g ADT, smc-pmu event_name-bitN) */
 			apple,wake-reasons = <0 12 13 40 41 42 43 48>;
@@ -335,12 +395,16 @@
 			 * pcIO outputs:
 			 *  0: Stockholm NFC VEN enable (ADT stockholm
 			 *     function-enable pKW8('pcIO', 0x800000, 0x160000))
+			 *  1: HDMI 5V power enable (ADT dp2hdmi-gpio0 hdmi_pwr_en)
+			 *  2: PS190 DP-to-HDMI power enable (ADT dp2hdmi-gpio0 dp2hdmi_pwr_en)
 			 */
 			smc_pcio: gpio {
 				compatible = "apple,smc-pcio-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
-				apple,output-commands = /bits/ 64 <0x0016000000800000>;
+				apple,output-commands = /bits/ 64 <0x0016000000800000
+								   0x000f000000800000
+								   0x0014000000000000>;
 			};
 
 			m6_smc_hwmon: hwmon {

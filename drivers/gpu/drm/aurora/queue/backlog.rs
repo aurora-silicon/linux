@@ -24,6 +24,45 @@ pub(crate) enum KeepReason {
 pub(crate) const LANES: usize = 2;
 pub(crate) const LANE_RENDER: usize = 0;
 pub(crate) const LANE_COMPUTE: usize = 1;
+pub(crate) const BACKLOG_WN_BATCH_CAP: usize = 16;
+
+pub(crate) const fn backlog_wn_batch_cap(is_m5: bool, lane: usize, render_pairs: usize) -> usize {
+    let limit = wn_batch_limit(is_m5);
+    let cap = if lane == LANE_RENDER {
+        let pairs = if render_pairs > 1 { render_pairs } else { 1 };
+        limit * pairs
+    } else {
+        limit
+    };
+    if cap > BACKLOG_WN_BATCH_CAP { BACKLOG_WN_BATCH_CAP } else { cap }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn backlog_wn_chain_allowed(
+    has_replay: bool,
+    has_ts_writes: bool,
+    doorbell_pending: bool,
+    open_has_outputs: bool,
+    fw_waits_untaken: bool,
+    batch_len: usize,
+    cap: usize,
+    same_lane_nonempty: bool,
+) -> bool {
+    !has_replay
+        && !has_ts_writes
+        && doorbell_pending
+        && !open_has_outputs
+        && !fw_waits_untaken
+        && batch_len + 1 < cap
+        && same_lane_nonempty
+}
+
+pub(super) struct CompletedBacklog {
+    pub(super) d: Deferred,
+    pub(super) comp: [Option<Fence>; COMPUTE_CHANNELS_MAX],
+    pub(super) rend: [Option<Fence>; RENDER_PAIRS_MAX],
+    pub(super) foreign: [Option<Fence>; FOREIGN_TS_MAX],
+}
 
 pub(crate) fn kept_lane_mask(parts: &[PlannedPart]) -> u8 {
     let mut mask = 0u8;
@@ -648,7 +687,11 @@ impl Queue {
             core::array::from_fn(|l| g.backlog.get(l).is_none_or(Fifo::is_empty));
         let mut waiting: [Option<Fence>; LANES] = [const { None }; LANES];
         let mut chosen = None;
-        let rend0_busy = self.render_stamp_slot.in_flight() > 0;
+        let rend0_busy = if self.spec.is_classic() {
+            self.vm.latest_classic_render_fence().is_some()
+        } else {
+            self.render_stamp_slot.in_flight() > 0
+        };
         let rend1_busy = g.render_sibling.as_ref().is_some_and(|s| s.slot.in_flight() > 0);
         let g17p_own_qid = (!self.spec.is_m5_family() && !self.spec.is_classic())
             .then(|| g.sksm_compute.as_ref().map(|sc| sc.qid)).flatten();
@@ -676,11 +719,15 @@ impl Queue {
                     && ring::render_target(&first.cmds[first.next]).is_some()
                     && (rend0_busy || rend1_busy);
                 backlog_max_fw_waits(
-                    self.spec.is_m5_family(), self.spec.firmware_render_cross_waits(),
-                    is_first_compute, local_render_busy,
+                    self.spec.is_m5_family(), self.spec.is_classic(),
+                    self.spec.firmware_render_cross_waits(), is_first_compute, local_render_busy,
                 )
             };
-            let own_qid = if is_first_compute { g17p_own_qid } else { None };
+            let own_qid = if is_first_compute {
+                if self.spec.is_classic() { Some(self.event_id) } else { g17p_own_qid }
+            } else {
+                None
+            };
             let no_query_access =
                 deferred_no_query_access(first.no_query_access, &first.cmds[first.next..]);
             if let Some(f) = first.take_shared_inputs() {
@@ -733,6 +780,178 @@ impl Queue {
             }
         }
         Ok(Ok(first))
+    }
+    #[inline(never)]
+    pub(super) fn try_pop_same_lane_backlog_head(
+        &self, g: &mut QueueInner, lane: usize, fw_waits: &mut FwWaits,
+    ) -> Option<KBox<Deferred>> {
+        if g.head_box.is_none() || g.destroyed || !self.fw.is_healthy() || self.vm.is_faulted() {
+            return None;
+        }
+        let done = g.lane_done;
+        let empty: [bool; LANES] =
+            core::array::from_fn(|l| g.backlog.get(l).is_none_or(Fifo::is_empty));
+        let rend0_busy = if self.spec.is_classic() {
+            self.vm.latest_classic_render_fence().is_some()
+        } else {
+            self.render_stamp_slot.in_flight() > 0
+        };
+        let rend1_busy = g.render_sibling.as_ref().is_some_and(|s| s.slot.in_flight() > 0);
+        let g17p_own_qid = (!self.spec.is_m5_family() && !self.spec.is_classic())
+            .then(|| g.sksm_compute.as_ref().map(|sc| sc.qid))
+            .flatten();
+        {
+            let first = g.backlog.get_mut(lane)?.first_mut()?;
+            if first.failed
+                || !first.replay.is_empty()
+                || !first.ts_writes.is_empty()
+                || first.next >= first.cmds.len()
+            {
+                return None;
+            }
+            if let Some((o, seq)) = first.after {
+                let ended = done.get(o).is_some_and(|d| *d >= seq);
+                if !ended && !empty.get(o).copied().unwrap_or(true) {
+                    return None;
+                }
+            }
+            if first.pending_wait().is_some() || first.failed {
+                return None;
+            }
+            let first_cmd = &first.cmds[first.next];
+            if first_cmd.has_timestamps {
+                return None;
+            }
+            let is_first_compute = first_cmd.pkt_type
+                == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+            if (lane == LANE_COMPUTE) != is_first_compute {
+                return None;
+            }
+            if is_first_compute
+                && compute_needs_ts_barrier(true, first_cmd.compute.compute_flags)
+            {
+                return None;
+            }
+            let has_render_target =
+                is_first_compute && ring::render_target(first_cmd).is_some();
+            if first.take_shared_inputs().is_some() || first.failed {
+                return None;
+            }
+            fw_waits.clear();
+            let max_waits = if !self.spec.firmware_cross_waits() {
+                0
+            } else {
+                let local_render_busy = has_render_target && (rend0_busy || rend1_busy);
+                backlog_max_fw_waits(
+                    self.spec.is_m5_family(),
+                    self.spec.is_classic(),
+                    self.spec.firmware_render_cross_waits(),
+                    is_first_compute,
+                    local_render_busy,
+                )
+            };
+            let own_qid = if is_first_compute {
+                if self.spec.is_classic() { Some(self.event_id) } else { g17p_own_qid }
+            } else {
+                None
+            };
+            let no_query_access =
+                deferred_no_query_access(first.no_query_access, &first.cmds[first.next..]);
+            settle_inputs_max(
+                &mut first.inputs,
+                &mut first.waits,
+                &mut first.failed,
+                max_waits,
+                own_qid,
+                no_query_access,
+                fw_waits,
+                self.vm.id,
+                self.fw.reset_generation(),
+            );
+            if first.pending_wait().is_some() || first.failed {
+                fw_waits.clear();
+                return None;
+            }
+        }
+        let backlog = g.backlog.get_mut(lane)?;
+        let item = backlog.pop_front()?;
+        let slot = g.head_box.take()?;
+        Some(slot.write(item))
+    }
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn chain_completed_backlog(
+        &self,
+        g: &mut QueueInner,
+        completed_batch: &mut KVec<CompletedBacklog>,
+        head: &mut Option<KBox<Deferred>>,
+        fw_waits: &mut FwWaits,
+        db_pending: bool,
+        open_has_outputs: bool,
+    ) -> bool {
+        let Some(h_ref) = head.as_ref() else {
+            return false;
+        };
+        let cur_lane = h_ref.lane;
+        let cap = backlog_wn_batch_cap(self.spec.is_m5_family(), cur_lane, self.render_pairs)
+            .min(completed_batch.capacity());
+        let same_lane_nonempty = g.backlog.get(cur_lane).is_some_and(|b| !b.is_empty());
+        if !backlog_wn_chain_allowed(
+            !h_ref.replay.is_empty(),
+            !h_ref.ts_writes.is_empty(),
+            db_pending,
+            open_has_outputs,
+            fw_waits.untaken(),
+            completed_batch.len(),
+            cap,
+            same_lane_nonempty,
+        ) {
+            return false;
+        }
+        let Some(h) = head.take() else {
+            return false;
+        };
+        g.part_ended(&h);
+        let comp = self.compute_pending_of(g);
+        let rend = self.render_pending_of(g);
+        let foreign = g.foreign_ts_writers.snapshot_pending();
+        let (d, slot) = unbox(h);
+        g.head_box = Some(slot);
+        let _ = completed_batch.push_within_capacity(CompletedBacklog {
+            d, comp, rend, foreign,
+        });
+        if let Some(next_h) = self.try_pop_same_lane_backlog_head(g, cur_lane, fw_waits) {
+            *head = Some(next_h);
+            return true;
+        }
+        false
+    }
+    #[inline(never)]
+    pub(super) fn finish_completed_backlog(&self, mut batch: KVec<CompletedBacklog>) {
+        for cb in batch.drain_all() {
+            self.resolve_deferred(cb.d, cb.comp, cb.rend, cb.foreign, None);
+        }
+        self.inner.lock().completed_backlog = batch;
+    }
+    #[inline(never)]
+    pub(super) fn finish_deferred_and_batch(
+        &self, mut batch: KVec<CompletedBacklog>, h: KBox<Deferred>, err: Option<Error>,
+    ) {
+        for cb in batch.drain_all() {
+            self.resolve_deferred(cb.d, cb.comp, cb.rend, cb.foreign, None);
+        }
+        let (h, slot) = unbox(h);
+        let (comp, rend, foreign) = {
+            let mut g = self.inner.lock();
+            g.head_box = Some(slot);
+            g.completed_backlog = batch;
+            (
+                self.compute_pending_of(&g),
+                self.render_pending_of(&g),
+                g.foreign_ts_writers.snapshot_pending(),
+            )
+        };
+        self.resolve_deferred(h, comp, rend, foreign, err);
     }
     #[inline(never)]
     pub(super) fn resolve_boxed_deferred(

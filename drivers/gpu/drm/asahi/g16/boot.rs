@@ -275,10 +275,22 @@ unsafe extern "C" fn rtkit_shmem_setup(
         shared.fail_stop(EINVAL);
         return EINVAL.to_errno();
     }
-    let iomem = glue::ioremap_wc(iova, bfr.size);
-    if iomem.is_null() {
-        shared.fail_stop(ENOMEM);
-        return ENOMEM.to_errno();
+    // The size is always the same. Only one call at a time gets here, by the exchange above.
+    let mut iomem = shared.rtkit_map.load(Ordering::Acquire);
+    if iomem.is_null() || shared.rtkit_mapped.load(Ordering::Acquire) != iova {
+        let old = iomem;
+        iomem = glue::ioremap_wc(iova, bfr.size);
+        if iomem.is_null() {
+            shared.fail_stop(ENOMEM);
+            return ENOMEM.to_errno();
+        }
+        shared.rtkit_map.store(iomem, Ordering::Release);
+        shared.rtkit_mapped.store(iova, Ordering::Release);
+        if !old.is_null() {
+            // SAFETY: A mapping made here for a firmware that a power-off ended. RTKit forgot it
+            // when it was initialized again.
+            unsafe { bindings::iounmap(old) };
+        }
     }
     bfr.iomem = iomem;
     bfr.is_mapped = true;
@@ -310,6 +322,7 @@ const RTKIT_OPS_BASE: bindings::apple_rtkit_ops = bindings::apple_rtkit_ops {
     recv_message: Some(rtkit_recv),
     recv_message_timed: None,
     recv_message_early: Some(rtkit_recv_early),
+    polled_ack: None,
     shmem_setup: None,
     shmem_setup_ep: Some(rtkit_shmem_setup),
     shmem_destroy: Some(rtkit_shmem_destroy),
@@ -604,6 +617,11 @@ impl Session {
         read(&self.regs).map(Some)
     }
 
+    /// Whether the last start switched PMGR automatic power management on.
+    pub(crate) fn auto_pm_enabled(&self) -> bool {
+        self.auto_pm_enabled
+    }
+
     /// Whether the boot power policy sent in [`run`] lets the firmware power the GPU off on its
     /// own while idle. False while the firmware holds the GPU powered, so it cannot cycle power
     /// between commands. A retained genpd vote keeps the target active; automatic mode, where
@@ -831,11 +849,21 @@ fn wait_boot_control(
     }
 }
 
+/// Address and size of the table [`publish_loader_table`] writes, if the host writes one. The
+/// caller maps it, without the locks that a start after a hibernation holds.
+pub(crate) fn loader_table(session: &Session, init: &InitData) -> Option<(u64, usize)> {
+    match session.adt.layout.loader_table {
+        Some(LoaderTable::Host(offset)) => {
+            Some((session.adt.data.start + offset, init.loader_bytes().len()))
+        }
+        _ => None,
+    }
+}
+
 /// Writes the register-map records into the firmware's table in loaded DATA, which must be
 /// empty on cold entry. This is the only host write to the loaded DATA segment.
-fn publish_loader_table(session: &Session, init: &InitData, offset: u64) -> Result {
+fn publish_loader_table(loader: &regs::Mapping, init: &InitData) -> Result {
     let table = init.loader_bytes();
-    let loader = regs::Mapping::write_combined(session.adt.data.start + offset, table.len())?;
     for _ in 0..2 {
         for offset in (0..table.len()).step_by(4) {
             if loader.io().try_read32(offset)? != 0 {
@@ -858,12 +886,13 @@ fn publish_loader_table(session: &Session, init: &InitData, offset: u64) -> Resu
 fn run(
     session: &mut Session,
     events: &mut Events,
-    built: &mut (InitData, Channels, u32),
+    init: &InitData,
+    channels: &mut Channels,
     cfg: &Config,
+    loader: Option<&regs::Mapping>,
     log_buffer: Option<(u64, usize)>,
 ) -> Result {
     let dev = session.dev.clone();
-    let (init, channels, _) = built;
     let kind = session.adt.layout.start;
     match kind {
         hw::Start::Wake25G83 => session.rtkit.wake()?,
@@ -929,7 +958,7 @@ fn run(
     }
     channels.stage_boot_nop(session, devctl.nop)?;
     match session.adt.layout.loader_table {
-        Some(LoaderTable::Host(offset)) => publish_loader_table(session, init, offset)?,
+        Some(LoaderTable::Host(_)) => publish_loader_table(loader.ok_or(EINVAL)?, init)?,
         // The firmware copies the register map from HW data while it parses InitData.
         Some(LoaderTable::Firmware) => {}
         // Admission refuses such a layout; never guess here.
@@ -1070,6 +1099,73 @@ fn retain_start_failure(
             core::mem::forget((session, objects, channels, init, events));
         }
     }
+}
+
+/// Whether the GPU is powered with its firmware stopped, as a boot finds it.
+pub(crate) fn hib_check_stopped(session: &Session) -> Result {
+    let (_, state) = glue::power_domain_state(&session.dev)?;
+    if (state >> 4) & 0xf != 0xf {
+        dev_err!(session.dev, "GPU restart: domain not on: {:#x}\n", state);
+        return Err(Error::from_errno(-(bindings::EHOSTDOWN as i32)));
+    }
+    let control = session.regs.asc_control()?;
+    dev_info!(
+        session.dev,
+        "GPU restart: domain {:#x}, ASC control {:#x}\n",
+        state,
+        control
+    );
+    if control & regs::ASC_RUN != 0 {
+        return Err(EBUSY);
+    }
+    Ok(())
+}
+
+/// Starts the firmware the boot loader left stopped, on the objects of the one a power-off ended.
+/// They are as before the first start, and the UAT is published ([`uat::Window::bootstrap`]).
+pub(crate) fn hib_start(
+    session: &mut Session,
+    events: &mut Events,
+    init: &InitData,
+    channels: &mut Channels,
+    window: &kernel::sync::Mutex<uat::Window>,
+    cfg: &Config,
+    loader: Option<&regs::Mapping>,
+) -> Result {
+    if session.adt.layout.start != hw::Start::Wake25G83 {
+        return Err(ENOTSUPP);
+    }
+    let d = session.dev.clone();
+    session.booted = false;
+    session.auto_pm_enabled = false;
+    hib_check_stopped(session)?;
+    // SAFETY: `d` is the bound GPU device.
+    let ret = unsafe { bindings::apple_pmp_j713_gpu_retake(d.as_raw()) };
+    if ret != 0 {
+        dev_err!(d, "GPU restart: PMP AGX vote failed: {}\n", ret);
+        return Err(Error::from_errno(ret));
+    }
+    // The crash buffer is the new firmware's to name. The mapping is used again if it is the same.
+    session.shared.rtkit_buffer.store(0, Ordering::Release);
+    // SAFETY: The RTKit handle is live, and its firmware is stopped.
+    to_result(unsafe { bindings::apple_rtkit_reinit(session.rtkit.as_raw()) })?;
+    let control = session.regs.asc_control()?;
+    session.regs.set_asc_control(control | regs::ASC_RUN)?;
+    regs::mb();
+    if session.regs.asc_control()? & regs::ASC_RUN == 0 {
+        return Err(EIO);
+    }
+    window.lock().await_firmware_magic(&d)?;
+    run(session, events, init, channels, cfg, loader, None)?;
+    session.booted = true;
+    if session.idle_power_off() {
+        match glue::set_auto_pm(&d, true) {
+            Ok(()) => session.auto_pm_enabled = true,
+            Err(e) if e == EOPNOTSUPP => {}
+            Err(e) => dev_warn!(d, "GPU restart: automatic power management: {:?}\n", e),
+        }
+    }
+    Ok(())
 }
 
 extern "C" {
@@ -1250,11 +1346,17 @@ pub(crate) fn start(
             return Err(EIO);
         }
         objects.window.lock().await_firmware_magic(&d)?;
+        let (init, channels, _) = built.as_mut().ok_or(EINVAL)?;
+        let loader = loader_table(&session, init)
+            .map(|(phys, size)| regs::Mapping::write_combined(phys, size))
+            .transpose()?;
         run(
             &mut session,
             &mut events,
-            built.as_mut().ok_or(EINVAL)?,
+            init,
+            channels,
             cfg,
+            loader.as_ref(),
             log_buffer,
         )?;
         session.booted = true;

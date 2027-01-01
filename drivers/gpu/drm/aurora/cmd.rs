@@ -12,13 +12,27 @@ use kernel::error::{
 use kernel::uapi;
 
 pub(crate) const COMPACT_USER_BASE: u64 = 0x10_0000_0000;
+/// Exclusive upper bound of the 39-bit compact VA aperture (`0x10_0000_0000..0x90_0000_0000`).
+pub(crate) const COMPACT_VA_END: u64 = COMPACT_USER_BASE + (1u64 << 39);
+
+/// Returns the 39-bit offset from [`COMPACT_USER_BASE`] if `va` lies within
+/// `[COMPACT_USER_BASE, COMPACT_VA_END)`. Rejects lower addresses (which would alias into
+/// kernel-owned compact ranges once hardware adds [`COMPACT_USER_BASE`]) and upper addresses
+/// (which would overflow the 39-bit register field into control bits).
+#[inline]
+pub(crate) const fn try_compact_va(va: u64) -> Option<u64> {
+    if va >= COMPACT_USER_BASE && va < COMPACT_VA_END {
+        Some(va - COMPACT_USER_BASE)
+    } else {
+        None
+    }
+}
 
 #[inline]
 pub(crate) const fn compact_va(va: u64) -> u64 {
-    if va >= COMPACT_USER_BASE {
-        va - COMPACT_USER_BASE
-    } else {
-        va
+    match try_compact_va(va) {
+        Some(off) => off,
+        None => 0,
     }
 }
 
@@ -2342,10 +2356,10 @@ pub(crate) fn encode_sksm_pb_growth(
         return Err(ENOSPC);
     }
     let page = |va: u64| -> Option<u32> {
-        if va < COMPACT_USER_BASE || va % 0x8000 != 0 {
+        if va % 0x8000 != 0 {
             return None;
         }
-        u32::try_from(compact_va(va) / 0x8000)
+        u32::try_from(try_compact_va(va)? / 0x8000)
             .ok()
             .filter(|p| p.checked_add(PAGES as u32 - 1).is_some())
     };
@@ -2419,10 +2433,10 @@ pub(crate) fn encode_sksm_pb_shrink(
         return Err(EINVAL);
     }
     let page = |va: u64| -> Option<u32> {
-        if va < COMPACT_USER_BASE || va % 0x8000 != 0 {
+        if va % 0x8000 != 0 {
             return None;
         }
-        u32::try_from(compact_va(va) / 0x8000)
+        u32::try_from(try_compact_va(va)? / 0x8000)
             .ok()
             .filter(|p| p.checked_add(pages_per_blk as u32 - 1).is_some())
     };
@@ -3386,16 +3400,13 @@ fn encode_sksm_render_m5_ta(
     let deflake_stream = v.deflake_stream;
     let vdm = v.vdm;
     let emit_gtp = !a.j813 || hal400;
-    /* The vertex stage's ray queries: only the Gen1 register file runs them in renders (stock
-     * `build_ta_registers_len_into` and `tiling_with_scratch_into`,
-     * g17/fw/m5/render_registers.rs:219-310, 457-508). */
-    let ray = if a.g17p_regs { a.ray[0] } else { Default::default() };
-    let scs = ray.scratch.enabled();
-    let ift = ray.tables.gen1_words();
+    /* The vertex stage's ray queries, in the model of the board's register file. */
+    let ray = a.ray[0].words(a.g17p_regs);
+    let (scs, ift) = (ray.scs, ray.ift);
 
     let n_ta = {
         let mut rw = RegWriter::new(ta, 0x060);
-        if scs {
+        if scs && !hal400 {
             rw.push(0x17e1, 1);
         }
         if a.j813 && !hal400 {
@@ -3473,10 +3484,9 @@ fn encode_sksm_render_m5_ta(
         } else {
             regs!(rw;
                 0x1a099 => ift[0], 0x1a0a1 => ift[1], 0x1a069 => ift[2], 0x1a071 => ift[3],
-                0x1a0c9 => ift[4], 0x1a0d1 => ift[5], 0x101c9 => ray.scratch.size_word(),
-                0x0d471 => ray.scratch.tail_word(crate::rt::G17P_TAIL),
-                0x1a0f1 => ray.scratch.stack_word(), 0x1a149 => 0,
-                0x10799 => ray.scratch.window_word(),
+                0x1a0c9 => ift[4], 0x1a0d1 => ift[5], 0x101c9 => ray.size,
+                0x0d471 => ray.auxiliary, 0x1a0f1 => ray.stack, 0x1a149 => ray.driver,
+                0x10799 => ray.window,
             );
         }
         if a.mesh_storage != 0 {
@@ -3619,17 +3629,16 @@ fn encode_sksm_render_m5_fs(
     };
     let emit_gtp = !a.j813 || hal400;
     let stencil_word = v.stencil_word;
-    /* The fragment stage's ray queries, as the vertex stage's (stock
-     * `build_fragment_registers_into` and `fragment_main_silicon_into`,
-     * g17/fw/m5/render_registers.rs:304-400, 523-556). */
-    let ray = if a.g17p_regs { a.ray[1] } else { Default::default() };
-    let scs = ray.scratch.enabled();
-    let ift = ray.tables.gen1_words();
+    /* The fragment stage's ray queries, as the vertex stage's. */
+    let ray = a.ray[1].words(a.g17p_regs);
+    let (scs, ift) = (ray.scs, ray.ift);
 
-    let n_f0 = {
+    /* The command says where the first two parts of the main list end. Take that from the list:
+     * the last part is one write shorter without 0x160a8. */
+    let (n_f0_setup, n_f0_launch, n_f0) = {
         let mut rw = RegWriter::new(fs, 0x0a0);
         rw.push(if hal400 { 0x8139 } else { 0x01739 }, 1);
-        if scs {
+        if scs && !hal400 {
             rw.push(0x17e1, 1);
         }
         regs!(rw;
@@ -3654,7 +3663,7 @@ fn encode_sksm_render_m5_fs(
             );
         } else {
             let raster = if a.g17p_regs { 0x200 } else { 0x2000_0000_0200 };
-            rw.push(0x10791, raster | ray.scratch.window_word());
+            rw.push(0x10791, raster | ray.window);
         }
         rw.push(0x16098, a.heapmeta_va);
         if a.g17p_regs {
@@ -3711,9 +3720,8 @@ fn encode_sksm_render_m5_fs(
         } else {
             regs!(rw;
                 0x1a0a9 => ift[0], 0x1a0b1 => ift[1], 0x1a079 => ift[2], 0x1a081 => ift[3],
-                0x1a0d9 => ift[4], 0x1a0e1 => ift[5], 0x101c1 => ray.scratch.size_word(),
-                0x0d469 => ray.scratch.tail_word(crate::rt::G17P_TAIL),
-                0x1a0f9 => ray.scratch.stack_word(), 0x1a151 => 0,
+                0x1a0d9 => ift[4], 0x1a0e1 => ift[5], 0x101c1 => ray.size,
+                0x0d469 => ray.auxiliary, 0x1a0f9 => ray.stack, 0x1a151 => ray.driver,
             );
         }
         let pm_scratch = if hal400 { a.pm_scratch & !15 } else { a.pm_scratch };
@@ -3726,19 +3734,24 @@ fn encode_sksm_render_m5_fs(
         if hal400 {
             regs!(rw; 0x10251 => u64::from(a.fl_slot), 0x0a621 => 0, 0x8131 => 1);
         } else {
-            regs!(rw;
-                0x14048 => u64::from(a.fl_slot), 0x14080 => a.fs_status_va | 1, 0x01731 => 1,
-            );
-            if scs {
+            regs!(rw; 0x14048 => u64::from(a.fl_slot), 0x14080 => a.fs_status_va | 1);
+            /* The closing bracket: after 0x01731 with G17P's register file, before it on M5. */
+            if scs && !a.g17p_regs {
+                rw.push(0x17d9, 1);
+            }
+            rw.push(0x01731, 1);
+            if scs && a.g17p_regs {
                 rw.push(0x17d9, 1);
             }
         }
+        let setup = rw.count;
         regs!(rw; 0x0a741 => 0, 0x16020 => 1);
+        let launch = rw.count;
         if emit_gtp {
             rw.push(0x160a8, 0x20);
         }
         rw.push(0x16068, 0x4_0000);
-        rw.finish_m5(a.fs_desc_low_va)
+        (setup, launch, rw.finish_m5(a.fs_desc_low_va))
     };
 
     let (m5_p_store_zls, m5_p_both, m5_p_load_zls) = if hal400 {
@@ -3838,8 +3851,8 @@ fn encode_sksm_render_m5_fs(
         q 0x038 => a.scene_end_va, q 0x040 => a.tilemap_va, q 0x048 => p.ppp_multisamplectl,
         d 0x050 => samples, d 0x054 => d.macro_size as u32,
         q 0x068 => u64::from(p.isp_merge_upper_x) | (u64::from(p.isp_merge_upper_y) << 32),
-        d 0x078 => (d.tiles_x * d.tiles_y) as u32, w 0x080 => (n_f0 - 4) as u16,
-        w 0x082 => (n_f0 - 2) as u16, w 0x084 => (n_f0 - 2) as u16, w 0x088 => n_f0 as u16,
+        d 0x078 => (d.tiles_x * d.tiles_y) as u32, w 0x080 => n_f0_setup as u16,
+        w 0x082 => n_f0_launch as u16, w 0x084 => n_f0_launch as u16, w 0x088 => n_f0 as u16,
         b 0x090 => a.pass_seq,
     );
 
@@ -3889,7 +3902,7 @@ fn encode_sksm_render_m5_fs(
     }
 
     [
-        Some((0x0a0, (n_f0 - 4) as u8)),
+        Some((0x0a0, n_f0_setup as u8)),
         Some((0x7c0, n_f1 as u8)),
         Some((0xee0, n_f2 as u8)),
         Some((0x1600, n_f3 as u8)),

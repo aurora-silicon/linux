@@ -835,6 +835,171 @@ mod backlog_tests {
         assert!(waited_second != 0);
         Ok(())
     }
+
+    #[test]
+    fn aurora_timeline_node_opt_test() -> Result {
+        let no_chain_node = TimelineNode::new_opt(false).ok_or(ENOMEM)?;
+        // SAFETY: `no_chain_node` is exclusively owned and unarmed.
+        assert!(unsafe { (*no_chain_node.0.as_ptr()).inner_chain_node.is_null() });
+
+        let no_chain_node2 = TimelineNode::new_opt(false).ok_or(ENOMEM)?;
+        // SAFETY: `no_chain_node2` is exclusively owned and unarmed.
+        assert!(unsafe { (*no_chain_node2.0.as_ptr()).inner_chain_node.is_null() });
+
+        let chain_node = TimelineNode::new_opt(true).ok_or(ENOMEM)?;
+        // SAFETY: `chain_node` is exclusively owned and unarmed.
+        assert!(!unsafe { (*chain_node.0.as_ptr()).inner_chain_node.is_null() });
+
+        let mut completed_no_chain = 0u64;
+        let mut completed_chain = 0u64;
+        // SAFETY: `completed_no_chain` outlives `ptl1` until `detach()`.
+        let ptl1 = unsafe { ProgressTimeline::new(&raw mut completed_no_chain) }.ok_or(ENOMEM)?;
+        // SAFETY: `completed_chain` outlives `ptl2` until `detach()`.
+        let ptl2 = unsafe { ProgressTimeline::new(&raw mut completed_chain) }.ok_or(ENOMEM)?;
+
+        let f1 = make_test_fence(10)?;
+        let f1b = make_test_fence(11)?;
+        let f2 = make_test_fence(20)?;
+
+        // SAFETY: `dma_fence_chain_alloc` returns a fresh chain node or null.
+        let chain1 = unsafe { bindings::dma_fence_chain_alloc() };
+        let chain1b = unsafe { bindings::dma_fence_chain_alloc() };
+        let chain2 = unsafe { bindings::dma_fence_chain_alloc() };
+        if chain1.is_null() || chain1b.is_null() || chain2.is_null() {
+            // SAFETY: null-safe cleanup of partial allocations.
+            unsafe {
+                bindings::dma_fence_chain_free(chain1);
+                bindings::dma_fence_chain_free(chain1b);
+                bindings::dma_fence_chain_free(chain2);
+            }
+            ptl2.detach();
+            ptl1.detach();
+            return Err(ENOMEM);
+        }
+
+        // SAFETY: initializes valid chain nodes with fresh fence references.
+        unsafe {
+            let f1_raw = RawDmaFence::raw(&f1);
+            let f1b_raw = RawDmaFence::raw(&f1b);
+            let f2_raw = RawDmaFence::raw(&f2);
+            let c1_base = &raw mut (*chain1).base;
+            bindings::dma_fence_get(f1_raw);
+            bindings::dma_fence_chain_init(chain1, core::ptr::null_mut(), f1_raw, 1);
+            bindings::dma_fence_get(c1_base);
+            bindings::dma_fence_get(f1b_raw);
+            bindings::dma_fence_chain_init(chain1b, c1_base, f1b_raw, 2);
+            bindings::dma_fence_get(f2_raw);
+            bindings::dma_fence_chain_init(chain2, core::ptr::null_mut(), f2_raw, 1);
+        }
+
+        let tl1 = ptl1.0.load(Ordering::Acquire);
+        let tl2 = ptl2.0.load(Ordering::Acquire);
+        let raw_no_chain1 = no_chain_node.0.as_ptr();
+        core::mem::forget(no_chain_node);
+        let raw_no_chain2 = no_chain_node2.0.as_ptr();
+        core::mem::forget(no_chain_node2);
+        let raw_chain = chain_node.0.as_ptr();
+        core::mem::forget(chain_node);
+
+        // SAFETY: `tl1` is live; ownership of `raw_no_chain1` and `chain1` transfers.
+        unsafe {
+            timeline_arm_inner(
+                tl1,
+                raw_no_chain1,
+                RawDmaFence::raw(&f1),
+                core::ptr::null_mut(),
+                &raw mut (*chain1).base,
+                1,
+            );
+        }
+        // SAFETY: `tl1` is live and single-threaded in this KUnit test.
+        assert!(unsafe { (*tl1).inner_chain.is_null() });
+        // SAFETY: `chain1` is held by `tl1->last_chain`; borrow via `dma_fence_get`.
+        let c1_fence = unsafe {
+            let p = &raw mut (*chain1).base;
+            bindings::dma_fence_get(p);
+            Fence::from_raw(p)
+        };
+        assert!(ptl1.scope_prev(&c1_fence).is_none());
+        drop(c1_fence);
+
+        // Steady-state point where prev == last_chain still skips inner_chain.
+        // SAFETY: `tl1` is live; ownership of `raw_no_chain2`, `prev`, and `chain1b` transfers.
+        unsafe {
+            let prev = &raw mut (*chain1).base;
+            bindings::dma_fence_get(prev);
+            timeline_arm_inner(
+                tl1,
+                raw_no_chain2,
+                RawDmaFence::raw(&f1b),
+                prev,
+                &raw mut (*chain1b).base,
+                2,
+            );
+        }
+        // SAFETY: `tl1` is live.
+        assert!(unsafe { (*tl1).inner_chain.is_null() });
+        // SAFETY: `chain1b` is held by `tl1->last_chain`.
+        let c1b_fence = unsafe {
+            let p = &raw mut (*chain1b).base;
+            bindings::dma_fence_get(p);
+            Fence::from_raw(p)
+        };
+        assert!(ptl1.scope_prev(&c1b_fence).is_none());
+        drop(c1b_fence);
+
+        // SAFETY: `tl2` is live; ownership of `raw_chain` and `chain2` transfers.
+        unsafe {
+            timeline_arm_inner(
+                tl2,
+                raw_chain,
+                RawDmaFence::raw(&f2),
+                core::ptr::null_mut(),
+                &raw mut (*chain2).base,
+                1,
+            );
+        }
+        // SAFETY: `tl2` is live.
+        assert!(!unsafe { (*tl2).inner_chain.is_null() });
+        // SAFETY: `chain2` is held by `tl2->last_chain`.
+        let c2_fence = unsafe {
+            let p = &raw mut (*chain2).base;
+            bindings::dma_fence_get(p);
+            Fence::from_raw(p)
+        };
+        assert!(ptl2.scope_prev(&c2_fence).is_some());
+        drop(c2_fence);
+
+        f1b.signal();
+        // Point 2 cannot advance completed until point 1 also signals.
+        // SAFETY: pairs with `Release` store in `timeline_mark_done()`.
+        let c_mid = unsafe {
+            (*(&raw const completed_no_chain).cast::<core::sync::atomic::AtomicU64>())
+                .load(Ordering::Acquire)
+        };
+        assert_eq!(c_mid, 0);
+
+        f1.signal();
+        f2.signal();
+        // SAFETY: pairs with `Release` store in `timeline_mark_done()`.
+        let c_no_chain = unsafe {
+            (*(&raw const completed_no_chain).cast::<core::sync::atomic::AtomicU64>())
+                .load(Ordering::Acquire)
+        };
+        let c_chain = unsafe {
+            (*(&raw const completed_chain).cast::<core::sync::atomic::AtomicU64>())
+                .load(Ordering::Acquire)
+        };
+        assert_eq!(c_no_chain, 2);
+        assert_eq!(c_chain, 1);
+
+        drop(f2);
+        drop(f1b);
+        drop(f1);
+        ptl2.detach();
+        ptl1.detach();
+        Ok(())
+    }
 }
 
 const AURORA_OUT_CHILDREN: usize = 8;
@@ -2013,18 +2178,27 @@ pub(crate) struct TimelineNode(NonNull<AuroraTimelineNode>);
 unsafe impl Send for TimelineNode {}
 
 impl TimelineNode {
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new() -> Option<Self> {
+        Self::new_opt(true)
+    }
+
+    /// Only [`ProgressTimeline::scope_prev`] callers need `inner_chain_node`; passing `false`
+    /// leaves `tl->inner_chain` null so `scope_prev()` safely returns `None` and callers fall back.
+    pub(crate) fn new_opt(inner_chain: bool) -> Option<Self> {
         let node = kzalloc_raw::<AuroraTimelineNode>(GFP_KERNEL);
         let nn = NonNull::new(node)?;
-        // SAFETY: allocates a standalone `dma_fence_chain` node for the inner mirror chain.
-        let ic = unsafe { bindings::dma_fence_chain_alloc() };
-        if ic.is_null() {
-            // SAFETY: `node` was not published.
-            unsafe { bindings::kfree(node.cast()) };
-            return None;
+        if inner_chain {
+            // SAFETY: allocates a standalone `dma_fence_chain` node for the inner mirror chain.
+            let ic = unsafe { bindings::dma_fence_chain_alloc() };
+            if ic.is_null() {
+                // SAFETY: `node` was not published.
+                unsafe { bindings::kfree(node.cast()) };
+                return None;
+            }
+            // SAFETY: `node` is exclusively owned.
+            unsafe { (*node).inner_chain_node = ic };
         }
-        // SAFETY: `node` is exclusively owned.
-        unsafe { (*node).inner_chain_node = ic };
         Some(Self(nn))
     }
 }

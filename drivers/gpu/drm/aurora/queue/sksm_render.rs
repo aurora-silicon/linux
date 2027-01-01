@@ -853,6 +853,10 @@ impl SksmRenderGraph {
         self.held_until_stop || self.observe_kill_ack(was_killed)
     }
 
+    pub(crate) fn kill_scheduled(&self) -> bool {
+        self.held_until_stop || self.kill_cookie != 0
+    }
+
     pub(super) fn v26_counters_settled(&self) -> bool {
         !self.plan_pool_used || self.freelist_counters_settled()
     }
@@ -1105,7 +1109,10 @@ impl SksmRenderGraph {
                 return Err(e);
             }
             sr.set_cluster_affinity(affinity);
-            render_stamp_slot.set_base(sr.stamp_base);
+            if carry_stamp(render_stamp_slot, sr.stamp_base, &[&sr.ta_support, &sr.fs_support]) {
+                sr.last_target_stamp = None;
+            }
+            ctx.set_asid(vm.asid());
             fw.register_slot(
                 sr.fs_qid, render_stamp_slot.clone(),
                 (sr.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF, vm.asid(), sr.ta_qid,
@@ -1131,6 +1138,7 @@ impl SksmRenderGraph {
         let same_binding = self.policy == *policy && self.owner_pid == owner_pid && !context_changed;
         let action = sksm_rebind_queues_action(same_binding, self.submitted, self.binding_start);
         if action == RebindQueuesAction::KeepCurrent {
+            for qid in self.qids() { ctx.note_qid(qid); }
             return Ok(());
         }
         let queues = self.fw.alloc_render_queues_nosync()?;
@@ -1453,6 +1461,8 @@ impl SksmRenderGraph {
             pool.install(&fw, fl_slot, &g.fl_ctrl, &g.fl_state);
         }
         fw.sync_and_tlbi_fw();
+        carry_stamp(render_stamp_slot, g.stamp_base, &[&g.ta_support, &g.fs_support]);
+        ctx.set_asid(vm.asid());
         fw.register_slot(
             fs_qid, render_stamp_slot.clone(), (g.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
             vm.asid(), ta_qid, Some(sksm_render_watch(&g)),
@@ -1628,6 +1638,7 @@ impl SksmRenderGraph {
                 fw.clear_j813_last_fragment_qid(g.fs_qid);
                 fw.finish_slot(g.fs_qid);
                 g.unbind_pinned_vm();
+                for qid in g.qids() { g.ctx.qids.give_back(qid); }
                 drop(g);
                 fw.return_sksm_render_graph(slot_id, None);
             }
@@ -1656,6 +1667,7 @@ impl SksmRenderGraph {
                     sksm_quarantine_releases_bound_ctx(published, g.previous_queues.is_none());
                 if rebound { drop(g.ctx.consumed()); }
                 let qids = g.qids();
+                for qid in qids { g.ctx.qids.give_back(qid); }
                 fw.return_sksm_render_graph(slot_id, Some(g));
                 if rebound {
                     for qid in qids { fw.release_killed_sched_page(qid); }

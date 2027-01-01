@@ -127,13 +127,16 @@ pub(crate) const fn classic_comp_ring_ready(
     }
 }
 
-/// Lifetime pin for a Classic compute pipe whose `fw_scratch` stamp VA and `event_id`
+/// Lifetime pin for a Classic compute or render pipe whose stamp VAs and `event_id`
 /// are referenced by an in-flight cross-queue firmware barrier.
 pub(crate) struct ClassicPipePin {
     pub(crate) pins: AtomicU32,
     pub(crate) vm_id: AtomicU32,
     pub(crate) event_id: u32,
     pub(crate) user_stamp_va: u64,
+    pub(crate) fw_stamp_va: u64,
+    pub(crate) is_render: bool,
+    pub(crate) had_initbm: AtomicBool,
     pub(crate) rgen: AtomicU64,
 }
 
@@ -145,6 +148,27 @@ impl ClassicPipePin {
                 vm_id: AtomicU32::new(0),
                 event_id,
                 user_stamp_va,
+                fw_stamp_va: user_stamp_va,
+                is_render: false,
+                had_initbm: AtomicBool::new(false),
+                rgen: AtomicU64::new(0),
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    pub(crate) fn new_render(
+        event_id: u32, user_stamp_va: u64, fw_stamp_va: u64,
+    ) -> Result<Arc<Self>> {
+        Ok(Arc::new(
+            Self {
+                pins: AtomicU32::new(0),
+                vm_id: AtomicU32::new(0),
+                event_id,
+                user_stamp_va,
+                fw_stamp_va,
+                is_render: true,
+                had_initbm: AtomicBool::new(false),
                 rgen: AtomicU64::new(0),
             },
             GFP_KERNEL,
@@ -160,9 +184,28 @@ impl ClassicPipePin {
 pub(crate) struct ClassicPipePinGuard(pub(crate) Arc<ClassicPipePin>);
 
 impl ClassicPipePinGuard {
+    /// Barrier stamp VA for firmware waiting on this producer pipe.
+    ///
+    /// Render-to-render barriers on Classic 27.2 MUST poll the ASC-cached fragment
+    /// stamp (`CL_R_FS_FW_STAMP_OFF`), whereas compute-to-render, render-to-compute,
+    /// and compute-to-compute barriers poll `user_stamp_va`.
     #[inline]
-    pub(crate) fn user_stamp_va(&self) -> u64 {
-        self.0.user_stamp_va
+    pub(crate) fn barrier_stamp_va(&self, consumer_is_render: bool) -> u64 {
+        if consumer_is_render && self.0.is_render {
+            self.0.fw_stamp_va
+        } else {
+            self.0.user_stamp_va
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_render(&self) -> bool {
+        self.0.is_render
+    }
+
+    #[inline]
+    pub(crate) fn had_initbm(&self) -> bool {
+        self.0.had_initbm.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -232,13 +275,13 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) next_slot: usize,
     pub(crate) stamp_base: u64,
     pub(crate) last_target: u32,
-    pub(crate) tiling: crate::queue::TilingWaits,
     pub(crate) tilemaps: crate::queue::ClassicTilemaps,
     pub(crate) last_rgen: u64,
     pub(crate) slot_target: [Option<u32>; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) slot_ta_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) slot_fs_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) registered: bool,
+    pub(crate) pin: Arc<ClassicPipePin>,
     pub(crate) pool: Option<KBox<crate::vm::ClassicRenderPool>>,
     /// The managers of a trimmed `pool`, for the next one.
     pub(crate) managers: Option<KBox<crate::vm::ClassicRenderManagers>>,
@@ -324,7 +367,7 @@ impl QuarantineWaiting {
     pub(crate) fn clear(&self) { self.0.store(0, Ordering::Relaxed); }
 }
 
-pub(super) fn reclaim_ready<T, S, const N: usize>(
+pub(crate) fn reclaim_ready<T, S, const N: usize>(
     slots: &Mutex<S>,
     ready: impl Fn(&T) -> bool,
     mut release: impl FnMut(T),
@@ -573,6 +616,8 @@ struct ClassicWaiter {
     seq: u64,
     kind: ClassicWaitKind,
     ewma_us: u32,
+    pipe: u64,
+    pipe_limit: u8,
     gate: Option<Fence>,
     since: u64,
     since_turn: u64,
@@ -784,8 +829,13 @@ impl ClassicEngineTrack {
         let mut blocker: Option<Fence> = None;
         for c in self.comp_timing.iter() {
             if c.vm_id == vm_id && !shim::fence_is_signaled(c.fence.raw()) {
-                let started_ns = c.published_ns.max(c.slot.retired_at_ns());
-                if classic_compute_is_long(c.owner.ewma_us(), started_ns, now_mono) {
+                let is_long = if c.slot.head_waiting_on_producer() {
+                    classic_sends_long_compute(c.owner.ewma_us())
+                } else {
+                    let started_ns = c.published_ns.max(c.slot.retired_at_ns());
+                    classic_compute_is_long(c.owner.ewma_us(), started_ns, now_mono)
+                };
+                if is_long {
                     blocker = Some(c.fence.clone());
                 }
             }
@@ -1052,11 +1102,28 @@ impl ClassicEngineTrack {
         fallback: Option<Fence>,
         now: u64,
     ) -> Option<Fence> {
+        self.register_waiter_compute(turn, vm_id, kind, ewma_us, 0, 0, fallback, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register_waiter_compute(
+        &mut self,
+        turn: ClassicTurn,
+        vm_id: u32,
+        kind: ClassicWaitKind,
+        ewma_us: u32,
+        pipe: u64,
+        pipe_limit: u8,
+        fallback: Option<Fence>,
+        now: u64,
+    ) -> Option<Fence> {
         if let Some(w) = self.waiting.iter_mut().find(|w| w.queue == turn.queue) {
             w.vm_id = vm_id;
             w.prio = turn.prio;
             w.kind = kind;
             w.ewma_us = ewma_us;
+            w.pipe = pipe;
+            w.pipe_limit = pipe_limit;
             w.since = now;
             if w.gate
                 .as_ref()
@@ -1080,6 +1147,8 @@ impl ClassicEngineTrack {
             seq,
             kind,
             ewma_us,
+            pipe,
+            pipe_limit,
             gate: Some(gate.clone()),
             since: now,
             since_turn: self.pub_turn,
@@ -1165,11 +1234,25 @@ impl ClassicEngineTrack {
                     return true;
                 }
                 if rt {
-                    self.active_comps.iter().any(|(id, _)| *id == w.vm_id)
-                } else {
-                    self.active_rt.iter().any(|(id, _)| *id == w.vm_id)
-                        || self.pub_rt.contains(&w.vm_id)
+                    if self.active_comps.iter().any(|(id, _)| *id == w.vm_id)
+                        || self.pub_comps.contains(&w.vm_id)
+                    {
+                        return true;
+                    }
+                } else if self.active_rt.iter().any(|(id, _)| *id == w.vm_id)
+                    || self.pub_rt.contains(&w.vm_id)
+                {
+                    return true;
                 }
+                w.pipe_limit != 0
+                    && vm_pipe_blocker(
+                        &self.active_comps,
+                        &self.pub_comps,
+                        w.vm_id,
+                        w.pipe,
+                        usize::from(w.pipe_limit),
+                    )
+                    .is_some()
             }
             ClassicWaitKind::LongCompute { rt } => {
                 if other_fences(&self.active_comps)
@@ -1198,11 +1281,25 @@ impl ClassicEngineTrack {
                     return true;
                 }
                 if rt {
-                    self.active_comps.iter().any(|(id, _)| *id == w.vm_id)
-                } else {
-                    self.active_rt.iter().any(|(id, _)| *id == w.vm_id)
-                        || self.pub_rt.contains(&w.vm_id)
+                    if self.active_comps.iter().any(|(id, _)| *id == w.vm_id)
+                        || self.pub_comps.contains(&w.vm_id)
+                    {
+                        return true;
+                    }
+                } else if self.active_rt.iter().any(|(id, _)| *id == w.vm_id)
+                    || self.pub_rt.contains(&w.vm_id)
+                {
+                    return true;
                 }
+                w.pipe_limit != 0
+                    && vm_pipe_blocker(
+                        &self.active_comps,
+                        &self.pub_comps,
+                        w.vm_id,
+                        w.pipe,
+                        usize::from(w.pipe_limit),
+                    )
+                    .is_some()
             }
             ClassicWaitKind::Render { mesh, initbm } => {
                 if initbm
@@ -1614,7 +1711,10 @@ pub(crate) fn vm_pipe_blocker(
     let mut others: [(u64, u64, Option<&Fence>); crate::chip::CLASSIC_VM_COMPUTE_PIPES] =
         [(0, 0, None); crate::chip::CLASSIC_VM_COMPUTE_PIPES];
     let mut n = 0;
-    for (_, f) in active.iter().filter(|e| e.0 == vm_id) {
+    for (_, f) in active
+        .iter()
+        .filter(|e| e.0 == vm_id && !shim::fence_is_signaled(e.1.raw()))
+    {
         let (ctx, seqno) = shim::fence_context_seqno(f.raw());
         if ctx == pipe { return None; }
         if let Some(o) = others[..n].iter_mut().find(|o| o.0 == ctx) {
@@ -1635,7 +1735,9 @@ pub(crate) fn rt_compute_blocker(
 ) -> Option<Fence> {
     let is_rt = |f: &Fence| active_rt.iter().any(|(_, r)| r.raw() == f.raw());
     active.iter().filter(|(id, f)| *id == vm_id && !shim::fence_is_signaled(f.raw()))
-        .find(|(_, f)| is_rt(f) != rt).map(|(_, f)| f.clone())
+        // All conflicting flights must retire. Waiting for the newest avoids
+        // retrying after each earlier stamp on its pipe. Recheck the others on wake.
+        .rfind(|(_, f)| is_rt(f) != rt).map(|(_, f)| f.clone())
 }
 
 pub(crate) struct ScsBinding {
@@ -1923,6 +2025,9 @@ impl Firmware {
         self.classic_recovery_active.load(Ordering::Acquire)
     }
 
+    /// Whether the kick gate is closed because the device goes to sleep.
+    pub(crate) fn sleep_paused(&self) -> bool { self.sleep_paused.load(Ordering::Acquire) }
+
     pub(super) fn classic_recovery_phase(&self) -> u32 {
         let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
         if priv_cpu.is_null() || !self.spec.is_classic() { return 0; }
@@ -2104,6 +2209,7 @@ impl Firmware {
         } else {
             ClassicWaitKind::Compute { rt }
         };
+        let pipe_limit = if rt { 1u8 } else { self.spec.vm_compute_pipes };
         let now = shim::timer_ns();
         let now_mono = crate::fence::now_ns();
         let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
@@ -2117,9 +2223,13 @@ impl Firmware {
             tr.prune_waiters(now);
             tr.prune_comp_timing(now_mono);
             let parked = if let Some(f) = tr.initbm_blocker() {
-                Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, Some(f), now))
+                Some(tr.register_waiter_compute(
+                    turn, vm_id, kind, ewma_us, pipe, pipe_limit, Some(f), now,
+                ))
             } else if tr.drain_holder(turn.queue, now) {
-                Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, None, now))
+                Some(tr.register_waiter_compute(
+                    turn, vm_id, kind, ewma_us, pipe, pipe_limit, None, now,
+                ))
             } else {
                 let mut to_wait: Option<Fence> = None;
                 other_vms_fences(&mut tr.active_comps, vm_id, &mut to_wait);
@@ -2129,13 +2239,17 @@ impl Firmware {
                 }
                 if let Some(f) = to_wait {
                     tr.note_contention(now);
-                    Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, Some(f), now))
+                    Some(tr.register_waiter_compute(
+                        turn, vm_id, kind, ewma_us, pipe, pipe_limit, Some(f), now,
+                    ))
                 } else if tr.pub_comps.iter().any(|&id| id != vm_id)
                     || tr.pub_renders.iter().any(|&id| id != vm_id)
                     || (is_long && tr.pub_renders.contains(&vm_id))
                 {
                     tr.note_contention(now);
-                    Some(tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, None, now))
+                    Some(tr.register_waiter_compute(
+                        turn, vm_id, kind, ewma_us, pipe, pipe_limit, None, now,
+                    ))
                 } else {
                     None
                 }
@@ -2167,7 +2281,7 @@ impl Firmware {
                 Ok(ClassicBegin::Blocked(None))
             } else {
                 let peer_waiting = tr.compute_yields_to_waiter(turn, vm_id, is_long, now);
-                let limit = if rt { 1 } else { usize::from(self.spec.vm_compute_pipes) };
+                let limit = usize::from(pipe_limit);
                 let blocker = tr
                     .compute_share_blocker(vm_id, peer_waiting, is_long, ewma_us, now)
                     .or_else(|| tr.compute_local_blocker(vm_id, pipe, rt, limit, now));
@@ -2178,7 +2292,9 @@ impl Firmware {
                         && tr.is_contended(now)
                         && wait_fence.as_ref().is_some_and(|f| !tr.published_by(turn.queue, f))
                     {
-                        let gate = tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, wait_fence, now);
+                        let gate = tr.register_waiter_compute(
+                            turn, vm_id, kind, ewma_us, pipe, pipe_limit, wait_fence, now,
+                        );
                         self.sync_classic_waiter_count(&tr);
                         core::sync::atomic::fence(Ordering::SeqCst);
                         let (n, delay) = tr.take_next_wakes(now, &mut wakes);
@@ -2195,7 +2311,9 @@ impl Firmware {
                         Ok(ClassicBegin::Blocked(wait_fence))
                     }
                 } else if tr.outranked(turn, vm_id) || peer_waiting {
-                    let gate = tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, None, now);
+                    let gate = tr.register_waiter_compute(
+                        turn, vm_id, kind, ewma_us, pipe, pipe_limit, None, now,
+                    );
                     self.sync_classic_waiter_count(&tr);
                     core::sync::atomic::fence(Ordering::SeqCst);
                     let (n, delay) = tr.take_next_wakes(now, &mut wakes);
@@ -2489,6 +2607,9 @@ impl Firmware {
                 let mut pairs = [PairLease::Taken; CLASSIC_RENDER_MAX_PAIRS];
                 for (id, p) in pairs.iter_mut().enumerate() {
                     if (pool.in_use & (1u32 << id)) == 0 {
+                        if pool.pipes[id].as_ref().is_some_and(|pipe| pipe.pin.pin_count() > 0) {
+                            continue;
+                        }
                         *p = pair_lease(
                             pool.pipes[id].as_ref()
                                 .and_then(|pipe| pipe.pool.as_ref().map(|rp| rp.owner())),
@@ -2565,16 +2686,21 @@ impl Firmware {
             rgraph_cached.clean_all();
             shim::dsb_sy();
             let render_template = crate::template::ClassicRenderTemplate::new()?;
+            let pin = ClassicPipePin::new_render(
+                fs_event_id,
+                rbase + CL_R_FS_USER_STAMP_OFF as u64,
+                rcbase + CL_R_FS_FW_STAMP_OFF as u64,
+            )?;
+            self.register_classic_producer(&pin);
             let slot = KBox::<ClassicRenderPipe>::new_uninit(GFP_KERNEL)?;
             Ok(slot.write(ClassicRenderPipe {
                 pair_id, ta_event_id, fs_event_id, rgraph, rgraph_cached, rwork, rwork_gva,
                 ta_head: 0,
                 fs_head: 0, submitted: 0, next_slot: 0, stamp_base: 0, last_target: 0,
-                tiling: crate::queue::TilingWaits::default(),
                 tilemaps: crate::queue::ClassicTilemaps::new(), last_rgen: 0,
                 slot_target: [None; crate::vm::CLASSIC_RENDER_SLOTS],
                 slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
-                slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS], registered: false,
+                slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS], registered: false, pin,
                 pool: None, managers: None, idle_since: None, scs_mode: false,
                 scs_bound: ScsBinding::NONE, render_template,
             }))
@@ -2588,6 +2714,12 @@ impl Firmware {
 
     #[inline(never)]
     pub(crate) fn return_classic_render_pipe(&self, mut pipe: KBox<ClassicRenderPipe>) {
+        // Clear vm_id under the leaf producer-table lock before recycling so active
+        // consumers cannot re-pin and pin_classic_producer cannot race 0 -> 1.
+        {
+            let table = self.classic_producers.lock();
+            clear_classic_producer_vm(&table[..], &pipe.pin);
+        }
         pipe.idle_since = Some(Instant::now());
         let owner = pipe.pool.as_ref().map(|rp| rp.owner());
         let id = pipe.pair_id as usize;
@@ -2662,6 +2794,7 @@ impl Firmware {
                 for (id, pair) in pairs.iter_mut().enumerate() {
                     if (pool.in_use & (1u32 << id)) != 0 { continue; }
                     let Some(pipe) = pool.pipes[id].as_ref() else { continue; };
+                    if pipe.pin.pin_count() > 0 { continue; }
                     let idle = pipe.idle_since.map_or(Delta::ZERO, |t| now - t);
                     *pair = pipe.pool.as_ref().map(|rp| (rp.owner(), idle));
                 }

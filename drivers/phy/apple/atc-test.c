@@ -165,6 +165,9 @@ static void atcphy_test_usb3_validate_device(struct kunit *test)
 	atcphy->hw = &atcphy_hw_t8103;
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_HOST, 0, NULL), 0);
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_DEVICE, 0, NULL), -EOPNOTSUPP);
+	atcphy->hw = &atcphy_hw_t8142;
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_HOST, 0, NULL), 0);
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_DEVICE, 0, NULL), -EOPNOTSUPP);
 	atcphy->hw = &atcphy_hw_t6030;
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_DEVICE, 0, NULL), 0);
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_DP, 0, NULL), -EOPNOTSUPP);
@@ -2446,6 +2449,68 @@ static void atcphy_test_idle_power_off_dt(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t6030, NULL, true));
 }
 
+/*
+ * An M5 port whose host stops and whose controller comes back as a device, as
+ * at a data role swap. Parking the host's PIPE holds the USB3 PHY in reset and
+ * only the host sequence releases it, so the device role must leave the PIPE
+ * parked and run on USB2. The next host gets SuperSpeed back.
+ */
+static void atcphy_test_t8142_device_role(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_powered_off(test);
+	struct phy *phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+	struct atcphy_test_election *election;
+	void __iomem *pipe;
+	u32 mux, native;
+
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	phy_set_drvdata(phy, atcphy);
+	election = kunit_kzalloc(test, sizeof(*election), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, election);
+	test->priv = election;
+	kunit_activate_static_stub(test, atcphy_pipehandler_lock, atcphy_test_lock);
+	kunit_activate_static_stub(test, atcphy_configure_pipehandler_usb3_host_t8122,
+				   atcphy_test_bist);
+	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_lanes);
+	atcphy_test_fake_regs(test, atcphy);
+	pipe = atcphy->regs.pipehandler;
+	atcphy->hw = &atcphy_hw_t8142;
+	atcphy->ss_tunables = true;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+
+	KUNIT_ASSERT_EQ(test, atcphy_usb3_set_mode(phy, PHY_MODE_USB_HOST, 0), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB3);
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_park_pipehandler(atcphy, true), 0);
+	native = readl(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE);
+	KUNIT_ASSERT_NE(test, native & (u32)PIPEHANDLER_NATIVE_RESET, 0U);
+
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_set_mode(phy, PHY_MODE_USB_DEVICE, 0), 0);
+	mux = readl(pipe + PIPEHANDLER_MUX_CTRL);
+	native = readl(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE);
+	KUNIT_EXPECT_FALSE_MSG(test,
+			       FIELD_GET(PIPEHANDLER_MUX_CTRL_DATA_T8142, mux) ==
+			       PIPEHANDLER_MUX_CTRL_DATA_USB3 &&
+			       (native & PIPEHANDLER_NATIVE_RESET),
+			       "device role on a USB3 PHY held in reset");
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB2);
+	KUNIT_EXPECT_EQ(test, atcphy->typec_mode, APPLE_ATCPHY_MODE_USB3);
+
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_set_mode(phy, PHY_MODE_USB_HOST, 0), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB3);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB3);
+
+	/* Another Mac on a Thunderbolt cable: the router keeps the lanes. */
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_EXPECT_EQ(test, atcphy_park_pipehandler(atcphy, true), 0);
+	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB4;
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_set_mode(phy, PHY_MODE_USB_DEVICE, 0), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB4);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+}
+
 static struct kunit_case atcphy_mux_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8103_usb3_machine_scope),
 	KUNIT_CASE(atcphy_test_idle_power_off_dt),
@@ -2454,6 +2519,7 @@ static struct kunit_case atcphy_mux_test_cases[] = {
 	KUNIT_CASE(atcphy_test_target_mode_t8132),
 	KUNIT_CASE(atcphy_test_t8132_device_role_usb2),
 	KUNIT_CASE(atcphy_test_usb3_validate_device),
+	KUNIT_CASE(atcphy_test_t8142_device_role),
 	KUNIT_CASE(atcphy_test_target_mode_t8132_cio),
 	KUNIT_CASE(atcphy_test_noop_same_mode),
 	KUNIT_CASE(atcphy_test_noop_needs_work),
@@ -3305,6 +3371,41 @@ static void atcphy_test_t8152_pipe_pending_rollback(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, atcphy_cio_in_mode(atcphy, APPLE_ATCPHY_MODE_OFF));
 }
 
+/*
+ * genpd looks at the device a domain hangs on. A PHY that a display processor
+ * drives through a light sleep has to put the device of each of its domains on
+ * the wakeup path, and none when nothing drives it.
+ */
+static void atcphy_test_t8152_pds_hold_awake(struct kunit *test)
+{
+	static const char * const names[] = {
+		"atcphy-test-pd0", "atcphy-test-pd1", "atcphy-test-pd2",
+	};
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	struct device *pd_devs[ARRAY_SIZE(names)];
+	struct dev_pm_domain_list pds = { .pd_devs = pd_devs, .num_pds = ARRAY_SIZE(names) };
+	unsigned int i;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP))
+		kunit_skip(test, "no wakeup path without CONFIG_PM_SLEEP");
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		pd_devs[i] = kunit_device_register(test, names[i]);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pd_devs[i]);
+	}
+	mutex_init(&atcphy->lock);
+	dev_set_drvdata(atcphy->dev, atcphy);
+	atcphy->cio_pds = &pds;
+
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		KUNIT_EXPECT_FALSE(test, device_awake_path(pd_devs[i]));
+
+	device_set_awake_path(atcphy->dev);
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		KUNIT_EXPECT_TRUE(test, device_awake_path(pd_devs[i]));
+}
+
 static int atcphy_test_t8152_lock_fail(struct apple_atcphy *atcphy)
 {
 	return -ETIMEDOUT;
@@ -3454,6 +3555,7 @@ static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_cio_idle),
 	KUNIT_CASE(atcphy_test_t8152_usb2_follows_mux),
 	KUNIT_CASE(atcphy_test_t8152_pipe_pending_rollback),
+	KUNIT_CASE(atcphy_test_t8152_pds_hold_awake),
 	KUNIT_CASE(atcphy_test_t8152_dp_usb3_stop_park_fail),
 	KUNIT_CASE(atcphy_test_t8152_dp_usb3_stop_port_off_fail),
 	KUNIT_CASE(atcphy_test_t8152_dp_usb3_sync_partial_rollback_retry),
@@ -3697,11 +3799,123 @@ static void atcphy_test_t8103_bist_reentry_and_usb3_dp_recovery(struct kunit *te
 	KUNIT_EXPECT_FALSE(test, atcphy->pipe_dirty);
 }
 
+static void atcphy_test_t8152_dp_target_and_validate(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	struct typec_altmode dp = { .svid = USB_TYPEC_DP_SID };
+	struct typec_mux_state state = { .alt = &dp };
+	struct phy phy = {};
+	union phy_configure_opts opts = {};
+	u32 dp_clock = 0;
+
+	phy_set_drvdata(&phy, atcphy);
+	mutex_init(&atcphy->lock);
+
+	/* Without dp-clock, DP alt mode stays off for legacy iBoot display drivers. */
+	state.mode = TYPEC_DP_STATE_C;
+	KUNIT_EXPECT_EQ(test, atcphy_cio_mux_target_mode(atcphy, &state), APPLE_ATCPHY_MODE_OFF);
+	state.mode = TYPEC_DP_STATE_D;
+	KUNIT_EXPECT_EQ(test, atcphy_cio_mux_target_mode(atcphy, &state), APPLE_ATCPHY_MODE_OFF);
+
+	/* With dp-clock, Pin C/E select 4-lane DP and Pin B/D/F select 2-lane USB3+DP. */
+	atcphy->regs.dp_clock = (void __iomem *)&dp_clock;
+	state.mode = TYPEC_DP_STATE_C;
+	KUNIT_EXPECT_EQ(test, atcphy_cio_mux_target_mode(atcphy, &state), APPLE_ATCPHY_MODE_DP);
+	state.mode = TYPEC_DP_STATE_E;
+	KUNIT_EXPECT_EQ(test, atcphy_cio_mux_target_mode(atcphy, &state), APPLE_ATCPHY_MODE_DP);
+	state.mode = TYPEC_DP_STATE_D;
+	KUNIT_EXPECT_EQ(test, atcphy_cio_mux_target_mode(atcphy, &state),
+			APPLE_ATCPHY_MODE_USB3_DP);
+	state.mode = TYPEC_DP_STATE_F;
+	KUNIT_EXPECT_EQ(test, atcphy_cio_mux_target_mode(atcphy, &state),
+			APPLE_ATCPHY_MODE_USB3_DP);
+
+	/* validate reports 0 when OFF, -EBUSY before lanes start, and 2/4 when running. */
+	atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+	KUNIT_EXPECT_EQ(test, atcphy_dpphy_validate(&phy, PHY_MODE_DP, 0, &opts), 0);
+	KUNIT_EXPECT_EQ(test, opts.dp.lanes, 0U);
+
+	atcphy->mode = APPLE_ATCPHY_MODE_DP;
+	atcphy->dp_t8152.rate = 0;
+	KUNIT_EXPECT_EQ(test, atcphy_dpphy_validate(&phy, PHY_MODE_DP, 0, &opts), -EBUSY);
+
+	atcphy->dp_t8152.rate = 2700;
+	KUNIT_EXPECT_EQ(test, atcphy_dpphy_validate(&phy, PHY_MODE_DP, 0, &opts), 0);
+	KUNIT_EXPECT_EQ(test, opts.dp.lanes, 4U);
+
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3_DP;
+	KUNIT_EXPECT_EQ(test, atcphy_dpphy_validate(&phy, PHY_MODE_DP, 0, &opts), 0);
+	KUNIT_EXPECT_EQ(test, opts.dp.lanes, 2U);
+}
+
+static void atcphy_test_t8152_dp_rates_and_drive(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	void __iomem *core = atcphy->regs.core;
+	u32 dp_clock = 0x05000000;
+	struct phy_configure_opts_dp opts = {};
+
+	mutex_init(&atcphy->lock);
+	atcphy->cio_powered = true;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3_DP;
+	atcphy->swap_lanes = false;
+	atcphy->regs.dp_clock = (void __iomem *)&dp_clock;
+
+	/* Pre-set CLKSW_STATUS bit so start poll succeeds on RAM buffer. */
+	writel(BIT(1), core + 0x6001c);
+	mutex_lock(&atcphy->lock);
+	KUNIT_EXPECT_EQ(test, atcphy_t8152_dp_start(atcphy, APPLE_ATCPHY_MODE_USB3_DP), 0);
+	mutex_unlock(&atcphy->lock);
+
+	KUNIT_EXPECT_EQ(test, atcphy->dp_t8152.lanes, 2U);
+	KUNIT_EXPECT_EQ(test, atcphy->dp_t8152.rate, 2700U);
+	KUNIT_EXPECT_EQ(test, (dp_clock >> 24) & 0xfU, 9U);
+	KUNIT_EXPECT_EQ(test, readl(core + 0x60014) & 0x1007U, 1U);
+	KUNIT_EXPECT_EQ(test, readl(core + 0x60018) & BIT(1), BIT(1));
+	/* Normal 2-lane USB3+DP uses PMA1 for DP; PMA0 (0x3000..0xc000) stays untouched. */
+	KUNIT_EXPECT_EQ(test, readl(core + 0x4c80), 0U);
+	KUNIT_EXPECT_EQ(test, readl(core + 0x4eb0), 0U);
+	KUNIT_EXPECT_NE(test, readl(core + 0xdc80), 0U);
+	KUNIT_EXPECT_NE(test, readl(core + 0xdeb0), 0U);
+
+	/* Link drop (rate 0) keeps AUX/PLL alive. */
+	opts.set_rate = 1;
+	opts.link_rate = 0;
+	KUNIT_EXPECT_EQ(test, atcphy_t8152_dp_configure(atcphy, &opts), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->dp_t8152.rate, 2700U);
+
+	/* Valid drive settings for 2 lanes succeed; 3 lanes or v+e > 3 rejected. */
+	memset(&opts, 0, sizeof(opts));
+	opts.set_voltages = 1;
+	opts.lanes = 2;
+	opts.voltage[0] = 1;
+	opts.pre[0] = 1;
+	opts.voltage[1] = 2;
+	opts.pre[1] = 0;
+	KUNIT_EXPECT_EQ(test, atcphy_t8152_dp_configure(atcphy, &opts), 0);
+	opts.lanes = 3;
+	KUNIT_EXPECT_EQ(test, atcphy_t8152_dp_configure(atcphy, &opts), -EINVAL);
+	opts.lanes = 2;
+	opts.voltage[0] = 2;
+	opts.pre[0] = 2;
+	KUNIT_EXPECT_EQ(test, atcphy_t8152_dp_configure(atcphy, &opts), -EINVAL);
+
+	/* Stop clears CLKSW_ENABLE and rate when CLKSW_STATUS clears. */
+	writel(0, core + 0x6001c);
+	mutex_lock(&atcphy->lock);
+	KUNIT_EXPECT_EQ(test, atcphy_t8152_dp_stop(atcphy), 0);
+	mutex_unlock(&atcphy->lock);
+	KUNIT_EXPECT_EQ(test, atcphy->dp_t8152.rate, 0U);
+	KUNIT_EXPECT_EQ(test, readl(core + 0x60018) & BIT(1), 0U);
+}
+
 static struct kunit_case atcphy_t8103_dp_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8103_dp_stop),
 	KUNIT_CASE(atcphy_test_t8103_dp_stop_guards),
 	KUNIT_CASE(atcphy_test_dpphy_submode),
 	KUNIT_CASE(atcphy_test_t8103_bist_reentry_and_usb3_dp_recovery),
+	KUNIT_CASE(atcphy_test_t8152_dp_target_and_validate),
+	KUNIT_CASE(atcphy_test_t8152_dp_rates_and_drive),
 	{}
 };
 

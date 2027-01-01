@@ -732,6 +732,7 @@
 #include "hwmon-mini.dtsi"
 #include "t8132-fan-control.dtsi"
 #include "t8132-j773g-hwmon-rails.dtsi"
+#include "t8132-gpu-temp.dtsi"
 
 /*
  * ADT /arm-io/aon-ptd ptd_data_table entry "IFtb" (ver=1, start=0x56,

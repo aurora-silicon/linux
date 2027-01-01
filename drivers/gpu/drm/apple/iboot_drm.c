@@ -630,6 +630,7 @@ static void iboot_cancel_swap_locked(struct dcp_iboot *ib)
 {
 	hrtimer_cancel(&ib->swap_timer);
 	ib->pending = -1;
+	ib->next_swap = 0;
 }
 
 static void iboot_clear_dp_caps(struct t8152_display *d)
@@ -1390,10 +1391,43 @@ static bool iboot_scanning_locked(struct dcp_iboot *ib)
 	       !apple_rtkit_is_crashed(rtk);
 }
 
+/*
+ * SET_SURFACE completes before scanout. Charging a full refresh from the
+ * reply adds the call latency to every frame. Keep the scheduled start
+ * across small wakeup delays, limiting phase correction to 1/16 of a
+ * refresh. This absorbs timer jitter without letting consecutive starts
+ * get closer than 15/16 of a refresh (7.81 ms at 120 Hz).
+ */
+static ktime_t iboot_swap_deadline(struct dcp_iboot *ib, ktime_t start, ktime_t done)
+{
+	const s64 period = iboot_period_ns(ib);
+	const s64 max_lateness = period / 16;
+	ktime_t slot = ib->next_swap;
+	ktime_t next;
+
+	/*
+	 * A standard mode added by the firmware can use a CVT clock slower
+	 * than its advertised rate (see iboot_find_mode). Keep the original
+	 * post-reply interval there to avoid queueing ahead of scanout.
+	 */
+	if (ib->cur_mode.flags[0] & BIT(6))
+		return ktime_add_ns(done, period);
+
+	if (!slot || ktime_after(start, ktime_add_ns(slot, max_lateness)))
+		slot = start;
+
+	/* A missed slot is lost. Never drain a backlog of requests. */
+	next = ktime_add_ns(slot, period);
+	if (!ktime_before(done, next))
+		return ktime_add_ns(done, period);
+	return next;
+}
+
 /* Show scan[buf]. Called with ib->lock held. */
 static void iboot_swap_locked(struct dcp_iboot *ib, unsigned int buf, u32 w,
 			      u32 h, u32 pitch)
 {
+	ktime_t start, done;
 	int ret;
 
 	if (!iboot_scanning_locked(ib))
@@ -1401,15 +1435,19 @@ static void iboot_swap_locked(struct dcp_iboot *ib, unsigned int buf, u32 w,
 
 	/* The pipe must see the whole frame before it is swapped in. */
 	wmb();
+	start = ktime_get();
 	ret = ibootep_set_surface(ib->dcp, ib->scan_dva[buf], w, h, pitch, ib->hdr_active);
+	done = ktime_get();
+	/* A failed attempt uses its slot, but leaves the front buffer live. */
+	ib->next_swap = iboot_swap_deadline(ib, start, done);
 	if (ret) {
 		/* Still on the old buffer, which misses this frame. */
 		dev_err_ratelimited(ib->dcp->dev, "swap failed: %d\n", ret);
 		ib->stale[ib->front] = DRM_RECT_INIT(0, 0, INT_MAX / 2, INT_MAX / 2);
 		return;
 	}
-	ib->last_swap = ktime_get();
-	ib->retired[ib->front] = ib->last_swap;
+	/* Buffer reuse must still wait a full refresh after the reply. */
+	ib->retired[ib->front] = done;
 	ib->front = buf;
 }
 
@@ -1418,7 +1456,8 @@ static void iboot_swap_work(struct work_struct *work)
 	struct dcp_iboot *ib = container_of(work, struct dcp_iboot, swap_work);
 
 	mutex_lock(&ib->lock);
-	if (ib->pending >= 0) {
+	/* Work queued before a modeset can see a new, still armed slot. */
+	if (ib->pending >= 0 && !ktime_before(ktime_get(), ib->next_swap)) {
 		iboot_swap_locked(ib, ib->pending, ib->pending_w,
 				  ib->pending_h, ib->pending_pitch);
 		ib->pending = -1;
@@ -1577,9 +1616,8 @@ static void iboot_hdr_copy(void *dst, unsigned int pitch, const struct iosys_map
  * SET_SURFACE returns before the pipe takes the buffer at its next frame
  * start, and there is no vblank interrupt. Several swaps within one refresh
  * let an older frame stay on screen (a cursor that jumps back), so swaps are
- * spaced one refresh apart: a frame that comes sooner waits in a pending
- * buffer, which a newer frame overwrites, and a timer swaps it in. The
- * commit itself never waits, so a client's next frame is not held up.
+ * paced on a refresh schedule. A timer submits an early frame at the
+ * next slot. Until then a newer frame can replace the pending one.
  */
 static void iboot_plane_atomic_update(struct drm_plane *plane,
 				      struct drm_atomic_commit *state)
@@ -1593,7 +1631,7 @@ static void iboot_plane_atomic_update(struct drm_plane *plane,
 	struct drm_rect clip, source_clip, src, full, damage = { 0, 0, 0, 0 };
 	unsigned int pitch, back;
 	struct iosys_map dst;
-	s64 period, since;
+	s64 period;
 
 	if (!fb || !new->visible)
 		return;
@@ -1625,11 +1663,13 @@ static void iboot_plane_atomic_update(struct drm_plane *plane,
 		s64 wait;
 
 		back = ktime_before(ib->retired[a], ib->retired[b]) ? a : b;
-		/* Off screen for a full refresh: only after a mode change. */
+		/* A slow reply can leave less than a refresh since retirement. */
 		wait = period - ktime_to_ns(ktime_sub(ktime_get(), ib->retired[back]));
-		if (ib->mode_set && wait > 0)
-			usleep_range(div_s64(wait, NSEC_PER_USEC),
-				     div_s64(wait, NSEC_PER_USEC) + 100);
+		if (wait > 0) {
+			unsigned long us = DIV_ROUND_UP_ULL(wait, NSEC_PER_USEC);
+
+			usleep_range(us, us + 100);
+		}
 	}
 	clip = ib->stale[back];
 	iboot_rect_grow(&clip, &damage);
@@ -1651,8 +1691,7 @@ static void iboot_plane_atomic_update(struct drm_plane *plane,
 	if (back == ib->front)
 		goto out;
 
-	since = ktime_to_ns(ktime_sub(ktime_get(), ib->last_swap));
-	if (ib->pending < 0 && (!ib->mode_set || since >= period)) {
+	if (ib->pending < 0 && !ktime_before(ktime_get(), ib->next_swap)) {
 		iboot_swap_locked(ib, back, drm_rect_width(&full),
 				  drm_rect_height(&full), pitch);
 		goto out;
@@ -1662,8 +1701,7 @@ static void iboot_plane_atomic_update(struct drm_plane *plane,
 	ib->pending_pitch = pitch;
 	if (ib->pending < 0) {
 		ib->pending = back;
-		hrtimer_start(&ib->swap_timer, ktime_add_ns(ib->last_swap, period),
-			      HRTIMER_MODE_ABS);
+		hrtimer_start(&ib->swap_timer, ib->next_swap, HRTIMER_MODE_ABS);
 	}
 out:
 	mutex_unlock(&ib->lock);
@@ -2773,6 +2811,79 @@ static void iboot_test_hdr_crop(struct kunit *test)
 	}
 }
 
+static void iboot_test_swap_cadence(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-cadence")->ib;
+	const s64 period = NSEC_PER_SEC / 120;
+	const ktime_t epoch = 5 * NSEC_PER_SEC;
+
+	/* A 1.35 ms call plus a full refresh used to limit 120 Hz to 103 Hz. */
+	ib->cur_mode.fps = cpu_to_le32(120 << 16);
+	for (int i = 0; i < 120; i++) {
+		ktime_t start = epoch + i * period + (i % 5) * 50 * NSEC_PER_USEC;
+		ktime_t done = start + 1350 * NSEC_PER_USEC;
+
+		ib->next_swap = iboot_swap_deadline(ib, start, done);
+		KUNIT_ASSERT_EQ(test, ib->next_swap, epoch + (i + 1) * period);
+	}
+}
+
+static void iboot_test_swap_overrun(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-overrun")->ib;
+	const s64 period = NSEC_PER_SEC / 60;
+	const ktime_t slot = 3 * NSEC_PER_SEC;
+	ktime_t start = slot + period / 16;
+	ktime_t done = slot + period;
+
+	ib->cur_mode.fps = cpu_to_le32(60 << 16);
+	ib->next_swap = slot;
+	/* At the jitter limit keep phase. One nanosecond later restart it. */
+	KUNIT_EXPECT_EQ(test, iboot_swap_deadline(ib, start, start), slot + period);
+	start++;
+	KUNIT_EXPECT_EQ(test, iboot_swap_deadline(ib, start, start), start + period);
+	start = slot + 20 * period;
+	KUNIT_EXPECT_EQ(test, iboot_swap_deadline(ib, start, start), start + period);
+
+	/* A reply at or past the next slot must not trigger an immediate swap. */
+	KUNIT_EXPECT_EQ(test, iboot_swap_deadline(ib, slot, done - 1), done);
+	KUNIT_EXPECT_EQ(test, iboot_swap_deadline(ib, slot, done), done + period);
+	done += 4 * period;
+	KUNIT_EXPECT_EQ(test, iboot_swap_deadline(ib, slot, done), done + period);
+}
+
+static void iboot_test_standard_swap(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-standard")->ib;
+	const s64 period = NSEC_PER_SEC / 60;
+	const ktime_t start = NSEC_PER_SEC;
+	const ktime_t done = start + NSEC_PER_MSEC;
+
+	ib->cur_mode.fps = cpu_to_le32(60 << 16);
+	ib->cur_mode.flags[0] = BIT(6);
+	KUNIT_EXPECT_EQ(test, iboot_swap_deadline(ib, start, done), done + period);
+	ib->next_swap = start;
+	KUNIT_EXPECT_EQ(test, iboot_swap_deadline(ib, start, done), done + period);
+	ib->cur_mode.flags[0] = 0;
+	KUNIT_EXPECT_EQ(test, iboot_swap_deadline(ib, start, done), start + period);
+}
+
+static void iboot_test_stale_swap_work(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-swap")->ib;
+
+	/* Work from the old mode must leave a future slot for its own timer. */
+	ib->pending = 1;
+	ib->next_swap = KTIME_MAX;
+	iboot_swap_work(&ib->swap_work);
+	KUNIT_EXPECT_EQ(test, ib->pending, 1);
+
+	/* A due frame on a powered-down pipe is discarded. */
+	ib->next_swap = 0;
+	iboot_swap_work(&ib->swap_work);
+	KUNIT_EXPECT_EQ(test, ib->pending, -1);
+}
+
 static void iboot_test_hdr_transition(struct kunit *test)
 {
 	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-hdr-black")->ib;
@@ -2782,14 +2893,20 @@ static void iboot_test_hdr_transition(struct kunit *test)
 	memset(memory, 0xab, sizeof(memory));
 	ib->scan_wc[0] = memory;
 	ib->pending = 1;
+	ib->next_swap = NSEC_PER_SEC;
+	ib->retired[2] = 123;
 	ib->scan[0].size = 128;
 	iboot_blank_transition(ib);
 	KUNIT_EXPECT_EQ(test, ib->pending, -1);
+	KUNIT_EXPECT_EQ(test, ib->next_swap, 0);
+	KUNIT_EXPECT_EQ(test, ib->retired[2], 123);
 	KUNIT_EXPECT_NULL(test, memchr_inv(memory, 0, 128));
 	KUNIT_EXPECT_EQ(test, memory[128], (u8)0xab);
 	ib->mode_set = true;
 	ib->pending = 2;
+	ib->next_swap = 2 * NSEC_PER_SEC;
 	iboot_mode_error(ib);
+	KUNIT_EXPECT_EQ(test, ib->next_swap, 0);
 	KUNIT_EXPECT_FALSE(test, ib->mode_set);
 	KUNIT_EXPECT_TRUE(test, ib->hdr_failed);
 	KUNIT_EXPECT_TRUE(test, ib->hdr_notify);
@@ -5254,6 +5371,10 @@ static struct kunit_case iboot_drm_test_cases[] = {
 	KUNIT_CASE(iboot_test_hdr_link),
 	KUNIT_CASE(iboot_test_hdr_pixels),
 	KUNIT_CASE(iboot_test_hdr_crop),
+	KUNIT_CASE(iboot_test_swap_cadence),
+	KUNIT_CASE(iboot_test_swap_overrun),
+	KUNIT_CASE(iboot_test_standard_swap),
+	KUNIT_CASE(iboot_test_stale_swap_work),
 	KUNIT_CASE(iboot_test_hdr_transition),
 	KUNIT_CASE(iboot_test_hdr_relink),
 	KUNIT_CASE(iboot_test_relink_limits),

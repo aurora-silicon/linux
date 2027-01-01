@@ -611,6 +611,21 @@ impl CommandPool {
         Ok(true)
     }
 
+    /// When the firmware started and ended slot `i`'s retired command, in ticks of the base
+    /// clock, from the kernel timestamp pair its Timestamp operations write. Zero for a stamp
+    /// it did not write: the pair is cleared for each use.
+    pub(crate) fn stage_times(&self, i: usize) -> Result<[u64; 2]> {
+        if i >= POOL_SLOTS { return Err(EINVAL); }
+        let p = g14_v27_2_abi::pool_command(i, g14_v27_2_abi::published_buffer(self.published, i));
+        let pair = &self.stamps.as_slice()[p * 0x80..][..16];
+        crate::pgtable::clean_invalidate_poc(pair.as_ptr(), pair.len());
+        crate::pgtable::poc_barrier();
+        let word = |at: usize| -> Result<u64> {
+            Ok(u64::from(self.stamps.shared_index(p * 0x80 + at)?.load(Ordering::Relaxed)))
+        };
+        Ok([word(0)? | word(4)? << 32, word(8)? | word(12)? << 32])
+    }
+
     /// Slot `i`'s record count (+0xc), its retirement cursor and whether the firmware still
     /// holds it in the queue's tracking list (+0x94), for a stall report.
     pub(crate) fn describe(&self, i: usize) -> Result<(u32, u32, u32)> {

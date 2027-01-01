@@ -265,6 +265,8 @@ mod macsmc_ffi {
             permille: c_uint,
             min_step_rpm: c_uint,
         ) -> c_int;
+        fn macsmc_hwmon_fans_managed(dev: *mut bindings::device) -> bool;
+        fn macsmc_hwmon_fans_set_target_offset(dev: *mut bindings::device, offset_mc: c_uint);
     }
 
     #[inline]
@@ -275,6 +277,18 @@ mod macsmc_ffi {
     ) -> i32 {
         // SAFETY: `dev` is a locked bound `macsmc-hwmon` device.
         unsafe { macsmc_hwmon_fans_request(dev, permille, min_step_rpm) }
+    }
+
+    #[inline]
+    pub(super) fn fans_managed(dev: *mut bindings::device) -> bool {
+        // SAFETY: `dev` is a locked bound `macsmc-hwmon` device.
+        unsafe { macsmc_hwmon_fans_managed(dev) }
+    }
+
+    #[inline]
+    pub(super) fn fans_set_target_offset(dev: *mut bindings::device, offset_mc: u32) {
+        // SAFETY: `dev` is a locked bound `macsmc-hwmon` device.
+        unsafe { macsmc_hwmon_fans_set_target_offset(dev, offset_mc) }
     }
 }
 
@@ -293,6 +307,14 @@ mod macsmc_ffi {
     ) -> i32 {
         -(bindings::ENODEV as i32)
     }
+
+    #[inline]
+    pub(super) fn fans_managed(_dev: *mut bindings::device) -> bool {
+        false
+    }
+
+    #[inline]
+    pub(super) fn fans_set_target_offset(_dev: *mut bindings::device, _offset_mc: u32) {}
 }
 
 #[inline]
@@ -1523,6 +1545,20 @@ pub(crate) fn fans_request(dev: *mut bindings::device, permille: u32, min_step_r
     }
 }
 
+pub(crate) fn fans_managed() -> bool {
+    let Some(hwmon) = MacsmcHwmonGuard::acquire() else {
+        return false;
+    };
+    macsmc_ffi::fans_managed(hwmon.0)
+}
+
+pub(crate) fn fans_set_target_offset(offset_mc: u32) {
+    let Some(hwmon) = MacsmcHwmonGuard::acquire() else {
+        return;
+    };
+    macsmc_ffi::fans_set_target_offset(hwmon.0, offset_mc);
+}
+
 #[cfg(CONFIG_CPU_FREQ)]
 mod feed_qos_impl {
     use super::*;
@@ -1539,11 +1575,125 @@ mod feed_qos_impl {
         reqs: Opaque<[bindings::freq_qos_request; AURORA_FEED_MAX_POLICIES]>,
         maxima: [u32; AURORA_FEED_MAX_POLICIES],
         applied: [u32; AURORA_FEED_MAX_POLICIES],
+        rep_cpus: [c_int; AURORA_FEED_MAX_POLICIES],
         wanted: bool,
     }
 
     // SAFETY: Accessed exclusively while holding `FeedQosCtx::lock`.
     unsafe impl Send for FeedQosState {}
+
+    /// # Safety
+    /// `mask` must point to a live `bindings::cpumask_var_t` synchronized by `policy->rwsem`.
+    #[inline]
+    unsafe fn cpumask_var_ptr(mask: *const bindings::cpumask_var_t) -> *mut bindings::cpumask {
+        #[cfg(CONFIG_CPUMASK_OFFSTACK)]
+        {
+            // SAFETY: Caller guarantees `mask` points to a live `cpumask_var_t` under `policy->rwsem`.
+            unsafe { ptr::read(mask) }
+        }
+        #[cfg(not(CONFIG_CPUMASK_OFFSTACK))]
+        {
+            mask.cast::<bindings::cpumask>().cast_mut()
+        }
+    }
+
+    fn feed_top_cpu_capacity() -> c_ulong {
+        let mut top: c_ulong = 0;
+        let nr = kernel::cpu::nr_cpu_ids();
+        // SAFETY: `cpu_possible_mask` is a kernel global valid for the lifetime of the kernel.
+        let mask = unsafe { bindings::cpu_possible_mask() };
+        let mut cpu: c_int = -1;
+        loop {
+            // SAFETY: `mask` is a valid `cpumask` pointer.
+            let next = unsafe { bindings::cpumask_next(cpu, mask) };
+            if next >= nr {
+                break;
+            }
+            // SAFETY: `next < nr_cpu_ids`.
+            let cap = unsafe { bindings::arch_scale_cpu_capacity(next as c_int) };
+            if cap > top {
+                top = cap;
+            }
+            cpu = next as c_int;
+        }
+        top
+    }
+
+    /// # Safety
+    /// `policy` must be null or a valid live `cpufreq_policy` with `policy->rwsem` held.
+    unsafe fn feed_policy_rep_cpu(policy: *mut bindings::cpufreq_policy) -> c_int {
+        if policy.is_null() {
+            return -1;
+        }
+        // SAFETY: Caller holds `policy->rwsem` on a live `cpufreq_policy`.
+        let related = unsafe { cpumask_var_ptr(ptr::addr_of!((*policy).related_cpus)) };
+        // SAFETY: Non-null `cpumask` pointer is valid while `policy->rwsem` is held.
+        let cpus = if !related.is_null() && unsafe { !bindings::cpumask_empty(related) } {
+            related
+        } else {
+            // SAFETY: Caller holds `policy->rwsem` on a live `cpufreq_policy`.
+            let active = unsafe { cpumask_var_ptr(ptr::addr_of!((*policy).cpus)) };
+            // SAFETY: Non-null `cpumask` pointer is valid while `policy->rwsem` is held.
+            if !active.is_null() && unsafe { !bindings::cpumask_empty(active) } {
+                active
+            } else {
+                ptr::null_mut()
+            }
+        };
+
+        let nr = kernel::cpu::nr_cpu_ids();
+        let mut best_cpu: c_int = -1;
+        let mut best_cap: c_ulong = 0;
+        if !cpus.is_null() {
+            let mut cpu: c_int = -1;
+            loop {
+                // SAFETY: `cpus` is a valid non-null `cpumask` pointer under `policy->rwsem`.
+                let next = unsafe { bindings::cpumask_next(cpu, cpus) };
+                if next >= nr {
+                    break;
+                }
+                // SAFETY: `next < nr_cpu_ids`.
+                let c = unsafe { bindings::arch_scale_cpu_capacity(next as c_int) };
+                if best_cpu < 0 || c > best_cap {
+                    best_cpu = next as c_int;
+                    best_cap = c;
+                }
+                cpu = next as c_int;
+            }
+        } else {
+            // SAFETY: Caller holds `policy->rwsem` on a live `cpufreq_policy`.
+            let pcpu = unsafe { ptr::read(ptr::addr_of!((*policy).cpu)) };
+            if pcpu < nr {
+                best_cpu = pcpu as c_int;
+            }
+        }
+        best_cpu
+    }
+
+    #[inline]
+    fn feed_cpu_capacity(cpu: c_int) -> c_ulong {
+        if cpu >= 0 && (cpu as u32) < kernel::cpu::nr_cpu_ids() {
+            // SAFETY: `0 <= cpu < nr_cpu_ids`.
+            unsafe { bindings::arch_scale_cpu_capacity(cpu) }
+        } else {
+            0
+        }
+    }
+
+    // Floor high-capacity (P- and M-cluster) policies while skipping true
+    // efficiency (E-cluster) policies. Across Apple Silicon DTs, normalized
+    // E-cluster capacities span ~37% to ~56% of the top P-cluster (383/1024 on
+    // T604x M4 Pro/Max up to 576/1024 on T6030 M3 Pro), whereas T6050 M5 Pro/Max
+    // M-cores normalize to ~74% (754/1024, raw 794 at 4380 MHz vs P 1024 at
+    // 4608 MHz) and run overflow renderer/submit threads. A 2/3 (66.7%) cutoff
+    // keeps P- and M-clusters floored while leaving true E-clusters unfloored.
+    #[inline]
+    fn feed_policy_eligible(policy_cap: c_ulong, top_cap: c_ulong) -> bool {
+        if top_cap == 0 || policy_cap == 0 {
+            return true;
+        }
+        policy_cap.saturating_mul(3) >= top_cap.saturating_mul(2)
+    }
 
     impl FeedQosState {
         fn new() -> impl PinInit<Self> {
@@ -1555,27 +1705,45 @@ mod feed_qos_impl {
                 }),
                 maxima: [0; AURORA_FEED_MAX_POLICIES],
                 applied: [bindings::FREQ_QOS_MIN_DEFAULT_VALUE; AURORA_FEED_MAX_POLICIES],
+                rep_cpus: [-1; AURORA_FEED_MAX_POLICIES],
                 wanted: false,
             })
         }
 
         #[inline]
-        fn target_floor(maximum: u32, floor_pct: u32, enabled: bool) -> u32 {
-            if enabled {
+        fn target_floor(
+            maximum: u32,
+            floor_pct: u32,
+            enabled: bool,
+            policy_cap: c_ulong,
+            top_cap: c_ulong,
+        ) -> u32 {
+            if enabled && feed_policy_eligible(policy_cap, top_cap) {
                 ((u64::from(maximum) * u64::from(floor_pct)) / 100) as u32
             } else {
                 bindings::FREQ_QOS_MIN_DEFAULT_VALUE
             }
         }
 
-        fn apply(self: Pin<&mut Self>, floor_pct: u32, active: bool) -> bool {
+        fn apply_caps(
+            self: Pin<&mut Self>,
+            floor_pct: u32,
+            active: bool,
+            caps: Option<&[c_ulong; AURORA_FEED_MAX_POLICIES]>,
+            top_cap: c_ulong,
+        ) -> bool {
             let this = self.project();
             let mut applied_any = false;
             for i in 0..AURORA_FEED_MAX_POLICIES {
                 if this.policies[i].is_null() {
                     continue;
                 }
-                let value = Self::target_floor(this.maxima[i], floor_pct, active);
+                let policy_cap = match caps {
+                    Some(c) => c[i],
+                    None => feed_cpu_capacity(this.rep_cpus[i]),
+                };
+                let value =
+                    Self::target_floor(this.maxima[i], floor_pct, active, policy_cap, top_cap);
                 if this.applied[i] != value {
                     // SAFETY: Slot `i` is registered, pinned, and exclusively locked;
                     // the policy kobject reference keeps its constraints alive until removal.
@@ -1597,6 +1765,10 @@ mod feed_qos_impl {
                 }
             }
             applied_any
+        }
+
+        fn apply(self: Pin<&mut Self>, floor_pct: u32, active: bool) -> bool {
+            self.apply_caps(floor_pct, active, None, feed_top_cpu_capacity())
         }
 
         /// # Safety
@@ -1633,9 +1805,11 @@ mod feed_qos_impl {
                 return;
             }
             // SAFETY: Take a kobject reference matched by `cpufreq_cpu_put` in `remove`.
+            // Caller holds `policy->rwsem`, so reading policy cpumasks / cpu is synchronized.
             unsafe {
                 bindings::kobject_get(ptr::addr_of_mut!((*policy).kobj));
                 this.maxima[slot] = (*policy).cpuinfo.max_freq;
+                this.rep_cpus[slot] = feed_policy_rep_cpu(policy);
             }
             this.policies[slot] = policy;
             this.applied[slot] = bindings::FREQ_QOS_MIN_DEFAULT_VALUE;
@@ -1660,6 +1834,7 @@ mod feed_qos_impl {
                 this.policies[i] = ptr::null_mut();
                 this.maxima[i] = 0;
                 this.applied[i] = bindings::FREQ_QOS_MIN_DEFAULT_VALUE;
+                this.rep_cpus[i] = -1;
                 return;
             }
         }
@@ -1818,6 +1993,167 @@ mod feed_qos_impl {
         }
         // SAFETY: Notifier is unregistered and all QoS requests are removed; reclaim `KBox`.
         unsafe { drop(KBox::from_raw(ctx)) };
+    }
+
+    #[kernel::macros::kunit_tests(aurora_feed_qos)]
+    mod feed_qos_tests {
+        use super::*;
+
+        #[test]
+        fn aurora_feed_qos_eligibility_test() {
+            // T6041 M4 Max / T6030 M3 Pro E-clusters stay below 2/3 cutoff.
+            assert!(!feed_policy_eligible(383, 1024));
+            assert!(!feed_policy_eligible(576, 1024));
+            assert!(!feed_policy_eligible(682, 1024));
+            assert!(feed_policy_eligible(683, 1024));
+            assert!(feed_policy_eligible(1024, 1024));
+
+            assert_eq!(
+                FeedQosState::target_floor(2_592_000, 100, true, 383, 1024),
+                bindings::FREQ_QOS_MIN_DEFAULT_VALUE
+            );
+            assert_eq!(
+                FeedQosState::target_floor(4_512_000, 100, true, 1024, 1024),
+                4_512_000
+            );
+            assert_eq!(
+                FeedQosState::target_floor(4_512_000, 50, true, 1024, 1024),
+                2_256_000
+            );
+            assert_eq!(
+                FeedQosState::target_floor(4_512_000, 100, false, 1024, 1024),
+                bindings::FREQ_QOS_MIN_DEFAULT_VALUE
+            );
+
+            // T6050 M-cores (~74% normalized, 754/1024; raw 794/1024) stay floored.
+            assert!(feed_policy_eligible(754, 1024));
+            assert!(feed_policy_eligible(794, 1024));
+            assert_eq!(
+                FeedQosState::target_floor(4_380_000, 100, true, 754, 1024),
+                4_380_000
+            );
+            assert_eq!(
+                FeedQosState::target_floor(4_380_000, 100, true, 794, 1024),
+                4_380_000
+            );
+
+            // Symmetric SMP or uninitialized capacity allows all policies.
+            assert!(feed_policy_eligible(1024, 1024));
+            assert!(feed_policy_eligible(0, 0));
+            assert_eq!(
+                FeedQosState::target_floor(3_000_000, 100, true, 0, 0),
+                3_000_000
+            );
+        }
+
+        #[test]
+        fn aurora_feed_qos_cluster_apply_test() -> Result {
+            let maxima = [4_512_000u32, 2_592_000, 4_512_000];
+            let asym_caps: [c_ulong; AURORA_FEED_MAX_POLICIES] = [1024, 383, 1024, 0, 0, 0, 0, 0];
+            let sym_caps: [c_ulong; AURORA_FEED_MAX_POLICIES] = [1024, 1024, 1024, 0, 0, 0, 0, 0];
+
+            let mut state = KBox::pin_init(FeedQosState::new(), GFP_KERNEL)?;
+            let new_pol = || {
+                KBox::pin_init(
+                    Opaque::ffi_init(|slot: *mut bindings::cpufreq_policy| {
+                        // SAFETY: `slot` is valid for writing a zeroed `cpufreq_policy` in place.
+                        unsafe { ptr::write_bytes(slot, 0, 1) };
+                    }),
+                    GFP_KERNEL,
+                )
+            };
+            let pols = [new_pol()?, new_pol()?, new_pol()?];
+
+            for i in 0..3 {
+                let pol = pols[i].get();
+                // SAFETY: `pol` is a valid zeroed `cpufreq_policy` owned by `pols[i]`.
+                unsafe {
+                    bindings::freq_constraints_init(ptr::addr_of_mut!((*pol).constraints));
+                    let this = state.as_mut().project();
+                    let ret = bindings::freq_qos_add_request(
+                        ptr::addr_of_mut!((*pol).constraints),
+                        this.reqs
+                            .get()
+                            .cast::<bindings::freq_qos_request>()
+                            .add(i),
+                        bindings::freq_qos_req_type_FREQ_QOS_MIN,
+                        bindings::FREQ_QOS_MIN_DEFAULT_VALUE as i32,
+                    );
+                    assert_eq!(ret, 0);
+                    this.policies[i] = pol;
+                    this.maxima[i] = maxima[i];
+                    this.applied[i] = bindings::FREQ_QOS_MIN_DEFAULT_VALUE;
+                }
+            }
+
+            // Asymmetric P0/E/P1: both P-clusters floored, E-cluster stays at 0.
+            assert!(state.as_mut().apply_caps(100, true, Some(&asym_caps), 1024));
+            assert_eq!(state.applied[0], 4_512_000);
+            assert_eq!(state.applied[1], bindings::FREQ_QOS_MIN_DEFAULT_VALUE);
+            assert_eq!(state.applied[2], 4_512_000);
+            // SAFETY: `pols[i]` constraints are initialized and live.
+            unsafe {
+                assert_eq!(
+                    bindings::freq_qos_read_value(
+                        ptr::addr_of_mut!((*pols[0].get()).constraints),
+                        bindings::freq_qos_req_type_FREQ_QOS_MIN,
+                    ),
+                    4_512_000
+                );
+                assert_eq!(
+                    bindings::freq_qos_read_value(
+                        ptr::addr_of_mut!((*pols[1].get()).constraints),
+                        bindings::freq_qos_req_type_FREQ_QOS_MIN,
+                    ),
+                    bindings::FREQ_QOS_MIN_DEFAULT_VALUE as i32
+                );
+                assert_eq!(
+                    bindings::freq_qos_read_value(
+                        ptr::addr_of_mut!((*pols[2].get()).constraints),
+                        bindings::freq_qos_req_type_FREQ_QOS_MIN,
+                    ),
+                    4_512_000
+                );
+            }
+
+            // Disable drops both P-cluster floors cleanly.
+            assert!(!state.as_mut().apply_caps(100, false, Some(&asym_caps), 1024));
+            for i in 0..3 {
+                assert_eq!(state.applied[i], bindings::FREQ_QOS_MIN_DEFAULT_VALUE);
+                // SAFETY: `pols[i]` constraints are initialized and live.
+                let val = unsafe {
+                    bindings::freq_qos_read_value(
+                        ptr::addr_of_mut!((*pols[i].get()).constraints),
+                        bindings::freq_qos_req_type_FREQ_QOS_MIN,
+                    )
+                };
+                assert_eq!(val, bindings::FREQ_QOS_MIN_DEFAULT_VALUE as i32);
+            }
+
+            // Symmetric SMP floors every policy; subsequent asymmetric normalization drops E.
+            assert!(state.as_mut().apply_caps(100, true, Some(&sym_caps), 1024));
+            assert_eq!(state.applied[1], 2_592_000);
+            assert!(state.as_mut().apply_caps(100, true, Some(&asym_caps), 1024));
+            assert_eq!(state.applied[0], 4_512_000);
+            assert_eq!(state.applied[1], bindings::FREQ_QOS_MIN_DEFAULT_VALUE);
+            assert_eq!(state.applied[2], 4_512_000);
+
+            for i in 0..3 {
+                // SAFETY: Slot `i` holds an active `freq_qos_request` added above.
+                unsafe {
+                    bindings::freq_qos_remove_request(
+                        state
+                            .as_mut()
+                            .project()
+                            .reqs
+                            .get()
+                            .cast::<bindings::freq_qos_request>()
+                            .add(i),
+                    );
+                }
+            }
+            Ok(())
+        }
     }
 }
 

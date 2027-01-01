@@ -15,7 +15,8 @@
 			<AIC_IRQ DIE_NO 1012 IRQ_TYPE_LEVEL_HIGH>;
 		/* Only die 0 has a PMP report entry for AVD. */
 		#if defined(APPLE_USE_PMP) && DIE_NO == 0
-		power-domains = <&pmp_report_avd_sys>;
+		power-domains = <&DIE_NODE(ps_avd_sys)>, <&pmp_report_avd_sys>;
+		power-domain-names = "core", "perf";
 		#else
 		power-domains = <&DIE_NODE(ps_avd_sys)>;
 		#endif

@@ -440,56 +440,271 @@ pub(crate) const ENGINE_TILING: usize = 0;
 pub(crate) const ENGINE_RENDER: usize = 1;
 pub(crate) const ENGINE_COMPUTE: usize = 2;
 
-pub(crate) struct EngineTime {
-    ns: [core::sync::atomic::AtomicU64; 3],
+// Retirements from different pipes can arrive in either order. Keep the most
+// recent disjoint spans per file and engine. Once a span leaves the window,
+// freeze the prefix through its end so a late record cannot bill it again.
+struct BusyTime {
+    spans: KVec<(u64, u64)>,
+    through: u64,
+    ticks: u64,
 }
 
-impl EngineTime {
-    pub(crate) const fn new() -> Self {
-        Self {
-            ns: [const { core::sync::atomic::AtomicU64::new(0) }; 3],
-        }
+impl BusyTime {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            spans: KVec::with_capacity(STAMP_RING_SIZE, GFP_KERNEL)?,
+            through: 0,
+            ticks: 0,
+        })
     }
 
-    pub(crate) fn ns(&self, engine: usize) -> u64 {
-        self.ns[engine].load(core::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn add(&self, engine: usize, start: u64, end: u64) {
-        let freq = COMMAND_TIMESTAMP_HZ;
-        if end <= start {
+    fn add_union(&mut self, mut start: u64, mut end: u64) {
+        if start == 0 || end <= start || end - start > COMMAND_TIMESTAMP_HZ * DISCONTINUITY_S {
             return;
         }
-        let ticks = end - start;
-        let ns = (ticks / freq) * 1_000_000_000 + (ticks % freq) * 1_000_000_000 / freq;
-        self.ns[engine].fetch_add(ns, core::sync::atomic::Ordering::Relaxed);
-    }
+        let spans = &mut self.spans;
+        if let Some(&(_, last)) = spans.last() {
+            if last.saturating_sub(end) > COMMAND_TIMESTAMP_HZ * DISCONTINUITY_S {
+                spans.clear();
+                self.through = 0;
+            }
+        }
+        start = start.max(self.through);
+        if start >= end {
+            return;
+        }
 
-    fn charge(&self, is_compute: bool, t: &[u64; 4], covered: &mut [u64; 3]) {
-        if is_compute {
-            self.add_union(ENGINE_COMPUTE, t[0], t[1], covered);
+        let mut i = spans.partition_point(|&(_, e)| e < start);
+        let first = i;
+        let mut overlap = 0;
+        while let Some(&(s, e)) = spans.get(i) {
+            if s > end {
+                break;
+            }
+            start = start.min(s);
+            end = end.max(e);
+            overlap += e - s;
+            i += 1;
+        }
+        if i != first {
+            spans[first] = (start, end);
+            spans.drain(first + 1..i);
         } else {
-            self.add_union(ENGINE_TILING, t[0], t[1], covered);
-            self.add_union(ENGINE_RENDER, t[2], t[3], covered);
+            if spans.len() == spans.capacity() {
+                if i == 0 {
+                    return;
+                }
+                self.through = spans[0].1;
+                let _ = spans.remove(0);
+                i -= 1;
+            }
+            let _ = spans.insert_within_capacity(i, (start, end));
         }
-    }
-
-    fn add_union(&self, engine: usize, start: u64, end: u64, covered: &mut [u64; 3]) {
-        if start == 0 || end <= start {
-            return;
-        }
-        let mark = &mut covered[engine];
-        let limit = COMMAND_TIMESTAMP_HZ * DISCONTINUITY_S;
-        let from = if mark.saturating_sub(start) > limit { start } else { start.max(*mark) };
-        if from >= end {
-            return;
-        }
-        *mark = end;
-        self.add(engine, from, end);
+        self.ticks = self.ticks.saturating_add(end - start - overlap);
     }
 }
 
 const DISCONTINUITY_S: u64 = 60;
+const KICK_MASK: u64 = (1 << 40) - 1;
+
+// The SKSM dependency word identifies a firmware kick, not a CPU fence or
+// stamp slot. In particular the render slot's QID can differ from the FS QID.
+const fn kick_id(qid: u32, kick: u64) -> u64 {
+    ((qid as u64) << 40) | (kick & KICK_MASK)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct EngineKick(u16);
+
+impl EngineKick {
+    const NONE: Self = Self(0);
+    const PRESENT: u16 = 1 << 14;
+    const WAITED: u16 = 1 << 15;
+    const QID_MASK: u16 = Self::PRESENT - 1;
+
+    pub(crate) const fn new(qid: u32) -> Self {
+        Self(((qid as u16) & Self::QID_MASK) | Self::PRESENT)
+    }
+
+    const fn from_option(src: Option<Self>) -> Self {
+        match src {
+            Some(s) => s,
+            None => Self::NONE,
+        }
+    }
+
+    const fn into_option(self) -> Option<Self> {
+        if self.0 & Self::PRESENT != 0 {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
+    const fn qid(self) -> u32 {
+        (self.0 & Self::QID_MASK) as u32
+    }
+
+    const fn waited(self) -> bool {
+        self.0 & Self::WAITED != 0
+    }
+
+    fn set_waited(&mut self) {
+        self.0 |= Self::WAITED;
+    }
+}
+
+const _: () = assert!(crate::chip::MAX_QIDS <= EngineKick::QID_MASK as u32);
+
+// One parent, the other compute channels, both render pairs and imported waits.
+const MAX_WAITS: usize = crate::queue::FW_WAITS + crate::queue::COMPUTE_CHANNELS_MAX + 2;
+
+struct ComputeWait {
+    id: u64,
+    deps: [u64; MAX_WAITS],
+    count: usize,
+    start: u64,
+    end: u64,
+}
+
+struct EngineStats {
+    busy: [BusyTime; 3],
+    retired: [u64; crate::chip::MAX_QIDS as usize],
+    waits: KVec<ComputeWait>,
+}
+
+impl EngineStats {
+    // An IRQ may deliver the consumer record before the producer retires.
+    // Resolve only explicit completion waits, never unrelated overlapping work.
+    fn complete(&mut self, src: EngineKick, kick: u64, start: u64, end: u64) {
+        let qid = src.qid();
+        let id = kick_id(qid, kick);
+        if let Some(last) = self.retired.get_mut(qid as usize) {
+            *last = (*last).max(kick);
+        }
+        let mut i = 0;
+        while i < self.waits.len() {
+            let w = &mut self.waits[i];
+            if w.id == id {
+                w.start = w.start.max(start);
+                w.end = end;
+            }
+            let mut j = 0;
+            while j < w.count {
+                if w.deps[j] == id {
+                    w.start = w.start.max(end);
+                    w.count -= 1;
+                    w.deps[j] = w.deps[w.count];
+                } else {
+                    j += 1;
+                }
+            }
+            if w.count == 0 && w.end != 0 {
+                self.busy[ENGINE_COMPUTE].add_union(w.start, w.end);
+                self.waits.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if !src.waited() && start != 0 {
+            self.busy[ENGINE_COMPUTE].add_union(start, end);
+        }
+    }
+}
+
+#[pin_data]
+pub(crate) struct EngineTime {
+    #[pin]
+    stats: SpinLockIrq<EngineStats>,
+}
+
+impl EngineTime {
+    pub(crate) fn new(admission_stamps: bool) -> Result<Arc<Self>> {
+        let busy = [BusyTime::new()?, BusyTime::new()?, BusyTime::new()?];
+        let waits = if admission_stamps {
+            KVec::with_capacity(STAMP_RING_SIZE, GFP_KERNEL)?
+        } else {
+            KVec::new()
+        };
+        Arc::pin_init(
+            pin_init!(Self {
+                stats <- new_spinlock_irq!(EngineStats {
+                    busy,
+                    retired: [0; crate::chip::MAX_QIDS as usize],
+                    waits,
+                }),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    pub(crate) fn ns(&self, engine: usize) -> u64 {
+        shim::counter_to_ns(self.stats.lock().busy[engine].ticks, COMMAND_TIMESTAMP_HZ)
+    }
+
+    // Called before publishing a compute kick. A dependency already retired
+    // at this point cannot delay its admission. Keep no fence references.
+    pub(crate) fn wait_for(
+        &self, qid: u32, kick: u64, parent: u64, deps: &[(u32, u64, u64)],
+    ) -> EngineKick {
+        let mut src = EngineKick::new(qid);
+        if parent == 0 && deps.is_empty() {
+            return src;
+        }
+        let mut stats = self.stats.lock();
+        let mut w = ComputeWait {
+            id: kick_id(qid, kick),
+            deps: [0; MAX_WAITS],
+            count: 0,
+            start: 0,
+            end: 0,
+        };
+        let prior = (parent != 0).then_some((qid, parent));
+        let waits = deps.iter().map(|&(q, ts, _)| (q, ts));
+        for (q, ts) in Iterator::chain(prior.into_iter(), waits) {
+            let Some(&last) = stats.retired.get(q as usize) else { continue };
+            // Imported firmware fences carry just the low 40 bits.
+            let delta = ts.wrapping_sub(last) & KICK_MASK;
+            if last != 0 && (delta == 0 || delta > KICK_MASK / 2) {
+                continue;
+            }
+            src.set_waited();
+            let Some(dep) = w.deps.get_mut(w.count) else { return src };
+            *dep = kick_id(q, ts);
+            w.count += 1;
+        }
+        if w.count != 0 {
+            // A lost timestamp must not pin storage or turn an admission
+            // into execution. Retain the waited bit even on eviction.
+            if stats.waits.len() == stats.waits.capacity() {
+                let _ = stats.waits.remove(0);
+            }
+            let _ = stats.waits.push_within_capacity(w);
+        }
+        src
+    }
+
+    fn charge(&self, compute: bool, src: Option<EngineKick>, kick: u64, t: &[u64; 4]) {
+        let mut stats = self.stats.lock();
+        if compute {
+            if let Some(src) = src {
+                if t[0] != 0 && t[1] > t[0] {
+                    stats.complete(src, kick, t[0], t[1]);
+                }
+            } else {
+                stats.busy[ENGINE_COMPUTE].add_union(t[0], t[1]);
+            }
+        } else {
+            stats.busy[ENGINE_TILING].add_union(t[0], t[1]);
+            stats.busy[ENGINE_RENDER].add_union(t[2], t[3]);
+            if let Some(src) = src {
+                if t[2] != 0 && t[3] > t[2] {
+                    stats.complete(src, kick, 0, t[3]);
+                }
+            }
+        }
+    }
+}
 
 pub(crate) const STAMP_RING_SIZE: usize = 64;
 const STAMP_RING_MASK: usize = STAMP_RING_SIZE - 1;
@@ -520,7 +735,7 @@ pub(crate) struct FwSource {
 
 impl FwSource {
     pub(crate) const fn dep_word(&self) -> u64 {
-        (self.ts & ((1 << 40) - 1)) | (((self.qid & 0xff) as u64) << 40)
+        kick_id(self.qid & 0xff, self.ts)
     }
 }
 
@@ -635,6 +850,7 @@ struct StampEntry {
     timestamps: Option<KBox<TsDropNode>>,
     is_compute: bool,
     fw_times: FwTimes,
+    engine_kick: EngineKick,
     kick: u64,
     published: u64,
     /// Monotonic timestamp (`now_ns`) when the entry was committed to the slot.
@@ -677,6 +893,7 @@ impl StampEntry {
             timestamps: None,
             is_compute: false,
             fw_times: FwTimes::None,
+            engine_kick: EngineKick::NONE,
             kick: 0,
             published: 0,
             published_ns: 0,
@@ -880,9 +1097,9 @@ struct StampSlotInner {
     vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,
     usage: Option<Arc<EngineTime>>,
     failed_unsettled: u64,
-    covered: [u64; 3],
     host_ts_through: u64,
     late_kicks: [u64; LATE_KICKS],
+    late_src: [EngineKick; LATE_KICKS],
     late_next: usize,
     qos: Option<Arc<SksmQos>>,
     worker: *mut core::ffi::c_void,
@@ -1053,12 +1270,12 @@ impl SignalBatch {
         self.len >= SIGNAL_BATCH_SIZE || self.qos_len + 2 > QOS_BATCH_SIZE
     }
 
-    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
 
-    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn qos_len(&self) -> usize {
         self.qos_len
     }
@@ -1201,6 +1418,7 @@ pub(crate) struct StampSlot {
     retired_at_ns: AtomicU64,
     allowance_ms: AtomicU32,
     compute_fault: AtomicU64,
+    timed_out: AtomicBool,
     collateral: AtomicU64,
     running_restart: AtomicU64,
     running_mark: AtomicU64,
@@ -1254,6 +1472,18 @@ unsafe impl Sync for StampSlot {}
 // SAFETY: Owned by a queue or device slot table.
 unsafe impl Send for StampSlot {}
 
+/// Preserves the earliest non-zero firmware start timestamp across compute preemption/resume.
+#[inline]
+pub(crate) const fn merge_earliest_start(old: u64, new: u64) -> u64 {
+    if old != 0 && new != 0 {
+        if old < new { old } else { new }
+    } else if old != 0 {
+        old
+    } else {
+        new
+    }
+}
+
 impl StampSlot {
     #[inline(never)]
     pub(crate) fn new_arc_with_base(
@@ -1289,9 +1519,9 @@ impl StampSlot {
                 vm_status_ptr,
                 usage: None,
                 failed_unsettled: 0,
-                covered: [0; 3],
                 host_ts_through: 0,
                 late_kicks: [0; LATE_KICKS],
+                late_src: [EngineKick::NONE; LATE_KICKS],
                 late_next: 0,
                 qos: None,
                 worker: core::ptr::null_mut(),
@@ -1309,6 +1539,7 @@ impl StampSlot {
             retired_at_ns: AtomicU64::new(0),
             allowance_ms: AtomicU32::new(0),
             compute_fault: AtomicU64::new(0),
+            timed_out: AtomicBool::new(false),
             collateral: AtomicU64::new(0),
             running_restart: AtomicU64::new(0),
             running_mark: AtomicU64::new(0),
@@ -1545,6 +1776,7 @@ impl StampSlot {
                 timestamps,
                 is_compute,
                 fw_times,
+                engine_kick: EngineKick::NONE,
                 kick: 0,
                 published: PUBLICATIONS.fetch_add(1, Ordering::Relaxed) + 1,
                 published_ns: now_ns(),
@@ -1693,12 +1925,14 @@ impl StampSlot {
         }
     }
 
-    /// Sets submission metadata (`kick`, `long`, `traversal`, optional `ticks`, and optional
+    /// Sets submission metadata (firmware identity, flags, optional ticks and optional
     /// host `timestamps`) on the newest stamp entry in one `SpinLockIrq` acquisition. Returns
     /// `timestamps` untouched if `stamp` is no longer at the ring head.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_submit_meta(
         &self,
         stamp: u64,
+        engine_kick: Option<EngineKick>,
         kick: u64,
         long: bool,
         traversal: bool,
@@ -1713,6 +1947,7 @@ impl StampSlot {
         if g.ring[idx].stamp_value != stamp {
             return timestamps;
         }
+        g.ring[idx].engine_kick = EngineKick::from_option(engine_kick);
         g.ring[idx].kick = kick;
         g.ring[idx].long = long;
         g.ring[idx].traversal = traversal;
@@ -1974,14 +2209,27 @@ impl StampSlot {
     }
 
     pub(crate) fn note_compute_record(&self, kick: u64, start: u64, end: u64) {
+        if start == 0 || end < start {
+            return;
+        }
         let mut g = self.inner.lock();
         let mut i = g.tail;
         while i != g.head {
             let e = &mut g.ring[i & STAMP_RING_MASK];
-            if e.kick & 0xff_ffff_ffff == kick {
+            if e.kick != 0 && e.kick & KICK_MASK == kick {
                 match e.fw_times {
-                    FwTimes::M5Compute(_) => e.fw_times = FwTimes::M5Compute([start, end]),
-                    FwTimes::G17pCompute(_) => e.fw_times = FwTimes::G17pCompute([start, end]),
+                    FwTimes::M5Compute([old_s, old_e]) => {
+                        e.fw_times = FwTimes::M5Compute([
+                            merge_earliest_start(old_s, start),
+                            old_e.max(end),
+                        ]);
+                    }
+                    FwTimes::G17pCompute([old_s, old_e]) => {
+                        e.fw_times = FwTimes::G17pCompute([
+                            merge_earliest_start(old_s, start),
+                            old_e.max(end),
+                        ]);
+                    }
                     _ => {}
                 }
                 return;
@@ -1989,13 +2237,14 @@ impl StampSlot {
             i = i.wrapping_add(1);
         }
         let inner = &mut *g;
-        if kick == 0 || start == 0 || end < start {
+        if end == start {
             return;
         }
-        if let Some(late) = inner.late_kicks.iter_mut().find(|k| **k == kick) {
-            *late = 0;
+        if let Some(at) = inner.late_kicks.iter().position(|&k| k != 0 && k & KICK_MASK == kick) {
+            let kick = core::mem::replace(&mut inner.late_kicks[at], 0);
+            let src = core::mem::replace(&mut inner.late_src[at], EngineKick::NONE);
             if let Some(usage) = inner.usage.as_ref() {
-                usage.charge(true, &[start, end, 0, 0], &mut inner.covered);
+                usage.charge(true, src.into_option(), kick, &[start, end, 0, 0]);
             }
         }
     }
@@ -2359,6 +2608,10 @@ impl StampSlot {
         (v != 0).then_some(v as u32)
     }
 
+    pub(crate) fn timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::Acquire)
+    }
+
     pub(crate) fn note_progress(&self, now: u64) {
         let g = self.inner.lock();
         if g.head != g.tail {
@@ -2423,6 +2676,31 @@ impl StampSlot {
         }
         drop(g);
         drop(pin);
+    }
+
+    pub(crate) fn has_initbm_pending(&self) -> bool {
+        let g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            if g.ring[i & STAMP_RING_MASK].initbm {
+                return true;
+            }
+            i = i.wrapping_add(1);
+        }
+        false
+    }
+
+    /// True while the oldest pending command waits in firmware on an unsignaled producer fence.
+    pub(crate) fn head_waiting_on_producer(&self) -> bool {
+        let g = self.inner.lock();
+        if g.head == g.tail {
+            return false;
+        }
+        g.ring[g.tail & STAMP_RING_MASK]
+            .producers
+            .iter()
+            .flatten()
+            .any(|p| !shim::fence_is_signaled(p.raw()))
     }
 
     pub(crate) fn set_producer(&self, stamp: u64, producer: &Fence) {
@@ -2500,7 +2778,7 @@ impl StampSlot {
         self.retire_to(Some(hw_stamp), gpu_ts, false, &mut |_, _, _| {})
     }
 
-    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn retire_hardirq_with_feed(
         &self, hw_stamp: u64, gpu_ts: u64, mut on_pass: impl FnMut(u64, u64, bool),
     ) -> u32 {
@@ -2707,9 +2985,10 @@ impl StampSlot {
                         self.heavy_run.store(run, Ordering::Relaxed);
                     }
                     let inner = &mut *g;
+                    let entry = &inner.ring[idx];
                     if let (Some(t), Some(usage)) = (words.as_ref(), inner.usage.as_ref()) {
                         if failed.is_none() {
-                            usage.charge(is_compute, t, &mut inner.covered);
+                            usage.charge(is_compute, entry.engine_kick.into_option(), entry.kick, t);
                         }
                     }
                     if failed.is_none() {
@@ -2786,7 +3065,8 @@ impl StampSlot {
                         )
                     {
                         let at = inner.late_next % LATE_KICKS;
-                        inner.late_kicks[at] = inner.ring[idx].kick & 0xff_ffff_ffff;
+                        inner.late_kicks[at] = entry.kick;
+                        inner.late_src[at] = entry.engine_kick;
                         inner.late_next = inner.late_next.wrapping_add(1);
                     }
                     if let Some(ts_node) = g.ring[idx].timestamps.take() {
@@ -2915,8 +3195,11 @@ impl StampSlot {
                     if let Some(ts_node) = g.ring[idx].timestamps.take() {
                         g.retired_ts.push(ts_node);
                     }
-                    if hold_qos && g.ring[idx].traversal && g.ring[idx].failed.is_none() {
-                        g.held_traversal = g.held_traversal.max(g.ring[idx].stamp_value);
+                    if hold_qos {
+                        self.timed_out.store(true, Ordering::Release);
+                        if g.ring[idx].traversal && g.ring[idx].failed.is_none() {
+                            g.held_traversal = g.held_traversal.max(g.ring[idx].stamp_value);
+                        }
                     }
                     let pending_err = g.ring[idx].pending_err.take();
                     let e = g.ring[idx].failed.take().or(pending_err).unwrap_or(err);

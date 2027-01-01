@@ -187,6 +187,9 @@ pub(crate) struct EventManagerInner {
 
 /// Top-level EventManager object.
 pub(crate) struct EventManager {
+    // Drop order: destroy the retirement workqueue first so all retired
+    // commands drop cleanly before the allocator/stamps are torn down.
+    retire_queue: workqueue::RetireQueue,
     alloc: slotalloc::SlotAllocator<EventInner>,
 }
 
@@ -194,6 +197,7 @@ impl EventManager {
     /// Create a new EventManager.
     #[inline(never)]
     pub(crate) fn new(alloc: &mut gpu::KernelAllocators) -> Result<EventManager> {
+        let retire_queue = workqueue::RetireQueue::new()?;
         let mut owners = KVec::new();
         for _i in 0..(NUM_EVENTS as usize) {
             owners.push(None, GFP_KERNEL)?;
@@ -211,6 +215,7 @@ impl EventManager {
         }
 
         Ok(EventManager {
+            retire_queue,
             alloc: slotalloc::SlotAllocator::new(
                 NUM_EVENTS,
                 inner,
@@ -228,6 +233,11 @@ impl EventManager {
                 static_lock_class!(),
             )?,
         })
+    }
+
+    /// Hand off retired commands for coalesced local-CPU deferred drop.
+    pub(crate) fn retire(&self, batch: workqueue::RetiredWorkList) {
+        self.retire_queue.retire(batch);
     }
 
     /// Gets a free `Event`, optionally trying to reuse the last one allocated by this caller.

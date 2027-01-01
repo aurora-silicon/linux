@@ -167,10 +167,37 @@ const struct ave_variant ave_t8112 = {
 };
 
 /*
+ * The M2 Pro (T6020, J414s/J416s/J474s) with the macOS 27.2 (26B123) stub:
+ * TEXT 0x13c000 (CRC c600702e, constant across boots) and DATA 0x134000.
+ * Uses the 6070 coprocessor register layout, device 13 (handshake type 13),
+ * and the shared 26B123 command layout. DATA is restored from the boot
+ * snapshot before every start.
+ */
+static const struct ave_fw_build ave_t6020_26b123_builds[] = {
+	{ "26B123", 0x13c000, 0x134000, AVE_FW_TEXT_CRC_T6020_26B123 },
+};
+
+static const struct ave_variant ave_t6020_26b123 = {
+	.regs = &ave_coproc_6070,
+	.builds = ave_t6020_26b123_builds,
+	.build_count = ARRAY_SIZE(ave_t6020_26b123_builds),
+	.boot_device_id = 13,
+	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
+	.timebase_multiplier = 1,
+	.vcbar_mask = GENMASK_ULL(41, 11),
+	.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+	.device_type = 13,
+	.lfs_ref_scale = 2,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+	.boot_qualified = true,
+};
+
+/*
  * The M2 Pro's H14S 22G74 build uses the H14C 6070.11.1 command
  * layout. The embedded build UUID distinguishes their TEXT images.
  */
-static const struct ave_variant ave_t6020 = {
+const struct ave_variant ave_t6020 = {
 	.regs = &ave_coproc_6070,
 	.fw_text_size = 0xf0000,
 	.fw_data_size = 0x134000,
@@ -187,6 +214,7 @@ static const struct ave_variant ave_t6020 = {
 	.map_power_control = true,
 	.boot_qualified = true,
 	.config_shared = true,
+	.next_build = &ave_t6020_26b123,
 };
 
 /*
@@ -585,7 +613,7 @@ static const struct ave_fw_build ave_t8142_builds[] = {
 	{ "26B123", 0x154000, 0x12c000, AVE_FW_TEXT_CRC_T8142_26B123 },
 };
 
-static const struct ave_variant ave_t8142 = {
+const struct ave_variant ave_t8142 = {
 	.regs = &ave_coproc_v40,
 	.fw_text_size = 0x154000,
 	.fw_data_size = 0x12c000,
@@ -601,6 +629,7 @@ static const struct ave_variant ave_t8142 = {
 	.text_crc = AVE_FW_TEXT_CRC_T8142_26A428,
 	.mbox_idle = 0x118,
 	.boot_qualified = true,
+	.hevc_8k = true,
 };
 
 /*
@@ -1698,6 +1727,67 @@ static void ave_suspend_after_recovery_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->enc_runs, 1U);
 }
 
+/* Give @ctx a session with one frame in the firmware. */
+static void ave_suspend_test_session(struct kunit *test, struct ave_dev *ave,
+				     struct ave_ctx *ctx, struct v4l2_m2m_ctx *m2m_ctx,
+				     unsigned int idx)
+{
+	ctx->sess = kunit_kzalloc(test, sizeof(*ctx->sess), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->sess);
+	ctx->ave = ave;
+	ctx->fh.m2m_ctx = m2m_ctx;
+	INIT_DELAYED_WORK(&ctx->poll_work, NULL);
+	ctx->sess->client = idx + 1;
+	ctx->sess->p.slots = 3;
+	ctx->sess->slot[0].busy = true;
+	ctx->sess->busy = 1;
+	ave->sessions[idx] = ctx;
+	ave_usage_session_begin(&ave->usage);
+}
+
+/*
+ * A client may wait for the frames it sent before it queues anything else.
+ * Those the firmware answered on the way into sleep must reach it after resume.
+ */
+static void ave_suspend_delivers_answered_frames_test(struct kunit *test)
+{
+	struct ave_suspend_test_ctx *t = ave_suspend_test_setup(test, true);
+	struct ave_ctx *ctx;
+
+	ctx = kunit_kcalloc(test, 2, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	t->ave.layout = &ave_layout_9003_78_0;
+	ave_usage_init(&t->ave.usage);
+	ave_suspend_test_session(test, &t->ave, &ctx[0], t->enc_ctx, 0);
+	ave_suspend_test_session(test, &t->ave, &ctx[1], t->mctf_ctx, 1);
+
+	/* What the drain does when the answers come in. */
+	mutex_lock(&t->ave.hw_lock);
+	for (unsigned int i = 0; i < 2; i++) {
+		struct ave_reply reply = {
+			.client = ctx[i].sess->client,
+			.subtype = t->ave.layout->process_subtype,
+			.bytes = 0x50,
+		};
+
+		ave_sess_reply(&t->ave, &reply);
+		KUNIT_EXPECT_EQ(test, atomic_read(&ctx[i].ready), 1);
+	}
+	mutex_unlock(&t->ave.hw_lock);
+	t->enc_ready = true;
+	t->mctf_ready = true;
+
+	KUNIT_ASSERT_EQ(test, ave_suspend(t->dev), 0);
+	KUNIT_EXPECT_NULL(test, t->ave.sessions[0]);
+	KUNIT_EXPECT_NULL(test, t->ave.sessions[1]);
+	KUNIT_EXPECT_EQ(test, t->enc_runs, 0U);
+	KUNIT_EXPECT_EQ(test, t->mctf_runs, 0U);
+
+	KUNIT_ASSERT_EQ(test, ave_resume(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, t->enc_runs, 1U);
+	KUNIT_EXPECT_EQ(test, t->mctf_runs, 1U);
+}
+
 static void ave_test_free_page(void *page)
 {
 	free_page((unsigned long)page);
@@ -1815,6 +1905,7 @@ static struct kunit_case ave_suspend_test_cases[] = {
 	KUNIT_CASE(ave_suspend_failure_resumes_mctf_test),
 	KUNIT_CASE(ave_suspend_without_mctf_test),
 	KUNIT_CASE(ave_suspend_after_recovery_test),
+	KUNIT_CASE(ave_suspend_delivers_answered_frames_test),
 	KUNIT_CASE(ave_inert_bind_lifecycle_test),
 	KUNIT_CASE(ave_fw_probe_missing_and_resource_err_test),
 	KUNIT_CASE(ave_attrs_visible_when_active_test),

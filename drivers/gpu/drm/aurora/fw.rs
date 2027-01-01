@@ -90,9 +90,10 @@ pub(crate) use self::classic::{
     ClassicRenderPipe, CLASSIC_RENDER_MAX_PAIRS, WARM_POOL_IDLE, CLASSIC_COMP_MAX_PIPES,
     QuarantineWaiting, ClassicEngineTrack, ClassicTurn, select_unambiguous_fault, ScsBinding,
     classic_long_deadline_ms, MeshAdmission, ClassicClaim, ClassicSubmitGuard, KickGateGuard,
+    reclaim_ready,
 };
 use self::classic::{
-    ClassicCompQuarantine, ClassicRenderQuarantine, reclaim_ready, ClassicRenderPipePool,
+    ClassicCompQuarantine, ClassicRenderQuarantine, ClassicRenderPipePool,
     KICK_GATE_DRAIN_MS,
 };
 #[cfg(CONFIG_KUNIT = "y")]
@@ -103,13 +104,19 @@ pub(crate) use self::debugfs::region_c_effort_offset;
 use self::debugfs::{CachedPoolView, DebugfsState, DebugfsFiles, create_debugfs_files};
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::events::{
-    WAIT_UTIL_MIN_BASE, SYNCOBJ_WAIT_HINT_SHORT_MS,
+    decode_compute_record_control, WAIT_UTIL_MIN_BASE, SYNCOBJ_WAIT_HINT_SHORT_MS,
     SYNCOBJ_WAIT_HINT_LONG_MS, syncobj_wait_hint_ms, take_event,
+    any_active_slot_in_flight_except,
 };
 pub(crate) use self::events::{
     top_cpu_util_min, backlog_cpu_util_min, ActiveSlotMask, AuxSlotAliases, FeedDetector,
+    slots_work_left_except,
 };
-use self::events::{COMP_RECORDS, CompScan};
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) use self::events::CompScan;
+#[cfg(not(CONFIG_KUNIT = "y"))]
+use self::events::CompScan;
+use self::events::COMP_RECORDS;
 pub(crate) use self::memory::{
     SKSM_COMP_QID_BASE, SKSM_COMP_GRAPH_SLOTS, KilledSchedPages, avoid_mask, pick_qid,
     PooledGraph, IdlePool, ShrinkStep, FwObj, CachedFamily, SKSM_RENDER_QUEUE_SIZE, FwPool,
@@ -135,15 +142,17 @@ use self::pm::{
 };
 pub(crate) use self::recovery::{
     sksm_recovery_phase_off, restart_blamed_qid, HeadWatch, sksm_allowance_ms, ProgressWatch,
-    SksmWatch, SksmWedgeTracker,
+    SksmWatch, SksmWedgeTracker, ClassicWait,
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::recovery::{
     fault_va_in_g17p_wide_pool, G17P_RECOVERY_VALID, G17P_RECOVERY_CANCELLED, G17pRecoveryRecord,
     decode_g17p_recovery_record, apply_g17p_recovery_records, M5Blame, m5_restart_blame,
-    sksm_head_watch, Renewal, sksm_head_shares, sksm_renewal, Progress, progress_verdict,
-    g17p_progress_verdict, SKSM_WEDGE_MIN_ASIDS, SKSM_WEDGE_MIN_TIMEOUTS, SKSM_WEDGE_MIN_SPAN_NS,
-    SKSM_WEDGE_MAX_GAP_NS, SksmWedgeAction,
+    sksm_head_watch, Renewal, SKSM_SAME_VM_SHARED, SksmPeerHead, sksm_head_in_own_budget,
+    sksm_head_in_bounded_share, sksm_head_shares, collect_sksm_timeout_kills, sksm_renewal,
+    Progress, progress_verdict, g17p_progress_verdict, SKSM_WEDGE_MIN_ASIDS,
+    SKSM_WEDGE_MIN_TIMEOUTS, SKSM_WEDGE_MIN_SPAN_NS, SKSM_WEDGE_MAX_GAP_NS, SksmWedgeAction,
+    classic_wait_since,
 };
 use self::recovery::{CLASSIC_RECOVERY_PHASE_OFF, SKSM_LIVENESS_NS};
 pub(crate) use self::sksm::{
@@ -157,10 +166,11 @@ pub(crate) use self::sksm::{
 pub(crate) use self::sksm::{
     IdleFlClaim, render_checkout_slot, KillNow, sksm_kill_now, HeldKillAction,
     sksm_held_kill_action, j813_fragment_qid, j813_clear_last_fragment_mask,
+    QuarantinedKillMasks, QuarantinedKillRole, quarantined_graph_kill_role,
 };
 use self::sksm::{
-    M5_GATING_IDLE_MS, HeldKill, ChannelAck, ChannelAckEntry, ChannelAcks, SksmRenderGraphPool,
-    KilledCookies,
+    M5_GATING_IDLE_MS, HeldKill, HeldKillMode, ChannelAck, ChannelAckEntry, ChannelAcks,
+    SksmRenderGraphPool, KilledCookies,
 };
 pub(crate) use self::submit::{
     SubmitRing, RingRoom, classic_ioctl_coalesce_eligible, ClassicTxCoalesceOutcome,
@@ -486,7 +496,12 @@ struct QidPool {
     bitmap: [u64; 2], /* 128 QIDs: [0..32) and [64..96) render TA/FS pairs, [32..64) compute */
 }
 
-struct SlotEntry {
+pub(crate) enum SlotFinish {
+    IfIdle,
+    Always,
+}
+
+pub(crate) struct SlotEntry {
     slot: Arc<StampSlot>,
     m5_compute: bool,
     user_stamp_cpu: usize,
@@ -496,6 +511,38 @@ struct SlotEntry {
     watch: Option<ProgressWatch>,
     tiling_seen: u32,
     head: HeadWatch,
+    classic_wait: ClassicWait,
+}
+
+impl SlotEntry {
+    /// The caller holds the slots lock across the idle check and removal. A graph being
+    /// quarantined has no more submitters, but its pending stamps can still retire in IRQ.
+    pub(crate) fn detach(
+        entry: &mut Option<Self>, ev: u32, active: &ActiveSlotMask, aliases: &AuxSlotAliases,
+        mode: SlotFinish,
+    ) -> Option<Self> {
+        if matches!(mode, SlotFinish::IfIdle) && entry.as_ref()?.slot.in_flight() != 0 {
+            return None;
+        }
+        active.clear(ev);
+        let ent = entry.take()?;
+        aliases.clear_for(ent.aux_qid, ev);
+        Some(ent)
+    }
+
+    pub(crate) fn finish(&self, hw_stamp: u64) {
+        self.slot.retire_hardirq(hw_stamp, shim::timer_counter());
+        self.slot.abort_all(ECANCELED);
+        self.slot.drain_retired_timestamps();
+    }
+
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    pub(crate) fn for_test(slot: Arc<StampSlot>, aux_qid: u32) -> Self {
+        Self {
+            slot, m5_compute: false, user_stamp_cpu: 0, asid: 0, aux_qid, reg_gen: 0,
+            watch: None, tiling_seen: 0, head: HeadWatch::default(), classic_wait: ClassicWait::default(),
+        }
+    }
 }
 
 #[pin_data(PinnedDrop)]
@@ -934,23 +981,28 @@ impl Firmware {
         Some(RtkGuard { fw: self, ptr })
     }
 
+    /// Quarantine precedes ContextKill. Leave live fences and the sleep drain active
+    /// until the stamps retire or leave_quarantine() can safely finish the slot.
+    pub(crate) fn finish_slot_if_idle(&self, ev: u32) {
+        self.finish_slot_inner(ev, SlotFinish::IfIdle);
+    }
+
     pub(crate) fn finish_slot(&self, ev: u32) {
+        self.finish_slot_inner(ev, SlotFinish::Always);
+    }
+
+    fn finish_slot_inner(&self, ev: u32, mode: SlotFinish) {
         if ev >= MAX_QIDS { return; }
         let ent = {
             let mut slots = self.slots.lock();
-            self.active_slots.clear(ev);
-            let ent = slots[ev as usize].take();
-            if let Some(ref e) = ent {
-                self.aux_slot_aliases.clear_for(e.aux_qid, ev);
-            }
-            ent
+            SlotEntry::detach(
+                &mut slots[ev as usize], ev, &self.active_slots, &self.aux_slot_aliases, mode,
+            )
         };
         let Some(ent) = ent else { return; };
         // SAFETY: as in `retire_qid_hardirq`; the caller still holds the pipe or graph.
         let hw_stamp = unsafe { Self::read_user_stamp(&ent) };
-        ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
-        ent.slot.abort_all(ECANCELED);
-        ent.slot.drain_retired_timestamps();
+        ent.finish(hw_stamp);
         if self.spec.is_classic() {
             self.classic_wake_next_waiter();
         }
@@ -1044,7 +1096,14 @@ impl Firmware {
         let mut waited = 0u32;
         loop {
             let avoid = if is_classic {
-                0
+                let pipes = self.classic_comp_pipes.lock();
+                let mut mask = 0u128;
+                for (i, p) in pipes.iter().enumerate() {
+                    if i < 128 && p.as_ref().is_some_and(|p| p.pin.pin_count() > 0) {
+                        mask |= 1u128 << i;
+                    }
+                }
+                mask
             } else {
                 avoid_mask(self.killed_sched_pages.lock().killed_mask(), self.spec.is_m5_family())
             };
@@ -1108,24 +1167,28 @@ impl Firmware {
             let tiling_seen = watch.as_ref().filter(|w| w.tiling_stamp_cpu != 0)
                 // SAFETY: a watched tiling stamp cell lives as long as the registration.
                 .map_or(0, |w| unsafe { Self::read_stamp_word(w.tiling_stamp_cpu as *mut u8) });
-            let mut slots = self.slots.lock();
-            if let Some(old) = slots[ev as usize].as_ref() {
-                self.aux_slot_aliases.clear_for(old.aux_qid, ev);
-            }
-            let active = slot.in_flight() > 0;
-            let reg_gen = self.slot_reg_gen.fetch_add(1, Ordering::Relaxed);
-            slots[ev as usize] = Some(SlotEntry {
-                slot, m5_compute: self.spec.is_m5_family() && aux_qid == u32::MAX, user_stamp_cpu,
-                asid, aux_qid, reg_gen, watch, tiling_seen, head: HeadWatch::default(),
-            });
-            if alias_aux {
-                self.aux_slot_aliases.set(aux_qid, ev);
-            }
-            if active {
-                self.active_slots.set(ev);
-            } else {
-                self.active_slots.clear(ev);
-            }
+            let _old = {
+                let mut slots = self.slots.lock();
+                if let Some(old) = slots[ev as usize].as_ref() {
+                    self.aux_slot_aliases.clear_for(old.aux_qid, ev);
+                }
+                let active = slot.in_flight() > 0;
+                let reg_gen = self.slot_reg_gen.fetch_add(1, Ordering::Relaxed);
+                let old = slots[ev as usize].replace(SlotEntry {
+                    slot, m5_compute: self.spec.is_m5_family() && aux_qid == u32::MAX,
+                    user_stamp_cpu, asid, aux_qid, reg_gen, watch, tiling_seen,
+                    head: HeadWatch::default(), classic_wait: ClassicWait::default(),
+                });
+                if alias_aux {
+                    self.aux_slot_aliases.set(aux_qid, ev);
+                }
+                if active {
+                    self.active_slots.set(ev);
+                } else {
+                    self.active_slots.clear(ev);
+                }
+                old
+            };
         }
     }
 

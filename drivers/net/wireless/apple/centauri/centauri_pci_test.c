@@ -410,6 +410,88 @@ static void centauri_boot_stage_needs_warm_reset_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, centauri_stage_needs_warm_reset(0xffffffffU));
 }
 
+static void centauri_recover_from_rom_test(struct kunit *test)
+{
+	struct centauri *c = centauri_test_alloc(test);
+
+	/* Cold hibernation restore: the chip waits in its ROM and boots without a reset. */
+	KUNIT_EXPECT_TRUE(test, centauri_recover_from_rom(c, 0));
+
+	/* Loaded, running, stopped or unreadable firmware needs the reset. */
+	KUNIT_EXPECT_FALSE(test, centauri_recover_from_rom(c, 1));
+	KUNIT_EXPECT_FALSE(test, centauri_recover_from_rom(c, 2));
+	KUNIT_EXPECT_FALSE(test, centauri_recover_from_rom(c, 4));
+	KUNIT_EXPECT_FALSE(test, centauri_recover_from_rom(c, 0xffffffffU));
+
+	/* The retry after a failed boot from ROM does the full reset. */
+	c->restart_failed = true;
+	KUNIT_EXPECT_FALSE(test, centauri_recover_from_rom(c, 0));
+}
+
+/*
+ * One page stands for the image, and a reference to it shows when the driver lets go of it. A
+ * driver has taken Beta already, so nothing waits here.
+ */
+static void centauri_image_freed_once_beta_runs_test(struct kunit *test)
+{
+	struct centauri *c = centauri_test_alloc(test);
+	struct pci_bus *bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	struct pci_dev *fn0 = kunit_kzalloc(test, sizeof(*fn0), GFP_KERNEL);
+	struct pci_dev *beta = kunit_kzalloc(test, sizeof(*beta), GFP_KERNEL);
+	void *regs = kunit_kzalloc(test, 0x1c, GFP_KERNEL);
+	void __iomem *bar = (__force void __iomem *)regs;
+	struct page *page;
+
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	KUNIT_ASSERT_NOT_NULL(test, fn0);
+	KUNIT_ASSERT_NOT_NULL(test, beta);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	device_initialize(&fn0->dev);
+	device_initialize(&beta->dev);
+	INIT_LIST_HEAD(&bus->devices);
+	fn0->bus = bus;
+	beta->bus = bus;
+	beta->devfn = PCI_DEVFN(0, 2);
+	beta->dev.driver = &centauri_driver.driver;
+	list_add_tail(&beta->bus_list, &bus->devices);
+
+	fn0->dev.coherent_dma_mask = DMA_BIT_MASK(40);
+	c->pdev = fn0;
+	c->firmware_size = PAGE_SIZE;
+	c->firmware = dma_alloc_coherent(&fn0->dev, c->firmware_size, &c->firmware_dma,
+					 GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c->firmware);
+	page = is_vmalloc_addr(c->firmware) ? vmalloc_to_page(c->firmware) :
+					      virt_to_page(c->firmware);
+	get_page(page);
+
+	/* A restart has just loaded a new image: its IPC start still has to read it. */
+	KUNIT_EXPECT_EQ(test, centauri_attach_beta(c), 1);
+	KUNIT_EXPECT_NOT_NULL(test, c->firmware);
+
+	/* So does Beta's firmware, until it runs. */
+	c->ipc = centauri_test_ipc(test, bar);
+	KUNIT_EXPECT_EQ(test, centauri_attach_beta(c), 1);
+	KUNIT_EXPECT_NOT_NULL(test, c->firmware);
+	KUNIT_EXPECT_EQ(test, page_count(page), 2);
+
+	/* It runs, and its driver has taken the IPC. The removal frees everything itself. */
+	writel(2, bar + 0x18);
+	writel(2, bar);
+	c->removing = true;
+	KUNIT_EXPECT_EQ(test, centauri_attach_beta(c), 1);
+	KUNIT_EXPECT_NOT_NULL(test, c->firmware);
+	c->removing = false;
+	KUNIT_EXPECT_EQ(test, centauri_attach_beta(c), 1);
+	KUNIT_EXPECT_NULL(test, c->firmware);
+	KUNIT_EXPECT_EQ(test, page_count(page), 1);
+
+	/* Nothing is left to free. */
+	KUNIT_EXPECT_EQ(test, centauri_attach_beta(c), 1);
+	KUNIT_EXPECT_EQ(test, page_count(page), 1);
+	put_page(page);
+}
+
 static void centauri_beta_fault_routes_to_owner_test(struct kunit *test)
 {
 	struct centauri *c = centauri_test_alloc(test);
@@ -546,6 +628,8 @@ static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_ftab_entry_test),
 	KUNIT_CASE(centauri_aspm_sync_null_pdev_test),
 	KUNIT_CASE(centauri_boot_stage_needs_warm_reset_test),
+	KUNIT_CASE(centauri_recover_from_rom_test),
+	KUNIT_CASE(centauri_image_freed_once_beta_runs_test),
 	KUNIT_CASE(centauri_beta_fault_routes_to_owner_test),
 	KUNIT_CASE(centauri_board_table_test),
 	KUNIT_CASE(centauri_d3hot_pmctrl_test),

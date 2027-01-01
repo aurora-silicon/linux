@@ -1931,8 +1931,11 @@ void apple_dart_t8110_enable_errors(struct apple_dart *dart)
 }
 
 /*
- * Apply the DART's own tunables. Client partition registers exist only where
- * PARAMS1 says so; a write to one that does not exist is skipped.
+ * Apply the DART's own tunables. On T8110, client partition registers exist
+ * only where PARAMS1 says so; a write to one that does not exist is skipped.
+ * Never assert the hardware lock bit here: callers apply own tunables before
+ * programming streams and TTBRs, and locked DARTs re-lock explicitly via
+ * save_lock once translations are back in place.
  */
 static void apple_dart_apply_own_tunables(struct apple_dart *dart)
 {
@@ -1943,15 +1946,24 @@ static void apple_dart_apply_own_tunables(struct apple_dart *dart)
 
 	for (i = 0; i < dart->tunables->sz; ++i) {
 		u32 offset = dart->tunables->values[i].offset;
+		u32 mask = dart->tunables->values[i].mask;
+		u32 val = dart->tunables->values[i].value;
 		u32 old_value, value;
 
-		if (offset >= DART_T8110_CLIENT_PARTITION_BASE &&
+		if (dart->hw->type == DART_T8110 &&
+		    offset >= DART_T8110_CLIENT_PARTITION_BASE &&
 		    offset < DART_T8110_CLIENT_PARTITION_END &&
 		    !dart->client_partitions)
 			continue;
+		if (offset == dart->hw->lock) {
+			mask &= ~dart->hw->lock_bit;
+			val &= ~dart->hw->lock_bit;
+			if (!mask && !val)
+				continue;
+		}
 		old_value = apple_dart_readl(dart, offset);
-		value = old_value & ~dart->tunables->values[i].mask;
-		value |= dart->tunables->values[i].value;
+		value = old_value & ~mask;
+		value |= val;
 		if (value != old_value)
 			apple_dart_writel(dart, value, offset);
 	}
@@ -3771,6 +3783,18 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 	 */
 	if (dart->retained_mtp_translated)
 		ias = dart->ias;
+	/*
+	 * An unlocked 4-level DART with no DMA offset can keep a narrow
+	 * apple,dma-range allocator aperture while widening the page table
+	 * to cover firmware-requested direct mappings (for example, T8122
+	 * dcpext firmware segments at 0x10040000000 alongside a 36-bit low
+	 * allocator window on OS 14.7).
+	 */
+	if (!dart->locked && dart->four_level && !dart->dma_offset &&
+	    (!dart->cold_gen3 || dart->cold_gen3_4level) &&
+	    cfg->direct_max > translated_max &&
+	    cfg->direct_max <= DMA_BIT_MASK(dart->ias))
+		ias = min_t(u32, dart->ias, fls64(cfg->direct_max));
 	if (!apple_dart_dma_window_aligned(dma_min, dma_max, dart->pgsize))
 		return -EINVAL;
 	if ((dma_min ^ dma_max) & ~DMA_BIT_MASK(dart->ias))
@@ -4760,6 +4784,50 @@ static int apple_dart_parse_dma_window(struct device *dev,
 	return 0;
 }
 
+static dma_addr_t apple_dart_resv_regions_direct_max(struct list_head *regions)
+{
+	struct iommu_resv_region *region;
+	dma_addr_t max_end = 0;
+
+	list_for_each_entry(region, regions, list) {
+		u64 start, end;
+
+		if (!region->length)
+			continue;
+
+		switch (region->type) {
+		case IOMMU_RESV_DIRECT:
+		case IOMMU_RESV_DIRECT_RELAXABLE:
+			start = region->start;
+			break;
+		case IOMMU_RESV_TRANSLATED:
+			start = region->dva;
+			break;
+		default:
+			continue;
+		}
+
+		if (!check_add_overflow(start, (u64)region->length - 1, &end) &&
+		    end > max_end)
+			max_end = end;
+	}
+	return max_end;
+}
+
+static dma_addr_t apple_dart_direct_resv_max(struct device *dev)
+{
+	LIST_HEAD(regions);
+	dma_addr_t max_end;
+
+	if (!dev || !dev->of_node)
+		return 0;
+
+	of_iommu_get_resv_regions(dev, &regions);
+	max_end = apple_dart_resv_regions_direct_max(&regions);
+	iommu_put_resv_regions(dev, &regions);
+	return max_end;
+}
+
 static int apple_dart_configure_stream(struct device *dev, struct apple_dart *dart,
 				       const struct of_phandle_args *args)
 {
@@ -4796,6 +4864,7 @@ static int apple_dart_configure_stream(struct device *dev, struct apple_dart *da
 		if (!cfg)
 			return -ENOMEM;
 		cfg->supports_bypass = true;
+		cfg->direct_max = apple_dart_direct_resv_max(dev);
 		dev_iommu_priv_set(dev, cfg);
 	} else {
 		struct apple_dart *first = cfg->stream_maps[0].dart;
@@ -7057,6 +7126,27 @@ static bool apple_dart_topology_valid(u32 pgsize, u32 ias, u32 oas,
 }
 
 /*
+ * Parse the DART's own ADT tunables (apple,tunable) for non-tunneled DARTs so
+ * they are applied at every reset and after power loss across deep sleep.
+ */
+static int apple_dart_parse_own_tunables(struct apple_dart *dart,
+					 struct resource *res)
+{
+	struct device *dev = dart->dev;
+	struct device_node *np = dev->of_node;
+
+	if (!of_property_present(np, "apple,tunable"))
+		return 0;
+
+	dart->tunables = devm_apple_tunable_parse(dev, np, "apple,tunable", res);
+	if (IS_ERR(dart->tunables))
+		return dev_err_probe(dev, PTR_ERR(dart->tunables),
+				     "failed to parse DART tunables\n");
+
+	return 0;
+}
+
+/*
  * The setup a T8110 DART needs when nothing initialised it before Linux:
  * apple,tunable (applied at every reset), apple,bypass-sids (streams kept in
  * static bypass), apple,full-error-reporting and apple,ctc-flush. Log the
@@ -7067,7 +7157,7 @@ static int apple_dart_parse_own_setup(struct apple_dart *dart, struct resource *
 {
 	struct device *dev = dart->dev;
 	struct device_node *np = dev->of_node;
-	int count, i;
+	int count, i, ret;
 	u32 sid;
 
 	dart->full_errors = of_property_read_bool(np, "apple,full-error-reporting");
@@ -7075,12 +7165,9 @@ static int apple_dart_parse_own_setup(struct apple_dart *dart, struct resource *
 			  (params[1] & DART_T8110_PARAMS2_CTC);
 	dart->client_partitions = params[0] & DART_T8110_PARAMS1_CLIENT_PARTITIONS;
 
-	if (of_property_present(np, "apple,tunable")) {
-		dart->tunables = devm_apple_tunable_parse(dev, np, "apple,tunable", res);
-		if (IS_ERR(dart->tunables))
-			return dev_err_probe(dev, PTR_ERR(dart->tunables),
-					     "failed to parse DART tunables\n");
-	}
+	ret = apple_dart_parse_own_tunables(dart, res);
+	if (ret)
+		return ret;
 
 	count = of_property_count_u32_elems(np, "apple,bypass-sids");
 	for (i = 0; i < count; i++) {
@@ -7336,16 +7423,22 @@ apple_dart_t8132_ext_instance(const struct device_node *owner)
 
 static bool apple_dart_serves_t8152_dcp(const struct device_node *dart_np)
 {
+	static const char * const compats[] = {
+		"apple,t8152-dcp",
+		"apple,t8152-dcpext",
+	};
 	struct device_node *np, *child;
 	bool serves = false;
 
-	for_each_compatible_node(np, NULL, "apple,t8152-dcp") {
-		if (serves || !of_device_is_available(np))
-			continue;
-		serves = apple_dart_np_is_iommu_of(np, dart_np);
-		for_each_available_child_of_node(np, child)
-			if (!serves && apple_dart_np_is_iommu_of(child, dart_np))
-				serves = true;
+	for (unsigned int i = 0; i < ARRAY_SIZE(compats) && !serves; i++) {
+		for_each_compatible_node(np, NULL, compats[i]) {
+			if (serves || !of_device_is_available(np))
+				continue;
+			serves = apple_dart_np_is_iommu_of(np, dart_np);
+			for_each_available_child_of_node(np, child)
+				if (!serves && apple_dart_np_is_iommu_of(child, dart_np))
+					serves = true;
+		}
 	}
 	return serves;
 }
@@ -7956,6 +8049,13 @@ params_done:
 		ret = apple_dart_parse_own_setup(dart, res, dart_params);
 		if (ret)
 			goto err_clk_disable;
+	} else if (!tunneled &&
+		   (dart->hw->type == DART_T8020 || dart->hw->type == DART_T6000)) {
+		ret = apple_dart_parse_own_tunables(dart, res);
+		if (ret)
+			goto err_clk_disable;
+		if (dart->tunables)
+			dev_dbg(dev, "parsed %zu DART tunables\n", dart->tunables->sz);
 	}
 
 	dart->dma_min = 0;
@@ -9740,12 +9840,15 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	/* Locked DARTs can't be restored, and they should not need it */
 	if (dart->locked) {
 		/*
-		 * Except one the sleep reset, lock included: the translations and stream
-		 * enables go back as they were, then the lock word, which closes them again.
+		 * Except one the sleep reset, lock included: the tunables, translations
+		 * and stream enables go back as they were, then the lock word, which
+		 * closes them again.
 		 */
 		if (!dart->locked_saved || !pm_resume_via_firmware() ||
 		    apple_dart_state_retained(dart))
 			return 0;
+		if (!dart->tunneled && dart->tunables)
+			apple_dart_apply_own_tunables(dart);
 		for (sid = 0; sid < dart->num_streams; sid++) {
 			for (idx = 0; idx < dart->hw->ttbr_count; idx++)
 				apple_dart_writel(dart, dart->save_ttbr[sid][idx],

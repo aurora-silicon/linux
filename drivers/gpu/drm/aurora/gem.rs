@@ -3,7 +3,7 @@
 //! Aurora GEM shmem buffer objects, accurate memory accounting (fixing
 //! internal-BO underflow), userptr pinning, and RO mmap ACL enforcement.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use kernel::bindings;
 use kernel::drm::gem::{self, shmem, BaseObject, IntoGEMObject};
 use kernel::mm::{Mm, RssCounter};
@@ -51,7 +51,7 @@ impl FileMem {
         }
     }
 
-    #[cfg(all(CONFIG_DRM_AURORA_KUNIT_TEST = "y", not(MODULE)))]
+    #[cfg(all(CONFIG_KUNIT = "y", not(MODULE)))]
     pub(crate) fn with_mm(mm: Option<ARef<Mm>>) -> Self {
         Self {
             total: AtomicU64::new(0),
@@ -250,7 +250,11 @@ fn sub(counter: &AtomicU64, bytes: u64) {
 /// DMA backing when its VM goes idle. Even after eviction its contents still need
 /// storage, so bound aggregate commitments too, leaving 1/8 of RAM outside GEM.
 pub(crate) struct Ledger {
+    /// Physical private-heap capacity. Zero also indicates lack of private-heap support.
     pub(crate) capacity: u64,
+    ram: u64,
+    /// Optional commitment caps, expressed as a pair of percentages of RAM.
+    commit_pct: AtomicU16,
     committed: AtomicU64,
     held: AtomicU64,
     pub(crate) reclaimed: AtomicU64,
@@ -276,6 +280,8 @@ impl Ledger {
     pub(crate) const fn new(device_limit: u64, client_limit: u64) -> Self {
         Self {
             capacity: 0,
+            ram: 0,
+            commit_pct: AtomicU16::new(0),
             committed: AtomicU64::new(0),
             held: AtomicU64::new(0),
             reclaimed: AtomicU64::new(0),
@@ -331,6 +337,7 @@ impl Ledger {
     }
 
     pub(crate) fn with_private_heap(mut self, ram: u64) -> Self {
+        self.ram = ram;
         self.capacity = ram - ram / OS_RESERVE_DIVISOR;
         self
     }
@@ -503,12 +510,60 @@ impl Ledger {
         self.capacity.saturating_sub(self.reserve())
     }
 
+    /// Keep both limits in one atomic word so readers never mix two policies.
+    /// No other state changes with the override, so relaxed ordering suffices.
+    pub(crate) fn commitment_percentages(&self) -> [u8; 2] {
+        self.commit_pct.load(Ordering::Relaxed).to_ne_bytes()
+    }
+
+    /// Device and per-file commitment ceilings in bytes. Keep physical headroom,
+    /// fixed-pin limits and the availability of idle reclaim independent of these caps.
+    pub(crate) fn commitment_limits(&self) -> (u64, u64) {
+        match self.commitment_percentages() {
+            [0, 0] => (self.capacity, self.client_capacity()),
+            [device, client] => (pct_of(self.ram, device.into()), pct_of(self.ram, client.into())),
+        }
+    }
+
+    pub(crate) fn set_commitment_limits(&self, input: &[u8]) -> Result {
+        fn percent(s: &str) -> Result<u8> {
+            if s.len() > 2 || !s.as_bytes().iter().all(u8::is_ascii_digit) {
+                return Err(EINVAL);
+            }
+            s.parse::<u8>().map_err(|_| EINVAL)
+        }
+
+        let input = core::str::from_utf8(input).map_err(|_| EINVAL)?;
+        let text = input.strip_suffix('\n').unwrap_or(input);
+        let pair = if text == "default" {
+            [0, 0]
+        } else {
+            let (device, client) = text.split_once(' ').ok_or(EINVAL)?;
+            let device = percent(device)?;
+            let client = percent(client)?;
+            let total = pct_of(self.ram, device.into());
+            let per_file = pct_of(self.ram, client.into());
+
+            // Keep the OS reserve and leave the usual margin for other files.
+            if total > self.capacity
+                || per_file == 0
+                || per_file > total.saturating_sub(self.reserve())
+            {
+                return Err(EINVAL);
+            }
+            [device, client]
+        };
+        self.commit_pct.store(u16::from_ne_bytes(pair), Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Fixed and private objects share the file ceiling. Returning idle pages
     /// preserves both commitments until the last reference goes away.
     fn commit_checked(&self, file: &FileMem, bytes: u64) -> core::result::Result<(), Refusal> {
-        try_add_within(&file.total, bytes, self.client_capacity(), 0, None)?;
+        let (device, client) = self.commitment_limits();
+        try_add_within(&file.total, bytes, client, 0, None)?;
         let kernel = self.kernel.load(Ordering::Relaxed);
-        if let Err(r) = try_add_within(&self.committed, bytes, self.capacity, 0, Some(kernel)) {
+        if let Err(r) = try_add_within(&self.committed, bytes, device, 0, Some(kernel)) {
             sub(&file.total, bytes);
             return Err(r);
         }
@@ -522,8 +577,9 @@ impl Ledger {
 
     pub(crate) fn snapshot(&self, w: &mut impl core::fmt::Write) -> core::fmt::Result {
         let read = |v: &AtomicU64| v.load(Ordering::Relaxed);
-        writeln!(w, "limit {}", self.capacity)?;
-        writeln!(w, "client_limit {}", self.client_capacity())?;
+        let (device, client) = self.commitment_limits();
+        writeln!(w, "limit {device}")?;
+        writeln!(w, "client_limit {client}")?;
         writeln!(w, "held_limit {}", self.client_limit)?;
         writeln!(w, "unreclaimable_limit {}", self.device_limit)?;
         writeln!(w, "client_unreclaimable_limit {}", self.client_limit)?;
@@ -1713,6 +1769,75 @@ mod admission_tests {
     }
 
     #[test]
+    fn commitment_limits_round_trip() {
+        let ram = 8 * GIB + PAGE_SIZE as u64;
+        let ledger = Ledger::new(pct_of(ram, 67), ram / 2).with_private_heap(ram);
+        let boot = (ram - ram / 8, ram - ram / 8 - ram / 32);
+        assert_eq!(ledger.commitment_limits(), boot);
+        assert_eq!(ledger.commitment_percentages(), [0, 0]);
+
+        ledger.set_commitment_limits(b"87 83\n").unwrap();
+        for bad in [
+            &b""[..], b"50", b"0 0", b"75 0", b"60 70", b"87 84", b"88 80", b"100 99",
+            b"80  70", b"80 +7", b"80 -1", b"80 70 0", b"80 7\n\n", b"80 7\0", b"\xff",
+            b"defaultx", b"default\n1",
+        ] {
+            assert_eq!(ledger.set_commitment_limits(bad), Err(EINVAL));
+            assert_eq!(ledger.commitment_percentages(), [87, 83]);
+        }
+        assert_eq!(ledger.commitment_limits(), (pct_of(ram, 87), pct_of(ram, 83)));
+        let mut buf = [0u8; 512];
+        ledger.snapshot(&mut kernel::str::Formatter::new(&mut buf)).unwrap();
+        let text = core::str::from_utf8(&buf).unwrap();
+        let field = |key: &str| {
+            text.lines().find_map(|line| line.strip_prefix(key))?.parse::<u64>().ok()
+        };
+        assert_eq!(field("limit "), Some(pct_of(ram, 87)));
+        assert_eq!(field("client_limit "), Some(pct_of(ram, 83)));
+        assert_eq!(field("client_unreclaimable_limit "), Some(ram / 2));
+        ledger.set_commitment_limits(b"default\n").unwrap();
+        assert_eq!(ledger.commitment_limits(), boot);
+        assert_eq!(ledger.commitment_percentages(), [0, 0]);
+    }
+
+    #[test]
+    fn commitment_limits_apply_to_open_files() {
+        let ledger = Arc::new(
+            Ledger::new(67 * MIB, 50 * MIB).with_private_heap(100 * MIB),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let a = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
+        let b = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
+        let private = MemReservation::private(&ledger, 60 * MIB, &a, 1).unwrap();
+        let kernel = MemReservation::kernel(&ledger, MIB);
+
+        // A lower ceiling blocks new charges without revoking a live object.
+        ledger.set_commitment_limits(b"75 55").unwrap();
+        assert_eq!(a.bytes().0, 60 * MIB);
+        assert_eq!(MemReservation::private(&ledger, 1, &a, 1).err(), Some(ENOMEM));
+        // As at boot, kernel objects are tracked outside user commitments.
+        let fixed = MemReservation::user(&ledger, 15 * MIB, &b).unwrap();
+        // The failed device check rolls back both file charges and the fixed charge.
+        assert_eq!(MemReservation::user(&ledger, 1, &b).err(), Some(ENOMEM));
+        assert_eq!(b.bytes().0, 15 * MIB);
+        assert_eq!(b.unreclaimable(), 15 * MIB);
+        assert_eq!(ledger.totals(), (15 * MIB, MIB));
+
+        ledger.set_commitment_limits(b"default").unwrap();
+        let more = MemReservation::private(&ledger, MIB, &a, 1).unwrap();
+        drop((private, kernel, fixed, more));
+        assert_eq!(ledger.committed.load(Ordering::Relaxed), 0);
+        assert_eq!(ledger.totals(), (0, 0));
+
+        // A high private ceiling must not relax the separate fixed pin budget.
+        ledger.set_commitment_limits(b"80 70").unwrap();
+        assert_eq!(MemReservation::user(&ledger, 50 * MIB + 1, &b).err(), Some(ENOMEM));
+        assert_eq!(b.bytes().0, 0);
+        assert_eq!(b.unreclaimable(), 0);
+    }
+
+    #[test]
     fn test_j700_8gib_swap_backed_growth_above_half_ram() {
         let ledger = j700_ledger();
         let file = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
@@ -2650,5 +2775,13 @@ mod admission_tests {
             .find_map(|l| l.strip_prefix("restore_failed "))
             .and_then(|v| v.parse::<u64>().ok());
         assert_eq!(rf, Some(2));
+    }
+
+    #[test]
+    fn test_aurora_bo_disables_dumb_buffers_keeps_prime_import() {
+        use kernel::drm::driver::AllocImpl as _;
+
+        assert!(!AuroraBo::ALLOC_OPS.has_dumb_create());
+        assert!(AuroraBo::ALLOC_OPS.has_prime_import_sg_table());
     }
 }

@@ -908,9 +908,60 @@ static void centauri_t6050_late_reply_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wifi->reply_command, 19U | BIT(30));
 }
 
+/* Deferred TX skb completion and RX-aware dynamic in-flight cap on t6050. */
+static void data_tx_fair_backoff_and_skb_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi = ring_test_alloc(test);
+	const unsigned int count = DATA_TX_INFLIGHT_MAX + 48;
+	unsigned int i;
+
+	wifi->data_rings_open = BIT(5);
+	wifi->connected = true;
+	wifi->data_tx_completed_at = jiffies;
+	set_bit(__LINK_STATE_START, &wifi->netdev->state);
+	for (i = 0; i < count; i++) {
+		struct sk_buff *skb = alloc_skb(ETH_ZLEN, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, skb);
+		skb_put_zero(skb, ETH_ZLEN);
+		skb_queue_tail(&wifi->data_tx_queue, skb);
+	}
+
+	/* Active RX lowers the cap to DATA_TX_INFLIGHT_SHARED. */
+	centauri_tx_note_rx(&wifi->tx_fair, CENTAURI_TX_RX_BUSY_BYTES, jiffies);
+	spin_lock_bh(&wifi->data_tx_lock);
+	data_tx_run(wifi, false, NULL);
+	spin_unlock_bh(&wifi->data_tx_lock);
+
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_submitted, DATA_TX_INFLIGHT_SHARED);
+	KUNIT_EXPECT_NOT_NULL(test, wifi->data_tx_skb[0]);
+
+	/* Complete the first 32 frames, then clear RX hold -> rises to solo cap. */
+	tx_test_completion(wifi, 0, 32, 32);
+	index_write(wifi, 1, 25, 32);
+	index_write(wifi, 0, 192, 1);
+	centauri_tx_fair_reset(&wifi->tx_fair);
+	spin_lock_bh(&wifi->data_tx_lock);
+	data_tx_run(wifi, false, NULL);
+	spin_unlock_bh(&wifi->data_tx_lock);
+
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_completed, 32);
+	KUNIT_EXPECT_NULL(test, wifi->data_tx_skb[0]);
+	KUNIT_EXPECT_NOT_NULL(test, wifi->data_tx_skb[32]);
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_submitted, DATA_TX_INFLIGHT_MAX + 32);
+	KUNIT_EXPECT_EQ(test, skb_queue_len(&wifi->data_tx_queue), 16);
+
+	clear_bit(__LINK_STATE_START, &wifi->netdev->state);
+	data_tx_flush(wifi);
+	data_tx_release_skbs(wifi);
+	KUNIT_EXPECT_NULL(test, wifi->data_tx_skb[32]);
+	KUNIT_EXPECT_TRUE(test, wifi->data_tx_busy[32]);
+}
+
 #include "../centauri_stats_test.h"
 #include "../centauri_proto_test.h"
 #include "../centauri_ring_test.h"
+#include "../centauri_tx_test.h"
 
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(centauri_stats_noise_test),
@@ -922,6 +973,8 @@ static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(centauri_ring_data_rx_frame_test),
 	KUNIT_CASE(centauri_ring_index_ack_test),
 	KUNIT_CASE(centauri_ring_post_receive_test),
+	KUNIT_CASE(centauri_tx_fair_rx_policy_test),
+	KUNIT_CASE(data_tx_fair_backoff_and_skb_test),
 	KUNIT_CASE(centauri_t6050_late_reply_test),
 	KUNIT_CASE(ps_unicast_policy_test),
 	KUNIT_CASE(ps_invalidate_test),

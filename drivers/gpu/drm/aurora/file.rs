@@ -900,7 +900,7 @@ impl drm::file::DriverFile for AuroraFile {
         } else {
             G17P
         };
-        let usage = Arc::new(EngineTime::new(), GFP_KERNEL)?;
+        let usage = EngineTime::new(spec.is_m5_family())?;
         let mem = Arc::new(gem::FileMem::new(), GFP_KERNEL)?;
         let queues = Arc::pin_init(new_mutex!(KVec::new()), GFP_KERNEL)?;
         KBox::pin_init(
@@ -973,8 +973,7 @@ impl AuroraFile {
         reg.topo
             .fill_device_info(reg.spec, reg.fw.fw_version(), args);
         if reg.ledger.capacity != 0 {
-            args.memory_limit = reg.ledger.capacity;
-            args.client_memory_limit = reg.ledger.client_capacity();
+            (args.memory_limit, args.client_memory_limit) = reg.ledger.commitment_limits();
         }
         /* Every queue takes the hint; only SKSM queues use it (sharing WorkNodes). */
         args.feat_compat |=
@@ -983,7 +982,7 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SCRATCH_HELPERS);
         }
-        if !reg.spec.is_classic() && reg.spec.compute_visible_completion() {
+        if reg.spec.compute_placement() {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
         }
@@ -1612,6 +1611,7 @@ impl AuroraFile {
          * master of an active KMS display (a compositor that opens the render node). */
         if args.flags != 0
             || args.priority >= uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_REALTIME
+            || !crate::ring::valid_usc_exec_base(reg.spec, args.usc_exec_base)
         {
             return Err(EINVAL);
         }

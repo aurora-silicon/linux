@@ -68,6 +68,7 @@ use kernel::{
 };
 
 use crate::alloc::Allocator;
+use crate::cooling::{effective_ceiling_pstate, ThermalCooling};
 use crate::debug::*;
 use crate::driver::{
     AsahiDevRef,
@@ -651,6 +652,10 @@ pub(crate) struct GpuManager {
     dyncfg: hw::DynConfig,
     /// The CLPC's GPU cap, told when `pmgr_active_jobs` leaves or reaches zero.
     clpc: Option<ClpcCap>,
+    /// Thermal cooling device / power_allocator actor for legacy 12.x/13.x firmware.
+    cooling: Option<ThermalCooling>,
+    /// Last P-state ceiling written into `initdata.globals.max_pstate_scaled*`.
+    last_ceiling_pstate: AtomicU32,
     pub(crate) initdata: fw::types::GpuObject<fw::initdata::InitData::ver>,
     uat: mmu::Uat,
     /// The firmware's timestamp aperture in the kernel VM, where timestamp buffers are bound.
@@ -699,6 +704,7 @@ pub(crate) struct GpuManager {
     #[pin]
     rx_channels: Mutex<RxChannels::ver>,
     rx_work_state: AtomicU32,
+    rx_pace: legacy_rx::RxPace,
     #[pin]
     rx_work: Work<GpuManager::ver>,
     #[pin]
@@ -735,30 +741,68 @@ unsafe impl HasWork<GpuManager::ver> for GpuManager::ver {
     }
 }
 
+/// Runs coalesced RX polling until idle, yielding via `requeue` when a poll hits
+/// its per-pass budget with unread ring entries remaining and `can_requeue()` holds.
+///
+/// Leaves `RX_WORK_RUNNING` set across a successful self-requeue so concurrent
+/// doorbells coalesce into `RX_WORK_PENDING` and `hib_quiesce()` never observes a
+/// transient idle (`0`) state while continuation work is queued.
+fn run_rx_work<T>(
+    this: T,
+    state: impl Fn(&T) -> &AtomicU32,
+    mut poll: impl FnMut(&T) -> bool,
+    mut can_requeue: impl FnMut(&T) -> bool,
+    requeue: impl FnOnce(T) -> core::result::Result<(), T>,
+) {
+    loop {
+        state(&this).fetch_and(!RX_WORK_PENDING, Ordering::AcqRel);
+        let more_work = poll(&this);
+
+        if more_work && can_requeue(&this) {
+            if let Err(this) = requeue(this) {
+                state(&this).store(0, Ordering::Release);
+                drop(this);
+            }
+            return;
+        }
+
+        if state(&this).load(Ordering::Acquire) & RX_WORK_PENDING != 0 {
+            continue;
+        }
+        if state(&this)
+            .compare_exchange(RX_WORK_RUNNING, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break;
+        }
+    }
+}
+
 #[versions(AGX)]
 impl WorkItem for GpuManager::ver {
     type Pointer = Arc<Self>;
 
     fn run(this: Arc<Self>) {
-        let _util_min =
-            legacy_rx::UtilMinGuard::new(crate::module_parameters::legacy_rx_util_min.value());
+        let util_min_param = crate::module_parameters::legacy_rx_util_min.value();
+        let mut util_min = legacy_rx::UtilMinGuard::new(util_min_param, &this.rx_pace);
+        let mut first_pass = true;
 
-        loop {
-            this.rx_work_state
-                .fetch_and(!RX_WORK_PENDING, Ordering::AcqRel);
-            this.poll_rx_channels();
-
-            if this.rx_work_state.load(Ordering::Acquire) & RX_WORK_PENDING != 0 {
-                continue;
-            }
-            if this
-                .rx_work_state
-                .compare_exchange(RX_WORK_RUNNING, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break;
-            }
-        }
+        run_rx_work(
+            this,
+            |mgr| &mgr.rx_work_state,
+            |mgr| {
+                if !first_pass {
+                    util_min.maybe_raise(util_min_param, &mgr.rx_pace);
+                }
+                first_pass = false;
+                mgr.poll_rx_channels()
+            },
+            |mgr| mgr.can_requeue_rx(),
+            |mgr| match legacy_rx::get() {
+                Some(queue) => queue.enqueue(mgr),
+                None => Err(mgr),
+            },
+        );
     }
 }
 
@@ -819,6 +863,15 @@ pub(crate) trait Gpu: Send + Sync {
     }
     /// Whether user VMs retain a sticky error and support a userspace mirror.
     fn supports_vm_status(&self) -> bool {
+        false
+    }
+    /// Whether this GPU takes residency requests (`DRM_IOCTL_ASAHI_GEM_RESIDENCY`).
+    fn supports_gem_residency(&self) -> bool {
+        false
+    }
+    /// Whether large user allocations (>= 256 MiB) use bounded reclaim so userspace can evict
+    /// its BO cache and retry after ENOMEM instead of swapping out the rest of the system.
+    fn supports_bounded_reclaim(&self) -> bool {
         false
     }
     /// Limits for independently executing queues, if supported by this GPU.
@@ -1012,6 +1065,11 @@ pub(crate) trait GpuManager: Send + Sync {
     /// Release the queue structures of invalidated contexts after firmware reports that all data
     /// masters are powered off.
     fn fw_power_off(&self);
+    /// Record the latest firmware-reported GPU performance state for thermal cooling.
+    fn cooling_note_pstate(&self, pstate: u32);
+    /// Record the latest firmware-reported GPU utilization (0..=100) for thermal cooling and
+    /// refresh firmware globals if the effective P-state ceiling changed.
+    fn cooling_note_util(&self, util: u32);
 }
 
 /// Hibernation-restore containment, independent of GPU generation.
@@ -1103,7 +1161,10 @@ impl rtkit::Operations for GpuManager::ver {
             return;
         }
 
-        data.poll_rx_channels();
+        if data.poll_rx_channels() && data.can_requeue_rx() {
+            let manager = Arc::from(data);
+            let _ = manager.queue_rx_work();
+        }
     }
 
     fn recv_message_early(
@@ -1159,13 +1220,19 @@ impl rtkit::Operations for GpuManager::ver {
 
 #[versions(AGX)]
 impl GpuManager::ver {
-    fn poll_rx_channels(&self) {
+    fn poll_rx_channels(&self) -> bool {
         let mut ch = self.rx_channels.lock();
 
-        ch.fw_log.poll();
-        ch.ktrace.poll();
-        ch.stats.poll();
-        ch.event.poll();
+        let mut more_work = false;
+        more_work |= ch.fw_log.poll();
+        more_work |= ch.ktrace.poll();
+        more_work |= ch.stats.poll();
+        more_work |= ch.event.poll();
+        more_work
+    }
+
+    fn can_requeue_rx(&self) -> bool {
+        !self.crashed.load(Ordering::Acquire) && !self.sleep_sealed.load(Ordering::Acquire)
     }
 
     /// Coalesce doorbells without losing the one arriving as work returns.
@@ -1329,8 +1396,24 @@ impl GpuManager::ver {
                 false,
             )?);
 
-        let mut mgr = Self::make_mgr(dev, cfg, dyncfg, clpc, uat, alloc, event_manager, initdata,
-                                     timestamp_range)?;
+        let cooling = match profile {
+            GraphProfile::Native => ThermalCooling::new(dev.as_ref().as_ref(), &dyncfg.pwr),
+            #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+            GraphProfile::G14V27_2 => None,
+        };
+
+        let mut mgr = Self::make_mgr(
+            dev,
+            cfg,
+            dyncfg,
+            clpc,
+            cooling,
+            uat,
+            alloc,
+            event_manager,
+            initdata,
+            timestamp_range,
+        )?;
 
         {
             let fwctl = mgr.fwctl_channel.lock();
@@ -1380,12 +1463,11 @@ impl GpuManager::ver {
             .zip(&mgr.pipes.frag)
             .zip(&mgr.pipes.comp)
         {
+            let vtx = v.lock().to_raw();
+            let frag = f.lock().to_raw();
+            let comp = c.lock().to_raw();
             p_pipes.push(
-                fw::initdata::raw::PipeChannels::ver {
-                    vtx: v.lock().to_raw(),
-                    frag: f.lock().to_raw(),
-                    comp: c.lock().to_raw(),
-                },
+                fw::initdata::raw::PipeChannels::ver { vtx, frag, comp },
                 GFP_KERNEL,
             )?;
         }
@@ -1513,6 +1595,7 @@ impl GpuManager::ver {
         cfg: &'static hw::HwConfig,
         dyncfg: KBox<hw::DynConfig>,
         clpc: Option<ClpcCap>,
+        cooling: Option<ThermalCooling>,
         uat: KBox<mmu::Uat>,
         mut alloc: KernelAllocators,
         event_manager: Arc<event::EventManager>,
@@ -1614,12 +1697,16 @@ impl GpuManager::ver {
         let sleep_fence_ctx =
             dma_fence::FenceContexts::new(1, SLEEP_GATE_NAME, SLEEP_GATE_CLASS_KEY)?;
 
+        let last_ceiling_pstate = AtomicU32::new(dyncfg.pwr.perf_max_pstate);
+
         let x = UniqueArc::pin_init(
             try_pin_init!(GpuManager::ver {
                 dev: dev.into(),
                 cfg,
                 dyncfg: KBox::<hw::DynConfig>::into_inner(dyncfg),
                 clpc,
+                cooling,
+                last_ceiling_pstate,
                 initdata: KBox::<fw::types::GpuObject<fw::initdata::InitData::ver>>::into_inner(initdata),
                 uat: KBox::<mmu::Uat>::into_inner(uat),
                 timestamp_range,
@@ -1654,6 +1741,7 @@ impl GpuManager::ver {
                 fwctl_channel <- new_mutex!(fwctl_channel, "fwctl_channel"),
                 rx_channels <- new_mutex!(KBox::<RxChannels::ver>::into_inner(rx_channels), "rx_channels"),
                 rx_work_state: AtomicU32::new(0),
+                rx_pace: legacy_rx::RxPace::new(),
                 rx_work <- new_work!("GpuManager::rx_work"),
                 tx_channels <- new_mutex!(KBox::<TxChannels::ver>::into_inner(tx_channels), "tx_channels"),
                 pipes,
@@ -2042,6 +2130,11 @@ impl GpuManager::ver {
     pub(crate) fn run_job(&self, job: workqueue::JobSubmission::ver<'_>) -> Result {
         mod_dev_dbg!(self.dev, "GPU: run_job\n");
 
+        if self.is_crashed() {
+            job.abort_with_error(workqueue::WorkError::NoDevice);
+            return Err(ENODEV);
+        }
+
         let pipe_type = job.pipe_type();
         mod_dev_dbg!(self.dev, "GPU: run_job: pipe_type={:?}\n", pipe_type);
 
@@ -2052,16 +2145,36 @@ impl GpuManager::ver {
         };
 
         let index: usize = job.priority() as usize;
-        let mut pipe = pipes.get(index).ok_or(EIO)?.lock();
+        let Some(pipe) = pipes.get(index) else {
+            job.abort_with_error(workqueue::WorkError::Unknown);
+            return Err(EIO);
+        };
+        let mut pipe = pipe.lock();
 
         mod_dev_dbg!(self.dev, "GPU: run_job: run()\n");
-        job.run(&mut pipe);
+        if let Err(err) = job.run(&mut pipe) {
+            self.crashed.store(true, Ordering::Release);
+            dev_err!(
+                self.dev.as_ref(),
+                "GPU: pipe {:?} TX send failed ({:?}), marking GPU crashed\n",
+                pipe_type,
+                err
+            );
+            return Err(err);
+        }
         mod_dev_dbg!(self.dev, "GPU: run_job: ring doorbell\n");
 
         self.ring_doorbell(MSG_TX_DOORBELL | pipe_type as u64 | ((index as u64) << 2))?;
         mod_dev_dbg!(self.dev, "GPU: run_job: done\n");
 
         Ok(())
+    }
+
+    /// Fail all active workqueues after the GPU has been marked crashed.
+    ///
+    /// Callers must not hold any `WorkQueue::inner` lock.
+    pub(crate) fn fail_all_workqueues(&self) {
+        self.event_manager.fail_all(workqueue::WorkError::NoDevice);
     }
 
     pub(crate) fn track_queued_job(self: &Arc<GpuManager::ver>) -> Result<QueuedJobGuard> {
@@ -2114,14 +2227,33 @@ impl GpuManager::ver {
         }
     }
 
-    /// Tells the CLPC whether any job is on the GPU, after `pmgr_active_jobs` left or reached
-    /// zero. Edges race on different CPUs, so the count is read again after each report: whoever
-    /// reports last reports the current state.
+    /// Computes the combined CLPC and thermal-cooling P-state ceiling, or `None` when neither
+    /// controller is attached.
+    fn desired_ceiling_pstate(&self) -> Option<u32> {
+        let pwr = &self.dyncfg.pwr;
+        let clpc = self.clpc.as_ref().map(|clpc| {
+            let (level, max_level) = clpc.level();
+            clpc_ceiling(pwr.perf_max_pstate, level, max_level)
+        });
+        let cooling = self.cooling.as_ref().map(ThermalCooling::ceiling_pstate);
+        effective_ceiling_pstate(pwr.perf_base_pstate, pwr.perf_max_pstate, clpc, cooling)
+    }
+
+    /// Tells the CLPC and thermal cooling device whether any job is on the GPU, after
+    /// `pmgr_active_jobs` left or reached zero. Edges race on different CPUs, so the count is read
+    /// again after each report: whoever reports last reports the current state.
     fn report_clpc_activity(&self) {
-        let Some(clpc) = &self.clpc else { return };
+        if self.clpc.is_none() && self.cooling.is_none() {
+            return;
+        }
         loop {
             let active = self.pmgr_active_jobs.load(Ordering::Acquire) != 0;
-            clpc.set_active(active);
+            if let Some(clpc) = &self.clpc {
+                clpc.set_active(active);
+            }
+            if let Some(cooling) = &self.cooling {
+                cooling.set_active(active);
+            }
             if (self.pmgr_active_jobs.load(Ordering::Acquire) != 0) == active {
                 return;
             }
@@ -2269,7 +2401,7 @@ impl GpuManager::ver {
         let mut guard = self.rtkit.lock();
         let mut rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
         self.sleep_gate(rtk.as_mut())?;
-        let token = txch.device_control.send(msg);
+        let token = txch.device_control.send(msg)?;
         rtk.send_message(EP_DOORBELL, MSG_TX_DOORBELL | DOORBELL_DEVCTRL)?;
         Ok(token)
     }
@@ -2280,9 +2412,21 @@ impl Gpu for GpuManager::ver {
     /// Render commands may make only their fragment half wait for earlier
     /// renders (DRM_ASAHI_RENDER_FRAGMENT_BARRIERS), and the fragment half
     /// does wait for them (DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS).
+    /// Legacy SUBMIT leaves output syncobjs untouched on every refusal, so
+    /// userspace can recover from restore ENOMEM without marking the context
+    /// or Vulkan device lost.
     fn backend_feature_flags(&self) -> u64 {
         u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)
             | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
+            | uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64
+    }
+
+    fn supports_gem_residency(&self) -> bool {
+        true
+    }
+
+    fn supports_bounded_reclaim(&self) -> bool {
+        true
     }
 
     /// A light submission completes in tens of microseconds, so its submitter
@@ -2293,7 +2437,11 @@ impl Gpu for GpuManager::ver {
     /// an expiring capacity hint (see `wait_hint`), armed by that client's own
     /// submissions. The hint changes no task attribute or affinity.
     fn client_wait_hint(&self, client: &crate::wait_hint::WaitHint) -> Option<(u32, u32)> {
-        client.after_submit()
+        let hint = client.after_submit();
+        if hint.is_some() {
+            self.rx_pace.extend_until(client.armed_until_ns());
+        }
+        hint
     }
 
     fn stats_snapshot(&self) -> Option<Arc<stats::StatsSnapshot>> {
@@ -2319,7 +2467,7 @@ impl Gpu for GpuManager::ver {
     fn init(&self) -> Result {
         self.tx_channels.lock().device_control.send(
             &fw::channels::DeviceControlMsg::ver::Initialize(Default::default()),
-        );
+        )?;
 
         let initdata = self.initdata.gpu_va().get();
         let mut guard = self.rtkit.lock();
@@ -2335,6 +2483,16 @@ impl Gpu for GpuManager::ver {
         core::mem::drop(guard);
 
         self.kick_firmware()?;
+        if let Some(cooling) = &self.cooling {
+            if let Err(err) = cooling.register() {
+                dev_warn!(
+                    self.dev.as_ref(),
+                    "thermal cooling registration failed: {:?}\n",
+                    err
+                );
+            }
+            self.update_globals();
+        }
         Ok(())
     }
 
@@ -2342,6 +2500,9 @@ impl Gpu for GpuManager::ver {
         let was_crashed = self.crashed.swap(true, Ordering::AcqRel);
         self.sleep_sealed.store(true, Ordering::Release);
         self.sleep_unpause();
+        if let Some(cooling) = &self.cooling {
+            cooling.unregister();
+        }
 
         // Fail any active workqueues so waiters do not hang across unbind.
         self.event_manager.fail_all(workqueue::WorkError::NoDevice);
@@ -2452,8 +2613,14 @@ impl Gpu for GpuManager::ver {
         }
 
         // No new `recv_message_early` callbacks can enqueue `rx_work` once `rtk` is dropped.
+        // Flush twice: the first waits for any in-flight run that may have checked
+        // `can_requeue_rx()` before `crashed`/`sleep_sealed` were stored and self-requeued
+        // once; the second drains that continuation run, which observes the flags and stops.
         // SAFETY: `self.rx_work` is initialized for the lifetime of `self`.
-        unsafe { kernel::bindings::flush_work(Work::raw_get(&self.rx_work)) };
+        unsafe {
+            kernel::bindings::flush_work(Work::raw_get(&self.rx_work));
+            kernel::bindings::flush_work(Work::raw_get(&self.rx_work));
+        }
 
         // Break the remaining `Arc<dyn GpuManager>` self-cycles on the RX channels
         // only when firmware shutdown was confirmed; otherwise keep `GpuManager`
@@ -2545,6 +2712,9 @@ impl Gpu for GpuManager::ver {
             return Err(Error::from_errno(ret));
         }
         self.sleep_commit.store(data, Ordering::Release);
+        if let Some(cooling) = &self.cooling {
+            cooling.clear_load();
+        }
         Ok(())
     }
 
@@ -2603,6 +2773,7 @@ impl Gpu for GpuManager::ver {
         match ret {
             Ok(()) => {
                 let _ = self.kick_firmware();
+                self.update_globals();
             }
             Err(e) => {
                 dev_err!(
@@ -2633,6 +2804,7 @@ impl Gpu for GpuManager::ver {
         for (i, mask) in self.dyncfg.id.core_masks.iter().enumerate() {
             *(params.core_masks.get_mut(i).ok_or(EIO)?) = (*mask).into();
         }
+        params.features |= crate::mmu::idle_vm_reclaim_feature();
 
         Ok(())
     }
@@ -2646,7 +2818,9 @@ impl Gpu for GpuManager::ver {
     }
 
     fn new_vm(&self, kernel_range: Range<u64>) -> Result<mmu::Vm> {
-        self.uat.new_vm(self.ids.vm.next(), kernel_range)
+        self.uat
+            .new_vm(self.ids.vm.next(), kernel_range)?
+            .with_idle_reclaim()
     }
 
     fn new_queue(
@@ -2766,6 +2940,9 @@ impl Gpu for GpuManager::ver {
                 && (!drain_queued
                     || (self.queued_jobs() == 0 && self.event_manager.live_slots() == 0))
             {
+                if let Some(cooling) = &self.cooling {
+                    cooling.clear_load();
+                }
                 return Ok(());
             }
             fsleep(Delta::from_millis(5));
@@ -2791,6 +2968,9 @@ impl Gpu for GpuManager::ver {
                 active
             );
             return Err(EBUSY);
+        }
+        if let Some(cooling) = &self.cooling {
+            cooling.clear_load();
         }
         Ok(())
     }
@@ -2984,6 +3164,7 @@ impl Gpu for GpuManager::ver {
             }
             self.sleep_sealed.store(false, Ordering::Release);
             let kick = self.kick_firmware();
+            self.update_globals();
             dev_info!(
                 self.dev.as_ref(),
                 "s2r: GPU firmware restarted warm (real {}, idle {} us, kick {:?})\n",
@@ -3107,6 +3288,9 @@ impl GpuManager::ver {
         if let Some(tables) = tables {
             *self.hib_tables.lock() = Some(tables);
         }
+        if let Some(cooling) = &self.cooling {
+            cooling.clear_load();
+        }
         self.hib_frozen.store(true, Ordering::Release);
         Ok(())
     }
@@ -3184,7 +3368,7 @@ impl GpuManager::ver {
             txch.device_control.reset();
             txch.device_control.send(
                 &fw::channels::DeviceControlMsg::ver::Initialize(Default::default()),
-            )
+            )?
         };
         mem::sync();
 
@@ -3251,6 +3435,7 @@ impl GpuManager::ver {
 
         self.sleep_sealed.store(false, Ordering::Release);
         self.kick_firmware()?;
+        self.update_globals();
         Ok(())
     }
 }
@@ -3290,6 +3475,7 @@ impl HibRestoreContain for GpuManager::ver {
         if !self.is_crashed() {
             self.sleep_sealed.store(false, Ordering::Release);
             let _ = self.kick_firmware();
+            self.update_globals();
         }
     }
 
@@ -3365,15 +3551,13 @@ impl GpuManager for GpuManager::ver {
             timeout = 5000;
         }
 
-        // The CLPC's cap as a performance ceiling, never below the base state. A change takes
-        // effect at the next submission.
-        let ceiling = self.clpc.as_ref().map(|clpc| {
-            let pwr = &self.dyncfg.pwr;
-            let (level, max_level) = clpc.level();
-            100 * clpc_ceiling(pwr.perf_max_pstate, level, max_level)
-                .max(pwr.perf_base_pstate)
-                .min(pwr.perf_max_pstate)
-        });
+        // Combine CLPC and thermal-cooling ceilings, taking the stricter limit
+        // clamped to [perf_base_pstate, perf_max_pstate].
+        let ceiling_pstate = self.desired_ceiling_pstate();
+        if let Some(pstate) = ceiling_pstate {
+            self.last_ceiling_pstate.store(pstate, Ordering::Relaxed);
+        }
+        let ceiling = ceiling_pstate.map(|pstate| 100 * pstate);
 
         self.initdata.globals.with(|raw, _inner| {
             raw.idle_off_delay_ms.store(timeout, Ordering::Relaxed);
@@ -3415,7 +3599,7 @@ impl GpuManager for GpuManager::ver {
             // already pending before invalidation cannot release it. A concurrent later
             // PowerOff cannot be handled until after the context has been queued here.
             let mut rxc = self.rx_channels.lock();
-            rxc.stats.poll();
+            let _ = rxc.stats.poll();
 
             let mut powered = self.powered_contexts.lock();
             if powered.reserve(1, GFP_KERNEL).is_err() {
@@ -3708,7 +3892,7 @@ impl GpuManager for GpuManager::ver {
             let mut guard = self.rtkit.lock();
             let mut rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
             self.sleep_gate(rtk.as_mut())?;
-            let token = fwctl.send(&msg);
+            let token = fwctl.send(&msg)?;
             rtk.send_message(EP_DOORBELL, MSG_FWCTL)?;
             token
         };
@@ -3753,6 +3937,24 @@ impl GpuManager for GpuManager::ver {
         );
         core::mem::drop(released);
     }
+
+    fn cooling_note_pstate(&self, pstate: u32) {
+        if let Some(cooling) = &self.cooling {
+            cooling.set_pstate(pstate);
+        }
+    }
+
+    fn cooling_note_util(&self, util: u32) {
+        let Some(cooling) = &self.cooling else {
+            return;
+        };
+        cooling.set_util(util);
+        if let Some(pstate) = self.desired_ceiling_pstate() {
+            if self.last_ceiling_pstate.load(Ordering::Relaxed) != pstate {
+                self.update_globals();
+            }
+        }
+    }
 }
 
 #[versions(AGX)]
@@ -3786,7 +3988,7 @@ impl GpuManagerPriv for GpuManager::ver {
 /// Whether `pm_hibernate_restored_cold()` indicates a cold restore.
 /// Both `1` (same-PA record) and negative errors such as `-ENODATA` (e.g. EFI
 /// physical KASLR relocation) fail safe as cold restores; only `0` is same-boot.
-fn hib_restore_is_cold(restored_cold: core::ffi::c_int) -> bool {
+pub(crate) fn hib_restore_is_cold(restored_cold: core::ffi::c_int) -> bool {
     restored_cold != 0
 }
 
@@ -3950,6 +4152,65 @@ mod tests {
         assert_eq!(sleep_gate_result(false, true), Err(EBUSY));
         assert_eq!(sleep_gate_result(true, false), Err(ENODEV));
         assert_eq!(sleep_gate_result(true, true), Err(ENODEV));
+    }
+
+    #[test]
+    fn rx_work_requeues_on_more_work_until_drained_and_stops_when_sealed() {
+        let state = AtomicU32::new(RX_WORK_PENDING | RX_WORK_RUNNING);
+        let mut polls = 0usize;
+        let mut requeues = 0usize;
+
+        // First two passes hit the RX poll budget (`more_work = true`) and requeue
+        // without transiently clearing `RX_WORK_RUNNING`; third pass drains cleanly.
+        let mut queued = true;
+        while queued {
+            queued = false;
+            run_rx_work(
+                &state,
+                |s| s,
+                |s| {
+                    polls += 1;
+                    if polls == 1 {
+                        // Simulate a concurrent doorbell arriving mid-poll.
+                        s.fetch_or(RX_WORK_PENDING, Ordering::AcqRel);
+                    }
+                    polls < 3
+                },
+                |_| true,
+                |_| {
+                    requeues += 1;
+                    queued = true;
+                    Ok(())
+                },
+            );
+            if queued {
+                assert_ne!(state.load(Ordering::Acquire) & RX_WORK_RUNNING, 0);
+            }
+        }
+        assert_eq!(polls, 3);
+        assert_eq!(requeues, 2);
+        assert_eq!(state.load(Ordering::Acquire), 0);
+
+        // Once crashed or sealed for sleep/hibernation, `more_work` does not requeue.
+        state.store(RX_WORK_PENDING | RX_WORK_RUNNING, Ordering::Release);
+        let mut sealed_requeues = 0usize;
+        run_rx_work(
+            &state,
+            |s| s,
+            |_| true,
+            |_| false,
+            |_| {
+                sealed_requeues += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(sealed_requeues, 0);
+        assert_eq!(state.load(Ordering::Acquire), 0);
+
+        // A failed requeue (queue torn down) clears `rx_work_state` cleanly.
+        state.store(RX_WORK_PENDING | RX_WORK_RUNNING, Ordering::Release);
+        run_rx_work(&state, |s| s, |_| true, |_| true, Err);
+        assert_eq!(state.load(Ordering::Acquire), 0);
     }
 
     #[test]

@@ -58,8 +58,8 @@ mod suite {
     #[test]
     fn test_sksm_ring_ptes() {
         let (single, g17p) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x8140)));
-        eqs!(fw::sksm_ring_ptes(single) => (uat::PTE_FW_SHARED_RW, uat::PTE_GPU_FW_SHARED_RW),
-            fw::sksm_work_ring_pte(single) => uat::PTE_FW_SHARED_RW,
+        eqs!(fw::sksm_ring_ptes(single) => (uat::PTE_FW_CACHED_RW, uat::PTE_FW_CACHED_RW),
+            fw::sksm_work_ring_pte(single) => uat::PTE_FW_CACHED_RW,
             fw::render_queue_pte(single, 0) => uat::PTE_FW_SHARED_RW,
             fw::sksm_ring_ptes(g17p) => (uat::PTE_FW_CACHED_RW, uat::PTE_FW_CACHED_RW),
             fw::sksm_work_ring_pte(g17p) => uat::PTE_FW_CACHED_RW);
@@ -3366,5 +3366,84 @@ mod suite {
         checks!(dst.overlaps(&fp_resolved_b), dst.overlaps(&fast_e0_a));
         fast_e0_b.copy_into(&mut dst);
         checks!(!dst.overlaps(&fast_e0_a), dst.overlaps(&fast_e1_b));
+    }
+
+    #[test]
+    fn test_classic_waiter_blocked_respects_vm_pipe_limit() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let now = 1_000_000u64;
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        tr.note_contention(now);
+
+        let slot_a = stamp_slot!(10);
+        let slot_b = stamp_slot!(11);
+        let slot_c = stamp_slot!(12);
+        let (fa, sa) = ok!(slot_a.push(true));
+        let (fb, sb) = ok!(slot_b.push(true));
+        let (fc_dummy, _) = ok!(slot_c.push(true));
+        let pipe_a = shim::fence_context_seqno(fa.raw()).0;
+        let pipe_c = shim::fence_context_seqno(fc_dummy.raw()).0;
+
+        /* VM 1 fills vm_compute_pipes = 1 with non-RT compute on pipe_a; another pipe
+         * (pipe_c) parked on its gate under contention must NOT be immediately woken. */
+        ok!(tr.note_compute_for_test(1, fa.clone(), false));
+        let q_c = fw::ClassicTurn { queue: 7, prio: 2 };
+        let short = fw::ClassicWaitKind::Compute { rt: false };
+        checks!(tr.compute_local_blocker(1, pipe_c, false, 1, now).is_some());
+        let gate_c = ok!(tr.register_waiter_compute(
+            q_c, 1, short, 500, pipe_c, 1, Some(fa.clone()), now,
+        ));
+        let mut wakes: [Option<Fence>; 2] = [None, None];
+        eqs!(tr.take_next_wakes(now, &mut wakes).0 => 0);
+        checks!(!shim::fence_is_signaled(gate_c.raw()), tr.next_grace_delay_ns(now).is_none());
+
+        /* Once pipe_a retires, unswept &self callers (next_grace_delay_ns -> waiter_blocked ->
+         * vm_pipe_blocker) immediately see pipe_a signaled and report ready-to-wake, then
+         * take_next_wakes wakes pipe_c exactly once. */
+        eqs!(slot_a.retire_hardirq(sa, 1) => 1);
+        eqs!(tr.next_grace_delay_ns(now) => Some(0));
+        eqs!(tr.take_next_wakes(now, &mut wakes).0 => 1);
+        ok!(wakes[0].take()).signal();
+        checks!(shim::fence_is_signaled(gate_c.raw()));
+
+        /* A signaled fence on pipe_a must neither block pipe_c nor mask an active pipe_b. */
+        let mut mixed = KVec::new();
+        ok!(mixed.push((1u32, fa), GFP_KERNEL));
+        ok!(mixed.push((1u32, fb.clone()), GFP_KERNEL));
+        eqs!(
+            fw::vm_pipe_blocker(&mixed, &[], 1, pipe_a, 1).flatten().map(|f| f.raw())
+                => Some(fb.raw()),
+        );
+        checks!(fw::vm_pipe_blocker(&mixed, &[], 1, pipe_c, 2).is_none());
+
+        /* Same invariant for 2-pipe GPUs (G15G/G16G): 2 active pipes block a 3rd pipe. */
+        let (fa2, sa2) = ok!(slot_a.push(true));
+        ok!(tr.note_compute_for_test(1, fa2, false));
+        ok!(tr.note_compute_for_test(1, fb.clone(), false));
+        let gate_c2 = ok!(tr.register_waiter_compute(
+            q_c, 1, short, 500, pipe_c, 2, Some(fb.clone()), now + 1_000,
+        ));
+        eqs!(tr.take_next_wakes(now + 1_000, &mut wakes).0 => 0);
+        checks!(!shim::fence_is_signaled(gate_c2.raw()));
+        eqs!(slot_b.retire_hardirq(sb, 1) => 1);
+        eqs!(tr.take_next_wakes(now + 2_000, &mut wakes).0 => 1);
+        ok!(wakes[0].take()).signal();
+        checks!(shim::fence_is_signaled(gate_c2.raw()));
+
+        /* Same pipe as active compute (pipe_a) is NOT blocked by vm_pipe_blocker
+         * once q_c's woken grace window has elapsed. */
+        let t3 = now + 2_000 + fw::CLASSIC_WAITER_GRACE_NS;
+        let q_a = fw::ClassicTurn { queue: 5, prio: 2 };
+        let gate_a = ok!(tr.register_waiter_compute(
+            q_a, 1, short, 500, pipe_a, 1, None, t3,
+        ));
+        eqs!(tr.take_next_wakes(t3, &mut wakes).0 => 1);
+        ok!(wakes[0].take()).signal();
+        checks!(shim::fence_is_signaled(gate_a.raw()));
+
+        /* Cleanup. */
+        eqs!(slot_a.retire_hardirq(sa2, 2) => 1);
+        slot_c.abort_all(ECANCELED);
     }
 }

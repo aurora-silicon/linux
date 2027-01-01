@@ -936,7 +936,12 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 
 				fill_color_mode(&color, &cmode);
 				if (rank > best_rgb_rank ||
-				    (rank == best_rgb_rank && color.score > out->sdr_rgb.score)) {
+				    (rank == best_rgb_rank &&
+				     (color.score > out->sdr_rgb.score ||
+				      (color.score == out->sdr_rgb.score &&
+				       color.depth == out->sdr_rgb.depth &&
+				       color.range == DCP_COLOR_YCBCR_RANGE_FULL &&
+				       out->sdr_rgb.range != DCP_COLOR_YCBCR_RANGE_FULL)))) {
 					out->sdr_rgb = color;
 					best_rgb_rank = rank;
 				}
@@ -1171,6 +1176,13 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 			duplicate_scope |= have_vert;
 			have_vert = true;
 			ret = parse_dimension(it.handle, &vert, timing_keys || internal);
+		} else if (!strcmp(key, "HorizontalPipeCount") ||
+			   !strcmp(key, "VerticalPipeCount")) {
+			s64 pipes;
+
+			ret = parse_int_bound_or_skip(it.handle, &pipes, 0, U32_MAX);
+			if (!ret && pipes > 1)
+				out->multi_pipe = true;
 		} else if (!strcmp(key, "MinimumVariableRefreshRate")) {
 			vrr_ambiguous |= !!(vrr_seen & 1);
 			vrr_seen |= 1;
