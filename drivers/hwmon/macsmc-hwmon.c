@@ -3811,6 +3811,45 @@ static int macsmc_hwmon_keys_show(struct seq_file *m, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(macsmc_hwmon_keys);
 
+/*
+ * Report driver ownership without a fresh SMC transaction or advancing the
+ * ramp. Firmware may reclaim a fan, so compare with hwmon target and RPM.
+ */
+static int macsmc_hwmon_fan_policy_show(struct seq_file *m, void *unused)
+{
+	struct macsmc_hwmon *hwmon = m->private;
+	struct macsmc_hwmon_fans *fans = &hwmon->fan;
+	unsigned int i;
+
+	guard(mutex)(&fans->lock);
+	seq_printf(m, "state=%lu profile_limit_permille=%u thermal_permille=%u ",
+		   macsmc_fan_active_cooling_state(hwmon), fans->profile_limit,
+		   macsmc_fan_thermal_demand(hwmon));
+	seq_printf(m, "guard_hot=%d kernel_boost=%d stopped=%d\n",
+		   fans->guard_hot, fans->kernel_boost, fans->stopped);
+	for (i = 0; i < fans->count; i++) {
+		const struct macsmc_hwmon_fan *fan = &fans->fans[i];
+		const char *owner;
+
+		if (fan->release_pending)
+			owner = "releasing";
+		else if (fan->guard_held)
+			owner = "guard";
+		else if (fan->kernel)
+			owner = "kernel";
+		else if (fan->manual)
+			owner = "userspace";
+		else
+			owner = "smc";
+
+		seq_printf(m, "fan%u owner=%s wanted_permille=%u gpu_permille=%u floor_rpm=%ld\n",
+			   i + 1, owner, macsmc_hwmon_fan_wanted(hwmon, fan),
+			   fan->gpu_permille, fan->kernel ? fan->smc_floor : 0L);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(macsmc_hwmon_fan_policy);
+
 static void macsmc_hwmon_debugfs_remove(void *data)
 {
 	debugfs_remove_recursive(data);
@@ -3824,6 +3863,9 @@ static void macsmc_hwmon_debugfs_init(struct macsmc_hwmon *hwmon)
 	if (IS_ERR(dir))
 		return;
 	debugfs_create_file("keys", 0400, dir, hwmon, &macsmc_hwmon_keys_fops);
+	if (hwmon->fan.count)
+		debugfs_create_file("fan_policy", 0400, dir, hwmon,
+				    &macsmc_hwmon_fan_policy_fops);
 	devm_add_action_or_reset(hwmon->dev, macsmc_hwmon_debugfs_remove, dir);
 }
 
