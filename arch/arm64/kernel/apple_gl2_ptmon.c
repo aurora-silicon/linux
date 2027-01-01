@@ -1738,6 +1738,10 @@ static void ptmon_record_wake_status(unsigned int cpu, const char *ctx)
 		       cpu, ctx, gxf_cfg, ptmon_expected_gxf_mask(), ping.rc,
 		       reset_status, reset_mpidr);
 		ptmon_log_cpu_reset_diag(cpu, ctx);
+		if (ptmon_mode == GL2_PT_MODE_FULL)
+			panic("apple_gl2_ptmon: CPU%u %s re-arm verification failed (gxf_cfg=%#llx want=%#llx ping=%#llx reset_status=%#llx)",
+			      cpu, ctx, gxf_cfg, ptmon_expected_gxf_mask(),
+			      ping.rc, reset_status);
 	}
 }
 
@@ -2231,8 +2235,18 @@ static void ptmon_cpu_ops_die(unsigned int cpu)
 	while (!cpumask_test_cpu(cpu, &ptmon_cpus_unpark)) {
 		if (READ_ONCE(ptmon_hib_park_requested)) {
 			cpumask_set_cpu(cpu, &ptmon_cpus_hib_parked);
-			/* Publish hib-parked before leaving the kernel pen. */
-			smp_wmb();
+			/*
+			 * Pair with ptmon_hib_park_abort_sync() clearing
+			 * ptmon_hib_park_requested before scanning
+			 * ptmon_cpus_hib_parked.
+			 */
+			smp_mb();
+			if (!READ_ONCE(ptmon_hib_park_requested)) {
+				cpumask_clear_cpu(cpu, &ptmon_cpus_hib_parked);
+				dsb(ish);
+				sev();
+				continue;
+			}
 			cpumask_clear_cpu(cpu, &ptmon_cpus_parked);
 			dsb(ish);
 			sev();
@@ -3097,12 +3111,12 @@ static void ptmon_hibernate_restored(void)
 	for_each_present_cpu(i) {
 		if (i == 0 || i >= GL2_PT_MAX_CPUS)
 			continue;
-		if (hib_parked & BIT_ULL(i)) {
+		if ((hib_parked & BIT_ULL(i)) ||
+		    (!hib_parked_ok &&
+		     cpumask_test_cpu(i, &prev_hib_parked))) {
 			cpumask_clear_cpu(i, &ptmon_cpus_off);
 			cpumask_set_cpu(i, &ptmon_cpus_hib_parked);
-		} else if (cpumask_test_cpu(i, &ptmon_cpus_parked) ||
-			   (!hib_parked_ok &&
-			    cpumask_test_cpu(i, &prev_hib_parked))) {
+		} else if (cpumask_test_cpu(i, &ptmon_cpus_parked)) {
 			cpumask_set_cpu(i, &ptmon_cpus_off);
 		}
 	}
@@ -3113,9 +3127,13 @@ static void ptmon_hibernate_restored(void)
 	ptmon_record_cpu_vmsa(read_sysreg(ttbr0_el1), read_sysreg(tcr_el1));
 	gxf_cfg = read_sysreg_s(SYS_APPLE_GXF_CONFIG);
 	ping = apple_gl2_call(GL2_FTPM_OP_PING, 0, 0, 0, 0, 0);
-	if (ping.rc != GL2_FTPM_PING_MAGIC || !ptmon_gxf_config_valid(gxf_cfg))
+	if (ping.rc != GL2_FTPM_PING_MAGIC || !ptmon_gxf_config_valid(gxf_cfg)) {
+		if (ptmon_mode == GL2_PT_MODE_FULL)
+			panic("apple_gl2_ptmon: CPU0 hibernate restore GXF verification failed (gxf_cfg=%#llx want=%#llx ping=%#llx)",
+			      gxf_cfg, ptmon_expected_gxf_mask(), ping.rc);
 		pr_err("hibernate: CPU0 restore GXF verification failed (gxf_cfg=%#llx want=%#llx ping=%#llx)\n",
 		       gxf_cfg, ptmon_expected_gxf_mask(), ping.rc);
+	}
 }
 
 static int __init apple_gl2_ptmon_hib_init(void)
@@ -3241,9 +3259,14 @@ static void ptmon_cpu_ops_postboot(void)
 		u64 gxf_cfg = read_sysreg_s(SYS_APPLE_GXF_CONFIG);
 
 		if (ping.rc != GL2_FTPM_PING_MAGIC ||
-		    !ptmon_gxf_config_valid(gxf_cfg))
+		    !ptmon_gxf_config_valid(gxf_cfg)) {
+			if (ptmon_mode == GL2_PT_MODE_FULL)
+				panic("apple_gl2_ptmon: CPU%u hib-park wake verification failed (gxf_cfg=%#llx want=%#llx ping=%#llx)",
+				      cpu, gxf_cfg, ptmon_expected_gxf_mask(),
+				      ping.rc);
 			pr_err("CPU%u: hib-park wake verification failed (gxf_cfg=%#llx want=%#llx ping=%#llx)\n",
 			       cpu, gxf_cfg, ptmon_expected_gxf_mask(), ping.rc);
+		}
 		return;
 	}
 	if (cpumask_test_and_clear_cpu(cpu, &ptmon_cpus_off)) {
@@ -3263,9 +3286,14 @@ static void ptmon_cpu_ops_postboot(void)
 		u64 gxf_cfg = read_sysreg_s(SYS_APPLE_GXF_CONFIG);
 
 		if (ping.rc != GL2_FTPM_PING_MAGIC ||
-		    !ptmon_gxf_config_valid(gxf_cfg))
+		    !ptmon_gxf_config_valid(gxf_cfg)) {
+			if (ptmon_mode == GL2_PT_MODE_FULL)
+				panic("apple_gl2_ptmon: CPU%u armed secondary GL2 verification failed (gxf_cfg=%#llx want=%#llx ping=%#llx)",
+				      cpu, gxf_cfg, ptmon_expected_gxf_mask(),
+				      ping.rc);
 			pr_err("CPU%u: armed secondary GL2 verification failed (gxf_cfg=%#llx want=%#llx ping=%#llx)\n",
 			       cpu, gxf_cfg, ptmon_expected_gxf_mask(), ping.rc);
+		}
 	}
 }
 

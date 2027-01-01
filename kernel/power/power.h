@@ -170,6 +170,8 @@ struct snapshot_handle {
 					 * snapshot_write_next() that it may
 					 * need to call wait_on_bio_chain()
 					 */
+	bool		error;		/* Set when image load fails fatally */
+	bool		finalized;	/* Set once orig_bm has been recycled */
 };
 
 /* This macro returns the address from/to which the caller of
