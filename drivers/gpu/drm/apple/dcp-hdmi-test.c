@@ -471,6 +471,45 @@ static void hdmi_hold_off_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].tile_hint);
 }
 
+/*
+ * A Type-C display that waits is offered the pipeline once, ten seconds after HPD fell. As
+ * long as DRM shows the HDMI display, that is put off: its unplug is held, or still to come.
+ */
+static void hdmi_hold_offer_test(struct kunit *test)
+{
+	struct hdmi_hold_test *t = hdmi_hold_init_lit(test);
+	struct apple_dcp *dcp = &t->dcp;
+	struct dcp_fabric_presence *presence = &dcp->hdmi_presence;
+	struct delayed_work *settle = &dcp->hdmi_settle_wq;
+	const unsigned long hold = msecs_to_jiffies(DCP_HDMI_HOLD_MS);
+	unsigned long deadline = jiffies + hold / 2;
+
+	dcp->fixed_phy = (struct phy *)t;
+	dcp->nr_typec_routes = 1;
+	raw_spin_lock_init(&dcp->hdmi_presence_lock);
+	INIT_DELAYED_WORK(settle, dcp_hdmi_settle_work);
+	WRITE_ONCE(t->hpd, 0);
+
+	/* It is too early. */
+	dcp_fabric_presence_edge(presence, deadline, 0);
+	dcp_hdmi_settle_work(&settle->work);
+	KUNIT_EXPECT_EQ(test, presence->deadline, deadline);
+	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(settle));
+
+	dcp_fabric_presence_edge(presence, jiffies, 0);
+	dcp_hdmi_settle_work(&settle->work);
+	KUNIT_EXPECT_EQ(test, presence->state, DCP_FABRIC_SETTLING);
+	KUNIT_EXPECT_TRUE(test, time_after(presence->deadline, jiffies + hold - HZ));
+	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(settle));
+
+	t->con.connected = false;
+	dcp_fabric_presence_edge(presence, jiffies, 0);
+	dcp_hdmi_settle_work(&settle->work);
+	KUNIT_EXPECT_EQ(test, presence->state, DCP_FABRIC_ABSENT);
+	KUNIT_EXPECT_FALSE(test, cancel_delayed_work_sync(settle));
+	dcp->nr_typec_routes = 0;
+}
+
 /* An HDMI display that yields is disconnected, which ends what is held for it. */
 static void hdmi_hold_yield_test(struct kunit *test)
 {
@@ -650,6 +689,7 @@ static struct kunit_case hdmi_hold_cases[] = {
 	KUNIT_CASE(hdmi_hold_sleep_test),
 	KUNIT_CASE(hdmi_hold_take_test),
 	KUNIT_CASE(hdmi_hold_off_test),
+	KUNIT_CASE(hdmi_hold_offer_test),
 	KUNIT_CASE(hdmi_hold_yield_test),
 	KUNIT_CASE(hdmi_hold_unbind_test),
 	KUNIT_CASE(hdmi_hold_plug_in_report_test),

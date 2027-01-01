@@ -405,6 +405,7 @@ void dcp_hdmi_settle_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work),
 					     struct apple_dcp, hdmi_settle_wq);
+	struct apple_connector *connector = dcp->fixed_connector;
 	unsigned long flags;
 	u64 generation;
 	bool available;
@@ -424,6 +425,17 @@ void dcp_hdmi_settle_work(struct work_struct *work)
 	raw_spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	available = dcp_fabric_presence_expire(&dcp->hdmi_presence, generation,
 					       level > 0, jiffies);
+	/*
+	 * HPD stayed low, but DRM still shows the display: its unplug is held
+	 * (dcp_hdmi_hold_unplug()), or the firmware reports it only later. The pipeline is
+	 * not free before that, and it is offered once. So settle again, which also gives
+	 * the desktop the time to let the CRTC go.
+	 */
+	if (available && connector && READ_ONCE(connector->connected)) {
+		dcp_fabric_presence_edge(&dcp->hdmi_presence, jiffies,
+					 msecs_to_jiffies(DCP_HDMI_HOLD_MS));
+		available = false;
+	}
 	raw_spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	dcp_hdmi_schedule(dcp);
 	/* Notify direct ports once when HDMI capacity becomes available. */
