@@ -1,0 +1,28 @@
+name: Memory test kernel (KASAN, x86 VM, temporary)
+on:
+  push:
+    branches: ['mem-pager/kasan-x86']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: do-aurora-x64-16x32
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 1}
+      - run: |
+          bash scripts/ci/apple-apt-update.sh
+          sudo apt-get install -y -o Acquire::Retries=3 bc bison flex gcc libelf-dev libssl-dev make
+      - name: Config
+        run: |
+          make -s x86_64_defconfig kvm_guest.config
+          on="KASAN KASAN_GENERIC KASAN_INLINE KASAN_VMALLOC UBSAN UBSAN_BOUNDS PROVE_LOCKING DEBUG_ATOMIC_SLEEP DEBUG_LIST SCHED_STACK_END_CHECK PSI SWAP ZSWAP ZSMALLOC ZRAM ZRAM_BACKEND_LZO ZRAM_BACKEND_ZSTD ZRAM_BACKEND_LZ4 ZRAM_MULTI_COMP ZRAM_WRITEBACK ZRAM_TRACK_ENTRY_ACTIME CRYPTO_LZO CRYPTO_ZSTD CRYPTO_LZ4 CRYPTO_XTS CRYPTO_AES CRYPTO_AES_NI_INTEL CRYPTO_ESSIV CRYPTO_SHA256 CRYPTO_USER_API_SKCIPHER CRYPTO_USER_API_HASH MD BLK_DEV_DM DM_CRYPT BLK_DEV_LOOP VIRTIO_BLK VIRTIO_PCI EXT4_FS BTRFS_FS TMPFS DEVTMPFS DEVTMPFS_MOUNT NET_9P NET_9P_VIRTIO 9P_FS 9P_FS_POSIX_ACL LRU_GEN SERIAL_8250_CONSOLE RD_ZSTD MAGIC_SYSRQ HZ_1000 TMPFS_XATTR USER_NS"
+          ./scripts/config $(printf -- '-e %s ' $on) -d LRU_GEN_ENABLED -d WERROR -d DEBUG_INFO_BTF --set-val FRAME_WARN 0
+          make -s olddefconfig
+          for o in $on; do grep -q "^CONFIG_$o=y" .config || echo "NOT BUILT IN: $o"; done
+          ! for o in KASAN PROVE_LOCKING ZSWAP ZRAM ZRAM_MULTI_COMP DM_CRYPT BLK_DEV_LOOP BTRFS_FS EXT4_FS NET_9P_VIRTIO 9P_FS PSI VIRTIO_BLK; do grep -q "^CONFIG_$o=y" .config || echo "$o"; done | grep .
+      - run: make -j"$(nproc)" -s bzImage
+      - run: mkdir out && cp arch/x86/boot/bzImage .config System.map out/ && mv out/.config out/config
+      - uses: actions/upload-artifact@v4
+        with: {name: kasan-x86, path: out, retention-days: 7}
