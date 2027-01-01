@@ -221,8 +221,9 @@ def match(path, pats):
 @functools.cache
 def mentioned_headers():
     """Suite -> every header name its own sources mention, read once per run."""
-    tree = subprocess.run(['git', 'ls-files', '-z', '*.[ch]', '*.rs'], check=True, capture_output=True,
-                          text=True, errors='surrogateescape').stdout.split('\0')
+    tracked = subprocess.run(['git', 'ls-files', '-z', '*.[ch]', '*.rs'],
+                             check=True, capture_output=True).stdout
+    tree = [os.fsdecode(f) for f in tracked.split(b'\0') if f]
     suites = {s[0]: [p for p in s[3] if not p.startswith(('include/', 'rust/'))] for s in SUITES}
     # The workflow checks out no sources: add those of the suites, in one fetch.
     sparse = subprocess.run(['git', 'config', '--type=bool', 'core.sparseCheckout'], capture_output=True, text=True)
