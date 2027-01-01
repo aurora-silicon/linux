@@ -9,12 +9,13 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-T600X_LAPTOPS = (
-    "t6000-j314s",
-    "t6000-j316s",
-    "t6001-j314c",
-    "t6001-j316c",
-)
+# Additional Type-C pipelines: dcpext index, crossbar input, BWR offset.
+T600X_LAPTOPS = {
+    "t6000-j314s": (),
+    "t6000-j316s": (),
+    "t6001-j314c": (),
+    "t6001-j316c": ((2, 4, 0x9a8),),
+}
 T602X_LAPTOPS = (
     "t6020-j414s",
     "t6021-j416c",
@@ -212,13 +213,45 @@ def parse_mux_map(dtb, dcp_path):
     }
 
 
-def verify_dual_board(dtb, verifier, soc_t6020):
+def verify_extra_dcp(dtb, index, selector, offset):
+    owner = f"dcpext{index}"
+    path = symbol(dtb, owner)
+    if fdtget(dtb, "/aliases", owner) != [path]:
+        raise AssertionError(f"{dtb.name}: wrong {owner} firmware alias")
+    if fdtget(dtb, path, "status") != ["disabled"]:
+        raise AssertionError(f"{dtb.name}: {owner} enabled before firmware reservation")
+    if fdtget(dtb, path, "apple,typec-mux-indices", "u") != [str(selector)] * len(TYPEC_PORTS):
+        raise AssertionError(f"{dtb.name}: wrong {owner} crossbar input")
+    if fdtget(dtb, path, "apple,typec-dptx-phys", "u") != [str(p) for p in TYPEC_PORTS]:
+        raise AssertionError(f"{dtb.name}: wrong {owner} DPTX PHY order")
+    pmgr = fdtget(dtb, symbol(dtb, "pmgr_dcp"), "phandle", "x")
+    if fdtget(dtb, path, "apple,bw-scratch", "x") != [*pmgr, "0", "4", f"{offset:x}"]:
+        raise AssertionError(f"{dtb.name}: wrong {owner} bandwidth scratch slot")
+
+    for port in TYPEC_PORTS:
+        route = f"{path}/typec-routes/route@{port}"
+        if fdtget(dtb, route, "reg", "u") != [str(port)]:
+            raise AssertionError(f"{dtb.name}: wrong {owner} route index for typec{port}")
+        if fdtget(dtb, route, "status") != ["disabled"]:
+            raise AssertionError(f"{dtb.name}: {route} enabled before its owner")
+        local = f"{route}/port/endpoint"
+        connector = symbol(dtb, f"typec{port}")
+        remote = f"{connector}/ports/port@3/endpoint@{index}"
+        if (fdtget(dtb, local, "remote-endpoint", "x") != fdtget(dtb, remote, "phandle", "x") or
+                fdtget(dtb, remote, "remote-endpoint", "x") != fdtget(dtb, local, "phandle", "x")):
+            raise AssertionError(f"{dtb.name}: broken {owner} route to typec{port}")
+    return parse_mux_map(dtb, path)
+
+
+def verify_dual_board(dtb, verifier, soc_t6020, extra_dcps=()):
     dcpext0 = symbol(dtb, "dcpext0")
     dcpext1 = symbol(dtb, "dcpext1")
     mux_maps = {
         "dcpext0": parse_mux_map(dtb, dcpext0),
         "dcpext1": parse_mux_map(dtb, dcpext1),
     }
+    for index, selector, offset in extra_dcps:
+        mux_maps[f"dcpext{index}"] = verify_extra_dcp(dtb, index, selector, offset)
 
     for port in TYPEC_PORTS:
         xbar_path = symbol(dtb, f"atcphy{port}_xbar")
@@ -226,7 +259,7 @@ def verify_dual_board(dtb, verifier, soc_t6020):
         typec_path = symbol(dtb, f"typec{port}")
         endpoints = fdtget_subnodes(dtb, f"{typec_path}/ports/port@3")
         ep_count = sum(1 for e in endpoints if e.startswith("endpoint"))
-        if (not soc_t6020 and ep_count != 2) or ep_count < 2:
+        if (not soc_t6020 and ep_count != len(mux_maps)) or ep_count < 2:
             raise AssertionError(
                 f"{dtb.name}: typec{port}/ports/port@3 unexpected endpoint count {ep_count}"
             )
@@ -306,9 +339,9 @@ def main():
 
     verifier = build_fabric_verifier(args.output)
 
-    for board in T600X_LAPTOPS:
+    for board, extra_dcps in T600X_LAPTOPS.items():
         dtb = compile_dtb(ROOT, args.output, args.dtc, board, args.mutation)
-        verify_dual_board(dtb, verifier, soc_t6020=False)
+        verify_dual_board(dtb, verifier, soc_t6020=False, extra_dcps=extra_dcps)
         print(f"{board}: dual-stream DP IN 0/1 mux controls verified (t6020_flow=0)", flush=True)
 
     for board in T602X_LAPTOPS:
