@@ -249,6 +249,54 @@ class Lint(unittest.TestCase):
         path = 'drivers/soc/apple/é b.c'
         self.assertEqual(self.errors({path: GET}), [f'{path}:3 symbol-get apple_bar'])
 
+    def test_raw_and_patch_path_boundaries(self):
+        paths = ['drivers/soc/apple/a\tb.c', 'drivers/soc/apple/cr\rname.c',
+                 'drivers/soc/apple/line\nname.c', 'drivers/soc/apple/quote"slash\\name.c',
+                 'drivers/soc/apple/é b.c']
+        untouched = 'drivers/mode.c'
+        renamed = 'drivers/old.c'
+        deleted = 'drivers/deleted.c'
+        binary = 'drivers/blob.bin'
+        source = 'first\nold\nlast\n'
+        self.commit({**{p: source for p in paths}, untouched: 'mode\n',
+                     renamed: 'unique rename content\n', deleted: 'delete\n', binary: 'old'})
+        (self.repo / binary).write_bytes(b'\x00\xff')
+        self.commit({**{p: 'first\nnew\nlast\nadded\n' for p in paths},
+                     renamed: None, 'drivers/new.c': 'unique rename content\n',
+                     deleted: None, 'drivers/added.c': 'add\n'})
+        self.git('update-index', '--chmod=+x', untouched)
+        self.git('commit', '--amend', '-q', '--no-edit')
+        mod = runpy.run_path(str(LINT))
+        calls = []
+
+        def git(*args):
+            calls.append(args)
+            return subprocess.check_output(['git', *args], cwd=self.repo, env=ENV)
+
+        with patch.dict(mod['read_changes'].__globals__, {'git': git}):
+            changes = {c.path: c for c in mod['read_changes']('HEAD~1', 'HEAD')}
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertEqual(changes[path].added, {2, 4})
+                self.assertEqual(changes[path].removed, {2})
+        self.assertEqual(changes[untouched].added, set())
+        self.assertEqual(changes[untouched].removed, set())
+        self.assertEqual(changes['drivers/new.c'].old, renamed)
+        self.assertEqual(changes['drivers/new.c'].status, 'R')
+        self.assertEqual(changes['drivers/new.c'].added, set())
+        self.assertEqual(changes[deleted].removed, {1})
+        self.assertEqual(changes['drivers/added.c'].added, {1})
+        self.assertEqual(changes[binary].added, set())
+        self.assertEqual(changes[binary].removed, set())
+        self.assertEqual(len(calls), 1)
+
+    def test_empty_diff(self):
+        mod = runpy.run_path(str(LINT))
+        with patch.dict(mod['read_changes'].__globals__, {
+            'git': lambda *args: subprocess.check_output(['git', *args], cwd=self.repo, env=ENV),
+        }):
+            self.assertEqual(mod['read_changes']('HEAD', 'HEAD'), [])
+
     def test_binary_file_and_no_newline(self):
         self.commit({'drivers/x.bin': 'x'})
         (self.repo / 'drivers/x.bin').write_bytes(b'\0\xff')

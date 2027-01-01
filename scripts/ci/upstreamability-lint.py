@@ -184,32 +184,43 @@ def scan(path, text):
 
 def read_changes(base, head):
     """The files of the diff, with the numbers of the lines it adds and removes."""
-    opts = ['-M', '--no-ext-diff', '--no-textconv', '--no-color', '--src-prefix=a/', '--dst-prefix=b/', base, head]
-    raw = git('diff', '--raw', '-z', '--no-abbrev', *opts).decode(errors='surrogateescape').split('\0')
-    changes, i = {}, 0
-    while i < len(raw) - 1:
+    opts = ['-M', '--no-ext-diff', '--no-textconv', '--no-color', '--submodule=short',
+            '--src-prefix=a/', '--dst-prefix=b/', base, head]
+    output = git('diff', '--raw', '-z', '--no-abbrev', '--patch', '--unified=0', *opts)
+    if not output:
+        return []
+    # A combined raw/patch diff puts the NUL-framed raw records first, then
+    # a second NUL before the patch. Both list the same ordered file pairs.
+    # Do not read paths back from quoted ---/+++ headers: even with
+    # core.quotePath=false, Git quotes filenames containing tabs or quotes.
+    raw, separator, patch = output.partition(b'\0\0')
+    if not separator:
+        raise SystemExit('git diff: missing raw/patch separator')
+    raw = raw.decode(errors='surrogateescape').split('\0')
+    changes, i = [], 0
+    while i < len(raw):
         _, _, old_blob, blob, status = raw[i].split()
         names = raw[i + 1:i + 3] if status[0] in 'RC' else [raw[i + 1]] * 2
         i += 3 if status[0] in 'RC' else 2
-        changes[names[1]] = Change(status[0], *names, old_blob, blob, set(), set())
-    patch = git('-c', 'core.quotePath=false', 'diff', '--unified=0', *opts).decode(errors='surrogateescape')
-    old, change, skip = None, None, 0
-    for line in patch.split('\n'):
+        changes.append(Change(status[0], *names, old_blob, blob, set(), set()))
+    index, change, skip = 0, None, 0
+    for line in patch.decode(errors='surrogateescape').split('\n'):
         if skip:
             skip -= not line.startswith('\\')
-        elif line.startswith('--- '):
-            old = line[6:].rstrip('\t')
-        elif line.startswith('+++ '):
-            new = line[6:].rstrip('\t')
-            change = changes.get(old if line == '+++ /dev/null' else new)
+        elif line.startswith('diff --git '):
+            if index == len(changes):
+                raise SystemExit('git diff: more patch sections than raw records')
+            change = changes[index]
+            index += 1
         elif line.startswith('@@ ') and change:
             nums = re.match(r'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@', line).groups()
             a, removed, b, added = (1 if n is None else int(n) for n in nums)
             change.removed.update(range(a, a + removed))
             change.added.update(range(b, b + added))
             skip = removed + added
-    return list(changes.values())
-
+    if index != len(changes):
+        raise SystemExit('git diff: fewer patch sections than raw records')
+    return changes
 
 def read_blobs(ids):
     """Blob id -> text."""
