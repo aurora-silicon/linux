@@ -2436,6 +2436,12 @@ static int load_header(struct swsusp_info *info)
 	restore_pblist = NULL;
 	error = check_header(info);
 	if (!error) {
+		if (info->image_pages < 1 ||
+		    info->pages > (unsigned long)UINT_MAX ||
+		    info->pages <= info->image_pages ||
+		    info->pages - info->image_pages <= 1 ||
+		    info->pages - info->image_pages - 1 > (unsigned long)UINT_MAX)
+			return -EINVAL;
 		nr_copy_pages = info->image_pages;
 		nr_meta_pages = info->pages - info->image_pages - 1;
 	}
@@ -2466,6 +2472,10 @@ static int unpack_orig_pfns(unsigned long *buf, struct memory_bitmap *bm,
 		zero = !!(buf[j] & ENCODED_PFN_ZERO_FLAG);
 		decoded_pfn = buf[j] & ENCODED_PFN_MASK;
 		if (pfn_valid(decoded_pfn) && memory_bm_pfn_present(bm, decoded_pfn)) {
+			if (memory_bm_test_bit(bm, decoded_pfn))
+				return -EINVAL;
+			if (zero && nr_zero_pages == UINT_MAX)
+				return -EINVAL;
 			memory_bm_set_bit(bm, decoded_pfn);
 			if (zero) {
 				memory_bm_set_bit(zero_bm, decoded_pfn);
@@ -2715,10 +2725,18 @@ static inline void free_highmem_data(void) {}
 static int prepare_image(struct memory_bitmap *new_bm, struct memory_bitmap *bm,
 		struct memory_bitmap *zero_bm)
 {
-	unsigned int nr_pages, nr_highmem;
+	unsigned int nr_pages, nr_highmem, rem_pages;
+	u64 total_image_pages, subtract_pages;
 	struct memory_bitmap tmp;
 	struct linked_page *lp;
 	int error;
+
+	total_image_pages = (u64)nr_zero_pages + (u64)nr_copy_pages;
+	if (total_image_pages > UINT_MAX ||
+	    1ULL + (u64)nr_meta_pages + total_image_pages > UINT_MAX) {
+		swsusp_free();
+		return -EINVAL;
+	}
 
 	/* If there is no highmem, the buffer will not be necessary */
 	free_image_page(buffer, PG_UNSAFE_CLEAR);
@@ -2765,8 +2783,11 @@ static int prepare_image(struct memory_bitmap *new_bm, struct memory_bitmap *bm,
 	 *
 	 * nr_copy_pages cannot be less than allocated_unsafe_pages too.
 	 */
-	nr_pages = (nr_zero_pages + nr_copy_pages) - nr_highmem - allocated_unsafe_pages;
-	nr_pages = DIV_ROUND_UP(nr_pages, PBES_PER_LINKED_PAGE);
+	subtract_pages = (u64)nr_highmem + (u64)allocated_unsafe_pages;
+	rem_pages = (total_image_pages > subtract_pages) ?
+		    (unsigned int)(total_image_pages - subtract_pages) : 0U;
+	nr_pages = (unsigned int)div_u64((u64)rem_pages + PBES_PER_LINKED_PAGE - 1,
+					 PBES_PER_LINKED_PAGE);
 	while (nr_pages > 0) {
 		lp = get_image_page(GFP_ATOMIC, PG_SAFE);
 		if (!lp) {
@@ -2778,7 +2799,7 @@ static int prepare_image(struct memory_bitmap *new_bm, struct memory_bitmap *bm,
 		nr_pages--;
 	}
 	/* Preallocate memory for the image */
-	nr_pages = (nr_zero_pages + nr_copy_pages) - nr_highmem - allocated_unsafe_pages;
+	nr_pages = rem_pages;
 	while (nr_pages > 0) {
 		lp = (struct linked_page *)get_zeroed_page(GFP_ATOMIC);
 		if (!lp) {
@@ -2895,11 +2916,14 @@ static inline void swsusp_clean_report(void) {}
 int snapshot_write_next(struct snapshot_handle *handle)
 {
 	static struct chain_allocator ca;
+	u64 total_load_pages;
 	int error;
 
 next:
 	/* Check if we have already loaded the entire image */
-	if (handle->cur > 1 && handle->cur > nr_meta_pages + nr_copy_pages + nr_zero_pages)
+	total_load_pages = 1ULL + (u64)nr_meta_pages + (u64)nr_copy_pages +
+			   (u64)nr_zero_pages;
+	if (handle->cur > 1 && (u64)handle->cur > total_load_pages - 1ULL)
 		return 0;
 
 	if (!handle->cur) {
@@ -2930,6 +2954,8 @@ next:
 		nr_zero_pages = 0;
 
 		hibernate_restore_protection_begin();
+	} else if (nr_meta_pages < 1) {
+		return -EINVAL;
 	} else if (handle->cur <= nr_meta_pages + 1) {
 		error = unpack_orig_pfns(buffer, &copy_bm, &zero_bm);
 		if (error)
@@ -3012,6 +3038,7 @@ static int snapshot_emit_image_ranges(void)
  */
 int snapshot_write_finalize(struct snapshot_handle *handle)
 {
+	u64 total_load_pages;
 	bool loaded;
 	int error;
 
@@ -3021,12 +3048,14 @@ int snapshot_write_finalize(struct snapshot_handle *handle)
 	 * This function can return PAGE_SIZE if the kernel was expecting
 	 * another copy page. Return -ENODATA in that situation.
 	 */
-	if (handle->cur > nr_meta_pages + 1) {
+	if (nr_meta_pages >= 1 && handle->cur > nr_meta_pages + 1) {
 		error = snapshot_write_next(handle);
 		if (error)
 			return error > 0 ? -ENODATA : error;
 	}
-	loaded = handle->cur > 1 && handle->cur > nr_meta_pages + nr_copy_pages + nr_zero_pages;
+	total_load_pages = 1ULL + (u64)nr_meta_pages + (u64)nr_copy_pages +
+			   (u64)nr_zero_pages;
+	loaded = handle->cur > 1 && (u64)handle->cur > total_load_pages - 1ULL;
 	copy_last_highmem_page();
 	/* while orig_bm still points at the last page: recycling overwrites it */
 	if (loaded)
@@ -3045,8 +3074,11 @@ int snapshot_write_finalize(struct snapshot_handle *handle)
 
 int snapshot_image_loaded(struct snapshot_handle *handle)
 {
+	u64 total_load_pages = 1ULL + (u64)nr_meta_pages + (u64)nr_copy_pages +
+			       (u64)nr_zero_pages;
+
 	return !(!nr_copy_pages || !last_highmem_page_copied() ||
-			handle->cur <= nr_meta_pages + nr_copy_pages + nr_zero_pages);
+		 (u64)handle->cur <= total_load_pages - 1ULL);
 }
 
 #ifdef CONFIG_HIGHMEM

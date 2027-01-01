@@ -267,6 +267,40 @@ static void __init mte_tag_storage_map(void)
 		memblock_clear_nomap(mte_tag_storage_base, mte_tag_storage_size);
 }
 
+/*
+ * Mark [start, end) minus the intervals in @keep as MEMBLOCK_NOMAP without
+ * ever calling memblock_clear_nomap(), preserving any pre-existing no-map
+ * reservations inside or adjacent to the kernel, initrd, or execute window.
+ */
+static void __init mark_hibernate_layout_nomap(u64 start, u64 end,
+					       const u64 (*keep)[2],
+					       unsigned int nr_keep)
+{
+	if (start >= end)
+		return;
+
+	if (nr_keep) {
+		u64 ks = keep[0][0];
+		u64 ke = keep[0][1];
+
+		if (ks < ke && end > ks && start < ke) {
+			if (start < ks)
+				mark_hibernate_layout_nomap(start, ks,
+							    keep + 1,
+							    nr_keep - 1);
+			if (ke < end)
+				mark_hibernate_layout_nomap(ke, end,
+							    keep + 1,
+							    nr_keep - 1);
+			return;
+		}
+		mark_hibernate_layout_nomap(start, end, keep + 1, nr_keep - 1);
+		return;
+	}
+
+	WARN_ON_ONCE(memblock_mark_nomap(start, end - start));
+}
+
 void __init arm64_memblock_init(void)
 {
 	s64 linear_region_size = PAGE_END - _PAGE_OFFSET(vabits_actual);
@@ -394,6 +428,8 @@ void __init arm64_memblock_init(void)
 			layout[0] = get_unaligned_be64(prop);
 			layout[1] = get_unaligned_be64(prop + sizeof(u64));
 			if (layout[0] < layout[1]) {
+				u64 keep[3][2];
+				unsigned int nr_keep = 0;
 				u64 win_end = 0;
 
 				prop = fdt_getprop(initial_boot_params, chosen,
@@ -406,31 +442,21 @@ void __init arm64_memblock_init(void)
 				    layout[0] <= win[0] &&
 				    !check_add_overflow(win[0], win[1], &win_end) &&
 				    win_end <= layout[1]) {
-					if (win[0] > layout[0])
-						WARN_ON_ONCE(memblock_mark_nomap(
-							layout[0], win[0] - layout[0]));
-					if (layout[1] > win_end)
-						WARN_ON_ONCE(memblock_mark_nomap(
-							win_end,
-							layout[1] - win_end));
-				} else {
-					WARN_ON_ONCE(memblock_mark_nomap(
-						layout[0], layout[1] - layout[0]));
+					keep[nr_keep][0] = win[0];
+					keep[nr_keep][1] = win_end;
+					nr_keep++;
 				}
-				{
-					phys_addr_t kbase = __pa_symbol(_text) & PAGE_MASK;
-					resource_size_t ksize =
-						PAGE_ALIGN(__pa_symbol(_end)) - kbase;
-
-					memblock_clear_nomap(kbase, ksize);
-				}
+				keep[nr_keep][0] = __pa_symbol(_text) & PAGE_MASK;
+				keep[nr_keep][1] = PAGE_ALIGN(__pa_symbol(_end));
+				nr_keep++;
 				if (IS_ENABLED(CONFIG_BLK_DEV_INITRD) && phys_initrd_size) {
-					phys_addr_t ibase = phys_initrd_start & PAGE_MASK;
-					resource_size_t isize =
-						PAGE_ALIGN(phys_initrd_start + phys_initrd_size) -
-						ibase;
-					memblock_clear_nomap(ibase, isize);
+					keep[nr_keep][0] = phys_initrd_start & PAGE_MASK;
+					keep[nr_keep][1] =
+						PAGE_ALIGN(phys_initrd_start + phys_initrd_size);
+					nr_keep++;
 				}
+				mark_hibernate_layout_nomap(layout[0], layout[1],
+							    keep, nr_keep);
 			}
 		}
 	}

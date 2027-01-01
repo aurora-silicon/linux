@@ -133,7 +133,7 @@ int arch_hibernate_snapshot_hash_end(void)
 {
 	int ret;
 
-	memset(&save_vmsa_hib_ext, 0, sizeof(save_vmsa_hib_ext));
+	memzero_explicit(&save_vmsa_hib_ext, sizeof(save_vmsa_hib_ext));
 	ret = arm64_vmsa_hibernate_snapshot_hash_end();
 	if (ret || !arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE))
 		return ret;
@@ -145,14 +145,16 @@ int arch_hibernate_snapshot_hash_end(void)
 						     (u64)cpu_resume_vmsa_ready,
 						     __pa_symbol(reserved_pg_dir),
 						     save_boot_layout);
-	if (ret)
+	if (ret) {
+		memzero_explicit(&save_vmsa_hib_ext, sizeof(save_vmsa_hib_ext));
 		pr_err("VMSA backend refused hibernate finalize (%d)\n", ret);
+	}
 	return ret;
 }
 
 void arch_hibernate_snapshot_abort(void)
 {
-	memset(&save_vmsa_hib_ext, 0, sizeof(save_vmsa_hib_ext));
+	memzero_explicit(&save_vmsa_hib_ext, sizeof(save_vmsa_hib_ext));
 	arm64_vmsa_hibernate_snapshot_abort();
 }
 
@@ -403,15 +405,16 @@ int arch_hibernation_header_ext_save(void *ext, unsigned int max_size)
 		    save_hdr_copy.ttbr1_el1 != __pa_symbol(swapper_pg_dir) ||
 		    (u64)save_hdr_copy.reenter_kernel != (u64)cpu_resume_vmsa_ready ||
 		    save_hdr_copy.boot_layout != save_boot_layout) {
-			memset(&save_vmsa_hib_ext, 0, sizeof(save_vmsa_hib_ext));
+			memzero_explicit(&save_vmsa_hib_ext,
+					 sizeof(save_vmsa_hib_ext));
 			return -EINVAL;
 		}
 		*vmsa_ext = save_vmsa_hib_ext;
-		memset(&save_vmsa_hib_ext, 0, sizeof(save_vmsa_hib_ext));
+		memzero_explicit(&save_vmsa_hib_ext, sizeof(save_vmsa_hib_ext));
 		return 0;
 	}
 
-	memset(vmsa_ext, 0, sizeof(*vmsa_ext));
+	memzero_explicit(vmsa_ext, sizeof(*vmsa_ext));
 	ret = arm64_vmsa_hibernate_snapshot_finalize(vmsa_ext->data,
 						     sizeof(vmsa_ext->data),
 						     &vmsa_ext->len,
@@ -420,6 +423,7 @@ int arch_hibernation_header_ext_save(void *ext, unsigned int max_size)
 						     __pa_symbol(reserved_pg_dir),
 						     save_hdr_copy.boot_layout);
 	if (ret) {
+		memzero_explicit(vmsa_ext, sizeof(*vmsa_ext));
 		pr_err("VMSA backend refused hibernate finalize (%d)\n", ret);
 		return ret;
 	}
@@ -429,13 +433,16 @@ int arch_hibernation_header_ext_save(void *ext, unsigned int max_size)
 int arch_hibernation_header_ext_restore(const void *ext, unsigned int max_size)
 {
 	const struct arm64_hib_vmsa_ext *vmsa_ext = ext;
+	u32 expected_len;
 
-	memset(&resume_vmsa_hib_ext, 0, sizeof(resume_vmsa_hib_ext));
+	memzero_explicit(&resume_vmsa_hib_ext, sizeof(resume_vmsa_hib_ext));
 	if (!arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE))
 		return 0;
+	expected_len = arm64_vmsa_hibernate_hdr_size();
 	if (max_size < sizeof(*vmsa_ext) || !vmsa_ext->len ||
-	    vmsa_ext->len > sizeof(vmsa_ext->data)) {
-		pr_err("Can't resume from hibernate: image lacks mediated VMSA authentication header.\n");
+	    vmsa_ext->len > sizeof(vmsa_ext->data) ||
+	    (expected_len && vmsa_ext->len != expected_len)) {
+		pr_err("Can't resume from hibernate: invalid mediated VMSA authentication header.\n");
 		return -EINVAL;
 	}
 
@@ -467,6 +474,7 @@ int arch_hibernation_header_restore(void *addr)
 		hdr->sleep_cpu_mpidr);
 	if (arm64_vmsa_forbids_hibernate()) {
 		pr_err("Can't resume from hibernate: active VMSA backend forbids TTBR1 replacement.\n");
+		sleep_cpu = -EINVAL;
 		return -EPERM;
 	}
 
@@ -474,6 +482,14 @@ int arch_hibernation_header_restore(void *addr)
 		pr_crit("Hibernated on a CPU not known to this kernel!\n");
 		sleep_cpu = -EINVAL;
 		return -EINVAL;
+	}
+
+	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE) &&
+	    sleep_cpu != 0) {
+		pr_err("Can't resume from hibernate: mediated VMSA restore requires CPU 0 (got CPU %d).\n",
+		       sleep_cpu);
+		sleep_cpu = -EINVAL;
+		return -EOPNOTSUPP;
 	}
 
 	ret = bringup_hibernate_cpu(sleep_cpu);
@@ -688,7 +704,7 @@ int swsusp_arch_suspend(void)
 	}
 
 	save_boot_layout = hibernate_boot_layout();
-	memset(&save_vmsa_hib_ext, 0, sizeof(save_vmsa_hib_ext));
+	memzero_explicit(&save_vmsa_hib_ext, sizeof(save_vmsa_hib_ext));
 
 	flags = local_daif_save();
 
@@ -774,17 +790,40 @@ int __nocfi swsusp_arch_resume(void)
 	};
 
 	if (arm64_vmsa_forbids_hibernate()) {
+		memzero_explicit(&resume_vmsa_hib_ext,
+				 sizeof(resume_vmsa_hib_ext));
 		pr_err("Can't resume from hibernate: active VMSA backend forbids TTBR1 replacement.\n");
 		return -EPERM;
 	}
 
 	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE)) {
-		unsigned long flags = local_daif_save();
+		u32 expected_len = arm64_vmsa_hibernate_hdr_size();
+		unsigned long flags;
 
+		if (sleep_cpu != 0) {
+			memzero_explicit(&resume_vmsa_hib_ext,
+					 sizeof(resume_vmsa_hib_ext));
+			pr_err("Mediated hibernate restore requires CPU 0 (got CPU %d)\n",
+			       sleep_cpu);
+			return -EOPNOTSUPP;
+		}
+		if (!resume_vmsa_hib_ext.len ||
+		    resume_vmsa_hib_ext.len > sizeof(resume_vmsa_hib_ext.data) ||
+		    (expected_len && resume_vmsa_hib_ext.len != expected_len)) {
+			memzero_explicit(&resume_vmsa_hib_ext,
+					 sizeof(resume_vmsa_hib_ext));
+			pr_err("Mediated hibernate restore header length invalid (%u != %u)\n",
+			       resume_vmsa_hib_ext.len, expected_len);
+			return -EINVAL;
+		}
+
+		flags = local_daif_save();
 		rc = arm64_vmsa_hibernate_restore(resume_vmsa_hib_ext.data,
 						  resume_vmsa_hib_ext.len,
 						  restore_pblist);
 		local_daif_restore(flags);
+		memzero_explicit(&resume_vmsa_hib_ext,
+				 sizeof(resume_vmsa_hib_ext));
 		pr_err("Mediated hibernate restore refused (%d)\n", rc);
 		return rc ? rc : -EIO;
 	}

@@ -1032,7 +1032,6 @@ impl SepData {
                 let (slots, records, revision, malformed, duplicates, repaired, writable) =
                     store.summary();
                 let base = store.base();
-                shim::set_xart_kind1_revision(store.kind1_revision());
                 dev_info_ratelimited!(
                     dev,
                     "xART: APFS-resolved .gl extent (base {:#x}); {} slots, {} live records, max revision {}, {} malformed, {} duplicate, {} repaired; writes {}\n",
@@ -1883,7 +1882,11 @@ impl SepData {
         sensor::unregister_driver();
         self.release_firmware_mapping();
 
-        let _ = self.store.lock().take();
+        {
+            let mut store = self.store.lock();
+            let _ = store.take();
+            shim::set_xart_kind1_revision(None);
+        }
         let _ = self.host_store.lock().take();
 
         for slot in self.ool_slots() {
@@ -1986,7 +1989,15 @@ impl platform::Driver for SepDriver {
 
         // As soon as the fixed facts are known, so a tool can watch the attach
         // from "pending" on. Diagnostics are not worth failing the probe for.
-        let guard = data.with_store(|store| store.guard_state()).flatten();
+        // Read directly under `data.store` without publishing the global
+        // cached kind-1 revision until `probe()` can no longer fail.
+        let (guard, writable) = {
+            let store = data.store.lock();
+            (
+                store.as_ref().and_then(|s| s.guard_state()),
+                store.as_ref().is_some_and(|s| s.writes_enabled()),
+            )
+        };
         let policy = diag::Policy {
             trusted_keys: module_parameters::trusted_keys.value() != 0,
             filevault_api: module_parameters::filevault_api.value() != 0,
@@ -1995,7 +2006,7 @@ impl platform::Driver for SepDriver {
             identity_override: module_parameters::os_uuid_hi.value() != 0
                 || module_parameters::os_uuid_lo.value() != 0,
         };
-        if let Err(e) = diag::register(dev, data.profile, data.xart_writable(), guard, policy) {
+        if let Err(e) = diag::register(dev, data.profile, writable, guard, policy) {
             dev_warn_ratelimited!(dev, "diag: could not add the sysfs attributes ({:?})\n", e);
         }
 
@@ -2056,6 +2067,7 @@ impl platform::Driver for SepDriver {
         if let Err(e) = data.register_attest() {
             dev_warn_ratelimited!(dev, "could not register sep-attest ({:?})\n", e);
         }
+        let _ = data.xart_kind1_revision();
         probe_guard.dismiss();
         Ok(SepDriver(data, attribute))
     }

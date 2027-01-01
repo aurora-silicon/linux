@@ -206,6 +206,7 @@ struct arm64_vmsa_ops {
 	int (*hibernate_image_range)(unsigned long start_pfn,
 				     unsigned long nr_pages);
 	int (*hibernate_cpu_disable)(int sleep_cpu);
+	u32 (*hibernate_hdr_size)(void);
 	int (*hibernate_restore)(const void *hdr_buf, u32 hdr_len,
 				 struct pbe *pblist);
 	void (*hibernate_restored)(void);
@@ -239,6 +240,7 @@ int arm64_vmsa_hibernate_image_ranges_begin(void);
 int arm64_vmsa_hibernate_image_range(unsigned long start_pfn,
 				     unsigned long nr_pages);
 int arm64_vmsa_hibernate_cpu_disable(int sleep_cpu);
+u32 arm64_vmsa_hibernate_hdr_size(void);
 int arm64_vmsa_hibernate_restore(const void *hdr_buf, u32 hdr_len,
 				 struct pbe *pblist);
 void arm64_vmsa_hibernate_restored(void);
@@ -516,6 +518,11 @@ static __always_inline int arm64_vmsa_hibernate_image_range(
 }
 
 static __always_inline int arm64_vmsa_hibernate_cpu_disable(int sleep_cpu)
+{
+	return 0;
+}
+
+static __always_inline u32 arm64_vmsa_hibernate_hdr_size(void)
 {
 	return 0;
 }

@@ -1142,6 +1142,39 @@ struct gl2_ftpm_nv_file_ctx {
 	bool has_expected_floor;
 };
 
+static void gl2_ftpm_clear_pending_ratchet(struct gl2_ftpm_priv *priv)
+{
+	kfree_sensitive(priv->pending_ratchet_rec);
+	priv->pending_ratchet_rec = NULL;
+	priv->pending_ratchet_len = 0;
+	memzero_explicit(priv->pending_ratchet_uuid,
+			 sizeof(priv->pending_ratchet_uuid));
+}
+
+static int gl2_ftpm_drain_pending_ratchet_locked(struct gl2_ftpm_priv *priv)
+{
+	int rc;
+
+	if (!priv)
+		return -ENODEV;
+	if (!priv->pending_ratchet_rec)
+		return 0;
+
+#if IS_ENABLED(CONFIG_APPLE_SEP_FV_INTERFACE)
+	rc = apple_sep_fv_retire_volume_key(priv->pending_ratchet_uuid,
+					    priv->pending_ratchet_rec,
+					    priv->pending_ratchet_len);
+	if (!rc || rc == -ENOENT) {
+		gl2_ftpm_clear_pending_ratchet(priv);
+		return 0;
+	}
+	return rc;
+#else
+	gl2_ftpm_clear_pending_ratchet(priv);
+	return -EOPNOTSUPP;
+#endif
+}
+
 static int gl2_ftpm_ratchet_sep_xart_locked(struct gl2_ftpm_priv *priv)
 {
 #if IS_ENABLED(CONFIG_APPLE_SEP_FV_INTERFACE)
@@ -1159,22 +1192,9 @@ static int gl2_ftpm_ratchet_sep_xart_locked(struct gl2_ftpm_priv *priv)
 	 * record first before ever creating another so transient failures
 	 * never leak unbounded volume-key records in SEP xART.
 	 */
-	if (priv->pending_ratchet_rec) {
-		rc = apple_sep_fv_retire_volume_key(priv->pending_ratchet_uuid,
-						    priv->pending_ratchet_rec,
-						    priv->pending_ratchet_len);
-		if (!rc || rc == -ENOENT) {
-			kfree_sensitive(priv->pending_ratchet_rec);
-			priv->pending_ratchet_rec = NULL;
-			priv->pending_ratchet_len = 0;
-			memzero_explicit(priv->pending_ratchet_uuid,
-					 sizeof(priv->pending_ratchet_uuid));
-			if (!rc)
-				return 0;
-		} else {
-			return rc;
-		}
-	}
+	rc = gl2_ftpm_drain_pending_ratchet_locked(priv);
+	if (rc)
+		return rc;
 
 	rec = kzalloc(APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE, GFP_KERNEL);
 	if (!rec)
@@ -1226,6 +1246,12 @@ static int gl2_ftpm_export_nv_locked(struct gl2_ftpm_priv *priv,
 	ret = tpm_try_get_ops(priv->chip);
 	if (ret)
 		return ret;
+
+	ret = gl2_ftpm_drain_pending_ratchet_locked(priv);
+	if (ret) {
+		tpm_put_ops(priv->chip);
+		return ret;
+	}
 
 	ret = apple_sep_fv_xart_kind1_revision(&sep_xart_rev_floor);
 	if (ret) {
@@ -1465,15 +1491,6 @@ static struct miscdevice gl2_ftpm_nv_miscdev = {
 	.mode	= 0600,
 };
 
-static void gl2_ftpm_clear_pending_ratchet(struct gl2_ftpm_priv *priv)
-{
-	kfree_sensitive(priv->pending_ratchet_rec);
-	priv->pending_ratchet_rec = NULL;
-	priv->pending_ratchet_len = 0;
-	memzero_explicit(priv->pending_ratchet_uuid,
-			 sizeof(priv->pending_ratchet_uuid));
-}
-
 static void gl2_ftpm_deactivate(struct gl2_ftpm_priv *priv)
 {
 	if (priv->nv_misc_registered) {
@@ -1591,7 +1608,10 @@ static int gl2_ftpm_activate(struct gl2_ftpm_priv *priv)
 	up_write(&gl2_ftpm_global_rwsem);
 
 	if (!priv->nv_misc_registered) {
-		int mrc = misc_register(&gl2_ftpm_nv_miscdev);
+		int mrc;
+
+		gl2_ftpm_nv_miscdev.minor = MISC_DYNAMIC_MINOR;
+		mrc = misc_register(&gl2_ftpm_nv_miscdev);
 
 		if (mrc)
 			dev_warn(priv->dev,

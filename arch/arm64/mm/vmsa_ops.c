@@ -331,6 +331,20 @@ int arm64_vmsa_hibernate_cpu_disable(int sleep_cpu)
 	return ops->hibernate_cpu_disable(sleep_cpu);
 }
 
+u32 arm64_vmsa_hibernate_hdr_size(void)
+{
+	const struct arm64_vmsa_ops *ops;
+
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return 0;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (!ops || !ops->hibernate_hdr_size)
+		return 0;
+
+	return ops->hibernate_hdr_size();
+}
+
 int arm64_vmsa_hibernate_restore(const void *hdr_buf, u32 hdr_len,
 				 struct pbe *pblist)
 {

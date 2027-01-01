@@ -2362,6 +2362,8 @@ static void ptmon_hib_free_save_bufs(void)
 
 	for (i = 0; i < ptmon_hib_snap_count; i++) {
 		if (ptmon_hib_snap_pages[i]) {
+			memzero_explicit(page_address(ptmon_hib_snap_pages[i]),
+					 PAGE_SIZE);
 			__free_page(ptmon_hib_snap_pages[i]);
 			ptmon_hib_snap_pages[i] = NULL;
 		}
@@ -2369,14 +2371,17 @@ static void ptmon_hib_free_save_bufs(void)
 	ptmon_hib_snap_count = 0;
 
 	if (ptmon_hib_begin_req) {
+		memzero_explicit(ptmon_hib_begin_req, PAGE_SIZE);
 		free_page((unsigned long)ptmon_hib_begin_req);
 		ptmon_hib_begin_req = NULL;
 	}
 	if (ptmon_hib_hash_batch) {
+		memzero_explicit(ptmon_hib_hash_batch, PAGE_SIZE);
 		free_page((unsigned long)ptmon_hib_hash_batch);
 		ptmon_hib_hash_batch = NULL;
 	}
 	if (ptmon_hib_hdr_buf) {
+		memzero_explicit(ptmon_hib_hdr_buf, PAGE_SIZE);
 		free_page((unsigned long)ptmon_hib_hdr_buf);
 		ptmon_hib_hdr_buf = NULL;
 	}
@@ -2495,9 +2500,10 @@ static void ptmon_hib_restore_user_mm(void)
 	struct mm_struct *mm = ptmon_hib_saved_mm;
 
 	ptmon_hib_saved_mm = NULL;
-	if (mm && mm != &init_mm && !system_uses_ttbr0_pan()) {
+	if (mm && mm != &init_mm) {
 		cpu_set_mm_tg0(mm);
-		cpu_switch_mm(mm->pgd, mm);
+		if (!system_uses_ttbr0_pan())
+			cpu_switch_mm(mm->pgd, mm);
 	}
 }
 
@@ -2654,7 +2660,7 @@ static void ptmon_hibernate_snapshot_abort(void)
 	ptmon_hib_restore_user_mm();
 }
 
-static inline u32 ptmon_hib_hdr_size(void)
+static u32 ptmon_hib_hdr_size(void)
 {
 	if ((ptmon_features & GL2_PT_FEAT_FTPM_NV) ||
 	    ptmon_abi_version >= GL2_PT_ABI_V1_19)
@@ -2706,12 +2712,13 @@ static int ptmon_hibernate_snapshot_finalize(void *hdr_buf, size_t max_len,
 		       smp_ret);
 		return smp_ret;
 	}
-	ptmon_hib_snap_active = false;
-	ptmon_hib_restore_user_mm();
 	if (ctx.rc < 0) {
+		ptmon_hibernate_snapshot_abort();
 		pr_err("hibernate: HIBERNATE_FINALIZE failed (%lld)\n", ctx.rc);
 		return (int)ctx.rc;
 	}
+	ptmon_hib_snap_active = false;
+	ptmon_hib_restore_user_mm();
 
 	memcpy(hdr_buf, ptmon_hib_hdr_buf, hdr_sz);
 	*len_out = hdr_sz;
@@ -2721,10 +2728,31 @@ static int ptmon_hibernate_snapshot_finalize(void *hdr_buf, size_t max_len,
 	return 0;
 }
 
+static void ptmon_hib_reset_restore_state(u32 pbe_pages_alloc)
+{
+	u32 i;
+
+	for (i = 0; i < pbe_pages_alloc && i < GL2_PT_HIB_MAX_PBE_PAGES; i++) {
+		if (ptmon_hib_pbe_va[i])
+			memzero_explicit(ptmon_hib_pbe_va[i], PAGE_SIZE);
+	}
+	for (i = 0; i < ptmon_hib_range_page_cnt &&
+	     i < GL2_PT_HIB_MAX_RANGE_PAGES; i++) {
+		if (ptmon_hib_range_va[i])
+			memzero_explicit(ptmon_hib_range_va[i], PAGE_SIZE);
+	}
+	ptmon_hib_range_cnt = 0;
+	ptmon_hib_range_page_cnt = 0;
+	memset(ptmon_hib_range_va, 0, sizeof(ptmon_hib_range_va));
+	memset(ptmon_hib_pbe_va, 0, sizeof(ptmon_hib_pbe_va));
+}
+
 static int ptmon_hibernate_image_ranges_begin(void)
 {
 	ptmon_hib_range_page_cnt = 0;
 	ptmon_hib_range_cnt = 0;
+	memset(ptmon_hib_range_va, 0, sizeof(ptmon_hib_range_va));
+	memset(ptmon_hib_pbe_va, 0, sizeof(ptmon_hib_pbe_va));
 	return 0;
 }
 
@@ -2737,6 +2765,7 @@ static int ptmon_hibernate_image_range(unsigned long start_pfn,
 	if (pg >= GL2_PT_HIB_MAX_RANGE_PAGES) {
 		pr_err("hibernate: image range table full (%u runs)\n",
 		       ptmon_hib_range_cnt);
+		ptmon_hib_reset_restore_state(0);
 		return -E2BIG;
 	}
 
@@ -2744,8 +2773,10 @@ static int ptmon_hibernate_image_range(unsigned long start_pfn,
 		struct gl2_pt_hib_range *p =
 			(struct gl2_pt_hib_range *)get_safe_page(GFP_ATOMIC);
 
-		if (!p)
+		if (!p) {
+			ptmon_hib_reset_restore_state(0);
 			return -ENOMEM;
+		}
 		ptmon_hib_range_va[ptmon_hib_range_page_cnt++] = p;
 	}
 
@@ -2754,6 +2785,60 @@ static int ptmon_hibernate_image_range(unsigned long start_pfn,
 	ptmon_hib_range_cnt++;
 	return 0;
 }
+
+#ifdef CONFIG_HOTPLUG_CPU
+static void ptmon_hib_park_abort_sync(const struct cpumask *parked)
+{
+	struct apple_gl2_ret ret;
+	u64 t0, deadline, mask = 0;
+	bool have_mask = false;
+	unsigned int cpu;
+
+	WRITE_ONCE(ptmon_hib_park_requested, false);
+	dsb(ish);
+	sev();
+
+	t0 = arch_timer_read_counter();
+	deadline = ptmon_us_to_ticks(PTMON_WAIT_US);
+	for (;;) {
+		bool settled = true;
+
+		ret = apple_gl2_ptmon_call(GL2_PT_OP_GET_CAPS,
+					   GL2_PT_CAP_HIB_PARKED_MASK,
+					   0, 0, 0, 0);
+		if (!ret.rc) {
+			have_mask = true;
+			mask = ret.val;
+		}
+
+		for_each_cpu(cpu, parked) {
+			if (have_mask && (mask & BIT_ULL(cpu)))
+				continue;
+			if (cpumask_test_cpu(cpu, &ptmon_cpus_parked) &&
+			    !cpumask_test_cpu(cpu, &ptmon_cpus_hib_parked))
+				continue;
+			settled = false;
+			break;
+		}
+		if (settled || arch_timer_read_counter() - t0 >= deadline)
+			break;
+		ptmon_wait_event();
+	}
+
+	if (have_mask) {
+		for_each_cpu(cpu, parked) {
+			if (mask & BIT_ULL(cpu)) {
+				cpumask_clear_cpu(cpu, &ptmon_cpus_parked);
+				cpumask_set_cpu(cpu, &ptmon_cpus_hib_parked);
+			} else if (cpumask_test_cpu(cpu, &ptmon_cpus_parked)) {
+				cpumask_clear_cpu(cpu, &ptmon_cpus_hib_parked);
+			}
+		}
+	}
+	/* Order cpumask reconciliation before abort recovery wakes CPUs. */
+	smp_wmb();
+}
+#endif
 
 static int ptmon_hibernate_cpu_disable(int sleep_cpu)
 {
@@ -2796,9 +2881,7 @@ static int ptmon_hibernate_cpu_disable(int sleep_cpu)
 					   GL2_PT_CAP_HIB_PARKED_MASK,
 					   0, 0, 0, 0);
 		if (ret.rc < 0) {
-			WRITE_ONCE(ptmon_hib_park_requested, false);
-			dsb(ish);
-			sev();
+			ptmon_hib_park_abort_sync(&parked);
 			pr_err("hibernate: GET_CAPS(HIB_PARKED_MASK) failed (%lld)\n",
 			       ret.rc);
 			return (int)ret.rc;
@@ -2806,9 +2889,7 @@ static int ptmon_hibernate_cpu_disable(int sleep_cpu)
 		if ((ret.val & expected_mask) == expected_mask)
 			break;
 		if (arch_timer_read_counter() - t0 >= deadline) {
-			WRITE_ONCE(ptmon_hib_park_requested, false);
-			dsb(ish);
-			sev();
+			ptmon_hib_park_abort_sync(&parked);
 			pr_err("hibernate: CPUs %*pbl did not enter GL2 HIBERNATE_PARK (mask=%#llx want=%#llx)\n",
 			       cpumask_pr_args(&parked), ret.val, expected_mask);
 			return -ETIMEDOUT;
@@ -2888,31 +2969,36 @@ static_assert(sizeof(struct ptmon_hib_restore_tail) ==
 static int ptmon_hibernate_restore(const void *hdr_buf, u32 hdr_len,
 				   struct pbe *pblist)
 {
-	u8 *req_page;
+	u8 *req_page = NULL;
 	struct ptmon_hib_restore_tail *tail;
 	u64 *pbe_pa_list, *range_pa_list;
 	struct pbe *pbe;
 	struct apple_gl2_ret ret;
 	u32 hdr_sz = ptmon_hib_hdr_size();
-	u32 pbe_count = 0, pbe_page_count, i;
+	u32 pbe_count = 0, pbe_page_count, pbe_alloc = 0, i;
+	int err;
 
-	if (!hdr_buf || hdr_len != hdr_sz)
-		return -EINVAL;
-	if (!ptmon_hib_range_cnt || !ptmon_hib_range_page_cnt)
-		return -EINVAL;
+	if (!hdr_buf || hdr_len != hdr_sz ||
+	    !ptmon_hib_range_cnt || !ptmon_hib_range_page_cnt) {
+		err = -EINVAL;
+		goto err_clean;
+	}
 
 	for (pbe = pblist; pbe; pbe = pbe->next) {
 		pbe_count++;
 		if (pbe_count > GL2_PT_HIB_MAX_PBE_PAGES * GL2_PT_HIB_PBES_PER_PAGE) {
 			pr_err("hibernate: PBE count exceeds limit (%u)\n", pbe_count);
-			return -E2BIG;
+			err = -E2BIG;
+			goto err_clean;
 		}
 	}
 
 	pbe_page_count = DIV_ROUND_UP(pbe_count, GL2_PT_HIB_PBES_PER_PAGE);
 	req_page = (u8 *)get_safe_page(GFP_ATOMIC);
-	if (!req_page)
-		return -ENOMEM;
+	if (!req_page) {
+		err = -ENOMEM;
+		goto err_clean;
+	}
 
 	tail = (struct ptmon_hib_restore_tail *)(req_page + hdr_sz);
 	pbe_pa_list = (u64 *)(req_page + 2048U);
@@ -2921,8 +3007,11 @@ static int ptmon_hibernate_restore(const void *hdr_buf, u32 hdr_len,
 	for (i = 0; i < pbe_page_count; i++) {
 		ptmon_hib_pbe_va[i] =
 			(struct gl2_pt_hib_pbe *)get_safe_page(GFP_ATOMIC);
-		if (!ptmon_hib_pbe_va[i])
-			return -ENOMEM;
+		if (!ptmon_hib_pbe_va[i]) {
+			err = -ENOMEM;
+			goto err_clean;
+		}
+		pbe_alloc = i + 1U;
 		pbe_pa_list[i] = virt_to_phys(ptmon_hib_pbe_va[i]);
 	}
 
@@ -2954,7 +3043,13 @@ static int ptmon_hibernate_restore(const void *hdr_buf, u32 hdr_len,
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_HIBERNATE_RESTORE,
 				   virt_to_phys(req_page), 0, 0, 0, 0);
 	pr_err("hibernate: HIBERNATE_RESTORE refused (%lld)\n", ret.rc);
-	return ret.rc < 0 ? (int)ret.rc : -EIO;
+	err = ret.rc < 0 ? (int)ret.rc : -EIO;
+
+err_clean:
+	if (req_page)
+		memzero_explicit(req_page, PAGE_SIZE);
+	ptmon_hib_reset_restore_state(pbe_alloc);
+	return err;
 }
 
 static void ptmon_hibernate_restored(void)
@@ -2963,9 +3058,26 @@ static void ptmon_hibernate_restored(void)
 	u64 gxf_cfg;
 #ifdef CONFIG_HOTPLUG_CPU
 	struct apple_gl2_ret ret;
+	cpumask_t prev_hib_parked;
+	bool hib_parked_ok;
 	u64 hib_parked = 0;
 	unsigned int i;
+#endif
 
+	ptmon_hib_snap_active = false;
+	ptmon_hib_saved_mm = NULL;
+	ptmon_hib_hash_cnt = 0;
+	ptmon_hib_total_hashed = 0;
+	ptmon_hib_save_next_pfn = 0;
+	ptmon_hib_save_runs = 0;
+	ptmon_hib_save_has_pfn = false;
+	ptmon_hib_range_cnt = 0;
+	ptmon_hib_range_page_cnt = 0;
+	memset(ptmon_hib_range_va, 0, sizeof(ptmon_hib_range_va));
+	memset(ptmon_hib_pbe_va, 0, sizeof(ptmon_hib_pbe_va));
+
+#ifdef CONFIG_HOTPLUG_CPU
+	cpumask_copy(&prev_hib_parked, &ptmon_cpus_hib_parked);
 	WRITE_ONCE(ptmon_hib_park_requested, false);
 	WRITE_ONCE(ptmon_hold_requested, false);
 	WRITE_ONCE(ptmon_stop_requested, false);
@@ -2978,7 +3090,8 @@ static void ptmon_hibernate_restored(void)
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_GET_CAPS,
 				   GL2_PT_CAP_HIB_PARKED_MASK,
 				   0, 0, 0, 0);
-	if (!ret.rc)
+	hib_parked_ok = !ret.rc;
+	if (hib_parked_ok)
 		hib_parked = ret.val;
 
 	for_each_present_cpu(i) {
@@ -2987,7 +3100,9 @@ static void ptmon_hibernate_restored(void)
 		if (hib_parked & BIT_ULL(i)) {
 			cpumask_clear_cpu(i, &ptmon_cpus_off);
 			cpumask_set_cpu(i, &ptmon_cpus_hib_parked);
-		} else if (cpumask_test_cpu(i, &ptmon_cpus_parked)) {
+		} else if (cpumask_test_cpu(i, &ptmon_cpus_parked) ||
+			   (!hib_parked_ok &&
+			    cpumask_test_cpu(i, &prev_hib_parked))) {
 			cpumask_set_cpu(i, &ptmon_cpus_off);
 		}
 	}
@@ -3964,6 +4079,8 @@ static int __init apple_gl2_ptmon_early_init(void)
 				ptmon_hibernate_image_range;
 			apple_gl2_vmsa_ops.hibernate_cpu_disable =
 				ptmon_hibernate_cpu_disable;
+			apple_gl2_vmsa_ops.hibernate_hdr_size =
+				ptmon_hib_hdr_size;
 			apple_gl2_vmsa_ops.hibernate_restore =
 				ptmon_hibernate_restore;
 			apple_gl2_vmsa_ops.hibernate_restored =

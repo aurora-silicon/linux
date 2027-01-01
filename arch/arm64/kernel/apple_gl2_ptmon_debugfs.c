@@ -1153,7 +1153,7 @@ static int __init apple_gl2_ptmon_debugfs_init(void)
 	if (IS_ERR(dir))
 		return 0;
 
-	debugfs_create_file("info", 0444, dir, NULL, &ptmon_info_fops);
+	debugfs_create_file("info", 0400, dir, NULL, &ptmon_info_fops);
 	debugfs_create_file("kernel_stats", 0444, dir, NULL,
 			    &ptmon_kernel_stats_fops);
 	debugfs_create_file("monitor_stats", 0444, dir, NULL,

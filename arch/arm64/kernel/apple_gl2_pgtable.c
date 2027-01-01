@@ -29,6 +29,7 @@
 #endif
 #include <linux/percpu.h>
 #include <linux/printk.h>
+#include <linux/processor.h>
 #include <linux/set_memory.h>
 #include <linux/smp.h>
 #include <linux/string.h>
@@ -1369,20 +1370,29 @@ static bool notrace __kprobes ptmon_range_is_unformed_rw_nx(unsigned long addr,
 
 	if (!len || addr > ULONG_MAX - len)
 		return false;
+	if (!is_ttbr1_addr(addr) || !is_ttbr1_addr(addr + len - 1))
+		return false;
 	if (addr < (unsigned long)_end && addr + len > (unsigned long)_text)
 		return false;
 
 	cur = addr & PAGE_MASK;
 	end = PAGE_ALIGN(addr + len);
-	if (end < cur)
+	if (end <= cur)
+		return false;
+	if (!is_vmalloc_or_module_addr((void *)cur) ||
+	    !is_vmalloc_or_module_addr((void *)(end - 1)))
 		return false;
 
 	for (; cur < end; cur += PAGE_SIZE) {
 		ptval_t pte = 0;
 
+		if (!is_ttbr1_addr(cur) ||
+		    !is_vmalloc_or_module_addr((void *)cur))
+			return false;
 		if (!ptmon_swapper_find_l3(cur, NULL, NULL, &pte))
 			return false;
-		if (!(pte & PTE_PXN) || (pte & PTE_RDONLY))
+		if (!(pte & PTE_PXN) || !(pte & PTE_UXN) ||
+		    (pte & PTE_USER) || (pte & PTE_RDONLY))
 			return false;
 	}
 
