@@ -148,6 +148,9 @@ impl WnWords {
     pub(crate) const fn new() -> Self {
         Self { next: core::sync::atomic::AtomicU32::new(0x40) }
     }
+    pub(crate) fn reset(&self) {
+        self.next.store(0x40, Ordering::Relaxed);
+    }
     pub(crate) fn claim_with(
         &self, claim: impl FnOnce(u64, &mut u32) -> Option<(usize, u32)>,
     ) -> Option<(usize, u32)> {
@@ -207,6 +210,7 @@ impl CtxReturnMark {
     pub(super) const STRICT: u64 = u64::MAX - 1;
     pub(super) const RETAINED: u64 = u64::MAX;
     pub(crate) fn new() -> Self { Self(AtomicU64::new(Self::UNSEEN)) }
+    pub(crate) fn reset(&self) { self.0.store(Self::UNSEEN, Ordering::Release); }
     pub(crate) fn expose(&self) {
         let _ = self.0.compare_exchange(
             Self::UNSEEN, Self::STRICT, Ordering::AcqRel, Ordering::Acquire,
@@ -421,6 +425,28 @@ impl SksmContext {
     pub(super) fn released(&self) -> bool { self.released.load(Ordering::Acquire) }
     pub(super) fn kill_cookie(&self) -> u64 { self.kill_cookie.load(Ordering::Acquire) }
     pub(super) fn killed(&self) -> bool { self.kill_cookie() != 0 }
+    /// Re-seed this context page after a cold hibernation restart so the freshly booted firmware
+    /// sees a clean scheduler state at the same GPU VA. Caller holds `self.kill_lock`.
+    pub(super) fn reset_for_cold_hib_locked(&self) {
+        // SAFETY: `self.page` is 48 KiB of WriteCombined DMA memory and no pre-hibernation graph
+        // or firmware command still references it.
+        unsafe {
+            core::ptr::write_bytes(self.page.cpu, 0, self.page.size);
+            seed_sksm_ctx_state_wc(self.page.cpu, self.page.gpu_va);
+        }
+        self.fw.sync_and_tlbi_fw();
+        self.qids[0].store(0, Ordering::Relaxed);
+        self.qids[1].store(0, Ordering::Relaxed);
+        self.published.store(false, Ordering::Release);
+        self.released.store(false, Ordering::Release);
+        self.qids_released.store(false, Ordering::Release);
+        self.kill_cookie.store(0, Ordering::Release);
+        self.poisoned.store(false, Ordering::Release);
+        self.failed.store(false, Ordering::Release);
+        self.traversal_spared.store(false, Ordering::Release);
+        self.wn_words.reset();
+        self.mark.reset();
+    }
 }
 
 #[pinned_drop]

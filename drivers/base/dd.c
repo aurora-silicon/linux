@@ -29,6 +29,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/pinctrl/devinfo.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 
 #include "base.h"
 #include "power/power.h"
@@ -69,6 +70,13 @@ static bool async_probe_default;
  * Once defer_all_probes is true all drivers probes will be forcibly deferred.
  */
 static bool defer_all_probes;
+
+/*
+ * Set while devices wait for the decision whether to resume from disk (marked
+ * in their struct device_private) and until they had their turn after it.
+ * Protected by deferred_probe_mutex.
+ */
+static bool deferred_probe_resume_wait;
 
 static void __device_set_deferred_probe_reason(const struct device *dev, char *reason)
 {
@@ -280,11 +288,94 @@ static int __init deferred_probe_timeout_setup(char *str)
 }
 __setup("deferred_probe_timeout=", deferred_probe_timeout_setup);
 
+/*
+ * The timeout this boot began with: the one above is 0 once it has expired. Without modules it
+ * is 0 from the start, because nothing can come late.
+ */
+static int deferred_probe_resume_timeout;
+
+static void deferred_probe_resume_work_func(struct work_struct *work)
+{
+	if (READ_ONCE(defer_all_probes)) {
+		/* As for the deferred probe timeout: not during system sleep. */
+		queue_delayed_work(system_percpu_wq, to_delayed_work(work),
+				   secs_to_jiffies(1));
+		return;
+	}
+
+	/* The devices that waited come first, then what depends on them. */
+	wait_for_device_probe();
+
+	mutex_lock(&deferred_probe_mutex);
+	/* A new attempt through /sys/power/resume ends with new work. */
+	if (!pm_hibernate_resume_pending())
+		WRITE_ONCE(deferred_probe_resume_wait, false);
+	mutex_unlock(&deferred_probe_mutex);
+	driver_deferred_probe_trigger();
+}
+
+static DECLARE_DELAYED_WORK(deferred_probe_resume_work, deferred_probe_resume_work_func);
+
+/**
+ * driver_deferred_probe_wait_resume() - Wait for the resume decision in a probe
+ * @dev: device being probed
+ *
+ * For a driver that must not start its device in a kernel that may still be
+ * replaced by a hibernated one (pm_hibernate_resume_pending()). The decision
+ * can take the initramfs any time, and the deferred probe timeout runs on
+ * meanwhile for all other devices. This device, and those that find it missing
+ * with driver_deferred_probe_check_supplier(), get that time after the decision
+ * instead: until then driver_deferred_probe_check_state() does not give up for
+ * them.
+ *
+ * Return: true if the probe must return -EPROBE_DEFER.
+ */
+bool driver_deferred_probe_wait_resume(struct device *dev)
+{
+	bool wait;
+
+	mutex_lock(&deferred_probe_mutex);
+	/* Under the lock: the end of the wait must not miss a new device. */
+	wait = pm_hibernate_resume_pending();
+	if (wait) {
+		if (dev->p)
+			WRITE_ONCE(dev->p->resume_wait, true);
+		WRITE_ONCE(deferred_probe_resume_wait, true);
+	}
+	mutex_unlock(&deferred_probe_mutex);
+
+	return wait;
+}
+EXPORT_SYMBOL_GPL(driver_deferred_probe_wait_resume);
+
+/**
+ * driver_deferred_probe_resume_done() - This boot does not resume from disk
+ *
+ * Probe the devices that waited for this decision, and give them and what
+ * depends on them the time for missing suppliers that the others had.
+ */
+void driver_deferred_probe_resume_done(void)
+{
+	/* resume= and noresume on the command line: nothing has probed yet. */
+	if (!driver_deferred_probe_enable)
+		return;
+
+	driver_deferred_probe_trigger();
+
+	mutex_lock(&deferred_probe_mutex);
+	if (deferred_probe_resume_wait && deferred_probe_resume_timeout >= 0)
+		mod_delayed_work(system_percpu_wq, &deferred_probe_resume_work,
+				 secs_to_jiffies(deferred_probe_resume_timeout));
+	mutex_unlock(&deferred_probe_mutex);
+}
+
 /**
  * driver_deferred_probe_check_state() - Check deferred probe state
  * @dev: device to check
  *
  * Return:
+ * * -EPROBE_DEFER while the device, or one that it depends on, waits for the
+ *   decision whether to resume from disk.
  * * -ENODEV if initcalls have completed and modules are disabled.
  * * -ETIMEDOUT if the deferred probe timeout was set and has expired
  *   and modules are enabled.
@@ -295,6 +386,10 @@ __setup("deferred_probe_timeout=", deferred_probe_timeout_setup);
  */
 int driver_deferred_probe_check_state(struct device *dev)
 {
+	if (dev->p && READ_ONCE(dev->p->resume_wait) &&
+	    READ_ONCE(deferred_probe_resume_wait))
+		return -EPROBE_DEFER;
+
 	if (!IS_ENABLED(CONFIG_MODULES) && initcalls_done) {
 		dev_warn(dev, "ignoring dependency for device, assuming no driver\n");
 		return -ENODEV;
@@ -308,6 +403,32 @@ int driver_deferred_probe_check_state(struct device *dev)
 	return -EPROBE_DEFER;
 }
 EXPORT_SYMBOL_GPL(driver_deferred_probe_check_state);
+
+/**
+ * driver_deferred_probe_check_supplier() - Check deferred probe state for a supplier
+ * @dev: device to check
+ * @supplier: firmware node of a supplier that is not there yet
+ *
+ * Like driver_deferred_probe_check_state(), for a supplier that fw_devlink
+ * does not make the device wait for, such as its IOMMU. If the supplier waits
+ * for the decision whether to resume from disk, the device waits with it.
+ *
+ * Return: as driver_deferred_probe_check_state().
+ */
+int driver_deferred_probe_check_supplier(struct device *dev,
+					 struct fwnode_handle *supplier)
+{
+	struct device *sup = get_dev_from_fwnode(supplier);
+
+	if (sup) {
+		if (dev->p && sup->p && READ_ONCE(sup->p->resume_wait))
+			WRITE_ONCE(dev->p->resume_wait, true);
+		put_device(sup);
+	}
+
+	return driver_deferred_probe_check_state(dev);
+}
+EXPORT_SYMBOL_GPL(driver_deferred_probe_check_supplier);
 
 static void deferred_probe_timeout_work_func(struct work_struct *work)
 {
@@ -349,6 +470,10 @@ void deferred_probe_extend_timeout(void)
 			     secs_to_jiffies(driver_deferred_probe_timeout)))
 		pr_debug("Extended deferred probe timeout by %d secs\n",
 					driver_deferred_probe_timeout);
+
+	if (delayed_work_pending(&deferred_probe_resume_work))
+		mod_delayed_work(system_percpu_wq, &deferred_probe_resume_work,
+				 secs_to_jiffies(deferred_probe_resume_timeout));
 }
 
 /**
@@ -363,6 +488,8 @@ static int deferred_probe_initcall(void)
 	debugfs_create_file("devices_deferred", 0444, NULL, NULL,
 			    &deferred_devs_fops);
 
+	deferred_probe_resume_timeout =
+		IS_ENABLED(CONFIG_MODULES) ? driver_deferred_probe_timeout : 0;
 	driver_deferred_probe_enable = true;
 	driver_deferred_probe_trigger();
 	/* Sort as many dependencies as possible before exiting initcalls */

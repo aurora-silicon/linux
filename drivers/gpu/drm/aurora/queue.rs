@@ -559,6 +559,7 @@ pub(crate) struct Queue {
     tvb_idle_armed: AtomicBool,
     tvb_pressure_shrink: AtomicBool,
     has_sibling_stamps: AtomicBool,
+    cold_hib_epoch: AtomicU64,
     #[pin]
     inner: Mutex<QueueInner>,
 }
@@ -789,6 +790,7 @@ impl Queue {
         };
         let render_stamp_slot = new_slot()?;
         let failed = stamp_slot.ended_fence(EIO)?;
+        let cold_hib_epoch = fw.cold_hib_epoch();
         let q = Arc::pin_init(
             pin_init!(Self {
                 id,
@@ -836,6 +838,7 @@ impl Queue {
                 tvb_idle_armed: AtomicBool::new(false),
                 tvb_pressure_shrink: AtomicBool::new(false),
                 has_sibling_stamps: AtomicBool::new(false),
+                cold_hib_epoch: AtomicU64::new(cold_hib_epoch),
                 inner <- new_mutex!(QueueInner {
                     cons_bytes: 0, own_compute: OwnCompute::default(), sksm_compute: None,
                     sksm_siblings,
@@ -931,6 +934,9 @@ impl PinnedDrop for Queue {
         let of = self.out_fence.swap(core::ptr::null_mut(), Ordering::AcqRel);
         // SAFETY: `out_fence` holds only `OutFence::into_raw` pointers, owned by the slot.
         drop(unsafe { shim::OutFence::from_raw(of) });
+        if !self.spec.is_classic_or_tier3() {
+            self.reset_stale_cold_hib_graphs();
+        }
         let (held, stray) = {
             let mut g = self.inner.lock();
             if g.closed.close(false) {

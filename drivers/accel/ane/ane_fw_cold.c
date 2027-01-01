@@ -28,6 +28,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/soc/apple/ane.h>
+#include <linux/soc/apple/aura-hibernate.h>
 #include <linux/soc/apple/clpc.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
@@ -132,6 +133,14 @@ struct ane_fw_backend {
 	struct ane_fw_surface preload[2], heap_tail;
 	u64 preload_phys[2];
 	u8 text_digest[SHA256_DIGEST_SIZE], data_digest[SHA256_DIGEST_SIZE];
+	bool have_data_pin;
+	/*
+	 * Set on cold hibernation restore: the resuming boot's iBoot wrote
+	 * fresh per-boot loader fields into the no-map preload reservations,
+	 * so the next cold cycle re-verifies TEXT against the code pin and
+	 * refreshes the stored digests.
+	 */
+	bool preload_refresh;
 	/* Powered down for system sleep; a (cold or warm) boot is due. */
 	bool slept;
 	/*
@@ -906,24 +915,108 @@ static int ane_fw_rvbar_ready(struct ane_fw_backend *b)
 	}
 }
 
-/* Copy one preload segment back from its reservation and check its digest. */
-static int ane_fw_reload_segment(struct ane_fw_backend *b, unsigned int i)
-{
-	struct ane_fw_surface *s = &b->preload[i];
-	u8 digest[SHA256_DIGEST_SIZE];
-	void *source;
+static bool ane_fw_text_pinned(const struct ane_fw_platform *soc, const u8 *text,
+			       size_t size, u8 raw[SHA256_DIGEST_SIZE],
+			       u8 code[SHA256_DIGEST_SIZE]);
 
-	if (!s->cpu || !b->preload_phys[i])
-		return -ENODATA;
-	source = memremap(b->preload_phys[i], s->size, MEMREMAP_WB);
-	if (!source)
+/* Whether @name of @np reads the same in the device tree of the running boot. */
+static int ane_fw_boot_prop_same(const struct device_node *np, const char *name)
+{
+	const struct property *prop = of_find_property(np, name, NULL);
+	u8 now[32];
+	char *path;
+	int n;
+
+	if (!prop || prop->length > sizeof(now))
+		return -EKEYREJECTED;
+	path = kasprintf(GFP_KERNEL, "%pOF", np);
+	if (!path)
 		return -ENOMEM;
-	memcpy(s->cpu, source, s->size);
-	memunmap(source);
+	n = aura_hibernate_boot_node_prop(path, name, now, sizeof(now));
+	kfree(path);
+	/* A property without a value may have no pointer to one. */
+	return n == prop->length && (!n || !memcmp(now, prop->value, n)) ? 0 : -EKEYREJECTED;
+}
+
+/*
+ * After a cold restore the reservations hold what the loader of the resuming
+ * boot wrote. Accept that only if its device tree hands the same segments off
+ * at the same addresses, and with the digest it gives for DATA (@data), if any.
+ * DATA has values of its own on each boot, so without a digest nothing says
+ * what it must be: it is then taken as ane_fw_preload() takes it at a boot,
+ * from a no-map reservation that only the loader writes. A loader that gave
+ * the image a digest must give one now too.
+ */
+static int ane_fw_preload_verify_boot(struct ane_fw_backend *b,
+				      const u8 data[SHA256_DIGEST_SIZE])
+{
+	struct device_node *np = b->pdev->dev.of_node, *region;
+	u8 pin[SHA256_DIGEST_SIZE];
+	char *path;
+	int i, n, ret;
+
+	ret = ane_fw_boot_prop_same(np, "apple,firmware-preloaded");
+	if (!ret)
+		ret = ane_fw_boot_prop_same(np, "apple,firmware-iovas");
+	for (i = 0; !ret && i < 2; i++) {
+		region = of_parse_phandle(np, "memory-region", i);
+		if (!region)
+			return -EKEYREJECTED;
+		ret = ane_fw_boot_prop_same(region, "reg");
+		of_node_put(region);
+	}
+	if (ret)
+		return ret;
+
+	path = kasprintf(GFP_KERNEL, "%pOF", np);
+	if (!path)
+		return -ENOMEM;
+	n = aura_hibernate_boot_node_prop(path, "apple,preload-data-sha256", pin, sizeof(pin));
+	kfree(path);
+	if (n == -ENODATA && !b->have_data_pin)
+		return 0;
+	return n == sizeof(pin) && !memcmp(data, pin, sizeof(pin)) ? 0 : -EKEYREJECTED;
+}
+
+/*
+ * Copy both preload segments back from their reservations and check them. The
+ * digests of a new boot replace the old ones together, once both segments have
+ * passed: a failure leaves them, and the wish to refresh them, as they were.
+ */
+static int ane_fw_reload_preload(struct ane_fw_backend *b)
+{
+	u8 digest[2][SHA256_DIGEST_SIZE], code[SHA256_DIGEST_SIZE];
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < 2; i++) {
+		struct ane_fw_surface *s = &b->preload[i];
+		void *source;
+
+		if (!s->cpu || !b->preload_phys[i])
+			return -ENODATA;
+		source = memremap(b->preload_phys[i], s->size, MEMREMAP_WB);
+		if (!source)
+			return -ENOMEM;
+		memcpy(s->cpu, source, s->size);
+		memunmap(source);
+		sha256(s->cpu, s->size, digest[i]);
+	}
 	dma_wmb();
-	sha256(s->cpu, s->size, digest);
-	return memcmp(digest, i ? b->data_digest : b->text_digest, sizeof(digest)) ?
-	       -EKEYREJECTED : 0;
+	if (!b->preload_refresh)
+		return memcmp(digest[0], b->text_digest, sizeof(digest[0])) ||
+		       memcmp(digest[1], b->data_digest, sizeof(digest[1])) ?
+		       -EKEYREJECTED : 0;
+
+	if (!ane_fw_text_pinned(b->soc, b->preload[0].cpu, b->preload[0].size, digest[0], code))
+		return -EKEYREJECTED;
+	ret = ane_fw_preload_verify_boot(b, digest[1]);
+	if (ret)
+		return ret;
+	memcpy(b->text_digest, digest[0], sizeof(b->text_digest));
+	memcpy(b->data_digest, digest[1], sizeof(b->data_digest));
+	b->preload_refresh = false;
+	return 0;
 }
 
 #define ANE_FW_RECOVER_QUIET_MS 100U
@@ -1012,9 +1105,7 @@ static int ane_fw_cold_cycle_boot(struct ane_fw_backend *b, bool recover)
 	ret = ane_fw_dapf(b);
 	if (ret)
 		return ret;
-	ret = ane_fw_reload_segment(b, 0);
-	if (!ret)
-		ret = ane_fw_reload_segment(b, 1);
+	ret = ane_fw_reload_preload(b);
 	if (ret)
 		return ret;
 	memset(b->heap.cpu, 0, b->heap.size);
@@ -2031,6 +2122,11 @@ static int ane_fw_pm_event(struct notifier_block *nb, unsigned long event, void 
 	 */
 	if (!retained)
 		return NOTIFY_DONE;
+	if ((event == PM_POST_HIBERNATION || event == PM_POST_RESTORE) &&
+	    pm_hibernate_restored_cold() > 0) {
+		scoped_guard(mutex, &b->lock)
+			b->preload_refresh = true;
+	}
 	event = ane_fw_cold_sleep_event(event, ane_fw_sleep_warm(b));
 	if (event == PM_POST_SUSPEND) {
 		ane_fw_sleep_resume(b);
@@ -3332,6 +3428,7 @@ static int ane_fw_preload(struct ane_fw_backend *b)
 	}
 	/* Preserve every personalized DATA byte, including the iBoot TLV table. */
 	dma_wmb();
+	b->have_data_pin = have_data_pin;
 	memcpy(b->data_digest, data_pin, sizeof(b->data_digest));
 	ret = ane_fw_heap_tail(dva, size, ANE_FW_POOL_DVA, &tail, &tail_size);
 	if (ret || !tail_size)

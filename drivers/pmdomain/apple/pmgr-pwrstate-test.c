@@ -2727,6 +2727,53 @@ static void pmgr_ps_t8103_idle_bridge_addr_test(struct kunit *test)
 			(phys_addr_t)0);
 }
 
+/* The always-on PMGR: by its property, and by its address in device trees from before that. */
+static void pmgr_ps_in_aon_test(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		u32 reg[4];
+		bool property, in_aon;
+	} blocks[] = {
+		{ "power-management@308280000", { 0x3, 0x08280000, 0x0, 0xc000 }, false, true },
+		{ "power-management@388280000", { 0x3, 0x88280000, 0x0, 0x4000 }, false, true },
+		{ "power-management@400000000", { 0x4, 0x00000000, 0x0, 0x4000 }, true, true },
+		{ "power-management@380700000", { 0x3, 0x80700000, 0x0, 0xd0000 }, false, false },
+		{ "power-management", { }, false, false },
+	};
+	static atomic_t instance = ATOMIC_INIT(0);
+	struct device_node *box, *pmgr, *ps[ARRAY_SIZE(blocks)];
+	struct pmgr_ps_test_cs *tree;
+	struct of_changeset *cs;
+	char name[48];
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	cs = pmgr_ps_test_cs(test, &tree);
+	snprintf(name, sizeof(name), "kunit-aon-%d", atomic_inc_return(&instance));
+	box = pmgr_ps_test_node(test, cs, of_root, name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, box, "status", "disabled"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, box, "#address-cells", 2), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, box, "#size-cells", 2), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, box, "ranges", NULL, 0), 0);
+	for (unsigned int i = 0; i < ARRAY_SIZE(blocks); i++) {
+		pmgr = pmgr_ps_test_node(test, cs, box, blocks[i].name);
+		if (blocks[i].reg[0])
+			KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, pmgr, "reg",
+									      blocks[i].reg, 4), 0);
+		if (blocks[i].property)
+			KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(cs, pmgr,
+									 "apple,aon-pmgr"), 0);
+		ps[i] = pmgr_ps_test_node(test, cs, pmgr, "power-controller");
+	}
+	pmgr_ps_test_cs_apply(test, tree);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(blocks); i++)
+		KUNIT_EXPECT_EQ_MSG(test, apple_pmgr_ps_in_aon(ps[i]), blocks[i].in_aon, "%s",
+				    blocks[i].name);
+}
+
 static void pmgr_ps_reapply_idle_bridge_test(struct kunit *test)
 {
 	static atomic_t instance = ATOMIC_INIT(0);
@@ -2923,6 +2970,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_idle_bridge_off_guard_test),
 #if IS_ENABLED(CONFIG_OF_DYNAMIC)
 	KUNIT_CASE(pmgr_ps_t8103_idle_bridge_addr_test),
+	KUNIT_CASE(pmgr_ps_in_aon_test),
 	KUNIT_CASE(pmgr_ps_reapply_idle_bridge_test),
 #endif
 	{}

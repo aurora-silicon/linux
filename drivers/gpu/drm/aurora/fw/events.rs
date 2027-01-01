@@ -594,7 +594,7 @@ pub(crate) struct CompScan {
     pub(super) resynced_at: u64,
 }
 
-const COMP_UNFINISHED: usize = 8;
+pub(super) const COMP_UNFINISHED: usize = 8;
 
 impl CompScan {
     pub(super) const fn empty() -> Self {

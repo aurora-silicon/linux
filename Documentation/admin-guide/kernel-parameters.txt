@@ -6707,6 +6707,11 @@ Kernel parameters
 			Specify the partition device for software suspend
 			Format:
 			{/dev/<dev> | PARTUUID=<uuid> | <int>:<int> | <hex>}
+			If the kernel does not find it, devices that must not
+			start before a resume wait until the initramfs has
+			handed over to the root file system, or has written a
+			device without an image, or 0:0, to /sys/power/resume,
+			at most for resumetimeout=.
 
 	resume_offset=	[SWSUSP]
 			Specify the offset from the beginning of the partition
@@ -6716,6 +6721,13 @@ Kernel parameters
 
 	resumedelay=	[HIBERNATION] Delay (in seconds) to pause before attempting to
 			read the resume files
+
+	resumetimeout=	[HIBERNATION] Time (in seconds) that devices which must
+			not start before a resume wait for an initramfs that
+			neither resumes nor hands over to the root file system.
+			They start after it, and an image is not restored any
+			more in this boot. 0 waits without a limit, for example
+			for a passphrase. Default: 600.
 
 	resumewait	[HIBERNATION] Wait (indefinitely) for resume device to show up.
 			Useful for devices that are detected asynchronously

@@ -15,6 +15,9 @@ static int dchid_parser_test_init(struct kunit *test)
 	dchid->dev = kunit_device_register(test, "dchid-parser");
 	if (IS_ERR(dchid->dev))
 		return PTR_ERR(dchid->dev);
+	mutex_init(&dchid->cmd_mutex);
+	mutex_init(&dchid->tx_mutex);
+	init_waitqueue_head(&dchid->rebuild_wait);
 	iface->dchid = dchid;
 	iface->name = "test";
 	iface->out_report = 0x10;
@@ -22,6 +25,7 @@ static int dchid_parser_test_init(struct kunit *test)
 	iface->tx_seq = 7;
 	init_completion(&iface->out_complete);
 	spin_lock_init(&iface->resp_lock);
+	mutex_init(&iface->rebuild_lock);
 	dchid->ifaces[1] = iface;
 	test->priv = iface;
 	return 0;
@@ -613,7 +617,6 @@ static void dchid_stm_id_error_test(struct kunit *test)
 
 	iface->name = "stm";
 	iface->out_report = -1;
-	mutex_init(&iface->out_mutex);
 	mutex_init(&dchid->tx_mutex);
 	init_completion(&iface->ready);
 	/* Without an RTKit instance every command fails with -ENODEV. */
@@ -884,6 +887,131 @@ static void dchid_handle_packet_restore_resync_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 0U);
 }
 
+static void dchid_open_rejects_rebuilding_iface_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct hid_device *stale_hdev, *other_hdev;
+
+	/* Too large for the stack. */
+	stale_hdev = kunit_kzalloc(test, sizeof(*stale_hdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, stale_hdev);
+	other_hdev = kunit_kzalloc(test, sizeof(*other_hdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, other_hdev);
+	stale_hdev->driver_data = iface;
+	other_hdev->driver_data = iface;
+
+	iface->hid = stale_hdev;
+	iface->rebuild = true;
+	KUNIT_EXPECT_EQ(test, dchid_open(stale_hdev), -ENODEV);
+
+	iface->rebuild = false;
+	KUNIT_EXPECT_EQ(test, dchid_open(other_hdev), -ENODEV);
+
+	init_completion(&iface->ready);
+	complete_all(&iface->ready);
+	KUNIT_EXPECT_EQ(test, dchid_open(stale_hdev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(iface->open));
+}
+
+struct dchid_open_call {
+	struct hid_device *hdev;
+	struct completion done;
+	int ret;
+};
+
+static int dchid_open_thread(void *data)
+{
+	struct dchid_open_call *call = data;
+
+	call->ret = dchid_open(call->hdev);
+	/* The test looks twice. */
+	complete_all(&call->done);
+	return 0;
+}
+
+/* A rebuild that begins while an open is under way: the open must not switch the reports on. */
+static void dchid_open_loses_to_rebuild_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dchid_open_call *call;
+	struct task_struct *task;
+
+	call = kunit_kzalloc(test, sizeof(*call), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, call);
+	call->hdev = kunit_kzalloc(test, sizeof(*call->hdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, call->hdev);
+	call->hdev->driver_data = iface;
+	init_completion(&call->done);
+	init_completion(&iface->ready);
+	complete_all(&iface->ready);
+	iface->hid = call->hdev;
+
+	mutex_lock(&iface->rebuild_lock);
+	task = kthread_run(dchid_open_thread, call, "dchid-open-test");
+	if (!IS_ERR(task)) {
+		/* It is past its first checks and waits for the lock. */
+		KUNIT_EXPECT_EQ(test, wait_for_completion_timeout(&call->done, HZ / 10), 0UL);
+		iface->rebuild = true;
+	}
+	mutex_unlock(&iface->rebuild_lock);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+
+	wait_for_completion(&call->done);
+	KUNIT_EXPECT_EQ(test, call->ret, -ENODEV);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(iface->open));
+}
+
+/*
+ * The other interfaces' opens wait for a rebuild. An announcement that ends without a descriptor
+ * (its copy failed) queues none, so it must not be waited for; the next one is, once, and a run
+ * that ends after yet another announcement leaves the wait to that one's run.
+ */
+static void dchid_rebuild_without_descriptor_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	struct {
+		struct dchid_init_hdr hdr;
+		struct dchid_init_block_hdr block;
+		u8 descriptor[4];
+	} __packed msg = {
+		.hdr = { .iface = 1, .more_packets = 1 },
+		.block = { .type = INIT_HID_DESCRIPTOR, .length = 4 },
+		.descriptor = { 0x05, 0x01, 0x09, 0x06 },
+	};
+
+	dchid->use_ring = true;
+	iface->hid = kunit_kzalloc(test, sizeof(*iface->hid), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, iface->hid);
+	iface->rebuild = true;
+
+	/* The first part, without a descriptor: waited for until the last one. */
+	dchid_handle_init(dchid, &msg, sizeof(msg.hdr));
+	KUNIT_EXPECT_EQ(test, atomic_read(&dchid->rebuild_pending), 1);
+	msg.hdr.more_packets = 0;
+	dchid_handle_init(dchid, &msg, sizeof(msg.hdr));
+	KUNIT_EXPECT_EQ(test, atomic_read(&dchid->rebuild_pending), 0);
+	/* The HID device is still the old session's: it stays closed. */
+	KUNIT_EXPECT_TRUE(test, iface->rebuild);
+
+	/* Announced again, with one this time: counted once however often it comes. */
+	msg.hdr.more_packets = 1;
+	dchid_handle_init(dchid, &msg, sizeof(msg));
+	dchid_handle_init(dchid, &msg, sizeof(msg));
+	KUNIT_EXPECT_NOT_NULL(test, iface->pending_desc);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dchid->rebuild_pending), 1);
+
+	/* A run that ends now is not the one that rebuilds it. */
+	dchid_finish_rebuild(iface);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dchid->rebuild_pending), 1);
+	/* That run took the descriptor and replaced the device. */
+	iface->rebuild = false;
+	dchid_finish_rebuild(iface);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dchid->rebuild_pending), 0);
+	dchid_finish_rebuild(iface);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dchid->rebuild_pending), 0);
+}
+
 static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_unaligned_checksum_test),
 	KUNIT_CASE(dchid_short_ack_test),
@@ -912,6 +1040,9 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_scm_replay_test),
 	KUNIT_CASE(dchid_scm_ring_write_wrap_test),
 	KUNIT_CASE(dchid_handle_packet_restore_resync_test),
+	KUNIT_CASE(dchid_open_rejects_rebuilding_iface_test),
+	KUNIT_CASE(dchid_open_loses_to_rebuild_test),
+	KUNIT_CASE(dchid_rebuild_without_descriptor_test),
 	{}
 };
 

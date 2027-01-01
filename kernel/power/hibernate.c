@@ -21,6 +21,8 @@
 #include <linux/async.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
+#include <linux/init.h>
 #include <linux/mount.h>
 #include <linux/pm.h>
 #include <linux/nmi.h>
@@ -33,6 +35,7 @@
 #include <linux/ktime.h>
 #include <linux/security.h>
 #include <linux/secretmem.h>
+#include <linux/workqueue.h>
 #include <trace/events/power.h>
 
 #include "power.h"
@@ -185,6 +188,34 @@ bool pm_hibernate_is_loading(void)
 EXPORT_SYMBOL_GPL(pm_hibernate_is_loading);
 
 /**
+ * pm_hibernate_is_loading_own_image - Whether this kernel loads the image it wrote.
+ *
+ * True only inside a test_resume load: no boot comes between, the restored
+ * kernel is this one and its restore is in place (pm_hibernate_restored_cold()
+ * reads 0 there).  A driver whose freeze, while loading, hands its co-processor
+ * over to a cold restore (shuts it down, idles it) keeps it as a plain freeze
+ * leaves it here, so that the in-place restore finds what a thaw would.
+ */
+bool pm_hibernate_is_loading_own_image(void)
+{
+	return READ_ONCE(hibernate_loading) && READ_ONCE(hibernate_loading_own_image);
+}
+EXPORT_SYMBOL_GPL(pm_hibernate_is_loading_own_image);
+
+/**
+ * pm_hibernate_restored_in_place - Restored from an image this same kernel loaded.
+ *
+ * test_resume: the machine did not boot, so every device and co-processor kept
+ * the state the loading kernel's quiesce left; .restore should do what .thaw
+ * does, not a cold-boot recovery.
+ */
+bool pm_hibernate_restored_in_place(void)
+{
+	return READ_ONCE(hibernate_restored) && READ_ONCE(hibernate_restored_cold) == 0;
+}
+EXPORT_SYMBOL_GPL(pm_hibernate_restored_in_place);
+
+/**
  * hibernate_set_loading - Record that an image is being loaded or no longer is.
  * @loading: New value of the flag read by pm_hibernate_is_loading().
  *
@@ -213,15 +244,42 @@ static bool hibernate_resume_pending;
  * restore this kernel does not continue.  Drivers whose probe would start
  * firmware or hardware that cannot safely be frozen around the restore jump
  * should return -EPROBE_DEFER while this is true; software_resume() triggers
- * deferred probing when it clears the flag after a failed attempt.  The flag
- * stays set if the resume device is not ready at late_initcall time, so a
- * later initramfs retry still sees it.
+ * deferred probing when it clears the flag after a failed attempt.  A driver
+ * whose device others could give up on meanwhile, such as that of an IOMMU,
+ * uses driver_deferred_probe_wait_resume() for it.  If the kernel does not
+ * find the resume device itself, the flag stays set for the initramfs, which
+ * may still resume through /sys/power/resume, and is cleared once init has
+ * left the initramfs without that, or resumetimeout= is over
+ * (hibernate_resume_wait()).
  */
 bool pm_hibernate_resume_pending(void)
 {
 	return READ_ONCE(hibernate_resume_pending);
 }
 EXPORT_SYMBOL_GPL(pm_hibernate_resume_pending);
+
+/*
+ * Set once this boot is past the point where the boot loader's running
+ * backstop is ended (software_resume_initcall() or a failed
+ * software_resume()). A watchdog that probes later must not adopt it,
+ * even though the resume itself may still be pending.
+ */
+static bool hibernate_boot_backstop_ended;
+
+/**
+ * pm_hibernate_backstop_pending - Whether a running boot-loader backstop is still wanted.
+ *
+ * True while a restore is pending and nothing has ended the backstop the
+ * boot loader left running for it yet. A watchdog driver adopts that timer
+ * (unfed) only while this is true; afterwards nothing would disarm it, so
+ * it must be fed or stopped like on any other boot.
+ */
+bool pm_hibernate_backstop_pending(void)
+{
+	return READ_ONCE(hibernate_resume_pending) &&
+	       !READ_ONCE(hibernate_boot_backstop_ended);
+}
+EXPORT_SYMBOL_GPL(pm_hibernate_backstop_pending);
 
 static void hibernate_set_resume_pending(void)
 {
@@ -233,7 +291,69 @@ static void hibernate_clear_resume_pending(void)
 	if (!READ_ONCE(hibernate_resume_pending))
 		return;
 	WRITE_ONCE(hibernate_resume_pending, false);
-	driver_deferred_probe_trigger();
+	driver_deferred_probe_resume_done();
+}
+
+/* Whether init still runs in the initramfs. */
+static bool hibernate_init_in_initramfs(void)
+{
+	struct path root;
+	bool initramfs;
+
+	get_fs_root(userspace_init_fs, &root);
+	initramfs = root.mnt->mnt_sb->s_type == &rootfs_fs_type;
+	path_put(&root);
+	return initramfs;
+}
+
+/*
+ * resume= names a device that the kernel cannot find itself (a UUID, a swap
+ * area in LVM or LUKS, a disk whose driver is in the initramfs), or one that
+ * does not exist. Only the initramfs can still resume from it, for as long as
+ * it takes (it may be asking for a passphrase), and only before it hands over
+ * to the root file system: an image must not be restored under a mounted one.
+ * So the drivers that wait for the decision are let go when init leaves the
+ * initramfs. Nothing else tells that this boot goes on: an initramfs that
+ * gives up on the device writes nothing. A system that stays in its initramfs
+ * can say so with "0:0" in /sys/power/resume, or boot with noresume. If it
+ * does neither, these drivers' devices are missing until resumetimeout= is
+ * over. Either way they start then, so an image can no longer be restored in
+ * this boot.
+ */
+static unsigned int resume_timeout = 600;
+static unsigned long hibernate_resume_deadline;
+static bool hibernate_resume_too_late;
+
+static void hibernate_resume_wait(struct work_struct *work);
+static DECLARE_DELAYED_WORK(hibernate_resume_wait_work, hibernate_resume_wait);
+
+static void hibernate_resume_wait(struct work_struct *work)
+{
+	/*
+	 * An attempt through /sys/power/resume runs or begins: it decides, and
+	 * cancels this work under the lock. So do not wait for the lock here.
+	 */
+	if (!mutex_trylock(&system_transition_mutex)) {
+		schedule_delayed_work(&hibernate_resume_wait_work, HZ);
+		return;
+	}
+	if (!READ_ONCE(hibernate_resume_pending)) {
+		/* Decided already. */
+	} else if (hibernate_init_in_initramfs()) {
+		if (!resume_timeout || time_before(jiffies, hibernate_resume_deadline)) {
+			schedule_delayed_work(&hibernate_resume_wait_work, HZ);
+		} else {
+			pr_warn("no resume from disk in %u s; probing the devices that waited for it\n",
+				resume_timeout);
+			hibernate_resume_too_late = true;
+			hibernate_clear_resume_pending();
+		}
+	} else {
+		pr_info("the initramfs did not resume from disk; probing the devices that waited for it\n");
+		hibernate_resume_too_late = true;
+		hibernate_clear_resume_pending();
+	}
+	mutex_unlock(&system_transition_mutex);
 }
 
 #ifdef CONFIG_SUSPEND
@@ -322,6 +442,13 @@ void hibernation_backstop_disarm(void)
 
 	if (backstop)
 		backstop->disarm();
+}
+
+/* No image was restored at boot: end the boot loader's backstop for good. */
+static void hibernation_boot_backstop_end(void)
+{
+	WRITE_ONCE(hibernate_boot_backstop_ended, true);
+	hibernation_backstop_disarm();
 }
 
 static bool hibernation_platform_blocked(void)
@@ -1394,9 +1521,23 @@ static int software_resume(void)
 	pm_pr_dbg("Looking for hibernation image.\n");
 
 	mutex_lock(&system_transition_mutex);
+	/*
+	 * This attempt decides from here on. Its end lets the devices go that
+	 * waited: hibernate_resume_wait() must not do that in the middle of it.
+	 */
+	cancel_delayed_work_sync(&hibernate_resume_wait_work);
+	hibernate_set_resume_pending();
 	error = swsusp_check(true);
 	if (error)
 		goto Unlock;
+
+	/* The check has taken the signature off, so no later boot restores it either. */
+	if (hibernate_resume_too_late) {
+		pr_err("the image is not restored: the devices that waited for it have started\n");
+		swsusp_close();
+		error = -ETIMEDOUT;
+		goto Unlock;
+	}
 
 	/*
 	 * Check if the hibernation image is compressed. If so, query for
@@ -1424,8 +1565,10 @@ static int software_resume(void)
 	pr_info("resume from hibernation\n");
 	pm_prepare_console();
 	error = pm_notifier_call_chain_robust(PM_RESTORE_PREPARE, PM_POST_RESTORE);
-	if (error)
+	if (error) {
+		swsusp_close();
 		goto Restore;
+	}
 
 	filesystems_freeze(filesystem_freeze_enabled);
 
@@ -1454,9 +1597,16 @@ static int software_resume(void)
 	hibernate_release();
 	/* For success case, the suspend path will release the lock */
  Unlock:
+	/*
+	 * No image was restored, so this boot goes on. A backstop the boot
+	 * loader left running across the hand-off for a possible resume
+	 * (adopted by the watchdog driver) has nothing left to guard.
+	 */
+	hibernation_boot_backstop_end();
+	/* Under the lock: the flag belongs to the next attempt after it. */
+	hibernate_clear_resume_pending();
 	mutex_unlock(&system_transition_mutex);
 	pm_pr_dbg("Hibernation image not present or could not be loaded.\n");
-	hibernate_clear_resume_pending();
 	return error;
  Close_Finish:
 	swsusp_close();
@@ -1484,6 +1634,7 @@ static int __init software_resume_initcall(void)
 	 * If the user said "noresume".. bail out early.
 	 */
 	if (noresume || !hibernation_available()) {
+		hibernation_boot_backstop_end();
 		hibernate_clear_resume_pending();
 		return 0;
 	}
@@ -1491,8 +1642,24 @@ static int __init software_resume_initcall(void)
 	if (!swsusp_resume_device) {
 		int error = find_resume_device();
 
-		if (error)
+		/*
+		 * Nothing to resume from yet. A later write to
+		 * /sys/power/resume may still restore an image, and
+		 * hibernation_restore() arms its own backstop then: end the
+		 * one the boot loader left for this boot, also for a watchdog
+		 * that probes later (pm_hibernate_backstop_pending()). The
+		 * drivers wait on until init leaves the initramfs.
+		 */
+		if (error) {
+			hibernation_boot_backstop_end();
+			if (!pm_hibernate_resume_pending())
+				return error;
+			pr_info("resume device %s not found; some devices wait until the initramfs is done with it\n",
+				resume_file);
+			hibernate_resume_deadline = jiffies + (unsigned long)resume_timeout * HZ;
+			schedule_delayed_work(&hibernate_resume_wait_work, HZ);
 			return error;
+		}
 	}
 
 	return software_resume();
@@ -1681,7 +1848,6 @@ static ssize_t resume_store(struct kobject *kobj, struct kobj_attribute *attr,
 	pm_pr_dbg("Configured hibernation resume from disk to %u\n",
 		  swsusp_resume_device);
 	noresume = 0;
-	hibernate_set_resume_pending();
 	software_resume();
 	return n;
 }
@@ -1840,6 +2006,15 @@ static int __init resumedelay_setup(char *str)
 	return 1;
 }
 
+static int __init resumetimeout_setup(char *str)
+{
+	int rc = kstrtouint(str, 0, &resume_timeout);
+
+	if (rc)
+		pr_warn("resumetimeout: bad option string '%s'\n", str);
+	return 1;
+}
+
 static int __init nohibernate_setup(char *str)
 {
 	noresume = 1;
@@ -1909,6 +2084,7 @@ __setup("resume=", resume_setup);
 __setup("hibernate=", hibernate_setup);
 __setup("resumewait", resumewait_setup);
 __setup("resumedelay=", resumedelay_setup);
+__setup("resumetimeout=", resumetimeout_setup);
 __setup("nohibernate", nohibernate_setup);
 
 #if IS_ENABLED(CONFIG_PM_HIBERNATE_KUNIT_TEST)

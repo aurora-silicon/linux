@@ -72,12 +72,14 @@ struct apple_smc_key_info {
  * @APPLE_SMC_INITIALIZED: SMC is initialized and ready to use
  * @APPLE_SMC_ERROR_NO_SHMEM: Shared memory could not be initialized during boot
  * @APPLE_SMC_ERROR_CRASHED: SMC has crashed
+ * @APPLE_SMC_QUIESCED: SMC quiesced for a hibernation image; no command until a new session
  */
 enum apple_smc_boot_stage {
 	APPLE_SMC_BOOTING,
 	APPLE_SMC_INITIALIZED,
 	APPLE_SMC_ERROR_NO_SHMEM,
-	APPLE_SMC_ERROR_CRASHED
+	APPLE_SMC_ERROR_CRASHED,
+	APPLE_SMC_QUIESCED
 };
 
 struct apple_smc_wake_reason;
