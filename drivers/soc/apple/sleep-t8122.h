@@ -1502,24 +1502,24 @@ static void t8122_port_start(void __iomem *port)
 }
 
 /*
- * TEST ONLY: the lane's clock handshake from the start. A clock 1 acknowledge left over from
- * before the sleep is answered with its request first, then both requests go and both
- * acknowledges have to follow before clock 0 is asked for again. The lane stays in reset.
+ * A sleep that ends within about two seconds can leave the lane's clock 1 acknowledge
+ * standing, without a request. Clock 0 is then never acknowledged again. Asking for both
+ * clocks once, with the lane in reset, and taking both requests back clears that.
  */
-static int t8122_port0_clock_again(void __iomem *phy)
+static void t8122_lane_clock_clear(void __iomem *phy)
 {
 	const u32 req = APCIE_PHY_CTRL_CLK0REQ | APCIE_PHY_CTRL_CLK1REQ;
-	const u32 ack = APCIE_PHY_CTRL_CLK0ACK | APCIE_PHY_CTRL_CLK1ACK;
 	u32 val;
 
-	writel(readl(phy) | APCIE_PHY_CTRL_RESET, phy);
-	writel(readl(phy) | APCIE_PHY_CTRL_CLK1REQ, phy);
+	if (!phy)
+		return;
+	val = readl(phy);
+	if ((val & (req | APCIE_PHY_CTRL_CLK1ACK)) != APCIE_PHY_CTRL_CLK1ACK)
+		return;
+	writel(val | APCIE_PHY_CTRL_RESET, phy);
+	writel(readl(phy) | req, phy);
 	readl_poll_timeout_atomic(phy, val, val & APCIE_PHY_CTRL_CLK0ACK, 1, 1000);
-	sleep_apcie_diag.lane_both = val;
 	writel(readl(phy) & ~req, phy);
-	readl_poll_timeout_atomic(phy, val, !(val & ack), 1, 1000);
-	sleep_apcie_diag.lane_idle = val;
-	return sleep_apcie_phy_clock(phy);
 }
 
 static int t8122_port0_wake(struct apple_sleep *s)
@@ -1551,13 +1551,9 @@ static int t8122_port0_wake(struct apple_sleep *s)
 	sleep_apcie_diag.lane_both = 0;
 	sleep_apcie_diag.lane_idle = 0;
 	sleep_apcie_diag.lane_fail = 0;
+	t8122_lane_clock_clear(t8122.apcie_port[0].phy);
 	ret = sleep_apcie_port_clock(port, t8122.apcie_port[0].phy);
 	sleep_apcie_diag.first = ret;
-	if (ret) {
-		sleep_apcie_diag.lane_fail = readl(t8122.apcie_port[0].phy);
-		sleep_apcie_diag.step = "port 0 clock, again";
-		ret = t8122_port0_clock_again(t8122.apcie_port[0].phy);
-	}
 	return ret;
 }
 
