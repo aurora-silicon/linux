@@ -318,5 +318,23 @@ class Lint(unittest.TestCase):
         self.assertNotIn('::error', summary.read_text())
 
 
+class CheckoutScripts(unittest.TestCase):
+    def test_dt_style_scripts_are_executable(self):
+        # make dt_style_selftest executes run.sh directly, and run.sh
+        # executes dt-check-style directly. Invoking the checker through
+        # Python in the lint test cannot catch a lost executable bit.
+        paths = ['scripts/dtc/dt-check-style', 'scripts/dtc/dt-style-selftest/run.sh']
+        staged = subprocess.run(['git', 'ls-files', '--stage', '--', *paths],
+                                cwd=LINT.parents[2], check=True,
+                                capture_output=True, text=True).stdout.splitlines()
+        modes = {}
+        for line in staged:
+            meta, path = line.split('\t', 1)
+            mode, _, stage = meta.split()
+            self.assertEqual(stage, '0', path)
+            modes[path] = mode
+        self.assertEqual(modes, {path: '100755' for path in paths})
+
+
 if __name__ == '__main__':
     unittest.main()
