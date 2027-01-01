@@ -775,6 +775,20 @@ err_put_dma:
 	return ret;
 }
 
+/* The stream's runtime PM reference, if it holds one, is now the caller's to put */
+static bool dcpaud_take_pm(struct snd_pcm_substream *substream)
+{
+	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
+	bool held;
+
+	snd_pcm_stream_lock_irq(substream);
+	held = cpriv->pm_held;
+	cpriv->pm_held = false;
+	snd_pcm_stream_unlock_irq(substream);
+
+	return held;
+}
+
 static int dcp_pcm_close(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
@@ -795,6 +809,9 @@ static int dcp_pcm_close(struct snd_pcm_substream *substream)
 		return 0;
 
 	ret = snd_dmaengine_pcm_close(substream);
+	/* A START that fails in a group of linked streams gets no sync_stop. */
+	if (dcpaud_take_pm(substream))
+		pm_runtime_put_autosuspend(dcpaud->dev);
 	if (!dcpaud_native_link(dcpaud)) {
 		dcpaud_release_dma(dcpaud);
 		dcp_audio_dma_put(dcp_dev);
@@ -1107,26 +1124,6 @@ static int dcp_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 	return 0;
 }
 
-/* The stream's runtime PM reference, if it holds one, is now the caller's to put */
-static bool dcpaud_take_pm(struct snd_pcm_substream *substream)
-{
-	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
-	bool held;
-
-	snd_pcm_stream_lock_irq(substream);
-	held = cpriv->pm_held;
-	cpriv->pm_held = false;
-	snd_pcm_stream_unlock_irq(substream);
-
-	return held;
-}
-
-static void dcpaud_put_pm(struct dcp_audio *dcpaud)
-{
-	pm_runtime_mark_last_busy(dcpaud->dev);
-	pm_runtime_put_autosuspend(dcpaud->dev);
-}
-
 /*
  * ALSA calls this once a stream has stopped (STOP, SUSPEND, or the STOP that
  * undoes a failed START), outside the stream lock, before the next
@@ -1139,6 +1136,7 @@ static void dcpaud_put_pm(struct dcp_audio *dcpaud)
  */
 static int dcp_pcm_sync_stop(struct snd_pcm_substream *substream)
 {
+	struct dcp_audio *dcpaud = substream->pcm->private_data;
 	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
 
 	cancel_delayed_work_sync(&cpriv->void_work);
@@ -1146,7 +1144,7 @@ static int dcp_pcm_sync_stop(struct snd_pcm_substream *substream)
 		snd_dmaengine_pcm_sync_stop(substream);
 
 	if (dcpaud_take_pm(substream))
-		dcpaud_put_pm(substream->pcm->private_data);
+		pm_runtime_put_autosuspend(dcpaud->dev);
 
 	return 0;
 }
@@ -1449,10 +1447,6 @@ static int dcp_pcm_native_close(struct snd_pcm_substream *substream)
 	bool had_dma = !!substream->runtime->private_data;
 	int ret = dcp_pcm_close(substream);
 	bool held;
-
-	/* A START that fails in a group of linked streams gets no sync_stop. */
-	if (dcpaud_take_pm(substream))
-		dcpaud_put_pm(dcpaud);
 
 	/*
 	 * A held link keeps its service open. Closing the PCM terminated the
@@ -1830,7 +1824,7 @@ static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 		if (ret)
 			dmaengine_synchronize(dcpaud->chan);
 		if (held)
-			dcpaud_put_pm(dcpaud);
+			pm_runtime_put_autosuspend(dcpaud->dev);
 		return 0;
 	}
 
@@ -1841,7 +1835,7 @@ static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 	scoped_guard(mutex, &dcpaud->link_lock)
 		dcpaud_link_teardown(dcpaud);
 	if (held)
-		dcpaud_put_pm(dcpaud);
+		pm_runtime_put_autosuspend(dcpaud->dev);
 
 	return ret;
 }
