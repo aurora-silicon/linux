@@ -103,14 +103,6 @@
 #define RTL_CFG_NO_GBIT	1
 #define RTL_CFG_MULTI_TX	2
 
-/* write/read MMIO register */
-#define RTL_W8(tp, reg, val8)	writeb((val8), tp->mmio_addr + (reg))
-#define RTL_W16(tp, reg, val16)	writew((val16), tp->mmio_addr + (reg))
-#define RTL_W32(tp, reg, val32)	writel((val32), tp->mmio_addr + (reg))
-#define RTL_R8(tp, reg)		readb(tp->mmio_addr + (reg))
-#define RTL_R16(tp, reg)		readw(tp->mmio_addr + (reg))
-#define RTL_R32(tp, reg)		readl(tp->mmio_addr + (reg))
-
 #define JUMBO_4K	(4 * SZ_1K - VLAN_ETH_HLEN - ETH_FCS_LEN)
 #define JUMBO_6K	(6 * SZ_1K - VLAN_ETH_HLEN - ETH_FCS_LEN)
 #define JUMBO_7K	(7 * SZ_1K - VLAN_ETH_HLEN - ETH_FCS_LEN)
@@ -1005,6 +997,46 @@ static inline struct device *tp_to_dev(struct rtl8169_private *tp)
 	return &tp->pci_dev->dev;
 }
 
+/* Unplugged, or its link didn't come back after a sleep */
+static inline bool rtl_chip_is_gone(struct rtl8169_private *tp)
+{
+	return unlikely(pci_dev_is_disconnected(tp->pci_dev));
+}
+
+/* write/read MMIO register. A chip that is gone is left alone and reads as all ones. */
+static inline void RTL_W8(struct rtl8169_private *tp, int reg, u8 val)
+{
+	if (!rtl_chip_is_gone(tp))
+		writeb(val, tp->mmio_addr + reg);
+}
+
+static inline void RTL_W16(struct rtl8169_private *tp, int reg, u16 val)
+{
+	if (!rtl_chip_is_gone(tp))
+		writew(val, tp->mmio_addr + reg);
+}
+
+static inline void RTL_W32(struct rtl8169_private *tp, int reg, u32 val)
+{
+	if (!rtl_chip_is_gone(tp))
+		writel(val, tp->mmio_addr + reg);
+}
+
+static inline u8 RTL_R8(struct rtl8169_private *tp, int reg)
+{
+	return rtl_chip_is_gone(tp) ? U8_MAX : readb(tp->mmio_addr + reg);
+}
+
+static inline u16 RTL_R16(struct rtl8169_private *tp, int reg)
+{
+	return rtl_chip_is_gone(tp) ? U16_MAX : readw(tp->mmio_addr + reg);
+}
+
+static inline u32 RTL_R32(struct rtl8169_private *tp, int reg)
+{
+	return rtl_chip_is_gone(tp) ? U32_MAX : readl(tp->mmio_addr + reg);
+}
+
 static void rtl_lock_config_regs(struct rtl8169_private *tp)
 {
 	RTL_W8(tp, Cfg9346, Cfg9346_Lock);
@@ -1089,7 +1121,12 @@ static bool rtl_loop_wait(struct rtl8169_private *tp, const struct rtl_cond *c,
 	int i;
 
 	for (i = 0; i < n; i++) {
-		if (c->check(tp) == high)
+		bool met = c->check(tp) == high;
+
+		/* All ones from a chip that is gone are no answer */
+		if (rtl_chip_is_gone(tp))
+			return false;
+		if (met)
 			return true;
 		fsleep(usecs);
 	}
@@ -2224,6 +2261,9 @@ static void rtl8169_get_regs(struct net_device *dev, struct ethtool_regs *regs,
 	u32 __iomem *data = tp->mmio_addr;
 	u32 *dw = p;
 	int i;
+
+	if (rtl_chip_is_gone(tp))
+		return;
 
 	for (i = 0; i < R8169_REGS_SIZE; i += 4)
 		memcpy_fromio(dw++, data++, 4);
