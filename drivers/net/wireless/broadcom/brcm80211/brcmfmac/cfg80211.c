@@ -3543,13 +3543,17 @@ brcmf_cfg80211_get_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 {
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
 	struct key_params params;
-	struct brcmf_if *ifp = netdev_priv(wdev->netdev);
-	struct brcmf_cfg80211_profile *profile = &ifp->vif->profile;
 	struct brcmf_pub *drvr = cfg->pub;
 	struct brcmf_cfg80211_security *sec;
+	struct brcmf_if *ifp;
 	s32 wsec;
 	s32 err = 0;
 
+	/* A P2P device has no network interface and no keys */
+	if (!wdev->netdev)
+		return -EOPNOTSUPP;
+
+	ifp = netdev_priv(wdev->netdev);
 	brcmf_dbg(TRACE, "Enter\n");
 	brcmf_dbg(CONN, "key index (%d)\n", key_idx);
 	if (!check_vif_up(ifp->vif))
@@ -3565,7 +3569,7 @@ brcmf_cfg80211_get_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 		goto done;
 	}
 	if (wsec & WEP_ENABLED) {
-		sec = &profile->sec;
+		sec = &ifp->vif->profile.sec;
 		if (sec->cipher_pairwise & WLAN_CIPHER_SUITE_WEP40) {
 			params.cipher = WLAN_CIPHER_SUITE_WEP40;
 			brcmf_dbg(CONN, "WLAN_CIPHER_SUITE_WEP40\n");
@@ -12125,6 +12129,28 @@ static void brcmf_alloc_ie_with_ssid_test(struct kunit *test)
 	kfree(patched);
 }
 
+static void brcmf_get_key_no_netdev_test(struct kunit *test)
+{
+	struct wireless_dev wdev = { .iftype = NL80211_IFTYPE_P2P_DEVICE };
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_pub *drvr;
+	struct wiphy *wiphy;
+
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(*drvr), GFP_KERNEL);
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	drvr = wiphy_priv(wiphy);
+	drvr->config = cfg;
+	cfg->pub = drvr;
+
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_get_key(wiphy, &wdev, -1, 0,
+					       NL80211_KEYTYPE_GROUP, NULL,
+					       NULL, NULL),
+			-EOPNOTSUPP);
+}
+
 static struct kunit_case brcmf_ie_parse_cases[] = {
 	KUNIT_CASE(brcmf_rsn_mfp_pmkid_overflow_test),
 	KUNIT_CASE(brcmf_parse_vndr_ies_bounds_test),
@@ -12133,6 +12159,7 @@ static struct kunit_case brcmf_ie_parse_cases[] = {
 	KUNIT_CASE(brcmf_wowl_nd_results_version_test),
 	KUNIT_CASE(brcmf_owe_akm_rejected_test),
 	KUNIT_CASE(brcmf_alloc_ie_with_ssid_test),
+	KUNIT_CASE(brcmf_get_key_no_netdev_test),
 	{}
 };
 
