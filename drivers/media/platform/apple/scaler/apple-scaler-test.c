@@ -4612,17 +4612,28 @@ static void asc_test_msr23_live_selection(struct kunit *test)
 	};
 	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
 
-	/* A rectangle past the picture is cut to it, up to the largest values. */
+	/* A rectangle past the picture is cut to it when unconstrained, or -ERANGE with LE. */
 	s.r = (struct v4l2_rect){ 0, 0, U32_MAX, U32_MAX };
 	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
 	KUNIT_EXPECT_EQ(test, s.r.width, 1920U);
 	KUNIT_EXPECT_EQ(test, s.r.height, 1080U);
 	s.flags = V4L2_SEL_FLAG_LE;
 	s.r = (struct v4l2_rect){ S32_MAX, S32_MAX, 640, 480 };
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
+	KUNIT_EXPECT_EQ(test, s.r.left, S32_MAX);
+	KUNIT_EXPECT_EQ(test, s.r.top, S32_MAX);
+	KUNIT_EXPECT_EQ(test, s.r.width, 640U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 480U);
+	KUNIT_EXPECT_EQ(test, asc_kunit_g_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 0);
+	KUNIT_EXPECT_EQ(test, s.r.top, 0);
+	KUNIT_EXPECT_EQ(test, s.r.width, 1920U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 1080U);
+	s.flags = 0;
+	s.r = (struct v4l2_rect){ S32_MAX, S32_MAX, 640, 480 };
 	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
 	KUNIT_EXPECT_EQ(test, s.r.left, 1920 - 640);
 	KUNIT_EXPECT_EQ(test, s.r.top, 1080 - 480);
-	s.flags = 0;
 	s.r = (struct v4l2_rect){ 0, 0, 1920, 1080 };
 	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
 
@@ -6260,13 +6271,45 @@ static void asc_test_mmio_stride_nv24_image_and_sel_flags(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s.r.width, 30U);
 	KUNIT_EXPECT_EQ(test, s.r.height, 26U);
 
-	/* LE with overlap narrower than min size or zero length falls back cleanly. */
+	/* LE rejects sub-min overlap, zero length, or disjoint rects without mutating state. */
 	s.flags = V4L2_SEL_FLAG_LE;
 	s.r = (struct v4l2_rect){ 55, 0, 20, 0 };
-	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
-	KUNIT_EXPECT_EQ(test, s.r.left, 48);
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
+	KUNIT_EXPECT_EQ(test, s.r.left, 55);
 	KUNIT_EXPECT_EQ(test, s.r.top, 0);
-	KUNIT_EXPECT_EQ(test, s.r.width, 16U);
+	KUNIT_EXPECT_EQ(test, s.r.width, 20U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 0U);
+	s.r = (struct v4l2_rect){ 70, 10, 32, 32 };
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
+	KUNIT_EXPECT_EQ(test, s.r.left, 70);
+	s.r = (struct v4l2_rect){ -40, 0, 32, 32 };
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
+	KUNIT_EXPECT_EQ(test, s.r.left, -40);
+	s.r = (struct v4l2_rect){ 10, 10, 14, 32 };
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
+	KUNIT_EXPECT_EQ(test, s.r.width, 14U);
+	KUNIT_EXPECT_EQ(test, asc_kunit_g_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 0);
+	KUNIT_EXPECT_EQ(test, s.r.top, 0);
+	KUNIT_EXPECT_EQ(test, s.r.width, 30U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 26U);
+
+	/* LE with extreme signed bounds still clips cleanly when the whole picture fits inside. */
+	s.flags = V4L2_SEL_FLAG_LE;
+	s.r = (struct v4l2_rect){ S32_MIN, S32_MIN, U32_MAX, U32_MAX };
+	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 0);
+	KUNIT_EXPECT_EQ(test, s.r.top, 0);
+	KUNIT_EXPECT_EQ(test, s.r.width, 64U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 64U);
+
+	/* Unconstrained requests may still be clamped freely to the picture. */
+	s.flags = 0;
+	s.r = (struct v4l2_rect){ 55, 0, 20, 0 };
+	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 44);
+	KUNIT_EXPECT_EQ(test, s.r.top, 0);
+	KUNIT_EXPECT_EQ(test, s.r.width, 20U);
 	KUNIT_EXPECT_EQ(test, s.r.height, 16U);
 
 	s.flags = V4L2_SEL_FLAG_GE;
@@ -6277,6 +6320,34 @@ static void asc_test_mmio_stride_nv24_image_and_sel_flags(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s.r.width, 34U);
 	KUNIT_EXPECT_EQ(test, s.r.height, 34U);
 
+	/* GE near right/bottom edge expands inward to min size while still enclosing request. */
+	s.r = (struct v4l2_rect){ 49, 49, 15, 15 };
+	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 48);
+	KUNIT_EXPECT_EQ(test, s.r.top, 48);
+	KUNIT_EXPECT_EQ(test, s.r.width, 16U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 16U);
+
+	/* GE rejects requests extending outside the picture without mutating state. */
+	s.r = (struct v4l2_rect){ 10, 10, 60, 60 };
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
+	KUNIT_EXPECT_EQ(test, s.r.left, 10);
+	KUNIT_EXPECT_EQ(test, s.r.width, 60U);
+	s.r = (struct v4l2_rect){ -1, 0, 32, 32 };
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
+	KUNIT_EXPECT_EQ(test, s.r.left, -1);
+	s.r = (struct v4l2_rect){ 0, 0, U32_MAX, 32 };
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
+	KUNIT_EXPECT_EQ(test, s.r.width, U32_MAX);
+	s.r = (struct v4l2_rect){ 65, 0, 0, 16 };
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
+	KUNIT_EXPECT_EQ(test, s.r.left, 65);
+	KUNIT_EXPECT_EQ(test, asc_kunit_g_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 48);
+	KUNIT_EXPECT_EQ(test, s.r.top, 48);
+	KUNIT_EXPECT_EQ(test, s.r.width, 16U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 16U);
+
 	s.flags = V4L2_SEL_FLAG_LE | V4L2_SEL_FLAG_GE;
 	s.r = (struct v4l2_rect){ 1, 1, 31, 31 };
 	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
@@ -6284,8 +6355,16 @@ static void asc_test_mmio_stride_nv24_image_and_sel_flags(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
 	s.r = (struct v4l2_rect){ -1, 0, 32, 32 };
 	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
+	s.r = (struct v4l2_rect){ 0, 0, 14, 16 };
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -ERANGE);
+	KUNIT_EXPECT_EQ(test, asc_kunit_g_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 48);
+	KUNIT_EXPECT_EQ(test, s.r.top, 48);
+	KUNIT_EXPECT_EQ(test, s.r.width, 16U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 16U);
 
 	/* Exact aligned rect with LE|GE succeeds. */
+	s.flags = V4L2_SEL_FLAG_LE | V4L2_SEL_FLAG_GE;
 	s.r = (struct v4l2_rect){ 2, 2, 32, 32 };
 	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
 	KUNIT_EXPECT_EQ(test, s.r.left, 2);

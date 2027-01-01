@@ -1185,9 +1185,9 @@ static int asc_mmio_sel_ok(struct apple_scaler_ctx *ctx,
 	return 0;
 }
 
-static void asc_align_sel_axis(s32 req_start, u32 req_len, u32 bound,
-			       u32 min_sz, u32 align, bool le,
-			       s32 *out_start, u32 *out_len)
+static int asc_align_sel_axis(s32 req_start, u32 req_len, u32 bound,
+			      u32 min_sz, u32 align, bool le,
+			      s32 *out_start, u32 *out_len)
 {
 	u32 start, end, len, min_aligned = ALIGN(min_sz, align);
 
@@ -1197,31 +1197,18 @@ static void asc_align_sel_axis(s32 req_start, u32 req_len, u32 bound,
 
 		/*
 		 * Clip [req_start, req_start + req_len] to [0, bound] before
-		 * aligning inward so V4L2_SEL_FLAG_LE stays within both bounds
-		 * whenever a valid aligned sub-rectangle fits in the overlap.
+		 * aligning inward so V4L2_SEL_FLAG_LE stays within both bounds,
+		 * and reject requests where no valid aligned sub-rectangle fits.
 		 */
-		if (req_s < bound && req_e > 0) {
-			u32 clip_s = req_s < 0 ? 0 : (u32)req_s;
-			u32 clip_e = req_e > bound ? bound : (u32)req_e;
-
-			start = ALIGN(clip_s, align);
-			end = ALIGN_DOWN(clip_e, align);
-			if (end > start && end - start >= min_aligned) {
-				*out_start = (s32)start;
-				*out_len = end - start;
-				return;
-			}
-			len = min_aligned;
-			start = ALIGN_DOWN(min(start, bound - len), align);
-			*out_start = (s32)start;
-			*out_len = len;
-			return;
-		}
-		len = ALIGN_DOWN(clamp_t(u32, req_len, min_aligned, bound), align);
-		start = req_s >= bound ? ALIGN_DOWN(bound - len, align) : 0;
+		if (req_s >= bound || req_e <= 0)
+			return -ERANGE;
+		start = ALIGN(req_s < 0 ? 0 : (u32)req_s, align);
+		end = ALIGN_DOWN(req_e > bound ? bound : (u32)req_e, align);
+		if (end <= start || end - start < min_aligned)
+			return -ERANGE;
 		*out_start = (s32)start;
-		*out_len = len;
-		return;
+		*out_len = end - start;
+		return 0;
 	}
 
 	if (req_start < 0)
@@ -1244,6 +1231,15 @@ static void asc_align_sel_axis(s32 req_start, u32 req_len, u32 bound,
 
 	*out_start = (s32)start;
 	*out_len = len;
+	return 0;
+}
+
+static bool asc_rect_inside(const struct v4l2_rect *inner,
+			    const struct v4l2_rect *outer)
+{
+	return inner->left >= outer->left && inner->top >= outer->top &&
+	       (s64)inner->left + inner->width <= (s64)outer->left + outer->width &&
+	       (s64)inner->top + inner->height <= (s64)outer->top + outer->height;
 }
 
 static int asc_s_selection_ctx(struct apple_scaler_ctx *ctx, struct v4l2_selection *s)
@@ -1256,21 +1252,21 @@ static int asc_s_selection_ctx(struct apple_scaler_ctx *ctx, struct v4l2_selecti
 	u32 align_x = fw || !f ? 2 : f->hsub;
 	u32 align_y = fw || !f ? 2 : f->vsub;
 	struct v4l2_rect r;
-	bool le, exact, streaming;
+	bool le, streaming;
 
 	if (out ? s->target != V4L2_SEL_TGT_CROP :
 		  (s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE || s->target != V4L2_SEL_TGT_COMPOSE))
 		return -EINVAL;
 	/* round outwards, or inwards when only V4L2_SEL_FLAG_LE is set */
 	le = (s->flags & (V4L2_SEL_FLAG_LE | V4L2_SEL_FLAG_GE)) == V4L2_SEL_FLAG_LE;
-	exact = (s->flags & (V4L2_SEL_FLAG_LE | V4L2_SEL_FLAG_GE)) ==
-		(V4L2_SEL_FLAG_LE | V4L2_SEL_FLAG_GE);
-	asc_align_sel_axis(s->r.left, s->r.width, pix->width, min_sz, align_x, le,
-			   &r.left, &r.width);
-	asc_align_sel_axis(s->r.top, s->r.height, pix->height, min_sz, align_y, le,
-			   &r.top, &r.height);
-	if (exact && (r.left != s->r.left || r.top != s->r.top ||
-		      r.width != s->r.width || r.height != s->r.height))
+	if (asc_align_sel_axis(s->r.left, s->r.width, pix->width, min_sz, align_x, le,
+			       &r.left, &r.width) ||
+	    asc_align_sel_axis(s->r.top, s->r.height, pix->height, min_sz, align_y, le,
+			       &r.top, &r.height))
+		return -ERANGE;
+	if ((s->flags & V4L2_SEL_FLAG_LE) && !asc_rect_inside(&r, &s->r))
+		return -ERANGE;
+	if ((s->flags & V4L2_SEL_FLAG_GE) && !asc_rect_inside(&s->r, &r))
 		return -ERANGE;
 	streaming = vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
 		    vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
