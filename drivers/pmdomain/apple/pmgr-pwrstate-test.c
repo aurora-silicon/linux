@@ -2704,9 +2704,11 @@ static void pmgr_ps_t6000_idle_bridge_auto_gate_test(struct kunit *test)
 
 	/* .complete wakes an auto-gated domain (even with BUSY set), tunes, and restores. */
 	r->auto_gated = true;
+	r->parent_reads = 1;
 	r->val = FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) |
 		 APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_BUSY;
 	apple_pmgr_ps_complete(ps->dev);
+	KUNIT_EXPECT_EQ(test, r->parent_reads, 0U);
 	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)], 0x40a10001U);
 	KUNIT_EXPECT_NE(test, r->val & APPLE_PMGR_AUTO_ENABLE, 0U);
 
