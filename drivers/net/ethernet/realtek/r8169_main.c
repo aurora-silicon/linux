@@ -6534,7 +6534,9 @@ static int rtl_open(struct net_device *dev)
 	struct pci_dev *pdev = tp->pci_dev;
 	int retval;
 
-	pm_runtime_get_sync(&pdev->dev);
+	retval = pm_runtime_resume_and_get(&pdev->dev);
+	if (retval < 0)
+		return retval;
 
 	retval = rtl8169_alloc_desc(tp);
 	if (retval < 0)
@@ -6639,10 +6641,8 @@ static void rtl8169_net_suspend(struct rtl8169_private *tp)
 		rtl8169_down(tp);
 }
 
-static int rtl8169_runtime_resume(struct device *dev)
+static void rtl8169_net_resume(struct rtl8169_private *tp)
 {
-	struct rtl8169_private *tp = dev_get_drvdata(dev);
-
 	rtl_rar_set(tp, tp->dev->dev_addr);
 	__rtl8169_set_wol(tp, tp->saved_wolopts);
 
@@ -6650,6 +6650,17 @@ static int rtl8169_runtime_resume(struct device *dev)
 		rtl8169_up(tp);
 
 	netif_device_attach(tp->dev);
+}
+
+static int rtl8169_runtime_resume(struct device *dev)
+{
+	struct rtl8169_private *tp = dev_get_drvdata(dev);
+
+	/* A missing chip stays down and the netdev detached, as the suspend left them */
+	if (!pci_device_is_present(tp->pci_dev))
+		return -ENODEV;
+
+	rtl8169_net_resume(tp);
 
 	return 0;
 }
@@ -6674,13 +6685,23 @@ static int rtl8169_resume(struct device *device)
 	if (!device_may_wakeup(tp_to_dev(tp)))
 		clk_prepare_enable(tp->clk);
 
+	if (!pci_device_is_present(tp->pci_dev))
+		return -ENODEV;
+
+	/* A chip that was missing before the sleep is still suspended for runtime PM */
+	pm_runtime_disable(device);
+	pm_runtime_set_active(device);
+	pm_runtime_enable(device);
+
 	/* Some chip versions may truncate packets without this initialization */
 	rtl_init_rxcfg(tp);
 
 	if (rtl_is_8116af(tp))
 		rtl_lowpower_hidden_functions(tp->pci_dev);
 
-	return rtl8169_runtime_resume(device);
+	rtl8169_net_resume(tp);
+
+	return 0;
 }
 
 static int rtl8169_runtime_suspend(struct device *device)
