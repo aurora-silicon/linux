@@ -1843,6 +1843,45 @@ bool iomfb_v27_idle_cache_modes_eligible(const struct drm_display_mode *mode,
 	       src_rect->h == dst_rect->h;
 }
 
+/*
+ * The firmware fills the cache surface with the blended frame, after scaling:
+ * it has the size of the panel timing, whatever the size of the framebuffer.
+ * Turn a frame that fills a scaled mode into the surface and rectangles a
+ * native frame of that timing has.
+ */
+static bool iomfb_v27_idle_scaled_frame(const struct drm_display_mode *mode,
+					const struct drm_display_mode *phys,
+					u32 expected_dst_y,
+					struct dcp_surface *surf,
+					struct dcp_rect *src_rect,
+					struct dcp_rect *dst_rect)
+{
+	const struct dcp_rect panel = {
+		.y = expected_dst_y,
+		.w = phys->hdisplay,
+		.h = phys->vdisplay,
+	};
+
+	if (!panel.w || !panel.h ||
+	    (mode->hdisplay == panel.w && mode->vdisplay == panel.h))
+		return false;
+	if (surf->width != mode->hdisplay || surf->height != mode->vdisplay ||
+	    src_rect->x || src_rect->y ||
+	    src_rect->w != mode->hdisplay || src_rect->h != mode->vdisplay)
+		return false;
+	/* A mode of another shape has borders, which are part of the frame. */
+	if (dst_rect->y < panel.y ||
+	    (u64)dst_rect->x + dst_rect->w > panel.w ||
+	    (u64)dst_rect->y + dst_rect->h > (u64)panel.y + panel.h)
+		return false;
+
+	surf->width = panel.w;
+	surf->height = panel.h;
+	*src_rect = (struct dcp_rect){ .w = panel.w, .h = panel.h };
+	*dst_rect = panel;
+	return true;
+}
+
 bool iomfb_v27_idle_cache_geom_eligible(const struct drm_crtc_state *crtc_state,
 					const struct dcp_surface *surf,
 					const struct dcp_rect *src_rect,
@@ -2278,19 +2317,21 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
 							&req->swap.dst_rect[0],
 							false);
 		} else if (req->swap.swap_enabled & BIT(0)) {
-			const struct dcp_rect *src = &req->swap.src_rect[0];
-			const struct dcp_rect *dst = &req->swap.dst_rect[0];
+			struct dcp_surface surf = req->surf[0].base;
+			struct dcp_rect src = req->swap.src_rect[0];
+			struct dcp_rect dst = req->swap.dst_rect[0];
 			u32 expected_dst_y =
 				iomfb_v27_idle_expected_dst_y(dcp, phys_mode);
 			bool valid = !req->surf_null[0] &&
 				     iomfb_v27_idle_cache_fb_eligible(primary_fb) &&
-				     iomfb_v27_idle_cache_modes_eligible(mode, phys_mode,
-									 &req->surf[0].base,
-									 src, dst,
-									 expected_dst_y);
+				     (iomfb_v27_idle_cache_modes_eligible(mode, phys_mode,
+									  &surf, &src, &dst,
+									  expected_dst_y) ||
+				      iomfb_v27_idle_scaled_frame(mode, phys_mode,
+								  expected_dst_y,
+								  &surf, &src, &dst));
 
-			iomfb_v27_idle_cache_on_present(dcp, &req->surf[0].base,
-							src, dst, valid);
+			iomfb_v27_idle_cache_on_present(dcp, &surf, &src, &dst, valid);
 		} else {
 			iomfb_v27_idle_cache_kick(dcp);
 		}
@@ -5520,7 +5561,8 @@ static void dcp_note_edid(struct apple_connector *connector, const struct drm_ed
  * before the first), the size of its mode list, the published EDID's maker, product and CRC,
  * and the mode. Printed once per connection and again when any of it changes, so that a
  * display that returns from a sleep with another link, list or mode shows in the log.
- * Only for a processor whose hardware description asks for it (T6050's external ones).
+ * Only for a processor whose hardware description asks for it (T6050's and T8152's external
+ * ones).
  */
 void dcp_link_report(struct apple_dcp *dcp, const struct drm_display_mode *mode)
 {
@@ -7834,6 +7876,14 @@ bool lookup_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode,
 	return true;
 }
 
+/* Does the firmware spread @mode over more than one engine? */
+bool dcp_mode_multi_pipe(struct apple_dcp *dcp, const struct drm_display_mode *mode)
+{
+	const struct dcp_display_mode *found = dcp_find_mode(dcp, mode);
+
+	return found && found->multi_pipe;
+}
+
 /* Two modes the DCP runs as one timing: paced rates of the same size. */
 bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old,
 		       const struct drm_display_mode *new)
@@ -7969,7 +8019,7 @@ static bool dcp_phys_mode_admissible(struct apple_dcp *dcp,
 	    drm_mode_vrefresh(&cand->mode) != (READ_ONCE(dcp->boot_rate) ?: 120))
 		return false;
 
-	if (dcp_peer_mode_limited_v27(dcp, cand->mode.clock))
+	if (dcp_peer_mode_limited_v27(dcp, cand->mode.clock, cand->multi_pipe))
 		return false;
 
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->num_firmware_clocks &&
@@ -8223,7 +8273,7 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 		 * leaves this display no pair; dcp_peer_limit_update_v27() has the
 		 * connector probed again when that changes.
 		 */
-		if (dcp_peer_mode_limited_v27(dcp, mode->clock))
+		if (dcp_peer_mode_limited_v27(dcp, mode->clock, dcp_mode->multi_pipe))
 			return MODE_CLOCK_HIGH;
 		if (dcp_mode_beyond_provider_clock(dcp, connector, mode) ||
 		    dcp_ext_mode_needs_unclocked_dsc(dcp, mode) ||

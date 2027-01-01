@@ -164,6 +164,36 @@ class Lint(unittest.TestCase):
                '#include <generated/oob.c>\n',
             'drivers/soc/apple/foo_test.c': CODE + '#include "foo.c"\n'}), [])
 
+    def test_unchanged_include_becomes_late(self):
+        old = '#include "table.inc"\n'
+        self.assertEqual(self.errors({C: CODE + old}, {C: old}),
+                         [f'{C}:2 text-include table.inc'])
+
+    def test_unchanged_include_leaves_test_block(self):
+        old = '#ifdef CONFIG_KUNIT\n#include "whole.c"\n#endif\n'
+        self.assertEqual(self.errors({C: '#include "whole.c"\n'}, {C: old}),
+                         [f'{C}:1 text-include whole.c'])
+
+    def test_pure_rename_out_of_a_test(self):
+        test = 'drivers/soc/apple/foo-test.c'
+        old = '#include "whole.c"\n' + CODE
+        self.assertEqual(self.errors({test: None, C: old}, {test: old}),
+                         [f'{C}:1 text-include whole.c'])
+
+    def test_pure_rename_into_a_test(self):
+        test = 'drivers/soc/apple/foo-test.c'
+        old = '#include "whole.c"\n' + CODE
+        self.assertEqual(self.errors({C: None, test: old}, {C: old}), [])
+
+    def test_unchanged_hit_is_not_reported_instead_of_new_duplicate(self):
+        old = '#include "whole.c"\n' + CODE
+        self.assertEqual(self.errors({C: old + '#include "whole.c"\n'}, {C: old}),
+                         [f'{C}:3 text-include whole.c'])
+
+    def test_line_shift_of_existing_hit_is_not_new(self):
+        old = '#include "whole.c"\n'
+        self.assertEqual(self.errors({C: CODE + old}, {C: old}), [])
+
     # driver-data
 
     def test_driver_data(self):
@@ -286,6 +316,24 @@ class Lint(unittest.TestCase):
         self.assertIn('::error file=drivers/a%2Cb.c,line=3::new symbol-get%3A apple_bar', out.stdout)
         self.assertIn('drivers/a,b.c:3: new symbol-get: apple_bar', summary.read_text())
         self.assertNotIn('::error', summary.read_text())
+
+
+class CheckoutScripts(unittest.TestCase):
+    def test_dt_style_scripts_are_executable(self):
+        # make dt_style_selftest executes run.sh directly, and run.sh
+        # executes dt-check-style directly. Invoking the checker through
+        # Python in the lint test cannot catch a lost executable bit.
+        paths = ['scripts/dtc/dt-check-style', 'scripts/dtc/dt-style-selftest/run.sh']
+        staged = subprocess.run(['git', 'ls-files', '--stage', '--', *paths],
+                                cwd=LINT.parents[2], check=True,
+                                capture_output=True, text=True).stdout.splitlines()
+        modes = {}
+        for line in staged:
+            meta, path = line.split('\t', 1)
+            mode, _, stage = meta.split()
+            self.assertEqual(stage, '0', path)
+            modes[path] = mode
+        self.assertEqual(modes, {path: '100755' for path in paths})
 
 
 if __name__ == '__main__':

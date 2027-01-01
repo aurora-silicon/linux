@@ -1709,6 +1709,37 @@ static void avd_h264_dblk_inst_test(struct kunit *test)
 	}
 }
 
+static void avd_h264_weight_offset_inst_test(struct kunit *test)
+{
+	static const u8 shifts[] = { 0, 2 };
+
+	for (unsigned int s = 0; s < ARRAY_SIZE(shifts); s++) {
+		u8 shift = shifts[s];
+
+		for (int off = -128; off <= 127; off++) {
+			u32 inst = avd_h264_weight_offset_inst(off, shift);
+			s16 expected = off * (1 << shift);
+
+			KUNIT_EXPECT_EQ_MSG(test, inst & GENMASK(31, 20),
+					    (u32)AVD_OP_OFFSETS,
+					    "off=%d shift=%u", off, shift);
+			KUNIT_EXPECT_EQ_MSG(test, (s16)(inst & 0xffff),
+					    expected,
+					    "off=%d shift=%u", off, shift);
+		}
+	}
+
+	/* Spot-check negative 10-bit fade offsets and clamp on huge shifts. */
+	KUNIT_EXPECT_EQ(test, avd_h264_weight_offset_inst(-16, 2),
+			(u32)(AVD_OP_OFFSETS | 0xffc0));
+	KUNIT_EXPECT_EQ(test, avd_h264_weight_offset_inst(-128, 2),
+			(u32)(AVD_OP_OFFSETS | 0xfe00));
+	KUNIT_EXPECT_EQ(test, avd_h264_weight_offset_inst(127, 2),
+			(u32)(AVD_OP_OFFSETS | 0x01fc));
+	KUNIT_EXPECT_EQ(test, avd_h264_weight_offset_inst(-1, 255),
+			(u32)(AVD_OP_OFFSETS | 0xff00));
+}
+
 static struct kunit_case avd_h264_test_cases[] = {
 	KUNIT_CASE(avd_scaling_flat_test),
 	KUNIT_CASE_PARAM(avd_slice_data_test, avd_slice_data_gen_params),
@@ -1731,6 +1762,7 @@ static struct kunit_case avd_h264_test_cases[] = {
 	KUNIT_CASE(avd_h264_bank_ownership_test),
 	KUNIT_CASE(avd_h264_slice_validation_test),
 	KUNIT_CASE(avd_h264_dblk_inst_test),
+	KUNIT_CASE(avd_h264_weight_offset_inst_test),
 	{}
 };
 

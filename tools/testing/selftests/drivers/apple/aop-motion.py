@@ -54,11 +54,9 @@ def main():
              const(motion, "PROP_RAW"), "type Write = (u32, u32);",
              array_const(motion, "STOP_COMPANIONS"),
              block(motion, "fn interval_us("), block(motion, "fn batch_us("),
-             "struct Batch { batch: std::sync::atomic::AtomicU32 }",
-             "impl Batch { fn companions(&self, hz: i32) -> [Write; 3] {",
-             "use std::sync::atomic::Ordering::Relaxed;",
+             "fn start_companions(batch: u32, hz: i32) -> [Write; 3] {",
              statement(block(motion, "fn start_reports("), "let companions = ["),
-             "companions } }",
+             "companions }",
              "mod calibration { use super::{Error, CalStatus, cal_status};",
              block(aop, "#[derive(Default)]\nenum Calibration"),
              block(aop, "impl Calibration"),
@@ -494,10 +492,23 @@ impl Svc {
 fn start(svc: &std::cell::RefCell<Svc>, companions: bool, interval: u32) -> Result<(), Error> {
     start_batch(svc, companions, interval, 1)
 }
+/// Only an enabled buffer gets its watermark, and not beside the free fall event.
+#[test]
+fn only_a_buffer_alone_is_batched() {
+    let mut s = Stream::<u32>::new();
+    assert_eq!(s.batch(25), 1);
+    s.buffer_on = true;
+    assert_eq!(s.batch(25), 25);
+    s.event_on = true;
+    assert_eq!(s.batch(25), 1);
+    s.buffer_on = false;
+    assert_eq!(s.batch(25), 1);
+}
+
 /// The same with `reports` gathered in the firmware.
 fn start_batch(svc: &std::cell::RefCell<Svc>, companions: bool, interval: u32,
                reports: u32) -> Result<(), Error> {
-    let start_companions = Batch { batch: reports.into() }.companions(1_000_000 / interval as i32);
+    let start_companions = start_companions(reports, 1_000_000 / interval as i32);
     let (on, off): (&[Write], &[Write]) = if companions {
         (&start_companions, &STOP_COMPANIONS)
     } else {

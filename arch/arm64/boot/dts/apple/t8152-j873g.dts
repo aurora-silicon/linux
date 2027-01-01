@@ -369,6 +369,7 @@
 			      <3 0x0de00000 0 0x120000>;
 			reg-names = "smc", "sram";
 			mboxes = <&smc_mbox>;
+			apple,notifications;
 
 			/* The SMC PMU's event names (J873g ADT, smc-pmu event_name-bitN) */
 			apple,wake-reasons = <0 12 13 40 41 42 43 48>;

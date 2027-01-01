@@ -635,6 +635,12 @@ struct apple_dcp_hw_data {
 	 */
 	bool afk_adopt_endpoints;
 	/*
+	 * iBoot leaves the processor asleep, and a boot stage that lit a display
+	 * may have woken it: probe sets @afk_adopt_endpoints for the one that was
+	 * left running (dcp_rtkit_left_running()).
+	 */
+	bool loader_may_start_rtkit;
+	/*
 	 * AFK services are matched by the name in their announcement; the
 	 * properties after it are not parsed (afk_recv_handle_init()).
 	 */
@@ -732,6 +738,11 @@ struct apple_dcp_hw_data {
 	bool bw_scratch_ram;
 	/* Number of per-dcp-index entries in @s2r_layout (0 = single layout). */
 	u8 s2r_indexed_layouts;
+	/*
+	 * A main processor's data on a board without a built-in panel, where it
+	 * drives external outputs as the external processors do (dcp_hw_data()).
+	 */
+	const struct apple_dcp_hw_data *without_panel;
 };
 
 static inline bool dcp_hw_is_h17p_external(const struct apple_dcp_hw_data *hw)
@@ -1366,8 +1377,6 @@ struct apple_dcp {
 
 	/* swap id of the last completed swap */
 	u32 last_swap_id;
-	/* last_swap_id is only meaningful after the first swap completes */
-	bool have_swap_complete;
 	/* swap id of the last started swap */
 	u32 started_swap_id;
 	/*
@@ -3212,7 +3221,6 @@ void dcp_queue_typec_reconnect_locked(struct apple_dcp *dcp, unsigned long delay
 extern struct mutex dcp_peer_lock;
 extern struct rw_semaphore dcp_peer_retire_rwsem;
 extern wait_queue_head_t dcp_peer_stop_wq;
-extern const struct attribute_group *dcp_peer_probe_groups[];
 struct device *dcp_peer_idle_get_locked(struct apple_dcp *peer);
 void dcp_peer_idle_put_locked(struct apple_dcp *peer);
 void dcp_peer_idle_drain(struct apple_dcp *dcp);

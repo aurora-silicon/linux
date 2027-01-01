@@ -401,6 +401,18 @@ int main(int argc,char **argv) {
   seg->flags = 0;
   assert(!seg_features(&ctx, NULL, 0));
   *seg = saved;}
+ /* Temporal map updates must set VP9_SEG_TEMPORAL_UPDATE even without UPDATE_DATA. */
+ params.seg.flags = V4L2_VP9_SEGMENTATION_FLAG_ENABLED |
+                    V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP |
+                    V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE;
+ assert((make_flags1(&ctx, &keep) &
+         (VP9_SEG_ENABLED(1) | VP9_SEG_UPDATE_MAP(1) | VP9_SEG_TEMPORAL_UPDATE(1) | VP9_SEG_ABS(1))) ==
+        (VP9_SEG_ENABLED(1) | VP9_SEG_UPDATE_MAP(1) | VP9_SEG_TEMPORAL_UPDATE(1)));
+ params.seg.flags = V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP |
+                    V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE |
+                    V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE;
+ assert(!(make_flags1(&ctx, &keep) &
+          (VP9_SEG_ENABLED(1) | VP9_SEG_UPDATE_MAP(1) | VP9_SEG_TEMPORAL_UPDATE(1) | VP9_SEG_ABS(1))));
  params.seg.flags = 0;
  /* The firmware transport still needs the format's size: smaller and larger frames are refused. */
  params.frame_width_minus_1=959;params.frame_height_minus_1=539;

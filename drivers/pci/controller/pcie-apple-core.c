@@ -433,7 +433,7 @@ static const struct hw_info t8152_pciec_hw = {
 	.s2idle_hold_domain	= true,
 };
 
-static const struct of_device_id apple_pcie_of_match[];
+static const struct of_device_id apple_pcie_tunnel_of_match[];
 
 /**
  * apple_pcie_tunnel_needs_cold_init() - whether the kernel brings up a port
@@ -445,7 +445,7 @@ static const struct of_device_id apple_pcie_of_match[];
  */
 bool apple_pcie_tunnel_needs_cold_init(struct device_node *np)
 {
-	const struct of_device_id *match = of_match_node(apple_pcie_of_match, np);
+	const struct of_device_id *match = of_match_node(apple_pcie_tunnel_of_match, np);
 	struct of_phandle_args iommu_spec = {};
 	const struct hw_info *hw;
 	bool tunables;
@@ -7647,13 +7647,21 @@ lost:
 }
 
 static struct platform_driver apple_pcie_driver;
+static struct platform_driver apple_pcie_tunnel_driver;
+
+/* Whether @dev is a host of ours, so that its host bridge holds a struct apple_pcie. */
+static bool apple_pcie_is_host(const struct device *dev)
+{
+	return dev && (dev->driver == &apple_pcie_driver.driver ||
+		       dev->driver == &apple_pcie_tunnel_driver.driver);
+}
 
 static struct apple_pcie *apple_pcie_t6050_from_bridge(struct pci_dev *bridge)
 {
 	struct pci_host_bridge *host = bridge ? pci_find_host_bridge(bridge->bus) : NULL;
 	struct apple_pcie *pcie;
 
-	if (!host || !host->dev.parent || host->dev.parent->driver != &apple_pcie_driver.driver)
+	if (!host || !apple_pcie_is_host(host->dev.parent))
 		return NULL;
 	pcie = pci_host_bridge_priv(host);
 	return pcie->t6050_port ? pcie : NULL;
@@ -8905,7 +8913,7 @@ int apple_pcie_tunnel_prepare(struct device *dev, struct device_node *tunnel)
 		goto out_np;
 	}
 
-	match = of_match_node(apple_pcie_of_match, np);
+	match = of_match_node(apple_pcie_tunnel_of_match, np);
 	if (!match) {
 		ret = -ENODEV;
 		goto out_np;
@@ -9933,7 +9941,7 @@ struct apple_pcie_radio_managed *apple_pcie_radio_managed_get(struct pci_dev *rp
 	    !pci_is_root_bus(rp->bus) || rp->devfn || !pm_runtime_active(&rp->dev))
 		return NULL;
 	host = pci_find_host_bridge(rp->bus);
-	if (!host || !host->dev.parent || host->dev.parent->driver != &apple_pcie_driver.driver)
+	if (!host || !apple_pcie_is_host(host->dev.parent))
 		return NULL;
 	pcie = pci_host_bridge_priv(host);
 	port = apple_pcie_port_from_root(pcie, rp);
@@ -13934,7 +13942,7 @@ int apple_pcie_piodma_link_get(struct device *host_dev)
 {
 	struct apple_pcie *pcie;
 
-	if (!host_dev || host_dev->driver != &apple_pcie_driver.driver)
+	if (!apple_pcie_is_host(host_dev))
 		return -ENODEV;
 	pcie = apple_pcie_lookup(host_dev);
 	if (!pcie)
@@ -13947,7 +13955,7 @@ void apple_pcie_piodma_link_put(struct device *host_dev)
 {
 	struct apple_pcie *pcie;
 
-	if (!host_dev || host_dev->driver != &apple_pcie_driver.driver)
+	if (!apple_pcie_is_host(host_dev))
 		return;
 	pcie = apple_pcie_lookup(host_dev);
 	if (!pcie)
@@ -14068,7 +14076,8 @@ static const struct dev_pm_ops apple_pcie_pm_ops = {
 	.restore = apple_pcie_restore,
 };
 
-static const struct of_device_id apple_pcie_of_match[] = {
+/* Hosts behind a Thunderbolt or USB4 tunnel (PCIe-C). */
+static const struct of_device_id apple_pcie_tunnel_of_match[] = {
 	{ .compatible = "apple,t6040-pciec",	.data = &t6040_pciec_hw },
 	{ .compatible = "apple,t6050-pciec",	.data = &apple_pcie_t6050_pciec_hw },
 	{ .compatible = "apple,t8142-pciec",	.data = &t8142_pciec_hw },
@@ -14078,6 +14087,11 @@ static const struct of_device_id apple_pcie_of_match[] = {
 	{ .compatible = "apple,t8112-pciec",	.data = &t8112_pciec_hw },
 	{ .compatible = "apple,t8103-pciec",	.data = &t8103_pciec_hw },
 	{ .compatible = "apple,t6000-pciec",	.data = &t8112_pciec_hw },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, apple_pcie_tunnel_of_match);
+
+static const struct of_device_id apple_pcie_of_match[] = {
 	/* T8132 inherits controller and PHY setup from m1n1, and its ports at boot. */
 	{ .compatible = "apple,t8132-pcie",	.data = &t8132_hw },
 	{ .compatible = "apple,t8152-pcie",	.data = &t8152_hw },
@@ -14108,7 +14122,43 @@ static struct platform_driver apple_pcie_driver = {
 		.pm			= &apple_pcie_pm_ops,
 	},
 };
-module_platform_driver(apple_pcie_driver);
+
+/*
+ * The Thunderbolt driver creates a tunneled host from a work item once the
+ * tunnel is up, and that worker waits for the probe. Scanning the bus behind
+ * the tunnel takes a second or two. Probe right in the worker: loading any
+ * module waits for all asynchronous probes, so an asynchronous one here holds
+ * up every driver that is loaded while a dock starts.
+ */
+static struct platform_driver apple_pcie_tunnel_driver = {
+	.probe	= apple_pcie_probe,
+	.remove	= apple_pcie_remove,
+	.shutdown = apple_pcie_shutdown,
+	.driver	= {
+		.name			= "pcie-apple-tunnel",
+		.of_match_table		= apple_pcie_tunnel_of_match,
+		.suppress_bind_attrs	= true,
+		.probe_type		= PROBE_FORCE_SYNCHRONOUS,
+		.pm			= &apple_pcie_pm_ops,
+	},
+};
+
+static struct platform_driver * const apple_pcie_drivers[] = {
+	&apple_pcie_driver,
+	&apple_pcie_tunnel_driver,
+};
+
+static int __init apple_pcie_module_init(void)
+{
+	return platform_register_drivers(apple_pcie_drivers, ARRAY_SIZE(apple_pcie_drivers));
+}
+module_init(apple_pcie_module_init);
+
+static void __exit apple_pcie_module_exit(void)
+{
+	platform_unregister_drivers(apple_pcie_drivers, ARRAY_SIZE(apple_pcie_drivers));
+}
+module_exit(apple_pcie_module_exit);
 
 MODULE_SOFTDEP("pre: pci-pwrctrl-generic");
 MODULE_DESCRIPTION("Apple PCIe host bridge driver");

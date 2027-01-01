@@ -307,6 +307,41 @@ mod suite {
         }
     }
 
+    /* The first two parts of the main fragment list end behind the same writes on every board,
+     * with and without 0x160a8. */
+    #[test]
+    fn test_m5_render_list_parts() {
+        let pkt = uapi::drm_aurora_pkt_render {
+            width_px: 1280, height_px: 720, layers: 1, samples: 1, sample_size_bytes: 8,
+            utile_width_px: 32, utile_height_px: 32, vdm_ctrl_stream_base: 0x10_1000_0000,
+            ..Default::default()
+        };
+        let (mut ta, mut fs) = (kbuf!(0x1000), kbuf!(0x3000));
+        for (j813, g17p_regs, hal400) in [
+            (false, false, false), (true, false, false), (true, true, false),
+            (false, false, true), (true, false, true),
+        ] {
+            let args = cmd::SksmRenderArgs {
+                num_clusters: 2, j813, g17p_regs, ..render_args(&pkt)
+            };
+            let (_, slots) = cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &args, hal400);
+            let regs = descriptor_regs(&fs, 0xa0, rd32(&fs, 0x7a8) as usize);
+            let [setup, launch, launch2, all] =
+                [0x080, 0x082, 0x084, 0x088].map(|o| usize::from(rd16(&fs, o)));
+            eqs!(all => regs.len(), launch2 => launch, slots[0] => Some((0x0a0, setup as u8)));
+            checks!(setup < launch, launch < all);
+            checks!(
+                regs[setup - 1] == (if hal400 { 0x8131 } else { 0x01731 }, 1),
+                regs[setup..launch] == [(0x0a741, 0), (0x16020, 1)],
+                if j813 && !hal400 {
+                    regs[launch..] == [(0x16068, 0x4_0000)]
+                } else {
+                    regs[launch..] == [(0x160a8, 0x20), (0x16068, 0x4_0000)]
+                },
+            );
+        }
+    }
+
     #[test]
     fn test_m5_render_template() {
         use template::{Path, FRAGMENT_BYTES, TA_BYTES};

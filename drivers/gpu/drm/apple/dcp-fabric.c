@@ -696,6 +696,7 @@ int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 	if (route->port && route->port->dpms_off_unplug_held &&
 	    route->port->owner == route) {
 		route->port->dpms_off_unplug_held = false;
+		route->port->dpms_off_unplug_paused = false;
 		cancel_delayed_work(&route->port->dpms_off_unplug_wq);
 	}
 
@@ -1219,6 +1220,7 @@ static void dcp_typec_route_unregister(void *data)
 				continue;
 			if (!i && port->dpms_off_unplug_held) {
 				port->dpms_off_unplug_held = false;
+				port->dpms_off_unplug_paused = false;
 				cancel_delayed_work(&port->dpms_off_unplug_wq);
 			}
 			if (route->tunnel)
@@ -1238,6 +1240,7 @@ static void dcp_typec_route_unregister(void *data)
 		if (list_empty(&port->routes)) {
 			if (port->dpms_off_unplug_held) {
 				port->dpms_off_unplug_held = false;
+				port->dpms_off_unplug_paused = false;
 				cancel_delayed_work(&port->dpms_off_unplug_wq);
 			}
 			list_del(&port->link);
@@ -1732,13 +1735,6 @@ void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp)
 			}
 		}
 	}
-}
-
-int dcp_typec_test_link(struct platform_device *pdev, bool enabled)
-{
-	guard(mutex)(&dcp_typec_fabric_lock);
-	return enabled ? dcp_dptx_connect_oob(pdev, 0) :
-			 dcp_dptx_disconnect_oob(pdev, 0);
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)

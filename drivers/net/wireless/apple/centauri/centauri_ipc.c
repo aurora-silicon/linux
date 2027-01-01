@@ -570,17 +570,20 @@ failed:
 	return ret;
 }
 
-/*
- * Whether Beta's (Bluetooth's) firmware runs with its IPC still unowned: the state
- * btcentauri needs to take function 2. Called with the boot lock held.
- */
+/* Whether Beta's (Bluetooth's) firmware runs. Called with the boot lock held. */
 bool centauri_beta_running(struct centauri *c)
 {
 	struct centauri_ipc *ipc = c->ipc;
 
 	if (!ipc || !ipc->enabled[2] || !ipc->bar[2])
 		return false;
-	return readl(ipc->bar[2] + 0x18) == 2 && !readl(ipc->bar[2]);
+	return readl(ipc->bar[2] + 0x18) == 2;
+}
+
+/* The same with its IPC still unowned: the state btcentauri needs to take function 2. */
+bool centauri_beta_unowned(struct centauri *c)
+{
+	return centauri_beta_running(c) && !readl(c->ipc->bar[2]);
 }
 
 /*
@@ -847,8 +850,51 @@ static void centauri_control_running_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
 }
 
+/* For the tests of centauri_pci.c, which don't see the structure: an IPC with Beta at @beta_bar. */
+struct centauri_ipc *centauri_test_ipc(struct kunit *test, void __iomem *beta_bar)
+{
+	struct centauri_ipc *ipc = kunit_kzalloc(test, sizeof(*ipc), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ipc);
+	ipc->enabled[2] = true;
+	ipc->bar[2] = beta_bar;
+	return ipc;
+}
+
+static void centauri_beta_running_test(struct kunit *test)
+{
+	struct centauri *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	void *regs = kunit_kzalloc(test, 0x1c, GFP_KERNEL);
+	void __iomem *bar = (__force void __iomem *)regs;
+
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_EXPECT_FALSE(test, centauri_beta_running(c));
+	KUNIT_EXPECT_FALSE(test, centauri_beta_unowned(c));
+
+	/* The IPC start has enabled the function, its firmware isn't up yet. */
+	c->ipc = centauri_test_ipc(test, bar);
+	KUNIT_EXPECT_FALSE(test, centauri_beta_running(c));
+	KUNIT_EXPECT_FALSE(test, centauri_beta_unowned(c));
+
+	writel(2, bar + 0x18);
+	KUNIT_EXPECT_TRUE(test, centauri_beta_running(c));
+	KUNIT_EXPECT_TRUE(test, centauri_beta_unowned(c));
+
+	/* btcentauri has taken the IPC: the firmware runs on. */
+	writel(2, bar);
+	KUNIT_EXPECT_TRUE(test, centauri_beta_running(c));
+	KUNIT_EXPECT_FALSE(test, centauri_beta_unowned(c));
+
+	/* It has stopped, and its IPC is still taken. */
+	writel(3, bar + 0x18);
+	KUNIT_EXPECT_FALSE(test, centauri_beta_running(c));
+	KUNIT_EXPECT_FALSE(test, centauri_beta_unowned(c));
+}
+
 static struct kunit_case centauri_ipc_cases[] = {
 	KUNIT_CASE(centauri_control_running_test),
+	KUNIT_CASE(centauri_beta_running_test),
 	KUNIT_CASE(centauri_ipc_context_format_test),
 	KUNIT_CASE(centauri_ipc_open_transfer_msg_test),
 	KUNIT_CASE(centauri_ipc_message_bounds_test),

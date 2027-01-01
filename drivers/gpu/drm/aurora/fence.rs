@@ -1418,6 +1418,7 @@ pub(crate) struct StampSlot {
     retired_at_ns: AtomicU64,
     allowance_ms: AtomicU32,
     compute_fault: AtomicU64,
+    timed_out: AtomicBool,
     collateral: AtomicU64,
     running_restart: AtomicU64,
     running_mark: AtomicU64,
@@ -1538,6 +1539,7 @@ impl StampSlot {
             retired_at_ns: AtomicU64::new(0),
             allowance_ms: AtomicU32::new(0),
             compute_fault: AtomicU64::new(0),
+            timed_out: AtomicBool::new(false),
             collateral: AtomicU64::new(0),
             running_restart: AtomicU64::new(0),
             running_mark: AtomicU64::new(0),
@@ -2606,6 +2608,10 @@ impl StampSlot {
         (v != 0).then_some(v as u32)
     }
 
+    pub(crate) fn timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::Acquire)
+    }
+
     pub(crate) fn note_progress(&self, now: u64) {
         let g = self.inner.lock();
         if g.head != g.tail {
@@ -3189,8 +3195,11 @@ impl StampSlot {
                     if let Some(ts_node) = g.ring[idx].timestamps.take() {
                         g.retired_ts.push(ts_node);
                     }
-                    if hold_qos && g.ring[idx].traversal && g.ring[idx].failed.is_none() {
-                        g.held_traversal = g.held_traversal.max(g.ring[idx].stamp_value);
+                    if hold_qos {
+                        self.timed_out.store(true, Ordering::Release);
+                        if g.ring[idx].traversal && g.ring[idx].failed.is_none() {
+                            g.held_traversal = g.held_traversal.max(g.ring[idx].stamp_value);
+                        }
                     }
                     let pending_err = g.ring[idx].pending_err.take();
                     let e = g.ring[idx].failed.take().or(pending_err).unwrap_or(err);

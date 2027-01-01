@@ -323,6 +323,8 @@ pub(crate) struct Exchange {
     /// operation, so while one is left over from an earlier exchange no
     /// other exchange starts: a late answer would be taken as that one's.
     unanswered: u32,
+    // One answer proves liveness even when a duplicate digest read is still outstanding.
+    answered: bool,
 }
 
 impl Exchange {
@@ -334,6 +336,7 @@ impl Exchange {
             full: false,
             reply: KVec::new(),
             unanswered: 0,
+            answered: false,
         }
     }
 
@@ -350,6 +353,7 @@ impl Exchange {
     /// Counts an answer: `false` if no request was waiting for one.
     pub(crate) fn arrived(&mut self) -> bool {
         let expected = self.unanswered != 0;
+        self.answered |= expected;
         self.unanswered = self.unanswered.saturating_sub(1);
         expected
     }
@@ -361,6 +365,20 @@ impl Exchange {
         !self.waiting && self.unanswered != 0
     }
 
+    fn silent(&self) -> bool {
+        self.stray_pending() && !self.answered
+    }
+
+    // Only the driver's digest read can be repeated. Keep counting every
+    // copy so that a late reply can never satisfy a different request.
+    fn retry_digest(&mut self) -> bool {
+        if !self.silent() || self.full {
+            return false;
+        }
+        self.sending();
+        true
+    }
+
     /// Starts an exchange; returns its number. With `full`, the answer's
     /// whole reply is kept for [`Exchange::take_reply`].
     pub(crate) fn begin(&mut self, full: bool) -> u64 {
@@ -368,6 +386,7 @@ impl Exchange {
         self.waiting = true;
         self.outcome = None;
         self.full = full;
+        self.answered = false;
         self.reply = KVec::new();
         self.generation
     }
@@ -592,13 +611,50 @@ impl SepData {
             .map(|(outcome, _)| outcome)
     }
 
+    /// Check once before deep sleep. Ring the very same read again without
+    /// touching either shared buffer. A reply to any copy suffices.
+    pub(crate) fn pnon_silent_before_sleep(&self) -> bool {
+        if !self.pnon_rx.lock().silent() {
+            return false;
+        }
+        // Never wait for an unrelated operation in the suspend path.
+        let Some(_one) = self.pnon_serial.try_lock() else {
+            return self.pnon_rx.lock().silent();
+        };
+        let Some(_keystore) = self.sks_exchange_lock.try_lock() else {
+            return self.pnon_rx.lock().silent();
+        };
+        if !self.ool_registered(&self.ool_pnon) {
+            return self.pnon_rx.lock().silent();
+        }
+        let mut rx = self.pnon_rx.lock();
+        if !rx.retry_digest() {
+            return rx.silent();
+        }
+        drop(rx);
+
+        let sent = self.send(request_message(HEADER_LEN as u32));
+        let mut rx = self.pnon_rx.lock();
+        if sent.is_err() {
+            rx.not_sent();
+            return rx.silent();
+        }
+        let mut remaining = time::msecs_to_jiffies(PNON_TIMEOUT_MS);
+        while rx.silent() && remaining != 0 && !self.shutting_down.load(Relaxed) {
+            remaining = match self.pnon_wq.wait_timeout(&mut rx, remaining) {
+                CondVarTimeoutResult::Woken { jiffies } => jiffies,
+                _ => 0,
+            };
+        }
+        rx.silent()
+    }
+
     /// Sends one request and waits for its answer. With `full`, a reply that
     /// checks out is [`Outcome::Reply`] and comes back with its bytes;
     /// without, the reply must be a digest.
     ///
-    /// One request at a time: the endpoint has one reply buffer. After a
-    /// request goes unanswered, none is sent (EBUSY) until its late answer
-    /// has arrived; if it never does, until the driver is bound again.
+    /// The endpoint has one reply buffer. After a timeout, new exchanges
+    /// fail with EBUSY until all late replies arrive.
     ///
     /// Every request holds the keystore's exchange lock until it is answered
     /// or given up, so none is sent while the key store works on a request, or
@@ -611,13 +667,17 @@ impl SepData {
     /// [`rewrites_policy_record`]) waits [`PNON_REWRITE_TIMEOUT_MS`] and, for
     /// all of it, also holds the xART guard's boot-policy window, so a slow
     /// request finishes inside its own window and no keystore request runs in
-    /// it. Only the driver's own digest read is ever sent twice.
+    /// it. Only the driver's own digest read can be repeated.
     pub(crate) fn pnon_call(&self, req: &[u8], full: bool) -> Result<(Outcome, KVec<u8>)> {
         if req.len() < HEADER_LEN || req.len() > OOL_SIZE_PNON {
             return Err(EINVAL);
         }
         let op = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
         let rewrites = full && rewrites_policy_record(op);
+        // Only this exact request can be repeated before deep sleep.
+        if !full && req != digest_request() {
+            return Err(EINVAL);
+        }
         let _one = self.pnon_serial.lock();
         if !self.ool_registered(&self.ool_pnon) {
             return Err(ENODEV);
@@ -682,6 +742,9 @@ impl SepData {
             let mut rx = self.pnon_rx.lock();
             let late = rx.arrived();
             let Some(generation) = rx.current() else {
+                if late {
+                    self.pnon_wq.notify_all();
+                }
                 // The late answer to a request given up on, or to one of two
                 // digest reads: nothing waits for it. Once none is left, the
                 // endpoint may take requests again.
@@ -959,6 +1022,40 @@ mod tests {
         assert!(!x.answer(second, Outcome::Malformed));
         assert_eq!(x.take(), Some(Outcome::NoReply));
         assert_eq!(x.current(), None);
+    }
+
+    #[test]
+    fn a_late_digest_allows_sleep_but_cannot_free_another_request() {
+        let mut x = Exchange::new();
+        x.begin(false);
+        x.sending();
+        assert!(!x.retry_digest());
+        x.end();
+        assert!(x.silent());
+        assert!(x.retry_digest());
+        x.not_sent();
+        assert!(x.silent());
+        assert!(x.retry_digest());
+        assert!(x.silent());
+        assert!(x.arrived());
+        assert!(!x.silent());
+        assert!(!x.retry_digest());
+        assert!(x.stray_pending());
+        assert!(x.arrived());
+        assert!(!x.stray_pending());
+    }
+
+    #[test]
+    fn sleep_never_repeats_a_policy_operation() {
+        let mut x = Exchange::new();
+        x.begin(true);
+        x.sending();
+        x.end();
+        assert!(x.silent());
+        assert!(!x.retry_digest());
+        assert!(x.arrived());
+        assert!(!x.silent());
+        assert!(!x.stray_pending());
     }
 
     #[test]

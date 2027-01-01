@@ -1073,6 +1073,7 @@ int dcp_typec_route_prepare(struct typec_mux_dev *mux,
 	port->dp_hpd = false;
 	if (port->dpms_off_unplug_held) {
 		port->dpms_off_unplug_held = false;
+		port->dpms_off_unplug_paused = false;
 		cancel_delayed_work(&port->dpms_off_unplug_wq);
 	}
 	/* HPD absence alone is not proof of a completed firmware shutdown. */
@@ -1345,6 +1346,7 @@ static int dcp_typec_hpd_low_locked(struct apple_dcp_typec_port *port)
 	lockdep_assert_held(&dcp_typec_fabric_lock);
 	if (port->dpms_off_unplug_held) {
 		port->dpms_off_unplug_held = false;
+		port->dpms_off_unplug_paused = false;
 		cancel_delayed_work(&port->dpms_off_unplug_wq);
 	}
 	if (port->hpd || dcp->typec_cable_connected ||
@@ -1388,6 +1390,83 @@ static int dcp_typec_hpd_low_locked(struct apple_dcp_typec_port *port)
 }
 
 /*
+ * Pause a held DPMS-off HPD-low timer across system sleep or a parked route so
+ * the work never races suspend/dark wake and long sleeps do not consume the
+ * remaining hold window.
+ */
+void dcp_typec_off_unplug_pause_locked(struct apple_dcp *dcp)
+{
+	struct apple_dcp_typec_route *route = dcp->active_typec_route;
+	struct apple_dcp_typec_port *port;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (!route || route->tunnel)
+		return;
+	port = route->port;
+	if (!port || port->owner != route || !port->dpms_off_unplug_held ||
+	    port->dpms_off_unplug_paused)
+		return;
+	port->dpms_off_unplug_rem =
+		time_after(port->dpms_off_unplug_deadline, jiffies) ?
+		port->dpms_off_unplug_deadline - jiffies : 0;
+	port->dpms_off_unplug_paused = true;
+	cancel_delayed_work(&port->dpms_off_unplug_wq);
+}
+
+void dcp_typec_off_unplug_suspend(struct apple_dcp *dcp, bool cancel)
+{
+	struct apple_dcp_typec_route *route;
+	struct apple_dcp_typec_port *port;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!cancel) {
+		dcp_typec_off_unplug_pause_locked(dcp);
+		return;
+	}
+	route = dcp->active_typec_route;
+	if (!route || route->tunnel)
+		return;
+	port = route->port;
+	if (!port || port->owner != route || !port->dpms_off_unplug_held)
+		return;
+	port->dpms_off_unplug_held = false;
+	port->dpms_off_unplug_paused = false;
+	cancel_delayed_work(&port->dpms_off_unplug_wq);
+}
+
+void dcp_typec_off_unplug_resume_locked(struct apple_dcp *dcp)
+{
+	struct apple_dcp_typec_route *route = dcp->active_typec_route;
+	struct apple_dcp_typec_port *port;
+	unsigned long delay;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (!route || route->tunnel || route->sleep_parked ||
+	    READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->ext_dead) ||
+	    READ_ONCE(dcp->external_suspended))
+		return;
+	port = route->port;
+	if (!port || port->owner != route || !port->dpms_off_unplug_held ||
+	    !port->dpms_off_unplug_paused)
+		return;
+	if (!READ_ONCE(dcp->typec_cable_connected)) {
+		port->dpms_off_unplug_held = false;
+		port->dpms_off_unplug_paused = false;
+		return;
+	}
+	delay = port->dpms_off_unplug_rem;
+	port->dpms_off_unplug_paused = false;
+	port->dpms_off_unplug_deadline = jiffies + delay;
+	mod_delayed_work(system_freezable_wq, &port->dpms_off_unplug_wq, delay);
+}
+
+void dcp_typec_off_unplug_resume(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp_typec_fabric_lock);
+	dcp_typec_off_unplug_resume_locked(dcp);
+}
+
+/*
  * A direct DP-alt unplug held while the CRTC was powered off
  * (dcp_typec_route_apply()): HPD stayed low past DCP_TYPEC_OFF_UNPLUG_MS, so
  * the display is genuinely gone. Complete the unplug and route teardown.
@@ -1402,20 +1481,32 @@ void dcp_typec_off_unplug_work(struct work_struct *work)
 	int ret;
 
 	guard(mutex)(&dcp_typec_fabric_lock);
-	if (!port->dpms_off_unplug_held)
+	if (!port->dpms_off_unplug_held || port->dpms_off_unplug_paused)
 		return;
+	owner = port->owner;
+	if (!owner || owner->tunnel || port->dp_hpd || !port->dp_wanted) {
+		port->dpms_off_unplug_held = false;
+		return;
+	}
+	dcp = owner->dcp;
+	if (READ_ONCE(dcp->ext_dead) || !READ_ONCE(dcp->typec_cable_connected)) {
+		port->dpms_off_unplug_held = false;
+		return;
+	}
+	if (owner->sleep_parked || READ_ONCE(dcp->s2r_fw_down) ||
+	    READ_ONCE(dcp->external_suspended)) {
+		port->dpms_off_unplug_rem =
+			time_after(port->dpms_off_unplug_deadline, jiffies) ?
+			port->dpms_off_unplug_deadline - jiffies : 0;
+		port->dpms_off_unplug_paused = true;
+		return;
+	}
 	if (time_before(jiffies, port->dpms_off_unplug_deadline)) {
-		mod_delayed_work(system_dfl_wq, &port->dpms_off_unplug_wq,
+		mod_delayed_work(system_freezable_wq, &port->dpms_off_unplug_wq,
 				 port->dpms_off_unplug_deadline - jiffies);
 		return;
 	}
 	port->dpms_off_unplug_held = false;
-	owner = port->owner;
-	if (!owner || owner->tunnel || port->dp_hpd || !port->dp_wanted)
-		return;
-	dcp = owner->dcp;
-	if (READ_ONCE(dcp->ext_dead) || !READ_ONCE(dcp->typec_cable_connected))
-		return;
 
 	dev_info(dcp->dev, "Type-C display unplugged while its CRTC was off\n");
 	ret = dcp_typec_hpd_low_locked(port);
@@ -1502,6 +1593,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 
 	if (port->dpms_off_unplug_held && (hpd || !is_dp)) {
 		port->dpms_off_unplug_held = false;
+		port->dpms_off_unplug_paused = false;
 		cancel_delayed_work(&port->dpms_off_unplug_wq);
 	}
 
@@ -1520,14 +1612,24 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 			port->dp_wanted = true;
 			port->dp_hpd = false;
 			if (!port->dpms_off_unplug_held) {
+				unsigned long delay =
+					msecs_to_jiffies(DCP_TYPEC_OFF_UNPLUG_MS);
+
 				dev_dbg(port->owner->dcp->dev,
 					"holding HPD-low unplug on powered-off Type-C output\n");
 				port->dpms_off_unplug_held = true;
-				port->dpms_off_unplug_deadline =
-					jiffies + msecs_to_jiffies(DCP_TYPEC_OFF_UNPLUG_MS);
-				queue_delayed_work(system_dfl_wq,
-						   &port->dpms_off_unplug_wq,
-						   msecs_to_jiffies(DCP_TYPEC_OFF_UNPLUG_MS));
+				if (port->owner->sleep_parked ||
+				    READ_ONCE(port->owner->dcp->s2r_fw_down) ||
+				    READ_ONCE(port->owner->dcp->external_suspended)) {
+					port->dpms_off_unplug_rem = delay;
+					port->dpms_off_unplug_paused = true;
+				} else {
+					port->dpms_off_unplug_paused = false;
+					port->dpms_off_unplug_deadline = jiffies + delay;
+					queue_delayed_work(system_freezable_wq,
+							   &port->dpms_off_unplug_wq,
+							   delay);
+				}
 			}
 		} else {
 			port->dp_wanted = true;
