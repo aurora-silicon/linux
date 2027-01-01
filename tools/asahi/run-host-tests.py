@@ -922,6 +922,17 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('stale-target', 'zero-named', 'no-call', 'lost-bss-success'), out()),
     'brcmf-join-scan-tests.py': [(out(), PASS)]
         + [(out() + ['--ref', '33bec4016c466985bfbb5ff4c2089fcab8242dcf'], KILL)],
+    'r8169-gone-chip-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('read8-unchecked', 'read16-unchecked', 'read32-unchecked',
+                                   'write8-unchecked', 'write16-unchecked', 'write32-unchecked',
+                                   'dump-unchecked', 'poll-a-gone-chip', 'poll-asks-only-once',
+                                   'poll-asks-before-it-looks', 'any-pci-error-is-gone',
+                                   'resume-without-looking', 'resume-looks-too-late',
+                                   'resume-looks-at-the-mark-only', 'resume-untold-to-runtime-pm',
+                                   'runtime-resume-without-looking',
+                                   'runtime-resume-looks-at-the-mark-only', 'open-without-looking',
+                                   'down-twice', 'down-by-presence', 'down-not-noted',
+                                   'up-not-noted'), out()),
     'brcmf-msgbuf-pktid-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('publish-at-claim', 'reserved-is-ready', 'plain-read',
                                    'publish-before-skb', 'release-reserved',
