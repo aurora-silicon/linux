@@ -1384,7 +1384,7 @@ struct apple_dcp {
 	/* Bounded HPD pulses after copy_edid exhausts -ENODATA retries, per physical connection. */
 	u8 missing_edid_retries;
 	u64 typec_generation;	/* hpd_mutex: identifies the current connection */
-	/* hpd_mutex: Type-C display sessions released; see dcp_poweroff() */
+	/* hpd_mutex: Type-C or fixed HDMI display sessions released; see dcp_poweroff() */
 	u64 typec_unplugs;
 	/* typec_unplugs when the CRTC last claimed its display session */
 	u64 crtc_unplugs;

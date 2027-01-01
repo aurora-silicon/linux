@@ -958,6 +958,38 @@ static void unplugged_poweroff_fixed_hdmi_test(struct kunit *test)
 	flush_delayed_work(&dcp->swap_watchdog_wq);
 }
 
+/*
+ * The HDMI display drops HPD with a present in flight and is back before that
+ * present's watchdog runs: the firmware withdrew the mode, the desktop turned
+ * the CRTC off, and the replugged display has its mode set.  The watchdog
+ * retires the old display's present and leaves the new mode alone.
+ */
+static void replugged_fixed_hdmi_test(struct kunit *test)
+{
+	struct dropped_test *t = unplug_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	/* Only the stub looks at it. */
+	dcp->hdmi_hpd = (struct gpio_desc *)1;
+	kunit_activate_static_stub(test, dcp_fixed_hdmi_hpd_level,
+				   unplugged_hdmi_hpd_stub);
+
+	dropped_test_present(test, t, 0, &t->fb[1]);
+	t->unplugged = true;
+	dcp_mode_set_valid(&dcp->mode_state, false);
+	dcp_poweroff(t->pdev);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+	dcp_mode_set_valid(&dcp->mode_state, true);
+
+	KUNIT_EXPECT_EQ(test, iomfb_queue_settle(dcp, msecs_to_jiffies(2000)), 0);
+	flush_delayed_work(&dcp->swap_watchdog_wq);
+	KUNIT_EXPECT_TRUE(test, dcp_present_was_retired_h17p(&dcp->present_state_h17p,
+							     t->present[0].swap_id));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->mode_state.valid));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+}
+
 /* A built-in panel keeps its swaps unwatched, as before. */
 static void panel_swap_unwatched_test(struct kunit *test)
 {
@@ -1661,6 +1693,7 @@ static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(unqueued_unplugged_session_test),
 	KUNIT_CASE(dropped_present_fixed_hdmi_test),
 	KUNIT_CASE(unplugged_poweroff_fixed_hdmi_test),
+	KUNIT_CASE(replugged_fixed_hdmi_test),
 	KUNIT_CASE(panel_swap_unwatched_test),
 	KUNIT_CASE(h17p_external_primary_test),
 	KUNIT_CASE(dropped_present_buffers_test),
