@@ -44,13 +44,17 @@ pub(crate) const fn sksm_gating_clear_stage(spec: &ChipSpec) -> SksmGatingClear 
     }
 }
 
-extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, crashlog: *const c_void, size: usize) {
+extern "C" fn rtkit_crash_detected_cb(cookie: *mut c_void) {
     if cookie.is_null() { return; }
     // SAFETY: `cookie` is a heap-allocated `RtkitCookie` valid until `apple_rtkit_free`.
     let c = unsafe { &*(cookie as *const RtkitCookie) };
     // SAFETY: `fw` outlives `apple_rtkit_free`.
     let fw = unsafe { &*c.fw };
-    fw.crashed.store(1, Ordering::Release);
+    {
+        /* Finish any slot already being settled. From here on fail-stop owns the rest. */
+        let _slots = fw.slots.lock();
+        fw.crashed.store(1, Ordering::Release);
+    }
     fw.fault_count.fetch_add(1, Ordering::Relaxed);
     if fw.healthy.load(Ordering::Acquire) {
         fw.fail_stop("Aurora GPU firmware crashed; aborting in-flight fences");
@@ -60,6 +64,14 @@ extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, crashlog: *const c_void, siz
         }
         fw.abort_all_slots(EIO);
     }
+}
+
+extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, crashlog: *const c_void, size: usize) {
+    if cookie.is_null() { return; }
+    // SAFETY: Both the cookie and firmware outlive the RTKit callbacks.
+    let c = unsafe { &*(cookie as *const RtkitCookie) };
+    // SAFETY: As above.
+    let fw = unsafe { &*c.fw };
     if let Some(dev) = fw.dev() {
         let role = if c.is_secondary { "secondary" } else { "primary" };
         if crashlog.is_null() || size == 0 {
@@ -175,7 +187,7 @@ const fn rtkit_ops(flags: u32) -> bindings::apple_rtkit_ops {
         flags,
         syslog_is_debug: None,
         syslog_rx: None,
-        crash_detected: None,
+        crash_detected: Some(rtkit_crash_detected_cb),
         crashed: Some(rtkit_crashed_cb),
         recv_message: Some(rtkit_recv_cb),
         recv_message_timed: None,

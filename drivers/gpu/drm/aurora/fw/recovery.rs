@@ -799,7 +799,7 @@ impl Firmware {
         let fault_gen = self.classic_last_fault_gen.swap(0, Ordering::AcqRel);
         let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
         let mut sksm_recovered = false;
-        if !priv_cpu.is_null() && self.healthy.load(Ordering::Acquire) {
+        if !priv_cpu.is_null() && self.is_healthy() {
             let is_classic = self.spec.is_classic();
             let is_m5 = self.spec.is_m5_family();
             let (gen_off, phase_off, kind): (usize, usize, &str) = if is_classic {
@@ -830,7 +830,7 @@ impl Firmware {
             let budget_ms: u32 = if is_classic { 1000 } else { 10_000 };
             let mut phase = read_phase();
             let mut waited_ms = 0u32;
-            while phase == 0 && waited_ms < budget_ms && self.healthy.load(Ordering::Acquire) {
+            while phase == 0 && waited_ms < budget_ms && self.is_healthy() {
                 fsleep(Delta::from_millis(1));
                 waited_ms += 1;
                 phase = read_phase();
@@ -839,7 +839,7 @@ impl Firmware {
             if phase == 0 && waited_ms >= budget_ms {
                 self.fail_stop("GPU recovery did not reach phase 1 within its budget");
             }
-            if phase == 1 && self.healthy.load(Ordering::Acquire) {
+            if phase == 1 && self.is_healthy() {
                 'phase1: {
                     shim::flush_inval_range(gen_ptr.cast::<u8>(), 64);
                 // SAFETY: `gen_ptr` is within live `priv_cluster`.
@@ -901,7 +901,7 @@ impl Firmware {
                 if !drained {
                     self.fail_stop("kick publishers did not leave the kick gate for a recovery");
                 }
-                if !drained || !self.healthy.load(Ordering::Acquire) { break 'phase1; }
+                if !drained || !self.is_healthy() { break 'phase1; }
                 let mut restart_counts = (0usize, 0usize);
                 let mut recov_before = 0u64;
                 if let Some(v) = verdict.as_ref() {
@@ -932,13 +932,12 @@ impl Firmware {
                 let max_ack_ms: u32 = if is_classic { 500 } else { 10_000 };
                 let mut ack_ms = 0u32;
                 let mut cur = read_phase();
-                while cur != 3 && ack_ms < max_ack_ms && self.healthy.load(Ordering::Acquire) {
+                while cur != 3 && ack_ms < max_ack_ms && self.is_healthy() {
                     fsleep(Delta::from_millis(1));
                     ack_ms += 1;
                     cur = read_phase();
                 }
-                let recovered = cur == 3;
-                if recovered {
+                let reset = if cur == 3 && self.is_healthy() {
                     if verdict.is_some() {
                         self.apply_g17p_recovery_table(priv_cpu, fw_gen, recov_before);
                     }
@@ -953,12 +952,8 @@ impl Firmware {
                         self.clear_j813_last_fragment();
                         self.sksm_wedge.lock().reset();
                     }
-                    if let Some(dev) = self.dev() {
-                        dev_warn!(
-                            dev, "{} GPU recovery gen={} (reset={}) resumed\n", kind, fw_gen, r,
-                        );
-                    }
-                } else {
+                    Some(r)
+                } else if self.is_healthy() {
                     if let Some(dev) = self.dev() {
                         dev_err!(
                             dev, "{} GPU recovery timed out waiting for phase 3 (phase={})\n",
@@ -966,14 +961,17 @@ impl Firmware {
                         );
                     }
                     self.fail_stop("GPU recovery did not reach phase 3");
-                }
+                    None
+                } else { None };
                 if !is_classic {
                     let _tx = self.sksm_tx.lock();
                     self.release_m5_gating_hold();
                 }
-                if recovered {
+                if let Some(r) = reset {
                     for qid in 0..MAX_QIDS as usize {
                         let slots = self.slots.lock();
+                        /* Paired with rtkit_crash_detected_cb under the same lock. */
+                        if !self.is_healthy() { break 'phase1; }
                         let Some(ent) = slots[qid].as_ref() else { continue; };
                         ent.slot.end_held_traversal();
                         if let Some(v) = verdict.as_ref() {
@@ -1006,6 +1004,7 @@ impl Firmware {
                             ent.slot.abort_all(EIO);
                         } else { ent.slot.abort_all(ECANCELED); }
                     }
+                    if !self.is_healthy() { break 'phase1; }
                     if verdict.is_some() && restart_counts != (0, 0) {
                         if let Some(dev) = self.dev() {
                             dev_warn!(dev,
@@ -1016,6 +1015,11 @@ impl Firmware {
                     }
                     self.maybe_clear_pmp_gpu_busy();
                     sksm_recovered = !is_classic;
+                    if let Some(dev) = self.dev().filter(|_| self.is_healthy()) {
+                        dev_warn!(
+                            dev, "{} GPU recovery gen={} (reset={}) resumed\n", kind, fw_gen, r,
+                        );
+                    }
                 }
                 }
             }
