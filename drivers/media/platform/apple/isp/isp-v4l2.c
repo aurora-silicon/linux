@@ -924,6 +924,9 @@ static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 		v4l2_ctrl_grab(isp->power_line_frequency, true);
 		v4l2_ctrl_grab(isp->sharpness, true);
 		v4l2_ctrl_grab(isp->ae_bias, true);
+		v4l2_ctrl_grab(isp->auto_wb, true);
+		v4l2_ctrl_grab(isp->wb_temp, true);
+		v4l2_ctrl_grab(isp->lock_3a, true);
 	}
 	v4l2_ctrl_grab(isp->face_detect, true);
 
@@ -937,6 +940,9 @@ static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 		v4l2_ctrl_grab(isp->face_detect, false);
 		v4l2_ctrl_grab(isp->sharpness, false);
 		v4l2_ctrl_grab(isp->ae_bias, false);
+		v4l2_ctrl_grab(isp->auto_wb, false);
+		v4l2_ctrl_grab(isp->wb_temp, false);
+		v4l2_ctrl_grab(isp->lock_3a, false);
 		isp_vb2_release_buffers(isp, VB2_BUF_STATE_QUEUED);
 	}
 
@@ -963,6 +969,9 @@ static void isp_vb2_stop_streaming(struct vb2_queue *q)
 	v4l2_ctrl_grab(isp->face_detect, false);
 	v4l2_ctrl_grab(isp->sharpness, false);
 	v4l2_ctrl_grab(isp->ae_bias, false);
+	v4l2_ctrl_grab(isp->auto_wb, false);
+	v4l2_ctrl_grab(isp->wb_temp, false);
+	v4l2_ctrl_grab(isp->lock_3a, false);
 }
 
 int apple_isp_video_suspend(struct apple_isp *isp)
@@ -1697,6 +1706,21 @@ static int isp_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_AUTO_EXPOSURE_BIAS:
 		err = apple_isp_set_ae_bias(isp, ctrl->val);
 		break;
+	case V4L2_CID_AUTO_WHITE_BALANCE: {
+		bool wb_locked = isp->lock_3a &&
+				 (isp->lock_3a->cur.val & V4L2_LOCK_WHITE_BALANCE);
+		u32 temp_k = isp->wb_temp ? isp->wb_temp->val :
+					    ISP_WB_TEMP_DEFAULT;
+
+		err = apple_isp_set_wb(isp, ctrl->val, temp_k, wb_locked);
+		break;
+	}
+	case V4L2_CID_3A_LOCK: {
+		bool auto_wb = !isp->auto_wb || isp->auto_wb->cur.val;
+
+		err = apple_isp_set_3a_lock(isp, ctrl->val, auto_wb);
+		break;
+	}
 	default:
 		return -EINVAL;
 	}
@@ -1707,8 +1731,42 @@ static int isp_s_ctrl(struct v4l2_ctrl *ctrl)
 	return err;
 }
 
+static int isp_g_volatile_wb_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct apple_isp *isp =
+		container_of(ctrl->handler, struct apple_isp, ctrl_handler);
+	u32 cct = READ_ONCE(isp->frame_cct);
+
+	if (ctrl->id != V4L2_CID_AUTO_WHITE_BALANCE || !isp->wb_temp)
+		return -EINVAL;
+
+	if (test_bit(ISP_STATE_STREAMING, &isp->state) &&
+	    apple_isp_has_live_ctrls(isp) && !isp_is_p010(isp) &&
+	    isp->fw_state == ISP_FW_RUNNING &&
+	    !apple_isp_stream_broken(isp)) {
+		u32 fw_cct = 0;
+
+		lockdep_assert_held(&isp->video_lock);
+		if (!apple_isp_get_wb_temp(isp, &fw_cct) && fw_cct) {
+			cct = fw_cct;
+			WRITE_ONCE(isp->frame_cct, cct);
+		} else if (READ_ONCE(isp->ipc_error)) {
+			apple_isp_video_error(isp);
+		}
+	}
+
+	isp->wb_temp->val = clamp_t(u32, cct ?: ISP_WB_TEMP_DEFAULT,
+				    ISP_WB_TEMP_MIN, ISP_WB_TEMP_MAX);
+	return 0;
+}
+
 static const struct v4l2_ctrl_ops isp_ctrl_ops = {
 	.s_ctrl = isp_s_ctrl,
+};
+
+static const struct v4l2_ctrl_ops isp_wb_ctrl_ops = {
+	.s_ctrl = isp_s_ctrl,
+	.g_volatile_ctrl = isp_g_volatile_wb_ctrl,
 };
 
 static int isp_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
@@ -1851,7 +1909,7 @@ int apple_isp_setup_video(struct apple_isp *isp)
 	 * to 15 fps in low light rather than raise the gain, which lowers
 	 * the noise; clearing exposure priority holds the frame rate.
 	 */
-	v4l2_ctrl_handler_init(&isp->ctrl_handler, 7);
+	v4l2_ctrl_handler_init(&isp->ctrl_handler, 10);
 	isp->exposure_priority =
 		v4l2_ctrl_new_std(&isp->ctrl_handler, &isp_ctrl_ops,
 				  V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0, 1, 1,
@@ -1891,6 +1949,26 @@ int apple_isp_setup_video(struct apple_isp *isp)
 					       ISP_AE_BIAS_NUM - 1,
 					       ISP_AE_BIAS_DEFAULT,
 					       isp_ae_bias_qmenu);
+	if (apple_isp_has_wb(isp)) {
+		isp->frame_cct = ISP_WB_TEMP_DEFAULT;
+		isp->auto_wb =
+			v4l2_ctrl_new_std(&isp->ctrl_handler, &isp_wb_ctrl_ops,
+					  V4L2_CID_AUTO_WHITE_BALANCE,
+					  0, 1, 1, 1);
+		isp->wb_temp =
+			v4l2_ctrl_new_std(&isp->ctrl_handler, &isp_wb_ctrl_ops,
+					  V4L2_CID_WHITE_BALANCE_TEMPERATURE,
+					  ISP_WB_TEMP_MIN, ISP_WB_TEMP_MAX,
+					  1, ISP_WB_TEMP_DEFAULT);
+		if (isp->auto_wb && isp->wb_temp)
+			v4l2_ctrl_auto_cluster(2, &isp->auto_wb, 0, true);
+	}
+	if (apple_isp_has_lock_3a(isp))
+		isp->lock_3a =
+			v4l2_ctrl_new_std(&isp->ctrl_handler, &isp_ctrl_ops,
+					  V4L2_CID_3A_LOCK, 0,
+					  V4L2_LOCK_EXPOSURE |
+					  V4L2_LOCK_WHITE_BALANCE, 0, 0);
 	if (isp->hw->meta_exposure)
 		isp_init_exposure_ctrls(isp);
 	if (isp->hw->fw_abi == ISP_FW_ABI_H17 && isp->hw->peer_doorbell &&

@@ -1615,6 +1615,7 @@ struct isp_test_live_ctrl_ctx {
 	u32 arg1[16];
 	int fail_err;
 	int set_ipc_error;
+	u32 reply_cct;
 };
 
 static int isp_test_live_ctrl_cmd_stub(struct apple_isp *isp, void *args,
@@ -1631,6 +1632,13 @@ static int isp_test_live_ctrl_cmd_stub(struct apple_isp *isp, void *args,
 	ctx->calls++;
 	if (ctx->set_ipc_error)
 		WRITE_ONCE(isp->ipc_error, ctx->set_ipc_error);
+	if (!ctx->fail_err && words[1] == CISP_CMD_CH_AWB_CCT_GET &&
+	    isp->cmd_virt && outsize >= sizeof(struct cmd_ch_awb_cct_get)) {
+		struct cmd_ch_awb_cct_get *r = isp->cmd_virt;
+
+		memcpy(r, args, sizeof(*r));
+		r->cct = ctx->reply_cct;
+	}
 	return ctx->fail_err;
 }
 
@@ -1809,6 +1817,183 @@ static void isp_test_live_ctrls_dispatch_and_grab(struct kunit *test)
 	v4l2_ctrl_handler_free(&isp->ctrl_handler);
 }
 
+static void isp_test_wb_and_3a_lock_v4l2(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_live = {
+		.gen = ISP_GEN_T8103,
+		.fw_abi = ISP_FW_ABI_LEGACY,
+		.meta_exposure = true,
+		.wb_ctrl = true,
+		.lock_3a_ctrl = true,
+		.live_ctrls = true,
+	};
+	static const struct apple_isp_hw hw_static = {
+		.gen = ISP_GEN_T6040,
+		.fw_abi = ISP_FW_ABI_H17,
+		.wb_ctrl = true,
+		.lock_3a_ctrl = true,
+		.live_ctrls = false,
+	};
+	struct isp_test_live_ctrl_ctx ctx = {};
+	struct apple_isp *isp = isp_test_alloc(test);
+
+	isp->hw = &hw_live;
+	isp->frame_rate = ISP_FRAME_RATE_DEFAULT;
+	isp->cmd_virt = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	isp_get_current_format(isp)->pixelformat = V4L2_PIX_FMT_NV12;
+	isp_test_init_mock_vbq(isp, &isp->vbq);
+
+	v4l2_ctrl_handler_init(&isp->ctrl_handler, 5);
+	isp->frame_cct = ISP_WB_TEMP_DEFAULT;
+	isp->auto_wb = v4l2_ctrl_new_std(&isp->ctrl_handler, &isp_wb_ctrl_ops,
+					 V4L2_CID_AUTO_WHITE_BALANCE,
+					 0, 1, 1, 1);
+	isp->wb_temp = v4l2_ctrl_new_std(&isp->ctrl_handler, &isp_wb_ctrl_ops,
+					 V4L2_CID_WHITE_BALANCE_TEMPERATURE,
+					 ISP_WB_TEMP_MIN, ISP_WB_TEMP_MAX,
+					 1, ISP_WB_TEMP_DEFAULT);
+	KUNIT_ASSERT_NOT_NULL(test, isp->auto_wb);
+	KUNIT_ASSERT_NOT_NULL(test, isp->wb_temp);
+	v4l2_ctrl_auto_cluster(2, &isp->auto_wb, 0, true);
+	isp->lock_3a = v4l2_ctrl_new_std(&isp->ctrl_handler, &isp_ctrl_ops,
+					 V4L2_CID_3A_LOCK, 0,
+					 V4L2_LOCK_EXPOSURE |
+					 V4L2_LOCK_WHITE_BALANCE, 0, 0);
+	isp_init_exposure_ctrls(isp);
+	KUNIT_ASSERT_EQ(test, isp->ctrl_handler.error, 0);
+
+	/* Exposure telemetry keeps RO + VOLATILE for userspace denoisers. */
+	KUNIT_ASSERT_NOT_NULL(test, isp->gain);
+	KUNIT_ASSERT_NOT_NULL(test, isp->exposure);
+	KUNIT_EXPECT_EQ(test,
+			isp->gain->flags & (V4L2_CTRL_FLAG_READ_ONLY |
+					    V4L2_CTRL_FLAG_VOLATILE),
+			(unsigned long)(V4L2_CTRL_FLAG_READ_ONLY |
+					V4L2_CTRL_FLAG_VOLATILE));
+	KUNIT_EXPECT_EQ(test,
+			isp->exposure->flags & (V4L2_CTRL_FLAG_READ_ONLY |
+						V4L2_CTRL_FLAG_VOLATILE),
+			(unsigned long)(V4L2_CTRL_FLAG_READ_ONLY |
+					V4L2_CTRL_FLAG_VOLATILE));
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, isp_cmd_send,
+				   isp_test_live_ctrl_cmd_stub);
+	kunit_activate_static_stub(test, apple_isp_start_streaming,
+				   isp_test_live_ctrl_start_stub);
+	kunit_activate_static_stub(test, apple_isp_stop_streaming_hw,
+				   isp_test_live_ctrl_stop_stub);
+
+	/* Auto cluster starts inactive/volatile and returns cached CCT idle. */
+	KUNIT_EXPECT_TRUE(test, isp->wb_temp->flags & V4L2_CTRL_FLAG_INACTIVE);
+	KUNIT_EXPECT_TRUE(test, isp->wb_temp->flags & V4L2_CTRL_FLAG_VOLATILE);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(isp->wb_temp),
+			ISP_WB_TEMP_DEFAULT);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 0U);
+
+	/* Live NV12 stream keeps WB and 3A lock ungrabbed and queries CCT. */
+	mutex_lock(&isp->video_lock);
+	KUNIT_ASSERT_EQ(test, isp_vb2_start_streaming(&isp->vbq, 2), 0);
+	KUNIT_EXPECT_FALSE(test, isp->auto_wb->flags & V4L2_CTRL_FLAG_GRABBED);
+	KUNIT_EXPECT_FALSE(test, isp->wb_temp->flags & V4L2_CTRL_FLAG_GRABBED);
+	KUNIT_EXPECT_FALSE(test, isp->lock_3a->flags & V4L2_CTRL_FLAG_GRABBED);
+
+	ctx.reply_cct = 3310;
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(isp->wb_temp), 3310);
+	KUNIT_ASSERT_EQ(test, ctx.calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.opcodes[0], (u32)CISP_CMD_CH_AWB_CCT_GET);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(isp->frame_cct), 3310U);
+
+	/*
+	 * Transitioning auto -> manual invokes g_volatile_ctrl first to carry
+	 * over the current live Kelvin CCT, then SUSPEND + CCT_MANUAL.
+	 */
+	ctx.calls = 0;
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(isp->auto_wb, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->wb_temp->flags & V4L2_CTRL_FLAG_VOLATILE);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx.opcodes[0], (u32)CISP_CMD_CH_AWB_CCT_GET);
+	KUNIT_EXPECT_EQ(test, ctx.opcodes[1],
+			(u32)CISP_CMD_CH_AWB_UPDATE_SUSPEND);
+	KUNIT_EXPECT_EQ(test, ctx.opcodes[2], (u32)CISP_CMD_CH_AWB_CCT_MANUAL);
+	KUNIT_EXPECT_EQ(test, ctx.arg0[2], 3310U);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(isp->wb_temp), 3310);
+
+	ctx.calls = 0;
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(isp->wb_temp, 2900), 0);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.opcodes[0],
+			(u32)CISP_CMD_CH_AWB_UPDATE_SUSPEND);
+	KUNIT_EXPECT_EQ(test, ctx.opcodes[1], (u32)CISP_CMD_CH_AWB_CCT_MANUAL);
+	KUNIT_EXPECT_EQ(test, ctx.arg0[1], 2900U);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(isp->wb_temp), 2900);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 2U);
+
+	/* 3A lock while in manual WB updates AE only and preserves manual WB. */
+	ctx.calls = 0;
+	KUNIT_EXPECT_EQ(test,
+			v4l2_ctrl_s_ctrl(isp->lock_3a,
+					 V4L2_LOCK_EXPOSURE |
+					 V4L2_LOCK_WHITE_BALANCE),
+			0);
+	KUNIT_ASSERT_EQ(test, ctx.calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.opcodes[0],
+			(u32)CISP_CMD_CH_AE_UPDATE_SUSPEND);
+
+	/* Returning to auto WB while WB lock bit is set holds AWB suspended. */
+	ctx.calls = 0;
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(isp->auto_wb, 1), 0);
+	KUNIT_ASSERT_EQ(test, ctx.calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.opcodes[0],
+			(u32)CISP_CMD_CH_AWB_UPDATE_SUSPEND);
+
+	/* Clearing 3A lock resumes both AE and AWB. */
+	ctx.calls = 0;
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(isp->lock_3a, 0), 0);
+	KUNIT_ASSERT_EQ(test, ctx.calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.opcodes[0],
+			(u32)CISP_CMD_CH_AE_UPDATE_RESUME);
+	KUNIT_EXPECT_EQ(test, ctx.opcodes[1],
+			(u32)CISP_CMD_CH_AWB_UPDATE_RESUME);
+
+	/* Fatal IPC error during volatile CCT readback marks vb2 error. */
+	ctx.calls = 0;
+	ctx.fail_err = -ETIME;
+	ctx.set_ipc_error = -ETIME;
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(isp->wb_temp), 3310);
+	KUNIT_EXPECT_TRUE(test, isp->vbq.error);
+
+	isp_vb2_stop_streaming(&isp->vbq);
+
+	/* Non-live SoCs and P010 grab WB and 3A lock and skip live CCT IPC. */
+	memset(&ctx, 0, sizeof(ctx));
+	isp->hw = &hw_static;
+	isp->vbq.error = 0;
+	WRITE_ONCE(isp->ipc_error, 0);
+	KUNIT_ASSERT_EQ(test, isp_vb2_start_streaming(&isp->vbq, 2), 0);
+	KUNIT_EXPECT_TRUE(test, isp->auto_wb->flags & V4L2_CTRL_FLAG_GRABBED);
+	KUNIT_EXPECT_TRUE(test, isp->wb_temp->flags & V4L2_CTRL_FLAG_GRABBED);
+	KUNIT_EXPECT_TRUE(test, isp->lock_3a->flags & V4L2_CTRL_FLAG_GRABBED);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(isp->lock_3a, 1), -EBUSY);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(isp->wb_temp), 3310);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 0U);
+	isp_vb2_stop_streaming(&isp->vbq);
+
+	isp->hw = &hw_live;
+	isp_get_current_format(isp)->pixelformat = V4L2_PIX_FMT_P010;
+	KUNIT_ASSERT_EQ(test, isp_vb2_start_streaming(&isp->vbq, 2), 0);
+	KUNIT_EXPECT_TRUE(test, isp->auto_wb->flags & V4L2_CTRL_FLAG_GRABBED);
+	KUNIT_EXPECT_TRUE(test, isp->wb_temp->flags & V4L2_CTRL_FLAG_GRABBED);
+	KUNIT_EXPECT_TRUE(test, isp->lock_3a->flags & V4L2_CTRL_FLAG_GRABBED);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(isp->wb_temp), 3310);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 0U);
+	isp_vb2_stop_streaming(&isp->vbq);
+	mutex_unlock(&isp->video_lock);
+
+	v4l2_ctrl_handler_free(&isp->ctrl_handler);
+}
+
 static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_revoke_during_start),
 	KUNIT_CASE(isp_test_buf_queue_revoked),
@@ -1825,6 +2010,7 @@ static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_t8103_meta_exposure),
 	KUNIT_CASE(isp_test_exposure_control_gate),
 	KUNIT_CASE(isp_test_live_ctrls_dispatch_and_grab),
+	KUNIT_CASE(isp_test_wb_and_3a_lock_v4l2),
 	KUNIT_CASE(isp_test_imx958_last_lease_requeue),
 	KUNIT_CASE(isp_test_nv12_t8103_last_lease_requeue),
 	KUNIT_CASE(isp_test_submit_meta_pools),

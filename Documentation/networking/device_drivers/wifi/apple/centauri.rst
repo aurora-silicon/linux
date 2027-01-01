@@ -83,6 +83,12 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   time in milliseconds. On bring-up, the firmware's initial country code
   (command 10) is passed to ``regulatory_hint()`` when valid. Runtime MAC
   address changes are supported via ``.ndo_set_mac_address`` while idle.
+  They stop the station interface (command 3) and start it again (commands
+  1 and 2). On T8142 and T8152 hosts the driver also does this before a join
+  (command ``0x20000``) if the host slept (command 6) after the last
+  completed scan and the last start of the interface. The firmware is not
+  ready for a join then and stops. If the interface does not start again,
+  the driver restarts the chip.
 * **Data Path, NAPI GRO & Ring Resilience:** RX (ring 12 / completion 207)
   is drained via NAPI (``napi_gro_receive()``) and decodes both standard
   and extended-prefix RX frames, returning buffer cookies to the refill
@@ -176,7 +182,12 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   sequence when none was heard yet; a peer is not given to the firmware
   again within 5 s. ``awdl_peers`` lists each advertised sequence
   (``seq`` rows) and ``awdl_status`` counts the peers added with their
-  own sequence and how many of those differ from ours. Unicast TX (or an ``add``
+  own sequence and how many of those differ from ours. The peer's HT and VHT
+  capabilities (TLVs ``0x07`` and ``0x11`` of its action frames) follow the
+  sequence in the same command (``0xff11``) when both were heard;
+  ``awdl_status`` counts these and the peers added without them, and a peer
+  heard to have them only after it was added is added again while it has no
+  TX ring. Unicast TX (or an ``add``
   written to ``awdl_peers``) opens one of four per-peer TX rings (32..35,
   also on completion ring 78). When all four are taken, the idle ring
   unused the longest goes to the new peer, and only after 5 s unused;
@@ -184,7 +195,12 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   on completion ring 76 stay with the station interface. Stopping
   ``awdl0`` or recycling a peer ring sends the 4-byte transfer-ring close
   message (opcode ``0x0003``) before ``CEN_AWDL_CMD_STOP`` or reopening
-  the ring.
+  the ring. Each AWDL TX ring has 256 slots, of which at most 128 are in
+  flight, so all five together stay below the 1024 entries of completion
+  ring 78 they share.
+
+  Received data goes through a NAPI instance of ``awdl0``, so GRO merges
+  the segments of a TCP stream before they reach the stack.
 
   When the firmware reports ``fw_llc_encap == 0`` the driver adds the
   16-byte LLC/SNAP + AWDL data header on TX and removes it on RX (also

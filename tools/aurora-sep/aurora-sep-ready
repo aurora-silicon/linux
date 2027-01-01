@@ -264,7 +264,7 @@ while :; do
             not_ready "the enrolled fingerprints were not restored; matching is unavailable this boot"
             ;;
         refused)
-            not_ready "the enclave refused the stored enrolment; enrol the fingerprints again"
+            not_ready "the enclave refused the stored enrolment. Don't enrol again yet, that can delete every saved fingerprint; 'journalctl -k -g \"Touch ID\"' says what to do"
             ;;
         *) not_ready "the sensor attached, but the fingerprint restore did not run" ;;
         esac

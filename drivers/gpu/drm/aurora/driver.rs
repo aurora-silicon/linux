@@ -913,7 +913,8 @@ impl platform::Driver for AuroraPlatformDriver {
             }
             fw.set_clpc_ctx(Some(clpc.clone()));
             if let Some(ref c) = cooling {
-                if let Err(e) = c.bind_cdev(raw_dev) {
+                let (mhz, rows) = fw.cooling_state_mhz();
+                if let Err(e) = c.bind_cdev(raw_dev, &mhz[..rows]) {
                     dev_warn!(dev, "Aurora GPU: thermal cooling device not bound: {:?}\n", e);
                 }
                 fw.set_cooling_ctx(c.raw());

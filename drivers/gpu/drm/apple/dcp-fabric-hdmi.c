@@ -515,8 +515,9 @@ static bool dcp_hdmi_converter_set(struct apple_dcp *dcp, bool on)
 
 /*
  * Power the converter down for a firmware-driven sleep and record it as off,
- * so the connect on resume knows the converter is cold-booting and skips the
- * 2 s wait for link configuration.
+ * so the connect on resume knows the converter is cold-booting. On the 13.5
+ * line that connect skips the 2 s wait for link configuration, on firmware 27
+ * it keeps the port when the wait ends without one.
  */
 void dcp_fabric_hdmi_converter_sleep_off(struct apple_dcp *dcp)
 {

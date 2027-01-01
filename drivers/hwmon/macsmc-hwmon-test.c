@@ -1126,6 +1126,12 @@ static void macsmc_hwmon_test_temp_no_data_marker(struct kunit *test)
 		int error;
 		long expected;
 	} cases[] = {
+		/* TTPD on J716s returns both of these finite floats. */
+		{ 0xcd924920, -ENODATA },	/* -306783232.0f */
+		{ 0xcd92491f, -ENODATA },	/* -306783200.0f */
+		{ 0xc3889354, -ENODATA },	/* -273151 mC */
+		{ 0xc3889334, 0, -273150 },
+		{ 0xc1200000, 0, -10000 },
 		/* 1024.0 C is the SMC no-reading marker (for example TNSz on K116s). */
 		{ 0x44800000, -ENODATA },	/* 1024.0f */
 		{ 0x447fffff, 0, 1023999 },	/* just below 1024.0f */
@@ -3199,6 +3205,72 @@ static void macsmc_fan_test_cooling_profiles(struct kunit *test)
 	fan_test_released(test, t);
 }
 
+/* A short gap between two hot loads must not restart cold fan spin-up. */
+static void macsmc_fan_test_desktop_rebound(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct macsmc_hwmon *hwmon = &t->hwmon;
+	struct macsmc_hwmon_fans *fans = &hwmon->fan;
+	struct thermal_zone_device *tz;
+	int balanced = PLATFORM_PROFILE_BALANCED;
+
+	fan_test_cooling_init(test, t);
+	hwmon->die_limits_valid = true;
+	hwmon->die_passive_mc = 100000;
+	hwmon->die_hot_mc = 110000;
+	fans->guard_hyst = 10000;
+	fans->ramp_ms = MACSMC_FAN_RAMP_DOWN_MS;
+	fan_test_profile = balanced;
+	kunit_activate_static_stub(test, macsmc_fan_read_profile, fan_test_read_profile);
+
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 96000), 420U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 100000), 600U);
+	fans->desktop = true;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 85000), 0U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 90000), 150U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 96000), 800U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 98000), 800U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit_with_slow(hwmon, balanced,
+								103000, 99000), 800U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 103000), 900U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 106000), 1000U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, PLATFORM_PROFILE_LOW_POWER,
+						      98000), 200U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, PLATFORM_PROFILE_PERFORMANCE,
+						      90000), 1000U);
+
+	t->temp[0] = t->temp[1] = 0x42200000; /* 40 C */
+	tz = macsmc_fan_register(hwmon);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tz);
+	/* An isolated spike from idle stays quiet. */
+	fan_test_sample(test, tz, 0, 0x42bc0000, 0); /* 94 C */
+	fan_test_released(test, t);
+
+	/* A warm fan stays kernel-owned while it coasts down through 79 C. */
+	fan_test_sample(test, tz, 0, FAN_TEST_T95, 10);
+	KUNIT_ASSERT_TRUE(test, t->fans[0].kernel);
+	fan_test_sample(test, tz, 0, FAN_TEST_T79, 6);
+	KUNIT_ASSERT_TRUE(test, t->fans[0].kernel);
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, 0U);
+	fan_test_elapse(t, 12000);
+	fan_test_watch(t);
+	for (int i = 0; i < ARRAY_SIZE(t->fans); i++)
+		KUNIT_EXPECT_LT(test, t->target[i], FAN_TEST_F3000);
+
+	/* One poll later the filtered zone is still below the pre-spin band. */
+	fan_test_sample(test, tz, 0, 0x42bc0000, 7);
+	KUNIT_EXPECT_LT(test, fans->temp_mc, 85000);
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, 583U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_thermal_demand(hwmon), 583U);
+	/* 1350 + (5777 - 1350) * 583 / 1000 = 3930 RPM. */
+	for (int i = 0; i < ARRAY_SIZE(t->fans); i++)
+		KUNIT_EXPECT_EQ(test, t->target[i], 0x4575a000U);
+	KUNIT_EXPECT_FALSE(test, fans->guard_hot);
+	fans->ramp_ms = 0;
+	fan_test_sample(test, tz, 0, 0x42480000, 0);
+	fan_test_released(test, t);
+}
+
 /*
  * Disabling macsmc_fans while warm releases thermal fan ownership and disarms
  * the guard for idle fans without disturbing userspace or GPU owners, and
@@ -4776,6 +4848,7 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_cooling_profiles),
 	KUNIT_CASE(macsmc_fan_test_zone_disable),
 	KUNIT_CASE(macsmc_fan_test_ema_time_based),
+	KUNIT_CASE(macsmc_fan_test_desktop_rebound),
 	KUNIT_CASE(macsmc_fan_test_kernel_guard),
 	KUNIT_CASE(macsmc_fan_test_balanced_curve_and_offset),
 	KUNIT_CASE(macsmc_fan_test_cooling_owners),

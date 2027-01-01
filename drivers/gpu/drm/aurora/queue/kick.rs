@@ -1661,9 +1661,10 @@ impl Queue {
                         }
                     };
                     stamp_prep.barriers = ring::barrier_bits(cmd);
-                    let classic_rt = is_compute && (scs.needed != 0
-                            || cmd.compute_ray.traces() || cmd.compute.compute_flags
-                                & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD != 0);
+                    let isolated = is_compute && classic_compute_isolated(cmd, scs);
+                    // Keep the doorbell policy for builds even when they can share the engine.
+                    let classic_rt = isolated || (is_compute && cmd.compute.compute_flags
+                        & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD != 0);
                     let mut _manager_freed: Option<Arc<crate::vm::ClassicScsFw>> = None;
                     let mut classic_guard = if self.spec.is_classic() {
                         let turn = crate::fw::ClassicTurn {
@@ -1673,7 +1674,7 @@ impl Queue {
                         let claim = if is_compute {
                             let pipe = self.stamp_slot.fence_context();
                             match self.fw.classic_begin_compute(
-                                self.vm.id, pipe, turn, classic_rt,
+                                self.vm.id, pipe, turn, isolated,
                                 self.classic_compute.as_ref().map_or(0, |c| c.owner.ewma_us()),
                             ) {
                                 Ok(c) => c,

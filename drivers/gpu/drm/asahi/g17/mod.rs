@@ -3621,6 +3621,14 @@ impl gpu::Gpu for Gpu {
         true
     }
 
+    fn supports_gem_residency(&self) -> bool {
+        true
+    }
+
+    fn supports_bounded_reclaim(&self) -> bool {
+        true
+    }
+
     // get_params() reports DRM_ASAHI_FEATURE_SPARSE_TILES on every G17 variant.
     fn sparse_tiles(&self) -> bool {
         true
