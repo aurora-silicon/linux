@@ -231,6 +231,30 @@ static void dcpaud_legacy_suspend_waits_for_dma(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 0);
 }
 
+static int dcpaud_legacy_stuck(struct dma_chan *chan, bool bounded)
+{
+	return -EBUSY;
+}
+
+/* A system sleep does not wait for a stuck channel: sync_stop is called again */
+static void dcpaud_legacy_sleep_keeps_undrained_stream(struct kunit *test)
+{
+	struct dcp_audio *audio;
+	struct snd_pcm_substream *sub = dcpaud_legacy_setup(test, &audio);
+
+	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_SUSPEND), 0);
+	kunit_activate_static_stub(test, dcpaud_drain, dcpaud_legacy_stuck);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_sync_stop(sub), 0);
+	KUNIT_EXPECT_TRUE(test, sub->runtime->stop_operating);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 1);
+
+	kunit_deactivate_static_stub(test, dcpaud_drain);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_sync_stop(sub), 0);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_current->usage_at_drain, 1);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 0);
+}
+
 static void dcpaud_legacy_failed_start(struct kunit *test)
 {
 	struct dcp_audio *audio;
@@ -1085,6 +1109,7 @@ static void dcpaud_legacy_refine_fmt_mask_zeroes_upper_bits(struct kunit *test)
 static struct kunit_case dcpaud_legacy_cases[] = {
 	KUNIT_CASE(dcpaud_legacy_stop_waits_for_dma),
 	KUNIT_CASE(dcpaud_legacy_suspend_waits_for_dma),
+	KUNIT_CASE(dcpaud_legacy_sleep_keeps_undrained_stream),
 	KUNIT_CASE(dcpaud_legacy_failed_start),
 	KUNIT_CASE(dcpaud_legacy_close_after_failed_start),
 	KUNIT_CASE(dcpaud_legacy_void_takes_no_reference),

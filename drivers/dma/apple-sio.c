@@ -2117,6 +2117,17 @@ int apple_sio_synchronize_bounded(struct dma_chan *chan)
 EXPORT_SYMBOL_GPL(apple_sio_synchronize_bounded);
 
 /* See include/linux/dma/apple-sio.h */
+int apple_sio_synchronize(struct dma_chan *chan)
+{
+	if (chan->device->device_synchronize != sio_synchronize) {
+		dmaengine_synchronize(chan);
+		return 0;
+	}
+	return sio_synchronize_chan(to_sio_chan(chan), sio_call_terminate);
+}
+EXPORT_SYMBOL_GPL(apple_sio_synchronize);
+
+/* See include/linux/dma/apple-sio.h */
 bool apple_sio_owns_chan(struct dma_chan *chan)
 {
 	return chan->device->device_synchronize == sio_synchronize;

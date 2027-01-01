@@ -121,6 +121,8 @@ struct dcp_audio {
 	struct dcp_sound_cookie link_cookie;
 	/* START issued the stream's DMA */
 	bool stream_dma;
+	/* START failed after that: no other START until sync_stop drained the DMA */
+	bool start_failed;
 	/* STOP left the DMA playing the cleared buffer, see dcp_pcm_native_sync_stop() */
 	bool dma_cleared;
 	/* Drops a held link whose service went, see dcpaud_disconnect() */
@@ -589,6 +591,16 @@ static bool dcpaud_chan_is_sio(struct dma_chan *chan)
 }
 
 /*
+ * 0 once the firmware reads no buffer of an ended stream any more. -EBUSY if it
+ * may still do: bounded, or in a system sleep.
+ */
+static int dcpaud_drain(struct dma_chan *chan, bool bounded)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcpaud_drain, chan, bounded);
+	return bounded ? apple_sio_synchronize_bounded(chan) : apple_sio_synchronize(chan);
+}
+
+/*
  * A display ADMAC fills its FIFO as soon as it starts, and the position counts
  * what it fetched: a client that queued less underruns at once. BATCH tells
  * clients that the position runs ahead: they queue a period more, which has to
@@ -787,6 +799,23 @@ static bool dcpaud_take_pm(struct snd_pcm_substream *substream)
 	snd_pcm_stream_unlock_irq(substream);
 
 	return held;
+}
+
+/*
+ * The DMA has not ended: the PCM core calls sync_stop again before it frees or
+ * replaces the buffer, and the stream's runtime PM reference goes then. The
+ * core cleared its flag before this sync_stop, so it is set again here.
+ */
+static void dcpaud_sync_stop_again(struct snd_pcm_substream *substream, bool held)
+{
+	struct dcp_audio *dcpaud = substream->pcm->private_data;
+
+	if (!held)
+		pm_runtime_get_noresume(dcpaud->dev);
+	snd_pcm_stream_lock_irq(substream);
+	dcpaud_substream_card(substream)->pm_held = true;
+	substream->runtime->stop_operating = true;
+	snd_pcm_stream_unlock_irq(substream);
 }
 
 static int dcp_pcm_close(struct snd_pcm_substream *substream)
@@ -1140,8 +1169,12 @@ static int dcp_pcm_sync_stop(struct snd_pcm_substream *substream)
 	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
 
 	cancel_delayed_work_sync(&cpriv->void_work);
-	if (substream->runtime->private_data)
-		snd_dmaengine_pcm_sync_stop(substream);
+	/* Only a system sleep does not wait for its end */
+	if (substream->runtime->private_data &&
+	    dcpaud_drain(snd_dmaengine_pcm_get_chan(substream), false)) {
+		dcpaud_sync_stop_again(substream, dcpaud_take_pm(substream));
+		return 0;
+	}
 
 	if (dcpaud_take_pm(substream))
 		pm_runtime_put_autosuspend(dcpaud->dev);
@@ -1706,12 +1739,13 @@ static int dcp_pcm_native_start(struct snd_pcm_substream *substream, int cmd)
 		if (ret) {
 			/*
 			 * In a group of linked streams the PCM core doesn't
-			 * undo the START that failed: no STOP and no sync_stop,
-			 * and the buffer is freed next. End the DMA here.
+			 * undo the START that failed: no STOP, and no sync_stop
+			 * before the buffer is freed. End the DMA here, and have
+			 * sync_stop wait for its end, outside the stream locks.
 			 */
 			snd_dmaengine_pcm_trigger(substream, SNDRV_PCM_TRIGGER_STOP);
-			if (!apple_sio_synchronize_bounded(dcpaud->chan))
-				WRITE_ONCE(dcpaud->stream_dma, false);
+			WRITE_ONCE(dcpaud->start_failed, true);
+			substream->runtime->stop_operating = true;
 			return ret;
 		}
 	}
@@ -1738,6 +1772,13 @@ static int dcp_pcm_native_trigger(struct snd_pcm_substream *substream, int cmd)
 	case SNDRV_PCM_TRIGGER_RESUME:
 		if (cpriv->open_unplugged)
 			return dcpaud_void_start(substream);
+		/*
+		 * The failed START's DMA may still run. As for an xrun, the PCM
+		 * core then asks for a prepare, which waits for the DMA's end;
+		 * on another error PipeWire only sends START again.
+		 */
+		if (READ_ONCE(dcpaud->start_failed))
+			return -EPIPE;
 
 		/*
 		 * Put in sync_stop, once the DMA is drained and the link
@@ -1752,6 +1793,9 @@ static int dcp_pcm_native_trigger(struct snd_pcm_substream *substream, int cmd)
 		return dcp_pcm_native_start(substream, cmd);
 
 	case SNDRV_PCM_TRIGGER_STOP:
+		/* The PCM core's undo of a START that ended its DMA itself */
+		if (READ_ONCE(dcpaud->start_failed))
+			return 0;
 		/*
 		 * The DMA plays the cleared buffer on, with the stream's PM
 		 * reference, until sync_stop hands over to the held link's
@@ -1783,7 +1827,7 @@ static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
 	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
-	bool held;
+	bool held, start_failed;
 	int ret = 0;
 
 	cancel_delayed_work_sync(&cpriv->void_work);
@@ -1793,6 +1837,11 @@ static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 
 	/* Before the link lock, which START takes under the stream lock. */
 	held = dcpaud_take_pm(substream);
+	/*
+	 * Before the wait: after a drop, another thread may prepare and START
+	 * the stream meanwhile, and that DMA is not the one waited for.
+	 */
+	start_failed = READ_ONCE(dcpaud->start_failed);
 	WRITE_ONCE(dcpaud->stream_dma, false);
 	if (READ_ONCE(dcpaud->dma_cleared)) {
 		scoped_guard(mutex, &dcpaud->link_lock) {
@@ -1808,13 +1857,13 @@ static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 			    !dcp_audiosrv_link_live(dcpaud->dcp_dev) ||
 			    dcpaud_silence_start(dcpaud)) {
 				dmaengine_terminate_async(dcpaud->chan);
-				ret = apple_sio_synchronize_bounded(dcpaud->chan);
+				ret = dcpaud_drain(dcpaud->chan, true);
 				dcpaud_link_teardown(dcpaud);
 			} else {
 				/* The silence carries the stream's PM reference on. */
 				held = false;
 				dmaengine_terminate_async(dcpaud->chan);
-				ret = apple_sio_synchronize_bounded(dcpaud->chan);
+				ret = dcpaud_drain(dcpaud->chan, true);
 			}
 		}
 		/*
@@ -1822,22 +1871,28 @@ static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 		 * not stopped yet is waited for here, without the link lock.
 		 */
 		if (ret)
-			dmaengine_synchronize(dcpaud->chan);
-		if (held)
-			pm_runtime_put_autosuspend(dcpaud->dev);
-		return 0;
+			ret = dcpaud_drain(dcpaud->chan, false);
+	} else {
+		/* SIO TERMINATE acknowledged and the issued periods reported back. */
+		if (substream->runtime->private_data)
+			ret = dcpaud_drain(snd_dmaengine_pcm_get_chan(substream), false);
+
+		scoped_guard(mutex, &dcpaud->link_lock)
+			dcpaud_link_teardown(dcpaud);
 	}
 
-	/* SIO TERMINATE acknowledged and the issued periods reported back. */
-	if (substream->runtime->private_data)
-		ret = snd_dmaengine_pcm_sync_stop(substream);
-
-	scoped_guard(mutex, &dcpaud->link_lock)
-		dcpaud_link_teardown(dcpaud);
+	/* Not ended: only in a system sleep, which does not wait for it. */
+	if (ret) {
+		WRITE_ONCE(dcpaud->stream_dma, true);
+		dcpaud_sync_stop_again(substream, held);
+		return 0;
+	}
+	if (start_failed)
+		WRITE_ONCE(dcpaud->start_failed, false);
 	if (held)
 		pm_runtime_put_autosuspend(dcpaud->dev);
 
-	return ret;
+	return 0;
 }
 
 /*
@@ -2069,7 +2124,7 @@ void dcpaud_release_link(struct platform_device *pdev, const u64 *gen)
 	 * with the channel, and the stream's sync_stop waits for it.
 	 */
 	if (dcpaud->chan)
-		apple_sio_synchronize_bounded(dcpaud->chan);
+		dcpaud_drain(dcpaud->chan, true);
 	dcpaud_link_teardown(dcpaud);
 }
 
@@ -3097,7 +3152,8 @@ static __maybe_unused int dcpaud_resume(struct device *dev)
  * any device suspends: the display drops its sink in its own suspend, and
  * finds the stream suspended, which it keeps (dcpaud_take_kept()). The PCM
  * does not claim SNDRV_PCM_INFO_RESUME, so userspace prepares the stream
- * again after the wake.
+ * again after the wake. A DMA the firmware does not stop keeps its buffer, and
+ * sync_stop runs again after the wake (dcpaud_sync_stop_again()).
  */
 static void dcpaud_sleep_quiesce(struct dcp_audio *dcpaud)
 {
