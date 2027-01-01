@@ -2832,7 +2832,14 @@ void hci_release_dev(struct hci_dev *hdev)
 	ida_destroy(&hdev->unset_handle_ida);
 	ida_free(&hci_index_ida, hdev->id);
 	kfree_skb(hdev->sent_cmd);
-	kfree_skb(hdev->req_skb);
+	if (hdev->req_skb) {
+		struct sock *sk = hci_skb_sk(hdev->req_skb);
+
+		hci_skb_sk(hdev->req_skb) = NULL;
+		if (sk)
+			sock_put(sk);
+		kfree_skb(hdev->req_skb);
+	}
 	kfree_skb(hdev->recv_event);
 	kfree(hdev);
 }
@@ -4100,6 +4107,8 @@ static void hci_resend_last(struct hci_dev *hdev)
 	skb = skb_clone(hdev->sent_cmd, GFP_KERNEL);
 	if (!skb)
 		return;
+	if (hci_skb_sk(skb))
+		sock_hold(hci_skb_sk(skb));
 
 	skb_queue_head(&hdev->cmd_q, skb);
 	queue_work(hdev->workqueue, &hdev->cmd_work);
@@ -4107,8 +4116,10 @@ static void hci_resend_last(struct hci_dev *hdev)
 
 void hci_req_cmd_complete(struct hci_dev *hdev, u16 opcode, u8 status,
 			  hci_req_complete_t *req_complete,
-			  hci_req_complete_skb_t *req_complete_skb)
+			  hci_req_complete_skb_t *req_complete_skb,
+			  u32 *req_seq)
 {
+	struct sk_buff_head drop_q;
 	struct sk_buff *skb;
 	unsigned long flags;
 
@@ -4145,17 +4156,22 @@ void hci_req_cmd_complete(struct hci_dev *hdev, u16 opcode, u8 status,
 	 * callback would be found in hdev->req_skb instead of the
 	 * command queue (hdev->cmd_q).
 	 */
-	if (skb && bt_cb(skb)->hci.req_flags & HCI_REQ_SKB) {
-		*req_complete_skb = bt_cb(skb)->hci.req_complete_skb;
-		return;
-	}
+	if (skb && hci_skb_opcode(skb) == opcode) {
+		if (bt_cb(skb)->hci.req_flags & HCI_REQ_SKB) {
+			*req_complete_skb = bt_cb(skb)->hci.req_complete_skb;
+			if (req_seq)
+				*req_seq = hci_skb_req_seq(skb);
+			return;
+		}
 
-	if (skb && bt_cb(skb)->hci.req_complete) {
-		*req_complete = bt_cb(skb)->hci.req_complete;
-		return;
+		if (bt_cb(skb)->hci.req_complete) {
+			*req_complete = bt_cb(skb)->hci.req_complete;
+			return;
+		}
 	}
 
 	/* Remove all pending commands belonging to this request */
+	__skb_queue_head_init(&drop_q);
 	spin_lock_irqsave(&hdev->cmd_q.lock, flags);
 	while ((skb = __skb_dequeue(&hdev->cmd_q))) {
 		if (bt_cb(skb)->hci.req_flags & HCI_REQ_START) {
@@ -4163,13 +4179,25 @@ void hci_req_cmd_complete(struct hci_dev *hdev, u16 opcode, u8 status,
 			break;
 		}
 
-		if (bt_cb(skb)->hci.req_flags & HCI_REQ_SKB)
+		if (bt_cb(skb)->hci.req_flags & HCI_REQ_SKB) {
 			*req_complete_skb = bt_cb(skb)->hci.req_complete_skb;
-		else
+			if (req_seq)
+				*req_seq = hci_skb_req_seq(skb);
+		} else {
 			*req_complete = bt_cb(skb)->hci.req_complete;
-		dev_kfree_skb_irq(skb);
+		}
+		__skb_queue_tail(&drop_q, skb);
 	}
 	spin_unlock_irqrestore(&hdev->cmd_q.lock, flags);
+
+	while ((skb = __skb_dequeue(&drop_q))) {
+		struct sock *sk = hci_skb_sk(skb);
+
+		hci_skb_sk(skb) = NULL;
+		if (sk)
+			sock_put(sk);
+		kfree_skb(skb);
+	}
 }
 
 static void hci_rx_work(struct work_struct *work)
@@ -4257,39 +4285,105 @@ static void hci_rx_work(struct work_struct *work)
 
 static int hci_send_cmd_sync(struct hci_dev *hdev, struct sk_buff *skb)
 {
+	struct sk_buff *sent_cmd, *old_sent_cmd = NULL, *old_req_skb = NULL;
+	struct sock *old_req_sk = NULL;
+	u32 skb_seq = hci_skb_req_seq(skb);
+	unsigned long flags;
+	bool active = true;
 	int err;
 
 	bt_dev_dbg(hdev, "skb %p", skb);
 
-	hci_dev_lock(hdev);
-	kfree_skb(hdev->sent_cmd);
-
-	hdev->sent_cmd = skb_clone(skb, GFP_KERNEL);
-	hci_dev_unlock(hdev);
-	if (!hdev->sent_cmd) {
+	sent_cmd = skb_clone(skb, GFP_KERNEL);
+	if (!sent_cmd) {
 		skb_queue_head(&hdev->cmd_q, skb);
 		queue_work(hdev->workqueue, &hdev->cmd_work);
 		return -ENOMEM;
 	}
 
+	/* Serialize the active-request check with __hci_cmd_sync_sk() exit and
+	 * cancellation before sending so a cancelled unsent sync skb never
+	 * claims HCI_CMD_PENDING/req_skb (or goes on the wire), while a newly
+	 * active sync request supersedes any stale req_skb left by an earlier
+	 * cancelled in-flight command.
+	 */
+	hci_dev_lock(hdev);
+	if (skb_seq) {
+		spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
+		active = (hdev->req_status == HCI_REQ_PEND &&
+			  hdev->req_seq == skb_seq);
+		if (active) {
+			old_req_skb = hdev->req_skb;
+			if (old_req_skb) {
+				old_req_sk = hci_skb_sk(old_req_skb);
+				hci_skb_sk(old_req_skb) = NULL;
+			}
+			hdev->req_skb = skb_get(sent_cmd);
+			hci_dev_set_flag(hdev, HCI_CMD_PENDING);
+		}
+		spin_unlock_irqrestore(&hdev->req_wait_q.lock, flags);
+	}
+	if (active) {
+		old_sent_cmd = hdev->sent_cmd;
+		hdev->sent_cmd = sent_cmd;
+	}
+	hci_dev_unlock(hdev);
+
+	if (old_req_sk)
+		sock_put(old_req_sk);
+	kfree_skb(old_req_skb);
+	kfree_skb(old_sent_cmd);
+
+	if (!active) {
+		struct sock *sk = hci_skb_sk(skb);
+
+		hci_skb_sk(skb) = NULL;
+		if (sk)
+			sock_put(sk);
+		kfree_skb(sent_cmd);
+		kfree_skb(skb);
+		if (!skb_queue_empty(&hdev->cmd_q))
+			queue_work(hdev->workqueue, &hdev->cmd_work);
+		return -ECANCELED;
+	}
+
 	if (hci_skb_opcode(skb) != HCI_OP_NOP) {
 		err = hci_send_frame(hdev, skb);
 		if (err < 0) {
-			hci_cmd_sync_cancel_sync(hdev, -err);
+			if (skb_seq) {
+				old_req_skb = NULL;
+				old_req_sk = NULL;
+				hci_dev_lock(hdev);
+				spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
+				if (hdev->req_skb &&
+				    hci_skb_req_seq(hdev->req_skb) == skb_seq) {
+					old_req_skb = hdev->req_skb;
+					old_req_sk = hci_skb_sk(old_req_skb);
+					hci_skb_sk(old_req_skb) = NULL;
+					hdev->req_skb = NULL;
+				}
+				if (hdev->req_status == HCI_REQ_PEND &&
+				    hdev->req_seq == skb_seq) {
+					hci_dev_clear_flag(hdev, HCI_CMD_PENDING);
+					hdev->req_seq = 0;
+					hdev->req_result = -err;
+					WRITE_ONCE(hdev->req_status,
+						   HCI_REQ_CANCELED);
+					wake_up_locked(&hdev->req_wait_q);
+				}
+				spin_unlock_irqrestore(&hdev->req_wait_q.lock,
+						       flags);
+				hci_dev_unlock(hdev);
+				if (old_req_sk)
+					sock_put(old_req_sk);
+				kfree_skb(old_req_skb);
+			}
 			return err;
 		}
 		atomic_dec(&hdev->cmd_cnt);
 	} else {
 		err = -ENODATA;
 		kfree_skb(skb);
-	}
-
-	if (READ_ONCE(hdev->req_status) == HCI_REQ_PEND &&
-	    !hci_dev_test_and_set_flag(hdev, HCI_CMD_PENDING)) {
-		hci_dev_lock(hdev);
-		kfree_skb(hdev->req_skb);
-		hdev->req_skb = skb_get(hdev->sent_cmd);
-		hci_dev_unlock(hdev);
 	}
 
 	return err;
