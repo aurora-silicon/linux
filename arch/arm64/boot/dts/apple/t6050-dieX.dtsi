@@ -14,21 +14,21 @@
 	 * the first 0x1000), at the die stride on die 1 (not in pmgr's reg list). apple,firmware-managed-thermal:
 	 * see the CPU OPP tables.
 	 */
-	DIE_NODE(cpufreq_mc0): performance-controller@DIE_UNIT(210e20000) {
+	DIE_NODE(cpufreq_mc0): cpufreq@DIE_UNIT(210e20000) {
 		compatible = "apple,t6050-cluster-cpufreq";
 		reg = <DIE_HI(0x2) 0x10e20000 0x0 0x1000>;
 		#performance-domain-cells = <0>;
 		apple,firmware-managed-thermal;
 	};
 
-	DIE_NODE(cpufreq_mc1): performance-controller@DIE_UNIT(211e20000) {
+	DIE_NODE(cpufreq_mc1): cpufreq@DIE_UNIT(211e20000) {
 		compatible = "apple,t6050-cluster-cpufreq";
 		reg = <DIE_HI(0x2) 0x11e20000 0x0 0x1000>;
 		#performance-domain-cells = <0>;
 		apple,firmware-managed-thermal;
 	};
 
-	DIE_NODE(cpufreq_pc): performance-controller@DIE_UNIT(212e20000) {
+	DIE_NODE(cpufreq_pc): cpufreq@DIE_UNIT(212e20000) {
 		compatible = "apple,t6050-cluster-cpufreq";
 		reg = <DIE_HI(0x2) 0x12e20000 0x0 0x1000>;
 		#performance-domain-cells = <0>;
