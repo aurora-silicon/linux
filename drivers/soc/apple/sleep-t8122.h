@@ -1055,14 +1055,25 @@ static void t8122_sleep_match_undo(struct apple_sleep *s)
 	}
 }
 
+/* TEST ONLY: mask the port's interrupts before its link goes down, as on the T8152 (linux#6973). */
+static bool t8122_mask_irqs = true;
+module_param_named(t8122_mask, t8122_mask_irqs, bool, 0644);
+
 /* A port's and its PHY lane's shutdown, PERST# asserted; nothing on a lane that is off. */
 static void t8122_port_down(void __iomem *port, void __iomem *phy)
 {
+	bool mask = READ_ONCE(t8122_mask_irqs);
 	u32 val;
 
+	if (mask) {
+		writel(~0U, port + APCIE_PORT_INTMSK);
+		writel(~0U, port + APCIE_PORT_INTSTAT);
+	}
 	writel(readl(port + 0x13c) | 0x100, port + 0x13c);
 	writel(0, port + APCIE_PORT_PERST);
 	writel(readl(port + 0x13c) & ~0x100, port + 0x13c);
+	if (mask)
+		writel(~0U, port + APCIE_PORT_INTSTAT);
 	writel(readl(phy) & ~BIT(10), phy);
 	writel(readl(phy) & ~BIT(9), phy);
 	writel(readl(phy) | BIT(4), phy);
@@ -1510,7 +1521,7 @@ static void t8122_port_start(void __iomem *port)
  * linux#9420. 2: before it. 3: before it, without the lane reset. 4: after it, and then the
  * port is set up and started again.
  */
-static unsigned int t8122_clear_mode = 2;
+static unsigned int t8122_clear_mode = 1;
 module_param_named(t8122_clear, t8122_clear_mode, uint, 0644);
 
 static void t8122_lane_clock_clear(void __iomem *phy, bool reset)
