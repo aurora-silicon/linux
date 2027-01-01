@@ -2096,6 +2096,10 @@ struct apple_dcp {
 	atomic_t hdmi_connect_retry_gen;
 	struct delayed_work hdmi_connect_retry_wq;
 	bool typec_follow_start;
+	/*
+	 * The pipeline changes hands. Meanwhile no display connects (dcp_session_valid_locked()),
+	 * and the one that leaves is not released by its CRTC (dcp_fixed_display_gone()).
+	 */
 	bool typec_follow_retiring;
 	u64 typec_follow_gen;
 	/* dcp_poweron() reconnects DPTX; its own modeset follows the HPD */
@@ -3245,6 +3249,7 @@ void dcp_release_rtkit(void *data);
 struct apple_dcp_afkep *dcp_afkep(struct apple_dcp *dcp, u8 endpoint);
 bool dcp_lid_is_closed(void);
 void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged);
+void dcp_fixed_display_gone(struct apple_dcp *dcp);
 void dcp_hdmi_connect_retry_cancel(struct apple_dcp *dcp);
 void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable);
 void dcp_enable_typec_work(struct apple_dcp *dcp);

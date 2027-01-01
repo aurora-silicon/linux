@@ -267,8 +267,8 @@ struct apple_dcp_typec_route;
 struct apple_dcp {
 	void *dev;
 	int fw_compat;
-	bool clamshell;
-	struct mutex tb_lock;
+	bool clamshell, typec_follow_retiring;
+	struct mutex tb_lock, hpd_mutex;
 	struct phy *phy;
 	struct mux_control *xbar;
 	struct mux_control *fixed_xbar;
@@ -534,6 +534,8 @@ static int mux_control_select(struct mux_control *mux, int state)
 
 static int mux_control_try_select(struct mux_control *mux, int state)
 {
+	/* Nobody connects a display or releases one while the pipeline changes hands. */
+	assert(active_dcp->typec_follow_retiring && !active_dcp->hpd_mutex.held);
 	record(EV_TRY_SELECT);
 	if (mock_try_select_ret)
 		return mock_try_select_ret;

@@ -3046,7 +3046,7 @@ static struct dcp_fabric_session dcp_session_locked(struct apple_dcp *dcp)
 	return session;
 }
 
-/* This tree has no tb_retiring: a route follow is the retiring handoff. */
+/* This tree has no tb_retiring: a route follow, or a takeover, is the retiring handoff. */
 static bool dcp_session_valid_locked(struct apple_dcp *dcp,
 				     struct dcp_fabric_session session, bool cable)
 {
@@ -4226,6 +4226,11 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 	int ret = 0;
 
 	mutex_lock(&dcp->hpd_mutex);
+	/* As dcp_connect_admitted_locked(): the pipeline changes hands. */
+	if (READ_ONCE(dcp->typec_follow_retiring)) {
+		ret = -ESTALE;
+		goto out_unlock;
+	}
 	if (!dcp->phy) {
 		dev_warn(dcp->dev, "dcp_dptx_connect: missing phy\n");
 		ret = -ENODEV;
@@ -4346,13 +4351,7 @@ irqreturn_t dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 		 * inputs drops HPD on all of them): it ends with the Type-C
 		 * display, not with HPD here.
 		 */
-		if (!READ_ONCE(dcp->active_typec_route) && dcp->connector &&
-		    READ_ONCE(dcp->connector->connected)) {
-			dev_info(dcp->dev, "HDMI display unplugged\n");
-			disconnected_hpd_event(dcp->connector);
-			dcp_dptx_disconnect(dcp, 0);
-			dcp_fabric_hdmi_unplugged(dcp);
-		}
+		dcp_fabric_hdmi_unplugged(dcp);
 		return IRQ_HANDLED;
 	}
 	/*
@@ -7897,6 +7896,27 @@ void dcp_poweroff(struct platform_device *pdev)
 	dcp_ext_release(dcp);
 }
 
+/*
+ * HPD is low as the CRTC of the fixed output goes off: its display is gone, and so is its
+ * link. A Type-C display may be taking the pipeline, as the fabric lock is not held here.
+ * It has this display disconnected and its link released then, and from there on the
+ * connector, the port and the link are its own.
+ */
+void dcp_fixed_display_gone(struct apple_dcp *dcp)
+{
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		if (READ_ONCE(dcp->typec_follow_retiring) || READ_ONCE(dcp->active_typec_route))
+			return;
+		dev_info(dcp->dev, "HPD is low as the CRTC goes off: its display is gone\n");
+		disconnected_hpd_event(dcp->fixed_connector);
+		if (!dcp_dptx_release_locked(dcp, 0))
+			WRITE_ONCE(dcp->dptxport[0].tile_hint, false);
+	}
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
+		dcp_peer_release_26_6(dcp);
+	dcp_fabric_pmp_idle(dcp);
+}
+
 static bool dcp_crtc_poweroff(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
@@ -8090,8 +8110,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 		}
 	} else if (dcp->hdmi_hpd) {
 		if (!dcp_fixed_hdmi_hpd_level(dcp)) {
-			disconnected_hpd_event(dcp->connector);
-			dcp_dptx_disconnect(dcp, 0);
+			dcp_fixed_display_gone(dcp);
 			/* The unplug timer may have found this CRTC still driving HDMI. */
 			if (dcp->t6041_ext_idle)
 				dcp_ext_idle_kick(dcp);

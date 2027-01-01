@@ -669,17 +669,30 @@ static int dcp_typec_route_take(struct apple_dcp_typec_route *route,
 	return 0;
 }
 
-/* -EBUSY while the pipeline helps another display and is still in use there. */
+/*
+ * -EBUSY while the pipeline helps another display and is still in use there.
+ *
+ * Nobody connects a display on the pipeline while it changes hands, or releases one. The
+ * fabric lock does not see to that: dcp_poweron() connects the HDMI display without it, and
+ * dcp_crtc_poweroff() releases it. Both ask for the flag under hpd_mutex. Once it is down
+ * again, the route tells.
+ */
 int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 				    struct mux_control *xbar)
 {
+	struct apple_dcp *dcp = route->dcp;
+	bool retiring = READ_ONCE(dcp->typec_follow_retiring);
 	int ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcp_typec_route_activate, route, xbar);
-	if (!dcp_peer_claim_v27(route->dcp))
+	if (!dcp_peer_claim_v27(dcp))
 		return -EBUSY;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		WRITE_ONCE(dcp->typec_follow_retiring, true);
 	ret = dcp_typec_route_take(route, xbar);
-	dcp_peer_claim_done_v27(route->dcp);
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		WRITE_ONCE(dcp->typec_follow_retiring, retiring);
+	dcp_peer_claim_done_v27(dcp);
 	return ret;
 }
 

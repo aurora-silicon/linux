@@ -321,9 +321,14 @@ void dcp_fabric_release_fixed_xbar_idle(struct apple_dcp *dcp)
 	dcp->fixed_route_selected = false;
 }
 
+/* HPD has settled low. The pipeline may have gone to a Type-C display since. */
 void dcp_fabric_hdmi_unplugged(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp_typec_fabric_lock);
+	if (dcp->active_typec_route || !dcp->connector || !READ_ONCE(dcp->connector->connected))
+		return;
+	dev_info(dcp->dev, "HDMI display unplugged\n");
+	dcp_hdmi_disconnect(dcp);
 	dcp_fabric_hdmi_unplugged_locked(dcp);
 }
 
@@ -1026,6 +1031,10 @@ static void dcp_reclaim_lost(void *data)
 
 	if (ctx->slot.connector)
 		dcp_route_failure_notify(ctx->slot.connector);
+	/* The attempt to restore the old route disconnected the HDMI display. */
+	WRITE_ONCE(ctx->from->typec_follow_retiring, false);
+	if (dcp_hdmi_port_attached(ctx->from))
+		dcp_hdmi_connect_fixed(ctx->from);
 }
 
 static const struct dcp_fabric_reclaim_ops dcp_reclaim_ops = {
