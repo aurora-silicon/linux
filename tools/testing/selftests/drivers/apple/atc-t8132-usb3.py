@@ -506,6 +506,7 @@ int main(void)
 #define dev_info(...) ((void)0)
 #define WARN_ON_ONCE(x) ((void)(x))
 #define READ_ONCE(x) (x)
+static bool test_pipe_reset, test_no_p3;
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define EPROBE_DEFER 517
 #define scoped_guard(type, lock)

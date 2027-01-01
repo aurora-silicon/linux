@@ -41,6 +41,17 @@
 #include "glue.h"
 #include "io.h"
 
+/* TEST only: three ways to start a Type-C host again after a sleep, all off by default. */
+static bool test_pipe_reset;
+module_param(test_pipe_reset, bool, 0644);
+MODULE_PARM_DESC(test_pipe_reset, "TEST: reset the USB3 PIPE after the host's routing");
+static bool test_no_p3;
+module_param(test_no_p3, bool, 0644);
+MODULE_PARM_DESC(test_no_p3, "TEST: keep the USB3 PHY of a host out of P3");
+static uint test_start_ms = 250;
+module_param(test_start_ms, uint, 0644);
+MODULE_PARM_DESC(test_start_ms, "TEST: wait before a stopped host starts after a sleep, in ms");
+
 static bool s2idle_stop = true;
 module_param(s2idle_stop, bool, 0644);
 MODULE_PARM_DESC(s2idle_stop,
@@ -1218,6 +1229,9 @@ static void dwc3_apple_gadget_high_speed(struct dwc3_apple *appledwc)
 static int dwc3_apple_route_usb3(struct dwc3_apple *appledwc, enum phy_mode mode)
 {
 	bool host = mode == PHY_MODE_USB_HOST;
+	bool test = host && appledwc->usb3_phy && !appledwc->fixed_hub;
+	bool test_reset = test && READ_ONCE(test_pipe_reset);
+	bool test_p3 = test && READ_ONCE(test_no_p3);
 	int ret;
 
 	lockdep_assert_held(&appledwc->lock);
@@ -1255,7 +1269,18 @@ static int dwc3_apple_route_usb3(struct dwc3_apple *appledwc, enum phy_mode mode
 		   (appledwc->hw->usb3_pipe_reset || appledwc->hw->usb3_host_pipe_reset)) {
 		/* A device role leaves the PIPE parked: nothing moved, nothing to reset. */
 		dwc3_apple_usb3_pipe_reset(appledwc);
+		test_reset = false;
 	}
+	if (!ret && test_reset)
+		dwc3_apple_usb3_pipe_reset(appledwc);
+	if (!ret && test_p3) {
+		appledwc->dwc.dis_u3_susphy_quirk = true;
+		dwc3_enable_susphy(&appledwc->dwc, true);
+	}
+	if (test)
+		dev_info(appledwc->dev,
+			 "TEST: host routed (%d): pipe_reset=%d no_p3=%d start_ms=%u\n",
+			 ret, test_reset, test_p3, READ_ONCE(test_start_ms));
 	return 0;
 }
 
@@ -1493,9 +1518,6 @@ core_exit:
 }
 
 static int dwc3_apple_exit(struct dwc3_apple *appledwc);
-
-/* Delay of the start after a sleep that stopped the host, see dwc3_apple_pm_notify(). */
-#define DWC3_APPLE_SLEEP_START_MS 250
 
 /* A hub that hasn't enumerated by then didn't come back. */
 #define DWC3_APPLE_HUB_CHECK_MS 5000
@@ -2630,7 +2652,7 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 		if (start)
 			queue_delayed_work(system_dfl_wq, &appledwc->sleep_start_work,
 					   READ_ONCE(appledwc->sleep_stopped) ?
-					   msecs_to_jiffies(DWC3_APPLE_SLEEP_START_MS) : 0);
+					   msecs_to_jiffies(min(READ_ONCE(test_start_ms), 5000U)) : 0);
 		return NOTIFY_DONE;
 	}
 	if ((action != PM_SUSPEND_PREPARE &&
