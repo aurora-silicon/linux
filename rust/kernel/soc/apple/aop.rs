@@ -305,7 +305,8 @@ pub trait AOP: Send + Sync {
     unsafe fn shared_buffer(&self, _contents: &[u8]) -> Result<Coherent<'static, [u8]>> {
         Err(EOPNOTSUPP)
     }
-    /// The service the firmware announced as `name`, when it has a device.
+    /// The service the firmware announced as `name`, when it is one the AOP driver records: one
+    /// with a device, or one that another service's driver needs.
     fn service(&self, _name: &[u8]) -> Option<EPICService> {
         None
     }
