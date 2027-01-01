@@ -2142,6 +2142,10 @@ int __weak arch_hibernate_snapshot_hash_end(void)
 	return 0;
 }
 
+void __weak arch_hibernate_snapshot_abort(void)
+{
+}
+
 int __weak arch_hibernate_image_ranges_begin(void)
 {
 	return 0;
@@ -2218,6 +2222,7 @@ asmlinkage __visible int swsusp_save(void)
 		if (!error)
 			error = arch_hibernate_snapshot_hash_end();
 		if (error) {
+			arch_hibernate_snapshot_abort();
 			swsusp_free();
 			return error;
 		}

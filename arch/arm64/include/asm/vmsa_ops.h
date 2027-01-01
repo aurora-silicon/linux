@@ -195,6 +195,7 @@ struct arm64_vmsa_ops {
 	int (*hibernate_snapshot_hash_page)(unsigned long orig_pfn,
 					    unsigned long data_pfn);
 	int (*hibernate_snapshot_hash_end)(void);
+	void (*hibernate_snapshot_abort)(void);
 	int (*hibernate_snapshot_finalize)(void *hdr_buf, size_t max_len,
 					   u32 *len_out,
 					   phys_addr_t target_ttbr1,
@@ -227,6 +228,7 @@ int arm64_vmsa_hibernate_snapshot_begin(void);
 int arm64_vmsa_hibernate_snapshot_hash_page(unsigned long orig_pfn,
 					    unsigned long data_pfn);
 int arm64_vmsa_hibernate_snapshot_hash_end(void);
+void arm64_vmsa_hibernate_snapshot_abort(void);
 int arm64_vmsa_hibernate_snapshot_finalize(void *hdr_buf, size_t max_len,
 					   u32 *len_out,
 					   phys_addr_t target_ttbr1,
@@ -486,6 +488,10 @@ static __always_inline int arm64_vmsa_hibernate_snapshot_hash_page(
 static __always_inline int arm64_vmsa_hibernate_snapshot_hash_end(void)
 {
 	return 0;
+}
+
+static __always_inline void arm64_vmsa_hibernate_snapshot_abort(void)
+{
 }
 
 static __always_inline int arm64_vmsa_hibernate_snapshot_finalize(

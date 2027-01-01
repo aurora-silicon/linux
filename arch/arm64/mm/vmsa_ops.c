@@ -253,6 +253,18 @@ int arm64_vmsa_hibernate_snapshot_hash_end(void)
 	return ops->hibernate_snapshot_hash_end();
 }
 
+void arm64_vmsa_hibernate_snapshot_abort(void)
+{
+	const struct arm64_vmsa_ops *ops;
+
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (ops && ops->hibernate_snapshot_abort)
+		ops->hibernate_snapshot_abort();
+}
+
 int arm64_vmsa_hibernate_snapshot_finalize(void *hdr_buf, size_t max_len,
 					   u32 *len_out,
 					   phys_addr_t target_ttbr1,

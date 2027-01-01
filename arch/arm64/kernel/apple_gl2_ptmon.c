@@ -2326,7 +2326,7 @@ int apple_gl2_ptmon_power_off_cpus(const struct cpumask *cpus)
 EXPORT_SYMBOL_GPL(apple_gl2_ptmon_power_off_cpus);
 #endif /* CONFIG_HOTPLUG_CPU */
 
-#ifdef CONFIG_HIBERNATION
+#if defined(CONFIG_HIBERNATION) && defined(CONFIG_ARM64_16K_PAGES)
 static_assert(GL2_PT_HIB_PBES_PER_PAGE == 1024U);
 static_assert(GL2_PT_HIB_RANGES_PER_PAGE == 1024U);
 static_assert(sizeof(struct gl2_pt_hib_restore_req) <= 2048U);
@@ -2428,6 +2428,12 @@ static int ptmon_hib_check_sep_xart_floor(bool noblock)
 		       rc, floor);
 		return rc;
 	}
+	/*
+	 * On fresh installs with SEP xART attached prior to any fTPM NV
+	 * export, Stage 2 seeds GL2's sep_rev_floor to the boot live_rev, so
+	 * live_rev == floor (> 0) and S4 is permitted until SEP xART advances.
+	 * A zero floor only occurs when xART was absent at boot.
+	 */
 	if (live_rev != floor) {
 		pr_err("hibernate: SEP xART kind-1 revision (%llu) differs from GL2 floor (%llu); persist fTPM NV before hibernating\n",
 		       live_rev, floor);
@@ -2616,6 +2622,7 @@ static int ptmon_hibernate_snapshot_hash_end(void)
 
 struct ptmon_hib_finalize_ctx {
 	phys_addr_t hdr_pa;
+	u64 flags;
 	s64 rc;
 };
 
@@ -2625,8 +2632,31 @@ static void ptmon_hib_finalize_cpu0(void *info)
 	struct apple_gl2_ret ret;
 
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_HIBERNATE_FINALIZE,
-				   ctx->hdr_pa, 0, 0, 0, 0);
+				   ctx->hdr_pa, ctx->flags, 0, 0, 0);
 	ctx->rc = ret.rc;
+}
+
+static void ptmon_hibernate_snapshot_abort(void)
+{
+	struct ptmon_hib_finalize_ctx ctx = {
+		.hdr_pa = 0,
+		.flags = 1,
+		.rc = 0,
+	};
+
+	ptmon_hib_hash_cnt = 0;
+	ptmon_hib_total_hashed = 0;
+	ptmon_hib_save_next_pfn = 0;
+	ptmon_hib_save_runs = 0;
+	ptmon_hib_save_has_pfn = false;
+
+	if (raw_smp_processor_id() == 0)
+		ptmon_hib_finalize_cpu0(&ctx);
+	else if (!irqs_disabled())
+		(void)smp_call_function_single(0, ptmon_hib_finalize_cpu0,
+					       &ctx, 1);
+
+	ptmon_hib_restore_user_mm();
 }
 
 static inline u32 ptmon_hib_hdr_size(void)
@@ -2665,6 +2695,7 @@ static int ptmon_hibernate_snapshot_finalize(void *hdr_buf, size_t max_len,
 	dsb(ishst);
 
 	ctx.hdr_pa = virt_to_phys(ptmon_hib_hdr_buf);
+	ctx.flags = 0;
 	ctx.rc = -EIO;
 	if (raw_smp_processor_id() == 0) {
 		ptmon_hib_finalize_cpu0(&ctx);
@@ -2984,7 +3015,7 @@ static int __init apple_gl2_ptmon_hib_init(void)
 	return register_pm_notifier(&ptmon_hib_pm_nb);
 }
 late_initcall(apple_gl2_ptmon_hib_init);
-#endif /* CONFIG_HIBERNATION */
+#endif /* CONFIG_HIBERNATION && CONFIG_ARM64_16K_PAGES */
 
 static int ptmon_cpu_ops_init(unsigned int cpu)
 {
@@ -3911,6 +3942,7 @@ static int __init apple_gl2_ptmon_early_init(void)
 			      &ptmon_sep_rev_floor_boot);
 	}
 	if (IS_ENABLED(CONFIG_HIBERNATION) &&
+	    IS_ENABLED(CONFIG_ARM64_16K_PAGES) &&
 	    ptmon_mode == GL2_PT_MODE_FULL &&
 	    (ptmon_features & GL2_PT_FEAT_HIBERNATE)) {
 		if (!(ptmon_hw_root_flags & GL2_FTPM_HW_FLAG_UID1_LOCKED)) {
@@ -3918,13 +3950,15 @@ static int __init apple_gl2_ptmon_early_init(void)
 				ptmon_hw_root_flags);
 		} else {
 			apple_gl2_vmsa_ops.caps |= ARM64_VMSA_CAP_MEDIATED_HIBERNATE;
-#ifdef CONFIG_HIBERNATION
+#if defined(CONFIG_HIBERNATION) && defined(CONFIG_ARM64_16K_PAGES)
 			apple_gl2_vmsa_ops.hibernate_snapshot_begin =
 				ptmon_hibernate_snapshot_begin;
 			apple_gl2_vmsa_ops.hibernate_snapshot_hash_page =
 				ptmon_hibernate_snapshot_hash_page;
 			apple_gl2_vmsa_ops.hibernate_snapshot_hash_end =
 				ptmon_hibernate_snapshot_hash_end;
+			apple_gl2_vmsa_ops.hibernate_snapshot_abort =
+				ptmon_hibernate_snapshot_abort;
 			apple_gl2_vmsa_ops.hibernate_snapshot_finalize =
 				ptmon_hibernate_snapshot_finalize;
 			apple_gl2_vmsa_ops.hibernate_image_ranges_begin =

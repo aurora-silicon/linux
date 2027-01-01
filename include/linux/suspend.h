@@ -516,6 +516,7 @@ int arch_hibernate_snapshot_begin(void);
 int arch_hibernate_snapshot_hash_page(unsigned long orig_pfn,
 				      unsigned long data_pfn);
 int arch_hibernate_snapshot_hash_end(void);
+void arch_hibernate_snapshot_abort(void);
 int arch_hibernate_image_ranges_begin(void);
 int arch_hibernate_image_range(unsigned long start_pfn,
 			       unsigned long nr_pages);

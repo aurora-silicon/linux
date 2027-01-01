@@ -8,6 +8,7 @@
 #include <linux/ioctl.h>
 #include <linux/of.h>
 #include <linux/types.h>
+#include <uapi/linux/apple_gl2_ftpm.h>
 
 /*
  * Shared ABI with Aura's resident GL2 fTPM monitor (src/gl2_ftpm_abi.h).
@@ -68,12 +69,6 @@
 #define GL2_FTPM_OP_ATTEST_QUOTE 6ULL
 /* x1 = sep_xart_rev_floor -> resp_buf = struct gl2_ftpm_nv_blob (1120 B) */
 #define GL2_FTPM_OP_EXPORT_NV	7ULL
-
-/* UID1-sealed fTPM persistent-handle NV export/load wire constants (ABI v1.19) */
-#define GL2_FTPM_NV_MAGIC		0x474c324eU /* "GL2N" */
-#define GL2_FTPM_NV_VERSION		1U
-#define GL2_FTPM_NV_FLAG_FULL_UID1	(1U << 0)
-#define GL2_FTPM_NV_BLOB_SIZE		1120U
 
 /* Hardware-rooted secret availability flags in GL2_PT_CAP_HW_ROOT_FLAGS */
 #define GL2_FTPM_HW_FLAG_SLOT1_LOCKED	BIT(0)
@@ -136,41 +131,7 @@ struct gl2_ftpm_sealed_hdr {
 	u8 mac[GL2_FTPM_SHA256_SIZE];
 };
 
-struct gl2_ftpm_nv_blob {
-	u32 magic;
-	u32 version;
-	u32 flags;
-	u32 persist_bitmap;
-	u64 nv_seq;
-	u64 sep_xart_rev_floor;
-	u8 os_uuid[16];
-	u8 iv[16];
-	u8 ciphertext[1024];
-	u8 tag[32];
-};
-
 static_assert(sizeof(struct gl2_ftpm_nv_blob) == GL2_FTPM_NV_BLOB_SIZE);
-
-/* Root-only /dev/apple-gl2-ftpm-nv export & SEP xART ratchet ioctls */
-#define APPLE_GL2_FTPM_NV_IOC_MAGIC	0xBA
-
-struct apple_gl2_ftpm_nv_export_req {
-	__u64 sep_xart_rev_floor;
-	__u64 nv_dirty_gen;
-	struct gl2_ftpm_nv_blob blob;
-};
-
-#define APPLE_GL2_FTPM_NV_IOC_EXPORT \
-	_IOWR(APPLE_GL2_FTPM_NV_IOC_MAGIC, 0x01, struct apple_gl2_ftpm_nv_export_req)
-#define APPLE_GL2_FTPM_NV_IOC_GET_DIRTY \
-	_IOR(APPLE_GL2_FTPM_NV_IOC_MAGIC, 0x02, __u64)
-/*
- * Call only after removing or replacing a persistent handle, and export and
- * save the updated NV blob immediately afterward. Adding a handle does not
- * require a ratchet and avoids opening a power-cut window before export.
- */
-#define APPLE_GL2_FTPM_NV_IOC_RATCHET_SEP \
-	_IO(APPLE_GL2_FTPM_NV_IOC_MAGIC, 0x03)
 
 struct apple_gl2_ret {
 	s64 rc;

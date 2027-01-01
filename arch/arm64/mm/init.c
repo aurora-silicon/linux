@@ -19,6 +19,7 @@
 #include <linux/gfp.h>
 #include <linux/math.h>
 #include <linux/memblock.h>
+#include <linux/overflow.h>
 #include <linux/sort.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
@@ -392,20 +393,25 @@ void __init arm64_memblock_init(void)
 			layout[0] = be64_to_cpu(prop[0]);
 			layout[1] = be64_to_cpu(prop[1]);
 			if (layout[0] < layout[1]) {
+				u64 win_end = 0;
+
 				prop = fdt_getprop(initial_boot_params, chosen,
 						   "aurora,ctxr-exec-window", &len);
-				if (prop && len == sizeof(win) &&
-				    layout[0] <= be64_to_cpu(prop[0]) &&
-				    be64_to_cpu(prop[0]) + be64_to_cpu(prop[1]) <= layout[1]) {
+				if (prop && len == sizeof(win)) {
 					win[0] = be64_to_cpu(prop[0]);
 					win[1] = be64_to_cpu(prop[1]);
+				}
+				if (prop && len == sizeof(win) &&
+				    layout[0] <= win[0] &&
+				    !check_add_overflow(win[0], win[1], &win_end) &&
+				    win_end <= layout[1]) {
 					if (win[0] > layout[0])
 						WARN_ON_ONCE(memblock_mark_nomap(
 							layout[0], win[0] - layout[0]));
-					if (layout[1] > win[0] + win[1])
+					if (layout[1] > win_end)
 						WARN_ON_ONCE(memblock_mark_nomap(
-							win[0] + win[1],
-							layout[1] - (win[0] + win[1])));
+							win_end,
+							layout[1] - win_end));
 				} else {
 					WARN_ON_ONCE(memblock_mark_nomap(
 						layout[0], layout[1] - layout[0]));

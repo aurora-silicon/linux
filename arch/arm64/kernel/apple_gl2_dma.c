@@ -166,20 +166,25 @@ static int gl2_dma_check_protected_mmio(phys_addr_t phys_addr, size_t size,
 			    GL2_PT_DMA_INV_MAX_ENTRIES);
 		for (i = 0; i < cnt; i++) {
 			const struct gl2_pt_dma_inv_entry *e = &iv->entries[i];
+			phys_addr_t pa_base, esz, raw_end;
 			u16 st;
 
 			/* Pairs with release store updating state in GL2. */
 			st = smp_load_acquire(&e->state);
 			if (st & GL2_DMA_INV_S_UNMEDIATED)
 				continue;
+			pa_base = READ_ONCE(e->pa_base);
+			esz = READ_ONCE(e->size);
 			if (READ_ONCE(e->kind) == GL2_DMA_INV_KIND_SEP_MBOX &&
 			    !(st & GL2_DMA_INV_S_RO_ONLY)) {
 				phys_addr_t rstart, rend;
 
-				if (!e->size || e->pa_base + e->size < e->pa_base)
+				if (!esz || check_add_overflow(pa_base, esz, &raw_end))
 					continue;
-				rstart = e->pa_base & PAGE_MASK;
-				rend = PAGE_ALIGN(e->pa_base + e->size);
+				rstart = pa_base & PAGE_MASK;
+				rend = PAGE_ALIGN(raw_end);
+				if (rend < rstart)
+					continue;
 				if (aligned_pa < rend && aligned_end > rstart) {
 					if (prot)
 						pr_err("refusing ioremap %pa+%#zx overlapping unmappable GL2 SEP mailbox %pa+%#zx\n",
@@ -192,7 +197,7 @@ static int gl2_dma_check_protected_mmio(phys_addr_t phys_addr, size_t size,
 			rc = gl2_dma_check_ioremap_window(phys_addr, size,
 							  aligned_pa,
 							  aligned_end,
-							  e->pa_base, e->size,
+							  pa_base, esz,
 							  prot);
 			if (rc != 0)
 				return rc;
@@ -287,7 +292,7 @@ bool apple_gl2_dma_is_sep_mbox(phys_addr_t pa, resource_size_t size)
 	cnt = min_t(u32, READ_ONCE(iv->count), GL2_PT_DMA_INV_MAX_ENTRIES);
 	for (i = 0; i < cnt; i++) {
 		const struct gl2_pt_dma_inv_entry *e = &iv->entries[i];
-		phys_addr_t rstart, rend;
+		phys_addr_t pa_base, esz, raw_end, rstart, rend;
 		u16 st;
 
 		if (READ_ONCE(e->kind) != GL2_DMA_INV_KIND_SEP_MBOX)
@@ -296,10 +301,14 @@ bool apple_gl2_dma_is_sep_mbox(phys_addr_t pa, resource_size_t size)
 		st = smp_load_acquire(&e->state);
 		if (st & (GL2_DMA_INV_S_UNMEDIATED | GL2_DMA_INV_S_RO_ONLY))
 			continue;
-		if (!e->size || e->pa_base + e->size < e->pa_base)
+		pa_base = READ_ONCE(e->pa_base);
+		esz = READ_ONCE(e->size);
+		if (!esz || check_add_overflow(pa_base, esz, &raw_end))
 			continue;
-		rstart = e->pa_base & PAGE_MASK;
-		rend = PAGE_ALIGN(e->pa_base + e->size);
+		rstart = pa_base & PAGE_MASK;
+		rend = PAGE_ALIGN(raw_end);
+		if (rend < rstart)
+			continue;
 		if (aligned_pa >= rstart && aligned_end <= rend)
 			return true;
 	}

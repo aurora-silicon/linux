@@ -150,6 +150,12 @@ int arch_hibernate_snapshot_hash_end(void)
 	return ret;
 }
 
+void arch_hibernate_snapshot_abort(void)
+{
+	memset(&save_vmsa_hib_ext, 0, sizeof(save_vmsa_hib_ext));
+	arm64_vmsa_hibernate_snapshot_abort();
+}
+
 int arch_hibernate_image_ranges_begin(void)
 {
 	return arm64_vmsa_hibernate_image_ranges_begin();

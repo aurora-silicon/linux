@@ -1151,6 +1151,16 @@ static __always_inline bool apple_gl2_ptmon_active(void)
 	return false;
 }
 
+static inline u64 apple_gl2_ptmon_ftpm_nv_seq(void)
+{
+	return 0;
+}
+
+static inline u64 apple_gl2_ptmon_sep_rev_floor(void)
+{
+	return 0;
+}
+
 static inline int apple_gl2_ptmon_set_user_perm(u64 perm)
 {
 	return -EOPNOTSUPP;

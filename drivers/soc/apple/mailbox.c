@@ -621,7 +621,7 @@ static int apple_mbox_asc_v4_send(struct apple_mbox *mbox,
 
 	if (mbox->gl2_sep_mediated) {
 		phys_addr_t pa = apple_mbox_to_priv(mbox)->sep_mbox_pa +
-				 APPLE_ASC_MBOX_A2I_SEND0;
+				 mbox->hw->a2i_send0;
 
 		return apple_gl2_sep_mbox_send(pa, msg->msg0, high);
 	}
@@ -684,7 +684,7 @@ static bool apple_mbox_pop_fifo(struct apple_mbox *mbox,
 #ifdef CONFIG_ARM64_APPLE_GL2_DMA
 	if (mbox->gl2_sep_mediated) {
 		phys_addr_t pa = apple_mbox_to_priv(mbox)->sep_mbox_pa +
-				 APPLE_ASC_MBOX_I2A_RECV0;
+				 mbox->hw->i2a_recv0;
 
 		return apple_gl2_sep_mbox_recv(pa, &msg->msg0, &msg->msg1);
 	}
@@ -1918,6 +1918,9 @@ static int apple_mbox_probe(struct platform_device *pdev)
 		mbox->gl2_sep_mediated =
 			apple_gl2_dma_is_sep_mbox(res->start, resource_size(res));
 		if (mbox->gl2_sep_mediated) {
+			if (mbox->hw->counted_fifo || mbox->hw->has_irq_controls)
+				return dev_err_probe(dev, -EOPNOTSUPP,
+						     "unsupported mailbox variant for GL2 SEP mediation\n");
 			if (!devm_request_mem_region(dev, res->start,
 						     resource_size(res),
 						     dev_name(dev)))

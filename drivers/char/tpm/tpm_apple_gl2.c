@@ -38,6 +38,7 @@
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 
+#include <asm/apple_gl2_ptmon.h>
 #include <asm/apple_sprr.h>
 #include <asm/cacheflush.h>
 #include <asm/pgtable.h>
@@ -105,6 +106,9 @@ struct gl2_ftpm_priv {
 	int last_unseal_rc;
 	atomic64_t nv_dirty;
 	bool nv_misc_registered;
+	u8 *pending_ratchet_rec;
+	size_t pending_ratchet_len;
+	u8 pending_ratchet_uuid[16];
 };
 
 static struct gl2_ftpm_priv *gl2_ftpm_global;
@@ -1134,7 +1138,67 @@ struct gl2_ftpm_nv_file_ctx {
 	bool has_expected_floor;
 };
 
-static int gl2_ftpm_ratchet_sep_xart(void);
+static int gl2_ftpm_ratchet_sep_xart_locked(struct gl2_ftpm_priv *priv)
+{
+#if IS_ENABLED(CONFIG_APPLE_SEP_FV_INTERFACE)
+	u8 *rec;
+	u8 uuid[16];
+	size_t rec_len = APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE;
+	int rc, ret_rc;
+
+	if (!priv)
+		return -ENODEV;
+
+	/*
+	 * Caller holds chip->tpm_mutex. If a previous ratchet created a dummy
+	 * volume-key record whose immediate retirement failed, retire that
+	 * record first before ever creating another so transient failures
+	 * never leak unbounded volume-key records in SEP xART.
+	 */
+	if (priv->pending_ratchet_rec) {
+		rc = apple_sep_fv_retire_volume_key(priv->pending_ratchet_uuid,
+						    priv->pending_ratchet_rec,
+						    priv->pending_ratchet_len);
+		if (!rc || rc == -ENOENT) {
+			kfree_sensitive(priv->pending_ratchet_rec);
+			priv->pending_ratchet_rec = NULL;
+			priv->pending_ratchet_len = 0;
+			memzero_explicit(priv->pending_ratchet_uuid,
+					 sizeof(priv->pending_ratchet_uuid));
+			if (!rc)
+				return 0;
+		} else {
+			return rc;
+		}
+	}
+
+	rec = kzalloc(APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE, GFP_KERNEL);
+	if (!rec)
+		return -ENOMEM;
+
+	get_random_bytes(uuid, sizeof(uuid));
+	uuid[0] |= 0x01;
+	rc = apple_sep_fv_new_volume_key(uuid, rec, &rec_len);
+	if (!rc) {
+		ret_rc = apple_sep_fv_retire_volume_key(uuid, rec, rec_len);
+		if (ret_rc) {
+			if (ret_rc != -ENOENT) {
+				priv->pending_ratchet_rec = rec;
+				priv->pending_ratchet_len = rec_len;
+				memcpy(priv->pending_ratchet_uuid, uuid,
+				       sizeof(uuid));
+				rec = NULL;
+			}
+			rc = ret_rc;
+		}
+	}
+	kfree_sensitive(rec);
+	memzero_explicit(uuid, sizeof(uuid));
+	return rc;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
 
 static int gl2_ftpm_export_nv_locked(struct gl2_ftpm_priv *priv,
 				     u64 caller_floor, u64 *floor_out,
@@ -1142,6 +1206,7 @@ static int gl2_ftpm_export_nv_locked(struct gl2_ftpm_priv *priv,
 				     struct gl2_ftpm_nv_blob *out)
 {
 	u64 sep_xart_rev_floor = 0;
+	u64 mon_floor;
 	u64 dirty_gen;
 	s64 rc;
 	int ret;
@@ -1151,7 +1216,8 @@ static int gl2_ftpm_export_nv_locked(struct gl2_ftpm_priv *priv,
 
 	/*
 	 * Match the TPM core's lock hierarchy (chip->tpm_mutex -> priv->lock)
-	 * so persistent-handle NV export is serialized with TPM2_CC_EvictControl.
+	 * so persistent-handle NV export and SEP xART ratcheting are
+	 * serialized with TPM2_CC_EvictControl and APPLE_GL2_FTPM_NV_IOC_RATCHET_SEP.
 	 */
 	ret = tpm_try_get_ops(priv->chip);
 	if (ret)
@@ -1167,32 +1233,32 @@ static int gl2_ftpm_export_nv_locked(struct gl2_ftpm_priv *priv,
 		return -EINVAL;
 	}
 
+	/*
+	 * GL2 requires every NV export to carry a strictly advancing SEP xART
+	 * anti-rollback floor (> st->sep_rev_floor). Check the monitor's
+	 * active floor up front and ratchet once when kernel-managed floor
+	 * selection (caller_floor == 0) sees live_rev <= mon_floor, rather
+	 * than retrying blindly on -EACCES.
+	 */
+	mon_floor = apple_gl2_ptmon_sep_rev_floor();
+	if (!caller_floor && sep_xart_rev_floor <= mon_floor) {
+		ret = gl2_ftpm_ratchet_sep_xart_locked(priv);
+		if (!ret)
+			ret = apple_sep_fv_xart_kind1_revision(&sep_xart_rev_floor);
+		if (ret) {
+			tpm_put_ops(priv->chip);
+			return ret;
+		}
+		if (sep_xart_rev_floor <= mon_floor) {
+			tpm_put_ops(priv->chip);
+			return -EACCES;
+		}
+	}
+
 	mutex_lock(&priv->lock);
 	dirty_gen = (u64)atomic64_read(&priv->nv_dirty);
 	memzero_explicit(priv->mbox->resp_buf, sizeof(*out));
 	rc = gl2_ftpm_call(GL2_FTPM_OP_EXPORT_NV, sep_xart_rev_floor, 0, 0);
-	if (rc == -EACCES && !caller_floor) {
-		/*
-		 * GL2 requires every NV export to carry a strictly advancing
-		 * SEP xART anti-rollback floor (> st->sep_rev_floor) so two
-		 * exported ESP blobs can never share the same revision across
-		 * cold boots. Advance xART once under chip->tpm_mutex when the
-		 * caller requested kernel-managed floor selection (0).
-		 */
-		mutex_unlock(&priv->lock);
-		ret = gl2_ftpm_ratchet_sep_xart();
-		if (!ret)
-			ret = apple_sep_fv_xart_kind1_revision(&sep_xart_rev_floor);
-		mutex_lock(&priv->lock);
-		if (ret) {
-			rc = ret;
-		} else {
-			dirty_gen = (u64)atomic64_read(&priv->nv_dirty);
-			memzero_explicit(priv->mbox->resp_buf, sizeof(*out));
-			rc = gl2_ftpm_call(GL2_FTPM_OP_EXPORT_NV,
-					   sep_xart_rev_floor, 0, 0);
-		}
-	}
 	if (rc == (s64)sizeof(*out) || rc == 0) {
 		memcpy(out, priv->mbox->resp_buf, sizeof(*out));
 		ret = 0;
@@ -1219,33 +1285,6 @@ static int gl2_ftpm_export_nv_locked(struct gl2_ftpm_priv *priv,
 	if (dirty_gen_out)
 		*dirty_gen_out = dirty_gen + sep_xart_rev_floor;
 	return 0;
-}
-
-static int gl2_ftpm_ratchet_sep_xart(void)
-{
-#if IS_ENABLED(CONFIG_APPLE_SEP_FV_INTERFACE)
-	u8 *rec;
-	u8 uuid[16];
-	size_t rec_len = APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE;
-	int rc, ret_rc;
-
-	rec = kzalloc(APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE, GFP_KERNEL);
-	if (!rec)
-		return -ENOMEM;
-
-	get_random_bytes(uuid, sizeof(uuid));
-	uuid[0] |= 0x01;
-	rc = apple_sep_fv_new_volume_key(uuid, rec, &rec_len);
-	if (!rc) {
-		ret_rc = apple_sep_fv_retire_volume_key(uuid, rec, rec_len);
-		if (ret_rc)
-			rc = ret_rc;
-	}
-	kfree_sensitive(rec);
-	return rc;
-#else
-	return -EOPNOTSUPP;
-#endif
 }
 
 static int gl2_ftpm_nv_open(struct inode *inode, struct file *file)
@@ -1382,8 +1421,18 @@ static long gl2_ftpm_nv_ioctl(struct file *file, unsigned int cmd,
 		gen = gl2_ftpm_nv_gen(priv);
 		return copy_to_user(uarg, &gen, sizeof(gen)) ? -EFAULT : 0;
 	}
-	case APPLE_GL2_FTPM_NV_IOC_RATCHET_SEP:
-		return gl2_ftpm_ratchet_sep_xart();
+	case APPLE_GL2_FTPM_NV_IOC_RATCHET_SEP: {
+		int rc;
+
+		if (!priv || !READ_ONCE(priv->active) || !priv->chip)
+			return -ENODEV;
+		rc = tpm_try_get_ops(priv->chip);
+		if (rc)
+			return rc;
+		rc = gl2_ftpm_ratchet_sep_xart_locked(priv);
+		tpm_put_ops(priv->chip);
+		return rc;
+	}
 	default:
 		return -ENOTTY;
 	}
