@@ -1324,9 +1324,12 @@ def main():
             jobs = int(os.environ['PARALLELISM'])
         except (KeyError, ValueError):
             jobs = os.cpu_count() or 1
+    # A pool does not need more workers than there are input files.
+    # Keep malformed non-positive jobserver values on the serial path.
+    jobs = max(1, min(jobs, len(args.files)))
     # Single-process path: keep import surface small for tests and
     # easy debugging.
-    if jobs == 1 or len(args.files) == 1:
+    if jobs == 1:
         total = 0
         for f in args.files:
             lines, n = collect_findings(f, args.mode)

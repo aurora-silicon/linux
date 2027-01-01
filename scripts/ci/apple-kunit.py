@@ -310,13 +310,34 @@ def print_kernel_log(path, head=2000, tail=1000):
     print('::endgroup::', flush=True)
 
 
-def counted_errors(path):
-    """kunit.py exits with 0 if it only counted errors, such as a missing result line. -> what is wrong, or ''."""
+def check_results(path):
+    """kunit.py exits with 0 on parser errors and when every test is skipped. -> what is wrong, or ''."""
     if not os.path.exists(path):
         return 'kunit.py exited with 0 but wrote no results'
-    with open(path) as fh:
-        errors = json.load(fh)['misc']['errors']
-    return f'kunit.py exited with 0 but counted errors: {errors}. Look for [ERROR] in its output' if errors else ''
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        return f'kunit.py exited with 0 but wrote unreadable results: {exc}'
+    misc = data.get('misc') if isinstance(data, dict) else None
+    if not isinstance(misc, dict):
+        return 'kunit.py exited with 0 but results JSON is missing misc counts'
+    counts = {k: misc.get(k, 0) for k in ('tests', 'passed', 'failed', 'crashed', 'skipped', 'errors')}
+    if any(type(v) is not int or v < 0 for v in counts.values()):
+        return f'kunit.py exited with 0 but wrote invalid misc counts: {misc}'
+    errors, failed, crashed = counts['errors'], counts['failed'], counts['crashed']
+    tests, passed, skipped = counts['tests'], counts['passed'], counts['skipped']
+    if errors:
+        return f'kunit.py exited with 0 but counted errors: {errors}. Look for [ERROR] in its output'
+    if failed or crashed:
+        return f'kunit.py exited with 0 but reported failed={failed}, crashed={crashed}'
+    if not tests:
+        return 'kunit.py exited with 0 but ran 0 tests'
+    if not passed:
+        if skipped:
+            return f'kunit.py exited with 0 but all {skipped} test(s) were skipped (0 passed)'
+        return f'kunit.py exited with 0 but passed 0 of {tests} test(s)'
+    return ''
 
 
 def run(names, build_dir, jobs):
@@ -341,7 +362,7 @@ def run(names, build_dir, jobs):
         env = {**os.environ, 'TMPDIR': '/tmp'} if '--arch=um' in opts else None
         t = time.monotonic()
         rc = subprocess.run(cmd, env=env).returncode
-        why = f'kunit.py exited with {rc}' if rc else counted_errors(results)
+        why = f'kunit.py exited with {rc}' if rc else check_results(results)
         rows.append(f'| {n} | {"FAIL" if why else "pass"} | {time.monotonic() - t:.0f} s |')
         print('::endgroup::', flush=True)
         if why:
