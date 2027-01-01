@@ -1296,6 +1296,7 @@ ASAHI_TESTS = {
                                    'no-qos-wire', 'no-render-id-wire'), []),
     'g17-capacity-backoff-tests.py': [([], PASS)],
     'g17-capacity-fault-tests.py': [([], PASS)],
+    'g17-capacity-watch-tests.py': [([], PASS)],
     'g17-chunk-work-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-guard', 'no-finish-enqueue',
                                    'drop-while-borrowed', 'leak-last-borrow'), []),
