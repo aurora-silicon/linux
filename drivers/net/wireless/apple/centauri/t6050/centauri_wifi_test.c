@@ -878,8 +878,9 @@ static void data_tx_bad_completion_skipped_test(struct kunit *test)
 static void tx_report_record(u8 *report, unsigned int index, u8 qdbm,
 			     u8 preamble, u8 mcs, u8 bw)
 {
+	size_t stride = get_unaligned_le16(report + 2) / 10;
 	struct cen_tx_power_record *rec =
-		(void *)(report + sizeof(struct cen_tlv_hdr) + index * 32);
+		(void *)(report + sizeof(struct cen_tlv_hdr) + index * stride);
 
 	rec->flags[0] = 0x27;
 	rec->flags[1] = 0x23;
@@ -922,14 +923,76 @@ static void tx_rate_read_test(struct kunit *test)
 	tx_report_record(report, 1, 0, 11, 7, 3);
 	KUNIT_EXPECT_TRUE(test, tx_rate_read(report, size, &rate, &dbm, &valid));
 	KUNIT_EXPECT_FALSE(test, valid);
-	tx_report_record(report, 1, 200, 11, 7, 3);
+
+	/* The highest power there is, and the first value that is none. */
+	tx_report_record(report, 1, 127, 11, 7, 3);
+	KUNIT_EXPECT_TRUE(test, tx_rate_read(report, size, &rate, &dbm, &valid));
+	KUNIT_EXPECT_TRUE(test, valid);
+	KUNIT_EXPECT_EQ(test, dbm, 31);
+	tx_report_record(report, 1, 128, 11, 7, 3);
 	KUNIT_EXPECT_TRUE(test, tx_rate_read(report, size, &rate, &dbm, &valid));
 	KUNIT_EXPECT_FALSE(test, valid);
 
 	/* A report of another length is not read. */
+	tx_report_record(report, 1, 49, 11, 7, 3);
 	put_unaligned_le16(10 * 32 - 4, report + 2);
+	valid = true;
 	KUNIT_EXPECT_FALSE(test, tx_rate_read(report, size, &rate, &dbm, &valid));
 	KUNIT_EXPECT_FALSE(test, valid);
+
+	/* The short records. */
+	memset(report + sizeof(struct cen_tlv_hdr), 0, 10 * 32);
+	put_unaligned_le16(10 * 28, report + 2);
+	tx_report_record(report, 0, 60, 5, 9, 2);
+	tx_report_record(report, 1, 35, 11, 4, 3);
+	KUNIT_EXPECT_TRUE(test, tx_rate_read(report, size, &rate, &dbm, &valid));
+	KUNIT_EXPECT_TRUE(test, valid);
+	KUNIT_EXPECT_EQ(test, dbm, 8);
+	KUNIT_EXPECT_EQ(test, rate.mcs, 4);
+}
+
+struct tx_power_query {
+	struct work_struct work;
+	struct completion done;
+	struct wiphy *wiphy;
+	struct wireless_dev *wdev;
+	int ret;
+};
+
+static void tx_power_query_work(struct work_struct *work)
+{
+	struct tx_power_query *query =
+		container_of(work, struct tx_power_query, work);
+	int dbm;
+
+	query->ret = wifi_get_tx_power(query->wiphy, query->wdev, -1, 0, &dbm);
+	complete(&query->done);
+}
+
+/* While a join holds wifi->lock, a query has to answer without it. */
+static void tx_power_during_join_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi = ring_test_alloc(test);
+	struct tx_power_query query = { .wdev = &wifi->wdev };
+	unsigned long left;
+
+	query.wiphy = kunit_kzalloc(test, sizeof(*query.wiphy) + sizeof(wifi),
+				    GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, query.wiphy);
+	*(struct centauri_t6050_wifi **)wiphy_priv(query.wiphy) = wifi;
+	init_completion(&query.done);
+	INIT_WORK_ONSTACK(&query.work, tx_power_query_work);
+
+	wifi->connecting = true;
+	mutex_lock(&wifi->lock);
+	schedule_work(&query.work);
+	left = wait_for_completion_timeout(&query.done, 5 * HZ);
+	mutex_unlock(&wifi->lock);
+	flush_work(&query.work);
+	destroy_work_on_stack(&query.work);
+
+	KUNIT_EXPECT_GT(test, left, 0UL);
+	KUNIT_EXPECT_EQ(test, query.ret, -ENODATA);
 }
 
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
@@ -955,6 +1018,7 @@ static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(s2idle_resume_kick_test),
 	KUNIT_CASE(set_mac_state_test),
 	KUNIT_CASE(tx_rate_read_test),
+	KUNIT_CASE(tx_power_during_join_test),
 	{}
 };
 

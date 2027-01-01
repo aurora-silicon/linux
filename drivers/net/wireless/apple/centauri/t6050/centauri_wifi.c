@@ -4741,7 +4741,13 @@ static int wifi_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return ret;
 }
 
-/* The power of a recent transmission: there is none to report before a join. */
+/*
+ * The power of a recent transmission: there is none to report before a join.
+ * nl80211 asks on every interface query, under wiphy_lock. connect_worker()
+ * holds wifi->lock while it polls the join, and only a caller that gets
+ * wiphy_lock can abort it, so look at the state first. A join cannot start
+ * in between, because wifi_connect() runs under wiphy_lock too.
+ */
 static int wifi_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
 			     int radio_idx, unsigned int link_id, int *dbm)
 {
@@ -4750,6 +4756,9 @@ static int wifi_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
 	struct centauri_t6050_station_stats *st = &wifi->st;
 	int fw_band, ret = -ENODATA;
 
+	if (wdev != &wifi->wdev || !READ_ONCE(wifi->connected) ||
+	    READ_ONCE(wifi->stopping))
+		return -ENODATA;
 	mutex_lock(&wifi->lock);
 	if (wdev != &wifi->wdev || !wifi->connected ||
 	    READ_ONCE(wifi->stopping) || !wifi->connect_channel)
