@@ -1104,7 +1104,7 @@ static void fbcon_init(struct vc_data *vc, bool init)
 	struct vc_data **default_mode = vc->vc_display_fg;
 	struct vc_data *svc = *default_mode;
 	struct fbcon_display *t, *p = &fb_display[vc->vc_num];
-	int logo = 1, new_rows, new_cols, rows, cols;
+	int logo = 1, new_rows, new_cols, rows;
 	int ret;
 
 	if (WARN_ON(info_idx == -1))
@@ -1187,7 +1187,6 @@ static void fbcon_init(struct vc_data *vc, bool init)
 
 	set_blitting_type(vc, info);
 
-	cols = vc->vc_cols;
 	rows = vc->vc_rows;
 	new_cols = FBCON_SWAP(par->rotate, info->var.xres, info->var.yres);
 	new_rows = FBCON_SWAP(par->rotate, info->var.yres, info->var.xres);
@@ -1235,8 +1234,11 @@ static void fbcon_init(struct vc_data *vc, bool init)
 	} else
 		vc_resize(vc, new_cols, new_rows);
 
+	/* A failed resize leaves the buffer at another size than the framebuffer. */
 	if (logo)
-		fbcon_prepare_logo(vc, info, cols, rows, new_cols, new_rows);
+		fbcon_prepare_logo(vc, info, vc->vc_cols,
+				   min_t(int, rows, vc->vc_rows),
+				   vc->vc_cols, vc->vc_rows);
 
 	if (par->bitops->rotate_font && par->bitops->rotate_font(info, vc)) {
 		par->rotate = FB_ROTATE_UR;
