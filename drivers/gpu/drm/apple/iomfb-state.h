@@ -39,7 +39,13 @@ static inline void dcp_mode_begin(struct dcp_mode_state *state)
 	state->valid = false;
 	state->changing = true;
 	state->hotplug_pending = false;
-	state->invalidated = false;
+	/*
+	 * An unplug held since the caller looked (dcp_mode_await_plug()) counts
+	 * as one during the mode set: the mode does not become valid, and the
+	 * plug asks for it again.
+	 */
+	state->invalidated = state->unplug_held;
+	state->awaits_plug = state->unplug_held;
 	spin_unlock_irqrestore(&state->lock, flags);
 }
 
@@ -150,6 +156,25 @@ static inline bool dcp_mode_end_hold(struct dcp_mode_state *state)
 	state->unplug_held = false;
 	spin_unlock_irqrestore(&state->lock, flags);
 	return held;
+}
+
+/*
+ * For the mode of a CRTC that is on: whether the firmware has no display plugged in,
+ * and would show nothing. The connector alone does not tell, as it stays connected over
+ * an unplug that is held. The plug then asks for the mode (dcp_mode_apply_hotplug()).
+ */
+static inline bool dcp_mode_await_plug(struct dcp_mode_state *state,
+				       const bool *connector_connected)
+{
+	unsigned long flags;
+	bool await;
+
+	spin_lock_irqsave(&state->lock, flags);
+	await = state->unplug_held || !*connector_connected;
+	if (state->unplug_held)
+		state->awaits_plug = true;
+	spin_unlock_irqrestore(&state->lock, flags);
+	return await;
 }
 
 /* A held unplug is over without a plug or a report. Returns whether there was one. */
