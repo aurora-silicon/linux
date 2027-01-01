@@ -2060,7 +2060,7 @@ static void bcm4377_irq_skips_bar2_when_running_test(struct kunit *test)
 }
 
 /*
- * Runtime PM is strictly gated on pci_d3_sleep (BCM4388+) and low-window
+ * Runtime PM is strictly gated on pci_d3_sleep and low-window
  * radios: runtime suspend quiesces a live closed controller, saves PCI state,
  * defers while power-lost boot is active, runtime resume restores drifted
  * private PCI windows and detects a D3hot reset back to boot ROM or BAR2 read
@@ -2077,8 +2077,8 @@ static void bcm4377_runtime_pm_and_suspend_interaction_test(struct kunit *test)
 	void *bar2;
 
 	KUNIT_EXPECT_FALSE(test, bcm4377_hw_variants[BCM4377].pci_d3_sleep);
-	KUNIT_EXPECT_FALSE(test, bcm4377_hw_variants[BCM4378].pci_d3_sleep);
-	KUNIT_EXPECT_FALSE(test, bcm4377_hw_variants[BCM4387].pci_d3_sleep);
+	KUNIT_EXPECT_TRUE(test, bcm4377_hw_variants[BCM4378].pci_d3_sleep);
+	KUNIT_EXPECT_TRUE(test, bcm4377_hw_variants[BCM4387].pci_d3_sleep);
 	KUNIT_EXPECT_TRUE(test, bcm4377_hw_variants[BCM4388].pci_d3_sleep);
 
 	bar2 = vzalloc(bar2_sz);
@@ -2194,6 +2194,130 @@ static void bcm4377_runtime_pm_and_suspend_interaction_test(struct kunit *test)
 	(void)hdev;
 }
 
+static void bcm4377_bcm4378_runtime_pm_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, bcm4377);
+	size_t bar2_sz = bcm4377_hw_variants[BCM4378].bar2_offset +
+			 BCM4377_BAR2_RTI_STATUS + sizeof(u32);
+	void *bar2;
+
+	bcm4377->hw = &bcm4377_hw_variants[BCM4378];
+	ctx->pdev->device = BCM4378_DEVICE_ID;
+	cfg->regs[PCI_VENDOR_ID / 4] =
+		PCI_VENDOR_ID_BROADCOM | ((u32)BCM4378_DEVICE_ID << 16);
+
+	bar2 = vzalloc(bar2_sz);
+	KUNIT_ASSERT_NOT_NULL(test, bar2);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bcm4377_kunit_vfree, bar2),
+			0);
+	bcm4377->bar2 = (void __iomem *)bar2;
+
+	device_initialize(&ctx->pdev->dev);
+	INIT_WORK(&bcm4377->power_lost_work, bcm4377_power_lost_work);
+
+	WRITE_ONCE(bcm4377->running, true);
+	KUNIT_EXPECT_EQ(test, bcm4377_runtime_suspend(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->hci_quiesced);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->rpm_suspended));
+
+	/*
+	 * Drifted private windows restore BAR0 windows (including core2
+	 * window 2) and keep SUBSYSTEM_CTRL bit 19 intact while setting bit 16.
+	 */
+	iowrite32(2, bcm4377->bar2 + bcm4377->hw->bar2_offset +
+		  BCM4377_BAR2_BOOTSTAGE);
+	iowrite32(2, bcm4377->bar2 + bcm4377->hw->bar2_offset +
+		  BCM4377_BAR2_RTI_STATUS);
+	cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW1 / 4] = 0;
+	cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW2 / 4] = 0;
+	cfg->regs[BCM4377_PCIECFG_BAR0_CORE2_WINDOW2 / 4] = 0;
+	cfg->regs[BCM4377_PCIECFG_SUBSYSTEM_CTRL / 4] = BIT(19);
+	KUNIT_EXPECT_EQ(test, bcm4377_runtime_resume(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW1 / 4],
+			bcm4377->hw->bar0_window1);
+	KUNIT_EXPECT_EQ(test, cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW2 / 4],
+			bcm4377->hw->bar0_window2);
+	KUNIT_EXPECT_EQ(test, cfg->regs[BCM4377_PCIECFG_BAR0_CORE2_WINDOW2 / 4],
+			bcm4377->hw->bar0_core2_window2);
+	KUNIT_EXPECT_EQ(test, cfg->regs[BCM4377_PCIECFG_SUBSYSTEM_CTRL / 4] &
+			(BIT(19) | BIT(16)), (u32)(BIT(19) | BIT(16)));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->rpm_suspended));
+	KUNIT_EXPECT_FALSE(test, bcm4377->needs_reset);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->running));
+
+	/* Drifted windows back in boot ROM flag needs_reset and rom_ready. */
+	iowrite32(0, bcm4377->bar2 + bcm4377->hw->bar2_offset +
+		  BCM4377_BAR2_BOOTSTAGE);
+	iowrite32(0, bcm4377->bar2 + bcm4377->hw->bar2_offset +
+		  BCM4377_BAR2_RTI_STATUS);
+	cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW1 / 4] = 0;
+	KUNIT_EXPECT_EQ(test, bcm4377_runtime_resume(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->needs_reset);
+	KUNIT_EXPECT_TRUE(test, bcm4377->rom_ready);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_quiesced);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->running));
+}
+
+static void bcm4377_bcm4387_runtime_pm_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, bcm4377);
+	size_t bar2_sz = bcm4377_hw_variants[BCM4387].bar2_offset +
+			 BCM4377_BAR2_RTI_STATUS + sizeof(u32);
+	void *bar2;
+
+	bcm4377->hw = &bcm4377_hw_variants[BCM4387];
+	ctx->pdev->device = BCM4387_DEVICE_ID;
+	cfg->regs[PCI_VENDOR_ID / 4] =
+		PCI_VENDOR_ID_BROADCOM | ((u32)BCM4387_DEVICE_ID << 16);
+
+	bar2 = vzalloc(bar2_sz);
+	KUNIT_ASSERT_NOT_NULL(test, bar2);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bcm4377_kunit_vfree, bar2),
+			0);
+	bcm4377->bar2 = (void __iomem *)bar2;
+
+	device_initialize(&ctx->pdev->dev);
+	INIT_WORK(&bcm4377->power_lost_work, bcm4377_power_lost_work);
+
+	WRITE_ONCE(bcm4377->running, true);
+	KUNIT_EXPECT_EQ(test, bcm4377_runtime_suspend(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->hci_quiesced);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->rpm_suspended));
+
+	/* Drifted private windows restore BAR0 and clear SUBSYSTEM_CTRL bit 19. */
+	iowrite32(2, bcm4377->bar2 + bcm4377->hw->bar2_offset +
+		  BCM4377_BAR2_BOOTSTAGE);
+	iowrite32(2, bcm4377->bar2 + bcm4377->hw->bar2_offset +
+		  BCM4377_BAR2_RTI_STATUS);
+	cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW1 / 4] = 0;
+	cfg->regs[BCM4377_PCIECFG_SUBSYSTEM_CTRL / 4] = BIT(19);
+	KUNIT_EXPECT_EQ(test, bcm4377_runtime_resume(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW1 / 4],
+			bcm4377->hw->bar0_window1);
+	KUNIT_EXPECT_EQ(test, cfg->regs[BCM4377_PCIECFG_SUBSYSTEM_CTRL / 4] &
+			(BIT(19) | BIT(16)), (u32)BIT(16));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->rpm_suspended));
+	KUNIT_EXPECT_FALSE(test, bcm4377->needs_reset);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->running));
+}
+
+/* A device that is gone must fail the probe, which takes only a negative value as failure. */
+static void bcm4377_init_cfg_absent_device_test(struct kunit *test)
+{
+	static const struct bcm4377_hw hw = { .has_bar0_core2_window2 = true };
+	struct bcm4377_test_ctx *ctx = test->priv;
+
+	ctx->bcm4377->hw = &hw;
+	ctx->pdev->error_state = pci_channel_io_perm_failure;
+	KUNIT_EXPECT_EQ(test, bcm4377_init_cfg(ctx->bcm4377), -ENODEV);
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -2229,10 +2353,13 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_reset_ring_state_clears_tails_test),
 	KUNIT_CASE(bcm4377_enqueue_preserves_reused_msgid_event_test),
 	KUNIT_CASE(bcm4377_completion_oob_transfer_ring_test),
+	KUNIT_CASE(bcm4377_init_cfg_absent_device_test),
 	KUNIT_CASE(bcm4377_periph_sleep_handshake_test),
 	KUNIT_CASE(bcm4377_legacy_chip_keeps_awake_poke_test),
 	KUNIT_CASE(bcm4377_irq_skips_bar2_when_running_test),
 	KUNIT_CASE(bcm4377_runtime_pm_and_suspend_interaction_test),
+	KUNIT_CASE(bcm4377_bcm4378_runtime_pm_test),
+	KUNIT_CASE(bcm4377_bcm4387_runtime_pm_test),
 	{}
 };
 

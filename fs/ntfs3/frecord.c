@@ -1920,6 +1920,17 @@ static struct folio *ntfs_lock_new_page(struct address_space *mapping,
 	return folio;
 }
 
+/* log2 of the size of one compressed frame. */
+static u8 ni_frame_bits(const struct ntfs_inode *ni)
+{
+	/* Xpress or LZX. */
+	if (ni->ni_flags & NI_FLAG_COMPRESSED_MASK)
+		return ni_ext_compress_bits(ni);
+
+	/* LZNT compression. */
+	return NTFS_LZNT_CUNIT + ni->mi.sbi->cluster_bits;
+}
+
 /*
  * ni_read_folio_cmpr
  *
@@ -1929,7 +1940,6 @@ static struct folio *ntfs_lock_new_page(struct address_space *mapping,
 int ni_read_folio_cmpr(struct ntfs_inode *ni, struct folio *folio)
 {
 	int err;
-	struct ntfs_sb_info *sbi = ni->mi.sbi;
 	struct address_space *mapping = folio->mapping;
 	pgoff_t index;
 	u64 frame_vbo, vbo = folio_pos(folio);
@@ -1948,13 +1958,8 @@ int ni_read_folio_cmpr(struct ntfs_inode *ni, struct folio *folio)
 		goto out;
 	}
 
-	if (ni->ni_flags & NI_FLAG_COMPRESSED_MASK) {
-		/* Xpress or LZX. */
-		frame_bits = ni_ext_compress_bits(ni);
-	} else {
-		/* LZNT compression. */
-		frame_bits = NTFS_LZNT_CUNIT + sbi->cluster_bits;
-	}
+	/* Frames smaller than a page are read a page at a time. */
+	frame_bits = max_t(u8, ni_frame_bits(ni), PAGE_SHIFT);
 	frame_size = 1u << frame_bits;
 	frame = vbo >> frame_bits;
 	frame_vbo = (u64)frame << frame_bits;
@@ -2042,7 +2047,8 @@ int ni_decompress_file(struct ntfs_inode *ni)
 		goto out;
 	}
 
-	frame_bits = ni_ext_compress_bits(ni);
+	/* Frames smaller than a page are unpacked a page at a time. */
+	frame_bits = max_t(u8, ni_frame_bits(ni), PAGE_SHIFT);
 	frame_size = 1u << frame_bits;
 	pages_per_frame = frame_size >> PAGE_SHIFT;
 	pages = kzalloc_objs(struct page *, pages_per_frame, GFP_NOFS);
@@ -2278,38 +2284,27 @@ out2:
 #endif
 
 /*
- * ni_read_frame
+ * ni_read_one_frame
  *
- * Pages - Array of locked pages.
+ * Read and decompress the frame at 'frame_vbo' into 'frame_mem'.
  */
-int ni_read_frame(struct ntfs_inode *ni, u64 frame_vbo, struct page **pages,
-		  u32 pages_per_frame)
+static int ni_read_one_frame(struct ntfs_inode *ni, u64 frame_vbo,
+			     char *frame_mem, u32 frame_size)
 {
 	int err;
 	struct ntfs_sb_info *sbi = ni->mi.sbi;
 	u8 cluster_bits = sbi->cluster_bits;
 	char *frame_ondisk = NULL;
-	char *frame_mem = NULL;
 	struct ATTR_LIST_ENTRY *le = NULL;
 	struct runs_tree *run = &ni->file.run;
 	u64 valid_size = ni->i_valid;
 	u64 vbo_disk;
 	size_t unc_size = 0;
-	u32 frame_size, i, ondisk_size;
+	u32 ondisk_size;
 	struct ATTRIB *attr;
 	CLST frame, clst_data;
 
 	ni = ni->base;
-	/*
-	 * To simplify decompress algorithm do vmap for source
-	 * and target pages.
-	 */
-	frame_size = pages_per_frame << PAGE_SHIFT;
-	frame_mem = vmap(pages, pages_per_frame, VM_MAP, PAGE_KERNEL);
-	if (!frame_mem) {
-		err = -ENOMEM;
-		goto out;
-	}
 
 	attr = ni_find_attr(ni, NULL, &le, ATTR_DATA, NULL, 0, NULL, NULL);
 	if (!attr) {
@@ -2411,6 +2406,13 @@ int ni_read_frame(struct ntfs_inode *ni, u64 frame_vbo, struct page **pages,
 			err = decompress_lzx_xpress(
 				sbi, Add2Ptr(resident_data(attr), vbo_data),
 				ondisk_size, frame_mem, unc_size, frame_size);
+			if (!err) {
+				/* Zeros from the end of the valid data on. */
+				size_t ok = min_t(u64, unc_size,
+						  valid_size - frame_vbo);
+
+				memset(frame_mem + ok, 0, frame_size - ok);
+			}
 			goto out1;
 		}
 		vbo_disk = vbo_data;
@@ -2517,12 +2519,40 @@ out1:
 	if (run != &ni->file.run)
 		run_free(run);
 #endif
+	return err;
+}
+
+/*
+ * ni_read_frame
+ *
+ * Pages - Array of locked pages. They hold one frame, or several when a frame
+ * is smaller than a page.
+ */
+int ni_read_frame(struct ntfs_inode *ni, u64 frame_vbo, struct page **pages,
+		  u32 pages_per_frame)
+{
+	u32 bytes = pages_per_frame << PAGE_SHIFT;
+	u32 frame_size = min(bytes, 1u << ni_frame_bits(ni));
+	char *frame_mem;
+	u32 i, off;
+	int err = 0;
+
+	/*
+	 * To simplify decompress algorithm do vmap for source
+	 * and target pages.
+	 */
+	frame_mem = vmap(pages, pages_per_frame, VM_MAP, PAGE_KERNEL);
+	if (!frame_mem)
+		return -ENOMEM;
+
+	for (off = 0; !err && off < bytes; off += frame_size)
+		err = ni_read_one_frame(ni, frame_vbo + off, frame_mem + off,
+					frame_size);
 	vunmap(frame_mem);
-out:
+
 	if (!err) {
-		for (i = 0; i < pages_per_frame; i++) {
+		for (i = 0; i < pages_per_frame; i++)
 			SetPageUptodate(pages[i]);
-		}
 	}
 
 	return err;

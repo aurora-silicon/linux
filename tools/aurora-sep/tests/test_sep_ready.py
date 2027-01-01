@@ -84,7 +84,9 @@ class SepReadyTest(unittest.TestCase):
                    sensor_attach="attached", restore="refused")
         rc, log = self.run_ready()
         self.assertEqual(rc, 1)
-        self.assertIn("enrol the fingerprints again", log)
+        # The driver's own message may say not to enrol: point there.
+        self.assertIn("Don't enrol again yet", log)
+        self.assertIn('journalctl -k -g "Touch ID"', log)
 
     def attached(self, restore="restored", **attrs):
         self.state(touchid="ready", sensor="online", sensor_attach="attached",

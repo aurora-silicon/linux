@@ -225,6 +225,62 @@
 		#size-cells = <2>;
 		ranges = <0x42 0x0 0x42 0x0 0x3 0xc0000000>;
 		nonposted-mmio;
+
+		/* Second-die PMIC buses. Leave the controllers with their boot owner. */
+		nub_spmi0_die1: spmi@428a014000 {
+			compatible = "apple,t6050-spmi", "apple,t8142-spmi";
+			reg = <0x42 0x8a014000 0x0 0x4000>,
+			      <0x42 0x8a004000 0x0 0x4000>,
+			      <0x42 0x8a000000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 1 726 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		nub_spmi1_die1: spmi@428a054000 {
+			compatible = "apple,t6050-spmi", "apple,t8142-spmi";
+			reg = <0x42 0x8a054000 0x0 0x4000>,
+			      <0x42 0x8a044000 0x0 0x4000>,
+			      <0x42 0x8a040000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 1 731 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		nub_spmi2_die1: spmi@428a094000 {
+			compatible = "apple,t6050-spmi", "apple,t8142-spmi";
+			reg = <0x42 0x8a094000 0x0 0x4000>,
+			      <0x42 0x8a084000 0x0 0x4000>,
+			      <0x42 0x8a080000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 1 736 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		nub_spmi3_die1: spmi@428a0d4000 {
+			compatible = "apple,t6050-spmi", "apple,t8142-spmi";
+			reg = <0x42 0x8a0d4000 0x0 0x4000>,
+			      <0x42 0x8a0c4000 0x0 0x4000>,
+			      <0x42 0x8a0c0000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 1 741 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		nub_spmi4_die1: spmi@428a114000 {
+			compatible = "apple,t6050-spmi", "apple,t8142-spmi";
+			reg = <0x42 0x8a114000 0x0 0x4000>,
+			      <0x42 0x8a104000 0x0 0x4000>,
+			      <0x42 0x8a100000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 1 746 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
 	};
 };
 
@@ -667,3 +723,5 @@
 &dcpext0_die1 {
 	apple,bw-scratch = <&dcpext0_pmc_die1 0 5 0x40000>;
 };
+
+#include "t6050-ultra-cpu-thermal.dtsi"

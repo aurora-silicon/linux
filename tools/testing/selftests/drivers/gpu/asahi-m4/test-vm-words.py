@@ -22,6 +22,7 @@ fn main(){let expected=std::fs::read(std::env::args().nth(1).unwrap()).unwrap();
 # token is gone. M4 TTBAT roots omit the ASID tag used by published-root firmware.
 lookup=body(mmu,'fn contexts_naming_root(&self, ttb: u64, adopted: bool)')
 invalidate=body(mmu,'fn tlbi_contexts_naming_root(&self, iova: u64, size: usize)')
+publish=body(mmu,'fn tlbi_published_contexts(&self, iova: u64, size: usize)')
 extra=r"""
 use core::sync::atomic::{AtomicU64,Ordering};
 use core::cell::Cell;
@@ -55,6 +56,8 @@ fn check_root_invalidation(){
  let mut owner=owner;owner.uat_inner.m4_adopted=false;
  owner.invalidated.set(0);owner.tlbi_contexts_naming_root(0,0x4000);
  assert_eq!(owner.invalidated.get(),0,"legacy handoff keeps its bind-slot invalidation");
+ owner.tlbi_published_contexts(0,0x4000);
+ assert_eq!(owner.invalidated.get(),1|128|(1u64<<63),"restore invalidates legacy handoff contexts");
  owner.uat_inner.firmware=UatFirmware::PublishedRoots;
  for slot in 0..64 {owner.uat_inner.shared.slots[slot].ttb0.store(0,Ordering::Relaxed);}
  for slot in [1,7,63]{owner.uat_inner.shared.slots[slot].ttb0.store(tagged_root(root,slot),Ordering::Relaxed);}
@@ -62,7 +65,7 @@ fn check_root_invalidation(){
  println!("M4 context-0 and tagged user roots, context0, retired bind slots and tagged-root invalidation masks pass");
 }
 """
-extra=extra.replace('__LOOKUP__',lookup).replace('__INVALIDATE__',invalidate).replace('__TAGGED_ROOT__',body(mmu,'const fn tagged_root('))
+extra=extra.replace('__LOOKUP__',lookup).replace('__INVALIDATE__',invalidate+'\n'+publish).replace('__TAGGED_ROOT__',body(mmu,'const fn tagged_root('))
 r=r.replace('fn main(){','fn main(){check_root_invalidation();',1)+extra
 
 (OUT/'check-vm-words.rs').write_text(r)

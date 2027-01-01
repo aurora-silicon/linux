@@ -40,6 +40,8 @@ obj-y			:= debug-monitors.o entry.o irq.o fpsimd.o		\
 			   cpufeature_impdef.o jump_label.o
 
 obj-$(CONFIG_ARCH_APPLE)	+= idle-apple.o
+# The sleep driver calls apple_cpu_wfi() and can be compile-tested without ARCH_APPLE.
+obj-$(CONFIG_APPLE_SOC_SLEEP)	+= idle-apple.o
 obj-$(CONFIG_ARM64_APPLE_AMX)	+= apple_amx.o
 
 obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\

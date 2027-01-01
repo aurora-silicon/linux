@@ -40,6 +40,7 @@ struct centauri_awdl;
 #define CEN_AWDL_TLV_CAPS		0xfe09U
 #define CEN_AWDL_TLV_SYNC_PARAMS	0xff04U
 #define CEN_AWDL_TLV_ELECTION		0xff05U
+#define CEN_AWDL_TLV_PEER_VHT		0xff11U	/* PEER_ADD: the peer's VHT element */
 #define CEN_AWDL_TLV_CHANSEQ		0xff12U
 /* Raw VHT capabilities element reported in the command 8 defaults. */
 #define CEN_AWDL_TLV_VHT_IE		0x00bfU
@@ -49,6 +50,8 @@ struct centauri_awdl;
 #define CEN_AWDL_SYNC_PARAMS_MAX	72
 #define CEN_AWDL_EXTRA_TLVS_MAX		384
 #define CEN_AWDL_VHT_IE_MAX		16U
+#define CEN_AWDL_PEER_HT_LEN		26U	/* HT capabilities element body */
+#define CEN_AWDL_PEER_VHT_LEN		14U	/* VHT capabilities element */
 #define CEN_AWDL_SVC_TLVS_MAX		220U
 #define CEN_AWDL_ARPA_MAX		63U
 #define CEN_AWDL_PENDING_PEERS_MAX	8U
@@ -63,6 +66,8 @@ struct centauri_awdl;
  * cache and is added back at once, so its receive state starts fresh.
  */
 #define CEN_AWDL_PEER_IDLE		(4 * HZ)
+/* Hops to the top master beyond which nobody is followed */
+#define CEN_AWDL_DISTANCE_MAX		10U
 #define CEN_AWDL_IDLE_POLL		(HZ / 2)
 
 /* Over-the-air AWDL action-frame TLV types (u8 type, le16 len, value). */
@@ -130,16 +135,37 @@ struct centauri_awdl;
 #define CEN_AWDL_PEER_TR_BASE		32U
 #define CEN_AWDL_MAX_PEER_RINGS		4U
 #define CEN_AWDL_TOTAL_TX_RINGS		(1U + CEN_AWDL_MAX_PEER_RINGS)
-#define CEN_AWDL_TX_SLOTS		64U
-#define CEN_AWDL_TX_INFLIGHT_MAX	32U
+#define CEN_AWDL_TX_SLOTS		256U
+/*
+ * Frames the firmware holds per ring until it reports them sent. The radio
+ * serves a peer in bursts, while both are on the same channel, and a burst
+ * sends only what is already posted. All rings complete on one completion
+ * ring, which has to hold every frame in flight.
+ */
+#define CEN_AWDL_TX_INFLIGHT_MAX	128U
+/*
+ * The same for a ring that has had no completion for half a second. A ring
+ * that was closed and opened again starts at zero, while frames of its former
+ * peer may still complete: the completion ring has room for one more ring.
+ */
+#define CEN_AWDL_TX_STALLED_MAX		170U
+#define CEN_AWDL_TX_CR_SLOTS		1024U
 #define CEN_AWDL_TX_QUEUE_LIMIT		256U
+/* As for the station: let a socket queue about 8 ms of data here. */
+#define CEN_AWDL_TX_PACING_SHIFT	7
 
-/* Non-overlapping DMA offsets inside the first 16 MiB of the Alpha window. */
+/*
+ * DMA offsets inside the Alpha window: the rings below the station's buffers,
+ * the frame buffers above them, at the top of the window.
+ */
 #define CEN_AWDL_TR_BASE		0x560000U
 #define CEN_AWDL_TR_STRIDE		0x20000U
-#define CEN_AWDL_TX_BUF_BASE		0xd40000U
+#define CEN_AWDL_TX_BUF_BASE		0x1c00000U
 #define CEN_AWDL_TX_BUF_SIZE		2048U
 #define CEN_AWDL_TX_RING_BUF_SPAN	(CEN_AWDL_TX_SLOTS * CEN_AWDL_TX_BUF_SIZE)
+
+/* Received frames the stack has not taken yet; the station's bound. */
+#define CEN_AWDL_RX_QUEUE_LIMIT		4096U
 
 struct cen_awdl_tlv_hdr {
 	__le16 tag;
@@ -194,12 +220,26 @@ struct cen_awdl_chanseq {
 } __packed;
 static_assert(sizeof(struct cen_awdl_chanseq) == 40);
 
+/*
+ * PEER_ADD as traced: the peer's address, its channel sequence without the
+ * trailing reserved word, its HT capabilities element and, as a TLV, its VHT
+ * capabilities element. A peer whose capabilities are not known gets a zero
+ * HT element and no TLV.
+ */
 struct cen_awdl_peer_add_req {
 	u8 mac[ETH_ALEN];
-	struct cen_awdl_chanseq chanseq;
-	u8 flags[26];
+	u8 chanseq[sizeof(struct cen_awdl_chanseq) - sizeof(__le16)];
+	u8 ht_eid;
+	u8 ht_len;
+	u8 ht[CEN_AWDL_PEER_HT_LEN];
+	struct cen_awdl_tlv_hdr vht_hdr;
+	u8 vht[CEN_AWDL_PEER_VHT_LEN];
 } __packed;
-static_assert(sizeof(struct cen_awdl_peer_add_req) == 72);
+#define CEN_AWDL_PEER_ADD_BASE_LEN	72U
+static_assert(offsetof(struct cen_awdl_peer_add_req, ht_eid) == 44);
+static_assert(offsetof(struct cen_awdl_peer_add_req, vht_hdr) ==
+	      CEN_AWDL_PEER_ADD_BASE_LEN);
+static_assert(sizeof(struct cen_awdl_peer_add_req) == 90);
 
 /* 10-byte ACIPC clientdata appended to data TX transfer ring open messages. */
 struct cen_awdl_tx_clientdata {
@@ -234,6 +274,7 @@ struct cen_awdl_rx_peer_info {
 	bool has_election;
 	u8 distance_from_top;
 	u8 top_master[ETH_ALEN];
+	u8 parent[ETH_ALEN];	/* whom the sender follows, itself if nobody */
 	u32 top_master_metric;
 	u32 self_metric;
 	char arpa[CEN_AWDL_ARPA_MAX + 1];
@@ -249,6 +290,11 @@ struct cen_awdl_rx_peer_info {
 	/* The sender's own channel sequence (TLV 0x12, channel/opclass pairs). */
 	bool has_chanseq;
 	struct cen_awdl_chanseq chanseq;
+	/* HT capability fields and VHT capabilities element (TLVs 0x07, 0x11). */
+	bool has_ht;
+	u8 ht[CEN_AWDL_PEER_HT_LEN];
+	bool has_vht;
+	u8 vht[CEN_AWDL_PEER_VHT_LEN];
 };
 
 /* Radiotap fields of a received management frame used for AWDL. */
@@ -280,6 +326,7 @@ struct cen_awdl_parent {
 /* A peer the firmware was given lately, so it is not given again at once. */
 struct cen_awdl_recent_peer {
 	u8 mac[ETH_ALEN];
+	u8 caps;	/* how many of its capability elements it was given with */
 	unsigned long added;
 };
 
@@ -287,7 +334,10 @@ struct cen_awdl_recent_peer {
 struct cen_awdl_data_peer {
 	u8 mac[ETH_ALEN];
 	unsigned long last;
+	unsigned long bulk_at;	/* the last look that found many frames */
+	u16 frames;		/* since the last look */
 	bool active;
+	bool bulk;		/* worth a meeting, see cen_awdl_weigh_data_peers() */
 };
 
 /* Host/transport helpers exposed by centauri_wifi.c (called with wifi->lock held). */
@@ -299,6 +349,8 @@ bool centauri_wifi_is_stopping(struct centauri_wifi *wifi);
 bool centauri_wifi_is_paused(struct centauri_wifi *wifi);
 void centauri_wifi_get_country(const struct centauri_wifi *wifi, u8 out[3]);
 unsigned int centauri_wifi_station_channel(const struct centauri_wifi *wifi);
+bool centauri_wifi_channel_closed(const struct centauri_wifi *wifi,
+				  unsigned int number);
 void centauri_wifi_schedule_poll(struct centauri_wifi *wifi);
 int centauri_wifi_cmd_iface(struct centauri_wifi *wifi, u8 if_id, u32 id,
 			    const void *payload, size_t size,
@@ -322,12 +374,14 @@ void centauri_awdl_unregister(struct centauri_awdl *awdl);
 void centauri_awdl_suspend(struct centauri_awdl *awdl);
 void centauri_awdl_resume(struct centauri_awdl *awdl);
 void centauri_awdl_follow_station(struct centauri_awdl *awdl, unsigned int c);
+void centauri_awdl_channels_changed(struct centauri_awdl *awdl);
 void centauri_awdl_scan_begin(struct centauri_awdl *awdl);
 void centauri_awdl_scan_end(struct centauri_awdl *awdl);
 bool centauri_awdl_is_active(const struct centauri_awdl *awdl);
 bool centauri_awdl_data_busy(struct centauri_awdl *awdl);
 void centauri_awdl_rx_frame(struct centauri_awdl *awdl, const u8 *frame,
 			    unsigned int length);
+void centauri_awdl_rx_flush(struct centauri_awdl *awdl);
 void centauri_awdl_rx_mgmt(struct centauri_awdl *awdl, const u8 *payload,
 			   size_t size);
 bool centauri_awdl_tx_complete(struct centauri_awdl *awdl, u16 ring,

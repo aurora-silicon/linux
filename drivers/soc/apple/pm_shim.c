@@ -306,7 +306,7 @@ int sep_pm_dart_prepare(void *ptr)
  */
 bool sep_pm_platform_commit(void)
 {
-	return apple_sleep_commit_stops_coprocs();
+	return apple_sleep_commit_stops_coprocs() || apple_sleep_enclave_managed();
 }
 
 void sep_pm_dart_restore(void *ptr)
@@ -383,6 +383,9 @@ static int sep_pm_commit_stop(void *data)
 	bool prepared = false;
 	int ret = 0;
 
+	if (apple_sleep_enclave_managed() && !apple_sleep_sep_stop_allowed(false))
+		return -EOPNOTSUPP;
+
 	c->sent = false;
 	c->answered = false;
 	c->answer_us = 0;
@@ -414,6 +417,10 @@ static int sep_pm_commit_stop(void *data)
 	}
 	if (xchg(&sleep_refuse_before_send, false)) {
 		dev_info(c->dev, "test: precommit refusal before SEP SLEEP; request not sent\n");
+		ret = -ECANCELED;
+		goto out;
+	}
+	if (apple_sleep_enclave_managed() && !apple_sleep_sep_stop_allowed(true)) {
 		ret = -ECANCELED;
 		goto out;
 	}
@@ -571,6 +578,8 @@ int sep_pm_commit_finish(void *ptr)
 
 	if (!c->registered || c->dev != ptr)
 		return -ENOENT;
+	if (apple_sleep_enclave_managed())
+		dev_dbg(c->dev, "SEP managed finish sent %u\n", c->sent);
 	if (c->sent && !pm_resume_via_firmware())
 		panic("SEP SLEEP was sent without a physical sleep/wake");
 	apple_sleep_enclave_unregister(c->dev);
@@ -598,7 +607,7 @@ static int __maybe_unused sep_pm_suspend(struct device *dev)
 	int (*sleep)(void) = READ_ONCE(sep_pm_sleep);
 	int ret;
 
-	if (!pm_suspend_via_firmware() || !sleep)
+	if (!sleep || (!pm_suspend_via_firmware() && !apple_sleep_enclave_managed()))
 		return 0;
 
 	WRITE_ONCE(sep_pm_suspending, true);

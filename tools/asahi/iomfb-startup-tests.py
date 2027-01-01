@@ -30,13 +30,14 @@ typedef uint64_t dma_addr_t;
 #define READ_ONCE(x) (x)
 #define wmb() ((void)0)
 enum { DCP_HIB_NONE, DCP_HIB_RESTARTING };
-struct apple_dcp { int fw_compat; struct {int iomfb_method_profile;} hw;
+struct apple_dcp { int fw_compat; struct {int iomfb_method_profile; bool afk_adopt_endpoints;} hw;
  struct {int lock; bool active, scanout, stopped;} iomfb;
  void *rtk, *shmem, *dev; bool ext, retain_dma; int hib_phase; dma_addr_t shmem_iova; };
-static int alloc_calls, iomfb_calls, fail_ep, dma_allocs, dma_frees, cleans;
+static int alloc_calls, iomfb_calls, adopt_calls, fail_ep, dma_allocs, dma_frees, cleans;
 /* Firmware 27 lists the endpoints it uses; whether that list has the allocator. */
 static bool alloc_advertised;
 static bool apple_rtkit_has_endpoint(void *r, int ep) {return ep!=REMOTE_ALLOC_ENDPOINT || alloc_advertised;}
+static void apple_rtkit_adopt_ep(void *r, int ep) { if (ep==IOMFB_ENDPOINT) adopt_calls++; }
 #define dev_info(...) ((void)0)
 #define dev_dbg(...) ((void)0)
 static bool iomfb_uses_queue(struct apple_dcp *d) {return false;}
@@ -66,6 +67,11 @@ int main(void) {
   alloc_calls=iomfb_calls=0;fail_ep=-1;
   assert(iomfb_start_rtkit(&d)==0);
   assert(alloc_calls==alloc);assert(iomfb_calls==(fw!=3));
+  /* Adopting endpoints registers IOMFB_ENDPOINT before starting it. */
+  d.hw.afk_adopt_endpoints=true;adopt_calls=0;
+  assert(iomfb_start_rtkit(&d)==0);
+  assert(adopt_calls==(fw!=3));
+  d.hw.afk_adopt_endpoints=false;
   /* The native26 map has no allocator: it must still start IOMFB. */
   if(ext) { fail_ep=REMOTE_ALLOC_ENDPOINT;assert(!iomfb_start_rtkit(&d)); }
   if(alloc) { fail_ep=REMOTE_ALLOC_ENDPOINT;assert(iomfb_start_rtkit(&d)==-EINVAL); }
