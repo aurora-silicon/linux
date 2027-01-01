@@ -192,6 +192,8 @@
 };
 
 &t6031_sleep {
-	apple,display-coprocessors = <&dcp>, <&dcpext0>;
-	apple,display-darts = <&dcp_dart>, <&dcpext0_dart>;
+	apple,display-coprocessors = <&dcp>, <&dcpext0>, <&dcpext1>,
+				     <&dcpext2>, <&dcpext3>;
+	apple,display-darts = <&dcp_dart>, <&dcpext0_dart>, <&dcpext1_dart>,
+			      <&dcpext2_dart>, <&dcpext3_dart>;
 };
