@@ -10,6 +10,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 BOARDS = ("t6000-j314s", "t6000-j316s")
 HPM_BOARDS = BOARDS + ("t6001-j314c", "t6001-j316c")
+M2_BOARDS = ("t6020-j414s", "t6020-j416s", "t6021-j414c", "t6021-j416c")
 EDAC_BOARDS = ("t6000-j314s", "t6000-j316s", "t6001-j316c", "t6002-j375d")
 SKIP_PINS = (114, 115, 119)
 HPM_LABELS = ("hpm0", "hpm1", "hpm2", "hpm5")
@@ -104,6 +105,14 @@ def check_hpm_wake(dtb):
             raise AssertionError(f"{dtb.name}: {hpm} ({label}) wrong wakeup-source setting")
 
 
+def check_m2_no_hpm_wake(dtb):
+    # Shared t600x-j314-j316.dtsi must not enable USB-C wake on M2 Pro/Max.
+    for label in HPM_LABELS:
+        hpm = symbol(dtb, label)
+        if has_prop(dtb, hpm, "wakeup-source"):
+            raise AssertionError(f"{dtb.name}: {hpm} ({label}) unexpectedly has wakeup-source")
+
+
 def check_soc_events(dtb, label, expected_triples):
     node = symbol(dtb, label)
     wake_latched = tuple(int(w) for w in fdtget(dtb, node, "apple,wake-latched-sources", "u"))
@@ -158,12 +167,14 @@ def main():
     tree = args.tree.resolve()
 
     try:
-        for board in dict.fromkeys(HPM_BOARDS + EDAC_BOARDS):
+        for board in dict.fromkeys(HPM_BOARDS + EDAC_BOARDS + M2_BOARDS):
             dtb = compile_dtb(tree, args.output, args.dtc, board, args.mutation)
             if board in BOARDS:
                 check_dtb(dtb)
             if board in HPM_BOARDS:
                 check_hpm_wake(dtb)
+            if board in M2_BOARDS:
+                check_m2_no_hpm_wake(dtb)
             if board in EDAC_BOARDS:
                 check_soc_events(dtb, "soc_events", 32)
                 if board.startswith("t6002-"):

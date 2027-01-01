@@ -103,4 +103,16 @@
 	status = "disabled";
 };
 
+&hpm0 {
+	wakeup-source;
+};
+
+&hpm1 {
+	wakeup-source;
+};
+
+&hpm2 {
+	wakeup-source;
+};
+
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
