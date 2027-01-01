@@ -252,6 +252,24 @@ static void dcpaud_legacy_failed_start(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 0);
 }
 
+/* In a group of linked streams nothing undoes a START that failed: close gives it back */
+static void dcpaud_legacy_close_after_failed_start(struct kunit *test)
+{
+	struct dcp_audio *audio;
+	struct snd_pcm_substream *sub = dcpaud_legacy_setup(test, &audio);
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	mutex_init(&audio->link_lock);
+#endif
+	dcpaud_legacy_current->startlink_err = -EIO;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_START), -EIO);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 1);
+
+	kunit_remove_action(test, dcpaud_legacy_close, sub);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_close(sub), 0);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 0);
+}
+
 static void dcpaud_legacy_void_takes_no_reference(struct kunit *test)
 {
 	struct dcp_audio *audio;
@@ -727,6 +745,7 @@ static void dcpaud_legacy_plugged_close_unplug_reopen_vmalloc(struct kunit *test
 	mutex_init(&card->memory_mutex);
 	pcm->private_data = dcpaud;
 	pcm->nonatomic = true;
+	mutex_init(&sub->self_group.mutex);
 	sub->pcm = pcm;
 	sub->runtime = runtime;
 	sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
@@ -910,6 +929,7 @@ dcpaud_legacy_open_enodev_setup(struct kunit *test, struct dcpaud_legacy_test **
 	mutex_init(&card->memory_mutex);
 	pcm->private_data = dcpaud;
 	pcm->nonatomic = true;
+	mutex_init(&sub->self_group.mutex);
 	sub->pcm = pcm;
 	sub->runtime = runtime;
 	sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
@@ -1066,6 +1086,7 @@ static struct kunit_case dcpaud_legacy_cases[] = {
 	KUNIT_CASE(dcpaud_legacy_stop_waits_for_dma),
 	KUNIT_CASE(dcpaud_legacy_suspend_waits_for_dma),
 	KUNIT_CASE(dcpaud_legacy_failed_start),
+	KUNIT_CASE(dcpaud_legacy_close_after_failed_start),
 	KUNIT_CASE(dcpaud_legacy_void_takes_no_reference),
 	KUNIT_CASE(dcpaud_legacy_elements_capacity),
 	KUNIT_CASE(dcpaud_legacy_refine_fmt_mask_zeroes_upper_bits),

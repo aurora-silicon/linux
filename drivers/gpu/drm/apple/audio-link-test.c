@@ -1173,6 +1173,26 @@ static void dcpaud_start_again_takes_power_once(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(usage), 0);
 }
 
+/* In a group of linked streams nothing undoes a START that failed: it ends its DMA itself */
+static void dcpaud_failed_start_ends_dma(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_idle(test, audio, 6);
+	atomic_t *usage = &audio->dev->power.usage_count;
+
+	dcpaud_link_current->fail = true;
+	dcpaud_link_current->fail_op = DCP_AUDIO_LINK_DID_START;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_START), -EIO);
+	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "GPQTdSXD");
+	KUNIT_EXPECT_FALSE(test, audio->stream_dma);
+	/* Powered while it ended; close puts the reference */
+	KUNIT_EXPECT_EQ(test, dcpaud_link_current->usage_at_drain, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(usage), 1);
+	KUNIT_EXPECT_TRUE(test, dcpaud_take_pm(sub));
+	pm_runtime_put_noidle(audio->dev);
+}
+
 static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_link_release_instance),
 	KUNIT_CASE(dcpaud_disconnect_sync_completes_live_owner),
@@ -1206,6 +1226,7 @@ static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_link_format_bounds),
 	KUNIT_CASE(dcpaud_surround_stop_keeps_power),
 	KUNIT_CASE(dcpaud_start_again_takes_power_once),
+	KUNIT_CASE(dcpaud_failed_start_ends_dma),
 	{}
 };
 
