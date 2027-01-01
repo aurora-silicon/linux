@@ -515,8 +515,9 @@ static bool dcp_hdmi_converter_set(struct apple_dcp *dcp, bool on)
 
 /*
  * Power the converter down for a firmware-driven sleep and record it as off,
- * so the connect on resume knows the converter is cold-booting and skips the
- * 2 s wait for link configuration.
+ * so the connect on resume knows the converter is cold-booting. On the 13.5
+ * line that connect skips the 2 s wait for link configuration, on firmware 27
+ * it keeps the port when the wait ends without one.
  */
 void dcp_fabric_hdmi_converter_sleep_off(struct apple_dcp *dcp)
 {
@@ -616,6 +617,17 @@ void dcp_hdmi_converter_off_work(struct work_struct *work)
 	if (dcp_hdmi_converter_down(dcp))
 		dev_info(dcp->dev, "HDMI: no display, converter powered down\n");
 	dcp_ext_idle_kick(dcp);
+}
+
+/*
+ * Masking the GPIO during sleep can lose a rising edge. Once the IRQ is
+ * enabled again, let its thread recheck the level and take the usual
+ * fabric lock before connecting a newly attached sink.
+ */
+void dcp_hdmi_replay_plug(struct apple_dcp *dcp)
+{
+	if (!READ_ONCE(dcp->dptxport[0].connected) && dcp_hdmi_port_attached(dcp))
+		irq_wake_thread(dcp->hdmi_hpd_irq, dcp);
 }
 
 /* Caller enables the HPD IRQ first; a later edge invalidates this sample. */

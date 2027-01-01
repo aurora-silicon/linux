@@ -125,14 +125,15 @@ esac
 
 
 class LoaderTests(unittest.TestCase):
-    def run_loader(self, trusted=None, guard='0', refuse=True, work=False, timeout='120'):
+    def run_loader(self, trusted=None, guard='0', refuse=True, work=False, timeout='120',
+                   keystore='open'):
         tmp = Path(tempfile.mkdtemp(prefix='sep-trusted-refused-'))
         self.addCleanup(shutil.rmtree, tmp)
         diag = tmp / 'devices/1234.sep/diag'
         diag.mkdir(parents=True)
         (tmp / 'drivers/apple_sep').mkdir(parents=True)
         os.symlink(tmp / 'devices/1234.sep', tmp / 'drivers/apple_sep/1234.sep')
-        (diag / 'keystore').write_text('open\n')
+        (diag / 'keystore').write_text(keystore + '\n')
         (diag / 'xart_guard_refusals').write_text(guard + '\n')
         if trusted is not None:
             (diag / 'trusted').write_text(trusted + '\n')
@@ -196,6 +197,20 @@ class LoaderTests(unittest.TestCase):
                 self.assertLessEqual(seals, 1)
                 self.assertIn('xART guard refused', done.stderr)
                 self.assertNotIn('diag/trusted', done.stderr)
+
+    def test_a_closed_key_store_ends_the_run(self):
+        done, seals, took, _ = self.run_loader(trusted='unknown', keystore='closed', refuse=False,
+                                               timeout='5')
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertEqual(seals, 0)
+        self.assertLess(took, 4)
+        self.assertIn('key store did not open', done.stderr)
+
+    def test_a_guard_refusal_is_named_before_a_closed_key_store(self):
+        done, seals, _, _ = self.run_loader(trusted='unknown', keystore='closed', refuse=False,
+                                            guard='1')
+        self.assertEqual((done.returncode, seals), (1, 0), done.stderr)
+        self.assertIn('xART guard refused', done.stderr)
 
     def test_without_the_attribute_the_deadline_still_applies(self):
         done, seals, _, _ = self.run_loader(trusted=None, timeout='1')

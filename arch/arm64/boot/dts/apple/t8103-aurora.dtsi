@@ -1169,6 +1169,7 @@
 
 &gpu {
 	compatible = "apple,agx-t8103", "apple,agx-g13g";
+	#cooling-cells = <2>;
 	apple,clpc = <&clpc>;
 
 	apple,firmware-version = <12 3 0>;

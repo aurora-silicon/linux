@@ -396,22 +396,24 @@
 	};
 };
 
+#include "t8103-j313-hwmon-rails.dtsi"
+
 / {
 	/*
-	 * Fanless: CPUs are the only cooling devices, and both clusters share
-	 * one die and passive heat spreader. TCMb tracks the hottest calibrated
-	 * CPU die offset sensor (Te3b, Tp2b..Tp9b) across single-core and
-	 * all-core loads, at temperature-* channel index 4 (0: TH0x, 1: TB0T,
-	 * 2: TCHP, 3: TW0P, 4: TCMb).
+	 * Fanless: CPUs and GPU share one die and passive heat spreader. TCMb
+	 * tracks the hottest calibrated CPU die offset sensor (Te3b,
+	 * Tp2b..Tp9b) across single-core and all-core loads, at temperature-*
+	 * channel index 4 (0: TH0x, 1: TB0T, 2: TCHP, 3: TW0P, 4: TCMb).
 	 *
-	 * The T8103 OPP energy model totals 21.46 W at full speed (19.81 W P +
-	 * 1.65 W E) and closely tracks SMC heatpipe power (PHPC) across OPPs.
-	 * With sustainable-power = 10 W, switch-on = 65 C (above idle 40-60 C),
-	 * control = 95 C and a 20 s integral time constant, full-speed bursts
-	 * stay unthrottled up to ~78 C and taper smoothly into passive
-	 * equilibrium around 95 C. E is weighted 3:1 over P and capped at
-	 * cooling state 3 (972 MHz) to avoid the 600 MHz floor's wake latency.
-	 * No critical trip: the SMC keeps its own hardware protection.
+	 * The T8103 CPU OPP energy model totals 21.46 W at full speed
+	 * (19.81 W P + 1.65 W E) and the GPU OPP table tops out at 19.55 W.
+	 * With sustainable-power = 10 W, switch-on = 65 C (above idle
+	 * 40-60 C), control = 95 C and a 20 s integral time constant,
+	 * full-speed bursts stay unthrottled up to ~78 C and taper smoothly
+	 * into passive equilibrium around 95 C across both CPU and GPU loads.
+	 * E is weighted 3:1 over P and GPU and capped at cooling state 3
+	 * (972 MHz) to avoid the 600 MHz floor's wake latency. No critical
+	 * trip: the SMC keeps its own hardware protection.
 	 */
 	thermal-zones {
 		soc-die-thermal {
@@ -454,6 +456,13 @@
 						<&cpu_e2 THERMAL_NO_LIMIT 3>,
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
+				};
+
+				map2 {
+					trip = <&soc_die_control>;
+					cooling-device =
+						<&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
 				};
 			};
 		};

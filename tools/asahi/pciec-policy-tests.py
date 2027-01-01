@@ -110,11 +110,16 @@ int main(void)
     struct device_node dart = { .tunables = true };
     const char *intr2axi[] = { "apple,t8112-pciec", "apple,t6000-pciec",
                               "apple,t8142-pciec" };
+    struct device_node internal = { .compat = { "apple,t8103-pcie", "apple,pcie" } };
+
+    /* An internal host stays with the driver that probes asynchronously. */
+    assert(of_match_node(apple_pcie_of_match, &internal));
+    assert(!of_match_node(apple_pcie_tunnel_of_match, &internal));
     for (unsigned int i = 0; i < 3; i++) {
         /* M2 must win over its T8103 fallback, without a board allowlist. */
         struct device_node host = { .compat = { intr2axi[i], i < 2 ? "apple,t8103-pciec" : NULL },
                                    .status = -1, .dart = &dart };
-        const struct of_device_id *id = of_match_node(apple_pcie_of_match, &host);
+        const struct of_device_id *id = of_match_node(apple_pcie_tunnel_of_match, &host);
         assert(id && ((const struct hw_info *)id->data)->tunnel_intr2axi);
         expect(&host, false, false);  /* No implicit cold reset. */
         host.kernel_init = true;
@@ -881,10 +886,11 @@ static inline void dev_warn(struct device *dev, const char *fmt, ...)
 /* PRODUCTION */
 static const struct hw_info *match_compat(const char *compat)
 {
-    for (const struct of_device_id *id = apple_pcie_of_match;
-         id->compatible; id++)
-        if (!strcmp(id->compatible, compat))
-            return id->data;
+    const struct of_device_id *tables[] = { apple_pcie_of_match, apple_pcie_tunnel_of_match };
+    for (unsigned int i = 0; i < 2; i++)
+        for (const struct of_device_id *id = tables[i]; id->compatible; id++)
+            if (!strcmp(id->compatible, compat))
+                return id->data;
     return NULL;
 }
 static void reset_host(struct device *dev, struct apple_pcie *pcie,
@@ -3815,8 +3821,9 @@ def main():
     defines = '\n'.join(re.findall(r'^#define (?:[^\n]*\\\n)*[^\n]*$', pci, re.M))
     info = re.search(r'^struct hw_info \{.*?\n\};\n', pci, re.M | re.S)[0]
     info += pci[pci.index('static const struct hw_info t8103_hw = {'):
-                pci.index('static const struct of_device_id apple_pcie_of_match[];')]
-    matches = re.search(r'static const struct of_device_id apple_pcie_of_match\[\] = \{.*?\n\};', pci, re.S)[0]
+                pci.index('static const struct of_device_id apple_pcie_tunnel_of_match[];')]
+    matches = '\n'.join(re.search(rf'static const struct of_device_id {table}\[\] = \{{.*?\n\}};', pci, re.S)[0]
+                        for table in ('apple_pcie_of_match', 'apple_pcie_tunnel_of_match'))
     production = '\n'.join((defines, info, matches,
                             function(pci, 'apple_pcie_tunnel_needs_cold_init'),
                             function(acio, 'apple_cio_pciec_eligible'),

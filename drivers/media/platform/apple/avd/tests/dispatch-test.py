@@ -9,6 +9,7 @@ are fixtures; avd_queue_submit_work(), avd_retire() and slot helpers are real.
 import os
 from pathlib import Path
 import hashlib
+import re
 import subprocess
 import sys
 
@@ -236,6 +237,7 @@ struct avd_codec_frame_ops {
 struct avd_coded_fmt_ops {
  bool (*ready)(struct avd_ctx *);
  void (*vp_done)(struct avd_ctx *,struct vb2_v4l2_buffer *);
+ int (*start)(struct avd_ctx *);
  int (*run)(struct avd_ctx *);
  void (*done)(struct avd_ctx *,struct vb2_v4l2_buffer *,struct vb2_v4l2_buffer *,enum vb2_buffer_state);
 };
@@ -243,16 +245,20 @@ struct format { unsigned int fourcc; const struct avd_codec_frame_ops *frame_ops
 struct avd_ctx {
  struct avd_dev *dev; struct { struct fake_m2m *m2m_ctx; } fh;
  const struct format *coded_fmt_desc; struct work_struct submit_work;
- bool draining,broken; unsigned int hw_errors,max_frames,vp_overlap_hold; enum avd_frame_dep next_dep;
+ bool draining,broken,frame_refused; unsigned int hw_errors,max_frames,vp_overlap_hold; enum avd_frame_dep next_dep;
  bool session_started; u64 session_generation;
  u64 fence_context, fence_seqno;
  u32 width,height;
+ struct { struct { struct { u32 width,height; } pix_mp; } fmt; } coded_fmt,decoded_fmt;
+ struct avd_buf inst; u32 fifo_size;
  int ctrl_hdl;
  struct avd_ctx *queue_node;
 };
 struct avd_variant { size_t fp_size; };
 struct avd_backend_ops {
  int (*session_start)(struct avd_ctx *);
+ void (*session_stop)(struct avd_ctx *);
+ void (*abort)(struct avd_ctx *);
  int (*submit)(struct avd_dev *,struct avd_frame *);
 };
 struct avd_dev {
@@ -262,7 +268,7 @@ struct avd_dev {
  struct avd_ctx *deferred_ctx, *contexts, *compat_active, *compat_ctx; struct avd_frame *building;
  unsigned int inflight; u64 frame_seq; bool compat_held,compat_pp_kicked,stopping,faulted;
  unsigned long rest_until,last_recover,storm_start; unsigned int storm_count;
- struct { const void *perf_ops; } pm;
+ struct { const void *perf_ops; int idle_wait; } pm;
  struct work_struct queue_work; pthread_mutex_t queue_lock,queue_mutex; struct device *dev; void *m2m_dev;
  struct { bool failed; } *qfw;
 };
@@ -302,6 +308,9 @@ static void v4l2_m2m_buf_done(struct vb2_v4l2_buffer *b,enum vb2_buffer_state s)
 { assert(b && !b->done); b->done++; b->result=s; }
 struct vb2_queue { unsigned int type; struct avd_ctx *ctx; };
 #define V4L2_TYPE_IS_OUTPUT(type) ((type) == 1)
+#define V4L2_TYPE_IS_CAPTURE(type) (!V4L2_TYPE_IS_OUTPUT(type))
+#define avd_coded_fmt_desc format
+#define avd_fifo_size(width,height) ((width)*(height))
 static struct avd_ctx *vb2_get_drv_priv(struct vb2_queue *vq) { return vq->ctx; }
 static void v4l2_m2m_buf_copy_metadata(void *s,void *d) { (void)s;(void)d; }
 static unsigned int req_completes;
@@ -310,11 +319,16 @@ static void v4l2_ctrl_request_complete(void *r,void *h)
 { if (!r) return; assert(h); req_completes++; last_req=r; last_req_hdl=h; }
 static int v4l2_ctrl_request_setup(void *r,void *h) { (void)r;(void)h; return 0; }
 static unsigned int avd_max_inflight(struct avd_dev *d) { (void)d; return capacity; }
-static bool avd_backend_is_apple(struct avd_dev *d) { (void)d; return false; }
+static bool apple_backend;
+static bool avd_backend_is_apple(struct avd_dev *d) { (void)d; return apple_backend; }
 static int pm_runtime_resume_and_get(void *d) { (void)d; if(pm_error)return pm_error; pm_refs++;return 0; }
 static void pm_runtime_mark_last_busy(void *d) { (void)d; }
 static void pm_runtime_put_autosuspend(void *d) { (void)d; assert(pm_refs);pm_refs--; }
 static void avd_pm_queue_changed(struct avd_dev *d) { (void)d; }
+static void avd_pm_drain_begin(struct avd_dev *d) { (void)d; }
+static void avd_pm_drain_end(struct avd_dev *d) { (void)d; }
+/* The cases here drain a stream that has no frame in flight. */
+#define wait_event_timeout(w,condition,timeout) assert(condition)
 static void avd_frame_put_refs(struct avd_frame *f) { (void)f; }
 static bool avd_dst_reuse_waits(struct avd_ctx *c, struct vb2_v4l2_buffer *b) { (void)c; (void)b; return false; }
 static unsigned int perf_starts,perf_idles;
@@ -331,7 +345,10 @@ static void avd_pm_perf_frame_start(struct avd_dev *d,u32 width,u32 height,
 }
 static void avd_pm_perf_idle(struct avd_dev *d) { assert(d && !d->inflight); perf_idles++; }
 static void mod_delayed_work(void *w,void *v,int t) { (void)w;(void)v;(void)t; }
-static int avd_buf_alloc(struct avd_dev *d,struct avd_buf *b,size_t n) { (void)d;(void)b;(void)n;return -ENOMEM; }
+static void queue_delayed_work(void *w,void *v,int t) { (void)w;(void)v;(void)t; }
+static int alloc_result=-ENOMEM;
+static int avd_buf_alloc(struct avd_dev *d,struct avd_buf *b,size_t n) { (void)d;(void)b;(void)n;return alloc_result; }
+static void avd_buf_free(struct avd_dev *d,struct avd_buf *b) { (void)d;(void)b; }
 static void *devm_kzalloc(void *d,size_t n,int f) { (void)d;(void)f;return calloc(1,n); }
 static int transport_submit(struct avd_dev *d,struct avd_frame *f) {
  (void)d;if(!send_result)send_tags[send_count++]=f->tag;return send_result;
@@ -468,6 +485,86 @@ static bool check_refused_picture(void)
  assert(p[1].done==1&&p[1].result==VB2_BUF_STATE_DONE&&!pm_refs);
  puts("PASS: a refused picture does not stop its stream");
  return true;
+}
+
+/* As the codecs do: only an intermediate slice depends on nothing. */
+static int native_prepare(struct avd_ctx *c,struct avd_frame *f)
+{
+ if (!prepare_result&&!(c->fh.m2m_ctx->src->flags&V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF))
+  f->dep=AVD_DEP_PREV_DONE;
+ return prepare_result;
+}
+
+static void native_retire(struct avd_ctx *c,struct avd_frame *f,enum vb2_buffer_state state)
+{
+ (void)c;(void)f;(void)state;
+}
+
+/*
+ * VP9 has a single bank on this backend, which the retirement of a frame
+ * writes. So the first frame of a stream, too, must retire before the next one
+ * is prepared, also if it is refused, and whatever the context decoded before.
+ */
+static bool check_refused_first_frame(void)
+{
+ static const struct avd_codec_frame_ops frame_ops={.prepare=native_prepare,.retire=native_retire};
+ static const struct avd_coded_fmt_ops ops={};
+ static const struct format fmt={.frame_ops=&frame_ops,.ops=&ops};
+ bool ok=true;
+
+ apple_backend=true;alloc_result=0;
+ for (unsigned int slices=0;slices<2;slices++) {
+  struct vb2_v4l2_buffer held={.flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF},held_dst={};
+  struct vb2_v4l2_buffer s[3]={},p[3]={};
+  struct avd_buf fp={.cpu=&fp};
+  struct stop_fixture t;
+  struct avd_ctx *c=&t.c[0];
+  struct vb2_queue output={.type=1,.ctx=c},capture={.type=2,.ctx=c};
+  unsigned int sent=send_count;
+
+  stop_init(&t);
+  for (unsigned int i=0;i<4;i++) {
+   t.programs[i].cpu=&t.programs[i];
+   t.d.frame_fp[i]=&fp;
+  }
+  c->coded_fmt_desc=&fmt;
+  open_context(c);
+  if (slices) {
+   /* An H.264 stream that stops after an intermediate slice. */
+   assert(!avd_start_streaming(&output,1)&&avd_queue_ready(c));
+   t.m[0].out_q_ctx.q.subsystem_flags=VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF;
+   stop_submit(&t,0,&held,&held_dst);
+   avd_retire(&t.d);
+   assert(held.done==1&&held.result==VB2_BUF_STATE_DONE&&!held_dst.done);
+   avd_queue_drain(c);
+   avd_m2m_queue_cleanup(&capture,VB2_BUF_STATE_ERROR);
+   t.m[0].out_q_ctx.q.subsystem_flags=0;
+  }
+  assert(!avd_start_streaming(&output,1)&&avd_queue_ready(c));
+  prepare_result=-EINVAL;
+  stop_submit(&t,0,&s[0],&p[0]);
+  prepare_result=0;
+  assert(!running&&!p[0].done);
+  if (avd_queue_ready(c)) {
+   printf("FAIL: a frame is prepared before the refused first one retired%s\n",
+          slices?", after H.264 slices":"");
+   ok=false;
+  }
+  avd_retire(&t.d);
+  assert(p[0].done==1&&p[0].result==VB2_BUF_STATE_ERROR&&send_count==sent);
+  for (unsigned int i=1;i<3;i++) {
+   assert(avd_queue_ready(c));
+   stop_submit(&t,0,&s[i],&p[i]);
+   assert(send_count==sent+i&&!avd_queue_ready(c));
+   complete(&t.d,c,0);
+   assert(p[i].done==1&&p[i].result==VB2_BUF_STATE_DONE);
+  }
+  assert(!t.d.inflight&&!pm_refs&&!running);
+ }
+ apple_backend=false;alloc_result=-ENOMEM;
+ if (ok)
+  puts("PASS: a refused first frame retires before the next one is prepared");
+ return ok;
 }
 
 /* One stream hangs the decoder while another one has a picture in flight. */
@@ -689,6 +786,7 @@ static void check_backend_failures(void)
  stop_init(&t);
  send_result=-EIO;
  stop_submit(&t,0,&s[0],&p[0]);
+ assert(t.c[0].frame_refused&&!p[0].done);
  avd_retire(&t.d);
  send_result=0;
  assert(p[0].done==1&&p[0].result==VB2_BUF_STATE_ERROR&&t.c[0].broken);
@@ -796,6 +894,8 @@ static void check_dst_fence_atomic_and_races(void)
   submit(&c);
   assert(!on_resv_lock_hook);
   assert(send_count == sent_before && !running);
+  /* The next frame can be built before this one retires. */
+  assert(c.frame_refused);
   if (mode == 3) {
    assert(!d.inflight && !pm_refs && s.done == 1 && p_dst.done == 1);
   } else {
@@ -960,8 +1060,10 @@ int main(void) {
  assert(!running&&!src[4].done&&!dst[3].done&&!dst[3].is_held);
  complete(&d,&c[0],0);assert(src[4].done&&dst[3].done);
  /* Final-slice prepare failures detach early and retire buffers with error. */
- dst[5].vb2_buf.h264_intra=true;
+ dst[5].vb2_buf.h264_intra=true;assert(!c[0].frame_refused);
  prepare_result=-EINVAL;m[0].src=&src[5];m[0].dst=&dst[5];submit(&c[0]);
+ /* The codec learns of it with the next frame, which can come before retirement. */
+ assert(c[0].frame_refused&&!c[1].frame_refused);c[0].frame_refused=false;
  assert(!running&&!src[5].done&&!dst[5].done);avd_retire(&d);
  assert(src[5].done&&dst[5].done&&!dst[5].vb2_buf.h264_intra);
  c[0].broken=false;prepare_result=0;
@@ -1066,6 +1168,19 @@ int main(void) {
  assert(running==&c[1]&&d.deferred_ctx==&c[1]&&finishes==before);
  complete(&d,&c[0],0);avd_queue_submit_work(&c[1].submit_work);complete(&d,&c[1],0);
  assert(!running&&!d.inflight&&!pm_refs&&!raw_finishes);
+ /* A drain ends a deferred job, whose frame is lost. The codec may go on after it. */
+ {
+  struct vb2_v4l2_buffer drain_src[2]={},drain_dst[2]={};
+  c[1].frame_refused=false;
+  m[0].src=&drain_src[0];m[0].dst=&drain_dst[0];submit(&c[0]);
+  m[1].src=&drain_src[1];m[1].dst=&drain_dst[1];submit(&c[1]);
+  assert(d.deferred_ctx==&c[1]&&!c[1].frame_refused);
+  avd_queue_drain(&c[1]);
+  assert(c[1].frame_refused&&!d.deferred_ctx&&!running&&d.inflight==1);
+  assert(drain_src[1].result==VB2_BUF_STATE_ERROR&&drain_dst[1].result==VB2_BUF_STATE_ERROR);
+  c[1].draining=false;c[1].frame_refused=false;
+  complete(&d,&c[0],0);assert(!running&&!d.inflight&&!pm_refs);
+ }
  /* Inbox pressure cannot reverse two pictures of a context. */
  capacity=3;send_result=-EBUSY;unsigned int sent=send_count;
  m[0].src=&src[14];m[0].dst=&dst[14];submit(&c[0]);
@@ -1081,13 +1196,14 @@ int main(void) {
  complete(&d,&c[1],0);complete(&d,&c[0],0);complete(&d,&c[0],0);
  assert(!running&&!d.inflight&&!pm_refs&&!raw_finishes);
  /* Rest rejects new frames without taking PM refs or waking hardware. */
- d.rest_until=jiffies+100;unsigned int old_wakes=wakes;
+ d.rest_until=jiffies+100;unsigned int old_wakes=wakes;c[0].frame_refused=false;
  m[0].src=&src[17];m[0].dst=&dst[17];submit(&c[0]);
  assert(!running&&!d.inflight&&!pm_refs&&wakes==old_wakes&&src[17].done&&dst[17].done);
+ assert(c[0].frame_refused);c[0].frame_refused=false;
  jiffies=d.rest_until;d.storm_count=3;c[0].broken=false;
  m[0].src=&src[18];m[0].dst=&dst[18];submit(&c[0]);
  assert(!running&&wakes==old_wakes+1&&irq_enables==1&&!d.rest_until&&!d.storm_count);
- complete(&d,&c[0],0);assert(!pm_refs);
+ complete(&d,&c[0],0);assert(!pm_refs&&!c[0].frame_refused);
  /* Perf floor hooks stay silent without perf_ops and track streams when enabled. */
  assert(!perf_starts&&perf_idles);
  {
@@ -1131,8 +1247,8 @@ int main(void) {
   avd_retire(&d);assert(!running&&!pm_refs&&native_wake_src.done&&native_wake_dst.done);
   assert(req_completes==reqs_before+2&&last_req==&req_wake_native&&last_req_hdl==&c[1].ctrl_hdl);
  }
- if (!(check_refused_picture()&check_other_stream_timeout()&check_named_picture()&
-       check_late_watchdog()&
+ if (!(check_refused_picture()&check_refused_first_frame()&check_other_stream_timeout()&
+       check_named_picture()&check_late_watchdog()&
        check_late_finish()))
   exit(1);
  check_backend_failures();
@@ -1234,7 +1350,6 @@ int main(void)
 
 def queue_capabilities(out):
     source = (ROOT / 'avd-v4l2.c').read_text()
-    import re
     assignment = re.search(r'vq->subsystem_flags\s*\|?=\s*desc->subsystem_flags;', source)[0]
     code = QUEUE_PRELUDE + function((ROOT / 'avd-drv.c').read_text(), 'avd_m2m_queue_init')
     code += '\nstatic void select_features(struct vb2_queue *vq, const struct avd_coded_fmt_desc *desc) {\n'
@@ -1256,6 +1371,8 @@ def main():
     (out / 'core.sha256').write_text(hashlib.sha256(CORE.read_bytes()).hexdigest()+'  v4l2-mem2mem.c\n')
     (out / 'inputs.sha256').write_text(''.join(hashlib.sha256((ROOT / n).read_bytes()).hexdigest()+'  '+n+'\n' for n in names))
     qh = (ROOT / 'avd-queue.h').read_text()
+    # What a context starts with, straight from avd_open().
+    opened = re.search(r'\tctx->next_dep = \w+;\n', function((ROOT / 'avd-drv.c').read_text(), 'avd_open'))
     frame = qh[qh.index('enum avd_frame_state'):qh.index('struct avd_backend_ops {')]
     source = (ROOT / 'avd-queue.c').read_text()
     legacy = (ROOT / 'avd-v4l2.c').read_text()
@@ -1265,7 +1382,8 @@ def main():
                     function(CORE.read_text(), 'v4l2_m2m_job_finish_detach') +
                     function(CORE.read_text(), 'v4l2_m2m_buf_done_and_job_finish') +
                     function(legacy, 'avd_job_finish_no_pm') + function(legacy, 'avd_job_finish') +
-                    function(legacy, 'avd_m2m_queue_cleanup') +
+                    function(legacy, 'avd_m2m_queue_cleanup') + function(legacy, 'avd_start_streaming') +
+                    'static void open_context(struct avd_ctx *ctx)\n{\n' + (opened[0] if opened else '') + '}\n' +
                     function(source, 'avd_frame_collect_dst_dbufs') +
                     function(source, 'avd_unlock_dst_resvs') +
                     function(source, 'avd_lock_dst_resvs') +
@@ -1277,13 +1395,17 @@ def main():
                     function(source, 'avd_retire') +
                     function(source, 'avd_active_inflight') +
                     function(source, 'avd_queue_submit_work') +
+                    function(source, 'avd_ctx_has_frames') +
+                    function(source, 'avd_ctx_has_preparing') +
+                    function(source, 'avd_queue_drain') +
                     function(source, 'avd_frame_vp_complete') + function(source, 'avd_retire_vp') +
                     WORKER_BOUNDARY + function(source, 'avd_queue_worker') +
                     function((ROOT / 'avd-backend-queue.c').read_text(), 'avd_qfw_fail_all') +
                     function(source, 'avd_queue_ready') + VP_MAIN + MAIN.replace(' puts("PASS: production dispatch', ' check_vp_events();\n puts("PASS: production dispatch'))
     exe = out / 'dispatch-test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
-                    '-pthread', '-fsanitize=address,undefined', '-g', '-I' + str(HERE / 'include'),
+                    '-Wno-unused-parameter', '-pthread', '-fsanitize=address,undefined',
+                    '-g', '-I' + str(HERE / 'include'),
                     '-I' + str(ROOT), str(code), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 

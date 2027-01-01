@@ -21,6 +21,7 @@
 #include "../centauri_ps.h"
 #include "../centauri_proto.h"
 #include "../centauri_stats.h"
+#include "../centauri_tx.h"
 
 #define CR_BASE 0x100000
 #define TR_BASE 0x400000
@@ -37,13 +38,17 @@
 #define DATA_TX_SLOTS 2048
 /*
  * Frames waiting for a ring slot, and frames the firmware holds until it
- * reports them sent. Both queues are first-in first-out and shared by every
- * flow, so what does not fit waits in the qdisc instead, where it is
- * scheduled per flow. 512 frames are about 25 ms at ~240 Mbit/s; the ring
- * itself holds 2047 (about 100 ms).
+ * reports them sent. Allow up to DATA_TX_INFLIGHT_MAX in flight for pure
+ * uploads (enough to saturate aggregation while deferred skb completion lets
+ * TSQ bound per-socket depth), drop to DATA_TX_INFLIGHT_SHARED while unicast
+ * RX data is arriving so downloads are not starved for air time, and wake the
+ * netdev queue only once at least 48 slots (a full 64 KiB GSO burst) are free
+ * to avoid qdisc gso_skb requeue thrashing.
  */
-#define DATA_TX_QUEUE_LIMIT 128
-#define DATA_TX_INFLIGHT_MAX 512
+#define DATA_TX_QUEUE_LIMIT 64
+#define DATA_TX_QUEUE_WAKE (DATA_TX_QUEUE_LIMIT / 4)
+#define DATA_TX_INFLIGHT_MAX 256
+#define DATA_TX_INFLIGHT_SHARED 64
 /*
  * TCP sizes its bursts, its small-queue budget and (BBR) the extra
  * congestion window it allows for them at 1 ms of its pacing rate (shift
@@ -86,6 +91,8 @@ struct centauri_t6050_station_stats {
 	bool beacon_valid, beacon_base_valid;
 	struct rate_info tx_rate;
 	bool tx_rate_valid;
+	int tx_power_dbm;
+	bool tx_power_valid;
 	s8 chain_signal[2];
 	u8 chains;
 	s8 noise, phy_noise;
@@ -173,12 +180,14 @@ struct centauri_t6050_wifi {
 	bool data_tx_doorbell;
 	u32 data_rx_received, data_rx_reposted, data_rx_bad;
 	struct sk_buff_head data_tx_queue;
+	struct sk_buff *data_tx_skb[DATA_TX_SLOTS];
 	u16 data_tx_length[DATA_TX_SLOTS];
 	bool data_tx_busy[DATA_TX_SLOTS];
 	u32 data_tx_submitted, data_tx_completed, data_tx_failed;
 	u32 data_tx_coalesced, data_tx_bad;
 	u32 data_tx_capped, data_tx_cap_bypassed;
 	unsigned long data_tx_completed_at;
+	struct centauri_tx_fair tx_fair;
 	s8 station_signal;
 	bool station_signal_valid;
 	unsigned long station_signal_at, connected_at;
@@ -665,6 +674,7 @@ static int data_rx_collect(struct centauri_t6050_wifi *wifi,
 {
 	u16 head, tail, post;
 	int processed = 0;
+	unsigned int rx_data_bytes = 0;
 	bool deliver, stopped_early = false, unicast = false;
 
 	if (drained)
@@ -730,8 +740,11 @@ static int data_rx_collect(struct centauri_t6050_wifi *wifi,
 					     frame_length);
 				skb->protocol =
 					eth_type_trans(skb, wifi->netdev);
-				if (skb->pkt_type == PACKET_HOST)
+				if (skb->pkt_type == PACKET_HOST) {
 					unicast = true;
+					if (skb->len > CENTAURI_TX_RX_DATA_MIN_LEN)
+						rx_data_bytes += skb->len;
+				}
 				skb->ip_summed = CHECKSUM_NONE;
 				wifi->netdev->stats.rx_packets++;
 				wifi->netdev->stats.rx_bytes += frame_length;
@@ -756,8 +769,10 @@ static int data_rx_collect(struct centauri_t6050_wifi *wifi,
 	}
 	if (drained && !stopped_early && tail == head)
 		*drained = true;
-	if (napi && processed)
+	if (napi && processed) {
 		ps_note(wifi, &wifi->ps_rx, processed, unicast);
+		centauri_tx_note_rx(&wifi->tx_fair, rx_data_bytes, jiffies);
+	}
 	return processed;
 }
 
@@ -829,6 +844,41 @@ static void data_tx_doorbell(struct centauri_t6050_wifi *wifi)
 }
 
 /*
+ * Release skbs held for in-flight TX slots without clearing data_tx_busy[],
+ * so a late CR 192 completion still accounts for the hardware slot cleanly.
+ * Caller holds data_tx_lock.
+ */
+static void data_tx_release_skbs_locked(struct centauri_t6050_wifi *wifi)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&wifi->data_tx_lock);
+	for (i = 0; i < DATA_TX_SLOTS; i++) {
+		struct sk_buff *skb = wifi->data_tx_skb[i];
+
+		if (!skb)
+			continue;
+		wifi->data_tx_skb[i] = NULL;
+		dev_kfree_skb_any(skb);
+	}
+}
+
+static void data_tx_release_skbs(struct centauri_t6050_wifi *wifi)
+{
+	spin_lock_bh(&wifi->data_tx_lock);
+	data_tx_release_skbs_locked(wifi);
+	spin_unlock_bh(&wifi->data_tx_lock);
+}
+
+static void data_tx_reset(struct centauri_t6050_wifi *wifi)
+{
+	data_tx_release_skbs(wifi);
+	spin_lock_bh(&wifi->data_rx_lock);
+	centauri_tx_fair_reset(&wifi->tx_fair);
+	spin_unlock_bh(&wifi->data_rx_lock);
+}
+
+/*
  * Take one TX completion of ring 25. A bad one is counted and skipped; busy
  * slots it names are given up as failed. Caller holds data_tx_lock.
  */
@@ -863,17 +913,26 @@ static void data_tx_complete(struct centauri_t6050_wifi *wifi, const u8 *entry)
 	}
 	for (i = 0; i < count; i++) {
 		unsigned int slot = (first + i) % DATA_TX_SLOTS;
+		struct sk_buff *skb;
+		bool ok;
 
 		if (!wifi->data_tx_busy[slot])
 			continue;
+		skb = wifi->data_tx_skb[slot];
+		wifi->data_tx_skb[slot] = NULL;
+		ok = owned && (status == 0 || status == 0x83);
 		wifi->data_tx_completed++;
-		if (owned && (status == 0 || status == 0x83)) {
+		if (ok) {
 			wifi->netdev->stats.tx_packets++;
 			wifi->netdev->stats.tx_bytes +=
 				wifi->data_tx_length[slot];
+			if (skb)
+				dev_consume_skb_any(skb);
 		} else {
 			wifi->data_tx_failed++;
 			wifi->netdev->stats.tx_errors++;
+			if (skb)
+				dev_kfree_skb_any(skb);
 		}
 		wifi->data_tx_busy[slot] = false;
 	}
@@ -890,6 +949,10 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 {
 	u16 head, tail, post;
 	unsigned int budget = DATA_TX_SLOTS;
+	u32 cap = centauri_tx_inflight_limit(&wifi->tx_fair, jiffies,
+					     DATA_TX_INFLIGHT_MAX,
+					     DATA_TX_INFLIGHT_SHARED);
+	u32 inflight;
 	bool posted = false, completed = false;
 
 	if (drained)
@@ -922,24 +985,26 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 		u8 *descriptor = wifi->a.window + 0x540000 + post * 32;
 		struct sk_buff *skb;
 		u64 metadata = 6ULL << 27;
-		u32 inflight = wifi->data_tx_submitted - wifi->data_tx_completed;
+
+		inflight = wifi->data_tx_submitted - wifi->data_tx_completed;
 
 		if (wifi->data_tx_busy[post] || next == index_read(wifi, 1, 25))
 			break;
 		/*
-		 * Keep at most DATA_TX_INFLIGHT_MAX frames with the firmware. A
-		 * completion that never comes would hold its frame's place for
-		 * good, so the cap gives way once no completion has arrived for
-		 * half a second (beacon reports keep the link worker, and with
-		 * it this path, running).
+		 * Keep at most @cap frames with the firmware. A completion
+		 * that never comes would hold its frame's place for good, so
+		 * the cap gives way once no completion has arrived for half a
+		 * second (beacon reports keep the link worker, and with it
+		 * this path, running).
 		 */
-		if (inflight >= DATA_TX_INFLIGHT_MAX &&
+		if (inflight >= cap &&
 		    !skb_queue_empty(&wifi->data_tx_queue)) {
 			if (time_before(jiffies,
 					wifi->data_tx_completed_at + HZ / 2)) {
 				wifi->data_tx_capped++;
 				break;
 			}
+			data_tx_release_skbs_locked(wifi);
 			if (!wifi->data_tx_cap_bypassed++)
 				dev_warn(&wifi->control->pdev->dev,
 					 "Wi-Fi TX: no completion for %u in-flight frames; posting past the cap\n",
@@ -965,9 +1030,9 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 		if (wifi->data_tx_submitted == wifi->data_tx_completed)
 			wifi->data_tx_completed_at = jiffies;
 		wifi->data_tx_length[post] = skb->len;
+		wifi->data_tx_skb[post] = skb;
 		wifi->data_tx_busy[post] = true;
 		wifi->data_tx_submitted++;
-		dev_consume_skb_any(skb);
 		post = next;
 		posted = true;
 	}
@@ -981,7 +1046,7 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 		data_tx_ring(wifi);
 	/* Under data_tx_lock, so net_transmit() cannot stop it after this. */
 	if (data_tx_open(wifi) &&
-	    skb_queue_len(&wifi->data_tx_queue) < DATA_TX_QUEUE_LIMIT)
+	    skb_queue_len(&wifi->data_tx_queue) <= DATA_TX_QUEUE_WAKE)
 		netif_wake_queue(wifi->netdev);
 }
 
@@ -1023,6 +1088,7 @@ static void ps_invalidate(struct centauri_t6050_wifi *wifi)
 	spin_lock_bh(&wifi->data_rx_lock);
 	wifi->ps_rx.frames = 0;
 	WRITE_ONCE(wifi->ps_rx.last_unicast, 0);
+	centauri_tx_fair_reset(&wifi->tx_fair);
 	spin_unlock_bh(&wifi->data_rx_lock);
 	atomic_set(&wifi->ps_pending, 0);
 }
@@ -3091,6 +3157,7 @@ static void link_worker(struct work_struct *work)
 	if (disconnected && was_connected) {
 		netif_stop_queue(wifi->netdev);
 		data_tx_flush(wifi);
+		data_tx_reset(wifi);
 		netif_carrier_off(wifi->netdev);
 		cfg80211_disconnected(wifi->netdev, WLAN_REASON_UNSPECIFIED,
 				      NULL, 0, false, GFP_KERNEL);
@@ -3198,6 +3265,7 @@ static int roam_leave_locked(struct centauri_t6050_wifi *wifi,
 	data_tx_flush(wifi);
 	if (!READ_ONCE(wifi->stopping))
 		drain_tx_in_flight(wifi);
+	data_tx_release_skbs(wifi);
 	return ret == -EREMOTEIO && status == 326 ? 0 : ret;
 }
 
@@ -3248,6 +3316,7 @@ static int disconnect_bss(struct centauri_t6050_wifi *wifi,
 	data_tx_flush(wifi);
 	if (!READ_ONCE(wifi->stopping))
 		drain_tx_in_flight(wifi);
+	data_tx_reset(wifi);
 	netif_carrier_off(netdev);
 	if (connected)
 		cfg80211_disconnected(netdev, reason, NULL, 0, true,
@@ -4064,9 +4133,11 @@ struct cen_fw_version_hdr {
 
 /*
  * The TX report: ten records, one per rate class. The rate is that of the
- * highest PHY mode in use among the first five.
+ * highest PHY mode in use among the first five, and the power, in whole dBm
+ * rounded down, is that of the same record.
  */
-static bool tx_rate_read(const u8 *payload, size_t size, struct rate_info *rate)
+static bool tx_rate_read(const u8 *payload, size_t size, struct rate_info *rate,
+			 int *power_dbm, bool *power_valid)
 {
 	static const u8 preamble_mode[13] = {
 		0, 1, 2, 3, 4, 5, 5, 5, 5, 4, 4, 6, 6,
@@ -4088,6 +4159,7 @@ static bool tx_rate_read(const u8 *payload, size_t size, struct rate_info *rate)
 	unsigned int i;
 	u16 length;
 
+	*power_valid = false;
 	v = cen_find_tlv(payload, size, 0xf920, &length);
 	if (!v || (length != 280 && length != 320))
 		return false;
@@ -4162,6 +4234,8 @@ static bool tx_rate_read(const u8 *payload, size_t size, struct rate_info *rate)
 		}
 		best_mode = mode;
 		*rate = cand;
+		*power_valid = rec->power_qdbm && rec->power_qdbm < 128;
+		*power_dbm = rec->power_qdbm / 4;
 	}
 	return best_mode >= 0;
 }
@@ -4433,13 +4507,16 @@ static void query_tx_rate(struct centauri_t6050_wifi *wifi, int fw_band)
 	int ret;
 
 	st->tx_rate_valid = false;
+	st->tx_power_valid = false;
 	st->tx_info_at = jiffies;
 	for (;;) {
 		ret = stats_query(wifi, STATS_TX_REPORT, 1, slice, &size);
 		/* A refused slice 2 still leaves slice 1, as in the reference. */
 		if (ret && (slice == 1 || (ret != -EREMOTEIO && ret != -EOPNOTSUPP)))
 			return;
-		if (!ret && tx_rate_read(wifi->stats_reply, size, &rate)) {
+		if (!ret && tx_rate_read(wifi->stats_reply, size, &rate,
+					 &st->tx_power_dbm,
+					 &st->tx_power_valid)) {
 			st->tx_rate = rate;
 			st->tx_rate_valid = true;
 			return;
@@ -4643,6 +4720,43 @@ static int wifi_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 }
 
 /*
+ * The power of a recent transmission: there is none to report before a join.
+ * nl80211 asks on every interface query, under wiphy_lock. connect_worker()
+ * holds wifi->lock while it polls the join, and only a caller that gets
+ * wiphy_lock can abort it, so look at the state first. A join cannot start
+ * in between, because wifi_connect() runs under wiphy_lock too.
+ */
+static int wifi_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
+			     int radio_idx, unsigned int link_id, int *dbm)
+{
+	struct centauri_t6050_wifi *wifi =
+		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
+	struct centauri_t6050_station_stats *st = &wifi->st;
+	int fw_band, ret = -ENODATA;
+
+	if (wdev != &wifi->wdev || !READ_ONCE(wifi->connected) ||
+	    READ_ONCE(wifi->stopping))
+		return -ENODATA;
+	mutex_lock(&wifi->lock);
+	if (wdev != &wifi->wdev || !wifi->connected ||
+	    READ_ONCE(wifi->stopping) || !wifi->connect_channel)
+		goto out;
+	fw_band = firmware_band(wifi->connect_channel->band);
+	if (fw_band < 0)
+		goto out;
+	stats_session(wifi);
+	if (stats_refresh_due(wifi, st->tx_info_at))
+		query_tx_rate(wifi, fw_band);
+	if (st->tx_power_valid) {
+		*dbm = st->tx_power_dbm;
+		ret = 0;
+	}
+out:
+	mutex_unlock(&wifi->lock);
+	return ret;
+}
+
+/*
  * The operating channel only, and only its noise. The CCA report (TLV
  * 0xf903) is not used: its per-read deltas are inconsistent (one second
  * with power save on: primary tx +30.9 ms, summed busy +40.0 ms, awake
@@ -4696,6 +4810,7 @@ static const struct cfg80211_ops wifi_ops = {
 	.disconnect = wifi_disconnect,
 	.deauth = wifi_deauth,
 	.set_power_mgmt = wifi_power_mgmt,
+	.get_tx_power = wifi_get_tx_power,
 	.get_station = wifi_get_station,
 	.dump_station = wifi_dump_station,
 	.dump_survey = wifi_dump_survey,
@@ -4734,6 +4849,7 @@ static int net_stop(struct net_device *netdev)
 	cancel_scan(wifi);
 	netif_stop_queue(netdev);
 	data_tx_flush(wifi);
+	data_tx_reset(wifi);
 	/* The link worker drops what arrives from now on. */
 	WRITE_ONCE(wifi->rx_napi_on, false);
 	napi_disable(&wifi->rx_napi);
@@ -5267,6 +5383,7 @@ void centauri_t6050_wifi_unregister(struct centauri_t6050 *c)
 	data_quiesce(wifi);
 	mutex_unlock(&wifi->lock);
 	data_tx_flush(wifi);
+	data_tx_release_skbs(wifi);
 	if (wifi->netdev && wifi->netdev->reg_state == NETREG_REGISTERED)
 		unregister_netdev(wifi->netdev);
 	if (wifi->registered)

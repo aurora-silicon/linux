@@ -254,8 +254,26 @@ struct apple_isp_hw {
 	/* size of a capture metadata buffer, 0 for no such pool */
 	u32 capture_meta_size;
 
-	/* metadata buffers carry the frame's exposure report (H17 firmware) */
+	/* metadata buffers carry the frame's exposure report */
 	bool meta_exposure;
+
+	/* firmware accepts AE mains flicker frequency updates (0x8212) */
+	bool power_line_freq;
+
+	/* firmware accepts manual sharpness control (0x0a13 / 0x0a09 / 0x0a14) */
+	bool sharpness_ctrl;
+
+	/* firmware accepts AE exposure bias updates (0x0204) */
+	bool ae_bias_ctrl;
+
+	/* firmware accepts white balance (0x0304/0x0305/0x030f/0x0310) */
+	bool wb_ctrl;
+
+	/* firmware accepts 3A lock (AE 0x0226/0x0227 and AWB 0x030f/0x0310) */
+	bool lock_3a_ctrl;
+
+	/* firmware accepts live exposure/flicker/sharpness updates while streaming */
+	bool live_ctrls;
 
 	/*
 	 * The firmware leaves its data segment changed when it stops, and
@@ -456,12 +474,20 @@ struct apple_isp {
 	struct v4l2_ctrl *power_line_frequency;
 	struct v4l2_ctrl *face_detect;
 	struct v4l2_ctrl *sharpness;
+	struct v4l2_ctrl *ae_bias;
+	struct v4l2_ctrl *lock_3a;
+	struct {
+		/* auto/manual white balance cluster */
+		struct v4l2_ctrl *auto_wb;
+		struct v4l2_ctrl *wb_temp;
+	};
 	/* read-only exposure report of the last frame, NULL without one */
 	struct v4l2_ctrl *gain;
 	struct v4l2_ctrl *exposure;
-	/* last reported total gain (1/256 steps) and exposure (us) */
+	/* last reported total gain (1/256 steps), exposure (us), and CCT (K) */
 	u32 frame_gain;
 	u32 frame_exposure_us;
+	u32 frame_cct;
 	struct vb2_queue vbq;
 	struct vb2_queue desk_vbq;
 	/* Active streaming queue (main or Desk View), under video_lock */
@@ -752,6 +778,36 @@ static inline unsigned int isp_num_rendered(struct apple_isp *isp)
 static inline unsigned int isp_num_meta(struct apple_isp *isp)
 {
 	return isp_is_p010(isp) ? 8 : ISP_MAX_BUFFERS;
+}
+
+static inline bool apple_isp_has_power_line_freq(const struct apple_isp *isp)
+{
+	return isp->hw->fw_abi == ISP_FW_ABI_H17 || isp->hw->power_line_freq;
+}
+
+static inline bool apple_isp_has_sharpness(const struct apple_isp *isp)
+{
+	return isp->hw->fw_abi == ISP_FW_ABI_H17 || isp->hw->sharpness_ctrl;
+}
+
+static inline bool apple_isp_has_ae_bias(const struct apple_isp *isp)
+{
+	return isp->hw->ae_bias_ctrl;
+}
+
+static inline bool apple_isp_has_wb(const struct apple_isp *isp)
+{
+	return isp->hw->wb_ctrl;
+}
+
+static inline bool apple_isp_has_lock_3a(const struct apple_isp *isp)
+{
+	return isp->hw->lock_3a_ctrl;
+}
+
+static inline bool apple_isp_has_live_ctrls(const struct apple_isp *isp)
+{
+	return isp->hw->live_ctrls;
 }
 
 #endif /* __ISP_DRV_H__ */

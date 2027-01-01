@@ -71,11 +71,36 @@ mod render_overlap_tests {
             Through::At(RenderMark { seq: 4, kick: 10, stamp: 1, pair: 1, initbm: false }),
         );
 
-        // 3. Non-M5 backlog caps firmware waits at 1 and rejects compute with busy local render.
-        assert_eq!(backlog_max_fw_waits(true, true, false, false), FW_WAITS);
-        assert_eq!(backlog_max_fw_waits(false, true, false, false), 1);
-        assert_eq!(backlog_max_fw_waits(false, true, true, false), 1);
-        assert_eq!(backlog_max_fw_waits(false, true, true, true), 0);
+        // 3. M5 allows FW_WAITS; Classic allows 2 (1 when local render busy); HAL200 caps at 1 (0 with local render).
+        assert_eq!(backlog_max_fw_waits(true, false, true, false, false), FW_WAITS);
+        assert_eq!(backlog_max_fw_waits(false, true, true, false, false), 2);
+        assert_eq!(backlog_max_fw_waits(false, true, true, true, false), 2);
+        assert_eq!(backlog_max_fw_waits(false, true, true, true, true), 1);
+        assert_eq!(backlog_max_fw_waits(false, true, false, false, false), 0);
+        assert_eq!(backlog_max_fw_waits(false, false, true, false, false), 1);
+        assert_eq!(backlog_max_fw_waits(false, false, true, true, false), 1);
+        assert_eq!(backlog_max_fw_waits(false, false, true, true, true), 0);
+
+        // 4. Classic firmware wait representability & TA ring entry budget.
+        assert!(classic_fw_wait_representable(false, 0, false, false));
+        assert!(classic_fw_wait_representable(false, 2, true, true));
+        assert!(!classic_fw_wait_representable(false, 3, false, false));
+        assert!(classic_fw_wait_representable(true, 2, false, false));
+        assert!(!classic_fw_wait_representable(true, 2, true, false));
+        assert!(classic_fw_wait_representable(true, 1, true, false));
+        assert!(classic_fw_wait_representable(true, 1, false, true));
+        assert!(!classic_fw_wait_representable(true, 1, true, true));
+        assert!(classic_fw_wait_representable(true, 0, true, true));
+        assert_eq!(classic_stamp_max(0x100, 0x200), 0x200);
+        assert_eq!(classic_stamp_max(0x200, 0x100), 0x200);
+        assert_eq!(classic_stamp_max(0xffff_ff00, 0x0000_0100), 0x0000_0100);
+        assert_eq!(classic_stamp_max(0x0000_0100, 0xffff_ff00), 0x0000_0100);
+        assert_eq!(classic_ta_non_cross_entries(false, false, false, false, false), 1);
+        assert_eq!(classic_ta_non_cross_entries(false, true, false, true, true), 4);
+        assert_eq!(classic_ta_non_cross_entries(true, false, false, false, false), 2);
+        assert_eq!(classic_ta_non_cross_entries(true, true, true, true, true), 4);
+        assert!(classic_ta_non_cross_entries(true, true, true, true, true)
+            <= crate::vm::CLASSIC_MAX_TA_RING_ENTRIES as usize);
     }
     #[test]
     fn test_hal200_fragment_wait() {
@@ -154,21 +179,172 @@ mod render_overlap_tests {
     }
     #[test]
     fn test_park_retry_step() {
+        let step = |full, turn, n: &mut u32| park_retry_step(full, turn, false, false, n);
         let mut n = 0;
         /* Slots full: park under the turn, wait without it. */
-        assert_eq!(park_retry_step(true, true, &mut n), ParkStep::Park);
-        assert_eq!(park_retry_step(true, false, &mut n), ParkStep::Wait);
+        assert_eq!(step(true, true, &mut n), ParkStep::Park);
+        assert_eq!(step(true, false, &mut n), ParkStep::Wait);
         /* Transient frees seen without the turn never fail, however many. */
-        for _ in 0..16 { assert_eq!(park_retry_step(false, false, &mut n), ParkStep::Wait); }
+        for _ in 0..16 { assert_eq!(step(false, false, &mut n), ParkStep::Wait); }
         assert_eq!(n, 0);
         /* Under the turn: three retries, then not slot exhaustion. */
-        for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
-        assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Fail);
+        for _ in 0..3 { assert_eq!(step(false, true, &mut n), ParkStep::Retry); }
+        assert_eq!(step(false, true, &mut n), ParkStep::Fail);
         /* A full pool in between starts the count again. */
         n = 0;
-        for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
-        assert_eq!(park_retry_step(true, true, &mut n), ParkStep::Park);
-        for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
+        for _ in 0..3 { assert_eq!(step(false, true, &mut n), ParkStep::Retry); }
+        assert_eq!(step(true, true, &mut n), ParkStep::Park);
+        for _ in 0..3 { assert_eq!(step(false, true, &mut n), ParkStep::Retry); }
+    }
+    #[test]
+    fn test_park_waits_out_a_restart() {
+        let mut n = 0;
+        /* Another client's GPU restart: wait for its end, as for an idle queue. */
+        assert_eq!(park_retry_step(true, true, false, true, &mut n), ParkStep::Wait);
+        assert_eq!(park_retry_step(true, false, false, true, &mut n), ParkStep::Wait);
+        assert_eq!(park_retry_step(true, true, false, false, &mut n), ParkStep::Park);
+        /* Going to sleep: give up at once, also while a restart runs. */
+        assert_eq!(park_retry_step(true, true, true, false, &mut n), ParkStep::Fail);
+        assert_eq!(park_retry_step(true, true, true, true, &mut n), ParkStep::Fail);
+    }
+    #[test]
+    fn test_parked_channel_is_forgotten() {
+        let mut log = ComputeLog::new().unwrap();
+        let mark = |seq, kick, stamp, ch| ComputeMark { seq, kick, stamp, ch };
+        /* Channel 1 ran computes 1 and 3 on a QID with high kick numbers. */
+        for m in [mark(1, 5001, 11, 1), mark(2, 70, 40, 0), mark(3, 5002, 12, 1)] { log.note(m); }
+        log.clear_channel(1);
+        assert_eq!(log.through(3, 1), CompThrough::Nothing);
+        assert_eq!(log.through(3, 0), CompThrough::At(mark(2, 70, 40, 0)));
+        /* Added again on a QID with low ones: a wait for compute 5 has to find compute 5, not
+         * compute 3, whose stamp reads as retired. */
+        log.note(mark(5, 45, 90, 1));
+        assert_eq!(log.through(5, 1), CompThrough::At(mark(5, 45, 90, 1)));
+        /* The queue's own channel likewise: its stamps go on, but its next QID may count lower. */
+        log.clear_channel(0);
+        assert_eq!(log.through(5, 0), CompThrough::Nothing);
+        log.note(mark(6, 20, 41, 0));
+        assert_eq!(log.through(6, 0), CompThrough::At(mark(6, 20, 41, 0)));
+        assert_eq!(log.through(6, 1), CompThrough::At(mark(5, 45, 90, 1)));
+    }
+    #[test]
+    fn test_parked_queue_carries_its_stamp() {
+        let slot = |base| {
+            Arc::pin_init(StampSlot::new_with_base(1, base, core::ptr::null_mut()), GFP_KERNEL)
+                .unwrap()
+        };
+        let word = SKSM_SUPPORT_STAMP_OFF / 4;
+        let graph = |stamp: u32| {
+            let mut cells = KVec::from_elem(0u32, word + 16, GFP_KERNEL).unwrap();
+            cells[word] = (stamp << 8).to_le();
+            cells
+        };
+        let carry = |s: &StampSlot, base: u32, ta: &mut KVec<u32>, fs: &mut KVec<u32>| {
+            let view = |c: &mut KVec<u32>| {
+                FwObj::kunit_view(c.as_mut_ptr().cast(), c.len() * 4, true)
+            };
+            carry_stamp(s, u64::from(base), &[&view(ta), &view(fs)])
+        };
+        let read = |c: &KVec<u32>| u32::from_le(c[word]);
+        /* An object that ends before the 64 bytes that are cleaned for the cell is left alone. */
+        let end = SKSM_SUPPORT_STAMP_OFF + 64;
+        for (size, cell) in [(end - 60, 0x700), (end - 1, 0x700), (end, 0x2800)] {
+            let (parked, mut cells) = (slot(40), graph(7));
+            let view = FwObj::kunit_view(cells.as_mut_ptr().cast(), size, true);
+            assert!(carry_stamp(&parked, 7, &[&view]));
+            assert_eq!(read(&cells), cell);
+        }
+        /* A new queue takes over the graph's stamp and leaves its cells alone. */
+        let (new, mut ta, mut fs) = (slot(0), graph(7), graph(7));
+        assert!(!carry(&new, 7, &mut ta, &mut fs));
+        assert_eq!((new.current_stamp(), read(&ta), read(&fs)), (7, 0x700, 0x700));
+        /* A parked queue is ahead of the graph it takes next: its last render must not read as
+         * still running there (`fragment_busy`), and its next one not as done. */
+        for (at, base) in [(40u32, 7u32), (40, 0), (0x90_0000, 7), (0xff_ffff, 0)] {
+            let (parked, mut ta, mut fs) = (slot(u64::from(at)), graph(base), graph(base));
+            assert!(carry(&parked, base, &mut ta, &mut fs));
+            assert_eq!(parked.current_stamp(), u64::from(at));
+            for cell in [read(&ta), read(&fs)] {
+                assert!(crate::target::stamp_passed(cell, at << 8, true));
+                assert!(crate::target::stamp_passed(cell, at << 8, false));
+            }
+            let (fence, _) = parked.push(false).unwrap();
+            let done = fence::m5_render_stamp(read(&ta), read(&fs), u64::from(at));
+            assert_eq!(parked.retire_hardirq(done, 0), 0);
+            assert_eq!(parked.retire_hardirq(u64::from(read(&fs) >> 8), 0), 0);
+            assert!(!shim::fence_is_signaled(fence.raw()));
+            assert_eq!(parked.retire_hardirq(u64::from(at.wrapping_add(1) & 0xff_ffff), 0), 1);
+        }
+    }
+    /// What others keep of a queue, its render marks, WorkNode leases and firmware waits, goes by
+    /// its own stamps and fences, which a park leaves as they are.
+    #[test]
+    fn test_parked_queue_settles_for_others() {
+        let slot =
+            Arc::pin_init(StampSlot::new_with_base(1, 40, core::ptr::null_mut()), GFP_KERNEL)
+                .unwrap();
+        let (comp, retired) = (1u32.to_le(), || [slot.retired_lockless(), u64::MAX]);
+        let (mut log, mut wns) = (RenderLog::new().unwrap(), crate::vm::WnTable::new());
+        let (mut waits, mut wn_next) = (FwWaits::new(), 0x40u32);
+        /* One render before the park and one after it, on a graph that is far behind. */
+        for seq in [1u64, 2] {
+            let (fence, stamp) = slot.push(false).unwrap();
+            log.note(RenderMark { seq, kick: seq * 0x100, stamp, pair: 0, initbm: false });
+            let (idx, _) = wns.claim_for(1, &mut wn_next).unwrap();
+            wns.set_lease_for_test(idx, crate::vm::WnLease {
+                slot: core::ptr::from_ref(&*slot), stamp, comp: core::ptr::from_ref(&comp),
+                min_comp: 1, open: false,
+            });
+            fence::export_source(&fence, fence::FwSource {
+                qid: 70, ts: seq, render: true, vm: 7, gen: 1, has_host_ts: false,
+            });
+            assert!(waits.adopt(&fence, 7, false));
+            let (other, _) = wns.claim_for(1, &mut wn_next).unwrap();
+            assert!(wns.has_lease_for_test(idx) && waits.settled(true, 0, 1));
+            assert!(waits.has_pending());
+            assert_eq!(log.latest_pair(seq, retired()), Some(0));
+
+            assert_eq!(slot.retire_hardirq(stamp, 1), 1);
+            assert!(carry_stamp(&slot, 7, &[]));
+            wns.release(other);
+            let (other, _) = wns.claim_for(1, &mut wn_next).unwrap();
+            wns.release(other);
+            assert!(!wns.has_lease_for_test(idx) && waits.settled(true, 0, 1));
+            assert!(!waits.has_pending());
+            assert_eq!(log.latest_pair(seq, retired()), None);
+        }
+    }
+    #[test]
+    fn test_context_gives_back_qids() {
+        let qids = CtxQids::new();
+        for qid in [40, 64, 65, u32::MAX] { qids.note(qid); }
+        let all = (1u128 << 40) | (1 << 64) | (1 << 65);
+        assert_eq!((qids.named(), qids.held()), (all, all));
+        /* Another context's work on a QID given back is not this context's own, but the QID's
+         * record may still name its page. */
+        for qid in [64, 65, u32::MAX] { qids.give_back(qid); }
+        assert_eq!((qids.named(), qids.held()), (all, 1 << 40));
+        qids.note(65);
+        assert_eq!((qids.named(), qids.held()), (all, (1 << 40) | (1 << 65)));
+    }
+    #[test]
+    fn test_kill_waits_for_the_next_owner_of_a_qid() {
+        let bit = |qid: u32| 1u128 << qid;
+        let masks = crate::fw::QuarantinedKillMasks {
+            ignore_slots: bit(40) | bit(64) | bit(65), before: 10, ..Default::default()
+        };
+        /* A graph in quarantine that is done, or whose own kill is held, doesn't hold a kill. */
+        for qids in [bit(40), bit(64) | bit(65), bit(65)] {
+            assert!(masks.skips(0, qids, 9));
+            /* Such a graph gave its QIDs back since, and their next owner runs. */
+            for reg_gen in [10, 11] { assert!(!masks.skips(0, qids, reg_gen)); }
+        }
+        assert!(!masks.skips(0, bit(41), 9));
+        /* The context's own list is read with the slots locked, so it holds for every slot. */
+        for reg_gen in [9, 10] {
+            assert!(masks.skips(bit(41), bit(41), reg_gen));
+            assert!(masks.skips(bit(67), bit(66) | bit(67), reg_gen));
+        }
     }
     #[test]
     fn test_g17p_parking_gate() {
@@ -349,6 +525,223 @@ mod render_overlap_tests {
         assert_eq!(shim::fence_error(rend_f4.raw()), 0);
         other_slot.abort_all(ECANCELED);
         comp_slot.abort_all(ECANCELED);
+    }
+    #[test]
+    fn test_m5_dep_same_pair() {
+        let mark = |seq: u64, pair: u8| RenderMark {
+            seq,
+            kick: seq * 0x100,
+            stamp: seq,
+            pair,
+            initbm: false,
+        };
+        let live_all = [0u64; RENDER_PAIRS_MAX];
+        let mut log = RenderLog::new().expect("render log");
+        assert_eq!(log.latest_pair(0, live_all), None);
+        assert_eq!(log.latest_pair(1, live_all), None);
+        log.note(mark(10, 0));
+        log.note(mark(12, 1));
+        log.note(mark(15, 0));
+        assert_eq!(log.latest_pair(0, live_all), None);
+        assert_eq!(log.latest_pair(9, live_all), None);
+        assert_eq!(log.latest_pair(10, live_all), Some(0));
+        assert_eq!(log.latest_pair(11, live_all), Some(0));
+        assert_eq!(log.latest_pair(12, live_all), Some(1));
+        assert_eq!(log.latest_pair(14, live_all), Some(1));
+        assert_eq!(log.latest_pair(15, live_all), Some(0));
+        assert_eq!(log.latest_pair(20, live_all), Some(0));
+        // Retired newest mark is skipped in favor of the newest still-live mark;
+        // once the entire prefix retires, latest_pair returns None.
+        assert_eq!(log.latest_pair(12, [0, 12]), Some(0));
+        assert_eq!(log.latest_pair(12, [10, 12]), None);
+        assert_eq!(log.latest_pair(15, [15, 0]), Some(1));
+        assert_eq!(log.latest_pair(15, [15, 12]), None);
+        log.clear_pair(0);
+        assert_eq!(log.latest_pair(10, live_all), None);
+        assert_eq!(log.latest_pair(12, live_all), Some(1));
+
+        let mut wrap_log = RenderLog::new().expect("wrap render log");
+        let total = (RENDER_LOG as u64) + 12;
+        for s in 1..=total {
+            wrap_log.note(mark(s, (s & 1) as u8));
+        }
+        assert_eq!(wrap_log.latest_pair(12, live_all), None);
+        assert_eq!(wrap_log.latest_pair(13, live_all), Some(1));
+        assert_eq!(wrap_log.latest_pair(total, live_all), Some((total & 1) as usize));
+
+        let d = render_depth(true, 2);
+        assert_eq!(d, 32);
+        let mk = |rseq: u64, ta_prior: u64, frag_prior: u64, att: Option<u64>| {
+            let mut c = DecodedCmd::zeroed();
+            c.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+            c.rseq = rseq;
+            c.render.ta_prior_render = ta_prior;
+            c.render.frag_prior_render = frag_prior;
+            if let Some(a) = att {
+                c.attachments.ranges[0] = (a, a + 0x1000);
+                c.attachments.count = 1;
+            }
+            c
+        };
+
+        // Sustained pair 0 (in_flight 2..=d-1) with idle pair 1:
+        // non-M5 flips to pair 1 once in_flight > RENDER_SIBLING_BACKLOG;
+        // M5 keeps dependent renders on pair 0, keeping other_busy == false
+        // so promote_frag_compute_to_ta stays false.
+        let mut dep_log = RenderLog::new().expect("dep log");
+        dep_log.note(mark(10, 0));
+        let sustained = [(2usize, 10u64, true), (0usize, 9u64, true)];
+        let near_full = [(d - 1, 10u64, true), (0usize, 9u64, true)];
+        let dep_frag = mk(11, 0, 1, Some(0x10_0000));
+        let dep_no_att = mk(11, 0, 1, None);
+        let dep_both = mk(11, 1, 1, Some(0x10_0000));
+        let dep_ta = mk(11, 1, 0, Some(0x10_0000));
+        assert_eq!(m5_dep_render_join(false, &dep_log, live_all, &dep_frag, None), None);
+        assert_eq!(m5_dep_render_join(false, &dep_log, live_all, &dep_frag, Some(1)), Some(1));
+        assert_eq!(render_pair(&sustained, d, None, false), 1);
+        for dep in [&dep_frag, &dep_no_att, &dep_both, &dep_ta] {
+            let join = m5_dep_render_join(true, &dep_log, live_all, dep, None);
+            assert_eq!(join, Some(0));
+            assert_eq!(render_pair(&sustained, d, join, false), 0);
+            assert_eq!(render_pair(&near_full, d, join, false), 0);
+        }
+        // Pair 1 stayed idle (other_busy == false): fragment compute waits are not promoted to TA.
+        let other_busy_stayed = sustained[1].0 > 0;
+        assert!(!other_busy_stayed);
+        assert!(!promote_frag_compute_to_ta(true, 2, other_busy_stayed));
+        assert!(promote_frag_compute_to_ta(true, 2, true));
+
+        // Capacity saturation at render_depth falls back cleanly to sibling pair 1, and a
+        // subsequent render depending on that overflowed render stays on pair 1. When both
+        // pairs are full or only one pair is usable, render_pair falls back without starvation.
+        let full = [(d, 10u64, true), (0usize, 9u64, true)];
+        let overflow_pair = render_pair(&full, d, Some(0), false);
+        assert_eq!(overflow_pair, 1);
+        let both_full = [(d, 10u64, true), (d, 11u64, true)];
+        assert_eq!(render_pair(&both_full, d, Some(0), false), 0);
+        assert_eq!(render_pair(&full[..1], d, Some(1), false), 0);
+        dep_log.note(mark(11, overflow_pair as u8));
+        let after_overflow = mk(12, 0, 1, Some(0x20_0000));
+        assert_eq!(m5_dep_render_join(true, &dep_log, live_all, &after_overflow, None), Some(1));
+        assert_eq!(render_pair(&[(d, 10u64, true), (1usize, 11u64, true)], d, Some(1), false), 1);
+
+        // Retired newest mark on pair 1 (render 11 retired, render 10 still live on pair 0):
+        // dependent render 12 (frag_prior = 1, target = 11) joins live pair 0 instead of
+        // moving to idle pair 1; once both retire, join returns None for normal placement.
+        let retired_p1 = [0u64, 11u64];
+        let retired_both = [10u64, 11u64];
+        assert_eq!(m5_dep_render_join(true, &dep_log, retired_p1, &after_overflow, None), Some(0));
+        assert_eq!(
+            render_pair(&[(1usize, 10u64, true), (0usize, 11u64, true)], d, Some(0), false),
+            0,
+        );
+        assert_eq!(m5_dep_render_join(true, &dep_log, retired_both, &after_overflow, None), None);
+
+        // back > 1 (target = 11 on pair 1) steers to pair 1 while still giving live attachment
+        // overlap priority; truly independent (ta == 0 && frag == 0) returns None on M5 too.
+        dep_log.note(mark(12, 0));
+        let dep_frag_back2 = mk(13, 0, 2, Some(0x20_0000));
+        let dep_ta_back2 = mk(13, 2, 0, Some(0x20_0000));
+        let indep = mk(13, 0, 0, Some(0x30_0000));
+        assert_eq!(m5_dep_render_join(true, &dep_log, live_all, &dep_frag_back2, None), Some(1));
+        assert_eq!(m5_dep_render_join(true, &dep_log, live_all, &dep_ta_back2, None), Some(1));
+        assert_eq!(m5_dep_render_join(true, &dep_log, live_all, &dep_frag_back2, Some(0)), Some(0));
+        assert_eq!(m5_dep_render_join(false, &dep_log, live_all, &dep_frag_back2, None), None);
+        assert_eq!(m5_dep_render_join(true, &dep_log, live_all, &indep, None), None);
+        assert_eq!(m5_dep_render_join(true, &dep_log, live_all, &indep, Some(0)), Some(0));
+        assert_eq!(
+            render_pair(
+                &sustained,
+                d,
+                m5_dep_render_join(true, &dep_log, live_all, &indep, None),
+                false,
+            ),
+            1,
+        );
+
+        // Shared-prefix dependent burst (prior = 1 + i after rseq = 10):
+        // when prefix rseq = 10 is still live, non-M5 spreads [0, 1, 0, 1, 0, 1] while M5
+        // keeps all on pair 0; when prefix rseq = 10 has already retired, M5 spreads too.
+        let mut burst = KVec::new();
+        for i in 0..6u64 {
+            assert!(
+                burst.push(mk(11 + i, 0, 1 + i, Some(0x10_0000 + i * 0x10000)), GFP_KERNEL).is_ok()
+            );
+        }
+        for (is_m5, retired, want_picked, want_counts) in [
+            (false, live_all, [0, 1, 0, 1, 0, 1], (3usize, 3usize)),
+            (true, live_all, [0, 0, 0, 0, 0, 0], (6usize, 0usize)),
+            (true, [10u64, 0u64], [0, 1, 0, 1, 0, 1], (3usize, 3usize)),
+        ] {
+            let mut b_log = RenderLog::new().expect("burst log");
+            b_log.note(mark(10, 0));
+            let (mut bpairs, mut bseq, mut picked) = ([(0usize, 0u64, true); 2], 0u64, [0usize; 6]);
+            for ci in 0..6usize {
+                let is_burst = independent_render_burst(&burst, ci);
+                assert!(is_burst);
+                let join = m5_dep_render_join(is_m5, &b_log, retired, &burst[ci], None);
+                let p = render_pair(&bpairs, d, join, is_burst);
+                picked[ci] = p;
+                bseq += 1;
+                bpairs[p].0 += 1;
+                bpairs[p].1 = bseq;
+                b_log.note(mark(burst[ci].rseq, p as u8));
+            }
+            assert_eq!(picked, want_picked);
+            assert_eq!((bpairs[0].0, bpairs[1].0), want_counts);
+        }
+
+        // Truly independent burst (ta == 0 && frag == 0) spreads across pairs 0 and 1 on M5.
+        let mut indep_burst = KVec::new();
+        for i in 0..6u64 {
+            assert!(
+                indep_burst
+                    .push(mk(11 + i, 0, 0, Some(0x40_0000 + i * 0x10000)), GFP_KERNEL)
+                    .is_ok()
+            );
+        }
+        let mut i_log = RenderLog::new().expect("indep log");
+        i_log.note(mark(10, 0));
+        let (mut ipairs, mut iseq, mut picked) = ([(0usize, 0u64, true); 2], 0u64, [0usize; 6]);
+        for ci in 0..6usize {
+            let is_burst = independent_render_burst(&indep_burst, ci);
+            assert!(is_burst);
+            let join = m5_dep_render_join(true, &i_log, live_all, &indep_burst[ci], None);
+            assert_eq!(join, None);
+            let p = render_pair(&ipairs, d, join, is_burst);
+            picked[ci] = p;
+            iseq += 1;
+            ipairs[p].0 += 1;
+            ipairs[p].1 = iseq;
+            i_log.note(mark(indep_burst[ci].rseq, p as u8));
+        }
+        assert_eq!(picked, [0, 1, 0, 1, 0, 1]);
+        assert_eq!((ipairs[0].0, ipairs[1].0), (3, 3));
+
+        // m5_same_pair_order keeps TA-over-3D overlap (ta_wait_ts == None, class 1, aux == 0)
+        // across deep same-pair dependent chains, and gates TA when ta_prior_render != 0.
+        for ord in 1u64..(d as u64) {
+            let prev_ts = ord * 0x10;
+            let f_ord = m5_same_pair_order(
+                ord, prev_ts, true, 0, 1, false, Through::Nothing, Through::Newest, 0,
+            );
+            assert_eq!(f_ord.ta_wait_ts, None);
+            assert!(f_ord.skip_same_pair_hazard_ta);
+            assert_eq!(f_ord.fs_parent_class, 1);
+            assert_eq!(f_ord.fs_aux_control, 0);
+        }
+        let ta_ord = m5_same_pair_order(
+            5, 0x50, true, 1, 1, false, Through::Newest, Through::Newest, 0,
+        );
+        assert_eq!(ta_ord.ta_wait_ts, Some(0x50));
+        assert_eq!(ta_ord.fs_parent_class, 1);
+        assert_eq!(ta_ord.fs_aux_control, 0);
+        let ta_only = m5_same_pair_order(
+            5, 0x50, true, 1, 0, false, Through::Newest, Through::Nothing, 0,
+        );
+        assert_eq!(ta_only.ta_wait_ts, Some(0x50));
+        assert_eq!(ta_only.fs_parent_class, 1);
+        assert_eq!(ta_only.fs_aux_control, 0);
     }
 }
 

@@ -1931,8 +1931,11 @@ void apple_dart_t8110_enable_errors(struct apple_dart *dart)
 }
 
 /*
- * Apply the DART's own tunables. Client partition registers exist only where
- * PARAMS1 says so; a write to one that does not exist is skipped.
+ * Apply the DART's own tunables. On T8110, client partition registers exist
+ * only where PARAMS1 says so; a write to one that does not exist is skipped.
+ * Never assert the hardware lock bit here: callers apply own tunables before
+ * programming streams and TTBRs, and locked DARTs re-lock explicitly via
+ * save_lock once translations are back in place.
  */
 static void apple_dart_apply_own_tunables(struct apple_dart *dart)
 {
@@ -1943,15 +1946,24 @@ static void apple_dart_apply_own_tunables(struct apple_dart *dart)
 
 	for (i = 0; i < dart->tunables->sz; ++i) {
 		u32 offset = dart->tunables->values[i].offset;
+		u32 mask = dart->tunables->values[i].mask;
+		u32 val = dart->tunables->values[i].value;
 		u32 old_value, value;
 
-		if (offset >= DART_T8110_CLIENT_PARTITION_BASE &&
+		if (dart->hw->type == DART_T8110 &&
+		    offset >= DART_T8110_CLIENT_PARTITION_BASE &&
 		    offset < DART_T8110_CLIENT_PARTITION_END &&
 		    !dart->client_partitions)
 			continue;
+		if (offset == dart->hw->lock) {
+			mask &= ~dart->hw->lock_bit;
+			val &= ~dart->hw->lock_bit;
+			if (!mask && !val)
+				continue;
+		}
 		old_value = apple_dart_readl(dart, offset);
-		value = old_value & ~dart->tunables->values[i].mask;
-		value |= dart->tunables->values[i].value;
+		value = old_value & ~mask;
+		value |= val;
 		if (value != old_value)
 			apple_dart_writel(dart, value, offset);
 	}
@@ -7114,6 +7126,27 @@ static bool apple_dart_topology_valid(u32 pgsize, u32 ias, u32 oas,
 }
 
 /*
+ * Parse the DART's own ADT tunables (apple,tunable) for non-tunneled DARTs so
+ * they are applied at every reset and after power loss across deep sleep.
+ */
+static int apple_dart_parse_own_tunables(struct apple_dart *dart,
+					 struct resource *res)
+{
+	struct device *dev = dart->dev;
+	struct device_node *np = dev->of_node;
+
+	if (!of_property_present(np, "apple,tunable"))
+		return 0;
+
+	dart->tunables = devm_apple_tunable_parse(dev, np, "apple,tunable", res);
+	if (IS_ERR(dart->tunables))
+		return dev_err_probe(dev, PTR_ERR(dart->tunables),
+				     "failed to parse DART tunables\n");
+
+	return 0;
+}
+
+/*
  * The setup a T8110 DART needs when nothing initialised it before Linux:
  * apple,tunable (applied at every reset), apple,bypass-sids (streams kept in
  * static bypass), apple,full-error-reporting and apple,ctc-flush. Log the
@@ -7124,7 +7157,7 @@ static int apple_dart_parse_own_setup(struct apple_dart *dart, struct resource *
 {
 	struct device *dev = dart->dev;
 	struct device_node *np = dev->of_node;
-	int count, i;
+	int count, i, ret;
 	u32 sid;
 
 	dart->full_errors = of_property_read_bool(np, "apple,full-error-reporting");
@@ -7132,12 +7165,9 @@ static int apple_dart_parse_own_setup(struct apple_dart *dart, struct resource *
 			  (params[1] & DART_T8110_PARAMS2_CTC);
 	dart->client_partitions = params[0] & DART_T8110_PARAMS1_CLIENT_PARTITIONS;
 
-	if (of_property_present(np, "apple,tunable")) {
-		dart->tunables = devm_apple_tunable_parse(dev, np, "apple,tunable", res);
-		if (IS_ERR(dart->tunables))
-			return dev_err_probe(dev, PTR_ERR(dart->tunables),
-					     "failed to parse DART tunables\n");
-	}
+	ret = apple_dart_parse_own_tunables(dart, res);
+	if (ret)
+		return ret;
 
 	count = of_property_count_u32_elems(np, "apple,bypass-sids");
 	for (i = 0; i < count; i++) {
@@ -8019,6 +8049,13 @@ params_done:
 		ret = apple_dart_parse_own_setup(dart, res, dart_params);
 		if (ret)
 			goto err_clk_disable;
+	} else if (!tunneled &&
+		   (dart->hw->type == DART_T8020 || dart->hw->type == DART_T6000)) {
+		ret = apple_dart_parse_own_tunables(dart, res);
+		if (ret)
+			goto err_clk_disable;
+		if (dart->tunables)
+			dev_dbg(dev, "parsed %zu DART tunables\n", dart->tunables->sz);
 	}
 
 	dart->dma_min = 0;
@@ -9803,12 +9840,15 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	/* Locked DARTs can't be restored, and they should not need it */
 	if (dart->locked) {
 		/*
-		 * Except one the sleep reset, lock included: the translations and stream
-		 * enables go back as they were, then the lock word, which closes them again.
+		 * Except one the sleep reset, lock included: the tunables, translations
+		 * and stream enables go back as they were, then the lock word, which
+		 * closes them again.
 		 */
 		if (!dart->locked_saved || !pm_resume_via_firmware() ||
 		    apple_dart_state_retained(dart))
 			return 0;
+		if (!dart->tunneled && dart->tunables)
+			apple_dart_apply_own_tunables(dart);
 		for (sid = 0; sid < dart->num_streams; sid++) {
 			for (idx = 0; idx < dart->hw->ttbr_count; idx++)
 				apple_dart_writel(dart, dart->save_ttbr[sid][idx],

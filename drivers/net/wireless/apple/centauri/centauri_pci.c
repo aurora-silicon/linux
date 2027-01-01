@@ -50,6 +50,13 @@ static int centauri_status_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(centauri_status);
 
+static void centauri_free_image(struct centauri *c)
+{
+	if (c->firmware)
+		dma_free_coherent(&c->pdev->dev, c->firmware_size, c->firmware, c->firmware_dma);
+	c->firmware = NULL;
+}
+
 /* Returns false, with the buffers kept, if the N1's DMA could not be stopped. */
 static bool centauri_free_boot(struct centauri *c)
 {
@@ -70,13 +77,13 @@ static bool centauri_free_boot(struct centauri *c)
 		return false;
 	}
 	centauri_free_ipc(c);
-	if (c->firmware)
-		dma_free_coherent(dev, c->firmware_size, c->firmware, c->firmware_dma);
+	centauri_free_image(c);
 	if (c->descriptor)
 		dma_free_coherent(dev, SZ_16K, c->descriptor, c->descriptor_dma);
 	if (c->msi_page)
 		dma_free_coherent(dev, SZ_16K, c->msi_page, c->msi_dma);
-	c->firmware = c->descriptor = c->msi_page = NULL;
+	c->descriptor = NULL;
+	c->msi_page = NULL;
 	return true;
 }
 
@@ -201,7 +208,10 @@ static int centauri_rom_boot(struct centauri *c)
 	dma_rmb();
 	dev_info(dev, "ROM firmware result: response=%#x stage=%#x mailbox=%#x poll=%d\n",
 		 c->image_response, stage, READ_ONCE(*(u32 *)c->msi_page), ret);
-	/* Keep DMA buffers owned until device removal, even on timeout. */
+	/*
+	 * Keep the DMA buffers, even on timeout: the image until all three functions run
+	 * (centauri_attach_beta()), the others until device removal.
+	 */
 	if (!ret && stage != 4)
 		ret = -EIO;
 	goto release;
@@ -210,6 +220,17 @@ free_buffers:
 release:
 	release_firmware(fw);
 	return ret;
+}
+
+/*
+ * A chip that is still in its ROM takes the image as it is, like at probe. That is its state
+ * after a cold hibernation restore, unless the boot that loaded the image started it. A reset
+ * would add nothing, and it takes the link down and needs a working SMC to bring it back. If
+ * the boot from there failed (restart_failed), the next try does the full reset.
+ */
+static bool centauri_recover_from_rom(const struct centauri *c, u32 stage)
+{
+	return stage == 0 && !c->restart_failed;
 }
 
 /*
@@ -227,6 +248,7 @@ static int centauri_recover(struct centauri *c)
 {
 	struct device *dev = &c->pdev->dev;
 	u32 stage = readl(c->bar + 0x8000);
+	bool from_rom = centauri_recover_from_rom(c, stage);
 	struct pci_dev *beta;
 	int ret, reset_ret, i;
 
@@ -267,6 +289,10 @@ static int centauri_recover(struct centauri *c)
 	pci_unlock_rescan_remove();
 	c->boot_attempted = false;
 	c->image_response = 0;
+	if (from_rom) {
+		dev_info(dev, "recovery: still in ROM, no warm reset needed\n");
+		goto boot;
+	}
 	c->link_ready = false;
 	ret = centauri_port_cycle(c, &reset_ret);
 	if (ret) {
@@ -282,6 +308,7 @@ static int centauri_recover(struct centauri *c)
 	dev_info(dev, "recovery: stage %#x after the warm reset\n", stage);
 	if (stage != 0)
 		return -EIO;
+boot:
 	/* Returns once the ROM reports the image loaded (stage 4), as the boot step does. */
 	ret = centauri_rom_boot(c);
 	if (ret) {
@@ -523,7 +550,7 @@ static bool centauri_beta_up(struct centauri *c)
 	bool up;
 
 	mutex_lock(&c->boot_lock);
-	up = READ_ONCE(c->removing) || centauri_beta_running(c);
+	up = READ_ONCE(c->removing) || centauri_beta_unowned(c);
 	mutex_unlock(&c->boot_lock);
 	return up;
 }
@@ -551,6 +578,15 @@ static int centauri_attach_beta(struct centauri *c)
 			ret = READ_ONCE(c->removing) ? -ENODEV : device_attach(&beta->dev);
 	}
 	pci_dev_put(beta);
+	/*
+	 * The chip reads the image for the ROM boot and for the IPC start. Beta's firmware comes
+	 * up last. Once it runs, with or without a driver, nothing reads the image any more, and
+	 * a restart requests the file again.
+	 */
+	mutex_lock(&c->boot_lock);
+	if (!READ_ONCE(c->removing) && centauri_beta_running(c))
+		centauri_free_image(c);
+	mutex_unlock(&c->boot_lock);
 	return ret;
 }
 

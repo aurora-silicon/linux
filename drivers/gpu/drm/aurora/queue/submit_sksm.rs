@@ -1183,24 +1183,24 @@ impl Queue {
                 sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
                 &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
                 ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce,
-                cmd.render_ray[0].scratch.enabled(), last,
+                cmd.render_ray[0].scratch(), last,
             );
             encode_sksm_render_fs_kick(
                 sr, &fs_comp_deps[..fs_comp_n], is_m5, j813, g17d, prio, kick_ts, prev_ts,
                 m5_order.fs_parent_class, ke_off, fs_desc_fw_va, fs_desc_low_va, qos_slot, fs_rce,
-                ancestor, cmd.render_ray[1].scratch.enabled(),
+                ancestor, cmd.render_ray[1].scratch(),
             );
         } else {
             encode_sksm_render_fs_kick(
                 sr, &fs_comp_deps[..fs_comp_n], is_m5, j813, g17d, prio, kick_ts, prev_ts,
                 m5_order.fs_parent_class, ke_off, fs_desc_fw_va, fs_desc_low_va, qos_slot, fs_rce,
-                ancestor, cmd.render_ray[1].scratch.enabled(),
+                ancestor, cmd.render_ray[1].scratch(),
             );
             encode_sksm_render_ta_kick(
                 sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
                 &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
                 ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce,
-                cmd.render_ray[0].scratch.enabled(), last,
+                cmd.render_ray[0].scratch(), last,
             );
             publish_qos(sr);
             if sr.registered != Some(prio) {
@@ -1461,16 +1461,30 @@ impl Queue {
 
     #[inline(never)]
     pub(super) fn find_sksm_render_join(&self, g: &mut QueueInner, cmd: &DecodedCmd) -> Option<usize> {
-        if g.render_live.is_none() || cmd.attachments.count == 0 {
-            return None;
-        }
-        let after = cross_pair_prior(cmd, true)?;
-        let mut fp = g.render_scratch_fp.take()?;
-        fp.fill_in_vm(cmd, &self.vm);
-        let pair = self.render_overlap(g, &fp, None, after).map(|(pair, _, _)| pair);
-        g.render_scratch_fp = Some(fp);
-        g.render_scratch_fp_valid = true;
-        pair
+        let overlap = if g.render_live.is_some() && cmd.attachments.count != 0 {
+            if let Some(after) = cross_pair_prior(cmd, true) {
+                if let Some(mut fp) = g.render_scratch_fp.take() {
+                    fp.fill_in_vm(cmd, &self.vm);
+                    let pair = self.render_overlap(g, &fp, None, after).map(|(pair, _, _)| pair);
+                    g.render_scratch_fp = Some(fp);
+                    g.render_scratch_fp_valid = true;
+                    pair
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        m5_dep_render_join(
+            self.spec.is_m5_family(),
+            &g.render_log,
+            self.render_retired(g),
+            cmd,
+            overlap,
+        )
     }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
