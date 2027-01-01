@@ -2174,6 +2174,14 @@ static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 	bool hibernation = READ_ONCE(apple_soc_cpufreq_hibernation);
 	unsigned long flags;
 
+	/*
+	 * The core continues suspend even if ->suspend() failed and
+	 * restarted sampling. Drain that rollback before adopting the
+	 * hardware state and taking the first post-sleep sample.
+	 */
+	if (priv->fast_die && priv->fast_die->report)
+		apple_fast_die_suspend(priv->fast_die);
+
 	if (hibernation && apple_soc_cpufreq_hibernate_is_restored() &&
 	    priv->fast_die) {
 		struct apple_fast_die *fd = priv->fast_die;
@@ -2190,6 +2198,7 @@ static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 		apple_soc_cpufreq_adopt_state(priv);
 
 	apple_fast_die_resume(priv->fast_die);
+
 	/*
 	 * Unlike hotplug, system resume restarts the existing governor
 	 * without first reading QoS. Refresh the cached bounds before its
@@ -2200,7 +2209,6 @@ static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 		guard(cpufreq_policy_write)(policy);
 		refresh_frequency_limits(policy);
 	}
-
 
 	return 0;
 }

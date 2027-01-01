@@ -4644,7 +4644,7 @@ static void cft_live_online(struct cpufreq_policy *policy, const struct cpumask 
 }
 
 /* The governor restarts on system resume without a new cpufreq_init_policy(). */
-static void cft_test_resume_qos(struct kunit *test)
+static void cft_run_resume_qos(struct kunit *test, bool rolled_back)
 {
 	unsigned int cpu = cpumask_first(cpu_online_mask);
 	struct apple_fast_die fd = {
@@ -4653,7 +4653,7 @@ static void cft_test_resume_qos(struct kunit *test)
 		.fallback = 1200000,
 		.effort = -1,
 		.stopping = true, /* No polling during this test. */
-		.suspended = true,
+		.suspended = !rolled_back,
 	};
 	struct cpufreq_policy *policy __free(put_cpufreq_policy) = cpufreq_cpu_get(cpu);
 
@@ -4661,11 +4661,13 @@ static void cft_test_resume_qos(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, fd.report);
 	fd.policy = policy;
 	spin_lock_init(&fd.lock);
-	INIT_WORK_ONSTACK(&fd.work, apple_fast_die_work);
 	kunit_activate_static_stub(test, apple_fast_die_read, cft_stub_fast_die_read);
 	cft_effort = -EAGAIN;
 	KUNIT_ASSERT_GE(test, freq_qos_add_request(&policy->constraints, &fd.req,
 						  FREQ_QOS_MAX, fd.limit), 0);
+	INIT_WORK_ONSTACK(&fd.work, apple_fast_die_work);
+	hrtimer_setup_on_stack(&fd.poll, apple_fast_die_poll, CLOCK_MONOTONIC,
+			       HRTIMER_MODE_REL_SOFT);
 	disable_work_sync(&policy->update);
 	cft_live_priv->fast_die = &fd;
 	policy->suspended = true;
@@ -4676,10 +4678,22 @@ static void cft_test_resume_qos(struct kunit *test)
 	cft_live_priv->fast_die = NULL;
 	cancel_work_sync(&fd.work);
 	destroy_work_on_stack(&fd.work);
+	destroy_hrtimer_on_stack(&fd.poll);
 	enable_work(&policy->update);
 	freq_qos_remove_request(&fd.req);
 	flush_work(&policy->update);
 	KUNIT_EXPECT_EQ(test, policy->max, 3000000U);
+}
+
+static void cft_test_resume_qos(struct kunit *test)
+{
+	cft_run_resume_qos(test, false);
+}
+
+static void cft_test_resume_after_rollback(struct kunit *test)
+{
+	/* Failed driver suspend already restarted the sampler before sleep. */
+	cft_run_resume_qos(test, true);
 }
 
 /* A cooling request made with no online CPUs must bind on return. */
@@ -6052,6 +6066,7 @@ static struct kunit_case apple_soc_cpufreq_policy_test_cases[] = {
 	KUNIT_CASE(cft_test_thermal_owner_offline),
 	KUNIT_CASE(cft_test_cooling_offline),
 	KUNIT_CASE(cft_test_resume_qos),
+	KUNIT_CASE(cft_test_resume_after_rollback),
 	KUNIT_CASE(cft_test_verify_policy_ceiling_drop),
 	KUNIT_CASE(cft_test_verify_policy_cap_lift),
 	KUNIT_CASE(cft_test_fast_switch_reconcile_race),
