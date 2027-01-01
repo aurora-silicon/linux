@@ -849,9 +849,46 @@ static void isp_test_t8103_capture_controls(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_isp_has_live_ctrls(isp));
 }
 
+static void isp_test_t6031_capture_controls(struct kunit *test)
+{
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->hw = &apple_isp_hw_t6031;
+	KUNIT_EXPECT_EQ(test, isp->hw->meta_size, (u32)ISP_META_SIZE_T6031);
+	KUNIT_EXPECT_TRUE(test, isp->hw->meta_exposure);
+	KUNIT_EXPECT_TRUE(test, apple_isp_has_power_line_freq(isp));
+	KUNIT_EXPECT_TRUE(test, apple_isp_has_sharpness(isp));
+	KUNIT_EXPECT_TRUE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_TRUE(test, apple_isp_has_live_ctrls(isp));
+
+	/* T8122, T6030, and T6020 keep their existing control flags until verified. */
+	isp->hw = &apple_isp_hw_t8122;
+	KUNIT_EXPECT_TRUE(test, isp->hw->meta_exposure);
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_power_line_freq(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_sharpness(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_live_ctrls(isp));
+
+	isp->hw = &apple_isp_hw_t6030;
+	KUNIT_EXPECT_TRUE(test, isp->hw->meta_exposure);
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_power_line_freq(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_sharpness(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_live_ctrls(isp));
+
+	isp->hw = &apple_isp_hw_t6020;
+	KUNIT_EXPECT_FALSE(test, isp->hw->meta_exposure);
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_power_line_freq(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_sharpness(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_ae_bias(isp));
+	KUNIT_EXPECT_FALSE(test, apple_isp_has_live_ctrls(isp));
+}
+
 static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_t8103_capture_controls),
 	KUNIT_CASE(isp_test_t6050_capture_modes),
+	KUNIT_CASE(isp_test_t6031_capture_controls),
 	KUNIT_CASE(isp_test_firmware_lifetime),
 	KUNIT_CASE(isp_test_sensor_sysfs),
 	KUNIT_CASE(isp_test_pm_refused_sleep),
