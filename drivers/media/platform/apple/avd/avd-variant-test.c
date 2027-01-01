@@ -32,6 +32,29 @@ static void avd_t8112_of_variant(struct kunit *test)
 			(u32)(AVD_CAPABILITY_H264 | AVD_CAPABILITY_HEVC | AVD_CAPABILITY_VP9));
 }
 
+static void avd_t8132_of_variant(struct kunit *test)
+{
+	static const char compatible[] = "apple,t8132-avd";
+	struct property prop = {
+		.name = "compatible",
+		.length = sizeof(compatible),
+		.value = (void *)compatible,
+	};
+	struct device_node node = { .properties = &prop };
+	const struct of_device_id *match;
+	const struct avd_variant *variant;
+
+	match = of_match_node(avd_of_match, &node);
+	KUNIT_ASSERT_NOT_NULL(test, match);
+	variant = match->data;
+	KUNIT_ASSERT_NOT_NULL(test, variant);
+
+	KUNIT_EXPECT_STREQ(test, variant->fw_name, "apple/avd-fw-v5-t1.bin");
+	KUNIT_EXPECT_NULL(test, variant->fw_name_fallback);
+	KUNIT_EXPECT_EQ(test, variant->fifo_slots, 15U);
+	KUNIT_EXPECT_TRUE(test, variant->interchange);
+}
+
 static void avd_dma_mask_open_lsr(struct kunit *test)
 {
 	struct iommu_domain dart32 = {
@@ -121,21 +144,29 @@ static void avd_dma_mask_apple_backend(struct kunit *test)
 			.force_aperture = false,
 		},
 	};
+	struct avd_apple_hw hw_unset = {};
 	struct avd_apple_hw hw_narrow = { .dma_addr_bits = 39 };
 	struct avd_apple_hw hw_wide = { .dma_addr_bits = 48 };
 	struct avd_apple_hw hw_invalid = { .dma_addr_bits = 65 };
+	struct avd_variant var_unset = { .apple = &hw_unset };
 	struct avd_variant var_narrow = { .apple = &hw_narrow };
 	struct avd_variant var_wide = { .apple = &hw_wide };
 	struct avd_variant var_invalid = { .apple = &hw_invalid };
 
-	/* Borage has no narrower wire limit; it derives 42 bits from dart-avd0. */
+	/* T6040/T6041 native transport declares its 42-bit wire IOVA width. */
 	KUNIT_EXPECT_EQ(test, avd_dma_mask(&avd_t6040_variant, true, &dart42),
 			DMA_BIT_MASK(42));
 	KUNIT_EXPECT_EQ(test, avd_dma_mask(&avd_t6041_variant, true, &dart42),
 			DMA_BIT_MASK(42));
-	/* Never guess a width when neither the protocol nor the IOMMU gives one. */
-	KUNIT_EXPECT_EQ(test, avd_dma_mask(&avd_t6040_variant, true, NULL), 0ULL);
+	KUNIT_EXPECT_EQ(test, avd_dma_mask(&avd_t6040_variant, true, NULL),
+			DMA_BIT_MASK(42));
 	KUNIT_EXPECT_EQ(test, avd_dma_mask(&avd_t6040_variant, true, &no_aperture),
+			DMA_BIT_MASK(42));
+	/* Without a protocol width, derive from DART and never guess without one. */
+	KUNIT_EXPECT_EQ(test, avd_dma_mask(&var_unset, true, &dart42),
+			DMA_BIT_MASK(42));
+	KUNIT_EXPECT_EQ(test, avd_dma_mask(&var_unset, true, NULL), 0ULL);
+	KUNIT_EXPECT_EQ(test, avd_dma_mask(&var_unset, true, &no_aperture),
 			0ULL);
 	/* Explicit protocol width narrows against DART aperture and rejects >64. */
 	KUNIT_EXPECT_EQ(test, avd_dma_mask(&var_narrow, true, &dart42),
@@ -240,18 +271,98 @@ static void avd_interchange_variants(struct kunit *test)
 
 	KUNIT_EXPECT_TRUE(test, avd_t8122_variant.interchange);
 	KUNIT_EXPECT_TRUE(test, avd_t8142_variant.interchange);
-	KUNIT_EXPECT_FALSE(test, avd_t8103_variant.interchange);
+	KUNIT_EXPECT_TRUE(test, avd_t8103_variant.interchange);
 	KUNIT_EXPECT_FALSE(test, avd_t8112_variant.interchange);
 	KUNIT_EXPECT_TRUE(test, avd_t8132_variant.interchange);
 }
 
+static void avd_t8103_interchange_lsr(struct kunit *test)
+{
+	static const char compatible[] = "apple,t8103-avd";
+	static const struct {
+		u32 w, h, depth;
+	} cases[] = {
+		{ 96, 64, 8 },
+		{ 96, 64, 10 },
+		{ 640, 368, 8 },
+		{ 640, 368, 10 },
+		{ 1920, 1088, 8 },
+		{ 1920, 1088, 10 },
+		{ 3840, 2160, 8 },
+		{ 3840, 2160, 10 },
+	};
+	struct property prop = {
+		.name = "compatible",
+		.length = sizeof(compatible),
+		.value = (void *)compatible,
+	};
+	struct device_node node = { .properties = &prop };
+	const struct of_device_id *match;
+	const struct avd_variant *variant;
+	struct avd_segment *seg;
+	struct avd_dev *dev;
+	struct avd_ctx *ctx;
+	dma_addr_t base = 0x10000000ULL;
+	unsigned int i, j;
+
+	match = of_match_node(avd_of_match, &node);
+	KUNIT_ASSERT_NOT_NULL(test, match);
+	variant = match->data;
+	KUNIT_ASSERT_PTR_EQ(test, variant, &avd_t8103_variant);
+	KUNIT_EXPECT_TRUE(test, variant->interchange);
+	KUNIT_EXPECT_STREQ(test, variant->fw_name, "apple/avd-fw-v2-t0.bin");
+	KUNIT_EXPECT_EQ(test, variant->revision, 3);
+	KUNIT_EXPECT_EQ(test, variant->quirks,
+			(u32)(AVD_QUIRK_LSR | AVD_QUIRK_NO_PIPE_STATE));
+
+	seg = kunit_kzalloc(test, sizeof(*seg), GFP_KERNEL);
+	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, seg);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dev->variant = variant;
+	ctx->dev = dev;
+	ctx->job.segments = seg;
+	ctx->job.max = 1;
+
+	/*
+	 * T8103 encodes compressed-plane addresses as (addr + offset) >> 7.
+	 * Every fill_ix_comp() region must stay 128-byte aligned so LSR
+	 * shifting never truncates an Interchange plane or metadata offset.
+	 */
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct avd_comp comp = {};
+
+		fill_ix_comp(&comp, cases[i].depth, cases[i].w, cases[i].h);
+		KUNIT_EXPECT_EQ(test, comp.start_offset, (size_t)0);
+		KUNIT_EXPECT_TRUE(test, IS_ALIGNED(comp.size,
+						   BIT(AVD_LSR_COMP_ADDR_SHIFT)));
+		ctx->job.overflow = false;
+		seg->num = 0;
+		push_comp(ctx, base, comp.offsets);
+		KUNIT_EXPECT_FALSE(test, ctx->job.overflow);
+		KUNIT_EXPECT_EQ(test, seg->num, 4U);
+		for (j = 0; j < 4; j++) {
+			KUNIT_EXPECT_TRUE(test,
+					  IS_ALIGNED(comp.offsets[j],
+						     BIT(AVD_LSR_COMP_ADDR_SHIFT)));
+			KUNIT_EXPECT_EQ(test, seg->instructions[j],
+					(u32)((base + comp.offsets[j]) >>
+					      AVD_LSR_COMP_ADDR_SHIFT));
+		}
+	}
+}
+
 static struct kunit_case avd_variant_cases[] = {
 	KUNIT_CASE(avd_t8112_of_variant),
+	KUNIT_CASE(avd_t8132_of_variant),
 	KUNIT_CASE(avd_dma_mask_open_lsr),
 	KUNIT_CASE(avd_dma_mask_open_non_lsr),
 	KUNIT_CASE(avd_dma_mask_apple_backend),
 	KUNIT_CASE(avd_inst_addressability),
 	KUNIT_CASE(avd_interchange_variants),
+	KUNIT_CASE(avd_t8103_interchange_lsr),
 	{}
 };
 

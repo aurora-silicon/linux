@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""Exercise production bootarg patching and the per-SoC nCal choice with synthetic MMIO."""
+"""Exercise bootarg patching, nCal selection and cold-resume region storage."""
 import argparse
 import os
 from pathlib import Path
@@ -33,6 +33,9 @@ impl IoSlice<'_>{
  fn copy_from_slice(&self,v:&[u8]){self.dev.bytes.borrow_mut()[self.start..self.end].copy_from_slice(v);}
 }
 macro_rules! io_project {($io:ident,[try: $start:ident .. $($end:tt)*])=>{IoSlice{dev:$io.dev,start:$start,end:$($end)*}};}
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering as CoreOrd};
+const E2BIG: i32 = -7;
+FW_STORAGE
 struct Aop;
 impl Aop { METHOD }
 fn fixture(offset:usize,table:&[u8])->Device{
@@ -45,7 +48,25 @@ fn patch_with(dev:&Device,patches:&[(u32,Option<u64>)])->Result{Aop.patch_bootar
 fn has_ed0p(dev:&Device)->Result<bool>{Aop::bootargs_has_ed0p(&Mmio{dev,_p:PhantomData::<Region<AOP_MMIO_SIZE>>},true)}
 fn from_fourcc(b:&[u8;4])->u32{u32::from_le_bytes(*b)}
 CONFIGS
+fn check_resume_regions() {
+    // T8132 has 18 entries including MMIO windows. Check the tail as well
+    // as the published length, then replace the set on a second resume.
+    for count in [18, FW_SET_MAX, 8] {
+        let regions: Vec<_> = (0..count as u64).map(|i| (i, count as u64, i + 2)).collect();
+        assert_eq!(Aop::fw_set_store(&regions), Ok(()));
+        assert_eq!(FW_CUR_LEN.load(CoreOrd::Acquire), count as i32);
+        for (slot, &(phys, iova, size)) in FW_CUR.iter().zip(&regions) {
+            assert_eq!(slot.each_ref().map(|v| v.load(CoreOrd::Relaxed)), [phys, iova, size]);
+        }
+    }
+    let oversized = vec![(99, 99, 99); FW_SET_MAX + 1];
+    assert_eq!(Aop::fw_set_store(&oversized), Err(E2BIG));
+    assert_eq!(FW_CUR_LEN.load(CoreOrd::Acquire), 8);
+    assert_eq!(FW_CUR[0][0].load(CoreOrd::Relaxed), 0);
+}
 fn main(){
+ check_resume_regions();
+ println!("PASS cold-resume region storage, replacement and overflow refusal");
  let table:[u8;24]=[1,0,0,0,4,0,0,0,0,0,0,0,2,0,0,0,4,0,0,0,0,0,0,0];
  for offset in 32..36 {for word in [false,true] {
   let d=fixture(offset,&table);let mut expected=d.bytes.borrow().clone();expected[offset+8..offset+12].copy_from_slice(&0x12345678u32.to_le_bytes());expected[offset+20..offset+24].copy_from_slice(&0x87654321u32.to_le_bytes());
@@ -64,10 +85,10 @@ fn main(){
  let d=fixture(32,&table);let mut expected=d.bytes.borrow().clone();expected[32+8..32+12].copy_from_slice(&0x12345678u32.to_le_bytes());
  let fw=0x0badf00du32;d.bytes.borrow_mut()[32+20..32+24].copy_from_slice(&fw.to_le_bytes());expected[32+20..32+24].copy_from_slice(&fw.to_le_bytes());
  assert_eq!(patch_with(&d,&[(1,Some(0x12345678)),(2,None)]),Ok(()));assert_eq!(*d.bytes.borrow(),expected,"None overwrote the firmware value");
- // Per-SoC nCal: T8112 and T6000 keep the image value, T6040/T8132 write 1, the others write 0.
+ // Per-SoC nCal: T8112, T6000 and T6020 keep the image value, T6040/T8132/T8122 write 1, the others write 0.
  let ncal=from_fourcc(b"nCal");
- for (name,cfg,want) in [("T8103",&HW_CFG_T8103,None),("T8112",&HW_CFG_T8112,Some(1u32)),("T6000",&HW_CFG_T6000,Some(1)),("T6020",&HW_CFG_T6020,None),("T6040",&HW_CFG_T6040,None),("T8132",&HW_CFG_T8132,None),("T8122",&HW_CFG_T8122,None),("T8140",&HW_CFG_T8140,None)] {
-  let expect=match name {"T8112"|"T6000"=>None,"T6040"|"T8132"|"T8122"=>Some(1u64),_=>Some(0u64)};
+ for (name,cfg,want) in [("T8103",&HW_CFG_T8103,None),("T8112",&HW_CFG_T8112,Some(1u32)),("T6000",&HW_CFG_T6000,Some(1)),("T6020",&HW_CFG_T6020,Some(1)),("T6040",&HW_CFG_T6040,None),("T8132",&HW_CFG_T8132,None),("T8122",&HW_CFG_T8122,None),("T8140",&HW_CFG_T8140,None)] {
+  let expect=match name {"T8112"|"T6000"|"T6020"=>None,"T6040"|"T8132"|"T8122"=>Some(1u64),_=>Some(0u64)};
   assert_eq!(cfg.ncal,expect,"{} nCal choice",name);
   let mut t=[0u8;12];t[0..4].copy_from_slice(&ncal.to_le_bytes());t[4..8].copy_from_slice(&4u32.to_le_bytes());t[8..12].copy_from_slice(&1u32.to_le_bytes());
   let d=fixture(32,&t);assert_eq!(patch_with(&d,&[(ncal,cfg.ncal)]),Ok(()));
@@ -185,9 +206,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[2] / 'drivers/soc/apple/aop.rs')
     args = parser.parse_args()
-    production = method(args.source.read_text())
+    source = args.source.read_text()
+    production = method(source) + '\n' + extract_fn(source, '    fn fw_set_store(')
+    start = source.index('const FW_SET_MAX:')
+    storage = source[start:source.index('\n\n', source.index('static FW_CUR:', start))]
     macros = ''.join('macro_rules! ' + name + ' {($($t:tt)*)=>{()};}\n' for name in ['dev_info', 'dev_err'] if name + '!' in production)
     code = HARNESS.replace('METHOD', production).replace('CONFIGS', configs(args.source.read_text())).replace('struct Aop;', macros + 'struct Aop;')
+    code = code.replace("FW_STORAGE", storage)
     with tempfile.TemporaryDirectory(prefix='aop-bootargs-') as tmp:
         p = Path(tmp) / 'test.rs'
         binary = p.with_suffix('')
@@ -218,7 +243,7 @@ def main():
         result = compile_run(rustc, p, binary, bad)
         assert result.returncode != 0 and 'absent ED0p reported present' in result.stderr, result.stderr
         print('PASS negative control: bootargs_has_ed0p unconditionally true')
-        for soc, val in (('T8112', 'Some(0)'), ('T6040', 'Some(0)'), ('T6000', 'Some(1)')):
+        for soc, val in (('T8112', 'Some(0)'), ('T6020', 'Some(0)'), ('T6040', 'Some(0)'), ('T6000', 'Some(1)')):
             start = code.index('const HW_CFG_%s: AopHwConfig' % soc)
             at = code.index('    ncal: ', start)
             line_end = code.index('\n', at)

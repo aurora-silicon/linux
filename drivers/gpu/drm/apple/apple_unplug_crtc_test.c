@@ -43,7 +43,7 @@ static const struct drm_mode_config_funcs unplug_test_mode_config_funcs = {
 };
 
 static const struct drm_crtc_funcs unplug_test_crtc_funcs = {
-	.reset			= drm_atomic_helper_crtc_reset,
+	.atomic_create_state	= drm_atomic_helper_crtc_create_state,
 	.atomic_duplicate_state	= drm_atomic_helper_crtc_duplicate_state,
 	.atomic_destroy_state	= drm_atomic_helper_crtc_destroy_state,
 };
@@ -52,9 +52,9 @@ static const struct drm_crtc_helper_funcs unplug_test_crtc_helpers = {
 };
 
 static const struct drm_connector_funcs unplug_test_connector_funcs = {
-	.reset			= drm_atomic_helper_connector_reset,
-	.atomic_duplicate_state	= drm_atomic_helper_connector_duplicate_state,
-	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
+	.reset			= apple_test_connector_reset,
+	.atomic_duplicate_state	= apple_test_connector_duplicate_state,
+	.atomic_destroy_state	= apple_test_connector_destroy_state,
 };
 
 static void unplug_test_teardown(void *data)

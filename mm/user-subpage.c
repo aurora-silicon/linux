@@ -17,6 +17,9 @@
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
+#ifdef CONFIG_MM_SUBPAGE_PMD
+#include <asm/pgalloc.h>
+#endif
 
 #include "user-subpage-internal.h"
 #include "internal.h"
@@ -273,6 +276,10 @@ struct mm_subpage_pool {
 	struct list_head owners;
 	struct list_head available;
 	struct mm_subpage_owner *unissued;
+#ifdef CONFIG_MM_SUBPAGE_PMD
+	/* One closed pool per newly faulted block, protected by its PMD lock. */
+	pgtable_t pte_fragment;
+#endif
 	unsigned long backing_pages;
 	unsigned long all_slots;
 	u8 shift;
@@ -457,7 +464,8 @@ struct mm_subpage_pool *mm_subpage_cow_pool_get_charged(struct mm_struct *mm,
 	void *result;
 	int nid;
 
-	if ((vma->vm_flags & (VM_LOCKED | VM_DROPPABLE | VM_SPECIAL)) ||
+	if ((vma->vm_flags & (VM_LOCKED | VM_DROPPABLE | VM_IO |
+			      VM_DONTEXPAND | VM_PFNMAP | VM_MIXEDMAP)) ||
 	    num_online_nodes() != 1 || num_node_state(N_MEMORY) != 1)
 		return NULL;
 #ifdef CONFIG_NUMA
@@ -638,6 +646,43 @@ static void owner_remove(struct mm_subpage_owner *owner)
 	}
 }
 
+static bool try_put_anon_vma_nonfinal(struct anon_vma *anon_vma)
+{
+	return atomic_add_unless(&anon_vma->refcount, -1, 1);
+}
+
+static bool owner_try_release_anon_vmas(struct mm_subpage_owner *owner)
+{
+	bool deferred = false;
+	unsigned int i;
+
+	if (owner->anon_root) {
+		if (try_put_anon_vma_nonfinal(owner->anon_root))
+			owner->anon_root = NULL;
+		else
+			deferred = true;
+	}
+	if (owner->rmap) {
+		bool rmap_deferred = false;
+
+		for (i = 0; i < (PAGE_SIZE >> owner->shift); i++) {
+			if (!owner->rmap[i].root)
+				continue;
+			if (try_put_anon_vma_nonfinal(owner->rmap[i].root))
+				owner->rmap[i].root = NULL;
+			else
+				rmap_deferred = true;
+		}
+		if (!rmap_deferred) {
+			kfree(owner->rmap);
+			owner->rmap = NULL;
+		} else {
+			deferred = true;
+		}
+	}
+	return !deferred;
+}
+
 static void owner_free_rmap(struct mm_subpage_owner *owner)
 {
 	unsigned int i;
@@ -677,8 +722,12 @@ static void owner_free(struct mm_subpage_owner *owner, bool put_folio)
 		/* Last slot reference, or wholly unissued supply. */
 		folio_put(folio);
 	}
-	if (owner->anon_root || owner->rmap) {
-		/* Any final anon-vma put can sleep, including a linear owner's. */
+	/*
+	 * Drop non-final anon_vma references inline without touching any locks.
+	 * Defer to a worker only when an owner holds the final reference whose
+	 * release may acquire anon_vma->rwsem and sleep.
+	 */
+	if (!owner_try_release_anon_vmas(owner)) {
 		INIT_WORK(&owner->free_work, owner_free_work);
 		queue_work(system_dfl_wq, &owner->free_work);
 	} else {
@@ -829,19 +878,29 @@ int mm_subpage_bind_rmap(struct mm_subpage *slot, struct vm_area_struct *vma,
 		struct mm_subpage_rmap *map = &owner->rmap[slot->index];
 
 		if (map->root && map->root != vma->anon_vma->root) {
-			/* A final anon_vma put may sleep; the caller can hold a PTL. */
-			spin_unlock_irqrestore(&pool->lock, flags);
-			retired = owner_kcalloc(owner, 1, sizeof(*retired), gfp);
-			if (!retired)
-				return -ENOMEM;
-			INIT_WORK(&retired->work, subpage_put_retired_root);
-			spin_lock_irqsave(&pool->lock, flags);
-			map = &owner->rmap[slot->index];
-			if (map->root && map->root != vma->anon_vma->root) {
-				retired->root = map->root;
+			if (try_put_anon_vma_nonfinal(map->root)) {
+				map->root = NULL;
 			} else {
-				kfree(retired);
-				retired = NULL;
+				/* A final anon_vma put may sleep; the caller can hold a PTL. */
+				spin_unlock_irqrestore(&pool->lock, flags);
+				retired = owner_kcalloc(owner, 1, sizeof(*retired), gfp);
+				if (!retired)
+					return -ENOMEM;
+				INIT_WORK(&retired->work, subpage_put_retired_root);
+				spin_lock_irqsave(&pool->lock, flags);
+				map = &owner->rmap[slot->index];
+				if (map->root && map->root != vma->anon_vma->root) {
+					if (try_put_anon_vma_nonfinal(map->root)) {
+						map->root = NULL;
+						kfree(retired);
+						retired = NULL;
+					} else {
+						retired->root = map->root;
+					}
+				} else {
+					kfree(retired);
+					retired = NULL;
+				}
 			}
 		}
 		if (map->root != vma->anon_vma->root) {
@@ -971,8 +1030,12 @@ int mm_subpage_move_commit(struct mm_subpage_move *move)
 void mm_subpage_move_finish(struct mm_subpage_move *move)
 {
 	if (move->committed) {
-		if (move->retired)
-			queue_work(system_dfl_wq, &move->retired->work);
+		if (move->retired) {
+			if (try_put_anon_vma_nonfinal(move->retired->root))
+				kfree(move->retired);
+			else
+				queue_work(system_dfl_wq, &move->retired->work);
+		}
 	} else {
 		/* The locked destination VMA still holds this root. */
 		if (move->root_changed)
@@ -1799,6 +1862,54 @@ undo:
 	mm_subpage_migrate_finish(src);
 	return ret;
 }
+
+#ifdef CONFIG_MM_SUBPAGE_PMD
+void mm_subpage_deposit(struct mm_subpage_owner *first, pgtable_t table)
+{
+	VM_WARN_ON_ONCE(!first->pool->closed || first->pool->pte_fragment);
+	first->pool->pte_fragment = table;
+}
+
+/*
+ * Only ever installed on an empty PMD. The block starts young, writable
+ * and dirty. Before any permission or ownership change, expose the same
+ * PTEs that were accounted at fault time. Access aging may conservatively
+ * leave the PTEs young. No allocation, refcount change or rmap conversion.
+ */
+void __split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
+			 unsigned long addr)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	spinlock_t *ptl = pmd_lock(mm, pmd);
+	pmd_t old = pmdp_get(pmd);
+	struct mm_subpage_ext *subext;
+	struct mm_subpage_owner *owner;
+	struct page_ext *ext;
+	pgtable_t table;
+
+	if (!pmd_trans_huge(old))
+		goto out;
+	addr &= pmd_mask_mm(mm);
+	/* pmd_pfn() rounds down to the native block size. */
+	ext = subpage_ext_get(pmd_page(old));
+	subext = page_ext_data(ext, &mm_subpage_ext_ops);
+	owner = rcu_dereference(subext->owner);
+	table = owner->pool->pte_fragment;
+	VM_WARN_ON_ONCE(!table);
+	owner->pool->pte_fragment = NULL;
+	page_ext_put(ext);
+
+	/* Present-invalid keeps racing faults from installing a new table. */
+	set_pmd(pmd, pmd_mkinvalid(old));
+	flush_pmd_tlb_range(vma, addr, addr + pmd_size_mm(mm));
+	/* Pair with lockless table walks, as in pmd_install(). */
+	smp_wmb();
+	pmd_populate(mm, pmd, table);
+	count_vm_event(THP_SPLIT_PMD);
+out:
+	spin_unlock(ptl);
+}
+#endif
 
 unsigned int mm_subpage_contpte_order(const struct mm_struct *mm)
 {

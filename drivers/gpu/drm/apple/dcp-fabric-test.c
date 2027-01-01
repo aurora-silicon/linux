@@ -9,8 +9,28 @@
 #include "dcp-fabric-core.h"
 #include "dcp-fabric-effects.h"
 #include "dcp-hdmi.h"
+#include "dcp-peer-v27.h"
 #include "dcp-fabric-session.h"
 #include "dcp-relink.h"
+
+static void fabric_dptx_phy_test(struct kunit *test)
+{
+	struct phy *fixed = kunit_kzalloc(test, 1, GFP_KERNEL);
+	struct phy *route = kunit_kzalloc(test, 1, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, fixed);
+	KUNIT_ASSERT_NOT_NULL(test, route);
+
+	/* HDMI, lend the pipe to a rear port, then take it back. */
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_dptx_phy(fixed, fixed, false), fixed);
+	KUNIT_EXPECT_NULL(test, dcp_fabric_dptx_phy(route, fixed, false));
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_dptx_phy(fixed, fixed, false), fixed);
+
+	/* A mux-driven fixed PHY, a Type-C-only pipe and no link. */
+	KUNIT_EXPECT_NULL(test, dcp_fabric_dptx_phy(fixed, fixed, true));
+	KUNIT_EXPECT_NULL(test, dcp_fabric_dptx_phy(route, NULL, false));
+	KUNIT_EXPECT_NULL(test, dcp_fabric_dptx_phy(NULL, NULL, false));
+}
 
 struct fabric_fixture {
 	struct dcp_fabric_pipeline pipeline[2];
@@ -1083,6 +1103,7 @@ enum fabric_fake_effect {
 };
 
 struct fabric_fake {
+	bool released_low;
 	struct kunit *test;
 	struct fabric_fixture f;
 	struct dcp_fabric_presence presence;
@@ -1121,11 +1142,6 @@ static bool fabric_fake_keep_order(void *ctx)
 	struct fabric_fake *f = ctx;
 
 	return dcp_fabric_keep_order(f->f.policy.dual_stream, true, f->frozen);
-}
-
-static bool fabric_fake_dual(void *ctx)
-{
-	return ((struct fabric_fake *)ctx)->f.policy.dual_stream;
 }
 
 static int fabric_fake_hpd(void *ctx)
@@ -1183,18 +1199,18 @@ static void fabric_fake_connect(void *ctx)
 	fabric_fake_trace(ctx, FX_CONNECT_FIXED);
 }
 
-static void fabric_fake_select_connect(void *ctx)
+static bool fabric_fake_select_connect(void *ctx)
 {
 	struct fabric_fake *f = ctx;
 
 	if (!dcp_fabric_run_fixed(true, f->borrowed, true, &fabric_fake_fixed_ops, f))
 		fabric_fake_connect(f);
+	return f->released_low;
 }
 
 static const struct dcp_fabric_hdmi_ops fabric_fake_hdmi_ops = {
 	.borrowed = fabric_fake_borrowed,
 	.keep_order = fabric_fake_keep_order,
-	.dual_stream = fabric_fake_dual,
 	.read_hpd = fabric_fake_hpd,
 	.wait = fabric_fake_wait,
 	.rebalance = fabric_fake_rebalance,
@@ -1489,6 +1505,24 @@ static const struct dcp_fabric_rebalance_ops fabric_fake_rebalance_ops = {
 	.activate = fabric_fake_activate_one,
 };
 
+static void fabric_released_low_test(struct kunit *test)
+{
+	struct fabric_fake f;
+
+	fabric_fake_init(&f, test, false);
+	f.levels[0] = f.levels[1] = 1;
+	f.released_low = true;
+	KUNIT_EXPECT_EQ(test, dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true), 0);
+	KUNIT_ASSERT_EQ(test, f.count, 4U);
+	f.reads = 0;
+	KUNIT_EXPECT_EQ(test, dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, false), 1);
+	KUNIT_ASSERT_EQ(test, f.count, 8U);
+	f.reads = 0;
+	f.released_low = false;
+	KUNIT_EXPECT_EQ(test, dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true), 1);
+	KUNIT_ASSERT_EQ(test, f.count, 12U);
+}
+
 static void fabric_effect_s8_test(struct kunit *test)
 {
 	struct fabric_fake f;
@@ -1497,14 +1531,14 @@ static void fabric_effect_s8_test(struct kunit *test)
 	f.borrowed = true;
 	f.frozen = true;
 	f.levels[0] = 1;
-	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f);
+	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true);
 	KUNIT_ASSERT_EQ(test, f.count, 1U);
 	KUNIT_EXPECT_EQ(test, f.trace[0], FX_WAITING);
 	/* When the direct route leaves, the same handler restores and connects. */
 	f.borrowed = false;
 	f.reads = 0;
 	f.levels[1] = 1;
-	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f);
+	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true);
 	KUNIT_ASSERT_EQ(test, f.count, 5U);
 	KUNIT_EXPECT_EQ(test, f.trace[1], FX_WAIT);
 	KUNIT_EXPECT_EQ(test, f.trace[2], FX_RESTORE_PHY);
@@ -1520,23 +1554,29 @@ static void fabric_effect_s32_test(struct kunit *test)
 	f.borrowed = true;
 	f.levels[0] = 1;
 	f.levels[1] = 1;
-	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f);
+	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true);
 	KUNIT_ASSERT_EQ(test, f.count, 2U);
 	KUNIT_EXPECT_EQ(test, f.trace[0], FX_WAIT);
 	KUNIT_EXPECT_EQ(test, f.trace[1], FX_REBALANCE);
 	KUNIT_EXPECT_EQ(test, f.wait_ms, 500U);
-	/* The post-debounce level and compositor gate both suppress reclaim. */
+	/* The post-debounce level suppresses rebalance; once frozen, HDMI reclaims/waits. */
 	f.count = 0;
 	f.reads = 0;
 	f.wait_ms = 0;
 	f.levels[1] = 0;
-	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f);
+	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true);
 	KUNIT_ASSERT_EQ(test, f.count, 1U);
 	KUNIT_EXPECT_EQ(test, f.trace[0], FX_WAIT);
 	f.count = 0;
 	f.reads = 0;
 	f.frozen = true;
-	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f);
+	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true);
+	KUNIT_ASSERT_EQ(test, f.count, 1U);
+	KUNIT_EXPECT_EQ(test, f.trace[0], FX_WAITING);
+	f.count = 0;
+	f.reads = 0;
+	f.levels[0] = 0;
+	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true);
 	KUNIT_EXPECT_EQ(test, f.count, 0U);
 }
 
@@ -1961,7 +2001,7 @@ static void fabric_t6030_dual_policy_test(struct kunit *test)
 	f.borrowed = f.f.pipeline[0].owned;
 	f.frozen = true;
 	f.levels[0] = f.levels[1] = 1;
-	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f);
+	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true);
 	KUNIT_ASSERT_EQ(test, f.count, 4U);
 	KUNIT_EXPECT_EQ(test, f.trace[3], FX_CONNECT_FIXED);
 	/* HDMI owns one processor; the other still takes the first tunnel. */
@@ -1974,17 +2014,29 @@ static void fabric_t6030_dual_policy_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, fabric_tunnel(&f.f, 0, 1), 0);
 	KUNIT_EXPECT_PTR_EQ(test, f.f.port[0].owner[1], &f.f.route[0][0]);
 	/* Both encoders expose candidates, then narrow to the actual owner. */
-	mask = dcp_fabric_port_crtc_mask(true, false, false, 0, BIT(1));
-	mask = dcp_fabric_port_crtc_mask(true, false, true, mask, BIT(2));
+	mask = dcp_fabric_port_crtc_mask(true, false, BIT(1) | BIT(2), BIT(2), ~0U);
 	KUNIT_EXPECT_EQ(test, mask, (u32)(BIT(1) | BIT(2)));
 	KUNIT_EXPECT_EQ(test, dcp_fabric_connector_mask(false, true, true, 1, mask), (u32)BIT(1));
 	KUNIT_EXPECT_EQ(test, dcp_fabric_connector_mask(false, true, true, 2, mask), (u32)BIT(2));
 	/* Ordered M2 secondary connectors retain the Type-C-only processor. */
-	mask = dcp_fabric_port_crtc_mask(true, true, false, 0, BIT(1));
-	mask = dcp_fabric_port_crtc_mask(true, true, true, mask, BIT(2));
+	mask = dcp_fabric_port_crtc_mask(true, true, BIT(1) | BIT(2), BIT(2), ~0U);
 	KUNIT_EXPECT_EQ(test, mask, (u32)BIT(2));
-	mask = dcp_fabric_port_crtc_mask(false, true, false, mask, BIT(1));
+	mask = dcp_fabric_port_crtc_mask(false, true, BIT(1) | BIT(2), BIT(2), ~0U);
 	KUNIT_EXPECT_EQ(test, mask, (u32)(BIT(1) | BIT(2)));
+	/* Every Type-C-only pipeline the second stream reaches, and only those. */
+	mask = dcp_fabric_port_crtc_mask(true, true, BIT(1) | BIT(2) | BIT(3),
+					 BIT(2) | BIT(3), ~0U);
+	KUNIT_EXPECT_EQ(test, mask, (u32)(BIT(2) | BIT(3)));
+	mask = dcp_fabric_port_crtc_mask(true, true, BIT(1) | BIT(2), BIT(1) | BIT(2), ~0U);
+	KUNIT_EXPECT_EQ(test, mask, (u32)(BIT(1) | BIT(2)));
+	mask = dcp_fabric_port_crtc_mask(true, true, BIT(1) | BIT(2), BIT(1) | BIT(2), BIT(2));
+	KUNIT_EXPECT_EQ(test, mask, (u32)BIT(2));
+	/* None reached: the Type-C-only set; none Type-C only leaves it none. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_port_crtc_mask(true, true, BIT(1), BIT(1), 0),
+			(u32)BIT(1));
+	KUNIT_EXPECT_EQ(test, dcp_fabric_port_crtc_mask(true, true, BIT(1), 0, ~0U), 0U);
+	/* Routed, a connector is offered the CRTC driving it alone. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_routed_crtc_mask(2), (u32)BIT(2));
 }
 
 static void fabric_t6030_clock_header_parity_test(struct kunit *test)
@@ -2086,6 +2138,91 @@ static void fabric_t6030_plan_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, f.plan[1].target[0], NULL);
 	dcp_fabric_plan(f.pipeline, f.port, &f.port[0], 1);
 	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[1], NULL);
+}
+
+/*
+ * The hybrid is the highest CRTC and a dock's second stream is offered only
+ * the first one (J316c: CRTC 1 is Type-C only, CRTC 2 the hybrid).
+ */
+static void fabric_hybrid_last_init(struct fabric_fixture *f)
+{
+	unsigned int p;
+
+	fabric_init(f, true);
+	f->pipeline[0].has_fixed = false;
+	f->pipeline[1].has_fixed = true;
+	for (p = 0; p < 3; p++)
+		f->port[p].candidate_crtcs[1] = BIT(1);
+}
+
+static void fabric_hybrid_last_seat(struct fabric_fixture *f, unsigned int p,
+				    unsigned int r)
+{
+	f->route[p][r].tunnel = true;
+	f->pipeline[r].owned = true;
+	f->pipeline[r].tunnel_held = true;
+	f->port[p].owner[0] = &f->route[p][r];
+}
+
+/*
+ * Before a compositor owns the display the plan pairs a dock's streams. The
+ * first stream leaves the second stream's only pipeline free and takes the
+ * hybrid, so the second gets one whenever it is decided, as the candidate
+ * search does under a compositor.
+ */
+static void fabric_dock_hybrid_last_plan_test(struct kunit *test)
+{
+	struct fabric_fixture f;
+	int error;
+
+	fabric_hybrid_last_init(&f);
+	dcp_fabric_plan(f.pipeline, f.port, &f.port[0], 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[0], &f.route[0][1]);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    dcp_fabric_tunnel_candidate(&f.port[0], &f.policy,
+							f.plan[0].target[0], true,
+							0, true, &error),
+			    &f.route[0][1]);
+
+	/* the first stream is up on the hybrid: the second finds its pipeline */
+	fabric_hybrid_last_seat(&f, 0, 1);
+	dcp_fabric_plan(f.pipeline, f.port, &f.port[0], 1);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[0], &f.route[0][1]);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[1], &f.route[0][0]);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    dcp_fabric_tunnel_candidate(&f.port[0], &f.policy, NULL,
+							false, 1, true, &error),
+			    &f.route[0][0]);
+
+	/* HDMI holds the hybrid: the first stream takes the other after all */
+	fabric_hybrid_last_init(&f);
+	f.pipeline[1].fixed_busy = true;
+	dcp_fabric_plan(f.pipeline, f.port, &f.port[0], 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[0], &f.route[0][0]);
+
+	/* a tunnel that sits there already stays, a direct display takes the hybrid */
+	fabric_hybrid_last_init(&f);
+	fabric_hybrid_last_seat(&f, 0, 0);
+	f.port[1].wanted = true;
+	f.port[1].hpd = true;
+	dcp_fabric_plan(f.pipeline, f.port, NULL, 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[0], &f.route[0][0]);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[1].target[0], &f.route[1][1]);
+	KUNIT_EXPECT_FALSE(test, f.plan[1].dark);
+
+	/* a second dock's first stream: the hybrid is taken, it gets the other */
+	fabric_hybrid_last_init(&f);
+	fabric_hybrid_last_seat(&f, 0, 1);
+	dcp_fabric_plan(f.pipeline, f.port, &f.port[1], 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[0], &f.route[0][1]);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[1].target[0], &f.route[1][0]);
+
+	/* a direct display alone still takes the lowest CRTC */
+	fabric_hybrid_last_init(&f);
+	f.port[1].wanted = true;
+	f.port[1].hpd = true;
+	dcp_fabric_plan(f.pipeline, f.port, NULL, 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[1].target[0], &f.route[1][0]);
 }
 
 /* T6050: each pipeline takes one DP IN, so DP IN 2 and 3 own slots of their own. */
@@ -2288,6 +2425,167 @@ static void fabric_tunnel_only_first_test(struct kunit *test)
 			    dcp_fabric_tunnel_candidate(&port, &policy, NULL,
 							false, 0, true, &error),
 			    &route[0]);
+}
+
+/*
+ * J775d's rear ports: four pipelines, any port on any of them. Two of them help
+ * the other two drive displays too fast for one engine.
+ */
+static void fabric_lent_test(struct kunit *test)
+{
+	struct dcp_fabric_pipeline pipeline[4] = {};
+	struct dcp_fabric_route route[4] = {};
+	struct dcp_fabric_port port = {};
+	struct dcp_fabric_policy policy = {};
+	unsigned int i;
+	int error;
+
+	for (i = 0; i < 4; i++) {
+		pipeline[i].bound = true;
+		pipeline[i].services_ready = true;
+		pipeline[i].crtc_index = i;
+		route[i].pipeline = &pipeline[i];
+		if (i < 3)
+			route[i].next = &route[i + 1];
+	}
+	port.routes = &route[0];
+	port.candidate_crtcs[0] = GENMASK(3, 0);
+	port.candidate_crtcs[1] = GENMASK(3, 0);
+
+	/* One fast display: the next one takes a free pipeline, not the lent one. */
+	pipeline[0].owned = true;
+	pipeline[3].lent = true;
+	pipeline[3].lent_active = true;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), &route[1]);
+	/* not even as the port's last pipeline */
+	port.preferred = &route[3];
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), &route[1]);
+	port.preferred = NULL;
+
+	/* Two of them: a third display finds nothing free. */
+	pipeline[1].owned = true;
+	pipeline[2].lent = true;
+	pipeline[2].lent_active = true;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), NULL);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    dcp_fabric_tunnel_candidate(&port, &policy, NULL, false, 0,
+							true, &error), NULL);
+	KUNIT_EXPECT_EQ(test, error, -EBUSY);
+
+	/* It asks for a lent one, first for one that shows no fast mode now. */
+	policy.recall = true;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), &route[2]);
+	pipeline[3].lent_active = false;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), &route[3]);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    dcp_fabric_tunnel_candidate(&port, &policy, NULL, false, 0,
+							true, &error), &route[3]);
+	KUNIT_EXPECT_EQ(test, error, 0);
+
+	/* A pipeline with a display of its own is never asked for. */
+	for (i = 2; i < 4; i++) {
+		pipeline[i].lent = false;
+		pipeline[i].owned = true;
+	}
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), NULL);
+}
+
+static u32 fabric_peer_pick(u32 primary, u32 idle, u32 routed)
+{
+	u32 best = 0;
+
+	for (u32 i = 1; i <= 4; i++)
+		if ((idle & BIT(i)) && dcp_peer_index_allowed(primary, i) &&
+		    (!best || dcp_peer_preferred(routed & BIT(i), i, routed & BIT(best), best)))
+			best = i;
+	return best;
+}
+
+/* The engine that helps a display, by the firmware's engine numbers 1 to 4. */
+static void fabric_peer_preferred_test(struct kunit *test)
+{
+	u32 all = GENMASK(4, 1);
+
+	/* Every engine has USB-C ports: two fast displays both get a second one. */
+	KUNIT_EXPECT_EQ(test, fabric_peer_pick(1, all & ~BIT(1), all), 4);
+	KUNIT_EXPECT_EQ(test, fabric_peer_pick(2, BIT(3), all), 3);
+	/* The last engine has none above it. */
+	KUNIT_EXPECT_EQ(test, fabric_peer_pick(4, all & ~BIT(4), all), 0);
+
+	/* Engines 2 and 4 without ports come first, the lowest of them, as before. */
+	KUNIT_EXPECT_EQ(test, fabric_peer_pick(1, BIT(2) | BIT(3) | BIT(4),
+					       BIT(1) | BIT(3)), 2);
+	KUNIT_EXPECT_EQ(test, fabric_peer_pick(3, BIT(2) | BIT(4), BIT(1) | BIT(3)), 4);
+	/* ... and one with ports only once they are taken. */
+	KUNIT_EXPECT_EQ(test, fabric_peer_pick(1, BIT(3), BIT(1) | BIT(3)), 3);
+}
+
+/* A lent engine that another display asked for, until it is lent again. */
+static void fabric_peer_recall_test(struct kunit *test)
+{
+	/* The fast mode is still shown on both engines, then no longer. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_recall_step(true, true, true, false, false),
+			DCP_PEER_RECALL_WAIT);
+	KUNIT_EXPECT_EQ(test, dcp_peer_recall_step(true, false, true, false, false),
+			DCP_PEER_RECALL_FREE);
+	/* The other display went before it got the engine. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_recall_step(true, true, false, false, false),
+			DCP_PEER_RECALL_RETURN);
+
+	/* Free, and not taken yet. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_recall_step(false, false, true, false, false),
+			DCP_PEER_RECALL_WAIT);
+	/* Taken: nothing to do until that display leaves. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_recall_step(false, false, false, true, true),
+			DCP_PEER_RECALL_DONE);
+	/* Its route is gone, its link not yet; then it is idle. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_recall_step(false, false, false, false, true),
+			DCP_PEER_RECALL_WAIT);
+	KUNIT_EXPECT_EQ(test, dcp_peer_recall_step(false, false, false, false, false),
+			DCP_PEER_RECALL_RETURN);
+}
+
+static void fabric_peer_replug_test(struct kunit *test)
+{
+	/* Recalled with the fast mode on: hidden until the CRTC is off. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, true, false, true, true, false),
+			DCP_PEER_REPLUG_HIDE);
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(true, false, true, true, true, true, false),
+			DCP_PEER_REPLUG_NONE);
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(true, true, true, true, false, false, false),
+			DCP_PEER_REPLUG_SHOW);
+	/* Once only, and not at all for a mode that one engine shows. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, true, true, true, true, false),
+			DCP_PEER_REPLUG_NONE);
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, true, true, false, false, true, false),
+			DCP_PEER_REPLUG_NONE);
+
+	/* The engine is on its way back, then there: hidden once more. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, false, true, false, false, false),
+			DCP_PEER_REPLUG_NONE);
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, false, true, false, true, false),
+			DCP_PEER_REPLUG_HIDE);
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, false, false, false, true, false),
+			DCP_PEER_REPLUG_NONE);
+}
+
+/* The lid is closed and there is no other display: it never goes, or comes back. */
+static void fabric_peer_replug_alone_test(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < 64; i++) {
+		bool hidden = i & 1, done = i & 2, recalled = i & 4;
+		bool back = i & 8, fast = i & 16, paired = i & 32;
+		enum dcp_peer_replug_step step;
+
+		step = dcp_peer_replug_step(hidden, done, recalled, back, fast, paired, true);
+		KUNIT_EXPECT_NE(test, step, DCP_PEER_REPLUG_HIDE);
+		KUNIT_EXPECT_EQ(test, step == DCP_PEER_REPLUG_SHOW, hidden);
+	}
+	/* The engine is back: the fast modes are offered again, no more. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, false, true, false, true, true),
+			DCP_PEER_REPLUG_FORGET);
 }
 
 static void fabric_t6030_follow_test(struct kunit *test)
@@ -3079,6 +3377,516 @@ static void fabric_t8132_clock_refused_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, refused);
 }
 
+/*
+ * A direct DP-alt port and its display as dcp_typec_route_apply() sees them,
+ * with the host and firmware halves of the DPTX drop (dcp_dptx_drop_oob()):
+ * the host lets the display go before the firmware's HPD low and release,
+ * which may refuse. A connect takes a link the firmware still holds as up
+ * (dcp_dptx_connect_raw()), so it then connects nothing.
+ */
+struct hpd_fake {
+	bool port_hpd;		/* the route's recorded HPD */
+	bool cable;		/* typec_cable_connected */
+	bool pending;		/* typec_unplug_pending */
+	bool enabled;		/* typec_work_enabled */
+	bool link;		/* the firmware holds the DPTX link */
+	bool connected;		/* the DRM connector */
+	bool relinking;		/* dcp_typec_sink_relink() */
+	u64 generation;
+	int forward_error;
+	int hpd_low_error;
+	int release_error;
+	int connect_error;	/* dcp_dptx_connect_oob() fails before attaching */
+	/* a detach or another attachment comes during the drop */
+	bool newer_in_drop;
+	/* the component unbinds while the firmware has the sink IRQ */
+	bool unbind_in_forward;
+	unsigned int forwards, drops, unplugs, connects, recovers, retries;
+};
+
+static void hpd_fake_attached(struct hpd_fake *f)
+{
+	memset(f, 0, sizeof(*f));
+	f->port_hpd = true;
+	f->cable = true;
+	f->enabled = true;
+	f->link = true;
+	f->connected = true;
+	f->generation = 1;
+}
+
+static int hpd_fake_release(struct hpd_fake *f)
+{
+	if (!f->link)
+		return 0;
+	if (f->hpd_low_error)
+		return f->hpd_low_error;
+	if (f->release_error)
+		return f->release_error;
+	f->link = false;
+	return 0;
+}
+
+/* dcp_dptx_drop_oob() */
+static int hpd_fake_drop_link(struct hpd_fake *f, bool unplugged)
+{
+	int ret;
+
+	f->drops++;
+	f->unplugs += unplugged;
+	f->cable = false;
+	f->connected = false;
+	f->generation++;
+	if (f->newer_in_drop)
+		f->generation++;
+	ret = hpd_fake_release(f);
+	f->pending = dcp_fabric_unplug_pending(f->pending, unplugged, ret);
+	return ret;
+}
+
+static int hpd_fake_drop(void *ctx)
+{
+	return hpd_fake_drop_link(ctx, false);
+}
+
+static int hpd_fake_unplug(void *ctx)
+{
+	return hpd_fake_drop_link(ctx, true);
+}
+
+/* dcp_typec_attach_locked() */
+static void hpd_fake_attach(struct hpd_fake *f)
+{
+	f->cable = true;
+	f->pending = false;
+	f->generation++;
+}
+
+/* dcp_sink_irq_kept_locked() */
+static bool hpd_fake_kept(const struct hpd_fake *f, u64 generation)
+{
+	return f->enabled && dcp_fabric_drop_only(generation, f->generation);
+}
+
+/* dcp_dptx_connect_oob(), and its sink IRQ variant if @dropped */
+static int hpd_fake_plug(struct hpd_fake *f, const u64 *dropped)
+{
+	f->connects++;
+	if (f->connect_error)
+		return f->connect_error;
+	if (dropped && !hpd_fake_kept(f, *dropped))
+		return 0;
+	hpd_fake_attach(f);
+	if (f->link)
+		return 0;
+	f->link = true;
+	f->connected = true;
+	return 0;
+}
+
+static int hpd_fake_connect(void *ctx, u64 generation)
+{
+	return hpd_fake_plug(ctx, &generation);
+}
+
+/* dcp_dptx_recover_irq(): only for a display still attached. */
+static int hpd_fake_recover(struct hpd_fake *f)
+{
+	int ret;
+
+	f->recovers++;
+	if (!f->cable)
+		return -EAGAIN;
+	f->generation++;
+	ret = hpd_fake_release(f);
+	if (ret)
+		return ret;
+	f->link = true;
+	f->connected = true;
+	return 0;
+}
+
+static int hpd_fake_forward(void *ctx)
+{
+	struct hpd_fake *f = ctx;
+
+	f->forwards++;
+	/* dcp_disable_typec_work(dcp, true) */
+	if (f->unbind_in_forward) {
+		f->enabled = false;
+		f->cable = false;
+		f->generation++;
+	}
+	return f->forward_error;
+}
+
+static u64 hpd_fake_generation(void *ctx)
+{
+	return ((struct hpd_fake *)ctx)->generation;
+}
+
+static void hpd_fake_reattach(void *ctx, u64 generation, int error)
+{
+	struct hpd_fake *f = ctx;
+
+	if (!hpd_fake_kept(f, generation))
+		return;
+	hpd_fake_attach(f);
+	f->retries++;
+}
+
+static const struct dcp_fabric_sink_irq_ops hpd_fake_sink_irq_ops = {
+	.generation = hpd_fake_generation,
+	.forward = hpd_fake_forward,
+	.drop = hpd_fake_drop,
+	.connect = hpd_fake_connect,
+	.reattach = hpd_fake_reattach,
+};
+
+/* The HPD part of dcp_typec_route_apply() for a port that owns its route. */
+static int hpd_fake_apply(struct hpd_fake *f, bool hpd, bool irq)
+{
+	bool held = f->port_hpd;
+	int ret;
+
+	if (!hpd) {
+		if (f->port_hpd || f->cable || f->connected) {
+			ret = hpd_fake_unplug(f);
+			if (ret)
+				return ret;
+		}
+		f->port_hpd = false;
+		return 0;
+	}
+	ret = dcp_fabric_finish_unplug(&f->port_hpd, f->pending && !f->cable,
+				       hpd_fake_unplug, f);
+	if (ret)
+		return ret;
+	if (!f->port_hpd) {
+		ret = hpd_fake_plug(f, NULL);
+		if (ret && held)
+			return ret;
+	} else if (irq && !f->relinking) {
+		ret = f->connected ?
+		      dcp_fabric_run_sink_irq(&hpd_fake_sink_irq_ops, f) :
+		      hpd_fake_recover(f);
+		if (ret)
+			return ret;
+	}
+	f->port_hpd = true;
+	return 0;
+}
+
+static void hpd_fake_expect_up(struct kunit *test, const struct hpd_fake *f)
+{
+	KUNIT_EXPECT_TRUE(test, f->port_hpd);
+	KUNIT_EXPECT_TRUE(test, f->cable);
+	KUNIT_EXPECT_TRUE(test, f->link);
+	KUNIT_EXPECT_TRUE(test, f->connected);
+}
+
+/* A refused HPD low keeps the route; the next sink finishes it, then connects. */
+static void fabric_hpd_low_refused_test(struct kunit *test)
+{
+	struct hpd_fake f;
+
+	hpd_fake_attached(&f);
+	f.hpd_low_error = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, false, false), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, f.port_hpd);
+	KUNIT_EXPECT_TRUE(test, f.link);
+	KUNIT_EXPECT_FALSE(test, f.cable);
+	KUNIT_EXPECT_FALSE(test, f.connected);
+
+	/* Refused again: still held, nothing connected, retried next time. */
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, f.drops, 2U);
+	KUNIT_EXPECT_EQ(test, f.connects, 0U);
+	KUNIT_EXPECT_TRUE(test, f.port_hpd);
+	KUNIT_EXPECT_TRUE(test, f.link);
+
+	f.hpd_low_error = 0;
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, false), 0);
+	KUNIT_EXPECT_EQ(test, f.drops, 3U);
+	KUNIT_EXPECT_EQ(test, f.connects, 1U);
+	hpd_fake_expect_up(test, &f);
+
+	/* A refused release is finished the same way. */
+	hpd_fake_attached(&f);
+	f.release_error = -EIO;
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, false, false), -EIO);
+	f.release_error = 0;
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, false), 0);
+	KUNIT_EXPECT_EQ(test, f.drops, 2U);
+	KUNIT_EXPECT_EQ(test, f.connects, 1U);
+	hpd_fake_expect_up(test, &f);
+
+	/* Only a released display is finished: never an attached one. */
+	f.drops = 0;
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, false), 0);
+	KUNIT_EXPECT_EQ(test, f.drops, 0U);
+	KUNIT_EXPECT_EQ(test, f.connects, 1U);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_finish_unplug(&f.port_hpd, true,
+						       hpd_fake_unplug, &f), 0);
+	KUNIT_EXPECT_EQ(test, f.drops, 1U);
+	KUNIT_EXPECT_FALSE(test, f.port_hpd);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_finish_unplug(&f.port_hpd, true,
+						       hpd_fake_unplug, &f), 0);
+	KUNIT_EXPECT_EQ(test, f.drops, 1U);
+}
+
+/* A plain unplug and replug, and a forwarded sink IRQ, are unchanged. */
+static void fabric_hpd_unplug_test(struct kunit *test)
+{
+	struct hpd_fake f;
+
+	hpd_fake_attached(&f);
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, false, false), 0);
+	KUNIT_EXPECT_FALSE(test, f.port_hpd);
+	KUNIT_EXPECT_FALSE(test, f.link);
+	KUNIT_EXPECT_FALSE(test, f.cable);
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, false), 0);
+	KUNIT_EXPECT_EQ(test, f.drops, 1U);
+	KUNIT_EXPECT_EQ(test, f.connects, 1U);
+	hpd_fake_expect_up(test, &f);
+
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, true), 0);
+	KUNIT_EXPECT_EQ(test, f.forwards, 1U);
+	KUNIT_EXPECT_EQ(test, f.drops, 1U);
+	KUNIT_EXPECT_EQ(test, f.connects, 1U);
+	hpd_fake_expect_up(test, &f);
+
+	/* Not taken: the display is connected anew, a new attachment. */
+	f.forward_error = -EIO;
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, true), 0);
+	KUNIT_EXPECT_EQ(test, f.drops, 2U);
+	KUNIT_EXPECT_EQ(test, f.connects, 2U);
+	KUNIT_EXPECT_EQ(test, f.retries, 0U);
+	KUNIT_EXPECT_EQ(test, f.generation, 5ULL);
+	hpd_fake_expect_up(test, &f);
+}
+
+/* A sink IRQ the firmware refuses, then its link drop, keeps the display. */
+static void fabric_sink_irq_refused_test(struct kunit *test)
+{
+	const int drop_errors[][2] = { { -ETIMEDOUT, 0 }, { 0, -EIO } };
+	struct hpd_fake f;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(drop_errors); i++) {
+		hpd_fake_attached(&f);
+		f.forward_error = -EIO;
+		f.hpd_low_error = drop_errors[i][0];
+		f.release_error = drop_errors[i][1];
+		KUNIT_EXPECT_NE(test, hpd_fake_apply(&f, true, true), 0);
+		KUNIT_EXPECT_EQ(test, f.connects, 0U);
+		KUNIT_EXPECT_EQ(test, f.retries, 1U);
+		KUNIT_EXPECT_TRUE(test, f.port_hpd);
+		KUNIT_EXPECT_TRUE(test, f.cable);
+		KUNIT_EXPECT_TRUE(test, f.link);
+		KUNIT_EXPECT_FALSE(test, f.connected);
+
+		/* Still refused: retried again, still attached. */
+		KUNIT_EXPECT_NE(test, hpd_fake_apply(&f, true, true), 0);
+		KUNIT_EXPECT_EQ(test, f.recovers, 1U);
+		KUNIT_EXPECT_TRUE(test, f.cable);
+
+		/* A plain HPD status neither drops nor connects it. */
+		KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, false), 0);
+		KUNIT_EXPECT_EQ(test, f.drops, 1U);
+		KUNIT_EXPECT_EQ(test, f.connects, 0U);
+
+		f.forward_error = 0;
+		f.hpd_low_error = 0;
+		f.release_error = 0;
+		KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, true), 0);
+		KUNIT_EXPECT_EQ(test, f.recovers, 2U);
+		hpd_fake_expect_up(test, &f);
+	}
+
+	/* Then unplugged: the release completes, and the next sink connects. */
+	hpd_fake_attached(&f);
+	f.forward_error = -EIO;
+	f.hpd_low_error = -ETIMEDOUT;
+	KUNIT_EXPECT_NE(test, hpd_fake_apply(&f, true, true), 0);
+	f.hpd_low_error = 0;
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, false, false), 0);
+	KUNIT_EXPECT_FALSE(test, f.link);
+	KUNIT_EXPECT_FALSE(test, f.cable);
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, false), 0);
+	hpd_fake_expect_up(test, &f);
+}
+
+/* A detach or another attachment during the drop is not undone. */
+static void fabric_sink_irq_cancel_test(struct kunit *test)
+{
+	struct hpd_fake f;
+
+	KUNIT_EXPECT_TRUE(test, dcp_fabric_drop_only(7, 8));
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_drop_only(7, 7));
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_drop_only(7, 9));
+
+	hpd_fake_attached(&f);
+	f.forward_error = -EIO;
+	f.hpd_low_error = -ETIMEDOUT;
+	f.newer_in_drop = true;
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, true), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, f.retries, 0U);
+	KUNIT_EXPECT_FALSE(test, f.cable);
+	KUNIT_EXPECT_TRUE(test, f.port_hpd);
+
+	/* A logical drop leaves no release for the route to finish. */
+	KUNIT_EXPECT_FALSE(test, f.pending);
+
+	/* The detach's own HPD low, refused as well, leaves it pending. */
+	f.newer_in_drop = false;
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, false, false), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, f.pending);
+
+	/* The next sink finishes it, then connects. */
+	f.hpd_low_error = 0;
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, false), 0);
+	KUNIT_EXPECT_EQ(test, f.drops, 3U);
+	KUNIT_EXPECT_EQ(test, f.unplugs, 2U);
+	KUNIT_EXPECT_EQ(test, f.connects, 1U);
+	KUNIT_EXPECT_FALSE(test, f.pending);
+	hpd_fake_expect_up(test, &f);
+
+	/* Its recovery refuses a display that has gone. */
+	hpd_fake_attached(&f);
+	f.connected = false;
+	f.cable = false;
+	KUNIT_EXPECT_EQ(test, hpd_fake_recover(&f), -EAGAIN);
+	KUNIT_EXPECT_TRUE(test, f.link);
+}
+
+/*
+ * A relink's own drop clears the cable for DCP_RELINK_UNPLUG_MS: an HPD-high
+ * status meanwhile is not taken for a pending unplug, so the relink is not
+ * aborted and reattaches its display.
+ */
+static void fabric_hpd_relink_test(struct kunit *test)
+{
+	const int drop_errors[] = { 0, -ETIMEDOUT };
+	struct hpd_fake f;
+	unsigned int i;
+	u64 generation;
+
+	KUNIT_EXPECT_TRUE(test, dcp_fabric_unplug_pending(false, true, -EIO));
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_unplug_pending(true, true, 0));
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_unplug_pending(false, false, -EIO));
+	KUNIT_EXPECT_TRUE(test, dcp_fabric_unplug_pending(true, false, -EIO));
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_unplug_pending(true, false, 0));
+
+	for (i = 0; i < ARRAY_SIZE(drop_errors); i++) {
+		hpd_fake_attached(&f);
+		generation = f.generation;
+		f.relinking = true;
+		f.hpd_low_error = drop_errors[i];
+		KUNIT_EXPECT_EQ(test, hpd_fake_drop(&f), drop_errors[i]);
+		KUNIT_EXPECT_FALSE(test, f.cable);
+		KUNIT_EXPECT_FALSE(test, f.pending);
+
+		/* HPD high with IRQ_HPD, then without, during the wait. */
+		KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, true), 0);
+		KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, false), 0);
+		KUNIT_EXPECT_EQ(test, f.drops, 1U);
+		KUNIT_EXPECT_EQ(test, f.unplugs, 0U);
+		KUNIT_EXPECT_EQ(test, f.forwards, 0U);
+		KUNIT_EXPECT_TRUE(test, f.port_hpd);
+
+		/* dcp_typec_relink_work() still owns the attachment. */
+		KUNIT_EXPECT_TRUE(test, hpd_fake_kept(&f, generation));
+		f.relinking = false;
+		f.hpd_low_error = 0;
+		KUNIT_EXPECT_EQ(test, hpd_fake_plug(&f, &generation), 0);
+		KUNIT_EXPECT_EQ(test, f.connects, 1U);
+		KUNIT_EXPECT_TRUE(test, f.cable);
+	}
+}
+
+/* An unbind while the firmware has the sink IRQ is not undone. */
+static void fabric_sink_irq_revoked_test(struct kunit *test)
+{
+	const int drop_errors[] = { -ETIMEDOUT, 0 };
+	struct hpd_fake f;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(drop_errors); i++) {
+		hpd_fake_attached(&f);
+		f.forward_error = -EIO;
+		f.hpd_low_error = drop_errors[i];
+		f.unbind_in_forward = true;
+		KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, true), drop_errors[i]);
+		KUNIT_EXPECT_EQ(test, f.drops, 1U);
+		KUNIT_EXPECT_EQ(test, f.retries, 0U);
+		KUNIT_EXPECT_FALSE(test, f.cable);
+		KUNIT_EXPECT_FALSE(test, f.connected);
+		KUNIT_EXPECT_EQ(test, f.link, drop_errors[i] != 0);
+		/* The attachment the unbind revoked plus the drop's own. */
+		KUNIT_EXPECT_EQ(test, f.generation, 3ULL);
+	}
+}
+
+/* A reconnect that fails is reported, and done on the next update. */
+static void fabric_reconnect_error_test(struct kunit *test)
+{
+	struct hpd_fake f;
+
+	/* After a sink IRQ the firmware did not take. */
+	hpd_fake_attached(&f);
+	f.forward_error = -EIO;
+	f.connect_error = -EAGAIN;
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, true), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, f.connects, 1U);
+	KUNIT_EXPECT_EQ(test, f.retries, 1U);
+	KUNIT_EXPECT_TRUE(test, f.cable);
+	KUNIT_EXPECT_FALSE(test, f.link);
+	f.forward_error = 0;
+	f.connect_error = 0;
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, true), 0);
+	KUNIT_EXPECT_EQ(test, f.recovers, 1U);
+	hpd_fake_expect_up(test, &f);
+
+	/* After a pending unplug finished on HPD high. */
+	hpd_fake_attached(&f);
+	f.hpd_low_error = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, false, false), -ETIMEDOUT);
+	f.hpd_low_error = 0;
+	f.connect_error = -EAGAIN;
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, false), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, f.unplugs, 2U);
+	KUNIT_EXPECT_FALSE(test, f.port_hpd);
+	KUNIT_EXPECT_FALSE(test, f.link);
+	f.connect_error = 0;
+	KUNIT_EXPECT_EQ(test, hpd_fake_apply(&f, true, false), 0);
+	KUNIT_EXPECT_EQ(test, f.connects, 2U);
+	hpd_fake_expect_up(test, &f);
+}
+
+static void fabric_hdmi_hpd_retrain_test(struct kunit *test)
+{
+	/* Long HPD drop while DPTX stayed connected and mode valid: retrain. */
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_hpd_retrain_needed(true, true, true, false, true, false));
+	/* Initial connect (not previously connected): no retrain. */
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hpd_retrain_needed(false, true, true, false, true, false));
+	/* No prior HPD drop observed: no retrain. */
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hpd_retrain_needed(true, false, true, false, true, false));
+	/* Mode already invalid (DCP already unplugged) or changing: no retrain. */
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hpd_retrain_needed(true, true, false, false, true, false));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hpd_retrain_needed(true, true, true, true, true, false));
+	/* Connector not connected or pipeline borrowed by Type-C: no retrain. */
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hpd_retrain_needed(true, true, true, false, false, false));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hpd_retrain_needed(true, true, true, false, true, true));
+}
+
 static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_t8132_clock_refused_test),
 	KUNIT_CASE(fabric_t6050_merged_limit_test),
@@ -3100,17 +3908,24 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_t6030_clock_routes_test),
 	KUNIT_CASE(fabric_t6030_clock_header_parity_test),
 	KUNIT_CASE(fabric_t6030_plan_test),
+	KUNIT_CASE(fabric_dock_hybrid_last_plan_test),
 	KUNIT_CASE(fabric_t6030_follow_test),
 	KUNIT_CASE(fabric_per_dpin_slot_test),
 	KUNIT_CASE(fabric_direct_services_test),
 	KUNIT_CASE(fabric_tunnel_only_test),
 	KUNIT_CASE(fabric_tunnel_only_first_test),
+	KUNIT_CASE(fabric_lent_test),
+	KUNIT_CASE(fabric_peer_preferred_test),
+	KUNIT_CASE(fabric_peer_recall_test),
+	KUNIT_CASE(fabric_peer_replug_test),
+	KUNIT_CASE(fabric_peer_replug_alone_test),
 	KUNIT_CASE(fabric_reclaim_transaction_test),
 	KUNIT_CASE_PARAM(fabric_shared_wiring_test, fabric_wiring_gen_params),
 	KUNIT_CASE(fabric_binding_cookie_test),
 	KUNIT_CASE(fabric_reconnect_session_test),
 	KUNIT_CASE(fabric_binding_drain_test),
 	KUNIT_CASE(fabric_rebind_presence_test),
+	KUNIT_CASE(fabric_dptx_phy_test),
 	KUNIT_CASE(fabric_nonhybrid_hdmi_resume_test),
 	KUNIT_CASE(fabric_resume_no_connect_test),
 	KUNIT_CASE(fabric_connector_flow_core_test),
@@ -3133,6 +3948,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_presence_wrap_test),
 	KUNIT_CASE(fabric_masked_edge_test),
 	KUNIT_CASE_PARAM(fabric_wiring_test, fabric_wiring_gen_params),
+	KUNIT_CASE(fabric_released_low_test),
 	KUNIT_CASE(fabric_effect_s8_test),
 	KUNIT_CASE(fabric_effect_s16_test),
 	KUNIT_CASE(fabric_effect_s32_test),
@@ -3143,6 +3959,14 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_effect_s50f_test),
 	KUNIT_CASE(fabric_effect_failure_test),
 	KUNIT_CASE(fabric_effect_deactivate_failure_test),
+	KUNIT_CASE(fabric_hpd_low_refused_test),
+	KUNIT_CASE(fabric_hpd_unplug_test),
+	KUNIT_CASE(fabric_sink_irq_refused_test),
+	KUNIT_CASE(fabric_sink_irq_cancel_test),
+	KUNIT_CASE(fabric_hpd_relink_test),
+	KUNIT_CASE(fabric_sink_irq_revoked_test),
+	KUNIT_CASE(fabric_reconnect_error_test),
+	KUNIT_CASE(fabric_hdmi_hpd_retrain_test),
 	{}
 };
 

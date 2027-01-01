@@ -60,7 +60,7 @@ MUTATIONS = {
     'unmap-uncached': ('object', '(None, Some(pool)) => pool.defer_object(object, self.exposure.take()),',
                        '(None, Some(_)) => drop(object),'),
     # An uncached object nobody exposed is deferred anyway (linux#2959 review: unbounded list).
-    'defer-unexposed': ('object', 'let unexposed = exposure.as_deref().is_some_and(|exposure| !exposure.exposed());',
+    'defer-unexposed': ('object', 'let unexposed = never_exposed(exposure.as_deref());',
                         'let unexposed = false;'),
     # Handing out the work-list head does not count as exposure.
     'unexposed-head': ('context', '        self.exposure.expose();\n        if let Some(mark) = &self.work_mark {',
@@ -1180,7 +1180,7 @@ def cache_policy(context, compute, memory, render, prepare):
     need(compute, r'Family::Descriptor,\s*size,\s*if alloc\.uat\.is_m5\(\) \{ 0 \} else \{ size \},',
          'compute descriptors: M5 uncached, G17P cached')
     # The compute graph, whose queue record is rebound in place, is an ordinary uncached allocation.
-    need(compute, r'let mut graph = alloc\.kernel\(GRAPH_SIZE \+ mmu::UAT_PGSZ, page, prot, cpu\)\?;',
+    need(compute, r'let graph = alloc\.kernel\(GRAPH_SIZE \+ mmu::UAT_PGSZ, page, prot, cpu\)\?;',
          'compute graph uncached')
     if 'Family::QueueState' in compute:
         failures.append('compute graph not pooled')

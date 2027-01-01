@@ -15,7 +15,7 @@ use kernel::{
     bindings, device,
     prelude::*,
     sync::Arc,
-    time::{ClockSource, Monotonic},
+    time::{ClockId, Monotonic},
 };
 
 use crate::g17::status::VmStatus;
@@ -31,7 +31,7 @@ const FLOOR_SELECTOR: u32 = 100;
 
 /// Monotonic time, ns.
 pub(crate) fn now_ns() -> u64 {
-    <Monotonic as ClockSource>::ktime_get() as u64
+    <Monotonic as ClockId>::ktime_get() as u64
 }
 
 fn poll_sleep() {
@@ -78,7 +78,7 @@ pub(crate) struct Recovery {
     pub(crate) hang_kills: u64,
     /// Affected job fences failed even though every normal owner receipt arrived.
     pub(crate) affected_full_receipts: u64,
-    /// Passed aborts whose backing and VM lease remain quarantined until reboot.
+    /// Passed aborts whose private storage was quarantined instead of retired.
     pub(crate) aborted_receipts: u64,
     window_ns: u64,
     window_count: u32,
@@ -516,7 +516,7 @@ impl Firmware {
             return;
         };
         let mut nonzero = 0usize;
-        for entry in scan.banks() {
+        for entry in scan.entries() {
             if entry.status == 0 {
                 continue;
             }
@@ -546,7 +546,7 @@ impl Firmware {
         if nonzero == 0 {
             dev_warn!(
                 self.dev(),
-                "G16: fault_scan: all {} banks zero (busy={}, saved_bank={}, event={:#x}, flights={})\n",
+                "G16: fault_scan: all {} scanned banks zero (busy={}, saved_bank={}, event={:#x}, flights={})\n",
                 scan.banks().len(),
                 scan.busy,
                 scan.saved_bank,
@@ -653,11 +653,19 @@ impl Firmware {
                     let scan = self.session.fault_scan()?;
                     self.log_recovery_faults(scan.as_ref(), event);
                     let _ = self.drain_auxiliary_rings();
-                    let asid = scan
-                        .as_ref()
-                        .and_then(super::regs::FaultScan::first_latched)
-                        .map(|fault| ((fault.status >> 17) & 0x3f) as u32)
-                        .filter(|asid| *asid >= 1);
+                    // A scan has no ordering between latched faults. If the banks
+                    // disagree, use only the independent stage snapshot for guilt.
+                    let asid = scan.as_ref().and_then(|scan| {
+                        let context = |status: u64| ((status >> 17) & 0x3f) as u32;
+                        let first = context(scan.first_latched()?.status);
+                        if scan.entries().any(|entry| {
+                            entry.status & 1 != 0 && context(entry.status) != first
+                        }) {
+                            dev_warn!(self.dev(), "G16: conflicting fault bank contexts\n");
+                            return None;
+                        }
+                        (first != 0).then_some(first)
+                    });
                     let charged = self.mark_recovery(stage, event, asid)?;
                     if !logic::admit_restart(
                         charged,

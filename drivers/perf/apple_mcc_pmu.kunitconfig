@@ -1,0 +1,7 @@
+# ./tools/testing/kunit/kunit.py run --arch=arm64 --kunitconfig=drivers/perf/apple_mcc_pmu.kunitconfig
+CONFIG_KUNIT=y
+CONFIG_ARCH_APPLE=y
+CONFIG_OF=y
+CONFIG_PERF_EVENTS=y
+CONFIG_APPLE_MCC_PMU=y
+CONFIG_APPLE_MCC_PMU_KUNIT_TEST=y

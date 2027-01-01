@@ -147,11 +147,9 @@ EXPORT_SYMBOL_GPL(apple_taptic_switch_modes);
  * While the actuator is device-controlled, its firmware plays a click
  * waveform of its own on every press and release: feature report 0x22 on
  * press and 0x23 on release. Both begin with the report ID, a version byte
- * and the strength the waveform is played at. The MTP firmware boots with a
- * weak strength there and nothing else sets one, so the click is much
- * fainter than the same pad gives under macOS. A machine whose device tree
- * gives the actuator a click strength has it written over the firmware's,
- * leaving the shape of each waveform as the firmware has it.
+ * and the strength the waveform is played at. The firmware supplies the
+ * initial press and release waveforms. A device tree click strength
+ * replaces their strength bytes and keeps the rest of each waveform.
  *
  * The strength is firmware state, so it is checked again on every resume
  * the transport passes on, and written if the firmware no longer has it.
@@ -517,6 +515,7 @@ static int apple_actuator_probe(struct hid_device *haptic_hdev, const struct hid
 	/* A strength that cannot be set is warned about and is not fatal. */
 	guard(mutex)(&taptic->lock);
 	apple_taptic_set_click_strength(haptic_hdev, taptic);
+	device_enable_async_suspend(&haptic_hdev->dev);
 
 	return 0;
 }

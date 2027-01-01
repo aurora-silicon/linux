@@ -49,12 +49,16 @@ struct cs42l84_test_priv {
 
 	unsigned int num_lock_reads;
 	unsigned int lock_status;
+
+	/* The host pauses the capture as the driver starts the clock switch */
+	bool pause_on_refclk;
 };
 
 struct cs42l84_test_clk_param {
 	unsigned int bclk;
 	unsigned int rate;
 	unsigned int ccm_ctl1;
+	u8 refclk_div;
 };
 
 /* BCLK rates that run the codec from the PLL */
@@ -63,11 +67,25 @@ static const struct cs42l84_test_clk_param cs42l84_test_pll_clks[] = {
 		.bclk = 3072000, .rate = 48000,
 		.ccm_ctl1 = CS42L84_TEST_CCM_CTL1(CS42L84_CCM_CTL1_MCLK_SRC_PLL,
 						  CS42L84_CCM_CTL1_MCLK_F_12_288KHZ),
+		.refclk_div = 0,
 	},
 	{
 		.bclk = 2822400, .rate = 44100,
 		.ccm_ctl1 = CS42L84_TEST_CCM_CTL1(CS42L84_CCM_CTL1_MCLK_SRC_PLL,
 						  CS42L84_CCM_CTL1_MCLK_F_12_288KHZ),
+		.refclk_div = 0,
+	},
+	{
+		.bclk = 6144000, .rate = 96000,
+		.ccm_ctl1 = CS42L84_TEST_CCM_CTL1(CS42L84_CCM_CTL1_MCLK_SRC_PLL,
+						  CS42L84_CCM_CTL1_MCLK_F_12_288KHZ),
+		.refclk_div = 1,
+	},
+	{
+		.bclk = 5644800, .rate = 88200,
+		.ccm_ctl1 = CS42L84_TEST_CCM_CTL1(CS42L84_CCM_CTL1_MCLK_SRC_PLL,
+						  CS42L84_CCM_CTL1_MCLK_F_12_288KHZ),
+		.refclk_div = 1,
 	},
 };
 
@@ -103,6 +121,13 @@ static int cs42l84_test_reg_read(void *context, unsigned int reg, unsigned int *
 	return 0;
 }
 
+static void cs42l84_test_trigger_capture(struct cs42l84_test_priv *priv, int cmd)
+{
+	struct snd_pcm_substream substream = { .stream = SNDRV_PCM_STREAM_CAPTURE };
+
+	priv->dai.driver->ops->trigger(&substream, cmd, &priv->dai);
+}
+
 static int cs42l84_test_reg_write(void *context, unsigned int reg, unsigned int val)
 {
 	struct cs42l84_test_priv *priv = context;
@@ -120,6 +145,10 @@ static int cs42l84_test_reg_write(void *context, unsigned int reg, unsigned int 
 
 	priv->regs[reg] = val;
 	cs42l84_mark_reg_written(&priv->cs42l84, reg);
+
+	if (priv->pause_on_refclk && reg == CS42L84_CCM_CTL4 &&
+	    (val & CS42L84_CCM_CTL4_REFCLK_EN))
+		cs42l84_test_trigger_capture(priv, SNDRV_PCM_TRIGGER_PAUSE_PUSH);
 
 	return 0;
 }
@@ -188,6 +217,13 @@ static void cs42l84_test_set_clk(struct kunit *test, const struct cs42l84_test_c
 						     SND_SOC_CLOCK_IN), 0);
 	priv->cs42l84.srate = clk->rate;
 	KUNIT_ASSERT_EQ(test, cs42l84_pll_config(&priv->component), 0);
+	if (FIELD_GET(CS42L84_CCM_CTL1_MCLK_SRC, clk->ccm_ctl1) ==
+	    CS42L84_CCM_CTL1_MCLK_SRC_PLL) {
+		KUNIT_EXPECT_EQ(test,
+				FIELD_GET(CS42L84_CCM_CTL3_REFCLK_DIV,
+					  priv->regs[CS42L84_CCM_CTL3]),
+				clk->refclk_div);
+	}
 	cs42l84_test_clear_log(priv);
 }
 
@@ -273,6 +309,80 @@ static void cs42l84_test_resume_without_prepare(struct kunit *test)
 static void cs42l84_test_resume_without_prepare_bclk(struct kunit *test)
 {
 	cs42l84_test_resume_without_prepare(test);
+}
+
+static void cs42l84_test_resume_trigger(struct cs42l84_test_priv *priv, int cmd)
+{
+	cs42l84_test_trigger_capture(priv, cmd);
+	flush_work(&priv->cs42l84.resume_capture_work);
+}
+
+/*
+ * A capture open over a sleep gets no unmute from ASoC and no prepare from a
+ * PCM with RESUME: its trigger must put the codec back on the bus clock.
+ */
+static void cs42l84_test_resume_capture(struct kunit *test)
+{
+	const struct cs42l84_test_clk_param *clk = test->param_value;
+	struct cs42l84_test_priv *priv = test->priv;
+	unsigned int rco = CS42L84_CCM_CTL1_RCO;
+
+	cs42l84_test_set_clk(test, clk);
+	KUNIT_ASSERT_EQ(test, cs42l84_test_mute(priv, 0, SNDRV_PCM_STREAM_CAPTURE), 0);
+	KUNIT_ASSERT_EQ(test, priv->regs[CS42L84_CCM_CTL1], clk->ccm_ctl1);
+
+	/* The sleep: back on the oscillator */
+	cs42l84_reset_clocks(&priv->cs42l84);
+	KUNIT_ASSERT_EQ(test, priv->regs[CS42L84_CCM_CTL1], rco);
+
+	/* Another stream leaves the clock setup of the waiting capture alone */
+	cs42l84_test_clear_log(priv);
+	KUNIT_EXPECT_EQ(test, cs42l84_pll_config(&priv->component), 0);
+	priv->cs42l84.bclk = clk->bclk == 3072000 ? 2822400 : 3072000;
+	KUNIT_EXPECT_EQ(test, cs42l84_pll_config(&priv->component), -EBUSY);
+	priv->cs42l84.bclk = clk->bclk;
+	KUNIT_EXPECT_EQ(test, priv->num_writes, 0);
+
+	/* Paused while the clock switch runs: stays on the oscillator */
+	priv->pause_on_refclk = true;
+	cs42l84_test_resume_trigger(priv, SNDRV_PCM_TRIGGER_RESUME);
+	priv->pause_on_refclk = false;
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CCM_CTL1], rco);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_PLL_CTL1] & CS42L84_PLL_CTL1_EN, 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CCM_CTL4] & CS42L84_CCM_CTL4_REFCLK_EN, 0);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.stream_use, 0);
+
+	/* So it does without a PLL lock */
+	if (FIELD_GET(CS42L84_CCM_CTL1_MCLK_SRC, clk->ccm_ctl1) ==
+	    CS42L84_CCM_CTL1_MCLK_SRC_PLL) {
+		priv->lock_status = 0;
+		cs42l84_test_resume_trigger(priv, SNDRV_PCM_TRIGGER_PAUSE_RELEASE);
+		KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CCM_CTL1], rco);
+		KUNIT_EXPECT_EQ(test, priv->cs42l84.stream_use, 0);
+		priv->lock_status = CS42L84_PLL_LOCK_STATUS_LOCKED;
+	}
+
+	/* The next trigger finds the clock */
+	cs42l84_test_resume_trigger(priv, SNDRV_PCM_TRIGGER_START);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CCM_CTL1], clk->ccm_ctl1);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.stream_use, BIT(SNDRV_PCM_STREAM_CAPTURE));
+
+	/* A playback that comes and goes leaves the capture its clock */
+	KUNIT_ASSERT_EQ(test, cs42l84_test_mute(priv, 0, SNDRV_PCM_STREAM_PLAYBACK), 0);
+	KUNIT_ASSERT_EQ(test, cs42l84_test_mute(priv, 1, SNDRV_PCM_STREAM_PLAYBACK), 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CCM_CTL1], clk->ccm_ctl1);
+
+	/* Closed after a sleep: a late trigger starts nothing */
+	cs42l84_reset_clocks(&priv->cs42l84);
+	KUNIT_ASSERT_EQ(test, cs42l84_test_mute(priv, 1, SNDRV_PCM_STREAM_CAPTURE), 0);
+	cs42l84_test_resume_trigger(priv, SNDRV_PCM_TRIGGER_START);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CCM_CTL1], rco);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.stream_use, 0);
+}
+
+static void cs42l84_test_resume_capture_bclk(struct kunit *test)
+{
+	cs42l84_test_resume_capture(test);
 }
 
 /* At D0 with a locked PLL the codec moves onto the PLL output */
@@ -534,6 +644,9 @@ static int cs42l84_test_case_init(struct kunit *test)
 
 	priv->component.dev = dev;
 	priv->component.card = &priv->soc_card;
+	mutex_init(&priv->component.io_mutex);
+	mutex_init(&priv->cs42l84.stream_lock);
+	INIT_WORK(&priv->cs42l84.resume_capture_work, cs42l84_resume_capture_work);
 	snd_soc_component_init_regmap(&priv->component, regmap);
 	snd_soc_component_set_drvdata(&priv->component, &priv->cs42l84);
 
@@ -567,6 +680,8 @@ KUNIT_ARRAY_PARAM(cs42l84_test_bclk_clks, cs42l84_test_bclk_clks, cs42l84_test_c
 static struct kunit_case cs42l84_test_cases[] = {
 	KUNIT_CASE_PARAM(cs42l84_test_resume_without_prepare, cs42l84_test_pll_clks_gen_params),
 	KUNIT_CASE_PARAM(cs42l84_test_resume_without_prepare_bclk, cs42l84_test_bclk_clks_gen_params),
+	KUNIT_CASE_PARAM(cs42l84_test_resume_capture, cs42l84_test_pll_clks_gen_params),
+	KUNIT_CASE_PARAM(cs42l84_test_resume_capture_bclk, cs42l84_test_bclk_clks_gen_params),
 	KUNIT_CASE_PARAM(cs42l84_test_unmute_pll_locked, cs42l84_test_pll_clks_gen_params),
 	KUNIT_CASE(cs42l84_test_unmute_pll_lock_error_bit),
 	KUNIT_CASE_PARAM(cs42l84_test_unmute_pll_lock_timeout, cs42l84_test_pll_clks_gen_params),
@@ -1406,6 +1521,8 @@ struct cs42l84_dcid_test_priv {
 	unsigned int done_polls_seen;
 	bool done_never_ready;
 	bool unplug_on_trigger;
+	unsigned int fail_plug_reads;
+	bool fail_confirmation;
 	unsigned int fail_write_reg;
 	bool fail_write_once;
 	bool fail_write_fired;
@@ -1421,6 +1538,11 @@ static int cs42l84_dcid_test_reg_read(void *context, unsigned int reg,
 
 	if (reg >= CS42L84_TEST_NUM_REGS)
 		return -EINVAL;
+
+	if (reg == CS42L84_TSRS_PLUG_STATUS && priv->fail_plug_reads) {
+		priv->fail_plug_reads--;
+		return -EIO;
+	}
 
 	if (reg == CS42L84_TSRS_PLUG_INT_STATUS) {
 		priv->status1_reads++;
@@ -1482,6 +1604,8 @@ static int cs42l84_dcid_test_reg_write(void *context, unsigned int reg,
 					       priv->regs[CS42L84_HS_IF_DCID_CTRL1]);
 		priv->done_polls_seen = 0;
 		priv->trigger_count++;
+		if (priv->fail_confirmation)
+			priv->fail_plug_reads = 1;
 		if (priv->unplug_on_trigger)
 			priv->regs[CS42L84_TSRS_PLUG_STATUS] =
 				CS42L84_RS_UNPLUG | CS42L84_TS_UNPLUG;
@@ -1995,6 +2119,98 @@ static void cs42l84_test_resume_ring_detect_unplugged_reverts(struct kunit *test
 	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK], 0xfc);
 }
 
+static void cs42l84_test_probe_tip(struct cs42l84_dcid_test_priv *priv)
+{
+	guard(mutex)(&priv->cs42l84.irq_lock);
+	cs42l84_setup_plug_detect(&priv->cs42l84);
+	cs42l84_tip_detect_setup(&priv->cs42l84);
+}
+
+/* No plug edge before the machine driver attaches the jack. */
+static void cs42l84_test_probe_tip_plugged(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
+	cs42l84_test_probe_tip(priv);
+
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, SND_JACK_HEADPHONE);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_OK);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK] &
+			CS42L84_TSRS_PLUG_VAL_MASK, 0U);
+}
+
+static void cs42l84_test_probe_tip_unsettled(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	/* A seated ring alone cannot establish a tip-sense plug. */
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_RS_PLUG | CS42L84_RS_UNPLUG;
+	cs42l84_test_probe_tip(priv);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.tip_state, CS42L84_UNPLUG);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, 0);
+
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] |= CS42L84_TS_PLUG;
+	cs42l84_test_probe_tip(priv);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.tip_state, CS42L84_TRANS);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, 0);
+	KUNIT_EXPECT_EQ(test, priv->trigger_count, 0U);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK] &
+			CS42L84_TSRS_PLUG_VAL_MASK, CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+}
+
+static void cs42l84_test_probe_tip_removed_during_detection(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
+	priv->unplug_on_trigger = true;
+	cs42l84_test_probe_tip(priv);
+
+	KUNIT_EXPECT_GT(test, priv->trigger_count, 0U);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.tip_state, CS42L84_UNPLUG);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, 0);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_UNPLUGGED);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK] &
+			CS42L84_TSRS_PLUG_VAL_MASK, CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+}
+
+static void cs42l84_test_probe_tip_transient_errors(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
+	priv->fail_plug_reads = 1;
+	priv->fail_confirmation = true;
+	cs42l84_test_probe_tip(priv);
+
+	KUNIT_EXPECT_GT(test, priv->trigger_count, 0U);
+	KUNIT_EXPECT_EQ(test, priv->fail_plug_reads, 0U);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, SND_JACK_HEADPHONE);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_OK);
+}
+
+static void cs42l84_test_probe_tip_read_error_then_irq(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
+	priv->fail_plug_reads = 2;
+	cs42l84_test_probe_tip(priv);
+
+	KUNIT_EXPECT_EQ(test, priv->fail_plug_reads, 0U);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.tip_state, CS42L84_TRANS);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, 0);
+	KUNIT_EXPECT_EQ(test, priv->trigger_count, 0U);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK] &
+			CS42L84_TSRS_PLUG_VAL_MASK, CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+
+	priv->regs[CS42L84_TSRS_PLUG_INT_STATUS] = CS42L84_TS_PLUG;
+	KUNIT_EXPECT_EQ(test, cs42l84_irq_thread(0, &priv->cs42l84), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, SND_JACK_HEADPHONE);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_OK);
+}
+
 /*
  * Non-ring_detect (tip-sense) resume paths: plugged clears sleep_reset, runs
  * DCID, and unmasks all plug IRQs; unplug-during-DCID and unplugged revert
@@ -2084,6 +2300,11 @@ static struct kunit_case cs42l84_dcid_test_cases[] = {
 	KUNIT_CASE(cs42l84_test_resume_ring_detect_plugged),
 	KUNIT_CASE(cs42l84_test_resume_ring_detect_debouncing_then_irq),
 	KUNIT_CASE(cs42l84_test_resume_ring_detect_unplugged_reverts),
+	KUNIT_CASE(cs42l84_test_probe_tip_plugged),
+	KUNIT_CASE(cs42l84_test_probe_tip_unsettled),
+	KUNIT_CASE(cs42l84_test_probe_tip_removed_during_detection),
+	KUNIT_CASE(cs42l84_test_probe_tip_transient_errors),
+	KUNIT_CASE(cs42l84_test_probe_tip_read_error_then_irq),
 	KUNIT_CASE(cs42l84_test_resume_tip_sense_paths),
 	{ } /* terminator */
 };

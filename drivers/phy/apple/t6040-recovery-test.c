@@ -4,6 +4,8 @@
  * which ports it takes through a sleep with the host kept.
  */
 
+#include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 
 static void t6040_recovery_missed_ack_test(struct kunit *test)
@@ -449,6 +451,101 @@ static void t6040_sleep_power_lost_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t6040_sleep_wake_usb3(tphy));
 }
 
+/* A USB2 phy of the port above, on a device with runtime PM, for the glue's sleep calls. */
+static struct phy *t6040_sleep_test_usb2_phy(struct kunit *test, struct t6040_usb2_phy *tphy)
+{
+	struct device *dev = kunit_device_register(test, "t6040-sleep-test");
+	struct phy *phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	pm_runtime_set_active(dev);
+	KUNIT_ASSERT_EQ(test, devm_pm_runtime_enable(dev), 0);
+
+	tphy->dev = dev;
+	mutex_init(&tphy->lock);
+	init_waitqueue_head(&tphy->sleep_wq);
+	phy->ops = &t6040_usb2_phy_ops;
+	phy_set_drvdata(phy, tphy);
+	return phy;
+}
+
+/*
+ * A sleep_enter() refused before touching hardware (for instance after DP
+ * comes up on a Pin D port between prepare and suspend) returns -EBUSY to
+ * abort the sleep, but must leave sleep_ret at 0 so the suspend unwind's
+ * apple_t6040_atcphy_sleep_result() lets dwc3-apple resume xHCI cleanly.
+ */
+static void t6040_sleep_enter_refused_test(struct kunit *test)
+{
+	struct t6040_usb2_phy *tphy = t6040_sleep_test_phy(test);
+	struct phy *phy = t6040_sleep_test_usb2_phy(test, tphy);
+
+	/* The prepare drops what an earlier sleep left. */
+	tphy->sleep_ret = APPLE_ATCPHY_SLEEP_RESET;
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_prepare(phy), 0);
+	KUNIT_EXPECT_TRUE(test, tphy->sleep_armed);
+	KUNIT_EXPECT_EQ(test, tphy->sleep_ret, 0);
+
+	/* Port state changes before suspend so sleep-in-place is no longer valid. */
+	tphy->dp_up = true;
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_enter(phy), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_down);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_reset);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(phy), 0);
+
+	apple_t6040_atcphy_sleep_finish(phy, true);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_armed);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_no_keep);
+	KUNIT_EXPECT_EQ(test, tphy->sleep_ret, 0);
+}
+
+/*
+ * A dark wake sleeps again without a new prepare. Its core setup has replaced
+ * the marker dwc3-apple left in the core before the sleep, so a result of 0
+ * would read as a lost core. A sleep_enter() refused then must leave the
+ * dark wake's APPLE_ATCPHY_SLEEP_RESET, with which dwc3-apple sets the core
+ * up again, and the PHY that is up already has nothing more to do for it.
+ */
+static void t6040_sleep_enter_refused_dark_wake_test(struct kunit *test)
+{
+	struct t6040_usb2_phy *tphy = t6040_sleep_test_phy(test);
+	struct phy *phy = t6040_sleep_test_usb2_phy(test, tphy);
+	u32 *fake_pipehandler = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	u32 *fake_usb2 = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	u32 *fake_evt = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, fake_pipehandler);
+	KUNIT_ASSERT_NOT_NULL(test, fake_usb2);
+	KUNIT_ASSERT_NOT_NULL(test, fake_evt);
+	tphy->pipehandler = (void __iomem *)fake_pipehandler;
+	tphy->usb2 = (void __iomem *)fake_usb2;
+	tphy->evt = (void __iomem *)fake_evt;
+
+	/* A sleep and its dark wake, in the order of dwc3-apple's calls. */
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_prepare(phy), 0);
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_enter(phy), 0);
+	KUNIT_EXPECT_TRUE(test, tphy->sleep_down);
+	KUNIT_EXPECT_TRUE(test, tphy->sleep_reset);
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_result(phy), APPLE_ATCPHY_SLEEP_RESET);
+	KUNIT_ASSERT_EQ(test, apple_t6040_atcphy_sleep_power_up(phy), 0);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_down);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_reset);
+
+	/* DP comes up in the dark wake: the next sleep is refused. */
+	tphy->dp_up = true;
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_enter(phy), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_down);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_reset);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_result(phy), APPLE_ATCPHY_SLEEP_RESET);
+	KUNIT_EXPECT_EQ(test, apple_t6040_atcphy_sleep_power_up(phy), 0);
+
+	apple_t6040_atcphy_sleep_finish(phy, true);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_armed);
+	KUNIT_EXPECT_FALSE(test, tphy->sleep_no_keep);
+	KUNIT_EXPECT_EQ(test, tphy->sleep_ret, 0);
+}
+
 static struct kunit_case t6040_sleep_test_cases[] = {
 	KUNIT_CASE(t6040_sleep_usb_test),
 	KUNIT_CASE(t6040_sleep_no_host_test),
@@ -459,6 +556,8 @@ static struct kunit_case t6040_sleep_test_cases[] = {
 	KUNIT_CASE(t6040_sleep_wake_usb3_test),
 	KUNIT_CASE(t6040_sleep_power_lost_test),
 	KUNIT_CASE(t6040_sleep_cio_wait_test),
+	KUNIT_CASE(t6040_sleep_enter_refused_test),
+	KUNIT_CASE(t6040_sleep_enter_refused_dark_wake_test),
 	{}
 };
 
@@ -496,8 +595,73 @@ static void t6040_usb2_device_needs_tunables_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t6040_usb2_validate(phy, PHY_MODE_USB_HOST, 0, NULL), 0);
 }
 
+/*
+ * A start after a stop powers USB2 before the controller's reset release on
+ * every port, not only on one in CIO: the core's soft reset needs it either way
+ * (linux#5237: USB-C at USB3 dead after its partner dropped).
+ */
+static void t6040_usb2_first_any_port_test(struct kunit *test)
+{
+	struct t6040_usb2_phy *tphy = kunit_kzalloc(test, sizeof(*tphy), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, tphy);
+	tphy->mode = PHY_MODE_USB_HOST;
+	/* The first start after boot: USB2 runs as the boot loader left it. */
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_first(tphy, false));
+
+	/* After a stop of a port without CIO, in either role. */
+	tphy->usb2_first = true;
+	KUNIT_EXPECT_FALSE(test, tphy->cio_up);
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, false));
+	tphy->mode = PHY_MODE_USB_DEVICE;
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, false));
+
+	/* In CIO, as before. */
+	tphy->cio_up = true;
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, false));
+
+	/* Already powered, or no USB2 mode: nothing to do. */
+	tphy->powered = true;
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_first(tphy, false));
+	tphy->powered = false;
+	tphy->mode = PHY_MODE_USB_OTG;
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_first(tphy, false));
+
+	/* After a loss of SoC power, on any port. */
+	tphy->mode = PHY_MODE_USB_HOST;
+	tphy->cio_up = false;
+	tphy->usb2_first = false;
+	tphy->usb2_cold = true;
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, false));
+
+	/* USB2 found off at the start, with no stop seen by this driver. */
+	tphy->usb2_cold = false;
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_first(tphy, false));
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, true));
+	tphy->powered = true;
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_first(tphy, true));
+}
+
+/* Whether USB2 runs, from its control register: as left at boot, or by a power-off. */
+static void t6040_usb2_ctl_off_test(struct kunit *test)
+{
+	/* Running: only the APB reset released, as at the end of the host sequence. */
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_ctl_off(T6040_USB2_CTL_APB_RESET_N));
+	/* t6040_usb2_off_locked(): port reset, SIDDQ, PHY reset. */
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_ctl_off(T6040_USB2_CTL_APB_RESET_N |
+						    T6040_USB2_CTL_PORT_RESET |
+						    T6040_USB2_CTL_SIDDQ |
+						    T6040_USB2_CTL_RESET));
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_ctl_off(T6040_USB2_CTL_SIDDQ));
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_ctl_off(T6040_USB2_CTL_RESET));
+	/* An unclocked bank says nothing. */
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_ctl_off(U32_MAX));
+}
+
 static struct kunit_case t6040_usb2_mode_test_cases[] = {
 	KUNIT_CASE(t6040_usb2_device_needs_tunables_test),
+	KUNIT_CASE(t6040_usb2_first_any_port_test),
+	KUNIT_CASE(t6040_usb2_ctl_off_test),
 	{}
 };
 
@@ -506,5 +670,221 @@ static struct kunit_suite t6040_usb2_mode_test_suite = {
 	.test_cases = t6040_usb2_mode_test_cases,
 };
 
+#define T6040_USB3_ALL_REGIONS	(BIT(T6040_USB3_NR_REGIONS) - 1)
+
+/* T6040/T6041: all seven windows; any one that is missing leaves USB2. */
+static void t6040_usb3_regions_full_test(struct kunit *test)
+{
+	int i;
+
+	KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(T6040_USB3_ALL_REGIONS,
+							T6040_USB3_ALL_REGIONS), -1);
+	/* Described but not mapped: always fatal, tunable-only or not. */
+	for (i = 0; i < T6040_USB3_NR_REGIONS; i++) {
+		unsigned long mapped = T6040_USB3_ALL_REGIONS & ~BIT(i);
+
+		KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(T6040_USB3_ALL_REGIONS, mapped), i);
+	}
+}
+
+/* T6032: no axi2af-lioa and no common-cfg window in reg-names, so no tunable for them. */
+static void t6040_usb3_regions_t6032_test(struct kunit *test)
+{
+	unsigned long t6032 = T6040_USB3_ALL_REGIONS &
+			      ~(BIT(T6040_USB3_AXI2AF_LIOA) | BIT(T6040_USB3_COMMON_CFG));
+
+	KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(t6032, t6032), -1);
+	/* core, cfg and cpu cannot be left out. */
+	KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(t6032 & ~BIT(T6040_USB3_CORE),
+							t6032 & ~BIT(T6040_USB3_CORE)),
+			T6040_USB3_CORE);
+	KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(t6032 & ~BIT(T6040_USB3_CFG),
+							t6032 & ~BIT(T6040_USB3_CFG)),
+			T6040_USB3_CFG);
+	KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(t6032 & ~BIT(T6040_USB3_CPU),
+							t6032 & ~BIT(T6040_USB3_CPU)),
+			T6040_USB3_CPU);
+}
+
+/*
+ * Four-lane DP alt mode (pin C/E) keeps the SuperSpeed lanes lent to DP even
+ * while DP is temporarily powered down across S2R or hibernation restore,
+ * whereas pin D (two-lane DP) shares the PHY with USB3.
+ */
+static void t6040_usb3_dp_four_lanes_held_test(struct kunit *test)
+{
+	struct t6040_usb2_phy *tphy = kunit_kzalloc(test, sizeof(*tphy), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, tphy);
+	mutex_init(&tphy->lock);
+	tphy->usb3_ok = true;
+
+	/* Four-lane DP alt mode with DP PHY still off after wake/restore. */
+	tphy->dp_alt = true;
+	tphy->dp_two_lanes = false;
+	tphy->dp_up = false;
+	KUNIT_EXPECT_TRUE(test, t6040_dp_holds_usb3_lanes(tphy));
+	scoped_guard(mutex, &tphy->lock)
+		t6040_usb3_up_locked(tphy);
+	KUNIT_EXPECT_FALSE(test, tphy->usb3_up);
+	KUNIT_EXPECT_TRUE(test, tphy->usb3_lent);
+
+	/* Pin D (two-lane DP) shares the lanes with USB3 when DP is off. */
+	tphy->dp_two_lanes = true;
+	KUNIT_EXPECT_FALSE(test, t6040_dp_holds_usb3_lanes(tphy));
+}
+
+static struct kunit_case t6040_usb3_region_test_cases[] = {
+	KUNIT_CASE(t6040_usb3_regions_full_test),
+	KUNIT_CASE(t6040_usb3_regions_t6032_test),
+	KUNIT_CASE(t6040_usb3_dp_four_lanes_held_test),
+	{}
+};
+
+static struct kunit_suite t6040_usb3_region_test_suite = {
+	.name = "phy-apple-t6040-usb3-regions",
+	.test_cases = t6040_usb3_region_test_cases,
+};
+
+/*
+ * A USB2-only node returns 0 from t6040_dp_probe() with tphy->dp left NULL.
+ * of_phy_get() treats only IS_ERR() as failure and immediately dereferences
+ * phy->ops->owner on NULL, so xlate must return ERR_PTR(-ENODEV) instead.
+ */
+static void t6040_usb2_xlate_missing_phy_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "t6040-xlate-test");
+	struct t6040_usb2_phy *tphy = kunit_kzalloc(test, sizeof(*tphy), GFP_KERNEL);
+	struct phy *usb2 = kunit_kzalloc(test, sizeof(*usb2), GFP_KERNEL);
+	struct phy *usb3 = kunit_kzalloc(test, sizeof(*usb3), GFP_KERNEL);
+	struct phy *dp = kunit_kzalloc(test, sizeof(*dp), GFP_KERNEL);
+	struct of_phandle_args args = { .args_count = 1 };
+	struct phy *res;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, tphy);
+	KUNIT_ASSERT_NOT_NULL(test, usb2);
+	KUNIT_ASSERT_NOT_NULL(test, usb3);
+	KUNIT_ASSERT_NOT_NULL(test, dp);
+
+	dev_set_drvdata(dev, tphy);
+	tphy->phy = usb2;
+
+	args.args[0] = PHY_TYPE_USB2;
+	KUNIT_EXPECT_PTR_EQ(test, t6040_usb2_xlate(dev, &args), usb2);
+
+	args.args[0] = PHY_TYPE_DP;
+	res = t6040_usb2_xlate(dev, &args);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(res));
+	if (IS_ERR(res))
+		KUNIT_EXPECT_EQ(test, PTR_ERR(res), -ENODEV);
+
+	args.args[0] = PHY_TYPE_USB3;
+	res = t6040_usb2_xlate(dev, &args);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(res));
+	if (IS_ERR(res))
+		KUNIT_EXPECT_EQ(test, PTR_ERR(res), -ENODEV);
+
+	tphy->usb3 = usb3;
+	tphy->dp = dp;
+	args.args[0] = PHY_TYPE_USB3;
+	KUNIT_EXPECT_PTR_EQ(test, t6040_usb2_xlate(dev, &args), usb3);
+	args.args[0] = PHY_TYPE_DP;
+	KUNIT_EXPECT_PTR_EQ(test, t6040_usb2_xlate(dev, &args), dp);
+
+	tphy->phy = NULL;
+	args.args[0] = PHY_TYPE_USB2;
+	res = t6040_usb2_xlate(dev, &args);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(res));
+	if (IS_ERR(res))
+		KUNIT_EXPECT_EQ(test, PTR_ERR(res), -ENODEV);
+}
+
+static int t6040_dp_set_rate_timeout_stub(struct t6040_usb2_phy *tphy, int idx)
+{
+	return -ETIMEDOUT;
+}
+
+/*
+ * A failing pin-D link-down during DP power_off must still finish teardown and
+ * return 0 so phy_power_off() releases power_count and runtime PM, and the port
+ * is not left wedged with dp_up/dp_mode_two_lanes stuck set.
+ */
+static void t6040_dp_power_off_pin_d_timeout_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "t6040-dp-off-test");
+	struct t6040_usb2_phy *tphy = t6040_sleep_test_phy(test);
+	struct phy *dp = kunit_kzalloc(test, sizeof(*dp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, dp);
+
+	tphy->dev = dev;
+	mutex_init(&tphy->lock);
+	phy_set_drvdata(dp, tphy);
+
+	tphy->dp_up = true;
+	tphy->dp_mode_two_lanes = true;
+	tphy->dp_rate = 2;
+	tphy->usb3_on = false;
+	tphy->usb3_up = false;
+
+	kunit_activate_static_stub(test, t6040_dp_set_rate,
+				   t6040_dp_set_rate_timeout_stub);
+
+	KUNIT_EXPECT_EQ(test, t6040_dp_power_off(dp), 0);
+	KUNIT_EXPECT_FALSE(test, tphy->dp_up);
+	KUNIT_EXPECT_FALSE(test, tphy->dp_mode_two_lanes);
+	KUNIT_EXPECT_EQ(test, tphy->dp_rate, -1);
+	KUNIT_EXPECT_TRUE(test, t6040_can_sleep_in_place(tphy));
+}
+
+/*
+ * If 4-lane DP PHY bring-up fails in t6040_usb3_wake(), t6040_dp_phy_init()
+ * must put CFG back to sleep and t6040_dp_power_on() must reclaim USB3 lanes
+ * rather than leaving CFG unclamped and usb3_lent stuck set.
+ */
+static void t6040_dp_power_on_wake_fail_cleanup_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "t6040-dp-on-test");
+	struct t6040_usb2_phy *tphy = kunit_kzalloc(test, sizeof(*tphy), GFP_KERNEL);
+	struct phy *dp = kunit_kzalloc(test, sizeof(*dp), GFP_KERNEL);
+	u32 *fake_cfg = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	u32 ctrl;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, tphy);
+	KUNIT_ASSERT_NOT_NULL(test, dp);
+	KUNIT_ASSERT_NOT_NULL(test, fake_cfg);
+
+	tphy->dev = dev;
+	mutex_init(&tphy->lock);
+	phy_set_drvdata(dp, tphy);
+	tphy->regs[T6040_USB3_CFG] = (void __iomem *)fake_cfg;
+	tphy->usb3_ok = true;
+	tphy->dp_ok = true;
+
+	KUNIT_EXPECT_EQ(test, t6040_dp_power_on(dp), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, tphy->dp_up);
+	KUNIT_EXPECT_FALSE(test, tphy->usb3_lent);
+
+	ctrl = fake_cfg[T6040_CFG_CTRL / sizeof(u32)];
+	KUNIT_EXPECT_EQ(test, ctrl & T6040_CFG_CTRL_SLEEP_B_SML, 0U);
+	KUNIT_EXPECT_NE(test, ctrl & T6040_CFG_CTRL_CLAMP, 0U);
+}
+
+static struct kunit_case t6040_dp_xlate_test_cases[] = {
+	KUNIT_CASE(t6040_usb2_xlate_missing_phy_test),
+	KUNIT_CASE(t6040_dp_power_off_pin_d_timeout_test),
+	KUNIT_CASE(t6040_dp_power_on_wake_fail_cleanup_test),
+	{}
+};
+
+static struct kunit_suite t6040_dp_xlate_test_suite = {
+	.name = "phy-apple-t6040-dp-xlate",
+	.test_cases = t6040_dp_xlate_test_cases,
+};
+
 kunit_test_suites(&t6040_recovery_test_suite, &t6040_sleep_test_suite,
-		  &t6040_usb2_mode_test_suite);
+		  &t6040_usb2_mode_test_suite, &t6040_usb3_region_test_suite,
+		  &t6040_dp_xlate_test_suite);

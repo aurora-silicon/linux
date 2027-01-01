@@ -2,7 +2,8 @@
 # macsmc-j713.py checks the J713 SMC GPIO callbacks against a mocked SMC transport.
 # atc-t8132-usb3.py runs on the build host against a CPU MMIO model.
 # atc-sleep-pd.py checks ATC sleep power-domain parent resolution against host mocks.
-# pmgr-inherited.py checks admission and lifecycle against host register mocks.
+# pinctrl-apple-gpio.py checks girq->parents lifetime against gpiolib mocks.
+# pinctrl-apple-gpio.py pmgr-inherited.py checks admission and lifecycle against host register mocks.
 # dwc3-initial-role.py checks initial host-role admission before core reset.
 # dwc3-sleep-gadget.py checks the device-role disconnect/reconnect around suspend-to-idle.
 # sn201202x-transport.py checks the production SPMI selection and payload path.
@@ -19,7 +20,7 @@ TEST_PROGS := macsmc-j713.py atc-t8132-usb3.py atc-sleep-pd.py pmgr-inherited.py
 	      sn201202x-transport.py bcm4377-dma-window.py bcm4377-radio-sids.py \
 	      bcm4377-state-wait.py bcm4377-rti-address.py aop-als.py aop-las.py \
 	      aop-motion.py aop-devmotion.py aop-temp.py centauri-t6050-probe.py dart-s2idle-retention.py \
-	      sep-ioctl-fuzz.py dwc3-sleep-gadget.py
+	      sep-ioctl-fuzz.py dwc3-sleep-gadget.py pci-resume.py
 TEST_FILES := j813-peripherals.sh
 
 include ../../lib.mk

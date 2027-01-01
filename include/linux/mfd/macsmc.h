@@ -85,6 +85,7 @@ struct apple_smc_wake_reason;
 /**
  * struct apple_smc
  * @dev: Underlying device struct for the physical backend device
+ * @bind_gen: Generation of the initialized SMC session, zero before startup
  * @key_count: Number of available SMC keys
  * @first_key: First valid SMC key
  * @last_key: Last valid SMC key
@@ -124,6 +125,12 @@ struct apple_smc {
 	bool ap_notified;
 	/* Told of a coming sleep, and not yet of its end. */
 	bool sleep_warned;
+	bool managed_warned;
+	bool managed_cio_used;
+	/* Told over the ordinary lane that the AP sleeps: an event now has to end the sleep. */
+	bool sleep_told;
+	/* Notifications taken out of the outbox. */
+	atomic_t notifications;
 	const struct apple_sleep_smc_policy *sleep_policy;
 	u64 sleep_warn_ack;
 	u64 sleep_pmvc_at;
@@ -161,6 +168,8 @@ struct apple_smc {
 	/* apple,sleep-pmvc: when set, the pmVC value written at the sleep commit. */
 	bool sleep_pmvc_set;
 	u32 sleep_pmvc;
+	/* pmVC was written at sleep commit without sleep_policy and must be restored on refusal. */
+	bool sleep_pmvc_written;
 	/* apple,sleep-low-pins: SMC GPIOs low from the sleep notice to after waka. */
 	u32 sleep_low_pins[4];
 	unsigned int sleep_low_pin_count;
@@ -168,22 +177,18 @@ struct apple_smc {
 	unsigned long sleep_low_pins_lowered;
 	/* To be told at the noirq suspend, after the debug link's cut. */
 	bool sleep_warn_late;
-	/* In a noirq phase: replies are polled for. */
-	bool polled;
+	/* Active noirq polled-mode callers; protected by @mutex. */
+	unsigned int polled_count;
 	/* MBSW at the last wake: what the SMC had woken the AP for. */
 	u64 wake_record;
 	/*
-	 * J714s: dark wakes since the last full wake (for a port or the radio alone), those for the
+	 * Dark wakes since the last full wake (for a port or the radio alone), those for the
 	 * radio alone among them, and when the last sleep began.
 	 */
 	unsigned int dark_wakes, radio_dark_wakes;
-	/* MBSW bits that, alone, are a dark wake (apple,dark-wake-reasons) */
-	u64 dark_wake_mask;
 	ktime_t sleep_entry_boot, sleep_entry_mono;
-	/* MBSW's bits as this SoC numbers them, from the probe. */
+	/* MBSW's bits as the board's device tree numbers them, from the probe. */
 	const struct apple_smc_wake_reason *wake_reasons;
-	/* wake_reasons came from the board's device tree, not a built-in table */
-	bool wake_reasons_described;
 
 	struct completion init_done;
 	enum apple_smc_boot_stage boot_stage;
@@ -193,6 +198,11 @@ struct apple_smc {
 	struct apple_rtkit_shmem shmem;
 
 	unsigned int msg_id;
+	/*
+	 * The last command timed out and still owns the shared buffer, until the reply to it or to
+	 * a later one: the SMC works through them in order. Protected by @mutex.
+	 */
+	bool reply_late;
 
 	bool atomic_mode;
 	bool atomic_pending;
@@ -441,47 +451,51 @@ APPLE_SMC_TYPE_OPS(s8)
 struct device;
 
 /*
- * Hotspot fan-assistance thresholds read from the machine's SMC hwmon device
- * tree node (macsmc_soc_die active trip temperature, hysteresis-derived
- * release temperature, and minimum hold time).
- */
-struct macsmc_hwmon_fan_assist {
-	int trigger_mc;
-	int release_mc;
-	unsigned int hold_ms;
-};
-
-/*
  * The SMC hwmon cell's fan control for a kernel thermal policy (a GPU
  * governor): see drivers/hwmon/macsmc-hwmon.c.
  */
 #if IS_REACHABLE(CONFIG_SENSORS_MACSMC_HWMON)
 int macsmc_hwmon_fans_request(struct device *dev, unsigned int permille,
 			      unsigned int min_step_rpm);
-int macsmc_hwmon_fans_request_manual(struct device *dev, unsigned int permille,
-				     unsigned int min_step_rpm);
-bool macsmc_hwmon_hotspot_assist_available(void);
-int macsmc_hwmon_hotspot_assist_policy(struct device *dev,
-				       struct macsmc_hwmon_fan_assist *policy);
+bool macsmc_hwmon_fans_managed(struct device *dev);
+void macsmc_hwmon_fans_set_target_offset(struct device *dev, unsigned int offset_mc);
 #else
 static inline int macsmc_hwmon_fans_request(struct device *dev, unsigned int permille,
 					    unsigned int min_step_rpm)
 {
 	return -ENODEV;
 }
-static inline int macsmc_hwmon_fans_request_manual(struct device *dev, unsigned int permille,
-						   unsigned int min_step_rpm)
-{
-	return -ENODEV;
-}
-static inline bool macsmc_hwmon_hotspot_assist_available(void)
+
+static inline bool macsmc_hwmon_fans_managed(struct device *dev)
 {
 	return false;
 }
-static inline int macsmc_hwmon_hotspot_assist_policy(struct device *dev,
-						     struct macsmc_hwmon_fan_assist *policy)
+
+static inline void macsmc_hwmon_fans_set_target_offset(struct device *dev,
+						       unsigned int offset_mc)
+{
+}
+#endif
+
+/*
+ * Thermal pressure events forwarded from SMC RTKit syslog.
+ * Notifier callers receive APPLE_SMC_THERMAL_SLEEP_DEMAND when the SMC
+ * requests an OS thermal-pressure sleep before pulling power.
+ */
+#define APPLE_SMC_THERMAL_SLEEP_DEMAND	1UL
+
+#if IS_REACHABLE(CONFIG_MFD_MACSMC)
+int apple_smc_register_thermal_notifier(struct notifier_block *nb);
+int apple_smc_unregister_thermal_notifier(struct notifier_block *nb);
+#else
+static inline int apple_smc_register_thermal_notifier(struct notifier_block *nb)
 {
 	return -ENODEV;
+}
+
+static inline int apple_smc_unregister_thermal_notifier(struct notifier_block *nb)
+{
+	return 0;
 }
 #endif
 

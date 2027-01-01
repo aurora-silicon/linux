@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Included by pmgr-pwrstate.c: power transitions and apple,no-auto-pm.
+ * Included by pmgr-pwrstate.c: power transitions, apple,no-auto-pm and the
+ * read-only boot CLKGATE census.
  * The emulated register can delay or withhold the parent and actual ACKs.
  */
 #include <linux/ktime.h>
@@ -22,12 +23,14 @@ struct pmgr_ps_test_reg {
 	unsigned int busy_writes;
 	unsigned int auto_writes;	/* writes that enabled automatic PM */
 	bool latched;		/* bit 11 latched: on stops at clock-gated, off still reaches 0 */
-	bool latch_sticky;	/* not even a PS reset clears it */
 	unsigned int reset_writes;	/* writes with the PS reset bit */
 	unsigned int flag_writes;	/* writes that would clear a WAS_*GATED flag */
 	bool auto_gated;	/* actual stays lowered while AUTO_ENABLE is set */
+	unsigned int nreads;	/* every read */
 	unsigned int nwrites;	/* every write; the first of them are in @writes */
 	u32 writes[8];
+	struct generic_pm_domain *parent[2];	/* to be locked at every write */
+	unsigned int unsettled_writes;	/* writes without */
 };
 
 /*
@@ -43,6 +46,7 @@ static int pmgr_ps_test_read(void *ctx, unsigned int reg, unsigned int *val)
 {
 	struct pmgr_ps_test_reg *r = ctx;
 
+	r->nreads++;
 	if (FIELD_GET(APPLE_PMGR_PS_TARGET, r->val) != APPLE_PMGR_PS_ACTIVE)
 		goto out;
 	if (r->auto_gated && (r->val & APPLE_PMGR_AUTO_ENABLE))
@@ -90,6 +94,9 @@ static int pmgr_ps_test_write(void *ctx, unsigned int reg, unsigned int val)
 	if (r->write_error)
 		return -EIO;
 
+	for (unsigned int i = 0; i < ARRAY_SIZE(r->parent); i++)
+		if (r->parent[i] && !spin_is_locked(&r->parent[i]->slock))
+			r->unsettled_writes++;
 	if (r->nwrites < ARRAY_SIZE(r->writes))
 		r->writes[r->nwrites] = val;
 	r->nwrites++;
@@ -97,7 +104,7 @@ static int pmgr_ps_test_write(void *ctx, unsigned int reg, unsigned int val)
 		r->auto_gated = false;
 	if (val & APPLE_PMGR_PS_RESET) {
 		r->reset_writes++;
-		if (r->latched && !r->latch_sticky) {
+		if (r->latched) {
 			r->latched = false;
 			parent = 0;
 		}
@@ -116,7 +123,7 @@ static int pmgr_ps_test_write(void *ctx, unsigned int reg, unsigned int val)
 		if (r->parent_stuck || r->parent_reads || r->parent_delay_us)
 			parent = APPLE_PMGR_BUSY;
 	}
-	actual = r->stuck || r->active_reads ||
+	actual = r->auto_gated || r->stuck || r->active_reads ||
 		 (FIELD_GET(APPLE_PMGR_PS_TARGET, val) == APPLE_PMGR_PS_ACTIVE &&
 		  r->active_delay_us) || parent ?
 		 FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val) : FIELD_GET(APPLE_PMGR_PS_TARGET, val);
@@ -160,6 +167,7 @@ static struct apple_pmgr_ps *pmgr_ps_test_named_domain(struct kunit *test, const
 	KUNIT_ASSERT_NOT_NULL(test, ps);
 	ps->dev = dev;
 	ps->genpd.name = "test";
+	INIT_LIST_HEAD(&ps->genpd.child_links);
 	ps->no_auto_pm = no_auto_pm;
 	ps->regmap = devm_regmap_init(dev, NULL, r, &pmgr_ps_test_regmap);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ps->regmap);
@@ -371,28 +379,39 @@ static void pmgr_ps_power_on_sleep_stuck_test(struct kunit *test)
 }
 
 /*
- * A latched bit 11 (T8140 ANE_SYS after sleep: 0x2b4f) is cleared by a PS reset
- * while the domain is off, and the power-on then completes.
+ * A latched bit 11 on power-on (e.g. ANE_SYS stopping at 0x2b4f) must never
+ * pulse PS_RESET (which hangs the SoC in both sleep and runtime PM), including
+ * on the failed power-on rollback of a T8140 (macos_lower) domain. Outside
+ * system sleep, fail with -ETIMEDOUT and roll back to PWRGATE.
  */
-static void pmgr_ps_power_on_latch_cleared_test(struct kunit *test)
+static void pmgr_ps_power_on_latch_fails_test(struct kunit *test)
 {
 	struct pmgr_ps_test_reg *r;
 	struct apple_pmgr_ps *ps;
 
 	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_PWRGATE, false, &r);
 	r->latched = true;
-	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
-	KUNIT_EXPECT_EQ(test, r->reset_writes, 1U);
-	KUNIT_EXPECT_FALSE(test, r->val & (APPLE_PMGR_BUSY | APPLE_PMGR_PS_RESET));
-	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_ACTIVE);
-	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
-	KUNIT_EXPECT_EQ(test, r->auto_writes, 1U);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_PS_RESET);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
+
+	/* T8140 (macos_lower): failed power-on rollback must not pulse PS_RESET either. */
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_PWRGATE, true, &r);
+	ps->macos_lower = true;
+	r->latched = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_PS_RESET);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
 }
 
 /*
- * Not in the noirq phase of a system sleep (no PS reset there: it hangs the
- * T8140). The power-on fails, which genpd ignores in that phase, and the
- * domain stays requested on.
+ * In system sleep a latched bit 11 also skips PS_RESET and fails with
+ * -ETIMEDOUT, keeping TARGET active for genpd's noirq phase; outside sleep it
+ * fails with -ETIMEDOUT without PS_RESET and rolls back to PWRGATE.
  */
 static void pmgr_ps_power_on_latch_sleep_test(struct kunit *test)
 {
@@ -409,24 +428,10 @@ static void pmgr_ps_power_on_latch_sleep_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_CLKGATE);
 	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
 
-	/* The same domain after the sleep: the recovery runs again. */
+	/* Outside system sleep: still no PS_RESET; rolls back to PWRGATE. */
 	ps->system_sleep = false;
-	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
-	KUNIT_EXPECT_EQ(test, r->reset_writes, 1U);
-	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
-}
-
-/* A latch the reset does not clear still fails, and the domain is requested off. */
-static void pmgr_ps_power_on_latch_sticky_test(struct kunit *test)
-{
-	struct pmgr_ps_test_reg *r;
-	struct apple_pmgr_ps *ps;
-
-	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_PWRGATE, true, &r);
-	r->latched = true;
-	r->latch_sticky = true;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
-	KUNIT_EXPECT_EQ(test, r->reset_writes, 1U);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
 	KUNIT_EXPECT_FALSE(test, r->val & APPLE_PMGR_PS_RESET);
 	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_PWRGATE);
 	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
@@ -940,14 +945,14 @@ static struct generic_pm_domain *pmgr_ps_test_register_parent(struct kunit *test
 	KUNIT_ASSERT_NOT_NULL(test, pd);
 	pd->name = kunit_kstrdup(test, name, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, pd->name);
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
 	pd->flags = GENPD_FLAG_IRQ_SAFE;
 	/* Keep on-at-boot test parents on; no consumer probes, so sync_state would power them off. */
 	if (!is_off)
 		pd->flags |= GENPD_FLAG_NO_SYNC_STATE;
 	KUNIT_ASSERT_EQ(test, pm_genpd_init(pd, NULL, is_off), 0);
 
-	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, c);
 	c->np = np;
 	c->genpd = pd;
 	c->active = true;
@@ -1113,6 +1118,207 @@ static void pmgr_ps_probe_deferred_parent_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, ps);
 	KUNIT_EXPECT_NULL(test, ps->genpd.provider);
 	KUNIT_EXPECT_NULL(test, ps->genpd.dev.p);
+}
+
+struct pmgr_ps_test_sub_cleanup {
+	struct device_node *np;
+	struct generic_pm_domain *genpd;
+	struct generic_pm_domain *parents[2];
+};
+
+static void pmgr_ps_test_sub_cleanup_action(void *data)
+{
+	struct pmgr_ps_test_sub_cleanup *c = data;
+
+	of_genpd_del_provider(c->np);
+	WARN_ON(pm_genpd_remove_subdomain(c->parents[1], c->genpd));
+	WARN_ON(pm_genpd_remove_subdomain(c->parents[0], c->genpd));
+	WARN_ON(pm_genpd_remove(c->genpd));
+}
+
+static void pmgr_ps_t6030_atc3_usb_always_on_test(struct kunit *test)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	struct device_node *box, *pmgr, *p0, *p1, *usb_legacy, *phy_legacy;
+	struct device_node *p0_fix, *p1_fix, *usb_fix, *phy_fix;
+	struct device_node *p0_dis, *p1_dis, *usb_dis, *phy_dis;
+	struct device_node *p0_probe, *p1_probe, *probe_child;
+	struct pmgr_ps_test_cs *tree, *links;
+	struct generic_pm_domain *p0_pd, *p1_pd;
+	struct pmgr_ps_test_sub_cleanup *sub_cleanup;
+	struct pmgr_ps_test_reg *r;
+	struct platform_device *pdev;
+	struct apple_pmgr_ps *ps;
+	struct of_changeset *cs;
+	struct regmap *regmap;
+	u32 reg_prop[2] = { APPLE_PMGR_T6030_ATC3_USB, 4 };
+	u32 phandles[2];
+	char name[48], p0_name[56], p1_name[56];
+	int ret;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	cs = pmgr_ps_test_cs(test, &tree);
+	snprintf(name, sizeof(name), "kunit-t6030-atc3-%d", atomic_inc_return(&instance));
+	snprintf(p0_name, sizeof(p0_name), "%s-aon", name);
+	snprintf(p1_name, sizeof(p1_name), "%s-common", name);
+	box = pmgr_ps_test_node(test, cs, of_root, name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, box, "status", "disabled"), 0);
+	pmgr = pmgr_ps_test_node(test, cs, box, "power-management");
+
+	/* Case 1: fixed DTB (atcphy3 attaches directly to ps_atc3_usb). */
+	p0_fix = pmgr_ps_test_node(test, cs, pmgr, "fix-aon");
+	p1_fix = pmgr_ps_test_node(test, cs, pmgr, "fix-common");
+	usb_fix = pmgr_ps_test_node(test, cs, pmgr, "fix-usb");
+	phy_fix = pmgr_ps_test_node(test, cs, box, "fix-phy");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p0_fix, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p1_fix, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, usb_fix, "compatible",
+							   "apple,t6030-pmgr-pwrstate"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, usb_fix, "label", "atc3_usb"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, usb_fix, "reg", reg_prop,
+							     ARRAY_SIZE(reg_prop)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, usb_fix, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, phy_fix, "compatible",
+							   "apple,t6030-atcphy"), 0);
+
+	/* Case 2: disabled atcphy3 on ps_atc3_common does not force ps_atc3_usb always-on. */
+	p0_dis = pmgr_ps_test_node(test, cs, pmgr, "dis-aon");
+	p1_dis = pmgr_ps_test_node(test, cs, pmgr, "dis-common");
+	usb_dis = pmgr_ps_test_node(test, cs, pmgr, "dis-usb");
+	phy_dis = pmgr_ps_test_node(test, cs, box, "dis-phy");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p0_dis, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p1_dis, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, usb_dis, "compatible",
+							   "apple,t6030-pmgr-pwrstate"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, usb_dis, "label", "atc3_usb"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, usb_dis, "reg", reg_prop,
+							     ARRAY_SIZE(reg_prop)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, usb_dis, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, phy_dis, "compatible",
+							   "apple,t6030-atcphy"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, phy_dis, "status", "disabled"), 0);
+
+	/* Case 3: legacy DTB (available atcphy3 attaches only to ps_atc3_common). */
+	p0 = pmgr_ps_test_node(test, cs, pmgr, "power-controller@d0");
+	p1 = pmgr_ps_test_node(test, cs, pmgr, "power-controller@4f8");
+	usb_legacy = pmgr_ps_test_node(test, cs, pmgr, "power-controller@f0");
+	phy_legacy = pmgr_ps_test_node(test, cs, box, "phy@1303000000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p0, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p1, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, usb_legacy, "compatible",
+							   "apple,t6030-pmgr-pwrstate"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, usb_legacy, "label", "atc3_usb"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, usb_legacy, "reg", reg_prop,
+							     ARRAY_SIZE(reg_prop)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, usb_legacy, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, phy_legacy, "compatible",
+							   "apple,t6030-atcphy"), 0);
+
+	/*
+	 * Case 4: multi-parent cold always-on probe using a unique genpd name so
+	 * running on a live T6030 never collides with the real atc3_usb provider.
+	 */
+	p0_probe = pmgr_ps_test_node(test, cs, pmgr, "probe-aon");
+	p1_probe = pmgr_ps_test_node(test, cs, pmgr, "probe-common");
+	probe_child = pmgr_ps_test_node(test, cs, pmgr, "probe-usb");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p0_probe, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p1_probe, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, probe_child, "compatible",
+							   "apple,t6030-pmgr-pwrstate"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, probe_child, "label", name), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(cs, probe_child, "apple,always-on"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, probe_child, "reg", reg_prop,
+							     ARRAY_SIZE(reg_prop)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, probe_child, "#power-domain-cells", 0),
+			0);
+	pmgr_ps_test_cs_apply(test, tree);
+
+	p0_fix->phandle = pmgr_ps_test_free_phandle(0x7fff3000);
+	p1_fix->phandle = pmgr_ps_test_free_phandle(p0_fix->phandle + 1);
+	usb_fix->phandle = pmgr_ps_test_free_phandle(p1_fix->phandle + 1);
+	p0_dis->phandle = pmgr_ps_test_free_phandle(usb_fix->phandle + 1);
+	p1_dis->phandle = pmgr_ps_test_free_phandle(p0_dis->phandle + 1);
+	usb_dis->phandle = pmgr_ps_test_free_phandle(p1_dis->phandle + 1);
+	p0->phandle = pmgr_ps_test_free_phandle(usb_dis->phandle + 1);
+	p1->phandle = pmgr_ps_test_free_phandle(p0->phandle + 1);
+	usb_legacy->phandle = pmgr_ps_test_free_phandle(p1->phandle + 1);
+	p0_probe->phandle = pmgr_ps_test_free_phandle(usb_legacy->phandle + 1);
+	p1_probe->phandle = pmgr_ps_test_free_phandle(p0_probe->phandle + 1);
+
+	cs = pmgr_ps_test_cs(test, &links);
+	phandles[0] = p0_fix->phandle;
+	phandles[1] = p1_fix->phandle;
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, usb_fix, "power-domains",
+							     phandles, ARRAY_SIZE(phandles)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, phy_fix, "power-domains",
+							usb_fix->phandle), 0);
+
+	phandles[0] = p0_dis->phandle;
+	phandles[1] = p1_dis->phandle;
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, usb_dis, "power-domains",
+							     phandles, ARRAY_SIZE(phandles)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, phy_dis, "power-domains",
+							p1_dis->phandle), 0);
+
+	phandles[0] = p0->phandle;
+	phandles[1] = p1->phandle;
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, usb_legacy, "power-domains",
+							     phandles, ARRAY_SIZE(phandles)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, phy_legacy, "power-domains",
+							p1->phandle), 0);
+
+	phandles[0] = p0_probe->phandle;
+	phandles[1] = p1_probe->phandle;
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, probe_child, "power-domains",
+							     phandles, ARRAY_SIZE(phandles)), 0);
+	pmgr_ps_test_cs_apply(test, links);
+
+	KUNIT_EXPECT_FALSE(test, apple_pmgr_ps_always_on(usb_fix, APPLE_PMGR_T6030_ATC3_USB,
+							 "atc3_usb"));
+	KUNIT_EXPECT_FALSE(test, apple_pmgr_ps_always_on(usb_dis, APPLE_PMGR_T6030_ATC3_USB,
+							 "atc3_usb"));
+	KUNIT_EXPECT_TRUE(test, apple_pmgr_ps_always_on(usb_legacy, APPLE_PMGR_T6030_ATC3_USB,
+							"atc3_usb"));
+
+	/*
+	 * Off-at-boot multi-parent always-on domain waits until all parents exist
+	 * (zero MMIO writes), then powers parents on before raising itself.
+	 */
+	p0_pd = pmgr_ps_test_register_parent(test, p0_probe, p0_name, true);
+	r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	r->val = FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_CLKGATE) |
+		 FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_CLKGATE);
+	pdev = pmgr_ps_test_probe_pdev(test, probe_child);
+	regmap = devm_regmap_init(&pdev->dev, NULL, r, &pmgr_ps_test_regmap);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, regmap);
+
+	ret = apple_pmgr_ps_probe_with_regmap(pdev, regmap);
+	KUNIT_EXPECT_TRUE(test, ret == -EPROBE_DEFER || ret == -ENODEV || ret == -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+
+	p1_pd = pmgr_ps_test_register_parent(test, p1_probe, p1_name, true);
+	/* Allocate cleanup record before publishing so OOM cannot leak a live provider. */
+	sub_cleanup = kunit_kzalloc(test, sizeof(*sub_cleanup), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sub_cleanup);
+	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_probe_with_regmap(pdev, regmap), 0);
+	ps = platform_get_drvdata(pdev);
+	KUNIT_ASSERT_NOT_NULL(test, ps);
+	sub_cleanup->np = probe_child;
+	sub_cleanup->genpd = &ps->genpd;
+	sub_cleanup->parents[0] = p0_pd;
+	sub_cleanup->parents[1] = p1_pd;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pmgr_ps_test_sub_cleanup_action,
+							sub_cleanup), 0);
+
+	KUNIT_EXPECT_TRUE(test, !!(ps->genpd.flags & GENPD_FLAG_ALWAYS_ON));
+	KUNIT_EXPECT_EQ(test, ps->genpd.status, GENPD_STATE_ON);
+	KUNIT_EXPECT_EQ(test, p0_pd->status, GENPD_STATE_ON);
+	KUNIT_EXPECT_EQ(test, p1_pd->status, GENPD_STATE_ON);
+	KUNIT_EXPECT_EQ(test, atomic_read(&p0_pd->sd_count), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&p1_pd->sd_count), 1);
 }
 #endif
 
@@ -1706,6 +1912,38 @@ static void pmgr_ps_power_off_auto_two_step_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
 	KUNIT_ASSERT_EQ(test, r->nwrites, 1U);
 	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->writes[0]), APPLE_PMGR_PS_PWRGATE);
+
+	/* Stage-1 write failure must abort before lowering target. */
+	ps = pmgr_ps_test_unique_domain(test,
+					FIELD_PREP(APPLE_PMGR_PS_AUTO, 0xf) |
+					APPLE_PMGR_AUTO_ENABLE |
+					FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) |
+					FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_PWRGATE),
+					"auto_write_fail", &r);
+	r->auto_gated = true;
+	r->write_error = true;
+	ps->auto_pm_opt_in = true;
+
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), -EIO);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+
+	/* Stage-1 poll timeout must abort before writing the lower target. */
+	ps = pmgr_ps_test_unique_domain(test,
+					FIELD_PREP(APPLE_PMGR_PS_AUTO, 0xf) |
+					APPLE_PMGR_AUTO_ENABLE |
+					FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) |
+					FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_PWRGATE),
+					"auto_poll_fail", &r);
+	r->auto_gated = true;
+	r->stuck = true;
+	ps->auto_pm_opt_in = true;
+
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), -ETIMEDOUT);
+	/* Stage 1 clears AUTO_ENABLE and power-off rollback writes ACTIVE; never PWRGATE. */
+	KUNIT_ASSERT_EQ(test, r->nwrites, 2U);
+	for (unsigned int i = 0; i < r->nwrites; i++)
+		KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->writes[i]),
+				APPLE_PMGR_PS_ACTIVE);
 }
 
 /*
@@ -1747,6 +1985,74 @@ static void pmgr_ps_restore_noirq_test(struct kunit *test)
 	ps->firmware_owned = true;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_restore_noirq(ps->dev), 0);
 	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+}
+
+/*
+ * A write outside genpd's own transitions waits until no parent changes state: T8152's power
+ * state director switches a child itself while it powers up the parent. The locks of all
+ * parents are held at every write, and none is left behind.
+ */
+static void pmgr_ps_settled_parents_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct generic_pm_domain *parent;
+	struct gpd_link link[2] = {};
+	struct device_node *node;
+	struct apple_pmgr_ps *ps;
+	unsigned long flags;
+
+	parent = kunit_kcalloc(test, ARRAY_SIZE(link), sizeof(*parent), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, parent);
+	/* Without a parent: not in the always-on PMGR */
+	node = kunit_kzalloc(test, sizeof(*node), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, node);
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-settled", APPLE_PMGR_PS_ACTIVE,
+				       false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	dev_set_drvdata(ps->dev, ps);
+	for (unsigned int i = 0; i < ARRAY_SIZE(link); i++) {
+		spin_lock_init(&parent[i].slock);
+		link[i].parent = &parent[i];
+		link[i].child = &ps->genpd;
+		list_add_tail(&link[i].child_node, &ps->genpd.child_links);
+		r->parent[i] = &parent[i];
+	}
+
+	/* Off for genpd, on after the wake: lowered */
+	ps->genpd.status = GENPD_STATE_OFF;
+	apple_pmgr_ps_resync(ps->dev, true);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_GT(test, r->nwrites, 0U);
+	/* On for genpd, off after the wake: raised */
+	r->nwrites = 0;
+	ps->genpd.status = GENPD_STATE_ON;
+	apple_pmgr_ps_resync(ps->dev, true);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_GT(test, r->nwrites, 0U);
+	/* Off for genpd, still on before the sleep: lowered */
+	r->nwrites = 0;
+	ps->genpd.status = GENPD_STATE_OFF;
+	ps->macos_lower = true;
+	ps->dev->of_node = node;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_suspend_noirq(ps->dev), 0);
+	ps->dev->of_node = NULL;
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_GT(test, r->nwrites, 0U);
+	KUNIT_EXPECT_EQ(test, r->unsettled_writes, 0U);
+
+	/* The second parent in transition: nothing is locked meanwhile */
+	spin_lock_irqsave(&parent[1].slock, flags);
+	KUNIT_EXPECT_FALSE(test, apple_pmgr_ps_trylock_parents(ps));
+	KUNIT_EXPECT_FALSE(test, spin_is_locked(&parent[0].slock));
+	spin_unlock_irqrestore(&parent[1].slock, flags);
+
+	apple_pmgr_ps_lock_settled(ps, &flags);
+	KUNIT_EXPECT_TRUE(test, spin_is_locked(&parent[0].slock));
+	KUNIT_EXPECT_TRUE(test, spin_is_locked(&parent[1].slock));
+	apple_pmgr_ps_unlock_settled(ps, flags);
+	KUNIT_EXPECT_FALSE(test, spin_is_locked(&parent[0].slock));
+	KUNIT_EXPECT_FALSE(test, spin_is_locked(&parent[1].slock));
+	KUNIT_EXPECT_FALSE(test, spin_is_locked(&ps->genpd.slock));
 }
 
 /*
@@ -1804,8 +2110,1015 @@ static void pmgr_ps_power_on_fail_no_auto_enable_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, !!(r->val & APPLE_PMGR_AUTO_ENABLE));
 }
 
+/* A domain as probe sees it: one read of its state word, which the census keeps. */
+static struct apple_pmgr_ps *pmgr_ps_test_census_domain(struct kunit *test, const char *name,
+							u32 reg, struct pmgr_ps_test_reg **r)
+{
+	struct apple_pmgr_ps *ps = pmgr_ps_test_named_domain(test, name, 0, false, r);
+
+	ps->genpd.name = name;
+	(*r)->val = reg;
+	KUNIT_ASSERT_GE(test, apple_pmgr_ps_is_active(ps), 0);
+	KUNIT_ASSERT_EQ(test, (*r)->nreads, 1U);
+	KUNIT_ASSERT_EQ(test, ps->census_reg, reg);
+	KUNIT_ASSERT_EQ(test, ps->census_ret, 0);
+	return ps;
+}
+
+#define PMGR_PS_TEST_LEVELS(t, a) \
+	(FIELD_PREP(APPLE_PMGR_PS_TARGET, t) | FIELD_PREP(APPLE_PMGR_PS_ACTUAL, a))
+#define PMGR_PS_TEST_CLKGATE \
+	PMGR_PS_TEST_LEVELS(APPLE_PMGR_PS_CLKGATE, APPLE_PMGR_PS_CLKGATE)
+
+/* Only a clean, unclaimed, single-parent boot CLKGATE word is a census candidate. */
+static void pmgr_ps_census_classify_test(struct kunit *test)
+{
+	static const char *const vetoed[] = {
+		"dwi", "pmgr_soc_ocla", "pms_fpwm0", "pms_fpwm1", "pms_fpwm2", "pms_fpwm3",
+		"pms_fpwm4",
+	};
+	const struct {
+		u32 reg;
+		enum apple_pmgr_census want;
+	} words[] = {
+		{ PMGR_PS_TEST_CLKGATE, APPLE_PMGR_CENSUS_CANDIDATE },
+		{ PMGR_PS_TEST_LEVELS(0, 0), APPLE_PMGR_CENSUS_NOT_CLKGATE },
+		{ APPLE_PMGR_PS_ALL_ON, APPLE_PMGR_CENSUS_NOT_CLKGATE },
+		/* The J413 set4 word after the held patch raised it at attach: 0xa4f */
+		{ 0xa4f, APPLE_PMGR_CENSUS_IN_FLIGHT },
+		{ PMGR_PS_TEST_LEVELS(APPLE_PMGR_PS_CLKGATE, 0), APPLE_PMGR_CENSUS_IN_FLIGHT },
+		{ PMGR_PS_TEST_CLKGATE | APPLE_PMGR_BUSY, APPLE_PMGR_CENSUS_IN_FLIGHT },
+		{ PMGR_PS_TEST_CLKGATE | APPLE_PMGR_RESET, APPLE_PMGR_CENSUS_IN_FLIGHT },
+		{ PMGR_PS_TEST_CLKGATE | APPLE_PMGR_PS_RESET, APPLE_PMGR_CENSUS_IN_FLIGHT },
+		{ PMGR_PS_TEST_CLKGATE | APPLE_PMGR_DEV_DISABLE, APPLE_PMGR_CENSUS_IN_FLIGHT },
+		{ PMGR_PS_TEST_CLKGATE | APPLE_PMGR_AUTO_ENABLE, APPLE_PMGR_CENSUS_IN_FLIGHT },
+		{ PMGR_PS_TEST_CLKGATE | FIELD_PREP(APPLE_PMGR_PS_MIN, 4),
+		  APPLE_PMGR_CENSUS_IN_FLIGHT },
+		/* History bits alone are not a transition. */
+		{ PMGR_PS_TEST_CLKGATE | APPLE_PMGR_FLAGS, APPLE_PMGR_CENSUS_CANDIDATE },
+	};
+	static const struct {
+		size_t offset;
+		enum apple_pmgr_census want;
+	} flags[] = {
+		{ offsetof(struct apple_pmgr_ps, firmware_owned), APPLE_PMGR_CENSUS_FIRMWARE },
+		{ offsetof(struct apple_pmgr_ps, consumer_switched), APPLE_PMGR_CENSUS_FIRMWARE },
+		{ offsetof(struct apple_pmgr_ps, inherited_on), APPLE_PMGR_CENSUS_FIRMWARE },
+		{ offsetof(struct apple_pmgr_ps, strict_state), APPLE_PMGR_CENSUS_STRICT },
+		{ offsetof(struct apple_pmgr_ps, externally_clocked), APPLE_PMGR_CENSUS_STRICT },
+		{ offsetof(struct apple_pmgr_ps, wait_parent), APPLE_PMGR_CENSUS_STRICT },
+		{ offsetof(struct apple_pmgr_ps, auto_managed), APPLE_PMGR_CENSUS_AUTO_PM },
+		{ offsetof(struct apple_pmgr_ps, no_auto_pm), APPLE_PMGR_CENSUS_AUTO_PM },
+		{ offsetof(struct apple_pmgr_ps, auto_pm_opt_in), APPLE_PMGR_CENSUS_AUTO_PM },
+		{ offsetof(struct apple_pmgr_ps, no_auto_enable), APPLE_PMGR_CENSUS_AUTO_PM },
+		{ offsetof(struct apple_pmgr_ps, sleep_retained), APPLE_PMGR_CENSUS_POLICY },
+		{ offsetof(struct apple_pmgr_ps, sleep_driver_owned), APPLE_PMGR_CENSUS_POLICY },
+		{ offsetof(struct apple_pmgr_ps, sleep_wakeup_path), APPLE_PMGR_CENSUS_POLICY },
+		{ offsetof(struct apple_pmgr_ps, force_disable), APPLE_PMGR_CENSUS_POLICY },
+		{ offsetof(struct apple_pmgr_ps, force_reset), APPLE_PMGR_CENSUS_POLICY },
+		{ offsetof(struct apple_pmgr_ps, macos_lower), APPLE_PMGR_CENSUS_POLICY },
+	};
+	struct apple_pmgr_ps *ps, *base;
+	struct pmgr_ps_test_reg *r;
+	unsigned int i;
+
+	ps = pmgr_ps_test_census_domain(test, "test", PMGR_PS_TEST_CLKGATE, &r);
+	base = kunit_kmalloc(test, sizeof(*base), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, base);
+	*base = *ps;
+	for (i = 0; i < ARRAY_SIZE(words); i++) {
+		ps->census_reg = words[i].reg;
+		KUNIT_EXPECT_EQ_MSG(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+				    words[i].want, "word %#x", words[i].reg);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(flags); i++) {
+		*ps = *base;
+		*(bool *)((u8 *)ps + flags[i].offset) = true;
+		KUNIT_EXPECT_EQ_MSG(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+				    flags[i].want, "flag %u", i);
+	}
+
+	*ps = *base;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, true, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_ALWAYS_ON);
+	ps->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_ALWAYS_ON);
+	*ps = *base;
+	ps->min_state = APPLE_PMGR_PS_CLKGATE;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_POLICY);
+
+	/* Exact runtime labels only */
+	*ps = *base;
+	for (i = 0; i < ARRAY_SIZE(vetoed); i++) {
+		ps->genpd.name = vetoed[i];
+		KUNIT_EXPECT_EQ_MSG(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+				    APPLE_PMGR_CENSUS_VETOED, "%s", vetoed[i]);
+	}
+	ps->genpd.name = "pms_fpwm5";
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_CANDIDATE);
+	ps->genpd.name = "ps_dwi";
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_CANDIDATE);
+
+	/* Topology: one parent is fine, two, a malformed list, or a subdomain are not. */
+	*ps = *base;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, 1, 0),
+			APPLE_PMGR_CENSUS_CANDIDATE);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, 2, 0),
+			APPLE_PMGR_CENSUS_TOPOLOGY);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -EINVAL, 0),
+			APPLE_PMGR_CENSUS_TOPOLOGY);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT,
+							    APPLE_PMGR_CENSUS_HAS_CHILD),
+			APPLE_PMGR_CENSUS_TOPOLOGY);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT,
+							    APPLE_PMGR_CENSUS_MULTI),
+			APPLE_PMGR_CENSUS_CONSUMER);
+
+	/* A failed read is never certified, whatever the word says */
+	ps->census_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_UNOBSERVED);
+	ps->census_ret = -ENODATA;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps, false, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_UNOBSERVED);
+}
+
+/* Recording and reading the census touch no register: neither a read nor a write. */
+static void pmgr_ps_census_no_mmio_test(struct kunit *test)
+{
+	LIST_HEAD(domains);
+	struct seq_file m = { .size = PAGE_SIZE, .private = &domains };
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	m.buf = kunit_kzalloc(test, m.size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, m.buf);
+	ps = pmgr_ps_test_census_domain(test, "census_clkgate", PMGR_PS_TEST_CLKGATE, &r);
+	list_add(&ps->census_node, &domains);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census(ps), APPLE_PMGR_CENSUS_CANDIDATE);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_census_show(&m, NULL), 0);
+	KUNIT_EXPECT_FALSE(test, seq_has_overflowed(&m));
+	m.buf[min(m.count, m.size - 1)] = 0;
+	KUNIT_EXPECT_NOT_NULL(test, strstr(m.buf, " census_clkgate 0x0 0x00000044 boot-clkgate\n"));
+	KUNIT_EXPECT_NOT_NULL(test, strstr(m.buf, "# eligible: 0\n"));
+	KUNIT_EXPECT_EQ(test, r->nreads, 1U);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_EQ(test, r->val, PMGR_PS_TEST_CLKGATE);
+	/* No attach-time or sync-time hook: attach stays bookkeeping only. */
+	KUNIT_EXPECT_PTR_EQ(test, ps->genpd.attach_dev, NULL);
+}
+
+/*
+ * J413 (T8112): the ISP attaches its 18 domains by index, then powers them in
+ * order. Set4, index 5, is a DT root the loader left clock gated. The census
+ * leaves every one untouched and calls none a candidate, and the ordered
+ * power-on afterwards is exactly the ISP's own.
+ */
+static void pmgr_ps_census_j413_isp_test(struct kunit *test)
+{
+	static const char *const isp[] = {
+		"isp_sys", "isp_set0", "isp_set1", "isp_set2", "isp_fe", "isp_set4",
+		"isp_set5", "isp_set6", "isp_set7", "isp_set8", "isp_set9", "isp_set11",
+		"isp_set12", "isp_set10", "ispsens0", "ispsens1", "ispsens2", "ispsens3",
+	};
+	struct pmgr_ps_test_reg *r[ARRAY_SIZE(isp)];
+	struct apple_pmgr_ps *ps[ARRAY_SIZE(isp)];
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(isp); i++) {
+		ps[i] = pmgr_ps_test_census_domain(test, isp[i], i == 5 ? PMGR_PS_TEST_CLKGATE :
+						   PMGR_PS_TEST_LEVELS(0, 0), &r[i]);
+	}
+	/* Every one is named by the one ISP node, with 17 others */
+	for (i = 0; i < ARRAY_SIZE(isp); i++)
+		KUNIT_EXPECT_NE_MSG(test, apple_pmgr_ps_census_classify(ps[i], false, -ENOENT,
+									APPLE_PMGR_CENSUS_MULTI),
+				    APPLE_PMGR_CENSUS_CANDIDATE, "%s", isp[i]);
+	/* Without the consumer rule set4 would be one: the rule is what holds it. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census_classify(ps[5], false, -ENOENT, 0),
+			APPLE_PMGR_CENSUS_CANDIDATE);
+
+	for (i = 0; i < ARRAY_SIZE(isp); i++) {
+		KUNIT_EXPECT_EQ(test, r[i]->nwrites, 0U);
+		KUNIT_EXPECT_EQ(test, r[i]->nreads, 1U);
+	}
+
+	/* Firmware start: each secondary only once its whole prefix is on */
+	for (i = 0; i < ARRAY_SIZE(isp); i++) {
+		for (j = 0; j < i; j++)
+			KUNIT_EXPECT_EQ(test, r[j]->val & APPLE_PMGR_PS_LEVELS,
+					(u32)APPLE_PMGR_PS_ALL_ON);
+		for (j = i; j < ARRAY_SIZE(isp); j++)
+			KUNIT_EXPECT_EQ(test, r[j]->nwrites, 0U);
+		KUNIT_EXPECT_EQ_MSG(test, apple_pmgr_ps_power_on(&ps[i]->genpd), 0, "%s", isp[i]);
+		KUNIT_EXPECT_EQ(test, r[i]->val & APPLE_PMGR_BUSY, 0U);
+	}
+}
+
+/* A null power-domains entry on another node is incomplete topology, not "no parent". */
+static void pmgr_ps_census_null_consumer_test(struct kunit *test)
+{
+	struct pmgr_ps_test_cs *tree;
+	struct of_changeset *cs = pmgr_ps_test_cs(test, &tree);
+	struct device_node *box, *provider, *consumer;
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	KUNIT_ASSERT_NOT_NULL(test, of_root);
+	box = pmgr_ps_test_node(test, cs, of_root, "census-null");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, box, "status", "disabled"), 0);
+	provider = pmgr_ps_test_node(test, cs, box, "provider");
+	consumer = pmgr_ps_test_node(test, cs, box, "consumer");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, provider, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, consumer, "power-domains", 0), 0);
+	pmgr_ps_test_cs_apply(test, tree);
+
+	ps = pmgr_ps_test_census_domain(test, "census_null", PMGR_PS_TEST_CLKGATE, &r);
+	ps->dev->of_node = provider;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_census(ps), APPLE_PMGR_CENSUS_TOPOLOGY);
+	ps->dev->of_node = NULL;
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+}
+
+static void pmgr_ps_sleep_driver_owned_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	struct device consumer = {};
+
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_PWRGATE, false, &r);
+	ps->sleep_driver_owned = true;
+	ps->system_sleep = true;
+	consumer.pm_domain = &ps->genpd.domain;
+
+	/* noirq resume must not touch hardware while firmware parent is off. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_TRUE(test, ps->sleep_power_on_skipped);
+
+	/* Runtime resume before genpd_power_off_work still raises hardware. */
+	ps->system_sleep = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_start_dev(&consumer), 0);
+	KUNIT_EXPECT_FALSE(test, ps->sleep_power_on_skipped);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
+
+	/* Power-off work clears the deferred flag; start_dev is then a no-op. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	ps->system_sleep = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	KUNIT_EXPECT_TRUE(test, ps->sleep_power_on_skipped);
+	ps->system_sleep = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	KUNIT_EXPECT_FALSE(test, ps->sleep_power_on_skipped);
+	r->nwrites = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_start_dev(&consumer), 0);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+}
+
+static void pmgr_ps_test_remove_consumer(void *data)
+{
+	pm_runtime_disable(data);
+	WARN_ON(pm_genpd_remove_device(data));
+}
+
+/* One system sleep, as the PM core and genpd take a consumer's domain through it. */
+static void pmgr_ps_test_sleep(struct kunit *test, struct apple_pmgr_ps *ps,
+			       struct device *consumer)
+{
+	const struct dev_pm_ops *ops = &consumer->pm_domain->ops;
+
+	KUNIT_ASSERT_EQ(test, ops->prepare(consumer), 0);
+	apple_pmgr_ps_suspend_late(ps->dev);
+	KUNIT_ASSERT_EQ(test, ops->suspend_noirq(consumer), 0);
+	KUNIT_ASSERT_EQ(test, ops->resume_noirq(consumer), 0);
+	apple_pmgr_ps_resume_early(ps->dev);
+}
+
+/*
+ * A consumer that is in use as the system goes to sleep finds its sleep-driver-owned
+ * domain on after the wake: it stays runtime active, so it never asks again. One that
+ * is idle finds it untouched, whatever genpd's noirq resume thinks.
+ */
+static void pmgr_ps_sleep_driver_owned_in_use_test(struct kunit *test)
+{
+	struct pmgr_ps_test_genpd_cleanup *c;
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	struct device *consumer;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP))
+		kunit_skip(test, "no system sleep");
+
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_PWRGATE, false, &r);
+	dev_set_drvdata(ps->dev, ps);
+	ps->genpd.name = "kunit-sleep-driver-owned";
+	ps->genpd.flags = GENPD_FLAG_IRQ_SAFE;
+	ps->genpd.power_on = apple_pmgr_ps_power_on;
+	ps->genpd.power_off = apple_pmgr_ps_power_off;
+	consumer = &pmgr_ps_test_probe_pdev(test, NULL)->dev;
+
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	c->genpd = &ps->genpd;
+	c->active = true;
+	KUNIT_ASSERT_EQ(test, pm_genpd_init(&ps->genpd, NULL, true), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pmgr_ps_test_genpd_cleanup_action,
+							c), 0);
+	KUNIT_ASSERT_EQ(test, pm_genpd_add_device(&ps->genpd, consumer), 0);
+	pm_runtime_enable(consumer);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pmgr_ps_test_remove_consumer,
+							consumer), 0);
+	/* As the audio driver marks its microphone domains on an older device tree */
+	WRITE_ONCE(apple_pmgr_genpd_runtime_suspend, ps->genpd.domain.ops.runtime_suspend);
+	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_set_sleep_driver_owned(consumer), 0);
+
+	/* In use: off for the sleep, and on again after it. */
+	KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(consumer), 0);
+	KUNIT_ASSERT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
+	r->nwrites = 0;
+	pmgr_ps_test_sleep(test, ps, consumer);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->writes[0]),
+			APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_FALSE(test, ps->sleep_power_on_skipped);
+	consumer->pm_domain->ops.complete(consumer);
+
+	/* Idle: its firmware parent may be off, so no write before the consumer asks. */
+	pm_runtime_put_sync(consumer);
+	KUNIT_ASSERT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_PWRGATE);
+	r->nwrites = 0;
+	pmgr_ps_test_sleep(test, ps, consumer);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(consumer), 0);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
+	consumer->pm_domain->ops.complete(consumer);
+	pm_runtime_put_sync(consumer);
+}
+
+static void pmgr_ps_test_reset_idle_bridge(u32 *regs)
+{
+	regs[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)] = 0x00800004U;
+	regs[APPLE_PMGR_BRIDGE_IDLE_EN / sizeof(u32)] = 0x80000000U;
+	regs[APPLE_PMGR_BRIDGE_CH_IDLE / sizeof(u32)] = 0x00002001U;
+}
+
+static void pmgr_ps_test_expect_bridge_tuned(struct kunit *test, const u32 *regs)
+{
+	KUNIT_EXPECT_EQ(test, regs[APPLE_PMGR_BRIDGE_IDLE_EN / sizeof(u32)],
+			0x80000000U | APPLE_PMGR_BRIDGE_IDLE_EN_MASK);
+	KUNIT_EXPECT_EQ(test, regs[APPLE_PMGR_BRIDGE_CH_IDLE / sizeof(u32)],
+			0x00002001U | APPLE_PMGR_BRIDGE_CH_IDLE_EN);
+	KUNIT_EXPECT_EQ(test, regs[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)],
+			0x00800000U | APPLE_PMGR_BRIDGE_CTL_VAL);
+}
+
+static void pmgr_ps_test_expect_bridge_untouched(struct kunit *test, const u32 *regs)
+{
+	KUNIT_EXPECT_EQ(test, regs[APPLE_PMGR_BRIDGE_IDLE_EN / sizeof(u32)], 0x80000000U);
+	KUNIT_EXPECT_EQ(test, regs[APPLE_PMGR_BRIDGE_CH_IDLE / sizeof(u32)], 0x00002001U);
+	KUNIT_EXPECT_EQ(test, regs[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)], 0x00800004U);
+}
+
+static void pmgr_ps_idle_bridge_tune_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	u32 *bridge;
+
+	bridge = kunit_kzalloc(test, APPLE_PMGR_BRIDGE_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	pmgr_ps_test_reset_idle_bridge(bridge);
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-bridge",
+				       APPLE_PMGR_PS_PWRGATE, false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	dev_set_drvdata(ps->dev, ps);
+	ps->genpd.status = GENPD_STATE_ON;
+	ps->idle_bridge = (void __iomem __force *)bridge;
+
+	/* Power-on programs the AFC/AIU idle masks and master gate while keeping other bits. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	pmgr_ps_test_expect_bridge_tuned(test, bridge);
+
+	/* Deep-sleep resync restores the bridge when raising from PWRGATE. */
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = 0;
+	apple_pmgr_ps_resync(ps->dev, true);
+	pmgr_ps_test_expect_bridge_tuned(test, bridge);
+
+	/*
+	 * Resync with AUTO_ENABLE set temporarily clears AUTO_ENABLE before
+	 * touching bridge MMIO and restores it afterwards.
+	 */
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_AUTO_ENABLE;
+	r->nwrites = 0;
+	apple_pmgr_ps_resync(ps->dev, true);
+	pmgr_ps_test_expect_bridge_tuned(test, bridge);
+	KUNIT_ASSERT_EQ(test, r->nwrites, 2U);
+	KUNIT_EXPECT_EQ(test, r->writes[0] & APPLE_PMGR_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_NE(test, r->writes[1] & APPLE_PMGR_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_NE(test, r->val & APPLE_PMGR_AUTO_ENABLE, 0U);
+
+	/* .complete restores the bridge after a consumer power-cycle (e.g. refused sleep). */
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = APPLE_PMGR_PS_ALL_ON;
+	apple_pmgr_ps_complete(ps->dev);
+	pmgr_ps_test_expect_bridge_tuned(test, bridge);
+
+	/* Reset deassert restores the bridge while the domain is active. */
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_RESET | APPLE_PMGR_DEV_DISABLE;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_reset_deassert(&ps->rcdev, 0), 0);
+	pmgr_ps_test_expect_bridge_tuned(test, bridge);
+}
+
+static void pmgr_ps_idle_bridge_off_guard_test(struct kunit *test)
+{
+	const u32 unsafe_states[] = {
+		0,
+		FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE),
+		FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) |
+			FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_CLKGATE),
+		FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_ACTIVE),
+		APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_RESET,
+		APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_PS_RESET,
+		APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_DEV_DISABLE,
+		APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_BUSY,
+	};
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	unsigned int i;
+	u32 *bridge;
+
+	bridge = kunit_kzalloc(test, APPLE_PMGR_BRIDGE_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-bridge-guard",
+				       APPLE_PMGR_PS_PWRGATE, false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	dev_set_drvdata(ps->dev, ps);
+	ps->genpd.status = GENPD_STATE_ON;
+	ps->idle_bridge = (void __iomem __force *)bridge;
+
+	/* Never touch bridge MMIO unless the domain is cleanly active. */
+	r->stuck = true;
+	for (i = 0; i < ARRAY_SIZE(unsafe_states); i++) {
+		pmgr_ps_test_reset_idle_bridge(bridge);
+		r->val = unsafe_states[i];
+		apple_pmgr_ps_tune_idle_bridge(ps);
+		pmgr_ps_test_expect_bridge_untouched(test, bridge);
+	}
+	r->stuck = false;
+
+	/* Never touch bridge MMIO if reading the PMGR state register fails. */
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = APPLE_PMGR_PS_ALL_ON;
+	r->parent_read_error = true;
+	apple_pmgr_ps_tune_idle_bridge(ps);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+	r->parent_read_error = false;
+
+	/* Failed power-on must leave bridge registers untouched. */
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = 0;
+	r->stuck = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+	r->stuck = false;
+
+	/* .complete skips when genpd is off or when hardware is powered down behind genpd. */
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = APPLE_PMGR_PS_ALL_ON;
+	ps->genpd.status = GENPD_STATE_OFF;
+	apple_pmgr_ps_complete(ps->dev);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+
+	ps->genpd.status = GENPD_STATE_ON;
+	r->val = 0;
+	apple_pmgr_ps_complete(ps->dev);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+
+	/* Reset deassert while genpd is off must not touch bridge MMIO. */
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	ps->genpd.status = GENPD_STATE_OFF;
+	r->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_RESET;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_reset_deassert(&ps->rcdev, 0), 0);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+
+	/* Fail closed if AUTO_ENABLE cannot be cleared or ALL_ON times out. */
+	ps->genpd.status = GENPD_STATE_ON;
+	r->stuck = false;
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_AUTO_ENABLE;
+	r->write_error = true;
+	apple_pmgr_ps_complete(ps->dev);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+
+	r->write_error = false;
+	r->latched = true;
+	r->nwrites = 0;
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_AUTO_ENABLE;
+	apple_pmgr_ps_complete(ps->dev);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+	KUNIT_ASSERT_EQ(test, r->nwrites, 2U);
+	KUNIT_EXPECT_EQ(test, r->writes[0] & APPLE_PMGR_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_NE(test, r->writes[1] & APPLE_PMGR_AUTO_ENABLE, 0U);
+}
+
+static void pmgr_ps_t6000_idle_bridge_tune_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	u32 *bridge;
+
+	bridge = kunit_kzalloc(test, APPLE_PMGR_BRIDGE_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)] = 0x00a00004U;
+	bridge[APPLE_PMGR_BRIDGE_IDLE_EN / sizeof(u32)] = 0x00002aaaU;
+	bridge[APPLE_PMGR_BRIDGE_CH_IDLE / sizeof(u32)] = 0x00000001U;
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-t6000-bridge",
+				       APPLE_PMGR_PS_PWRGATE, false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	dev_set_drvdata(ps->dev, ps);
+	ps->genpd.status = GENPD_STATE_ON;
+	ps->idle_bridge = (void __iomem __force *)bridge;
+	ps->idle_bridge_ctl_only = true;
+	ps->idle_bridge_auto_gate = true;
+
+	/* CTL-only bridges program only +0x400, preserving +0x600/+0x900 and upper +0x400 bits. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)], 0x40a10001U);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_IDLE_EN / sizeof(u32)], 0x00002aaaU);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CH_IDLE / sizeof(u32)], 0x00000001U);
+
+	/* Lowering from AUTO_ENABLE takes the two-step path (clear AUTO_ENABLE, then target). */
+	r->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_AUTO_ENABLE;
+	r->nwrites = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	KUNIT_ASSERT_EQ(test, r->nwrites, 2U);
+	KUNIT_EXPECT_EQ(test, r->writes[0] & APPLE_PMGR_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->writes[0]), APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->writes[1]), APPLE_PMGR_PS_PWRGATE);
+
+	/* Power-on waits for BUSY to clear even when ACTUAL is already ACTIVE. */
+	bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)] = 0x00a00004U;
+	r->val = FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_ACTIVE) | APPLE_PMGR_BUSY;
+	r->parent_reads = 3;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	KUNIT_EXPECT_EQ(test, r->parent_reads, 0U);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)], 0x40a10001U);
+}
+
+static void pmgr_ps_t6000_idle_bridge_auto_gate_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	u32 *bridge;
+
+	bridge = kunit_kzalloc(test, APPLE_PMGR_BRIDGE_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)] = 0x00a00004U;
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-t6000-auto",
+				       APPLE_PMGR_PS_PWRGATE, false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	dev_set_drvdata(ps->dev, ps);
+	ps->genpd.status = GENPD_STATE_ON;
+	ps->idle_bridge = (void __iomem __force *)bridge;
+	ps->idle_bridge_ctl_only = true;
+
+	/* Without idle_bridge_auto_gate (T8103), an auto-gated domain fails closed with -EBUSY. */
+	r->auto_gated = true;
+	r->val = FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) | APPLE_PMGR_AUTO_ENABLE;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_tune_idle_bridge(ps), -EBUSY);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)], 0x00a00004U);
+	ps->idle_bridge_auto_gate = true;
+
+	/* .complete wakes an auto-gated domain (even with BUSY set), tunes, and restores. */
+	r->auto_gated = true;
+	r->parent_reads = 1;
+	r->val = FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) |
+		 APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_BUSY;
+	apple_pmgr_ps_complete(ps->dev);
+	KUNIT_EXPECT_EQ(test, r->parent_reads, 0U);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)], 0x40a10001U);
+	KUNIT_EXPECT_NE(test, r->val & APPLE_PMGR_AUTO_ENABLE, 0U);
+
+	/* Reset deassert wakes an auto-gated domain and re-applies +0x400 tuning. */
+	bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)] = 0x00a00004U;
+	r->auto_gated = true;
+	r->val = FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) |
+		 APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_RESET;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_reset_deassert(&ps->rcdev, 0), 0);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)], 0x40a10001U);
+	KUNIT_EXPECT_NE(test, r->val & APPLE_PMGR_AUTO_ENABLE, 0U);
+
+	/* Stuck wake fails closed without touching bridge MMIO and restores AUTO_ENABLE. */
+	bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)] = 0x00a00004U;
+	r->auto_gated = true;
+	r->stuck = true;
+	r->val = FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) | APPLE_PMGR_AUTO_ENABLE;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_tune_idle_bridge(ps), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)], 0x00a00004U);
+	KUNIT_EXPECT_NE(test, r->val & APPLE_PMGR_AUTO_ENABLE, 0U);
+	r->stuck = false;
+
+	/* Off target or off genpd state must not touch bridge MMIO. */
+	r->auto_gated = true;
+	r->val = APPLE_PMGR_AUTO_ENABLE;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_tune_idle_bridge(ps), -EBUSY);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)], 0x00a00004U);
+
+	ps->genpd.status = GENPD_STATE_OFF;
+	r->auto_gated = true;
+	r->val = FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) | APPLE_PMGR_AUTO_ENABLE;
+	apple_pmgr_ps_complete(ps->dev);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)], 0x00a00004U);
+}
+
+#if IS_ENABLED(CONFIG_SUSPEND)
+static void pmgr_ps_test_restore_suspend_flags(void *data)
+{
+	pm_suspend_global_flags = *(unsigned int *)data;
+}
+
+static void pmgr_ps_t6000_idle_bridge_resume_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	unsigned int *saved;
+	u32 *bridge;
+
+	bridge = kunit_kzalloc(test, APPLE_PMGR_BRIDGE_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)] = 0x00a00004U;
+
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	*saved = pm_suspend_global_flags;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, pmgr_ps_test_restore_suspend_flags,
+						  saved), 0);
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-t6000-resume",
+				       APPLE_PMGR_PS_PWRGATE, false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	dev_set_drvdata(ps->dev, ps);
+	ps->genpd.status = GENPD_STATE_ON;
+	ps->idle_bridge = (void __iomem __force *)bridge;
+	ps->idle_bridge_ctl_only = true;
+	ps->idle_bridge_auto_gate = true;
+
+	/* Committed firmware wake re-tunes the bridge from an auto-gated state. */
+	pm_set_resume_via_firmware();
+	r->auto_gated = true;
+	r->val = FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) | APPLE_PMGR_AUTO_ENABLE;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_resume_noirq(ps->dev), 0);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)], 0x40a10001U);
+	KUNIT_EXPECT_NE(test, r->val & APPLE_PMGR_AUTO_ENABLE, 0U);
+}
+#endif
+
+#if IS_ENABLED(CONFIG_OF_DYNAMIC)
+static const char *pmgr_ps_test_machine;
+
+static void pmgr_ps_test_clear_machine(void *data)
+{
+	pmgr_ps_test_machine = NULL;
+}
+
+static bool pmgr_ps_test_machine_is(const char *compat)
+{
+	return pmgr_ps_test_machine && !strcmp(pmgr_ps_test_machine, compat);
+}
+
+static void pmgr_ps_idle_bridge_addr_test(struct kunit *test)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	struct device_node *box, *t8103_pmgr, *t8103_aon, *t6000_pmgr, *t6000_east;
+	struct device_node *n_t8103_disp0, *n_t8103_dispext, *n_t8103_other, *n_t8103_aon;
+	struct device_node *n_t6000_sio, *n_t6000_disp0, *n_t6000_ext0, *n_t6000_ext1;
+	struct device_node *n_t6000_other;
+	const struct apple_pmgr_idle_bridge *cfg;
+	struct pmgr_ps_test_cs *tree;
+	struct of_changeset *cs;
+	u32 t8103_pmgr_reg[4] = { 0x2, 0x3b700000, 0x0, 0x14000 };
+	u32 t8103_aon_reg[4] = { 0x2, 0x3d280000, 0x0, 0x4000 };
+	u32 t6000_pmgr_reg[4] = { 0x2, 0x8e080000, 0x0, 0x4000 };
+	u32 t6000_east_reg[4] = { 0x2, 0x8e580000, 0x0, 0xc000 };
+	char name[48];
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, pmgr_ps_test_clear_machine, NULL), 0);
+	kunit_activate_static_stub(test, apple_pmgr_machine_is, pmgr_ps_test_machine_is);
+
+	cs = pmgr_ps_test_cs(test, &tree);
+	snprintf(name, sizeof(name), "kunit-idle-bridge-%d", atomic_inc_return(&instance));
+	box = pmgr_ps_test_node(test, cs, of_root, name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, box, "status", "disabled"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, box, "#address-cells", 2), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, box, "#size-cells", 2), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, box, "ranges", NULL, 0), 0);
+
+	t8103_pmgr = pmgr_ps_test_node(test, cs, box, "power-management@23b700000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, t8103_pmgr, "reg",
+							      t8103_pmgr_reg,
+							      ARRAY_SIZE(t8103_pmgr_reg)), 0);
+	n_t8103_disp0 = pmgr_ps_test_node(test, cs, t8103_pmgr, "disp0");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_t8103_disp0, "compatible",
+							   "apple,t8103-pmgr-pwrstate"), 0);
+	n_t8103_dispext = pmgr_ps_test_node(test, cs, t8103_pmgr, "dispext");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_t8103_dispext, "compatible",
+							   "apple,t8103-pmgr-pwrstate"), 0);
+	n_t8103_other = pmgr_ps_test_node(test, cs, t8103_pmgr, "other");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_t8103_other, "compatible",
+							   "apple,t8112-pmgr-pwrstate"), 0);
+
+	t8103_aon = pmgr_ps_test_node(test, cs, box, "power-management@23d280000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, t8103_aon, "reg",
+							      t8103_aon_reg,
+							      ARRAY_SIZE(t8103_aon_reg)), 0);
+	n_t8103_aon = pmgr_ps_test_node(test, cs, t8103_aon, "aon-disp0");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_t8103_aon, "compatible",
+							   "apple,t8103-pmgr-pwrstate"), 0);
+
+	t6000_pmgr = pmgr_ps_test_node(test, cs, box, "power-management@28e080000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, t6000_pmgr, "reg",
+							      t6000_pmgr_reg,
+							      ARRAY_SIZE(t6000_pmgr_reg)), 0);
+	n_t6000_ext0 = pmgr_ps_test_node(test, cs, t6000_pmgr, "dispext0");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_t6000_ext0, "compatible",
+							   "apple,t6000-pmgr-pwrstate"), 0);
+	n_t6000_ext1 = pmgr_ps_test_node(test, cs, t6000_pmgr, "dispext1");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_t6000_ext1, "compatible",
+							   "apple,t6000-pmgr-pwrstate"), 0);
+
+	t6000_east = pmgr_ps_test_node(test, cs, box, "power-management@28e580000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, t6000_east, "reg",
+							      t6000_east_reg,
+							      ARRAY_SIZE(t6000_east_reg)), 0);
+	n_t6000_sio = pmgr_ps_test_node(test, cs, t6000_east, "sio");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_t6000_sio, "compatible",
+							   "apple,t6000-pmgr-pwrstate"), 0);
+	n_t6000_disp0 = pmgr_ps_test_node(test, cs, t6000_east, "disp0");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_t6000_disp0, "compatible",
+							   "apple,t6000-pmgr-pwrstate"), 0);
+	n_t6000_other = pmgr_ps_test_node(test, cs, t6000_east, "other");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_t6000_other, "compatible",
+							   "apple,t6020-pmgr-pwrstate"), 0);
+	pmgr_ps_test_cs_apply(test, tree);
+
+	/* Sibling machines (e.g. T6001/T6002/T8112) must never match either SoC's windows. */
+	pmgr_ps_test_machine = "apple,t6001";
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_find_idle_bridge(n_t8103_disp0,
+							      APPLE_PMGR_T8103_DISP0_FE,
+							      "disp0_fe"), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_find_idle_bridge(n_t6000_sio,
+							      APPLE_PMGR_T6000_SIO,
+							      "sio"), NULL);
+
+	/* T8103 matches its two display bridges with full-register, non-auto-gate config. */
+	pmgr_ps_test_machine = "apple,t8103";
+	cfg = apple_pmgr_find_idle_bridge(n_t8103_disp0, APPLE_PMGR_T8103_DISP0_FE, "disp0_fe");
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_EXPECT_EQ(test, cfg->bridge, (phys_addr_t)0x232000000ULL);
+	KUNIT_EXPECT_FALSE(test, cfg->ctl_only);
+	KUNIT_EXPECT_FALSE(test, cfg->auto_gate);
+
+	cfg = apple_pmgr_find_idle_bridge(n_t8103_dispext, APPLE_PMGR_T8103_DISPEXT_FE,
+					  "dispext_fe");
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_EXPECT_EQ(test, cfg->bridge, (phys_addr_t)0x272000000ULL);
+	KUNIT_EXPECT_FALSE(test, cfg->ctl_only);
+	KUNIT_EXPECT_FALSE(test, cfg->auto_gate);
+
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_find_idle_bridge(n_t8103_disp0,
+							      APPLE_PMGR_T8103_DISP0_FE,
+							      "dispext_fe"), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_find_idle_bridge(n_t8103_disp0,
+							      APPLE_PMGR_T8103_DISPEXT_FE,
+							      "disp0_fe"), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_find_idle_bridge(n_t8103_other,
+							      APPLE_PMGR_T8103_DISP0_FE,
+							      "disp0_fe"), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_find_idle_bridge(n_t8103_aon,
+							      APPLE_PMGR_T8103_DISP0_FE,
+							      "disp0_fe"), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_find_idle_bridge(n_t6000_sio,
+							      APPLE_PMGR_T6000_SIO,
+							      "sio"), NULL);
+
+	/* T6000 matches all four bridges (ctl-only + auto-gate) and rejects mismatches. */
+	pmgr_ps_test_machine = "apple,t6000";
+	cfg = apple_pmgr_find_idle_bridge(n_t6000_sio, APPLE_PMGR_T6000_SIO, "sio");
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_EXPECT_EQ(test, cfg->bridge, (phys_addr_t)0x39a000000ULL);
+	KUNIT_EXPECT_TRUE(test, cfg->ctl_only);
+	KUNIT_EXPECT_TRUE(test, cfg->auto_gate);
+
+	cfg = apple_pmgr_find_idle_bridge(n_t6000_disp0, APPLE_PMGR_T6000_DISP0_FE, "disp0_fe");
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_EXPECT_EQ(test, cfg->bridge, (phys_addr_t)0x38c000000ULL);
+	KUNIT_EXPECT_TRUE(test, cfg->ctl_only);
+	KUNIT_EXPECT_TRUE(test, cfg->auto_gate);
+
+	cfg = apple_pmgr_find_idle_bridge(n_t6000_ext0, APPLE_PMGR_T6000_DISPEXT0_FE,
+					  "dispext0_fe");
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_EXPECT_EQ(test, cfg->bridge, (phys_addr_t)0x28a000000ULL);
+	KUNIT_EXPECT_TRUE(test, cfg->ctl_only);
+	KUNIT_EXPECT_TRUE(test, cfg->auto_gate);
+
+	cfg = apple_pmgr_find_idle_bridge(n_t6000_ext1, APPLE_PMGR_T6000_DISPEXT1_FE,
+					  "dispext1_fe");
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_EXPECT_EQ(test, cfg->bridge, (phys_addr_t)0x28d000000ULL);
+	KUNIT_EXPECT_TRUE(test, cfg->ctl_only);
+	KUNIT_EXPECT_TRUE(test, cfg->auto_gate);
+
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_find_idle_bridge(n_t6000_ext0,
+							      APPLE_PMGR_T6000_SIO,
+							      "sio"), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_find_idle_bridge(n_t6000_sio,
+							      APPLE_PMGR_T6000_DISP0_FE,
+							      "sio"), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_find_idle_bridge(n_t6000_sio,
+							      APPLE_PMGR_T6000_SIO,
+							      "disp0_fe"), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_find_idle_bridge(n_t6000_other,
+							      APPLE_PMGR_T6000_SIO,
+							      "sio"), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_find_idle_bridge(n_t8103_disp0,
+							      APPLE_PMGR_T8103_DISP0_FE,
+							      "disp0_fe"), NULL);
+}
+
+static void pmgr_ps_reapply_idle_bridge_test(struct kunit *test)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	struct device_node *box, *pmgr, *n_other, *n_nodev, *n_unbound, *n_bound;
+	struct pmgr_ps_test_cs *tree;
+	struct platform_device *unbound_pdev, *bound_pdev;
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	struct of_changeset *cs;
+	u32 *bridge;
+	char name[48];
+	int ret;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	bridge = kunit_kzalloc(test, APPLE_PMGR_BRIDGE_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+
+	cs = pmgr_ps_test_cs(test, &tree);
+	snprintf(name, sizeof(name), "kunit-reapply-bridge-%d", atomic_inc_return(&instance));
+	box = pmgr_ps_test_node(test, cs, of_root, name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, box, "status", "disabled"), 0);
+	pmgr = pmgr_ps_test_node(test, cs, box, "power-management");
+	n_other = pmgr_ps_test_node(test, cs, pmgr, "other");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_other, "compatible",
+							   "apple,other"), 0);
+	n_nodev = pmgr_ps_test_node(test, cs, pmgr, "power-controller@360");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_nodev, "compatible",
+							   "apple,pmgr-pwrstate"), 0);
+	n_unbound = pmgr_ps_test_node(test, cs, pmgr, "power-controller@364");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_unbound, "compatible",
+							   "apple,pmgr-pwrstate"), 0);
+	n_bound = pmgr_ps_test_node(test, cs, pmgr, "power-controller@368");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_bound, "compatible",
+							   "apple,t8103-pmgr-pwrstate"), 0);
+	pmgr_ps_test_cs_apply(test, tree);
+
+	/* Invalid, missing-device, and unbound-device nodes fail with expected errnos. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_other), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_nodev), -ENODEV);
+
+	unbound_pdev = pmgr_ps_test_probe_pdev(test, n_unbound);
+	KUNIT_ASSERT_NOT_NULL(test, unbound_pdev);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_unbound), -EPROBE_DEFER);
+
+	/* Bind a synthetic PMGR domain directly to apple_pmgr_ps_driver. */
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-reapply",
+				       APPLE_PMGR_PS_PWRGATE, false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	ps->genpd.status = GENPD_STATE_ON;
+
+	bound_pdev = platform_device_alloc("kunit-apple-pmgr-reapply", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_NULL(test, bound_pdev);
+	platform_device_set_of_node(bound_pdev, n_bound);
+	ret = device_set_driver_override(&bound_pdev->dev, "kunit-none");
+	ret = ret ?: platform_device_add(bound_pdev);
+	if (ret)
+		platform_device_put(bound_pdev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	device_lock(&bound_pdev->dev);
+	bound_pdev->dev.driver = &apple_pmgr_ps_driver.driver;
+	platform_set_drvdata(bound_pdev, ps);
+	ret = device_bind_driver(&bound_pdev->dev);
+	if (ret)
+		bound_pdev->dev.driver = NULL;
+	device_unlock(&bound_pdev->dev);
+	if (ret)
+		platform_device_unregister(bound_pdev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pmgr_ps_test_chain_unbind,
+							bound_pdev), 0);
+
+	/* Non-Linux-owned domains are refused with -EPERM and never touch bridge MMIO. */
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	ps->idle_bridge = (void __iomem __force *)bridge;
+	r->val = APPLE_PMGR_PS_ALL_ON;
+	ps->firmware_owned = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), -EPERM);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+	ps->firmware_owned = false;
+
+	ps->inherited_on = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), -EPERM);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+	ps->inherited_on = false;
+
+	ps->auto_managed = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), -EPERM);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+	ps->auto_managed = false;
+
+	/* Linux-owned domain with no mapped idle bridge is a clean no-op. */
+	ps->idle_bridge = NULL;
+	r->nreads = 0;
+	r->nwrites = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), 0);
+	KUNIT_EXPECT_EQ(test, r->nreads, 0U);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+
+	/* Active domain with mapped bridge re-applies tuning (also with AUTO_ENABLE set). */
+	ps->idle_bridge = (void __iomem __force *)bridge;
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = APPLE_PMGR_PS_ALL_ON;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), 0);
+	pmgr_ps_test_expect_bridge_tuned(test, bridge);
+
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_AUTO_ENABLE;
+	r->nwrites = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), 0);
+	pmgr_ps_test_expect_bridge_tuned(test, bridge);
+	KUNIT_ASSERT_EQ(test, r->nwrites, 2U);
+	KUNIT_EXPECT_EQ(test, r->writes[0] & APPLE_PMGR_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_NE(test, r->writes[1] & APPLE_PMGR_AUTO_ENABLE, 0U);
+
+	/* Off hardware state, read error, and AUTO_ENABLE poll timeout fail closed. */
+	pmgr_ps_test_reset_idle_bridge(bridge);
+	r->val = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), -EBUSY);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+
+	r->val = APPLE_PMGR_PS_ALL_ON;
+	r->parent_read_error = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), -EIO);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+	r->parent_read_error = false;
+
+	r->latched = true;
+	r->nwrites = 0;
+	r->val = APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_AUTO_ENABLE;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), -ETIMEDOUT);
+	pmgr_ps_test_expect_bridge_untouched(test, bridge);
+	KUNIT_ASSERT_EQ(test, r->nwrites, 2U);
+	KUNIT_EXPECT_EQ(test, r->writes[0] & APPLE_PMGR_AUTO_ENABLE, 0U);
+	KUNIT_EXPECT_NE(test, r->writes[1] & APPLE_PMGR_AUTO_ENABLE, 0U);
+	r->latched = false;
+
+	/* Auto-gating bridge wakes from ACTUAL=0 under AUTO_ENABLE and re-applies +0x400. */
+	ps->idle_bridge_ctl_only = true;
+	ps->idle_bridge_auto_gate = true;
+	bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)] = 0x00a00004U;
+	r->auto_gated = true;
+	r->val = FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) | APPLE_PMGR_AUTO_ENABLE;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_reapply_idle_bridge(n_bound), 0);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)], 0x40a10001U);
+	KUNIT_EXPECT_NE(test, r->val & APPLE_PMGR_AUTO_ENABLE, 0U);
+}
+#endif
+
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
+	KUNIT_CASE(pmgr_ps_sleep_driver_owned_test),
+	KUNIT_CASE(pmgr_ps_sleep_driver_owned_in_use_test),
 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
 	KUNIT_CASE(pmgr_ps_power_on_fails_test),
 	KUNIT_CASE(pmgr_ps_power_on_parent_delayed_test),
@@ -1816,9 +3129,8 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_parent_only_test),
 	KUNIT_CASE(pmgr_ps_power_on_parent_read_error_test),
 	KUNIT_CASE(pmgr_ps_power_on_sleep_stuck_test),
-	KUNIT_CASE(pmgr_ps_power_on_latch_cleared_test),
+	KUNIT_CASE(pmgr_ps_power_on_latch_fails_test),
 	KUNIT_CASE(pmgr_ps_power_on_latch_sleep_test),
-	KUNIT_CASE(pmgr_ps_power_on_latch_sticky_test),
 	KUNIT_CASE(pmgr_ps_power_on_no_reset_test),
 	KUNIT_CASE(pmgr_ps_power_off_busy_macos_lower_only_test),
 	KUNIT_CASE(pmgr_ps_consumer_native_test),
@@ -1832,6 +3144,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_consumer_chain_plain_parent_test),
 	KUNIT_CASE(pmgr_ps_probe_disabled_parent_test),
 	KUNIT_CASE(pmgr_ps_probe_deferred_parent_test),
+	KUNIT_CASE(pmgr_ps_t6030_atc3_usb_always_on_test),
 #endif
 	KUNIT_CASE(pmgr_ps_reset_assert_deassert_test),
 	KUNIT_CASE(pmgr_ps_reset_keeps_flags_test),
@@ -1842,6 +3155,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_auto_enable_skip_test),
 	KUNIT_CASE(pmgr_ps_auto_enable_fail_test),
 	KUNIT_CASE(pmgr_ps_restore_noirq_test),
+	KUNIT_CASE(pmgr_ps_settled_parents_test),
 	KUNIT_CASE(pmgr_ps_set_auto_pm_test),
 	KUNIT_CASE(pmgr_ps_set_auto_pm_fail_test),
 	KUNIT_CASE(pmgr_ps_set_auto_pm_latch_test),
@@ -1849,6 +3163,21 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_auto_pm_opt_in_power_on_test),
 	KUNIT_CASE(pmgr_ps_power_off_auto_two_step_test),
 	KUNIT_CASE(pmgr_ps_power_on_fail_no_auto_enable_test),
+	KUNIT_CASE(pmgr_ps_census_classify_test),
+	KUNIT_CASE(pmgr_ps_census_no_mmio_test),
+	KUNIT_CASE(pmgr_ps_census_j413_isp_test),
+	KUNIT_CASE(pmgr_ps_census_null_consumer_test),
+	KUNIT_CASE(pmgr_ps_idle_bridge_tune_test),
+	KUNIT_CASE(pmgr_ps_idle_bridge_off_guard_test),
+	KUNIT_CASE(pmgr_ps_t6000_idle_bridge_tune_test),
+	KUNIT_CASE(pmgr_ps_t6000_idle_bridge_auto_gate_test),
+#if IS_ENABLED(CONFIG_SUSPEND)
+	KUNIT_CASE(pmgr_ps_t6000_idle_bridge_resume_test),
+#endif
+#if IS_ENABLED(CONFIG_OF_DYNAMIC)
+	KUNIT_CASE(pmgr_ps_idle_bridge_addr_test),
+	KUNIT_CASE(pmgr_ps_reapply_idle_bridge_test),
+#endif
 	{}
 };
 

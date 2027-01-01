@@ -29,6 +29,46 @@
 /* A container of crashlogs (one per task or core): 'CLGH'. */
 #define APPLE_RTKIT_CRASHLOG_CONTAINER_FOURCC 0x434c4748
 
+enum {
+	APPLE_RTKIT_PWR_STATE_OFF = 0x00, /* power off, cannot be restarted */
+	APPLE_RTKIT_PWR_STATE_SLEEP = 0x01, /* sleeping, can be restarted */
+	APPLE_RTKIT_PWR_STATE_IDLE = 0x201, /* sleeping, retain state */
+	APPLE_RTKIT_PWR_STATE_PWRGATE = 0x202,
+	APPLE_RTKIT_PWR_STATE_QUIESCED = 0x10, /* running but no communication */
+	APPLE_RTKIT_PWR_STATE_ON = 0x20, /* normal operating state */
+	APPLE_RTKIT_PWR_STATE_INIT = 0x220, /* init after starting the coproc */
+};
+
+enum {
+	APPLE_RTKIT_EP_MGMT = 0,
+	APPLE_RTKIT_EP_CRASHLOG = 1,
+	APPLE_RTKIT_EP_SYSLOG = 2,
+	APPLE_RTKIT_EP_DEBUG = 3,
+	APPLE_RTKIT_EP_IOREPORT = 4,
+	APPLE_RTKIT_EP_COREANALYTICS = 7,
+	APPLE_RTKIT_EP_PMP_AUX = 7,
+	APPLE_RTKIT_EP_OSLOG = 8,
+	APPLE_RTKIT_EP_TRACEKIT = 0xa,
+};
+
+#define APPLE_RTKIT_MGMT_TYPE GENMASK_ULL(59, 52)
+
+enum {
+	APPLE_RTKIT_MGMT_HELLO = 1,
+	APPLE_RTKIT_MGMT_HELLO_REPLY = 2,
+	APPLE_RTKIT_MGMT_STARTEP = 5,
+	APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE = 6,
+	APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE_ACK = 7,
+	APPLE_RTKIT_MGMT_EPMAP = 8,
+	APPLE_RTKIT_MGMT_EPMAP_REPLY = 8,
+	APPLE_RTKIT_MGMT_SET_AP_PWR_STATE = 0xb,
+	APPLE_RTKIT_MGMT_SET_AP_PWR_STATE_ACK = 0xb,
+	/* Sent by some co-processors once idle after an IOP IDLE request, argument 0. */
+	APPLE_RTKIT_MGMT_IDLE_NOTIFY = 0xc,
+};
+
+#define APPLE_RTKIT_MGMT_PWR_STATE GENMASK_ULL(15, 0)
+
 struct apple_rtkit_crashlog_header {
 	u32 fourcc;
 	u32 version;
@@ -103,6 +143,12 @@ struct apple_rtkit {
 	u8 polled_ep;
 	u64 polled_mask, polled_want;
 	bool polled_matched;
+	/*
+	 * Echoes owed while polling with the send FIFO full, oldest first, and the
+	 * error that lost one. Filled by the receive callback, drained by the wait.
+	 */
+	DECLARE_KFIFO(polled_echoes, struct apple_mbox_msg, 32);
+	int polled_echo_err;
 	/* Device interrupts are off: poll the mailbox while waiting. */
 	bool poll_waits;
 	/* The firmware is restarting with its buffers and rings still in place. */
@@ -160,6 +206,8 @@ struct apple_rtkit {
 	/* Session inherited from the bootloader: INIT geometry never observed. */
 	bool syslog_inherited;
 	bool crashlog_inherited;
+	/* Retained crashlog buffer awaiting the restarted firmware's request. */
+	bool crashlog_retained;
 	/* The crash log buffer is the firmware's own, mapped here when it crashed. */
 	bool crashlog_placed;
 
@@ -170,6 +218,27 @@ struct apple_rtkit {
 
 	struct workqueue_struct *wq;
 };
+
+/* A firmware 27 co-processor held for its late stop, see rtkit-v27-late.c. */
+struct apple_rtkit_v27_scope {
+	struct apple_rtkit *rtk;
+	struct module *provider_module;
+	DECLARE_KFIFO(deferred, struct apple_mbox_msg, 64);
+	bool held, stopped, failed;
+	int error;
+	/*
+	 * Run once between the AP state's acknowledgment and the IOP request, interrupts off.
+	 * An error fails the idle.
+	 */
+	int (*after_ap)(void *data);
+	void *after_ap_data;
+};
+
+void apple_rtkit_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg,
+		    void *cookie);
+void apple_rtkit_replay(struct apple_rtkit *rtk, struct apple_mbox_msg msg, bool atomic);
+bool apple_rtkit_oslog_owed_msg(struct apple_rtkit *rtk, u8 ep, u64 msg);
+bool apple_rtkit_notification_msg(u8 ep, u64 msg);
 
 void apple_rtkit_crashlog_dump(struct apple_rtkit *rtk, u8 *bfr, size_t size);
 int apple_rtkit_crashlog_locate(const u8 *bfr, size_t size, size_t *log_offset,

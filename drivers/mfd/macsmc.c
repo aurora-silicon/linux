@@ -26,6 +26,7 @@
 #include <linux/pm.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/sleep-ans.h>
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <clocksource/arm_arch_timer.h>
@@ -146,12 +147,88 @@ static void apple_smc_read_sram(struct apple_smc *smc, void *buf, size_t size)
 	memcpy_fromio(buf, smc->shmem.iomem, size);
 }
 
-/* In a noirq phase the mailbox's interrupt is off, so its reply has to be fetched. */
-static bool apple_smc_reply_arrived(struct apple_smc *smc)
+/* The ordinary lane's transport, which the tests replace with a model. */
+static int apple_smc_send(struct apple_smc *smc, u64 msg)
 {
-	apple_rtkit_poll(smc->rtk);
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_send, smc, msg);
 
-	return completion_done(&smc->cmd_done);
+	return apple_rtkit_send_message(smc->rtk, SMC_ENDPOINT, msg, NULL, false);
+}
+
+static void apple_smc_poll(struct apple_smc *smc)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_poll, smc);
+
+	apple_rtkit_poll(smc->rtk);
+}
+
+/*
+ * A command that timed out is still answered once the SMC gets to it, maybe while a later one
+ * waits. Only the reply with the last command's ID is its own. Another can replace it in cmd_ret
+ * at any time, so all of it is taken at once.
+ */
+static bool apple_smc_reply_matches(struct apple_smc *smc, u64 *reply)
+{
+	unsigned int id;
+
+	*reply = READ_ONCE(smc->cmd_ret);
+	id = FIELD_GET(SMC_ID, *reply);
+	if (id == smc->msg_id)
+		return true;
+	dev_warn(smc->dev, "Late reply to an earlier command (expected %u, got %u)\n",
+		 smc->msg_id, id);
+	return false;
+}
+
+/* In a noirq phase the mailbox's interrupt is off, so its reply has to be fetched. */
+static bool apple_smc_reply_arrived(struct apple_smc *smc, u64 *reply)
+{
+	apple_smc_poll(smc);
+
+	return try_wait_for_completion(&smc->cmd_done) && apple_smc_reply_matches(smc, reply);
+}
+
+/* Wait for the reply to the last command, and note whether it is still to come. */
+static int apple_smc_wait_reply(struct apple_smc *smc, u64 *reply)
+{
+	int ret;
+
+	lockdep_assert_held(&smc->mutex);
+	if (smc->polled_count) {
+		bool done;
+
+		ret = read_poll_timeout(apple_smc_reply_arrived, done, done, 100,
+					SMC_TIMEOUT_MS * USEC_PER_MSEC, false, smc, reply);
+	} else {
+		unsigned long left = msecs_to_jiffies(SMC_TIMEOUT_MS);
+
+		do {
+			left = wait_for_completion_timeout(&smc->cmd_done, left);
+		} while (left && !apple_smc_reply_matches(smc, reply));
+		ret = left ? 0 : -ETIMEDOUT;
+	}
+	/* Where the saved lane is in use, saved_pending keeps account of this. */
+	smc->reply_late = ret && !smc->saved_enabled;
+	return ret;
+}
+
+/*
+ * Put a command's data into the shared buffer. A command that timed out still owns the buffer:
+ * the SMC has yet to take that command's data from it, or to put its answer there. Writing now
+ * would change the earlier command's data, or have the answer replace this one's.
+ */
+static int apple_smc_fill_sram(struct apple_smc *smc, const void *buf, size_t size)
+{
+	u64 reply;
+
+	if (smc->reply_late && apple_smc_wait_reply(smc, &reply)) {
+		dev_err(smc->dev, "Earlier command still pending, not writing\n");
+		return -EBUSY;
+	}
+	memcpy_toio(smc->shmem.iomem, buf, size);
+	return 0;
 }
 
 /* Must precede SRAM writes as well as command publication. Other profiles
@@ -170,32 +247,49 @@ static int apple_smc_saved_guard(struct apple_smc *smc)
 	return 0;
 }
 
-static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
-				  u64 size, u64 wsize, u32 *ret_data)
+/* Whether a command can be sent now. It precedes a write to the shared buffer as well. */
+static int apple_smc_cmd_guard(struct apple_smc *smc)
 {
-	u8 result;
-	int ret;
-	u64 msg;
+	int ret = apple_smc_saved_guard(smc);
 
-	lockdep_assert_held(&smc->mutex);
-	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
-		KUNIT_STATIC_STUB_REDIRECT(apple_smc_cmd_locked, smc, cmd, arg, size, wsize,
-					   ret_data);
-
-	ret = apple_smc_saved_guard(smc);
 	if (ret)
 		return ret;
-	if (smc->boot_stage != APPLE_SMC_INITIALIZED)
+	if (READ_ONCE(smc->boot_stage) != APPLE_SMC_INITIALIZED)
 		return -EIO;
 	if (smc->atomic_mode)
 		return -EIO;
 	/* Between the AP power notices the firmware expects no commands. */
 	if (smc->ap_notified)
 		return -EAGAIN;
+	return 0;
+}
 
-	reinit_completion(&smc->cmd_done);
+static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
+				  u64 size, u64 wsize, u32 *ret_data)
+{
+	unsigned int last_id = smc->msg_id;
+	u64 msg, reply;
+	u8 result;
+	int ret;
 
-	smc->msg_id = (smc->msg_id + 1) & 0xf;
+	lockdep_assert_held(&smc->mutex);
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_cmd_locked, smc, cmd, arg, size, wsize,
+					   ret_data);
+
+	ret = apple_smc_cmd_guard(smc);
+	if (ret)
+		return ret;
+
+	/*
+	 * Forget the replies nobody waited for. Another can come in meanwhile, which
+	 * reinit_completion() must not race with. The last command's may be among them.
+	 */
+	while (try_wait_for_completion(&smc->cmd_done))
+		if (FIELD_GET(SMC_ID, READ_ONCE(smc->cmd_ret)) == last_id)
+			smc->reply_late = false;
+
+	smc->msg_id = (last_id + 1) & 0xf;
 	msg = (FIELD_PREP(SMC_MSG, cmd) |
 	       FIELD_PREP(SMC_SIZE, size) |
 	       FIELD_PREP(SMC_WSIZE, wsize) |
@@ -204,43 +298,30 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 
 	if (smc->saved_enabled)
 		smp_store_release(&smc->saved_pending, true);
-	ret = apple_rtkit_send_message(smc->rtk, SMC_ENDPOINT, msg, NULL, false);
+	ret = apple_smc_send(smc, msg);
 	if (ret) {
 		if (smc->saved_enabled)
 			smp_store_release(&smc->saved_pending, false); /* definitely never posted */
+		/* No reply will have this ID. One to the command before can still be due. */
+		smc->msg_id = last_id;
 		dev_err(smc->dev, "Failed to send command\n");
 		return ret;
 	}
 
-	if (smc->polled) {
-		bool done;
-
-		ret = read_poll_timeout(apple_smc_reply_arrived, done, done, 100,
-					SMC_TIMEOUT_MS * USEC_PER_MSEC, false, smc);
-	} else {
-		ret = wait_for_completion_timeout(&smc->cmd_done,
-						  msecs_to_jiffies(SMC_TIMEOUT_MS)) > 0 ?
-		      0 : -ETIMEDOUT;
-	}
+	ret = apple_smc_wait_reply(smc, &reply);
 	if (ret) {
 		dev_err(smc->dev, "Command timed out (%llx)", msg);
 		return -ETIMEDOUT;
 	}
 
-	if (FIELD_GET(SMC_ID, smc->cmd_ret) != smc->msg_id) {
-		dev_err(smc->dev, "Command sequence mismatch (expected %d, got %d)\n",
-			smc->msg_id, (unsigned int)FIELD_GET(SMC_ID, smc->cmd_ret));
-		return -EIO;
-	}
-
-	result = FIELD_GET(SMC_RESULT, smc->cmd_ret);
+	result = FIELD_GET(SMC_RESULT, reply);
 	if (result)
 		return -EIO;
 
 	if (ret_data)
-		*ret_data = FIELD_GET(SMC_DATA, smc->cmd_ret);
+		*ret_data = FIELD_GET(SMC_DATA, reply);
 
-	return FIELD_GET(SMC_SIZE, smc->cmd_ret);
+	return FIELD_GET(SMC_SIZE, reply);
 }
 
 static int apple_smc_cmd(struct apple_smc *smc, u64 cmd, u64 arg,
@@ -262,7 +343,7 @@ static int apple_smc_rw_locked(struct apple_smc *smc, smc_key key,
 
 	lockdep_assert_held(&smc->mutex);
 
-	ret = apple_smc_saved_guard(smc);
+	ret = apple_smc_cmd_guard(smc);
 	if (ret)
 		return ret;
 	if (rsize > SMC_MAX_SIZE)
@@ -272,12 +353,10 @@ static int apple_smc_rw_locked(struct apple_smc *smc, smc_key key,
 
 	if (rsize && wsize) {
 		cmd = SMC_MSG_RW_KEY;
-		memcpy_toio(smc->shmem.iomem, wbuf, wsize);
 		smc_size = rsize;
 		smc_wsize = wsize;
 	} else if (wsize && !rsize) {
 		cmd = SMC_MSG_WRITE_KEY;
-		memcpy_toio(smc->shmem.iomem, wbuf, wsize);
 		/*
 		 * Setting size to the length we want to write and wsize to 0
 		 * looks silly but that's how the SMC protocol works ¯\_(ツ)_/¯
@@ -290,6 +369,12 @@ static int apple_smc_rw_locked(struct apple_smc *smc, smc_key key,
 		smc_wsize = 0;
 	} else {
 		return -EINVAL;
+	}
+
+	if (wsize) {
+		ret = apple_smc_fill_sram(smc, wbuf, wsize);
+		if (ret)
+			return ret;
 	}
 
 	ret = apple_smc_cmd_locked(smc, cmd, key, smc_size, smc_wsize, &rdata);
@@ -425,7 +510,7 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 	if (size > SMC_MAX_SIZE || size == 0)
 		return -EINVAL;
 
-	if (smc->boot_stage != APPLE_SMC_INITIALIZED)
+	if (READ_ONCE(smc->boot_stage) != APPLE_SMC_INITIALIZED)
 		return -EIO;
 	if (!smc->atomic_mode)
 		return -EIO;
@@ -532,6 +617,26 @@ static int apple_smc_rtkit_shmem_setup(void *cookie, struct apple_rtkit_shmem *b
 	return 0;
 }
 
+static void apple_smc_end_sleep(struct apple_smc *smc)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_end_sleep, smc);
+
+	pm_system_wakeup();
+}
+
+/*
+ * An event wakes the SoC by waiting in the outbox. This one has just been read, so nothing would
+ * end the sleep the SMC was told of: refuse it, while that is possible. After a firmware wake
+ * there is none left to refuse, and a wakeup would make a dark wake a full one.
+ */
+static void apple_smc_event_taken(struct apple_smc *smc)
+{
+	atomic_inc(&smc->notifications);
+	if (READ_ONCE(smc->sleep_told) && !pm_resume_via_firmware())
+		apple_smc_end_sleep(smc);
+}
+
 static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 {
 	struct apple_smc *smc = cookie;
@@ -555,6 +660,7 @@ static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 		}
 		complete(&smc->init_done);
 	} else if (FIELD_GET(SMC_MSG, message) == SMC_MSG_NOTIFICATION) {
+		apple_smc_event_taken(smc);
 		/* Handle these in the RTKit worker thread */
 		return false;
 	} else {
@@ -567,13 +673,13 @@ static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 				WRITE_ONCE(smc->saved_fault, -EPROTO);
 				return true; /* preserve pending ID/SRAM and first evidence */
 			}
-			smc->cmd_ret = message;
+			WRITE_ONCE(smc->cmd_ret, message);
 			smp_store_release(&smc->saved_pending, false);
 			if (!smc->saved_scope)
 				complete(&smc->cmd_done);
 			return true;
 		}
-		smc->cmd_ret = message;
+		WRITE_ONCE(smc->cmd_ret, message);
 		if (smc->atomic_pending)
 			smc->atomic_pending = false;
 		else
@@ -602,11 +708,50 @@ static void apple_smc_rtkit_recv(void *cookie, u8 endpoint, u64 message,
 				     &received_ns);
 }
 
+static BLOCKING_NOTIFIER_HEAD(apple_smc_thermal_notifiers);
+
+int apple_smc_register_thermal_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&apple_smc_thermal_notifiers, nb);
+}
+EXPORT_SYMBOL_GPL(apple_smc_register_thermal_notifier);
+
+int apple_smc_unregister_thermal_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&apple_smc_thermal_notifiers, nb);
+}
+EXPORT_SYMBOL_GPL(apple_smc_unregister_thermal_notifier);
+
+static bool apple_smc_syslog_is_thermal_sleep(const char *context, const char *message)
+{
+	if (!message)
+		return false;
+
+	return strstr(message, "Thermal pressure initiated Sleep") ||
+	       strstr(message, "systemctl: sleep OS (1)");
+}
+
+static void apple_smc_rtkit_syslog_rx(void *cookie, const char *context,
+				      const char *message)
+{
+	struct apple_smc *smc = cookie;
+
+	if (!apple_smc_syslog_is_thermal_sleep(context, message))
+		return;
+
+	if (smc && smc->dev)
+		dev_warn_ratelimited(smc->dev,
+				     "SMC thermal pressure sleep demand received; notifying thermal drivers\n");
+	blocking_notifier_call_chain(&apple_smc_thermal_notifiers,
+				     APPLE_SMC_THERMAL_SLEEP_DEMAND, smc);
+}
+
 static const struct apple_rtkit_ops apple_smc_rtkit_ops = {
 	.crashed = apple_smc_rtkit_crashed,
 	.recv_message_timed = apple_smc_rtkit_recv,
 	.recv_message_early = apple_smc_rtkit_recv_early,
 	.shmem_setup = apple_smc_rtkit_shmem_setup,
+	.syslog_rx = apple_smc_rtkit_syslog_rx,
 };
 
 static void apple_smc_rtkit_shutdown(void *data)
@@ -631,31 +776,6 @@ struct apple_smc_wake_reason {
 };
 
 /*
- * MBSW's bits, as the smc-pmu node's event_name properties number them, each list ending at an
- * entry without a name. Only the SoCs with a deep sleep read MBSW.
- */
-static const struct apple_smc_wake_reason apple_smc_t8140_wake_reasons[] = {
-	{ 0, "pwrbtn" }, { 9, "ipd_touch" }, { 10, "lid" }, { 16, "ipd_kbd" },
-	{ 18, "charger" }, { 23, "wifibt" }, { 40, "acattach" }, { 41, "acdetach" },
-	{ 42, "USB-C_plug" }, { 43, "USB2_plug" }, { 44, "USB2_wake" }, { 45, "aupo" },
-	{ 48, "rtc" }, { }
-};
-
-/* The J713's */
-static const struct apple_smc_wake_reason apple_smc_t8132_wake_reasons[] = {
-	{ 0, "pwrbtn" }, { 8, "lid" }, { 11, "charger" }, { 12, "ipd" }, { 13, "wifibt" },
-	{ 40, "acattach" }, { 41, "acdetach" }, { 42, "USB-C_plug" }, { 43, "USB2_plug" },
-	{ 44, "USB2_wake" }, { 45, "aupo" }, { 48, "rtc" }, { }
-};
-
-/* The T6000's (M1 Pro) */
-static const struct apple_smc_wake_reason apple_smc_t6000_wake_reasons[] = {
-	{ 0, "pwrbtn" }, { 8, "lid" }, { 9, "charger" }, { 10, "codec" }, { 11, "wifibt" },
-	{ 12, "trackpadkeyboard" }, { 14, "sdconn" }, { 40, "acattach" }, { 41, "acdetach" },
-	{ 42, "USB-C_plug" }, { 43, "USB2_plug" }, { 44, "USB2_wake" }, { 45, "aupo" },
-	{ 48, "rtc" }, { }
-};
-/*
  * The state the RTKit callbacks use. A message can arrive as soon as the
  * RTKit is initialised, so this is set up before that.
  */
@@ -669,7 +789,12 @@ static void apple_smc_init_state(struct apple_smc *smc)
 	smc->boot_stage = APPLE_SMC_BOOTING;
 }
 
-/* A board's own numbering, from its device tree (apple,wake-reasons and their names) */
+/*
+ * MBSW's bits as the board numbers them (apple,wake-reasons and their names), ending at an entry
+ * without a name. A board that names none gets an empty list: its wakes are all full ones.
+ */
+static const struct apple_smc_wake_reason apple_smc_no_wake_reasons[] = { { } };
+
 static const struct apple_smc_wake_reason *apple_smc_dt_wake_reasons(struct device *dev)
 {
 	struct device_node *np = dev->of_node;
@@ -678,46 +803,22 @@ static const struct apple_smc_wake_reason *apple_smc_dt_wake_reasons(struct devi
 
 	n = of_property_count_u32_elems(np, "apple,wake-reasons");
 	if (n <= 0 || n != of_property_count_strings(np, "apple,wake-reason-names"))
-		return NULL;
+		return apple_smc_no_wake_reasons;
 	r = devm_kcalloc(dev, n + 1, sizeof(*r), GFP_KERNEL);
 	if (!r)
-		return NULL;
+		return apple_smc_no_wake_reasons;
 	for (i = 0; i < n; i++) {
 		u32 bit;
 
 		if (of_property_read_u32_index(np, "apple,wake-reasons", i, &bit) || bit > 63 ||
 		    of_property_read_string_index(np, "apple,wake-reason-names", i, &r[i].name))
-			return NULL;
+			return apple_smc_no_wake_reasons;
 		r[i].bit = bit;
 	}
 	return r;
 }
 
-static int apple_smc_wake_reason_bit(const struct apple_smc *smc, const char *name);
 static bool apple_smc_radio_wake_relay(const struct apple_smc *smc);
-
-/* The wake reasons, alone in a wake record, that the board takes as a dark wake. */
-static u64 apple_smc_dt_dark_wakes(struct apple_smc *smc)
-{
-	struct device_node *np = smc->dev->of_node;
-	const char *name;
-	u64 mask = 0;
-	int i, n, bit;
-
-	n = of_property_count_strings(np, "apple,dark-wake-reasons");
-	for (i = 0; i < n; i++) {
-		if (of_property_read_string_index(np, "apple,dark-wake-reasons", i, &name))
-			return 0;
-		bit = apple_smc_wake_reason_bit(smc, name);
-		if (bit < 0) {
-			dev_warn(smc->dev, "dark wake reason %s is not a wake reason here: no dark wakes\n",
-				 name);
-			return 0;
-		}
-		mask |= BIT_ULL(bit);
-	}
-	return mask;
-}
 
 static void apple_smc_write_full_wake(struct apple_smc *smc)
 {
@@ -796,6 +897,9 @@ static int apple_smc_start(struct apple_smc *smc)
 			smc->boot_stage);
 		return -EIO;
 	}
+
+	/* Restore reuses the device but starts a new session with its own key table. */
+	smc->bind_gen = atomic64_inc_return(&apple_smc_bind_gen);
 	return 0;
 }
 
@@ -847,19 +951,10 @@ static int apple_smc_probe(struct platform_device *pdev)
 	bool described;
 	int ret;
 
-	smc = devm_kzalloc(dev, sizeof(*smc), GFP_KERNEL);
+	smc = devm_kzalloc_obj(dev, *smc);
 	if (!smc)
 		return -ENOMEM;
 	smc->wake_reasons = apple_smc_dt_wake_reasons(dev);
-	smc->wake_reasons_described = !!smc->wake_reasons;
-	if (!smc->wake_reasons) {
-		if (of_device_is_compatible(dev->of_node, "apple,t6000-smc"))
-			smc->wake_reasons = apple_smc_t6000_wake_reasons;
-		else if (of_device_is_compatible(dev->of_node, "apple,t8132-smc"))
-			smc->wake_reasons = apple_smc_t8132_wake_reasons;
-		else
-			smc->wake_reasons = apple_smc_t8140_wake_reasons;
-	}
 	smc->sleep_wake_type = of_property_read_bool(dev->of_node, "apple,sleep-wake-type");
 	smc->sleep_pmvc_set = !of_property_read_u32(dev->of_node, "apple,sleep-pmvc",
 						    &smc->sleep_pmvc);
@@ -870,20 +965,23 @@ static int apple_smc_probe(struct platform_device *pdev)
 
 	apple_smc_init_state(smc);
 	smc->dev = &pdev->dev;
-	smc->bind_gen = atomic64_inc_return(&apple_smc_bind_gen);
-	smc->saved_enabled = (apple_t6050_sleep_described() &&
+	smc->saved_enabled = ((apple_t6050_sleep_described() ||
+			       apple_sleep_property("apple,t6050-ultra-sleep", NULL)) &&
 		of_device_is_compatible(dev->of_node, "apple,t6050-smc")) ||
 		apple_sleep_smc_policy_described();
-	smc->dark_wake_mask = apple_smc_dt_dark_wakes(smc);
 	/*
 	 * A late notice (apple,sleep-late-notice) needs the bounded, IRQ-independent
 	 * transport too: the SMC hears last, after SEP and the other coprocessors stopped.
 	 */
 	if (apple_smc_saved_late_notice(dev->of_node))
 		smc->saved_enabled = true;
-	/* As is T6000's, on a board whose device tree enables its sleep controller. */
+	/*
+	 * As is T6000's, on a board whose device tree enables its sleep controller.
+	 * T6001 shares the T6000 SMC and its sleep operations.
+	 */
 	if (of_device_is_compatible(dev->of_node, "apple,t6000-smc") &&
-	    apple_smc_sleep_controller_available("apple,t6000-sleep"))
+	    (apple_smc_sleep_controller_available("apple,t6000-sleep") ||
+	     apple_smc_sleep_controller_available("apple,t6001-sleep")))
 		smc->saved_enabled = true;
 	smc->sram_base = devm_platform_get_and_ioremap_resource(pdev, 1, &smc->sram);
 	if (IS_ERR(smc->sram_base))
@@ -999,6 +1097,9 @@ MODULE_DEVICE_TABLE(of, apple_smc_of_match);
  *
  * SMC.OutboxNotEmpty wakes the SoC while anything waits in the outbox. An event that arrives
  * during the sleep's entry (the lid, a key) is left there, so the sleep returns at once.
+ * One the saved lane had to read, for a reply behind it, can't do that any more: the sleep driver
+ * wakes for it with the PMU's alarm. In the ordinary lane, where the mailbox's interrupt reads
+ * it, it refuses the sleep instead.
  *
  * The debug link's cut, on a debug cable only, makes the SMC see a cable pulled and plugged
  * back. With the cut after slpw, the SMC woke the AP right after the commit, for USB-C_plug
@@ -1021,11 +1122,17 @@ MODULE_DEVICE_TABLE(of, apple_smc_of_match);
 
 static int apple_smc_ap_power(struct apple_smc *smc, bool on)
 {
+	bool polled;
+
 	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
 		KUNIT_STATIC_STUB_REDIRECT(apple_smc_ap_power, smc, on);
 
-	return smc->polled ? apple_rtkit_ap_power_noirq(smc->rtk, on) :
-			     apple_rtkit_ap_power(smc->rtk, on);
+	mutex_lock(&smc->mutex);
+	polled = smc->polled_count > 0;
+	mutex_unlock(&smc->mutex);
+
+	return polled ? apple_rtkit_ap_power_noirq(smc->rtk, on) :
+			apple_rtkit_ap_power(smc->rtk, on);
 }
 
 static void apple_smc_set_ap_notified(struct apple_smc *smc, bool notified)
@@ -1039,7 +1146,10 @@ static void apple_smc_set_polled(struct apple_smc *smc, bool polled)
 {
 	guard(mutex)(&smc->mutex);
 
-	smc->polled = polled;
+	if (polled)
+		smc->polled_count++;
+	else if (!WARN_ON_ONCE(!smc->polled_count))
+		smc->polled_count--;
 }
 
 /*
@@ -1187,6 +1297,20 @@ static void apple_smc_sleep_warn(struct apple_smc *smc)
 	smc->sleep_warned = true;
 }
 
+/* The last look at the outbox, with interrupts off: apple_smc_event_taken() does the rest. */
+static void apple_smc_look(void *data)
+{
+	struct apple_smc *smc = data;
+
+	apple_rtkit_poll(smc->rtk);
+}
+
+static void apple_smc_set_sleep_told(struct apple_smc *smc, bool told)
+{
+	WRITE_ONCE(smc->sleep_told, told);
+	apple_sleep_set_smc_look(told ? apple_smc_look : NULL, smc);
+}
+
 static int apple_smc_notice_idle(struct apple_smc *smc)
 {
 	int ret;
@@ -1220,12 +1344,34 @@ static int apple_smc_notice_idle(struct apple_smc *smc)
  */
 #define SMC_WKTP_SLEEP		2
 #define SMC_WKTP_AWAKE		0
+#define SMC_KEY_PMVC		__SMC_KEY('p', 'm', 'V', 'C')
+#define SMC_PMVC_AWAKE		0U
 
-/* WKTP back to 0 after a full wake, or after a sleep that ended in a refusal. */
+static void apple_smc_sleep_pmvc_restore(struct apple_smc *smc)
+{
+	int ret;
+
+	if (!smc->sleep_pmvc_written)
+		return;
+	if (pm_resume_via_firmware()) {
+		smc->sleep_pmvc_written = false;
+		return;
+	}
+	ret = apple_smc_write_u32(smc, SMC_KEY_PMVC, SMC_PMVC_AWAKE);
+	if (ret) {
+		dev_err(smc->dev, "Failed to restore pmVC = %#x: %d\n",
+			SMC_PMVC_AWAKE, ret);
+		return;
+	}
+	smc->sleep_pmvc_written = false;
+}
+
+/* WKTP and refused-sleep pmVC back to 0 after a full wake or a refused sleep. */
 static void apple_smc_wake_full(struct apple_smc *smc)
 {
 	int ret;
 
+	apple_smc_sleep_pmvc_restore(smc);
 	if (!smc->wake_silent)
 		return;
 	smc->wake_silent = false;
@@ -1260,13 +1406,17 @@ static int apple_smc_sleep_commit(struct apple_smc *smc)
 			dev_err(smc->dev, "Failed to write pmVC = %#x: %d\n", smc->sleep_pmvc, ret);
 			return ret;
 		}
+		smc->sleep_pmvc_written = true;
 	}
+	apple_smc_set_sleep_told(smc, true);
 	apple_smc_write_mbse(smc, SMC_KEY(slpa));
 	/* Device interrupts are off here. */
 	mdelay(SMC_SLEEP_ARM_MS);
 
 	ret = apple_smc_notice_idle(smc);
-	if (!ret)
+	if (ret)
+		apple_smc_set_sleep_told(smc, false);
+	else
 		mdelay(SMC_SLEEP_IDLE_MS);
 
 	return ret;
@@ -1297,6 +1447,7 @@ static int apple_smc_notice_on(struct apple_smc *smc, bool *mbsw, bool later)
 	u32 event = 0;
 	int ret, error = 0;
 
+	apple_smc_set_sleep_told(smc, false);
 	if (!smc->saved_wake) {
 		ret = apple_smc_ap_power(smc, true);
 		if (ret)
@@ -1323,6 +1474,8 @@ static int apple_smc_notice_on(struct apple_smc *smc, bool *mbsw, bool later)
 	*mbsw = ret >= 0;
 	if (error && later)
 		return error;
+	if (!smc->wake_reasons->name)
+		dev_warn_once(smc->dev, "no apple,wake-reasons in the device tree: every wake is a full one\n");
 	apple_smc_wake_reason_names(smc, smc->wake_record, names, sizeof(names));
 	dev_info(smc->dev, "wake record: MBSE %#x, MBSW %8ph%s%s\n", event, record,
 		 names[0] ? ": " : "", names);
@@ -1342,14 +1495,18 @@ static int apple_smc_wake_reason_bit(const struct apple_smc *smc, const char *na
 	return -1;
 }
 
-/*
- * The SMC relays the radios' wake when the board's own table (apple,wake-reason-names)
- * names wifibt. A built-in fallback table only numbers the bits for the log: it says
- * nothing about this board's radio.
- */
+/* The SMC relays the radios' wake when the board's wake record has a bit for it. */
 static bool apple_smc_radio_wake_relay(const struct apple_smc *smc)
 {
-	return smc->wake_reasons_described && apple_smc_wake_reason_bit(smc, "wifibt") >= 0;
+	return apple_smc_wake_reason_bit(smc, "wifibt") >= 0;
+}
+
+/* The wake record has this reason and no other. */
+static bool apple_smc_woken_for(const struct apple_smc *smc, const char *name)
+{
+	int bit = apple_smc_wake_reason_bit(smc, name);
+
+	return bit >= 0 && smc->wake_record == BIT_ULL(bit);
 }
 
 static bool apple_smc_wake_reason_set(const struct apple_smc *smc,
@@ -1362,10 +1519,18 @@ static bool apple_smc_wake_reason_set(const struct apple_smc *smc,
 
 static unsigned int apple_smc_wake_irq(const struct apple_smc *smc)
 {
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_wake_irq, smc);
+
 	return apple_rtkit_rx_irq(smc->rtk);
 }
 
-#define SMC_DARK_WAKES_MAX		128
+/*
+ * One until the cause is known: an M5 Pro that sleeps again after its second dark wake in a row
+ * resets some seconds later, also with minutes between the two. No other chip has been seen doing
+ * a second one at all. The next wake is a full one, which starts the count again.
+ */
+#define SMC_DARK_WAKES_MAX		1
 #define SMC_RADIO_DARK_WAKES_MAX	8
 
 /*
@@ -1374,8 +1539,7 @@ static unsigned int apple_smc_wake_irq(const struct apple_smc *smc)
  */
 static void apple_smc_lid_wake(struct apple_smc *smc)
 {
-	int bit = apple_smc_wake_reason_bit(smc, "lid");
-	bool lid_alone = bit >= 0 && smc->wake_record == BIT_ULL(bit);
+	bool lid_alone = apple_smc_woken_for(smc, "lid");
 	u8 lid = 0;
 	int ret;
 
@@ -1425,31 +1589,30 @@ static void apple_smc_sleep_wait(u64 acknowledged, u32 minimum_us);
 
 /*
  * Wakes that need nothing from user space are dark ones: the system sleeps again with user space
- * frozen and the outputs off. The device tree names them (apple,dark-wake-reasons): the J714s
- * both of these, the K116s the radio's.
+ * frozen and the outputs off. The rule is the same on every board:
  *
- * - USB-C_plug alone (MBSW bit 42): the SMC wakes the AP for it about 31 s into many sleeps with a
- *   display, a dock and a charger on the ports (36 of 45 sleeps on 11-18, none of them a cable
- *   plugged or pulled), and nothing changes on any port.
- * - wifibt alone (MBSW bit 13): the N1 radio asking for the AP. No Wi-Fi or Bluetooth wake can be
- *   armed on the T6050 (its drivers offer no WoWLAN and take the Bluetooth controller down for the
- *   sleep, and the radio is reset before each sleep), so such a wake is never one a user asked for;
+ * - A charger or a cable, with the lid closed: apple_sleep_port_wake(), before this.
+ * - USB-C_plug alone: the SMC wakes the AP for it about 31 s into many sleeps with a display, a
+ *   dock and a charger on the ports (36 of 45 sleeps on a J714s, none of them a cable plugged or
+ *   pulled), and nothing changes on any port. Dark, until a port controller says that a cable
+ *   came or went (apple_sleep_plug_changed()).
+ * - wifibt alone: the radio asking for the AP when neither Wi-Fi WoWLAN nor Bluetooth wake was
+ *   armed for this sleep. Without an armed radio wake such a wake is never one a user asked for;
  *   it comes within about a second of the entry in some sleeps, most of them the first after a
- *   boot. macOS takes the same SMC wake as a DarkWake. Each re-entry resets the radio again, so at
- *   most SMC_RADIO_DARK_WAKES_MAX of them in a row.
+ *   boot. macOS takes the same SMC wake as a DarkWake. When a radio driver has armed WoWLAN or
+ *   Bluetooth wake (apple_sleep_radio_wake_armed()), wifibt is a full wake instead. Each re-entry
+ *   resets an unarmed radio again, so at most SMC_RADIO_DARK_WAKES_MAX in a row.
  *
- * Only a named bit alone: any other bit (the lid, the power button, the keyboard and trackpad, a
- * charger or a plug change of another kind, one this table doesn't name), more than one, or none
- * at all (the PMU's RTC alarm) is a full wake, and so is the wake after SMC_DARK_WAKES_MAX dark
- * ones in a row. The alarm the sleep was admitted with stays armed: the sleep controller checks it
- * at every entry, and an entry too close to it is refused, which ends the dark wakes with a full one.
+ * Any other bit (the lid, the power button, the keyboard and trackpad, one the board doesn't
+ * name), more than one, or none at all (the PMU's RTC alarm) is a full wake, and so is the wake
+ * after SMC_DARK_WAKES_MAX dark ones in a row. The alarm the sleep was admitted with stays armed:
+ * the sleep controller checks it at every entry, and an entry too close to it is refused, which
+ * ends the dark wakes with a full one.
  */
 static void apple_smc_dark_wake(struct apple_smc *smc)
 {
-	int radio = apple_smc_wake_reason_bit(smc, "wifibt");
-	bool is_radio = radio >= 0 && smc->wake_record == BIT_ULL(radio);
-	const struct apple_smc_wake_reason *r;
-	const char *why = "?";
+	bool is_radio = apple_smc_woken_for(smc, "wifibt");
+	const char *why = is_radio ? "wifibt" : "USB-C_plug";
 	s64 asleep_ms;
 
 	/* Already dark (a port's wake with the lid closed): counted, so the re-entry waits as after ours. */
@@ -1457,16 +1620,19 @@ static void apple_smc_dark_wake(struct apple_smc *smc)
 		smc->dark_wakes++;
 		return;
 	}
-	/* Without a sleep policy, honor the sleep driver's PMGR SMC-only classification. */
-	if (!smc->sleep_policy && !apple_sleep_wake_smc_only())
+	/*
+	 * Honor the sleep driver's PMGR classification, with or without a sleep policy: a reason
+	 * in the SMC's record makes no dark wake when another armed source woke the SoC, such as
+	 * the PMU's RTC alarm. The record can still name a port event from before (a USB-C plug
+	 * that already woke the last sleep), and that RTC wake has to reach user space.
+	 */
+	if (!apple_sleep_wake_smc_only())
 		return;
-	/* One reason alone, and one the board names */
-	if (!smc->wake_record || !is_power_of_2(smc->wake_record) ||
-	    !(smc->wake_record & smc->dark_wake_mask))
+	if (!is_radio && !apple_smc_woken_for(smc, "USB-C_plug"))
 		return;
-	for (r = smc->wake_reasons; r->name; r++)
-		if (smc->wake_record == BIT_ULL(r->bit))
-			why = r->name;
+	/* Never swallow a wifibt wake when Wi-Fi WoWLAN or Bluetooth wake is armed. */
+	if (is_radio && apple_sleep_radio_wake_armed())
+		return;
 	asleep_ms = ktime_ms_delta(ktime_get_boottime(), smc->sleep_entry_boot) -
 		    ktime_ms_delta(ktime_get(), smc->sleep_entry_mono);
 	if (smc->dark_wakes >= SMC_DARK_WAKES_MAX ||
@@ -1480,8 +1646,11 @@ static void apple_smc_dark_wake(struct apple_smc *smc)
 		smc->radio_dark_wakes++;
 	dev_info(smc->dev, "woken for %s alone after %lld.%03lld s asleep: dark wake %u (at most %u in a row)\n",
 		 why, asleep_ms / 1000, asleep_ms % 1000, smc->dark_wakes,
-		 is_radio ? SMC_RADIO_DARK_WAKES_MAX : SMC_DARK_WAKES_MAX);
-	pm_set_dark_wake_irq(apple_smc_wake_irq(smc));
+		 is_radio ? min(SMC_RADIO_DARK_WAKES_MAX, SMC_DARK_WAKES_MAX) : SMC_DARK_WAKES_MAX);
+	if (is_radio)
+		pm_set_dark_wake_irq(apple_smc_wake_irq(smc));
+	else
+		apple_sleep_plug_wake(apple_smc_wake_irq(smc));
 }
 
 /*
@@ -1583,8 +1752,10 @@ static void apple_smc_sleep_wake(struct apple_smc *smc, bool woken)
 	apple_smc_dark_wake(smc);
 	if (smc->sleep_policy)
 		return;
-	/* A dark wake sleeps again, and its commit writes the key anyway. */
-	if (!pm_dark_wake())
+	/* A dark wake sleeps again (WKTP stays armed), so only clear/restore pmVC state there. */
+	if (pm_dark_wake())
+		apple_smc_sleep_pmvc_restore(smc);
+	else
 		apple_smc_wake_full(smc);
 	/* A dark wake isn't one: with wakeup_count in use, it would abort the sleep after it. */
 	if (smc->wake_record && !pm_dark_wake())
@@ -1606,13 +1777,51 @@ static void apple_smc_sleep_wait(u64 acknowledged, u32 minimum_us)
 #define SMC_SAVED_STEP_US	10
 #define SMC_SAVED_LOOPS		50000
 
+/* The saved lane's transport, which the tests replace with a model. */
+static int apple_smc_saved_recv(struct apple_smc *smc)
+{
+	int ret;
+
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_saved_recv, smc);
+
+	ret = apple_rtkit_m5_saved_poll(smc->rtk);
+	if (ret >= 0 && apple_rtkit_is_crashed(smc->rtk))
+		return -EIO;
+	return ret;
+}
+
+static int apple_smc_saved_send(struct apple_smc *smc, u64 msg)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_saved_send, smc, msg);
+
+	return apple_rtkit_m5_saved_send(smc->rtk, msg);
+}
+
+static int apple_smc_saved_ap_idle(struct apple_smc *smc, u64 *sent, u64 *ack)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_saved_ap_idle, smc, sent, ack);
+
+	return apple_rtkit_m5_saved_ap_power(smc->rtk, false, sent, ack);
+}
+
+static bool apple_smc_saved_event(struct apple_smc *smc)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_saved_event, smc);
+
+	return apple_rtkit_m5_saved_notification_pending(smc->rtk);
+}
+
 static int apple_smc_saved_poll(struct apple_smc *smc)
 {
-	int ret = apple_rtkit_m5_saved_poll(smc->rtk);
+	int ret = apple_smc_saved_recv(smc);
 
 	if (ret < 0)
 		return ret;
-	if (smc->boot_stage != APPLE_SMC_INITIALIZED || apple_rtkit_is_crashed(smc->rtk))
+	if (smc->boot_stage != APPLE_SMC_INITIALIZED)
 		return -EIO;
 	return READ_ONCE(smc->saved_fault);
 }
@@ -1657,13 +1866,17 @@ static int apple_smc_saved_drain(struct apple_smc *smc)
 	int i, ret;
 
 	for (i = 0; i < 64; i++) {
-		ret = apple_rtkit_m5_saved_poll(smc->rtk);
+		ret = apple_smc_saved_recv(smc);
 		if (ret < 0)
 			return ret;
 		if (smc->saved_fault)
 			return smc->saved_fault;
-		if (!smc->saved_committed &&
-		    apple_rtkit_m5_saved_notification_pending(smc->rtk))
+		/* A notification can veto suspend up to the last GPU stop.
+		 * Once the device is stopped, keep the event queued for replay.
+		 * The power and notice commands still check saved_committed.
+		 */
+		if (!smc->saved_committed && !apple_sleep_gpu_terminal() &&
+		    apple_smc_saved_event(smc))
 			return -ECANCELED; /* replay in process context; not protocol poison */
 		if (!ret)
 			return 0;
@@ -1676,6 +1889,9 @@ static int apple_smc_saved_write(struct apple_smc *smc, smc_key key, const void 
 {
 	u64 msg;
 	int ret;
+
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_saved_write, smc, key, buf, size);
 
 	/* The suspend task already owns this mutex; never acquire it here. */
 	lockdep_assert_held(&smc->mutex);
@@ -1694,7 +1910,7 @@ static int apple_smc_saved_write(struct apple_smc *smc, smc_key key, const void 
 		FIELD_PREP(SMC_SIZE, size) |
 		FIELD_PREP(SMC_ID, smc->msg_id) | FIELD_PREP(SMC_DATA, key);
 	smp_store_release(&smc->saved_pending, true);
-	ret = apple_rtkit_m5_saved_send(smc->rtk, msg);
+	ret = apple_smc_saved_send(smc, msg);
 	if (ret) {
 		smp_store_release(&smc->saved_pending, false); /* negative TX: never posted */
 		return ret;
@@ -1718,6 +1934,34 @@ static u64 apple_smc_saved_stamp(void)
 	return __arch_counter_get_cntpct();
 }
 
+/*
+ * The saved-context guard before a sleep. An ordinary command in flight must not cost the sleep.
+ * Whoever got the mutex has waited for that command: it was answered, or given up after
+ * SMC_TIMEOUT_MS. In that case the late reply gets the same time once more, as before a write. An
+ * SMC that doesn't answer by then is stuck, and the sleep is refused.
+ */
+static int apple_smc_sleep_guard(struct apple_smc *smc)
+{
+	u64 reply;
+	int ret;
+
+	lockdep_assert_held(&smc->mutex);
+	ret = apple_smc_saved_guard(smc);
+	if (ret != -EBUSY || smc->saved_recovery)
+		return ret;
+	if (apple_smc_wait_reply(smc, &reply))
+		dev_err(smc->dev, "Earlier command still pending, not sleeping\n");
+	return apple_smc_saved_guard(smc);
+}
+
+static int apple_smc_saved_open(struct apple_smc *smc)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_saved_open, smc);
+
+	return apple_rtkit_m5_saved_begin(smc->rtk, SMC_ENDPOINT, apple_smc_saved_stamp);
+}
+
 static int apple_smc_sleep_saved_begin(void *data)
 {
 	struct apple_smc *smc = data;
@@ -1727,11 +1971,12 @@ static int apple_smc_sleep_saved_begin(void *data)
 	smc->woken_done = false;
 	smc->saved_wake = false;
 	if (!smc->saved_enabled ||
-	    (!smc->sleep_policy && !apple_sleep_smc_defer_notice()))
+	    (!smc->sleep_policy && !apple_sleep_smc_defer_notice() &&
+	     !(smc->managed_warned && apple_sleep_managed_ans())))
 		return -EOPNOTSUPP;
-	if (!mutex_trylock(&smc->mutex))
-		return -EBUSY;
-	ret = apple_smc_saved_guard(smc);
+	/* The mailbox's interrupt has IRQF_NO_SUSPEND: a command in flight still gets its reply. */
+	mutex_lock(&smc->mutex);
+	ret = apple_smc_sleep_guard(smc);
 	if (!ret && (smc->atomic_mode || smc->ap_notified))
 		ret = -EBUSY;
 	if (ret) {
@@ -1743,13 +1988,11 @@ static int apple_smc_sleep_saved_begin(void *data)
 	 */
 	smc->saved_blocked = true;
 	mutex_unlock(&smc->mutex);
-	ret = apple_rtkit_m5_saved_begin(smc->rtk, SMC_ENDPOINT, apple_smc_saved_stamp);
+	ret = apple_smc_saved_open(smc);
 	if (ret)
 		goto unblock;
-	if (!mutex_trylock(&smc->mutex)) {
-		ret = -EBUSY;
-		goto end;
-	}
+	/* With the gate closed nobody holds the mutex while waiting for a reply. */
+	mutex_lock(&smc->mutex);
 	smc->saved_scope = true;
 	smc->saved_committed = false;
 	smc->saved_pmvc_sent = false;
@@ -1761,7 +2004,6 @@ static int apple_smc_sleep_saved_begin(void *data)
 		return 0; /* held until platform wake in the SAME suspend task */
 	smc->saved_scope = false;
 	mutex_unlock(&smc->mutex);
-end:
 	apple_rtkit_m5_saved_end(smc->rtk);
 unblock:
 	/* Begin never posts a command or AP notice. A clean setup refusal must
@@ -1880,6 +2122,8 @@ static int apple_smc_sleep_saved_check(void *data)
 	return apple_smc_saved_drain(smc);
 }
 
+static int apple_smc_sleep_gpios_low(struct apple_smc *smc);
+
 static int apple_smc_sleep_late_notice(void *data, u64 *sent, u64 *ack)
 {
 	struct apple_smc *smc = data;
@@ -1900,7 +2144,19 @@ static int apple_smc_sleep_late_notice(void *data, u64 *sent, u64 *ack)
 		if (ret)
 			goto out;
 	}
-	apple_smc_sleep_wait(answered, p->pmvc_to_slpa_us);
+	if (smc->sleep_low_pin_count) {
+		u64 gpio_at;
+
+		step = "sleep-low-pins";
+		asked = __arch_counter_get_cntpct();
+		ret = apple_smc_sleep_gpios_low(smc);
+		if (ret)
+			goto out;
+		gpio_at = __arch_counter_get_cntpct();
+		apple_smc_sleep_wait(gpio_at, p->pmvc_to_slpa_us);
+	} else {
+		apple_smc_sleep_wait(answered, p->pmvc_to_slpa_us);
+	}
 	step = "MBSE = slpa";
 	asked = __arch_counter_get_cntpct();
 	ret = apple_smc_saved_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpa));
@@ -1917,11 +2173,13 @@ static int apple_smc_sleep_late_notice(void *data, u64 *sent, u64 *ack)
 	smc->ap_notified = true;
 	step = "AP IDLE";
 	asked = __arch_counter_get_cntpct();
-	ret = apple_rtkit_m5_saved_ap_power(smc->rtk, false, sent, ack);
-	if (!ret) {
-		step = "messages after AP IDLE";
-		ret = apple_smc_saved_drain(smc);
-	}
+	/*
+	 * Read up to its own answer, whatever comes in front: only that says the SMC has taken it.
+	 * Nothing is read behind the answer, where an event has to stay and wake the SoC.
+	 */
+	ret = apple_smc_saved_ap_idle(smc, sent, ack);
+	if (!ret && !smc->saved_committed && apple_smc_saved_event(smc))
+		ret = -ECANCELED;
 out:
 	smc->saved_notice_error = ret;
 	/* Which of the notice's steps the SMC did not take, and how long it was given. */
@@ -1937,23 +2195,31 @@ out:
 }
 
 /* All returning checks and the irreversible peer stops are behind us.
- * A newly arriving wake notification is retained for replay, not a cancellation.
- * Actual transport/protocol errors still reach the caller's fatal disposition.
+ * A newly arriving wake notification is retained for replay, not a cancellation. With one
+ * taken this returns 1 once the SMC has answered AP IDLE, and the caller wakes for it. Actual
+ * transport/protocol errors still reach the caller's fatal disposition.
  */
 static int apple_smc_sleep_commit_notice(void *data, u64 *sent, u64 *ack)
 {
 	struct apple_smc *smc = data;
+	int ret;
 
 	lockdep_assert_held(&smc->mutex);
-	if (!smc->saved_scope || smc->saved_committed)
+	if (!smc->saved_scope || smc->ap_notified)
 		return -EINVAL;
+	/* Already set if .pmvc ran. */
 	smc->saved_committed = true;
-	return apple_smc_sleep_late_notice(data, sent, ack);
+	ret = apple_smc_sleep_late_notice(data, sent, ack);
+	if (ret || !apple_smc_saved_event(smc))
+		return ret;
+	dev_info(smc->dev, "an SMC event came in the sleep's last steps: waking for it\n");
+	return 1;
 }
 
 /*
  * pmVC again after ANS's stop, once after each USB_AON power-down, before slpa. Only after
- * the irreversible stops; slpa's wait counts from the last one.
+ * the irreversible stops, so an event no longer keeps it from being written; slpa's wait
+ * counts from the last one.
  */
 static int apple_smc_sleep_saved_pmvc(void *data)
 {
@@ -1961,9 +2227,10 @@ static int apple_smc_sleep_saved_pmvc(void *data)
 	int ret;
 
 	lockdep_assert_held(&smc->mutex);
-	if (!smc->sleep_policy || !smc->saved_scope || smc->saved_committed ||
-	    !irqs_disabled() || !smc->sleep_warned || smc->ap_notified)
+	if (!smc->sleep_policy || !smc->saved_scope || !irqs_disabled() ||
+	    !smc->sleep_warned || smc->ap_notified)
 		return -EINVAL;
+	smc->saved_committed = true;
 	ret = apple_smc_saved_write_u32(smc, SMC_KEY(pmVC), smc->sleep_policy->pmvc);
 	if (ret)
 		return ret;
@@ -2017,7 +2284,7 @@ static const struct apple_sleep_smc_saved_ops apple_smc_saved_ops = {
  * transport is the saved lane: no scheduler, jiffies, IRQ worker or SRAM reuse
  * is needed after the peer stops. Unrelated notifications are retained until
  * resume, except on gen 1, whose are drained once the AP's power-down is
- * answered.
+ * answered. With one retained this returns 1, as .commit_notice does.
  */
 static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 {
@@ -2036,17 +2303,19 @@ static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 	if (ret)
 		goto out;
 	/*
-	 * Gen 1: WKTP between slpw and slpa. T8103's SMC has no pmVC; T6000's takes it
-	 * before WKTP (apple,sleep-pmvc).
+	 * pmVC (VDD_CIO rail mask, apple,sleep-pmvc) precedes WKTP and slpa on
+	 * both gen-1 (T6000) and deferred-notice M5 (T8142) platforms.
 	 */
+	if (smc->sleep_pmvc_set) {
+		ret = apple_smc_saved_write_u32(smc, SMC_KEY_PMVC, smc->sleep_pmvc);
+		if (ret)
+			goto out;
+		smc->sleep_pmvc_written = true;
+	}
+	/* Gen 1: WKTP between slpw and slpa. */
 	if (apple_sleep_smc_gen1_keys()) {
 		u8 wktp = 2;
 
-		if (smc->sleep_pmvc_set) {
-			ret = apple_smc_saved_write_u32(smc, SMC_KEY(pmVC), smc->sleep_pmvc);
-			if (ret)
-				goto out;
-		}
 		ret = apple_smc_saved_write(smc, SMC_KEY(WKTP), &wktp, sizeof(wktp));
 		if (ret)
 			goto out;
@@ -2056,7 +2325,7 @@ static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 		goto out;
 	mdelay(SMC_SLEEP_ARM_MS);
 	smc->ap_notified = true;
-	ret = apple_rtkit_m5_saved_ap_power(smc->rtk, false, sent, ack);
+	ret = apple_smc_saved_ap_idle(smc, sent, ack);
 	if (!ret) {
 		/* Gen 1: what the SMC posted with its answer, out of the mailbox first */
 		if (apple_sleep_smc_gen1_keys())
@@ -2065,7 +2334,7 @@ static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 	}
 out:
 	smc->saved_notice_error = ret;
-	return ret;
+	return ret ?: apple_smc_saved_event(smc);
 }
 
 static int apple_smc_sleep_saved_write_u32(void *data, u32 key, u32 value)
@@ -2115,40 +2384,75 @@ static int apple_smc_prepare_policy(struct apple_smc *smc)
 	if (ret)
 		return ret;
 	smc->sleep_pmvc_at = __arch_counter_get_cntpct();
+	if (smc->sleep_wake_type && smc->has_wktp) {
+		smc->wake_silent = true;
+		ret = apple_smc_write_u8(smc, SMC_KEY(WKTP), SMC_WKTP_SLEEP);
+		if (ret)
+			return ret;
+	}
 	return apple_sleep_smc_register_saved(smc->dev, &apple_smc_saved_ops, smc);
 }
 
-/*
- * The saved-context guard, under the command mutex, without waiting for it: a sleep a user asks
- * for doesn't wait on a stuck command. The re-entry right after a counted dark wake does, for at
- * most SMC_DARK_REENTRY_MS: the notification of the event that woke it is still being handled
- * then, its ordinary command in flight, and refusing ended every dark wake in a full one.
- */
-#define SMC_DARK_REENTRY_MS	2000
-
 static int apple_smc_prepare_guard(struct apple_smc *smc)
 {
-	unsigned int ms = 0, limit = smc->dark_wakes ? SMC_DARK_REENTRY_MS : 0;
-	int ret;
+	guard(mutex)(&smc->mutex);
 
-	for (;;) {
-		ret = -EBUSY;
-		if (mutex_trylock(&smc->mutex)) {
-			ret = apple_smc_saved_guard(smc);
-			mutex_unlock(&smc->mutex);
+	return apple_smc_sleep_guard(smc);
+}
+
+/*
+ * A Mac on the cable that restarts brings its port up in several steps, seconds apart. The first
+ * one wakes this Mac darkly, and without a pause the next sleep's last steps, where nothing can
+ * be refused, can meet the second. So such a sleep starts once the SMC has reported nothing for
+ * SMC_PORT_QUIET_MS. A port that doesn't settle within SMC_PORT_SETTLE_MS gets a full wake.
+ */
+#define SMC_PORT_QUIET_MS	1500
+#define SMC_PORT_SETTLE_MS	5000
+#define SMC_PORT_STEP_MS	20
+
+static void apple_smc_port_step(struct apple_smc *smc)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_port_step, smc);
+
+	msleep(SMC_PORT_STEP_MS);
+}
+
+static int apple_smc_port_settle(struct apple_smc *smc)
+{
+	unsigned int ms, quiet = 0, events = 0;
+	int now, last;
+
+	if (!smc->dark_wakes || !apple_smc_port_reasons_only(smc, smc->wake_record))
+		return 0;
+	last = atomic_read(&smc->notifications);
+	for (ms = 0; quiet < SMC_PORT_QUIET_MS; ms += SMC_PORT_STEP_MS) {
+		if (ms >= SMC_PORT_SETTLE_MS || pm_wakeup_pending()) {
+			dev_info(smc->dev, "no sleep after a port's dark wake: %u SMC events in %u ms\n",
+				 events, ms);
+			return -EBUSY;
 		}
-		if (ret != -EBUSY || ms >= limit)
-			break;
-		msleep(10);
-		ms += 10;
+		apple_smc_port_step(smc);
+		quiet += SMC_PORT_STEP_MS;
+		now = atomic_read(&smc->notifications);
+		if (now != last) {
+			events += now - last;
+			last = now;
+			quiet = 0;
+		}
 	}
-	if (ms)
-		dev_info(smc->dev, "dark wake's re-entry: the SMC was busy for %u ms (%d)\n", ms, ret);
-	return ret;
+	if (events)
+		dev_info(smc->dev, "port settled %u ms after its dark wake, %u SMC events\n",
+			 ms, events);
+	return 0;
 }
 
 static int apple_smc_sleep_prepare(struct apple_smc *smc)
 {
+	int settled = apple_smc_port_settle(smc);
+
+	if (settled)
+		return settled; /* Before the SMC is warned: nothing to take back. */
 	if (smc->saved_enabled) {
 		int ret = apple_smc_prepare_guard(smc);
 
@@ -2157,7 +2461,13 @@ static int apple_smc_sleep_prepare(struct apple_smc *smc)
 	}
 	smc->sleep_policy = apple_sleep_smc_policy();
 	if (smc->sleep_policy) {
-		int ret = apple_smc_prepare_policy(smc);
+		int ret;
+
+		if (apple_sleep_debug_link_up()) {
+			smc->sleep_warn_late = true;
+			return 0;
+		}
+		ret = apple_smc_prepare_policy(smc);
 
 		if (ret && smc->sleep_warned) {
 			int rollback = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(waka));
@@ -2172,6 +2482,17 @@ static int apple_smc_sleep_prepare(struct apple_smc *smc)
 		if (ret && !smc->saved_recovery)
 			smc->sleep_policy = NULL;
 		return ret;
+	}
+	/*
+	 * T8152 desktop boards with SMC-managed LOM (10GbE): enable LOM
+	 * sleep/wake rail management (MSME = 1) once so SMC deasserts
+	 * LOM_PMU_RESET_EN after deep sleep and pcie-apple can retrain the NIC.
+	 */
+	if (of_device_is_compatible(smc->dev->of_node, "apple,t8152-smc")) {
+		u8 msme = 0;
+
+		if (apple_smc_read_u8(smc, SMC_KEY(MSME), &msme) == 0 && !msme)
+			apple_smc_write_u8(smc, SMC_KEY(MSME), 1);
 	}
 	if (apple_sleep_debug_link_up())
 		smc->sleep_warn_late = true;
@@ -2193,34 +2514,337 @@ static int apple_smc_prepare(struct device *dev)
 
 	if (!pm_suspend_via_firmware())
 		return 0;
-	if (apple_sleep_smc_policy()) {
-		int ret = 0;
+	if (apple_sleep_smc_policy())
+		return smc->saved_enabled ? apple_smc_prepare_guard(smc) : 0;
+	return apple_smc_sleep_prepare(smc);
+}
 
-		if (smc->saved_enabled) {
-			/* A sleep right after a dark wake finds the wake's commands in flight */
-			mutex_lock(&smc->mutex);
-			ret = apple_smc_saved_guard(smc);
-			mutex_unlock(&smc->mutex);
+/* Suspend cancellation is independent of the policy and cannot issue slpa.
+ * An unanswered warning may have taken effect. Keep ownership until waka
+ * is acknowledged, including on a failed device suspend.
+ */
+static int apple_smc_managed_cancel(struct apple_smc *smc, bool noirq)
+{
+	int ret;
+
+	if (!smc->managed_warned)
+		return -EINVAL;
+	if (noirq)
+		apple_smc_set_polled(smc, true);
+	ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(waka));
+	if (noirq)
+		apple_smc_set_polled(smc, false);
+	if (!ret)
+		smc->managed_warned = false;
+	return ret;
+}
+
+static int apple_smc_managed_warn(struct apple_smc *smc, bool defer)
+{
+	int ret, undo;
+
+	if (!smc->saved_enabled || smc->managed_warned || smc->sleep_warned ||
+	    smc->sleep_policy || smc->saved_scope || smc->ap_notified)
+		return -EBUSY;
+	ret = apple_smc_prepare_guard(smc);
+	if (ret)
+		return ret;
+	smc->managed_warned = true;
+	ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpw));
+	if (!ret && defer)
+		return 0;
+	undo = apple_smc_managed_cancel(smc, false);
+	return undo ?: ret;
+}
+
+static int apple_smc_managed_idle(struct apple_smc *smc)
+{
+	int ret = apple_smc_saved_drain(smc);
+
+	if (ret)
+		return ret;
+	smc->ap_notified = true;
+	/* Leave anything behind the reply in the outbox to wake the SoC. */
+	ret = apple_smc_saved_ap_idle(smc, NULL, NULL);
+	/* An earlier event has already lost its mailbox interrupt. */
+	return ret ?: apple_smc_saved_event(smc);
+}
+
+/* Keep the warning outstanding through controller shutdown. The owner
+ * holds the saved transport across the interrupt-off power vote.
+ */
+static int apple_smc_managed_late(void *data, enum apple_managed_smc_step step, u32 vote)
+{
+	struct apple_smc *smc = data;
+	u32 restored = U32_MAX;
+	int ret, undo;
+
+	if (!smc->managed_warned || !apple_sleep_managed_ans() ||
+	    smc->sleep_policy || smc->ap_notified)
+		return -EPERM;
+
+	if (step == APPLE_MANAGED_POWER || step == APPLE_MANAGED_NOTIFY ||
+	    step == APPLE_MANAGED_AP_IDLE) {
+		if (!smc->saved_scope || !apple_sleep_managed_notice_allowed() ||
+		    smc->saved_pending || smc->saved_fault || smc->saved_recovery)
+			return -EPERM;
+		lockdep_assert_held(&smc->mutex);
+	}
+
+	switch (step) {
+	case APPLE_MANAGED_POWER:
+		if (smc->saved_pmvc_sent || smc->saved_committed || (vote & ~3U) != GENMASK(9, 8))
+			return -EINVAL;
+		ret = apple_smc_saved_write_u32(smc, SMC_KEY_PMVC, vote);
+		if (ret)
+			return ret;
+		smc->saved_pmvc_sent = true;
+		smc->saved_pmvc_at = __arch_counter_get_cntpct();
+		return apple_smc_saved_drain(smc);
+	case APPLE_MANAGED_NOTIFY:
+		if (!smc->saved_pmvc_sent || smc->saved_committed)
+			return -EINVAL;
+		apple_smc_sleep_wait(smc->saved_pmvc_at, 35000);
+		ret = apple_smc_saved_drain(smc);
+		if (ret)
+			return ret;
+		/* Never cancel, retry or return to disk traffic beyond this point. */
+		smc->saved_committed = true;
+		smc->saved_notice_error = apple_smc_saved_write_u32(smc, SMC_KEY(MBSE),
+								    SMC_KEY(slpa));
+		return smc->saved_notice_error;
+	case APPLE_MANAGED_AP_IDLE:
+		if (!smc->saved_pmvc_sent || !smc->saved_committed || smc->saved_notice_error)
+			return -EINVAL;
+		apple_smc_sleep_wait(__arch_counter_get_cntpct(), 10000);
+		return apple_smc_managed_idle(smc);
+	case APPLE_MANAGED_OPEN:
+		if (irqs_disabled() || smc->saved_scope)
+			return -EBUSY;
+		ret = apple_smc_sleep_saved_begin(smc);
+		if (!ret) {
+			smc->woken_mbsw = false;
+			smc->waka_at = 0;
+		}
+		return ret;
+	case APPLE_MANAGED_CLOSE:
+		if (irqs_disabled() || !smc->saved_scope || smc->saved_pmvc_sent)
+			return -EINVAL;
+		ret = apple_smc_sleep_saved_end(smc);
+		if (ret)
+			return ret;
+		apple_smc_set_polled(smc, true);
+		ret = apple_smc_read_u32(smc, SMC_KEY_PMVC, &restored);
+		if (!ret && restored != SMC_PMVC_AWAKE) {
+			/* A delayed vote reply may have prevented the first undo.
+			 * Only retry restoration after the saved lane reconciled.
+			 */
+			undo = apple_smc_write_u32(smc, SMC_KEY_PMVC, SMC_PMVC_AWAKE);
+			if (!undo)
+				apple_smc_read_u32(smc, SMC_KEY_PMVC, &restored);
+			ret = -EIO;
+		}
+		apple_smc_set_polled(smc, false);
+		undo = apple_smc_managed_cancel(smc, true);
+		if (!undo && !ret) {
+			smc->managed_cio_used = false;
+			apple_sleep_ans_warn_cancelled();
+		}
+		dev_dbg(smc->dev, "SMC late pmVC restored %x ret %d cancel %d\n",
+			 restored, ret, undo);
+		return undo ?: ret;
+	default:
+		return -EINVAL;
+	}
+}
+
+/* Read only the wake keys needed to verify resume. The saved lane remains owned
+ * until reset. A pending ID is never reused on timeout.
+ */
+static int apple_smc_managed_read(struct apple_smc *smc, smc_key key, u8 size, u64 *stamp)
+{
+	u64 msg;
+	unsigned int n;
+	int ret;
+
+	if (smc->ap_notified || smc->atomic_mode ||
+	    smc->boot_stage != APPLE_SMC_INITIALIZED || smc->saved_pending)
+		return -EBUSY;
+	ret = apple_smc_saved_drain(smc);
+	if (ret)
+		return ret;
+	smc->msg_id = (smc->msg_id + 1) & 0xf;
+	msg = FIELD_PREP(SMC_MSG, SMC_MSG_READ_KEY) |
+	      FIELD_PREP(SMC_SIZE, size) | FIELD_PREP(SMC_ID, smc->msg_id) |
+	      FIELD_PREP(SMC_DATA, key);
+	smp_store_release(&smc->saved_pending, true);
+	ret = apple_rtkit_m5_saved_send(smc->rtk, msg);
+	if (ret) {
+		smp_store_release(&smc->saved_pending, false);
+		return ret;
+	}
+	ret = apple_smc_saved_wait_reply(smc);
+	if (ret)
+		return ret;
+	if (FIELD_GET(SMC_RESULT, smc->cmd_ret))
+		return -ENOENT;
+	n = FIELD_GET(SMC_SIZE, smc->cmd_ret);
+	if (size == 4 && n == 4) {
+		*stamp = FIELD_GET(SMC_DATA, smc->cmd_ret);
+		return 0;
+	}
+	if (n < 5 || n > size)
+		return -EPROTO;
+	*stamp = 0;
+	apple_smc_read_sram(smc, stamp, n);
+	return 0;
+}
+
+/* The physical path has already read the record and received both
+ * waka and the awake pmVC reply. Hand that record to resume_noirq.
+ * A failed release must never authorize another sleep.
+ */
+static int apple_smc_managed_finish(struct apple_smc *smc, int release)
+{
+	if (release)
+		return release;
+	if (!smc->saved_wake || !smc->woken_mbsw || !smc->waka_at ||
+	    smc->saved_pmvc_sent || smc->saved_scope || smc->saved_fault ||
+	    smc->saved_recovery || smc->saved_notice_error || smc->ap_notified ||
+	    !smc->managed_warned || !smc->managed_cio_used)
+		return -EIO;
+
+	smc->wake_lid_read = false;
+	smc->woken_done = true;
+	smc->managed_warned = false;
+	smc->managed_cio_used = false;
+	smc->waka_at = 0;
+	return 0;
+}
+
+static int apple_smc_managed_call(void *data, enum apple_managed_smc_step step, u32 vote, u64 *out)
+{
+	struct apple_smc *smc = data;
+	int ret;
+
+	if (step <= APPLE_MANAGED_AP_IDLE)
+		return apple_smc_managed_late(data, step, vote);
+	if (step == APPLE_MANAGED_RELEASE) {
+		if (irqs_disabled() || !apple_sleep_managed_owner() || !smc->managed_warned ||
+		    !smc->saved_scope || smc->saved_pending || smc->saved_fault ||
+		    smc->saved_recovery || !smc->saved_wake || smc->ap_notified ||
+		    smc->saved_pmvc_sent || !smc->waka_at || !pm_resume_via_firmware())
+			return -EPERM;
+		ret = apple_smc_sleep_saved_release(smc, false);
+		return apple_smc_managed_finish(smc, ret);
+	}
+	if (!irqs_disabled() || !apple_sleep_managed_owner() || !smc->managed_warned ||
+	    !smc->saved_scope || smc->saved_pending || smc->saved_fault || smc->saved_recovery)
+		return -EPERM;
+	lockdep_assert_held(&smc->mutex);
+	if (step == APPLE_MANAGED_STAMPS && out) {
+		ret = apple_smc_managed_read(smc, SMC_KEY(CLWK), 8, out);
+		return ret ?: apple_smc_managed_read(smc, SMC_KEY(CLSP), 8, out + 1);
+	}
+	if (!apple_sleep_gpu_terminal() || !smc->saved_pmvc_sent ||
+	    !smc->saved_committed || smc->saved_notice_error)
+		return -EPERM;
+	if (step == APPLE_MANAGED_AP_ON && smc->ap_notified && !smc->saved_wake) {
+		ret = apple_smc_saved_drain(smc);
+		if (!ret)
+			ret = apple_rtkit_m5_saved_ap_power(smc->rtk, true, NULL, NULL);
+		if (!ret) {
+			smc->ap_notified = false;
+			smc->saved_wake = true;
 		}
 		return ret;
 	}
-	return apple_smc_sleep_prepare(smc);
+	if (smc->ap_notified || !smc->saved_wake)
+		return -EPERM;
+	if (step == APPLE_MANAGED_RECORD && out) {
+		ret = apple_smc_managed_read(smc, SMC_KEY(MBSE), 4, out);
+		if (!ret)
+			ret = apple_smc_managed_read(smc, SMC_KEY(MBSW), 8, out + 1);
+		if (!ret) {
+			smc->wake_record = out[1];
+			smc->woken_mbsw = true;
+		}
+		return ret;
+	}
+	if (step == APPLE_MANAGED_WAKA && smc->woken_mbsw && !smc->waka_at) {
+		smc->waka_at = __arch_counter_get_cntpct();
+		ret = apple_smc_saved_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(waka));
+		if (!ret)
+			smc->waka_at = __arch_counter_get_cntpct();
+		else
+			smc->saved_notice_error = ret;
+		return ret;
+	}
+	if (step == APPLE_MANAGED_AWAKE && smc->waka_at) {
+		apple_smc_sleep_wait(smc->waka_at, 70000);
+		ret = apple_smc_saved_write_u32(smc, SMC_KEY_PMVC, SMC_PMVC_AWAKE);
+		if (!ret)
+			smc->saved_pmvc_sent = false;
+		return ret;
+	}
+	return -EPERM;
+}
+
+static int apple_smc_managed_stage_late(struct apple_smc *smc)
+{
+	u32 original;
+	int ret;
+
+	if (smc->managed_cio_used || smc->managed_warned || smc->saved_scope)
+		return -EBUSY;
+	ret = apple_smc_read_u32(smc, SMC_KEY_PMVC, &original);
+	if (ret || original != SMC_PMVC_AWAKE)
+		return ret ?: -EBUSY;
+	ret = apple_sleep_managed_smc_register(smc, apple_smc_managed_call,
+					     apple_rtkit_rx_irq(smc->rtk));
+	if (ret)
+		return ret;
+	ret = apple_smc_managed_warn(smc, true);
+	smc->managed_cio_used = smc->managed_warned;
+	if (!ret)
+		usleep_range(42000, 43000);
+	return ret;
 }
 
 static int apple_smc_suspend(struct device *dev)
 {
 	struct apple_smc *smc = dev_get_drvdata(dev);
 
+	if (apple_sleep_managed_ans())
+		return apple_smc_managed_stage_late(smc);
 	if (!pm_suspend_via_firmware() || !apple_sleep_smc_policy())
 		return 0;
 	return apple_smc_sleep_prepare(smc);
 }
 
-/* Warned, and a refusal came before the notice: tell it the sleep is off. */
+/* A later device can refuse suspend before the saved channel opens. */
+static int apple_smc_unwind_warning(struct apple_smc *smc)
+{
+	int ret = apple_smc_managed_cancel(smc, false);
+
+	if (!ret && !smc->saved_scope && !smc->saved_recovery &&
+	    !smc->saved_fault && !smc->saved_pmvc_sent)
+		smc->managed_cio_used = false;
+	return ret;
+}
+
 static void apple_smc_complete(struct device *dev)
 {
 	struct apple_smc *smc = dev_get_drvdata(dev);
 
+	if (smc->managed_warned) {
+		int ret = apple_smc_unwind_warning(smc);
+
+		if (ret)
+			dev_err(dev, "SMC suspend cancellation failed: %d, reboot required\n", ret);
+		else
+			dev_dbg(dev, "SMC suspend cancelled on suspend unwind\n");
+	}
 	apple_sleep_smc_unregister(dev);
 	/* A full wake ends the run of dark ones. */
 	if (!pm_dark_wake())
@@ -2234,6 +2858,8 @@ static void apple_smc_complete(struct device *dev)
 		return; /* Keep warning, policy and ownership for diagnosis/recovery. */
 	}
 	smc->sleep_warn_late = false;
+	if (smc->sleep_low_pins_lowered)
+		apple_smc_sleep_gpios_high(smc);
 	if (smc->sleep_warned) {
 		if (smc->sleep_policy) {
 			int ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(waka));
@@ -2279,6 +2905,7 @@ static void apple_smc_pm_post_suspend(struct apple_smc *smc)
 	if (pm_dark_wake())
 		return;
 
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_ALL, false);
 	smc->dark_wakes = 0;
 	smc->radio_dark_wakes = 0;
 
@@ -2366,8 +2993,29 @@ static int apple_smc_suspend_noirq(struct device *dev)
 	/* For the time asleep a dark wake logs: boot time counts the sleep, monotonic doesn't. */
 	smc->sleep_entry_boot = ktime_get_boottime();
 	smc->sleep_entry_mono = ktime_get();
-	if (smc->sleep_policy)
-		return 0; /* Deferred to shared final returning check, before last_stop. */
+	if (smc->sleep_policy) {
+		if (!smc->sleep_warn_late)
+			return 0; /* Deferred to shared final returning check, before last_stop. */
+		smc->sleep_warn_late = false;
+		apple_smc_set_polled(smc, true);
+		if (apple_sleep_debug_link_cut())
+			apple_smc_outbox_poll(smc, "debug link cut (policy)", 0, 250);
+		ret = apple_smc_prepare_policy(smc);
+		if (ret && smc->sleep_warned) {
+			int rollback = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(waka));
+
+			if (rollback) {
+				smc->saved_recovery = true;
+				smc->saved_restore_error = rollback;
+			} else {
+				smc->sleep_warned = false;
+			}
+		}
+		apple_smc_set_polled(smc, false);
+		if (ret && !smc->saved_recovery)
+			smc->sleep_policy = NULL;
+		return ret;
+	}
 	if (!smc->sleep_warned && !smc->sleep_warn_late)
 		return 0;
 
@@ -2382,6 +3030,16 @@ static int apple_smc_resume_noirq(struct device *dev)
 {
 	struct apple_smc *smc = dev_get_drvdata(dev);
 	bool woken;
+
+#ifdef CONFIG_HIBERNATION
+	/*
+	 * Fence out SMC commands as soon as device IRQs wake on a cold restore:
+	 * the boot kernel quiesced the SMC before jumping into the image, while
+	 * the restored image still has boot_stage == APPLE_SMC_INITIALIZED.
+	 */
+	if (pm_hibernate_is_restored() && smc)
+		WRITE_ONCE(smc->boot_stage, APPLE_SMC_BOOTING);
+#endif
 
 	if (!pm_suspend_via_firmware())
 		return 0;
@@ -2467,20 +3125,28 @@ static int apple_smc_restore(struct device *dev)
 	struct apple_smc *smc = dev_get_drvdata(dev);
 	int ret;
 
+	/* Even a failed restart must invalidate metadata saved in the image. */
+	smc->bind_gen = 0;
+	WRITE_ONCE(smc->boot_stage, APPLE_SMC_BOOTING);
+
 	/*
 	 * The RTKit bookkeeping restored from the image still marks the session running, in which
 	 * state a wake is refused: back to the state probe starts from first.
+	 * Keep smc->mutex unlocked across apple_rtkit_reinit() because it flushes the RTKit wq.
 	 */
 	ret = apple_rtkit_reinit(smc->rtk);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to reinit RTKit on restore");
 
-	smc->boot_stage = APPLE_SMC_BOOTING;
+	mutex_lock(&smc->mutex);
 	ret = apple_rtkit_wake(smc->rtk);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&smc->mutex);
 		return dev_err_probe(dev, ret, "Failed to wake up SMC on restore");
+	}
 
 	ret = apple_smc_start(smc);
+	mutex_unlock(&smc->mutex);
 	if (ret)
 		return ret;
 
@@ -2535,7 +3201,18 @@ static struct platform_driver apple_smc_driver = {
 	.probe = apple_smc_probe,
 	.remove = apple_smc_remove,
 };
-module_platform_driver(apple_smc_driver);
+
+static int __init apple_smc_driver_init(void)
+{
+	return platform_driver_register(&apple_smc_driver);
+}
+fs_initcall_sync(apple_smc_driver_init);
+
+static void __exit apple_smc_driver_exit(void)
+{
+	platform_driver_unregister(&apple_smc_driver);
+}
+module_exit(apple_smc_driver_exit);
 
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_AUTHOR("Sven Peter <sven@kernel.org>");

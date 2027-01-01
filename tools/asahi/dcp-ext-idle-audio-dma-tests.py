@@ -8,7 +8,8 @@ if either is unbound (its probe and IOMMU link will resume it) or not yet
 runtime-suspended (the DART saves its registers when it suspends), the cut
 turns that later register access into an SError. dcp_ext_idle_off_work()
 must defer while dcp_audio_dma_busy() says so, before it touches Type-C
-state or the firmware.
+state or the firmware. Shared SIO and its DART may stay active outside
+the display island.
 """
 
 from __future__ import annotations
@@ -35,6 +36,14 @@ MUTATIONS: dict[str, tuple[str, str]] = {
         "\treturn !device_is_bound(dev) || !pm_runtime_status_suspended(dev);\n",
         "\treturn !pm_runtime_status_suspended(dev);\n",
     ),
+    "ignore-sio-domain": (
+        "return sio_pd && sio_pd == dart_pd;",
+        "return sio_pd && dart_pd;",
+    ),
+    "wait-for-shared-sio": (
+        "if (dcp_audio_dma_on_sio(dma)) {",
+        "if (false) {",
+    ),
     "leak-ep": (
         "\t\tif (busy) {\n\t\t\tof_node_put(ep);\n",
         "\t\tif (busy) {\n",
@@ -55,7 +64,8 @@ struct device { bool bound, suspended; int refs; struct device_node *of_node; };
 struct platform_device { struct device dev; };
 struct device_node {
 	const char *compat;
-	struct device_node *remote, *dmas, *iommus;
+	struct device_node *remote, *dmas, *iommus, *power_domain;
+	int power_cells;
 	struct platform_device *pdev;
 	int refs;
 };
@@ -66,6 +76,8 @@ static int n_eps;
 
 static struct device_node *of_node_get(struct device_node *np) { if (np) np->refs++; return np; }
 static void of_node_put(struct device_node *np) { if (np) np->refs--; }
+static void free_device_node(struct device_node **np) { of_node_put(*np); }
+#define __free(type) __attribute__((cleanup(free_##type)))
 static struct device_node *next_ep(struct device_node *prev)
 {
 	int i = 0;
@@ -91,7 +103,17 @@ static bool of_device_is_compatible(struct device_node *np, const char *c)
 static struct device_node *of_parse_phandle(struct device_node *np, const char *prop, int i)
 {
 	assert(i == 0);
-	return of_node_get(!strcmp(prop, "dmas") ? np->dmas : np->iommus);
+	if (!strcmp(prop, "dmas"))
+		return of_node_get(np->dmas);
+	if (!strcmp(prop, "iommus"))
+		return of_node_get(np->iommus);
+	assert(!strcmp(prop, "power-domains"));
+	return of_node_get(np->power_domain);
+}
+static int of_property_count_u32_elems(struct device_node *np, const char *prop)
+{
+	assert(!strcmp(prop, "power-domains"));
+	return np->power_cells;
 }
 static struct platform_device *of_find_device_by_node(struct device_node *np)
 {
@@ -108,12 +130,17 @@ static bool pm_runtime_status_suspended(struct device *dev) { return dev->suspen
 static struct platform_device admac_pdev, dart_pdev;
 static struct device_node audio = { .compat = "apple,dpaudio" };
 static struct device_node other = { .compat = "apple,dp-phy" };
-static struct device_node admac, dart, ep_audio, ep_other;
+static struct device_node admac, dart, ep_audio, ep_other, sio_pd, display_pd;
+static struct device_node sio = {
+	.compat = "apple,sio", .iommus = &dart, .pdev = &admac_pdev,
+	.power_domain = &sio_pd, .power_cells = 1,
+};
 
 static int balanced(void)
 {
 	return !audio.refs && !other.refs && !admac.refs && !dart.refs &&
 	       !ep_audio.refs && !ep_other.refs &&
+	       !sio.refs && !sio_pd.refs && !display_pd.refs &&
 	       !admac_pdev.dev.refs && !dart_pdev.dev.refs;
 }
 
@@ -127,6 +154,8 @@ static void setup(bool with_audio, bool admac_dev, bool dart_dev)
 		eps[n_eps++] = &ep_audio;
 	audio.dmas = &admac;
 	admac.iommus = &dart;
+	admac.power_domain = dart.power_domain = &display_pd;
+	admac.power_cells = dart.power_cells = 1;
 	admac.pdev = admac_dev ? &admac_pdev : NULL;
 	dart.pdev = dart_dev ? &dart_pdev : NULL;
 	admac_pdev.dev = (struct device){ .bound = true, .suspended = true };
@@ -169,6 +198,27 @@ int main(void)
 	/* DART not bound yet. */
 	setup(true, true, true);
 	dart_pdev.dev.bound = false;
+	FAIL_IF(!dcp_audio_dma_busy(&dcp));
+	FAIL_IF(!balanced());
+
+	/* An active SIO and DART on one shared domain do not pin the display. */
+	setup(true, true, true);
+	audio.dmas = &sio;
+	dart.power_domain = &sio_pd;
+	admac_pdev.dev.suspended = dart_pdev.dev.suspended = false;
+	FAIL_IF(dcp_audio_dma_busy(&dcp));
+	FAIL_IF(!balanced());
+
+	/* A separate, ambiguous or missing domain keeps the suspend guard. */
+	dart.power_domain = &display_pd;
+	FAIL_IF(!dcp_audio_dma_busy(&dcp));
+	FAIL_IF(!balanced());
+	dart.power_domain = &sio_pd;
+	dart.power_cells = 2;
+	FAIL_IF(!dcp_audio_dma_busy(&dcp));
+	FAIL_IF(!balanced());
+	dart.power_domain = NULL;
+	dart.power_cells = 0;
 	FAIL_IF(!dcp_audio_dma_busy(&dcp));
 	FAIL_IF(!balanced());
 
@@ -218,7 +268,8 @@ def main() -> int:
     check_order(source)
     extracted = "\n\n".join(
         function(source, name)
-        for name in ("dcp_s2r_find_dart", "dcp_island_dev_busy", "dcp_audio_dma_busy")
+        for name in ("dcp_s2r_find_dart", "dcp_island_dev_busy",
+                     "dcp_audio_dma_on_sio", "dcp_audio_dma_busy")
     )
     if args.mutation:
         old, new = MUTATIONS[args.mutation]
@@ -238,7 +289,7 @@ def main() -> int:
             return run.returncode if run.returncode > 0 else 1
 
     print("PASS dcp_ext_idle audio DMA: idle-off waits for the DP audio ADMAC and DART to be bound "
-          "and suspended; disabled nodes skipped; references balanced")
+          "and suspended; shared SIO and disabled nodes skipped; references balanced")
     return 0
 
 

@@ -125,11 +125,16 @@ allOf:
                     enum:
                       - apple,t6031-sio
                       - apple,t8122-sio
+                      - apple,t8152-sio
             then:
               properties:
                 reg:
                   minItems: 2
                   maxItems: 2
+                reg-names:
+                  items:
+                    - const: asc
+                    - const: auxiliary
             else:
               properties:
                 reg:
@@ -150,6 +155,7 @@ properties:
               - apple,t8132-sio
               - apple,t8140-sio
               - apple,t8142-sio
+              - apple,t8152-sio
               - apple,t6050-sio
           - const: apple,sio
       - description: T6041 firmware requires a generation-specific backend.
@@ -195,6 +201,15 @@ properties:
 
   iommus:
     maxItems: 1
+
+  apple,dma-range:
+    $ref: /schemas/types.yaml#/definitions/uint64-array
+    minItems: 2
+    maxItems: 2
+    description:
+      Base and size in bytes of the DMA window visible to the SIO
+      coprocessor when its DART also serves other devices. If omitted,
+      the DART's allocation window applies.
 
   power-domains:
     maxItems: 1

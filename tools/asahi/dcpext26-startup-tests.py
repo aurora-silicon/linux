@@ -66,14 +66,16 @@ typedef uint8_t u8;typedef uint16_t u16;typedef uint32_t u32;typedef uint64_t u6
 #define dev_dbg(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define dev_warn_ratelimited(...) ((void)0)
+#define dev_err_ratelimited(...) ((void)0)
 #define EXPORT_SYMBOL_IF_KUNIT(...)
+#define VISIBLE_IF_KUNIT
 #define spin_lock_irqsave(l,f) ((f)=0)
 #define spin_unlock_irqrestore(l,f) ((void)(f))
 static void put_unaligned_le32(u32 v,void *p){memcpy(p,&v,4);}
 static u32 get_unaligned_le32(const void *p){u32 v;memcpy(&v,p,4);return v;}
 static u64 get_unaligned_le64(const void *p){u64 v;memcpy(&v,p,8);return v;}
 '''
-parser=(A/'parser.c').read_text();afk=(A/'afk.c').read_text();dptx=(A/'dptxep.c').read_text();dcp=(A/'dcp.c').read_text();h=(A/'afk.h').read_text()
+parser=(A/'parser.c').read_text();afk=(A/'afk-epic.c').read_text();dptx=(A/'dptxep.c').read_text();dcp=(A/'dcp.c').read_text();h=(A/'afk.h').read_text()
 codec=re.sub(r'^#include[^\n]*\n','',(A/'afkv2-codec.h').read_text(),flags=re.M)
 identity=pre+codec+r'''
 #define DCP_FIRMWARE_H17P 1
@@ -92,7 +94,7 @@ identity=pre+codec+r'''
 #define WARN_ON(x) (x)
 struct dcp_parse_ctx {void *dcp;const void *blob;u32 pos,len;};
 struct apple_epic_service;struct apple_dcp_afkep;
-struct apple_epic_service_ops {const char *name;bool reusable,optional,open_later,singleton;bool (*held)(struct apple_epic_service *);int (*prepare)(struct apple_epic_service *,const char *,const char *,s64);int (*revalidate)(struct apple_epic_service *,const char *,const char *,s64);void (*init)(struct apple_epic_service *,const char *,const char *,s64);void (*teardown)(struct apple_epic_service *);void (*init_props)(struct apple_epic_service *,s64,const void *,size_t);};
+struct apple_epic_service_ops {const char *name;bool reusable,optional,open_later,singleton,announce_only;bool (*held)(struct apple_epic_service *);int (*prepare)(struct apple_epic_service *,const char *,const char *,s64);int (*revalidate)(struct apple_epic_service *,const char *,const char *,s64);void (*init)(struct apple_epic_service *,const char *,const char *,s64);void (*teardown)(struct apple_epic_service *);void (*init_props)(struct apple_epic_service *,s64,const void *,size_t);};
 struct apple_epic_service {struct apple_dcp_afkep *ep;const struct apple_epic_service_ops *ops;bool enabled,torndown,pending_open,defer_start,started;unsigned users;int lock;u32 channel;void *cookie;const char *pending_name,*pending_class;s64 pending_unit;int cmd_map[1];};
 struct dptx_port {struct apple_epic_service *service;s64 unit;bool enabled,connected,closed;int enable_completion;};
 struct apple_dcp {
@@ -137,7 +139,7 @@ identity+=parser[parser.index('#define DCP_PARSE_HEADER'):parser.index('static i
 # Drop the audio-only helper region from the extracted prefix.
 identity=re.sub(r'#if IS_ENABLED\(CONFIG_DRM_APPLE_AUDIO\).*?#endif','',identity,flags=re.S)
 identity+=block(parser,'struct iterator {')+'\n'+fn(parser,'iterator_begin')+'\n'+fn(parser,'parse')+'\n'+fn(parser,'parse_epic_service_init')+'\n'
-for name in ['afk_service_reclaimable','afk_service_reinit','afk_service_discard','afk_service_publish','afk_service_matches','afk_service_supersede','afk_service_held']:
+for name in ['afk_service_reclaimable','afk_service_reinit','afk_service_discard','afk_service_publish','afk_service_matches','afk_service_replaced_locked','afk_service_supersede','afk_service_held']:
     identity+=fn(h,name)+'\n'
 identity+=fn(dptx,'dptx_native_controllers_ready')+'\n'+fn(dptx,'dptx_native_controller_prepare')+'\n'+fn(dptx,'dptx_controller_service_init')+'\n'
 # No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP.
@@ -225,7 +227,7 @@ int main(void){
 run('native AFK announcements through deferred OPEN',identity)
 # Compile the actual command allocator and ACK dispatch with the production D121
 # callback. A peer can write one Boolean byte or all four bytes, then nest D003.
-iom=(A/'iomfb.c').read_text();native=(A/'iomfb_h17p.c').read_text();ih=(A/'iomfb.h').read_text();internal=(A/'dcp-internal.h').read_text()
+iom=(A/'iomfb.c').read_text();native=(A/'iomfb_h17p.c').read_text()+(A/'iomfb_ext26.inc').read_text();ih=(A/'iomfb.h').read_text();internal=(A/'dcp-internal.h').read_text()
 transport=pre+r'''
 #define DCP_FIRMWARE_H17P 1
 #define DCP_FIRMWARE_V_27_0 27
@@ -277,7 +279,7 @@ static void dcp_push(struct apple_dcp *,bool,const struct dcp_method_entry *,u32
 static void boot_done(struct apple_dcp *,void *,void *);
 static unsigned commands,callback_acks;static int bad_status,corrupt;static bool byte_reply;static u8 memory[0x100000];
 '''
-for name in ['dcp_tx_offset','dcp_call_context','dcp_get_channel','dcp_packet_start','dcp_push_depth','dcp_pop_depth','dcpep_msg','dcpep_ack','dcp_push_context','dcp_push_try','dcp_push','dcp_ack','dcpep_handle_ack']:
+for name in ['dcp_tx_offset','dcp_call_context','dcp_get_channel','dcp_packet_start','dcp_push_depth','dcp_pop_depth','dcp_cb_reply_commit','dcpep_msg','dcpep_ack','dcp_push_context','dcp_push_try','dcp_push','dcp_ack','dcpep_handle_ack']:
     code=fn(iom,name)
     if name in ['dcp_push_try','dcp_push','dcp_ack']:code='static '+code
     transport+=code+'\n'

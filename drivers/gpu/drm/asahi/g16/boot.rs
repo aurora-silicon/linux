@@ -50,6 +50,7 @@ pub(crate) mod glue {
         ) -> core::ffi::c_int;
         fn asahi_g16_timebase_hz() -> u32;
         fn asahi_g16_hold_power(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+        fn asahi_g16_set_auto_pm(dev: *mut core::ffi::c_void, enable: bool) -> core::ffi::c_int;
         fn asahi_g16_ram_disjoint(start: u64, size: u64) -> bool;
         fn asahi_g16_ioremap_wc(start: u64, size: usize) -> *mut core::ffi::c_void;
         fn asahi_g16_dma_unsupported(dev: *mut core::ffi::c_void) -> bool;
@@ -93,6 +94,12 @@ pub(crate) mod glue {
     pub(crate) fn hold_power(dev: &device::Device) -> Result {
         // SAFETY: `dev` is a valid device; runtime-PM accounting on it has no other requirement.
         kernel::error::to_result(unsafe { asahi_g16_hold_power(dev.as_raw().cast()) })
+    }
+
+    /// Enables or disables PMGR automatic power management on the GFX domain.
+    pub(crate) fn set_auto_pm(dev: &device::Device, enable: bool) -> Result {
+        // SAFETY: `dev` is a valid bound GPU platform device.
+        kernel::error::to_result(unsafe { asahi_g16_set_auto_pm(dev.as_raw().cast(), enable) })
     }
 
     static RETAINED: AtomicBool = AtomicBool::new(false);
@@ -268,10 +275,22 @@ unsafe extern "C" fn rtkit_shmem_setup(
         shared.fail_stop(EINVAL);
         return EINVAL.to_errno();
     }
-    let iomem = glue::ioremap_wc(iova, bfr.size);
-    if iomem.is_null() {
-        shared.fail_stop(ENOMEM);
-        return ENOMEM.to_errno();
+    // The size is always the same. Only one call at a time gets here, by the exchange above.
+    let mut iomem = shared.rtkit_map.load(Ordering::Acquire);
+    if iomem.is_null() || shared.rtkit_mapped.load(Ordering::Acquire) != iova {
+        let old = iomem;
+        iomem = glue::ioremap_wc(iova, bfr.size);
+        if iomem.is_null() {
+            shared.fail_stop(ENOMEM);
+            return ENOMEM.to_errno();
+        }
+        shared.rtkit_map.store(iomem, Ordering::Release);
+        shared.rtkit_mapped.store(iova, Ordering::Release);
+        if !old.is_null() {
+            // SAFETY: A mapping made here for a firmware that a power-off ended. RTKit forgot it
+            // when it was initialized again.
+            unsafe { bindings::iounmap(old) };
+        }
     }
     bfr.iomem = iomem;
     bfr.is_mapped = true;
@@ -303,10 +322,12 @@ const RTKIT_OPS_BASE: bindings::apple_rtkit_ops = bindings::apple_rtkit_ops {
     recv_message: Some(rtkit_recv),
     recv_message_timed: None,
     recv_message_early: Some(rtkit_recv_early),
+    polled_ack: None,
     shmem_setup: None,
     shmem_setup_ep: Some(rtkit_shmem_setup),
     shmem_destroy: Some(rtkit_shmem_destroy),
     syslog_is_debug: None,
+    syslog_rx: None,
     protocol_version: 12,
 };
 
@@ -487,6 +508,34 @@ pub(crate) struct Session {
     handoff: Option<regs::Mapping>,
     /// True once cold boot has completed and runtime device-control writes need the power guard.
     booted: bool,
+    /// True once PMGR automatic power management has been enabled on the GFX domain.
+    auto_pm_enabled: bool,
+}
+
+/// Holds PMGR automatic power management off across a powered-only GPU register access on
+/// firmwares that gate the GPU while idle without a PPL handoff powered byte.
+struct AutoPmHold<'a>(&'a device::Device);
+
+impl<'a> AutoPmHold<'a> {
+    fn acquire(dev: &'a device::Device) -> Result<Option<Self>> {
+        match glue::set_auto_pm(dev, false) {
+            Ok(()) => Ok(Some(Self(dev))),
+            Err(e) if e == EBUSY => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Drop for AutoPmHold<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = glue::set_auto_pm(self.0, true) {
+            dev_warn!(
+                self.0,
+                "G16: apple_pmgr_ps_set_auto_pm(true) restore failed: {:?}\n",
+                e
+            );
+        }
+    }
 }
 
 impl Session {
@@ -501,8 +550,10 @@ impl Session {
         if self.regs.asc_control()? & regs::ASC_RUN == 0 {
             return Err(EIO);
         }
-        // Only read SGX pstate while the GPU is powered under the PPL handoff lock.
-        if let Some(pstate) = self.while_powered(regs::Regs::pstate)? {
+        // Only read SGX pstate while the GPU is powered under the PPL handoff lock when the
+        // layout has one; without a handoff powered byte, the Fender pstate word stays readable
+        // while the domain is idle-gated.
+        if let Some(pstate) = self.pstate()? {
             if pstate > self.regs.top() {
                 return Err(EIO);
             }
@@ -520,20 +571,55 @@ impl Session {
         Ok(())
     }
 
-    /// Runs `read` with the GPU held powered, or returns `None` while it is powered down. A
-    /// firmware that powers the GPU down while idle changes GPU power only while it holds the
-    /// PPL handoff lock, and records the result on the handoff page before releasing it. The
-    /// AP side of the lock is held here across that record and `read`, so the GPU cannot go
-    /// down between them. Reading a GPU register while it is down takes an SError.
-    fn while_powered<T>(&self, read: impl FnOnce(&regs::Regs) -> Result<T>) -> Result<Option<T>> {
-        let (Some(page), Some(offset)) = (&self.handoff, self.adt.layout.powered) else {
-            return read(&self.regs).map(Some);
-        };
-        let _held = self.uat.lock_m4_handoff()?;
-        if page.io().try_read8(offset)? == 0 {
+    /// Current GPU performance state, or `None` while the GPU is idle-power-gated.
+    /// When the layout provides a PPL handoff powered byte, the read goes through
+    /// [`Self::while_powered`]. Without one, the Fender pstate word stays readable while gated,
+    /// avoiding PMGR auto-PM toggles on the polling hot path.
+    fn pstate(&self) -> Result<Option<u32>> {
+        if self.handoff.is_some() && self.adt.layout.powered.is_some() {
+            return self.while_powered(regs::Regs::pstate);
+        }
+        let state = self.regs.pstate()?;
+        if self.adt.layout.idle_power_off && state == 0 {
             return Ok(None);
         }
+        Ok(Some(state))
+    }
+
+    /// Runs `read` with the GPU held powered, or returns `None` while it is powered down. A
+    /// firmware with a PPL handoff powered byte changes GPU power only while it holds the PPL
+    /// handoff lock, so holding the AP side across that byte and `read` closes the race. On a
+    /// firmware that idle-gates through PMGR automatic power management without a handoff byte,
+    /// disabling auto-PM pins the domain active across the re-check and `read`, and restores it
+    /// on drop. Reading a powered-only GPU register while the domain is down takes an SError.
+    fn while_powered<T>(&self, read: impl FnOnce(&regs::Regs) -> Result<T>) -> Result<Option<T>> {
+        if let (Some(page), Some(offset)) = (&self.handoff, self.adt.layout.powered) {
+            let _held = self.uat.lock_m4_handoff()?;
+            if page.io().try_read8(offset)? == 0 {
+                return Ok(None);
+            }
+            return read(&self.regs).map(Some);
+        }
+        if self.adt.layout.idle_power_off {
+            if self.regs.pstate()? == 0 {
+                return Ok(None);
+            }
+            if self.auto_pm_enabled {
+                let Some(_hold) = AutoPmHold::acquire(&self.dev)? else {
+                    return Ok(None);
+                };
+                if self.regs.pstate()? == 0 {
+                    return Ok(None);
+                }
+                return read(&self.regs).map(Some);
+            }
+        }
         read(&self.regs).map(Some)
+    }
+
+    /// Whether the last start switched PMGR automatic power management on.
+    pub(crate) fn auto_pm_enabled(&self) -> bool {
+        self.auto_pm_enabled
     }
 
     /// Whether the boot power policy sent in [`run`] lets the firmware power the GPU off on its
@@ -541,7 +627,7 @@ impl Session {
     /// between commands. A retained genpd vote keeps the target active; automatic mode, where
     /// PMGR has it enabled, lets the firmware change the actual state behind that vote.
     pub(crate) fn idle_power_off(&self) -> bool {
-        self.adt.layout.powered.is_some()
+        self.adt.layout.idle_power_off
     }
 
     /// The engine receipts of a running firmware, or `None` while the GPU is powered down.
@@ -552,7 +638,7 @@ impl Session {
     /// Whether the GPU cores are currently powered (not idle-power-gated).
     /// Never reads SGX MMIO while the firmware's handoff byte reports power-down.
     pub(crate) fn gpu_powered(&self) -> Result<bool> {
-        match self.while_powered(regs::Regs::pstate)? {
+        match self.pstate()? {
             Some(state) => Ok(state != 0),
             None => Ok(false),
         }
@@ -570,12 +656,7 @@ impl Session {
     pub(crate) fn set_generation(&self, value: u32) -> Result {
         // On G15S this word belongs to submit channel 0. The device-control
         // producer is supplied by its separate InitData pointer.
-        if self
-            .adt
-            .layout
-            .initdata
-            .is_some_and(|layout| layout.tx == super::fw::initdata::TxLayout::RingHeader)
-        {
+        if self.adt.layout.initdata.tx == super::fw::initdata::TxLayout::RingHeader {
             return Ok(());
         }
         if !self.booted {
@@ -768,11 +849,21 @@ fn wait_boot_control(
     }
 }
 
+/// Address and size of the table [`publish_loader_table`] writes, if the host writes one. The
+/// caller maps it, without the locks that a start after a hibernation holds.
+pub(crate) fn loader_table(session: &Session, init: &InitData) -> Option<(u64, usize)> {
+    match session.adt.layout.loader_table {
+        Some(LoaderTable::Host(offset)) => {
+            Some((session.adt.data.start + offset, init.loader_bytes().len()))
+        }
+        _ => None,
+    }
+}
+
 /// Writes the register-map records into the firmware's table in loaded DATA, which must be
 /// empty on cold entry. This is the only host write to the loaded DATA segment.
-fn publish_loader_table(session: &Session, init: &InitData, offset: u64) -> Result {
+fn publish_loader_table(loader: &regs::Mapping, init: &InitData) -> Result {
     let table = init.loader_bytes();
-    let loader = regs::Mapping::write_combined(session.adt.data.start + offset, table.len())?;
     for _ in 0..2 {
         for offset in (0..table.len()).step_by(4) {
             if loader.io().try_read32(offset)? != 0 {
@@ -795,12 +886,13 @@ fn publish_loader_table(session: &Session, init: &InitData, offset: u64) -> Resu
 fn run(
     session: &mut Session,
     events: &mut Events,
-    built: &mut (InitData, Channels, u32),
+    init: &InitData,
+    channels: &mut Channels,
     cfg: &Config,
+    loader: Option<&regs::Mapping>,
     log_buffer: Option<(u64, usize)>,
 ) -> Result {
     let dev = session.dev.clone();
-    let (init, channels, _) = built;
     let kind = session.adt.layout.start;
     match kind {
         hw::Start::Wake25G83 => session.rtkit.wake()?,
@@ -866,7 +958,7 @@ fn run(
     }
     channels.stage_boot_nop(session, devctl.nop)?;
     match session.adt.layout.loader_table {
-        Some(LoaderTable::Host(offset)) => publish_loader_table(session, init, offset)?,
+        Some(LoaderTable::Host(_)) => publish_loader_table(loader.ok_or(EINVAL)?, init)?,
         // The firmware copies the register map from HW data while it parses InitData.
         Some(LoaderTable::Firmware) => {}
         // Admission refuses such a layout; never guess here.
@@ -1009,6 +1101,77 @@ fn retain_start_failure(
     }
 }
 
+/// Whether the GPU is powered with its firmware stopped, as a boot finds it.
+pub(crate) fn hib_check_stopped(session: &Session) -> Result {
+    let (_, state) = glue::power_domain_state(&session.dev)?;
+    if (state >> 4) & 0xf != 0xf {
+        dev_err!(session.dev, "GPU restart: domain not on: {:#x}\n", state);
+        return Err(Error::from_errno(-(bindings::EHOSTDOWN as i32)));
+    }
+    let control = session.regs.asc_control()?;
+    dev_info!(
+        session.dev,
+        "GPU restart: domain {:#x}, ASC control {:#x}\n",
+        state,
+        control
+    );
+    if control & regs::ASC_RUN != 0 {
+        return Err(EBUSY);
+    }
+    Ok(())
+}
+
+/// Starts the firmware the boot loader left stopped, on the objects of the one a power-off ended.
+/// They are as before the first start, and the UAT is published ([`uat::Window::bootstrap`]).
+pub(crate) fn hib_start(
+    session: &mut Session,
+    events: &mut Events,
+    init: &InitData,
+    channels: &mut Channels,
+    window: &kernel::sync::Mutex<uat::Window>,
+    cfg: &Config,
+    loader: Option<&regs::Mapping>,
+) -> Result {
+    if session.adt.layout.start != hw::Start::Wake25G83 {
+        return Err(ENOTSUPP);
+    }
+    let d = session.dev.clone();
+    session.booted = false;
+    session.auto_pm_enabled = false;
+    hib_check_stopped(session)?;
+    // SAFETY: `d` is the bound GPU device.
+    let ret = unsafe { bindings::apple_pmp_j713_gpu_retake(d.as_raw()) };
+    if ret != 0 {
+        dev_err!(d, "GPU restart: PMP AGX vote failed: {}\n", ret);
+        return Err(Error::from_errno(ret));
+    }
+    // The crash buffer is the new firmware's to name. The mapping is used again if it is the same.
+    session.shared.rtkit_buffer.store(0, Ordering::Release);
+    // SAFETY: The RTKit handle is live, and its firmware is stopped.
+    to_result(unsafe { bindings::apple_rtkit_reinit(session.rtkit.as_raw()) })?;
+    let control = session.regs.asc_control()?;
+    session.regs.set_asc_control(control | regs::ASC_RUN)?;
+    regs::mb();
+    if session.regs.asc_control()? & regs::ASC_RUN == 0 {
+        return Err(EIO);
+    }
+    window.lock().await_firmware_magic(&d)?;
+    run(session, events, init, channels, cfg, loader, None)?;
+    session.booted = true;
+    if session.idle_power_off() {
+        match glue::set_auto_pm(&d, true) {
+            Ok(()) => session.auto_pm_enabled = true,
+            Err(e) if e == EOPNOTSUPP => {}
+            Err(e) => dev_warn!(d, "GPU restart: automatic power management: {:?}\n", e),
+        }
+    }
+    Ok(())
+}
+
+extern "C" {
+    fn asahi_g16_fabric_capture(dev: *mut core::ffi::c_void);
+}
+
 /// Brings the firmware to READY.
 #[inline(never)]
 pub(crate) fn start(
@@ -1036,6 +1199,12 @@ pub(crate) fn start(
             dev_err!(d, "PMP AGX vote failed: {}\n", ret);
             return Err(Error::from_errno(ret));
         }
+    }
+    if cfg.deep_sleep {
+        // Snapshot boot-programmed AGX fabric (GFXCAXI2AF) tunables while ps_gfx is
+        // actively powered and auto-PM is still off, after any host AXI2AF enables.
+        // SAFETY: `d` is the bound GPU device.
+        unsafe { asahi_g16_fabric_capture(d.as_raw().cast()) };
     }
     let id = regs.identity(cfg)?;
     dev_info!(
@@ -1128,6 +1297,7 @@ pub(crate) fn start(
         uat,
         handoff,
         booted: false,
+        auto_pm_enabled: false,
     };
     let mut events = Events::new();
     let mut built = None;
@@ -1137,7 +1307,6 @@ pub(crate) fn start(
         built = Some(initdata::build(
             &d,
             &session.adt,
-            cfg,
             &session.regs,
             id.cores.count_ones(),
             session.idle_power_off(),
@@ -1177,14 +1346,29 @@ pub(crate) fn start(
             return Err(EIO);
         }
         objects.window.lock().await_firmware_magic(&d)?;
+        let (init, channels, _) = built.as_mut().ok_or(EINVAL)?;
+        let loader = loader_table(&session, init)
+            .map(|(phys, size)| regs::Mapping::write_combined(phys, size))
+            .transpose()?;
         run(
             &mut session,
             &mut events,
-            built.as_mut().ok_or(EINVAL)?,
+            init,
+            channels,
             cfg,
+            loader.as_ref(),
             log_buffer,
         )?;
         session.booted = true;
+        if session.idle_power_off() {
+            match glue::set_auto_pm(&d, true) {
+                Ok(()) => session.auto_pm_enabled = true,
+                Err(e) if e == EOPNOTSUPP => {}
+                Err(e) => {
+                    dev_warn!(d, "G16: apple_pmgr_ps_set_auto_pm(true) failed: {:?}\n", e);
+                }
+            }
+        }
         Ok(())
     })();
     if let Err(e) = result {

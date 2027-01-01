@@ -10,7 +10,9 @@
 /dts-v1/;
 
 #include "t8103.dtsi"
+#include "t8103-aurora.dtsi"
 #include "t8103-jxxx.dtsi"
+#include "t8103-jxxx-aurora.dtsi"
 #include <dt-bindings/leds/common.h>
 
 / {
@@ -35,6 +37,8 @@
 			function = LED_FUNCTION_KBD_BACKLIGHT;
 			color = <LED_COLOR_ID_WHITE>;
 			max-brightness = <255>;
+			/* Apple's brightness table tops out at 70 % duty */
+			max-duty-cycle-bp = <7000>;
 			default-state = "keep";
 		};
 	};
@@ -43,6 +47,8 @@
 &dcp {
 	apple,camera-indicator-surface = <3>;
 	apple,panel-camera-above-active-area;
+	apple,panel-size = <2560 1600>;
+	apple,panel-corner-radius = <0 0>;
 
 	panel: panel {
 		compatible = "apple,panel-j293", "apple,panel";
@@ -113,8 +119,7 @@
 /*
  * Mesa fingerprint sensor on SPI2. The J293 platform device tree wires it the
  * same way as J313: controller at 0x235108000, 8 MHz, power on pin 108 with
- * argument 0x101, and an interrupt on pin 104. The interrupt is left out for
- * the same reason as on J313; the driver polls.
+ * argument 0x101, and data ready on pin 104.
  *
  * Do not add cs-gpios. The sensor needs the controller's native chip select,
  * otherwise the SPI core skips the hardware CS timing.
@@ -127,12 +132,15 @@
 	status = "okay";
 	/*
 	 * This board's sensor answers in SPI mode 2 (CPOL=1, CPHA=0), not the
-	 * mode 1 t8103.dtsi describes: in mode 1 it binds, but the enclave then
+	 * mode 1 t8103-aurora.dtsi describes: in mode 1 it binds, but the enclave then
 	 * lists no identities and matching stays off.
 	 */
 	/delete-property/ spi-cpha;
 	spi-cpol;
 	enable-gpios = <&pinctrl_ap 108 GPIO_ACTIVE_HIGH>;
+	/* ADT spi2/mesa: data ready on AP GPIO 104 */
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <104 IRQ_TYPE_EDGE_RISING>;
 	spi-cs-setup-delay-ns = <20>;
 	spi-cs-hold-delay-ns = <20>;
 	/*
@@ -292,6 +300,8 @@
 &aop_audio {
 	apple,chassis-name = "J293";
 	apple,machine-kind = "MacBook Pro";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };
 
 / {
@@ -335,6 +345,8 @@
 #include "isp-imx248.dtsi"
 
 &isp {
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 	apple,platform-id = <1>;
 };
 

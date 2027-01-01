@@ -134,8 +134,9 @@ impl Vm {
     }
 
     /// Commits in ioctl order under a single exec lock, deferring TLB invalidations
-    /// across the batch. Quarantine may defer an all-unmap batch, but can never allow
-    /// a map to replace a mapping still owned by failed work.
+    /// across the batch only when it consists entirely of unmaps. Quarantine may defer
+    /// an all-unmap batch, but can never allow a map to replace a mapping still owned
+    /// by failed work.
     pub(crate) fn commit_prepared_user_bind_batch(
         &self,
         batch: &mut PreparedUserBindBatch<'_>,
@@ -164,9 +165,38 @@ impl Vm {
         // `u64::MAX` (`writers >= 1`) until `flush_deferred_tlbi()` completes,
         // without changing epoch-bump semantics for pure map additions.
         let batch_mutation = inner.unique_gpuvm.data().mapping_addition();
-        inner.unique_gpuvm.data().deferred_tlbi = Some(KVec::new());
+        // A MAP can replace a whole VA or punch a hole in it. Complete the
+        // invalidation of the old leaves before its map callback installs new ones.
+        if batch
+            .ops
+            .iter()
+            .all(|op| matches!(op, PreparedUserBindOp::Unmap(_)))
+        {
+            inner.unique_gpuvm.data().deferred_tlbi = Some(KVec::new());
+        }
 
         let batch_result = (|| {
+            // Allocate the sparse tiles and page tables of every map before the first
+            // operation commits: failure here preserves user mappings, though empty tables
+            // and tiles may remain. Later callbacks can still fail after earlier mappings
+            // changed, including ENOMEM when a replacement splits a charged GPUVA.
+            let mut prepared = crate::bind_tables::RecentLeafTables::default();
+            for op in batch.ops.iter() {
+                if let PreparedUserBindOp::Map(map) = op {
+                    let vm = inner.unique_gpuvm.data();
+                    if map.sparse_tile {
+                        vm.sparse_tile(map.prot)?;
+                    }
+                    // The VM reservation keeps each prepared table linked until commit.
+                    // Skip only redundant allocation walks within a single leaf table.
+                    // The map callback still checks and installs every leaf in order.
+                    let end = map.addr + map.size;
+                    let slot = map.addr >> pgtable::UAT_LEAF_SHIFT;
+                    if (end - 1) >> pgtable::UAT_LEAF_SHIFT != slot || prepared.insert(slot) {
+                        vm.page_table.alloc_pages(map.addr..end)?;
+                    }
+                }
+            }
             for op in batch.ops.iter_mut() {
                 match op {
                     PreparedUserBindOp::Map(map) => {
@@ -185,6 +215,7 @@ impl Vm {
                         // SAFETY: As in `Vm::bind_object()`.
                         let dev = unsafe { self.dev.as_bound() };
                         let mut ctx = StepContext::new(Some(dev), map.prot, &mut map.resources)?;
+                        ctx.lifetime = self.lifetime.as_deref();
                         let result = inner.unique_gpuvm.sm_map(OpMapRequest {
                             addr: map.addr,
                             range: map.size,
@@ -209,6 +240,7 @@ impl Vm {
                     PreparedUserBindOp::Unmap(unmap) => {
                         let mut ctx =
                             StepContext::new(None, Prot::default(), &mut unmap.resources)?;
+                        ctx.lifetime = self.lifetime.as_deref();
                         let result =
                             inner
                                 .unique_gpuvm
@@ -227,6 +259,7 @@ impl Vm {
         drop(batch_mutation);
         drop(inner);
         drop(commit);
+        self.release_idle_holds();
         batch_result
     }
 }

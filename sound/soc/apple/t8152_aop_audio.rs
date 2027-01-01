@@ -17,11 +17,13 @@
 //!   unplugged while a lid is closed (`aop_lid`), so userspace stops offering
 //!   the microphones.
 //!
-//! Each service is an ASoC back-end DAI: startup attaches it and requests
-//! `pw0 ` (which also brings up the audio fabric), prepare requests `pwrd`
-//! (the firmware then runs the serializer and its clocks) and shutdown goes
-//! back to `pw0 `. On T8152 and T8142 the serializer (MCA) leaves are the
-//! AP's to power; on T6050 the firmware powers them itself. The front-end PCMs
+//! Each service is an ASoC back-end DAI: opening a stream attaches it and
+//! requests `pw0 ` (which also brings up the audio fabric), prepare requests
+//! `pwrd` (the firmware then runs the serializer and its clocks), shutdown
+//! goes back to `pw0 `, and once the last holder closes it drops to `idle` so
+//! AOP can power down the audio fabric. On T8152 and T8142 the serializer
+//! (MCA) leaves are the AP's to power; on T6050 the firmware powers them
+//! itself. The front-end PCMs
 //! are plain dmaengine PCMs on the base-ns channels except for speaker V/I
 //! sense on multi-amp streams, which is served from a driver-owned cyclic ring
 //! (`SenseRing`) armed on the stopped serializer before every `pwrd` so sense
@@ -42,6 +44,7 @@ use core::{
 use kernel::{
     bindings, c_str, device,
     device::Core,
+    dma::{Device as DmaDevice, DmaMask},
     error::from_err_ptr,
     module_platform_driver, new_mutex, of, platform,
     prelude::*,
@@ -56,11 +59,31 @@ use kernel::{
     workqueue::{self, impl_has_work, new_work, Work, WorkItem},
 };
 
-// The lid jack of the snd-soc-aop cards, built into this module as well.
+// The display indicator gate, the lid jack, the card names and the
+// low-power microphone of the snd-soc-aop cards, built into this module as
+// well.
+#[path = "aop_capture_gate.rs"]
+mod aop_capture_gate;
 #[path = "aop_lid.rs"]
 mod aop_lid;
+#[path = "aop_lpai.rs"]
+mod aop_lpai;
+#[path = "aop_mic.rs"]
+mod aop_mic;
 
+use aop_capture_gate::CaptureGate;
 use aop_lid::MicLid;
+use aop_mic as mic;
+
+unsafe extern "C" {
+    fn apple_t8152_hpai_indicator_set(dev: *mut core::ffi::c_void, on: bool) -> i32;
+    /// Before the card is registered, marks the array's capture PCM as shown
+    /// by the kernel's indicator when the gate above is wired (0 if not).
+    fn apple_t8152_hpai_pcm_owner(
+        dev: *mut core::ffi::c_void,
+        pcm: *mut core::ffi::c_void,
+    ) -> i32;
+}
 
 const EPIC_SUBTYPE_WRAPPED_CALL: u16 = 0x20;
 const CALLTYPE_AUDIO_ATTACH_DEVICE: u32 = 0xc3000002;
@@ -68,6 +91,7 @@ const CALLTYPE_AUDIO_GET_PROP: u32 = 0xc3000004;
 const CALLTYPE_AUDIO_SET_PROP: u32 = 0xc3000005;
 const PROP_POWER_STATE: u32 = 200;
 const PROP_POWER_REQUEST: u32 = 202;
+const POWER_STATE_IDLE: u32 = from_fourcc(b"idle");
 const POWER_STATE_PW0: u32 = from_fourcc(b"pw0 ");
 const POWER_STATE_PWRD: u32 = from_fourcc(b"pwrd");
 /// kIOReturnBusy: the device is already attached (a module reload).
@@ -216,7 +240,42 @@ impl Drop for PowerDomain {
     }
 }
 
+/// Power-state reference count of a firmware audio service: the first holder
+/// raises `pw0 `, and the last holder drops back to `idle`.
+struct ServiceUsers {
+    count: u32,
+}
+
+impl ServiceUsers {
+    const fn new() -> Self {
+        Self { count: 0 }
+    }
+
+    fn get(&mut self, raise: impl FnOnce() -> Result<()>) -> Result<bool> {
+        let raised = if self.count == 0 {
+            raise()?;
+            true
+        } else {
+            false
+        };
+        self.count += 1;
+        Ok(raised)
+    }
+
+    fn put(&mut self, idle: impl FnOnce()) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        self.count -= 1;
+        if self.count == 0 {
+            idle();
+        }
+        true
+    }
+}
+
 /// One firmware audio service driven as an ASoC back-end.
+#[pin_data]
 struct Service {
     dev_id: u32,
     name: &'static str,
@@ -229,17 +288,22 @@ struct Service {
     /// its amplifier stays unmuted between prepares and reports "bad TDM
     /// clock" whenever the bit clock stops under it.
     restart_on_prepare: bool,
+    /// Active holders requiring at least `pw0 ` (front-end DMA channels and
+    /// open back-ends); `0 -> 1` raises `pw0 `, `1 -> 0` drops to `idle`.
+    #[pin]
+    users: Mutex<ServiceUsers>,
 }
 
 impl Service {
-    const fn new(dev_id: u32, name: &'static str, restart_on_prepare: bool) -> Service {
-        Service {
+    fn new(dev_id: u32, name: &'static str, restart_on_prepare: bool) -> impl PinInit<Service> {
+        pin_init!(Service {
             dev_id,
             name,
             sequence: Atomic::new(0),
             running: AtomicFlag::new(false),
             restart_on_prepare,
-        }
+            users <- new_mutex!(ServiceUsers::new()),
+        })
     }
 }
 
@@ -369,13 +433,18 @@ impl SpkrState {
 
 const SENSE_RATE: u64 = 48000;
 const NSEC_PER_SEC: u64 = 1_000_000_000;
-/// 2.5 ms periods (120 frames at 48 kHz), 32 of them: an 80 ms ring, delivered
-/// in whole-frame chunks small enough that a 512-frame front-end period
-/// completes well within its headroom. Both 8-channel (16 B/frame -> 1920 B)
-/// and 12-channel (24 B/frame -> 2880 B) periods stay aligned to whole frames
-/// and to the ADMAC's 48-byte RX FIFO threshold.
-const SENSE_RING_PERIOD_FRAMES: usize = 120;
-const SENSE_RING_PERIODS: usize = 32;
+/// 5.0 ms periods (240 frames at 48 kHz), 16 of them: an 80 ms ring, delivered
+/// in whole-frame chunks that halve ADMAC sense interrupts and tasklets
+/// (200 Hz vs 400 Hz). Both 8-channel (16 B/frame -> 3840 B) and 12-channel
+/// (24 B/frame -> 5760 B) periods stay aligned to whole frames and to the
+/// ADMAC's 48-byte RX FIFO threshold. `sense_pcm_hw()` enforces a 240-frame
+/// minimum ALSA period; speakerguardd locks PipeWire's sense node to
+/// 512-frame periods with 512-frame headroom (`api.alsa.disable-batch`,
+/// 32768-frame buffer) and `speakerguardd-selfcheck` uses 480-frame periods
+/// (80 ms buffer), so neither opens `< 240`-frame or 256-frame/2-period
+/// ALSA front-ends.
+const SENSE_RING_PERIOD_FRAMES: usize = 240;
+const SENSE_RING_PERIODS: usize = 16;
 const SENSE_RING_FRAMES: usize = SENSE_RING_PERIOD_FRAMES * SENSE_RING_PERIODS;
 const SENSE_RING_NS: u64 = SENSE_RING_FRAMES as u64 * NSEC_PER_SEC / SENSE_RATE;
 const SENSE_RING_PERIOD_NS: u64 = SENSE_RING_PERIOD_FRAMES as u64 * NSEC_PER_SEC / SENSE_RATE;
@@ -608,6 +677,7 @@ impl SenseRing {
         // SAFETY: the transfer is stopped and synchronized; the ring was
         // allocated on this channel's device in `start`.
         unsafe {
+            bindings::apple_admac_chan_lost(chan);
             bindings::dma_free_attrs(
                 (*(*chan).device).dev,
                 self.ring_bytes(),
@@ -837,8 +907,11 @@ struct T8152AopAudio {
     dev: ARef<device::Device>,
     adata: Arc<dyn AOP>,
     service: EPICService,
+    #[pin]
     cout: Service,
+    #[pin]
     cin: Service,
+    #[pin]
     spkr: Service,
     #[pin]
     spkr_state: Mutex<SpkrState>,
@@ -846,11 +919,14 @@ struct T8152AopAudio {
     sense_ring: Option<SenseRing>,
     mca: KVec<PowerDomain>,
     cfg: &'static HwConfig,
+    #[pin]
     hpai: Service,
     /// The microphone array's leaves (`LEAP_NAMES`); empty without one.
     leap: KVec<PowerDomain>,
     /// The microphone capture is triggered.
     hpai_want_run: AtomicFlag,
+    /// The microphone array's admission through the display indicator.
+    hpai_gate: CaptureGate,
     #[pin]
     hpai_start_work: Work<Self, HPAI_START_WORK>,
 }
@@ -998,13 +1074,42 @@ impl T8152AopAudio {
         Self::leaves_down(&self.mca)
     }
 
-    /// Back-end startup: attach, `pw0 ` (which raises the fabric), then the
-    /// serializer leaves.
+    /// Takes a power reference on `svc`, attaching it and raising `pw0 ` on
+    /// the first holder. Returns `Ok(true)` when `pw0 ` was just raised.
+    fn service_get(&self, svc: &Service) -> Result<bool> {
+        svc.users.lock().get(|| {
+            self.attach(svc)?;
+            self.set_power(svc, POWER_STATE_PW0)
+        })
+    }
+
+    /// Drops a power reference taken by `service_get`, taking `svc` to `idle`
+    /// once the last holder is gone so AOP can power down the audio fabric.
+    fn service_put(&self, svc: &Service) {
+        if !svc.users.lock().put(|| {
+            if let Err(e) = self.set_power(svc, POWER_STATE_IDLE) {
+                dev_err!(self.dev, "{}: idle failed: {:?}\n", svc.name, e);
+            }
+        }) {
+            dev_warn!(self.dev, "{}: unbalanced service_put\n", svc.name);
+        }
+    }
+
+    fn fe_service(&self, fe: usize, playback: bool) -> Option<&Service> {
+        match (fe, playback) {
+            (0, true) => Some(&self.cout),
+            (0, false) => Some(&self.cin),
+            (1, true) | (2, false) => Some(&self.spkr),
+            _ => None,
+        }
+    }
+
+    /// Back-end startup: take a `pw0 ` reference (raising the fabric if idle),
+    /// then power the serializer leaves.
     fn startup(&self, svc: &Service) -> Result<()> {
-        self.attach(svc)?;
-        self.set_power(svc, POWER_STATE_PW0)?;
+        self.service_get(svc)?;
         if let Err(e) = self.mca_up() {
-            let _ = self.set_power(svc, POWER_STATE_PW0);
+            self.service_put(svc);
             return Err(e);
         }
         svc.running.store(false, Relaxed);
@@ -1012,26 +1117,33 @@ impl T8152AopAudio {
     }
 
     /// The sense capture's back-end. Opening the sense before any other stream
-    /// since boot attaches `spkr` and raises `pw0 ` so the audio fabric is up
-    /// without disturbing an already-running speaker stream.
+    /// raises `spkr` to `pw0 ` so the audio fabric is up without disturbing an
+    /// already-running speaker stream.
     fn sense_startup(&self) -> Result<()> {
         let mut st = self.spkr_state.lock();
-        self.attach(&self.spkr)?;
-        if !st.running {
-            st.pw0_verified = false;
-            self.set_power(&self.spkr, POWER_STATE_PW0)?;
+        let raised = self.service_get(&self.spkr)?;
+        if raised {
             st.pw0_verified = true;
         }
         Ok(())
     }
 
+    fn sense_shutdown(&self) {
+        self.service_put(&self.spkr);
+    }
+
     fn spkr_startup(&self) -> Result<()> {
         let mut st = self.spkr_state.lock();
-        self.attach(&self.spkr)?;
         st.pw0_verified = false;
-        self.set_power(&self.spkr, POWER_STATE_PW0)?;
+        let raised = self.service_get(&self.spkr)?;
+        if !raised {
+            if let Err(e) = self.set_power(&self.spkr, POWER_STATE_PW0) {
+                self.service_put(&self.spkr);
+                return Err(e);
+            }
+        }
         if let Err(e) = self.mca_up() {
-            let _ = self.set_power(&self.spkr, POWER_STATE_PW0);
+            self.service_put(&self.spkr);
             return Err(e);
         }
         st.open = true;
@@ -1110,6 +1222,7 @@ impl T8152AopAudio {
             }
         }
         self.mca_down();
+        self.service_put(&self.spkr);
     }
 
     fn spkr_suspend(&self) -> Result<()> {
@@ -1156,6 +1269,36 @@ impl T8152AopAudio {
         self.run(svc)
     }
 
+    /// The PCM `info` flags of a front-end on `svc`, without pause and resume
+    /// where every prepare starts a fresh serializer: the jack, and the
+    /// speakers when a sense ring is in use. The slots line up only then, and
+    /// a paused DMA restarted mid-frame would shift them. After a system
+    /// sleep the serializer is stopped as well, and the jack codec, reset by
+    /// the sleep, sets its clocks up for a capture only at a prepare.
+    fn fe_info(&self, svc: &Service, info: u32) -> u32 {
+        if svc.restart_on_prepare || (ptr::eq(svc, &self.spkr) && self.sense_ring.is_some()) {
+            info & !(bindings::SNDRV_PCM_INFO_PAUSE | bindings::SNDRV_PCM_INFO_RESUME)
+        } else {
+            info
+        }
+    }
+
+    /// A system sleep with the jack open: the sleep gates the serializer
+    /// leaves under a running service, so stop it first. The next prepare
+    /// starts it again. A failed stop leaves the service marked running, and
+    /// that prepare then stops it before it starts it.
+    fn jack_suspend(&self) {
+        for svc in [&self.cout, &self.cin] {
+            if !svc.running.load(Relaxed) {
+                continue;
+            }
+            match self.set_power(svc, POWER_STATE_PW0) {
+                Ok(()) => svc.running.store(false, Relaxed),
+                Err(e) => dev_err!(self.dev, "{}: pw0 failed: {:?}\n", svc.name, e),
+            }
+        }
+    }
+
     fn shutdown(&self, svc: &Service) {
         if svc.running.load(Relaxed) {
             if let Err(e) = self.set_power(svc, POWER_STATE_PW0) {
@@ -1164,14 +1307,22 @@ impl T8152AopAudio {
             svc.running.store(false, Relaxed);
         }
         self.mca_down();
+        self.service_put(svc);
     }
 
-    /// Microphone open: attach, `pw0 ` (which raises the fabric), then the
-    /// LEAP leaves, before the capture requests its ADMAC channel.
+    /// Microphone open: raise the shared audio fabric (`cout`), then `hpai`
+    /// (`pw0 `) and the LEAP leaves, before requesting the ADMAC channel.
     fn hpai_startup(&self) -> Result<()> {
-        self.attach(&self.hpai)?;
-        self.set_power(&self.hpai, POWER_STATE_PW0)?;
-        self.leaves_up(&self.leap, "LEAP")?;
+        self.service_get(&self.cout)?;
+        if let Err(e) = self.service_get(&self.hpai) {
+            self.service_put(&self.cout);
+            return Err(e);
+        }
+        if let Err(e) = self.leaves_up(&self.leap, "LEAP") {
+            self.service_put(&self.hpai);
+            self.service_put(&self.cout);
+            return Err(e);
+        }
         self.hpai.running.store(false, Relaxed);
         Ok(())
     }
@@ -1179,6 +1330,9 @@ impl T8152AopAudio {
     fn hpai_go(&self) -> Result<()> {
         if !self.hpai_want_run.load(Relaxed) {
             return Ok(());
+        }
+        if !self.hpai_gate.admitted() {
+            return Err(EPERM);
         }
         self.run(&self.hpai)
     }
@@ -1191,16 +1345,51 @@ impl T8152AopAudio {
         unsafe { bindings::flush_work(Work::raw_get(&self.hpai_start_work)) };
     }
 
-    /// Microphone close, after the channel is released: `pw0 ` then leaves.
+    /// Microphone close, after the channel is released: `pw0 `, leaves, then
+    /// `idle`. The indicator goes only once the firmware confirmed the stop.
     fn hpai_shutdown(&self) {
         self.flush_hpai_start();
+        let mut stopped = true;
         if self.hpai.running.load(Relaxed) {
             if let Err(e) = self.set_power(&self.hpai, POWER_STATE_PW0) {
                 dev_err!(self.dev, "hpai: pw0 failed: {:?}\n", e);
+                stopped = false;
             }
             self.hpai.running.store(false, Relaxed);
         }
         Self::leaves_down(&self.leap);
+        self.service_put(&self.hpai);
+        self.service_put(&self.cout);
+        self.hpai_gate.release(&self.dev, stopped);
+    }
+
+    /// `pw0 ` if running, returning whether the array is stopped.  A failed
+    /// stop leaves it marked running, so the indicator stays.
+    fn hpai_stop(&self) -> bool {
+        if !self.hpai.running.load(Relaxed) {
+            return true;
+        }
+        match self.set_power(&self.hpai, POWER_STATE_PW0) {
+            Ok(()) => {
+                self.hpai.running.store(false, Relaxed);
+                true
+            }
+            Err(e) => {
+                dev_err!(self.dev, "hpai: pw0 failed: {:?}\n", e);
+                false
+            }
+        }
+    }
+
+    /// A system sleep with the array open: its stream is suspended and
+    /// cannot resume, so stop the firmware's array and give up the
+    /// indicator. Userspace prepares again after the wake and is admitted
+    /// again, once the display has presented the indicator anew. A failed
+    /// stop keeps the indicator until a later stop is confirmed.
+    fn hpai_sleep_stop(&self) {
+        self.flush_hpai_start();
+        let stopped = self.hpai_stop();
+        self.hpai_gate.release(&self.dev, stopped);
     }
 }
 
@@ -1282,6 +1471,18 @@ static HW_CFG_T6050: HwConfig = HwConfig {
     ap_leap: false,
 };
 
+/// J873s / J775c / J775d (T6050 desktop): one amplifier in one 32-bit slot,
+/// nothing sent back; the firmware powers the MCA leaves as on the other
+/// T6050 boards. Selected by `apple,speaker-amps = <1>` on the audio node.
+static HW_CFG_T6050_1AMP: HwConfig = HwConfig {
+    spkr_channels: 1,
+    sense_channels: 2,
+    sense_formats: FORMATS,
+    sense_ring: false,
+    ap_mca: false,
+    ap_leap: false,
+};
+
 /// J815 (MacBook Air 15-inch, M5): the same T8142 speaker stream with six
 /// amplifiers (ADT audio-speaker reg: 6 slots, mask 0x3f; 12 sense words,
 /// mask 0xfff), in ADT speaker-config order: left woofer 1, right woofer 1,
@@ -1295,6 +1496,18 @@ static HW_CFG_T8142_6AMP: HwConfig = HwConfig {
     ap_mca: true,
     ap_leap: true,
 };
+
+fn select_hw_cfg(base: &'static HwConfig, amps: Option<u32>) -> Result<&'static HwConfig> {
+    match amps {
+        None => Ok(base),
+        Some(1) if ptr::eq(base, &HW_CFG_T8152) => Ok(&HW_CFG_T8152),
+        Some(4) if ptr::eq(base, &HW_CFG_T8142) => Ok(&HW_CFG_T8142),
+        Some(6) if ptr::eq(base, &HW_CFG_T8142) => Ok(&HW_CFG_T8142_6AMP),
+        Some(1) if ptr::eq(base, &HW_CFG_T6050) => Ok(&HW_CFG_T6050_1AMP),
+        Some(6) if ptr::eq(base, &HW_CFG_T6050) => Ok(&HW_CFG_T6050),
+        Some(_) => Err(EINVAL),
+    }
+}
 
 /// # Safety
 ///
@@ -1524,6 +1737,12 @@ unsafe extern "C" fn asoc_pcm_open(
             return 0;
         }
     }
+    let Some(svc) = data.fe_service(fe, playback) else {
+        return ENODEV.to_errno();
+    };
+    if let Err(e) = data.service_get(svc) {
+        return e.to_errno();
+    }
     // SAFETY: the device is live and the name is NUL-terminated.
     let chan = match from_err_ptr(unsafe {
         bindings::dma_request_chan(data.dev.as_raw(), name.as_char_ptr())
@@ -1531,6 +1750,7 @@ unsafe extern "C" fn asoc_pcm_open(
         Ok(chan) => chan,
         Err(e) => {
             dev_err!(data.dev, "DMA channel {:?} unavailable: {:?}\n", name, e);
+            data.service_put(svc);
             return e.to_errno();
         }
     };
@@ -1538,16 +1758,17 @@ unsafe extern "C" fn asoc_pcm_open(
     // SAFETY: the substream is live and the channel was requested above.
     let ret = unsafe { dmaengine_open(substream, chan, pcm_hw(), formats) };
     if ret < 0 {
-        // SAFETY: the open failed, so the channel is still ours.
-        unsafe { bindings::dma_release_channel(chan) };
-    } else if fe == 1 && playback && data.sense_ring.is_some() {
-        // The playback slots line up only when prepare starts a fresh
-        // serializer: a paused DMA restarted mid-frame would shift them.
-        // SAFETY: `dmaengine_open` initialized the runtime above.
+        // SAFETY: the open failed, so the channel is still ours; mark it lost
+        // in case `service_put` drops the fabric back to `idle`.
         unsafe {
-            (*(*substream).runtime).hw.info &=
-                !(bindings::SNDRV_PCM_INFO_PAUSE | bindings::SNDRV_PCM_INFO_RESUME);
+            bindings::apple_admac_chan_lost(chan);
+            bindings::dma_release_channel(chan);
         }
+        data.service_put(svc);
+    } else {
+        // SAFETY: `dmaengine_open` initialized the runtime above.
+        let hw = unsafe { &mut (*(*substream).runtime).hw };
+        hw.info = data.fe_info(svc, hw.info);
     }
     ret
 }
@@ -1560,7 +1781,11 @@ unsafe extern "C" fn asoc_pcm_close(
     substream: *mut bindings::snd_pcm_substream,
 ) -> i32 {
     // SAFETY: by the caller's contract.
-    if unsafe { rtd_is_be(substream_rtd(substream)) } {
+    let data = unsafe { component_data(component) };
+    // SAFETY: as above.
+    let rtd = unsafe { substream_rtd(substream) };
+    // SAFETY: as above.
+    if unsafe { rtd_is_be(rtd) } {
         return 0;
     }
     // SAFETY: as above.
@@ -1570,7 +1795,22 @@ unsafe extern "C" fn asoc_pcm_close(
         return 0;
     }
     // SAFETY: the dmaengine runtime was set up in `asoc_pcm_open`.
-    unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) }
+    let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
+    if !chan.is_null() {
+        // SAFETY: the channel is stopped in close and may lose state when AOP
+        // powers down the audio fabric on `idle`.
+        unsafe { bindings::apple_admac_chan_lost(chan) };
+    }
+    // SAFETY: the dmaengine runtime was set up in `asoc_pcm_open`.
+    let ret = unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
+    // SAFETY: as above.
+    if let Some(fe) = unsafe { fe_index(rtd) } {
+        // SAFETY: as above.
+        if let Some(svc) = data.fe_service(fe, unsafe { is_playback(substream) }) {
+            data.service_put(svc);
+        }
+    }
+    ret
 }
 
 /// # Safety
@@ -1859,12 +2099,18 @@ unsafe extern "C" fn be_shutdown(
     dai: *mut bindings::snd_soc_dai,
 ) {
     // SAFETY: by the caller's contract.
-    if let Some((data, svc)) = unsafe { be_service(dai, substream) } {
-        if ptr::eq(svc, &data.spkr) {
-            data.spkr_shutdown();
-        } else {
-            data.shutdown(svc);
+    let Some((data, svc)) = (unsafe { be_service(dai, substream) }) else {
+        // SAFETY: as above.
+        let (data, id) = unsafe { (dai_data(dai), (*dai).id as u32) };
+        if id == BE_DAI_ID_SPKR {
+            data.sense_shutdown();
         }
+        return;
+    };
+    if ptr::eq(svc, &data.spkr) {
+        data.spkr_shutdown();
+    } else {
+        data.shutdown(svc);
     }
 }
 
@@ -1873,7 +2119,9 @@ unsafe extern "C" fn be_shutdown(
 /// Called by ASoC on this driver's registered component.
 unsafe extern "C" fn asoc_suspend(component: *mut bindings::snd_soc_component) -> i32 {
     // SAFETY: by the caller's contract.
-    match unsafe { component_data(component) }.spkr_suspend() {
+    let data = unsafe { component_data(component) };
+    data.jack_suspend();
+    match data.spkr_suspend() {
         Ok(()) => 0,
         Err(e) => e.to_errno(),
     }
@@ -2066,9 +2314,22 @@ unsafe extern "C" fn mic_pcm_open(substream: *mut bindings::snd_pcm_substream) -
         dmaengine_open(substream, chan, hw, bindings::BINDINGS_SNDRV_PCM_FMTBIT_FLOAT_LE)
     };
     if ret < 0 {
-        // SAFETY: the open failed, so the channel is still ours.
-        unsafe { bindings::dma_release_channel(chan) };
+        // SAFETY: the open failed, so the channel is still ours; mark it lost
+        // before `hpai_shutdown` drops the LEAP fabric back to `idle`.
+        unsafe {
+            bindings::apple_admac_chan_lost(chan);
+            bindings::dma_release_channel(chan);
+        }
         data.hpai_shutdown();
+    } else {
+        // A system sleep stops the array, and only a prepare starts it again.
+        // Offer neither pause nor resume: a transfer paused by the suspend
+        // would block the next start.
+        // SAFETY: `dmaengine_open` initialized the runtime above.
+        unsafe {
+            (*(*substream).runtime).hw.info &=
+                !(bindings::SNDRV_PCM_INFO_PAUSE | bindings::SNDRV_PCM_INFO_RESUME);
+        }
     }
     ret
 }
@@ -2080,6 +2341,13 @@ unsafe extern "C" fn mic_pcm_close(substream: *mut bindings::snd_pcm_substream) 
     // SAFETY: by the caller's contract.
     let data = unsafe { mic_data(substream) };
     data.flush_hpai_start();
+    // SAFETY: the dmaengine runtime was set up in `mic_pcm_open`.
+    let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
+    if !chan.is_null() {
+        // SAFETY: the channel is stopped in close and may lose state when AOP
+        // powers down the LEAP fabric on `idle`.
+        unsafe { bindings::apple_admac_chan_lost(chan) };
+    }
     // SAFETY: the dmaengine runtime was set up in `mic_pcm_open`.
     let ret = unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
     data.hpai_shutdown();
@@ -2127,13 +2395,17 @@ unsafe extern "C" fn mic_pcm_hw_params(
     }
 }
 
-/// ALSA calls prepare unconditionally. Nothing to arm: the DMA start and
-/// the queued firmware run belong to trigger.
+/// Admission through the display indicator, which may sleep. The DMA start
+/// and the queued firmware run belong to trigger.
 ///
 /// # Safety
 ///
 /// Called by ALSA with a live substream of the microphone PCM.
-unsafe extern "C" fn mic_pcm_prepare(_substream: *mut bindings::snd_pcm_substream) -> i32 {
+unsafe extern "C" fn mic_pcm_prepare(substream: *mut bindings::snd_pcm_substream) -> i32 {
+    // SAFETY: by the caller's contract.
+    let data = unsafe { mic_data(substream) };
+    // A refusal leaves the stream set up; trigger START refuses it.
+    data.hpai_gate.admit_at_prepare(&data.dev, || data.hpai_stop());
     0
 }
 
@@ -2146,6 +2418,15 @@ unsafe extern "C" fn mic_pcm_prepare(_substream: *mut bindings::snd_pcm_substrea
 unsafe extern "C" fn mic_pcm_trigger(substream: *mut bindings::snd_pcm_substream, cmd: i32) -> i32 {
     // SAFETY: by the caller's contract.
     let data = unsafe { mic_data(substream) };
+    if matches!(
+        cmd as u32,
+        bindings::SNDRV_PCM_TRIGGER_START
+            | bindings::SNDRV_PCM_TRIGGER_RESUME
+            | bindings::SNDRV_PCM_TRIGGER_PAUSE_RELEASE
+    ) && !data.hpai_gate.admitted()
+    {
+        return EPERM.to_errno();
+    }
     // SAFETY: the dmaengine runtime was set up in `mic_pcm_open`.
     let ret = unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) };
     if ret < 0 {
@@ -2157,7 +2438,7 @@ unsafe extern "C" fn mic_pcm_trigger(substream: *mut bindings::snd_pcm_substream
         | bindings::SNDRV_PCM_TRIGGER_PAUSE_RELEASE => {
             data.hpai_want_run.store(true, Relaxed);
             // Err: already queued, and that run sees `hpai_want_run`.
-            let _ = workqueue::system().enqueue::<_, HPAI_START_WORK>(Arc::from(data));
+            let _ = workqueue::system_dfl().enqueue::<_, HPAI_START_WORK>(Arc::from(data));
         }
         _ => data.hpai_want_run.store(false, Relaxed),
     }
@@ -2198,17 +2479,23 @@ fn copy_str(target: &mut [u8], source: &CStr) {
     target[n] = 0;
 }
 
-/// The microphone array's card: one capture PCM, named like the other AOP
-/// microphone cards (AppleJxxxHPAI) so that the UCM and DSP configurations
-/// for those find it.
+/// The built-in microphone card, with the same names as on every Mac
+/// (Documentation/sound/soc/apple-microphones.rst): the array is device 0,
+/// the low-power microphone, where the firmware gives it a ring, device 1.
 struct MicCard {
     card: *mut bindings::snd_card,
+    /// The array's PCM, suspended for a system sleep.
+    pcm: *mut bindings::snd_pcm,
+    data: Arc<T8152AopAudio>,
+    lpai: Option<Arc<aop_lpai::LpaiCapture>>,
+    /// The low-power microphone's PCM, suspended for a system sleep.
+    lpai_pcm: *mut bindings::snd_pcm,
     /// The microphones' jack: unplugged while a lid is closed.
     lid: Arc<MicLid>,
 }
 
 impl MicCard {
-    fn new(data: &Arc<T8152AopAudio>) -> Result<Self> {
+    fn new(pdev: &platform::Device<Core<'_>>, data: &Arc<T8152AopAudio>) -> Result<Self> {
         let fwnode = data.dev.fwnode().ok_or(ENODEV)?;
         let chassis = fwnode
             .property_read::<CString>(c_str!("apple,chassis-name"))
@@ -2216,10 +2503,7 @@ impl MicCard {
         let kind = fwnode
             .property_read::<CString>(c_str!("apple,machine-kind"))
             .required_by(&data.dev)?;
-        let id = CString::try_from_fmt(fmt!("Apple{}HPAI", *chassis))?;
-        let shortname = CString::try_from_fmt(fmt!("{} {} HPAI", *kind, *chassis))?;
-        let longname =
-            CString::try_from_fmt(fmt!("{} {} High-Power Audio Interface", *kind, *chassis))?;
+        let names = mic::CardNames::new(&kind, &chassis)?;
         let lid = MicLid::new()?;
         let mut card = ptr::null_mut();
         // SAFETY: the device and the module are live; `card` receives the card.
@@ -2237,17 +2521,35 @@ impl MicCard {
             return Err(Error::from_errno(ret));
         }
         // From here on, dropping `this` frees the card.
-        let this = MicCard { card, lid };
+        let mut this = MicCard {
+            card,
+            pcm: ptr::null_mut(),
+            data: data.clone(),
+            lpai: None,
+            lpai_pcm: ptr::null_mut(),
+            lid,
+        };
+        // Its listener is registered from here on: the drop detaches it.
+        this.lpai = lpai_capture(pdev, data);
         // SAFETY: the card is new and unregistered.
         unsafe {
-            copy_str(&mut (*card).driver, c"aop_audio");
-            copy_str(&mut (*card).id, &id);
-            copy_str(&mut (*card).shortname, &shortname);
-            copy_str(&mut (*card).longname, &longname);
+            copy_str(&mut (*card).driver, mic::CARD_DRIVER);
+            copy_str(&mut (*card).id, &names.id);
+            copy_str(&mut (*card).shortname, &names.name);
+            copy_str(&mut (*card).longname, &names.name);
         }
         let mut pcm = ptr::null_mut();
         // SAFETY: the card is live; `pcm` receives the PCM.
-        let ret = unsafe { bindings::snd_pcm_new(card, c"hpai".as_char_ptr(), 0, 0, 1, &mut pcm) };
+        let ret = unsafe {
+            bindings::snd_pcm_new(
+                card,
+                mic::HQAI_PCM_ID.as_char_ptr(),
+                mic::HQAI_DEVICE,
+                0,
+                1,
+                &mut pcm,
+            )
+        };
         if ret < 0 {
             return Err(Error::from_errno(ret));
         }
@@ -2257,7 +2559,18 @@ impl MicCard {
             bindings::snd_pcm_set_ops(pcm, bindings::SNDRV_PCM_STREAM_CAPTURE as i32, &MIC_PCM_OPS);
             (*pcm).private_data = data.clone().into_foreign().cast();
             (*pcm).private_free = Some(mic_pcm_free);
-            copy_str(&mut (*pcm).name, c"Microphone Array");
+            copy_str(&mut (*pcm).name, mic::HQAI_PCM_NAME);
+        }
+        this.pcm = pcm;
+        // SAFETY: the card is not registered yet and `pcm` is live.
+        let ret = unsafe { apple_t8152_hpai_pcm_owner(data.dev.as_raw().cast(), pcm.cast()) };
+        if ret < 0 {
+            dev_warn!(data.dev, "hpai: indicator ownership not advertised: {}\n", ret);
+        }
+        // SAFETY: the card is live and not registered yet.
+        unsafe { mic::add_component(card, mic::HQAI_DEVICE, HPAI_CHANNELS, HPAI_RATE)? };
+        if let Some(lpai) = &this.lpai {
+            this.lpai_pcm = lpai.new_pcm(card, mic::LPMIC_DEVICE)?;
         }
         // On failure the drop below detaches the lid before freeing the card.
         this.lid.attach(&data.dev, card)?;
@@ -2270,8 +2583,34 @@ impl MicCard {
     }
 }
 
+impl MicCard {
+    /// A system sleep: suspend the capture, then stop what the firmware
+    /// runs for it.
+    fn sleep_stop(&self) {
+        // SAFETY: the PCM lives as long as the card, and the driver core keeps
+        // unbind away from a system sleep.
+        let ret = unsafe { bindings::snd_pcm_suspend_all(self.pcm) };
+        if ret < 0 {
+            dev_err!(self.data.dev, "unable to suspend the microphone PCM: {}\n", ret);
+        }
+        self.data.hpai_sleep_stop();
+        if let Some(lpai) = &self.lpai {
+            // SAFETY: as for the array's PCM.
+            let ret = unsafe { bindings::snd_pcm_suspend_all(self.lpai_pcm) };
+            if ret < 0 {
+                dev_err!(self.data.dev, "unable to suspend the low-power PCM: {}\n", ret);
+            }
+            lpai.sleep_stop();
+        }
+    }
+}
+
 impl Drop for MicCard {
     fn drop(&mut self) {
+        // No producer report reaches the low-power PCM once the card goes.
+        if let Some(lpai) = &self.lpai {
+            lpai.detach();
+        }
         // The last jack report finishes before the card, and the jack with
         // it, goes away.
         self.lid.detach();
@@ -2284,8 +2623,8 @@ struct T8152AopAudioDriver {
     dev: ARef<device::Device>,
     asoc: KBox<AsocContext>,
     registered: AtomicFlag,
-    /// Held for its drop, which frees the card after unbind.
-    _mic: Option<MicCard>,
+    /// Stopped for a system sleep; its drop frees the card after unbind.
+    mic: Option<MicCard>,
 }
 
 // SAFETY: the ASoC context and the card are only touched by ALSA/ASoC
@@ -2321,34 +2660,88 @@ kernel::of_device_table!(
     ]
 );
 
+/// The low-power microphone, where the audio node has the DART stream its
+/// ring goes through (T6050: the secure side's I/O buffer stream, bound over
+/// the setup port); optional, the card keeps the array alone without it.
+fn lpai_capture(
+    pdev: &platform::Device<Core<'_>>,
+    data: &Arc<T8152AopAudio>,
+) -> Option<Arc<aop_lpai::LpaiCapture>> {
+    if !data.dev.fwnode().is_some_and(|n| n.property_present(c_str!("iommus"))) {
+        return None;
+    }
+    // SAFETY: no DMA is in flight on this device: its streams use the ADMACs'.
+    if let Err(e) = unsafe { pdev.dma_set_mask_and_coherent(DmaMask::new::<42>()) } {
+        dev_warn!(data.dev, "no low-power microphone PCM: DMA mask {:?}\n", e);
+        return None;
+    }
+    aop_lpai::LpaiCapture::new_setup_ring(pdev.as_ref(), &data.dev, &data.adata, data.service)
+        .unwrap_or_else(|e| {
+            dev_warn!(data.dev, "no low-power microphone PCM: {:?}\n", e);
+            None
+        })
+}
+
+/// A system sleep: a capture's samples must not outlive it, or reach
+/// userspace after the wake before the display shows the indicator again.
+///
+/// This is the `prepare` phase, before any device suspends. The display
+/// suspends asynchronously and takes the indicator down, and a capture still
+/// running then is revoked: its PCM is disconnected instead of suspended, and
+/// the application cannot resume it after the wake.
+///
+/// # Safety
+///
+/// Called by the PM core with a live device of this driver.
+unsafe extern "C" fn t8152_aop_audio_pm_prepare(dev: *mut bindings::device) -> i32 {
+    // SAFETY: the PM core passes a live device, and keeps unbind away for this call.
+    let dev = unsafe { device::Device::<device::Normal>::from_raw(dev) };
+    let driver = dev.get_drvdata::<T8152AopAudioDriver>();
+    if driver.is_null() {
+        return 0;
+    }
+    // SAFETY: this driver stored it at probe, and it stays until unbind.
+    if let Some(mic) = unsafe { &(*driver).mic } {
+        mic.sleep_stop();
+    }
+    0
+}
+
+static T8152_AOP_AUDIO_PM_OPS: bindings::dev_pm_ops = bindings::dev_pm_ops {
+    prepare: Some(t8152_aop_audio_pm_prepare),
+    // SAFETY: all-zero is a valid `dev_pm_ops`: no callbacks.
+    ..unsafe { core::mem::zeroed() }
+};
+
 impl platform::Driver for T8152AopAudioDriver {
     type IdInfo = &'static HwConfig;
     type Data<'bound> = Self;
 
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
 
+    fn pm_ops() -> Option<&'static bindings::dev_pm_ops> {
+        Some(&T8152_AOP_AUDIO_PM_OPS)
+    }
+
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let dev = ARef::<device::Device>::from(pdev.as_ref());
-        let mut cfg: &'static HwConfig = info.copied().unwrap_or(&HW_CFG_T8152);
-        // A machine whose speaker stream has more amplifiers than its SoC's
-        // default says so in its DT. Only shapes this driver knows are
-        // accepted: the firmware's stream must match the PCM exactly.
-        if let Some(amps) = dev
+        let base_cfg: &'static HwConfig = info.copied().unwrap_or(&HW_CFG_T8152);
+        // A machine whose speaker stream differs from its SoC's default says
+        // so in its DT. Only shapes this driver knows are accepted: the
+        // firmware's stream must match the PCM exactly.
+        let amps = dev
             .fwnode()
-            .and_then(|n| n.property_read::<u32>(c_str!("apple,speaker-amps")).optional())
-        {
-            cfg = match (amps, ptr::eq(cfg, &HW_CFG_T8142)) {
-                (4, true) => &HW_CFG_T8142,
-                (6, true) => &HW_CFG_T8142_6AMP,
-                _ => {
-                    dev_err!(dev, "unsupported apple,speaker-amps {}\n", amps);
-                    return Err(EINVAL);
-                }
-            };
-        }
+            .and_then(|n| n.property_read::<u32>(c_str!("apple,speaker-amps")).optional());
+        let cfg = match select_hw_cfg(base_cfg, amps) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                dev_err!(dev, "unsupported apple,speaker-amps {:?}\n", amps);
+                return Err(e);
+            }
+        };
         // SAFETY: this is a service device the AOP core registered.
         let adata = unsafe { <dyn AOP>::from_child(pdev.as_ref()) }?;
         // SAFETY: the AOP core sets the child's platform data to its EPIC service.
@@ -2386,7 +2779,16 @@ impl platform::Driver for T8152AopAudioDriver {
         let mut leap = KVec::new();
         for &name in leap_names {
             match PowerDomain::attach(&dev, name) {
-                Ok(Some(pd)) => leap.push(pd, GFP_KERNEL)?,
+                Ok(Some(pd)) => {
+                    // LEAP leaves sit behind AOP-owned AUDIO_LEAP_A/C, which are
+                    // off while idle; mark them sleep-driver-owned even on DTBs
+                    // that predate the property so noirq resume does not latch BUSY.
+                    // SAFETY: `pd.dev` is live and attached to the power domain.
+                    let _ = unsafe {
+                        bindings::apple_pmgr_ps_set_sleep_driver_owned(pd.dev.as_ptr())
+                    };
+                    leap.push(pd, GFP_KERNEL)?;
+                }
                 Ok(None) => {}
                 Err(e) => return Err(e),
             }
@@ -2411,16 +2813,17 @@ impl platform::Driver for T8152AopAudioDriver {
                 dev: data_dev,
                 adata,
                 service,
-                cout: Service::new(from_fourcc(b"cout"), "cout", true),
-                cin: Service::new(from_fourcc(b"cin "), "cin", true),
-                spkr: Service::new(from_fourcc(b"spkr"), "spkr", false),
+                cout <- Service::new(from_fourcc(b"cout"), "cout", true),
+                cin <- Service::new(from_fourcc(b"cin "), "cin", true),
+                spkr <- Service::new(from_fourcc(b"spkr"), "spkr", false),
                 spkr_state <- new_mutex!(SpkrState::new()),
                 sense_ring,
                 mca,
                 cfg,
-                hpai: Service::new(from_fourcc(b"hpai"), "hpai", false),
+                hpai <- Service::new(from_fourcc(b"hpai"), "hpai", false),
                 leap,
                 hpai_want_run: AtomicFlag::new(false),
+                hpai_gate: CaptureGate::new("hpai", apple_t8152_hpai_indicator_set),
                 hpai_start_work <- new_work!("T8152AopAudio::hpai_start_work"),
             }),
             GFP_KERNEL,
@@ -2434,13 +2837,22 @@ impl platform::Driver for T8152AopAudioDriver {
         let mic = if !has_mic {
             None
         } else {
-            // Initialize the shared output service before exposing HPAI.
-            // This is standby only: no DMA, running state or codec unmute.
-            // No userspace stream can race this before card registration.
-            match data.set_power(&data.cout, POWER_STATE_PW0)
-                .and_then(|_| MicCard::new(&data))
-            {
-                Ok(card) => Some(card),
+            // Initialize the shared output service before exposing HPAI, then
+            // release the probe hold so AOP powers down the audio fabric until
+            // a stream opens (using `service_get`/`service_put` so a capture
+            // opened right after card registration keeps the hold alive).
+            match data.service_get(&data.cout) {
+                Ok(_) => {
+                    let card = MicCard::new(pdev, &data);
+                    data.service_put(&data.cout);
+                    match card {
+                        Ok(card) => Some(card),
+                        Err(e) => {
+                            dev_err!(dev, "microphone card: {:?}\n", e);
+                            None
+                        }
+                    }
+                }
                 Err(e) => {
                     dev_err!(dev, "microphone card: {:?}\n", e);
                     None
@@ -2452,7 +2864,7 @@ impl platform::Driver for T8152AopAudioDriver {
         // SAFETY: the descriptor and the DAI table are heap allocations owned
         // by `asoc`, which the driver data keeps until after unregister.
         let ret = unsafe {
-            bindings::snd_soc_register_component_d(
+            bindings::snd_soc_register_component(
                 dev.as_raw(),
                 &asoc.component,
                 asoc.dais.get().cast(),
@@ -2467,7 +2879,7 @@ impl platform::Driver for T8152AopAudioDriver {
             dev,
             asoc,
             registered: AtomicFlag::new(true),
-            _mic: mic,
+            mic,
         })
     }
 
@@ -2489,6 +2901,10 @@ module_platform_driver! {
 #[kunit_tests(snd_soc_apple_t8152_aop_audio)]
 mod tests {
     use super::*;
+    use kernel::{
+        faux,
+        soc::apple::aop::{FakehidListener, ReportListener, SourceRing},
+    };
 
     const fn frames_ns(frames: u64) -> i64 {
         (frames * NSEC_PER_SEC / SENSE_RATE) as i64
@@ -2517,7 +2933,7 @@ mod tests {
     #[test]
     fn sense_ring_geometry_covers_8ch_and_12ch() {
         assert_eq!(SENSE_RING_NS, 80_000_000);
-        assert_eq!(SENSE_RING_PERIOD_NS, 2_500_000);
+        assert_eq!(SENSE_RING_PERIOD_NS, 5_000_000);
 
         // T8142 4-amp (8ch S16_LE = 16 B/frame) and T8142 6-amp / T6050 (12ch S16_LE = 24 B/frame)
         for ch in [HW_CFG_T8142.sense_channels, HW_CFG_T6050.sense_channels] {
@@ -2534,7 +2950,7 @@ mod tests {
     fn sense_ring_fe_space_guards_overrun() {
         // Every supported multi-amp geometry constrains ALSA negotiation so the
         // smallest admitted buffer (2 periods of period_bytes_min) exceeds one
-        // 120-frame ring batch and cannot XRUN on an empty capture buffer.
+        // 240-frame ring batch and cannot XRUN on an empty capture buffer.
         for cfg in [&HW_CFG_T8142, &HW_CFG_T8142_6AMP, &HW_CFG_T6050] {
             let frame = cfg.sense_channels as usize * 2;
             let ring = SenseRing::new(frame);
@@ -2978,5 +3394,303 @@ mod tests {
         assert!(!st.pw0_verified);
         assert!(!st.resume_run);
         assert!(spkr_running.load(Relaxed));
+    }
+
+    #[test]
+    fn service_users_raises_on_first_and_idles_on_last() {
+        use core::cell::Cell;
+
+        let raises = Cell::new(0u32);
+        let idles = Cell::new(0u32);
+        let mut users = ServiceUsers::new();
+
+        // Unbalanced put on zero is a no-op and never requests `idle`.
+        assert!(!users.put(|| idles.set(idles.get() + 1)));
+        assert_eq!(idles.get(), 0);
+
+        // Failed initial raise leaves the count at zero so a later open retries.
+        assert_eq!(
+            users.get(|| {
+                raises.set(raises.get() + 1);
+                Err(EIO)
+            }),
+            Err(EIO)
+        );
+        assert_eq!(raises.get(), 1);
+        assert_eq!(users.count, 0);
+
+        // First holder raises `pw0 `; nested holders reuse it.
+        assert_eq!(
+            users.get(|| {
+                raises.set(raises.get() + 1);
+                Ok(())
+            }),
+            Ok(true)
+        );
+        assert_eq!(
+            users.get(|| {
+                raises.set(raises.get() + 1);
+                Ok(())
+            }),
+            Ok(false)
+        );
+        assert_eq!(raises.get(), 2);
+        assert_eq!(users.count, 2);
+
+        // Intermediate put keeps the fabric up; final put drops to `idle`.
+        assert!(users.put(|| idles.set(idles.get() + 1)));
+        assert_eq!(idles.get(), 0);
+        assert_eq!(users.count, 1);
+
+        assert!(users.put(|| idles.set(idles.get() + 1)));
+        assert_eq!(idles.get(), 1);
+        assert_eq!(users.count, 0);
+
+        // Subsequent open raises `pw0 ` again.
+        assert_eq!(
+            users.get(|| {
+                raises.set(raises.get() + 1);
+                Ok(())
+            }),
+            Ok(true)
+        );
+        assert_eq!(raises.get(), 3);
+    }
+
+    /// Stands in for the AOP firmware's audio service: takes every power
+    /// request, unless told to refuse them, and notes it.
+    #[pin_data]
+    struct FakeAop {
+        /// The device and the state of each request, in order.
+        #[pin]
+        requests: Mutex<KVec<(u32, u32)>>,
+        refuse: AtomicFlag,
+    }
+
+    impl FakeAop {
+        fn new() -> Result<Arc<Self>> {
+            Arc::pin_init(
+                pin_init!(FakeAop {
+                    requests <- new_mutex!(KVec::new()),
+                    refuse: AtomicFlag::new(false),
+                }),
+                GFP_KERNEL,
+            )
+        }
+
+        fn take_requests(&self) -> KVec<(u32, u32)> {
+            mem::take(&mut *self.requests.lock())
+        }
+    }
+
+    type SetPower = AudioSetDeviceProp<PowerRequest>;
+
+    impl AOP for FakeAop {
+        fn calibrate_motion(
+            &self,
+            _svc: &EPICService,
+            _write: &mut dyn FnMut() -> Result,
+        ) -> Result {
+            Err(ENODEV)
+        }
+        fn epic_call(&self, _svc: &EPICService, _subtype: u16, msg: &[u8]) -> Result<u32> {
+            if le_u32(msg, mem::offset_of!(SetPower, calltype))? != CALLTYPE_AUDIO_SET_PROP {
+                return Ok(0);
+            }
+            if self.refuse.load(Relaxed) {
+                return Err(ETIMEDOUT);
+            }
+            let dev_id = le_u32(msg, mem::offset_of!(SetPower, dev_id))?;
+            let state = mem::offset_of!(SetPower, data) + mem::offset_of!(PowerRequest, state);
+            self.requests
+                .lock()
+                .push((dev_id, le_u32(msg, state)?), GFP_KERNEL)?;
+            Ok(0)
+        }
+        /// The power state: always the one last asked for.
+        fn epic_call_ret(
+            &self,
+            _svc: &EPICService,
+            _subtype: u16,
+            _msg: &[u8],
+            ret_len: usize,
+        ) -> Result<(u32, KVec<u8>)> {
+            let state = self.requests.lock().last().ok_or(ENODEV)?.1;
+            let mut reply = KVec::from_elem(0u8, ret_len, GFP_KERNEL)?;
+            reply[4..8].copy_from_slice(&state.to_le_bytes());
+            Ok((0, reply))
+        }
+        fn add_fakehid_listener(
+            &self,
+            _svc: EPICService,
+            _listener: Arc<dyn FakehidListener>,
+        ) -> Result<()> {
+            Err(ENODEV)
+        }
+        fn remove_fakehid_listener(&self, _svc: &EPICService) -> bool {
+            false
+        }
+        fn add_report_listener(
+            &self,
+            _svc: EPICService,
+            _subtype: u16,
+            _listener: Arc<dyn ReportListener>,
+        ) -> Result<()> {
+            Err(ENODEV)
+        }
+        fn remove_report_listener(&self, _svc: &EPICService, _subtype: u16) -> bool {
+            false
+        }
+        fn source_ring(
+            &self,
+            _dev: &device::Device<device::Bound>,
+            _size: usize,
+        ) -> Result<Arc<SourceRing>> {
+            Err(ENODEV)
+        }
+        fn bound_ring(
+            &self,
+            _dev: &device::Device<device::Bound>,
+            _size: usize,
+            _bind: &mut dyn FnMut(u64, u64) -> Result<()>,
+        ) -> Result<Arc<SourceRing>> {
+            Err(ENODEV)
+        }
+        fn remove(&self) {}
+    }
+
+    fn fake_audio(
+        dev: &device::Device,
+        aop: &Arc<FakeAop>,
+        cfg: &'static HwConfig,
+    ) -> Result<Arc<T8152AopAudio>> {
+        let adata: Arc<dyn AOP> = aop.clone();
+        let sense_ring = cfg
+            .sense_ring
+            .then(|| SenseRing::new(cfg.sense_channels as usize * 2));
+        Arc::pin_init(
+            pin_init!(T8152AopAudio {
+                dev: dev.into(),
+                adata,
+                service: EPICService {
+                    channel: 0,
+                    endpoint: 0,
+                },
+                cout <- Service::new(from_fourcc(b"cout"), "cout", true),
+                cin <- Service::new(from_fourcc(b"cin "), "cin", true),
+                spkr <- Service::new(from_fourcc(b"spkr"), "spkr", false),
+                spkr_state <- new_mutex!(SpkrState::new()),
+                sense_ring,
+                mca: KVec::new(),
+                cfg,
+                hpai <- Service::new(from_fourcc(b"hpai"), "hpai", false),
+                leap: KVec::new(),
+                hpai_want_run: AtomicFlag::new(false),
+                hpai_gate: CaptureGate::new("hpai", apple_t8152_hpai_indicator_set),
+                hpai_start_work <- new_work!("T8152AopAudio::hpai_start_work"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// The jack's playback and headset microphone are open when the system
+    /// sleeps: the card's suspend stops both services, and the prepare after
+    /// the wake starts each of them once.
+    #[test]
+    fn jack_stops_for_a_sleep_and_prepare_restarts_it() -> Result {
+        const COUT: u32 = from_fourcc(b"cout");
+        const CIN: u32 = from_fourcc(b"cin ");
+
+        let reg = faux::Registration::new(c"t8152-aop-audio-kunit-sleep", None)?;
+        let aop = FakeAop::new()?;
+        let data = fake_audio(reg.as_ref().as_ref(), &aop, &HW_CFG_T8142)?;
+        let asoc = AsocContext::new(data.clone())?;
+        // SAFETY: all-zero is a valid `snd_soc_component`; `asoc_suspend`
+        // only follows its driver pointer.
+        let mut component: KBox<bindings::snd_soc_component> =
+            KBox::new(unsafe { mem::zeroed() }, GFP_KERNEL)?;
+        component.driver = &asoc.component;
+
+        for svc in [&data.cout, &data.cin] {
+            data.startup(svc)?;
+            data.prepare(svc)?;
+        }
+        aop.take_requests();
+
+        // SAFETY: the component's driver is this driver's descriptor.
+        assert_eq!(unsafe { asoc_suspend(&mut *component) }, 0);
+        assert_eq!(
+            aop.take_requests()[..],
+            [(COUT, POWER_STATE_PW0), (CIN, POWER_STATE_PW0)]
+        );
+        data.prepare(&data.cout)?;
+        data.prepare(&data.cin)?;
+        assert_eq!(
+            aop.take_requests()[..],
+            [(COUT, POWER_STATE_PWRD), (CIN, POWER_STATE_PWRD)]
+        );
+
+        // A stop the firmware did not take is made up for by the prepare.
+        data.shutdown(&data.cin);
+        aop.take_requests();
+        aop.refuse.store(true, Relaxed);
+        // SAFETY: as above.
+        assert_eq!(unsafe { asoc_suspend(&mut *component) }, 0);
+        aop.refuse.store(false, Relaxed);
+        data.prepare(&data.cout)?;
+        assert_eq!(
+            aop.take_requests()[..],
+            [(COUT, POWER_STATE_PW0), (COUT, POWER_STATE_PWRD)]
+        );
+
+        // Nothing is open: the sleep asks the firmware for nothing.
+        data.shutdown(&data.cout);
+        aop.take_requests();
+        // SAFETY: as above.
+        assert_eq!(unsafe { asoc_suspend(&mut *component) }, 0);
+        assert!(aop.take_requests().is_empty());
+        Ok(())
+    }
+
+    /// Only a stream that keeps its serializer across a prepare may be paused,
+    /// or resumed after a sleep, without one.
+    #[test]
+    fn streams_that_restart_on_prepare_do_not_resume() -> Result {
+        const RESUMES: u32 = bindings::SNDRV_PCM_INFO_PAUSE | bindings::SNDRV_PCM_INFO_RESUME;
+        const INFO: u32 = bindings::SNDRV_PCM_INFO_MMAP | RESUMES;
+
+        let reg = faux::Registration::new(c"t8152-aop-audio-kunit-info", None)?;
+        let aop = FakeAop::new()?;
+        for (cfg, spkr_resumes) in [(&HW_CFG_T8142, false), (&HW_CFG_T8152, true)] {
+            let data = fake_audio(reg.as_ref().as_ref(), &aop, cfg)?;
+            for (fe, playback, resumes) in
+                [(0, true, false), (0, false, false), (1, true, spkr_resumes)]
+            {
+                let svc = data.fe_service(fe, playback).ok_or(ENODEV)?;
+                let want = if resumes { INFO } else { INFO & !RESUMES };
+                assert_eq!(data.fe_info(svc, INFO), want);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn select_hw_cfg_speaker_amps() {
+        assert!(ptr::eq(select_hw_cfg(&HW_CFG_T6050, None).unwrap(), &HW_CFG_T6050));
+        assert!(ptr::eq(select_hw_cfg(&HW_CFG_T6050, Some(6)).unwrap(), &HW_CFG_T6050));
+        let t6050_1 = select_hw_cfg(&HW_CFG_T6050, Some(1)).unwrap();
+        assert!(ptr::eq(t6050_1, &HW_CFG_T6050_1AMP));
+        assert_eq!(t6050_1.spkr_channels, 1);
+        assert!(!t6050_1.sense_ring);
+        assert!(!t6050_1.ap_mca);
+        assert!(!t6050_1.ap_leap);
+        assert_eq!(select_hw_cfg(&HW_CFG_T6050, Some(4)).err(), Some(EINVAL));
+
+        assert!(ptr::eq(select_hw_cfg(&HW_CFG_T8142, Some(4)).unwrap(), &HW_CFG_T8142));
+        assert!(ptr::eq(select_hw_cfg(&HW_CFG_T8142, Some(6)).unwrap(), &HW_CFG_T8142_6AMP));
+        assert_eq!(select_hw_cfg(&HW_CFG_T8142, Some(1)).err(), Some(EINVAL));
+
+        assert!(ptr::eq(select_hw_cfg(&HW_CFG_T8152, Some(1)).unwrap(), &HW_CFG_T8152));
+        assert_eq!(select_hw_cfg(&HW_CFG_T8152, Some(6)).err(), Some(EINVAL));
     }
 }

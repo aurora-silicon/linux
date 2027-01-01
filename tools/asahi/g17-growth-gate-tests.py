@@ -43,10 +43,10 @@ impl Gate {
 struct Backend {gate:Arc<Gate>,ready:mpsc::Sender<()>,proceed:StdMutex<mpsc::Receiver<()>>}
 impl Backend {
  fn handoff(&self,required:usize)->Result{
-  let lease=self.gate.try_enter()?;let state=();let admission=&();
+  let lease=self.gate.try_enter()?;let state=();let admission=&();let deferred=&mut ();
 ''' + handoff + r'''
  }
- fn grow_compute(&self,_:usize,_:&())->Result {
+ fn grow_compute(&self,_:usize,_:&(),_:&mut ())->Result {
   self.ready.send(()).unwrap();self.proceed.lock().unwrap().recv().unwrap();
   let _growth=self.gate.enter(false)?;
   Ok(())

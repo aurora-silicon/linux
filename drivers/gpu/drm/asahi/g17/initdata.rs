@@ -493,7 +493,7 @@ impl InitData {
             // at the client's compact-window address. Every client VM maps its metrics entry at
             // the window's start plus the entry's offset (MetricsLease::map_client), so map the
             // whole backing at the window's start here.
-            let start = super::buffer::BlockGeometry::M5_COMPACT.start;
+            let start = super::buffer::compact::window().start;
             let alias = metrics.alias_in(uat.kernel_lower_vm(),
                 start..start + metrics.size() as u64, mmu::UAT_PGSZ as u64,
                 mmu::PROT_GPU_SHARED_RW)?;
@@ -747,14 +747,25 @@ impl InitData {
         self.compute_shared.is_some()
     }
 
-    /// Install a prepared pool once while holding the device mutex. A competing preparer may
-    /// have installed its own first; the redundant one then drops.
-    pub(super) fn install_compute_shared(&mut self, shared: ComputeShared) -> Result {
+    /// Whether this firmware's InitData has the objects the device-wide compute aperture and
+    /// scheduler serve: the boot free list's control and state. An M5 build has none, whatever
+    /// its compute program.
+    pub(super) fn hosts_compute_aperture(&self) -> bool {
+        self.boot_control.is_some() && self.boot_state.is_some()
+    }
+
+    /// Install the pool in `prepared` once while holding the device mutex, taking it only once
+    /// the install succeeded: a failed install leaves it prepared. A competing preparer may
+    /// have installed its own first; the redundant one then stays in `prepared`.
+    pub(super) fn install_compute_shared(&mut self, prepared: &mut Option<ComputeShared>) -> Result {
         if self.compute_shared.is_some() {
             return Ok(());
         }
+        if prepared.is_none() {
+            return Err(EIO);
+        }
         self.publish_compute_shared()?;
-        self.compute_shared = Some(shared);
+        self.compute_shared = prepared.take();
         Ok(())
     }
 
@@ -1468,7 +1479,9 @@ impl InitData {
                         phys.try_into()?,
                         size.try_into()?,
                         mmu::PROT_FW_MMIO_RW,
-                    )?,
+                    ).inspect_err(|e| {
+                        dev_err!(env.dev.as_ref(), "G17 MMIO map {:#x} failed: {:?}\n", va, e)
+                    })?,
                     GFP_KERNEL,
                 )?;
             }

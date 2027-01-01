@@ -119,8 +119,8 @@ MUTATIONS = {
     'borrowed-frontier-ignored': [('replay', 'borrowed_owner == owner && crate::g17::job::Order::contains(through, sequence)', 'false')],
     'borrowed-frontier-any-owner': [('replay', 'borrowed_owner == owner && ', '')],
     'borrowed-not-parked': [('replay', '                || entry.borrowed_replay.is_some()\n', '')],
-    'return-keeps-frontier': [('render', '        entry.pair = pair.take();\n        entry.clear_dependencies();\n        entry.borrowed_replay = None;\n',
-                               '        entry.pair = pair.take();\n        entry.clear_dependencies();\n')],
+    'return-keeps-frontier': [('render', '        entry.pair = pair.take();\n        note_returned_quarantine(entry.pair.as_deref());\n        entry.clear_dependencies();\n        entry.borrowed_replay = None;\n',
+                               '        entry.pair = pair.take();\n        note_returned_quarantine(entry.pair.as_deref());\n        entry.clear_dependencies();\n')],
     'own-slot-is-sibling': [('replay', '        let mut mask = self.populated_mask & !(1u64 << slot);\n', '        let mut mask = self.populated_mask;\n')],
     'tiling-frontier-ignored': [('replay', '                    || Self::entry_parked_through(entry, owner, tiling_through)\n', '')],
     'owed-slow-path': [('events', 'if render_clean && (compute_scan.is_some() || render_changed || masks != [0; 2]) {',
@@ -267,6 +267,7 @@ impl DeferredBatch {
 }
 
 pub struct Observed { ordinal: u64 }
+fn note_returned_quarantine(_: Option<&Pair>) {}
 pub struct Host;
 @@PARKED_REPLAY@@
 /// A render pair: its published commands in order and the fragment stamp the GPU writes.
@@ -345,7 +346,10 @@ impl Init { fn stamp(&self, qid: u8) -> Result<&AtomicU32> { self.stamps.get(usi
 struct Memory;
 impl Memory { fn recovery_state(init: &Init) -> Result<u32> { Ok(init.recovery_state.load(Ordering::Relaxed)) } }
 struct SharedStub { event_records: AtomicUsize }
-impl SharedStub { fn queue_event_records(&self) { self.event_records.fetch_add(1, Ordering::Relaxed); } }
+impl SharedStub {
+    fn queue_event_records(&self) { self.event_records.fetch_add(1, Ordering::Relaxed); }
+    fn clear_render_missed_event(&self, _slot: u8) {}
+}
 struct StateStub { shared: SharedStub }
 struct Primary { state: StateStub }
 pub struct Firmware { recovery: Recovery, queues: Registry, init: Init, primary: Primary, grow: bool, settled: Vec<usize> }

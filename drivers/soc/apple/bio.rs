@@ -83,7 +83,7 @@ const STATUS_LOCAL: u32 = 0;
 pub(crate) const ENROL_POLL_RETRY: u32 = 5;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Zeroable)]
 pub(crate) struct Identity {
     uuid: [u8; UUID_LEN],
     label: [u8; LABEL_LEN],
@@ -108,6 +108,7 @@ struct Info {
 }
 
 #[repr(C)]
+#[derive(Zeroable)]
 struct List {
     count: u32,
     reserved: u32,
@@ -161,9 +162,14 @@ struct EnrolPoll {
 #[repr(C)]
 struct VerifyStart {
     flags: u32,
-    reserved: u32,
+    account_uid: u32,
     nonce: [u8; NONCE_LEN],
 }
+
+/// `VerifyStart.flags`: `account_uid` is the Unix account to match for.
+const VERIFY_ACCOUNT: u32 = 1;
+/// `Info.reserved[0]`: this kernel takes `VERIFY_ACCOUNT`.
+const INFO_VERIFY_ACCOUNT: u32 = 2;
 
 #[repr(C)]
 #[derive(Default)]
@@ -333,7 +339,7 @@ const IOC_ENROL_POLL: u32 = _IOR::<EnrolPoll>(MAGIC, 0x04);
 const IOC_VERIFY_START: u32 = _IOW::<VerifyStart>(MAGIC, 0x05);
 const IOC_VERIFY_POLL: u32 = _IOR::<VerifyPoll>(MAGIC, 0x06);
 const IOC_CANCEL: u32 = _IO(MAGIC, 0x07);
-const IOC_DELETE: u32 = _IOW::<Delete>(MAGIC, 0x08);
+pub(crate) const IOC_DELETE: u32 = _IOW::<Delete>(MAGIC, 0x08);
 const IOC_DELETE_ALL: u32 = _IO(MAGIC, 0x09);
 pub(crate) const IOC_ATTEST: u32 = _IOWR::<Attest>(MAGIC, 0x0a);
 pub(crate) const IOC_LIST_ENCLAVE: u32 = _IOR::<EnclaveList>(MAGIC, 0x0b);
@@ -399,6 +405,18 @@ impl ResultToken {
             return false;
         }
         self.nonce == *nonce && self.identity == *identity
+    }
+
+    fn wipe(&mut self) {
+        crate::image::wipe(&mut self.bytes);
+        crate::image::wipe(&mut self.nonce);
+        crate::image::wipe(&mut self.identity);
+    }
+}
+
+impl Drop for ResultToken {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 
@@ -482,7 +500,7 @@ impl IdentityIndex {
         self.save(store)
     }
 
-    pub(crate) fn can_persist_next(&self, store: &Store) -> bool {
+    pub(crate) fn can_persist_next(&self, store: &mut Store) -> bool {
         store.can_write(&identity_key(), 8 + (self.entries.len() + 1) * (UUID_LEN + LABEL_LEN))
     }
 
@@ -536,6 +554,8 @@ enum Op {
     Idle,
     Enrol {
         label: [u8; LABEL_LEN],
+        /// The resolved Unix account the enrolment is for.
+        account_uid: u32,
         stage: u32,
         terminal: Option<EnrolOutcome>,
         guidance: Guidance,
@@ -543,6 +563,8 @@ enum Op {
     },
     Verify {
         nonce: [u8; NONCE_LEN],
+        /// The Unix account to match for (`VERIFY_ACCOUNT`), if named.
+        account: Option<u32>,
         terminal: Option<VerifyOutcome>,
         guidance: Guidance,
     },
@@ -622,6 +644,18 @@ pub(crate) struct Context<'a> {
     pub(crate) index: &'a IdentityIndex,
     pub(crate) sensor_present: bool,
     pub(crate) live_identity_count: Option<usize>,
+    /// Whether a verify may name a Unix account: only where per-user key
+    /// bags exist (`PlatformProfile::per_user_keybags`).
+    pub(crate) verify_account: bool,
+    /// Identities enrolled in a Unix account's own key bag, which a verify
+    /// naming that account matches. Listed with the index's, so a list
+    /// holds every identity a match can answer.
+    pub(crate) account_identities: &'a [[u8; UUID_LEN]],
+}
+
+/// Whether `cmd` lists identities, which then needs the accounts' own.
+pub(crate) fn lists_identities(cmd: u32) -> bool {
+    cmd == IOC_LIST
 }
 
 pub(crate) struct Handled {
@@ -694,7 +728,8 @@ fn get_info(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
         // when SEP itself successfully answered LIST_IDENTITIES; older
         // kernels and unavailable SEP contexts leave this flag clear.
         reserved: [
-            u32::from(ctx.live_identity_count.is_some()),
+            u32::from(ctx.live_identity_count.is_some())
+                | if ctx.verify_account { INFO_VERIFY_ACCOUNT } else { 0 },
             ctx.live_identity_count.unwrap_or(0) as u32,
             0,
         ],
@@ -705,23 +740,42 @@ fn get_info(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
     ok()
 }
 
-fn list(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
-    let mut out = List {
-        count: 0,
-        reserved: 0,
-        id: [Identity::ZERO; MAX_IDENTITIES],
-    };
-    for entry in ctx.index.entries.iter() {
+/// The index's identities, then each account's own not already among them
+/// (without a label: the account's records are fprintd's, by identity).
+/// fprintd deletes any of its prints a list lacks, so a list without the
+/// accounts' identities would delete prints a match still answers.
+///
+/// A list is 4.5 KiB: it is built in a zeroed allocation, not on the ioctl's
+/// kernel stack.
+fn listed(index: &IdentityIndex, accounts: &[[u8; UUID_LEN]]) -> Result<KBox<List>> {
+    let mut boxed = KBox::<List>::zeroed(GFP_KERNEL)?;
+    let out: &mut List = &mut boxed;
+    for entry in index.entries.iter() {
         if out.count as usize >= MAX_IDENTITIES {
             break;
         }
         out.id[out.count as usize] = *entry;
         out.count += 1;
     }
+    for uuid in accounts {
+        if out.count as usize >= MAX_IDENTITIES {
+            break;
+        }
+        if *uuid == [0; UUID_LEN] || out.id[..out.count as usize].iter().any(|id| id.uuid == *uuid) {
+            continue;
+        }
+        out.id[out.count as usize] = Identity { uuid: *uuid, label: [0; LABEL_LEN] };
+        out.count += 1;
+    }
+    Ok(boxed)
+}
+
+fn list(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
+    let out = listed(ctx.index, ctx.account_identities)?;
 
     UserSlice::new(user, core::mem::size_of::<List>())
         .writer()
-        .write(&out)?;
+        .write(&*out)?;
     ok()
 }
 
@@ -749,6 +803,28 @@ pub(crate) fn validate_enrol_start_arg(arg: usize) -> Result<()> {
 }
 
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_list_accounts)]
+mod list_accounts_tests {
+    use super::*;
+
+    #[test]
+    fn a_list_holds_the_accounts_identities_once_after_the_index() {
+        let mut index = IdentityIndex::new();
+        let shared = Identity { uuid: [1; UUID_LEN], label: [b'x'; LABEL_LEN] };
+        assert!(index.insert(shared).is_ok());
+        let accounts = [[2; UUID_LEN], [1; UUID_LEN], [0; UUID_LEN], [2; UUID_LEN], [3; UUID_LEN]];
+        let out = listed(&index, &accounts).unwrap();
+        assert_eq!(out.count, 3);
+        assert_eq!(out.id[0].uuid, [1; UUID_LEN]);
+        assert_eq!(out.id[0].label, [b'x'; LABEL_LEN]);
+        assert_eq!(out.id[1].uuid, [2; UUID_LEN]);
+        assert_eq!(out.id[1].label, [0; LABEL_LEN]);
+        assert_eq!(out.id[2].uuid, [3; UUID_LEN]);
+        assert_eq!(listed(&index, &[]).unwrap().count, 1);
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[::kernel::macros::kunit_tests(apple_sep_enrol_request)]
 mod enrol_request_tests {
     use super::*;
@@ -773,6 +849,7 @@ mod enrol_request_tests {
         session.start_worker().unwrap();
         session.op = Op::Enrol {
             label: [0; LABEL_LEN],
+            account_uid: 1000,
             stage: 0,
             terminal: None,
             guidance: Guidance::Place,
@@ -851,6 +928,7 @@ fn enrol_start(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
     ctx.session.start_worker()?;
     ctx.session.op = Op::Enrol {
         label: request.label,
+        account_uid: request.account_uid,
         stage: 0,
         terminal: None,
         guidance: Guidance::Place,
@@ -867,6 +945,22 @@ fn enrol_start(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
         delete_identity: None,
         delete_identities: KVec::new(),
     })
+}
+
+/// The account a running verify names (`VERIFY_ACCOUNT`), if any.
+pub(crate) fn verify_account(session: &Session) -> Option<u32> {
+    match session.op {
+        Op::Verify { account, terminal: None, .. } => account,
+        _ => None,
+    }
+}
+
+/// The account of the enrolment the worker runs, if it runs one.
+pub(crate) fn enrol_account(session: &Session) -> Option<u32> {
+    match session.op {
+        Op::Enrol { account_uid, terminal: None, .. } => Some(account_uid),
+        _ => None,
+    }
 }
 
 pub(crate) fn enrol_advance(
@@ -1051,19 +1145,32 @@ fn verify_start(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
     let request: VerifyStart = UserSlice::new(user, core::mem::size_of::<VerifyStart>())
         .reader()
         .read()?;
-    if request.flags != 0 || request.reserved != 0 {
-        return Err(EINVAL);
-    }
+    verify_start_request(ctx, &request)
+}
+
+fn verify_start_request(ctx: &mut Context<'_>, request: &VerifyStart) -> Result<Handled> {
+    // VERIFY_ACCOUNT names the Unix account in `account_uid`: the match runs
+    // in that user's own domain when their key bag is loaded.
+    let account = match request.flags {
+        0 if request.account_uid == 0 => None,
+        VERIFY_ACCOUNT if ctx.verify_account && request.account_uid != u32::MAX => {
+            Some(request.account_uid)
+        }
+        _ => return Err(EINVAL),
+    };
     require_sensor(ctx.sensor_present)?;
 
     if ctx.session.worker_epoch.is_some() || !ctx.session.op.may_start() {
         return Err(EBUSY);
     }
 
-    if ctx.index.total() == 0 {
+    // The index holds the configured user's templates only; an account's
+    // own templates are in the enclave, so it is never empty for them here.
+    if account.is_none() && ctx.index.total() == 0 {
         ctx.session.token = None;
         ctx.session.op = Op::Verify {
             nonce: request.nonce,
+            account: None,
             terminal: Some(VerifyOutcome::NoMatch),
             guidance: Guidance::None,
         };
@@ -1082,9 +1189,11 @@ fn verify_start(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
     ctx.session.token = None;
     ctx.session.op = Op::Verify {
         nonce: request.nonce,
+        account,
         terminal: None,
         guidance: Guidance::Place,
     };
+    ctx.session.unseen = false;
     Ok(Handled {
         ret: 0,
         wake: false,
@@ -1099,15 +1208,21 @@ pub(crate) fn verify_finish(
     session: &mut Session,
     epoch: u64,
     outcome: VerifyOutcome,
-    token_bytes: [u8; TOKEN_LEN],
+    mut token_bytes: [u8; TOKEN_LEN],
 ) -> bool {
     if !worker_is_current(session, epoch) {
+        crate::image::wipe(&mut token_bytes);
         return false;
     }
-    let Op::Verify { nonce, terminal, .. } = &mut session.op else {
+    let Op::Verify {
+        nonce, terminal, ..
+    } = &mut session.op
+    else {
+        crate::image::wipe(&mut token_bytes);
         return false;
     };
     if terminal.is_some() {
+        crate::image::wipe(&mut token_bytes);
         return false;
     }
 
@@ -1115,6 +1230,7 @@ pub(crate) fn verify_finish(
         VerifyOutcome::Matched(evidence) => Some(ResultToken::mint(evidence, nonce, token_bytes)),
         VerifyOutcome::NoMatch | VerifyOutcome::Failed(_) => None,
     };
+    crate::image::wipe(&mut token_bytes);
 
     *terminal = Some(outcome);
     session.token = minted;
@@ -1151,19 +1267,19 @@ pub(crate) fn waiting_on_worker(session: &Session, opening: bool) -> bool {
     session.worker_epoch.is_some() && session.op.may_start() && session.open != opening
 }
 
-fn verify_poll(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
+/// What a verify poll reports now, and whether it consumes the match token.
+fn verify_poll_report(session: &Session) -> Result<(VerifyPoll, bool)> {
     let mut out = VerifyPoll::default();
-    // Spend the token only after the copy to user succeeds; a fault must not lose a match.
     let mut consume_token = false;
 
-    match &ctx.session.op {
+    match &session.op {
         Op::Idle => out.state = State::Idle,
         Op::Enrol { .. } => return Err(EBUSY),
-        Op::Verify { nonce, terminal, guidance } => {
+        Op::Verify { nonce, terminal, guidance, .. } => {
             out.guidance = *guidance;
             match terminal {
                 None => {
-                    out.state = if ctx.session.unseen {
+                    out.state = if session.unseen {
                         State::Progress
                     } else {
                         State::Pending
@@ -1180,7 +1296,7 @@ fn verify_poll(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
                 }
                 Some(VerifyOutcome::Matched(evidence)) => {
                     out.state = State::Done;
-                    match ctx.session.token.as_ref() {
+                    match session.token.as_ref() {
                         Some(token) if token.usable(nonce, &evidence.identity) => {
                             out.result = MatchResult::Match;
                             out.uuid = evidence.identity;
@@ -1197,9 +1313,18 @@ fn verify_poll(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
         }
     }
 
-    UserSlice::new(user, core::mem::size_of::<VerifyPoll>())
+    Ok((out, consume_token))
+}
+
+fn verify_poll(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
+    // Spend the token only after the copy to user succeeds; a fault must not lose a match.
+    let (mut out, consume_token) = verify_poll_report(ctx.session)?;
+
+    let write_res = UserSlice::new(user, core::mem::size_of::<VerifyPoll>())
         .writer()
-        .write(&out)?;
+        .write(&out);
+    crate::image::wipe(&mut out.token);
+    write_res?;
     if consume_token {
         ctx.session.token = None;
     }
@@ -1245,9 +1370,16 @@ pub(crate) fn abort_capture(session: &mut Session) -> bool {
         }
         _ => return false,
     }
+    session.generation = session.generation.saturating_add(1);
     session.token = None;
     session.unseen = true;
     true
+}
+
+/// Calls that must not interleave with an admitted sensor operation.
+pub(crate) fn uses_enclave(cmd: u32) -> bool {
+    starts_capture(cmd) || matches!(cmd, IOC_GET_INFO | IOC_DELETE | IOC_DELETE_ALL
+        | IOC_DELETE_ORPHAN | IOC_ATTEST | IOC_LIST_ENCLAVE | IOC_PREPARE_ENROL)
 }
 
 /// The ioctls that start a sensor capture.
@@ -1261,7 +1393,7 @@ pub(crate) fn idle_for_mutation(session: &Session) -> bool {
 
 fn delete(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
     require_admin()?;
-    if !ctx.session.op.may_start() {
+    if !idle_for_mutation(ctx.session) {
         return Err(EBUSY);
     }
     let request: Delete = UserSlice::new(user, core::mem::size_of::<Delete>())
@@ -1293,7 +1425,7 @@ fn delete(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
 
 fn delete_all(ctx: &mut Context<'_>) -> Result<Handled> {
     require_admin()?;
-    if !ctx.session.op.may_start() {
+    if !idle_for_mutation(ctx.session) {
         return Err(EBUSY);
     }
 
@@ -1336,6 +1468,194 @@ pub(crate) fn release(session: &mut Session) {
     session.reset();
 }
 
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_verify_start)]
+mod verify_start_tests {
+    use super::*;
+
+    fn account_req(uid: u32, nonce_byte: u8) -> VerifyStart {
+        VerifyStart {
+            flags: VERIFY_ACCOUNT,
+            account_uid: uid,
+            nonce: [nonce_byte; NONCE_LEN],
+        }
+    }
+
+    fn default_req(nonce_byte: u8) -> VerifyStart {
+        VerifyStart {
+            flags: 0,
+            account_uid: 0,
+            nonce: [nonce_byte; NONCE_LEN],
+        }
+    }
+
+    fn make_ctx<'a>(session: &'a mut Session, index: &'a IdentityIndex) -> Context<'a> {
+        Context {
+            session,
+            index,
+            sensor_present: true,
+            live_identity_count: Some(1),
+            verify_account: true,
+            account_identities: &[],
+        }
+    }
+
+    #[test]
+    fn verify_start_clears_stale_unseen_after_cancel() {
+        let mut session = Session::new();
+        let index = IdentityIndex::new();
+        assert!(open(&mut session).is_ok());
+
+        let mut ctx = make_ctx(&mut session, &index);
+        let started = verify_start_request(&mut ctx, &account_req(1000, 1));
+        assert!(started.is_ok());
+        assert!(!ctx.session.ready());
+
+        // Cancel sets terminal + unseen = true; caller restarts without polling.
+        assert!(cancel(&mut ctx).is_ok());
+        assert!(ctx.session.ready());
+        let epoch = ctx.session.worker_epoch.unwrap();
+        worker_stopped(ctx.session, epoch);
+
+        let restarted = verify_start_request(&mut ctx, &account_req(1000, 2));
+        assert!(restarted.is_ok());
+        assert!(!ctx.session.ready());
+        let (poll, _) = verify_poll_report(ctx.session).unwrap();
+        assert_eq!(poll.state as u32, State::Pending as u32);
+    }
+
+    #[test]
+    fn verify_start_clears_stale_unseen_after_empty_index() {
+        let mut session = Session::new();
+        let index = IdentityIndex::new();
+        assert!(open(&mut session).is_ok());
+
+        let mut ctx = make_ctx(&mut session, &index);
+        // Empty index completes immediately with NoMatch and unseen = true.
+        let h = verify_start_request(&mut ctx, &default_req(1)).unwrap();
+        assert!(h.wake);
+        assert!(!h.start_verify);
+        assert!(ctx.session.ready());
+
+        // Starting an account verify without polling must clear stale unseen.
+        let h2 = verify_start_request(&mut ctx, &account_req(1000, 2)).unwrap();
+        assert!(h2.start_verify);
+        assert!(!ctx.session.ready());
+        let (poll, _) = verify_poll_report(ctx.session).unwrap();
+        assert_eq!(poll.state as u32, State::Pending as u32);
+    }
+
+    #[test]
+    fn verify_start_clears_stale_unseen_after_suspend_abort() {
+        let mut session = Session::new();
+        let index = IdentityIndex::new();
+        assert!(open(&mut session).is_ok());
+
+        let mut ctx = make_ctx(&mut session, &index);
+        assert!(verify_start_request(&mut ctx, &account_req(1000, 1)).is_ok());
+        let epoch = ctx.session.worker_epoch.unwrap();
+        assert!(abort_capture(ctx.session));
+        assert!(ctx.session.ready());
+        worker_stopped(ctx.session, epoch);
+
+        assert!(verify_start_request(&mut ctx, &account_req(1000, 2)).is_ok());
+        assert!(!ctx.session.ready());
+        let (poll, _) = verify_poll_report(ctx.session).unwrap();
+        assert_eq!(poll.state as u32, State::Pending as u32);
+    }
+
+    #[test]
+    fn verify_start_clears_stale_unseen_after_finish_and_guidance_reports_progress() {
+        let mut session = Session::new();
+        let index = IdentityIndex::new();
+        assert!(open(&mut session).is_ok());
+
+        let mut ctx = make_ctx(&mut session, &index);
+        assert!(verify_start_request(&mut ctx, &account_req(1000, 1)).is_ok());
+        let epoch = ctx.session.worker_epoch.unwrap();
+        assert!(verify_finish(ctx.session, epoch, VerifyOutcome::NoMatch, [0u8; TOKEN_LEN]));
+        assert!(ctx.session.ready());
+        worker_stopped(ctx.session, epoch);
+
+        // Restart without polling: must start Pending with ready() == false.
+        assert!(verify_start_request(&mut ctx, &account_req(1000, 2)).is_ok());
+        assert!(!ctx.session.ready());
+        let (poll, _) = verify_poll_report(ctx.session).unwrap();
+        assert_eq!(poll.state as u32, State::Pending as u32);
+
+        // Genuine sensor guidance during the new capture transitions to Progress.
+        let epoch2 = ctx.session.worker_epoch.unwrap();
+        assert!(capture_guide(ctx.session, epoch2, Guidance::Lift));
+        assert!(ctx.session.ready());
+        let (poll2, _) = verify_poll_report(ctx.session).unwrap();
+        assert_eq!(poll2.state as u32, State::Progress as u32);
+    }
+
+    #[test]
+    fn result_token_wipe_zeroes_secret_fields() {
+        let evidence = MatchEvidence::from_enclave_reply([0xab; UUID_LEN]);
+        let mut token = ResultToken::mint(&evidence, &[0xcd; NONCE_LEN], [0xef; TOKEN_LEN]);
+        assert_eq!(token.bytes, [0xef; TOKEN_LEN]);
+        token.wipe();
+        assert_eq!(token.bytes, [0u8; TOKEN_LEN]);
+        assert_eq!(token.nonce, [0u8; NONCE_LEN]);
+        assert_eq!(token.identity, [0u8; UUID_LEN]);
+    }
+
+    #[test]
+    fn abort_capture_bumps_generation_and_blocks_stale_worker() {
+        let mut session = Session::new();
+        let index = IdentityIndex::new();
+        assert!(open(&mut session).is_ok());
+
+        let mut ctx = make_ctx(&mut session, &index);
+        assert!(verify_start_request(&mut ctx, &account_req(1000, 7)).is_ok());
+        let epoch = ctx.session.worker_epoch.unwrap();
+        assert!(worker_is_current(ctx.session, epoch));
+
+        assert!(abort_capture(ctx.session));
+        assert_eq!(ctx.session.generation, epoch.saturating_add(1));
+        assert!(!worker_is_current(ctx.session, epoch));
+        assert!(!capture_is_live(ctx.session, epoch));
+        assert!(!capture_guide(ctx.session, epoch, Guidance::Lift));
+        assert!(!verify_finish(
+            ctx.session,
+            epoch,
+            VerifyOutcome::Matched(MatchEvidence::from_enclave_reply([0x33; UUID_LEN])),
+            [0x44; TOKEN_LEN],
+        ));
+        assert!(ctx.session.token.is_none());
+
+        worker_stopped(ctx.session, epoch);
+        assert!(ctx.session.worker_epoch.is_none());
+    }
+
+    #[test]
+    fn delete_and_delete_all_refuse_active_worker_epoch() {
+        let mut session = Session::new();
+        let index = IdentityIndex::new();
+        assert!(open(&mut session).is_ok());
+
+        let mut ctx = make_ctx(&mut session, &index);
+        assert!(verify_start_request(&mut ctx, &account_req(1000, 9)).is_ok());
+        let epoch = ctx.session.worker_epoch.unwrap();
+
+        // After cancel or suspend abort, op.may_start() is true while the old
+        // worker epoch is still stopping; mutations must fail with EBUSY.
+        assert!(abort_capture(ctx.session));
+        assert!(ctx.session.op.may_start());
+        assert!(ctx.session.worker_epoch.is_some());
+        assert!(!idle_for_mutation(ctx.session));
+        assert_eq!(delete(&mut ctx, UserPtr::from_addr(0)).err(), Some(EBUSY));
+        assert_eq!(delete_all(&mut ctx).err(), Some(EBUSY));
+
+        worker_stopped(ctx.session, epoch);
+        assert!(idle_for_mutation(ctx.session));
+        assert!(delete_all(&mut ctx).is_ok());
+    }
+}
+
 /// KUnit hooks for `sep_ioctl_test.c`: a `/dev/sep-bio` session driven
 /// through [`ioctl`] from real user memory, with no sensor or enclave.
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
@@ -1346,7 +1666,7 @@ pub(crate) struct KunitBio {
 
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[no_mangle]
-pub extern "C" fn sep_kunit_bio_new() -> *mut c_void {
+pub(crate) extern "C" fn sep_kunit_bio_new() -> *mut c_void {
     match KBox::new(KunitBio { session: Session::new(), index: IdentityIndex::new() }, GFP_KERNEL) {
         Ok(b) => KBox::into_raw(b).cast(),
         Err(_) => core::ptr::null_mut(),
@@ -1357,7 +1677,11 @@ pub extern "C" fn sep_kunit_bio_new() -> *mut c_void {
 /// `bio` comes from [`sep_kunit_bio_new`] and is not yet freed.
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[no_mangle]
-pub unsafe extern "C" fn sep_kunit_bio_ioctl(bio: *mut c_void, cmd: c_uint, arg: c_ulong) -> c_long {
+pub(crate) unsafe extern "C" fn sep_kunit_bio_ioctl(
+    bio: *mut c_void,
+    cmd: c_uint,
+    arg: c_ulong,
+) -> c_long {
     // SAFETY: per the contract above.
     let bio = unsafe { &mut *bio.cast::<KunitBio>() };
     let mut ctx = Context {
@@ -1365,6 +1689,8 @@ pub unsafe extern "C" fn sep_kunit_bio_ioctl(bio: *mut c_void, cmd: c_uint, arg:
         index: &bio.index,
         sensor_present: true,
         live_identity_count: Some(0),
+        verify_account: true,
+        account_identities: &[],
     };
     match ioctl(&mut ctx, cmd, arg as usize) {
         Ok(h) => h.ret as c_long,
@@ -1378,7 +1704,7 @@ pub unsafe extern "C" fn sep_kunit_bio_ioctl(bio: *mut c_void, cmd: c_uint, arg:
 /// As for [`sep_kunit_bio_ioctl`].
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[no_mangle]
-pub unsafe extern "C" fn sep_kunit_bio_worker_stopped(bio: *mut c_void) {
+pub(crate) unsafe extern "C" fn sep_kunit_bio_worker_stopped(bio: *mut c_void) {
     // SAFETY: per the contract above.
     let bio = unsafe { &mut *bio.cast::<KunitBio>() };
     if let Some(epoch) = bio.session.worker_epoch {
@@ -1390,7 +1716,7 @@ pub unsafe extern "C" fn sep_kunit_bio_worker_stopped(bio: *mut c_void) {
 /// As for [`sep_kunit_bio_ioctl`]; `bio` is not used again.
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[no_mangle]
-pub unsafe extern "C" fn sep_kunit_bio_free(bio: *mut c_void) {
+pub(crate) unsafe extern "C" fn sep_kunit_bio_free(bio: *mut c_void) {
     if !bio.is_null() {
         // SAFETY: per the contract above, `bio` came from `KBox::into_raw`.
         drop(unsafe { KBox::from_raw(bio.cast::<KunitBio>()) });
@@ -1399,7 +1725,7 @@ pub unsafe extern "C" fn sep_kunit_bio_free(bio: *mut c_void) {
 
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[no_mangle]
-pub extern "C" fn sep_kunit_rearm_read(arg: c_ulong) -> c_int {
+pub(crate) extern "C" fn sep_kunit_rearm_read(arg: c_ulong) -> c_int {
     match read_rearm(arg as usize) {
         Ok(_) => 0,
         Err(e) => e.to_errno(),

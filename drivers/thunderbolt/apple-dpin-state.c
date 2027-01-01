@@ -15,6 +15,24 @@ const struct apple_dpin_policy apple_dpin_m1 = {
 	.host_policy = TB_HOST_DP_NOTIFY,
 };
 
+/*
+ * M1 Pro/Max (T6000/T6001/T6002): the M1 flow. Both DP IN streams of a host
+ * router feed one ATC PHY and need one link rate, as on the M4: with two
+ * displays behind a dock, a second stream trained at HBR next to an HBR2 one
+ * leaves the first display black with DPTX FIFO errors. A tunnel alone gets
+ * up to HBR3, two get HBR2 and give up lanes rather than rate
+ * (TB_HOST_DP_SHARED_RATE). Two never share HBR3 (no TB_HOST_DP_SHARED_HBR3):
+ * with a 2-lane DP OUT behind the dock, its DCPs train the re-paired streams
+ * at HBR3 and HBR2, the second display black with DPTX FIFO errors as above.
+ */
+const struct apple_dpin_policy apple_dpin_m1_shared_rate = {
+	.flow = APPLE_DPIN_CHANGED,
+	.capacity_retry = true,
+	.setup_irqs = true,
+	.defer_new_bringup = true,
+	.host_policy = TB_HOST_DP_NOTIFY | TB_HOST_DP_SHARED_RATE,
+};
+
 const struct apple_dpin_policy apple_dpin_m2 = {
 	.flow = APPLE_DPIN_PRE_POST,
 	/* Capacity retry remains disabled pending M2 hardware qualification. */
@@ -39,13 +57,16 @@ const struct apple_dpin_policy apple_dpin_m3 = {
  * gated on HPD. The DP IN interrupts are not set up (nothing handles them),
  * and a tunnel that DCP never activated is torn down without touching the
  * block at all. Both DP IN streams of an ATC PHY need one link rate: a
- * tunnel alone gets up to HBR3, two get HBR2 (TB_HOST_DP_SHARED_RATE).
+ * tunnel alone gets up to HBR3, two get HBR2 (TB_HOST_DP_SHARED_RATE), or
+ * HBR3 x2 each when one DP OUT is capped at 2 lanes and both take HBR3
+ * (TB_HOST_DP_SHARED_HBR3).
  */
 const struct apple_dpin_policy apple_dpin_m4 = {
 	.flow = APPLE_DPIN_CHANGED,
 	.capacity_retry = true,
 	.defer_new_bringup = true,
-	.host_policy = TB_HOST_DP_NOTIFY | TB_HOST_DP_SHARED_RATE,
+	.host_policy = TB_HOST_DP_NOTIFY | TB_HOST_DP_SHARED_RATE |
+		       TB_HOST_DP_SHARED_HBR3,
 	.lazy_idle = true,
 };
 

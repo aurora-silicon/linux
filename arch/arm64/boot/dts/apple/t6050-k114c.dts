@@ -61,6 +61,7 @@
  */
 #include "t6050-k114-k116-usb.dtsi"
 #include "t6050-k114-usb.dtsi"
+#include "t6050-macbook-pro-14-rx-top.dtsi"
 
 /*
  * The touchscreen (kiwi). It sequences its own power: power method 2 with
@@ -102,3 +103,10 @@
 	touchscreen-y-mm = <199>;
 	status = "okay";
 };
+
+/* The PMP, with its values from the boot loader */
+#include "t6050-pmp.dtsi"
+
+#include "t6050-max-pmp-tunables.dtsi"
+
+#include "t6050-laptop-wake-reasons.dtsi"

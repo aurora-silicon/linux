@@ -11,6 +11,7 @@
 #include <linux/irq.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/suspend.h>
 #include <linux/usb.h>
 #include <linux/usb/hcd.h>
 #include <linux/bitfield.h>
@@ -99,8 +100,11 @@ static int dwc3_xhci_plat_resume_quirk(struct usb_hcd *hcd)
 	struct platform_device *pdev = to_platform_device(hcd->self.controller);
 	struct dwc3 *dwc = dev_get_drvdata(pdev->dev.parent);
 
-	if (!usb_hcd_is_primary_hcd(hcd) || !dwc->glue_ops || !dwc->glue_ops->pre_host_resume)
+	if (!usb_hcd_is_primary_hcd(hcd))
 		return 0;
+	if (!dwc->glue_ops || !dwc->glue_ops->pre_host_resume)
+		return pm_resume_via_firmware() &&
+		       of_device_is_compatible(dwc->dev->of_node, "apple,t8152-dwc3") ? 1 : 0;
 
 	return dwc->glue_ops->pre_host_resume(dwc);
 }
@@ -211,6 +215,9 @@ VISIBLE_IF_KUNIT unsigned int dwc3_host_xhci_properties(const struct dwc3 *dwc,
 	if (dwc->xhci_run_in_s2idle)
 		props[prop_idx++] = PROPERTY_ENTRY_BOOL("xhci-run-in-s2idle");
 
+	if (dwc->usb3_hub_no_u1)
+		props[prop_idx++] = PROPERTY_ENTRY_BOOL("xhci-usb3-hub-no-u1");
+
 	return prop_idx;
 }
 EXPORT_SYMBOL_IF_KUNIT(dwc3_host_xhci_properties);
@@ -283,12 +290,16 @@ int dwc3_host_init(struct dwc3 *dwc)
 	return 0;
 err:
 	platform_device_put(xhci);
+	dwc->xhci = NULL;
 	return ret;
 }
 EXPORT_SYMBOL_GPL(dwc3_host_init);
 
 void dwc3_host_exit(struct dwc3 *dwc)
 {
+	if (!dwc->xhci)
+		return;
+
 	if (dwc->sys_wakeup)
 		device_init_wakeup(&dwc->xhci->dev, false);
 

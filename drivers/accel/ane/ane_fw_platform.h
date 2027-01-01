@@ -67,7 +67,6 @@ struct ane_fw_platform {
 	u16 chip_family;
 	u16 ane_type;
 	u8 hwx_subtype;
-	u8 task_generation;
 	u8 interrupt_count;
 	enum ane_fw_irq_role irq_role;
 	enum ane_fw_owner owner;
@@ -116,14 +115,9 @@ struct ane_fw_platform {
 	bool dart_reattach;
 	u64 preload_dva[2];
 	u64 preload_size[2];
-	u16 stream_mask;
-	/* Boot qualification is platform-specific, never implied by generation. */
-	bool boot_qualified;
-	bool firmware_preloaded;
-	bool safe_reset;
 	/*
 	 * Require /chosen/apple,ane-cold-boot raw-boot evidence in preflight
-	 * before registering the driver or acquiring ANE power (T6030: an EL1
+	 * before registering the driver or acquiring ANE power (T603x: an EL1
 	 * handoff can populate preload reservations and IOVAs without cold-boot
 	 * ownership).
 	 */
@@ -156,14 +150,22 @@ struct ane_fw_platform {
 	 */
 	const char *pmp_report;
 	/*
-	 * Staged (H17) backend: the power state words in the "pmgr" window
+	 * Staged (H17/H18) backend: the power state words in the "pmgr" window
 	 * (ANE_SYS, which genpd owns, then the CPU and the sub-block, which the
-	 * backend switches), the ANE DART compatible and revision, the DAPF
-	 * record count and the pinned TEXT digest.
+	 * backend switches), the ANE DART compatible, revision and count (0
+	 * means three), whether host-side CE bring-up is absent (H18 firmware
+	 * initializes IPCE itself), the push-telemetry register offset (0 means
+	 * 0x196c000), the DAPF record count and the pinned TEXT digest.
 	 */
 	u32 pmgr_sys, pmgr_cpu, pmgr_subblock;
 	const char *dart_compatible;
 	u16 dart_revision;
+	u8 dart_count;
+	bool no_ce;
+	bool cpu_with_sys;
+	bool postoffice_mbox;
+	u32 cold_status;
+	u32 telemetry_offset;
 	u8 dapf_count;
 	const u8 *text_pin;
 	/* H16: an aux-3 window, which the build's XL tunables go to. */
@@ -192,6 +194,21 @@ struct ane_fw_platform {
 	const char *build_name;
 };
 
+static inline unsigned int ane_fw_dart_count(const struct ane_fw_platform *soc)
+{
+	return soc->dart_count ?: 3;
+}
+
+static inline u32 ane_fw_cold_status(const struct ane_fw_platform *soc)
+{
+	return soc->cold_status ?: 0x6a;
+}
+
+static inline u32 ane_fw_telemetry_offset(const struct ane_fw_platform *soc)
+{
+	return soc->telemetry_offset ?: 0x196c000;
+}
+
 static inline u32 ane_fw_bridge_op_apply(u32 current_val,
 					 const struct ane_fw_bridge_op *op)
 {
@@ -214,6 +231,19 @@ ane_fw_preload_ranges_valid(const struct ane_fw_platform *soc, const u64 phys[2]
 			return false;
 	}
 	return end[0] <= phys[1] || end[1] <= phys[0];
+}
+
+static inline bool
+ane_fw_preload_layout_matches(const struct ane_fw_platform *soc,
+			      const u64 phys[2], const u64 size[2],
+			      const u64 dva[2])
+{
+	const struct ane_fw_platform *build;
+
+	for (build = soc; build; build = build->next_build)
+		if (ane_fw_preload_ranges_valid(build, phys, size, dva))
+			return true;
+	return false;
 }
 
 /*
@@ -243,7 +273,7 @@ ane_fw_sleep_path(const struct ane_fw_platform *platform)
 }
 
 extern const struct ane_fw_platform ane_h16_platform, ane_h17_platform, ane_t6050_platform,
-				    ane_t8142_platform;
+				    ane_t8142_platform, ane_t8152_platform;
 extern const struct ane_fw_platform ane_t8122_platform;
 extern const struct ane_fw_platform ane_t6030_platform, ane_t6031_platform;
 extern const struct ane_fw_platform ane_t8112_platform;
@@ -261,7 +291,8 @@ int ane_fw_platform_runtime_resume(struct device *dev);
 int ane_fw_preload_range(struct device_node *np, unsigned int index, u64 *phys, u64 *size);
 const struct ane_fw_platform *ane_fw_platform_build(struct device_node *np,
 						    const struct ane_fw_platform *soc);
-bool ane_fw_preload_handoff(struct device_node *np);
+bool ane_fw_preload_handoff(struct device_node *np,
+			    const struct ane_fw_platform *soc);
 int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_platform *soc);
 void ane_h16_backend_remove(struct platform_device *pdev);
 int ane_h16_backend_suspend(struct device *dev);

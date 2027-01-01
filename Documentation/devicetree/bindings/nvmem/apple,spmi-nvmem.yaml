@@ -25,8 +25,11 @@ properties:
           - apple,maverick-pmic
           - apple,mirabeau-pmic
           - apple,monaco-pmic
+          - apple,portier-pmic
+          - apple,sebring-pmic
           - apple,sera-pmic
           - apple,simetra-pmic
+          - apple,spitfire-pmic
           - apple,stowe-pmic
           - apple,vale-pmic
           - apple,woodcote-pmic
@@ -43,7 +46,7 @@ properties:
     $ref: /schemas/power/supply/apple,battery-monitor.yaml#
 
   rtc:
-    $ref: /schemas/rtc/apple,j700-pmu-rtc.yaml#
+    $ref: /schemas/rtc/apple,t8140-pmu-rtc.yaml#
 
 required:
   - compatible

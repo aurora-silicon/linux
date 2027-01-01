@@ -123,6 +123,15 @@ enum v4l2_colorfx {
 #define V4L2_CID_USER_MEYE_BASE			(V4L2_CID_USER_BASE + 0x1000)
 #endif
 
+/*
+ * The base for the vim2m driver controls.
+ * We reserve 16 controls for this driver.
+ * The vim2m control range clashed with the meye control range, which was not
+ * intended, but since the meye driver has been removed, we can just keep the
+ * vim2m control range.
+ */
+#define V4L2_CID_USER_VIM2M_BASE		(V4L2_CID_USER_BASE + 0x1000)
+
 /* The base for the bttv driver controls.
  * We reserve 32 controls for this driver. */
 #define V4L2_CID_USER_BTTV_BASE			(V4L2_CID_USER_BASE + 0x1010)
@@ -251,6 +260,23 @@ enum v4l2_colorfx {
 #define V4L2_CID_APPLE_AVD_AV1_REF_REUSE	(V4L2_CID_USER_APPLE_AVD_BASE + 0)
 
 /*
+ * Read only, AV1, always 1: the decoder takes every state a picture inherits
+ * from its references (pixels, frame size, frame type and order hints, the
+ * motion field, the CDFs of the primary reference and the previous segment
+ * ids) from the CAPTURE buffers that reference_frame_ts names, through
+ * ref_frame_idx and primary_ref_frame. Each picture stores that state with
+ * its own CAPTURE buffer for any refresh_frame_flags, and the driver never
+ * reads refresh_frame_flags. Userspace that does not know a picture's
+ * refresh_frame_flags when it queues the picture (its API does not carry
+ * the value) may set it to 0; reference_frame_ts, ref_frame_idx,
+ * primary_ref_frame and order_hints must still be exact. Loop filter
+ * deltas, segmentation features and global motion stay resolved by the
+ * userspace parser. Without this control, refresh_frame_flags must be the
+ * coded value.
+ */
+#define V4L2_CID_APPLE_AVD_AV1_REFRESH_UNUSED	(V4L2_CID_USER_APPLE_AVD_BASE + 1)
+
+/*
  * The base for the Apple ISP camera driver controls.
  * We reserve 16 controls for this driver.
  */
@@ -261,6 +287,18 @@ enum v4l2_colorfx {
  * exposure weighs them. On by default. Takes effect when a stream starts.
  */
 #define V4L2_CID_APPLE_ISP_FACE_DETECTION	(V4L2_CID_USER_APPLE_ISP_BASE + 0)
+
+/*
+ * The base for the ST DCMIPP driver controls.
+ * We reserve 16 controls for this driver
+ */
+#define V4L2_CID_USER_DCMIPP_BASE		(V4L2_CID_USER_BASE + 0x1240)
+
+/*
+ * The base for IT6625/IT6626 driver controls.
+ * We reserve 16 controls for this driver.
+ */
+#define V4L2_CID_USER_IT6625_BASE		(V4L2_CID_USER_BASE + 0x1250)
 
 /* MPEG-class control IDs */
 /* The MPEG controls are applicable to all codec controls

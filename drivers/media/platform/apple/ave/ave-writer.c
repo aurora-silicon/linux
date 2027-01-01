@@ -559,7 +559,15 @@ static void ave_start_put8(u8 *cmd, u32 off, u8 val)
 #define AVE_HEVC_VUI_COLOUR_PRIMARIES		0x20	/* u32 */
 #define AVE_HEVC_VUI_TRANSFER_CHAR		0x24	/* u32 */
 #define AVE_HEVC_VUI_MATRIX_COEFFS		0x28	/* u32 */
-#define AVE_HEVC_VUI_VIDEO_FORMAT_UNSPECIFIED	5
+/* H.264 SPS VUI fields relative to l->h264_vui (ITU-T H.264 Annex E, 6070). */
+#define AVE_H264_VUI_VIDEO_SIGNAL_PRESENT	0x03	/* u8 */
+#define AVE_H264_VUI_VIDEO_FORMAT		0x04	/* u32 */
+#define AVE_H264_VUI_FULL_RANGE			0x08	/* u32 */
+#define AVE_H264_VUI_COLOUR_DESC_PRESENT	0x0c	/* u8 */
+#define AVE_H264_VUI_COLOUR_PRIMARIES		0x10	/* u32 */
+#define AVE_H264_VUI_TRANSFER_CHAR		0x14	/* u32 */
+#define AVE_H264_VUI_MATRIX_COEFFS		0x18	/* u32 */
+#define AVE_VUI_VIDEO_FORMAT_UNSPECIFIED	5
 
 /* HEVC Start constants (H.265 A.3 and 7.4.3.2). */
 #define AVE_6070_HEVC_INPUT_CHROMA_FROM_SPS 16 /* bits [4:2] = 4: use SPS format */
@@ -889,7 +897,14 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->max_b,
 			p->bframes ? (fw->kind == AVE_LAYOUT_6070 ? 1 : 3) : 0);
 	ave_start_put32(cmd, l->ref_depth, p->bframes ? 3 : 1);
-	ave_start_put32(cmd, l->idr_interval, p->gop);
+	/*
+	 * At the 11-bit POC wrap, low-delay HEVC on the 26A428 layout
+	 * selects SPS reference set zero despite signalling no sets.
+	 * Start a new GOP before that slice can be emitted.
+	 */
+	ave_start_put32(cmd, l->idr_interval,
+			fw->counted && hevc && !p->bframes ?
+				min_t(u32, p->gop, 2048) : p->gop);
 
 	/* Picture size class, which is also the throughput mode */
 	ave_start_put32(cmd, l->size_class,
@@ -972,7 +987,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 			put_unaligned_le16(p->refs - 1, cmd + l->max_refs_copy);
 			ave_put32(cmd, l->mb_size,
 				  ((p->ch / 16 - 1) << 16) | (p->cw / 16 - 1));
-			cmd[l->mb_height] = p->ch / 16;
+			ave_put16(cmd, l->mb_height, p->ch / 16);
 			cmd[l->mb_height + 2] = 1;
 			cmd[l->mb_height + 3] = 1;
 			cmd[l->crop_copy] = crop;
@@ -997,7 +1012,22 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 		ave_start_put32(cmd, l->h264_frame_only, 1);
 		ave_start_put32(cmd, l->h264_direct, 1);
 		ave_start_put8(cmd, l->h264_vui,
-			       fw->kind == AVE_LAYOUT_6070 && p->bframes);
+			       fw->kind == AVE_LAYOUT_6070 &&
+			       (p->bframes || p->vui_color));
+		if (fw->kind == AVE_LAYOUT_6070 && l->h264_vui && p->vui_color) {
+			cmd[l->h264_vui + AVE_H264_VUI_VIDEO_SIGNAL_PRESENT] = 1;
+			ave_put32(cmd, l->h264_vui + AVE_H264_VUI_VIDEO_FORMAT,
+				  AVE_VUI_VIDEO_FORMAT_UNSPECIFIED);
+			ave_put32(cmd, l->h264_vui + AVE_H264_VUI_FULL_RANGE,
+				  p->vui_full_range);
+			cmd[l->h264_vui + AVE_H264_VUI_COLOUR_DESC_PRESENT] = 1;
+			ave_put32(cmd, l->h264_vui + AVE_H264_VUI_COLOUR_PRIMARIES,
+				  p->vui_primaries);
+			ave_put32(cmd, l->h264_vui + AVE_H264_VUI_TRANSFER_CHAR,
+				  p->vui_transfer);
+			ave_put32(cmd, l->h264_vui + AVE_H264_VUI_MATRIX_COEFFS,
+				  p->vui_matrix);
+		}
 		/*
 		 * Reordered streams publish bitstream_restriction (E.2.1): one
 		 * reordered picture, two decoded pictures buffered, and no motion
@@ -1067,6 +1097,12 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->hevc_rc_270c, 2);
 	ave_start_put32(cmd, l->hevc_rc_9604, cq ? 2 : 0);
 	ave_start_put32(cmd, l->hevc_rc_9608, cq ? 0 : 0x10000);
+	/*
+	 * PPS diff_cu_qp_delta_depth: keep the 8x8 quantization-group
+	 * granularity when Gen 19 widens the HEVC CTB from 32x32 (log2=5,
+	 * depth=2) to 64x64 (log2=6, depth=3).
+	 */
+	ave_start_put32(cmd, l->hevc_rc_960c, p->gen19 ? 3 : 2);
 	ave_start_put32(cmd, l->hevc_level_a,
 			fw->kind == AVE_LAYOUT_6070 ? ave_hevc_level_idc(p->level) :
 							 p->level);
@@ -1135,7 +1171,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 		cmd[l->hevc_vui + AVE_HEVC_VUI_PRESENT] = 1;
 		cmd[l->hevc_vui + AVE_HEVC_VUI_VIDEO_SIGNAL_PRESENT] = 1;
 		ave_put32(cmd, l->hevc_vui + AVE_HEVC_VUI_VIDEO_FORMAT,
-			  AVE_HEVC_VUI_VIDEO_FORMAT_UNSPECIFIED);
+			  AVE_VUI_VIDEO_FORMAT_UNSPECIFIED);
 		ave_put32(cmd, l->hevc_vui + AVE_HEVC_VUI_FULL_RANGE,
 			  p->vui_full_range);
 		cmd[l->hevc_vui + AVE_HEVC_VUI_COLOUR_DESC_PRESENT] = 1;
@@ -1209,9 +1245,9 @@ static u32 ave_live_rate(const struct ave_ctx *ctx, u32 rate)
 	return ave_scale_rate(rate, p->fps_int, fps_num, fps_den);
 }
 
-int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
-		      unsigned int slot, dma_addr_t input, u32 bitrate,
-		      bool force_key, bool last)
+int ave_build_process_planes(struct ave_ctx *ctx, u8 *cmd, size_t len,
+			     unsigned int slot, dma_addr_t y, dma_addr_t uv,
+			     u32 bitrate, bool force_key, bool last)
 {
 	struct ave_session *sess = ctx->sess;
 	const struct ave_params *p = &sess->p;
@@ -1220,7 +1256,8 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
 	struct ave_slot *s;
 	struct ave_6070_avc_recon_layout recon;
 	struct ave_6070_picture pic = { };
-	dma_addr_t y = input;
+	u32 uv_stride = p->uv_stride ?: p->stride;
+	dma_addr_t uv_addr = uv ?: y + (u64)p->stride * p->height;
 	u64 pts;
 
 	if (!fw->encode_ready)
@@ -1233,7 +1270,7 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
 		return -EOPNOTSUPP;
 	s = &sess->slot[slot];
 	if (fw->kind == AVE_LAYOUT_6070 &&
-	    (!IS_ALIGNED(input, SZ_16K) || ave_6070_check_buf(&s->coded) ||
+	    (!IS_ALIGNED(y, SZ_16K) || ave_6070_check_buf(&s->coded) ||
 	     ave_6070_check_buf(&s->meta) || ave_6070_check_buf(&s->aux) ||
 	     (l->retained_count && !sess->codec_state)))
 		return -EINVAL;
@@ -1318,17 +1355,17 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
 	}
 	ave_write_header(ctx, cmd, AVE_OP_PROCESS, fw->process_subtype + slot,
 			 0, ave_session_arg2(ctx));
-	/* Input picture: NV12, chroma right after p->height luma lines. */
+	/* Input picture: NV12/P010 (1-plane or 2-plane NV12M/P010M). */
 	ave_put64(cmd, l->y, y);
 	ave_put32(cmd, l->y + 8,
 		  fw->kind == AVE_LAYOUT_6070 ? p->stride : p->stride * p->height);
 	ave_put32(cmd, l->y + 12,
 		  fw->kind == AVE_LAYOUT_6070 ? 0 : p->stride);
-	ave_put64(cmd, l->uv, y + p->stride * p->height);
+	ave_put64(cmd, l->uv, uv_addr);
 	ave_put32(cmd, l->uv + 8,
-		  fw->kind == AVE_LAYOUT_6070 ? p->stride : p->stride * p->height / 2);
+		  fw->kind == AVE_LAYOUT_6070 ? uv_stride : uv_stride * (p->height / 2));
 	ave_put32(cmd, l->uv + 12,
-		  fw->kind == AVE_LAYOUT_6070 ? 0 : p->stride);
+		  fw->kind == AVE_LAYOUT_6070 ? 0 : uv_stride);
 	ave_put32(cmd, l->in_w, p->width);
 	ave_put32(cmd, l->in_h, p->height);
 	if (l->src_neighbor_data) {
@@ -1445,4 +1482,12 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
 		ave_put32(cmd, l->low_delay,
 			  p->bframes ? 0 : AVE_PROC_LOW_DELAY);
 	return 0;
+}
+
+int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
+		      unsigned int slot, dma_addr_t input, u32 bitrate,
+		      bool force_key, bool last)
+{
+	return ave_build_process_planes(ctx, cmd, len, slot, input, 0, bitrate,
+					force_key, last);
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! Pressure-only backing residency for idle G17 user VMs.
+//! Pressure-only backing residency for idle user VMs with a residency gate.
 //!
 //! This gate protects backing/address preparation as well as accepted jobs.
 //! Its writer never waits for active readers: reclaim skips the VM instead.
@@ -141,10 +141,34 @@ mod feature_tests {
         assert!(gate.needs_slow_enter());
         assert!(matches!(Gate::enter(&gate, || Ok(())), Err(ENOENT)));
     }
+
+    #[test]
+    fn metadata_entry_succeeds_while_lease_held_after_note_evicted() {
+        let gate = Gate::new().unwrap();
+        let active = Gate::enter(&gate, || Ok(())).unwrap();
+
+        gate.note_evicted();
+        assert!(gate.needs_slow_enter());
+
+        // Kernel arena mappings may run while a job already holds a residency lease;
+        // metadata entry must proceed without waiting for users == 0 or restoring.
+        let meta = Gate::enter_metadata(&gate).unwrap();
+        assert!(Gate::try_reclaim(&gate).is_none());
+        drop(meta);
+        drop(active);
+
+        let mut restored = 0usize;
+        let _lease = Gate::enter(&gate, || {
+            restored += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(restored, 1);
+    }
 }
 
 fn now_ns() -> u64 {
-    <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64
+    <kernel::time::Monotonic as kernel::time::ClockId>::ktime_get() as u64
 }
 
 #[derive(Default)]
@@ -561,6 +585,41 @@ impl Drop for VmShrinker {
     }
 }
 
+/// Only uncached aliases can use reclaim's direct leaf removal. The private
+/// reservation excludes mapping changes until backing release. The GEM mutex
+/// protects the alias list and must not block a pressure scan.
+fn reclaimable_aliases(
+    _reservation: &gpuvm::PrivateGpuVmGuard<'_, VmInner>,
+    bo: &gpuvm::GpuVmBo<VmInner>,
+) -> bool {
+    use kernel::bindings;
+
+    // SAFETY: The private BO and its GEM object are retained by the linked VAs.
+    let (list, mutex) = unsafe {
+        let raw = bo.as_raw();
+        (
+            &raw const (*raw).list.gpuva,
+            &raw mut (*(*raw).obj).gpuva.lock,
+        )
+    };
+    // SAFETY: This is the initialized GEM GPUVA mutex and holds no Rust data.
+    let Some(_lock) = (unsafe { kernel::sync::Mutex::<()>::from_raw(mutex) }).try_lock() else {
+        return false;
+    };
+    // SAFETY: The mutex protects the list links, and the reservation protects flags.
+    unsafe {
+        let mut node = (*list).next;
+        while node != list.cast_mut() {
+            let va = kernel::container_of!(node, bindings::drm_gpuva, gem.entry);
+            if (*va).flags & GPUVA_CACHED != 0 {
+                return false;
+            }
+            node = (*node).next;
+        }
+    }
+    true
+}
+
 impl Vm {
     pub(crate) fn close_idle_reclaim(&self) {
         if let Some(gate) = self.residency.as_ref() {
@@ -591,6 +650,14 @@ impl Vm {
             .transpose()
     }
 
+    /// Whether this VM has no latched device loss or failed legacy work.
+    fn reclaim_healthy(&self) -> bool {
+        self.lifetime
+            .as_ref()
+            .is_some_and(|lifetime| !lifetime.reclaim_disabled())
+            && self.status.as_ref().is_none_or(|status| status.get() == 0)
+    }
+
     /// The pages reclaim could release now: with `kept`, those of the idle objects userspace
     /// asked to keep resident; without, those of the other idle objects and of every object
     /// whose contents userspace advised away, kept or not.
@@ -598,11 +665,7 @@ impl Vm {
         let Some(gate) = self.residency.as_ref() else {
             return 0;
         };
-        if self
-            .status
-            .as_ref()
-            .is_none_or(|status| status.get() != 0)
-        {
+        if !self.reclaim_healthy() {
             return 0;
         }
         let idle = gate.idle();
@@ -612,7 +675,7 @@ impl Vm {
         let mut pages = 0usize;
         // SAFETY: Counting changes no logical mapping/list. Private BOs share
         // this reservation; linked aliases retain their borrowed BO and GEM.
-        let _ = unsafe { inner.for_each_private_bo(|_, bo| {
+        let _ = unsafe { inner.for_each_private_bo(|inner, bo| {
             let object = bo.obj();
             // Count retained backing on idle VMs, including pages that CPU faults populated
             // after idle reclaim released the table, and purgeable contents even if it did.
@@ -630,7 +693,11 @@ impl Vm {
             } else {
                 idle && object.keep_resident() == kept
             };
-            if object.idle_reclaim_candidate() && counted && releasable {
+            if object.idle_reclaim_candidate()
+                && counted
+                && releasable
+                && reclaimable_aliases(inner, bo)
+            {
                 pages = pages.saturating_add(if advised {
                     object.size() / kernel::page::PAGE_SIZE
                 } else {
@@ -651,28 +718,23 @@ impl Vm {
         let Some(gate) = self.residency.as_ref() else {
             return 0;
         };
-        if self
-            .status
-            .as_ref()
-            .is_none_or(|status| status.get() != 0)
-        {
+        if !self.reclaim_healthy() {
             return 0;
         }
         let Some(mut inner) = self.gpuvm.try_lock_private() else {
             return 0;
         };
         let uat = inner.uat_inner.clone();
-        let Some(shared) = uat.shared.try_lock() else {
-            return 0;
-        };
-        let contexts = shared.contexts_naming_root(inner.ttb(), inner.uat_inner.m4_adopted);
         let mut purged = 0usize;
         // SAFETY: The private reservation excludes binding edits and restoration.
         // Callbacks change PTEs/flags only; all aliases stay linked.
         let _ = unsafe { inner.for_each_private_bo(|inner, bo| {
             if purged >= target { return Ok(false); }
             let object = bo.obj();
-            if !object.idle_reclaim_candidate() || object.madv_locked() <= 0 {
+            if !object.idle_reclaim_candidate()
+                || object.madv_locked() <= 0
+                || !reclaimable_aliases(inner, bo)
+            {
                 return Ok(true);
             }
             {
@@ -689,14 +751,22 @@ impl Vm {
             // the next WILLNEED would report the contents retained. Record the
             // eviction so the gate restores those aliases before the next job.
             let mut mutated = false;
-            let invalidated = inner.invalidate_private_bo_mappings(bo, |inner, start, range| {
-                mutated = true;
-                let end = start.checked_add(range).ok_or(EOVERFLOW)?;
-                let _change = inner.mapping_mutation();
-                inner.page_table.discard_partial_map(start..end)?;
-                inner.tlbi_context_mask(start, range as usize, contexts);
-                Ok(())
-            });
+            let invalidated = {
+                let Some(shared) = uat.shared.try_lock() else {
+                    return Ok(true);
+                };
+                let contexts = shared.contexts_naming_root(inner.ttb(), inner.uat_inner.m4_adopted);
+                let result = inner.invalidate_private_bo_mappings(bo, |inner, start, range| {
+                    mutated = true;
+                    let end = start.checked_add(range).ok_or(EOVERFLOW)?;
+                    let _change = inner.mapping_mutation();
+                    inner.page_table.discard_partial_map(start..end)?;
+                    inner.tlbi_context_mask(start, range as usize, contexts);
+                    Ok(())
+                });
+                drop(shared);
+                result
+            };
             if let Err(error) = invalidated {
                 if mutated {
                     gate.note_evicted();
@@ -717,7 +787,6 @@ impl Vm {
             }
             Ok(purged < target)
         }) };
-        drop(shared);
         drop(inner);
         purged
     }
@@ -738,10 +807,7 @@ impl Vm {
             return purged;
         };
         // Error fences cannot prove firmware ownership ended.
-        if self
-            .status
-            .as_ref()
-            .is_none_or(|status| status.get() != 0)
+        if !self.reclaim_healthy()
             || !self
                 .lifetime
                 .as_ref()
@@ -753,10 +819,6 @@ impl Vm {
             return purged;
         };
         let uat = inner.uat_inner.clone();
-        let Some(shared) = uat.shared.try_lock() else {
-            return purged;
-        };
-        let contexts = shared.contexts_naming_root(inner.ttb(), inner.uat_inner.m4_adopted);
         let mut unpinned = 0usize;
         // Kept objects go in a second pass, when the first left the target unmet.
         for keep_pass in [false, true] {
@@ -767,7 +829,10 @@ impl Vm {
             let _ = unsafe { inner.for_each_private_bo(|inner, bo| {
                 if unpinned >= target { return Ok(false); }
                 let object = bo.obj();
-                if !object.idle_reclaim_candidate() || object.keep_resident() != keep_pass {
+                if !object.idle_reclaim_candidate()
+                    || object.keep_resident() != keep_pass
+                    || !reclaimable_aliases(inner, bo)
+                {
                     return Ok(true);
                 }
                 {
@@ -788,14 +853,24 @@ impl Vm {
                 // been invalidated and their device translations flushed. A
                 // contended cursor or PTE failure retains backing and the touched
                 // INVALIDATED prefix for restoration or a later reclaim attempt.
-                inner.invalidate_private_bo_mappings(bo, |inner, start, range| {
-                    reclaim.mark_changed();
-                    let end = start.checked_add(range).ok_or(EOVERFLOW)?;
-                    let _change = inner.mapping_mutation();
-                    inner.page_table.discard_partial_map(start..end)?;
-                    inner.tlbi_context_mask(start, range as usize, contexts);
-                    Ok(())
-                })?;
+                let invalidated = {
+                    let Some(shared) = uat.shared.try_lock() else {
+                        return Ok(true);
+                    };
+                    let contexts =
+                        shared.contexts_naming_root(inner.ttb(), inner.uat_inner.m4_adopted);
+                    let result = inner.invalidate_private_bo_mappings(bo, |inner, start, range| {
+                        reclaim.mark_changed();
+                        let end = start.checked_add(range).ok_or(EOVERFLOW)?;
+                        let _change = inner.mapping_mutation();
+                        inner.page_table.discard_partial_map(start..end)?;
+                        inner.tlbi_context_mask(start, range as usize, contexts);
+                        Ok(())
+                    });
+                    drop(shared);
+                    result
+                };
+                invalidated?;
                 {
                     let Some(mut segments) = bo.data().segments.try_lock() else {
                         return Ok(true);
@@ -812,7 +887,6 @@ impl Vm {
                 Ok(unpinned < target)
             }) };
         }
-        drop(shared);
         drop(inner);
 
         purged + unpinned
@@ -874,13 +948,13 @@ impl Vm {
                 let end = map.addr.checked_add(map.range).ok_or(EOVERFLOW)?;
                 let _mutation = inner.mapping_mutation();
                 inner.page_table.discard_partial_map(map.addr..end)?;
-                inner.tlbi_contexts_naming_root(map.addr, map.range as usize);
+                inner.tlbi_published_contexts(map.addr, map.range as usize);
                 let prot = map.inner.prot.ok_or(EINVAL)?;
                 if super::is_sparse_tile(map.flags) {
                     // A tile fill has no GEM pages to restore: reinstall it.
                     let _change = inner.mapping_mutation();
                     inner.map_sparse_tile(map.addr..end, prot)?;
-                    inner.tlbi_contexts_naming_root(map.addr, map.range as usize);
+                    inner.tlbi_published_contexts(map.addr, map.range as usize);
                     inner.set_invalidated(map.addr, map.range, false)?;
                     return Ok(());
                 }
@@ -923,7 +997,7 @@ impl Vm {
                 // physical SG segment. Keep the preceding break-before-make
                 // invalidation; the error path clears and flushes the entire
                 // range if any map operation (including a partial one) fails.
-                inner.tlbi_contexts_naming_root(map.addr, map.range as usize);
+                inner.tlbi_published_contexts(map.addr, map.range as usize);
                 inner.set_invalidated(map.addr, map.range, false)?;
 
                 Ok(())
@@ -937,7 +1011,7 @@ impl Vm {
                 let end = map.addr.checked_add(map.range).ok_or(EOVERFLOW)?;
                 let _mutation = inner.mapping_mutation();
                 inner.page_table.discard_partial_map(map.addr..end)?;
-                inner.tlbi_contexts_naming_root(map.addr, map.range as usize);
+                inner.tlbi_published_contexts(map.addr, map.range as usize);
                 return Err(error);
             }
         }

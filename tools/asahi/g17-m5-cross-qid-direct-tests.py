@@ -57,9 +57,10 @@ def ordered_ok(source, *parts):
 def build_c_harness(mutation=None):
     c_src = (G17 / 'sync_input.c').read_text()
     collect_leaf = item(c_src, 'static int collect_leaf(')
+    has_children = item(c_src, 'static bool has_children(')
     collect_fences = item(c_src, 'static int collect_fences(')
     if mutation == 'always-walk-fence':
-        condition = 'dma_fence_is_container(head) || asahi_g17_is_scope(head)'
+        condition = 'dma_fence_is_container(head) || has_children(head)'
         collect_fences = collect_fences.replace(condition, condition + ' || true', 1)
     if mutation == 'no-chain-dedup':
         collect_leaf = collect_leaf.replace(
@@ -91,6 +92,7 @@ struct dma_fence {{
 	int refs;
 	bool container;
 	bool scope;
+	bool barrier;
 }};
 
 struct asahi_g17_fence_leaf {{
@@ -133,11 +135,18 @@ static bool asahi_g17_is_scope(struct dma_fence *f)
 	return f->scope;
 }}
 
+static bool asahi_g17_is_barrier(struct dma_fence *f)
+{{
+	return f->barrier;
+}}
+
+{has_children}
+
 static int collect_container_fences(struct dma_fence *head,
 				    struct asahi_g17_fence_leaf *out, size_t capacity,
 				    bool coalesce_contexts)
 {{
-	assert(head->container || head->scope);
+	assert(head->container || head->scope || head->barrier);
 	assert(out && capacity == 1 && coalesce_contexts);
 	return -EOPNOTSUPP;
 }}
@@ -167,6 +176,9 @@ static void test_plain_fence(void)
 	assert(collect_fences(&fence, &out, 1, true) == -EOPNOTSUPP);
 	fence.container = false;
 	fence.scope = true;
+	assert(collect_fences(&fence, &out, 1, true) == -EOPNOTSUPP);
+	fence.scope = false;
+	fence.barrier = true;
 	assert(collect_fences(&fence, &out, 1, true) == -EOPNOTSUPP);
 }}
 
@@ -282,7 +294,7 @@ def build_rust_harness(mutation=None):
     coalesce_fn = item(sync_rs, 'pub(super) fn coalesce_source(').replace('pub(super) ', 'pub ')
     sources_impl = item(sync_rs, 'impl Sources')
     sources_check_fn = item(sources_impl, 'pub(super) fn check(').replace('pub(super) ', 'pub ')
-    resolve_fn = item(runtime_rs, 'fn resolve_direct_sources(')
+    resolve_fn = item(runtime_rs, "fn resolve_direct_sources<'a>(")
     input_sources_fn = item(backend_rs, 'fn input_sources(')
     compute_direct_fn = item(runtime_rs, 'fn compute_direct(')
     sources_pub_fn = item(runtime_rs, 'fn sources_published(')
@@ -443,16 +455,16 @@ def build_rust_harness(mutation=None):
     host_resolve = resolve_fn
     host_resolve = host_resolve.replace('super::port::Port', 'Port')
     host_resolve = host_resolve.replace('super::sync_input::Sources', 'Sources')
+    host_resolve = host_resolve.replace('super::sync_input::SourceScratch<\'a, super::sync_input::NativeWait>', 'Vec<NativeWait>')
+    host_resolve = host_resolve.replace('super::sync_input::SourceScratch<\'a, super::sync_input::Hold>', 'Vec<Hold>')
     host_resolve = host_resolve.replace('super::dependency::Frontier', 'Frontier')
     host_resolve = host_resolve.replace('super::sync_input::NativeWait', 'NativeWait')
     host_resolve = host_resolve.replace('super::sync_input::Hold', 'Hold')
-    host_resolve = host_resolve.replace('KVec<NativeWait>', 'Vec<NativeWait>')
-    host_resolve = host_resolve.replace('KVec<Hold>', 'Vec<Hold>')
-    host_resolve = host_resolve.replace('KVec::new()', 'Vec::new()')
-    host_resolve = host_resolve.replace('KVec::with_capacity(sources.sources.len(), GFP_KERNEL).ok()?', 'Vec::with_capacity(sources.sources.len())')
-    host_resolve = host_resolve.replace('holds.push(hold, GFP_KERNEL).ok()?;', 'holds.push(hold);')
-    host_resolve = host_resolve.replace('native.push(wait, GFP_KERNEL).ok()?;', 'native.push(wait);')
-    host_resolve = host_resolve.replace('KVec::new()', 'Vec::new()')
+    host_resolve = host_resolve.replace('sources.take_native()', 'Vec::<NativeWait>::with_capacity(sources.sources.len())')
+    host_resolve = host_resolve.replace('sources.take_holds()', 'Vec::with_capacity(sources.sources.len())')
+    host_resolve = host_resolve.replace('sources.take_multi_buf()', 'Vec::with_capacity(4)')
+    host_resolve = host_resolve.replace('holds.push_within_capacity(hold).ok()?;', 'holds.push(hold);')
+    host_resolve = host_resolve.replace('native.push_within_capacity(wait).ok()?;', 'native.push(wait);')
 
     return f'''
 use std::sync::{{Arc, Mutex, atomic::{{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering}}}};

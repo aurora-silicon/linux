@@ -40,8 +40,10 @@ properties:
           - apple,t8152-jpeg-dart
           - apple,t8152-apr-dart
           - apple,t8152-ane-dart
+          - apple,t8152-scaler-dart
           - apple,t8152-disp-isoc-dart
           - apple,t8152-sep-dart
+          - apple,t8152-sio-dart
       - items:
           - const: apple,t8140-ane-dart
           - const: apple,t8140-dart
@@ -161,8 +163,12 @@ properties:
         - description: Last address of a range
     description:
       The address filter the loader programs into the dapf registers, one
-      entry per range. A sleep that reaches the hardware clears it, and the
-      DART writes it back before its consumer's firmware starts again.
+      entry per range. When a "dapf" register window is present, a sleep that
+      reaches the hardware clears it, and the DART writes it back before its
+      consumer's firmware starts again. When no "dapf" register window is
+      present, the driver does not write filter registers and uses the ranges
+      only to identity-map those MMIO windows when narrowing a live bypassed
+      stream into strict translation.
 
   apple,dapf-r20:
     $ref: /schemas/types.yaml#/definitions/uint32-array
@@ -190,6 +196,15 @@ properties:
       left. For a DART that keeps its values through a sleep in which the
       SoC's sleep engine runs its consumer, but whose address filter only
       takes effect once written again.
+
+  apple,keep-live-across-sleep:
+    type: boolean
+    description: >
+      Set when the DART's consumer keeps its power and clock through
+      suspend-to-idle and suspend-to-RAM and continues to issue DMA,
+      as the T6050 USB controllers do. The DART must remain powered and
+      programmed during those transitions. This does not apply to
+      hibernation, which loses the DART state across power-off.
 
   apple,sleep-prepare:
     $ref: /schemas/types.yaml#/definitions/uint32-matrix
@@ -257,10 +272,12 @@ properties:
   apple,gapf-slice:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: >
-      T6050. Offset, a multiple of 4, of this DART's word in the GAPF bank,
-      the sleep controller's gapf region. The word protects the power state
-      of the coprocessor behind the DART; a deep sleep that stops the DART
-      changes it. Set by the boot loader.
+      T6050. Offset in bytes, a multiple of 4, of this DART's word in
+      the GAPF bank on the DART's own die. The sleep controller names
+      this region gapf on die 0 and gapf-die1 on die 1. The same offset
+      on two dies refers to two different words. The word protects the
+      power state of the coprocessor behind the DART. A deep sleep that
+      stops the DART changes it.
 
   apple,gapf-slice-values:
     $ref: /schemas/types.yaml#/definitions/uint32-array
@@ -416,8 +433,10 @@ allOf:
               - apple,t8152-jpeg-dart
               - apple,t8152-apr-dart
               - apple,t8152-ane-dart
+              - apple,t8152-scaler-dart
               - apple,t8152-disp-isoc-dart
               - apple,t8152-sep-dart
+              - apple,t8152-sio-dart
     then:
       description:
         The T8152 Gen3 DARTs in front of the display coprocessors and their
@@ -440,6 +459,9 @@ allOf:
         The T8152 SEP instance uses the same aperture, starts unlocked with
         stream 0 inactive, and initializes stream 0 with four-level 42-bit
         tables for the Secure Enclave shared-memory aperture.
+        The T8152 SIO instance uses the same aperture, starts unlocked with
+        stream 1 inactive, and initializes stream 1 with four-level 42-bit
+        tables for the SIO AES engine.
       properties:
         reg:
           minItems: 2
@@ -470,6 +492,7 @@ allOf:
               - apple,t8152-jpeg-dart
               - apple,t8152-apr-dart
               - apple,t8152-ane-dart
+              - apple,t8152-scaler-dart
     then:
       required:
         - power-domains
@@ -480,7 +503,9 @@ allOf:
       properties:
         compatible:
           contains:
-            const: apple,t8152-sep-dart
+            enum:
+              - apple,t8152-sep-dart
+              - apple,t8152-sio-dart
     then:
       required:
         - apple,dma-range
@@ -507,11 +532,11 @@ examples:
       compatible = "apple,t8103-dart";
       reg = <0x82f80000 0x4000>;
       interrupts = <1 781 4>;
-      #iommu-cells = <1>;
+      #iommu-cells = <5>;
     };
 
     master1 {
-      iommus = <&dart1 0>;
+      iommus = <&dart1 0 0x100 0x0 0x10 0x0>;
     };
 
   - |+

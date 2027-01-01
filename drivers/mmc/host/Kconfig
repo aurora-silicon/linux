@@ -107,6 +107,18 @@ config MMC_SDHCI_UHS2
 
 	  If you have a controller with this feature, say Y or M here.
 
+config MMC_SDHCI_UHS2_KUNIT_TEST
+	bool "KUnit tests for SDHCI UHS-II resume" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && MMC_SDHCI_UHS2 && PM_SLEEP
+	depends on MMC_SDHCI_IO_ACCESSORS
+	select IRQ_SIM
+	default KUNIT_ALL_TESTS
+	help
+	  Test interrupt handling and card detection after system sleep on
+	  UHS-II hosts such as the GL9755. A simulated IRQ and register
+	  callbacks replace the controller and card. Check data error recovery
+	  for UHS-II media and the fallback path for legacy SD cards.
+
 config MMC_SDHCI_PCI_GLI_PWRSEQ_KUNIT_TEST
 	tristate "KUnit tests for GL9755 board power sequencing" if !KUNIT_ALL_TESTS
 	depends on KUNIT
@@ -926,37 +938,6 @@ config MMC_JZ4740
 
 	  If you have a board based on such a SoC and with a SD/MMC slot,
 	  say Y or M here.
-
-config MMC_VUB300
-	tristate "VUB300 USB to SDIO/SD/MMC Host Controller support"
-	depends on USB
-	help
-	  This selects support for Elan Digital Systems' VUB300 chip.
-
-	  The VUB300 is a USB-SDIO Host Controller Interface chip
-	  that enables the host computer to use SDIO/SD/MMC cards
-	  via a USB 2.0 or USB 1.1 host.
-
-	  The VUB300 chip will be found in both physically separate
-	  USB to SDIO/SD/MMC adapters and embedded on some motherboards.
-
-	  The VUB300 chip supports SD and MMC memory cards in addition
-	  to single and multifunction SDIO cards.
-
-	  Some SDIO cards will need a firmware file to be loaded and
-	  sent to VUB300 chip in order to achieve better data throughput.
-	  Download these "Offload Pseudocode" from Elan Digital Systems'
-	  web-site http://www.elandigitalsystems.com/support/downloads.php
-	  and put them in /lib/firmware. Note that without these additional
-	  firmware files the VUB300 chip will still function, but not at
-	  the best obtainable data rate.
-
-	  To compile this mmc host controller driver as a module,
-	  choose M here: the module will be called vub300.
-
-	  If you have a computer with an embedded VUB300 chip
-	  or if you intend connecting a USB adapter based on a
-	  VUB300 chip say Y or M here.
 
 config MMC_USHC
 	tristate "USB SD Host Controller (USHC) support"

@@ -23,10 +23,12 @@ select:
         enum:
           - apple,t6020-dptx-phy
           - apple,t6041-dptx-phy
+          - apple,t6032-dptx-phy
           - apple,t6050-dptx-phy
           - apple,t8112-dptx-phy
           - apple,t8122-dptx-phy
           - apple,t8132-dptx-phy
+          - apple,t8152-dptx-phy
   required:
     - compatible
 
@@ -39,7 +41,14 @@ properties:
               - apple,t8112-dptx-phy
               - apple,t8122-dptx-phy
           - const: apple,dptx-phy
+      - description:
+          T6032, whose low-power DisplayPort PHY is the T8122 one
+        items:
+          - const: apple,t6032-dptx-phy
+          - const: apple,t8122-dptx-phy
+          - const: apple,dptx-phy
       - const: apple,t6050-dptx-phy
+      - const: apple,t8152-dptx-phy
       - items:
           - enum:
               - apple,t6041-dptx-phy
@@ -48,12 +57,18 @@ properties:
 
   reg:
     minItems: 2
-    maxItems: 2
+    maxItems: 4
 
   reg-names:
-    items:
-      - const: core
-      - const: dptx
+    oneOf:
+      - items:
+          - const: core
+          - const: dptx
+      - items:
+          - const: core
+          - const: dptx
+          - const: phy-ps
+          - const: phy-psd
 
   power-domains:
     maxItems: 1
@@ -69,6 +84,17 @@ properties:
     description:
       The display crossbar's upstream-facing endpoint that feeds this PHY.
 
+  apple,tunable-phy:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: Register offset within the dptx block
+        - description: Bitmask to clear before applying value
+        - description: Value bits to write
+    description:
+      Per-register PHY tuning tuples (offset, mask, value) from the ADT
+      lpdptx-phy node.
+
 patternProperties:
   '^apple,(pll-(dcocfg|dtcvreg|dtccal|dcdadj|dlfcfg|rodcoroleakcomp)|pclkdrv-select)$':
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -79,7 +105,34 @@ patternProperties:
 required:
   - compatible
   - reg
-  - power-domains
   - '#phy-cells'
+
+allOf:
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: apple,t8152-dptx-phy
+    then:
+      required:
+        - power-domains
+      properties:
+        reg:
+          maxItems: 2
+        apple,tunable-phy: false
+    else:
+      required:
+        - reg-names
+      properties:
+        reg:
+          minItems: 4
+          maxItems: 4
+        reg-names:
+          items:
+            - const: core
+            - const: dptx
+            - const: phy-ps
+            - const: phy-psd
 
 additionalProperties: false

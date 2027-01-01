@@ -21,6 +21,7 @@ PRELUDE = r'''
 #define AVD_FRAME_FREE 0
 #define AVD_FRAME_SUBMITTED 2
 #define AVD_FRAME_DONE 3
+#define AVD_FRAME_PREPARING 4
 #define AVD_RECOVER_GAP_MS 20
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW 60000
@@ -41,7 +42,7 @@ PRELUDE = r'''
 typedef int irqreturn_t;
 struct avd_dev;
 struct avd_ctx { bool session_started; };
-struct avd_frame { int state,status; bool scheduler_held; };
+struct avd_frame { int state,status; bool scheduler_held,hw_failed; };
 struct avd_variant { unsigned int quirks; };
 struct avd_backend_ops {
  void (*shutdown)(struct avd_dev *);
@@ -54,6 +55,7 @@ struct queue {
 };
 struct avd_dev {
  void *dev,*domain,*empty_domain,*rstc,*compat_active;
+ bool compat_pp_kicked; struct avd_ctx *compat_ctx;
  const struct avd_backend_ops *backend;
  const struct avd_variant *variant;
  struct {
@@ -87,7 +89,11 @@ static int reset_control_reset(void *rstc) {
 }
 static void usleep_range(unsigned int lo,unsigned int hi) { assert(lo==5000&&hi==6000); }
 static void msleep(unsigned int ms) { assert(ms==20);jiffies+=ms; }
-static void shutdown_backend(struct avd_dev *avd) { assert(avd==&d);shutdowns++; }
+static void shutdown_backend(struct avd_dev *avd)
+{
+	assert(avd == &d && !avd->pm.hw_on && !avd->pm.irq_enabled);
+	shutdowns++;
+}
 static int avd_pm_backend_resume(struct avd_dev *avd) {
  assert(avd==&d&&!d.pm.dma_parked&&attached==d.domain);boots++;return boot_error;
 }
@@ -115,7 +121,51 @@ static void init(void) {
  attached=d.domain;reset_error=boot_error=attach_error=0;
  resets=boots=attaches=detaches=shutdowns=resubmits=drains=irq_opens=irq_closes=perf_suspends=step=0;
 }
+static int refuse_suspend(struct avd_dev *avd)
+{
+	assert(!avd->pm.hw_on && !avd->pm.irq_enabled);
+	return -EBUSY;
+}
+
+static void test_suspend_irq_gate(void)
+{
+	struct avd_backend_ops ops = backend;
+
+	init();
+	d.frames[0].state = AVD_FRAME_SUBMITTED;
+	assert(avd_pm_power_off(&d) == -EBUSY);
+	assert(d.pm.hw_on && !irq_closes && !shutdowns);
+	d.frames[0].state = AVD_FRAME_FREE;
+
+	ops.suspend = refuse_suspend;
+	d.backend = &ops;
+	assert(avd_pm_power_off(&d) == -EBUSY);
+	assert(d.pm.hw_on && d.pm.irq_enabled && d.pm.dart_active);
+	assert(irq_opens == 1 && irq_closes == 1 && d.pm.irq_gen == 1);
+
+	avd_pm_disable_irq(&d);
+	assert(avd_pm_power_off(&d) == -EBUSY);
+	assert(!d.pm.hw_on && !d.pm.irq_enabled);
+	assert(irq_opens == 1 && irq_closes == 2 && d.pm.irq_gen == 2);
+
+	init();
+	assert(!avd_pm_power_off(&d));
+	assert(irq_closes == 1 && shutdowns == 1 && !d.pm.dart_active);
+
+	/* A polling backend has no IRQ to mask or restore. */
+	init();
+	d.pm.irq = -1;
+	d.pm.irq_enabled = false;
+	d.pm.hw_on = false;
+	d.backend = &ops;
+	assert(avd_pm_power_off(&d) == -EBUSY);
+	d.backend = &backend;
+	assert(!avd_pm_power_off(&d));
+	assert(!irq_opens && !irq_closes && !d.pm.irq_gen && shutdowns == 1);
+}
+
 int main(void) {
+ test_suspend_irq_gate();
  init();assert(!avd_pm_recover(&d));assert(resets==1&&boots==1&&attaches==1&&detaches==1&&perf_suspends==1);
  assert(!d.pm.dma_parked&&!d.pm.irq_enabled&&attached==d.domain);
  avd_pm_enable_irq(&d);assert(irq_opens==1);
@@ -127,12 +177,16 @@ int main(void) {
  init();reset_error=-EIO;
  d.frames[0].state=AVD_FRAME_SUBMITTED;
  d.frames[1]=(struct avd_frame){.state=AVD_FRAME_DONE,.scheduler_held=true};
+ d.frames[2]=(struct avd_frame){.state=AVD_FRAME_DONE};
+ d.frames[3]=(struct avd_frame){.state=AVD_FRAME_DONE,.hw_failed=true};
  avd_reset_queue(&d,-ETIMEDOUT);
  assert(d.faulted&&resets==1&&!boots&&!detaches&&d.pm.dma_parked&&attached==d.empty_domain&&perf_suspends==1);
  assert(d.frames[0].state==AVD_FRAME_DONE&&d.frames[0].status==-ETIMEDOUT&&!d.pm.irq_enabled);
  assert(d.frames[1].state==AVD_FRAME_DONE&&!d.frames[1].status);
- d.frames[0].state=AVD_FRAME_FREE;
- d.frames[1].state=AVD_FRAME_FREE;
+ assert(d.frames[2].state==AVD_FRAME_DONE&&!d.frames[2].status);
+ assert(d.frames[3].state==AVD_FRAME_DONE&&d.frames[3].status==-ETIMEDOUT);
+ for (unsigned int i=0;i<4;i++)
+  d.frames[i].state=AVD_FRAME_FREE;
  assert(!avd_pm_power_off(&d)&&!avd_pm_power_on(&d));
  assert(!boots&&!resubmits&&!d.pm.irq_enabled&&attached==d.empty_domain&&perf_suspends==2);
  init();boot_error=-ETIMEDOUT;avd_reset_queue(&d,-ETIMEDOUT);

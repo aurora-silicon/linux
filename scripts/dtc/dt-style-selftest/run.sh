@@ -26,7 +26,7 @@ run() {
 # good/ -- must exit 0 and produce no output in both modes
 for f in "$here"/good/*; do
     [ -e "$f" ] || continue
-    for mode in relaxed strict; do
+    for mode in relaxed strict stricter; do
         out=$(run "$f" "$mode")
         rc=$?
         if [ -n "$out" ] || [ "$rc" -ne 0 ]; then
@@ -62,6 +62,11 @@ for f in "$here"/bad/*; do
         fail=$((fail + 1))
     fi
 done
+
+# Check the multi-file worker limit and unchanged result ordering.
+if ! python3 "$here/worker-limit.py"; then
+    fail=$((fail + 1))
+fi
 
 if [ "$fail" -eq 0 ]; then
     echo "PASS"

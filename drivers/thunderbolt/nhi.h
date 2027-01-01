@@ -12,6 +12,7 @@
 #include <linux/thunderbolt.h>
 
 struct tb_port;
+struct tb_switch;
 
 enum nhi_fw_mode {
 	NHI_FW_SAFE_MODE,
@@ -87,7 +88,20 @@ struct tb_nhi_ring_layout {
  *			    paths and adapters have been enabled, including
  *			    adoption of an enabled tunnel at domain startup
  * @pci_tunnel_deactivate: Release native host state acquired by the
- *			  PCIe post-activation hook
+ *			  PCIe post-activation hook. Both run with tb->lock
+ *			  held, so neither may wait for PCI function drivers
+ *			  to probe or unbind: a network driver takes
+ *			  rtnl_mutex, which thunderbolt_net holds while it
+ *			  takes tb->lock.
+ * @pci_tunnel_disapprove_begin: Run without tb->lock, and outside the
+ *				 authorized attribute's active protection,
+ *				 before router @sw's authorization is
+ *				 withdrawn, while its PCIe tunnel is still up:
+ *				 the host can drop what it enumerated behind
+ *				 that tunnel in order. Returns whether
+ *				 @pci_tunnel_disapprove_end must follow.
+ * @pci_tunnel_disapprove_end: Run without tb->lock after that, whether or
+ *			       not the authorization was withdrawn
  * @usb3_tunnel_changed: NHI specific hook run after the host router's USB3
  *			 tunnel has been enabled (@active), including adoption
  *			 of an enabled tunnel at domain startup, and before it
@@ -132,6 +146,9 @@ struct tb_nhi_ring_layout {
  * @init_interrupts: NHI specific interrupt initialization hook
  * @router_sleep: Enter host-router sleep with the control channel running
  * @router_wake: Start the host router's links again after its controller restarted
+ * @router_sleep_save: Save opaque host-router state after entering sleep
+ * @router_sleep_restore: Restore opaque host-router state after waking
+ * @router_sleep_discard: Discard saved host-router state on abort or fallback
  * @reset_interface: Resets the host interface
  */
 struct tb_nhi_ops {
@@ -150,6 +167,8 @@ struct tb_nhi_ops {
 	void (*ring_configure)(struct tb_ring *ring, u32 flags, u32 e2e_flags);
 	int (*pci_tunnel_pre_activate)(struct tb_nhi *nhi);
 	int (*pci_tunnel_post_activate)(struct tb_nhi *nhi);
+	bool (*pci_tunnel_disapprove_begin)(struct tb_nhi *nhi, struct tb_switch *sw);
+	void (*pci_tunnel_disapprove_end)(struct tb_nhi *nhi, struct tb_switch *sw);
 	int (*pci_tunnel_deactivate)(struct tb_nhi *nhi);
 	int (*usb3_tunnel_changed)(struct tb_nhi *nhi, bool active);
 	int (*dp_tunnel_pre_activate)(struct tb_nhi *nhi, struct tb_port *in,
@@ -169,6 +188,9 @@ struct tb_nhi_ops {
 	void (*reset_interface)(struct tb_nhi *nhi);
 	int (*router_sleep)(struct tb_nhi *nhi);
 	int (*router_wake)(struct tb_nhi *nhi);
+	int (*router_sleep_save)(struct tb_nhi *nhi);
+	int (*router_sleep_restore)(struct tb_nhi *nhi);
+	void (*router_sleep_discard)(struct tb_nhi *nhi);
 };
 
 /*
@@ -304,6 +326,15 @@ struct tb_nhi_ops {
  * the request.
  */
 #define TB_HOST_DP_BW_HELD_ACK		BIT(7)
+/*
+ * With TB_HOST_DP_SHARED_RATE: the host's DP IN streams may share HBR3 as
+ * well. When every DP OUT adapter taking part supports HBR3 and one of them
+ * is capped at <= 2 lanes, more than one DP tunnel offers HBR3, the <= 2-lane
+ * DP OUT adapter is paired first, and an HBR3 tunnel up on more than 2 lanes
+ * is set up again so that both run HBR3 x2. Without it, more than one DP
+ * tunnel always offers HBR2 at most.
+ */
+#define TB_HOST_DP_SHARED_HBR3		BIT(8)
 
 /*
  * Minimal number of vectors when we use MSI-X. Two for control channel

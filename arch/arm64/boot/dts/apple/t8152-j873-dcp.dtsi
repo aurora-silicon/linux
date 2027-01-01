@@ -1,30 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * J873g displays: three controllers for the rear USB-C and HDMI ports,
- * driven through
- * the DCP firmware's iBoot interface (apple,t8152-dcp-iboot). The
- * bootloader hands over running or quiesced RTKit sessions. Unused
- * controllers can claim another USB-C monitor through the shared crossbar.
+ * J873g displays: three native IOMFB DCP controllers for the HDMI (dcp) and
+ * three rear USB-C ports (dcpext0, dcpext1).
  *
- * Resources are from the 26A434 ADT: dcp (iop,ascwrap-v8, post-office
- * mailbox 5 with alias: 0x316020000 + 2 * 5 * 0x80), dart-dcp (SID 23),
- * dart-disp0 (scanout SID 0), and the atc-phyN PHY windows. The Gen3
- * display DARTs stay locked by iBoot, each with its own live root, so the
- * scanout stream is a child device with its own domain. Linux tables are
- * published into vacant root slots, so the DMA window is the upper half of
- * the 64 GiB vm-base window, above the firmware's and the bootloader's
- * mappings.
+ * Resources are from the 26A434 ADT: dcp/dcpext0/dcpext1 (iop,ascwrap-v8,
+ * post-office mailboxes 5/6/7), dart-dcp/dcpext{0,1} (SID 23),
+ * dart-disp0/dispext{0,1} (scanout SID 0, PIODMA SID 16), and the
+ * atc{0,1,3}-dpxbar display crossbars behind each rear ATC PHY. The Gen3
+ * display DARTs stay locked by iBoot and are verified and enabled atomically
+ * by the bootloader alongside each display controller and its Type-C routes.
  */
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/phy/phy.h>
 #include <dt-bindings/spmi/spmi.h>
 
 /*
  * The display coprocessors' PMGR power states (ADT pmgr devices DISP_CPU,
- * DISPEXT0_CPU and DISPEXT1_CPU), which their DARTs follow. The PMGR does not
- * switch them for the AP: the coprocessor is started through its PSD service
- * (coproc-psd below) and its firmware runs the state, so Linux only reads
- * DISPEXT0_CPU (coproc-ps). They are the firmware's: the OS keeps them on and
- * never accesses them.
+ * DISPEXT0_CPU and DISPEXT1_CPU), which their DARTs follow. They are firmware-
+ * owned behind PSD so Linux never toggles them directly.
  */
 &pmgr {
 	ps_dispext1_cpu: power-controller@aa0 {
@@ -59,51 +52,87 @@
 };
 
 &dcp_dart {
-	apple,dma-range = <0x108 0x0 0x8 0x0>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
 	power-domains = <&ps_disp_cpu>;
-	status = "okay";
+	status = "disabled";
 };
 
 &disp0_dart {
-	apple,dma-range = <0x108 0x0 0x8 0x0>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
 	power-domains = <&ps_disp_cpu>;
-	status = "okay";
+	status = "disabled";
 };
 
 &dcpext0_dart {
-	apple,dma-range = <0x108 0x0 0x8 0x0>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
 	power-domains = <&ps_dispext0_cpu>;
-	status = "okay";
+	status = "disabled";
 };
 
 &dispext0_dart {
-	apple,dma-range = <0x108 0x0 0x8 0x0>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
 	power-domains = <&ps_dispext0_cpu>;
-	status = "okay";
+	status = "disabled";
 };
 
 &dcpext1_dart {
-	apple,dma-range = <0x108 0x0 0x8 0x0>;
+	compatible = "apple,t8152-dart-gen3";
+	reg = <0x5 0x02340000 0x0 0x20000>,
+	      <0x2 0x00000500 0x0 0x10>;
+	reg-names = "dart", "tlbi";
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
 	power-domains = <&ps_dispext1_cpu>;
-	status = "okay";
+	status = "disabled";
 };
 
 &dispext1_dart {
-	reg-names = "dart", "dapf";
-	apple,dma-range = <0x108 0x0 0x8 0x0>;
+	compatible = "apple,t8152-dart-gen3";
+	reg = <0x5 0x02300000 0x0 0xc000>,
+	      <0x2 0x00000500 0x0 0x10>;
+	reg-names = "dart", "tlbi";
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
 	power-domains = <&ps_dispext1_cpu>;
-	status = "okay";
+	status = "disabled";
+};
+
+/*
+ * Shrink the rear ATC PHYs' core window to 0x74000 so each port's display
+ * crossbar at +0x74000 is owned exclusively by dpxbar{0,1,3}, and expose each
+ * port's PMGR DP clock divider (0x300020044 + index * 8) for native DP mode.
+ */
+&atc0_phy {
+	reg = <0x4 0x03000000 0x0 0x74000>,
+	      <0x4 0x02414000 0x0 0x4000>,
+	      <0x4 0x02418000 0x0 0x4000>,
+	      <0x4 0x02448000 0x0 0x4000>,
+	      <0x3 0x00020044 0x0 0x4>;
+	reg-names = "core", "pipehandler", "usb2phy", "usb2evt", "dp-clock";
+};
+
+&atc1_phy {
+	reg = <0x4 0x0b000000 0x0 0x74000>,
+	      <0x4 0x0a414000 0x0 0x4000>,
+	      <0x4 0x0a418000 0x0 0x4000>,
+	      <0x4 0x0a448000 0x0 0x4000>,
+	      <0x3 0x0002004c 0x0 0x4>;
+	reg-names = "core", "pipehandler", "usb2phy", "usb2evt", "dp-clock";
+};
+
+&atc3_phy {
+	reg = <0x4 0x13000000 0x0 0x74000>,
+	      <0x4 0x12414000 0x0 0x4000>,
+	      <0x4 0x12418000 0x0 0x4000>,
+	      <0x4 0x12448000 0x0 0x4000>,
+	      <0x3 0x0002005c 0x0 0x4>;
+	reg-names = "core", "pipehandler", "usb2phy", "usb2evt", "dp-clock";
 };
 
 / {
 	soc {
 		/*
 		 * ADT /arm-io/nub-spmi-a0 (gen 4): the USB-C PD controllers of
-		 * the three rear ports, each of which can carry the USB-C display.
-		 * Their event, sleep and wake sources are interrupts of this
-		 * controller (the ADT's), its own line is AIC 682. A connector's
-		 * display port leads to the port's display switch, which all
-		 * DCPs share.
+		 * the three rear ports, each of which can carry a USB-C display
+		 * driven by either dcpext0 or dcpext1.
 		 */
 		nub_spmi_a0: spmi@308908000 {
 			compatible = "apple,t8152-spmi", "apple,t8142-spmi";
@@ -147,12 +176,20 @@
 							};
 						};
 
-						/* DisplayPort: the DCPs' display switch */
+						/* DisplayPort: external IOMFB DCPs */
 						port@3 {
 							reg = <3>;
+							#address-cells = <1>;
+							#size-cells = <0>;
 
-							typec0_display: endpoint {
-								remote-endpoint = <&display_typec0>;
+							typec0_dcpext0: endpoint@0 {
+								reg = <0>;
+								remote-endpoint = <&dcpext0_typec0>;
+							};
+
+							typec0_dcpext1: endpoint@1 {
+								reg = <1>;
+								remote-endpoint = <&dcpext1_typec0>;
 							};
 						};
 					};
@@ -191,12 +228,20 @@
 							};
 						};
 
-						/* DisplayPort: the DCPs' display switch */
+						/* DisplayPort: external IOMFB DCPs */
 						port@3 {
 							reg = <3>;
+							#address-cells = <1>;
+							#size-cells = <0>;
 
-							typec1_display: endpoint {
-								remote-endpoint = <&display_typec1>;
+							typec1_dcpext0: endpoint@0 {
+								reg = <0>;
+								remote-endpoint = <&dcpext0_typec1>;
+							};
+
+							typec1_dcpext1: endpoint@1 {
+								reg = <1>;
+								remote-endpoint = <&dcpext1_typec1>;
 							};
 						};
 					};
@@ -235,12 +280,20 @@
 							};
 						};
 
-						/* DisplayPort: the DCPs' display switch */
+						/* DisplayPort: external IOMFB DCPs */
 						port@3 {
 							reg = <3>;
+							#address-cells = <1>;
+							#size-cells = <0>;
 
-							typec3_display: endpoint {
-								remote-endpoint = <&display_typec3>;
+							typec3_dcpext0: endpoint@0 {
+								reg = <0>;
+								remote-endpoint = <&dcpext0_typec2>;
+							};
+
+							typec3_dcpext1: endpoint@1 {
+								reg = <1>;
+								remote-endpoint = <&dcpext1_typec2>;
 							};
 						};
 					};
@@ -249,8 +302,8 @@
 		};
 
 		/*
-		 * ADT aop-gpio. Its interrupts are the AOP's, so it has no
-		 * interrupt controller here; the HDMI HPD line is polled.
+		 * ADT aop-gpio. Interrupt groups 3 to 6 are the AP's
+		 * (supported-int-groups), the others the AOP's.
 		 */
 		pinctrl_aop: pinctrl@310824000 {
 			compatible = "apple,t8152-pinctrl", "apple,t8103-pinctrl";
@@ -259,437 +312,45 @@
 			#gpio-cells = <2>;
 			gpio-ranges = <&pinctrl_aop 0 0 77>;
 			apple,npins = <77>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 576 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 578 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 579 IRQ_TYPE_LEVEL_HIGH>;
+			apple,irq-group-base = <3>;
 		};
 
-		dcp_mbox: mailbox@316020500 {
-			compatible = "apple,t8152-ascwrap-v8-mailbox";
-			reg = <0x3 0x16020500 0x0 0x80>;
-			interrupts = <AIC_IRQ 304 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 264 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "send-empty", "recv-not-empty";
-			#mbox-cells = <0>;
+		/* disp0 reg[4] + 0x20000: PMC BWR agent 0 (DISP_INT) scratch slot. */
+		dcp_pmc: pmc-metadata@302820000 {
+			reg = <0x3 0x02820000 0x0 0x8>;
+			#apple,bw-scratch-cells = <3>;
 		};
 
-		dcp_iboot: display@286e00000 {
-			compatible = "apple,t8152-dcp-iboot";
-			reg = <0x2 0x86e00000 0x0 0x74000>,
-			      <0x3 0x00020044 0x0 0x1c>,
-			      <0x3 0x1a760000 0x0 0x4000>,
-			      <0x3 0x00700460 0x0 0x4>;
-			/* aux: ADT dptx0-aux, aux-ps: PMGR GLOBAL_AUX_CTRL0 */
-			reg-names = "coproc", "dp-clock", "aux", "aux-ps";
-			#address-cells = <2>;
-			#size-cells = <2>;
-			ranges;
-			mboxes = <&dcp_mbox>;
-			iommus = <&dcp_dart 23>;
-			power-domains = <&ps_disp_cpu>;
-			/*
-			 * Cacheable DMA, as iBoot maps DCP buffers: the firmware
-			 * faults on entries with the DART's no-cache bit.
-			 */
-			dma-coherent;
-			apple,dp-source = <0>;
-
-			/*
-			 * The display pipe's own stream: a separate device, so
-			 * its domain imports dart-disp0's root, not dart-dcp's.
-			 */
-			scanout {
-				iommus = <&disp0_dart 0>;
-				dma-coherent;
-			};
-
-			/*
-			 * USB-C back-middle: ADT atc-phy0. PS: the ATC's DP_0, DP_1 and
-			 * USB_AON power states (+0, +0x20, +0x100), PSD: its common
-			 * domain, read to tell whether the PHY runs; the ATC PHY
-			 * driver powers them while the DP PHY is on. Tunables before
-			 * and after the lane crossbar setup. The node is also the
-			 * port's display switch for all DCPs.
-			 */
-			usb-c@403000000 {
-				reg = <0x4 0x03000000 0x0 0x84000>,
-				      <0x3 0x08290000 0x0 0x104>,
-				      <0x3 0x03a13700 0x0 0xc0>;
-				reg-names = "atc", "atc-ps", "atc-psd";
-				apple,dfp-endpoint = <0>;
-				/* Powered while a DCP drives it */
-				phys = <&atc0_phy PHY_TYPE_DP>;
-				/* The DCPs' display switch of the port */
-				mode-switch;
-				apple,tunable-pre =
-					/* ACIOPHY_CMN_DFLT */
-					<0x00800 0x00fc0000 0x00fc0000>,
-					<0x0084c 0x000ff800 0x000ff800>,
-					<0x0085c 0x000000ff 0x00000080>,
-					<0x00860 0x007fffff 0x0052bca4>,
-					<0x00864 0x02c00000 0x00800000>,
-					/* CIOPLL_CORE_DFLT */
-					<0x01614 0x0003ffc0 0x0001e5c0>,
-					<0x01640 0x00000007 0x00000003>,
-					<0x01668 0x00000ffc 0x000005f0>;
-				apple,tunable-post =
-					/* ATC_FABRIC */
-					<0x6c004 0x003f003f 0x00200020>,
-					<0x6c00c 0x000000f1 0x000000a1>,
-					<0x6c010 0x0000801f 0x00000004>,
-					<0x6c018 0x003f003f 0x00200020>,
-					<0x6c020 0x000000f1 0x000000a1>,
-					<0x6c024 0x0000801f 0x00000004>,
-					<0x6c02c 0x007f007f 0x00410041>,
-					<0x6c034 0x000000f1 0x00000071>,
-					<0x6c038 0x0000801f 0x00000004>,
-					<0x6c040 0x0000001f 0x00000010>,
-					<0x6c048 0x0000801f 0x00000004>,
-					<0x6c050 0x007f007f 0x00450045>,
-					<0x6c058 0x000000f1 0x00000051>,
-					<0x6c05c 0x0000801f 0x00000004>,
-					<0x6c064 0x0000003f 0x00000020>,
-					<0x6c06c 0x0000801f 0x00000004>,
-					<0x6c074 0x00000001 0x00000001>,
-					<0x6c078 0x0000801f 0x00000004>,
-					<0x6c080 0x001f001f 0x00100010>,
-					<0x6c084 0x000000f1 0x00000011>,
-					<0x6c088 0x00000001 0x00000001>,
-					<0x6c08c 0x00000001 0x00000001>,
-					<0x6c090 0x0000801f 0x00000004>,
-					<0x6c098 0x001f001f 0x00100010>,
-					<0x6c09c 0x000000f1 0x00000011>,
-					<0x6c0a0 0x0000801f 0x00000004>,
-					<0x6c0a8 0x000000ff 0x000000a0>,
-					<0x6c0ac 0x0000801f 0x00000004>,
-					<0x6c0b4 0x0000003f 0x00000020>,
-					<0x6c0bc 0x0000801f 0x00000004>,
-					<0x6c0c4 0x0000003f 0x00000020>,
-					<0x6c0cc 0x0000801f 0x00000004>,
-					<0x6c0d4 0x0000000f 0x00000008>,
-					<0x6c0d8 0x0000801f 0x00000004>,
-					<0x6c0e0 0x001f001f 0x00180018>,
-					<0x6c0e4 0x0000801f 0x00000004>,
-					<0x6c0ec 0x001f001f 0x00180018>,
-					<0x6c0f0 0x0000801f 0x00000004>,
-					<0x6c0f8 0x001f001f 0x00180018>,
-					<0x6c0fc 0x0000801f 0x00000004>,
-					<0x6c104 0x001f001f 0x00180018>,
-					<0x6c108 0x0000801f 0x00000004>,
-					<0x6c110 0x00000001 0x00000001>,
-					<0x6c114 0x0000801f 0x00000004>,
-					<0x6c11c 0x0000801f 0x00000004>,
-					<0x6c124 0x0000801f 0x00000004>,
-					<0x6c12c 0x0000801f 0x00000004>,
-					<0x6c134 0x0000801f 0x00000004>,
-					<0x6c13c 0xffffffff 0x01010101>,
-					<0x6c140 0x0000801f 0x00000004>,
-					<0x6c148 0x0000801f 0x00000004>,
-					<0x6c150 0xffffffff 0x01010101>,
-					<0x6c154 0x0000ffff 0x00000101>,
-					<0x6c158 0x0000801f 0x00000004>,
-					<0x6c160 0x0000801f 0x00000004>,
-					<0x6c168 0x0000801f 0x00000004>,
-					<0x6c170 0x0000801f 0x00000004>,
-					<0x6c178 0x0000801f 0x00000004>,
-					<0x6c180 0xffffffff 0x01010101>,
-					<0x6c184 0x0000801f 0x00000004>,
-					<0x6c18c 0x0000801f 0x00000004>,
-					<0x6c194 0x0000801f 0x00000004>,
-					/* DPPLL_CORE_DFLT */
-					<0x01040 0x0000000c 0x00000008>,
-					<0x01060 0x0001c000 0x0000c000>,
-					<0x01098 0x00000f00 0x00000800>,
-					<0x0109c 0x000fe000 0x000fe000>,
-					<0x01108 0x07c00000 0x04000000>,
-					<0x0110c 0x0000007c 0x00000010>,
-					/* DPPLL_TOP_DFLT */
-					<0x00e8c 0x0000007f 0x0000003c>,
-					<0x00e9c 0x0000007f 0x00000032>,
-					<0x00eac 0x0000007f 0x00000032>,
-					<0x00ebc 0x0000007f 0x0000005a>,
-					/* ASDC_AUX_SHM_DFLT */
-					<0x02308 0x000000fc 0x00000084>;
-
-				port {
-					display_typec0: endpoint {
-						remote-endpoint = <&typec0_display>;
-					};
-				};
-			};
-
-			/*
-			 * USB-C back-left: ADT atc-phy1. PS: the ATC's DP_0, DP_1 and
-			 * USB_AON power states (+0, +0x20, +0x100), PSD: its common
-			 * domain, read to tell whether the PHY runs; the ATC PHY
-			 * driver powers them while the DP PHY is on. Tunables before
-			 * and after the lane crossbar setup. The node is also the
-			 * port's display switch for all DCPs.
-			 */
-			usb-c@40b000000 {
-				reg = <0x4 0x0b000000 0x0 0x84000>,
-				      <0x3 0x08290040 0x0 0x104>,
-				      <0x3 0x03a13800 0x0 0xc0>;
-				reg-names = "atc", "atc-ps", "atc-psd";
-				apple,dfp-endpoint = <1>;
-				/* Powered while a DCP drives it */
-				phys = <&atc1_phy PHY_TYPE_DP>;
-				/* The DCPs' display switch of the port */
-				mode-switch;
-				apple,tunable-pre =
-					/* ACIOPHY_CMN_DFLT */
-					<0x00800 0x00fc0000 0x00fc0000>,
-					<0x0084c 0x000ff800 0x000ff800>,
-					<0x0085c 0x000000ff 0x00000080>,
-					<0x00860 0x007fffff 0x0052bc26>,
-					<0x00864 0x02c00000 0x00800000>,
-					/* CIOPLL_CORE_DFLT */
-					<0x01614 0x0003ffc0 0x0001e5c0>,
-					<0x01640 0x00000007 0x00000003>,
-					<0x01668 0x00000ffc 0x000005f0>;
-				apple,tunable-post =
-					/* ATC_FABRIC */
-					<0x6c004 0x003f003f 0x00200020>,
-					<0x6c00c 0x000000f1 0x000000a1>,
-					<0x6c010 0x0000801f 0x00000004>,
-					<0x6c018 0x003f003f 0x00200020>,
-					<0x6c020 0x000000f1 0x000000a1>,
-					<0x6c024 0x0000801f 0x00000004>,
-					<0x6c02c 0x007f007f 0x00410041>,
-					<0x6c034 0x000000f1 0x00000071>,
-					<0x6c038 0x0000801f 0x00000004>,
-					<0x6c040 0x0000001f 0x00000010>,
-					<0x6c048 0x0000801f 0x00000004>,
-					<0x6c050 0x007f007f 0x00450045>,
-					<0x6c058 0x000000f1 0x00000051>,
-					<0x6c05c 0x0000801f 0x00000004>,
-					<0x6c064 0x0000003f 0x00000020>,
-					<0x6c06c 0x0000801f 0x00000004>,
-					<0x6c074 0x00000001 0x00000001>,
-					<0x6c078 0x0000801f 0x00000004>,
-					<0x6c080 0x001f001f 0x00100010>,
-					<0x6c084 0x000000f1 0x00000011>,
-					<0x6c088 0x00000001 0x00000001>,
-					<0x6c08c 0x00000001 0x00000001>,
-					<0x6c090 0x0000801f 0x00000004>,
-					<0x6c098 0x001f001f 0x00100010>,
-					<0x6c09c 0x000000f1 0x00000011>,
-					<0x6c0a0 0x0000801f 0x00000004>,
-					<0x6c0a8 0x000000ff 0x000000a0>,
-					<0x6c0ac 0x0000801f 0x00000004>,
-					<0x6c0b4 0x0000003f 0x00000020>,
-					<0x6c0bc 0x0000801f 0x00000004>,
-					<0x6c0c4 0x0000003f 0x00000020>,
-					<0x6c0cc 0x0000801f 0x00000004>,
-					<0x6c0d4 0x0000000f 0x00000008>,
-					<0x6c0d8 0x0000801f 0x00000004>,
-					<0x6c0e0 0x001f001f 0x00180018>,
-					<0x6c0e4 0x0000801f 0x00000004>,
-					<0x6c0ec 0x001f001f 0x00180018>,
-					<0x6c0f0 0x0000801f 0x00000004>,
-					<0x6c0f8 0x001f001f 0x00180018>,
-					<0x6c0fc 0x0000801f 0x00000004>,
-					<0x6c104 0x001f001f 0x00180018>,
-					<0x6c108 0x0000801f 0x00000004>,
-					<0x6c110 0x00000001 0x00000001>,
-					<0x6c114 0x0000801f 0x00000004>,
-					<0x6c11c 0x0000801f 0x00000004>,
-					<0x6c124 0x0000801f 0x00000004>,
-					<0x6c12c 0x0000801f 0x00000004>,
-					<0x6c134 0x0000801f 0x00000004>,
-					<0x6c13c 0xffffffff 0x01010101>,
-					<0x6c140 0x0000801f 0x00000004>,
-					<0x6c148 0x0000801f 0x00000004>,
-					<0x6c150 0xffffffff 0x01010101>,
-					<0x6c154 0x0000ffff 0x00000101>,
-					<0x6c158 0x0000801f 0x00000004>,
-					<0x6c160 0x0000801f 0x00000004>,
-					<0x6c168 0x0000801f 0x00000004>,
-					<0x6c170 0x0000801f 0x00000004>,
-					<0x6c178 0x0000801f 0x00000004>,
-					<0x6c180 0xffffffff 0x01010101>,
-					<0x6c184 0x0000801f 0x00000004>,
-					<0x6c18c 0x0000801f 0x00000004>,
-					<0x6c194 0x0000801f 0x00000004>,
-					/* DPPLL_CORE_DFLT */
-					<0x01040 0x0000000c 0x00000008>,
-					<0x01060 0x0001c000 0x0000c000>,
-					<0x01098 0x00000f00 0x00000800>,
-					<0x0109c 0x000fe000 0x000fe000>,
-					<0x01108 0x07c00000 0x04000000>,
-					<0x0110c 0x0000007c 0x00000010>,
-					/* DPPLL_TOP_DFLT */
-					<0x00e8c 0x0000007f 0x0000003c>,
-					<0x00e9c 0x0000007f 0x00000032>,
-					<0x00eac 0x0000007f 0x00000032>,
-					<0x00ebc 0x0000007f 0x0000005a>,
-					/* ASDC_AUX_SHM_DFLT */
-					<0x02308 0x000000fc 0x00000084>;
-
-				port {
-					display_typec1: endpoint {
-						remote-endpoint = <&typec1_display>;
-					};
-				};
-			};
-
-			/*
-			 * USB-C back-right: ADT atc-phy3. PS: the ATC's DP_0, DP_1 and
-			 * USB_AON power states (+0, +0x20, +0x100), PSD: its common
-			 * domain, read to tell whether the PHY runs; the ATC PHY
-			 * driver powers them while the DP PHY is on. Tunables before
-			 * and after the lane crossbar setup. The node is also the
-			 * port's display switch for all DCPs.
-			 */
-			usb-c@413000000 {
-				reg = <0x4 0x13000000 0x0 0x84000>,
-				      <0x3 0x082900c0 0x0 0x104>,
-				      <0x3 0x03a13a00 0x0 0xc0>;
-				reg-names = "atc", "atc-ps", "atc-psd";
-				apple,dfp-endpoint = <3>;
-				/* Powered while a DCP drives it */
-				phys = <&atc3_phy PHY_TYPE_DP>;
-				/* The DCPs' display switch of the port */
-				mode-switch;
-				apple,tunable-pre =
-					/* ACIOPHY_CMN_DFLT */
-					<0x00800 0x00fc0000 0x00fc0000>,
-					<0x0084c 0x000ff800 0x000ff800>,
-					<0x0085c 0x000000ff 0x00000080>,
-					<0x00860 0x007fffff 0x0052bc26>,
-					<0x00864 0x02c00000 0x00800000>,
-					/* CIOPLL_CORE_DFLT */
-					<0x01614 0x0003ffc0 0x0001e5c0>,
-					<0x01640 0x00000007 0x00000003>,
-					<0x01668 0x00000ffc 0x000005f0>;
-				apple,tunable-post =
-					/* ATC_FABRIC */
-					<0x6c004 0x003f003f 0x00200020>,
-					<0x6c00c 0x000000f1 0x000000a1>,
-					<0x6c010 0x0000801f 0x00000004>,
-					<0x6c018 0x003f003f 0x00200020>,
-					<0x6c020 0x000000f1 0x000000a1>,
-					<0x6c024 0x0000801f 0x00000004>,
-					<0x6c02c 0x007f007f 0x00410041>,
-					<0x6c034 0x000000f1 0x00000071>,
-					<0x6c038 0x0000801f 0x00000004>,
-					<0x6c040 0x0000001f 0x00000010>,
-					<0x6c048 0x0000801f 0x00000004>,
-					<0x6c050 0x007f007f 0x00450045>,
-					<0x6c058 0x000000f1 0x00000051>,
-					<0x6c05c 0x0000801f 0x00000004>,
-					<0x6c064 0x0000003f 0x00000020>,
-					<0x6c06c 0x0000801f 0x00000004>,
-					<0x6c074 0x00000001 0x00000001>,
-					<0x6c078 0x0000801f 0x00000004>,
-					<0x6c080 0x001f001f 0x00100010>,
-					<0x6c084 0x000000f1 0x00000011>,
-					<0x6c088 0x00000001 0x00000001>,
-					<0x6c08c 0x00000001 0x00000001>,
-					<0x6c090 0x0000801f 0x00000004>,
-					<0x6c098 0x001f001f 0x00100010>,
-					<0x6c09c 0x000000f1 0x00000011>,
-					<0x6c0a0 0x0000801f 0x00000004>,
-					<0x6c0a8 0x000000ff 0x000000a0>,
-					<0x6c0ac 0x0000801f 0x00000004>,
-					<0x6c0b4 0x0000003f 0x00000020>,
-					<0x6c0bc 0x0000801f 0x00000004>,
-					<0x6c0c4 0x0000003f 0x00000020>,
-					<0x6c0cc 0x0000801f 0x00000004>,
-					<0x6c0d4 0x0000000f 0x00000008>,
-					<0x6c0d8 0x0000801f 0x00000004>,
-					<0x6c0e0 0x001f001f 0x00180018>,
-					<0x6c0e4 0x0000801f 0x00000004>,
-					<0x6c0ec 0x001f001f 0x00180018>,
-					<0x6c0f0 0x0000801f 0x00000004>,
-					<0x6c0f8 0x001f001f 0x00180018>,
-					<0x6c0fc 0x0000801f 0x00000004>,
-					<0x6c104 0x001f001f 0x00180018>,
-					<0x6c108 0x0000801f 0x00000004>,
-					<0x6c110 0x00000001 0x00000001>,
-					<0x6c114 0x0000801f 0x00000004>,
-					<0x6c11c 0x0000801f 0x00000004>,
-					<0x6c124 0x0000801f 0x00000004>,
-					<0x6c12c 0x0000801f 0x00000004>,
-					<0x6c134 0x0000801f 0x00000004>,
-					<0x6c13c 0xffffffff 0x01010101>,
-					<0x6c140 0x0000801f 0x00000004>,
-					<0x6c148 0x0000801f 0x00000004>,
-					<0x6c150 0xffffffff 0x01010101>,
-					<0x6c154 0x0000ffff 0x00000101>,
-					<0x6c158 0x0000801f 0x00000004>,
-					<0x6c160 0x0000801f 0x00000004>,
-					<0x6c168 0x0000801f 0x00000004>,
-					<0x6c170 0x0000801f 0x00000004>,
-					<0x6c178 0x0000801f 0x00000004>,
-					<0x6c180 0xffffffff 0x01010101>,
-					<0x6c184 0x0000801f 0x00000004>,
-					<0x6c18c 0x0000801f 0x00000004>,
-					<0x6c194 0x0000801f 0x00000004>,
-					/* DPPLL_CORE_DFLT */
-					<0x01040 0x0000000c 0x00000008>,
-					<0x01060 0x0001c000 0x0000c000>,
-					<0x01098 0x00000f00 0x00000800>,
-					<0x0109c 0x000fe000 0x000fe000>,
-					<0x01108 0x07c00000 0x04000000>,
-					<0x0110c 0x0000007c 0x00000010>,
-					/* DPPLL_TOP_DFLT */
-					<0x00e8c 0x0000007f 0x0000003c>,
-					<0x00e9c 0x0000007f 0x00000032>,
-					<0x00eac 0x0000007f 0x00000032>,
-					<0x00ebc 0x0000007f 0x0000005a>,
-					/* ASDC_AUX_SHM_DFLT */
-					<0x02308 0x000000fc 0x00000084>;
-
-				port {
-					display_typec3: endpoint {
-						remote-endpoint = <&typec3_display>;
-					};
-				};
-			};
-
+		/* dispext0 reg[4] + 0x2c000: PMC BWR agent 3 (DISP_EXT0) scratch slot. */
+		dcpext0_pmc: pmc-metadata@30282c000 {
+			reg = <0x3 0x0282c000 0x0 0x8>;
+			#apple,bw-scratch-cells = <3>;
 		};
 
-		/*
-		 * DCPEXT0 (post-office mailbox 6) can drive USB-C, or the dedicated
-		 * dptx-phy through the PS190 converter. ADT dcpext0,
-		 * dart-dcpext0 and dart-dispext0.
-		 */
-		dcpext_mbox: mailbox@316020600 {
-			compatible = "apple,t8152-ascwrap-v8-mailbox";
-			reg = <0x3 0x16020600 0x0 0x80>;
-			interrupts = <AIC_IRQ 305 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 265 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "send-empty", "recv-not-empty";
-			#mbox-cells = <0>;
+		/* dispext1 reg[4] + 0x30000: PMC BWR agent 4 (DISP_EXT1) scratch slot. */
+		dcpext1_pmc: pmc-metadata@302830000 {
+			reg = <0x3 0x02830000 0x0 0x8>;
+			#apple,bw-scratch-cells = <3>;
 		};
 
-		dcpext_iboot: display@32ae00000 {
-			compatible = "apple,t8152-dcp-iboot";
-			reg = <0x3 0x2ae00000 0x0 0x74000>,
+		/* Dedicated lpdptx PHY behind display crossbar 0, driving PS190 HDMI. */
+		lpdptx_phy: phy@31a700000 {
+			compatible = "apple,t8152-dptx-phy";
+			reg = <0x3 0x1a700000 0x0 0x4000>,
 			      <0x3 0x1a740000 0x0 0x10000>,
-			      <0x3 0x1a700000 0x0 0x4000>,
-			      <0x3 0x1a764000 0x0 0x4000>,
-			      <0x3 0x00700480 0x0 0x4>,
 			      <0x3 0x007016c0 0x0 0x4>,
-			      <0x3 0x00700e00 0x0 0x4>,
-			      <0x3 0x03a12c00 0x0 0xc0>,
 			      <0x3 0x03a10500 0x0 0xc0>;
-			/* aux: ADT dptx1-aux, aux-ps: PMGR GLOBAL_AUX_CTRL1 */
-			/* PMGR DPTX_PHY, read-only DISPEXT0_CPU, PSD service 5 (dptx-phy) */
-			reg-names = "coproc", "phy-core", "phy-apb", "aux", "aux-ps",
-				    "phy-ps", "coproc-ps", "coproc-psd", "phy-psd";
-			mboxes = <&dcpext_mbox>;
-			iommus = <&dcpext0_dart 23>;
-			power-domains = <&ps_dispext0_cpu>;
-			dma-coherent;
-			apple,dp-source = <1>;
-			apple,usb-c-ports = <&dcp_iboot>;
-			apple,hdmi;
-			/* ADT dp2hdmi-gpio0 function-hdmi_hpd */
-			hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
-			/* function-dp2hdmi_pwr_en, function-hdmi_pwr_en (SMC pcIO) */
-			apple,smc = <&smc>;
-			apple,pcon-power = <0x7063494f 0x00140000 0x00000001>,
-					   <0x7063494f 0x000f0000 0x00800001>;
-			/* ADT dptx-phy tunables, in AppleT8152DPTXPort::handleSetTunables order */
+			reg-names = "core", "dptx", "phy-ps", "phy-psd";
+			#phy-cells = <0>;
+			apple,ufp-endpoint = <0>;
+			/* Platform dptx-phy register tunables in programming order */
 			apple,tunable-phy = <0x5180 0x1fff000 0x723000>,
 					    <0x5184 0xffffffff 0x2bc>,
 					    <0x7980 0x1fff000 0x723000>,
@@ -717,14 +378,197 @@
 					    <0x1c5c 0xff 0x80>,
 					    <0x1c60 0x7fffff 0x52bba7>,
 					    <0x1c64 0x2c00000 0x800000>;
-
-			scanout {
-				iommus = <&dispext0_dart 0>;
-				dma-coherent;
-			};
-
 		};
 
+		/* Each rear ATC's display crossbar (ADT atc{0,1,3}-dpxbar, atc-dpxbar,t8142). */
+		dpxbar0: mux-controller@403074000 {
+			compatible = "apple,t8142-display-crossbar";
+			reg = <0x4 0x03074000 0x0 0x4000>;
+			#mux-control-cells = <1>;
+			power-domains = <&ps_atc0_usb_aon>, <&ps_atc0_common>;
+			power-domain-names = "usb-aon", "common";
+		};
+
+		dpxbar1: mux-controller@40b074000 {
+			compatible = "apple,t8142-display-crossbar";
+			reg = <0x4 0x0b074000 0x0 0x4000>;
+			#mux-control-cells = <1>;
+			power-domains = <&ps_atc1_usb_aon>, <&ps_atc1_common>;
+			power-domain-names = "usb-aon", "common";
+		};
+
+		dpxbar3: mux-controller@413074000 {
+			compatible = "apple,t8142-display-crossbar";
+			reg = <0x4 0x13074000 0x0 0x4000>;
+			#mux-control-cells = <1>;
+			power-domains = <&ps_atc3_usb_aon>, <&ps_atc3_common>;
+			power-domain-names = "usb-aon", "common";
+		};
+
+		dcp_mbox: mailbox@316020500 {
+			compatible = "apple,t8152-ascwrap-v8-mailbox";
+			reg = <0x3 0x16020500 0x0 0x80>;
+			interrupts = <AIC_IRQ 304 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 264 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+		};
+
+		/*
+		 * Main display pipeline driving HDMI natively via IOMFB (apple,t8152-dcp).
+		 * The loader verifies the locked Gen3 DARTs, publishes firmware identity
+		 * and reserved regions, and enables dcp, display, disp0-piodma and both
+		 * DARTs atomically.
+		 */
+		dcp: dcp@286e00000 {
+			compatible = "apple,t8152-dcp", "apple,dcp";
+			reg = <0x2 0x86e00000 0x0 0x74000>,
+			      <0x2 0x84000000 0x0 0xd14000>,
+			      <0x2 0x86240000 0x0 0x10000>,
+			      <0x2 0x863ac000 0x0 0x4000>,
+			      <0x2 0x86800000 0x0 0x7f4000>,
+			      <0x3 0x02800000 0x0 0x1d4000>,
+			      <0x2 0x86850000 0x0 0x4000>;
+			reg-names = "coproc", "disp-0", "disp-1", "disp-2",
+				    "disp-3", "disp-4", "iop-vbar";
+			mboxes = <&dcp_mbox>;
+			mbox-names = "mbox";
+			iommus = <&dcp_dart 23>;
+			power-domains = <&ps_disp_cpu>;
+			dma-coherent;
+			/* ADT pmgr bwr-agent DISP_INT (BIRQ 0x2b, agent 0 -> +0x20000). */
+			apple,bw-scratch = <&dcp_pmc 0 5 0>;
+			apple,iomfb-surfaces = <1 1 0 0>;
+			apple,clock-ids = <361 433>;
+			clocks = <&dcp_fw_clk361>, <&dcp_fw_clk433>;
+			clock-names = "firmware-0", "firmware-1";
+			apple,connector-type = "HDMI-A";
+			apple,dptx-phy = <4>;
+			phys = <&lpdptx_phy>;
+			phy-names = "dp-phy";
+			hdmi-hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
+			hdmi-pwren-gpios = <&smc_pcio 1 GPIO_ACTIVE_HIGH>;
+			dp2hdmi-pwren-gpios = <&smc_pcio 2 GPIO_ACTIVE_HIGH>;
+			phandle = <&dcp>;
+			/* Required bus properties for 'piodma' subdevice iommu-addresses. */
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+			status = "disabled";
+
+			disp0_piodma: piodma {
+				iommus = <&disp0_dart 16>;
+				phandle = <&disp0_piodma>;
+				status = "disabled";
+			};
+		};
+
+		/*
+		 * External USB-C display pipeline 0 (post-office mailbox 6, crossbar
+		 * source 2 = 2 * dp-switch-ufp-endpoint 1): verified and enabled
+		 * atomically by the bootloader.
+		 */
+		dcpext_mbox: mailbox@316020600 {
+			compatible = "apple,t8152-ascwrap-v8-mailbox";
+			reg = <0x3 0x16020600 0x0 0x80>;
+			interrupts = <AIC_IRQ 305 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 265 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			status = "disabled";
+		};
+
+		dcpext0: dcp@32ae00000 {
+			compatible = "apple,t8152-dcpext", "apple,dcpext";
+			reg = <0x3 0x2ae00000 0x0 0x74000>,
+			      <0x3 0x28000000 0x0 0xd14000>,
+			      <0x3 0x2a240000 0x0 0x10000>,
+			      <0x3 0x2a3ac000 0x0 0x4000>,
+			      <0x3 0x2a800000 0x0 0x7f4000>,
+			      <0x3 0x02800000 0x0 0x1d4000>,
+			      <0x3 0x2a850000 0x0 0x4000>;
+			reg-names = "coproc", "disp-0", "disp-1", "disp-2",
+				    "disp-3", "disp-4", "iop-vbar";
+			mboxes = <&dcpext_mbox>;
+			mbox-names = "mbox";
+			iommus = <&dcpext0_dart 23>;
+			power-domains = <&ps_dispext0_cpu>;
+			dma-coherent;
+			/* ADT pmgr bwr-agent DISP_EXT0 (BIRQ 0x34, agent 3 -> +0x2c000). */
+			apple,bw-scratch = <&dcpext0_pmc 0 5 0>;
+			apple,iomfb-surfaces = <1 1 0 0>;
+			apple,hdcp-channels = <7 8>;
+			apple,clock-ids = <365 434>;
+			clocks = <&dcpext0_fw_clk365>, <&dcpext0_fw_clk434>;
+			clock-names = "firmware-0", "firmware-1";
+			apple,dcp-index = <1>;
+			apple,connector-type = "USB-C";
+			apple,typec-dptx-phys = <0 1 3>;
+			apple,typec-mux-indices = <2 2 2>;
+			phys = <&atc0_phy PHY_TYPE_DP>, <&atc1_phy PHY_TYPE_DP>,
+			       <&atc3_phy PHY_TYPE_DP>;
+			phy-names = "typec0", "typec1", "typec2";
+			mux-controls = <&dpxbar0 0>, <&dpxbar1 0>, <&dpxbar3 0>;
+			mux-control-names = "typec0", "typec1", "typec2";
+			phandle = <&dcpext0>;
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+			status = "disabled";
+
+			dispext0_piodma: piodma {
+				iommus = <&dispext0_dart 16>;
+				phandle = <&dispext0_piodma>;
+				status = "disabled";
+			};
+
+			typec-routes {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				route@0 {
+					reg = <0>;
+					mode-switch;
+					status = "disabled";
+
+					port {
+						dcpext0_typec0: endpoint {
+							remote-endpoint = <&typec0_dcpext0>;
+						};
+					};
+				};
+
+				route@1 {
+					reg = <1>;
+					mode-switch;
+					status = "disabled";
+
+					port {
+						dcpext0_typec1: endpoint {
+							remote-endpoint = <&typec1_dcpext0>;
+						};
+					};
+				};
+
+				route@2 {
+					reg = <2>;
+					mode-switch;
+					status = "disabled";
+
+					port {
+						dcpext0_typec2: endpoint {
+							remote-endpoint = <&typec3_dcpext0>;
+						};
+					};
+				};
+			};
+		};
+
+		/*
+		 * External USB-C display pipeline 1 (post-office mailbox 7, crossbar
+		 * source 4 = 2 * dp-switch-ufp-endpoint 2): verified and enabled
+		 * atomically by the bootloader.
+		 */
 		dcpext1_mbox: mailbox@316020700 {
 			compatible = "apple,t8152-ascwrap-v8-mailbox";
 			reg = <0x3 0x16020700 0x0 0x80>;
@@ -732,27 +576,93 @@
 				     <AIC_IRQ 266 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "send-empty", "recv-not-empty";
 			#mbox-cells = <0>;
+			status = "disabled";
 		};
 
-		/* ADT dcpext1: crossbar UFP2, firmware SID23, scanout SID0. */
-		dcpext1_iboot: display@502e00000 {
-			compatible = "apple,t8152-dcp-iboot";
+		dcpext1: dcp@502e00000 {
+			compatible = "apple,t8152-dcpext", "apple,dcpext";
 			reg = <0x5 0x02e00000 0x0 0x74000>,
-			      <0x3 0x03a12d00 0x0 0xc0>;
-			reg-names = "coproc", "coproc-psd";
+			      <0x5 0x00000000 0x0 0xd14000>,
+			      <0x5 0x02240000 0x0 0x10000>,
+			      <0x5 0x023ac000 0x0 0x4000>,
+			      <0x5 0x02800000 0x0 0x7f4000>,
+			      <0x3 0x02800000 0x0 0x1d4000>,
+			      <0x5 0x02850000 0x0 0x4000>;
+			reg-names = "coproc", "disp-0", "disp-1", "disp-2",
+				    "disp-3", "disp-4", "iop-vbar";
 			mboxes = <&dcpext1_mbox>;
+			mbox-names = "mbox";
 			iommus = <&dcpext1_dart 23>;
 			power-domains = <&ps_dispext1_cpu>;
 			dma-coherent;
-			apple,dp-source = <2>;
-			apple,usb-c-ports = <&dcp_iboot>;
+			/* ADT pmgr bwr-agent DISP_EXT1 (BIRQ 0x2d, agent 4 -> +0x30000). */
+			apple,bw-scratch = <&dcpext1_pmc 0 5 0>;
+			apple,iomfb-surfaces = <1 1 0 0>;
+			apple,hdcp-channels = <9 10>;
+			apple,clock-ids = <369 435>;
+			clocks = <&dcpext1_fw_clk369>, <&dcpext1_fw_clk435>;
+			clock-names = "firmware-0", "firmware-1";
+			apple,dcp-index = <2>;
+			apple,connector-type = "USB-C";
+			apple,typec-dptx-phys = <0 1 3>;
+			apple,typec-mux-indices = <4 4 4>;
+			phys = <&atc0_phy PHY_TYPE_DP>, <&atc1_phy PHY_TYPE_DP>,
+			       <&atc3_phy PHY_TYPE_DP>;
+			phy-names = "typec0", "typec1", "typec2";
+			mux-controls = <&dpxbar0 0>, <&dpxbar1 0>, <&dpxbar3 0>;
+			mux-control-names = "typec0", "typec1", "typec2";
+			phandle = <&dcpext1>;
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+			status = "disabled";
 
-			scanout {
-				iommus = <&dispext1_dart 0>;
-				dma-coherent;
+			dispext1_piodma: piodma {
+				iommus = <&dispext1_dart 16>;
+				phandle = <&dispext1_piodma>;
+				status = "disabled";
 			};
 
-		};
+			typec-routes {
+				#address-cells = <1>;
+				#size-cells = <0>;
 
+				route@0 {
+					reg = <0>;
+					mode-switch;
+					status = "disabled";
+
+					port {
+						dcpext1_typec0: endpoint {
+							remote-endpoint = <&typec0_dcpext1>;
+						};
+					};
+				};
+
+				route@1 {
+					reg = <1>;
+					mode-switch;
+					status = "disabled";
+
+					port {
+						dcpext1_typec1: endpoint {
+							remote-endpoint = <&typec1_dcpext1>;
+						};
+					};
+				};
+
+				route@2 {
+					reg = <2>;
+					mode-switch;
+					status = "disabled";
+
+					port {
+						dcpext1_typec2: endpoint {
+							remote-endpoint = <&typec3_dcpext1>;
+						};
+					};
+				};
+			};
+		};
 	};
 };

@@ -38,6 +38,8 @@
 			function = LED_FUNCTION_KBD_BACKLIGHT;
 			color = <LED_COLOR_ID_WHITE>;
 			max-brightness = <255>;
+			/* Apple's brightness table tops out at 70 % duty */
+			max-duty-cycle-bp = <7000>;
 			default-state = "keep";
 		};
 	};
@@ -62,6 +64,8 @@
 	apple,iomfb-surfaces = <1 1 0 0>;
 	apple,camera-indicator-surface = <3>;
 	apple,panel-camera-above-active-area;
+	apple,panel-size = <2560 1600>;
+	apple,panel-corner-radius = <0 0>;
 
 	panel: panel {
 		compatible = "apple,panel-j493", "apple,panel";
@@ -91,6 +95,12 @@
 	status = "okay";
 	#address-cells = <1>;
 	#size-cells = <0>;
+	/* ADT phy-test entries (phy-test-num 5): replayed after display pipe power loss. */
+	apple,dphy-test = <1 0xad 0x02>,
+			  <2 0x72 0x00>,
+			  <2 0x6b 0x47>,
+			  <3 0x10 0x0e>,
+			  <5 0x0b 0x0e>;
 
 	dfr_panel: panel@0 {
 		compatible = "apple,j493-summit", "apple,summit";
@@ -125,6 +135,7 @@
 		apple,antenna-sku = "XX";
 		brcm,board-type = "apple,kyushu";
 		brcm,ccode-map-trivial;
+		wakeup-source;
 	};
 
 	bluetooth0: bluetooth@0,1 {
@@ -243,6 +254,8 @@
 
 &aop_audio {
 	apple,chassis-name = "J493";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 	apple,machine-kind = "MacBook Pro";
 };
 
@@ -347,6 +360,7 @@
 &isp {
 	apple,platform-id = <6>;
 	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 };
 
 &pmp_report_isp_sys {

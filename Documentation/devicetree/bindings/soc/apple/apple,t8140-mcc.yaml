@@ -35,6 +35,7 @@ select:
           - apple,t8132-mcc
           - apple,t8140-mcc
           - apple,t8142-mcc
+          - apple,t8152-mcc
   required:
     - compatible
 
@@ -94,6 +95,7 @@ allOf:
                 - enum:
                     - apple,t6041-mcc
                     - apple,t8142-mcc
+                    - apple,t8152-mcc
                 - const: apple,t8140-mcc
 
         reg:
@@ -132,6 +134,31 @@ allOf:
             Optional T8132 per-channel DCS_CTL register windows kept separate
             from the parent reg array so older kernels still see only the
             multicast cache apertures.
+          properties:
+            reg:
+              minItems: 1
+              maxItems: 8
+              description:
+                Per-channel DCS_CTL control register words for populated DRAM
+                channels.
+
+            reg-names:
+              minItems: 1
+              maxItems: 8
+              items:
+                pattern: '^dcs[0-7]$'
+
+          required:
+            - reg
+
+        "^dcs-ctl@[0-9a-f]+$":
+          type: object
+          additionalProperties: false
+          description:
+            Optional T8142 per-channel DCS_CTL register windows kept under
+            dcs-ctl rather than dcs so older kernels (which reject an
+            unexpected dcs child) ignore it and keep probing the cache
+            apertures.
           properties:
             reg:
               minItems: 1

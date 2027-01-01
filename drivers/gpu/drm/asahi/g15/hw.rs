@@ -60,8 +60,8 @@ pub(crate) enum Board {
     None,
 }
 
-/// Per-SoC placement and size of the initdata objects that differ between G15 firmware
-/// builds; everything else keeps the canonical [`va`] values.
+/// Per-SoC placement and size of the initdata objects, and the render path capabilities, that
+/// differ between G15 firmware builds; everything else keeps the canonical [`va`] values.
 pub(crate) struct Layout {
     /// Root object version word.
     pub(crate) root_magic: u64,
@@ -78,6 +78,10 @@ pub(crate) struct Layout {
     /// may write the window; and the unmapped slots whose flag word is nevertheless 1.
     pub(crate) record_slots: &'static [(u32, u32, bool)],
     pub(crate) record_empty_writable: &'static [u8],
+    /// The firmware render path takes the mesh output hint (`DRM_ASAHI_RENDER_MESH_OUTPUT`)
+    /// over a primed parameter buffer: submit admits the hint and GET_PARAMS publishes
+    /// `DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT`.
+    pub(crate) mesh_output: bool,
 }
 
 /// Compute command register values that scale with the cluster count.
@@ -111,6 +115,8 @@ pub(crate) mod t6030 {
         iomaps: &super::IOMAPS,
         record_slots: &[],
         record_empty_writable: &[],
+        // Not qualified: no mesh render has run on the G15S render path.
+        mesh_output: false,
     };
 
     /// The two-cluster compute register values.
@@ -203,25 +209,11 @@ pub(crate) mod t6030 {
           // UUID dbf37c40-ead5-3760-9441-995018782955 and uses the same
           // 0x0c08e21e83800490 InitData ABI. Pin its complete measured TEXT
           // digest here, rather than enabling the bring-up prefix override.
+          // The J514S boot chain loads the same image (identical sizes,
+          // marker and digest), so the build does not name a board.
           FirmwareBuild {
-            name: "J516S B0 RTKit-2419.140.12 (maintained 14.x handoff)",
-            machine: Some(kernel::c_str!("apple,j516s")),
-            text_size: 0x5c000,
-            data_size: 0x114000,
-            marker: 0x58e88,
-            boot_filled: &[],
-            text_sha256: [
-                0xda, 0x26, 0xec, 0xca, 0xb1, 0xf8, 0x59, 0x8d,
-                0xa8, 0x0c, 0x85, 0x5e, 0xca, 0x91, 0x65, 0x20,
-                0x40, 0x6d, 0x1d, 0x06, 0x70, 0xf1, 0xd4, 0x70,
-                0xe7, 0x9b, 0xb9, 0xb0, 0x22, 0x09, 0xdb, 0x53,
-            ],
-          },
-          // The J514S (14-inch) boot chain loads the same B0 image: its
-          // measured TEXT digest, sizes and marker match the J516S row above.
-          FirmwareBuild {
-            name: "J514S B0 RTKit-2419.140.12 (maintained 14.x handoff)",
-            machine: Some(kernel::c_str!("apple,j514s")),
+            name: "T6030 B0 RTKit-2419.140.12 (maintained 14.x handoff)",
+            machine: None,
             text_size: 0x5c000,
             data_size: 0x114000,
             marker: 0x58e88,
@@ -596,8 +588,9 @@ pub(crate) mod client {
     pub(crate) const TPC_SLOT_SIZE: u64 = 0x200000;
     pub(crate) const TILEMAP_SLOT_SIZE: u64 = 0x100000;
     pub(crate) const TPC_SLOT_STRIDE: u64 = 0x4000000;
-    pub(crate) const CT: u64 = 0x7080000000;
-    pub(crate) const CT_STRIDE: u64 = 0x1000000;
+    /// Clustering buffers lie in the gaps of the pass slots: after each TPC and each tilemap.
+    pub(crate) const CT: u64 = 0x7041000000;
+    pub(crate) const CT_STRIDE: u64 = 0x2000000;
     pub(crate) const CT_SIZE: u64 = 0x400000;
     pub(crate) const PB_HEAP: u64 = 0x70c0000000;
     pub(crate) const PB_HEAP_SIZE: u64 = 0x20000000;
@@ -621,17 +614,17 @@ pub(crate) mod sizes {
     pub(crate) const FREELIST_SEED: u32 = 8192;
     pub(crate) const QUEUE_CAP: u32 = 0x500;
     pub(crate) const COMPUTE_SLOTS: usize = 16;
-    pub(crate) const RENDER_SLOTS: usize = 16;
-    pub(crate) const CT_BUFS: usize = 2 * RENDER_SLOTS;
-    pub(crate) const CLUSTER_PB_PAGES: u32 = 0x3c;
+    /// Three full prefixes of renders and a short one.
+    pub(crate) const RENDER_SLOTS: usize = 28;
+    pub(crate) const CT_BUFS: usize = 32;
     pub(crate) const MAX_ATTACHMENTS: usize = 16;
-    pub(crate) const MAX_CLIENT: usize = 320;
+    pub(crate) const MAX_CLIENT: usize = 512;
     pub(crate) const PB_PAGES: u32 = 16384;
     pub(crate) const PB_BLOCKS: u32 = 4096;
     pub(crate) const PB_LIST_RECORDS: u32 = 4096;
     pub(crate) const PB_GROW_STEP: u32 = 10;
-    /// Flights (published prefixes) in flight at most; the second must be of the same VM.
-    pub(crate) const FLIGHTS: usize = 2;
+    /// Flights (published prefixes) in flight at most, all of the same VM.
+    pub(crate) const FLIGHTS: usize = 4;
     /// Jobs per compute horizon, and scheduler credits per queue.
     pub(crate) const HORIZON_JOBS: u32 = 16;
     /// Unconsumed records per 256-entry channel ring a prefix may be posted behind.
@@ -639,6 +632,18 @@ pub(crate) mod sizes {
     /// Policy bound on logical queues reported in QUEUE_LIMITS (not a firmware limit).
     pub(crate) const MAX_QUEUES: u32 = 58;
 }
+
+// The clustering buffers fit between the TPCs and the tilemaps of the pass slots, and both end
+// below the PB heap.
+const _: () = {
+    use client::*;
+    assert!(CT_STRIDE * 2 == TPC_SLOT_STRIDE);
+    assert!(TPC + TPC_SIZE <= CT && CT + CT_SIZE <= TILEMAP);
+    assert!(TILEMAP + TILEMAP_SIZE <= CT + CT_STRIDE);
+    assert!(CT + CT_STRIDE + CT_SIZE <= TPC + TPC_SLOT_STRIDE);
+    assert!(TPC + sizes::RENDER_SLOTS as u64 * TPC_SLOT_STRIDE <= PB_HEAP);
+    assert!(CT + sizes::CT_BUFS as u64 * CT_STRIDE <= PB_HEAP);
+};
 
 /// Firmware channels, doorbells, seeds and identifiers.
 pub(crate) mod engine {
@@ -677,12 +682,12 @@ pub(crate) mod tuning {
     pub(crate) const CROSS_ENGINE_HOLD: u32 = 1;
     /// Compute-only jobs folded into one prefix.
     pub(crate) const COMPUTE_HORIZON: u32 = 16;
-    /// Renders per prefix (half of the pass slots), with submit-ahead.
+    /// Renders per prefix, with submit-ahead.
     pub(crate) const PREFIX_RENDERS: u32 = 8;
     pub(crate) const SUBMIT_AHEAD: bool = true;
     /// Computes and renders in one prefix.
     pub(crate) const MIXED_PREFIX: bool = true;
-    /// Two-cluster vertex clustering.
+    /// Vertex work on all clusters.
     pub(crate) const VERTEX_CLUSTERING: bool = true;
     /// Background zeroing of retired storage; also zero aux, heap and scene-user.
     pub(crate) const CT_ASYNC: bool = true;
@@ -690,7 +695,7 @@ pub(crate) mod tuning {
     /// Rotating compute-slot cursor.
     pub(crate) const SLOT_ROTATE: bool = true;
     /// Flights per VM.
-    pub(crate) const MAX_INFLIGHT: u32 = 2;
+    pub(crate) const MAX_INFLIGHT: u32 = 4;
     /// PB growth through event 7 / DEVCTL 7, from the initial posting of [`PB_BLOCKS`].
     pub(crate) const PB_GROW: bool = true;
     /// PB blocks posted at (re)initialization: 64 blocks of 128 KiB (8 MiB).

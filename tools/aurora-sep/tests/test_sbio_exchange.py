@@ -64,7 +64,7 @@ impl<'a, T> std::ops::DerefMut for Guard<'a, T> {
 }
 struct CondVar(std::sync::Condvar);
 impl CondVar {
-    fn wait_interruptible_timeout<T>(&self, g: &mut Guard<'_, T>, j: u64) -> CondVarTimeoutResult {
+    fn wait_timeout<T>(&self, g: &mut Guard<'_, T>, j: u64) -> CondVarTimeoutResult {
         let inner = g.0.take().unwrap();
         let (inner, r) = self.0.wait_timeout(inner, Duration::from_millis(j)).unwrap();
         g.0 = Some(inner);
@@ -103,6 +103,7 @@ mod transfer {
 struct SepData {
     shutting_down: AtomicBool,
     sbio_ready: AtomicBool,
+    left_unanswered: AtomicBool,
     sbio_rx: Mutex<transfer::Reassembly>,
     sbio_wq: CondVar,
     sbio_exchange_lock: Mutex<()>,
@@ -122,6 +123,7 @@ fn main() {
     let sep: &'static SepData = Box::leak(Box::new(SepData {
         shutting_down: AtomicBool::new(false),
         sbio_ready: AtomicBool::new(true),
+        left_unanswered: AtomicBool::new(false),
         sbio_rx: Mutex::new(transfer::Reassembly { active: None, done: None }),
         sbio_wq: CondVar(std::sync::Condvar::new()),
         sbio_exchange_lock: Mutex::new(()),

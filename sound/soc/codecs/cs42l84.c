@@ -93,7 +93,15 @@ struct cs42l84_private {
 	int bclk;
 	u8 pll_mclk_f;
 	u32 srate;
+	/* Guards stream_use, resume_capture, the PLL setup and the clock switch */
+	struct mutex stream_lock;
 	u8 stream_use;
+	/* A capture was open over a sleep and is not back on the bus clock */
+	bool resume_capture;
+	/* The host clocks that capture: from its trigger, which may be atomic */
+	bool resume_clocked;
+	struct snd_soc_component *component;
+	struct work_struct resume_capture_work;
 	bool dsp_a;
 	int hs_type;
 	u8 hs_gnd_sel;
@@ -701,7 +709,7 @@ struct cs42l84_pll_params {
 static const struct cs42l84_pll_params pll_ratio_table[] = {
 	{  2822400, 1, 0, 0x40, 0x000000, 0x03, 0x10, 11289600},
 	{  3072000, 1, 0, 0x40, 0x000000, 0x03, 0x10, 12288000},
-	{  5644800, 1, 0, 0x40, 0x000000, 0x03, 0x10, 11289600},
+	{  5644800, 1, 1, 0x40, 0x000000, 0x03, 0x10, 11289600},
 	{  6144000, 1, 1, 0x40, 0x000000, 0x03, 0x10, 12288000},
 	{ 11289600, 0, 0, 0, 0, 0, 0,                 11289600},
 	{ 12288000, 0, 0, 0, 0, 0, 0,                 12288000},
@@ -715,10 +723,15 @@ static int cs42l84_pll_config(struct snd_soc_component *component)
 	u32 clk;
 	u32 fsync;
 
+	guard(mutex)(&cs42l84->stream_lock);
+
 	clk = cs42l84->bclk;
 
-	/* Don't reconfigure if there is an audio stream running */
-	if (cs42l84->stream_use) {
+	/*
+	 * Don't reconfigure if there is an audio stream running, or a capture
+	 * that is about to go on after a sleep.
+	 */
+	if (cs42l84->stream_use || cs42l84->resume_capture) {
 		if (pll_ratio_table[cs42l84->pll_config].bclk == clk)
 			return 0;
 		else
@@ -958,12 +971,26 @@ static int cs42l84_set_sysclk(struct snd_soc_dai *dai,
 	return -EINVAL;
 }
 
-static int cs42l84_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
+static void cs42l84_stop_pll(struct snd_soc_component *component)
 {
-	struct snd_soc_component *component = dai->component;
+	snd_soc_component_update_bits(component, CS42L84_PLL_CTL1,
+				      CS42L84_PLL_CTL1_EN, 0);
+	snd_soc_component_update_bits(component, CS42L84_CCM_CTL4,
+				      CS42L84_CCM_CTL4_REFCLK_EN, 0);
+}
+
+/*
+ * @clocked: for an unmute outside the PCM's own calls, whether the host still
+ * clocks the stream. If not, the codec stays on the oscillator: -EAGAIN.
+ */
+static int cs42l84_mute_stream_locked(struct snd_soc_component *component,
+				      int mute, int stream, const bool *clocked)
+{
 	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(component);
 	unsigned int regval;
 	int ret;
+
+	lockdep_assert_held(&cs42l84->stream_lock);
 
 	if (mute) {
 		bool playback_active = (stream == SNDRV_PCM_STREAM_PLAYBACK) &&
@@ -1035,18 +1062,17 @@ static int cs42l84_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 					 * order as the mute path.
 					 */
 					dev_warn(component->dev, "PLL failed to lock: %d\n", ret);
-					snd_soc_component_update_bits(component,
-								      CS42L84_PLL_CTL1,
-								      CS42L84_PLL_CTL1_EN, 0);
-					snd_soc_component_update_bits(component,
-								      CS42L84_CCM_CTL4,
-								      CS42L84_CCM_CTL4_REFCLK_EN,
-								      0);
+					cs42l84_stop_pll(component);
 					return ret;
 				}
 
 				if (regval & CS42L84_PLL_LOCK_STATUS_ERROR)
 					dev_warn(component->dev, "PLL lock error\n");
+
+				if (clocked && !READ_ONCE(*clocked)) {
+					cs42l84_stop_pll(component);
+					return -EAGAIN;
+				}
 
 				/* PLL must be running to drive glitchless switch logic */
 				snd_soc_component_update_bits(component,
@@ -1056,6 +1082,11 @@ static int cs42l84_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 					| FIELD_PREP(CS42L84_CCM_CTL1_MCLK_FREQ, cs42l84->pll_mclk_f));
 				usleep_range(CS42L84_CLOCK_SWITCH_DELAY_US, CS42L84_CLOCK_SWITCH_DELAY_US*2);
 			} else {
+				if (clocked && !READ_ONCE(*clocked)) {
+					cs42l84_stop_pll(component);
+					return -EAGAIN;
+				}
+
 				snd_soc_component_update_bits(component,
 					CS42L84_CCM_CTL1,
 					CS42L84_CCM_CTL1_MCLK_SRC | CS42L84_CCM_CTL1_MCLK_FREQ,
@@ -1076,11 +1107,79 @@ static int cs42l84_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 	return 0;
 }
 
+static int cs42l84_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
+{
+	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(dai->component);
+
+	guard(mutex)(&cs42l84->stream_lock);
+	cs42l84->component = dai->component;
+	/* The capture ends, or a new prepare brings it back by itself. */
+	if (stream == SNDRV_PCM_STREAM_CAPTURE)
+		WRITE_ONCE(cs42l84->resume_capture, false);
+
+	return cs42l84_mute_stream_locked(dai->component, mute, stream, NULL);
+}
+
+/*
+ * ASoC's card resume unmutes the playback streams only, and a PCM that
+ * advertises RESUME goes on without another prepare. A capture that was open
+ * over the sleep would then run on the codec's own oscillator instead of the
+ * bus clock. Bring it back once the host has triggered it: its DAI's trigger
+ * runs before the codec's, so the bus clock is there. If the PLL doesn't lock,
+ * or the host stops the stream meanwhile, the next trigger tries again.
+ */
+static void cs42l84_resume_capture_work(struct work_struct *work)
+{
+	struct cs42l84_private *cs42l84 = container_of(work, struct cs42l84_private,
+						       resume_capture_work);
+
+	guard(mutex)(&cs42l84->stream_lock);
+	if (!cs42l84->resume_capture || !READ_ONCE(cs42l84->resume_clocked))
+		return;
+	if (!cs42l84_mute_stream_locked(cs42l84->component, 0, SNDRV_PCM_STREAM_CAPTURE,
+					&cs42l84->resume_clocked))
+		WRITE_ONCE(cs42l84->resume_capture, false);
+}
+
+/* May be atomic, and the clock switch sleeps: leave it to the work. */
+static int cs42l84_trigger(struct snd_pcm_substream *substream, int cmd,
+			   struct snd_soc_dai *dai)
+{
+	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(dai->component);
+
+	if (substream->stream != SNDRV_PCM_STREAM_CAPTURE ||
+	    !READ_ONCE(cs42l84->resume_capture))
+		return 0;
+
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		WRITE_ONCE(cs42l84->resume_clocked, true);
+		schedule_work(&cs42l84->resume_capture_work);
+		break;
+	default:
+		/* One that runs already checks this before it leaves the oscillator */
+		WRITE_ONCE(cs42l84->resume_clocked, false);
+		cancel_work(&cs42l84->resume_capture_work);
+		break;
+	}
+
+	return 0;
+}
+
+static const u64 cs42l84_selectable_formats =
+	SND_SOC_POSSIBLE_DAIFMT_I2S	|
+	SND_SOC_POSSIBLE_DAIFMT_IB_IF;
+
 static const struct snd_soc_dai_ops cs42l84_ops = {
 	.hw_params	= cs42l84_pcm_hw_params,
 	.set_fmt	= cs42l84_set_dai_fmt,
 	.set_sysclk	= cs42l84_set_sysclk,
 	.mute_stream	= cs42l84_mute_stream,
+	.trigger	= cs42l84_trigger,
+	.auto_selectable_formats	= &cs42l84_selectable_formats,
+	.num_auto_selectable_formats	= 1,
 };
 
 #define CS42L84_FORMATS (SNDRV_PCM_FMTBIT_S16_LE |\
@@ -1124,6 +1223,21 @@ static const struct cs42l84_irq_params irq_params_table[] = {
 };
 
 /*
+ * A seated plug need not generate another edge. Retry a failed live
+ * sense read once, including the confirmation after DCID has cleared
+ * the sticky edges. Never retry the clear-on-read interrupt register.
+ */
+static int cs42l84_read_plug_status(struct cs42l84_private *cs42l84, unsigned int *reg)
+{
+	int ret;
+
+	ret = regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, reg);
+	if (ret)
+		ret = regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, reg);
+	return ret;
+}
+
+/*
  * Poll for Apple remote button pulses while a mic-equipped headset is
  * attached. CS42L84 has no known interrupt source for these (the only
  * entry in irq_params_table is TSRS plug/unplug), so this polls the two
@@ -1145,7 +1259,7 @@ static bool cs42l84_sense_plugged(struct cs42l84_private *cs42l84)
 	unsigned int reg;
 	u8 state;
 
-	if (regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg))
+	if (cs42l84_read_plug_status(cs42l84, &reg))
 		return false;
 
 	if (cs42l84->ring_detect)
@@ -1991,11 +2105,11 @@ static void cs42l84_setup_plug_detect(struct cs42l84_private *cs42l84)
 			CS42L84_MSM_BLOCK_EN3_TR_SENSE,
 			CS42L84_MSM_BLOCK_EN3_TR_SENSE);
 
-	/* Save the initial status of the tip sense */
-	regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg);
-	cs42l84->tip_state = (((char) reg) &
-		      (CS42L84_TS_PLUG | CS42L84_TS_UNPLUG)) >>
-		      CS42L84_TS_PLUG_SHIFT;
+	/* A failed read cannot establish a plug. Leave it to the next edge. */
+	if (cs42l84_read_plug_status(cs42l84, &reg))
+		cs42l84->tip_state = CS42L84_TRANS;
+	else
+		cs42l84->tip_state = FIELD_GET(CS42L84_TS_PLUG | CS42L84_TS_UNPLUG, reg);
 
 	/* Set mic-detection threshold */
 	regmap_update_bits(cs42l84->regmap,
@@ -2014,6 +2128,23 @@ static void cs42l84_setup_plug_detect(struct cs42l84_private *cs42l84)
 	regmap_update_bits(cs42l84->regmap,
 		CS42L84_HS_CLAMP_DISABLE, 1, 1);
 
+}
+
+/*
+ * Called with irq_lock held after cs42l84_setup_plug_detect(). A seated
+ * plug already matches tip_state, so the IRQ handler may see no change.
+ * Detect it now for set_jack() and only unmask the ring if it stayed in.
+ */
+static void cs42l84_tip_detect_setup(struct cs42l84_private *cs42l84)
+{
+	cs42l84->ring_state = CS42L84_UNPLUG;
+	if (cs42l84->tip_state == CS42L84_PLUG)
+		cs42l84_detect_hs(cs42l84);
+
+	if (cs42l84->tip_state == CS42L84_PLUG)
+		cs42l84_set_interrupt_masks(cs42l84, 0);
+	else
+		cs42l84_set_interrupt_masks(cs42l84, CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
 }
 
 /*
@@ -2066,8 +2197,7 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
 	int ret, devid;
 	unsigned int reg;
 
-	cs42l84 = devm_kzalloc(&i2c_client->dev, sizeof(struct cs42l84_private),
-			       GFP_KERNEL);
+	cs42l84 = devm_kzalloc_obj(&i2c_client->dev, struct cs42l84_private);
 	if (!cs42l84)
 		return -ENOMEM;
 
@@ -2075,6 +2205,12 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
 	cs42l84->hs_gnd_sel = CS42L84_DCID_GND_HS3;
 	i2c_set_clientdata(i2c_client, cs42l84);
 	mutex_init(&cs42l84->irq_lock);
+	mutex_init(&cs42l84->stream_lock);
+
+	ret = devm_work_autocancel(&i2c_client->dev, &cs42l84->resume_capture_work,
+				   cs42l84_resume_capture_work);
+	if (ret)
+		return ret;
 
 	ret = cs42l84_init_regmap(i2c_client, cs42l84);
 	if (ret) {
@@ -2190,8 +2326,7 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
 			cs42l84->tip_state = CS42L84_UNPLUG;
 		}
 	} else {
-		cs42l84_set_interrupt_masks(cs42l84,
-					    CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+		cs42l84_tip_detect_setup(cs42l84);
 	}
 
 	mutex_unlock(&cs42l84->irq_lock);
@@ -2202,6 +2337,7 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
 	if (ret < 0)
 		goto err_shutdown;
 
+	device_enable_async_suspend(&i2c_client->dev);
 	return 0;
 
 err_shutdown:
@@ -2225,6 +2361,7 @@ static void cs42l84_i2c_remove(struct i2c_client *i2c_client)
 		free_irq(i2c_client->irq, cs42l84);
 
 	cancel_delayed_work_sync(&cs42l84->remote_poll_work);
+	cancel_work_sync(&cs42l84->resume_capture_work);
 
 	gpiod_set_value_cansleep(cs42l84->reset_gpio, 0);
 }
@@ -2444,6 +2581,7 @@ static int cs42l84_power_down(struct device *dev)
 	if (i2c_client->irq)
 		disable_irq(i2c_client->irq);
 	cancel_delayed_work_sync(&cs42l84->remote_poll_work);
+	cancel_work_sync(&cs42l84->resume_capture_work);
 
 	mutex_lock(&cs42l84->irq_lock);
 	cs42l84_remote_stop(cs42l84);
@@ -2493,23 +2631,14 @@ static void cs42l84_resume_plug_detect(struct cs42l84_private *cs42l84)
 			cs42l84->hs_type = 0;
 			snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
 		}
-	} else if (cs42l84->tip_state == CS42L84_PLUG) {
-		cs42l84->ring_state = CS42L84_UNPLUG;
-		cs42l84_detect_hs(cs42l84);
-		if (cs42l84->tip_state == CS42L84_PLUG)
-			cs42l84_set_interrupt_masks(cs42l84, 0);
-		else
-			cs42l84_set_interrupt_masks(cs42l84,
-						    CS42L84_RS_PLUG |
-						    CS42L84_RS_UNPLUG);
 	} else {
-		cs42l84->ring_state = CS42L84_UNPLUG;
-		/* As on an unplug: the cache may hold a headset's bias */
-		cs42l84_revert_hs(cs42l84);
-		cs42l84->hs_type = 0;
-		snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
-		cs42l84_set_interrupt_masks(cs42l84,
-					    CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+		if (cs42l84->tip_state != CS42L84_PLUG) {
+			/* The cache may still hold the old headset's bias. */
+			cs42l84_revert_hs(cs42l84);
+			cs42l84->hs_type = 0;
+			snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
+		}
+		cs42l84_tip_detect_setup(cs42l84);
 	}
 }
 
@@ -2520,6 +2649,31 @@ static int cs42l84_suspend(struct device *dev)
 		return 0;
 
 	return cs42l84_power_down(dev);
+}
+
+/*
+ * The codec restarts on its internal oscillator with the PLL off, and stops
+ * answering if it is moved to a clock that isn't running. Put the clock
+ * registers in the cache back to that state, so the sync after this can't
+ * select the PLL; the next unmute sets the clocks up, for an open capture the
+ * one cs42l84_resume_capture_work() does. This only reaches the cache: the bus
+ * is still closed.
+ */
+static void cs42l84_reset_clocks(struct cs42l84_private *cs42l84)
+{
+	guard(mutex)(&cs42l84->stream_lock);
+
+	regmap_write(cs42l84->regmap, CS42L84_CCM_CTL1, CS42L84_CCM_CTL1_RCO);
+	regmap_update_bits(cs42l84->regmap, CS42L84_PLL_CTL1,
+			   CS42L84_PLL_CTL1_EN, 0);
+	regmap_update_bits(cs42l84->regmap, CS42L84_CCM_CTL4,
+			   CS42L84_CCM_CTL4_REFCLK_EN, 0);
+	regmap_update_bits(cs42l84->regmap, CS42L84_DAC_CTL1,
+			   CS42L84_DAC_CTL1_UNMUTE, 0);
+	WRITE_ONCE(cs42l84->resume_clocked, false);
+	if (cs42l84->stream_use & BIT(SNDRV_PCM_STREAM_CAPTURE))
+		WRITE_ONCE(cs42l84->resume_capture, true);
+	cs42l84->stream_use = 0;
 }
 
 static int cs42l84_resume(struct device *dev)
@@ -2534,21 +2688,7 @@ static int cs42l84_resume(struct device *dev)
 
 	mutex_lock(&cs42l84->irq_lock);
 
-	/*
-	 * The codec restarts on its internal oscillator with the PLL off, and
-	 * stops answering if it is moved to a clock that isn't running. Put
-	 * the clock registers in the cache back to that state, so the sync
-	 * below can't select the PLL; the next unmute sets the clocks up.
-	 * This only reaches the cache: the bus is still closed.
-	 */
-	regmap_write(cs42l84->regmap, CS42L84_CCM_CTL1, CS42L84_CCM_CTL1_RCO);
-	regmap_update_bits(cs42l84->regmap, CS42L84_PLL_CTL1,
-			   CS42L84_PLL_CTL1_EN, 0);
-	regmap_update_bits(cs42l84->regmap, CS42L84_CCM_CTL4,
-			   CS42L84_CCM_CTL4_REFCLK_EN, 0);
-	regmap_update_bits(cs42l84->regmap, CS42L84_DAC_CTL1,
-			   CS42L84_DAC_CTL1_UNMUTE, 0);
-	cs42l84->stream_use = 0;
+	cs42l84_reset_clocks(cs42l84);
 	cs42l84->hp_adc_up_pending = false;
 
 	/* Out of reset, as in probe */

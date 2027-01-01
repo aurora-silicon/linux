@@ -117,6 +117,7 @@ void dcp_ack(struct apple_dcp *dcp, enum dcp_context_id context);
 /* The user may own drm_display_mode, so we need to search for our copy */
 bool lookup_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode,
 		 struct dcp_display_mode *out);
+bool dcp_mode_multi_pipe(struct apple_dcp *dcp, const struct drm_display_mode *mode);
 
 /* One line for an external display's link, sink and mode, after a mode set. */
 void dcp_link_report(struct apple_dcp *dcp, const struct drm_display_mode *mode);
@@ -125,7 +126,16 @@ u8 dcp_crtc_eotf(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		 struct drm_atomic_commit *commit);
 int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		       struct drm_atomic_commit *commit);
+#if IS_ENABLED(CONFIG_KUNIT)
+int dcp_hdr_send(struct apple_epic_service *service,
+		 const void *msg, size_t msg_len, void *reply, size_t reply_len,
+		 u32 *retcode, size_t *received);
+#endif
+int dcp_hdr_metadata_set(struct apple_dcp *dcp, const struct hdr_output_metadata *hdr,
+			 bool stop_on_loss);
+int dcp_hdr_infoframe_stop(struct apple_dcp *dcp, bool modeset);
 void dcp_hdr_metadata_forget(struct apple_dcp *dcp);
+void dcp_hdr_metadata_replay(struct apple_dcp *dcp);
 void dcp_hdr_service_bind(struct apple_epic_service *service);
 void dcp_hdr_service_unbind(struct apple_epic_service *service);
 int iomfb_ext26_blank(struct apple_dcp *dcp);
@@ -135,3 +145,14 @@ bool iomfb_ext26_control_complete(struct apple_dcp *dcp, u32 id, bool aborted);
 int dcp_push_nested(struct apple_dcp *dcp, enum dcp_context_id origin,
 		    const struct dcp_method_entry *call, u32 in_len, u32 out_len,
 		    void *data, dcp_callback_t cb, void *cookie);
+bool iomfb_release_mem_desc_slot(struct apple_dcp *dcp, u32 id, bool warn_piodma);
+struct dcp_get_uint_prop_resp
+dcpep_cb_get_uint_prop(struct apple_dcp *dcp, struct dcp_get_uint_prop_req *req);
+u8 iomfbep_cb_sr_set_property_int(struct apple_dcp *dcp,
+				  struct iomfb_sr_set_property_int_req *req);
+u64 dcpep_cb_get_frequency(struct apple_dcp *dcp);
+struct dcp_allocate_bandwidth_resp
+dcpep_cb_allocate_bandwidth(struct apple_dcp *dcp,
+			    struct dcp_allocate_bandwidth_req *req);
+struct dcp_rt_bandwidth dcpep_cb_rt_bandwidth(struct apple_dcp *dcp);
+u64 dcpep_cb_get_time(struct apple_dcp *dcp);

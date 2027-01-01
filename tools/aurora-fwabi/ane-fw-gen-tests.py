@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """The ANE facts file must generate exactly the hand-written ANE build table.
 
-Control: every entry of drivers/accel/ane/ane-fw-facts.json matches
+Control: every entry of tools/aurora-fwabi/facts/ane/ane-fw-facts.json matches
 ane_fw_platform.c (code pin, preload IOVAs and sizes, filled TEXT sections).
 Mutations prove the check reads each field: a flipped pin byte, a dropped
-env section, a wrong DATA size and a wrong TEXT IOVA must each fail.
+env section, a wrong DATA size, a wrong TEXT IOVA, a flipped alt pin byte and
+a dropped alt pin must each fail.
 
 Usage: tools/aurora-fwabi/ane-fw-gen-tests.py [--work DIR] [--mutation NAME]
 """
@@ -26,6 +27,9 @@ MUTATIONS = {
     'drop-ce-env': lambda e: e.update(env=e['env'][1:]),
     'data-size': lambda e: e.update(data_size=hex(int(e['data_size'], 16) + 0x4000)),
     'text-dva': lambda e: e.update(text_dva=hex(int(e['text_dva'], 16) + 0x4000)),
+    'flip-alt-pin': lambda e: 'alt' in e and e['alt'].update(
+        code_pin=f"{int(e['alt']['code_pin'][:2], 16) ^ 1:02x}" + e['alt']['code_pin'][2:]),
+    'drop-alt': lambda e: e.pop('alt', None),
 }
 
 
@@ -34,7 +38,7 @@ def main():
     ap.add_argument('--work')
     ap.add_argument('--mutation', choices=sorted(MUTATIONS))
     a = ap.parse_args()
-    facts = json.loads((ROOT / 'drivers/accel/ane/ane-fw-facts.json').read_text())
+    facts = json.loads((ROOT / 'tools/aurora-fwabi/facts/ane/ane-fw-facts.json').read_text())
     assert facts['builds'], 'no facts'
     if a.mutation:
         for e in facts['builds']:
@@ -46,12 +50,16 @@ def main():
     src = (ROOT / 'drivers/accel/ane/ane_fw_platform.c').read_text()
     gen.check(builds, src)
     # The generated C carries the same pin bytes the hand table does.
+    alts = 0
     for b in builds:
         text = gen.emit(b)
         assert f"static const u8 {b['name']}[]" in text
-        assert gen.hand(text + '\nstruct ane_fw_platform x = {\n' + text.split('};\n', 1)[1] + '\n};',
-                        b['name'])['pin'] == b['pin']
-    print(f'PASS: {len(builds)} generated ANE builds equal the hand table')
+        h = gen.hand(text + '\nstruct ane_fw_platform x = {\n' + text.rsplit('};\n', 1)[1] + '\n};', b['name'])
+        assert h['pin'] == b['pin']
+        assert h['alt'] == b['alt']
+        alts += bool(b['alt'])
+    assert alts, 'no facts entry carries an alt pin'
+    print(f'PASS: {len(builds)} generated ANE builds ({alts} with an alt pin) equal the hand table')
 
 
 if __name__ == '__main__':

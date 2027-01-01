@@ -337,7 +337,11 @@ static int apple_ptd_probe(struct platform_device *pdev)
 
 	hwmon = devm_hwmon_device_register_with_info(dev, "apple_aon_ptd", ptd,
 						     &apple_ptd_chip, NULL);
-	return PTR_ERR_OR_ZERO(hwmon);
+	if (IS_ERR(hwmon))
+		return PTR_ERR(hwmon);
+
+	device_enable_async_suspend(dev);
+	return 0;
 }
 
 static const struct of_device_id apple_ptd_of_match[] = {
@@ -345,6 +349,7 @@ static const struct of_device_id apple_ptd_of_match[] = {
 	{ .compatible = "apple,t6050-aon-ptd" },
 	{ .compatible = "apple,t8132-aon-ptd" },
 	{ .compatible = "apple,t8142-aon-ptd" },
+	{ .compatible = "apple,t8152-aon-ptd" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, apple_ptd_of_match);

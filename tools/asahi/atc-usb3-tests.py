@@ -24,6 +24,12 @@ import subprocess
 import tempfile
 
 
+def driver_source(path):
+    """atc.c with the shared types of atc-internal.h; older trees have only atc.c."""
+    internal = path.with_name("atc-internal.h")
+    return (internal.read_text() if internal.exists() else "") + path.read_text()
+
+
 def block(source, marker):
     if marker.startswith("static"):
         # Skip a forward declaration; the next opening brace after a prototype
@@ -101,7 +107,7 @@ struct apple_atcphy {
     enum atcphy_mode mode;
     enum atcphy_pipehandler_state pipe_state;
     enum atcphy_mode typec_mode;
-    bool pipe_pending, t8103_dummy_pending, t8103_usb3_retry, t8103_usb3_workaround, mode_dirty, usb_off_pending;
+    bool pipe_pending, t8103_dummy_pending, t8103_usb3_retry, t8103_usb3_workaround, mode_dirty, pipe_dirty, usb_off_pending, cio_usb3_tunnel;
     bool host_active, dwc3_running, usb3_port_off, dp_only, ss_tunables, fixed_usb2, fixed_usb3, t8140_dp_tunables, dp_tunables, cio_only, usb3_tunables;
     /* Fixed SuperSpeed lanes: their start before the reset release is modeled. */
     bool fixed_ss;
@@ -128,6 +134,9 @@ static unsigned dummy_muxes, pending_seen_at_unlock;
 static unsigned usb2_power_off_calls;
 static unsigned fixed_ss_starts;
 static unsigned ack_on;
+/* The PIPE handoff retry runs from a work item once the controller runs; only its queueing is modeled. */
+static unsigned pipe_retries_queued;
+static void atcphy_pipe_retry_queue(struct apple_atcphy *a) { (void)a; pipe_retries_queued++; }
 static int check_ret, bist_ret, unlock_ret, configure_ret;
 static bool concurrent_override_change;
 static bool model_t8132_off, model_t8132_usb2, model_t8132_usb3, model_t8132_pipe;
@@ -197,8 +206,8 @@ static int atcphy_configure_t8132(struct apple_atcphy *a, enum atcphy_mode mode)
     if (a->t8132_common_owned && a->host_active)
         return -EBUSY;
     configure_calls++;
-    if (configure_ret) { a->mode_dirty = true; return configure_ret; }
-    a->mode = mode; a->mode_dirty = false; return 0;
+    if (configure_ret) { a->mode_dirty = true; a->pipe_dirty = false; return configure_ret; }
+    a->mode = mode; a->mode_dirty = false; a->pipe_dirty = false; return 0;
 }
 static int atcphy_configure_pipehandler_usb3_host_t8132(struct apple_atcphy *a) {
     (void)a;
@@ -224,8 +233,8 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode) 
     struct apple_atcphy *a = atcphy;
     configure_calls++;
     assert(!a->t8103_dummy_pending);
-    if (!configure_ret) { a->mode = mode; a->mode_dirty = false; }
-    else a->mode_dirty = true;
+    if (!configure_ret) { a->mode = mode; a->mode_dirty = false; a->pipe_dirty = false; }
+    else { a->mode_dirty = true; a->pipe_dirty = false; }
     return configure_ret;
 }
 static void reset(enum atcphy_generation generation, bool t8140) {
@@ -243,6 +252,7 @@ static void reset(enum atcphy_generation generation, bool t8140) {
     dummy_muxes = pending_seen_at_unlock = 0;
     usb2_power_off_calls = 0;
     fixed_ss_starts = 0;
+    pipe_retries_queued = 0;
     ack_on = 1;
     check_ret = bist_ret = unlock_ret = configure_ret = 0;
     concurrent_override_change = false;
@@ -554,6 +564,24 @@ static void usb2_device_role_runs_usb2(void) {
  assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_HOST,0));
  assert(!p.usb2_device&&p.host_active&&p.mode==APPLE_ATCPHY_MODE_USB4&&!configure_calls);
  assert(p.pipe_state==ATCPHY_PIPEHANDLER_STATE_USB4&&muxes==1);
+ /* T8103/T6000 with no_ss_device: USB3 drops to USB2 and restores on host swap with T8103 BIST. */
+ reset_machine(ATCPHY_GENERATION_T8103,"apple,t6000");hw.no_ss_device=true;hw.has_usb4=true;
+ p.mode=APPLE_ATCPHY_MODE_USB3;p.typec_mode=APPLE_ATCPHY_MODE_USB3;
+ assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_DEVICE,0));
+ assert(p.usb2_device&&p.mode==APPLE_ATCPHY_MODE_USB2&&p.typec_mode==APPLE_ATCPHY_MODE_USB3);
+ assert(configure_calls==1&&!p.host_active&&p.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY&&!muxes);
+ assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_HOST,0));
+ assert(!p.usb2_device&&p.host_active&&p.mode==APPLE_ATCPHY_MODE_USB3&&p.typec_mode==APPLE_ATCPHY_MODE_USB3);
+ assert(configure_calls==2&&p.pipe_state==ATCPHY_PIPEHANDLER_STATE_USB3&&bist_old==1);
+ /* T8103/T6000 USB4 host-to-host link: device role keeps USB4 lanes untouched and PIPE on DUMMY. */
+ reset_machine(ATCPHY_GENERATION_T8103,"apple,t6000");hw.no_ss_device=true;hw.has_usb4=true;
+ p.mode=APPLE_ATCPHY_MODE_USB4;p.typec_mode=APPLE_ATCPHY_MODE_USB4;
+ assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_DEVICE,0));
+ assert(p.usb2_device&&p.mode==APPLE_ATCPHY_MODE_USB4&&p.typec_mode==APPLE_ATCPHY_MODE_USB4);
+ assert(!configure_calls&&!p.host_active&&p.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY&&!muxes);
+ assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_HOST,0));
+ assert(!p.usb2_device&&p.host_active&&p.mode==APPLE_ATCPHY_MODE_USB4&&!configure_calls);
+ assert(p.pipe_state==ATCPHY_PIPEHANDLER_STATE_USB4&&muxes==1);
 }
 static void target_mode_table_and_dirty(void) {
  reset(ATCPHY_GENERATION_T8103,false);struct typec_mux_state state={.mode=TYPEC_DP_STATE_D};struct typec_altmode alt={.svid=USB_TYPEC_DP_SID};state.alt=&alt;
@@ -748,6 +776,23 @@ static void role_after_typec_mux(void) {
  * returns the timeout for its caller to report, and retry, while a lock that
  * is only best-effort goes on and says so once.
  */
+/*
+ * A J700 fixed-hub host whose start, with the controller still halted, leaves only the
+ * PIPE handoff owed queues its retry. Dirty lanes wait for the next mux update, other PHYs
+ * have no root-hub-locked mux update to retry with, and a start that routes owes nothing.
+ */
+static void fixed_hub_start_queues_handoff_retry(void) {
+ for(unsigned neo=0;neo<2;neo++) for(unsigned dirty=0;dirty<2;dirty++) {
+  reset(ATCPHY_GENERATION_T8122,neo);p.fixed_usb2=true;p.mode=APPLE_ATCPHY_MODE_USB3;p.mode_dirty=dirty;ack_on=0;
+  assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_HOST,0));
+  assert(p.host_active&&p.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY);
+  assert(p.pipe_pending==!dirty);
+  assert(pipe_retries_queued==(neo&&!dirty));
+ }
+ reset(ATCPHY_GENERATION_T8122,true);p.fixed_usb2=true;p.mode=APPLE_ATCPHY_MODE_USB3;
+ assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_HOST,0));
+ assert(p.pipe_state==ATCPHY_PIPEHANDLER_STATE_USB3&&!p.pipe_pending&&!pipe_retries_queued);
+}
 static void lock_timeout_left_to_caller(void) {
  for(unsigned neo=0;neo<2;neo++) {
  reset(ATCPHY_GENERATION_T8122,neo);p.mode=APPLE_ATCPHY_MODE_USB3;ack_on=0;
@@ -760,6 +805,31 @@ static void lock_timeout_left_to_caller(void) {
  reset(ATCPHY_GENERATION_T8103,false);ack_on=0;
  assert(!atcphy_configure_pipehandler_usb4(&p));
  assert(polls==1&&reports==1);
+}
+static void usb3_dp_pipe_dirty_recovers_without_dropping_dp(void) {
+ for (unsigned no_ss = 0; no_ss < 2; no_ss++) {
+  reset_machine(no_ss ? ATCPHY_GENERATION_T8103 : ATCPHY_GENERATION_T8122,
+                no_ss ? "apple,t6000" : "apple,t8122");
+  hw.no_ss_device = !!no_ss;
+  hw.park_pipe_unlocked = true;
+  p.mode = p.typec_mode = APPLE_ATCPHY_MODE_USB3_DP;
+  bist_ret = -ETIMEDOUT;
+  assert(atcphy_usb3_set_mode(&phy, PHY_MODE_USB_HOST, 0) == -ETIMEDOUT);
+  assert(p.mode_dirty && p.pipe_dirty && p.pipe_pending);
+  assert(atcphy_usb3_power_off(&phy) == 0);
+  assert(p.mode == APPLE_ATCPHY_MODE_USB3_DP && !configure_calls);
+  assert(p.pipe_state == ATCPHY_PIPEHANDLER_STATE_DUMMY && !p.pipe_pending);
+  assert(!p.mode_dirty && !p.pipe_dirty);
+  bist_ret = 0;
+  assert(atcphy_usb3_set_mode(&phy, PHY_MODE_USB_HOST, 0) == 0);
+  assert(p.mode == APPLE_ATCPHY_MODE_USB3_DP && !configure_calls);
+  assert(p.pipe_state == ATCPHY_PIPEHANDLER_STATE_USB3 && !p.pipe_pending);
+
+  /* Real lane dirty (pipe_dirty == false) must NOT be cleared on DP power_off. */
+  p.mode_dirty = true; p.pipe_dirty = false;
+  assert(atcphy_usb3_power_off(&phy) == 0);
+  assert(p.mode == APPLE_ATCPHY_MODE_USB3_DP && p.mode_dirty && !p.pipe_dirty);
+ }
 }
 int main(void) {
  TEST(both_role_and_typec_orders_complete_usb3);
@@ -778,6 +848,8 @@ int main(void) {
  TEST(canceled_lane_change_reconnects);TEST(role_finishes_pending);TEST(target_failure_preserves_reconnect);TEST(nonusb_commit_clears_retry);TEST(dp_assignment_d_retains_usb3);TEST(modern_safe_refusal_retained);
  TEST(fixed_hub_host_dispatch);TEST(reset_release_retries_before_writes);TEST(reset_assert_failure_and_stop);TEST(power_off_preserves_dp_and_finishes_pending);TEST(usb_stop_keeps_cio_until_mux_disconnect);TEST(setup_known_reset_clears_obligations);TEST(target_mode_table_and_dirty);
  TEST(lock_timeout_left_to_caller);TEST(fixed_ss_handover_before_reset_release);
+ TEST(fixed_hub_start_queues_handoff_retry);
+ TEST(usb3_dp_pipe_dirty_recovers_without_dropping_dp);
  printf("%u ATCPHY USB3 host cases passed\n",tests);
 }
 '''
@@ -799,10 +871,10 @@ def generation_scope(source, root):
             ("t600x", "t600x-dieX.dtsi", "ATCPHY_GENERATION_T8103"),
             ("t8112", "t8112.dtsi", "ATCPHY_GENERATION_T8103"),
             ("t602x", "t602x-dieX.dtsi", "ATCPHY_GENERATION_T8103"),
-            ("t8122", "t8122.dtsi", "ATCPHY_GENERATION_T8122"),
-            ("t6030", "t6030.dtsi", "ATCPHY_GENERATION_T8122"),
-            ("t6031", "t6031-dieX.dtsi", "ATCPHY_GENERATION_T8122"),
-            ("t8140", "t8140.dtsi", "ATCPHY_GENERATION_T8122"),
+            ("t8122", "t8122-aurora.dtsi", "ATCPHY_GENERATION_T8122"),
+            ("t6030", "t6030-aurora.dtsi", "ATCPHY_GENERATION_T8122"),
+            ("t6031", "t6031-dieX-aurora.dtsi", "ATCPHY_GENERATION_T8122"),
+            ("t8140", "t8140-aurora.dtsi", "ATCPHY_GENERATION_T8122"),
             ("t8142", "t8142-j813-usb.dtsi", "ATCPHY_GENERATION_T8122")):
         text = (root / "arch/arm64/boot/dts/apple" / filename).read_text()
         rows = re.findall(r'compatible\s*=\s*([^;]*"apple,[^";]*-atcphy"[^;]*);', text)
@@ -863,6 +935,7 @@ def harness(source):
         ("int", "atcphy_park_live_t8103_pipehandler"),
         ("int", "atcphy_park_pipehandler"),
         ("int", "atcphy_usb3_route"),
+        ("int", "atcphy_restore_for_usb_mode"),
         ("int", "atcphy_usb3_set_mode"),
         ("bool", "atcphy_usb3_port_ready"),
         ("enum atcphy_mode", "atcphy_typec_target_mode"),
@@ -1138,7 +1211,7 @@ def main():
     parser.add_argument("--mutations", action="store_true")
     parser.add_argument("--out", type=Path, help="retain generated C, binaries and receipt")
     args = parser.parse_args()
-    code = harness(args.source.read_text())
+    code = harness(driver_source(args.source))
     results = {}
     context = tempfile.TemporaryDirectory(prefix="atc-usb3-tests-") if args.out is None else None
     directory = Path(context.name) if context else args.out
@@ -1172,10 +1245,10 @@ def main():
     (directory/"restored-control.stderr").write_text(after.stderr)
     if after.returncode:
         raise RuntimeError("post-mutation control failed: " + after.stderr)
-    receipt = {"source_sha256": hashlib.sha256(args.source.read_bytes()).hexdigest(),
+    receipt = {"source_sha256": hashlib.sha256(driver_source(args.source).encode()).hexdigest(),
                "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                "generated_sha256": hashlib.sha256(code.encode()).hexdigest(),
-               "generation_scope": generation_scope(args.source.read_text(),Path(__file__).resolve().parents[2]),
+               "generation_scope": generation_scope(driver_source(args.source),Path(__file__).resolve().parents[2]),
                "control_stdout": (directory/"actual.stdout").read_text(),
                "after_control_stdout": after.stdout,
                "mutations": results,

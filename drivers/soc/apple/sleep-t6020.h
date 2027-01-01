@@ -32,7 +32,8 @@
  * at its sleep entry on J414c:
  *  - a sixth complex, the second display's (DISPLAY2);
  *  - eight memory controllers, not four: controllers 4 to 7 take the writes the fourth takes,
- *    and their error enables are off over the commit with the others';
+ *    their error enables are off over the commit with the others', and their SLC planes
+ *    are turned back on at the wake with the others';
  *  - two more IOAs, whose error enables are cleared while their bridges are powered;
  *  - the third and fourth external display's system, front-end and CPU words, lowered, and
  *    five words macOS writes zero, all put back at the wake.
@@ -243,6 +244,21 @@ static const u32 t6020_clk_mca[] = { 0x7c, 0x80, 0x84, 0x88, 0x8c, 0x90 };
 #define T6020_AMCC_UNEXP_RT_HIT	BIT(8)
 
 /*
+ * The SLC: four planes per memory controller, each with its enable and its ways' status. The
+ * memory side's writes turn every plane off through its controller's multicast word, and
+ * nothing turns them back on but the boot loader at a cold boot. The wake turns each plane
+ * that was on at the commit back on as the boot loader does: a 1, then 12 data and 12 tag ways.
+ */
+#define T6020_SLC_PLANES	4
+#define T6020_SLC(c, p)		(0x200001c00ULL + (c) * 0x1000000ULL + (p) * 0x40000ULL)
+#define T6020_SLC_ENABLE	0x0
+#define T6020_SLC_STATUS	0x4
+#define T6020_SLC_ON		1
+#define T6020_SLC_WAYS		GENMASK(13, 4)
+#define T6020_SLC_WAYS_ON	0x18c0
+#define T6020_SLC_ON_US		10000
+
+/*
  * The coprocessors whose CPU the commit halts if their domain is still fully on: GPU, ANS,
  * SIO, PMP and the internal display (ADT reg[0] of /arm-io/gfx-asc, ans, sio, pmp and dcp).
  * Each ASC's I2A mailbox control is written as macOS leaves it (receive off), then its CPU
@@ -389,6 +405,7 @@ static struct {
 	void __iomem *apcie_rc;
 	void __iomem *apcie_port;
 	void __iomem *amcc[T6021_AMCC_PLANES];
+	void __iomem *slc[T6021_AMCC_PLANES * T6020_SLC_PLANES];
 	void __iomem *asc[ARRAY_SIZE(t6020_asc_halt)];
 	void __iomem *mem[ARRAY_SIZE(t6020_mem_pages)];
 
@@ -419,6 +436,7 @@ static struct {
 	u8 clk_mca_stuck;
 	u32 pll_saved;
 	u32 amcc_saved[T6021_AMCC_PLANES][2];
+	u32 slc_on;
 	u32 spmi_vec[T6020_SPMI_VEC_WORDS];
 	bool saved;
 
@@ -434,6 +452,7 @@ static struct {
 	u32 cluster_woke[T6020_CLUSTERS];
 	u32 sep_woke;
 	int sep_ret;
+	u32 slc_back;
 	unsigned int ps_restored, ps_left;
 
 	/* A dry run's reads of what the commit would write, reported at .finish */
@@ -514,9 +533,76 @@ static void t6020_axi2af_tune(void)
 	}
 }
 
+/*
+ * The idle settings of ANS's AXI2AF bridge (ADT /arm-io/ans reg[4]), which the boot loader
+ * programs from the ADT's afc-aiu-ans-dual-tunables. A firmware sleep resets them all, and
+ * without them ps_ans2 never gates on its own again, as on T8103.
+ */
+#define T6020_ANS_AXI2AF	0x349000000ULL
+static const u16 t6020_ans_regs[] = {
+	0x000, 0x00c, 0x010, 0x014, 0x018, 0x01c, 0x020, 0x024, 0x028, 0x02c, 0x030, 0x034,
+	0x108, 0x10c, 0x110, 0x114, 0x118, 0x11c, 0x120, 0x124, 0x128, 0x12c, 0x130, 0x134,
+	0x400, 0xa00,
+};
+
+static struct {
+	void __iomem *axi2af;
+	u32 ps, saved[ARRAY_SIZE(t6020_ans_regs)];
+	bool valid;
+	int err;
+} t6020_ans;
+
+static int t6020_ans_ps_restore(void __iomem *reg, u32 saved)
+{
+	KUNIT_STATIC_STUB_REDIRECT(t6020_ans_ps_restore, reg, saved);
+	return sleep_ps_restore(reg, saved);
+}
+
+/* Before the devices suspend, with ANS2's domain held on for the reads if it gated by itself. */
+static void t6020_ans_save(void __iomem *ps_reg)
+{
+	unsigned int i;
+	u32 ps;
+
+	t6020_ans.valid = false;
+	t6020_ans.err = 0;
+	if (!t6020_ans.axi2af)
+		return;
+	ps = readl(ps_reg);
+	if (FIELD_GET(PS_TARGET, ps) != FIELD_MAX(PS_TARGET))
+		return;
+	t6020_ans.err = t6020_ans_ps_restore(ps_reg, ps & ~PS_AUTO_ENABLE);
+	if (!t6020_ans.err) {
+		for (i = 0; i < ARRAY_SIZE(t6020_ans_regs); i++)
+			t6020_ans.saved[i] = readl(t6020_ans.axi2af + t6020_ans_regs[i]);
+		t6020_ans.ps = ps;
+		t6020_ans.valid = true;
+	}
+	if (ps & PS_AUTO_ENABLE)
+		t6020_ans_ps_restore(ps_reg, ps);
+}
+
+/* At the wake, once ANS2's parents are back: on for the writes, then its word as it was. */
+static void t6020_ans_restore(void __iomem *ps_reg)
+{
+	unsigned int i;
+
+	if (!t6020_ans.valid)
+		return;
+	t6020_ans.valid = false;
+	t6020_ans.err = t6020_ans_ps_restore(ps_reg, t6020_ans.ps & ~PS_AUTO_ENABLE);
+	if (t6020_ans.err)
+		return;
+	for (i = 0; i < ARRAY_SIZE(t6020_ans_regs); i++)
+		writel(t6020_ans.saved[i], t6020_ans.axi2af + t6020_ans_regs[i]);
+	if (t6020_ans.ps & PS_AUTO_ENABLE)
+		t6020_ans_ps_restore(ps_reg, t6020_ans.ps);
+}
+
 static int t6020_sleep_begin(struct apple_sleep *s)
 {
 	t6020_axi2af_tune();
+	t6020_ans_save(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_ANS2));
 	return 0;
 }
 
@@ -629,12 +715,19 @@ static int t6020_sleep_map_regs(struct apple_sleep *s)
 		if (!t6020.amcc[i])
 			return -ENOMEM;
 	}
+	for (i = 0; i < t6020.amcc_planes * T6020_SLC_PLANES; i++) {
+		t6020.slc[i] = t8103_ioremap(s, T6020_SLC(i / T6020_SLC_PLANES,
+							  i % T6020_SLC_PLANES), 8);
+		if (!t6020.slc[i])
+			return -ENOMEM;
+	}
 	for (i = 0; i < ARRAY_SIZE(t6020_asc_halt); i++) {
 		t6020.asc[i] = t8103_ioremap(s, t6020_asc_halt[i].asc, T6020_ASC_I2A_CONTROL + 4);
 		if (!t6020.asc[i])
 			return -ENOMEM;
 	}
 	t6020_axi2af = t8103_ioremap(s, T6020_AXI2AF, 0x1000);
+	t6020_ans.axi2af = t8103_ioremap(s, T6020_ANS_AXI2AF, 0x1000);
 	t6020_dcpext_asc[0] = t8103_ioremap(s, 0x289c00000ULL, T6020_ASC_I2A_CONTROL + 4);
 	t6020_dcpext_asc[1] = t8103_ioremap(s, 0x315c00000ULL, T6020_ASC_I2A_CONTROL + 4);
 	t6020.apcie_rc = t8103_ioremap(s, T6020_APCIE_RC, 8);
@@ -1103,6 +1196,12 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 		writel(t6020.amcc_saved[i][1] & ~T6020_AMCC_UNEXP_RT_HIT, t6020.amcc[i] + 8);
 	}
 
+	/* The SLC planes the memory side turns off, for the wake */
+	t6020.slc_on = 0;
+	for (i = 0; i < t6020.amcc_planes * T6020_SLC_PLANES; i++)
+		if (readl(t6020.slc[i] + T6020_SLC_ENABLE))
+			t6020.slc_on |= BIT(i);
+
 	/* What the wake reads, then every interrupt line masked, all before the RAM is cleaned */
 	for (i = 0; i < T6020_SPMI_VEC_WORDS; i++)
 		t6020.spmi_vec[i] = readl(s->spmi + T8103_SPMI_VEC_ENABLE + 4 * i);
@@ -1334,7 +1433,7 @@ static void t6020_deep_wfi_arm(void)
 
 /*
  * Back on the boot core, interrupts still off: its core controls, WD1 over the devices'
- * resume, the PMU's vectors, then the PLL, clocks, complexes, gates and AMCC as they were,
+ * resume, the PMU's vectors, then the PLL, clocks, complexes, gates, AMCC and SLC as they were,
  * every power word that was fully on (parents first, a few passes), the fabric, AFR and SIO
  * words, SEP, and last the AP pins, whose domains are back.
  */
@@ -1376,6 +1475,16 @@ static void t6020_sleep_wake(struct apple_sleep *s)
 	for (i = 0; i < t6020.amcc_planes; i++) {
 		writel(t6020.amcc_saved[i][0], t6020.amcc[i]);
 		writel(t6020.amcc_saved[i][1], t6020.amcc[i] + 8);
+	}
+	t6020.slc_back = 0;
+	for (i = 0; i < t6020.amcc_planes * T6020_SLC_PLANES; i++) {
+		if (!(t6020.slc_on & BIT(i)))
+			continue;
+		writel(T6020_SLC_ON, t6020.slc[i] + T6020_SLC_ENABLE);
+		if (!readl_poll_timeout_atomic(t6020.slc[i] + T6020_SLC_STATUS, v,
+					       (v & T6020_SLC_WAYS) == T6020_SLC_WAYS_ON,
+					       1, T6020_SLC_ON_US))
+			t6020.slc_back |= BIT(i);
 	}
 
 	t6020.ps_restored = 0;
@@ -1480,6 +1589,8 @@ static void t6020_sleep_wake(struct apple_sleep *s)
 			writel(t6020.nco_saved[i][0], ch + T6020_NCO_CTRL);
 	}
 
+	t6020_ans_restore(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_ANS2));
+
 pins:
 	s->pins_lost = s->pins_saved_valid;
 	apple_sleep_restore_pins();
@@ -1507,6 +1618,9 @@ static void t6020_sleep_finish(struct apple_sleep *s)
 	if (!t6020.committed)
 		return;
 	t6020.committed = false;
+	if (t6020_ans.err)
+		dev_warn(s->dev, "T6020: ANS's idle settings not put back, its domain stays on: %d\n",
+			 t6020_ans.err);
 	if (t6020.clk_mca_stuck)
 		dev_warn(s->dev, "T6020: %u audio clock muxes did not switch back after the wake\n",
 			 t6020.clk_mca_stuck);
@@ -1524,6 +1638,12 @@ static void t6020_sleep_finish(struct apple_sleep *s)
 		 t6020.sep_ret, t6020.wd2[0], t6020.wd2[1], t6020.wd2[2]);
 	if (t6020.max)
 		dev_info(s->dev, "T6021: south stuck %#x at the commit\n", t6020.south_stuck);
+	if (t6020.slc_back != t6020.slc_on)
+		dev_err(s->dev, "T6020: SLC planes %#x did not come back on after the wake\n",
+			t6020.slc_on & ~t6020.slc_back);
+	else
+		dev_info(s->dev, "T6020: SLC back on in %u of %u planes\n",
+			 hweight32(t6020.slc_back), t6020.amcc_planes * T6020_SLC_PLANES);
 }
 
 /* E: 0.0.0-3; P0: 0.1.1.0-3; P1: 0.1.2.0-3 (MPIDR aff2 is 1 on the P cores) */

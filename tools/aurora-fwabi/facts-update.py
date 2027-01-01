@@ -13,7 +13,10 @@ entries (what an fwabi ingest emits). Per kind:
             add {"build": B, "same_as": OLD}; otherwise the build is appended.
   dcp       interfaces{}: a method list equal to an existing interface's adds
             the fragment's builds to it; otherwise the interface is added
-            under the fragment's name.
+            under the fragment's name. An interface with a "soc" field holds
+            that SoC alone (its display driver numbers methods apart, e.g.
+            H17P); a build is in one interface per such group, so the same
+            build can be in the default interface and in a "soc" one.
 
 Facts of a released build never change: an entry that names a build already
 in the file with different values is a conflict, and nothing is written.
@@ -96,11 +99,18 @@ def merge_gpu(facts, frag):
     return added
 
 
+def same_group(a, b):
+    return a.get('soc') == b.get('soc')
+
+
 def merge_dcp(facts, frag):
     added = []
     for name, i in frag['interfaces'].items():
         builds = [norm_build(b) for b in i['builds']]
-        holder = [n for n, x in facts['interfaces'].items()
+        # A build is in one interface per SoC group: the default group (no
+        # 'soc') and each SoC whose display driver numbers its methods apart.
+        group = {n: x for n, x in facts['interfaces'].items() if same_group(x, i)}
+        holder = [n for n, x in group.items()
                   if set(builds) & {norm_build(b) for b in x['builds']}]
         if holder:
             if any(facts['interfaces'][n]['methods'] != i['methods'] for n in holder):
@@ -109,7 +119,7 @@ def merge_dcp(facts, frag):
                 raise Conflict(f'{i["builds"]}: span interfaces {holder}')
             twin = holder[0]
         else:
-            twin = next((n for n, x in facts['interfaces'].items() if x['methods'] == i['methods']), None)
+            twin = next((n for n, x in group.items() if x['methods'] == i['methods']), None)
         if twin:
             known = {norm_build(b) for b in facts['interfaces'][twin]['builds']}
             new = [b for b in i['builds'] if norm_build(b) not in known]

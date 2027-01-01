@@ -29,7 +29,6 @@ void asahi_g15_sha256_update(void *sctx, const u8 *data, size_t len);
 void asahi_g15_sha256_stream(void (*feed)(void *sctx, void *arg),
 			     void *arg, u8 *out);
 void asahi_g15_current_comm(char *buf, size_t len);
-bool asahi_g15_board(void);
 bool asahi_g15_machine(const char *compatible);
 void asahi_g15_hold_power(struct device *dev);
 void asahi_g15_release_power(struct device *dev);
@@ -147,16 +146,20 @@ bool asahi_g15_reserved_uat(u32 index, u64 start, u64 size)
  */
 int asahi_g15_pmp_prepare(struct device *dev)
 {
+	struct device_node *np;
 	int ret;
 
-	if (!asahi_g15_board() || !dev->of_node ||
-	    !of_device_is_compatible(dev->of_node, "apple,agx-t6030"))
+	if (!dev->of_node || !of_device_is_compatible(dev->of_node, "apple,agx-t6030"))
 		return -ENODEV;
 	/* DISP ACK alone does not prove the native DRM component set is up. */
 	/* The direct import waits for the display module to become LIVE; a
 	 * symbol_get during its probe could defer without any post-LIVE retry.
 	 */
-	ret = apple_drm_t6030_link_device(dev);
+	np = of_find_compatible_node(NULL, NULL, "apple,t6030-display-subsystem");
+	if (!np)
+		return -EPROBE_DEFER;
+	ret = apple_drm_link_device(dev, np);
+	of_node_put(np);
 	if (ret)
 		return ret;
 	return apple_pmp_link_device(dev);
@@ -177,22 +180,25 @@ int asahi_g15_display_prepare(struct device *dev)
 
 	if (!dev->of_node || !of_device_is_compatible(dev->of_node, "apple,agx-t6031"))
 		return -ENODEV;
-	ret = apple_drm_t6031_link_device(dev);
-	if (ret != -EPROBE_DEFER)
-		return ret;
 	np = of_find_compatible_node(NULL, NULL, "apple,t6031-display-subsystem");
-	if (!np || !of_device_is_available(np))
+	if (!np) {
 		dev_info_once(dev, "G15: waiting for the T6031 native display, which this boot did not enable (it needs the boot loader's display handoff)\n");
-	else
-		dev_info_once(dev, "G15: waiting for the T6031 native display to come up: the GPU firmware starts only after the display is published\n");
+		return -EPROBE_DEFER;
+	}
+	ret = apple_drm_link_device(dev, np);
+	if (ret == -EPROBE_DEFER) {
+		if (!of_device_is_available(np))
+			dev_info_once(dev, "G15: waiting for the T6031 native display, which this boot did not enable (it needs the boot loader's display handoff)\n");
+		else
+			dev_info_once(dev, "G15: waiting for the T6031 native display to come up: the GPU firmware starts only after the display is published\n");
+	}
 	of_node_put(np);
 	return ret;
 }
 
 int asahi_g15_pmp_get(struct device *dev)
 {
-	if (!asahi_g15_board() || !dev->of_node ||
-	    !of_device_is_compatible(dev->of_node, "apple,agx-t6030"))
+	if (!dev->of_node || !of_device_is_compatible(dev->of_node, "apple,agx-t6030"))
 		return -ENODEV;
 	return apple_pmp_set_device_power(0x0f, 5, 1);
 
@@ -237,14 +243,6 @@ void asahi_g15_sha256_stream(void (*feed)(void *sctx, void *arg),
 	sha256_init(&sctx);
 	feed(&sctx, arg);
 	sha256_final(&sctx, out);
-}
-
-/* Whether this is a J514S/J516S T6030 board. */
-bool asahi_g15_board(void)
-{
-	return of_machine_is_compatible("apple,t6030") &&
-	       (of_machine_is_compatible("apple,j514s") ||
-		of_machine_is_compatible("apple,j516s"));
 }
 
 /* Whether the machine carries this compatible (of_machine_is_compatible()). */

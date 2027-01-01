@@ -262,27 +262,37 @@ impl Drop for BootPolicyWindow {
     }
 }
 
-/// Linux's list as an unfinished create's intent recorded it.
+/// What an unfinished create's intent recorded so a later boot can tell
+/// whether the create left any xART record behind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unfinished {
     /// Written by a driver that did not record it.
     Unmarked,
-    /// No guard ran with a list.
+    /// No guard ran with a list and no xART revision was recorded.
     Unguarded,
-    /// The list had this many entries.
+    /// The guard's list had this many entries.
     Guarded(u64),
+    /// No guard ran; the writable xART store's max revision before CREATE_KEYBAG.
+    Revision(u64),
 }
 
 /// Whether an unfinished create may be sent again, given the entries in
-/// Linux's list at load (`None` without a list). Every new session record is
-/// listed before it is written, so an unchanged list means the create left
-/// nothing; an unmarked intent needs an empty list.
-pub(crate) fn may_retry_create(unfinished: Unfinished, listed: Option<u64>) -> bool {
-    match (unfinished, listed) {
-        (_, None) => false,
-        (Unfinished::Guarded(then), Some(now)) => now == then,
-        (Unfinished::Unmarked, Some(now)) => now == 0,
-        (Unfinished::Unguarded, Some(_)) => false,
+/// Linux's list at load (`None` without a list) and the writable xART store's
+/// max revision at load (`None` without a writable store). Every new guarded
+/// session record is listed before it is written, and every xART write
+/// monotonically increments the store's max revision, so an unchanged value
+/// proves the create left nothing behind; an unmarked intent needs an empty
+/// guarded list.
+pub(crate) fn may_retry_create(
+    unfinished: Unfinished,
+    listed: Option<u64>,
+    revision: Option<u64>,
+) -> bool {
+    match unfinished {
+        Unfinished::Guarded(then) => listed == Some(then),
+        Unfinished::Unmarked => listed == Some(0),
+        Unfinished::Revision(then) => revision == Some(then),
+        Unfinished::Unguarded => false,
     }
 }
 
@@ -607,6 +617,9 @@ pub(crate) struct Guard<F: ListFile = HostListFile> {
     /// Pre-Linux keys the enclave has read since probe (bounded by `existed`).
     read_keys: KVec<Key>,
     refused: usize,
+    /// Whether refusals reach the device's diagnostics. Only the guard of the
+    /// live store reports; the tests' guards must not move its counters.
+    report: bool,
     /// The one-time allowance for a boot policy change, until it is used.
     allowance: Option<Allowance>,
     /// This boot's window rewrite is used.
@@ -636,6 +649,7 @@ impl Guard {
             StoreFile::open_host(OWNED_PATH).map(|_| HostListFile),
         );
         guard.allowance = take_allowance();
+        guard.report = true;
         guard
     }
 }
@@ -652,6 +666,7 @@ impl<F: ListFile> Guard<F> {
             existed: existing,
             read_keys: KVec::new(),
             refused: 0,
+            report: false,
             allowance: None,
             window_used: false,
             setup_rewrites: 0,
@@ -803,7 +818,7 @@ impl<F: ListFile> Guard<F> {
             Verdict::Allow => Ok(()),
             Verdict::Adopt if !write => Ok(()),
             Verdict::Adopt => self.adopt(key).inspect_err(|e| {
-                crate::diag::xart_guard_refused();
+                self.report_refusal();
                 pr_warn_ratelimited!(
                     "xART guard: could not list a new kind-{} record as Linux's ({:?}); refusing to write it\n",
                     key.kind,
@@ -821,8 +836,14 @@ impl<F: ListFile> Guard<F> {
         }
     }
 
+    fn report_refusal(&self) {
+        if self.report {
+            crate::diag::xart_guard_refused();
+        }
+    }
+
     fn refuse(&mut self, key: &Key, write: bool) -> Error {
-        crate::diag::xart_guard_refused();
+        self.report_refusal();
         self.refused += 1;
         if self.refused <= LOGGED_REFUSALS {
             let action = if write { "rewrite" } else { "delete" };
@@ -884,7 +905,7 @@ impl<F: ListFile> Guard<F> {
     /// The previous value could not be saved: the rewrite is refused after
     /// all.
     pub(crate) fn refuse_unsaved(&mut self, key: &Key, why: Rewrite, e: Error) {
-        crate::diag::xart_guard_refused();
+        self.report_refusal();
         self.refused += 1;
         pr_warn_ratelimited!(
             "xART guard: could not save kind-{} record {} before rewriting it {} ({:?}); refusing it\n",
@@ -1249,6 +1270,24 @@ mod tests {
     }
 
     #[test]
+    fn a_test_guard_leaves_the_device_refusal_count_alone() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let faults = Faults::default();
+        let foreign = session(1);
+        let created = session(3);
+        let before = crate::diag::xart_guard_refusals_for_test();
+        let mut guard = Guard::with_file(1, keys(&[foreign])?, Ok(faulty(&bytes, &faults)));
+        // A refused record and a record that could not be listed.
+        assert_eq!(guard.check(&foreign, true), Err(EPERM));
+        faults.write.set(true);
+        assert_eq!(guard.check(&created, true), Err(EIO));
+        // Only the live store's guard reports to the device's diagnostics;
+        // otherwise userspace would see these as real refusals.
+        assert_eq!(crate::diag::xart_guard_refusals_for_test(), before);
+        Ok(())
+    }
+
+    #[test]
     fn a_failed_flush_is_retried_in_the_same_slot() -> Result<()> {
         let bytes = RefCell::new(KVec::new());
         let faults = Faults::default();
@@ -1532,25 +1571,38 @@ mod tests {
     #[test]
     fn a_create_that_listed_nothing_may_be_sent_again() {
         // The list did not grow since the intent: the enclave kept nothing.
-        assert!(may_retry_create(Unfinished::Guarded(0), Some(0)));
-        assert!(may_retry_create(Unfinished::Guarded(3), Some(3)));
+        assert!(may_retry_create(Unfinished::Guarded(0), Some(0), Some(10)));
+        assert!(may_retry_create(Unfinished::Guarded(3), Some(3), Some(10)));
         // It did: a record of that create may exist.
-        assert!(!may_retry_create(Unfinished::Guarded(3), Some(4)));
+        assert!(!may_retry_create(Unfinished::Guarded(3), Some(4), Some(10)));
         // A list shorter than at the intent was rolled back or replaced.
-        assert!(!may_retry_create(Unfinished::Guarded(3), Some(2)));
+        assert!(!may_retry_create(Unfinished::Guarded(3), Some(2), Some(10)));
         // No guard, or no list, now: nothing proves it.
-        assert!(!may_retry_create(Unfinished::Guarded(3), None));
-        assert!(!may_retry_create(Unfinished::Unmarked, None));
-        // Sent without a guard: the enclave's records were never listed.
-        assert!(!may_retry_create(Unfinished::Unguarded, Some(0)));
-        assert!(!may_retry_create(Unfinished::Unguarded, None));
+        assert!(!may_retry_create(Unfinished::Guarded(3), None, Some(10)));
+        assert!(!may_retry_create(Unfinished::Unmarked, None, Some(10)));
+        // Sent without a guard or recorded revision: nothing proves it.
+        assert!(!may_retry_create(Unfinished::Unguarded, Some(0), Some(10)));
+        assert!(!may_retry_create(Unfinished::Unguarded, None, Some(10)));
+    }
+
+    #[test]
+    fn an_unguarded_create_with_unchanged_revision_may_be_sent_again() {
+        // No xART write occurred since before CREATE_KEYBAG was sent.
+        assert!(may_retry_create(Unfinished::Revision(31965), None, Some(31965)));
+        assert!(may_retry_create(Unfinished::Revision(31965), Some(0), Some(31965)));
+        // Any xART write (from Linux or macOS) advanced max_revision: refuse.
+        assert!(!may_retry_create(Unfinished::Revision(31965), None, Some(31966)));
+        // Lower revision (unexpected rollback/different store): refuse.
+        assert!(!may_retry_create(Unfinished::Revision(31965), None, Some(31964)));
+        // Read-only or unavailable xART store: refuse.
+        assert!(!may_retry_create(Unfinished::Revision(31965), None, None));
     }
 
     #[test]
     fn an_older_intent_may_be_sent_again_only_with_an_empty_list() {
         // A create the guard refused before intents recorded the list.
-        assert!(may_retry_create(Unfinished::Unmarked, Some(0)));
-        assert!(!may_retry_create(Unfinished::Unmarked, Some(1)));
+        assert!(may_retry_create(Unfinished::Unmarked, Some(0), Some(10)));
+        assert!(!may_retry_create(Unfinished::Unmarked, Some(1), Some(10)));
     }
 
     #[test]

@@ -28,6 +28,7 @@
 #include "priv.h"
 
 #include <core/ramht.h>
+#include <subdev/fb.h>
 #include <subdev/mmu.h>
 #include <engine/dma.h>
 
@@ -136,13 +137,18 @@ int
 nvkm_chan_preempt_locked(struct nvkm_chan *chan, bool wait)
 {
 	struct nvkm_runl *runl = chan->cgrp->runl;
+	struct nvkm_device *device = runl->fifo->engine.subdev.device;
+	struct nvkm_ram *ram = device->fb ? device->fb->ram : NULL;
+	int ret = 0;
 
+	nvkm_ram_fb_active_get(ram);
 	CHAN_TRACE(chan, "preempt");
 	chan->func->preempt(chan);
-	if (!wait)
-		return 0;
+	if (wait)
+		ret = nvkm_runl_preempt_wait(runl);
+	nvkm_ram_fb_active_put(ram);
 
-	return nvkm_runl_preempt_wait(runl);
+	return ret;
 }
 
 int
@@ -341,6 +347,29 @@ nvkm_chan_get_chid(struct nvkm_engine *engine, int id, unsigned long *pirqflags)
 	return NULL;
 }
 
+static bool
+nvkm_chan_force_cgrp(struct nvkm_runl *runl)
+{
+	struct nvkm_fifo *fifo = runl->fifo;
+	struct nvkm_device *device = fifo->engine.subdev.device;
+	struct nvkm_engn *engn;
+
+	if (!fifo->func->cgrp.force)
+		return false;
+
+	/*
+	 * Pascal PFIFO/PBDMA stalls method dispatch to NVDEC when the channel
+	 * is wrapped in a hardware TSG; schedule standalone NVDEC channels
+	 * directly on the runlist instead.
+	 */
+	if (device->card_type == GP100 &&
+	    nvkm_runl_find_engn(engn, runl,
+				engn->engine->subdev.type == NVKM_ENGINE_NVDEC))
+		return false;
+
+	return true;
+}
+
 int
 nvkm_chan_new_(const struct nvkm_chan_func *func, struct nvkm_runl *runl, int runq,
 	       struct nvkm_cgrp *cgrp, const char *name, bool priv, u32 devm, struct nvkm_vmm *vmm,
@@ -389,7 +418,8 @@ nvkm_chan_new_(const struct nvkm_chan_func *func, struct nvkm_runl *runl, int ru
 	 * channels aren't in an API channel group, and on HW that doesn't support TSGs.
 	 */
 	if (!cgrp) {
-		ret = nvkm_cgrp_new(runl, chan->name, vmm, fifo->func->cgrp.force, &chan->cgrp);
+		ret = nvkm_cgrp_new(runl, chan->name, vmm,
+				    nvkm_chan_force_cgrp(runl), &chan->cgrp);
 		if (ret) {
 			RUNL_DEBUG(runl, "cgrp %d", ret);
 			return ret;

@@ -4,8 +4,19 @@ use crate::g18::uapi::application_runtime::Frame;
 use crate::g18::runtime::graphics_job::application::ApplicationJob;
 
 impl G18FirmwareMemory {
-    pub(crate) fn application_aliases(&mut self, vm: &mmu::Vm) -> Result<KVec<mmu::KernelMapping>> {
-        self.uma_pool.application_aliases(&self.uat,vm)
+    pub(crate) fn map_application_pool(&mut self, job: &mut ApplicationJob) -> Result {
+        let vm = job.job.vm();
+        let aliases = self.uma_pool.application_aliases(vm)?;
+        // Only the first frame publishes binding records before audit_application().
+        // Keep that early check and drop the new aliases if it fails.
+        if job.frame().generation == 1 {
+            self.uma_pool.audit_render_mappings(&self.uat, vm)?;
+        }
+        // Additions need not advance the VM epoch. Make the regular pre-kick
+        // audit walk every new alias set, even on a retry with the same key.
+        job.walked = None;
+        job.pool_aliases = aliases;
+        Ok(())
     }
 
     pub(crate) fn audit_application(&mut self, dev: &AsahiDrmDevice, job: &mut ApplicationJob) -> Result {
