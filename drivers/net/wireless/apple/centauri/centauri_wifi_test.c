@@ -1281,6 +1281,7 @@ static void centauri_tx_inflight_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wifi->data_tx_submitted, DATA_TX_INFLIGHT_MAX);
 	KUNIT_EXPECT_EQ(test, index_read(wifi, 3, 25), DATA_TX_INFLIGHT_MAX);
 	KUNIT_EXPECT_EQ(test, wifi->data_tx_capped, 1);
+	KUNIT_EXPECT_NOT_NULL(test, wifi->data_tx_skb[0]);
 
 	/* One completion that covers the first 64 frames, with TR25 consumed. */
 	put_unaligned_le32(25 << 16 | BIT(8), entry);
@@ -1295,9 +1296,47 @@ static void centauri_tx_inflight_test(struct kunit *test)
 			(DATA_TX_INFLIGHT_MAX + 64) % DATA_TX_SLOTS);
 	KUNIT_EXPECT_EQ(test, skb_queue_len(&wifi->data_tx_queue), 80 - 64);
 	KUNIT_EXPECT_EQ(test, wifi->data_tx_bad, 0);
+	KUNIT_EXPECT_NULL(test, wifi->data_tx_skb[0]);
+	KUNIT_EXPECT_NOT_NULL(test, wifi->data_tx_skb[64]);
 
 	clear_bit(__LINK_STATE_START, &wifi->netdev->state);
 	skb_queue_purge(&wifi->data_tx_queue);
+	data_tx_release_skbs(wifi);
+	KUNIT_EXPECT_NULL(test, wifi->data_tx_skb[64]);
+}
+
+/* Active unicast RX data lowers the TX in-flight cap to DATA_TX_INFLIGHT_SHARED. */
+static void centauri_tx_rx_backoff_test(struct kunit *test)
+{
+	struct centauri_wifi *wifi = centauri_test_data_alloc(test);
+	const unsigned int count = DATA_TX_INFLIGHT_MAX;
+	unsigned int i;
+
+	writel(2, wifi->a.bar + 8);
+	wifi->data_probe_done = BIT(0) | BIT(5);
+	wifi->connected = true;
+	wifi->data_tx_completed_at = jiffies;
+	set_bit(__LINK_STATE_START, &wifi->netdev->state);
+	for (i = 0; i < count; i++) {
+		struct sk_buff *skb = alloc_skb(ETH_ZLEN, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, skb);
+		skb_put_zero(skb, ETH_ZLEN);
+		skb_queue_tail(&wifi->data_tx_queue, skb);
+	}
+
+	centauri_tx_note_rx(&wifi->tx_fair, CENTAURI_TX_RX_BUSY_BYTES, jiffies);
+	drain_data_tx(wifi);
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_submitted, DATA_TX_INFLIGHT_SHARED);
+	KUNIT_EXPECT_EQ(test, skb_queue_len(&wifi->data_tx_queue),
+			count - DATA_TX_INFLIGHT_SHARED);
+	KUNIT_EXPECT_NOT_NULL(test, wifi->data_tx_skb[0]);
+
+	clear_bit(__LINK_STATE_START, &wifi->netdev->state);
+	skb_queue_purge(&wifi->data_tx_queue);
+	data_tx_release_skbs(wifi);
+	KUNIT_EXPECT_NULL(test, wifi->data_tx_skb[0]);
+	KUNIT_EXPECT_TRUE(test, wifi->data_tx_busy[0]);
 }
 
 static void centauri_wifi_unregister_quiesces_kick_test(struct kunit *test)
@@ -1413,7 +1452,10 @@ static void centauri_late_reply_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wifi->reply_command, 19U | BIT(30));
 }
 
+#include "centauri_tx_test.h"
+
 static struct kunit_case centauri_wifi_cases[] = {
+	KUNIT_CASE(centauri_tx_fair_rx_policy_test),
 	KUNIT_CASE(centauri_late_reply_test),
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
@@ -1446,6 +1488,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_rx_ring_wrap_test),
 	KUNIT_CASE(centauri_rx_budget_test),
 	KUNIT_CASE(centauri_tx_inflight_test),
+	KUNIT_CASE(centauri_tx_rx_backoff_test),
 	KUNIT_CASE(centauri_wifi_unregister_quiesces_kick_test),
 	KUNIT_CASE(centauri_link_poll_delay_test),
 	{}
