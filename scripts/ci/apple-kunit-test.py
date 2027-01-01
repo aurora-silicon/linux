@@ -279,5 +279,46 @@ class HeaderSelection(unittest.TestCase):
         self.assertEqual([s for s, text in found.items() if text == 'linux/fixture.h'], owners)
 
 
+class ChangedPaths(unittest.TestCase):
+    def check_plan(self, root, args, paths):
+        mod = load()
+        names, why = mod.plan(paths)
+        self.assertTrue(names)
+        result = subprocess.run([sys.executable, Path(__file__).with_name('apple-kunit.py').resolve(),
+                                 'plan', *args], cwd=root, check=True, capture_output=True)
+        self.assertEqual(json.loads(result.stdout), mod.matrix(names, False))
+        expected = ''.join(f'{f}: {" ".join(hit) or "-"}\n' for f, hit in why.items())
+        self.assertEqual(result.stderr, os.fsencode(expected))
+
+    def test_git_diff_keeps_unquoted_paths(self):
+        paths = ['drivers/gpu/drm/apple/file with space-é.c',
+                 'drivers/gpu/drm/apple/other\r\nname.c',
+                 'drivers/hid/spi-hid/fixture.c']
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            git_commit = ['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                          'commit', '-q', '-m']
+            subprocess.run([*git_commit, 'base', '--allow-empty'], cwd=root, check=True)
+            for path in paths:
+                f = root / path
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.touch()
+            subprocess.run(['git', 'add', '--all'], cwd=root, check=True)
+            subprocess.run([*git_commit, 'change'], cwd=root, check=True)
+            self.check_plan(root, [], paths)
+
+    def test_files_are_literal_lines(self):
+        paths = ['drivers/hid/spi-hid/fixture.c',
+                 'drivers/gpu/drm/apple/file with space-é.c',
+                 'drivers/gpu/drm/apple/other\rname.c',
+                 'notes drivers/gpu/drm/asahi/fixture.c']
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            changed = root / 'changed.txt'
+            changed.write_bytes(os.fsencode('\r\n'.join(paths) + '\r\n\r\n'))
+            self.check_plan(root, ['--files', str(changed)], paths)
+
+
 if __name__ == '__main__':
     unittest.main()

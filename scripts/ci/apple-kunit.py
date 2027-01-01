@@ -5,7 +5,7 @@
   apple-kunit.py plan [--full] [--files FILE | --suites 'A B']   matrix JSON
   apple-kunit.py run SUITE...   run suites in order in one build dir
 
-plan reads the changed files from FILE (one per line) or `git diff HEAD^1 HEAD`
+plan reads the changed files from FILE (one path per LF/CRLF line) or `git diff HEAD^1 HEAD`
 (a PR's merge commit). A suite runs when the change touches its paths. A header
 no table entry names selects the suites whose sources include it, or the smoke
 set when none or more than four do. Other shared code (Kconfig, Makefile, rust/,
@@ -394,12 +394,19 @@ def main(argv):
         print(json.dumps(matrix([n for n in BY_NAME if n in names], full), separators=(',', ':')))
         return 0
     if '--files' in argv:
-        files = open(argv[argv.index('--files') + 1]).read().split()
+        files = []
+        with open(argv[argv.index('--files') + 1], errors='surrogateescape', newline='\n') as fh:
+            for line in fh:
+                path = line.removesuffix('\r\n') if line.endswith('\r\n') else line.removesuffix('\n')
+                if path:
+                    files.append(path)
     elif full:
         files = []
     else:
-        files = subprocess.run(['git', 'diff', '--name-only', '--no-renames', 'HEAD^1', 'HEAD'],
-                               check=True, capture_output=True, text=True).stdout.split()
+        changed = subprocess.run(['git', 'diff', '--name-only', '-z', '--no-renames', 'HEAD^1', 'HEAD'],
+                                 check=True, capture_output=True)
+        # Do not translate CR or CRLF inside a Git path.
+        files = [os.fsdecode(f) for f in changed.stdout.split(b'\0') if f]
     if any(match(f, SELF) for f in files):
         missed = untriggered()
         if missed:
