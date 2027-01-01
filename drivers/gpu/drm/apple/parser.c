@@ -936,7 +936,12 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 
 				fill_color_mode(&color, &cmode);
 				if (rank > best_rgb_rank ||
-				    (rank == best_rgb_rank && color.score > out->sdr_rgb.score)) {
+				    (rank == best_rgb_rank &&
+				     (color.score > out->sdr_rgb.score ||
+				      (color.score == out->sdr_rgb.score &&
+				       color.depth == out->sdr_rgb.depth &&
+				       color.range == DCP_COLOR_YCBCR_RANGE_FULL &&
+				       out->sdr_rgb.range != DCP_COLOR_YCBCR_RANGE_FULL)))) {
 					out->sdr_rgb = color;
 					best_rgb_rank = rank;
 				}
@@ -1171,6 +1176,13 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 			duplicate_scope |= have_vert;
 			have_vert = true;
 			ret = parse_dimension(it.handle, &vert, timing_keys || internal);
+		} else if (!strcmp(key, "HorizontalPipeCount") ||
+			   !strcmp(key, "VerticalPipeCount")) {
+			s64 pipes;
+
+			ret = parse_int_bound_or_skip(it.handle, &pipes, 0, U32_MAX);
+			if (!ret && pipes > 1)
+				out->multi_pipe = true;
 		} else if (!strcmp(key, "MinimumVariableRefreshRate")) {
 			vrr_ambiguous |= !!(vrr_seen & 1);
 			vrr_seen |= 1;
@@ -1524,7 +1536,7 @@ static bool dcp_mode_same_size(const struct dcp_display_mode *a,
  * so a timing with only unsafe SDR elements is the default only when the
  * firmware prefers no usable timing of the native resolution.  With one, the
  * unsafe timings are left out and the usable ones rank among themselves.
- * When @dsc_default is set (clocked DSC-capable external pipes), safe
+ * When @dsc_default is set (DSC-capable external pipes), safe
  * DSC-required SDR timings count as usable so native high-refresh timings
  * such as 3840x2160@120 Hz rank ahead of 60 Hz.
  */
@@ -1690,39 +1702,22 @@ int parse_array_count(const struct dcp_parse_ctx *handle, u32 *count)
 	return 0;
 }
 
-int replace_modes(struct dcp_parse_ctx *handle,
-		  struct dcp_display_mode **modes, unsigned int *count,
-		  int width_mm, int height_mm, unsigned int notch_height,
-		  bool internal)
-{
-	struct dcp_display_mode *next;
-	struct dcp_parse_ctx extent = *handle;
-	struct iterator it;
-	unsigned int next_count;
-	int ret;
+static int parse_metadata_luminance(struct dcp_parse_ctx *handle,
+				    struct dcp_display_metadata *out);
 
-	ret = iterator_begin(&extent, &it, false);
-	if (ret)
-		return ret;
-
-	next = enumerate_modes(handle, &next_count, width_mm, height_mm,
-			       notch_height, internal, false);
-	if (IS_ERR(next))
-		return PTR_ERR(next);
-	if (it.len && !next_count) {
-		kfree(next);
-		return -EINVAL;
-	}
-
-	kfree(*modes);
-	*modes = next;
-	*count = next_count;
-	return 0;
-}
+/*
+ * Policy: the dimmest level of a backlight range taken from a display's
+ * Luminance block. That block's Min, where present, is the black level, not a
+ * backlight setting. 4 cd/m2 in 16.16 matches the low end of the Studio
+ * Display XDR's USB brightness control (logical minimum 400, centi-nits).
+ */
+#define DCP_EXT_BL_FALLBACK_MIN	(4U << 16)
 
 /*
  * @bl_min and @bl_max: the backlight's luminance range in 16.16 cd/m²
- * (BacklightLuminanceMin/Max), 0 when the display does not report it.
+ * (BacklightLuminanceMin/Max), 0 when the display does not report it. A
+ * display with backlight control but no such range gets one from its
+ * Luminance block instead.
  */
 int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 			     int *height_mm, bool *backlight_control,
@@ -1731,6 +1726,7 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 	int ret = 0;
 	struct iterator it;
 	s64 width_cm = 0, height_cm = 0, lum_min = -1, lum_max = -1;
+	struct dcp_display_metadata lum = {};
 
 	*backlight_control = false;
 	*bl_min = 0;
@@ -1755,6 +1751,8 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 			ret = parse_int_bound_or_skip(it.handle, &lum_min, 0, U32_MAX);
 		else if (!strcmp(key, "BacklightLuminanceMax"))
 			ret = parse_int_bound_or_skip(it.handle, &lum_max, 0, U32_MAX);
+		else if (!strcmp(key, "Luminance"))
+			ret = parse_metadata_luminance(it.handle, &lum);
 		else
 			ret = skip(it.handle);
 
@@ -1769,6 +1767,19 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 	if (lum_min >= 0 && lum_max > lum_min) {
 		*bl_min = lum_min;
 		*bl_max = lum_max;
+	}
+
+	/*
+	 * A display can report SupportsBacklightControl without
+	 * BacklightLuminanceMin/Max (the Studio Display XDR does). Without a
+	 * range, dcp_ext_backlight_nits() sends no level and the display keeps
+	 * its own. Take the top from its Luminance block's MaxFrameAverage
+	 * (about 604 cd/m2 on the XDR, against a 2030 cd/m2 Max). A block
+	 * without MaxFrameAverage gives Max here (parse_metadata_luminance()).
+	 */
+	if (*backlight_control && !*bl_max && lum.max_fall > DCP_EXT_BL_FALLBACK_MIN) {
+		*bl_min = DCP_EXT_BL_FALLBACK_MIN;
+		*bl_max = lum.max_fall;
 	}
 
 	/* 1cm = 10mm */

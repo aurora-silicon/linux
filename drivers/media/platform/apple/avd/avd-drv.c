@@ -604,6 +604,7 @@ static const struct avd_variant avd_t8103_variant = {
 	.submit_offset = 0x4014,
 	.submit_queue_max_offset = 0x4018,
 	.submit_queue_status_offset = 0x402c, /* (vp slots + 1) * 4 */
+	.interchange = true,
 };
 
 static const struct avd_variant avd_t6000_variant = {
@@ -754,8 +755,8 @@ static const struct avd_variant avd_t8132_variant = {
  * names h265 in its CODECS trailer.
  */
 static const struct avd_variant avd_t6040_variant = {
-	.apple = &avd_borage_hw,
-	.fp_size = 0x1130d0,
+	.apple = &avd_t6040_apple_hw,
+	.fp_size = 0x0b8950,
 	.vp_slots = {
 		[AVD_CODEC_HEVC] = 4,
 		[AVD_CODEC_H264] = 4,
@@ -782,8 +783,8 @@ static const struct avd_variant avd_t6040_variant = {
 };
 
 static const struct avd_variant avd_t6041_variant = {
-	.apple = &avd_borage_hw,
-	.fp_size = 0x1130d0,
+	.apple = &avd_t6040_apple_hw,
+	.fp_size = 0x0b8950,
 	.vp_slots = {
 		[AVD_CODEC_HEVC] = 4,
 		[AVD_CODEC_H264] = 4,

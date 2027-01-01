@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def function(source, name):
-    match = re.search(r'^static (?:int|void) ' + name + r'\([^;]*?\)\n\{', source,
+    match = re.search(r'^(?:static )?(?:int|void) ' + name + r'\([^;]*?\)\n\{', source,
                       re.M | re.S)
     if not match:
         raise ValueError(name)
@@ -114,6 +114,8 @@ static void tb_free_unplugged_children(struct tb_switch *s)
 }
 static void tb_free_unplugged_xdomains(struct tb_switch *s)
 { assert(tb.lock && stage==2); stage=3; }
+static void tb_free_offline_retimers(struct tb_switch *s)
+{ assert(tb.lock && s==&root && stage==3); }
 static void tb_restore_children(struct tb_switch *s) { assert(tb.lock); }
 static void tb_switch_discover_tunnels(struct tb_switch *s, struct list_head *l, bool alloc)
 { assert(tb.lock); discovery++; }

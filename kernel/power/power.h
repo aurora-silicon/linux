@@ -79,6 +79,7 @@ static inline void enable_restore_image_protection(void) {}
 extern bool hibernation_in_progress(void);
 void hibernate_clear_restored(void);
 void hibernate_set_loading(bool loading);
+void hibernation_backstop_disarm(void);
 
 #else /* !CONFIG_HIBERNATION */
 
@@ -88,6 +89,7 @@ static inline void hibernate_image_size_init(void) {}
 static inline bool hibernation_in_progress(void) { return false; }
 static inline void hibernate_clear_restored(void) {}
 static inline void hibernate_set_loading(bool loading) {}
+static inline void hibernation_backstop_disarm(void) {}
 #endif /* !CONFIG_HIBERNATION */
 
 #define power_attr(_name) \
@@ -222,6 +224,7 @@ extern void swsusp_show_speed(ktime_t, ktime_t, unsigned int, char *);
 extern const char * const pm_labels[];
 extern const char *pm_states[];
 extern const char *mem_sleep_states[];
+int suspend_select_managed_mem(void);
 
 extern int suspend_devices_and_enter(suspend_state_t state);
 #else /* !CONFIG_SUSPEND */

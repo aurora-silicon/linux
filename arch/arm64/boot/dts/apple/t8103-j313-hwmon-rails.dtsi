@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * T8103 J313 SMC voltage, current and power rail channels beyond
+ * hwmon-common.dtsi, hwmon-laptop.dtsi and the base channels in
+ * t8103-j313.dts.
+ *
+ * Selected from live read-only SMC key sweeps on a MacBook Air (13-inch,
+ * M1, 2020) (J313, OS fw 13.5 / 22G74, sys fw 27.2) across 21 isolated
+ * workloads (idle, panel backlight max, keyboard backlight max, pinned
+ * E-cluster and P-cluster L1-resident ALU burns, 256-512 MiB DRAM
+ * streaming/memcpy on E and P cores, 100% GPU ALU and fill shaders,
+ * 1x/4x NVMe direct reads, active Wi-Fi, VAAPI video decode and battery
+ * discharge). Every included channel is a readable 4-byte float key
+ * (flags 0x85) with either active regulated voltage >= 600 mV (or
+ * switching >= 600 mV under load) or non-zero moving current/power,
+ * matching P ~= V * I. Constant-zero keys, static power limits
+ * (PHPB, PHPM, PHPS), function keys (PZl0) and the unpowered VP3b
+ * float are excluded.
+ *
+ * Isolated-workload attribution on J313:
+ *   P-cluster (cpu4-7): VP0b 955-1009 mV, IP0b up to 10.87 A
+ *     (PP0b up to 10.47 W, declared in t8103-j313.dts)
+ *   E-cluster (cpu0-3): VPbb 887-894 mV, IPbb up to 1.01 A
+ *     (PPbb up to 0.90 W, declared in t8103-j313.dts)
+ *   GPU: VP1b 9-18 mV power-gated, 622-925 mV under GPU load,
+ *     IP1b up to 5.47 A, PP1b up to 5.06 W; no other load moves it
+ *   Memory: VR4b 1058-1062 mV, IR4b 0 mA idle/L1-ALU/GPU-ALU/NVMe,
+ *     up to 492 mA / PR4b up to 521 mW under DRAM streaming/memcpy
+ *     (25 mW under video decode)
+ *   SoC: VP2b 720-723 mV idle/L1-ALU, boosting to 875 mV under GPU load,
+ *     IP2b up to 375 mA, PP2b up to 329 mW (118 mW under DRAM streaming,
+ *     16 mW under video decode); IMVC tracks SoC PMVC (up to 4.18 A)
+ *
+ * Other active rails (including NVMe-correlated VR8l/IR8l/PR8l,
+ * VRcl/IRcl/PRcl and VR6b/IR6b/PR6b) are kept conservative and labelled
+ * by regulator family ("PMU <key>", "Rail <key>", "SMC <key>").
+ * Included after t8103-j313.dts's base &smc_hwmon block so existing
+ * channel indices (including thermal-sensors index 4 = TCMb) do not shift.
+ */
+
+&smc_hwmon {
+	voltage-VP0R {
+		apple,key-id = "VP0R";
+		label = "PMU VP0R";
+	};
+
+	voltage-VP0b {
+		apple,key-id = "VP0b";
+		label = "P-cluster VP0b";
+	};
+
+	voltage-VP0l {
+		apple,key-id = "VP0l";
+		label = "PMU VP0l";
+	};
+
+	voltage-VP1b {
+		apple,key-id = "VP1b";
+		label = "GPU VP1b";
+	};
+
+	voltage-VP2b {
+		apple,key-id = "VP2b";
+		label = "SoC VP2b";
+	};
+
+	voltage-VP3l {
+		apple,key-id = "VP3l";
+		label = "PMU VP3l";
+	};
+
+	voltage-VP7b {
+		apple,key-id = "VP7b";
+		label = "PMU VP7b";
+	};
+
+	voltage-VP7l {
+		apple,key-id = "VP7l";
+		label = "PMU VP7l";
+	};
+
+	voltage-VP8b {
+		apple,key-id = "VP8b";
+		label = "PMU VP8b";
+	};
+
+	voltage-VP9b {
+		apple,key-id = "VP9b";
+		label = "PMU VP9b";
+	};
+
+	voltage-VP9l {
+		apple,key-id = "VP9l";
+		label = "PMU VP9l";
+	};
+
+	voltage-VPbb {
+		apple,key-id = "VPbb";
+		label = "E-cluster VPbb";
+	};
+
+	voltage-VPeb {
+		apple,key-id = "VPeb";
+		label = "PMU VPeb";
+	};
+
+	voltage-VR4b {
+		apple,key-id = "VR4b";
+		label = "Memory VR4b";
+	};
+
+	voltage-VR4l {
+		apple,key-id = "VR4l";
+		label = "Rail VR4l";
+	};
+
+	voltage-VR5b {
+		apple,key-id = "VR5b";
+		label = "Rail VR5b";
+	};
+
+	voltage-VR6b {
+		apple,key-id = "VR6b";
+		label = "Rail VR6b";
+	};
+
+	voltage-VR8l {
+		apple,key-id = "VR8l";
+		label = "Rail VR8l";
+	};
+
+	voltage-VRab {
+		apple,key-id = "VRab";
+		label = "Rail VRab";
+	};
+
+	voltage-VRbl {
+		apple,key-id = "VRbl";
+		label = "Rail VRbl";
+	};
+
+	voltage-VRcb {
+		apple,key-id = "VRcb";
+		label = "Rail VRcb";
+	};
+
+	voltage-VRcl {
+		apple,key-id = "VRcl";
+		label = "Rail VRcl";
+	};
+
+	voltage-VRdb {
+		apple,key-id = "VRdb";
+		label = "Rail VRdb";
+	};
+
+	voltage-VRkl {
+		apple,key-id = "VRkl";
+		label = "Rail VRkl";
+	};
+
+	voltage-Vb0f {
+		apple,key-id = "Vb0f";
+		label = "SMC Vb0f";
+	};
+
+	voltage-Vb1f {
+		apple,key-id = "Vb1f";
+		label = "SMC Vb1f";
+	};
+
+	current-IMVC {
+		apple,key-id = "IMVC";
+		label = "SoC IMVC";
+	};
+
+	current-IP0b {
+		apple,key-id = "IP0b";
+		label = "P-cluster IP0b";
+	};
+
+	current-IP0l {
+		apple,key-id = "IP0l";
+		label = "PMU IP0l";
+	};
+
+	current-IP1b {
+		apple,key-id = "IP1b";
+		label = "GPU IP1b";
+	};
+
+	current-IP2b {
+		apple,key-id = "IP2b";
+		label = "SoC IP2b";
+	};
+
+	current-IP7b {
+		apple,key-id = "IP7b";
+		label = "PMU IP7b";
+	};
+
+	current-IP7l {
+		apple,key-id = "IP7l";
+		label = "PMU IP7l";
+	};
+
+	current-IP8b {
+		apple,key-id = "IP8b";
+		label = "PMU IP8b";
+	};
+
+	current-IPBR {
+		apple,key-id = "IPBR";
+		label = "PMU IPBR";
+	};
+
+	current-IPbb {
+		apple,key-id = "IPbb";
+		label = "E-cluster IPbb";
+	};
+
+	current-IR4b {
+		apple,key-id = "IR4b";
+		label = "Memory IR4b";
+	};
+
+	current-IR4l {
+		apple,key-id = "IR4l";
+		label = "Rail IR4l";
+	};
+
+	current-IR6b {
+		apple,key-id = "IR6b";
+		label = "Rail IR6b";
+	};
+
+	current-IR8l {
+		apple,key-id = "IR8l";
+		label = "Rail IR8l";
+	};
+
+	current-IRbl {
+		apple,key-id = "IRbl";
+		label = "Rail IRbl";
+	};
+
+	current-IRcl {
+		apple,key-id = "IRcl";
+		label = "Rail IRcl";
+	};
+
+	current-Ib0f {
+		apple,key-id = "Ib0f";
+		label = "SMC Ib0f";
+	};
+
+	current-Ib4f {
+		apple,key-id = "Ib4f";
+		label = "SMC Ib4f";
+	};
+
+	current-Ib8f {
+		apple,key-id = "Ib8f";
+		label = "SMC Ib8f";
+	};
+
+	power-PP0l {
+		apple,key-id = "PP0l";
+		label = "PMU PP0l";
+	};
+
+	power-PP1b {
+		apple,key-id = "PP1b";
+		label = "GPU PP1b";
+	};
+
+	power-PP2b {
+		apple,key-id = "PP2b";
+		label = "SoC PP2b";
+	};
+
+	power-PP7l {
+		apple,key-id = "PP7l";
+		label = "PMU PP7l";
+	};
+
+	power-PP8b {
+		apple,key-id = "PP8b";
+		label = "PMU PP8b";
+	};
+
+	power-PR4b {
+		apple,key-id = "PR4b";
+		label = "Memory PR4b";
+	};
+
+	power-PR4l {
+		apple,key-id = "PR4l";
+		label = "Rail PR4l";
+	};
+
+	power-PR6b {
+		apple,key-id = "PR6b";
+		label = "Rail PR6b";
+	};
+
+	power-PR8l {
+		apple,key-id = "PR8l";
+		label = "Rail PR8l";
+	};
+
+	power-PRbl {
+		apple,key-id = "PRbl";
+		label = "Rail PRbl";
+	};
+
+	power-PRcl {
+		apple,key-id = "PRcl";
+		label = "Rail PRcl";
+	};
+};

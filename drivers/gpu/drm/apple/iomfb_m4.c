@@ -211,6 +211,11 @@ struct iomfb_m4 {
 	bool bl_enable_resend;
 	/* When the last frame or CTM swap completed (dcp->lock); 0 before the first */
 	ktime_t last_flip;
+	/* When the last swap was sent, if it carried a level (dcp->lock); otherwise 0 */
+	ktime_t level_sent;
+	/* When the last new frame was sent, and whether the next may hold its level */
+	ktime_t frame_sent;
+	bool may_hold_level;
 	void __iomem *coproc;
 	struct apple_rtkit *rtkit;
 	struct mutex lock;
@@ -2460,7 +2465,7 @@ struct dcp_m4_edr_plan {
 	bool clear_restart;
 	bool set_headroom;
 	bool set_limit;
-	u32 bri_nits;
+	u32 bri_q16;
 	u64 scale_f64;
 	u64 headroom_f64;
 	u64 limit_f64;
@@ -2470,8 +2475,9 @@ struct dcp_m4_edr_plan {
 	bool next_ramping;
 };
 
+/* @nits_q16, the level the swap carries, and @fallback_sdr are in 16.16 nits. */
 static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
-			    bool carries, u32 nits, u32 fallback_sdr,
+			    bool carries, u32 nits_q16, u32 fallback_sdr,
 			    struct dcp_m4_edr_plan *plan)
 {
 	struct apple_dcp *owner = dcp->owner;
@@ -2510,7 +2516,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 		return;
 	}
 
-	sdr = carries ? nits : fallback_sdr;
+	sdr = carries ? nits_q16 : fallback_sdr;
 	if (!sdr)
 		return;
 	/*
@@ -2521,7 +2527,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 	 */
 	if (restart && READ_ONCE(owner->edr_bl_off)) {
 		plan->encode = true;
-		plan->bri_nits = sdr;
+		plan->bri_q16 = sdr;
 		plan->scale_f64 = dcp_binary64_ratio(1, 1);
 		plan->set_headroom = true;
 		plan->headroom_f64 = dcp_binary64_ratio(1, 1);
@@ -2531,7 +2537,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 		return;
 	}
 	if (output_edr)
-		target = dcp_edr_target(peak, sdr, owner->panel.edr_ceiling);
+		target = dcp_edr_target(peak * DCP_BL_NIT, sdr, owner->panel.edr_ceiling);
 	if (restart && output_edr) {
 		cur = DCP_EDR_UNITY;
 		prev_sdr = sdr;
@@ -2543,11 +2549,11 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 	next = dcp_edr_next(cur, target, prev_sdr, sdr);
 	bri = (u64)sdr * next / DCP_EDR_UNITY;
 	if (peak)
-		bri = min(bri, peak);
+		bri = min(bri, peak * DCP_BL_NIT);
 
 	plan->encode = true;
 	plan->clear_restart = true;
-	plan->bri_nits = bri;
+	plan->bri_q16 = bri;
 	plan->scale_f64 = dcp_binary64_ratio(DCP_EDR_UNITY, next);
 	if (output_edr) {
 		plan->set_headroom = true;
@@ -2560,7 +2566,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 	}
 	if (next != target && next != cur) {
 		plan->set_limit = true;
-		plan->limit_f64 = dcp_binary64_ratio((u64)bri * 13, 10);
+		plan->limit_f64 = dcp_binary64_ratio((u64)bri * 13, 10 * DCP_BL_NIT);
 	}
 	plan->next_hm = (!output_edr && next == DCP_EDR_UNITY) ? 0 : next;
 	plan->next_ramping = output_edr && next != target;
@@ -2573,7 +2579,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
  */
 static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 		const struct dcp_m4_frame *frame, const struct dcp_m4_upper *upper, u32 keep,
-		bool brightness_change, u32 nits, const struct dcp_m4_edr_plan *edr,
+		bool brightness_change, u32 nits_q16, const struct dcp_m4_edr_plan *edr,
 		u32 intent, u32 surface_id)
 {
 	struct iomfb_m4 *dcp = r->dcp;
@@ -2652,7 +2658,8 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 	if (!ret)
 		ret = dcp_m4_swap_encode_on(input, DCP_M4_SWAP_SIZE, id, primary, frame, upper,
 					    keep, (edr && edr->encode) ? false : brightness_change,
-					    (edr && edr->encode) ? 0 : nits, check, width, height);
+					    (edr && edr->encode) ? 0 : nits_q16,
+					    check, width, height);
 	/* The backlight level, with a frame, when it changed or after an enable. */
 	if (!ret && ext && primary && frame) {
 		bl_nits = dcp_m4_ext_backlight_nits(dcp);
@@ -2670,7 +2677,7 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 						   DCP_COLORSPACE_BT2020);
 		}
 		if (edr->encode)
-			dcp_m4_swap_set_edr(input, edr->bri_nits, edr->scale_f64,
+			dcp_m4_swap_set_edr(input, edr->bri_q16, edr->scale_f64,
 					    edr->set_headroom, edr->headroom_f64,
 					    edr->set_limit, edr->limit_f64);
 		else if (edr->clear_edr)
@@ -2680,9 +2687,12 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 		dcp_m4_swap_set_intent(input, intent, surface_id);
 	/*
 	 * A present on a 120 Hz panel carries the deadline, or the DCP completes
-	 * it only at the second vblank. Not on a retargeted (registering) swap.
+	 * it only at the second vblank. Also stamp IDLE_CACHE (intent 8) swaps
+	 * so the 26.6.2 firmware does not see a zero presentation timing word
+	 * and clamp ProMotion idle refresh to 60 Hz instead of walking down to
+	 * 24 Hz.
 	 */
-	if (!ret && !ext && !intent) {
+	if (!ret && dcp_m4_swap_needs_deadline(ext, intent)) {
 		bool promo = dcp_refresh_is_promotion(r->timing.refresh_16_16);
 		bool shown = (primary && frame) || upper;
 		u64 deadline = dcp_desktop_present_deadline(shown, promo);
@@ -2770,18 +2780,18 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 
 static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
 		const struct dcp_m4_frame *frame, const struct dcp_m4_upper *upper, u32 keep,
-		bool brightness_change, u32 nits, u32 intent, u32 surface_id)
+		bool brightness_change, u32 nits_q16, u32 intent, u32 surface_id)
 {
 	return dcp_m4_runtime_swap_submit(r, primary, frame, upper, keep,
-					  brightness_change, nits, NULL, intent, surface_id);
+					  brightness_change, nits_q16, NULL, intent, surface_id);
 }
 
 static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
-		const struct dcp_m4_frame *frame, bool brightness_change, u32 nits,
+		const struct dcp_m4_frame *frame, bool brightness_change, u32 nits_q16,
 		const struct dcp_m4_edr_plan *edr)
 {
 	return dcp_m4_runtime_swap_submit(r, true, frame, NULL, 0,
-					  brightness_change, nits, edr, 0, 0);
+					  brightness_change, nits_q16, edr, 0, 0);
 }
 
 static int dcp_m4_runtime_swap(struct dcp_m4_runtime *r, const struct dcp_m4_frame *frame)
@@ -4070,29 +4080,84 @@ static void iomfb_m4_idle_cache_work(struct work_struct *work)
 	mutex_unlock(&dcp->lock);
 }
 
+/*
+ * Wait for a normal frame swap to carry a pending brightness update before
+ * sending a brightness-only swap (which holds dcp->lock across a refresh and
+ * stalls an active compositor). 25 ms covers a 60 Hz frame plus scheduling
+ * jitter while remaining imperceptible on a static screen, matching
+ * iomfb_v26_6.c's DCP_V26_BL_FLIP_WAIT.
+ */
+#define DCP_M4_BL_FLIP_WAIT_MS	25U
+
+/*
+ * About 30 ms after a swap that carries a level, the firmware runs a pass of its
+ * own unless another swap came first, and a frame sent right behind that pass is
+ * shown a refresh late. At 60 Hz one missed refresh spaces two frames 33 ms
+ * apart, so if each carried a level, each would delay the next and 60 fps
+ * content would stay at 30 fps for as long as the level changes. A new frame
+ * that far behind a level leaves its own pending, and the one after it is on
+ * time again.
+ *
+ * Content that is 30 fps itself is late by the same refresh on every frame, so
+ * it is evenly spaced, and holding every other level would undo that. The two
+ * look the same from here until a level is held: hold one, and no other until
+ * two frames have come closer together.
+ *
+ * Only new frames wait: a swap of the active frame may be there for the level,
+ * and a blank has to carry its zero.
+ */
+static bool iomfb_m4_hold_level(struct iomfb_m4 *dcp,
+				const struct dcp_m4_frame *frame, ktime_t now)
+{
+	s64 gap_ms;
+
+	if (!frame || frame == &dcp->active_frame)
+		return false;
+	gap_ms = ktime_ms_delta(now, dcp->frame_sent);
+	dcp->frame_sent = now;
+	if (gap_ms < DCP_M4_BL_FLIP_WAIT_MS)
+		dcp->may_hold_level = true;
+	if (!dcp->may_hold_level || !dcp->level_sent)
+		return false;
+	gap_ms = ktime_ms_delta(now, dcp->level_sent);
+	if (gap_ms < DCP_M4_BL_FLIP_WAIT_MS || gap_ms >= 2 * DCP_M4_BL_FLIP_WAIT_MS)
+		return false;
+	dcp->may_hold_level = false;
+	return true;
+}
+
 /* dcp->lock is the single owner of swaps, active descriptors and brightness. */
 static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 {
 	struct dcp_backlight_present present = {};
 	struct dcp_m4_edr_plan edr;
+	ktime_t now = ktime_get();
 	u32 fallback_sdr;
 	int prepared = -ENODATA, ret;
+	bool hold;
 
 	lockdep_assert_held(&dcp->lock);
+	hold = iomfb_m4_hold_level(dcp, frame, now);
+	/* Held, the level stays pending and the swap has the one on the panel. */
 	if (dcp_backlight_active(dcp->owner))
-		prepared = dcp_backlight_prepare(dcp->owner, true, &present);
+		prepared = dcp_backlight_prepare(dcp->owner, !hold, &present);
 	if (prepared && prepared != -EALREADY && prepared != -ENODATA)
 		return prepared;
-	fallback_sdr = prepared == -EALREADY ? present.nits :
-		       (dcp_m4_panel ? dcp_m4_panel->brightness_default : 0);
-	dcp_m4_plan_edr(dcp, true, !!frame, !prepared, present.nits, fallback_sdr, &edr);
+	fallback_sdr = prepared == -EALREADY ? present.nits_q16 :
+		       (dcp_m4_panel ? dcp_m4_panel->brightness_default * DCP_BL_NIT : 0);
+	dcp_m4_plan_edr(dcp, true, !!frame, !prepared, present.nits_q16, fallback_sdr, &edr);
 	/* Only this swap's own D590 sets it again (dcp_m4_runtime_swap_done()). */
 	dcp->runtime->swap_done_ts = 0;
 	ret = dcp_m4_runtime_swap_brightness(dcp->runtime, frame,
-					    !prepared, present.nits,
+					    !prepared, present.nits_q16,
 					    edr.active ? &edr : NULL);
 	if (!prepared)
 		dcp_backlight_complete(dcp->owner, present.sequence, !ret);
+	/* An EDR change sets the level too. */
+	dcp->level_sent = !ret && (!prepared || edr.encode) ? now : 0;
+	/* If no frame follows, the worker sends the held level. */
+	if (hold && !ret && dcp_backlight_pending(dcp->owner))
+		iomfb_m4_backlight_kick(dcp->owner);
 	if (xchg(&dcp->bl_enable_resend, false) && !ret &&
 	    dcp_has_panel(dcp->owner) &&
 	    dcp_backlight_try_resend(dcp->owner) > 0)
@@ -4131,6 +4196,7 @@ static void iomfb_m4_panel_power_off(struct iomfb_m4 *dcp)
 	if (!dcp->external && dcp->owner) {
 		dcp->owner->edr_restart = true;
 		dcp->owner->edr_ramping = false;
+		dcp->level_sent = 0;
 		WRITE_ONCE(dcp->owner->edr_bl_off, true);
 		WRITE_ONCE(dcp->bl_enable_resend, false);
 		dcp_backlight_reset_resend(dcp->owner);
@@ -7754,15 +7820,6 @@ int iomfb_m4_resume(struct apple_dcp *owner)
 	mutex_unlock(&dcp->lock);
 	return ret;
 }
-
-/*
- * Wait for a normal frame swap to carry a pending brightness update before
- * sending a brightness-only swap (which holds dcp->lock across a refresh and
- * stalls an active compositor). 25 ms covers a 60 Hz frame plus scheduling
- * jitter while remaining imperceptible on a static screen, matching
- * iomfb_v26_6.c's DCP_V26_BL_FLIP_WAIT.
- */
-#define DCP_M4_BL_FLIP_WAIT_MS	25U
 
 static void iomfb_m4_backlight_work(struct work_struct *work)
 {

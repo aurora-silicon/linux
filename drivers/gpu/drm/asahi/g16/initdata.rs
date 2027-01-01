@@ -46,11 +46,21 @@ pub(crate) struct InitData {
     pub(crate) rows: u32,
     /// The register-map records, slot 0 through the highest filled one.
     loader: KVec<u8>,
+    /// Every object as encoded, to start another firmware on the same objects.
+    pristine: KVec<KVVec<u8>>,
     /// The complete inventory, including firmware-only log and retention data.
     _graph: KVec<Arc<FwObject>>,
 }
 
 impl InitData {
+    /// Puts every object back as it was before the first start. No firmware may run.
+    pub(crate) fn hib_rewrite(&self) -> Result {
+        for (object, image) in self._graph.iter().zip(self.pristine.iter()) {
+            object.write(0, image)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn root_va(&self) -> Result<u64> {
         Ok(self.root.va)
     }
@@ -100,7 +110,6 @@ fn pair(graph: &[Arc<FwObject>], state: usize, ring: usize) -> Ring {
 pub(crate) fn build(
     dev: &device::Device,
     adt: &GpuAdt,
-    cfg: &super::Config,
     regs: &super::regs::Regs,
     enabled_cores: u32,
     allow_idle: bool,
@@ -241,12 +250,10 @@ pub(crate) fn build(
         for (name, table) in ["CS", "AFR"].into_iter().zip(aux) {
             dev_info!(
                 dev,
-                "G16: {} clock domain: {} states, top {} MHz at {} mV, SRAM floor {} mV\n",
+                "G16: {} clock domain: {} states, top {} MHz\n",
                 name,
                 table.count,
-                table.frequency[table.count - 1],
-                table.voltage[table.count - 1],
-                table.sram_floor
+                table.frequency[table.count - 1]
             );
         }
     }
@@ -385,6 +392,7 @@ pub(crate) fn build(
             root: graph[id::ROOT].clone(),
             rows,
             loader,
+            pristine: images,
             _graph: graph,
         },
         channels,
