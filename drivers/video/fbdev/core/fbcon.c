@@ -1279,6 +1279,16 @@ static void fbcon_release_all(void)
 	}
 }
 
+/* Give the lines kept free for the boot logo back to its console. */
+static void fbcon_release_logo(void)
+{
+	struct vc_data *vc = vc_cons[logo_shown].d;
+
+	if (vc->vc_top == logo_lines && vc->vc_bottom == vc->vc_rows)
+		vc->vc_top = 0;
+	logo_shown = FBCON_LOGO_CANSHOW;
+}
+
 static void fbcon_deinit(struct vc_data *vc)
 {
 	struct fbcon_display *p = &fb_display[vc->vc_num];
@@ -1319,7 +1329,7 @@ finished:
 		fbcon_release_all();
 
 	if (vc->vc_num == logo_shown)
-		logo_shown = FBCON_LOGO_CANSHOW;
+		fbcon_release_logo();
 
 	return;
 }
@@ -2165,14 +2175,8 @@ static bool fbcon_switch(struct vc_data *vc)
 	info = fbcon_info_from_console(vc->vc_num);
 	par = info->fbcon_par;
 
-	if (logo_shown >= 0) {
-		struct vc_data *conp2 = vc_cons[logo_shown].d;
-
-		if (conp2->vc_top == logo_lines
-		    && conp2->vc_bottom == conp2->vc_rows)
-			conp2->vc_top = 0;
-		logo_shown = FBCON_LOGO_CANSHOW;
-	}
+	if (logo_shown >= 0)
+		fbcon_release_logo();
 
 	prev_console = par->currcon;
 	if (prev_console != -1)
