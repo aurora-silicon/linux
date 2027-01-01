@@ -1,17 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
  * T8112 PMU rail channels published by the SMC on every board measured so
- * far (J413, J473).
+ * far (J413, J415, J473).
  *
  * The SMC samples the main PMU outputs (VPxy voltage, IPxy current, PPxy
- * power) and a second regulator family (VRxy, IRxy, PRxy). With the other
- * cluster held at its lowest step, one cluster under load moves only its
- * own output. On the J413:
+ * power) and a second regulator family (VRxy, IRxy, PRxy). Loading one
+ * subsystem at a time while the rest of the SoC is idle separates the
+ * per-block and shared rails. On the J413:
  *   P cluster (cpu4-7): VP0b 555-775 mV, IP0b up to 7.8 A, PP0b up to 6.1 W
  *   E cluster (cpu0-3): VPbb 537-905 mV, IPbb up to 2.2 A, PPbb up to 2.0 W
  *   GPU: VP1b 0 mV while power-gated, 900-930 mV under load, PP1b ~1.1 W
  * The J473 moves the same outputs: PP0b 0.4 W idle, 12.7 W with the P
  * cluster loaded; PPbb 0.01 W idle, 2.1 W with the E cluster loaded.
+ * On the J415, isolated workloads confirm those three and map four more
+ * shared rails (matching the T8142 regulator assignment):
+ *   CPU (both clusters): PP7b 0.015 W idle (0.016-0.040 W under GPU/AVD/NVMe),
+ *     0.91 W with E cores busy, 2.79 W with P cores busy
+ *   Memory: PP4b 0.03 W idle/L1-ALU, 1.83-2.03 W under 64 MiB memory streaming
+ *     (0.45-1.80 W under AVD decode, 0.89 W under NVMe DMA); PP9b 0.013 W idle,
+ *     0.88-0.92 W under memory streaming
+ *   SoC: PP2b 0.06 W idle, 0.80-0.94 W under memory streaming, 0.46-0.51 W
+ *     under AVD decode, 0.40 W under NVMe DMA, 0.25-0.26 W under GPU
  * The consumers of the other outputs are not mapped; they are labelled
  * "PMU <key>" and "Rail <key>". Outputs whose current and power read 0 in
  * every state are left out. Linux only reads the SMC keys.
@@ -39,7 +48,7 @@
 
 	voltage-VP2b {
 		apple,key-id = "VP2b";
-		label = "PMU VP2b";
+		label = "SoC VP2b";
 	};
 
 	voltage-VP3b {
@@ -49,12 +58,12 @@
 
 	voltage-VP4b {
 		apple,key-id = "VP4b";
-		label = "PMU VP4b";
+		label = "Memory VP4b";
 	};
 
 	voltage-VP7b {
 		apple,key-id = "VP7b";
-		label = "PMU VP7b";
+		label = "CPU VP7b";
 	};
 
 	voltage-VP7l {
@@ -64,7 +73,7 @@
 
 	voltage-VP9b {
 		apple,key-id = "VP9b";
-		label = "PMU VP9b";
+		label = "Memory VP9b";
 	};
 
 	voltage-VP9l {
@@ -134,17 +143,17 @@
 
 	current-IP2b {
 		apple,key-id = "IP2b";
-		label = "PMU IP2b";
+		label = "SoC IP2b";
 	};
 
 	current-IP4b {
 		apple,key-id = "IP4b";
-		label = "PMU IP4b";
+		label = "Memory IP4b";
 	};
 
 	current-IP7b {
 		apple,key-id = "IP7b";
-		label = "PMU IP7b";
+		label = "CPU IP7b";
 	};
 
 	current-IP7l {
@@ -154,7 +163,7 @@
 
 	current-IP9b {
 		apple,key-id = "IP9b";
-		label = "PMU IP9b";
+		label = "Memory IP9b";
 	};
 
 	current-IR4l {
@@ -194,17 +203,17 @@
 
 	power-PP2b {
 		apple,key-id = "PP2b";
-		label = "PMU PP2b";
+		label = "SoC PP2b";
 	};
 
 	power-PP4b {
 		apple,key-id = "PP4b";
-		label = "PMU PP4b";
+		label = "Memory PP4b";
 	};
 
 	power-PP7b {
 		apple,key-id = "PP7b";
-		label = "PMU PP7b";
+		label = "CPU PP7b";
 	};
 
 	power-PP7l {
@@ -214,7 +223,7 @@
 
 	power-PP9b {
 		apple,key-id = "PP9b";
-		label = "PMU PP9b";
+		label = "Memory PP9b";
 	};
 
 	power-PR4l {

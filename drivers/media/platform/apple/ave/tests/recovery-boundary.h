@@ -336,6 +336,36 @@ static void pm_runtime_put_autosuspend(struct device *dev)
 	dev->refs--;
 }
 
+/* Power that goes only at the given sync suspend, as with DARTs that hold it. */
+static unsigned int power_cycles, power_goes_at;
+static void *test_boot_arg_addr;
+static int pm_resume_err;
+static int pm_runtime_put_sync_suspend(struct device *dev)
+{
+	assert(dev->refs);
+	dev->refs--;
+	if (++power_cycles == power_goes_at) {
+		*(u32 *)test_ctrl_addr = 0;
+		*(u32 *)test_boot_arg_addr = 0;
+		stop_seen = power_seen = true;
+	}
+	return 0;
+}
+
+static int pm_runtime_resume_and_get(struct device *dev)
+{
+	if (pm_resume_err)
+		return pm_resume_err;
+	dev->refs++;
+	return 0;
+}
+
+/* Used by drivers before sessions tracked their reference (--ref). */
+static void pm_runtime_get_noresume(struct device *dev)
+{
+	dev->refs++;
+}
+
 static void v4l2_m2m_suspend(void *dev)
 {
 	suspends++;

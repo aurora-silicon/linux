@@ -202,9 +202,9 @@ struct i2c_adapter *apple_ddc_create(struct drm_device *drm,
 	ddc->adapter.dev.parent = drm->dev;
 	/*
 	 * Informational for i2c-dev users: the DCPAV call has its own timeout
-	 * (a call the sink does not answer takes about a second).
+	 * covering firmware's ~6 s I2C-over-AUX retry window.
 	 */
-	ddc->adapter.timeout = 2 * HZ;
+	ddc->adapter.timeout = msecs_to_jiffies(DCPAV_I2C_TIMEOUT_MS);
 	ddc->adapter.retries = 0;
 	snprintf(ddc->adapter.name, sizeof(ddc->adapter.name), "apple-dcp DDC %s", port);
 	i2c_set_adapdata(&ddc->adapter, ddc);

@@ -88,6 +88,7 @@ struct epic_service_call {
 #endif
 #define spin_lock(l) do { assert(!*(l)); *(l)=1; } while(0)
 #define spin_unlock(l) do { assert(*(l)); *(l)=0; } while(0)
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define spin_lock_irqsave(l,f) do { assert(!*(l)); *(l)=1; (f)=0; } while(0)
 #define spin_unlock_irqrestore(l,f) do { assert(*(l)); *(l)=0; (void)(f); } while(0)
 #define mutex_lock(l) do { assert(!*(l)); *(l)=1; } while(0)
@@ -851,6 +852,7 @@ bodies = [function(r"static void afk_ticket_set", "ticket record"),
           function(r"static int afk_send_command_common", "command sender"),
           function(r"static int afk_send_command_timeout_len", "length-aware sender"),
           function(r"static int afk_send_command_ticket", "ticketed sender"),
+          function(r"int afk_send_command_with_reply_len_timeout", "legacy reply-length timeout sender"),
           function(r"int afk_send_command_with_reply_len", "legacy reply-length sender"),
           function(r"static void afk_recv_handle_reply", "reply completer")]
 ticket = re.sub(r"^#include.*\n", "", pathlib.Path(sys.argv[1]).with_name("afk-ticket.h").read_text(), flags=re.M)

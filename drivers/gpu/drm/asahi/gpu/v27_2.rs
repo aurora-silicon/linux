@@ -611,6 +611,21 @@ impl CommandPool {
         Ok(true)
     }
 
+    /// When the firmware started and ended slot `i`'s retired command, in ticks of the base
+    /// clock, from the kernel timestamp pair its Timestamp operations write. Zero for a stamp
+    /// it did not write: the pair is cleared for each use.
+    pub(crate) fn stage_times(&self, i: usize) -> Result<[u64; 2]> {
+        if i >= POOL_SLOTS { return Err(EINVAL); }
+        let p = g14_v27_2_abi::pool_command(i, g14_v27_2_abi::published_buffer(self.published, i));
+        let pair = &self.stamps.as_slice()[p * 0x80..][..16];
+        crate::pgtable::clean_invalidate_poc(pair.as_ptr(), pair.len());
+        crate::pgtable::poc_barrier();
+        let word = |at: usize| -> Result<u64> {
+            Ok(u64::from(self.stamps.shared_index(p * 0x80 + at)?.load(Ordering::Relaxed)))
+        };
+        Ok([word(0)? | word(4)? << 32, word(8)? | word(12)? << 32])
+    }
+
     /// Slot `i`'s record count (+0xc), its retirement cursor and whether the firmware still
     /// holds it in the queue's tracking list (+0x94), for a stall report.
     pub(crate) fn describe(&self, i: usize) -> Result<(u32, u32, u32)> {
@@ -642,7 +657,7 @@ pub(crate) enum FirmwareEvent {
     /// attributed the stop to, -1 for none.
     Timeout { slot: i32 },
     Grow(GrowRequest),
-    ChannelError,
+    ChannelError([u32; 4]),
     Notification,
 }
 
@@ -653,8 +668,7 @@ pub(crate) struct ControlReply<'a> {
 }
 
 impl ControlReply<'_> {
-    pub(crate) fn grow(self, request: GrowRequest, granted: bool) -> Result {
-        let record = request.reply(granted);
+    pub(crate) fn send(self, record: [u32; 16]) -> Result {
         let at = self.cursor as usize * core::mem::size_of_val(&record);
         for (index, word) in record.into_iter().enumerate() {
             self.ring.shared_index(at + index * 4)?.store(word, Ordering::Relaxed);
@@ -1249,7 +1263,9 @@ impl RootV27_2 {
             EventKind::Timeout => FirmwareEvent::Timeout {
                 slot: word(g14_v27_2_abi::TIMEOUT_SLOT_OFFSET)? as i32,
             },
-            EventKind::ChannelError => FirmwareEvent::ChannelError,
+            EventKind::ChannelError => FirmwareEvent::ChannelError([
+                word(4)?, word(8)?, word(0x0c)?, word(0x10)?,
+            ]),
             EventKind::Notification => FirmwareEvent::Notification,
         };
         Ok(Some((read, kind, event)))
@@ -2070,6 +2086,14 @@ impl RootV27_2 {
             // Shared across G13 and G14 so G13 keeps the same 100-poll TA interval (0x99c).
             // A word without a known place in the family's Globals stays zero.
             for (offset, value) in g14_v27_2_abi::GLOBALS_PROGRESS {
+                if let Some(offset) = layout.globals_at(offset) {
+                    put32(data, offset, value);
+                }
+            }
+            let (soft, kill) = g14_v27_2_abi::compute_watchdog_limits(
+                crate::g14_v27_2::allow_render_compute_overlap(cfg),
+            );
+            for (offset, value) in [(0x9c8usize, soft), (0x9cc, kill)] {
                 if let Some(offset) = layout.globals_at(offset) {
                     put32(data, offset, value);
                 }

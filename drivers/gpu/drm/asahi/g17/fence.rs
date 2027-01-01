@@ -587,7 +587,7 @@ impl Submission {
         let vm_status = work.as_ref().map(|work| work.status().clone());
         Self::with_work_and_status(work, vm_status, u8::from(firmware_source), false, 0, false)
     }
-    fn with_work_and_status(
+    pub(super) fn with_work_and_status(
         work: Option<Arc<WorkStateLease>>,
         vm_status: Option<Arc<super::status::VmStatus>>,
         source_members: u8,
@@ -599,6 +599,12 @@ impl Submission {
         let initial_unretired = source_members;
         let initial_enqueued = source_members <= 1;
         let pending_pub = firmware_source && initial_pending_pub;
+        let published_multi_cap = if firmware_source && source_members > 1 {
+            usize::from(source_members).min(super::kick::QID_COUNT)
+        } else {
+            0
+        };
+        let published_multi = KVec::with_capacity(published_multi_cap, GFP_KERNEL)?;
         // pin_init! rebinds each initialized field name to the field itself, so nothing after
         // `pending_pub:` below may read the local of that name.
         let attached = !pending_pub;
@@ -610,7 +616,7 @@ impl Submission {
                         ready: None,
                         ready_compute: None,
                         published: None,
-                        published_multi: KVec::new(),
+                        published_multi,
                         published_multi_epoch: 0,
                         published_multi_count: 0,
                         pending_pubs: KVec::new(),
@@ -869,7 +875,7 @@ impl Submission {
             if newer_ts || (!older_ts && source.published > existing.published) {
                 *existing = source;
             }
-        } else if state.published_multi.push(source, GFP_KERNEL).is_err() {
+        } else if state.published_multi.push_within_capacity(source).is_err() {
             self.published_epoch.store(0, Ordering::Release);
             return;
         }
@@ -893,28 +899,22 @@ impl Submission {
     pub(super) fn clear_published(&self) {
         if self.published_epoch.swap(0, Ordering::AcqRel) == 0 {
             if self.is_multi_member() && self.multi_published_any.swap(false, Ordering::AcqRel) {
-                let old_multi = {
-                    let mut state = self.state.lock();
-                    state.published_multi_count = 0;
-                    state.published_multi_epoch = 0;
-                    core::mem::take(&mut state.published_multi)
-                };
-                drop(old_multi);
+                let mut state = self.state.lock();
+                state.published_multi_count = 0;
+                state.published_multi_epoch = 0;
+                state.published_multi.clear();
             }
             return;
         }
         self.multi_published_any.store(false, Ordering::Release);
-        let (old, old_multi) = {
+        let old = {
             let mut state = self.state.lock();
             state.published_multi_count = 0;
             state.published_multi_epoch = 0;
-            (
-                state.published.take(),
-                core::mem::take(&mut state.published_multi),
-            )
+            state.published_multi.clear();
+            state.published.take()
         };
         drop(old);
-        drop(old_multi);
     }
     pub(super) fn published_source(&self, epoch: u64) -> Option<PublishedSource> {
         if self.is_multi_member() || !self.has_published_epoch(epoch) {
@@ -940,15 +940,13 @@ impl Submission {
             let Some(source) = state.published.as_ref().filter(|s| s.epoch == epoch) else {
                 return false;
             };
-            return out.push(source.clone(), GFP_KERNEL).is_ok();
+            return out.push_within_capacity(source.clone()).is_ok();
         }
         if state.published_multi_epoch != epoch
             || state.published_multi_count < self.source_members
             || state.published_multi.is_empty()
+            || out.capacity() < state.published_multi.len()
         {
-            return false;
-        }
-        if out.reserve(state.published_multi.len(), GFP_KERNEL).is_err() {
             return false;
         }
         for source in state.published_multi.iter() {
@@ -1710,6 +1708,51 @@ mod tests {
         err_fence.set_error(EIO);
         err_fence.signal();
         assert_eq!(super::super::job::fence_status(&err_handle), EIO.to_errno());
+    }
+
+    #[test]
+    fn published_sources_enforces_preallocated_capacity_and_survives_clear() {
+        use crate::g17::fw::kick::{KickDependency, KickTimestamp};
+        use crate::g17::status::VmStatus;
+
+        let vm = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let sub = Submission::with_work_and_status(None, Some(vm), 2, false, 7, false).unwrap();
+        let readers = Arc::new(AtomicU32::new(0), GFP_KERNEL).unwrap();
+        let dep_a = KickDependency::new(5, KickTimestamp::new(10).unwrap()).unwrap();
+        let dep_b = KickDependency::new(6, KickTimestamp::new(11).unwrap()).unwrap();
+
+        let make_pub = |epoch, seq, dep| PublishedSource {
+            epoch,
+            published: seq,
+            dependency: dep,
+            stamp_va: 0x1000,
+            execution_share: 7,
+            readers: readers.clone(),
+            render: false,
+        };
+
+        sub.set_published(make_pub(7, 1, dep_a));
+        sub.set_published(make_pub(7, 2, dep_b));
+        assert!(sub.has_published_epoch(7));
+
+        // Zero-capacity output fails cleanly without allocating.
+        let mut small = KVec::new();
+        assert!(!sub.published_sources(7, &mut small));
+        assert_eq!(small.capacity(), 0);
+
+        // Preallocated output succeeds.
+        let mut out = KVec::with_capacity(2, GFP_KERNEL).unwrap();
+        assert!(sub.published_sources(7, &mut out));
+        assert_eq!(out.len(), 2);
+
+        // clear_published() retains published_multi's preallocated capacity for recovery replay.
+        sub.clear_published();
+        assert!(!sub.has_published_epoch(7));
+        sub.set_published(make_pub(8, 3, dep_a));
+        sub.set_published(make_pub(8, 4, dep_b));
+        assert!(sub.has_published_epoch(8));
+        assert!(sub.published_sources(8, &mut out));
+        assert_eq!(out.len(), 2);
     }
 
     #[cfg(CONFIG_KUNIT = "y")]

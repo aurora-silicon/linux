@@ -288,6 +288,37 @@ static void edac_test_source_t6041(struct kunit *test)
 		edac_test_expect_source(test, hw, cases[i].index, cases[i].name);
 }
 
+static void edac_test_source_t6000(struct kunit *test)
+{
+	static const struct {
+		unsigned int index;
+		const char *name;
+	} cases[] = {
+		{ 0, "sep" }, { 7, "sep" },
+		{ 8, NULL }, { 11, NULL },  /* AMCC */
+		{ 12, NULL }, { 13, NULL }, { 14, NULL }, { 15, NULL }, /* IOA */
+		{ 16, NULL }, { 31, NULL }, /* DCS */
+		{ 32, "ni0" }, { 35, "ni0" },
+		{ 36, "ni1" }, { 38, "ni1" },
+		{ 39, "ni2" }, { 41, "ni2" },
+		{ 42, "ni3" }, { 43, "ni3" },
+		{ 44, "ni4" }, { 45, "ni4" },
+		{ 46, "ni5" }, { 49, "ni5" },
+		{ 50, "ni6" }, { 53, "ni6" },
+		{ 54, "ni7" }, { 57, "ni7" },
+		{ 58, "ni8" }, { 61, "ni8" },
+		{ 62, NULL }, { 71, NULL }, /* NSC/NSI */
+		{ 72, "nsr" }, { 75, "nsr" },
+		{ 76, NULL }, { UINT_MAX, NULL },
+	};
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t6000-error-handler");
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++)
+		edac_test_expect_source(test, hw, cases[i].index, cases[i].name);
+}
+
 static void edac_test_source_t6030(struct kunit *test)
 {
 	static const struct {
@@ -956,7 +987,7 @@ static void edac_test_irq_ni_empty_sticky(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 2U);
 }
 
-/* The backoff doubles to its cap; after the retry limit the line stays off. */
+/* The backoff doubles to its cap; a stuck line reports once, then stays off. */
 static void edac_test_irq_backoff_limit(struct kunit *test)
 {
 	const struct apple_soc_edac_hw *hw =
@@ -970,13 +1001,14 @@ static void edac_test_irq_backoff_limit(struct kunit *test)
 		edac_test_fire(test, ctx, expect);
 		expect = min(expect * 2, APPLE_SOC_EDAC_BACKOFF_MAX_MS);
 		KUNIT_EXPECT_EQ(test, ctx->irq.backoff_ms, expect);
+		KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
 	}
 	KUNIT_EXPECT_EQ(test, ctx->irq.backoff_ms, APPLE_SOC_EDAC_BACKOFF_MAX_MS);
 
 	ctx->irq.armed_jiffies = jiffies;
 	edac_test_fire(test, ctx, 0);
 	KUNIT_EXPECT_EQ(test, ctx->irq.retries, APPLE_SOC_EDAC_MAX_RETRIES + 1);
-	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), APPLE_SOC_EDAC_MAX_RETRIES + 1);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
 }
 
 /* A line that stayed quiet for a minute after its unmask starts over. */
@@ -993,12 +1025,14 @@ static void edac_test_irq_backoff_reset(struct kunit *test)
 	edac_test_fire(test, ctx, APPLE_SOC_EDAC_BACKOFF_MS);
 	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->irq.backoff_ms, 2 * APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
 
-	/* Unmasked under a minute ago: still counting. */
+	/* Unmasked under a minute ago: still counting, no duplicate UE. */
 	ctx->irq.armed_jiffies = jiffies -
 		msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS) + HZ;
 	edac_test_fire(test, ctx, 2 * APPLE_SOC_EDAC_BACKOFF_MS);
 	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 2U);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
 }
 
 /* A wake-latched source: counted, not reported, inside the wake window. */
@@ -1326,12 +1360,116 @@ static void edac_test_irq_event_log_wake_window(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->fake.regs[EDAC_TEST_EVLOG_STATUS(0)], 0U);
 }
 
+/*
+ * A stuck line without an acknowledge path (such as a T6000 NI line) or with
+ * a sticky status bit must report one UE for the whole stuck episode, then
+ * report again once it clears (a quiet minute, or a clean acknowledge).
+ */
+static void edac_test_irq_stuck_reports_once(struct kunit *test)
+{
+	struct apple_soc_edac_event_log logs[] = {
+		{ .reg = 2, .offset = 0x28000 },
+	};
+	const struct apple_soc_edac_hw *hw;
+	struct edac_test_ctx *ctx;
+	unsigned int i, expect = APPLE_SOC_EDAC_BACKOFF_MS;
+
+	/* T6000 ni0 source 32 (no clear path): one UE across all retries. */
+	hw = edac_test_hw(test, "apple,t6000-error-handler");
+	ctx = edac_test_line(test, hw, 32);
+	for (i = 0; i < APPLE_SOC_EDAC_MAX_RETRIES; i++) {
+		ctx->irq.armed_jiffies = jiffies;
+		edac_test_fire(test, ctx, expect);
+		expect = min(expect * 2, APPLE_SOC_EDAC_BACKOFF_MAX_MS);
+	}
+	ctx->irq.armed_jiffies = jiffies;
+	edac_test_fire(test, ctx, 0);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+
+	/* After a quiet minute, a fresh assertion reports once more. */
+	ctx->irq.armed_jiffies = jiffies -
+		msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS) - 1;
+	edac_test_fire(test, ctx, APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 2U);
+	ctx->irq.armed_jiffies = jiffies;
+	edac_test_fire(test, ctx, 2 * APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 2U);
+
+	/* Sticky T6041 NI bit: one UE while stuck, clearing re-arms reporting. */
+	hw = edac_test_hw(test, "apple,t6041-error-handler");
+	ctx = edac_test_line(test, hw, 64);
+	ctx->fake.regs[19] = 0x1;
+	ctx->fake.sticky[19] = 0x1;
+	ctx->irq.armed_jiffies = jiffies;
+	edac_test_fire(test, ctx, APPLE_SOC_EDAC_BACKOFF_MS);
+	ctx->irq.armed_jiffies = jiffies;
+	edac_test_fire(test, ctx, 2 * APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+
+	ctx->fake.sticky[19] = 0;
+	ctx->irq.armed_jiffies = jiffies;
+	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 0U);
+
+	ctx->fake.regs[19] = 0x2;
+	ctx->irq.armed_jiffies = jiffies;
+	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 2U);
+
+	/* Sticky T8140 NI bit: one UE while stuck, clearing re-arms reporting. */
+	hw = edac_test_hw(test, "apple,t8140-error-handler");
+	ctx = edac_test_line(test, hw, 19);
+	ctx->fake.regs[3] = 0x8;
+	ctx->fake.sticky[3] = 0x8;
+	ctx->irq.armed_jiffies = jiffies;
+	edac_test_fire(test, ctx, APPLE_SOC_EDAC_BACKOFF_MS);
+	ctx->irq.armed_jiffies = jiffies;
+	edac_test_fire(test, ctx, 2 * APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+
+	/* Clearing the same sticky bit ends the episode without a duplicate UE. */
+	ctx->fake.sticky[3] = 0;
+	ctx->irq.armed_jiffies = jiffies;
+	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq.retries, 0U);
+
+	/* A subsequent fresh error reports immediately. */
+	ctx->fake.regs[3] = 0x4;
+	ctx->irq.armed_jiffies = jiffies;
+	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 2U);
+
+	/* Sticky event-log source: one UE while stuck, then fresh error after clear. */
+	hw = edac_test_hw(test, "apple,t8112-event-log");
+	ctx = edac_test_line(test, hw, 2);
+	edac_test_set_event_logs(ctx, logs, ARRAY_SIZE(logs));
+	ctx->fake.regs[EDAC_TEST_EVLOG_STATUS(0)] = 0x1;
+	ctx->fake.sticky[EDAC_TEST_EVLOG_STATUS(0)] = 0x1;
+	ctx->irq.armed_jiffies = jiffies;
+	edac_test_fire(test, ctx, APPLE_SOC_EDAC_BACKOFF_MS);
+	ctx->irq.armed_jiffies = jiffies;
+	edac_test_fire(test, ctx, 2 * APPLE_SOC_EDAC_BACKOFF_MS);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+
+	ctx->fake.sticky[EDAC_TEST_EVLOG_STATUS(0)] = 0;
+	ctx->irq.armed_jiffies = jiffies;
+	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+
+	ctx->fake.regs[EDAC_TEST_EVLOG_STATUS(0)] = 0x2;
+	ctx->irq.armed_jiffies = jiffies;
+	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 2U);
+}
+
 /* The rearm work unmasks and restarts the quiet-period clock. */
 static void edac_test_rearm(struct kunit *test)
 {
 	const struct apple_soc_edac_hw *hw =
 		edac_test_hw(test, "apple,t6000-error-handler");
-	struct edac_test_ctx *ctx = edac_test_line(test, hw, 12);
+	struct edac_test_ctx *ctx = edac_test_line(test, hw, 32);
 	unsigned long before;
 
 	ctx->irq.armed_jiffies = jiffies - 10 * HZ;
@@ -1441,7 +1579,7 @@ static struct edac_test_sim *edac_test_sim_setup(struct kunit *test,
 {
 	const struct apple_soc_edac_hw *hw =
 		edac_test_hw(test, "apple,t6000-error-handler");
-	struct edac_test_ctx *ctx = edac_test_line(test, hw, 12);
+	struct edac_test_ctx *ctx = edac_test_line(test, hw, 32);
 	struct edac_test_sim *sim;
 	struct irq_domain *domain;
 	int ret;
@@ -2110,6 +2248,7 @@ static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_irq_wake_window_closes),
 	KUNIT_CASE(edac_test_open_wake_windows),
 	KUNIT_CASE(edac_test_source_edges),
+	KUNIT_CASE(edac_test_source_t6000),
 	KUNIT_CASE(edac_test_source_t6030),
 	KUNIT_CASE(edac_test_source_t8122),
 	KUNIT_CASE(edac_test_source_t8132),
@@ -2146,6 +2285,7 @@ static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_irq_event_log_empty_sticky),
 	KUNIT_CASE(edac_test_irq_event_log_wake_window),
 	KUNIT_CASE(edac_test_irq_backoff_limit),
+	KUNIT_CASE(edac_test_irq_stuck_reports_once),
 	KUNIT_CASE(edac_test_irq_backoff_reset),
 	KUNIT_CASE(edac_test_rearm),
 	KUNIT_CASE(edac_test_teardown_after_max_retries),
