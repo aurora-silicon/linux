@@ -5774,7 +5774,8 @@ static int brcmf_configure_lpas(struct brcmf_cfg80211_info *cfg,
 		goto fail;
 	/*
 	 * Every event the firmware sends during the sleep is an interrupt and
-	 * so a wake: keep only the link loss and supplicant events.
+	 * so a wake: keep only the link loss events, and below the supplicant
+	 * event if it is still needed.
 	 */
 	err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len, BRCMF_E_LINK);
 	if (err)
@@ -5789,10 +5790,6 @@ static int brcmf_configure_lpas(struct brcmf_cfg80211_info *cfg,
 		goto fail;
 	err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len,
 					  BRCMF_E_DISASSOC_IND);
-	if (err)
-		goto fail;
-	err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len,
-					  BRCMF_E_PSK_SUP);
 	if (err)
 		goto fail;
 
@@ -5832,6 +5829,20 @@ static int brcmf_configure_lpas(struct brcmf_cfg80211_info *cfg,
 	if (err)
 		goto rollback;
 	nolinkup_changed = true;
+
+	/*
+	 * A join or a roam that still waits for its handshake needs the
+	 * supplicant event. Otherwise it only says that the firmware renewed
+	 * its keys, and must not wake the host. Events are still handled up to
+	 * here, so check this last.
+	 */
+	if (ifp->vif->profile.roam_unkeyed ||
+	    brcmf_get_vif_state_any(cfg, BRCMF_VIF_STATUS_CONNECTING)) {
+		err = brcmf_lpas_eventmask_enable(sleep_mask, mask_len,
+						  BRCMF_E_PSK_SUP);
+		if (err)
+			goto rollback;
+	}
 	err = brcmf_lpas_eventmask_set(ifp, sleep_mask, mask_len);
 	if (err)
 		goto rollback;

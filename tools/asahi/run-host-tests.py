@@ -991,6 +991,9 @@ ASAHI_TESTS = {
                                    'lost-link-prepare', 'lost-link-enter',
                                    'lost-link-leave', 'lost-link-reset',
                                    'bus-down-suspend'), out()),
+    'brcmf-wowl-events-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('renewal-wakes', 'roam-forgotten', 'join-forgotten',
+                                   'link-loss-forgotten'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
