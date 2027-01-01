@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 def load_runner():
@@ -431,11 +433,59 @@ def run_subprocess_cases(mod):
             assert not mod.is_kill(comp.returncode, comp.stdout), f'rustc const assert accepted as kill:\n{comp.stdout}'
 
 
+def run_tool_selection_cases(mod):
+    with tempfile.TemporaryDirectory(prefix='run-host-tests-tools-') as td:
+        work = Path(td)
+
+        def jobs(work, conf, dtc):
+            def job(name, *args):
+                return name, list(args), work, mod.PASS, work / name, {}
+            return [job('plain', 'plain'), job('conf', '--conf', str(conf)),
+                    job('dtc', 'env', f'DTC={dtc}'), job('both', str(conf), str(dtc))]
+
+        cases = [
+            ('plain', None, None, [], ['plain']),
+            ('conf', None, None, ['allnoconfig'], ['conf']),
+            ('dtc', None, None, ['allnoconfig', 'scripts_dtc'], ['dtc']),
+            ('both', None, work / 'supplied-dtc', ['allnoconfig'], ['both']),
+            ('both', work / 'supplied-conf', None, ['allnoconfig', 'scripts_dtc'], ['both']),
+            ('both', work / 'supplied-conf', work / 'supplied-dtc', [], ['both']),
+            (None, None, None, ['allnoconfig', 'scripts_dtc'], ['plain', 'conf', 'dtc', 'both']),
+            ('no-such-test', None, None, [], []),
+            (' ', None, None, [], []),
+        ]
+        for only, conf, dtc, wanted_make, wanted_jobs in cases:
+            made, ran = [], []
+
+            def make(cmd, **kw):
+                assert cmd[0] == 'make'
+                assert kw.get('check')
+                made.append(cmd[-1])
+
+            def run(job, timeout, git_dir):
+                ran.append(job[0])
+                return job[0], True, '', 0, job[4] / 'log'
+
+            args = SimpleNamespace(only=only, conf=conf, dtc=dtc, jobs=1, timeout=30)
+            with (patch.object(mod, 'jobs', jobs), patch.object(mod, 'run', run),
+                  patch.object(mod, 'git_retry', lambda work: None),
+                  patch.object(mod.subprocess, 'run', make)):
+                try:
+                    assert mod.run_all(args, work) == []
+                except SystemExit:
+                    assert not wanted_jobs, only
+                else:
+                    assert wanted_jobs, only
+            assert made == wanted_make, (only, made, wanted_make)
+            assert ran == wanted_jobs, (only, ran, wanted_jobs)
+
+
 def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     mod = load_runner()
     run_cases(mod)
     run_subprocess_cases(mod)
+    run_tool_selection_cases(mod)
     print('PASS: run-host-tests mutation kill classification checks passed')
     return 0
 
