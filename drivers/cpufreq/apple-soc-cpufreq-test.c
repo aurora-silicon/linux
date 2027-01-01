@@ -4643,6 +4643,45 @@ static void cft_live_online(struct cpufreq_policy *policy, const struct cpumask 
 	refresh_frequency_limits(policy);
 }
 
+/* The governor restarts on system resume without a new cpufreq_init_policy(). */
+static void cft_test_resume_qos(struct kunit *test)
+{
+	unsigned int cpu = cpumask_first(cpu_online_mask);
+	struct apple_fast_die fd = {
+		.report = of_root,
+		.limit = 3000000,
+		.fallback = 1200000,
+		.effort = -1,
+		.stopping = true, /* No polling during this test. */
+		.suspended = true,
+	};
+	struct cpufreq_policy *policy __free(put_cpufreq_policy) = cpufreq_cpu_get(cpu);
+
+	KUNIT_ASSERT_NOT_NULL(test, policy);
+	KUNIT_ASSERT_NOT_NULL(test, fd.report);
+	fd.policy = policy;
+	spin_lock_init(&fd.lock);
+	INIT_WORK_ONSTACK(&fd.work, apple_fast_die_work);
+	kunit_activate_static_stub(test, apple_fast_die_read, cft_stub_fast_die_read);
+	cft_effort = -EAGAIN;
+	KUNIT_ASSERT_GE(test, freq_qos_add_request(&policy->constraints, &fd.req,
+						  FREQ_QOS_MAX, fd.limit), 0);
+	disable_work_sync(&policy->update);
+	cft_live_priv->fast_die = &fd;
+	policy->suspended = true;
+	KUNIT_EXPECT_EQ(test, policy->max, 3000000U);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_resume(policy), 0);
+	KUNIT_EXPECT_EQ(test, policy->max, fd.fallback);
+	policy->suspended = false;
+	cft_live_priv->fast_die = NULL;
+	cancel_work_sync(&fd.work);
+	destroy_work_on_stack(&fd.work);
+	enable_work(&policy->update);
+	freq_qos_remove_request(&fd.req);
+	flush_work(&policy->update);
+	KUNIT_EXPECT_EQ(test, policy->max, 3000000U);
+}
+
 /* A cooling request made with no online CPUs must bind on return. */
 static void cft_test_cooling_offline(struct kunit *test)
 {
@@ -6012,6 +6051,7 @@ static struct kunit_case apple_soc_cpufreq_policy_test_cases[] = {
 	KUNIT_CASE(cft_test_thermal_owner),
 	KUNIT_CASE(cft_test_thermal_owner_offline),
 	KUNIT_CASE(cft_test_cooling_offline),
+	KUNIT_CASE(cft_test_resume_qos),
 	KUNIT_CASE(cft_test_verify_policy_ceiling_drop),
 	KUNIT_CASE(cft_test_verify_policy_cap_lift),
 	KUNIT_CASE(cft_test_fast_switch_reconcile_race),

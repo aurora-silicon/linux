@@ -2190,6 +2190,17 @@ static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 		apple_soc_cpufreq_adopt_state(priv);
 
 	apple_fast_die_resume(priv->fast_die);
+	/*
+	 * Unlike hotplug, system resume restarts the existing governor
+	 * without first reading QoS. Refresh the cached bounds before its
+	 * first request, even if the policy update work has yet to run.
+	 * The core calls ->resume() outside the policy lock.
+	 */
+	if (priv->fast_die && priv->fast_die->report && policy->suspended) {
+		guard(cpufreq_policy_write)(policy);
+		refresh_frequency_limits(policy);
+	}
+
 
 	return 0;
 }
