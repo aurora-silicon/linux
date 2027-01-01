@@ -627,6 +627,8 @@ static int dcp_typec_route_take(struct apple_dcp_typec_route *route,
 
 	/* Nothing held for the HDMI display may reach the Type-C sink. */
 	dcp_hdmi_drop_hold(dcp, "a Type-C display takes the pipeline");
+	dcp_tb_off_unplug_evict_locked(dcp, xbar != route->xbar ? route : NULL,
+				       connector);
 	dcp_modes_begin_attachment(dcp);
 	apple_connector_edid_set_live(dcp->connector, false);
 	dcp->phy = route->phy;
@@ -940,6 +942,10 @@ dcp_typec_port_get(struct device_node *connector_np)
 
 	INIT_LIST_HEAD(&port->routes);
 	INIT_DELAYED_WORK(&port->dpms_off_unplug_wq, dcp_typec_off_unplug_work);
+	for (unsigned int i = 0; i < ARRAY_SIZE(port->tb_off); i++) {
+		port->tb_off[i].port = port;
+		INIT_DELAYED_WORK(&port->tb_off[i].wq, dcp_tb_off_unplug_work);
+	}
 	port->connector_np = connector_np;
 
 	/*
@@ -1208,6 +1214,7 @@ static void dcp_typec_route_unregister(void *data)
 			port->tb_last[0] = NULL;
 		if (port->tb_last[1] == route)
 			port->tb_last[1] = NULL;
+		dcp_tb_off_unplug_drop_route_locked(port, route);
 		if (port->split_dcp == route->dcp)
 			dcp_tb_split_teardown_locked(port, true);
 		for (unsigned int i = 0; i < ARRAY_SIZE(port->slots); i++) {
@@ -1246,6 +1253,7 @@ static void dcp_typec_route_unregister(void *data)
 	}
 	if (free_port) {
 		disable_delayed_work_sync(&port->dpms_off_unplug_wq);
+		dcp_tb_off_unplug_disable_sync(port);
 		of_node_put(port->connector_np);
 		kfree(port);
 	}

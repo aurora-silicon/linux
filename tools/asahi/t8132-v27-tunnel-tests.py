@@ -134,6 +134,7 @@ static int set_active(void *binding, bool active)
     (void)binding; set_actives++; last_active = active; return 0;
 }
 static void dcp_typec_attach_deferred(struct apple_dcp *dcp) { (void)dcp; attaches++; }
+static void dcp_typec_attach_standby(struct apple_dcp *dcp) { (void)dcp; }
 static void dcp_queue_typec_reconnect(struct apple_dcp *dcp, unsigned long delay)
 {
     (void)dcp; (void)delay; queues++;

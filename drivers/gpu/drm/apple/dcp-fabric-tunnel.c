@@ -22,6 +22,7 @@
 #include "dptx-service.h"
 #include "ibootep.h"
 #include "iomfb_m4.h"
+#include "parser.h"
 #include "t8132_ext_drm.h"
 
 static bool tiled_split = true;
@@ -876,9 +877,210 @@ struct dcp_tb_attach_context {
 	struct mux_control *ctl;
 	unsigned int dpin;
 	bool active;
+	bool standby_hold;
 	int (*set_active)(void *binding, bool active);
 	void *binding;
 };
+
+static void dcp_tb_off_unplug_flush_locked(struct dcp_tb_off_unplug *hold,
+					   bool notify)
+{
+	struct apple_dcp_typec_route *route = hold->route;
+	struct apple_connector *connector = hold->connector;
+	struct dcp_display_mode *modes = hold->modes;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (!route)
+		return;
+	hold->route = NULL;
+	hold->connector = NULL;
+	hold->modes = NULL;
+	hold->nr_modes = 0;
+	cancel_delayed_work(&hold->wq);
+	kfree(modes);
+
+	/*
+	 * Only clear typec_crtc_off if the pipeline is still unowned; another
+	 * route taking it owns its own CRTC state.
+	 */
+	if (route->dcp && !READ_ONCE(route->dcp->active_typec_route))
+		WRITE_ONCE(route->dcp->typec_crtc_off, false);
+	if (notify && connector) {
+		if (route->dcp)
+			dev_info(route->dcp->dev,
+				 "Thunderbolt display unplugged while its CRTC was off\n");
+		disconnected_hpd_event(connector);
+		apple_connector_queue_release_crtc(connector);
+	}
+}
+
+void dcp_tb_off_unplug_work(struct work_struct *work)
+{
+	struct dcp_tb_off_unplug *hold =
+		container_of(to_delayed_work(work), struct dcp_tb_off_unplug, wq);
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!hold->route)
+		return;
+	if (time_before(jiffies, hold->deadline)) {
+		mod_delayed_work(system_freezable_wq, &hold->wq,
+				 hold->deadline - jiffies);
+		return;
+	}
+	dcp_tb_off_unplug_flush_locked(hold, true);
+}
+
+void dcp_tb_off_unplug_evict_locked(struct apple_dcp *dcp,
+				    struct apple_dcp_typec_route *incoming_tunnel,
+				    struct apple_connector *incoming_connector)
+{
+	struct apple_dcp_typec_port *port;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	list_for_each_entry(port, &dcp_typec_ports, link) {
+		for (unsigned int i = 0; i < ARRAY_SIZE(port->tb_off); i++) {
+			struct dcp_tb_off_unplug *hold = &port->tb_off[i];
+
+			if (!hold->route)
+				continue;
+			if (incoming_tunnel && hold->route == incoming_tunnel &&
+			    hold->connector == incoming_connector)
+				continue;
+			if (hold->route->dcp == dcp ||
+			    (incoming_connector && hold->connector == incoming_connector))
+				dcp_tb_off_unplug_flush_locked(hold, true);
+		}
+	}
+}
+
+void dcp_tb_off_unplug_drop_route_locked(struct apple_dcp_typec_port *port,
+					 struct apple_dcp_typec_route *route)
+{
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	for (unsigned int i = 0; i < ARRAY_SIZE(port->tb_off); i++)
+		if (port->tb_off[i].route == route)
+			dcp_tb_off_unplug_flush_locked(&port->tb_off[i], false);
+}
+
+void dcp_tb_off_unplug_disable_sync(struct apple_dcp_typec_port *port)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(port->tb_off); i++)
+		disable_delayed_work_sync(&port->tb_off[i].wq);
+}
+
+static bool dcp_tb_off_unplug_eligible(struct apple_dcp *dcp,
+				       struct apple_connector *connector)
+{
+	if (READ_ONCE(dcp_fabric_sleeping) ||
+	    pm_suspend_target_state != PM_SUSPEND_ON)
+		return false;
+	if (dcp_is_retained_external(dcp) || dcp_is_t8132_ext(dcp))
+		return false;
+	if (!READ_ONCE(dcp->typec_crtc_off) ||
+	    !READ_ONCE(dcp->typec_cable_connected))
+		return false;
+	if (!connector || READ_ONCE(dcp->connector) != connector ||
+	    !READ_ONCE(connector->connected))
+		return false;
+	if (dcp->hdmi_hpd && !READ_ONCE(dcp->hdmi_yielded) &&
+	    gpiod_get_value_cansleep(dcp->hdmi_hpd))
+		return false;
+	return true;
+}
+
+static void dcp_tb_off_unplug_arm_locked(struct apple_dcp_typec_port *port,
+					 unsigned int slot_idx,
+					 struct apple_dcp_typec_route *route,
+					 struct apple_connector *connector,
+					 struct dcp_display_mode *modes,
+					 unsigned int nr_modes)
+{
+	struct dcp_tb_off_unplug *hold;
+	unsigned long delay = msecs_to_jiffies(DCP_TB_OFF_UNPLUG_MS);
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (WARN_ON_ONCE(slot_idx >= ARRAY_SIZE(port->tb_off))) {
+		kfree(modes);
+		WRITE_ONCE(route->dcp->typec_crtc_off, false);
+		disconnected_hpd_event(connector);
+		apple_connector_queue_release_crtc(connector);
+		return;
+	}
+	hold = &port->tb_off[slot_idx];
+	if (hold->route)
+		dcp_tb_off_unplug_flush_locked(hold, true);
+	hold->port = port;
+	hold->route = route;
+	hold->connector = connector;
+	hold->modes = modes;
+	hold->nr_modes = nr_modes;
+	hold->deadline = jiffies + delay;
+	dev_dbg(route->dcp->dev,
+		"holding unplug of powered-off Thunderbolt output\n");
+	mod_delayed_work(system_freezable_wq, &hold->wq, delay);
+}
+
+static struct dcp_tb_off_unplug *
+dcp_tb_off_unplug_match_locked(struct apple_dcp_typec_port *port,
+			       struct apple_dcp_typec_route *route,
+			       unsigned int slot_idx)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(port->tb_off); i++)
+		if (port->tb_off[i].route == route)
+			return &port->tb_off[i];
+	if (slot_idx < ARRAY_SIZE(port->tb_off) && port->tb_off[slot_idx].route)
+		return &port->tb_off[slot_idx];
+	return NULL;
+}
+
+static bool dcp_tb_off_unplug_claim_locked(struct apple_dcp_typec_port *port,
+					   struct apple_dcp_typec_route *best,
+					   unsigned int slot_idx,
+					   unsigned int dpin)
+{
+	struct dcp_tb_off_unplug *hold =
+		dcp_tb_off_unplug_match_locked(port, best, slot_idx);
+	struct apple_dcp *dcp = best->dcp;
+	struct apple_dcp_typec_route *held_route;
+	struct apple_connector *held_con;
+	struct dcp_display_mode *modes;
+	unsigned int nr_modes;
+
+	if (!hold)
+		return false;
+
+	held_route = hold->route;
+	held_con = hold->connector;
+	modes = hold->modes;
+	nr_modes = hold->nr_modes;
+	hold->route = NULL;
+	hold->connector = NULL;
+	hold->modes = NULL;
+	hold->nr_modes = 0;
+	cancel_delayed_work(&hold->wq);
+
+	if (held_route == best && held_con &&
+	    held_con == dcp->typec_connector &&
+	    READ_ONCE(dcp->typec_crtc_off)) {
+		dcp_modes_adopt(dcp, held_con, dcp_modes_transfer_begin(dcp),
+				modes, nr_modes);
+		WRITE_ONCE(held_con->connected, true);
+		dev_info(dcp->dev,
+			 "DP tunnel dpin%u returned while its CRTC was off\n",
+			 dpin);
+		return true;
+	}
+
+	kfree(modes);
+	if (held_route != best && held_route->dcp &&
+	    !READ_ONCE(held_route->dcp->active_typec_route))
+		WRITE_ONCE(held_route->dcp->typec_crtc_off, false);
+	if (held_con && held_con != dcp->typec_connector) {
+		disconnected_hpd_event(held_con);
+		apple_connector_queue_release_crtc(held_con);
+	}
+	return false;
+}
 
 /* The crossbar control feeding DP IN @dpin of @route's port to its pipeline */
 struct mux_control *
@@ -1077,6 +1279,9 @@ static void dcp_tb_claim(void *data)
 		dev_warn(dcp->dev, "no Type-C connector for the DP tunnel\n");
 	WRITE_ONCE(dcp->typec_cable_connected, true);
 	port->hpd = true;
+	ctx->standby_hold = dcp_tb_off_unplug_claim_locked(port, best,
+							   ctx->slot - port->slots,
+							   dpin);
 }
 
 static bool dcp_tb_external(void *data)
@@ -1108,6 +1313,11 @@ static void dcp_tb_queue_reconnect(void *data)
 	struct dcp_tb_attach_context *ctx = data;
 	struct apple_dcp *dcp = ctx->best->dcp;
 
+	if (ctx->standby_hold) {
+		dcp_typec_attach_standby(dcp);
+		return;
+	}
+
 	/*
 	 * A pipeline of the DRM device (a firmware-27 T8132 dcpext) starts the
 	 * attachment as an inline connect would, with its connector; without
@@ -1124,6 +1334,11 @@ static void dcp_tb_queue_reconnect(void *data)
 static void dcp_tb_connect_oob(void *data)
 {
 	struct dcp_tb_attach_context *ctx = data;
+
+	if (ctx->standby_hold) {
+		dcp_typec_attach_standby(ctx->best->dcp);
+		return;
+	}
 
 	dcp_dptx_connect_oob(to_platform_device(ctx->best->dcp->dev), 0);
 }
@@ -1402,7 +1617,12 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 				 unsigned int dpin)
 {
 	struct apple_dcp_typec_route **slot = dcp_tb_slot(port, dpin);
+	struct apple_dcp_typec_route *route = *slot;
+	struct apple_connector *connector;
+	struct dcp_display_mode *modes = NULL;
+	unsigned int nr_modes = 0;
 	struct apple_dcp *dcp;
+	bool dpms_off_hold;
 	int ret;
 
 	/* the second tile goes before the route it shares */
@@ -1411,8 +1631,20 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 		if (ret)
 			return ret;
 	}
-	dcp = (*slot)->dcp;
+	dcp = route->dcp;
 	dcp_tb_events_retire(dcp);
+	connector = dcp->typec_connector;
+	dpms_off_hold = dcp_tb_off_unplug_eligible(dcp, connector);
+	if (dpms_off_hold) {
+		u64 modes_gen;
+
+		modes = dcp_modes_dup(dcp, connector, &nr_modes, &modes_gen);
+		if (IS_ERR(modes)) {
+			dpms_off_hold = false;
+			modes = NULL;
+			nr_modes = 0;
+		}
+	}
 	/*
 	 * A refused display release keeps the route and its binding owned.
 	 * port->hpd is the port's, and stays set while the other DP IN
@@ -1425,13 +1657,23 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 		/* A system sleep takes down the tunnel of an attached display. */
 		if (READ_ONCE(dcp_fabric_sleeping))
 			ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+		else if (dpms_off_hold)
+			ret = dcp_dptx_unplug_deferred_oob(to_platform_device(dcp->dev), 0);
 		else
 			ret = dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
-		if (ret)
+		if (ret) {
+			kfree(modes);
 			return ret;
+		}
 	}
 	ret = dcp_typec_route_deactivate(*slot);
 	if (ret) {
+		if (dpms_off_hold) {
+			kfree(modes);
+			WRITE_ONCE(dcp->typec_crtc_off, false);
+			disconnected_hpd_event(connector);
+			apple_connector_queue_release_crtc(connector);
+		}
 		/*
 		 * The caller's context is going away regardless: retire the
 		 * binding, the route stays owned for the next request to release.
@@ -1445,12 +1687,15 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 		}
 		return ret;
 	}
-	/* Fixed CRTCs: the stream's pipeline, held for its tunnel's return */
-	if (dcp_typec_fixed_crtcs()) {
+	/* Fixed CRTCs or a held DPMS-off bounce: keep the stream's pipeline for its return */
+	if (dcp_typec_fixed_crtcs() || dpms_off_hold) {
 		port->tb_last[dcp_fabric_dpin_slot(dpin)] = *slot;
 		port->tb_last_until[dcp_fabric_dpin_slot(dpin)] = jiffies + msecs_to_jiffies(DCP_TB_STICKY_MS);
 	}
 	dcp_tb_clear_owner_locked(port, slot);
+	if (dpms_off_hold)
+		dcp_tb_off_unplug_arm_locked(port, slot - port->slots, route,
+					     connector, modes, nr_modes);
 	/*
 	 * A tunnel taken down at a deep sleep's entry (a USB4 router that sleeps takes its
 	 * tunnels down after user space is frozen) is a display released for the sleep, as a

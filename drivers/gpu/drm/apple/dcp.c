@@ -1152,7 +1152,7 @@ static int dcp_desktop_shmem_setup(struct apple_dcp *dcp,
 	return 0;
 }
 
-VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con);
+void disconnected_hpd_event(struct apple_connector *con);
 
 bool dcp_is_external_h17p(const struct apple_dcp *dcp)
 {
@@ -4971,7 +4971,7 @@ out:
 	spin_unlock_irqrestore(&dcp->relink_lock, flags);
 }
 
-VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con)
+void disconnected_hpd_event(struct apple_connector *con)
 {
 	struct platform_device *pdev;
 
@@ -5326,6 +5326,7 @@ void dcp_typec_attach_repeated(struct apple_dcp *dcp)
  */
 void dcp_typec_attach_deferred(struct apple_dcp *dcp)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_typec_attach_deferred, dcp);
 	/* A display again, as in dcp_dptx_connect_oob(). */
 	WRITE_ONCE(dcp->sleep_v27_torn, false);
 	cancel_delayed_work_sync(&dcp->placeholder_edid_wq);
@@ -5344,11 +5345,38 @@ void dcp_typec_attach_deferred(struct apple_dcp *dcp)
 	dcp_queue_typec_reconnect_locked(dcp, 0);
 }
 
+/**
+ * dcp_typec_attach_standby - start a Type-C attachment for a powered-off CRTC
+ * @dcp: a pipeline whose Thunderbolt display returned while its CRTC is off
+ *
+ * Prepares the new attachment session and relink state without connecting the
+ * DPTX link or firing a hotplug event, so the display stays quiet in standby
+ * until dcp_poweron() reconnects the link on wake.
+ */
+void dcp_typec_attach_standby(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_typec_attach_standby, dcp);
+	WRITE_ONCE(dcp->sleep_v27_torn, false);
+	cancel_delayed_work_sync(&dcp->placeholder_edid_wq);
+	guard(mutex)(&dcp->hpd_mutex);
+	dcp_typec_attach_locked(dcp);
+	reinit_completion(&dcp->typec_iomfb_hpd_ready);
+	scoped_guard(spinlock_irqsave, &dcp->relink_lock) {
+		dcp_typec_cancel_dropped_probe_locked(dcp);
+		dcp_relink_attach(&dcp->relink, dcp->typec_generation);
+	}
+}
+
 /*
  * @unplugged: the display is gone, not only its link: the caller does not
  * connect it again.
+ * @defer_unplug: keep typec_crtc_off and hold off the userspace unplug
+ * notification while a powered-off Thunderbolt display's tunnel bounces across
+ * standby; the caller flushes disconnected_hpd_event() if the tunnel does not
+ * return.
  */
-static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplugged)
+static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port,
+			     bool unplugged, bool defer_unplug)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 	int ret;
@@ -5378,7 +5406,8 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 			if (dcp_is_t8132_ext(dcp))
 				iomfb_m4_ext_relink_lost(dcp);
 		}
-		WRITE_ONCE(dcp->typec_crtc_off, false);
+		if (!defer_unplug)
+			WRITE_ONCE(dcp->typec_crtc_off, false);
 		reinit_completion(&dcp->typec_iomfb_hpd_ready);
 		/*
 		 * A connect of the revoked session in the reconnect work ends
@@ -5413,7 +5442,8 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 	else if (ret)
 		dev_info(dcp->dev, "pair stopped before the HPD low\n");
 
-	disconnected_hpd_event(dcp->connector);
+	if (!defer_unplug)
+		disconnected_hpd_event(dcp->connector);
 
 	/*
 	 * Userspace has been told. Without a DRM master to act on it, make
@@ -5423,7 +5453,7 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 	 * A display that stays attached keeps its CRTC: its next link replays
 	 * the mode.
 	 */
-	if (unplugged && dcp->connector)
+	if (unplugged && !defer_unplug && dcp->connector)
 		apple_connector_queue_release_crtc(dcp->connector);
 
 	if (dcp->avep)
@@ -5488,14 +5518,21 @@ out:
 int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 {
 	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_disconnect_oob, pdev, port);
-	return dcp_dptx_drop_oob(pdev, port, false);
+	return dcp_dptx_drop_oob(pdev, port, false, false);
 }
 
 /* The display was unplugged, or lost its pipeline with no other to take it. */
 int dcp_dptx_unplug_oob(struct platform_device *pdev, u32 port)
 {
 	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_unplug_oob, pdev, port);
-	return dcp_dptx_drop_oob(pdev, port, true);
+	return dcp_dptx_drop_oob(pdev, port, true, false);
+}
+
+/* Drop a powered-off Thunderbolt display while holding off the DRM unplug. */
+int dcp_dptx_unplug_deferred_oob(struct platform_device *pdev, u32 port)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_unplug_deferred_oob, pdev, port);
+	return dcp_dptx_drop_oob(pdev, port, true, true);
 }
 
 /*

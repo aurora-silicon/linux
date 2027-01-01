@@ -38,8 +38,16 @@ static void topology_cleanup(void *data)
 		cancel_work_sync(&t->dcp[i].tb_event_work);
 	for (p = 0; p < 3; p++) {
 		cancel_delayed_work_sync(&t->port[p].dpms_off_unplug_wq);
-		for (i = 0; i < 2; i++)
+		for (i = 0; i < ARRAY_SIZE(t->port[p].tb_off); i++) {
+			cancel_delayed_work_sync(&t->port[p].tb_off[i].wq);
+			kfree(t->port[p].tb_off[i].modes);
+			t->port[p].tb_off[i].modes = NULL;
+		}
+		for (i = 0; i < 2; i++) {
 			cancel_work_sync(&t->connector[p][i].bl_sync_wq);
+			cancel_work_sync(&t->connector[p][i].hotplug_wq);
+			cancel_work_sync(&t->connector[p][i].release_crtc_wq);
+		}
 	}
 }
 
@@ -75,6 +83,11 @@ static struct dcp_topology_test *topology_init(struct kunit *test)
 		INIT_LIST_HEAD(&t->port[p].routes);
 		INIT_DELAYED_WORK(&t->port[p].dpms_off_unplug_wq,
 				  dcp_typec_off_unplug_work);
+		for (i = 0; i < ARRAY_SIZE(t->port[p].tb_off); i++) {
+			t->port[p].tb_off[i].port = &t->port[p];
+			INIT_DELAYED_WORK(&t->port[p].tb_off[i].wq,
+					  dcp_tb_off_unplug_work);
+		}
 		for (i = 0; i < 2; i++) {
 			struct apple_connector *connector = &t->connector[p][i];
 			struct apple_dcp_typec_route *route = &t->route[p][i];
@@ -88,6 +101,8 @@ static struct dcp_topology_test *topology_init(struct kunit *test)
 			t->encoder[p][i].possible_crtcs = connector->candidate_crtcs;
 			apple_connector_edid_init(connector);
 			INIT_WORK(&connector->bl_sync_wq, topology_noop);
+			INIT_WORK(&connector->hotplug_wq, topology_noop);
+			INIT_WORK(&connector->release_crtc_wq, topology_noop);
 		}
 	}
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, topology_cleanup, t), 0);
@@ -1267,6 +1282,508 @@ static void topology_dpms_off_dark_wake_parked_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_paused);
 }
 
+struct topology_tb_dpms {
+	struct dcp_topology_test *t;
+	struct device_node np;
+	struct device_node dcp_np;
+	struct property compat_prop;
+	struct property fw_ver_prop;
+	struct property fw_compat_prop;
+	__be32 fw_ver[3];
+	struct mux_control dpin0;
+	struct dcp_display_mode mode;
+	unsigned int unplugs;
+	unsigned int deferred_unplugs;
+	unsigned int disconnects;
+	unsigned int connects;
+	unsigned int deferred_attaches;
+	unsigned int standby_attaches;
+	unsigned int hpd_disconnects;
+	unsigned int crtc_releases;
+	unsigned int activates;
+};
+
+static struct topology_tb_dpms *topology_tb_ctx;
+
+static void topology_tb_hotplug_work(struct work_struct *work)
+{
+	if (topology_tb_ctx)
+		topology_tb_ctx->hpd_disconnects++;
+}
+
+static void topology_tb_release_crtc_work(struct work_struct *work)
+{
+	if (topology_tb_ctx)
+		topology_tb_ctx->crtc_releases++;
+}
+
+static int topology_tb_set_active(void *binding, bool active)
+{
+	return 0;
+}
+
+static int topology_tb_unplug_stub(struct platform_device *pdev, u32 port)
+{
+	struct topology_tb_dpms *ctx = kunit_get_current_test()->priv;
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	ctx->unplugs++;
+	WRITE_ONCE(dcp->typec_cable_connected, false);
+	WRITE_ONCE(dcp->typec_crtc_off, false);
+	if (dcp->typec_connector)
+		WRITE_ONCE(dcp->typec_connector->connected, false);
+	return 0;
+}
+
+static int topology_tb_unplug_deferred_stub(struct platform_device *pdev, u32 port)
+{
+	struct topology_tb_dpms *ctx = kunit_get_current_test()->priv;
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	ctx->deferred_unplugs++;
+	WRITE_ONCE(dcp->typec_cable_connected, false);
+	return 0;
+}
+
+static int topology_tb_disconnect_stub(struct platform_device *pdev, u32 port)
+{
+	struct topology_tb_dpms *ctx = kunit_get_current_test()->priv;
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	ctx->disconnects++;
+	WRITE_ONCE(dcp->typec_cable_connected, false);
+	return 0;
+}
+
+static int topology_tb_connect_stub(struct platform_device *pdev, u32 port)
+{
+	struct topology_tb_dpms *ctx = kunit_get_current_test()->priv;
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	ctx->connects++;
+	WRITE_ONCE(dcp->typec_cable_connected, true);
+	if (dcp->typec_connector)
+		WRITE_ONCE(dcp->typec_connector->connected, true);
+	return 0;
+}
+
+static void topology_tb_attach_deferred_stub(struct apple_dcp *dcp)
+{
+	struct topology_tb_dpms *ctx = kunit_get_current_test()->priv;
+
+	ctx->deferred_attaches++;
+	WRITE_ONCE(dcp->typec_cable_connected, true);
+}
+
+static void topology_tb_attach_standby_stub(struct apple_dcp *dcp)
+{
+	struct topology_tb_dpms *ctx = kunit_get_current_test()->priv;
+
+	ctx->standby_attaches++;
+	WRITE_ONCE(dcp->typec_cable_connected, true);
+}
+
+static int topology_tb_activate_stub(struct apple_dcp_typec_route *route,
+				     struct mux_control *xbar)
+{
+	struct topology_tb_dpms *ctx = kunit_get_current_test()->priv;
+	struct apple_dcp *dcp = route->dcp;
+	struct apple_connector *connector = route->connector ?: route->port->connector;
+
+	ctx->activates++;
+	dcp_tb_off_unplug_evict_locked(dcp, xbar != route->xbar ? route : NULL,
+				       connector);
+	dcp_modes_begin_attachment(dcp);
+	route->selected = true;
+	route->tunnel = xbar != route->xbar;
+	route->active_xbar = xbar;
+	route->deactivate_xbar_done = true;
+	dcp->active_typec_route = route;
+	dcp->typec_connector = connector;
+	dcp->connector = connector;
+	if (connector)
+		apple_connector_set_pipeline(connector, to_platform_device(dcp->dev));
+	return 0;
+}
+
+static void topology_tb_port_cleanup(void *data)
+{
+	struct topology_tb_dpms *ctx = data;
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+
+	ctx->t->dcp[0].dev->of_node = NULL;
+	topology_tb_ctx = NULL;
+	guard(mutex)(&dcp_typec_fabric_lock);
+	list_del_init(&port->link);
+}
+
+static struct topology_tb_dpms *topology_tb_dpms_init(struct kunit *test,
+						      bool v27_deferred)
+{
+	struct topology_tb_dpms *ctx;
+	struct dcp_topology_test *t = topology_init(test);
+	struct apple_dcp *dcp = &t->dcp[0];
+	struct apple_dcp_typec_port *port = &t->port[0];
+	struct apple_dcp_typec_route *route = &t->route[0][0];
+	struct apple_connector *connector = &t->connector[0][0];
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->t = t;
+	test->priv = ctx;
+	topology_tb_ctx = ctx;
+
+	INIT_WORK(&connector->hotplug_wq, topology_tb_hotplug_work);
+	INIT_WORK(&connector->release_crtc_wq, topology_tb_release_crtc_work);
+
+	ctx->mode.mode.hdisplay = 1920;
+	ctx->mode.mode.vdisplay = 1080;
+	ctx->mode.mode.clock = 148500;
+	ctx->mode.mode.htotal = 2200;
+	ctx->mode.mode.vtotal = 1125;
+
+	dcp->fw_compat = v27_deferred ? DCP_FIRMWARE_V_27_0 : DCP_FIRMWARE_V_13_5;
+	if (v27_deferred) {
+		ctx->fw_ver[0] = cpu_to_be32(27);
+		ctx->fw_ver[1] = cpu_to_be32(2);
+		ctx->fw_ver[2] = cpu_to_be32(0);
+		ctx->compat_prop.name = "compatible";
+		ctx->compat_prop.value = "apple,t8132-dcpext";
+		ctx->compat_prop.length = sizeof("apple,t8132-dcpext");
+		ctx->compat_prop.next = &ctx->fw_ver_prop;
+		ctx->fw_ver_prop.name = "apple,firmware-version";
+		ctx->fw_ver_prop.value = ctx->fw_ver;
+		ctx->fw_ver_prop.length = sizeof(ctx->fw_ver);
+		ctx->fw_ver_prop.next = &ctx->fw_compat_prop;
+		ctx->fw_compat_prop.name = "apple,firmware-compat";
+		ctx->fw_compat_prop.value = ctx->fw_ver;
+		ctx->fw_compat_prop.length = sizeof(ctx->fw_ver);
+		ctx->dcp_np.full_name = "dcpext";
+		ctx->dcp_np.properties = &ctx->compat_prop;
+		dcp->dev->of_node = &ctx->dcp_np;
+	}
+	dcp->active = true;
+	dcp->typec_cable_connected = true;
+	dcp->active_typec_route = route;
+	dcp->typec_connector = connector;
+	dcp->connector = connector;
+	dcp->modes = &ctx->mode;
+	dcp->nr_modes = 1;
+	dcp->modes_admitted = true;
+	dcp->dptx_tunnel = true;
+	dcp->tb_generation = 1;
+	dcp->tb_dpin_set_active = topology_tb_set_active;
+	dcp->tb_dpin_ctx = ctx;
+	dcp->crtc->dcp = t->pdev[0];
+
+	route->connector = connector;
+	route->mux_index = 2;
+	route->dpin[0] = &ctx->dpin0;
+	route->selected = true;
+	route->tunnel = true;
+	route->tunnel_dpin = 0;
+	route->tunnel_generation = 1;
+	route->active_xbar = &ctx->dpin0;
+	route->deactivate_xbar_done = true;
+
+	port->connector_np = &ctx->np;
+	port->connector = connector;
+	port->owner = route;
+	port->hpd = true;
+
+	connector->connected = true;
+	apple_connector_set_pipeline(connector, t->pdev[0]);
+
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		list_add_tail(&port->link, &dcp_typec_ports);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, topology_tb_port_cleanup,
+						  ctx), 0);
+
+	kunit_activate_static_stub(test, dcp_dptx_unplug_oob, topology_tb_unplug_stub);
+	kunit_activate_static_stub(test, dcp_dptx_unplug_deferred_oob,
+				   topology_tb_unplug_deferred_stub);
+	kunit_activate_static_stub(test, dcp_dptx_disconnect_oob,
+				   topology_tb_disconnect_stub);
+	kunit_activate_static_stub(test, dcp_dptx_connect_oob, topology_tb_connect_stub);
+	kunit_activate_static_stub(test, dcp_typec_attach_deferred,
+				   topology_tb_attach_deferred_stub);
+	kunit_activate_static_stub(test, dcp_typec_attach_standby,
+				   topology_tb_attach_standby_stub);
+	kunit_activate_static_stub(test, dcp_typec_route_activate,
+				   topology_tb_activate_stub);
+	kunit_activate_static_stub(test, dcp_typec_awaits_drm,
+				   topology_dpms_not_awaiting_drm);
+	return ctx;
+}
+
+/*
+ * Transient DPMS-off Thunderbolt DP tunnel teardown -> return (< 5 s):
+ * hardware releases and re-attaches on the same pipeline, DRM unplug is held
+ * off, returning tunnel stays in standby (no DPTX connect / hotplug), and the
+ * mode catalog is preserved so a later unlock modeset succeeds.
+ */
+static void topology_tb_dpms_off_bounce_test(struct kunit *test)
+{
+	struct topology_tb_dpms *ctx = topology_tb_dpms_init(test, true);
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+	struct apple_dcp_typec_route *route = &ctx->t->route[0][0];
+	struct apple_connector *connector = &ctx->t->connector[0][0];
+
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+
+	KUNIT_ASSERT_EQ(test,
+			apple_dcp_tb_dp_tunnel(&ctx->np, 0, 1, false,
+					       topology_tb_set_active,
+					       (void *)ctx), 0);
+	flush_work(&connector->hotplug_wq);
+	flush_work(&connector->release_crtc_wq);
+	KUNIT_EXPECT_EQ(test, ctx->deferred_unplugs, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->hpd_disconnects, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->crtc_releases, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, port->slots[0], NULL);
+	KUNIT_EXPECT_PTR_EQ(test, port->tb_last[0], route);
+	KUNIT_EXPECT_PTR_EQ(test, port->tb_off[0].route, route);
+	KUNIT_EXPECT_PTR_EQ(test, port->tb_off[0].connector, connector);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&port->tb_off[0].wq));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->typec_crtc_off));
+	KUNIT_EXPECT_FALSE(test, dcp->modes_admitted);
+
+	/* Tunnel returns within DCP_TB_OFF_UNPLUG_MS while CRTC stays off. */
+	KUNIT_ASSERT_EQ(test,
+			apple_dcp_tb_dp_tunnel(&ctx->np, 0, 2, true,
+					       topology_tb_set_active,
+					       (void *)ctx), 0);
+	KUNIT_EXPECT_PTR_EQ(test, port->slots[0], route);
+	KUNIT_EXPECT_PTR_EQ(test, port->tb_off[0].route, NULL);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->tb_off[0].wq));
+	flush_work(&connector->hotplug_wq);
+	flush_work(&connector->release_crtc_wq);
+	KUNIT_EXPECT_EQ(test, ctx->standby_attaches, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->deferred_attaches, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->connects, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->hpd_disconnects, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->crtc_releases, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(connector->connected));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->typec_crtc_off));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->typec_cable_connected));
+	KUNIT_EXPECT_TRUE(test, dcp->modes_admitted);
+	KUNIT_EXPECT_TRUE(test, dcp->modes_provisional);
+	kfree(dcp->modes);
+	dcp->modes = NULL;
+
+	/* Inline connect_oob path (non-deferred pipeline) also stays in standby. */
+	ctx = topology_tb_dpms_init(test, false);
+	dcp = &ctx->t->dcp[0];
+	port = &ctx->t->port[0];
+	route = &ctx->t->route[0][0];
+	connector = &ctx->t->connector[0][0];
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+
+	KUNIT_ASSERT_EQ(test,
+			apple_dcp_tb_dp_tunnel(&ctx->np, 0, 1, false,
+					       topology_tb_set_active,
+					       (void *)ctx), 0);
+	KUNIT_ASSERT_EQ(test,
+			apple_dcp_tb_dp_tunnel(&ctx->np, 0, 2, true,
+					       topology_tb_set_active,
+					       (void *)ctx), 0);
+	KUNIT_EXPECT_EQ(test, ctx->standby_attaches, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->connects, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(connector->connected));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->typec_crtc_off));
+	kfree(dcp->modes);
+	dcp->modes = NULL;
+}
+
+/*
+ * Sustained Thunderbolt DPMS-off tunnel absence (> 5 s): early worker wakeup
+ * re-arms; once expired, disconnected_hpd_event() runs and typec_crtc_off is
+ * cleared.
+ */
+static void topology_tb_dpms_off_timeout_test(struct kunit *test)
+{
+	struct topology_tb_dpms *ctx = topology_tb_dpms_init(test, true);
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+	struct apple_dcp_typec_route *route = &ctx->t->route[0][0];
+	struct apple_connector *connector = &ctx->t->connector[0][0];
+
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	KUNIT_ASSERT_EQ(test,
+			apple_dcp_tb_dp_tunnel(&ctx->np, 0, 1, false,
+					       topology_tb_set_active,
+					       (void *)ctx), 0);
+	KUNIT_EXPECT_PTR_EQ(test, port->tb_off[0].route, route);
+
+	/* Premature wakeup re-arms without reporting unplug. */
+	port->tb_off[0].deadline = jiffies + msecs_to_jiffies(2000);
+	dcp_tb_off_unplug_work(&port->tb_off[0].wq.work);
+	flush_work(&connector->hotplug_wq);
+	flush_work(&connector->release_crtc_wq);
+	KUNIT_EXPECT_EQ(test, ctx->hpd_disconnects, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->crtc_releases, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, port->tb_off[0].route, route);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->typec_crtc_off));
+
+	/* Expired deadline flushes deferred unplug to DRM. */
+	cancel_delayed_work_sync(&port->tb_off[0].wq);
+	port->tb_off[0].deadline = jiffies - 1;
+	dcp_tb_off_unplug_work(&port->tb_off[0].wq.work);
+	flush_work(&connector->hotplug_wq);
+	flush_work(&connector->release_crtc_wq);
+	KUNIT_EXPECT_EQ(test, ctx->hpd_disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->crtc_releases, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(connector->connected));
+	KUNIT_EXPECT_PTR_EQ(test, port->tb_off[0].route, NULL);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_crtc_off));
+}
+
+/*
+ * Failed atomic CHECK / TEST_ONLY mode_fixup while the tunnel is down must
+ * keep typec_crtc_off intact (standby preserved). When an accepted wake clears
+ * typec_crtc_off before the tunnel returns, the returning tunnel connects
+ * normally instead of staying in standby.
+ */
+static void topology_tb_dpms_off_unlock_during_bounce_test(struct kunit *test)
+{
+	struct topology_tb_dpms *ctx = topology_tb_dpms_init(test, true);
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+	struct drm_display_mode mode = ctx->mode.mode;
+
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	KUNIT_ASSERT_EQ(test,
+			apple_dcp_tb_dp_tunnel(&ctx->np, 0, 1, false,
+					       topology_tb_set_active,
+					       (void *)ctx), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->typec_crtc_off));
+	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(dcp->active_typec_route), NULL);
+
+	/* Pure CHECK / TEST_ONLY fixup rejection must NOT clear typec_crtc_off. */
+	KUNIT_EXPECT_FALSE(test, dcp_crtc_mode_fixup(&ctx->t->crtc[0].base,
+						     &mode, NULL));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->typec_crtc_off));
+
+	/* Returning tunnel after a rejected CHECK stays quietly in standby. */
+	KUNIT_ASSERT_EQ(test,
+			apple_dcp_tb_dp_tunnel(&ctx->np, 0, 2, true,
+					       topology_tb_set_active,
+					       (void *)ctx), 0);
+	KUNIT_EXPECT_EQ(test, ctx->standby_attaches, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->deferred_attaches, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->typec_crtc_off));
+	kfree(dcp->modes);
+	dcp->modes = NULL;
+
+	/* Accepted wake clearing typec_crtc_off connects the returning tunnel. */
+	ctx = topology_tb_dpms_init(test, true);
+	dcp = &ctx->t->dcp[0];
+	port = &ctx->t->port[0];
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	KUNIT_ASSERT_EQ(test,
+			apple_dcp_tb_dp_tunnel(&ctx->np, 0, 1, false,
+					       topology_tb_set_active,
+					       (void *)ctx), 0);
+	WRITE_ONCE(dcp->typec_crtc_off, false);
+	KUNIT_ASSERT_EQ(test,
+			apple_dcp_tb_dp_tunnel(&ctx->np, 0, 2, true,
+					       topology_tb_set_active,
+					       (void *)ctx), 0);
+	flush_work(&ctx->t->connector[0][0].hotplug_wq);
+	KUNIT_EXPECT_PTR_EQ(test, port->tb_off[0].route, NULL);
+	KUNIT_EXPECT_EQ(test, ctx->standby_attaches, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->deferred_attaches, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->hpd_disconnects, 0U);
+}
+
+/*
+ * Without an admitted mode catalog (dcp_modes_dup() returns -ENODATA), holding
+ * the unplug would leave the returning standby display with no modes for
+ * dcp_crtc_mode_fixup(); use immediate unplug instead.
+ */
+static void topology_tb_dpms_off_enodata_no_hold_test(struct kunit *test)
+{
+	struct topology_tb_dpms *ctx = topology_tb_dpms_init(test, true);
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+
+	dcp->modes_admitted = false;
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+
+	KUNIT_ASSERT_EQ(test,
+			apple_dcp_tb_dp_tunnel(&ctx->np, 0, 1, false,
+					       topology_tb_set_active,
+					       (void *)ctx), 0);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->deferred_unplugs, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, port->tb_off[0].route, NULL);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->tb_off[0].wq));
+}
+
+/*
+ * Active CRTC (!typec_crtc_off) keeps immediate unplug; another port taking the
+ * pipeline flushes any held standby unplug; route drop during unregister frees
+ * the hold without notifying DRM.
+ */
+static void topology_tb_dpms_off_evict_and_unregister_test(struct kunit *test)
+{
+	struct topology_tb_dpms *ctx = topology_tb_dpms_init(test, true);
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+	struct apple_dcp_typec_route *route = &ctx->t->route[0][0];
+
+	/* 1. Active CRTC: immediate unplug, no hold. */
+	WRITE_ONCE(dcp->typec_crtc_off, false);
+	KUNIT_ASSERT_EQ(test,
+			apple_dcp_tb_dp_tunnel(&ctx->np, 0, 1, false,
+					       topology_tb_set_active,
+					       (void *)ctx), 0);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->deferred_unplugs, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, port->tb_off[0].route, NULL);
+
+	/* 2. Another port takes the pipeline while hold is active -> flushed. */
+	ctx = topology_tb_dpms_init(test, true);
+	dcp = &ctx->t->dcp[0];
+	port = &ctx->t->port[0];
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	KUNIT_ASSERT_EQ(test,
+			apple_dcp_tb_dp_tunnel(&ctx->np, 0, 1, false,
+					       topology_tb_set_active,
+					       (void *)ctx), 0);
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		dcp_tb_off_unplug_evict_locked(dcp, &ctx->t->route[1][0],
+					       &ctx->t->connector[1][0]);
+	flush_work(&ctx->t->connector[0][0].hotplug_wq);
+	flush_work(&ctx->t->connector[0][0].release_crtc_wq);
+	KUNIT_EXPECT_EQ(test, ctx->hpd_disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->crtc_releases, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, port->tb_off[0].route, NULL);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_crtc_off));
+
+	/* 3. Route unregister drops hold without firing disconnected_hpd_event. */
+	ctx = topology_tb_dpms_init(test, true);
+	dcp = &ctx->t->dcp[0];
+	port = &ctx->t->port[0];
+	route = &ctx->t->route[0][0];
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	KUNIT_ASSERT_EQ(test,
+			apple_dcp_tb_dp_tunnel(&ctx->np, 0, 1, false,
+					       topology_tb_set_active,
+					       (void *)ctx), 0);
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		dcp_tb_off_unplug_drop_route_locked(port, route);
+	flush_work(&ctx->t->connector[0][0].hotplug_wq);
+	flush_work(&ctx->t->connector[0][0].release_crtc_wq);
+	KUNIT_EXPECT_EQ(test, ctx->hpd_disconnects, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->crtc_releases, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, port->tb_off[0].route, NULL);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_crtc_off));
+}
+
 static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_pipeline_identity_test),
 	KUNIT_CASE(topology_adopt_release_test),
@@ -1285,6 +1802,11 @@ static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_dpms_poweron_during_grace_test),
 	KUNIT_CASE(topology_dpms_off_suspend_resume_test),
 	KUNIT_CASE(topology_dpms_off_dark_wake_parked_test),
+	KUNIT_CASE(topology_tb_dpms_off_bounce_test),
+	KUNIT_CASE(topology_tb_dpms_off_timeout_test),
+	KUNIT_CASE(topology_tb_dpms_off_unlock_during_bounce_test),
+	KUNIT_CASE(topology_tb_dpms_off_enodata_no_hold_test),
+	KUNIT_CASE(topology_tb_dpms_off_evict_and_unregister_test),
 	{}
 };
 
