@@ -21,6 +21,94 @@ pub(crate) const DEPTH: usize = 4;
 /// pool, bounding per-queue retained scene memory to `DEPTH * MAX_POOLED_SCENE_BYTES`.
 pub(crate) const MAX_POOLED_SCENE_BYTES: usize = 2 * 1024 * 1024;
 
+/// How long a queue stays idle before its cached scratch and preemption buffers are released
+/// (30 s, matching the idle render pool timeout of `drm/aurora`).
+pub(crate) const IDLE_TRIM_NS: u64 = 30_000_000_000;
+/// Idle timeout in milliseconds for delayed-work scheduling.
+pub(crate) const IDLE_TRIM_MS: u32 = 30_000;
+/// Shorter idle grace period under memory pressure or `drop_caches` (5 s).
+pub(crate) const PRESSURE_IDLE_NS: u64 = 5_000_000_000;
+
+/// Next action for a queue's idle pool reclaimer work item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdleTrimDecision {
+    /// Queue is closed or has no cached buffers left; stop scheduling until future activity.
+    Done,
+    /// Activity was recent or commands are still in flight; recheck after this many nanoseconds.
+    Reschedule(u64),
+    /// Queue has been idle for at least `idle_ns` with cached buffers; drain them now.
+    Trim,
+}
+
+/// Decides whether an idle pool reclaimer should trim now, wait for the remaining idle window,
+/// or stop running with zero wakeups.
+pub(crate) fn idle_trim_decision(
+    closed: bool,
+    in_flight: bool,
+    has_cached: bool,
+    now_ns: u64,
+    last_active_ns: u64,
+    idle_ns: u64,
+) -> IdleTrimDecision {
+    if closed {
+        return IdleTrimDecision::Done;
+    }
+    if in_flight {
+        return IdleTrimDecision::Reschedule(idle_ns);
+    }
+    if !has_cached {
+        return IdleTrimDecision::Done;
+    }
+    let elapsed = now_ns.saturating_sub(last_active_ns);
+    if elapsed >= idle_ns {
+        IdleTrimDecision::Trim
+    } else {
+        IdleTrimDecision::Reschedule(idle_ns - elapsed)
+    }
+}
+
+/// Whether the memory-pressure shrinker may kick a queue's reclaimer right now.
+pub(crate) fn pressure_reclaim_eligible(
+    closed: bool,
+    in_flight: bool,
+    has_cached: bool,
+    now_ns: u64,
+    last_active_ns: u64,
+) -> bool {
+    !closed && !in_flight && has_cached && now_ns.saturating_sub(last_active_ns) >= PRESSURE_IDLE_NS
+}
+
+/// Decides the workqueue action for a queue's reclaimer when an async memory-pressure kick may
+/// have shortened the trim threshold from `idle_ns` (30 s) to `pressure_idle_ns` (5 s).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reclaim_work_decision(
+    closed: bool,
+    in_flight: bool,
+    has_cached: bool,
+    pressure: bool,
+    now_ns: u64,
+    last_active_ns: u64,
+    idle_ns: u64,
+    pressure_idle_ns: u64,
+) -> IdleTrimDecision {
+    if pressure
+        && !closed
+        && !in_flight
+        && has_cached
+        && now_ns.saturating_sub(last_active_ns) >= pressure_idle_ns
+    {
+        return IdleTrimDecision::Trim;
+    }
+    idle_trim_decision(
+        closed,
+        in_flight,
+        has_cached,
+        now_ns,
+        last_active_ns,
+        idle_ns,
+    )
+}
+
 /// Required byte lengths of the GPU-mapped scratch buffers of a render scene.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SceneLayout {
@@ -35,8 +123,7 @@ impl SceneLayout {
     /// Total GPU-mapped bytes across all scratch buffers in this scene layout.
     #[cfg(test)]
     pub(crate) const fn total_bytes(&self) -> usize {
-        let mut total =
-            self.user_buffer + self.tvb_heapmeta + self.tvb_tilemap + self.preempt_buf;
+        let mut total = self.user_buffer + self.tvb_heapmeta + self.tvb_tilemap + self.preempt_buf;
         if let Some((tilemaps, meta)) = self.clustering {
             total += tilemaps + meta;
         }
@@ -117,19 +204,39 @@ impl<T, const N: usize> Recycler<T, N> {
         None
     }
 
+    /// Returns whether the pool currently holds no cached buffers.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Iterates over the currently cached buffers (for shrinker byte accounting).
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.free[..self.len].iter().flatten()
+    }
+
+    /// Hands back all kept buffers to be freed outside the lock without closing the pool, so a
+    /// queue that wakes up after an idle period can populate and reuse the pool again.
+    pub(crate) fn drain(&mut self) -> [Option<T>; N] {
+        self.len = 0;
+        core::mem::replace(&mut self.free, [const { None }; N])
+    }
+
     /// Stops reuse for good and hands back the kept buffers, to be freed outside the lock.
     pub(crate) fn close(&mut self) -> [Option<T>; N] {
         self.closed = true;
-        self.len = 0;
-        core::mem::replace(&mut self.free, [const { None }; N])
+        self.drain()
     }
 }
 
 /// Returns the buffer of a retired command to the pool behind `lock`, or frees it.
 ///
 /// The buffer is scrubbed without holding the lock, and everything freed here is freed after the
-/// lock is released.
-pub(crate) fn give_back<T, const N: usize, G>(lock: impl Fn() -> G, mut item: T, outcome: Outcome)
+/// lock is released. Returns `true` if the buffer was retained in the pool.
+pub(crate) fn give_back<T, const N: usize, G>(
+    lock: impl Fn() -> G,
+    mut item: T,
+    outcome: Outcome,
+) -> bool
 where
     T: Scrub,
     G: DerefMut<Target = Recycler<T, N>>,
@@ -138,35 +245,38 @@ where
         let kept = lock().close();
         drop(kept);
         drop(item);
-        return;
+        return false;
     }
     if !lock().has_room() {
         drop(item);
-        return;
+        return false;
     }
     item.scrub();
     // The pool may have filled up or closed meanwhile.
     let rejected = lock().put(item);
+    let kept = rejected.is_none();
     drop(rejected);
+    kept
 }
 
 /// Like [`give_back`], except a completed buffer with `keep == false` (for example an oversized
 /// render scene) is freed without scrubbing and without closing the pool. Failed commands still
-/// close the pool regardless of `keep`.
+/// close the pool regardless of `keep`. Returns `true` if the buffer was retained.
 pub(crate) fn give_back_if<T, const N: usize, G>(
     lock: impl Fn() -> G,
     item: T,
     outcome: Outcome,
     keep: bool,
-) where
+) -> bool
+where
     T: Scrub,
     G: DerefMut<Target = Recycler<T, N>>,
 {
     if outcome == Outcome::Completed && !keep {
         drop(item);
-        return;
+        return false;
     }
-    give_back(lock, item, outcome);
+    give_back(lock, item, outcome)
 }
 
 #[cfg(test)]
@@ -425,5 +535,181 @@ mod tests {
         assert_eq!(allocs, 1);
         assert_eq!(slot.len(), 128);
         assert_eq!(replaced.unwrap().len(), 64);
+    }
+
+    #[test]
+    fn drain_frees_cached_outside_lock_and_keeps_pool_open() {
+        let freed = Rc::new(Cell::new(0));
+        let pool = Pool::new();
+        assert!(pool.lock().is_empty());
+
+        pool.give(Buf::new(0, &freed).dirty(), Outcome::Completed);
+        pool.give(Buf::new(1, &freed).dirty(), Outcome::Completed);
+        assert_eq!(pool.lock().iter().count(), 2);
+
+        let kept = pool.lock().drain();
+        assert!(pool.lock().is_empty());
+        assert_eq!(freed.get(), 0);
+        drop(kept);
+        assert_eq!(freed.get(), 2);
+
+        // Pool remains open after drain and caches new completed buffers normally.
+        assert!(give_back(
+            || pool.lock(),
+            Buf::new(2, &freed).dirty(),
+            Outcome::Completed
+        ));
+        assert_eq!(pool.lock().iter().count(), 1);
+        let reused = pool.take().unwrap();
+        assert_eq!(reused.id, 2);
+        assert!(reused.data.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn idle_trim_and_pressure_decisions() {
+        assert_eq!(u64::from(IDLE_TRIM_MS) * 1_000_000, IDLE_TRIM_NS);
+        let base = 100_000_000_000u64;
+
+        // Closed queue always stops scheduling.
+        assert_eq!(
+            idle_trim_decision(true, true, true, base + IDLE_TRIM_NS, base, IDLE_TRIM_NS),
+            IdleTrimDecision::Done
+        );
+
+        // Active in-flight work defers trimming for a full idle interval even if pool is empty.
+        assert_eq!(
+            idle_trim_decision(false, true, false, base + IDLE_TRIM_NS, base, IDLE_TRIM_NS),
+            IdleTrimDecision::Reschedule(IDLE_TRIM_NS)
+        );
+        assert!(!pressure_reclaim_eligible(
+            false,
+            true,
+            true,
+            base + IDLE_TRIM_NS,
+            base
+        ));
+
+        // Empty idle queue stops with zero wakeups.
+        assert_eq!(
+            idle_trim_decision(false, false, false, base + IDLE_TRIM_NS, base, IDLE_TRIM_NS),
+            IdleTrimDecision::Done
+        );
+        assert!(!pressure_reclaim_eligible(
+            false,
+            false,
+            false,
+            base + IDLE_TRIM_NS,
+            base
+        ));
+
+        // Recently active queue reschedules for the remaining idle window.
+        assert_eq!(
+            idle_trim_decision(
+                false,
+                false,
+                true,
+                base + 10_000_000_000,
+                base,
+                IDLE_TRIM_NS
+            ),
+            IdleTrimDecision::Reschedule(IDLE_TRIM_NS - 10_000_000_000)
+        );
+
+        // Boundary: exactly IDLE_TRIM_NS trims immediately.
+        assert_eq!(
+            idle_trim_decision(false, false, true, base + IDLE_TRIM_NS, base, IDLE_TRIM_NS),
+            IdleTrimDecision::Trim
+        );
+
+        // Memory-pressure threshold: ineligible before 5 s, eligible at and after 5 s.
+        assert!(!pressure_reclaim_eligible(
+            false,
+            false,
+            true,
+            base + PRESSURE_IDLE_NS - 1,
+            base
+        ));
+        assert!(pressure_reclaim_eligible(
+            false,
+            false,
+            true,
+            base + PRESSURE_IDLE_NS,
+            base
+        ));
+        assert!(!pressure_reclaim_eligible(
+            true,
+            false,
+            true,
+            base + IDLE_TRIM_NS,
+            base
+        ));
+
+        // Async pressure kick trims once >= 5 s idle, but falls back to the 30 s schedule if the
+        // queue became active again or has in-flight work.
+        assert_eq!(
+            reclaim_work_decision(
+                false,
+                false,
+                true,
+                true,
+                base + PRESSURE_IDLE_NS,
+                base,
+                IDLE_TRIM_NS,
+                PRESSURE_IDLE_NS
+            ),
+            IdleTrimDecision::Trim
+        );
+        assert_eq!(
+            reclaim_work_decision(
+                false,
+                false,
+                true,
+                true,
+                base + PRESSURE_IDLE_NS - 1,
+                base,
+                IDLE_TRIM_NS,
+                PRESSURE_IDLE_NS
+            ),
+            IdleTrimDecision::Reschedule(IDLE_TRIM_NS - (PRESSURE_IDLE_NS - 1))
+        );
+        assert_eq!(
+            reclaim_work_decision(
+                false,
+                true,
+                true,
+                true,
+                base + IDLE_TRIM_NS,
+                base,
+                IDLE_TRIM_NS,
+                PRESSURE_IDLE_NS
+            ),
+            IdleTrimDecision::Reschedule(IDLE_TRIM_NS)
+        );
+        assert_eq!(
+            reclaim_work_decision(
+                true,
+                false,
+                true,
+                true,
+                base + IDLE_TRIM_NS,
+                base,
+                IDLE_TRIM_NS,
+                PRESSURE_IDLE_NS
+            ),
+            IdleTrimDecision::Done
+        );
+        assert_eq!(
+            reclaim_work_decision(
+                false,
+                false,
+                true,
+                false,
+                base + PRESSURE_IDLE_NS,
+                base,
+                IDLE_TRIM_NS,
+                PRESSURE_IDLE_NS
+            ),
+            IdleTrimDecision::Reschedule(IDLE_TRIM_NS - PRESSURE_IDLE_NS)
+        );
     }
 }

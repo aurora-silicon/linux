@@ -353,8 +353,15 @@ def status(live=True):
         r.add(WARN, "touchid", tid, "not provisioned (no identity keybag)")
     else:
         r.add(FAIL, "touchid", tid, "Touch ID cannot work this boot")
-    r.add(PASS if sensor == "online" else (WARN if sensor in ("bound", "unbound") and tid != "ready" else FAIL),
-          "sensor", sensor, "fingerprint sensor on SPI")
+    # On a desktop, an unbound SPI reader is expected when an accessory
+    # provides Touch ID. "ready" comes from the driver, not from the chassis.
+    # Do not relax the SPI check on a laptop or an unknown chassis.
+    if (tid == "ready" and sensor == "unbound" and
+            read(path("/proc/device-tree/chassis-type")) == "desktop\0"):
+        r.add(INFO, "sensor", sensor, "desktop has no built-in SPI reader; Touch ID is ready")
+    else:
+        r.add(PASS if sensor == "online" else (WARN if sensor in ("bound", "unbound") and tid != "ready" else FAIL),
+              "sensor", sensor, "fingerprint sensor on SPI")
     if sattach is not None:
         r.add(PASS if sattach == "attached" else (WARN if sattach in ("unknown", "retrying") else FAIL),
               "sensor-attach", sattach, "")
@@ -363,7 +370,9 @@ def status(live=True):
               "restore", restore, {"restored": "enrolled fingerprints restored",
                                    "empty": "no fingerprint enrolled",
                                    "unproven": "fingerprints listed but not proven: matching refused",
-                                   "refused": "stored enrolment refused by the enclave: enrol again"}.get(restore, ""))
+                                   "refused": "stored enrolment refused by the enclave: don't enrol again yet, "
+                                              "that can delete every saved fingerprint; "
+                                              "'journalctl -k -g \"Touch ID\"' says what to do"}.get(restore, ""))
     if match is not None:
         r.add({"usable": PASS, "unverified": PASS, "blocked": FAIL}.get(match, WARN),
               "matching", match,

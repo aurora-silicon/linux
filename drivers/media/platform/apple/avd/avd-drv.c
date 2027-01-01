@@ -604,6 +604,7 @@ static const struct avd_variant avd_t8103_variant = {
 	.submit_offset = 0x4014,
 	.submit_queue_max_offset = 0x4018,
 	.submit_queue_status_offset = 0x402c, /* (vp slots + 1) * 4 */
+	.interchange = true,
 };
 
 static const struct avd_variant avd_t6000_variant = {

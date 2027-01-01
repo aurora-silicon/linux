@@ -216,6 +216,7 @@ static void netif_carrier_off(struct net_device *netdev) { (void)netdev; }
 static void spin_lock_bh(int *lock) { assert(!*lock); *lock = 1; }
 static void spin_unlock_bh(int *lock) { assert(*lock); *lock = 0; }
 static void data_tx_flush(struct centauri_t6050_wifi *wifi) { (void)wifi; }
+static void data_tx_reset(struct centauri_t6050_wifi *wifi) { (void)wifi; }
 static void data_quiesce(struct centauri_t6050_wifi *wifi)
 { assert(wifi->lock); wifi->data_paused = true; }
 static void data_unquiesce(struct centauri_t6050_wifi *wifi)

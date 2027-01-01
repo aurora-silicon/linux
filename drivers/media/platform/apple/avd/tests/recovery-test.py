@@ -19,9 +19,9 @@ PRELUDE = r'''
 #include <stddef.h>
 #define AVD_MAX_FRAMES 16
 #define AVD_FRAME_FREE 0
-#define AVD_FRAME_PREPARING 1
 #define AVD_FRAME_SUBMITTED 2
 #define AVD_FRAME_DONE 3
+#define AVD_FRAME_PREPARING 4
 #define AVD_RECOVER_GAP_MS 20
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW 60000
@@ -44,7 +44,7 @@ PRELUDE = r'''
 typedef int irqreturn_t;
 struct avd_dev;
 struct avd_ctx { bool session_started; };
-struct avd_frame { int state,status; bool scheduler_held; };
+struct avd_frame { int state,status; bool scheduler_held,hw_failed; };
 struct avd_variant { unsigned int quirks; };
 struct avd_backend_ops {
  void (*shutdown)(struct avd_dev *);
@@ -56,8 +56,8 @@ struct queue {
  void (*resubmit)(struct avd_dev *);
 };
 struct avd_dev {
- void *dev,*domain,*empty_domain,*rstc,*compat_active,*compat_ctx;
- bool compat_pp_kicked;
+ void *dev,*domain,*empty_domain,*rstc,*compat_active;
+ bool compat_pp_kicked; struct avd_ctx *compat_ctx;
  const struct avd_backend_ops *backend;
  const struct avd_variant *variant;
  struct {
@@ -210,12 +210,16 @@ int main(void) {
  init();reset_error=-EIO;
  d.frames[0].state=AVD_FRAME_SUBMITTED;
  d.frames[1]=(struct avd_frame){.state=AVD_FRAME_DONE,.scheduler_held=true};
+ d.frames[2]=(struct avd_frame){.state=AVD_FRAME_DONE};
+ d.frames[3]=(struct avd_frame){.state=AVD_FRAME_DONE,.hw_failed=true};
  avd_reset_queue(&d,-ETIMEDOUT);
  assert(d.faulted&&resets==1&&!boots&&!detaches&&d.pm.dma_parked&&attached==d.empty_domain&&perf_suspends==1);
  assert(d.frames[0].state==AVD_FRAME_DONE&&d.frames[0].status==-ETIMEDOUT&&!d.pm.irq_enabled);
  assert(d.frames[1].state==AVD_FRAME_DONE&&!d.frames[1].status);
- d.frames[0].state=AVD_FRAME_FREE;
- d.frames[1].state=AVD_FRAME_FREE;
+ assert(d.frames[2].state==AVD_FRAME_DONE&&!d.frames[2].status);
+ assert(d.frames[3].state==AVD_FRAME_DONE&&d.frames[3].status==-ETIMEDOUT);
+ for (unsigned int i=0;i<4;i++)
+  d.frames[i].state=AVD_FRAME_FREE;
  assert(!avd_pm_power_off(&d)&&!avd_pm_power_on(&d));
  assert(!boots&&!resubmits&&!d.pm.irq_enabled&&attached==d.empty_domain&&perf_suspends==2);
  init();boot_error=-ETIMEDOUT;avd_reset_queue(&d,-ETIMEDOUT);

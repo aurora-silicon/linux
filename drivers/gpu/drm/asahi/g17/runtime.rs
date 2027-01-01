@@ -352,6 +352,9 @@ pub(super) struct Registry {
     /// been idle (0: not idle), and its `last_published` ordinal then
     /// ([`Registry::vacate_idle_open_compute_pools`]).
     compute_pool_idle: [(u64, u64); QIDS],
+    /// Reusable scratch for resolving per-source queue dependencies under the
+    /// device mutex without allocating after fence publication.
+    pub(super) source_deps: KVec<super::queue::compute::SourceDependency>,
 }
 
 impl Registry {
@@ -418,6 +421,10 @@ impl Registry {
             teardown: super::teardown::Pending::new()?,
             parked: KVec::with_capacity(compute::MAX_PARKED, GFP_KERNEL)?,
             compute_pool_idle: [(0, 0); QIDS],
+            source_deps: KVec::with_capacity(
+                QIDS + crate::hw::t8140::queues::RENDER_SLOTS,
+                GFP_KERNEL,
+            )?,
         })
     }
 
@@ -1339,10 +1346,13 @@ impl Registry {
         now: u64,
         expiry: u64,
     ) -> Result<(usize, Option<u64>)> {
-        // Count first: event turns are frequent and the steady state has no excess.
+        // Count and track the 4 oldest candidates in one pass: event turns are
+        // frequent, steady state has no excess, and at most 4 pools vacate per pass.
         let mut forced = 0;
         let mut count = 0;
         let mut next = None::<u64>;
+        let mut top = [(u64::MAX, u8::MAX); 4];
+        let mut top_len = 0usize;
         for queue in self
             .compute
             .iter()
@@ -1359,27 +1369,33 @@ impl Registry {
                 let left = expiry - age;
                 next = Some(next.map_or(left, |next| next.min(left)));
             }
+            // Recycled killed queues sort first (time 0) and count beyond the cap.
+            let key = if queue.needs_fresh_backing() { 0 } else { released };
+            let item = (key, queue.qid());
+            if top_len < top.len() {
+                top[top_len] = item;
+                top_len += 1;
+                let mut i = top_len - 1;
+                while i > 0 && top[i] < top[i - 1] {
+                    top.swap(i, i - 1);
+                    i -= 1;
+                }
+            } else if item < top[top_len - 1] {
+                top[top_len - 1] = item;
+                let mut i = top_len - 1;
+                while i > 0 && top[i] < top[i - 1] {
+                    top.swap(i, i - 1);
+                    i -= 1;
+                }
+            }
         }
         if count <= cap && forced == 0 {
             return Ok((0, next));
         }
-        let mut candidates: KVec<(u64, u8)> = KVec::with_capacity(count, GFP_KERNEL)?;
-        for queue in self
-            .compute
-            .iter()
-            .flatten()
-            .filter_map(|entry| entry.queue.as_deref())
-            .filter(|queue| queue.vacate_candidate())
-        {
-            // Recycled killed queues sort first (time 0) and count beyond the cap.
-            let key = if queue.needs_fresh_backing() { 0 } else { queue.released_at() };
-            candidates.push((key, queue.qid()), GFP_KERNEL)?;
-        }
         // Recycled and expired pools are the oldest keys and sort first.
-        candidates.sort_unstable();
-        let excess = candidates.len().saturating_sub(cap).max(forced);
+        let excess = count.saturating_sub(cap).max(forced);
         let mut published = 0;
-        for (_, qid) in candidates.iter().take(excess.min(4)) {
+        for (_, qid) in top[..top_len.min(excess)].iter() {
             let mut queue = self
                 .compute
                 .iter_mut()
@@ -2271,7 +2287,12 @@ impl Backend {
         (installed, None, none())
     }
 
-    fn grow_compute(&self, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result {
+    fn grow_compute(
+        &self,
+        required: super::freelist::ComputeCapacity,
+        admission: &Admission<'_>,
+        deferred: &mut DeferredBatch,
+    ) -> Result {
         admission.check()?;
         {
             let state = self.shared.state.lock();
@@ -2298,7 +2319,6 @@ impl Backend {
         // growth needs them.
         let mut pages = None;
         let mut alias = None;
-        let mut deferred = DeferredBatch::publication()?;
         let mut growth = None;
         // Set when the owner holds no queue any more. Until growth begins, its queue is an idle
         // channel that another owner's admission may share away (`share_idle`); only
@@ -2317,7 +2337,7 @@ impl Backend {
                 let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
                 if !lease.is_current() { return Err(EAGAIN); }
                 if self.shared.crashed.load(Ordering::Acquire) { return Err(EIO); }
-                firmware.scan_compute(None, &mut deferred)?;
+                firmware.scan_compute(None, deferred)?;
                 // Release sibling channels before growing the primary channel so undersized
                 // sibling pools are detached and later re-acquired at the grown capacity.
                 firmware.queues.drain_compute_siblings(self.owner, &mut retired_siblings)?;
@@ -2480,7 +2500,12 @@ impl Backend {
         bound.map(|()| Some(true))
     }
 
-    fn build_compute(&self, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result {
+    fn build_compute(
+        &self,
+        required: super::freelist::ComputeCapacity,
+        admission: &Admission<'_>,
+        deferred: &mut DeferredBatch,
+    ) -> Result {
         admission.check()?;
         self.admission_open()?;
         let min_span = self.compute_lower_span(required);
@@ -2530,7 +2555,11 @@ impl Backend {
                         }
                         return Ok(());
                     }
-                    Rebind::Grow => { drop(state); drop(lease); return self.grow_compute(required, admission); }
+                    Rebind::Grow => {
+                        drop(state);
+                        drop(lease);
+                        return self.grow_compute(required, admission, deferred);
+                    }
                     Rebind::Rearm(qid) => Err(qid),
                     Rebind::Fresh => {
                         // This owner's backing may still be on its way back from a queue.
@@ -2758,7 +2787,12 @@ impl DeferredBatch {
     /// One publication can quarantine only its selected physical queue/pair.
     /// VM-wide settlement is a separate transaction before publishing its error.
     fn publication() -> Result<Self> {
-        Self::with_capacity(2 * Self::DEPTH, 0)
+        Self::with_capacity_flags(2 * Self::DEPTH, 0, GFP_KERNEL)
+    }
+    /// Non-reclaiming publication batch for cold post-publication fallback when
+    /// every preallocated spare batch is simultaneously lent.
+    fn publication_nowait() -> Result<Self> {
+        Self::with_capacity_flags(2 * Self::DEPTH, 0, GFP_NOWAIT)
     }
     /// The reclaim transaction of a capacity wait: also room for every vacated
     /// compute pool and render pool it gives back, which `finish` frees off-lock.
@@ -2799,6 +2833,13 @@ impl DeferredBatch {
             && self.tvb.is_empty()
     }
     fn with_capacity(capacity: usize, detached: usize) -> Result<Self> {
+        Self::with_capacity_flags(capacity, detached, GFP_KERNEL)
+    }
+    fn with_capacity_flags(
+        capacity: usize,
+        detached: usize,
+        flags: kernel::alloc::Flags,
+    ) -> Result<Self> {
         let render_slots = if detached != 0 {
             crate::hw::t8140::queues::RENDER_SLOTS
         } else {
@@ -2808,11 +2849,11 @@ impl DeferredBatch {
             object_pool: None,
             has_source_completions: false,
             source_count: 0,
-            values: KVVec::with_capacity(capacity, GFP_KERNEL)?,
-            bindings: KVVec::with_capacity(detached, GFP_KERNEL)?,
-            vacated: KVVec::with_capacity(detached, GFP_KERNEL)?,
-            render: KVVec::with_capacity(render_slots, GFP_KERNEL)?,
-            tvb: KVVec::with_capacity(render_slots, GFP_KERNEL)?,
+            values: KVVec::with_capacity(capacity, flags)?,
+            bindings: KVVec::with_capacity(detached, flags)?,
+            vacated: KVVec::with_capacity(detached, flags)?,
+            render: KVVec::with_capacity(render_slots, flags)?,
+            tvb: KVVec::with_capacity(render_slots, flags)?,
         })
     }
     /// Keeps the detached owner's unmapping and VM teardown out of the device
@@ -3061,7 +3102,7 @@ impl<'a> PublicationEvents<'a> {
         let taken = self.spare.lock().pop();
         let batch = match taken {
             Some(batch) => batch,
-            None => KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?,
+            None => KBox::new(DeferredBatch::publication_nowait()?, GFP_NOWAIT)?,
         };
         Ok(&mut **self.batch.insert(batch))
     }
@@ -3803,9 +3844,8 @@ impl super::Firmware {
         sources.check()?;
         let mut merged = super::dependency::Frontier::new();
         for dependency in dependencies { merged.insert_kick_order(*dependency)?; }
-        let mut holds = KVec::with_capacity(sources.sources.len(), GFP_KERNEL)?;
-        let mut native: KVec<super::sync_input::NativeWait> =
-            KVec::with_capacity(sources.sources.len(), GFP_KERNEL)?;
+        let mut holds = sources.take_holds();
+        let mut native = sources.take_native();
         // M5 shared-ring queues have no completion-wait records: the consumer's kick entry names
         // the source's kick, and the firmware orders it. So is a G17P source of the consumer's
         // own execution context: one context needs no write-back between the two kicks.
@@ -3815,95 +3855,109 @@ impl super::Firmware {
         let mut render_sources: u64 = 0;
         let mut multi_sources: u64 = 0;
         let generation = self.recovery.generation();
-        let compute_count = self.queues.compute.iter().flatten()
-            .filter_map(|entry| entry.queue.as_deref()).count();
-        let mut deps: KVec<super::queue::compute::SourceDependency> =
-            KVec::with_capacity(compute_count.max(2), GFP_KERNEL)?;
-        for (index, source) in sources.sources.iter().enumerate() {
-            if source.submission.source_status()? { continue; }
-            // A source converted behind a pending host publication of its queue was chained at
-            // enqueue (`sync_input::Chain`): host ordering is the consumer's publication link,
-            // and the firmware orders the kicks. Any other pending source is unexpected here.
-            if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
-                return Err(EAGAIN);
-            }
-            let expected = usize::from(source.submission.unretired_members());
-            if expected == 0 {
+        let mut deps = core::mem::take(&mut self.queues.source_deps);
+        deps.clear();
+        let resolve = (|| -> Result {
+            for (index, source) in sources.sources.iter().enumerate() {
                 if source.submission.source_status()? { continue; }
-                return Err(EAGAIN);
-            }
-            let mut found_members: usize = 0;
-            deps.clear();
-            for mut queue in self.queues.compute.iter_mut().flatten()
-                .filter_map(|entry| entry.queue.as_deref_mut())
-            {
-                if let Some((matched, dep)) = queue.source_dependency_counted(
-                    source, packet.completion.status(), generation, &packet.context)? {
-                    found_members += matched;
-                    deps.push(dep, GFP_KERNEL)?;
+                // A source converted behind a pending host publication of its queue was chained at
+                // enqueue (`sync_input::Chain`): host ordering is the consumer's publication link,
+                // and the firmware orders the kicks. Any other pending source is unexpected here.
+                if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
+                    return Err(EAGAIN);
                 }
-            }
-            let render_matched = self.queues.render.render_source_dependencies(
-                source, packet.completion.status(), generation, &packet.context, &mut deps)?;
-            if render_matched != 0 {
-                found_members += render_matched;
-                render_sources |= 1u64 << index;
-            }
-            // While a publisher has a single-render pair off this lock, resolve from its snapshot.
-            if found_members == 0 && !source.submission.is_multi_member() {
-                if let Some(dep) = render_snapshot_dependency(source, generation, &packet.context)? {
-                    found_members = 1;
+                let expected = usize::from(source.submission.unretired_members());
+                if expected == 0 {
+                    if source.submission.source_status()? { continue; }
+                    return Err(EAGAIN);
+                }
+                let mut found_members: usize = 0;
+                deps.clear();
+                for mut queue in self.queues.compute.iter_mut().flatten()
+                    .filter_map(|entry| entry.queue.as_deref_mut())
+                {
+                    if let Some((matched, dep)) = queue.source_dependency_counted(
+                        source, packet.completion.status(), generation, &packet.context)? {
+                        found_members += matched;
+                        deps.push_within_capacity(dep).map_err(|_| ENOMEM)?;
+                    }
+                }
+                let render_matched = self.queues.render.render_source_dependencies(
+                    source, packet.completion.status(), generation, &packet.context, &mut deps)?;
+                if render_matched != 0 {
+                    found_members += render_matched;
                     render_sources |= 1u64 << index;
-                    deps.push(dep, GFP_KERNEL)?;
                 }
-            }
-            if source.submission.source_status()? {
-                // Retired while it was looked up: nothing left to wait for.
-                continue;
-            }
-            let needed = usize::from(source.submission.unretired_members());
-            if needed == 0 {
+                // While a publisher has a single-render pair off this lock, resolve from its
+                // snapshot.
+                if found_members == 0 && !source.submission.is_multi_member() {
+                    if let Some(dep) =
+                        render_snapshot_dependency(source, generation, &packet.context)?
+                    {
+                        found_members = 1;
+                        render_sources |= 1u64 << index;
+                        deps.push_within_capacity(dep).map_err(|_| ENOMEM)?;
+                    }
+                }
                 if source.submission.source_status()? {
+                    // Retired while it was looked up: nothing left to wait for.
                     continue;
                 }
-                return Err(EAGAIN);
-            }
-            if found_members < needed {
-                return Err(EAGAIN);
-            }
-            if source.submission.is_multi_member() {
-                multi_sources |= 1u64 << index;
-            }
-            for (sequence, dependency, stamp_va, event_slot, hold, same_execution) in deps.drain(..) {
-                if dependency.qid() == target_qid {
-                    // Same physical QID in this epoch: the queue's implicit parent already strictly
-                    // orders earlier kicks on this QID; drop the self-reader hold and skip adding a
-                    // duplicate explicit barrier.
-                    drop(hold);
-                    continue;
+                let needed = usize::from(source.submission.unretired_members());
+                if needed == 0 {
+                    if source.submission.source_status()? {
+                        continue;
+                    }
+                    return Err(EAGAIN);
                 }
-                waited |= 1u128 << dependency.qid();
-                if render_sources & (1u64 << index) != 0 && !same_execution {
-                    return Err(EINVAL);
+                if found_members < needed {
+                    return Err(EAGAIN);
                 }
-                if m5 || same_execution {
-                    merged.insert_kick_order(dependency)?;
-                    holds.push(hold, GFP_KERNEL)?;
-                    continue;
+                if source.submission.is_multi_member() {
+                    multi_sources |= 1u64 << index;
                 }
-                // The completion-wait record orders the consumer behind its
-                // source; naming the source in the kick entry as well only adds
-                // a second, slower wait and a predecessor record.
-                let wait = super::sync_input::NativeWait { sequence, dependency, stamp_va, event_slot };
-                if let Some(old) = native.iter_mut().find(|old|
-                    old.dependency.qid() == dependency.qid()) {
-                    if sequence > old.sequence { *old = wait; }
-                } else {
-                    native.push(wait, GFP_KERNEL)?;
+                for (sequence, dependency, stamp_va, event_slot, hold, same_execution) in
+                    deps.drain(..)
+                {
+                    if dependency.qid() == target_qid {
+                        // Same physical QID in this epoch: the queue's implicit parent already
+                        // strictly orders earlier kicks on this QID; drop the self-reader hold
+                        // and skip adding a duplicate explicit barrier.
+                        drop(hold);
+                        continue;
+                    }
+                    waited |= 1u128 << dependency.qid();
+                    if render_sources & (1u64 << index) != 0 && !same_execution {
+                        return Err(EINVAL);
+                    }
+                    if m5 || same_execution {
+                        merged.insert_kick_order(dependency)?;
+                        holds.push_within_capacity(hold).map_err(|_| ENOMEM)?;
+                        continue;
+                    }
+                    // The completion-wait record orders the consumer behind its
+                    // source; naming the source in the kick entry as well only adds
+                    // a second, slower wait and a predecessor record.
+                    let wait = super::sync_input::NativeWait {
+                        sequence,
+                        dependency,
+                        stamp_va,
+                        event_slot,
+                    };
+                    if let Some(old) = native.iter_mut().find(|old|
+                        old.dependency.qid() == dependency.qid()) {
+                        if sequence > old.sequence { *old = wait; }
+                    } else {
+                        native.push_within_capacity(wait).map_err(|_| ENOMEM)?;
+                    }
+                    holds.push_within_capacity(hold).map_err(|_| ENOMEM)?;
                 }
-                holds.push(hold, GFP_KERNEL)?;
             }
-        }
+            Ok(())
+        })();
+        deps.clear();
+        self.queues.source_deps = deps;
+        resolve?;
         let result = self.publish_compute_raw(owner, target_qid, packet.clone(), merged.as_slice(),
             native.as_slice(), deferred);
         if packet.is_published() {
@@ -4490,24 +4544,28 @@ impl Backend {
         Ok(())
     }
 
-    fn ensure_compute(&self, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result {
+    fn ensure_compute(
+        &self,
+        required: super::freelist::ComputeCapacity,
+        admission: &Admission<'_>,
+        deferred: &mut DeferredBatch,
+    ) -> Result {
         admission.check()?;
-        let mut deferred = DeferredBatch::publication()?;
         loop {
             admission.check()?;
             let observed = self.shared.progress.observe();
             let pending = (|| {
                 let mut state = self.shared.state.lock();
                 let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
-                firmware.replay_compute(&mut deferred)?;
+                firmware.replay_compute(deferred)?;
                 firmware
                     .queues
-                    .release_compute_witness(&firmware.init, &firmware.port, self.owner, &mut deferred)
+                    .release_compute_witness(&firmware.init, &firmware.port, self.owner, deferred)
             })();
             deferred.finish();
             let pending = pending?;
             if !pending {
-                match self.build_compute(required, admission) {
+                match self.build_compute(required, admission, deferred) {
                     Err(error) if error == EAGAIN => continue,
                     result => return result,
                 }
@@ -4530,26 +4588,26 @@ impl Backend {
     /// context, cross-QID sources resolve to kick dependencies in `frontier`; G17P cross-context
     /// sources resolve to completion-wait records in `native`. Any unpublished, errored,
     /// cancelled, or epoch-mismatched source returns `None` so the device-mutex path handles it.
-    fn resolve_direct_sources(
+    fn resolve_direct_sources<'a>(
         &self,
         port: &super::port::Port,
         generation: u64,
         target_qid: u8,
         m5: bool,
-        sources: &super::sync_input::Sources,
+        sources: &'a super::sync_input::Sources,
     ) -> Option<(
         super::dependency::Frontier,
-        KVec<super::sync_input::NativeWait>,
-        KVec<super::sync_input::Hold>,
+        super::sync_input::SourceScratch<'a, super::sync_input::NativeWait>,
+        super::sync_input::SourceScratch<'a, super::sync_input::Hold>,
         u64,
     )> {
         sources.check().ok()?;
         let mut frontier = super::dependency::Frontier::new();
-        let mut native: KVec<super::sync_input::NativeWait> = KVec::with_capacity(sources.sources.len(), GFP_KERNEL).ok()?;
-        let mut holds = KVec::with_capacity(sources.sources.len(), GFP_KERNEL).ok()?;
+        let mut native = sources.take_native();
+        let mut holds = sources.take_holds();
         let mut cross_qid_mask = 0u64;
         let consumer_share = self.context.execution_share_id();
-        let mut multi_buf = KVec::new();
+        let mut multi_buf = sources.take_multi_buf();
         for (idx, source) in sources.sources.iter().enumerate() {
             if source.submission.source_status().ok()? {
                 continue;
@@ -4621,10 +4679,10 @@ impl Backend {
                             *old = wait;
                         }
                     } else {
-                        native.push(wait, GFP_KERNEL).ok()?;
+                        native.push_within_capacity(wait).ok()?;
                     }
                 }
-                holds.push(hold, GFP_KERNEL).ok()?;
+                holds.push_within_capacity(hold).ok()?;
                 any_cross = true;
             }
             if any_cross {
@@ -4638,17 +4696,17 @@ impl Backend {
     /// Resolves same-VM, same-execution firmware sources lock-free for an M5 or T6041 render
     /// consumer's tiling kick. Unpublished, cross-epoch, disallowed, or cross-execution
     /// sources return `None` so the device-mutex path (`publish_render`) handles them.
-    pub(super) fn resolve_direct_render_sources(
+    pub(super) fn resolve_direct_render_sources<'a>(
         &self,
         port: &super::port::Port,
         generation: u64,
         allow_render_inputs: bool,
-        sources: &super::sync_input::Sources,
+        sources: &'a super::sync_input::Sources,
     ) -> Option<(
         [super::fw::kick::KickDependency; super::queue::render::RENDER_INPUT_SOURCES_MAX],
         [bool; super::queue::render::RENDER_INPUT_SOURCES_MAX],
         usize,
-        KVec<(u8, super::sync_input::Hold)>,
+        super::sync_input::SourceScratch<'a, (u8, super::sync_input::Hold)>,
         u64,
         u64,
     )> {
@@ -4664,10 +4722,10 @@ impl Backend {
             super::queue::render::RENDER_INPUT_SOURCES_MAX];
         let mut is_render = [false; super::queue::render::RENDER_INPUT_SOURCES_MAX];
         let mut count = 0usize;
-        let mut holds = KVec::with_capacity(sources.sources.len(), GFP_KERNEL).ok()?;
+        let mut holds = sources.take_qid_holds();
         let mut render_mask = 0u64;
         let mut waited_mask = 0u64;
-        let mut multi_buf = KVec::new();
+        let mut multi_buf = sources.take_multi_buf();
         for (idx, source) in sources.sources.iter().enumerate() {
             if source.submission.source_status().ok()? {
                 continue;
@@ -4719,7 +4777,7 @@ impl Backend {
                     is_render[count] = published.render;
                     count += 1;
                 }
-                holds.push((dep.qid(), hold), GFP_KERNEL).ok()?;
+                holds.push_within_capacity((dep.qid(), hold)).ok()?;
                 waited_mask |= 1u64 << idx;
                 if published.render {
                     render_mask |= 1u64 << idx;
@@ -4921,7 +4979,12 @@ impl Backend {
             if let Some(sources) = packet.completion.sources() {
                 self.resolve_direct_sources(port, generation, target_qid, m5, sources)?
             } else {
-                (super::dependency::Frontier::new(), KVec::new(), KVec::new(), 0)
+                (
+                    super::dependency::Frontier::new(),
+                    super::sync_input::SourceScratch::empty(),
+                    super::sync_input::SourceScratch::empty(),
+                    0,
+                )
             };
         if let Some(render_frontier) = render_frontier {
             // `resolve_direct_sources()` inserts firmware render input sources with their
@@ -5868,7 +5931,7 @@ impl Backend {
                 if !bound {
                     demand.get_or_insert_with(|| ComputeDemand::new(&self.shared));
                     admission.timed(AdmissionWait::Channel, || {
-                        Backend::ensure_compute(self, required, &admission)
+                        Backend::ensure_compute(self, required, &admission, deferred)
                     })?;
                     admission.check()?;
                 }

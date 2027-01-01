@@ -125,6 +125,15 @@ for `k_po` is::
 
     sustainable_power / (desired_temperature - switch_on_temp)
 
+A device tree zone may instead supply `overshoot-range-millicelsius` to set the
+temperature span in that denominator (`sustainable_power /
+overshoot_range_mc`, bounded to the supported gain range) without changing
+`k_pu` or `k_i`.  This is useful when `switch_on_temp` sits far below
+`desired_temperature` while the overshoot margin above `desired_temperature` is
+much narrower.  Zones without this property retain the existing estimate.  A
+sysfs override of `k_po` remains a direct override until `sustainable_power` is
+updated or the governor is rebound.
+
 Focusing on the proportional and feed forward values of the PID
 controller equation we have::
 

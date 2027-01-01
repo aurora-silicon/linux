@@ -7,15 +7,15 @@
  * writes to the hardware. Each list names only registers that are known to
  * be safe to read:
  *
- *  - memory cache controller (T8112, T6000): the carveout bounds and enables
- *    of plane 0 and the cache status of every plane. The boot loader reads
- *    exactly these registers on every boot of these SoCs.
+ *  - memory cache controller (T8112): the carveout bounds and enables of
+ *    plane 0 and the cache status of every plane. The boot loader reads
+ *    exactly these registers on every boot of this SoC.
  *  - SPMI sideband (T8112): the bus and queue fault counters. These are
  *    plain 32-bit counters; the interrupt status and acknowledge words of
  *    the window are left out, since clearing them takes a write.
  *  - SPMI monitor (T8103, T6000, T6001, T6002): the sixteen fault counters of
- *    the primary bus. The fault queue window next to them is mapped but never
- *    read, because reading its data port consumes a queued entry.
+ *    the primary bus. The fault queue window next to them is validated but left
+ *    unmapped, because reading its data port consumes a queued entry.
  *
  * Copyright The Asahi Linux Contributors
  */
@@ -35,6 +35,7 @@
 #include "regview-internal.h"
 
 #if IS_ENABLED(CONFIG_APPLE_REGVIEW_KUNIT_TEST)
+#include <kunit/static_stub.h>
 #include <kunit/visibility.h>
 #else
 #define VISIBLE_IF_KUNIT static
@@ -59,23 +60,6 @@ static const struct apple_regview_hw apple_regview_t8112_mcc_hw = {
 	.ranges = apple_regview_t8112_mcc,
 	.nr_ranges = ARRAY_SIZE(apple_regview_t8112_mcc),
 	.nr_regs = 2,
-};
-
-/* T6000: one reg entry per controller, each with four planes at offset 0. */
-static const struct apple_regview_range apple_regview_t6000_mcc[] = {
-	{ 0, MCC_TZ_BASE + 0x0, MCC_TZ_REGIONS, MCC_TZ_STRIDE, "tz-start" },
-	{ 0, MCC_TZ_BASE + 0x4, MCC_TZ_REGIONS, MCC_TZ_STRIDE, "tz-end" },
-	{ 0, MCC_TZ_BASE + 0x8, MCC_TZ_REGIONS, MCC_TZ_STRIDE, "tz-enable" },
-	{ 0, MCC_PLANE_CACHE_STATUS, 4, MCC_PLANE_STRIDE, "cache-status" },
-	{ 1, MCC_PLANE_CACHE_STATUS, 4, MCC_PLANE_STRIDE, "cache-status" },
-	{ 2, MCC_PLANE_CACHE_STATUS, 4, MCC_PLANE_STRIDE, "cache-status" },
-	{ 3, MCC_PLANE_CACHE_STATUS, 4, MCC_PLANE_STRIDE, "cache-status" },
-};
-
-static const struct apple_regview_hw apple_regview_t6000_mcc_hw = {
-	.ranges = apple_regview_t6000_mcc,
-	.nr_ranges = ARRAY_SIZE(apple_regview_t6000_mcc),
-	.nr_regs = 4,
 };
 
 /*
@@ -200,6 +184,87 @@ const struct file_operations *apple_regview_test_fops(void)
 EXPORT_SYMBOL_IF_KUNIT(apple_regview_test_fops);
 #endif
 
+VISIBLE_IF_KUNIT bool apple_regview_reg_used(const struct apple_regview_hw *hw,
+					     unsigned int reg)
+{
+	unsigned int i;
+
+	for (i = 0; i < hw->nr_ranges; i++) {
+		if (hw->ranges[i].reg == reg)
+			return true;
+	}
+
+	return false;
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_regview_reg_used);
+
+VISIBLE_IF_KUNIT void __iomem *apple_regview_ioremap_raw(phys_addr_t start,
+							 resource_size_t size,
+							 bool nonposted)
+{
+#if IS_ENABLED(CONFIG_APPLE_REGVIEW_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_regview_ioremap_raw, start, size,
+				   nonposted);
+#endif
+	if (nonposted)
+		return ioremap_np(start, size);
+	return ioremap(start, size);
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_regview_ioremap_raw);
+
+VISIBLE_IF_KUNIT void apple_regview_iounmap_cb(void *base)
+{
+#if IS_ENABLED(CONFIG_APPLE_REGVIEW_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_regview_iounmap_cb, base);
+#endif
+	iounmap((__force void __iomem *)base);
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_regview_iounmap_cb);
+
+VISIBLE_IF_KUNIT int apple_regview_map_resource(struct device *dev,
+						const struct apple_regview_hw *hw,
+						unsigned int index,
+						const struct resource *res,
+						struct apple_regview_map *map)
+{
+	resource_size_t size;
+	void __iomem *base;
+	int ret;
+
+	if (!res || resource_type(res) != IORESOURCE_MEM ||
+	    res->end < res->start)
+		return -EINVAL;
+
+	size = resource_size(res);
+	if (!size || (res->start & 3) || (size & 3))
+		return -EINVAL;
+
+	map->size = size;
+	map->base = NULL;
+	if (!apple_regview_reg_used(hw, index))
+		return 0;
+
+	/*
+	 * Mapping does not touch the hardware. Other drivers may own parts of
+	 * these windows, so they are not requested. Honor
+	 * IORESOURCE_MEM_NONPOSTED to avoid Device-nGnRE/nGnRnE page attribute
+	 * aliasing with drivers sharing the same 16 KiB page.
+	 */
+	base = apple_regview_ioremap_raw(res->start, size,
+					 !!(res->flags & IORESOURCE_MEM_NONPOSTED));
+	if (!base)
+		return -ENOMEM;
+
+	ret = devm_add_action_or_reset(dev, apple_regview_iounmap_cb,
+				       (__force void *)base);
+	if (ret)
+		return ret;
+
+	map->base = base;
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_regview_map_resource);
+
 static void apple_regview_remove_debugfs(void *data)
 {
 	debugfs_remove_recursive(data);
@@ -232,17 +297,11 @@ static int apple_regview_probe(struct platform_device *pdev)
 		ret = of_address_to_resource(dev->of_node, i, &res);
 		if (ret)
 			return dev_err_probe(dev, ret, "missing reg %u\n", i);
-		if ((res.start & 3) || (resource_size(&res) & 3))
-			return dev_err_probe(dev, -EINVAL, "reg %u not word aligned\n", i);
-
-		/*
-		 * Mapping does not touch the hardware. Other drivers may own
-		 * parts of these windows, so they are not requested.
-		 */
-		rv->maps[i].base = devm_ioremap(dev, res.start, resource_size(&res));
-		if (!rv->maps[i].base)
-			return -ENOMEM;
-		rv->maps[i].size = resource_size(&res);
+		ret = apple_regview_map_resource(dev, rv->hw, i, &res,
+						 &rv->maps[i]);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to map reg %u\n", i);
 	}
 
 	ret = apple_regview_check(rv);
@@ -258,7 +317,6 @@ static int apple_regview_probe(struct platform_device *pdev)
 
 VISIBLE_IF_KUNIT const struct of_device_id apple_regview_of_match[] = {
 	{ .compatible = "apple,t8112-mcc", .data = &apple_regview_t8112_mcc_hw },
-	{ .compatible = "apple,t6000-mcc", .data = &apple_regview_t6000_mcc_hw },
 	{ .compatible = "apple,t8112-spmi-sideband",
 	  .data = &apple_regview_t8112_spmi_sb_hw },
 	{ .compatible = "apple,t8103-spmi-monitor",

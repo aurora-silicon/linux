@@ -33,13 +33,14 @@ header = (AVD / 'avd.h').read_text()
 a = header.index('struct avd_av1_decoded_buffer_info {')
 b = header.index('\n};', a) + 3
 pre = pre.replace('struct avd_decoded_buffer {', 'struct avd_av1_cdfs;\n' + header[a:b] + '\nstruct avd_decoded_buffer {')
-pre = pre.replace('struct avd_comp comp; unsigned int bank;', 'struct avd_comp comp; unsigned int bank; struct avd_av1_cdfs *av1_cdfs; struct avd_buf av1_seg; struct avd_av1_decoded_buffer_info av1;')
+pre = pre.replace('struct avd_comp comp; unsigned int bank;', 'struct avd_comp comp; unsigned int bank; struct avd_av1_cdfs *av1_cdfs; struct avd_buf av1_seg; bool av1_saved; struct avd_av1_decoded_buffer_info av1;')
 pre = pre.replace('struct vb2_v4l2_buffer *dst; } bufs;', 'struct vb2_v4l2_buffer *src,*dst; } bufs;')
 pre = pre.replace('unsigned int fifo_idx, pp_total;', 'unsigned int fifo_idx, pp_total, max_frames; int ctrl_hdl;')
 pre = pre.replace('dma_addr_t comp_out, y_out, uv_out;', 'dma_addr_t comp_out, y_out, uv_out, coded_in;')
 pre = pre.replace('struct { u32 bytesperline; } plane_fmt[1];', 'u32 width,height; struct { u32 bytesperline; } plane_fmt[1];')
 pre = pre.replace('static struct avd_decoded_buffer reference;', 'static struct avd_decoded_buffer reference; static struct avd_decoded_buffer *refs[5];')
 pre = pre.replace('(void)c; (void)b; (void)t; return &reference;', '(void)c;for(unsigned int i=0;i<5;i++)if(refs[i]&&refs[i]->base.vb.vb2_buf.timestamp==t)return refs[i];return (void *)b;')
+pre = pre.replace('return t == 7 ? colocated : NULL;', 'for(unsigned int i=0;i<5;i++)if(refs[i]&&refs[i]->base.vb.vb2_buf.timestamp==t)return &refs[i]->base.vb.vb2_buf;return NULL;')
 pre = pre.replace('static int avd_buf_alloc(struct avd_dev *d, struct avd_buf *b, size_t n)',
                   'static struct avd_ctx *allocating_ctx;\nstatic unsigned int allocations;\nstatic int fail_alloc_after;\nstatic bool avd_av1_ready(struct avd_ctx *);\nstatic int avd_buf_alloc(struct avd_dev *d, struct avd_buf *b, size_t n)')
 pre = pre.replace('{ (void)d; free(b->cpu); b->cpu = calloc(1,n);',
@@ -167,6 +168,83 @@ static void queue_request(struct vb2_v4l2_buffer *src){
  request_params=params;controls[1].id=V4L2_CID_STATELESS_AV1_FRAME;
  request_ref=(struct v4l2_ctrl_ref){.ctrl=&controls[1],.p_req_valid=true,.p_req.p=&request_params};
  request_hdl.ctrl_refs=&request_ref;src->vb2_buf.req_obj.req=&request_hdl;
+}
+/*
+ * A picture that was lost saved nothing. The frames that need it are refused,
+ * and so are the ones after them, until a frame needs none of it.
+ */
+static void lost_picture(struct avd_ctx *ctx,struct avd_frame *frame,struct avd_decoded_buffer *dst,struct vb2_v4l2_buffer *src){
+ struct avd_av1_stream *p=((struct avd_av1_ctx *)ctx->priv)->stream;
+ const struct v4l2_ctrl_av1_frame saved_params=params;const struct v4l2_ctrl_av1_sequence saved_seq=seq;
+ static const struct {const char *name;u32 flags;u8 primary,lost;int hint;int ret;} cases[]={
+  {"CDFs",0,1,1,0,-EINVAL},
+  {"CDFs of another picture",0,2,1,0,0},
+  {"pixels only",0,7,1,0,0},
+  {"error resilient",V4L2_AV1_FRAME_FLAG_ERROR_RESILIENT_MODE,7,1,0,0},
+  /* No stream has this, but controls can: nothing of that picture is read. */
+  {"error resilient with a primary reference",V4L2_AV1_FRAME_FLAG_ERROR_RESILIENT_MODE,1,1,0,0},
+  {"motion field of LAST",V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS,7,0,0,-EINVAL},
+  {"motion field of LAST2",V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS,7,1,0,-EINVAL},
+  {"LAST3 has none",V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS,7,2,0,0},
+  {"GOLDEN has none",V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS,7,3,0,0},
+  {"motion field of a later BWDREF",V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS,7,4,1,-EINVAL},
+  {"motion field of a later ALTREF2",V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS,7,5,1,-EINVAL},
+  {"motion field of a later ALTREF",V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS,7,6,1,-EINVAL},
+  {"an earlier ALTREF has none",V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS,7,6,-1,0},
+ };
+ seq.flags|=V4L2_AV1_SEQUENCE_FLAG_ENABLE_ORDER_HINT;seq.order_hint_bits=7;
+ /* 0: cut off by a reset. 1: refused for its size. 2: refused before the codec ran. */
+ for(unsigned int loss=0;loss<3;loss++)for(unsigned int c=0;c<sizeof(cases)/sizeof(cases[0]);c++){
+  /* Slot 0 is a good picture, slot 1 the lost one, in a buffer that held a good one. */
+  for(unsigned int n=0;n<2;n++){
+   params=saved_params;params.frame_type=V4L2_AV1_KEY_FRAME;params.primary_ref_frame=7;params.flags=0;params.segmentation.flags=0;
+   for(unsigned int i=0;i<7;i++)params.ref_frame_idx[i]=-1;
+   dst[n].base.vb.vb2_buf.timestamp=src->vb2_buf.timestamp=3000+n;
+   current_dst=&dst[n].base.vb;frame->idx=n;assert(!avd_av1_run(ctx));
+   avd_av1_done(ctx,src,&dst[n].base.vb,VB2_BUF_STATE_DONE);
+  }
+  /* The lost picture itself is a good frame of its own. */
+  if(loss<2){
+   dst[1].base.vb.vb2_buf.timestamp=src->vb2_buf.timestamp=3002;
+   if(loss)params.frame_width_minus_1=1983;
+   assert(avd_av1_run(ctx)==(loss?-EINVAL:0));
+   avd_av1_done(ctx,src,&dst[1].base.vb,VB2_BUF_STATE_ERROR);
+  }
+  params=saved_params;params.frame_type=V4L2_AV1_INTER_FRAME;params.segmentation.flags=0;
+  params.flags=cases[c].flags;params.primary_ref_frame=cases[c].primary;
+  params.order_hint=10;params.reference_frame_ts[0]=3000;params.reference_frame_ts[1]=3002;
+  for(unsigned int i=0;i<7;i++){params.ref_frame_idx[i]=i==cases[c].lost;params.order_hints[i+1]=9;}
+  params.order_hints[cases[c].lost+1]=10+cases[c].hint;
+  dst[2].base.vb.vb2_buf.timestamp=src->vb2_buf.timestamp=3003;current_dst=&dst[2].base.vb;frame->idx=2;
+  /* Without a map of its own the frame saves the one it reads. */
+  bool ignored=params.flags&V4L2_AV1_FRAME_FLAG_ERROR_RESILIENT_MODE&&params.primary_ref_frame!=7;
+  if(ignored)params.segmentation.flags=V4L2_AV1_SEGMENTATION_FLAG_ENABLED;
+  memset(dst[1].av1_seg.cpu,0x5a,dst[1].av1_seg.size);
+  int ret=avd_av1_run(ctx);
+  for(size_t i=0;ignored&&i<dst[2].av1.seg_size;i++)if(((u8 *)dst[2].av1_seg.cpu)[i]){printf("FAIL: lost picture, loss %u, %s: its segment map was used\n",loss,cases[c].name);exit(1);}
+  if(ret!=cases[c].ret){printf("FAIL: lost picture, loss %u, %s: got %d, want %d\n",loss,cases[c].name,ret,cases[c].ret);exit(1);}
+  assert(!ret==!!dst[2].bank);
+  avd_av1_done(ctx,src,&dst[2].base.vb,ret?VB2_BUF_STATE_ERROR:VB2_BUF_STATE_DONE);
+  /* What follows that frame shares its fate, and a key frame ends it. */
+  params.flags=0;params.primary_ref_frame=0;params.reference_frame_ts[0]=3003;
+  for(unsigned int i=0;i<7;i++)params.ref_frame_idx[i]=0;
+  dst[3].base.vb.vb2_buf.timestamp=src->vb2_buf.timestamp=3004;current_dst=&dst[3].base.vb;frame->idx=3;
+  assert(avd_av1_run(ctx)==cases[c].ret);
+  avd_av1_done(ctx,src,&dst[3].base.vb,ret?VB2_BUF_STATE_ERROR:VB2_BUF_STATE_DONE);
+  for(unsigned int i=0;i<p->nbanks;i++)assert(!p->bank[i].busy);
+ }
+ /* An entry without a picture names none, not one with the timestamp that stands for it. */
+ params=saved_params;params.frame_type=V4L2_AV1_KEY_FRAME;params.primary_ref_frame=7;params.flags=0;params.segmentation.flags=0;
+ dst[0].base.vb.vb2_buf.timestamp=src->vb2_buf.timestamp=UINT64_MAX;current_dst=&dst[0].base.vb;frame->idx=0;
+ assert(!avd_av1_run(ctx));avd_av1_done(ctx,src,&dst[0].base.vb,VB2_BUF_STATE_DONE);assert(dst[0].av1_saved);
+ params.frame_type=V4L2_AV1_INTER_FRAME;params.flags=V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;
+ for(unsigned int i=0;i<7;i++)params.ref_frame_idx[i]=-1;
+ dst[1].base.vb.vb2_buf.timestamp=src->vb2_buf.timestamp=3005;current_dst=&dst[1].base.vb;frame->idx=1;
+ if(avd_av1_run(ctx)!=-EINVAL){puts("FAIL: a reference entry without a picture found one");exit(1);}
+ avd_av1_done(ctx,src,&dst[1].base.vb,VB2_BUF_STATE_ERROR);
+ params=saved_params;seq=saved_seq;
+ for(unsigned int i=0;i<5;i++)dst[i].base.vb.vb2_buf.timestamp=1000+i;
+ puts("PASS: AV1 frames that need the state of a lost picture are refused, the others decode");
 }
 static void flag_table(struct avd_av1_bank *b){
  struct avd_decoded_buffer *saved_dst=b->dst;
@@ -370,7 +448,10 @@ int main(int argc,char **argv){
  params.primary_ref_frame=7;params.segmentation.flags=0;
  current_dst=&dst[0].base.vb;frame.idx=0;assert(!avd_av1_run(&ctx));
  assert(dst[0].bank==1&&p->bank[0].busy);
- avd_av1_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);avd_av1_stop(&ctx);
+ avd_av1_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);
+ lost_picture(&ctx,&frame,dst,&src);avd_av1_stop(&ctx);
+ /* The same with the one bank of older firmware. */
+ vp_feature=false;assert(!avd_av1_start(&ctx));lost_picture(&ctx,&frame,dst,&src);avd_av1_stop(&ctx);vp_feature=true;
  /* Fail allocation in every bank, including after earlier banks succeeded. */
  for(int n=1;n<=16;n++){
   fail_alloc_after=n;allocating_ctx=&ctx;assert(avd_av1_start(&ctx)==-ENOMEM);allocating_ctx=NULL;

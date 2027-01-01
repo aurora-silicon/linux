@@ -30,10 +30,13 @@ const GAP_NS: u64 = 4_000_000;
 const STREAK_ON: u32 = 8;
 /// How long the hint stays armed after the last back-to-back submission.
 const LINGER_NS: u64 = 8_000_000;
+/// Matches `ASAHI_CLPC_PROFILE_LOW_POWER` in `g17/clpc.h`.
+const PROFILE_LOW_POWER: u32 = 1;
 
 #[cfg(not(test))]
 extern "C" {
     fn asahi_min_cpu_capacity() -> u32;
+    fn asahi_clpc_active_profile() -> u32;
 }
 
 /// The arming state of one client's syncobj wait hint.
@@ -58,19 +61,28 @@ impl WaitHint {
     /// Records a successful submission at `now_ns` and returns the hint
     /// (`util_min`, validity in ms) to give the submitting client, if armed.
     fn note_submit(&self, now_ns: u64, smallest_capacity: u32) -> Option<(u32, u32)> {
-        let prev = self.last_ns.swap(now_ns, Ordering::Relaxed);
-        // Two threads of one client may swap in their times out of order: count that as back to
-        // back rather than as a gap.
-        if prev != 0 && now_ns.saturating_sub(prev) <= GAP_NS {
-            let streak = self
-                .streak
-                .fetch_add(1, Ordering::Relaxed)
-                .saturating_add(1);
+        let prev = self.last_ns.fetch_max(now_ns, Ordering::Relaxed);
+        // Two threads of one client may observe timestamps slightly out of order: keep `last_ns`
+        // monotonic and count submissions within `GAP_NS` of `prev` (in either direction) as back
+        // to back without letting a stale delayed thread regress `last_ns`, break a newer burst,
+        // or shrink `until_ns`.
+        if prev != 0 && prev.abs_diff(now_ns) <= GAP_NS {
+            let streak = if self.streak.load(Ordering::Relaxed) >= STREAK_ON {
+                STREAK_ON
+            } else {
+                self.streak
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
+                        Some(s.saturating_add(1).min(STREAK_ON))
+                    })
+                    .unwrap_or(STREAK_ON)
+                    .saturating_add(1)
+                    .min(STREAK_ON)
+            };
             if streak >= STREAK_ON {
                 self.until_ns
-                    .store(now_ns.saturating_add(LINGER_NS), Ordering::Relaxed);
+                    .fetch_max(now_ns.saturating_add(LINGER_NS), Ordering::Relaxed);
             }
-        } else {
+        } else if now_ns >= prev {
             self.streak.store(1, Ordering::Relaxed);
         }
         let until = self.until_ns.load(Ordering::Relaxed);
@@ -81,6 +93,27 @@ impl WaitHint {
         (util_min > 0).then_some((util_min, HINT_MS))
     }
 
+    /// Records a successful submission under the active platform profile
+    /// (`asahi_clpc_active_profile()` encoding): in `low-power` mode the hint
+    /// is skipped so waits stay on E-cores.
+    fn note_submit_for_profile(
+        &self,
+        now_ns: u64,
+        smallest_capacity: u32,
+        profile: u32,
+    ) -> Option<(u32, u32)> {
+        if profile == PROFILE_LOW_POWER {
+            return None;
+        }
+        self.note_submit(now_ns, smallest_capacity)
+    }
+
+    /// Monotonic deadline (ns) until which this client's burst hint is armed
+    /// (0 if never armed).
+    pub(crate) fn armed_until_ns(&self) -> u64 {
+        self.until_ns.load(Ordering::Relaxed)
+    }
+
     /// Records a successful submission and returns the hint for the submitting client, if armed.
     /// Call once per successful submission.
     #[cfg(not(test))]
@@ -88,10 +121,15 @@ impl WaitHint {
         if !cfg!(CONFIG_UCLAMP_TASK) {
             return None;
         }
+        // SAFETY: Lockless read of the active CLPC platform profile.
+        let profile = unsafe { asahi_clpc_active_profile() };
+        if profile == PROFILE_LOW_POWER {
+            return None;
+        }
         let now = <Monotonic as ClockId>::ktime_get() as u64;
         // SAFETY: The helper only reads the per-CPU capacity table.
         let smallest = unsafe { asahi_min_cpu_capacity() };
-        self.note_submit(now, smallest)
+        self.note_submit_for_profile(now, smallest, profile)
     }
 }
 
@@ -191,5 +229,198 @@ mod tests {
         assert!(h
             .note_submit(t + u64::from(STREAK_ON - 1) * MS, M1_SMALLEST)
             .is_some());
+    }
+
+    #[test]
+    fn streak_saturates_without_wrapping_u32_max() {
+        let h = WaitHint::new();
+        h.last_ns.store(10 * MS, Ordering::Relaxed);
+        h.streak.store(u32::MAX, Ordering::Relaxed);
+        for i in 1..=16u64 {
+            assert_eq!(
+                h.note_submit(10 * MS + i * MS, M1_SMALLEST),
+                Some((M1_SMALLEST, HINT_MS))
+            );
+            assert!(h.streak.load(Ordering::Relaxed) >= STREAK_ON);
+        }
+    }
+
+    #[test]
+    fn stale_out_of_order_submit_preserves_last_ns_burst_and_until_ns() {
+        let h = WaitHint::new();
+        // Build an active burst up to 20 ms -> arms until 28 ms.
+        assert!(run(&h, 13 * MS, MS, STREAK_ON, M1_SMALLEST).is_some());
+        let armed_last = h.last_ns.load(Ordering::Relaxed);
+        let armed_until = h.until_ns.load(Ordering::Relaxed);
+        assert_eq!(armed_last, 20 * MS);
+        assert_eq!(armed_until, 20 * MS + LINGER_NS);
+
+        // A stale delayed thread (> GAP_NS old) must not move last_ns or until_ns backwards
+        // or break the active burst for the next submission 1 ms later.
+        let _ = h.note_submit(10 * MS, M1_SMALLEST);
+        assert_eq!(h.last_ns.load(Ordering::Relaxed), armed_last);
+        assert_eq!(h.until_ns.load(Ordering::Relaxed), armed_until);
+        assert_eq!(
+            h.note_submit(21 * MS, M1_SMALLEST),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(h.until_ns.load(Ordering::Relaxed), 21 * MS + LINGER_NS);
+
+        // A slightly older concurrent submit within GAP_NS must not shrink until_ns either.
+        assert_eq!(
+            h.note_submit(21 * MS - 500_000, M1_SMALLEST),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(h.until_ns.load(Ordering::Relaxed), 21 * MS + LINGER_NS);
+
+        // A stale delayed submit on a 60 Hz paced client must not spuriously arm the hint.
+        let paced = WaitHint::new();
+        assert_eq!(paced.note_submit(100 * MS, M1_SMALLEST), None);
+        assert_eq!(paced.note_submit(116 * MS, M1_SMALLEST), None);
+        for k in 0..STREAK_ON {
+            assert_eq!(
+                paced.note_submit(100 * MS + u64::from(k) * 100_000, M1_SMALLEST),
+                None
+            );
+        }
+        assert_eq!(paced.last_ns.load(Ordering::Relaxed), 116 * MS);
+        assert_eq!(paced.until_ns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn low_power_profile_skips_wait_hint_boost() {
+        let h = WaitHint::new();
+        // Even a continuous back-to-back burst never arms in low-power mode.
+        for i in 0..16u64 {
+            assert_eq!(
+                h.note_submit_for_profile(10 * MS + i * MS, M1_SMALLEST, PROFILE_LOW_POWER),
+                None
+            );
+        }
+        assert_eq!(h.armed_until_ns(), 0);
+
+        // Switching to balanced (0) allows a normal burst to arm.
+        for i in 0..(STREAK_ON - 1) {
+            assert_eq!(
+                h.note_submit_for_profile(50 * MS + u64::from(i) * MS, M1_SMALLEST, 0),
+                None
+            );
+        }
+        let arm_t = 50 * MS + u64::from(STREAK_ON - 1) * MS;
+        assert_eq!(
+            h.note_submit_for_profile(arm_t, M1_SMALLEST, 0),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(h.armed_until_ns(), arm_t + LINGER_NS);
+
+        // Performance (2) also permits the armed hint.
+        assert_eq!(
+            h.note_submit_for_profile(arm_t + MS, M1_SMALLEST, 2),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+
+        // Switching back to low-power immediately suppresses the hint.
+        assert_eq!(
+            h.note_submit_for_profile(arm_t + 2 * MS, M1_SMALLEST, PROFILE_LOW_POWER),
+            None
+        );
+    }
+}
+
+// Placed strictly after `#[cfg(test)] mod tests` so host test harness
+// `tools/asahi/g18-wait-hint-tests.py` (`split('#[cfg(test)]')[0]`) strips
+// both test modules cleanly.
+#[cfg(all(not(test), CONFIG_KUNIT = "y"))]
+#[kernel::macros::kunit_tests(asahi_wait_hint)]
+mod kunit_tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+    const M1_SMALLEST: u32 = 456;
+
+    fn run(h: &WaitHint, start: u64, period_ns: u64, n: u32, cap: u32) -> Option<(u32, u32)> {
+        let mut last = None;
+        for i in 0..n {
+            last = h.note_submit(start + u64::from(i) * period_ns, cap);
+        }
+        last
+    }
+
+    #[test]
+    fn streak_saturates_without_wrapping_u32_max() {
+        let h = WaitHint::new();
+        h.last_ns.store(10 * MS, Ordering::Relaxed);
+        h.streak.store(u32::MAX, Ordering::Relaxed);
+        for i in 1..=16u64 {
+            assert_eq!(
+                h.note_submit(10 * MS + i * MS, M1_SMALLEST),
+                Some((M1_SMALLEST, HINT_MS))
+            );
+            assert!(h.streak.load(Ordering::Relaxed) >= STREAK_ON);
+        }
+    }
+
+    #[test]
+    fn monotonic_last_ns_and_until_ns_handle_close_and_stale_out_of_order_submits() {
+        // Close out-of-order submit (500 us) still counts as back-to-back.
+        let h = WaitHint::new();
+        assert_eq!(run(&h, 10 * MS, MS, STREAK_ON - 1, M1_SMALLEST), None);
+        let last = 10 * MS + u64::from(STREAK_ON - 2) * MS;
+        assert_eq!(
+            h.note_submit(last - 500_000, M1_SMALLEST),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(h.last_ns.load(Ordering::Relaxed), last);
+
+        // Stale delayed submit (> GAP_NS old) never regresses last_ns/until_ns or breaks burst.
+        let armed_until = h.until_ns.load(Ordering::Relaxed);
+        let _ = h.note_submit(1 * MS, M1_SMALLEST);
+        assert_eq!(h.last_ns.load(Ordering::Relaxed), last);
+        assert_eq!(h.until_ns.load(Ordering::Relaxed), armed_until);
+        assert_eq!(
+            h.note_submit(last + MS, M1_SMALLEST),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(h.until_ns.load(Ordering::Relaxed), last + MS + LINGER_NS);
+
+        // Close out-of-order submit does not shrink until_ns backwards.
+        assert_eq!(
+            h.note_submit(last + MS - 500_000, M1_SMALLEST),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(h.until_ns.load(Ordering::Relaxed), last + MS + LINGER_NS);
+    }
+
+    #[test]
+    fn low_power_profile_skips_wait_hint_boost() {
+        let h = WaitHint::new();
+        for i in 0..16u64 {
+            assert_eq!(
+                h.note_submit_for_profile(10 * MS + i * MS, M1_SMALLEST, PROFILE_LOW_POWER),
+                None
+            );
+        }
+        assert_eq!(h.armed_until_ns(), 0);
+
+        for i in 0..(STREAK_ON - 1) {
+            assert_eq!(
+                h.note_submit_for_profile(50 * MS + u64::from(i) * MS, M1_SMALLEST, 0),
+                None
+            );
+        }
+        let arm_t = 50 * MS + u64::from(STREAK_ON - 1) * MS;
+        assert_eq!(
+            h.note_submit_for_profile(arm_t, M1_SMALLEST, 0),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(h.armed_until_ns(), arm_t + LINGER_NS);
+        assert_eq!(
+            h.note_submit_for_profile(arm_t + MS, M1_SMALLEST, 2),
+            Some((M1_SMALLEST, HINT_MS))
+        );
+        assert_eq!(
+            h.note_submit_for_profile(arm_t + 2 * MS, M1_SMALLEST, PROFILE_LOW_POWER),
+            None
+        );
     }
 }
