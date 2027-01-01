@@ -155,7 +155,7 @@ ASAHI_TESTS = {
     'test-run-host-tests.py': [([], PASS)],
     'drm-feature-bits-tests.py': [([], PASS)] + mutations(
         '--mutation', ('aurora-bit33-collision', 'asahi-enum-macro-collision',
-                       'out-of-range', 'nonsingle-bit'), []),
+                       'out-of-range', 'nonsingle-bit', 'octal-collision', 'invalid-octal'), []),
     'asahi-legacy-cooling-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-cooling-unregister',
                                    'gate-stats-on-export',
