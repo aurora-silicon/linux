@@ -44,6 +44,7 @@ static void bitmap_release_region(unsigned long *p,unsigned int bit,int order) {
 #define dev_info_ratelimited(...) do { diagnostic_information++; } while (0)
 
 static unsigned diagnostic_errors,diagnostic_information,legacy_publishes;
+static inline u64 ktime_get(void) { return 1; }
 #define DCP_FIRMWARE_H17P 17
 /* The T6030 14.7 backend never matches these H17P scenarios. */
 #define DCP_FIRMWARE_V_14_7 (DCP_FIRMWARE_H17P + 1)
@@ -88,7 +89,7 @@ struct apple_epic_service_ops { char name[32];bool reusable,optional,open_later,
 struct epic_cmd_info { u16 tag;u8 type;size_t reply_length,reply_len;bool reply_len_valid;void *rxbuf,*txbuf;dma_addr_t rxbuf_dma,txbuf_dma;size_t rxlen,txlen;u64 tx_end;u32 retcode;bool done,free_on_ack,keep_on_abort;int *completion;bool *aborted;struct afk_ticket *ticket;u32 ticket_seq;bool service_call,require_full_reply;u16 service_group;u32 service_command; };
 struct apple_epic_service {
     struct apple_dcp_afkep *ep;const struct apple_epic_service_ops *ops;
-    bool lock,enabled,torndown,defer_start,started;unsigned int users;u32 channel;u8 cmd_tag;
+    bool lock,enabled,torndown,fw_closed,defer_start,started;u64 fw_closed_at;unsigned int users;u32 channel;u8 cmd_tag;
     u8 last_slot;
     unsigned long cmd_map[1];struct epic_cmd_info cmds[MAX_PENDING_CMDS];
     struct { u64 generation,epoch; } admission;void *cookie;

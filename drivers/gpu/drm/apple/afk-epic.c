@@ -526,6 +526,10 @@ static void afk_recv_handle_teardown(struct apple_dcp_afkep *ep, u32 channel)
 	afk_remove_service_debugfs(service);
 
 	spin_lock_irqsave(&service->lock, flags);
+	if (!service->fw_closed) {
+		service->fw_closed = true;
+		service->fw_closed_at = ktime_get();
+	}
 	if (service->torndown) {
 		spin_unlock_irqrestore(&service->lock, flags);
 		return;
