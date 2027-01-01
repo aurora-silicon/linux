@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise T8122 extra-port wake with simulated PHY and port timeouts."""
+"""Exercise T8122 port wake with simulated PHY and port timeouts and a stuck lane clock."""
 
 from pathlib import Path
 import re
@@ -73,7 +73,7 @@ struct {
 
 static u32 port[3][0x4024 / 4], phy[3];
 static unsigned int port_reads[3], port_writes[3];
-static unsigned long missing_phy_ack, missing_ready;
+static unsigned long missing_phy_ack, missing_ready, stuck_ack;
 static struct apple_dart darts[3];
 static struct device devices[3];
 static struct apple_sleep sleep_state;
@@ -83,6 +83,15 @@ static u32 readl(void *addr)
     for (unsigned int i = 1; i < 3; i++) {
         if (addr == &phy[i]) {
             u32 value = phy[i];
+            u32 req = APCIE_PHY_CTRL_CLK0REQ | APCIE_PHY_CTRL_CLK1REQ;
+
+            /* Seen on a J615: clock 0 stays unanswered until both are asked for. */
+            if (stuck_ack & BIT(i)) {
+                if ((value & req) != req)
+                    return value | APCIE_PHY_CTRL_CLK1ACK;
+                assert(value & APCIE_PHY_CTRL_RESET);
+                stuck_ack &= ~BIT(i);
+            }
             if (!(missing_phy_ack & BIT(i))) {
                 if (value & APCIE_PHY_CTRL_CLK0REQ)
                     value |= APCIE_PHY_CTRL_CLK0ACK;
@@ -104,7 +113,8 @@ static void writel(u32 value, void *addr)
 {
     for (unsigned int i = 1; i < 3; i++) {
         if (addr == &phy[i]) {
-            phy[i] = value;
+            /* The acknowledges are the hardware's. */
+            phy[i] = value & ~(APCIE_PHY_CTRL_CLK0ACK | APCIE_PHY_CTRL_CLK1ACK);
             return;
         }
         if ((uintptr_t)addr >= (uintptr_t)port[i] &&
@@ -118,7 +128,7 @@ static void writel(u32 value, void *addr)
 }
 
 #define readl_poll_timeout_atomic(addr, val, cond, delay, timeout) \
-    ((val) = readl(addr), (cond) ? 0 : -ETIMEDOUT)
+    ({ (val) = readl(addr); (cond) ? 0 : -ETIMEDOUT; })
 #define dev_get_drvdata(dev) ((dev)->dart)
 
 /* ACTUAL_FUNCTIONS */
@@ -131,7 +141,7 @@ static void reset(void)
     memset(darts, 0, sizeof(darts));
     memset(port_reads, 0, sizeof(port_reads));
     memset(port_writes, 0, sizeof(port_writes));
-    missing_phy_ack = missing_ready = 0;
+    missing_phy_ack = missing_ready = stuck_ack = 0;
     for (unsigned int i = 1; i < 3; i++) {
         devices[i].dart = &darts[i];
         t8122.apcie_port[i].port = port[i];
@@ -167,9 +177,37 @@ static void check_phy_failure(void)
     assert(!apple_pcie_t8122_config_blocked(&other, &root, 1 << 3));
 }
 
+static void check_stuck_lane_clock(void)
+{
+    u32 acks = APCIE_PHY_CTRL_CLK0ACK | APCIE_PHY_CTRL_CLK1ACK;
+
+    /* Without the clearing step the clock doesn't come. */
+    reset();
+    stuck_ack = BIT(1);
+    phy[1] = APCIE_PHY_CTRL_RESET;
+    assert(sleep_apcie_phy_clock(&phy[1]) == -ETIMEDOUT);
+
+    reset();
+    stuck_ack = BIT(1);
+    phy[1] = APCIE_PHY_CTRL_RESET;
+    t8122_lane_clock_clear(&phy[1]);
+    assert(!stuck_ack && phy[1] == APCIE_PHY_CTRL_RESET);
+    assert(sleep_apcie_phy_clock(&phy[1]) == 0);
+    assert((readl(&phy[1]) & acks) == acks && !(phy[1] & APCIE_PHY_CTRL_RESET));
+
+    /* A lane after a normal sleep, and a running one, are left alone. */
+    reset();
+    t8122_lane_clock_clear(&phy[1]);
+    assert(!phy[1]);
+    phy[1] = APCIE_PHY_CTRL_CLK0REQ | APCIE_PHY_CTRL_CLK1REQ;
+    t8122_lane_clock_clear(&phy[1]);
+    assert(phy[1] == (APCIE_PHY_CTRL_CLK0REQ | APCIE_PHY_CTRL_CLK1REQ));
+}
+
 int main(void)
 {
     check_phy_failure();
+    check_stuck_lane_clock();
     reset();
     missing_ready = BIT(2);
     t8122_extra_ports_wake(&sleep_state, 0);
@@ -194,13 +232,14 @@ int main(void)
     t8122.apcie_port[2].saved = false;
     t8122_extra_ports_wake(&sleep_state, -ETIMEDOUT);
     assert(!darts[2].commands_gated && apple_sleep_t8122_failed_ports() == BIT(1));
-    puts("T8122 PHY, ready, root-complex timeouts and an unsaved port: PASS");
+    puts("T8122 PHY, ready, root-complex timeouts, an unsaved port and a stuck lane clock: PASS");
     return 0;
 }
 """
 
 ACTUAL = (
     function(SLEEP, "sleep_apcie_phy_clock"),
+    function(T8122, "t8122_lane_clock_clear"),
     function(T8122, "apple_sleep_t8122_failed_ports"),
     function(DART, "apple_dart_host_wake_failed"),
     function(T8122, "t8122_extra_port_wake"),
