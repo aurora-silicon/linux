@@ -991,6 +991,40 @@ static void topology_dpms_off_sustained_hpd_low_test(struct kunit *test)
 }
 
 /*
+ * DCP dropped the display with HPD still high, so DRM shows it disconnected and
+ * the desktop turned the CRTC off. That is not standby: a short HPD pulse is the
+ * display coming back and must unplug and connect it at once.
+ */
+static void topology_dropped_hpd_pulse_test(struct kunit *test)
+{
+	static const bool deactivates[] = { true, false };
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(deactivates); i++) {
+		struct topology_dpms_hpd *ctx =
+			topology_dpms_hpd_init(test, deactivates[i]);
+		struct apple_dcp *dcp = &ctx->t->dcp[0];
+		struct apple_dcp_typec_port *port = &ctx->t->port[0];
+
+		WRITE_ONCE(dcp->typec_connector->connected, false);
+		WRITE_ONCE(dcp->typec_crtc_off, true);
+
+		KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, 0, 0), 0);
+		KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_held);
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+		KUNIT_EXPECT_EQ(test, ctx->unplugs, 1U);
+		KUNIT_EXPECT_EQ(test, ctx->connects, 0U);
+
+		KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, DP_STATUS_HPD_STATE, 0), 0);
+		KUNIT_EXPECT_EQ(test, ctx->unplugs, 1U);
+		KUNIT_EXPECT_EQ(test, ctx->connects, 1U);
+		KUNIT_EXPECT_PTR_EQ(test, port->owner, &ctx->t->route[0][0]);
+		KUNIT_EXPECT_TRUE(test, port->hpd);
+		KUNIT_EXPECT_TRUE(test, ctx->t->connector[0][0].connected);
+	}
+}
+
+/*
  * Physical cable unplug (!is_dp or TYPEC_STATE_SAFE) while DPMS-off HPD-low is
  * held must cancel the delayed work and unplug immediately.
  */
@@ -1280,6 +1314,7 @@ static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_awaited_pipeline_test),
 	KUNIT_CASE(topology_dpms_off_hpd_bounce_test),
 	KUNIT_CASE(topology_dpms_off_sustained_hpd_low_test),
+	KUNIT_CASE(topology_dropped_hpd_pulse_test),
 	KUNIT_CASE(topology_dpms_off_physical_unplug_test),
 	KUNIT_CASE(topology_active_crtc_hpd_bounce_test),
 	KUNIT_CASE(topology_dpms_poweron_during_grace_test),
