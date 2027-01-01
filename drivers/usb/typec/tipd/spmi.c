@@ -1510,7 +1510,7 @@ static bool sn201202x_sleep_unmitigated(struct sn201202x *sn)
 
 	guard(mutex)(&tps->lock);
 	if (!tps->contaminant_ops || tps->contaminant == TYPEC_CONTAMINANT_NONE ||
-	    (sn->ldcm_mitigated && !sn->cd.pm.setup_pending))
+	    (sn->ldcm_mitigation_known && sn->ldcm_mitigated && !sn->cd.pm.setup_pending))
 		return false;
 	dev_warn(tps->dev, "connector not dry and not protected, not sleeping\n");
 	return true;

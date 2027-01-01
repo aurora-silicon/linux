@@ -954,6 +954,7 @@ static void sn201202x_sleep_mask_wet_reset_test(struct kunit *test)
 	tps->contaminant_ops = &ops;
 	tps->contaminant = TYPEC_CONTAMINANT_LIQUID;
 	t->sn.ldcm_mitigated = true;
+	t->sn.ldcm_mitigation_known = true;
 	t->sn.cd.sleep_plug = false;
 
 	/* Wet and mitigated: it may sleep */
@@ -965,6 +966,45 @@ static void sn201202x_sleep_mask_wet_reset_test(struct kunit *test)
 	t->event = cpu_to_le64(BIT_ULL(63));
 	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
 	KUNIT_EXPECT_TRUE(test, t->sn.cd.pm.setup_pending);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 1);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+	tps->contaminant_ops = NULL;
+}
+
+static void sn201202x_test_refresh_remove_fail(struct tps6598x *tps)
+{
+	if (sn201202x_ldcm_set_mitigation(tps, false))
+		tps->contaminant = TYPEC_CONTAMINANT_UNKNOWN;
+	else
+		tps->contaminant = TYPEC_CONTAMINANT_NONE;
+}
+
+/*
+ * A wet, mitigated port whose mitigation-removal command fails during sleep
+ * entry keeps ldcm_mitigated true with ldcm_mitigation_known false and
+ * contaminant unknown: suspend must raise a wakeup rather than sleep.
+ */
+static void sn201202x_sleep_mask_wet_unknown_mitigation_test(struct kunit *test)
+{
+	static const struct tipd_contaminant_ops ops = {
+		.refresh = sn201202x_test_refresh_remove_fail,
+	};
+	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+	struct tps6598x *tps = &t->sn.cd.tps;
+
+	tps->contaminant_ops = &ops;
+	tps->contaminant = TYPEC_CONTAMINANT_LIQUID;
+	t->sn.ldcm_requested = true;
+	t->sn.ldcm_mitigated = true;
+	t->sn.ldcm_mitigation_known = true;
+	t->sn.cd.sleep_plug = false;
+	t->cmd_refused = true;
+	t->event = cpu_to_le64(SN201202X_INT_LDCM_UPDATE);
+
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, tps->contaminant, TYPEC_CONTAMINANT_UNKNOWN);
+	KUNIT_EXPECT_TRUE(test, t->sn.ldcm_mitigated);
+	KUNIT_EXPECT_FALSE(test, t->sn.ldcm_mitigation_known);
 	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 1);
 	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
 	tps->contaminant_ops = NULL;
@@ -2662,6 +2702,7 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_mask_reset_test),
 	KUNIT_CASE(sn201202x_sleep_mask_entry_reset_test),
 	KUNIT_CASE(sn201202x_sleep_mask_wet_reset_test),
+	KUNIT_CASE(sn201202x_sleep_mask_wet_unknown_mitigation_test),
 	KUNIT_CASE(sn201202x_sleep_mask_failure_test),
 	KUNIT_CASE(sn201202x_sleep_mask_not_armed_test),
 	KUNIT_CASE(sn201202x_select_irq_test),
