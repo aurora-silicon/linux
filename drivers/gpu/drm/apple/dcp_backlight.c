@@ -1320,6 +1320,13 @@ int dcp_backlight_register(struct apple_dcp *dcp)
 #define DCP_EXT_BL_MAX	1000
 
 /*
+ * Reported until a level is chosen, and ignored when it is written back then.
+ * Not the maximum, which people do choose: saved at shutdown and restored at
+ * the next boot, it has to reach the display. Sliders show this as full, too.
+ */
+#define DCP_EXT_BL_UNSET	(DCP_EXT_BL_MAX - 1)
+
+/*
  * The bl_value for the display on this DCP, or -1 to send none: it has no
  * backlight, or userspace has not chosen a level yet, so the display keeps
  * its own.
@@ -1385,11 +1392,12 @@ static int dcp_ext_backlight_update_status(struct backlight_device *bd)
 	 * this device (controls_device), and bl_power does not turn the
 	 * display off, so the level is stored and sent whatever their state.
 	 *
-	 * Until a level is chosen the device reports DCP_EXT_BL_MAX, and
+	 * Until a level is chosen the device reports DCP_EXT_BL_UNSET, and
 	 * systemd-backlight writes what it reads back when it has nothing
-	 * saved. Sending that would turn the display to full brightness.
+	 * saved. Sending that would turn the display to full brightness. A
+	 * bl_power write comes here with it as well.
 	 */
-	if (READ_ONCE(connector->bl_level) < 0 && level == DCP_EXT_BL_MAX)
+	if (READ_ONCE(connector->bl_level) < 0 && level == DCP_EXT_BL_UNSET)
 		return 0;
 
 	WRITE_ONCE(connector->bl_level, level);
@@ -1443,13 +1451,19 @@ static const struct backlight_ops dcp_ext_backlight_ops = {
 	.controls_device = dcp_ext_backlight_controls_device,
 };
 
+static int dcp_ext_backlight_reported(struct apple_connector *connector)
+{
+	int level = READ_ONCE(connector->bl_level);
+
+	return level < 0 ? DCP_EXT_BL_UNSET : level;
+}
+
 static void apple_connector_backlight_register(struct apple_connector *connector)
 {
 	struct backlight_properties props = {
 		.type = BACKLIGHT_RAW,
 		.max_brightness = DCP_EXT_BL_MAX,
-		.brightness = connector->bl_level < 0 ? DCP_EXT_BL_MAX :
-							 connector->bl_level,
+		.brightness = dcp_ext_backlight_reported(connector),
 	};
 	struct backlight_device *bd;
 	char name[32];
@@ -1804,12 +1818,50 @@ static void dcp_backlight_fw_down_defers_dac_update_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, b->update);
 }
 
+/*
+ * An external display across a reboot: systemd-backlight saves what the device
+ * reports and writes it back at the next boot, where no level is chosen yet.
+ */
+static int dcp_ext_backlight_test_reboot(struct kunit *test, int chosen)
+{
+	struct apple_connector *con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	struct backlight_device *bd = kunit_kzalloc(test, sizeof(*bd), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, con);
+	KUNIT_ASSERT_NOT_NULL(test, bd);
+	/* No pipeline: the level is only stored */
+	dev_set_drvdata(&bd->dev, con);
+	con->bl_level = -1;
+	bd->props.brightness = dcp_ext_backlight_reported(con);
+	if (chosen >= 0) {
+		bd->props.brightness = chosen;
+		KUNIT_ASSERT_EQ(test, dcp_ext_backlight_update_status(bd), 0);
+		KUNIT_EXPECT_EQ(test, con->bl_level, chosen);
+	}
+
+	bd->props.brightness = dcp_ext_backlight_reported(con);
+	con->bl_level = -1;
+	KUNIT_ASSERT_EQ(test, dcp_ext_backlight_update_status(bd), 0);
+	return con->bl_level;
+}
+
+static void dcp_ext_backlight_restore_test(struct kunit *test)
+{
+	/* Untouched: the display keeps its own level */
+	KUNIT_EXPECT_EQ(test, dcp_ext_backlight_test_reboot(test, -1), -1);
+	KUNIT_EXPECT_EQ(test, dcp_ext_backlight_test_reboot(test, DCP_EXT_BL_MAX),
+			DCP_EXT_BL_MAX);
+	KUNIT_EXPECT_EQ(test, dcp_ext_backlight_test_reboot(test, 500), 500);
+	KUNIT_EXPECT_EQ(test, dcp_ext_backlight_test_reboot(test, 0), 0);
+}
+
 static struct kunit_case dcp_backlight_ops_cases[] = {
 	KUNIT_CASE(dcp_backlight_select_ops_test),
 	KUNIT_CASE(dcp_backlight_v27_wake_preserves_blank_test),
 	KUNIT_CASE(dcp_backlight_off_before_registration_test),
 	KUNIT_CASE(dcp_backlight_resend_power_cycle_test),
 	KUNIT_CASE(dcp_backlight_fw_down_defers_dac_update_test),
+	KUNIT_CASE(dcp_ext_backlight_restore_test),
 	{}
 };
 
