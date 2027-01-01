@@ -47,13 +47,13 @@ if '--ignore-replug' in sys.argv:
            "\t      false) && conn->state)")
 
 # Who ends a display (its CRTC is released) and who only its link. A new caller has to choose.
-ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_unplug', 'dcp_typec_route_prepare', 'dcp_typec_route_apply',
+ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_unplug', 'dcp_typec_route_prepare',
+        'dcp_typec_hpd_low_locked', 'dcp_typec_route_apply',
         'dcp_hybrid_work', 'dcp_tb_release_locked', 'dcp_typec_pipeline_changed'}
 KEEPS = {'dcp_dptx_sink_irq', 'dcp_sink_irq_drop', 'dcp_link_recovery_work', 'dcp_typec_relink_work',
          'dcp_typec_move_starved_locked', 'dcp_typec_move_off_hybrid_locked',
          'dcp_rebalance_deactivate', 'dcp_tb_release_locked', 'dcp_typec_route_unregister',
-         'dcp_fabric_sleep_release', 'dcp_fabric_hdmi_sleep_release', 'dcp_typec_test_link',
-         'dcp_typec_clamshell_move'}
+         'dcp_fabric_sleep_release', 'dcp_fabric_hdmi_sleep_release', 'dcp_typec_clamshell_move'}
 for f, text in src.items():
     starts = [(m.start(), m.group(1))
               for m in re.finditer(r'^\w[\w \t*]*?\b(\w+)\([^;{}]*\)\n\{', text, re.M)]
@@ -126,6 +126,8 @@ struct notifier_block { int unused; };
 static bool dcp_fabric_sleeping;
 
 struct device { int unused; };
+static bool router_teardown;
+static bool apple_sleep_v27_router_teardown(struct device *dev) { return router_teardown; }
 struct apple_dcp;
 struct platform_device { struct device dev; struct apple_dcp *dcp; };
 struct work_struct { bool pending; };
@@ -448,6 +450,14 @@ int main(void)
 	reset(); port.slots[0] = &route; dcp_fabric_pm_notify(NULL, PM_SUSPEND_PREPARE, NULL);
 	check("one taken down at a system sleep's PREPARE keeps it",
 	      !dcp_tb_release_locked(&port, 0) && !con.release_crtc_wq.pending && !releases);
+	/* Managed router teardown precedes setting the target sleep state. */
+	reset(); port.slots[0] = &route; dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp_fabric_pm_notify(NULL, PM_SUSPEND_PREPARE, NULL);
+	router_teardown = true;
+	check("a managed teardown marks the tunnel for restore and keeps the CRTC",
+	      !dcp_tb_release_locked(&port, 0) && dcp.sleep_v27_torn &&
+	      !con.release_crtc_wq.pending && !releases);
+	router_teardown = false;
 	/* A router that sleeps in place: from its device's suspend. */
 	reset(); port.slots[0] = &route; dcp_fabric_pm_notify(NULL, PM_SUSPEND_PREPARE, NULL);
 	pm_suspend_target_state = PM_SUSPEND_MEM;

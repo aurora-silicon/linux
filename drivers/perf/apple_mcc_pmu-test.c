@@ -947,6 +947,30 @@ static void mcc_test_die_events(struct kunit *test)
 	}
 }
 
+static void mcc_test_dcs_range_channels(struct kunit *test)
+{
+	bool has_t8103 = false, has_t8112 = false;
+	const struct of_device_id *id;
+
+	for (id = apple_mcc_pmu_of_match; id->compatible[0]; id++) {
+		if (!strcmp(id->compatible, "apple,t8103-mcc"))
+			has_t8103 = true;
+		if (!strcmp(id->compatible, "apple,t8112-mcc"))
+			has_t8112 = true;
+	}
+	KUNIT_EXPECT_TRUE(test, has_t8103);
+	KUNIT_EXPECT_TRUE(test, has_t8112);
+
+	KUNIT_EXPECT_EQ(test, dcs_range_channels(false, 8 * PLANE_STRIDE), 8);
+	KUNIT_EXPECT_EQ(test, dcs_range_channels(false, 7 * PLANE_STRIDE), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcs_range_channels(false, SZ_32M), -ENODEV);
+
+	KUNIT_EXPECT_EQ(test, dcs_range_channels(true, SZ_32M), T8112_DCS_CHANNELS);
+	KUNIT_EXPECT_EQ(test, dcs_range_channels(true, 8 * PLANE_STRIDE), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcs_range_channels(true, SZ_16M), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcs_range_channels(true, 0), -ENODEV);
+}
+
 static struct kunit_case mcc_test_cases[] = {
 	KUNIT_CASE_PARAM(mcc_test_dcs_start, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_dcs_counts, mcc_test_dcs_gen_params),
@@ -957,6 +981,7 @@ static struct kunit_case mcc_test_cases[] = {
 	KUNIT_CASE_PARAM(mcc_test_all_ones, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_suspend, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_reboot, mcc_test_dcs_gen_params),
+	KUNIT_CASE(mcc_test_dcs_range_channels),
 	KUNIT_CASE_PARAM(mcc_test_amcc_enable, mcc_test_amcc_gen_params),
 	KUNIT_CASE(mcc_test_amcc_disabled),
 	KUNIT_CASE(mcc_test_amcc_unpowered),

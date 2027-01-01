@@ -7,8 +7,12 @@
 #include <linux/build_bug.h>
 #include <linux/mutex.h>
 #include <linux/stddef.h>
+#include <linux/workqueue.h>
 
 #include "dcp-fabric.h"
+
+/* How long HPD of a powered-off Type-C DP display may stay low before unplugging. */
+#define DCP_TYPEC_OFF_UNPLUG_MS	3000
 
 struct dcp_display_mode;
 struct typec_altmode;
@@ -58,6 +62,17 @@ struct apple_dcp_typec_port {
 	/* Direct DP-alt: the port is in DP mode, routed or not, and its HPD. */
 	bool dp_wanted;
 	bool dp_hpd;
+	/*
+	 * A direct DP-alt sink dropped HPD while its CRTC was powered off
+	 * (DPMS standby): hold off unplug and route teardown for
+	 * DCP_TYPEC_OFF_UNPLUG_MS so a standby HPD bounce does not disconnect
+	 * and reconnect the DPTX link while the CRTC stays off.
+	 */
+	bool dpms_off_unplug_held;
+	bool dpms_off_unplug_paused;
+	unsigned long dpms_off_unplug_deadline;
+	unsigned long dpms_off_unplug_rem;
+	struct delayed_work dpms_off_unplug_wq;
 	/* the wait for a pipeline was logged since the port entered DP mode */
 	bool busy_noted;
 	/* the wait for the DRM device's registration was logged */
@@ -123,6 +138,8 @@ struct dcp_typec_follow_slot {
 /* Shared fabric state (dcp-fabric.c) */
 extern struct mutex dcp_typec_fabric_lock;
 extern struct list_head dcp_typec_ports;
+bool dcp_typec_awaits_drm(struct apple_dcp_typec_port *port);
+void dcp_typec_note_awaited(void);
 
 /* Shared PM / hybrid state (dcp-fabric-pm.c, dcp-fabric-hdmi.c) */
 extern bool dcp_fabric_sleeping;
@@ -155,6 +172,9 @@ struct apple_dcp_typec_route *dcp_typec_port_route(struct apple_dcp_typec_port *
 /* dcp-fabric-route.c */
 bool dcp_typec_keep_order(void);
 void dcp_peer_recall_work(struct work_struct *work);
+void dcp_typec_off_unplug_work(struct work_struct *work);
+void dcp_typec_off_unplug_pause_locked(struct apple_dcp *dcp);
+void dcp_typec_off_unplug_resume_locked(struct apple_dcp *dcp);
 struct apple_dcp_typec_route *dcp_fabric_real_route(struct dcp_fabric_route *route);
 void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port, bool tunnel);
 void dcp_typec_port_attach(struct apple_dcp_typec_port *port);

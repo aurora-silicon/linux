@@ -647,11 +647,11 @@ pub(crate) const NO_QID: u32 = u32::MAX;
 pub(crate) enum ParkStep {
     /// Check out again at once.
     Retry,
-    /// Give up: the failure is not slot exhaustion.
+    /// Give up: the failure is not slot exhaustion, or the device goes to sleep.
     Fail,
     /// Park an idle queue of another client, then check out again.
     Park,
-    /// Wait for the park turn or an idle queue, then check out again.
+    /// Wait for the park turn, an idle queue or the end of a GPU restart, then check out again.
     Wait,
 }
 
@@ -660,10 +660,20 @@ pub(crate) enum ParkStep {
 /// close, another park, a peer giving one back): check out again. Only `not_full` such failures
 /// in a row while holding the turn, so that no other parking client took the slot, are not
 /// slot exhaustion; without the turn they wait, and a full pool starts the count again.
-pub(crate) fn park_retry_step(full: bool, turn: bool, not_full: &mut u32) -> ParkStep {
+///
+/// Parking asks the firmware to release a graph's free list. That cannot be done while the
+/// device goes to `sleep`, and has to wait while the GPU `restarts`, which ends by itself.
+pub(crate) fn park_retry_step(
+    full: bool, turn: bool, sleep: bool, restarts: bool, not_full: &mut u32,
+) -> ParkStep {
     if full {
         *not_full = 0;
-        return if turn { ParkStep::Park } else { ParkStep::Wait };
+        return match (turn, sleep, restarts) {
+            (false, _, _) => ParkStep::Wait,
+            (true, true, _) => ParkStep::Fail,
+            (true, false, true) => ParkStep::Wait,
+            (true, false, false) => ParkStep::Park,
+        };
     }
     if !turn { return ParkStep::Wait; }
     *not_full += 1;
@@ -675,7 +685,8 @@ pub(crate) fn park_retry_step(full: bool, turn: bool, not_full: &mut u32) -> Par
 pub(crate) enum Park {
     /// Its render graph (pair 0): a render graph slot.
     Render,
-    /// Its compute QID, with its compute graph if it has one.
+    /// Its compute QID, with its compute graph if it has one, or first those of the extra
+    /// channels it spread its compute over, one at a time.
     Qid,
 }
 
@@ -738,19 +749,24 @@ pub(crate) const fn park_owner_matches(
 /// When `q` (`g` its locked state) last used what `park` names, if it holds it and may give it
 /// back now: under the gates [`vacate_open_sksm_render_pools`] uses for a pool, on an open queue
 /// with no submit claim and no backlog whose graph is drained and whose stamps all retired, with
-/// no pending kill, channel ack, timestamp query or restart, and no sibling of that engine.
+/// no pending install, kill, channel ack, timestamp query or restart, and no second render graph.
+/// Of a queue with extra compute channels, [`Park::Qid`] names the last one.
 pub(super) fn park_candidate(
     fw: &Firmware, q: &Queue, g: &QueueInner, park: Park, only_owner: Option<usize>,
 ) -> Option<u64> {
     if q.vm.is_faulted() { return None; }
+    let extra = g.sksm_siblings.last();
     let claim_key = match park {
         Park::Render => g.sksm_render_claim.as_ref().map(QuotaClaim::key),
-        Park::Qid => g.qid_claim.as_ref().map(QuotaClaim::key),
+        Park::Qid => extra
+            .map_or(&g.qid_claim, |sib| &sib.claim)
+            .as_ref()
+            .map(QuotaClaim::key),
     };
     if !park_owner_matches(claim_key, only_owner) { return None; }
     let (slot, pending_ts) = match park {
         Park::Render => (&q.render_stamp_slot, g.pending_render_ts),
-        Park::Qid => (&q.stamp_slot, g.pending_comp_ts),
+        Park::Qid => (extra.map_or(&q.stamp_slot, |sib| &sib.slot), g.pending_comp_ts),
     };
     let idle = slot.in_flight() == 0 && !pending_ts;
     let (drained, killed, acks) = match park {
@@ -764,8 +780,8 @@ pub(super) fn park_candidate(
             )
         }
         Park::Qid => {
-            if q.qid() == NO_QID || !g.sksm_siblings.is_empty() { return None; }
-            match g.sksm_compute.as_deref() {
+            if q.qid() == NO_QID { return None; }
+            match extra.map(|sib| &*sib.graph).or(g.sksm_compute.as_deref()) {
                 None => (idle, false, false),
                 Some(sc) => (
                     idle && sc.is_drained() && sc.pool_settled() && sc.m5_install_end.is_none(),
@@ -834,6 +850,7 @@ pub(crate) fn park_idle_queue(
     let q = unsafe { &*qp };
     let Some(mut g) = q.inner.try_lock() else { return false; };
     if park_candidate(fw, q, &g, park, only_owner).is_none() { return false; }
+    let mut extra_slot = None;
     let (quarantined, claim) = match park {
         Park::Render => {
             if !g.sksm_render.as_deref_mut().is_some_and(|sr| sr.settle_for_park()) {
@@ -846,22 +863,36 @@ pub(crate) fn park_idle_queue(
             /* The queue's render graph quota entry goes back with the graph: a parked queue
              * claims one again at its next render, as at its first. */
             let mut claim = g.sksm_render_claim.take();
+            let failure = q.park_failure(&g);
             let kept = Queue::release_sksm_render_of(
-                &q.fw, &q.vm, sr, &q.render_stamp_slot, &mut claim, false,
+                &q.fw, &q.vm, sr, &q.render_stamp_slot, &mut claim, failure,
             );
             (kept, claim)
+        }
+        Park::Qid if !g.sksm_siblings.is_empty() => {
+            if !g.sksm_siblings.last_mut().is_some_and(|sib| sib.graph.settle_for_park()) {
+                return false;
+            }
+            let failure = q.park_failure(&g);
+            let Some(sib) = g.sksm_siblings.pop() else { return false; };
+            /* The queue may add this channel again, with another QID and stamps of its own. */
+            let ch = g.sksm_siblings.len() + 1;
+            g.forget_channel(ch);
+            q.sync_has_sibling_stamps(&g);
+            extra_slot = Some(sib.slot.clone());
+            q.unbuild_compute_sibling(sib, failure)
         }
         Park::Qid => {
             if !g.sksm_compute.as_deref_mut().is_none_or(|sc| sc.settle_for_park()) {
                 return false;
             }
+            let mut failure = q.park_failure(&g);
             let qid = q.qid.swap(NO_QID, Ordering::AcqRel);
             let mut claim = g.qid_claim.take();
             let kept = match g.sksm_compute.take() {
                 Some(sc) => {
-                    g.last_comp_kick[0] = None;
-                    g.comp_order[0] = 0;
-                    q.release_sksm_compute(sc, &q.stamp_slot, &mut claim, false)
+                    g.forget_channel(0);
+                    q.release_sksm_compute(sc, &q.stamp_slot, &mut claim, &mut failure)
                 }
                 None => false,
             };
@@ -874,6 +905,7 @@ pub(crate) fn park_idle_queue(
     drop(g);
     drop(owners);
     drop(claim);
+    if let Some(slot) = extra_slot { slot.drain_retired_timestamps(); }
     fw.note_queue_parked(park == Park::Render);
     /* A quarantined graph keeps its slot (and its QID) until it leaves the quarantine: nothing
      * came free for the caller. */
@@ -1095,6 +1127,49 @@ pub(crate) enum GraphRelease {
     Free,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SksmReleaseFailure {
+    pub(crate) compute_fault: bool,
+    pub(crate) timed_out: bool,
+    pub(crate) traversal: bool,
+}
+
+impl SksmReleaseFailure {
+    pub(crate) const NONE: Self =
+        Self { compute_fault: false, timed_out: false, traversal: false };
+
+    /// Whether a `ContextKill` posted for this release should take the bounded failed-context path
+    /// in `sksm_kill_now` instead of holding indefinitely beside foreign render work.
+    pub(crate) const fn kill_urgent(self) -> bool {
+        self.compute_fault || self.timed_out
+    }
+}
+
+/// Aggregates per-slot fault, watchdog timeout, and active non-M5 ray-traversal state across a
+/// context so every graph sharing an `SksmContext` sees consistent kill urgency and sparing.
+pub(crate) fn sksm_release_failure(
+    is_m5: bool,
+    comp_faults: impl IntoIterator<Item = bool>,
+    timed_outs: impl IntoIterator<Item = bool>,
+    traversals: impl IntoIterator<Item = bool>,
+    spared_traversal: bool,
+) -> SksmReleaseFailure {
+    SksmReleaseFailure {
+        compute_fault: comp_faults.into_iter().any(|b| b),
+        timed_out: timed_outs.into_iter().any(|b| b),
+        traversal: !is_m5 && (spared_traversal || traversals.into_iter().any(|b| b)),
+    }
+}
+
+/// Whether `SksmContext::release_scheduler_state` still needs to run after every graph on the
+/// context drained and returned cleanly without poisoning or killing the context.
+pub(crate) const fn needs_late_scheduler_release(
+    healthy: bool, published: bool, killed: bool, poisoned: bool, released: bool,
+    quarantined_any: bool,
+) -> bool {
+    healthy && published && !killed && !poisoned && !released && !quarantined_any
+}
+
 pub(crate) const fn graph_release(
     healthy: bool, stopped: bool, drained: bool, ack_unposted: bool, killed: bool, failed: bool,
     traversal: bool,
@@ -1121,8 +1196,33 @@ pub(super) unsafe extern "C" fn sksm_tvb_idle_work_cb(ctx: *mut core::ffi::c_voi
 }
 
 impl Queue {
-    /// Called only with the VM closed to new submissions. A signalled fence
-    /// alone cannot distinguish a successful drain from a reset.
+    /// What [`park_idle_queue`] tells the release of a graph about this whole context: a fault, a
+    /// timeout or ray traversal on any channel the queue (`g` its locked state) still holds.
+    fn park_failure(&self, g: &QueueInner) -> SksmReleaseFailure {
+        let sibs = &g.sksm_siblings;
+        let comp = g.sksm_compute.as_deref();
+        sksm_release_failure(
+            self.spec.is_m5_family(),
+            [
+                comp.is_some_and(|c| c.fault_pending(self.stamp_slot.compute_fault())),
+                sibs.iter().any(|s| s.graph.fault_pending(s.slot.compute_fault())),
+            ],
+            [
+                self.render_stamp_slot.timed_out(),
+                g.render_sibling.as_ref().is_some_and(|s| s.slot.timed_out()),
+                comp.is_some() && self.stamp_slot.timed_out(),
+                sibs.iter().any(|s| s.slot.timed_out()),
+            ],
+            [
+                self.stamp_slot.traversal_running(),
+                sibs.iter().any(|s| s.slot.traversal_running()),
+            ],
+            self.sksm_ctx.as_ref().is_some_and(|c| c.traversal_spared()),
+        )
+    }
+    /// Strictly read-only non-blocking check that this queue is drained and safe for VM idle
+    /// reclaim. Must never mutate state or schedule background teardown so shrinker `count` has
+    /// zero side effects.
     pub(crate) fn idle_for_reclaim(&self) -> bool {
         let Some(g) = self.inner.try_lock() else { return false };
         if !self.fw.is_healthy() || self.fw.stopped()
@@ -1149,28 +1249,78 @@ impl Queue {
                 && g.backlog.iter().all(|b| b.is_empty())
                 && self.fw.tier3_vm_idle_trylock(self.vm.uid());
         }
-        let idle = g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
+        g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
             && g.sksm_render.as_ref().is_none_or(|r| r.is_drained() && r.pool_settled())
             && g.sksm_siblings.iter().all(|s| {
                 s.slot.in_flight() == 0 && s.graph.is_drained() && s.graph.pool_settled()
             })
             && g.render_sibling.as_ref().is_none_or(|s| {
                 s.slot.in_flight() == 0 && s.graph.is_drained() && s.graph.pool_settled()
-            });
-        if idle {
-            let reclaimable = g.sksm_compute.as_ref().is_some_and(|c| c.bulk.is_some())
-                || g.sksm_siblings.iter().any(|s| s.graph.bulk.is_some())
-                || g.sksm_render.as_ref().is_some_and(|r| {
-                    r.bulk.is_some() || r.grown_tvb_state_trylock().unwrap_or(false)
-                })
-                || g.render_sibling.as_ref().is_some_and(|s| {
-                    s.graph.bulk.is_some() || s.graph.grown_tvb_state_trylock().unwrap_or(false)
-                });
-            if reclaimable {
-                self.request_tvb_pressure_shrink();
+            })
+    }
+
+    /// Read-only non-blocking estimate of reclaimable idle SKSM scratch/pool bytes held by this
+    /// queue (bulk scratch, grown pools, mesh storage, grown targets, and TVB extensions).
+    /// Safe for shrinker `count` with zero side effects.
+    pub(crate) fn reclaimable_scratch_bytes_trylock(&self) -> u64 {
+        if self.spec.is_classic()
+            || self.spec.is_tier3()
+            || !self.fw.is_healthy()
+            || self.fw.stopped()
+            || self.fw.is_classic_recovering()
+            || self.fw.is_sleep_paused_or_parked()
+        {
+            return 0;
+        }
+        let Some(g) = self.inner.try_lock() else { return 0 };
+        if g.destroyed
+            || g.closed != Closed::Open
+            || g.kept_any()
+            || self.stamp_slot.in_flight() != 0
+            || self.render_stamp_slot.in_flight() != 0
+        {
+            return 0;
+        }
+        let mut bytes = 0u64;
+        if let Some(sc) = g.sksm_compute.as_deref() {
+            if sc.is_drained()
+                && sc.pool_settled()
+                && !sc.ctx.killed()
+                && sc.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sc.reclaimable_scratch_bytes());
             }
         }
-        idle
+        for sib in g.sksm_siblings.iter() {
+            if sib.slot.in_flight() == 0
+                && sib.graph.is_drained()
+                && sib.graph.pool_settled()
+                && !sib.graph.ctx.killed()
+                && sib.graph.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sib.graph.reclaimable_scratch_bytes());
+            }
+        }
+        if let Some(sr) = g.sksm_render.as_deref() {
+            if sr.is_drained()
+                && sr.pool_settled()
+                && !sr.ctx.killed()
+                && sr.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sr.reclaimable_scratch_bytes());
+            }
+        }
+        if let Some(sib) = g.render_sibling.as_ref() {
+            if sib.slot.in_flight() == 0
+                && sib.graph.is_drained()
+                && sib.graph.pool_settled()
+                && !sib.graph.ctx.killed()
+                && sib.graph.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sib.graph.reclaimable_scratch_bytes());
+            }
+        }
+        bytes
     }
 
     /// Arm the idle shrink delayed work if not already armed.
@@ -1194,12 +1344,21 @@ impl Queue {
         }
         shim::delayed_work_arm(dwork, delay_ms.max(1));
     }
-    pub(super) fn request_tvb_pressure_shrink(&self) {
-        self.tvb_pressure_shrink.store(true, Ordering::Release);
+    /// Non-blocking async trigger to reclaim idle SKSM scratch/bulk/TVB backing on this queue.
+    /// Returns `true` when this call newly armed pressure shrink (`false -> true`). Safe in
+    /// direct reclaim context (atomic flag + workqueue kick only, never waits on firmware).
+    pub(crate) fn try_request_tvb_pressure_shrink(&self) -> bool {
+        if self.tvb_pressure_shrink.swap(true, Ordering::AcqRel) {
+            return false;
+        }
         let dwork =
             self.tvb_idle_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx;
         if !dwork.is_null() {
             shim::delayed_work_mod(dwork, 0);
+            true
+        } else {
+            self.tvb_pressure_shrink.store(false, Ordering::Release);
+            false
         }
     }
     pub(super) fn ledger_pressed(&self) -> bool {
@@ -1473,7 +1632,7 @@ impl Queue {
     /// Gives idle second render graphs back while the open queues want more graphs than there are,
     /// at most `max` of them.
     pub(super) fn reclaim_render_siblings(&self, max: usize) {
-        type Reclaimed = (RenderSibling, Arc<Vm>, Arc<Firmware>);
+        type Reclaimed = (RenderSibling, Arc<Vm>, Arc<Firmware>, SksmReleaseFailure);
         let mut reclaimed: KVec<Reclaimed> =
             KVec::with_capacity(crate::fw::SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL).unwrap_or_default();
         let mut overflow: Option<Reclaimed> = None;
@@ -1516,18 +1675,28 @@ impl Queue {
                             g.forget_live(1, q.render_pairs);
                             g.render_log.clear_pair(1);
                             let sib = g.take_render_sibling();
+                            let failure = sksm_release_failure(
+                                q.spec.is_m5_family(),
+                                [],
+                                sib.as_ref().map(|s| s.slot.timed_out()),
+                                [
+                                    q.stamp_slot.traversal_running(),
+                                    g.sksm_siblings.iter().any(|s| s.slot.traversal_running()),
+                                ],
+                                q.sksm_ctx.as_ref().is_some_and(|c| c.traversal_spared()),
+                            );
                             q.sync_has_sibling_stamps(&g);
-                            Some((sib, q.vm.clone(), q.fw.clone()))
+                            Some((sib, q.vm.clone(), q.fw.clone(), failure))
                         }
                         _ => None,
                     };
-                    let Some((sib, vm, fw)) = taken else {
+                    let Some((sib, vm, fw, failure)) = taken else {
                         i += 1;
                         continue;
                     };
                     owners.swap_remove(i);
                     if let Some(sib) = sib {
-                        if let Err(err) = reclaimed.push_within_capacity((sib, vm, fw)) {
+                        if let Err(err) = reclaimed.push_within_capacity((sib, vm, fw, failure)) {
                             overflow = Some(err.0);
                             break 'outer;
                         }
@@ -1535,14 +1704,18 @@ impl Queue {
                 }
             }
         }
-        if let Some((mut sib, vm, fw)) = overflow {
-            if Self::release_sksm_render_of(&fw, &vm, sib.graph, &sib.slot, &mut sib.claim, false) {
+        if let Some((mut sib, vm, fw, failure)) = overflow {
+            if Self::release_sksm_render_of(
+                &fw, &vm, sib.graph, &sib.slot, &mut sib.claim, failure,
+            ) {
                 vm.note_quarantine();
             }
             sib.slot.drain_retired_timestamps();
         }
-        for (mut sib, vm, fw) in reclaimed {
-            if Self::release_sksm_render_of(&fw, &vm, sib.graph, &sib.slot, &mut sib.claim, false) {
+        for (mut sib, vm, fw, failure) in reclaimed {
+            if Self::release_sksm_render_of(
+                &fw, &vm, sib.graph, &sib.slot, &mut sib.claim, failure,
+            ) {
                 vm.note_quarantine();
             }
             sib.slot.drain_retired_timestamps();
@@ -1550,12 +1723,14 @@ impl Queue {
     }
 
     pub(super) fn release_context(
-        &self, used: bool, failed: bool, drained: impl Fn() -> bool,
+        &self, used: bool, failure: SksmReleaseFailure, drained: impl Fn() -> bool,
         acks_pending: impl Fn(&Firmware) -> bool,
     ) {
         let Some(ctx) = self.sksm_ctx.as_ref() else { return; };
         if used { ctx.note_published(); }
-        if !ctx.published.load(Ordering::Relaxed) || ctx.killed() || failed { return; }
+        if !ctx.published.load(Ordering::Relaxed) || ctx.killed() || failure.compute_fault {
+            return;
+        }
         let mut done = false;
         for _ in 0..10000 {
             if !self.fw.is_healthy() { return; }
@@ -1564,7 +1739,10 @@ impl Queue {
         }
         self.fw.post_channel_error_acks();
         if !done || acks_pending(&self.fw) { return; }
-        ctx.release_scheduler_state((u64::from(self.qid()) + 1) | (1u64 << 62));
+        ctx.set_asid(self.vm.asid());
+        ctx.release_scheduler_state(
+            (u64::from(self.qid()) + 1) | (1u64 << 62), failure.kill_urgent(),
+        );
     }
     pub(super) fn wait_graph_drained(fw: &Firmware, mut is_drained: impl FnMut() -> bool) -> bool {
         if is_drained() { return true; }
@@ -1579,23 +1757,31 @@ impl Queue {
     }
     pub(super) fn release_sksm_compute(
         &self, mut sc: KBox<SksmComputeGraph>, slot: &StampSlot, claim: &mut Option<QuotaClaim>,
-        failed: bool,
+        failure: &mut SksmReleaseFailure,
     ) -> bool {
         let qid = sc.qid;
         let drained = Self::wait_graph_drained(&self.fw, || sc.is_drained() && sc.pool_settled());
-        self.vm.release_sksm_wns_of(slot);
+        if drained || self.fw.stopped() {
+            self.vm.release_sksm_wns_of(slot);
+        } else {
+            self.vm.quarantine_sksm_wns_of(slot, qid);
+        }
         sc.stamp_base = slot.current_stamp();
         self.fw.post_channel_error_acks();
+        failure.compute_fault |= sc.fault_pending(slot.compute_fault());
+        failure.timed_out |= slot.timed_out();
+        let traversal = failure.traversal || (!sc.is_m5 && slot.traversal_running());
         let route = graph_release(
             self.fw.is_healthy(), self.fw.stopped(), drained,
-            self.fw.channel_ack_pending(&[qid], true), sc.ctx.killed(), failed,
-            !sc.is_m5 && slot.traversal_running(),
+            self.fw.channel_ack_pending(&[qid], true), sc.ctx.killed(), failure.compute_fault,
+            traversal,
         );
         let quarantine = match route {
             GraphRelease::Release if !sc.owner_published() => {
                 self.fw.finish_slot(qid);
                 sc.restore_default_pool();
                 sc.unbind_vm(&self.vm);
+                sc.ctx.qids.give_back(qid);
                 self.fw.return_sksm_comp_graph(sc);
                 return false;
             }
@@ -1606,25 +1792,34 @@ impl Queue {
                     sc.reset_for_pool();
                     sc.unbind_vm(&self.vm);
                     drop(sc.ctx.consumed());
+                    sc.ctx.qids.give_back(qid);
                     self.fw.return_sksm_comp_graph(sc);
                     self.fw.release_killed_sched_page(qid);
                     return false;
                 }
-                (true, true)
+                (!traversal || failure.compute_fault, true)
             }
             GraphRelease::Quarantine { kill } => (kill, drained),
             GraphRelease::Free => {
                 self.fw.finish_slot(qid);
                 sc.unbind_vm(&self.vm);
+                sc.ctx.qids.give_back(qid);
                 drop(sc);
                 return false;
             }
         };
         let (kill, log_drained) = quarantine;
+        self.fw.finish_slot_if_idle(qid);
+        if !kill && traversal && !failure.compute_fault {
+            sc.ctx.note_traversal_spared();
+        }
         sc.quarantined_undrained = !log_drained
             || (sc.is_v26b123 && !sc.v26_counters_settled())
             || matches!(route, GraphRelease::Release);
-        sc.kill_cookie = sc.ctx.kill(sc.kill_cookie_seed(), kill, failed);
+        sc.ctx.set_asid(self.vm.asid());
+        sc.kill_cookie = sc.ctx.kill(
+            sc.kill_cookie_seed(), kill, failure.kill_urgent(),
+        );
         sc.kill_acked.store(false, Ordering::Release);
         sc.kill_ack_rgen.store(0, Ordering::Release);
         self.fw.log_sksm_quarantine(
@@ -1635,31 +1830,38 @@ impl Queue {
         sc.pinned_vm = Some(self.vm.clone());
         sc.quarantine_claim = claim.take();
         self.fw.quarantine_sksm_comp_graph(sc);
+        self.fw.kick_held_kills_work();
         true
     }
     pub(super) fn release_sksm_render(
         &self, sr: KBox<SksmRenderGraph>, slot: &StampSlot, claim: &mut Option<QuotaClaim>,
-        failed: bool,
-    ) -> bool { Self::release_sksm_render_of(&self.fw, &self.vm, sr, slot, claim, failed) }
+        failure: SksmReleaseFailure,
+    ) -> bool { Self::release_sksm_render_of(&self.fw, &self.vm, sr, slot, claim, failure) }
     pub(super) fn release_sksm_render_of(
         fw: &Arc<Firmware>, vm: &Arc<Vm>, mut sr: KBox<SksmRenderGraph>, slot: &StampSlot,
-        claim: &mut Option<QuotaClaim>, failed: bool,
+        claim: &mut Option<QuotaClaim>, failure: SksmReleaseFailure,
     ) -> bool {
         let drained = Self::wait_graph_drained(fw, || sr.is_drained() && sr.pool_settled());
         sr.unpublish_tvb();
-        vm.release_sksm_wns_of(slot);
+        fw.clear_j813_last_fragment_qid(sr.fs_qid);
+        if drained || fw.stopped() {
+            vm.release_sksm_wns_of(slot);
+        } else {
+            vm.quarantine_sksm_wns_of(slot, sr.fs_qid);
+        }
         sr.stamp_base = slot.current_stamp();
         let slot_id = sr.slot_id;
         fw.post_channel_error_acks();
         let route = graph_release(
             fw.is_healthy(), fw.stopped(), drained, fw.channel_ack_pending(&sr.qids(), true),
-            sr.ctx.killed(), failed, false,
+            sr.ctx.killed(), failure.compute_fault, failure.traversal,
         );
         let quarantine = match route {
             GraphRelease::Release if !sr.owner_published() => {
                 fw.clear_idle_fl_slot(slot_id);
                 fw.finish_slot(sr.fs_qid);
                 sr.unbind_vm(vm);
+                for qid in sr.qids() { sr.ctx.qids.give_back(qid); }
                 fw.return_sksm_render_graph(slot_id, Some(sr));
                 return false;
             }
@@ -1671,11 +1873,12 @@ impl Queue {
                     sr.unbind_vm(vm);
                     drop(sr.ctx.consumed());
                     let qids = sr.qids();
+                    for qid in qids { sr.ctx.qids.give_back(qid); }
                     fw.return_sksm_render_graph(slot_id, Some(sr));
                     for qid in qids { fw.release_killed_sched_page(qid); }
                     return false;
                 }
-                (true, true)
+                (!failure.traversal || failure.compute_fault, true)
             }
             GraphRelease::Quarantine { kill } => {
                 if let Some(posted_seq) = fw.claim_idle_fl_slot(slot_id) {
@@ -1691,16 +1894,21 @@ impl Queue {
                 fw.clear_idle_fl_slot(slot_id);
                 fw.finish_slot(sr.fs_qid);
                 sr.unbind_vm(vm);
+                for qid in sr.qids() { sr.ctx.qids.give_back(qid); }
                 drop(sr);
                 fw.return_sksm_render_graph(slot_id, None);
                 return false;
             }
         };
         let (kill, log_drained) = quarantine;
+        fw.finish_slot_if_idle(sr.fs_qid);
         sr.quarantined_undrained = !log_drained
             || (sr.is_v26b123 && !sr.v26_counters_settled())
             || matches!(route, GraphRelease::Release);
-        sr.kill_cookie = sr.ctx.kill(sr.kill_cookie_seed(), kill, failed);
+        sr.ctx.set_asid(vm.asid());
+        sr.kill_cookie = sr.ctx.kill(
+            sr.kill_cookie_seed(), kill, failure.kill_urgent() || slot.timed_out(),
+        );
         sr.kill_acked.store(false, Ordering::Release);
         sr.kill_ack_rgen.store(0, Ordering::Release);
         let (d_ta, d_fs) = sr.read_pair_done();
@@ -1713,6 +1921,7 @@ impl Queue {
         sr.pinned_vm = Some(vm.clone());
         sr.quarantine_claim = claim.take().map(QuotaClaim::quarantined);
         fw.quarantine_sksm_render_graph(slot_id, sr);
+        fw.kick_held_kills_work();
         true
     }
     pub(crate) fn destroy(&self) {
@@ -1758,9 +1967,43 @@ impl Queue {
                     fsleep(Delta::from_millis(1));
                 }
             }
-            let failed = sksm_siblings.iter()
-                .any(|s| s.graph.fault_pending(s.slot.compute_fault())) || sksm_comp
-                    .as_deref().is_some_and(|g| g.fault_pending(self.stamp_slot.compute_fault()));
+            let mut sksm_siblings = sksm_siblings;
+            let mut sksm_comp = sksm_comp;
+            let mut rend_sib = rend_sib;
+            let mut sksm_rend = sksm_rend;
+            let mut sticky_fault = false;
+            let mut sticky_timed_out = false;
+            let sample_failure = |sibs: &[ComputeSibling],
+                                  comp: Option<&KBox<SksmComputeGraph>>,
+                                  rsib: Option<&RenderSibling>,
+                                  rend: Option<&KBox<SksmRenderGraph>>,
+                                  sticky_fault: bool,
+                                  sticky_timed_out: bool| {
+                sksm_release_failure(
+                    self.spec.is_m5_family(),
+                    [
+                        sticky_fault,
+                        sibs.iter().any(|s| s.graph.fault_pending(s.slot.compute_fault())),
+                        comp.is_some_and(|g| g.fault_pending(self.stamp_slot.compute_fault())),
+                    ],
+                    [
+                        sticky_timed_out,
+                        sibs.iter().any(|s| s.slot.timed_out()),
+                        comp.is_some() && self.stamp_slot.timed_out(),
+                        rsib.is_some_and(|s| s.slot.timed_out()),
+                        rend.is_some() && self.render_stamp_slot.timed_out(),
+                    ],
+                    [
+                        sibs.iter().any(|s| s.slot.traversal_running()),
+                        comp.is_some() && self.stamp_slot.traversal_running(),
+                    ],
+                    self.sksm_ctx.as_ref().is_some_and(|c| c.traversal_spared()),
+                )
+            };
+            let failure = sample_failure(
+                &sksm_siblings, sksm_comp.as_ref(), rend_sib.as_ref(), sksm_rend.as_ref(),
+                sticky_fault, sticky_timed_out,
+            );
             {
                 let comps = || {
                     Iterator::chain(sksm_siblings.iter().map(|s| &*s.graph), sksm_comp.as_deref())
@@ -1769,7 +2012,7 @@ impl Queue {
                     || Iterator::chain(rend_sib.iter().map(|s| &*s.graph), sksm_rend.as_deref());
                 self.release_context(
                     comps().any(|g| g.owner_published()) || rends().any(|g| g.owner_published()),
-                    failed,
+                    failure,
                     || comps().all(|g| g.is_drained() && g.pool_settled())
                         && rends().all(|g| g.is_drained() && g.pool_settled()),
                     |fw| {
@@ -1778,26 +2021,82 @@ impl Queue {
                     },
                 );
             }
-            for mut sib in sksm_siblings {
+            /* Re-sample before each sequential release: an earlier graph may drain cleanly
+             * (clearing ray traversal) or hit a fault/timeout during its up-to-500 ms wait. */
+            while !sksm_siblings.is_empty() {
+                let mut failure = sample_failure(
+                    &sksm_siblings, sksm_comp.as_ref(), rend_sib.as_ref(), sksm_rend.as_ref(),
+                    sticky_fault, sticky_timed_out,
+                );
+                let Some(mut sib) = sksm_siblings.pop() else { break; };
                 let qid = sib.graph.qid;
-                let kept = self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim, failed);
+                let kept =
+                    self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim, &mut failure);
+                sticky_fault |= failure.compute_fault;
+                sticky_timed_out |= failure.timed_out;
                 sib.slot.drain_retired_timestamps();
                 if !kept { self.fw.free_qid(qid); }
                 quarantined_vm |= kept;
             }
-            if let Some(sc) = sksm_comp {
-                keep_qid_quarantined =
-                    self.release_sksm_compute(sc, &self.stamp_slot, &mut qid_claim, failed);
-                quarantined_vm |= keep_qid_quarantined;
+            if sksm_comp.is_some() {
+                let mut failure = sample_failure(
+                    &sksm_siblings, sksm_comp.as_ref(), rend_sib.as_ref(), sksm_rend.as_ref(),
+                    sticky_fault, sticky_timed_out,
+                );
+                if let Some(sc) = sksm_comp.take() {
+                    keep_qid_quarantined = self.release_sksm_compute(
+                        sc, &self.stamp_slot, &mut qid_claim, &mut failure,
+                    );
+                    sticky_fault |= failure.compute_fault;
+                    sticky_timed_out |= failure.timed_out;
+                    quarantined_vm |= keep_qid_quarantined;
+                }
             }
-            if let Some(mut sib) = rend_sib {
-                quarantined_vm |=
-                    self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim, failed);
-                sib.slot.drain_retired_timestamps();
+            if rend_sib.is_some() {
+                let failure = sample_failure(
+                    &sksm_siblings, sksm_comp.as_ref(), rend_sib.as_ref(), sksm_rend.as_ref(),
+                    sticky_fault, sticky_timed_out,
+                );
+                if let Some(mut sib) = rend_sib.take() {
+                    quarantined_vm |=
+                        self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim, failure);
+                    sticky_timed_out |= failure.timed_out || sib.slot.timed_out();
+                    sib.slot.drain_retired_timestamps();
+                }
             }
-            if let Some(sr) = sksm_rend {
-                quarantined_vm |=
-                    self.release_sksm_render(sr, &self.render_stamp_slot, &mut rend_claim, failed);
+            if sksm_rend.is_some() {
+                let failure = sample_failure(
+                    &sksm_siblings, sksm_comp.as_ref(), rend_sib.as_ref(), sksm_rend.as_ref(),
+                    sticky_fault, sticky_timed_out,
+                );
+                if let Some(sr) = sksm_rend.take() {
+                    quarantined_vm |= self.release_sksm_render(
+                        sr, &self.render_stamp_slot, &mut rend_claim, failure,
+                    );
+                    sticky_timed_out |= failure.timed_out || self.render_stamp_slot.timed_out();
+                }
+            }
+            if let Some(ctx) = self.sksm_ctx.as_ref() {
+                if needs_late_scheduler_release(
+                    self.fw.is_healthy() && !self.fw.stopped(),
+                    ctx.published.load(Ordering::Relaxed),
+                    ctx.killed(),
+                    ctx.poisoned(),
+                    ctx.released(),
+                    quarantined_vm,
+                ) {
+                    let failure = sample_failure(
+                        &sksm_siblings, sksm_comp.as_ref(), rend_sib.as_ref(), sksm_rend.as_ref(),
+                        sticky_fault, sticky_timed_out,
+                    );
+                    ctx.set_asid(self.vm.asid());
+                    ctx.note_qids_released();
+                    ctx.release_scheduler_state(
+                        (u64::from(self.qid()) + 1) | (1u64 << 62),
+                        failure.kill_urgent(),
+                    );
+                }
+                quarantined_vm |= ctx.killed();
             }
         }
         Released { keep_qid: keep_qid_quarantined, quarantined_vm, qid_claim, rend_claim }

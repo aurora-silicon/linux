@@ -462,7 +462,7 @@ const struct ave_fw_layout ave_layout_6070_11_1 = {
 	.process_timeout_us = 46400000,
 	.process_subtype = 0x15,
 	.max_slots = 5,
-	.max_sessions = 1,
+	.max_sessions = AVE_MAX_SESSIONS,
 	.codec_state_bytes = { 0x984, 0x5884 },
 	.h264_inter = true,
 	.rate_control = true,
@@ -894,13 +894,13 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	/*
 	 * T6050 builds 26B123, 26B8125, and 26C5035 speak the same 26A428
 	 * command layout: H.264 and HEVC encode with 26B123 on J716c and
-	 * J714s and 26C5035 on J714s. 26B123 also takes per-frame bit
-	 * rates and forced keyframes.
+	 * J714s and 26C5035 on J714s. 26B123 and 26B8125 also take per-frame
+	 * bit rates and forced keyframes.
 	 */
-	if (crc == AVE_FW_TEXT_CRC_T6050_26B123)
-		return &ave_layout_t6050_26b123;
-	if (crc == AVE_FW_TEXT_CRC_T6050_26C5035 ||
+	if (crc == AVE_FW_TEXT_CRC_T6050_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T6050_26B8125)
+		return &ave_layout_t6050_26b123;
+	if (crc == AVE_FW_TEXT_CRC_T6050_26C5035)
 		return &ave_layout_26a428;
 	if (crc == AVE_FW_TEXT_CRC_T8132_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T8140_26B123 ||
@@ -909,6 +909,7 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	    crc == AVE_FW_TEXT_CRC_T8122_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T6030_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T6031_26B123 ||
+	    crc == AVE_FW_TEXT_CRC_T6020_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T8112_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T8103_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T6000_26B123 ||

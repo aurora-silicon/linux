@@ -215,19 +215,29 @@ pub(crate) fn unanswered<T>(result: &Result<Option<T>>) -> bool {
     }
 }
 
-/// Whether a deep sleep would wait in vain for the enclave's answer to the sleep request, which
-/// is a panic once the request was sent.
-///
-/// Only an enclave that left a request unanswered in this boot (`suspect`) is asked, and only
-/// with a request that it answered at bring-up (`answered_before`). Its answer now decides, so
-/// one that was only late, or lost one service, still sleeps deeply.
-pub(crate) fn silent(
+/// A control NOP only tests the control endpoint. A stuck boot-policy or key-store
+/// request can also prevent SLEEP from completing, even when the NOP succeeds.
+/// Skip every check on a healthy boot. Only rely on a NOP this firmware answered.
+pub(crate) fn silent_service(
     suspect: bool,
     answered_before: bool,
     gate: SleepGate,
-    ask: impl FnOnce() -> bool,
-) -> bool {
-    suspect && answered_before && gate.may_request() && !ask()
+    nop: impl FnOnce() -> bool,
+    pnon_silent: impl FnOnce() -> bool,
+    sks_silent: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    if !suspect || !gate.may_request() {
+        return None;
+    }
+    if answered_before && !nop() {
+        Some("control")
+    } else if pnon_silent() {
+        Some("pnon")
+    } else if sks_silent() {
+        Some("key store")
+    } else {
+        None
+    }
 }
 
 /// The holds a sleep event takes and releases, on [`SepData`].
@@ -515,27 +525,48 @@ mod tests {
     }
 
     #[test]
-    fn only_a_silent_enclave_vetoes_a_deep_sleep() {
-        assert!(silent(true, true, SleepGate::Open, || false));
-        // A late answer, or one service that is gone: the enclave itself answers.
-        assert!(!silent(true, true, SleepGate::Open, || true));
+    fn a_silent_control_endpoint_vetoes_without_more_requests() {
+        let open = SleepGate::Open;
+        let checked = Cell::new(false);
+        let other = || {
+            checked.set(true);
+            false
+        };
+        assert_eq!(silent_service(true, true, open, || false, other, other), Some("control"));
+        assert!(!checked.get());
     }
 
     #[test]
     fn a_healthy_enclave_is_not_even_asked() {
-        let asked = Cell::new(0);
+        let asked = Cell::new(false);
         let ask = || {
-            asked.set(asked.get() + 1);
+            asked.set(true);
             false
         };
-        assert!(!silent(false, true, SleepGate::Open, ask));
-        // This firmware never answered the question, so no answer now means nothing.
-        assert!(!silent(true, false, SleepGate::Open, ask));
-        // Asleep or lost already: the suspend callback decides, as before.
+        assert_eq!(silent_service(false, true, SleepGate::Open, ask, ask, ask), None);
         for gate in [SleepGate::Draining, SleepGate::Told, SleepGate::Lost] {
-            assert!(!silent(true, true, gate, ask));
+            assert_eq!(silent_service(true, true, gate, ask, ask, ask), None);
         }
-        assert_eq!(asked.get(), 0);
+        // This firmware did not answer the NOP at bring-up.
+        assert_eq!(silent_service(true, false, SleepGate::Open, ask, || false, || false), None);
+        assert!(!asked.get());
+    }
+
+    #[test]
+    fn a_nop_does_not_clear_a_silent_pnon() {
+        let open = SleepGate::Open;
+        assert_eq!(silent_service(true, true, open, || true, || true, || false), Some("pnon"));
+        assert_eq!(silent_service(true, false, open, || true, || true, || false), Some("pnon"));
+    }
+
+    #[test]
+    fn a_late_key_store_answer_allows_the_next_deep_sleep() {
+        let wedged = Cell::new(true);
+        let open = SleepGate::Open;
+        let check = || silent_service(true, true, open, || true, || false, || wedged.get());
+        assert_eq!(check(), Some("key store"));
+        wedged.set(false);
+        assert_eq!(check(), None);
     }
 
     #[test]

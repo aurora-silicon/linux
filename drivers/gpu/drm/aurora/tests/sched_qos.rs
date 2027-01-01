@@ -676,6 +676,7 @@ mod suite {
         use queue::{
             can_coalesce_classic_render, may_defer_classic_doorbell as defer,
             resolve_classic_comp_bar, ClassicRenderSubmit, ComputeLog, ComputeMark,
+            CLASSIC_RENDER_COALESCE_MAX_CMDS as WAVE_MAX,
             CLASSIC_RENDER_COALESCE_MAX_RING_ENTRIES as CAP,
         };
         let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
@@ -716,8 +717,8 @@ mod suite {
             );
         }
 
-        // Warm 14-pass chain crossing 256-entry ring wraparound: 2 TX records total, enqueued
-        // on the tail pass while both doorbells remain deferred until unlock.
+        // Warm 14-pass chain from idle crossing 256-entry ring wraparound: zero solo pass-0 wave,
+        // 2 TX records total enqueued on the tail pass while both doorbells defer until unlock.
         let mb_warm = FakeMailbox::new();
         {
             let (mut db, g) = (queue::DoorbellBatch::new(&mb_warm), FakeQueueLock::lock(&mb_warm));
@@ -726,7 +727,7 @@ mod suite {
                 ta_h = (ta_h + 3) & 0xff;
                 fs_h = (fs_h + 2) & 0xff;
                 let next = (pass + 1 < 14).then_some(&rc);
-                let d = defer(true, false, false, next, true);
+                let d = defer(pass > 0, false, false, next, true);
                 let coalesce = d && next.is_some();
                 db.publish_classic_render(
                     mk(fs_h, ta_h, false, 3, 2, (pass + 1) as u64), 1, 0, coalesce, d, false,
@@ -739,6 +740,59 @@ mod suite {
                 mb_warm.rh() => (2, 0),
                 mb_warm.tx_rec(0) => Some((1, 0x1000, (252 + 28) & 0xff, 0x71, false)),
                 mb_warm.tx_rec(1) => Some((0, 0x2000, (250 + 42) & 0xff, 0x70, false))
+            );
+        }
+
+        // Warm 56-pass multi-chunk render stream across a 32-command KICK_BATCH boundary:
+        // splits strictly at WAVE_MAX = 24 (`24 + 24 + 8`), ringing Wave 1 immediately at pass 24,
+        // staying open across chunk boundary 32, ringing Wave 2 at pass 48, and flushing the
+        // 8-pass tail on unlock.
+        eqs!(WAVE_MAX => 24);
+        let mb_wave = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb_wave), FakeQueueLock::lock(&mb_wave));
+            let (mut ta_h, mut fs_h) = (0u16, 0u16);
+            for pass in 0..56usize {
+                ta_h = (ta_h + 1) & 0xff;
+                fs_h = (fs_h + 2) & 0xff;
+                let in_chunk_end = pass == 31 || pass == 55;
+                let drained = pass >= 32;
+                let next = (!in_chunk_end).then_some(&rc);
+                let mid_wave_more = !drained && next.is_none();
+                let d = mid_wave_more || defer(pass > 0, false, false, next, drained);
+                let coalesce = d && (next.is_some() || mid_wave_more);
+                db.publish_classic_render(
+                    mk(fs_h, ta_h, false, 1, 2, (pass + 1) as u64), 1, 0, coalesce, d, false,
+                );
+                if pass == 22 {
+                    eqs!(mb_wave.tx_len.get() => 0, mb_wave.rh() => (0, 1));
+                    checks!(db.has_classic_render_pending());
+                } else if pass == 23 {
+                    // Wave 1 (24 passes) emitted and rung immediately.
+                    eqs!(mb_wave.tx_len.get() => 2, mb_wave.rh() => (2, 0));
+                    checks!(!db.has_classic_render_pending());
+                } else if pass == 31 {
+                    // Wave 2 stays open across chunk boundary 32 with 8 passes buffered.
+                    eqs!(mb_wave.tx_len.get() => 2, mb_wave.rh() => (2, 1));
+                    checks!(db.has_classic_render_pending());
+                } else if pass == 47 {
+                    // Wave 2 (24 passes) emitted and rung immediately.
+                    eqs!(mb_wave.tx_len.get() => 4, mb_wave.rh() => (4, 0));
+                    checks!(!db.has_classic_render_pending());
+                }
+            }
+            // Tail Wave 3 (8 passes) enqueued on pass 55, doorbells deferred until unlock.
+            eqs!(mb_wave.tx_len.get() => 6, mb_wave.rh() => (4, 1));
+            queue::unlock_then_ring(g, &mut db);
+            eqs!(
+                mb_wave.tx_len.get() => 6,
+                mb_wave.rh() => (6, 0),
+                mb_wave.tx_rec(0) => Some((1, 0x1000, 48, 0x71, false)),
+                mb_wave.tx_rec(1) => Some((0, 0x2000, 24, 0x70, false)),
+                mb_wave.tx_rec(2) => Some((1, 0x1000, 96, 0x71, false)),
+                mb_wave.tx_rec(3) => Some((0, 0x2000, 48, 0x70, false)),
+                mb_wave.tx_rec(4) => Some((1, 0x1000, 112, 0x71, false)),
+                mb_wave.tx_rec(5) => Some((0, 0x2000, 56, 0x70, false))
             );
         }
 
@@ -1118,6 +1172,157 @@ mod suite {
         assert!(det.wanted(last_now));
         assert!(det.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS - 1));
         assert!(!det.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS));
+    }
+
+    #[test]
+    fn test_feed_detector_turnaround_busy_share_gate() {
+        const HZ: u64 = 24_000_000;
+        const US: u64 = HZ / 1_000_000;
+
+        /*
+         * 1. Light 60 Hz scrolling/compositor bursts (~270 and ~540 permille):
+         * must stay off without falsely marking the GPU as bound.
+         */
+        let light = fw::FeedDetector::new_gated(HZ);
+        let mut t = 1_000_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..30 {
+            for _ in 0..5 {
+                light.note(6, t, t + 900 * US, now);
+                t += 1_000 * US;
+                now += 1_000_000;
+            }
+            assert!(!light.wanted(now));
+            assert!(!light.bound(now));
+            t += 11_700 * US;
+            now += 11_700_000;
+        }
+
+        let scroll = fw::FeedDetector::new_gated(HZ);
+        let mut t = 1_000_000u64;
+        let mut now = 1_500_000_000u64;
+        for _ in 0..30 {
+            for _ in 0..10 {
+                scroll.note(7, t, t + 900 * US, now);
+                t += 1_000 * US;
+                now += 1_000_000;
+            }
+            assert!(!scroll.wanted(now));
+            assert!(!scroll.bound(now));
+            t += 6_700 * US;
+            now += 6_700_000;
+        }
+
+        /*
+         * 2. Heavy continuous turnaround-exposed workload (~900 permille):
+         * engages once busy share reaches 600 permille and holds across rollovers.
+         */
+        let heavy = fw::FeedDetector::new_gated(HZ);
+        let mut t = 1_000_000u64;
+        let mut now = 2_000_000_000u64;
+        for step in 0..600u32 {
+            heavy.note(9, t, t + 900 * US, now);
+            if step >= 145 {
+                assert!(heavy.wanted(now));
+            }
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
+        let last_heavy = now - 1_000_000;
+        assert!(heavy.wanted(last_heavy));
+        assert!(!heavy.wanted(last_heavy + fw::FeedDetector::FEED_LINGER_NS));
+
+        /* After 100 ms idle, a 12 ms scroll burst must not re-trigger turnaround_exposed. */
+        t += 100_000 * US;
+        now += 100_000_000;
+        for _ in 0..12 {
+            heavy.note(9, t, t + 900 * US, now);
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
+        assert!(!heavy.wanted(now));
+
+        /*
+         * 3. Genuine refill_bound (50% busy, idle*4 >= busy) still engages
+         * immediately after 8 ms without waiting for a 200 ms busy window.
+         */
+        let refill = fw::FeedDetector::new_gated(HZ);
+        let mut t = 1_000_000u64;
+        let mut now = 3_000_000_000u64;
+        for _ in 0..20 {
+            refill.note(11, t, t + 300 * US, now);
+            t += 600 * US;
+            now += 600_000;
+        }
+        assert!(refill.wanted(now - 600_000));
+
+        /*
+         * 4. Uncapped ~69 fps CPU-limited game (12 x 900 us passes at 1 ms
+         * spacing + 2.4 ms CPU gap, ~750 permille) still engages turnaround
+         * boost and lingers across the CPU gap.
+         */
+        let cpu_limited = fw::FeedDetector::new_gated(HZ);
+        let mut t = 1_000_000u64;
+        let mut now = 4_000_000_000u64;
+        for frame in 0..25u32 {
+            for _ in 0..12 {
+                cpu_limited.note(13, t, t + 900 * US, now);
+                t += 1_000 * US;
+                now += 1_000_000;
+            }
+            let frame_end = now - 1_000_000;
+            if frame >= 15 {
+                assert!(cpu_limited.wanted(frame_end));
+                assert!(cpu_limited.wanted(frame_end + 2_400_000));
+            }
+            t += 2_400 * US;
+            now += 2_400_000;
+        }
+
+        /*
+         * 5. 25 ms shader-compile hitch at 85% duty must re-engage promptly
+         * once work resumes instead of staying off for 100-300 ms.
+         */
+        let hitch = fw::FeedDetector::new_gated(HZ);
+        let mut t = 1_000_000u64;
+        let mut now = 5_000_000_000u64;
+        for step in 0..400u32 {
+            hitch.note(15, t, t + 850 * US, now);
+            if step >= 160 {
+                assert!(hitch.wanted(now));
+            }
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
+        t += 25_000 * US;
+        now += 25_000_000;
+        for _ in 0..10 {
+            hitch.note(15, t, t + 850 * US, now);
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
+        assert!(hitch.wanted(now - 1_000_000));
+
+        /*
+         * 6. Hysteresis around 600 permille: an active detector dipping to
+         * ~500 permille holds boost cleanly through turnaround passes without
+         * thrashing (cold ~540 permille suppression is covered in case 1).
+         */
+        let hold = fw::FeedDetector::new_gated(HZ);
+        let mut t = 1_000_000u64;
+        let mut now = 6_000_000_000u64;
+        for _ in 0..200 {
+            hold.note(17, t, t + 500 * US, now);
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
+        assert!(hold.wanted(now - 1_000_000));
+        for _ in 0..100 {
+            hold.note(17, t, t + 900 * US, now);
+            assert!(hold.wanted(now));
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
     }
 
     #[test]

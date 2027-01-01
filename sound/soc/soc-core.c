@@ -539,6 +539,7 @@ int snd_soc_suspend(struct device *dev)
 
 		snd_pcm_suspend_all(rtd->pcm);
 	}
+	dpcm_suspend_prepared(card);
 
 	snd_soc_card_suspend_pre(card);
 
@@ -679,10 +680,16 @@ static void soc_resume_init(struct snd_soc_card *card)
 	/* deferred resume work */
 	INIT_WORK(&card->deferred_resume_work, soc_resume_deferred);
 }
+
+static void soc_resume_flush(struct snd_soc_card *card)
+{
+	flush_work(&card->deferred_resume_work);
+}
 #else
 #define snd_soc_suspend NULL
 #define snd_soc_resume NULL
 static inline void soc_resume_init(struct snd_soc_card *card) { }
+static inline void soc_resume_flush(struct snd_soc_card *card) { }
 #endif
 
 struct of_phandle_args *snd_soc_copy_dai_args(struct device *dev,
@@ -1675,6 +1682,9 @@ static void snd_soc_unbind_card(struct snd_soc_card *card)
 {
 	if (snd_soc_card_is_instantiated(card)) {
 		card->instantiated = false;
+
+		/* It walks the components and resumes them: let it finish first */
+		soc_resume_flush(card);
 
 		snd_soc_remove_device_links(card);
 

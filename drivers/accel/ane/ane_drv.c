@@ -317,10 +317,12 @@ static int ane_bo_dart_map(struct ane_device *ane, struct ane_bo *bo)
 		return 0;
 	if (!bo->mm)
 		return -EINVAL;
-	if (WARN_ON_ONCE(ane_dart_scratch_in(ane, bo->mm)))
-		return -EBUSY;
 
 	mutex_lock(&ane->iommu_lock);
+	if (WARN_ON_ONCE(ane_dart_scratch_in(ane, bo->mm))) {
+		mutex_unlock(&ane->iommu_lock);
+		return -EBUSY;
+	}
 	if (READ_ONCE(map_batch))
 		err = ane_iommu_map_batch(ane, bo, bo->prot);
 	else
@@ -376,9 +378,13 @@ static void ane_iommu_unmap_pages(struct ane_device *ane, struct ane_bo *bo)
 
 	list_del_init(&bo->node);
 	ane_bo_dart_unmap(ane, bo);
-	/* ane_gem_free_object() preserves a range that holds a drain page. */
-	WARN_ON_ONCE(ane_dart_scratch_in(ane, mm));
 	mutex_lock(&ane->iommu_lock);
+	/*
+	 * ane_gem_free_object() preserves a range that holds a drain page;
+	 * driver removal tears down remaining live BOs once quiescent.
+	 */
+	if (!ane->removed)
+		WARN_ON_ONCE(ane_dart_scratch_in(ane, mm));
 	drm_mm_remove_node(mm);
 	bo->mm = NULL;
 	bo->iova = 0;
@@ -501,7 +507,7 @@ EXPORT_SYMBOL_IF_KUNIT(ane_release_preserved_pages);
 void ane_reclaim_preserved(struct ane_device *ane)
 {
 	struct ane_preserved *p, *tmp;
-	unsigned long count = 0;
+	unsigned long count = 0, retained = 0;
 
 	lockdep_assert_held(&ane->engine_lock);
 	ane_dart_release_scratch(ane, ane->scratch, ane->scratch_pages);
@@ -509,9 +515,16 @@ void ane_reclaim_preserved(struct ane_device *ane)
 
 	list_for_each_entry_safe(p, tmp, &ane->preserved_list, list) {
 		u64 iova = p->mm->start;
+		bool retain_mm;
 
 		mutex_lock(&ane->iommu_lock);
-		/* Its drain pages went with the scratch release above. */
+		/*
+		 * Drain pages usually went with the scratch release above,
+		 * except when a short unmap or failed TLB invalidation
+		 * retained a host-backed scratch IOVA fail-closed. Keep the
+		 * drm_mm node reserved in that case so no later BO_INIT can
+		 * allocate the retained range.
+		 */
 		for (u32 i = 0; p->mapped && i < p->npages; i++) {
 			size_t unmapped;
 
@@ -523,20 +536,48 @@ void ane_reclaim_preserved(struct ane_device *ane)
 					"preserved unmap short at %#llx: %zu\n",
 					iova + ((u64)i << ane->shift), unmapped);
 		}
-		drm_mm_remove_node(p->mm);
+		retain_mm = ane_dart_scratch_in(ane, p->mm);
+		if (!retain_mm)
+			drm_mm_remove_node(p->mm);
 		mutex_unlock(&ane->iommu_lock);
 
-		kfree(p->mm);
+		if (retain_mm) {
+			retained++;
+		} else {
+			kfree(p->mm);
+			count++;
+		}
 		ane_release_preserved_pages(p->pages, p->npages);
 		list_del(&p->list);
 		kfree(p);
-		count++;
 	}
 	if (count)
 		dev_info(ane->dev,
 			 "reclaimed %lu wedge-preserved mapping(s) after quiesce\n",
 			 count);
+	if (retained)
+		dev_warn(ane->dev,
+			 "retained %lu preserved IOVA range(s) with failed scratch teardown\n",
+			 retained);
 }
+EXPORT_SYMBOL_IF_KUNIT(ane_reclaim_preserved);
+
+VISIBLE_IF_KUNIT void ane_mm_release_retained(struct ane_device *ane)
+{
+	struct drm_mm_node *node, *next;
+
+	lockdep_assert_held(&ane->engine_lock);
+	mutex_lock(&ane->iommu_lock);
+	drm_mm_for_each_node_safe(node, next, &ane->mm) {
+		if (node->color != ANE_MM_SCRATCH &&
+		    node->color != ANE_MM_PRESERVED)
+			continue;
+		drm_mm_remove_node(node);
+		kfree(node);
+	}
+	mutex_unlock(&ane->iommu_lock);
+}
+EXPORT_SYMBOL_IF_KUNIT(ane_mm_release_retained);
 
 static vm_fault_t ane_gem_vm_fault(struct vm_fault *vmf)
 {
@@ -575,13 +616,18 @@ static void ane_gem_free_object(struct drm_gem_object *gem)
 
 	mutex_lock(&ane->engine_lock);
 	if (bo->mm) {
+		bool has_scratch;
+
+		mutex_lock(&ane->iommu_lock);
+		has_scratch = ane_dart_scratch_in(ane, bo->mm);
+		mutex_unlock(&ane->iommu_lock);
 		/*
 		 * A drain page in the range of a BO that is not in the DART
-		 * stays until the recovery that follows the wedge, and the
-		 * range must stay reserved until then.
+		 * stays until the recovery that follows the wedge (or
+		 * permanently if its unmap or TLB invalidation failed), and
+		 * the range must stay reserved until then.
 		 */
-		if ((atomic_read(&ane->wedged) && bo->mapped) ||
-		    ane_dart_scratch_in(ane, bo->mm)) {
+		if ((atomic_read(&ane->wedged) && bo->mapped) || has_scratch) {
 			/* Fail closed: keep the mapping and the pages so no
 			 * IOVA is torn down or page reused underneath active
 			 * DMA. The range's node stays reserved and tracked
@@ -1552,6 +1598,7 @@ static void ane_platform_remove(struct platform_device *pdev)
 	ane_reclaim_preserved(ane);
 	list_for_each_entry_safe(bo, tmp, &ane->bo_list, node)
 		ane_iommu_unmap_pages(ane, bo);
+	ane_mm_release_retained(ane);
 	drm_mm_takedown(&ane->mm);
 
 	ane_detach_genpd(ane);

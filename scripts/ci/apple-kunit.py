@@ -5,7 +5,7 @@
   apple-kunit.py plan [--full] [--files FILE | --suites 'A B']   matrix JSON
   apple-kunit.py run SUITE...   run suites in order in one build dir
 
-plan reads the changed files from FILE (one per line) or `git diff HEAD^1 HEAD`
+plan reads the changed files from FILE (one path per LF/CRLF line) or `git diff HEAD^1 HEAD`
 (a PR's merge commit). A suite runs when the change touches its paths. A header
 no table entry names selects the suites whose sources include it, or the smoke
 set when none or more than four do. Other shared code (Kconfig, Makefile, rust/,
@@ -221,22 +221,26 @@ def match(path, pats):
 @functools.cache
 def mentioned_headers():
     """Suite -> every header name its own sources mention, read once per run."""
-    tree = subprocess.run(['git', 'ls-files', '*.[ch]', '*.rs'], check=True, capture_output=True,
-                          text=True).stdout.split()
-    names = {}
+    tree = subprocess.run(['git', 'ls-files', '-z', '*.[ch]', '*.rs'], check=True, capture_output=True,
+                          text=True, errors='surrogateescape').stdout.split('\0')
     suites = {s[0]: [p for p in s[3] if not p.startswith(('include/', 'rust/'))] for s in SUITES}
     # The workflow checks out no sources: add those of the suites, in one fetch.
     sparse = subprocess.run(['git', 'config', '--type=bool', 'core.sparseCheckout'], capture_output=True, text=True)
     if sparse.stdout.strip() == 'true':
         dirs = {p.rpartition('/')[0] for own in suites.values() for p in own}
         subprocess.run(['git', 'sparse-checkout', 'add', *sorted(dirs)], check=True, stdout=sys.stderr)
-    for s, own in suites.items():
-        found = set()
-        for f in (f for f in tree if match(f, own)):
-            with open(f, errors='replace') as fh:
-                found.update(re.findall(r'[\w./+-]+\.h', fh.read()))
-        names[s] = '\n'.join(sorted(found))
-    return names
+    names = {s: set() for s in suites}
+    # Shared source directories feed several suites. Read and scan each
+    # matching source once, then give its header names to every owner.
+    for f in tree:
+        owners = [s for s, own in suites.items() if f and match(f, own)]
+        if not owners:
+            continue
+        with open(f, errors='replace') as fh:
+            found = re.findall(r'[\w./+-]+\.h', fh.read())
+        for s in owners:
+            names[s].update(found)
+    return {s: '\n'.join(sorted(found)) for s, found in names.items()}
 
 
 def includers(header):
@@ -306,13 +310,34 @@ def print_kernel_log(path, head=2000, tail=1000):
     print('::endgroup::', flush=True)
 
 
-def counted_errors(path):
-    """kunit.py exits with 0 if it only counted errors, such as a missing result line. -> what is wrong, or ''."""
+def check_results(path):
+    """kunit.py exits with 0 on parser errors and when every test is skipped. -> what is wrong, or ''."""
     if not os.path.exists(path):
         return 'kunit.py exited with 0 but wrote no results'
-    with open(path) as fh:
-        errors = json.load(fh)['misc']['errors']
-    return f'kunit.py exited with 0 but counted errors: {errors}. Look for [ERROR] in its output' if errors else ''
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        return f'kunit.py exited with 0 but wrote unreadable results: {exc}'
+    misc = data.get('misc') if isinstance(data, dict) else None
+    if not isinstance(misc, dict):
+        return 'kunit.py exited with 0 but results JSON is missing misc counts'
+    counts = {k: misc.get(k, 0) for k in ('tests', 'passed', 'failed', 'crashed', 'skipped', 'errors')}
+    if any(type(v) is not int or v < 0 for v in counts.values()):
+        return f'kunit.py exited with 0 but wrote invalid misc counts: {misc}'
+    errors, failed, crashed = counts['errors'], counts['failed'], counts['crashed']
+    tests, passed, skipped = counts['tests'], counts['passed'], counts['skipped']
+    if errors:
+        return f'kunit.py exited with 0 but counted errors: {errors}. Look for [ERROR] in its output'
+    if failed or crashed:
+        return f'kunit.py exited with 0 but reported failed={failed}, crashed={crashed}'
+    if not tests:
+        return 'kunit.py exited with 0 but ran 0 tests'
+    if not passed:
+        if skipped:
+            return f'kunit.py exited with 0 but all {skipped} test(s) were skipped (0 passed)'
+        return f'kunit.py exited with 0 but passed 0 of {tests} test(s)'
+    return ''
 
 
 def run(names, build_dir, jobs):
@@ -337,7 +362,7 @@ def run(names, build_dir, jobs):
         env = {**os.environ, 'TMPDIR': '/tmp'} if '--arch=um' in opts else None
         t = time.monotonic()
         rc = subprocess.run(cmd, env=env).returncode
-        why = f'kunit.py exited with {rc}' if rc else counted_errors(results)
+        why = f'kunit.py exited with {rc}' if rc else check_results(results)
         rows.append(f'| {n} | {"FAIL" if why else "pass"} | {time.monotonic() - t:.0f} s |')
         print('::endgroup::', flush=True)
         if why:
@@ -369,12 +394,19 @@ def main(argv):
         print(json.dumps(matrix([n for n in BY_NAME if n in names], full), separators=(',', ':')))
         return 0
     if '--files' in argv:
-        files = open(argv[argv.index('--files') + 1]).read().split()
+        files = []
+        with open(argv[argv.index('--files') + 1], errors='surrogateescape', newline='\n') as fh:
+            for line in fh:
+                path = line.removesuffix('\r\n') if line.endswith('\r\n') else line.removesuffix('\n')
+                if path:
+                    files.append(path)
     elif full:
         files = []
     else:
-        files = subprocess.run(['git', 'diff', '--name-only', '--no-renames', 'HEAD^1', 'HEAD'],
-                               check=True, capture_output=True, text=True).stdout.split()
+        changed = subprocess.run(['git', 'diff', '--name-only', '-z', '--no-renames', 'HEAD^1', 'HEAD'],
+                                 check=True, capture_output=True)
+        # Do not translate CR or CRLF inside a Git path.
+        files = [os.fsdecode(f) for f in changed.stdout.split(b'\0') if f]
     if any(match(f, SELF) for f in files):
         missed = untriggered()
         if missed:

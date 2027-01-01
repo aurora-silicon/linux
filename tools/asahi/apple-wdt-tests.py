@@ -528,6 +528,12 @@ static void writel(u32 val, volatile void *addr)
 	writel_relaxed(val, addr);
 }
 
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+static bool irqs_disabled(void) { return false; }
+static void udelay(unsigned int us) { assert(!"unexpected managed watchdog delay"); }
+static bool apple_sleep_managed_ans(void) { return false; }
+static bool apple_sleep_managed_owner(void) { return false; }
 static void mdelay(unsigned int ms)
 {
 	mdelay_total_ms += ms;
@@ -1620,6 +1626,16 @@ def main():
 
     source = show(args.old_ref, DRIVER)
     body = extract_body(source)
+    if 'apple_wdt_managed(' in body:
+        header = show(args.old_ref, 'include/linux/soc/apple/sleep-ans.h')
+        steps = header[header.index('enum apple_managed_wd_step {'):]
+        body = steps[:steps.index(';', steps.index('typedef int (*apple_managed_wd_fn)')) + 1] + """
+static int apple_sleep_managed_wd_register(void *data, apple_managed_wd_fn fn)
+{
+    assert(!"unexpected managed watchdog registration");
+    return -EINVAL;
+}
+""" + body
     if args.old_ref:
         t6050_part = '#define SKIP_T6050_SLEEP_HELPERS 1\n'
     else:
