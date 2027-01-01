@@ -8329,7 +8329,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	 * for that display may never complete, and the power-off waits behind
 	 * it on the queue's firmware. Its watchdog retires it
 	 * (iomfb_present_lost()). The same goes for the fixed HDMI output,
-	 * where no unplug is counted but HPD is low. Any other power-off stops
+	 * where HPD is low and the unplug is counted below. Any other power-off stops
 	 * the watchdog, as the display that is still there completes its
 	 * present.
 	 */
@@ -8468,6 +8468,9 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 		}
 	} else if (dcp->hdmi_hpd) {
 		if (!dcp_fixed_hdmi_hpd_level(dcp)) {
+			/* Presents begun before this are the going display's. */
+			scoped_guard(mutex, &dcp->hpd_mutex)
+				WRITE_ONCE(dcp->typec_unplugs, dcp->typec_unplugs + 1);
 			disconnected_hpd_event(dcp->connector);
 			dcp_dptx_disconnect(dcp, 0);
 			/* The unplug timer may have found this CRTC still driving HDMI. */
