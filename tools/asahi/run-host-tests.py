@@ -107,7 +107,9 @@ def command(args):
 
 
 args = sys.argv[1:]
-if command(args) not in READ_ONLY or any(a == '--stdin' or a.startswith('--batch') for a in args):
+# git diff --no-index accepts a bare '-' for an input from stdin. Like
+# --stdin and --batch, that stream cannot be replayed safely.
+if command(args) not in READ_ONLY or any(a in ('-', '--stdin') or a.startswith('--batch') for a in args):
     os.execv(REAL, [REAL] + args)
 for attempt in range(len(DELAYS) + 1):
     if attempt:

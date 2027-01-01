@@ -295,6 +295,54 @@ def run_cases(mod):
     assert not mod.is_kill(1, 'Traceback (most recent call last):\n' + kill_text), 'traceback must be rejected'
 
 
+def run_git_retry_cases(mod):
+    with tempfile.TemporaryDirectory(prefix='run-host-tests-git-') as td:
+        work = Path(td)
+        git = shutil.which('git')
+        assert git, 'git required by host tests'
+        wrapper = mod.git_retry(work, real=git) / 'git'
+        source = work / 'source'
+        source.write_bytes(b'same\n')
+        # A bare '-' in git diff --no-index reads stdin. The wrapper
+        # must preserve the direct command's output and status in both
+        # directions, for equal and unequal input.
+        for operands in ((str(source), '-'), ('-', str(source))):
+            args = ['diff', '--no-index', '--', *operands]
+            for data, expected in ((b'same\n', 0), (b'different\n', 1)):
+                direct = subprocess.run([git, *args], input=data, capture_output=True, cwd=work)
+                wrapped = subprocess.run([str(wrapper), *args], input=data, capture_output=True, cwd=work)
+                assert direct.returncode == expected
+                assert (wrapped.returncode, wrapped.stdout, wrapped.stderr) == (
+                    direct.returncode, direct.stdout, direct.stderr), (operands, data, wrapped)
+
+        # Ordinary replayable reads must still retry a transient failure.
+        # Use a stand-in Git and zero delays; this never contacts a remote.
+        state = work / 'attempts'
+        fake = work / 'fake-git'
+        fake.write_text(f'''#!{sys.executable}
+from pathlib import Path
+import sys
+p = Path({str(state)!r})
+n = int(p.read_text()) if p.exists() else 0
+p.write_text(str(n + 1))
+if not n:
+    print("RPC failed", file=sys.stderr)
+    sys.exit(128)
+print("object data")
+''')
+        fake.chmod(0o755)
+        original = mod.GIT_RETRY
+        try:
+            mod.GIT_RETRY = original.replace('DELAYS = (10, 30, 60)', 'DELAYS = (0, 0, 0)')
+            retry = mod.git_retry(work / 'retry', real=str(fake)) / 'git'
+            result = subprocess.run([str(retry), 'show', 'some-commit'], capture_output=True, cwd=work)
+        finally:
+            mod.GIT_RETRY = original
+        assert result.returncode == 0 and result.stdout == b'object data\n', result
+        assert state.read_text() == '2'
+        assert b'git-retry: git show failed on a transport error' in result.stderr
+
+
 def run_subprocess_cases(mod):
     with tempfile.TemporaryDirectory(prefix='run-host-tests-unit-') as td:
         work = Path(td)
@@ -435,6 +483,7 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     mod = load_runner()
     run_cases(mod)
+    run_git_retry_cases(mod)
     run_subprocess_cases(mod)
     print('PASS: run-host-tests mutation kill classification checks passed')
     return 0
