@@ -158,6 +158,11 @@
 #define PCIEC_INTR2AXI_CTRL		0x00080
 #define   PCIEC_INTR2AXI_ENABLE		BIT(0)
 
+#define APPLE_PCIE_AXI2AF_EN0		0x104
+#define APPLE_PCIE_AXI2AF_EN1		0x108
+#define   APPLE_PCIE_AXI2AF_EN_BIT	BIT(0)
+#define APPLE_PCIE_AXI2AF_MIN_SIZE	(APPLE_PCIE_AXI2AF_EN1 + sizeof(u32))
+
 /* T602x (M2-pro and co) */
 #define PORT_T602X_MSIADDR	0x016c
 #define PORT_T602X_MSIADDR_HI	0x0170
@@ -288,6 +293,12 @@ struct hw_info {
 	 * capabilities match their boot snapshot.
 	 */
 	bool s2r_keep_l1_2;
+	/*
+	 * Arm AXI2AF idle fabric gating (+0x104/+0x108 bit 0) at host probe
+	 * before enumerating root ports so hardware auto-PM on ps_apcie_sys_gp
+	 * can clock-gate on cold boot prior to the first deep sleep.
+	 */
+	bool arm_axi2af_on_probe;
 };
 
 struct apple_pcie_pd {
