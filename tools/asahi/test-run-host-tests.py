@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Unit tests for mutation kill classification in tools/asahi/run-host-tests.py."""
+import contextlib
 import importlib.util
+import io
 import resource
 import shlex
 import shutil
@@ -10,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 
 def load_runner():
@@ -479,12 +483,49 @@ def run_subprocess_cases(mod):
             assert not mod.is_kill(comp.returncode, comp.stdout), f'rustc const assert accepted as kill:\n{comp.stdout}'
 
 
+def run_progress_case(mod):
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        seen = work / 'fast-reported'
+        # The first subprocess cannot finish normally until the second result
+        # has been printed. Its deadline bounds the negative control.
+        slow = ('from pathlib import Path; import sys, time\n'
+                f'path = Path({str(seen)!r})\n'
+                'deadline = time.monotonic() + 5\n'
+                'while not path.exists() and time.monotonic() < deadline:\n'
+                '    time.sleep(0.01)\n'
+                'sys.exit(2 if path.exists() else 7)\n')
+        jobs = [(name, [sys.executable, '-I', '-c', code], work, mod.PASS, work / name, {})
+                for name, code in [('slow', slow), ('fast', 'raise SystemExit(1)')]]
+
+        class Progress(io.StringIO):
+            def write(self, text):
+                if text.startswith('FAIL fast ('):
+                    seen.touch()
+                return super().write(text)
+
+        output = Progress()
+        args = SimpleNamespace(conf=work / 'conf', dtc=work / 'dtc', only=None, jobs=2, timeout=10)
+        with (mock.patch.object(mod, 'jobs', return_value=jobs),
+              mock.patch.object(mod, 'git_retry', return_value=None),
+              contextlib.redirect_stdout(output)):
+            failed = mod.run_all(args, work)
+        text = output.getvalue()
+        assert text.index('FAIL fast (') < text.index('FAIL slow ('), text
+        assert [label for label, _ in failed] == ['slow', 'fast'], failed
+        assert (work / 'slow/log').read_text().endswith('exit: 2\n')
+        assert (work / 'fast/log').read_text().endswith('exit: 1\n')
+        assert text.index('=== slow: last lines') < text.index('=== fast: last lines'), text
+        assert '0/2 passed' in text, text
+
+
 def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     mod = load_runner()
     run_cases(mod)
     run_git_retry_cases(mod)
     run_subprocess_cases(mod)
+    run_progress_case(mod)
     print('PASS: run-host-tests mutation kill classification checks passed')
     return 0
 

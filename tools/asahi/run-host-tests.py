@@ -2916,10 +2916,15 @@ def run_all(args, work):
     failed = []
     start = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        for label, ok, why, took, log in pool.map(lambda j: run(j, args.timeout, git_dir), todo):
+        pending = {pool.submit(run, j, args.timeout, git_dir): i for i, j in enumerate(todo)}
+        # A slow suite is often submitted first. Report other results as soon as
+        # they finish, but keep the final failure details in submission order.
+        for future in concurrent.futures.as_completed(pending):
+            label, ok, why, took, log = future.result()
             print(f'{"ok" if ok else "FAIL"} {label} ({took:.1f}s){"" if ok else ": " + why}', flush=True)
             if not ok:
-                failed.append((label, log))
+                failed.append((pending[future], label, log))
+    failed = [(label, log) for _, label, log in sorted(failed)]
     print(f'{len(todo) - len(failed)}/{len(todo)} passed in {time.monotonic() - start:.0f}s')
     for label, log in failed:
         text = log.read_text(errors='replace').splitlines()
