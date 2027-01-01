@@ -1402,6 +1402,8 @@ static void avd_hevc_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 		bank->busy = false;
 	}
 	buf->bank = 0;
+	buf->grey_chroma_offset = 0;
+	buf->grey_chroma_10bit = false;
 
 	/* 4:0:0 has no chroma to decode; the picture is grey. */
 	if (monochrome && result == VB2_BUF_STATE_DONE) {
@@ -1681,6 +1683,7 @@ int avd_hevc_kunit_compute_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 	return ret;
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_hevc_kunit_compute_tiles);
+
 int avd_hevc_kunit_monochrome_done(bool monochrome,
 				   enum avd_image_fmt image_fmt,
 				   u32 bytesperline, u32 height,
@@ -1710,6 +1713,8 @@ int avd_hevc_kunit_monochrome_done(bool monochrome,
 	hevc_ctx->bank[1].busy = true;
 	hevc_ctx->bank[1].monochrome = monochrome;
 	dst->bank = 2;
+	dst->grey_chroma_offset = *grey_offset;
+	dst->grey_chroma_10bit = *grey_10bit;
 
 	avd_hevc_done(ctx, NULL, &dst->base.vb, result);
 

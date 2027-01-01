@@ -1064,19 +1064,36 @@ int main(void) {
   assert(avd_hevc_pick_bank(&ctx,&dst[hc.nbanks])==-EBUSY);
   /* Completion selects CAPTURE's saved bank, not the current builder. */
   hc.bank[0].monochrome=true;
-  ctx.image_fmt=AVD_IMG_FMT_420_8BIT;
-  dst[0].grey_chroma_offset=0;dst[0].grey_chroma_10bit=true;
+  ctx.image_fmt=AVD_IMG_FMT_420_10BIT;
+  dst[0].grey_chroma_offset=0;dst[0].grey_chroma_10bit=false;
   avd_hevc_done(&ctx,NULL,&dst[0].base.vb,VB2_BUF_STATE_DONE);
   assert(!hc.bank[0].busy&&!hc.bank[0].monochrome&&!dst[0].bank);
-  assert(dst[0].grey_chroma_offset==192U*128U&&!dst[0].grey_chroma_10bit);
+  assert(dst[0].grey_chroma_offset==192U*128U&&dst[0].grey_chroma_10bit);
   for(unsigned int n=1;n<hc.nbanks;n++)assert(hc.bank[n].busy);
+  /* Reusing a held CAPTURE buffer for 4:2:0 must clear stale grey fill. */
+  assert(!avd_hevc_pick_bank(&ctx,&dst[0])&&hc.b==&hc.bank[0]);
+  hc.bank[0].monochrome=false;
+  avd_hevc_done(&ctx,NULL,&dst[0].base.vb,VB2_BUF_STATE_DONE);
+  assert(!hc.bank[0].busy&&!hc.bank[0].monochrome&&!dst[0].bank);
+  assert(!dst[0].grey_chroma_offset&&!dst[0].grey_chroma_10bit);
+  /* 8-bit monochrome fill, then ERROR clears pre-seeded grey fill. */
   assert(!avd_hevc_pick_bank(&ctx,&dst[0])&&hc.b==&hc.bank[0]);
   hc.bank[0].monochrome=true;
-  dst[0].grey_chroma_offset=0;
+  ctx.image_fmt=AVD_IMG_FMT_420_8BIT;
+  dst[0].grey_chroma_10bit=true;
+  avd_hevc_done(&ctx,NULL,&dst[0].base.vb,VB2_BUF_STATE_DONE);
+  assert(dst[0].grey_chroma_offset==192U*128U&&!dst[0].grey_chroma_10bit);
+  assert(!avd_hevc_pick_bank(&ctx,&dst[0])&&hc.b==&hc.bank[0]);
+  hc.bank[0].monochrome=true;
+  dst[0].grey_chroma_10bit=true;
   for(unsigned int n=hc.nbanks;n>0;n--)
    avd_hevc_done(&ctx,NULL,&dst[n-1].base.vb,VB2_BUF_STATE_ERROR);
-  assert(!dst[0].grey_chroma_offset);
+  assert(!dst[0].grey_chroma_offset&&!dst[0].grey_chroma_10bit);
   for(unsigned int n=0;n<hc.nbanks;n++)assert(!hc.bank[n].busy&&!hc.bank[n].monochrome&&!dst[n].bank);
+  /* Error before bank pick (bank==0) must also clear stale grey fill. */
+  dst[0].grey_chroma_offset=192U*128U;dst[0].grey_chroma_10bit=true;
+  avd_hevc_done(&ctx,NULL,&dst[0].base.vb,VB2_BUF_STATE_ERROR);
+  assert(!dst[0].grey_chroma_offset&&!dst[0].grey_chroma_10bit);
  }
  assert(!jiffies && !vp_completed && !completed && !reset_requested);
  puts("PASS: production HEVC pool-sized banks, old firmware/legacy fallback, exhaustion, saved-bank PP, monochrome fill and error retirement");

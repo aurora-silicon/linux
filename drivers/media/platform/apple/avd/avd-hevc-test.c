@@ -816,7 +816,7 @@ static void avd_hevc_dblk_inst_test(struct kunit *test)
 
 static void avd_hevc_monochrome_done_test(struct kunit *test)
 {
-	size_t grey_offset = 1;
+	size_t grey_offset = 0;
 	bool grey_10bit = true, busy = true, mono = true;
 
 	/* 8-bit 4:0:0 DONE schedules neutral NV12 chroma fill and clears bank. */
@@ -849,21 +849,29 @@ static void avd_hevc_monochrome_done_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, busy);
 	KUNIT_EXPECT_FALSE(test, mono);
 
-	/* Failed 4:0:0 picture must not schedule chroma fill. */
+	/* Failed 4:0:0 picture must clear pre-seeded grey chroma state. */
+	grey_offset = (size_t)384 * 128;
+	grey_10bit = true;
 	KUNIT_ASSERT_EQ(test,
 			avd_hevc_kunit_monochrome_done(true,
-						       AVD_IMG_FMT_420_8BIT,
-						       192, 128,
+						       AVD_IMG_FMT_420_10BIT,
+						       384, 128,
 						       VB2_BUF_STATE_ERROR,
 						       &grey_offset,
 						       &grey_10bit,
 						       &busy, &mono),
 			0);
 	KUNIT_EXPECT_EQ(test, grey_offset, (size_t)0);
+	KUNIT_EXPECT_FALSE(test, grey_10bit);
 	KUNIT_EXPECT_FALSE(test, busy);
 	KUNIT_EXPECT_FALSE(test, mono);
 
-	/* Non-monochrome 4:2:0 DONE must leave grey_chroma_offset untouched. */
+	/*
+	 * Non-monochrome 4:2:0 DONE on a held CAPTURE buffer must clear stale
+	 * grey chroma fill state left by a prior 4:0:0 slice.
+	 */
+	grey_offset = (size_t)384 * 128;
+	grey_10bit = true;
 	KUNIT_ASSERT_EQ(test,
 			avd_hevc_kunit_monochrome_done(false,
 						       AVD_IMG_FMT_420_8BIT,
@@ -874,6 +882,24 @@ static void avd_hevc_monochrome_done_test(struct kunit *test)
 						       &busy, &mono),
 			0);
 	KUNIT_EXPECT_EQ(test, grey_offset, (size_t)0);
+	KUNIT_EXPECT_FALSE(test, grey_10bit);
+	KUNIT_EXPECT_FALSE(test, busy);
+	KUNIT_EXPECT_FALSE(test, mono);
+
+	/* Non-monochrome 4:2:0 ERROR must also clear pre-seeded grey state. */
+	grey_offset = (size_t)192 * 128;
+	grey_10bit = true;
+	KUNIT_ASSERT_EQ(test,
+			avd_hevc_kunit_monochrome_done(false,
+						       AVD_IMG_FMT_420_8BIT,
+						       192, 128,
+						       VB2_BUF_STATE_ERROR,
+						       &grey_offset,
+						       &grey_10bit,
+						       &busy, &mono),
+			0);
+	KUNIT_EXPECT_EQ(test, grey_offset, (size_t)0);
+	KUNIT_EXPECT_FALSE(test, grey_10bit);
 	KUNIT_EXPECT_FALSE(test, busy);
 	KUNIT_EXPECT_FALSE(test, mono);
 }
