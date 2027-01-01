@@ -216,6 +216,7 @@ void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if);
 void brcmf_bus_allow_reset_work(struct brcmf_bus *bus_if);
 void brcmf_bus_setup_begin(struct brcmf_bus *bus_if);
 void brcmf_bus_setup_end(struct brcmf_bus *bus_if);
+bool brcmf_bus_retry_reset(struct brcmf_bus *bus_if);
 
 /*
  * callback wrappers

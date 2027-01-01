@@ -1401,6 +1401,7 @@ What:		/sys/.../events/in_accel_raw_mag_value
 What:		/sys/.../events/in_accel_x_raw_mag_rising_value
 What:		/sys/.../events/in_accel_y_raw_mag_rising_value
 What:		/sys/.../events/in_accel_z_raw_mag_rising_value
+What:		/sys/.../events/in_accel_x&y&z_mag_falling_value
 KernelVersion:	2.6.37
 Contact:	linux-iio@vger.kernel.org
 Description:

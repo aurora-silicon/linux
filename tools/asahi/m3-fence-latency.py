@@ -8,6 +8,7 @@ import re
 import sys
 
 milestones = {}
+ambiguous_milestones = set()
 packets = collections.defaultdict(list)
 fences = []
 invalid = collections.Counter()
@@ -17,7 +18,9 @@ for line in open(sys.argv[1]):
         key = (fields['vm'], fields['publication_tick'])
         if key in milestones:
             invalid['duplicate_milestone'] += 1
-        milestones[key] = fields
+            ambiguous_milestones.add(key)
+        else:
+            milestones[key] = fields
     elif 'M3_BATCH_PACKET ' in line:
         packets[(fields['vm'], fields['packet'])].append((fields['publication_tick'], fields['command']))
     elif 'M3_PACKET_FENCE ' in line:
@@ -33,12 +36,21 @@ for f in sorted(fences, key=lambda f: f['signal_before_tick']):
         continue
     linked = packets.get((f['vm'], f['packet']), [])
     # Pointer reuse is disambiguated by the completed fence's physical counter.
-    candidates = [(tick, command) for tick, command in linked if previous < tick <= f['signal_before_tick'] and command == f['commands'] - 1]
+    candidates = {tick for tick, command in linked if previous < tick <= f['signal_before_tick'] and command == f['commands'] - 1}
     if not candidates:
         invalid['missing_final_command'] += 1
         continue
-    final_tick, _ = max(candidates)
-    batch = milestones.get((f['vm'], final_tick))
+    # Two distinct publications for this final command cannot both name
+    # this fence. Do not make a latency sample from an arbitrary choice.
+    if len(candidates) != 1:
+        invalid['ambiguous_final_command'] += 1
+        continue
+    final_tick = next(iter(candidates))
+    key = (f['vm'], final_tick)
+    if key in ambiguous_milestones:
+        invalid['ambiguous_milestone'] += 1
+        continue
+    batch = milestones.get(key)
     if not batch or batch['mixed'] or batch['render_end_tick'] <= 0:
         invalid['missing_or_non_render_end'] += 1
         continue

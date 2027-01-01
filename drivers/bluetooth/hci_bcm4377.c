@@ -691,7 +691,7 @@ struct bcm4377_data {
 	bool unquiesce_pending;
 	/* Firmware booted and RTI reached state 2; skip BAR2 reads in IRQ. */
 	bool running;
-	/* Runtime PM state for pci_d3_sleep chips (BCM4388+). */
+	/* Runtime PM state for pci_d3_sleep chips. */
 	bool rpm_enabled;
 	bool rpm_suspended;
 	bool hci_rpm_held;
@@ -3317,6 +3317,7 @@ static int bcm4377_parse_otp(struct bcm4377_data *bcm4377)
 	return ret;
 }
 
+/* 0 or a negative errno: a positive PCIBIOS code from probe would count as success. */
 static int bcm4377_init_cfg(struct bcm4377_data *bcm4377)
 {
 	int ret;
@@ -3326,44 +3327,45 @@ static int bcm4377_init_cfg(struct bcm4377_data *bcm4377)
 				     BCM4377_PCIECFG_BAR0_WINDOW1,
 				     bcm4377->hw->bar0_window1);
 	if (ret)
-		return ret;
+		return pcibios_err_to_errno(ret);
 
 	ret = pci_write_config_dword(bcm4377->pdev,
 				     BCM4377_PCIECFG_BAR0_WINDOW2,
 				     bcm4377->hw->bar0_window2);
 	if (ret)
-		return ret;
+		return pcibios_err_to_errno(ret);
 
 	ret = pci_write_config_dword(
 		bcm4377->pdev, BCM4377_PCIECFG_BAR0_CORE2_WINDOW1,
 		BCM4377_PCIECFG_BAR0_CORE2_WINDOW1_DEFAULT);
 	if (ret)
-		return ret;
+		return pcibios_err_to_errno(ret);
 
 	if (bcm4377->hw->has_bar0_core2_window2) {
 		ret = pci_write_config_dword(bcm4377->pdev,
 					     BCM4377_PCIECFG_BAR0_CORE2_WINDOW2,
 					     bcm4377->hw->bar0_core2_window2);
 		if (ret)
-			return ret;
+			return pcibios_err_to_errno(ret);
 	}
 
 	ret = pci_write_config_dword(bcm4377->pdev, BCM4377_PCIECFG_BAR2_WINDOW,
 				     BCM4377_PCIECFG_BAR2_WINDOW_DEFAULT);
 	if (ret)
-		return ret;
+		return pcibios_err_to_errno(ret);
 
 	ret = pci_read_config_dword(bcm4377->pdev,
 				    BCM4377_PCIECFG_SUBSYSTEM_CTRL, &ctrl);
 	if (ret)
-		return ret;
+		return pcibios_err_to_errno(ret);
 
 	if (bcm4377->hw->clear_pciecfg_subsystem_ctrl_bit19)
 		ctrl &= ~BIT(19);
 	ctrl |= BIT(16);
 
-	return pci_write_config_dword(bcm4377->pdev,
-				      BCM4377_PCIECFG_SUBSYSTEM_CTRL, ctrl);
+	ret = pci_write_config_dword(bcm4377->pdev,
+				     BCM4377_PCIECFG_SUBSYSTEM_CTRL, ctrl);
+	return pcibios_err_to_errno(ret);
 }
 
 static int bcm4377_probe_dmi(struct bcm4377_data *bcm4377)
@@ -4723,6 +4725,7 @@ static const struct bcm4377_hw bcm4377_hw_variants[] = {
 		 */
 		.recover_resume_timeout = true,
 		.supports_periph_sleep = true,
+		.pci_d3_sleep = true,
 		.send_calibration = bcm4378_send_calibration,
 		.send_ptb = bcm4378_send_ptb,
 	},
@@ -4740,6 +4743,7 @@ static const struct bcm4377_hw bcm4377_hw_variants[] = {
 		.broken_le_coded = true,
 		.broken_le_ext_adv_report_phy = true,
 		.supports_periph_sleep = true,
+		.pci_d3_sleep = true,
 		.send_calibration = bcm4387_send_calibration,
 		.send_ptb = bcm4378_send_ptb,
 	},

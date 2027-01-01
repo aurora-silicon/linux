@@ -157,6 +157,8 @@ int dcp_register_typec_routes(struct apple_dcp *dcp);
 void dcp_sleep_hold_phys(struct apple_dcp *dcp);
 void dcp_typec_route_park(struct apple_dcp *dcp);
 void dcp_typec_route_unpark(struct apple_dcp *dcp);
+void dcp_typec_off_unplug_suspend(struct apple_dcp *dcp, bool cancel);
+void dcp_typec_off_unplug_resume(struct apple_dcp *dcp);
 int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2]);
 int dcp_fabric_hdmi_sleep_release(struct apple_dcp *dcp, s64 ms[2]);
 int dcp_fabric_sleep_withdraw(struct apple_dcp *dcp, s64 ms[2]);
@@ -186,8 +188,9 @@ void dcp_fabric_pmp_start(struct apple_dcp *dcp);
 int dcp_pmp_entry_request(const struct device_node *entry, bool on);
 #endif
 void dcp_fabric_hdmi_resume(struct apple_dcp *dcp);
+void dcp_hdmi_replay_plug(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_reinit(struct apple_dcp *dcp, const char *why);
-void dcp_fabric_hdmi_retry(struct apple_dcp *dcp);
+int dcp_fabric_hdmi_retry(struct apple_dcp *dcp);
 void dcp_dp2hdmi_record_edge(struct apple_dcp *dcp);
 bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_converter_sleep_off(struct apple_dcp *dcp);
@@ -205,7 +208,5 @@ int dcp_ext_idle_wake(struct apple_dcp *dcp);
 void dcp_ext_idle_kick(struct apple_dcp *dcp);
 bool dcp_is_external_h17p(const struct apple_dcp *dcp);
 bool dcp_is_retained_external(struct apple_dcp *dcp);
-
-int dcp_typec_test_link(struct platform_device *pdev, bool enabled);
 
 #endif /* __APPLE_DCP_FABRIC_H__ */

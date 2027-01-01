@@ -450,9 +450,12 @@
 		status = "disabled";
 	};
 
+	/*
+	 * Aura fills all three ranges in this order and U-Boot needs the
+	 * nvmmu name to load the kernel. Linux can use nvme for both.
+	 */
 	nvme: nvme@40000 {
-		compatible = "apple,t8132-nvme-ans2",
-			     "apple,t8103-nvme-ans2";
+		compatible = "apple,t8132-nvme-ans2";
 		reg = <0x0 0x40000 0x0 0x40000>,
 		      <0x0 0x80000 0x0 0x40000>,
 		      <0x0 0xc0000 0x0 0x4000>;

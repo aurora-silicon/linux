@@ -13,6 +13,7 @@
 #include "t6001-aurora.dtsi"
 #include "t600x-j314-j316.dtsi"
 #include "t600x-j314-j316-aurora.dtsi"
+#include "t600x-pcie-power.dtsi"
 #include "t6000-j314-j316-sleep.dtsi"
 
 / {

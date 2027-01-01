@@ -1,0 +1,696 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Electrical sensors from the J716s SMC key inventory (macsmc-hwmon/keys).
+ *
+ * With two cores busy in one cluster at a time, P1b, R0b and P0b followed
+ * M0, M1 and P respectively. R4b, S4b, Rbb and Sbb drew more current
+ * when streaming through memory than when updating a cache-sized array
+ * on the same cores. The labels identify the load, not an exclusive supply.
+ */
+
+&smc_hwmon {
+	voltage-VDM2 {
+		apple,key-id = "VDM2";
+		label = "SMC VDM2";
+	};
+
+	voltage-VDMA {
+		apple,key-id = "VDMA";
+		label = "SMC VDMA";
+	};
+
+	voltage-VDMM {
+		apple,key-id = "VDMM";
+		label = "SMC VDMM";
+	};
+
+	voltage-VP0R {
+		apple,key-id = "VP0R";
+		label = "SMC VP0R";
+	};
+
+	voltage-VP0b {
+		apple,key-id = "VP0b";
+		label = "CPU P VP0b";
+	};
+
+	voltage-VP1b {
+		apple,key-id = "VP1b";
+		label = "CPU M0 VP1b";
+	};
+
+	voltage-VP1l {
+		apple,key-id = "VP1l";
+		label = "SMC VP1l";
+	};
+
+	voltage-VP2b {
+		apple,key-id = "VP2b";
+		label = "SMC VP2b";
+	};
+
+	voltage-VP3b {
+		apple,key-id = "VP3b";
+		label = "SMC VP3b";
+	};
+
+	voltage-VP4b {
+		apple,key-id = "VP4b";
+		label = "SMC VP4b";
+	};
+
+	voltage-VP5l {
+		apple,key-id = "VP5l";
+		label = "SMC VP5l";
+	};
+
+	voltage-VP7b {
+		apple,key-id = "VP7b";
+		label = "SMC VP7b";
+	};
+
+	voltage-VP7l {
+		apple,key-id = "VP7l";
+		label = "SMC VP7l";
+	};
+
+	voltage-VP9b {
+		apple,key-id = "VP9b";
+		label = "SMC VP9b";
+	};
+
+	voltage-VP9l {
+		apple,key-id = "VP9l";
+		label = "SMC VP9l";
+	};
+
+	voltage-VPal {
+		apple,key-id = "VPal";
+		label = "SMC VPal";
+	};
+
+	voltage-VPbb {
+		apple,key-id = "VPbb";
+		label = "SMC VPbb";
+	};
+
+	voltage-VPdb {
+		apple,key-id = "VPdb";
+		label = "SMC VPdb";
+	};
+
+	voltage-VPeb {
+		apple,key-id = "VPeb";
+		label = "SMC VPeb";
+	};
+
+	voltage-VPkl {
+		apple,key-id = "VPkl";
+		label = "SMC VPkl";
+	};
+
+	voltage-VR0b {
+		apple,key-id = "VR0b";
+		label = "CPU M1 VR0b";
+	};
+
+	voltage-VR1b {
+		apple,key-id = "VR1b";
+		label = "SMC VR1b";
+	};
+
+	voltage-VR2b {
+		apple,key-id = "VR2b";
+		label = "SMC VR2b";
+	};
+
+	voltage-VR3b {
+		apple,key-id = "VR3b";
+		label = "SMC VR3b";
+	};
+
+	voltage-VR3l {
+		apple,key-id = "VR3l";
+		label = "SMC VR3l";
+	};
+
+	voltage-VR4b {
+		apple,key-id = "VR4b";
+		label = "Memory VR4b";
+	};
+
+	voltage-VR7b {
+		apple,key-id = "VR7b";
+		label = "SMC VR7b";
+	};
+
+	voltage-VR8l {
+		apple,key-id = "VR8l";
+		label = "SMC VR8l";
+	};
+
+	voltage-VR9b {
+		apple,key-id = "VR9b";
+		label = "SMC VR9b";
+	};
+
+	voltage-VR9l {
+		apple,key-id = "VR9l";
+		label = "SMC VR9l";
+	};
+
+	voltage-VRal {
+		apple,key-id = "VRal";
+		label = "SMC VRal";
+	};
+
+	voltage-VRbb {
+		apple,key-id = "VRbb";
+		label = "Memory VRbb";
+	};
+
+	voltage-VRdb {
+		apple,key-id = "VRdb";
+		label = "SMC VRdb";
+	};
+
+	voltage-VReb {
+		apple,key-id = "VReb";
+		label = "SMC VReb";
+	};
+
+	voltage-VS0b {
+		apple,key-id = "VS0b";
+		label = "SMC VS0b";
+	};
+
+	voltage-VS1b {
+		apple,key-id = "VS1b";
+		label = "SMC VS1b";
+	};
+
+	voltage-VS2b {
+		apple,key-id = "VS2b";
+		label = "SMC VS2b";
+	};
+
+	voltage-VS3b {
+		apple,key-id = "VS3b";
+		label = "SMC VS3b";
+	};
+
+	voltage-VS4b {
+		apple,key-id = "VS4b";
+		label = "Memory VS4b";
+	};
+
+	voltage-VS7b {
+		apple,key-id = "VS7b";
+		label = "SMC VS7b";
+	};
+
+	voltage-VS7l {
+		apple,key-id = "VS7l";
+		label = "SMC VS7l";
+	};
+
+	voltage-VS9b {
+		apple,key-id = "VS9b";
+		label = "SMC VS9b";
+	};
+
+	voltage-VS9l {
+		apple,key-id = "VS9l";
+		label = "SMC VS9l";
+	};
+
+	voltage-VSal {
+		apple,key-id = "VSal";
+		label = "SMC VSal";
+	};
+
+	voltage-VSbb {
+		apple,key-id = "VSbb";
+		label = "Memory VSbb";
+	};
+
+	voltage-VSbl {
+		apple,key-id = "VSbl";
+		label = "SMC VSbl";
+	};
+
+	voltage-VSdb {
+		apple,key-id = "VSdb";
+		label = "SMC VSdb";
+	};
+
+	voltage-VSdl {
+		apple,key-id = "VSdl";
+		label = "SMC VSdl";
+	};
+
+	voltage-VSeb {
+		apple,key-id = "VSeb";
+		label = "SMC VSeb";
+	};
+
+	voltage-Vb0f {
+		apple,key-id = "Vb0f";
+		label = "SMC Vb0f";
+	};
+
+	voltage-Vb1f {
+		apple,key-id = "Vb1f";
+		label = "SMC Vb1f";
+	};
+
+	current-I3F2 {
+		apple,key-id = "I3F2";
+		label = "SMC I3F2";
+	};
+
+	current-I5SR {
+		apple,key-id = "I5SR";
+		label = "SMC I5SR";
+	};
+
+	current-IDBC {
+		apple,key-id = "IDBC";
+		label = "SMC IDBC";
+	};
+
+	current-IDBR {
+		apple,key-id = "IDBR";
+		label = "SMC IDBR";
+	};
+
+	current-IH0R {
+		apple,key-id = "IH0R";
+		label = "SMC IH0R";
+	};
+
+	current-IHCR {
+		apple,key-id = "IHCR";
+		label = "SMC IHCR";
+	};
+
+	current-IIDR {
+		apple,key-id = "IIDR";
+		label = "SMC IIDR";
+	};
+
+	current-IMVR {
+		apple,key-id = "IMVR";
+		label = "SMC IMVR";
+	};
+
+	current-IP0b {
+		apple,key-id = "IP0b";
+		label = "CPU P IP0b";
+	};
+
+	current-IP1b {
+		apple,key-id = "IP1b";
+		label = "CPU M0 IP1b";
+	};
+
+	current-IP2b {
+		apple,key-id = "IP2b";
+		label = "SMC IP2b";
+	};
+
+	current-IP4b {
+		apple,key-id = "IP4b";
+		label = "SMC IP4b";
+	};
+
+	current-IP7b {
+		apple,key-id = "IP7b";
+		label = "SMC IP7b";
+	};
+
+	current-IP7l {
+		apple,key-id = "IP7l";
+		label = "SMC IP7l";
+	};
+
+	current-IP9b {
+		apple,key-id = "IP9b";
+		label = "SMC IP9b";
+	};
+
+	current-IPBR {
+		apple,key-id = "IPBR";
+		label = "SMC IPBR";
+	};
+
+	current-IPMC {
+		apple,key-id = "IPMC";
+		label = "SMC IPMC";
+	};
+
+	current-IPSC {
+		apple,key-id = "IPSC";
+		label = "SMC IPSC";
+	};
+
+	current-IPbb {
+		apple,key-id = "IPbb";
+		label = "SMC IPbb";
+	};
+
+	current-IPkl {
+		apple,key-id = "IPkl";
+		label = "SMC IPkl";
+	};
+
+	current-IR0b {
+		apple,key-id = "IR0b";
+		label = "CPU M1 IR0b";
+	};
+
+	current-IR1b {
+		apple,key-id = "IR1b";
+		label = "SMC IR1b";
+	};
+
+	current-IR2b {
+		apple,key-id = "IR2b";
+		label = "SMC IR2b";
+	};
+
+	current-IR3l {
+		apple,key-id = "IR3l";
+		label = "SMC IR3l";
+	};
+
+	current-IR4b {
+		apple,key-id = "IR4b";
+		label = "Memory IR4b";
+	};
+
+	current-IR7b {
+		apple,key-id = "IR7b";
+		label = "SMC IR7b";
+	};
+
+	current-IR8l {
+		apple,key-id = "IR8l";
+		label = "SMC IR8l";
+	};
+
+	current-IR9b {
+		apple,key-id = "IR9b";
+		label = "SMC IR9b";
+	};
+
+	current-IRbb {
+		apple,key-id = "IRbb";
+		label = "Memory IRbb";
+	};
+
+	current-IRdb {
+		apple,key-id = "IRdb";
+		label = "SMC IRdb";
+	};
+
+	current-IS0b {
+		apple,key-id = "IS0b";
+		label = "SMC IS0b";
+	};
+
+	current-IS1b {
+		apple,key-id = "IS1b";
+		label = "SMC IS1b";
+	};
+
+	current-IS2b {
+		apple,key-id = "IS2b";
+		label = "SMC IS2b";
+	};
+
+	current-IS4b {
+		apple,key-id = "IS4b";
+		label = "Memory IS4b";
+	};
+
+	current-IS7b {
+		apple,key-id = "IS7b";
+		label = "SMC IS7b";
+	};
+
+	current-IS9b {
+		apple,key-id = "IS9b";
+		label = "SMC IS9b";
+	};
+
+	current-ISbb {
+		apple,key-id = "ISbb";
+		label = "Memory ISbb";
+	};
+
+	current-Ib0f {
+		apple,key-id = "Ib0f";
+		label = "SMC Ib0f";
+	};
+
+	current-Ib8f {
+		apple,key-id = "Ib8f";
+		label = "SMC Ib8f";
+	};
+
+	power-P3F2 {
+		apple,key-id = "P3F2";
+		label = "SMC P3F2";
+	};
+
+	power-P5SR {
+		apple,key-id = "P5SR";
+		label = "SMC P5SR";
+	};
+
+	power-PCMC {
+		apple,key-id = "PCMC";
+		label = "SMC PCMC";
+	};
+
+	power-PDBC {
+		apple,key-id = "PDBC";
+		label = "SMC PDBC";
+	};
+
+	power-PDBR {
+		apple,key-id = "PDBR";
+		label = "SMC PDBR";
+	};
+
+	power-PFLR {
+		apple,key-id = "PFLR";
+		label = "SMC PFLR";
+	};
+
+	power-PH0R {
+		apple,key-id = "PH0R";
+		label = "SMC PH0R";
+	};
+
+	power-PHCR {
+		apple,key-id = "PHCR";
+		label = "SMC PHCR";
+	};
+
+	power-PHPM {
+		apple,key-id = "PHPM";
+		label = "SMC PHPM";
+	};
+
+	power-PIDR {
+		apple,key-id = "PIDR";
+		label = "SMC PIDR";
+	};
+
+	power-PN00 {
+		apple,key-id = "PN00";
+		label = "SMC PN00";
+	};
+
+	power-PP0b {
+		apple,key-id = "PP0b";
+		label = "CPU P PP0b";
+	};
+
+	power-PP1b {
+		apple,key-id = "PP1b";
+		label = "CPU M0 PP1b";
+	};
+
+	power-PP2b {
+		apple,key-id = "PP2b";
+		label = "SMC PP2b";
+	};
+
+	power-PP4b {
+		apple,key-id = "PP4b";
+		label = "SMC PP4b";
+	};
+
+	power-PP7b {
+		apple,key-id = "PP7b";
+		label = "SMC PP7b";
+	};
+
+	power-PP7l {
+		apple,key-id = "PP7l";
+		label = "SMC PP7l";
+	};
+
+	power-PP9b {
+		apple,key-id = "PP9b";
+		label = "SMC PP9b";
+	};
+
+	power-PPBR {
+		apple,key-id = "PPBR";
+		label = "SMC PPBR";
+	};
+
+	power-PPMC {
+		apple,key-id = "PPMC";
+		label = "SMC PPMC";
+	};
+
+	power-PPSC {
+		apple,key-id = "PPSC";
+		label = "SMC PPSC";
+	};
+
+	power-PPSM {
+		apple,key-id = "PPSM";
+		label = "SMC PPSM";
+	};
+
+	power-PPbb {
+		apple,key-id = "PPbb";
+		label = "SMC PPbb";
+	};
+
+	power-PPdb {
+		apple,key-id = "PPdb";
+		label = "SMC PPdb";
+	};
+
+	power-PPkl {
+		apple,key-id = "PPkl";
+		label = "SMC PPkl";
+	};
+
+	power-PR0b {
+		apple,key-id = "PR0b";
+		label = "CPU M1 PR0b";
+	};
+
+	power-PR1b {
+		apple,key-id = "PR1b";
+		label = "SMC PR1b";
+	};
+
+	power-PR2b {
+		apple,key-id = "PR2b";
+		label = "SMC PR2b";
+	};
+
+	power-PR3b {
+		apple,key-id = "PR3b";
+		label = "SMC PR3b";
+	};
+
+	power-PR3l {
+		apple,key-id = "PR3l";
+		label = "SMC PR3l";
+	};
+
+	power-PR4b {
+		apple,key-id = "PR4b";
+		label = "Memory PR4b";
+	};
+
+	power-PR7b {
+		apple,key-id = "PR7b";
+		label = "SMC PR7b";
+	};
+
+	power-PR8l {
+		apple,key-id = "PR8l";
+		label = "SMC PR8l";
+	};
+
+	power-PR9b {
+		apple,key-id = "PR9b";
+		label = "SMC PR9b";
+	};
+
+	power-PRbb {
+		apple,key-id = "PRbb";
+		label = "Memory PRbb";
+	};
+
+	power-PRdb {
+		apple,key-id = "PRdb";
+		label = "SMC PRdb";
+	};
+
+	power-PReb {
+		apple,key-id = "PReb";
+		label = "SMC PReb";
+	};
+
+	power-PS0b {
+		apple,key-id = "PS0b";
+		label = "SMC PS0b";
+	};
+
+	power-PS1b {
+		apple,key-id = "PS1b";
+		label = "SMC PS1b";
+	};
+
+	power-PS2b {
+		apple,key-id = "PS2b";
+		label = "SMC PS2b";
+	};
+
+	power-PS3b {
+		apple,key-id = "PS3b";
+		label = "SMC PS3b";
+	};
+
+	power-PS4b {
+		apple,key-id = "PS4b";
+		label = "Memory PS4b";
+	};
+
+	power-PS7b {
+		apple,key-id = "PS7b";
+		label = "SMC PS7b";
+	};
+
+	power-PS9b {
+		apple,key-id = "PS9b";
+		label = "SMC PS9b";
+	};
+
+	power-PSbb {
+		apple,key-id = "PSbb";
+		label = "Memory PSbb";
+	};
+
+	power-PTHS {
+		apple,key-id = "PTHS";
+		label = "SMC PTHS";
+	};
+
+	power-Pb0f {
+		apple,key-id = "Pb0f";
+		label = "SMC Pb0f";
+	};
+};

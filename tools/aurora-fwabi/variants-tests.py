@@ -98,6 +98,28 @@ def main():
     assert 'clusters' in cpus(full, [2, 2])
     assert 'cpu-map' in cpus(full, [2, 2, 2], range(5))
 
+    # Only a disabled inventory can be present without a matching sleep profile.
+    disabled = ('/sleep-controller@1000', {'status': b'disabled\0'})
+    assert var.sleep_controller([disabled]) is None
+    assert var.sleep_controller([('/sleep-controller', {})]) == {}
+    for status in (b'okay\0', b'ok\0'):
+        props = {'status': status}
+        assert var.sleep_controller([disabled, ('/sleep-controller@2000', props)]) == props
+
+    # The same header also has two 18-core profiles. Match by compatible,
+    # never the first or largest CPU count in the file.
+    drv = var.Drivers(var.ROOT)
+    dual = {'compatible': b'apple,t6050-ultra-sleep\0'}
+    single = {'compatible': b'apple,t6050-max-sleep\0apple,t6050-sleep\0'}
+    for part in facts['socs']['t6050-ultra']['boards']['j775d']:
+        assert drv.sleep('t6050-ultra', part, dual) is None
+        assert 'at most 18' in drv.sleep('t6050-ultra', part, single)
+    ordered = {'compatible': dual['compatible'] + single['compatible']}
+    assert drv.sleep('t6050-ultra', {'cpu': [36]}, ordered) is None
+    assert 'at most 36' in drv.sleep('t6050-ultra', {'cpu': [37]}, dual)
+    assert drv.sleep('t6050', {'cpu': [18]}, single) is None
+    assert drv.sleep('t6050', {'cpu': [18]}, {})
+
     # aura needs a stack for every CPU
     ultra = facts['socs']['t6050-ultra']['boards']['j775d'][1]
     with tempfile.TemporaryDirectory() as tmp:
