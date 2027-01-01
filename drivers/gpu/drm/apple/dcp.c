@@ -18817,7 +18817,7 @@ static void dcp_hib_quiesce(struct apple_dcp *dcp)
 	memset(&dcp->ch_oobcb, 0, sizeof(dcp->ch_oobcb));
 	memset(&dcp->ch_async, 0, sizeof(dcp->ch_async));
 	memset(&dcp->ch_oobasync, 0, sizeof(dcp->ch_oobasync));
-	kfree(dcp->chunks.data);
+	kvfree(dcp->chunks.data);
 	memset(&dcp->chunks, 0, sizeof(dcp->chunks));
 
 	/* Start over as from probe: clear the surfaces on the first swap. */

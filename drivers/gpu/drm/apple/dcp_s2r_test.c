@@ -1489,7 +1489,12 @@ static void dcp_hib_13_5_test_hws(struct kunit *test,
 			WRITE_ONCE(dcp->pipe_off_since_start, true);
 			dcp->ch_cmd.depth = 1;
 			dcp->ch_cb.depth = 1;
+			/* A property still arriving; a large one is not from kmalloc(). */
+			dcp->chunks.length = PAGE_SIZE;
+			dcp->chunks.data = vzalloc(dcp->chunks.length);
+			KUNIT_ASSERT_NOT_NULL(test, dcp->chunks.data);
 			dcp_hib_quiesce(dcp);
+			KUNIT_EXPECT_NULL(test, dcp->chunks.data);
 			if (avep) {
 				KUNIT_EXPECT_TRUE(test, avep->stopping);
 				KUNIT_EXPECT_NULL(test, dcp->avep);
