@@ -576,8 +576,27 @@ bool dcp_hdmi_hold_unplug(struct apple_dcp *dcp)
 }
 
 /*
- * From dcpep_cb_hotplug(), for a plug: it ends a held unplug. Once this returns, that
- * can no longer be reported on top of the plug.
+ * After a sleep, before the display is connected again. Its link is gone, and the
+ * firmware has no display plugged in until its next plug, also if it never came to
+ * report the unplug.
+ */
+void dcp_hdmi_link_lost(struct apple_dcp *dcp)
+{
+	struct dcp_hdmi *hdmi = dcp->hdmi;
+	struct apple_connector *connector;
+
+	if (!hdmi)
+		return;
+
+	guard(mutex)(&hdmi->unplug_lock);
+	connector = dcp_hdmi_connector(dcp);
+	if (connector && dcp_hdmi_hold(hdmi, connector))
+		dcp_hdmi_await_plug(hdmi);
+}
+
+/*
+ * From the firmware's hotplug callbacks, for a plug: it ends a held unplug. Once this
+ * returns, that can no longer be reported on top of the plug.
  */
 void dcp_hdmi_replugged(struct apple_dcp *dcp)
 {

@@ -169,6 +169,7 @@ void dcp_hdmi_bind(struct apple_dcp *dcp);
 void dcp_hdmi_unbind(struct apple_dcp *dcp);
 void dcp_hdmi_set_crtc(struct apple_dcp *dcp, bool on);
 bool dcp_hdmi_hold_unplug(struct apple_dcp *dcp);
+void dcp_hdmi_link_lost(struct apple_dcp *dcp);
 void dcp_hdmi_replugged(struct apple_dcp *dcp);
 void dcp_hdmi_leave_pipeline(struct apple_dcp *dcp);
 bool dcp_hdmi_unplug_pending(struct apple_dcp *dcp);

@@ -30,6 +30,7 @@ struct hdmi_hold_test {
 	bool stop_reader;
 	struct completion reading, read_on, done;
 	atomic_t events;
+	unsigned int connects, retries;
 	/* A Type-C display's route, and what is found as the crossbar leads there. */
 	struct apple_dcp_typec_port port;
 	struct apple_dcp_typec_route route;
@@ -76,6 +77,7 @@ static void hdmi_hold_exit(void *data)
 	struct hdmi_hold_test *t = data;
 
 	complete_all(&t->read_on);
+	dcp_hdmi_connect_retry_stop(&t->dcp);
 	dcp_hdmi_disable(&t->dcp);
 	cancel_work_sync(&t->con.hotplug_wq);
 	cancel_work_sync(&t->con.bl_sync_wq);
@@ -148,6 +150,8 @@ static struct hdmi_hold_test *hdmi_hold_init(struct kunit *test)
 	mutex_init(&dcp->modes_lock);
 	INIT_WORK(&dcp->tb_event_work, hdmi_hold_noop);
 	INIT_WORK(&dcp->vblank_wq, hdmi_hold_noop);
+	INIT_DELAYED_WORK(&dcp->hdmi_connect_retry_wq, dcp_hdmi_connect_retry_work);
+	dcp->hdmi_connect_retry_ready = true;
 
 	apple_connector_edid_init(&t->con);
 	INIT_WORK(&t->con.hotplug_wq, hdmi_hold_event);
@@ -681,6 +685,67 @@ static void hdmi_hold_relinking_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp->ext_relinking);
 }
 
+static int hdmi_hold_connect(struct apple_dcp *dcp, u32 port)
+{
+	struct hdmi_hold_test *t = kunit_get_current_test()->priv;
+
+	t->connects++;
+	return -ETIMEDOUT;
+}
+
+static int hdmi_hold_retry(struct apple_dcp *dcp)
+{
+	struct hdmi_hold_test *t = kunit_get_current_test()->priv;
+
+	t->retries++;
+	return 0;
+}
+
+/*
+ * A sleep took the link, but the firmware never reported the unplug. Without a link it
+ * has no display plugged in all the same: mode sets wait, and a connect that fails is
+ * tried again.
+ */
+static void hdmi_hold_link_lost_test(struct kunit *test)
+{
+	struct hdmi_hold_test *t = hdmi_hold_init_lit(test);
+	struct apple_dcp *dcp = &t->dcp;
+
+	kunit_activate_static_stub(test, dcp_dptx_connect, hdmi_hold_connect);
+	kunit_activate_static_stub(test, dcp_fabric_hdmi_retry, hdmi_hold_retry);
+
+	/* As the driver starts, the firmware may have the loader's display plugged in. */
+	dcp_fixed_hdmi_reconnect(dcp, true);
+	KUNIT_EXPECT_FALSE(test, dcp->mode_state.unplug_held);
+	/* So it may if the link outlived the sleep. */
+	dcp->dptxport[0].connected = true;
+	dcp_fixed_hdmi_reconnect(dcp, false);
+	KUNIT_EXPECT_FALSE(test, dcp->mode_state.unplug_held);
+
+	dcp->dptxport[0].connected = false;
+	dcp_fixed_hdmi_reconnect(dcp, false);
+	KUNIT_EXPECT_EQ(test, t->connects, 3U);
+	KUNIT_EXPECT_TRUE(test, dcp_mode_await_plug(&dcp->mode_state, &t->con.connected));
+	KUNIT_EXPECT_TRUE(test, t->con.connected);
+	/* The converter has just got its power, so HPD tells nothing for as long. */
+	WRITE_ONCE(t->hpd, 0);
+	dcp_hdmi_hpd_observed(dcp, false, false);
+	hdmi_hold_looks_in(test, t, DCP_HDMI_HOLD_MS);
+	WRITE_ONCE(t->hpd, 1);
+	KUNIT_ASSERT_TRUE(test, cancel_delayed_work_sync(&dcp->hdmi_connect_retry_wq));
+	dcp_hdmi_connect_retry_work(&dcp->hdmi_connect_retry_wq.work);
+	KUNIT_EXPECT_EQ(test, t->retries, 1U);
+
+	dcp_hdmi_replugged(dcp);
+	KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&dcp->mode_state, true, &t->con.connected),
+			(unsigned int)DCP_HOTPLUG_NOTIFY);
+
+	/* Nor is a display held that the connector does not show. */
+	t->con.connected = false;
+	dcp_fixed_hdmi_reconnect(dcp, false);
+	KUNIT_EXPECT_FALSE(test, dcp->mode_state.unplug_held);
+}
+
 static struct kunit_case hdmi_hold_cases[] = {
 	KUNIT_CASE(hdmi_hold_wait_test),
 	KUNIT_CASE(hdmi_hold_standby_test),
@@ -695,6 +760,7 @@ static struct kunit_case hdmi_hold_cases[] = {
 	KUNIT_CASE(hdmi_hold_plug_in_report_test),
 	KUNIT_CASE(hdmi_hold_poweron_test),
 	KUNIT_CASE(hdmi_hold_relinking_test),
+	KUNIT_CASE(hdmi_hold_link_lost_test),
 	{}
 };
 

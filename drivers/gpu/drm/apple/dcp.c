@@ -7142,12 +7142,30 @@ VISIBLE_IF_KUNIT int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp)
 #define DCP_HDMI_CONNECT_RETRIES	3
 #define DCP_HDMI_CONNECT_RETRY_MS	2000
 
+static bool dcp_hdmi_has_link(const struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->dptxport[0].connected) &&
+	       !READ_ONCE(dcp->dptxport[0].release_timed_out);
+}
+
+/*
+ * Whether the display came up without the retry: the firmware has it plugged in, or
+ * its link is up and the plug is to follow. Its connector alone does not tell, as it
+ * stays connected over an unplug that is held (dcp_hdmi_hold_unplug()).
+ */
+static bool dcp_hdmi_connect_done(struct apple_dcp *dcp)
+{
+	const struct apple_connector *connector = READ_ONCE(dcp->connector);
+
+	return connector && READ_ONCE(connector->connected) &&
+	       (!READ_ONCE(dcp->mode_state.unplug_held) || dcp_hdmi_has_link(dcp));
+}
+
 VISIBLE_IF_KUNIT void dcp_hdmi_connect_retry_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work),
 					     struct apple_dcp,
 					     hdmi_connect_retry_wq);
-	struct apple_connector *connector;
 	unsigned int n;
 	int epoch, ret;
 
@@ -7156,10 +7174,7 @@ VISIBLE_IF_KUNIT void dcp_hdmi_connect_retry_work(struct work_struct *work)
 		return;
 	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing) ||
 	    READ_ONCE(dcp->active_typec_route) ||
-	    READ_ONCE(dcp->hdmi_yielded))
-		return;
-	connector = READ_ONCE(dcp->connector);
-	if (connector && READ_ONCE(connector->connected))
+	    READ_ONCE(dcp->hdmi_yielded) || dcp_hdmi_connect_done(dcp))
 		return;
 
 	n = READ_ONCE(dcp->hdmi_connect_retries);
@@ -7231,8 +7246,8 @@ VISIBLE_IF_KUNIT void dcp_hdmi_connect_retry_stop(struct apple_dcp *dcp)
 
 /*
  * Sample fixed-HDMI HPD and reconnect DPTX port 0 (or power off / report
- * unplug when no sink is present). Shared by initial bring-up and deep sleep
- * recovery.
+ * unplug when no sink is present). Shared by initial bring-up
+ * (@poweroff_unplugged) and deep sleep recovery.
  */
 void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
 {
@@ -7254,6 +7269,9 @@ void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
 
 	if (hpd > 0 && !READ_ONCE(dcp->hdmi_yielded)) {
 		dcp_boot_scanout_clear_unplugged(dcp);
+		/* At the start, the firmware may have the loader's display plugged in. */
+		if (!poweroff_unplugged && !dcp_hdmi_has_link(dcp))
+			dcp_hdmi_link_lost(dcp);
 		ret = dcp_dptx_connect(dcp, 0);
 		if (!ret) {
 			dcp_hdmi_connect_retry_cancel(dcp);
@@ -7643,7 +7661,8 @@ int dcp_poweron(struct platform_device *pdev)
 		if (connected && !READ_ONCE(dcp->hdmi_yielded)) {
 			/* The converter may blink HPD as it powers up now. */
 			dcp_hdmi_powered_on(dcp);
-			dcp_dptx_connect(dcp, 0);
+			if (dcp_dptx_connect(dcp, 0) == -ETIMEDOUT)
+				dcp_hdmi_connect_retry_schedule(dcp);
 		}
 	}
 
@@ -22086,6 +22105,8 @@ static void dcp_ext_link_work(struct work_struct *work)
 	plug = dcp_is_typec_output(dcp) && READ_ONCE(dcp->typec_cable_connected);
 	WRITE_ONCE(dcp->ext_plug_wait, plug);
 	dcp_enable_typec_work(dcp);
+	/* An HDMI display is unplugged until then, also if the firmware never reported that. */
+	dcp_hdmi_link_lost(dcp);
 	if (dcp->fixed_phy_off)
 		dcp_fixed_phy_up(dcp);
 	/* The HDMI port: a sink behind the converter, which its HPD shows once powered. */
