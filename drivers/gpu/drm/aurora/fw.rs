@@ -2616,11 +2616,25 @@ pub(crate) const fn kick_gate_step(recovering: bool, from_kick: bool) -> KickGat
     }
 }
 
-pub(crate) const fn kick_gate_sleep_step(sleeping: bool, wait_for_sleep: bool) -> KickGateStep {
-    match (sleeping, wait_for_sleep) {
+/// What a caller of the kick gate does while the driver stops the GPU for a system sleep.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum AtSleep {
+    Leave,
+    Wait,
+    /// Answers firmware for work it already has. The drain waits for that work, so the gate stays
+    /// open to this caller until the drain is over.
+    ServeDrain,
+}
+
+/// `paused`: no new work goes to firmware. `drained`: firmware has none left either.
+pub(crate) const fn kick_gate_sleep_step(
+    paused: bool, drained: bool, at_sleep: AtSleep,
+) -> KickGateStep {
+    match (paused, at_sleep) {
         (false, _) => KickGateStep::Enter,
-        (true, false) => KickGateStep::Keep,
-        (true, true) => KickGateStep::Wait,
+        (true, AtSleep::ServeDrain) if !drained => KickGateStep::Enter,
+        (true, AtSleep::Leave | AtSleep::ServeDrain) => KickGateStep::Keep,
+        (true, AtSleep::Wait) => KickGateStep::Wait,
     }
 }
 
@@ -5858,6 +5872,8 @@ pub(crate) struct Firmware {
     reset_gen: AtomicU64,
     classic_recovery_work: AtomicU64,
     classic_reclaim_work: AtomicU64,
+    /// Lock order: `classic_cooling -> classic_power -> slots -> StampSlot::inner`
+    /// and `event_lock -> classic_power -> slots -> StampSlot::inner`.
     #[pin]
     classic_power: SpinLockIrq<KBox<ClassicPower>>,
     #[pin]
@@ -6043,6 +6059,7 @@ pub(crate) struct Firmware {
     stage_a_commit: AtomicU64,
     stage_a_saved_ps: AtomicU32,
     sleep_paused: AtomicBool,
+    sleep_drained: AtomicBool,
     s2idle_paused: AtomicBool,
     sleep_epoch: AtomicU64,
     hib_state: AtomicU8,
@@ -6708,7 +6725,8 @@ impl Firmware {
                 stage_a <- new_mutex!(stage_a_init),
                 stage_a_sram <- new_mutex!(None),
                 stage_a_commit: AtomicU64::new(0), stage_a_saved_ps: AtomicU32::new(0),
-                sleep_paused: AtomicBool::new(false), s2idle_paused: AtomicBool::new(false),
+                sleep_paused: AtomicBool::new(false), sleep_drained: AtomicBool::new(false),
+                s2idle_paused: AtomicBool::new(false),
                 sleep_epoch: AtomicU64::new(0),
                 hib_state: AtomicU8::new(crate::sleep::HibState::Running as u8),
             }),
@@ -9369,8 +9387,11 @@ impl Firmware {
             }
         };
         if attach {
-            self.classic_power_steady.store(0, Ordering::Release);
-            let ready = self.classic_power.lock().ready;
+            let ready = {
+                let p = self.classic_power.lock();
+                self.classic_power_steady.store(0, Ordering::Release);
+                p.ready
+            };
             if ready {
                 shim::delayed_work_arm(self.classic_power_work(), 1);
             }
@@ -9391,9 +9412,26 @@ impl Firmware {
         self.clpc_poking.fetch_sub(1, Ordering::Release);
     }
 
+    fn refresh_classic_clpc_active(&self) {
+        if self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
+        self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+        let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+        if !raw.is_null() {
+            shim::clpc_poke_effort(raw, power::FULL_EFFORT, 0);
+        }
+        self.clpc_poking.fetch_sub(1, Ordering::Release);
+    }
+
     pub(crate) fn classic_power_service(&self, publishing: bool) {
-        let now = self.power_now();
-        if publishing && now < self.classic_power_steady.load(Ordering::Acquire) { return; }
+        if publishing {
+            /* Pair with `classic_power_drained()`: order the caller's slot activation
+             * before testing `classic_power_steady` so a concurrent drain cannot mark
+             * the governor idle while this submission skips `classic_power_service`. */
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if self.power_now() < self.classic_power_steady.load(Ordering::Acquire) {
+                return;
+            }
+        }
         let mut c = self.classic_cooling.lock();
         let (ready, was_busy) = {
             let p = self.classic_power.lock();
@@ -9460,9 +9498,10 @@ impl Firmware {
         };
         let has_clpc = self.clpc_raw.load(Ordering::Relaxed) != 0;
         let cooling_due_ns = cooling_due_ns.or_else(|| has_clpc.then_some(power::SAMPLE_NS));
-        let (next, steady, clpc_action, was_busy_before) = {
+        let (next, clpc_action, was_busy_before, is_busy_after) = {
             let mut p = self.classic_power.lock();
             if !p.ready { return; }
+            let now = self.power_now();
             let busy = p.gov.is_busy();
             let cooling_ceil = if has_cooling {
                 power::cooling_ceiling(p.gov.top, cooling_level)
@@ -9482,11 +9521,12 @@ impl Firmware {
             } else {
                 p.clpc_busy.on_service(now, busy)
             };
+            let is_busy_after = p.gov.is_busy();
             let mut next = power::classic_next_check(
                 p.gov.next_check(now, limit),
                 p.clpc_busy.next_check(now),
             );
-            if p.gov.is_busy() {
+            if is_busy_after {
                 if let Some(ns) = cooling_due_ns {
                     next = Some(next.map_or(ns, |cur| cur.min(ns)));
                 }
@@ -9502,14 +9542,18 @@ impl Firmware {
                     .map(|(a, b)| a.min(b))
                     .map_or(0, |until| {
                         if let Some(ns) = cooling_due_ns {
-                            until.min(now.wrapping_add(ns))
+                            until.min(now.saturating_add(ns))
                         } else {
                             until
                         }
                     })
             };
-            (next, steady, clpc_action, busy)
+            self.classic_power_steady.store(steady, Ordering::Release);
+            (next, clpc_action, busy, is_busy_after)
         };
+        if !publishing && is_busy_after {
+            self.refresh_classic_clpc_active();
+        }
         self.apply_classic_clpc_busy(clpc_action);
         let sample_due = (has_cooling && power::read_due(c.last_cooling_ns, cooling_now))
             || (has_clpc && power::read_due(c.last_cap_ns, cooling_now));
@@ -9538,18 +9582,22 @@ impl Firmware {
                 shim::delayed_work_mod(self.classic_power_work(), delay_ms);
             }
         }
-        self.classic_power_steady.store(steady, Ordering::Release);
         drop(c);
     }
 
     fn classic_power_drained(&self) {
-        let now = self.power_now();
         let (next, clpc_action) = {
             let mut p = self.classic_power.lock();
             if !p.ready { return; }
+            /* Dekker pair with `classic_power_service(true)`: clear `classic_power_steady`
+             * before re-checking `any_work_in_flight()` so a concurrent submission cannot
+             * both take the steady fast path and be overwritten as idle here. */
+            self.classic_power_steady.store(0, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if self.any_work_in_flight() { return; }
+            let now = self.power_now();
             p.gov.idle(now);
             let clpc_action = p.clpc_busy.on_drain(now);
-            self.classic_power_steady.store(0, Ordering::Release);
             let next = power::classic_next_check(
                 p.gov.next_check(now, p.gov.top),
                 p.clpc_busy.next_check(now),
@@ -11641,9 +11689,9 @@ impl Firmware {
         let mut polls = 0;
         loop {
             let mut growth = owner.map(|o| o.growth.lock());
-            let Ok(Some(gate)) = self.kick_gate(true) else {
+            let Ok(Some(gate)) = self.serve_kick_gate(true) else {
                 drop(growth);
-                if !matches!(self.enter_kick_gate_no_sleep_wait(), Ok(Some(_)))
+                if !matches!(self.serve_kick_gate(false), Ok(Some(_)))
                     || !self.tvb_current(req) { return; }
                 continue;
             };
@@ -11945,28 +11993,36 @@ impl Firmware {
     }
 
     pub(crate) fn enter_kick_gate(&self) -> Result<KickGateGuard<'_>> {
-        self.kick_gate_inner(false, true)?.ok_or(EIO)
+        self.kick_gate_inner(false, AtSleep::Wait)?.ok_or(EIO)
     }
 
     pub(crate) fn try_enter_kick_gate(&self) -> Option<KickGateGuard<'_>> {
-        self.kick_gate_inner(true, false).ok().flatten()
+        self.kick_gate_inner(true, AtSleep::Leave).ok().flatten()
     }
 
-    fn enter_kick_gate_no_sleep_wait(&self) -> Result<Option<KickGateGuard<'_>>> {
-        self.kick_gate_inner(false, false)
+    /// For a reply that work in flight waits for: `None` once a system sleep has drained the GPU.
+    fn serve_kick_gate(&self, from_kick: bool) -> Result<Option<KickGateGuard<'_>>> {
+        self.kick_gate_inner(from_kick, AtSleep::ServeDrain)
     }
 
     pub(crate) fn kick_gate(&self, from_kick: bool) -> Result<Option<KickGateGuard<'_>>> {
-        self.kick_gate_inner(from_kick, !from_kick)
+        self.kick_gate_inner(from_kick, if from_kick { AtSleep::Leave } else { AtSleep::Wait })
+    }
+
+    fn sleep_step(&self, at_sleep: AtSleep) -> KickGateStep {
+        kick_gate_sleep_step(
+            self.sleep_paused.load(Ordering::Acquire),
+            self.sleep_drained.load(Ordering::Acquire),
+            at_sleep,
+        )
     }
 
     fn kick_gate_inner(
-        &self, from_kick: bool, wait_for_sleep: bool,
+        &self, from_kick: bool, at_sleep: AtSleep,
     ) -> Result<Option<KickGateGuard<'_>>> {
         let mut waited_ms: u32 = 0;
         loop {
-            let sleeping = self.sleep_paused.load(Ordering::Acquire);
-            match kick_gate_sleep_step(sleeping, wait_for_sleep) {
+            match self.sleep_step(at_sleep) {
                 KickGateStep::Keep => return Ok(None),
                 KickGateStep::Wait => {
                     if !self.healthy.load(Ordering::Acquire) { return Err(EIO); }
@@ -11990,8 +12046,10 @@ impl Firmware {
                 KickGateStep::Enter => {}
             }
             self.kick_in_flight.fetch_add(1, Ordering::AcqRel);
+            /* Pairs with the fences in `stage_c_drain`. */
+            core::sync::atomic::fence(Ordering::SeqCst);
             if !self.classic_recovery_active.load(Ordering::Acquire)
-                && !self.sleep_paused.load(Ordering::Acquire) {
+                && self.sleep_step(at_sleep) == KickGateStep::Enter {
                 return Ok(Some(KickGateGuard { fw: self }));
             }
             self.kick_in_flight.fetch_sub(1, Ordering::Release);
@@ -14574,9 +14632,9 @@ impl Firmware {
             let mut p = self.classic_power.lock();
             p.ready = false;
             p.clpc_busy.clear_active();
+            self.classic_power_steady.store(0, Ordering::Release);
             p.effective
         };
-        self.classic_power_steady.store(0, Ordering::Release);
         self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
         let mut written = 0usize;
         if !globals.is_null() {
@@ -15137,6 +15195,7 @@ impl Firmware {
 
     fn stage_c_drain(&self) -> Result {
         const DRAIN_TICK_MS: u32 = 5;
+        self.sleep_drained.store(false, Ordering::Release);
         self.sleep_paused.store(true, Ordering::Release);
         {
             let mut st = self.agx_stats.lock();
@@ -15144,7 +15203,7 @@ impl Firmware {
             self.pstate.view.store(v, Ordering::Release);
             st.invalidate();
         }
-        /* Pair with `kick_gate`'s `kick_in_flight.fetch_add(AcqRel)` + `sleep_paused.load`. */
+        /* Pairs with the fence in `kick_gate_inner`. */
         core::sync::atomic::fence(Ordering::SeqCst);
         let mut wait = crate::sleep::DrainWait::new();
         loop {
@@ -15153,7 +15212,11 @@ impl Firmware {
                 return Err(EIO);
             }
             if self.kick_in_flight.load(Ordering::Acquire) == 0 && !self.any_work_in_flight() {
-                return Ok(());
+                self.sleep_drained.store(true, Ordering::Release);
+                /* A reply that passed the gate before this is counted in `kick_in_flight`. */
+                core::sync::atomic::fence(Ordering::SeqCst);
+                if self.kick_in_flight.load(Ordering::Acquire) == 0 { return Ok(()); }
+                self.sleep_drained.store(false, Ordering::Release);
             }
             let (jobs, queues) = self.work_left();
             if !wait.keep_waiting(jobs, DRAIN_TICK_MS) {
@@ -15188,8 +15251,11 @@ impl Firmware {
         shim::delayed_work_cancel(self.classic_scrub_work());
         shim::delayed_work_cancel(self.classic_waiter_work());
         if self.spec.is_classic() {
-            self.classic_power.lock().clpc_busy.clear_active();
-            self.classic_power_steady.store(0, Ordering::Release);
+            {
+                let mut p = self.classic_power.lock();
+                p.clpc_busy.clear_active();
+                self.classic_power_steady.store(0, Ordering::Release);
+            }
             shim::work_disable(load_ptr(&self.feed_work));
             let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
         } else {
