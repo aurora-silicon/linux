@@ -7993,6 +7993,81 @@ impl Queue {
         );
     }
     #[inline(never)]
+    fn init_stamp_slots(
+        qid: u32,
+        stamp_base: u64,
+        vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,
+        compute_timeout_ms: u32,
+        usage: &Arc<EngineTime>,
+    ) -> Result<(Arc<StampSlot>, Arc<StampSlot>, Fence)> {
+        let stamp_slot = Arc::pin_init(
+            StampSlot::new_with_base(qid, stamp_base, vm_status_ptr),
+            GFP_KERNEL,
+        )?;
+        let render_stamp_slot = Arc::pin_init(StampSlot::new(qid, vm_status_ptr), GFP_KERNEL)?;
+        let allowance = crate::fw::sksm_allowance_ms(compute_timeout_ms);
+        stamp_slot.set_allowance(allowance);
+        render_stamp_slot.set_allowance(allowance);
+        stamp_slot.set_usage(usage.clone());
+        render_stamp_slot.set_usage(usage.clone());
+        let failed = stamp_slot.ended_fence(EIO)?;
+        Ok((stamp_slot, render_stamp_slot, failed))
+    }
+    #[inline(never)]
+    fn finish_init(
+        q: &Arc<Self>,
+        owner_file: *mut bindings::drm_file,
+        event_id: u32,
+        user_stamp_cpu: usize,
+        classic_comp: Option<KBox<ClassicCompPipe>>,
+    ) -> Result {
+        q.inner.lock().classic_comp = classic_comp;
+        if !q.spec.is_classic_or_tier3() {
+            q.fw.note_sksm_queue(true);
+            if q.render_pairs > 1 { q.reclaim_render_siblings(); }
+        }
+        crate::shim::vma_allow(q.ring_bo.as_raw(), owner_file)?;
+        crate::shim::vma_allow(q.progress_bo.as_raw(), owner_file)?;
+        let watch = crate::fw::ProgressWatch {
+            timeout_ms: q.wait_timeout_ms(), tiling_stamp_cpu: 0, unit: event_id, sksm: None,
+        };
+        if !q.spec.is_tier3() {
+            q.fw.register_slot(
+                event_id, q.stamp_slot.clone(), user_stamp_cpu, q.vm.asid(), u32::MAX, Some(watch),
+            );
+        }
+        let worker = shim::Backlog::new_pooled(
+            q.fw.backlog_pool(),
+            backlog_work,
+            Arc::as_ptr(q).cast_mut().cast(),
+            q.fw.backlog_util_min(),
+        ).ok_or(ENOMEM)?;
+        if !q.spec.is_classic_or_tier3() {
+            let dwork = shim::delayed_work_alloc(
+                sksm_tvb_idle_work_cb,
+                Arc::as_ptr(q).cast_mut().cast(),
+            );
+            if dwork.is_null() {
+                return Err(ENOMEM);
+            }
+            q.tvb_idle_work.store(dwork as usize as u64, Ordering::Release);
+            if !q.spec.is_m5_family() {
+                q.stamp_slot.set_replay_worker(worker.as_raw());
+                q.render_stamp_slot.set_replay_worker(worker.as_raw());
+            }
+        }
+        q.inner.lock().worker = Some(worker);
+        if q.fw.is_g17p() {
+            /* The park list holds `SKSM_QUEUE_LIMIT` queues: it is the hard limit, as the count
+             * checked above may let concurrent opens past it. A queue not on it could never
+             * be parked. */
+            q.fw.sksm_park_owners().lock()
+                .push_within_capacity(SiblingOwner(core::ptr::from_ref(&**q)))
+                .map_err(|_| ENOSPC)?;
+        }
+        Ok(())
+    }
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>, owner_file: *mut bindings::drm_file,
@@ -8092,32 +8167,14 @@ impl Queue {
             (ev, Some(pipe), cpu, base)
         } else { (qid, None, 0, 0) };
         let vm_status_ptr = vm.status_page_ptr();
-        let stamp_slot = match Arc::pin_init(
-            StampSlot::new_with_base(qid, stamp_base, vm_status_ptr), GFP_KERNEL,
+        let (stamp_slot, render_stamp_slot, failed) = match Self::init_stamp_slots(
+            qid,
+            stamp_base,
+            vm_status_ptr,
+            compute_timeout_ms,
+            usage,
         ) {
-            Ok(s) => s,
-            Err(e) => {
-                if let Some(pipe) = classic_comp.take() { fw.return_classic_comp_pipe(pipe); }
-                fw.free_qid(qid);
-                return Err(e);
-            }
-        };
-        let render_stamp_slot = match Arc::pin_init(StampSlot::new(qid, vm_status_ptr), GFP_KERNEL)
-        {
-            Ok(s) => s,
-            Err(e) => {
-                if let Some(pipe) = classic_comp.take() { fw.return_classic_comp_pipe(pipe); }
-                fw.free_qid(qid);
-                return Err(e);
-            }
-        };
-        let allowance = crate::fw::sksm_allowance_ms(compute_timeout_ms);
-        stamp_slot.set_allowance(allowance);
-        render_stamp_slot.set_allowance(allowance);
-        stamp_slot.set_usage(usage.clone());
-        render_stamp_slot.set_usage(usage.clone());
-        let failed = match stamp_slot.ended_fence(EIO) {
-            Ok(f) => f,
+            Ok(slots) => slots,
             Err(e) => {
                 if let Some(pipe) = classic_comp.take() { fw.return_classic_comp_pipe(pipe); }
                 fw.free_qid(qid);
@@ -8205,46 +8262,7 @@ impl Queue {
             }
         };
         attach.keep();
-        q.inner.lock().classic_comp = classic_comp;
-        if !q.spec.is_classic_or_tier3() {
-            q.fw.note_sksm_queue(true);
-            if q.render_pairs > 1 { q.reclaim_render_siblings(); }
-        }
-        crate::shim::vma_allow(q.ring_bo.as_raw(), owner_file)?;
-        crate::shim::vma_allow(q.progress_bo.as_raw(), owner_file)?;
-        let watch = crate::fw::ProgressWatch {
-            timeout_ms: q.wait_timeout_ms(), tiling_stamp_cpu: 0, unit: event_id, sksm: None,
-        };
-        if !q.spec.is_tier3() {
-            q.fw.register_slot(
-                event_id, q.stamp_slot.clone(), user_stamp_cpu, q.vm.asid(), u32::MAX, Some(watch),
-            );
-        }
-        let worker = shim::Backlog::new_pooled(q.fw.backlog_pool(), backlog_work, Arc::as_ptr(&q).cast_mut().cast(), q.fw.backlog_util_min(),
-        ).ok_or(ENOMEM)?;
-        if !q.spec.is_classic_or_tier3() {
-            let dwork = shim::delayed_work_alloc(
-                sksm_tvb_idle_work_cb,
-                Arc::as_ptr(&q).cast_mut().cast(),
-            );
-            if dwork.is_null() {
-                return Err(ENOMEM);
-            }
-            q.tvb_idle_work.store(dwork as usize as u64, Ordering::Release);
-            if !q.spec.is_m5_family() {
-                q.stamp_slot.set_replay_worker(worker.as_raw());
-                q.render_stamp_slot.set_replay_worker(worker.as_raw());
-            }
-        }
-        q.inner.lock().worker = Some(worker);
-        if q.fw.is_g17p() {
-            /* The park list holds `SKSM_QUEUE_LIMIT` queues: it is the hard limit, as the count
-             * checked above may let concurrent opens past it. A queue not on it could never
-             * be parked. */
-            q.fw.sksm_park_owners().lock()
-                .push_within_capacity(SiblingOwner(core::ptr::from_ref(&*q)))
-                .map_err(|_| ENOSPC)?;
-        }
+        Self::finish_init(&q, owner_file, event_id, user_stamp_cpu, classic_comp)?;
         Ok(q)
     }
     fn resolve_timestamps(
