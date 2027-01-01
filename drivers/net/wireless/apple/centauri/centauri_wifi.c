@@ -870,6 +870,13 @@ static void data_tx_release_skbs(struct centauri_wifi *wifi)
 	}
 }
 
+static void data_tx_reset(struct centauri_wifi *wifi)
+{
+	data_tx_release_skbs(wifi);
+	centauri_tx_fair_reset(&wifi->tx_fair);
+	WRITE_ONCE(wifi->data_tx_cap, DATA_TX_INFLIGHT_MAX);
+}
+
 /* Serialized with the firmware poller. Payload slots remain owned until a
  * CR completion, even if the device has already consumed the TR descriptor.
  */
@@ -3490,9 +3497,7 @@ static void link_worker(struct work_struct *work)
 		netif_stop_queue(wifi->netdev);
 		skb_queue_purge(&wifi->data_tx_queue);
 		mutex_lock(&wifi->lock);
-		data_tx_release_skbs(wifi);
-		centauri_tx_fair_reset(&wifi->tx_fair);
-		WRITE_ONCE(wifi->data_tx_cap, DATA_TX_INFLIGHT_MAX);
+		data_tx_reset(wifi);
 		mutex_unlock(&wifi->lock);
 		netif_carrier_off(wifi->netdev);
 		cfg80211_disconnected(wifi->netdev, reason, NULL, 0, local, GFP_KERNEL);
@@ -3621,9 +3626,7 @@ static int fw_disconnect_locked(struct centauri_wifi *wifi,
 	wifi->station_phy_dump_at = jiffies - HZ;
 	netif_stop_queue(netdev);
 	skb_queue_purge(&wifi->data_tx_queue);
-	data_tx_release_skbs(wifi);
-	centauri_tx_fair_reset(&wifi->tx_fair);
-	WRITE_ONCE(wifi->data_tx_cap, DATA_TX_INFLIGHT_MAX);
+	data_tx_reset(wifi);
 	if (report_cfg80211) {
 		netif_carrier_off(netdev);
 		if (connected)
@@ -4569,9 +4572,7 @@ static int net_stop(struct net_device *netdev)
 	netif_stop_queue(netdev);
 	skb_queue_purge(&wifi->data_tx_queue);
 	mutex_lock(&wifi->lock);
-	data_tx_release_skbs(wifi);
-	centauri_tx_fair_reset(&wifi->tx_fair);
-	WRITE_ONCE(wifi->data_tx_cap, DATA_TX_INFLIGHT_MAX);
+	data_tx_reset(wifi);
 	mutex_unlock(&wifi->lock);
 	napi_disable(&wifi->rx_napi);
 	skb_queue_purge(&wifi->rx_gro_queue);
@@ -5626,7 +5627,6 @@ int centauri_wifi_register(struct centauri *c, const struct centauri_proto_caps 
 	spin_lock_init(&wifi->ps_tx_lock);
 	skb_queue_head_init(&wifi->data_tx_queue);
 	skb_queue_head_init(&wifi->rx_gro_queue);
-	wifi->data_tx_cap = DATA_TX_INFLIGHT_MAX;
 	INIT_WORK(&wifi->scan_work, scan_worker);
 	INIT_WORK(&wifi->connect_work, connect_worker);
 	INIT_DELAYED_WORK(&wifi->link_work, link_worker);
@@ -6237,9 +6237,7 @@ static void alpha_pause_host(struct centauri_wifi *wifi)
 	cancel_delayed_work_sync(&wifi->ps_work);
 	atomic_set(&wifi->ps_pending, 0);
 	mutex_lock(&wifi->lock);
-	data_tx_release_skbs(wifi);
-	centauri_tx_fair_reset(&wifi->tx_fair);
-	WRITE_ONCE(wifi->data_tx_cap, DATA_TX_INFLIGHT_MAX);
+	data_tx_reset(wifi);
 }
 
 /*

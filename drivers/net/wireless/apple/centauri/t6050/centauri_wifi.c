@@ -867,6 +867,14 @@ static void data_tx_release_skbs(struct centauri_t6050_wifi *wifi)
 	spin_unlock_bh(&wifi->data_tx_lock);
 }
 
+static void data_tx_reset(struct centauri_t6050_wifi *wifi)
+{
+	data_tx_release_skbs(wifi);
+	spin_lock_bh(&wifi->data_rx_lock);
+	centauri_tx_fair_reset(&wifi->tx_fair);
+	spin_unlock_bh(&wifi->data_rx_lock);
+}
+
 /*
  * Take one TX completion of ring 25. A bad one is counted and skipped; busy
  * slots it names are given up as failed. Caller holds data_tx_lock.
@@ -3149,10 +3157,7 @@ static void link_worker(struct work_struct *work)
 	if (disconnected && was_connected) {
 		netif_stop_queue(wifi->netdev);
 		data_tx_flush(wifi);
-		data_tx_release_skbs(wifi);
-		spin_lock_bh(&wifi->data_rx_lock);
-		centauri_tx_fair_reset(&wifi->tx_fair);
-		spin_unlock_bh(&wifi->data_rx_lock);
+		data_tx_reset(wifi);
 		netif_carrier_off(wifi->netdev);
 		cfg80211_disconnected(wifi->netdev, WLAN_REASON_UNSPECIFIED,
 				      NULL, 0, false, GFP_KERNEL);
@@ -3311,10 +3316,7 @@ static int disconnect_bss(struct centauri_t6050_wifi *wifi,
 	data_tx_flush(wifi);
 	if (!READ_ONCE(wifi->stopping))
 		drain_tx_in_flight(wifi);
-	data_tx_release_skbs(wifi);
-	spin_lock_bh(&wifi->data_rx_lock);
-	centauri_tx_fair_reset(&wifi->tx_fair);
-	spin_unlock_bh(&wifi->data_rx_lock);
+	data_tx_reset(wifi);
 	netif_carrier_off(netdev);
 	if (connected)
 		cfg80211_disconnected(netdev, reason, NULL, 0, true,
@@ -4801,10 +4803,7 @@ static int net_stop(struct net_device *netdev)
 	cancel_scan(wifi);
 	netif_stop_queue(netdev);
 	data_tx_flush(wifi);
-	data_tx_release_skbs(wifi);
-	spin_lock_bh(&wifi->data_rx_lock);
-	centauri_tx_fair_reset(&wifi->tx_fair);
-	spin_unlock_bh(&wifi->data_rx_lock);
+	data_tx_reset(wifi);
 	/* The link worker drops what arrives from now on. */
 	WRITE_ONCE(wifi->rx_napi_on, false);
 	napi_disable(&wifi->rx_napi);
