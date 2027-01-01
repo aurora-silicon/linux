@@ -167,6 +167,8 @@ int dcp_register_typec_routes(struct apple_dcp *dcp);
 void dcp_sleep_hold_phys(struct apple_dcp *dcp);
 void dcp_typec_route_park(struct apple_dcp *dcp);
 void dcp_typec_route_unpark(struct apple_dcp *dcp);
+void dcp_typec_off_unplug_suspend(struct apple_dcp *dcp, bool cancel);
+void dcp_typec_off_unplug_resume(struct apple_dcp *dcp);
 int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2]);
 int dcp_fabric_hdmi_sleep_release(struct apple_dcp *dcp, s64 ms[2]);
 int dcp_fabric_sleep_withdraw(struct apple_dcp *dcp, s64 ms[2]);
