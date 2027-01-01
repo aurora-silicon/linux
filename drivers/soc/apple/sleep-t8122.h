@@ -1154,6 +1154,8 @@ static void t8122_apcie_down(struct apple_sleep *s)
 		t8122_port_down(t8122.apcie_port[0].port, t8122.apcie_port[0].phy);
 		writel(readl(axi600) | BIT(16), axi600);
 	}
+	sleep_apcie_diag.lane_on = on;
+	sleep_apcie_diag.lane_off = readl(t8122.apcie_port[0].phy);
 
 	/* Common PHY + PHY IP + AXI + CIO3PLL shutdown */
 	writel(readl(t8122.apcie_phy_ip + 0x6c) & ~0xcU, t8122.apcie_phy_ip + 0x6c);
@@ -1499,6 +1501,27 @@ static void t8122_port_start(void __iomem *port)
 	writel(3, port + T8122_APCIE_PORT_INTR2AXI);
 }
 
+/*
+ * TEST ONLY: the lane's clock handshake from the start. A clock 1 acknowledge left over from
+ * before the sleep is answered with its request first, then both requests go and both
+ * acknowledges have to follow before clock 0 is asked for again. The lane stays in reset.
+ */
+static int t8122_port0_clock_again(void __iomem *phy)
+{
+	const u32 req = APCIE_PHY_CTRL_CLK0REQ | APCIE_PHY_CTRL_CLK1REQ;
+	const u32 ack = APCIE_PHY_CTRL_CLK0ACK | APCIE_PHY_CTRL_CLK1ACK;
+	u32 val;
+
+	writel(readl(phy) | APCIE_PHY_CTRL_RESET, phy);
+	writel(readl(phy) | APCIE_PHY_CTRL_CLK1REQ, phy);
+	readl_poll_timeout_atomic(phy, val, val & APCIE_PHY_CTRL_CLK0ACK, 1, 1000);
+	sleep_apcie_diag.lane_both = val;
+	writel(readl(phy) & ~req, phy);
+	readl_poll_timeout_atomic(phy, val, !(val & ack), 1, 1000);
+	sleep_apcie_diag.lane_idle = val;
+	return sleep_apcie_phy_clock(phy);
+}
+
 static int t8122_port0_wake(struct apple_sleep *s)
 {
 	static const struct { u32 off, val; } port0_init[] = {
@@ -1512,6 +1535,7 @@ static int t8122_port0_wake(struct apple_sleep *s)
 	};
 	void __iomem *port = t8122.apcie_port[0].port;
 	unsigned int i;
+	int ret;
 
 	writel(readl(t8122.apcie_axi + 0x600) & ~BIT(16), t8122.apcie_axi + 0x600);
 
@@ -1523,7 +1547,18 @@ static int t8122_port0_wake(struct apple_sleep *s)
 	writel(readl(t8122.apcie_axi + 0x600) | BIT(16), t8122.apcie_axi + 0x600);
 
 	sleep_apcie_diag.step = "port 0 clock";
-	return sleep_apcie_port_clock(port, t8122.apcie_port[0].phy);
+	sleep_apcie_diag.lane_wake = readl(t8122.apcie_port[0].phy);
+	sleep_apcie_diag.lane_both = 0;
+	sleep_apcie_diag.lane_idle = 0;
+	sleep_apcie_diag.lane_fail = 0;
+	ret = sleep_apcie_port_clock(port, t8122.apcie_port[0].phy);
+	sleep_apcie_diag.first = ret;
+	if (ret) {
+		sleep_apcie_diag.lane_fail = readl(t8122.apcie_port[0].phy);
+		sleep_apcie_diag.step = "port 0 clock, again";
+		ret = t8122_port0_clock_again(t8122.apcie_port[0].phy);
+	}
+	return ret;
 }
 
 /* TEST ONLY: registers this wake has just used, and power words. */
