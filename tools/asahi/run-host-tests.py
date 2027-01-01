@@ -2891,24 +2891,29 @@ def main():
 
 
 def run_all(args, work):
-    conf, dtc = args.conf, args.dtc
     build = work / 'kconfig'
-    if conf is None or dtc is None:
-        subprocess.run(['make', '-s', '-C', str(ROOT), f'O={build}', 'ARCH=arm64', 'allnoconfig'],
-                       check=True, stdout=subprocess.DEVNULL)
-    if conf is None:
-        conf = build / 'scripts/kconfig/conf'
-    if dtc is None:
-        subprocess.run(['make', '-s', '-C', str(ROOT), f'O={build}', 'ARCH=arm64', 'scripts_dtc'],
-                       check=True, stdout=subprocess.DEVNULL)
-        dtc = build / 'scripts/dtc/dtc'
-    todo = jobs(work, conf.resolve(), dtc.resolve())
+    conf = (args.conf or build / 'scripts/kconfig/conf').resolve()
+    dtc = (args.dtc or build / 'scripts/dtc/dtc').resolve()
+    todo = jobs(work, conf, dtc)
     if args.only is not None:
         if not args.only.strip():
             sys.exit('--only requires a non-empty test-name substring')
         todo = [j for j in todo if args.only in j[0]]
         if not todo:
             sys.exit(f'no host-test jobs match --only {args.only!r}')
+    # Focused runs often need neither tool. Select jobs before building their
+    # dependencies; full CI retains its existing preparation.
+    def uses(tool):
+        return args.only is None or any(str(tool) in arg for job in todo for arg in job[1])
+
+    need_conf = args.conf is None and uses(conf)
+    need_dtc = args.dtc is None and uses(dtc)
+    if need_conf or need_dtc:
+        subprocess.run(['make', '-s', '-C', str(ROOT), f'O={build}', 'ARCH=arm64', 'allnoconfig'],
+                       check=True, stdout=subprocess.DEVNULL)
+    if need_dtc:
+        subprocess.run(['make', '-s', '-C', str(ROOT), f'O={build}', 'ARCH=arm64', 'scripts_dtc'],
+                       check=True, stdout=subprocess.DEVNULL)
     git_dir = git_retry(work)
     print(f'{len(todo)} runs, {args.jobs} at a time, logs in {work}', flush=True)
     failed = []
