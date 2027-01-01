@@ -2396,7 +2396,13 @@ static void iboot_swap_stop(void *data)
 int dcp_iboot_kms_init(struct dcp_iboot *ib)
 {
 	struct drm_device *drm = &ib->drm;
-	u32 max_w = 3840, max_h = 2160;
+	/*
+	 * Only an upper bound for a monitor that comes after probe, whose
+	 * modes are not known yet: wide 5120x1440 and tall 2560x2880 ones fit
+	 * the scanout buffer too. iboot_mode_fits() and the plane check hold
+	 * each mode to the buffer and the link.
+	 */
+	u32 max_w = 5120, max_h = 2880;
 	int ret;
 
 	ib->pending = -1;
@@ -3418,6 +3424,53 @@ static void iboot_test_bounded_probe(struct kunit *test)
 	KUNIT_ASSERT_GT(test, connector->funcs->fill_modes(connector, 3840, 2160), 0);
 	KUNIT_EXPECT_FALSE(test, iboot_test_has_mode(connector, 3840, 2160));
 	KUNIT_EXPECT_TRUE(test, iboot_test_has_mode(connector, 1920, 1080));
+}
+
+/* A monitor that comes after probe has every mode the buffer and the link carry */
+static void iboot_test_late_wide_modes(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-wide")->ib;
+	struct drm_connector *connector = &ib->connector;
+	struct drm_mode_config *config = &ib->drm.mode_config;
+	const struct t8152_phy_ops phy = {
+		.max_link_rate = DP_LINK_BW_5_4,
+		.max_lane_count = iboot_test_route_lanes,
+	};
+	struct iboot_timing_mode timings[] = {
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(1920),
+		  .height = cpu_to_le32(1080), .fps = cpu_to_le32(60 << 16) },
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(5120),
+		  .height = cpu_to_le32(1440), .fps = cpu_to_le32(60 << 16) },
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(2560),
+		  .height = cpu_to_le32(2880), .fps = cpu_to_le32(60 << 16) },
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(5120),
+		  .height = cpu_to_le32(2160), .fps = cpu_to_le32(30 << 16) },
+	};
+	u32 lanes = 4;
+
+	ib->scan[0].size = 3840 * 2160 * 4;
+	ib->disp.phy = &phy;
+	ib->disp.phy_priv = &lanes;
+	ib->disp.usbc = true;
+	ib->disp.dpcd[DP_DPCD_REV] = DP_DPCD_REV_14;
+	ib->disp.dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_8_1;
+	ib->disp.dpcd[DP_MAX_LANE_COUNT] = 4;
+	ib->disp.dpcd[DP_MAX_DOWNSPREAD] = DP_TPS4_SUPPORTED;
+	/* A USB-C pipe knows no modes at probe. */
+	KUNIT_ASSERT_EQ(test, dcp_iboot_kms_init(ib), 0);
+	ib->tmodes = timings;
+	ib->nr_tmodes = ARRAY_SIZE(timings);
+
+	guard(mutex)(&config->mutex);
+	connector->force = DRM_FORCE_ON;
+	connector->status = connector_status_connected;
+	KUNIT_ASSERT_GT(test, connector->funcs->fill_modes(connector, config->max_width,
+							   config->max_height), 0);
+	KUNIT_EXPECT_TRUE(test, iboot_test_has_mode(connector, 1920, 1080));
+	KUNIT_EXPECT_TRUE(test, iboot_test_has_mode(connector, 5120, 1440));
+	KUNIT_EXPECT_TRUE(test, iboot_test_has_mode(connector, 2560, 2880));
+	/* Larger than the buffer */
+	KUNIT_EXPECT_FALSE(test, iboot_test_has_mode(connector, 5120, 2160));
 }
 
 static int iboot_test_probe_edid(struct t8152_display *d, u8 *buf, size_t size)
@@ -5361,6 +5414,7 @@ static void iboot_test_hdmi_recovery_without_hpd_gpio(struct kunit *test)
 
 static struct kunit_case iboot_drm_test_cases[] = {
 	KUNIT_CASE(iboot_test_bounded_probe),
+	KUNIT_CASE(iboot_test_late_wide_modes),
 	KUNIT_CASE(iboot_test_edid_caps),
 	KUNIT_CASE(iboot_test_dsc_profiles),
 	KUNIT_CASE(iboot_test_dsc_budget),
