@@ -2521,8 +2521,44 @@ static void dcp_ext_idle_fixed_phy_balance(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
 }
 
+static void dcp_t8112_noop_work(struct work_struct *work)
+{
+}
+
+/* J473 (T8112) keeps dp2hdmi-pwren powered while awake so cold-plug HPD survives. */
+static void dcp_t8112_dp2hdmi_stays_powered(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct gpio_desc *sentinel = (struct gpio_desc *)0x1000UL;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_EXPECT_TRUE(test, apple_dcp_hw_t8112.no_dp2hdmi_idle_off);
+	KUNIT_EXPECT_FALSE(test, apple_dcp_hw_t6000.no_dp2hdmi_idle_off);
+	KUNIT_EXPECT_FALSE(test, apple_dcp_hw_t6050_dcpext.no_dp2hdmi_idle_off);
+
+	dcp->hw = apple_dcp_hw_t8112;
+	dcp->dp2hdmi_pwren = sentinel;
+	dcp->hdmi_hpd = sentinel;
+	dcp->hdmi_hpd_irq = 42;
+	dcp->hdmi_converter_on = true;
+	mutex_init(&dcp->hdmi_converter_lock);
+	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, dcp_t8112_noop_work);
+
+	/* Unmanaged on both firmware 27 and 13.5: never queues off work or touches GPIO. */
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp_fabric_hdmi_converter_idle(dcp);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->hdmi_converter_off_wq));
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_hdmi_converter_wake(dcp));
+
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp_fabric_hdmi_converter_idle(dcp);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->hdmi_converter_off_wq));
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_hdmi_converter_wake(dcp));
+}
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
+	KUNIT_CASE(dcp_t8112_dp2hdmi_stays_powered),
 	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
 	KUNIT_CASE(dcp_firmware_27_method_admission),
 	KUNIT_CASE(dcp_firmware_27_empty_clock_table),

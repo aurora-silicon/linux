@@ -481,15 +481,16 @@ int dcp_hdmi_hpd_value(struct apple_dcp *dcp)
  * firmware line (where the converter holds HPD itself and the connect needs no
  * link configuration) and the firmware 27 line (where the converter boots
  * within DPTX_CONNECT_TIMEOUT and a cold connect treats a missing link
- * configuration as non-fatal). T6041 opt-in ext-idle manages the rail itself,
- * and the desktop 26.x output connects through dcp_desktop_dptx_connect(),
- * which does not power it up.
+ * configuration as non-fatal). Boards whose HPD does not survive converter
+ * power-down set @no_dp2hdmi_idle_off to keep the rail up while awake. T6041
+ * opt-in ext-idle manages the rail itself, and the desktop 26.x output
+ * connects through dcp_desktop_dptx_connect(), which does not power it up.
  */
 static bool dcp_hdmi_converter_managed(struct apple_dcp *dcp)
 {
 	if (!dcp->dp2hdmi_pwren || !dcp->hdmi_hpd || !dcp->hdmi_hpd_irq ||
-	    dcp->external_native || dcp->t6041_ext_idle ||
-	    dcp_is_typec_output(dcp))
+	    dcp->hw.no_dp2hdmi_idle_off || dcp->external_native ||
+	    dcp->t6041_ext_idle || dcp_is_typec_output(dcp))
 		return false;
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
 		return true;

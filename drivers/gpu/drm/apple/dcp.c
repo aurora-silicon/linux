@@ -19971,6 +19971,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8112 = {
 	.s2r_disp_dart_with_dcp = true,
 	.s2r_layout = &dcp_s2r_t8112,
 	.v27_idle_cache = true,
+	.no_dp2hdmi_idle_off = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8112_dcpext = {
