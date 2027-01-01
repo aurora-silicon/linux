@@ -3164,8 +3164,8 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 					WRITE_ONCE(cl->adapter_khz, 0);
 				/*
 				 * An offline cluster still holds its policy QoS
-				 * request; withdraw it when leaving low power so
-				 * reactivation does not inherit a stale ceiling.
+				 * request. Keep a thermal ceiling until expiry,
+				 * even when leaving low power.
 				 * If a CPU in the cluster is already online while
 				 * the policy is still inactive (CLPC cpuhp ran
 				 * before cpufreq online), keep retrying until
@@ -3182,7 +3182,8 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 						clpc->update_errors++;
 				} else if (online) {
 					atomic_set(&clpc->policy_recreated, 1);
-				} else if (!low && freq_qos_request_active(&cl->max_qos)) {
+				} else if (!low && !thermal &&
+					   freq_qos_request_active(&cl->max_qos)) {
 					if (freq_qos_update_request(&cl->max_qos,
 								    FREQ_QOS_MAX_DEFAULT_VALUE) < 0)
 						clpc->update_errors++;
