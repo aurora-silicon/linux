@@ -10401,6 +10401,234 @@ static void user4k_nonlinear_rmap_test(struct kunit *test)
 	}
 }
 
+struct fixed_dst_ctx {
+	struct folio *dst;
+	unsigned int allocs;
+	unsigned int frees;
+};
+
+static struct folio *test_fixed_dst_alloc(struct folio *src,
+					  unsigned long private)
+{
+	struct fixed_dst_ctx *ctx = (struct fixed_dst_ctx *)private;
+
+	if (ctx->allocs++)
+		return NULL;
+	folio_get(ctx->dst);
+	return ctx->dst;
+}
+
+static void test_fixed_dst_free(struct folio *dst, unsigned long private)
+{
+	struct fixed_dst_ctx *ctx = (struct fixed_dst_ctx *)private;
+
+	ctx->frees++;
+	folio_put(dst);
+}
+
+/*
+ * Failing migrate_folio_unmap() after mm_subpage_migrate_prepare() must tear
+ * down the destination folio's temporary subpage owner before unlocking and
+ * returning the folio to the allocator. Otherwise a leaked non-linear owner
+ * intercepts remove_migration_ptes() when the page is reused to migrate a
+ * native-granule anonymous folio, leaving a dangling migration entry behind.
+ */
+static void user4k_migrate_unmap_fail_dst_cleanup_test(struct kunit *test)
+{
+	struct anon_slot_fixture *a = anon_slot_fixture_create(test);
+	struct anon_slot_fixture *b = anon_slot_fixture_create(test);
+	struct file *file = test_cache_file(test, PAGE_SIZE, true);
+	struct vm_area_struct *native_vma;
+	struct folio *src_4k, *native_src, *reused_dst, *retry_dst;
+	struct fixed_dst_ctx ctx;
+	struct mm_subpage *slot;
+	spinlock_t *ptl; /* PTE lock for simulated mid-zap clear/restore */
+	pte_t *ptep, saved_pte, pte;
+	unsigned int succeeded = 0, side;
+	bool isolated, still_migrating;
+	int ret;
+	LIST_HEAD(folios);
+
+	KUNIT_ASSERT_NOT_NULL(test, a);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, file);
+
+	/* Build a non-linear 4K subpage folio (owner->rmap != NULL). */
+	slot = mm_subpage_alloc_at(a->pool, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, slot);
+	src_4k = mm_subpage_folio(slot);
+	ret = mem_cgroup_charge(src_4k, a->mm, GFP_KERNEL);
+	if (ret) {
+		mm_subpage_put(slot);
+		KUNIT_FAIL(test, "cannot charge nonlinear fixture folio");
+		return;
+	}
+	KUNIT_ASSERT_EQ(test, anon_slot_fixture_map(a, 0, slot), 0);
+	slot = mm_subpage_alloc_at(a->pool, 3 * SZ_4K);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, slot);
+	KUNIT_ASSERT_EQ(test, anon_slot_fixture_map(b, 1, slot), 0);
+	KUNIT_EXPECT_PTR_EQ(test, mm_subpage_folio(slot), src_4k);
+	memset(folio_address(src_4k), 0x53, SZ_4K);
+	memset(folio_address(src_4k) + 3 * SZ_4K, 0xa7, SZ_4K);
+	folio_add_lru(src_4k);
+	lru_add_drain_all();
+
+	reused_dst = folio_alloc(GFP_HIGHUSER_MOVABLE, 0);
+	KUNIT_ASSERT_NOT_NULL(test, reused_dst);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, test_folio_put,
+							reused_dst), 0);
+
+	/*
+	 * Simulate the MIGRATE_ASYNC mid-zap window where a PTE was cleared
+	 * before its rmap entry was removed, so migrate_folio_unmap() fails
+	 * after mm_subpage_migrate_prepare(src_4k, reused_dst) succeeded.
+	 */
+	folio_get(src_4k);
+	isolated = isolate_folio_to_list(src_4k, &folios);
+	folio_put(src_4k);
+	KUNIT_ASSERT_TRUE(test, isolated);
+
+	ptep = test_mm_lookup(b->mm, TEST_VA + SZ_4K, &ptl);
+	KUNIT_ASSERT_NOT_NULL(test, ptep);
+	saved_pte = ptep_get_and_clear(b->mm, TEST_VA + SZ_4K, ptep);
+	pte_unmap_unlock(ptep, ptl);
+
+	ctx = (struct fixed_dst_ctx) { .dst = reused_dst };
+	ret = migrate_pages(&folios, test_fixed_dst_alloc, test_fixed_dst_free,
+			    (unsigned long)&ctx, MIGRATE_ASYNC, MR_COMPACTION,
+			    &succeeded);
+
+	ptep = test_mm_lookup(b->mm, TEST_VA + SZ_4K, &ptl);
+	KUNIT_ASSERT_NOT_NULL(test, ptep);
+	set_pte_at(b->mm, TEST_VA + SZ_4K, ptep, saved_pte);
+	pte_unmap_unlock(ptep, ptl);
+	putback_movable_pages(&folios);
+
+	KUNIT_EXPECT_GT(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, succeeded, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.allocs, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.frees, 1U);
+
+	folio_lock(reused_dst);
+	still_migrating = mm_subpage_migrating(reused_dst);
+	folio_unlock(reused_dst);
+	KUNIT_EXPECT_FALSE(test, still_migrating);
+
+	/*
+	 * Reuse reused_dst to migrate a native-granule private COW folio in a
+	 * file-backed VMA. With a leaked subpage owner on reused_dst,
+	 * remove_migration_ptes() walks the stale 4K rmap instead of the
+	 * native anon_vma and leaves a dangling migration entry behind.
+	 */
+	native_vma = test_file_vma(test, file, true, false, TEST_VA, PAGE_SIZE, 0);
+	KUNIT_ASSERT_NOT_NULL(test, native_vma);
+	KUNIT_ASSERT_EQ(test, test_file_fault(native_vma, TEST_VA, true) &
+			VM_FAULT_ERROR, 0U);
+	native_src = test_fault_folio(native_vma->vm_mm, TEST_VA);
+	KUNIT_ASSERT_NOT_NULL(test, native_src);
+	memset(folio_address(native_src), 0x6b, PAGE_SIZE);
+	lru_add_drain_all();
+	isolated = isolate_folio_to_list(native_src, &folios);
+	folio_put(native_src);
+	KUNIT_ASSERT_TRUE(test, isolated);
+
+	succeeded = 0;
+	ctx = (struct fixed_dst_ctx) { .dst = reused_dst };
+	ret = migrate_pages(&folios, test_fixed_dst_alloc, test_fixed_dst_free,
+			    (unsigned long)&ctx, MIGRATE_SYNC, MR_COMPACTION,
+			    &succeeded);
+	putback_movable_pages(&folios);
+
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, succeeded, 1U);
+	pte = test_fault_entry(test, native_vma->vm_mm, TEST_VA);
+	KUNIT_EXPECT_TRUE(test, pte_present(pte));
+	if (pte_present(pte)) {
+		KUNIT_EXPECT_EQ(test, pte_pfn(pte), folio_pfn(reused_dst));
+		KUNIT_EXPECT_PTR_EQ(test, memchr_inv(folio_address(reused_dst),
+						     0x6b, PAGE_SIZE), NULL);
+	}
+
+	/*
+	 * Also verify that a destination folio returned from a failed unmap can
+	 * immediately back a subsequent 4K subpage migration without -EEXIST.
+	 */
+	retry_dst = folio_alloc(GFP_HIGHUSER_MOVABLE, 0);
+	KUNIT_ASSERT_NOT_NULL(test, retry_dst);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, test_folio_put,
+							retry_dst), 0);
+
+	folio_get(src_4k);
+	isolated = isolate_folio_to_list(src_4k, &folios);
+	folio_put(src_4k);
+	KUNIT_ASSERT_TRUE(test, isolated);
+
+	ptep = test_mm_lookup(b->mm, TEST_VA + SZ_4K, &ptl);
+	KUNIT_ASSERT_NOT_NULL(test, ptep);
+	saved_pte = ptep_get_and_clear(b->mm, TEST_VA + SZ_4K, ptep);
+	pte_unmap_unlock(ptep, ptl);
+
+	succeeded = 0;
+	ctx = (struct fixed_dst_ctx) { .dst = retry_dst };
+	ret = migrate_pages(&folios, test_fixed_dst_alloc, test_fixed_dst_free,
+			    (unsigned long)&ctx, MIGRATE_ASYNC, MR_COMPACTION,
+			    &succeeded);
+
+	ptep = test_mm_lookup(b->mm, TEST_VA + SZ_4K, &ptl);
+	KUNIT_ASSERT_NOT_NULL(test, ptep);
+	set_pte_at(b->mm, TEST_VA + SZ_4K, ptep, saved_pte);
+	pte_unmap_unlock(ptep, ptl);
+	putback_movable_pages(&folios);
+
+	KUNIT_EXPECT_GT(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, succeeded, 0U);
+
+	folio_lock(retry_dst);
+	still_migrating = mm_subpage_migrating(retry_dst);
+	folio_unlock(retry_dst);
+	KUNIT_EXPECT_FALSE(test, still_migrating);
+
+	lru_add_drain_all();
+	folio_get(src_4k);
+	isolated = isolate_folio_to_list(src_4k, &folios);
+	folio_put(src_4k);
+	KUNIT_ASSERT_TRUE(test, isolated);
+
+	succeeded = 0;
+	ctx = (struct fixed_dst_ctx) { .dst = retry_dst };
+	ret = migrate_pages(&folios, test_fixed_dst_alloc, test_fixed_dst_free,
+			    (unsigned long)&ctx, MIGRATE_SYNC, MR_COMPACTION,
+			    &succeeded);
+	putback_movable_pages(&folios);
+
+	for (side = 0; side < 2; side++) {
+		struct anon_slot_fixture *f = side ? b : a;
+		pte_t cur = test_fault_entry(test, f->mm, TEST_VA + side * SZ_4K);
+
+		f->slots[side] = NULL;
+		f->mapped[side] = false;
+		if (!pte_present(cur))
+			continue;
+		slot = mm_subpage_get_from_phys(pte_phys_mm(f->mm, cur));
+		if (!slot)
+			continue;
+		f->slots[side] = slot;
+		f->mapped[side] = true;
+		mm_subpage_put(slot);
+	}
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, succeeded, 1U);
+	for (side = 0; side < 2; side++) {
+		struct anon_slot_fixture *f = side ? b : a;
+
+		slot = f->slots[side];
+		KUNIT_ASSERT_NOT_NULL(test, slot);
+		KUNIT_EXPECT_PTR_EQ(test, mm_subpage_folio(slot), retry_dst);
+		KUNIT_EXPECT_PTR_EQ(test, memchr_inv(folio_address(retry_dst) +
+			mm_subpage_offset(slot), side ? 0xa7 : 0x53, SZ_4K), NULL);
+	}
+}
+
 static void user4k_migration_entries_test(struct kunit *test)
 {
 	struct vm_area_struct *vma = test_fault_vma(test, TEST_VA, PAGE_SIZE);
@@ -16311,6 +16539,7 @@ static struct kunit_case user4k_test_cases[] = {
 	KUNIT_CASE(user4k_fragment_pin_race_test),
 	KUNIT_CASE(user4k_migration_entries_test),
 	KUNIT_CASE(user4k_nonlinear_rmap_test),
+	KUNIT_CASE(user4k_migrate_unmap_fail_dst_cleanup_test),
 	KUNIT_CASE(user4k_mprotect_migration_test),
 	KUNIT_CASE(user4k_live_migration_test),
 	KUNIT_CASE(user4k_migration_wait_test),
