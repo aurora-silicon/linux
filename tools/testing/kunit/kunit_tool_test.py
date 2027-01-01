@@ -179,6 +179,33 @@ class KUnitParserTest(unittest.TestCase):
 		self.assertEqual(kunit_parser.TestStatus.FAILURE, result.subtests[1].status)
 		self.assertEqual(kunit_parser.TestStatus.FAILURE, result.subtests[1].subtests[0].status)
 
+	def test_failed_suite_with_only_skipped_children(self):
+		for verdict, status, failed in (
+				('not ok 2 failing-suite', kunit_parser.TestStatus.FAILURE, 1),
+				('ok 2 failing-suite # SKIP suite skipped', kunit_parser.TestStatus.SUCCESS, 0)):
+			with self.subTest(verdict=verdict):
+				log = [
+					'KTAP version 1',
+					'1..2',
+					'    KTAP version 1',
+					'    # Subtest: passing-suite',
+					'    1..1',
+					'    ok 1 passing-case',
+					'ok 1 passing-suite',
+					'    KTAP version 1',
+					'    # Subtest: failing-suite',
+					'    1..1',
+					'    ok 1 skipped-case # SKIP fixture',
+					verdict,
+				]
+				result = kunit_parser.parse_run_tests(log, stdout)
+				self.assertEqual(result.status, status)
+				self.assertEqual(result.counts, kunit_parser.TestCounts(
+					passed=1, skipped=1, failed=failed))
+				json_result = json.loads(kunit_json.get_json_result(
+					result, kunit_json.Metadata()))
+				self.assertEqual(json_result['misc']['failed'], failed)
+
 	def test_no_header(self):
 		empty_log = _test_data_path('test_is_test_passed-no_tests_run_no_header.log')
 		with open(empty_log) as file:
