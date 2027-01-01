@@ -445,7 +445,7 @@ struct apple_epic_service_ops {
 struct epic_cmd_info { bool done, free_on_ack, keep_on_abort; bool *aborted; int *completion; };
 struct apple_epic_service {
     struct apple_dcp_afkep *ep; const struct apple_epic_service_ops *ops;
-    bool lock, enabled, torndown; unsigned int users; u32 channel;
+    bool lock, enabled, torndown, pending_open; unsigned int users; u32 channel;
     unsigned long cmd_map[1]; struct epic_cmd_info cmds[MAX_PENDING_CMDS];
     /* What the synthetic transport saw: Closes on the wire, refused, woken early, timed out, not waited for */
     unsigned int sent, refused, aborts, timeouts, unwaited;
@@ -461,6 +461,7 @@ struct audiosrv_data {
 };
 struct apple_dcp { struct device *dev; struct audiosrv_data *audiosrv; bool adopted_dptx_up; };
 static void afk_service_retry(struct apple_dcp_afkep *ep) { (void)ep; }
+static void afk_discard_pending_open(struct apple_epic_service *s) { (void)s; assert(!"unexpected pending_open"); }
 static void afk_remove_service_debugfs(struct apple_epic_service *s) { (void)s; }
 static void dcpaud_disconnect(struct platform_device *pdev) { (void)pdev; }
 static unsigned queued;

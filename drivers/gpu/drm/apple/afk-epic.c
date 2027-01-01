@@ -456,6 +456,11 @@ VISIBLE_IF_KUNIT void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 chann
 
 		if (old == service)
 			continue;
+		if (old->pending_open && ops->singleton && old->ops == ops &&
+		    old->channel != channel) {
+			afk_discard_pending_open(old);
+			continue;
+		}
 		if (afk_service_held(old, ops)) {
 			dev_info(ep->dcp->dev,
 				 "AFK[ep:%02x]: %s on channel %u: channel %u is still open, left to its owner\n",

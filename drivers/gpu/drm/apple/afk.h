@@ -376,7 +376,7 @@ static inline bool afk_service_supersede(struct apple_epic_service *service,
 		return false;
 	spin_lock_irqsave(&service->lock, flags);
 	superseded = service->ops == ops && !service->torndown &&
-		     service->channel != channel;
+		     !service->pending_open && service->channel != channel;
 	if (superseded)
 		afk_service_replaced_locked(service);
 	spin_unlock_irqrestore(&service->lock, flags);
@@ -435,6 +435,7 @@ static inline bool afk_service_reclaimable(struct apple_epic_service *service)
 	return !service->ops ||
 		(service->ops->reusable && service->torndown &&
 		 !service->enabled && !service->users &&
+		 !service->pending_open &&
 		 bitmap_empty(service->cmd_map, MAX_PENDING_CMDS));
 }
 

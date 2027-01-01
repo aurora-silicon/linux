@@ -206,7 +206,7 @@ static struct apple_connector con;
 static void run_retries(void) { assert(!ep.lock);if(ep.service_work.pending) { ep.service_work.pending=false;afk_service_worker(&ep.service_work); } }
 static const struct apple_epic_service_ops ops={.name="dcpav-service-epic",.reusable=true,.prepare=dcpavserv_prepare,.revalidate=dcpavserv_revalidate,.init=dcpavserv_init,.teardown=dcpavserv_teardown};
 static const struct apple_epic_service_ops announcement_ops[]={
-    {.name="dcpav-service-epic",.reusable=true,.prepare=dcpavserv_prepare,.revalidate=dcpavserv_revalidate,.init=dcpavserv_init,.teardown=dcpavserv_teardown},
+    {.name="dcpav-service-epic",.reusable=true,.singleton=true,.prepare=dcpavserv_prepare,.revalidate=dcpavserv_revalidate,.init=dcpavserv_init,.teardown=dcpavserv_teardown},
     {.name="dcpdp-service-epic",.reusable=true,.optional=true,.prepare=dcpdpserv_prepare,.teardown=dcpdpserv_teardown},
     {.name=""}
 };
@@ -427,6 +427,14 @@ static void repeated_announcements(void)
     legacy=prepare(13,0,name,native_class);assert(legacy);probes=con.hotplug_wq; /* detach may queue its own probe */
     d.typec_generation++;afk_service_publish(legacy);dcpavserv_init(legacy,name,native_class,0);
     assert(d.dcpavserv.service==legacy && con.hotplug_wq==probes);dpavservep_detach(&d);
+    /* Desktop 26.x re-probes on every announcement: each sink attach brings one. */
+    d.desktop=&d;
+    for(int i=0;i<2;i++) {
+        legacy=prepare(13,0,name,native_class);assert(legacy);probes=con.hotplug_wq;
+        d.typec_generation++;afk_service_publish(legacy);dcpavserv_init(legacy,name,native_class,0);
+        assert(d.dcpavserv.service==legacy && con.hotplug_wq==probes+1);dpavservep_detach(&d);
+    }
+    d.desktop=NULL;
     ep.wire_v2=true;ep.endpoint=0x2a;d.external_physically_absent=false;
     announce(U16_MAX,name,native_class,U16_MAX);assert(d.dcpavserv.service && d.dcpavserv.service->channel==U16_MAX);
     dpavservep_detach(&d);
@@ -571,6 +579,73 @@ static void singleton_rejected_replacement(void)
     memset(ep.services,0,sizeof(ep.services));ep.num_channels=AFK_MAX_CHANNEL;ep.ops=announcement_ops;
     puts("PASS a singleton replacement rejected for lack of a slot leaves the previous instance usable; an admitted one retires it");
 }
+static void singleton_pending_open_supersede(void)
+{
+    /*
+     * Regression for AFKV2 singleton supersede of a parked pending_open slot:
+     * 1) Channel 13 live with an unanswered command -> closed (slot stays busy).
+     * 2) Re-announcement on channel 13 parks a second slot with pending_open.
+     * 3) Announcement on channel 17 is admitted and opens: the parked slot must
+     *    be discarded properly (pending_open cleared), not left torndown with
+     *    pending_open=true where slot reuse either dereferences NULL ops or
+     *    tears down a later live service in afk_retry_service_init().
+     */
+    for (unsigned mode = 0; mode < 2; mode++) {
+        memset(ep.services, 0, sizeof(ep.services));
+        ep.ops = announcement_ops;
+        ep.match_epic_name = true;
+        ep.num_channels = 0;
+        ep.service_work.pending = false;
+        d.fw_compat = DCP_FIRMWARE_H17P;
+        d.dcpavserv.enabled = false;
+        d.dcpavserv.service = NULL;
+
+        announce(13, name, class, 13);
+        struct apple_epic_service *s13 = d.dcpavserv.service;
+        assert(s13 && s13->channel == 13 && s13->enabled);
+        s13->cmd_map[0] = 1; /* unanswered command keeps slot 0 busy */
+
+        closed(13, 0x6a01, 0);
+        assert(!d.dcpavserv.enabled && !d.dcpavserv.service && s13->torndown);
+
+        /* Re-announcement on channel 13 parks slot 1 as pending_open. */
+        announce(13, name, class, 13);
+        assert(ep.services[1].pending_open && ep.services[1].channel == 13);
+        assert(ep.service_work.pending);
+
+        /* New announcement on channel 17 supersedes the parked singleton. */
+        announce(17, name, class, 17);
+        struct apple_epic_service *s17 = d.dcpavserv.service;
+        assert(s17 && s17->channel == 17 && s17->enabled);
+        assert(!ep.services[1].pending_open && !ep.services[1].ops);
+
+        if (mode == 0) {
+            /* Rejected optional service reuses slot 1 (ops becomes NULL). */
+            announce(19, "dcpdp-service-epic", class, 19);
+            run_retries();
+            assert(d.dcpavserv.enabled && d.dcpavserv.service == s17 && s17->channel == 17);
+        } else {
+            /* Live replacement reuses slot 1; worker must not tear it down. */
+            closed(17, 0x6a01, 0);
+            assert(!d.dcpavserv.enabled && !d.dcpavserv.service);
+            announce(21, name, class, 21);
+            struct apple_epic_service *s21 = d.dcpavserv.service;
+            assert(s21 && s21->channel == 21 && s21->enabled);
+            run_retries();
+            assert(d.dcpavserv.enabled && d.dcpavserv.service == s21 && s21->channel == 21);
+        }
+
+        /* Clean up live service and busy slot before next iteration. */
+        if (d.dcpavserv.service)
+            closed(d.dcpavserv.service->channel, 0x6a01, 0);
+        s13->cmd_map[0] = 0;
+        run_retries();
+    }
+    memset(ep.services, 0, sizeof(ep.services));
+    ep.num_channels = AFK_MAX_CHANNEL;
+    ep.ops = announcement_ops;
+    puts("PASS singleton supersede discards a parked pending_open slot before reuse or retry");
+}
 int main(void)
 {
     d.hw.iomfb_method_profile=2;d.typec_cable_connected=true;d.typec_generation=1;d.nr_modes=1;d.connector=&con;d.dev=&d;
@@ -648,6 +723,7 @@ int main(void)
     assert(!pending->users && !d.hpd_mutex && !d.dcpavserv.lock);
     memset(&ep.services,0,sizeof(ep.services));ep.wire_v2=true;ep.endpoint=0x2a;d.hw.iomfb_method_profile=2;
     singleton_rejected_replacement();
+    singleton_pending_open_supersede();
     repeated_announcements();
     deferred_announcements();
     free(ep.command_tags);ep.command_tags=NULL;
@@ -907,13 +983,14 @@ int main(void)
         dcpavserv_teardown(&s);
         assert(!hdr_bound && !s.users);
     }
-    /* The desktop command binds through its own service lifecycle. */
+    /* Desktop 26.x: the compact announcement, without a class, carries HDR metadata too. */
     struct dcp_desktop_state desktop = {};
     d.desktop = &desktop;
-    assert(!dcpavserv_prepare(&s, name, class, 0));
-    dcpavserv_init(&s, name, class, 0);
-    assert(d.dcpavserv.service == &s && !hdr_bound);
+    assert(!dcpavserv_prepare(&s, name, name, 0));
+    dcpavserv_init(&s, name, name, 0);
+    assert(d.dcpavserv.service == &s && hdr_bound == &s && s.users == 2);
     dcpavserv_teardown(&s);
+    assert(!hdr_bound && !s.users);
     assert(!allocations && !d.hpd_mutex && !d.dcpavserv.lock);
     puts("PASS: production old/new lookup and receive, exact service admission before OPEN, delayed disconnect/replug, service detach pins, legacy and AFKv2 HDR binding");
 }
@@ -1256,6 +1333,7 @@ struct apple_dcp {
     struct { struct mutex lock; unsigned enable_completion; bool enabled, late_notify; } dcpavserv;
     struct apple_dcp_afkep *dcpavservep;
     int fw_compat;
+    void *desktop;
     bool active_typec_route, typec_cable_connected;
     struct gpio_desc *hdmi_hpd;
 };
@@ -1331,6 +1409,12 @@ int main(void)
             init_error=0;
         }
     }
+    /* Desktop 26.x does not wait, even with a sink: every announcement re-probes. */
+    struct apple_dcp desk={.desktop=&desk,.typec_cable_connected=true};
+    announce=false;waits=warnings=starts=shutdowns=detaches=debug=0;
+    assert(dpavservep_init(&desk)==0);
+    assert(starts==1&&!waits&&!warnings&&!shutdowns&&!detaches&&!desk.dcpavserv.late_notify);
+    assert(desk.dcpavservep==&endpoint&&!endpoint.wire_v2);
     /* Firmware 27 speaks AFKV2 on the legacy endpoint and does not wait. */
     struct apple_dcp v27={.fw_compat=DCP_FIRMWARE_V_27_0};
     announce=false;waits=warnings=starts=shutdowns=detaches=debug=0;
