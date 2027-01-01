@@ -665,11 +665,6 @@ release_object:
 	return r;
 }
 
-static unsigned int amdgpu_gem_align_pitch(struct amdgpu_device *adev,
-					   unsigned int width,
-					   unsigned int cpp,
-					   bool tiled);
-
 static int amdgpu_gem_mmap_offset(struct drm_file *filp,
 				  struct drm_device *dev,
 				  uint32_t handle, uint64_t *offset_p,
@@ -691,32 +686,18 @@ static int amdgpu_gem_mmap_offset(struct drm_file *filp,
 	}
 	/*
 	 * Behind a non-posted VRAM BAR, a CPU fault on a VRAM-pinned scanout
-	 * BO fails with VM_FAULT_SIGBUS. Refuse dumb-buffer mmaps larger than
-	 * a hardware cursor when display scanout cannot stay in GTT so clients
-	 * like plymouth skip this card cleanly instead of crashing with SIGBUS,
-	 * while keeping cursor-sized dumb buffers (written once in GTT before
-	 * pinning, e.g. GNOME/mutter hardware cursors) and normal GTT render
-	 * buffers working.
+	 * BO fails with VM_FAULT_SIGBUS. Refuse userspace dumb-buffer mmaps
+	 * when display scanout cannot stay in GTT (pure BAR + scanout-domain
+	 * check, no BO-size heuristic) so clients such as plymouth skip this
+	 * card cleanly instead of crashing with SIGBUS, while ordinary GTT
+	 * render buffers (amdgpu_gem_mmap_ioctl(), dumb == false) stay allowed.
 	 */
 	if (dumb &&
 	    (pci_resource_flags(adev->pdev, 0) & IORESOURCE_MEM_NONPOSTED) &&
 	    !(amdgpu_display_supported_domains(adev, robj->flags) &
 	      AMDGPU_GEM_DOMAIN_GTT)) {
-		u64 max_cursor_bytes = 0;
-
-		if (dev->mode_config.cursor_width &&
-		    dev->mode_config.cursor_height) {
-			u32 pitch = amdgpu_gem_align_pitch(adev,
-							   dev->mode_config.cursor_width,
-							   4, 0);
-			max_cursor_bytes = ALIGN((u64)pitch *
-						 dev->mode_config.cursor_height,
-						 PAGE_SIZE);
-		}
-		if (gobj->size > max_cursor_bytes) {
-			drm_gem_object_put(gobj);
-			return -EPERM;
-		}
+		drm_gem_object_put(gobj);
+		return -EPERM;
 	}
 	*offset_p = amdgpu_bo_mmap_offset(robj);
 	drm_gem_object_put(gobj);
