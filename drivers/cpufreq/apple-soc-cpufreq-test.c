@@ -583,8 +583,9 @@ static void cft_test_lazy_idle(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->asked_pstate, 10);
 	KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
 	KUNIT_EXPECT_FALSE(test, priv->waited);
+	KUNIT_EXPECT_EQ(test, soc_t8140_info.transition_timeout_us, 2000U);
 	KUNIT_EXPECT_EQ(test, ktime_us_delta(priv->verify_deadline, priv->write_time),
-			APPLE_DVFS_TRANSITION_TIMEOUT);
+			apple_soc_cpufreq_timeout(&soc_t8140_info));
 
 	/* The cluster accepted it: the timer has nothing to say or do. */
 	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
@@ -2913,7 +2914,7 @@ static void cft_test_park_inline_verify(struct kunit *test)
 	struct apple_cpu_priv *priv = ctx->priv;
 	struct cft_cpu1 t = {};
 	unsigned long flags;
-	bool parked, active, running, from_restore;
+	bool parked, active, running, from_restore, unpark_stamped;
 	ktime_t start;
 
 	/* 1. Settled transition with queued verify_timer: inline-verify and park. */
@@ -3053,12 +3054,16 @@ static void cft_test_park_inline_verify(struct kunit *test)
 	apple_soc_cpufreq_lazy_reconcile(priv, priv->expected_pstate);
 	parked = priv->parked;
 	from_restore = priv->verify_from_restore;
+	unpark_stamped = priv->unpark_time == priv->write_time;
+	/* Keep the dwell active if the virtual CPU stalls for > 1 ms. */
+	priv->unpark_time = ktime_add_ns(ktime_get(), 60 * NSEC_PER_SEC);
 	priv->policy_min_freq = 600000;
 	apple_soc_cpufreq_lazy_reconcile(priv, priv->expected_pstate);
 	active = hrtimer_is_queued(&priv->verify_timer);
 	raw_spin_unlock(&priv->lock);
 	KUNIT_EXPECT_FALSE(test, parked);
 	KUNIT_EXPECT_TRUE(test, from_restore);
+	KUNIT_EXPECT_TRUE(test, unpark_stamped);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(priv->parked));
 	KUNIT_EXPECT_TRUE(test, active);
 
@@ -3106,6 +3111,23 @@ static void cft_test_park_inline_verify(struct kunit *test)
 }
 
 /*
+ * Keep a freshly stamped unpark_time inside APPLE_PARK_MIN_IDLE_NS even if the
+ * virtual CPU stalls for more than 1 ms under QEMU, after verifying that
+ * unpark() recorded write_time.
+ */
+static void cft_hold_restore_dwell(struct kunit *test,
+				   struct apple_cpu_priv *priv)
+{
+	bool stamped;
+
+	raw_spin_lock(&priv->lock);
+	stamped = priv->unpark_time == priv->write_time;
+	priv->unpark_time = ktime_add_ns(ktime_get(), 60 * NSEC_PER_SEC);
+	raw_spin_unlock(&priv->lock);
+	KUNIT_EXPECT_TRUE(test, stamped);
+}
+
+/*
  * Repeated rapid park/unpark cycles must not thrash: within
  * APPLE_PARK_MIN_IDLE_NS of an unpark restore, idle entries refuse inline-verify
  * re-parking and keep verify_timer armed (even across repeated wake/idle loops
@@ -3131,6 +3153,7 @@ static void cft_test_park_restore_dwell(struct kunit *test)
 	apple_soc_cpufreq_park_wake(priv);
 	queued = hrtimer_is_queued(&priv->verify_timer);
 	from_restore = priv->verify_from_restore;
+	cft_hold_restore_dwell(test, priv);
 	KUNIT_EXPECT_TRUE(test, parked);
 	KUNIT_EXPECT_FALSE(test, priv->parked);
 	KUNIT_EXPECT_TRUE(test, queued);
@@ -3181,6 +3204,7 @@ static void cft_test_park_restore_dwell(struct kunit *test)
 	 */
 	apple_soc_cpufreq_park_wake(priv);
 	apple_soc_cpufreq_park_wake(priv);
+	cft_hold_restore_dwell(test, priv);
 	KUNIT_EXPECT_FALSE(test, priv->parked);
 	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&priv->verify_timer));
 	KUNIT_EXPECT_TRUE(test, priv->verify_from_restore);
@@ -3205,6 +3229,7 @@ static void cft_test_park_restore_dwell(struct kunit *test)
 	 */
 	apple_soc_cpufreq_park_wake(priv);
 	apple_soc_cpufreq_park_wake(priv);
+	cft_hold_restore_dwell(test, priv);
 	KUNIT_EXPECT_EQ(test, priv->restores, 3);
 	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
 	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);

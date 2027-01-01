@@ -408,6 +408,7 @@ static const struct apple_soc_cpufreq_info soc_t6020_info = {
 static const struct apple_soc_cpufreq_info soc_t8140_info = {
 	.verify_transition = true,
 	.needs_thermal_policy = true,
+	.transition_timeout_us = 2000,
 	.min_pstate = 1,
 	.max_pstate = 31,
 	.ps1_mask = APPLE_DVFS_CMD_PS1,
