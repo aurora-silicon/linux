@@ -6603,10 +6603,10 @@ static_assert(sizeof(struct dcp_iomfb_get_block_req) == 0x5c);
 static_assert(sizeof(struct dcp_iomfb_get_block_resp) == 0x1004);
 
 /*
- * One block call on its own IOMFB transaction, with the references of
- * dcp_v27_set_cm_mode(): the transaction's release owns one and the caller
- * the other, so a reply that comes after the wait gave up lands in memory
- * the transaction still owns.  @buf holds the request, then the reply.
+ * One block call on its own IOMFB transaction: the transaction's release owns
+ * one reference and the caller the other, so a reply that comes after the wait
+ * gave up lands in memory the transaction still owns.  @buf holds the request,
+ * then the reply.
  */
 struct dcp_block_rpc {
 	struct iomfb_transaction transaction;
