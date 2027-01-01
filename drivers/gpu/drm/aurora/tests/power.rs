@@ -2797,6 +2797,47 @@ mod suite {
     }
 
     #[test]
+    fn test_m5_thermal_feedback_loss() {
+        use fw::{M5PowerProfile::{Balanced, LowPower, Performance}, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const TARGET: Option<i32> = Some(100_000);
+        const MAX: u32 = 345_262;
+
+        // Lose just the temperature, or the whole provider including the passive trip.
+        for missing in [TARGET, None] {
+            let mut st = M5ThermalState::new();
+            let mut step = |trip, temp, live, cap, profile, idle, tick: u64| {
+                st.step(trip, live, MAX, 80_000, false, cap, profile, temp, true, idle, tick * T).0
+            };
+            let hot = ok!(step(TARGET, Some(105_000), MAX, 0, Balanced, false, 1));
+            checks!(hot > 10_000 && hot < MAX);
+            eqs!(
+                // One miss holds the hot budget. Sustained loss applies the PI floor
+                // and reasserts it if firmware rewrites the live word.
+                step(missing, None, hot, 0, Balanced, false, 2) => None,
+                step(missing, None, hot, 0, Balanced, false, 3) => Some(10_000),
+                step(missing, None, MAX, 0, Balanced, false, 4) => Some(10_000),
+                // A tighter CLPC cap takes effect immediately and stays until a good sample.
+                step(missing, None, 10_000, 7_500, LowPower, false, 5) => Some(7_500),
+                step(missing, None, 7_500, 0, Performance, false, 6) => None,
+            );
+            let recovered = ok!(step(TARGET, Some(98_000), 7_500, 0, Performance, false, 7));
+            checks!(recovered > 10_000 && recovered < MAX);
+            eqs!(
+                step(missing, None, recovered, 0, Performance, false, 8) => None,
+                step(TARGET, Some(60_000), recovered, 0, Performance, false, 9) => Some(MAX),
+                // A cold die can heat up during a prolonged outage. Idle still releases.
+                step(missing, None, MAX, 0, Performance, false, 10) => None,
+                step(missing, None, MAX, 0, Performance, false, 11) => Some(10_000),
+                step(None, None, 10_000, 0, Performance, true, 12) => Some(MAX),
+                step(None, None, MAX, 0, Performance, false, 13) => None,
+                step(None, None, MAX, 0, Performance, false, 14) => Some(10_000),
+            );
+        }
+    }
+
+    #[test]
     fn test_m5_thermal_t8142_capability_and_budget_control() {
         use fw::{M5PowerProfile, M5ThermalState};
 
@@ -3126,6 +3167,35 @@ mod suite {
                 false, false, false, false, false, false, None,
             ) => (power::ClassicPowerSchedule::None, false)
         );
+    }
+
+    #[test]
+    fn test_classic_governor_current_load_pct() {
+        use power::{Governor, FLOOR, RAMP_WINDOW_NS as R, WINDOW_NS as W};
+        const TOP: u32 = 8;
+        const T: u64 = 1_000_000_000;
+
+        let mut g = Governor::new(TOP);
+        eqs!(g.govern(T, TOP, false) => FLOOR, g.current_load_pct(T, false) => 0);
+        /* A cold burst reports its live load before the first window closes, while
+         * `average` has not moved yet (the case the cooling device must not miss). */
+        g.busy(T);
+        eqs!(g.current_load_pct(T + R, true) => 100, g.average => 0);
+        eqs!(g.govern(T + W, TOP, true) => TOP, g.current_load_pct(T + W, true) => 100);
+        /* Idle falls back to the smoothed average, which decays with the governor. */
+        g.idle(T + W);
+        eqs!(g.current_load_pct(T + W, false) => g.average);
+        checks!(g.current_load_pct(T + W, false) > 0);
+        eqs!(g.govern(T + 6 * W, TOP, false) => FLOOR, g.current_load_pct(T + 6 * W, false) => 0);
+        /* A busy engine never reports below its smoothed average. */
+        let mut h = Governor::new(TOP);
+        eqs!(h.govern(T, TOP, false) => FLOOR);
+        h.busy(T);
+        eqs!(h.govern(T + W, TOP, true) => TOP);
+        h.idle(T + W + W / 2);
+        h.busy(T + 2 * W - 1);
+        let avg = h.average;
+        checks!(h.current_load_pct(T + 2 * W - 1, true) >= avg);
     }
 
     #[test]

@@ -48,10 +48,13 @@ def feature_bits(text, enum_name, prefix):
         # The headers use 1ULL << n (Aurora) and (1UL) << n / ((1ULL) << n)
         # (Asahi). Whitespace and parentheses do not change a single shift.
         expr = re.sub(r'[\s()]', '', expr)
-        match = re.fullmatch(r'1(?:U(?:LL?)?|LL?U?)?<<([0-9]+)', expr.upper())
+        match = re.fullmatch(r'1(?:U(?:LL?)?|LL?U?)?<<(0[0-7]*|[1-9][0-9]*)', expr.upper())
         if not match:
             raise ValueError(f'{name}: expected an explicit one-bit shift, got {expr}')
-        bit = int(match.group(1))
+        # C treats a leading zero as octal, not decimal. Use the value
+        # the UAPI compiler sees so the collision check cannot disagree.
+        literal = match.group(1)
+        bit = int(literal, 8 if literal.startswith('0') else 10)
         if bit >= 64:
             raise ValueError(f'{name}: bit {bit} exceeds the 64-bit feature field')
         if bit in bits:
@@ -62,7 +65,8 @@ def feature_bits(text, enum_name, prefix):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mutation', choices=('aurora-bit33-collision', 'asahi-enum-macro-collision', 'out-of-range', 'nonsingle-bit'))
+    parser.add_argument('--mutation', choices=('aurora-bit33-collision', 'asahi-enum-macro-collision',
+                                               'out-of-range', 'nonsingle-bit', 'octal-collision', 'invalid-octal'))
     args = parser.parse_args()
     for driver, (enum_name, prefix) in HEADERS.items():
         text = (ROOT / 'include/uapi/drm' / f'{driver}_drm.h').read_text()
@@ -78,6 +82,11 @@ def main():
             text += f'\n#define {prefix}TEST_RANGE (1ULL << 64)\n'
         if driver == 'aurora' and args.mutation == 'nonsingle-bit':
             text += f'\n#define {prefix}TEST_MASK (3ULL << 36)\n'
+        if driver == 'aurora' and args.mutation == 'octal-collision':
+            # 011 is bit 9 in C, already assigned; decimal 11 is free.
+            text += f'\n#define {prefix}TEST_OCTAL (1ULL << 011)\n'
+        if driver == 'aurora' and args.mutation == 'invalid-octal':
+            text += f'\n#define {prefix}TEST_OCTAL (1ULL << 038)\n'
         try:
             bits = feature_bits(text, enum_name, prefix)
         except ValueError as exc:

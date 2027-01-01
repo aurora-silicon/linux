@@ -487,6 +487,7 @@ bool avd_h264_slice_fits(const struct v4l2_ctrl_h264_sps *sps, size_t held,
 bool avd_h264_scaling_is_flat(const struct v4l2_ctrl_h264_pps *pps,
 			      const struct v4l2_ctrl_h264_scaling_matrix *scaling);
 u32 avd_h264_dblk_inst(const struct v4l2_ctrl_h264_slice_params *sl);
+u32 avd_h264_weight_offset_inst(s32 offset, u8 bit_depth_minus8);
 u32 avd_hevc_dblk_inst(const struct v4l2_ctrl_hevc_sps *sps,
 		       const struct v4l2_ctrl_hevc_pps *pps,
 		       const struct v4l2_ctrl_hevc_slice_params *sl);

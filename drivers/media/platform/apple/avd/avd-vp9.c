@@ -62,7 +62,7 @@
 #define VP9_ERR_RES(v)		FIELD_PREP(BIT(20), !!(v))
 #define VP9_HAS_REF(v)		FIELD_PREP(BIT(21), !!(v))
 #define VP9_SEG_ABS(v)		FIELD_PREP(BIT(22), !!(v))
-#define VP9_SEG_UDATA_TEMP(v)	FIELD_PREP(BIT(23), !!(v))
+#define VP9_SEG_TEMPORAL_UPDATE(v) FIELD_PREP(BIT(23), !!(v))
 #define VP9_SEG_UPDATE_MAP(v)	FIELD_PREP(BIT(24), !!(v))
 #define VP9_SEG_ENABLED(v)	FIELD_PREP(BIT(25), !!(v))
 #define VP9_SEG_RESET(v)	FIELD_PREP(BIT(26), !!(v))
@@ -379,6 +379,7 @@ static u32 make_flags1(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	struct avd_vp9_ctx *vp9_ctx = ctx->priv;
 	const struct v4l2_ctrl_vp9_frame *frame = run->decode_params;
 	struct avd_decoded_buffer *dst, *last, *golden, *alt;
+	bool seg_en, seg_map;
 
 	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
 	if (frame->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
@@ -423,15 +424,23 @@ static u32 make_flags1(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	flags |=
 		VP9_ERR_RES(frame->flags & V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT);
 
-	flags |= VP9_SEG_ABS(frame->seg.flags &
-			     V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE);
-	flags |= VP9_SEG_UDATA_TEMP(
-		frame->seg.flags & V4L2_VP9_SEGMENTATION_FLAG_UPDATE_DATA &&
-		frame->seg.flags & V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE);
-	flags |= VP9_SEG_UPDATE_MAP(frame->seg.flags &
-				    V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP);
-	flags |= VP9_SEG_ENABLED(frame->seg.flags &
-				 V4L2_VP9_SEGMENTATION_FLAG_ENABLED);
+	seg_en = !!(frame->seg.flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED);
+	seg_map = seg_en &&
+		  (frame->seg.flags & V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP);
+
+	flags |= VP9_SEG_ABS(seg_en &&
+			     (frame->seg.flags &
+			      V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE));
+	/*
+	 * VP9 6.2.11: segmentation_temporal_update depends on
+	 * segmentation_enabled and segmentation_update_map, independent of
+	 * segmentation_update_data (which only updates feature values).
+	 */
+	flags |= VP9_SEG_TEMPORAL_UPDATE(seg_map &&
+			(frame->seg.flags &
+			 V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE));
+	flags |= VP9_SEG_UPDATE_MAP(seg_map);
+	flags |= VP9_SEG_ENABLED(seg_en);
 
 	flags |= VP9_HAS_REF(avd_vp9_uses_prev_mv(frame, &vp9_ctx->last));
 
@@ -828,6 +837,11 @@ avd_vp9_frame_fits(const struct v4l2_ctrl_vp9_frame *frame, u32 width,
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_vp9_frame_fits);
 
+static bool avd_vp9_allows_smaller_frames(const struct avd_dev *avd)
+{
+	return avd_backend_is_open(avd) || avd_backend_is_qfw(avd);
+}
+
 static int validate_dec_params(struct avd_ctx *ctx,
 			       const struct v4l2_ctrl_vp9_frame *dec_params)
 {
@@ -840,12 +854,14 @@ static int validate_dec_params(struct avd_ctx *ctx,
 	/*
 	 * The CAPTURE format is at least 64x64, the minimum of the VP9 frame
 	 * size range, so a smaller frame is decoded into a 64x64 buffer, as
-	 * H.264, HEVC and AV1 frames are. That is measured on the legacy
-	 * transport only. The firmware transports keep the 64-pixel floor
-	 * until it is measured there: an input their firmware does not
-	 * expect can reset the engine instead of failing the frame.
+	 * H.264, HEVC and AV1 frames are. Both open-firmware transports
+	 * (legacy and queued) build the same VP instruction program and
+	 * decode sub-64 frames directly. The Apple and Kopsia firmware
+	 * backends keep the 64-pixel floor until it is measured there: an
+	 * input their firmware does not expect can reset the engine instead
+	 * of failing the frame.
 	 */
-	if (!avd_backend_is_open(ctx->dev) &&
+	if (!avd_vp9_allows_smaller_frames(ctx->dev) &&
 	    (dec_params->frame_width_minus_1 + 1 < 64 ||
 	     dec_params->frame_height_minus_1 + 1 < 64))
 		return -EINVAL;
@@ -862,16 +878,17 @@ static int validate_dec_params(struct avd_ctx *ctx,
 			       64);
 
 	/*
-	 * A larger frame needs a new capture format. On the legacy transport
-	 * a smaller one is decoded into the current buffers with their
-	 * stride: VP9 inter frames can change size and keep predicting from
-	 * references of the old size, which set_refs() scales, so userspace
-	 * may keep the buffers. The firmware transports keep requiring the
-	 * format's size until that is measured there, as for the floor above.
+	 * A larger frame needs a new capture format. On the open-firmware
+	 * transports (legacy and queued) a smaller one is decoded into the
+	 * current buffers with their stride: VP9 inter frames can change
+	 * size and keep predicting from references of the old size, which
+	 * set_refs() scales, so userspace may keep the buffers. The Apple
+	 * and Kopsia firmware backends keep requiring the format's size
+	 * until that is measured there, as for the floor above.
 	 */
 	width = ctx->decoded_fmt.fmt.pix_mp.width;
 	height = ctx->decoded_fmt.fmt.pix_mp.height;
-	if (avd_backend_is_open(ctx->dev) ?
+	if (avd_vp9_allows_smaller_frames(ctx->dev) ?
 	    (aligned_width > width || aligned_height > height) :
 	    (aligned_width != width || aligned_height != height)) {
 		dev_err(ctx->dev->dev,
@@ -2646,6 +2663,96 @@ static void avd_vp9_make_flags1_refs_test(struct kunit *test)
 	avd_ref_withdraw(ctx, ref_a);
 }
 
+static void avd_vp9_make_flags1_seg_test(struct kunit *test)
+{
+	const u32 seg_mask = VP9_SEG_ABS(1) | VP9_SEG_TEMPORAL_UPDATE(1) |
+			     VP9_SEG_UPDATE_MAP(1) | VP9_SEG_ENABLED(1);
+	const struct {
+		const char *name;
+		u8 seg_flags;
+		u32 expected;
+	} cases[] = {
+		{
+			"temporal map update without update_data",
+			V4L2_VP9_SEGMENTATION_FLAG_ENABLED |
+			V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP |
+			V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE,
+			VP9_SEG_ENABLED(1) | VP9_SEG_UPDATE_MAP(1) |
+			VP9_SEG_TEMPORAL_UPDATE(1),
+		},
+		{
+			"temporal map update with update_data and abs",
+			V4L2_VP9_SEGMENTATION_FLAG_ENABLED |
+			V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP |
+			V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE |
+			V4L2_VP9_SEGMENTATION_FLAG_UPDATE_DATA |
+			V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE,
+			VP9_SEG_ENABLED(1) | VP9_SEG_UPDATE_MAP(1) |
+			VP9_SEG_TEMPORAL_UPDATE(1) | VP9_SEG_ABS(1),
+		},
+		{
+			"persisted abs feature mode without map or data update",
+			V4L2_VP9_SEGMENTATION_FLAG_ENABLED |
+			V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE,
+			VP9_SEG_ENABLED(1) | VP9_SEG_ABS(1),
+		},
+		{
+			"temporal flag ignored when update_map is clear",
+			V4L2_VP9_SEGMENTATION_FLAG_ENABLED |
+			V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE |
+			V4L2_VP9_SEGMENTATION_FLAG_UPDATE_DATA,
+			VP9_SEG_ENABLED(1),
+		},
+		{
+			"all seg bits cleared when segmentation is disabled",
+			V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP |
+			V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE |
+			V4L2_VP9_SEGMENTATION_FLAG_UPDATE_DATA |
+			V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE,
+			0,
+		},
+	};
+	struct avd_decoded_buffer *dst;
+	struct avd_vp9_ctx *vp9_ctx;
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct avd_frame building = {};
+	struct v4l2_ctrl_vp9_frame frame = {
+		.flags = V4L2_VP9_FRAME_FLAG_SHOW_FRAME,
+	};
+	struct avd_vp9_run run = {};
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	vp9_ctx = kunit_kzalloc(test, sizeof(*vp9_ctx), GFP_KERNEL);
+	dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, vp9_ctx);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+
+	ctx->dev = avd;
+	ctx->priv = vp9_ctx;
+	spin_lock_init(&ctx->ref_lock);
+	INIT_LIST_HEAD(&ctx->refs);
+	init_waitqueue_head(&ctx->ref_wait);
+	building.ctx = ctx;
+	avd->building = &building;
+
+	run.base.bufs.dst = &dst->base.vb;
+	run.decode_params = &frame;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		u32 flags;
+
+		frame.seg.flags = cases[i].seg_flags;
+		flags = make_flags1(ctx, &run) & seg_mask;
+		KUNIT_EXPECT_EQ_MSG(test, flags, cases[i].expected, "%s",
+				    cases[i].name);
+		avd_frame_put_refs(&building);
+	}
+}
+
 static void avd_vp9_check_refs_self_dst_test(struct kunit *test)
 {
 	struct avd_decoded_buffer *dst, *ref;
@@ -3104,14 +3211,120 @@ static void avd_vp9_stale_probs_test(struct kunit *test)
 	}
 }
 
+static void avd_vp9_validate_dec_params_transport_test(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		const struct avd_backend_ops *backend;
+		bool allows_smaller;
+	} backends[] = {
+		{ "open-compat", &avd_open_backend, true },
+		{ "open-queue", &avd_qfw_backend, true },
+		{ "apple", &avd_apple_backend, false },
+		{ "kopsia", &avd_kopsia_backend, false },
+		{ "none", NULL, false },
+	};
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct v4l2_ctrl_vp9_frame frame = {};
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	ctx->dev = avd;
+	ctx->decoded_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(backends); i++) {
+		int small_ret = backends[i].allows_smaller ? 0 : -EINVAL;
+
+		avd->backend = backends[i].backend;
+
+		/* Sub-64x64 into a 64x64 CAPTURE buffer. */
+		ctx->coded_fmt.fmt.pix_mp.width = 64;
+		ctx->coded_fmt.fmt.pix_mp.height = 64;
+		ctx->decoded_fmt.fmt.pix_mp.width = 64;
+		ctx->decoded_fmt.fmt.pix_mp.height = 64;
+
+		frame.frame_width_minus_1 = 7;
+		frame.frame_height_minus_1 = 7;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    small_ret, "%s 8x8 in 64x64",
+				    backends[i].name);
+
+		frame.frame_width_minus_1 = 31;
+		frame.frame_height_minus_1 = 15;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    small_ret, "%s 32x16 in 64x64",
+				    backends[i].name);
+
+		frame.frame_width_minus_1 = 63;
+		frame.frame_height_minus_1 = 31;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    small_ret, "%s 64x32 in 64x64",
+				    backends[i].name);
+
+		frame.frame_width_minus_1 = 31;
+		frame.frame_height_minus_1 = 63;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    small_ret, "%s 32x64 in 64x64",
+				    backends[i].name);
+
+		/* Exact 64x64 works on every backend. */
+		frame.frame_width_minus_1 = 63;
+		frame.frame_height_minus_1 = 63;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    0, "%s 64x64 in 64x64",
+				    backends[i].name);
+
+		/* In-place smaller-than-CAPTURE resize (960x540 in 1920x1088). */
+		ctx->coded_fmt.fmt.pix_mp.width = 1920;
+		ctx->coded_fmt.fmt.pix_mp.height = 1088;
+		ctx->decoded_fmt.fmt.pix_mp.width = 1920;
+		ctx->decoded_fmt.fmt.pix_mp.height = 1088;
+
+		frame.frame_width_minus_1 = 959;
+		frame.frame_height_minus_1 = 539;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    small_ret, "%s 960x540 in 1920x1088",
+				    backends[i].name);
+
+		/* Exact 1920x1080 (aligns to 1920x1088) works on every backend. */
+		frame.frame_width_minus_1 = 1919;
+		frame.frame_height_minus_1 = 1079;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    0, "%s 1920x1080 in 1920x1088",
+				    backends[i].name);
+
+		/* Larger than CAPTURE is refused on every backend. */
+		frame.frame_width_minus_1 = 1983;
+		frame.frame_height_minus_1 = 1079;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    -EINVAL, "%s 1984x1080 in 1920x1088",
+				    backends[i].name);
+
+		/* Larger than OUTPUT coded_fmt is refused even if CAPTURE fits. */
+		ctx->coded_fmt.fmt.pix_mp.width = 640;
+		ctx->coded_fmt.fmt.pix_mp.height = 368;
+		frame.frame_width_minus_1 = 959;
+		frame.frame_height_minus_1 = 539;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    -EINVAL, "%s 960x540 > coded 640x368",
+				    backends[i].name);
+	}
+}
+
 static struct kunit_case avd_vp9_state_test_cases[] = {
 	KUNIT_CASE(avd_vp9_uses_prev_mv_test),
 	KUNIT_CASE(avd_vp9_past_independence_seg_reset_test),
 	KUNIT_CASE(avd_vp9_make_flags1_refs_test),
+	KUNIT_CASE(avd_vp9_make_flags1_seg_test),
 	KUNIT_CASE(avd_vp9_check_refs_self_dst_test),
 	KUNIT_CASE(avd_vp9_single_fetch_tiles_test),
 	KUNIT_CASE(avd_vp9_frame_prepare_tiles_test),
 	KUNIT_CASE(avd_vp9_stale_probs_test),
+	KUNIT_CASE(avd_vp9_validate_dec_params_transport_test),
 	{}
 };
 

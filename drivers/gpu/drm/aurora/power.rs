@@ -368,6 +368,24 @@ impl Governor {
         }
     }
 
+    /// Live utilization percentage (0..=100) for thermal power accounting: the smoothed
+    /// average, raised to the open window's measured busy share while work is outstanding,
+    /// so a burst is reported before its first window closes (drm/asahi g16
+    /// `Governor::current_load_pct()`).
+    pub(crate) fn current_load_pct(&self, now: u64, busy: bool) -> u32 {
+        if !busy {
+            return self.average.min(100);
+        }
+        let window = now.saturating_sub(self.window_ns);
+        let active = self.busy_since.map_or(0, |since| now.saturating_sub(since));
+        let live = if window > 0 {
+            utilization(self.busy_ns.saturating_add(active), window)
+        } else {
+            100
+        };
+        self.average.max(live).min(100)
+    }
+
     /// Whether an idle engine still has a state above the floor to give back.
     pub(crate) fn decaying(&self) -> bool {
         self.busy_since.is_none() && self.demand > FLOOR

@@ -723,6 +723,7 @@ struct ave_session {
 	unsigned int index; /* in ave_dev.sessions[] */
 	bool fw_open; /* Open sent, Close not yet */
 	bool resume; /* closed for system sleep, reopen on next frame */
+	bool pm_held; /* holds a runtime PM reference on the encoder */
 	bool copy_noted;
 	/* CBR: bytes under budget so far, and who pads (see ave_sess_cbr_fill()) */
 	s64 cbr_surplus;

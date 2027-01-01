@@ -584,8 +584,9 @@ static struct device *macsmc_test_attach_dev(struct kunit *test,
 }
 
 /*
- * An SMC that works through its commands in order. It gets to the first only after the driver
- * stopped waiting for it, and to every other one 20 ms after it came or the one before was done.
+ * An SMC that works through its commands in order. It gets to the first after first_ms, by default
+ * only when the driver stopped waiting for it, and to every other one 20 ms after it came or the
+ * one before was done.
  */
 struct macsmc_test_slow_smc {
 	struct apple_smc *smc;
@@ -599,6 +600,8 @@ struct macsmc_test_slow_smc {
 		u32 written;
 	} cmds[8];
 	unsigned int in, out;
+	/* When the SMC gets to the first command. */
+	unsigned int first_ms;
 	/* The first command is never answered. */
 	bool lose_first;
 	/* The next command can't be sent. */
@@ -675,7 +678,7 @@ static int macsmc_test_slow_send(struct apple_smc *smc, u64 msg)
 	due = jiffies;
 	if (slow->out < slow->in && time_after(slow->cmds[slow->in - 1].due, due))
 		due = slow->cmds[slow->in - 1].due;
-	due += msecs_to_jiffies(slow->in ? 20 : MACSMC_TEST_LATE_MS);
+	due += msecs_to_jiffies(slow->in ? 20 : slow->first_ms);
 	slow->cmds[slow->in].msg = msg;
 	slow->cmds[slow->in++].due = due;
 	/* Without the mailbox's interrupt, a reply comes only when it is polled for. */
@@ -711,6 +714,7 @@ static struct macsmc_test_slow_smc *macsmc_test_slow_start(struct kunit *test, b
 	slow = kunit_kzalloc(test, sizeof(*slow), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, slow);
 	slow->smc = smc;
+	slow->first_ms = MACSMC_TEST_LATE_MS;
 	spin_lock_init(&slow->lock);
 	INIT_DELAYED_WORK(&slow->work, macsmc_test_slow_work);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, macsmc_test_slow_stop, slow), 0);
@@ -2290,6 +2294,166 @@ static void macsmc_port_settle_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, smc->sleep_warned);
 }
 
+static int macsmc_test_saved_open(struct apple_smc *smc)
+{
+	return 0;
+}
+
+static int macsmc_test_prepare(struct apple_smc *smc)
+{
+	return apple_smc_prepare(smc->dev);
+}
+
+static int macsmc_test_begin(struct apple_smc *smc)
+{
+	int ret = apple_smc_sleep_saved_begin(smc);
+
+	if (!ret) {
+		smc->saved_scope = false;
+		smc->saved_blocked = false;
+		mutex_unlock(&smc->mutex);
+	}
+	return ret;
+}
+
+/* The steps of a deep sleep that need the SMC to be done with every command. */
+static const struct macsmc_sleep_step {
+	const char *name;
+	int (*run)(struct apple_smc *smc);
+	/* It goes on to tell the SMC of the sleep. */
+	bool warns;
+} macsmc_sleep_steps[] = {
+	{ "prepare", macsmc_test_prepare, true },
+	{ "saved lane", macsmc_test_begin },
+};
+
+KUNIT_ARRAY_PARAM_DESC(macsmc_sleep, macsmc_sleep_steps, name);
+
+/* A deep sleep on a Mac with the saved lane begins, and the slow SMC answers the commands. */
+static struct macsmc_test_slow_smc *macsmc_test_slow_sleep(struct kunit *test)
+{
+	struct macsmc_test_slow_smc *slow;
+
+	if (!IS_ENABLED(CONFIG_SUSPEND))
+		kunit_skip(test, "CONFIG_SUSPEND disabled");
+
+	slow = macsmc_test_slow_start(test, false);
+	slow->smc->saved_enabled = true;
+	slow->smc->sleep_policy = &macsmc_test_policy;
+	kunit_activate_static_stub(test, apple_smc_saved_open, macsmc_test_saved_open);
+	kunit_activate_static_stub(test, apple_smc_saved_recv, macsmc_test_saved_recv);
+	kunit_activate_static_stub(test, apple_smc_saved_event, macsmc_test_saved_event);
+	pm_suspend_clear_flags();
+	pm_set_suspend_via_firmware();
+	return slow;
+}
+
+/* A read by another thread. */
+struct macsmc_test_reader {
+	struct work_struct work;
+	struct kunit *test;
+	struct apple_smc *smc;
+	u16 value;
+	int ret;
+};
+
+static void macsmc_test_reader_work(struct work_struct *work)
+{
+	struct macsmc_test_reader *reader = container_of(work, struct macsmc_test_reader, work);
+
+	current->kunit_test = reader->test;
+	reader->ret = apple_smc_read_u16(reader->smc, 0x1111, &reader->value);
+	current->kunit_test = NULL;
+}
+
+static void macsmc_test_reader_stop(void *data)
+{
+	struct macsmc_test_reader *reader = data;
+
+	flush_work(&reader->work);
+}
+
+/* Returns with the read on its way to the SMC. */
+static struct macsmc_test_reader *macsmc_test_reader_start(struct kunit *test,
+							   struct macsmc_test_slow_smc *slow)
+{
+	struct macsmc_test_reader *reader;
+	int i;
+
+	reader = kunit_kzalloc(test, sizeof(*reader), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, reader);
+	reader->test = test;
+	reader->smc = slow->smc;
+	INIT_WORK(&reader->work, macsmc_test_reader_work);
+	queue_work(system_dfl_wq, &reader->work);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, macsmc_test_reader_stop, reader), 0);
+	for (i = 0; i < 1000 && !READ_ONCE(slow->in); i++)
+		usleep_range(1000, 2000);
+	KUNIT_ASSERT_EQ(test, slow->in, 1U);
+	return reader;
+}
+
+/* The SMC works on another thread's command, a temperature read for one. The sleep waits for it. */
+static void macsmc_sleep_during_command_test(struct kunit *test)
+{
+	const struct macsmc_sleep_step *step = test->param_value;
+	struct macsmc_test_slow_smc *slow = macsmc_test_slow_sleep(test);
+	struct macsmc_test_reader *reader;
+
+	slow->first_ms = SMC_TIMEOUT_MS / 5;
+	reader = macsmc_test_reader_start(test, slow);
+	KUNIT_EXPECT_EQ(test, step->run(slow->smc), 0);
+	flush_work(&reader->work);
+	KUNIT_EXPECT_EQ(test, reader->ret, 0);
+	KUNIT_EXPECT_EQ(test, reader->value, 0x1111);
+	KUNIT_EXPECT_EQ(test, slow->out, step->warns ? 2U : 1U);
+	KUNIT_EXPECT_EQ(test, slow->cmds[1].written, step->warns ? SMC_KEY(slpw) : 0U);
+	pm_suspend_clear_flags();
+}
+
+/* The SMC takes longer than the driver waits for it. The sleep waits for the late reply too. */
+static void macsmc_sleep_during_late_command_test(struct kunit *test)
+{
+	const struct macsmc_sleep_step *step = test->param_value;
+	struct macsmc_test_slow_smc *slow = macsmc_test_slow_sleep(test);
+	u16 value;
+
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(slow->smc, 0x1111, &value), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, step->run(slow->smc), 0);
+	KUNIT_EXPECT_EQ(test, slow->out, step->warns ? 2U : 1U);
+	pm_suspend_clear_flags();
+}
+
+/*
+ * An SMC that is stuck refuses the sleep, after no more than the command's time and as long again
+ * for its late reply. It isn't told of a sleep then.
+ */
+static void macsmc_sleep_during_stuck_command_test(struct kunit *test)
+{
+	const struct macsmc_sleep_step *step = test->param_value;
+	struct macsmc_test_slow_smc *slow = macsmc_test_slow_sleep(test);
+	struct macsmc_test_reader *reader;
+	unsigned long start;
+
+	slow->lose_first = true;
+	start = jiffies;
+	reader = macsmc_test_reader_start(test, slow);
+	KUNIT_EXPECT_EQ(test, step->run(slow->smc), -EBUSY);
+	KUNIT_EXPECT_LT(test, jiffies_to_msecs(jiffies - start), 3U * SMC_TIMEOUT_MS);
+	flush_work(&reader->work);
+	KUNIT_EXPECT_EQ(test, reader->ret, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, slow->in, 1U);
+	KUNIT_EXPECT_FALSE(test, slow->smc->sleep_warned);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&slow->smc->mutex));
+
+	/* Given up for good after an earlier sleep: there is nothing to wait for. */
+	slow->smc->saved_recovery = true;
+	start = jiffies;
+	KUNIT_EXPECT_EQ(test, step->run(slow->smc), -EBUSY);
+	KUNIT_EXPECT_LT(test, jiffies_to_msecs(jiffies - start), 1U * SMC_TIMEOUT_MS);
+	pm_suspend_clear_flags();
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_radio_wake_relay_test),
 	KUNIT_CASE(macsmc_key_info_lock_test),
@@ -2345,6 +2509,9 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_saved_pmvc_event_test),
 	KUNIT_CASE(macsmc_told_event_test),
 	KUNIT_CASE(macsmc_port_settle_test),
+	KUNIT_CASE_PARAM(macsmc_sleep_during_command_test, macsmc_sleep_gen_params),
+	KUNIT_CASE_PARAM(macsmc_sleep_during_late_command_test, macsmc_sleep_gen_params),
+	KUNIT_CASE_PARAM(macsmc_sleep_during_stuck_command_test, macsmc_sleep_gen_params),
 	{}
 };
 

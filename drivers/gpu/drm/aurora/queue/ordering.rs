@@ -212,6 +212,12 @@ pub(crate) fn classic_ct_wait(owner: Option<u32>, fs_wait: Option<u32>) -> Optio
     owner.filter(|&ta| fs_wait.is_none_or(|fs| fs.wrapping_sub(ta) >= 0x8000_0000))
 }
 
+/// An AS build by itself uses the ordinary compute pool. Keep ray tables and every
+/// command using the kick's SCS pool isolated from ordinary compute.
+pub(crate) fn classic_compute_isolated(cmd: &DecodedCmd, scs: crate::rt::classic::Seeds) -> bool {
+    scs.needed != 0 || cmd.compute_ray.traces()
+}
+
 /// Whether a compute command's barrier on a Classic render also holds until firmware is done with
 /// the render's job, not only until its fragment stamp. The fragment stamp already covers what the
 /// render wrote, so only an InitBM holds, on the render waited for or on any in flight. The barrier
@@ -847,6 +853,13 @@ impl ComputeLog {
             *e = m;
         }
         self.newest = self.newest.max(m.seq);
+    }
+    /// Forgets a channel that gave its QID back: kick numbers count per QID and stamps per
+    /// channel, so an old mark could hide a command of the channel's next QID.
+    pub(crate) fn clear_channel(&mut self, ch: usize) {
+        for m in self.marks.iter_mut() {
+            if m.seq != 0 && usize::from(m.ch) == ch { *m = ComputeMark::EMPTY; }
+        }
     }
     pub(crate) fn compute_prior(&self, seq: u64, back: u64, ch: usize) -> CompThrough {
         if back == 1 { return CompThrough::Newest; }

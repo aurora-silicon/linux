@@ -137,9 +137,14 @@
 &smc_hwmon {
 	#thermal-sensor-cells = <1>;
 
+	/*
+	 * For about a second after a deep sleep wake the SMC reports TCMz as
+	 * 8.425 C, a placeholder, before the die reads again.
+	 */
 	temperature-TCMz {
 		apple,key-id = "TCMz";
 		label = "SoC Die Temperature";
+		apple,no-data-below-millicelsius = <15000>;
 	};
 
 	temperature-Te04 {

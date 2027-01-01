@@ -2344,6 +2344,24 @@ impl Drop for RenderPrepGuard<'_> {
     }
 }
 impl Cache {
+    /// Seeds this VM's render pools again for a new firmware. Nothing may be in flight.
+    pub(crate) fn hib_reseed(&self, generation: u32) -> Result {
+        let ready = self.ready.lock();
+        if let Some(arena) = ready.render.as_ref() {
+            arena.pools.hib_reseed(generation)?;
+            if let Some(scs) = arena.scs.as_ref() {
+                scs.pools.hib_reseed(generation)?;
+            }
+        }
+        let ext = self.pb_ext.lock().clone();
+        for arena in ext.iter().flatten() {
+            if !arena.allocator.abandoned() {
+                arena.allocator.hib_reseed(generation)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(
         factory: Factory,
         bind: mmu::VmBind,
@@ -3552,6 +3570,12 @@ impl Prepared {
             .and_then(SetOnce::as_ref)
             .map(|arena| &arena.allocator)
             .ok_or(EINVAL)
+    }
+    /// Seeds allocator slot `k` again if a hibernation ended the firmware it was last used on.
+    /// [`super::vm::Registry::hib_reseed`] does that for open VMs. A VM closed before the
+    /// hibernation is no longer in the registry, but may still have a render that waits.
+    pub(crate) fn hib_reseed_pb(&self, k: usize, generation: u32) -> Result {
+        self.pb_allocator(k)?.hib_reseed(generation)
     }
     pub(crate) fn prepare_pb_in_flight(
         &self,

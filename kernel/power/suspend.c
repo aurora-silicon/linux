@@ -466,6 +466,12 @@ void __weak arch_suspend_enable_irqs(void)
 /* Set while the system goes back to sleep after a dark wake, with user space still frozen. */
 static bool pm_dark_reentry;
 
+/*
+ * Set while the caller of suspend_devices_and_enter() goes back to sleep after a dark wake.
+ * Only enter_state() does. A hybrid sleep returns to user space after any wake.
+ */
+static bool pm_dark_resleep;
+
 /**
  * pm_dark_wake_window - Check if the system is in a dark wake or going back to sleep after one.
  *
@@ -522,6 +528,22 @@ void pm_consume_dark_wake(void)
 		pm_wakeup_consume_irq(irq);
 	if (pm_wakeup_irq() || pm_wakeup_pending())
 		pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
+}
+
+/**
+ * pm_confirm_dark_wake - Drop a dark wake that the system can't sleep on from.
+ * @resleep: The sleep state was entered, and its caller goes back to it after a dark wake.
+ *
+ * To be called before the resume of the devices, so that they all come back as after any
+ * other wake. Only a wake from the sleep state with no later wakeup can stay dark.
+ */
+void pm_confirm_dark_wake(bool resleep)
+{
+	if (resleep && !pm_wakeup_irq() && !pm_wakeup_pending())
+		return;
+
+	pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
+	WRITE_ONCE(pm_dark_wake_irq, 0);
 }
 
 /**
@@ -668,11 +690,7 @@ int suspend_devices_and_enter(suspend_state_t state)
 	do {
 		error = suspend_enter(state, &wakeup);
 	} while (!error && !wakeup && platform_suspend_again(state));
-	/* Only a wake from the sleep state with no later wakeup can stay dark. */
-	if (error || (pm_dark_wake() && (wakeup || pm_wakeup_irq() || pm_wakeup_pending()))) {
-		pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
-		WRITE_ONCE(pm_dark_wake_irq, 0);
-	}
+	pm_confirm_dark_wake(!error && !wakeup && READ_ONCE(pm_dark_resleep));
 
  Resume_devices:
 	suspend_test_start();
@@ -796,6 +814,7 @@ static int enter_state(suspend_state_t state, bool managed)
 		error = managed_owner->enter_mem(suspend_managed_devices);
 		goto Finish;
 	}
+	WRITE_ONCE(pm_dark_resleep, true);
 	error = suspend_devices_and_enter(state);
 	/*
 	 * Every device has resumed, but nothing woke the system that user space
@@ -810,6 +829,7 @@ static int enter_state(suspend_state_t state, bool managed)
 		if (error)
 			blocking_notifier_call_chain(&pm_dark_wake_end_chain, 0, NULL);
 	}
+	WRITE_ONCE(pm_dark_resleep, false);
 
  Finish:
 	events_check_enabled = false;

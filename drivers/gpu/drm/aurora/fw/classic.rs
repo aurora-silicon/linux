@@ -1735,7 +1735,9 @@ pub(crate) fn rt_compute_blocker(
 ) -> Option<Fence> {
     let is_rt = |f: &Fence| active_rt.iter().any(|(_, r)| r.raw() == f.raw());
     active.iter().filter(|(id, f)| *id == vm_id && !shim::fence_is_signaled(f.raw()))
-        .find(|(_, f)| is_rt(f) != rt).map(|(_, f)| f.clone())
+        // All conflicting flights must retire. Waiting for the newest avoids
+        // retrying after each earlier stamp on its pipe. Recheck the others on wake.
+        .rfind(|(_, f)| is_rt(f) != rt).map(|(_, f)| f.clone())
 }
 
 pub(crate) struct ScsBinding {
@@ -2022,6 +2024,9 @@ impl Firmware {
     pub(crate) fn is_classic_recovering(&self) -> bool {
         self.classic_recovery_active.load(Ordering::Acquire)
     }
+
+    /// Whether the kick gate is closed because the device goes to sleep.
+    pub(crate) fn sleep_paused(&self) -> bool { self.sleep_paused.load(Ordering::Acquire) }
 
     pub(super) fn classic_recovery_phase(&self) -> u32 {
         let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);

@@ -117,12 +117,7 @@
 			apple,fan-guard-keys = "TCMb";
 			apple,fan-guard-millicelsius = <100000>;
 			apple,fan-guard-hysteresis-millicelsius = <10000>;
-			/*
-			 * SoC die limits from the ADT /arm-io/pmp0/iop-pmp0-nub
-			 * (live J714s, J716c, K114s, K116s ADTs): fast-die-ctrl-ts-avg-temp
-			 * is 100 C (0x640000 in Q16.16) and lts-config carries the 110 C
-			 * hot limit (0x6e).
-			 */
+			/* Linux policy for the SMC hotspot and GPU thermal governor. */
 			apple,soc-die-passive-millicelsius = <100000>;
 			apple,soc-die-hot-millicelsius = <110000>;
 		};

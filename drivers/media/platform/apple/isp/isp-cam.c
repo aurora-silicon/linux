@@ -1977,6 +1977,109 @@ int apple_isp_set_sharpness(struct apple_isp *isp, u32 strength)
 	return isp_ch_set_sharpness(isp, isp->current_ch, strength);
 }
 
+static int isp_ch_set_wb(struct apple_isp *isp, u32 ch, bool auto_wb,
+			 u32 temp_k, bool wb_locked)
+{
+	int err;
+
+	if (!auto_wb) {
+		u32 cct = clamp_t(u32, temp_k, ISP_WB_TEMP_MIN, ISP_WB_TEMP_MAX);
+
+		err = isp_cmd_ch_awb_update_suspend(isp, ch);
+		if (err)
+			return err;
+		return isp_cmd_ch_awb_cct_manual(isp, ch, cct);
+	}
+
+	if (wb_locked)
+		return isp_cmd_ch_awb_update_suspend(isp, ch);
+
+	return isp_cmd_ch_awb_update_resume(isp, ch);
+}
+
+int apple_isp_set_wb(struct apple_isp *isp, bool auto_wb, u32 temp_k,
+		     bool wb_locked)
+{
+	return isp_ch_set_wb(isp, isp->current_ch, auto_wb, temp_k, wb_locked);
+}
+
+int apple_isp_get_wb_temp(struct apple_isp *isp, u32 *temp_k)
+{
+	return isp_cmd_ch_awb_cct_get(isp, isp->current_ch, temp_k);
+}
+
+static int isp_ch_set_ae_lock(struct apple_isp *isp, u32 ch, bool ae_locked)
+{
+	if (ae_locked)
+		return isp_cmd_ch_ae_update_suspend(isp, ch);
+
+	return isp_cmd_ch_ae_update_resume(isp, ch);
+}
+
+static int isp_ch_set_3a_lock(struct apple_isp *isp, u32 ch, u32 locks,
+			      bool auto_wb)
+{
+	int err;
+
+	err = isp_ch_set_ae_lock(isp, ch, !!(locks & V4L2_LOCK_EXPOSURE));
+	if (err)
+		return err;
+
+	/*
+	 * Manual white balance already suspends AWB updates and holds the
+	 * chosen Kelvin temperature; only toggle AWB suspend in auto mode.
+	 */
+	if (!auto_wb)
+		return 0;
+
+	if (locks & V4L2_LOCK_WHITE_BALANCE)
+		return isp_cmd_ch_awb_update_suspend(isp, ch);
+
+	return isp_cmd_ch_awb_update_resume(isp, ch);
+}
+
+int apple_isp_set_3a_lock(struct apple_isp *isp, u32 locks, bool auto_wb)
+{
+	return isp_ch_set_3a_lock(isp, isp->current_ch, locks, auto_wb);
+}
+
+static void isp_ch_configure_post_start_3a(struct apple_isp *isp, u32 ch)
+{
+	bool auto_wb = true;
+	u32 temp_k = ISP_WB_TEMP_DEFAULT;
+	u32 locks = 0;
+
+	if (!apple_isp_has_wb(isp) && !apple_isp_has_lock_3a(isp))
+		return;
+
+	if (isp->auto_wb) {
+		v4l2_ctrl_lock(isp->auto_wb);
+		auto_wb = isp->auto_wb->cur.val;
+		if (isp->wb_temp)
+			temp_k = isp->wb_temp->cur.val;
+		v4l2_ctrl_unlock(isp->auto_wb);
+	}
+	if (isp->lock_3a)
+		locks = v4l2_ctrl_g_ctrl(isp->lock_3a);
+
+	if (apple_isp_has_lock_3a(isp)) {
+		int ret = isp_ch_set_ae_lock(isp, ch,
+					     !!(locks & V4L2_LOCK_EXPOSURE));
+
+		if (ret)
+			dev_warn(isp->dev, "post-start AE lock failed: %d\n",
+				 ret);
+	}
+
+	if (apple_isp_has_wb(isp) || apple_isp_has_lock_3a(isp)) {
+		int ret = isp_ch_set_wb(isp, ch, auto_wb, temp_k,
+					!!(locks & V4L2_LOCK_WHITE_BALANCE));
+
+		if (ret)
+			dev_warn(isp->dev, "post-start WB failed: %d\n", ret);
+	}
+}
+
 static void isp_ch_configure_legacy_sharpness(struct apple_isp *isp, u32 ch)
 {
 	int err;
@@ -2442,6 +2545,8 @@ int apple_isp_start_capture(struct apple_isp *isp)
 			dev_warn(isp->dev,
 				 "H17 post-start AE metering failed: %d\n",
 				 ret);
+	} else if (!isp_is_p010(isp)) {
+		isp_ch_configure_post_start_3a(isp, isp->current_ch);
 	}
 
 	return 0;

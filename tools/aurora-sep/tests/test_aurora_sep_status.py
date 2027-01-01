@@ -331,6 +331,15 @@ class StatusTest(unittest.TestCase):
         rc, _, v = self.run_status()
         self.assertEqual((rc, v["matching"]), (1, "FAIL"))
 
+    def test_a_refused_restore_does_not_advise_enrolling(self):
+        self.set("restore", "refused")
+        rc, report, v = self.run_status()
+        self.assertEqual((rc, v["restore"]), (1, "FAIL"))
+        row = [r for r in report["checks"] if r["check"] == "restore"][0]
+        # The driver's own message may say not to enrol: point there.
+        self.assertIn("don't enrol again yet", row["detail"])
+        self.assertIn("journalctl -k", row["detail"])
+
     def test_no_sep_device_exits_2(self):
         os.unlink(self.sep / "driver")
         for f in self.diag.iterdir():
