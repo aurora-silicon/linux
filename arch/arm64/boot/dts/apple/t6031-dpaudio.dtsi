@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * T6031 dcpext0 supplies audio on the same USB-C port that carries
- * its video. The SIO is enabled by the boot loader after it installs
- * the firmware mappings and control tables.
+ * T6031 dcpext0..3 supply audio on the HDMI or USB-C port that carries
+ * their video (DPA1..4 on SIO channels 0x66, 0x68, 0x6a and 0x6c). The SIO
+ * is enabled by the boot loader after it installs the firmware mappings and
+ * control tables.
  */
 
 / {
@@ -28,6 +29,63 @@
 			};
 		};
 	};
+
+	dpaudio2: audio-controller-2 {
+		compatible = "apple,t6031-dpaudio", "apple,dpaudio";
+		dmas = <&sio 0x68>;
+		dma-names = "tx";
+		power-domains = <&ps_dpa2>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio2_dcpext1: endpoint {
+					remote-endpoint = <&dcpext1_audio>;
+				};
+			};
+		};
+	};
+
+	dpaudio3: audio-controller-3 {
+		compatible = "apple,t6031-dpaudio", "apple,dpaudio";
+		dmas = <&sio 0x6a>;
+		dma-names = "tx";
+		power-domains = <&ps_dpa3>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio3_dcpext2: endpoint {
+					remote-endpoint = <&dcpext2_audio>;
+				};
+			};
+		};
+	};
+
+	dpaudio4: audio-controller-4 {
+		compatible = "apple,t6031-dpaudio", "apple,dpaudio";
+		dmas = <&sio 0x6c>;
+		dma-names = "tx";
+		power-domains = <&ps_dpa4>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio4_dcpext3: endpoint {
+					remote-endpoint = <&dcpext3_audio>;
+				};
+			};
+		};
+	};
 };
 
 &dcpext0 {
@@ -39,6 +97,48 @@
 			reg = <0>;
 			dcpext0_audio: endpoint {
 				remote-endpoint = <&dpaudio1_dcpext0>;
+			};
+		};
+	};
+};
+
+&dcpext1 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext1_audio: endpoint {
+				remote-endpoint = <&dpaudio2_dcpext1>;
+			};
+		};
+	};
+};
+
+&dcpext2 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext2_audio: endpoint {
+				remote-endpoint = <&dpaudio3_dcpext2>;
+			};
+		};
+	};
+};
+
+&dcpext3 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext3_audio: endpoint {
+				remote-endpoint = <&dpaudio4_dcpext3>;
 			};
 		};
 	};

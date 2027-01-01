@@ -173,21 +173,165 @@
 	apple,pmp-report = <&pmp_report_dispext0>;
 	apple,dcp-index = <1>;
 	/*
-	 * External display on any of the three USB-C ports: dcpext0 is
-	 * crossbar state 0 of each ATC and its DPTX target is the ATC index.
+	 * External display on any of the three USB-C ports: dispextN's unit-0
+	 * crossbar selector is 2 * N on each ATC and its DPTX target is the
+	 * ATC index. Boards with an on-board HDMI converter override dcpext0.
 	 */
 	apple,connector-type = "USB-C";
 	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
 	       <&atcphy2 PHY_TYPE_DP>;
 	phy-names = "typec0", "typec1", "typec2";
 	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
-		       <&atcphy2_xbar 0>;
-	mux-control-names = "typec0", "typec1", "typec2";
+		       <&atcphy2_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy0_xbar 2>,
+		       <&atcphy1_xbar 1>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 1>, <&atcphy2_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1",
+			    "typec2-dpin0", "typec2-dpin1";
 	apple,typec-mux-indices = <0 0 0>;
 	apple,typec-dptx-phys = <0 1 2>;
 
 	piodma {
 		iommus = <&dispext0_dart 4>;
+	};
+};
+
+/*
+ * External display processors 1..3 (dcpext1..3): dedicated USB-C pipes on
+ * unit-0 crossbar selectors 2, 4 and 6, allowing simultaneous built-in HDMI
+ * (on dcpext0) and up to three additional USB-C/Thunderbolt displays.
+ */
+&dispext1_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext1_fe>;
+};
+
+&dcpext1_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext1_fe>;
+};
+
+&dcpext1_mbox {
+	power-domains = <&ps_dispext1_fe>;
+};
+
+&dcpext1 {
+	iommus = <&dcpext1_dart 5>;
+	power-domains = <&ps_dispext1_fe>;
+	resets = <&ps_dispext1_cpu>;
+	apple,bw-scratch = <&pmgr_dcp 0 4 0x1218>;
+	apple,pmp-report = <&pmp_report_dispext1>;
+	apple,dcp-index = <2>;
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy0_xbar 2>,
+		       <&atcphy1_xbar 1>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 1>, <&atcphy2_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1",
+			    "typec2-dpin0", "typec2-dpin1";
+	apple,typec-mux-indices = <2 2 2>;
+	apple,typec-dptx-phys = <0 1 2>;
+
+	piodma {
+		iommus = <&dispext1_dart 4>;
+	};
+};
+
+&dispext2_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext2_fe>;
+};
+
+&dcpext2_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext2_fe>;
+};
+
+&dcpext2_mbox {
+	power-domains = <&ps_dispext2_fe>;
+};
+
+&dcpext2 {
+	iommus = <&dcpext2_dart 5>;
+	power-domains = <&ps_dispext2_fe>;
+	resets = <&ps_dispext2_cpu>;
+	apple,bw-scratch = <&pmgr_dcp 0 4 0x1220>;
+	apple,pmp-report = <&pmp_report_dispext2>;
+	apple,dcp-index = <3>;
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy0_xbar 2>,
+		       <&atcphy1_xbar 1>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 1>, <&atcphy2_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1",
+			    "typec2-dpin0", "typec2-dpin1";
+	apple,typec-mux-indices = <4 4 4>;
+	apple,typec-dptx-phys = <0 1 2>;
+
+	piodma {
+		iommus = <&dispext2_dart 4>;
+	};
+};
+
+&dispext3_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext3_fe>;
+};
+
+&dcpext3_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext3_fe>;
+};
+
+&dcpext3_mbox {
+	power-domains = <&ps_dispext3_fe>;
+};
+
+&dcpext3 {
+	iommus = <&dcpext3_dart 5>;
+	power-domains = <&ps_dispext3_fe>;
+	resets = <&ps_dispext3_cpu>;
+	apple,bw-scratch = <&pmgr_dcp 0 4 0x1228>;
+	apple,pmp-report = <&pmp_report_dispext3>;
+	apple,dcp-index = <4>;
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy0_xbar 2>,
+		       <&atcphy1_xbar 1>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 1>, <&atcphy2_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1",
+			    "typec2-dpin0", "typec2-dpin1";
+	apple,typec-mux-indices = <6 6 6>;
+	apple,typec-dptx-phys = <0 1 2>;
+
+	piodma {
+		iommus = <&dispext3_dart 4>;
 	};
 };
 

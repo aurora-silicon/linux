@@ -9,6 +9,9 @@
 / {
 	aliases {
 		dcpext0 = &dcpext0;
+		dcpext1 = &dcpext1;
+		dcpext2 = &dcpext2;
+		dcpext3 = &dcpext3;
 		sep = &sep;
 	};
 };
@@ -152,13 +155,186 @@
 	};
 };
 
+/*
+ * Dedicated USB-C display pipes dcpext1..3 (unit-0 crossbar selectors 2, 4
+ * and 6), with firmware 27.2 ext272 sleep retention properties shared by J514c
+ * and J516c.
+ */
+&dcpext1 {
+	/* T6031 on 27.2, DCPEXT1's own A534, A550, and ext272 sleep power. */
+	apple,ext-idle-power = <&dispext_power 0xe34 0xe58>;
+	apple,sleep-a500-args = /bits/ 8
+		<0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+	apple,sleep-power-args = /bits/ 8
+		<0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext1>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext1>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext1>;
+				};
+			};
+		};
+	};
+};
+
+&dcpext2 {
+	/* T6031 on 27.2, DCPEXT2's own A534, A550, and ext272 sleep power. */
+	apple,ext-idle-power = <&dispext_power 0x11b4 0x11d8>;
+	apple,sleep-a500-args = /bits/ 8
+		<0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+	apple,sleep-power-args = /bits/ 8
+		<0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext2_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext2>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext2_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext2>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext2_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext2>;
+				};
+			};
+		};
+	};
+};
+
+&dcpext3 {
+	/* T6031 on 27.2, DCPEXT3's own A534, A550, and ext272 sleep power. */
+	apple,ext-idle-power = <&dispext_power 0x1534 0x1558>;
+	apple,sleep-a500-args = /bits/ 8
+		<0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+	apple,sleep-power-args = /bits/ 8
+		<0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext3_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext3>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext3_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext3>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext3_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext3>;
+				};
+			};
+		};
+	};
+};
+
 &typec0 {
 	ports {
 		port@3 {
 			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
 
-			typec0_dcpext0: endpoint {
+			typec0_dcpext0: endpoint@0 {
+				reg = <0>;
 				remote-endpoint = <&dcpext0_typec0>;
+			};
+
+			typec0_dcpext1: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext1_typec0>;
+			};
+
+			typec0_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec0>;
+			};
+
+			typec0_dcpext3: endpoint@3 {
+				reg = <3>;
+				remote-endpoint = <&dcpext3_typec0>;
 			};
 		};
 	};
@@ -168,9 +344,27 @@
 	ports {
 		port@3 {
 			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
 
-			typec1_dcpext0: endpoint {
+			typec1_dcpext0: endpoint@0 {
+				reg = <0>;
 				remote-endpoint = <&dcpext0_typec1>;
+			};
+
+			typec1_dcpext1: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext1_typec1>;
+			};
+
+			typec1_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec1>;
+			};
+
+			typec1_dcpext3: endpoint@3 {
+				reg = <3>;
+				remote-endpoint = <&dcpext3_typec1>;
 			};
 		};
 	};
@@ -180,9 +374,27 @@
 	ports {
 		port@3 {
 			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
 
-			typec2_dcpext0: endpoint {
+			typec2_dcpext0: endpoint@0 {
+				reg = <0>;
 				remote-endpoint = <&dcpext0_typec2>;
+			};
+
+			typec2_dcpext1: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext1_typec2>;
+			};
+
+			typec2_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec2>;
+			};
+
+			typec2_dcpext3: endpoint@3 {
+				reg = <3>;
+				remote-endpoint = <&dcpext3_typec2>;
 			};
 		};
 	};
