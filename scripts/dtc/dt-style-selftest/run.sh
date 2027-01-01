@@ -63,6 +63,11 @@ for f in "$here"/bad/*; do
     fi
 done
 
+# Check the multi-file worker limit and unchanged result ordering.
+if ! python3 "$here/worker-limit.py"; then
+    fail=$((fail + 1))
+fi
+
 if [ "$fail" -eq 0 ]; then
     echo "PASS"
     exit 0
