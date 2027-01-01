@@ -10,10 +10,18 @@ maintainers:
   - Thomas Glanzmann <thomas@glanzmann.de>
 
 description:
-  The loader records whether the internal display coprocessor's RTKit was
-  running when it handed over to the kernel, or whether the loader quiesced
-  it after a failed display setup. The loader omits this property when it
-  never started the coprocessor.
+  The loader records whether a boot stage left an RTKit session running on the
+  main display coprocessor. Such a session has to be taken over, as another
+  wake can panic the firmware.
+
+  For an apple,t8152-dcp coprocessor without a panel the loader always states
+  this. For one with a panel, which the kernel always wakes, and for an
+  apple,t8152-dcp-iboot one it leaves the property out if it did not start the
+  coprocessor itself. Older loaders do so in every case.
+
+  The property says nothing about an external coprocessor. In that one's own
+  node, apple,rtkit-running means that it has a session, and apple,rtkit-wake
+  on an apple,t8152-dcp-iboot node that it has none.
 
 select:
   properties:
@@ -30,8 +38,11 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     enum: [0, 1]
     description:
-      One if the internal DCP's RTKit was running at the hand-off, zero if
-      the loader quiesced it.
+      One if a boot stage completed the RTKit handshake with the coprocessor and
+      left the session running. Its application endpoints are stopped, except
+      for those in apple,afk-active-endpoints of an apple,t8152-dcp-iboot node.
+      Zero if there is no session, because no boot stage started one or the
+      loader quiesced it after a failed display setup.
 
 additionalProperties: true
 ...

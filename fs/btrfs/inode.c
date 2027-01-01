@@ -8055,7 +8055,7 @@ struct inode *btrfs_alloc_inode(struct super_block *sb)
 	ei->dir_index = 0;
 	ei->last_unlink_trans = 0;
 	ei->last_reflink_trans = 0;
-	ei->last_log_commit = 0;
+	ei->last_log_commit = -1;
 
 	spin_lock_init(&ei->lock);
 	ei->outstanding_extents = 0;
@@ -8276,6 +8276,14 @@ static int btrfs_rename_exchange(struct inode *old_dir,
 	    (old_ino != BTRFS_FIRST_FREE_OBJECTID ||
 	     new_ino != BTRFS_FIRST_FREE_OBJECTID))
 		return -EXDEV;
+
+	/*
+	 * Subvolume stubs, created with new_simple_dir(), have no associated
+	 * inode so we can not rename exchange.
+	 */
+	if (old_ino == BTRFS_EMPTY_SUBVOL_DIR_OBJECTID ||
+	    new_ino == BTRFS_EMPTY_SUBVOL_DIR_OBJECTID)
+		return -EPERM;
 
 	ret = fscrypt_setup_filename(old_dir, &old_dentry->d_name, 0, &old_fname);
 	if (ret)

@@ -526,10 +526,9 @@ int ibootep_set_mode(struct apple_dcp *dcp, const struct iboot_timing_mode *timi
 	return iboot_command(dcp, IBOOT_SET_MODE, &mode, sizeof(mode), NULL, 0, 0);
 }
 
-int ibootep_set_surface(struct apple_dcp *dcp, u64 iova, u32 width, u32 height,
-			u32 stride)
+static struct iboot_layer iboot_make_layer(u64 iova, u32 width, u32 height, u32 stride, bool hdr)
 {
-	/* One linear BGRA plane, SDR, in colour space 2 as the bootloader sets. */
+	/* Layer primaries are independent of SET_MODE's BT.2020 link tag. */
 	struct iboot_layer layer = {
 		.planes = { {
 			.addr = cpu_to_le64(iova),
@@ -539,10 +538,18 @@ int ibootep_set_surface(struct apple_dcp *dcp, u64 iova, u32 width, u32 height,
 		.plane_count = cpu_to_le32(1),
 		.width = cpu_to_le32(width),
 		.height = cpu_to_le32(height),
-		.surface_format = cpu_to_le32(1),
+		.surface_format = cpu_to_le32(hdr ? 9 : 1),
 		.colorspace = cpu_to_le32(2),
-		.eotf = cpu_to_le32(1),
+		.eotf = cpu_to_le32(hdr ? 2 : 1),
 	};
+
+	return layer;
+}
+
+int ibootep_set_surface(struct apple_dcp *dcp, u64 iova, u32 width, u32 height,
+			u32 stride, bool hdr)
+{
+	struct iboot_layer layer = iboot_make_layer(iova, width, height, stride, hdr);
 
 	return iboot_command(dcp, IBOOT_SET_SURFACE, &layer, sizeof(layer), NULL,
 			     0, 0);
@@ -720,6 +727,21 @@ static bool ibootep_ops_has(const struct apple_epic_service_ops *ops,
 		if (!strcmp(ops->name, name))
 			return true;
 	return false;
+}
+
+static void ibootep_layer_test(struct kunit *test)
+{
+	struct iboot_layer layer = iboot_make_layer(0x100000000ULL, 3840, 2160, 15360, true);
+	struct iboot_layer sdr = iboot_make_layer(0x100000000ULL, 3840, 2160, 15360, false);
+
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(layer.surface_format), 9U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(layer.colorspace), 2U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(layer.eotf), 2U);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(layer.planes[0].addr), 0x100000000ULL);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(layer.planes[0].stride), 15360U);
+	layer.surface_format = cpu_to_le32(1);
+	layer.eotf = cpu_to_le32(1);
+	KUNIT_EXPECT_MEMEQ(test, &layer, &sdr, sizeof(layer));
 }
 
 static void ibootep_select_ops_test(struct kunit *test)
@@ -965,6 +987,7 @@ static void ibootep_query_cancel_disables_work_and_resets_busy_test(struct kunit
 }
 
 static struct kunit_case ibootep_test_cases[] = {
+	KUNIT_CASE(ibootep_layer_test),
 	KUNIT_CASE(ibootep_select_ops_test),
 	KUNIT_CASE(ibootep_init_start_failure_quiesces_and_clears_test),
 	KUNIT_CASE(ibootep_quiesce_stops_query_and_prevents_rearm_test),

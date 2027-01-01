@@ -1148,17 +1148,17 @@ impl Backend {
                 dependencies.input_source_count = *count;
             }
             let own_frag_qid = pair.qids()[1];
-            let mut filtered_holds = match direct_sources.as_mut() {
-                Some((_, _, _, qid_holds, _, _)) => {
-                    let mut holds = KVec::with_capacity(qid_holds.len(), GFP_KERNEL)?;
+            let mut filtered_holds = match (packet.completion.sources(), direct_sources.as_mut()) {
+                (Some(sources), Some((_, _, _, qid_holds, _, _))) => {
+                    let mut holds = sources.take_holds();
                     for (qid, hold) in qid_holds.drain_all() {
                         if qid != own_frag_qid {
-                            holds.push(hold, GFP_KERNEL)?;
+                            holds.push_within_capacity(hold).map_err(|_| ENOMEM)?;
                         }
                     }
                     Some(holds)
                 }
-                None => None,
+                _ => None,
             };
             let render = port.render_lock();
             if !lease.is_current() {

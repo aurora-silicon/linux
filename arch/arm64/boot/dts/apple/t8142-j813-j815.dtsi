@@ -11,6 +11,8 @@
 
 / {
 	aliases {
+		rtc0 = &smc_rtc;
+		rtc1 = &pmu_rtc;
 		sio = &sio;
 	};
 
@@ -375,11 +377,11 @@
 	/*
 	 * The SIO firmware brings up its native SPI and UART DMA shims when it
 	 * takes its shim table, so their parent states must be on while it
-	 * runs. Sleep reads the SIO's run bit at commit, so it stays on until
-	 * then.
+	 * runs. Keep them on across system suspend when SIO is active so sleep
+	 * can stop it at commit.
 	 */
 	power-domains = <&ps_sio>, <&ps_spi_p>, <&ps_uart_p>;
-	apple,always-on;
+	apple,sleep-wakeup-path;
 	status = "okay";
 };
 

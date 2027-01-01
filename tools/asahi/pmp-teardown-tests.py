@@ -75,7 +75,7 @@ mod bindings {
         push_event("apple_pmp_unregister");
     }
 
-    pub unsafe fn apple_pmp_report_mark_retired() {
+    pub unsafe fn apple_pmp_report_mark_retired(_dev: *mut c_void) {
         RETIRED.store(true, Ordering::Release);
         push_event("apple_pmp_report_mark_retired");
     }
@@ -288,7 +288,7 @@ def main() -> int:
         teardown_fn = teardown_fn.replace(old_s, old_u, 1)
         teardown_fn = teardown_fn.replace('PLACEHOLDER_UNREG', old_s, 1)
     elif args.mutation == 'skip-retired-store':
-        old = 'unsafe { bindings::apple_pmp_report_mark_retired() };'
+        old = 'unsafe { bindings::apple_pmp_report_mark_retired(self.dev.as_raw()) };'
         if old not in stop_fn:
             raise RuntimeError('mutation site missing: skip-retired-store')
         stop_fn = stop_fn.replace(old, '', 1)
@@ -327,11 +327,11 @@ def main() -> int:
         print('FAIL line 0b: APPLE_PMP_REPORT must remain built-in bool')
         return 1
     for required in (
-        'void apple_pmp_report_mark_retired(void)',
-        'atomic_set_release(&apple_pmp_retired, 1);',
+        'void apple_pmp_report_mark_retired(struct device *pmp)',
+        'cmpxchg_release(&apple_pmp_retired[i], NULL, pmp->of_node);',
         'EXPORT_SYMBOL_GPL(apple_pmp_report_mark_retired);',
-        'bool apple_pmp_report_is_retired(void)',
-        'atomic_read_acquire(&apple_pmp_retired)',
+        'bool apple_pmp_report_is_retired(struct device *pmp)',
+        'smp_load_acquire(&apple_pmp_retired[i]) == pmp->of_node',
         'EXPORT_SYMBOL_GPL(apple_pmp_report_is_retired);',
     ):
         if required not in rep_src:
@@ -346,7 +346,7 @@ def main() -> int:
     if 'self.0.teardown(ENODEV);' not in drop_impl:
         print('FAIL line 3: Drop for PmpDriver must call self.0.teardown(ENODEV)')
         return 1
-    r_pos = probe_fn.find('bindings::apple_pmp_report_is_retired()')
+    r_pos = probe_fn.find('bindings::apple_pmp_report_is_retired(pdev.as_ref().as_raw())')
     d_pos = probe_fn.find('PmpData::new(')
     if r_pos < 0 or d_pos < 0 or r_pos >= d_pos:
         print('FAIL line 4: probe() must check built-in retirement before initializing PmpData')

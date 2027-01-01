@@ -200,8 +200,8 @@ int shmem_uffd_swap_prepare(struct folio *folio)
 
 		if (!mask)
 			continue;
-		err = xa_err(xa_store(xa, folio->index + i, xa_mk_value(mask),
-				     GFP_NOWAIT | __GFP_ACCOUNT | __GFP_NOWARN));
+		err = xa_err(xa_store_irq(xa, folio->index + i, xa_mk_value(mask),
+					  GFP_NOWAIT | __GFP_ACCOUNT | __GFP_NOWARN));
 		if (err)
 			break;
 	}

@@ -412,6 +412,33 @@ static void tas2764_mute_deferred_consecutive_test(struct kunit *test)
 	}
 }
 
+/* One failed restore must neither power that amp nor block its peers. */
+static void tas2764_mute_group_restore_test(struct kunit *test)
+{
+	struct tas2764_mute_test_ctx *ctx = tas2764_mute_test_setup(test, true);
+	struct tas2764_mute_test_amp *amp = &ctx->amp[2];
+
+	tas2764_mute_test_all(ctx, 1);
+	amp->tas2764.restore_failed = true;
+	tas2764_mute_test_range(ctx, 0, 2, 0);
+	KUNIT_EXPECT_EQ(test, tas2764_mute(&amp->dai, 0, SNDRV_PCM_STREAM_PLAYBACK), -EIO);
+	tas2764_mute_test_range(ctx, 3, TAS2764_MUTE_TEST_AMPS - 3, 0);
+
+	KUNIT_EXPECT_EQ(test, ctx->amp[1].regs.active_writes, 1);
+	KUNIT_EXPECT_EQ(test, ctx->amp[3].regs.active_writes, 1);
+	KUNIT_EXPECT_EQ(test, amp->regs.active_writes, 0);
+	KUNIT_EXPECT_EQ(test, amp->regs.pwr_ctrl & TAS2764_PWR_CTRL_MASK,
+			TAS2764_PWR_CTRL_SHUTDOWN);
+	KUNIT_EXPECT_FALSE(test, amp->tas2764.dac_powered);
+	KUNIT_EXPECT_FALSE(test, amp->tas2764.unmuted);
+
+	/* A subsequent successful restore allows the same stream to resume. */
+	amp->tas2764.restore_failed = false;
+	KUNIT_ASSERT_EQ(test, tas2764_mute(&amp->dai, 0, SNDRV_PCM_STREAM_PLAYBACK), 0);
+	KUNIT_EXPECT_EQ(test, amp->regs.active_writes, 1);
+	KUNIT_EXPECT_TRUE(test, amp->tas2764.unmuted);
+}
+
 /* Partial mute followed immediately by unmute still honours the 6 ms ramp */
 static void tas2764_mute_group_partial_unmute_test(struct kunit *test)
 {
@@ -491,6 +518,7 @@ static void tas2764_mute_single_amp_test(struct kunit *test)
 static struct kunit_case tas2764_mute_test_cases[] = {
 	KUNIT_CASE(tas2764_mute_group_stop_test),
 	KUNIT_CASE(tas2764_mute_group_restart_test),
+	KUNIT_CASE(tas2764_mute_group_restore_test),
 	KUNIT_CASE(tas2764_mute_group_deferred_test),
 	KUNIT_CASE(tas2764_mute_group_consecutive_test),
 	KUNIT_CASE(tas2764_mute_deferred_consecutive_test),

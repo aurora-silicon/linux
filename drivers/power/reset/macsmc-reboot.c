@@ -163,20 +163,24 @@ static int macsmc_power_off(struct sys_off_data *data)
 }
 
 /*
- * On the M4 Pro and M5 Pro a watchdog reset is recorded as a crash: the PMU
- * panic count is set at the next boot and iBoot adds the time to its crash list.
+ * On the M4 Pro, M5 Pro and M5 Max a watchdog reset is recorded as a crash: the
+ * PMU panic count is set at the next boot and iBoot adds the time to its crash list.
  * The fifth ordinary restart in a few minutes then ends on the "needs to be
  * reinstalled" screen. A restart through the SMC is not counted.
  *
- * Limited to the M4 Pro and M5 Pro laptops. The M4 Max and M5 Max and the
- * desktops with these SoCs may need it too, but have not been tested.
+ * Limited to the laptops with these SoCs. The M4 Max and the desktops may need
+ * it too, but have not been tested.
  */
 static const char * const macsmc_smc_restart_boards[] = {
 	"apple,j614s",
 	"apple,j616s",
+	"apple,j714c",
 	"apple,j714s",
+	"apple,j716c",
 	"apple,j716s",
+	"apple,k114c",
 	"apple,k114s",
+	"apple,k116c",
 	"apple,k116s",
 	NULL
 };
@@ -201,7 +205,7 @@ static int macsmc_restart(struct sys_off_data *data)
 		 * down and stayed down is out of its reach.
 		 */
 		mdelay(reboot->smc_restart_first ? 3000 : 100);
-		WARN_ONCE(1, "Unable to restart system\n");
+		dev_err(reboot->dev, "SMC restart accepted but system is still running\n");
 	}
 
 	return NOTIFY_OK;

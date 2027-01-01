@@ -256,21 +256,23 @@ pub(crate) fn read(slot: Slot) -> Result<State> {
     }))
 }
 
-/// An intent's UUID field records Linux's list ([`Unfinished`]): `AXGI`, 1 if
-/// guarded, three zero bytes, then the entry count, little-endian. Older
-/// drivers left it zero; every driver reads either as an intent.
+/// An intent's UUID field records [`Unfinished`]: `AXGI`, a kind byte
+/// (`0` unguarded, `1` guarded entry count, `2` unguarded xART max revision),
+/// three zero bytes, then the little-endian `u64` value. Older drivers left it
+/// zero; every driver reads unknown kinds as an ambiguous intent (`EEXIST`).
 const MARK_MAGIC: &[u8; 4] = b"AXGI";
 
 fn encode_mark(unfinished: Unfinished) -> [u8; UUID_LEN] {
     let mut uuid = [0u8; UUID_LEN];
-    let (guarded, entries) = match unfinished {
+    let (kind, value) = match unfinished {
         Unfinished::Unmarked => return uuid,
         Unfinished::Unguarded => (0, 0),
         Unfinished::Guarded(entries) => (1, entries),
+        Unfinished::Revision(rev) => (2, rev),
     };
     uuid[..4].copy_from_slice(MARK_MAGIC);
-    uuid[4] = guarded;
-    uuid[8..].copy_from_slice(&entries.to_le_bytes());
+    uuid[4] = kind;
+    uuid[8..].copy_from_slice(&value.to_le_bytes());
     uuid
 }
 
@@ -281,12 +283,13 @@ fn decode_mark(uuid: &[u8; UUID_LEN]) -> Option<Unfinished> {
     if &uuid[..4] != MARK_MAGIC || uuid[5..8] != [0; 3] {
         return None;
     }
-    let mut entries = [0u8; 8];
-    entries.copy_from_slice(&uuid[8..]);
-    let entries = u64::from_le_bytes(entries);
+    let mut value = [0u8; 8];
+    value.copy_from_slice(&uuid[8..]);
+    let value = u64::from_le_bytes(value);
     match uuid[4] {
-        0 if entries == 0 => Some(Unfinished::Unguarded),
-        1 => Some(Unfinished::Guarded(entries)),
+        0 if value == 0 => Some(Unfinished::Unguarded),
+        1 => Some(Unfinished::Guarded(value)),
+        2 => Some(Unfinished::Revision(value)),
         _ => None,
     }
 }
@@ -470,6 +473,9 @@ mod tests {
             Unfinished::Guarded(0),
             Unfinished::Guarded(7),
             Unfinished::Guarded(u64::MAX),
+            Unfinished::Revision(0),
+            Unfinished::Revision(31965),
+            Unfinished::Revision(u64::MAX),
         ] {
             assert_eq!(decode_intent(&intent(unfinished)?), Ok(unfinished));
         }

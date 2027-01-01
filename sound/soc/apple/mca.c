@@ -22,6 +22,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/dma/apple-admac.h>
 #include <linux/dma-mapping.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
@@ -38,6 +39,7 @@
 #include <linux/regmap.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -137,6 +139,18 @@
 /* Largest PCM buffer: 3 MiB. */
 #define MCA_BUFFER_BYTES_MAX (512 * 1024 * 6)
 
+struct mca_fe_hw_cfg {
+	unsigned int samp_rate;
+	unsigned long bclk_ratio;
+	unsigned int tdm_mask;
+	unsigned int tdm_slots;
+	unsigned int tdm_slot_width;
+	unsigned int nchannels;
+	unsigned int width;
+	int portmask;
+	bool valid;
+};
+
 struct mca_cluster {
 	int no;
 	__iomem void *base;
@@ -149,6 +163,7 @@ struct mca_cluster {
 	bool port_clk_started[SNDRV_PCM_STREAM_LAST + 1];
 	bool port_data_started;
 	int port_clk_driver; /* The cluster driving this cluster's port */
+	bool be_rpm_held[SNDRV_PCM_STREAM_LAST + 1];
 
 	bool clocks_in_use[SNDRV_PCM_STREAM_LAST + 1];
 	struct device_link *pd_link;
@@ -156,8 +171,27 @@ struct mca_cluster {
 	/* In case of clock consumer FE */
 	int syncgen_in_use;
 
-	/* Directions configured via mca_fe_hw_params(), protected by port_mutex */
+	/* Directions programmed into hardware via hw_params(), protected by port_mutex */
 	int fe_hw_params_in_use;
+
+	/*
+	 * Idle parking state for a clock-consumer capture FE (e.g. Speaker Sense).
+	 * consumer_substream, consumer_portmask, consumer_syncgen_port,
+	 * consumer_parked, consumer_rpm_held, consumer_prepared, and
+	 * consumer_hw_cfg are protected by mca->port_mutex. consumer_hw_ready and
+	 * consumer_triggered are protected by lock (nested inside mca->port_mutex
+	 * and ALSA stream lock).
+	 */
+	spinlock_t lock;
+	struct snd_pcm_substream *consumer_substream;
+	int consumer_portmask;
+	int consumer_syncgen_port;
+	bool consumer_parked;
+	bool consumer_rpm_held;
+	bool consumer_prepared;
+	bool consumer_hw_ready;
+	bool consumer_triggered;
+	struct mca_fe_hw_cfg consumer_hw_cfg;
 
 	unsigned int bclk_ratio;
 
@@ -237,16 +271,51 @@ static struct mca_cluster *mca_dai_to_cluster(struct snd_soc_dai *dai)
 	return &mca->clusters[cluster_no];
 }
 
-/* called before PCM trigger */
-static void mca_fe_early_trigger(struct snd_pcm_substream *substream, int cmd,
-				 struct snd_soc_dai *dai)
+static bool mca_is_gated_consumer(const struct mca_cluster *cl, int stream)
 {
-	struct mca_cluster *cl = mca_dai_to_cluster(dai);
-	bool is_tx = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
+	return cl->fmt_set && !cl->clk_provider &&
+	       stream == SNDRV_PCM_STREAM_CAPTURE;
+}
+
+/*
+ * ASoC holds component-level runtime PM on mca->dev for every open PCM stream
+ * and active DAPM path, including a parked clock-consumer capture stream such
+ * as Speaker Sense. Manage the base audio_p domain (mca->pd_dev) directly so
+ * audio_p (and its parent sio / sio_busif domains) can power down in silence
+ * while still waking synchronously whenever hardware registers are accessed.
+ */
+static int mca_base_pd_get(struct mca_data *mca)
+{
+	struct device *dev = mca->pd_dev ? mca->pd_dev : mca->dev;
+
+	return pm_runtime_resume_and_get(dev);
+}
+
+static void mca_base_pd_put(struct mca_data *mca)
+{
+	struct device *dev = mca->pd_dev ? mca->pd_dev : mca->dev;
+
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+}
+
+static bool mca_base_pd_suspended(struct mca_data *mca)
+{
+	if (mca->pd_dev)
+		return pm_runtime_status_suspended(mca->pd_dev);
+
+	return pm_runtime_status_suspended(mca->dev);
+}
+
+static void mca_fe_early_trigger_cl(struct mca_cluster *cl, bool is_tx, int cmd)
+{
 	int serdes_unit = is_tx ? CLUSTER_TX_OFF : CLUSTER_RX_OFF;
 	int serdes_conf =
 		serdes_unit + (is_tx ? REG_TX_SERDES_CONF : REG_RX_SERDES_CONF);
 
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_fe_early_trigger_cl, cl, is_tx, cmd);
+#endif
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
@@ -281,12 +350,49 @@ static void mca_fe_early_trigger(struct snd_pcm_substream *substream, int cmd,
 	}
 }
 
+/* called before PCM trigger */
+static void mca_fe_early_trigger(struct snd_pcm_substream *substream, int cmd,
+				 struct snd_soc_dai *dai)
+{
+	mca_fe_early_trigger_cl(mca_dai_to_cluster(dai),
+				substream->stream == SNDRV_PCM_STREAM_PLAYBACK,
+				cmd);
+}
+
 static int mca_fe_trigger(struct snd_pcm_substream *substream, int cmd,
 			  struct snd_soc_dai *dai)
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
 	bool is_tx = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
 	int serdes_unit = is_tx ? CLUSTER_TX_OFF : CLUSTER_RX_OFF;
+	unsigned long flags;
+
+	if (mca_is_gated_consumer(cl, substream->stream)) {
+		spin_lock_irqsave(&cl->lock, flags);
+		switch (cmd) {
+		case SNDRV_PCM_TRIGGER_START:
+		case SNDRV_PCM_TRIGGER_RESUME:
+		case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+			if (cl->consumer_hw_ready)
+				mca_modify(cl, serdes_unit + REG_SERDES_STATUS,
+					   SERDES_STATUS_EN | SERDES_STATUS_RST,
+					   SERDES_STATUS_EN);
+			break;
+		case SNDRV_PCM_TRIGGER_STOP:
+		case SNDRV_PCM_TRIGGER_SUSPEND:
+		case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+			cl->consumer_triggered = false;
+			if (cl->consumer_hw_ready)
+				mca_modify(cl, serdes_unit + REG_SERDES_STATUS,
+					   SERDES_STATUS_EN, 0);
+			break;
+		default:
+			spin_unlock_irqrestore(&cl->lock, flags);
+			return -EINVAL;
+		}
+		spin_unlock_irqrestore(&cl->lock, flags);
+		return 0;
+	}
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -417,6 +523,8 @@ static bool mca_fe_clocks_in_use_locked(struct mca_cluster *cl)
  * has its hw_params, even if none of its back ends uses the clocks now: its
  * registers could be lost.
  */
+static int mca_sync_consumers_locked(struct mca_data *mca, bool rollback);
+
 static void mca_fe_release_clocks(struct mca_cluster *cl,
 				  struct snd_pcm_substream *substream)
 {
@@ -463,6 +571,7 @@ static void mca_fe_release_clocks(struct mca_cluster *cl,
 			for_each_pcm_streams(stream)
 				mca->clusters[i].clocks_in_use[stream] = false;
 
+	mca_sync_consumers_locked(mca, false);
 	mca_fe_disable_clocks(cl);
 	/* Do not leave the power-down pending while hw_params writes the registers */
 	pm_runtime_suspend(cl->pd_dev);
@@ -482,6 +591,7 @@ static bool mca_fe_release_syncgen_locked(struct mca_cluster *cl, int stream)
 		return false;
 
 	mca_modify(cl, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN, 0);
+	cl->consumer_syncgen_port = -1;
 	if (cl->pd_link) {
 		device_link_del(cl->pd_link);
 		cl->pd_link = NULL;
@@ -491,25 +601,14 @@ static bool mca_fe_release_syncgen_locked(struct mca_cluster *cl, int stream)
 	return released_pd;
 }
 
-static int mca_fe_prepare(struct snd_pcm_substream *substream,
-			  struct snd_soc_dai *dai)
+static int mca_fe_enable_syncgen_locked(struct mca_cluster *cl, int stream,
+					int port)
 {
-	struct mca_cluster *cl = mca_dai_to_cluster(dai);
 	struct mca_data *mca = cl->host;
 
-	if (cl->clk_provider)
-		return 0;
-
-	guard(mutex)(&mca->port_mutex);
+	lockdep_assert_held(&mca->port_mutex);
 
 	if (!cl->syncgen_in_use) {
-		int portmask = mca_fe_get_portmask(substream);
-		int port;
-
-		if (!portmask)
-			return -EINVAL;
-		port = ffs(portmask) - 1;
-
 		WARN_ON(cl->pd_link);
 		cl->pd_link = device_link_add(mca->dev, cl->pd_dev,
 					      DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
@@ -524,10 +623,261 @@ static int mca_fe_prepare(struct snd_pcm_substream *substream,
 			   SYNCGEN_MCLK_BE_CLK(port));
 		mca_modify(cl, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN,
 			   SYNCGEN_STATUS_EN);
+		cl->consumer_syncgen_port = port;
 	}
-	cl->syncgen_in_use |= 1 << substream->stream;
+	cl->syncgen_in_use |= 1 << stream;
 
 	return 0;
+}
+
+static bool mca_port_clocks_active_locked(struct mca_data *mca, int port)
+{
+	lockdep_assert_held(&mca->port_mutex);
+	if (port < 0 || port >= mca->nclusters)
+		return false;
+	return mca->clusters[port].clocks_in_use[SNDRV_PCM_STREAM_PLAYBACK] ||
+	       mca->clusters[port].clocks_in_use[SNDRV_PCM_STREAM_CAPTURE];
+}
+
+static int mca_active_clock_port_locked(struct mca_data *mca, int portmask)
+{
+	int i;
+
+	lockdep_assert_held(&mca->port_mutex);
+	for (i = 0; i < mca->nclusters; i++) {
+		if (!(portmask & BIT(i)))
+			continue;
+		if (mca_port_clocks_active_locked(mca, i))
+			return i;
+	}
+	return -1;
+}
+
+static int mca_fe_program_hw_params_locked(struct mca_cluster *cl, bool is_tx,
+					   const struct mca_fe_hw_cfg *cfg);
+
+static int mca_consumer_activate_locked(struct mca_cluster *cl, int port)
+{
+	struct mca_data *mca = cl->host;
+	struct dma_chan *chan = NULL;
+	unsigned long flags;
+	bool got_rpm = false;
+	int unpark = 0;
+	int ret;
+
+	lockdep_assert_held(&mca->port_mutex);
+
+	if (!cl->consumer_parked)
+		return 0;
+
+	if (cl->consumer_substream)
+		chan = snd_dmaengine_pcm_get_chan(cl->consumer_substream);
+
+	if (!cl->consumer_rpm_held) {
+		ret = mca_base_pd_get(mca);
+		if (ret < 0)
+			return ret;
+		got_rpm = true;
+	}
+
+	if (cl->consumer_hw_cfg.valid) {
+		ret = mca_fe_program_hw_params_locked(cl, false, &cl->consumer_hw_cfg);
+		if (ret)
+			goto err_rpm;
+		cl->fe_hw_params_in_use |= BIT(SNDRV_PCM_STREAM_CAPTURE);
+	}
+
+	if (cl->consumer_prepared) {
+		ret = mca_fe_enable_syncgen_locked(cl, SNDRV_PCM_STREAM_CAPTURE, port);
+		if (ret)
+			goto err_hw_params;
+	}
+
+	if (chan) {
+		unpark = apple_admac_chan_unpark_begin(chan);
+		if (unpark < 0) {
+			ret = unpark;
+			goto err_syncgen;
+		}
+	}
+
+	spin_lock_irqsave(&cl->lock, flags);
+	if (cl->consumer_prepared) {
+		cl->consumer_hw_ready = true;
+		if (cl->consumer_triggered)
+			mca_fe_early_trigger_cl(cl, false, SNDRV_PCM_TRIGGER_START);
+	}
+	if (unpark > 0)
+		apple_admac_chan_unpark_end(chan);
+	if (cl->consumer_prepared && cl->consumer_triggered)
+		mca_modify(cl, CLUSTER_RX_OFF + REG_SERDES_STATUS,
+			   SERDES_STATUS_EN | SERDES_STATUS_RST,
+			   SERDES_STATUS_EN);
+	spin_unlock_irqrestore(&cl->lock, flags);
+
+	cl->consumer_parked = false;
+	if (got_rpm)
+		cl->consumer_rpm_held = true;
+	return 0;
+
+err_syncgen:
+	if (cl->consumer_prepared &&
+	    mca_fe_release_syncgen_locked(cl, SNDRV_PCM_STREAM_CAPTURE))
+		pm_runtime_suspend(cl->pd_dev);
+err_hw_params:
+	if (cl->consumer_hw_cfg.valid)
+		cl->fe_hw_params_in_use &= ~BIT(SNDRV_PCM_STREAM_CAPTURE);
+err_rpm:
+	if (got_rpm)
+		mca_base_pd_put(mca);
+	return ret;
+}
+
+static void mca_consumer_park_locked(struct mca_cluster *cl)
+{
+	struct mca_data *mca = cl->host;
+	struct dma_chan *chan = NULL;
+	unsigned long flags;
+	bool parked_dma = false;
+
+	lockdep_assert_held(&mca->port_mutex);
+
+	if (cl->consumer_parked)
+		return;
+
+	if (cl->consumer_substream)
+		chan = snd_dmaengine_pcm_get_chan(cl->consumer_substream);
+
+	spin_lock_irqsave(&cl->lock, flags);
+	if (cl->consumer_hw_ready && cl->consumer_triggered)
+		mca_modify(cl, CLUSTER_RX_OFF + REG_SERDES_STATUS,
+			   SERDES_STATUS_EN, 0);
+	cl->consumer_hw_ready = false;
+	if (chan)
+		parked_dma = apple_admac_chan_park_begin(chan);
+	spin_unlock_irqrestore(&cl->lock, flags);
+
+	if (parked_dma)
+		apple_admac_chan_park_end(chan);
+
+	if (mca_fe_release_syncgen_locked(cl, SNDRV_PCM_STREAM_CAPTURE))
+		pm_runtime_suspend(cl->pd_dev);
+
+	cl->fe_hw_params_in_use &= ~BIT(SNDRV_PCM_STREAM_CAPTURE);
+	cl->consumer_parked = true;
+
+	if (cl->consumer_rpm_held) {
+		cl->consumer_rpm_held = false;
+		mca_base_pd_put(mca);
+	}
+}
+
+static int mca_sync_consumer_locked(struct mca_cluster *cl)
+{
+	struct mca_data *mca = cl->host;
+	int port;
+
+	lockdep_assert_held(&mca->port_mutex);
+
+	if (!mca_is_gated_consumer(cl, SNDRV_PCM_STREAM_CAPTURE))
+		return 0;
+	if (!cl->consumer_substream && !cl->consumer_hw_cfg.valid && !cl->consumer_prepared)
+		return 0;
+
+	port = mca_active_clock_port_locked(mca, cl->consumer_portmask);
+	if (port >= 0) {
+		if (!cl->consumer_parked && cl->consumer_prepared &&
+		    cl->consumer_syncgen_port >= 0 &&
+		    (!(cl->consumer_portmask & BIT(cl->consumer_syncgen_port)) ||
+		     !mca_port_clocks_active_locked(mca, cl->consumer_syncgen_port)))
+			mca_consumer_park_locked(cl);
+		return mca_consumer_activate_locked(cl, port);
+	}
+
+	mca_consumer_park_locked(cl);
+	return 0;
+}
+
+static int mca_sync_consumers_locked(struct mca_data *mca, bool rollback)
+{
+	unsigned long activated = 0;
+	int i, ret, first_err = 0;
+
+	lockdep_assert_held(&mca->port_mutex);
+
+	for (i = 0; i < mca->nclusters; i++) {
+		struct mca_cluster *cl = &mca->clusters[i];
+		bool was_parked = cl->consumer_parked;
+
+		ret = mca_sync_consumer_locked(cl);
+		if (ret < 0) {
+			if (rollback) {
+				while (--i >= 0)
+					if (i < BITS_PER_LONG && (activated & BIT(i)))
+						mca_consumer_park_locked(&mca->clusters[i]);
+				return ret;
+			}
+			if (!first_err)
+				first_err = ret;
+			continue;
+		}
+		if (rollback && was_parked && !cl->consumer_parked &&
+		    !WARN_ON_ONCE(i >= BITS_PER_LONG))
+			activated |= BIT(i);
+	}
+
+	return first_err;
+}
+
+static int mca_fe_prepare(struct snd_pcm_substream *substream,
+			  struct snd_soc_dai *dai)
+{
+	struct mca_cluster *cl = mca_dai_to_cluster(dai);
+	struct mca_data *mca = cl->host;
+	int portmask, port, ret;
+
+	if (cl->clk_provider)
+		return 0;
+
+	guard(mutex)(&mca->port_mutex);
+
+	portmask = mca_fe_get_portmask(substream);
+	if (!portmask)
+		return -EINVAL;
+
+	if (mca_is_gated_consumer(cl, substream->stream)) {
+		unsigned long flags;
+
+		cl->consumer_portmask = portmask;
+		cl->consumer_prepared = true;
+
+		port = mca_active_clock_port_locked(mca, portmask);
+		if (port < 0) {
+			mca_consumer_park_locked(cl);
+			return 0;
+		}
+
+		if (cl->consumer_parked) {
+			ret = mca_consumer_activate_locked(cl, port);
+			if (ret < 0)
+				cl->consumer_prepared = false;
+			return ret;
+		}
+
+		ret = mca_fe_enable_syncgen_locked(cl, SNDRV_PCM_STREAM_CAPTURE, port);
+		if (ret < 0) {
+			cl->consumer_prepared = false;
+			return ret;
+		}
+
+		spin_lock_irqsave(&cl->lock, flags);
+		cl->consumer_hw_ready = true;
+		spin_unlock_irqrestore(&cl->lock, flags);
+		return 0;
+	}
+
+	port = ffs(portmask) - 1;
+	return mca_fe_enable_syncgen_locked(cl, substream->stream, port);
 }
 
 static int mca_fe_hw_free(struct snd_pcm_substream *substream,
@@ -535,10 +885,18 @@ static int mca_fe_hw_free(struct snd_pcm_substream *substream,
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
 	struct mca_data *mca = cl->host;
+	unsigned long flags;
 
 	guard(mutex)(&mca->port_mutex);
 
 	cl->fe_hw_params_in_use &= ~(1 << substream->stream);
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+		spin_lock_irqsave(&cl->lock, flags);
+		cl->consumer_hw_ready = false;
+		spin_unlock_irqrestore(&cl->lock, flags);
+		cl->consumer_prepared = false;
+		cl->consumer_hw_cfg.valid = false;
+	}
 	mca_fe_release_syncgen_locked(cl, substream->stream);
 
 	return 0;
@@ -549,11 +907,33 @@ static void mca_fe_shutdown(struct snd_pcm_substream *substream,
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
 	struct mca_data *mca = cl->host;
+	bool put_rpm = false;
+	unsigned long flags;
 
-	guard(mutex)(&mca->port_mutex);
+	scoped_guard(mutex, &mca->port_mutex) {
+		cl->fe_hw_params_in_use &= ~(1 << substream->stream);
+		if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+			spin_lock_irqsave(&cl->lock, flags);
+			cl->consumer_hw_ready = false;
+			if (!cl->consumer_substream)
+				cl->consumer_triggered = false;
+			spin_unlock_irqrestore(&cl->lock, flags);
+			cl->consumer_prepared = false;
+			cl->consumer_hw_cfg.valid = false;
+			if (!cl->consumer_substream) {
+				cl->consumer_parked = false;
+				cl->consumer_portmask = 0;
+				if (cl->consumer_rpm_held) {
+					cl->consumer_rpm_held = false;
+					put_rpm = true;
+				}
+			}
+		}
+		mca_fe_release_syncgen_locked(cl, substream->stream);
+	}
 
-	cl->fe_hw_params_in_use &= ~(1 << substream->stream);
-	mca_fe_release_syncgen_locked(cl, substream->stream);
+	if (put_rpm)
+		mca_base_pd_put(mca);
 }
 
 static unsigned int mca_crop_mask(unsigned int mask, int nchans)
@@ -764,11 +1144,21 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	if (!fpol_inv)
 		goto err;
 
-	cl->clk_provider = clk_provider;
-	cl->serdes_bclk_pol = serdes_conf;
-	cl->tx_bitstart = bitstart;
-	cl->rx_bitstart = bitstart;
-	cl->fmt_set = true;
+	scoped_guard(mutex, &mca->port_mutex) {
+		if (cl->fmt_set && cl->clk_provider != clk_provider &&
+		    (cl->consumer_substream || cl->consumer_parked ||
+		     cl->consumer_prepared || cl->consumer_hw_cfg.valid)) {
+			dev_err(mca->dev,
+				"cluster %d: cannot change clock role while consumer capture is active\n",
+				cl->no);
+			return -EBUSY;
+		}
+		cl->clk_provider = clk_provider;
+		cl->serdes_bclk_pol = serdes_conf;
+		cl->tx_bitstart = bitstart;
+		cl->rx_bitstart = bitstart;
+		cl->fmt_set = true;
+	}
 
 	return 0;
 
@@ -799,91 +1189,41 @@ static u32 mca_ports_rx_delay(const struct mca_data *mca, int portmask)
 	return delay;
 }
 
-static int mca_fe_hw_params(struct snd_pcm_substream *substream,
-			    struct snd_pcm_hw_params *params,
-			    struct snd_soc_dai *dai)
+static int mca_validate_serdes_params(struct device *dev, unsigned int mask,
+				      int slots, int slot_width)
 {
-	struct mca_cluster *cl = mca_dai_to_cluster(dai);
+	if (slots < 1 || slots > FIELD_MAX(SERDES_CONF_NCHANS) + 1)
+		goto err;
+
+	switch (slot_width) {
+	case 16:
+	case 20:
+	case 24:
+	case 32:
+		return 0;
+	default:
+		break;
+	}
+
+err:
+	dev_err(dev,
+		"unsupported SERDES configuration requested (mask=0x%x slots=%d slot_width=%d)\n",
+		mask, slots, slot_width);
+	return -EINVAL;
+}
+
+static int mca_fe_program_hw_params_locked(struct mca_cluster *cl, bool is_tx,
+					   const struct mca_fe_hw_cfg *cfg)
+{
 	struct mca_data *mca = cl->host;
-	struct device *dev = mca->dev;
-	unsigned int samp_rate = params_rate(params);
-	bool is_tx = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
-	bool refine_tdm = false;
-	unsigned long bclk_ratio;
-	unsigned int tdm_slots, tdm_slot_width, tdm_mask;
 	u32 regval, pad;
-	int ret, portmask, nchans_ceiled;
+	int ret, nchans_ceiled;
 
-	if (!cl->tdm_slot_width) {
-		/*
-		 * We were not given TDM settings from above, set initial
-		 * guesses which will later be refined.
-		 */
-		tdm_slot_width = params_width(params);
-		tdm_slots = params_channels(params);
-		refine_tdm = true;
-	} else {
-		tdm_slot_width = cl->tdm_slot_width;
-		tdm_slots = cl->tdm_slots;
-		tdm_mask = is_tx ? cl->tdm_tx_mask : cl->tdm_rx_mask;
-	}
-
-	if (cl->bclk_ratio)
-		bclk_ratio = cl->bclk_ratio;
-	else
-		bclk_ratio = tdm_slot_width * tdm_slots;
-
-	if (bclk_ratio < 2) {
-		dev_err(dev, "BCLK ratio (%ld) too small\n", bclk_ratio);
-		return -EINVAL;
-	}
-
-	if (refine_tdm) {
-		int nchannels = params_channels(params);
-
-		if (nchannels > 2) {
-			dev_err(dev, "missing TDM for stream with two or more channels\n");
-			return -EINVAL;
-		}
-
-		if ((bclk_ratio % nchannels) != 0) {
-			dev_err(dev, "BCLK ratio (%ld) not divisible by no. of channels (%d)\n",
-				bclk_ratio, nchannels);
-			return -EINVAL;
-		}
-
-		tdm_slot_width = bclk_ratio / nchannels;
-
-		if (tdm_slot_width > 32 && nchannels == 1)
-			tdm_slot_width = 32;
-
-		if (tdm_slot_width < params_width(params)) {
-			dev_err(dev, "TDM slots too narrow (tdm=%u params=%d)\n",
-				tdm_slot_width, params_width(params));
-			return -EINVAL;
-		}
-
-		tdm_mask = (1 << tdm_slots) - 1;
-	}
-
-	portmask = mca_fe_get_portmask(substream);
-	if (!portmask)
-		return -EINVAL;
-
-	mca_fe_release_clocks(cl, substream);
-	scoped_guard(mutex, &mca->port_mutex) {
-		cl->fe_hw_params_in_use &= ~(1 << substream->stream);
-		if (mca_fe_release_syncgen_locked(cl, substream->stream))
-			/*
-			 * Do not leave the power-down pending while hw_params
-			 * writes the registers.
-			 */
-			pm_runtime_suspend(cl->pd_dev);
-	}
+	lockdep_assert_held(&mca->port_mutex);
 
 	ret = mca_configure_serdes(cl, is_tx ? CLUSTER_TX_OFF : CLUSTER_RX_OFF,
-				   tdm_mask, tdm_slots, params_channels(params),
-				   tdm_slot_width, is_tx, portmask);
+				   cfg->tdm_mask, cfg->tdm_slots, cfg->nchannels,
+				   cfg->tdm_slot_width, is_tx, cfg->portmask);
 	if (ret)
 		return ret;
 
@@ -893,16 +1233,16 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 				       cl->base + CLUSTER_TX_OFF + REG_TX_SERDES_BITSTART);
 		else
 			/* Sample late data as late as the slowest port it comes from */
-			writel_relaxed(cl->rx_bitstart + mca_ports_rx_delay(mca, portmask),
+			writel_relaxed(cl->rx_bitstart + mca_ports_rx_delay(mca, cfg->portmask),
 				       cl->base + CLUSTER_RX_OFF + REG_RX_SERDES_BITSTART);
 	}
 
-	pad = 32 - params_width(params);
+	pad = 32 - cfg->width;
 
 	/*
 	 * TODO: Here the register semantics aren't clear.
 	 */
-	nchans_ceiled = min_t(int, params_channels(params), 4);
+	nchans_ceiled = min_t(int, cfg->nchannels, 4);
 	regval = FIELD_PREP(DMA_ADAPTER_NCHANS, nchans_ceiled) |
 		 FIELD_PREP(DMA_ADAPTER_TX_NCHANS, 0x2) |
 		 FIELD_PREP(DMA_ADAPTER_RX_NCHANS, 0x2) |
@@ -920,28 +1260,162 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 			       mca->switch_base + REG_DMA_ADAPTER_B(cl->no));
 #endif
 
-	scoped_guard(mutex, &mca->port_mutex) {
-		if (!mca_fe_clocks_in_use_locked(cl) && !cl->syncgen_in_use) {
-			/*
-			 * Set up FSYNC duty cycle as even as possible.
-			 */
-			writel_relaxed((bclk_ratio / 2) - 1,
-				       cl->base + REG_SYNCGEN_HI_PERIOD);
-			writel_relaxed(((bclk_ratio + 1) / 2) - 1,
-				       cl->base + REG_SYNCGEN_LO_PERIOD);
-			writel_relaxed(FIELD_PREP(MCLK_CONF_DIV, 0x1),
-				       cl->base + REG_MCLK_CONF);
+	if (!mca_fe_clocks_in_use_locked(cl) && !cl->syncgen_in_use) {
+		/*
+		 * Set up FSYNC duty cycle as even as possible.
+		 */
+		writel_relaxed((cfg->bclk_ratio / 2) - 1,
+			       cl->base + REG_SYNCGEN_HI_PERIOD);
+		writel_relaxed(((cfg->bclk_ratio + 1) / 2) - 1,
+			       cl->base + REG_SYNCGEN_LO_PERIOD);
+		writel_relaxed(FIELD_PREP(MCLK_CONF_DIV, 0x1),
+			       cl->base + REG_MCLK_CONF);
 
-			ret = clk_set_rate(cl->clk_parent, bclk_ratio * samp_rate);
-			if (ret) {
-				dev_err(mca->dev, "cluster %d: unable to set clock parent: %d\n",
-					cl->no, ret);
-				return ret;
-			}
+		ret = clk_set_rate(cl->clk_parent, cfg->bclk_ratio * cfg->samp_rate);
+		if (ret) {
+			dev_err(mca->dev, "cluster %d: unable to set clock parent: %d\n",
+				cl->no, ret);
+			return ret;
 		}
-		cl->fe_hw_params_in_use |= 1 << substream->stream;
 	}
 
+	return 0;
+}
+
+static int mca_fe_hw_params(struct snd_pcm_substream *substream,
+			    struct snd_pcm_hw_params *params,
+			    struct snd_soc_dai *dai)
+{
+	struct mca_cluster *cl = mca_dai_to_cluster(dai);
+	struct mca_data *mca = cl->host;
+	struct device *dev = mca->dev;
+	struct mca_fe_hw_cfg cfg = {};
+	bool is_tx = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
+	bool refine_tdm = false;
+	int ret;
+
+	cfg.samp_rate = params_rate(params);
+	cfg.nchannels = params_channels(params);
+	cfg.width = params_width(params);
+
+	if (!cl->tdm_slot_width) {
+		/*
+		 * We were not given TDM settings from above, set initial
+		 * guesses which will later be refined.
+		 */
+		cfg.tdm_slot_width = cfg.width;
+		cfg.tdm_slots = cfg.nchannels;
+		refine_tdm = true;
+	} else {
+		cfg.tdm_slot_width = cl->tdm_slot_width;
+		cfg.tdm_slots = cl->tdm_slots;
+		cfg.tdm_mask = is_tx ? cl->tdm_tx_mask : cl->tdm_rx_mask;
+	}
+
+	if (cl->bclk_ratio)
+		cfg.bclk_ratio = cl->bclk_ratio;
+	else
+		cfg.bclk_ratio = cfg.tdm_slot_width * cfg.tdm_slots;
+
+	if (cfg.bclk_ratio < 2) {
+		dev_err(dev, "BCLK ratio (%ld) too small\n", cfg.bclk_ratio);
+		return -EINVAL;
+	}
+
+	if (refine_tdm) {
+		if (cfg.nchannels > 2) {
+			dev_err(dev, "missing TDM for stream with two or more channels\n");
+			return -EINVAL;
+		}
+
+		if ((cfg.bclk_ratio % cfg.nchannels) != 0) {
+			dev_err(dev, "BCLK ratio (%ld) not divisible by no. of channels (%d)\n",
+				cfg.bclk_ratio, cfg.nchannels);
+			return -EINVAL;
+		}
+
+		cfg.tdm_slot_width = cfg.bclk_ratio / cfg.nchannels;
+
+		if (cfg.tdm_slot_width > 32 && cfg.nchannels == 1)
+			cfg.tdm_slot_width = 32;
+
+		if (cfg.tdm_slot_width < cfg.width) {
+			dev_err(dev, "TDM slots too narrow (tdm=%u params=%d)\n",
+				cfg.tdm_slot_width, cfg.width);
+			return -EINVAL;
+		}
+
+		cfg.tdm_mask = (1 << cfg.tdm_slots) - 1;
+	}
+
+	cfg.portmask = mca_fe_get_portmask(substream);
+	if (!cfg.portmask)
+		return -EINVAL;
+
+	ret = mca_validate_serdes_params(dev, cfg.tdm_mask, cfg.tdm_slots,
+					 cfg.tdm_slot_width);
+	if (ret)
+		return ret;
+
+	cfg.valid = true;
+
+	mca_fe_release_clocks(cl, substream);
+
+	guard(mutex)(&mca->port_mutex);
+
+	cl->fe_hw_params_in_use &= ~(1 << substream->stream);
+	if (mca_fe_release_syncgen_locked(cl, substream->stream))
+		/*
+		 * Do not leave the power-down pending while hw_params
+		 * writes the registers.
+		 */
+		pm_runtime_suspend(cl->pd_dev);
+
+	if (mca_is_gated_consumer(cl, substream->stream)) {
+		unsigned long flags;
+		int port;
+
+		spin_lock_irqsave(&cl->lock, flags);
+		cl->consumer_hw_ready = false;
+		spin_unlock_irqrestore(&cl->lock, flags);
+
+		cl->consumer_prepared = false;
+		cl->consumer_portmask = cfg.portmask;
+		cl->consumer_hw_cfg = cfg;
+
+		port = mca_active_clock_port_locked(mca, cfg.portmask);
+		if (port < 0) {
+			mca_consumer_park_locked(cl);
+			if (!mca_fe_clocks_in_use_locked(cl) && !cl->syncgen_in_use) {
+				ret = clk_set_rate(cl->clk_parent,
+						   cfg.bclk_ratio * cfg.samp_rate);
+				if (ret) {
+					dev_err(mca->dev,
+						"cluster %d: unable to set clock parent: %d\n",
+						cl->no, ret);
+					cl->consumer_hw_cfg.valid = false;
+					return ret;
+				}
+			}
+			return 0;
+		}
+
+		if (cl->consumer_parked) {
+			ret = mca_consumer_activate_locked(cl, port);
+			if (ret)
+				cl->consumer_hw_cfg.valid = false;
+			return ret;
+		}
+	}
+
+	ret = mca_fe_program_hw_params_locked(cl, is_tx, &cfg);
+	if (ret) {
+		if (mca_is_gated_consumer(cl, substream->stream))
+			cl->consumer_hw_cfg.valid = false;
+		return ret;
+	}
+
+	cl->fe_hw_params_in_use |= 1 << substream->stream;
 	return 0;
 }
 
@@ -1033,13 +1507,25 @@ static int mca_be_prepare(struct snd_pcm_substream *substream,
 	 * or at time of DAPM widget power-up. We need to enable clocks
 	 * here at the latest (frontend prepare would be too late).
 	 */
+	bool prev_clocks_in_use = cl->clocks_in_use[substream->stream];
+	bool clocks_enabled = false;
+
 	if (!mca_fe_clocks_in_use_locked(fe_clk_cl)) {
 		ret = mca_fe_enable_clocks(fe_clk_cl);
 		if (ret < 0)
 			return ret;
+		clocks_enabled = true;
 	}
 
 	cl->clocks_in_use[substream->stream] = true;
+
+	ret = mca_sync_consumers_locked(mca, true);
+	if (ret < 0) {
+		cl->clocks_in_use[substream->stream] = prev_clocks_in_use;
+		if (clocks_enabled && !mca_fe_clocks_in_use_locked(fe_clk_cl))
+			mca_fe_disable_clocks(fe_clk_cl);
+		return ret;
+	}
 
 	return 0;
 }
@@ -1058,7 +1544,15 @@ static int mca_be_startup(struct snd_pcm_substream *substream,
 		return -EINVAL;
 	fe_cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(fe, 0));
 
-	ret = pm_runtime_resume_and_get(mca->dev);
+	/*
+	 * A clock-consumer capture BE (e.g. Speaker Sense) writes no port
+	 * registers and relies solely on another FE driving the port clocks;
+	 * do not pin audio_p runtime PM active while playback is silent.
+	 */
+	if (mca_is_gated_consumer(fe_cl, substream->stream))
+		return 0;
+
+	ret = mca_base_pd_get(mca);
 	if (ret < 0)
 		return ret;
 
@@ -1083,11 +1577,14 @@ static int mca_be_startup(struct snd_pcm_substream *substream,
 			cl->port_data_started = true;
 		}
 
-		if (!fe_cl->clk_provider)
+		if (!fe_cl->clk_provider) {
+			cl->be_rpm_held[substream->stream] = true;
 			break;
+		}
 
 		if (mca_be_clk_started(cl)) {
 			cl->port_clk_started[substream->stream] = true;
+			cl->be_rpm_held[substream->stream] = true;
 			break;
 		}
 
@@ -1098,12 +1595,11 @@ static int mca_be_startup(struct snd_pcm_substream *substream,
 
 		cl->port_clk_driver = fe_cl->no;
 		cl->port_clk_started[substream->stream] = true;
+		cl->be_rpm_held[substream->stream] = true;
 	}
 
-	if (ret < 0) {
-		pm_runtime_mark_last_busy(mca->dev);
-		pm_runtime_put_autosuspend(mca->dev);
-	}
+	if (ret < 0)
+		mca_base_pd_put(mca);
 
 	return ret;
 }
@@ -1113,6 +1609,7 @@ static void mca_be_shutdown(struct snd_pcm_substream *substream,
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
 	struct mca_data *mca = cl->host;
+	bool put_rpm = false;
 
 	scoped_guard(mutex, &mca->port_mutex) {
 		if (cl->clocks_in_use[substream->stream] &&
@@ -1127,6 +1624,7 @@ static void mca_be_shutdown(struct snd_pcm_substream *substream,
 			 * at the earliest (hw_free would be too early).
 			 */
 			cl->clocks_in_use[substream->stream] = false;
+			mca_sync_consumers_locked(mca, false);
 
 			if (!mca_fe_clocks_in_use_locked(fe_clk_cl))
 				mca_fe_disable_clocks(fe_clk_cl);
@@ -1152,10 +1650,13 @@ static void mca_be_shutdown(struct snd_pcm_substream *substream,
 				cl->port_clk_driver = -1;
 			}
 		}
+
+		put_rpm = cl->be_rpm_held[substream->stream];
+		cl->be_rpm_held[substream->stream] = false;
 	}
 
-	pm_runtime_mark_last_busy(mca->dev);
-	pm_runtime_put_autosuspend(mca->dev);
+	if (put_rpm)
+		mca_base_pd_put(mca);
 }
 
 static const struct snd_soc_dai_ops mca_be_ops = {
@@ -1237,7 +1738,7 @@ static int mca_pcm_open(struct snd_soc_component *component,
 	if (rtd->dai_link->no_pcm)
 		return 0;
 
-	ret = pm_runtime_resume_and_get(mca->dev);
+	ret = mca_base_pd_get(mca);
 	if (ret < 0)
 		return ret;
 
@@ -1255,13 +1756,22 @@ static int mca_pcm_open(struct snd_soc_component *component,
 	if (ret)
 		goto err_release_chan;
 
+	if (mca_is_gated_consumer(cl, substream->stream)) {
+		scoped_guard(mutex, &mca->port_mutex) {
+			cl->consumer_substream = substream;
+			cl->consumer_portmask = mca_fe_get_portmask(substream);
+			cl->consumer_rpm_held = true;
+			cl->consumer_parked = false;
+			mca_sync_consumer_locked(cl);
+		}
+	}
+
 	return 0;
 
 err_release_chan:
 	dma_release_channel(chan);
 err_rpm_put:
-	pm_runtime_mark_last_busy(mca->dev);
-	pm_runtime_put_autosuspend(mca->dev);
+	mca_base_pd_put(mca);
 	return ret;
 }
 
@@ -1272,6 +1782,7 @@ static int mca_hw_params(struct snd_soc_component *component,
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct dma_chan *chan = snd_dmaengine_pcm_get_chan(substream);
 	struct dma_slave_config slave_config;
+	u32 frame_bytes = 0;
 	int ret;
 
 	if (rtd->dai_link->no_pcm)
@@ -1283,12 +1794,19 @@ static int mca_hw_params(struct snd_soc_component *component,
 	if (ret < 0)
 		return ret;
 
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		slave_config.dst_port_window_size =
 			min_t(u32, params_channels(params), 4);
-	else
+	} else {
 		slave_config.src_port_window_size =
 			min_t(u32, params_channels(params), 4);
+		frame_bytes = params_channels(params) *
+			      (params_physical_width(params) / 8);
+		if (frame_bytes) {
+			slave_config.peripheral_config = &frame_bytes;
+			slave_config.peripheral_size = sizeof(frame_bytes);
+		}
+	}
 
 	return dmaengine_slave_config(chan, &slave_config);
 }
@@ -1299,14 +1817,34 @@ static int mca_close(struct snd_soc_component *component,
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct mca_cluster *cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(rtd, 0));
 	struct mca_data *mca = cl->host;
+	bool put_rpm = true;
 	int ret;
 
 	if (rtd->dai_link->no_pcm)
 		return 0;
 
+	scoped_guard(mutex, &mca->port_mutex) {
+		if (cl->consumer_substream == substream) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&cl->lock, flags);
+			cl->consumer_hw_ready = false;
+			cl->consumer_triggered = false;
+			spin_unlock_irqrestore(&cl->lock, flags);
+
+			cl->consumer_substream = NULL;
+			cl->consumer_portmask = 0;
+			cl->consumer_parked = false;
+			cl->consumer_prepared = false;
+			cl->consumer_hw_cfg.valid = false;
+			put_rpm = cl->consumer_rpm_held;
+			cl->consumer_rpm_held = false;
+		}
+	}
+
 	ret = snd_dmaengine_pcm_close_release_chan(substream);
-	pm_runtime_mark_last_busy(mca->dev);
-	pm_runtime_put_autosuspend(mca->dev);
+	if (put_rpm)
+		mca_base_pd_put(mca);
 
 	return ret;
 }
@@ -1465,6 +2003,35 @@ static int mca_trigger(struct snd_soc_component *component,
 		cl->capture_synced_at = ktime_get();
 	}
 
+	if (mca_is_gated_consumer(cl, substream->stream)) {
+		unsigned long flags;
+		int ret;
+
+		spin_lock_irqsave(&cl->lock, flags);
+		switch (cmd) {
+		case SNDRV_PCM_TRIGGER_START:
+		case SNDRV_PCM_TRIGGER_RESUME:
+		case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+			if (cl->consumer_hw_ready)
+				mca_fe_early_trigger(substream, cmd, snd_soc_rtd_to_cpu(rtd, 0));
+			ret = snd_dmaengine_pcm_trigger(substream, cmd);
+			if (!ret)
+				cl->consumer_triggered = true;
+			break;
+		case SNDRV_PCM_TRIGGER_STOP:
+		case SNDRV_PCM_TRIGGER_SUSPEND:
+		case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+			cl->consumer_triggered = false;
+			ret = snd_dmaengine_pcm_trigger(substream, cmd);
+			break;
+		default:
+			ret = -EINVAL;
+			break;
+		}
+		spin_unlock_irqrestore(&cl->lock, flags);
+		return ret;
+	}
+
 	/*
 	 * Before we do the PCM trigger proper, insert an opportunity
 	 * to reset the frontend's SERDES.
@@ -1610,6 +2177,8 @@ static void apple_mca_release(struct mca_data *mca)
 	}
 
 	if (!IS_ERR_OR_NULL(mca->pd_dev)) {
+		pm_runtime_dont_use_autosuspend(mca->pd_dev);
+		pm_runtime_barrier(mca->pd_dev);
 		mca_pd_detach(mca->pd_dev, true);
 		mca->pd_dev = NULL;
 	}
@@ -1629,16 +2198,31 @@ static int apple_mca_attach_base_pd_and_reset(struct mca_data *mca)
 		return ret;
 	}
 
+	/*
+	 * Keep an ordering-only link to the base audio_p domain so system
+	 * sleep preserves suspend_late/resume_early ordering without letting
+	 * ASoC's component runtime PM pin audio_p while streams are parked.
+	 */
 	mca->pd_link = device_link_add(mca->dev, mca->pd_dev,
-				       DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
-					       DL_FLAG_RPM_ACTIVE);
+				       DL_FLAG_STATELESS);
 	if (!mca->pd_link) {
 		/* Prevent an unbalanced reset rearm */
 		mca->rstc = NULL;
 		return -EINVAL;
 	}
 
+	pm_runtime_set_autosuspend_delay(mca->pd_dev, 200);
+	pm_runtime_use_autosuspend(mca->pd_dev);
+
+	ret = mca_base_pd_get(mca);
+	if (ret < 0) {
+		/* Prevent an unbalanced reset rearm */
+		mca->rstc = NULL;
+		return ret;
+	}
+
 	ret = mca_reset_control_reset(mca->rstc);
+	mca_base_pd_put(mca);
 	if (ret) {
 		/* Prevent an unbalanced reset rearm */
 		mca->rstc = NULL;
@@ -1665,6 +2249,8 @@ static int apple_mca_probe(struct platform_device *pdev)
 	if (resource_size(res) < CLUSTER_STRIDE)
 		return -EINVAL;
 	nclusters = (resource_size(res) - CLUSTER_STRIDE) / CLUSTER_STRIDE + 1;
+	if (nclusters > BITS_PER_TYPE(clusters[0].consumer_portmask) - 1)
+		return -EINVAL;
 
 	mca = devm_kzalloc_flex(&pdev->dev, *mca, clusters, nclusters);
 	if (!mca)
@@ -1714,6 +2300,8 @@ static int apple_mca_probe(struct platform_device *pdev)
 		cl->no = i;
 		cl->base = base + CLUSTER_STRIDE * i;
 		cl->port_clk_driver = -1;
+		cl->consumer_syncgen_port = -1;
+		spin_lock_init(&cl->lock);
 		of_property_read_u32_index(pdev->dev.of_node, "apple,rx-delay-bclks",
 					   i, &cl->rx_delay);
 		if (cl->rx_delay > 1) {
@@ -1899,7 +2487,7 @@ static int apple_mca_save(struct device *dev)
 	struct mca_data *mca = dev_get_drvdata(dev);
 	int i, j, n = 0;
 
-	if (pm_runtime_status_suspended(dev))
+	if (mca_base_pd_suspended(mca))
 		return 0;
 
 	for (i = 0; i < mca->nclusters; i++) {
@@ -1941,7 +2529,7 @@ static int apple_mca_restore(struct device *dev)
 	struct mca_data *mca = dev_get_drvdata(dev);
 	int i, j, n = 0;
 
-	if (pm_runtime_status_suspended(dev))
+	if (mca_base_pd_suspended(mca))
 		return 0;
 
 	for (i = 0; i < mca->nclusters; i++) {

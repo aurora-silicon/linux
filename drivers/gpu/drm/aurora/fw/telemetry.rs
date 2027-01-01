@@ -490,6 +490,11 @@ impl Firmware {
         self.opp_mhz_len.store(n as u32, Ordering::Release);
     }
 
+    /// The p-state frequency table (MHz, row 0 unused) for the cooling device's power model.
+    pub(crate) fn cooling_state_mhz(&self) -> ([u32; STATS_STATE_CAP], usize) {
+        self.copy_state_mhz()
+    }
+
     fn copy_state_mhz(&self) -> ([u32; STATS_STATE_CAP], usize) {
         let mut out = [0u32; STATS_STATE_CAP];
         if let Some(mhz) = self.state_mhz {

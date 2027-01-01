@@ -211,7 +211,7 @@ struct btrfs_inode {
 	u64 logged_trans;
 
 	/*
-	 * Log transaction ID when this inode was last modified.
+	 * Log transaction ID when this inode was last modified or logged.
 	 * Protected by 'lock'.
 	 */
 	int last_sub_trans;
