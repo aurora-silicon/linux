@@ -167,6 +167,9 @@ MUTATIONS = {
     # A dispatched connect retries after the CRTC dropped its link.
     'dpms-stale-retry': ('dcp', 'generation != dcp->typec_reconnect_generation || dcp->typec_reconnect_cancelled',
                          'generation != dcp->typec_reconnect_generation'),
+    # Keep-link DPMS off cancels a running direct Type-C connect without releasing the port.
+    'dpms-keep-link-cancels': ('dcp', 'if (release_link && !dcp_typec_sessionless(dcp)) {',
+                               'if (!dcp_typec_sessionless(dcp)) {'),
     # Blind retries of a failed firmware-27 connect.
     'blind-retries': ('dcp', '\tlimit = dcp_t8132_ext_hw(dcp) ?',
                       '\tlimit = dcp_is_t8132_ext(dcp) ?'),
@@ -1018,12 +1021,20 @@ static void dpms_off(void)
 {
 	dpms_mark = nrpcs;
 	/* dcp_poweroff(): the CRTC is off, then its own release. */
-	dcp_typec_crtc_turned_off(dcp);
+	dcp_typec_crtc_turned_off(dcp, true);
 	cancel_delayed_work(&dcp->typec_reconnect_wq);
 	if (dcp->dptxport[0].connected) {
 		dptxport_set_hpd(dcp->dptxport[0].service, false);
 		dcp_dptx_disconnect(dcp, 0);
 	}
+}
+
+/* dcp_poweroff() keep-link branch (dcp_typec_keep_dptx_on_dpms()): CRTC off, link kept. */
+static void dpms_off_keep_link(void)
+{
+	dpms_mark = nrpcs;
+	dcp_typec_crtc_turned_off(dcp, false);
+	cancel_delayed_work(&dcp->typec_reconnect_wq);
 }
 
 static void run_work(void)
@@ -1123,6 +1134,39 @@ static void dpms_retry_cases(void)
 	dcp_queue_typec_reconnect(dcp, 0);
 	run_work();
 	assert(hpd_high && dcp->dptxport[0].connected);
+	/*
+	 * Firmware 27 direct Type-C keep-link DPMS off does not release the
+	 * link: a running connect must finish (setting external_link_ready) if
+	 * the link arrives, or withdraw and retry if it times out.
+	 */
+	setup(&other_27);
+	dcp->dptx_tunnel = false;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		dcp_typec_attach_locked(dcp);
+	link_comes = true;
+	dcp_queue_typec_reconnect(dcp, DPTX_RECONNECT_DELAY);
+	at_link_wait = dpms_off_keep_link;
+	run_work();
+	dcp->typec_crtc_off = false;
+	assert(dcp->dptxport[0].connected && dcp->external_link_ready);
+	assert(rpc_count("release") == 0 && !dcp->typec_reconnect_wq.pending && !errs);
+
+	setup(&other_27);
+	dcp->dptx_tunnel = false;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		dcp_typec_attach_locked(dcp);
+	link_comes = false;
+	dcp_queue_typec_reconnect(dcp, DPTX_RECONNECT_DELAY);
+	at_link_wait = dpms_off_keep_link;
+	run_work();
+	assert(!dcp->dptxport[0].connected && !dcp->external_link_ready);
+	assert(rpc_count("release") == 1 && dcp->typec_reconnect_wq.pending);
+	dcp->typec_crtc_off = false;
+	errs = 0;
+	link_comes = true;
+	run_work();
+	assert(dcp->dptxport[0].connected && dcp->external_link_ready);
+	assert(rpc_count("release") == 1 && !dcp->typec_reconnect_wq.pending && !errs);
 	puts("ok DPMS: the old worker neither retries while off nor releases the new link");
 }
 

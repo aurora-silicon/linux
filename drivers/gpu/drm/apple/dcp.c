@@ -5279,18 +5279,21 @@ int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
  * by the power-off. A connect waiting for late teardown answers
  * (dcp_t8132_wait_teardown_answers()) is woken to see it.
  */
-static void dcp_typec_crtc_turned_off(struct apple_dcp *dcp)
+static void dcp_typec_crtc_turned_off(struct apple_dcp *dcp, bool release_link)
 {
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		if (dcp->typec_cable_connected) {
 			WRITE_ONCE(dcp->typec_crtc_off, true);
 			/*
-			 * Cancelling delayed work leaves a running connect in its
-			 * link wait. It must neither release the link of a later
-			 * power-on nor queue a retry that raises HPD while off.
-			 * Only a new run can clear this, not the wake itself.
+			 * When DPMS releases the link, cancelling delayed work
+			 * leaves a running connect in its link wait. It must
+			 * neither release the link of a later power-on nor
+			 * queue a retry that raises HPD while off. Only a new
+			 * run can clear this, not the wake itself.
+			 * On the keep-link DPMS path the link is not released,
+			 * so a running connect must finish or withdraw normally.
 			 */
-			if (!dcp_typec_sessionless(dcp)) {
+			if (release_link && !dcp_typec_sessionless(dcp)) {
 				dcp->typec_reconnect_parked = true;
 				dcp->typec_reconnect_cancelled = true;
 			}
@@ -8060,7 +8063,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	}
 
 	if (dcp_typec_keep_dptx_on_dpms(dcp)) {
-		dcp_typec_crtc_turned_off(dcp);
+		dcp_typec_crtc_turned_off(dcp, false);
 		cancel_delayed_work(&dcp->typec_reconnect_wq);
 		return _dcp_poweroff(dcp, false);
 	}
@@ -8077,7 +8080,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	if (dcp_is_typec_output(dcp)) {
 		reinit_completion(&dcp->typec_iomfb_hpd_ready);
 		/* A connect that raised HPD already is released below. */
-		dcp_typec_crtc_turned_off(dcp);
+		dcp_typec_crtc_turned_off(dcp, true);
 		/* dcp_poweron() reconnects the link on DPMS wake. */
 		cancel_delayed_work(&dcp->typec_reconnect_wq);
 	}
