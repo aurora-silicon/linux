@@ -2212,6 +2212,17 @@ struct apple_dcp_afkep *dcp_afkep(struct apple_dcp *dcp, u8 endpoint)
 	}
 }
 
+/*
+ * For an endpoint that not every firmware has: whether this one may have it. The
+ * map of a session that a boot stage left running went to that stage. Take the
+ * endpoint for present then, like all the others; afk_start() registers it.
+ */
+bool dcp_may_have_endpoint(struct apple_dcp *dcp, u8 endpoint)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_may_have_endpoint, dcp, endpoint);
+	return dcp->rtkit_map_unknown || apple_rtkit_has_endpoint(dcp->rtk, endpoint);
+}
+
 /* Whether something already drives @endpoint (HDCP starts only idle ones). */
 bool dcp_endpoint_routed(struct apple_dcp *dcp, u8 endpoint)
 {
@@ -10249,6 +10260,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 	if (ret)
 		goto err_piodma;
 	dcp->rtkit_adopted = live || adopt_running;
+	dcp->rtkit_map_unknown = adopt_running;
 	dcp_s2r_check_dt(dcp);
 	/* The host has mapped the DT power chains before component bind. */
 	dcp->t6041_ext_idle = t6041_ext_idle && dcp_t6041_ext_idle_supported(dcp);

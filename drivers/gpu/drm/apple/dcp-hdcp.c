@@ -1195,6 +1195,12 @@ dcp_hdcp_match_service(struct apple_dcp_afkep *ep, const char *service_name,
 	return NULL;
 }
 
+static int dcp_hdcp_ep_start(struct apple_dcp_afkep *ep)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdcp_ep_start, ep);
+	return afk_start(ep);
+}
+
 static struct apple_dcp_afkep *dcp_hdcp_start_one(struct apple_dcp *dcp, u8 endpoint,
 						  const struct apple_epic_service_ops *ops,
 						  struct apple_dcp_afkep **slot, const char *what)
@@ -1202,7 +1208,7 @@ static struct apple_dcp_afkep *dcp_hdcp_start_one(struct apple_dcp *dcp, u8 endp
 	struct apple_dcp_afkep *ep;
 	int ret;
 
-	if (!apple_rtkit_has_endpoint(dcp->rtk, endpoint) || dcp_endpoint_routed(dcp, endpoint))
+	if (!dcp_may_have_endpoint(dcp, endpoint) || dcp_endpoint_routed(dcp, endpoint))
 		return NULL;
 	ep = afk_init(dcp, endpoint, ops);
 	if (IS_ERR(ep)) {
@@ -1216,7 +1222,7 @@ static struct apple_dcp_afkep *dcp_hdcp_start_one(struct apple_dcp *dcp, u8 endp
 	ep->match_epic_name = ops == dcp_hdcp_dpdev_v27_ops;
 	/* Routed before the start: afk_start() waits for the firmware's answer. */
 	WRITE_ONCE(*slot, ep);
-	ret = afk_start(ep);
+	ret = dcp_hdcp_ep_start(ep);
 	if (ret)
 		dev_warn(dcp->dev, "HDCP: %s endpoint %#x not started: %d\n", what,
 			 endpoint, ret);
@@ -1271,13 +1277,13 @@ void dcp_hdcp_start_endpoints(struct apple_dcp *dcp)
 
 	if (!h || IS_ERR_OR_NULL(dcp->rtk))
 		return;
-	dpdev = dcp_hdcp_dpdev_endpoint(apple_rtkit_has_endpoint(dcp->rtk, DPDEV_ENDPOINT),
+	dpdev = dcp_hdcp_dpdev_endpoint(dcp_may_have_endpoint(dcp, DPDEV_ENDPOINT),
 					dcp_is_v27_external(dcp));
 	if (!h->dpdev_ep)
 		dcp_hdcp_start_one(dcp, dpdev, dpdev == AV_ENDPOINT ?
 				   dcp_hdcp_dpdev_v27_ops : dcp_hdcp_dpdev_ops,
 				   &h->dpdev_ep, "DP device");
-	if_ep = dcp_hdcp_if_endpoint(apple_rtkit_has_endpoint(dcp->rtk, DPTX_HDCP_ENDPOINT),
+	if_ep = dcp_hdcp_if_endpoint(dcp_may_have_endpoint(dcp, DPTX_HDCP_ENDPOINT),
 				     dcp_hdcp_uses_desktop_audio_ep(dcp));
 	if (!h->if_ep && if_ep)
 		dcp_hdcp_start_one(dcp, if_ep, dcp_hdcp_service_ops,

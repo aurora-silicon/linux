@@ -1582,7 +1582,7 @@ int dcp_cec_init_avep(struct apple_dcp *dcp)
 		return 0;
 	}
 
-	if (!apple_rtkit_has_endpoint(dcp->rtk, endpoint))
+	if (!dcp_may_have_endpoint(dcp, endpoint))
 		return 0;
 
 	cec = dcp_cec_ensure_state(dcp);
