@@ -52,7 +52,7 @@ __STATE__
 #define dev_info(dev, ...) ((void)(dev))
 #define dev_err_probe(dev, e, ...) ((void)(dev), (e))
 static int idled, notifiers, veto_ret;
-static bool via_firmware = true;
+static bool via_firmware = true, managed, stops_coprocs = true, commit_stop = true;
 static struct device pmp, pmp1, pmp2;
 static int apple_pmp_pm_notify(struct notifier_block *nb, unsigned long a, void *u)
 { (void)nb; (void)a; (void)u; return 0; }
@@ -68,8 +68,9 @@ static void apple_pmp_report_wake(struct device *d, bool l) { (void)d; (void)l; 
 static void apple_pmp_report_sleep(struct device *d, bool c) { (void)d; (void)c; }
 static bool apple_pmp_stop_late(struct device *d) { (void)d; return false; }
 static bool apple_sleep_dry_run(void) { return false; }
-static bool apple_sleep_commit_stops_coprocs(void) { return true; }
-static bool apple_pmp_commit_available(struct apple_pmp_bridge *b) { (void)b; return true; }
+static bool apple_sleep_commit_stops_coprocs(void) { return stops_coprocs; }
+static bool apple_sleep_managed_device_pm(void) { return managed; }
+static bool apple_pmp_commit_available(struct apple_pmp_bridge *b) { (void)b; return commit_stop; }
 static int apple_pmp_commit_prepare(struct apple_pmp_bridge *b) { (void)b; idled++; return 0; }
 static int apple_pmp_sleep(const void *d) { (void)d; idled++; return 0; }
 static int apple_pmp_sleep_prepare(const void *d, struct apple_pmp_commit_stop *c)
@@ -119,6 +120,22 @@ int main(void)
 	via_firmware = false;
 	assert(apple_pmp_suspend_late(&pmp) == 0 && !idled);
 
+	/* The M5 Ultra's deep sleep, on suspend-to-idle, is refused too. */
+	managed = true;
+	stops_coprocs = false;
+	assert(apple_pmp_suspend_late(&pmp) == -EIO && !idled);
+
+	/* Healthy, it takes both PMPs, and only with a stop at the commit. */
+	pmp_crashed = false;
+	commit_stop = false;
+	assert(apple_pmp_suspend_late(&pmp) == -EBUSY && !idled && !b0->asleep);
+	commit_stop = true;
+	assert(apple_pmp_suspend_late(&pmp) == 0 && idled == 1 && b0->asleep);
+	assert(apple_pmp_suspend_late(&pmp1) == 0 && idled == 2 && b1->asleep);
+	b0->asleep = b1->asleep = false;
+	managed = false;
+	pmp_crashed = true;
+
 	/* Crashed between its start and the registration: still known. */
 	apple_pmp_unregister(&pmp);
 	assert(apple_pmp_register(&pmp, &pmp) == 0 && vetoes(&pmp));
@@ -135,7 +152,9 @@ MUTATIONS = {
     "failed registration left behind": ("b->dev = NULL;", ""),
     "crash forgotten at registration": ("b->data = data;", "b->data = data; pmp_crashed = false;"),
     "late callback doesn't check": ("if (READ_ONCE(pmp_crashed))", "if (0)"),
-    "light sleep refused too": ("if (!pm_suspend_via_firmware())\n\t\treturn 0;", ""),
+    "light sleep refused too": ("if (!pm_suspend_via_firmware() && !managed)\n\t\treturn 0;", ""),
+    "PMP left running in the M5 Ultra's deep sleep": ("if (!pm_suspend_via_firmware() && !managed)", "if (!pm_suspend_via_firmware())"),
+    "PMP idled early in the M5 Ultra's deep sleep": ("(managed || apple_sleep_commit_stops_coprocs())", "apple_sleep_commit_stops_coprocs()"),
 }
 
 

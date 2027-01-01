@@ -19,6 +19,7 @@ The report after them never fails: the lines changed in core kernel code, and
 what dt-check-style says about the added device tree and binding lines.
 """
 import collections
+from bisect import bisect_left
 import os
 import re
 import subprocess
@@ -230,23 +231,66 @@ def read_blobs(ids):
 def new_hits(changes):
     """What the change adds, less what it only moves."""
     source = [c for c in changes if SOURCE.fullmatch(c.path) or SOURCE.fullmatch(c.old)]
-    blobs = read_blobs([c.blob for c in source if c.added] + [c.old_blob for c in source if c.removed])
+    blobs = read_blobs([c.blob for c in source] + [c.old_blob for c in source])
     added, removed = [], []
+
+    def unchanged(h, lines, sorted_lines):
+        # The rank among unchanged lines is the same on both sides of a
+        # diff, even if earlier lines were inserted or deleted.
+        if lines.isdisjoint(range(h.line, h.last + 1)):
+            offset = bisect_left(sorted_lines, h.line)
+            return h.check, h.key, h.line - offset, h.last - offset
+        return None
+
+    def keyed(hits, lines):
+        sorted_lines = sorted(lines)
+        return [(h, unchanged(h, lines, sorted_lines)) for h in hits]
+
     for c in source:
-        for lines, path, blob, out in (c.added, c.path, c.blob, added), (c.removed, c.old, c.old_blob, removed):
-            if lines and blob in blobs:
-                out += [h for h in scan(path, blobs[blob]) if not lines.isdisjoint(range(h.line, h.last + 1))]
+        # A context or pathname change can create a hit without touching
+        # the hit's own lines (late includes, renamed test files, etc.).
+        # Read both sides and pair their genuinely unchanged hits first.
+        old_hits = scan(c.old, blobs[c.old_blob]) if c.old_blob in blobs and c.status != 'C' else []
+        new_hits = scan(c.path, blobs[c.blob]) if c.blob in blobs else []
+        before, after = keyed(old_hits, c.removed), keyed(new_hits, c.added)
+        common = (collections.Counter(k for _, k in before if k is not None) &
+                  collections.Counter(k for _, k in after if k is not None))
+        for pairs, out in ((before, removed), (after, added)):
+            identical = common.copy()
+            for h, k in pairs:
+                if k is not None and identical[k]:
+                    identical[k] -= 1
+                else:
+                    out.append(h)
     renamed = {c.path: c.old for c in changes}
-    # A hit moved within its file goes first, so the report names the file that gained one.
-    for same_file in True, False:
-        for h in removed[:]:
-            for new in added:
-                if new[0] == h.check and new.key == h.key and (not same_file or renamed[new.path] == h.path):
-                    added.remove(new)
-                    removed.remove(h)
-                    break
+    added = cancel_moved_hits(added, removed, renamed)
     return added + [Hit('driver-data', c.path, 1, 1, c.path.rpartition('/')[2]) for c in changes
                     if driver_data(c.path) and (c.status in 'AC' or c.status == 'R' and not driver_data(c.old))]
+
+
+def cancel_moved_hits(added, removed, renamed):
+    # A hit moved within its file goes first, so the report names the file
+    # that gained one. Keep candidate indices in original order for each
+    # key instead of searching and removing from the entire list per hit.
+    if not added or not removed:
+        return added
+    remaining = [True] * len(added)
+    for same_file in True, False:
+        candidates = collections.defaultdict(collections.deque)
+        for i, h in enumerate(added):
+            if remaining[i]:
+                key = (h.check, h.key, renamed[h.path]) if same_file else (h.check, h.key)
+                candidates[key].append(i)
+        unmatched = []
+        for h in removed:
+            key = (h.check, h.key, h.path) if same_file else (h.check, h.key)
+            slots = candidates.get(key)
+            if slots:
+                remaining[slots.popleft()] = False
+            else:
+                unmatched.append(h)
+        removed = unmatched
+    return [h for i, h in enumerate(added) if remaining[i]]
 
 
 def driver_data(path):
@@ -303,6 +347,9 @@ def dt_report(changes, limit=50):
         return ['Device tree style: not checked, dt-check-style failed: ' + (out.stderr.split('\n')[-2:] + ['?'])[0]]
     found = []
     for line in out.stderr.splitlines():
+        if any(line.startswith(path + ': error reading:') or
+               line.startswith(path + ': error loading YAML:') for path in files):
+            return ['Device tree style: not fully checked, ' + line]
         m = re.match(r'(.+?):(\d+):', line)
         if m and m[1] in files and int(m[2]) in files[m[1]].added:
             found.append(line)

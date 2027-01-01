@@ -329,9 +329,14 @@ impl Job {
         // `Shared::submit`: enqueue, publish and rearm under the device lock,
         // completions after it.
         if let Err(error) = shared.submit(self.clone()) {
-            // An engine that refuses work is a device failure for the job's VM.
-            self.finish(Err(if error == ENODEV { EIO } else { error }), false);
+            self.refused(error);
         }
+    }
+
+    /// The engine did not accept the job. Called without the device lock.
+    pub(crate) fn refused(&self, error: Error) {
+        // An engine that refuses work is a device failure for the job's VM.
+        self.finish(Err(if error == ENODEV { EIO } else { error }), false);
     }
 
     /// Returns the immutable dependency order for command `index`.

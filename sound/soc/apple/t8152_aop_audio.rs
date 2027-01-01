@@ -433,13 +433,18 @@ impl SpkrState {
 
 const SENSE_RATE: u64 = 48000;
 const NSEC_PER_SEC: u64 = 1_000_000_000;
-/// 2.5 ms periods (120 frames at 48 kHz), 32 of them: an 80 ms ring, delivered
-/// in whole-frame chunks small enough that a 512-frame front-end period
-/// completes well within its headroom. Both 8-channel (16 B/frame -> 1920 B)
-/// and 12-channel (24 B/frame -> 2880 B) periods stay aligned to whole frames
-/// and to the ADMAC's 48-byte RX FIFO threshold.
-const SENSE_RING_PERIOD_FRAMES: usize = 120;
-const SENSE_RING_PERIODS: usize = 32;
+/// 5.0 ms periods (240 frames at 48 kHz), 16 of them: an 80 ms ring, delivered
+/// in whole-frame chunks that halve ADMAC sense interrupts and tasklets
+/// (200 Hz vs 400 Hz). Both 8-channel (16 B/frame -> 3840 B) and 12-channel
+/// (24 B/frame -> 5760 B) periods stay aligned to whole frames and to the
+/// ADMAC's 48-byte RX FIFO threshold. `sense_pcm_hw()` enforces a 240-frame
+/// minimum ALSA period; speakerguardd locks PipeWire's sense node to
+/// 512-frame periods with 512-frame headroom (`api.alsa.disable-batch`,
+/// 32768-frame buffer) and `speakerguardd-selfcheck` uses 480-frame periods
+/// (80 ms buffer), so neither opens `< 240`-frame or 256-frame/2-period
+/// ALSA front-ends.
+const SENSE_RING_PERIOD_FRAMES: usize = 240;
+const SENSE_RING_PERIODS: usize = 16;
 const SENSE_RING_FRAMES: usize = SENSE_RING_PERIOD_FRAMES * SENSE_RING_PERIODS;
 const SENSE_RING_NS: u64 = SENSE_RING_FRAMES as u64 * NSEC_PER_SEC / SENSE_RATE;
 const SENSE_RING_PERIOD_NS: u64 = SENSE_RING_PERIOD_FRAMES as u64 * NSEC_PER_SEC / SENSE_RATE;
@@ -2928,7 +2933,7 @@ mod tests {
     #[test]
     fn sense_ring_geometry_covers_8ch_and_12ch() {
         assert_eq!(SENSE_RING_NS, 80_000_000);
-        assert_eq!(SENSE_RING_PERIOD_NS, 2_500_000);
+        assert_eq!(SENSE_RING_PERIOD_NS, 5_000_000);
 
         // T8142 4-amp (8ch S16_LE = 16 B/frame) and T8142 6-amp / T6050 (12ch S16_LE = 24 B/frame)
         for ch in [HW_CFG_T8142.sense_channels, HW_CFG_T6050.sense_channels] {
@@ -2945,7 +2950,7 @@ mod tests {
     fn sense_ring_fe_space_guards_overrun() {
         // Every supported multi-amp geometry constrains ALSA negotiation so the
         // smallest admitted buffer (2 periods of period_bytes_min) exceeds one
-        // 120-frame ring batch and cannot XRUN on an empty capture buffer.
+        // 240-frame ring batch and cannot XRUN on an empty capture buffer.
         for cfg in [&HW_CFG_T8142, &HW_CFG_T8142_6AMP, &HW_CFG_T6050] {
             let frame = cfg.sense_channels as usize * 2;
             let ring = SenseRing::new(frame);

@@ -1508,7 +1508,7 @@ static int asahi_g16_pm_notify_cb(struct notifier_block *nb,
 	struct asahi_g16_pm_notify *n =
 		container_of(nb, struct asahi_g16_pm_notify, nb);
 
-	if (action == PM_POST_SUSPEND)
+	if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION)
 		n->post_suspend(n->dev);
 	return NOTIFY_DONE;
 }

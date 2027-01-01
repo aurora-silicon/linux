@@ -1445,6 +1445,12 @@ impl VmInner {
             return;
         }
 
+        self.tlbi_published_contexts(iova, size);
+    }
+
+    /// Invalidate a VA range in every TTBAT context that names this Vm's root as its lower half,
+    /// including legacy G13/G14 handoff roots whose ordinary paths flush the bound slot instead.
+    pub(super) fn tlbi_published_contexts(&self, iova: u64, size: usize) {
         let contexts = self
             .uat_inner
             .lock()
@@ -3067,6 +3073,15 @@ impl Vm {
             GFP_KERNEL,
         )?);
         self.lifetime = Some(lifetime::VmLifetime::new()?);
+        Ok(self)
+    }
+
+    /// Attach job lifetime tracking and idle-VM residency reclaim before sharing a newly created
+    /// user VM with queues, without a userspace VM status mirror or G17 shared-object footprints.
+    /// Used by legacy G13/G14 user VMs on firmware 12.3/13.5.
+    pub(crate) fn with_idle_reclaim(mut self) -> Result<Self> {
+        self.lifetime = Some(lifetime::VmLifetime::new()?);
+        self.residency = Some(residency::Gate::new()?);
         Ok(self)
     }
 
@@ -4750,6 +4765,30 @@ impl Uat {
             }
         }
         Ok(())
+    }
+
+    /// Writes the roots of the bound VMs back to a TTBAT that a power-off cleared. No firmware
+    /// may run. Returns how many there are.
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    pub(crate) fn hib_restore_bindings(&self) -> Result<usize> {
+        let mut transaction = self.inner.lock_handoff()?;
+        let inner = transaction.shared_mut();
+        let mut bound = 0;
+        for index in UAT_USER_CTX_START..UAT_NUM_CTX {
+            let lower = inner.owned_user_roots[index];
+            if lower == 0 {
+                continue;
+            }
+            let upper = application_ttb1(inner.application_upper(), index);
+            let slot = &inner.ttbs()[index];
+            slot.ttb0.store(lower, Ordering::Release);
+            slot.ttb1.store(upper, Ordering::Release);
+            inner.publish_slot(index);
+            bound += 1;
+        }
+        drop(transaction);
+        mem::sync();
+        Ok(bound)
     }
 
     /// Allocates a stable application context without changing the VM bind slot.

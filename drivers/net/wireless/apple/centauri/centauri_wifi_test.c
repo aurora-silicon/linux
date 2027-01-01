@@ -1418,20 +1418,62 @@ static void centauri_tx_inflight_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wifi->data_tx_submitted, DATA_TX_INFLIGHT_MAX);
 	KUNIT_EXPECT_EQ(test, index_read(wifi, 3, 25), DATA_TX_INFLIGHT_MAX);
 	KUNIT_EXPECT_EQ(test, wifi->data_tx_capped, 1);
+	KUNIT_EXPECT_NOT_NULL(test, wifi->data_tx_skb[0]);
 
-	/* One completion that covers the first 64 frames. */
+	/* One completion that covers the first 64 frames, with TR25 consumed. */
 	put_unaligned_le32(25 << 16 | BIT(8), entry);
 	put_unaligned_le16(64, entry + 4);
 	put_unaligned_le16(64, entry + 9);
+	index_write(wifi, 1, 25, 64);
 	index_write(wifi, 0, 192, 1);
 	drain_data_tx(wifi);
 	KUNIT_EXPECT_EQ(test, wifi->data_tx_completed, 64);
 	KUNIT_EXPECT_EQ(test, wifi->data_tx_submitted, DATA_TX_INFLIGHT_MAX + 64);
+	KUNIT_EXPECT_EQ(test, index_read(wifi, 3, 25),
+			(DATA_TX_INFLIGHT_MAX + 64) % DATA_TX_SLOTS);
 	KUNIT_EXPECT_EQ(test, skb_queue_len(&wifi->data_tx_queue), 80 - 64);
 	KUNIT_EXPECT_EQ(test, wifi->data_tx_bad, 0);
+	KUNIT_EXPECT_NULL(test, wifi->data_tx_skb[0]);
+	KUNIT_EXPECT_NOT_NULL(test, wifi->data_tx_skb[64]);
 
 	clear_bit(__LINK_STATE_START, &wifi->netdev->state);
 	skb_queue_purge(&wifi->data_tx_queue);
+	data_tx_release_skbs(wifi);
+	KUNIT_EXPECT_NULL(test, wifi->data_tx_skb[64]);
+}
+
+/* Active unicast RX data lowers the TX in-flight cap to DATA_TX_INFLIGHT_SHARED. */
+static void centauri_tx_rx_backoff_test(struct kunit *test)
+{
+	struct centauri_wifi *wifi = centauri_test_data_alloc(test);
+	const unsigned int count = DATA_TX_INFLIGHT_MAX;
+	unsigned int i;
+
+	writel(2, wifi->a.bar + 8);
+	wifi->data_probe_done = BIT(0) | BIT(5);
+	wifi->connected = true;
+	wifi->data_tx_completed_at = jiffies;
+	set_bit(__LINK_STATE_START, &wifi->netdev->state);
+	for (i = 0; i < count; i++) {
+		struct sk_buff *skb = alloc_skb(ETH_ZLEN, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, skb);
+		skb_put_zero(skb, ETH_ZLEN);
+		skb_queue_tail(&wifi->data_tx_queue, skb);
+	}
+
+	centauri_tx_note_rx(&wifi->tx_fair, CENTAURI_TX_RX_BUSY_BYTES, jiffies);
+	drain_data_tx(wifi);
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_submitted, DATA_TX_INFLIGHT_SHARED);
+	KUNIT_EXPECT_EQ(test, skb_queue_len(&wifi->data_tx_queue),
+			count - DATA_TX_INFLIGHT_SHARED);
+	KUNIT_EXPECT_NOT_NULL(test, wifi->data_tx_skb[0]);
+
+	clear_bit(__LINK_STATE_START, &wifi->netdev->state);
+	skb_queue_purge(&wifi->data_tx_queue);
+	data_tx_release_skbs(wifi);
+	KUNIT_EXPECT_NULL(test, wifi->data_tx_skb[0]);
+	KUNIT_EXPECT_TRUE(test, wifi->data_tx_busy[0]);
 }
 
 static void centauri_wifi_unregister_quiesces_kick_test(struct kunit *test)
@@ -1518,19 +1560,29 @@ static const struct centauri_wire_case centauri_wire_cases[] = {
 
 KUNIT_ARRAY_PARAM_DESC(centauri_wire, centauri_wire_cases, compatible);
 
-/* Answers every command with success, and a scan with its completion event. */
+/*
+ * Answers every command with success, and a scan with its completion event.
+ * Like the N1's, it stops on a join after a host sleep, unless a scan has
+ * completed or the interface was started since.
+ */
 struct centauri_test_fw {
 	struct work_struct work;
 	struct centauri_wifi *wifi;
 	bool stop;
+	bool host_slept;
+	/* Commands that it refuses or doesn't answer, once, or stops on. */
+	u32 refuse, ignore, halt;
+	/* The command on which the host calls off its scan or join. */
+	u32 abort;
 };
 
 static void centauri_test_fw_post(struct centauri_wifi *wifi, unsigned int ring,
-				  u16 slot, u16 sequence, u32 command)
+				  u16 slot, u16 status, u16 sequence, u32 command)
 {
 	u8 *descriptor = wifi->a.window + TR_BASE + (ring - 1) * RING_SPAN + slot * 16;
 	u8 *packet = wifi->a.window + rx_buffer[ring] + slot * BUFFER_SIZE;
 
+	put_unaligned_le16(status, packet + 0x0e);
 	put_unaligned_le16(24, packet + 0x10);
 	put_unaligned_le16(sequence, packet + 0x12);
 	put_unaligned_le32(command, packet + 0x14);
@@ -1538,22 +1590,67 @@ static void centauri_test_fw_post(struct centauri_wifi *wifi, unsigned int ring,
 	WRITE_ONCE(descriptor[15], 4);
 }
 
+/* True the first time that @command is the one in @which. */
+static bool centauri_test_fw_once(u32 *which, u32 command)
+{
+	if (!command || *which != command)
+		return false;
+	*which = 0;
+	return true;
+}
+
 static void centauri_test_fw_worker(struct work_struct *work)
 {
 	struct centauri_test_fw *fw = container_of(work, struct centauri_test_fw, work);
 	struct centauri_wifi *wifi = fw->wifi;
-	u16 commands = 0, scans = 0;
+	u16 commands = 0, replies = 0, scans = 0;
 
 	while (!READ_ONCE(fw->stop)) {
 		while (commands != index_read(wifi, 3, 1)) {
-			u8 *packet = wifi->a.window + TX_BUFFER + commands * BUFFER_SIZE;
+			u8 *packet = wifi->a.window + TX_BUFFER + commands++ * BUFFER_SIZE;
+			bool refused, ignored, halted;
 			u32 command;
 
 			dma_rmb();
 			command = get_unaligned_le32(packet + 0x14);
-			if (command == 65551)
-				centauri_test_fw_post(wifi, 3, scans++, 0, 0x80000005);
-			centauri_test_fw_post(wifi, 2, commands++,
+			refused = centauri_test_fw_once(&fw->refuse, command);
+			ignored = centauri_test_fw_once(&fw->ignore, command);
+			halted = centauri_test_fw_once(&fw->halt, command) ||
+				 (command == 131072 && fw->host_slept);
+			if (command == fw->abort)
+				WRITE_ONCE(wifi->scan_abort, true);
+			/*
+			 * The tests replace report_connect_timeout() only, so the host calls
+			 * off each join, and one that got stuck before it was sent. A join may
+			 * still follow a refused power save mode.
+			 */
+			if (command == fw->abort || command == 131072 || halted ||
+			    ((refused || ignored) && command != 7))
+				WRITE_ONCE(wifi->connect_abort, true);
+			if (halted) {
+				writel(3, wifi->a.bar + 8);
+				return;
+			}
+			if (ignored)
+				continue;
+			switch (refused ? 0 : command) {
+			case 2:
+				fw->host_slept = false;
+				break;
+			case 6:
+				if (packet[24])
+					fw->host_slept = true;
+				break;
+			case 65551:
+				if (command == fw->abort)
+					break;
+				fw->host_slept = false;
+				fallthrough;
+			case 65537:
+				centauri_test_fw_post(wifi, 3, scans++, 0, 0, 0x80000005);
+				break;
+			}
+			centauri_test_fw_post(wifi, 2, replies++, refused,
 					      get_unaligned_le16(packet + 0x12), command);
 		}
 		usleep_range(100, 200);
@@ -1792,6 +1889,268 @@ static void centauri_wire_join_test(struct kunit *test)
 			   sizeof(wifi->connect_payload));
 }
 
+/* What came between a host sleep and a join, what went wrong, and the commands sent. */
+struct centauri_rejoin_case {
+	const char *name;
+	bool awake, wowlan, new_address, ps_off, ps_held;
+	/* No join was sent before the sleep, so the commands before the first one are due. */
+	bool first;
+	bool scan, only_6ghz, closed, legacy;
+	u32 refuse, ignore, halt, abort;	/* see struct centauri_test_fw */
+	/* For the join, with what came before it, and for the next join. */
+	u32 commands[9], next[9];
+	/* No other join can follow before the chip is restarted. */
+	bool restart;
+};
+
+static const struct centauri_rejoin_case centauri_rejoin_cases[] = {
+	{ "nothing", .commands = { 3, 1, 2, 7, 131072 }, .next = { 131072 } },
+	{ "scan", .scan = true, .commands = { 65551, 131072 }, .next = { 131072 } },
+	{ "scan of 6 GHz only", .scan = true, .only_6ghz = true,
+	  .commands = { 65551, 131072 }, .next = { 131072 } },
+	{ "scan with all channels closed", .scan = true, .closed = true,
+	  .commands = { 3, 1, 2, 7, 131072 }, .next = { 131072 } },
+	{ "refused scan", .scan = true, .refuse = 65551,
+	  .commands = { 65551, 3, 1, 2, 7, 131072 }, .next = { 131072 } },
+	{ "aborted scan", .scan = true, .abort = 65551,
+	  .commands = { 65551, 65537, 3, 1, 2, 7, 131072 }, .next = { 131072 } },
+	{ "scan without a channel list", .scan = true, .legacy = true,
+	  .commands = { 65551, 65551, 65551, 3, 1, 2, 7, 131072 }, .next = { 131072 } },
+	{ "new address", .new_address = true, .commands = { 3, 1, 2, 131072 }, .next = { 131072 } },
+	{ "association lost in a WoWLAN sleep", .wowlan = true,
+	  .commands = { 3, 1, 2, 7, 131072 }, .next = { 131072 } },
+	{ "no host sleep", .awake = true, .commands = { 131072 }, .next = { 131072 } },
+	{ "power save off", .ps_off = true,
+	  .commands = { 3, 1, 2, 7, 131072 }, .next = { 131072 } },
+	{ "power save held off by traffic", .ps_held = true,
+	  .commands = { 3, 1, 2, 7, 131072 }, .next = { 131072 } },
+	{ "first join of all", .first = true,
+	  .commands = { 3, 1, 2, 7, 6, 43, 52, 131072 }, .next = { 131072 } },
+	/* An error before the join: nothing else is sent. */
+	{ "interface stop refused", .first = true, .refuse = 3,
+	  .commands = { 3 }, .next = { 3, 1, 2, 7, 6, 43, 52, 131072 } },
+	{ "interface stop not answered", .first = true, .ignore = 3,
+	  .commands = { 3 }, .restart = true },
+	{ "address refused", .first = true, .refuse = 1,
+	  .commands = { 3, 1 }, .restart = true },
+	{ "interface start refused", .first = true, .refuse = 2,
+	  .commands = { 3, 1, 2 }, .restart = true },
+	{ "power save mode refused", .refuse = 7,
+	  .commands = { 3, 1, 2, 7, 131072 }, .next = { 131072 } },
+	{ "power save mode not answered", .first = true, .ignore = 7,
+	  .commands = { 3, 1, 2, 7 }, .next = { 3, 1, 2, 7, 6, 43, 52, 131072 } },
+	{ "stopped on the power save mode", .first = true, .halt = 7,
+	  .commands = { 3, 1, 2, 7 }, .restart = true },
+	{ "join called off during the restart", .first = true, .abort = 2,
+	  .commands = { 3, 1, 2, 7 }, .next = { 6, 43, 52, 131072 } },
+	{ "join refused", .refuse = 131072,
+	  .commands = { 3, 1, 2, 7, 131072 }, .next = { 131072 } },
+};
+
+KUNIT_ARRAY_PARAM_DESC(centauri_rejoin, centauri_rejoin_cases, name);
+
+static void centauri_test_join(struct centauri_wifi *wifi)
+{
+	/* The station's data rings are open already: 76, 15, 24, 12 and 25. */
+	wifi->data_probe_done = BIT(0) | BIT(2) | BIT(3) | BIT(4) | BIT(5);
+	memset(wifi->connect_payload, 0xa5, sizeof(wifi->connect_payload));
+	wifi->connect_size = 4;
+	wifi->connect_abort = false;
+	wifi->connecting = true;
+	connect_worker(&wifi->connect_work);
+}
+
+static u8 *centauri_test_slot(struct centauri_wifi *wifi, u16 slot)
+{
+	return wifi->a.window + TX_BUFFER + slot * BUFFER_SIZE;
+}
+
+/* The commands from @slot on are those in @commands. Returns the slot after them. */
+static u16 centauri_test_expect_rejoin(struct kunit *test, struct centauri_wifi *wifi, u16 slot,
+				       const u32 commands[9], const u8 *address, u8 ps_mode)
+{
+	for (; *commands; commands++, slot++) {
+		if (*commands == 131072)
+			/* The join's own buffer is wiped, as it held the credentials. */
+			KUNIT_EXPECT_NULL(test, memchr_inv(centauri_test_slot(wifi, slot), 0,
+							   BUFFER_SIZE));
+		else if (*commands == 1)
+			centauri_test_expect_command(test, wifi, slot, 1, address, ETH_ALEN);
+		else if (*commands == 7)
+			centauri_test_expect_command(test, wifi, slot, 7, &ps_mode, 1);
+		else
+			KUNIT_EXPECT_EQ(test, *commands,
+					get_unaligned_le32(centauri_test_slot(wifi, slot) + 0x14));
+	}
+	return slot;
+}
+
+/*
+ * After a host sleep the firmware gets no join before a completed scan or interface start, and
+ * none after an error on the way to it.
+ */
+static void centauri_join_after_host_sleep_test(struct kunit *test)
+{
+	static const struct centauri_proto_caps tlvs = { .link_tlv = 386, .scan_tlvs = true };
+	static const struct centauri_proto_caps legacy = { .link_tlv = 385 };
+	static const u8 old_mac[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	const struct centauri_rejoin_case *c = test->param_value;
+	struct centauri_test_fw *fw = centauri_test_fw_alloc(test, c->legacy ? &legacy : &tlvs);
+	struct sockaddr new_mac = { .sa_family = ARPHRD_ETHER,
+				    .sa_data = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee } };
+	struct ieee80211_channel channels[] = {
+		{ .band = NL80211_BAND_6GHZ, .center_freq = 5975 },
+		{ .band = NL80211_BAND_2GHZ, .center_freq = 2412 },
+		{ .band = NL80211_BAND_5GHZ, .center_freq = 5180 },
+	};
+	const u8 *address = c->new_address ? (const u8 *)new_mac.sa_data : old_mac;
+	const u8 ps_mode = c->ps_off || c->ps_held ? 3 : 0;
+	int slept = 0, woke = 0, scanned = 0, changed = 0;
+	struct centauri_wifi *wifi = fw->wifi;
+	struct cfg80211_scan_request *request;
+	bool untouched, restart;
+	u16 first, second;
+	unsigned int i;
+
+	if (c->first && !host_setup)
+		kunit_skip(test, "host_setup=0 turns the commands before the first join off");
+	request = kunit_kzalloc(test, struct_size(request, channels, ARRAY_SIZE(channels)),
+				GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, request);
+	request->n_channels = c->only_6ghz ? 1 : ARRAY_SIZE(channels);
+	for (i = 0; i < request->n_channels; i++) {
+		request->channels[i] = &channels[i];
+		if (c->closed)
+			channels[i].flags = IEEE80211_CHAN_DISABLED;
+	}
+
+	*(struct centauri_wifi **)netdev_priv(wifi->netdev) = wifi;
+	dev_addr_set(wifi->netdev, old_mac);
+	INIT_DELAYED_WORK(&wifi->link_work, centauri_test_link_worker);
+	writel(2, wifi->a.bar + 0xc);
+	wifi->configured = true;
+	wifi->ps_user = !c->ps_off;
+	wifi->host_awake_sent = !c->first;
+	wifi->tx_defaults_applied = c->first ? 0 : BIT(0) | BIT(1);
+	wifi->connect_channel = &channels[2];
+	wifi->connected = c->wowlan;
+	wifi->wowlan_armed = c->wowlan;
+	kunit_activate_static_stub(test, report_connect_timeout, centauri_test_connect_timeout);
+	centauri_test_connect_timeouts = 0;
+	fw->refuse = c->refuse;
+	fw->ignore = c->ignore;
+	fw->halt = c->halt;
+	fw->abort = c->abort;
+	memset(centauri_test_slot(wifi, 0), 0x5a, ring_size[1] * BUFFER_SIZE);
+
+	centauri_test_fw_start(fw);
+	if (!c->awake) {
+		slept = centauri_wifi_suspend_alpha(wifi->control);
+		woke = centauri_wifi_resume(wifi->control);
+	}
+	cancel_delayed_work_sync(&wifi->link_work);
+	wifi->connected = false;
+	wifi->ps_suppressed = c->ps_held;
+	first = wifi->command_head;
+	if (c->scan) {
+		mutex_lock(&wifi->lock);
+		scanned = run_scan(wifi, request);
+		mutex_unlock(&wifi->lock);
+	}
+	if (c->new_address)
+		changed = net_set_mac_address(wifi->netdev, &new_mac);
+	centauri_test_join(wifi);
+	second = wifi->command_head;
+	untouched = !memchr_inv(centauri_test_slot(wifi, second), 0x5a, BUFFER_SIZE);
+	restart = centauri_wifi_stalled(wifi->control);
+	if (!restart)
+		centauri_test_join(wifi);
+	centauri_test_fw_stop(fw);
+
+	KUNIT_EXPECT_EQ(test, slept, 0);
+	KUNIT_EXPECT_EQ(test, woke, 0);
+	KUNIT_EXPECT_EQ(test, scanned, c->abort == 65551 ? -ECANCELED :
+				       c->refuse == 65551 ? -EREMOTEIO : 0);
+	KUNIT_EXPECT_EQ(test, changed, 0);
+	/* The joins did not stop the firmware, and cfg80211 got their results. */
+	KUNIT_EXPECT_EQ(test, readl(wifi->a.bar + 8), c->halt ? 3 : 2);
+	KUNIT_EXPECT_EQ(test, restart, c->restart);
+	if (c->restart)
+		KUNIT_EXPECT_TRUE(test, wifi->control->recover_deferred);
+	KUNIT_EXPECT_FALSE(test, wifi->connecting);
+	KUNIT_EXPECT_EQ(test, centauri_test_connect_timeouts, restart ? 1U : 2U);
+	KUNIT_EXPECT_NULL(test, memchr_inv(wifi->connect_payload, 0,
+					   sizeof(wifi->connect_payload)));
+
+	KUNIT_EXPECT_EQ(test, second, centauri_test_expect_rejoin(test, wifi, first, c->commands,
+								  address, ps_mode));
+	KUNIT_EXPECT_TRUE(test, untouched);
+	KUNIT_EXPECT_EQ(test, wifi->command_head,
+			centauri_test_expect_rejoin(test, wifi, second, c->next, address, ps_mode));
+}
+
+/*
+ * The firmware stopped the interface for a join after a host sleep and refused to start it again.
+ * Nothing works until the chip is restarted. If that is not possible, the machine can sleep.
+ */
+static void centauri_station_down_test(struct kunit *test)
+{
+	static const struct centauri_proto_caps tlvs = { .link_tlv = 386, .scan_tlvs = true };
+	static const u8 bssid[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+	struct ieee80211_channel channel = { .band = NL80211_BAND_5GHZ, .center_freq = 5180 };
+	struct centauri_test_fw *fw = centauri_test_fw_alloc(test, &tlvs);
+	struct cfg80211_connect_params params = {
+		.ssid = "test",
+		.ssid_len = 4,
+		.bssid = bssid,
+		.channel = &channel,
+		.auth_type = NL80211_AUTHTYPE_OPEN_SYSTEM,
+	};
+	struct centauri_pm_fixture f = { .c = fw->wifi->control, .wifi = fw->wifi };
+	struct centauri_wifi *wifi = fw->wifi;
+	struct wiphy *wiphy;
+	int slept, woke;
+	u16 first;
+
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(wifi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	*(struct centauri_wifi **)wiphy_priv(wiphy) = wifi;
+	/* Nothing runs if a scan or a join is accepted. */
+	INIT_WORK(&wifi->scan_work, centauri_test_connect_worker);
+	INIT_WORK(&wifi->connect_work, centauri_test_connect_worker);
+	writel(2, wifi->a.bar + 0xc);
+	wifi->configured = true;
+	wifi->connect_channel = &channel;
+	kunit_activate_static_stub(test, report_connect_timeout, centauri_test_connect_timeout);
+	fw->refuse = 2;
+
+	centauri_test_fw_start(fw);
+	slept = centauri_wifi_suspend_alpha(f.c);
+	woke = centauri_wifi_resume(f.c);
+	first = wifi->command_head;
+	centauri_test_join(wifi);
+	centauri_test_fw_stop(fw);
+
+	KUNIT_EXPECT_EQ(test, slept, 0);
+	KUNIT_EXPECT_EQ(test, woke, 0);
+	KUNIT_EXPECT_EQ(test, wifi_scan(wiphy, NULL), -ENETDOWN);
+	KUNIT_EXPECT_EQ(test, wifi_connect(wiphy, NULL, &params), -EBUSY);
+	flush_work(&wifi->scan_work);
+	flush_work(&wifi->connect_work);
+
+	/* The restart was asked for, will find a reason, and no sleep comes before it. */
+	KUNIT_EXPECT_TRUE(test, f.c->recover_deferred);
+	KUNIT_EXPECT_TRUE(test, centauri_wifi_stalled(f.c));
+	KUNIT_EXPECT_EQ(test, centauri_wifi_suspend_alpha(f.c), -EBUSY);
+
+	f.c->recover_deferred = false;
+	f.c->recover_gave_up = true;
+	centauri_expect_stopped_sleep(test, &f);
+	centauri_expect_stopped_sleep(test, &f);
+	/* The stop, the address and the refused start were the last commands. */
+	KUNIT_EXPECT_EQ(test, wifi->command_head, first + 3);
+}
+
 static void centauri_proto_null_default_test(struct kunit *test)
 {
 	static const struct centauri_proto_caps custom = {
@@ -1886,6 +2245,7 @@ static void centauri_late_reply_test(struct kunit *test)
 
 #include "centauri_stats_test.h"
 #include "centauri_proto_test.h"
+#include "centauri_tx_test.h"
 
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_stats_noise_test),
@@ -1894,6 +2254,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_proto_channel_test),
 	KUNIT_CASE(centauri_proto_rsn_test),
 	KUNIT_CASE(centauri_proto_tlv_test),
+	KUNIT_CASE(centauri_tx_fair_rx_policy_test),
 	KUNIT_CASE(centauri_late_reply_test),
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
@@ -1929,6 +2290,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_rx_ring_wrap_test),
 	KUNIT_CASE(centauri_rx_budget_test),
 	KUNIT_CASE(centauri_tx_inflight_test),
+	KUNIT_CASE(centauri_tx_rx_backoff_test),
 	KUNIT_CASE(centauri_wifi_unregister_quiesces_kick_test),
 	KUNIT_CASE(centauri_link_poll_delay_test),
 	KUNIT_CASE(centauri_channel_closed_test),
@@ -1937,6 +2299,8 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE_PARAM(centauri_wire_scan_test, centauri_wire_gen_params),
 	KUNIT_CASE(centauri_wire_legacy_scan_test),
 	KUNIT_CASE_PARAM(centauri_wire_join_test, centauri_wire_gen_params),
+	KUNIT_CASE_PARAM(centauri_join_after_host_sleep_test, centauri_rejoin_gen_params),
+	KUNIT_CASE(centauri_station_down_test),
 	KUNIT_CASE(centauri_proto_null_default_test),
 	{}
 };

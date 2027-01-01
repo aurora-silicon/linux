@@ -862,10 +862,42 @@ static void aj_rgb_component_pos(enum apple_jpeg_pixel_format fmt, u8 pos[4])
 	}
 }
 
+/* Byte positions of (Y0, Cb, Cr, Y1) within each 4-byte packed 4:2:2 pair. */
+static void aj_yuv422_component_pos(enum apple_jpeg_pixel_format fmt, u8 pos[4])
+{
+	switch (fmt) {
+	case AJ_PIXFMT_UYVY:
+		pos[0] = 1;
+		pos[1] = 0;
+		pos[2] = 2;
+		pos[3] = 3;
+		break;
+	case AJ_PIXFMT_YVYU:
+		pos[0] = 0;
+		pos[1] = 3;
+		pos[2] = 1;
+		pos[3] = 2;
+		break;
+	case AJ_PIXFMT_VYUY:
+		pos[0] = 1;
+		pos[1] = 2;
+		pos[2] = 0;
+		pos[3] = 3;
+		break;
+	default:
+		/* YUYV: Y0, Cb, Y1, Cr. */
+		pos[0] = 0;
+		pos[1] = 1;
+		pos[2] = 3;
+		pos[3] = 2;
+		break;
+	}
+}
+
 /*
  * Every register write of one baseline encode of full-range YUV (NV12,
- * NV16, NV24, or GREY) or 32-bit packed RGB, in order, ending with the
- * start command.
+ * NV16, NV24, GREY, or packed 4:2:2) or 32-bit packed RGB, in order,
+ * ending with the start command.
  */
 int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 			 const struct apple_jpeg_job *job, struct apple_jpeg_write *w,
@@ -873,8 +905,8 @@ int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 {
 	struct aj_list l = { .w = w, .max = max };
 	const struct aj_enc_mode *m;
-	bool rgb;
-	u32 width, height, cwidth, crows, min_lstride, min_cstride;
+	bool rgb = false, yuv422 = false, single_plane;
+	u32 width, height, cwidth, crows, min_lstride, min_cstride, plane0_w, tile0_h;
 	u8 luma[64], chroma[64];
 	u64 output_end, addr_mask, rows, luma_bytes, chroma_bytes, luma_end, chroma_end = 0;
 	u64 plane1_addr;
@@ -890,14 +922,22 @@ int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 	if (!apple_jpeg_has_subsampling(layout, job->subsampling))
 		return -EOPNOTSUPP;
 	if (job->pixfmt == AJ_PIXFMT_YUV_PLANAR) {
-		rgb = false;
+		/* Planar NV12/NV16/NV24/GREY. */
 	} else if (apple_jpeg_pixfmt_is_rgb(job->pixfmt)) {
 		if (!apple_jpeg_has_rgb(layout))
 			return -EOPNOTSUPP;
 		rgb = true;
+	} else if (apple_jpeg_pixfmt_is_yuv422_packed(job->pixfmt)) {
+		if (!apple_jpeg_has_yuv422_packed(layout) ||
+		    job->subsampling != AJ_SUBSAMPLING_422)
+			return -EOPNOTSUPP;
+		if (width & 1)
+			return -EINVAL;
+		yuv422 = true;
 	} else {
 		return -EINVAL;
 	}
+	single_plane = rgb || yuv422;
 	m = &aj_enc_modes[job->subsampling];
 	rows = ALIGN((u64)height, m->mcu_h);
 	if (rgb) {
@@ -907,9 +947,22 @@ int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 		min_cstride = 0;
 		chroma_bytes = 0;
 		plane1_addr = job->luma;
+		plane0_w = 4 * width;
+		tile0_h = m->tile0_w * 4;
+	} else if (yuv422) {
+		cwidth = 0;
+		crows = 0;
+		min_lstride = ALIGN(width, m->mcu_w) * 2;
+		min_cstride = 0;
+		chroma_bytes = 0;
+		plane1_addr = job->luma;
+		plane0_w = 2 * width;
+		tile0_h = m->tile0_w * 2;
 	} else {
 		min_lstride = width;
 		plane1_addr = job->chroma;
+		plane0_w = width;
+		tile0_h = m->tile0_w;
 		switch (job->subsampling) {
 		case AJ_SUBSAMPLING_444:
 			cwidth = 2 * width;
@@ -946,7 +999,7 @@ int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 		return -EINVAL;
 
 	luma_bytes = (u64)job->luma_stride *
-		     (rgb || job->subsampling == AJ_SUBSAMPLING_GREY ? rows : height);
+		     (single_plane || job->subsampling == AJ_SUBSAMPLING_GREY ? rows : height);
 	/* Validate every inclusive boundary before emitting any address word. */
 	if (check_add_overflow(job->output, (u64)job->output_size - 1, &output_end) ||
 	    check_add_overflow(job->luma, luma_bytes - 1, &luma_end) ||
@@ -972,15 +1025,15 @@ int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 	aj_put(&l, AJ_DECODE_ENABLE, 0);
 	aj_put(&l, AJ_CODEC, m->codec);
 
-	aj_put(&l, AJ_PX_USE_PLANE1, !rgb && m->tile1_w);
+	aj_put(&l, AJ_PX_USE_PLANE1, !single_plane && m->tile1_w);
 	aj_put(&l, AJ_PX_MCUS_W, DIV_ROUND_UP(width, m->mcu_w));
 	aj_put(&l, AJ_PX_MCUS_H, DIV_ROUND_UP(height, m->mcu_h));
-	aj_put(&l, AJ_PX_PLANE0_WIDTH_M1, (rgb ? 4 * width : width) - 1);
+	aj_put(&l, AJ_PX_PLANE0_WIDTH_M1, plane0_w - 1);
 	aj_put(&l, AJ_PX_PLANE0_HEIGHT_M1, height - 1);
-	aj_put(&l, AJ_PX_PLANE0_TILE_H, rgb ? m->tile0_w * 4 : m->tile0_w);
+	aj_put(&l, AJ_PX_PLANE0_TILE_H, tile0_h);
 	aj_put(&l, AJ_PX_PLANE0_TILE_V, m->tile0_h);
 	aj_put(&l, AJ_PX_PLANE0_STRIDE, job->luma_stride);
-	if (!rgb && m->tile1_w) {
+	if (!single_plane && m->tile1_w) {
 		aj_put(&l, AJ_PX_PLANE1_WIDTH_M1, cwidth - 1);
 		aj_put(&l, AJ_PX_PLANE1_HEIGHT_M1, crows - 1);
 		aj_put(&l, AJ_PX_PLANE1_TILE_H, m->tile1_w);
@@ -1019,6 +1072,16 @@ int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 		aj_put(&l, layout->component_pos_base + 8, pos[2]);
 		aj_put(&l, layout->component_pos_base + 12, pos[3]);
 		aj_put(&l, layout->convert_cs, 1);
+	} else if (yuv422) {
+		u8 pos[4];
+
+		aj_yuv422_component_pos(job->pixfmt, pos);
+		aj_put(&l, layout->encode_format, AJ_PIXEL_FORMAT_YUV_LINEAR);
+		aj_put(&l, layout->component_pos_base, pos[0]);
+		aj_put(&l, layout->component_pos_base + 4, pos[1]);
+		aj_put(&l, layout->component_pos_base + 8, pos[2]);
+		aj_put(&l, layout->component_pos_base + 12, pos[3]);
+		aj_put(&l, layout->convert_cs, 0);
 	} else {
 		/* Two planes, Y then interleaved Cb, Cr; no colour conversion. */
 		aj_put(&l, layout->encode_format, AJ_PIXEL_FORMAT_YUV_PLANES);
@@ -1194,7 +1257,11 @@ bool apple_jpeg_can_decode(const struct apple_jpeg_variant *variant,
 	layout = variant->layout;
 	if (!variant->decode || !layout->decode_block_base)
 		return false;
-	return coded <= AJ_SUBSAMPLING_GREY && out <= AJ_SUBSAMPLING_444;
+	if (coded > AJ_SUBSAMPLING_GREY)
+		return false;
+	if (out == AJ_SUBSAMPLING_GREY)
+		return apple_jpeg_has_dec_grey(layout);
+	return out <= AJ_SUBSAMPLING_444;
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_can_decode);
 
@@ -1213,14 +1280,19 @@ bool apple_jpeg_can_decode_pixfmt(const struct apple_jpeg_variant *variant,
 		return false;
 	if (pixfmt == AJ_PIXFMT_YUV_PLANAR)
 		return true;
-	return apple_jpeg_has_rgb(layout) && apple_jpeg_pixfmt_can_decode(pixfmt);
+	if (apple_jpeg_pixfmt_is_rgb(pixfmt))
+		return apple_jpeg_has_rgb(layout) && apple_jpeg_pixfmt_can_decode(pixfmt);
+	if (apple_jpeg_pixfmt_is_yuv422_packed(pixfmt))
+		return apple_jpeg_has_yuv422_packed(layout) &&
+		       apple_jpeg_pixfmt_can_decode(pixfmt);
+	return false;
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_can_decode_pixfmt);
 
-void apple_jpeg_dec_rgb_layout_scaled(u32 width, u32 height,
-				      enum apple_jpeg_subsampling coded,
-				      u8 scale_shift,
-				      struct apple_jpeg_dec_layout *l)
+static void aj_dec_single_plane_layout(u32 width, u32 height,
+				       enum apple_jpeg_subsampling coded,
+				       u8 scale_shift, u32 bpp,
+				       struct apple_jpeg_dec_layout *l)
 {
 	u32 out_w, out_h, row_align;
 	u64 cw, ch, bpl, size;
@@ -1236,7 +1308,7 @@ void apple_jpeg_dec_rgb_layout_scaled(u32 width, u32 height,
 	ch = ALIGN((u64)out_h, row_align);
 	l->coded_width = min_t(u64, cw, U32_MAX);
 	l->coded_height = min_t(u64, ch, U32_MAX);
-	if (check_mul_overflow(cw, 4ULL, &bpl))
+	if (check_mul_overflow(cw, (u64)bpp, &bpl))
 		bpl = U32_MAX;
 	if (check_mul_overflow(bpl, ch, &size))
 		size = U32_MAX;
@@ -1244,6 +1316,14 @@ void apple_jpeg_dec_rgb_layout_scaled(u32 width, u32 height,
 	l->chroma_stride = 0;
 	l->chroma_offset = 0;
 	l->sizeimage = min_t(u64, size, U32_MAX);
+}
+
+void apple_jpeg_dec_rgb_layout_scaled(u32 width, u32 height,
+				      enum apple_jpeg_subsampling coded,
+				      u8 scale_shift,
+				      struct apple_jpeg_dec_layout *l)
+{
+	aj_dec_single_plane_layout(width, height, coded, scale_shift, 4, l);
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_dec_rgb_layout_scaled);
 
@@ -1254,6 +1334,23 @@ void apple_jpeg_dec_rgb_layout(u32 width, u32 height,
 	apple_jpeg_dec_rgb_layout_scaled(width, height, coded, 0, l);
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_dec_rgb_layout);
+
+void apple_jpeg_dec_yuv422_layout_scaled(u32 width, u32 height,
+					 enum apple_jpeg_subsampling coded,
+					 u8 scale_shift,
+					 struct apple_jpeg_dec_layout *l)
+{
+	aj_dec_single_plane_layout(width, height, coded, scale_shift, 2, l);
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_dec_yuv422_layout_scaled);
+
+void apple_jpeg_dec_yuv422_layout(u32 width, u32 height,
+				  enum apple_jpeg_subsampling coded,
+				  struct apple_jpeg_dec_layout *l)
+{
+	apple_jpeg_dec_yuv422_layout_scaled(width, height, coded, 0, l);
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_dec_yuv422_layout);
 
 void apple_jpeg_dec_layout_scaled(u32 width, u32 height,
 				  enum apple_jpeg_subsampling coded,
@@ -1266,6 +1363,10 @@ void apple_jpeg_dec_layout_scaled(u32 width, u32 height,
 
 	if (!l)
 		return;
+	if (out == AJ_SUBSAMPLING_GREY) {
+		aj_dec_single_plane_layout(width, height, coded, scale_shift, 1, l);
+		return;
+	}
 	if (scale_shift > AJ_DEC_SCALE_MAX_SHIFT)
 		scale_shift = 0;
 	out_w = apple_jpeg_scaled_dim(width, scale_shift);
@@ -1415,14 +1516,17 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 			    struct apple_jpeg_write *w, unsigned int max)
 {
 	const struct apple_jpeg_reg_layout *layout;
-	bool rgb, planar_chroma_halve, chroma_halve_v;
+	bool rgb = false, yuv422 = false, grey = false, single_plane;
+	bool planar_chroma_halve, chroma_halve_v;
+	enum apple_jpeg_subsampling mode_coded, mode_out;
 	u32 width, height, out_w, out_h, base;
 	u64 addr_mask, input_end, dec_h, chroma_rows;
 	u64 luma_bytes, chroma_bytes, luma_next, chroma_end, luma_end;
 	struct aj_list l = { .w = w, .max = max };
 	const struct aj_dec_mode *m;
 	u32 mcu_w, mcu_h, mcus_w, mcus_h, px_mcus_w, right, bottom, cwidth = 0, crows = 0;
-	u32 tile0_h, tile1_h = 0, min_luma_stride, min_chroma_stride = 0;
+	u32 tile0_w, tile0_h, tile1_h = 0, plane0_w, min_luma_stride, min_chroma_stride = 0;
+	u32 dec_fmt;
 
 	if (!variant || !variant->layout || !job || (!w && max))
 		return -EINVAL;
@@ -1439,27 +1543,42 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 	if (job->scale_shift && !apple_jpeg_has_dec_scale(layout))
 		return -EOPNOTSUPP;
 	if (job->pixfmt == AJ_PIXFMT_YUV_PLANAR) {
-		rgb = false;
 		if (!apple_jpeg_can_decode(variant, job->coded, job->out))
 			return -EOPNOTSUPP;
+		grey = job->out == AJ_SUBSAMPLING_GREY;
 	} else if (apple_jpeg_pixfmt_is_rgb(job->pixfmt)) {
-		rgb = true;
 		if (!apple_jpeg_can_decode_pixfmt(variant, job->coded, job->pixfmt))
 			return -EOPNOTSUPP;
+		rgb = true;
+	} else if (apple_jpeg_pixfmt_is_yuv422_packed(job->pixfmt)) {
+		if (!apple_jpeg_can_decode_pixfmt(variant, job->coded, job->pixfmt))
+			return -EOPNOTSUPP;
+		yuv422 = true;
 	} else {
 		return -EINVAL;
 	}
-	m = &aj_dec_modes[rgb ? AJ_SUBSAMPLING_444 : job->out][min(job->coded, AJ_SUBSAMPLING_444)];
+	single_plane = rgb || yuv422 || grey;
+	mode_coded = min(job->coded, AJ_SUBSAMPLING_444);
+	if (rgb)
+		mode_out = AJ_SUBSAMPLING_444;
+	else if (yuv422)
+		mode_out = AJ_SUBSAMPLING_422;
+	else if (grey)
+		mode_out = mode_coded;
+	else
+		mode_out = job->out;
+	m = &aj_dec_modes[mode_out][mode_coded];
 	mcu_w = apple_jpeg_mcu_cols(job->coded);
 	mcu_h = apple_jpeg_mcu_rows(job->coded);
 	mcus_w = DIV_ROUND_UP(width, mcu_w);
 	mcus_h = DIV_ROUND_UP(height, mcu_h);
 	out_w = apple_jpeg_scaled_dim(width, job->scale_shift);
 	out_h = apple_jpeg_scaled_dim(height, job->scale_shift);
-	px_mcus_w = DIV_ROUND_UP(out_w, (rgb || job->out == AJ_SUBSAMPLING_444) ?
+	px_mcus_w = DIV_ROUND_UP(out_w, (rgb || grey || mode_out == AJ_SUBSAMPLING_444) ?
 				 mcu_w : 16);
 	right = width - (mcus_w - 1) * mcu_w;
 	bottom = height - (mcus_h - 1) * mcu_h;
+	tile0_w = rgb ? m->tile0_w * 4 : (yuv422 ? m->tile0_w * 2 : m->tile0_w);
 	tile0_h = m->tile0_h >> job->scale_shift;
 	/*
 	 * At 1/8 scale, an 8-row MCU (4:2:2, 4:4:4, or greyscale) produces a
@@ -1467,10 +1586,10 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 	 * it to 4:2:0. Disable CHROMA_HALVE_V and enable post-image planar
 	 * chroma halving instead.
 	 */
-	planar_chroma_halve = !rgb && job->out == AJ_SUBSAMPLING_420 &&
+	planar_chroma_halve = !single_plane && job->out == AJ_SUBSAMPLING_420 &&
 			      job->coded != AJ_SUBSAMPLING_420 &&
 			      job->scale_shift == AJ_DEC_SCALE_MAX_SHIFT;
-	if (!rgb) {
+	if (!single_plane) {
 		tile1_h = planar_chroma_halve ? 1 : (m->tile1_h >> job->scale_shift);
 		chroma_halve_v = planar_chroma_halve ? false : m->halve_v;
 	} else {
@@ -1478,8 +1597,20 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 	}
 	dec_h = (u64)mcus_h * tile0_h;
 
-	if (rgb) {
-		min_luma_stride = ALIGN(out_w, 16) * 4;
+	if (single_plane) {
+		if (rgb) {
+			min_luma_stride = ALIGN(out_w, 16) * 4;
+			plane0_w = 4 * out_w;
+			dec_fmt = AJ_DEC_FMT_RGBA8888;
+		} else if (yuv422) {
+			min_luma_stride = ALIGN(out_w, 16) * 2;
+			plane0_w = ALIGN(out_w, 2) * 2;
+			dec_fmt = AJ_DEC_FMT_YUV422_LINEAR;
+		} else {
+			min_luma_stride = ALIGN(out_w, 16);
+			plane0_w = out_w;
+			dec_fmt = aj_dec_format[mode_coded];
+		}
 		if (job->luma_stride < min_luma_stride)
 			return -EINVAL;
 		if ((job->luma | job->input) & 31 || job->input_size < 4)
@@ -1494,6 +1625,8 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 		if (job->output_end < luma_end)
 			return -EINVAL;
 	} else {
+		dec_fmt = aj_dec_format[job->out];
+		plane0_w = out_w;
 		min_chroma_stride = px_mcus_w * m->tile1_w * 8;
 		cwidth = job->out == AJ_SUBSAMPLING_444 ? 2 * out_w : ALIGN(out_w, 2);
 		crows = job->out == AJ_SUBSAMPLING_420 ? DIV_ROUND_UP(out_h, 2) : out_h;
@@ -1534,8 +1667,7 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 	aj_put(&l, AJ_CODEC_MODE, 0);
 	aj_put(&l, AJ_ENCODE_ENABLE, 0);
 	aj_put(&l, AJ_CODEC, aj_dec_codec[job->coded]);
-	aj_put(&l, base + AJ_DEC_PIXEL_FORMAT,
-	       rgb ? AJ_DEC_FMT_RGBA8888 : aj_dec_format[job->out]);
+	aj_put(&l, base + AJ_DEC_PIXEL_FORMAT, dec_fmt);
 	if (rgb) {
 		bool rgba = job->pixfmt == AJ_PIXFMT_RGBA32 ||
 			    job->pixfmt == AJ_PIXFMT_RGBX32;
@@ -1545,12 +1677,16 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 		aj_put(&l, base + AJ_DEC_RGBA_ORDER,
 		       rgba ? AJ_DEC_RGBA_ORDER_RGBA : AJ_DEC_RGBA_ORDER_BGRA);
 		aj_put(&l, base + AJ_DEC_RGBA_ALPHA, has_alpha ? job->alpha : 0xff);
+	} else if (yuv422) {
+		aj_put(&l, base + AJ_DEC_YUV422_ORDER,
+		       job->pixfmt == AJ_PIXFMT_YUYV ?
+		       AJ_DEC_YUV422_ORDER_YUYV : AJ_DEC_YUV422_ORDER_UYVY);
 	}
 
-	aj_put(&l, AJ_PX_USE_PLANE1, !rgb);
-	aj_put(&l, AJ_PX_PLANE0_WIDTH_M1, (rgb ? 4 * out_w : out_w) - 1);
+	aj_put(&l, AJ_PX_USE_PLANE1, !single_plane);
+	aj_put(&l, AJ_PX_PLANE0_WIDTH_M1, plane0_w - 1);
 	aj_put(&l, AJ_PX_PLANE0_HEIGHT_M1, out_h - 1);
-	if (!rgb) {
+	if (!single_plane) {
 		aj_put(&l, AJ_PX_PLANE1_WIDTH_M1, cwidth - 1);
 		aj_put(&l, AJ_PX_PLANE1_HEIGHT_M1, crows - 1);
 	}
@@ -1567,9 +1703,9 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 
 	aj_put(&l, AJ_PX_MCUS_H, mcus_h);
 	aj_put(&l, AJ_PX_MCUS_W, px_mcus_w);
-	aj_put(&l, AJ_PX_PLANE0_TILE_H, rgb ? m->tile0_w * 4 : m->tile0_w);
+	aj_put(&l, AJ_PX_PLANE0_TILE_H, tile0_w);
 	aj_put(&l, AJ_PX_PLANE0_TILE_V, tile0_h);
-	if (!rgb) {
+	if (!single_plane) {
 		aj_put(&l, AJ_PX_PLANE1_TILE_H, m->tile1_w);
 		aj_put(&l, AJ_PX_PLANE1_TILE_V, tile1_h);
 	}
@@ -1588,10 +1724,10 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 	aj_put_addr(&l, layout, layout->input_plane1, job->input);
 	aj_put_addr(&l, layout, layout->input_end, input_end);
 	aj_put_addr(&l, layout, layout->output_start0, job->luma);
-	aj_put_addr(&l, layout, layout->output_start1, rgb ? job->luma : job->chroma);
+	aj_put_addr(&l, layout, layout->output_start1, single_plane ? job->luma : job->chroma);
 	aj_put_addr(&l, layout, layout->output_end, job->output_end);
 	aj_put(&l, AJ_PX_PLANE0_STRIDE, job->luma_stride);
-	if (!rgb)
+	if (!single_plane)
 		aj_put(&l, AJ_PX_PLANE1_STRIDE, job->chroma_stride);
 
 	aj_put(&l, layout->prefetch_read, 0);

@@ -2307,6 +2307,17 @@ static void bcm4377_bcm4387_runtime_pm_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->running));
 }
 
+/* A device that is gone must fail the probe, which takes only a negative value as failure. */
+static void bcm4377_init_cfg_absent_device_test(struct kunit *test)
+{
+	static const struct bcm4377_hw hw = { .has_bar0_core2_window2 = true };
+	struct bcm4377_test_ctx *ctx = test->priv;
+
+	ctx->bcm4377->hw = &hw;
+	ctx->pdev->error_state = pci_channel_io_perm_failure;
+	KUNIT_EXPECT_EQ(test, bcm4377_init_cfg(ctx->bcm4377), -ENODEV);
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -2342,6 +2353,7 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_reset_ring_state_clears_tails_test),
 	KUNIT_CASE(bcm4377_enqueue_preserves_reused_msgid_event_test),
 	KUNIT_CASE(bcm4377_completion_oob_transfer_ring_test),
+	KUNIT_CASE(bcm4377_init_cfg_absent_device_test),
 	KUNIT_CASE(bcm4377_periph_sleep_handshake_test),
 	KUNIT_CASE(bcm4377_legacy_chip_keeps_awake_poke_test),
 	KUNIT_CASE(bcm4377_irq_skips_bar2_when_running_test),
