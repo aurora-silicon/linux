@@ -602,7 +602,8 @@ void dcp_hdmi_converter_off_work(struct work_struct *work)
 	 * firmware, whose PMP request dcp_pmp_work() may have withdrawn with
 	 * the display gone: assert it first. dcp_dptx_disconnect() lets it go.
 	 */
-	if (!dcp->active_typec_route && READ_ONCE(dcp->dptxport[0].connected)) {
+	if (!dcp->active_typec_route && READ_ONCE(dcp->dptxport[0].connected) &&
+	    !READ_ONCE(dcp->crashed)) {
 		ret = dcp_fabric_pmp_assert(dcp, "HDMI converter off");
 		if (ret)
 			dcp_fabric_pmp_idle(dcp);

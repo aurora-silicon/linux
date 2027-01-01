@@ -2441,8 +2441,17 @@ static void dcp_rtk_crashed(void *cookie, const void *crashlog, size_t crashlog_
 	dev_err(dcp->dev, "DCP has crashed\n");
 	if (dcp_fail_stop(dcp) &&
 	    dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G) {
-		/* No in-place restart exists; the last scanout stays retained. */
-		dev_err(dcp->dev, "a reboot is required to restore the display\n");
+		if (dcp_v27_ext_idle_capable(dcp)) {
+			/*
+			 * The dead firmware cannot withdraw its mode; clear it
+			 * so unplugging can cold-stop and restart the pipe.
+			 */
+			dcp_mode_invalidate(&dcp->mode_state);
+			dev_err(dcp->dev, "unplugging and reconnecting the display will restart the coprocessor\n");
+		} else {
+			/* No in-place restart exists; the last scanout stays retained. */
+			dev_err(dcp->dev, "a reboot is required to restore the display\n");
+		}
 		/*
 		 * Nothing will complete a present that was in flight.  Before
 		 * the pipeline is linked there is no event to complete.
@@ -8091,9 +8100,10 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	} else if (dcp->hdmi_hpd) {
 		if (!dcp_fixed_hdmi_hpd_level(dcp)) {
 			disconnected_hpd_event(dcp->connector);
-			dcp_dptx_disconnect(dcp, 0);
+			if (!READ_ONCE(dcp->crashed))
+				dcp_dptx_disconnect(dcp, 0);
 			/* The unplug timer may have found this CRTC still driving HDMI. */
-			if (dcp->t6041_ext_idle)
+			if (dcp->t6041_ext_idle || dcp_v27_ext_idle_capable(dcp))
 				dcp_ext_idle_kick(dcp);
 		}
 	}
@@ -15629,7 +15639,7 @@ static bool dcp_ext_idle_eligible(struct apple_dcp *dcp)
 	       (!dcp->t6041_ext_idle || !dcp_t6041_ext_idle_busy(dcp)) &&
 	       !dcp_hdmi_ext_idle_busy(dcp) &&
 	       !READ_ONCE(dcp->ext_idle_unsupported) &&
-	       !READ_ONCE(dcp->crashed) &&
+	       (!READ_ONCE(dcp->crashed) || dcp_v27_ext_idle_capable(dcp)) &&
 	       !IS_ERR_OR_NULL(dcp->rtk) &&
 	       pm_suspend_target_state == PM_SUSPEND_ON &&
 	       !READ_ONCE(dcp->sleep_v27_closed) &&
@@ -15835,7 +15845,7 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 	/* Drop ext_idle_lock before acquiring the fabric lock as attach does. */
 	struct apple_dcp *release_xbar __free(dcp_idle_xbar) = NULL;
 	ktime_t start = ktime_get();
-	bool defer = false, idle, use_v27;
+	bool defer = false, idle, use_v27, crashed;
 	int ret;
 
 	if (dcp->t6041_ext_idle) {
@@ -15857,6 +15867,7 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 	    !dcp_ext_idle_eligible(dcp))
 		return;
 	use_v27 = dcp_v27_ext_idle_capable(dcp);
+	crashed = use_v27 && READ_ONCE(dcp->crashed);
 
 	/*
 	 * Once bound and suspended, the audio DMA only starts again through
@@ -15875,13 +15886,14 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 		    dcp->ext_idle_paused ||
 		    (dcp->t6041_ext_idle && dcp->dptxport[1].connected) ||
 		    dcp->typec_cable_connected ||
-		    dcp->dptxport[0].connected ||
+		    (!crashed && dcp->dptxport[0].connected) ||
 		    READ_ONCE(dcp->typec_hpd_held) ||
 		    READ_ONCE(dcp->active_typec_route))
 			return;
-		if (dcp_t8132_port_held_locked(dcp) ||
-		    dcp->dptxport[0].release_owed ||
-		    (dcp->t6041_ext_idle && dcp->dptxport[1].release_owed) ||
+		if ((!crashed &&
+		     (dcp_t8132_port_held_locked(dcp) ||
+		      dcp->dptxport[0].release_owed ||
+		      (dcp->t6041_ext_idle && dcp->dptxport[1].release_owed))) ||
 		    work_busy(&dcp->t8132_port_work) ||
 		    work_busy(&dcp->typec_reconnect_wq.work) ||
 		    work_busy(&dcp->placeholder_edid_wq.work) ||
@@ -15893,6 +15905,19 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 		    work_busy(&dcp->tb_event_work)) {
 			defer = true;
 		} else {
+			if (crashed) {
+				dcp->dptxport[0].connected = false;
+				dcp->dptxport[0].release_owed = false;
+				dcp->dptxport[0].release_timed_out = false;
+				dcp->dptxport[1].connected = false;
+				dcp->dptxport[1].release_owed = false;
+				dcp->dptxport[1].release_timed_out = false;
+				WRITE_ONCE(dcp->dptxport[0].tile_hint, false);
+				WRITE_ONCE(dcp->dptxport[1].tile_hint, false);
+				WRITE_ONCE(dcp->t8132_release_late, false);
+				/* Matches smp_load_acquire(&dcp->external_link_ready). */
+				smp_store_release(&dcp->external_link_ready, false);
+			}
 			WRITE_ONCE(dcp->ext_idle_paused, true);
 			dcp->typec_generation++;
 			dcp_firmware_metadata_connection(dcp, dcp->typec_generation, false);
@@ -15908,7 +15933,7 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 	dcp_drain_for_sleep(dcp);
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
 	iomfb_pause_presentation(dcp, true);
-	if (iomfb_queue_settle(dcp, msecs_to_jiffies(500))) {
+	if (!crashed && iomfb_queue_settle(dcp, msecs_to_jiffies(500))) {
 		iomfb_pause_presentation(dcp, false);
 		scoped_guard(mutex, &dcp->hpd_mutex)
 			WRITE_ONCE(dcp->ext_idle_paused, false);
@@ -16218,6 +16243,14 @@ static void dcp_s2r_dark_finish(struct apple_dcp *dcp)
 	dcp_s2r_restart_done(dcp, ret);
 }
 
+static bool dcp_s2r_crashed_refuses_sleep(struct apple_dcp *dcp)
+{
+	return dcp->hw.external_processor &&
+	       READ_ONCE(dcp->crashed) &&
+	       !dcp_ext_idle_failed_dark(dcp) &&
+	       !dcp_v27_ext_idle_dark(dcp);
+}
+
 static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
 	struct apple_dcp *dcp = container_of(nb, struct apple_dcp, s2r_pm_nb);
@@ -16241,11 +16274,12 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 	 * An external display processor that has crashed cannot take its sleep calls, and
 	 * the SoC cannot power down around it: the sleep is refused here, before the tasks
 	 * freeze and before any device or port controller is told of it, so nothing has to be
-	 * brought back. The processor stays as it is until a reboot.
+	 * brought back. The processor stays as it is until a reboot, unless runtime V27 idle
+	 * has already cold-stopped and powered it off.
 	 */
-	if (action == PM_SUSPEND_PREPARE && dcp->hw.external_processor &&
+	if (action == PM_SUSPEND_PREPARE &&
 	    !pm_suspend_default_s2idle() && !pm_suspend_no_platform() &&
-	    READ_ONCE(dcp->crashed) && !dcp_ext_idle_failed_dark(dcp)) {
+	    dcp_s2r_crashed_refuses_sleep(dcp)) {
 		dev_warn(dcp->dev, "the external display processor has crashed: sleep refused before anything is stopped (a reboot brings it back)\n");
 		return notifier_from_errno(-EBUSY);
 	}

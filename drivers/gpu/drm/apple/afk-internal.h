@@ -78,6 +78,7 @@ bool afk_v27_sleep_reply(struct apple_dcp_afkep *ep, u32 channel,
 /* afk-compact.c */
 bool afk_compact_capable(struct apple_dcp_afkep *ep);
 u32 afk_compact_next_status(struct apple_epic_service *service);
+void afk_compact_reset_crashed_locked(struct apple_dcp_afkep *ep);
 int afk_send_compact(struct apple_dcp_afkep *ep, u16 intf_id, u8 type,
 		     u8 category, const void *payload, size_t payload_size,
 		     size_t wire_size);

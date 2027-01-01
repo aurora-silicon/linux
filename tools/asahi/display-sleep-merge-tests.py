@@ -22,7 +22,7 @@ results = []
 
 
 def function(text, name):
-    match = re.search(r'(?m)^static [^\n]+\b' + name + r'\([^;{}]*\)\n\{', text)
+    match = re.search(r'(?m)^(?:static|VISIBLE_IF_KUNIT) [^\n]+\b' + name + r'\([^;{}]*\)\n\{', text)
     assert match, name
     end, depth = match.end(), 1
     while depth:
@@ -110,6 +110,8 @@ in_loop = opener.replace(preflight, '').replace(tracked, '\t\tif (!apple_rtkit_h
                                                 '\t\tif (!IS_ERR_OR_NULL(dcp_afkep(dcp, id)))\n\t\t\treturn -EPROTO;\n')
 pre = common + r'''
 typedef uint8_t u8;
+#define VISIBLE_IF_KUNIT static
+#define KUNIT_STATIC_STUB_REDIRECT(...) do {} while (0)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define ARRAY_SIZE(a) ((int)(sizeof(a)/sizeof((a)[0])))

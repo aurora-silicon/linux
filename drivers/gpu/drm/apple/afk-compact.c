@@ -127,6 +127,19 @@ void afk_cancel_commands(struct apple_dcp_afkep *ep)
 }
 
 /*
+ * Reset compact command state after the coprocessor crashed and was stopped
+ * cold, so the endpoint can be reopened on the next wake without staying
+ * latched in compact_shutting_down or compact_tx_desync.
+ */
+void afk_compact_reset_crashed_locked(struct apple_dcp_afkep *ep)
+{
+	lockdep_assert_held(&ep->lock);
+	ep->compact_tx_desync = false;
+	ep->compact_reply_bytes = 0;
+	afk_fail_commands_locked(ep, -ESHUTDOWN);
+}
+
+/*
  * A message was sent only in part: the firmware waits for the rest, and a
  * new message header would be taken as its continuation.  Fail what is in
  * flight and refuse further sends; the endpoint stays unusable until it is

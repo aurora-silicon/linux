@@ -797,6 +797,7 @@ int afk_start(struct apple_dcp_afkep *ep);
 int afk_v27_sleep_control(struct apple_dcp_afkep *ep, bool open);
 int afk_v27_sleep_check(struct apple_dcp_afkep *ep);
 unsigned int afk_v27_sleep_unanswered(struct apple_dcp_afkep *ep);
+void afk_v27_reset_crashed(struct apple_dcp_afkep *ep);
 int afk_start_service(struct apple_epic_service *service);
 int afk_service_open(struct apple_epic_service *service);
 void afk_cancel_commands(struct apple_dcp_afkep *ep);

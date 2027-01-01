@@ -1149,7 +1149,7 @@ struct apple_dcp {
  struct { bool active; } split;
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output, usb4_output;
  bool typec_cable_connected, typec_crtc_off, external_native, ext_relinking;
- bool t6041_dpms, dcp_13_5_dpms, dpms_stop_ok, t6041_ext_idle;
+ bool t6041_dpms, dcp_13_5_dpms, dpms_stop_ok, t6041_ext_idle, v27_ext_idle, crashed;
  /* The fixed-HDMI standby hold; these Type-C cases never take it. */
  bool hdmi_off_ready, hdmi_crtc_off;
  int hdmi_off_lock;
@@ -1216,10 +1216,12 @@ static int dcp_dptx_disconnect(struct apple_dcp *d, u32 port)
 { disconnects++; d->dptxport[port].connected = false; return 0; }
 static void dcp_external_retry(struct apple_dcp *d, const char *why, int error, int delay)
 { (void)d; (void)why; (void)error; (void)delay; retries++; }
+static bool dcp_v27_ext_idle_capable(struct apple_dcp *d) { return d->v27_ext_idle; }
 static int idle_kicks;
 static void dcp_ext_idle_kick(struct apple_dcp *d)
 {
- assert(!d->dptxport[0].connected && disconnects == 1);
+ if (!d->crashed)
+  assert(!d->dptxport[0].connected && disconnects == 1);
  idle_kicks++;
 }
 static int gpiod_get_value_cansleep(void *gpio) { return *(int *)gpio; }
@@ -1322,6 +1324,18 @@ int main(void)
    assert(dcp.swap_watchdog_wq.pending == (hpd == 0));
   }
  }
+ /* A crashed V27 fixed-HDMI pipe skips dead-firmware disconnect and still kicks idle. */
+ {
+  int hpd = 0;
+
+  init(0, 0);
+  dcp.typec_output = false;
+  dcp.hdmi_hpd = &hpd;
+  dcp.v27_ext_idle = true;
+  dcp.crashed = true;
+  dcp_poweroff(&pdev);
+  assert(poweroffs == 1 && disconnects == 0 && idle_kicks == 1);
+ }
  puts("stale CRTC power-off ownership passed");
  return 0;
 }
@@ -1423,7 +1437,7 @@ struct apple_dcp {
  void *dev;
  struct gpio *dp2hdmi_pwren, *hdmi_hpd;
  int hdmi_hpd_irq, fw_compat, hdmi_converter_lock;
- bool external_native, t6041_ext_idle, rtkit_adopted, typec, hdmi_converter_on;
+ bool external_native, t6041_ext_idle, rtkit_adopted, typec, hdmi_converter_on, crashed;
  struct delayed_work hdmi_converter_off_wq;
  void *active_typec_route;
  struct { bool connected; } dptxport[1];
@@ -1562,6 +1576,13 @@ int main(void)
  init(DCP_FIRMWARE_V_27_0, false);
  dcp_fabric_hdmi_converter_idle(&dcp); run_off();
  assert(pwren.level == 0 && !dcp.hdmi_converter_on && ext_idle_kicks == 1);
+ /* Firmware 27: crashed pipe skips dead-firmware disconnect, powers converter off, kicks idle. */
+ init(DCP_FIRMWARE_V_27_0, true);
+ dcp.dptxport[0].connected = true;
+ dcp.crashed = true;
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(disconnects == 0 && pmp_asserts == 0 && pwren.level == 0 &&
+        !dcp.hdmi_converter_on && !dcp.hdmi_converter_off_wq.pending && ext_idle_kicks == 1);
  /* Opt-in T6041 ext-idle owns the rail itself. */
  init(DCP_FIRMWARE_V_27_0, false); dcp.t6041_ext_idle = true; kept();
  /* Nor is an adopted session on firmware 12.3. */

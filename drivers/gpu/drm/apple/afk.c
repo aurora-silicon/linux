@@ -582,6 +582,7 @@ int afk_v27_sleep_check(struct apple_dcp_afkep *ep)
 	}
 	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(afk_v27_sleep_check);
 
 /* The interfaces of @ep with a call not answered or an opening not finished. */
 unsigned int afk_v27_sleep_unanswered(struct apple_dcp_afkep *ep)
@@ -1201,6 +1202,83 @@ void afk_discard_rx_ring(struct apple_dcp_afkep *ep)
 	WRITE_ONCE(*ep->rxbfr.rptr, cpu_to_le32(wptr));
 	dma_wmb();
 }
+
+static void afk_reset_ring_locked(struct afk_ringbuffer *bfr)
+{
+	u32 rptr, wptr;
+
+	if (!bfr->ready || !bfr->rptr || !bfr->wptr)
+		return;
+
+	dma_rmb();
+	rptr = le32_to_cpu(READ_ONCE(*bfr->rptr));
+	wptr = le32_to_cpu(READ_ONCE(*bfr->wptr));
+	if (afk_ring_ptrs_valid(rptr, wptr, bfr->bufsz, bfr->stride)) {
+		if (rptr != wptr) {
+			WRITE_ONCE(*bfr->rptr, cpu_to_le32(wptr));
+			dma_wmb();
+		}
+	} else {
+		WRITE_ONCE(*bfr->rptr, 0);
+		WRITE_ONCE(*bfr->wptr, 0);
+		dma_wmb();
+	}
+}
+
+/*
+ * Reset an AFK endpoint's host transport, waiters, and shared rings after its
+ * firmware crashed and was stopped cold (mailbox off, CPU stopped). Leaves the
+ * endpoint marked sleep_closed with empty rings so the next V27 wake can reopen
+ * its session without replacing the retained ring allocation.
+ */
+void afk_v27_reset_crashed(struct apple_dcp_afkep *ep)
+{
+	unsigned long flags;
+	u32 i;
+
+	if (IS_ERR_OR_NULL(ep))
+		return;
+
+	for (i = 0; i < AFK_MAX_CHANNEL; i++)
+		afk_service_abort_waiters(&ep->services[i]);
+	spin_lock_irqsave(&ep->lock, flags);
+	afk_compact_reset_crashed_locked(ep);
+	spin_unlock_irqrestore(&ep->lock, flags);
+
+	if (ep->wq)
+		flush_workqueue(ep->wq);
+	flush_work(&ep->service_work);
+	if (ep->tx_wq)
+		flush_workqueue(ep->tx_wq);
+
+	for (i = 0; i < ep->num_channels; i++) {
+		if (ep->services[i].pending_open)
+			afk_discard_pending_open(&ep->services[i]);
+	}
+	afk_compact_rx_reset(ep);
+	afk_reclaim_orphaned_cmds(ep);
+
+	mutex_lock(&ep->tx_lock);
+	spin_lock_irqsave(&ep->lock, flags);
+	ep->rx_head = 0;
+	ep->rx_count = 0;
+	ep->rx_admitted = 0;
+	ep->rx_work_queued = false;
+	ep->rx_failed = false;
+	ep->tx_paused = false;
+	ep->rx_paused = false;
+	ep->late_rx = false;
+	ep->sleep_waiting = false;
+	ep->sleep_poisoned = false;
+	ep->sleep_expected = 0;
+	afk_compact_reset_crashed_locked(ep);
+	afk_reset_ring_locked(&ep->rxbfr);
+	afk_reset_ring_locked(&ep->txbfr);
+	ep->sleep_closed = true;
+	spin_unlock_irqrestore(&ep->lock, flags);
+	mutex_unlock(&ep->tx_lock);
+}
+EXPORT_SYMBOL_IF_KUNIT(afk_v27_reset_crashed);
 
 void afk_compact_rx_reset(struct apple_dcp_afkep *ep)
 {

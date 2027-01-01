@@ -7,6 +7,7 @@
 #include <linux/module.h>
 
 #include "afk.h"
+#include "afk-internal.h"
 #include "dcp-internal.h"
 #include "dptx-service.h"
 
@@ -722,6 +723,119 @@ static void afk_quiesce_preserves_parent_debugfs_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, IS_ERR_OR_NULL(recreated));
 }
 
+/*
+ * After a firmware crash and cold stop, afk_v27_reset_crashed() must abort
+ * pending standard and compact commands, reclaim orphaned command slots,
+ * clear sleep/transport fault flags, empty valid rings (and zero invalid
+ * ring pointers), and leave the endpoint ready for afk_v27_sleep_check().
+ */
+static void afk_v27_reset_crashed_test(struct kunit *test)
+{
+	struct afk_kunit_env *env = afk_kunit_setup_env(test);
+	struct apple_dcp_afkep *ep = env->ep;
+	struct apple_epic_service *svc = &ep->services[0];
+	struct afk_compact_cmd pending_compact = {};
+	struct afk_compact_cmd *orphan_compact;
+	DECLARE_COMPLETION_ONSTACK(std_done);
+	bool std_aborted = false;
+	__le32 tx_rptr = cpu_to_le32(64), tx_wptr = cpu_to_le32(192);
+	__le32 rx_rptr = cpu_to_le32(128), rx_wptr = cpu_to_le32(256);
+	u8 ring_buf[512];
+	void *rx_dma_buf, *tx_dma_buf;
+	dma_addr_t rx_dma = 0, tx_dma = 0;
+
+	ep->wire_v2 = true;
+	ep->num_channels = 1;
+	ep->txbfr.ready = true;
+	ep->txbfr.rptr = &tx_rptr;
+	ep->txbfr.wptr = &tx_wptr;
+	ep->txbfr.buf = ring_buf;
+	ep->txbfr.bufsz = sizeof(ring_buf);
+	ep->txbfr.stride = 64;
+	ep->rxbfr.ready = true;
+	ep->rxbfr.rptr = &rx_rptr;
+	ep->rxbfr.wptr = &rx_wptr;
+	ep->rxbfr.buf = ring_buf;
+	ep->rxbfr.bufsz = sizeof(ring_buf);
+	ep->rxbfr.stride = 64;
+
+	/* Slot 0: active waiter with DMA buffers; slot 1: already-orphaned command. */
+	rx_dma_buf = dma_alloc_coherent(env->dev, 0x100, &rx_dma, GFP_KERNEL);
+	tx_dma_buf = dma_alloc_coherent(env->dev, 0x100, &tx_dma, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rx_dma_buf);
+	KUNIT_ASSERT_NOT_NULL(test, tx_dma_buf);
+
+	set_bit(0, svc->cmd_map);
+	svc->cmds[0].completion = &std_done;
+	svc->cmds[0].aborted = &std_aborted;
+	svc->cmds[0].rxbuf = rx_dma_buf;
+	svc->cmds[0].rxbuf_dma = rx_dma;
+	svc->cmds[0].rxlen = 0x100;
+	svc->cmds[0].txbuf = tx_dma_buf;
+	svc->cmds[0].txbuf_dma = tx_dma;
+	svc->cmds[0].txlen = 0x100;
+
+	set_bit(1, svc->cmd_map);
+	svc->cmds[1].free_on_ack = true;
+
+	/* Pending compact command + compact orphan + dirty transport flags. */
+	init_completion(&pending_compact.done);
+	list_add_tail(&pending_compact.node, &ep->compact_cmds);
+	orphan_compact = kzalloc_obj(*orphan_compact);
+	KUNIT_ASSERT_NOT_NULL(test, orphan_compact);
+	orphan_compact->orphan = true;
+	list_add_tail(&orphan_compact->node, &ep->compact_cmds);
+	ep->compact_orphans = 1;
+
+	ep->sleep_waiting = true;
+	ep->sleep_poisoned = true;
+	ep->sleep_expected = 3;
+	ep->compact_tx_desync = true;
+	ep->compact_rx.received = 16;
+	ep->rx_failed = true;
+	ep->tx_paused = true;
+	ep->rx_paused = true;
+	ep->late_rx = true;
+	ep->rx_head = 2;
+	ep->rx_count = 3;
+	ep->rx_admitted = 1;
+
+	KUNIT_EXPECT_EQ(test, afk_v27_sleep_check(ep), -EBUSY);
+
+	afk_v27_reset_crashed(ep);
+
+	KUNIT_EXPECT_TRUE(test, completion_done(&std_done));
+	KUNIT_EXPECT_TRUE(test, std_aborted);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(svc->cmd_map, MAX_PENDING_CMDS));
+	KUNIT_EXPECT_TRUE(test, completion_done(&pending_compact.done));
+	KUNIT_EXPECT_EQ(test, pending_compact.status, -ESHUTDOWN);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ep->compact_cmds));
+	KUNIT_EXPECT_EQ(test, ep->compact_orphans, 0U);
+	KUNIT_EXPECT_FALSE(test, ep->compact_shutting_down);
+	KUNIT_EXPECT_FALSE(test, ep->compact_tx_desync);
+	KUNIT_EXPECT_EQ(test, ep->compact_rx.received, 0U);
+	KUNIT_EXPECT_FALSE(test, ep->sleep_waiting);
+	KUNIT_EXPECT_FALSE(test, ep->sleep_poisoned);
+	KUNIT_EXPECT_TRUE(test, ep->sleep_closed);
+	KUNIT_EXPECT_FALSE(test, ep->rx_failed);
+	KUNIT_EXPECT_FALSE(test, ep->tx_paused);
+	KUNIT_EXPECT_FALSE(test, ep->rx_paused);
+	KUNIT_EXPECT_FALSE(test, ep->late_rx);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(tx_rptr), 192U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(tx_wptr), 192U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(rx_rptr), 256U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(rx_wptr), 256U);
+	KUNIT_EXPECT_EQ(test, afk_v27_sleep_check(ep), 0);
+
+	/* Corrupted shared pointers outside the ring reset safely to 0/0. */
+	tx_rptr = cpu_to_le32(3);
+	tx_wptr = cpu_to_le32(sizeof(ring_buf) + 64);
+	afk_v27_reset_crashed(ep);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(tx_rptr), 0U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(tx_wptr), 0U);
+	KUNIT_EXPECT_EQ(test, afk_v27_sleep_check(ep), 0);
+}
+
 #endif
 
 static struct kunit_case afk_service_cases[] = {
@@ -745,6 +859,7 @@ static struct kunit_case afk_service_cases[] = {
 	KUNIT_CASE(afk_shutdown_reclaims_orphaned_cmds_and_bfr_test),
 	KUNIT_CASE(afk_shutdown_unacked_preserves_dma_until_release_test),
 	KUNIT_CASE(afk_quiesce_preserves_parent_debugfs_test),
+	KUNIT_CASE(afk_v27_reset_crashed_test),
 #endif
 	{ }
 };
