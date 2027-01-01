@@ -795,9 +795,10 @@ int dma_mmap_pages(struct device *dev, struct vm_area_struct *vma,
 
 	if (pgoff_start >= count || pgoff_end > count)
 		return -ENXIO;
-	return remap_pfn_range(vma, vma->vm_start,
-			       page_to_pfn(page) + pgoff_start,
-			       vma_pages(vma) << PAGE_SHIFT, vma->vm_page_prot);
+	return remap_pfn_range_offset(vma, vma->vm_start,
+			page_to_pfn(page) + pgoff_start,
+			vma_subpage_offset(vma), vma->vm_end - vma->vm_start,
+			vma->vm_page_prot);
 }
 EXPORT_SYMBOL_GPL(dma_mmap_pages);
 
