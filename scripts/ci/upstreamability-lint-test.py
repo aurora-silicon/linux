@@ -164,6 +164,36 @@ class Lint(unittest.TestCase):
                '#include <generated/oob.c>\n',
             'drivers/soc/apple/foo_test.c': CODE + '#include "foo.c"\n'}), [])
 
+    def test_unchanged_include_becomes_late(self):
+        old = '#include "table.inc"\n'
+        self.assertEqual(self.errors({C: CODE + old}, {C: old}),
+                         [f'{C}:2 text-include table.inc'])
+
+    def test_unchanged_include_leaves_test_block(self):
+        old = '#ifdef CONFIG_KUNIT\n#include "whole.c"\n#endif\n'
+        self.assertEqual(self.errors({C: '#include "whole.c"\n'}, {C: old}),
+                         [f'{C}:1 text-include whole.c'])
+
+    def test_pure_rename_out_of_a_test(self):
+        test = 'drivers/soc/apple/foo-test.c'
+        old = '#include "whole.c"\n' + CODE
+        self.assertEqual(self.errors({test: None, C: old}, {test: old}),
+                         [f'{C}:1 text-include whole.c'])
+
+    def test_pure_rename_into_a_test(self):
+        test = 'drivers/soc/apple/foo-test.c'
+        old = '#include "whole.c"\n' + CODE
+        self.assertEqual(self.errors({C: None, test: old}, {C: old}), [])
+
+    def test_unchanged_hit_is_not_reported_instead_of_new_duplicate(self):
+        old = '#include "whole.c"\n' + CODE
+        self.assertEqual(self.errors({C: old + '#include "whole.c"\n'}, {C: old}),
+                         [f'{C}:3 text-include whole.c'])
+
+    def test_line_shift_of_existing_hit_is_not_new(self):
+        old = '#include "whole.c"\n'
+        self.assertEqual(self.errors({C: CODE + old}, {C: old}), [])
+
     # driver-data
 
     def test_driver_data(self):
