@@ -91,6 +91,8 @@ struct centauri_t6050_station_stats {
 	bool beacon_valid, beacon_base_valid;
 	struct rate_info tx_rate;
 	bool tx_rate_valid;
+	int tx_power_dbm;
+	bool tx_power_valid;
 	s8 chain_signal[2];
 	u8 chains;
 	s8 noise, phy_noise;
@@ -4131,9 +4133,11 @@ struct cen_fw_version_hdr {
 
 /*
  * The TX report: ten records, one per rate class. The rate is that of the
- * highest PHY mode in use among the first five.
+ * highest PHY mode in use among the first five, and the power, in whole dBm
+ * rounded down, is that of the same record.
  */
-static bool tx_rate_read(const u8 *payload, size_t size, struct rate_info *rate)
+static bool tx_rate_read(const u8 *payload, size_t size, struct rate_info *rate,
+			 int *power_dbm, bool *power_valid)
 {
 	static const u8 preamble_mode[13] = {
 		0, 1, 2, 3, 4, 5, 5, 5, 5, 4, 4, 6, 6,
@@ -4155,6 +4159,7 @@ static bool tx_rate_read(const u8 *payload, size_t size, struct rate_info *rate)
 	unsigned int i;
 	u16 length;
 
+	*power_valid = false;
 	v = cen_find_tlv(payload, size, 0xf920, &length);
 	if (!v || (length != 280 && length != 320))
 		return false;
@@ -4229,6 +4234,8 @@ static bool tx_rate_read(const u8 *payload, size_t size, struct rate_info *rate)
 		}
 		best_mode = mode;
 		*rate = cand;
+		*power_valid = rec->power_qdbm && rec->power_qdbm < 128;
+		*power_dbm = rec->power_qdbm / 4;
 	}
 	return best_mode >= 0;
 }
@@ -4500,13 +4507,16 @@ static void query_tx_rate(struct centauri_t6050_wifi *wifi, int fw_band)
 	int ret;
 
 	st->tx_rate_valid = false;
+	st->tx_power_valid = false;
 	st->tx_info_at = jiffies;
 	for (;;) {
 		ret = stats_query(wifi, STATS_TX_REPORT, 1, slice, &size);
 		/* A refused slice 2 still leaves slice 1, as in the reference. */
 		if (ret && (slice == 1 || (ret != -EREMOTEIO && ret != -EOPNOTSUPP)))
 			return;
-		if (!ret && tx_rate_read(wifi->stats_reply, size, &rate)) {
+		if (!ret && tx_rate_read(wifi->stats_reply, size, &rate,
+					 &st->tx_power_dbm,
+					 &st->tx_power_valid)) {
 			st->tx_rate = rate;
 			st->tx_rate_valid = true;
 			return;
@@ -4710,6 +4720,43 @@ static int wifi_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 }
 
 /*
+ * The power of a recent transmission: there is none to report before a join.
+ * nl80211 asks on every interface query, under wiphy_lock. connect_worker()
+ * holds wifi->lock while it polls the join, and only a caller that gets
+ * wiphy_lock can abort it, so look at the state first. A join cannot start
+ * in between, because wifi_connect() runs under wiphy_lock too.
+ */
+static int wifi_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
+			     int radio_idx, unsigned int link_id, int *dbm)
+{
+	struct centauri_t6050_wifi *wifi =
+		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
+	struct centauri_t6050_station_stats *st = &wifi->st;
+	int fw_band, ret = -ENODATA;
+
+	if (wdev != &wifi->wdev || !READ_ONCE(wifi->connected) ||
+	    READ_ONCE(wifi->stopping))
+		return -ENODATA;
+	mutex_lock(&wifi->lock);
+	if (wdev != &wifi->wdev || !wifi->connected ||
+	    READ_ONCE(wifi->stopping) || !wifi->connect_channel)
+		goto out;
+	fw_band = firmware_band(wifi->connect_channel->band);
+	if (fw_band < 0)
+		goto out;
+	stats_session(wifi);
+	if (stats_refresh_due(wifi, st->tx_info_at))
+		query_tx_rate(wifi, fw_band);
+	if (st->tx_power_valid) {
+		*dbm = st->tx_power_dbm;
+		ret = 0;
+	}
+out:
+	mutex_unlock(&wifi->lock);
+	return ret;
+}
+
+/*
  * The operating channel only, and only its noise. The CCA report (TLV
  * 0xf903) is not used: its per-read deltas are inconsistent (one second
  * with power save on: primary tx +30.9 ms, summed busy +40.0 ms, awake
@@ -4763,6 +4810,7 @@ static const struct cfg80211_ops wifi_ops = {
 	.disconnect = wifi_disconnect,
 	.deauth = wifi_deauth,
 	.set_power_mgmt = wifi_power_mgmt,
+	.get_tx_power = wifi_get_tx_power,
 	.get_station = wifi_get_station,
 	.dump_station = wifi_dump_station,
 	.dump_survey = wifi_dump_survey,
