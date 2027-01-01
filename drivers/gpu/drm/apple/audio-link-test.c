@@ -26,6 +26,9 @@ struct dcpaud_link_test {
 	struct dma_async_tx_descriptor desc;
 	char sequence[16];
 	unsigned int nsequence;
+	struct device *dev;
+	/* The runtime PM usage count when the DMA's end was waited for */
+	int usage_at_drain;
 	/* A link call that fails, and that it does */
 	bool fail;
 	enum dcp_audio_link fail_op;
@@ -90,6 +93,9 @@ static void dcpaud_link_test_issue(struct dma_chan *chan)
 
 static void dcpaud_link_test_drain(struct dma_chan *chan)
 {
+	struct dcpaud_link_test *t = dcpaud_link_current;
+
+	t->usage_at_drain = atomic_read(&t->dev->power.usage_count);
 	dcpaud_link_record('D');
 }
 
@@ -149,6 +155,8 @@ static struct dcp_audio *dcpaud_link_setup(struct kunit *test, struct platform_d
 	mutex_init(&dcpaud->data_lock);
 	mutex_init(&dcpaud->link_lock);
 	dcpaud_link_current = t;
+	t->dev = dcpaud->dev;
+	t->usage_at_drain = -1;
 	t->link_live = true;
 	t->sio = true;
 	t->channel.device = &t->dma;
@@ -225,6 +233,7 @@ static struct snd_pcm_substream *dcpaud_link_test_open(struct kunit *test,
 	pcm->card = card;
 	pcm->private_data = dcpaud;
 	pcm->nonatomic = true;
+	mutex_init(&sub->self_group.mutex);
 	sub->pcm = pcm;
 	sub->runtime = runtime;
 	KUNIT_ASSERT_EQ(test, snd_dmaengine_pcm_open(sub, &dcpaud_link_current->channel), 0);
@@ -267,7 +276,8 @@ static void dcpaud_gone_service_drops_link(struct kunit *test)
 }
 
 /* A stream stopped by STOP with its DMA playing on, on the PCM's channel */
-static void dcpaud_link_test_held_stop(struct kunit *test, struct dcp_audio *audio)
+static void dcpaud_link_test_held_stop(struct kunit *test, struct dcp_audio *audio,
+				       struct snd_pcm_substream *sub)
 {
 	audio->chan = &dcpaud_link_current->channel;
 	audio->silence = kunit_kzalloc(test, DCPAUD_SILENCE_BYTES, GFP_KERNEL);
@@ -277,6 +287,7 @@ static void dcpaud_link_test_held_stop(struct kunit *test, struct dcp_audio *aud
 	audio->dma_cleared = true;
 	/* The stream's PM reference, carried by the cleared DMA */
 	pm_runtime_get_noresume(audio->dev);
+	dcpaud_substream_card(sub)->pm_held = true;
 }
 
 static void dcpaud_stop_holds_link(struct kunit *test)
@@ -285,7 +296,7 @@ static void dcpaud_stop_holds_link(struct kunit *test)
 	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
 	struct snd_pcm_substream *sub = dcpaud_link_test_open(test, audio);
 
-	dcpaud_link_test_held_stop(test, audio);
+	dcpaud_link_test_held_stop(test, audio, sub);
 	/* The silence set first, the stream's DMA ends into it; no link call */
 	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
 	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "IXD");
@@ -313,7 +324,7 @@ static void dcpaud_stuck_silence_keeps_pm(struct kunit *test)
 	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
 	struct snd_pcm_substream *sub = dcpaud_link_test_open(test, audio);
 
-	dcpaud_link_test_held_stop(test, audio);
+	dcpaud_link_test_held_stop(test, audio, sub);
 	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
 	KUNIT_ASSERT_EQ(test, dcp_pcm_native_hw_free(sub), 0);
 
@@ -342,7 +353,7 @@ static void dcpaud_held_stop_without_service(struct kunit *test)
 	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
 	struct snd_pcm_substream *sub = dcpaud_link_test_open(test, audio);
 
-	dcpaud_link_test_held_stop(test, audio);
+	dcpaud_link_test_held_stop(test, audio, sub);
 	dcpaud_link_current->link_live = false;
 	/* No service to hold it for: the DMA ends and the link is dropped */
 	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
@@ -495,14 +506,16 @@ static void dcpaud_failed_start_keeps_held_link(struct kunit *test)
 	sub->runtime->channels = 2;
 	sub->runtime->dma_area = kunit_kzalloc(test, 64, GFP_KERNEL);
 	sub->runtime->dma_bytes = 64;
+	dcpaud_substream_card(sub)->pm_held = true;
 	KUNIT_ASSERT_EQ(test, dcp_pcm_native_start(sub, SNDRV_PCM_TRIGGER_START), -ENXIO);
 	KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_STOP), 0);
 	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "");
 	KUNIT_EXPECT_FALSE(test, audio->dma_cleared);
 	KUNIT_EXPECT_TRUE(test, audio->silence_running);
-	/* Only the held silence's reference is left */
-	KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 1);
-	pm_runtime_put_noidle(audio->dev);
+	/* The silence's reference and the stream's go in sync_stop, with the link */
+	KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 2);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 0);
 }
 
 static void dcpaud_link_test_cancel_void(void *data)
@@ -609,6 +622,7 @@ static void dcpaud_close_keeps_held_silence(struct kunit *test)
 	pcm->card = card;
 	pcm->private_data = audio;
 	pcm->nonatomic = true;
+	mutex_init(&sub->self_group.mutex);
 	sub->pcm = pcm;
 	sub->runtime = runtime;
 	KUNIT_ASSERT_EQ(test, snd_dmaengine_pcm_open(sub, &dcpaud_link_current->channel), 0);
@@ -618,6 +632,9 @@ static void dcpaud_close_keeps_held_silence(struct kunit *test)
 	audio->silence_running = true;
 	audio->idle_set = true;
 	pm_runtime_get_noresume(audio->dev);
+	/* A linked stream's START that failed: no sync_stop put its reference */
+	pm_runtime_get_noresume(audio->dev);
+	cpriv->pm_held = true;
 
 	/* The PCM's terminate leaves the idle silence: nothing queued, no link call */
 	KUNIT_ASSERT_EQ(test, dcp_pcm_native_close(sub), 0);
@@ -809,6 +826,7 @@ static struct snd_pcm_substream *dcpaud_link_test_running(struct kunit *test,
 	audio->stream_dma = true;
 	/* The stream's PM reference from its START */
 	pm_runtime_get_noresume(audio->dev);
+	dcpaud_substream_card(sub)->pm_held = true;
 	return sub;
 }
 
@@ -873,7 +891,7 @@ static void dcpaud_sleep_ends_cleared_dma(struct kunit *test)
 	sub->runtime->state = SNDRV_PCM_STATE_SETUP;
 	sub->runtime->stop_operating = true;
 	dcpaud_link_test_pcm(test, audio, sub);
-	dcpaud_link_test_held_stop(test, audio);
+	dcpaud_link_test_held_stop(test, audio, sub);
 	audio->stream_dma = true;
 
 	/* sync_stop hands over to the silence, which the sleep then releases */
@@ -1077,6 +1095,84 @@ static void dcpaud_link_format_bounds(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, &selected_cookie, &sentinel, sizeof(sentinel));
 }
 
+static void dcpaud_link_test_rpm_disable(void *data)
+{
+	pm_runtime_disable(data);
+}
+
+/* A stream to START on a connected link. Runtime PM on, without callbacks. */
+static struct snd_pcm_substream *dcpaud_link_test_idle(struct kunit *test,
+						       struct dcp_audio *audio,
+						       unsigned int channels)
+{
+	struct snd_pcm_substream *sub = dcpaud_link_test_open(test, audio);
+
+	pm_runtime_no_callbacks(audio->dev);
+	pm_runtime_enable(audio->dev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcpaud_link_test_rpm_disable,
+							audio->dev), 0);
+	audio->connected = true;
+	audio->chan = &dcpaud_link_current->channel;
+	sub->runtime->channels = channels;
+	sub->runtime->rate = 48000;
+	sub->runtime->frame_bits = channels * 32;
+	sub->runtime->buffer_size = 8192;
+	sub->runtime->period_size = 512;
+	return sub;
+}
+
+/* A surround stream's STOP only asks for the DMA's end: powered until it ended */
+static void dcpaud_surround_stop_keeps_power(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_idle(test, audio, 6);
+	atomic_t *usage = &audio->dev->power.usage_count;
+
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(usage), 1);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_STOP), 0);
+	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "GPQTdX");
+	KUNIT_EXPECT_EQ(test, atomic_read(usage), 1);
+
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
+	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "GPQTdXDwSC");
+	KUNIT_EXPECT_EQ(test, dcpaud_link_current->usage_at_drain, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(usage), 0);
+
+	/* Nothing left to give back */
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(usage), 0);
+}
+
+/* A START that failed and is tried again, without a prepare between, takes one reference */
+static void dcpaud_start_again_takes_power_once(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_idle(test, audio, 2);
+	atomic_t *usage = &audio->dev->power.usage_count;
+
+	sub->runtime->dma_bytes = 8192 * 8;
+	sub->runtime->dma_area = kunit_kzalloc(test, sub->runtime->dma_bytes, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sub->runtime->dma_area);
+
+	dcpaud_link_current->fail = true;
+	dcpaud_link_current->fail_op = DCP_AUDIO_LINK_DID_START;
+	KUNIT_ASSERT_LT(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_START), 0);
+	/* The PCM core's undo */
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_STOP), 0);
+	dcpaud_link_current->fail = false;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(usage), 1);
+
+	/* No silence to hand over to: the link ends and the reference goes */
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_STOP), 0);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
+	KUNIT_EXPECT_FALSE(test, audio->link_started);
+	KUNIT_EXPECT_EQ(test, atomic_read(usage), 0);
+}
+
 static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_link_release_instance),
 	KUNIT_CASE(dcpaud_disconnect_sync_completes_live_owner),
@@ -1108,6 +1204,8 @@ static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_eld_refresh_keeps_name_without_edid),
 	KUNIT_CASE(dcpaud_sieve_takes_params_only),
 	KUNIT_CASE(dcpaud_link_format_bounds),
+	KUNIT_CASE(dcpaud_surround_stop_keeps_power),
+	KUNIT_CASE(dcpaud_start_again_takes_power_once),
 	{}
 };
 
