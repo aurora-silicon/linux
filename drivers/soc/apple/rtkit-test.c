@@ -46,6 +46,7 @@ struct rtk_test_ctx {
 	const void *prefill;
 	size_t prefill_len;
 
+	unsigned int n_detected;
 	unsigned int n_crashed;
 	size_t crashed_size;
 	u32 crashed_fourcc;
@@ -136,11 +137,21 @@ static void rtk_test_sync_ack_queued(struct work_struct *work)
 {
 }
 
+static void rtk_test_crash_detected(void *cookie)
+{
+	struct rtk_test_ctx *ctx = cookie;
+
+	KUNIT_EXPECT_EQ(ctx->test, ctx->n_detected, ctx->n_crashed);
+	KUNIT_EXPECT_FALSE(ctx->test, ctx->rtk->crashed);
+	ctx->n_detected++;
+}
+
 static void rtk_test_crashed(void *cookie, const void *crashlog, size_t size)
 {
 	struct rtk_test_ctx *ctx = cookie;
 
 	ctx->n_crashed++;
+	KUNIT_EXPECT_EQ(ctx->test, ctx->n_detected, ctx->n_crashed);
 	ctx->crashed_size = size;
 	ctx->crashed_fourcc = 0;
 	if (crashlog && size >= sizeof(u32))
@@ -185,6 +196,7 @@ static int rtk_test_init(struct kunit *test)
 	ctx->test = test;
 	ctx->rtk = rtk;
 	ctx->next_iova = RTK_TEST_IOVA_BASE;
+	ctx->ops.crash_detected = rtk_test_crash_detected;
 	ctx->ops.crashed = rtk_test_crashed;
 	ctx->ops.recv_message = rtk_test_recv;
 	ctx->ops.shmem_setup_ep = rtk_test_shmem_setup;
@@ -1162,6 +1174,7 @@ static void rtk_test_crashlog_handshake_then_crash(struct kunit *test)
 	set_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
 	/* In a handshaked session the first message is the buffer request. */
 	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_CRASHLOG, req, false, 0);
+	KUNIT_EXPECT_EQ(test, ctx->n_detected, 0U);
 	KUNIT_EXPECT_FALSE(test, rtk->crashed);
 	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 0);
 	KUNIT_EXPECT_EQ(test, rtk->crashlog_buffer.size, SZ_4K);
@@ -1226,6 +1239,7 @@ static void rtk_test_crashlog_retained_reinit_then_crash(struct kunit *test)
 
 	/* Restarted firmware re-requests ep=1; RTKit replies with the retained IOVA. */
 	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_CRASHLOG, req, false, 0);
+	KUNIT_EXPECT_EQ(test, ctx->n_detected, 0U);
 	KUNIT_EXPECT_FALSE(test, rtk->crashed);
 	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 0U);
 	KUNIT_EXPECT_EQ(test, ctx->n_setup, 1U);
@@ -1436,6 +1450,7 @@ static void rtk_test_crashlog_duplicate(struct kunit *test)
 	apple_rtkit_crashlog_rx(rtk, msg);
 	KUNIT_ASSERT_EQ(test, ctx->n_crashed, 1U);
 	apple_rtkit_crashlog_rx(rtk, msg);
+	KUNIT_EXPECT_EQ(test, ctx->n_detected, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
 }

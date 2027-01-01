@@ -318,6 +318,7 @@ unsafe extern "C" fn rtkit_shmem_destroy(
 /// The GPU's RTKit callbacks.
 const RTKIT_OPS_BASE: bindings::apple_rtkit_ops = bindings::apple_rtkit_ops {
     flags: 0,
+    crash_detected: None,
     crashed: Some(rtkit_crashed),
     recv_message: Some(rtkit_recv),
     recv_message_timed: None,

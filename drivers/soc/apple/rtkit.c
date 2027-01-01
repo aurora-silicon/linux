@@ -1151,6 +1151,12 @@ static void apple_rtkit_crashlog_late(struct work_struct *work)
 	apple_rtkit_crashlog_dump(rtk, bfr, rtk->crashlog_buffer.size);
 }
 
+static void apple_rtkit_crash_detected(struct apple_rtkit *rtk)
+{
+	if (!rtk->crashed && rtk->ops->crash_detected)
+		rtk->ops->crash_detected(rtk->cookie);
+}
+
 static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 {
 	u8 type = FIELD_GET(APPLE_RTKIT_SYSLOG_TYPE, msg);
@@ -1164,6 +1170,10 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 				     msg);
 		return;
 	}
+
+	/* An inherited or undiscovered endpoint has no buffer handshake. */
+	if (reports_crash)
+		apple_rtkit_crash_detected(rtk);
 
 	/*
 	 * A firmware that never announced this endpoint asks for its buffer only when
@@ -1221,6 +1231,9 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 		if ((rtk->crashlog_buffer.buffer || rtk->crashlog_buffer.iomem) &&
 		    !apple_rtkit_crashlog_header_valid(rtk))
 			goto no_log;
+	} else {
+		/* The initial and retained buffer requests returned above. */
+		apple_rtkit_crash_detected(rtk);
 	}
 
 	dev_err(rtk->dev, "RTKit: co-processor has crashed\n");
