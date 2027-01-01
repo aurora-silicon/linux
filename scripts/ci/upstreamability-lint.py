@@ -329,6 +329,9 @@ def dt_report(changes, limit=50):
         return ['Device tree style: not checked, dt-check-style failed: ' + (out.stderr.split('\n')[-2:] + ['?'])[0]]
     found = []
     for line in out.stderr.splitlines():
+        if any(line.startswith(path + ': error reading:') or
+               line.startswith(path + ': error loading YAML:') for path in files):
+            return ['Device tree style: not fully checked, ' + line]
         m = re.match(r'(.+?):(\d+):', line)
         if m and m[1] in files and int(m[2]) in files[m[1]].added:
             found.append(line)

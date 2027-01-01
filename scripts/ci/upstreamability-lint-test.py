@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0
 """Run upstreamability-lint.py on small repositories, one change each."""
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 LINT = Path(__file__).resolve().with_name('upstreamability-lint.py')
 ENV = {**{k: v for k, v in os.environ.items() if not k.startswith('GITHUB_')},
@@ -307,6 +309,19 @@ class Lint(unittest.TestCase):
         self.assertIn('a.dts:4:', out.stdout)
         # That line of b.dts is as bad, but old.
         self.assertNotIn('b.dts:4:', out.stdout)
+
+    def test_dt_report_does_not_hide_input_errors(self):
+        mod = runpy.run_path(str(LINT))
+        path = 'Documentation/devicetree/bindings/broken.yaml'
+        blob = 'a' * 40
+        change = mod['Change']('A', path, path, '0' * 40, blob, {1}, set())
+        report = mod['dt_report']
+        for error in ('error loading YAML: invalid input', 'error reading: failed to open'):
+            message = f'{path}: {error}'
+            result = subprocess.CompletedProcess([], 1, stdout='', stderr=message + '\n')
+            with (patch.dict(report.__globals__, {'read_blobs': lambda ids: {blob: 'examples: [\n'}}),
+                  patch('subprocess.run', return_value=result)):
+                self.assertEqual(report([change]), ['Device tree style: not fully checked, ' + message])
 
     def test_actions_output(self):
         self.commit({'drivers/a,b.c': GET})
