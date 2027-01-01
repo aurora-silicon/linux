@@ -1424,6 +1424,7 @@ struct apple_dcp {
  struct gpio *dp2hdmi_pwren, *hdmi_hpd;
  int hdmi_hpd_irq, fw_compat, hdmi_converter_lock;
  bool external_native, t6041_ext_idle, rtkit_adopted, typec, hdmi_converter_on;
+ struct { bool no_dp2hdmi_idle_off; } hw;
  struct delayed_work hdmi_converter_off_wq;
  void *active_typec_route;
  struct { bool connected; } dptxport[1];
@@ -1577,9 +1578,11 @@ int main(void)
  init(DCP_FIRMWARE_V_26_6_DESKTOP, false); kept();
  puts("case desktop complete");
 
- /* No HPD interrupt, or an external-native processor: not this driver's to power. */
+ /* No HPD interrupt, external-native, or HPD-dependent converter (J473): not powered down. */
  init(DCP_FIRMWARE_V_13_5, false); dcp.hdmi_hpd_irq = 0; kept();
  init(DCP_FIRMWARE_V_13_5, false); dcp.external_native = true; kept();
+ init(DCP_FIRMWARE_V_27_0, false); dcp.hw.no_dp2hdmi_idle_off = true; kept();
+ init(DCP_FIRMWARE_V_13_5, false); dcp.hw.no_dp2hdmi_idle_off = true; kept();
  puts("case not-held complete");
 
  /* A pipeline lent to a Type-C display is not powered down meanwhile. */
