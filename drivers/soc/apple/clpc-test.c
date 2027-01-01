@@ -3236,6 +3236,41 @@ static void apple_clpc_thermal_hotplug_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
 }
 
+static void apple_clpc_thermal_offline_test(struct kunit *test)
+{
+	struct apple_clpc_thermal_test *ctx = test->priv;
+	struct apple_clpc *clpc = &ctx->probe.clpc;
+	struct apple_clpc_cluster *cl = &clpc->clusters[0];
+
+	apple_clpc_test_thermal_demand(clpc);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_ASSERT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+
+	/* The last CPU leaves, but cpufreq keeps the policy and its QoS. */
+	cpumask_clear(ctx->pol.cpus);
+	cpumask_clear(cl->cpus);
+	clpc->power_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+
+	/* A CPU can return before cpufreq reactivates the policy. */
+	cpumask_set_cpu(0, cl->cpus);
+	KUNIT_ASSERT_EQ(test, apple_clpc_cpu_online(0, &clpc->cpuhp_node), 0);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->policy_recreated), 1);
+	cpumask_set_cpu(0, ctx->pol.cpus);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+
+	/* Expiry must still remove the ceiling on an inactive policy. */
+	cpumask_clear(ctx->pol.cpus);
+	cpumask_clear(cl->cpus);
+	clpc->thermal_until = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), FREQ_QOS_MAX_DEFAULT_VALUE);
+}
+
 static void apple_clpc_thermal_release_test(struct kunit *test)
 {
 	struct apple_clpc_thermal_test *ctx = test->priv;
@@ -3272,6 +3307,7 @@ static struct kunit_case apple_clpc_thermal_cases[] = {
 	KUNIT_CASE(apple_clpc_thermal_delayed_worker_test),
 	KUNIT_CASE(apple_clpc_thermal_suspend_test),
 	KUNIT_CASE(apple_clpc_thermal_hotplug_test),
+	KUNIT_CASE(apple_clpc_thermal_offline_test),
 	KUNIT_CASE(apple_clpc_thermal_release_test),
 	{}
 };
