@@ -2666,9 +2666,12 @@ static int cen_awdl_rx_poll(struct napi_struct *napi, int budget)
 		napi_gro_receive(napi, skb);
 		done++;
 	}
-	if (done < budget && napi_complete_done(napi, done) &&
-	    !skb_queue_empty(&awdl->rx_queue))
-		napi_schedule(napi);
+	/* The producer's flush uses napi_schedule(), which records MISSED
+	 * if it races this completion. Do not access the queue after
+	 * napi_complete_done() releases ownership.
+	 */
+	if (done < budget)
+		napi_complete_done(napi, done);
 	return done;
 }
 
