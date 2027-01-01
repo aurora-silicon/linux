@@ -350,8 +350,8 @@ static const struct apple_cio_hw apple_cio_t8142_hw = {
  * store of RUN; as on T8132 it takes LSTX over only once its RTKit is up, and
  * the AP holds the pin while the router is off. Its four DP IN adapters take
  * the M5 policy, see apple_dpin_m5. A Gen4 link times out CL training once CL
- * states are enabled, then drops; it also dropped in the middle of a
- * transition to an asymmetric width. Its links stay in CL0 and symmetric.
+ * states are enabled, then drops, so its links stay in CL0. In CL0 a Gen4 link
+ * goes to an asymmetric width when its DP tunnels need one.
  * Gen4 itself is not a property of this description: see
  * apple_nhi_probe_host_gen4().
  */
@@ -364,7 +364,6 @@ static const struct apple_cio_hw apple_cio_t6050_hw = {
 	.lstx_hold_from_probe = true,
 	.strict_fw_ready = true,
 	.no_host_clx = true,
-	.no_asym = true,
 	.host_tmu = true,
 	.dp = &apple_dpin_m5,
 };

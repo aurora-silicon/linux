@@ -983,6 +983,7 @@ bool dcp_t6041_ext_enabled(void)
 
 #include "iomfb_v26_6_swap.h"
 #include "dcp-peer-v26_6.inc"
+static bool dcp_lid_is_closed(void);
 /* The firmware 27 pair shares dcp_peer_lock and dcp_peer_forget() above. */
 #include "dcp-peer-v27.inc"
 #include "dcp-peer-probe-v27.inc"
@@ -5755,6 +5756,7 @@ static int __dcp_dptx_connect_oob(struct apple_dcp *dcp, u32 port, const u64 *dr
 
 int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_connect_oob, pdev, port);
 	return __dcp_dptx_connect_oob(platform_get_drvdata(pdev), port, NULL);
 }
 
@@ -6015,6 +6017,7 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 /* The display was unplugged, or lost its pipeline with no other to take it. */
 int dcp_dptx_unplug_oob(struct platform_device *pdev, u32 port)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_unplug_oob, pdev, port);
 	return dcp_dptx_drop_oob(pdev, port, true);
 }
 
@@ -6982,8 +6985,15 @@ static bool dcp_adopted_release_after_iomfb(struct apple_dcp *dcp)
  * the pipe is handed back to the panel (DCP_HANDBACK_*).
  */
 static DEFINE_MUTEX(dcp_lid_lock);
-static struct apple_dcp *dcp_lid_dcp;	/* dcp_lid_lock; the handler is registered */
+static struct apple_dcp *dcp_lid_dcp;	/* dcp_lid_lock; its panel goes by the lid */
 static atomic_t dcp_lid_closed = ATOMIC_INIT(-1);	/* -1: no lid switch yet */
+static DEFINE_MUTEX(dcp_lid_users_lock);
+static unsigned int dcp_lid_users;	/* dcp_lid_users_lock: they need the handler */
+
+static bool dcp_lid_is_closed(void)
+{
+	return atomic_read(&dcp_lid_closed) > 0;
+}
 
 /*
  * Handing the pipe back to its panel as the lid opens, in the order a
@@ -7268,19 +7278,51 @@ static struct input_handler dcp_lid_handler = {
 	.id_table = dcp_lid_ids,
 };
 
-static void dcp_lid_start(struct apple_dcp *dcp)
+/* Have dcp_lid_closed follow the lid switch, if there is one, until dcp_lid_put(). */
+static int dcp_lid_get(struct apple_dcp *dcp)
 {
 	int ret;
 
+	guard(mutex)(&dcp_lid_users_lock);
+	if (dcp->lid_user)
+		return 0;
+	if (!dcp_lid_users) {
+		ret = input_register_handler(&dcp_lid_handler);
+		if (ret) {
+			dev_err(dcp->dev, "lid switch not followed: %d\n", ret);
+			return ret;
+		}
+	}
+	dcp_lid_users++;
+	dcp->lid_user = true;
+	return 0;
+}
+
+static void dcp_lid_put(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp_lid_users_lock);
+	if (!dcp->lid_user)
+		return;
+	dcp->lid_user = false;
+	if (--dcp_lid_users)
+		return;
+	input_unregister_handler(&dcp_lid_handler);
+	cancel_work_sync(&dcp_lid_work);
+	atomic_set(&dcp_lid_closed, -1);
+}
+
+static void dcp_lid_start(struct apple_dcp *dcp)
+{
 	scoped_guard(mutex, &dcp_lid_lock) {
 		if (dcp_lid_dcp)
 			return;
 		dcp_lid_dcp = dcp;
 	}
-	ret = input_register_handler(&dcp_lid_handler);
-	if (!ret)
+	if (!dcp_lid_get(dcp)) {
+		/* The switch may have been followed before. */
+		queue_work(system_freezable_wq, &dcp_lid_work);
 		return;
-	dev_err(dcp->dev, "lid switch not followed: %d\n", ret);
+	}
 	scoped_guard(mutex, &dcp_lid_lock)
 		dcp_lid_dcp = NULL;
 }
@@ -7292,9 +7334,8 @@ static void dcp_lid_stop(struct apple_dcp *dcp)
 			return;
 		dcp_lid_dcp = NULL;
 	}
-	input_unregister_handler(&dcp_lid_handler);
+	dcp_lid_put(dcp);
 	cancel_work_sync(&dcp_lid_work);
-	atomic_set(&dcp_lid_closed, -1);
 }
 
 /* After the panel started, which the DRM device does not wait for. */
@@ -8034,8 +8075,14 @@ int dcp_poweron(struct platform_device *pdev)
 	if (dcp_is_typec_output(dcp)) {
 		/* This CRTC now owns the current Type-C display session. */
 		dcp_typec_claim(dcp);
+		/*
+		 * Firmware 27 direct Type-C pipes keep DPTX connected across
+		 * DPMS off, so dcp_dptx_connect() is a no-op and no fresh
+		 * IOMFB hotplug arrives unless DPTX was withdrawn (e.g. S2R).
+		 */
 		wait_for_typec_hpd = READ_ONCE(dcp->typec_crtc_off) &&
-				    READ_ONCE(dcp->typec_cable_connected);
+				    READ_ONCE(dcp->typec_cable_connected) &&
+				    !READ_ONCE(dcp->dptxport[0].connected);
 		WRITE_ONCE(dcp->typec_crtc_off, false);
 		WRITE_ONCE(dcp->typec_follow_start, false);
 		/*
@@ -8407,6 +8454,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	}
 
 	if (dcp_typec_keep_dptx_on_dpms(dcp)) {
+		dcp_typec_crtc_turned_off(dcp);
 		cancel_delayed_work(&dcp->typec_reconnect_wq);
 		return _dcp_poweroff(dcp, false);
 	}
@@ -9667,7 +9715,9 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 	}
 	disable_delayed_work_sync(&dcp->hotplug_retrain_retry_wq);
 	disable_delayed_work_sync(&dcp->hybrid_wq);
+	disable_delayed_work_sync(&dcp->peer_recall_wq);
 	disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
+	dcp_typec_off_unplug_suspend(dcp, release_cable);
 	dcp_fabric_pmp_stop(dcp, release_cable ? "driver unbind" : "work disabled");
 }
 
@@ -9687,11 +9737,14 @@ VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
 	enable_work(&dcp->t8132_port_work);
 	enable_delayed_work(&dcp->hotplug_retrain_retry_wq);
 	enable_delayed_work(&dcp->hybrid_wq);
+	enable_delayed_work(&dcp->peer_recall_wq);
+	dcp_peer_recall_resume(dcp);
 	enable_delayed_work(&dcp->hdmi_converter_off_wq);
 	dcp_fabric_pmp_start(dcp);
 	dcp_hdmi_enable(dcp);
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_work_enabled = true;
+	dcp_typec_off_unplug_resume(dcp);
 	/* A release answered while the work was off frees its port now. */
 	dcp_typec_attach_repeated(dcp);
 	/* A cable can be routed before the DRM component binds. */
@@ -10730,6 +10783,9 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 		dcp_ext_give_up(dcp, ret, "bind");
 		return 0;
 	}
+	/* Its display may have to do without a lent engine (dcp_peer_alone()). */
+	if (!ret && dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->hw.v27_dual_pipe_peer)
+		dcp_lid_get(dcp);
 	return ret;
 }
 
@@ -10813,6 +10869,9 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	dcp_peer_forget(dcp);
 	dcp_peer_idle_drain(dcp);
 	dcp_peer_retire_sync();
+	/* A panel's own pipe lets go of it in dcp_lid_stop(). */
+	if (!dcp->clamshell)
+		dcp_lid_put(dcp);
 	/*
 	 * Stop the native initializer before looking up its owner, including
 	 * the dead-session path. Owner allocation may have landed in an open
@@ -10896,6 +10955,7 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 		/* Its handler talks to the session this unbind leaves behind. */
 		if (dcp->hdmi_hpd_irq)
 			disable_irq(dcp->hdmi_hpd_irq);
+		disable_delayed_work_sync(&dcp->peer_recall_wq);
 		/* Its power-down releases the port over that session too. */
 		disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
 		iomfb_queue_stop(dcp);
@@ -18654,6 +18714,7 @@ static void dcp_hib_peer_reset(struct apple_dcp *dcp)
 	guard(mutex)(&dcp_peer_lock);
 	peer = dcp->peer_reserved;
 	owner = dcp->peer_owner;
+	dcp_peer_recall_forget_locked(dcp);
 	if (peer || owner)
 		dev_dbg(dcp->dev, "hibernation restore: dual-pipe pairing with %s dropped\n",
 			dev_name((peer ?: owner)->dev));

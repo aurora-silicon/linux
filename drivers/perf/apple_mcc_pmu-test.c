@@ -501,6 +501,123 @@ static void mcc_test_amcc_lost(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
 }
 
+static struct apple_mcc_pmu *mcc_test_two_dies(struct kunit *test, u64 **die1)
+{
+	struct apple_mcc_pmu *mcc = mcc_test_pmu(test, NULL, 64);
+
+	*die1 = kunit_kzalloc(test, MCC_TEST_REGS, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, *die1);
+	mcc->regs_die1 = (__force void __iomem *)*die1;
+	return mcc;
+}
+
+/* Traffic on either die counts. Each die keeps the enables it had. */
+static void mcc_test_amcc_two_dies(struct kunit *test)
+{
+	struct apple_mcc_pmu *mcc;
+	u64 *die1;
+
+	mcc = mcc_test_two_dies(test, &die1);
+	die1[0] = BIT_ULL(4) | BIT_ULL(9);
+	die1[AMCC_DCS_READ / 8] = 500;
+	mcc_test_get(mcc);
+	KUNIT_EXPECT_TRUE(test, mcc->running);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), AMCC_DCS_MASK);
+	KUNIT_EXPECT_EQ(test, die1[0], AMCC_DCS_MASK | BIT_ULL(9));
+
+	die1[AMCC_DCS_READ / 8] = 507;
+	die1[AMCC_DCS_WRITE / 8] = 2;
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_READ], 7 * 64ULL);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_WRITE], 2 * 64ULL);
+
+	mcc_test_set_counts(mcc, 3, 4);
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_READ], 10 * 64ULL);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_WRITE], 6 * 64ULL);
+
+	mcc_test_put(mcc);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), 0);
+	KUNIT_EXPECT_EQ(test, die1[0], BIT_ULL(4) | BIT_ULL(9));
+	KUNIT_EXPECT_EQ(test, mcc->owned | mcc->owned_die1, 0);
+}
+
+/* Half of the traffic is no estimate. Without the second die, do not count. */
+static void mcc_test_amcc_die1_lost(struct kunit *test)
+{
+	struct apple_mcc_pmu *mcc;
+	u64 *die1;
+
+	mcc = mcc_test_two_dies(test, &die1);
+	die1[0] = U64_MAX;
+	mcc_test_get(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->running);
+	KUNIT_EXPECT_TRUE(test, mcc->failed);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), 0);
+	KUNIT_EXPECT_EQ(test, mcc->owned | mcc->owned_die1, 0);
+
+	die1[0] = 0;
+	mcc->retry = jiffies;
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_TRUE(test, mcc->running);
+	mcc_test_set_counts(mcc, 5, 5);
+	mcc_test_update(mcc);
+
+	/* An all-ones count on one die must not vanish in the sum. */
+	mcc_test_set_counts(mcc, 9, 9);
+	die1[AMCC_DCS_READ / 8] = U64_MAX;
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->running);
+	KUNIT_EXPECT_EQ(test, mcc->bytes[MCC_PMU_READ], 5 * 64ULL);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), 0);
+	KUNIT_EXPECT_EQ(test, die1[0], 0);
+
+	mcc_test_put(mcc);
+}
+
+/* Something else enabled the first die's counters. Release only the second's. */
+static void mcc_test_amcc_die1_owned(struct kunit *test)
+{
+	struct apple_mcc_pmu *mcc;
+	u64 *die1;
+
+	mcc = mcc_test_two_dies(test, &die1);
+	*mcc_test_reg64(mcc, 0) = AMCC_DCS_MASK;
+	mcc_test_get(mcc);
+	KUNIT_EXPECT_TRUE(test, mcc->running);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+	KUNIT_EXPECT_EQ(test, mcc->owned_die1, AMCC_DCS_MASK);
+
+	mcc_test_put(mcc);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), AMCC_DCS_MASK);
+	KUNIT_EXPECT_EQ(test, die1[0], 0);
+	KUNIT_EXPECT_EQ(test, mcc->owned_die1, 0);
+}
+
+/* The second die turns unreadable while in use. Release it once it reads again. */
+static void mcc_test_amcc_die1_unpowered(struct kunit *test)
+{
+	struct apple_mcc_pmu *mcc;
+	u64 *die1;
+
+	mcc = mcc_test_two_dies(test, &die1);
+	mcc_test_get(mcc);
+	KUNIT_ASSERT_TRUE(test, mcc->running);
+
+	die1[0] = U64_MAX;
+	mcc_test_update(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->running);
+	KUNIT_EXPECT_EQ(test, *mcc_test_reg64(mcc, 0), 0);
+	KUNIT_EXPECT_EQ(test, mcc->owned, 0);
+	KUNIT_EXPECT_EQ(test, die1[0], U64_MAX);
+	KUNIT_EXPECT_EQ(test, mcc->owned_die1, AMCC_DCS_MASK);
+
+	die1[0] = AMCC_DCS_MASK;
+	mcc_test_put(mcc);
+	KUNIT_EXPECT_EQ(test, die1[0], 0);
+	KUNIT_EXPECT_EQ(test, mcc->owned_die1, 0);
+}
+
 static struct perf_event *mcc_test_event(struct kunit *test, struct apple_mcc_pmu *mcc, u64 config)
 {
 	struct perf_event *event = kunit_kzalloc(test, sizeof(*event), GFP_KERNEL);
@@ -622,6 +739,10 @@ static struct kunit_case mcc_test_cases[] = {
 	KUNIT_CASE(mcc_test_amcc_disabled),
 	KUNIT_CASE(mcc_test_amcc_unpowered),
 	KUNIT_CASE(mcc_test_amcc_lost),
+	KUNIT_CASE(mcc_test_amcc_two_dies),
+	KUNIT_CASE(mcc_test_amcc_die1_lost),
+	KUNIT_CASE(mcc_test_amcc_die1_owned),
+	KUNIT_CASE(mcc_test_amcc_die1_unpowered),
 	KUNIT_CASE_PARAM(mcc_test_event_init, mcc_test_dcs_gen_params),
 	KUNIT_CASE_PARAM(mcc_test_events, mcc_test_dcs_gen_params),
 	{}

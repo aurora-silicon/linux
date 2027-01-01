@@ -93,6 +93,9 @@ static bool dcp_typec_hybrid_first(void)
 /* J714s: how long a tunnel's last pipeline is held for its return, in running time */
 #define DCP_TB_STICKY_MS	20000
 
+/* How long HPD of a powered-off Type-C DP display may stay low before unplugging. */
+#define DCP_TYPEC_OFF_UNPLUG_MS	3000
+
 /*
  * Set from the PREPARE event of a system sleep to its POST event. A Thunderbolt
  * port that is powered off for the sleep takes its tunnels down at PREPARE,
@@ -177,6 +180,17 @@ struct apple_dcp_typec_port {
 	/* Direct DP-alt: the port is in DP mode, routed or not, and its HPD. */
 	bool dp_wanted;
 	bool dp_hpd;
+	/*
+	 * A direct DP-alt sink dropped HPD while its CRTC was powered off
+	 * (DPMS standby): hold off unplug and route teardown for
+	 * DCP_TYPEC_OFF_UNPLUG_MS so a standby HPD bounce does not disconnect
+	 * and reconnect the DPTX link while the CRTC stays off.
+	 */
+	bool dpms_off_unplug_held;
+	bool dpms_off_unplug_paused;
+	unsigned long dpms_off_unplug_deadline;
+	unsigned long dpms_off_unplug_rem;
+	struct delayed_work dpms_off_unplug_wq;
 	/* the wait for a pipeline was logged since the port entered DP mode */
 	bool busy_noted;
 	/* the wait for the DRM device's registration was logged */
@@ -420,6 +434,7 @@ static bool dcp_typec_route_available(struct apple_dcp_typec_route *route)
 					    .hybrid_first = dcp_typec_hybrid_first() };
 
 	pipeline.presence = dcp_hdmi_presence(route->dcp);
+	pipeline.lent = dcp_peer_lent_v27(route->dcp, &pipeline.lent_active);
 	return dcp_fabric_available(&pipeline, &policy);
 }
 
@@ -801,8 +816,8 @@ bool dcp_typec_phy_release(struct apple_dcp *dcp)
 	return true;
 }
 
-static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
-				    struct mux_control *xbar)
+static int dcp_typec_route_take(struct apple_dcp_typec_route *route,
+				struct mux_control *xbar)
 {
 	struct apple_dcp *dcp = route->dcp;
 	struct apple_connector *connector =
@@ -810,6 +825,7 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 	bool fixed_deselected = false;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_typec_route_activate, route, xbar);
 	dcp_tb_events_retire(dcp);
 
 	/* Never select a DP PHY output that has no DP PHY behind it. */
@@ -972,6 +988,19 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 	return 0;
 }
 
+/* -EBUSY while the pipeline helps another display and is still in use there. */
+static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
+				    struct mux_control *xbar)
+{
+	int ret;
+
+	if (!dcp_peer_claim_v27(route->dcp))
+		return -EBUSY;
+	ret = dcp_typec_route_take(route, xbar);
+	dcp_peer_claim_done_v27(route->dcp);
+	return ret;
+}
+
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 {
 	struct apple_dcp *dcp = route->dcp;
@@ -980,6 +1009,13 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 	bool was_tunnel = route->tunnel;
 	bool ended_attachment;
 	int ret = 0;
+
+	if (route->port && route->port->dpms_off_unplug_held &&
+	    route->port->owner == route) {
+		route->port->dpms_off_unplug_held = false;
+		route->port->dpms_off_unplug_paused = false;
+		cancel_delayed_work(&route->port->dpms_off_unplug_wq);
+	}
 
 	dcp_tb_events_retire(dcp);
 
@@ -1071,6 +1107,7 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 	ended_attachment = dcp_modes_end_typec(dcp, route);
 	if (dcp->active_typec_route == route)
 		WRITE_ONCE(dcp->active_typec_route, NULL);
+	dcp_peer_route_left_v27(dcp);
 	dcp_ext_idle_kick(dcp);
 
 	if (connector && connector->dcp == to_platform_device(dcp->dev)) {
@@ -1267,6 +1304,7 @@ static bool dcp_typec_awaits_drm(struct apple_dcp_typec_port *port)
 	struct apple_dcp_typec_route *route;
 	struct drm_device *drm;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_typec_awaits_drm, port);
 	list_for_each_entry(route, &port->routes, port_link) {
 		if (!apple_dcp_joins_drm(route->dcp->dev->of_node))
 			continue;
@@ -2085,6 +2123,40 @@ static void dcp_hdmi_converter_off_work(struct work_struct *work)
 		dev_info(dcp->dev, "HDMI: no display, converter powered down\n");
 }
 
+/*
+ * A USB-C display asked for the engine that helps @dcp's display. Once the pair
+ * has stopped, hand it over; when nobody needs it any more, take it back.
+ */
+static void dcp_peer_recall_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
+					     peer_recall_wq);
+	struct apple_dcp *lent = READ_ONCE(dcp->peer_recalled);
+	struct apple_dcp_typec_port *port;
+	struct apple_dcp_typec_route *route;
+	bool waited = false, freed, again;
+
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		list_for_each_entry(port, &dcp_typec_ports, link) {
+			if (port->owner || !port->dp_wanted || !port->dp_hpd ||
+			    port->typec_yielded)
+				continue;
+			list_for_each_entry(route, &port->routes, port_link)
+				waited |= route->dcp == lent;
+		}
+		again = dcp_peer_recall_run_v27(dcp, waited, &freed);
+		if (freed)
+			dcp_typec_pipeline_freed();
+	}
+	/* Not under the fabric lock: these take the modeset locks. */
+	again |= dcp_peer_replug_run_v27(dcp);
+	if (dcp->crtc)
+		dcp_peer_limit_update_v27(dcp->crtc->base.dev);
+	if (again)
+		queue_delayed_work(system_freezable_wq, &dcp->peer_recall_wq,
+				   msecs_to_jiffies(DCP_PEER_RECALL_POLL_MS));
+}
+
 void dcp_fabric_init(struct apple_dcp *dcp)
 {
 	mutex_init(&dcp->pmp_req_lock);
@@ -2098,10 +2170,12 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	mutex_init(&dcp->hdmi_converter_lock);
 	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, dcp_hdmi_converter_off_work);
 	INIT_DELAYED_WORK(&dcp->hybrid_wq, dcp_hybrid_work);
+	INIT_DELAYED_WORK(&dcp->peer_recall_wq, dcp_peer_recall_work);
 	disable_delayed_work(&dcp->hdmi_settle_wq);
 	disable_delayed_work(&dcp->hdmi_recheck_wq);
 	disable_delayed_work(&dcp->hdmi_converter_off_wq);
 	disable_delayed_work(&dcp->hybrid_wq);
+	disable_delayed_work(&dcp->peer_recall_wq);
 }
 
 /* Caller enables the HPD IRQ first; a later edge invalidates this sample. */
@@ -2236,6 +2310,7 @@ static void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port,
 		pipeline->fixed_busy = dcp_typec_route_busy(route);
 		pipeline->owned = !!dcp->active_typec_route ||
 				  dcp_typec_safe_held(dcp);
+		pipeline->lent = dcp_peer_lent_v27(dcp, &pipeline->lent_active);
 		pipeline->tunnel_held = dcp_typec_tunnel_held(dcp);
 		pipeline->presence = dcp_hdmi_presence(dcp);
 		pipeline->services_ready = tunnel ? dcp_tb_services_ready(dcp) :
@@ -2342,7 +2417,8 @@ static bool dcp_typec_port_handback(struct apple_dcp_typec_port *port)
  * best-ranked free one.  Without dual-stream docks a free Type-C-only
  * pipeline comes first even when the port last had the hybrid, which an HDMI
  * display needs, unless the route would only follow its CRTC to the hybrid
- * (see dcp_fabric_score()).
+ * (see dcp_fabric_score()).  With none free, one that only helps another
+ * display is asked back, and taken here if that display does not use it.
  */
 static struct apple_dcp_typec_route *
 dcp_typec_free_route(struct apple_dcp_typec_port *port)
@@ -2352,13 +2428,18 @@ dcp_typec_free_route(struct apple_dcp_typec_port *port)
 		.follow = dcp_typec_port_follows(port),
 		.hybrid_first = dcp_typec_hybrid_first(),
 	};
+	struct apple_dcp_typec_route *route;
 
 	/* Its display would come up before the panel does. */
 	if (dcp_typec_port_handback(port))
 		return NULL;
 	dcp_fabric_snapshot_port(port, false);
-	return dcp_fabric_real_route(dcp_fabric_free_route(&port->core,
-							   &policy));
+	route = dcp_fabric_real_route(dcp_fabric_free_route(&port->core, &policy));
+	if (route)
+		return route;
+	policy.recall = true;
+	route = dcp_fabric_real_route(dcp_fabric_free_route(&port->core, &policy));
+	return route && dcp_peer_recall_v27(route->dcp) ? route : NULL;
 }
 
 /*
@@ -2756,6 +2837,11 @@ static int dcp_typec_route_prepare(struct typec_mux_dev *mux,
 	port->applied_valid = false;
 	port->dp_wanted = false;
 	port->dp_hpd = false;
+	if (port->dpms_off_unplug_held) {
+		port->dpms_off_unplug_held = false;
+		port->dpms_off_unplug_paused = false;
+		cancel_delayed_work(&port->dpms_off_unplug_wq);
+	}
 	/* HPD absence alone is not proof of a completed firmware shutdown. */
 	if (dcp_is_retained_external(dcp)) {
 		scoped_guard(mutex, &dcp->external_lock) {
@@ -3017,6 +3103,189 @@ static int dcp_typec_unplug(void *ctx)
 	return dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
 }
 
+static int dcp_typec_hpd_low_locked(struct apple_dcp_typec_port *port)
+{
+	struct apple_dcp *dcp = port->owner->dcp;
+	int ret;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (port->dpms_off_unplug_held) {
+		port->dpms_off_unplug_held = false;
+		port->dpms_off_unplug_paused = false;
+		cancel_delayed_work(&port->dpms_off_unplug_wq);
+	}
+	if (port->hpd || dcp->typec_cable_connected ||
+	    (dcp->typec_connector && dcp->typec_connector->connected)) {
+		ret = dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
+		/* H17P external pipes keep their own stop recovery, as before. */
+		if (ret && !dcp_is_retained_external(dcp))
+			return ret;
+	}
+	/*
+	 * Desktop 26.x, firmware 27, and 14.7 native external pipes
+	 * can have fewer Type-C pipelines than USB-C ports. A sink
+	 * that went away while the port stays in DP alt mode (a dock
+	 * whose monitor was unplugged) must give back the pipeline,
+	 * its crossbar and the PHY, or a display on another port is
+	 * refused as busy. The route is taken again when HPD returns.
+	 */
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+	    dcp_is_v14_7_external(dcp) ||
+	    dcp_t6041_ext_v27(dcp) ||
+	    dcp_t8142_ext(dcp)) {
+		port->preferred_route = port->owner;
+		port->hpd = false;
+		/*
+		 * Not waiting for a pipeline either until HPD returns:
+		 * the pipeline just freed must not route this port again.
+		 */
+		port->dp_hpd = false;
+		ret = dcp_typec_route_deactivate(port->owner);
+		if (ret)
+			return ret;
+		port->owner = NULL;
+
+		/* The hybrid went back to a live HDMI display. */
+		if (dcp->hdmi_hpd && dcp->active && !READ_ONCE(dcp->hdmi_yielded) &&
+		    gpiod_get_value_cansleep(dcp->hdmi_hpd))
+			dcp_dptx_connect(dcp, 0);
+		dcp_typec_pipeline_freed();
+	}
+	return 0;
+}
+
+/*
+ * Pause a held DPMS-off HPD-low timer across system sleep or a parked route so
+ * the work never races suspend/dark wake and long sleeps do not consume the
+ * remaining hold window.
+ */
+static void dcp_typec_off_unplug_pause_locked(struct apple_dcp *dcp)
+{
+	struct apple_dcp_typec_route *route = dcp->active_typec_route;
+	struct apple_dcp_typec_port *port;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (!route || route->tunnel)
+		return;
+	port = route->port;
+	if (!port || port->owner != route || !port->dpms_off_unplug_held ||
+	    port->dpms_off_unplug_paused)
+		return;
+	port->dpms_off_unplug_rem =
+		time_after(port->dpms_off_unplug_deadline, jiffies) ?
+		port->dpms_off_unplug_deadline - jiffies : 0;
+	port->dpms_off_unplug_paused = true;
+	cancel_delayed_work(&port->dpms_off_unplug_wq);
+}
+
+void dcp_typec_off_unplug_suspend(struct apple_dcp *dcp, bool cancel)
+{
+	struct apple_dcp_typec_route *route;
+	struct apple_dcp_typec_port *port;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!cancel) {
+		dcp_typec_off_unplug_pause_locked(dcp);
+		return;
+	}
+	route = dcp->active_typec_route;
+	if (!route || route->tunnel)
+		return;
+	port = route->port;
+	if (!port || port->owner != route || !port->dpms_off_unplug_held)
+		return;
+	port->dpms_off_unplug_held = false;
+	port->dpms_off_unplug_paused = false;
+	cancel_delayed_work(&port->dpms_off_unplug_wq);
+}
+
+static void dcp_typec_off_unplug_resume_locked(struct apple_dcp *dcp)
+{
+	struct apple_dcp_typec_route *route = dcp->active_typec_route;
+	struct apple_dcp_typec_port *port;
+	unsigned long delay;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (!route || route->tunnel || route->sleep_parked ||
+	    READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->ext_dead) ||
+	    READ_ONCE(dcp->external_suspended))
+		return;
+	port = route->port;
+	if (!port || port->owner != route || !port->dpms_off_unplug_held ||
+	    !port->dpms_off_unplug_paused)
+		return;
+	if (!READ_ONCE(dcp->typec_cable_connected)) {
+		port->dpms_off_unplug_held = false;
+		port->dpms_off_unplug_paused = false;
+		return;
+	}
+	delay = port->dpms_off_unplug_rem;
+	port->dpms_off_unplug_paused = false;
+	port->dpms_off_unplug_deadline = jiffies + delay;
+	mod_delayed_work(system_freezable_wq, &port->dpms_off_unplug_wq, delay);
+}
+
+void dcp_typec_off_unplug_resume(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp_typec_fabric_lock);
+	dcp_typec_off_unplug_resume_locked(dcp);
+}
+
+/*
+ * A direct DP-alt unplug held while the CRTC was powered off
+ * (dcp_typec_route_apply()): HPD stayed low past DCP_TYPEC_OFF_UNPLUG_MS, so
+ * the display is genuinely gone. Complete the unplug and route teardown.
+ */
+static void dcp_typec_off_unplug_work(struct work_struct *work)
+{
+	struct apple_dcp_typec_port *port =
+		container_of(to_delayed_work(work), struct apple_dcp_typec_port,
+			     dpms_off_unplug_wq);
+	struct apple_dcp_typec_route *owner;
+	struct apple_dcp *dcp;
+	int ret;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!port->dpms_off_unplug_held || port->dpms_off_unplug_paused)
+		return;
+	owner = port->owner;
+	if (!owner || owner->tunnel || port->dp_hpd || !port->dp_wanted) {
+		port->dpms_off_unplug_held = false;
+		return;
+	}
+	dcp = owner->dcp;
+	if (READ_ONCE(dcp->ext_dead) || !READ_ONCE(dcp->typec_cable_connected)) {
+		port->dpms_off_unplug_held = false;
+		return;
+	}
+	if (owner->sleep_parked || READ_ONCE(dcp->s2r_fw_down) ||
+	    READ_ONCE(dcp->external_suspended)) {
+		port->dpms_off_unplug_rem =
+			time_after(port->dpms_off_unplug_deadline, jiffies) ?
+			port->dpms_off_unplug_deadline - jiffies : 0;
+		port->dpms_off_unplug_paused = true;
+		return;
+	}
+	if (time_before(jiffies, port->dpms_off_unplug_deadline)) {
+		mod_delayed_work(system_freezable_wq, &port->dpms_off_unplug_wq,
+				 port->dpms_off_unplug_deadline - jiffies);
+		return;
+	}
+	port->dpms_off_unplug_held = false;
+
+	dev_info(dcp->dev, "Type-C display unplugged while its CRTC was off\n");
+	ret = dcp_typec_hpd_low_locked(port);
+	if (ret) {
+		port->applied_valid = false;
+		return;
+	}
+	if (port->owner) {
+		port->hpd = false;
+		if (dcp_typec_keep_order())
+			dcp_typec_rebalance_locked(NULL, 0);
+	}
+}
+
 static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				 struct typec_mux_state *state)
 {
@@ -3085,47 +3354,60 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 	/* did the pairing pass count this port's direct stream so far? */
 	was_counted = port->dp_wanted && port->dp_hpd;
 
+	if (port->dpms_off_unplug_held && (hpd || !is_dp)) {
+		port->dpms_off_unplug_held = false;
+		port->dpms_off_unplug_paused = false;
+		cancel_delayed_work(&port->dpms_off_unplug_wq);
+	}
+
+	/*
+	 * Direct DP-alt sink whose CRTC is powered off (DPMS standby): many
+	 * monitors drop HPD briefly as they enter power-save, or the port
+	 * controller replays a coalesced HPD-low/high bounce. Hold off unplug
+	 * and route teardown for DCP_TYPEC_OFF_UNPLUG_MS so a standby bounce
+	 * does not disconnect and immediately reconnect DPTX while the CRTC
+	 * stays off.
+	 */
+	if (is_dp && port->owner && !port->owner->tunnel &&
+	    READ_ONCE(port->owner->dcp->typec_crtc_off) &&
+	    READ_ONCE(port->owner->dcp->typec_cable_connected)) {
+		if (!hpd) {
+			port->dp_wanted = true;
+			port->dp_hpd = false;
+			if (!port->dpms_off_unplug_held) {
+				unsigned long delay =
+					msecs_to_jiffies(DCP_TYPEC_OFF_UNPLUG_MS);
+
+				dev_dbg(port->owner->dcp->dev,
+					"holding HPD-low unplug on powered-off Type-C output\n");
+				port->dpms_off_unplug_held = true;
+				if (port->owner->sleep_parked ||
+				    READ_ONCE(port->owner->dcp->s2r_fw_down) ||
+				    READ_ONCE(port->owner->dcp->external_suspended)) {
+					port->dpms_off_unplug_rem = delay;
+					port->dpms_off_unplug_paused = true;
+				} else {
+					port->dpms_off_unplug_paused = false;
+					port->dpms_off_unplug_deadline = jiffies + delay;
+					queue_delayed_work(system_freezable_wq,
+							   &port->dpms_off_unplug_wq,
+							   delay);
+				}
+			}
+		} else {
+			port->dp_wanted = true;
+			port->dp_hpd = true;
+			port->hpd = true;
+		}
+		port->applied_valid = true;
+		return 0;
+	}
+
 	/* Keep a direct route until DCP acknowledges release of its display. */
 	if (!hpd && port->owner && !port->owner->tunnel) {
-		struct apple_dcp *dcp = port->owner->dcp;
-
-		if (port->hpd || dcp->typec_cable_connected ||
-		    (dcp->typec_connector && dcp->typec_connector->connected)) {
-			ret = dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
-			/* H17P external pipes keep their own stop recovery, as before. */
-			if (ret && !dcp_is_retained_external(dcp))
-				return ret;
-		}
-		/*
-		 * Desktop 26.x, firmware 27, and 14.7 native external pipes
-		 * can have fewer Type-C pipelines than USB-C ports. A sink
-		 * that went away while the port stays in DP alt mode (a dock
-		 * whose monitor was unplugged) must give back the pipeline,
-		 * its crossbar and the PHY, or a display on another port is
-		 * refused as busy. The route is taken again when HPD returns.
-		 */
-		if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-		    dcp_is_v14_7_external(dcp) ||
-		    dcp_t6041_ext_v27(dcp) ||
-		    dcp_t8142_ext(dcp)) {
-			port->preferred_route = port->owner;
-			port->hpd = false;
-			/*
-			 * Not waiting for a pipeline either until HPD returns:
-			 * the pipeline just freed must not route this port again.
-			 */
-			port->dp_hpd = false;
-			ret = dcp_typec_route_deactivate(port->owner);
-			if (ret)
-				return ret;
-			port->owner = NULL;
-
-			/* The hybrid went back to a live HDMI display. */
-			if (dcp->hdmi_hpd && dcp->active && !READ_ONCE(dcp->hdmi_yielded) &&
-			    gpiod_get_value_cansleep(dcp->hdmi_hpd))
-				dcp_dptx_connect(dcp, 0);
-			dcp_typec_pipeline_freed();
-		}
+		ret = dcp_typec_hpd_low_locked(port);
+		if (ret)
+			return ret;
 	}
 
 	if (!is_dp) {
@@ -4130,7 +4412,7 @@ static int dcp_tb_candidate(void *data)
 	 * dcp_typec_ordered_dual_stream()).
 	 */
 	unsigned int stream = dcp_fabric_dpin_slot(dpin);
-	bool ordered;
+	bool ordered, lent_active;
 	int ret;
 
 	/*
@@ -4148,8 +4430,11 @@ static int dcp_tb_candidate(void *data)
 	 * (DCP_TB_STICKY_MS of running time from its teardown), and waits for it to be free and
 	 * ready meanwhile, rather than take another: after a deep sleep the dock's dpin0 came back
 	 * first, took the pipeline of a DP-alt display on another port, and both displays came
-	 * back on other connectors.
+	 * back on other connectors. Not for one lent to another display meanwhile, which would
+	 * lose its fast mode while other pipelines may be free.
 	 */
+	if (port->tb_last[stream] && dcp_peer_lent_v27(port->tb_last[stream]->dcp, &lent_active))
+		port->tb_last[stream] = NULL;
 	if (!ordered && port->tb_last[stream] && time_before(jiffies, port->tb_last_until[stream])) {
 		struct dcp_fabric_policy policy = {
 			.dual_stream = dcp_typec_ordered_dual_stream(),
@@ -4198,6 +4483,19 @@ static int dcp_tb_candidate(void *data)
 						     ordered, dpin,
 						     connector_present,
 						     &ret);
+		if (!chosen && ret == -EBUSY) {
+			/* None is free: ask for one that only helps another display. */
+			policy.recall = true;
+			chosen = dcp_fabric_tunnel_candidate(&port->core, &policy,
+							     planned ? &planned->core : NULL,
+							     ordered, dpin, connector_present,
+							     &ret);
+			if (chosen &&
+			    !dcp_peer_recall_v27(dcp_fabric_real_route(chosen)->dcp)) {
+				chosen = NULL;
+				ret = -EBUSY;
+			}
+		}
 		best = dcp_fabric_real_route(chosen);
 		if (!best) {
 			/* The tunnel retries every few seconds: debug only. */
@@ -5685,6 +5983,7 @@ dcp_typec_port_get(struct device_node *connector_np)
 	}
 
 	INIT_LIST_HEAD(&port->routes);
+	INIT_DELAYED_WORK(&port->dpms_off_unplug_wq, dcp_typec_off_unplug_work);
 	port->connector_np = connector_np;
 
 	/*
@@ -5953,39 +6252,55 @@ static void dcp_typec_route_unregister(void *data)
 {
 	struct apple_dcp_typec_route *route = data;
 	struct apple_dcp_typec_port *port = route->port;
+	bool free_port = false;
 
 	typec_mux_unregister(route->typec_mux);
 
-	guard(mutex)(&dcp_typec_fabric_lock);
-	if (port->preferred_route == route)
-		port->preferred_route = NULL;
-	if (port->tb_last[0] == route)
-		port->tb_last[0] = NULL;
-	if (port->tb_last[1] == route)
-		port->tb_last[1] = NULL;
-	if (port->split_dcp == route->dcp)
-		dcp_tb_split_teardown_locked(port, true);
-	for (unsigned int i = 0; i < ARRAY_SIZE(port->slots); i++) {
-		struct apple_dcp *dcp = route->dcp;
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		if (port->preferred_route == route)
+			port->preferred_route = NULL;
+		if (port->tb_last[0] == route)
+			port->tb_last[0] = NULL;
+		if (port->tb_last[1] == route)
+			port->tb_last[1] = NULL;
+		if (port->split_dcp == route->dcp)
+			dcp_tb_split_teardown_locked(port, true);
+		for (unsigned int i = 0; i < ARRAY_SIZE(port->slots); i++) {
+			struct apple_dcp *dcp = route->dcp;
 
-		if (port->slots[i] != route)
-			continue;
-		if (route->tunnel)
-			dcp_tb_binding_retire(dcp, route);
-		if (port->hpd || dcp->typec_cable_connected)
-			dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
-		/* The primary stream's going drops the port's HPD, as before. */
-		if (!i)
-			port->hpd = false;
-		if (dcp_typec_route_deactivate(route) && dcp_is_retained_external(dcp))
-			return;
-		port->slots[i] = NULL;
+			if (port->slots[i] != route)
+				continue;
+			if (!i && port->dpms_off_unplug_held) {
+				port->dpms_off_unplug_held = false;
+				port->dpms_off_unplug_paused = false;
+				cancel_delayed_work(&port->dpms_off_unplug_wq);
+			}
+			if (route->tunnel)
+				dcp_tb_binding_retire(dcp, route);
+			if (port->hpd || dcp->typec_cable_connected)
+				dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+			/* The primary stream's going drops the port's HPD, as before. */
+			if (!i)
+				port->hpd = false;
+			if (dcp_typec_route_deactivate(route) && dcp_is_retained_external(dcp))
+				return;
+			port->slots[i] = NULL;
+		}
+		port->hpd = dcp_typec_port_owned(port);
+		list_del(&route->port_link);
+		dcp_typec_account_route(route, -1);
+		if (list_empty(&port->routes)) {
+			if (port->dpms_off_unplug_held) {
+				port->dpms_off_unplug_held = false;
+				port->dpms_off_unplug_paused = false;
+				cancel_delayed_work(&port->dpms_off_unplug_wq);
+			}
+			list_del(&port->link);
+			free_port = true;
+		}
 	}
-	port->hpd = dcp_typec_port_owned(port);
-	list_del(&route->port_link);
-	dcp_typec_account_route(route, -1);
-	if (list_empty(&port->routes)) {
-		list_del(&port->link);
+	if (free_port) {
+		disable_delayed_work_sync(&port->dpms_off_unplug_wq);
 		of_node_put(port->connector_np);
 		kfree(port);
 	}
@@ -6403,6 +6718,7 @@ void dcp_typec_route_park(struct apple_dcp *dcp)
 	route = dcp->active_typec_route;
 	if (!route || route->tunnel || !route->selected)
 		return;
+	dcp_typec_off_unplug_pause_locked(dcp);
 	guard(mutex)(&dcp->tb_lock);
 	if (route->deactivate_xbar_done || route->sleep_parked)
 		return;
@@ -6421,19 +6737,22 @@ void dcp_typec_route_unpark(struct apple_dcp *dcp)
 	route = dcp->active_typec_route;
 	if (!route)
 		return;
-	guard(mutex)(&dcp->tb_lock);
-	if (!route->sleep_parked)
-		return;
-	route->sleep_parked = false;
-	ret = mux_control_try_select(route->active_xbar ?: route->xbar, route->mux_index);
-	if (ret) {
-		/* Nothing is held, so the route's release has nothing to give back. */
-		route->deactivate_xbar_done = true;
-		dev_err(dcp->dev, "display route not back after the sleep: crossbar output: %d\n",
-			ret);
-		return;
+	scoped_guard(mutex, &dcp->tb_lock) {
+		if (!route->sleep_parked)
+			return;
+		route->sleep_parked = false;
+		ret = mux_control_try_select(route->active_xbar ?: route->xbar, route->mux_index);
+		if (ret) {
+			/* Nothing is held, so the route's release has nothing to give back. */
+			route->deactivate_xbar_done = true;
+			dev_err(dcp->dev, "display route not back after the sleep: crossbar output: %d\n",
+				ret);
+			return;
+		}
+		dev_dbg(dcp->dev, "display route back after the sleep: crossbar output up\n");
 	}
-	dev_dbg(dcp->dev, "display route back after the sleep: crossbar output up\n");
+	if (READ_ONCE(dcp->typec_work_enabled))
+		dcp_typec_off_unplug_resume_locked(dcp);
 }
 
 /*
