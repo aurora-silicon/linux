@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <linux/videodev2.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -152,6 +153,40 @@ fail:
 	die(name);
 }
 
+static int parse_uint(const char *arg, const char **end, unsigned int *value)
+{
+	unsigned long n;
+	char *tail;
+
+	if (*arg < '0' || *arg > '9')
+		return -1;
+	errno = 0;
+	n = strtoul(arg, &tail, 10);
+	if (errno || n > UINT_MAX)
+		return -1;
+	*value = n;
+	*end = tail;
+	return 0;
+}
+
+static int parse_number(const char *arg, unsigned int *value)
+{
+	const char *end;
+
+	return parse_uint(arg, &end, value) || *end;
+}
+
+static int parse_size(const char *arg, unsigned int *w, unsigned int *h)
+{
+	const char *end;
+
+	if (parse_uint(arg, &end, w) || *end != 'x' || !*w)
+		return -1;
+	if (parse_uint(end + 1, &end, h) || *end || !*h)
+		return -1;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *dev = "/dev/video0", *in = NULL, *outdir = NULL, *fmtname = "nv16";
@@ -162,6 +197,7 @@ int main(int argc, char **argv)
 	unsigned int nsrc, ndst, bpp, chroma_mul, total, done = 0, errors = 0;
 	size_t frame_bytes, coded_total = 0;
 	uint32_t fourcc;
+	uintmax_t available;
 	struct v4l2_format f = { .type = out_t };
 	struct v4l2_control ctrl;
 	unsigned char *data;
@@ -173,12 +209,24 @@ int main(int argc, char **argv)
 		switch (c) {
 		case 'd': dev = optarg; break;
 		case 'f': fmtname = optarg; break;
-		case 's': sscanf(optarg, "%ux%u", &w, &h); break;
-		case 'p': profile = atoi(optarg); break;
+		case 's':
+			if (parse_size(optarg, &w, &h))
+				return fprintf(stderr, "invalid size: %s\n", optarg), 2;
+			break;
+		case 'p':
+			if (parse_number(optarg, &profile) || profile > 5)
+				return fprintf(stderr, "invalid profile: %s\n", optarg), 2;
+			break;
 		case 'i': in = optarg; break;
-		case 'n': frames = atoi(optarg); break;
+		case 'n':
+			if (parse_number(optarg, &frames))
+				return fprintf(stderr, "invalid frame count: %s\n", optarg), 2;
+			break;
 		case 'o': outdir = optarg; break;
-		case 'l': loops = atoi(optarg); break;
+		case 'l':
+			if (parse_number(optarg, &loops) || !loops)
+				return fprintf(stderr, "invalid loop count: %s\n", optarg), 2;
+			break;
 		default: return 2;
 		}
 	}
@@ -194,14 +242,25 @@ int main(int argc, char **argv)
 	if (outdir && signal(SIGXFSZ, SIG_IGN) == SIG_ERR)
 		die("signal");
 
+	if ((size_t)w > SIZE_MAX / h / bpp / (1 + chroma_mul))
+		return fprintf(stderr, "frame size is too large\n"), 2;
 	frame_bytes = (size_t)w * h * bpp * (1 + chroma_mul);
 	infd = open(in, O_RDONLY);
 	if (infd < 0 || fstat(infd, &st))
 		die(in);
-	if (!frames || frames > st.st_size / frame_bytes)
-		frames = st.st_size / frame_bytes;
+	if (st.st_size < 0)
+		return fprintf(stderr, "invalid input size\n"), 1;
+	/* At most MAX_BUFS frames are resident, even if the input is larger. */
+	available = (uintmax_t)st.st_size / frame_bytes;
+
+	if (!frames || frames > available)
+		frames = available > MAX_BUFS ? MAX_BUFS : available;
+	if (frames > MAX_BUFS)
+		frames = MAX_BUFS;
 	if (!frames)
 		return fprintf(stderr, "input shorter than one frame\n"), 1;
+	if (loops > UINT_MAX / frames)
+		return fprintf(stderr, "frame count times loops is too large\n"), 2;
 	data = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, infd, 0);
 	if (data == MAP_FAILED)
 		die("mmap input");
