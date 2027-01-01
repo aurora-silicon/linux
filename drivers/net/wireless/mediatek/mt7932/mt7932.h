@@ -41,6 +41,12 @@
 #define STRIDE 8192
 #define RX_STRIDE ALIGN(MT7932_RX_CAPACITY, 64)
 
+/* A busy download lost the link with 351 TX0 tokens pending despite an
+ * empty DMA ring. At 128 outstanding, 16 consecutive 100 MiB transfers
+ * completed without a disconnect. This is a host window, not a ring size.
+ */
+#define MT7932_TX_TOKEN_LIMIT 128
+
 DECLARE_EWMA(mt7932_signal, 4, 4)
 
 struct mt7932;
@@ -59,6 +65,7 @@ struct mt7932_ring {
 	u32 reg;
 	u16 count, head, tail, queued;
 	u16 slots, used;
+	bool partial;
 };
 
 struct mt7932 {
@@ -248,6 +255,9 @@ struct mt7932 {
 	u8 *data_headers, *data_payloads;
 	dma_addr_t data_headers_dma, data_payloads_dma;
 	bool data_live[512], data_token[512], data_retired[512];
+	/* Both TX0 producers, under data_lock. DMA DONE is independent. */
+	unsigned int tx_tokens_pending;
+	unsigned long tx_progress;
 	struct mt7932_duplicate duplicates[17];
 	u64 tx_released, rx_ethernet;
 	/* Lifetime host RX observations, protected by response_lock. */
@@ -374,6 +384,11 @@ int mt_cal_procedure(struct mt7932 *m, struct mt7932_cal_piece *pieces,
 int mt_calibration_gate(struct mt7932 *m);
 int mt_cal_drain_requests(struct mt7932 *m, const struct firmware *oca);
 void mt_cal_input_error(struct mt7932 *m, int error, unsigned int tag, const char *stage);
+bool mt_data_room_locked(struct mt7932 *m);
+void mt_data_stop_full_locked(struct mt7932 *m);
+void mt_data_charge_locked(struct mt7932 *m, unsigned int slot);
+void mt_data_reset(struct mt7932 *m);
+void mt_data_timeout(struct net_device *netdev, unsigned int queue);
 void mt_data_clean_locked(struct mt7932 *m);
 void mt_data_kick_locked(struct mt7932 *m);
 void mt_data_clean(struct mt7932 *m);

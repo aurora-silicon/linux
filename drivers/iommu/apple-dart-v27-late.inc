@@ -17,14 +17,15 @@ struct apple_dart_v27_lease {
 	u32 gapf_live, gapf_off;
 	void __iomem *gapf;
 	resource_size_t gapf_base;
-	bool own_gapf, retain, changed, stopped, failed, pm_held;
+	bool managed, own_gapf, retain, changed, stopped, failed, pm_held;
 };
 
 /*
  * This DART's GAPF slice from the DT: its offset in the GAPF bank (the sleep controller's
  * "gapf" region) and its two values. 0 when not described.
  */
-static resource_size_t apple_dart_v27_gapf_slice(struct device *dev, u32 values[2])
+static resource_size_t apple_dart_v27_gapf_slice(struct device *dev, u32 values[2],
+						 bool managed, bool die1)
 {
 	struct device_node *np;
 	struct resource bank;
@@ -34,10 +35,10 @@ static resource_size_t apple_dart_v27_gapf_slice(struct device *dev, u32 values[
 	if (of_property_read_u32(dev->of_node, "apple,gapf-slice", &offset) ||
 	    of_property_read_u32_array(dev->of_node, "apple,gapf-slice-values", values, 2))
 		return 0;
-	np = of_find_compatible_node(NULL, NULL, "apple,t6050-sleep");
+	np = of_find_compatible_node(NULL, NULL, managed ? "apple,t6050-ultra-sleep" : "apple,t6050-sleep");
 	if (!np)
 		return 0;
-	idx = of_property_match_string(np, "reg-names", "gapf");
+	idx = of_property_match_string(np, "reg-names", die1 ? "gapf-die1" : "gapf");
 	ret = idx < 0 ? idx : of_address_to_resource(np, idx, &bank);
 	of_node_put(np);
 	if (ret || offset % 4 || resource_size(&bank) < 4 ||
@@ -123,24 +124,18 @@ EXPORT_SYMBOL_GPL(apple_dart_v27_check);
 int apple_dart_v27_claim(struct device *dev, struct device *owner,
 	struct device *scanout, bool display, bool retain, struct apple_dart_v27_lease **result)
 {
-	static const struct { resource_size_t base; bool display; } ids[] = {
-		{ 0x48a340000ULL, false }, { 0x2b2340000ULL, false },
-		{ 0x392340000ULL, false }, { 0x302340000ULL, false },
-		{ 0x306340000ULL, false }, { 0x48a300000ULL, true },
-		{ 0x2b2300000ULL, true }, { 0x392300000ULL, true },
-		{ 0x302300000ULL, true }, { 0x306300000ULL, true },
-	};
+	bool managed = owner && apple_sleep_v27_managed(owner);
 	struct apple_dart_v27_lease *l;
 	struct apple_dart_stream_map *client;
 	struct apple_dart *d;
 	struct resource *reg, *gapf;
 	resource_size_t slice = 0;
 	u32 slice_values[2] = {};
-	unsigned int i, sid, word;
+	unsigned int sid, word;
 	unsigned long flags;
 	int ret = -EBUSY, pending;
 
-	if (!apple_sleep_v27_late() || !dev || !owner || !device_trylock(dev)) {
+	if ((!managed && !apple_sleep_v27_late()) || !dev || !owner || !device_trylock(dev)) {
 		if (dev && owner)
 			dev_info(owner, "V27 DART claim: %s busy\n", dev_name(dev));
 		return -EBUSY;
@@ -163,6 +158,7 @@ int apple_dart_v27_claim(struct device *dev, struct device *owner,
 	l->owner = owner;
 	l->module = THIS_MODULE;
 	l->retain = retain;
+	l->managed = managed;
 	ret = apple_sleep_display_v27_power_ready(owner);
 	if (ret)
 		goto free;
@@ -175,22 +171,22 @@ int apple_dart_v27_claim(struct device *dev, struct device *owner,
 	l->pm_held = true;
 	pm_runtime_barrier(dev);
 	reg = platform_get_resource(to_platform_device(dev), IORESOURCE_MEM, 0);
-	for (i = 0; i < ARRAY_SIZE(ids); i++)
-		if (reg->start == ids[i].base && display == ids[i].display)
-			break;
-	if (i < ARRAY_SIZE(ids))
-		slice = apple_dart_v27_gapf_slice(dev, slice_values);
+	if (!reg || !apple_dart_v27_id(reg->start, display, managed)) {
+		ret = -ENODEV;
+		goto free;
+	}
+	slice = apple_dart_v27_gapf_slice(dev, slice_values, managed, reg->start & BIT_ULL(38));
 	/* Only an external display DART, which has no slice, is retained: the others need theirs. */
-	if (i < ARRAY_SIZE(ids) && !retain && !slice) {
+	if (!retain && !slice) {
 		dev_warn(owner, "V27 DART claim: %s has no GAPF slice in the DT\n", dev_name(dev));
 		ret = -EOPNOTSUPP;
 		goto free;
 	}
-	if (i == ARRAY_SIZE(ids) || retain != (display && !slice) ||
+	if (retain != (display && !slice) ||
 	    d->version != 0x0204 || !d->locked || !d->fw_tree || d->num_clks ||
 	    d->preserve_display || d->managed_sids || d->commands_gated || d->display_dark ||
 	    d->sleep_saved || d->host_resumes || d->v27_lost) {
-		dev_info(owner, "V27 DART claim: %s not a locked V27 DART (id %u)\n", dev_name(dev), i);
+		dev_info(owner, "V27 DART claim: %s not a locked V27 DART\n", dev_name(dev));
 		ret = -EOPNOTSUPP;
 		goto free;
 	}
@@ -328,6 +324,9 @@ int apple_dart_v27_claim(struct device *dev, struct device *owner,
 	ret = apple_dart_v27_check(l);
 	if (ret)
 		goto undo;
+	if (managed)
+		dev_dbg(owner, "V27 suspend claimed %s streams %x slice %pa value %x\n",
+			 dev_name(dev), l->enabled[0], &slice, l->gapf_saved);
 	*result = l;
 	return 0;
 undo:
@@ -361,7 +360,7 @@ int apple_dart_v27_stop_atomic(struct apple_dart_v27_lease *l)
 	int ret, idle;
 
 	ret = apple_dart_v27_check(l);
-	if (ret || !irqs_disabled())
+	if (ret || l->managed || !irqs_disabled())
 		return ret ?: -EPERM;
 	d = l->dart;
 	ret = read_poll_timeout_atomic(apple_dart_m5_idle, idle, idle != -EBUSY,

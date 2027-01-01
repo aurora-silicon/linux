@@ -52,7 +52,7 @@ struct apple_dart {
 	struct apple_dart_hw *hw;
 	void *regs;
 	unsigned int num_streams, version, managed_sids;
-	bool sleep_closed, commands_gated;
+	bool sleep_closed, commands_gated, gl2_unmediated;
 };
 struct apple_dart_sleep {
 	void *private;
@@ -64,6 +64,7 @@ static u32 regs[0x10000 / 4];
 static bool critical;
 static unsigned int writes, enabled_at, last_translation, flush_at;
 static unsigned int drop_offset;
+static bool gl2_active, refuse_flush;
 static unsigned int offset(const void *p)
 {
 	return (const char *)p - (const char *)regs;
@@ -132,9 +133,32 @@ static u32 apple_dart_readl(struct apple_dart *d, u32 off)
 {
 	return readl(d->regs + off);
 }
+
+#define DART_POWER_HOST_MEDIATED
+static bool apple_gl2_dma_dart_active(void)
+{
+	return gl2_active;
+}
+
+static int apple_gl2_dma_dart_writel(u32 v, void *p)
+{
+	if (refuse_flush && offset(p) == 0x80)
+		return -EIO;
+	writel(v, p);
+	return 0;
+}
+
+static int apple_dart_writel_addr(struct apple_dart *d, u32 v, void *p)
+{
+	if (apple_gl2_dma_dart_active() && !d->gl2_unmediated)
+		return apple_gl2_dma_dart_writel(v, p);
+	writel(v, p);
+	return 0;
+}
+
 static void apple_dart_writel(struct apple_dart *d, u32 v, u32 off)
 {
-	writel(v, d->regs + off);
+	(void)apple_dart_writel_addr(d, v, d->regs + off);
 }
 static bool apple_dart_fault_pending(struct apple_dart *d)
 {
@@ -238,6 +262,8 @@ static void fresh(void)
 	critical = false;
 	writes = enabled_at = last_translation = flush_at = 0;
 	drop_offset = ~0U;
+	gl2_active = false;
+	refuse_flush = false;
 }
 static void power_off(void)
 {
@@ -325,6 +351,14 @@ int main(void)
 	regs[0x80 / 4] = BIT(31);
 	assert(apple_dart_sleep_power_off(&record) == -ETIMEDOUT);
 	assert(!dart.commands_gated && dart.sleep_closed && !record.verified);
+	/* A rejected flush must not complete power-off or reopen the DART. */
+	fresh();
+	gl2_active = true;
+	refuse_flush = true;
+	assert(!apple_dart_sleep_power_capture(&state));
+	assert(apple_dart_sleep_power_off(&record) == -EIO);
+	assert(record.result == -EIO && !state.power_off && !flush_at);
+	assert(dart.commands_gated && dart.sleep_closed && !record.verified);
 	fresh();
 	assert(!apple_dart_sleep_power_capture(&state));
 	critical = false;

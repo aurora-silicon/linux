@@ -1057,6 +1057,26 @@ static struct sart_test *sart_test_validate_new(struct kunit *test)
 	return t;
 }
 
+static void sart_test_managed_validate(struct kunit *test)
+{
+	struct sart_test *t = sart_test_validate_new(test);
+	struct apple_sart *sart = &t->sart;
+
+	sart_test_pm_firmware_sleep(test, t);
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	pm_suspend_clear_flags();
+	apple_sart_save_now(sart);
+	KUNIT_EXPECT_EQ(test, -EOPNOTSUPP, apple_sart_managed_validate(sart));
+	KUNIT_ASSERT_EQ(test, 0, apple_sart_suspend_late(sart->dev));
+	KUNIT_EXPECT_EQ(test, -EOPNOTSUPP, apple_sart_sleep_validate(sart));
+	KUNIT_EXPECT_EQ(test, 0, apple_sart_managed_validate(sart));
+	sart_test_wr(t, 0x64, 0x4001);
+	KUNIT_EXPECT_EQ(test, -ESTALE, apple_sart_managed_validate(sart));
+	apple_sart_discard_early(sart);
+	KUNIT_EXPECT_EQ(test, -EOPNOTSUPP, apple_sart_managed_validate(sart));
+	KUNIT_EXPECT_FALSE(test, sart->replay_valid);
+}
+
 /* Entries that moved after the snapshot refuse the sleep */
 static void sart_test_sleep_validate_changed(struct kunit *test)
 {
@@ -1696,6 +1716,7 @@ static struct kunit_case sart_test_cases[] = {
 	KUNIT_CASE_PARAM(sart_test_discard_early, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_aborted_deep_sleep_clears_saved_valid, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_sleep_validate_unsupported, sart_test_ver_gen_params),
+	KUNIT_CASE(sart_test_managed_validate),
 	KUNIT_CASE(sart_test_sleep_validate_changed),
 	KUNIT_CASE(sart_test_sleep_validate_flags_only),
 	KUNIT_CASE(sart_test_sleep_validate_half_set),

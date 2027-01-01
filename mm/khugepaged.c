@@ -403,17 +403,6 @@ void __init khugepaged_destroy(void)
 	kmem_cache_destroy(mm_slot_cache);
 }
 
-static inline int collapse_test_exit(struct mm_struct *mm)
-{
-	return atomic_read(&mm->mm_users) == 0;
-}
-
-static inline int collapse_test_exit_or_disable(struct mm_struct *mm)
-{
-	return collapse_test_exit(mm) ||
-		mm_flags_test(MMF_DISABLE_THP_COMPLETELY, mm);
-}
-
 static inline bool anon_hpage_enabled(void)
 {
 	if (READ_ONCE(huge_anon_orders_always))
@@ -488,6 +477,8 @@ static unsigned long collapse_possible_orders(struct vm_area_struct *vma,
 	/* If khugepaged is scanning an anonymous vma, allow mTHP collapse */
 	if ((tva_flags == TVA_KHUGEPAGED) && vma_is_anonymous(vma))
 		orders = THP_ORDERS_ALL_ANON;
+	else if (subpage_pmd_mm(vma->vm_mm))
+		orders = subpage_pmd_orders(vma->vm_mm);
 	else
 		orders = BIT(HPAGE_PMD_ORDER);
 
@@ -1008,6 +999,12 @@ static int collapse_find_target_node(struct collapse_control *cc)
 }
 #endif
 
+/* A smaller user granule has its own PMD geometry; see subpage_pmd_mm(). */
+static unsigned long collapse_pmd_size(const struct mm_struct *mm)
+{
+	return subpage_pmd_mm(mm) ? SZ_2M : HPAGE_PMD_SIZE;
+}
+
 /*
  * If mmap_lock temporarily dropped, revalidate vma
  * after taking the mmap_lock again.
@@ -1035,7 +1032,7 @@ static enum scan_result hugepage_vma_revalidate(struct mm_struct *mm, unsigned l
 	 * ensure its not shared by another VMA. We'd need to lock all VMAs in
 	 * the PMD range to support this.
 	 */
-	if (!thp_vma_suitable_order(vma, address, PMD_ORDER))
+	if (!thp_vma_suitable_order(vma, address, get_order(collapse_pmd_size(mm))))
 		return SCAN_ADDRESS_RANGE;
 	if (!thp_vma_allowable_orders(vma, vma->vm_flags, type, BIT(order)))
 		return SCAN_VMA_CHECK;
@@ -1199,7 +1196,7 @@ out:
 	return result;
 }
 
-static enum scan_result alloc_charge_folio(struct folio **foliop, struct mm_struct *mm,
+enum scan_result alloc_charge_folio(struct folio **foliop, struct mm_struct *mm,
 		struct collapse_control *cc, unsigned int order)
 {
 	gfp_t gfp = cc->policy.gfp;
@@ -1229,7 +1226,7 @@ static enum scan_result alloc_charge_folio(struct folio **foliop, struct mm_stru
 	return SCAN_SUCCEED;
 }
 
-static pgtable_t alloc_deposit_pte_table(struct mm_struct *mm)
+pgtable_t alloc_deposit_pte_table(struct mm_struct *mm)
 {
 	/*
 	 * khugepaged is run from a kernel thread, so need to manually set the
@@ -2909,6 +2906,15 @@ static enum scan_result collapse_single_pmd(unsigned long addr,
 	struct mm_struct *mm = vma->vm_mm;
 	enum scan_result result;
 
+	if (subpage_pmd_mm(mm)) {
+		result = collapse_scan_subpage_pmd(vma, addr, cc);
+		if (result != SCAN_SUCCEED)
+			return result;
+		mmap_read_unlock(mm);
+		*lock_dropped = true;
+		return collapse_subpage_pmd(mm, addr, cc);
+	}
+
 	result = collapse_scan_pmd(vma, addr, cc);
 	if (result != SCAN_SUCCEED && result != SCAN_PTE_MAPPED_HUGEPAGE)
 		return result;
@@ -2930,6 +2936,7 @@ static void collapse_scan_mm_slot(unsigned int progress_max,
 	struct mm_struct *mm;
 	struct vm_area_struct *vma;
 	unsigned int progress_prev = cc->progress;
+	unsigned long pmd_size;
 
 	lockdep_assert_held(&khugepaged_mm_lock);
 	*result = SCAN_FAIL;
@@ -2945,6 +2952,7 @@ static void collapse_scan_mm_slot(unsigned int progress_max,
 	spin_unlock(&khugepaged_mm_lock);
 
 	mm = slot->mm;
+	pmd_size = collapse_pmd_size(mm);
 	/*
 	 * Don't wait for semaphore (to avoid long wait times).  Just move to
 	 * the next mm on the list.
@@ -2971,15 +2979,15 @@ static void collapse_scan_mm_slot(unsigned int progress_max,
 			cc->progress++;
 			continue;
 		}
-		hstart = ALIGN(vma->vm_start, HPAGE_PMD_SIZE);
-		hend = ALIGN_DOWN(vma->vm_end, HPAGE_PMD_SIZE);
+		hstart = ALIGN(vma->vm_start, pmd_size);
+		hend = ALIGN_DOWN(vma->vm_end, pmd_size);
 		if (khugepaged_scan.address > hend) {
 			cc->progress++;
 			continue;
 		}
 		if (khugepaged_scan.address < hstart)
 			khugepaged_scan.address = hstart;
-		VM_BUG_ON(khugepaged_scan.address & ~HPAGE_PMD_MASK);
+		VM_BUG_ON(!IS_ALIGNED(khugepaged_scan.address, pmd_size));
 
 		while (khugepaged_scan.address < hend) {
 			bool lock_dropped = false;
@@ -2989,15 +2997,14 @@ static void collapse_scan_mm_slot(unsigned int progress_max,
 				goto breakouterloop;
 
 			VM_WARN_ON_ONCE(khugepaged_scan.address < hstart ||
-				  khugepaged_scan.address + HPAGE_PMD_SIZE >
-				  hend);
+				  khugepaged_scan.address + pmd_size > hend);
 
 			*result = collapse_single_pmd(khugepaged_scan.address,
 						      vma, &lock_dropped, cc);
 			if (*result == SCAN_SUCCEED)
 				khugepaged_pages_collapsed++;
 			/* move to next address */
-			khugepaged_scan.address += HPAGE_PMD_SIZE;
+			khugepaged_scan.address += pmd_size;
 			if (lock_dropped)
 				/*
 				 * We released mmap_lock so break loop.  Note
@@ -3266,6 +3273,8 @@ int madvise_collapse(struct vm_area_struct *vma, unsigned long start,
 {
 	struct collapse_control *cc;
 	struct mm_struct *mm = vma->vm_mm;
+	const unsigned long pmd_size = collapse_pmd_size(mm);
+	const unsigned int order = get_order(pmd_size);
 	unsigned long hstart, hend, addr;
 	enum scan_result last_fail = SCAN_FAIL;
 	int thps = 0;
@@ -3277,8 +3286,8 @@ int madvise_collapse(struct vm_area_struct *vma, unsigned long start,
 	if (!collapse_possible_orders(vma, vma->vm_flags, TVA_FORCED_COLLAPSE))
 		return -EINVAL;
 
-	hstart = ALIGN(start, HPAGE_PMD_SIZE);
-	hend = ALIGN_DOWN(end, HPAGE_PMD_SIZE);
+	hstart = ALIGN(start, pmd_size);
+	hend = ALIGN_DOWN(end, pmd_size);
 
 	if (hstart >= hend)
 		return 0;
@@ -3291,7 +3300,7 @@ int madvise_collapse(struct vm_area_struct *vma, unsigned long start,
 
 	lru_add_drain_all();
 
-	for (addr = hstart; addr < hend; addr += HPAGE_PMD_SIZE) {
+	for (addr = hstart; addr < hend; addr += pmd_size) {
 		enum scan_result result = SCAN_FAIL;
 
 		if (mmap_unlocked) {
@@ -3300,13 +3309,13 @@ int madvise_collapse(struct vm_area_struct *vma, unsigned long start,
 			mmap_unlocked = false;
 			*lock_dropped = true;
 			result = hugepage_vma_revalidate(mm, addr, false, &vma,
-							 cc, HPAGE_PMD_ORDER);
+							 cc, order);
 			if (result != SCAN_SUCCEED) {
 				last_fail = result;
 				goto out_nolock;
 			}
 
-			hend = min(hend, vma->vm_end & HPAGE_PMD_MASK);
+			hend = min(hend, ALIGN_DOWN(vma->vm_end, pmd_size));
 		}
 
 		result = collapse_single_pmd(addr, vma, &mmap_unlocked, cc);
@@ -3346,6 +3355,6 @@ out_nolock:
 	mmap_assert_locked(mm);
 	kfree(cc);
 
-	return thps == ((hend - hstart) >> HPAGE_PMD_SHIFT) ? 0
+	return thps == (hend - hstart) / pmd_size ? 0
 			: madvise_collapse_errno(last_fail);
 }

@@ -14,6 +14,8 @@
 #include <linux/sched/task.h>
 #include <linux/unaligned.h>
 
+#include <net/sch_generic.h>
+
 #include "mt7932.h"
 
 struct mt_link_loss_test {
@@ -587,7 +589,339 @@ static void mt_retire_msix_clean_and_intx_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, m->disconnecting);
 }
 
+/* Synthetic MMIO and one real netdev queue. Reuse the link-loss fixture. */
+static void mt_credit_setup(struct kunit *test, struct mt7932 *m)
+{
+	struct mt7932_ring *q = &m->tx[0];
+
+	m->bar = (__force void __iomem *)kunit_kzalloc(test, 64, GFP_KERNEL);
+	q->count = 4;
+	q->desc = kunit_kcalloc(test, q->count, sizeof(*q->desc), GFP_KERNEL);
+	m->data_headers = kunit_kzalloc(test, q->count * 64, GFP_KERNEL);
+	m->data_payloads = kunit_kzalloc(test, q->count * 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, m->bar);
+	KUNIT_ASSERT_NOT_NULL(test, q->desc);
+	KUNIT_ASSERT_NOT_NULL(test, m->data_headers);
+	KUNIT_ASSERT_NOT_NULL(test, m->data_payloads);
+	rcu_assign_pointer(netdev_get_tx_queue(m->netdev, 0)->qdisc, &noop_qdisc);
+	m->rf_ready = true;
+	m->ready = true;
+	m->bss_active = true;
+	m->peer_wtbl = 4;
+}
+
+static void mt_credit_submit(struct kunit *test, struct mt7932 *m, u16 type, bool more)
+{
+	struct sk_buff *skb = alloc_skb(74, GFP_KERNEL);
+	bool old;
+	netdev_tx_t ret;
+	u8 *eth;
+
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	eth = skb_put_zero(skb, 74);
+	eth[0] = type == ETH_P_IPV6 ? 0x33 : 0x02;
+	put_unaligned_be16(type, eth + 12);
+	local_bh_disable();
+	old = netdev_xmit_more();
+	netdev_xmit_set_more(more);
+	ret = mt_net_xmit(skb, m->netdev);
+	netdev_xmit_set_more(old);
+	local_bh_enable();
+	if (ret == NETDEV_TX_BUSY)
+		kfree_skb(skb);
+	KUNIT_ASSERT_EQ(test, ret, NETDEV_TX_OK);
+}
+
+static void mt_credit_free(struct mt7932 *m, u16 first, u16 second)
+{
+	u8 pkt[12] = {};
+
+	put_unaligned_le16(sizeof(pkt), pkt);
+	put_unaligned_le16(2, pkt + 2);
+	put_unaligned_le16(first, pkt + 8);
+	put_unaligned_le16(second, pkt + 10);
+	mt_data_complete(m, pkt, sizeof(pkt));
+}
+
+/* Only slots zero and one will be published. The previous lap still owns
+ * a run of DMA-retired tokens at the far end of the ring.
+ */
+static void mt_credit_fill(struct mt7932 *m)
+{
+	struct mt7932_ring *q = &m->tx[0];
+	unsigned int i;
+	unsigned long flags;
+
+	q->count = ARRAY_SIZE(m->data_live);
+	spin_lock_irqsave(&m->data_lock, flags);
+	for (i = q->count - MT7932_TX_TOKEN_LIMIT + 1; i < q->count; i++) {
+		mt_data_charge_locked(m, i);
+		m->data_retired[i] = true;
+	}
+	spin_unlock_irqrestore(&m->data_lock, flags);
+}
+
+static void mt_credit_window_test(struct kunit *test)
+{
+	struct mt_link_loss_test *ctx = test->priv;
+	struct mt7932 *m = &ctx->m;
+	struct mt7932_ring *q = &m->tx[0];
+	unsigned int i;
+
+	mt_credit_setup(test, m);
+	mt_credit_fill(m);
+	mt_credit_submit(test, m, ETH_P_IP, true);
+	KUNIT_EXPECT_EQ(test, mt_read(m, 8), 1U);
+	q->desc[0].control = cpu_to_le32(DONE);
+	mt_data_clean(m);
+	KUNIT_EXPECT_EQ(test, q->queued, 0);
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->netdev));
+	m->hif_suspended = true;
+	mt_data_clean(m);
+	m->hif_suspended = false;
+	mt_data_clean(m);
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->netdev));
+	mt_credit_free(m, 1, 512);
+	KUNIT_EXPECT_EQ(test, m->tx_tokens_pending, MT7932_TX_TOKEN_LIMIT);
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->netdev));
+	mt_credit_free(m, 0, 0);
+	KUNIT_EXPECT_FALSE(test, netif_queue_stopped(m->netdev));
+	KUNIT_EXPECT_EQ(test, m->tx_tokens_pending, MT7932_TX_TOKEN_LIMIT - 1);
+	mt_credit_free(m, 0, 1);
+	KUNIT_EXPECT_EQ(test, m->tx_released, 1ULL);
+	for (i = q->count - MT7932_TX_TOKEN_LIMIT + 1; i < q->count; i++)
+		mt_credit_free(m, i, i);
+	KUNIT_EXPECT_EQ(test, m->tx_tokens_pending, 0U);
+}
+
+#if IS_ENABLED(CONFIG_MT7932_AWDL_KUNIT_TEST)
+static void mt_credit_mixed_test(struct kunit *test)
+{
+	struct mt_link_loss_test *ctx = test->priv;
+	struct mt7932 *m = &ctx->m;
+	struct net_device *other;
+	struct sk_buff *skb;
+	u8 *eth;
+
+	mt_credit_setup(test, m);
+	mt_credit_fill(m);
+	other = alloc_etherdev(sizeof(m));
+	KUNIT_ASSERT_NOT_NULL(test, other);
+	m->awdl.netdev = other;
+	*(struct mt7932 **)netdev_priv(other) = m;
+	rcu_assign_pointer(netdev_get_tx_queue(other, 0)->qdisc, &noop_qdisc);
+	m->awdl.active = true;
+	m->awdl.sync_enabled = true;
+	m->awdl.slot_open = true;
+	m->awdl.bmc_wtbl = 7;
+	other->watchdog_timeo = 5 * HZ;
+	netif_stop_queue(other);
+	WRITE_ONCE(netdev_get_tx_queue(other, 0)->trans_start,
+		   jiffies - other->watchdog_timeo - 1);
+	m->awdl.slot_open = false;
+	mt_credit_submit(test, m, ETH_P_IP, true);
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(other));
+	m->awdl.slot_open = true;
+	mt_data_timeout(other, 0);
+	flush_work(&m->recover_work);
+	KUNIT_EXPECT_EQ(test, ctx->recovered, 0U);
+	skb = alloc_skb(74, GFP_KERNEL);
+	if (!skb) {
+		KUNIT_FAIL(test, "skb allocation");
+		goto out;
+	}
+	eth = skb_put_zero(skb, 74);
+	eth[0] = 0x33;
+	put_unaligned_be16(ETH_P_IPV6, eth + 12);
+	if (mt_awdl_xmit(skb, other) != NETDEV_TX_BUSY) {
+		KUNIT_FAIL(test, "AWDL bypassed shared limit");
+		goto out;
+	}
+	mt_credit_free(m, 0, 0);
+	KUNIT_EXPECT_FALSE(test, netif_queue_stopped(other));
+	if (mt_awdl_xmit(skb, other) == NETDEV_TX_BUSY)
+		kfree_skb(skb);
+	KUNIT_EXPECT_EQ(test, m->tx_tokens_pending, MT7932_TX_TOKEN_LIMIT);
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->netdev));
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(other));
+	m->awdl.slot_open = false;
+	mt_credit_free(m, 1, 1);
+	KUNIT_EXPECT_FALSE(test, netif_queue_stopped(m->netdev));
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(other));
+out:
+	m->awdl.netdev = NULL;
+	free_netdev(other);
+}
+#endif
+
+static void mt_credit_token_first_test(struct kunit *test)
+{
+	struct mt_link_loss_test *ctx = test->priv;
+	struct mt7932 *m = &ctx->m;
+	u8 packet[40] = {};
+	struct mt7932_event event = { .packet = packet, .length = sizeof(packet) };
+
+	mt_credit_setup(test, m);
+	m->bss_absent = true;
+	m->bss_quota = 1;
+	mt_credit_submit(test, m, ETH_P_PAE, false);
+	KUNIT_EXPECT_EQ(test, m->bss_quota, 0);
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->netdev));
+	mt_credit_free(m, 0, 0);
+	KUNIT_EXPECT_TRUE(test, m->data_live[0]);
+	KUNIT_EXPECT_FALSE(test, m->data_token[0]);
+	m->tx[0].desc[0].control = cpu_to_le32(DONE);
+	mt_data_clean(m);
+	KUNIT_EXPECT_FALSE(test, m->data_live[0]);
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->netdev));
+	spin_lock_bh(&m->response_lock);
+	mt_bss_presence(m, &event);
+	spin_unlock_bh(&m->response_lock);
+	KUNIT_EXPECT_FALSE(test, netif_queue_stopped(m->netdev));
+}
+
+static void mt_credit_late_test(struct kunit *test)
+{
+	struct mt_link_loss_test *ctx = test->priv;
+	struct mt7932 *m = &ctx->m;
+	u8 pkt[12] = {};
+
+	mt_credit_setup(test, m);
+	mt_credit_submit(test, m, ETH_P_IPV6, false);
+	m->connected = false;
+	m->disconnecting = true;
+	netif_stop_queue(m->netdev);
+	/* A truncated TX_FREE must not partially settle even a valid ID. */
+	put_unaligned_le16(sizeof(pkt), pkt);
+	put_unaligned_le16(3, pkt + 2);
+	mt_data_complete(m, pkt, sizeof(pkt));
+	KUNIT_EXPECT_EQ(test, m->tx_tokens_pending, 1U);
+	mt_credit_free(m, 0, 1);
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->netdev));
+	KUNIT_EXPECT_TRUE(test, m->data_live[0]);
+}
+
+static void mt_credit_missing_reset_test(struct kunit *test)
+{
+	struct mt_link_loss_test *ctx = test->priv;
+	struct mt7932 *m = &ctx->m;
+
+	mt_credit_setup(test, m);
+	/* Lose token zero. Other slots keep returning until wrap. */
+	mt_credit_submit(test, m, ETH_P_IP, false);
+	m->tx[0].desc[0].control = cpu_to_le32(DONE);
+	mt_data_clean(m);
+	for (unsigned int i = 1; i < m->tx[0].count; i++) {
+		mt_credit_submit(test, m, ETH_P_IP, true);
+		m->tx[0].desc[i].control = cpu_to_le32(DONE);
+		mt_credit_free(m, i, i);
+	}
+	KUNIT_ASSERT_TRUE(test, netif_queue_stopped(m->netdev));
+	KUNIT_ASSERT_EQ(test, m->tx[0].queued, 0);
+	KUNIT_ASSERT_EQ(test, m->tx_tokens_pending, 1U);
+	m->netdev->watchdog_timeo = 5 * HZ;
+	mt_data_timeout(m->netdev, 0);
+	flush_work(&m->recover_work);
+	KUNIT_EXPECT_EQ(test, ctx->recovered, 0U);
+	m->tx_progress = jiffies - m->netdev->watchdog_timeo - 1;
+	m->idle.filtering = true;
+	mt_data_timeout(m->netdev, 0);
+	m->idle.filtering = false;
+	m->hif_suspended = true;
+	mt_data_timeout(m->netdev, 0);
+	m->hif_suspended = false;
+	m->bss_absent = true;
+	mt_data_timeout(m->netdev, 0);
+	flush_work(&m->recover_work);
+	KUNIT_EXPECT_EQ(test, ctx->recovered, 0U);
+	m->bss_absent = false;
+	mt_data_timeout(m->netdev, 0);
+	mt_data_timeout(m->netdev, 0);
+	flush_work(&m->recover_work);
+	KUNIT_EXPECT_EQ(test, ctx->recovered, 1U);
+	KUNIT_EXPECT_EQ(test, m->tx_tokens_pending, 1U);
+	KUNIT_EXPECT_TRUE(test, m->data_token[0]);
+	m->stopping = true;
+	mt_data_reset(m);
+	mt_credit_free(m, 0, 0);
+	KUNIT_EXPECT_FALSE(test, m->data_ready);
+	KUNIT_EXPECT_FALSE(test, m->data_live[0]);
+	KUNIT_EXPECT_EQ(test, m->tx_tokens_pending, 0U);
+	KUNIT_EXPECT_EQ(test, m->tx_released, 3ULL);
+	KUNIT_EXPECT_TRUE(test, mt_restart_done(m));
+}
+
+/* A long absence with a full window isn't a stall. A real stall still is one. */
+static void mt_credit_absence_test(struct kunit *test)
+{
+	struct mt_link_loss_test *ctx = test->priv;
+	struct mt7932 *m = &ctx->m;
+	u8 packet[40] = {};
+	struct mt7932_event event = { .packet = packet, .length = sizeof(packet) };
+	unsigned long timeo = 5 * HZ;
+
+	mt_credit_setup(test, m);
+	mt_credit_fill(m);
+	mt_credit_submit(test, m, ETH_P_IP, false);
+	KUNIT_ASSERT_TRUE(test, netif_queue_stopped(m->netdev));
+	m->netdev->watchdog_timeo = timeo;
+	/* Full just before an absence that lasted longer than the watchdog's time. */
+	m->bss_absent = true;
+	m->bss_absent_since = jiffies - timeo - 1;
+	m->tx_progress = m->bss_absent_since;
+	spin_lock_bh(&m->response_lock);
+	mt_bss_presence(m, &event);
+	spin_unlock_bh(&m->response_lock);
+	mt_data_timeout(m->netdev, 0);
+	flush_work(&m->recover_work);
+	KUNIT_EXPECT_EQ(test, ctx->recovered, 0U);
+	/* No progress for longer than that, and only half a second of absence in it. */
+	m->bss_absent = true;
+	m->bss_absent_since = jiffies - HZ / 2;
+	m->tx_progress = jiffies - timeo - HZ;
+	spin_lock_bh(&m->response_lock);
+	mt_bss_presence(m, &event);
+	spin_unlock_bh(&m->response_lock);
+	mt_data_timeout(m->netdev, 0);
+	flush_work(&m->recover_work);
+	KUNIT_EXPECT_EQ(test, ctx->recovered, 1U);
+	KUNIT_EXPECT_TRUE(test, mt_restart_done(m));
+}
+
+static void mt_credit_wrap_test(struct kunit *test)
+{
+	struct mt_link_loss_test *ctx = test->priv;
+	struct mt7932 *m = &ctx->m;
+	unsigned int i;
+
+	mt_credit_setup(test, m);
+	for (i = 0; i < 4096; i++) {
+		unsigned int slot = i % m->tx[0].count;
+
+		mt_credit_submit(test, m, ETH_P_IP, false);
+		if (i & 1)
+			mt_credit_free(m, slot, slot);
+		m->tx[0].desc[slot].control = cpu_to_le32(DONE);
+		mt_data_clean(m);
+		if (!(i & 1))
+			mt_credit_free(m, slot, slot);
+		KUNIT_ASSERT_FALSE(test, netif_queue_stopped(m->netdev));
+		KUNIT_ASSERT_FALSE(test, m->data_live[slot]);
+	}
+	KUNIT_EXPECT_EQ(test, m->tx_tokens_pending, 0U);
+	KUNIT_EXPECT_EQ(test, m->tx_released, 4096ULL);
+}
+
 static struct kunit_case mt_link_loss_test_cases[] = {
+	KUNIT_CASE(mt_credit_window_test),
+#if IS_ENABLED(CONFIG_MT7932_AWDL_KUNIT_TEST)
+	KUNIT_CASE(mt_credit_mixed_test),
+#endif
+	KUNIT_CASE(mt_credit_token_first_test),
+	KUNIT_CASE(mt_credit_late_test),
+	KUNIT_CASE(mt_credit_missing_reset_test),
+	KUNIT_CASE(mt_credit_absence_test),
+	KUNIT_CASE(mt_credit_wrap_test),
 	KUNIT_CASE(mt_beacon_loss_span_test),
 	KUNIT_CASE(mt_beacon_timeout_ends_connection_test),
 	KUNIT_CASE(mt_beacon_timeout_recent_rx_test),

@@ -407,7 +407,6 @@ struct nvkm_sec2 {{
 
 static int g_warn_count;
 static int g_sec2_send_ret;
-static int g_inth_blocked;
 
 #define WARN_ON(cond) ({{ bool __c = !!(cond); if (__c) g_warn_count++; __c; }})
 #define nvkm_msec(dev, ms, cond) do {{ (void)(dev); (void)(ms); cond; }} while (0)
@@ -441,7 +440,6 @@ static int nvkm_falcon_cmdq_send(struct nvkm_falcon_cmdq *q,
 static void nvkm_inth_block(int *inth)
 {{
 	(void)inth;
-	g_inth_blocked++;
 }}
 
 static void nvkm_falcon_cmdq_fini(struct nvkm_falcon_cmdq *q)
@@ -692,8 +690,6 @@ struct vm_fault {{
 static int g_reserve_notify_calls;
 static int g_fault_reserved_calls;
 static int g_dummy_page_calls;
-static int g_lru_del_calls;
-static int g_lru_add_calls;
 
 static vm_fault_t ttm_bo_vm_reserve(struct ttm_buffer_object *bo, struct vm_fault *vmf)
 {{
@@ -737,13 +733,11 @@ static vm_fault_t nouveau_ttm_fault_reserve_notify(struct ttm_buffer_object *bo)
 static void nouveau_bo_del_io_reserve_lru(struct ttm_buffer_object *bo)
 {{
 	assert(!bo->base.dev->unplugged);
-	g_lru_del_calls++;
 }}
 
 static void nouveau_bo_add_io_reserve_lru(struct ttm_buffer_object *bo)
 {{
 	assert(!bo->base.dev->unplugged);
-	g_lru_add_calls++;
 }}
 
 static vm_fault_t ttm_bo_vm_fault_reserved(struct vm_fault *vmf, pgprot_t prot,
@@ -812,7 +806,6 @@ static int drm_gem_ttm_mmap(struct drm_gem_object *gem,
 
 static int g_intr_unarm_calls;
 static int g_intr_rearm_calls;
-static int g_intr_block_calls;
 static int g_intr_warn_once_calls;
 static int g_inth_handler_calls;
 static u32 g_intr_pending_val;
@@ -841,7 +834,6 @@ static void nvkm_intr_block_locked(struct nvkm_intr *intr, int leaf, u32 mask)
 	(void)intr;
 	(void)leaf;
 	(void)mask;
-	g_intr_block_calls++;
 }}
 
 static bool mock_intr_pending(struct nvkm_intr *intr)

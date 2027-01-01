@@ -23,6 +23,7 @@
 		compatible = "apple,t6000-clpc", "apple,clpc";
 		apple,smc = <&smc>;
 		apple,power-key-id = "PHPC";
+		apple,low-power-gpu-cap;
 	};
 
 	icestorm_e0_opp: opp-table-e0 {

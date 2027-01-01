@@ -50,6 +50,7 @@ struct apple_dart {
 	void *regs;
 	unsigned int num_streams, sleep_writers;
 	bool managed_sids, sleep_closed, commands_gated, cio_active, cio_sleep, full_errors;
+	bool gl2_unmediated;
 	int managed_lock, lock;
 	const struct apple_dart_hw *hw;
 	struct apple_dart_cio *cio;
@@ -189,6 +190,8 @@ int main(void)
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(slices); i++) {
 		reset_owner(slices[i], i % 2);
+		/* Exercise both hardware layouts with and without GL2 mediation. */
+		dart.gl2_unmediated = i >= 2;
 		for (unsigned int cycle = 0; cycle < 3; cycle++) {
 			assert(!apple_dart_cio_prepare(&state) &&
 			       provider.refs == 1 && dart.cio_active);
@@ -204,6 +207,8 @@ int main(void)
 			assert(!dart.commands_gated && !dart.sleep_closed);
 			assert(gapf.value == (BIT(1) | BIT(4) | BIT(7)));
 			check_restored(&state.saved);
+			assert(dart.gl2_unmediated ? (raw_writes && !med_writes) :
+						     (med_writes && !raw_writes));
 			unsigned int before = writes;
 
 			assert(!apple_dart_cio_on(&state) && writes == before);

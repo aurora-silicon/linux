@@ -15,6 +15,8 @@ What it shows:
 - when the render job goes to another VM, no live view of that VM reaches a byte another VM
   wrote, PB blocks added by growth included, and the previous VM's views are gone first;
 - the same VM again, and a target regrowth of the same VM, clear nothing;
+- the first binding and first kick each check the pool. Later remaps require
+  one pre-kick walk, even with a matching key. Failed walks prove nothing;
 - the client view of the command graph is read-only;
 - the compute pool's scratch blocks are cleared when another VM is given them, also when a
   replacement pool retains the old scratch objects, and not for the same VM;
@@ -40,6 +42,7 @@ POOL = G18 + 'buffer/pool.rs'
 POOL_APP = G18 + 'buffer/pool_application.rs'
 POOL_SHARED = G18 + 'buffer/pool_shared_compute.rs'
 SESSION = G18 + 'boot/session.rs'
+APPLICATION = G18 + 'initdata/application.rs'
 COMPUTE = G18 + 'initdata/application_compute.rs'
 BASE = 'c5e25e0925351'
 
@@ -187,7 +190,7 @@ mod assembly {
 mod regs { pub fn initialize_g18_deflake(_: &mut [u8], _: u32, _: u32) -> Option<()> { Some(()) } }
 #[derive(Clone, Copy)] struct Frame { generation: u32 }
 impl Frame { fn new(generation: u32) -> Option<Self> { (generation != 0).then_some(Frame { generation }) } }
-#[derive(Clone, Copy)] struct WalkKey;
+#[derive(Clone, Copy, PartialEq, Eq)] struct WalkKey(u64);
 struct Program { vm: mmu::Vm }
 impl Program {
     fn matches_vm(&self, vm: &mmu::Vm) -> bool { self.vm.id == vm.id }
@@ -267,8 +270,15 @@ impl G18UmaPoolMemory {
         }
         self.process_aliases = aliases; Ok(())
     }
-    fn audit_render_mappings(&self, _: &mmu::Uat, _: &mmu::Vm) -> Result<usize> { Ok(0) }
+    fn audit_render_mappings(&self, _: &mmu::Uat, _: &mmu::Vm) -> Result<usize> {
+        WALKS.with(|n| n.set(n.get() + 1));
+        if FAIL_WALK.with(|f| f.get()) { Err(EFAULT) } else { Ok(1) }
+    }
 @@POOL@@
+}
+thread_local! {
+    static WALKS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    static FAIL_WALK: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
 /// Kernel-only addresses: kept by design (they name the PB's and pool's own objects).
@@ -325,7 +335,7 @@ fn render(target: usize) -> G18ApplicationRender {
 fn frame(job: &mut ApplicationJob, pool: &mut G18UmaPoolMemory, uat: &mmu::Uat, vm: u64, target: usize) {
     let vm = mmu::Vm { id: vm };
     job.prepare(&AsahiDrmDevice, uat, &vm, &render(target)).unwrap();
-    if job.pool_aliases.is_empty() { job.pool_aliases = pool.application_aliases(uat, &vm).unwrap(); }
+    if job.pool_aliases.is_empty() { @@MAP@@ }
     exposed(vm.id, "render hand-over");
     LIVE.with(|l| for m in l.borrow().iter() {
         if m.vm == vm.id && (m.addr == va::GRAPHICS_JOB_LOW) {
@@ -337,6 +347,7 @@ fn frame(job: &mut ApplicationJob, pool: &mut G18UmaPoolMemory, uat: &mmu::Uat, 
 }
 
 fn main() {
+    @@WALK_TEST@@
     let uat = mmu::Uat { lower: mmu::Vm { id: 0 } };
     let mut job = new_job();
     let mut pool = G18UmaPoolMemory::model(true, 0, 3);
@@ -380,6 +391,65 @@ fn main() {
 '''
 
 
+WALK_MODEL = r'''
+// Exercise the production decision to walk and when its result becomes reusable.
+// Model the epoch directly so a remap can deliberately leave the key unchanged.
+thread_local! {
+    static KEY: std::cell::Cell<Option<WalkKey>> = std::cell::Cell::new(Some(WalkKey(1)));
+}
+impl G18GraphicsJob { fn vm(&self) -> &mmu::Vm { &self.program.vm } }
+impl ApplicationJob {
+    fn frame(&self) -> Frame { Frame::new(self.generation).unwrap() }
+    fn walk_key(&self, _: &mmu::Uat) -> Option<WalkKey> { KEY.with(|k| k.get()) }
+    fn audit(&self, _: &AsahiDrmDevice, _: &mmu::Uat, _: &(), _: &(), pages: usize, walk: bool) -> Result {
+        assert_eq!(pages, usize::from(walk));
+        Ok(())
+    }
+}
+struct Firmware<'a> { uat: &'a mmu::Uat, uma_pool: &'a mut G18UmaPoolMemory }
+impl Firmware<'_> {
+    @@MAP_POOL@@
+    fn check(&self, job: &mut ApplicationJob) -> Result {
+        let (dev, pb, uma) = (&AsahiDrmDevice, (), ());
+        @@AUDIT@@
+        Ok(())
+    }
+}
+fn test_walks() {
+    let uat = mmu::Uat { lower: mmu::Vm { id: 0 } };
+    let mut pool = G18UmaPoolMemory::model(true, 0, 3);
+    let mut fw = Firmware { uat: &uat, uma_pool: &mut pool };
+    let mut job = new_job();
+    job.generation = 1;
+    let walks = || WALKS.with(|n| n.replace(0));
+    FAIL_WALK.with(|f| f.set(true));
+    assert_eq!(fw.map_application_pool(&mut job), Err(EFAULT));
+    assert!(job.pool_aliases.is_empty() && walks() == 1);
+    FAIL_WALK.with(|f| f.set(false));
+    fw.map_application_pool(&mut job).unwrap();
+    assert_eq!(walks(), 1, "first binding");
+    fw.check(&mut job).unwrap();
+    assert_eq!(walks(), 1, "first kick");
+    job.generation += 1;
+    fw.check(&mut job).unwrap();
+    assert_eq!(walks(), 0, "unchanged aliases");
+    job.pool_aliases.clear();
+    fw.map_application_pool(&mut job).unwrap();
+    assert_eq!(walks(), 0, "no duplicate walk during remap");
+    FAIL_WALK.with(|f| f.set(true));
+    assert_eq!(fw.check(&mut job), Err(EFAULT));
+    assert!(job.walked.is_none() && walks() == 1);
+    FAIL_WALK.with(|f| f.set(false));
+    for key in [Some(WalkKey(1)), Some(WalkKey(2)), None, None] {
+        KEY.with(|k| k.set(key));
+        fw.check(&mut job).unwrap();
+        assert_eq!(walks(), 1, "retry, changed epoch or unavailable key");
+    }
+    println!("PASS render pool walks before binding and publication, remap, retry and cache reuse");
+}
+'''
+
+
 def build(read):
     prepare_src = read(PREPARE)
     pb_src = read(PB)
@@ -388,11 +458,22 @@ def build(read):
     prepare = item(prepare_src, 'pub(crate) fn prepare(')
     pb = (item(pb_src, 'pub(crate) fn application_aliases(&mut self, vm: &mmu::Vm)') + '\n'
           + item(pb_src, 'pub(crate) fn clear_client_data(', optional=True))
-    pool = (item(read(POOL_APP), 'pub(crate) fn application_aliases(&mut self, uat') + '\n'
+    pool = (item(read(POOL_APP), 'pub(crate) fn application_aliases(') + '\n'
             + item(pool_src, 'pub(crate) fn compute_application_aliases(') + '\n'
             + item(pool_src, 'fn clear_scratch_for(', optional=True) + '\n'
             + item(read(POOL_SHARED), 'pub(crate) fn replacement_shared_compute('))
-    return (MODEL.replace('@@JOB@@', job).replace('@@PREPARE@@', prepare)
+    app = read(APPLICATION)
+    mapping = item(app, 'pub(crate) fn map_application_pool(', optional=True)
+    if mapping:
+        audit = item(app, 'pub(crate) fn audit_application(')
+        decision = audit[audit.index('let key=job.walk_key('):audit.index('if frame.generation==1 {')]
+        model = MODEL + WALK_MODEL.replace('@@MAP_POOL@@', mapping).replace('@@AUDIT@@', decision)
+        alias = 'Firmware { uat, uma_pool: pool }.map_application_pool(job).unwrap();'
+    else:  # Historical mutant before the hand-over fix.
+        model = MODEL
+        alias = 'job.pool_aliases = pool.application_aliases(uat, &vm).unwrap();'
+    return (model.replace('@@MAP@@', alias).replace('@@WALK_TEST@@', 'test_walks();' if mapping else '')
+            .replace('@@JOB@@', job).replace('@@PREPARE@@', prepare)
             .replace('@@PB@@', pb).replace('@@POOL@@', pool))
 
 
@@ -404,6 +485,10 @@ def sub(old, new):
 
 
 MUTATIONS = {
+    'remap-keeps-proof': sub('job.walked = None;', ''),
+    'first-binding-unchecked': sub('if job.frame().generation == 1 {', 'if false {'),
+    'walk-every-alias': sub('if job.frame().generation == 1 {', 'if true {'),
+    'reuse-unavailable-key': sub('key.is_none() || key!=job.walked', 'key!=job.walked'),
     'pb-clear-dropped': sub('if new_client && self.generation!=0 {self.job.parameter_buffer.clear_client_data()?;}', ''),
     'pb-clear-every-remap': sub('if new_client && self.generation!=0 {', 'if self.generation!=0 {'),
     'pb-grown-blocks-kept': sub('for block in self.blocks.iter_mut() {\n            clear(block)', 'for block in self.blocks.iter_mut().take(2) {\n            clear(block)'),
@@ -421,7 +506,9 @@ def source_checks(read):
     prepare = item(read(PREPARE), 'pub(crate) fn prepare(')
     assert prepare.index('if !self.retired {return Err(EBUSY);}') < prepare.index('clear_client_data'), 'prepare: retired first'
     submit = item(read(SESSION), 'fn submit_application(')
-    assert submit.index('job.prepare(') < submit.index('.application_aliases(vm)'), 'session: pool aliased after prepare'
+    assert (submit.index('job.prepare(') < submit.index('.map_application_pool(job)')
+            < submit.index('.publish_application_records(') < submit.index('.audit_application(')
+            < submit.index('job.publish(')), 'session: remap before binding, audit before publication'
     attempt = item(read(COMPUTE), 'fn prepare_application_compute_attempt(')
     retired = attempt.index('if !job.retired')
     dropped = attempt.index('job.aliases.clear();')

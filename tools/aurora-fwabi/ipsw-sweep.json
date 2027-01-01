@@ -1264,6 +1264,17 @@
   },
   {
    "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6020_26B123",
+   "value": "0xc600702e",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
     "22G74"
    ],
    "file": "drivers/media/platform/apple/ave/ave.h",

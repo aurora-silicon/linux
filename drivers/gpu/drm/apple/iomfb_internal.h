@@ -117,6 +117,7 @@ void dcp_ack(struct apple_dcp *dcp, enum dcp_context_id context);
 /* The user may own drm_display_mode, so we need to search for our copy */
 bool lookup_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode,
 		 struct dcp_display_mode *out);
+bool dcp_mode_multi_pipe(struct apple_dcp *dcp, const struct drm_display_mode *mode);
 
 /* One line for an external display's link, sink and mode, after a mode set. */
 void dcp_link_report(struct apple_dcp *dcp, const struct drm_display_mode *mode);
@@ -125,6 +126,14 @@ u8 dcp_crtc_eotf(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		 struct drm_atomic_commit *commit);
 int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		       struct drm_atomic_commit *commit);
+#if IS_ENABLED(CONFIG_KUNIT)
+int dcp_hdr_send(struct apple_epic_service *service,
+		 const void *msg, size_t msg_len, void *reply, size_t reply_len,
+		 u32 *retcode, size_t *received);
+#endif
+int dcp_hdr_metadata_set(struct apple_dcp *dcp, const struct hdr_output_metadata *hdr,
+			 bool stop_on_loss);
+int dcp_hdr_infoframe_stop(struct apple_dcp *dcp, bool modeset);
 void dcp_hdr_metadata_forget(struct apple_dcp *dcp);
 void dcp_hdr_metadata_replay(struct apple_dcp *dcp);
 void dcp_hdr_service_bind(struct apple_epic_service *service);

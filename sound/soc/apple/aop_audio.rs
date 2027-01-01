@@ -577,7 +577,7 @@ struct SndSocAopData {
     pstate_cookie: Atomic<u32>,
     fwnode: ARef<FwNode>,
     hwdata: &'static SndSocAopHwConfig,
-    /// Array captures open now (each holds the 'pwrd' state it set at open).
+    /// Array captures open now.
     open_streams: Atomic<u32>,
     /// PCM 0's single capture substream has a cyclic transfer paused for resume.
     dma_paused: AtomicFlag,
@@ -590,9 +590,9 @@ struct SndSocAopData {
     /// The `'pw1 '` request before the sleep failed: the array may still run,
     /// so `resume_work` confirms its stop before giving up the indicator.
     stop_unconfirmed: AtomicFlag,
-    /// The open capture was refused by the display: it stays set up without
-    /// any firmware power request, trigger START refuses it, and each prepare
-    /// asks the display again.
+    /// The display has not admitted the open capture: not prepared yet, or
+    /// refused. The microphones stay off, trigger START refuses it, and each
+    /// prepare asks the display.
     deferred: AtomicFlag,
     /// Runs the array again after a system sleep, once the panel is back.
     #[pin]
@@ -902,9 +902,9 @@ impl SndSocAopData {
         self.indicator_held.store(false, Release);
     }
 
-    /// Re-gates an open array capture whose display indicator was refused at
-    /// open (`deferred`) or invalidated by a system sleep (`regate`). Caller
-    /// must hold `self.power`.
+    /// Admits an open array capture that the display has not admitted yet
+    /// (`deferred`) or whose indicator was invalidated by a system sleep
+    /// (`regate`). Caller must hold `self.power`.
     fn regate_locked(&self) -> Result<()> {
         let regating = self.regate.load(Acquire);
         if !regating && !self.deferred.load(Acquire) {
@@ -1084,32 +1084,22 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
     }
     data.regate.store(false, Relaxed);
     data.stop_unconfirmed.store(false, Relaxed);
-    // The array's microphones are not powered before the panel shows its
-    // indicator. A refusal still opens the PCM: a client that opens it while
-    // the panel is off keeps the device, trigger START refuses it, and
-    // prepare asks the display again.
-    let admitted = match data.indicator_on() {
-        Ok(()) => true,
-        Err(e) if e == EPERM || e == EBUSY => false,
-        Err(e) => return e.to_errno(),
-    };
-    data.deferred.store(!admitted, Relaxed);
+    // Opening the PCM records nothing: sound servers do it at every login just
+    // to read its formats. Prepare asks the display for the indicator, and
+    // only then powers the microphones; trigger START refuses until it did.
+    data.deferred.store(true, Relaxed);
     // 'pw1 ' powers the array's DMA path, not its microphones (those need
     // 'pwrd'): the host channel and its buffer must not be touched before it.
     if let Err(e) = data.set_audio_power(POWER_STATE_IDLE, 0) {
         dev_err!(data.dev, "Unable to enter 'pw1 ' state");
         data.deferred.store(false, Relaxed);
-        data.indicator_off();
         return e.to_errno();
     }
-    // ALSA does not call close after a failed open: unwind 'pw1 ' after any DMA release,
-    // and the indicator once the firmware confirmed the array is off.
+    // ALSA does not call close after a failed open: unwind 'pw1 ' after any DMA release.
     let power = ScopeGuard::new(|| {
         data.deferred.store(false, Relaxed);
         if data.set_audio_power(POWER_STATE_OFF, 0).is_err() {
             dev_err!(data.dev, "Unable to restore 'idle' power state");
-        } else {
-            data.indicator_off();
         }
     });
     let mut hwparams = bindings::snd_pcm_hardware {
@@ -1180,24 +1170,15 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
         return ret;
     }
     channel.dismiss();
-    if admitted {
-        if let Err(e) = data.set_audio_power(POWER_STATE_ON, 1) {
-            dev_err!(data.dev, "Unable to power mic on");
-            // The ALSA core will not call close after a failed open. Unwind the
-            // accepted host channel even when firmware's power result is uncertain.
-            unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
-            return e.to_errno();
-        }
-    }
     power.dismiss();
     data.open_streams.fetch_add(1, Relaxed);
     0
 }
 
-/// A capture the display refused at open (`deferred`) or whose indicator was
-/// invalidated by a system sleep (`regate`) re-gates here: the indicator first,
-/// then `'pwrd'`. Another refusal is not an error: trigger START refuses the
-/// stream.
+/// A capture the display has not admitted yet (`deferred`) or whose indicator
+/// was invalidated by a system sleep (`regate`) is admitted here: the indicator
+/// first, then `'pwrd'`. A refusal is not an error: trigger START refuses the
+/// stream, and the next prepare asks again.
 unsafe extern "C" fn aop_pcm_prepare(substream: *mut bindings::snd_pcm_substream) -> i32 {
     let ret = unsafe { aop_pcm_discard_pause(substream) };
     if ret < 0 {

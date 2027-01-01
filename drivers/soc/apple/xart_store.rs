@@ -154,6 +154,7 @@ pub(crate) struct Store<I: XartIo = shim::StoreFile> {
     base: u64,
     slots: KVec<Slot>,
     revision: u64,
+    revision_at_load: u64,
     writes_enabled: bool,
     valid_records: usize,
     malformed_records: usize,
@@ -274,6 +275,7 @@ impl<I: XartIo> Store<I> {
             base,
             slots,
             revision: 0,
+            revision_at_load: 0,
             // Discovery is always read-only. Do not arm even repair writes
             // until the required root records have validated.
             writes_enabled: false,
@@ -299,6 +301,7 @@ impl<I: XartIo> Store<I> {
         if arm_writes {
             store.repair_disk()?;
         }
+        store.revision_at_load = store.revision;
         Ok(store)
     }
 
@@ -664,6 +667,16 @@ impl<I: XartIo> Store<I> {
     /// Entries in the guard's list at load, or `None` without a guarded list.
     pub(crate) fn guard_listed_at_load(&self) -> Option<u64> {
         self.guard.as_ref().and_then(|guard| guard.listed_at_load())
+    }
+
+    /// Store's max revision now, or `None` when writes are disabled.
+    pub(crate) fn revision_now(&self) -> Option<u64> {
+        self.writes_enabled.then_some(self.revision)
+    }
+
+    /// Store's max revision at load, or `None` when writes are disabled.
+    pub(crate) fn revision_at_load(&self) -> Option<u64> {
+        self.writes_enabled.then_some(self.revision_at_load)
     }
 
     /// The guard's effective level and whether its list was loaded, or
@@ -1183,5 +1196,29 @@ mod tests {
             Store::open_resolved(disk, &FixedExtentResolver(0), false, 8).err(),
             Some(EINVAL)
         );
+    }
+
+    #[test]
+    fn test_revision_accessors_track_load_vs_writes_and_readonly() {
+        let key = Key::new(3, [0x88; 16]);
+        let disk = seeded_disk(key, b"rev-init").unwrap();
+
+        let ro = Store::open_file(disk.clone(), false, 0).unwrap();
+        assert_eq!(ro.revision_at_load(), None);
+        assert_eq!(ro.revision_now(), None);
+
+        let mut rw = Store::open_file(disk.clone(), true, 0).unwrap();
+        let initial = rw.revision_at_load().unwrap();
+        assert_eq!(rw.revision_now(), Some(initial));
+
+        // Writing advances revision_now without altering revision_at_load.
+        assert!(rw.write(&key, b"rev-updated").is_ok());
+        assert_eq!(rw.revision_at_load(), Some(initial));
+        assert_eq!(rw.revision_now(), Some(initial + 1));
+
+        // Reopening observes the persisted revision at load.
+        let reopened = Store::open_file(disk.snapshot_durable().unwrap(), true, 0).unwrap();
+        assert_eq!(reopened.revision_at_load(), Some(initial + 1));
+        assert_eq!(reopened.revision_now(), Some(initial + 1));
     }
 }

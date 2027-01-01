@@ -29,8 +29,38 @@ macro_rules! pr_err{($($t:tt)*)=>{()};}macro_rules! mod_pr_debug{($($t:tt)*)=>{(
 struct MutexBackend;struct Mutex<T>(StdMutex<T>);impl<T>Mutex<T>{fn new(v:T)->Self{Self(StdMutex::new(v))}fn lock(&self)->Guard<'_,T,MutexBackend>{Guard(self.0.lock().unwrap(),std::marker::PhantomData)}}
 struct Guard<'a,T,M>(std::sync::MutexGuard<'a,T>,std::marker::PhantomData<M>);impl<T,M>Deref for Guard<'_,T,M>{type Target=T;fn deref(&self)->&T{&self.0}}impl<T,M>DerefMut for Guard<'_,T,M>{fn deref_mut(&mut self)->&mut T{&mut self.0}}
 struct Monotonic;struct Delta;impl Delta{fn from_millis(n:u64)->u64{n}}struct Instant<T>{n:std::cell::Cell<u64>,p:std::marker::PhantomData<T>}impl<T>Instant<T>{fn now()->Self{Self{n:std::cell::Cell::new(0),p:std::marker::PhantomData}}fn elapsed(&self)->u64{let n=self.n.get();self.n.set(n+1);n}}
-mod pgtable{pub fn clean_poc(p:*const u8,n:usize){super::CLEANS.lock().unwrap().push((p as usize,n));super::BARRIERS.fetch_add(1,super::Ordering::Relaxed);}pub fn poc_barrier(){super::BARRIERS.fetch_add(1,super::Ordering::Relaxed);}}
-mod mem{pub fn sync(){super::BARRIERS.fetch_add(1,super::Ordering::Relaxed);}pub fn tlbi_asid(_:u8){}}
+struct Region { base: PhysicalAddr }
+static GL2: StdAtomicBool = StdAtomicBool::new(false);
+static REJECT: StdAtomicBool = StdAtomicBool::new(false);
+static DRAINS: AtomicUsize = AtomicUsize::new(0);
+static UNTYPES: AtomicUsize = AtomicUsize::new(0);
+fn gl2_active() -> bool { GL2.load(Ordering::Relaxed) }
+fn gl2_untype_pt(pa: PhysicalAddr) -> Result {
+    assert_eq!(pa, 0x804000000);
+    assert_eq!(ROOT_FREES.load(Ordering::Relaxed), 0);
+    UNTYPES.fetch_add(1, Ordering::Relaxed);
+    if REJECT.load(Ordering::Relaxed) { Err(EIO) } else { Ok(()) }
+}
+mod pgtable {
+    use super::*;
+    pub(super) use super::gl2_active;
+    pub fn gl2_set_ttb(base: PhysicalAddr, slot: u32, low: u64, high: u64, clean: bool) -> Result {
+        assert_eq!((base, slot, low, high), (0x880000000, 4, 0x804000001, 0x900000001));
+        assert!(clean);
+        if REJECT.load(Ordering::Relaxed) { Err(EIO) } else { Ok(()) }
+    }
+    pub fn clean_poc(p:*const u8,n:usize){super::CLEANS.lock().unwrap().push((p as usize,n));super::BARRIERS.fetch_add(1,super::Ordering::Relaxed);}pub fn poc_barrier(){super::BARRIERS.fetch_add(1,super::Ordering::Relaxed);}}
+mod mem{pub fn sync(){super::BARRIERS.fetch_add(1,super::Ordering::Relaxed);}pub fn tlbi_asid(_:u8){}
+    pub fn tlbi_drain_gl2() {
+        use super::*;
+        if gl2_active() {
+            assert_eq!(LEAF_CLEARS.load(Ordering::Relaxed), 1);
+            assert_eq!(MUTATIONS.load(Ordering::Relaxed), 1);
+            assert_eq!(NODE_DROPS.load(Ordering::Relaxed), 0);
+            DRAINS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 #[derive(Clone,Copy,PartialEq,Eq)]enum UatFirmware{Handoff,PublishedRoots}
 struct Handoff{lock_ap:AtomicU8,lock_fw:AtomicU8,turn:AtomicU32,cur_slot:AtomicU32}impl Handoff{fn new()->Self{Self{lock_ap:AtomicU8::new(0),lock_fw:AtomicU8::new(0),turn:AtomicU32::new(0),cur_slot:AtomicU32::new(0xffff)}}
 '''
@@ -40,11 +70,11 @@ handoff='\n'.join(body(mm,m) for m in ['fn lock(&self) {\n        self.lock_ap',
 mid=r'''
 }
 struct Quirks{handoff_lock:bool,clean_tables:bool}
-struct SlotTTBS{ttb0:AtomicU64,ttb1:AtomicU64}struct UatShared{handoff:Handoff,ttbs:[SlotTTBS;64],map_kernel_to_user:bool,user_upper:Option<UatPageTable>,kernel_ttb1:u64,binding_generations:[u64;64],binding_published:[bool;64],owned_user_roots:[u64;64],clean_poc:bool,quirks:Quirks}
+struct SlotTTBS{ttb0:AtomicU64,ttb1:AtomicU64}struct UatShared{ttbs_rgn:Region,handoff:Handoff,ttbs:[SlotTTBS;64],map_kernel_to_user:bool,user_upper:Option<UatPageTable>,kernel_ttb1:u64,binding_generations:[u64;64],binding_published:[bool;64],owned_user_roots:[u64;64],clean_poc:bool,quirks:Quirks}
 impl UatShared{fn handoff(&self)->&Handoff{&self.handoff}fn ttbs(&self)->&[SlotTTBS;64]{&self.ttbs}}
 struct UatInner{firmware:UatFirmware,m4_adopted:bool,clean_poc:bool,failed:AtomicBool,asc_stopped:AtomicBool,shared:Mutex<UatShared>}
 '''
-mid=mid.replace('impl UatShared{','impl UatShared{'+''.join(body(mm,m) for m in ['fn handoff_lock(', 'fn handoff_unlock(', 'fn publish_slot(', 'fn application_upper(']))
+mid=mid.replace('impl UatShared{','impl UatShared{'+''.join(body(mm,m) for m in ['fn handoff_lock(', 'fn handoff_unlock(', 'fn publish_slot(', 'fn write_ttb_slot(', 'fn application_upper(']))
 raii='#[path="'+str(ROOT/'drivers/gpu/drm/asahi/mmu/ppl.rs')+'"]mod ppl;\n'+'\n'.join(body(mm,m) for m in [
  'struct M4Transport<', 'impl ppl::Memory for M4Transport', 'enum HandoffGuard<',
  'impl HandoffGuard<', 'impl Drop for HandoffGuard<'
@@ -52,7 +82,7 @@ raii='#[path="'+str(ROOT/'drivers/gpu/drm/asahi/mmu/ppl.rs')+'"]mod ppl;\n'+'\n'
 inner='impl UatInner{\n'+'\n'.join(body(mm,m) for m in ['fn is_asc_stopped(', 'fn lock(&self) -> Guard', 'fn check_m4(', 'fn lock_handoff(', 'fn lock_m4_upper('])+'\n}\n'
 models=r'''
 fn uat(m4:bool,firmware:UatFirmware)->Rc<UatInner>{uat_with(m4,firmware,false,false)}
-fn uat_with(m4:bool,firmware:UatFirmware,clean_poc:bool,clean_tables:bool)->Rc<UatInner>{Rc::new(UatInner{firmware,m4_adopted:m4,clean_poc,failed:AtomicBool::new(false),asc_stopped:AtomicBool::new(false),shared:Mutex::new(UatShared{handoff:Handoff::new(),ttbs:std::array::from_fn(|_|SlotTTBS{ttb0:AtomicU64::new(0),ttb1:AtomicU64::new(0)}),map_kernel_to_user:!m4,user_upper:m4.then(||UatPageTable{retained:true,ttb_owned:true,ttb:0x900000000,va_range:0..0x4000}),kernel_ttb1:0x800000000,binding_generations:[0;64],binding_published:[false;64],owned_user_roots:[0;64],clean_poc,quirks:Quirks{handoff_lock:true,clean_tables}})})}
+fn uat_with(m4:bool,firmware:UatFirmware,clean_poc:bool,clean_tables:bool)->Rc<UatInner>{Rc::new(UatInner{firmware,m4_adopted:m4,clean_poc,failed:AtomicBool::new(false),asc_stopped:AtomicBool::new(false),shared:Mutex::new(UatShared{ttbs_rgn:Region{base:0x880000000},handoff:Handoff::new(),ttbs:std::array::from_fn(|_|SlotTTBS{ttb0:AtomicU64::new(0),ttb1:AtomicU64::new(0)}),map_kernel_to_user:!m4,user_upper:m4.then(||UatPageTable{retained:true,ttb_owned:true,ttb:0x900000000,va_range:0..0x4000}),kernel_ttb1:0x800000000,binding_generations:[0;64],binding_published:[false;64],owned_user_roots:[0;64],clean_poc,quirks:Quirks{handoff_lock:true,clean_tables}})})}
 #[derive(Clone,Copy)]struct Prot{cached:bool,gpu_cached:bool}impl Prot{fn is_cached_noncoherent(&self)->bool{self.cached}fn is_gpu_cached(&self)->bool{self.gpu_cached}}
 struct Mutation;impl Drop for Mutation{fn drop(&mut self){MUTATIONS.fetch_sub(1,Ordering::Relaxed);}}
 struct MapTable{fail:bool}impl MapTable{fn unmap_pages(&mut self,_r:Range<u64>)->Result{LEAF_CLEARS.fetch_add(1,Ordering::Relaxed);if self.fail{Err(EIO)}else{Ok(())}}
@@ -90,7 +120,17 @@ struct VmInner{id:u64,binding:Rc<Mutex<VmBinding>>,uat_inner:Rc<UatInner>,page_t
 impl VmInner{fn ttb(&self)->u64{self.page_table.ttb}}
 '''+body(mm,'impl Drop for VmInner {')
 main=r'''
-fn reset(){TRIP_LOAD.store(0,Ordering::Relaxed);FAIL_FWCTL.store(false,Ordering::Relaxed);FAIL_DOWNGRADE.store(false,Ordering::Relaxed);CLEANS.lock().unwrap().clear();for c in [&NODE_DROPS,&MUTATIONS,&ROOT_FREES,&TREE_FREES,&FWCTL,&LEAF_CLEARS,&DOWNGRADES,&BARRIERS]{c.store(0,Ordering::Relaxed);}}
+fn reset() {
+    TRIP_LOAD.store(0, Ordering::Relaxed);
+    FAIL_FWCTL.store(false, Ordering::Relaxed);
+    FAIL_DOWNGRADE.store(false, Ordering::Relaxed);
+    REJECT.store(false, Ordering::Relaxed);
+    CLEANS.lock().unwrap().clear();
+    for c in [&NODE_DROPS, &MUTATIONS, &ROOT_FREES, &TREE_FREES, &FWCTL, &LEAF_CLEARS,
+              &DOWNGRADES, &BARRIERS, &DRAINS, &UNTYPES] {
+        c.store(0, Ordering::Relaxed);
+    }
+}
 fn mapping(u:Rc<UatInner>,cached:bool,fail_unmap:bool)->(KernelMapping,Rc<PinBo>){mapping_with(u,Prot{cached,gpu_cached:false},fail_unmap)}
 fn mapping_with(u:Rc<UatInner>,prot:Prot,fail_unmap:bool)->(KernelMapping,Rc<PinBo>){let bo=Rc::new(PinBo);let n=Node{va:0xfffffc2000000000,inner:KernelMappingInner{owner:Rc::new(Owner(RefCell::new(OwnerState{dev:(),is_kernel:true,page_table:MapTable{fail:fail_unmap},uat_inner:u.clone()}))),uat_inner:u,prot,mapped_size:0x4000,_bo:bo.clone(),private:None}};(KernelMapping(ManuallyDrop::new(n)),bo)}
 fn mapping_tests(){
@@ -111,6 +151,37 @@ fn fail_stop_race_tests(){
  reset();let u=uat(true,UatFirmware::Handoff);TRIP_LOAD.store(2,Ordering::Relaxed);let(m,bo)=mapping(u.clone(),false,false);drop(m);assert_eq!(NODE_DROPS.load(Ordering::Relaxed),0);assert_eq!(LEAF_CLEARS.load(Ordering::Relaxed),0);assert_eq!(Rc::strong_count(&bo),2);assert!(u.failed.load(Ordering::Acquire));assert_eq!(u.shared.lock().handoff.lock_ap.load(Ordering::Relaxed),0);
  // bind must recheck after both the VM binding mutex and global UAT mutex acquisitions.
  for trip in [2,3]{reset();let u=uat(true,UatFirmware::Handoff);let backend=Uat{inner:u.clone(),slots:Allocator};let vm=Vm{id:9,binding:new_binding()};TRIP_LOAD.store(trip,Ordering::Relaxed);assert!(backend.bind(&vm).is_err());let state=u.shared.lock();assert_eq!(state.ttbs[4].ttb0.load(Ordering::Relaxed),0);assert_eq!(state.binding_generations[4],0);assert_eq!(state.handoff.lock_ap.load(Ordering::Relaxed),0);assert!(u.failed.load(Ordering::Acquire));}
+}
+fn gl2_retention_tests() {
+    GL2.store(true, Ordering::Relaxed);
+    for reject in [false, true] {
+        reset();
+        REJECT.store(reject, Ordering::Relaxed);
+        let u = uat_with(true, UatFirmware::Handoff, true, false);
+        let s = u.shared.lock();
+        let written = s.write_ttb_slot(4, 0x804000001, 0x900000001);
+        assert_eq!(written, if reject { Err(EIO) } else { Ok(()) });
+        // The monitor owns publication. No local store or clean is expected.
+        assert_eq!(s.ttbs[4].ttb0.load(Ordering::Relaxed), 0);
+        assert_eq!(s.ttbs[4].ttb1.load(Ordering::Relaxed), 0);
+        assert!(CLEANS.lock().unwrap().is_empty());
+        drop(UatPageTable::new());
+        assert_eq!(UNTYPES.load(Ordering::Relaxed), 1);
+        assert_eq!(ROOT_FREES.load(Ordering::Relaxed), usize::from(!reject));
+    }
+
+    reset();
+    // The rejected slot and untype above must not affect the next case.
+    assert!(!REJECT.load(Ordering::Relaxed));
+    assert_eq!(UNTYPES.load(Ordering::Relaxed), 0);
+    let (m, bo) = mapping(uat(true, UatFirmware::Handoff), false, false);
+    drop(m);
+    assert_eq!(DRAINS.load(Ordering::Relaxed), 1);
+    assert_eq!(NODE_DROPS.load(Ordering::Relaxed), 1);
+    assert_eq!(Rc::strong_count(&bo), 1);
+    GL2.store(false, Ordering::Relaxed);
+    reset();
+    assert_eq!(DRAINS.load(Ordering::Relaxed), 0);
 }
 fn page_tests(){for retain in [false,true]{reset();let mut p=UatPageTable::new();if retain{p.retain();}drop(p);assert_eq!(TREE_FREES.load(Ordering::Relaxed),usize::from(!retain));assert_eq!(ROOT_FREES.load(Ordering::Relaxed),usize::from(!retain));}}
 fn new_binding()->Rc<Mutex<VmBinding>>{Rc::new(Mutex::new(VmBinding{active_users:0,bind_token:None,binding:None,generation:0,ttb:0x804000000}))}
@@ -156,7 +227,7 @@ fn generation_churn_test(){
  let next=backend.bind(&Vm{id:999,binding:new_binding()}).unwrap();assert_eq!(next.0.binding.lock().generation,3);
 }
 fn vm_drop_tests(){for (m4,blocked,pre_failed) in [(false,false,false),(true,false,false),(true,true,false),(true,false,true)]{reset();let u=uat(m4,UatFirmware::Handoff);let binding=new_binding();binding.lock().bind_token=Some(Token(3));let low=0x804000001|(4<<48);{let mut s=u.shared.lock();s.ttbs[4].ttb0.store(low,Ordering::Release);s.owned_user_roots[4]=low;s.handoff.lock_fw.store(u8::from(blocked),Ordering::Release);}u.failed.store(pre_failed,Ordering::Release);drop(VmInner{id:9,binding,uat_inner:u.clone(),page_table:UatPageTable::new()});let uncertain=blocked||pre_failed;assert_eq!(ROOT_FREES.load(Ordering::Relaxed),usize::from(!uncertain));assert_eq!(TREE_FREES.load(Ordering::Relaxed),usize::from(!uncertain));let s=u.shared.lock();assert_eq!(s.ttbs[4].ttb0.load(Ordering::Relaxed),if uncertain{low}else{0});assert_eq!(s.owned_user_roots[4],if uncertain{low}else{0});assert_eq!(s.handoff.lock_ap.load(Ordering::Relaxed),0);assert_eq!(u.failed.load(Ordering::Acquire),uncertain);}}
-fn main(){ttbat_clean_tests();generation_churn_test();mapping_tests();gpu_cached_tests();page_tests();bind_tests();vm_drop_tests();fail_stop_race_tests();println!("Shared Rust fault injection passed: G15/Neo normal and cached frees exactly once; M4 cached/timeout/partial-unmap retains node+backing+VA; GPU-only cached leaves are downgraded before the unmap and freed; guards released before free; M4 bind timeout changes no TTBAT/generation; VM-drop timeout retains physical tables/root; faulted M4 admission rejects before and after lock acquisition; a non-snooping adopted UAT writes back the TTBAT slot once on bind and once on VM teardown (mock hardware)");}
+fn main(){gl2_retention_tests();ttbat_clean_tests();generation_churn_test();mapping_tests();gpu_cached_tests();page_tests();bind_tests();vm_drop_tests();fail_stop_race_tests();println!("Shared Rust fault injection passed: G15/Neo normal and cached frees exactly once; M4 cached/timeout/partial-unmap retains node+backing+VA; GPU-only cached leaves are downgraded before the unmap and freed; guards released before free; M4 bind timeout changes no TTBAT/generation; VM-drop timeout retains physical tables/root; faulted M4 admission rejects before and after lock acquisition; a non-snooping adopted UAT writes back the TTBAT slot once on bind and once on VM teardown (mock hardware)");}
 '''
 source=pre+handoff+mid+raii+inner+models+map_drop+pages+bindings+helpers+bind+vm+main
 (OUT/'check-mmu-retention.rs').write_text(source)

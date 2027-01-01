@@ -11,6 +11,8 @@
 #include <linux/of_address.h>
 #include <linux/types.h>
 
+#include "uat_gl2.h"
+
 static atomic64_t asahi_gl2_uat_tlbi_gen = ATOMIC64_INIT(0);
 static atomic64_t asahi_gl2_uat_tlbi_done = ATOMIC64_INIT(0);
 

@@ -26,18 +26,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from apple_dart_source import dart_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-FUNCTIONS = ('apple_dart_display_scanout', 'apple_dart_t8110_tlb_settled',
+FUNCTIONS = ('apple_dart_np_is_iommu_of', 'apple_dart_display_scanout',
+             'apple_dart_t8110_tlb_settled',
              'apple_dart_t8110_tlb_wait', 'apple_dart_t8110_hw_tlb_command_range')
 # Older revisions have the command function only, or no scan-out predicate.
-OPTIONAL = {'apple_dart_display_scanout', 'apple_dart_t8110_tlb_settled',
+OPTIONAL = {'apple_dart_np_is_iommu_of', 'apple_dart_display_scanout', 'apple_dart_t8110_tlb_settled',
             'apple_dart_t8110_tlb_wait'}
 DEFINES = ('DART_T8110_TLB_CMD', 'DART_T8110_TLB_CMD_BUSY', 'DART_T8110_TLB_CMD_OP',
-           'DART_T8110_TLB_CMD_OP_FLUSH_SID', 'DART_T8110_TLB_CMD_OP_FLUSH_UNLOCK',
+           'DART_T8110_TLB_CMD_OP_FLUSH_ALL', 'DART_T8110_TLB_CMD_OP_FLUSH_SID', 'DART_T8110_TLB_CMD_OP_FLUSH_UNLOCK',
            'DART_T8110_TLB_CMD_V2', 'DART_T8110_TLB_CMD_RANGE', 'DART_T8110_TLB_CMD_STT',
            'DART_T8110_TLB_START', 'DART_T8110_TLB_END', 'DART_T8110_FLUSH_BUSY_TIMEOUT',
            'DART_T8110_FLUSH_STALL_TIMEOUT', 'DART_T8110_FLUSH_STALL_POLL',
            'DART_T8110_TLB_CMD_STREAM', 'DART_T8110_CTC_FLUSH')
-OPTIONAL_DEFINES = {'DART_T8110_FLUSH_STALL_TIMEOUT', 'DART_T8110_FLUSH_STALL_POLL'}
+OPTIONAL_DEFINES = {'DART_T8110_TLB_CMD_OP_FLUSH_ALL', 'DART_T8110_FLUSH_STALL_TIMEOUT', 'DART_T8110_FLUSH_STALL_POLL'}
 CASES = ('fast', 'stall-after', 'stall-before', 'stuck', 'no-handoff', 'not-scanout',
          'not-range', 'ctc-flush', 'sleep-listed', 'superseded', 'gated', 'pmp-gated',
          'two-streams')
@@ -130,6 +131,15 @@ static void apple_dart_writel(struct apple_dart *dart, u32 value, u32 offset)
 	}
 }
 
+static bool reject_command;
+static int apple_dart_writel_checked(struct apple_dart *dart, u32 value, u32 offset)
+{
+	if (reject_command && offset == DART_T8110_TLB_CMD)
+		return -EIO;
+	apple_dart_writel(dart, value, offset);
+	return 0;
+}
+
 static void udelay(unsigned long us)
 {
 	now += us;
@@ -178,19 +188,36 @@ static void of_node_put(struct device_node *np)
 	}
 }
 
-static struct device_node *of_find_compatible_node(struct device_node *from, const char *type,
-						   const char *compat)
+struct of_device_id { const char *compatible; };
+
+static struct device_node *of_find_matching_node(struct device_node *from,
+						const struct of_device_id *matches)
 {
 	int i = from ? (int)(from - dt_nodes) + 1 : 0;
 
-	assert(!type);
 	of_node_put(from);
 	for (; i < dt_count; i++)
-		if (dt_compatible(&dt_nodes[i], compat)) {
-			dt_refs++;
-			return &dt_nodes[i];
-		}
+		for (const struct of_device_id *m = matches; m->compatible; m++)
+			if (dt_compatible(&dt_nodes[i], m->compatible)) {
+				dt_refs++;
+				return &dt_nodes[i];
+			}
 	return NULL;
+}
+
+#define __free(type) __attribute__((cleanup(dt_node_cleanup)))
+#define for_each_matching_node(dn, matches) \
+	for ((dn) = of_find_matching_node(NULL, matches); (dn); \
+	     (dn) = of_find_matching_node(dn, matches))
+
+/* Previous revisions matched just one name. */
+static struct device_node *of_find_compatible_node(struct device_node *from, const char *type,
+						   const char *compat)
+{
+	const struct of_device_id matches[] = { { compat }, {} };
+
+	assert(!type);
+	return of_find_matching_node(from, matches);
 }
 
 static bool of_device_is_available(const struct device_node *np)
@@ -320,7 +347,14 @@ int main(int argc, char **argv)
 	int ret;
 
 	reset(true);
-	if (!strcmp(c, "fast")) {
+	if (!strcmp(c, "reject-command")) {
+		reject_command = true;
+		assert(range() == -EIO);
+		assert(!commands && !dart.lock && !busy());
+		reject_command = false;
+		assert(!range() && commands == 1);
+		check_range_command(0, 0);
+	} else if (!strcmp(c, "fast")) {
 		/* An engine that answers at once: one command, the lock never let go mid-way. */
 		assert(!range());
 		assert(commands == 1 && lock_drops == 1 && !errors_logged && !infos_logged);
@@ -655,6 +689,13 @@ def main():
             print(f'FAIL line 0: {name} is missing')
             sys.exit(1)
     bodies = []
+    table = re.search(r'^static const struct of_device_id apple_dart_display_matches\[\][^;]+;',
+                      text, re.M)
+    if table:
+        header = 'include/linux/soc/apple/display-matches.h'
+        matches = (subprocess.check_output(['git', '-C', str(ROOT), 'show', f'{args.ref}:{header}'],
+                                           text=True) if args.ref else (ROOT / header).read_text())
+        bodies.extend((matches, table.group()))
     for name in FUNCTIONS:
         body = function(text, name)
         if body is None and name not in OPTIONAL:
@@ -678,7 +719,10 @@ def main():
         source.write_text(code)
         subprocess.run(['cc', '-std=gnu11', '-O1', '-Wall', '-Werror', '-Wno-unused-function',
                         '-Wno-unused-variable', str(source), '-o', str(binary)], check=True)
-        for case in args.case or CASES + (('scanout-dt',) if tree else ()):
+        cases = CASES
+        if 'apple_dart_writel_checked(' in '\n'.join(bodies):
+            cases += ('reject-command',)
+        for case in args.case or cases + (('scanout-dt',) if tree else ()):
             run = subprocess.run([str(binary), case], capture_output=True, text=True)
             sys.stdout.write(run.stdout)
             sys.stdout.write(run.stderr)

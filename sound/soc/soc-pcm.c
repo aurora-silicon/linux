@@ -2546,6 +2546,30 @@ int dpcm_be_dai_prepare(struct snd_soc_pcm_runtime *fe, int stream)
 	return ret;
 }
 
+/*
+ * The PCMs of @card were suspended. A running stream was told so by a trigger. One that is
+ * prepared but not started was not, although the suspend can power down or reset the hardware
+ * under it all the same. Put it in the STOP state: it can start as before, and a prepare after
+ * the resume reaches its Back Ends again.
+ */
+void dpcm_suspend_prepared(struct snd_soc_card *card)
+{
+	struct snd_soc_pcm_runtime *rtd;
+	int stream;
+
+	snd_soc_dpcm_mutex_lock(card);
+	for_each_card_rtds(card, rtd) {
+		if (rtd->dai_link->ignore_suspend)
+			continue;
+
+		for_each_pcm_streams(stream) {
+			if (rtd->dpcm[stream].state == SND_SOC_DPCM_STATE_PREPARE)
+				rtd->dpcm[stream].state = SND_SOC_DPCM_STATE_STOP;
+		}
+	}
+	snd_soc_dpcm_mutex_unlock(card);
+}
+
 static int dpcm_fe_dai_prepare(struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *fe = snd_soc_substream_to_rtd(substream);

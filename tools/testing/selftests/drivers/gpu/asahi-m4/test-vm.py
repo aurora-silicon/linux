@@ -32,6 +32,8 @@ hw_leaves = '\n'.join([body(hw, '#[derive(Clone, Copy, PartialEq, Eq, Debug)]\np
                        'pub const LEAVES_25G83: &[Leaves] = ' + leaves + ';'])
 vm = (ROOT/'drivers/gpu/drm/asahi/g16/vm.rs').read_text()
 pt = (ROOT/'drivers/gpu/drm/asahi/pgtable.rs').read_text()
+gl2_helpers = '\n'.join(body(pt, f'pub(crate) fn {name}(')
+                        for name in ('gl2_write_entry', 'gl2_set_ttb'))
 methods = '\n'.join(body(uat, m) for m in [
  'fn cold_word(', 'fn admit_cold(', 'fn admit_table(', 'pub(crate) fn await_firmware_magic(',
  'pub(crate) fn ttbat_is_clear(', 'pub(crate) fn bootstrap(',
@@ -70,14 +72,15 @@ mod mmu {
  pub struct Uat { pub lower:u64,pub shadow:u64 } impl Uat {
  pub fn kernel_lower_root(&self)->u64 {self.lower} pub fn kernel_window_root(&self)->u64 {self.shadow}
  pub fn lock_m4_handoff(&self)->super::Result<HandoffGuard>{super::note("ppl-lock");Ok(HandoffGuard)} } }
-macro_rules! dev_info {($($tt:tt)*)=>{()};}
+macro_rules! dev_info {($dev:expr, $($tt:tt)*)=>{let _ = $dev;};}
 macro_rules! pr_err { ($($t:tt)*) => { let _ = format_args!($($t)*); }; }
-macro_rules! dev_err {($($tt:tt)*)=>{()};}
+macro_rules! dev_err {($dev:expr, $($tt:tt)*)=>{let _ = $dev;};}
 thread_local!{static TRACE:RefCell<Vec<String>>=const{RefCell::new(Vec::new())};}
 fn note(s:impl Into<String>){TRACE.with(|t|t.borrow_mut().push(s.into()));}
 fn take_trace()->Vec<String>{TRACE.with(|t|std::mem::take(&mut *t.borrow_mut()))}
-struct Mapping { pa:u64,data:RefCell<Vec<u8>>,label:&'static str }
-impl Mapping {fn new(pa:u64,len:usize,label:&'static str)->Self{Self{pa,data:RefCell::new(vec![0;len]),label}}
+#[derive(Clone)]
+struct Mapping { pa:u64,data:std::rc::Rc<RefCell<Vec<u8>>>,label:&'static str }
+impl Mapping {fn new(pa:u64,len:usize,label:&'static str)->Self{Self{pa,data:std::rc::Rc::new(RefCell::new(vec![0;len])),label}}
  fn io(&self)->&Self{self} fn phys(&self)->u64{self.pa}
  fn try_read8(&self,off:usize)->Result<u8>{self.data.borrow().get(off).copied().ok_or(EINVAL)}
  fn try_read32(&self,off:usize)->Result<u32>{let d=self.data.borrow();Ok(u32::from_le_bytes(d.get(off..off+4).ok_or(EINVAL)?.try_into().unwrap()))}
@@ -85,6 +88,61 @@ impl Mapping {fn new(pa:u64,len:usize,label:&'static str)->Self{Self{pa,data:Ref
  fn try_write8(&self,v:u8,off:usize)->Result{*self.data.borrow_mut().get_mut(off).ok_or(EINVAL)?=v;note(format!("{}:{off:x}={v:x}",self.label));Ok(())}
  fn try_write32(&self,v:u32,off:usize)->Result{self.data.borrow_mut().get_mut(off..off+4).ok_or(EINVAL)?.copy_from_slice(&v.to_le_bytes());note(format!("{}:{off:x}={v:x}",self.label));Ok(())}
  fn try_write64(&self,v:u64,off:usize)->Result{self.data.borrow_mut().get_mut(off..off+8).ok_or(EINVAL)?.copy_from_slice(&v.to_le_bytes());note(format!("{}:{off:x}={v:x}",self.label));Ok(())}
+}
+// Exercise the real pgtable.rs wrappers. The mock monitor and the MMIO
+// readback in bootstrap must see the same backing bytes.
+mod pgtable {
+    use super::*;
+    type PhysicalAddr = u64;
+    mod kernel {
+        pub mod error {
+            pub fn to_result(rc: i32) -> crate::Result {
+                if rc < 0 { Err(-rc) } else { Ok(()) }
+            }
+        }
+    }
+    struct Tables { shared: Mapping, root: Mapping, ttbs: Mapping }
+    thread_local! {
+        static TABLES: RefCell<Option<Tables>> = const { RefCell::new(None) };
+        pub static REJECT_TTB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    pub fn install(w: &Window, mediated: bool) {
+        TABLES.replace(mediated.then(|| Tables {
+            shared: w.shared_l2.clone(), root: w.root.clone(), ttbs: w.ttbs.clone(),
+        }));
+    }
+    pub fn gl2_active() -> bool { TABLES.with_borrow(Option::is_some) }
+
+    unsafe fn asahi_gl2_uat_write_entry(pa: u64, index: u32, pte: u64, level: u32,
+                                        allow_mmio: bool, clean_poc: bool) -> i32 {
+        assert!(!allow_mmio && clean_poc);
+        TABLES.with_borrow(|tables| {
+            let t = tables.as_ref().unwrap();
+            let table = match level {
+                1 => &t.shared,
+                2 => &t.root,
+                _ => panic!("unexpected table level {level}"),
+            };
+            assert_eq!(table.phys(), pa);
+            note(format!("gl2:{}:{index}", table.label));
+            table.try_write64(pte, index as usize * 8).unwrap();
+            0
+        })
+    }
+    unsafe fn asahi_gl2_uat_set_ttb(pa: u64, slot: u32, lower: u64, upper: u64,
+                                    clean_poc: bool) -> i32 {
+        assert!(clean_poc);
+        TABLES.with_borrow(|tables| {
+            let ttbs = &tables.as_ref().unwrap().ttbs;
+            assert_eq!((ttbs.phys(), 0), (pa, slot));
+            note("gl2:ttbs:0");
+            if REJECT_TTB.replace(false) { return -EBUSY; }
+            ttbs.try_write64(lower, 0).unwrap();
+            ttbs.try_write64(upper, 8).unwrap();
+            0
+        })
+    }
+    __GL2_HELPERS__
 }
 struct Monotonic;
 #[derive(Copy,Clone,PartialEq,Eq,PartialOrd,Ord)] struct Delta(u64);
@@ -169,7 +227,7 @@ fn live_root_tests() {
 }
 // 26B123: the firmware builds its own tree at start, so only an empty tree is admitted, and it
 // leaves its own magic at +8 of the handoff page once it has run.
-fn firmware_built_tree_tests(){
+fn firmware_built_tree_tests(mediated: bool){
  live_root_tests();
  const FW:u64=0x4b1d000000000003;
  let fresh=||{let mut w=Window::blank();w.leaves=&[];w.ppl=hw::PplMagic{ap:FW,firmware:FW,answers:true};w};
@@ -183,19 +241,40 @@ fn firmware_built_tree_tests(){
  w.handoff.try_write64(FW,0).unwrap();assert!(w.admit_new().is_ok());
  let uat=mmu::Uat{lower:0x804000000,shadow:0x805000000};let l2=0x805004000;let l3=0x805008000;
  {let mut ram=RAM.lock().unwrap();for pa in [uat.shadow,l2,l3]{ram.insert(pa,(0..2048).map(|_|AtomicU64::new(0)).collect());}ram[&uat.shadow][2].store(l2|3,Ordering::Release);}
- for firmware_magic in [0,FW]{let mut w=fresh();w.handoff.try_write64(firmware_magic,8).unwrap();w.bootstrap(&device::Device,&uat).unwrap();
+ for firmware_magic in [0,FW]{let mut w=fresh();pgtable::install(&w, mediated);w.handoff.try_write64(firmware_magic,8).unwrap();w.bootstrap(&device::Device,&uat).unwrap();
   // Answering builds always clear +8 before RUN so a stale magic cannot satisfy the wait.
   assert_eq!(w.handoff.try_read64(0).unwrap(),FW);assert_eq!(w.handoff.try_read64(8).unwrap(),0);assert_eq!(w.handoff.try_read8(0x638).unwrap(),1);
   assert_eq!(w.await_firmware_magic(&device::Device),Err(ETIMEDOUT));
   w.handoff.try_write64(FW,8).unwrap();assert_eq!(w.await_firmware_magic(&device::Device),Ok(()));}
 }
-fn publication_tests(){
+fn publication_tests(mediated: bool){
  let uat=mmu::Uat{lower:0x804000000,shadow:0x805000000};let l2=0x805004000;let l3=0x805008000;
  {let mut ram=RAM.lock().unwrap();for pa in [uat.shadow,l2,l3]{ram.insert(pa,(0..2048).map(|_|AtomicU64::new(0)).collect());}ram[&uat.shadow][2].store(l2|3,Ordering::Release);ram[&l2][4].store(l3|3,Ordering::Release);ram[&l3][0].store(0x806000000|0x00e000000000040b,Ordering::Release);}
- for firmware_magic in [0,hw::PPL_MAGIC]{let mut w=Window::blank();w.handoff.try_write64(firmware_magic,8).unwrap();take_trace();w.sync_range(&uat,hw::HOST+0x8000000..hw::HOST+0x8004000).unwrap();assert_eq!(w.shared_l2.try_read64(4*8).unwrap(),0);assert!(take_trace().is_empty());
+ for firmware_magic in [0,hw::PPL_MAGIC]{let mut w=Window::blank();pgtable::install(&w, mediated);w.handoff.try_write64(firmware_magic,8).unwrap();take_trace();w.sync_range(&uat,hw::HOST+0x8000000..hw::HOST+0x8004000).unwrap();assert_eq!(w.shared_l2.try_read64(4*8).unwrap(),0);assert!(take_trace().is_empty());
   assert_eq!(w.cold.capacity(),COLD_WORDS);w.bootstrap(&device::Device,&uat).unwrap();assert_eq!(w.cold.capacity(),0);assert_eq!(w.handoff.try_read32(0x18).unwrap(),0xffff);assert_eq!(w.handoff.try_read8(0x638).unwrap(),u8::from(firmware_magic==0));assert_eq!(w.shared_l2.try_read64(4*8).unwrap(),l3|3);assert_eq!(w.ttbs.try_read64(0).unwrap(),uat.lower|1);assert_eq!(w.ttbs.try_read64(8).unwrap(),w.root.pa|1);let trace=take_trace();let c=trace.iter().position(|s|s==&format!("clean:{l3:x}:0:2048")).unwrap();let link=trace.iter().position(|s|s.starts_with("shared:20=")).unwrap();let ctx=trace.iter().position(|s|s.starts_with("ttbs:0=")).unwrap();assert!(c<link&&link<ctx);assert_eq!(w.bootstrap(&device::Device,&uat),Err(EBUSY));
+  let root = trace.iter().position(|s| s.starts_with("root:10=")).unwrap();
+  assert!(link < root && root < ctx);
+  assert_eq!(w.root.try_read64(16).unwrap(), w.shared_l2.pa | 3);
+  let calls: Vec<_> = trace.iter().map(String::as_str).filter(|s| s.starts_with("gl2:")).collect();
+  if mediated {
+      assert_eq!(calls, ["gl2:shared:4", "gl2:root:2", "gl2:ttbs:0"]);
+  } else {
+      assert!(calls.is_empty());
+  }
   w.root.try_write64(w.root.pa+0x4000|0x403,0).unwrap();w.root.try_write64(w.root.pa+0x10000|0x00200000000004cb,8).unwrap();w.root.try_write64(w.shared_l2.pa|0x00200000000004cb,16).unwrap();w.verify_root().unwrap();w.root.try_write64(0,0).unwrap();assert_eq!(w.verify_root(),Err(EIO));w.root.try_write64(w.firmware_root[0],0).unwrap();
   take_trace();w.sync_range(&uat,hw::HOST+0x8000000..hw::HOST+0x8004000).unwrap();assert!(take_trace().iter().any(|s|s=="tlbi:0:fffffc2008000000:4000"));w.shared_l2.try_write64(l3+0x4000|3,32).unwrap();assert_eq!(w.sync_range(&uat,hw::HOST+0x8000000..hw::HOST+0x8004000),Err(EIO));assert_eq!(w.handoff.try_read8(0x10).unwrap(),0);
+ }
+ if mediated {
+     let mut w = Window::blank();
+     pgtable::install(&w, true);
+     pgtable::REJECT_TTB.set(true);
+     take_trace();
+     assert_eq!(w.bootstrap(&device::Device, &uat), Err(EBUSY));
+     assert!(w.published && !pgtable::REJECT_TTB.get());
+     assert!(w.ttbat_is_clear().unwrap());
+     let trace = take_trace();
+     assert_eq!(trace.last().map(String::as_str), Some("ppl-unlock"));
+     assert!(!trace.iter().any(|s| s == "tlbi_all"));
  }
 }
 // The real clean_lower over a two-table lower tree: each leaf table once and before the table
@@ -217,10 +296,21 @@ fn prot_and_va_tests(){
  for p in [0x00c000000000044bu64,0x00e000000000040b,0x00c0000000000443,0x00e0000000000403,0x00c0000000000447,0x0080000000000447,0x00200000000004c7]{assert_eq!(Prot::from_pte(p).leaf_bits()|3,p);}
  let ranges=reserved_ranges();assert_eq!(ranges,[0x1000000000..0x1000010000,0x7000000000..0x7100000000]);assert_eq!(ranges[1].end-ranges[1].start,4u64<<30);
 }
-fn main(){let args:Vec<_>=std::env::args().collect();for id in 0..12{assert_c_parity(&mutation(id),id,&args[1],&args[2]);}root_admission_tests();publication_tests();firmware_built_tree_tests();clean_lower_tests();prot_and_va_tests();println!("12 C/Rust firmware-graph parity fixtures; 195 flush, 128 TTBAT ownership rejections; allocation-free cold admission; lower-tree clean order; stopped publication ordering; live link ownership/global TLBI; exact M4 leaf classes/VA reservations; empty firmware-built tree and +8 firmware magic passed (mock hardware; PPL lease mocked and tested separately)");}
+fn main(){
+    let args:Vec<_>=std::env::args().collect();
+    for id in 0..12 { assert_c_parity(&mutation(id),id,&args[1],&args[2]); }
+    root_admission_tests();
+    for mediated in [false, true] {
+        publication_tests(mediated);
+        firmware_built_tree_tests(mediated);
+    }
+    clean_lower_tests();
+    prot_and_va_tests();
+    println!("12 C/Rust firmware-graph parity fixtures; 195 flush, 128 TTBAT ownership rejections; allocation-free cold admission; lower-tree clean order; legacy and GL2 publication ordering and GL2 slot rejection; live link ownership/global TLBI; exact M4 leaf classes/VA reservations; empty firmware-built tree and +8 firmware magic passed (mock hardware; PPL lease mocked and tested separately)");
+}
 '''
-harness = pre.replace('__HW_LEAVES__', hw_leaves) + methods + post + cold_consts + '\n' + clean_lower + '\n' + prot_constants + prot_impl + reserved
-(OUT/'check-vm.rs').write_text(harness)
+harness = pre.replace('__HW_LEAVES__', hw_leaves).replace('__GL2_HELPERS__', gl2_helpers)
+harness += methods + post + cold_consts + '\n' + clean_lower + '\n' + prot_constants + prot_impl + reserved
 
 golden = OUT/'golden'
 unpack_fixtures(golden)

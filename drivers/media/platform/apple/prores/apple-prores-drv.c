@@ -3607,7 +3607,7 @@ static void apr_stop_streaming(struct vb2_queue *q)
 	struct apr_ctx *ctx = vb2_get_drv_priv(q);
 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct vb2_v4l2_buffer *vbuf;
-	bool was_stopped;
+	bool was_stopped, keep_drain = false;
 
 	/*
 	 * The engine still owns this context's jobs in the ring. The m2m core
@@ -3623,9 +3623,15 @@ static void apr_stop_streaming(struct vb2_queue *q)
 			break;
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
 	}
-	/* Restarting CAPTURE ends a resolution change. */
-	if (!V4L2_TYPE_IS_OUTPUT(q->type))
+	/*
+	 * Restarting CAPTURE ends a resolution change. A STOP sent before that
+	 * still covers the frames left on OUTPUT, so their drain goes on.
+	 */
+	if (!V4L2_TYPE_IS_OUTPUT(q->type)) {
+		keep_drain = ctx->drc_pending && m2m->is_draining &&
+			     m2m->last_src_buf;
 		WRITE_ONCE(ctx->drc_pending, false);
+	}
 	was_stopped = v4l2_m2m_has_stopped(m2m);
 	if (V4L2_TYPE_IS_OUTPUT(q->type) && m2m->is_draining) {
 		vbuf = v4l2_m2m_next_dst_buf(m2m);
@@ -3633,6 +3639,12 @@ static void apr_stop_streaming(struct vb2_queue *q)
 			apr_reset_empty_last_buf(vbuf);
 	}
 	v4l2_m2m_update_stop_streaming_state(m2m, q);
+	if (keep_drain)
+		m2m->is_draining = true;
+	else if (V4L2_TYPE_IS_OUTPUT(q->type) &&
+		 !vb2_is_streaming(v4l2_m2m_get_dst_vq(m2m)))
+		/* Both queues are stopped: nothing is left to drain. */
+		v4l2_m2m_clear_state(m2m);
 	if (V4L2_TYPE_IS_OUTPUT(q->type) && !ctx->decode)
 		v4l2_ctrl_grab(ctx->profile, false);
 	if (V4L2_TYPE_IS_OUTPUT(q->type) && !was_stopped &&
@@ -4490,28 +4502,25 @@ unsigned int apr_kunit_parked(struct apr_dev *apr, bool decode)
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_kunit_parked);
 
-int apr_kunit_release_with_ctrl_event(struct apr_dev *apr)
+static int apr_kunit_open(struct apr_dev *apr, struct video_device *vdev,
+			  struct file *file)
 {
 	struct apr_ctx *ctx;
-	struct file file = {};
-	struct v4l2_event_subscription sub = {
-		.type = V4L2_EVENT_CTRL,
-		.id = V4L2_CID_MPEG_VIDEO_PRORES_PROFILE,
-	};
 	int ret;
 
-	spin_lock_init(&apr->enc_vdev.fh_lock);
-	INIT_LIST_HEAD(&apr->enc_vdev.fh_list);
+	spin_lock_init(&vdev->fh_lock);
+	INIT_LIST_HEAD(&vdev->fh_list);
 	v4l2_prio_init(&apr->v4l2_dev.prio);
-	apr->enc_vdev.prio = &apr->v4l2_dev.prio;
+	vdev->prio = &apr->v4l2_dev.prio;
 
 	ctx = kzalloc_obj(*ctx, GFP_KERNEL);
 	if (!ctx)
 		return -ENOMEM;
 	ctx->apr = apr;
-	ctx->file = &file;
+	ctx->file = file;
+	ctx->decode = vdev == &apr->dec_vdev;
 	apr_reset_fmts(ctx);
-	v4l2_fh_init(&ctx->fh, &apr->enc_vdev);
+	v4l2_fh_init(&ctx->fh, vdev);
 
 	ret = apr_init_ctrls(ctx);
 	if (ret) {
@@ -4527,9 +4536,39 @@ int apr_kunit_release_with_ctrl_event(struct apr_dev *apr)
 		kfree(ctx);
 		return ret;
 	}
-	v4l2_fh_add(&ctx->fh, &file);
+	v4l2_fh_add(&ctx->fh, file);
+	return 0;
+}
 
-	ret = apr_subscribe_event(&ctx->fh, &sub);
+struct v4l2_m2m_dev *apr_kunit_m2m_init(void)
+{
+	return v4l2_m2m_init(&apr_m2m_ops);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_m2m_init);
+
+/* Open a decoder file, to be used and released through its video_device. */
+int apr_kunit_open_decoder(struct apr_dev *apr, struct file *file)
+{
+	apr->dec_vdev.fops = &apr_fops;
+	apr->dec_vdev.ioctl_ops = &apr_decoder_ioctl_ops;
+	return apr_kunit_open(apr, &apr->dec_vdev, file);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_open_decoder);
+
+int apr_kunit_release_with_ctrl_event(struct apr_dev *apr)
+{
+	struct file file = {};
+	struct v4l2_event_subscription sub = {
+		.type = V4L2_EVENT_CTRL,
+		.id = V4L2_CID_MPEG_VIDEO_PRORES_PROFILE,
+	};
+	int ret;
+
+	ret = apr_kunit_open(apr, &apr->enc_vdev, &file);
+	if (ret)
+		return ret;
+
+	ret = apr_subscribe_event(file_to_v4l2_fh(&file), &sub);
 	if (ret) {
 		apr_release(&file);
 		return ret;

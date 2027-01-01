@@ -36,6 +36,7 @@ OPTIONAL = {'apple_dart_attach_paging_undo', 'apple_dart_attach_paging_drop_stre
             'apple_dart_cfg_pm_get', 'apple_dart_cfg_pm_put'}
 
 PRELUDE = r'''
+#include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -48,6 +49,7 @@ PRELUDE = r'''
 #define DECLARE_BITMAP(name, n) unsigned long name[BITS_TO_LONGS(n)]
 #define BIT(n) (1UL << (n))
 #define WARN_ON(x) ({ bool w_ = !!(x); w_; })
+#define dev_err_ratelimited(dev, ...) ((void)(dev))
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 typedef struct { long counter; } atomic_long_t;
 #define atomic_long_or(v, p) ((p)->counter |= (long)(v))
@@ -59,12 +61,17 @@ enum { IOMMU_DOMAIN_BLOCKED, IOMMU_DOMAIN_IDENTITY, IOMMU_DOMAIN_DMA };
 
 struct device { int unused; };
 struct iommu_domain { int type; const void *ops; };
+struct apple_dart_stream_map;
+struct apple_dart_hw {
+	int (*invalidate_tlb)(struct apple_dart_stream_map *);
+};
 struct apple_dart {
 	int num_streams;
 	unsigned long managed_sids;
 	int managed_lock;
 	bool managed_failed, locked, live_mtp, retained_mtp, retained_mtp_narrow,
-	     retained_mtp_translated, supports_bypass;
+	     retained_mtp_translated, supports_bypass, gl2_unmediated;
+	const struct apple_dart_hw *hw;
 	struct device *dev;
 };
 struct apple_dart_stream_map { struct apple_dart *dart; DECLARE_BITMAP(sidmap, DART_MAX_STREAMS); };
@@ -95,6 +102,8 @@ static struct apple_dart_domain *to_dart_domain(struct iommu_domain *dom)
 static const char BYPASS[] = "bypass", BLOCKED[] = "blocked", UNTOUCHED[] = "untouched";
 static const void *state[MAX_DARTS_PER_DEVICE];
 static bool quarantined[MAX_DARTS_PER_DEVICE];
+static bool gl2_active;
+static enum { NO_CLEANUP, TTBRS_CLEARED, TLB_INVALIDATED } cleanup[MAX_DARTS_PER_DEVICE];
 static struct apple_dart_master_cfg cfg;
 static struct apple_dart_domain *fail_domain[MAX_DARTS_PER_DEVICE];
 static int finalize_ret, pm_count;
@@ -119,8 +128,26 @@ static int apple_dart_setup_translation(struct apple_dart_domain *d, struct appl
 static int apple_dart_setup_translation_locked(struct apple_dart_domain *d,
 					       struct apple_dart_stream_map *s)
 { int i = idx_of_map(s); state[i] = d; return fail_domain[i] == d ? -ETIMEDOUT : 0; }
-static void apple_dart_hw_enable_bypass(struct apple_dart_stream_map *s) { state[idx_of_map(s)] = BYPASS; }
-static void apple_dart_hw_disable_dma(struct apple_dart_stream_map *s) { state[idx_of_map(s)] = BLOCKED; }
+static int apple_dart_hw_enable_bypass(struct apple_dart_stream_map *s)
+{ state[idx_of_map(s)] = BYPASS; return 0; }
+static int apple_dart_hw_disable_dma(struct apple_dart_stream_map *s)
+{ state[idx_of_map(s)] = BLOCKED; return 0; }
+static bool apple_gl2_dma_dart_active(void) { return gl2_active; }
+static int apple_dart_hw_clear_all_ttbrs(struct apple_dart_stream_map *s)
+{
+	int i = idx_of_map(s);
+	assert(state[i] == BLOCKED && cleanup[i] == NO_CLEANUP);
+	cleanup[i] = TTBRS_CLEARED;
+	return 0;
+}
+static int invalidate_tlb(struct apple_dart_stream_map *s)
+{
+	int i = idx_of_map(s);
+	assert(cleanup[i] == TTBRS_CLEARED);
+	cleanup[i] = TLB_INVALIDATED;
+	return 0;
+}
+static const struct apple_dart_hw hw = { .invalidate_tlb = invalidate_tlb };
 static void apple_dart_managed_quarantine_locked(struct apple_dart *d)
 { int i = idx_of_dart(d); d->managed_failed = true; quarantined[i] = true; state[i] = BLOCKED; }
 static void apple_dart_managed_quarantine(struct apple_dart *d) { apple_dart_managed_quarantine_locked(d); }
@@ -146,12 +173,15 @@ static void setup(int n)
 	memset(darts, 0, sizeof(darts)); memset(&cfg, 0, sizeof(cfg));
 	memset(&new_dom, 0, sizeof(new_dom)); memset(&old_dom, 0, sizeof(old_dom));
 	memset(fail_domain, 0, sizeof(fail_domain)); memset(quarantined, 0, sizeof(quarantined));
+	memset(cleanup, 0, sizeof(cleanup));
+	gl2_active = false;
 	finalize_ret = pm_count = 0;
 	new_dom.pgtbl_ops = old_dom.pgtbl_ops = &new_dom;
 	new_dom.domain = (struct iommu_domain){ IOMMU_DOMAIN_DMA, &paging_ops };
 	old_dom.domain = (struct iommu_domain){ IOMMU_DOMAIN_DMA, &paging_ops };
 	old_dom.finalized = true;
 	for (int i = 0; i < n; i++) {
+		darts[i].hw = &hw;
 		darts[i].num_streams = 16; darts[i].dev = &dart_dev; darts[i].supports_bypass = true;
 		cfg.stream_maps[i].dart = &darts[i]; cfg.stream_maps[i].sidmap[0] = DEV_SIDS(i);
 		new_dom.stream_maps[i].dart = old_dom.stream_maps[i].dart = &darts[i];
@@ -201,6 +231,17 @@ int main(void)
 	name = "first attach, second stream fails";
 	setup(2); fail_domain[1] = &new_dom; ret = attach(NULL);
 	check_failed(name, ret, 2, (const void *[]){ BLOCKED, BLOCKED }); check_dropped(name, 2, 0); cases++;
+	CHECK(!cleanup[0] && !cleanup[1], "GL2 cleanup with mediation disabled");
+
+#ifdef TEST_GL2
+	name = "first attach, only the second DART is mediated";
+	setup(2); gl2_active = true; darts[0].gl2_unmediated = true;
+	fail_domain[1] = &new_dom; ret = attach(NULL);
+	check_failed(name, ret, 2, (const void *[]){ BLOCKED, BLOCKED }); check_dropped(name, 2, 0);
+	CHECK(cleanup[0] == NO_CLEANUP, "unexpected cleanup on the unmediated DART");
+	CHECK(cleanup[1] == TLB_INVALIDATED, "missing TTBR clear or TLB invalidation");
+	cases++;
+#endif
 
 	name = "first attach, only stream fails";
 	setup(1); fail_domain[0] = &new_dom; ret = attach(NULL);
@@ -304,7 +345,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix='dart-attach-undo-') as tmp:
         source = Path(tmp) / 'production.c'
         binary = Path(tmp) / 'production'
-        source.write_text(PRELUDE + '\n'.join(bodies) + MAIN)
+        # The pre-GL2 driver has no per-DART mediation flag.
+        options = '#define TEST_GL2\n' if 'gl2_unmediated' in text else ''
+        source.write_text(options + PRELUDE + '\n'.join(bodies) + MAIN)
         subprocess.run(['cc', '-std=gnu11', '-O1', '-g', '-Wall', '-Werror', '-Wno-unused-function',
                         '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                         str(source), '-o', str(binary)], check=True)
