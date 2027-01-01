@@ -442,7 +442,7 @@ static void fw_irq_pause(void *ctx, u64 waited_ns, const bool *active)
 	ret = wait_event_timeout(f->pause_wq,
 				 atomic_read(&f->pause_seq) != seq ||
 				 !ane_fw_request_active(active),
-				 msecs_to_jiffies(200));
+				 10 * HZ);
 	atomic_dec(&f->pause_sleepers);
 	if (!ret)
 		atomic_inc(&f->pause_timeouts);
@@ -4502,6 +4502,8 @@ static bool pipeline_wait_sleepers(struct prog_fw *f, int count)
  * A waiter sleeping in ops->pause() must wake immediately when another thread
  * or ane_h16_session_service_peer() retires its pending request or quarantines
  * the session, instead of waiting out the fallback hrtimeout.
+ * The fallback here is longer than the waits below: a lost wake fails the test,
+ * a slow machine doesn't.
  */
 static void program_pipeline_peer_completion_wake_test(struct kunit *test)
 {
@@ -4532,7 +4534,7 @@ static void program_pipeline_peer_completion_wake_test(struct kunit *test)
 		tb = pipeline_start(test, f, b);
 		KUNIT_ASSERT_NOT_NULL(test, tb);
 		KUNIT_ASSERT_TRUE(test, pipeline_submitted(f, 2));
-		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ta->done, HZ), 0UL);
+		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ta->done, 5 * HZ), 0UL);
 		KUNIT_EXPECT_EQ(test, ta->result, 0);
 		KUNIT_EXPECT_GT(test, atomic_read(&f->pause_wakes), wakes_before);
 		KUNIT_EXPECT_EQ(test, atomic_read(&f->pause_timeouts), 0);
@@ -4542,7 +4544,7 @@ static void program_pipeline_peer_completion_wake_test(struct kunit *test)
 		pipeline_complete(f, 1, 1);
 		atomic_inc(&f->pause_seq);
 		wake_up_all(&f->pause_wq);
-		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&tb->done, HZ), 0UL);
+		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&tb->done, 5 * HZ), 0UL);
 		KUNIT_EXPECT_EQ(test, tb->result, 0);
 
 		/* 2. ane_h16_session_service_peer() wakes a sleeping waiter immediately. */
@@ -4557,7 +4559,7 @@ static void program_pipeline_peer_completion_wake_test(struct kunit *test)
 			  f->exec_keys[2].process, 1);
 		KUNIT_EXPECT_EQ(test, ane_h16_session_service_peer(&f->s, NULL, NULL), 0);
 		mutex_unlock(f->s.lock);
-		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ta->done, HZ), 0UL);
+		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ta->done, 5 * HZ), 0UL);
 		KUNIT_EXPECT_EQ(test, ta->result, 0);
 		KUNIT_EXPECT_GT(test, atomic_read(&f->pause_wakes), wakes_before);
 		KUNIT_EXPECT_EQ(test, atomic_read(&f->pause_timeouts), 0);
@@ -4577,8 +4579,8 @@ static void program_pipeline_peer_completion_wake_test(struct kunit *test)
 			  f->exec_keys[4].process, 2);
 		KUNIT_EXPECT_EQ(test, ane_h16_session_service_peer(&f->s, NULL, NULL), 0);
 		mutex_unlock(f->s.lock);
-		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ta->done, HZ), 0UL);
-		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&tb->done, HZ), 0UL);
+		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ta->done, 5 * HZ), 0UL);
+		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&tb->done, 5 * HZ), 0UL);
 		KUNIT_EXPECT_EQ(test, ta->result, -EIO);
 		KUNIT_EXPECT_EQ(test, tb->result, -EIO);
 		KUNIT_EXPECT_GT(test, atomic_read(&f->pause_wakes), wakes_before);

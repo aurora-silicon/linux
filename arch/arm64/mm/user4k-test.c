@@ -13,6 +13,7 @@
 #include <linux/anon_inodes.h>
 #include <linux/coredump.h>
 #include <linux/cgroup.h>
+#include <linux/debug_locks.h>
 #include <linux/delay.h>
 #include <linux/binfmts.h>
 #include <linux/hugetlb.h>
@@ -48,6 +49,7 @@
 #include <linux/vmalloc.h>
 #include <linux/uio.h>
 #include <linux/syscalls.h>
+#include <linux/timer.h>
 
 #include <asm/cpufeature.h>
 #include <asm/daifflags.h>
@@ -70,6 +72,7 @@
 #include "../../../mm/internal.h"
 #include "../../../mm/vma.h"
 #include "../../../mm/swap.h"
+#include "../../../mm/user-subpage-pagecache.h"
 #ifdef CONFIG_FUTEX
 #include "../../../kernel/futex/futex.h"
 #endif
@@ -14813,6 +14816,56 @@ static void user4k_shmem_uffd_state_test(struct kunit *test)
 	folio_put(folio);
 }
 
+struct test_cache_lock_timer {
+	struct timer_list timer;
+	struct address_space *mapping;
+};
+
+static void test_cache_lock_in_softirq(struct timer_list *timer)
+{
+	struct test_cache_lock_timer *t = timer_container_of(t, timer, timer);
+	unsigned long flags;
+
+	xa_lock_irqsave(&t->mapping->i_pages, flags);
+	xa_unlock_irqrestore(&t->mapping->i_pages, flags);
+}
+
+/* Writeback completion takes i_pages in softirq, and uffd_missing nests inside. */
+static void user4k_shmem_uffd_swap_lock_test(struct kunit *test)
+{
+	struct test_cache_lock_timer t;
+	struct file *file;
+	struct folio *folio;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_PROVE_LOCKING) || !debug_locks) {
+		kunit_skip(test, "requires working lockdep");
+		return;
+	}
+	file = test_cache_file(test, PAGE_SIZE, false);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, file);
+
+	t.mapping = file->f_mapping;
+	timer_setup_on_stack(&t.timer, test_cache_lock_in_softirq, 0);
+	mod_timer(&t.timer, jiffies + 1);
+	while (timer_pending(&t.timer))
+		msleep(20);
+	timer_delete_sync(&t.timer);
+	timer_destroy_on_stack(&t.timer);
+
+	ret = shmem_get_folio(file_inode(file), 0, 0, &folio, SGP_CACHE);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = shmem_uffd_set_missing(folio, 0, BIT(1));
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, shmem_uffd_swap_prepare(folio), 0);
+	KUNIT_EXPECT_FALSE(test, xa_empty(&SHMEM_I(file_inode(file))->uffd_missing));
+	shmem_uffd_swap_abort(file->f_mapping, folio);
+	KUNIT_EXPECT_TRUE(test, xa_empty(&SHMEM_I(file_inode(file))->uffd_missing));
+	folio_unlock(folio);
+	folio_put(folio);
+	KUNIT_EXPECT_TRUE_MSG(test, debug_locks, "lockdep reported a lock order problem");
+}
+
 #ifdef CONFIG_MIGRATION
 static void user4k_shmem_uffd_migration_test(struct kunit *test)
 {
@@ -16148,6 +16201,7 @@ static struct kunit_case user4k_test_cases[] = {
 	KUNIT_CASE(user4k_shmem_replace_validity_test),
 	KUNIT_CASE(user4k_shmem_uffd_alias_test),
 	KUNIT_CASE(user4k_shmem_uffd_state_test),
+	KUNIT_CASE(user4k_shmem_uffd_swap_lock_test),
 #ifdef CONFIG_MIGRATION
 	KUNIT_CASE(user4k_shmem_uffd_migration_test),
 #endif

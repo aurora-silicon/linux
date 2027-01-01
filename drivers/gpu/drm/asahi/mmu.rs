@@ -1445,6 +1445,12 @@ impl VmInner {
             return;
         }
 
+        self.tlbi_published_contexts(iova, size);
+    }
+
+    /// Invalidate a VA range in every TTBAT context that names this Vm's root as its lower half,
+    /// including legacy G13/G14 handoff roots whose ordinary paths flush the bound slot instead.
+    pub(super) fn tlbi_published_contexts(&self, iova: u64, size: usize) {
         let contexts = self
             .uat_inner
             .lock()
@@ -3067,6 +3073,15 @@ impl Vm {
             GFP_KERNEL,
         )?);
         self.lifetime = Some(lifetime::VmLifetime::new()?);
+        Ok(self)
+    }
+
+    /// Attach job lifetime tracking and idle-VM residency reclaim before sharing a newly created
+    /// user VM with queues, without a userspace VM status mirror or G17 shared-object footprints.
+    /// Used by legacy G13/G14 user VMs on firmware 12.3/13.5.
+    pub(crate) fn with_idle_reclaim(mut self) -> Result<Self> {
+        self.lifetime = Some(lifetime::VmLifetime::new()?);
+        self.residency = Some(residency::Gate::new()?);
         Ok(self)
     }
 

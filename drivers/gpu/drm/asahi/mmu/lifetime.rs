@@ -160,6 +160,9 @@ pub(super) struct VmLifetime {
     has_active: AtomicBool,
     /// Lock-free mirror of `state.closed`, set once in [`Vm::unmap_user_ranges`].
     closed: AtomicBool,
+    /// Latched once any submitted work on this VM fails, disabling idle reclaim
+    /// without altering legacy `VM_BIND` or `VM_STATUS` UAPI semantics.
+    no_reclaim: AtomicBool,
     #[pin]
     changed: CondVar,
     #[pin]
@@ -285,16 +288,21 @@ impl VmLifetime {
         drop(held);
     }
 
+    pub(super) fn reclaim_disabled(&self) -> bool {
+        self.no_reclaim.load(Ordering::Acquire)
+    }
+
     pub(super) fn can_reclaim(&self) -> bool {
-        self.state.try_lock().is_some_and(|state| {
-            state.active == 0
-                && state.commits == 0
-                && !state.blocked
-                && !state.quarantined
-                && !state.draining
-                && !state.closed
-                && !state.cleanup_failed
-        })
+        !self.no_reclaim.load(Ordering::Acquire)
+            && self.state.try_lock().is_some_and(|state| {
+                state.active == 0
+                    && state.commits == 0
+                    && !state.blocked
+                    && !state.quarantined
+                    && !state.draining
+                    && !state.closed
+                    && !state.cleanup_failed
+            })
     }
 
     pub(super) fn new() -> Result<Arc<Self>> {
@@ -309,6 +317,7 @@ impl VmLifetime {
                     retiring_held:KVVec::new() }, "VM job lifetime"),
                 has_active: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
+                no_reclaim: AtomicBool::new(false),
                 changed <- new_condvar!("VM mapping admission"),
                 driver <- new_mutex!(None, "VM driver mappings"),
                 retained <- new_mutex!(KVec::new(), "VM retained mappings"),
@@ -326,6 +335,12 @@ pub(crate) struct VmJobGuard {
 }
 
 impl VmJobGuard {
+    /// Permanently disables idle residency reclaim on this VM after a job error.
+    /// Lock-free so callers may invoke it while holding workqueue locks.
+    pub(crate) fn disable_reclaim(&self) {
+        self.lifetime.no_reclaim.store(true, Ordering::Release);
+    }
+
     /// Blocks mapping commits until existing commits drain, before the error fence becomes visible.
     /// May sleep; callers must run in sleepable context. This runs in the crash callback with no
     /// timeout, so the mapping-commit window must never wait on the firmware.
@@ -1760,5 +1775,49 @@ mod tests {
             state.cleanup_failed = true;
             assert!(can_claim_drop_drain(&state));
         }
+    }
+
+    #[test]
+    fn failed_job_disables_reclaim_after_guard_drop() {
+        let lifetime = VmLifetime::new().unwrap();
+        assert!(lifetime.can_reclaim());
+        assert!(!lifetime.reclaim_disabled());
+
+        let epoch = {
+            let mut state = lifetime.state.lock();
+            let epoch = state.accept(1, None).unwrap();
+            lifetime.has_active.store(true, Ordering::Release);
+            epoch
+        };
+        let guard = VmJobGuard {
+            lifetime: lifetime.clone(),
+            epoch,
+        };
+        assert!(!lifetime.can_reclaim());
+        guard.disable_reclaim();
+        drop(guard);
+
+        assert!(lifetime.reclaim_disabled());
+        assert!(!lifetime.can_reclaim());
+    }
+
+    #[test]
+    fn healthy_job_remains_reclaimable_after_guard_drop() {
+        let lifetime = VmLifetime::new().unwrap();
+        let epoch = {
+            let mut state = lifetime.state.lock();
+            let epoch = state.accept(1, None).unwrap();
+            lifetime.has_active.store(true, Ordering::Release);
+            epoch
+        };
+        let guard = VmJobGuard {
+            lifetime: lifetime.clone(),
+            epoch,
+        };
+        assert!(!lifetime.can_reclaim());
+        drop(guard);
+
+        assert!(!lifetime.reclaim_disabled());
+        assert!(lifetime.can_reclaim());
     }
 }

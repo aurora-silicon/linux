@@ -937,9 +937,22 @@ static void t6000_domains_save(bool at_begin)
 	unsigned int i;
 
 	t->domains_saved = false;
-	for (i = 0; i < t->ndomains; i++)
-		if (t6000_domains[i].save_at_begin == at_begin)
-			t6000_domains[i].saved = readl(t6000_domains[i].reg);
+	for (i = 0; i < t->ndomains; i++) {
+		u32 val;
+
+		if (t6000_domains[i].save_at_begin != at_begin)
+			continue;
+		val = readl(t6000_domains[i].reg);
+		/*
+		 * An auto-gated domain (TARGET=0xf, AUTO_ENABLE, ACTUAL=0) is
+		 * logically on: mark ACTUAL active so t6000_domain_on() raises
+		 * it on wake instead of skipping it.
+		 */
+		if (!t->is_t6001 && (val & PS_AUTO_ENABLE) &&
+		    FIELD_GET(PS_TARGET, val) == 0xf && !FIELD_GET(PS_ACTUAL, val))
+			val |= PS_ACTUAL;
+		t6000_domains[i].saved = val;
+	}
 	t->domains_saved = !at_begin;
 }
 

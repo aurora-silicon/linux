@@ -1139,9 +1139,12 @@ static void ave_session_free(struct ave_ctx *ctx)
 {
 	struct ave_dev *ave = ctx->ave;
 	struct ave_session *sess = ctx->sess;
+	bool pm_held;
 
 	if (!sess)
 		return;
+	/* A session closed for sleep gave its reference back. */
+	pm_held = sess->pm_held || !pm_runtime_resume_and_get(ave->dev);
 	for (unsigned int i = 0; i < sess->p.slots; i++) {
 		struct ave_slot *s = &sess->slot[i];
 
@@ -1154,6 +1157,8 @@ static void ave_session_free(struct ave_ctx *ctx)
 	}
 	atomic_set(&ctx->ready, 0);
 	ave_sess_destroy(ctx);
+	if (!pm_held)
+		return;
 	pm_runtime_mark_last_busy(ave->dev);
 	pm_runtime_put_autosuspend(ave->dev);
 }
@@ -1223,6 +1228,7 @@ static int ave_session_begin(struct ave_ctx *ctx)
 		ave_sess_destroy(ctx);
 		return ret;
 	}
+	sess->pm_held = true;
 	ret = ave_session_cycled(ctx, ave_session_attach, &pm_lost);
 	if (ret) {
 		dev_err(ave->dev, "cannot start an encoding session: %d\n", ret);
@@ -1241,15 +1247,20 @@ static int ave_session_begin(struct ave_ctx *ctx)
  */
 int ave_session_reopen(struct ave_ctx *ctx)
 {
+	struct ave_session *sess = ctx->sess;
 	bool pm_lost;
 	int ret;
 
+	if (!sess->pm_held) {
+		ret = pm_runtime_resume_and_get(ctx->ave->dev);
+		if (ret)
+			return ret;
+		sess->pm_held = true;
+	}
 	ret = ave_session_cycled(ctx, ave_session_attach, &pm_lost);
 	if (ret) {
-		if (pm_lost) {
-			/* The session's PM reference is gone; do not drop it again. */
-			pm_runtime_get_noresume(ctx->ave->dev);
-		}
+		if (pm_lost)
+			sess->pm_held = false;
 		return ret;
 	}
 	ctx->sess->resume = false;
@@ -1273,6 +1284,17 @@ void ave_v4l2_suspend(struct ave_dev *ave)
 		cancel_delayed_work(&ctx->poll_work);
 		ave_session_close(ctx, true);
 		ctx->sess->resume = true;
+		/*
+		 * An idle client may not send a frame for hours. Without its
+		 * reference the halted coprocessor can lose power, which other
+		 * clients need to start it again. Frames that are still out
+		 * mean a stuck firmware: keep the reference for its recovery.
+		 */
+		if (ctx->sess->pm_held && !ctx->sess->busy) {
+			ctx->sess->pm_held = false;
+			pm_runtime_mark_last_busy(ave->dev);
+			pm_runtime_put_autosuspend(ave->dev);
+		}
 		/*
 		 * Nothing looks for this session's answers any more. The m2m
 		 * core is paused: it runs the job on resume, which delivers

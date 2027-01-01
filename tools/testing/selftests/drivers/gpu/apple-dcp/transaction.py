@@ -84,7 +84,7 @@ def controls(ROOT):
     #define DP_STATUS_HPD_STATE 1
     #define DP_STATUS_IRQ_HPD 2
     #define DCP_TYPEC_OFF_UNPLUG_MS 3000
-    #define system_dfl_wq NULL
+    #define system_freezable_wq NULL
     static unsigned long __attribute__((unused)) jiffies;
     static unsigned long __attribute__((unused)) msecs_to_jiffies(unsigned long ms) { return ms; }
     static bool __attribute__((unused)) queue_delayed_work(void *wq, void *w, unsigned long d) { (void)wq;(void)w;(void)d;return true; }

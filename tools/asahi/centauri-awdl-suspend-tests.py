@@ -175,6 +175,11 @@ static void ps_restart(struct centauri_wifi *w)
 	ps_restarts++;
 }
 
+static void data_tx_reset(struct centauri_wifi *w)
+{
+	assert(w == &wifi && w->lock);
+}
+
 static int alpha_host_power(struct centauri_wifi *w, bool asleep, bool *posted)
 {
 	assert(w->lock && asleep && posted);

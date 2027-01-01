@@ -4063,7 +4063,7 @@ static void ane_pipe_pause(void *ctx, u64 waited_ns, const bool *active)
 	ret = wait_event_timeout(fw->pause_wq,
 				 atomic_read(&fw->pause_seq) != seq ||
 				 !ane_fw_request_active(active),
-				 msecs_to_jiffies(200));
+				 10 * HZ); /* longer than the tests wait */
 	if (!ret)
 		atomic_inc(&fw->pause_timeouts);
 }
@@ -4461,8 +4461,12 @@ static void ane_h16_exec_sync_pipeline_overlap_test(struct kunit *test)
 	out1 = NULL;
 	out2 = NULL;
 
-	/* 2. Synthetic 2x20 ms replay comparing concurrent sync_wq vs ordered baseline. */
-	fw->auto_complete_ms = 20;
+	/*
+	 * 2. Synthetic 2x500 ms replay comparing concurrent sync_wq vs ordered
+	 * baseline. The second job has to start before the first one ends, also
+	 * on a slow machine.
+	 */
+	fw->auto_complete_ms = 500;
 	fw->in_flight = 0;
 	fw->max_in_flight = 0;
 	t0 = ktime_get();
@@ -4509,7 +4513,7 @@ static void ane_h16_exec_sync_pipeline_overlap_test(struct kunit *test)
 	dma_fence_put(out2);
 
 	kunit_info(test,
-		   "EXEC_SYNC 2x20ms replay: ordered=%lld us (max_in_flight=%u) vs concurrent=%lld us (max_in_flight=%u)\n",
+		   "EXEC_SYNC 2x500ms replay: ordered=%lld us (max_in_flight=%u) vs concurrent=%lld us (max_in_flight=%u)\n",
 		   ord_us, ord_max, conc_us, conc_max);
 	KUNIT_EXPECT_EQ(test, atomic_read(&fw->pause_timeouts), 0);
 

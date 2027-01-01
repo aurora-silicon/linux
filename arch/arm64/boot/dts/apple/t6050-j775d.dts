@@ -300,6 +300,22 @@
 
 #include "t6050-j775-hwmon.dtsi"
 
+&smc_hwmon {
+	/* Cover the die maximum as well as the filtered SoC hotspot. */
+	apple,fan-guard-keys = "TCMb", "TVD0";
+
+	power-PPSM {
+		apple,key-id = "PPSM";
+		label = "SMC PPSM";
+	};
+};
+
+&clpc {
+	/* PPSM follows load on either CPU die and the GPU. PHPC reads zero. */
+	apple,power-key-id = "PPSM";
+	apple,low-power-gpu-cap;
+};
+
 /*
  * The boot NOR's NVRAM: the loader fills the partition from ADT /arm-io/qspi/spinor/anvram reg
  * (0x700000, 0xc0000 here), 12 banks of 64 KiB (/chosen nvram-bank-count, nvram-bank-size). The
@@ -678,6 +694,7 @@
 /* The M5 Max die-0 blocks (nub-spmi1, nub-spmi4) */
 #include "t6050-soc-max.dtsi"
 #include "t6050-peripherals.dtsi"
+#include "t6050-ultra-pmp.dtsi"
 #include "t6050-media.dtsi"
 #include "t6050-sep.dtsi"
 

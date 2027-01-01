@@ -2267,6 +2267,105 @@ static void apple_sleep_test_ultra_masked_floor(struct kunit *test)
 	}
 }
 
+/* A running PMP's vote changes at any time. Only the rails' masks keep it out. */
+static void apple_sleep_test_ultra_live_floor(struct kunit *test)
+{
+	const u32 ok = ULTRA_PMC_SETTLED;
+	struct ultra_snapshot p = { .idle = 0xf, .stop_status = ok, .pmp = true };
+	unsigned int d, i;
+
+	p.rails[5] = 0xb;
+	for (d = 0; d < 2; d++) {
+		p.rails[0] = p.rails[1] = d ? 0 : 0xa;
+		p.floor[0] = 0x33;
+		KUNIT_EXPECT_TRUE(test, ultra_pmc_idle(&p, d));
+		KUNIT_EXPECT_EQ(test, ultra_floor_state(&p, d, 0x15, ok, ok), 0);
+		p.pmp = false;
+		KUNIT_EXPECT_FALSE(test, ultra_pmc_idle(&p, d));
+		p.pmp = true;
+		p.rails[0] |= BIT(0);
+		KUNIT_EXPECT_FALSE(test, ultra_pmc_idle(&p, d));
+		p.rails[0] &= ~BIT(0);
+		for (i = 1; i < ARRAY_SIZE(p.floor); i++) {
+			p.floor[i] = 1;
+			KUNIT_EXPECT_FALSE_MSG(test, ultra_pmc_idle(&p, d), "voter %u", i);
+			p.floor[i] = 0;
+		}
+		p.honoured[0] = 1;
+		KUNIT_EXPECT_FALSE(test, ultra_pmc_idle(&p, d));
+		p.honoured[0] = 0;
+	}
+}
+
+static void apple_sleep_test_ultra_pmp_entry(struct kunit *test)
+{
+	/* Never started: no run bit, no status, no request. */
+	KUNIT_EXPECT_TRUE(test, ultra_pmp_entry_ok(false, false, true, false, 0, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_pmp_entry_ok(false, false, true, true, 0, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_pmp_entry_ok(false, false, true, false, 1, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_pmp_entry_ok(false, false, false, false, 0, 0));
+	/* Taken by the sleep: running until the last step, and stopped after it. */
+	KUNIT_EXPECT_TRUE(test, ultra_pmp_entry_ok(true, false, true, true, 1, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_pmp_entry_ok(true, false, true, false, 1, 0));
+	KUNIT_EXPECT_TRUE(test, ultra_pmp_entry_ok(true, true, true, false, 1, 0));
+	KUNIT_EXPECT_FALSE(test, ultra_pmp_entry_ok(true, true, true, true, 1, 0));
+	/* A request left set would keep its device up on the PMP's side. */
+	KUNIT_EXPECT_FALSE(test, ultra_pmp_entry_ok(true, false, true, true, 1, BIT(12)));
+	KUNIT_EXPECT_FALSE(test, ultra_pmp_entry_ok(true, false, false, true, 1, 0));
+}
+
+static void apple_sleep_test_ultra_pmp_words(struct kunit *test)
+{
+	/* Running, seen awake and gated by the hardware as it idles. */
+	KUNIT_EXPECT_TRUE(test, ultra_pmp_word_on(0x1f0f03ff, true));
+	KUNIT_EXPECT_TRUE(test, ultra_pmp_word_on(0x1000030f, true));
+	KUNIT_EXPECT_FALSE(test, ultra_pmp_word_on(0x10000300, true));
+	KUNIT_EXPECT_FALSE(test, ultra_pmp_word_on(0x1000030f | PS_DEV_DISABLE, true));
+	KUNIT_EXPECT_FALSE(test, ultra_pmp_word_on(0x1000030f | PS_RESET, true));
+	/* Gated without AUTO_ENABLE nothing raises it, and one never started has to be on. */
+	KUNIT_EXPECT_FALSE(test, ultra_pmp_word_on(0x0000030f, true));
+	KUNIT_EXPECT_FALSE(test, ultra_pmp_word_on(0x1000030f, false));
+	KUNIT_EXPECT_TRUE(test, ultra_pmp_word_on(0x0f0003ff, false));
+
+	/* The wake raises them manual and with no minimum, from off, on or automatic. */
+	KUNIT_EXPECT_EQ(test, ultra_pmp_raise(0x0f000300), 0x0f00000f);
+	KUNIT_EXPECT_EQ(test, ultra_pmp_raise(0x0f0003ff), 0x0f00000f);
+	KUNIT_EXPECT_EQ(test, ultra_pmp_raise(0x1f0f03ff), 0x0f00000f);
+	KUNIT_EXPECT_EQ(test, ultra_pmp_raise(0x1000030f), 0x0000000f);
+	KUNIT_EXPECT_EQ(test, ultra_pmp_raise(0x0f000300 | PS_DEV_DISABLE), 0);
+	KUNIT_EXPECT_EQ(test, ultra_pmp_raise(0x0f000300 | PS_BUSY), 0);
+	KUNIT_EXPECT_EQ(test, ultra_pmp_raise(0x0f000300 | PS_RESET), 0);
+	KUNIT_EXPECT_EQ(test, ultra_pmp_raise(U32_MAX), 0);
+}
+
+/* What a PMP node's driver answers decides between deep sleep and suspend-to-idle. */
+static bool ultra_pmp_objects;
+
+static bool apple_sleep_test_pmp_vetoes(struct device *dev)
+{
+	return ultra_pmp_objects;
+}
+
+static void apple_sleep_test_node_takes_deep(struct kunit *test)
+{
+	struct device_node pmp = {}, other = {};
+	struct device *dev = kunit_device_register(test, "sleep-pmp");
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev->of_node = &pmp;
+	ultra_pmp_objects = false;
+	KUNIT_EXPECT_EQ(test, sleep_node_takes_deep(&pmp), -ENODEV);
+	KUNIT_ASSERT_EQ(test, devm_apple_sleep_deep_veto(dev, apple_sleep_test_pmp_vetoes), 0);
+	KUNIT_EXPECT_EQ(test, sleep_node_takes_deep(&pmp), 0);
+	KUNIT_EXPECT_EQ(test, sleep_node_takes_deep(&other), -ENODEV);
+	KUNIT_EXPECT_EQ(test, sleep_node_takes_deep(NULL), -ENODEV);
+	ultra_pmp_objects = true;
+	KUNIT_EXPECT_EQ(test, sleep_node_takes_deep(&pmp), -EBUSY);
+	dev->of_node = NULL;
+	kunit_device_unregister(test, dev);
+	KUNIT_EXPECT_EQ(test, sleep_node_takes_deep(&pmp), -ENODEV);
+}
+
 static void apple_sleep_test_ultra_idle_pair(struct kunit *test)
 {
 	struct ultra_snapshot p[2] = {};
@@ -7826,6 +7925,139 @@ static void apple_sleep_test_ane0_hold_failed(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->ane0.genpd.power_on(&t->ane0.genpd), -ENODEV);
 }
 
+static void apple_sleep_test_t8142_radio_cg(struct kunit *test)
+{
+	struct apple_sleep *s;
+	u32 *port, *lane;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	port = kunit_kcalloc(test, 0x900 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	lane = kunit_kcalloc(test, 1, sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	KUNIT_ASSERT_NOT_NULL(test, lane);
+
+	s->radio_port = (void __iomem *)port;
+	s->radio_lane = (void __iomem *)lane;
+
+	/* 1. Both APPCLK and REFCLK gating active before sleep: both restored. */
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001;
+	*lane = 0x23000663 | RADIO_LANE_CGEN;
+	sleep_radio_save_cg(s);
+	KUNIT_EXPECT_TRUE(test, s->radio_appclk_cg);
+	KUNIT_EXPECT_TRUE(test, s->radio_lane_cgen);
+
+	/* Simulate apple_sleep_radio_train() leaving CGDIS set and CGEN clear. */
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001 | RADIO_PORT_APPCLK_CGDIS;
+	*lane = 0x2300066f;
+	sleep_radio_restore_cg(s);
+	KUNIT_EXPECT_EQ(test, port[RADIO_PORT_APPCLK / sizeof(u32)], 0x00100001U);
+	KUNIT_EXPECT_EQ(test, *lane, 0x2300066fU | RADIO_LANE_CGEN);
+
+	/* 2. Neither active before sleep: restore leaves both disabled. */
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001 | RADIO_PORT_APPCLK_CGDIS;
+	*lane = 0x2300066f;
+	sleep_radio_save_cg(s);
+	KUNIT_EXPECT_FALSE(test, s->radio_appclk_cg);
+	KUNIT_EXPECT_FALSE(test, s->radio_lane_cgen);
+
+	sleep_radio_restore_cg(s);
+	KUNIT_EXPECT_EQ(test, port[RADIO_PORT_APPCLK / sizeof(u32)],
+			0x00100001U | RADIO_PORT_APPCLK_CGDIS);
+	KUNIT_EXPECT_EQ(test, *lane, 0x2300066fU);
+
+	/* 3. Only APPCLK gating active: REFCLK gating stays disabled. */
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001;
+	*lane = 0x2300066f;
+	sleep_radio_save_cg(s);
+	KUNIT_EXPECT_TRUE(test, s->radio_appclk_cg);
+	KUNIT_EXPECT_FALSE(test, s->radio_lane_cgen);
+
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001 | RADIO_PORT_APPCLK_CGDIS;
+	*lane = 0x2300066f;
+	sleep_radio_restore_cg(s);
+	KUNIT_EXPECT_EQ(test, port[RADIO_PORT_APPCLK / sizeof(u32)], 0x00100001U);
+	KUNIT_EXPECT_EQ(test, *lane, 0x2300066fU);
+
+	/* 4. Only REFCLK gating active: APPCLK_CGDIS stays set. */
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001 | RADIO_PORT_APPCLK_CGDIS;
+	*lane = 0x23000663 | RADIO_LANE_CGEN;
+	sleep_radio_save_cg(s);
+	KUNIT_EXPECT_FALSE(test, s->radio_appclk_cg);
+	KUNIT_EXPECT_TRUE(test, s->radio_lane_cgen);
+
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001 | RADIO_PORT_APPCLK_CGDIS;
+	*lane = 0x2300066f;
+	sleep_radio_restore_cg(s);
+	KUNIT_EXPECT_EQ(test, port[RADIO_PORT_APPCLK / sizeof(u32)],
+			0x00100001U | RADIO_PORT_APPCLK_CGDIS);
+	KUNIT_EXPECT_EQ(test, *lane, 0x2300066fU | RADIO_LANE_CGEN);
+}
+
+enum { T6000_SAVE_TEST_DOMAINS = 6 };
+
+struct apple_sleep_test_t6000_saved {
+	struct t6000_sleep sleep;
+	struct t6000_domain domains[T6000_SAVE_TEST_DOMAINS];
+};
+
+static void apple_sleep_test_t6000_domains_restore(void *data)
+{
+	struct apple_sleep_test_t6000_saved *saved = data;
+
+	t6000_sleep = saved->sleep;
+	memcpy(t6000_domains, saved->domains, sizeof(saved->domains));
+}
+
+static void apple_sleep_test_t6000_auto_gated_save(struct kunit *test)
+{
+	struct apple_sleep_test_t6000_saved *saved;
+	u32 regs[T6000_SAVE_TEST_DOMAINS] = {
+		PS_AUTO_ENABLE | 0xf,				/* auto-gated display FE */
+		PS_AUTO_ENABLE | 0xf,				/* auto-gated SIO/fabric */
+		PS_AUTO_ENABLE | FIELD_PREP(PS_ACTUAL, 4) | 0xf, /* clock-gated */
+		PS_AUTO_ENABLE,					/* TARGET=0, off */
+		0xf,						/* TARGET=0xf, no AUTO_ENABLE */
+		PS_AUTO_ENABLE | 4,				/* intermediate TARGET=4 */
+	};
+
+	if (t6000_sleep.ptd || t6000_sleep.ndomains)
+		kunit_skip(test, "live t6000 sleep state present");
+
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	saved->sleep = t6000_sleep;
+	memcpy(saved->domains, t6000_domains, sizeof(saved->domains));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_t6000_domains_restore,
+						  saved), 0);
+
+	memset(&t6000_sleep, 0, sizeof(t6000_sleep));
+	memset(t6000_domains, 0, sizeof(saved->domains));
+	t6000_sleep.ndomains = T6000_SAVE_TEST_DOMAINS;
+	for (unsigned int i = 0; i < T6000_SAVE_TEST_DOMAINS; i++)
+		t6000_domains[i].reg = (void __iomem __force *)&regs[i];
+	t6000_domains[0].save_at_begin = true;
+
+	/* T6000 promotes auto-gated TARGET=0xf domains at both .begin and commit. */
+	t6000_domains_save(true);
+	KUNIT_EXPECT_EQ(test, t6000_domains[0].saved, PS_AUTO_ENABLE | PS_ACTUAL | 0xf);
+	KUNIT_EXPECT_EQ(test, t6000_domains[1].saved, 0U);
+	t6000_domains_save(false);
+	KUNIT_EXPECT_EQ(test, t6000_domains[1].saved, PS_AUTO_ENABLE | PS_ACTUAL | 0xf);
+	KUNIT_EXPECT_EQ(test, t6000_domains[2].saved, regs[2]);
+	KUNIT_EXPECT_EQ(test, t6000_domains[3].saved, regs[3]);
+	KUNIT_EXPECT_EQ(test, t6000_domains[4].saved, regs[4]);
+	KUNIT_EXPECT_EQ(test, t6000_domains[5].saved, regs[5]);
+
+	/* T6001 leaves the raw snapshot words unchanged. */
+	t6000_sleep.is_t6001 = true;
+	t6000_domains_save(true);
+	t6000_domains_save(false);
+	for (unsigned int i = 0; i < T6000_SAVE_TEST_DOMAINS; i++)
+		KUNIT_EXPECT_EQ(test, t6000_domains[i].saved, regs[i]);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_state),
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
@@ -7924,6 +8156,10 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_ultra_vector),
 	KUNIT_CASE(apple_sleep_test_ultra_floor_status),
 	KUNIT_CASE(apple_sleep_test_ultra_masked_floor),
+	KUNIT_CASE(apple_sleep_test_ultra_live_floor),
+	KUNIT_CASE(apple_sleep_test_ultra_pmp_entry),
+	KUNIT_CASE(apple_sleep_test_ultra_pmp_words),
+	KUNIT_CASE(apple_sleep_test_node_takes_deep),
 	KUNIT_CASE(apple_sleep_test_ultra_idle_pair),
 	KUNIT_CASE(apple_sleep_test_ultra_auss),
 	KUNIT_CASE(apple_sleep_test_ultra_status),
@@ -7965,6 +8201,8 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t8142_alarm_params),
 	KUNIT_CASE(apple_sleep_test_t8103_pmu_xfer),
 	KUNIT_CASE(apple_sleep_test_t8103_event_alarm),
+	KUNIT_CASE(apple_sleep_test_t8142_radio_cg),
+	KUNIT_CASE(apple_sleep_test_t6000_auto_gated_save),
 	{}
 };
 

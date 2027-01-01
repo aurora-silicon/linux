@@ -5559,7 +5559,8 @@ static void dcp_note_edid(struct apple_connector *connector, const struct drm_ed
  * before the first), the size of its mode list, the published EDID's maker, product and CRC,
  * and the mode. Printed once per connection and again when any of it changes, so that a
  * display that returns from a sleep with another link, list or mode shows in the log.
- * Only for a processor whose hardware description asks for it (T6050's external ones).
+ * Only for a processor whose hardware description asks for it (T6050's and T8152's external
+ * ones).
  */
 void dcp_link_report(struct apple_dcp *dcp, const struct drm_display_mode *mode)
 {
@@ -7873,6 +7874,14 @@ bool lookup_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode,
 	return true;
 }
 
+/* Does the firmware spread @mode over more than one engine? */
+bool dcp_mode_multi_pipe(struct apple_dcp *dcp, const struct drm_display_mode *mode)
+{
+	const struct dcp_display_mode *found = dcp_find_mode(dcp, mode);
+
+	return found && found->multi_pipe;
+}
+
 /* Two modes the DCP runs as one timing: paced rates of the same size. */
 bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old,
 		       const struct drm_display_mode *new)
@@ -8008,7 +8017,7 @@ static bool dcp_phys_mode_admissible(struct apple_dcp *dcp,
 	    drm_mode_vrefresh(&cand->mode) != (READ_ONCE(dcp->boot_rate) ?: 120))
 		return false;
 
-	if (dcp_peer_mode_limited_v27(dcp, cand->mode.clock))
+	if (dcp_peer_mode_limited_v27(dcp, cand->mode.clock, cand->multi_pipe))
 		return false;
 
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->num_firmware_clocks &&
@@ -8262,7 +8271,7 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 		 * leaves this display no pair; dcp_peer_limit_update_v27() has the
 		 * connector probed again when that changes.
 		 */
-		if (dcp_peer_mode_limited_v27(dcp, mode->clock))
+		if (dcp_peer_mode_limited_v27(dcp, mode->clock, dcp_mode->multi_pipe))
 			return MODE_CLOCK_HIGH;
 		if (dcp_mode_beyond_provider_clock(dcp, connector, mode) ||
 		    dcp_ext_mode_needs_unclocked_dsc(dcp, mode) ||

@@ -226,6 +226,40 @@ impl CtxReturnMark {
     }
 }
 
+/// The QIDs whose queue records ever named a context's scheduler page, and those of them it gave
+/// back. An open queue gives a QID back when it is parked ([`park_idle_queue`]) or loses its second
+/// render pair; another context may run on that QID from then on.
+pub(crate) struct CtxQids {
+    named: [AtomicU64; 2],
+    returned: [AtomicU64; 2],
+}
+
+impl CtxQids {
+    pub(crate) fn new() -> Self {
+        Self {
+            named: [const { AtomicU64::new(0) }; 2], returned: [const { AtomicU64::new(0) }; 2],
+        }
+    }
+    pub(crate) fn note(&self, qid: u32) {
+        if qid < 128 {
+            let (word, bit) = ((qid / 64) as usize, 1u64 << (qid % 64));
+            self.returned[word].fetch_and(!bit, Ordering::Relaxed);
+            self.named[word].fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn give_back(&self, qid: u32) {
+        if qid < 128 {
+            self.returned[(qid / 64) as usize].fetch_or(1u64 << (qid % 64), Ordering::Relaxed);
+        }
+    }
+    fn mask(words: &[AtomicU64; 2]) -> u128 {
+        u128::from(words[0].load(Ordering::Relaxed))
+            | (u128::from(words[1].load(Ordering::Relaxed)) << 64)
+    }
+    pub(crate) fn named(&self) -> u128 { Self::mask(&self.named) }
+    pub(crate) fn held(&self) -> u128 { self.named() & !Self::mask(&self.returned) }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SksmSchedState {
     pub(crate) slot: u8,
@@ -274,7 +308,7 @@ pub(crate) struct SksmContext {
     pub(super) qids_released: AtomicBool,
     pub(super) _charge: gem::MemReservation,
     pub(super) asid: core::sync::atomic::AtomicU32,
-    pub(super) qids: [core::sync::atomic::AtomicU64; 2],
+    pub(super) qids: CtxQids,
     pub(super) qos_id: u8,
     #[pin]
     pub(super) kill_lock: Mutex<()>,
@@ -313,9 +347,7 @@ impl SksmContext {
                 _charge: charge,
                 asid: core::sync::atomic::AtomicU32::new(asid),
                 qos_id,
-                qids: [
-                    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
-                ],
+                qids: CtxQids::new(),
                 kill_lock <- new_mutex!(()),
                 kill_cookie: core::sync::atomic::AtomicU64::new(0),
                 released: AtomicBool::new(false),
@@ -344,16 +376,13 @@ impl SksmContext {
     pub(super) fn cpu(&self) -> *mut u8 { self.page.cpu }
     pub(super) fn note_qid(&self, qid: u32) {
         self.mark.expose();
-        if qid < 128 {
-            self.qids[(qid / 64) as usize].fetch_or(1u64 << (qid % 64), Ordering::Relaxed);
-        }
+        self.qids.note(qid);
     }
-    pub(crate) fn qid_mask(&self) -> u128 {
-        u128::from(self.qids[0].load(Ordering::Relaxed))
-            | (u128::from(self.qids[1].load(Ordering::Relaxed)) << 64)
-    }
+    pub(crate) fn qid_mask(&self) -> u128 { self.qids.named() }
+    /// The QIDs whose pending work is this context's own. Another thread may give one back at any
+    /// time, so compare it only with slots that are locked, or registered before it was read.
     pub(crate) fn active_qid_mask(&self) -> u128 {
-        if self.qids_released.load(Ordering::Acquire) { 0 } else { self.qid_mask() }
+        if self.qids_released.load(Ordering::Acquire) { 0 } else { self.qids.held() }
     }
     pub(crate) fn read_sched_state(&self) -> Option<SksmSchedState> {
         if self.page.cpu.is_null() || self.page.size < 0x38 {
@@ -552,6 +581,29 @@ impl BulkScrubJob {
 }
 
 pub(crate) fn release_after_unmap<B>(unmap: impl FnOnce(), bulk: B) { unmap(); drop(bulk); }
+/// Brings a queue's `slot` and the idle graph it takes to one stamp: the graph's (`base`), or the
+/// queue's where that is ahead, as it is once a parked queue ([`park_idle_queue`]) takes another
+/// graph. The graph's stamp cells, in `supports`, then hold the stamp before the next command's, as
+/// they do after a queue close. Left behind, they read as a command still running and, from 2^23
+/// stamps on, as every later command done. Returns whether the cells moved.
+pub(crate) fn carry_stamp(slot: &StampSlot, base: u64, supports: &[&FwObj]) -> bool {
+    slot.set_base(base);
+    let stamp = slot.current_stamp();
+    if stamp == base { return false; }
+    for support in supports {
+        if support.cpu.is_null() || support.size < SKSM_SUPPORT_STAMP_OFF + 64 { continue; }
+        // SAFETY: the cell lies within the `support.size` bytes at `support.cpu`, and no command
+        // writes the cell of an idle graph.
+        unsafe {
+            core::ptr::write_volatile(
+                support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
+                (stamp as u32).wrapping_mul(0x100).to_le(),
+            );
+        }
+        support.clean_range(SKSM_SUPPORT_STAMP_OFF, 64);
+    }
+    true
+}
 pub(super) fn zero_fw_obj(obj: &FwObj) { zero_fw_obj_except(obj, 0, 0); }
 pub(super) fn zero_fw_obj_except(obj: &FwObj, keep_off: usize, keep_len: usize) {
     if obj.cpu.is_null() || obj.size == 0 { return; }
@@ -1064,7 +1116,9 @@ impl SksmComputeGraph {
             sc.set_context(ctx);
             sc.binding_start = sc.submitted;
             sc.m5_cfg_published = false;
-            stamp_slot.set_base(sc.stamp_base);
+            if carry_stamp(stamp_slot, sc.stamp_base, &[&sc.support]) {
+                sc.last_target_stamp = None;
+            }
             ctx.set_asid(vm.asid());
             fw.register_slot(
                 qid, stamp_slot.clone(), (sc.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
@@ -1257,6 +1311,7 @@ impl SksmComputeGraph {
         ctx.note_qid(qid);
         pool.install(&g.fw, fl_slot, &g.fl_ctrl, &g.fl_state);
         g.fw.sync_and_tlbi_fw();
+        carry_stamp(stamp_slot, g.stamp_base, &[&g.support]);
         ctx.set_asid(vm.asid());
         g.fw.register_slot(
             qid, stamp_slot.clone(), (g.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF, vm.asid(),
@@ -1470,6 +1525,7 @@ impl SksmComputeGraph {
             QuarantineExit::Free => {
                 fw.finish_slot(qid);
                 g.unbind_pinned_vm();
+                g.ctx.qids.give_back(qid);
                 drop(g);
                 fw.free_qid(qid);
             }
@@ -1496,6 +1552,7 @@ impl SksmComputeGraph {
                 if published {
                     drop(g.ctx.consumed());
                 }
+                g.ctx.qids.give_back(qid);
                 fw.return_sksm_comp_graph(g);
                 if published {
                     fw.release_killed_sched_page(qid);

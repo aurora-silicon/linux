@@ -377,6 +377,7 @@ void dcp_typec_route_park(struct apple_dcp *dcp)
 	route = dcp->active_typec_route;
 	if (!route || route->tunnel || !route->selected)
 		return;
+	dcp_typec_off_unplug_pause_locked(dcp);
 	guard(mutex)(&dcp->tb_lock);
 	if (route->deactivate_xbar_done || route->sleep_parked)
 		return;
@@ -395,19 +396,22 @@ void dcp_typec_route_unpark(struct apple_dcp *dcp)
 	route = dcp->active_typec_route;
 	if (!route)
 		return;
-	guard(mutex)(&dcp->tb_lock);
-	if (!route->sleep_parked)
-		return;
-	route->sleep_parked = false;
-	ret = mux_control_try_select(route->active_xbar ?: route->xbar, route->mux_index);
-	if (ret) {
-		/* Nothing is held, so the route's release has nothing to give back. */
-		route->deactivate_xbar_done = true;
-		dev_err(dcp->dev, "display route not back after the sleep: crossbar output: %d\n",
-			ret);
-		return;
+	scoped_guard(mutex, &dcp->tb_lock) {
+		if (!route->sleep_parked)
+			return;
+		route->sleep_parked = false;
+		ret = mux_control_try_select(route->active_xbar ?: route->xbar, route->mux_index);
+		if (ret) {
+			/* Nothing is held, so the route's release has nothing to give back. */
+			route->deactivate_xbar_done = true;
+			dev_err(dcp->dev, "display route not back after the sleep: crossbar output: %d\n",
+				ret);
+			return;
+		}
+		dev_dbg(dcp->dev, "display route back after the sleep: crossbar output up\n");
 	}
-	dev_dbg(dcp->dev, "display route back after the sleep: crossbar output up\n");
+	if (READ_ONCE(dcp->typec_work_enabled))
+		dcp_typec_off_unplug_resume_locked(dcp);
 }
 
 /*

@@ -1427,6 +1427,14 @@ static int cpufreq_policy_init_qos(struct cpufreq_policy *policy)
 	return 0;
 }
 
+static void cpufreq_unregister_cooling(struct cpufreq_policy *policy)
+{
+	if (cpufreq_thermal_control_enabled(cpufreq_driver)) {
+		cpufreq_cooling_unregister(policy->cdev);
+		policy->cdev = NULL;
+	}
+}
+
 static int cpufreq_policy_online(struct cpufreq_policy *policy,
 				 unsigned int cpu, bool new_policy)
 {
@@ -1460,6 +1468,7 @@ static int cpufreq_policy_online(struct cpufreq_policy *policy,
 		if (ret) {
 			pr_debug("%s: %d: initialization failed\n", __func__,
 				 __LINE__);
+			cpufreq_unregister_cooling(policy);
 			goto out_clear_policy;
 		}
 
@@ -1596,6 +1605,8 @@ out_offline_policy:
 		cpufreq_driver->offline(policy);
 
 out_exit_policy:
+	/* A failed restart destroys the policy, including its frequency table. */
+	cpufreq_unregister_cooling(policy);
 	if (cpufreq_driver->exit)
 		cpufreq_driver->exit(policy);
 
@@ -1786,10 +1797,7 @@ static void cpufreq_remove_dev(struct device *dev, struct subsys_interface *sif)
 		 * Unregister cpufreq cooling once all the CPUs of the policy
 		 * are removed.
 		 */
-		if (cpufreq_thermal_control_enabled(cpufreq_driver)) {
-			cpufreq_cooling_unregister(policy->cdev);
-			policy->cdev = NULL;
-		}
+		cpufreq_unregister_cooling(policy);
 
 		/* We did light-weight exit earlier, do full tear down now */
 		if (cpufreq_driver->offline && cpufreq_driver->exit)

@@ -555,6 +555,7 @@ impl<O: OpaqueCommandObject, C: FnOnce(Option<WorkError>) + Send + Sync> GenSubm
     }
 
     fn mark_error(&mut self, error: WorkError) {
+        self._vm_job.disable_reclaim();
         mod_pr_debug!("WorkQueue: Command at value {:#x?} failed\n", self.value);
         self.error = Some(match error {
             WorkError::Fault(info) if info.vm_slot != self.vm_slot => WorkError::Killed,

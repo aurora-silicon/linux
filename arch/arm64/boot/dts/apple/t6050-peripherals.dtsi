@@ -3773,8 +3773,8 @@
  * the same range among its ptd-ranges. The firmware does not lower the clusters' states itself
  * (see the CPU OPP tables in t6050-cpu-opp.dtsi): the OS enforces the effort as a frequency
  * limit.
- * The lanes are the SoC's, not a board's, so every T6050 board carries them. Die 1's clusters
- * on a two-die part have no lane in this range and stay unmapped.
+ * The lanes are the SoC's, not a board's, so every T6050 board carries them. On a two-die part,
+ * die 1's clusters are in die 1's own report (t6050-ultra-pmp.dtsi).
  *
  * The limit follows pmp0_report: a board that leaves it disabled does not run the PMP, and
  * cpufreq then applies no limit, as without the property. Once the report is enabled, cpufreq
