@@ -1210,7 +1210,12 @@ static void topology_dpms_off_dark_wake_parked_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_paused);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
 
-	/* Once firmware is back too, resume re-arms and teardown completes. */
+	/*
+	 * Once firmware is back too, resume re-arms and teardown completes.
+	 * With time left: due at once, the work could run before it is looked
+	 * at here, and on its own thread it would not see this test's stubs.
+	 */
+	port->dpms_off_unplug_rem = msecs_to_jiffies(DCP_TYPEC_OFF_UNPLUG_MS);
 	WRITE_ONCE(dcp->s2r_fw_down, false);
 	dcp_typec_off_unplug_resume(dcp);
 	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_paused);
