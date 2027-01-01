@@ -8057,6 +8057,8 @@ static vm_fault_t finish_user_page_fault(struct vm_fault *vmf)
 		update_mmu_cache_range(vmf, vma, vmf->address, vmf->pte, 1);
 		inc_mm_counter(mm, MM_ANONPAGES);
 		ret = 0;
+	} else if (unlikely(folio_ref_count_over_limit(folio))) {
+		ret = VM_FAULT_SIGBUS;
 	} else {
 		if (vma->vm_file && folio_mapping(folio) == vma->vm_file->f_mapping)
 			ret = map_file_user_pages(vmf, folio, folio->index,
