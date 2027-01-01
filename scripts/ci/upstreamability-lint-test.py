@@ -290,6 +290,47 @@ class Lint(unittest.TestCase):
         self.assertEqual(changes[binary].removed, set())
         self.assertEqual(len(calls), 1)
 
+    def test_raw_and_patch_type_changes(self):
+        symlink = 'drivers/a-type.c'
+        gitlink = 'drivers/b-type'
+        renamed = 'drivers/m-rename.c'
+        renamed_to = 'drivers/n-renamed.c'
+        changed = 'drivers/z-change.c'
+        self.commit({symlink: 'old symlink content\nsecond line\n',
+                     gitlink: 'old gitlink content\nsecond line\n',
+                     renamed: 'unique rename content\n',
+                     changed: 'first\n'})
+        base = self.git('rev-parse', 'HEAD')
+        (self.repo / symlink).unlink()
+        (self.repo / symlink).symlink_to('z-change.c')
+        (self.repo / gitlink).unlink()
+        (self.repo / renamed).rename(self.repo / renamed_to)
+        (self.repo / changed).write_text('first\nsecond\n')
+        self.git('add', '-A')
+        # Model a submodule entry locally without a checkout/network access.
+        self.git('update-index', '--add', '--cacheinfo', f'160000,{base},{gitlink}')
+        self.git('commit', '-q', '-m', 'type changes')
+        mod = runpy.run_path(str(LINT))
+
+        def git(*args):
+            return subprocess.check_output(['git', *args], cwd=self.repo, env=ENV)
+
+        with patch.dict(mod['read_changes'].__globals__, {'git': git}):
+            for before, after, reverse in [('HEAD~1', 'HEAD', False), ('HEAD', 'HEAD~1', True)]:
+                with self.subTest(reverse=reverse):
+                    changes = {c.path: c for c in mod['read_changes'](before, after)}
+                    for path in (symlink, gitlink):
+                        self.assertEqual(changes[path].status, 'T')
+                        self.assertEqual(changes[path].removed, {1} if reverse else {1, 2})
+                        self.assertEqual(changes[path].added, {1, 2} if reverse else {1})
+                    rename = changes[renamed if reverse else renamed_to]
+                    self.assertEqual(rename.status, 'R')
+                    self.assertEqual(rename.old, renamed_to if reverse else renamed)
+                    self.assertEqual((rename.added, rename.removed), (set(), set()))
+                    self.assertEqual(changes[changed].added, set() if reverse else {2})
+                    self.assertEqual(changes[changed].removed, {2} if reverse else set())
+                    self.assertEqual(len(changes), 4)
+
     def test_empty_diff(self):
         mod = runpy.run_path(str(LINT))
         with patch.dict(mod['read_changes'].__globals__, {

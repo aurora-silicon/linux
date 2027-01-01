@@ -203,14 +203,17 @@ def read_changes(base, head):
         names = raw[i + 1:i + 3] if status[0] in 'RC' else [raw[i + 1]] * 2
         i += 3 if status[0] in 'RC' else 2
         changes.append(Change(status[0], *names, old_blob, blob, set(), set()))
+    # Git emits a deletion and an addition patch for a type change, but
+    # only one raw T record. Both sections update that same file pair.
+    sections = [c for c in changes for _ in range(2 if c.status == 'T' else 1)]
     index, change, skip = 0, None, 0
     for line in patch.decode(errors='surrogateescape').split('\n'):
         if skip:
             skip -= not line.startswith('\\')
         elif line.startswith('diff --git '):
-            if index == len(changes):
-                raise SystemExit('git diff: more patch sections than raw records')
-            change = changes[index]
+            if index == len(sections):
+                raise SystemExit('git diff: more patch sections than expected')
+            change = sections[index]
             index += 1
         elif line.startswith('@@ ') and change:
             nums = re.match(r'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@', line).groups()
@@ -218,8 +221,8 @@ def read_changes(base, head):
             change.removed.update(range(a, a + removed))
             change.added.update(range(b, b + added))
             skip = removed + added
-    if index != len(changes):
-        raise SystemExit('git diff: fewer patch sections than raw records')
+    if index != len(sections):
+        raise SystemExit('git diff: fewer patch sections than expected')
     return changes
 
 def read_blobs(ids):
