@@ -60,19 +60,4 @@ static void centauri_tx_fair_rx_policy_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, centauri_tx_rx_active(&fair, 5000));
 }
 
-static void centauri_tx_queue_limit_test(struct kunit *test)
-{
-	/* Idle firmware allows a full burst up to max_queue. */
-	KUNIT_EXPECT_EQ(test, centauri_tx_queue_limit(0, 128, 64, 16), 64);
-	KUNIT_EXPECT_EQ(test, centauri_tx_queue_limit(80, 128, 64, 16), 64);
-	/* Approaching the cap tapers monotonically down to headroom. */
-	KUNIT_EXPECT_EQ(test, centauri_tx_queue_limit(112, 128, 64, 16), 32);
-	KUNIT_EXPECT_EQ(test, centauri_tx_queue_limit(128, 128, 64, 16), 16);
-	/* Above the cap+headroom budget (e.g. after RX lowers cap) clamps to 1. */
-	KUNIT_EXPECT_EQ(test, centauri_tx_queue_limit(140, 128, 64, 16), 4);
-	KUNIT_EXPECT_EQ(test, centauri_tx_queue_limit(144, 128, 64, 16), 1);
-	KUNIT_EXPECT_EQ(test, centauri_tx_queue_limit(128, 64, 64, 16), 1);
-	KUNIT_EXPECT_EQ(test, centauri_tx_queue_limit(64, 64, 64, 16), 16);
-}
-
 #endif

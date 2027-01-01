@@ -64,11 +64,11 @@
  * reports them sent. Allow up to DATA_TX_INFLIGHT_MAX in flight for pure
  * uploads (enough to saturate aggregation), drop to DATA_TX_INFLIGHT_SHARED
  * while unicast RX data is arriving so downloads are not starved for air time,
- * and keep only DATA_TX_QUEUE_HEADROOM frames in the driver FIFO once firmware
- * approaches the active cap so excess frames wait in fq_codel.
+ * and wake the netdev queue only once at least 48 slots (a full 64 KiB GSO
+ * burst) are free to avoid qdisc gso_skb requeue thrashing.
  */
 #define DATA_TX_QUEUE_LIMIT 64
-#define DATA_TX_QUEUE_HEADROOM 16
+#define DATA_TX_QUEUE_WAKE (DATA_TX_QUEUE_LIMIT / 4)
 #define DATA_TX_INFLIGHT_MAX 128
 #define DATA_TX_INFLIGHT_SHARED 64
 #define DATA_TX_PACING_SHIFT 7
@@ -188,7 +188,6 @@ struct centauri_wifi {
 	u32 data_tx_submitted, data_tx_completed, data_tx_failed;
 	u32 data_tx_coalesced, data_tx_bad;
 	u32 data_tx_capped, data_tx_cap_bypassed;
-	u32 data_tx_inflight, data_tx_cap;
 	unsigned long data_tx_completed_at;
 	struct centauri_tx_fair tx_fair;
 	struct napi_struct rx_napi;
@@ -874,7 +873,6 @@ static void data_tx_reset(struct centauri_wifi *wifi)
 {
 	data_tx_release_skbs(wifi);
 	centauri_tx_fair_reset(&wifi->tx_fair);
-	WRITE_ONCE(wifi->data_tx_cap, DATA_TX_INFLIGHT_MAX);
 }
 
 /* Serialized with the firmware poller. Payload slots remain owned until a
@@ -1038,9 +1036,6 @@ static void drain_data_tx(struct centauri_wifi *wifi)
 		post = next;
 		posted = true;
 	}
-	inflight = wifi->data_tx_submitted - wifi->data_tx_completed;
-	WRITE_ONCE(wifi->data_tx_inflight, inflight);
-	WRITE_ONCE(wifi->data_tx_cap, cap);
 	if (posted || completed) {
 		dma_wmb();
 		if (posted)
@@ -1050,9 +1045,7 @@ static void drain_data_tx(struct centauri_wifi *wifi)
 	}
 	if (wifi->connected && !READ_ONCE(wifi->stopping) &&
 	    !READ_ONCE(wifi->transport_paused) && netif_running(wifi->netdev) &&
-	    skb_queue_len(&wifi->data_tx_queue) <
-	    centauri_tx_queue_limit(inflight, cap, DATA_TX_QUEUE_LIMIT,
-				    DATA_TX_QUEUE_HEADROOM))
+	    skb_queue_len(&wifi->data_tx_queue) <= DATA_TX_QUEUE_WAKE)
 		netif_wake_queue(wifi->netdev);
 	if (awdl_active)
 		centauri_awdl_drain_tx(wifi->awdl);
@@ -4582,11 +4575,6 @@ static int net_stop(struct net_device *netdev)
 static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 {
 	struct centauri_wifi *wifi = *(struct centauri_wifi **)netdev_priv(netdev);
-	u32 cap = READ_ONCE(wifi->data_tx_cap) ?: DATA_TX_INFLIGHT_MAX;
-	unsigned int queue_limit =
-		centauri_tx_queue_limit(READ_ONCE(wifi->data_tx_inflight), cap,
-					DATA_TX_QUEUE_LIMIT,
-					DATA_TX_QUEUE_HEADROOM);
 
 	if (READ_ONCE(wifi->transport_paused)) {
 		netif_stop_queue(netdev);
@@ -4598,7 +4586,7 @@ static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
-	if (skb_queue_len(&wifi->data_tx_queue) >= queue_limit) {
+	if (skb_queue_len(&wifi->data_tx_queue) >= DATA_TX_QUEUE_LIMIT) {
 		netif_stop_queue(netdev);
 		mod_delayed_work(system_percpu_wq, &wifi->link_work, 0);
 		return NETDEV_TX_BUSY;
@@ -4615,7 +4603,7 @@ static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 			spin_unlock(&wifi->ps_tx_lock);
 		}
 	}
-	if (skb_queue_len(&wifi->data_tx_queue) >= queue_limit)
+	if (skb_queue_len(&wifi->data_tx_queue) >= DATA_TX_QUEUE_LIMIT)
 		netif_stop_queue(netdev);
 	mod_delayed_work(system_percpu_wq, &wifi->link_work, 0);
 	return NETDEV_TX_OK;

@@ -85,21 +85,4 @@ static inline u32 centauri_tx_inflight_limit(const struct centauri_tx_fair *fair
 	return centauri_tx_rx_active(fair, now) ? shared_limit : solo_limit;
 }
 
-/*
- * Cap the driver-side FIFO between net_transmit() and ring 25 so excess frames
- * wait in the qdisc (fq_codel) instead of piling up behind bulk uploads. While
- * the firmware ring is empty a burst may fill up to @max_queue; once firmware
- * approaches @cap, keep only @headroom frames buffered in the driver.
- */
-static inline unsigned int centauri_tx_queue_limit(u32 inflight, u32 cap,
-						   unsigned int max_queue,
-						   unsigned int headroom)
-{
-	u32 budget = cap + headroom;
-
-	if (inflight >= budget)
-		return 1;
-	return clamp_t(unsigned int, budget - inflight, 1, max_queue);
-}
-
 #endif

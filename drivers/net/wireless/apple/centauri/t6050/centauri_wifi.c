@@ -39,14 +39,15 @@
 /*
  * Frames waiting for a ring slot, and frames the firmware holds until it
  * reports them sent. Allow up to DATA_TX_INFLIGHT_MAX in flight for pure
- * uploads (enough to saturate aggregation), drop to DATA_TX_INFLIGHT_SHARED
- * while unicast RX data is arriving so downloads are not starved for air time,
- * and keep only DATA_TX_QUEUE_HEADROOM frames in the driver FIFO once firmware
- * approaches the active cap so excess frames wait in fq_codel.
+ * uploads (enough to saturate aggregation while deferred skb completion lets
+ * TSQ bound per-socket depth), drop to DATA_TX_INFLIGHT_SHARED while unicast
+ * RX data is arriving so downloads are not starved for air time, and wake the
+ * netdev queue only once at least 48 slots (a full 64 KiB GSO burst) are free
+ * to avoid qdisc gso_skb requeue thrashing.
  */
 #define DATA_TX_QUEUE_LIMIT 64
-#define DATA_TX_QUEUE_HEADROOM 16
-#define DATA_TX_INFLIGHT_MAX 128
+#define DATA_TX_QUEUE_WAKE (DATA_TX_QUEUE_LIMIT / 4)
+#define DATA_TX_INFLIGHT_MAX 256
 #define DATA_TX_INFLIGHT_SHARED 64
 /*
  * TCP sizes its bursts, its small-queue budget and (BBR) the extra
@@ -1041,12 +1042,9 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 	}
 	if (!defer)
 		data_tx_ring(wifi);
-	inflight = wifi->data_tx_submitted - wifi->data_tx_completed;
 	/* Under data_tx_lock, so net_transmit() cannot stop it after this. */
 	if (data_tx_open(wifi) &&
-	    skb_queue_len(&wifi->data_tx_queue) <
-	    centauri_tx_queue_limit(inflight, cap, DATA_TX_QUEUE_LIMIT,
-				    DATA_TX_QUEUE_HEADROOM))
+	    skb_queue_len(&wifi->data_tx_queue) <= DATA_TX_QUEUE_WAKE)
 		netif_wake_queue(wifi->netdev);
 }
 
@@ -4845,15 +4843,7 @@ static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 		spin_unlock(&wifi->data_tx_lock);
 		goto drop;
 	}
-	u32 cap = centauri_tx_inflight_limit(&wifi->tx_fair, jiffies,
-					     DATA_TX_INFLIGHT_MAX,
-					     DATA_TX_INFLIGHT_SHARED);
-	u32 inflight = wifi->data_tx_submitted - wifi->data_tx_completed;
-	unsigned int queue_limit =
-		centauri_tx_queue_limit(inflight, cap, DATA_TX_QUEUE_LIMIT,
-					DATA_TX_QUEUE_HEADROOM);
-
-	if (skb_queue_len(&wifi->data_tx_queue) >= queue_limit) {
+	if (skb_queue_len(&wifi->data_tx_queue) >= DATA_TX_QUEUE_LIMIT) {
 		netif_stop_queue(netdev);
 		/* The stack retries later: ring for what is already posted. */
 		data_tx_doorbell(wifi);
@@ -4870,11 +4860,7 @@ static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 	skb_queue_tail(&wifi->data_tx_queue, skb);
 	ps_note(wifi, &wifi->ps_tx, 1, !is_multicast_ether_addr(skb->data));
 	data_tx_run(wifi, more, NULL);
-	inflight = wifi->data_tx_submitted - wifi->data_tx_completed;
-	queue_limit = centauri_tx_queue_limit(inflight, cap,
-					      DATA_TX_QUEUE_LIMIT,
-					      DATA_TX_QUEUE_HEADROOM);
-	if (skb_queue_len(&wifi->data_tx_queue) >= queue_limit) {
+	if (skb_queue_len(&wifi->data_tx_queue) >= DATA_TX_QUEUE_LIMIT) {
 		netif_stop_queue(netdev);
 		/* No frame follows a stopped queue. */
 		data_tx_doorbell(wifi);
