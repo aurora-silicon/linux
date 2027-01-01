@@ -3,6 +3,7 @@
  * KUnit tests for Apple SoC CLPC (included directly by clpc.c).
  */
 
+#include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/completion.h>
 
@@ -2933,3 +2934,389 @@ static struct kunit_suite apple_clpc_policy_suite = {
 };
 
 kunit_test_suite(apple_clpc_policy_suite);
+
+/* The M5 Air's P cluster, as cpufreq has it. */
+static struct cpufreq_frequency_table apple_clpc_t8142_p_table[] = {
+	{ .frequency = 300000 },
+	{ .frequency = 1308000 },
+	{ .frequency = 2220000 },
+	{ .frequency = 4464000 },
+	{ .frequency = CPUFREQ_TABLE_END },
+};
+
+struct apple_clpc_thermal_test {
+	struct apple_clpc_work_probe probe;
+	struct cpufreq_policy pol;
+	struct device_node smc_np;
+	struct apple_clpc_gpu gpu;
+};
+
+static struct cpufreq_policy *
+apple_clpc_test_thermal_policy_get(const struct apple_clpc_cluster *cl)
+{
+	struct apple_clpc_thermal_test *ctx = kunit_get_current_test()->priv;
+
+	kobject_get(&ctx->pol.kobj);
+	return &ctx->pol;
+}
+
+static void apple_clpc_test_thermal_policy_release(struct kobject *kobj)
+{
+}
+
+static const struct kobj_type apple_clpc_test_thermal_policy_ktype = {
+	.release = apple_clpc_test_thermal_policy_release,
+};
+
+static void apple_clpc_test_thermal_demand(struct apple_clpc *clpc)
+{
+	clpc->thermal_nb.notifier_call(&clpc->thermal_nb, APPLE_SMC_THERMAL_SLEEP_DEMAND, NULL);
+}
+
+static int apple_clpc_thermal_test_init(struct kunit *test)
+{
+	struct apple_clpc_thermal_test *ctx;
+	struct cpufreq_policy *pol;
+	struct apple_clpc *clpc;
+	struct device *dev;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dev = kunit_device_register(test, "apple-clpc-thermal-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	clpc = &ctx->probe.clpc;
+	pol = &ctx->pol;
+	init_rwsem(&pol->rwsem);
+	kobject_init(&pol->kobj, &apple_clpc_test_thermal_policy_ktype);
+	freq_constraints_init(&pol->constraints);
+	mutex_init(&clpc->sample_lock);
+	mutex_init(&clpc->qos_lock);
+	mutex_init(&clpc->idle_lock);
+	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
+	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
+	test->priv = ctx;
+
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->clusters[0].cpus, GFP_KERNEL));
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&pol->cpus, GFP_KERNEL));
+
+	cpumask_set_cpu(0, pol->cpus);
+	pol->freq_table = apple_clpc_t8142_p_table;
+	pol->cpuinfo.min_freq = 300000;
+	pol->cpuinfo.max_freq = 4464000;
+	kunit_activate_static_stub(test, apple_clpc_cluster_policy_get,
+				   apple_clpc_test_thermal_policy_get);
+
+	dev_set_drvdata(dev, clpc);
+	clpc->dev = dev;
+	clpc->hw = &apple_clpc_hw_t8142;
+	clpc->smc_np = &ctx->smc_np;
+	clpc->adapter_keys_checked = true;
+	clpc->low_power_khz = apple_clpc_hw_t8142.low_power_khz;
+	clpc->low_power_mw = 9000;
+	clpc->gpu_power_cap = true;
+	clpc->gpu = &ctx->gpu;
+	kref_init(&ctx->gpu.ref);
+	clpc->policy_nb_added = true;
+	clpc->nr_clusters = 1;
+	cpumask_copy(clpc->covered, cpu_possible_mask);
+	cpumask_set_cpu(0, clpc->clusters[0].cpus);
+	apple_clpc_thermal_nb_register(clpc);
+	KUNIT_EXPECT_EQ(test, clpc->thermal_nb_added, IS_REACHABLE(CONFIG_MFD_MACSMC));
+	clpc->power_next = jiffies + 10 * HZ;
+	return 0;
+}
+
+static void apple_clpc_thermal_test_exit(struct kunit *test)
+{
+	struct apple_clpc_thermal_test *ctx = test->priv;
+	struct apple_clpc *clpc;
+
+	if (!ctx)
+		return;
+	clpc = &ctx->probe.clpc;
+	if (clpc->thermal_nb_added)
+		KUNIT_EXPECT_EQ(test, apple_smc_unregister_thermal_notifier(&clpc->thermal_nb), 0);
+	WRITE_ONCE(clpc->stopped, true);
+	cancel_delayed_work_sync(&clpc->work);
+	cancel_delayed_work_sync(&clpc->idle_work);
+	if (freq_qos_request_active(&clpc->clusters[0].max_qos))
+		freq_qos_remove_request(&clpc->clusters[0].max_qos);
+	kobject_put(&ctx->pol.kobj);
+	free_cpumask_var(ctx->pol.cpus);
+	free_cpumask_var(clpc->clusters[0].cpus);
+	free_cpumask_var(clpc->covered);
+}
+
+static int apple_clpc_test_max(struct apple_clpc_thermal_test *ctx)
+{
+	return freq_qos_read_value(&ctx->pol.constraints, FREQ_QOS_MAX);
+}
+
+static void apple_clpc_thermal_idle_test(struct kunit *test)
+{
+	struct apple_clpc_thermal_test *ctx = test->priv;
+	struct apple_clpc *clpc = &ctx->probe.clpc;
+
+	/* A PMC with deferrable idle work. A request races the idle decision. */
+	clpc->has_pmc = true;
+	clpc->hw = &apple_clpc_hw_generic;
+	apple_clpc_queue(clpc, true);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), FREQ_QOS_MAX_DEFAULT_VALUE);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(clpc->gpu), 0u);
+	apple_clpc_test_thermal_demand(clpc);
+	flush_delayed_work(&clpc->work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->probe.work_runs), 1);
+	apple_clpc_queue(clpc, true);
+	flush_delayed_work(&clpc->work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->probe.work_runs), 2);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+	apple_clpc_queue(clpc, true);
+	flush_delayed_work(&clpc->work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->probe.work_runs), 3);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->idle_work));
+}
+
+static void apple_clpc_thermal_no_pmc_test(struct kunit *test)
+{
+	struct apple_clpc_thermal_test *ctx = test->priv;
+	struct apple_clpc *clpc = &ctx->probe.clpc;
+
+	apple_clpc_queue(clpc, true);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+	apple_clpc_test_thermal_demand(clpc);
+	flush_delayed_work(&clpc->work);
+	apple_clpc_queue(clpc, true);
+	flush_delayed_work(&clpc->work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->probe.work_runs), 2);
+	apple_clpc_profile_limit(clpc);
+	apple_clpc_queue(clpc, true);
+	flush_delayed_work(&clpc->work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->probe.work_runs), 3);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+}
+
+static void apple_clpc_thermal_repeat_test(struct kunit *test)
+{
+	struct apple_clpc_thermal_test *ctx = test->priv;
+	struct apple_clpc *clpc = &ctx->probe.clpc;
+
+	apple_clpc_test_thermal_demand(clpc);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+	/* A second request arrives as the first hold expires. */
+	clpc->thermal_until = jiffies;
+	apple_clpc_test_thermal_demand(clpc);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(clpc->gpu), 2250u);
+	clpc->thermal_until = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), FREQ_QOS_MAX_DEFAULT_VALUE);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(clpc->gpu), 0u);
+}
+
+static void apple_clpc_thermal_missing_qos_test(struct kunit *test)
+{
+	struct apple_clpc_thermal_test *ctx = test->priv;
+	struct apple_clpc *clpc = &ctx->probe.clpc;
+
+	clpc->policy_nb_added = false;
+	apple_clpc_test_thermal_demand(clpc);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), FREQ_QOS_MAX_DEFAULT_VALUE);
+	KUNIT_EXPECT_EQ(test, clpc->thermal_applied, 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(clpc->gpu), 2250u);
+
+	clpc->policy_nb_added = true;
+	clpc->power_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+	KUNIT_EXPECT_EQ(test, clpc->thermal_applied, 1u);
+}
+
+static void apple_clpc_thermal_failed_qos_test(struct kunit *test)
+{
+	struct apple_clpc_thermal_test *ctx = test->priv;
+	struct apple_clpc *clpc = &ctx->probe.clpc;
+	struct freq_qos_request *req = &clpc->clusters[0].max_qos;
+	int ret;
+
+	ret = freq_qos_add_request(&ctx->pol.constraints, req, FREQ_QOS_MAX,
+				   FREQ_QOS_MAX_DEFAULT_VALUE);
+	KUNIT_ASSERT_GE(test, ret, 0);
+	/* An unsupported request type makes freq_qos_apply() return -EINVAL. */
+	req->type = 0;
+	apple_clpc_test_thermal_demand(clpc);
+	apple_clpc_profile_limit(clpc);
+	req->type = FREQ_QOS_MAX;
+	KUNIT_EXPECT_EQ(test, clpc->update_errors, 1UL);
+	KUNIT_EXPECT_EQ(test, clpc->thermal_applied, 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), FREQ_QOS_MAX_DEFAULT_VALUE);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(clpc->gpu), 2250u);
+	clpc->power_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+}
+
+static void apple_clpc_thermal_no_gpu_test(struct kunit *test)
+{
+	struct apple_clpc_thermal_test *ctx = test->priv;
+	struct apple_clpc *clpc = &ctx->probe.clpc;
+
+	/* Only the provider reference exists. No consumer has taken the cap. */
+	KUNIT_EXPECT_EQ(test, kref_read(&clpc->gpu->ref), 1u);
+	apple_clpc_test_thermal_demand(clpc);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(clpc->gpu), 2250u);
+	clpc->gpu = NULL;
+	clpc->power_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+}
+
+static void apple_clpc_thermal_delayed_worker_test(struct kunit *test)
+{
+	struct apple_clpc_thermal_test *ctx = test->priv;
+	struct apple_clpc *clpc = &ctx->probe.clpc;
+	unsigned long now;
+
+	apple_clpc_test_thermal_demand(clpc);
+	/* Even an expired deadline must not eat an unprocessed demand. */
+	clpc->thermal_until = jiffies;
+	now = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(clpc->gpu), 2250u);
+	KUNIT_EXPECT_TRUE(test, time_after_eq(clpc->thermal_until, now + 30 * HZ));
+}
+
+static void apple_clpc_thermal_suspend_test(struct kunit *test)
+{
+	struct apple_clpc_thermal_test *ctx = test->priv;
+	struct apple_clpc *clpc = &ctx->probe.clpc;
+
+	KUNIT_ASSERT_EQ(test, apple_clpc_suspend(clpc->dev), 0);
+	apple_clpc_test_thermal_demand(clpc);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), FREQ_QOS_MAX_DEFAULT_VALUE);
+	KUNIT_ASSERT_EQ(test, apple_clpc_resume(clpc->dev), 0);
+	flush_delayed_work(&clpc->work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->probe.work_runs), 1);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(clpc->gpu), 2250u);
+}
+
+static void apple_clpc_thermal_hotplug_test(struct kunit *test)
+{
+	struct apple_clpc_thermal_test *ctx = test->priv;
+	struct apple_clpc *clpc = &ctx->probe.clpc;
+
+	clpc->low_power_khz = 0;
+	clpc->low_power_mw = 0;
+	KUNIT_EXPECT_TRUE(test, apple_clpc_wants_cpuhp(clpc));
+	cpumask_clear(ctx->pol.cpus);
+	apple_clpc_test_thermal_demand(clpc);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), FREQ_QOS_MAX_DEFAULT_VALUE);
+	/* A late policy needs the cap even if it skipped the hotplug callback. */
+	atomic_set(&clpc->policy_recreated, 0);
+	cpumask_set_cpu(0, ctx->pol.cpus);
+	clpc->power_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+
+	/* On reactivation the callback must not wait for the usual deadline. */
+	KUNIT_ASSERT_EQ(test, apple_clpc_cpu_online(0, &clpc->cpuhp_node), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->policy_recreated), 1);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+}
+
+static void apple_clpc_thermal_offline_test(struct kunit *test)
+{
+	struct apple_clpc_thermal_test *ctx = test->priv;
+	struct apple_clpc *clpc = &ctx->probe.clpc;
+	struct apple_clpc_cluster *cl = &clpc->clusters[0];
+
+	apple_clpc_test_thermal_demand(clpc);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_ASSERT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+
+	/* The last CPU leaves, but cpufreq keeps the policy and its QoS. */
+	cpumask_clear(ctx->pol.cpus);
+	cpumask_clear(cl->cpus);
+	clpc->power_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+
+	/* A CPU can return before cpufreq reactivates the policy. */
+	cpumask_set_cpu(0, cl->cpus);
+	KUNIT_ASSERT_EQ(test, apple_clpc_cpu_online(0, &clpc->cpuhp_node), 0);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->policy_recreated), 1);
+	cpumask_set_cpu(0, ctx->pol.cpus);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+
+	/* Expiry must still remove the ceiling on an inactive policy. */
+	cpumask_clear(ctx->pol.cpus);
+	cpumask_clear(cl->cpus);
+	clpc->thermal_until = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), FREQ_QOS_MAX_DEFAULT_VALUE);
+}
+
+static void apple_clpc_thermal_release_test(struct kunit *test)
+{
+	struct apple_clpc_thermal_test *ctx = test->priv;
+	struct apple_clpc *clpc = &ctx->probe.clpc;
+	unsigned int max_level;
+
+	kref_get(&clpc->gpu->ref);
+	apple_clpc_test_thermal_demand(clpc);
+	apple_clpc_profile_limit(clpc);
+	kref_put(&clpc->gpu->ref, apple_clpc_gpu_free);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(clpc->gpu, &max_level),
+			(unsigned int)APPLE_CLPC_GPU_CAP_MAX_LEVEL);
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(clpc->dev, PLATFORM_PROFILE_PERFORMANCE), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), 1308000);
+	clpc->thermal_until = jiffies;
+	clpc->power_next = jiffies + 10 * HZ;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_test_max(ctx), FREQ_QOS_MAX_DEFAULT_VALUE);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(clpc->gpu), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(clpc->gpu, NULL), 0u);
+	flush_delayed_work(&clpc->work);
+	apple_clpc_queue(clpc, true);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+}
+
+static struct kunit_case apple_clpc_thermal_cases[] = {
+	KUNIT_CASE(apple_clpc_thermal_idle_test),
+	KUNIT_CASE(apple_clpc_thermal_no_pmc_test),
+	KUNIT_CASE(apple_clpc_thermal_repeat_test),
+	KUNIT_CASE(apple_clpc_thermal_missing_qos_test),
+	KUNIT_CASE(apple_clpc_thermal_failed_qos_test),
+	KUNIT_CASE(apple_clpc_thermal_no_gpu_test),
+	KUNIT_CASE(apple_clpc_thermal_delayed_worker_test),
+	KUNIT_CASE(apple_clpc_thermal_suspend_test),
+	KUNIT_CASE(apple_clpc_thermal_hotplug_test),
+	KUNIT_CASE(apple_clpc_thermal_offline_test),
+	KUNIT_CASE(apple_clpc_thermal_release_test),
+	{}
+};
+
+static struct kunit_suite apple_clpc_thermal_suite = {
+	.name = "apple-clpc-thermal",
+	.init = apple_clpc_thermal_test_init,
+	.exit = apple_clpc_thermal_test_exit,
+	.test_cases = apple_clpc_thermal_cases,
+};
+
+kunit_test_suite(apple_clpc_thermal_suite);

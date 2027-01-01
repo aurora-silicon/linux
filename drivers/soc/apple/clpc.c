@@ -150,6 +150,15 @@ enum apple_clpc_rail {
 #define APPLE_CLPC_ADAPTER_FAST_RELEASE_PCT	50
 #define APPLE_CLPC_ADAPTER_MAX_ERRORS		3
 
+/*
+ * The SMC asks for a system sleep when the machine gets too hot, and cuts the
+ * power if that keeps being ignored. Heat in the case outlasts the load, so
+ * hold the lowest limits for 30 s after the last request, as apple-pmp-thermal
+ * does on the M4. Without a low-power target the GPU gets this budget.
+ */
+#define APPLE_CLPC_THERMAL_HOLD_MS		30000
+#define APPLE_CLPC_THERMAL_GPU_MW		2000
+
 /* Why the last vote was cast, for debugfs */
 #define APPLE_CLPC_REASON_CPU		BIT(0)
 #define APPLE_CLPC_REASON_HOST_GPU	BIT(1)
@@ -453,6 +462,13 @@ struct apple_clpc {
 	unsigned int adapter_target_mw;
 	int adapter_pstr_mw;
 	unsigned int adapter_gpu_cap_mw;
+	/* The SMC's thermal sleep requests: hold the lowest limits until @thermal_until */
+	struct notifier_block thermal_nb;
+	bool thermal_nb_added;
+	bool thermal_pending;
+	bool thermal_held;
+	unsigned int thermal_applied;
+	unsigned long thermal_until;
 	/* Optional hardware CPU/cluster energy accumulators (apple,energy-monitor) */
 	void __iomem *energy_regs[APPLE_CLPC_MAX_ENERGY_REGS];
 	unsigned int nr_energy_regs;
@@ -583,11 +599,10 @@ EXPORT_SYMBOL_GPL(apple_clpc_gpu_set_power_mw);
  * apple_clpc_gpu_power_cap() - The GPU power cap allowed by CLPC
  * @gpu: the GPU input, from apple_clpc_gpu_get()
  *
- * Returns the stricter of the low-power profile cap (apple,low-power-mw) and
- * the low-battery AC adapter soft-cap (when AC is online at low battery and
- * total system power exceeds the adapter budget). Both controllers shed GPU
- * power first while the GPU is active and restore it after the CPU ceilings
- * once power drops back below target.
+ * Returns the strictest of the thermal cap, the low-power profile cap
+ * (apple,low-power-mw) and the low-battery AC adapter soft-cap. The latter
+ * two controllers shed GPU power first while the GPU is active and restore
+ * it after the CPU ceilings once power drops back below target.
  *
  * Return: the cap in mW, or 0 when the GPU is not limited.
  */
@@ -606,6 +621,7 @@ EXPORT_SYMBOL_GPL(apple_clpc_gpu_power_cap);
  * than a firmware milliwatt budget: returns 0 when the GPU is not reduced,
  * rising up to *@max_level as the low-power profile or low-battery AC adapter
  * loop steps the GPU cap down to its minimum (whichever is stricter).
+ * A thermal sleep request goes straight to the maximum reduction.
  *
  * Return: the current reduction level (0..*@max_level).
  */
@@ -1382,6 +1398,23 @@ static void apple_clpc_seed_wake(struct apple_clpc *clpc)
 	}
 }
 
+/* A frozen or delayed sampler must still act on the first pass it gets. */
+static bool apple_clpc_update_thermal_hold(struct apple_clpc *clpc, unsigned long now)
+{
+	if (READ_ONCE(clpc->thermal_pending)) {
+		/* Coalesce requests up to this pass. Only the sampler owns the deadline. */
+		WRITE_ONCE(clpc->thermal_pending, false);
+		WRITE_ONCE(clpc->thermal_until, now + msecs_to_jiffies(APPLE_CLPC_THERMAL_HOLD_MS));
+		return true;
+	}
+	return clpc->thermal_held && time_before(now, clpc->thermal_until);
+}
+
+static bool apple_clpc_thermal_limited(const struct apple_clpc *clpc)
+{
+	return READ_ONCE(clpc->thermal_held) || READ_ONCE(clpc->thermal_pending);
+}
+
 static int apple_clpc_cpu_online(unsigned int cpu, struct hlist_node *node)
 {
 	struct apple_clpc *clpc = hlist_entry_safe(node, struct apple_clpc,
@@ -1394,9 +1427,10 @@ static int apple_clpc_cpu_online(unsigned int cpu, struct hlist_node *node)
 	/*
 	 * Re-onlining an inactive cluster policy uses new_policy=false and
 	 * skips CPUFREQ_CREATE_POLICY; nudge sampling so any active low-power
-	 * static ceiling applies immediately.
+	 * static or thermal ceiling applies immediately.
 	 */
-	if (clpc->low_power_khz && READ_ONCE(clpc->low_power)) {
+	if ((clpc->low_power_khz && READ_ONCE(clpc->low_power)) ||
+	    apple_clpc_thermal_limited(clpc)) {
 		atomic_set(&clpc->policy_recreated, 1);
 		if (!READ_ONCE(clpc->stopped))
 			mod_delayed_work(system_freezable_power_efficient_wq, &clpc->work, 0);
@@ -1530,17 +1564,15 @@ static unsigned int apple_clpc_adapter_interval_ms(const struct apple_clpc *clpc
 	return APPLE_CLPC_ADAPTER_IDLE_MS;
 }
 
-static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
+static void apple_clpc_queue_next(struct apple_clpc *clpc, bool idle)
 {
-	if (READ_ONCE(clpc->stopped))
-		return;
-
 	if (!clpc->has_pmc) {
 		unsigned long delay;
 
 		if (apple_clpc_power_limited(clpc)) {
 			delay = msecs_to_jiffies(APPLE_CLPC_POWER_MS);
-		} else if (apple_clpc_adapter_limited(clpc)) {
+		} else if (apple_clpc_adapter_limited(clpc) ||
+			   apple_clpc_thermal_limited(clpc)) {
 			delay = msecs_to_jiffies(APPLE_CLPC_ADAPTER_STEP_MS);
 		} else if (!cpumask_equal(clpc->covered, cpu_possible_mask)) {
 			delay = HZ;
@@ -1562,6 +1594,8 @@ static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
 		return;
 	}
 
+	/* A thermal hold must expire even if every CPU stays idle. */
+	idle = idle && !apple_clpc_thermal_limited(clpc);
 	if (idle && atomic_read(&clpc->policy_recreated)) {
 		cancel_delayed_work(&clpc->idle_work);
 		mod_delayed_work(system_freezable_power_efficient_wq, &clpc->work,
@@ -1597,6 +1631,17 @@ static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
 	queue_delayed_work(system_freezable_power_efficient_wq,
 			   idle ? &clpc->idle_work : &clpc->work,
 			   msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS));
+}
+
+static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
+{
+	if (READ_ONCE(clpc->stopped))
+		return;
+
+	apple_clpc_queue_next(clpc, idle);
+	/* An idle decision can cancel or postpone a concurrent notifier's kick. */
+	if (READ_ONCE(clpc->thermal_pending))
+		mod_delayed_work(system_freezable_power_efficient_wq, &clpc->work, 0);
 }
 
 /*
@@ -2316,9 +2361,18 @@ static unsigned int apple_clpc_adapter_gpu_level_of(unsigned int target_mw,
 	return DIV_ROUND_CLOSEST((target_mw - cap) * APPLE_CLPC_GPU_CAP_MAX_LEVEL, span);
 }
 
+/* The GPU's budget while the SMC asks for less heat: the low-power profile's lowest cap. */
+static unsigned int apple_clpc_thermal_gpu_mw(const struct apple_clpc *clpc)
+{
+	if (!clpc->low_power_mw)
+		return APPLE_CLPC_THERMAL_GPU_MW;
+	return max(clpc->low_power_mw / APPLE_CLPC_GPU_CAP_MIN_DIV, 1U);
+}
+
 /*
- * Publish the stricter of the low-power GPU cap and the low-battery AC adapter
- * GPU cap to @clpc->gpu so neither controller can clobber the other.
+ * Publish the strictest of the low-power GPU cap, the low-battery AC adapter
+ * GPU cap and the thermal one to @clpc->gpu so that no controller can clobber
+ * another.
  */
 static void apple_clpc_publish_gpu_cap(struct apple_clpc *clpc)
 {
@@ -2339,6 +2393,10 @@ static void apple_clpc_publish_gpu_cap(struct apple_clpc *clpc)
 	if (ad_cap)
 		level = max(level,
 			    apple_clpc_adapter_gpu_level_of(clpc->adapter_target_mw, ad_cap));
+	if (READ_ONCE(clpc->thermal_held)) {
+		cap = min_not_zero(cap, apple_clpc_thermal_gpu_mw(clpc));
+		level = APPLE_CLPC_GPU_CAP_MAX_LEVEL;
+	}
 
 	WRITE_ONCE(gpu->cap_mw, cap);
 	WRITE_ONCE(gpu->cap_level, level);
@@ -2545,6 +2603,7 @@ struct apple_clpc_policy_snap {
 	unsigned int up_khz;
 	unsigned int adapter_down_khz;
 	unsigned int adapter_up_khz;
+	unsigned int thermal_khz;
 };
 
 static int apple_clpc_pick_adapter_step_snap(struct apple_clpc *clpc,
@@ -2866,12 +2925,18 @@ static void __maybe_unused apple_clpc_e_cap(struct apple_clpc *clpc,
  * release hysteresis), while a slow cluster is near saturation alongside a
  * busy faster cluster across the 100 ms window (slow-cluster cap), and
  * while all-core load holds a faster cluster (sustained CPU rail power).
+ * In any profile, a thermal sleep request of the SMC puts every cluster on its
+ * second lowest table row, where the low-power steps end too, and the GPU on
+ * its lowest cap.
  */
 static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 {
 	bool low = READ_ONCE(clpc->low_power);
 	unsigned long now = jiffies;
-	bool due = !time_before(now, clpc->power_next);
+	bool thermal = apple_clpc_update_thermal_hold(clpc, now);
+	bool thermal_changed = thermal != clpc->thermal_held;
+	unsigned int applied = 0;
+	bool due = !time_before(now, clpc->power_next) || thermal_changed;
 	bool recreated = atomic_xchg(&clpc->policy_recreated, 0) != 0;
 	struct apple_clpc_policy_snap snap[APPLE_CLPC_MAX_CLUSTERS] = {};
 	unsigned int all_core[APPLE_CLPC_MAX_CLUSTERS] = {};
@@ -2882,9 +2947,10 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 	int mw, step = 0, s_step = 0, a_step = 0, pick;
 
 	if ((!clpc->low_power_khz && !clpc->has_all_core &&
-	     !apple_clpc_adapter_poll_enabled(clpc)) ||
+	     !apple_clpc_adapter_poll_enabled(clpc) && !thermal && !thermal_changed) ||
 	    (!due && !recreated))
 		return;
+	WRITE_ONCE(clpc->thermal_held, thermal);
 	if (due) {
 		clpc->power_next = now + msecs_to_jiffies(APPLE_CLPC_POWER_MS);
 		if (apple_clpc_power_limited(clpc) != clpc->energy_in_limit) {
@@ -2915,7 +2981,7 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 	}
 	if (!clpc->low_power_khz && !clpc->has_all_core &&
 	    !adapter_fresh && !adapter_cleared && !recreated &&
-	    !apple_clpc_adapter_limited(clpc))
+	    !thermal && !thermal_changed && !apple_clpc_adapter_limited(clpc))
 		return;
 	for (i = 0; i < clpc->nr_clusters; i++) {
 		struct apple_clpc_cluster *cl = &clpc->clusters[i];
@@ -2976,6 +3042,10 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 			a_cur = cl->adapter_khz ?: policy->cpuinfo.max_freq;
 			snap[i].adapter_down_khz = apple_clpc_step_khz(policy, a_cur, false);
 			snap[i].adapter_up_khz = apple_clpc_step_khz(policy, a_cur, true);
+			if (thermal)
+				snap[i].thermal_khz =
+					apple_clpc_step_khz(policy, policy->cpuinfo.min_freq,
+							    true);
 		}
 		up_read(&policy->rwsem);
 		cpufreq_cpu_put(policy);
@@ -3094,14 +3164,14 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 					WRITE_ONCE(cl->adapter_khz, 0);
 				/*
 				 * An offline cluster still holds its policy QoS
-				 * request; withdraw it when leaving low power so
-				 * reactivation does not inherit a stale ceiling.
+				 * request. Keep a thermal ceiling until expiry,
+				 * even when leaving low power.
 				 * If a CPU in the cluster is already online while
 				 * the policy is still inactive (CLPC cpuhp ran
 				 * before cpufreq online), keep retrying until
 				 * the policy activates.
 				 */
-				if (!low && !clpc->adapter_cap_active) {
+				if (!low && !clpc->adapter_cap_active && !thermal) {
 					cl->max_khz = 0;
 					cl->power_khz = 0;
 					WRITE_ONCE(cl->adapter_khz, 0);
@@ -3112,7 +3182,8 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 						clpc->update_errors++;
 				} else if (online) {
 					atomic_set(&clpc->policy_recreated, 1);
-				} else if (!low && freq_qos_request_active(&cl->max_qos)) {
+				} else if (!low && !thermal &&
+					   freq_qos_request_active(&cl->max_qos)) {
 					if (freq_qos_update_request(&cl->max_qos,
 								    FREQ_QOS_MAX_DEFAULT_VALUE) < 0)
 						clpc->update_errors++;
@@ -3133,12 +3204,25 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 			qos_khz = cl->max_khz;
 			if (cl->adapter_khz && (!qos_khz || cl->adapter_khz < qos_khz))
 				qos_khz = cl->adapter_khz;
-			if (freq_qos_request_active(&cl->max_qos) &&
-			    freq_qos_update_request(&cl->max_qos, qos_khz ?:
+			if (snap[i].thermal_khz)
+				qos_khz = min_not_zero(qos_khz, snap[i].thermal_khz);
+			if (!freq_qos_request_active(&cl->max_qos))
+				continue;
+			if (freq_qos_update_request(&cl->max_qos, qos_khz ?:
 						    FREQ_QOS_MAX_DEFAULT_VALUE) < 0)
 				clpc->update_errors++;
+			else if (snap[i].thermal_khz)
+				applied++;
 		}
 	}
+	if (thermal && (thermal_changed || applied != clpc->thermal_applied))
+		dev_warn_ratelimited(clpc->dev,
+				     "SMC thermal limits applied to %u/%u CPU clusters, GPU cap %u mW (%s)\n",
+				     applied, clpc->nr_clusters,
+				     apple_clpc_gpu_power_cap(clpc->gpu),
+				     clpc->gpu && kref_read(&clpc->gpu->ref) > 1 ?
+				     "consumer attached" : "no consumer");
+	clpc->thermal_applied = applied;
 }
 
 static int apple_clpc_floor_update(struct apple_clpc *clpc, u32 floor)
@@ -3561,6 +3645,14 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 				   READ_ONCE(clpc->adapter_soc));
 		}
 	}
+	if (clpc->thermal_nb_added) {
+		unsigned long until = READ_ONCE(clpc->thermal_until), now = jiffies;
+		bool held = READ_ONCE(clpc->thermal_held);
+
+		seq_printf(s, "smc thermal limits: %s, %u ms left\n",
+			   READ_ONCE(clpc->thermal_pending) ? "requested" : held ? "held" : "off",
+			   held && time_before(now, until) ? jiffies_to_msecs(until - now) : 0);
+	}
 	if (clpc->gpu_pmgr) {
 		seq_printf(s, "gpu: powered %u for %u ms, pmp limited ", clpc->gpu_on,
 			   clpc->gpu_on ? jiffies_to_msecs(jiffies - clpc->gpu_on_since) : 0);
@@ -3722,6 +3814,8 @@ static void apple_clpc_stop(void *data)
 	}
 	apple_clpc_ane_detach(clpc->ane);
 	debugfs_remove_recursive(clpc->debugfs);
+	if (clpc->thermal_nb_added)
+		apple_smc_unregister_thermal_notifier(&clpc->thermal_nb);
 	WRITE_ONCE(clpc->stopped, true);
 	atomic_set(&clpc->idle_armed, APPLE_CLPC_IDLE_OFF);
 	if (clpc->cpuhp_added) {
@@ -3809,6 +3903,36 @@ static void apple_clpc_policy_nb_register(struct apple_clpc *clpc)
 	clpc->policy_nb.notifier_call = apple_clpc_policy_notify;
 	clpc->policy_nb_added = !cpufreq_register_notifier(&clpc->policy_nb,
 							   CPUFREQ_POLICY_NOTIFIER);
+}
+
+/*
+ * The SMC's thermal pressure asks for a system sleep. Called from the SMC's
+ * ordered receive work: leave the limits, which take the sampler's lock, to it.
+ */
+static int apple_clpc_thermal_notify(struct notifier_block *nb, unsigned long event,
+				     void *data)
+{
+	struct apple_clpc *clpc = container_of(nb, struct apple_clpc, thermal_nb);
+
+	if (event != APPLE_SMC_THERMAL_SLEEP_DEMAND)
+		return NOTIFY_DONE;
+	dev_warn_ratelimited(clpc->dev, "SMC requested thermal sleep\n");
+	WRITE_ONCE(clpc->thermal_pending, true);
+	if (!READ_ONCE(clpc->stopped))
+		mod_delayed_work(system_freezable_power_efficient_wq, &clpc->work, 0);
+	return NOTIFY_OK;
+}
+
+/* Called once apple_clpc_stop() is set to undo it. */
+static void apple_clpc_thermal_nb_register(struct apple_clpc *clpc)
+{
+	int ret;
+
+	clpc->thermal_nb.notifier_call = apple_clpc_thermal_notify;
+	ret = apple_smc_register_thermal_notifier(&clpc->thermal_nb);
+	clpc->thermal_nb_added = !ret;
+	if (ret)
+		dev_warn(clpc->dev, "no thermal requests from the SMC: %d\n", ret);
 }
 
 /*
@@ -4423,6 +4547,12 @@ static int apple_clpc_init_pmc_inputs(struct apple_clpc *clpc, unsigned int *ane
 	return 0;
 }
 
+/* Per-CPU idle timers, or a ceiling that a cluster coming back online has to get. */
+static bool apple_clpc_wants_cpuhp(const struct apple_clpc *clpc)
+{
+	return clpc->idle_timers || clpc->low_power_khz || clpc->smc_np;
+}
+
 static int apple_clpc_init_sampler(struct apple_clpc *clpc)
 {
 	struct device *dev = clpc->dev;
@@ -4465,7 +4595,7 @@ static int apple_clpc_init_sampler(struct apple_clpc *clpc)
 				    TIMER_DEFERRABLE | TIMER_PINNED);
 		}
 	}
-	if (apple_clpc_cpuhp_state > 0 && (clpc->idle_timers || clpc->low_power_khz)) {
+	if (apple_clpc_cpuhp_state > 0 && apple_clpc_wants_cpuhp(clpc)) {
 		ret = cpuhp_state_add_instance(apple_clpc_cpuhp_state,
 					       &clpc->cpuhp_node);
 		if (ret)
@@ -4502,6 +4632,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	clpc->has_pmc = clpc->pmc && apple_pmc_rail_count(clpc->pmc) > 0;
 	clpc->ane_cpu = -ENODEV;
 	clpc->ane_until = jiffies;
+	clpc->thermal_until = jiffies;
 
 	ret = apple_clpc_init_profile(clpc, &has_profile);
 	if (ret)
@@ -4600,6 +4731,8 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	clpc->adapter_pstr_mw = -1;
 	if (clpc->low_power_khz || clpc->has_all_core || clpc->smc_np)
 		apple_clpc_policy_nb_register(clpc);
+	if (clpc->smc_np)
+		apple_clpc_thermal_nb_register(clpc);
 	if (has_profile) {
 		struct device *ppdev;
 
@@ -4691,11 +4824,11 @@ static int apple_clpc_resume(struct device *dev)
 	/*
 	 * Clearing max_khz/adapter_khz above invalidates the cached ceilings;
 	 * schedule one pass after wake so static ceilings (low_power_mw == 0),
-	 * standalone CLPC adapter ceilings, and idle-timer systems refresh
-	 * max_qos promptly.
+	 * standalone CLPC adapter ceilings, thermal limits, and idle-timer
+	 * systems refresh max_qos promptly.
 	 */
 	if ((clpc->low_power_khz && READ_ONCE(clpc->low_power)) ||
-	    was_adapter_limited)
+	    was_adapter_limited || apple_clpc_thermal_limited(clpc))
 		atomic_set(&clpc->policy_recreated, 1);
 	/* A board ceiling held into the sleep drops at the first sample. */
 	apple_clpc_queue(clpc, !clpc->has_all_core);
