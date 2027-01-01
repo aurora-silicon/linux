@@ -10285,9 +10285,11 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 }
 
 /*
- * J313 BrightnessLCD::nitsToDBV rejects 395 nits and above.  iDAC 1956 is
- * accepted and 1957 is not, so 394 is the brightest level that applies.
- * apple,max-brightness on this panel is 420; 100% must land on 394.
+ * J313 BrightnessLCD::nitsToDBV on pre-27 firmware (measured on 13.5)
+ * rejects 395 nits and above: iDAC 1956 is accepted and 1957 is not, so
+ * 394 is the brightest level that applies.  apple,max-brightness on this
+ * panel is 420; 100% must land on 394 on those firmware versions while
+ * firmware 27.x keeps the device-tree maximum.
  */
 #define DCP_J313_MAX_NITS 394U
 
@@ -10301,6 +10303,22 @@ static bool dcp_panel_is_j313(const struct apple_dcp *dcp,
 	     !strcmp(dcp->panel_identity->adt.name, "J313")))
 		return true;
 	return false;
+}
+
+static void dcp_panel_apply_j313_cap(struct apple_dcp *dcp,
+				     const struct device_node *panel_np)
+{
+	if (!dcp_panel_is_j313(dcp, panel_np) ||
+	    dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		return;
+
+	if (dcp->brightness.maximum > DCP_J313_MAX_NITS) {
+		dcp->brightness.maximum = DCP_J313_MAX_NITS;
+		if (dcp->brightness.nits > (int)DCP_J313_MAX_NITS)
+			dcp->brightness.nits = DCP_J313_MAX_NITS;
+		dev_info(dcp->dev, "capping panel backlight at %u nits\n",
+			 DCP_J313_MAX_NITS);
+	}
 }
 
 /*
@@ -10491,18 +10509,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 			dcp->panel_cold_poweron =
 				dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
 				dcp_panel_handed_over(panel_np);
-			/*
-			 * Only this panel.  The backlight device's maximum is
-			 * this value, so 100% asks the firmware for
-			 * DCP_J313_MAX_NITS.
-			 */
-			if (dcp->brightness.maximum > DCP_J313_MAX_NITS) {
-				dcp->brightness.maximum = DCP_J313_MAX_NITS;
-				if (dcp->brightness.nits > (int)DCP_J313_MAX_NITS)
-					dcp->brightness.nits = DCP_J313_MAX_NITS;
-				dev_info(dev, "capping panel backlight at %u nits\n",
-					 DCP_J313_MAX_NITS);
-			}
+			dcp_panel_apply_j313_cap(dcp, panel_np);
 		}
 		of_node_put(panel_np);
 		/* Read target metadata for H17P and desktop firmware alike. */
