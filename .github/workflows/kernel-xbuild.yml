@@ -2,7 +2,7 @@
 #
 # Cross-compiled kernel check, phase 1 (.github/CROSS-BUILD.md).
 #
-# Builds the fleet kernel for arm64 on an x86_64 self-hosted runner with the
+# Builds the fleet kernel for arm64 on a hosted x86_64 runner with the
 # same script and pinned toolchain versions as kernel-release.yml, and uploads
 # the result with its SHA256SUMS as a workflow artifact. A GitHub-hosted job
 # then downloads it, checks every file against SHA256SUMS and against the
@@ -23,8 +23,8 @@
 #   push to main           only while the repository variable AURORA_XBUILD
 #                          is `on`; one running build, the newest push waits
 # AURORA_XBUILD=off stops every new build. Fork PRs and bots never start
-# one. AURORA_SELF_HOSTED keeps its usual meaning: main builds need `on` or
-# `main`, PR builds need `on`.
+# one. Runs on the hosted x86_64 runner (`do-aurora-x64-16x32`) rather than
+# the self-hosted buildbox runner group.
 
 name: kernel-xbuild
 
@@ -54,15 +54,13 @@ jobs:
           github.repository == 'aurora-silicon/linux' &&
           !endsWith(github.actor, '[bot]') &&
           ((github.event_name == 'pull_request_target' &&
-            vars.AURORA_SELF_HOSTED == 'on' &&
             github.event.pull_request.head.repo.full_name == github.repository &&
             contains(github.event.pull_request.labels.*.name, 'xbuild') &&
             (github.event.action != 'labeled' || github.event.label.name == 'xbuild')) ||
            ((github.event_name == 'workflow_dispatch' ||
              (github.event_name == 'push' && vars.AURORA_XBUILD == 'on')) &&
-            github.ref == 'refs/heads/main' &&
-            (vars.AURORA_SELF_HOSTED == 'on' || vars.AURORA_SELF_HOSTED == 'main'))) }}
-    runs-on: [self-hosted, linux, x64, aurora-buildbox]
+            github.ref == 'refs/heads/main')) }}
+    runs-on: ${{ github.repository == 'aurora-silicon/linux' && 'do-aurora-x64-16x32' || 'ubuntu-24.04' }}
     timeout-minutes: 300
     # Job level, so the skipped runs of unlabelled PR events never cancel a build.
     concurrency:
@@ -100,6 +98,9 @@ jobs:
       - name: Install build dependencies
         run: |
           set -euo pipefail
+          if [ -d /etc/apt/sources.list.d ]; then
+            sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
+          fi
           sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             bc bison flex libelf-dev libssl-dev libdw-dev zlib1g-dev libxml2 cmake \
@@ -203,9 +204,8 @@ jobs:
           path: dist
 
       # The digest comes from the build job's outputs, the files from the
-      # artifact store. Both were produced by the self-hosted build, so this
-      # proves the artifact was not changed after the build, not that the
-      # build was honest (see the threat model in the document).
+      # artifact store. Both were produced by the cross build, so this proves
+      # the artifact was not changed after the build.
       - name: Check the artifact against SHA256SUMS and the build job's digest
         env:
           WANT: ${{ needs.xbuild.outputs.sums }}
