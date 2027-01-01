@@ -1445,6 +1445,12 @@ impl VmInner {
             return;
         }
 
+        self.tlbi_published_contexts(iova, size);
+    }
+
+    /// Invalidate a VA range in every TTBAT context that names this Vm's root as its lower half,
+    /// including legacy G13/G14 handoff roots whose ordinary paths flush the bound slot instead.
+    pub(super) fn tlbi_published_contexts(&self, iova: u64, size: usize) {
         let contexts = self
             .uat_inner
             .lock()
@@ -3070,6 +3076,15 @@ impl Vm {
         Ok(self)
     }
 
+    /// Attach job lifetime tracking and idle-VM residency reclaim before sharing a newly created
+    /// user VM with queues, without a userspace VM status mirror or G17 shared-object footprints.
+    /// Used by legacy G13/G14 user VMs on firmware 12.3/13.5.
+    pub(crate) fn with_idle_reclaim(mut self) -> Result<Self> {
+        self.lifetime = Some(lifetime::VmLifetime::new()?);
+        self.residency = Some(residency::Gate::new()?);
+        Ok(self)
+    }
+
     /// The identifier this VM was created with (G15 keeps per-VM state keyed by it; G17 timeout
     /// attribution compares and logs VMs by it).
     pub(crate) fn id(&self) -> u64 {
@@ -4039,12 +4054,18 @@ impl Vm {
         Ok(())
     }
 
-    fn drop_mappings_before(&self, gem: &gem::Object, sequence: u64) -> Result {
+    /// Removes the mappings of `gem` that are not newer than `sequence`. If the VM is `busy` with
+    /// jobs, this is a mapping commit like a VM_BIND: it is refused while a failed job may still
+    /// run, and holds the object if a job could have written through a GPU-cached mapping.
+    fn drop_mappings_before(&self, gem: &gem::Object, sequence: u64, busy: bool) -> Result {
         let _residency = self.enter_retirement_residency();
         // Removing whole mappings only does unmaps, so no preallocated VAs
         // are needed for the indexed path.
         let mut resources = VmOpResources::without_gpuvas();
         let mut ctx = StepContext::new(None, Prot::default(), &mut resources)?;
+        if busy {
+            ctx.lifetime = self.lifetime.as_deref();
+        }
 
         // The BO's newest sequence is checked under the same lock as binds. If
         // it is not newer than the close, every mapping belongs to that close
@@ -4052,7 +4073,7 @@ impl Vm {
         // SAFETY: See `lock_vm()`.
         let mut vm_exec = match unsafe { self.gpuvm.exec_lock_vm(None, false) } {
             Err(error) if error == ENOMEM => {
-                return self.drop_mappings_filtered(gem, sequence);
+                return self.drop_mappings_filtered(gem, sequence, busy);
             }
             result => result?,
         };
@@ -4062,9 +4083,10 @@ impl Vm {
         if bo.data().newest_bind.load(Ordering::Relaxed) > sequence {
             drop(vm_exec);
             drop(bo);
-            return self.drop_mappings_filtered(gem, sequence);
+            return self.drop_mappings_filtered(gem, sequence, busy);
         }
 
+        let commit = if busy { self.mapping_commit()? } else { None };
         mod_dev_dbg!(self.dev, "MMU: deferred bo_unmap\n");
         let result = vm_exec
             .unique_gpuvm
@@ -4073,29 +4095,40 @@ impl Vm {
             self.untrack_shared_object_before(gem, sequence);
         }
         drop(vm_exec);
+        drop(commit);
         drop(bo);
         self.bo_deferred_cleanup();
         if result == Err(ENOMEM) {
-            return self.drop_mappings_filtered(gem, sequence);
+            return self.drop_mappings_filtered(gem, sequence, busy);
         }
         result
     }
 
     /// A newer binding shares the BO list, so select the closed generation by
     /// walking the VM without allocating. This is also the ENOMEM fallback.
-    fn drop_mappings_filtered(&self, gem: &gem::Object, sequence: u64) -> Result {
+    fn drop_mappings_filtered(&self, gem: &gem::Object, sequence: u64, busy: bool) -> Result {
+        let mut resources = VmOpResources::without_gpuvas();
+        let mut ctx = StepContext::new(None, Prot::default(), &mut resources)?;
+        if busy {
+            ctx.lifetime = self.lifetime.as_deref();
+        }
         let mut inner = self.gpuvm.lock_inner();
+        let commit = if busy { self.mapping_commit()? } else { None };
         let result = inner.with_deferred_tlbi(|inner| {
             inner.unmap_object_where(
                 gem,
                 |va| va.data().bind_sequence <= sequence,
-                VmInner::unmap_gpuva,
+                |inner, va| {
+                    ctx.hold_if_cached(va)?;
+                    inner.unmap_gpuva(va)
+                },
             )
         });
         if result.is_ok() {
             self.untrack_shared_object_before(gem, sequence);
         }
         drop(inner);
+        drop(commit);
         self.bo_deferred_cleanup();
         result
     }
@@ -4732,6 +4765,30 @@ impl Uat {
             }
         }
         Ok(())
+    }
+
+    /// Writes the roots of the bound VMs back to a TTBAT that a power-off cleared. No firmware
+    /// may run. Returns how many there are.
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    pub(crate) fn hib_restore_bindings(&self) -> Result<usize> {
+        let mut transaction = self.inner.lock_handoff()?;
+        let inner = transaction.shared_mut();
+        let mut bound = 0;
+        for index in UAT_USER_CTX_START..UAT_NUM_CTX {
+            let lower = inner.owned_user_roots[index];
+            if lower == 0 {
+                continue;
+            }
+            let upper = application_ttb1(inner.application_upper(), index);
+            let slot = &inner.ttbs()[index];
+            slot.ttb0.store(lower, Ordering::Release);
+            slot.ttb1.store(upper, Ordering::Release);
+            inner.publish_slot(index);
+            bound += 1;
+        }
+        drop(transaction);
+        mem::sync();
+        Ok(bound)
     }
 
     /// Allocates a stable application context without changing the VM bind slot.

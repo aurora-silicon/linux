@@ -8,6 +8,8 @@
 #include <linux/phy/phy.h>
 #include <linux/suspend.h>
 #include <linux/soc/apple/pmp-report.h>
+#include <linux/soc/apple/dcp-v27-sleep.h>
+#include <linux/soc/apple/dp-tunnel.h>
 #include <linux/workqueue.h>
 
 #include <kunit/static_stub.h>
@@ -375,6 +377,7 @@ void dcp_typec_route_park(struct apple_dcp *dcp)
 	route = dcp->active_typec_route;
 	if (!route || route->tunnel || !route->selected)
 		return;
+	dcp_typec_off_unplug_pause_locked(dcp);
 	guard(mutex)(&dcp->tb_lock);
 	if (route->deactivate_xbar_done || route->sleep_parked)
 		return;
@@ -393,19 +396,22 @@ void dcp_typec_route_unpark(struct apple_dcp *dcp)
 	route = dcp->active_typec_route;
 	if (!route)
 		return;
-	guard(mutex)(&dcp->tb_lock);
-	if (!route->sleep_parked)
-		return;
-	route->sleep_parked = false;
-	ret = mux_control_try_select(route->active_xbar ?: route->xbar, route->mux_index);
-	if (ret) {
-		/* Nothing is held, so the route's release has nothing to give back. */
-		route->deactivate_xbar_done = true;
-		dev_err(dcp->dev, "display route not back after the sleep: crossbar output: %d\n",
-			ret);
-		return;
+	scoped_guard(mutex, &dcp->tb_lock) {
+		if (!route->sleep_parked)
+			return;
+		route->sleep_parked = false;
+		ret = mux_control_try_select(route->active_xbar ?: route->xbar, route->mux_index);
+		if (ret) {
+			/* Nothing is held, so the route's release has nothing to give back. */
+			route->deactivate_xbar_done = true;
+			dev_err(dcp->dev, "display route not back after the sleep: crossbar output: %d\n",
+				ret);
+			return;
+		}
+		dev_dbg(dcp->dev, "display route back after the sleep: crossbar output up\n");
 	}
-	dev_dbg(dcp->dev, "display route back after the sleep: crossbar output up\n");
+	if (READ_ONCE(dcp->typec_work_enabled))
+		dcp_typec_off_unplug_resume_locked(dcp);
 }
 
 /*
@@ -447,6 +453,21 @@ int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2])
 		slot = dcp_tb_slot(port, dpin);
 		if (*slot != route)
 			return -EBUSY;
+		if (apple_sleep_v27_managed(dcp->dev)) {
+			/* Like set_active, this callback is valid under tb_lock
+			 * until the router drains the binding on detach.
+			 */
+			struct apple_dp_tunnel_binding *binding;
+
+			guard(mutex)(&dcp->tb_lock);
+			binding = dcp->tb_dpin_ctx;
+
+			if (!binding || !binding->sleep_release)
+				return -ENODEV;
+			ret = binding->sleep_release(binding);
+			if (ret)
+				return ret;
+		}
 		/*
 		 * The suspend's CRTC power-off releases the link but keeps the
 		 * display attached (dcp_poweroff()): the cable stays connected

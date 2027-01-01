@@ -42,6 +42,7 @@
 
 /* Controller contact classes in the low byte of struct tp_finger.unknown2. */
 #define MAGICMOUSE_MTP_PALM_CLASS_MIN		6
+#define MAGICMOUSE_MTP_PALM_CLASS		7
 #define MAGICMOUSE_MTP_HAND_CLASS_MAX		8
 #define MAGICMOUSE_MTP_HAND_CLASS_ALT		12
 #define MAGICMOUSE_MTP_HAND_CLASS_LIGHT		13
@@ -132,6 +133,9 @@ struct mtp_palm_config {
 	u16 wide_hand;
 	u16 min_tool;
 	bool allow_light_landing;
+	s16 edge_min_x;
+	s16 edge_max_x;
+	u16 edge_margin;
 };
 
 /*
@@ -149,6 +153,43 @@ static inline struct mtp_palm_config magicmouse_mtp_limits(u16 tool_res)
 		.min_tool = min_t(unsigned int, DIV_ROUND_UP(width * 85, 100),
 				  S16_MAX + 1),
 	};
+}
+
+/*
+ * Record horizontal sensor bounds so palm classification can recognize
+ * class-7 contacts whose major axis is truncated against the left or right
+ * border. Cap the 10 mm edge band to a quarter of the pad width so narrow or
+ * malformed bounds never treat the interior as an edge zone.
+ */
+static inline void magicmouse_mtp_set_x_bounds(struct mtp_palm_config *cfg,
+					       int min_x, int max_x, int x_res)
+{
+	unsigned int span;
+
+	if (!cfg)
+		return;
+
+	cfg->edge_min_x = 0;
+	cfg->edge_max_x = 0;
+	cfg->edge_margin = 0;
+
+	if (x_res <= 0 || min_x < S16_MIN || max_x > S16_MAX || max_x <= min_x)
+		return;
+
+	span = (unsigned int)(max_x - min_x);
+	cfg->edge_min_x = (s16)min_x;
+	cfg->edge_max_x = (s16)max_x;
+	cfg->edge_margin = (u16)min_t(u64, 10ULL * (u32)x_res, span / 4);
+}
+
+static inline bool magicmouse_mtp_side_edge(const struct mtp_palm_config *cfg,
+					    int x)
+{
+	if (!cfg || !cfg->edge_margin)
+		return false;
+
+	return x <= (int)cfg->edge_min_x + (int)cfg->edge_margin ||
+	       x >= (int)cfg->edge_max_x - (int)cfg->edge_margin;
 }
 
 static inline int magicmouse_le16_to_int(__le16 x)
@@ -326,6 +367,8 @@ static inline int magicmouse_mtp_scale_area(int raw)
 	return (int)((u32)min_t(int, raw, S16_MAX) << 1);
 }
 
+#define MAGICMOUSE_MTP_BROAD_TOUCH	680
+
 enum mtp_palm_signal {
 	MTP_PALM_CLEAR,
 	MTP_PALM_CANDIDATE,
@@ -336,7 +379,7 @@ static inline enum mtp_palm_signal
 magicmouse_mtp_palm_signal(const struct mtp_palm_config *cfg, u8 class,
 			   int tool, int minor, int touch, bool landing)
 {
-	bool broad = touch >= 680;
+	bool broad = touch >= MAGICMOUSE_MTP_BROAD_TOUCH;
 
 	if (!magicmouse_mtp_hand_class(class))
 		return MTP_PALM_CLEAR;
@@ -363,6 +406,42 @@ magicmouse_mtp_palm_signal(const struct mtp_palm_config *cfg, u8 class,
 		return MTP_PALM_CANDIDATE;
 
 	return MTP_PALM_CLEAR;
+}
+
+static inline enum mtp_palm_signal
+magicmouse_mtp_contact_palm_signal(const struct mtp_palm_config *cfg,
+				   const struct tp_finger *f, bool landing)
+{
+	u8 class = magicmouse_mtp_contact_class(f);
+	int tool = magicmouse_le16_to_int(f->tool_major);
+	int minor = magicmouse_le16_to_int(f->tool_minor);
+	int touch = magicmouse_le16_to_int(f->touch_major);
+	enum mtp_palm_signal signal;
+
+	signal = magicmouse_mtp_palm_signal(cfg, class, tool, minor, touch, landing);
+	if (signal == MTP_PALM_CONFIRMED)
+		return signal;
+
+	/*
+	 * Near the left or right sensor border, the pad clips a resting
+	 * palm's major axis below wide_hand while its minor axis stays
+	 * broad. Restrict this clipped-edge path to controller class 7 so
+	 * deliberate edge fingers (which can report class 6 or 12) stay
+	 * unaffected.
+	 */
+	if (class == MAGICMOUSE_MTP_PALM_CLASS &&
+	    magicmouse_mtp_side_edge(cfg, magicmouse_le16_to_int(f->abs_x)) &&
+	    tool >= cfg->min_tool && minor <= tool &&
+	    3 * minor >= 2 * cfg->min_tool) {
+		if (landing &&
+		    (cfg->allow_light_landing || touch >= MAGICMOUSE_MTP_BROAD_TOUCH) &&
+		    tool * minor >= cfg->min_tool * cfg->min_tool)
+			return MTP_PALM_CONFIRMED;
+
+		return MTP_PALM_CANDIDATE;
+	}
+
+	return signal;
 }
 
 /* Compare only with the previous frame. Two records with the same ID
@@ -449,11 +528,8 @@ magicmouse_mtp_update_palms(struct mtp_palm_config cfg,
 		surface = magicmouse_mtp_on_surface(true, f);
 		if (surface || test_bit(id, landed))
 			__set_bit(id, seen);
-		signal = magicmouse_mtp_palm_signal(&cfg, magicmouse_mtp_contact_class(f),
-						    magicmouse_le16_to_int(f->tool_major),
-						    magicmouse_le16_to_int(f->tool_minor),
-						    magicmouse_le16_to_int(f->touch_major),
-						    surface && !test_bit(id, landed));
+		signal = magicmouse_mtp_contact_palm_signal(&cfg, f,
+							    surface && !test_bit(id, landed));
 		magicmouse_mtp_record_path(palm_ids, palm_classed, palms, classed, id, signal);
 	}
 

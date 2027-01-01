@@ -2200,6 +2200,93 @@ static void rtk_test_polled_ack_waits_for_echo(struct kunit *test)
 	rtk_test_expect_tx(test, 1, APPLE_RTKIT_EP_IOREPORT, note);
 }
 
+static bool rtk_test_polled_ack_cb(void *cookie, u8 ep, u64 msg, u64 *reply)
+{
+	struct rtk_test_ctx *ctx = cookie;
+
+	KUNIT_EXPECT_GE(ctx->test, ep, (u8)APPLE_RTKIT_APP_ENDPOINT_START);
+	if (ep != 0x20 || (msg >> 44) != 0x720ULL)
+		return false;
+
+	*reply = 0x730ULL << 44;
+	return true;
+}
+
+/*
+ * Application-endpoint notifications that block firmware power-down are
+ * answered through ops->polled_ack both before and during a polled exchange,
+ * while unrelated application messages are ignored.
+ */
+static void rtk_test_polled_app_ack(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 notify = 0x720ULL << 44;
+	u64 ack = 0x730ULL << 44;
+	u64 other = 0x110ULL << 44;
+	u64 iop_idle = rtk_test_mgmt(APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE,
+				     FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE,
+						APPLE_RTKIT_PWR_STATE_IDLE));
+	u64 iop_ack = rtk_test_mgmt(APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE_ACK,
+				    FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE,
+					       APPLE_RTKIT_PWR_STATE_IDLE));
+	unsigned long flags;
+	int ret;
+
+	ctx->ops.polled_ack = rtk_test_polled_ack_cb;
+	rtk_test_polled_setup(test, 0);
+	rtk_test_i2a(ctx, 1, 0x20, notify);
+	rtk_test_i2a(ctx, 1, 0x20, other);
+	ctx->tx_open_at = 3;
+
+	rtk_test_polled_begin(rtk);
+	KUNIT_EXPECT_EQ(test, ctx->n_tx, 0U);
+	KUNIT_EXPECT_EQ(test, kfifo_len(&rtk->polled_echoes), 1U);
+
+	local_irq_save(flags);
+	ret = apple_rtkit_polled_exchange(rtk, APPLE_RTKIT_EP_MGMT, iop_idle,
+					  U64_MAX, iop_ack);
+	apple_rtkit_polled_end(rtk);
+	local_irq_restore(flags);
+
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, ctx->n_tx, 2U);
+	rtk_test_expect_tx(test, 0, 0x20, ack);
+	rtk_test_expect_tx(test, 1, APPLE_RTKIT_EP_MGMT, iop_idle);
+	KUNIT_EXPECT_TRUE(test, kfifo_is_empty(&rtk->polled_echoes));
+	KUNIT_EXPECT_EQ(test, rtk->polled_echo_err, 0);
+}
+
+/*
+ * A late application-endpoint reply still queued when polling ends is handed
+ * off to sync_ack_work on the same endpoint.
+ */
+static void rtk_test_polled_app_ack_handoff(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 notify = 0x720ULL << 44;
+	u64 ack = 0x730ULL << 44;
+	unsigned long flags;
+
+	ctx->ops.polled_ack = rtk_test_polled_ack_cb;
+	rtk_test_polled_setup(test, 0);
+	rtk_test_polled_begin(rtk);
+
+	local_irq_save(flags);
+	rtk_test_deliver(ctx, 0x20, notify);
+	KUNIT_EXPECT_EQ(test, kfifo_len(&rtk->polled_echoes), 1U);
+	apple_rtkit_polled_end(rtk);
+	local_irq_restore(flags);
+
+	KUNIT_EXPECT_TRUE(test, kfifo_is_empty(&rtk->polled_echoes));
+	KUNIT_EXPECT_EQ(test, kfifo_len(&rtk->sync_ack_fifo), 1U);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 0U);
+	rtk_test_sync_ack_run(rtk);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, 0x20, ack);
+}
+
 static int rtk_test_cold_restart_arm_late(void *opaque)
 {
 	struct apple_rtkit *rtk = opaque;
@@ -2618,6 +2705,71 @@ static void rtk_test_saved_work_echoes_oslog(struct kunit *test)
 	atomic_set(&rtk->v27_jobs, 0);
 }
 
+static void rtk_test_ans_managed_refuse(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u32 ap, iop, status;
+
+	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	KUNIT_EXPECT_EQ(test, -EIO, apple_rtkit_ans_managed_check(rtk, &ap, &iop, &status));
+	rtk->ans_hold = true;
+	rtk->iop_power_state |= BIT(8);
+	KUNIT_EXPECT_EQ(test, 0, apple_rtkit_ans_check(rtk));
+	KUNIT_EXPECT_EQ(test, -EPROTO, apple_rtkit_ans_managed_check(rtk, &ap, &iop, &status));
+	KUNIT_EXPECT_EQ(test, iop, rtk->iop_power_state);
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	rtk->ans_wake = true;
+	KUNIT_EXPECT_EQ(test, -EPROTO, apple_rtkit_ans_managed_check(rtk, &ap, &iop, &status));
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 0U);
+}
+
+static void rtk_test_ans_managed_idle_pair(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	unsigned long flags;
+	int first, second, duplicate;
+
+	rtk_test_polled_setup(test, -1);
+	rtk->ans_hold = true;
+	local_irq_save(flags);
+	apple_rtkit_polled_begin(rtk);
+	first = apple_rtkit_ans_managed_request(rtk, true);
+	second = apple_rtkit_ans_managed_request(rtk, false);
+	duplicate = apple_rtkit_ans_managed_request(rtk, false);
+	apple_rtkit_polled_end(rtk);
+	local_irq_restore(flags);
+	KUNIT_EXPECT_EQ(test, first, 0);
+	KUNIT_EXPECT_EQ(test, second, 0);
+	KUNIT_EXPECT_EQ(test, duplicate, -EPROTO);
+	KUNIT_EXPECT_EQ(test, ctx->n_tx, 2U);
+}
+
+static void rtk_test_ans_managed_stale(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	unsigned long flags;
+	int ret;
+
+	rtk_test_polled_setup(test, 0);
+	rtk->ans_hold = true;
+	rtk_test_i2a(ctx, 2, APPLE_RTKIT_EP_MGMT,
+		     rtk_test_mgmt(APPLE_RTKIT_MGMT_SET_AP_PWR_STATE_ACK,
+				   FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE,
+					      APPLE_RTKIT_PWR_STATE_IDLE)));
+	ctx->tx_open_at = 2;
+	local_irq_save(flags);
+	apple_rtkit_polled_begin(rtk);
+	ret = apple_rtkit_ans_managed_request(rtk, true);
+	apple_rtkit_polled_end(rtk);
+	local_irq_restore(flags);
+	KUNIT_EXPECT_EQ(test, ret, -EPROTO);
+	KUNIT_EXPECT_EQ(test, ctx->n_tx, 0U);
+}
+
 /* The polls so far, so that a stamp tells which messages had been read by then. */
 static u64 rtk_test_saved_stamp(void)
 {
@@ -2814,6 +2966,9 @@ static void rtk_test_saved_idle_timeout(struct kunit *test)
 }
 
 static struct kunit_case apple_rtkit_test_cases[] = {
+	KUNIT_CASE(rtk_test_ans_managed_idle_pair),
+	KUNIT_CASE(rtk_test_ans_managed_stale),
+	KUNIT_CASE(rtk_test_ans_managed_refuse),
 	KUNIT_CASE(rtk_test_hello_accepts_supported),
 	KUNIT_CASE(rtk_test_hello_rejects_unsupported),
 	KUNIT_CASE(rtk_test_hello_client_version),
@@ -2874,6 +3029,8 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_polled_ack_waits_for_echo),
 	KUNIT_CASE(rtk_test_polled_begin_owed_and_rx),
 	KUNIT_CASE(rtk_test_polled_end_hands_off),
+	KUNIT_CASE(rtk_test_polled_app_ack),
+	KUNIT_CASE(rtk_test_polled_app_ack_handoff),
 	KUNIT_CASE(rtk_test_hold_rx_flushes_sync_ack_without_sync_syslog_ack),
 	KUNIT_CASE(rtk_test_readopt_balances_saved_jobs_on_cancel),
 	KUNIT_CASE(rtk_test_saved_queue_duplicate_tracked),

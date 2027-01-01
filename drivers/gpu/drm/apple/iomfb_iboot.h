@@ -86,13 +86,9 @@ struct dcp_iboot {
 	struct drm_rect stale[DCP_IBOOT_SCANOUT_BUFS];
 	/* when scan[i] stopped being the requested surface */
 	ktime_t retired[DCP_IBOOT_SCANOUT_BUFS];
-	/* the last SET_SURFACE of a new buffer */
-	ktime_t last_swap;
-	/*
-	 * A frame written within one refresh of the last swap waits in
-	 * scan[pending] (-1: none) for swap_timer, at most one swap per
-	 * refresh; a newer frame overwrites it.
-	 */
+	/* Scheduled start of the next swap, or zero after cancellation. */
+	ktime_t next_swap;
+	/* Before next_swap, updates replace scan[pending] (-1 if none). */
 	int pending;
 	u32 pending_w, pending_h, pending_pitch;
 	struct hrtimer swap_timer;

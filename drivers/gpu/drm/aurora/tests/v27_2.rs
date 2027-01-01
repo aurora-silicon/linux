@@ -304,7 +304,7 @@ mod suite {
                  [0x38, 0x3a, 0x3c].map(|o| usize::from(rd16(&ta, o)))
                      => [ta_rq.len() - 3, ta_rq.len(), ta_rq.len()],
                  [0x80, 0x82, 0x84, 0x88].map(|o| usize::from(rd16(&fs, o)))
-                     => [fs_rq.len() - 4, fs_rq.len() - 2, fs_rq.len() - 2, fs_rq.len()],
+                     => [fs_rq.len() - 3, fs_rq.len() - 1, fs_rq.len() - 1, fs_rq.len()],
                  (ta1[0], fs1[0]) => (
                      ta0[0].map(|(o, n)| (o, n + 2 * v as u8)),
                      fs0[0].map(|(o, n)| (o, n + 2 * f as u8)),
@@ -349,7 +349,7 @@ mod suite {
         let window = ok!(regs.iter().position(|&(r, _)| r == 0x10799));
         eqs!(regs.get(window + 1).copied() => Some((0x1ca48, 0x10_0250_0001)));
 
-        /* An M5 board's renders encode no ray state, whatever they carry. */
+        /* An M5 board's renders encode no Gen1 ray state, whatever they carry. */
         let m5 = RA { j813: true, ..render_args(&pkt) };
         let (mut ta2, mut fs2) = (kbuf!(template::TA_BYTES), kbuf!(template::FRAGMENT_BYTES));
         cmd::encode_sksm_render_m5(&mut ta, &mut fs, &m5);
@@ -468,12 +468,22 @@ mod suite {
                  cmd.traces_rays() => cmd.render_ray[1].enabled());
         }
         let n = packet_of(&mut buf, RENDER, &render, &[(V2, 2, &v2), (RAY, 2, &both)]);
-        /* Pools only: M5's own registers have no render-stage form, and HAL200 plans no list. */
-        for id in [0x6050, 0x8142, 0x8152] {
+        /* M5's own registers were verified on the T8142 only, and HAL200 plans no list. */
+        for id in [0x6050, 0x8152] {
             let m5 = ring::RenderLimits::of(ok!(chip::lookup_by_id(id)));
             eqs!(ring::decode_packet(ok!(buf.get(..n)), &m5, Some(&res)).err()
                      => Some(EOPNOTSUPP));
         }
+        /* The T8142 plans the scratch with its auxiliary storage, at least eight pages of it. */
+        let t8142 = ok!(chip::lookup_by_id(0x8142));
+        let policy_m5 = ok!(resources::M5Policy::new(&chip::M5_J813, &[0x3ff], 10));
+        let res_m5 = ring::PlanResources { policy: &policy_m5, ..res };
+        let stage = ok!(rt::StageRay::new(&q, rt::Tier::M5));
+        let cmd = ok!(ring::decode_packet(
+            ok!(buf.get(..n)), &ring::RenderLimits::of(t8142), Some(&res_m5)));
+        eqs!(cmd.render_ray => [stage; 2], stage.pool_pages => stage.gen2.pages() + 8,
+             cmd.render_plan => ok!(policy_m5.plan_render(
+                 entries.iter().map(resources::RenderProgram::from_uapi), 2, stage.pool_pages)));
 
         /* Malformed: scratch without a program list, on one stage only, two of the sub-block, a
          * wrong count, an auxiliary allocation, and cliques without a payload. */

@@ -723,3 +723,5 @@
 &dcpext0_die1 {
 	apple,bw-scratch = <&dcpext0_pmc_die1 0 5 0x40000>;
 };
+
+#include "t6050-ultra-cpu-thermal.dtsi"

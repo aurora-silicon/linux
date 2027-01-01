@@ -787,7 +787,9 @@ impl SksmRenderGraph {
         let deferred = self.tvb_deferred.is_some_and(|t| now - t < TVB_GROWTH_RETRY);
         let bytes = ((required - blocks) * self.tvb_blk_bytes) as u64;
         let admitted = (idle && mandatory)
-            || ddev.registration_data_with(|reg| reg.ledger.growth_fits(bytes));
+            || ddev.registration_data_with(|reg| {
+                reg.ledger.growth_fits(bytes) && reg.ledger.fits(bytes, shim::mem_headroom)
+            });
         let step = if mandatory { tvb_step(blocks, required, idle, deferred, admitted) } else {
             tvb_auto_step(blocks, required, idle, deferred, admitted)
         };
@@ -849,6 +851,10 @@ impl SksmRenderGraph {
     /// only a sweep outside a recovery may set.
     pub(crate) fn lets_firmware_stop(&self, was_killed: impl Fn(u64) -> bool) -> bool {
         self.held_until_stop || self.observe_kill_ack(was_killed)
+    }
+
+    pub(crate) fn kill_scheduled(&self) -> bool {
+        self.held_until_stop || self.kill_cookie != 0
     }
 
     pub(super) fn v26_counters_settled(&self) -> bool {
@@ -1103,7 +1109,10 @@ impl SksmRenderGraph {
                 return Err(e);
             }
             sr.set_cluster_affinity(affinity);
-            render_stamp_slot.set_base(sr.stamp_base);
+            if carry_stamp(render_stamp_slot, sr.stamp_base, &[&sr.ta_support, &sr.fs_support]) {
+                sr.last_target_stamp = None;
+            }
+            ctx.set_asid(vm.asid());
             fw.register_slot(
                 sr.fs_qid, render_stamp_slot.clone(),
                 (sr.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF, vm.asid(), sr.ta_qid,
@@ -1129,6 +1138,7 @@ impl SksmRenderGraph {
         let same_binding = self.policy == *policy && self.owner_pid == owner_pid && !context_changed;
         let action = sksm_rebind_queues_action(same_binding, self.submitted, self.binding_start);
         if action == RebindQueuesAction::KeepCurrent {
+            for qid in self.qids() { ctx.note_qid(qid); }
             return Ok(());
         }
         let queues = self.fw.alloc_render_queues_nosync()?;
@@ -1451,6 +1461,8 @@ impl SksmRenderGraph {
             pool.install(&fw, fl_slot, &g.fl_ctrl, &g.fl_state);
         }
         fw.sync_and_tlbi_fw();
+        carry_stamp(render_stamp_slot, g.stamp_base, &[&g.ta_support, &g.fs_support]);
+        ctx.set_asid(vm.asid());
         fw.register_slot(
             fs_qid, render_stamp_slot.clone(), (g.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
             vm.asid(), ta_qid, Some(sksm_render_watch(&g)),
@@ -1626,6 +1638,7 @@ impl SksmRenderGraph {
                 fw.clear_j813_last_fragment_qid(g.fs_qid);
                 fw.finish_slot(g.fs_qid);
                 g.unbind_pinned_vm();
+                for qid in g.qids() { g.ctx.qids.give_back(qid); }
                 drop(g);
                 fw.return_sksm_render_graph(slot_id, None);
             }
@@ -1654,6 +1667,7 @@ impl SksmRenderGraph {
                     sksm_quarantine_releases_bound_ctx(published, g.previous_queues.is_none());
                 if rebound { drop(g.ctx.consumed()); }
                 let qids = g.qids();
+                for qid in qids { g.ctx.qids.give_back(qid); }
                 fw.return_sksm_render_graph(slot_id, Some(g));
                 if rebound {
                     for qid in qids { fw.release_killed_sched_page(qid); }
@@ -1730,8 +1744,28 @@ impl SksmRenderGraph {
     }
 }
 
+impl SksmRenderGraph {
+    pub(super) fn reclaimable_scratch_bytes(&self) -> u64 {
+        let mut bytes = self.bulk.as_ref().map_or(0, |b| b._charge.bytes());
+        if let Some(ref p) = self.plan_pool {
+            bytes = bytes.saturating_add(p.obj.mem().size() as u64);
+        }
+        if let Some(ref m) = self.mesh_storage {
+            bytes = bytes.saturating_add(m.mem().size() as u64);
+        }
+        bytes = bytes.saturating_add(self.targets.pinned_bytes());
+        if let Some(tg) = self.tvb_growth.try_lock() {
+            bytes = bytes.saturating_add(
+                (tg.grown as u64).saturating_mul(self.tvb_blk_bytes as u64),
+            );
+        }
+        bytes
+    }
+}
+
 impl PooledGraph for SksmRenderGraph {
     fn warm(&self) -> bool { self.bulk.is_some() }
+    fn warm_bytes(&self) -> u64 { self.bulk.as_ref().map_or(0, |b| b._charge.bytes()) }
     fn named_asid(&self) -> u32 { self.mapped_asid }
     fn firmware_done(&self) -> bool { self.is_drained() }
     fn shrink(&mut self) { self.free_bulk(); }

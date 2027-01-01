@@ -5,11 +5,13 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#include <kunit/static_stub.h>
 #include <linux/bitops.h>
 #include <linux/bitfield.h>
 #include <linux/debugfs.h>
 #include <linux/err.h>
 #include <linux/init.h>
+#include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -25,6 +27,7 @@
 #include <linux/soc/apple/pmc.h>
 #include <linux/mutex.h>
 #include <linux/seq_file.h>
+#include <linux/sizes.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/t8132.h>
@@ -65,6 +68,30 @@
 #define APPLE_PMGR_PS_PARENT_TIMEOUT 10000
 #define APPLE_PMGR_T8122_PMS_C1PPT 0x160
 #define APPLE_PMGR_T6030_ATC3_USB 0xf0
+#define APPLE_PMGR_T8103_PMGR_BASE 0x23b700000ULL
+#define APPLE_PMGR_T8103_DISP0_FE 0x360
+#define APPLE_PMGR_T8103_DISPEXT_FE 0x368
+#define APPLE_PMGR_T8103_DISP0_BRIDGE 0x232000000ULL
+#define APPLE_PMGR_T8103_DISPEXT_BRIDGE 0x272000000ULL
+#define APPLE_PMGR_T6000_PMGR_BASE 0x28e080000ULL
+#define APPLE_PMGR_T6000_PMGR_EAST_BASE 0x28e580000ULL
+#define APPLE_PMGR_T6000_SIO 0x180
+#define APPLE_PMGR_T6000_DISP0_FE 0x328
+#define APPLE_PMGR_T6000_DISPEXT0_FE 0x258
+#define APPLE_PMGR_T6000_DISPEXT1_FE 0x260
+#define APPLE_PMGR_T6000_SIO_BRIDGE 0x39a000000ULL
+#define APPLE_PMGR_T6000_DISP0_BRIDGE 0x38c000000ULL
+#define APPLE_PMGR_T6000_DISPEXT0_BRIDGE 0x28a000000ULL
+#define APPLE_PMGR_T6000_DISPEXT1_BRIDGE 0x28d000000ULL
+#define APPLE_PMGR_BRIDGE_SIZE SZ_4K
+/* AFC/AIU 3-channel (0x09182000) fabric bridge idle-gating registers */
+#define APPLE_PMGR_BRIDGE_CTL 0x400
+#define APPLE_PMGR_BRIDGE_CTL_MASK 0x400103ffU
+#define APPLE_PMGR_BRIDGE_CTL_VAL 0x40010001U
+#define APPLE_PMGR_BRIDGE_IDLE_EN 0x600
+#define APPLE_PMGR_BRIDGE_IDLE_EN_MASK 0x01ffffffU
+#define APPLE_PMGR_BRIDGE_CH_IDLE 0x900
+#define APPLE_PMGR_BRIDGE_CH_IDLE_EN BIT(8)
 #define APPLE_PMGR_RESET_TIME 1
 #define APPLE_PMGR_T8132_RESET_TIME 10
 
@@ -86,7 +113,7 @@ struct apple_pmgr_ps {
 	bool sleep_retained;
 	/* apple,sleep-driver-owned: the driver behind it brings it back after a sleep */
 	bool sleep_driver_owned;
-	/* noirq resume skipped power-on for sleep_driver_owned; start_dev catches a race */
+	/* noirq resume skipped power-on for sleep_driver_owned; start_dev raises one in use */
 	bool sleep_power_on_skipped;
 	bool sleep_wakeup_path;
 	/* Never enable automatic power management (apple,no-auto-pm). */
@@ -121,6 +148,12 @@ struct apple_pmgr_ps {
 	} retention[APPLE_PMGR_PS_MAX_RETENTION];
 	/* Two bridge link words of the block behind this state, usable while it is on. */
 	void __iomem *bridge;
+	/* AFC/AIU fabric bridge block programmed whenever this domain is active. */
+	void __iomem *idle_bridge;
+	/* Only +0x400 differs from boot-configured bridges (T6000); leave +0x600/+0x900 alone. */
+	bool idle_bridge_ctl_only;
+	/* Bridge-gated domain can auto-gate under AUTO_ENABLE (two-step lower, wake on tune). */
+	bool idle_bridge_auto_gate;
 	/* First live word seen by the driver managing this domain across unbind. */
 	u32 handoff;
 	bool handoff_failed;
@@ -138,6 +171,203 @@ static struct platform_driver apple_pmgr_ps_driver;
 static bool apple_pmgr_ps_linux_owned(const struct apple_pmgr_ps *ps)
 {
 	return !ps->firmware_owned && !ps->inherited_on && !ps->auto_managed;
+}
+
+static void apple_pmgr_ps_iounmap(void *base)
+{
+	iounmap((void __iomem __force *)base);
+}
+
+struct apple_pmgr_idle_bridge {
+	const char *machine;
+	const char *compat;
+	phys_addr_t pmgr_base;
+	u32 offset;
+	const char *name;
+	phys_addr_t bridge;
+	bool ctl_only;
+	bool auto_gate;
+};
+
+static bool apple_pmgr_machine_is(const char *compat)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmgr_machine_is, compat);
+	return of_machine_is_compatible(compat);
+}
+
+/*
+ * Firmware leaves these AXI2AF/AFC-AIU fabric bridges at reset defaults
+ * (holding parent fabrics awake at idle), and they reset when their domain is
+ * powered off or across deep sleep. Match strictly on SoC machine compatible
+ * plus node compatible, PMGR bank, offset, and label so sibling SoCs sharing
+ * fallback compatibles (e.g. T6001/T6002/T6020) never map another SoC's
+ * windows, and map non-posted because posted writes to Apple fabric bridges
+ * can SError.
+ */
+static const struct apple_pmgr_idle_bridge *
+apple_pmgr_find_idle_bridge(struct device_node *node, u32 offset, const char *name)
+{
+	static const struct apple_pmgr_idle_bridge bridges[] = {
+		{ "apple,t8103", "apple,t8103-pmgr-pwrstate", APPLE_PMGR_T8103_PMGR_BASE,
+		  APPLE_PMGR_T8103_DISP0_FE, "disp0_fe", APPLE_PMGR_T8103_DISP0_BRIDGE },
+		{ "apple,t8103", "apple,t8103-pmgr-pwrstate", APPLE_PMGR_T8103_PMGR_BASE,
+		  APPLE_PMGR_T8103_DISPEXT_FE, "dispext_fe", APPLE_PMGR_T8103_DISPEXT_BRIDGE },
+		{ "apple,t6000", "apple,t6000-pmgr-pwrstate", APPLE_PMGR_T6000_PMGR_EAST_BASE,
+		  APPLE_PMGR_T6000_SIO, "sio", APPLE_PMGR_T6000_SIO_BRIDGE,
+		  .ctl_only = true, .auto_gate = true },
+		{ "apple,t6000", "apple,t6000-pmgr-pwrstate", APPLE_PMGR_T6000_PMGR_EAST_BASE,
+		  APPLE_PMGR_T6000_DISP0_FE, "disp0_fe", APPLE_PMGR_T6000_DISP0_BRIDGE,
+		  .ctl_only = true, .auto_gate = true },
+		{ "apple,t6000", "apple,t6000-pmgr-pwrstate", APPLE_PMGR_T6000_PMGR_BASE,
+		  APPLE_PMGR_T6000_DISPEXT0_FE, "dispext0_fe", APPLE_PMGR_T6000_DISPEXT0_BRIDGE,
+		  .ctl_only = true, .auto_gate = true },
+		{ "apple,t6000", "apple,t6000-pmgr-pwrstate", APPLE_PMGR_T6000_PMGR_BASE,
+		  APPLE_PMGR_T6000_DISPEXT1_FE, "dispext1_fe", APPLE_PMGR_T6000_DISPEXT1_BRIDGE,
+		  .ctl_only = true, .auto_gate = true },
+	};
+	struct resource res;
+
+	if (!node->parent || of_address_to_resource(node->parent, 0, &res))
+		return NULL;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(bridges); i++) {
+		if (res.start == bridges[i].pmgr_base &&
+		    offset == bridges[i].offset &&
+		    !strcmp(name, bridges[i].name) &&
+		    apple_pmgr_machine_is(bridges[i].machine) &&
+		    of_device_is_compatible(node, bridges[i].compat))
+			return &bridges[i];
+	}
+	return NULL;
+}
+
+static void __iomem *apple_pmgr_ps_map_idle_bridge(struct device *dev,
+						   phys_addr_t pa,
+						   const char *name)
+{
+	void __iomem *base;
+
+	if (!devm_request_mem_region(dev, pa, APPLE_PMGR_BRIDGE_SIZE, name))
+		return NULL;
+	base = ioremap_np(pa, APPLE_PMGR_BRIDGE_SIZE);
+	if (!base) {
+		devm_release_mem_region(dev, pa, APPLE_PMGR_BRIDGE_SIZE);
+		return NULL;
+	}
+	if (devm_add_action_or_reset(dev, apple_pmgr_ps_iounmap,
+				     (void __force *)base)) {
+		devm_release_mem_region(dev, pa, APPLE_PMGR_BRIDGE_SIZE);
+		return NULL;
+	}
+	return base;
+}
+
+static void apple_pmgr_ps_init_idle_bridge(struct device *dev,
+					   struct device_node *node,
+					   struct apple_pmgr_ps *ps,
+					   const char *name)
+{
+	const struct apple_pmgr_idle_bridge *cfg;
+
+	if (!apple_pmgr_ps_linux_owned(ps))
+		return;
+	cfg = apple_pmgr_find_idle_bridge(node, ps->offset, name);
+	if (!cfg)
+		return;
+	ps->idle_bridge = apple_pmgr_ps_map_idle_bridge(dev, cfg->bridge, name);
+	if (!ps->idle_bridge) {
+		dev_warn(dev, "PS %s: failed to map idle bridge %pa\n", name, &cfg->bridge);
+		return;
+	}
+	ps->idle_bridge_ctl_only = cfg->ctl_only;
+	ps->idle_bridge_auto_gate = cfg->auto_gate;
+}
+
+static bool apple_pmgr_ps_bridge_rmw(void __iomem *reg, u32 mask, u32 val)
+{
+	u32 cur = readl(reg);
+
+	if ((cur & mask) == val)
+		return false;
+	writel((cur & ~mask) | val, reg);
+	return true;
+}
+
+static int apple_pmgr_ps_tune_idle_bridge(struct apple_pmgr_ps *ps)
+{
+	const u32 active_mask = APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_PS_LEVELS |
+				APPLE_PMGR_RESET | APPLE_PMGR_PS_RESET |
+				APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_BUSY;
+	bool restore_auto = false;
+	bool wrote = false;
+	bool auto_wake;
+	u32 reg, cur;
+	int ret;
+
+	if (!ps->idle_bridge)
+		return 0;
+	ret = regmap_read(ps->regmap, ps->offset, &reg);
+	if (ret)
+		return ret;
+	auto_wake = ps->idle_bridge_auto_gate && (reg & APPLE_PMGR_AUTO_ENABLE);
+	if (FIELD_GET(APPLE_PMGR_PS_TARGET, reg) != APPLE_PMGR_PS_ACTIVE ||
+	    (reg & (APPLE_PMGR_RESET | APPLE_PMGR_PS_RESET | APPLE_PMGR_DEV_DISABLE)) ||
+	    (!auto_wake && (FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) != APPLE_PMGR_PS_ACTIVE ||
+			    (reg & APPLE_PMGR_BUSY))))
+		return -EBUSY;
+	if (reg & APPLE_PMGR_AUTO_ENABLE) {
+		u32 hold = reg & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS |
+				   APPLE_PMGR_BUSY);
+
+		/*
+		 * Temporarily disable hardware auto-PM and wait for ALL_ON so
+		 * an auto-gated domain wakes first and cannot re-gate during
+		 * non-posted bridge MMIO.
+		 */
+		ret = regmap_write(ps->regmap, ps->offset, hold);
+		if (ret)
+			return ret;
+		ret = regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
+						      (cur & active_mask) ==
+							  APPLE_PMGR_PS_ALL_ON,
+						      1, APPLE_PMGR_PS_SET_TIMEOUT);
+		if (ret) {
+			regmap_write(ps->regmap, ps->offset,
+				     hold | APPLE_PMGR_AUTO_ENABLE);
+			return ret;
+		}
+		reg = hold;
+		restore_auto = true;
+	}
+
+	if (!ps->idle_bridge_ctl_only) {
+		/* Enable the AFC/AIU idle masks before the master bridge gate (+0x400). */
+		wrote |= apple_pmgr_ps_bridge_rmw(ps->idle_bridge + APPLE_PMGR_BRIDGE_IDLE_EN,
+						  APPLE_PMGR_BRIDGE_IDLE_EN_MASK,
+						  APPLE_PMGR_BRIDGE_IDLE_EN_MASK);
+		wrote |= apple_pmgr_ps_bridge_rmw(ps->idle_bridge + APPLE_PMGR_BRIDGE_CH_IDLE,
+						  APPLE_PMGR_BRIDGE_CH_IDLE_EN,
+						  APPLE_PMGR_BRIDGE_CH_IDLE_EN);
+	}
+	wrote |= apple_pmgr_ps_bridge_rmw(ps->idle_bridge + APPLE_PMGR_BRIDGE_CTL,
+					  APPLE_PMGR_BRIDGE_CTL_MASK,
+					  APPLE_PMGR_BRIDGE_CTL_VAL);
+
+	/*
+	 * Complete bridge MMIO writes at the bridge endpoint before either
+	 * this helper or its caller writes APPLE_PMGR_AUTO_ENABLE to the
+	 * separate PMGR MMIO peripheral.
+	 */
+	if (wrote) {
+		mb();
+		readl(ps->idle_bridge + APPLE_PMGR_BRIDGE_CTL);
+	}
+
+	if (restore_auto)
+		ret = regmap_write(ps->regmap, ps->offset,
+				   reg | APPLE_PMGR_AUTO_ENABLE);
+
+	return ret;
 }
 
 /* Requires sleepable context; PMGR domains are leaf providers. */
@@ -287,8 +517,8 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 	 * power, and only then the target. Taking both at once from an auto-gated state
 	 * can leave BUSY latched, and a latch stalls the sleep engine's wake.
 	 */
-	if ((ps->macos_lower || ps->auto_pm_opt_in) && pstate != APPLE_PMGR_PS_ACTIVE &&
-	    (reg & APPLE_PMGR_AUTO_ENABLE)) {
+	if ((ps->macos_lower || ps->auto_pm_opt_in || ps->idle_bridge_auto_gate) &&
+	    pstate != APPLE_PMGR_PS_ACTIVE && (reg & APPLE_PMGR_AUTO_ENABLE)) {
 		cur = reg;
 		ret = regmap_write(ps->regmap, ps->offset,
 				   reg & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS |
@@ -343,12 +573,14 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 			FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) >= APPLE_PMGR_PS_CLKGATE, 1,
 			timeout);
 	} else {
+		bool wait_not_busy = pstate == APPLE_PMGR_PS_ACTIVE &&
+				     (ps->wait_parent || clear_auto_pm ||
+				      ps->idle_bridge_auto_gate);
+
 		ret = regmap_read_poll_timeout_atomic(
 			ps->regmap, ps->offset, cur,
 			FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) == pstate &&
-			((!ps->wait_parent && !clear_auto_pm) ||
-			 pstate != APPLE_PMGR_PS_ACTIVE ||
-			 !(cur & APPLE_PMGR_BUSY)), 1,
+			(!wait_not_busy || !(cur & APPLE_PMGR_BUSY)), 1,
 			timeout);
 	}
 	if (ps->strict_state) {
@@ -411,6 +643,9 @@ report:
 		dev_err_ratelimited(ps->dev,
 				    "PS %s: Failed to reach power state 0x%x (requested 0x%x, now: 0x%x)\n",
 				    genpd->name, pstate, reg, cur);
+
+	if (!ret && pstate == APPLE_PMGR_PS_ACTIVE)
+		apple_pmgr_ps_tune_idle_bridge(ps);
 
 	if (!ret && auto_enable) {
 		if (ps->auto_pm_opt_in && !FIELD_GET(APPLE_PMGR_PS_AUTO, cur)) {
@@ -484,10 +719,23 @@ static int apple_pmgr_ps_check_inherited(struct apple_pmgr_ps *ps)
  * of every device and before any resume_early callback, so keep requesting
  * the domain on between this device's two callbacks.
  */
+static int apple_pmgr_ps_raise(struct apple_pmgr_ps *ps)
+{
+	int ret;
+
+	ret = apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_ACTIVE,
+				!ps->no_auto_enable && !ps->no_auto_pm);
+	if (!ret)
+		ps->sleep_power_on_skipped = false;
+	else if (!ps->system_sleep)
+		__apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_PWRGATE, false, false, false);
+
+	return ret;
+}
+
 static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 {
 	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
-	int ret;
 
 	/* Its coprocessor's firmware owns the state; Linux only holds a vote. */
 	if (ps->firmware_owned)
@@ -505,16 +753,15 @@ static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 		return 0;
 	}
 
-	ret = apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_ACTIVE,
-				!ps->no_auto_enable && !ps->no_auto_pm);
-	if (!ret)
-		ps->sleep_power_on_skipped = false;
-	else if (!ps->system_sleep)
-		__apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_PWRGATE, false, false, false);
-
-	return ret;
+	return apple_pmgr_ps_raise(ps);
 }
 
+/*
+ * genpd starts a consumer on its runtime resume and, in a system resume, if it was in
+ * use as the system went to sleep. Nothing asks for the domain of such a consumer
+ * again, so raise one the noirq resume skipped here. What its parent needs stayed on
+ * with the consumer. A domain nobody was using is not started, and stays off.
+ */
 static int apple_pmgr_ps_start_dev(struct device *dev)
 {
 	struct generic_pm_domain *genpd = pd_to_genpd(dev->pm_domain);
@@ -523,11 +770,18 @@ static int apple_pmgr_ps_start_dev(struct device *dev)
 	int ret = 0;
 
 	spin_lock_irqsave(&ps->genpd.slock, flags);
-	if (ps->sleep_power_on_skipped)
-		ret = apple_pmgr_ps_power_on(genpd);
+	if (ps->sleep_power_on_skipped &&
+	    !(ps->system_sleep && apple_sleep_domain_is_down(ps->dev->of_node)))
+		ret = apple_pmgr_ps_raise(ps);
 	spin_unlock_irqrestore(&ps->genpd.slock, flags);
 
 	return ret;
+}
+
+/* Nothing to stop, but without it genpd starts no consumer in a system resume. */
+static int apple_pmgr_ps_stop_dev(struct device *dev)
+{
+	return 0;
 }
 
 static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
@@ -698,6 +952,7 @@ int apple_pmgr_ps_set_sleep_driver_owned(struct device *domain_dev)
 	spin_lock_irqsave(&ps->genpd.slock, flags);
 	ps->sleep_driver_owned = true;
 	ps->genpd.dev_ops.start = apple_pmgr_ps_start_dev;
+	ps->genpd.dev_ops.stop = apple_pmgr_ps_stop_dev;
 	spin_unlock_irqrestore(&ps->genpd.slock, flags);
 
 	return 0;
@@ -763,6 +1018,52 @@ out:
 }
 EXPORT_SYMBOL_GPL(apple_pmgr_ps_cycle);
 
+/**
+ * apple_pmgr_ps_reapply_idle_bridge() - re-program a domain's idle bridge
+ * @np: the power state node, as named by a consumer's power-domains
+ *
+ * For a consumer (such as DCP) that power-gates and raises a PMGR domain
+ * directly via MMIO outside genpd, resetting any fabric bridge tuned by
+ * pmgr-pwrstate. Re-applies the domain's idle-bridge programming under
+ * genpd.slock while the hardware state is cleanly active.
+ *
+ * Return: 0 on success (including when the domain has no mapped idle bridge),
+ * -EINVAL if @np is NULL or not an apple,pmgr-pwrstate node, -ENODEV if no
+ * platform device exists for @np, -EPROBE_DEFER if not yet bound, -EPERM for
+ * a domain Linux does not own, -EBUSY if the domain is not cleanly active, or
+ * the error of a failed PMGR read/write/poll.
+ */
+int apple_pmgr_ps_reapply_idle_bridge(struct device_node *np)
+{
+	struct platform_device *pdev;
+	struct apple_pmgr_ps *ps;
+	unsigned long flags;
+	int ret;
+
+	if (!np || !of_match_node(apple_pmgr_ps_driver.driver.of_match_table, np))
+		return -EINVAL;
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return -ENODEV;
+	ps = apple_pmgr_ps_bound(pdev);
+	if (!ps) {
+		ret = -EPROBE_DEFER;
+		goto out;
+	}
+	if (!apple_pmgr_ps_linux_owned(ps)) {
+		ret = -EPERM;
+		goto out;
+	}
+
+	spin_lock_irqsave(&ps->genpd.slock, flags);
+	ret = apple_pmgr_ps_tune_idle_bridge(ps);
+	spin_unlock_irqrestore(&ps->genpd.slock, flags);
+out:
+	put_device(&pdev->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_reapply_idle_bridge);
+
 static void apple_pmgr_ps_set_system_sleep(struct device *dev, bool sleep)
 {
 	struct apple_pmgr_ps *ps = dev_get_drvdata(dev);
@@ -798,6 +1099,58 @@ static bool apple_pmgr_ps_in_aon(struct device_node *node)
 	       res.start == APPLE_PMGR_T8140_AON_BASE;
 }
 
+static void apple_pmgr_ps_unlock_parents(struct apple_pmgr_ps *ps)
+{
+	struct gpd_link *link;
+
+	list_for_each_entry(link, &ps->genpd.child_links, child_node)
+		spin_unlock(&link->parent->slock);
+}
+
+static bool apple_pmgr_ps_trylock_parents(struct apple_pmgr_ps *ps)
+{
+	struct gpd_link *link;
+
+	list_for_each_entry(link, &ps->genpd.child_links, child_node) {
+		if (!spin_trylock(&link->parent->slock)) {
+			list_for_each_entry_continue_reverse(link, &ps->genpd.child_links,
+							     child_node)
+				spin_unlock(&link->parent->slock);
+			return false;
+		}
+	}
+
+	return true;
+}
+
+/*
+ * Lock a domain for a write to its word outside genpd's own transitions, and keep its
+ * parents from changing state meanwhile, as genpd only touches a child while the parents
+ * are settled. T8152's power state director relies on it: while it powers up the service
+ * msr, it switches the child msr_ase_core on and off itself and waits for each. Lowering
+ * the child under it leaves it waiting. It then aborts for good, and the SoC hangs.
+ *
+ * genpd takes a parent's lock with the child's held, one parent at a time. All of them are
+ * needed here, so only try, and start over without any lock if one is taken. The parents of
+ * an IRQ-safe domain are IRQ-safe: genpd refuses others.
+ */
+static void apple_pmgr_ps_lock_settled(struct apple_pmgr_ps *ps, unsigned long *flags)
+{
+	for (;;) {
+		spin_lock_irqsave(&ps->genpd.slock, *flags);
+		if (apple_pmgr_ps_trylock_parents(ps))
+			return;
+		spin_unlock_irqrestore(&ps->genpd.slock, *flags);
+		cpu_relax();
+	}
+}
+
+static void apple_pmgr_ps_unlock_settled(struct apple_pmgr_ps *ps, unsigned long flags)
+{
+	apple_pmgr_ps_unlock_parents(ps);
+	spin_unlock_irqrestore(&ps->genpd.slock, flags);
+}
+
 /*
  * By the noirq phase genpd has powered off what it is going to. A domain it has off
  * whose target is still on was raised by a coprocessor's firmware: on T8140 the AOP
@@ -813,7 +1166,7 @@ static int apple_pmgr_ps_suspend_noirq(struct device *dev)
 	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed)
 		return 0;
 
-	spin_lock_irqsave(&ps->genpd.slock, flags);
+	apple_pmgr_ps_lock_settled(ps, &flags);
 	if (!regmap_read(ps->regmap, ps->offset, &reg)) {
 		/*
 		 * Off for genpd but still powered, as the loader left it (T8140
@@ -833,7 +1186,7 @@ static int apple_pmgr_ps_suspend_noirq(struct device *dev)
 		ps->sleep_raised_by_other = ps->genpd.status == GENPD_STATE_OFF &&
 					    ps->sleep_target != APPLE_PMGR_PS_PWRGATE;
 	}
-	spin_unlock_irqrestore(&ps->genpd.slock, flags);
+	apple_pmgr_ps_unlock_settled(ps, flags);
 
 	return 0;
 }
@@ -869,20 +1222,20 @@ static void apple_pmgr_ps_resync(struct device *dev, bool lower)
 	 * coprocessor is only waiting in WFI, as a display coprocessor's CPU does.
 	 */
 	if (ps->min_state && ps->min_state <= APPLE_PMGR_PS_ACTIVE) {
-		spin_lock_irqsave(&ps->genpd.slock, flags);
+		apple_pmgr_ps_lock_settled(ps, &flags);
 		if (!regmap_read(ps->regmap, ps->offset, &reg) &&
 		    FIELD_GET(APPLE_PMGR_PS_MIN, reg) != ps->min_state)
 			regmap_update_bits(ps->regmap, ps->offset,
 					   APPLE_PMGR_FLAGS | APPLE_PMGR_PS_MIN,
 					   FIELD_PREP(APPLE_PMGR_PS_MIN, ps->min_state));
-		spin_unlock_irqrestore(&ps->genpd.slock, flags);
+		apple_pmgr_ps_unlock_settled(ps, flags);
 	}
 
 	if (ps->inherited_on || ps->auto_managed || ps->sleep_driver_owned ||
 	    apple_sleep_domain_is_down(dev->of_node))
 		return;
 
-	spin_lock_irqsave(&ps->genpd.slock, flags);
+	apple_pmgr_ps_lock_settled(ps, &flags);
 	ret = regmap_read(ps->regmap, ps->offset, &reg);
 	if (!ret) {
 		if (ps->genpd.status == GENPD_STATE_OFF) {
@@ -906,10 +1259,12 @@ static void apple_pmgr_ps_resync(struct device *dev, bool lower)
 			    (auto_enable && !(reg & APPLE_PMGR_AUTO_ENABLE)))
 				ret = apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_ACTIVE,
 							auto_enable);
+			else
+				apple_pmgr_ps_tune_idle_bridge(ps);
 		}
 	}
 unlock:
-	spin_unlock_irqrestore(&ps->genpd.slock, flags);
+	apple_pmgr_ps_unlock_settled(ps, flags);
 	if (ret)
 		dev_err(dev, "PS %s: resync after sleep failed: %d\n", ps->genpd.name, ret);
 }
@@ -940,6 +1295,26 @@ static int apple_pmgr_ps_restore_noirq(struct device *dev)
 		apple_pmgr_ps_resync(dev, false);
 
 	return 0;
+}
+
+/*
+ * Consumer drivers (such as DCP on a refused sleep) may power-cycle a display
+ * domain directly during .resume, after resume_noirq has run. Re-check the
+ * bridge in .complete once all consumers have resumed; skip silently if the
+ * domain is off in genpd or hardware.
+ */
+static void apple_pmgr_ps_complete(struct device *dev)
+{
+	struct apple_pmgr_ps *ps = dev_get_drvdata(dev);
+	unsigned long flags;
+
+	if (!ps->idle_bridge)
+		return;
+
+	spin_lock_irqsave(&ps->genpd.slock, flags);
+	if (ps->genpd.status != GENPD_STATE_OFF)
+		apple_pmgr_ps_tune_idle_bridge(ps);
+	spin_unlock_irqrestore(&ps->genpd.slock, flags);
 }
 
 static int apple_pmgr_reset_assert(struct reset_controller_dev *rcdev, unsigned long id)
@@ -1009,6 +1384,8 @@ static int apple_pmgr_reset_deassert(struct reset_controller_dev *rcdev, unsigne
 		dev_err_ratelimited(ps->dev,
 				    "PS 0x%x: RESET was deasserted while powered down\n",
 				    ps->offset);
+	else if (!ret)
+		apple_pmgr_ps_tune_idle_bridge(ps);
 
 	spin_unlock_irqrestore(&ps->genpd.slock, flags);
 
@@ -1539,8 +1916,10 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	}
 	ps->sleep_retained = of_property_read_bool(node, "apple,sleep-retained");
 	ps->sleep_driver_owned = of_property_read_bool(node, "apple,sleep-driver-owned");
-	if (ps->sleep_driver_owned)
+	if (ps->sleep_driver_owned) {
 		ps->genpd.dev_ops.start = apple_pmgr_ps_start_dev;
+		ps->genpd.dev_ops.stop = apple_pmgr_ps_stop_dev;
+	}
 	ps->sleep_wakeup_path = of_property_read_bool(node, "apple,sleep-wakeup-path");
 	/* A cold-started coprocessor CPU must not be gated behind its firmware. */
 	ps->no_auto_pm = of_property_read_bool(node, "apple,no-auto-pm");
@@ -1666,9 +2045,13 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 		ps->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 	}
 
-	/* Turn on auto-PM if the domain is already on, unless it must stay off */
-	if (active)
+	apple_pmgr_ps_init_idle_bridge(dev, node, ps, name);
+
+	/* Program fabric bridge idle gating and auto-PM if the domain is already on. */
+	if (active) {
+		apple_pmgr_ps_tune_idle_bridge(ps);
 		apple_pmgr_ps_probe_auto_enable(ps);
+	}
 
 	ret = pm_genpd_init(&ps->genpd, NULL, !active);
 	if (ret < 0) {
@@ -2337,6 +2720,7 @@ static int __init apple_pmgr_ps_auto_init(void)
 arch_initcall(apple_pmgr_ps_auto_init);
 
 static const struct dev_pm_ops apple_pmgr_ps_pm_ops = {
+	.complete = pm_sleep_ptr(apple_pmgr_ps_complete),
 	LATE_SYSTEM_SLEEP_PM_OPS(apple_pmgr_ps_suspend_late, apple_pmgr_ps_resume_early)
 	.suspend_noirq = pm_sleep_ptr(apple_pmgr_ps_suspend_noirq),
 	.resume_noirq = pm_sleep_ptr(apple_pmgr_ps_resume_noirq),

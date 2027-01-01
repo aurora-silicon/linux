@@ -899,8 +899,8 @@ static void parser_legacy_ties(struct kunit *test)
 	kfree(modes);
 }
 
-static void blob_sdr_color(struct parser_blob *blob, s64 id, s64 score,
-			   s64 colorimetry)
+static void blob_sdr_color_range(struct parser_blob *blob, s64 id, s64 score,
+				 s64 colorimetry, s64 range)
 {
 	blob_tag(blob, 1, 8);
 	blob_bool(blob, "IsVirtual", false);
@@ -908,14 +908,21 @@ static void blob_sdr_color(struct parser_blob *blob, s64 id, s64 score,
 	blob_int(blob, "Score", score);
 	blob_int(blob, "Depth", 10);
 	blob_int(blob, "Colorimetry", colorimetry);
-	blob_int(blob, "DynamicRange", DCP_COLOR_YCBCR_RANGE_FULL);
+	blob_int(blob, "DynamicRange", range);
 	blob_int(blob, "EOTF", DCP_EOTF_SDR_GAMMA);
 	blob_int(blob, "PixelEncoding", DCP_COLOR_FORMAT_RGB);
 }
 
+static void blob_sdr_color(struct parser_blob *blob, s64 id, s64 score,
+			   s64 colorimetry)
+{
+	blob_sdr_color_range(blob, id, score, colorimetry, DCP_COLOR_YCBCR_RANGE_FULL);
+}
+
 /*
- * One timing whose BT.2020 SDR element outscores its Default RGB one, as on
- * a firmware 27 external: only a firmware 27 external picks Default RGB.
+ * One timing whose BT.2020 SDR element outscores its Default RGB ones, as on
+ * a firmware 27 external: only a firmware 27 external picks Default RGB, and
+ * of two with the same score the full range one.
  */
 static void parser_sdr_default_rgb(struct kunit *test)
 {
@@ -936,8 +943,10 @@ static void parser_sdr_default_rgb(struct kunit *test)
 	blob_dimension(blob, "HorizontalAttributes", &record, false);
 	blob_dimension(blob, "VerticalAttributes", &record, true);
 	blob_key(blob, "ColorModes");
-	blob_tag(blob, 2, 2);
+	blob_tag(blob, 2, 3);
 	blob_sdr_color(blob, 101, 20, DCP_COLORIMETRY_BT2020_RGB);
+	blob_sdr_color_range(blob, 103, 10, DCP_COLORIMETRY_RGB,
+			     DCP_COLOR_YCBCR_RANGE_LIMITED);
 	blob_sdr_color(blob, 102, 10, DCP_COLORIMETRY_RGB);
 
 	for (int fw27 = 0; fw27 < 2; fw27++) {
@@ -948,6 +957,47 @@ static void parser_sdr_default_rgb(struct kunit *test)
 		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
 		KUNIT_ASSERT_EQ(test, count, 1U);
 		KUNIT_EXPECT_EQ(test, modes[0].color_mode_id, fw27 ? 102U : 101U);
+		kfree(modes);
+	}
+}
+
+/* A timing that takes more than one engine in either direction says so. */
+static void parser_multi_pipe(struct kunit *test)
+{
+	static const struct {
+		s64 horizontal, vertical;
+		bool multi;
+	} counts[] = { { 1, 1, false }, { 2, 1, true }, { 1, 2, true } };
+	struct parser_record record = valid_record(7, 100);
+	struct dcp_display_mode *modes;
+	struct dcp_parse_ctx ctx;
+	unsigned int count;
+
+	for (int i = 0; i < ARRAY_SIZE(counts); i++) {
+		struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, blob);
+		put_unaligned_le32(0xd3, blob->data);
+		blob->size = 4;
+		blob_tag(blob, 2, 1);
+		blob_tag(blob, 1, 8);
+		blob_bool(blob, "IsVirtual", false);
+		blob_int(blob, "ID", record.id);
+		blob_int(blob, "Score", record.score);
+		blob_dimension(blob, "HorizontalAttributes", &record, false);
+		blob_dimension(blob, "VerticalAttributes", &record, true);
+		blob_int(blob, "HorizontalPipeCount", counts[i].horizontal);
+		blob_int(blob, "VerticalPipeCount", counts[i].vertical);
+		blob_key(blob, "ColorModes");
+		blob_tag(blob, 2, 1);
+		blob_sdr_color(blob, 101, 20, DCP_COLORIMETRY_RGB);
+
+		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+		ctx.dcp = &parser_dcp;
+		modes = enumerate_modes(&ctx, &count, 500, 300, 0, false, false);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+		KUNIT_ASSERT_EQ(test, count, 1U);
+		KUNIT_EXPECT_EQ(test, modes[0].multi_pipe, counts[i].multi);
 		kfree(modes);
 	}
 }
@@ -3934,6 +3984,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_legacy_ties),
 	KUNIT_CASE(parser_color_presence),
 	KUNIT_CASE(parser_sdr_default_rgb),
+	KUNIT_CASE(parser_multi_pipe),
 	KUNIT_CASE(parser_geometry),
 	KUNIT_CASE(parser_bad_geometry),
 	KUNIT_CASE(parser_horizontal_rate),

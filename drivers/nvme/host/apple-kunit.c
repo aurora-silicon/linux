@@ -1826,6 +1826,10 @@ static void apple_nvme_test_slow_reset(struct work_struct *work)
 	WRITE_ONCE(s->reset_done, true);
 }
 
+static void apple_nvme_test_no_scan(struct work_struct *work)
+{
+}
+
 /* Ends the suspend here: the rest of it needs the coprocessor. */
 static int apple_nvme_test_sleep_disable(struct apple_nvme *anv, bool shutdown)
 {
@@ -1852,6 +1856,7 @@ static void apple_nvme_test_suspend_waits_for_reset(struct kunit *test)
 	s->anv.dev = dev;
 	dev_set_drvdata(dev, &s->anv);
 	INIT_WORK(&s->anv.ctrl.reset_work, apple_nvme_test_slow_reset);
+	INIT_WORK(&s->anv.ctrl.scan_work, apple_nvme_test_no_scan);
 	kunit_activate_static_stub(test, apple_nvme_disable, apple_nvme_test_sleep_disable);
 
 	s->end_state = NVME_CTRL_LIVE;
@@ -1868,6 +1873,98 @@ static void apple_nvme_test_suspend_waits_for_reset(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_nvme_suspend(dev), -EBUSY);
 	KUNIT_EXPECT_FALSE(test, s->stopped);
 	flush_work(&s->anv.ctrl.reset_work);
+}
+
+static struct apple_nvme_test_ctx *apple_nvme_test_scan_ctx;
+
+/* As nvme_start_ctrl() does at the end of a reset. */
+static void apple_nvme_test_reset_then_scan(struct work_struct *work)
+{
+	struct nvme_ctrl *ctrl = container_of(work, struct nvme_ctrl, reset_work);
+
+	WRITE_ONCE(ctrl->state, NVME_CTRL_LIVE);
+	queue_work(system_dfl_wq, &ctrl->scan_work);
+}
+
+/* One Identify of the scan, which the controller answers after 100 ms. */
+static void apple_nvme_test_scan(struct work_struct *work)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_scan_ctx;
+	struct request *req;
+
+	req = blk_mq_alloc_request(ctx->admin_q, REQ_OP_DRV_IN, BLK_MQ_REQ_NOWAIT);
+	if (IS_ERR(req))
+		return;
+	req->rq_flags |= RQF_QUIET;
+	req->cmd_flags |= REQ_FAILFAST_DRIVER;
+	req->end_io = apple_nvme_test_end_io;
+	req->end_io_data = ctx;
+	nvme_req(req)->cmd->common.command_id = nvme_cid(req);
+	blk_mq_start_request(req);
+	msleep(100);
+	apple_nvme_test_post(&ctx->anv->adminq, req);
+	apple_nvme_handle_cq(&ctx->anv->adminq, false);
+	wait_for_completion_timeout(&ctx->end_io, HZ);
+}
+
+static bool apple_nvme_test_sleep_wanted(struct apple_nvme *anv)
+{
+	return true;
+}
+
+/*
+ * M4 and later: a deep sleep right after a wake. The scan that the wake's reset
+ * started has an admin command in flight, and no reset cancels it after the
+ * sleep, so it has to end before the queues stop.
+ */
+static void apple_nvme_test_suspend_waits_for_scan(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8142_hw);
+	struct device *dev = kunit_device_register(test, "nvme-apple-scan");
+	void *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	struct apple_nvme *anv = ctx->anv;
+	struct nvme_ctrl *ctrl = &anv->ctrl;
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, init_srcu_struct(&ctrl->srcu), 0);
+	INIT_LIST_HEAD(&ctrl->namespaces);
+	spin_lock_init(&ctrl->lock);
+	init_waitqueue_head(&ctrl->state_wq);
+	mutex_init(&anv->disable_lock);
+	ctrl->admin_q = ctx->admin_q;
+	ctrl->device = dev;
+	ctrl->io_timeout = NVME_IO_TIMEOUT;
+	anv->dev = dev;
+	anv->quarantined = false;
+	/* The controller has taken the shutdown notification at once. */
+	anv->mmio_nvme = (__force void __iomem *)regs;
+	writel(NVME_CSTS_SHST_CMPLT, anv->mmio_nvme + NVME_REG_CSTS);
+	apple_nvme_enable_queue(&anv->adminq);
+	apple_nvme_enable_queue(&anv->ioq);
+	dev_set_drvdata(dev, anv);
+	INIT_WORK(&anv->recovery_work, apple_nvme_test_no_scan);
+	INIT_WORK(&ctrl->reset_work, apple_nvme_test_reset_then_scan);
+	INIT_WORK(&ctrl->scan_work, apple_nvme_test_scan);
+	apple_nvme_test_scan_ctx = ctx;
+	kunit_activate_static_stub(test, apple_nvme_sleep_wanted, apple_nvme_test_sleep_wanted);
+
+	WRITE_ONCE(ctrl->state, NVME_CTRL_RESETTING);
+	queue_work(system_dfl_wq, &ctrl->reset_work);
+	KUNIT_EXPECT_EQ(test, apple_nvme_suspend(dev), 0);
+	KUNIT_EXPECT_TRUE(test, anv->sleep_stop);
+	KUNIT_EXPECT_FALSE(test, apple_nvme_queue_enabled(&anv->adminq));
+	KUNIT_EXPECT_NE_MSG(test, ctx->admin_ended, 0,
+			    "the scan's command was in flight when the queues stopped");
+	flush_work(&ctrl->reset_work);
+	flush_work(&ctrl->scan_work);
+	KUNIT_EXPECT_NE_MSG(test, ctx->admin_ended, 0, "the scan's command never ended");
+
+	nvme_unfreeze(ctrl);
+	nvme_unquiesce_io_queues(ctrl);
+	nvme_unquiesce_admin_queue(ctrl);
+	cleanup_srcu_struct(&ctrl->srcu);
 }
 
 static bool apple_nvme_test_ans_on;
@@ -1910,6 +2007,7 @@ static void apple_nvme_test_refused_sleep_restarts(struct kunit *test)
 	init_waitqueue_head(&s->anv.ctrl.state_wq);
 	dev_set_drvdata(dev, &s->anv);
 	INIT_WORK(&s->anv.ctrl.reset_work, apple_nvme_test_slow_reset);
+	INIT_WORK(&s->anv.ctrl.scan_work, apple_nvme_test_no_scan);
 	WRITE_ONCE(s->anv.ctrl.state, NVME_CTRL_LIVE);
 	s->end_state = NVME_CTRL_LIVE;
 	apple_nvme_test_ans_on = true;
@@ -2015,6 +2113,297 @@ static void apple_nvme_test_m5_admin_freeze_non_owner(struct kunit *test)
 #endif
 }
 
+struct apple_nvme_test_m5_prepare_state {
+	unsigned int media_calls;
+	bool lock_held_in_media;
+	enum apple_nvme_m5_phase phase_in_media;
+	bool suspended_in_media;
+	bool freeze_during_media;
+	int media_ret;
+};
+
+static struct apple_nvme_test_m5_prepare_state *apple_nvme_test_m5_prep;
+
+static bool apple_nvme_test_m5_managed_true(void)
+{
+	return true;
+}
+
+static bool apple_nvme_test_m5_rtkit_true(struct apple_nvme *anv)
+{
+	return true;
+}
+
+static int apple_nvme_test_m5_check_media_stub(struct apple_nvme *anv,
+					       bool resume)
+{
+	struct apple_nvme_test_m5_prepare_state *st = apple_nvme_test_m5_prep;
+
+	st->media_calls++;
+	st->lock_held_in_media = mutex_is_locked(&anv->disable_lock);
+	st->phase_in_media = READ_ONCE(anv->m5.phase);
+	st->suspended_in_media = READ_ONCE(anv->suspended);
+	if (st->freeze_during_media) {
+		anv->m5.resume_digest_valid = true;
+		set_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags);
+	}
+	return st->media_ret;
+}
+
+static void apple_nvme_test_m5_noop_work(struct work_struct *work)
+{
+}
+
+/*
+ * Managed M5 prepare must verify disable_lock and controller health/freeze
+ * state before calling blocking media I/O or reinitializing rebuild_done,
+ * release disable_lock during the media read, and revalidate under
+ * disable_lock afterwards.
+ */
+static void apple_nvme_test_m5_prepare_checks_before_media(struct kunit *test)
+{
+	struct resource regs[] = {
+		{
+			.start = 0,
+			.end = SZ_64K - 1,
+			.name = "nvme",
+			.flags = IORESOURCE_MEM | IORESOURCE_MEM_NONPOSTED,
+		},
+		{
+			.start = SZ_1M,
+			.end = SZ_1M + SZ_16K - 1,
+			.name = "ans",
+			.flags = IORESOURCE_MEM | IORESOURCE_MEM_NONPOSTED,
+		},
+		{
+			.start = SZ_2M,
+			.end = SZ_2M + SZ_256K - 1,
+			.name = "nvmmu",
+			.flags = IORESOURCE_MEM | IORESOURCE_MEM_NONPOSTED,
+		},
+	};
+	struct platform_device pdev = {
+		.resource = regs,
+		.num_resources = ARRAY_SIZE(regs),
+	};
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t6050_hw);
+	struct apple_nvme_test_m5_prepare_state st = {};
+
+	anv->dev = &pdev.dev;
+	anv->lsq_in_nvmmu = true;
+	anv->sart = (struct apple_sart *)1;
+	anv->ctrl.quirks = NVME_QUIRK_NO_FUA;
+	anv->owns_rtkit = true;
+	mutex_init(&anv->disable_lock);
+	spin_lock_init(&anv->event_lock);
+	INIT_WORK(&anv->ctrl.reset_work, apple_nvme_test_m5_noop_work);
+	INIT_WORK(&anv->ctrl.scan_work, apple_nvme_test_m5_noop_work);
+	INIT_WORK(&anv->recovery_work, apple_nvme_test_m5_noop_work);
+	INIT_DELAYED_WORK(&anv->flush_dwork, apple_nvme_test_m5_noop_work);
+	WRITE_ONCE(anv->ctrl.state, NVME_CTRL_LIVE);
+	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_LIVE);
+	init_completion(&anv->m5.rebuild_done);
+	complete(&anv->m5.rebuild_done);
+
+	apple_nvme_test_m5_prep = &st;
+	kunit_activate_static_stub(test, apple_nvme_m5_managed_ans,
+				   apple_nvme_test_m5_managed_true);
+	kunit_activate_static_stub(test, apple_nvme_m5_rtkit_running,
+				   apple_nvme_test_m5_rtkit_true);
+	kunit_activate_static_stub(test, apple_nvme_m5_check_media,
+				   apple_nvme_test_m5_check_media_stub);
+
+	/* Contended disable_lock rejects before media I/O or init_completion. */
+	mutex_lock(&anv->disable_lock);
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EBUSY);
+	mutex_unlock(&anv->disable_lock);
+	KUNIT_EXPECT_EQ(test, st.media_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, completion_done(&anv->m5.rebuild_done));
+
+	/* Frozen controller rejects before media I/O or init_completion. */
+	set_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags);
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EBUSY);
+	clear_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags);
+	KUNIT_EXPECT_EQ(test, st.media_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, completion_done(&anv->m5.rebuild_done));
+
+	/* Non-LIVE controller state rejects before media I/O or init_completion. */
+	WRITE_ONCE(anv->ctrl.state, NVME_CTRL_RESETTING);
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EBUSY);
+	WRITE_ONCE(anv->ctrl.state, NVME_CTRL_LIVE);
+	KUNIT_EXPECT_EQ(test, st.media_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, completion_done(&anv->m5.rebuild_done));
+
+	/* Quarantined, removing, or recovery-pending rejects before media I/O. */
+	WRITE_ONCE(anv->quarantined, true);
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EBUSY);
+	WRITE_ONCE(anv->quarantined, false);
+	WRITE_ONCE(anv->removing, true);
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EBUSY);
+	WRITE_ONCE(anv->removing, false);
+	set_bit(APPLE_NVME_RECOVERY_PENDING, &anv->recovery_flags);
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EBUSY);
+	clear_bit(APPLE_NVME_RECOVERY_PENDING, &anv->recovery_flags);
+	KUNIT_EXPECT_EQ(test, st.media_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, completion_done(&anv->m5.rebuild_done));
+
+	/* Media read runs unlocked and leaves phase LIVE on failure. */
+	st.media_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EIO);
+	KUNIT_EXPECT_EQ(test, st.media_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_held_in_media);
+	KUNIT_EXPECT_EQ(test, st.phase_in_media, APPLE_M5_ANS_LIVE);
+	KUNIT_EXPECT_FALSE(test, st.suspended_in_media);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->m5.phase), APPLE_M5_ANS_LIVE);
+	KUNIT_EXPECT_TRUE(test, completion_done(&anv->m5.rebuild_done));
+
+	/* Concurrent freeze during media read is caught on re-check. */
+	st.media_ret = 0;
+	st.freeze_during_media = true;
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_prepare(anv), -EBUSY);
+	clear_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags);
+	KUNIT_EXPECT_EQ(test, st.media_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, anv->m5.resume_digest_valid);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->m5.phase), APPLE_M5_ANS_LIVE);
+	KUNIT_EXPECT_TRUE(test, completion_done(&anv->m5.rebuild_done));
+
+	apple_nvme_test_m5_prep = NULL;
+}
+
+struct apple_nvme_test_m5_media_state {
+	struct apple_nvme *anv;
+	struct gendisk *disk;
+	struct work_struct sync_work;
+	struct completion sync_done;
+	struct block_device *bdev_seen;
+	unsigned int calls;
+	unsigned int disk_refs_in_bio;
+	bool srcu_held_in_bio;
+	bool sync_completed;
+	u8 fill_byte;
+	int ret;
+};
+
+static struct apple_nvme_test_m5_media_state *apple_nvme_test_m5_media;
+
+static void apple_nvme_test_m5_srcu_sync_work(struct work_struct *work)
+{
+	struct apple_nvme_test_m5_media_state *st =
+		container_of(work, struct apple_nvme_test_m5_media_state, sync_work);
+
+	synchronize_srcu(&st->anv->ctrl.srcu);
+	complete(&st->sync_done);
+}
+
+static int apple_nvme_test_m5_read_media_stub(struct block_device *bdev,
+					      struct page *page)
+{
+	struct apple_nvme_test_m5_media_state *st = apple_nvme_test_m5_media;
+
+	st->calls++;
+	st->bdev_seen = bdev;
+	st->disk_refs_in_bio = kref_read(&disk_to_dev(st->disk)->kobj.kref);
+#ifdef CONFIG_DEBUG_LOCK_ALLOC
+	st->srcu_held_in_bio = debug_lockdep_rcu_enabled() &&
+			       srcu_read_lock_held(&st->anv->ctrl.srcu);
+#endif
+	reinit_completion(&st->sync_done);
+	queue_work(system_dfl_wq, &st->sync_work);
+	st->sync_completed = !!wait_for_completion_timeout(&st->sync_done, 2 * HZ);
+
+	memset(page_address(page), st->fill_byte, PAGE_SIZE);
+	return st->ret;
+}
+
+static void apple_nvme_test_put_disk(void *disk)
+{
+	put_disk(disk);
+}
+
+/*
+ * apple_nvme_m5_check_media() must drop ctrl.srcu before blocking on media I/O
+ * while holding a disk reference across the bio so concurrent namespace
+ * removal cannot deadlock on synchronize_srcu() or free the disk.
+ */
+static void apple_nvme_test_m5_check_media_drops_srcu(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t6050_hw);
+	struct apple_nvme *anv = ctx->anv;
+	struct nvme_ns_head *head = kunit_kzalloc(test, sizeof(*head), GFP_KERNEL);
+	struct nvme_ns *ns = kunit_kzalloc(test, sizeof(*ns), GFP_KERNEL);
+	struct apple_nvme_test_m5_media_state *st =
+		kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	struct gendisk *disk;
+	unsigned int ref_before;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, head);
+	KUNIT_ASSERT_NOT_NULL(test, ns);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	KUNIT_ASSERT_EQ(test, init_srcu_struct(&anv->ctrl.srcu), 0);
+	INIT_LIST_HEAD(&anv->ctrl.namespaces);
+
+	disk = blk_mq_alloc_disk(&anv->tagset, NULL, NULL);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(disk));
+	ret = kunit_add_action_or_reset(test, apple_nvme_test_put_disk, disk);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	head->ns_id = apple_nvme_t6050_sleep_policy.flush_nsid;
+	ns->head = head;
+	ns->disk = disk;
+	ns->queue = disk->queue;
+	set_bit(NVME_NS_READY, &ns->flags);
+	list_add_tail_rcu(&ns->list, &anv->ctrl.namespaces);
+
+	st->anv = anv;
+	st->disk = disk;
+	init_completion(&st->sync_done);
+	INIT_WORK(&st->sync_work, apple_nvme_test_m5_srcu_sync_work);
+	apple_nvme_test_m5_media = st;
+	kunit_activate_static_stub(test, apple_nvme_m5_read_media_page,
+				   apple_nvme_test_m5_read_media_stub);
+
+	ref_before = kref_read(&disk_to_dev(disk)->kobj.kref);
+	st->fill_byte = 0x5a;
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_check_media(anv, false), 0);
+	flush_work(&st->sync_work);
+	KUNIT_EXPECT_EQ(test, st->calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, st->bdev_seen, disk->part0);
+	KUNIT_EXPECT_EQ(test, st->disk_refs_in_bio, ref_before + 1);
+	KUNIT_EXPECT_FALSE(test, st->srcu_held_in_bio);
+	KUNIT_EXPECT_TRUE(test, st->sync_completed);
+	KUNIT_EXPECT_EQ(test, kref_read(&disk_to_dev(disk)->kobj.kref), ref_before);
+	KUNIT_EXPECT_TRUE(test, anv->m5.resume_digest_valid);
+
+	/* Matching resume media verifies cleanly and consumes the digest. */
+	st->sync_completed = false;
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_check_media(anv, true), 0);
+	flush_work(&st->sync_work);
+	KUNIT_EXPECT_TRUE(test, st->sync_completed);
+	KUNIT_EXPECT_FALSE(test, anv->m5.resume_digest_valid);
+	KUNIT_EXPECT_EQ(test, kref_read(&disk_to_dev(disk)->kobj.kref), ref_before);
+
+	/* Mismatched resume media returns -EILSEQ and drops the disk ref. */
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_check_media(anv, false), 0);
+	flush_work(&st->sync_work);
+	st->fill_byte = 0xa5;
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_check_media(anv, true), -EILSEQ);
+	flush_work(&st->sync_work);
+	KUNIT_EXPECT_FALSE(test, anv->m5.resume_digest_valid);
+	KUNIT_EXPECT_EQ(test, kref_read(&disk_to_dev(disk)->kobj.kref), ref_before);
+
+	/* Dead disks are skipped without issuing media I/O. */
+	set_bit(GD_DEAD, &disk->state);
+	KUNIT_EXPECT_EQ(test, apple_nvme_m5_check_media(anv, false), -ENOENT);
+	clear_bit(GD_DEAD, &disk->state);
+	KUNIT_EXPECT_EQ(test, st->calls, 4U);
+
+	apple_nvme_test_m5_media = NULL;
+	list_del_rcu(&ns->list);
+	cleanup_srcu_struct(&anv->ctrl.srcu);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_shutdown_timeout),
 	KUNIT_CASE(apple_nvme_test_shn_skip),
@@ -2044,9 +2433,12 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_remove_dead_ctrl_work_order),
 	KUNIT_CASE(apple_nvme_test_freeze_once),
 	KUNIT_CASE(apple_nvme_test_suspend_waits_for_reset),
+	KUNIT_CASE(apple_nvme_test_suspend_waits_for_scan),
 	KUNIT_CASE(apple_nvme_test_refused_sleep_restarts),
 	KUNIT_CASE(apple_nvme_test_remove_ioq_no_tag),
 	KUNIT_CASE(apple_nvme_test_m5_admin_freeze_non_owner),
+	KUNIT_CASE(apple_nvme_test_m5_prepare_checks_before_media),
+	KUNIT_CASE(apple_nvme_test_m5_check_media_drops_srcu),
 	{}
 };
 

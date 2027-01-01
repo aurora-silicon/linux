@@ -282,6 +282,12 @@ struct hw_info {
 	bool host_resumes_dart;
 	/* The root ports' setup is kept at probe and written again after a sleep */
 	bool s2r_rc_setup;
+	/*
+	 * Firmware wake restores the root ports' bootloader configuration across
+	 * S2R; keep L1.2 enabled after retraining when root-port link and L1SS
+	 * capabilities match their boot snapshot.
+	 */
+	bool s2r_keep_l1_2;
 };
 
 struct apple_pcie_pd {
@@ -332,6 +338,7 @@ struct apple_pcie {
 	unsigned long		t6050_parked;
 	/* Parked ports whose registers a firmware sleep has taken: not even their root port answers */
 	unsigned long		t6050_cold_lost;
+	bool			managed_pinned;
 	/* Ports back up whose functions are still to be looked for, and whose root port is restored */
 	unsigned long		t6050_rescan;
 	unsigned long		t6050_rp_restored;
@@ -417,6 +424,7 @@ struct apple_pcie {
 #define MAX_AUX_PERST 3
 
 struct apple_pcie_port {
+	bool sleep_transition;
 	raw_spinlock_t		lock;
 	raw_spinlock_t		irq_lock;
 	struct apple_pcie	*pcie;
@@ -425,6 +433,9 @@ struct apple_pcie_port {
 	void __iomem		*phy;
 	/* PERST# of a conventional or adopted port with a single reset line. */
 	struct gpio_desc	*perst;
+	/* Adopted endpoint, reset only for recovery after loss of power. */
+	struct gpio_desc	*resume_perst;
+	u32			refclk_to_perst_us;
 	struct irq_domain	*domain;
 	struct list_head	entry;
 	unsigned long		*sid_map;
@@ -452,9 +463,13 @@ struct apple_pcie_port {
 	bool			hib_link_up;
 	bool			hib_cold;
 	bool			hib_config_blocked;
-	/* Set up again after the sleep: its link keeps L1.2 off from then on */
+	/* Set up again after the sleep: its link keeps L1.2 off unless verified */
 	bool			hib_retrained;
 	bool			l1_2_off;
+	u32			s2r_rp_lnkcap;
+	u32			s2r_rp_lnkcap2;
+	u32			s2r_rp_l1ss_cap;
+	bool			s2r_rp_caps_valid;
 	bool			started;
 	bool			needs_stop;
 	bool			link_failed;

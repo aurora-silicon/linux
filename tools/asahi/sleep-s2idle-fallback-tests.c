@@ -55,6 +55,7 @@ static inline int notifier_to_errno(int ret)
 static unsigned int pm_suspend_global_flags;
 static unsigned int pm_dark_wake_irq;
 static bool pm_dark_reentry;
+static bool pm_dark_resleep;
 static suspend_state_t mem_sleep_current = PM_SUSPEND_MEM;
 
 static const char * const __attribute__((unused)) mem_sleep_labels[] = {
@@ -336,8 +337,9 @@ static int pm_sleep_fs_sync(void)
 	return 0;
 }
 
-static int suspend_prepare(suspend_state_t state)
+static int suspend_prepare(suspend_state_t state, bool managed)
 {
+	assert(!managed);
 	(void)state;
 	return pm_notifier_call_chain_robust(PM_SUSPEND_PREPARE, PM_POST_SUSPEND);
 }
@@ -370,6 +372,8 @@ static void record(char event)
 
 static int suspend_devices_and_enter(suspend_state_t state)
 {
+	/* enter_state() goes back to sleep after a dark wake, so it may allow one. */
+	assert(pm_dark_resleep);
 	entered_state = state;
 	entered_no_platform = pm_suspend_no_platform();
 	entered_count++;
@@ -397,10 +401,20 @@ static int blocking_notifier_call_chain(int *chain, unsigned long val, void *v)
 
 static void suspend_finish(void)
 {
+	assert(!pm_dark_resleep);
 	record('F');
 	for (unsigned int i = 0; i < pm_chain_len; i++)
 		pm_chain[i]->notifier_call(pm_chain[i], PM_POST_SUSPEND, NULL);
 }
+
+#define lockdep_assert_held(m) assert((m)->locked == 1)
+#define TEST_NONE 0
+static int pm_test_level;
+static bool cxl_mem_active(void) { return false; }
+static const struct platform_suspend_ops *suspend_ops;
+static const struct platform_s2idle_ops {
+	int (*enter_mem)(int (*enter)(void));
+} *s2idle_ops, *managed_owner;
 
 /* ACTUAL_ENTER_STATE */
 
@@ -454,7 +468,7 @@ static void check_dark_wake_end(const char *what, const struct enter_result *scr
 	enter_steps = steps;
 	pm_event_count = 0;
 	pm_events[0] = '\0';
-	ret = enter_state(PM_SUSPEND_MEM);
+	ret = enter_state(PM_SUSPEND_MEM, false);
 	if (ret != error || strcmp(pm_events, events))
 		fprintf(stderr, "%s: ret %d, events %s; expected %d, %s\n",
 			what, ret, pm_events, error, events);
@@ -538,7 +552,7 @@ int main(void)
 
 	/* 1. Multi-port: Port 0 idle NVMe + Port 1 eGPU (nouveau) -> s2idle, 0 teardowns. */
 	reset_run(&port0, &port1);
-	assert(enter_state(PM_SUSPEND_MEM) == 0);
+	assert(enter_state(PM_SUSPEND_MEM, false) == 0);
 	assert(entered_count == 1);
 	assert(entered_state == PM_SUSPEND_TO_IDLE);
 	assert(entered_no_platform);
@@ -550,7 +564,7 @@ int main(void)
 	/* 2. GPU HDMI-audio function (snd_hda_intel) alone also falls back to s2idle. */
 	bus1.devs[0] = &hda_dev;
 	reset_run(&port0, &port1);
-	assert(enter_state(PM_SUSPEND_MEM) == 0);
+	assert(enter_state(PM_SUSPEND_MEM, false) == 0);
 	assert(entered_state == PM_SUSPEND_TO_IDLE);
 	assert(entered_no_platform);
 	assert(port0.teardown_calls == 0 && port1.teardown_calls == 0);
@@ -559,7 +573,7 @@ int main(void)
 	port1.current_cable_info = 0;
 	nvme_dev.open_disks = 1;
 	reset_run(&port0, &port1);
-	assert(enter_state(PM_SUSPEND_MEM) == 0);
+	assert(enter_state(PM_SUSPEND_MEM, false) == 0);
 	assert(entered_state == PM_SUSPEND_TO_IDLE);
 	assert(entered_no_platform);
 	assert(port0.teardown_calls == 0 && port1.teardown_calls == 0);
@@ -567,7 +581,7 @@ int main(void)
 	/* 4. Once eGPU is unplugged and disk closed, deep sleep proceeds normally. */
 	nvme_dev.open_disks = 0;
 	reset_run(&port0, &port1);
-	assert(enter_state(PM_SUSPEND_MEM) == 0);
+	assert(enter_state(PM_SUSPEND_MEM, false) == 0);
 	assert(entered_count == 1);
 	assert(entered_state == PM_SUSPEND_MEM);
 	assert(!entered_no_platform);
@@ -576,7 +590,7 @@ int main(void)
 
 	/* 5. Explicit freeze goes straight to s2idle with zero teardowns. */
 	reset_run(&port0, &port1);
-	assert(enter_state(PM_SUSPEND_TO_IDLE) == 0);
+	assert(enter_state(PM_SUSPEND_TO_IDLE, false) == 0);
 	assert(entered_state == PM_SUSPEND_TO_IDLE);
 	assert(entered_no_platform);
 	assert(s2idle_begin_calls == 1);
@@ -585,7 +599,7 @@ int main(void)
 	/* 6. Unrelated PM notifier error does NOT silently fall back to s2idle. */
 	reset_run(&port0, &port1);
 	unrelated_err = -EBUSY;
-	assert(enter_state(PM_SUSPEND_MEM) == -EBUSY);
+	assert(enter_state(PM_SUSPEND_MEM, false) == -EBUSY);
 	assert(entered_count == 0);
 
 	/* 7. A dark wake given up is finished before user space thaws. */

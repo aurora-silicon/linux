@@ -7,6 +7,7 @@
 #ifndef __HID_MAGICMOUSE_HAPTIC_H__
 #define __HID_MAGICMOUSE_HAPTIC_H__
 
+#include <linux/array_size.h>
 #include <linux/bits.h>
 #include <linux/compiler.h>
 #include <linux/errno.h>
@@ -242,6 +243,24 @@ magicmouse_haptic_threshold(u16 configured, bool explicit,
 	}
 
 	return (u16)min_t(unsigned int, scaled, U16_MAX);
+}
+
+/* Stationary press thresholds, with stop zero reserved for the preset. */
+static const u8 magicmouse_primary_press[] = { 0, 80, 100, 120, 185, 250 };
+
+static inline u16
+magicmouse_haptic_primary_threshold(u16 configured, bool explicit,
+				    enum magicmouse_click_level level, u8 force)
+{
+	unsigned int scaled;
+
+	if (explicit || !force || force >= ARRAY_SIZE(magicmouse_primary_press))
+		return magicmouse_haptic_threshold(configured, explicit, level);
+
+	/* Scale both edges by the same factor to preserve release hysteresis. */
+	scaled = DIV_ROUND_CLOSEST((unsigned int)configured * magicmouse_primary_press[force],
+				   MAGICMOUSE_PRESS_THRESHOLD_DEFAULT);
+	return min_t(unsigned int, scaled, U16_MAX);
 }
 
 static inline u16 magicmouse_haptic_collective_threshold(u16 press_thr)

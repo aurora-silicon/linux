@@ -865,13 +865,28 @@ def check_setup_port_wiring(src: str, sleep_src: str, smc_src: str) -> None:
         raise AssertionError("t8103_s2r_hw must use legacy PORT_T8103_PME_TURN_OFF (0x8c)")
     if ".s2r_noirq\t\t= true," not in t8103_s2r_block:
         raise AssertionError("t8103_s2r_hw must set s2r_noirq = true")
+    if ".s2r_keep_l1_2\t\t= true," not in t8103_s2r_block:
+        raise AssertionError("t8103_s2r_hw must set s2r_keep_l1_2 = true")
+
+    t6000_s2r_start = src.find("static const struct hw_info t6000_s2r_hw = {")
+    t6000_s2r_end = src.find("};", t6000_s2r_start) if t6000_s2r_start >= 0 else -1
+    if t6000_s2r_start < 0 or t6000_s2r_end < 0:
+        raise AssertionError("t6000_s2r_hw definition missing")
+    t6000_s2r_block = src[t6000_s2r_start:t6000_s2r_end]
+    if ".port_pme_turn_off\t= PORT_T8103_PME_TURN_OFF," not in t6000_s2r_block:
+        raise AssertionError("t6000_s2r_hw must use legacy PORT_T8103_PME_TURN_OFF (0x8c)")
+    if ".s2r_noirq\t\t= true," not in t6000_s2r_block:
+        raise AssertionError("t6000_s2r_hw must set s2r_noirq = true")
+    if ".s2r_keep_l1_2" in t6000_s2r_block:
+        raise AssertionError("t6000_s2r_hw must not set s2r_keep_l1_2")
+
     idx_t8103_match = src.find('{ .compatible = "apple,t8103-pcie",\t.data = &t8103_s2r_hw },')
-    idx_t8112_match = src.find('{ .compatible = "apple,t8112-pcie",\t.data = &t8103_s2r_hw },')
+    idx_t8112_match = src.find('{ .compatible = "apple,t8112-pcie",\t.data = &t6000_s2r_hw },')
     idx_fallback_match = src.find('{ .compatible = "apple,pcie",\t\t.data = &t8103_hw },')
     if idx_t8103_match < 0 or idx_fallback_match < 0 or idx_t8103_match > idx_fallback_match:
         raise AssertionError("apple,t8103-pcie must match t8103_s2r_hw before apple,pcie fallback")
     if idx_t8112_match < 0 or idx_t8112_match > idx_fallback_match:
-        raise AssertionError("apple,t8112-pcie must match t8103_s2r_hw before apple,pcie fallback")
+        raise AssertionError("apple,t8112-pcie must match t6000_s2r_hw before apple,pcie fallback")
 
     quiesce_fn = extract_function(sleep_src, "apple_sleep_pcie_ports_quiesce")
     if "s->pcie_quiesce_l2_timeout++" not in quiesce_fn:
@@ -989,7 +1004,7 @@ def apply_mutation(src: str, sleep_src: str, smc_src: str, mutation: str) -> tup
         assert old in src
         return src.replace(old, "", 1), sleep_src, smc_src
     if mutation == "drop-t8112-s2r-noirq":
-        old = '{ .compatible = "apple,t8112-pcie",\t.data = &t8103_s2r_hw },'
+        old = '{ .compatible = "apple,t8112-pcie",\t.data = &t6000_s2r_hw },'
         assert old in src
         return src.replace(old, "", 1), sleep_src, smc_src
     if mutation == "quiesce-intmskset-only":

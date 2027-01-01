@@ -618,6 +618,29 @@ mod suite {
             eqs!(render(SPLIT, &lim) => if takes { Ok(()) } else { Err(EINVAL) },
                 lim.takes_split_empty_tiles() => takes);
         }
+        /* M5 Ultra (J775D): firmware cross-queue waits and VISIBLE_COMPLETION are enabled,
+         * while COMPUTE_PLACEMENT (COST_* hints and exact prior_compute > 1) stays off. */
+        let j775d = ok!(chip::select_t6050(0x0b06_1100, 0x0002_040a));
+        let j775d_lim = ring::RenderLimits::of(j775d);
+        let j775d_ctakes = MATRIX | VISIBLE | NO_QUERY;
+        for bit in 0..32 {
+            let f = 1u32 << bit;
+            eqs!(compute(f, &j775d_lim) => if j775d_ctakes & f != 0 { Ok(()) } else { Err(EINVAL) });
+        }
+        for (prior, exp) in [(0u64, Ok(())), (1, Ok(())), (2, Err(EINVAL))] {
+            eqs!(
+                pkt_decode_compute(
+                    &uapi::drm_aurora_pkt_compute {
+                        cdm_ctrl_stream_base: 0x10_0000_4000,
+                        cdm_ctrl_stream_end: 0x10_0000_8000,
+                        compute_flags: VISIBLE | NO_QUERY,
+                        prior_compute: prior,
+                        ..Default::default()
+                    },
+                    &j775d_lim,
+                ) => exp
+            );
+        }
     }
 
     #[test] fn test_fw_wait_transitive_host_ts_and_settle() {
@@ -1349,20 +1372,23 @@ mod suite {
         }
     }
 
-    /// Classic tiling that names a render waits for the later of the two stages', and for the
-    /// pair's newest whenever the log cannot name one the pair will reach.
+    /// Classic tiling waits only on `ta_prior_render` so fragment-only dependencies stay on
+    /// `CL_R_FS_RING_OFF` (`classic_fs_prior_wait`) and tiling overlaps earlier fragment passes.
     #[test]
     fn test_classic_ta_fs_wait() {
-        use queue::{RenderLog, RenderMark, TilingWaits};
-        let mut c = ring::DecodedCmd::zeroed();
-        /* No earlier tiling on the pair named a render. */
-        let mut wait = |log: &RenderLog, ta: u64, frag: u64, own: RenderMark, retired: u64,
-                        initbm: bool| {
+        use queue::{RenderLog, RenderMark};
+        let wait_pair = |log: &RenderLog, ta: u64, frag: u64, own: RenderMark, retired: u64,
+                         initbm: bool| {
+            let mut c = ring::DecodedCmd::zeroed();
             c.rseq = own.seq;
             c.render.ta_prior_render = ta;
             c.render.frag_prior_render = frag;
-            queue::classic_ta_fs_wait(log, &c, own, &mut TilingWaits::default(), retired, initbm)
+            let ta_w = queue::classic_ta_fs_wait(log, &c, own, retired, initbm);
+            let fs_w = queue::classic_fs_prior_wait(log, &c, own, ta_w, retired, initbm);
+            (ta_w, fs_w)
         };
+        let wait = |log: &RenderLog, ta: u64, frag: u64, own: RenderMark, retired: u64,
+                    initbm: bool| wait_pair(log, ta, frag, own, retired, initbm).0;
         /* The queues of a VM share the pair: its kicks run ahead of this queue's renders. */
         let mark = |seq, stamp| RenderMark { seq, kick: seq + 5, stamp, pair: 0, initbm: false };
         let at = |seq: u32| Some((seq + 5) * 0x100);
@@ -1377,23 +1403,26 @@ mod suite {
             (0, 0, 0, false, None), (0, 0, 0, true, None), (0, 1, 0, false, None),
             (0, 3, 0, false, None), (1, 0, 0, false, newest), (1, 1, 0, false, newest),
             (2, 0, 0, false, at(8)), (3, 3, 0, false, at(7)), (9, 9, 0, false, at(1)),
-            /* A partial render needs the fragment stage's render too. */
-            (3, 1, 0, false, newest), (3, 2, 0, false, at(8)), (2, 3, 0, false, at(8)),
-            (1, 3, 0, false, newest), (3, 1, 13, false, newest),
+            /* Split TA/FS: TA waits only for ta_prior_render; FS carries frag_prior_render. */
+            (3, 1, 0, false, at(7)), (3, 2, 0, false, at(7)), (5, 1, 0, false, at(5)),
+            (2, 3, 0, false, at(8)), (1, 3, 0, false, newest), (3, 1, 12, false, None),
             /* The named render retired (kick 13), a later one still runs. */
             (2, 2, 12, false, at(8)), (2, 2, 13, false, None), (3, 2, 13, false, None),
-            /* InitBM in flight keeps the full wait. */
-            (2, 2, 0, true, newest), (2, 2, 13, true, newest),
-            /* Past the start of the queue. */
-            (10, 10, 0, false, newest), (far, 0, 0, false, newest), (3, 10, 0, false, newest),
+            /* InitBM in flight keeps the full wait unless already retired. */
+            (2, 2, 0, true, newest), (2, 2, 13, true, newest), (2, 2, 99, true, None),
+            /* Past the start of the queue falls back to newest for TA, not for frag-only. */
+            (10, 10, 0, false, newest), (far, 0, 0, false, newest), (3, 10, 0, false, at(7)),
         ] {
             eqs!(wait(&log, ta, frag, own, retired, initbm) => want);
         }
+        /* Split TA/FS pair check: ta=5, frag=1 holds TA at render 5 and FS at newest. */
+        let (ta_w, fs_w) = wait_pair(&log, 5, 1, own, 0, false);
+        eqs!(ta_w => at(5), fs_w => newest);
         /* A render of an earlier pipe, one the pair cannot have kicked, an InitBM producer. */
         let old_kick = RenderMark { kick: 14, ..own };
         log.note(mark(8, 4));
         eqs!(wait(&log, 2, 2, own, 0, false) => newest, wait(&log, 3, 3, own, 0, false) => at(7),
-            wait(&log, 3, 2, own, 0, false) => newest);
+            wait(&log, 3, 2, own, 0, false) => at(7));
         log.note(RenderMark { kick: 14, ..mark(8, 3) });
         eqs!(wait(&log, 2, 2, old_kick, 0, false) => Some(0xd00));
         log.note(RenderMark { initbm: true, ..mark(8, 3) });
@@ -1405,7 +1434,7 @@ mod suite {
         eqs!(wait(&log, 127, 127, own, 0, false) => at(73),
             wait(&log, 128, 128, own, 0, false) => last,
             wait(&log, 150, 150, own, 0, false) => last,
-            wait(&log, 150, 127, own, 0, false) => at(73));
+            wait(&log, 150, 127, own, 0, false) => last);
     }
 
     /// Classic fragment-only render dependencies (`ta_prior_render == 0`, `frag_prior_render != 0`)
@@ -1498,35 +1527,38 @@ mod suite {
         }
     }
 
-    /// InitBM takes the place of its render's own fragment wait, so the tiling behind it keeps
-    /// what earlier tiling skipped and no more. The pair's other queues share both.
+    /// InitBM takes the place of its render's own TA fragment wait, and subsequent fragment-only
+    /// renders (`ta_prior_render == 0`) do not inherit an earlier render's TA wait; fragment
+    /// ordering stays on `CL_R_FS_RING_OFF` via `classic_fs_prior_wait`.
     #[test]
     fn test_classic_initbm_tiling_wait() {
-        use queue::{RenderMark, TilingWaits};
+        use queue::RenderMark;
         let mut c = ring::DecodedCmd::zeroed();
-        let mut wait = |log: &queue::RenderLog, tiling: &mut TilingWaits, own: RenderMark,
-                        ta: u64, frag: u64| {
+        let mut wait = |log: &queue::RenderLog, own: RenderMark, ta: u64, frag: u64,
+                        initbm_live: bool| {
             c.rseq = own.seq;
             c.render.ta_prior_render = ta;
             c.render.frag_prior_render = frag;
-            queue::classic_ta_fs_wait(log, &c, own, tiling, 0, own.initbm)
+            (
+                queue::classic_ta_fs_wait(log, &c, own, 0, initbm_live),
+                queue::classic_fs_prior_wait(
+                    log, &c, own, queue::classic_ta_fs_wait(log, &c, own, 0, initbm_live), 0,
+                    initbm_live,
+                ),
+            )
         };
         let mark = |seq, kick, initbm| RenderMark { seq, kick, stamp: 3, pair: 0, initbm };
         let mut log = ok!(queue::RenderLog::new());
         for seq in 1..=2 { log.note(mark(seq, seq, false)); }
-        for (ta, frag, want) in [(0, 0, None), (0, 1, Some(0x200)), (2, 2, Some(0x200))] {
-            let mut tiling = TilingWaits::default();
-            eqs!(wait(&log, &mut tiling, mark(3, 3, true), 2, 2) => None,
-                tiling => TilingWaits::default(),
-                wait(&log, &mut tiling, mark(3, 3, false), 2, 2) => Some(0x100),
-                wait(&log, &mut tiling, mark(4, 4, true), ta, frag) => want);
-        }
-        /* Kicks 1 to 3 are another queue's. */
-        let mut tiling = TilingWaits::default();
-        let mut other = ok!(queue::RenderLog::new());
-        eqs!(wait(&log, &mut tiling, mark(3, 3, false), 2, 2) => Some(0x100));
-        other.note(mark(1, 4, false));
-        eqs!(wait(&other, &mut tiling, mark(2, 5, false), 0, 1) => Some(0x200));
+        /* InitBM render skips its own TA wait, and an active InitBM holds non-InitBM TA waits
+         * only when ta_prior_render != 0 (never when ta_prior_render == 0). */
+        eqs!(
+            wait(&log, mark(3, 3, true), 2, 2, true) => (None, Some(0x200)),
+            wait(&log, mark(3, 3, false), 2, 2, false) => (Some(0x100), None),
+            wait(&log, mark(4, 4, false), 0, 1, false) => (None, Some(0x300)),
+            wait(&log, mark(4, 4, false), 0, 1, true) => (None, Some(0x300)),
+            wait(&log, mark(4, 4, false), 2, 2, true) => (Some(0x300), None),
+        );
     }
 
     #[test]
@@ -2028,5 +2060,393 @@ mod suite {
         queue::prune_mesh_ticket_slot(&mut tickets[1], None);
         checks!(tickets[1].is_none(), j_next.ended());
         checks!(adm.exclusive(4, &j4, Job::ended).is_none());
+    }
+
+    #[test]
+    fn test_user_va_ttb1_and_compact_bounds() {
+        use uapi::drm_aurora_pkt_compute as Comp;
+        use uapi::drm_aurora_pkt_render as Rend;
+
+        let m5_spec = ok!(chip::lookup_by_id(0x6050));
+        let m4_spec = ok!(chip::lookup_by_id(0x8132));
+        let m1_spec = ok!(chip::lookup_by_id(0x8103));
+        let hal200_spec = ok!(chip::lookup_by_id(0x8140));
+        let m5 = ring::RenderLimits::of(m5_spec);
+        let m4 = ring::RenderLimits::of(m4_spec);
+        let m1 = ring::RenderLimits::of(m1_spec);
+        let hal200 = ring::RenderLimits::of(hal200_spec);
+
+        /* 1. compact_va / try_compact_va reject aliasing below COMPACT_USER_BASE and overflow. */
+        eqs!(
+            cmd::try_compact_va(cmd::COMPACT_USER_BASE) => Some(0),
+            cmd::try_compact_va(cmd::COMPACT_VA_END - 4) => Some((1u64 << 39) - 4),
+            cmd::try_compact_va(0) => None,
+            cmd::try_compact_va(0x0200_0000) => None,
+            cmd::try_compact_va(cmd::COMPACT_USER_BASE - 4) => None,
+            cmd::try_compact_va(cmd::COMPACT_VA_END) => None,
+            cmd::try_compact_va(0x100_0000_0000) => None,
+            cmd::try_compact_va(chip::TTB1_BASE_42BIT) => None,
+            cmd::compact_va(0x0200_0000) => 0,
+            cmd::compact_va(cmd::COMPACT_VA_END) => 0,
+            cmd::compact_va(chip::TTB1_BASE_42BIT) => 0,
+            cmd::compact_va(cmd::COMPACT_USER_BASE + 0x4000) => 0x4000,
+        );
+
+        /* 2. Baseline render packets with 0 sentinels and valid TTB0 user VAs are accepted. */
+        let base_render = Rend {
+            width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 8,
+            utile_width_px: 32, utile_height_px: 32,
+            vdm_ctrl_stream_base: 0x10_1000_0000,
+            isp_scissor_base: 0x10_1000_1000,
+            ..Default::default()
+        };
+        for lim in [&m5, &m4, &m1] {
+            checks!(pkt_decode_render(&base_render, lim).is_ok());
+        }
+        /* Non-VDM user VAs may occupy the upper 42-bit TTB0 range above COMPACT_VA_END. */
+        let full_42 = Rend {
+            vdm_ctrl_stream_base: cmd::COMPACT_VA_END - 4,
+            isp_scissor_base: 0x200_0000_1000,
+            isp_dbias_base: 0x200_0000_2000,
+            isp_oclqry_base: 0x200_0000_3000,
+            depth_base: 0x200_0000_4000,
+            depth_comp_base: 0x200_0000_8000,
+            stencil_base: 0x200_0000_c000,
+            stencil_comp_base: 0x200_0001_0000,
+            sampler_heap: 0x200_0001_4000,
+            sampler_count: 16,
+            ..base_render
+        };
+        checks!(
+            pkt_decode_render(&full_42, &m5).is_ok(),
+            pkt_decode_render(&full_42, &m4).is_ok(),
+            pkt_decode_render(&full_42, &m1).is_err(),
+        );
+        /* Tier 3 (39-bit) uses full VAs for VDM (not compact) so low TTB0 VAs work there,
+         * whereas Classic and SKSM reject them to prevent compact-VA aliasing. */
+        let low_vdm = Rend { vdm_ctrl_stream_base: 0x0200_0000, ..base_render };
+        checks!(pkt_decode_render(&low_vdm, &m1).is_ok());
+        eqs!(
+            pkt_decode_render(&low_vdm, &m5).err() => Some(EINVAL),
+            pkt_decode_render(&low_vdm, &m4).err() => Some(EINVAL),
+        );
+        for bad_vdm in [
+            cmd::COMPACT_USER_BASE - 4,
+            cmd::COMPACT_VA_END,
+            0x100_0000_0000,
+            chip::TTB1_BASE_42BIT,
+            chip::TTB1_BASE_42BIT + 0x20_0000_0000,
+        ] {
+            let r = Rend { vdm_ctrl_stream_base: bad_vdm, ..base_render };
+            eqs!(
+                pkt_decode_render(&r, &m5).err() => Some(EINVAL),
+                pkt_decode_render(&r, &m4).err() => Some(EINVAL),
+            );
+        }
+
+        /* 3. TTB1 and out-of-range user VAs are rejected in every render VA field. */
+        let bad_42 = [
+            0x1000u64,
+            chip::VM_END_42BIT,
+            chip::VM_END_42BIT + 0x4000,
+            chip::TTB1_BASE_42BIT,
+            chip::TTB1_BASE_42BIT + 0x20_0000_0000,
+            u64::MAX - 0x3fff,
+        ];
+        let bad_39 = [
+            0x1000u64,
+            chip::VM_END_39BIT,
+            0x70_0000_0000,
+            0x100_0000_0000,
+            chip::TTB1_BASE_39BIT,
+            chip::TTB1_BASE_39BIT + 0x20_0000_0000,
+        ];
+        let render_va_setters: [fn(&mut Rend, u64); 9] = [
+            |r, va| r.vdm_ctrl_stream_base = va,
+            |r, va| r.isp_scissor_base = va,
+            |r, va| r.isp_dbias_base = va,
+            |r, va| r.isp_oclqry_base = va,
+            |r, va| r.depth_base = va,
+            |r, va| r.depth_comp_base = va,
+            |r, va| r.stencil_base = va,
+            |r, va| r.stencil_comp_base = va,
+            |r, va| { r.sampler_heap = va; r.sampler_count = 1; },
+        ];
+        for set in render_va_setters {
+            for va in bad_42 {
+                let mut r = base_render;
+                set(&mut r, va);
+                eqs!(
+                    pkt_decode_render(&r, &m5).err() => Some(EINVAL),
+                    pkt_decode_render(&r, &m4).err() => Some(EINVAL),
+                );
+            }
+            for va in bad_39 {
+                let mut r = base_render;
+                set(&mut r, va);
+                eqs!(pkt_decode_render(&r, &m1).err() => Some(EINVAL));
+            }
+        }
+
+        /* Every layer of a depth, stencil or metadata surface starts in the user range. */
+        let m6 = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8152)));
+        let zls_setters: [(u64, u32, fn(&mut Rend, u64, u32)); 4] = [
+            (0x4000, 1, |r, va, s| { r.depth_base = va; r.depth_stride_bytes = s; }),
+            (0x4000, 1, |r, va, s| { r.stencil_base = va; r.stencil_stride_bytes = s; }),
+            (0x80, 0, |r, va, s| { r.depth_comp_base = va; r.depth_comp_stride_bytes = s; }),
+            (0x80, 0, |r, va, s| { r.stencil_comp_base = va; r.stencil_comp_stride_bytes = s; }),
+        ];
+        for (lim, end) in [
+            (&m5, chip::VM_END_42BIT),
+            (&m4, chip::VM_END_42BIT),
+            (&hal200, chip::VM_END_42BIT),
+            (&m6, chip::VM_END_42BIT),
+            (&m1, chip::VM_END_39BIT),
+        ] {
+            for (unit, low, set) in zls_setters {
+                let zls = |layers: u16, va: u64, stride: u32| {
+                    let mut r = Rend { layers, ..base_render };
+                    set(&mut r, va, stride);
+                    pkt_decode_render(&r, lim)
+                };
+                for (layers, units) in
+                    [(2u16, 1u32), (6, 240), (2048, 1), (2048, 240), (2, 1 << 18)]
+                {
+                    let word = ((units - 1) << 14) | low;
+                    let span = u64::from(units) * unit * u64::from(layers - 1);
+                    checks!(
+                        zls(layers, 0x10_4000_0000, word).is_ok(),
+                        zls(layers, end - span - 0x80, word).is_ok(),
+                    );
+                    eqs!(
+                        zls(layers, end - span, word).err() => Some(EINVAL),
+                        zls(layers, end - 0x80, word).err() => Some(EINVAL),
+                    );
+                }
+                /* One layer has no stride: 0, or Mesa's zero units minus one. */
+                checks!(
+                    zls(1, end - 0x80, 0).is_ok(),
+                    zls(1, end - 0x80, 0xffff_c000 | low).is_ok(),
+                    zls(2048, 0, 0).is_ok(),
+                );
+                /* Page units with the largest stride leave the range from any base. */
+                eqs!(
+                    zls(2048, 0x10_4000_0000, 0xffff_c001).err() => Some(EINVAL),
+                    zls(2048, 0, 0xffff_c001).err() => Some(EINVAL),
+                    zls(2, 0x10_4000_0000, 0x4002 | low).err() => Some(EINVAL),
+                );
+            }
+        }
+        /* 8 KiB layers in 128-byte lines: HAL400 only, page units bound it elsewhere. */
+        let lines = Rend {
+            layers: 6,
+            depth_base: chip::VM_END_42BIT - 6 * 0x2000,
+            depth_stride_bytes: 63 << 14,
+            ..base_render
+        };
+        checks!(pkt_decode_render(&lines, &m6).is_ok());
+        eqs!(pkt_decode_render(&lines, &m5).err() => Some(EINVAL));
+
+        /* 4. Alignment on isp_dbias_base / isp_oclqry_base and sampler pair consistency. */
+        let dbias4 = Rend { isp_dbias_base: 0x10_1000_1004, ..base_render };
+        let dbias2 = Rend { isp_dbias_base: 0x10_1000_1002, ..base_render };
+        let ocl8 = Rend { isp_oclqry_base: 0x10_1000_1008, ..base_render };
+        let ocl16 = Rend { isp_oclqry_base: 0x10_1000_1010, ..base_render };
+        let ocl4 = Rend { isp_oclqry_base: 0x10_1000_1004, ..base_render };
+        checks!(
+            pkt_decode_render(&dbias4, &m4).is_ok(),
+            pkt_decode_render(&dbias4, &m1).is_ok(),
+            pkt_decode_render(&ocl8, &m5).is_ok(),
+            pkt_decode_render(&ocl8, &m1).is_ok(),
+            pkt_decode_render(&ocl16, &m4).is_ok(),
+        );
+        eqs!(
+            pkt_decode_render(&dbias4, &m5).err() => Some(EINVAL),
+            pkt_decode_render(&dbias2, &m4).err() => Some(EINVAL),
+            pkt_decode_render(&dbias2, &m1).err() => Some(EINVAL),
+            pkt_decode_render(&ocl8, &m4).err() => Some(EINVAL),
+            pkt_decode_render(&ocl4, &m5).err() => Some(EINVAL),
+            pkt_decode_render(&ocl4, &m1).err() => Some(EINVAL),
+            pkt_decode_render(&Rend { sampler_count: 1, ..base_render }, &m5).err()
+                => Some(EINVAL),
+            pkt_decode_render(&Rend { sampler_heap: 0x20_0000_0000, ..base_render }, &m5).err()
+                => Some(EINVAL),
+            pkt_decode_render(
+                &Rend { sampler_heap: chip::VM_END_42BIT - 8, sampler_count: 2, ..base_render },
+                &m5,
+            ).err() => Some(EINVAL),
+        );
+
+        /* 5. Compute stream and sampler bounds reject TTB1 and out-of-range VAs. */
+        let base_comp = Comp {
+            cdm_ctrl_stream_base: 0x10_0000_4000,
+            cdm_ctrl_stream_end: 0x10_0000_8000,
+            ..Default::default()
+        };
+        for lim in [&m5, &m4, &m1] {
+            checks!(pkt_decode_compute(&base_comp, lim).is_ok());
+        }
+        checks!(
+            pkt_decode_compute(&Comp {
+                cdm_ctrl_stream_base: chip::VM_END_42BIT - 0x4000,
+                cdm_ctrl_stream_end: chip::VM_END_42BIT,
+                sampler_heap: 0x200_0000_0000,
+                sampler_count: 4,
+                ..Default::default()
+            }, &m5).is_ok(),
+            pkt_decode_compute(&Comp {
+                cdm_ctrl_stream_base: chip::VM_END_39BIT - 0x4000,
+                cdm_ctrl_stream_end: chip::VM_END_39BIT,
+                ..Default::default()
+            }, &m1).is_ok(),
+        );
+        for (b, e) in [
+            (0x1000u64, 0x2000u64),
+            (chip::VM_END_42BIT - 0x4000, chip::VM_END_42BIT + 4),
+            (chip::TTB1_BASE_42BIT, chip::TTB1_BASE_42BIT + 0x1000),
+            (chip::TTB1_BASE_42BIT + 0x20_0000_0000, chip::TTB1_BASE_42BIT + 0x20_0000_1000),
+        ] {
+            let c = Comp { cdm_ctrl_stream_base: b, cdm_ctrl_stream_end: e, ..Default::default() };
+            eqs!(
+                pkt_decode_compute(&c, &m5).err() => Some(EINVAL),
+                pkt_decode_compute(&c, &m4).err() => Some(EINVAL),
+            );
+        }
+        for (b, e) in [
+            (0x1000u64, 0x2000u64),
+            (chip::VM_END_39BIT - 0x4000, chip::VM_END_39BIT + 4),
+            (0x70_0000_0000, 0x70_0000_4000),
+            (chip::TTB1_BASE_39BIT, chip::TTB1_BASE_39BIT + 0x1000),
+        ] {
+            let c = Comp { cdm_ctrl_stream_base: b, cdm_ctrl_stream_end: e, ..Default::default() };
+            eqs!(pkt_decode_compute(&c, &m1).err() => Some(EINVAL));
+        }
+        eqs!(
+            pkt_decode_compute(&Comp { sampler_count: 1, ..base_comp }, &m5).err() => Some(EINVAL),
+            pkt_decode_compute(&Comp { sampler_heap: 0x20_0000_0000, ..base_comp }, &m5).err()
+                => Some(EINVAL),
+            pkt_decode_compute(
+                &Comp { sampler_heap: chip::TTB1_BASE_42BIT, sampler_count: 1, ..base_comp },
+                &m5,
+            ).err() => Some(EINVAL),
+            pkt_decode_compute(
+                &Comp { sampler_heap: chip::TTB1_BASE_39BIT, sampler_count: 1, ..base_comp },
+                &m1,
+            ).err() => Some(EINVAL),
+        );
+
+        /* 6. QUEUE_CREATE usc_exec_base bounds across 42-bit and 39-bit UAT chips. */
+        checks!(
+            ring::valid_usc_exec_base(m5_spec, 0x10_0000_0000),
+            ring::valid_usc_exec_base(m5_spec, 0x100_0000_0000),
+            ring::valid_usc_exec_base(m5_spec, chip::VM_END_42BIT - (1u64 << 32)),
+            ring::valid_usc_exec_base(m4_spec, 0x10_0000_0000),
+            ring::valid_usc_exec_base(m1_spec, 0x10_0000_0000),
+            ring::valid_usc_exec_base(m1_spec, chip::VM_END_39BIT - (1u64 << 32)),
+        );
+        for bad in [
+            0u64,
+            0x1000,
+            chip::VM_END_42BIT - (1u64 << 32) + 4,
+            chip::VM_END_42BIT,
+            chip::TTB1_BASE_42BIT,
+            chip::TTB1_BASE_42BIT + 0x20_0000_0000,
+            u64::MAX - 0x1000,
+        ] {
+            checks!(
+                !ring::valid_usc_exec_base(m5_spec, bad),
+                !ring::valid_usc_exec_base(m4_spec, bad),
+            );
+        }
+        for bad in [
+            0u64,
+            0x1000,
+            0x6f_0000_0000,
+            chip::VM_END_39BIT - (1u64 << 32) + 4,
+            0x70_0000_0000,
+            0x100_0000_0000,
+            chip::TTB1_BASE_39BIT,
+            u64::MAX - 0x1000,
+        ] {
+            checks!(!ring::valid_usc_exec_base(m1_spec, bad));
+        }
+
+        /* 7. Attachment ranges and ray-query intersection tables reject TTB1 / out-of-range VAs. */
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
+        let csz = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
+        let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
+        let asz = core::mem::size_of::<uapi::drm_aurora_attachment>();
+        let mut buf = [0u8; 512];
+        let decode_att = |
+            buf: &mut [u8], is_comp: bool, ptr: u64, sz: u64, lim: &ring::RenderLimits,
+        | {
+            let body_sz = if is_comp { csz } else { rsz };
+            let sub_b = ssz + asz;
+            let ty = if is_comp {
+                uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE
+            } else {
+                uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
+            } as u16;
+            let off = put_pod(buf, 0, &pkt_hdr(ty, hsz + body_sz + sub_b));
+            let off = if is_comp {
+                put_pod(buf, off, &base_comp)
+            } else {
+                put_pod(buf, off, &base_render)
+            };
+            let off = put_pod(buf, off, &uapi::drm_aurora_sub_hdr {
+                type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_ATTACHMENTS as u16,
+                count: 1,
+                size_bytes: sub_b as u32,
+            });
+            let off = put_pod(buf, off, &uapi::drm_aurora_attachment {
+                pointer: ptr, size: sz, pad: 0, flags: 0,
+            });
+            ring::decode_packet(buf.get(..off).ok_or(EFAULT)?, lim, None).map(|_| ())
+        };
+        checks!(
+            decode_att(&mut buf, false, 0x20_0000_0000, 0x4000, &m5).is_ok(),
+            decode_att(&mut buf, false, 0x20_0000_0000, 0x4000, &m1).is_ok(),
+            decode_att(&mut buf, true, 0x20_0000_0000, 0x4000, &hal200).is_ok(),
+        );
+        eqs!(
+            decode_att(&mut buf, false, chip::TTB1_BASE_42BIT, 0x4000, &m5).err() => Some(EINVAL),
+            decode_att(&mut buf, false, chip::TTB1_BASE_39BIT, 0x4000, &m1).err() => Some(EINVAL),
+            decode_att(&mut buf, false, 0x70_0000_0000, 0x4000, &m1).err() => Some(EINVAL),
+            decode_att(&mut buf, false, 0x1000, 0x1000, &m1).err() => Some(EINVAL),
+            decode_att(&mut buf, true, chip::TTB1_BASE_42BIT, 0x4000, &hal200).err()
+                => Some(EINVAL),
+            decode_att(&mut buf, true, 0x1000, 0x1000, &hal200).err() => Some(EINVAL),
+        );
+
+        let rq_sz = rt::RAY_QUERY_SIZE;
+        let decode_comp_ray = |buf: &mut [u8], q: &uapi::drm_aurora_ray_query| {
+            let sub_b = ssz + rq_sz;
+            let off = put_pod(buf, 0, &pkt_hdr(
+                uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
+                hsz + csz + sub_b,
+            ));
+            let off = put_pod(buf, off, &base_comp);
+            let off = put_pod(buf, off, &uapi::drm_aurora_sub_hdr {
+                type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RAY_QUERY as u16,
+                count: 1,
+                size_bytes: sub_b as u32,
+            });
+            let off = put_pod(buf, off, q);
+            ring::decode_packet(buf.get(..off).ok_or(EFAULT)?, &hal200, None).map(|_| ())
+        };
+        let good_ray = mesa_ray_query(0x0130_0000_6001_0070, 0x10_0040_0000);
+        checks!(decode_comp_ray(&mut buf, &good_ray).is_ok());
+        for bad_ray in [
+            uapi::drm_aurora_ray_query { intersection_pool: chip::VM_END_42BIT, ..good_ray },
+            uapi::drm_aurora_ray_query {
+                intersection_default_program: chip::VM_END_42BIT, ..good_ray
+            },
+            uapi::drm_aurora_ray_query {
+                intersection_pool: chip::TTB1_BASE_42BIT, ..good_ray
+            },
+        ] {
+            eqs!(decode_comp_ray(&mut buf, &bad_ray).err() => Some(EINVAL));
+        }
     }
 }

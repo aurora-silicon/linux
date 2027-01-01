@@ -12,6 +12,7 @@
 #include <sound/soc.h>
 #include <sound/soc-card.h>
 #include <sound/soc-component.h>
+#include <sound/soc-dpcm.h>
 
 struct soc_card_test_priv {
 	struct device *card_dev;
@@ -183,6 +184,124 @@ static void test_snd_soc_card_unbind_in_resume(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, state->removed_in_resume);
 	KUNIT_EXPECT_FALSE(test, snd_soc_card_is_instantiated(card));
 }
+
+struct soc_card_test_dpcm {
+	struct snd_soc_card card;
+	struct snd_soc_dai_link links[2];
+	struct snd_soc_dai_link_component be_cpu;
+	struct snd_soc_dpcm dpcm;
+	unsigned int prepares;
+};
+
+static int soc_card_test_be_prepare(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
+{
+	struct soc_card_test_dpcm *state = dev_get_drvdata(dai->dev);
+
+	state->prepares++;
+	return 0;
+}
+
+static const struct snd_soc_component_driver soc_card_test_be_component = { };
+
+static const struct snd_soc_dai_ops soc_card_test_be_ops = {
+	.prepare = soc_card_test_be_prepare,
+};
+
+static struct snd_soc_dai_driver soc_card_test_be_dai = {
+	.name = "soc-card-test-be",
+	.playback = {
+		.stream_name = "BE Playback",
+		.channels_min = 1,
+		.channels_max = 2,
+		.rates = SNDRV_PCM_RATE_48000,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	},
+	.ops = &soc_card_test_be_ops,
+};
+
+/*
+ * A suspend doesn't stop a stream that is prepared but not started. The Back End may have lost
+ * its setup all the same, so the prepare after the resume has to reach it.
+ */
+static void test_snd_soc_card_suspend_prepared(struct kunit *test)
+{
+	const int stream = SNDRV_PCM_STREAM_PLAYBACK;
+	struct snd_soc_pcm_runtime *fe, *be;
+	struct snd_pcm_substream *substream;
+	struct soc_card_test_dpcm *state;
+	struct snd_soc_card *card;
+	struct device *card_dev, *be_dev;
+
+	state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	card = &state->card;
+
+	be_dev = kunit_device_register(test, "soc-card-test-be");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, be_dev);
+	dev_set_drvdata(be_dev, state);
+	card_dev = kunit_device_register(test, "soc-card-test-dpcm");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, card_dev);
+	KUNIT_ASSERT_EQ(test, snd_soc_register_component(be_dev, &soc_card_test_be_component,
+							 &soc_card_test_be_dai, 1), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, soc_card_test_unregister_component,
+							be_dev), 0);
+
+	state->links[0].name = "FE";
+	state->links[0].stream_name = "FE";
+	state->links[0].dynamic = 1;
+	state->links[0].cpus = &snd_soc_dummy_dlc;
+	state->links[0].num_cpus = 1;
+	state->links[0].codecs = &snd_soc_dummy_dlc;
+	state->links[0].num_codecs = 1;
+	state->be_cpu.name = dev_name(be_dev);
+	state->be_cpu.dai_name = soc_card_test_be_dai.name;
+	state->links[1].name = "BE";
+	state->links[1].stream_name = "BE";
+	state->links[1].no_pcm = 1;
+	state->links[1].cpus = &state->be_cpu;
+	state->links[1].num_cpus = 1;
+	state->links[1].codecs = &snd_soc_dummy_dlc;
+	state->links[1].num_codecs = 1;
+	card->name = "soc-card-test-dpcm";
+	card->dev = card_dev;
+	card->owner = THIS_MODULE;
+	card->dai_link = state->links;
+	card->num_links = ARRAY_SIZE(state->links);
+	KUNIT_ASSERT_EQ(test, snd_soc_register_card(card), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, soc_card_test_unregister_card,
+							card), 0);
+
+	/* Connect them as an open does, with the Back End's parameters set. */
+	fe = snd_soc_get_pcm_runtime(card, &state->links[0]);
+	be = snd_soc_get_pcm_runtime(card, &state->links[1]);
+	KUNIT_ASSERT_NOT_NULL(test, fe);
+	KUNIT_ASSERT_NOT_NULL(test, be);
+	state->dpcm.fe = fe;
+	state->dpcm.be = be;
+	list_add(&state->dpcm.list_be, &fe->dpcm[stream].be_clients);
+	list_add(&state->dpcm.list_fe, &be->dpcm[stream].fe_clients);
+	be->dpcm[stream].state = SND_SOC_DPCM_STATE_HW_PARAMS;
+	substream = snd_soc_dpcm_get_substream(fe, stream);
+	substream->private_data = fe;
+
+	KUNIT_EXPECT_EQ(test, substream->ops->prepare(substream), 0);
+	KUNIT_EXPECT_EQ(test, state->prepares, 1U);
+	/* It is set up: another prepare leaves it alone. */
+	KUNIT_EXPECT_EQ(test, substream->ops->prepare(substream), 0);
+	KUNIT_EXPECT_EQ(test, state->prepares, 1U);
+
+	KUNIT_EXPECT_EQ(test, snd_soc_suspend(card_dev), 0);
+	KUNIT_EXPECT_EQ(test, snd_soc_resume(card_dev), 0);
+	flush_work(&card->deferred_resume_work);
+	/* A start without a prepare is still allowed from this state. */
+	KUNIT_EXPECT_EQ(test, be->dpcm[stream].state, SND_SOC_DPCM_STATE_STOP);
+	KUNIT_EXPECT_EQ(test, substream->ops->prepare(substream), 0);
+	KUNIT_EXPECT_EQ(test, state->prepares, 2U);
+	KUNIT_EXPECT_EQ(test, be->dpcm[stream].state, SND_SOC_DPCM_STATE_PREPARE);
+
+	list_del(&state->dpcm.list_be);
+	list_del(&state->dpcm.list_fe);
+}
 #endif /* CONFIG_PM_SLEEP */
 
 static int soc_card_test_case_init(struct kunit *test)
@@ -236,6 +355,7 @@ static struct kunit_case soc_card_test_cases[] = {
 	KUNIT_CASE(test_snd_soc_card_get_kcontrol),
 #ifdef CONFIG_PM_SLEEP
 	KUNIT_CASE(test_snd_soc_card_unbind_in_resume),
+	KUNIT_CASE(test_snd_soc_card_suspend_prepared),
 #endif
 	{}
 };

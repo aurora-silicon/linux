@@ -46,6 +46,7 @@
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sart.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/sleep-ans.h>
 #include <linux/suspend.h>
 #include <linux/reset.h>
 #include <linux/time64.h>
@@ -2185,6 +2186,8 @@ static int apple_nvme_send_shn(struct apple_nvme *anv, unsigned int timeout_ms)
 	ret = read_poll_timeout(apple_nvme_shn_status, status, status != -EAGAIN,
 				USEC_PER_MSEC, timeout_ms * USEC_PER_MSEC, false, anv);
 	elapsed_ms = ktime_ms_delta(ktime_get(), start);
+	if (apple_sleep_managed_owner() && pm_resume_via_firmware())
+		anv->shutdown_result = ret ?: status;
 	if (!ret && !status && elapsed_ms >= MSEC_PER_SEC)
 		dev_info(anv->dev, "shutdown notification took %lld ms\n", elapsed_ms);
 	return ret ?: status;
@@ -2280,6 +2283,8 @@ static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 	if (ret)
 		dev_warn(anv->dev, "shutdown notification failed: %d\n", ret);
 	ret = apple_nvme_stop_ctrl(anv);
+	if (apple_sleep_managed_owner() && pm_resume_via_firmware())
+		anv->stop_result = ret;
 	if (ret) {
 		apple_nvme_quarantine(anv, ret);
 		return ret;
@@ -4122,6 +4127,20 @@ static void apple_nvme_remove(struct platform_device *pdev)
 	apple_nvme_detach_genpd(anv);
 }
 
+static void apple_nvme_shutdown(struct platform_device *pdev);
+
+int apple_nvme_emergency_shutdown(struct apple_nvme *anv, u32 *status)
+{
+	if (!apple_sleep_managed_owner() || !pm_resume_via_firmware() ||
+	    apple_nvme_m5_fenced(anv) || READ_ONCE(anv->removing))
+		return -EBUSY;
+	anv->shutdown_result = -EINPROGRESS;
+	anv->stop_result = -EINPROGRESS;
+	apple_nvme_shutdown(to_platform_device(anv->dev));
+	*status = ((u32)anv->shutdown_result << 16) | (anv->stop_result & 0xffff);
+	return anv->shutdown_result ?: anv->stop_result;
+}
+
 static void apple_nvme_shutdown(struct platform_device *pdev)
 {
 	struct apple_nvme *anv = platform_get_drvdata(pdev);
@@ -4219,6 +4238,10 @@ static int apple_nvme_resume_early(struct device *dev)
 	void __iomem *control = anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL;
 	int ret;
 
+	if (anv->hw->m5_sleep && pm_resume_via_firmware() && apple_sleep_managed_device_pm() &&
+	    READ_ONCE(anv->m5.phase) == APPLE_M5_ANS_STARTING)
+		return 0;
+
 	if (anv->hw->m5_sleep && anv->m5.registered &&
 	    READ_ONCE(anv->m5.phase) != APPLE_M5_ANS_LIVE)
 		return apple_nvme_m5_resume_early(anv);
@@ -4301,7 +4324,11 @@ static int apple_nvme_resume(struct device *dev)
 {
 	struct apple_nvme *anv = dev_get_drvdata(dev);
 
-	if (anv->hw->m5_sleep && anv->m5.registered &&
+	if (anv->hw->m5_sleep && pm_resume_via_firmware() && apple_sleep_managed_device_pm() &&
+	    READ_ONCE(anv->m5.phase) == APPLE_M5_ANS_STARTING)
+		return apple_nvme_m5_resume(anv);
+
+	if (anv->hw->m5_sleep && (anv->m5.registered || apple_sleep_managed_ans()) &&
 	    READ_ONCE(anv->m5.phase) != APPLE_M5_ANS_LIVE)
 		return apple_nvme_m5_resume(anv);
 
@@ -4405,6 +4432,8 @@ static int apple_nvme_sleep_flush(struct apple_nvme *anv)
 
 static bool apple_nvme_sleep_wanted(struct apple_nvme *anv)
 {
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_sleep_wanted, anv);
+
 	return anv->sleep_registered &&
 	       pm_suspend_target_state == PM_SUSPEND_MEM && pm_suspend_via_firmware() &&
 	       nvme_ctrl_state(&anv->ctrl) == NVME_CTRL_LIVE && anv->owns_rtkit &&
@@ -4478,12 +4507,19 @@ static int apple_nvme_suspend(struct device *dev)
 	enum nvme_ctrl_state state;
 	int ret;
 
-	if (anv->hw->m5_sleep && pm_suspend_target_state == PM_SUSPEND_MEM &&
-	    pm_suspend_via_firmware())
+	if (anv->hw->m5_sleep && (apple_sleep_managed_ans() ||
+	    (pm_suspend_target_state == PM_SUSPEND_MEM && pm_suspend_via_firmware())))
 		return apple_nvme_m5_prepare(anv);
 
-	/* A sleep right after a wake, as from a dark wake: let that reset finish first. */
+	/*
+	 * A sleep right after a wake, as from a dark wake: let that reset finish first, and then
+	 * the namespace scan it started. The scan's admin commands are not part of the freeze
+	 * below. Once ANS has lost its power, nothing completes one that was in flight, and the
+	 * next reset waits for the admin queue's only tag.
+	 */
 	flush_work(&anv->ctrl.reset_work);
+	if (nvme_ctrl_state(&anv->ctrl) == NVME_CTRL_LIVE)
+		flush_work(&anv->ctrl.scan_work);
 	state = nvme_ctrl_state(&anv->ctrl);
 	if (state == NVME_CTRL_RESETTING || state == NVME_CTRL_CONNECTING)
 		return -EBUSY;
@@ -4622,7 +4658,7 @@ static int apple_nvme_suspend_late(struct device *dev)
 {
 	struct apple_nvme *anv = dev_get_drvdata(dev);
 
-	if (anv->hw->m5_sleep && anv->m5.registered &&
+	if (anv->hw->m5_sleep && (anv->m5.registered || apple_sleep_managed_ans()) &&
 	    READ_ONCE(anv->m5.phase) == APPLE_M5_ANS_PREPARED)
 		return apple_nvme_m5_suspend_late(anv);
 	return 0;

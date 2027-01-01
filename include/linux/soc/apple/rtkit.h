@@ -110,6 +110,14 @@ struct apple_rtkit_inherited_buffer {
  *                 should return true if it handled the message. If it
  *                 returns false, the message will be passed on to the
  *                 worker thread.
+ * @polled_ack:    Optional callback for an application-endpoint message
+ *                 received during a polled sleep transition (with rx_lock
+ *                 held and interrupts disabled). If the firmware blocks its
+ *                 power-state transition until the message is answered,
+ *                 write the reply word to *@reply and return true; RTKit
+ *                 sends it on the same endpoint through the polled echo
+ *                 queue (or hands it off to the acknowledgment worker when
+ *                 polling ends).
  * @shmem_setup:   Setup shared memory buffer. A nonzero input iova requests a
  *                 mapping of firmware-owned memory; validate the ownership
  *                 before mapping it. Otherwise allocate a Linux-owned buffer.
@@ -139,6 +147,7 @@ struct apple_rtkit_ops {
 	void (*recv_message)(void *cookie, u8 endpoint, u64 message);
 	void (*recv_message_timed)(void *cookie, u8 endpoint, u64 message, u64 received_ns);
 	bool (*recv_message_early)(void *cookie, u8 endpoint, u64 message);
+	bool (*polled_ack)(void *cookie, u8 endpoint, u64 message, u64 *reply);
 	int (*shmem_setup)(void *cookie, struct apple_rtkit_shmem *bfr);
 	int (*shmem_setup_ep)(void *cookie, u8 endpoint, struct apple_rtkit_shmem *bfr);
 	void (*shmem_destroy)(void *cookie, struct apple_rtkit_shmem *bfr);
@@ -423,6 +432,8 @@ int apple_rtkit_warm_restart(struct apple_rtkit *rtk);
  */
 int apple_rtkit_ans_prepare(struct apple_rtkit *rtk);
 int apple_rtkit_ans_check(struct apple_rtkit *rtk);
+int apple_rtkit_ans_managed_idle(struct apple_rtkit *rtk, u32 *step, u32 *status);
+int apple_rtkit_ans_managed_check(struct apple_rtkit *rtk, u32 *ap, u32 *iop, u32 *status);
 void apple_rtkit_ans_release(struct apple_rtkit *rtk);
 int apple_rtkit_ans_start(struct apple_rtkit *rtk, void __iomem *cpu_control);
 int apple_rtkit_ans_finish(struct apple_rtkit *rtk);

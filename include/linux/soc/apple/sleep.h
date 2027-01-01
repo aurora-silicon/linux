@@ -100,6 +100,7 @@ struct apple_sleep_smc_saved_ops {
 	 * more, so the sleep driver has to.
 	 */
 	int (*commit_notice)(void *data, u64 *sent, u64 *ack);
+	/* Without a .commit_notice, 1 means the same here. */
 	int (*late_notice)(void *data, u64 *sent, u64 *ack);
 	int (*end)(void *data);
 	/*
@@ -216,6 +217,12 @@ void apple_sleep_reset_wake_state(void);
 int apple_sleep_coprocs_check_all(void);
 int apple_sleep_enclave_stop_all(void);
 bool apple_sleep_enclave_registered(void);
+bool apple_sleep_enclave_managed(void);
+int apple_sleep_register_ans_ops(void *data, int (*check)(void *),
+			int (*halt)(void *, u32 *, u32 *, u32 *),
+			int (*wake)(void *, unsigned int, u32 *));
+bool apple_sleep_sep_stop_allowed(bool prepared);
+bool apple_sleep_router_managed(void);
 int apple_sleep_coprocs_stop_all(void);
 bool apple_sleep_coprocs_ans_stopped(void);
 
@@ -297,6 +304,8 @@ int apple_sleep_pmp_wake_error(void);
  * registered refuses the sleep: stopped any earlier, a later refusal would strand it.
  */
 bool apple_sleep_commit_stops_coprocs(void);
+bool apple_sleep_gpu_managed(void);
+bool apple_sleep_gpu_terminal(void);
 
 /* This firmware sleep's commit stops @dev, the internal display CPU, for good: see sleep.c. */
 bool apple_sleep_display_no_restart(struct device *dev);
@@ -672,6 +681,23 @@ static inline int apple_sleep_enclave_stop_all(void)
 	return 0;
 }
 
+static inline bool apple_sleep_router_managed(void)
+{
+	return false;
+}
+
+static inline int apple_sleep_register_ans_ops(void *data, int (*check)(void *),
+				      int (*halt)(void *, u32 *, u32 *, u32 *),
+			int (*wake)(void *, unsigned int, u32 *))
+{
+	return -EOPNOTSUPP;
+}
+static inline bool apple_sleep_sep_stop_allowed(bool prepared) { return false; }
+static inline bool apple_sleep_enclave_managed(void)
+{
+	return false;
+}
+
 static inline bool apple_sleep_enclave_registered(void)
 {
 	return false;
@@ -695,6 +721,9 @@ static inline bool apple_sleep_commit_stops_coprocs(void)
 {
 	return false;
 }
+
+static inline bool apple_sleep_gpu_managed(void) { return false; }
+static inline bool apple_sleep_gpu_terminal(void) { return false; }
 
 static inline bool apple_sleep_dry_run(void)
 {
