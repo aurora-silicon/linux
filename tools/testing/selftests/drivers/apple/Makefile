@@ -6,6 +6,7 @@
 # pinctrl-apple-gpio.py pmgr-inherited.py checks admission and lifecycle against host register mocks.
 # dwc3-initial-role.py checks initial host-role admission before core reset.
 # dwc3-sleep-gadget.py checks the device-role disconnect/reconnect around suspend-to-idle.
+# t6040-usb-sleep.py runs whole sleeps of a USB hub with a disk and a monitor against host mocks.
 # sn201202x-transport.py checks the production SPMI selection and payload path.
 # bcm4377 tests exercise DMA ownership, context addresses and firmware handshakes.
 # aop-als.py checks the production ALS on-demand stream state machine on the host.
@@ -20,7 +21,7 @@ TEST_PROGS := macsmc-j713.py atc-t8132-usb3.py atc-sleep-pd.py pmgr-inherited.py
 	      sn201202x-transport.py bcm4377-dma-window.py bcm4377-radio-sids.py \
 	      bcm4377-state-wait.py bcm4377-rti-address.py aop-als.py aop-las.py \
 	      aop-motion.py aop-devmotion.py aop-temp.py centauri-t6050-probe.py dart-s2idle-retention.py \
-	      sep-ioctl-fuzz.py dwc3-sleep-gadget.py pci-resume.py
+	      sep-ioctl-fuzz.py dwc3-sleep-gadget.py pci-resume.py t6040-usb-sleep.py
 TEST_FILES := j813-peripherals.sh
 
 include ../../lib.mk
