@@ -7925,6 +7925,139 @@ static void apple_sleep_test_ane0_hold_failed(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->ane0.genpd.power_on(&t->ane0.genpd), -ENODEV);
 }
 
+static void apple_sleep_test_t8142_radio_cg(struct kunit *test)
+{
+	struct apple_sleep *s;
+	u32 *port, *lane;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	port = kunit_kcalloc(test, 0x900 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	lane = kunit_kcalloc(test, 1, sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	KUNIT_ASSERT_NOT_NULL(test, lane);
+
+	s->radio_port = (void __iomem *)port;
+	s->radio_lane = (void __iomem *)lane;
+
+	/* 1. Both APPCLK and REFCLK gating active before sleep: both restored. */
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001;
+	*lane = 0x23000663 | RADIO_LANE_CGEN;
+	sleep_radio_save_cg(s);
+	KUNIT_EXPECT_TRUE(test, s->radio_appclk_cg);
+	KUNIT_EXPECT_TRUE(test, s->radio_lane_cgen);
+
+	/* Simulate apple_sleep_radio_train() leaving CGDIS set and CGEN clear. */
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001 | RADIO_PORT_APPCLK_CGDIS;
+	*lane = 0x2300066f;
+	sleep_radio_restore_cg(s);
+	KUNIT_EXPECT_EQ(test, port[RADIO_PORT_APPCLK / sizeof(u32)], 0x00100001U);
+	KUNIT_EXPECT_EQ(test, *lane, 0x2300066fU | RADIO_LANE_CGEN);
+
+	/* 2. Neither active before sleep: restore leaves both disabled. */
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001 | RADIO_PORT_APPCLK_CGDIS;
+	*lane = 0x2300066f;
+	sleep_radio_save_cg(s);
+	KUNIT_EXPECT_FALSE(test, s->radio_appclk_cg);
+	KUNIT_EXPECT_FALSE(test, s->radio_lane_cgen);
+
+	sleep_radio_restore_cg(s);
+	KUNIT_EXPECT_EQ(test, port[RADIO_PORT_APPCLK / sizeof(u32)],
+			0x00100001U | RADIO_PORT_APPCLK_CGDIS);
+	KUNIT_EXPECT_EQ(test, *lane, 0x2300066fU);
+
+	/* 3. Only APPCLK gating active: REFCLK gating stays disabled. */
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001;
+	*lane = 0x2300066f;
+	sleep_radio_save_cg(s);
+	KUNIT_EXPECT_TRUE(test, s->radio_appclk_cg);
+	KUNIT_EXPECT_FALSE(test, s->radio_lane_cgen);
+
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001 | RADIO_PORT_APPCLK_CGDIS;
+	*lane = 0x2300066f;
+	sleep_radio_restore_cg(s);
+	KUNIT_EXPECT_EQ(test, port[RADIO_PORT_APPCLK / sizeof(u32)], 0x00100001U);
+	KUNIT_EXPECT_EQ(test, *lane, 0x2300066fU);
+
+	/* 4. Only REFCLK gating active: APPCLK_CGDIS stays set. */
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001 | RADIO_PORT_APPCLK_CGDIS;
+	*lane = 0x23000663 | RADIO_LANE_CGEN;
+	sleep_radio_save_cg(s);
+	KUNIT_EXPECT_FALSE(test, s->radio_appclk_cg);
+	KUNIT_EXPECT_TRUE(test, s->radio_lane_cgen);
+
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001 | RADIO_PORT_APPCLK_CGDIS;
+	*lane = 0x2300066f;
+	sleep_radio_restore_cg(s);
+	KUNIT_EXPECT_EQ(test, port[RADIO_PORT_APPCLK / sizeof(u32)],
+			0x00100001U | RADIO_PORT_APPCLK_CGDIS);
+	KUNIT_EXPECT_EQ(test, *lane, 0x2300066fU | RADIO_LANE_CGEN);
+}
+
+enum { T6000_SAVE_TEST_DOMAINS = 6 };
+
+struct apple_sleep_test_t6000_saved {
+	struct t6000_sleep sleep;
+	struct t6000_domain domains[T6000_SAVE_TEST_DOMAINS];
+};
+
+static void apple_sleep_test_t6000_domains_restore(void *data)
+{
+	struct apple_sleep_test_t6000_saved *saved = data;
+
+	t6000_sleep = saved->sleep;
+	memcpy(t6000_domains, saved->domains, sizeof(saved->domains));
+}
+
+static void apple_sleep_test_t6000_auto_gated_save(struct kunit *test)
+{
+	struct apple_sleep_test_t6000_saved *saved;
+	u32 regs[T6000_SAVE_TEST_DOMAINS] = {
+		PS_AUTO_ENABLE | 0xf,				/* auto-gated display FE */
+		PS_AUTO_ENABLE | 0xf,				/* auto-gated SIO/fabric */
+		PS_AUTO_ENABLE | FIELD_PREP(PS_ACTUAL, 4) | 0xf, /* clock-gated */
+		PS_AUTO_ENABLE,					/* TARGET=0, off */
+		0xf,						/* TARGET=0xf, no AUTO_ENABLE */
+		PS_AUTO_ENABLE | 4,				/* intermediate TARGET=4 */
+	};
+
+	if (t6000_sleep.ptd || t6000_sleep.ndomains)
+		kunit_skip(test, "live t6000 sleep state present");
+
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	saved->sleep = t6000_sleep;
+	memcpy(saved->domains, t6000_domains, sizeof(saved->domains));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_t6000_domains_restore,
+						  saved), 0);
+
+	memset(&t6000_sleep, 0, sizeof(t6000_sleep));
+	memset(t6000_domains, 0, sizeof(saved->domains));
+	t6000_sleep.ndomains = T6000_SAVE_TEST_DOMAINS;
+	for (unsigned int i = 0; i < T6000_SAVE_TEST_DOMAINS; i++)
+		t6000_domains[i].reg = (void __iomem __force *)&regs[i];
+	t6000_domains[0].save_at_begin = true;
+
+	/* T6000 promotes auto-gated TARGET=0xf domains at both .begin and commit. */
+	t6000_domains_save(true);
+	KUNIT_EXPECT_EQ(test, t6000_domains[0].saved, PS_AUTO_ENABLE | PS_ACTUAL | 0xf);
+	KUNIT_EXPECT_EQ(test, t6000_domains[1].saved, 0U);
+	t6000_domains_save(false);
+	KUNIT_EXPECT_EQ(test, t6000_domains[1].saved, PS_AUTO_ENABLE | PS_ACTUAL | 0xf);
+	KUNIT_EXPECT_EQ(test, t6000_domains[2].saved, regs[2]);
+	KUNIT_EXPECT_EQ(test, t6000_domains[3].saved, regs[3]);
+	KUNIT_EXPECT_EQ(test, t6000_domains[4].saved, regs[4]);
+	KUNIT_EXPECT_EQ(test, t6000_domains[5].saved, regs[5]);
+
+	/* T6001 leaves the raw snapshot words unchanged. */
+	t6000_sleep.is_t6001 = true;
+	t6000_domains_save(true);
+	t6000_domains_save(false);
+	for (unsigned int i = 0; i < T6000_SAVE_TEST_DOMAINS; i++)
+		KUNIT_EXPECT_EQ(test, t6000_domains[i].saved, regs[i]);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_state),
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
@@ -8068,6 +8201,8 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t8142_alarm_params),
 	KUNIT_CASE(apple_sleep_test_t8103_pmu_xfer),
 	KUNIT_CASE(apple_sleep_test_t8103_event_alarm),
+	KUNIT_CASE(apple_sleep_test_t8142_radio_cg),
+	KUNIT_CASE(apple_sleep_test_t6000_auto_gated_save),
 	{}
 };
 

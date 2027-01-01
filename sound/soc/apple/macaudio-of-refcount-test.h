@@ -245,6 +245,8 @@ static void macaudio_of_test_setup_env(struct kunit *test,
 static void macaudio_of_test_pdev_unregister(void *data)
 {
 	platform_device_unregister(data);
+	/* A worker drops the references of the card's device links. */
+	device_link_wait_removal();
 }
 
 /*

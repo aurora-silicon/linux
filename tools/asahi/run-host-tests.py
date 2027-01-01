@@ -107,7 +107,9 @@ def command(args):
 
 
 args = sys.argv[1:]
-if command(args) not in READ_ONLY or any(a == '--stdin' or a.startswith('--batch') for a in args):
+# git diff --no-index accepts a bare '-' for an input from stdin. Like
+# --stdin and --batch, that stream cannot be replayed safely.
+if command(args) not in READ_ONLY or any(a in ('-', '--stdin') or a.startswith('--batch') for a in args):
     os.execv(REAL, [REAL] + args)
 for attempt in range(len(DELAYS) + 1):
     if attempt:
@@ -155,7 +157,7 @@ ASAHI_TESTS = {
     'test-run-host-tests.py': [([], PASS)],
     'drm-feature-bits-tests.py': [([], PASS)] + mutations(
         '--mutation', ('aurora-bit33-collision', 'asahi-enum-macro-collision',
-                       'out-of-range', 'nonsingle-bit'), []),
+                       'out-of-range', 'nonsingle-bit', 'octal-collision', 'invalid-octal'), []),
     'asahi-legacy-cooling-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-cooling-unregister',
                                    'gate-stats-on-export',
@@ -984,7 +986,10 @@ ASAHI_TESTS = {
                                    'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm',
                                    'd3-timeout-refuse', 'd3-timeout-wowl',
                                    'd3-timeout-dma', 'd3-timeout-hot',
-                                   'd3-timeout-reset', 'd3-timeout-irq'), out()),
+                                   'd3-timeout-reset', 'd3-timeout-irq',
+                                   'lost-link-prepare', 'lost-link-enter',
+                                   'lost-link-leave', 'lost-link-reset',
+                                   'bus-down-suspend'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],

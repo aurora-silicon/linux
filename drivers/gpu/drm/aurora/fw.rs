@@ -142,7 +142,7 @@ use self::pm::{
 };
 pub(crate) use self::recovery::{
     sksm_recovery_phase_off, restart_blamed_qid, HeadWatch, sksm_allowance_ms, ProgressWatch,
-    SksmWatch, SksmWedgeTracker,
+    SksmWatch, SksmWedgeTracker, ClassicWait,
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::recovery::{
@@ -152,6 +152,7 @@ pub(crate) use self::recovery::{
     sksm_head_in_bounded_share, sksm_head_shares, collect_sksm_timeout_kills, sksm_renewal,
     Progress, progress_verdict, g17p_progress_verdict, SKSM_WEDGE_MIN_ASIDS,
     SKSM_WEDGE_MIN_TIMEOUTS, SKSM_WEDGE_MIN_SPAN_NS, SKSM_WEDGE_MAX_GAP_NS, SksmWedgeAction,
+    classic_wait_since,
 };
 use self::recovery::{CLASSIC_RECOVERY_PHASE_OFF, SKSM_LIVENESS_NS};
 pub(crate) use self::sksm::{
@@ -165,7 +166,7 @@ pub(crate) use self::sksm::{
 pub(crate) use self::sksm::{
     IdleFlClaim, render_checkout_slot, KillNow, sksm_kill_now, HeldKillAction,
     sksm_held_kill_action, j813_fragment_qid, j813_clear_last_fragment_mask,
-    QuarantinedKillRole, quarantined_graph_kill_role,
+    QuarantinedKillMasks, QuarantinedKillRole, quarantined_graph_kill_role,
 };
 use self::sksm::{
     M5_GATING_IDLE_MS, HeldKill, HeldKillMode, ChannelAck, ChannelAckEntry, ChannelAcks,
@@ -510,6 +511,7 @@ pub(crate) struct SlotEntry {
     watch: Option<ProgressWatch>,
     tiling_seen: u32,
     head: HeadWatch,
+    classic_wait: ClassicWait,
 }
 
 impl SlotEntry {
@@ -538,7 +540,7 @@ impl SlotEntry {
     pub(crate) fn for_test(slot: Arc<StampSlot>, aux_qid: u32) -> Self {
         Self {
             slot, m5_compute: false, user_stamp_cpu: 0, asid: 0, aux_qid, reg_gen: 0,
-            watch: None, tiling_seen: 0, head: HeadWatch::default(),
+            watch: None, tiling_seen: 0, head: HeadWatch::default(), classic_wait: ClassicWait::default(),
         }
     }
 }
@@ -1175,7 +1177,7 @@ impl Firmware {
                 let old = slots[ev as usize].replace(SlotEntry {
                     slot, m5_compute: self.spec.is_m5_family() && aux_qid == u32::MAX,
                     user_stamp_cpu, asid, aux_qid, reg_gen, watch, tiling_seen,
-                    head: HeadWatch::default(),
+                    head: HeadWatch::default(), classic_wait: ClassicWait::default(),
                 });
                 if alias_aux {
                     self.aux_slot_aliases.set(aux_qid, ev);

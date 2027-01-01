@@ -179,21 +179,172 @@ mod render_overlap_tests {
     }
     #[test]
     fn test_park_retry_step() {
+        let step = |full, turn, n: &mut u32| park_retry_step(full, turn, false, false, n);
         let mut n = 0;
         /* Slots full: park under the turn, wait without it. */
-        assert_eq!(park_retry_step(true, true, &mut n), ParkStep::Park);
-        assert_eq!(park_retry_step(true, false, &mut n), ParkStep::Wait);
+        assert_eq!(step(true, true, &mut n), ParkStep::Park);
+        assert_eq!(step(true, false, &mut n), ParkStep::Wait);
         /* Transient frees seen without the turn never fail, however many. */
-        for _ in 0..16 { assert_eq!(park_retry_step(false, false, &mut n), ParkStep::Wait); }
+        for _ in 0..16 { assert_eq!(step(false, false, &mut n), ParkStep::Wait); }
         assert_eq!(n, 0);
         /* Under the turn: three retries, then not slot exhaustion. */
-        for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
-        assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Fail);
+        for _ in 0..3 { assert_eq!(step(false, true, &mut n), ParkStep::Retry); }
+        assert_eq!(step(false, true, &mut n), ParkStep::Fail);
         /* A full pool in between starts the count again. */
         n = 0;
-        for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
-        assert_eq!(park_retry_step(true, true, &mut n), ParkStep::Park);
-        for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
+        for _ in 0..3 { assert_eq!(step(false, true, &mut n), ParkStep::Retry); }
+        assert_eq!(step(true, true, &mut n), ParkStep::Park);
+        for _ in 0..3 { assert_eq!(step(false, true, &mut n), ParkStep::Retry); }
+    }
+    #[test]
+    fn test_park_waits_out_a_restart() {
+        let mut n = 0;
+        /* Another client's GPU restart: wait for its end, as for an idle queue. */
+        assert_eq!(park_retry_step(true, true, false, true, &mut n), ParkStep::Wait);
+        assert_eq!(park_retry_step(true, false, false, true, &mut n), ParkStep::Wait);
+        assert_eq!(park_retry_step(true, true, false, false, &mut n), ParkStep::Park);
+        /* Going to sleep: give up at once, also while a restart runs. */
+        assert_eq!(park_retry_step(true, true, true, false, &mut n), ParkStep::Fail);
+        assert_eq!(park_retry_step(true, true, true, true, &mut n), ParkStep::Fail);
+    }
+    #[test]
+    fn test_parked_channel_is_forgotten() {
+        let mut log = ComputeLog::new().unwrap();
+        let mark = |seq, kick, stamp, ch| ComputeMark { seq, kick, stamp, ch };
+        /* Channel 1 ran computes 1 and 3 on a QID with high kick numbers. */
+        for m in [mark(1, 5001, 11, 1), mark(2, 70, 40, 0), mark(3, 5002, 12, 1)] { log.note(m); }
+        log.clear_channel(1);
+        assert_eq!(log.through(3, 1), CompThrough::Nothing);
+        assert_eq!(log.through(3, 0), CompThrough::At(mark(2, 70, 40, 0)));
+        /* Added again on a QID with low ones: a wait for compute 5 has to find compute 5, not
+         * compute 3, whose stamp reads as retired. */
+        log.note(mark(5, 45, 90, 1));
+        assert_eq!(log.through(5, 1), CompThrough::At(mark(5, 45, 90, 1)));
+        /* The queue's own channel likewise: its stamps go on, but its next QID may count lower. */
+        log.clear_channel(0);
+        assert_eq!(log.through(5, 0), CompThrough::Nothing);
+        log.note(mark(6, 20, 41, 0));
+        assert_eq!(log.through(6, 0), CompThrough::At(mark(6, 20, 41, 0)));
+        assert_eq!(log.through(6, 1), CompThrough::At(mark(5, 45, 90, 1)));
+    }
+    #[test]
+    fn test_parked_queue_carries_its_stamp() {
+        let slot = |base| {
+            Arc::pin_init(StampSlot::new_with_base(1, base, core::ptr::null_mut()), GFP_KERNEL)
+                .unwrap()
+        };
+        let word = SKSM_SUPPORT_STAMP_OFF / 4;
+        let graph = |stamp: u32| {
+            let mut cells = KVec::from_elem(0u32, word + 16, GFP_KERNEL).unwrap();
+            cells[word] = (stamp << 8).to_le();
+            cells
+        };
+        let carry = |s: &StampSlot, base: u32, ta: &mut KVec<u32>, fs: &mut KVec<u32>| {
+            let view = |c: &mut KVec<u32>| {
+                FwObj::kunit_view(c.as_mut_ptr().cast(), c.len() * 4, true)
+            };
+            carry_stamp(s, u64::from(base), &[&view(ta), &view(fs)])
+        };
+        let read = |c: &KVec<u32>| u32::from_le(c[word]);
+        /* An object that ends before the 64 bytes that are cleaned for the cell is left alone. */
+        let end = SKSM_SUPPORT_STAMP_OFF + 64;
+        for (size, cell) in [(end - 60, 0x700), (end - 1, 0x700), (end, 0x2800)] {
+            let (parked, mut cells) = (slot(40), graph(7));
+            let view = FwObj::kunit_view(cells.as_mut_ptr().cast(), size, true);
+            assert!(carry_stamp(&parked, 7, &[&view]));
+            assert_eq!(read(&cells), cell);
+        }
+        /* A new queue takes over the graph's stamp and leaves its cells alone. */
+        let (new, mut ta, mut fs) = (slot(0), graph(7), graph(7));
+        assert!(!carry(&new, 7, &mut ta, &mut fs));
+        assert_eq!((new.current_stamp(), read(&ta), read(&fs)), (7, 0x700, 0x700));
+        /* A parked queue is ahead of the graph it takes next: its last render must not read as
+         * still running there (`fragment_busy`), and its next one not as done. */
+        for (at, base) in [(40u32, 7u32), (40, 0), (0x90_0000, 7), (0xff_ffff, 0)] {
+            let (parked, mut ta, mut fs) = (slot(u64::from(at)), graph(base), graph(base));
+            assert!(carry(&parked, base, &mut ta, &mut fs));
+            assert_eq!(parked.current_stamp(), u64::from(at));
+            for cell in [read(&ta), read(&fs)] {
+                assert!(crate::target::stamp_passed(cell, at << 8, true));
+                assert!(crate::target::stamp_passed(cell, at << 8, false));
+            }
+            let (fence, _) = parked.push(false).unwrap();
+            let done = fence::m5_render_stamp(read(&ta), read(&fs), u64::from(at));
+            assert_eq!(parked.retire_hardirq(done, 0), 0);
+            assert_eq!(parked.retire_hardirq(u64::from(read(&fs) >> 8), 0), 0);
+            assert!(!shim::fence_is_signaled(fence.raw()));
+            assert_eq!(parked.retire_hardirq(u64::from(at.wrapping_add(1) & 0xff_ffff), 0), 1);
+        }
+    }
+    /// What others keep of a queue, its render marks, WorkNode leases and firmware waits, goes by
+    /// its own stamps and fences, which a park leaves as they are.
+    #[test]
+    fn test_parked_queue_settles_for_others() {
+        let slot =
+            Arc::pin_init(StampSlot::new_with_base(1, 40, core::ptr::null_mut()), GFP_KERNEL)
+                .unwrap();
+        let (comp, retired) = (1u32.to_le(), || [slot.retired_lockless(), u64::MAX]);
+        let (mut log, mut wns) = (RenderLog::new().unwrap(), crate::vm::WnTable::new());
+        let (mut waits, mut wn_next) = (FwWaits::new(), 0x40u32);
+        /* One render before the park and one after it, on a graph that is far behind. */
+        for seq in [1u64, 2] {
+            let (fence, stamp) = slot.push(false).unwrap();
+            log.note(RenderMark { seq, kick: seq * 0x100, stamp, pair: 0, initbm: false });
+            let (idx, _) = wns.claim_for(1, &mut wn_next).unwrap();
+            wns.set_lease_for_test(idx, crate::vm::WnLease {
+                slot: core::ptr::from_ref(&*slot), stamp, comp: core::ptr::from_ref(&comp),
+                min_comp: 1, open: false,
+            });
+            fence::export_source(&fence, fence::FwSource {
+                qid: 70, ts: seq, render: true, vm: 7, gen: 1, has_host_ts: false,
+            });
+            assert!(waits.adopt(&fence, 7, false));
+            let (other, _) = wns.claim_for(1, &mut wn_next).unwrap();
+            assert!(wns.has_lease_for_test(idx) && waits.settled(true, 0, 1));
+            assert!(waits.has_pending());
+            assert_eq!(log.latest_pair(seq, retired()), Some(0));
+
+            assert_eq!(slot.retire_hardirq(stamp, 1), 1);
+            assert!(carry_stamp(&slot, 7, &[]));
+            wns.release(other);
+            let (other, _) = wns.claim_for(1, &mut wn_next).unwrap();
+            wns.release(other);
+            assert!(!wns.has_lease_for_test(idx) && waits.settled(true, 0, 1));
+            assert!(!waits.has_pending());
+            assert_eq!(log.latest_pair(seq, retired()), None);
+        }
+    }
+    #[test]
+    fn test_context_gives_back_qids() {
+        let qids = CtxQids::new();
+        for qid in [40, 64, 65, u32::MAX] { qids.note(qid); }
+        let all = (1u128 << 40) | (1 << 64) | (1 << 65);
+        assert_eq!((qids.named(), qids.held()), (all, all));
+        /* Another context's work on a QID given back is not this context's own, but the QID's
+         * record may still name its page. */
+        for qid in [64, 65, u32::MAX] { qids.give_back(qid); }
+        assert_eq!((qids.named(), qids.held()), (all, 1 << 40));
+        qids.note(65);
+        assert_eq!((qids.named(), qids.held()), (all, (1 << 40) | (1 << 65)));
+    }
+    #[test]
+    fn test_kill_waits_for_the_next_owner_of_a_qid() {
+        let bit = |qid: u32| 1u128 << qid;
+        let masks = crate::fw::QuarantinedKillMasks {
+            ignore_slots: bit(40) | bit(64) | bit(65), before: 10, ..Default::default()
+        };
+        /* A graph in quarantine that is done, or whose own kill is held, doesn't hold a kill. */
+        for qids in [bit(40), bit(64) | bit(65), bit(65)] {
+            assert!(masks.skips(0, qids, 9));
+            /* Such a graph gave its QIDs back since, and their next owner runs. */
+            for reg_gen in [10, 11] { assert!(!masks.skips(0, qids, reg_gen)); }
+        }
+        assert!(!masks.skips(0, bit(41), 9));
+        /* The context's own list is read with the slots locked, so it holds for every slot. */
+        for reg_gen in [9, 10] {
+            assert!(masks.skips(bit(41), bit(41), reg_gen));
+            assert!(masks.skips(bit(67), bit(66) | bit(67), reg_gen));
+        }
     }
     #[test]
     fn test_g17p_parking_gate() {

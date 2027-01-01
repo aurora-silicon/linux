@@ -83,6 +83,12 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   time in milliseconds. On bring-up, the firmware's initial country code
   (command 10) is passed to ``regulatory_hint()`` when valid. Runtime MAC
   address changes are supported via ``.ndo_set_mac_address`` while idle.
+  They stop the station interface (command 3) and start it again (commands
+  1 and 2). On T8142 and T8152 hosts the driver also does this before a join
+  (command ``0x20000``) if the host slept (command 6) after the last
+  completed scan and the last start of the interface. The firmware is not
+  ready for a join then and stops. If the interface does not start again,
+  the driver restarts the chip.
 * **Data Path, NAPI GRO & Ring Resilience:** RX (ring 12 / completion 207)
   is drained via NAPI (``napi_gro_receive()``) and decodes both standard
   and extended-prefix RX frames, returning buffer cookies to the refill

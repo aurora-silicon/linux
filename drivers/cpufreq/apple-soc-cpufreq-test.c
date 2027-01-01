@@ -2363,6 +2363,21 @@ static bool cft_park_wake(struct cft_ctx *ctx)
 	return cft_thaw(ctx, flags);
 }
 
+/*
+ * The driver compares these times with the clock. Put them a minute ahead, so
+ * that a test which needs less than APPLE_PARK_MIN_IDLE_NS to have passed
+ * doesn't depend on how fast it runs.
+ */
+static void cft_just_parked(struct apple_cpu_priv *priv)
+{
+	priv->park_time = ktime_add_ns(ktime_get(), 60ULL * NSEC_PER_SEC);
+}
+
+static void cft_just_restored(struct apple_cpu_priv *priv)
+{
+	priv->unpark_time = ktime_add_ns(ktime_get(), 60ULL * NSEC_PER_SEC);
+}
+
 static void cft_unpin(void *data)
 {
 	set_cpus_allowed_ptr(current, cpu_possible_mask);
@@ -2877,7 +2892,9 @@ static void cft_test_park_min_floor(struct kunit *test)
 	priv->policy_min_freq = 1800000;
 	requested = priv->pending_pstate >= 0 ? priv->pending_pstate :
 						priv->expected_pstate;
+	cft_just_parked(priv);
 	apple_soc_cpufreq_lazy_reconcile(priv, requested);
+	cft_just_restored(priv);
 	priv->policy_min_freq = 600000;
 	apple_soc_cpufreq_lazy_reconcile(priv, priv->expected_pstate);
 	cft_thaw(ctx, flags);
@@ -3050,7 +3067,9 @@ static void cft_test_park_inline_verify(struct kunit *test)
 	priv->policy_min_freq = 1800000;
 	priv->policy_max_freq = 2400000;
 	priv->policy_bounds_valid = true;
+	cft_just_parked(priv);
 	apple_soc_cpufreq_lazy_reconcile(priv, priv->expected_pstate);
+	cft_just_restored(priv);
 	parked = priv->parked;
 	from_restore = priv->verify_from_restore;
 	priv->policy_min_freq = 600000;
@@ -3127,8 +3146,10 @@ static void cft_test_park_restore_dwell(struct kunit *test)
 	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
 	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
 	parked = priv->parked;
+	cft_just_parked(priv);
 	apple_soc_cpufreq_park_wake(priv);
 	apple_soc_cpufreq_park_wake(priv);
+	cft_just_restored(priv);
 	queued = hrtimer_is_queued(&priv->verify_timer);
 	from_restore = priv->verify_from_restore;
 	KUNIT_EXPECT_TRUE(test, parked);
@@ -3179,8 +3200,10 @@ static void cft_test_park_restore_dwell(struct kunit *test)
 	 * a new P-state (15): that clears verify_from_restore so the burst
 	 * inline-verifies and parks immediately on idle.
 	 */
+	cft_just_parked(priv);
 	apple_soc_cpufreq_park_wake(priv);
 	apple_soc_cpufreq_park_wake(priv);
+	cft_just_restored(priv);
 	KUNIT_EXPECT_FALSE(test, priv->parked);
 	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&priv->verify_timer));
 	KUNIT_EXPECT_TRUE(test, priv->verify_from_restore);
@@ -3203,8 +3226,10 @@ static void cft_test_park_restore_dwell(struct kunit *test)
 	 * Unpark once more, go idle within < 1 ms (blocked by restore dwell),
 	 * then let verify_timer fire: it clears verify_from_restore and parks.
 	 */
+	cft_just_parked(priv);
 	apple_soc_cpufreq_park_wake(priv);
 	apple_soc_cpufreq_park_wake(priv);
+	cft_just_restored(priv);
 	KUNIT_EXPECT_EQ(test, priv->restores, 3);
 	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
 	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
@@ -3270,6 +3295,7 @@ static void cft_test_park_isolated_wake(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->parks, 2);
 
 	/* Contrasting rapid wake (< 1 ms after park): dwell engages at 1 ms. */
+	cft_just_parked(priv);
 	apple_soc_cpufreq_park_wake(priv);
 	apple_soc_cpufreq_park_wake(priv);
 	from_restore = priv->verify_from_restore;
@@ -3417,7 +3443,7 @@ static void cft_test_park_inline_remote_timer(struct kunit *test)
 	 * park the cluster (CPU 0's renewed park_next must not stall later parks).
 	 */
 	local_irq_save(flags);
-	hrtimer_start(&priv->verify_timer, ms_to_ktime(2),
+	hrtimer_start(&priv->verify_timer, ms_to_ktime(200),
 		      HRTIMER_MODE_REL_PINNED_HARD);
 	expires = hrtimer_get_expires(&priv->verify_timer);
 	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
@@ -3432,7 +3458,7 @@ static void cft_test_park_inline_remote_timer(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->parks, 2);
 
 	/* Advance past the cancelled timer's old expiry while CPU 0 stays asleep. */
-	usleep_range(3000, 4000);
+	msleep(210);
 	KUNIT_EXPECT_GT(test, ktime_compare(ktime_get(), expires), 0);
 
 	/* Only CPU 1 wakes, settles restore, and idles again: cluster parks again. */
