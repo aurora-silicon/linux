@@ -17718,6 +17718,7 @@ static int dcp_t8152_s2r_suspend(struct apple_dcp *dcp)
 	ktime_t settle;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_t8152_s2r_suspend, dcp);
 	if (IS_ERR_OR_NULL(dcp->rtk) || IS_ERR_OR_NULL(dcp->coproc_reg))
 		return 0;
 	if (dcp->t8152_s2r_stopped)
@@ -17896,7 +17897,7 @@ static int dcp_t8152_s2r_resume(struct apple_dcp *dcp)
 	iomfb_edr_poweroff_v27(dcp);
 	iomfb_v27_idle_cache_reset(dcp);
 
-	ret = apple_rtkit_sleep_return(dcp->rtk, control);
+	ret = dcp_s2r_ext_rtkit_wake(dcp, control, false);
 	dev_info(dcp->dev, "T8152 S2R: resume ret=%d\n", ret);
 	if (fixed_hdmi)
 		dcp_typec_route_unpark(dcp);
@@ -17976,8 +17977,19 @@ static int dcp_platform_suspend(struct device *dev)
 
 	iomfb_v27_idle_cache_cancel(dcp);
 
-	if (pm_suspend_via_firmware() && dcp_t8152_s2r_sleep(dcp))
-		return dcp_t8152_s2r_suspend(dcp);
+	if (pm_suspend_via_firmware() && dcp_t8152_s2r_sleep(dcp)) {
+		int ret = dcp_t8152_s2r_suspend(dcp);
+
+		/*
+		 * The firmware starts afresh after the sleep. With an HDMI converter
+		 * that ran on, a TV that uses an FRL link had no signal then (J873g):
+		 * no new link was started. Off now, the converter boots for the
+		 * connect in dcp_t8152_s2r_resume(), which powers it up.
+		 */
+		if (!ret)
+			dcp_fabric_hdmi_converter_sleep_off(dcp);
+		return ret;
+	}
 
 	if ((pm_suspend_via_firmware() || apple_sleep_v27_managed(dev)) && dcp_v27_sleep_selected(dcp))
 		return dcp_v27_sleep_suspend(dcp);
