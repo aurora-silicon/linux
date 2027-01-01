@@ -2349,6 +2349,7 @@ static struct mm_struct *ptmon_hib_saved_mm;
 static unsigned long ptmon_hib_save_next_pfn;
 static u32 ptmon_hib_save_runs;
 static bool ptmon_hib_save_has_pfn;
+static bool ptmon_hib_snap_active;
 
 static struct gl2_pt_hib_range *ptmon_hib_range_va[GL2_PT_HIB_MAX_RANGE_PAGES];
 static u32 ptmon_hib_range_page_cnt;
@@ -2553,6 +2554,7 @@ static int ptmon_hibernate_snapshot_begin(void)
 		return (int)ret.rc;
 	}
 
+	ptmon_hib_snap_active = true;
 	pr_info("hibernate: HIBERNATE_BEGIN snapshot=%llu bytes (%u pages)\n",
 		ret.val, ptmon_hib_snap_count);
 	ptmon_hib_hash_start_ticks = arch_timer_read_counter();
@@ -2562,17 +2564,12 @@ static int ptmon_hibernate_snapshot_begin(void)
 static int ptmon_hibernate_snapshot_hash_page(unsigned long orig_pfn,
 					      unsigned long data_pfn)
 {
-	int rc;
-
-	if (!ptmon_hib_hash_batch) {
-		ptmon_hib_restore_user_mm();
+	if (!ptmon_hib_hash_batch)
 		return -ENOMEM;
-	}
 
 	if (!ptmon_hib_save_has_pfn || orig_pfn != ptmon_hib_save_next_pfn) {
 		if (ptmon_hib_save_runs >=
 		    GL2_PT_HIB_MAX_RANGE_PAGES * GL2_PT_HIB_RANGES_PER_PAGE) {
-			ptmon_hib_restore_user_mm();
 			pr_err("hibernate: snapshot PFN fragmentation (%u+ runs) exceeds restore range table limit (%zu)\n",
 			       ptmon_hib_save_runs + 1U,
 			       (size_t)(GL2_PT_HIB_MAX_RANGE_PAGES *
@@ -2589,12 +2586,8 @@ static int ptmon_hibernate_snapshot_hash_page(unsigned long orig_pfn,
 		data_pfn ? PFN_PHYS(data_pfn) : 0ULL;
 	ptmon_hib_hash_cnt++;
 
-	if (ptmon_hib_hash_cnt == PTMON_HIB_HASH_BATCH_CAP) {
-		rc = ptmon_hib_flush_hash_batch();
-		if (rc)
-			ptmon_hib_restore_user_mm();
-		return rc;
-	}
+	if (ptmon_hib_hash_cnt == PTMON_HIB_HASH_BATCH_CAP)
+		return ptmon_hib_flush_hash_batch();
 	return 0;
 }
 
@@ -2602,10 +2595,8 @@ static int ptmon_hibernate_snapshot_hash_end(void)
 {
 	int ret = ptmon_hib_flush_hash_batch();
 
-	if (ret) {
-		ptmon_hib_restore_user_mm();
+	if (ret)
 		return ret;
-	}
 	if (ptmon_hib_total_hashed) {
 		u64 dt = arch_timer_read_counter() - ptmon_hib_hash_start_ticks;
 		u64 freq = arch_timer_get_cntfrq();
@@ -2650,11 +2641,15 @@ static void ptmon_hibernate_snapshot_abort(void)
 	ptmon_hib_save_runs = 0;
 	ptmon_hib_save_has_pfn = false;
 
-	if (raw_smp_processor_id() == 0)
-		ptmon_hib_finalize_cpu0(&ctx);
-	else if (!irqs_disabled())
-		(void)smp_call_function_single(0, ptmon_hib_finalize_cpu0,
-					       &ctx, 1);
+	if (ptmon_hib_snap_active) {
+		if (raw_smp_processor_id() == 0)
+			ptmon_hib_finalize_cpu0(&ctx);
+		else if (!irqs_disabled())
+			(void)smp_call_function_single(0,
+						       ptmon_hib_finalize_cpu0,
+						       &ctx, 1);
+		ptmon_hib_snap_active = false;
+	}
 
 	ptmon_hib_restore_user_mm();
 }
@@ -2679,11 +2674,11 @@ static int ptmon_hibernate_snapshot_finalize(void *hdr_buf, size_t max_len,
 	int smp_ret;
 
 	if (!hdr_buf || !len_out || max_len < hdr_sz) {
-		ptmon_hib_restore_user_mm();
+		ptmon_hibernate_snapshot_abort();
 		return -EOVERFLOW;
 	}
 	if (!ptmon_hib_hdr_buf) {
-		ptmon_hib_restore_user_mm();
+		ptmon_hibernate_snapshot_abort();
 		return -ENOMEM;
 	}
 
@@ -2705,12 +2700,13 @@ static int ptmon_hibernate_snapshot_finalize(void *hdr_buf, size_t max_len,
 	} else {
 		smp_ret = smp_call_function_single(0, ptmon_hib_finalize_cpu0, &ctx, 1);
 	}
-	ptmon_hib_restore_user_mm();
 	if (smp_ret) {
 		pr_err("hibernate: failed to dispatch HIBERNATE_FINALIZE on CPU 0 (%d)\n",
 		       smp_ret);
 		return smp_ret;
 	}
+	ptmon_hib_snap_active = false;
+	ptmon_hib_restore_user_mm();
 	if (ctx.rc < 0) {
 		pr_err("hibernate: HIBERNATE_FINALIZE failed (%lld)\n", ctx.rc);
 		return (int)ctx.rc;

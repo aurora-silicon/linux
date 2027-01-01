@@ -904,11 +904,11 @@ impl SepData {
 
     pub(crate) fn register_fv_kernel(&self) -> Result<()> {
         let context = core::ptr::from_ref(self).cast_mut().cast::<c_void>();
-        let rev = self.xart_kind1_revision();
         // SAFETY: `KERNEL_OPS` is static and `remove()` unregisters this
         // pointer before the driver's `Arc<SepData>` can be dropped.
         kernel::error::to_result(unsafe { sep_fv_register_v2(context, &KERNEL_OPS) })?;
-        crate::shim::set_xart_kind1_revision(rev);
+        // Read and publish the cached kind-1 revision atomically under `self.store.lock()`.
+        let _ = self.xart_kind1_revision();
         Ok(())
     }
 

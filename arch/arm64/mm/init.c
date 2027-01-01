@@ -36,6 +36,7 @@
 #include <linux/acpi_iort.h>
 #include <linux/kmemleak.h>
 #include <linux/execmem.h>
+#include <linux/unaligned.h>
 #include <linux/arm-rsi-cmds.h>
 #include <linux/cpufeature.h>
 
@@ -382,7 +383,7 @@ void __init arm64_memblock_init(void)
 	 * never alias linear-map PTEs across a cold hibernation resume.
 	 */
 	if (initial_boot_params) {
-		const __be64 *prop;
+		const u8 *prop;
 		u64 layout[2], win[2];
 		int chosen = fdt_path_offset(initial_boot_params, "/chosen");
 		int len;
@@ -390,16 +391,16 @@ void __init arm64_memblock_init(void)
 		prop = chosen >= 0 ? fdt_getprop(initial_boot_params, chosen,
 						 "aura,hibernate-layout", &len) : NULL;
 		if (prop && len == sizeof(layout)) {
-			layout[0] = be64_to_cpu(prop[0]);
-			layout[1] = be64_to_cpu(prop[1]);
+			layout[0] = get_unaligned_be64(prop);
+			layout[1] = get_unaligned_be64(prop + sizeof(u64));
 			if (layout[0] < layout[1]) {
 				u64 win_end = 0;
 
 				prop = fdt_getprop(initial_boot_params, chosen,
 						   "aurora,ctxr-exec-window", &len);
 				if (prop && len == sizeof(win)) {
-					win[0] = be64_to_cpu(prop[0]);
-					win[1] = be64_to_cpu(prop[1]);
+					win[0] = get_unaligned_be64(prop);
+					win[1] = get_unaligned_be64(prop + sizeof(u64));
 				}
 				if (prop && len == sizeof(win) &&
 				    layout[0] <= win[0] &&

@@ -31,6 +31,7 @@
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/random.h>
+#include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/tpm_eventlog.h>
@@ -96,6 +97,8 @@ struct gl2_ftpm_priv {
 	struct mutex init_lock;	/* serializes mapping and activation */
 	enum cpuhp_state hp_state;
 	struct notifier_block cpu_pm_nb;
+	bool hp_registered;
+	bool pm_registered;
 	bool active;
 	struct gl2_ftpm_selftest selftest;
 	u8 quote_nonce[GL2_FTPM_SHA256_SIZE];
@@ -112,6 +115,7 @@ struct gl2_ftpm_priv {
 };
 
 static struct gl2_ftpm_priv *gl2_ftpm_global;
+static DECLARE_RWSEM(gl2_ftpm_global_rwsem);
 static DEFINE_MUTEX(gl2_sep_cb_lock);
 static void *gl2_sep_cb_ctx;
 static int (*gl2_sep_cb_fn)(void *ctx, const u8 digest[32],
@@ -1341,7 +1345,7 @@ static ssize_t gl2_ftpm_nv_read(struct file *file, char __user *ubuf,
 				size_t count, loff_t *ppos)
 {
 	struct gl2_ftpm_nv_file_ctx *ctx = file->private_data;
-	struct gl2_ftpm_priv *priv = READ_ONCE(gl2_ftpm_global);
+	struct gl2_ftpm_priv *priv;
 	struct gl2_ftpm_nv_blob *blob;
 	u64 caller_floor;
 	int rc;
@@ -1350,6 +1354,11 @@ static ssize_t gl2_ftpm_nv_read(struct file *file, char __user *ubuf,
 		return -EPERM;
 	if (!ctx)
 		return -EINVAL;
+
+	guard(rwsem_read)(&gl2_ftpm_global_rwsem);
+	priv = READ_ONCE(gl2_ftpm_global);
+	if (!priv || !READ_ONCE(priv->active))
+		return -ENODEV;
 
 	mutex_lock(&ctx->lock);
 	if (*ppos >= (loff_t)sizeof(*blob)) {
@@ -1383,11 +1392,16 @@ static ssize_t gl2_ftpm_nv_read(struct file *file, char __user *ubuf,
 static long gl2_ftpm_nv_ioctl(struct file *file, unsigned int cmd,
 			      unsigned long arg)
 {
-	struct gl2_ftpm_priv *priv = READ_ONCE(gl2_ftpm_global);
 	void __user *uarg = (void __user *)arg;
+	struct gl2_ftpm_priv *priv;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
+
+	guard(rwsem_read)(&gl2_ftpm_global_rwsem);
+	priv = READ_ONCE(gl2_ftpm_global);
+	if (!priv || !READ_ONCE(priv->active))
+		return -ENODEV;
 
 	switch (cmd) {
 	case APPLE_GL2_FTPM_NV_IOC_EXPORT: {
@@ -1395,8 +1409,6 @@ static long gl2_ftpm_nv_ioctl(struct file *file, unsigned int cmd,
 		u64 caller_floor;
 		int rc;
 
-		if (!priv || !READ_ONCE(priv->active))
-			return -ENODEV;
 		if (copy_from_user(&caller_floor, uarg, sizeof(caller_floor)))
 			return -EFAULT;
 
@@ -1414,17 +1426,14 @@ static long gl2_ftpm_nv_ioctl(struct file *file, unsigned int cmd,
 		return rc;
 	}
 	case APPLE_GL2_FTPM_NV_IOC_GET_DIRTY: {
-		u64 gen;
+		u64 gen = gl2_ftpm_nv_gen(priv);
 
-		if (!priv)
-			return -ENODEV;
-		gen = gl2_ftpm_nv_gen(priv);
 		return copy_to_user(uarg, &gen, sizeof(gen)) ? -EFAULT : 0;
 	}
 	case APPLE_GL2_FTPM_NV_IOC_RATCHET_SEP: {
 		int rc;
 
-		if (!priv || !READ_ONCE(priv->active) || !priv->chip)
+		if (!priv->chip)
 			return -ENODEV;
 		rc = tpm_try_get_ops(priv->chip);
 		if (rc)
@@ -1456,6 +1465,64 @@ static struct miscdevice gl2_ftpm_nv_miscdev = {
 	.mode	= 0600,
 };
 
+static void gl2_ftpm_clear_pending_ratchet(struct gl2_ftpm_priv *priv)
+{
+	kfree_sensitive(priv->pending_ratchet_rec);
+	priv->pending_ratchet_rec = NULL;
+	priv->pending_ratchet_len = 0;
+	memzero_explicit(priv->pending_ratchet_uuid,
+			 sizeof(priv->pending_ratchet_uuid));
+}
+
+static void gl2_ftpm_deactivate(struct gl2_ftpm_priv *priv)
+{
+	if (priv->nv_misc_registered) {
+		misc_deregister(&gl2_ftpm_nv_miscdev);
+		priv->nv_misc_registered = false;
+	}
+
+	down_write(&gl2_ftpm_global_rwsem);
+	WRITE_ONCE(priv->active, false);
+	if (READ_ONCE(gl2_ftpm_global) == priv)
+		WRITE_ONCE(gl2_ftpm_global, NULL);
+	up_write(&gl2_ftpm_global_rwsem);
+
+	if (priv->chip) {
+		tpm_chip_unregister(priv->chip);
+		put_device(&priv->chip->dev);
+		priv->chip = NULL;
+	}
+
+	if (priv->pm_registered) {
+		cpu_pm_unregister_notifier(&priv->cpu_pm_nb);
+		priv->pm_registered = false;
+	}
+	if (priv->hp_registered) {
+		cpuhp_remove_state_nocalls(priv->hp_state);
+		priv->hp_registered = false;
+	}
+
+	gl2_ftpm_clear_pending_ratchet(priv);
+
+	if (priv->ro) {
+		priv->ro = NULL;
+		priv->mbox = NULL;
+		if (!apple_gl2_is_gxf_armed()) {
+			guard(mutex)(&apple_gl2_map_lock);
+			if (apple_gl2_shared_area) {
+				vunmap_range(apple_gl2_shared_va,
+					     apple_gl2_shared_va + GL2_FTPM_TOTAL_SIZE);
+				free_vm_area(apple_gl2_shared_area);
+				apple_gl2_shared_area = NULL;
+				apple_gl2_shared_phys = 0;
+				WRITE_ONCE(apple_gl2_shared_va, 0);
+			}
+		}
+		priv->area = NULL;
+		priv->va_base = 0;
+	}
+}
+
 static int gl2_ftpm_activate(struct gl2_ftpm_priv *priv)
 {
 	int rc;
@@ -1466,22 +1533,27 @@ static int gl2_ftpm_activate(struct gl2_ftpm_priv *priv)
 	dev_info(priv->dev, "activating GL2 fTPM on online CPUs (va=%#lx phys=%pa lock_sprr=%d)\n",
 		 priv->va_base, &priv->phys_base, lock_sprr);
 
+	down_write(&gl2_ftpm_global_rwsem);
 	WRITE_ONCE(gl2_ftpm_global, priv);
+	up_write(&gl2_ftpm_global_rwsem);
+
 	rc = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "tpm/apple_gl2:online",
 			       gl2_ftpm_cpu_online, NULL);
 	if (rc < 0) {
-		WRITE_ONCE(gl2_ftpm_global, NULL);
+		down_write(&gl2_ftpm_global_rwsem);
+		if (READ_ONCE(gl2_ftpm_global) == priv)
+			WRITE_ONCE(gl2_ftpm_global, NULL);
+		up_write(&gl2_ftpm_global_rwsem);
 		return rc;
 	}
 	priv->hp_state = rc;
+	priv->hp_registered = true;
 
 	priv->cpu_pm_nb.notifier_call = gl2_ftpm_cpu_pm_notify;
 	rc = cpu_pm_register_notifier(&priv->cpu_pm_nb);
-	if (rc) {
-		cpuhp_remove_state_nocalls(priv->hp_state);
-		WRITE_ONCE(gl2_ftpm_global, NULL);
-		return rc;
-	}
+	if (rc)
+		goto err_pm;
+	priv->pm_registered = true;
 
 	if (probe_selftest) {
 		gl2_ftpm_run_selftest(priv);
@@ -1514,7 +1586,10 @@ static int gl2_ftpm_activate(struct gl2_ftpm_priv *priv)
 		goto err_pm;
 	}
 
+	down_write(&gl2_ftpm_global_rwsem);
 	WRITE_ONCE(priv->active, true);
+	up_write(&gl2_ftpm_global_rwsem);
+
 	if (!priv->nv_misc_registered) {
 		int mrc = misc_register(&gl2_ftpm_nv_miscdev);
 
@@ -1532,9 +1607,18 @@ static int gl2_ftpm_activate(struct gl2_ftpm_priv *priv)
 	return 0;
 
 err_pm:
-	cpu_pm_unregister_notifier(&priv->cpu_pm_nb);
-	cpuhp_remove_state_nocalls(priv->hp_state);
-	WRITE_ONCE(gl2_ftpm_global, NULL);
+	if (priv->pm_registered) {
+		cpu_pm_unregister_notifier(&priv->cpu_pm_nb);
+		priv->pm_registered = false;
+	}
+	if (priv->hp_registered) {
+		cpuhp_remove_state_nocalls(priv->hp_state);
+		priv->hp_registered = false;
+	}
+	down_write(&gl2_ftpm_global_rwsem);
+	if (READ_ONCE(gl2_ftpm_global) == priv)
+		WRITE_ONCE(gl2_ftpm_global, NULL);
+	up_write(&gl2_ftpm_global_rwsem);
 	return rc;
 }
 
@@ -1639,26 +1723,23 @@ static int gl2_ftpm_probe(struct platform_device *pdev)
 			return rc;
 		rc = gl2_ftpm_activate(priv);
 		if (rc) {
-			priv->ro = NULL;
-			priv->mbox = NULL;
-			if (!apple_gl2_is_gxf_armed()) {
-				guard(mutex)(&apple_gl2_map_lock);
-				if (apple_gl2_shared_area) {
-					vunmap_range(apple_gl2_shared_va,
-						     apple_gl2_shared_va + GL2_FTPM_TOTAL_SIZE);
-					free_vm_area(apple_gl2_shared_area);
-					apple_gl2_shared_area = NULL;
-					apple_gl2_shared_phys = 0;
-					WRITE_ONCE(apple_gl2_shared_va, 0);
-				}
-			}
-			priv->area = NULL;
-			priv->va_base = 0;
+			gl2_ftpm_deactivate(priv);
 			return rc;
 		}
 	}
 
 	return 0;
+}
+
+static void gl2_ftpm_remove(struct platform_device *pdev)
+{
+	struct gl2_ftpm_priv *priv = platform_get_drvdata(pdev);
+
+	if (!priv)
+		return;
+
+	guard(mutex)(&priv->init_lock);
+	gl2_ftpm_deactivate(priv);
 }
 
 static const struct of_device_id gl2_ftpm_of_match[] = {
@@ -1669,6 +1750,7 @@ MODULE_DEVICE_TABLE(of, gl2_ftpm_of_match);
 
 static struct platform_driver gl2_ftpm_driver = {
 	.probe = gl2_ftpm_probe,
+	.remove = gl2_ftpm_remove,
 	.driver = {
 		.name = "apple-gl2-ftpm",
 		.of_match_table = gl2_ftpm_of_match,
