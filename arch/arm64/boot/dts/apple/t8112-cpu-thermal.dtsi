@@ -6,7 +6,8 @@
 	 * Sensor 1000 reports the hottest of apple,soc-die-keys. Start
 	 * cooling both clusters at the PMP's 100 C average die target
 	 * (fast-die-ctrl-ts-avg-temp), below its 110 C hot limit.
-	 * Leave critical protection and any fan control to the SMC.
+	 * Leave critical protection to the SMC. Boards with a fan describe
+	 * its cooling in their own files.
 	 */
 	thermal-zones {
 		soc-die-thermal {
