@@ -475,7 +475,7 @@ struct apple_clpc {
 	unsigned long power_next;
 	unsigned long power_reads, power_updates;
 	int power_mw;
-	int smc_power_mw;
+	int smc_power_mw; /* Last positive package reading, or -1 */
 	unsigned int low_power_gpu_cap_mw;
 	/* Low-battery AC adapter soft-cap state (CHIS/ACPW/BUIC/PSTR) */
 	bool adapter_keys_checked;
@@ -2489,7 +2489,9 @@ static int apple_clpc_combine_power_mw(int hw_mw, int smc_mw)
 /*
  * Choose the low-power loop's step (-1 down, 0 hold, +1 up) from the latest
  * 100 ms hardware energy reading (@hw_mw) and 1 Hz SMC whole-SoC reading
- * (@smc_mw, updated when @smc_fresh).
+ * (@smc_mw). A zero package reading cannot establish headroom. Keep the
+ * last positive sample across zeroes and errors so that a retry returning
+ * the same cached value cannot lift the limits again.
  *
  * When both sources are present, SMC updates once per second while the
  * hardware monitor updates every 100 ms. Acting on a stale SMC reading on
@@ -2499,37 +2501,29 @@ static int apple_clpc_combine_power_mw(int hw_mw, int smc_mw)
  *  - between SMC updates, let a fresh hardware burst above @target_mw step
  *    down immediately (each 100 ms window sees the new frequency right away),
  *    but do not step up until SMC confirms whole-SoC power is below 90%;
- *  - without an SMC reading (@smc_mw < 0), @hw_mw drives both directions.
+ *  - until we have a working SMC reading, hardware energy alone can drive
+ *    the loop. Once the SMC is reporting, a read error is like a stale
+ *    sample: hardware energy alone can only step down.
  */
-static int apple_clpc_power_step(int hw_mw, int smc_mw, bool smc_fresh,
+static int apple_clpc_power_step(int hw_mw, int smc_mw, int *last_smc_mw,
 				 unsigned int target_mw, int *out_mw,
 				 bool *out_fresh)
 {
+	bool smc_fresh = smc_mw > 0 && smc_mw != *last_smc_mw;
+	bool hw_only = hw_mw >= 0 && smc_mw < 0 && *last_smc_mw <= 0;
 	int mw = apple_clpc_combine_power_mw(hw_mw, smc_mw);
-	int step = 0;
-	bool fresh = false;
 
 	*out_mw = mw;
-	if (smc_fresh) {
-		fresh = true;
-		if (mw > (int)target_mw)
-			step = -1;
-		else if (mw < (int)target_mw * 9 / 10)
-			step = 1;
-	} else if (hw_mw >= 0) {
-		if (smc_mw < 0) {
-			fresh = true;
-			if (hw_mw > (int)target_mw)
-				step = -1;
-			else if (hw_mw < (int)target_mw * 9 / 10)
-				step = 1;
-		} else if (hw_mw > (int)target_mw) {
-			fresh = true;
-			step = -1;
-		}
-	}
-	*out_fresh = fresh;
-	return step;
+	if (smc_fresh)
+		*last_smc_mw = smc_mw;
+	*out_fresh = smc_fresh || hw_only || hw_mw > (int)target_mw;
+	if (!*out_fresh)
+		return 0;
+	if (mw > (int)target_mw)
+		return -1;
+	if (mw < (int)target_mw * 9 / 10)
+		return 1;
+	return 0;
 }
 
 /* Hardware CPU/cluster energy over the last window plus live GPU power, in mW. */
@@ -2642,12 +2636,18 @@ static unsigned int apple_clpc_adapter_gpu_level_of(unsigned int target_mw,
 	return DIV_ROUND_CLOSEST((target_mw - cap) * APPLE_CLPC_GPU_CAP_MAX_LEVEL, span);
 }
 
-/* The GPU's budget while the SMC asks for less heat: the low-power profile's lowest cap. */
+/*
+ * A larger package budget can cover more than one die. It must not relax
+ * the GPU limit on a thermal sleep request relative to the SoC default.
+ */
 static unsigned int apple_clpc_thermal_gpu_mw(const struct apple_clpc *clpc)
 {
-	if (!clpc->low_power_mw)
+	unsigned int target = clpc->low_power_mw;
+
+	if (!target)
 		return APPLE_CLPC_THERMAL_GPU_MW;
-	return max(clpc->low_power_mw / APPLE_CLPC_GPU_CAP_MIN_DIV, 1U);
+	target = min_not_zero(target, clpc->hw->low_power_mw);
+	return max(target / APPLE_CLPC_GPU_CAP_MIN_DIV, 1U);
 }
 
 /*
@@ -3245,12 +3245,10 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 			int smc_mw = clpc->smc_np ? apple_clpc_read_power(clpc) : -ENODEV;
 			int hw_mw = clpc->nr_energy_regs ? apple_clpc_read_energy_mw(clpc) :
 							   -ENODEV;
-			bool smc_fresh = smc_mw >= 0 && smc_mw != clpc->smc_power_mw;
 
 			clpc->power_reads++;
-			clpc->smc_power_mw = smc_mw;
 			clpc->energy_mw = hw_mw >= 0 ? hw_mw : -1;
-			step = apple_clpc_power_step(hw_mw, smc_mw, smc_fresh,
+			step = apple_clpc_power_step(hw_mw, smc_mw, &clpc->smc_power_mw,
 						     clpc->low_power_mw, &mw, &fresh);
 			if (fresh)
 				clpc->power_updates++;
