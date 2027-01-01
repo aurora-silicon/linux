@@ -577,6 +577,7 @@ struct bcm4377_hw {
 	unsigned long broken_codecs_v2_layout : 1;
 	unsigned long supports_periph_sleep : 1;
 	unsigned long pci_d3_sleep : 1;
+	unsigned long s2idle_d3hot_open_rings : 1;
 
 	int (*send_calibration)(struct bcm4377_data *bcm4377);
 	int (*send_ptb)(struct bcm4377_data *bcm4377,
@@ -648,8 +649,13 @@ struct bcm4377_data {
 	bool rom_ready;
 	/* Private BAR windows were reset during sleep; resume checks the ROM. */
 	bool windows_reset;
-	/* A failed system resume blocks interrupt MMIO until rebind. */
+	/*
+	 * Block interrupt MMIO while in direct s2idle D3hot, across failed
+	 * system resumes, or during ROM verification until safe to unmask.
+	 */
 	bool irq_blocked;
+	/* irq_blocked was armed by __bcm4377_suspend() for s2idle D3hot. */
+	bool d3hot_irq_blocked;
 	/* Set while this driver initiates the PCI function reset. */
 	bool own_reset;
 	/* Set under the HCI request lock while a PM callback holds the PCI lock. */
@@ -3488,14 +3494,33 @@ static void bcm4377_hci_free_dev(void *data)
 /*
  * Remote wakeup keeps the controller running in D0 and wakes the host with an
  * in-band PCIe MSI. That works only while the PCIe link stays up in
- * suspend-to-idle; firmware-driven sleep (S2R) and hibernation power down the
- * link, so quiesce the controller cleanly instead of failing enable_irq_wake()
- * with -EOPNOTSUPP and aborting system sleep.
+ * suspend-to-idle. When Bluetooth is powered off (rings closed), quiesce the
+ * controller, disable PME, and place the function into D3hot on all chips.
+ * When Bluetooth is powered on with open rings, only quiesce to D3hot without
+ * an armed wake scan on chips verified to survive D3hot -> D0 with open rings
+ * (BCM4388); BCM4378 drops to bootstage 3 and times out on resume after
+ * QUIESCE + D3hot with open rings.
  */
 static bool bcm4377_may_wakeup(struct device *dev)
 {
-	return device_may_wakeup(dev) && !pm_suspend_via_firmware() &&
-	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+	struct hci_dev *hdev = bcm4377->hdev;
+
+	if (!device_may_wakeup(dev) || pm_suspend_via_firmware() ||
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return false;
+
+	if (!hdev || !hdev_is_powered(hdev))
+		return false;
+
+	if (!bcm4377->hw || !bcm4377->hw->s2idle_d3hot_open_rings)
+		return true;
+
+	if (!hdev->suspended || hdev->suspend_state != BT_SUSPEND_CONFIGURE_WAKE)
+		return false;
+
+	return test_bit(HCI_PSCAN, &hdev->flags) ||
+	       hci_dev_test_flag(hdev, HCI_LE_SCAN);
 }
 
 /*
@@ -4153,9 +4178,65 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 	hci_req_sync_unlock(bcm4377->hdev);
 	/* This records the command/readflush, not a firmware idle acknowledgment. */
 	ret = apple_radio_sleep_endpoint_suspended(dev);
-	if (ret)
+	if (ret) {
 		bcm4377_resume(dev);
-	return ret;
+		return ret;
+	}
+
+	if (wake && !apple_radio_sleep_owned(dev) &&
+	    !pm_suspend_via_firmware() &&
+	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	    bcm4377->hw && bcm4377->hw->pci_d3_sleep &&
+	    (!bcm4377->hdev || !hdev_is_powered(bcm4377->hdev) ||
+	     bcm4377->hw->s2idle_d3hot_open_rings) &&
+	    !bcm4377->dma_window_base &&
+	    !pm_runtime_suspended(dev) && bcm4377_mmio_ready(pdev)) {
+		/*
+		 * device_may_wakeup() can remain true even when no Bluetooth
+		 * wake source is armed. Save PCI state, fence live MSIs before
+		 * leaving D0, disable PME, and enter D3hot here so
+		 * pci_prepare_to_sleep() neither arms PME nor refuses D3hot
+		 * based on pme_support.
+		 */
+		ret = pci_save_state(pdev);
+		if (ret) {
+			pdev->state_saved = false;
+			dev_err(dev, "Failed to save Bluetooth PCI state: %d\n", ret);
+			goto undo_wake;
+		}
+		if (!READ_ONCE(bcm4377->irq_blocked)) {
+			WRITE_ONCE(bcm4377->irq_blocked, true);
+			bcm4377->d3hot_irq_blocked = true;
+		}
+		if (pdev->irq > 0)
+			synchronize_irq(pdev->irq);
+		pci_enable_wake(pdev, PCI_D3hot, false);
+		pci_pme_active(pdev, false);
+		ret = pci_set_power_state(pdev, PCI_D3hot);
+		if (ret) {
+			int d0_ret;
+
+			dev_err(dev, "Failed to enter Bluetooth D3hot: %d\n", ret);
+			d0_ret = pci_set_power_state(pdev, PCI_D0);
+			if (d0_ret || pdev->current_state != PCI_D0) {
+				dev_err(dev,
+					"Failed to return Bluetooth to D0: %d (state %d)\n",
+					d0_ret, pdev->current_state);
+				bcm4377->d3hot_irq_blocked = false;
+				pdev->state_saved = false;
+				bcm4377->quiesced = false;
+				bcm4377->hci_quiesced = false;
+				WRITE_ONCE(bcm4377->unquiesce_pending, false);
+				bcm4377_sleep_reset_state(bcm4377);
+				bcm4377->resume_powered = false;
+				return ret;
+			}
+			pci_restore_state(pdev);
+			pdev->state_saved = false;
+			goto undo_wake;
+		}
+	}
+	return 0;
 
 undo_wake:
 	/* The PM core will not resume a device that failed suspend. */
@@ -4194,6 +4275,7 @@ static int bcm4377_restore(struct device *dev)
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
 	int ret;
 
+	bcm4377->d3hot_irq_blocked = false;
 	WRITE_ONCE(bcm4377->irq_blocked, true);
 
 	ret = apple_radio_sleep_endpoint_resume(dev);
@@ -4337,6 +4419,7 @@ static int bcm4377_resume_power_lost(struct device *dev,
 	bcm4377->resume_powered = false;
 	bcm4377->needs_reset = true;
 	bcm4377->rom_ready = false;
+	bcm4377->d3hot_irq_blocked = false;
 	WRITE_ONCE(bcm4377->irq_blocked, true);
 	WRITE_ONCE(bcm4377->setup_retry_blocked, false);
 	queue_work(system_freezable_wq, &bcm4377->power_lost_work);
@@ -4353,8 +4436,10 @@ static int bcm4377_resume(struct device *dev)
 	int ret;
 
 	ret = apple_radio_sleep_endpoint_resume(dev);
-	if (ret)
+	if (ret) {
+		bcm4377->d3hot_irq_blocked = false;
 		return ret;
+	}
 
 	windows_reset = bcm4377->windows_reset;
 	bcm4377->windows_reset = false;
@@ -4378,6 +4463,7 @@ static int bcm4377_resume(struct device *dev)
 		if (pm_dark_wake() && !apple_radio_sleep_owned(dev)) {
 			if (!bcm4377->dark_held) {
 				bcm4377->dark_held = true;
+				bcm4377->d3hot_irq_blocked = false;
 				bcm4377->quiesced = false;
 				bcm4377->hci_quiesced = false;
 				WRITE_ONCE(bcm4377->unquiesce_pending, false);
@@ -4436,6 +4522,7 @@ static int bcm4377_resume(struct device *dev)
 	}
 
 	if (!bcm4377_mmio_ready(pdev)) {
+		bcm4377->d3hot_irq_blocked = false;
 		bcm4377->quiesced = false;
 		bcm4377->hci_quiesced = false;
 		WRITE_ONCE(bcm4377->unquiesce_pending, false);
@@ -4445,6 +4532,23 @@ static int bcm4377_resume(struct device *dev)
 			"PCIe device absent or MMIO disabled on resume, skipping BAR0 access\n");
 		apple_radio_sleep_endpoint_resumed(dev, -ENODEV);
 		return -ENODEV;
+	}
+
+	if (bcm4377->d3hot_irq_blocked) {
+		bcm4377->d3hot_irq_blocked = false;
+		if (pdev->current_state != PCI_D0 || pdev->state_saved) {
+			bcm4377->quiesced = false;
+			bcm4377->hci_quiesced = false;
+			WRITE_ONCE(bcm4377->unquiesce_pending, false);
+			bcm4377_sleep_reset_state(bcm4377);
+			bcm4377->resume_powered = false;
+			dev_err(dev,
+				"PCIe device not in D0 with restored state on resume (state %d), skipping BAR0 access\n",
+				pdev->current_state);
+			apple_radio_sleep_endpoint_resumed(dev, -EIO);
+			return -EIO;
+		}
+		WRITE_ONCE(bcm4377->irq_blocked, false);
 	}
 
 	hci_req_sync_lock(bcm4377->hdev);
@@ -4494,8 +4598,10 @@ static int bcm4377_resume_noirq(struct device *dev)
 
 	if (pm_resume_via_firmware()) {
 		/* Keep pending MSIs out until normal resume verifies the ROM. */
-		if (!bcm4377->dma_window_base)
+		if (!bcm4377->dma_window_base) {
+			bcm4377->d3hot_irq_blocked = false;
 			WRITE_ONCE(bcm4377->irq_blocked, true);
+		}
 
 		if (apple_radio_sleep_owned(dev)) {
 			/*
@@ -4534,9 +4640,14 @@ static int bcm4377_resume_noirq(struct device *dev)
 	 * endpoints so bcm4377_resume() handles -ENODEV cleanly.
 	 */
 	ret = pci_read_config_dword(bcm4377->pdev, BCM4377_PCIECFG_BAR0_WINDOW1, &before);
-	if (ret || before == U32_MAX || before == bcm4377->hw->bar0_window1)
+	if (ret || before == U32_MAX) {
+		bcm4377->d3hot_irq_blocked = false;
+		return 0;
+	}
+	if (before == bcm4377->hw->bar0_window1)
 		return 0;
 
+	bcm4377->d3hot_irq_blocked = false;
 	WRITE_ONCE(bcm4377->irq_blocked, true);
 	ret = bcm4377_init_cfg(bcm4377);
 	if (!ret)
@@ -4566,6 +4677,7 @@ static int bcm4377_restore_noirq(struct device *dev)
 	 * the frozen image's rings do not match the controller and private BAR
 	 * windows may be unprogrammed until post-hibernation rebind.
 	 */
+	bcm4377->d3hot_irq_blocked = false;
 	WRITE_ONCE(bcm4377->irq_blocked, true);
 	return 0;
 }
@@ -4763,6 +4875,8 @@ static const struct bcm4377_hw bcm4377_hw_variants[] = {
 		.broken_codecs_v2_layout = true,
 		.supports_periph_sleep = true,
 		.pci_d3_sleep = true,
+		/* Verified on BCM4388: D3hot -> D0 resumes cleanly with open HCI rings. */
+		.s2idle_d3hot_open_rings = true,
 		.send_calibration = bcm4388_send_calibration,
 		.send_ptb = bcm4378_send_ptb,
 	},

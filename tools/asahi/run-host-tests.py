@@ -907,7 +907,11 @@ ASAHI_TESTS = {
                                    'rom-present-guard', 's2idle-window-reset',
                                    'high-window-rom-boot', 'high-window-live-keep',
                                    'high-window-rom-irq-guard', 'unquiesce-pending',
-                                   'deep-sleep-msi-wake'), out(), PASS),
+                                   'deep-sleep-msi-wake',
+                                   's2idle-d3hot-window-guard',
+                                   's2idle-d3hot-irq-guard',
+                                   's2idle-d3hot-pme-active',
+                                   's2idle-d3hot-err-check'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'bcm4377-suspend-notifier-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-quirk',), []),

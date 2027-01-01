@@ -31,6 +31,7 @@ struct bcm4377_data {
 	struct hardware *hw;
 	uint64_t dma_window_base;
 	bool irq_blocked;
+	bool d3hot_irq_blocked;
 	bool windows_reset;
 };
 static struct pci_dev pci;
@@ -85,6 +86,7 @@ static void fresh(void)
 	ignore_window = false;
 	data.dma_window_base = 0;
 	data.irq_blocked = false;
+	data.d3hot_irq_blocked = false;
 	data.windows_reset = false;
 	ops = writes = fail = 0;
 	memset(cfg, 0, sizeof(cfg));
@@ -120,17 +122,40 @@ int main(void)
 	assert(!bcm4377_resume_noirq(&dev));
 	assert(ops == 1 && !writes && !data.irq_blocked && !data.windows_reset);
 
+	/* Retained s2idle from direct D3hot keeps d3hot_irq_blocked until bcm4377_resume(). */
+	fresh();
+	physical = false;
+	data.irq_blocked = true;
+	data.d3hot_irq_blocked = true;
+	cfg[0x80 / 4] = hw.bar0_window1;
+	assert(!bcm4377_resume_noirq(&dev));
+	assert(ops == 1 && !writes && data.irq_blocked && data.d3hot_irq_blocked &&
+	       !data.windows_reset);
+
 	/* Absent PCIe endpoint on s2idle (0xffffffff or config read error): skip writes. */
 	fresh();
 	physical = false;
+	data.irq_blocked = true;
+	data.d3hot_irq_blocked = true;
 	cfg[0x80 / 4] = U32_MAX;
 	assert(!bcm4377_resume_noirq(&dev));
-	assert(ops == 1 && !writes && !data.irq_blocked && !data.windows_reset);
+	assert(ops == 1 && !writes && data.irq_blocked && !data.d3hot_irq_blocked &&
+	       !data.windows_reset);
 	fresh();
 	physical = false;
 	fail = 1;
 	assert(!bcm4377_resume_noirq(&dev));
 	assert(ops == 1 && !writes && !data.irq_blocked && !data.windows_reset);
+
+	/* Window reset from direct D3hot hands irq_blocked ownership to power-loss recovery. */
+	fresh();
+	owned = false;
+	physical = false;
+	data.irq_blocked = true;
+	data.d3hot_irq_blocked = true;
+	assert(!bcm4377_resume_noirq(&dev));
+	assert(data.irq_blocked && !data.d3hot_irq_blocked && data.windows_reset &&
+	       ops == count);
 
 	/* s2idle that reset the radio (BAR0_WINDOW1 == 0): restore windows and arm ROM check. */
 	fresh();

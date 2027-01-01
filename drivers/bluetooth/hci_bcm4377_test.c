@@ -245,6 +245,7 @@ static void bcm4377_fixup_codecs_v2_ignored_test(struct kunit *test)
 struct bcm4377_kunit_cfg {
 	u32 regs[64];
 	bool absent;
+	int ro_offset;
 };
 
 static int bcm4377_kunit_cfg_read(struct pci_bus *bus, unsigned int devfn,
@@ -278,6 +279,8 @@ static int bcm4377_kunit_cfg_write(struct pci_bus *bus, unsigned int devfn,
 	if (where < 0 || where + size > sizeof(cfg->regs))
 		return PCIBIOS_BAD_REGISTER_NUMBER;
 	if (cfg->absent)
+		return PCIBIOS_SUCCESSFUL;
+	if (cfg->ro_offset && where == cfg->ro_offset)
 		return PCIBIOS_SUCCESSFUL;
 	if (size == 4) {
 		cfg->regs[where / 4] = val;
@@ -2318,6 +2321,340 @@ static void bcm4377_init_cfg_absent_device_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, bcm4377_init_cfg(ctx->bcm4377), -ENODEV);
 }
 
+/*
+ * Keeping the PCI function in D0 with an armed wake IRQ across s2idle only
+ * makes sense when Bluetooth is powered on and hci_suspend_dev() actually
+ * armed BR/EDR page scan or LE passive scan for a wake-allowed peer.
+ * Otherwise bcm4377_may_wakeup() must return false so the driver quiesces the
+ * firmware and lets the PCI core put the function into D3hot.
+ */
+static void bcm4377_may_wakeup_requires_wake_source_test(struct kunit *test)
+{
+#if IS_ENABLED(CONFIG_PM_SLEEP) && IS_ENABLED(CONFIG_SUSPEND)
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct pci_dev *pdev = ctx->pdev;
+	struct wakeup_source ws = {};
+	struct bcm4377_hw hw = {};
+	struct hci_dev *hdev;
+	suspend_state_t saved_state = pm_suspend_target_state;
+
+	hdev = kunit_kzalloc(test, sizeof(*hdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdev);
+	bcm4377->hdev = hdev;
+	bcm4377->hw = &hw;
+	pci_set_drvdata(pdev, bcm4377);
+
+	pdev->dev.power.can_wakeup = true;
+	pdev->dev.power.wakeup = &ws;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+
+	/* Powered off: must quiesce to D3hot on all chips, not stay in D0. */
+	KUNIT_EXPECT_FALSE(test, bcm4377_may_wakeup(&pdev->dev));
+
+	/*
+	 * Chips without s2idle_d3hot_open_rings (e.g. BCM4378) keep D0 when
+	 * powered on to avoid open-ring D3hot -> D0 resume timeouts.
+	 */
+	set_bit(HCI_UP, &hdev->flags);
+	hdev->suspended = true;
+	hdev->suspend_state = BT_SUSPEND_CONFIGURE_WAKE;
+	KUNIT_EXPECT_TRUE(test, bcm4377_may_wakeup(&pdev->dev));
+
+	/* Chips with s2idle_d3hot_open_rings (BCM4388) require an armed wake scan. */
+	hw.s2idle_d3hot_open_rings = true;
+	hdev->suspended = false;
+	KUNIT_EXPECT_FALSE(test, bcm4377_may_wakeup(&pdev->dev));
+
+	/* Suspended with disconnect-only state (not CONFIGURE_WAKE). */
+	hdev->suspended = true;
+	hdev->suspend_state = BT_SUSPEND_DISCONNECT;
+	set_bit(HCI_PSCAN, &hdev->flags);
+	KUNIT_EXPECT_FALSE(test, bcm4377_may_wakeup(&pdev->dev));
+
+	/* Suspended with CONFIGURE_WAKE but zero wake-allowed peers (no scan). */
+	clear_bit(HCI_PSCAN, &hdev->flags);
+	hdev->suspend_state = BT_SUSPEND_CONFIGURE_WAKE;
+	KUNIT_EXPECT_FALSE(test, bcm4377_may_wakeup(&pdev->dev));
+
+	/* Wake-allowed BR/EDR peer armed page scan: keep D0 wakeup. */
+	set_bit(HCI_PSCAN, &hdev->flags);
+	KUNIT_EXPECT_TRUE(test, bcm4377_may_wakeup(&pdev->dev));
+
+	/* Wake-allowed LE peer armed passive scan: keep D0 wakeup. */
+	clear_bit(HCI_PSCAN, &hdev->flags);
+	hci_dev_set_flag(hdev, HCI_LE_SCAN);
+	KUNIT_EXPECT_TRUE(test, bcm4377_may_wakeup(&pdev->dev));
+
+	/* Non-s2idle (deep sleep): must quiesce even with scan armed. */
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_FALSE(test, bcm4377_may_wakeup(&pdev->dev));
+
+	/* Wakeup disabled on PCI device: must quiesce in s2idle. */
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	pdev->dev.power.wakeup = NULL;
+	KUNIT_EXPECT_FALSE(test, bcm4377_may_wakeup(&pdev->dev));
+
+	pdev->dev.power.can_wakeup = false;
+	pm_suspend_target_state = saved_state;
+#else
+	kunit_skip(test, "requires CONFIG_PM_SLEEP and CONFIG_SUSPEND");
+#endif
+}
+
+static void bcm4377_kunit_noop_work(struct work_struct *work)
+{
+}
+
+/*
+ * When s2idle suspends without an armed Bluetooth wake source on a low-window
+ * pci_d3_sleep chip (BCM4388), __bcm4377_suspend() must quiesce BAR0, fence
+ * live IRQs before leaving D0, save PCI state, explicitly clear PME_ENABLE
+ * (even when wakeup_prepared is false), and enter D3hot even when
+ * device_may_wakeup() is true and pme_support lacks D3hot. Resume clears
+ * irq_blocked once back in D0 with restored PCI state.
+ */
+static void bcm4377_s2idle_no_wake_enters_d3hot_test(struct kunit *test)
+{
+#if IS_ENABLED(CONFIG_PM_SLEEP) && IS_ENABLED(CONFIG_SUSPEND)
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct pci_dev *pdev = ctx->pdev;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, bcm4377);
+	struct wakeup_source ws = {};
+	struct hci_dev *hdev;
+	suspend_state_t saved_state = pm_suspend_target_state;
+	const int pm_cap = 0x40;
+	u32 pmcsr;
+
+	hdev = kunit_kzalloc(test, sizeof(*hdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdev);
+	mutex_init(&hdev->req_lock);
+	INIT_WORK(&hdev->power_on, bcm4377_kunit_noop_work);
+	INIT_DELAYED_WORK(&hdev->power_off, bcm4377_kunit_noop_work);
+	INIT_WORK(&bcm4377->power_lost_work, bcm4377_kunit_noop_work);
+	INIT_DELAYED_WORK(&bcm4377->setup_retry_work, bcm4377_kunit_noop_work);
+	spin_lock_init(&bcm4377->resume_lock);
+	bcm4377->hdev = hdev;
+
+	pdev->pm_cap = pm_cap;
+	pdev->current_state = PCI_D0;
+	/* Advertise PME only from D0 (not D3hot) so D3hot is not gated on pme_support. */
+	pdev->pme_support = PCI_PM_CAP_PME_D0 >> PCI_PM_CAP_PME_SHIFT;
+	pdev->wakeup_prepared = true;
+	pdev->d3hot_delay = 0;
+	cfg->regs[pm_cap / 4] = PCI_CAP_ID_PM;
+	cfg->regs[(pm_cap + PCI_PM_CTRL) / 4] = PCI_PM_CTRL_PME_ENABLE | PCI_D0;
+
+	pdev->dev.power.can_wakeup = true;
+	pdev->dev.power.wakeup = &ws;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+
+	KUNIT_ASSERT_EQ(test, bcm4377_suspend(&pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_FALSE(test, bcm4377->wake_armed);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_TRUE(test, bcm4377->d3hot_irq_blocked);
+	KUNIT_EXPECT_TRUE(test, pdev->state_saved);
+	KUNIT_EXPECT_FALSE(test, pdev->wakeup_prepared);
+	KUNIT_EXPECT_EQ(test, pdev->current_state, PCI_D3hot);
+	pmcsr = cfg->regs[(pm_cap + PCI_PM_CTRL) / 4];
+	KUNIT_EXPECT_EQ(test, pmcsr & PCI_PM_CTRL_PME_ENABLE, 0U);
+	KUNIT_EXPECT_EQ(test, pmcsr & PCI_PM_CTRL_STATE_MASK, (u32)PCI_D3hot);
+
+	/* Live MSI arriving while in D3hot must exit before touching MMIO. */
+	KUNIT_EXPECT_EQ(test, bcm4377_irq(0, bcm4377), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, atomic_read(&bcm4377->irq_count), 0);
+
+	/* Simulate PCI core resume back to D0 and verify driver resume clears irq_blocked. */
+	KUNIT_ASSERT_EQ(test, pci_set_power_state(pdev, PCI_D0), 0);
+	pci_restore_state(pdev);
+	KUNIT_ASSERT_EQ(test, bcm4377_resume(&pdev->dev), 0);
+	KUNIT_EXPECT_FALSE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_FALSE(test, bcm4377->d3hot_irq_blocked);
+	KUNIT_EXPECT_EQ(test, pdev->current_state, PCI_D0);
+
+	/*
+	 * With wakeup_prepared == false, pci_enable_wake(..., false) is a
+	 * no-op: pci_pme_active(pdev, false) must still clear PME_ENABLE.
+	 */
+	pdev->wakeup_prepared = false;
+	cfg->regs[(pm_cap + PCI_PM_CTRL) / 4] = PCI_PM_CTRL_PME_ENABLE | PCI_D0;
+	KUNIT_ASSERT_EQ(test, bcm4377_suspend(&pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, pdev->current_state, PCI_D3hot);
+	pmcsr = cfg->regs[(pm_cap + PCI_PM_CTRL) / 4];
+	KUNIT_EXPECT_EQ(test, pmcsr & PCI_PM_CTRL_PME_ENABLE, 0U);
+	KUNIT_EXPECT_EQ(test, pmcsr & PCI_PM_CTRL_STATE_MASK, (u32)PCI_D3hot);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->irq_blocked));
+
+	KUNIT_ASSERT_EQ(test, pci_set_power_state(pdev, PCI_D0), 0);
+	pci_restore_state(pdev);
+	KUNIT_ASSERT_EQ(test, bcm4377_resume(&pdev->dev), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_FALSE(test, bcm4377->d3hot_irq_blocked);
+
+	pdev->dev.power.can_wakeup = false;
+	pm_suspend_target_state = saved_state;
+#else
+	kunit_skip(test, "requires CONFIG_PM_SLEEP and CONFIG_SUSPEND");
+#endif
+}
+
+/*
+ * Direct s2idle D3hot entry must exclude high-window radios and non-pci_d3_sleep
+ * chips, roll back cleanly (without leaking irq_blocked) when D3hot transition
+ * fails and D0 recovery succeeds, keep irq_blocked set when D0 recovery fails or
+ * resume finds the device still out of D0, and yield irq_blocked ownership on
+ * window-reset or hibernation restore paths.
+ */
+static void bcm4377_s2idle_d3hot_guards_and_rollback_test(struct kunit *test)
+{
+#if IS_ENABLED(CONFIG_PM_SLEEP) && IS_ENABLED(CONFIG_SUSPEND)
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct pci_dev *pdev = ctx->pdev;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, bcm4377);
+	struct wakeup_source ws = {};
+	suspend_state_t saved_state = pm_suspend_target_state;
+	const int pm_cap = 0x40;
+
+	bcm4377_test_attach_hci(test, bcm4377);
+	INIT_WORK(&bcm4377->resume_work, bcm4377_kunit_noop_work);
+	INIT_WORK(&bcm4377->power_lost_work, bcm4377_kunit_noop_work);
+	INIT_DELAYED_WORK(&bcm4377->setup_retry_work, bcm4377_kunit_noop_work);
+	spin_lock_init(&bcm4377->resume_lock);
+
+	pdev->pm_cap = pm_cap;
+	pdev->current_state = PCI_D0;
+	pdev->pme_support = PCI_PM_CAP_PME_D0 >> PCI_PM_CAP_PME_SHIFT;
+	pdev->d3hot_delay = 0;
+	cfg->regs[pm_cap / 4] = PCI_CAP_ID_PM;
+	cfg->regs[(pm_cap + PCI_PM_CTRL) / 4] = PCI_D0;
+	pdev->dev.power.can_wakeup = true;
+	pdev->dev.power.wakeup = &ws;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+
+	/* High-window BCM4388 must not enter direct D3hot in __bcm4377_suspend(). */
+	bcm4377->dma_window_base = 1ULL << 40;
+	KUNIT_ASSERT_EQ(test, bcm4377_suspend(&pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_FALSE(test, pdev->state_saved);
+	KUNIT_EXPECT_EQ(test, pdev->current_state, PCI_D0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_FALSE(test, bcm4377->d3hot_irq_blocked);
+	KUNIT_ASSERT_EQ(test, bcm4377_resume(&pdev->dev), 0);
+	bcm4377->dma_window_base = 0;
+
+	/* Chips without pci_d3_sleep (BCM4377) skip direct D3hot in __bcm4377_suspend(). */
+	bcm4377->hw = &bcm4377_hw_variants[BCM4377];
+	KUNIT_ASSERT_EQ(test, bcm4377_suspend(&pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_FALSE(test, pdev->state_saved);
+	KUNIT_EXPECT_EQ(test, pdev->current_state, PCI_D0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_FALSE(test, bcm4377->d3hot_irq_blocked);
+	KUNIT_ASSERT_EQ(test, bcm4377_resume(&pdev->dev), 0);
+
+	/*
+	 * BCM4378 (pci_d3_sleep=true, s2idle_d3hot_open_rings=false):
+	 * powered off enters direct D3hot, while powered on with wakeup
+	 * disabled skips direct D3hot to avoid open-ring resume timeouts.
+	 */
+	bcm4377->hw = &bcm4377_hw_variants[BCM4378];
+	KUNIT_ASSERT_EQ(test, bcm4377_suspend(&pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_TRUE(test, pdev->state_saved);
+	KUNIT_EXPECT_EQ(test, pdev->current_state, PCI_D3hot);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_TRUE(test, bcm4377->d3hot_irq_blocked);
+	KUNIT_ASSERT_EQ(test, pci_set_power_state(pdev, PCI_D0), 0);
+	pci_restore_state(pdev);
+	KUNIT_ASSERT_EQ(test, bcm4377_resume(&pdev->dev), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_FALSE(test, bcm4377->d3hot_irq_blocked);
+
+	set_bit(HCI_UP, &bcm4377->hdev->flags);
+	pdev->dev.power.wakeup = NULL;
+	KUNIT_ASSERT_EQ(test, bcm4377_suspend(&pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_FALSE(test, pdev->state_saved);
+	KUNIT_EXPECT_EQ(test, pdev->current_state, PCI_D0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_FALSE(test, bcm4377->d3hot_irq_blocked);
+	KUNIT_ASSERT_EQ(test, bcm4377_resume(&pdev->dev), 0);
+	clear_bit(HCI_UP, &bcm4377->hdev->flags);
+	pdev->dev.power.wakeup = &ws;
+	bcm4377->hw = &bcm4377_hw_variants[BCM4388];
+
+	/*
+	 * D3hot transition failure (!pm_cap -> -EIO while still in D0) rolls
+	 * back PCI state, quiesce, and irq_blocked cleanly.
+	 */
+	pdev->pm_cap = 0;
+	KUNIT_EXPECT_EQ(test, bcm4377_suspend(&pdev->dev), -EIO);
+	KUNIT_EXPECT_FALSE(test, pdev->state_saved);
+	KUNIT_EXPECT_EQ(test, pdev->current_state, PCI_D0);
+	KUNIT_EXPECT_FALSE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_FALSE(test, bcm4377->d3hot_irq_blocked);
+
+	/*
+	 * D3hot transition failure with inaccessible PMCSR (0xffff -> D3cold,
+	 * D0 recovery fails) must keep irq_blocked set and clear state_saved.
+	 */
+	pdev->pm_cap = pm_cap;
+	cfg->regs[(pm_cap + PCI_PM_CTRL) / 4] = 0xffff;
+	cfg->ro_offset = pm_cap + PCI_PM_CTRL;
+	KUNIT_EXPECT_EQ(test, bcm4377_suspend(&pdev->dev), -EIO);
+	KUNIT_EXPECT_FALSE(test, pdev->state_saved);
+	KUNIT_EXPECT_FALSE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_FALSE(test, bcm4377->d3hot_irq_blocked);
+	cfg->ro_offset = 0;
+
+	/* Resume while still in D3hot must refuse BAR0 access and keep irq_blocked set. */
+	WRITE_ONCE(bcm4377->irq_blocked, false);
+	pdev->current_state = PCI_D0;
+	cfg->regs[(pm_cap + PCI_PM_CTRL) / 4] = PCI_D0;
+	KUNIT_ASSERT_EQ(test, bcm4377_suspend(&pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_TRUE(test, bcm4377->d3hot_irq_blocked);
+	KUNIT_EXPECT_EQ(test, bcm4377_resume(&pdev->dev), -EIO);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_FALSE(test, bcm4377->d3hot_irq_blocked);
+
+	/* Window reset in resume_noirq takes ownership of irq_blocked for power_lost_work. */
+	WRITE_ONCE(bcm4377->irq_blocked, false);
+	KUNIT_ASSERT_EQ(test, pci_set_power_state(pdev, PCI_D0), 0);
+	pci_restore_state(pdev);
+	KUNIT_ASSERT_EQ(test, bcm4377_suspend(&pdev->dev), 0);
+	KUNIT_ASSERT_EQ(test, pci_set_power_state(pdev, PCI_D0), 0);
+	pci_restore_state(pdev);
+	cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW1 / 4] = 0;
+	KUNIT_ASSERT_EQ(test, bcm4377_resume_noirq(&pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->windows_reset);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_FALSE(test, bcm4377->d3hot_irq_blocked);
+	KUNIT_ASSERT_EQ(test, bcm4377_resume(&pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->irq_blocked));
+	cancel_work_sync(&bcm4377->power_lost_work);
+
+	/* Hibernation restore_noirq keeps irq_blocked set and clears d3hot ownership. */
+	WRITE_ONCE(bcm4377->irq_blocked, false);
+	KUNIT_ASSERT_EQ(test, bcm4377_suspend(&pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->d3hot_irq_blocked);
+	KUNIT_ASSERT_EQ(test, bcm4377_restore_noirq(&pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_FALSE(test, bcm4377->d3hot_irq_blocked);
+
+	pdev->dev.power.can_wakeup = false;
+	pm_suspend_target_state = saved_state;
+#else
+	kunit_skip(test, "requires CONFIG_PM_SLEEP and CONFIG_SUSPEND");
+#endif
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -2360,6 +2697,9 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_runtime_pm_and_suspend_interaction_test),
 	KUNIT_CASE(bcm4377_bcm4378_runtime_pm_test),
 	KUNIT_CASE(bcm4377_bcm4387_runtime_pm_test),
+	KUNIT_CASE(bcm4377_may_wakeup_requires_wake_source_test),
+	KUNIT_CASE(bcm4377_s2idle_no_wake_enters_d3hot_test),
+	KUNIT_CASE(bcm4377_s2idle_d3hot_guards_and_rollback_test),
 	{}
 };
 
