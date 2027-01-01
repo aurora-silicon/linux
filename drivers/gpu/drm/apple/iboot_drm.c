@@ -685,6 +685,7 @@ out:
 
 #define IBOOT_HDMI_REPROBE_DELAY	(2 * HZ)
 #define IBOOT_HDMI_REPROBE_MAX		5
+#define IBOOT_OFF_RETRY_MS		250
 /* DisplayPort: HPD low for up to 2 ms is IRQ_HPD */
 #define IBOOT_IRQ_HPD_MAX_US		2000
 
@@ -841,6 +842,17 @@ static bool iboot_retry_edid(struct dcp_iboot *ib)
 	ib->sink_next = next;
 	iboot_schedule_reprobe(ib, poll);
 	return true;
+}
+
+/* Unlike a reprobe, never move a look at the port that is already due. */
+static void iboot_schedule_off_retry(struct dcp_iboot *ib)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(iboot_schedule_off_retry, ib);
+#endif
+	if (READ_ONCE(ib->ready))
+		queue_delayed_work(system_freezable_wq, &ib->hpd_work,
+				   msecs_to_jiffies(IBOOT_OFF_RETRY_MS));
 }
 
 static void iboot_hdmi_mark_reprobe(struct dcp_iboot *ib)
@@ -1954,6 +1966,7 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 	if (!t || !c || (hdr && !iboot_hdr_link(ib, &new->mode, t)))
 		goto out;
 	ib->enabled = true;
+	ib->off_retry = false;
 	/* The link still trains: detect sets this mode once the sink is there. */
 	if (ib->sink_wait) {
 		ib->cur_mode = *t;
@@ -1982,8 +1995,8 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 			goto out;
 		}
 		ib->powered = true;
-		ib->restore_hbr3 = false;
 	}
+	ib->restore_hbr3 = false;
 	if (hdr)
 		memcpy(&ib->hdr_metadata, conn->hdr_output_metadata->data,
 		       sizeof(ib->hdr_metadata));
@@ -2069,7 +2082,7 @@ static void iboot_power_off_locked(struct dcp_iboot *ib)
 
 static void iboot_display_off(struct dcp_iboot *ib)
 {
-	int ret;
+	bool retry = false;
 
 	mutex_lock(&ib->lock);
 	ib->enabled = false;
@@ -2080,17 +2093,56 @@ static void iboot_display_off(struct dcp_iboot *ib)
 				   t8152_mode_rate(&ib->disp) == DP_LINK_BW_8_1;
 		if (ib->hdr_active)
 			dcp_hdr_infoframe_stop(ib->dcp, true);
-		ret = iboot_wait_audio_idle(ib->dcp);
-		if (ret) {
+		if (iboot_wait_audio_idle(ib->dcp)) {
+			/*
+			 * A program still plays. It closes its stream once the
+			 * audio service is gone, below; hpd_work switches off
+			 * then. restore_hbr3 stays for that.
+			 */
 			ib->mode_set = false;
-			ib->restore_hbr3 = false;
-			dev_err(ib->dcp->dev, "set_power off failed: %d\n", ret);
+			retry = true;
 		} else {
 			iboot_power_off_locked(ib);
 		}
 	}
+	ib->off_retry = retry;
 	mutex_unlock(&ib->lock);
 	iboot_av_disconnect(ib->dcp);
+	if (retry)
+		iboot_schedule_off_retry(ib);
+}
+
+/* The power-off that iboot_display_off() had to leave out. */
+static void iboot_retry_power_off(struct dcp_iboot *ib)
+{
+	bool again = false;
+
+	if (!READ_ONCE(ib->off_retry))
+		return;
+	/*
+	 * A commit that switches the screen on was checked against the live
+	 * link, maybe at a rate only this link has. Don't take it away between
+	 * that check and atomic_enable: once the CRTC's lock is free, the new
+	 * state is in place.
+	 */
+	drm_modeset_lock(&ib->crtc.mutex, NULL);
+	mutex_lock(&ib->lock);
+	if (ib->off_retry) {
+		if (ib->crtc.state->active || !ib->powered || ib->dp_release_pending) {
+			/* On again, off already, or detect() releases the link. */
+			ib->off_retry = false;
+		} else if (ib->sink_wait || dcp_iboot_audio_dma_busy(ib->dcp)) {
+			/* A new sink is being read, or the DMA still runs. */
+			again = true;
+		} else {
+			ib->off_retry = false;
+			iboot_power_off_locked(ib);
+		}
+	}
+	mutex_unlock(&ib->lock);
+	drm_modeset_unlock(&ib->crtc.mutex);
+	if (again)
+		iboot_schedule_off_retry(ib);
 }
 
 static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -2319,6 +2371,8 @@ static void iboot_hpd_work(struct work_struct *work)
 		drm_kms_helper_connector_hotplug_event(&ib->connector);
 	}
 	drm_helper_hpd_irq_event(&ib->drm);
+	/* After detection: an unplug powers the pipe off in its own order. */
+	iboot_retry_power_off(ib);
 	/*
 	 * USB-C changes come from the ports' display switches. Look at the HDMI
 	 * port while this DCP can take it: that also depends on the other DCPs.

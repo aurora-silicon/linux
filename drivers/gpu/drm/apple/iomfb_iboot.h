@@ -129,6 +129,8 @@ struct dcp_iboot {
 	bool audio_closed;
 	/* A USB-C link still owned by firmware until audio DMA suspends. */
 	bool dp_release_pending;
+	/* The display is off, but a busy audio DMA kept the pipe powered. */
+	bool off_retry;
 	/* USB-C: connect the sink anew when it stopped answering */
 	bool relink_pending;
 	struct work_struct relink_work;
