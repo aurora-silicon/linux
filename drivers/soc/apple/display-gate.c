@@ -2165,8 +2165,19 @@ static void __init gate_describe(void)
  * 14.7.0 firmware: they are enabled exactly when dcpext is and the internal
  * DCP runs that firmware, and must be disabled until then.
  */
-/* The changeset that enabled the dcpext; only the KUnit test reverts it. */
+/* The changesets that enabled the dcpexts; only the KUnit test reverts them. */
+#define GATE_T8122_MAX_DCPEXT	4
 static struct of_changeset *gate_t8122_dcpext_cs __initdata;
+static struct of_changeset *gate_t8122_extra_cs[GATE_T8122_MAX_DCPEXT - 1] __initdata;
+static unsigned int gate_t8122_extra_ncs __initdata;
+
+static void __init gate_t8122_record_cs(struct of_changeset *cs)
+{
+	if (!gate_t8122_dcpext_cs)
+		gate_t8122_dcpext_cs = cs;
+	else if (gate_t8122_extra_ncs < ARRAY_SIZE(gate_t8122_extra_cs))
+		gate_t8122_extra_cs[gate_t8122_extra_ncs++] = cs;
+}
 
 /* The most display crossbars a dcpext's routes switch (2 on T8122, up to 4 on T6031). */
 #define GATE_T8122_XBARS	4
@@ -2346,43 +2357,52 @@ static const char *__init gate_t8122_dcp_routes_bad(struct device_node *dcp,
 }
 
 /*
- * The J516c HDMI tree lists four direct outputs followed by the two
- * Thunderbolt DP IN outputs of each Type-C crossbar. Only the direct
- * outputs own power states. Check each extra selector against its named
- * provider before allowing the gate to enable the four physical switches.
+ * T6031 external pipes list their direct outputs (three Type-C crossbars on
+ * dcpext1..3, or dp-xbar plus the three Type-C crossbars on the HDMI hybrid
+ * dcpext0) followed by the two Thunderbolt DP IN outputs of each Type-C
+ * crossbar. Only the direct outputs own power states. Check each extra
+ * selector against its named provider before allowing the gate to enable the
+ * physical switches.
  */
 static __always_inline bool gate_t6031_dpin_valid(struct device_node *np,
-						  struct device_node *const *xbar)
+						  struct device_node *const *xbar,
+						  int direct)
 {
 	struct of_phandle_args args;
+	int base = direct - 3;
 	char name[24];
 	int port, pin, index;
 	bool valid;
 
+	if (base && of_property_match_string(np, "mux-control-names", "dp-xbar") != 0)
+		return false;
+
 	for (port = 0; port < 3; port++) {
 		snprintf(name, sizeof(name), "typec%d", port);
 		index = of_property_match_string(np, "mux-control-names", name);
-		if (index != port + 1 || gate_node_in(xbar, index, xbar[index]))
+		if (index != base + port || gate_node_in(xbar, index, xbar[index]))
 			return false;
 
 		for (pin = 0; pin < 2; pin++) {
 			snprintf(name, sizeof(name), "typec%d-dpin%d", port, pin);
 			index = of_property_match_string(np, "mux-control-names", name);
-			if (index != 4 + 2 * port + pin ||
+			if (index != direct + 2 * port + pin ||
 			    of_parse_phandle_with_args(np, "mux-controls", "#mux-control-cells",
 						       index, &args))
 				return false;
-			valid = args.np == xbar[port + 1] && args.args_count == 1 &&
+			valid = args.np == xbar[base + port] && args.args_count == 1 &&
 				args.args[0] == pin + 1;
 			of_node_put(args.np);
 			if (!valid)
 				return false;
 		}
 	}
-	return of_property_match_string(np, "mux-control-names", "dp-xbar") == 0;
+	return true;
 }
 
-static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_node *dcp)
+static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_node *dcp,
+					 struct device_node **admitted_xbars,
+					 int *nadmitted_xbars)
 {
 	struct device_node *dcp_routes = NULL;
 	struct device_node *dart = NULL, *mbox = NULL, *piodma = NULL;
@@ -2398,7 +2418,7 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 	bool has_dpin;
 	const char *ready_prop = is_t6031 ? "apple,t6031-dcpext-firmware-ready"
 					  : "apple,t8122-dcpext-firmware-ready";
-	int share_dart, ret, i, nxbar = 0;
+	int share_dart, ret, i, nxbar = 0, ext_idx = 0;
 	u32 ready;
 
 	if (!gate_disabled(np)) {
@@ -2439,9 +2459,9 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 		goto put;
 	}
 	ret = of_count_phandle_with_args(np, "mux-controls", "#mux-control-cells");
-	has_dpin = is_t6031 && ret == 10;
+	has_dpin = is_t6031 && (ret == 9 || ret == 10);
 	if (has_dpin)
-		ret = 4;
+		ret -= 6;
 	if (ret != -ENOENT && (ret < 0 || ret > GATE_T8122_XBARS)) {
 		gate_ext_refuse(np, "its display crossbars are not described");
 		goto put;
@@ -2453,28 +2473,35 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 		xbar[i] = args.np;
 		if (args.args_count != 1 || args.args[0] ||
 		    !of_device_is_compatible(xbar[i], "apple,t6020-display-crossbar") ||
-		    !gate_disabled(xbar[i]))
+		    (!gate_disabled(xbar[i]) &&
+		     !gate_node_in(admitted_xbars, *nadmitted_xbars, xbar[i])))
 			break;
 		common[i] = gate_t8122_atc_common(xbar[i]);
 		if (!common[i])
 			break;
 	}
-	if (i < ret || (has_dpin && !gate_t6031_dpin_valid(np, xbar))) {
+	if (i < ret || (has_dpin && !gate_t6031_dpin_valid(np, xbar, ret))) {
 		gate_ext_refuse(np,
 				"a display crossbar or its ATC power state is not described, or the crossbar is not disabled");
 		goto put;
 	}
 	ps = of_parse_phandle(np, "power-domains", 0);
 	if (is_t6031) {
+		char want_cpu[16];
+
 		if (!ps || !of_device_is_compatible(ps, gate_soc->pwrstate_compat) ||
 		    of_property_read_string(ps, "label", &label) ||
-		    strcmp(label, "dispext0_fe")) {
-			gate_ext_refuse(np, "its power state is not dispext0_fe");
+		    strncmp(label, "dispext", 7) ||
+		    label[7] < '0' || label[7] > '3' ||
+		    strcmp(label + 8, "_fe")) {
+			gate_ext_refuse(np, "its power state is not dispext0..3_fe");
 			goto put;
 		}
+		ext_idx = label[7] - '0';
+		snprintf(want_cpu, sizeof(want_cpu), "dispext%d_cpu", ext_idx);
 		ps_cpu = gate_ps_parent(ps);
-		if (!gate_ps_is(ps_cpu, "dispext0_cpu")) {
-			gate_ext_refuse(np, "its parent power state is not dispext0_cpu");
+		if (!gate_ps_is(ps_cpu, want_cpu)) {
+			gate_ext_refuse(np, "its parent power state is not its dispext_cpu");
 			goto put;
 		}
 	} else if (!ps || !of_device_is_compatible(ps, gate_soc->pwrstate_compat) ||
@@ -2490,9 +2517,21 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 	 * It is the device tree's own entry, which the dcpext names in
 	 * apple,pmp-report, and nothing requests it yet.
 	 */
-	entry = gate_reuse.report && gate_soc->dispext_entry ?
-		(is_t6031 ? gate_report_entry_any(gate_reuse.report, gate_soc->dispext_entry)
-			  : gate_report_entry(gate_reuse.report, gate_soc->dispext_entry)) : NULL;
+	if (gate_reuse.report && gate_soc->dispext_entry) {
+		if (is_t6031) {
+			char want_entry[16];
+			const char *entry_name = gate_soc->dispext_entry;
+
+			if (ext_idx > 0) {
+				snprintf(want_entry, sizeof(want_entry), "report@%x",
+					 0x11 + ext_idx);
+				entry_name = want_entry;
+			}
+			entry = gate_report_entry_any(gate_reuse.report, entry_name);
+		} else {
+			entry = gate_report_entry(gate_reuse.report, gate_soc->dispext_entry);
+		}
+	}
 	link = of_parse_phandle(np, "apple,pmp-report", 0);
 	of_node_put(link);
 	if (!entry || !entry->phandle || link != entry ||
@@ -2553,7 +2592,7 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 	 * ps_atcN_common on.
 	 */
 	for (i = 0; i < nxbar && !ret; i++) {
-		if (!gate_node_in(xbar, i, xbar[i]))
+		if (gate_disabled(xbar[i]) && !gate_node_in(xbar, i, xbar[i]))
 			ret = of_changeset_update_prop_string(cs, xbar[i], "status", "okay");
 		if (!ret && !gate_node_in(common, i, common[i]) &&
 		    !of_device_is_compatible(xbar[i], "apple,t8122-display-crossbar") &&
@@ -2587,7 +2626,12 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 		gate_ext_refuse(np, "the gate could not enable it");
 		goto put;
 	}
-	gate_t8122_dcpext_cs = cs;
+	gate_t8122_record_cs(cs);
+	for (i = 0; i < nxbar; i++) {
+		if (!gate_node_in(admitted_xbars, *nadmitted_xbars, xbar[i]) &&
+		    *nadmitted_xbars < GATE_T8122_XBARS)
+			admitted_xbars[(*nadmitted_xbars)++] = xbar[i];
+	}
 	gate_info("enabled %pOF with its Type-C routes, DARTs, mailbox, %d display crossbar(s), display DART %pOF %s the display subsystem, CPU power floor and PMP DISPEXT request; started by the display driver\n",
 		  np, nxbar, disp_dart, share_dart ? "in" : "kept out of");
 	if (dcp_routes)
@@ -2614,6 +2658,8 @@ static void __init gate_t8122_dcpext(struct device_node *dcp, bool display_drive
 {
 	const char *compat = gate_soc == &gate_t6031 ? "apple,t6031-dcpext"
 						     : "apple,t8122-dcpext";
+	struct device_node *admitted_xbars[GATE_T8122_XBARS] = {};
+	int nadmitted_xbars = 0;
 	struct device_node *np;
 
 	for_each_compatible_node(np, NULL, compat) {
@@ -2629,7 +2675,7 @@ static void __init gate_t8122_dcpext(struct device_node *dcp, bool display_drive
 		else if (IS_ENABLED(CONFIG_VIDEO) && video_firmware_drivers_only())
 			gate_ext_refuse(np, "nomodeset is on the command line");
 		else
-			gate_t8122_dcpext_one(np, dcp);
+			gate_t8122_dcpext_one(np, dcp, admitted_xbars, &nadmitted_xbars);
 	}
 }
 

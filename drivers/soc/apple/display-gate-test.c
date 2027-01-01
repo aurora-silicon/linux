@@ -460,6 +460,7 @@ static int __init gt_init(struct kunit *test, const struct gt_soc *s)
 	gate_pmp_ovcs = 0;
 	gate_pmp_reused = false;
 	gate_t8122_dcpext_cs = NULL;
+	gate_t8122_extra_ncs = 0;
 	if (gt_live_soc)
 		kunit_skip(test, "the booted device tree has its own /soc");
 	return 0;
@@ -489,7 +490,14 @@ static void __init gt_exit(struct kunit *test)
 {
 	struct gate_test *t = test->priv;
 
-	/* The T8122 dcpext's changes build on the display's: reverted first. */
+	/* The T8122/T6031 dcpexts' changes build on the display's: reverted first. */
+	while (gate_t8122_extra_ncs) {
+		struct of_changeset *cs = gate_t8122_extra_cs[--gate_t8122_extra_ncs];
+
+		of_changeset_revert(cs);
+		gate_cs_free(cs);
+		gate_t8122_extra_cs[gate_t8122_extra_ncs] = NULL;
+	}
 	if (gate_t8122_dcpext_cs) {
 		of_changeset_revert(gate_t8122_dcpext_cs);
 		gate_cs_free(gate_t8122_dcpext_cs);
@@ -773,6 +781,173 @@ static void __init gate_t6031_ext_cpu_before_fe(struct kunit *test)
 static void __init gate_t6031_enabled_again(struct kunit *test)
 {
 	gate_t6031_default_on(test);
+}
+
+#define GT_T6031_DCPEXT0	"/soc/dcp@306c00000"
+#define GT_T6031_DCPEXT0_DART	"/soc/iommu@30530c000"
+#define GT_T6031_DISPEXT0_DART	"/soc/iommu@305304000"
+#define GT_T6031_DCPEXT0_MBOX	"/soc/mailbox@306c08000"
+#define GT_T6031_DCPEXT0_ENTRY	"/soc/pmp_report@2903c0000/report@11"
+
+#define GT_T6031_DCPEXT1	"/soc/dcp@44ac00000"
+#define GT_T6031_DCPEXT1_DART	"/soc/iommu@44930c000"
+#define GT_T6031_DISPEXT1_DART	"/soc/iommu@449304000"
+#define GT_T6031_DCPEXT1_MBOX	"/soc/mailbox@44ac08000"
+#define GT_T6031_DCPEXT1_ENTRY	"/soc/pmp_report@2903c0000/report@12"
+
+#define GT_T6031_XBAR0		"/soc/mux@70304c000"
+#define GT_T6031_XBAR1		"/soc/mux@b0304c000"
+#define GT_T6031_XBAR2		"/soc/mux@f0304c000"
+#define GT_T6031_XBAR3		"/soc/mux@130304c000"
+
+static void __init gt_t6031_expect_window(struct kunit *test, const char *path, const u64 want[2])
+{
+	u64 window[2] = {};
+
+	KUNIT_ASSERT_EQ_MSG(test, of_property_read_u64_array(gt_node(test, path),
+							     "apple,dma-range", window, 2), 0,
+			    "%s", path);
+	KUNIT_EXPECT_EQ_MSG(test, window[0], want[0], "%s start", path);
+	KUNIT_EXPECT_EQ_MSG(test, window[1], want[1], "%s size", path);
+}
+
+static void __init gt_t6031_prepare_two_dcpexts_v27_2(struct kunit *test)
+{
+	static const u32 v27_2[3] = { 27, 2, 0 };
+	static const char * const exts[] = { GT_T6031_DCPEXT0, GT_T6031_DCPEXT1 };
+	struct gate_test *t = test->priv;
+	unsigned int i;
+
+	t->pmp_uuid = "5135AF78-00F4-3217-9DA3-B33A2B9CCA70";
+	gt_set_string(test, gt_t6031.values, "apple,tunable-uuid", t->pmp_uuid);
+	gt_set_string(test, gt_t6031.dcp, "apple,firmware-uuid", APPLE_T6031_DCP_26B123_UUID);
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&t->cs, gt_node(test, gt_t6031.dcp),
+							"apple,firmware-version", v27_2, 3),
+			0);
+	gt_remove(test, gt_t6031.dcp, "apple,firmware-compat");
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&t->cs, gt_node(test, gt_t6031.dcp),
+							"apple,firmware-compat", v27_2, 3),
+			0);
+
+	for (i = 0; i < ARRAY_SIZE(exts); i++) {
+		struct device_node *np = gt_node(test, exts[i]);
+
+		gt_add_u32(test, exts[i], "apple,t6031-dcpext-firmware-ready", 1);
+		gt_add_u32(test, exts[i], "memory-region", 1);
+		KUNIT_ASSERT_EQ(test,
+				of_changeset_add_prop_u32_array(&t->cs, np,
+								"apple,firmware-version",
+								v27_2, 3),
+				0);
+		KUNIT_ASSERT_EQ(test,
+				of_changeset_add_prop_u32_array(&t->cs, np,
+								"apple,firmware-compat",
+								v27_2, 3),
+				0);
+	}
+}
+
+/*
+ * Multiple T6031 27.2 external processors share the three Type-C crossbars:
+ * dcpext0 enables dp-xbar + typec0..2, dcpext1 reuses the crossbars admitted
+ * earlier in the same gate pass, and gate_t8122_extra_cs[] reverts cleanly in
+ * LIFO order so display-subsystem iommus returns to disp0_dart alone.
+ */
+static void __init gate_t6031_multi_dcpext_shared_xbar(struct kunit *test)
+{
+	static const u64 panel_window[2] = { 0x10000000000ULL, 0x1000000000ULL };
+	struct device_node *display = gt_node(test, gt_t6031.display);
+
+	gt_t6031_prepare_two_dcpexts_v27_2(test);
+	gt_run(test);
+	gt_expect_enabled(test);
+
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T6031_DCPEXT0));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T6031_DCPEXT0_DART));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T6031_DISPEXT0_DART));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T6031_DCPEXT0_MBOX));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T6031_DCPEXT0_ENTRY));
+	gt_t6031_expect_window(test, GT_T6031_DCPEXT0_DART, panel_window);
+	gt_t6031_expect_window(test, GT_T6031_DISPEXT0_DART, panel_window);
+
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T6031_DCPEXT1));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T6031_DCPEXT1_DART));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T6031_DISPEXT1_DART));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T6031_DCPEXT1_MBOX));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T6031_DCPEXT1_ENTRY));
+	gt_t6031_expect_window(test, GT_T6031_DCPEXT1_DART, panel_window);
+	gt_t6031_expect_window(test, GT_T6031_DISPEXT1_DART, panel_window);
+
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T6031_XBAR0));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T6031_XBAR1));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T6031_XBAR2));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T6031_XBAR3));
+
+	KUNIT_EXPECT_NOT_NULL(test, gate_t8122_dcpext_cs);
+	KUNIT_EXPECT_EQ(test, gate_t8122_extra_ncs, 1U);
+	KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"), 3);
+	/* Left applied so gt_exit() exercises its LIFO teardown before the next case. */
+}
+
+static void __init gate_t6031_multi_dcpext_lifo_revert(struct kunit *test)
+{
+	struct device_node *display = gt_node(test, gt_t6031.display);
+	struct device_node *first;
+	bool d0_first;
+
+	first = of_find_compatible_node(NULL, NULL, "apple,t6031-dcpext");
+	KUNIT_ASSERT_NOT_NULL(test, first);
+	d0_first = first == gt_node(test, GT_T6031_DCPEXT0);
+	of_node_put(first);
+
+	gt_t6031_prepare_two_dcpexts_v27_2(test);
+	gt_run(test);
+	gt_expect_enabled(test);
+
+	KUNIT_ASSERT_NOT_NULL(test, gate_t8122_dcpext_cs);
+	KUNIT_ASSERT_EQ(test, gate_t8122_extra_ncs, 1U);
+	KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"), 3);
+
+	while (gate_t8122_extra_ncs) {
+		struct of_changeset *cs = gate_t8122_extra_cs[--gate_t8122_extra_ncs];
+
+		KUNIT_EXPECT_EQ(test, of_changeset_revert(cs), 0);
+		gate_cs_free(cs);
+		gate_t8122_extra_cs[gate_t8122_extra_ncs] = NULL;
+	}
+	KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"), 2);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T6031_DCPEXT0), d0_first);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T6031_DCPEXT1), !d0_first);
+
+	KUNIT_EXPECT_EQ(test, of_changeset_revert(gate_t8122_dcpext_cs), 0);
+	gate_cs_free(gate_t8122_dcpext_cs);
+	gate_t8122_dcpext_cs = NULL;
+
+	KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"), 1);
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, GT_T6031_DCPEXT0));
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, GT_T6031_XBAR0));
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, GT_T6031_XBAR1));
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, GT_T6031_XBAR2));
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, GT_T6031_XBAR3));
+}
+
+/* A crossbar already enabled in the input tree is not in admitted_xbars and is refused. */
+static void __init gate_t6031_multi_dcpext_preenabled_xbar_refused(struct kunit *test)
+{
+	struct device_node *display = gt_node(test, gt_t6031.display);
+
+	gt_t6031_prepare_two_dcpexts_v27_2(test);
+	gt_set_string(test, GT_T6031_XBAR0, "status", "okay");
+	gt_run(test);
+	gt_expect_enabled(test);
+
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, GT_T6031_DCPEXT0));
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, GT_T6031_DCPEXT1));
+	KUNIT_EXPECT_NULL(test, gate_t8122_dcpext_cs);
+	KUNIT_EXPECT_EQ(test, gate_t8122_extra_ncs, 0U);
+	KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"), 1);
 }
 
 /* T6034: the T6031 display block with values under its own name, 27.2 only */
@@ -1539,6 +1714,9 @@ static struct kunit_case gate_t6031_cases[] __refdata = {
 	KUNIT_CASE(gate_t6031_ext_cpu_first_rejected),
 	KUNIT_CASE(gate_t6031_ext_dart_on_fe_rejected),
 	KUNIT_CASE(gate_t6031_ext_cpu_before_fe),
+	KUNIT_CASE(gate_t6031_multi_dcpext_shared_xbar),
+	KUNIT_CASE(gate_t6031_multi_dcpext_lifo_revert),
+	KUNIT_CASE(gate_t6031_multi_dcpext_preenabled_xbar_refused),
 	KUNIT_CASE(gate_t6031_enabled_again),
 	{}
 };
