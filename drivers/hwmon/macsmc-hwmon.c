@@ -2999,10 +2999,10 @@ static void macsmc_hwmon_die_unregister(void *data)
  * passive trip nor a fan guard limit is configured. Guard-only boards use a
  * linear ramp to 1000 permille at the guard limit. Boards with die_hot_mc
  * headroom above the guard limit gently pre-spin Balanced from target - 15 C
- * (0 -> 150 permille at target - 10 C), cap normal Balanced speed at 600
- * permille (400 for Low Power) and ramp overflow above target from a slow
- * 15 s rising average so brief boost spikes stay quiet. Desktop Balanced
- * reaches its cap at the start of the Low Power band, leaving the last
+ * (0 -> 150 permille at target - 10 C). Normal limits are 400 permille for
+ * Low Power and 600 for Balanced, with overflow above target driven by a
+ * slow 15 s rising average. Desktop Balanced allows 800 permille for
+ * sustained combined loads at the start of the Low Power band, leaving the last
  * 4 C before the passive trip for the fans to take effect. Neither GPU
  * requests nor the independent guard are subject to this limit.
  */
@@ -3010,6 +3010,7 @@ static void macsmc_hwmon_die_unregister(void *data)
 #define MACSMC_FAN_BALANCED_PRESPIN_MC	15000
 #define MACSMC_FAN_BALANCED_PRESPIN_PM	150U
 #define MACSMC_FAN_BALANCED_CAP_PM	600U
+#define MACSMC_FAN_DESKTOP_CAP_PM	800U
 #define MACSMC_FAN_LOW_POWER_LEAD_MC	4000
 #define MACSMC_FAN_LOW_POWER_CAP_PM	400U
 #define MACSMC_FAN_OVERFLOW_MC		6000
@@ -3072,7 +3073,7 @@ static unsigned int macsmc_fan_profile_limit_with_slow(struct macsmc_hwmon *hwmo
 
 	switch (profile) {
 	case PLATFORM_PROFILE_BALANCED:
-		cap = MACSMC_FAN_BALANCED_CAP_PM;
+		cap = hwmon->fan.desktop ? MACSMC_FAN_DESKTOP_CAP_PM : MACSMC_FAN_BALANCED_CAP_PM;
 		if (temp <= target - MACSMC_FAN_BALANCED_PRESPIN_MC) {
 			limit = 0;
 		} else if (temp <= target - MACSMC_FAN_BALANCED_LEAD_MC) {

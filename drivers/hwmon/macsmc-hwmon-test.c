@@ -3224,11 +3224,16 @@ static void macsmc_fan_test_desktop_rebound(struct kunit *test)
 	kunit_activate_static_stub(test, macsmc_fan_read_profile, fan_test_read_profile);
 
 	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 96000), 420U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 100000), 600U);
 	fans->desktop = true;
 	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 85000), 0U);
 	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 90000), 150U);
-	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 96000), 600U);
-	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 98000), 600U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 96000), 800U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 98000), 800U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit_with_slow(hwmon, balanced,
+								103000, 99000), 800U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 103000), 900U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 106000), 1000U);
 	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, PLATFORM_PROFILE_LOW_POWER,
 						      98000), 200U);
 	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, PLATFORM_PROFILE_PERFORMANCE,
@@ -3247,7 +3252,7 @@ static void macsmc_fan_test_desktop_rebound(struct kunit *test)
 	fan_test_sample(test, tz, 0, FAN_TEST_T79, 6);
 	KUNIT_ASSERT_TRUE(test, t->fans[0].kernel);
 	KUNIT_EXPECT_EQ(test, fans->profile_limit, 0U);
-	fan_test_elapse(t, 8000);
+	fan_test_elapse(t, 12000);
 	fan_test_watch(t);
 	for (int i = 0; i < ARRAY_SIZE(t->fans); i++)
 		KUNIT_EXPECT_LT(test, t->target[i], FAN_TEST_F3000);
@@ -3255,11 +3260,11 @@ static void macsmc_fan_test_desktop_rebound(struct kunit *test)
 	/* One poll later the filtered zone is still below the pre-spin band. */
 	fan_test_sample(test, tz, 0, 0x42bc0000, 7);
 	KUNIT_EXPECT_LT(test, fans->temp_mc, 85000);
-	KUNIT_EXPECT_EQ(test, fans->profile_limit, 450U);
-	KUNIT_EXPECT_EQ(test, macsmc_fan_thermal_demand(hwmon), 450U);
-	/* 1350 + (5777 - 1350) * 450 / 1000 = 3342 RPM. */
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, 583U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_thermal_demand(hwmon), 583U);
+	/* 1350 + (5777 - 1350) * 583 / 1000 = 3930 RPM. */
 	for (int i = 0; i < ARRAY_SIZE(t->fans); i++)
-		KUNIT_EXPECT_EQ(test, t->target[i], 0x4550e000U);
+		KUNIT_EXPECT_EQ(test, t->target[i], 0x4575a000U);
 	KUNIT_EXPECT_FALSE(test, fans->guard_hot);
 	fans->ramp_ms = 0;
 	fan_test_sample(test, tz, 0, 0x42480000, 0);
