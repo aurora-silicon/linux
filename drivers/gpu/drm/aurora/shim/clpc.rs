@@ -28,9 +28,12 @@ const AURORA_CLPC_EFFORT_ULTRA_LIGHT_ENTER: u32 = 60;
 const AURORA_CLPC_EFFORT_ULTRA_LIGHT_EXIT: u32 = 120;
 const AURORA_CLPC_ULTRA_LIGHT_MAX_RUN_ENTER_US: u32 = 2000;
 const AURORA_CLPC_ULTRA_LIGHT_MAX_RUN_EXIT_US: u32 = 4000;
-const AURORA_CLPC_ULTRA_LIGHT_MAX_RUN_FULL_US: u32 = 8000;
+const AURORA_CLPC_LIGHT_MAX_RUN_ENTER_US: u32 = 6000;
+const AURORA_CLPC_MAX_RUN_FULL_US: u32 = 8000;
 const AURORA_CLPC_ULTRA_LIGHT_LIFT_MS: u32 = 5;
 const AURORA_CLPC_ULTRA_LIGHT_LIFT_NS: u64 = (AURORA_CLPC_ULTRA_LIGHT_LIFT_MS as u64) * 1_000_000;
+const AURORA_CLPC_LIGHT_LIFT_MS: u32 = 8;
+const AURORA_CLPC_LIGHT_LIFT_NS: u64 = (AURORA_CLPC_LIGHT_LIFT_MS as u64) * 1_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ClpcEffortTier {
@@ -54,6 +57,7 @@ struct ClpcState {
     busy_valid: bool,
     effort_tier: ClpcEffortTier,
     window_forced_full: bool,
+    window_ran_subfull: bool,
     split_effort: bool,
     busy_permille: u32,
     busy_exec_permille: u32,
@@ -396,7 +400,7 @@ pub(crate) struct ClpcCtx {
     #[pin]
     effort_timer: Opaque<bindings::hrtimer>,
     #[pin]
-    ultra_lift_timer: Opaque<bindings::hrtimer>,
+    lift_timer: Opaque<bindings::hrtimer>,
     active: AtomicI32,
     effort_held: AtomicI32,
     effort_value: AtomicU32,
@@ -436,11 +440,11 @@ impl ClpcCtx {
     }
 
     #[inline]
-    fn raw_ultra_lift_timer(&self) -> *mut bindings::hrtimer {
+    fn raw_lift_timer(&self) -> *mut bindings::hrtimer {
         let this = ptr::from_ref(self);
         // SAFETY: `this` points to a valid pinned `ClpcCtx`; `&raw const` preserves
-        // whole-object provenance for `container_of!` in `clpc_ultra_lift_timer_fn`.
-        Opaque::cast_into(unsafe { &raw const (*this).ultra_lift_timer })
+        // whole-object provenance for `container_of!` in `clpc_lift_timer_fn`.
+        Opaque::cast_into(unsafe { &raw const (*this).lift_timer })
     }
 }
 
@@ -733,41 +737,70 @@ unsafe extern "C" fn clpc_effort_timer_fn(
     bindings::hrtimer_restart::HRTIMER_NORESTART
 }
 
+#[inline]
+fn clpc_can_enter_light(max_run_us: u32, light_effort: u32) -> bool {
+    // Predict whether a peak single run measured at `FULL_EFFORT` stays under
+    // `AURORA_CLPC_LIGHT_MAX_RUN_ENTER_US` (6 ms), leaving a 2 ms wall-overhead
+    // margin below the 8 ms `Light` in-flight lift guard and `Full` exit cutoff.
+    u64::from(max_run_us) * u64::from(FULL_EFFORT)
+        < u64::from(AURORA_CLPC_LIGHT_MAX_RUN_ENTER_US) * u64::from(light_effort)
+}
+
 /// Caller must hold `ctx.state_lock`.
-/// Returns `true` when an in-flight run exceeded the 5 ms ultra-light deadline and
-/// lifted both GPU effort and the CLPC memory floor out of DCS 0.
-fn clpc_sync_ultra_lift_locked(ctx: &ClpcCtx, state: &mut ClpcState) -> bool {
-    if ctx.dying.load(Ordering::Relaxed) != 0
+#[inline]
+fn clpc_lift_ns_locked(ctx: &ClpcCtx, state: &ClpcState) -> Option<u64> {
+    if state.light_effort == 0 || ctx.demand_effort.load(Ordering::Relaxed) {
+        return None;
+    }
+    let target = clpc_effort_target_locked(ctx, state);
+    if target >= FULL_EFFORT {
+        return None;
+    }
+    if state.ultra_light_effort != 0 && target == state.ultra_light_effort {
+        Some(AURORA_CLPC_ULTRA_LIGHT_LIFT_NS)
+    } else {
+        Some(AURORA_CLPC_LIGHT_LIFT_NS)
+    }
+}
+
+/// Caller must hold `ctx.state_lock`.
+/// Returns `true` when an in-flight sub-full run exceeded its tier lift deadline
+/// (5 ms in `UltraLight`, 8 ms in `Light`) and lifted both GPU effort and the
+/// CLPC memory floor out of DCS 0.
+fn clpc_sync_lift_locked(ctx: &ClpcCtx, state: &mut ClpcState) -> bool {
+    let lift_ns = if ctx.dying.load(Ordering::Relaxed) != 0
         || !ctx.gpu_busy.load(Ordering::Relaxed)
         || ctx.active.load(Ordering::Relaxed) == 0
-        || ctx.demand_effort.load(Ordering::Relaxed)
         || ctx.effort_ptr.load(Ordering::Relaxed).is_null()
-        || state.ultra_light_effort == 0
-        || clpc_effort_target_locked(ctx, state) != state.ultra_light_effort
     {
-        // SAFETY: `ultra_lift_timer` is initialized; non-blocking cancel under spinlock.
-        unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_ultra_lift_timer()) };
+        None
+    } else {
+        clpc_lift_ns_locked(ctx, state)
+    };
+    let Some(lift_ns) = lift_ns else {
+        // SAFETY: `lift_timer` is initialized; non-blocking cancel under spinlock.
+        unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_lift_timer()) };
         return false;
-    }
+    };
     let now_ns = clpc_ktime_get_ns();
     if state.busy_start_ns == 0 || now_ns < state.busy_start_ns {
         state.busy_start_ns = now_ns;
     }
     let elapsed_ns = now_ns - state.busy_start_ns;
-    if elapsed_ns >= AURORA_CLPC_ULTRA_LIGHT_LIFT_NS {
+    if elapsed_ns >= lift_ns {
         state.effort_tier = ClpcEffortTier::Full;
         state.busy_permille = 1000;
         state.busy_exec_permille = 1000;
         state.busy_valid = true;
-        // SAFETY: `ultra_lift_timer` is initialized; non-blocking cancel under spinlock.
-        unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_ultra_lift_timer()) };
+        // SAFETY: `lift_timer` is initialized; non-blocking cancel under spinlock.
+        unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_lift_timer()) };
         return true;
     }
-    let rem_ns = AURORA_CLPC_ULTRA_LIGHT_LIFT_NS - elapsed_ns;
-    // SAFETY: `ultra_lift_timer` was initialized in `clpc_ctx_alloc_init`.
+    let rem_ns = lift_ns - elapsed_ns;
+    // SAFETY: `lift_timer` was initialized in `clpc_ctx_alloc_init`.
     unsafe {
         bindings::hrtimer_start_range_ns(
-            ctx.raw_ultra_lift_timer(),
+            ctx.raw_lift_timer(),
             rem_ns as i64,
             0,
             bindings::hrtimer_mode_HRTIMER_MODE_REL_SOFT,
@@ -777,11 +810,10 @@ fn clpc_sync_ultra_lift_locked(ctx: &ClpcCtx, state: &mut ClpcState) -> bool {
 }
 
 /// Caller must hold `ctx.state_lock`.
-fn clpc_ultra_lift_try_locked(ctx: &ClpcCtx) -> bool {
+fn clpc_lift_try_locked(ctx: &ClpcCtx) -> bool {
     if ctx.dying.load(Ordering::Relaxed) != 0
         || !ctx.gpu_busy.load(Ordering::Relaxed)
         || ctx.active.load(Ordering::Relaxed) == 0
-        || ctx.demand_effort.load(Ordering::Relaxed)
     {
         return false;
     }
@@ -791,16 +823,14 @@ fn clpc_ultra_lift_try_locked(ctx: &ClpcCtx) -> bool {
     }
     // SAFETY: Caller holds `ctx.state_lock`.
     let state = unsafe { &mut *ctx.state.get() };
-    if state.ultra_light_effort == 0
-        || clpc_effort_target_locked(ctx, state) != state.ultra_light_effort
-        || state.busy_start_ns == 0
-    {
+    let Some(lift_ns) = clpc_lift_ns_locked(ctx, state) else {
+        return false;
+    };
+    if state.busy_start_ns == 0 {
         return false;
     }
     let now_ns = clpc_ktime_get_ns();
-    if now_ns < state.busy_start_ns
-        || now_ns - state.busy_start_ns < AURORA_CLPC_ULTRA_LIGHT_LIFT_NS
-    {
+    if now_ns < state.busy_start_ns || now_ns - state.busy_start_ns < lift_ns {
         return false;
     }
     state.effort_tier = ClpcEffortTier::Full;
@@ -820,21 +850,17 @@ fn clpc_ultra_lift_try_locked(ctx: &ClpcCtx) -> bool {
     true
 }
 
-unsafe extern "C" fn clpc_ultra_lift_timer_fn(
+unsafe extern "C" fn clpc_lift_timer_fn(
     timer: *mut bindings::hrtimer,
 ) -> bindings::hrtimer_restart {
-    // SAFETY: `timer` is the embedded `ultra_lift_timer` field of a live pinned `ClpcCtx`;
-    // `clpc_put` synchronously cancels `ultra_lift_timer` before freeing `ClpcCtx`.
+    // SAFETY: `timer` is the embedded `lift_timer` field of a live pinned `ClpcCtx`;
+    // `clpc_put` synchronously cancels `lift_timer` before freeing `ClpcCtx`.
     let ctx = unsafe {
-        &*kernel::container_of!(
-            timer.cast::<Opaque<bindings::hrtimer>>(),
-            ClpcCtx,
-            ultra_lift_timer
-        )
+        &*kernel::container_of!(timer.cast::<Opaque<bindings::hrtimer>>(), ClpcCtx, lift_timer)
     };
     // SAFETY: `ctx.state_lock` is initialized and paired with `spin_unlock_irqrestore`.
     let flags = unsafe { bindings::spin_lock_irqsave(ctx.state_lock.get()) };
-    clpc_ultra_lift_try_locked(ctx);
+    clpc_lift_try_locked(ctx);
     // SAFETY: Paired with `spin_lock_irqsave` above.
     unsafe { bindings::spin_unlock_irqrestore(ctx.state_lock.get(), flags) };
     bindings::hrtimer_restart::HRTIMER_NORESTART
@@ -890,6 +916,7 @@ pub(crate) fn clpc_quiesce(ctx: *mut ClpcCtx) {
         state.busy_valid = false;
         state.effort_tier = ClpcEffortTier::Full;
         state.window_forced_full = false;
+        state.window_ran_subfull = false;
         state.busy_permille = 0;
         state.busy_exec_permille = 0;
         state.demand_target = 0;
@@ -904,7 +931,7 @@ pub(crate) fn clpc_quiesce(ctx: *mut ClpcCtx) {
     // SAFETY: Both timers are initialized; called outside `state_lock` so callbacks can finish.
     unsafe {
         bindings::hrtimer_cancel(ctx.raw_effort_timer());
-        bindings::hrtimer_cancel(ctx.raw_ultra_lift_timer());
+        bindings::hrtimer_cancel(ctx.raw_lift_timer());
     }
     clpc_gpu_set_inactive(ctx);
     if put_pmgr {
@@ -984,8 +1011,11 @@ unsafe extern "C" fn clpc_idle_fn(work: *mut bindings::work_struct) {
                 state.busy_start_ns = clpc_ktime_get_ns();
             }
             let lifted = !ctx.demand_effort.load(Ordering::Relaxed)
-                && clpc_sync_ultra_lift_locked(ctx, state);
+                && clpc_sync_lift_locked(ctx, state);
             let eff = clpc_effort_target_locked(ctx, state);
+            if !ctx.demand_effort.load(Ordering::Relaxed) && eff < FULL_EFFORT {
+                state.window_ran_subfull = true;
+            }
             if !effort_ptr.is_null()
                 && (ctx.effort_held.load(Ordering::Relaxed) == 0
                     || ctx.effort_value.load(Ordering::Relaxed) != eff)
@@ -1023,11 +1053,12 @@ unsafe extern "C" fn clpc_idle_fn(work: *mut bindings::work_struct) {
     state.busy_start_ns = 0;
     state.effort_tier = ClpcEffortTier::Full;
     state.window_forced_full = false;
+    state.window_ran_subfull = false;
     state.demand_target = 0;
     // SAFETY: Both timers are initialized; non-blocking cancel under spinlock.
     unsafe {
         bindings::hrtimer_try_to_cancel(ctx.raw_effort_timer());
-        bindings::hrtimer_try_to_cancel(ctx.raw_ultra_lift_timer());
+        bindings::hrtimer_try_to_cancel(ctx.raw_lift_timer());
     }
     clpc_write_effort(ctx.effort_ptr.load(Ordering::Relaxed), 0);
     m5_sync_below_full(ctx);
@@ -1086,6 +1117,7 @@ fn clpc_ctx_alloc_init(gpu: *mut AppleClpcGpu, pmgr_tracked: bool) -> Result<*mu
                 busy_valid: false,
                 effort_tier: ClpcEffortTier::Full,
                 window_forced_full: false,
+                window_ran_subfull: false,
                 split_effort: false,
                 busy_permille: 0,
                 busy_exec_permille: 0,
@@ -1135,13 +1167,13 @@ fn clpc_ctx_alloc_init(gpu: *mut AppleClpcGpu, pmgr_tracked: bool) -> Result<*mu
                     );
                 }
             }),
-            ultra_lift_timer <- Opaque::ffi_init(|slot: *mut bindings::hrtimer| {
+            lift_timer <- Opaque::ffi_init(|slot: *mut bindings::hrtimer| {
                 // SAFETY: `slot` is pinned inside `KBox`; zero then setup `CLOCK_MONOTONIC`/`REL_SOFT`.
                 unsafe {
                     ptr::write_bytes(slot, 0, 1);
                     bindings::hrtimer_setup(
                         slot,
-                        Some(clpc_ultra_lift_timer_fn),
+                        Some(clpc_lift_timer_fn),
                         bindings::CLOCK_MONOTONIC as bindings::clockid_t,
                         bindings::hrtimer_mode_HRTIMER_MODE_REL_SOFT,
                     );
@@ -1250,6 +1282,7 @@ fn clpc_put(ctx_ptr: *mut ClpcCtx) {
         state.busy_valid = false;
         state.effort_tier = ClpcEffortTier::Full;
         state.window_forced_full = false;
+        state.window_ran_subfull = false;
         state.busy_permille = 0;
         state.busy_exec_permille = 0;
         state.demand_target = 0;
@@ -1268,7 +1301,7 @@ fn clpc_put(ctx_ptr: *mut ClpcCtx) {
     // SAFETY: Both timers were initialized in `clpc_ctx_alloc_init`.
     unsafe {
         bindings::hrtimer_cancel(ctx.raw_effort_timer());
-        bindings::hrtimer_cancel(ctx.raw_ultra_lift_timer());
+        bindings::hrtimer_cancel(ctx.raw_lift_timer());
     }
     // Disable `idle_work` BEFORE `wake_work` because `idle_work` can re-queue `wake_work`.
     // SAFETY: Both work items were initialized in `clpc_ctx_alloc_init` and `ctx` stays alive until return.
@@ -1397,8 +1430,11 @@ pub(crate) fn clpc_set_light_effort(
         state.effort_tier = ClpcEffortTier::Light;
     }
     if ctx.dying.load(Ordering::Relaxed) == 0 && !ctx.demand_effort.load(Ordering::Relaxed) {
-        let lifted = clpc_sync_ultra_lift_locked(ctx, state);
+        let lifted = clpc_sync_lift_locked(ctx, state);
         let target = clpc_effort_target_locked(ctx, state);
+        if ctx.gpu_busy.load(Ordering::Relaxed) && target < FULL_EFFORT {
+            state.window_ran_subfull = true;
+        }
         let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
         if !effort_ptr.is_null()
             && ctx.active.load(Ordering::Relaxed) != 0
@@ -1456,7 +1492,7 @@ pub(crate) fn clpc_set_force_full(ctx_ptr: *mut ClpcCtx, force_full: bool, boost
         ctx.force_full.store(force_full, Ordering::Relaxed);
         ctx.boost_busy.store(boost_busy, Ordering::Relaxed);
         if state.light_effort != 0 && !ctx.demand_effort.load(Ordering::Relaxed) && force_changed {
-            let lifted = clpc_sync_ultra_lift_locked(ctx, state);
+            let lifted = clpc_sync_lift_locked(ctx, state);
             let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
             if force_full {
                 // SAFETY: `effort_timer` is initialized; non-blocking cancel under spinlock.
@@ -1477,6 +1513,9 @@ pub(crate) fn clpc_set_force_full(ctx_ptr: *mut ClpcCtx, force_full: bool, boost
                     || (lifted && ctx.gpu_busy.load(Ordering::Relaxed)))
             {
                 let target = clpc_effort_target_locked(ctx, state);
+                if ctx.gpu_busy.load(Ordering::Relaxed) && target < FULL_EFFORT {
+                    state.window_ran_subfull = true;
+                }
                 if ctx.effort_held.load(Ordering::Relaxed) == 0
                     || ctx.effort_value.load(Ordering::Relaxed) != target
                 {
@@ -1577,9 +1616,12 @@ pub(crate) fn clpc_set_effort(
         let state = unsafe { &mut *ctx.state.get() };
         state.split_effort = split_effort;
         if ctx.dying.load(Ordering::Relaxed) == 0 {
-            let lifted = clpc_sync_ultra_lift_locked(ctx, state);
+            let lifted = clpc_sync_lift_locked(ctx, state);
             if ctx.effort_held.load(Ordering::Relaxed) != 0 || lifted {
                 let target = clpc_effort_target_locked(ctx, state);
+                if ctx.gpu_busy.load(Ordering::Relaxed) && target < FULL_EFFORT {
+                    state.window_ran_subfull = true;
+                }
                 ctx.effort_held.store(1, Ordering::Relaxed);
                 ctx.effort_value.store(target, Ordering::Relaxed);
                 clpc_write_effort(effort_ptr, target);
@@ -1599,8 +1641,8 @@ pub(crate) fn clpc_set_effort(
         unsafe { bindings::hrtimer_cancel(ctx.raw_effort_timer()) };
     }
     if effort_ptr.is_null() {
-        // SAFETY: `ultra_lift_timer` is initialized; called outside `state_lock`.
-        unsafe { bindings::hrtimer_cancel(ctx.raw_ultra_lift_timer()) };
+        // SAFETY: `lift_timer` is initialized; called outside `state_lock`.
+        unsafe { bindings::hrtimer_cancel(ctx.raw_lift_timer()) };
     }
     // SAFETY: Paired with `mutex_lock` above.
     unsafe { bindings::mutex_unlock(ctx.lock.get()) };
@@ -1670,8 +1712,12 @@ fn clpc_poke_effort_transition(
             state.demand_target = effort;
             (effort, false)
         } else {
-            let lifted = clpc_sync_ultra_lift_locked(ctx, state);
-            (clpc_effort_target_locked(ctx, state), lifted)
+            let lifted = clpc_sync_lift_locked(ctx, state);
+            let target = clpc_effort_target_locked(ctx, state);
+            if target < FULL_EFFORT {
+                state.window_ran_subfull = true;
+            }
+            (target, lifted)
         };
         if !was_active || !was_held || ctx.effort_value.load(Ordering::Relaxed) != target {
             ctx.effort_held.store(1, Ordering::Relaxed);
@@ -1814,8 +1860,11 @@ fn clpc_repoke_effort_transition(ctx: &ClpcCtx) {
             need_wake = true;
         }
         let lifted = !ctx.demand_effort.load(Ordering::Relaxed)
-            && clpc_sync_ultra_lift_locked(ctx, state);
+            && clpc_sync_lift_locked(ctx, state);
         let target = clpc_effort_target_locked(ctx, state);
+        if !ctx.demand_effort.load(Ordering::Relaxed) && target < FULL_EFFORT {
+            state.window_ran_subfull = true;
+        }
         if !was_active || !was_held || ctx.effort_value.load(Ordering::Relaxed) != target {
             ctx.effort_held.store(1, Ordering::Relaxed);
             ctx.effort_value.store(target, Ordering::Relaxed);
@@ -1928,9 +1977,7 @@ pub(crate) fn clpc_drained(ctx_ptr: *mut ClpcCtx, poke_seq: u64) {
             if state.busy_start_ns == 0 {
                 state.busy_start_ns = clpc_ktime_get_ns();
             }
-            if !ctx.demand_effort.load(Ordering::Relaxed)
-                && clpc_sync_ultra_lift_locked(ctx, state)
-            {
+            if !ctx.demand_effort.load(Ordering::Relaxed) && clpc_sync_lift_locked(ctx, state) {
                 let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
                 if !effort_ptr.is_null()
                     && ctx.active.load(Ordering::Relaxed) != 0
@@ -1948,8 +1995,8 @@ pub(crate) fn clpc_drained(ctx_ptr: *mut ClpcCtx, poke_seq: u64) {
             return;
         }
         state.busy_start_ns = 0;
-        // SAFETY: `ultra_lift_timer` is initialized; non-blocking cancel under spinlock.
-        unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_ultra_lift_timer()) };
+        // SAFETY: `lift_timer` is initialized; non-blocking cancel under spinlock.
+        unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_lift_timer()) };
         state.drain_seq = poke_seq;
         if !ctx.effort_ptr.load(Ordering::Relaxed).is_null()
             && state.split_effort
@@ -2027,18 +2074,22 @@ pub(crate) fn clpc_set_busy_exec(
             let forced_now = ctx.force_full.load(Ordering::Relaxed) || clpc_is_perf_profile(ctx);
             let graded_active = !forced_now && !state.window_forced_full;
             let light_sample = clamped_exec;
-            if light_sample >= AURORA_CLPC_EFFORT_LIGHT_EXIT_GRADED {
+            if light_sample >= AURORA_CLPC_EFFORT_LIGHT_EXIT_GRADED
+                || max_run_us >= AURORA_CLPC_MAX_RUN_FULL_US
+            {
                 state.effort_tier = ClpcEffortTier::Full;
             } else if !graded_active {
-                if state.effort_tier == ClpcEffortTier::UltraLight
+                if !state.window_ran_subfull
+                    && !clpc_can_enter_light(max_run_us, state.light_effort)
+                {
+                    state.effort_tier = ClpcEffortTier::Full;
+                } else if state.effort_tier == ClpcEffortTier::UltraLight
                     || light_sample < AURORA_CLPC_EFFORT_LIGHT_ENTER
                 {
                     state.effort_tier = ClpcEffortTier::Light;
                 }
             } else if state.effort_tier == ClpcEffortTier::UltraLight {
-                if max_run_us >= AURORA_CLPC_ULTRA_LIGHT_MAX_RUN_FULL_US {
-                    state.effort_tier = ClpcEffortTier::Full;
-                } else if light_sample >= AURORA_CLPC_EFFORT_ULTRA_LIGHT_EXIT
+                if light_sample >= AURORA_CLPC_EFFORT_ULTRA_LIGHT_EXIT
                     || max_run_us >= AURORA_CLPC_ULTRA_LIGHT_MAX_RUN_EXIT_US
                 {
                     state.effort_tier = ClpcEffortTier::Light;
@@ -2050,7 +2101,9 @@ pub(crate) fn clpc_set_busy_exec(
                 {
                     state.effort_tier = ClpcEffortTier::UltraLight;
                 }
-            } else if light_sample < AURORA_CLPC_EFFORT_LIGHT_ENTER {
+            } else if light_sample < AURORA_CLPC_EFFORT_LIGHT_ENTER
+                && clpc_can_enter_light(max_run_us, state.light_effort)
+            {
                 state.effort_tier = ClpcEffortTier::Light;
             }
             state.window_forced_full = forced_now;
@@ -2062,8 +2115,10 @@ pub(crate) fn clpc_set_busy_exec(
             }
             state.window_forced_full = false;
         }
-        let _ = clpc_sync_ultra_lift_locked(ctx, state);
+        let _ = clpc_sync_lift_locked(ctx, state);
         let target = clpc_effort_target_locked(ctx, state);
+        state.window_ran_subfull =
+            !ctx.demand_effort.load(Ordering::Relaxed) && target < FULL_EFFORT;
         let cur = ctx.effort_value.load(Ordering::Relaxed);
         let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
         if !clpc_effort_light_locked(ctx, state) {
@@ -2119,12 +2174,13 @@ pub(crate) fn clpc_idle_reset(ctx_ptr: *mut ClpcCtx) {
         state.effort_tier = ClpcEffortTier::Full;
         state.window_forced_full =
             ctx.force_full.load(Ordering::Relaxed) || clpc_is_perf_profile(ctx);
+        state.window_ran_subfull = false;
         state.busy_permille = 0;
         state.busy_exec_permille = 0;
         // SAFETY: Both timers are initialized; non-blocking cancel under spinlock.
         unsafe {
             bindings::hrtimer_try_to_cancel(ctx.raw_effort_timer());
-            bindings::hrtimer_try_to_cancel(ctx.raw_ultra_lift_timer());
+            bindings::hrtimer_try_to_cancel(ctx.raw_lift_timer());
         }
         let target = clpc_effort_target_locked(ctx, state);
         let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
@@ -2174,12 +2230,13 @@ pub(crate) fn clpc_clear_busy(ctx_ptr: *mut ClpcCtx) {
         state.effort_tier = ClpcEffortTier::Full;
         state.window_forced_full =
             ctx.force_full.load(Ordering::Relaxed) || clpc_is_perf_profile(ctx);
+        state.window_ran_subfull = false;
         state.busy_permille = 0;
         state.busy_exec_permille = 0;
         // SAFETY: Both timers are initialized; non-blocking cancel under spinlock.
         unsafe {
             bindings::hrtimer_try_to_cancel(ctx.raw_effort_timer());
-            bindings::hrtimer_try_to_cancel(ctx.raw_ultra_lift_timer());
+            bindings::hrtimer_try_to_cancel(ctx.raw_lift_timer());
         }
         let target = clpc_effort_target_locked(ctx, state);
         let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
@@ -3018,9 +3075,9 @@ mod tests {
             unsafe { bindings::hrtimer_active(self.ctx().raw_effort_timer()) }
         }
 
-        fn ultra_lift_timer_active(&self) -> bool {
-            // SAFETY: `ultra_lift_timer` is initialized for the lifetime of `self`.
-            unsafe { bindings::hrtimer_active(self.ctx().raw_ultra_lift_timer()) }
+        fn lift_timer_active(&self) -> bool {
+            // SAFETY: `lift_timer` is initialized for the lifetime of `self`.
+            unsafe { bindings::hrtimer_active(self.ctx().raw_lift_timer()) }
         }
 
         fn detach_timers(&self) {
@@ -3030,7 +3087,7 @@ mod tests {
             // SAFETY: Both timers are initialized for the lifetime of `self`.
             unsafe {
                 bindings::hrtimer_cancel(self.ctx().raw_effort_timer());
-                bindings::hrtimer_cancel(self.ctx().raw_ultra_lift_timer());
+                bindings::hrtimer_cancel(self.ctx().raw_lift_timer());
             }
         }
 
@@ -3274,6 +3331,7 @@ mod tests {
         t.poke();
         assert_eq!(t.read_effort(), LIGHT_FLOOR);
         assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), LIGHT_FLOOR);
+        t.detach_timers();
 
         // 160..449 holds light floor without oscillating and keeps CLPC share scaled.
         clpc_set_busy(t.raw, 400);
@@ -3499,7 +3557,8 @@ mod tests {
         assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), 0);
         assert_eq!(t.read_effort(), 0);
 
-        // Graded light-effort job running >50 ms also stays non-zero while in flight.
+        // Graded light-effort job running >50 ms lifts to FULL via the 8 ms
+        // in-flight guard and stays non-zero while in flight.
         clpc_set_light_effort(t.raw, 0x6443, 0);
         clpc_set_busy(t.raw, 80);
         flight.busy.store(1, Ordering::Relaxed);
@@ -3509,8 +3568,9 @@ mod tests {
         sleep_ms(AURORA_CLPC_IDLE_MS + 40);
         assert!(flight.calls.load(Ordering::Relaxed) > 0);
         assert_eq!(t.ctx().active.load(Ordering::Relaxed), 1);
-        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), 0x6443);
-        assert_eq!(t.read_effort(), 0x6443);
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), FULL_EFFORT);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
         flight.busy.store(0, Ordering::Relaxed);
         sleep_ms(AURORA_CLPC_IDLE_MS + 40);
         assert_eq!(t.ctx().active.load(Ordering::Relaxed), 0);
@@ -3797,6 +3857,7 @@ mod tests {
         assert!(t.ctx().kunit_clpc_busy_valid.load(Ordering::Relaxed));
         assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 0);
         assert_eq!(t.read_effort(), FULL_EFFORT);
+        t.detach_timers();
 
         // FeedDetector boost on top of IdleReset lifts CLPC busy to 1000 and restores 0.
         clpc_set_force_full(t.raw, true, true);
@@ -3985,7 +4046,7 @@ mod tests {
         assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
 
         // Compute-only atomic poke (`force_full=true, boost_busy=false`) from
-        // UltraLight cancels `ultra_lift_timer`, lifts effort to FULL_EFFORT,
+        // UltraLight cancels `lift_timer`, lifts effort to FULL_EFFORT,
         // and restores measured 40 permille immediately.
         clpc_poke_effort_force(t.raw, FULL_EFFORT, 0, false, false);
         clpc_drained(t.raw, clpc_poke_seq(t.raw));
@@ -3999,11 +4060,11 @@ mod tests {
         t.poke();
         // SAFETY: `idle_work` is initialized for `t`.
         unsafe { bindings::cancel_delayed_work_sync(t.ctx().idle_work.get()) };
-        assert!(t.ultra_lift_timer_active());
+        assert!(t.lift_timer_active());
         clpc_poke_effort_force(t.raw, FULL_EFFORT, 0, true, false);
         assert!(t.ctx().force_full.load(Ordering::Relaxed));
         assert!(!t.ctx().boost_busy.load(Ordering::Relaxed));
-        assert!(!t.ultra_lift_timer_active());
+        assert!(!t.lift_timer_active());
         assert_eq!(t.read_effort(), FULL_EFFORT);
         assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 40);
         t.detach_timers();
@@ -4224,11 +4285,11 @@ mod tests {
             assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 30, 2200), LIGHT_FLOOR);
         }
 
-        // 4) Bursty 10 ms single-frame vsync guard never enters ULTRA_LIGHT;
-        //    switching to 500 us frames enters ULTRA_LIGHT.
+        // 4) Bursty 5 ms @ 618 MHz single-frame vsync guard enters LIGHT without
+        //    entering ULTRA_LIGHT; switching to 500 us frames enters ULTRA_LIGHT.
         clpc_idle_reset(t.raw);
         for _ in 0..10 {
-            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 59, 10000), LIGHT_FLOOR);
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 59, 5000), LIGHT_FLOOR);
         }
         assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 58, 500), ULTRA_FLOOR);
 
@@ -4280,8 +4341,8 @@ mod tests {
             .store(false, Ordering::Relaxed);
 
         // 7) Prompt 5 ms in-flight lift in ULTRA_LIGHT:
-        //    - poke arms ultra_lift_timer; early callback (< 5 ms) is ignored;
-        //      drain cancels ultra_lift_timer cleanly.
+        //    - poke arms lift_timer; early callback (< 5 ms) is ignored;
+        //      drain cancels lift_timer cleanly.
         //    - continuous in-flight run > 5 ms lifts immediately to FULL and
         //      raises CLPC busy share to 1000 permille (lifting DCS out of DCS 0).
         clpc_set_busy_exec(t.raw, 30, 30, 300);
@@ -4290,13 +4351,13 @@ mod tests {
         t.poke();
         // SAFETY: `idle_work` is initialized for `t`.
         unsafe { bindings::cancel_delayed_work_sync(t.ctx().idle_work.get()) };
-        assert!(t.ultra_lift_timer_active());
+        assert!(t.lift_timer_active());
         let lifted = {
             // SAFETY: Acquiring `state_lock` for unit test verification.
             let flags = unsafe { bindings::spin_lock_irqsave(t.ctx().state_lock.get()) };
             // SAFETY: `state_lock` is held.
             unsafe { (*t.ctx().state.get()).busy_start_ns = clpc_ktime_get_ns() };
-            let r = clpc_ultra_lift_try_locked(t.ctx());
+            let r = clpc_lift_try_locked(t.ctx());
             // SAFETY: Paired with `spin_lock_irqsave`.
             unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
             r
@@ -4306,12 +4367,12 @@ mod tests {
         clpc_drained(t.raw, clpc_poke_seq(t.raw));
         // SAFETY: `effort_timer` is initialized.
         unsafe { bindings::hrtimer_cancel(t.ctx().raw_effort_timer()) };
-        assert!(!t.ultra_lift_timer_active());
+        assert!(!t.lift_timer_active());
 
         t.poke();
         // SAFETY: `idle_work` is initialized for `t`.
         unsafe { bindings::cancel_delayed_work_sync(t.ctx().idle_work.get()) };
-        assert!(t.ultra_lift_timer_active());
+        assert!(t.lift_timer_active());
         sleep_ms(AURORA_CLPC_ULTRA_LIGHT_LIFT_MS + 10);
         assert_eq!(read_tier(&t), ClpcEffortTier::Full);
         assert_eq!(t.read_effort(), FULL_EFFORT);
@@ -4366,7 +4427,7 @@ mod tests {
             unsafe {
                 (*t.ctx().state.get()).busy_start_ns = clpc_ktime_get_ns() - 3_500_000;
             }
-            let r = clpc_ultra_lift_try_locked(t.ctx());
+            let r = clpc_lift_try_locked(t.ctx());
             // SAFETY: Paired with `spin_lock_irqsave`.
             unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
             r
@@ -4386,7 +4447,7 @@ mod tests {
                 (*t.ctx().state.get()).busy_start_ns =
                     clpc_ktime_get_ns() - AURORA_CLPC_ULTRA_LIGHT_LIFT_NS;
             }
-            let r = clpc_ultra_lift_try_locked(t.ctx());
+            let r = clpc_lift_try_locked(t.ctx());
             // SAFETY: Paired with `spin_lock_irqsave`.
             unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
             r
@@ -4445,10 +4506,223 @@ mod tests {
         assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
         t.detach_timers();
 
-        // Periodic 7 ms @ 618 MHz frames (120 Hz spikes) stay out of ULTRA_LIGHT.
+        // Periodic 5.5 ms @ 618 MHz frames enter LIGHT and stay out of ULTRA_LIGHT,
+        // while 7 ms @ 618 MHz frames (>= 6 ms clock-scaled Light entry cutoff) stay FULL.
         for _ in 0..6 {
-            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 55, 7000), LIGHT_FLOOR);
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 55, 7000), FULL_EFFORT);
         }
         assert!(!clpc_is_ultra_light(t.raw));
+        for _ in 0..6 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 55, 5500), LIGHT_FLOOR);
+        }
+        assert!(!clpc_is_ultra_light(t.raw));
+    }
+
+    #[test]
+    fn aurora_clpc_effort_light_paced_render_and_scroll_test() {
+        let t = TestClpcCtx::new();
+        const LIGHT_FLOOR: u32 = 0x6443;
+        const ULTRA_FLOOR: u32 = 0x36d5;
+
+        let read_tier = |tc: &TestClpcCtx| -> ClpcEffortTier {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(tc.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            let tier = unsafe { (*tc.ctx().state.get()).effort_tier };
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(tc.ctx().state_lock.get(), flags) };
+            tier
+        };
+
+        clpc_set_light_effort(t.raw, LIGHT_FLOOR, ULTRA_FLOOR);
+        clpc_set_effort(t.raw, t.effort_ptr(), false, true);
+        t.poke();
+        t.detach_timers();
+
+        // 1) 30 Hz paced render (5 ms @ 1578 MHz = 150 permille, ~12.8 ms / 383 permille
+        //    at 618 MHz): stays in FULL from Full, and promotes out of Light on
+        //    max_run_us >= 8000 without oscillating back into Light.
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 383, 12767), FULL_EFFORT);
+        }
+        // Start from Light (e.g. active 60 Hz desktop before 30 Hz render starts):
+        clpc_set_busy_exec(t.raw, 40, 40, 500);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        // Exact 7999/8000 us boundary in Light.
+        clpc_set_busy_exec(t.raw, 383, 383, 7999);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 150);
+        clpc_set_busy_exec(t.raw, 383, 383, 8000);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 383);
+        // Subsequent Full-clock 30 Hz windows (150 permille, 5000 us) stay FULL.
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 383, 12767), FULL_EFFORT);
+        }
+
+        // 2) 25 Hz (6 ms @ 1578 MHz = 150 permille, ~15.3 ms / 383 permille @ 618 MHz),
+        //    24 Hz (6 ms @ 1578 MHz = 144 permille, ~15.3 ms / 368 permille @ 618 MHz),
+        //    and 12 ms / 80 ms heavy frame alongside 60 Hz desktop (150 permille,
+        //    ~30.6 ms @ 618 MHz) all promote out of Light and stay in FULL.
+        for &(work_at_618, peak_us_at_618) in &[(383, 15320), (368, 15320), (383, 30640)] {
+            clpc_set_busy_exec(t.raw, 40, 40, 500);
+            assert_eq!(t.read_effort(), LIGHT_FLOOR);
+            for _ in 0..10 {
+                assert_eq!(
+                    model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, work_at_618, peak_us_at_618),
+                    FULL_EFFORT
+                );
+            }
+        }
+
+        // 3) Exact clock-scaled Full -> Light boundary on T6041 (0x6443):
+        //    2350 us @ Full projects to 6000.3 us (>= 6000 us) -> stays FULL;
+        //    2349 us @ Full projects to 5997.8 us (< 6000 us) -> enters LIGHT cleanly.
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        clpc_set_busy_exec(t.raw, 150, 150, 2350);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        clpc_set_busy_exec(t.raw, 150, 150, 2349);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+
+        // 4) !graded_active (window_forced_full) distinguishes Full-only windows
+        //    from mixed sub-full windows:
+        //    - Full-only window (e.g. Performance/force_full during a 30 Hz render
+        //      at 150 permille, 5000 us @ Full) scales max_run_us and stays FULL.
+        //    - Mixed Light window (120 Hz scroll at 368 permille, 3064 us @ 618 MHz
+        //      with a brief compute-only force_full toggle) must NOT double-scale
+        //      and stays LIGHT.
+        //    - Mixed UltraLight window (59 permille, 2500 us @ 338 MHz with a brief
+        //      force_full toggle) steps to LIGHT, not FULL.
+        clpc_idle_reset(t.raw);
+        clpc_set_force_full(t.raw, true, false);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        clpc_set_busy_exec(t.raw, 150, 150, 5000);
+        clpc_set_force_full(t.raw, false, false);
+        clpc_set_busy_exec(t.raw, 150, 150, 5000);
+        assert_eq!(read_tier(&t), ClpcEffortTier::Full);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+
+        clpc_set_busy_exec(t.raw, 144, 144, 1200);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_set_force_full(t.raw, true, false);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        clpc_set_force_full(t.raw, false, false);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_set_busy_exec(t.raw, 368, 368, 3064);
+        assert_eq!(read_tier(&t), ClpcEffortTier::Light);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+
+        clpc_set_busy_exec(t.raw, 40, 40, 400);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        clpc_set_force_full(t.raw, true, false);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        clpc_set_force_full(t.raw, false, false);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        clpc_set_busy_exec(t.raw, 59, 59, 2500);
+        assert_eq!(read_tier(&t), ClpcEffortTier::Light);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+
+        // 5) 8 ms in-flight lift guard in Light (including when UltraLight == 0):
+        //    leaves a 2 ms wall-overhead margin above the 6 ms projected exec entry
+        //    cutoff so a 60 Hz 2.2 ms @ Full frame (~5.62 ms exec + 1.12 ms wall
+        //    overhead = 6.74 ms wall in Light) does NOT spuriously lift or oscillate,
+        //    while an 8 ms in-flight run lifts to FULL + 1000 permille CLPC busy.
+        clpc_set_light_effort(t.raw, LIGHT_FLOOR, 0);
+        clpc_idle_reset(t.raw);
+        clpc_set_busy_exec(t.raw, 132, 132, 2200);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 52);
+        t.poke();
+        // SAFETY: `idle_work` is initialized for `t`.
+        unsafe { bindings::cancel_delayed_work_sync(t.ctx().idle_work.get()) };
+        assert!(t.lift_timer_active());
+        let lifted_early = {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(t.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            unsafe {
+                (*t.ctx().state.get()).busy_start_ns = clpc_ktime_get_ns() - 6_740_000;
+            }
+            let r = clpc_lift_try_locked(t.ctx());
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
+            r
+        };
+        assert!(!lifted_early);
+        assert_eq!(read_tier(&t), ClpcEffortTier::Light);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+
+        let lifted = {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(t.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            unsafe {
+                (*t.ctx().state.get()).busy_start_ns =
+                    clpc_ktime_get_ns() - AURORA_CLPC_LIGHT_LIFT_NS;
+            }
+            let r = clpc_lift_try_locked(t.ctx());
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
+            r
+        };
+        assert!(lifted);
+        assert_eq!(read_tier(&t), ClpcEffortTier::Full);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
+        t.detach_timers();
+
+        // 6) Contrasting workload: 120 Hz light scroll bursts (~0.6-1.5 ms) must
+        //    still cleanly enter Light / UltraLight and never trip the lift guard.
+        clpc_set_light_effort(t.raw, LIGHT_FLOOR, ULTRA_FLOOR);
+        // 120 Hz scroll: 0.6 ms @ Full (72 permille -> 1532 us / 184 permille @ 618 MHz) -> LIGHT.
+        clpc_idle_reset(t.raw);
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 184, 1532), LIGHT_FLOOR);
+        }
+        // 120 Hz scroll: 1.2 ms @ Full (144 permille -> 3064 us / 368 permille @ 618 MHz) -> LIGHT.
+        clpc_idle_reset(t.raw);
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 368, 3064), LIGHT_FLOOR);
+        }
+        // 120 Hz light scroll: 0.6 ms @ 618 MHz (28 -> 72 permille) -> LIGHT.
+        clpc_idle_reset(t.raw);
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 72, 600), LIGHT_FLOOR);
+        }
+        // 120 Hz very light scroll: 0.4 ms @ 618 MHz (48 permille @ 618 MHz ->
+        // 88 permille / 731 us @ 338 MHz) steps FULL -> LIGHT -> ULTRA_LIGHT.
+        clpc_idle_reset(t.raw);
+        assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 48, 400), LIGHT_FLOOR);
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 48, 400), ULTRA_FLOOR);
+        }
+        assert!(clpc_is_ultra_light(t.raw));
+
+        // 1.5 ms in-flight burst in Light never lifts and cancels cleanly on drain.
+        clpc_set_busy_exec(t.raw, 184, 184, 1500);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        t.poke();
+        // SAFETY: `idle_work` is initialized for `t`.
+        unsafe { bindings::cancel_delayed_work_sync(t.ctx().idle_work.get()) };
+        let lifted_scroll = {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(t.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            unsafe {
+                (*t.ctx().state.get()).busy_start_ns = clpc_ktime_get_ns() - 1_500_000;
+            }
+            let r = clpc_lift_try_locked(t.ctx());
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
+            r
+        };
+        assert!(!lifted_scroll);
+        assert_eq!(read_tier(&t), ClpcEffortTier::Light);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        // SAFETY: `effort_timer` is initialized.
+        unsafe { bindings::hrtimer_cancel(t.ctx().raw_effort_timer()) };
+        assert!(!t.lift_timer_active());
     }
 }
