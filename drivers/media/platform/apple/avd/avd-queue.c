@@ -711,8 +711,14 @@ static void avd_queue_submit_work(struct work_struct *work)
 		ret = avd_pm_recover(avd);
 		avd->last_recover = jiffies ?: 1;
 		if (ret) {
-			WRITE_ONCE(avd->faulted, true);
-			dev_err(avd->dev, "decoder retired after a failed wake (%d)\n", ret);
+			if (ret == -EAGAIN) {
+				/* Still not powered off: rest again. */
+				avd->rest_until = (jiffies + AVD_POWER_CYCLE_REST) ?: 1;
+			} else {
+				WRITE_ONCE(avd->faulted, true);
+				dev_err(avd->dev, "decoder retired after a failed wake (%d)\n",
+					ret);
+			}
 			/*
 			 * Legacy codecs complete request controls inside ops->run(),
 			 * which fail skips; avd_retire() only completes frame_ops requests.
