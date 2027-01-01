@@ -597,13 +597,17 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 
 	for_each_cpu(j, policy->cpus) {
 		struct sugov_cpu *j_sg_cpu = &per_cpu(sugov_cpu, j);
+		unsigned long j_cap = arch_scale_cpu_capacity(j);
 		unsigned long boost;
 
-		boost = sugov_iowait_apply(j_sg_cpu, time, max_cap);
-		boost = max(boost, sugov_busy_boost(j_sg_cpu, max_cap));
+		boost = sugov_iowait_apply(j_sg_cpu, time, j_cap);
+		boost = max(boost, sugov_busy_boost(j_sg_cpu, j_cap));
 		sugov_get_util(j_sg_cpu, boost);
 
-		util = max(j_sg_cpu->util, util);
+		if (j_sg_cpu->util * max_cap > util * j_cap) {
+			util = j_sg_cpu->util;
+			max_cap = j_cap;
+		}
 	}
 
 	return get_next_freq(sg_policy, util, max_cap);

@@ -215,7 +215,6 @@ allOf:
                       contains:
                         enum:
                           - apple,t6030-scaler
-                          - apple,t6031-scaler
                           - apple,t8122-scaler
                 then:
                   properties:

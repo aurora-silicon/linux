@@ -41,3 +41,15 @@ void asahi_clpc_gpu_put(struct apple_clpc_gpu *gpu)
 {
 	apple_clpc_gpu_put(gpu);
 }
+
+unsigned int asahi_clpc_active_profile(void)
+{
+	switch (apple_clpc_active_profile()) {
+	case PLATFORM_PROFILE_LOW_POWER:
+		return ASAHI_CLPC_PROFILE_LOW_POWER;
+	case PLATFORM_PROFILE_PERFORMANCE:
+		return ASAHI_CLPC_PROFILE_PERFORMANCE;
+	default:
+		return ASAHI_CLPC_PROFILE_BALANCED;
+	}
+}

@@ -138,6 +138,16 @@ if trusted_refused; then
     refused_exit
 fi
 
+# "closed" is final for this boot: the driver opens the key store only while it
+# starts. Without it no key can be sealed, however often this asks.
+if [ -n "$diag" ] && [ "$(cat "$diag/keystore" 2>/dev/null || true)" = closed ]; then
+    if guard_refused; then
+        guard_exit
+    fi
+    log "the enclave's key store did not open; trusted keys and Touch ID are unavailable this boot"
+    exit 1
+fi
+
 verified=false
 while :; do
     key_id=$(printf 'new 32' | keyctl padd trusted aurora-sep-check @s 2>/dev/null || true)

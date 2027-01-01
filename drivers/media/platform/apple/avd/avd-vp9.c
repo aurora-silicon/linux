@@ -62,13 +62,16 @@
 #define VP9_ERR_RES(v)		FIELD_PREP(BIT(20), !!(v))
 #define VP9_HAS_REF(v)		FIELD_PREP(BIT(21), !!(v))
 #define VP9_SEG_ABS(v)		FIELD_PREP(BIT(22), !!(v))
-#define VP9_SEG_UDATA_TEMP(v)	FIELD_PREP(BIT(23), !!(v))
+#define VP9_SEG_TEMPORAL_UPDATE(v) FIELD_PREP(BIT(23), !!(v))
 #define VP9_SEG_UPDATE_MAP(v)	FIELD_PREP(BIT(24), !!(v))
 #define VP9_SEG_ENABLED(v)	FIELD_PREP(BIT(25), !!(v))
 #define VP9_SEG_RESET(v)	FIELD_PREP(BIT(26), !!(v))
 
+#define VP9_MAX_TILE_ROWS_LOG2	2
+#define VP9_MAX_TILE_ROWS	BIT(VP9_MAX_TILE_ROWS_LOG2)
 #define VP9_MAX_TILE_COLS_LOG2	4
 #define VP9_MAX_TILE_COLS	BIT(VP9_MAX_TILE_COLS_LOG2)
+#define AVD_VP9_MAX_TILES	(VP9_MAX_TILE_ROWS * VP9_MAX_TILE_COLS)
 #define VP9_REF_SCALE_SHIFT	14
 #define VP9_LAST_FRAME		1
 #define VP9_GOLDEN_FRAME	2
@@ -170,11 +173,18 @@ struct avd_vp9_frame_info {
 	struct v4l2_vp9_loop_filter lf;
 };
 
+struct avd_vp9_tile {
+	u32 offset;
+	u32 size;
+};
+
 struct avd_vp9_run {
 	struct avd_run base;
 
 	const struct v4l2_ctrl_vp9_frame *decode_params;
 	const struct v4l2_ctrl_vp9_compressed_hdr *prob_updates;
+	const struct avd_vp9_tile *tiles;
+	u32 num_tiles;
 };
 
 #define AVD_VP9_BANKS 2
@@ -203,8 +213,15 @@ struct avd_vp9_bank {
 	u32 submit_num;
 };
 
+#define AVD_VP9_ALL_PROBS GENMASK(V4L2_VP9_NUM_FRAME_CTX - 1, 0)
+
 struct avd_vp9_ctx {
-	struct v4l2_vp9_frame_context frame_context[4];
+	struct v4l2_vp9_frame_context frame_context[V4L2_VP9_NUM_FRAME_CTX];
+	/*
+	 * The tables in frame_context that are not what the stream expects, a
+	 * bit each: no frame has set them yet, or a frame was lost since.
+	 */
+	u8 stale_probs;
 	struct avd_vp9_frame_info last;
 	unsigned int nbanks;
 	struct avd_vp9_bank bank[AVD_VP9_BANKS];
@@ -224,6 +241,7 @@ struct avd_vp9_ctx {
 	struct {
 		struct v4l2_ctrl_vp9_frame decode_params;
 		struct v4l2_ctrl_vp9_compressed_hdr prob_updates;
+		struct avd_vp9_tile tiles[AVD_VP9_MAX_TILES];
 	} scratch;
 };
 
@@ -232,6 +250,51 @@ static bool avd_vp9_needs_counts(u32 flags)
 	return (flags & V4L2_VP9_FRAME_FLAG_REFRESH_FRAME_CTX) &&
 	       !(flags & (V4L2_VP9_FRAME_FLAG_PARALLEL_DEC_MODE |
 			  V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT));
+}
+
+/*
+ * A lost frame did not adapt its probability table, and the frames that load
+ * the table later were coded with the adapted one. Decoded with the old one
+ * they are garbage, which can make the decoder fail and needs a reset that
+ * other streams feel too. The next frame can also predict from the lost
+ * frame's motion vectors, whatever table it loads. So trust none of them until
+ * a frame resets them.
+ */
+static void avd_vp9_frame_lost(struct avd_vp9_ctx *vp9_ctx)
+{
+	vp9_ctx->stale_probs = AVD_VP9_ALL_PROBS;
+}
+
+/* The tables that are still stale after the resets of v4l2_vp9_reset_frame_ctx(). */
+static u8 avd_vp9_stale_after_reset(const struct v4l2_ctrl_vp9_frame *frame,
+				    u8 stale)
+{
+	if (frame->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
+			    V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT))
+		return 0;
+	if (!(frame->flags & V4L2_VP9_FRAME_FLAG_INTRA_ONLY))
+		return stale;
+
+	switch (frame->reset_frame_context) {
+	case V4L2_VP9_RESET_FRAME_CTX_ALL:
+		return 0;
+	case V4L2_VP9_RESET_FRAME_CTX_SPEC:
+		return stale & ~BIT(frame->frame_context_idx);
+	default:
+		return stale;
+	}
+}
+
+static bool avd_vp9_loads_stale_probs(const struct v4l2_ctrl_vp9_frame *frame,
+				      u8 stale)
+{
+	/* setup_past_independence() makes these load the first table. */
+	bool first = frame->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
+				     V4L2_VP9_FRAME_FLAG_INTRA_ONLY |
+				     V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT);
+
+	return avd_vp9_stale_after_reset(frame, stale) &
+	       BIT(first ? 0 : frame->frame_context_idx);
 }
 
 static bool avd_vp9_ready(struct avd_ctx *ctx)
@@ -316,6 +379,7 @@ static u32 make_flags1(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	struct avd_vp9_ctx *vp9_ctx = ctx->priv;
 	const struct v4l2_ctrl_vp9_frame *frame = run->decode_params;
 	struct avd_decoded_buffer *dst, *last, *golden, *alt;
+	bool seg_en, seg_map;
 
 	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
 	if (frame->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
@@ -360,15 +424,23 @@ static u32 make_flags1(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	flags |=
 		VP9_ERR_RES(frame->flags & V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT);
 
-	flags |= VP9_SEG_ABS(frame->seg.flags &
-			     V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE);
-	flags |= VP9_SEG_UDATA_TEMP(
-		frame->seg.flags & V4L2_VP9_SEGMENTATION_FLAG_UPDATE_DATA &&
-		frame->seg.flags & V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE);
-	flags |= VP9_SEG_UPDATE_MAP(frame->seg.flags &
-				    V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP);
-	flags |= VP9_SEG_ENABLED(frame->seg.flags &
-				 V4L2_VP9_SEGMENTATION_FLAG_ENABLED);
+	seg_en = !!(frame->seg.flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED);
+	seg_map = seg_en &&
+		  (frame->seg.flags & V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP);
+
+	flags |= VP9_SEG_ABS(seg_en &&
+			     (frame->seg.flags &
+			      V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE));
+	/*
+	 * VP9 6.2.11: segmentation_temporal_update depends on
+	 * segmentation_enabled and segmentation_update_map, independent of
+	 * segmentation_update_data (which only updates feature values).
+	 */
+	flags |= VP9_SEG_TEMPORAL_UPDATE(seg_map &&
+			(frame->seg.flags &
+			 V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE));
+	flags |= VP9_SEG_UPDATE_MAP(seg_map);
+	flags |= VP9_SEG_ENABLED(seg_en);
 
 	flags |= VP9_HAS_REF(avd_vp9_uses_prev_mv(frame, &vp9_ctx->last));
 
@@ -581,37 +653,25 @@ VISIBLE_IF_KUNIT int avd_vp9_next_tile(const u8 *data, u32 payload, bool last,
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_vp9_next_tile);
 
-static int set_tiles(struct avd_ctx *ctx, struct avd_vp9_run *run)
+static void set_tiles(struct avd_ctx *ctx, const struct avd_vp9_run *run)
 {
 	const struct v4l2_ctrl_vp9_frame *frame = run->decode_params;
 	struct avd_vp9_ctx *vp9_ctx = ctx->priv;
-	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
-	const u8 *data = vb2_plane_vaddr(&src->vb2_buf, 0);
-	u32 payload = vb2_get_plane_payload(&src->vb2_buf, 0);
-	u32 offset =
-		frame->uncompressed_header_size + frame->compressed_header_size;
-	u32 num_tile_rows = 1 << frame->tile_rows_log2;
-	u32 num_tile_cols = 1 << frame->tile_cols_log2;
-	u32 tile_size;
-	int ret;
+	u32 num_tile_rows = 1U << frame->tile_rows_log2;
+	u32 num_tile_cols = 1U << frame->tile_cols_log2;
+	u32 tile_idx = 0;
 
 	/* 6.2.6 Compute image size syntax */
 	u32 sb_64_cols = (((frame->frame_width_minus_1 + 8) >> 3) + 7) >> 3;
 	u32 sb_64_rows = (((frame->frame_height_minus_1 + 8) >> 3) + 7) >> 3;
 
-	for (int row = 0; row < num_tile_rows; row++)
-		for (int col = 0; col < num_tile_cols; col++) {
-			/* Every tile lies within the payload. */
-			ret = avd_vp9_next_tile(data, payload,
-						row == num_tile_rows - 1 &&
-						col == num_tile_cols - 1,
-						&offset, &tile_size);
-			if (ret)
-				return ret;
+	for (u32 row = 0; row < num_tile_rows; row++) {
+		for (u32 col = 0; col < num_tile_cols; col++) {
+			const struct avd_vp9_tile *tile = &run->tiles[tile_idx++];
 
 			ctx->job.num++;
-			push_coded_data(ctx, run->base.coded_in + offset, 0);
-			push(tile_size, "til_ab8_tile_size");
+			push_coded_data(ctx, run->base.coded_in + tile->offset, 0);
+			push(tile->size, "til_ab8_tile_size");
 			push(AVD_OP_SL_DIM_START |
 				     AVD_OP_SL_DIM_START_Y((row * sb_64_rows) /
 							   num_tile_rows) |
@@ -626,11 +686,9 @@ static int set_tiles(struct avd_ctx *ctx, struct avd_vp9_run *run)
 							      num_tile_cols - 1),
 			     "til_ac0_tile_dims");
 
-			offset += tile_size;
 			vp9_ctx->b->submit_num++;
 		}
-
-	return 0;
+	}
 }
 
 static void update_dec_buf_info(struct avd_decoded_buffer *buf,
@@ -779,6 +837,11 @@ avd_vp9_frame_fits(const struct v4l2_ctrl_vp9_frame *frame, u32 width,
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_vp9_frame_fits);
 
+static bool avd_vp9_allows_smaller_frames(const struct avd_dev *avd)
+{
+	return avd_backend_is_open(avd) || avd_backend_is_qfw(avd);
+}
+
 static int validate_dec_params(struct avd_ctx *ctx,
 			       const struct v4l2_ctrl_vp9_frame *dec_params)
 {
@@ -791,12 +854,14 @@ static int validate_dec_params(struct avd_ctx *ctx,
 	/*
 	 * The CAPTURE format is at least 64x64, the minimum of the VP9 frame
 	 * size range, so a smaller frame is decoded into a 64x64 buffer, as
-	 * H.264, HEVC and AV1 frames are. That is measured on the legacy
-	 * transport only. The firmware transports keep the 64-pixel floor
-	 * until it is measured there: an input their firmware does not
-	 * expect can reset the engine instead of failing the frame.
+	 * H.264, HEVC and AV1 frames are. Both open-firmware transports
+	 * (legacy and queued) build the same VP instruction program and
+	 * decode sub-64 frames directly. The Apple and Kopsia firmware
+	 * backends keep the 64-pixel floor until it is measured there: an
+	 * input their firmware does not expect can reset the engine instead
+	 * of failing the frame.
 	 */
-	if (!avd_backend_is_open(ctx->dev) &&
+	if (!avd_vp9_allows_smaller_frames(ctx->dev) &&
 	    (dec_params->frame_width_minus_1 + 1 < 64 ||
 	     dec_params->frame_height_minus_1 + 1 < 64))
 		return -EINVAL;
@@ -813,16 +878,17 @@ static int validate_dec_params(struct avd_ctx *ctx,
 			       64);
 
 	/*
-	 * A larger frame needs a new capture format. On the legacy transport
-	 * a smaller one is decoded into the current buffers with their
-	 * stride: VP9 inter frames can change size and keep predicting from
-	 * references of the old size, which set_refs() scales, so userspace
-	 * may keep the buffers. The firmware transports keep requiring the
-	 * format's size until that is measured there, as for the floor above.
+	 * A larger frame needs a new capture format. On the open-firmware
+	 * transports (legacy and queued) a smaller one is decoded into the
+	 * current buffers with their stride: VP9 inter frames can change
+	 * size and keep predicting from references of the old size, which
+	 * set_refs() scales, so userspace may keep the buffers. The Apple
+	 * and Kopsia firmware backends keep requiring the format's size
+	 * until that is measured there, as for the floor above.
 	 */
 	width = ctx->decoded_fmt.fmt.pix_mp.width;
 	height = ctx->decoded_fmt.fmt.pix_mp.height;
-	if (avd_backend_is_open(ctx->dev) ?
+	if (avd_vp9_allows_smaller_frames(ctx->dev) ?
 	    (aligned_width > width || aligned_height > height) :
 	    (aligned_width != width || aligned_height != height)) {
 		dev_err(ctx->dev->dev,
@@ -916,7 +982,6 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx, struct avd_vp9_bank *bank)
  */
 #define VP9_MIN_TILE_WIDTH_B64	4
 #define VP9_MAX_TILE_WIDTH_B64	64
-#define VP9_MAX_TILE_ROWS_LOG2	2
 
 VISIBLE_IF_KUNIT int
 avd_vp9_check_tiling(const struct v4l2_ctrl_vp9_frame *frame)
@@ -965,18 +1030,28 @@ static int avd_vp9_validate_frame(struct avd_ctx *ctx,
 	return avd_vp9_check_tiling(frame);
 }
 
-static int avd_vp9_check_tiles(struct avd_ctx *ctx,
-			       const struct v4l2_ctrl_vp9_frame *frame)
+static int avd_vp9_check_tiles(struct avd_ctx *ctx, struct avd_vp9_run *run)
 {
-	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
+	struct avd_vp9_ctx *vp9_ctx = ctx->priv;
+	const struct v4l2_ctrl_vp9_frame *frame = run->decode_params;
+	struct vb2_v4l2_buffer *src = run->base.bufs.src;
 	const u8 *data = src ? vb2_plane_vaddr(&src->vb2_buf, 0) : NULL;
 	u32 payload = src ? vb2_get_plane_payload(&src->vb2_buf, 0) : 0;
 	u32 offset =
 		frame->uncompressed_header_size + frame->compressed_header_size;
-	u32 num_tile_rows = 1U << frame->tile_rows_log2;
-	u32 num_tile_cols = 1U << frame->tile_cols_log2;
+	u32 num_tile_rows, num_tile_cols;
+	u32 tile_idx = 0;
 	u32 tile_size;
 	int ret;
+
+	if (frame->tile_rows_log2 > VP9_MAX_TILE_ROWS_LOG2 ||
+	    frame->tile_cols_log2 > VP9_MAX_TILE_COLS_LOG2)
+		return -EINVAL;
+
+	num_tile_rows = 1U << frame->tile_rows_log2;
+	num_tile_cols = 1U << frame->tile_cols_log2;
+	if (num_tile_rows * num_tile_cols > ARRAY_SIZE(vp9_ctx->scratch.tiles))
+		return -EINVAL;
 
 	for (u32 row = 0; row < num_tile_rows; row++) {
 		for (u32 col = 0; col < num_tile_cols; col++) {
@@ -986,10 +1061,16 @@ static int avd_vp9_check_tiles(struct avd_ctx *ctx,
 						&offset, &tile_size);
 			if (ret)
 				return ret;
+
+			vp9_ctx->scratch.tiles[tile_idx].offset = offset;
+			vp9_ctx->scratch.tiles[tile_idx].size = tile_size;
+			tile_idx++;
 			offset += tile_size;
 		}
 	}
 
+	run->tiles = vp9_ctx->scratch.tiles;
+	run->num_tiles = tile_idx;
 	return 0;
 }
 
@@ -1099,11 +1180,18 @@ static int avd_vp9_validate_run(struct avd_ctx *ctx, struct avd_vp9_run *run)
 		ret = avd_check_ix_grid(ctx, dec_params->frame_width_minus_1 + 1,
 					dec_params->frame_height_minus_1 + 1);
 	if (!ret)
-		ret = avd_vp9_check_tiles(ctx, dec_params);
+		ret = avd_vp9_check_tiles(ctx, run);
 	if (!ret)
 		ret = avd_vp9_check_refs(ctx, run);
 	if (ret)
 		return ret;
+
+	if (ctx->frame_refused) {
+		ctx->frame_refused = false;
+		avd_vp9_frame_lost(vp9_ctx);
+	}
+	if (avd_vp9_loads_stale_probs(dec_params, vp9_ctx->stale_probs))
+		return -EINVAL;
 
 	if (avd_backend_is_qfw(ctx->dev) && !avd_vp9_find_free_bank(vp9_ctx))
 		return -EBUSY;
@@ -1173,6 +1261,8 @@ static void avd_vp9_prepare_state(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	vp9_ctx->b->cur.tx_mode = run->prob_updates->tx_mode;
 
 	fctx_idx = v4l2_vp9_reset_frame_ctx(dec_params, vp9_ctx->frame_context);
+	vp9_ctx->stale_probs = avd_vp9_stale_after_reset(dec_params,
+							 vp9_ctx->stale_probs);
 	vp9_ctx->b->cur.frame_context_idx = fctx_idx;
 
 	vp9_ctx->b->probability_tables = vp9_ctx->frame_context[fctx_idx];
@@ -1216,10 +1306,8 @@ static int avd_vp9_run(struct avd_ctx *ctx)
 
 	set_header(ctx, &run);
 	vp9_ctx->b->submit_num = 0;
-	ret = set_tiles(ctx, &run);
+	set_tiles(ctx, &run);
 	avd_run_postamble(ctx, &run.base);
-	if (ret)
-		return ret;
 
 	if (avd_backend_is_qfw(ctx->dev)) {
 		/* Forward updates need no hardware result; publish before next prepare. */
@@ -1250,8 +1338,10 @@ static void avd_vp9_update_probs(struct avd_ctx *ctx,
 		return;
 
 	/* v4l2-specific stuff */
-	if (result == VB2_BUF_STATE_ERROR)
+	if (result == VB2_BUF_STATE_ERROR) {
+		avd_vp9_frame_lost(vp9_ctx);
 		goto out;
+	}
 
 	/*
 	 * vp9 stuff
@@ -1410,6 +1500,13 @@ static void avd_vp9_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src,
 	buf->bank = 0;
 	/* Also covers old queue firmware and preparation/submission failures. */
 	avd_vp9_update_probs(ctx, bank, result);
+	/*
+	 * Forward updates were published at submission, but the motion vectors
+	 * are lost. A frame built since has its own, or fails here itself.
+	 */
+	if (result == VB2_BUF_STATE_ERROR && bank == vp9_ctx->b &&
+	    !avd_vp9_needs_counts(bank->cur.flags))
+		avd_vp9_frame_lost(vp9_ctx);
 	WRITE_ONCE(bank->busy, false);
 }
 
@@ -1515,6 +1612,7 @@ static int avd_vp9_start(struct avd_ctx *ctx)
 
 	vp9_ctx->nbanks = avd_qfw_has_vp_done(ctx->dev) ? AVD_VP9_BANKS : 1;
 	vp9_ctx->b = &vp9_ctx->bank[0];
+	vp9_ctx->stale_probs = AVD_VP9_ALL_PROBS;
 	for (unsigned int i = 0; i < ARRAY_SIZE(vp9_ctx->seg_buf); i++) {
 		ret = avd_buf_alloc(ctx->dev, &vp9_ctx->seg_buf[i],
 				    avd_vp9_seg_map_size(fmt_width(ctx),
@@ -1609,10 +1707,9 @@ static int avd_vp9_frame_prepare(struct avd_ctx *ctx, struct avd_frame *f)
 	const struct v4l2_ctrl_vp9_compressed_hdr *prob_updates;
 	const struct v4l2_ctrl_vp9_frame *frame;
 	struct avd_decoded_buffer *dst, *ref_buf[3];
-	const u8 *src_data;
 	u8 *fp, *dim, *hdr, *bufs;
 	u32 num_cols, num_rows, num_tiles, sb_cols, sb_rows;
-	u32 bytesperline, payload, offset, tile_size, dims;
+	u32 bytesperline, dims;
 	bool intra_only;
 	unsigned int i, row, col, tile_idx = 0;
 	int ret;
@@ -1765,32 +1862,22 @@ static int avd_vp9_frame_prepare(struct avd_ctx *ctx, struct avd_frame *f)
 	avd_t6040_put_le16(fp, AVD_T6040_VP9_TILE_INFO_OFF, num_cols);
 	avd_t6040_put_le16(fp, AVD_T6040_VP9_TILE_INFO_OFF + 2, num_rows);
 
-	src_data = vb2_plane_vaddr(&f->src->vb2_buf, 0);
-	payload = vb2_get_plane_payload(&f->src->vb2_buf, 0);
-	offset = frame->uncompressed_header_size + frame->compressed_header_size;
 	sb_cols = (((frame->frame_width_minus_1 + 8) >> 3) + 7) >> 3;
 	sb_rows = (((frame->frame_height_minus_1 + 8) >> 3) + 7) >> 3;
 
 	for (row = 0; row < num_rows; row++) {
 		for (col = 0; col < num_cols; col++) {
+			const struct avd_vp9_tile *tile = &run.tiles[tile_idx];
 			u8 *w = fp + AVD_T6040_VP9_WORKS_OFF +
 				tile_idx * AVD_T6040_VP9_WORK_STRIDE;
-			dma_addr_t coded;
+			dma_addr_t coded = run.base.coded_in + tile->offset;
 
-			ret = avd_vp9_next_tile(src_data, payload,
-						row == num_rows - 1 &&
-						col == num_cols - 1,
-						&offset, &tile_size);
-			if (ret)
-				return ret;
-
-			coded = run.base.coded_in + offset;
 			avd_t6040_put_le16(w, 0x04, tile_idx);
 			avd_t6040_put_le16(w, 0x0a, tile_idx);
 			avd_t6040_put_le16(w, 0x0c, 0x0004);
 			avd_t6040_put_le16(w, 0x12, avd_t6040_hi10(coded));
 			avd_t6040_put_le32(w, 0x14, (u32)coded);
-			avd_t6040_put_le32(w, 0x18, tile_size);
+			avd_t6040_put_le32(w, 0x18, tile->size);
 			avd_t6040_put_le16(w, 0x1c, (col * sb_cols) / num_cols);
 			avd_t6040_put_le16(w, 0x1e, (row * sb_rows) / num_rows);
 			avd_t6040_put_le16(w, 0x20,
@@ -1798,7 +1885,6 @@ static int avd_vp9_frame_prepare(struct avd_ctx *ctx, struct avd_frame *f)
 			avd_t6040_put_le16(w, 0x22,
 					   ((row + 1) * sb_rows) / num_rows - 1);
 
-			offset += tile_size;
 			tile_idx++;
 		}
 	}
@@ -2577,6 +2663,96 @@ static void avd_vp9_make_flags1_refs_test(struct kunit *test)
 	avd_ref_withdraw(ctx, ref_a);
 }
 
+static void avd_vp9_make_flags1_seg_test(struct kunit *test)
+{
+	const u32 seg_mask = VP9_SEG_ABS(1) | VP9_SEG_TEMPORAL_UPDATE(1) |
+			     VP9_SEG_UPDATE_MAP(1) | VP9_SEG_ENABLED(1);
+	const struct {
+		const char *name;
+		u8 seg_flags;
+		u32 expected;
+	} cases[] = {
+		{
+			"temporal map update without update_data",
+			V4L2_VP9_SEGMENTATION_FLAG_ENABLED |
+			V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP |
+			V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE,
+			VP9_SEG_ENABLED(1) | VP9_SEG_UPDATE_MAP(1) |
+			VP9_SEG_TEMPORAL_UPDATE(1),
+		},
+		{
+			"temporal map update with update_data and abs",
+			V4L2_VP9_SEGMENTATION_FLAG_ENABLED |
+			V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP |
+			V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE |
+			V4L2_VP9_SEGMENTATION_FLAG_UPDATE_DATA |
+			V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE,
+			VP9_SEG_ENABLED(1) | VP9_SEG_UPDATE_MAP(1) |
+			VP9_SEG_TEMPORAL_UPDATE(1) | VP9_SEG_ABS(1),
+		},
+		{
+			"persisted abs feature mode without map or data update",
+			V4L2_VP9_SEGMENTATION_FLAG_ENABLED |
+			V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE,
+			VP9_SEG_ENABLED(1) | VP9_SEG_ABS(1),
+		},
+		{
+			"temporal flag ignored when update_map is clear",
+			V4L2_VP9_SEGMENTATION_FLAG_ENABLED |
+			V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE |
+			V4L2_VP9_SEGMENTATION_FLAG_UPDATE_DATA,
+			VP9_SEG_ENABLED(1),
+		},
+		{
+			"all seg bits cleared when segmentation is disabled",
+			V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP |
+			V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE |
+			V4L2_VP9_SEGMENTATION_FLAG_UPDATE_DATA |
+			V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE,
+			0,
+		},
+	};
+	struct avd_decoded_buffer *dst;
+	struct avd_vp9_ctx *vp9_ctx;
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct avd_frame building = {};
+	struct v4l2_ctrl_vp9_frame frame = {
+		.flags = V4L2_VP9_FRAME_FLAG_SHOW_FRAME,
+	};
+	struct avd_vp9_run run = {};
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	vp9_ctx = kunit_kzalloc(test, sizeof(*vp9_ctx), GFP_KERNEL);
+	dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, vp9_ctx);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+
+	ctx->dev = avd;
+	ctx->priv = vp9_ctx;
+	spin_lock_init(&ctx->ref_lock);
+	INIT_LIST_HEAD(&ctx->refs);
+	init_waitqueue_head(&ctx->ref_wait);
+	building.ctx = ctx;
+	avd->building = &building;
+
+	run.base.bufs.dst = &dst->base.vb;
+	run.decode_params = &frame;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		u32 flags;
+
+		frame.seg.flags = cases[i].seg_flags;
+		flags = make_flags1(ctx, &run) & seg_mask;
+		KUNIT_EXPECT_EQ_MSG(test, flags, cases[i].expected, "%s",
+				    cases[i].name);
+		avd_frame_put_refs(&building);
+	}
+}
+
 static void avd_vp9_check_refs_self_dst_test(struct kunit *test)
 {
 	struct avd_decoded_buffer *dst, *ref;
@@ -2640,11 +2816,515 @@ static void avd_vp9_check_refs_self_dst_test(struct kunit *test)
 	avd_ref_withdraw(ctx, ref);
 }
 
+static void avd_vp9_single_fetch_tiles_test(struct kunit *test)
+{
+	static const u32 sizes_2x2[4] = { 3, 5, 2, 4 };
+	static const u32 offsets_2x2[4] = { 6, 13, 22, 24 };
+	struct avd_vp9_kunit_mem src_mem;
+	struct vb2_v4l2_buffer *src;
+	struct vb2_queue *out_q;
+	struct avd_vp9_ctx *vp9_ctx;
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct avd_vp9_run *run;
+	struct v4l2_ctrl_vp9_frame frame = {
+		.frame_width_minus_1 = 1919,
+		.frame_height_minus_1 = 1079,
+		.uncompressed_header_size = 1,
+		.compressed_header_size = 1,
+		.tile_rows_log2 = 1,
+		.tile_cols_log2 = 1,
+	};
+	u8 *payload;
+	u32 pos;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	vp9_ctx = kunit_kzalloc(test, sizeof(*vp9_ctx), GFP_KERNEL);
+	src = kunit_kzalloc(test, sizeof(*src), GFP_KERNEL);
+	out_q = kunit_kzalloc(test, sizeof(*out_q), GFP_KERNEL);
+	run = kunit_kzalloc(test, sizeof(*run), GFP_KERNEL);
+	payload = kunit_kzalloc(test, 512, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, vp9_ctx);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	KUNIT_ASSERT_NOT_NULL(test, out_q);
+	KUNIT_ASSERT_NOT_NULL(test, run);
+	KUNIT_ASSERT_NOT_NULL(test, payload);
+
+	ctx->dev = avd;
+	ctx->priv = vp9_ctx;
+	vp9_ctx->nbanks = 1;
+	vp9_ctx->b = &vp9_ctx->bank[0];
+
+	out_q->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	out_q->mem_ops = &avd_vp9_kunit_mem_ops;
+	src_mem = (struct avd_vp9_kunit_mem){
+		.dma = 0x220000000ULL,
+		.vaddr = payload,
+	};
+	src->vb2_buf.vb2_queue = out_q;
+	src->vb2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src->vb2_buf.num_planes = 1;
+	src->vb2_buf.planes[0].mem_priv = &src_mem;
+	src->vb2_buf.planes[0].length = 512;
+
+	/* Build a 2x2 (4-tile) payload after a 2-byte header. */
+	pos = 2;
+	for (unsigned int i = 0; i < 4; i++) {
+		if (i < 3) {
+			put_unaligned_be32(sizes_2x2[i], payload + pos);
+			pos += 4;
+		}
+		memset(payload + pos, 0x10 + i, sizes_2x2[i]);
+		pos += sizes_2x2[i];
+	}
+	src->vb2_buf.planes[0].bytesused = pos;
+
+	run->base.bufs.src = src;
+	run->base.coded_in = src_mem.dma;
+	run->decode_params = &frame;
+
+	KUNIT_ASSERT_EQ(test, avd_vp9_check_tiles(ctx, run), 0);
+	KUNIT_ASSERT_EQ(test, run->num_tiles, 4U);
+	for (unsigned int i = 0; i < 4; i++) {
+		KUNIT_EXPECT_EQ(test, run->tiles[i].offset, offsets_2x2[i]);
+		KUNIT_EXPECT_EQ(test, run->tiles[i].size, sizes_2x2[i]);
+	}
+
+	/*
+	 * Corrupt the mmap'd source buffer after validation to simulate a
+	 * concurrent userspace write (TOCTOU); set_tiles() must emit the
+	 * originally validated tile snapshot rather than re-reading src.
+	 */
+	memset(payload, 0xff, pos);
+	KUNIT_ASSERT_EQ(test, avd_init_job(ctx, AVD_CODEC_VP9, 5), 0);
+	vp9_ctx->b->submit_num = 0;
+	set_tiles(ctx, run);
+
+	KUNIT_EXPECT_FALSE(test, ctx->job.overflow);
+	KUNIT_EXPECT_EQ(test, ctx->job.num, 4U);
+	KUNIT_EXPECT_EQ(test, vp9_ctx->b->submit_num, 4U);
+	for (unsigned int i = 0; i < 4; i++) {
+		const struct avd_segment *seg = &ctx->job.segments[i + 1];
+		dma_addr_t expected = src_mem.dma + offsets_2x2[i];
+
+		KUNIT_ASSERT_EQ(test, seg->num, 5U);
+		KUNIT_EXPECT_EQ(test, seg->instructions[0],
+				(u32)(AVD_OP_CODED_DATA |
+				      AVD_OP_CODED_DATA_ADDR((u32)(expected >> 32))));
+		KUNIT_EXPECT_EQ(test, seg->instructions[1],
+				(u32)(expected & 0xffffffff));
+		KUNIT_EXPECT_EQ(test, seg->instructions[2], sizes_2x2[i]);
+	}
+	kvfree(ctx->job.segments);
+	ctx->job.segments = NULL;
+
+	/* Exercise the maximum 4x16 (64-tile) snapshot boundary. */
+	frame.frame_width_minus_1 = 4095;
+	frame.frame_height_minus_1 = 2159;
+	frame.tile_rows_log2 = VP9_MAX_TILE_ROWS_LOG2;
+	frame.tile_cols_log2 = VP9_MAX_TILE_COLS_LOG2;
+	pos = 2;
+	for (unsigned int i = 0; i < AVD_VP9_MAX_TILES; i++) {
+		u32 tsz = (i % 3) + 1;
+
+		if (i < AVD_VP9_MAX_TILES - 1) {
+			put_unaligned_be32(tsz, payload + pos);
+			pos += 4;
+		}
+		memset(payload + pos, 0x20 + i, tsz);
+		pos += tsz;
+	}
+	src->vb2_buf.planes[0].bytesused = pos;
+
+	KUNIT_ASSERT_EQ(test, avd_vp9_check_tiles(ctx, run), 0);
+	KUNIT_ASSERT_EQ(test, run->num_tiles, (u32)AVD_VP9_MAX_TILES);
+
+	memset(payload, 0x00, pos);
+	KUNIT_ASSERT_EQ(test, avd_init_job(ctx, AVD_CODEC_VP9,
+					   AVD_VP9_MAX_TILES + 1), 0);
+	vp9_ctx->b->submit_num = 0;
+	set_tiles(ctx, run);
+	KUNIT_EXPECT_FALSE(test, ctx->job.overflow);
+	KUNIT_EXPECT_EQ(test, ctx->job.num, (u32)AVD_VP9_MAX_TILES);
+	KUNIT_EXPECT_EQ(test, vp9_ctx->b->submit_num, (u32)AVD_VP9_MAX_TILES);
+	for (unsigned int i = 0; i < AVD_VP9_MAX_TILES; i++) {
+		const struct avd_segment *seg = &ctx->job.segments[i + 1];
+		dma_addr_t expected = src_mem.dma + run->tiles[i].offset;
+
+		KUNIT_ASSERT_EQ(test, seg->num, 5U);
+		KUNIT_EXPECT_EQ(test, seg->instructions[1],
+				(u32)(expected & 0xffffffff));
+		KUNIT_EXPECT_EQ(test, seg->instructions[2],
+				run->tiles[i].size);
+	}
+	kvfree(ctx->job.segments);
+	ctx->job.segments = NULL;
+
+	/* Invalid tile log2 bounds and NULL src must be rejected. */
+	frame.tile_rows_log2 = VP9_MAX_TILE_ROWS_LOG2 + 1;
+	KUNIT_EXPECT_EQ(test, avd_vp9_check_tiles(ctx, run), -EINVAL);
+	frame.tile_rows_log2 = 0;
+	frame.tile_cols_log2 = VP9_MAX_TILE_COLS_LOG2 + 1;
+	KUNIT_EXPECT_EQ(test, avd_vp9_check_tiles(ctx, run), -EINVAL);
+	frame.tile_cols_log2 = 0;
+	run->base.bufs.src = NULL;
+	KUNIT_EXPECT_EQ(test, avd_vp9_check_tiles(ctx, run), -EINVAL);
+}
+
+static void avd_vp9_frame_prepare_tiles_test(struct kunit *test)
+{
+	static const struct v4l2_ctrl_config frame_cfg = {
+		.id = V4L2_CID_STATELESS_VP9_FRAME,
+	};
+	static const struct v4l2_ctrl_config hdr_cfg = {
+		.id = V4L2_CID_STATELESS_VP9_COMPRESSED_HDR,
+	};
+	static const struct avd_variant variant = {
+		.revision = 4,
+		.quirks = AVD_QUIRK_LSR,
+		.capabilities = BIT(AVD_CODEC_VP9),
+	};
+	static const u32 sizes_2x2[4] = { 3, 5, 2, 4 };
+	static const u32 offsets_2x2[4] = { 6, 13, 22, 24 };
+	struct avd_vp9_kunit_mem src_mem, dst_mem;
+	struct avd_decoded_buffer *dst;
+	struct vb2_v4l2_buffer *src;
+	struct vb2_queue *out_q, *cap_q;
+	struct avd_vp9_ctx *vp9_ctx;
+	struct avd_vp9_probs *probs;
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct v4l2_ctrl *fctrl, *hctrl;
+	struct v4l2_ctrl_vp9_frame *frame;
+	struct avd_buf fp_buf = {};
+	struct avd_frame f = {};
+	u8 *payload, *seg0, *seg1;
+	u32 pos;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	vp9_ctx = kunit_kzalloc(test, sizeof(*vp9_ctx), GFP_KERNEL);
+	src = kunit_kzalloc(test, sizeof(*src), GFP_KERNEL);
+	dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	out_q = kunit_kzalloc(test, sizeof(*out_q), GFP_KERNEL);
+	cap_q = kunit_kzalloc(test, sizeof(*cap_q), GFP_KERNEL);
+	probs = kunit_kzalloc(test, sizeof(*probs), GFP_KERNEL);
+	payload = kunit_kzalloc(test, 64, GFP_KERNEL);
+	seg0 = kunit_kzalloc(test, 64, GFP_KERNEL);
+	seg1 = kunit_kzalloc(test, 64, GFP_KERNEL);
+	fp_buf.cpu = kvzalloc(AVD_T6040_VP9_END, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, vp9_ctx);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	KUNIT_ASSERT_NOT_NULL(test, out_q);
+	KUNIT_ASSERT_NOT_NULL(test, cap_q);
+	KUNIT_ASSERT_NOT_NULL(test, probs);
+	KUNIT_ASSERT_NOT_NULL(test, payload);
+	KUNIT_ASSERT_NOT_NULL(test, seg0);
+	KUNIT_ASSERT_NOT_NULL(test, seg1);
+	KUNIT_ASSERT_NOT_NULL(test, fp_buf.cpu);
+
+	fp_buf.size = AVD_T6040_VP9_END;
+	memset(seg0, 0x5a, 64);
+	memset(seg1, 0x5a, 64);
+
+	avd->variant = &variant;
+	avd->capabilities = BIT(AVD_CODEC_VP9);
+	avd->backend = &avd_open_backend;
+
+	ctx->dev = avd;
+	ctx->priv = vp9_ctx;
+	/* Leave ctx->fh.m2m_ctx NULL to prove prepare uses f->src, not m2m_ctx. */
+	ctx->coded_fmt_desc = avd_find_coded_fmt_desc(ctx,
+						      V4L2_PIX_FMT_VP9_FRAME);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->coded_fmt_desc);
+	ctx->coded_fmt.fmt.pix_mp.width = 1920;
+	ctx->coded_fmt.fmt.pix_mp.height = 1088;
+	ctx->decoded_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+	ctx->decoded_fmt.fmt.pix_mp.width = 1920;
+	ctx->decoded_fmt.fmt.pix_mp.height = 1088;
+	ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = 1920;
+	ctx->image_fmt = AVD_IMG_FMT_420_8BIT;
+	fill_comp(&ctx->comp, AVD_IMG_FMT_420_8BIT, 1920, 1088);
+	ctx->fifo_size = avd_fifo_size(1920, 1088);
+	spin_lock_init(&ctx->ref_lock);
+	INIT_LIST_HEAD(&ctx->refs);
+	init_waitqueue_head(&ctx->ref_wait);
+
+	out_q->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	out_q->mem_ops = &avd_vp9_kunit_mem_ops;
+	cap_q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	cap_q->mem_ops = &avd_vp9_kunit_mem_ops;
+
+	pos = 2;
+	for (unsigned int i = 0; i < 4; i++) {
+		if (i < 3) {
+			put_unaligned_be32(sizes_2x2[i], payload + pos);
+			pos += 4;
+		}
+		memset(payload + pos, 0x30 + i, sizes_2x2[i]);
+		pos += sizes_2x2[i];
+	}
+
+	src_mem = (struct avd_vp9_kunit_mem){
+		.dma = 0x220000000ULL,
+		.vaddr = payload,
+	};
+	dst_mem = (struct avd_vp9_kunit_mem){
+		.dma = 0x230000000ULL,
+		.vaddr = NULL,
+	};
+
+	src->vb2_buf.vb2_queue = out_q;
+	src->vb2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src->vb2_buf.num_planes = 1;
+	src->vb2_buf.planes[0].mem_priv = &src_mem;
+	src->vb2_buf.planes[0].length = 64;
+	src->vb2_buf.planes[0].bytesused = pos;
+
+	dst->base.vb.vb2_buf.vb2_queue = cap_q;
+	dst->base.vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst->base.vb.vb2_buf.num_planes = 1;
+	dst->base.vb.vb2_buf.planes[0].mem_priv = &dst_mem;
+	dst->base.vb.vb2_buf.planes[0].length = 1920 * 1088 * 2;
+
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 2);
+	fctrl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &frame_cfg, NULL);
+	hctrl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &hdr_cfg, NULL);
+	KUNIT_ASSERT_EQ(test, ctx->ctrl_hdl.error, 0);
+	KUNIT_ASSERT_NOT_NULL(test, fctrl);
+	KUNIT_ASSERT_NOT_NULL(test, hctrl);
+
+	frame = fctrl->p_cur.p;
+	frame->profile = 0;
+	frame->bit_depth = 8;
+	frame->frame_width_minus_1 = 1279;
+	frame->frame_height_minus_1 = 719;
+	frame->flags = V4L2_VP9_FRAME_FLAG_KEY_FRAME;
+	frame->uncompressed_header_size = 1;
+	frame->compressed_header_size = 1;
+	frame->tile_rows_log2 = 1;
+	frame->tile_cols_log2 = 1;
+
+	vp9_ctx->nbanks = 1;
+	vp9_ctx->b = &vp9_ctx->bank[0];
+	vp9_ctx->b->bufs.probs.cpu = probs;
+	vp9_ctx->seg_buf[0].cpu = seg0;
+	vp9_ctx->seg_buf[0].size = 64;
+	vp9_ctx->seg_buf[1].cpu = seg1;
+	vp9_ctx->seg_buf[1].size = 64;
+	vp9_ctx->last.valid = true;
+	vp9_ctx->last.width = 1920;
+	vp9_ctx->last.height = 1080;
+	vp9_ctx->seg_cur = 0;
+	vp9_ctx->seg_reset = false;
+	vp9_ctx->frame_context[0].tx8[0][0] = 0x77;
+
+	f.ctx = ctx;
+	f.src = src;
+	f.dst = &dst->base.vb;
+	f.fp = &fp_buf;
+	avd->building = &f;
+
+	KUNIT_ASSERT_EQ(test, avd_vp9_frame_prepare(ctx, &f), 0);
+	KUNIT_EXPECT_EQ(test, avd_t6040_get_le16(fp_buf.cpu, AVD_T6040_VP9_NUM_WORKS),
+			4);
+	for (unsigned int i = 0; i < 4; i++) {
+		const u8 *w = (const u8 *)fp_buf.cpu + AVD_T6040_VP9_WORKS_OFF +
+			      i * AVD_T6040_VP9_WORK_STRIDE;
+		dma_addr_t expected = src_mem.dma + offsets_2x2[i];
+
+		KUNIT_EXPECT_EQ(test, avd_t6040_get_le16(w, 0x12),
+				avd_t6040_hi10(expected));
+		KUNIT_EXPECT_EQ(test, avd_t6040_get_le32(w, 0x14),
+				(u32)expected);
+		KUNIT_EXPECT_EQ(test, avd_t6040_get_le32(w, 0x18),
+				sizes_2x2[i]);
+	}
+	avd_frame_put_refs(&f);
+	avd_ref_withdraw(ctx, dst);
+
+	/* Corrupting tile headers must fail before mutating VP9 state. */
+	memset(payload, 0xff, pos);
+	vp9_ctx->seg_cur = 0;
+	vp9_ctx->seg_reset = false;
+	memset(seg1, 0x5a, 64);
+	vp9_ctx->frame_context[0].tx8[0][0] = 0x77;
+
+	KUNIT_EXPECT_EQ(test, avd_vp9_frame_prepare(ctx, &f), -EINVAL);
+	KUNIT_EXPECT_EQ(test, vp9_ctx->frame_context[0].tx8[0][0], (u8)0x77);
+	KUNIT_EXPECT_EQ(test, vp9_ctx->seg_cur, 0U);
+	KUNIT_EXPECT_FALSE(test, vp9_ctx->seg_reset);
+	KUNIT_EXPECT_EQ(test, seg1[0], (u8)0x5a);
+	avd_frame_put_refs(&f);
+	avd_ref_withdraw(ctx, dst);
+
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+	kvfree(fp_buf.cpu);
+}
+
+static void avd_vp9_stale_probs_test(struct kunit *test)
+{
+	static const u32 intra = V4L2_VP9_FRAME_FLAG_INTRA_ONLY;
+	static const struct {
+		const char *name;
+		u32 flags;
+		u8 reset, idx, stale;
+		bool refused;
+		u8 left;
+	} cases[] = {
+		{ "key", V4L2_VP9_FRAME_FLAG_KEY_FRAME, 0, 2, 0xf, false, 0 },
+		{ "error resilient", V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT, 0, 3, 0xf, false, 0 },
+		{ "inter", 0, 0, 0, 0xf, true, 0xf },
+		{ "inter, good table", 0, 0, 2, 0xb, false, 0xb },
+		{ "inter, one stale table", 0, 0, 2, 0x4, true, 0x4 },
+		/* Only intra-only frames act on the reset field here. */
+		{ "inter, reset ignored", 0, V4L2_VP9_RESET_FRAME_CTX_ALL, 0, 0xf, true, 0xf },
+		{ "intra, no reset", intra, V4L2_VP9_RESET_FRAME_CTX_NONE, 0, 0xf, true, 0xf },
+		{ "intra, resets all", intra, V4L2_VP9_RESET_FRAME_CTX_ALL, 3, 0xf, false, 0 },
+		{ "intra, resets the first", intra,
+		  V4L2_VP9_RESET_FRAME_CTX_SPEC, 0, 0xf, false, 0xe },
+		/* It loads the first table, whichever it resets. */
+		{ "intra, resets another", intra,
+		  V4L2_VP9_RESET_FRAME_CTX_SPEC, 1, 0xf, true, 0xd },
+		{ "intra, nothing stale", intra, V4L2_VP9_RESET_FRAME_CTX_NONE, 1, 0, false, 0 },
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct v4l2_ctrl_vp9_frame frame = {
+			.flags = cases[i].flags,
+			.reset_frame_context = cases[i].reset,
+			.frame_context_idx = cases[i].idx,
+		};
+
+		KUNIT_EXPECT_EQ_MSG(test, cases[i].refused,
+				    avd_vp9_loads_stale_probs(&frame, cases[i].stale),
+				    "%s", cases[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, cases[i].left,
+				    avd_vp9_stale_after_reset(&frame, cases[i].stale),
+				    "%s", cases[i].name);
+	}
+}
+
+static void avd_vp9_validate_dec_params_transport_test(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		const struct avd_backend_ops *backend;
+		bool allows_smaller;
+	} backends[] = {
+		{ "open-compat", &avd_open_backend, true },
+		{ "open-queue", &avd_qfw_backend, true },
+		{ "apple", &avd_apple_backend, false },
+		{ "kopsia", &avd_kopsia_backend, false },
+		{ "none", NULL, false },
+	};
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct v4l2_ctrl_vp9_frame frame = {};
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	ctx->dev = avd;
+	ctx->decoded_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(backends); i++) {
+		int small_ret = backends[i].allows_smaller ? 0 : -EINVAL;
+
+		avd->backend = backends[i].backend;
+
+		/* Sub-64x64 into a 64x64 CAPTURE buffer. */
+		ctx->coded_fmt.fmt.pix_mp.width = 64;
+		ctx->coded_fmt.fmt.pix_mp.height = 64;
+		ctx->decoded_fmt.fmt.pix_mp.width = 64;
+		ctx->decoded_fmt.fmt.pix_mp.height = 64;
+
+		frame.frame_width_minus_1 = 7;
+		frame.frame_height_minus_1 = 7;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    small_ret, "%s 8x8 in 64x64",
+				    backends[i].name);
+
+		frame.frame_width_minus_1 = 31;
+		frame.frame_height_minus_1 = 15;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    small_ret, "%s 32x16 in 64x64",
+				    backends[i].name);
+
+		frame.frame_width_minus_1 = 63;
+		frame.frame_height_minus_1 = 31;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    small_ret, "%s 64x32 in 64x64",
+				    backends[i].name);
+
+		frame.frame_width_minus_1 = 31;
+		frame.frame_height_minus_1 = 63;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    small_ret, "%s 32x64 in 64x64",
+				    backends[i].name);
+
+		/* Exact 64x64 works on every backend. */
+		frame.frame_width_minus_1 = 63;
+		frame.frame_height_minus_1 = 63;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    0, "%s 64x64 in 64x64",
+				    backends[i].name);
+
+		/* In-place smaller-than-CAPTURE resize (960x540 in 1920x1088). */
+		ctx->coded_fmt.fmt.pix_mp.width = 1920;
+		ctx->coded_fmt.fmt.pix_mp.height = 1088;
+		ctx->decoded_fmt.fmt.pix_mp.width = 1920;
+		ctx->decoded_fmt.fmt.pix_mp.height = 1088;
+
+		frame.frame_width_minus_1 = 959;
+		frame.frame_height_minus_1 = 539;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    small_ret, "%s 960x540 in 1920x1088",
+				    backends[i].name);
+
+		/* Exact 1920x1080 (aligns to 1920x1088) works on every backend. */
+		frame.frame_width_minus_1 = 1919;
+		frame.frame_height_minus_1 = 1079;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    0, "%s 1920x1080 in 1920x1088",
+				    backends[i].name);
+
+		/* Larger than CAPTURE is refused on every backend. */
+		frame.frame_width_minus_1 = 1983;
+		frame.frame_height_minus_1 = 1079;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    -EINVAL, "%s 1984x1080 in 1920x1088",
+				    backends[i].name);
+
+		/* Larger than OUTPUT coded_fmt is refused even if CAPTURE fits. */
+		ctx->coded_fmt.fmt.pix_mp.width = 640;
+		ctx->coded_fmt.fmt.pix_mp.height = 368;
+		frame.frame_width_minus_1 = 959;
+		frame.frame_height_minus_1 = 539;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    -EINVAL, "%s 960x540 > coded 640x368",
+				    backends[i].name);
+	}
+}
+
 static struct kunit_case avd_vp9_state_test_cases[] = {
 	KUNIT_CASE(avd_vp9_uses_prev_mv_test),
 	KUNIT_CASE(avd_vp9_past_independence_seg_reset_test),
 	KUNIT_CASE(avd_vp9_make_flags1_refs_test),
+	KUNIT_CASE(avd_vp9_make_flags1_seg_test),
 	KUNIT_CASE(avd_vp9_check_refs_self_dst_test),
+	KUNIT_CASE(avd_vp9_single_fetch_tiles_test),
+	KUNIT_CASE(avd_vp9_frame_prepare_tiles_test),
+	KUNIT_CASE(avd_vp9_stale_probs_test),
+	KUNIT_CASE(avd_vp9_validate_dec_params_transport_test),
 	{}
 };
 

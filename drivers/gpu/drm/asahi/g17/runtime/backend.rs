@@ -443,7 +443,12 @@ impl job::Backend for Backend {
         if kept_host {
             sync_input::note_partial();
         }
-        sync_input::Sources::new(heads, sources, coalesced_errors, publication_waits, chain).ok()
+        let sources =
+            sync_input::Sources::new(heads, sources, coalesced_errors, publication_waits, chain).ok()?;
+        if !self.context.is_m5() && sources.reserve_native().is_err() {
+            return refuse(Refusal::Collect);
+        }
+        Some(sources)
     }
 
     fn render_input_sources(&self, inputs: &crate::g17::sync_input::CollectedInputs)
@@ -673,7 +678,12 @@ impl job::Backend for Backend {
         if kept_host {
             sync_input::note_partial();
         }
-        sync_input::Sources::new(heads, sources, coalesced_errors, publication_waits, chain).ok()
+        let sources =
+            sync_input::Sources::new(heads, sources, coalesced_errors, publication_waits, chain).ok()?;
+        if sources.reserve_qid_holds().is_err() {
+            return refuse(Refusal::Collect);
+        }
+        Some(sources)
     }
 
     fn feed(&self) -> Option<Arc<crate::g17::feed::Feed>> {

@@ -38,6 +38,12 @@ struct avd_frame {
 	enum avd_frame_state state;
 	enum avd_frame_dep dep;
 	int status;			/* 0 or -EIO/-ETIMEDOUT from the backend */
+	/*
+	 * The backend failed this frame or never finished it. Not set when the
+	 * codec refused it, a drain cancelled it or another frame's reset cut
+	 * it off.
+	 */
+	bool hw_failed;
 
 	struct avd_ctx *ctx;
 	struct vb2_v4l2_buffer *src;	/* OUTPUT, held until retire */
@@ -61,6 +67,8 @@ struct avd_frame {
 	/* Tagged VP event and CPU codec callback, independent of PP retirement. */
 	bool vp_done;
 	bool vp_retired;
+	/* Omit AVDQ_FLAG_VP_DONE when no other frame can overlap VP with PP. */
+	bool skip_vp_done;
 	/* VP to PP instruction FIFO for this frame (open backends). */
 	dma_addr_t fifo_iova;
 	/*

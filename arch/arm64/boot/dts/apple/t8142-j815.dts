@@ -158,6 +158,15 @@
 	};
 };
 
+&dcp {
+	/*
+	 * Primary (0, zpos 1), cursor (1, zpos 2) and a linear overlay below
+	 * the primary (2, zpos 0). Slot 3 is the capture indicator, which the
+	 * overlay makes room for: DCP blends three layers.
+	 */
+	apple,iomfb-surfaces = <1 1 1 0>;
+};
+
 &panel {
 	compatible = "apple,panel-j815", "apple,panel";
 	width-mm = <326>;

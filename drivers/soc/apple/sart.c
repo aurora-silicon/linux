@@ -267,11 +267,41 @@ static int apple_sart_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static struct apple_sart *apple_sart_get_from_pdev(struct device *dev,
+						   struct platform_device *sart_pdev)
+{
+	struct device_link *link;
+	struct apple_sart *sart;
+
+	if (dev == &sart_pdev->dev)
+		return ERR_PTR(-EINVAL);
+
+	device_lock(&sart_pdev->dev);
+	if (!device_is_bound(&sart_pdev->dev) ||
+	    READ_ONCE(sart_pdev->dev.links.status) != DL_DEV_DRIVER_BOUND) {
+		device_unlock(&sart_pdev->dev);
+		return ERR_PTR(-EPROBE_DEFER);
+	}
+
+	sart = dev_get_drvdata(&sart_pdev->dev);
+	if (!sart) {
+		device_unlock(&sart_pdev->dev);
+		return ERR_PTR(-EPROBE_DEFER);
+	}
+
+	link = device_link_add(dev, &sart_pdev->dev,
+			       DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_CONSUMER);
+	device_unlock(&sart_pdev->dev);
+	if (!link)
+		return ERR_PTR(-ENODEV);
+
+	return sart;
+}
+
 struct apple_sart *devm_apple_sart_get(struct device *dev)
 {
 	struct device_node *sart_node;
 	struct platform_device *sart_pdev;
-	struct device_link *link;
 	struct apple_sart *sart;
 
 	sart_node = of_parse_phandle(dev->of_node, "apple,sart", 0);
@@ -284,19 +314,7 @@ struct apple_sart *devm_apple_sart_get(struct device *dev)
 	if (!sart_pdev)
 		return ERR_PTR(-ENODEV);
 
-	sart = dev_get_drvdata(&sart_pdev->dev);
-	if (!sart) {
-		put_device(&sart_pdev->dev);
-		return ERR_PTR(-EPROBE_DEFER);
-	}
-
-	link = device_link_add(dev, &sart_pdev->dev,
-			       DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_SUPPLIER);
-	if (!link) {
-		put_device(&sart_pdev->dev);
-		return ERR_PTR(-ENODEV);
-	}
-
+	sart = apple_sart_get_from_pdev(dev, sart_pdev);
 	put_device(&sart_pdev->dev);
 
 	return sart;
@@ -634,6 +652,7 @@ static int apple_sart_resume_noirq(struct device *dev)
 
 	spin_lock_irqsave(&sart->lock, irqflags);
 	if (!sart->saved_valid || !pm_resume_via_firmware()) {
+		sart->saved_valid = false;
 		spin_unlock_irqrestore(&sart->lock, irqflags);
 		return 0;
 	}
@@ -692,13 +711,15 @@ int apple_sart_replay(struct apple_sart *sart)
 }
 EXPORT_SYMBOL_GPL(apple_sart_replay);
 
-int apple_sart_sleep_validate(struct apple_sart *sart)
+static int apple_sart_validate(struct apple_sart *sart, bool managed)
 {
 	unsigned long irqflags;
 	int i, ret = 0;
 
 	spin_lock_irqsave(&sart->lock, irqflags);
-	if (sart->ops != &sart_ops_v4 || !sart->saved_valid) {
+	if (sart->ops != &sart_ops_v4 ||
+	    (managed ? (!sart->early_pending || sart->saved_early || sart->saved_valid) :
+		     !sart->saved_valid)) {
 		spin_unlock_irqrestore(&sart->lock, irqflags);
 		return -EOPNOTSUPP;
 	}
@@ -744,7 +765,20 @@ int apple_sart_sleep_validate(struct apple_sart *sart)
 	spin_unlock_irqrestore(&sart->lock, irqflags);
 	return ret;
 }
+
+int apple_sart_sleep_validate(struct apple_sart *sart)
+{
+	return apple_sart_validate(sart, false);
+}
 EXPORT_SYMBOL_GPL(apple_sart_sleep_validate);
+
+int apple_sart_managed_validate(struct apple_sart *sart)
+{
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE || pm_suspend_via_firmware())
+		return -EOPNOTSUPP;
+	return apple_sart_validate(sart, true);
+}
+EXPORT_SYMBOL_GPL(apple_sart_managed_validate);
 
 static int apple_sart_restore_noirq(struct device *dev)
 {
@@ -774,13 +808,15 @@ static void apple_sart_complete(struct device *dev)
 	unsigned long irqflags;
 
 	/*
-	 * An early snapshot belongs only to the suspend cycle that took it.
-	 * If that suspend aborted before suspend_late(), clear saved_early so
-	 * a later suspend does not skip reading live registers; keep
-	 * early_pending intact for consumers that restore asynchronously.
+	 * A sleep snapshot belongs only to the suspend cycle that took it.
+	 * If that suspend aborted before suspend_late() or before resume_noirq()
+	 * consumed it, clear saved_early and saved_valid so a later cycle
+	 * cannot act on stale entries; keep early_pending intact for consumers
+	 * that restore asynchronously.
 	 */
 	spin_lock_irqsave(&sart->lock, irqflags);
 	sart->saved_early = false;
+	sart->saved_valid = false;
 	spin_unlock_irqrestore(&sart->lock, irqflags);
 }
 
@@ -822,6 +858,7 @@ static struct platform_driver apple_sart_driver = {
 		.name = "apple-sart",
 		.of_match_table = apple_sart_of_match,
 		.pm = pm_sleep_ptr(&apple_sart_pm_ops),
+		.suppress_bind_attrs = true,
 	},
 	.probe = apple_sart_probe,
 	.shutdown = apple_sart_shutdown,

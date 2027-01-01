@@ -285,6 +285,9 @@ int drm_syncobj_timeline_signal_ioctl(struct drm_device *dev, void *data,
 				      struct drm_file *file_private);
 int drm_syncobj_query_ioctl(struct drm_device *dev, void *data,
 			    struct drm_file *file_private);
+#if IS_ENABLED(CONFIG_KUNIT)
+unsigned int drm_syncobj_wait_hint(struct drm_file *file);
+#endif
 
 /* drm_framebuffer.c */
 void drm_framebuffer_print_info(struct drm_printer *p, unsigned int indent,

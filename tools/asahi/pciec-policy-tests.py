@@ -5,7 +5,12 @@ import argparse
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+
+# python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pcie_apple_source import pcie_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -105,11 +110,16 @@ int main(void)
     struct device_node dart = { .tunables = true };
     const char *intr2axi[] = { "apple,t8112-pciec", "apple,t6000-pciec",
                               "apple,t8142-pciec" };
+    struct device_node internal = { .compat = { "apple,t8103-pcie", "apple,pcie" } };
+
+    /* An internal host stays with the driver that probes asynchronously. */
+    assert(of_match_node(apple_pcie_of_match, &internal));
+    assert(!of_match_node(apple_pcie_tunnel_of_match, &internal));
     for (unsigned int i = 0; i < 3; i++) {
         /* M2 must win over its T8103 fallback, without a board allowlist. */
         struct device_node host = { .compat = { intr2axi[i], i < 2 ? "apple,t8103-pciec" : NULL },
                                    .status = -1, .dart = &dart };
-        const struct of_device_id *id = of_match_node(apple_pcie_of_match, &host);
+        const struct of_device_id *id = of_match_node(apple_pcie_tunnel_of_match, &host);
         assert(id && ((const struct hw_info *)id->data)->tunnel_intr2axi);
         expect(&host, false, false);  /* No implicit cold reset. */
         host.kernel_init = true;
@@ -482,13 +492,13 @@ static unsigned long apple_sleep_t8122_failed_ports(void)
 {
     return t8122_failed_ports;
 }
-static int apple_radio_prepare(struct device *dev)
+static int apple_pcie_radio_prepare(struct device *dev)
 {
     (void)dev;
     radio_prepare_calls++;
     return 0;
 }
-static void apple_radio_complete(struct device *dev)
+static void apple_pcie_radio_complete(struct device *dev)
 {
     (void)dev;
     radio_complete_calls++;
@@ -876,10 +886,11 @@ static inline void dev_warn(struct device *dev, const char *fmt, ...)
 /* PRODUCTION */
 static const struct hw_info *match_compat(const char *compat)
 {
-    for (const struct of_device_id *id = apple_pcie_of_match;
-         id->compatible; id++)
-        if (!strcmp(id->compatible, compat))
-            return id->data;
+    const struct of_device_id *tables[] = { apple_pcie_of_match, apple_pcie_tunnel_of_match };
+    for (unsigned int i = 0; i < 2; i++)
+        for (const struct of_device_id *id = tables[i]; id->compatible; id++)
+            if (!strcmp(id->compatible, compat))
+                return id->data;
     return NULL;
 }
 static void reset_host(struct device *dev, struct apple_pcie *pcie,
@@ -3802,14 +3813,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--out', type=Path)
     args = parser.parse_args()
-    pci = (ROOT / 'drivers/pci/controller/pcie-apple.c').read_text()
+    pci = pcie_source()
     aspm = (ROOT / 'drivers/pci/pcie/aspm.c').read_text()
     pci_core = (ROOT / 'drivers/pci/pci.c').read_text()
     pci_drv = (ROOT / 'drivers/pci/pci-driver.c').read_text()
     acio = (ROOT / 'drivers/thunderbolt/apple.c').read_text()
     defines = '\n'.join(re.findall(r'^#define (?:[^\n]*\\\n)*[^\n]*$', pci, re.M))
-    info = pci[pci.index('struct hw_info {'):pci.index('static const struct of_device_id apple_pcie_of_match[];')]
-    matches = re.search(r'static const struct of_device_id apple_pcie_of_match\[\] = \{.*?\n\};', pci, re.S)[0]
+    info = re.search(r'^struct hw_info \{.*?\n\};\n', pci, re.M | re.S)[0]
+    info += pci[pci.index('static const struct hw_info t8103_hw = {'):
+                pci.index('static const struct of_device_id apple_pcie_tunnel_of_match[];')]
+    matches = '\n'.join(re.search(rf'static const struct of_device_id {table}\[\] = \{{.*?\n\}};', pci, re.S)[0]
+                        for table in ('apple_pcie_of_match', 'apple_pcie_tunnel_of_match'))
     production = '\n'.join((defines, info, matches,
                             function(pci, 'apple_pcie_tunnel_needs_cold_init'),
                             function(acio, 'apple_cio_pciec_eligible'),
@@ -3878,6 +3892,7 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
                                  'apple_pcie_hold_domains',
                                  'apple_pcie_can_keep_link',
                                  'apple_pcie_keep_link',
+                                 'apple_pcie_links_live',
                                  'apple_pcie_adopted_links_ready',
                                  'apple_pcie_adopted_sleep_host',
                                  'apple_pcie_cfg_read_u32',

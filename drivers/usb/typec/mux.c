@@ -22,6 +22,8 @@
 
 #define TYPEC_MUX_MAX_DEVS	8
 
+DEFINE_STATIC_SRCU(typec_switch_srcu);
+
 struct typec_switch {
 	struct typec_switch_dev *sw_devs[TYPEC_MUX_MAX_DEVS];
 	unsigned int num_sw_devs;
@@ -89,17 +91,21 @@ struct typec_switch *fwnode_typec_switch_get(struct fwnode_handle *fwnode)
 	int count;
 	int err;
 	int i;
+	int index;
 
 	sw = kzalloc_obj(*sw);
 	if (!sw)
 		return ERR_PTR(-ENOMEM);
 
+	/* Unregister must drain lookup and module-reference conversion too. */
+	index = srcu_read_lock(&typec_switch_srcu);
 	count = fwnode_connection_find_matches(fwnode, "orientation-switch",
 					       (void **)sw_devs,
 					       typec_switch_match,
 					       (void **)sw_devs,
 					       ARRAY_SIZE(sw_devs));
 	if (count <= 0) {
+		srcu_read_unlock(&typec_switch_srcu, index);
 		kfree(sw);
 		return NULL;
 	}
@@ -112,11 +118,18 @@ struct typec_switch *fwnode_typec_switch_get(struct fwnode_handle *fwnode)
 	}
 
 	for (i = 0; i < count; i++) {
-		WARN_ON(!try_module_get(sw_devs[i]->dev.parent->driver->owner));
+		if (READ_ONCE(sw_devs[i]->removed) ||
+		    !try_module_get(sw_devs[i]->owner)) {
+			err = -ENODEV;
+			while (i--)
+				module_put(sw_devs[i]->owner);
+			goto put_sw_devs;
+		}
 		sw->sw_devs[i] = sw_devs[i];
 	}
 
 	sw->num_sw_devs = count;
+	srcu_read_unlock(&typec_switch_srcu, index);
 
 	return sw;
 
@@ -126,6 +139,7 @@ put_sw_devs:
 			put_device(&sw_devs[i]->dev);
 	}
 
+	srcu_read_unlock(&typec_switch_srcu, index);
 	kfree(sw);
 
 	return ERR_PTR(err);
@@ -149,7 +163,7 @@ void typec_switch_put(struct typec_switch *sw)
 	for (i = 0; i < sw->num_sw_devs; i++) {
 		sw_dev = sw->sw_devs[i];
 
-		module_put(sw_dev->dev.parent->driver->owner);
+		module_put(sw_dev->owner);
 		put_device(&sw_dev->dev);
 	}
 	kfree(sw);
@@ -190,6 +204,7 @@ typec_switch_register(struct device *parent,
 	if (!sw_dev)
 		return ERR_PTR(-ENOMEM);
 
+	sw_dev->owner = parent->driver ? parent->driver->owner : NULL;
 	sw_dev->set = desc->set;
 
 	device_initialize(&sw_dev->dev);
@@ -220,18 +235,34 @@ int typec_switch_set(struct typec_switch *sw,
 {
 	struct typec_switch_dev *sw_dev;
 	unsigned int i;
+	int index;
 	int ret;
 
 	if (IS_ERR_OR_NULL(sw))
 		return 0;
 
+	index = srcu_read_lock(&typec_switch_srcu);
+	for (i = 0; i < sw->num_sw_devs; i++) {
+		if (READ_ONCE(sw->sw_devs[i]->removed)) {
+			srcu_read_unlock(&typec_switch_srcu, index);
+			return -ENODEV;
+		}
+	}
+
 	for (i = 0; i < sw->num_sw_devs; i++) {
 		sw_dev = sw->sw_devs[i];
+		if (READ_ONCE(sw_dev->removed)) {
+			srcu_read_unlock(&typec_switch_srcu, index);
+			return -ENODEV;
+		}
 
 		ret = sw_dev->set(sw_dev, orientation);
-		if (ret && ret != -EOPNOTSUPP)
+		if (ret && ret != -EOPNOTSUPP) {
+			srcu_read_unlock(&typec_switch_srcu, index);
 			return ret;
+		}
 	}
+	srcu_read_unlock(&typec_switch_srcu, index);
 
 	return 0;
 }
@@ -245,8 +276,12 @@ EXPORT_SYMBOL_GPL(typec_switch_set);
  */
 void typec_switch_unregister(struct typec_switch_dev *sw_dev)
 {
-	if (!IS_ERR_OR_NULL(sw_dev))
+	if (!IS_ERR_OR_NULL(sw_dev)) {
+		WRITE_ONCE(sw_dev->removed, true);
+		/* Callbacks may nest through forwarders; SRCU permits that nesting. */
+		synchronize_srcu(&typec_switch_srcu);
 		device_unregister(&sw_dev->dev);
+	}
 }
 EXPORT_SYMBOL_GPL(typec_switch_unregister);
 
