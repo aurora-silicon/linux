@@ -303,12 +303,24 @@ static bool fbcon_skip_panic(struct fb_info *info)
 	return (info->skip_panic && unlikely(panic_in_progress()));
 }
 
+/* A failed resize can leave the console larger than the screen. */
+static inline bool fbcon_fits_screen(struct vc_data *vc, struct fb_info *info)
+{
+	struct fbcon_par *par = info->fbcon_par;
+
+	return vc->vc_cols * vc->vc_font.width <=
+		FBCON_SWAP(par->rotate, info->var.xres, info->var.yres) &&
+		vc->vc_rows * vc->vc_font.height <=
+		FBCON_SWAP(par->rotate, info->var.yres, info->var.xres);
+}
+
 static inline bool fbcon_is_active(struct vc_data *vc, struct fb_info *info)
 {
 	struct fbcon_par *par = info->fbcon_par;
 
 	return info->state == FBINFO_STATE_RUNNING &&
-		vc->vc_mode == KD_TEXT && !par->graphics && !fbcon_skip_panic(info);
+		vc->vc_mode == KD_TEXT && !par->graphics && !fbcon_skip_panic(info) &&
+		fbcon_fits_screen(vc, info);
 }
 
 static int get_color(struct vc_data *vc, struct fb_info *info,
@@ -413,7 +425,7 @@ static void fb_flashcursor(struct work_struct *work)
 	if (!par->cursor_blink_on ||
 	    !vc || !con_is_visible(vc) ||
 	    fbcon_info_from_console(vc->vc_num) != info ||
-	    vc->vc_deccm != 1) {
+	    !fbcon_is_active(vc, info) || vc->vc_deccm != 1) {
 		console_unlock();
 		return;
 	}
