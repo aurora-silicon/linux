@@ -1736,7 +1736,7 @@ int iommu_dma_mmap(struct device *dev, struct vm_area_struct *vma,
 	if (dma_mmap_from_dev_coherent(dev, vma, cpu_addr, size, &ret))
 		return ret;
 
-	if (off >= nr_pages || vma_pages(vma) > nr_pages - off)
+	if (off >= nr_pages || vma_end_pgoff(vma) > nr_pages)
 		return -ENXIO;
 
 	if (is_vmalloc_addr(cpu_addr)) {
@@ -1749,9 +1749,10 @@ int iommu_dma_mmap(struct device *dev, struct vm_area_struct *vma,
 		pfn = page_to_pfn(virt_to_page(cpu_addr));
 	}
 
-	return remap_pfn_range(vma, vma->vm_start, pfn + off,
-			       vma->vm_end - vma->vm_start,
-			       vma->vm_page_prot);
+	return remap_pfn_range_offset(vma, vma->vm_start, pfn + off,
+				      vma_subpage_offset(vma),
+				      vma->vm_end - vma->vm_start,
+				      vma->vm_page_prot);
 }
 
 int iommu_dma_get_sgtable(struct device *dev, struct sg_table *sgt,
