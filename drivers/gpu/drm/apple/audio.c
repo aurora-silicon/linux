@@ -1709,8 +1709,17 @@ static int dcp_pcm_native_start(struct snd_pcm_substream *substream, int cmd)
 
 	if (!link_first) {
 		ret = dcpaud_link_start(dcpaud);
-		if (ret)
+		if (ret) {
+			/*
+			 * In a group of linked streams the PCM core doesn't
+			 * undo the START that failed: no STOP and no sync_stop,
+			 * and the buffer is freed next. End the DMA here.
+			 */
+			snd_dmaengine_pcm_trigger(substream, SNDRV_PCM_TRIGGER_STOP);
+			if (!apple_sio_synchronize_bounded(dcpaud->chan))
+				WRITE_ONCE(dcpaud->stream_dma, false);
 			return ret;
+		}
 	}
 	/* Firmware 27, as macOS: the link's state as the stream starts. */
 	ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_QUERY, &dcpaud->link_cookie);
