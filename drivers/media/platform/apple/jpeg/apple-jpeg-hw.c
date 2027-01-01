@@ -1291,11 +1291,11 @@ EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_can_decode_pixfmt);
 
 static void aj_dec_single_plane_layout(u32 width, u32 height,
 				       enum apple_jpeg_subsampling coded,
-				       u8 scale_shift, u32 bpp,
+				       u8 scale_shift, u32 bpp, u32 stride,
 				       struct apple_jpeg_dec_layout *l)
 {
 	u32 out_w, out_h, row_align;
-	u64 cw, ch, bpl, size;
+	u64 cw, ch, min_bpl, bpl, size;
 
 	if (!l)
 		return;
@@ -1308,22 +1308,34 @@ static void aj_dec_single_plane_layout(u32 width, u32 height,
 	ch = ALIGN((u64)out_h, row_align);
 	l->coded_width = min_t(u64, cw, U32_MAX);
 	l->coded_height = min_t(u64, ch, U32_MAX);
-	if (check_mul_overflow(cw, (u64)bpp, &bpl))
+	if (check_mul_overflow(cw, (u64)bpp, &min_bpl))
+		min_bpl = U32_MAX;
+	bpl = max_t(u64, min_bpl, ALIGN((u64)stride, 16ULL * bpp));
+	if (bpl > U32_MAX)
 		bpl = U32_MAX;
 	if (check_mul_overflow(bpl, ch, &size))
 		size = U32_MAX;
-	l->bytesperline = min_t(u64, bpl, U32_MAX);
+	l->bytesperline = bpl;
 	l->chroma_stride = 0;
 	l->chroma_offset = 0;
 	l->sizeimage = min_t(u64, size, U32_MAX);
 }
+
+void apple_jpeg_dec_rgb_layout_scaled_stride(u32 width, u32 height,
+					     enum apple_jpeg_subsampling coded,
+					     u8 scale_shift, u32 stride,
+					     struct apple_jpeg_dec_layout *l)
+{
+	aj_dec_single_plane_layout(width, height, coded, scale_shift, 4, stride, l);
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_dec_rgb_layout_scaled_stride);
 
 void apple_jpeg_dec_rgb_layout_scaled(u32 width, u32 height,
 				      enum apple_jpeg_subsampling coded,
 				      u8 scale_shift,
 				      struct apple_jpeg_dec_layout *l)
 {
-	aj_dec_single_plane_layout(width, height, coded, scale_shift, 4, l);
+	apple_jpeg_dec_rgb_layout_scaled_stride(width, height, coded, scale_shift, 0, l);
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_dec_rgb_layout_scaled);
 
@@ -1335,12 +1347,21 @@ void apple_jpeg_dec_rgb_layout(u32 width, u32 height,
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_dec_rgb_layout);
 
+void apple_jpeg_dec_yuv422_layout_scaled_stride(u32 width, u32 height,
+						enum apple_jpeg_subsampling coded,
+						u8 scale_shift, u32 stride,
+						struct apple_jpeg_dec_layout *l)
+{
+	aj_dec_single_plane_layout(width, height, coded, scale_shift, 2, stride, l);
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_dec_yuv422_layout_scaled_stride);
+
 void apple_jpeg_dec_yuv422_layout_scaled(u32 width, u32 height,
 					 enum apple_jpeg_subsampling coded,
 					 u8 scale_shift,
 					 struct apple_jpeg_dec_layout *l)
 {
-	aj_dec_single_plane_layout(width, height, coded, scale_shift, 2, l);
+	apple_jpeg_dec_yuv422_layout_scaled_stride(width, height, coded, scale_shift, 0, l);
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_dec_yuv422_layout_scaled);
 
@@ -1352,19 +1373,19 @@ void apple_jpeg_dec_yuv422_layout(u32 width, u32 height,
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_dec_yuv422_layout);
 
-void apple_jpeg_dec_layout_scaled(u32 width, u32 height,
-				  enum apple_jpeg_subsampling coded,
-				  enum apple_jpeg_subsampling out,
-				  u8 scale_shift,
-				  struct apple_jpeg_dec_layout *l)
+void apple_jpeg_dec_layout_scaled_stride(u32 width, u32 height,
+					 enum apple_jpeg_subsampling coded,
+					 enum apple_jpeg_subsampling out,
+					 u8 scale_shift, u32 stride,
+					 struct apple_jpeg_dec_layout *l)
 {
 	u32 out_w, out_h, row_align;
-	u64 cw, ch, coff, cstride, cbytes, size;
+	u64 cw, ch, bpl, coff, cstride, cbytes, size;
 
 	if (!l)
 		return;
 	if (out == AJ_SUBSAMPLING_GREY) {
-		aj_dec_single_plane_layout(width, height, coded, scale_shift, 1, l);
+		aj_dec_single_plane_layout(width, height, coded, scale_shift, 1, stride, l);
 		return;
 	}
 	if (scale_shift > AJ_DEC_SCALE_MAX_SHIFT)
@@ -1375,7 +1396,7 @@ void apple_jpeg_dec_layout_scaled(u32 width, u32 height,
 	/*
 	 * Keep coded_height even for all planar YUV outputs: NV12 requires an
 	 * even height, and with 16-byte-aligned luma strides an even height
-	 * guarantees chroma_offset (cw * ch) is always 32-byte aligned as the
+	 * guarantees chroma_offset (bpl * ch) is always 32-byte aligned as the
 	 * decoder DMA requires.
 	 */
 	if (row_align < 2)
@@ -1384,26 +1405,29 @@ void apple_jpeg_dec_layout_scaled(u32 width, u32 height,
 	ch = ALIGN((u64)out_h, row_align);
 	l->coded_width = min_t(u64, cw, U32_MAX);
 	l->coded_height = min_t(u64, ch, U32_MAX);
-	l->bytesperline = l->coded_width;
-	if (check_mul_overflow(cw, ch, &coff) || coff > U32_MAX)
+	bpl = max_t(u64, cw, ALIGN((u64)stride, 16));
+	if (bpl > U32_MAX)
+		bpl = U32_MAX;
+	l->bytesperline = bpl;
+	if (check_mul_overflow(bpl, ch, &coff) || coff > U32_MAX)
 		coff = U32_MAX;
 	l->chroma_offset = coff;
 	switch (out) {
 	case AJ_SUBSAMPLING_420:
-		cstride = cw;
+		cstride = bpl;
 		if (check_mul_overflow(cstride, ch / 2, &cbytes) ||
 		    check_add_overflow(coff, cbytes, &size))
 			size = U32_MAX;
 		break;
 	case AJ_SUBSAMPLING_444:
-		if (check_mul_overflow(cw, 2ULL, &cstride))
+		if (check_mul_overflow(bpl, 2ULL, &cstride))
 			cstride = U32_MAX;
 		if (check_mul_overflow(cstride, ch, &cbytes) ||
 		    check_add_overflow(coff, cbytes, &size))
 			size = U32_MAX;
 		break;
 	default:
-		cstride = cw;
+		cstride = bpl;
 		if (check_mul_overflow(cstride, ch, &cbytes) ||
 		    check_add_overflow(coff, cbytes, &size))
 			size = U32_MAX;
@@ -1411,6 +1435,16 @@ void apple_jpeg_dec_layout_scaled(u32 width, u32 height,
 	}
 	l->chroma_stride = min_t(u64, cstride, U32_MAX);
 	l->sizeimage = min_t(u64, size, U32_MAX);
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_dec_layout_scaled_stride);
+
+void apple_jpeg_dec_layout_scaled(u32 width, u32 height,
+				  enum apple_jpeg_subsampling coded,
+				  enum apple_jpeg_subsampling out,
+				  u8 scale_shift,
+				  struct apple_jpeg_dec_layout *l)
+{
+	apple_jpeg_dec_layout_scaled_stride(width, height, coded, out, scale_shift, 0, l);
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_dec_layout_scaled);
 
