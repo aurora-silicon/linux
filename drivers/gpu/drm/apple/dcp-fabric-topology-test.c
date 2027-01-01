@@ -1095,6 +1095,173 @@ static void topology_dpms_poweron_during_grace_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->t->connector[0][0].connected));
 }
 
+/*
+ * System suspend pauses a held DPMS-off HPD-low timer and saves its remaining
+ * duration; re-suspending is idempotent; resume re-arms the remaining hold
+ * without immediately expiring across a long sleep, and cancel=true (unbind)
+ * drops the hold completely.
+ */
+static void topology_dpms_off_suspend_resume_test(struct kunit *test)
+{
+	struct topology_dpms_hpd *ctx = topology_dpms_hpd_init(test, true);
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+	struct apple_dcp_typec_route *route = &ctx->t->route[0][0];
+	unsigned long rem, before_resume;
+
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, 0, 0), 0);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_paused);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+
+	port->dpms_off_unplug_deadline = jiffies + msecs_to_jiffies(2000);
+	dcp_typec_off_unplug_suspend(dcp, false);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_paused);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+	rem = port->dpms_off_unplug_rem;
+	KUNIT_EXPECT_GT(test, rem, 0UL);
+	KUNIT_EXPECT_LE(test, rem, msecs_to_jiffies(2000));
+
+	/* Second suspend (e.g. dark-wake re-suspend) preserves saved remaining time. */
+	port->dpms_off_unplug_deadline = jiffies - 1;
+	dcp_typec_off_unplug_suspend(dcp, false);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_paused);
+	KUNIT_EXPECT_EQ(test, port->dpms_off_unplug_rem, rem);
+
+	/* Worker firing while paused does not unplug and preserves the hold. */
+	dcp_typec_off_unplug_work(&port->dpms_off_unplug_wq.work);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, route);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_paused);
+
+	/* Resume re-arms on system_freezable_wq with a fresh deadline. */
+	before_resume = jiffies;
+	dcp_typec_off_unplug_resume(dcp);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_paused);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+	KUNIT_EXPECT_TRUE(test,
+			  time_after_eq(port->dpms_off_unplug_deadline,
+					before_resume + rem));
+
+	/* Once the re-armed deadline expires, teardown runs normally. */
+	cancel_delayed_work_sync(&port->dpms_off_unplug_wq);
+	port->dpms_off_unplug_deadline = jiffies - 1;
+	dcp_typec_off_unplug_work(&port->dpms_off_unplug_wq.work);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, NULL);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_held);
+
+	/* Unbind (cancel=true) drops the hold completely so resume does not re-arm. */
+	ctx = topology_dpms_hpd_init(test, true);
+	dcp = &ctx->t->dcp[0];
+	port = &ctx->t->port[0];
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, 0, 0), 0);
+	dcp_typec_off_unplug_suspend(dcp, true);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_paused);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+	dcp_typec_off_unplug_resume(dcp);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 0U);
+}
+
+/*
+ * Dark wake thaws freezable workqueues before the display route unparks and
+ * firmware restarts: a worker reaching a parked/stopped route must leave the
+ * route untouched and keep the hold pending until both unpark and firmware
+ * resume complete. New HPD=0 arriving while parked also stays paused until
+ * resume (and is cancelled cleanly if HPD returns before resume).
+ */
+static void topology_dpms_off_dark_wake_parked_test(struct kunit *test)
+{
+	struct topology_dpms_hpd *ctx = topology_dpms_hpd_init(test, true);
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+	struct apple_dcp_typec_route *route = &ctx->t->route[0][0];
+
+	/* 1. Worker fires on thawed wq while route is sleep_parked & s2r_fw_down. */
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, 0, 0), 0);
+	cancel_delayed_work_sync(&port->dpms_off_unplug_wq);
+	route->sleep_parked = true;
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+	port->dpms_off_unplug_deadline = jiffies - 1;
+
+	dcp_typec_off_unplug_work(&port->dpms_off_unplug_wq.work);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, route);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_paused);
+	KUNIT_EXPECT_EQ(test, port->dpms_off_unplug_rem, 0UL);
+
+	/* Resume while still parked must not re-arm. */
+	dcp_typec_off_unplug_resume(dcp);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_paused);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+
+	/* Unparked but firmware still down (e.g. failed restart) must not re-arm. */
+	route->sleep_parked = false;
+	dcp_typec_off_unplug_resume(dcp);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_paused);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+
+	/* Once firmware is back too, resume re-arms and teardown completes. */
+	WRITE_ONCE(dcp->s2r_fw_down, false);
+	dcp_typec_off_unplug_resume(dcp);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_paused);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+
+	cancel_delayed_work_sync(&port->dpms_off_unplug_wq);
+	port->dpms_off_unplug_deadline = jiffies - 1;
+	dcp_typec_off_unplug_work(&port->dpms_off_unplug_wq.work);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, NULL);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_held);
+
+	/* 2. HPD=0 arriving while parked holds paused without queueing; HPD=1 cancels. */
+	ctx = topology_dpms_hpd_init(test, true);
+	dcp = &ctx->t->dcp[0];
+	port = &ctx->t->port[0];
+	route = &ctx->t->route[0][0];
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	route->sleep_parked = true;
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 0U);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_paused);
+	KUNIT_EXPECT_EQ(test, port->dpms_off_unplug_rem,
+			msecs_to_jiffies(DCP_TYPEC_OFF_UNPLUG_MS));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, DP_STATUS_HPD_STATE, 0), 0);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_FALSE(test, port->dpms_off_unplug_paused);
+	route->sleep_parked = false;
+	WRITE_ONCE(dcp->s2r_fw_down, false);
+	dcp_typec_off_unplug_resume(dcp);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&port->dpms_off_unplug_wq));
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 0U);
+
+	/* 3. external_suspended also defers worker without unplugging. */
+	WRITE_ONCE(dcp->external_suspended, true);
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, 0, 0), 0);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_paused);
+	port->dpms_off_unplug_paused = false;
+	port->dpms_off_unplug_deadline = jiffies - 1;
+	dcp_typec_off_unplug_work(&port->dpms_off_unplug_wq.work);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 0U);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_held);
+	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_paused);
+}
+
 static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_pipeline_identity_test),
 	KUNIT_CASE(topology_adopt_release_test),
@@ -1111,6 +1278,8 @@ static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_dpms_off_physical_unplug_test),
 	KUNIT_CASE(topology_active_crtc_hpd_bounce_test),
 	KUNIT_CASE(topology_dpms_poweron_during_grace_test),
+	KUNIT_CASE(topology_dpms_off_suspend_resume_test),
+	KUNIT_CASE(topology_dpms_off_dark_wake_parked_test),
 	{}
 };
 

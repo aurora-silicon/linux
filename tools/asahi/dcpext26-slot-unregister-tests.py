@@ -67,7 +67,7 @@ struct apple_dcp_typec_route {
 };
 struct apple_dcp_typec_port {
  struct apple_dcp_typec_route *preferred_route, *tb_last[2], *slots[4];
- struct apple_dcp *split_dcp; bool hpd, dpms_off_unplug_held;
+ struct apple_dcp *split_dcp; bool hpd, dpms_off_unplug_held, dpms_off_unplug_paused;
  int dpms_off_unplug_wq;
  struct list_head link, routes; void *connector_np;
 };

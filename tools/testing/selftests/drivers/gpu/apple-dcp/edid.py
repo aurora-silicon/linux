@@ -1668,6 +1668,7 @@ static bool dcp_fabric_unplug_pending(bool pending, bool unplugged, int ret)
 static void dpavservep_detach(struct apple_dcp *dcp) { (void)dcp; }
 static void dcp_relink_enable(int *relink, bool en) { *relink = en ? 1 : 0; }
 static void dcp_hdmi_disable(struct apple_dcp *dcp) { (void)dcp; }
+static void dcp_typec_off_unplug_suspend(struct apple_dcp *dcp, bool cancel) { (void)dcp; (void)cancel; }
 static void dcp_fabric_pmp_stop(struct apple_dcp *dcp, const char *why) { (void)dcp; (void)why; }
 
 static unsigned int hpd_drops, hpd_asserts, drop_hpd_lows;

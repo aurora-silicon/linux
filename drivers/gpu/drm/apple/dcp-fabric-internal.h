@@ -69,7 +69,9 @@ struct apple_dcp_typec_port {
 	 * and reconnect the DPTX link while the CRTC stays off.
 	 */
 	bool dpms_off_unplug_held;
+	bool dpms_off_unplug_paused;
 	unsigned long dpms_off_unplug_deadline;
+	unsigned long dpms_off_unplug_rem;
 	struct delayed_work dpms_off_unplug_wq;
 	/* the wait for a pipeline was logged since the port entered DP mode */
 	bool busy_noted;
@@ -171,6 +173,8 @@ struct apple_dcp_typec_route *dcp_typec_port_route(struct apple_dcp_typec_port *
 bool dcp_typec_keep_order(void);
 void dcp_peer_recall_work(struct work_struct *work);
 void dcp_typec_off_unplug_work(struct work_struct *work);
+void dcp_typec_off_unplug_pause_locked(struct apple_dcp *dcp);
+void dcp_typec_off_unplug_resume_locked(struct apple_dcp *dcp);
 struct apple_dcp_typec_route *dcp_fabric_real_route(struct dcp_fabric_route *route);
 void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port, bool tunnel);
 void dcp_typec_port_attach(struct apple_dcp_typec_port *port);
