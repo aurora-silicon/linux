@@ -263,16 +263,34 @@ def new_hits(changes):
                 else:
                     out.append(h)
     renamed = {c.path: c.old for c in changes}
-    # A hit moved within its file goes first, so the report names the file that gained one.
-    for same_file in True, False:
-        for h in removed[:]:
-            for new in added:
-                if new[0] == h.check and new.key == h.key and (not same_file or renamed[new.path] == h.path):
-                    added.remove(new)
-                    removed.remove(h)
-                    break
+    added = cancel_moved_hits(added, removed, renamed)
     return added + [Hit('driver-data', c.path, 1, 1, c.path.rpartition('/')[2]) for c in changes
                     if driver_data(c.path) and (c.status in 'AC' or c.status == 'R' and not driver_data(c.old))]
+
+
+def cancel_moved_hits(added, removed, renamed):
+    # A hit moved within its file goes first, so the report names the file
+    # that gained one. Keep candidate indices in original order for each
+    # key instead of searching and removing from the entire list per hit.
+    if not added or not removed:
+        return added
+    remaining = [True] * len(added)
+    for same_file in True, False:
+        candidates = collections.defaultdict(collections.deque)
+        for i, h in enumerate(added):
+            if remaining[i]:
+                key = (h.check, h.key, renamed[h.path]) if same_file else (h.check, h.key)
+                candidates[key].append(i)
+        unmatched = []
+        for h in removed:
+            key = (h.check, h.key, h.path) if same_file else (h.check, h.key)
+            slots = candidates.get(key)
+            if slots:
+                remaining[slots.popleft()] = False
+            else:
+                unmatched.append(h)
+        removed = unmatched
+    return [h for i, h in enumerate(added) if remaining[i]]
 
 
 def driver_data(path):
