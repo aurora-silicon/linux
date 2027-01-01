@@ -166,7 +166,7 @@ pub(crate) use self::sksm::{
 pub(crate) use self::sksm::{
     IdleFlClaim, render_checkout_slot, KillNow, sksm_kill_now, HeldKillAction,
     sksm_held_kill_action, j813_fragment_qid, j813_clear_last_fragment_mask,
-    QuarantinedKillRole, quarantined_graph_kill_role,
+    QuarantinedKillMasks, QuarantinedKillRole, quarantined_graph_kill_role,
 };
 use self::sksm::{
     M5_GATING_IDLE_MS, HeldKill, HeldKillMode, ChannelAck, ChannelAckEntry, ChannelAcks,

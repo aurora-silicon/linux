@@ -854,6 +854,13 @@ impl ComputeLog {
         }
         self.newest = self.newest.max(m.seq);
     }
+    /// Forgets a channel that gave its QID back: kick numbers count per QID and stamps per
+    /// channel, so an old mark could hide a command of the channel's next QID.
+    pub(crate) fn clear_channel(&mut self, ch: usize) {
+        for m in self.marks.iter_mut() {
+            if m.seq != 0 && usize::from(m.ch) == ch { *m = ComputeMark::EMPTY; }
+        }
+    }
     pub(crate) fn compute_prior(&self, seq: u64, back: u64, ch: usize) -> CompThrough {
         if back == 1 { return CompThrough::Newest; }
         match ring::compute_target(back, seq.saturating_sub(1)) {
