@@ -47,6 +47,9 @@ enum fixed_addresses {
 
 	FIX_EARLYCON_MEM_BASE,
 	FIX_TEXT_POKE0,
+#ifdef CONFIG_HIBERNATION
+	FIX_HIBERNATE_COPY,
+#endif
 
 #ifdef CONFIG_KVM
 	/* One slot per CPU, mapping the guest's VNCR page at EL2. */

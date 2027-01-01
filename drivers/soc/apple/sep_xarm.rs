@@ -179,7 +179,14 @@ impl SepData {
     pub(crate) fn with_store<R>(&self, f: impl FnOnce(&mut xart_store::Store) -> R) -> Option<R> {
         let mut guard = self.store.lock();
         let store: &mut Option<xart_store::Store> = &mut guard;
-        store.as_mut().map(f)
+        let out = store.as_mut().map(f);
+        crate::shim::set_xart_kind1_revision(store.as_ref().and_then(|s| s.kind1_revision()));
+        out
+    }
+
+    /// Live `Key::root(1)` revision from the attached xART store.
+    pub(crate) fn xart_kind1_revision(&self) -> Option<u64> {
+        self.with_store(|store| store.kind1_revision()).flatten()
     }
 
     /// Whether the enclave's xART writes reach the store.

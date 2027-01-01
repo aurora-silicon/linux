@@ -184,6 +184,10 @@ static ssize_t snapshot_write(struct file *filp, const char __user *buf,
 	sleep_flags = lock_system_sleep();
 
 	data = filp->private_data;
+	if (data->handle.error || data->handle.finalized) {
+		res = -EINVAL;
+		goto unlock;
+	}
 
 	if (!pg_offp) {
 		res = snapshot_write_next(&data->handle);
@@ -193,7 +197,7 @@ static ssize_t snapshot_write(struct file *filp, const char __user *buf,
 		res = PAGE_SIZE;
 	}
 
-	if (!data_of(data->handle)) {
+	if (!data_of(data->handle) || IS_ERR(data_of(data->handle))) {
 		res = -EINVAL;
 		goto unlock;
 	}
@@ -323,13 +327,13 @@ static long snapshot_ioctl(struct file *filp, unsigned int cmd,
 		break;
 
 	case SNAPSHOT_ATOMIC_RESTORE:
-		error = snapshot_write_finalize(&data->handle);
-		if (error)
-			break;
 		if (data->mode != O_WRONLY || !data->frozen) {
 			error = -EPERM;
 			break;
 		}
+		error = snapshot_write_finalize(&data->handle);
+		if (error)
+			break;
 		if (!snapshot_image_loaded(&data->handle)) {
 			error = -ENODATA;
 			break;
@@ -340,6 +344,7 @@ static long snapshot_ioctl(struct file *filp, unsigned int cmd,
 	case SNAPSHOT_FREE:
 		swsusp_free();
 		memset(&data->handle, 0, sizeof(struct snapshot_handle));
+		filp->f_pos = 0;
 		data->ready = false;
 		/*
 		 * It is necessary to thaw kernel threads here, because

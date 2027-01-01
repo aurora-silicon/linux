@@ -3,9 +3,12 @@
 #define __LINUX_APPLE_GL2_FTPM_H
 
 #include <linux/atomic.h>
+#include <linux/build_bug.h>
 #include <linux/errno.h>
+#include <linux/ioctl.h>
 #include <linux/of.h>
 #include <linux/types.h>
+#include <uapi/linux/apple_gl2_ftpm.h>
 
 /*
  * Shared ABI with Aura's resident GL2 fTPM monitor (src/gl2_ftpm_abi.h).
@@ -64,6 +67,14 @@
 #define GL2_FTPM_OP_SEAL	4ULL
 #define GL2_FTPM_OP_UNSEAL	5ULL
 #define GL2_FTPM_OP_ATTEST_QUOTE 6ULL
+/* x1 = sep_xart_rev_floor -> resp_buf = struct gl2_ftpm_nv_blob (1120 B) */
+#define GL2_FTPM_OP_EXPORT_NV	7ULL
+
+/* Hardware-rooted secret availability flags in GL2_PT_CAP_HW_ROOT_FLAGS */
+#define GL2_FTPM_HW_FLAG_SLOT1_LOCKED	BIT(0)
+#define GL2_FTPM_HW_FLAG_SLOT0_ACTIVE	BIT(1)
+#define GL2_FTPM_HW_FLAG_HMAC_ISOLATED	BIT(2)
+#define GL2_FTPM_HW_FLAG_UID1_LOCKED	BIT(3)
 
 struct gl2_ftpm_event {
 	u32 pcr_index;
@@ -119,6 +130,8 @@ struct gl2_ftpm_sealed_hdr {
 	u8 salt[16];
 	u8 mac[GL2_FTPM_SHA256_SIZE];
 };
+
+static_assert(sizeof(struct gl2_ftpm_nv_blob) == GL2_FTPM_NV_BLOB_SIZE);
 
 struct apple_gl2_ret {
 	s64 rc;

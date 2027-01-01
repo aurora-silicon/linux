@@ -19,9 +19,11 @@
 #include <linux/gfp.h>
 #include <linux/math.h>
 #include <linux/memblock.h>
+#include <linux/overflow.h>
 #include <linux/sort.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
+#include <linux/libfdt.h>
 #include <linux/dma-direct.h>
 #include <linux/dma-map-ops.h>
 #include <linux/efi.h>
@@ -34,6 +36,7 @@
 #include <linux/acpi_iort.h>
 #include <linux/kmemleak.h>
 #include <linux/execmem.h>
+#include <linux/unaligned.h>
 #include <linux/arm-rsi-cmds.h>
 #include <linux/cpufeature.h>
 
@@ -264,6 +267,40 @@ static void __init mte_tag_storage_map(void)
 		memblock_clear_nomap(mte_tag_storage_base, mte_tag_storage_size);
 }
 
+/*
+ * Mark [start, end) minus the intervals in @keep as MEMBLOCK_NOMAP without
+ * ever calling memblock_clear_nomap(), preserving any pre-existing no-map
+ * reservations inside or adjacent to the kernel, initrd, or execute window.
+ */
+static void __init mark_hibernate_layout_nomap(u64 start, u64 end,
+					       const u64 (*keep)[2],
+					       unsigned int nr_keep)
+{
+	if (start >= end)
+		return;
+
+	if (nr_keep) {
+		u64 ks = keep[0][0];
+		u64 ke = keep[0][1];
+
+		if (ks < ke && end > ks && start < ke) {
+			if (start < ks)
+				mark_hibernate_layout_nomap(start, ks,
+							    keep + 1,
+							    nr_keep - 1);
+			if (ke < end)
+				mark_hibernate_layout_nomap(ke, end,
+							    keep + 1,
+							    nr_keep - 1);
+			return;
+		}
+		mark_hibernate_layout_nomap(start, end, keep + 1, nr_keep - 1);
+		return;
+	}
+
+	WARN_ON_ONCE(memblock_mark_nomap(start, end - start));
+}
+
 void __init arm64_memblock_init(void)
 {
 	s64 linear_region_size = PAGE_END - _PAGE_OFFSET(vabits_actual);
@@ -372,6 +409,57 @@ void __init arm64_memblock_init(void)
 
 	early_init_fdt_scan_reserved_mem();
 	mte_tag_storage_map();
+
+	/*
+	 * When the bootloader advertises a fixed hibernation layout, keep the
+	 * bootloader-owned ranges outside the CTXR execute window out of the
+	 * kernel linear map so boot-to-boot placement shifts inside that span
+	 * never alias linear-map PTEs across a cold hibernation resume.
+	 */
+	if (initial_boot_params) {
+		const u8 *prop;
+		u64 layout[2], win[2];
+		int chosen = fdt_path_offset(initial_boot_params, "/chosen");
+		int len;
+
+		prop = chosen >= 0 ? fdt_getprop(initial_boot_params, chosen,
+						 "aura,hibernate-layout", &len) : NULL;
+		if (prop && len == sizeof(layout)) {
+			layout[0] = get_unaligned_be64(prop);
+			layout[1] = get_unaligned_be64(prop + sizeof(u64));
+			if (layout[0] < layout[1]) {
+				u64 keep[3][2];
+				unsigned int nr_keep = 0;
+				u64 win_end = 0;
+
+				prop = fdt_getprop(initial_boot_params, chosen,
+						   "aurora,ctxr-exec-window", &len);
+				if (prop && len == sizeof(win)) {
+					win[0] = get_unaligned_be64(prop);
+					win[1] = get_unaligned_be64(prop + sizeof(u64));
+				}
+				if (prop && len == sizeof(win) &&
+				    layout[0] <= win[0] &&
+				    !check_add_overflow(win[0], win[1], &win_end) &&
+				    win_end <= layout[1]) {
+					keep[nr_keep][0] = win[0];
+					keep[nr_keep][1] = win_end;
+					nr_keep++;
+				}
+				keep[nr_keep][0] = __pa_symbol(_text) & PAGE_MASK;
+				keep[nr_keep][1] = PAGE_ALIGN(__pa_symbol(_end));
+				nr_keep++;
+				if (IS_ENABLED(CONFIG_BLK_DEV_INITRD) && phys_initrd_size) {
+					keep[nr_keep][0] = phys_initrd_start & PAGE_MASK;
+					keep[nr_keep][1] =
+						PAGE_ALIGN(phys_initrd_start + phys_initrd_size);
+					nr_keep++;
+				}
+				mark_hibernate_layout_nomap(layout[0], layout[1],
+							    keep, nr_keep);
+			}
+		}
+	}
 
 	ctxr_exec_reserve();
 }

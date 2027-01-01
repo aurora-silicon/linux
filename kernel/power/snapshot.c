@@ -1441,6 +1441,16 @@ static inline bool do_copy_page(long *dst, long *src)
 	return !z;
 }
 
+bool __weak arch_hibernate_copy_unmapped_page(void *dst, struct page *s_page)
+{
+	bool zeros_only;
+
+	hibernate_map_page(s_page);
+	zeros_only = do_copy_page(dst, page_address(s_page));
+	hibernate_unmap_page(s_page);
+	return zeros_only;
+}
+
 /*
  * safe_copy_page - Copy a page in a safe way.
  *
@@ -1452,16 +1462,9 @@ static inline bool do_copy_page(long *dst, long *src)
  */
 static bool safe_copy_page(void *dst, struct page *s_page)
 {
-	bool zeros_only;
-
-	if (kernel_page_present(s_page)) {
-		zeros_only = do_copy_page(dst, page_address(s_page));
-	} else {
-		hibernate_map_page(s_page);
-		zeros_only = do_copy_page(dst, page_address(s_page));
-		hibernate_unmap_page(s_page);
-	}
-	return zeros_only;
+	if (kernel_page_present(s_page))
+		return do_copy_page(dst, page_address(s_page));
+	return arch_hibernate_copy_unmapped_page(dst, s_page);
 }
 
 #ifdef CONFIG_HIGHMEM
@@ -2107,9 +2110,58 @@ static int swsusp_alloc(struct memory_bitmap *copy_bm,
 	return -ENOMEM;
 }
 
+int __weak arch_hibernation_header_ext_save(void *ext, unsigned int max_size)
+{
+	return 0;
+}
+
+int __weak arch_hibernation_header_ext_restore(const void *ext,
+					       unsigned int max_size)
+{
+	return 0;
+}
+
+bool __weak arch_hibernate_snapshot_hash_active(void)
+{
+	return false;
+}
+
+int __weak arch_hibernate_snapshot_begin(void)
+{
+	return 0;
+}
+
+int __weak arch_hibernate_snapshot_hash_page(unsigned long orig_pfn,
+					     unsigned long data_pfn)
+{
+	return 0;
+}
+
+int __weak arch_hibernate_snapshot_hash_end(void)
+{
+	return 0;
+}
+
+void __weak arch_hibernate_snapshot_abort(void)
+{
+}
+
+int __weak arch_hibernate_image_ranges_begin(void)
+{
+	return 0;
+}
+
+int __weak arch_hibernate_image_range(unsigned long start_pfn,
+				      unsigned long nr_pages)
+{
+	return 0;
+}
+
 asmlinkage __visible int swsusp_save(void)
 {
 	unsigned int nr_pages, nr_highmem;
+	unsigned long pfn;
+	int error;
 
 	pm_deferred_pr_dbg("Creating image\n");
 
@@ -2131,7 +2183,50 @@ asmlinkage __visible int swsusp_save(void)
 	 * Kill them.
 	 */
 	drain_local_pages(NULL);
+
+	error = arch_hibernate_snapshot_begin();
+	if (error) {
+		swsusp_free();
+		return error;
+	}
+
 	nr_copy_pages = copy_data_pages(&copy_bm, &orig_bm, &zero_bm);
+
+	/*
+	 * Stream the exact ascending-PFN image contents (with 0 for zero
+	 * pages) to any active architecture-level authenticated hibernation
+	 * backend while copy_bm and orig_bm hold the quiescent snapshot.
+	 */
+	if (arch_hibernate_snapshot_hash_active()) {
+		memory_bm_position_reset(&orig_bm);
+		memory_bm_position_reset(&copy_bm);
+		for (;;) {
+			unsigned long data_pfn = 0;
+
+			pfn = memory_bm_next_pfn(&orig_bm);
+			if (unlikely(pfn == BM_END_OF_MAP))
+				break;
+			if (!memory_bm_test_bit(&zero_bm, pfn)) {
+				data_pfn = memory_bm_next_pfn(&copy_bm);
+				if (WARN_ON_ONCE(data_pfn == BM_END_OF_MAP)) {
+					error = -EFAULT;
+					break;
+				}
+			}
+			error = arch_hibernate_snapshot_hash_page(pfn, data_pfn);
+			if (error)
+				break;
+		}
+		memory_bm_position_reset(&orig_bm);
+		memory_bm_position_reset(&copy_bm);
+		if (!error)
+			error = arch_hibernate_snapshot_hash_end();
+		if (error) {
+			arch_hibernate_snapshot_abort();
+			swsusp_free();
+			return error;
+		}
+	}
 
 	/*
 	 * End of critical section. From now on, we can write to memory,
@@ -2341,6 +2436,12 @@ static int load_header(struct swsusp_info *info)
 	restore_pblist = NULL;
 	error = check_header(info);
 	if (!error) {
+		if (info->image_pages < 1 ||
+		    info->pages > (unsigned long)UINT_MAX ||
+		    info->pages <= info->image_pages ||
+		    info->pages - info->image_pages <= 1 ||
+		    info->pages - info->image_pages - 1 > (unsigned long)UINT_MAX)
+			return -EINVAL;
 		nr_copy_pages = info->image_pages;
 		nr_meta_pages = info->pages - info->image_pages - 1;
 	}
@@ -2371,6 +2472,10 @@ static int unpack_orig_pfns(unsigned long *buf, struct memory_bitmap *bm,
 		zero = !!(buf[j] & ENCODED_PFN_ZERO_FLAG);
 		decoded_pfn = buf[j] & ENCODED_PFN_MASK;
 		if (pfn_valid(decoded_pfn) && memory_bm_pfn_present(bm, decoded_pfn)) {
+			if (memory_bm_test_bit(bm, decoded_pfn))
+				return -EINVAL;
+			if (zero && nr_zero_pages == UINT_MAX)
+				return -EINVAL;
 			memory_bm_set_bit(bm, decoded_pfn);
 			if (zero) {
 				memory_bm_set_bit(zero_bm, decoded_pfn);
@@ -2620,10 +2725,18 @@ static inline void free_highmem_data(void) {}
 static int prepare_image(struct memory_bitmap *new_bm, struct memory_bitmap *bm,
 		struct memory_bitmap *zero_bm)
 {
-	unsigned int nr_pages, nr_highmem;
+	unsigned int nr_pages, nr_highmem, rem_pages;
+	u64 total_image_pages, subtract_pages;
 	struct memory_bitmap tmp;
 	struct linked_page *lp;
 	int error;
+
+	total_image_pages = (u64)nr_zero_pages + (u64)nr_copy_pages;
+	if (total_image_pages > UINT_MAX ||
+	    1ULL + (u64)nr_meta_pages + total_image_pages > UINT_MAX) {
+		swsusp_free();
+		return -EINVAL;
+	}
 
 	/* If there is no highmem, the buffer will not be necessary */
 	free_image_page(buffer, PG_UNSAFE_CLEAR);
@@ -2670,8 +2783,11 @@ static int prepare_image(struct memory_bitmap *new_bm, struct memory_bitmap *bm,
 	 *
 	 * nr_copy_pages cannot be less than allocated_unsafe_pages too.
 	 */
-	nr_pages = (nr_zero_pages + nr_copy_pages) - nr_highmem - allocated_unsafe_pages;
-	nr_pages = DIV_ROUND_UP(nr_pages, PBES_PER_LINKED_PAGE);
+	subtract_pages = (u64)nr_highmem + (u64)allocated_unsafe_pages;
+	rem_pages = (total_image_pages > subtract_pages) ?
+		    (unsigned int)(total_image_pages - subtract_pages) : 0U;
+	nr_pages = (unsigned int)div_u64((u64)rem_pages + PBES_PER_LINKED_PAGE - 1,
+					 PBES_PER_LINKED_PAGE);
 	while (nr_pages > 0) {
 		lp = get_image_page(GFP_ATOMIC, PG_SAFE);
 		if (!lp) {
@@ -2683,7 +2799,7 @@ static int prepare_image(struct memory_bitmap *new_bm, struct memory_bitmap *bm,
 		nr_pages--;
 	}
 	/* Preallocate memory for the image */
-	nr_pages = (nr_zero_pages + nr_copy_pages) - nr_highmem - allocated_unsafe_pages;
+	nr_pages = rem_pages;
 	while (nr_pages > 0) {
 		lp = (struct linked_page *)get_zeroed_page(GFP_ATOMIC);
 		if (!lp) {
@@ -2800,11 +2916,18 @@ static inline void swsusp_clean_report(void) {}
 int snapshot_write_next(struct snapshot_handle *handle)
 {
 	static struct chain_allocator ca;
+	u64 total_load_pages;
+	void *buf;
 	int error;
+
+	if (handle->error || handle->finalized)
+		return -EINVAL;
 
 next:
 	/* Check if we have already loaded the entire image */
-	if (handle->cur > 1 && handle->cur > nr_meta_pages + nr_copy_pages + nr_zero_pages)
+	total_load_pages = 1ULL + (u64)nr_meta_pages + (u64)nr_copy_pages +
+			   (u64)nr_zero_pages;
+	if (handle->cur > 1 && (u64)handle->cur > total_load_pages - 1ULL)
 		return 0;
 
 	if (!handle->cur) {
@@ -2812,56 +2935,77 @@ next:
 			/* This makes the buffer be freed by swsusp_free() */
 			buffer = get_image_page(GFP_ATOMIC, PG_ANY);
 
-		if (!buffer)
-			return -ENOMEM;
+		if (!buffer) {
+			error = -ENOMEM;
+			goto err_out;
+		}
 
 		handle->buffer = buffer;
 	} else if (handle->cur == 1) {
+		if (!buffer) {
+			error = -EINVAL;
+			goto err_out;
+		}
 		error = load_header(buffer);
 		if (error)
-			return error;
+			goto err_out;
 
 		safe_pages_list = NULL;
 
 		error = memory_bm_create(&copy_bm, GFP_ATOMIC, PG_ANY);
 		if (error)
-			return error;
+			goto err_out;
 
 		error = memory_bm_create(&zero_bm, GFP_ATOMIC, PG_ANY);
-		if (error) {
-			memory_bm_free(&copy_bm, PG_UNSAFE_CLEAR);
-			return error;
-		}
+		if (error)
+			goto err_out;
 		nr_zero_pages = 0;
 
 		hibernate_restore_protection_begin();
+	} else if (nr_meta_pages < 1) {
+		error = -EINVAL;
+		goto err_out;
 	} else if (handle->cur <= nr_meta_pages + 1) {
+		if (!buffer) {
+			error = -EINVAL;
+			goto err_out;
+		}
 		error = unpack_orig_pfns(buffer, &copy_bm, &zero_bm);
 		if (error)
-			return error;
+			goto err_out;
 
 		if (handle->cur == nr_meta_pages + 1) {
 			error = prepare_image(&orig_bm, &copy_bm, &zero_bm);
 			if (error)
-				return error;
+				goto err_out;
 
 			chain_init(&ca, GFP_ATOMIC, PG_SAFE);
 			memory_bm_position_reset(&orig_bm);
 			memory_bm_position_reset(&zero_bm);
 			restore_pblist = NULL;
-			handle->buffer = get_buffer(&orig_bm, &ca);
-			if (IS_ERR(handle->buffer))
-				return PTR_ERR(handle->buffer);
+			buf = get_buffer(&orig_bm, &ca);
+			if (IS_ERR(buf)) {
+				error = PTR_ERR(buf);
+				goto err_out;
+			}
+			handle->buffer = buf;
 		}
 	} else {
+		if (!handle->buffer || IS_ERR(handle->buffer)) {
+			error = -EINVAL;
+			goto err_out;
+		}
 		copy_last_highmem_page();
 		swsusp_clean_loaded_page(handle->buffer);
 		error = hibernate_restore_protect_page(handle->buffer);
 		if (error)
-			return error;
-		handle->buffer = get_buffer(&orig_bm, &ca);
-		if (IS_ERR(handle->buffer))
-			return PTR_ERR(handle->buffer);
+			goto err_out;
+		buf = get_buffer(&orig_bm, &ca);
+		if (IS_ERR(buf)) {
+			error = PTR_ERR(buf);
+			goto err_out;
+		}
+		handle->buffer = buf;
 	}
 	handle->sync_read = (handle->buffer == buffer);
 	handle->cur++;
@@ -2874,6 +3018,44 @@ next:
 	}
 
 	return PAGE_SIZE;
+
+err_out:
+	swsusp_free();
+	handle->buffer = NULL;
+	handle->sync_read = 0;
+	handle->error = true;
+	return error;
+}
+
+static int snapshot_emit_image_ranges(void)
+{
+	unsigned long pfn, run_start = 0, run_len = 0;
+	int error;
+
+	error = arch_hibernate_image_ranges_begin();
+	if (error)
+		return error;
+
+	memory_bm_position_reset(&orig_bm);
+	for (;;) {
+		pfn = memory_bm_next_pfn(&orig_bm);
+		if (unlikely(pfn == BM_END_OF_MAP))
+			break;
+		if (run_len && pfn == run_start + run_len) {
+			run_len++;
+			continue;
+		}
+		if (run_len) {
+			error = arch_hibernate_image_range(run_start, run_len);
+			if (error)
+				return error;
+		}
+		run_start = pfn;
+		run_len = 1;
+	}
+	if (run_len)
+		return arch_hibernate_image_range(run_start, run_len);
+	return 0;
 }
 
 /*
@@ -2886,8 +3068,12 @@ next:
  */
 int snapshot_write_finalize(struct snapshot_handle *handle)
 {
+	u64 total_load_pages;
 	bool loaded;
 	int error;
+
+	if (handle->error || handle->finalized)
+		return -EINVAL;
 
 	/*
 	 * Call snapshot_write_next() to drain any trailing zero pages,
@@ -2895,30 +3081,44 @@ int snapshot_write_finalize(struct snapshot_handle *handle)
 	 * This function can return PAGE_SIZE if the kernel was expecting
 	 * another copy page. Return -ENODATA in that situation.
 	 */
-	if (handle->cur > nr_meta_pages + 1) {
+	if (nr_meta_pages >= 1 && handle->cur > nr_meta_pages + 1) {
 		error = snapshot_write_next(handle);
 		if (error)
 			return error > 0 ? -ENODATA : error;
 	}
-	loaded = handle->cur > 1 && handle->cur > nr_meta_pages + nr_copy_pages + nr_zero_pages;
+	total_load_pages = 1ULL + (u64)nr_meta_pages + (u64)nr_copy_pages +
+			   (u64)nr_zero_pages;
+	loaded = nr_copy_pages && nr_meta_pages >= 1 &&
+		 handle->cur > 1 && (u64)handle->cur > total_load_pages - 1ULL;
+	if (!loaded || !handle->buffer || IS_ERR(handle->buffer))
+		return -ENODATA;
+
 	copy_last_highmem_page();
 	/* while orig_bm still points at the last page: recycling overwrites it */
-	if (loaded)
-		swsusp_clean_loaded_page(handle->buffer);
+	swsusp_clean_loaded_page(handle->buffer);
 	error = hibernate_restore_protect_page(handle->buffer);
-	/* Do that only if we have loaded the image entirely */
-	if (loaded) {
-		swsusp_clean_report();
-		memory_bm_recycle(&orig_bm);
-		free_highmem_data();
+	swsusp_clean_report();
+	if (!error)
+		error = snapshot_emit_image_ranges();
+	memory_bm_recycle(&orig_bm);
+	free_highmem_data();
+	handle->finalized = true;
+	if (error) {
+		swsusp_free();
+		handle->buffer = NULL;
+		handle->sync_read = 0;
+		handle->error = true;
 	}
 	return error;
 }
 
 int snapshot_image_loaded(struct snapshot_handle *handle)
 {
-	return !(!nr_copy_pages || !last_highmem_page_copied() ||
-			handle->cur <= nr_meta_pages + nr_copy_pages + nr_zero_pages);
+	u64 total_load_pages = 1ULL + (u64)nr_meta_pages + (u64)nr_copy_pages +
+			       (u64)nr_zero_pages;
+
+	return !(!nr_copy_pages || handle->error || !last_highmem_page_copied() ||
+		 (u64)handle->cur <= total_load_pages - 1ULL);
 }
 
 #ifdef CONFIG_HIGHMEM

@@ -113,6 +113,9 @@ impl SepData {
                 .writer()
                 .write_slice(&self.attest_info());
         }
+        if cmd == ATTEST_OSKA_DAK_CMD && crate::shim::gl2_dak_gated() {
+            return Err(EACCES);
+        }
         let mut a = [0; 64];
         UserSlice::new(UserPtr::from_addr(arg), size)
             .reader()

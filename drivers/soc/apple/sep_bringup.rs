@@ -321,6 +321,7 @@ impl SepData {
                 if let Some(ro_store) = ro.as_mut() {
                     ro_store.replay_delivered_reads(&prior_reads);
                 }
+                crate::shim::set_xart_kind1_revision(ro.as_ref().and_then(|s| s.kind1_revision()));
                 *store = ro;
                 // xars_attach() reads the store under its lock: release it first.
                 drop(store);
@@ -333,6 +334,7 @@ impl SepData {
         };
         let writable = new.writes_enabled();
         let guard = new.guard_state();
+        crate::shim::set_xart_kind1_revision(new.kind1_revision());
         *store = Some(new);
         drop(store);
         *self.host_store.lock() = Some(host);
