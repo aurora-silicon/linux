@@ -264,6 +264,8 @@ struct macsmc_hwmon_fans {
 	bool kernel_boost;
 	/* Optional GPU clamp target reduction (mC, lockless READ_ONCE/WRITE_ONCE). */
 	unsigned int gpu_target_offset_mc;
+	/* Desktop chassis, as reported by the root device tree node. */
+	bool desktop;
 	/* Profile ceiling on the thermal request only, in permille. */
 	unsigned int profile_limit;
 	/* MACSMC_FAN_RAMP_DOWN_MS; 0 lowers the fans at once. */
@@ -2998,8 +3000,10 @@ static void macsmc_hwmon_die_unregister(void *data)
  * linear ramp to 1000 permille at the guard limit. Boards with die_hot_mc
  * headroom above the guard limit gently pre-spin Balanced from target - 15 C
  * (0 -> 150 permille at target - 10 C), cap normal Balanced speed at 600
- * permille (400 for Low Power) at target, and ramp overflow above target from
- * a slow 15 s rising average so brief boost spikes stay quiet. Neither GPU
+ * permille (400 for Low Power) and ramp overflow above target from a slow
+ * 15 s rising average so brief boost spikes stay quiet. Desktop Balanced
+ * reaches its cap at the start of the Low Power band, leaving the last
+ * 4 C before the passive trip for the fans to take effect. Neither GPU
  * requests nor the independent guard are subject to this limit.
  */
 #define MACSMC_FAN_BALANCED_LEAD_MC	10000
@@ -3076,11 +3080,14 @@ static unsigned int macsmc_fan_profile_limit_with_slow(struct macsmc_hwmon *hwmo
 			limit = over * MACSMC_FAN_BALANCED_PRESPIN_PM /
 				(MACSMC_FAN_BALANCED_PRESPIN_MC - MACSMC_FAN_BALANCED_LEAD_MC);
 		} else {
-			over = clamp_t(s64, (s64)temp - ((s64)target - MACSMC_FAN_BALANCED_LEAD_MC),
-				       0, MACSMC_FAN_BALANCED_LEAD_MC);
+			unsigned int span = MACSMC_FAN_BALANCED_LEAD_MC;
+
+			if (hwmon->fan.desktop)
+				span -= MACSMC_FAN_LOW_POWER_LEAD_MC;
+			over = min_t(s64, (s64)temp - (target - MACSMC_FAN_BALANCED_LEAD_MC),
+				     span);
 			limit = MACSMC_FAN_BALANCED_PRESPIN_PM +
-				over * (cap - MACSMC_FAN_BALANCED_PRESPIN_PM) /
-				MACSMC_FAN_BALANCED_LEAD_MC;
+				over * (cap - MACSMC_FAN_BALANCED_PRESPIN_PM) / span;
 		}
 		break;
 	case PLATFORM_PROFILE_LOW_POWER:
@@ -3180,7 +3187,7 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 	unsigned long now;
 	long hottest;
 	int profile = -ENODEV;
-	int raw, slow;
+	int raw, slow, ceiling_temp;
 	int ret;
 
 	if (hwmon->die_count) {
@@ -3216,9 +3223,23 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 	now = jiffies;
 	*temp = macsmc_fan_filter_temp(&hwmon->fan, raw, now);
 	slow = macsmc_fan_filter_slow_temp(&hwmon->fan, raw, now);
+	/*
+	 * The rise filter accepts a brief drop immediately. Reapplying its
+	 * startup delay while the fans are still coasting down can leave
+	 * them at minimum speed as the hotspot returns. In desktop Balanced
+	 * mode use the current sample for the ceiling during active cooling.
+	 * The trip state still follows the filtered reading.
+	 */
+	ceiling_temp = *temp;
+	if (profile == PLATFORM_PROFILE_BALANCED && hwmon->fan.desktop &&
+	    hwmon->fan.manual && macsmc_fan_active_cooling_state(hwmon) &&
+	    !macsmc_hwmon_fans_user_owned(hwmon) &&
+	    macsmc_hwmon_has_kernel_guard_headroom(hwmon))
+		ceiling_temp = raw;
+
 	/* The watch reapplies demand even when the trip state stays fixed. */
 	hwmon->fan.profile_limit =
-		macsmc_fan_profile_limit_with_slow(hwmon, profile, *temp, slow);
+		macsmc_fan_profile_limit_with_slow(hwmon, profile, ceiling_temp, slow);
 	hwmon->fan.temp_valid = true;
 	hwmon->fan.temp_poll_jiffies = now;
 	hwmon->fan.temp_poll_valid = true;
@@ -4121,6 +4142,7 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	hwmon->fan.ramp_ms = MACSMC_FAN_RAMP_DOWN_MS;
+	hwmon->fan.desktop = of_property_match_string(of_root, "chassis-type", "desktop") >= 0;
 	INIT_DELAYED_WORK(&hwmon->fan.watch, macsmc_hwmon_fans_watch);
 
 	ret = devm_mutex_init(&pdev->dev, &hwmon->die_lock);
