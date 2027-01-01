@@ -21,6 +21,7 @@
 #include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/completion.h>
+#include <linux/cpu_cooling.h>
 #include <linux/delay.h>
 #include <linux/irqflags.h>
 #include <linux/kernfs.h>
@@ -4642,6 +4643,38 @@ static void cft_live_online(struct cpufreq_policy *policy, const struct cpumask 
 	refresh_frequency_limits(policy);
 }
 
+/* A cooling request made with no online CPUs must bind on return. */
+static void cft_test_cooling_offline(struct kunit *test)
+{
+	unsigned int cpu = cpumask_first(cpu_online_mask);
+	struct thermal_cooling_device *cdev;
+	struct cpufreq_policy *policy;
+	struct cpumask cpus;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_CPU_FREQ_THERMAL))
+		kunit_skip(test, "requires CPU frequency cooling");
+
+	policy = cpufreq_cpu_get(cpu);
+	KUNIT_ASSERT_NOT_NULL(test, policy);
+	cdev = cpufreq_cooling_register(policy);
+	KUNIT_EXPECT_NOT_ERR_OR_NULL(test, cdev);
+	if (IS_ERR_OR_NULL(cdev))
+		goto out;
+
+	cft_live_offline(policy, &cpus);
+	ret = cdev->ops->set_cur_state(cdev, 2);
+	cft_live_online(policy, &cpus);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, policy->max, cft_live_table[2].frequency);
+
+	cpufreq_cooling_unregister(cdev);
+	flush_work(&policy->update);
+	KUNIT_EXPECT_EQ(test, policy->max, policy->cpuinfo.max_freq);
+out:
+	cpufreq_cpu_put(policy);
+}
+
 /*
  * The ownership of a T8152 cluster outlasts a time with all its CPUs offline.
  * If the thermal driver gives it back in that time, the cluster is held back
@@ -5978,6 +6011,7 @@ static struct kunit_case apple_soc_cpufreq_policy_test_cases[] = {
 	KUNIT_CASE(cft_test_get_parked),
 	KUNIT_CASE(cft_test_thermal_owner),
 	KUNIT_CASE(cft_test_thermal_owner_offline),
+	KUNIT_CASE(cft_test_cooling_offline),
 	KUNIT_CASE(cft_test_verify_policy_ceiling_drop),
 	KUNIT_CASE(cft_test_verify_policy_cap_lift),
 	KUNIT_CASE(cft_test_fast_switch_reconcile_race),

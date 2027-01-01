@@ -3129,11 +3129,9 @@ static void apple_soc_cpufreq_exit(struct cpufreq_policy *policy)
 }
 
 /*
- * Where a cluster needs a thermal owner, the thermal consumer owns QoS requests
- * and a cooling device for the whole policy lifetime, and takes ownership only
- * once. Last-CPU offline must therefore retain the frequency table, MMIO and
- * thermal ownership until the policy itself is removed. Other SoCs retain their
- * existing init/exit lifecycle, including fast-die timer teardown.
+ * Thermal owners and cpufreq cooling devices outlive the last CPU going
+ * offline. Keep the policy's frequency table, MMIO and thermal ownership
+ * until the policy itself is removed.
  */
 static int apple_soc_cpufreq_online(struct cpufreq_policy *policy)
 {
@@ -3192,11 +3190,25 @@ static struct cpufreq_driver apple_soc_cpufreq_driver = {
 	.resume		= apple_soc_cpufreq_resume,
 };
 
-static bool __init apple_soc_cpufreq_needs_thermal_owner(void)
+static bool __init apple_soc_cpufreq_keep_policy(void)
 {
 	const struct apple_soc_cpufreq_info *info;
 	const struct of_device_id *match;
 	struct device_node *np;
+
+	/*
+	 * Match of_cpufreq_cooling_register(). The cooling device may still
+	 * index policy->freq_table to change its QoS limit while offline.
+	 * The hotplug callbacks are shared by all policies in this driver.
+	 */
+	if (IS_ENABLED(CONFIG_CPU_FREQ_THERMAL)) {
+		for_each_of_cpu_node(np) {
+			if (of_property_present(np, "#cooling-cells")) {
+				of_node_put(np);
+				return true;
+			}
+		}
+	}
 
 	for_each_matching_node_and_match(np, apple_soc_cpufreq_of_match, &match) {
 		info = match->data;
@@ -3232,7 +3244,7 @@ static int __init apple_soc_cpufreq_module_init(void)
 		apple_soc_cpufreq_driver.set_boost = NULL;
 	}
 
-	if (apple_soc_cpufreq_needs_thermal_owner()) {
+	if (apple_soc_cpufreq_keep_policy()) {
 		apple_soc_cpufreq_driver.online = apple_soc_cpufreq_online;
 		apple_soc_cpufreq_driver.offline = apple_soc_cpufreq_offline;
 	}
