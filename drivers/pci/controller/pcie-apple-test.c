@@ -8,6 +8,12 @@
 #include <kunit/platform_device.h>
 #include <kunit/test.h>
 
+/* Every host: first the internal ones, then with @tunnel set the tunneled ones. */
+#define for_each_apple_pcie_match(id, tunnel)						\
+	for ((tunnel) = 0; (tunnel) < 2; (tunnel)++)					\
+		for ((id) = (tunnel) ? apple_pcie_tunnel_of_match : apple_pcie_of_match;	\
+		     (id)->compatible[0]; (id)++)
+
 static void apple_pcie_test_noop_work(struct work_struct *work)
 {
 }
@@ -86,6 +92,38 @@ static void apple_pcie_remove_quiesces_t6050_sleep_test(struct kunit *test)
 }
 
 /*
+ * A tunneled host is scanned for a second or two after a dock is found. An
+ * asynchronous probe would hold up the loading of every module meanwhile.
+ */
+static void apple_pcie_tunnel_probe_type_test(struct kunit *test)
+{
+	struct device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	const struct of_device_id *id;
+	int tunnel;
+
+	for_each_apple_pcie_match(id, tunnel) {
+		const struct hw_info *hw = id->data;
+
+		KUNIT_EXPECT_EQ_MSG(test, hw->tunneled, !!tunnel, "%s", id->compatible);
+	}
+	KUNIT_EXPECT_PTR_EQ(test, apple_pcie_driver.driver.of_match_table,
+			    &apple_pcie_of_match[0]);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pcie_tunnel_driver.driver.of_match_table,
+			    &apple_pcie_tunnel_of_match[0]);
+	KUNIT_EXPECT_EQ(test, apple_pcie_driver.driver.probe_type, PROBE_PREFER_ASYNCHRONOUS);
+	KUNIT_EXPECT_EQ(test, apple_pcie_tunnel_driver.driver.probe_type, PROBE_FORCE_SYNCHRONOUS);
+
+	/* Code that starts from a PCI device finds the host with either driver. */
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_is_host(NULL));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_is_host(dev));
+	dev->driver = &apple_pcie_driver.driver;
+	KUNIT_EXPECT_TRUE(test, apple_pcie_is_host(dev));
+	dev->driver = &apple_pcie_tunnel_driver.driver;
+	KUNIT_EXPECT_TRUE(test, apple_pcie_is_host(dev));
+}
+
+/*
  * The disk check is registered on the hosts that set their links up again after a deep
  * sleep, and not on a tunnelled host, whose PCIe-C sleep has its own disk handling.
  */
@@ -94,8 +132,9 @@ static void apple_pcie_disk_veto_hosts_test(struct kunit *test)
 	const struct of_device_id *id;
 	const struct hw_info *t8103 = NULL, *t8103_pciec = NULL, *t8132 = NULL, *t6050 = NULL;
 	struct apple_pcie *pcie;
+	int tunnel;
 
-	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+	for_each_apple_pcie_match(id, tunnel) {
 		if (!strcmp(id->compatible, "apple,t8103-pcie"))
 			t8103 = id->data;
 		else if (!strcmp(id->compatible, "apple,t8103-pciec"))
@@ -458,8 +497,9 @@ static void apple_pcie_pme_turn_off_offset_test(struct kunit *test)
 static void apple_pcie_pciec_posted_bars_test(struct kunit *test)
 {
 	const struct of_device_id *id;
+	int tunnel;
 
-	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+	for_each_apple_pcie_match(id, tunnel) {
 		const struct hw_info *hw = id->data;
 
 		KUNIT_EXPECT_EQ_MSG(test, hw->posted_endpoint_bars,
@@ -598,7 +638,7 @@ static void apple_pcie_t8103_pciec_s2idle_hold_test(struct kunit *test)
 	const struct of_device_id *id;
 	const struct hw_info *t8103_pciec = NULL;
 
-	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+	for (id = apple_pcie_tunnel_of_match; id->compatible[0]; id++) {
 		if (!strcmp(id->compatible, "apple,t8103-pciec")) {
 			t8103_pciec = id->data;
 			break;
@@ -829,8 +869,9 @@ static void apple_pcie_s2r_rc_setup_match_test(struct kunit *test)
 {
 	const struct of_device_id *id;
 	unsigned int found = 0;
+	int tunnel;
 
-	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+	for_each_apple_pcie_match(id, tunnel) {
 		const struct hw_info *hw = id->data;
 
 		if (hw == &t6041_hw) {
@@ -1451,8 +1492,9 @@ static void apple_pcie_s2r_keep_l1_2_test(struct kunit *test)
 	struct apple_pcie_port *port;
 	struct pci_bus *root_bus, *child_bus;
 	struct pci_dev *rp, *ep;
+	int tunnel;
 
-	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+	for_each_apple_pcie_match(id, tunnel) {
 		const struct hw_info *mhw = id->data;
 
 		KUNIT_EXPECT_EQ_MSG(test, mhw->s2r_keep_l1_2,
@@ -1594,6 +1636,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_managed_port_test),
 	KUNIT_CASE(apple_pcie_sleep_route_test),
 	KUNIT_CASE(apple_pcie_disk_veto_hosts_test),
+	KUNIT_CASE(apple_pcie_tunnel_probe_type_test),
 #ifdef CONFIG_BLOCK
 	KUNIT_CASE(apple_pcie_disk_in_use_test),
 	KUNIT_CASE(apple_pcie_disk_recheck_test),

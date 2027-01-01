@@ -258,6 +258,7 @@ static inline int atcphy_restore_after_pd_off(struct apple_atcphy *a) { (void)a;
 static inline bool atcphy_t8152_resume_fw(struct apple_atcphy *a) { (void)a; return false; }
 static inline bool atcphy_cio_mode_is_dp(enum atcphy_mode m) { (void)m; return false; }
 static inline void atcphy_cio_pds_off(struct apple_atcphy *a) { (void)a; assert(0); }
+static inline void atcphy_cio_pds_hold_awake(struct apple_atcphy *a) { (void)a; }
 static inline int atcphy_cio_start(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
 static inline bool atcphy_t8152_dp_lanes_lost(struct apple_atcphy *a) { (void)a; return false; }
 static inline int atcphy_t8152_dp_start(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }

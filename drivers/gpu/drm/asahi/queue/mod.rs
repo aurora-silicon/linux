@@ -1143,12 +1143,15 @@ impl sched::JobImpl for QueueJob::ver {
             if let Some(err) = post_commit_err {
                 dev_err!(
                     job.dev.as_ref(),
-                    "QueueJob {}: Post-commit doorbell failed: {:?}\n",
+                    "QueueJob {}: Post-commit submission failed: {:?}\n",
                     job.id,
                     err
                 );
             }
             if gpu.is_crashed() {
+                if post_commit_err.is_some() {
+                    gpu.fail_all_workqueues();
+                }
                 if had_frag {
                     if let Some(sj) = job.sj_frag.as_ref() {
                         sj.fail_all(workqueue::WorkError::NoDevice);
@@ -1831,6 +1834,11 @@ impl Queue for Queue::ver {
             self.tvb_users.reserve(1, GFP_KERNEL)?;
         }
 
+        // Restore any evicted user mappings and retain the VM's job guard
+        // before `track_queued_job()` raises `queued_jobs`, so slow swap-in
+        // cannot delay hibernation quiesce.
+        let vm_job = Arc::new(self.vm.retain_first_job()?, GFP_KERNEL)?;
+
         // Track every queued scheduler job from submit until QueueJob drop
         // (before allocating workqueue events) so hibernation quiesce and cold
         // restart never race a queued job, while deferring `gpu.start_op()` to
@@ -1853,7 +1861,6 @@ impl Queue for Queue::ver {
             GFP_KERNEL,
         )?;
 
-        let vm_job = Arc::new(self.vm.retain_first_job()?, GFP_KERNEL)?;
         let vm_bind = Arc::new(gpu.bind_vm(&self.vm)?, GFP_KERNEL)?;
         let vm_slot = vm_bind.slot();
 

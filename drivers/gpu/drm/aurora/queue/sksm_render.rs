@@ -1112,6 +1112,7 @@ impl SksmRenderGraph {
             if carry_stamp(render_stamp_slot, sr.stamp_base, &[&sr.ta_support, &sr.fs_support]) {
                 sr.last_target_stamp = None;
             }
+            ctx.set_asid(vm.asid());
             fw.register_slot(
                 sr.fs_qid, render_stamp_slot.clone(),
                 (sr.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF, vm.asid(), sr.ta_qid,
@@ -1461,6 +1462,7 @@ impl SksmRenderGraph {
         }
         fw.sync_and_tlbi_fw();
         carry_stamp(render_stamp_slot, g.stamp_base, &[&g.ta_support, &g.fs_support]);
+        ctx.set_asid(vm.asid());
         fw.register_slot(
             fs_qid, render_stamp_slot.clone(), (g.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
             vm.asid(), ta_qid, Some(sksm_render_watch(&g)),

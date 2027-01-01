@@ -1372,20 +1372,23 @@ mod suite {
         }
     }
 
-    /// Classic tiling that names a render waits for the later of the two stages', and for the
-    /// pair's newest whenever the log cannot name one the pair will reach.
+    /// Classic tiling waits only on `ta_prior_render` so fragment-only dependencies stay on
+    /// `CL_R_FS_RING_OFF` (`classic_fs_prior_wait`) and tiling overlaps earlier fragment passes.
     #[test]
     fn test_classic_ta_fs_wait() {
-        use queue::{RenderLog, RenderMark, TilingWaits};
-        let mut c = ring::DecodedCmd::zeroed();
-        /* No earlier tiling on the pair named a render. */
-        let mut wait = |log: &RenderLog, ta: u64, frag: u64, own: RenderMark, retired: u64,
-                        initbm: bool| {
+        use queue::{RenderLog, RenderMark};
+        let wait_pair = |log: &RenderLog, ta: u64, frag: u64, own: RenderMark, retired: u64,
+                         initbm: bool| {
+            let mut c = ring::DecodedCmd::zeroed();
             c.rseq = own.seq;
             c.render.ta_prior_render = ta;
             c.render.frag_prior_render = frag;
-            queue::classic_ta_fs_wait(log, &c, own, &mut TilingWaits::default(), retired, initbm)
+            let ta_w = queue::classic_ta_fs_wait(log, &c, own, retired, initbm);
+            let fs_w = queue::classic_fs_prior_wait(log, &c, own, ta_w, retired, initbm);
+            (ta_w, fs_w)
         };
+        let wait = |log: &RenderLog, ta: u64, frag: u64, own: RenderMark, retired: u64,
+                    initbm: bool| wait_pair(log, ta, frag, own, retired, initbm).0;
         /* The queues of a VM share the pair: its kicks run ahead of this queue's renders. */
         let mark = |seq, stamp| RenderMark { seq, kick: seq + 5, stamp, pair: 0, initbm: false };
         let at = |seq: u32| Some((seq + 5) * 0x100);
@@ -1400,23 +1403,26 @@ mod suite {
             (0, 0, 0, false, None), (0, 0, 0, true, None), (0, 1, 0, false, None),
             (0, 3, 0, false, None), (1, 0, 0, false, newest), (1, 1, 0, false, newest),
             (2, 0, 0, false, at(8)), (3, 3, 0, false, at(7)), (9, 9, 0, false, at(1)),
-            /* A partial render needs the fragment stage's render too. */
-            (3, 1, 0, false, newest), (3, 2, 0, false, at(8)), (2, 3, 0, false, at(8)),
-            (1, 3, 0, false, newest), (3, 1, 13, false, newest),
+            /* Split TA/FS: TA waits only for ta_prior_render; FS carries frag_prior_render. */
+            (3, 1, 0, false, at(7)), (3, 2, 0, false, at(7)), (5, 1, 0, false, at(5)),
+            (2, 3, 0, false, at(8)), (1, 3, 0, false, newest), (3, 1, 12, false, None),
             /* The named render retired (kick 13), a later one still runs. */
             (2, 2, 12, false, at(8)), (2, 2, 13, false, None), (3, 2, 13, false, None),
-            /* InitBM in flight keeps the full wait. */
-            (2, 2, 0, true, newest), (2, 2, 13, true, newest),
-            /* Past the start of the queue. */
-            (10, 10, 0, false, newest), (far, 0, 0, false, newest), (3, 10, 0, false, newest),
+            /* InitBM in flight keeps the full wait unless already retired. */
+            (2, 2, 0, true, newest), (2, 2, 13, true, newest), (2, 2, 99, true, None),
+            /* Past the start of the queue falls back to newest for TA, not for frag-only. */
+            (10, 10, 0, false, newest), (far, 0, 0, false, newest), (3, 10, 0, false, at(7)),
         ] {
             eqs!(wait(&log, ta, frag, own, retired, initbm) => want);
         }
+        /* Split TA/FS pair check: ta=5, frag=1 holds TA at render 5 and FS at newest. */
+        let (ta_w, fs_w) = wait_pair(&log, 5, 1, own, 0, false);
+        eqs!(ta_w => at(5), fs_w => newest);
         /* A render of an earlier pipe, one the pair cannot have kicked, an InitBM producer. */
         let old_kick = RenderMark { kick: 14, ..own };
         log.note(mark(8, 4));
         eqs!(wait(&log, 2, 2, own, 0, false) => newest, wait(&log, 3, 3, own, 0, false) => at(7),
-            wait(&log, 3, 2, own, 0, false) => newest);
+            wait(&log, 3, 2, own, 0, false) => at(7));
         log.note(RenderMark { kick: 14, ..mark(8, 3) });
         eqs!(wait(&log, 2, 2, old_kick, 0, false) => Some(0xd00));
         log.note(RenderMark { initbm: true, ..mark(8, 3) });
@@ -1428,7 +1434,7 @@ mod suite {
         eqs!(wait(&log, 127, 127, own, 0, false) => at(73),
             wait(&log, 128, 128, own, 0, false) => last,
             wait(&log, 150, 150, own, 0, false) => last,
-            wait(&log, 150, 127, own, 0, false) => at(73));
+            wait(&log, 150, 127, own, 0, false) => last);
     }
 
     /// Classic fragment-only render dependencies (`ta_prior_render == 0`, `frag_prior_render != 0`)
@@ -1521,35 +1527,38 @@ mod suite {
         }
     }
 
-    /// InitBM takes the place of its render's own fragment wait, so the tiling behind it keeps
-    /// what earlier tiling skipped and no more. The pair's other queues share both.
+    /// InitBM takes the place of its render's own TA fragment wait, and subsequent fragment-only
+    /// renders (`ta_prior_render == 0`) do not inherit an earlier render's TA wait; fragment
+    /// ordering stays on `CL_R_FS_RING_OFF` via `classic_fs_prior_wait`.
     #[test]
     fn test_classic_initbm_tiling_wait() {
-        use queue::{RenderMark, TilingWaits};
+        use queue::RenderMark;
         let mut c = ring::DecodedCmd::zeroed();
-        let mut wait = |log: &queue::RenderLog, tiling: &mut TilingWaits, own: RenderMark,
-                        ta: u64, frag: u64| {
+        let mut wait = |log: &queue::RenderLog, own: RenderMark, ta: u64, frag: u64,
+                        initbm_live: bool| {
             c.rseq = own.seq;
             c.render.ta_prior_render = ta;
             c.render.frag_prior_render = frag;
-            queue::classic_ta_fs_wait(log, &c, own, tiling, 0, own.initbm)
+            (
+                queue::classic_ta_fs_wait(log, &c, own, 0, initbm_live),
+                queue::classic_fs_prior_wait(
+                    log, &c, own, queue::classic_ta_fs_wait(log, &c, own, 0, initbm_live), 0,
+                    initbm_live,
+                ),
+            )
         };
         let mark = |seq, kick, initbm| RenderMark { seq, kick, stamp: 3, pair: 0, initbm };
         let mut log = ok!(queue::RenderLog::new());
         for seq in 1..=2 { log.note(mark(seq, seq, false)); }
-        for (ta, frag, want) in [(0, 0, None), (0, 1, Some(0x200)), (2, 2, Some(0x200))] {
-            let mut tiling = TilingWaits::default();
-            eqs!(wait(&log, &mut tiling, mark(3, 3, true), 2, 2) => None,
-                tiling => TilingWaits::default(),
-                wait(&log, &mut tiling, mark(3, 3, false), 2, 2) => Some(0x100),
-                wait(&log, &mut tiling, mark(4, 4, true), ta, frag) => want);
-        }
-        /* Kicks 1 to 3 are another queue's. */
-        let mut tiling = TilingWaits::default();
-        let mut other = ok!(queue::RenderLog::new());
-        eqs!(wait(&log, &mut tiling, mark(3, 3, false), 2, 2) => Some(0x100));
-        other.note(mark(1, 4, false));
-        eqs!(wait(&other, &mut tiling, mark(2, 5, false), 0, 1) => Some(0x200));
+        /* InitBM render skips its own TA wait, and an active InitBM holds non-InitBM TA waits
+         * only when ta_prior_render != 0 (never when ta_prior_render == 0). */
+        eqs!(
+            wait(&log, mark(3, 3, true), 2, 2, true) => (None, Some(0x200)),
+            wait(&log, mark(3, 3, false), 2, 2, false) => (Some(0x100), None),
+            wait(&log, mark(4, 4, false), 0, 1, false) => (None, Some(0x300)),
+            wait(&log, mark(4, 4, false), 0, 1, true) => (None, Some(0x300)),
+            wait(&log, mark(4, 4, false), 2, 2, true) => (Some(0x300), None),
+        );
     }
 
     #[test]

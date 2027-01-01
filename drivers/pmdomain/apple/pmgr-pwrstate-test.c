@@ -29,6 +29,8 @@ struct pmgr_ps_test_reg {
 	unsigned int nreads;	/* every read */
 	unsigned int nwrites;	/* every write; the first of them are in @writes */
 	u32 writes[8];
+	struct generic_pm_domain *parent[2];	/* to be locked at every write */
+	unsigned int unsettled_writes;	/* writes without */
 };
 
 /*
@@ -92,6 +94,9 @@ static int pmgr_ps_test_write(void *ctx, unsigned int reg, unsigned int val)
 	if (r->write_error)
 		return -EIO;
 
+	for (unsigned int i = 0; i < ARRAY_SIZE(r->parent); i++)
+		if (r->parent[i] && !spin_is_locked(&r->parent[i]->slock))
+			r->unsettled_writes++;
 	if (r->nwrites < ARRAY_SIZE(r->writes))
 		r->writes[r->nwrites] = val;
 	r->nwrites++;
@@ -162,6 +167,7 @@ static struct apple_pmgr_ps *pmgr_ps_test_named_domain(struct kunit *test, const
 	KUNIT_ASSERT_NOT_NULL(test, ps);
 	ps->dev = dev;
 	ps->genpd.name = "test";
+	INIT_LIST_HEAD(&ps->genpd.child_links);
 	ps->no_auto_pm = no_auto_pm;
 	ps->regmap = devm_regmap_init(dev, NULL, r, &pmgr_ps_test_regmap);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ps->regmap);
@@ -1982,6 +1988,74 @@ static void pmgr_ps_restore_noirq_test(struct kunit *test)
 }
 
 /*
+ * A write outside genpd's own transitions waits until no parent changes state: T8152's power
+ * state director switches a child itself while it powers up the parent. The locks of all
+ * parents are held at every write, and none is left behind.
+ */
+static void pmgr_ps_settled_parents_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct generic_pm_domain *parent;
+	struct gpd_link link[2] = {};
+	struct device_node *node;
+	struct apple_pmgr_ps *ps;
+	unsigned long flags;
+
+	parent = kunit_kcalloc(test, ARRAY_SIZE(link), sizeof(*parent), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, parent);
+	/* Without a parent: not in the always-on PMGR */
+	node = kunit_kzalloc(test, sizeof(*node), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, node);
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-settled", APPLE_PMGR_PS_ACTIVE,
+				       false, &r);
+	spin_lock_init(&ps->genpd.slock);
+	dev_set_drvdata(ps->dev, ps);
+	for (unsigned int i = 0; i < ARRAY_SIZE(link); i++) {
+		spin_lock_init(&parent[i].slock);
+		link[i].parent = &parent[i];
+		link[i].child = &ps->genpd;
+		list_add_tail(&link[i].child_node, &ps->genpd.child_links);
+		r->parent[i] = &parent[i];
+	}
+
+	/* Off for genpd, on after the wake: lowered */
+	ps->genpd.status = GENPD_STATE_OFF;
+	apple_pmgr_ps_resync(ps->dev, true);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_GT(test, r->nwrites, 0U);
+	/* On for genpd, off after the wake: raised */
+	r->nwrites = 0;
+	ps->genpd.status = GENPD_STATE_ON;
+	apple_pmgr_ps_resync(ps->dev, true);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_GT(test, r->nwrites, 0U);
+	/* Off for genpd, still on before the sleep: lowered */
+	r->nwrites = 0;
+	ps->genpd.status = GENPD_STATE_OFF;
+	ps->macos_lower = true;
+	ps->dev->of_node = node;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_suspend_noirq(ps->dev), 0);
+	ps->dev->of_node = NULL;
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_GT(test, r->nwrites, 0U);
+	KUNIT_EXPECT_EQ(test, r->unsettled_writes, 0U);
+
+	/* The second parent in transition: nothing is locked meanwhile */
+	spin_lock_irqsave(&parent[1].slock, flags);
+	KUNIT_EXPECT_FALSE(test, apple_pmgr_ps_trylock_parents(ps));
+	KUNIT_EXPECT_FALSE(test, spin_is_locked(&parent[0].slock));
+	spin_unlock_irqrestore(&parent[1].slock, flags);
+
+	apple_pmgr_ps_lock_settled(ps, &flags);
+	KUNIT_EXPECT_TRUE(test, spin_is_locked(&parent[0].slock));
+	KUNIT_EXPECT_TRUE(test, spin_is_locked(&parent[1].slock));
+	apple_pmgr_ps_unlock_settled(ps, flags);
+	KUNIT_EXPECT_FALSE(test, spin_is_locked(&parent[0].slock));
+	KUNIT_EXPECT_FALSE(test, spin_is_locked(&parent[1].slock));
+	KUNIT_EXPECT_FALSE(test, spin_is_locked(&ps->genpd.slock));
+}
+
+/*
  * A failed power-on must never write APPLE_PMGR_AUTO_ENABLE, including when
  * system_sleep retains the ACTIVE target or when wait_parent fails on a
  * strict_state domain; a subsequent successful power-on still enables auto-PM.
@@ -2833,6 +2907,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_auto_enable_skip_test),
 	KUNIT_CASE(pmgr_ps_auto_enable_fail_test),
 	KUNIT_CASE(pmgr_ps_restore_noirq_test),
+	KUNIT_CASE(pmgr_ps_settled_parents_test),
 	KUNIT_CASE(pmgr_ps_set_auto_pm_test),
 	KUNIT_CASE(pmgr_ps_set_auto_pm_fail_test),
 	KUNIT_CASE(pmgr_ps_set_auto_pm_latch_test),

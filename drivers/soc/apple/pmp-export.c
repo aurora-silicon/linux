@@ -17,6 +17,7 @@
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/sleep-ans.h>
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
 
@@ -560,11 +561,13 @@ static bool apple_pmp_stop_late(struct device *dev)
 
 static int apple_pmp_suspend_late(struct device *dev)
 {
+	/* The M5 Ultra's deep sleep, built on suspend-to-idle: only at its commit. */
+	bool managed = apple_sleep_managed_device_pm();
 	struct apple_pmp_bridge *b;
 	bool at_commit = false;
 	int ret;
 
-	if (!pm_suspend_via_firmware())
+	if (!pm_suspend_via_firmware() && !managed)
 		return 0;
 
 	guard(mutex)(&pmp_lock);
@@ -594,7 +597,7 @@ static int apple_pmp_suspend_late(struct device *dev)
 	} else {
 		at_commit = apple_pmp_commit_available(b);
 		/* Idled any earlier, a refusal after it would leave it stopped. */
-		if (!at_commit && apple_sleep_commit_stops_coprocs()) {
+		if (!at_commit && (managed || apple_sleep_commit_stops_coprocs())) {
 			dev_err(dev, "no stop at the sleep's commit: refusing the sleep\n");
 			return -EBUSY;
 		}

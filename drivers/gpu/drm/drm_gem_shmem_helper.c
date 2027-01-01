@@ -44,6 +44,9 @@ MODULE_IMPORT_NS("DMA_BUF");
  * drm_gem_shmem_vmap()). These helpers perform the necessary type conversion.
  */
 
+/* PTEs one CPU fault may fill, as many as TTM_BO_VM_NUM_PREFAULT */
+#define DRM_GEM_SHMEM_FAULT_AROUND	16
+
 static const struct drm_gem_object_funcs drm_gem_shmem_funcs = {
 	.free = drm_gem_shmem_object_free,
 	.print_info = drm_gem_shmem_object_print_info,
@@ -922,6 +925,20 @@ static void drm_gem_shmem_record_mkwrite(struct vm_fault *vmf)
 	folio_mark_dirty(page_folio(page));
 }
 
+static vm_fault_t drm_gem_shmem_insert_pte(struct vm_area_struct *vma,
+					   unsigned long addr, unsigned long pfn,
+					   bool write)
+{
+#ifdef CONFIG_MM_SUBPAGE
+	struct vm_page_offset pos = vma_page_offset_at(vma, addr);
+
+	return vmf_insert_pfn_prot_mkwrite_offset(vma, addr, pfn, pos.offset,
+						  vma->vm_page_prot, write);
+#else
+	return vmf_insert_pfn_mkwrite(vma, addr, pfn, write);
+#endif
+}
+
 /*
  * Because the vm_ops have a .pfn_mkwrite() callback, vma_set_page_prot()
  * has cleared the write bit from vma->vm_page_prot.  vmf_insert_pfn()
@@ -940,14 +957,7 @@ static vm_fault_t try_insert_pfn(struct vm_fault *vmf, unsigned int order,
 	vm_fault_t ret = VM_FAULT_FALLBACK;
 
 	if (!order) {
-#ifdef CONFIG_MM_SUBPAGE
-		struct vm_page_offset pos = vma_page_offset_at(vmf->vma, vmf->address);
-
-		ret = vmf_insert_pfn_prot_mkwrite_offset(vmf->vma, vmf->address,
-			pfn, pos.offset, vmf->vma->vm_page_prot, write);
-#else
-		ret = vmf_insert_pfn_mkwrite(vmf->vma, vmf->address, pfn, write);
-#endif
+		ret = drm_gem_shmem_insert_pte(vmf->vma, vmf->address, pfn, write);
 #ifdef CONFIG_ARCH_SUPPORTS_PMD_PFNMAP
 	} else if (order == PMD_ORDER) {
 		unsigned long paddr = pfn << PAGE_SHIFT;
@@ -968,6 +978,50 @@ static vm_fault_t try_insert_pfn(struct vm_fault *vmf, unsigned int order,
 	if (ret == VM_FAULT_NOPAGE && write)
 		drm_gem_shmem_record_mkwrite(vmf);
 	return ret;
+}
+
+/*
+ * A fault costs far more than a PTE, and a CPU that touches one page of a
+ * buffer usually goes on to the next. Map the aligned window of pages around
+ * the fault along with it, as the page cache does for reads. Only pages that
+ * are already there are mapped: nothing is allocated or pinned here.
+ *
+ * The neighbours of a write fault are mapped writable, since a read-only
+ * entry would cost each of them the fault this is meant to save. As in
+ * try_insert_pfn(), .pfn_mkwrite() does not run for them: mark them dirty.
+ */
+static void drm_gem_shmem_fault_around(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct drm_gem_object *obj = vma->vm_private_data;
+	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
+	unsigned long step = mm_page_size(vma->vm_mm);
+	unsigned long window = DRM_GEM_SHMEM_FAULT_AROUND * step;
+	unsigned long start = ALIGN_DOWN(vmf->address, window);
+	unsigned long end = min(start + window, vma->vm_end);
+	bool write = vmf->flags & FAULT_FLAG_WRITE;
+	unsigned long addr;
+
+	dma_resv_assert_held(obj->resv);
+
+	for (addr = max(start, vma->vm_start); addr < end; addr += step) {
+		pgoff_t index = drm_gem_shmem_object_offset(obj,
+						vma_page_offset_at(vma, addr).index);
+		struct page *page;
+
+		if (addr == vmf->address)
+			continue;
+		if (index >= obj->size >> PAGE_SHIFT)
+			break;
+		page = drm_gem_shmem_present_page(shmem, index);
+		if (!page)
+			continue;
+		if (drm_gem_shmem_insert_pte(vma, addr, page_to_pfn(page),
+					     write) != VM_FAULT_NOPAGE)
+			break;
+		if (write)
+			folio_mark_dirty(page_folio(page));
+	}
 }
 
 static vm_fault_t drm_gem_shmem_any_fault(struct vm_fault *vmf, unsigned int order)
@@ -1016,8 +1070,11 @@ static vm_fault_t drm_gem_shmem_any_fault(struct vm_fault *vmf, unsigned int ord
 	pfn = page_to_pfn(page);
 
 	ret = try_insert_pfn(vmf, order, pfn);
-	if (ret == VM_FAULT_NOPAGE)
+	if (ret == VM_FAULT_NOPAGE) {
 		folio_mark_accessed(folio);
+		if (!order)
+			drm_gem_shmem_fault_around(vmf);
+	}
 
 out:
 	dma_resv_unlock(obj->resv);

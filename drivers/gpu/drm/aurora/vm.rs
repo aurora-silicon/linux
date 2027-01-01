@@ -69,7 +69,7 @@ pub(crate) use self::classic_render::{
     CLASSIC_TILEMAP_BYTES, PB_HEAP_BLOCK_BYTES, CLASSIC_CT_BYTES, CLASSIC_REINIT_IDLE,
     classic_render_client_ranges, ClassicRenderManagers, ClassicRenderPool,
     classic_render_drained, OpenPairStep, classic_uma_qword, ClassicRenderLock,
-    VmClassicRenderState,
+    VmClassicRenderState, CLASSIC_MAX_TA_RING_ENTRIES,
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::classic_render::{
@@ -78,7 +78,7 @@ pub(crate) use self::classic_render::{
     classic_pb_ext_index,
     CLASSIC_CT_PTE, classic_gpu_only_pte, CLASSIC_PASS_SLOT_BYTES, classic_render_base_bytes,
     classic_render_pool_bytes, CLASSIC_RENDER_BASE_BYTES, CLASSIC_RENDER_POOL_BYTES,
-    classic_render_target_slots, CLASSIC_RENDER_CLIENT_RANGES, CLASSIC_MAX_TA_RING_ENTRIES,
+    classic_render_target_slots, CLASSIC_RENDER_CLIENT_RANGES,
     CLASSIC_MAX_FS_RING_ENTRIES, prepare_unlocked, kick_lease, hold_idle_pair,
     classic_ready_inline, classic_uma_seed_qword, classic_recovery_scrub, classic_initbm,
     CLASSIC_SLOT_SPIN_ITERS, CLASSIC_SLOT_SETTLE_LIMIT_NS, ClassicSlotSettle,

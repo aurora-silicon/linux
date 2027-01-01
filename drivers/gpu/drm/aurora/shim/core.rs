@@ -625,6 +625,15 @@ pub(crate) fn memory_sysfs_register(
     sysfs_register(dev, c"gpu_memory", ctx, show, None)
 }
 
+pub(crate) fn memory_limits_sysfs_register(
+    dev: *mut bindings::device,
+    ctx: *mut c_void,
+    show: StageAShowFn,
+    store: StageAStoreFn,
+) -> Result {
+    sysfs_register(dev, c"gpu_mem_limits_pct", ctx, show, Some(store))
+}
+
 pub(crate) fn stats_sysfs_register(
     dev: *mut bindings::device,
     ctx: *mut c_void,

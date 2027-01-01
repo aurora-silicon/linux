@@ -687,7 +687,11 @@ impl Queue {
             core::array::from_fn(|l| g.backlog.get(l).is_none_or(Fifo::is_empty));
         let mut waiting: [Option<Fence>; LANES] = [const { None }; LANES];
         let mut chosen = None;
-        let rend0_busy = self.render_stamp_slot.in_flight() > 0;
+        let rend0_busy = if self.spec.is_classic() {
+            self.vm.latest_classic_render_fence().is_some()
+        } else {
+            self.render_stamp_slot.in_flight() > 0
+        };
         let rend1_busy = g.render_sibling.as_ref().is_some_and(|s| s.slot.in_flight() > 0);
         let g17p_own_qid = (!self.spec.is_m5_family() && !self.spec.is_classic())
             .then(|| g.sksm_compute.as_ref().map(|sc| sc.qid)).flatten();
@@ -715,11 +719,15 @@ impl Queue {
                     && ring::render_target(&first.cmds[first.next]).is_some()
                     && (rend0_busy || rend1_busy);
                 backlog_max_fw_waits(
-                    self.spec.is_m5_family(), self.spec.firmware_render_cross_waits(),
-                    is_first_compute, local_render_busy,
+                    self.spec.is_m5_family(), self.spec.is_classic(),
+                    self.spec.firmware_render_cross_waits(), is_first_compute, local_render_busy,
                 )
             };
-            let own_qid = if is_first_compute { g17p_own_qid } else { None };
+            let own_qid = if is_first_compute {
+                if self.spec.is_classic() { Some(self.event_id) } else { g17p_own_qid }
+            } else {
+                None
+            };
             let no_query_access =
                 deferred_no_query_access(first.no_query_access, &first.cmds[first.next..]);
             if let Some(f) = first.take_shared_inputs() {
@@ -783,7 +791,11 @@ impl Queue {
         let done = g.lane_done;
         let empty: [bool; LANES] =
             core::array::from_fn(|l| g.backlog.get(l).is_none_or(Fifo::is_empty));
-        let rend0_busy = self.render_stamp_slot.in_flight() > 0;
+        let rend0_busy = if self.spec.is_classic() {
+            self.vm.latest_classic_render_fence().is_some()
+        } else {
+            self.render_stamp_slot.in_flight() > 0
+        };
         let rend1_busy = g.render_sibling.as_ref().is_some_and(|s| s.slot.in_flight() > 0);
         let g17p_own_qid = (!self.spec.is_m5_family() && !self.spec.is_classic())
             .then(|| g.sksm_compute.as_ref().map(|sc| sc.qid))
@@ -832,12 +844,17 @@ impl Queue {
                 let local_render_busy = has_render_target && (rend0_busy || rend1_busy);
                 backlog_max_fw_waits(
                     self.spec.is_m5_family(),
+                    self.spec.is_classic(),
                     self.spec.firmware_render_cross_waits(),
                     is_first_compute,
                     local_render_busy,
                 )
             };
-            let own_qid = if is_first_compute { g17p_own_qid } else { None };
+            let own_qid = if is_first_compute {
+                if self.spec.is_classic() { Some(self.event_id) } else { g17p_own_qid }
+            } else {
+                None
+            };
             let no_query_access =
                 deferred_no_query_access(first.no_query_access, &first.cmds[first.next..]);
             settle_inputs_max(

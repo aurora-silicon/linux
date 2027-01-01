@@ -963,6 +963,25 @@ static bool dcp_desktop_external(struct apple_dcp *dcp)
 }
 
 /*
+ * The hardware data of @dev's processor. A main processor whose node has no
+ * panel drives external outputs only (the T8152 Mac mini's).
+ */
+static const struct apple_dcp_hw_data *dcp_hw_data(struct device *dev)
+{
+	const struct apple_dcp_hw_data *hw = of_device_get_match_data(dev);
+
+	if (hw && hw->without_panel) {
+		struct device_node *panel __free(device_node) =
+			of_get_compatible_child(dev->of_node, "apple,panel-mini-led") ?:
+			of_get_compatible_child(dev->of_node, "apple,panel");
+
+		if (!panel)
+			return hw->without_panel;
+	}
+	return hw;
+}
+
+/*
  * The T6041 external processors, and the Mac mini's (J773g) T8132 ones on
  * macOS 27.2: macOS drives the mini's HDMI port from dcpext0 alone, through
  * the LPDPTX PHY (source select = dcp-index 1) and a PS190 DP-to-HDMI
@@ -972,7 +991,7 @@ static bool dcp_desktop_external(struct apple_dcp *dcp)
  */
 static bool dcp_desktop_external_node(struct device *dev)
 {
-	const struct apple_dcp_hw_data *hw = of_device_get_match_data(dev);
+	const struct apple_dcp_hw_data *hw = dcp_hw_data(dev);
 
 	return (hw && hw->desktop_external) ||
 	       apple_t8132_dcpext_hdmi_v27_2(dev->of_node);
@@ -3558,10 +3577,9 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 	/*
 	 * Send nothing while too much is unanswered: the reconnect work tries
 	 * again, for a connect made outside it too. What it does not retry is
-	 * not held back: the tunnels it connects only once, and fixed HDMI.
+	 * not held back: T8132 dcpext and fixed HDMI.
 	 */
-	if (dcp_is_typec_output(dcp) &&
-	    !dcp_uses_t6020_tunnel_flow(dcp) && !dcp_t8132_ext_hw(dcp) &&
+	if (dcp_is_typec_output(dcp) && !dcp_t8132_ext_hw(dcp) &&
 	    (!dcp->dptxport[port].connected || dcp->dptxport[port].release_timed_out) &&
 	    afk_service_pending_cmds(dcp->dptxport[port].service) >= DPTX_RECONNECT_MAX_PENDING) {
 		dev_dbg(dcp->dev, "DPTX port %u: too many calls unanswered to connect\n", port);
@@ -4534,7 +4552,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 	unsigned long started = jiffies;
 	u32 generation;
 	unsigned int tries, limit;
-	bool recovery;
+	bool recovery, t6020;
 	int ret;
 
 	/*
@@ -4557,7 +4575,9 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 			return;
 		generation = dcp->typec_reconnect_generation;
 		session = dcp->typec_reconnect_session;
-		recovery = dcp->typec_reconnect_recovery;
+		/* T6020 attaches inline. Its retries must not undo a later DPMS off. */
+		t6020 = dcp_uses_t6020_tunnel_flow(dcp);
+		recovery = dcp->typec_reconnect_recovery || t6020;
 	}
 
 	if (dcp_typec_sessionless(dcp)) {
@@ -4578,7 +4598,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 				return;
 		}
 	}
-	if (!ret)
+	if (!ret || (t6020 && ret == -ESTALE))
 		return;
 	/* A display held for this link will not get ready. */
 	if (READ_ONCE(dcp->external_error))
@@ -4592,8 +4612,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 	 * the event that ends what kept it (dcp_typec_resume_locked())
 	 * connects again.
 	 */
-	limit = dcp_uses_t6020_tunnel_flow(dcp) || dcp_t8132_ext_hw(dcp) ?
-		1 : DPTX_RECONNECT_RETRIES;
+	limit = dcp_t8132_ext_hw(dcp) ? 1 : DPTX_RECONNECT_RETRIES;
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		if (generation != dcp->typec_reconnect_generation)
 			return;
@@ -8831,7 +8850,7 @@ static bool dcp_v27_sleep_transport_supported(struct apple_dcp *dcp)
 static enum dcp_v27_variant dcp_v27_variant(struct device *dev)
 {
 	const struct apple_dcp_hw_data *hw =
-		dev->driver ? of_device_get_match_data(dev) : NULL;
+		dev->driver ? dcp_hw_data(dev) : NULL;
 
 	return hw ? hw->v27_variant : DCP_V27_VARIANT_COMMON;
 }
@@ -8923,7 +8942,7 @@ static bool dcp_ext272_admitted(struct device *dev)
 
 static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 {
-	const struct apple_dcp_hw_data *hw = of_device_get_match_data(dev);
+	const struct apple_dcp_hw_data *hw = dcp_hw_data(dev);
 	const struct dcp_v14_board *v14_board;
 	char compat_str[DCP_FW_VERSION_STR_LEN];
 	char fw_str[DCP_FW_VERSION_STR_LEN];
@@ -9883,24 +9902,6 @@ static bool dcp_panel_handed_over(struct device_node *panel_np)
 	return lit;
 }
 
-/*
- * Aura sets /chosen/apple,dcp-rtkit-running to 0 when its display setup
- * quiesces the main DCP after RTKit has booted (leaving the ASC RUN bit set).
- * Only an explicit 0 means quiesced; absence must keep adopting the running
- * session because waking a running DCP can panic it.
- */
-static bool dcp_handoff_quiesced(void)
-{
-	struct device_node *chosen __free(device_node) =
-		of_find_node_by_path("/chosen");
-	u32 running;
-
-	return chosen &&
-	       !of_property_read_u32(chosen, "apple,dcp-rtkit-running",
-				     &running) &&
-	       running == 0;
-}
-
 static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *data)
 {
 	struct device_node *panel_np;
@@ -10215,11 +10216,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 			dcp_rtkit_live_unmap(&live_rtkit);
 		goto err_piodma;
 	}
-	bool adopt_running = !live && dcp->hw.afk_adopt_endpoints &&
-			     ((of_device_is_compatible(dev->of_node, "apple,t8152-dcp") &&
-			       dcp->fixed_phy && !dcp_handoff_quiesced()) ||
-			      (of_device_is_compatible(dev->of_node, "apple,t8152-dcpext") &&
-			       of_property_read_bool(dev->of_node, "apple,rtkit-running")));
+	bool adopt_running = !live && dcp->hw.afk_adopt_endpoints;
 
 	/* External H17P supplies shared-buffer addresses during RTKit startup. */
 	if (live)
@@ -10323,14 +10320,15 @@ static void dcp_panel_routes_give_up(struct device *dev, int err)
 
 /*
  * The external processors whose failure must not take the DRM device down:
- * T8122's, T6041's, T6050's and T8142's dcpext, and the J773g's on 27.2. One
- * that fails to probe or bind joins as an unusable pipe (ext_dead), and the
- * other displays go on without it.
+ * T8122's, T6041's, T6050's, T8142's and T8152's dcpext, T8152's main one
+ * without a panel, and the J773g's on 27.2. One that fails to probe or bind
+ * joins as an unusable pipe (ext_dead), and the other displays go on without
+ * it.
  * With every processor failed the DRM device has no pipe and does not bind.
  */
 static bool dcp_ext_is_failsafe(struct device *dev)
 {
-	const struct apple_dcp_hw_data *hw = of_device_get_match_data(dev);
+	const struct apple_dcp_hw_data *hw = dcp_hw_data(dev);
 
 	return (hw && hw->ext_failsafe) ||
 	       apple_t6030_dcpext_v27_2(dev->of_node) ||
@@ -11312,6 +11310,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext_v27 = {
  *   (dcp_s2r_layout_from_dt()). It has no secure mailbox.
  * - v27_idle_cache: static-frame idle caching reaches active state 4 with
  *   measured display power savings on J713.
+ * - fw27_xrgb_x_alpha: sends opaque-X (A352 0x4f = 0) on firmware 27.2 so
+ *   8-bit XRGB primaries scan out opaque and expose the hardware cursor plane.
  */
 static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
 	.firmware_dma_bits = 41,
@@ -11322,6 +11322,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
 	.s2r_no_secure_port = true,
 	.afk_name_fallback = true,
 	.v27_idle_cache = true,
+	.fw27_xrgb_x_alpha = true,
 };
 
 /*
@@ -11334,9 +11335,10 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
  * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
  * and cyans black on the panel): their primaries offer alpha formats only
  * unless opaque-X is verified for the build. The T6050, T8152 (J804),
- * T8122 (J615) and T6030 panels, and T8142 external processors, blend X as
- * alpha too while offering XRGB (linux#4453, linux#7914, linux#8483) and
- * are verified to accept A352 0x4f on firmware 27.2.
+ * T8122 (J615), T6030 and T8132 (J713) panels, and T8142 external
+ * processors, blend X as alpha too while offering XRGB (linux#4453,
+ * linux#7914, linux#8483) and are verified to accept A352 0x4f on
+ * firmware 27.2.
  * Other chips (e.g. T8112/J493) refuse 0x4f, so fw27_xrgb_x_alpha stays
  * opt-in per verified chip.
  */
@@ -11352,11 +11354,59 @@ VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 		(fw27 && dcp->hw.fw27_xrgb_x_alpha);
 }
 
+/*
+ * The boot framebuffer of a Mac without a panel, as iBoot sets it up: nothing
+ * scans it out. A boot stage that lights a display replaces it.
+ */
+#define DCP_NO_DISPLAY_FB_WIDTH		640
+#define DCP_NO_DISPLAY_FB_HEIGHT	1136
+
+static bool dcp_boot_stage_lit_display(const struct device_node *chosen)
+{
+	u32 width, height;
+
+	for_each_available_child_of_node_scoped(chosen, np) {
+		if (of_device_is_compatible(np, "simple-framebuffer") &&
+		    !of_property_read_u32(np, "width", &width) &&
+		    !of_property_read_u32(np, "height", &height) &&
+		    (width != DCP_NO_DISPLAY_FB_WIDTH || height != DCP_NO_DISPLAY_FB_HEIGHT))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Whether a boot stage left the RTKit session of the processor at @np running
+ * (hw.loader_may_start_rtkit). Such a session is adopted, as a second wake can
+ * panic the firmware. Any other processor has to be woken: until then it does
+ * not complete a power-on. The loader states which one it is:
+ *
+ *  - for an external processor, "apple,rtkit-running" in its node, or nothing;
+ *  - for the main one, "apple,dcp-rtkit-running" in /chosen, 1 or 0.
+ *
+ * Older loaders state the main one only if they started it themselves. Nothing
+ * stated then means that no stage has started it, with one exception: a loader
+ * that found a display lit by an earlier stage keeps that display, but says
+ * nothing about the main processor, which drives it. The boot framebuffer shows
+ * it: it is that display's.
+ */
+static bool dcp_rtkit_left_running(const struct device_node *np,
+				   const struct device_node *chosen)
+{
+	u32 running;
+
+	if (of_device_is_compatible(np, "apple,dcpext"))
+		return of_property_read_bool(np, "apple,rtkit-running");
+	if (!of_property_read_u32(chosen, "apple,dcp-rtkit-running", &running))
+		return running;
+	return dcp_boot_stage_lit_display(chosen);
+}
+
 static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27;
 
 static int dcp_platform_probe_pipe(struct platform_device *pdev)
 {
-	const struct apple_dcp_hw_data *hw = of_device_get_match_data(&pdev->dev);
+	const struct apple_dcp_hw_data *hw = dcp_hw_data(&pdev->dev);
 	enum dcp_firmware_version fw_compat;
 	struct device *dev = &pdev->dev;
 	struct apple_dcp *dcp;
@@ -11550,7 +11600,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	ret = dcpavserv_edid_retry_init(dcp);
 	if (ret)
 		return ret;
-	dcp->hw = *(struct apple_dcp_hw_data *)of_device_get_match_data(dev);
+	dcp->hw = *dcp_hw_data(dev);
 	dcp_apply_dt_profile(dcp);
 	/*
 	 * v27_early_stop's layout has no DART streams: firmware 26.6's sleep takes
@@ -11652,33 +11702,12 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t8132-dcp"))
 		dcp->hw = apple_dcp_hw_t8132_v27;
-	/*
-	 * T8152 desktop HDMI (J873g): main DCP driving the dedicated lpdptx PHY
-	 * through the PS190 converter. Stage 1 already negotiated RTKit when
-	 * lighting HDMI and stopped the AFK endpoints at handoff, so adopt the
-	 * running RTKit session and open the DPTX controller (0x24) and ports
-	 * (0x2a) where the 27.2 firmware serves them.
-	 */
-	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    of_device_is_compatible(dev->of_node, "apple,t8152-dcp") &&
-	    of_property_match_string(dev->of_node, "apple,connector-type", "HDMI-A") >= 0) {
-		dcp->hw.num_dptx_ports = 2;
-		dcp->hw.only_120hz_modes = false;
-		dcp->hw.sink_metadata_edid = true;
-		dcp->hw.link_report = true;
-		dcp->hw.dptx_endpoint = DPTX_ENDPOINT;
-		dcp->hw.dptx_controller = true;
-		dcp->hw.afk_adopt_endpoints = true;
+	if (dcp->hw.loader_may_start_rtkit) {
+		struct device_node *chosen __free(device_node) =
+			of_find_node_by_path("/chosen");
+
+		dcp->hw.afk_adopt_endpoints = dcp_rtkit_left_running(dev->of_node, chosen);
 	}
-	/*
-	 * An earlier Aura stage may have already negotiated RTKit on a T8152
-	 * external DCP before handing off; adopt the running session and
-	 * register AFK endpoints as they open instead of sending RTKit wake.
-	 */
-	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    of_device_is_compatible(dev->of_node, "apple,t8152-dcpext") &&
-	    of_property_read_bool(dev->of_node, "apple,rtkit-running"))
-		dcp->hw.afk_adopt_endpoints = true;
 	dcp_set_xrgb_alpha(dcp, fw_compat);
 	/* Without a static layout the stop needs a device tree power layout. */
 	if (dcp->hw.s2r && !dcp->hw.s2r_layout &&
@@ -12355,7 +12384,7 @@ static int dcp_platform_probe_iboot(struct platform_device *pdev)
 		return ret;
 	dcp->dev = dev;
 	spin_lock_init(&dcp->afk_tx_lock);
-	dcp->hw = *(struct apple_dcp_hw_data *)of_device_get_match_data(dev);
+	dcp->hw = *dcp_hw_data(dev);
 	dcp->fw_compat = dcp->hw.firmware_compat;
 	ret = iommu_device_use_default_domain(dev);
 	if (ret)
@@ -12369,7 +12398,7 @@ static int dcp_platform_probe_iboot(struct platform_device *pdev)
 
 static int dcp_platform_probe(struct platform_device *pdev)
 {
-	const struct apple_dcp_hw_data *hw = of_device_get_match_data(&pdev->dev);
+	const struct apple_dcp_hw_data *hw = dcp_hw_data(&pdev->dev);
 	struct device *dev = &pdev->dev;
 	struct apple_dcp *dcp;
 	void *group;
@@ -15331,9 +15360,6 @@ static int dcp_s2r_display_on(struct apple_dcp *dcp)
 	reinit_completion(&dcp->s2r_dart_done);
 	WRITE_ONCE(dcp->s2r_active, true);
 
-	if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
-		dcp_v27_upload_prc_cal_locked(dcp, true);
-
 	/* Out of band; either channel answered on macOS. */
 	ret = dcp_s2r_power(dcp, true, true, true);
 	if (ret) {
@@ -16486,8 +16512,6 @@ static void dcp_s2r_light_running(struct apple_dcp *dcp)
 
 	/* A pipe powered on outside iomfb_poweron(): the property is sent again. */
 	iomfb_opaque_x_restarted(dcp);
-	if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
-		dcp_v27_upload_prc_cal_locked(dcp, true);
 	dcp_s2r_find_darts(dcp);
 	WRITE_ONCE(dcp->s2r_dart_err, 0);
 	reinit_completion(&dcp->s2r_dart_done);
@@ -18526,8 +18550,11 @@ restore:
 	if (dcp->hdmi_hpd_irq && fw_runs)
 		dcp_hdmi_unplugged_in_sleep(dcp);
 	/* Observe future edges before sampling any edges lost in sleep. */
-	if (dcp->hdmi_hpd_irq)
+	if (dcp->hdmi_hpd_irq) {
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
+		if (fw_runs)
+			dcp_hdmi_replay_plug(dcp);
+	}
 	dcp_fabric_hdmi_converter_idle(dcp);
 	if (dcp->external_native)
 		enable_work(&dcp->external_audio_work);
@@ -18781,7 +18808,6 @@ static void dcp_hib_quiesce(struct apple_dcp *dcp)
 
 	/* Start over as from probe: clear the surfaces on the first swap. */
 	dcp->surfaces_cleared = false;
-	dcp->have_swap_complete = false;
 	dcp->last_swap_id = 0;
 	if (dcp_hib_is_13_5(dcp)) {
 		WRITE_ONCE(dcp->pipe_off, false);
@@ -19930,6 +19956,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8112 = {
 	.map_reg_dart = true,
 	.s2r_disp_dart_with_dcp = true,
 	.s2r_layout = &dcp_s2r_t8112,
+	.v27_idle_cache = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8112_dcpext = {
@@ -20181,12 +20208,18 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext = {
 };
 #endif
 
-/* T6041 (M4 Pro/Max), desktop 26.6 firmware */
-static const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
+/* T6041 (M4 Pro/Max), desktop 26.6 or firmware 27 */
+VISIBLE_IF_KUNIT const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
 	.iboot_handoff = "apple,t6041-handoff",
 	.num_dptx_ports = 2,
 	.ready_timeout_ms = 10000,
 	.afk_name_fallback = true,
+	/*
+	 * Active replay (state 4) requires clearing panel refresh compensation
+	 * (property 114) before display power-on when no panel calibration
+	 * tables are loaded; see dcp_v27_idle_cache_disable_prc().
+	 */
+	.v27_idle_cache = true,
 	.fw27_xrgb_alpha_only = true,
 	.expected_regs = t6041_dcp_regs,
 	.num_expected_regs = ARRAY_SIZE(t6041_dcp_regs),
@@ -20267,23 +20300,12 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8142_dcpext = {
 };
 
 /*
- * T8152 (J804) internal panel DCP: iBoot leaves the 27.2 firmware running with
- * its locked Gen3 display DARTs in the 1 TiB + 64 GiB window (41-bit DVA).
- */
-static const struct apple_dcp_hw_data apple_dcp_hw_t8152 = {
-	.firmware_dma_bits = 41,
-	.num_dptx_ports = 0,
-	.adopt_live_session = true,
-	.firmware_compat = DCP_FIRMWARE_V_27_0,
-	.only_120hz_modes = true,
-	.fw27_xrgb_x_alpha = true,
-};
-
-/*
- * T8152 (J873g) external USB-C display processors (dcpext0/dcpext1): iBoot
- * leaves the 27.x firmware running idle with locked Gen3 display DARTs in the
- * 1 TiB + 64 GiB window (41-bit DVA). Type-C routes are applied after the ATC
- * PHY finishes bringing up AUX and the DP PLL.
+ * T8152 external display processors (dcpext0/dcpext1), and the main one of a
+ * Mac without a panel (J873g): iBoot leaves the 27.x firmware running idle with
+ * locked Gen3 display DARTs in the 1 TiB + 64 GiB window (41-bit DVA). The
+ * firmware serves the DPTX controller at endpoint 0x24 and the ports at 0x2a.
+ * Type-C routes are applied after the ATC PHY finishes bringing up AUX and the
+ * DP PLL.
  */
 static const struct apple_dcp_hw_data apple_dcp_hw_t8152_dcpext = {
 	.external_processor = true,
@@ -20292,12 +20314,28 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8152_dcpext = {
 	.adopt_live_session = true,
 	.firmware_compat = DCP_FIRMWARE_V_27_0,
 	.sink_metadata_edid = true,
+	.link_report = true,
 	.dptx_endpoint = DPTX_ENDPOINT,
 	.dptx_controller = true,
+	.loader_may_start_rtkit = true,
 	.ext_failsafe = true,
 	.ext_holds_int_pipe = true,
 	.typec_route_after_phy = true,
 	.fw27_xrgb_x_alpha = true,
+};
+
+/*
+ * T8152 (J804) internal panel DCP: the external ones' 27.2 firmware and DART
+ * window, left running by iBoot.
+ */
+static const struct apple_dcp_hw_data apple_dcp_hw_t8152 = {
+	.firmware_dma_bits = 41,
+	.num_dptx_ports = 0,
+	.adopt_live_session = true,
+	.firmware_compat = DCP_FIRMWARE_V_27_0,
+	.only_120hz_modes = true,
+	.fw27_xrgb_x_alpha = true,
+	.without_panel = &apple_dcp_hw_t8152_dcpext,
 };
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
@@ -20367,7 +20405,6 @@ static struct platform_driver apple_platform_driver = {
 	.shutdown	= dcp_platform_shutdown,
 	.driver	= {
 		.name = "apple-dcp",
-		.dev_groups = dcp_peer_probe_groups,
 		.of_match_table	= of_match,
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.pm = pm_sleep_ptr(&dcp_platform_pm_ops),
@@ -21172,6 +21209,8 @@ static int dcp_t6041_display_poweron(struct apple_dcp *dcp)
 		WRITE_ONCE(dcp->s2r_dart_err, 0);
 		reinit_completion(&dcp->s2r_dart_done);
 		WRITE_ONCE(dcp->s2r_active, true);
+		if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
+			dcp_v27_upload_prc_cal_locked(dcp, true);
 		ret = iomfb_s2r_power_v27(dcp, true, true, true);
 		if (ret) {
 			dcp_s2r_dart_end(dcp);
