@@ -1401,7 +1401,7 @@ static void cft_test_fast_die_interval(struct kunit *test)
 	/* Warned, but the PMP runs: back to the fast interval. */
 	fd->warned = true;
 	KUNIT_EXPECT_EQ(test, ktime_to_ms(apple_fast_die_interval(fd)), 5);
-	fd->waiting = true;
+	fd->error = -EAGAIN;
 	KUNIT_EXPECT_EQ(test, ktime_to_ms(apple_fast_die_interval(fd)), 1000);
 	fd->warned = false;
 	KUNIT_EXPECT_EQ(test, ktime_to_ms(apple_fast_die_interval(fd)), 100);
@@ -1450,7 +1450,7 @@ static void cft_test_fast_die_arm(struct kunit *test)
 	hrtimer_setup(&fd->poll, apple_fast_die_poll, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL_SOFT);
 	/* The slowest interval: the timer is cancelled long before it runs. */
-	fd->waiting = true;
+	fd->error = -EAGAIN;
 	fd->warned = true;
 
 	spin_lock_bh(&fd->lock);
@@ -1637,6 +1637,120 @@ static void cft_test_fast_die_init_none(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_fast_die_init(ctx->policy, np), 0);
 	KUNIT_EXPECT_NULL(test, ctx->priv->fast_die);
 	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), FREQ_QOS_MAX_DEFAULT_VALUE);
+}
+
+static bool cft_report_enabled;
+
+static bool cft_stub_fast_die_required(const struct apple_soc_cpufreq_info *info)
+{
+	return cft_report_enabled;
+}
+
+/* Only a board without any enabled PMP report can omit a T6050 lane. */
+static void cft_test_fast_die_partial(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_fast_die_setup(test, &soc_t6050_info);
+	struct device_node *np = cft_cluster_node(test, NULL, 0);
+
+	kunit_activate_static_stub(test, apple_fast_die_required, cft_stub_fast_die_required);
+	cft_report_enabled = false;
+	KUNIT_ASSERT_EQ(test, apple_fast_die_init(ctx->policy, np), 0);
+	KUNIT_EXPECT_NULL(test, ctx->priv->fast_die);
+
+	cft_report_enabled = true;
+	KUNIT_ASSERT_EQ(test, apple_fast_die_init(ctx->policy, np), 0);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->priv->fast_die);
+	KUNIT_EXPECT_EQ(test, ctx->priv->fast_die->error, -ENOENT);
+	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 600000);
+	KUNIT_EXPECT_EQ(test, ctx->priv->cap_freq, 600000);
+}
+
+static void cft_test_fast_die_local_lane(struct kunit *test)
+{
+	static const u64 report[] = { 0x284240000, 0x4284240000 };
+	static const u64 cpu[][3] = {
+		{ 0x40000, 0x40100, 0x10200 },
+		{ 0x41000, 0x41100, 0x11200 },
+	};
+	unsigned int die, lane;
+
+	for (die = 0; die < ARRAY_SIZE(report); die++) {
+		for (lane = 0; lane < ARRAY_SIZE(cpu[die]); lane++) {
+			/* A nonzero core number, even if the first core is absent. */
+			u64 mpidr = cpu[die][lane] + 3;
+
+			KUNIT_EXPECT_TRUE(test, apple_fast_die_matches(mpidr, report[die], lane));
+			KUNIT_EXPECT_FALSE(test, apple_fast_die_matches(mpidr, report[!die], lane));
+			KUNIT_EXPECT_FALSE(test, apple_fast_die_matches(mpidr, report[die],
+								       (lane + 1) % 3));
+		}
+	}
+}
+
+static int cft_effort;
+
+static int cft_stub_fast_die_read(struct apple_fast_die *fd, u8 *effort)
+{
+	if (cft_effort < 0)
+		return cft_effort;
+	*effort = cft_effort;
+	return 0;
+}
+
+static void cft_fast_die_sample(struct apple_fast_die *fd, int effort)
+{
+	cft_effort = effort;
+	spin_lock_bh(&fd->lock);
+	apple_fast_die_sample(fd);
+	spin_unlock_bh(&fd->lock);
+	flush_work(&fd->work);
+}
+
+/* A late report, feedback loss at peak effort and a restart after sleep. */
+static void cft_test_fast_die_recovery(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_fast_die_setup(test, &soc_t8140_info);
+	struct device_node *np = cft_cluster_node(test, NULL, 0);
+	struct apple_fast_die *fd;
+
+	KUNIT_ASSERT_EQ(test, apple_fast_die_init(ctx->policy, np), 0);
+	fd = ctx->priv->fast_die;
+	KUNIT_ASSERT_NOT_NULL(test, fd);
+	apple_fast_die_suspend(fd);
+	/* Drive the samples synchronously, without hrtimer callbacks. */
+	fd->stopping = true;
+	fd->report = of_node_get(of_root);
+	KUNIT_ASSERT_NOT_NULL(test, fd->report);
+	fd->fallback = 1200000;
+	kunit_activate_static_stub(test, apple_fast_die_read, cft_stub_fast_die_read);
+	cft_effort = -EPROBE_DEFER;
+	apple_fast_die_resume(fd);
+	flush_work(&fd->work);
+	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 1200000);
+	KUNIT_EXPECT_EQ(test, fd->effort, -1);
+
+	cft_fast_die_sample(fd, 255);
+	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 600000);
+	KUNIT_EXPECT_EQ(test, ctx->priv->cap_freq, 600000);
+
+	cft_fast_die_sample(fd, -EAGAIN);
+	KUNIT_EXPECT_EQ(test, fd->error, -EAGAIN);
+	KUNIT_EXPECT_EQ(test, fd->effort, 255);
+	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 600000);
+	KUNIT_EXPECT_EQ(test, ctx->priv->cap_freq, 600000);
+
+	cft_fast_die_sample(fd, 0);
+	cft_fast_die_sample(fd, 0);
+	KUNIT_EXPECT_EQ(test, fd->error, 0);
+	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 3000000);
+	KUNIT_EXPECT_EQ(test, ctx->priv->cap_freq, 3000000);
+
+	apple_fast_die_suspend(fd);
+	cft_effort = -EAGAIN;
+	apple_fast_die_resume(fd);
+	flush_work(&fd->work);
+	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 1200000);
+	KUNIT_EXPECT_EQ(test, ctx->priv->cap_freq, 1200000);
 }
 
 /* A SoC that needs the limit is held at the fallback by an older devicetree. */
@@ -4208,6 +4322,9 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_fast_die_cap),
 	KUNIT_CASE(cft_test_fast_die_cap_unverified),
 	KUNIT_CASE(cft_test_fast_die_init_none),
+	KUNIT_CASE(cft_test_fast_die_partial),
+	KUNIT_CASE(cft_test_fast_die_local_lane),
+	KUNIT_CASE(cft_test_fast_die_recovery),
 	KUNIT_CASE(cft_test_fast_die_init_required),
 	KUNIT_CASE(cft_test_fast_die_init_described),
 	KUNIT_CASE(cft_test_fast_die_init_invalid),
