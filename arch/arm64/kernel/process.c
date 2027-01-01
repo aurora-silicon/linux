@@ -801,19 +801,24 @@ int arch_prctl_mem_model_set(struct task_struct *t, unsigned long val)
 		return 0;
 
 	if (alternative_has_cap_unlikely(ARM64_HAS_TSO_APPLE)) {
+		u64 actlr;
+
 		WARN_ON(!system_has_actlr_state());
 
-		switch (val) {
-		case PR_SET_MEM_MODEL_TSO:
-			t->thread.actlr |= ACTLR_APPLE_TSO;
-			break;
-		case PR_SET_MEM_MODEL_DEFAULT:
-			t->thread.actlr &= ~ACTLR_APPLE_TSO;
-			break;
-		default:
+		if (val != PR_SET_MEM_MODEL_TSO &&
+		    val != PR_SET_MEM_MODEL_DEFAULT)
 			return -EINVAL;
-		}
-		write_sysreg(t->thread.actlr, actlr_el1);
+
+		/* The task switch saves the live ACTLR_EL1, so update it atomically */
+		preempt_disable();
+		actlr = read_sysreg(actlr_el1);
+		if (val == PR_SET_MEM_MODEL_TSO)
+			actlr |= ACTLR_APPLE_TSO;
+		else
+			actlr &= ~ACTLR_APPLE_TSO;
+		write_sysreg(actlr, actlr_el1);
+		t->thread.actlr = actlr;
+		preempt_enable();
 		return 0;
 	}
 

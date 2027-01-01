@@ -158,6 +158,7 @@ static int mt_ring_alloc(struct mt7932 *m, struct mt7932_ring *q,
 {
 	unsigned int i;
 
+	q->partial = false;
 	q->count = count;
 	q->reg = W + (rx ? 0x500 : 0x300) + 16 * n;
 	q->desc = mt_alloc(m, count * sizeof(*q->desc), &q->dma);
@@ -327,7 +328,15 @@ static void mt_rx_drain(struct mt7932 *m, struct mt7932_ring *q)
 		dma_rmb();
 		length = (ctrl >> 16) & 0x3fff;
 		m->rx_ring_records[q - m->rx]++;
-		if (length <= MT7932_RX_CAPACITY && (ctrl & BIT(30)))
+		/* A packet can wrap the ring or continue in the next poll.
+		 * Repost every buffer, but skip the whole packet through
+		 * the descriptor with the last-segment bit set.
+		 */
+		if (q->partial || !(ctrl & BIT(30))) {
+			q->partial = !(ctrl & BIT(30));
+			goto repost;
+		}
+		if (length <= MT7932_RX_CAPACITY)
 			mt_receive(m, q->buffers + q->tail * RX_STRIDE, length);
 		else
 			dev_err_ratelimited(&m->pdev->dev, "RX length overflow %u\n", length);
@@ -348,6 +357,7 @@ static void mt_rx_drain(struct mt7932 *m, struct mt7932_ring *q)
 				mt_write(m, W + 0x1f4, 0xffff);
 			}
 		}
+repost:
 		/* Runtime owns all N slots; initial download reserves one empty. */
 		mt_rx_post(q, m->runtime_epoch ? q->tail : q->head);
 		q->head = (q->head + 1) % q->count;
@@ -432,21 +442,39 @@ void mt_tx_clean(struct mt7932_ring *q)
 	}
 }
 
+/*
+ * Wait until at most @queued commands are left in the ring. A country with 6 GHz
+ * tables takes about twice as many commands as the ring has room for, and right
+ * after a connection ended the firmware can take more than 10 ms to read the
+ * next one. Every caller may sleep.
+ */
+int mt_tx_wait(struct mt7932 *m, struct mt7932_ring *q, unsigned int queued,
+	       unsigned int timeout_ms)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+	bool last;
+
+	for (;;) {
+		last = time_after(jiffies, deadline) || READ_ONCE(m->stopping);
+		mt_tx_clean(q);
+		if (q->queued <= queued)
+			return 0;
+		if (last)
+			return -EBUSY;
+		usleep_range(100, 200);
+	}
+}
+
 static int mt_submit(struct mt7932 *m, struct mt7932_ring *q, size_t length)
 {
 	struct mt7932_desc *d;
-	unsigned int retry;
+	int ret;
 
 	if (q->used >= q->slots || length > STRIDE || !length)
 		return -ENOSPC;
-	for (retry = 0; retry < 50; retry++) {
-		mt_tx_clean(q);
-		if (q->queued < q->count - 1)
-			break;
-		usleep_range(100, 200);
-	}
-	if (q->queued == q->count - 1)
-		return -EBUSY;
+	ret = mt_tx_wait(m, q, q->count - 2, MT7932_TX_WAIT_MS);
+	if (ret)
+		return ret;
 	d = &q->desc[q->head];
 	d->address = cpu_to_le32(q->buffers_dma + q->used * STRIDE);
 	d->second = 0;
@@ -479,9 +507,9 @@ int mt_request_ext(struct mt7932 *m, u8 cid, u8 ext, bool runtime, bool set, boo
 		/* Command buffers can wrap only after every published descriptor has
 		 * retired. Never reclaim by elapsed time or by a reply alone.
 		 */
-		mt_tx_clean(q);
-		if (q->queued)
-			return -ENOSPC;
+		ret = mt_tx_wait(m, q, 0, MT7932_TX_WAIT_MS);
+		if (ret)
+			return ret;
 		q->used = 0;
 	}
 	if (!++m->seq)
@@ -1221,6 +1249,7 @@ static int mt_retire_dma(struct mt7932 *m)
 	if (!ret)
 		ret = mt_function_reset(m);
 	if (!ret) {
+		mt_data_reset(m);
 		m->dma_owned = false;
 		/* Probe/remove's framework reference still owns this callback. */
 		if (m->module_pinned) {
@@ -1445,6 +1474,7 @@ static int mt_hif_tx_idle(struct mt7932 *m)
  */
 static int mt_hif_restart(struct mt7932 *m)
 {
+	unsigned long flags;
 	bool wow;
 	int ret;
 
@@ -1480,6 +1510,10 @@ static int mt_hif_restart(struct mt7932 *m)
 		mt_dma_stop(m);
 		return ret;
 	}
+	/* Packets get their full time to come back again after the sleep. */
+	spin_lock_irqsave(&m->data_lock, flags);
+	m->tx_progress = jiffies;
+	spin_unlock_irqrestore(&m->data_lock, flags);
 	WRITE_ONCE(m->hif_suspended, false);
 	/* What arrived or was asked for while stopped, now that it can run. */
 	if (READ_ONCE(m->cal_request_count))
@@ -1702,6 +1736,8 @@ static void mt_idle_finish(struct mt7932 *m, bool present)
 	spin_lock_irqsave(&m->response_lock, flags);
 	m->idle.match_enabled = false;
 	spin_lock(&m->data_lock);
+	/* Packets get their full time to come back again after the sleep. */
+	m->tx_progress = jiffies;
 	WRITE_ONCE(m->idle.filtering, false);
 	spin_unlock(&m->data_lock);
 	if (!present) {

@@ -553,6 +553,7 @@ int blk_set_default_limits(struct queue_limits *lim)
 int queue_limits_commit_update(struct request_queue *q,
 		struct queue_limits *lim)
 {
+	bool rot_changed;
 	int error;
 
 	lockdep_assert_held(&q->limits_lock);
@@ -569,9 +570,13 @@ int queue_limits_commit_update(struct request_queue *q,
 	}
 #endif
 
+	rot_changed = (q->limits.features ^ lim->features) & BLK_FEAT_ROTATIONAL;
 	q->limits = *lim;
-	if (q->disk)
+	if (q->disk) {
 		blk_apply_bdi_limits(q->disk->bdi, lim);
+		if (rot_changed)
+			wbt_rotational_changed(q->disk);
+	}
 out_unlock:
 	mutex_unlock(&q->limits_lock);
 	return error;

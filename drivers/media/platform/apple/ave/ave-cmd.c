@@ -234,9 +234,9 @@ int ave_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 	s->busy = true;
 	s->status = 0;
 	sess->progress = jiffies;
-	sess->last_sent = jiffies;
 	sess->nudged = false;
 	sess->busy++;
+	ave_usage_frame_begin(&ave->usage);
 	sess->frames++;
 	return 0;
 }

@@ -32,8 +32,15 @@
  * T8140's at the same offsets from a SoC base 0x80000000 higher unless noted.
  */
 
+#include <linux/alarmtimer.h>
+#include <linux/async.h>
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
+#include <linux/blkdev.h>
+#include <linux/part_stat.h>
+#include <linux/fs.h>
+#include <linux/sched/signal.h>
+#include <linux/syscalls.h>
 #include <linux/bits.h>
 #include <linux/cacheflush.h>
 #include <linux/percpu.h>
@@ -43,18 +50,22 @@
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
+#include <linux/stop_machine.h>
 #include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/io.h>
+#include <linux/hrtimer.h>
 #include <linux/iopoll.h>
 #include <linux/irqchip/irq-apple-aic.h>
 #include <linux/ktime.h>
 #include <linux/memblock.h>
 #include <linux/mm.h>
+#include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/rtc.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
@@ -67,6 +78,9 @@
 #include <linux/percpu.h>
 #include <linux/sched/task_stack.h>
 #include <linux/seq_file.h>
+#include <asm/ctxr_execmem.h>
+#include <asm/kexec.h>
+#include <asm/mmu_context.h>
 #include <asm/sections.h>
 #include <asm/smp_plat.h>
 #include <asm/suspend.h>
@@ -89,12 +103,16 @@
 #include <linux/soc/apple/tunable.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
+#include <linux/kernel_stat.h>
+#include <linux/syscore_ops.h>
 #include <linux/workqueue.h>
 #include <clocksource/arm_arch_timer.h>
 #include <asm/apple-idle.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <asm/arch_timer.h>
+#include <asm/apple_m1_pmu.h>
 #include <asm/barrier.h>
+#include <asm/apple-idle.h>
 #include <asm/cpu_ops.h>
 #include <asm/cputype.h>
 #include <asm/memory.h>
@@ -149,7 +167,6 @@ struct aura_s2r_mailbox {
 #define CLUSTER_UP_DONE		BIT(5)
 #define CLUSTER_E_READY		BIT(5)
 #define CLUSTER_TIMEOUT_US	5000
-
 
 /*
  * Watchdog block, ADT /arm-io/wdt reg[0]. The sleep's safety net is WD1 on a SoC with
@@ -436,7 +453,7 @@ static struct {
 #define IPI_SR_PENDING		BIT(0)
 #define SYS_APL_SIQ_CFG_EL1	sys_reg(3, 4, 15, 10, 4)
 
-#define SLEEP_DISPLAYS_MAX	5
+#define SLEEP_DISPLAYS_MAX	8
 
 /* CPU clusters: 0 is E, 1 is P, for the cpm-dvfm windows */
 #define SLEEP_CLUSTERS		2
@@ -497,6 +514,9 @@ struct apple_sleep_gate_coproc {
 	u32 ps;
 	/* Read-only firmware-owned PS word (PMGR2 PSD): inspected at the gate, never in ps_all. */
 	bool ps_ro;
+	/* Coprocessor-owned PMGR2 PSD slot range (inclusive, non-zero when checked). */
+	u16 psd_start;
+	u16 psd_end;
 	/* Only with a proven-readable ASC RUN control, never an arbitrary status. */
 	bool allow_unstarted;
 	bool strict_unbound;
@@ -579,7 +599,7 @@ struct apple_sleep_region_profile {
 };
 
 static int sleep_v27_scope_begin(void);
-static void sleep_v27_scope_end(void);
+static int sleep_v27_scope_end(void);
 static int sleep_v27_final_check(unsigned int i);
 static bool sleep_v27_gate_prepared(const struct device_node *np);
 static int sleep_v27_final_stop(struct apple_sleep *s);
@@ -628,8 +648,15 @@ struct apple_sleep_ops {
 
 	/* Optional: the SoC's own register map, in place of the common one */
 	int (*map_regs)(struct apple_sleep *s);
+	/* Optional: attach SoC power domains before publishing ops; may defer. */
+	int (*init_domains)(struct apple_sleep *s);
 	int (*begin)(struct apple_sleep *s);
+	/*
+	 * Optional: what the sleep lowers before the first stop. It comes after every check, as
+	 * the PMP still runs and a refusal can't put all of it back.
+	 */
 	int (*stage)(struct apple_sleep *s);
+	/* Optional: the last returning checks. Nothing is staged yet. */
 	int (*final_check)(struct apple_sleep *s);
 	/* After final peer stops: errors are fatal, never a veto. */
 	int (*commit_notice)(struct apple_sleep *s);
@@ -691,6 +718,7 @@ struct apple_sleep_soc {
 	bool ack_cluster_dcs;
 	bool wake_optional;
 	unsigned int ndisp;
+	bool external_displays_only;
 	bool lower_unbound_displays;
 	/*
 	 * The first display's driver stops it for a sleep only with the power words of its
@@ -747,6 +775,8 @@ struct apple_sleep_soc {
 	bool display_legacy_no_wake;
 	/* Internal DCP firmware 13.5.0 has a deep-sleep wake restart path on this SoC. */
 	bool display_13_5_wake;
+	/* Primary DCP with external apple,connector-type is untested on 13.5.0. */
+	bool display_13_5_ext_untested;
 	bool strict_gate_inventory;
 	/* Fail closed if a gate_coprocs DT entry is missing or an unbound must_stop runs. */
 	bool gate_fail_closed;
@@ -782,10 +812,12 @@ struct apple_sleep_soc {
 	 * cluster affinity level (0: level 2) and the CPU-start block's per-cluster bits.
 	 */
 	unsigned int cpu_cluster_affinity;
+	/* A second CPU-start bank repeats the first bank's cluster and core IDs. */
+	u64 cpu_die_bit;
 	unsigned int cpu_clusters;
 	unsigned int cpu_cores_per_cluster;
 	bool (*cpu_valid)(u64 mpidr);
-	const char *machine;
+	bool check_cpu_inventory;
 	u64 boot_mpidr;
 	unsigned int cpu_count;
 	struct apple_sleep_domains ps;
@@ -991,6 +1023,7 @@ struct apple_sleep {
 	void __iomem *ps;
 	void __iomem *pwrgate;
 	void __iomem *cpu_start;
+	void __iomem *cpu_start_die1;
 	unsigned int cpu_burst_n;	/* cores the last wake's burst started */
 	void __iomem *cllt;
 	void __iomem *cluster;
@@ -1155,6 +1188,7 @@ struct apple_sleep {
 	void __iomem *apcie_clkgen;
 	void __iomem *apcie_phy;
 	void __iomem *apcie_rc;
+	u32 apcie_lane_cfg;	/* See sleep_apcie_lane_cfg() */
 #define APCIE_SLEEP_PORTS_MAX 4
 
 	bool apcie_port_stopped;
@@ -1195,6 +1229,8 @@ struct apple_sleep {
 		bool must_stop;
 		bool sep;
 		u32 ps;
+		u16 psd_start;
+		u16 psd_end;
 		bool allow_unstarted;
 		bool strict_unbound;
 		bool disabled;
@@ -1209,6 +1245,9 @@ struct apple_sleep {
 	unsigned int pin_irq_groups;
 	bool pins_saved_valid;
 	bool pins_lost;
+	/* The keyboard and trackpad controller's enable line, -1: none on these pins */
+	int hid_en_pin;
+	bool hid_en_active_low;
 	/* Conventional reinit PCIe endpoint rails to power off only at commit */
 #define SLEEP_PCIE_PWREN_MAX	4
 	struct apple_sleep_pcie_pwren pcie_pwren[SLEEP_PCIE_PWREN_MAX];
@@ -1237,6 +1276,17 @@ struct apple_sleep {
 	/* An untested SoC's sleep that stops before the commit, as .begin found the switch. */
 	bool dry_run;
 	u64 smc_idle_sent, smc_idle_ack, timer_at;
+	/* The SMC's commit notice had to read an event: nothing is left to wake the SoC for it. */
+	bool smc_event_taken;
+	/*
+	 * The PMU's RTC as this entry read it: its counter in 1/65536 s, the arch counter just
+	 * before, and the alarm's registers. @ours: this sleep has an alarm of its own in them.
+	 */
+	struct {
+		u64 ticks, at;
+		u8 ctl, mask, compare[4];
+		bool read, ours;
+	} rtc;
 	struct {
 		struct device *dev;
 		const struct apple_sleep_smc_saved_ops *saved_ops;
@@ -1326,6 +1376,8 @@ struct apple_sleep {
 	struct apple_tunable *radio_port_tunable;
 	struct apple_tunable *radio_rc_tunable[3];
 	bool radio_trainable;
+	bool radio_appclk_cg;
+	bool radio_lane_cgen;
 	int radio_train_ret;
 	/* The radio's port stop at the commit (sleep_radio_port_stop()), and its first timeout */
 	int radio_stop_ret;
@@ -1341,6 +1393,7 @@ static bool apple_sleep_unavailable;
 static DEFINE_MUTEX(apple_sleep_smc_lock);
 static bool apple_sleep_t6050_full(const struct apple_sleep *s);
 static int apple_sleep_profile_check(struct apple_sleep *s);
+static const char *sleep_gate_unbound_running(struct apple_sleep *s);
 static void __iomem *sleep_region_reg(struct apple_sleep *s, u32 word);
 static int sleep_ps_offset(struct apple_sleep *s, struct device_node *pd);
 static int sleep_region_domain_offset(struct apple_sleep *s, struct device_node *pd);
@@ -1357,7 +1410,6 @@ static unsigned long *sleep_domain_bitmap(struct apple_sleep *s, u32 word, unsig
 	*bit = word / 4;
 	return s->driver_down;
 }
-
 
 static struct apple_sleep_coproc *apple_sleep_coproc_find(struct device *dev)
 {
@@ -1687,6 +1739,105 @@ int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device 
 }
 EXPORT_SYMBOL_GPL(devm_apple_sleep_deep_veto);
 
+/* Whether a driver objects to a deep sleep now. @dev is the sleep controller, for the log. */
+bool apple_sleep_driver_vetoes_deep(struct device *dev)
+{
+	struct apple_sleep_deep_veto *veto;
+
+	guard(mutex)(&sleep_deep_veto_lock);
+	list_for_each_entry(veto, &sleep_deep_vetoes, node) {
+		if (!veto->vetoes || veto->vetoes(veto->dev)) {
+			dev_info(dev, "deep sleep vetoed by %s\n", dev_name(veto->dev));
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
+ * What the driver of @np says to a deep sleep: 0 if it takes part in one, -EBUSY if it objects
+ * now, -ENODEV if none is bound that would say.
+ */
+static int sleep_node_takes_deep(const struct device_node *np)
+{
+	struct apple_sleep_deep_veto *veto;
+
+	guard(mutex)(&sleep_deep_veto_lock);
+	list_for_each_entry(veto, &sleep_deep_vetoes, node)
+		if (np && veto->dev->of_node == np)
+			return !veto->vetoes || veto->vetoes(veto->dev) ? -EBUSY : 0;
+
+	return -ENODEV;
+}
+
+/* The internal display coprocessor and the boot framebuffer. The caller puts both. */
+static void sleep_display_nodes(struct device_node **dcp, struct device_node **fb)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sleep_display_nodes, dcp, fb);
+	*dcp = of_find_node_by_path("dcp");
+	*fb = of_get_child_by_name(of_chosen, "framebuffer");
+}
+
+/*
+ * The internal display coprocessor of a Mac with a panel, while its node is disabled: the
+ * display was not handed over, so no driver has it and the picture is the boot framebuffer's.
+ * A deep sleep powers that display down, and nothing turns it on again at the wake.
+ *
+ * The tree has the panel below the coprocessor, or only as the boot framebuffer's (J623, J624).
+ * A desktop has neither: its disabled coprocessor has nothing to light. NULL there, and once
+ * the display is handed over.
+ */
+static struct device_node *sleep_panel_orphan(void)
+{
+	struct device_node *dcp __free(device_node) = NULL;
+	struct device_node *fb __free(device_node) = NULL;
+	struct device_node *panel __free(device_node) = NULL;
+
+	sleep_display_nodes(&dcp, &fb);
+	if (!dcp || of_device_is_available(dcp))
+		return NULL;
+
+	panel = of_get_child_by_name(dcp, "panel");
+	if (!panel)
+		panel = of_parse_phandle(fb, "panel", 0);
+
+	return panel ? no_free_ptr(dcp) : NULL;
+}
+
+bool apple_sleep_panel_not_handed_over(void)
+{
+	struct device_node *dcp __free(device_node) = sleep_panel_orphan();
+
+	return dcp;
+}
+
+void apple_sleep_panel_default(struct device *dev)
+{
+	struct device_node *dcp __free(device_node) = sleep_panel_orphan();
+
+	/*
+	 * The display driver hands over a display with the 25G83 firmware, and later than this:
+	 * only the check at each sleep knows how that went.
+	 */
+	if (!dcp || of_property_present(dcp, "apple,j613-25g83-profile"))
+		return;
+	if (mem_sleep_current != PM_SUSPEND_MEM || mem_sleep_default == PM_SUSPEND_MEM)
+		return;
+
+	mem_sleep_current = PM_SUSPEND_TO_IDLE;
+	dev_warn(dev, "the internal panel was not handed over and would stay dark after a deep sleep: s2idle is the default\n");
+}
+
+/*
+ * On an untested node a deep sleep is never the default, and whoever opts in to one may be
+ * testing it without the display.
+ */
+static bool sleep_panel_refuses(const struct apple_sleep *s)
+{
+	return !s->untested && apple_sleep_panel_not_handed_over();
+}
+
 /*
  * Asked by pm_suspend() for a deep sleep, before anything is frozen: what is known now to
  * refuse it. That sleep then goes to s2idle, which needs none of it. What is found only
@@ -1695,7 +1846,7 @@ EXPORT_SYMBOL_GPL(devm_apple_sleep_deep_veto);
 static bool apple_sleep_deep_vetoed(void)
 {
 	struct apple_sleep *s = apple_sleep;
-	struct apple_sleep_deep_veto *veto;
+	const char *unbound;
 
 	/* No S2R mailbox for this boot after a cold hibernate restore: .begin would refuse. */
 	if (READ_ONCE(s->mbox_lost)) {
@@ -1715,15 +1866,18 @@ static bool apple_sleep_deep_vetoed(void)
 		return true;
 	}
 
-	guard(mutex)(&sleep_deep_veto_lock);
-	list_for_each_entry(veto, &sleep_deep_vetoes, node) {
-		if (!veto->vetoes || veto->vetoes(veto->dev)) {
-			dev_info(s->dev, "deep sleep vetoed by %s\n", dev_name(veto->dev));
-			return true;
-		}
+	if (sleep_panel_refuses(s)) {
+		dev_info(s->dev, "deep sleep vetoed: the internal panel was not handed over\n");
+		return true;
 	}
 
-	return false;
+	unbound = sleep_gate_unbound_running(s);
+	if (unbound) {
+		dev_info(s->dev, "deep sleep vetoed: %s runs unbound\n", unbound);
+		return true;
+	}
+
+	return apple_sleep_driver_vetoes_deep(s->dev);
 }
 
 /* One APCIe port's host set it up again after a real sleep: the next commit may stop it. */
@@ -2170,6 +2324,15 @@ void apple_sleep_restore_pins(void)
 			want = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |
 			       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |
 			       (perst_high ? PIN_DATA : 0);
+		/*
+		 * Saved before spi-hid-apple turned the controller off, so the saved word has it
+		 * on. Put back like that, it boots with nobody listening and is reset again when
+		 * its driver resumes. It stays off, as the driver left it, until then.
+		 */
+		if ((int)pin == s->hid_en_pin)
+			want = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |
+			       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |
+			       (s->hid_en_active_low ? PIN_DATA : 0);
 		cur = readl(reg);
 		changed += cur != want;
 		writel(cur, reg);
@@ -2429,6 +2592,17 @@ int apple_sleep_coproc_set_last_check(struct device *dev, int (*last_check)(void
 }
 EXPORT_SYMBOL_GPL(apple_sleep_coproc_set_last_check);
 
+/* One s2idle pass through the driver's pre-commit refusal path. The
+ * platform never sets the firmware suspend flag or calls the stop.
+ */
+static bool ultra_sep_active;
+
+bool apple_sleep_enclave_managed(void)
+{
+	return READ_ONCE(ultra_sep_active);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_enclave_managed);
+
 int apple_sleep_enclave_register(struct device *dev, int (*stop)(void *data), void *data)
 {
 	if (!is_kernel_in_hyp_mode())
@@ -2436,7 +2610,7 @@ int apple_sleep_enclave_register(struct device *dev, int (*stop)(void *data), vo
 
 	if (!stop)
 		return -EINVAL;
-	if (!apple_sleep_commit_stops_coprocs())
+	if (!apple_sleep_commit_stops_coprocs() && !apple_sleep_enclave_managed())
 		return -EOPNOTSUPP;
 
 	guard(mutex)(&apple_sleep_coprocs_lock);
@@ -2654,8 +2828,11 @@ static int apple_sleep_coprocs_check(struct apple_sleep *s)
  */
 static int apple_sleep_cpus_hold(struct apple_sleep *s)
 {
-	int ret = spin_table_hold_parked();
+	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_cpus_hold, s);
+
+	ret = spin_table_hold_parked();
 	if (ret)
 		dev_err(s->dev, "refused: a CPU didn't answer the hold: %d\n", ret);
 
@@ -2936,6 +3113,30 @@ void apple_sleep_smc_unregister(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_smc_unregister);
 
+/* Set and cleared by the SMC driver's noirq callbacks, read with one CPU up. */
+static void (*sleep_smc_look)(void *data);
+static void *sleep_smc_look_data;
+
+void apple_sleep_set_smc_look(void (*look)(void *data), void *data)
+{
+	sleep_smc_look = look;
+	sleep_smc_look_data = data;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_set_smc_look);
+
+/*
+ * With interrupts off, the PM core no longer hears of an event the SMC posts. The mailbox's
+ * own interrupt can't be asked instead: the coprocessors' mailboxes keep theirs on in a
+ * sleep, so a pending one says only that some firmware wrote something, a log word for one.
+ */
+bool apple_sleep_wakeup_pending(void)
+{
+	if (sleep_smc_look)
+		sleep_smc_look(sleep_smc_look_data);
+	return pm_wakeup_pending();
+}
+EXPORT_SYMBOL_GPL(apple_sleep_wakeup_pending);
+
 static const struct of_device_id apple_sleep_of_match[];
 
 static DEFINE_SPINLOCK(apple_sleep_wdt_lock);
@@ -3139,7 +3340,17 @@ static unsigned int sleep_cpu_cluster(const struct apple_sleep *s, u64 mpidr)
 	/* A variable first: MPIDR_LEVEL_SHIFT() doesn't parenthesize its argument. */
 	unsigned int level = s->soc->cpu_cluster_affinity ?: 2;
 
-	return MPIDR_AFFINITY_LEVEL(mpidr, level);
+	return MPIDR_AFFINITY_LEVEL((mpidr & ~s->soc->cpu_die_bit), level);
+}
+
+static unsigned int sleep_cpu_die(const struct apple_sleep *s, u64 mpidr)
+{
+	return !!(mpidr & s->soc->cpu_die_bit);
+}
+
+static void __iomem *sleep_cpu_bank(const struct apple_sleep *s, u64 mpidr)
+{
+	return sleep_cpu_die(s, mpidr) ? s->cpu_start_die1 : s->cpu_start;
 }
 
 static unsigned int sleep_cpu_core(u64 mpidr)
@@ -3156,6 +3367,25 @@ static u32 sleep_cpu_start_bit(const struct apple_sleep *s, u64 mpidr)
 		   sleep_cpu_core(mpidr));
 }
 
+/* Check the local MPIDR before using it as a shift or table index. */
+static int sleep_cpu_claim(const struct apple_sleep *s, u64 mpidr, u32 used[2])
+{
+	const struct apple_sleep_soc *soc = s->soc;
+	unsigned int die = sleep_cpu_die(s, mpidr);
+	u32 bit;
+
+	if (sleep_cpu_cluster(s, mpidr) >= soc->cpu_clusters ||
+	    sleep_cpu_core(mpidr) >= soc->cpu_cores_per_cluster ||
+	    (soc->cpu_valid && !soc->cpu_valid(mpidr & ~soc->cpu_die_bit)))
+		return -EINVAL;
+
+	bit = sleep_cpu_start_bit(s, mpidr);
+	if (used[die] & bit)
+		return -EEXIST;
+	used[die] |= bit;
+	return 0;
+}
+
 /*
  * For a SoC that states its topology (cpu_clusters): validate every possible hotplug target
  * before any power callback is exposed.
@@ -3164,9 +3394,9 @@ static int apple_sleep_validate_cpu_topology(struct apple_sleep *s)
 {
 	const struct apple_sleep_soc *soc = s->soc;
 	struct device_node *np = s->dev->of_node;
-	struct resource res;
-	u32 used = 0;
-	unsigned int cpu;
+	struct resource banks[2];
+	u32 used[2] = {};
+	unsigned int cpu, die;
 	int index, ret;
 
 	if (soc->cpu_cluster_affinity > 3 || !soc->cpu_clusters || !soc->cpu_cores_per_cluster ||
@@ -3195,7 +3425,7 @@ static int apple_sleep_validate_cpu_topology(struct apple_sleep *s)
 	 * (its spin-table prepare failed), would leave started cores out of the sleep, so it is
 	 * refused. The loop below checks every core.
 	 */
-	if (soc->machine) {
+	if (soc->check_cpu_inventory) {
 		struct device_node *cpu_np;
 		unsigned int dt_cpus = 0;
 
@@ -3207,32 +3437,33 @@ static int apple_sleep_validate_cpu_topology(struct apple_sleep *s)
 		s->fewer_cpus = dt_cpus < soc->cpu_count;
 	}
 
-	index = of_property_match_string(np, "reg-names", "cpu-start");
-	if (index < 0)
-		return index;
-	ret = of_address_to_resource(np, index, &res);
-	if (ret)
-		return ret;
-	if (resource_size(&res) < max_t(unsigned int, CPU_START_STOP,
-		CPU_START_CLUSTER(soc->cpu_clusters - 1)) + sizeof(u32))
-		return dev_err_probe(s->dev, -EINVAL, "CPU-start resource too small\n");
+	for (die = 0; die < (soc->cpu_die_bit ? 2 : 1); die++) {
+		const char *name = die ? "cpu-start-die1" : "cpu-start";
+
+		index = of_property_match_string(np, "reg-names", name);
+		if (index < 0)
+			return index;
+		ret = of_address_to_resource(np, index, &banks[die]);
+		if (ret)
+			return ret;
+		if (resource_size(&banks[die]) < CPU_START_CLUSTER(soc->cpu_clusters - 1) +
+						sizeof(u32))
+			return dev_err_probe(s->dev, -EINVAL, "%s resource too small\n", name);
+	}
+	if (soc->cpu_die_bit && banks[0].end >= banks[1].start)
+		return dev_err_probe(s->dev, -EINVAL, "unordered CPU-start banks\n");
 
 	for_each_possible_cpu(cpu) {
 		u64 mpidr = cpu_logical_map(cpu);
-		unsigned int cluster = sleep_cpu_cluster(s, mpidr);
-		unsigned int core = sleep_cpu_core(mpidr);
-		u32 bit;
 
-		if (cluster >= soc->cpu_clusters || core >= soc->cpu_cores_per_cluster ||
-		    (soc->cpu_valid && !soc->cpu_valid(mpidr)))
-			return dev_err_probe(s->dev, -EINVAL,
-					     "unsupported CPU%u MPIDR %#llx\n", cpu, mpidr);
-		bit = sleep_cpu_start_bit(s, mpidr);
-		if (used & bit)
-			return dev_err_probe(s->dev, -EINVAL,
-					     "duplicate CPU-start bit for CPU%u\n", cpu);
-		used |= bit;
+		ret = sleep_cpu_claim(s, mpidr, used);
+		if (ret)
+			return dev_err_probe(s->dev, -EINVAL, "%s CPU%u MPIDR %#llx\n",
+					     ret == -EEXIST ? "duplicate CPU-start bit for" :
+					     "unsupported", cpu, mpidr);
 	}
+	if (soc->cpu_die_bit && (!used[0] || !used[1]))
+		return dev_err_probe(s->dev, -EINVAL, "missing CPU die\n");
 
 	return 0;
 }
@@ -3687,12 +3918,15 @@ static void __noreturn sleep_deep_wfi(void)
 	}
 }
 
+static void sleep_cpu_stop_request(struct apple_sleep *s, u64 mpidr)
+{
+	writel(sleep_cpu_start_bit(s, mpidr), sleep_cpu_bank(s, mpidr) + CPU_START_STOP);
+	dsb(sy);
+}
+
 static void sleep_cpu_stop(u64 mpidr)
 {
-	struct apple_sleep *s = apple_sleep;
-
-	writel(sleep_cpu_start_bit(s, mpidr), s->cpu_start + CPU_START_STOP);
-	dsb(sy);
+	sleep_cpu_stop_request(apple_sleep, mpidr);
 }
 
 static u8 t8142_obs_sample(struct apple_sleep *s)
@@ -3803,19 +4037,36 @@ static u64 sleep_cpu_slot_read(void __iomem *slot, unsigned int off)
 	return readq(slot + off);
 }
 
-static void sleep_cpu_start_words(struct apple_sleep *s, u32 *w)
+static void sleep_cpu_start_words(struct apple_sleep *s, void __iomem *bank, u32 *w)
 {
-	w[0] = readl(s->cpu_start + CPU_START_STOP);
-	w[1] = readl(s->cpu_start + CPU_START_SYS);
-	w[2] = readl(s->cpu_start + CPU_START_CLUSTER(0));
-	w[3] = readl(s->cpu_start + CPU_START_CLUSTER(1));
+	w[0] = readl(bank + CPU_START_STOP);
+	w[1] = readl(bank + CPU_START_SYS);
+	w[2] = readl(bank + CPU_START_CLUSTER(0));
+	w[3] = readl(bank + CPU_START_CLUSTER(1));
 	w[4] = s->soc->cpu_clusters >= 3 ?
-	       readl(s->cpu_start + CPU_START_CLUSTER(2)) : 0;
+	       readl(bank + CPU_START_CLUSTER(2)) : 0;
+}
+
+static void sleep_cpu_start_request(struct apple_sleep *s, u64 mpidr)
+{
+	void __iomem *bank = sleep_cpu_bank(s, mpidr);
+	unsigned int cluster = sleep_cpu_cluster(s, mpidr), core = sleep_cpu_core(mpidr);
+
+	writel(sleep_cpu_start_bit(s, mpidr), bank + CPU_START_SYS);
+	if (s->soc->cpu_start_every_cluster) {
+		unsigned int c;
+
+		for (c = 0; c < s->soc->cpu_clusters; c++)
+			writel(c == cluster ? BIT(core) : 0, bank + CPU_START_CLUSTER(c));
+	} else {
+		writel(BIT(core), bank + CPU_START_CLUSTER(cluster));
+	}
 }
 
 static int sleep_cpu_on(u64 mpidr)
 {
 	struct apple_sleep *s = apple_sleep;
+	void __iomem *bank = sleep_cpu_bank(s, mpidr);
 	unsigned int cluster = sleep_cpu_cluster(s, mpidr), core = sleep_cpu_core(mpidr);
 	int cpu = get_logical_index(mpidr & MPIDR_HWID_BITMASK);
 	void __iomem *slot = NULL;
@@ -3835,20 +4086,12 @@ static int sleep_cpu_on(u64 mpidr)
 	trace = DYNAMIC_DEBUG_BRANCH(cpu_on_trace) && s->soc->cpu_clusters >= 2;
 	if (trace) {
 		slot = sleep_cpu_slot_map(cpu);
-		sleep_cpu_start_words(s, before);
+		sleep_cpu_start_words(s, bank, before);
 		if (slot)
 			flag0 = sleep_cpu_slot_read(slot, 8);
 	}
 
-	writel(sleep_cpu_start_bit(s, mpidr), s->cpu_start + CPU_START_SYS);
-	if (s->soc->cpu_start_every_cluster) {
-		unsigned int c;
-
-		for (c = 0; c < s->soc->cpu_clusters; c++)
-			writel(c == cluster ? BIT(core) : 0, s->cpu_start + CPU_START_CLUSTER(c));
-	} else {
-		writel(BIT(core), s->cpu_start + CPU_START_CLUSTER(cluster));
-	}
+	sleep_cpu_start_request(s, mpidr);
 
 	if (!trace)
 		return 0;
@@ -3859,7 +4102,7 @@ static int sleep_cpu_on(u64 mpidr)
 			break;
 		udelay(20);
 	}
-	sleep_cpu_start_words(s, after);
+	sleep_cpu_start_words(s, bank, after);
 	if (s->soc->ops->deep_wfi_arm == t8142_deep_wfi_arm) {
 		u32 p_off = s->soc->cpu_ps_p_offset ?: 0x30;
 		u32 stride = s->soc->cpu_ps_stride ?: 8;
@@ -4053,6 +4296,29 @@ static bool sleep_asc_running(struct apple_sleep *s, u32 ps, void __iomem *asc)
 {
 	return ps && asc && sleep_ps_full(s, ps) &&
 	       (readl(asc + ASC_CPU_CONTROL) & ASC_CPU_CONTROL_RUN);
+}
+
+#define SLEEP_PSD_STRIDE	0x100
+#define SLEEP_PSD_STATE		0x80
+#define SLEEP_PSD_OFF		6
+
+/*
+ * Whether any PMGR2 PSD slot in [start, end] is still active (< SLEEP_PSD_OFF).
+ * Coprocessor-owned display PSD slots can remain powered even when the CPU's
+ * own PMGR domain has auto-idled below full power; Awake-Exit Check rejects
+ * deep sleep until the coprocessor's driver drops them.
+ */
+static bool sleep_psd_range_active(struct apple_sleep *s, u16 start, u16 end)
+{
+	unsigned int slot;
+
+	if (!end || !s->psd || s->psd_len < (size_t)(end + 1) * SLEEP_PSD_STRIDE)
+		return false;
+	for (slot = start; slot <= end; slot++) {
+		if ((readl(s->psd + slot * SLEEP_PSD_STRIDE + SLEEP_PSD_STATE) & 7) < SLEEP_PSD_OFF)
+			return true;
+	}
+	return false;
 }
 
 /* @pd's word in "ps": a power controller node, child of the PMGR that "ps" maps. */
@@ -4694,6 +4960,8 @@ static void apple_sleep_gate_prepare(struct apple_sleep *s)
 		g->sep = of_node_name_eq(g->np, "sep");
 		g->must_stop = coprocs[i].must_stop;
 		g->ps = coprocs[i].ps;
+		g->psd_start = coprocs[i].psd_start;
+		g->psd_end = coprocs[i].psd_end;
 		g->allow_unstarted = coprocs[i].allow_unstarted;
 		g->strict_unbound = coprocs[i].strict_unbound;
 		g->disabled = !of_device_is_available(g->np);
@@ -4718,6 +4986,32 @@ static void apple_sleep_gate_prepare(struct apple_sleep *s)
 	}
 	for (i = s->gate_count; i < prev_count; i++)
 		apple_sleep_gate_clear(&s->gate[i]);
+}
+
+/*
+ * A must_stop coprocessor that is unbound and still running (such as a disabled
+ * display coprocessor whose firmware a loader left running without hand-off)
+ * would fail apple_sleep_gate_failed() in .enter after displays and devices
+ * have already suspended. Veto deep sleep up front so pm_suspend() takes s2idle
+ * before anything is suspended.
+ */
+static const char *sleep_gate_unbound_running(struct apple_sleep *s)
+{
+	unsigned int i;
+
+	if (s->soc && s->soc->ngate_coprocs)
+		apple_sleep_gate_prepare(s);
+
+	for (i = 0; i < s->gate_count; i++) {
+		struct apple_sleep_gate *g = &s->gate[i];
+
+		if (g->bound || !g->must_stop || g->sep || g->allow_unstarted)
+			continue;
+		if (sleep_asc_running(s, g->ps, g->asc) ||
+		    sleep_psd_range_active(s, g->psd_start, g->psd_end))
+			return g->name;
+	}
+	return NULL;
 }
 
 /*
@@ -4765,6 +5059,11 @@ static bool apple_sleep_gate_failed(struct apple_sleep *s, bool sep_prepared)
 				dev_err(s->dev, "%s runs unbound: control %#x status %#x\n", g->name,
 					readl(g->asc + ASC_CPU_CONTROL),
 					readl(g->asc + ASC_CPU_STATUS));
+				running++;
+			} else if (g->must_stop &&
+				   sleep_psd_range_active(s, g->psd_start, g->psd_end)) {
+				dev_err(s->dev, "%s holds active PSD slots %#x..%#x unbound\n",
+					g->name, g->psd_start, g->psd_end);
 				running++;
 			} else if (g->must_stop && s->soc->gate_fail_closed &&
 				   (!g->asc || !g->ps)) {
@@ -4882,6 +5181,8 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 	const struct apple_sleep_domains *d = &s->soc->ps;
 	bool refused = false, idled = false;
 	int i;
+
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_refuse, s);
 
 	sleep_note(s, 0x20);
 	for (i = 0; i < SLEEP_COPROCS; i++) {
@@ -5557,6 +5858,32 @@ void apple_sleep_port_wake(bool lid_closed, unsigned int irq)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_port_wake);
 
+/* This wake is dark only as long as no port controller reports a cable. */
+static bool sleep_plug_unconfirmed;
+
+/*
+ * The SMC wakes the AP for USB-C_plug also when nothing changed on any port. With the lid open,
+ * or on a Mac without one, somebody may have plugged something in: the wake starts dark, and the
+ * port controllers' resume tells which it was.
+ */
+void apple_sleep_plug_wake(unsigned int irq)
+{
+	WRITE_ONCE(sleep_plug_unconfirmed, true);
+	pm_set_dark_wake_irq(irq);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_plug_wake);
+
+void apple_sleep_plug_changed(struct device *dev)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_plug_changed, dev);
+
+	if (!pm_dark_wake() || !READ_ONCE(sleep_plug_unconfirmed))
+		return;
+	dev_info(dev, "a cable came or went during the sleep: a full wake\n");
+	pm_system_wakeup();
+}
+EXPORT_SYMBOL_GPL(apple_sleep_plug_changed);
+
 /* Read in the SMC's noirq resume. Forgotten as each sleep begins. */
 static int sleep_lid_closed = -ENODATA;
 
@@ -5592,6 +5919,7 @@ void apple_sleep_reset_wake_state(void)
 	WRITE_ONCE(sleep_lid_closed, -ENODATA);
 	WRITE_ONCE(sleep_radio_woke, -ENODATA);
 	WRITE_ONCE(sleep_smc_woke_alone, false);
+	WRITE_ONCE(sleep_plug_unconfirmed, false);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_reset_wake_state);
 
@@ -5762,6 +6090,15 @@ static void sleep_apcie_port_stop_once(struct apple_sleep *s)
 	}
 }
 
+/*
+ * How the block's lanes are split between its ports: the board's choice, which the boot
+ * loader writes and the power loss clears. Read with the block on; else the last one stays.
+ */
+static u32 sleep_apcie_lane_cfg(void __iomem *rc, bool on, u32 last)
+{
+	return rc && on ? readl(rc + APCIE_RC_ZERO) : last;
+}
+
 static int sleep_apcie_phy_clock(void __iomem *phy)
 {
 	u32 val;
@@ -5899,6 +6236,10 @@ static void apple_sleep_lower_apcie_gen4(struct apple_sleep *s)
 	bool clk0;
 
 	/* The radio's port first: its link runs on this block's PHY. */
+	if (s->radio_trainable) {
+		s->radio_appclk_cg = false;
+		s->radio_lane_cgen = false;
+	}
 	if (s->radio_trainable && on) {
 		s->radio_stop_ret = sleep_radio_port_stop(s);
 	} else if (s->radio_trainable) {
@@ -5972,6 +6313,9 @@ static void apple_sleep_lower_apcie(struct apple_sleep *s)
 	gp_on = sleep_ps_wait_on(s, d->apcie_sys_gp, gp_val);
 	phy_val = sleep_ps_lower_start(s, d->apcie_phy_sw);
 	phy_on = sleep_ps_wait_on(s, d->apcie_phy_sw, phy_val);
+
+	s->apcie_lane_cfg = sleep_apcie_lane_cfg(s->apcie_rc, st_on && gp_on && phy_on,
+						 s->apcie_lane_cfg);
 
 	if (phy_on)
 		sleep_apcie_port_stop_once(s);
@@ -6107,6 +6451,7 @@ static int apple_sleep_raise_apcie_gen4(struct apple_sleep *s)
 #define RADIO_PORT_LINKSTS_UP	BIT(0)
 #define RADIO_PORT_LINKSTS_BUSY	BIT(2)
 #define RADIO_PORT_APPCLK	0x800
+#define RADIO_PORT_APPCLK_CGDIS	BIT(8)
 #define RADIO_PORT_STATUS	0x804
 #define RADIO_PORT_PERST	0x82c
 #define RADIO_LANE_REQ0		BIT(0)
@@ -6116,6 +6461,7 @@ static int apple_sleep_raise_apcie_gen4(struct apple_sleep *s)
 #define RADIO_LANE_HOLD		BIT(4)
 #define RADIO_LANE_EN0		BIT(9)
 #define RADIO_LANE_EN1		BIT(10)
+#define RADIO_LANE_CGEN		BIT(31)
 #define RADIO_CFG_BUSES		0x18
 #define RADIO_CFG_RO_WR		0x8bc
 #define RADIO_LINK_US		1000000
@@ -6135,6 +6481,23 @@ static void sleep_radio_perst(struct apple_sleep *s, bool asserted)
 
 	writel((readl(reg) & ~(PIN_MODE | PIN_DATA)) | FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |
 	       (high ? PIN_DATA : 0), reg);
+}
+
+static void sleep_radio_save_cg(struct apple_sleep *s)
+{
+	s->radio_appclk_cg = !(readl(s->radio_port + RADIO_PORT_APPCLK) &
+			       RADIO_PORT_APPCLK_CGDIS);
+	s->radio_lane_cgen = !!(readl(s->radio_lane) & RADIO_LANE_CGEN);
+}
+
+static void sleep_radio_restore_cg(struct apple_sleep *s)
+{
+	if (s->radio_appclk_cg)
+		writel(readl(s->radio_port + RADIO_PORT_APPCLK) &
+		       ~RADIO_PORT_APPCLK_CGDIS,
+		       s->radio_port + RADIO_PORT_APPCLK);
+	if (s->radio_lane_cgen)
+		writel(readl(s->radio_lane) | RADIO_LANE_CGEN, s->radio_lane);
 }
 
 /*
@@ -6208,6 +6571,8 @@ static int apple_sleep_radio_train(struct apple_sleep *s)
 
 	/* The root port's buses as the loader set them; the PCI core restores the rest. */
 	writel(0x00010100, cfg + RADIO_CFG_BUSES);
+	/* Restore the port/lane clock gating that was active before the sleep. */
+	sleep_radio_restore_cg(s);
 	/* PCIe's 100 ms from PERST# release to the first configuration request */
 	mdelay(100);
 
@@ -6217,14 +6582,17 @@ static int apple_sleep_radio_train(struct apple_sleep *s)
 /*
  * The radio port's stop: APCIECoreRCGen4Port::disablePortHardware in macOS 27.2.1's
  * AppleT8142PCIe, the same class (APCIECoreRCGen4Port.cpp) the M5 Pro's AppleT6050PCIe
- * builds and pcie-apple.c's apple_pcie_t6050_port_disable() follows.
+ * builds and pcie-apple-core.c's apple_pcie_t6050_port_disable() follows.
  */
+#define RADIO_PORT_PME_TURN_OFF	0x88
+#define RADIO_PORT_PME_SEND	BIT(0)
+#define RADIO_PORT_PME_BIT4	BIT(4)
 #define RADIO_PORT_INTSTAT	0x100
 #define RADIO_PORT_PERST_GUARD	0x13c
+#define RADIO_PORT_LINKSTS_L2	BIT(6)
 #define RADIO_PORT_LINKSTS_PHY_ALL0	BIT(12)
 #define RADIO_PORT_OUTS_TRANS	0x820
 #define RADIO_PORT_STATUS_RESET	BIT(2)
-#define RADIO_LANE_CGEN		BIT(31)
 #define RADIO_CFG_DEBUG0	0x728
 #define RADIO_CFG_LTSSM		GENMASK(5, 0)
 #define RADIO_CFG_LTSSM_L1_IDLE	0x14
@@ -6261,11 +6629,35 @@ static int sleep_radio_port_stop(struct apple_sleep *s)
 	u32 val;
 	int ret = 0, err;
 
+	s->radio_appclk_cg = false;
+	s->radio_lane_cgen = false;
+
 	/* A port the loader never brought up has no link to stop. */
 	if (!(readl(port + RADIO_PORT_STATUS) & BIT(0))) {
 		s->radio_stop_step = "port not ready";
 		ret = -ENOLINK;
 		goto pin;
+	}
+
+	/* Snapshot clock-gating state before teardown disables APPCLK/REFCLK gating. */
+	sleep_radio_save_cg(s);
+
+	/*
+	 * Transition the N1 link to L2/L3 Ready via PME_Turn_Off before
+	 * asserting PERST#, matching apple_pcie_t6050_port_l2().
+	 */
+	if (readl(port + RADIO_PORT_LINKSTS) & RADIO_PORT_LINKSTS_UP) {
+		writel(readl(port + RADIO_PORT_APPCLK) | RADIO_PORT_APPCLK_CGDIS,
+		       port + RADIO_PORT_APPCLK);
+		writel(RADIO_PORT_PME_SEND | RADIO_PORT_PME_BIT4,
+		       port + RADIO_PORT_PME_TURN_OFF);
+		ret |= sleep_radio_poll(s, "PME_Turn_Off send",
+					port + RADIO_PORT_PME_TURN_OFF,
+					RADIO_PORT_PME_SEND, 0, 25000);
+		ret |= sleep_radio_poll(s, "PME_Turn_Off L2",
+					port + RADIO_PORT_LINKSTS,
+					RADIO_PORT_LINKSTS_L2,
+					RADIO_PORT_LINKSTS_L2, 25000);
 	}
 
 	ret |= sleep_radio_poll(s, "PORT_STS link reset", port + RADIO_PORT_STATUS,
@@ -6382,7 +6774,7 @@ static int apple_sleep_raise_apcie(struct apple_sleep *s)
 	writel(readl(s->apcie_phy + APCIE_PHY_COMMON) | BIT(0), s->apcie_phy + APCIE_PHY_COMMON);
 	writel(readl(ctrl) | APCIE_PHY_CTRL_UP, ctrl);
 
-	writel(0, s->apcie_rc + APCIE_RC_ZERO);
+	writel(s->apcie_lane_cfg, s->apcie_rc + APCIE_RC_ZERO);
 	writel(0x140, s->apcie_rc + APCIE_RC_READY_CFG);
 	writel(1, s->apcie_rc + APCIE_RC_READY_START);
 
@@ -6429,6 +6821,7 @@ static void apple_sleep_set_wd2(struct apple_sleep *s, unsigned int secs)
 
 #define PS_PARENT_MISSING	BIT(11)
 #define PS_AUTO_STATE		GENMASK(27, 24)
+#define PS_MIN			GENMASK(19, 16)
 #define PS_REWAKE_PASSES	2
 
 static void sleep_ps_save(struct apple_sleep *s)
@@ -7944,6 +8337,9 @@ static void t8132_wake(struct apple_sleep *s)
 
 static int apple_sleep_smc_late_notice(struct apple_sleep *s)
 {
+	int ret;
+
+	s->smc_event_taken = false;
 	if (!s->soc->smc_policy && !apple_sleep_smc_defer_notice())
 		return 0;
 	if (!s->smc.dev || !s->smc.late_notice)
@@ -7951,7 +8347,9 @@ static int apple_sleep_smc_late_notice(struct apple_sleep *s)
 	if ((s->soc->early_context || apple_sleep_smc_defer_notice()) &&
 	    (!s->smc.saved_ops || !s->smc.held))
 		return -EBUSY;
-	return s->smc.late_notice(s->smc.data, &s->smc_idle_sent, &s->smc_idle_ack);
+	ret = s->smc.late_notice(s->smc.data, &s->smc_idle_sent, &s->smc_idle_ack);
+	s->smc_event_taken = ret > 0;
+	return min(ret, 0);
 }
 
 /* Past the point of no return: one pmVC write alone, as macOS's after ANS. */
@@ -7964,11 +8362,16 @@ static int apple_sleep_smc_pmvc(struct apple_sleep *s)
 
 static int apple_sleep_smc_commit_notice(struct apple_sleep *s)
 {
+	int ret;
+
+	s->smc_event_taken = false;
 	if (!s->smc.dev || !s->smc.held || !s->smc.saved_ops ||
 	    !s->smc.saved_ops->commit_notice)
 		return -ENODEV;
-	return s->smc.saved_ops->commit_notice(s->smc.data,
+	ret = s->smc.saved_ops->commit_notice(s->smc.data,
 		&s->smc_idle_sent, &s->smc_idle_ack);
+	s->smc_event_taken = ret > 0;
+	return min(ret, 0);
 }
 
 static void apple_sleep_smc_until_before_slpa(struct apple_sleep *s, u32 us)
@@ -8033,7 +8436,7 @@ static int apple_sleep_enter_dry(struct apple_sleep *s)
 
 /*
  * The entry of a SoC with early_context, called with the boot core's context saved. All
- * returning checks precede enclave/final-stop.
+ * returning checks precede the stage and enclave/final-stop.
  */
 static int apple_sleep_enter_prepare(struct apple_sleep *s)
 {
@@ -8061,11 +8464,6 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		if (s->soc->regions)
 			s->regs_staged = true;
 		ret = s->soc->ops->display_off(s);
-	}
-	if (!ret && s->soc->ops->stage) {
-		step = "stage";
-		s->regs_staged = true; /* Partial stage must also be undone on failure. */
-		ret = s->soc->ops->stage(s);
 	}
 	if (!ret) {
 		step = "coprocessor checks";
@@ -8095,6 +8493,11 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		/* The next sleep, from a lid or idle, is a dry run again until asked anew. */
 		WRITE_ONCE(sleep_untested_commit, false);
 		dev_info(s->dev, "test: refused at the last check (refuse_late)\n");
+	}
+	if (!ret && s->soc->ops->stage) {
+		step = "stage";
+		s->regs_staged = true; /* Partial stage must also be undone on failure. */
+		ret = s->soc->ops->stage(s);
 	}
 	if (ret && s->soc->regions)
 		dev_info(s->dev, "refused at .enter: %s: %d\n", step, ret);
@@ -8503,7 +8906,7 @@ static int apple_sleep_enter(suspend_state_t state)
 		ret = apple_sleep_coprocs_check(s);
 	}
 	/* Cover the platform's own preparation, after the PM core's early check. */
-	if (!ret && pm_wakeup_pending())
+	if (!ret && apple_sleep_wakeup_pending())
 		ret = -EBUSY;
 	/* As on macOS, the display goes off before the GPU. */
 	if (!ret) {
@@ -8606,6 +9009,12 @@ static int apple_sleep_begin(suspend_state_t state)
 
 	if (READ_ONCE(apple_sleep->mbox_lost))
 		return -ENODEV;
+
+	/* A sleep after a hibernation image doesn't ask .deep_vetoed. No device has suspended. */
+	if (sleep_panel_refuses(apple_sleep)) {
+		dev_err(apple_sleep->dev, "refused: the internal panel was not handed over\n");
+		return -EBUSY;
+	}
 
 	ret = apple_sleep_profile_check(apple_sleep);
 	if (ret)
@@ -10354,6 +10763,25 @@ static void apple_sleep_find_radio_perst(struct apple_sleep *s, struct device_no
 	of_node_put(host);
 }
 
+/* The enable line of the SPI keyboard and trackpad controller, if it is on the AP pins @np. */
+static void apple_sleep_find_hid_enable(struct apple_sleep *s, struct device_node *np)
+{
+	struct device_node *hid;
+	struct of_phandle_args args;
+
+	for_each_compatible_node(hid, NULL, "apple,spi-hid-transport") {
+		if (!of_device_is_available(hid) ||
+		    of_parse_phandle_with_args(hid, "spien-gpios", "#gpio-cells", 0, &args))
+			continue;
+		if (args.np == np && args.args_count >= 2 && args.args[0] < s->npins &&
+		    !test_bit(args.args[0], s->pins_skip)) {
+			s->hid_en_pin = args.args[0];
+			s->hid_en_active_low = args.args[1] & GPIO_ACTIVE_LOW;
+		}
+		of_node_put(args.np);
+	}
+}
+
 /* macOS leaves the skipped pins alone, and reading one may fault. */
 static void apple_sleep_map_pins(struct apple_sleep *s)
 {
@@ -10362,6 +10790,7 @@ static void apple_sleep_map_pins(struct apple_sleep *s)
 	int i, n;
 
 	s->radio_perst = -1;
+	s->hid_en_pin = -1;
 	if (!np)
 		return;
 	if (!of_device_is_available(np) || of_property_read_u32(np, "apple,npins", &npins) ||
@@ -10386,6 +10815,7 @@ static void apple_sleep_map_pins(struct apple_sleep *s)
 		if (!devm_add_action_or_reset(s->dev, apple_sleep_put_node, of_node_get(np)))
 			s->pins_np = np;
 		apple_sleep_find_radio_perst(s, np);
+		apple_sleep_find_hid_enable(s, np);
 	}
 out:
 	of_node_put(np);
@@ -10513,12 +10943,16 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 	/*
 	 * On SoCs whose legacy 12.x/13.x display firmware has no deep-sleep wake restart path,
 	 * the commit stops the coprocessor cold and the panel stays off until reboot.
-	 * SoCs with display_13_5_wake support 13.5.0 restart (gated on apple,display-power).
+	 * SoCs with display_13_5_wake support 13.5.0 restart (gated on apple,display-power);
+	 * display_13_5_ext_untested keeps primary-DCP external-connector machines (e.g. J473
+	 * HDMI-A) defaulting to s2idle on 13.5.0 until hardware-verified.
 	 */
 	if (disp && of_device_is_available(disp) && s->soc->display_legacy_no_wake &&
 	    !of_property_read_u32_array(disp, "apple,firmware-compat", fw, 3) &&
 	    fw[0] < 14 &&
-	    !(s->soc->display_13_5_wake && sleep_dcp_is_13_5(disp, fw))) {
+	    (!(s->soc->display_13_5_wake && sleep_dcp_is_13_5(disp, fw)) ||
+	     (s->soc->display_13_5_ext_untested &&
+	      of_property_present(disp, "apple,connector-type")))) {
 		dev_warn(s->dev, "deep sleep: %pOF firmware-compat %u.%u.%u has no deep-sleep wake path\n",
 			 disp, fw[0], fw[1], fw[2]);
 		missing++;
@@ -10730,6 +11164,7 @@ int apple_sleep_ans_m5_domains_ready(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_ans_m5_domains_ready);
 
+static int ultra_display_power_ready(struct device *dev);
 
 /* The display sleep's read-only power-provider handoff. The region
  * manager alone restores saved SYS/FE/CPU and DISP gate values. No consumer
@@ -10740,8 +11175,10 @@ int apple_sleep_display_v27_power_ready(struct device *dev)
 	struct apple_sleep *s = apple_sleep;
 	unsigned int d, j;
 
+	if (!s && apple_sleep_v27_managed(dev))
+		return ultra_display_power_ready(dev);
 	if (!s || !s->soc->regions || !s->region ||
-	    !apple_sleep_t6050_full(s) || s->soc->ndisp != 5)
+	    !apple_sleep_t6050_full(s) || s->soc->ndisp > ARRAY_SIZE(s->display))
 		return -EOPNOTSUPP;
 	if (s->region->late_errors || s->region->display_lowered)
 		return -EIO;
@@ -10753,7 +11190,7 @@ int apple_sleep_display_v27_power_ready(struct device *dev)
 		for (j = 0; j < 3; j++) {
 			u32 value = readl(sleep_region_reg(s, s->soc->ps.disp[d][j]));
 
-			if (!t6050_display_word_ready(d, value)) {
+			if (!t6050_display_word_ready(t6050_display_slot(s->soc, d), value)) {
 				dev_info(s->dev, "display %u: power word %u reads %#x\n", d, j, value);
 				return -EAGAIN;
 			}
@@ -10778,6 +11215,7 @@ static int t6050_disp_ps_settle(void __iomem *word, u32 mask, u32 want)
 {
 	u32 v;
 
+	KUNIT_STATIC_STUB_REDIRECT(t6050_disp_ps_settle, word, mask, want);
 	return readl_poll_timeout_atomic(word, v, (v & mask) == want, 1, 2000);
 }
 
@@ -10787,7 +11225,8 @@ int apple_sleep_m5_display_power(bool on)
 	void __iomem *cpu, *fe, *sys;
 	int ret = 0;
 
-	if (!s || !s->soc->regions || !s->region || !apple_sleep_t6050_full(s))
+	if (!s || !s->soc->regions || !s->region || !apple_sleep_t6050_full(s) ||
+	    s->soc->external_displays_only)
 		return -ENODEV;
 	/* The coprocessor core's gate pair: 3, 0 off and 0, 1 on. */
 	if (!t6050_disp_dcp_gate)
@@ -10906,11 +11345,16 @@ int apple_sleep_m5_display_pmc(struct device *dev, bool on)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_m5_display_pmc);
 
+static int ultra_display_index(struct device *dev);
+static int ultra_display_power(unsigned int idx, bool on);
+
 bool apple_sleep_m5_dispext_power_ready(struct device *dev)
 {
 	struct apple_sleep *s = apple_sleep;
 	unsigned int d;
 
+	if (!s)
+		return ultra_display_index(dev) >= 0;
 	if (!dev || !s || !s->soc->regions || !s->region || !apple_sleep_t6050_full(s) ||
 	    s->soc->ndisp != ARRAY_SIZE(t6050_disp_ext_pmc) + 1)
 		return false;
@@ -10923,15 +11367,66 @@ bool apple_sleep_m5_dispext_power_ready(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_m5_dispext_power_ready);
 
+static int t6050_ext_switch(struct apple_sleep *s, unsigned int d, bool on,
+			    void __iomem *cpu, void __iomem *fe, void __iomem *sys,
+			    void __iomem *pmc, void __iomem *bw_pmc, u32 boost, u32 bwr,
+			    unsigned long *adma_down, unsigned int adma_bit)
+{
+	int ret = 0;
+
+	if (on) {
+		writel(0xf, sys);
+		writel(0x1000000f, sys);
+		ret |= t6050_disp_ps_settle(sys, 0xf0, 0xf0);
+		writel(0xf, fe);
+		writel(0x1000000f, fe);
+		ret |= t6050_disp_ps_settle(fe, 0xf0, 0xf0);
+		writel(0x0f040000, cpu);
+		writel(0x0f04000f, cpu);
+		ret |= t6050_disp_ps_settle(cpu, 0xf0, 0xf0);
+		writel(0x1f04000f, cpu);
+		if (boost)
+			writel(readl(pmc + T6050_DISP_PMC_BOOST) | boost, pmc + T6050_DISP_PMC_BOOST);
+		if (bwr)
+			writel(readl(bw_pmc + T6050_DISP_PMC_BWR) | bwr, bw_pmc + T6050_DISP_PMC_BWR);
+		if (!ret && adma_down)
+			clear_bit(adma_bit, adma_down);
+		dev_dbg(s->dev, "external display %u power on: %d, CPU %#x FE %#x SYS %#x, PMC boost %#x bandwidth %#x\n",
+			d - 1, ret, readl(cpu), readl(fe), readl(sys),
+			readl(pmc + T6050_DISP_PMC_BOOST), readl(bw_pmc + T6050_DISP_PMC_BWR));
+		return ret;
+	}
+	if (adma_down)
+		set_bit(adma_bit, adma_down);
+	writel(readl(pmc + T6050_DISP_PMC_BOOST) & ~boost, pmc + T6050_DISP_PMC_BOOST);
+	if (bwr)
+		writel(readl(bw_pmc + T6050_DISP_PMC_BWR) & ~bwr, bw_pmc + T6050_DISP_PMC_BWR);
+	writel(0x0f0400ff, cpu);
+	writel(0x0f0403f0, cpu);
+	ret |= t6050_disp_ps_settle(cpu, 0xf0, 0);
+	writel(0x3f0, fe);
+	ret |= t6050_disp_ps_settle(fe, 0xf0, 0);
+	writel(0x3f0, sys);
+	ret |= t6050_disp_ps_settle(sys, 0xf0, 0);
+	dev_dbg(s->dev, "external display %u power off: %d, CPU %#x FE %#x SYS %#x, PMC boost %#x bandwidth %#x\n",
+		d - 1, ret, readl(cpu), readl(fe), readl(sys),
+		readl(pmc + T6050_DISP_PMC_BOOST), readl(bw_pmc + T6050_DISP_PMC_BWR));
+	return ret;
+}
+
 int apple_sleep_m5_dispext_power(struct device *dev, bool on)
 {
 	struct apple_sleep *s = apple_sleep;
 	void __iomem *cpu, *fe, *sys, *pmc;
 	unsigned long *adma_down;
-	unsigned int d, adma_bit;
+	unsigned int d, adma_bit = 0;
 	u32 boost, bwr;
-	int ret = 0;
 
+	if (!s) {
+		int idx = ultra_display_index(dev);
+
+		return idx < 0 ? idx : ultra_display_power(idx, on);
+	}
 	if (!dev || !s || !s->soc->regions || !s->region || !apple_sleep_t6050_full(s) ||
 	    s->soc->ndisp != ARRAY_SIZE(t6050_disp_ext_pmc) + 1)
 		return -ENODEV;
@@ -10950,46 +11445,10 @@ int apple_sleep_m5_dispext_power(struct device *dev, bool on)
 	cpu = sleep_region_reg(s, s->soc->ps.disp[d][0]);
 	fe = sleep_region_reg(s, s->soc->ps.disp[d][1]);
 	sys = sleep_region_reg(s, s->soc->ps.disp[d][2]);
-	if (on) {
-		writel(0xf, sys);
-		writel(0x1000000f, sys);
-		ret |= t6050_disp_ps_settle(sys, 0xf0, 0xf0);
-		writel(0xf, fe);
-		writel(0x1000000f, fe);
-		ret |= t6050_disp_ps_settle(fe, 0xf0, 0xf0);
-		writel(0x0f040000, cpu);
-		writel(0x0f04000f, cpu);
-		ret |= t6050_disp_ps_settle(cpu, 0xf0, 0xf0);
-		writel(0x1f04000f, cpu);
-		writel(readl(pmc + T6050_DISP_PMC_BOOST) | boost, pmc + T6050_DISP_PMC_BOOST);
-		writel(readl(pmc + T6050_DISP_PMC_BWR) | bwr, pmc + T6050_DISP_PMC_BWR);
-		if (!ret && adma_down)
-			clear_bit(adma_bit, adma_down);
-		dev_dbg(s->dev, "external display %u power on: %d, CPU %#x FE %#x SYS %#x, PMC boost %#x bandwidth %#x\n",
-			d - 1, ret, readl(cpu), readl(fe), readl(sys),
-			readl(pmc + T6050_DISP_PMC_BOOST), readl(pmc + T6050_DISP_PMC_BWR));
-		return ret;
-	}
-	if (adma_down)
-		set_bit(adma_bit, adma_down);
-	writel(readl(pmc + T6050_DISP_PMC_BOOST) & ~boost, pmc + T6050_DISP_PMC_BOOST);
-	writel(readl(pmc + T6050_DISP_PMC_BWR) & ~bwr, pmc + T6050_DISP_PMC_BWR);
-	writel(0x0f0400ff, cpu);
-	writel(0x0f0403f0, cpu);
-	ret |= t6050_disp_ps_settle(cpu, 0xf0, 0);
-	writel(0x3f0, fe);
-	ret |= t6050_disp_ps_settle(fe, 0xf0, 0);
-	writel(0x3f0, sys);
-	ret |= t6050_disp_ps_settle(sys, 0xf0, 0);
-	dev_dbg(s->dev, "external display %u power off: %d, CPU %#x FE %#x SYS %#x, PMC boost %#x bandwidth %#x\n",
-		d - 1, ret, readl(cpu), readl(fe), readl(sys),
-		readl(pmc + T6050_DISP_PMC_BOOST), readl(pmc + T6050_DISP_PMC_BWR));
-	return ret;
+	return t6050_ext_switch(s, d, on, cpu, fe, sys, pmc, pmc, boost, bwr,
+				adma_down, adma_bit);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_m5_dispext_power);
-
-
-
 
 #include "sleep-v27-late.inc"
 
@@ -11031,6 +11490,6779 @@ static int apple_sleep_profile_check(struct apple_sleep *s)
 }
 
 static int t6001_sleep_inventory(struct apple_sleep *s);
+
+static struct ultra_sleep {
+	struct apple_sleep *s;
+	struct platform_device *pmu_bus;
+	void __iomem *cluster[2], *gate[2], *display[2];
+	void __iomem *ptd[2], *asc[2], *pmc[2], *usb[2], *tvm[2];
+	void __iomem *memory[2], *mcps[2], *voters[2];
+	/* Each die's PMP node, or NULL, and its stop in this sleep if it runs */
+	struct device_node *pmp_np[2];
+	struct apple_sleep_coproc *pmp[2];
+	int pmp_ret[2];
+	void __iomem *periph[2], *sw[2], *media_sw[2];
+	unsigned int audit_pages, audit_banks;
+	void __iomem *cpu_status[2], *gfx_status[2], *afr[2], *gpx[2];
+	bool auss_active, auss_pass;
+	u32 auss_saved[2], auss_changed;
+	unsigned int group, down, gated, suspended;
+	u32 seq_off[2];
+	u32 bandwidth[8];
+	u32 single_down, single_bwr, single_restored;
+	bool pending, active;
+	bool ans_active;
+	u64 ans_epoch;
+	void *ans_data;
+	int (*ans_check)(void *);
+	int (*ans_halt)(void *, u32 *, u32 *, u32 *);
+	int (*ans_wake)(void *, unsigned int, u32 *);
+	bool ans_verified;
+	bool combined_late, watchdog_armed, ans_halted;
+	apple_managed_wd_fn managed_wd;
+	apple_managed_smc_fn managed_smc;
+	void *wd_data, *smc_data;
+	bool warn_cancelled;
+	bool context;
+} ultra;
+
+/* Only the GPU's prepare/complete pair participates. Keep PM flags,
+ * global commit permission and the physical resume vector untouched.
+ */
+static bool ultra_gpu_active;
+static bool ultra_devices_ready, ultra_gp_raised, ultra_pins_ready, ultra_gp_ready;
+static void __iomem *ultra_pin_base;
+static void __iomem *ultra_aic[2][2];
+static u32 ultra_aic_cfg[2][2];
+static const u8 ultra_pins[] = { 80, 81, 82, 83, 139, 76, 77, 78, 79, 62, 63, 134 };
+static u32 ultra_pin_saved[ARRAY_SIZE(ultra_pins)];
+static void *ultra_finish_data;
+static int (*ultra_finish_disk)(void *, unsigned int, u32 *);
+static bool ultra_gpu_seen;
+
+enum ultra_sleep_phase {
+	ULTRA_IDLE,
+	ULTRA_PREPARING,
+	ULTRA_SUSPENDING,
+	ULTRA_COMMITTED,
+	ULTRA_RESUMED,
+	ULTRA_BLOCKED,
+};
+static enum ultra_sleep_phase ultra_phase;
+
+bool apple_sleep_gpu_managed(void)
+{
+	return READ_ONCE(ultra_gpu_active);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_gpu_managed);
+
+static int ultra_gpu_hook(struct apple_sleep_coproc **hook)
+{
+	int i, found = 0;
+
+	guard(mutex)(&apple_sleep_coprocs_lock);
+	for (i = 0; i < SLEEP_COPROCS; i++) {
+		struct apple_sleep_coproc *c = &apple_sleep_coprocs[i];
+
+		if (!c->dev || !c->first)
+			continue;
+		if (!c->ready || c->stopped || !c->last_stop || !c->data ||
+		    of_count_phandle_with_args(c->dev->of_node, "mboxes", "#mbox-cells") != 2)
+			return -EINVAL;
+		if (hook)
+			*hook = c;
+		found++;
+	}
+	return found;
+}
+
+bool apple_sleep_managed_ans(void)
+{
+	return pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	       !pm_suspend_via_firmware() && READ_ONCE(ultra.ans_active);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_managed_ans);
+
+int apple_sleep_managed_wd_register(void *data, apple_managed_wd_fn fn)
+{
+	if (!apple_sleep_managed_ans() || !data || !fn || ultra.managed_wd)
+		return -EINVAL;
+	ultra.wd_data = data;
+	ultra.managed_wd = fn;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_managed_wd_register);
+
+static unsigned int ultra_smc_irq;
+
+int apple_sleep_managed_smc_register(void *data, apple_managed_smc_fn fn, unsigned int rx_irq)
+{
+	if (!apple_sleep_managed_ans() || !data || !fn || ultra.managed_smc)
+		return -EINVAL;
+	ultra_smc_irq = rx_irq;
+	ultra.smc_data = data;
+	ultra.managed_smc = fn;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_managed_smc_register);
+
+void apple_sleep_ans_warn_cancelled(void)
+{
+	if (apple_sleep_managed_ans())
+		WRITE_ONCE(ultra.warn_cancelled, true);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_ans_warn_cancelled);
+
+/* Resolve by phandle. The external DCP indices repeat on the other die. */
+static int ultra_display_index(struct device *dev)
+{
+	/* Pairs with ultra_qualify() publishing all the display mappings. */
+	struct apple_sleep *s = smp_load_acquire(&ultra.s);
+	unsigned int idx;
+
+	if (!dev || !dev->of_node || !s || !of_device_is_compatible(dev->of_node,
+								   "apple,t6050-dcpext"))
+		return -ENODEV;
+	for (idx = 0; idx < s->soc->ndisp; idx++) {
+		struct device_node *np __free(device_node) =
+			of_parse_phandle(s->dev->of_node, "apple,display-coprocessors", idx);
+
+		if (np == dev->of_node)
+			return idx;
+	}
+	return -ENODEV;
+}
+
+static int ultra_display_power_ready(struct device *dev)
+{
+	int idx = ultra_display_index(dev);
+	unsigned int j;
+	const struct apple_sleep_soc *soc;
+
+	if (idx < 0 || idx >= 8 || !device_is_bound(dev))
+		return -ENODEV;
+	soc = ultra.s->soc;
+	for (j = 0; j < 3; j++) {
+		u32 offset = SLEEP_REGION_OFFSET(soc->ps.disp[idx][j]);
+		u32 value = readl(ultra.display[idx / 4] + offset);
+
+		if (!t6050_display_word_ready(t6050_display_slot(soc, idx), value))
+			return -EAGAIN;
+	}
+	return 0;
+}
+
+/* Only the eight external engines under this controller participate. */
+bool apple_sleep_v27_managed(struct device *dev)
+{
+	return READ_ONCE(ultra.active) && ultra_display_index(dev) >= 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_v27_managed);
+
+struct ultra_ext_vote {
+	u32 boost, bwr;
+	unsigned int die;
+};
+
+static int ultra_vote_for(unsigned int idx, struct ultra_ext_vote *vote)
+{
+	if (idx >= 8)
+		return -EINVAL;
+	vote->die = idx / 4;
+	vote->boost = BIT(t6050_disp_ext_pmc[idx % 4].boost);
+	vote->bwr = BIT(idx < 4 ? 3 + idx : 8 + idx - 4);
+	return 0;
+}
+
+/* Check the requested state, as well as the completion bit. Acknowledgment
+ * can be set before either request, so it is not a power-state indication.
+ */
+static int ultra_rail_vote(unsigned int die, bool on)
+{
+	void __iomem *pmc = ultra.pmc[die];
+	u32 req = readl(pmc + T6050_DISP_PMC_REQ), ack;
+	int ret;
+
+	if (req != (on ? 0 : BIT(3)))
+		return -EBUSY;
+	writel(on ? BIT(3) : BIT(11), pmc + T6050_DISP_PMC_REQ);
+	ret = readl_poll_timeout(pmc + T6050_DISP_PMC_ACK, ack, ack & BIT(3), 1, 8000);
+	req = readl(pmc + T6050_DISP_PMC_REQ);
+	dev_dbg(ultra.s->dev, "rail die%u on %u request %x ack %x ret %d\n",
+		 die, on, req, ack, ret);
+	return ret ?: (req == (on ? BIT(3) : 0) ? 0 : -EIO);
+}
+
+static bool ultra_last_engine(unsigned int mask, unsigned int idx)
+{
+	unsigned int bank;
+
+	if (idx >= 8 || (mask & BIT(idx)))
+		return false;
+	bank = 0xf << (idx & ~3);
+	return ((mask | BIT(idx)) & bank) == bank;
+}
+
+/* Only the suspend task runs the grouped idle callbacks, after all
+ * clients have suspended and before noirq. Restore in reverse order.
+ */
+static int ultra_group_power(unsigned int idx, bool on)
+{
+	struct ultra_ext_vote v;
+	const struct apple_sleep_soc *soc = ultra.s->soc;
+	void __iomem *pmc, *ps, *reg[3], *bw = ultra.pmc[0];
+	bool boundary;
+	int ret, err = 0;
+	unsigned int i;
+
+	lockdep_assert_held(&t6050_disp_pmc_lock);
+	if (ultra_vote_for(idx, &v) || !(ultra.group & BIT(idx)) ||
+	    !!(ultra.down & BIT(idx)) != on)
+		return -EINVAL;
+	ps = ultra.display[v.die];
+	pmc = ultra.pmc[v.die];
+	for (i = 0; i < 3; i++)
+		reg[i] = ps + SLEEP_REGION_OFFSET(soc->ps.disp[idx][i]);
+	boundary = ultra.active && ultra_last_engine(ultra.down & ~BIT(idx), idx);
+	if (!on) {
+		ultra.bandwidth[idx] = readl(bw + T6050_DISP_PMC_BWR) & v.bwr;
+		if (boundary) {
+			ret = ultra_rail_vote(v.die, false);
+			if (ret) {
+				ultra_rail_vote(v.die, true);
+				return -ENODEV;
+			}
+		}
+		ultra.down |= BIT(idx);
+	}
+	ret = t6050_ext_switch(ultra.s, idx + 1, on, reg[0], reg[1], reg[2],
+			       pmc, bw, on && boundary ? 0 : v.boost,
+			       on && boundary ? 0 : ultra.bandwidth[idx], NULL, 0);
+	if (on && boundary) {
+		if (ultra_devices_ready && readl(pmc + T6050_DISP_PMC_REQ) == BIT(3)) {
+			u32 ack;
+
+			err = readl_poll_timeout(pmc + T6050_DISP_PMC_ACK, ack,
+						 ack & BIT(3), 1, 8000);
+		} else {
+			err = ultra_rail_vote(v.die, true);
+		}
+		writel(readl(pmc + T6050_DISP_PMC_BOOST) | v.boost, pmc + T6050_DISP_PMC_BOOST);
+		if (ultra.bandwidth[idx])
+			writel(readl(bw + T6050_DISP_PMC_BWR) | ultra.bandwidth[idx],
+			       bw + T6050_DISP_PMC_BWR);
+	}
+	if (!ret && ((readl(pmc + T6050_DISP_PMC_BOOST) & v.boost) != (on ? v.boost : 0) ||
+		     (readl(bw + T6050_DISP_PMC_BWR) & v.bwr) != (on ? ultra.bandwidth[idx] : 0)))
+		ret = -EIO;
+	if (!ret && on)
+		ultra.down &= ~BIT(idx);
+	dev_dbg(ultra.s->dev, "bank ext%u on %d mask %x words %x/%x/%x ret %d/%d\n",
+		 idx, on, ultra.down, readl(reg[0]), readl(reg[1]), readl(reg[2]), ret, err);
+	return ret ?: err;
+}
+
+/* Only a single detached engine. Its siblings and the shared channel
+ * stay powered. Boost is local, bandwidth requests are on die zero.
+ * Never add a bandwidth request that wasn't there before the stop.
+ */
+static int ultra_single_display_power(struct ultra_sleep *u, unsigned int idx, bool on)
+{
+	struct ultra_ext_vote v;
+	const struct apple_sleep_soc *soc = u->s->soc;
+	void __iomem *ps, *pmc, *bw = u->pmc[0], *reg[3];
+	unsigned int i;
+	int ret;
+
+	if (ultra_vote_for(idx, &v))
+		return -EINVAL;
+	ps = u->display[v.die];
+	pmc = u->pmc[v.die];
+	for (i = 0; i < 3; i++)
+		reg[i] = ps + SLEEP_REGION_OFFSET(soc->ps.disp[idx][i]);
+	/* A failed off may already have restored power. Let the caller
+	 * finish its DART and firmware recovery without a second reset.
+	 */
+	if (on && (u->single_restored & BIT(idx))) {
+		u->single_restored &= ~BIT(idx);
+		return 0;
+	}
+	if (!on) {
+		u32 adma = t6050_disp_ext_pmc[idx % 4].adma;
+		u32 boosts = readl(pmc + T6050_DISP_PMC_BOOST);
+		u32 peer = soc->ps.disp[idx ^ 1][2];
+
+		if (u->single_down || !(boosts & v.boost) ||
+		    (readl(ps + SLEEP_REGION_OFFSET(adma)) & (PS_TARGET | PS_ACTUAL | PS_BUSY)) ||
+		    (readl(ps + SLEEP_REGION_OFFSET(peer)) & (PS_TARGET | PS_ACTUAL | PS_BUSY)) != 0xff ||
+		    readl(u->cluster[v.die] + 16) != 0xf ||
+		    readl(pmc + T6050_DISP_PMC_REQ) != 8 ||
+		    (readl(pmc + T6050_DISP_PMC_ACK) & 0xf) != 0xf)
+			return -ENODEV;
+		u->single_restored &= ~BIT(idx);
+		u->single_down = BIT(idx);
+		u->single_bwr = readl(bw + T6050_DISP_PMC_BWR) & v.bwr;
+	} else if (u->single_down != BIT(idx)) {
+		return -ENODEV;
+	}
+	ret = t6050_ext_switch(u->s, idx + 1, on, reg[0], reg[1], reg[2],
+			       pmc, bw, v.boost, u->single_bwr, NULL, 0);
+	if (!ret && ((readl(pmc + T6050_DISP_PMC_BOOST) & v.boost) != (on ? v.boost : 0) ||
+		     (readl(bw + T6050_DISP_PMC_BWR) & v.bwr) != (on ? u->single_bwr : 0)))
+		ret = -EIO;
+	if (!ret && on)
+		u->single_down = 0;
+	if (ret && !on) {
+		/* The switch can fail after dropping the votes. Only release
+		 * the saved state once power and both votes are back.
+		 */
+		int undo = t6050_ext_switch(u->s, idx + 1, true, reg[0], reg[1], reg[2],
+					    pmc, bw, v.boost, u->single_bwr, NULL, 0);
+
+		if (!undo && (readl(pmc + T6050_DISP_PMC_BOOST) & v.boost) &&
+		    (readl(bw + T6050_DISP_PMC_BWR) & v.bwr) == u->single_bwr) {
+			u->single_down = 0;
+			u->single_restored |= BIT(idx);
+		} else {
+			dev_err(u->s->dev, "ext%u power rollback failed\n", idx);
+		}
+	}
+	dev_dbg(u->s->dev, "ext%u power %d %x/%x/%x boost %x bw %x ret %d\n",
+		 idx, on, readl(reg[0]), readl(reg[1]), readl(reg[2]),
+		 readl(pmc + T6050_DISP_PMC_BOOST), readl(bw + T6050_DISP_PMC_BWR), ret);
+	return ret;
+}
+
+static int ultra_display_power(unsigned int idx, bool on)
+{
+	guard(mutex)(&t6050_disp_pmc_lock);
+	if (ultra.group)
+		return ultra.single_down ? -EBUSY : ultra_group_power(idx, on);
+	return ultra_single_display_power(&ultra, idx, on);
+}
+
+static DEFINE_PER_CPU(bool, ultra_restored);
+
+static void ultra_restore(u64 mpidr)
+{
+	struct t6050_cpu_control *c = this_cpu_ptr(&t6050_cpu_control);
+
+	if (!c->changed)
+		return;
+	t6050_sleep_cpu_restore(mpidr);
+	this_cpu_write(ultra_restored, read_sysreg_s(M5_C1_6) == c->saved);
+}
+
+/* CPU release flags are per core and survive cluster power loss. */
+struct ultra_cpu {
+	void __iomem *vector;
+	u64 saved, flag;
+	bool down, start_sent, returned, jumped, ipi_ready, ipi_seen;
+	u64 route, idle_isr, idle_ipi;
+	u32 mismatch;
+};
+/* Each of the two PMGRs controls three six-core clusters. Indexing the
+ * retained vectors and the per-cluster power requests requires a complete
+ * topology. Validate the logical-to-physical mapping before using either.
+ */
+static struct ultra_cpu ultra_cpus[2 * 3 * 6];
+static void __iomem *ultra_boot_slot;
+static void __iomem *ultra_mcps;
+
+struct ultra_cluster {
+	cpumask_t targets;
+	struct t6050_cluster_rt rt;
+	void __iomem *cpm, *ane, *sw;
+	unsigned int id, die, local, first, stage, passed, retained, reset;
+	u32 gate, down, up, down_req, up_req, cpm_changed;
+	u64 cmd, quiet, resumed, boot_cmd;
+	u64 before[21];
+	bool dropped, quiesced, stop_settled;
+	bool checked, failed, verified_online;
+};
+static struct ultra_cluster ultra_cl[6];
+
+static bool ultra_masks_checked, ultra_mask_restore_failed;
+
+static void ultra_stop(u64 mpidr)
+{
+	sleep_cpu_stop_request(ultra.s, mpidr);
+}
+
+/* SIQ route 3 declines device interrupts. The interrupt controller
+ * cannot direct a given device to CPU0 on this generation. Only the
+ * retained siblings of the boot CPU change route.
+ */
+static bool ultra_gp_restart, ultra_engine_enabled;
+static struct task_struct *ultra_session_owner;
+static bool ultra_session_disk_ok, ultra_domains_ready;
+static unsigned int ultra_session_epoch, ultra_session_next;
+static bool ultra_session_parked;
+
+static bool ultra_session_task(void)
+{
+	return READ_ONCE(ultra_session_owner) == current;
+}
+
+static void __iomem *ultra_trigger, *ultra_wd_page;
+static bool ultra_loader_checked;
+static u32 ultra_table_seen, ultra_sync_seen;
+
+static bool ultra_decline_irqs(unsigned int cpu)
+{
+	return cpu >= 1 && cpu <= 5;
+}
+
+/*
+ * The last WFI can return in the existing context while the cluster stays
+ * on. Never wait for a second wake edge. An early return must still wait
+ * for CPU0 to issue the PMGR start with CPU hotplug serialized.
+ */
+static void ultra_retain(u64 mpidr)
+{
+	unsigned int cpu = raw_smp_processor_id();
+	struct ultra_cpu *uc = &ultra_cpus[cpu];
+	u64 phys = read_sysreg(cntp_ctl_el0), virt = read_sysreg(cntv_ctl_el0);
+	u64 siq = read_sysreg_s(SYS_APL_SIQ_CFG_EL1);
+	u64 clpc = read_sysreg_s(SYS_APL_S3_7_C15_C5_0);
+	u64 deep = read_sysreg_s(SYS_APL_DEEP_SLEEP);
+	bool arm = cpu >= 6;
+	bool decline = ultra_decline_irqs(cpu) && READ_ONCE(ultra_gp_restart);
+	u32 mismatch = 0;
+
+	if (arm)
+		t6050_arm_cpu_down();
+	else
+		t6050_mask_cpu_down();
+	if (decline) {
+		write_sysreg_s(siq | 3ULL, SYS_APL_SIQ_CFG_EL1);
+		isb();
+		WRITE_ONCE(uc->route, read_sysreg_s(SYS_APL_SIQ_CFG_EL1));
+	}
+	write_sysreg_s(IPI_SR_PENDING, SYS_APL_IPI_SR_EL1);
+	smp_store_release(&uc->down, true);
+	atomic_inc(&ultra.s->region->cpus_down[t6050_cluster_id(ultra.s, mpidr)]);
+	dsb(sy);
+	isb();
+	apple_cpu_wfi();
+	if (decline) {
+		uc->idle_isr = read_sysreg(isr_el1);
+		uc->idle_ipi = read_sysreg_s(SYS_APL_IPI_SR_EL1);
+	}
+	smp_store_release(&uc->returned, true);
+	while (!smp_load_acquire(&uc->start_sent))
+		cpu_relax();
+
+	write_sysreg_s(IPI_SR_PENDING, SYS_APL_IPI_SR_EL1);
+	if (arm) {
+		write_sysreg_s(deep, SYS_APL_DEEP_SLEEP);
+		isb();
+	}
+	write_sysreg_s(clpc, SYS_APL_S3_7_C15_C5_0);
+	isb();
+	write_sysreg_s(siq, SYS_APL_SIQ_CFG_EL1);
+	isb();
+	write_sysreg(phys, cntp_ctl_el0);
+	write_sysreg(virt, cntv_ctl_el0);
+	isb();
+	ultra_restore(mpidr);
+
+	/* Timer ISTATUS is read-only and may change while stopped. */
+	if ((read_sysreg(cntp_ctl_el0) ^ phys) & 3)
+		mismatch |= BIT(0);
+	if ((read_sysreg(cntv_ctl_el0) ^ virt) & 3)
+		mismatch |= BIT(1);
+	if (read_sysreg_s(SYS_APL_SIQ_CFG_EL1) != siq)
+		mismatch |= BIT(2);
+	if (read_sysreg_s(SYS_APL_S3_7_C15_C5_0) != clpc)
+		mismatch |= BIT(3);
+	if (read_sysreg_s(SYS_APL_DEEP_SLEEP) != deep)
+		mismatch |= BIT(4);
+	if (!this_cpu_read(ultra_restored))
+		mismatch |= BIT(5);
+	/* Check the cross-die interrupt route before allowing the scheduler
+	 * to depend on it. The parked CPU still has exceptions masked.
+	 */
+	smp_store_release(&uc->ipi_ready, true);
+	for (unsigned int us = 0; us < 5000; us++) {
+		if (read_sysreg_s(SYS_APL_IPI_SR_EL1) & IPI_SR_PENDING) {
+			write_sysreg_s(IPI_SR_PENDING, SYS_APL_IPI_SR_EL1);
+			isb();
+			WRITE_ONCE(uc->ipi_seen, true);
+			break;
+		}
+		udelay(1);
+	}
+	WRITE_ONCE(uc->mismatch, mismatch);
+}
+
+/* Issue a single start with the holding pen closed. A failed reset must
+ * not lead to an online attempt or an automatic second pulse.
+ */
+static int ultra_start(u64 mpidr)
+{
+	int cpu = get_logical_index(mpidr);
+
+	return cpu >= 0 && cpu < ARRAY_SIZE(ultra_cpus) && ultra_cpus[cpu].jumped ? 0 : -EIO;
+}
+
+static const struct spin_table_power_ops ultra_hold_ops = {
+	.cpu_stop = ultra_stop,
+	.cpu_retain = ultra_retain,
+	.cpu_on = ultra_start,
+	.cpu_hold = t6050_sleep_cpu_prepare,
+	.cpu_restore = ultra_restore,
+};
+
+static bool ultra_powered(u32 ps)
+{
+	return FIELD_GET(PS_ACTUAL, ps) == 0xf && !(ps & (PS_DEV_DISABLE | PS_BUSY));
+}
+
+/* Bit 5 latches completion independently of the target and pending
+ * bits. Accept only the two observed on states. Do not acknowledge
+ * an interrupt merely to compare a state word.
+ */
+static bool ultra_request_on(u32 request)
+{
+	return (request & ~BIT(5)) == CLUSTER_ON;
+}
+
+static bool ultra_vectors_ok(struct ultra_cluster *cl)
+{
+	unsigned int cpu;
+
+	if (!ultra_request_on(readl(ultra.cluster[cl->die] + cl->local * 4)))
+		return false;
+	for_each_cpu(cpu, &cl->rt.cpus)
+		if (readq(ultra_cpus[cpu].vector) != ultra_cpus[cpu].saved) {
+			return false;
+		}
+	return true;
+}
+
+/*
+ * Under AUTO_ENABLE the hardware gates a running PMP's core and SRAM each time it idles, and
+ * raises them again on its own: requested on is all their words can say.
+ */
+static bool ultra_pmp_word_on(u32 ps, bool runs)
+{
+	if (runs && (ps & PS_AUTO_ENABLE))
+		return FIELD_GET(PS_TARGET, ps) == 0xf && !(ps & (PS_DEV_DISABLE | PS_RESET));
+	return ultra_powered(ps);
+}
+
+static bool ultra_pmp_powered(unsigned int d, bool runs)
+{
+	void __iomem *ps = ultra.display[d];
+
+	return ultra_powered(readl(ps + 0x100)) && ultra_pmp_word_on(readl(ps + 0x128), runs) &&
+	       ultra_pmp_word_on(readl(ps + 0x130), runs);
+}
+
+static bool ultra_pmp_run(unsigned int d)
+{
+	return readl(ultra.asc[d] + ASC_CPU_CONTROL) & ASC_CPU_CONTROL_RUN;
+}
+
+/* Never started since the boot: no status and no request in its report either. */
+static bool ultra_pmp_stopped(unsigned int d)
+{
+	return ultra_pmp_powered(d, false) && !ultra_pmp_run(d) &&
+	       !readq(ultra.ptd[d] + M5_PTD_READ(1)) &&
+	       !readq(ultra.ptd[d] + M5_PTD_READ(0x1e0));
+}
+
+/* Before a sleep: the PMP is stopped, or runs with a driver that will stop it. */
+static bool ultra_pmp_sleeps(unsigned int d)
+{
+	return ultra_pmp_stopped(d) ||
+	       (ultra_pmp_powered(d, true) && ultra_pmp_run(d) &&
+		!sleep_node_takes_deep(ultra.pmp_np[d]));
+}
+
+/*
+ * What a PMP has to be during the entry. One that runs is stopped at the last step, past
+ * every refusal, since only a real sleep restarts it. Until then it must hold no request:
+ * its driver withdrew them, and the clusters go off under it. A stopped PMP leaves its last
+ * status word in the report.
+ */
+static bool ultra_pmp_entry_ok(bool taken, bool stopped, bool powered, bool run, u64 status,
+			       u64 request)
+{
+	if (!powered || request)
+		return false;
+	return taken ? run != stopped : !run && !status;
+}
+
+static bool ultra_pmp_ready(unsigned int d)
+{
+	struct apple_sleep_coproc *c = ultra.pmp[d];
+
+	return ultra_pmp_powered(d, c) &&
+	       ultra_pmp_entry_ok(!!c, c && c->stopped, true, ultra_pmp_run(d),
+				  readq(ultra.ptd[d] + M5_PTD_READ(1)),
+				  readq(ultra.ptd[d] + M5_PTD_READ(0x1e0)));
+}
+
+/*
+ * After the wake its core and SRAM have been off, and its driver starts it later. They stay
+ * on until then: their power domains set AUTO_ENABLE again as they resume.
+ */
+static bool __maybe_unused ultra_pmp_returned(unsigned int d)
+{
+	return ultra.pmp[d] ? ultra_pmp_powered(d, false) && !ultra_pmp_run(d) :
+			      ultra_pmp_stopped(d);
+}
+
+/* Device PM is done: every running PMP must have left its stop with the sleep driver. */
+static int ultra_pmp_prepare(void)
+{
+	unsigned int d, i;
+
+	/* Suspend-to-idle leaves them running. */
+	if (!ultra.active)
+		return 0;
+	guard(mutex)(&apple_sleep_coprocs_lock);
+	for (d = 0; d < 2; d++) {
+		ultra.pmp[d] = NULL;
+		ultra.pmp_ret[d] = 0;
+		if (ultra_pmp_stopped(d))
+			continue;
+		for (i = 0; ultra.pmp_np[d] && i < SLEEP_COPROCS; i++) {
+			struct apple_sleep_coproc *c = &apple_sleep_coprocs[i];
+
+			if (c->dev && c->dev->of_node == ultra.pmp_np[d] && c->ready &&
+			    !c->stopped && c->last_stop && c->asc)
+				ultra.pmp[d] = c;
+		}
+		if (!ultra.pmp[d] || !ultra_pmp_ready(d)) {
+			dev_err(ultra.s->dev, "die %u's PMP isn't ready for the sleep\n", d);
+			return -EBUSY;
+		}
+	}
+	return 0;
+}
+
+/*
+ * The last stops, as on a single die: after ANS, before the SMC hears of the sleep. A PMP
+ * told to idle can't carry on whatever it answered, so the sleep goes on.
+ */
+static void ultra_pmp_stop(void)
+{
+	unsigned int d;
+
+	for (d = 0; d < 2; d++) {
+		struct apple_sleep_coproc *c = ultra.pmp[d];
+
+		if (!c || c->stopped)
+			continue;
+		ultra.pmp_ret[d] = c->last_stop(c->data);
+		apple_sleep_coproc_run_off(c);
+	}
+	dsb(sy);
+}
+
+static void ultra_pmp_end(void)
+{
+	unsigned int d;
+
+	for (d = 0; d < 2; d++) {
+		if (ultra.pmp[d] && ultra.pmp_ret[d])
+			dev_warn(ultra.s->dev, "die %u's PMP didn't idle before the sleep: %d\n",
+				 d, ultra.pmp_ret[d]);
+		ultra.pmp[d] = NULL;
+	}
+}
+
+static bool ultra_unmanaged(struct ultra_cluster *cl)
+{
+	return ultra_pmp_ready(cl->die);
+}
+
+static bool ultra_ane_idle(struct ultra_cluster *cl)
+{
+	return cl->local != 2 ||
+	       (!(readl(cl->ane) & (PS_TARGET | PS_ACTUAL | PS_BUSY)) &&
+		(readl(cl->sw) & BIT(30)));
+}
+
+static int ultra_inspect(struct apple_sleep *s, struct ultra_cluster *cl, unsigned int id)
+{
+	unsigned int cpu, i, d = id / 3, c = id % 3;
+	u64 base = 0x210000000ULL + ((u64)d << 38) + (c << 24);
+	void __iomem *bank = ultra.cluster[d];
+
+	if (num_online_cpus() != ARRAY_SIZE(ultra_cpus) || !ultra_request_on(readl(bank + 4 * c)) || cl->failed)
+		return -EBUSY;
+	cl->id = id;
+	cl->die = d;
+	cl->local = c;
+	cl->first = id * 6;
+	if (!cl->rt.acc_dvfs)
+		cl->rt.acc_dvfs = devm_ioremap(s->dev, base + 0xe20000, 0x1000);
+	if (!cl->cpm)
+		cl->cpm = devm_ioremap(s->dev, base + 0xe40000, 0xc020);
+	if (!cl->ane)
+		cl->ane = devm_ioremap(s->dev, 0x2809003a8ULL + ((u64)d << 38), 4);
+	if (!cl->sw)
+		cl->sw = devm_ioremap(s->dev, 0x280921600ULL + ((u64)d << 38), 4);
+	if (!cl->rt.acc_dvfs || !cl->cpm || !cl->ane || !cl->sw)
+		return -ENOMEM;
+	for (i = 0; i < 6; i++) {
+		struct ultra_cpu *uc;
+		void __iomem *slot;
+		u64 mpidr, vector;
+
+		cpu = cl->first + i;
+		if (!cpu)
+			continue;
+		uc = &ultra_cpus[cpu];
+		mpidr = cpu_logical_map(cpu);
+		if (mpidr != (c == 2 ? 0x10000 : 0x40000) + (d << 12) + (c << 8) + i ||
+		    t6050_cluster_id(s, mpidr) != id ||
+		    sleep_cpu_start_bit(s, mpidr) != BIT(6 * c + i))
+			return -EINVAL;
+		if (!uc->vector)
+			uc->vector = devm_ioremap(s->dev, base + 0x50000 + i * 0x100000,
+						  cpu == 18 ? 0x9008 : 0x108);
+		slot = sleep_cpu_slot_map(cpu);
+		if (!slot || !uc->vector)
+			return -ENOMEM;
+		vector = readq(uc->vector);
+		uc->flag = sleep_cpu_slot_read(slot, 8);
+		if (!uc->flag || sleep_cpu_slot_read(slot, 0) != mpidr ||
+		    !sleep_cpu_slot_read(slot, 16) || !(vector & GENMASK_ULL(47, 12)) ||
+		    vector == U64_MAX || (cl->checked && vector != uc->saved))
+			return -EINVAL;
+		uc->saved = vector;
+		cpumask_set_cpu(cpu, &cl->rt.cpus);
+	}
+	cl->checked = true;
+	cl->verified_online = true;
+	if (!id)
+		return 0;
+	dev_dbg(s->dev, "inspect cl%u seq %x gate %x ane %x sw %x unmanaged %d dvfs %llx cpm %llx/%llx/%llx flag %llu\n",
+		 id, readl(bank + 20 + c * 4), readl(ultra.gate[d] + 0x120 + 8 * c),
+		 readl(cl->ane), readl(cl->sw), ultra_unmanaged(cl),
+		 readq(cl->rt.acc_dvfs + T6050_ACC_DVFS_CMD), readq(cl->cpm + 0x40f8),
+		 readq(cl->cpm + 0x4180), readq(cl->cpm + 0x41b0), ultra_cpus[cl->first].flag);
+	return 0;
+}
+
+/* Check the Studio's live programming, excluding the two running counters. */
+static void ultra_read_cpm(struct ultra_cluster *cl, u64 *v)
+{
+	unsigned int i;
+
+	for (i = 0; i < 12; i++)
+		v[i] = readq(cl->cpm + 0x4008 + 16 * i);
+	v[12] = readq(cl->cpm + 0x40f8);
+	for (i = 0; i < 8; i++)
+		v[13 + i] = readq(cl->cpm + 0x4180 + 8 * i);
+}
+
+static bool ultra_stopped(struct ultra_cluster *cl)
+{
+	unsigned int i, c = cl->local, d = cl->die;
+	void __iomem *bank = sleep_cpu_bank(ultra.s, cpu_logical_map(cl->first));
+	u32 stopped, mask = 0;
+
+	for (i = 0; i < 6; i++) {
+		unsigned int cpu = cl->first + i;
+		u32 ps;
+
+		if (!cpumask_test_cpu(cpu, &cl->targets))
+			continue;
+		mask |= BIT(6 * c + i);
+		if (smp_load_acquire(&ultra_cpus[cpu].returned)) {
+			return false;
+		}
+		if (!spin_table_cpu_tracked_off(cpu)) {
+			return false;
+		}
+		ps = readl(ultra.display[d] + (6 * c + i) * 8);
+
+		if (ps & (PS_ACTUAL | PS_BUSY)) {
+			return false;
+		}
+		if (!(readl(ultra.gate[d] + (6 * c + i) * 16) & PWRGATE_ON)) {
+			return false;
+		}
+	}
+	stopped = readl(bank + CPU_START_STOP);
+	return (stopped & mask) == mask;
+}
+
+static bool ultra_seq_done(u32 value, u32 expected)
+{
+	/* The program writes only the sequencer fields. Keep the raw
+	 * status for comparison including independent status bits.
+	 */
+	return (value & 0x1d11bU) == expected;
+}
+
+static int ultra_lower(struct ultra_cluster *cl)
+{
+	unsigned int c = cl->local, d = cl->die;
+	void __iomem *req = ultra.cluster[d] + 4 * c, *seq = req + 20;
+	void __iomem *gate = ultra.gate[d] + 0x120 + 8 * c;
+	void __iomem *dvfs = cl->rt.acc_dvfs + T6050_ACC_DVFS_CMD;
+	u32 expected = c == 2 ? T6050_EARLY_SEQ2_DONE : T6050_EARLY_SEQ1_DONE;
+	int ret;
+
+	if (!cl->id || !ultra_unmanaged(cl) || !ultra_ane_idle(cl) || !ultra_stopped(cl) ||
+	    !ultra_vectors_ok(cl))
+		return -EBUSY;
+	cl->cmd = readq(dvfs);
+	if (cl->cmd & (T6050_ACC_DVFS_BUSY | T6050_ACC_DVFS_APSC_BUSY |
+		       T6050_ACC_DVFS_APSC_OFF) || !(cl->cmd & T6050_ACC_DVFS_PS1))
+		return -EBUSY;
+	ultra_read_cpm(cl, cl->before);
+	cl->quiesced = true;
+	cl->rt.saved_dvfs_ps = 0;
+	ret = t6050_cluster_dvfs_quiesce(&cl->rt);
+	cl->quiet = readq(dvfs);
+	if (ret || cl->stage == 2)
+		return ret;
+	if (!ultra_ane_idle(cl) || !ultra_stopped(cl) ||
+	    !(cl->quiet & T6050_ACC_DVFS_APSC_OFF) || !ultra_request_on(readl(req)))
+		return -EBUSY;
+	cl->gate = readl(gate);
+	writel(cl->gate | PWRGATE_ON, gate);
+	cl->dropped = true;
+	writel(readl(req) & ~CLUSTER_ON, req);
+	ret = readl_poll_timeout_atomic(seq, cl->down, ultra_seq_done(cl->down, expected), 1, 10000);
+	cl->down_req = readl(req);
+	if (!ret)
+		ret = readl_poll_timeout_atomic(req, cl->down_req,
+				!(cl->down_req & (CLUSTER_PENDING | CLUSTER_ON)), 1, 10000);
+	return ret;
+}
+
+static int ultra_raise(struct ultra_cluster *cl)
+{
+	unsigned int c = cl->local, d = cl->die, i;
+	void __iomem *req = ultra.cluster[d] + 4 * c, *seq = req + 20;
+	void __iomem *gate = ultra.gate[d] + 0x120 + 8 * c;
+	void __iomem *dvfs = cl->rt.acc_dvfs + T6050_ACC_DVFS_CMD;
+	u64 after[21];
+	int ret = 0, up;
+
+	if (!cl->quiesced)
+		return 0;
+	if (!cl->dropped)
+		goto resume;
+	writel(readl(req) | CLUSTER_ON, req);
+	up = readl_poll_timeout_atomic(req, cl->up_req,
+			ultra_request_on(cl->up_req), 1, 10000);
+	if (!up)
+		up = readl_poll_timeout_atomic(seq, cl->up,
+				ultra_seq_done(cl->up, T6050_CLUSTER_SEQ_ON_DONE),
+				1, 10000);
+	if (up) {
+		return -ETIMEDOUT;
+	}
+	writel(cl->gate, gate);
+	up = readq_poll_timeout_atomic(dvfs, cl->boot_cmd,
+			!(cl->boot_cmd & (T6050_ACC_DVFS_BUSY | T6050_ACC_DVFS_APSC_BUSY)),
+			1, T6050_ACC_DVFS_TIMEOUT_US);
+	if (up || (cl->boot_cmd & T6050_ACC_DVFS_APSC_OFF))
+		return -EIO;
+	ultra_read_cpm(cl, after);
+	cl->cpm_changed = 0;
+	for (i = 0; i < ARRAY_SIZE(cl->before); i++)
+		if (cl->before[i] != after[i])
+			cl->cpm_changed |= BIT(i);
+	if (cl->cpm_changed || !ultra_vectors_ok(cl))
+		ret = -EIO;
+resume:
+	up = t6050_cluster_dvfs_resume(&cl->rt);
+	cl->resumed = readq(dvfs);
+	if (up || ((cl->cmd ^ cl->resumed) &
+		   (T6050_ACC_DVFS_PS1 | T6050_ACC_DVFS_APSC_OFF)))
+		return -EIO;
+	return ret;
+}
+
+static void ultra_record_err(int *dst, int err)
+{
+	if (err && (!*dst || (*dst == -EBUSY && err != -EBUSY)))
+		*dst = err;
+}
+
+static bool ultra_cpu_stop_pending_with(unsigned int cpu,
+					bool (*held)(unsigned int),
+					bool (*tracked_off)(unsigned int))
+{
+	if (held(cpu))
+		return true;
+	/* Pairs with smp_mb__before_atomic() between set(off) and clear(held). */
+	smp_rmb();
+	return tracked_off(cpu);
+}
+
+static bool ultra_prune_targets_with(struct cpumask *targets,
+				     bool (*held)(unsigned int),
+				     bool (*tracked_off)(unsigned int))
+{
+	unsigned int cpu;
+	bool any = false;
+
+	for_each_cpu(cpu, targets) {
+		if (ultra_cpu_stop_pending_with(cpu, held, tracked_off))
+			any = true;
+		else
+			cpumask_clear_cpu(cpu, targets);
+	}
+	return any;
+}
+
+/*
+ * Wait for a target CPU still in spin_table_cpus_held after a stop timeout to
+ * finish either stopping (spin_table_cpus_off set) or exiting hold back to the
+ * park (both clear). Returns 1 if tracked off, 0 if cleanly parked, or -EIO if
+ * still held after @max_polls.
+ */
+static int ultra_wait_cpu_off(unsigned int cpu, bool (*held)(unsigned int),
+			      bool (*tracked_off)(unsigned int),
+			      unsigned int max_polls, void (*wait)(void))
+{
+	unsigned int i;
+	bool is_held;
+
+	if (tracked_off(cpu))
+		return 1;
+	is_held = held(cpu);
+	for (i = 0; i < max_polls && is_held; i++) {
+		wait();
+		is_held = held(cpu);
+	}
+	/* Pairs with smp_mb__before_atomic() between set(off) and clear(held). */
+	smp_rmb();
+	if (tracked_off(cpu))
+		return 1;
+	return is_held ? -EIO : 0;
+}
+
+static void ultra_restart_wait_10us(void)
+{
+	udelay(10);
+}
+
+static int ultra_restart(struct ultra_cluster *cl)
+{
+	unsigned int cpu, retained = 0, reset = 0, missing = 0;
+	int ret = 0;
+
+	if (cpumask_empty(&cl->targets)) {
+		cl->retained = 0;
+		cl->reset = 0;
+		return 0;
+	}
+	if (!ultra_vectors_ok(cl)) {
+		cl->retained = 0;
+		cl->reset = 0;
+		return -EIO;
+	}
+	for_each_cpu(cpu, &cl->targets) {
+		struct ultra_cpu *uc = &ultra_cpus[cpu];
+		void __iomem *slot = sleep_cpu_slot[cpu];
+		u64 id = cpu_logical_map(cpu), flag;
+		unsigned int us;
+		bool sent = false;
+		int state;
+
+		state = ultra_wait_cpu_off(cpu, spin_table_cpu_held,
+					   spin_table_cpu_tracked_off,
+					   10000, ultra_restart_wait_10us);
+		if (state <= 0) {
+			if (state < 0)
+				ultra_record_err(&ret, state);
+			continue;
+		}
+		/* A late retainer can publish down during the held-to-off
+		 * poll. Only the full group's acknowledgement proves the
+		 * settle interval has already elapsed for this CPU.
+		 */
+		if (!cl->stop_settled) {
+			for (us = 0; us < T6050_EARLY_CPUS_US &&
+			     !smp_load_acquire(&uc->down); us++)
+				udelay(1);
+			udelay(T6050_EARLY_SETTLE_US);
+		}
+		flag = sleep_cpu_slot_read(slot, 8);
+		if (flag == uc->flag && sleep_cpu_slot_read(slot, 16)) {
+			sleep_cpu_start_request(ultra.s, id);
+			readl(sleep_cpu_bank(ultra.s, id) + CPU_START_CLUSTER(cl->local));
+			smp_store_release(&uc->start_sent, true);
+		}
+		for (us = 0; us < 100000; us += 10) {
+			if (!sent && smp_load_acquire(&uc->ipi_ready)) {
+				u64 dest = (MPIDR_AFFINITY_LEVEL(id, 1) << 16) |
+					   MPIDR_AFFINITY_LEVEL(id, 0);
+
+				write_sysreg_s(dest, sys_reg(3, 5, 15, 0, 1));
+				isb();
+				sent = true;
+			}
+			flag = sleep_cpu_slot_read(slot, 8);
+			if (flag == uc->flag + 2 || !spin_table_cpu_tracked_off(cpu))
+				break;
+			udelay(10);
+		}
+		if (!spin_table_cpu_tracked_off(cpu)) {
+			smp_rmb();
+			if (flag == uc->flag && READ_ONCE(uc->returned) && !READ_ONCE(uc->mismatch)) {
+				if (!sent || !READ_ONCE(uc->ipi_seen))
+					missing |= BIT(cpu - cl->first);
+				retained++;
+				continue;
+			}
+		} else if (flag == uc->flag + 2 && !READ_ONCE(uc->returned)) {
+			uc->jumped = true;
+			reset++;
+			continue;
+		}
+		ultra_record_err(&ret, -EIO);
+	}
+	cl->retained = retained;
+	cl->reset = reset;
+	return ret ?: (missing ? -ENXIO : 0);
+}
+
+/* Exclude concurrent broadcast maintenance and cluster MMIO through
+ * the entire interval, including final WFI and first start. No printk
+ * from this interval. The six parked CPUs are outside stop_machine.
+ */
+static int ultra_stop_group(struct ultra_cluster *cl)
+{
+	struct apple_sleep *s = ultra.s;
+	unsigned int id = cl->id, us, want = cpumask_weight(&cl->targets);
+	atomic_t *count;
+	int ret;
+
+	count = &s->region->cpus_down[id];
+	atomic_set(count, 0);
+	cl->failed = true;
+	cl->verified_online = false;
+	cl->quiesced = false;
+	cl->dropped = false;
+	cl->stop_settled = false;
+	ret = spin_table_power_off_cpus(&cl->targets);
+	if (ret) {
+		if (ret == -EBUSY || ret == -EOPNOTSUPP)
+			cpumask_clear(&cl->targets);
+		else
+			ultra_prune_targets_with(&cl->targets, spin_table_cpu_held,
+						 spin_table_cpu_tracked_off);
+		return ret;
+	}
+	for (us = 0; us < T6050_EARLY_CPUS_US && atomic_read(count) != want; us++)
+		udelay(1);
+	cl->stop_settled = atomic_read(count) == want;
+	udelay(T6050_EARLY_SETTLE_US);
+	if (!cl->stop_settled || !ultra_stopped(cl))
+		return -EBUSY;
+	return cl->stage >= 2 ? ultra_lower(cl) : 0;
+}
+
+/* The control CPU never leaves die 0 cluster 0. Bring up every
+ * requested complex before touching its siblings' startup registers.
+ */
+struct ultra_plan {
+	unsigned int count;
+	unsigned int order[5];
+	u32 idle, awake, confirmed;
+	bool siblings;
+	u64 deep_before, deep_stopped;
+};
+
+/* The hotplug freeze spans the PM core's idle loop. No hotplug lock
+ * or interrupt mask may be held across that loop. */
+static struct ultra_plan ultra_asleep;
+static ktime_t ultra_off_at;
+
+static bool ultra_down_pair(unsigned int local, u32 req, u32 seq)
+{
+	return local < 3 && !(req & ~BIT(5)) &&
+	       ultra_seq_done(seq, local == 2 ? T6050_EARLY_SEQ2_DONE : T6050_EARLY_SEQ1_DONE);
+}
+
+/* Only these PMGR status words are sampled. No command or ACK registers. */
+enum ultra_page { ULTRA_PERIPH, ULTRA_AUSS, ULTRA_MEDIA, ULTRA_PAGES };
+
+static const struct {
+	u16 gate, power;
+	u8 page;
+} ultra_words[] = {
+	{ 0x1e38, 0x248, ULTRA_AUSS },
+	{ 0xb00, 0x3a0 }, { 0xb80, 0x3a0 }, { 0xc00, 0x3a0 },
+	{ 0xc80, 0x3a0 }, { 0xd00, 0x3a0 }, { 0xd80, 0x3a0 },
+	{ 0xf80 }, { 0x1000 },
+	/* PHY gates track the PHY words, not the PCIe controllers. */
+	{ 0x1280, 0x268 }, { 0x1300, 0x270 }, { 0x1400, 0x278 }, { 0x1380, 0x280 },
+	{ 0x1480, 0x3a8 }, { 0x1600, 0x3a8 }, { 0x1500, 0x3a8 }, { 0x1580, 0x3a8 },
+	{ 0x1e00, 0x1d8, ULTRA_MEDIA }, { 0x1e80, 0x1c0, ULTRA_MEDIA },
+	{ 0x2180, 0x1f0, ULTRA_MEDIA }, { 0x2480, 0x1c8, ULTRA_MEDIA },
+	{ 0x2580, 0x1f8, ULTRA_MEDIA },
+};
+
+/* PMGR power states only. Never access the AOP itself while suspended. */
+static const u16 ultra_aop_offsets[] = { 0x4000, 0x4008, 0x4010, 0x4080, 0x40b0, 0x40b8 };
+
+/* Status only. Read each display wait word before dropping the bank. */
+static const u16 ultra_disp_status[] = {
+	0x438, 0x5b8, 0x638, 0x6b8, 0x738, 0x7b8, 0x838,
+	0x8b8, 0xa38, 0xab8, 0xb38, 0xbb8, 0xc38, 0xcb8,
+	0xd38, 0xeb8, 0xf38, 0xfb8, 0x1038, 0x10b8, 0x1138,
+	0x11b8, 0x1338, 0x13b8, 0x1438, 0x14b8, 0x1538, 0x15b8,
+};
+
+static u32 ultra_disp_open(unsigned int d)
+{
+	u32 open = 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ultra_disp_status); i++) {
+		if (!(readl(ultra.gate[d] + ultra_disp_status[i]) & BIT(30)))
+			open |= BIT(i);
+	}
+	return open;
+}
+
+static bool ultra_status_on(unsigned int d)
+{
+	return (readl(ultra.display[d] + 0x100) & (PS_ACTUAL | PS_BUSY)) == PS_ACTUAL;
+}
+
+struct ultra_snapshot {
+	u32 cpu30, cpu34, sio, sio_cpu;
+	bool extended;
+	u32 aop[ARRAY_SIZE(ultra_aop_offsets)], mcps_after;
+	u32 gates[ARRAY_SIZE(ultra_words)], power[ARRAY_SIZE(ultra_words)];
+	u32 valid;
+	u32 req[5], seq[5], rails[6], floor[5], status[5];
+	u32 channels, idle, mcps;
+	u32 honoured[5], stop, stop_status, extra;
+	/* A running PMP changes its vote whenever it likes. */
+	bool pmp;
+};
+
+/* Before committing to the sleep engine, reject an unknown starting
+ * profile or a pending vote. The PMP must stay masked throughout.
+ */
+static bool ultra_pmc_idle(const struct ultra_snapshot *p, unsigned int d)
+{
+	unsigned int i;
+
+	if (d > 1 || p->idle != 0xf || p->channels || p->stop ||
+	    (p->stop_status & 0x80000001) != 0x80000001 || p->extra ||
+	    p->rails[4] || p->rails[5] != 0xb)
+		return false;
+	for (i = 0; i < 4; i++)
+		if (p->rails[i] != (!d && i < 2 ? 0xa : 0))
+			return false;
+	/* The stopped PMP can leave its boot vote behind, and a running
+	 * one any vote. The rail masks above must exclude it even when
+	 * the vote is zero.
+	 */
+	if (p->floor[0] && p->floor[0] != 0x15 && !p->pmp)
+		return false;
+	for (i = 0; i < ARRAY_SIZE(p->floor); i++)
+		if (p->status[i] || p->honoured[i] || (i && p->floor[i]))
+			return false;
+	return true;
+}
+
+static struct ultra_snapshot ultra_offline[2][2];
+static bool ultra_captured[2];
+
+static int ultra_page_read(unsigned int d, unsigned int page, struct ultra_snapshot *snap,
+			   bool trace)
+{
+	void __iomem *gates[] = { ultra.sw[d], ultra.gate[d], ultra.media_sw[d] };
+	void __iomem *ps[] = { ultra.periph[d], ultra.display[d], ultra.memory[d] };
+	void __iomem *pms = page == ULTRA_MEDIA ? ultra.memory[d] : ultra.display[d];
+	unsigned int n;
+
+	if ((readl(pms + 0x100) & (PS_ACTUAL | PS_BUSY)) != PS_ACTUAL)
+		return -EBUSY;
+	for (n = 0; n < ARRAY_SIZE(ultra_words); n++) {
+		/* Start with the ANE word already checked by the CPU path. */
+		unsigned int i = (n + 14) % ARRAY_SIZE(ultra_words);
+
+		if (ultra_words[i].page != page)
+			continue;
+		snap->gates[i] = readl(gates[page] + ultra_words[i].gate);
+		if (ultra_words[i].power)
+			snap->power[i] = readl(ps[page] + ultra_words[i].power);
+		snap->valid |= BIT(i);
+	}
+	return 0;
+}
+
+static u32 ultra_open(const struct ultra_snapshot *p)
+{
+	unsigned int i;
+	u32 open = 0;
+
+	for (i = 0; i < ARRAY_SIZE(ultra_words); i++)
+		if (!(p->valid & BIT(i)) || !(p->gates[i] & BIT(30)))
+			open |= BIT(i);
+	return open;
+}
+
+static void ultra_capture_pmc(unsigned int die, struct ultra_snapshot *snap)
+{
+	static const u16 rails[] = { 0x2000, 0x2004, 0x2008, 0x200c, 0x2020, 0x2028 };
+	void __iomem *pmc = ultra.pmc[die];
+	unsigned int i;
+
+	snap->pmp = ultra.pmp[die];
+	snap->channels = readl(pmc + T6050_PMC_CHANNELS);
+	snap->idle = readl(pmc + T6050_PMC_CHANNEL_IDLE);
+	if (ultra.audit_pages != 2 * ULTRA_PAGES)
+		return;
+	for (i = 0; i < ARRAY_SIZE(snap->honoured); i++)
+		snap->honoured[i] = readl(pmc + 4 * i);
+	snap->stop = readl(pmc + 0x14c);
+	snap->stop_status = readl(pmc + 0x150);
+	snap->extra = readl(pmc + 0x2024);
+	for (i = 0; i < ARRAY_SIZE(rails); i++)
+		snap->rails[i] = readl(pmc + rails[i]);
+	for (i = 0; i < ARRAY_SIZE(snap->floor); i++) {
+		void __iomem *vote = ultra.voters[die] + i * M5_PMC_STRIDE;
+
+		snap->floor[i] = readl(vote);
+		snap->status[i] = readl(vote + 4);
+	}
+}
+
+static void ultra_capture(unsigned int die, struct ultra_snapshot *snap)
+{
+	unsigned int i;
+
+	*snap = (struct ultra_snapshot){};
+	for (i = 0; i < ULTRA_PAGES; i++)
+		if (die * ULTRA_PAGES + i < ultra.audit_pages)
+			ultra_page_read(die, i, snap, false);
+	snap->mcps = readl(ultra.mcps[die]);
+	if (ultra.audit_banks == 2 && ultra_status_on(die)) {
+		snap->cpu30 = readl(ultra.cpu_status[die]);
+		snap->cpu34 = readl(ultra.cpu_status[die] + 4);
+		snap->sio = readl(ultra.periph[die] + 0x290);
+		snap->sio_cpu = readl(ultra.periph[die] + 0x2a0);
+		snap->extended = true;
+	}
+	if (ultra.audit_pages == 2 * ULTRA_PAGES) {
+		for (i = 0; i < ARRAY_SIZE(ultra_aop_offsets); i++)
+			snap->aop[i] = readl(ultra.usb[die] + ultra_aop_offsets[i]);
+		snap->mcps_after = readl(ultra.mcps[die]);
+	}
+	for (i = 0; i < ARRAY_SIZE(snap->req); i++) {
+		snap->req[i] = readl(ultra.cluster[die] + 4 * i);
+		snap->seq[i] = readl(ultra.cluster[die] + 20 + 4 * i);
+	}
+	ultra_capture_pmc(die, snap);
+}
+
+static bool ultra_repeat_entry(void)
+{
+	return ultra_session_task() && ultra_session_epoch != 0;
+}
+
+/* CPU0 stays on its original cluster. Boot left sequence 104, a
+ * physical wake completed the cluster start at 100. Never accept
+ * either value as evidence of completion during a transition.
+ */
+static bool ultra_boot_sequence(u32 sequence, bool repeat)
+{
+	return sequence == (repeat ? 0x100 : 0x104);
+}
+
+static bool ultra_idle_pair(const struct ultra_snapshot *pair)
+{
+	unsigned int d;
+
+	for (d = 0; d < 2; d++) {
+		const struct ultra_snapshot *p = &pair[d];
+		/* Only the boot die has these two live gates. Recheck the
+		 * cluster requests in the same sample as the gates, after
+		 * the boot siblings stop and before releasing them again.
+		 */
+		u32 allowed = d ? 0 : BIT(7) | BIT(12);
+		unsigned int i;
+
+		if (!ultra_pmc_idle(p, d) || p->valid != GENMASK(ARRAY_SIZE(ultra_words) - 1, 0) ||
+		    (ultra_open(p) & ~allowed) ||
+		    p->req[3] || p->seq[3] != 0x1c01e ||
+		    p->req[4] || p->seq[4] != 0x1c00a ||
+		    p->mcps != (d ? 0xc : 8))
+			return false;
+		if (!d && (!ultra_request_on(p->req[0]) ||
+			   !ultra_boot_sequence(p->seq[0], ultra_repeat_entry())))
+			return false;
+		for (i = d ? 0 : 1; i < 3; i++)
+			if (!ultra_down_pair(i, p->req[i], p->seq[i]))
+				return false;
+	}
+	return true;
+}
+
+static const u16 ultra_gp_words[] = {
+	0x118, 0x148, 0x1b0, 0x258, 0x280,
+	0x140, 0x128, 0x130, 0x150, 0x158, 0x240, 0x248, 0x268, 0x270,
+};
+
+static bool ultra_gp_live(const u32 *power)
+{
+	for (int i = 0; i < 5; i++)
+		if (power[i] == U32_MAX || (power[i] & (PS_BUSY | PS_ACTUAL)) != PS_ACTUAL)
+			return false;
+	return true;
+}
+
+/* GP may be parked only at the observed idle boundary. No storage
+ * domains, shared parent, DART protections or PLL are changed here.
+ */
+struct ultra_gp_state {
+	u32 shared[3], root[3], common, park, aon, select, slice;
+};
+
+static bool ultra_gp_path_ready(const struct ultra_gp_state *gp)
+{
+	return gp->shared[0] == 0xfbc030dc && gp->shared[1] == 0x10 && gp->shared[2] == 0x10 &&
+	       gp->root[0] == 1 && gp->root[1] == 0x140 && gp->root[2] == 1 &&
+	       gp->common == 0x80300001 && gp->park == 8 && gp->aon == 0x80024 &&
+	       gp->select == 0xb44 && gp->slice == 2;
+}
+
+static bool ultra_gp_quiet(const u32 *power, const u32 *gate,
+			   const struct ultra_gp_state *gp)
+{
+	static const u32 idle[] = {
+		0x1000030f, 0x2ff, 0x2ff, 0x1000030f, 0x1000030f,
+		0x2ff, 0x2ff, 0x1000030f, 0x1000030f,
+	};
+
+	BUILD_BUG_ON(ARRAY_SIZE(ultra_gp_words) != ARRAY_SIZE(idle) + 5);
+	if (!ultra_gp_live(power) || memcmp(power + 5, idle, sizeof(idle)))
+		return false;
+	for (int i = 0; i < 5; i++)
+		if ((power[i] & (PS_TARGET | PS_AUTO_ENABLE | PS_DEV_DISABLE)) != PS_TARGET)
+			return false;
+	return gate[0] == 0xc0070300 && gate[1] == 0xc0070300 && gate[2] == 0x80070300 &&
+	       ultra_gp_path_ready(gp);
+}
+
+#ifdef CONFIG_BLOCK
+static bool ultra_ans_parent(struct device *parent)
+{
+	for (; parent; parent = parent->parent)
+		if (parent->of_node &&
+		    of_device_is_compatible(parent->of_node, "apple,t6050-nvme-ans2"))
+			return true;
+	return false;
+}
+#endif
+
+static void ultra_gp_sample(void __iomem *phy, void __iomem *top, void __iomem *rc,
+			    void __iomem *gapf, struct ultra_gp_state *gp)
+{
+	for (int i = 0; i < ARRAY_SIZE(gp->shared); i++)
+		gp->shared[i] = readl(phy + 0x20000 + 4 * i);
+	gp->park = readl(top + 0x494);
+	gp->aon = readl(top + 0x85c);
+	gp->select = readl(top + 0x828);
+	/* PHY_CMN is 0xc000 below lane 0. */
+	gp->common = readl(phy + 0x4000);
+	for (int i = 0; i < ARRAY_SIZE(gp->root); i++)
+		gp->root[i] = readl(rc + 0x50 + 4 * i);
+	gp->slice = readl(gapf + 0x980);
+}
+
+static void ultra_gp_power(u32 *power, u32 *gate)
+{
+	for (int i = 0; i < ARRAY_SIZE(ultra_gp_words); i++)
+		power[i] = readl(ultra.periph[0] + ultra_gp_words[i]);
+	for (int i = 0; i < 3; i++)
+		gate[i] = readl(ultra.sw[0] + 0x1280 + i * 0x80);
+}
+
+static bool ultra_gp_recoverable(const struct ultra_gp_state *before,
+				 const struct ultra_gp_state *after)
+{
+	return after->shared[0] == before->shared[0] && after->shared[1] == before->shared[1] &&
+	       (after->shared[2] & ~BIT(0)) == BIT(4) &&
+	       !memcmp(before->root, after->root, sizeof(before->root)) &&
+	       after->common == before->common && after->aon == before->aon &&
+	       after->select == before->select && after->slice == before->slice &&
+	       (after->park == 8 || after->park == 4);
+}
+
+/* With the root ports still in reset, status bit 0 follows demand.
+ * Compare only settled samples. The two status words change independently.
+ */
+static bool ultra_gp_idle_pair(const struct ultra_gp_state *g)
+{
+	return (g->shared[2] == 0x10 && g->park == 8) ||
+	       (g->shared[2] == 0x11 && g->park == 4);
+}
+
+struct ultra_gp_readback {
+	struct ultra_gp_state gp;
+	u32 lane[4], rc3c;
+};
+
+static void ultra_gp_readback(void __iomem *phy, void __iomem *top, void __iomem *rc,
+			      void __iomem *gapf, struct ultra_gp_readback *sample)
+{
+	ultra_gp_sample(phy, top, rc, gapf, &sample->gp);
+	sample->rc3c = readl(rc + 0x3c);
+	for (int i = 0; i < ARRAY_SIZE(sample->lane); i++)
+		sample->lane[i] = readl(phy + 0x10000 + i * 0x4000);
+}
+
+static bool ultra_gp_match(const struct ultra_gp_readback *start,
+			   const struct ultra_gp_readback *end)
+{
+	return ultra_gp_recoverable(&start->gp, &end->gp) && ultra_gp_idle_pair(&end->gp) &&
+	       start->rc3c == end->rc3c && !memcmp(start->lane, end->lane, sizeof(start->lane));
+}
+
+/* Keep power applied during GP digital reset. All four
+ * endpoints remain in reset. Recheck the control words at each step
+ * and leave the host fenced if a handshake fails.
+ */
+static bool ultra_gp_reset_ready(const struct ultra_gp_readback *p)
+{
+	if (p->gp.select != 0xb44 || p->gp.aon != 0x80024 || p->gp.park != 8 ||
+	    p->gp.shared[0] != 0xfbc030dc || p->gp.shared[1] != BIT(4) ||
+	    p->gp.shared[2] != BIT(4) || p->gp.common != 0x80300001 || p->rc3c)
+		return false;
+	for (int i = 0; i < ARRAY_SIZE(p->lane); i++)
+		if (p->lane[i] != 0x23000070)
+			return false;
+	return true;
+}
+
+static bool ultra_gp_change(void __iomem *word, u32 old, u32 new)
+{
+	u32 observed = readl(word);
+
+	if (observed != old) {
+		return false;
+	}
+	writel(new, word);
+	observed = readl(word);
+	return observed == new;
+}
+
+/* While the PHY is off only the PMGR and switch status pages
+ * are readable. Storage can wake independently under automatic
+ * control. Its two gates therefore need not both stay closed.
+ */
+static bool ultra_gp_power_ok(const u32 *power, const u32 *gates, bool off)
+{
+	static const u32 expected[] = {
+		0xff, 0xf0003ff, 0xf0002ff, 0x2ff, 0xf0003ff,
+		0x1000030f, 0x2ff, 0x2ff, 0x1000030f, 0x1000030f,
+		0x2ff, 0x2ff, 0x1000030f, 0x1000030f,
+	};
+
+	BUILD_BUG_ON(ARRAY_SIZE(expected) != ARRAY_SIZE(ultra_gp_words));
+	for (int i = 0; i < ARRAY_SIZE(expected); i++) {
+		if (off && i == 4) {
+			if (power[i] & ~(PS_FLAGS | PS_AUTO_STATE))
+				return false;
+		} else if (power[i] != expected[i] &&
+			   !(i == 0 && power[i] == 0x2ff) &&
+			   !(expected[i] == 0x1000030f && power[i] == 0x1f0003ff)) {
+			return false;
+		}
+	}
+	for (int i = 0; i < 3; i++)
+		if (gates[i] != 0x80070300 && gates[i] != 0xc0070300)
+			return false;
+	return off || gates[2] == 0x80070300;
+}
+
+/* ANS and its storage domains and gates can drain independently.
+ * Use the live power envelope only to wait, never to authorize parking.
+ */
+static bool ultra_gp_ans_draining(const u32 *power, const u32 *gate,
+				  const struct ultra_gp_state *gp)
+{
+	return ultra_gp_power_ok(power, gate, false) && ultra_gp_path_ready(gp) &&
+	       !ultra_gp_quiet(power, gate, gp);
+}
+
+/* Pinned by the same recovery worker across pm_suspend(). The four
+ * empty bridges retain their PM references. Only the PMGR and switch
+ * pages can be touched until the saved leaf is powered again.
+ */
+static struct {
+	struct task_struct *owner;
+	void __iomem *phy, *top, *rc, *gapf;
+	struct ultra_gp_readback start;
+	u32 saved;
+	bool armed, returned;
+} ultra_gp_hold;
+
+static bool ultra_gp_is_off(u32 word, u32 gate)
+{
+	return word == 0xf000300 && gate == 0xc0070300;
+}
+
+static bool ultra_gp_boundary(const char *when)
+{
+	u32 word = readl(ultra.periph[0] + 0x280);
+	u32 gate = readl(ultra.sw[0] + 0x1380);
+
+	return ultra_gp_is_off(word, gate);
+}
+
+static int ultra_gp_cycle_leaf(void)
+{
+	void __iomem *reg = ultra.periph[0] + 0x280;
+	u32 power[ARRAY_SIZE(ultra_gp_words)], gate[3], saved, word, down, first, last;
+	bool valid;
+	int ret;
+
+	ultra_gp_power(power, gate);
+	saved = power[4];
+	if (!ultra_gp_power_ok(power, gate, false) || readl(reg) != saved)
+		return -EREMOTEIO;
+	writel((saved & ~(PS_TARGET | PS_BUSY)) | PS_FLAGS, reg);
+	ret = readl_poll_timeout_atomic(reg, word, !(word & (PS_TARGET | PS_ACTUAL | PS_BUSY)),
+					1, PS_OFF_TIMEOUT_US);
+	ultra_gp_power(power, gate);
+	down = power[4];
+	first = gate[2];
+	valid = !ret && ultra_gp_power_ok(power, gate, true);
+	if (valid) {
+		usleep_range(9000, 10000);
+		ultra_gp_power(power, gate);
+		valid = ultra_gp_power_ok(power, gate, true);
+	}
+	last = gate[2];
+	if (valid && ultra_gp_is_off(down, first) && ultra_gp_is_off(power[4], last)) {
+		ultra_gp_hold.saved = saved;
+		return 0;
+	}
+	sleep_ps_restore(reg, saved);
+	return -EREMOTEIO;
+}
+
+static bool ultra_gp_retained(const struct ultra_gp_readback *start,
+			      const struct ultra_gp_readback *now)
+{
+	const struct ultra_gp_state *a = &start->gp, *b = &now->gp;
+
+	if ((b->shared[0] & ~BIT(26)) != (a->shared[0] & ~BIT(27)) ||
+	    b->shared[1] != BIT(5) || (b->shared[2] & ~BIT(0)) ||
+	    (b->park & ~GENMASK(3, 0)) || (b->aon | BIT(2)) != a->aon ||
+	    (b->select & ~BIT(5)) != a->select ||
+	    ((b->common ^ a->common) & ~(BIT(31) | BIT(0))) ||
+	    b->slice != a->slice || memcmp(a->root, b->root, sizeof(a->root)) ||
+	    now->rc3c != start->rc3c)
+		return false;
+	for (int i = 0; i < ARRAY_SIZE(now->lane); i++)
+		if ((now->lane[i] & ~BIT(28)) != start->lane[i])
+			return false;
+	return true;
+}
+
+static int ultra_gp_leaf_check(void __iomem *phy, void __iomem *top, void __iomem *rc,
+			       void __iomem *gapf, const struct ultra_gp_readback *start)
+{
+	struct ultra_gp_readback now;
+	struct ultra_gp_state *g = &now.gp;
+	void __iomem *park = top + 0x494;
+	u32 word;
+	int ret;
+
+	for (int i = 0; i < ARRAY_SIZE(g->shared); i++)
+		g->shared[i] = readl(phy + 0x20000 + 4 * i);
+	g->park = readl(park);
+	g->aon = readl(top + 0x85c);
+	g->select = readl(top + 0x828);
+	g->common = readl(phy + 0x4000);
+	for (int i = 0; i < ARRAY_SIZE(now.lane); i++)
+		now.lane[i] = readl(phy + 0x10000 + 0x4000 * i);
+	now.rc3c = readl(rc + 0x3c);
+	for (int i = 0; i < ARRAY_SIZE(g->root); i++)
+		g->root[i] = readl(rc + 0x50 + 4 * i);
+	g->slice = readl(gapf + 0x980);
+	if (!ultra_gp_retained(start, &now))
+		return -EREMOTEIO;
+	ret = readl_poll_timeout(park, word, !(word & BIT(1)), 10, 100000);
+	if ((word & ~GENMASK(3, 0)) || (ret && !(word & BIT(0))))
+		return -EREMOTEIO;
+	if (word & BIT(0)) {
+		if (word != readl(park))
+			return -EREMOTEIO;
+		writel(word & ~BIT(0), park);
+		if (readl_poll_timeout(park, word, !(word & GENMASK(1, 0)), 10, 100000))
+			return -EREMOTEIO;
+	}
+	if (word != 8 && word != 4)
+		return -EREMOTEIO;
+	if (!(g->aon & BIT(2)) && !ultra_gp_change(top + 0x85c, g->aon, start->gp.aon))
+		return -EREMOTEIO;
+	return 0;
+}
+
+static int ultra_gp_reset_down(void __iomem *phy, void __iomem *top,
+			       const struct ultra_gp_readback *start)
+{
+	void __iomem *shared = phy + 0x20000, *ctrl = shared + 4;
+	u32 status, shared_off = start->gp.shared[0] & ~BIT(27);
+	int ret;
+
+	if (readl(top + 0x494) != 0xb || readl(top + 0x85c) != 0x80020 ||
+	    !ultra_gp_change(top + 0x828, start->gp.select, start->gp.select | BIT(5)) ||
+	    !ultra_gp_change(ctrl, BIT(4), BIT(4) | BIT(5)) ||
+	    !ultra_gp_change(ctrl, BIT(4) | BIT(5), BIT(5)))
+		return -EREMOTEIO;
+	ret = readl_poll_timeout(shared + 8, status, !(status & BIT(4)), 1, 100000);
+	if (ret || (status & ~BIT(0)) ||
+	    !ultra_gp_change(shared, start->gp.shared[0], shared_off))
+		return -EREMOTEIO;
+
+	return 0;
+}
+
+static int ultra_gp_tune(void __iomem *phy, void __iomem *top,
+			 const struct ultra_gp_readback *start, bool cycled)
+{
+	void __iomem *shared = phy + 0x20000;
+	u32 word, state, shared_off = start->gp.shared[0] & ~BIT(27);
+	int ret;
+
+	/* Only replay the shared and lane tunable bits. Never copy a
+	 * lane snapshot over requests or acknowledgements.
+	 */
+	word = readl(shared);
+	if ((word & ~BIT(26)) != shared_off ||
+	    ((word & BIT(26)) && !ultra_gp_change(shared, word, shared_off)))
+		return -EREMOTEIO;
+	for (int i = 0; i < ARRAY_SIZE(start->lane); i++) {
+		void __iomem *lane = phy + 0x10000 + i * 0x4000;
+
+		word = readl(lane);
+		if ((word & ~BIT(28)) != start->lane[i] ||
+		    ((word & BIT(28)) && !ultra_gp_change(lane, word, word & ~BIT(28))))
+			return -EREMOTEIO;
+	}
+	ret = readl_poll_timeout(phy + 0x4000, word, word & BIT(31), 1, 100000);
+	state = readl(top + 0x494);
+	if (ret || (word | BIT(0)) != start->gp.common ||
+	    (cycled ? state != 8 && state != 4 : state != 0xb))
+		return -EREMOTEIO;
+	return 0;
+}
+
+static int ultra_gp_reset_up(void __iomem *phy, void __iomem *top,
+			     const struct ultra_gp_readback *start, bool cycled)
+{
+	void __iomem *shared = phy + 0x20000, *ctrl = shared + 4;
+	u32 word, status, state, seen = 0;
+	ktime_t end;
+	int ret;
+
+	if (readl(top + 0x85c) != start->gp.aon ||
+	    !ultra_gp_change(ctrl, BIT(5), BIT(4) | BIT(5)))
+		return -EREMOTEIO;
+	ret = readl_poll_timeout(shared + 8, status, status & BIT(4), 1, 100000);
+	if (ret || (status & ~BIT(0)) != BIT(4) ||
+	    !ultra_gp_change(ctrl, BIT(4) | BIT(5), BIT(4)))
+		return -EREMOTEIO;
+	/* Bit 0 follows port demand. The first isolated port start will
+	 * check the clock with demand present.
+	 */
+	end = ktime_add_ms(ktime_get(), 10);
+	do {
+		status = readl(shared + 8);
+		state = readl(top + 0x494);
+		if ((status & ~BIT(0)) != BIT(4) || (state & ~GENMASK(3, 2)))
+			return -EREMOTEIO;
+		seen |= BIT(status & 1);
+		cpu_relax();
+	} while (ktime_before(ktime_get(), end));
+	if ((!cycled || readl(top + 0x828) != start->gp.select) &&
+	    !ultra_gp_change(top + 0x828, start->gp.select | BIT(5), start->gp.select)) {
+		return -EREMOTEIO;
+	}
+	word = readl(phy + 0x4000);
+	if ((word | BIT(0)) != start->gp.common ||
+	    (!(word & BIT(0)) && !ultra_gp_change(phy + 0x4000, word, word | BIT(0)))) {
+		return -EREMOTEIO;
+	}
+	if (!ultra_gp_change(shared, start->gp.shared[0] & ~BIT(27), start->gp.shared[0])) {
+		return -EREMOTEIO;
+	}
+	return 0;
+}
+
+static int ultra_gp_unpark(void __iomem *phy, void __iomem *top, void __iomem *rc,
+			   void __iomem *gapf, const struct ultra_gp_readback *start)
+{
+	struct ultra_gp_readback buf[8];
+	u32 power[ARRAY_SIZE(ultra_gp_words)], gate[3];
+
+	buf[0] = *start;
+	if (ultra_gp_leaf_check(phy, top, rc, gapf, start) ||
+	    ultra_gp_tune(phy, top, &buf[0], true) ||
+	    ultra_gp_reset_up(phy, top, &buf[0], true))
+		return -EREMOTEIO;
+	ultra_gp_readback(phy, top, rc, gapf, &buf[1]);
+	ultra_gp_power(power, gate);
+	if (!ultra_gp_live(power) || !ultra_gp_power_ok(power, gate, false))
+		return -EREMOTEIO;
+	ultra_gp_readback(phy, top, rc, gapf, &buf[2]);
+	udelay(100);
+	ultra_gp_readback(phy, top, rc, gapf, &buf[3]);
+	usleep_range(900, 1000);
+	ultra_gp_readback(phy, top, rc, gapf, &buf[4]);
+	msleep(9);
+	ultra_gp_readback(phy, top, rc, gapf, &buf[5]);
+	msleep(90);
+	ultra_gp_readback(phy, top, rc, gapf, &buf[6]);
+	usleep_range(1000, 1200);
+	ultra_gp_readback(phy, top, rc, gapf, &buf[7]);
+
+	if (!ultra_gp_match(&buf[0], &buf[6]) || !ultra_gp_match(&buf[0], &buf[7]) ||
+	    buf[6].gp.park != buf[7].gp.park || gate[2] != 0x80070300)
+		return -EREMOTEIO;
+	return 0;
+}
+
+/* Also unwind an early suspend refusal. A failed link proof must not
+ * let any host driver access the PHY again in this boot.
+ */
+int apple_sleep_managed_gp_return(void __iomem *rc, bool *checked)
+{
+	u32 power[ARRAY_SIZE(ultra_gp_words)], gate[3];
+	bool valid;
+	int ret;
+
+	if (!checked || current != ultra_gp_hold.owner || rc != ultra_gp_hold.rc)
+		return -EREMOTEIO;
+	if (ultra_devices_ready) {
+		ret = ultra_gp_ready && ultra_gp_hold.armed && ultra_gp_hold.returned &&
+		      pm_resume_via_firmware() ? 0 : -EREMOTEIO;
+		*checked = !ret;
+		goto release;
+	}
+	ultra_gp_power(power, gate);
+	valid = ultra_gp_power_ok(power, gate, true) && ultra_gp_boundary("restore");
+	ret = sleep_ps_restore(ultra.periph[0] + 0x280, ultra_gp_hold.saved);
+	ultra_gp_power(power, gate);
+	if (ret || !valid || !ultra_gp_power_ok(power, gate, false))
+		ret = -EREMOTEIO;
+	else
+		ret = ultra_gp_unpark(ultra_gp_hold.phy, ultra_gp_hold.top, rc, ultra_gp_hold.gapf,
+				      &ultra_gp_hold.start);
+	*checked = !ret && ultra_gp_hold.armed && ultra_gp_hold.returned;
+release:
+	iounmap(ultra_gp_hold.gapf);
+	iounmap(ultra_gp_hold.top);
+	iounmap(ultra_gp_hold.phy);
+	memset(&ultra_gp_hold, 0, sizeof(ultra_gp_hold));
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_managed_gp_return);
+
+static int ultra_gp_park(void __iomem *phy, void __iomem *top, void __iomem *rc,
+			 void __iomem *gapf, const struct ultra_gp_state *before)
+{
+	void __iomem *aon = top + 0x85c, *park = top + 0x494;
+	struct ultra_gp_readback start;
+	u32 power[ARRAY_SIZE(ultra_gp_words)], gate[3], value;
+	int ret;
+
+	ultra_gp_readback(phy, top, rc, gapf, &start);
+	if (memcmp(&start.gp, before, sizeof(*before)) || start.rc3c == U32_MAX ||
+	    !ultra_gp_reset_ready(&start))
+		return -EAGAIN;
+	ultra_gp_power(power, gate);
+	if (!ultra_gp_power_ok(power, gate, false) || !ultra_gp_quiet(power, gate, before))
+		return -EAGAIN;
+	udelay(10);
+	if (readl(aon) != before->aon || readl(park) != 8)
+		return -EAGAIN;
+	writel(before->aon & ~BIT(2), aon);
+	if (readl(aon) != (before->aon & ~BIT(2)) || readl(park) != 8)
+		return -EREMOTEIO;
+
+	writel(8 | BIT(0), park);
+	ret = readl_poll_timeout(park, value, value & BIT(1), 10, 100000);
+	if (ret || value != 0xb || ultra_gp_reset_down(phy, top, &start) ||
+	    ultra_gp_cycle_leaf())
+		return -EREMOTEIO;
+
+	ultra_gp_hold.start = start;
+	ultra_gp_hold.phy = phy;
+	ultra_gp_hold.top = top;
+	ultra_gp_hold.rc = rc;
+	ultra_gp_hold.gapf = gapf;
+	ultra_gp_hold.owner = current;
+	return 0;
+}
+
+/* Called by the suspend owner with all downstream ports isolated. */
+int apple_sleep_managed_gp(void __iomem *rc, phys_addr_t phy_base)
+{
+	struct device_node *np;
+	struct resource res;
+	int index;
+	void __iomem *phy, *top, *gapf;
+	u32 power[ARRAY_SIZE(ultra_gp_words)], after[ARRAY_SIZE(ultra_gp_words)];
+	u32 gate[3], later[3];
+	struct ultra_gp_state gp, final;
+	unsigned int polls = 0;
+	ktime_t start;
+	int ret = -ENOMEM;
+
+	if (ultra_gp_hold.owner || !apple_sleep_managed_owner() || !ultra.pending ||
+	    !ultra.s || !rc || !ultra_status_on(0) || ultra.gated || ultra.active || ultra.down)
+		return -EBUSY;
+	np = ultra.s->dev->of_node;
+	index = of_property_match_string(np, "reg-names", "gapf");
+	if (index < 0 || of_address_to_resource(np, index, &res) ||
+	    resource_size(&res) < 0x984)
+		return -ENODEV;
+	phy = ioremap(phy_base, 0x24000);
+	top = ioremap(phy_base + 0x980000, SZ_16K);
+	gapf = ioremap(res.start, resource_size(&res));
+	if (!phy || !top || !gapf)
+		goto out;
+	start = ktime_get();
+resample:
+	ultra_gp_power(power, gate);
+	ret = -EBUSY;
+	if (!ultra_gp_live(power))
+		goto out;
+	ultra_gp_sample(phy, top, rc, gapf, &gp);
+	/* PCI and SMC locks are held. Do not flush or freeze a filesystem
+	 * here. Bound the wait, and re-read the entire hardware state after
+	 * each sleep. The normal stability and pre-write checks still apply.
+	 */
+	if (ultra_gp_ans_draining(power, gate, &gp) &&
+	    ktime_us_delta(ktime_get(), start) < 500000) {
+		polls++;
+		usleep_range(500, 1000);
+		goto resample;
+	}
+	if (polls)
+		dev_dbg(ultra.s->dev, "storage drain took %lld us (%u polls)\n",
+			ktime_us_delta(ktime_get(), start), polls);
+	ultra_gp_power(after, later);
+	ret = -EAGAIN;
+	if (memcmp(power, after, sizeof(power)))
+		goto out;
+	if (!ultra_gp_quiet(power, gate, &gp))
+		goto out;
+	ultra_gp_power(after, later);
+	if (memcmp(power, after, sizeof(power)) || memcmp(gate, later, sizeof(gate)))
+		goto out;
+	ultra_gp_sample(phy, top, rc, gapf, &final);
+	if (memcmp(&gp, &final, sizeof(gp)))
+		goto out;
+	if (ultra_session_parked) {
+		ret = -EALREADY;
+		goto out;
+	}
+	ultra_gp_power(after, later);
+	if (!ultra_gp_quiet(after, later, &final))
+		goto out;
+	ultra_session_parked = true;
+	ret = ultra_gp_park(phy, top, rc, gapf, &final);
+	if (!ret)
+		return 0; /* Mappings retained until the PHY is restored. */
+out:
+	if (gapf)
+		iounmap(gapf);
+	if (top)
+		iounmap(top);
+	if (phy)
+		iounmap(phy);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_managed_gp);
+
+/* Probe each new page separately, and emit the address index before
+ * the read. Never acknowledge a request or trigger a rendezvous.
+ */
+static bool ultra_sync_idle(unsigned int index, u32 value)
+{
+	if (value == U32_MAX || index >= 6)
+		return false;
+	/* A zero status alone cannot distinguish an idle worker from
+	 * an inaccessible window. Check its programmed slots first.
+	 */
+	if (!(index & 1))
+		return (value & 0x011f011f) == 0x01050104;
+	if (index == 3)
+		return !(value & (BIT(31) | GENMASK(27, 24)));
+	return !(value & GENMASK(1, 0));
+}
+
+static int ultra_sync_probe(unsigned int index)
+{
+	static const phys_addr_t addr[] = {
+		0x288364310ULL, 0x288364004ULL,
+		0x288f08210ULL, 0x288f08214ULL,
+		0x4288364310ULL, 0x4288364004ULL,
+	};
+	void __iomem *reg;
+	u32 v;
+
+	if (index >= ARRAY_SIZE(addr) || ultra.gated || ultra.active ||
+	    ultra.down || ultra.pending || ultra.s->entry_committed ||
+	    !cpu_online(0) || num_online_cpus() != ARRAY_SIZE(ultra_cpus))
+		return -EBUSY;
+	if (!ultra_status_on(0))
+		return -EBUSY;
+	if (!ultra_status_on(1))
+		return -EBUSY;
+	reg = ioremap(addr[index], sizeof(u32));
+	if (!reg)
+		return -ENOMEM;
+	v = readl(reg);
+	iounmap(reg);
+	if (!ultra_sync_idle(index, v))
+		return -EIO;
+	ultra_sync_seen |= BIT(index);
+	return 0;
+}
+
+/* Read the near end of the inter-die fabric first. This is an
+ * awake baseline, never an instruction to reprogram the bridges.
+ */
+static const u16 ultra_bridge_offsets[] = {
+	0x618, 0x620, 0x628, 0x638, 0x648, 0x650,
+	0x658, 0x668, 0x678, 0x680, 0x698, 0x6a0,
+};
+
+/* Cold boot leaves AFI automatic and the other links forced on.
+ * This survey is not a resume predicate. Sample only settled, fully
+ * powered links before proceeding to the peer.
+ */
+static bool ultra_bridge_awake(unsigned int index, u32 word)
+{
+	u32 mask = ~(u32)(PS_AUTO_STATE | PS_FLAGS);
+	u32 want = PS_ACTUAL | PS_TARGET;
+
+	if (index >= ARRAY_SIZE(ultra_bridge_offsets))
+		return false;
+	if (index < 4)
+		want |= PS_AUTO_ENABLE;
+	return (word & mask) == want;
+}
+
+/* Each first access gets its own request and console marker. */
+static unsigned int ultra_bridge_step;
+
+static int ultra_bridge_probe(unsigned int index)
+{
+	static const phys_addr_t pages[] = {
+		0x288360000ULL, 0x2388360000ULL, 0x6388360000ULL, 0x4288360000ULL,
+	};
+	static const u16 offsets[] = { 0x30, 0x34, 0x110 };
+	unsigned int die = index >= 2;
+	void __iomem *reg;
+	u32 value;
+	int i;
+
+	if (index != ultra_bridge_step % ARRAY_SIZE(pages) || index >= ARRAY_SIZE(pages) ||
+	    ultra.audit_banks != 2 || ultra.gated || ultra.active || ultra.down || ultra.pending ||
+	    ultra.s->entry_committed || num_online_cpus() != ARRAY_SIZE(ultra_cpus) ||
+	    !cpu_online(0))
+		return -EBUSY;
+	if (!ultra_status_on(die))
+		return -EBUSY;
+	if (index == 1 || index == 2) {
+		value = readl(ultra.memory[die] + 0x100);
+		if ((value & (PS_ACTUAL | PS_BUSY | PS_DEV_DISABLE)) != PS_ACTUAL)
+			return -EIO;
+	}
+
+	reg = ioremap(pages[index], SZ_4K);
+	if (!reg)
+		return -ENOMEM;
+	for (i = 0; i < ARRAY_SIZE(offsets); i++) {
+		value = readl(reg + offsets[i]);
+		if (value == U32_MAX || (i < 2 ? !(value & BIT(8)) : value != 0)) {
+			iounmap(reg);
+			return -EIO;
+		}
+	}
+	iounmap(reg);
+	if (!index) {
+		reg = ioremap(0x288f0c014ULL, sizeof(u32));
+		if (!reg)
+			return -ENOMEM;
+		value = readl(reg);
+		iounmap(reg);
+		if (!ultra_sync_idle(3, value))
+			return -EBUSY;
+	}
+	if (index == 1 || index == 2) {
+		for (i = 0; i < ARRAY_SIZE(ultra_bridge_offsets); i++) {
+			u16 offset = ultra_bridge_offsets[i];
+
+			value = readl(ultra.memory[die] + offset);
+			if (!ultra_bridge_awake(i, value))
+				return -EIO;
+		}
+	}
+	ultra_bridge_step = index + 1;
+	return 0;
+}
+
+/* The boot CPU has no secondary release slot. Read its reset address
+ * separately, while every cluster is on. Never put it in a stop mask.
+ */
+static bool ultra_vector_valid(u64 vector, u64 first, u64 previous)
+{
+	/* Compare only address and lock across cores. The full register,
+	 * including the upper attributes, must be stable for each CPU.
+	 */
+	return (vector & GENMASK_ULL(47, 12)) && (vector & GENMASK_ULL(11, 0)) == 1 &&
+	       (!first || !((vector ^ first) & GENMASK_ULL(47, 0))) &&
+	       (!previous || vector == previous);
+}
+
+static bool ultra_in_window(u64 start, u64 size, u64 addr, u64 len)
+{
+	return size && size <= U64_MAX - start && len && len <= size &&
+	       addr >= start && addr - start <= size - len;
+}
+
+/* The relay can sit in a reserved page of normal RAM. The image can
+ * instead share the mailbox's no-map allocation. Do not use a linear
+ * alias there or follow a branch into a different no-map range.
+ */
+static bool ultra_vector_ram(u64 addr, u64 end, u64 mailbox)
+{
+	if (!IS_ALIGNED(addr, SZ_4K) || addr >= end || end - addr < SZ_4K ||
+	    end - addr > SZ_32M || !memblock_is_region_memory(addr, SZ_4K))
+		return false;
+	if (memblock_is_map_memory(addr))
+		return memblock_is_reserved(addr) && memblock_is_reserved(addr + SZ_4K - 1);
+	return addr < mailbox && mailbox < end &&
+	       memblock_is_region_memory(addr, mailbox - addr + 1);
+}
+
+static int ultra_vector_target(u64 vector, u64 end, u64 *target)
+{
+	u64 addr = vector & GENMASK_ULL(47, 12);
+	unsigned int n;
+
+	for (n = 0; n < 3; n++) {
+		u32 *page;
+		u32 first, second;
+		u64 absolute;
+
+		if (!ultra_vector_ram(addr, end, ultra.s->mbox_pa))
+			return -ERANGE;
+		page = memremap(addr, 16, MEMREMAP_WB);
+		if (!page)
+			return -ENOMEM;
+		first = READ_ONCE(page[0]);
+		second = READ_ONCE(page[1]);
+		absolute = READ_ONCE(((u64 *)page)[1]);
+		memunmap(page);
+		if ((first & 0xfc000000) == 0x14000000) {
+			addr += sign_extend64((u64)(first & GENMASK(25, 0)) << 2, 27);
+		} else if (first == 0x58000050 && second == 0xd61f0200) {
+			addr = absolute;
+		} else {
+			if (first != 0xd2800609 || (second & 0xfc000000) != 0x14000000)
+				return -ENOEXEC;
+			*target = addr;
+			return 0;
+		}
+	}
+	return -ELOOP;
+}
+
+/* CPU0 must return through the installed boot vector exactly once per sleep. */
+static bool ultra_return_ready;
+static u64 ultra_boot_vector, ultra_boot_locked;
+static unsigned int ultra_vector_checks;
+
+static bool ultra_epoch_valid(u64 count, unsigned int epoch, bool resumed)
+{
+	return epoch < U32_MAX && count == (u64)epoch + resumed;
+}
+
+static bool __maybe_unused ultra_return_mailbox(struct aura_s2r_mailbox *m, u64 mpidr,
+					       bool via_aura)
+{
+	unsigned int epoch = ultra_session_task() ? ultra_session_epoch : 0;
+
+	return READ_ONCE(m->magic) == AURA_S2R_MAGIC && READ_ONCE(m->boot_mpidr) == mpidr &&
+	       !READ_ONCE(m->resume_pa) && ultra_epoch_valid(READ_ONCE(m->resumes), epoch, via_aura);
+}
+
+static bool __maybe_unused ultra_ans_restart_ready(unsigned int step, u32 count, u32 ctl,
+						    u32 alarm, u32 bite, u32 limit)
+{
+	return step == 3 && count < limit && ctl == 5 && alarm == limit &&
+	       bite == 60 * WDT_TICKS_PER_S;
+}
+
+#if defined(CONFIG_KEXEC_CORE) && defined(CONFIG_ARM64_CTXR_EXECMEM)
+#define ULTRA_WDT_PA 0x28836c000ULL
+#define ULTRA_ROUTE_PA 0x28833002cULL
+
+/* The boot processor enters the saved suspend frame at physical EL2.
+ * On a mismatched entry, return to the loader's recovery path.
+ */
+asm("	.pushsection .idmap.text, \"ax\"\n"
+"	.balign 4\n"
+"	.type ultra_engine_probe, %function\n"
+"ultra_engine_probe:\n"
+"	mrs x1, mpidr_el1\n"
+"	and x1, x1, #0xffffff\n"
+"	cmp x1, #0x40, lsl #12\n"
+"	b.ne 1f\n"
+"	mrs x1, sctlr_el2\n"
+"	tbnz x1, #0, 1f\n"
+"	b cpu_resume\n"
+"1:	ret\n"
+"	.size ultra_engine_probe, . - ultra_engine_probe\n"
+"ultra_resume_probe_end:\n"
+"	.popsection\n");
+extern char ultra_engine_probe[], ultra_resume_probe_end[];
+
+static bool ultra_return_check(u64 start, u64 end)
+{
+	struct device_node *np __free(device_node) =
+		of_find_compatible_node(NULL, NULL, "apple,t6050-wdt");
+	struct resource a, b;
+	u64 entry = __pa_symbol(ultra_engine_probe);
+
+	if (!np || !of_device_is_available(np) || of_address_to_resource(np, 0, &a) ||
+	    of_address_to_resource(np, 1, &b) || a.start != ULTRA_WDT_PA ||
+	    resource_size(&a) < 0x30 || b.start != ULTRA_ROUTE_PA || resource_size(&b) != 4 ||
+	    !is_kernel_in_hyp_mode() || READ_ONCE(ctxr_stay_el2) != 1 ||
+	    !ultra_in_window(start, end - start, entry, __pa_symbol(ultra_resume_probe_end) - entry))
+		return false;
+	return true;
+}
+#else
+static bool ultra_return_check(u64 start, u64 end)
+{
+	return false;
+}
+#endif
+
+static int ultra_vector_probe(void)
+{
+	struct apple_sleep *s = ultra.s;
+	static u64 saved[ARRAY_SIZE(ultra_cpus)], destination;
+	u64 sample[ARRAY_SIZE(ultra_cpus)], window[2], target = 0;
+	u64 start = __pa_symbol(__idmap_text_start), end = __pa_symbol(__idmap_text_end);
+	u64 resume = __pa_symbol(cpu_resume), pgd = __pa_symbol(idmap_pg_dir);
+	unsigned int cpu;
+	int ret;
+
+	ultra_return_ready = false;
+	ultra_boot_vector = 0;
+	if (ultra.gated || ultra.active || ultra.pending || ultra.down || s->entry_committed ||
+	    !of_chosen || of_property_present(of_chosen, "aurora,s2r-unavailable") ||
+	    of_property_read_u64_array(of_chosen, "aurora,ctxr-exec-window", window, 2) ||
+	    READ_ONCE(s->mbox->magic) != AURA_S2R_MAGIC ||
+	    READ_ONCE(s->mbox->boot_mpidr) != cpu_logical_map(0) ||
+	    READ_ONCE(s->mbox->resume_pa) || READ_ONCE(s->mbox->resumes))
+		return -EBUSY;
+	if (!ultra_in_window(window[0], window[1], start, end - start) ||
+	    !ultra_in_window(start, end - start, resume, 4) ||
+	    !ultra_in_window(window[0], window[1], pgd, PAGE_SIZE))
+		return -ERANGE;
+
+	guard(cpus_read_lock)();
+	if (num_online_cpus() != ARRAY_SIZE(ultra_cpus))
+		return -EBUSY;
+	for (cpu = 0; cpu < ARRAY_SIZE(ultra_cpus); cpu++) {
+		unsigned int d = cpu / 18, c = cpu / 6 % 3, i = cpu % 6;
+		void __iomem *reg;
+		u64 value;
+
+		if (!cpu_online(cpu) || !ultra_request_on(readl(ultra.cluster[d] + 4 * c)))
+			return -EBUSY;
+		reg = ioremap(0x210050000ULL + ((u64)d << 38) + (c << 24) + (i << 20), 8);
+		if (!reg)
+			return -ENOMEM;
+		value = readq(reg);
+		iounmap(reg);
+		if (!ultra_vector_valid(value, cpu ? sample[0] : 0, saved[cpu])) {
+			return -EIO;
+		}
+		sample[cpu] = value;
+	}
+	ret = ultra_vector_target(sample[0], window[0], &target);
+	if (ret || (destination && destination != target))
+		return ret ?: -ESTALE;
+	ultra_return_ready = ultra_return_check(start, end);
+	/* Require the locked vector itself to be the Stage 2 entry,
+	 * without relays. Never accept an address from the caller.
+	 */
+	if (ultra_return_ready && target == (sample[0] & GENMASK_ULL(47, 12))) {
+		ultra_boot_vector = target;
+		ultra_boot_locked = sample[0];
+		if (!ultra_boot_slot)
+			ultra_boot_slot = devm_ioremap(s->dev, 0x210050000ULL, 0x9008);
+		ultra_vector_checks++;
+	}
+	memcpy(saved, sample, sizeof(saved));
+	destination = target;
+	return 0;
+}
+
+/* Read only the first word of each keepalive record.
+ * These are separate from the power-state registers in the gate audit.
+ */
+static phys_addr_t ultra_table_page(unsigned int index)
+{
+	static const phys_addr_t pages[] = {
+		0x2807ec000ULL, 0x280950000ULL, 0x23807dc000ULL,
+	};
+
+	if (index >= 2 * ARRAY_SIZE(pages))
+		return 0;
+	return pages[index % ARRAY_SIZE(pages)] +
+	       ((u64)(index / ARRAY_SIZE(pages)) << 38);
+}
+
+static bool ultra_table_live(unsigned int d, bool media)
+{
+	void __iomem *base = media ? ultra.memory[d] : ultra.display[d];
+
+	return (readl(base + 0x100) & (PS_ACTUAL | PS_BUSY | PS_DEV_DISABLE)) == PS_ACTUAL;
+}
+
+static int ultra_table_probe(unsigned int index)
+{
+	const struct apple_sleep_region_table *table = &t6050_tables[index % 3];
+	phys_addr_t page = ultra_table_page(index);
+	unsigned int d = index / 3, i;
+	bool media = index % 3 == 2;
+	void __iomem *reg;
+	u32 set = 0;
+	int ret = 0;
+
+	if (!page || ultra_bridge_step != 4 || ultra.audit_banks != 2 ||
+	    ultra.gated || ultra.active || ultra.down || ultra.pending ||
+	    ultra.s->entry_committed || num_online_cpus() != ARRAY_SIZE(ultra_cpus) || !cpu_online(0) ||
+	    !ultra_table_live(d, media) || readl(ultra.mcps[d]) != 8)
+		return -EBUSY;
+	reg = ioremap(page, SZ_4K);
+	if (!reg)
+		return -ENOMEM;
+	for (i = 0; i < table->count; i++) {
+		unsigned int offset = i * table->stride;
+		u32 val;
+
+		val = readl(reg + offset);
+		if (val == U32_MAX) {
+			ret = -EIO;
+			break;
+		}
+		if (val & BIT(0))
+			set |= BIT(i);
+	}
+	iounmap(reg);
+	if (!ultra_table_live(d, media) || readl(ultra.mcps[d]) != 8)
+		ret = -EIO;
+	if (!ret)
+		ultra_table_seen |= BIT(index);
+	return ret;
+}
+
+/* Observe the loader settings without touching the write-only trigger.
+ * The surrounding masks are conditional. Capture them, never repair them.
+ */
+static bool ultra_loader_enabled(u32 word)
+{
+	return word != U32_MAX && (word & BIT(0));
+}
+
+static int ultra_loader_probe(void)
+{
+	static const u16 offsets[] = { 8, 0x3ff8, 0x3ffc, 0x7ff8, 0x7ffc };
+	unsigned int i;
+
+	if (!ultra_trigger || !ultra_wd_page || ultra_sync_seen != 0x3f ||
+	    ultra.gated || ultra.active || ultra.down || ultra.pending ||
+	    ultra.s->entry_committed || num_online_cpus() != ARRAY_SIZE(ultra_cpus) ||
+	    !ultra_status_on(0) || !ultra_status_on(1) || ultra_loader_checked)
+		return -EBUSY;
+	for (i = 0; i < ARRAY_SIZE(offsets); i++) {
+		u32 word;
+
+		word = readl(ultra_trigger + offsets[i]);
+		if (word == U32_MAX || (!i && !ultra_loader_enabled(word)))
+			return -EIO;
+	}
+	ultra_loader_checked = true;
+	return 0;
+}
+
+static int ultra_display_audit(void)
+{
+	unsigned int d = ultra.audit_banks;
+	u32 cpu30, cpu34, sio, sio_cpu, open;
+
+	if (!ultra_status_on(d) || ultra.gated || ultra.active || ultra.down)
+		return -EBUSY;
+	cpu30 = readl(ultra.cpu_status[d]);
+	cpu34 = readl(ultra.cpu_status[d] + 4);
+	sio = readl(ultra.periph[d] + 0x290);
+	sio_cpu = readl(ultra.periph[d] + 0x2a0);
+	open = ultra_disp_open(d);
+	ultra.audit_banks++;
+	return 0;
+}
+
+static void ultra_capture_offline(unsigned int phase)
+{
+	unsigned int die;
+
+	for (die = 0; die < 2; die++)
+		ultra_capture(die, &ultra_offline[phase][die]);
+	ultra_captured[phase] = true;
+}
+
+static int ultra_verify_down(struct ultra_plan *plan)
+{
+	unsigned int i;
+	u32 value;
+
+	for (i = 0; i < plan->count; i++) {
+		struct ultra_cluster *cl = &ultra_cl[plan->order[i]];
+		void __iomem *req = ultra.cluster[cl->die] + cl->local * 4;
+		void __iomem *bank = sleep_cpu_bank(ultra.s, cpu_logical_map(cl->first));
+		u32 mask = 0x3fU << (6 * cl->local);
+		u32 ps = readl(req), seq = readl(req + 20);
+
+		if (!ultra_down_pair(cl->local, ps, seq) ||
+		    (readl(bank + CPU_START_STOP) & mask) != mask ||
+		    (readl(bank + CPU_START_SYS) & mask) != mask)
+			return -EIO;
+		plan->confirmed |= BIT(cl->id);
+	}
+	value = readl(ultra_mcps);
+	udelay(200);
+	plan->idle = readl(ultra_mcps);
+	return 0;
+}
+
+/* The boot complex stays up. Only the five secondary cores are
+ * candidates for individual stop and restart, never the sequencer.
+ */
+#define ULTRA_BOOT_SIBLINGS GENMASK(5, 1)
+
+static int ultra_stop_siblings(struct ultra_plan *plan)
+{
+	struct ultra_cluster *cl = &ultra_cl[0];
+	unsigned int cpu, mask = ULTRA_BOOT_SIBLINGS;
+	u64 siq = read_sysreg_s(SYS_APL_SIQ_CFG_EL1);
+	int ret;
+
+	if (cl->failed || !cl->checked || !cl->verified_online ||
+	    cl->stage != 1 || !ultra_vectors_ok(cl) || !ultra_unmanaged(cl) ||
+	    smp_processor_id() || num_online_cpus() != 1 || !irqs_disabled())
+		return -EPERM;
+	cpumask_clear(&cl->targets);
+	for (cpu = 1; cpu < 6; cpu++)
+		if (mask & BIT(cpu))
+			cpumask_set_cpu(cpu, &cl->targets);
+	if (!cpumask_subset(&cl->targets, &cl->rt.cpus) ||
+	    cpumask_intersects(&cl->targets, cpu_online_mask))
+		return -EINVAL;
+	plan->deep_before = read_sysreg_s(SYS_APL_DEEP_SLEEP);
+	if ((plan->deep_before & DEEP_SLEEP_ENABLE) == DEEP_SLEEP_ENABLE)
+		return -EBUSY;
+	ret = ultra_stop_group(cl);
+	isb();
+	plan->deep_stopped = read_sysreg_s(SYS_APL_DEEP_SLEEP);
+	if (plan->deep_stopped != plan->deep_before)
+		ultra_record_err(&ret, -EIO);
+	if (ultra_gp_restart) {
+		u32 declined = 0;
+		u64 now = read_sysreg_s(SYS_APL_SIQ_CFG_EL1);
+
+		for_each_cpu(cpu, &cl->targets)
+			if ((READ_ONCE(ultra_cpus[cpu].route) & 3) == 3)
+				declined |= BIT(cpu);
+		if (siq != now || (siq & 3) == 3 || declined != mask)
+			ultra_record_err(&ret, -EIO);
+	}
+	if (ultra_prune_targets_with(&cl->targets, spin_table_cpu_held,
+				     spin_table_cpu_tracked_off))
+		plan->siblings = true;
+	if (cpumask_weight(&cl->targets) != hweight32(mask))
+		return ret ?: -EIO;
+	return ret;
+}
+
+/*
+ * A complete sleep leaves only the boot complex up. Restore both dies
+ * before releasing any CPU, including the boot CPU's siblings. For a
+ * partial stop unwind just the attempted requests in reverse order.
+ */
+static unsigned int ultra_wake_id(const struct ultra_plan *plan, unsigned int attempted,
+				  unsigned int index)
+{
+	if (attempted == ARRAY_SIZE(plan->order) && plan->confirmed == GENMASK(5, 1))
+		return index + 1;
+	return plan->order[attempted - 1 - index];
+}
+
+struct ultra_recover_ops {
+	int (*raise)(struct ultra_cluster *cl, void *ctx);
+	int (*restart)(struct ultra_cluster *cl, void *ctx);
+	u64 (*read_deep)(void *ctx);
+	u32 (*read_mcps)(void *ctx);
+};
+
+static int ultra_recover_plan_with(struct ultra_plan *plan, struct ultra_cluster *clusters,
+				   unsigned int attempted, int ret, int check,
+				   const struct ultra_recover_ops *ops, void *ctx)
+{
+	bool stop_hard_err = ret && ret != -EBUSY;
+	unsigned int i, raised = 0;
+	int err;
+
+	for (i = 0; i < attempted; i++) {
+		unsigned int id = ultra_wake_id(plan, attempted, i);
+		struct ultra_cluster *cl = &clusters[id];
+
+		err = ops->raise(cl, ctx);
+		if (err)
+			ultra_record_err(&ret, err);
+		else
+			raised |= BIT(id);
+	}
+	if (plan->siblings) {
+		struct ultra_cluster *cl = &clusters[0];
+
+		err = ops->restart(cl, ctx);
+		if (ops->read_deep(ctx) != plan->deep_before)
+			ultra_record_err(&check, -EIO);
+		if (err || cl->retained + cl->reset != cpumask_weight(&cl->targets))
+			ultra_record_err(&check, err ?: -EIO);
+		else if ((!check || check == -EBUSY) &&
+			 cpumask_weight(&cl->targets) == hweight32(ULTRA_BOOT_SIBLINGS))
+			cl->failed = false;
+		plan->siblings = false;
+	}
+	for (i = attempted; i > 0; i--) {
+		unsigned int id = plan->order[i - 1];
+		struct ultra_cluster *cl = &clusters[id];
+
+		if (!(raised & BIT(id)))
+			continue;
+		err = ops->restart(cl, ctx);
+		if (err) {
+			ultra_record_err(&ret, err);
+			continue;
+		}
+		if (!stop_hard_err || i < attempted)
+			cl->failed = false;
+	}
+	if (plan->count > 1) {
+		plan->awake = ops->read_mcps(ctx);
+		if ((plan->awake & GENMASK(3, 2)) != BIT(3))
+			ultra_record_err(&ret, -EIO);
+	}
+	ultra_record_err(&ret, check);
+	return ret;
+}
+
+static int ultra_raise_cb(struct ultra_cluster *cl, void *ctx)
+{
+	return ultra_raise(cl);
+}
+
+static int ultra_restart_cb(struct ultra_cluster *cl, void *ctx)
+{
+	return ultra_restart(cl);
+}
+
+static u64 ultra_read_deep_cb(void *ctx)
+{
+	isb();
+	return read_sysreg_s(SYS_APL_DEEP_SLEEP);
+}
+
+static u32 ultra_read_mcps_cb(void *ctx)
+{
+	return readl(ultra_mcps);
+}
+
+static const struct ultra_recover_ops ultra_hw_recover_ops = {
+	.raise = ultra_raise_cb,
+	.restart = ultra_restart_cb,
+	.read_deep = ultra_read_deep_cb,
+	.read_mcps = ultra_read_mcps_cb,
+};
+
+static int ultra_recover_plan(struct ultra_plan *plan, unsigned int attempted, int ret, int check)
+{
+	return ultra_recover_plan_with(plan, ultra_cl, attempted, ret, check,
+				       &ultra_hw_recover_ops, NULL);
+}
+
+static bool ultra_stack_valid(unsigned long base, unsigned long addr)
+{
+	return IS_ALIGNED(addr, 16) && addr >= base &&
+	       addr - base <= THREAD_SIZE - sizeof(struct sleep_stack_data);
+}
+
+static bool ultra_saved_mask(unsigned long mask)
+{
+	return mask == GENMASK(5, 1);
+}
+
+static int ultra_frame(unsigned long arg, unsigned int *index)
+{
+	struct apple_sleep *s = ultra.s;
+	u64 id = read_cpuid_mpidr() & MPIDR_HWID_BITMASK;
+	struct sleep_stack_data *frame;
+	unsigned int slot = 0;
+
+	if (!irqs_disabled() || smp_processor_id() || num_online_cpus() != 1 ||
+	    id != s->mbox->boot_mpidr || !ultra_saved_mask(arg) ||
+	    pm_resume_via_firmware() || pm_suspend_via_firmware() ||
+	    s->entry_committed || READ_ONCE(s->mbox->resume_pa))
+		return -EPERM;
+	for (unsigned int i = 0; i < 4; i++)
+		slot |= (id & mpidr_hash.mask & (0xffULL << MPIDR_LEVEL_SHIFT(i))) >>
+			mpidr_hash.shift_aff[i];
+	if (slot >= mpidr_hash_size())
+		return -ERANGE;
+	frame = (void *)READ_ONCE(sleep_save_stash[slot]);
+	if (!ultra_stack_valid((unsigned long)task_stack_page(current), (unsigned long)frame) ||
+	    !object_is_on_stack((void *)frame->system_regs.sp) ||
+	    !IS_ALIGNED(frame->system_regs.sp, 16))
+		return -EFAULT;
+	*index = slot;
+	return 0;
+}
+
+static int ultra_saved(unsigned long arg)
+{
+	u64 id = read_cpuid_mpidr() & MPIDR_HWID_BITMASK;
+	unsigned int cpu, held = 0, off = 0, slot;
+	int ret = ultra_frame(arg, &slot);
+
+	if (ret)
+		return ret;
+	ret = t6050_sleep_cpu_prepare(id);
+	if (ret)
+		return ret;
+	ret = spin_table_hold_parked();
+	if (ret)
+		return ret;
+	for_each_present_cpu(cpu) {
+		if (spin_table_cpu_tracked_off(cpu))
+			off++;
+		else if (READ_ONCE(per_cpu(t6050_cpu_control, cpu).changed))
+			held++;
+	}
+	spin_table_unhold_parked();
+	if (held + off != ARRAY_SIZE(ultra_cpus) ||
+	    off != 6 * hweight_long(arg) + hweight32(ULTRA_BOOT_SIBLINGS))
+		return -EIO;
+	return -ECANCELED;
+}
+
+static int ultra_context_check(struct ultra_plan *plan)
+{
+	struct apple_sleep *s = ultra.s;
+	u64 resumes = READ_ONCE(s->mbox->resumes);
+	int ret;
+
+	if (!sleep_save_stash || this_cpu_read(t6050_cpu_control.changed) ||
+	    smp_processor_id() || !ultra.context)
+		return -EBUSY;
+	this_cpu_write(ultra_restored, false);
+	ret = cpu_suspend(plan->confirmed, ultra_saved);
+	ultra_restore(cpu_logical_map(0));
+	if (ret != -ECANCELED)
+		return ret ?: -EIO;
+	if (!this_cpu_read(ultra_restored) || READ_ONCE(s->mbox->resume_pa) ||
+	    resumes != READ_ONCE(s->mbox->resumes) || !irqs_disabled())
+		return -EIO;
+	return 0;
+}
+
+/* Require the live front-port pin supply and its parent on both sides
+ * of the RTC wait. PMGR reads only, no pin or power writes.
+ */
+static bool ultra_gpio_powered(const struct ultra_snapshot *p)
+{
+	u32 mask = PS_BUSY | PS_DEV_DISABLE | PS_ACTUAL | PS_TARGET;
+
+	return p->mcps == p->mcps_after &&
+	       (p->aop[0] & mask) == (PS_ACTUAL | PS_TARGET) &&
+	       (p->aop[1] & mask) == (PS_ACTUAL | PS_TARGET);
+}
+
+/* The sequencer leaves SIO_CPU at clock gate on both dies. The
+ * boot die's automatic parent follows its child's request. No SIO
+ * or mailbox access here, just the PMGR request words.
+ */
+static bool __maybe_unused ultra_sio_restore_ok(const struct ultra_snapshot *saved,
+						unsigned int d, u32 fabric, u32 sio, u32 cpu)
+{
+	if (d > 1 || !saved->extended || !ultra_powered(fabric) || (fabric & PS_RESET) ||
+	    (saved->sio & ~PS_FLAGS) != (d ? 0x0f0000ff : 0x1f0000ff) ||
+	    (saved->sio_cpu & ~PS_FLAGS) != 0x0f0000ff)
+		return false;
+	if ((cpu & ~PS_FLAGS) != 0x0f000044 && (cpu & ~PS_FLAGS) != 0x0f0000ff)
+		return false;
+	switch (sio & ~PS_FLAGS) {
+	case 0x1400004f:
+	case 0x1f0000ff:
+		return !d;
+	case 0x0f0000ff:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Both SIO domains must be live. Die 0 can have automatic mode set. */
+static bool ultra_late_ready(const struct ultra_snapshot *pair)
+{
+	unsigned int d;
+	u32 mask = PS_BUSY | PS_DEV_DISABLE | PS_RESET | PS_ACTUAL | PS_TARGET;
+
+	if (!ultra_gpio_powered(&pair[1]))
+		return false;
+	for (d = 0; d < 2; d++) {
+		const struct ultra_snapshot *p = &pair[d];
+
+		if (!p->extended || p->mcps != p->mcps_after ||
+		    p->mcps != (d ? 0xc : 8) || p->cpu30 != BIT(8) || p->cpu34 != BIT(8) ||
+		    (p->sio & mask) != (PS_ACTUAL | PS_TARGET) ||
+		    (p->sio_cpu & mask) != (PS_ACTUAL | PS_TARGET))
+			return false;
+	}
+	return true;
+}
+
+static int ultra_transition(void *data)
+{
+	struct ultra_plan *plan = data;
+	unsigned int i, attempted = 0;
+	int ret = 0, check = 0;
+
+	for (i = 0; i < plan->count; i++) {
+		struct ultra_cluster *cl = &ultra_cl[plan->order[i]];
+
+		attempted++;
+		ret = ultra_stop_group(cl);
+		if (ret)
+			break;
+	}
+	if (!ret && plan->count > 1)
+		check = ultra_verify_down(plan);
+	if (!ret && !check)
+		check = ultra_stop_siblings(plan);
+	if (!ret && !check && ultra.context)
+		check = ultra_context_check(plan);
+	if (!ret && !check && ultra_saved_mask(plan->confirmed)) {
+		ultra_capture_offline(0);
+		if (ultra_gpu_active && !ultra_late_ready(ultra_offline[0])) {
+			return ultra_recover_plan(plan, attempted, 0, -EIO);
+		}
+		if (ultra.context && ultra.active &&
+		    !ultra_idle_pair(ultra_offline[0])) {
+			return ultra_recover_plan(plan, attempted, 0, -EBUSY);
+		}
+		ultra_asleep = *plan;
+		ultra_off_at = ktime_get_boottime();
+		return 0;
+	}
+	return ultra_recover_plan(plan, attempted, ret, check);
+}
+
+static int ultra_prepare_cluster(struct ultra_cluster *cl)
+{
+	unsigned int cpu;
+
+	for_each_cpu(cpu, &cl->rt.cpus) {
+		struct ultra_cpu *uc = &ultra_cpus[cpu];
+
+		if (sleep_cpu_slot_read(sleep_cpu_slot[cpu], 8) != uc->flag ||
+		    !sleep_cpu_slot_read(sleep_cpu_slot[cpu], 16))
+			return -EINVAL;
+		WRITE_ONCE(per_cpu(ultra_restored, cpu), false);
+		uc->jumped = false;
+		WRITE_ONCE(uc->down, false);
+		WRITE_ONCE(uc->returned, false);
+		uc->route = 0;
+		uc->idle_isr = 0;
+		uc->idle_ipi = 0;
+		WRITE_ONCE(uc->start_sent, false);
+		WRITE_ONCE(uc->ipi_ready, false);
+		WRITE_ONCE(uc->ipi_seen, false);
+		WRITE_ONCE(uc->mismatch, ~0U);
+	}
+	cl->retained = cl->reset = 0;
+	return 0;
+}
+
+/* Lower the peer die first, then the non-boot clusters on die 0.
+ * Roll back in the reverse order, including a partially stopped group.
+ */
+static struct ultra_plan ultra_cluster_plan(void)
+{
+	return (struct ultra_plan){ .order = { 4, 5, 3, 1, 2 }, .count = 5 };
+}
+
+static int ultra_batch(void)
+{
+	struct ultra_plan plan = ultra_cluster_plan();
+	unsigned long flags;
+	unsigned int i;
+	int ret;
+
+	if (!apple_sleep_managed_owner() || !ultra.context || !ultra.active ||
+	    !ultra_mcps || !cpu_online(0) || num_online_cpus() != 1 ||
+	    (readl(ultra_mcps) & GENMASK(3, 2)) != BIT(3))
+		return -EBUSY;
+	for (i = 0; i < plan.count; i++) {
+		struct ultra_cluster *cl = &ultra_cl[plan.order[i]];
+
+		if (!cl->checked || !cl->verified_online || cl->failed ||
+		    cl->passed ||
+		    cpumask_weight(&cl->rt.cpus) != 6 ||
+		    cpumask_intersects(&cl->rt.cpus, cpu_online_mask) ||
+		    !ultra_vectors_ok(cl) || !ultra_ane_idle(cl) || !ultra_unmanaged(cl))
+			return -EBUSY;
+		cl->stage = 3;
+		cpumask_copy(&cl->targets, &cl->rt.cpus);
+		ret = ultra_prepare_cluster(cl);
+		if (ret)
+			return ret;
+	}
+	ultra_cl[0].stage = 1;
+	ret = ultra_prepare_cluster(&ultra_cl[0]);
+	if (ret)
+		return ret;
+	local_irq_save(flags);
+	ret = ultra_transition(&plan);
+	local_irq_restore(flags);
+	return ret ?: (ultra_asleep.count ? 0 : -EIO);
+}
+
+/* This path never falls through to the normal group retry on a
+ * refusal. Leave the targets offline for a normal system restart.
+ */
+
+static int ultra_check_cpu_masks(void *data)
+{
+	u64 phys, virt;
+	bool masked, restored;
+	int ret;
+
+	if (smp_processor_id() || !irqs_disabled())
+		return -EPERM;
+	phys = read_sysreg(cntp_ctl_el0);
+	virt = read_sysreg(cntv_ctl_el0);
+	aic_sleep_mask_all();
+	masked = aic_sleep_lines_masked();
+	ret = masked ? 0 : -EIO;
+	restored = aic_sleep_restore_lines();
+	isb();
+	if (((phys ^ read_sysreg(cntp_ctl_el0)) | (virt ^ read_sysreg(cntv_ctl_el0))) & 3)
+		restored = false;
+	if (!restored)
+		ultra_mask_restore_failed = true;
+	return restored ? ret : -EIO;
+}
+
+static u32 ultra_cio_vote(const u32 aon[2][4])
+{
+	unsigned int d, i;
+	u32 vote = GENMASK(9, 8);
+
+	for (d = 0; d < 2; d++)
+		for (i = 0; i < 4; i++)
+			if ((aon[d][i] & PS_TARGET) == PS_TARGET)
+				vote |= BIT(d);
+	return vote;
+}
+
+/* Derive the power vote only after both display banks are quiescent. */
+static int ultra_cio_power_vote(u32 *vote)
+{
+	u32 aon[2][4];
+
+	if (!apple_sleep_managed_ans() || !ultra.s || READ_ONCE(ultra.s->mbox->resume_pa) ||
+	    !ultra.combined_late || !ultra.watchdog_armed || !irqs_disabled() ||
+	    ultra.gated != 3 || ultra.down != 0xff || ultra.suspended != 8 ||
+	    num_online_cpus() != 1)
+		return -EBUSY;
+	for (int d = 0; d < 2; d++) {
+		for (int i = 0; i < 4; i++) {
+			u32 v = readl(ultra.usb[d] + 0x148 + i * 0x18);
+
+			if (v == U32_MAX || v & PS_BUSY ||
+			    ((v & PS_TARGET) && (v & PS_TARGET) != PS_TARGET))
+				return -EAGAIN;
+			aon[d][i] = v;
+		}
+	}
+	*vote = ultra_cio_vote(aon);
+	return 0;
+}
+
+/* Called with the PM core's system sleep lock held, including for a manual run. */
+
+/* Recheck the CPU inventory on the pre-commit unwind path. */
+static int ultra_thaw_check(struct apple_sleep *s, int ret)
+{
+	unsigned int id;
+
+	thaw_secondary_cpus();
+	if (num_online_cpus() != ARRAY_SIZE(ultra_cpus))
+		ret = -EIO;
+	{
+		if (!ret)
+			ret = ultra_inspect(s, &ultra_cl[0], 0);
+		dev_dbg(s->dev, "boot siblings mode %u retained %u reset %u ret %d\n",
+			 ultra.context, ultra_cl[0].retained, ultra_cl[0].reset, ret);
+	}
+	for (id = 1; !ret && id < ARRAY_SIZE(ultra_cl); id++)
+		ret = ultra_inspect(s, &ultra_cl[id], id);
+	dev_dbg(s->dev, "cluster resume online %u ret %d resumes %llu\n",
+		 num_online_cpus(), ret, READ_ONCE(s->mbox->resumes));
+	return ret;
+}
+
+static void ultra_finish_idle(void)
+{
+	struct ultra_plan *plan = &ultra_asleep;
+	unsigned long flags;
+	unsigned int i;
+	s64 us;
+	int ret, check;
+
+	if (!plan->count)
+		return;
+	cpus_write_lock();
+	local_irq_save(flags);
+	us = ktime_us_delta(ktime_get_boottime(), ultra_off_at);
+	plan->confirmed = 0;
+	ultra_capture_offline(1);
+	check = ultra_verify_down(plan);
+	if (ultra_gpu_active && !ultra_late_ready(ultra_offline[1]))
+		check = -EIO;
+	if (ultra.context && ultra.active &&
+	    !ultra_idle_pair(ultra_offline[1]))
+		check = -EIO;
+	if (plan->siblings && !ultra_stopped(&ultra_cl[0]))
+		check = -EIO;
+	ret = ultra_recover_plan(plan, plan->count, 0, check);
+	local_irq_restore(flags);
+	cpus_write_unlock();
+	for (i = 0; i < plan->count; i++) {
+		struct ultra_cluster *cl = &ultra_cl[plan->order[i]];
+
+		if (cl->reset != 6 || cl->retained || !(plan->confirmed & BIT(cl->id)))
+			ret = -EIO;
+	}
+	plan->count = 0;
+	dev_dbg(ultra.s->dev, "idle interval %lld us wake mask %x check %d recovery %d\n",
+		 us, plan->confirmed, check, ret);
+	ret = ultra_thaw_check(ultra.s, ret);
+	if (ret)
+		dev_err(ultra.s->dev, "cluster wake failed %d\n", ret);
+}
+
+static int ultra_suspend_clusters(struct apple_sleep *s)
+{
+	int ret;
+
+	if (ultra_asleep.count || !apple_sleep_managed_owner() ||
+	    num_online_cpus() != ARRAY_SIZE(ultra_cpus) ||
+	    !cpu_online(0) || READ_ONCE(s->mbox->resume_pa))
+		return -EBUSY;
+	ret = ultra_inspect(s, &ultra_cl[0], 0);
+	if (ret)
+		return ret;
+	ret = freeze_secondary_cpus(0);
+	if (!ret) {
+		cpus_write_lock();
+		ret = ultra_batch();
+		cpus_write_unlock();
+	}
+	return ultra_asleep.count ? 0 : ultra_thaw_check(s, ret);
+}
+
+static bool ultra_display_pass;
+
+static bool ultra_router_active;
+
+/* Consume a single request before the dock driver's DP and PCI
+ * notifiers, even on a refusal before the platform begin callback.
+ */
+bool apple_sleep_router_managed(void)
+{
+	return READ_ONCE(ultra_router_active);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_router_managed);
+
+/* The router can release its tunnels from PM_SUSPEND_PREPARE,
+ * before ->begin consumes the request and sets up display callbacks.
+ * The detach may run on a worker, not the caller of suspend.
+ */
+bool apple_sleep_v27_router_teardown(struct device *dev)
+{
+	return READ_ONCE(ultra_router_active) && READ_ONCE(ultra_session_owner) &&
+	       (READ_ONCE(ultra.pending) || READ_ONCE(ultra.active)) &&
+	       ultra_display_index(dev) >= 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_v27_router_teardown);
+
+/* Tunnels disconnect in the prepare notifier, before the VFS freeze.
+ * Limit deep sleep to the integrated ANS and read-only physical media.
+ * Check again at the notifier in case a drive arrived during entry.
+ */
+static bool __maybe_unused ultra_disk_safe(bool internal, bool ro)
+{
+	return internal || ro;
+}
+
+static int ultra_check_media(void)
+{
+#ifdef CONFIG_BLOCK
+	struct class_dev_iter iter;
+	struct device *dev;
+	unsigned int internal = 0, ro = 0;
+	int ret = 0;
+
+	class_dev_iter_init(&iter, &block_class, NULL, &disk_type);
+	while ((dev = class_dev_iter_next(&iter))) {
+		struct device *parent = dev->parent;
+		struct gendisk *disk = dev_to_disk(dev);
+		bool ans;
+
+		/* Virtual devices have no physical parent. Their backing
+		 * media are checked independently.
+		 */
+		if (!parent)
+			continue;
+		ans = ultra_ans_parent(parent);
+		if (!ultra_disk_safe(ans, get_disk_ro(disk))) {
+			dev_warn(dev, "deep sleep refused with writable external media\n");
+			ret = -EBUSY;
+			break;
+		}
+		if (ans)
+			internal++;
+		else
+			ro++;
+	}
+	class_dev_iter_exit(&iter);
+	return ret ?: (internal ? 0 : -ENODEV);
+#else
+	return -ENODEV;
+#endif
+}
+
+static int ultra_router_notify(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	if (event == PM_SUSPEND_PREPARE) {
+		bool router = ultra.pending && ultra_session_task();
+
+		if (router) {
+			int ret = ultra_check_media();
+
+			if (ret)
+				return notifier_from_errno(ret);
+		}
+		WRITE_ONCE(ultra_router_active, router && pm_suspend_no_platform());
+	} else if (event == PM_POST_SUSPEND) {
+		ultra.pending = false;
+		WRITE_ONCE(ultra_router_active, false);
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block ultra_router_nb = {
+	.notifier_call = ultra_router_notify,
+	.priority = 150,
+};
+
+static void ultra_router_unregister(void *unused)
+{
+	unregister_pm_notifier(&ultra_router_nb);
+}
+
+/* After the routers suspend, verify all child requests. Never
+ * take a child away from a router. Only drop a fixed parent request.
+ */
+
+static bool ultra_auss_safe(u32 ps, u32 children)
+{
+	const u32 live = PS_TARGET | PS_ACTUAL;
+
+	if ((children & (live | PS_BUSY)) ||
+	    (ps & (PS_BUSY | PS_RESET | PS_DEV_DISABLE | PS_AUTO_ENABLE)))
+		return false;
+	return !(ps & live) || (ps & live) == live;
+}
+
+static int ultra_auss_restore(void)
+{
+	unsigned int d;
+	int ret = 0;
+
+	for (d = 2; d-- > 0;) {
+		void __iomem *reg = ultra.display[d] + 0x248;
+
+		if (!(ultra.auss_changed & BIT(d)))
+			continue;
+		if (sleep_ps_restore(reg, ultra.auss_saved[d]) ||
+		    (readl(reg) & (PS_ACTUAL | PS_TARGET | PS_BUSY)) != (PS_ACTUAL | PS_TARGET)) {
+			dev_err(ultra.s->dev, "AUSS d%u failed to restore %#x\n", d, readl(reg));
+			ret = -EIO;
+		} else {
+			ultra.auss_changed &= ~BIT(d);
+		}
+	}
+	return ret;
+}
+
+static int ultra_auss_prepare(void)
+{
+	unsigned int d, i;
+	int ret = 0;
+
+	if (!ultra.auss_active)
+		return 0;
+	if (!ultra_router_active)
+		return -EBUSY;
+	for (d = 0; d < 2; d++) {
+		void __iomem *ps = ultra.display[d];
+		u32 child[4] = {}, mask = 0;
+
+		for (i = 0; i < (d ? 2 : 4); i++) {
+			child[i] = readl(ps + SLEEP_REGION_OFFSET(t6050_auss_words[i]));
+			mask |= child[i];
+		}
+		ultra.auss_saved[d] = readl(ps + 0x248);
+		dev_dbg(ultra.s->dev, "AUSS d%u parent %x children %x/%x/%x/%x gate %x\n",
+			 d, ultra.auss_saved[d], child[0], child[1], child[2], child[3],
+			 readl(ultra.gate[d] + 0x1e38));
+		if (!ultra_auss_safe(ultra.auss_saved[d], mask) ||
+		    (readl(ps + 0x100) & (PS_ACTUAL | PS_BUSY)) != PS_ACTUAL)
+			ret = -EBUSY;
+	}
+	if (ret)
+		return ret;
+	for (d = 0; d < 2; d++) {
+		void __iomem *reg = ultra.display[d] + 0x248;
+		u32 saved = ultra.auss_saved[d], val;
+
+		if (saved & PS_TARGET) {
+			ultra.auss_changed |= BIT(d);
+			writel((saved & ~PS_TARGET) | PS_FLAGS, reg);
+		}
+		ret = readl_poll_timeout_atomic(reg, val,
+				!(val & (PS_ACTUAL | PS_TARGET | PS_BUSY)), 1, PS_OFF_TIMEOUT_US);
+		if (!ret)
+			ret = readl_poll_timeout_atomic(ultra.gate[d] + 0x1e38, val,
+							val & BIT(30), 1, PS_OFF_TIMEOUT_US);
+		dev_dbg(ultra.s->dev, "AUSS d%u off %x gate %x ret %d\n", d, readl(reg),
+			 readl(ultra.gate[d] + 0x1e38), ret);
+		if (ret)
+			break;
+	}
+	if (ret)
+		return ultra_auss_restore() ?: ret;
+	return 0;
+}
+
+#define ULTRA_ENTRY_TIMEOUT_SEC 90
+static unsigned long ultra_deadline;
+static bool ultra_shn, ultra_in_stop, ultra_used, ultra_terminal;
+
+bool apple_sleep_gpu_terminal(void)
+{
+	return READ_ONCE(ultra_terminal) && irqs_disabled() && !smp_processor_id() &&
+	       ultra_session_task() &&
+	       READ_ONCE(ultra_shn) && ultra_gpu_active;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_gpu_terminal);
+
+bool apple_sleep_managed_owner(void)
+{
+	return ultra_engine_enabled && ultra_gp_restart && ultra_used &&
+	       ultra_session_task();
+}
+EXPORT_SYMBOL_GPL(apple_sleep_managed_owner);
+
+/* The suspend task owns the transition. Its device callbacks may run
+ * on PM workers between platform begin and end, after which the PM
+ * core has synchronised every callback. Never use this for an arm,
+ * a shutdown, or an operation on behalf of the suspend task.
+ */
+static bool ultra_device_pm;
+
+static bool __maybe_unused ultra_device_participant(bool owner, bool active, bool worker)
+{
+	return owner || (active && worker);
+}
+
+bool apple_sleep_managed_device_pm(void)
+{
+	bool owner = apple_sleep_managed_owner();
+	bool active = smp_load_acquire(&ultra_device_pm);
+	bool worker = active && current_is_async();
+
+	return ultra_device_participant(owner, active, worker);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_managed_device_pm);
+
+static bool ultra_wake_ready(void);
+
+/* These are the two AFR handoffs observed after the GPU stopped.
+ * Raising the automatic floor has no effect on a manual full-on
+ * request. In that case lower the target itself. Never replay BUSY,
+ * write through reset, or turn on auto policy for a manual domain.
+ */
+static u32 __maybe_unused ultra_afr_gate(u32 ps)
+{
+	switch (ps & ~PS_FLAGS) {
+	case 0x1000000f:
+		return PS_AUTO_ENABLE | (4U << 16) | PS_FLAGS | PS_TARGET;
+	case 0x0f0000ff: /* wake reset the floor on the manual request */
+	case 0x0f0400ff:
+		return (4U << 16) | PS_FLAGS | 4;
+	default:
+		return 0;
+	}
+}
+
+/* The PHY driver owns the port, its mutex and both supplies here.
+ * These are the same four config words used by its USB stop script.
+ * Never probe a sleeping or unowned PHY from the terminal path.
+ */
+static u32 ultra_atc_needed;
+static unsigned long ultra_atc_acked;
+
+void apple_sleep_atc_state(unsigned int port, void __iomem *reset, bool stopped)
+{
+	u32 ctl, status, mux, request;
+
+	if (!apple_sleep_managed_device_pm() || port >= 6 || !reset)
+		return;
+	ctl = readl(reset);
+	status = readl(reset + 4);
+	mux = readl(reset + 8);
+	request = readl(reset + 0x2c);
+	assign_bit(port, &ultra_atc_acked,
+		   stopped && (request & 1) && (status & 0x103) == 0x100);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_atc_state);
+
+static bool ultra_atc_off(u32 common, u32 usb, u32 wrapper)
+{
+	return !((common | usb | wrapper) & (PS_TARGET | PS_ACTUAL | PS_BUSY));
+}
+
+/* The two processors both start their PHY restore at local port 0.
+ * Check the PMGR words here, never the register windows behind a
+ * stopped PHY. Leave the always-on supply to the existing CIO vote.
+ */
+static bool ultra_atc_snapshot(bool late)
+{
+	static const u16 offsets[] = { 0x208, 0x210, 0x238, 0x240 };
+	unsigned int d, i;
+	bool off = true;
+
+	for (d = 0; d < 2; d++) {
+		for (i = 0; i < ARRAY_SIZE(offsets); i++) {
+			void __iomem *bank = ultra.usb[d] + i * 0x18;
+			u32 common = readl(ultra.display[d] + offsets[i]);
+			u32 usb = readl(bank + 0x150);
+			u32 wrapper = readl(bank + 0x158);
+
+			if (!ultra_atc_off(common, usb, wrapper)) {
+				off = false;
+				if (!late && !i)
+					ultra_atc_needed |= BIT(d * 4);
+			}
+		}
+	}
+	return off && (READ_ONCE(ultra_atc_acked) & ultra_atc_needed) == ultra_atc_needed;
+}
+
+static bool ultra_fabric_request(u32 value)
+{
+	return value == 0xf0000ff || value == 0xf0003ff;
+}
+
+static unsigned int ultra_prepared_mask(void);
+
+static bool ultra_session_ready(void)
+{
+	unsigned int i;
+
+	if (!ultra_wake_ready() || ultra_gp_hold.owner || !ultra_trigger ||
+	    !ultra_wd_page || !ultra_loader_checked || !ultra_masks_checked ||
+	    ultra_sync_seen != 0x3f || ultra_table_seen != 0x3f ||
+	    !ultra_boot_slot || !ultra_boot_locked || !ultra_return_ready ||
+	    !ultra_boot_vector || ultra_vector_checks != 1 ||
+	    ultra.audit_banks != 2 || ultra_bridge_step != 4 || ultra.auss_changed ||
+	    ultra.down || ultra.gated || ultra_asleep.count || num_online_cpus() != ARRAY_SIZE(ultra_cpus) ||
+	    ultra.active || ultra.suspended || ultra.watchdog_armed ||
+	    ultra.ans_active || ultra.auss_active || ultra.s->entry_committed ||
+	    READ_ONCE(ultra.s->mbox->resumes) != (u64)ultra_session_next ||
+	    READ_ONCE(ultra.s->mbox->resume_pa) ||
+	    readq(ultra_boot_slot) != ultra_boot_locked)
+		return false;
+	for (i = 1; i < ARRAY_SIZE(ultra_cl); i++) {
+		struct ultra_cluster *cl = &ultra_cl[i];
+
+		if (!cl->checked || !cl->verified_online || cl->failed || cl->passed ||
+		    cl->id != i || cpumask_weight(&cl->rt.cpus) != 6 || !ultra_vectors_ok(cl))
+			return false;
+	}
+	return true;
+}
+
+static bool __maybe_unused ultra_alarm_verified(bool enabled, bool pending, time64_t actual,
+				 time64_t expected, time64_t now, bool entry)
+{
+	time64_t delay = entry ? 64 : 32;
+
+	return enabled && !pending && actual == expected && expected - now >= delay - 2 &&
+	       expected - now <= delay;
+}
+
+/* The NOR pad mux loses state independently of the QSPI controller.
+ * Reconnect select first, then the data lanes, then clock. Preserve
+ * the existing electrical settings and never drive a pad as a GPIO.
+ */
+static const u8 ultra_qspi_pins[] = { 40, 37, 38, 32, 33, 39 };
+static u32 ultra_qspi_saved[ARRAY_SIZE(ultra_qspi_pins)];
+static bool ultra_qspi_ready;
+
+static bool ultra_qspi_mux(u32 value)
+{
+	return (value & (PIN_LOCK | BIT(9) | GENMASK(6, 1))) == (BIT(9) | BIT(6));
+}
+
+static bool ultra_qspi_cycle(bool restore)
+{
+	void __iomem *base = ultra_pin_base;
+	unsigned int i;
+	bool ok = true;
+
+	if (!base || !ultra_powered(readl(ultra.display[0] + 0x250)))
+		return false;
+	for (i = 0; i < ARRAY_SIZE(ultra_qspi_pins); i++) {
+		unsigned int pin = ultra_qspi_pins[i];
+		u32 val = readl(base + PIN_REG(pin));
+
+		if (!restore)
+			ultra_qspi_saved[i] = val;
+		if ((val & PIN_LOCK) || !ultra_qspi_mux(ultra_qspi_saved[i]))
+			ok = false;
+	}
+	if (!restore || !ok)
+		return ok;
+	for (i = 0; i < ARRAY_SIZE(ultra_qspi_pins); i++) {
+		unsigned int pin = ultra_qspi_pins[i];
+		void __iomem *reg = base + PIN_REG(pin);
+		u32 want = ultra_qspi_saved[i], val;
+
+		writel(want, reg);
+		val = readl(reg);
+		if ((val ^ want) & ~PIN_DATA)
+			ok = false;
+	}
+	return ok;
+}
+
+/* Keep the four downstream resets and codec reset asserted across the
+ * handoff. No access to SSD or locked pads.
+ */
+static bool ultra_pins_cycle(bool restore)
+{
+	void __iomem *base = ultra_pin_base;
+	u32 ps = readl(ultra.display[0] + 0x250), val;
+	unsigned int i;
+	bool good = true;
+
+	if (!base || !ultra_powered(ps))
+		return false;
+	for (i = 0; i < ARRAY_SIZE(ultra_pins); i++) {
+		unsigned int pin = ultra_pins[i];
+
+		val = readl(base + PIN_REG(pin));
+		if (val & PIN_LOCK)
+			good = false;
+		if (restore)
+			continue;
+		ultra_pin_saved[i] = val;
+		if (i < 5 && (val & GENMASK(6, 0)) != FIELD_PREP(PIN_MODE, PIN_MODE_OUT))
+			good = false;
+		if (i >= 5 && pin != 134 && (val & GENMASK(6, 5)) != BIT(5))
+			good = false;
+		if (pin == 134 && (val & GENMASK(6, 5)))
+			good = false;
+	}
+	if (!restore || !good)
+		return good;
+	writel(1, base + PIN_CTL);
+	for (i = 0; i < ARRAY_SIZE(ultra_pins); i++) {
+		unsigned int pin = ultra_pins[i];
+		u32 want = ultra_pin_saved[i];
+		void __iomem *reg = base + PIN_REG(pin);
+
+		if (pin == 134)
+			want = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |
+			       FIELD_PREP(PIN_MODE, 7);
+		writel(want, reg);
+		val = readl(reg);
+		if ((val ^ want) & (i < 5 ? U32_MAX : ~PIN_DATA))
+			return false;
+		if (pin == 134)
+			writel(BIT(pin % 32), base + PIN_IRQ(FIELD_GET(GENMASK(18, 16), want),
+							      pin / 32));
+	}
+	return true;
+}
+
+/* The primary IRQ controller is owned by syscore. Each remote
+ * block has its own global enable, independent of the line masks.
+ */
+static void ultra_irq_links(bool restore)
+{
+	for (int d = 0; d < 2; d++) {
+		for (int gfx = 0; gfx < 2; gfx++) {
+			void __iomem *ps = gfx ? ultra.memory[d] : ultra.display[d];
+			void __iomem *base = ultra_aic[d][gfx];
+			u32 state = readl(ps + 0x108), cfg, saved = ultra_aic_cfg[d][gfx];
+
+			if (!ultra_powered(state))
+				continue;
+			cfg = readl(base + 0x14);
+			if (!restore) {
+				ultra_aic_cfg[d][gfx] = cfg;
+				continue;
+			}
+			if ((!d && !gfx) || cfg == saved || !(saved & BIT(26)) ||
+			    saved == U32_MAX || cfg == U32_MAX || (cfg & ~saved))
+				continue;
+			writel(saved, base + 0x14);
+			cfg = readl(base + 0x14);
+		}
+	}
+	dsb(sy);
+}
+
+static void __maybe_unused ultra_gp_wake_readback(void)
+{
+	void __iomem *ps = ultra.periph[0], *sw = ultra.sw[0];
+	struct ultra_gp_readback b;
+	void __iomem *phy = ultra_gp_hold.phy, *top = ultra_gp_hold.top;
+	void __iomem *rc = ultra_gp_hold.rc;
+	const struct ultra_gp_readback *start = &ultra_gp_hold.start;
+	u32 v;
+	int ret;
+
+	if (!ultra_pins_ready || !ultra_powered(readl(ultra.display[0] + 0x250)))
+		return;
+	for (int i = 0; i < 4; i++) {
+		u32 pin = readl(ultra_pin_base + PIN_REG(ultra_pins[i]));
+
+		if (pin != ultra_pin_saved[i] ||
+		    (pin & GENMASK(6, 0)) != FIELD_PREP(PIN_MODE, PIN_MODE_OUT))
+			return;
+	}
+	if (!ultra_gp_raised || current != ultra_gp_hold.owner ||
+	    readl(ps + 0x118) != 0x2ff || readl(ps + 0x148) != 0xf0003ff ||
+	    readl(ps + 0x1b0) != 0xf0002ff || readl(ps + 0x258) != 0x2ff ||
+	    readl(ps + 0x280) != 0xf0003ff || readl(sw + 0xe00) != 0x80090300 ||
+	    readl(sw + 0x1380) != 0x80070300) {
+		return;
+	}
+	ultra_gp_readback(phy, top, ultra_gp_hold.rc, ultra_gp_hold.gapf, &b);
+	if (!ultra_pins_ready || !ultra_gp_reset_ready(start) || b.gp.park != 4 ||
+	    b.gp.aon != 0x80020 || b.gp.select != start->gp.select ||
+	    b.gp.shared[0] != 0xf3c030dc || b.gp.shared[1] != 0x20 || b.gp.shared[2] ||
+	    b.gp.root[0] || b.gp.root[1] != 0x140 || b.gp.root[2] != 1 ||
+	    b.gp.slice != 2 || b.rc3c || memcmp(b.lane, start->lane, sizeof(b.lane)) ||
+	    b.gp.common != start->gp.common) {
+		return;
+	}
+	writel(0, rc + 4);
+	if ((readl(top + 0x494) & 3) ||
+	    !ultra_gp_change(top + 0x85c, b.gp.aon, start->gp.aon))
+		return;
+	ret = ultra_gp_tune(phy, top, start, true);
+	if (!ret)
+		ret = ultra_gp_reset_up(phy, top, start, true);
+	if (ret || readl(rc + 0x50))
+		return;
+	writel(0x140, rc + 0x54);
+	writel(1, rc + 0x50);
+	ret = readl_poll_timeout(rc + 0x58, v, v & BIT(0), 10, 250000);
+	if (ret)
+		return;
+	/* Shared clock demand disappears once the controller settles,
+	 * before the first port is enabled. Both legal state pairs must
+	 * still match the saved root, lane and PHY configuration.
+	 */
+	for (int i = 0; i < 3; i++) {
+		if (i)
+			usleep_range(1000, 1200);
+		ultra_gp_readback(phy, top, rc, ultra_gp_hold.gapf, &b);
+		if (!ultra_gp_match(start, &b)) {
+			if (i || !ultra_gp_recoverable(&start->gp, &b.gp))
+				return;
+		}
+	}
+	ultra_gp_ready = true;
+}
+
+static __noreturn void ultra_devices_stop(int result)
+{
+	u32 state = 0;
+	int rc;
+
+	dev_emerg(ultra.s->dev, "cannot resume storage safely (%d), waiting for reset\n", result);
+	if (ultra_finish_disk && ultra_session_task()) {
+		rc = ultra_finish_disk(ultra_finish_data, 4, &state);
+		if (rc)
+			dev_err(ultra.s->dev, "storage shutdown failed (%d)\n", rc);
+	}
+	local_irq_disable();
+	for (;;)
+		wfe();
+}
+
+#define ULTRA_PMU_WAKE 76 /* NUB.SPMI0Sw3IRQ */
+#define ULTRA_SMC_WORD 3
+#define ULTRA_SMC_BITS ((u32)(BIT(122 % 32) | BIT(127 % 32)))
+static u32 ultra_smc_reason(void);
+static bool ultra_smc_quiet(void);
+static int ultra_gp_wake_check(void);
+static u32 __maybe_unused ultra_pmu_reason(void);
+static u32 ultra_physical_reason, ultra_prior_reason;
+static int ultra_pmu_irq;
+static bool ultra_alarm_checked;
+static int (*ultra_device_suspend)(void);
+static time64_t ultra_caller_target;
+static int ultra_physical_level;
+static u32 ultra_smc_physical, ultra_smc_prior;
+static int ultra_smc_level;
+static u64 ultra_smc_record;
+
+/* A radio reason alone also appears on timed wakes. Require the
+ * hardware mailbox, no PMU source, and exactly one known event.
+ */
+static bool __maybe_unused ultra_mailbox_wake(u32 word, int level, u32 rtc, int rtc_level,
+					      u64 record)
+{
+	return word == BIT(31) && level == 1 && !rtc && !rtc_level &&
+	       (record == BIT_ULL(13) || record == BIT_ULL(0));
+}
+
+static bool ultra_old_mailbox(bool repeat, u32 physical, int old_level, u32 prior,
+			      u32 now, int level)
+{
+	return repeat && physical == BIT(31) && old_level == 1 && prior == physical &&
+	       now == prior && !level;
+}
+
+/*
+ * Do not sleep through an imminent alarm. The entry budget covers the
+ * watchdog interval and comparator resolution. Never program a timer here.
+ */
+static bool __maybe_unused ultra_alarm_queued(bool enabled, bool pending, time64_t actual,
+					     time64_t queued, time64_t now)
+{
+	if (pending)
+		return false;
+	if (!queued)
+		return !enabled;
+	return enabled && actual == queued && queued >= now + 62;
+}
+
+/*
+ * Allow time for sync, freeze and link teardown before the final guard.
+ * At the final check ultra_alarm_queued() still requires the watchdog
+ * interval. A zero target means only the power button is armed.
+ */
+static bool __maybe_unused ultra_alarm_fits_entry(time64_t target, time64_t now)
+{
+	return !target || target >= now + ULTRA_ENTRY_TIMEOUT_SEC;
+}
+
+#if IS_BUILTIN(CONFIG_RTC_CLASS)
+static int ultra_pmu_rtc_match(struct device *dev, const void *data)
+{
+	return dev->parent && of_device_is_compatible(dev->parent->of_node,
+						     "apple,t6050-pmu-rtc");
+}
+
+static struct rtc_device *ultra_rtc_open(void)
+{
+	struct device *dev __free(put_device) =
+		class_find_device(&rtc_class, NULL, NULL, ultra_pmu_rtc_match);
+
+	if (!dev || !device_may_wakeup(dev->parent))
+		return NULL;
+	return rtc_class_open(dev_name(dev));
+}
+
+static int ultra_rtc_target(struct rtc_device *rtc, time64_t *target, bool starting)
+{
+	struct rtc_wkalrm hw = {}, next = {};
+	struct rtc_time tm;
+	int ret;
+
+	ret = rtc_read_next_alarm(rtc, &next);
+	if (ret && ret != -ENOENT)
+		return ret;
+	if (!ret && !next.enabled)
+		return -EBUSY;
+	*target = ret ? 0 : rtc_tm_to_time64(&next.time);
+	if (__rtc_read_alarm(rtc, &hw) || rtc_read_time(rtc, &tm))
+		return -EIO;
+	if (starting && !ultra_alarm_fits_entry(*target, rtc_tm_to_time64(&tm)))
+		return -EBUSY;
+	return ultra_alarm_queued(hw.enabled, hw.pending,
+				  hw.enabled ? rtc_tm_to_time64(&hw.time) : 0,
+				  *target, rtc_tm_to_time64(&tm)) ? 0 : -EBUSY;
+}
+#endif
+
+static int ultra_gp_suspend(void)
+{
+#if IS_BUILTIN(CONFIG_RTC_CLASS)
+	struct rtc_device *rtc __free(rtc_class_close) = NULL;
+	time64_t target;
+	int ret = -EBUSY;
+
+	if (!ultra_session_task() || !ultra_device_suspend || !ultra_gp_restart ||
+	    current != ultra_gp_hold.owner ||
+	    !ultra.pending ||
+	    !ultra_gp_boundary("isolated") || time_after_eq(jiffies, ultra_deadline))
+		return -EBUSY;
+	rtc = ultra_rtc_open();
+	if (!rtc)
+		return -ENODEV;
+	if (ultra_rtc_target(rtc, &target, false) || target != ultra_caller_target)
+		return -EBUSY;
+	if (ultra_session_task()) {
+		if (!ultra.pmu_bus)
+			goto out;
+		ultra_pmu_irq = platform_get_irq(ultra.pmu_bus, 0);
+		if (ultra_pmu_irq <= 0)
+			goto out;
+		ultra_smc_prior = ultra_smc_reason();
+		if (ultra_smc_prior & ULTRA_SMC_BITS) {
+			int level = aic_sleep_irq_level(ultra_smc_irq);
+
+			if (!ultra_old_mailbox(ultra_repeat_entry(), ultra_smc_physical,
+					       ultra_smc_level, ultra_smc_prior,
+					       ultra_smc_prior, level))
+				goto out;
+		}
+		ultra_prior_reason = ultra_pmu_reason();
+		if (ultra_prior_reason &&
+		    (!ultra_repeat_entry() || ultra_physical_reason != ultra_prior_reason ||
+		     ultra_physical_level != 1 || aic_sleep_irq_level(ultra_pmu_irq) != 0))
+			goto out;
+	}
+	ultra_alarm_checked = true;
+	ret = ultra_device_suspend();
+	ultra_alarm_checked = false;
+	/* The namespace check ran while tasks were still frozen.
+	 * A second read here could race legitimate writes after thaw.
+	 */
+	if (!ret && ultra_devices_ready) {
+		ultra_gp_wake_readback();
+		if (!ultra_gp_ready)
+			ret = -EREMOTEIO;
+	}
+out:
+	return ret;
+#else
+	return -ENODEV;
+#endif
+}
+
+static void ultra_check_frozen(struct super_block *sb, void *data);
+
+/* Probing the Ethernet PHY requires usermode helpers. Keep the root
+ * ports awake until the PM core has thawed helpers and filesystems.
+ * Each caller queues a bridge only after restoring its link and DART.
+ */
+#if IS_ENABLED(CONFIG_PCI)
+static struct {
+	struct pci_dev *bridge;
+	unsigned int functions;
+} ultra_rescan[4];
+
+int apple_sleep_defer_rescan(struct pci_dev *bridge, unsigned int functions)
+{
+	unsigned int port = PCI_SLOT(bridge->devfn);
+
+	lockdep_assert_held(&system_transition_mutex);
+	if (!apple_sleep_managed_owner() || port >= ARRAY_SIZE(ultra_rescan) ||
+	    !functions || functions & ~GENMASK(2, 0) || ultra_rescan[port].bridge)
+		return -EINVAL;
+	pm_runtime_get_noresume(&bridge->dev);
+	ultra_rescan[port].bridge = pci_dev_get(bridge);
+	ultra_rescan[port].functions = functions;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_defer_rescan);
+
+static int ultra_rescan_links(void)
+{
+	unsigned int port;
+	int ret = 0;
+
+	lockdep_assert_held(&system_transition_mutex);
+	for (port = 0; port < ARRAY_SIZE(ultra_rescan); port++) {
+		struct pci_dev *rp = ultra_rescan[port].bridge;
+		unsigned int required = ultra_rescan[port].functions;
+		unsigned long deadline;
+		unsigned int i;
+		u32 bound;
+
+		if (!rp)
+			continue;
+		pci_lock_rescan_remove();
+		if (rp->subordinate && !pci_dev_is_disconnected(rp))
+			pci_rescan_bus(rp->subordinate);
+		pci_unlock_rescan_remove();
+
+		/* The radio exposes Bluetooth only after the control driver
+		 * starts and rescans. Look up the current functions on each
+		 * pass and drop the rescan lock before checking the drivers.
+		 */
+		deadline = jiffies + 5 * HZ;
+		do {
+			struct pci_dev *fn[3] = {};
+
+			bound = 0;
+			if (pci_trylock_rescan_remove()) {
+				if (rp->subordinate && !pci_dev_is_disconnected(rp))
+					for (i = 0; i < ARRAY_SIZE(fn); i++)
+						if (required & BIT(i))
+							fn[i] = pci_get_slot(rp->subordinate, i);
+				pci_unlock_rescan_remove();
+			}
+			for (i = 0; i < ARRAY_SIZE(fn); i++) {
+				if (!fn[i])
+					continue;
+				if (device_trylock(&fn[i]->dev)) {
+					if (!pci_dev_is_disconnected(fn[i]) &&
+					    device_is_bound(&fn[i]->dev))
+						bound |= BIT(i);
+					device_unlock(&fn[i]->dev);
+				}
+				pci_dev_put(fn[i]);
+			}
+			if ((bound & required) == required)
+				break;
+			msleep(20);
+		} while (time_before(jiffies, deadline));
+		if ((bound & required) != required) {
+			pci_err(rp, "missing drivers after resume, bound %#x expected %#x\n",
+				bound, required);
+			ret = -EREMOTEIO;
+		}
+		ultra_rescan[port].bridge = NULL;
+		pm_runtime_put(&rp->dev);
+		pci_dev_put(rp);
+	}
+	return ret;
+}
+#else
+static int ultra_rescan_links(void) { return -ENODEV; }
+#endif
+
+/*
+ * The link driver may be modular. Unregister synchronously before
+ * tearing down the provider. The PM notifier still pins the provider
+ * for the actual transition and rechecks the links after the freeze.
+ */
+static DEFINE_MUTEX(ultra_links_lock);
+static bool (*ultra_links_ready)(void);
+
+void apple_sleep_set_links_ready(bool (*ready)(void))
+{
+	guard(mutex)(&ultra_links_lock);
+	ultra_links_ready = ready;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_set_links_ready);
+
+static bool __maybe_unused ultra_check_links(void)
+{
+	guard(mutex)(&ultra_links_lock);
+	return ultra_links_ready && ultra_links_ready();
+}
+
+/* PM_SUSPEND_PREPARE runs before the freezer. Pin its link provider
+ * until the matching attempt returns, including a failed preparation
+ * that never reaches the device suspend callbacks.
+ */
+static struct module *ultra_links_owner;
+static apple_sleep_links_fn ultra_links_run;
+
+int apple_sleep_register_links(struct module *owner, apple_sleep_links_fn run)
+{
+	if (!apple_sleep_managed_owner() || ultra_phase != ULTRA_PREPARING || !run)
+		return -EINVAL;
+	lockdep_assert_held(&system_transition_mutex);
+	/* A notifier can be visible before module initialization succeeds. */
+	if (ultra_links_run || (owner && module_is_coming(owner)) || !try_module_get(owner))
+		return -EBUSY;
+	ultra_links_owner = owner;
+	ultra_links_run = run;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_register_links);
+
+static int __maybe_unused ultra_suspend_links(int (*enter)(void))
+{
+	bool frozen = true;
+	int ret;
+
+	lockdep_assert_held(&system_transition_mutex);
+	if (!ultra_session_task() || !enter || pm_wakeup_pending())
+		return -EBUSY;
+	ret = ultra_check_media();
+	if (ret)
+		return ret;
+	iterate_supers(ultra_check_frozen, &frozen);
+	if (!frozen)
+		return -EROFS;
+	if (!ultra_links_run)
+		return -ENODEV;
+	ultra_device_suspend = enter;
+	ret = ultra_links_run(ultra_gp_suspend);
+	ultra_device_suspend = NULL;
+	if (ultra_devices_ready) {
+		if (!ultra_session_task())
+			ultra_devices_stop(ret);
+	}
+	return ret;
+}
+
+/* A cluster stop is marked failed until its CPUs are known to be back.
+ * Only consume a new set of release flags after the full physical path,
+ * including the all-CPU IPI, has returned and every vector still matches.
+ */
+static bool ultra_session_recheck(void)
+{
+	unsigned int i;
+
+	if (!ultra_pmp_sleeps(0) || !ultra_pmp_sleeps(1))
+		return false;
+	guard(cpus_read_lock)();
+	if (!ultra_qspi_ready || !ultra_domains_ready || !ultra_gp_ready || ultra_gp_hold.owner ||
+	    ultra.down || ultra.gated ||
+	    ultra.suspended || ultra.watchdog_armed || ultra_asleep.count ||
+	    !ultra_display_pass || !ultra.auss_pass || ultra.auss_changed ||
+	    !ultra_wake_ready() || num_online_cpus() != ARRAY_SIZE(ultra_cpus) ||
+	    !ultra_return_mailbox(ultra.s->mbox, cpu_logical_map(0), true) ||
+	    readq(ultra_boot_slot) != ultra_boot_locked)
+		return false;
+	for (i = 0; i < ARRAY_SIZE(ultra_cl); i++) {
+		struct ultra_cluster *cl = &ultra_cl[i];
+
+		if (!cl->checked || !ultra_vectors_ok(cl) ||
+		    !cpumask_subset(&cl->rt.cpus, cpu_online_mask))
+			return false;
+	}
+	for (i = 1; i < ARRAY_SIZE(ultra_cpus); i++) {
+		struct ultra_cpu *uc = &ultra_cpus[i];
+		void __iomem *slot = sleep_cpu_slot[i];
+
+		if (!uc->jumped || !slot || spin_table_cpu_tracked_off(i) ||
+		    sleep_cpu_slot_read(slot, 8) != uc->flag + 2 ||
+		    sleep_cpu_slot_read(slot, 0) != cpu_logical_map(i) ||
+		    !sleep_cpu_slot_read(slot, 16)) {
+			return false;
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(ultra_cl); i++) {
+		struct ultra_cluster *cl = &ultra_cl[i];
+
+		cl->failed = false;
+		if (ultra_inspect(ultra.s, cl, i) ||
+		    (i == 5 && !ultra_ane_idle(cl))) {
+			cl->failed = true;
+			return false;
+		}
+	}
+	return true;
+}
+
+/* A refusal can precede the first device callback. Never consult
+ * shutdown results left behind by a previous successful resume.
+ */
+static void ultra_reset_storage(struct ultra_sleep *state)
+{
+	state->ans_halted = false;
+	state->ans_verified = false;
+}
+
+static bool ultra_retry_allowed(int error, bool woke, bool committed, bool halted)
+{
+	return !woke && !committed && !halted && error != -EREMOTEIO && error != -ENOLINK;
+}
+
+/* One foreground attempt per verified epoch. The PM core must freeze user tasks and
+ * storage before any suspend callbacks can stop the controller.
+ */
+static int __maybe_unused ultra_session_run(int (*enter)(void), time64_t target)
+{
+	bool woke;
+	int ret;
+
+	lockdep_assert_held(&system_transition_mutex);
+	if (!capable(CAP_SYS_BOOT) ||
+	    current->flags & PF_KTHREAD || is_global_init(current) ||
+	    !cpumask_equal(current->cpus_ptr, cpumask_of(0)))
+		return -EPERM;
+	if (ultra_session_owner || (ultra_used && !ultra_session_next) ||
+	    ultra_phase != ULTRA_IDLE || ultra_terminal ||
+	    !ultra_session_ready() || ultra.audit_pages != 2 * ULTRA_PAGES ||
+	    ultra.pending || apple_sleep_enclave_registered()) {
+		return -EBUSY;
+	}
+	memset(ultra_captured, 0, sizeof(ultra_captured));
+	ultra_phase = ULTRA_PREPARING;
+	ultra_used = true;
+	ultra_deadline = jiffies + ULTRA_ENTRY_TIMEOUT_SEC * HZ;
+	ultra_caller_target = target;
+	WRITE_ONCE(ultra_session_owner, current);
+	ultra_session_epoch = ultra_session_next;
+	ultra_session_next = 0;
+	ultra_session_parked = false;
+	ultra_reset_storage(&ultra);
+	ultra_smc_record = 0;
+	ultra_domains_ready = false;
+	ultra_gp_raised = false;
+	ultra_gp_ready = false;
+	ultra_pins_ready = false;
+	ultra_atc_needed = 0;
+	ultra_atc_acked = 0;
+	ultra_atc_snapshot(false);
+	ultra_shn = false;
+	ultra_session_disk_ok = false;
+	ultra_engine_enabled = true;
+	WRITE_ONCE(ultra_gp_restart, true);
+	ultra.pending = true;
+	ret = enter();
+	if (ret)
+		dev_warn(ultra.s->dev, "deep sleep refused before device rescan (%d)\n", ret);
+	if (ultra_rescan_links())
+		ret = -EREMOTEIO;
+	if (ultra_links_run) {
+		ultra_links_run = NULL;
+		module_put(ultra_links_owner);
+		ultra_links_owner = NULL;
+	}
+	woke = ultra_phase == ULTRA_RESUMED && ultra_devices_ready && ultra_session_disk_ok;
+	if (woke && !ret && ultra_session_epoch < U32_MAX - 1 && ultra_session_recheck())
+		ultra_session_next = ultra_session_epoch + 1;
+	if (woke)
+		dev_info(ultra.s->dev,
+			 "resumed from deep sleep, storage verified (wake IRQ levels: PMU %d, SMC %d)\n",
+			 ultra_physical_level, ultra_smc_level);
+	ultra_devices_ready = false;
+	ultra_engine_enabled = false;
+	WRITE_ONCE(ultra_gp_restart, false);
+	ultra.pending = false;
+	ultra_finish_disk = NULL;
+	ultra_finish_data = NULL;
+	/* Only a refusal with a verified rollback may reuse this epoch.
+	 * In particular, a lost PCIe link or an uncertain CPU transition
+	 * must keep deep sleep disabled until the next boot.
+	 */
+	if (ultra_retry_allowed(ret, woke, ultra_terminal, ultra.ans_halted) &&
+	    !ultra.suspended && !ultra.watchdog_armed && !ultra_router_active &&
+	    !apple_sleep_enclave_registered() &&
+	    !ultra_gpu_hook(NULL) && !ultra_prepared_mask() && !apple_sleep_resume_mailbox()) {
+		guard(cpus_read_lock)();
+
+		ultra_session_next = ultra_session_epoch;
+		if (ultra_session_ready())
+			ultra_used = false;
+		else
+			ultra_session_next = 0;
+	}
+	ultra_phase = ultra_used && !ultra_session_next ? ULTRA_BLOCKED : ULTRA_IDLE;
+	if (ultra_phase == ULTRA_BLOCKED)
+		dev_err(ultra.s->dev, "incomplete recovery, deep sleep disabled until reboot\n");
+	WRITE_ONCE(ultra_terminal, false);
+	ultra_device_suspend = NULL;
+	ultra_caller_target = 0;
+	WRITE_ONCE(ultra_session_owner, NULL);
+	return ret ?: (woke ? 0 : -EAGAIN);
+}
+
+/* The NVMe suspend_late callback may run on an async PM worker.
+ * It publishes all three callbacks together. Only the suspend owner
+ * can invoke the stop or restart callbacks after device synchronization.
+ */
+int apple_sleep_register_ans_ops(void *data, int (*check)(void *),
+			int (*halt)(void *, u32 *, u32 *, u32 *),
+			int (*wake)(void *, unsigned int, u32 *))
+{
+	if (!data || !check || !halt || !wake || !apple_sleep_managed_device_pm() ||
+	    !apple_sleep_managed_ans() || ultra.ans_check ||
+	    READ_ONCE(ultra.s->mbox->resume_pa) || apple_sleep_commit_stops_coprocs())
+		return -EBUSY;
+
+	ultra.ans_data = data;
+	ultra.ans_halt = halt;
+	ultra.ans_wake = wake;
+	ultra.ans_check = check;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_register_ans_ops);
+
+/* SEP stop is restricted to the CPU0 commit path. */
+bool apple_sleep_sep_stop_allowed(bool prepared)
+{
+	if (!ultra_in_stop || !irqs_disabled() || !ultra_session_task() || !READ_ONCE(ultra_shn))
+		return false;
+	if (!prepared)
+		return true;
+	return apple_sleep_gpu_terminal() && time_before(jiffies, ultra_deadline);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_sep_stop_allowed);
+
+/* The power manager can gate an idle mailbox owner between
+ * transactions. Its requested state stays on under automatic control.
+ */
+static bool ultra_sep_ready(u32 ps)
+{
+	return (ps & (PS_TARGET | PS_AUTO_ENABLE | PS_DEV_DISABLE | PS_BUSY)) ==
+		(PS_TARGET | PS_AUTO_ENABLE) &&
+		(!(ps & PS_ACTUAL) || (ps & PS_ACTUAL) == PS_ACTUAL);
+}
+
+static bool ultra_cut_ready(unsigned int cpus, unsigned int clusters, unsigned int displays,
+			    unsigned int banks, u32 primary, u32 secondary)
+{
+	return cpus == 1 && clusters == GENMASK(5, 1) && displays == 0xff &&
+	       banks == 3 && primary == 8 && secondary == 12;
+}
+
+static int ultra_ans_preflight(void);
+
+static bool ultra_ans_stop_ready(u32 primary, u32 secondary, bool terminal, bool expired)
+{
+	return primary == 3 && secondary == 12 && terminal && !expired;
+}
+
+bool apple_sleep_managed_notice_allowed(void)
+{
+	return apple_sleep_gpu_terminal() && ultra.combined_late && ultra.ans_halted &&
+	       ultra.watchdog_armed && ultra.ans_verified && ultra.ans_active &&
+	       ultra.suspended == 8 && ultra.down == 0xff && ultra.gated == 3 &&
+	       ultra_asleep.count == 5 && num_online_cpus() == 1 &&
+	       !READ_ONCE(ultra.s->mbox->resume_pa);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_managed_notice_allowed);
+
+static int ultra_check_watchdog(void)
+{
+	u32 route = 0, ticks = 0;
+	int ret;
+
+	if (!ultra.watchdog_armed || !ultra.managed_wd)
+		return -ENODEV;
+	ret = ultra.managed_wd(ultra.wd_data, APPLE_MANAGED_WD_CHECK, &route, &ticks);
+	return ret;
+}
+
+static void ultra_engine_enter(void);
+
+/* After the registered ANS stop, only the PMGR pages may be used.
+ * Keep GP and all three parents as the detached-link owner left them.
+ * Require the reference transition independently at each storage leaf.
+ */
+struct ultra_storage_state {
+	u32 ans, leaf[2], parent[2], gate[2], gp, gp_gate;
+};
+
+static void ultra_storage_read(struct ultra_storage_state *p)
+{
+	void __iomem *ps = ultra.periph[0];
+
+	p->ans = readl(ps + 0x140);
+	for (unsigned int i = 0; i < 2; i++) {
+		p->leaf[i] = readl(ps + 0x268 + 8 * i);
+		p->parent[i] = readl(ps + 0x240 + 8 * i);
+		p->gate[i] = readl(ultra.sw[0] + 0x1280 + 0x80 * i);
+	}
+	p->gp = readl(ps + 0x280);
+	p->gp_gate = readl(ultra.sw[0] + 0x1380);
+}
+
+static bool ultra_storage_expected(const struct ultra_storage_state *p, unsigned int done)
+{
+	if (done > 2 || p->ans != 0x1f0003ff || !ultra_gp_is_off(p->gp, p->gp_gate))
+		return false;
+	for (unsigned int i = 0; i < 2; i++) {
+		if (p->parent[i] != 0x2ff ||
+		    p->leaf[i] != (i < done ? 0xf000300 : 0x1f0003ff) ||
+		    p->gate[i] != (i < done ? 0xc0070300 : 0x80070300))
+			return false;
+	}
+	return true;
+}
+
+static bool ultra_storage_matches(unsigned int done)
+{
+	struct ultra_storage_state p;
+
+	ultra_storage_read(&p);
+	return ultra_storage_expected(&p, done) &&
+	       readl(ultra.sw[1] + 0x1280) == 0xc0070300 &&
+	       readl(ultra.sw[1] + 0x1300) == 0xc0070300;
+}
+
+static bool ultra_engine_ready(bool final);
+
+/* Linux owns these power requests on die 0. Preserve the pre-cut
+ * targets, including the two PHY leaves which we drop ourselves.
+ * Only the power manager and its switch indicators are accessible here.
+ */
+static u64 ultra_stamp_before[2];
+static u32 ultra_fab_saved[2];
+static const u16 ultra_ans_chain[] = {
+	0x140, 0x118, 0x148, 0x120, 0x188, 0x128, 0x150, 0x130,
+	0x158, 0x1b0, 0x240, 0x248, 0x268, 0x270,
+};
+
+static u32 ultra_ans_saved[ARRAY_SIZE(ultra_ans_chain)];
+
+static void ultra_ans_snapshot(u32 *words)
+{
+	void __iomem *ps = ultra.periph[0];
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ultra_ans_chain); i++)
+		words[i] = readl(ps + ultra_ans_chain[i]);
+}
+
+static bool ultra_storage_stop(void)
+{
+	struct ultra_storage_state p;
+	unsigned int i;
+
+	ultra_storage_read(&p);
+	if (!ultra_engine_enabled || !ultra_engine_ready(true) || !ultra_storage_expected(&p, 0))
+		return false;
+	ultra_ans_snapshot(ultra_ans_saved);
+	ultra_fab_saved[0] = readl(ultra.periph[0] + 0x138);
+	ultra_fab_saved[1] = readl(ultra.periph[0] + 0x178);
+	for (i = 0; i < 2; i++) {
+		void __iomem *reg = ultra.periph[0] + 0x268 + 8 * i;
+		u32 value;
+		int ret;
+
+		if (!ultra_engine_ready(true) || !ultra_storage_matches(i))
+			return false;
+		value = readl(reg);
+		if (value != 0x1f0003ff)
+			return false;
+		/* As in sleep_ps_lower(), take out of auto first. Never
+		 * proceed to target zero if the active state is lost.
+		 */
+		value &= ~(PS_AUTO_ENABLE | PS_FLAGS | PS_BUSY);
+		writel(value, reg);
+		ret = readl_poll_timeout_atomic(reg, value,
+					       !(value & (PS_AUTO_ENABLE | PS_BUSY)) &&
+					       (value & (PS_ACTUAL | PS_TARGET)) == 0xff,
+					       1, PS_OFF_TIMEOUT_US);
+		if (ret || (value & ~PS_FLAGS) != 0xf0000ff) {
+			return false;
+		}
+		writel((value & ~PS_TARGET) | PS_FLAGS, reg);
+		ret = readl_poll_timeout_atomic(reg, value,
+					       !(value & (PS_AUTO_ENABLE | PS_TARGET |
+							  PS_ACTUAL | PS_BUSY)),
+					       1, PS_OFF_TIMEOUT_US);
+		ultra_storage_read(&p);
+		if (ret || !ultra_storage_expected(&p, i + 1))
+			return false;
+	}
+	udelay(1000);
+	return ultra_storage_matches(2) && ultra_engine_ready(true);
+}
+
+/* Snapshot the primary PMU while a failed read can still refuse entry.
+ * The alarm driver is suspended and the boot CPU owns the final exchange.
+ */
+static int ultra_alarm_snapshot(struct apple_sleep *s)
+{
+	s->smc_event_taken = false;
+	s->region->spmi_runtime_mask = readl(s->spmi + M5_SPMI_IRQ_EN);
+	return t6050_sleep_check_alarm(s);
+}
+
+/* Only a consumed notification needs a temporary alarm. Preserve the
+ * alarm driver's control and mask bits, including a later user alarm.
+ */
+static int ultra_event_alarm(struct apple_sleep *s, int notice)
+{
+	struct apple_sleep_region_state *r = s->region;
+	u8 off, mask, on, ctl, compare[4];
+	int ret;
+
+	if (notice != 1)
+		return notice;
+	if (!s->rtc.read) {
+		dev_warn(s->dev, "missing RTC snapshot for the idle event\n");
+		return 0;
+	}
+	s->smc_event_taken = true;
+	s->timer_at = __arch_counter_get_cntpct();
+	sleep_rtc_wake_soon(s, s->timer_at, r->alarm_compare, &r->alarm_valid);
+	if (!s->rtc.ours)
+		return 0;
+
+	off = s->rtc.ctl & ~(T6050_RTC_CTL_FIRED | T6050_RTC_CTL_ARMED);
+	mask = s->rtc.mask & ~BIT(0);
+	on = off | T6050_RTC_CTL_ARMED;
+	ret = t6050_sleep_pmu_write(s, T6050_RTC_CTL, &off, 1);
+	if (!ret)
+		ret = t6050_sleep_pmu_write(s, T6050_RTC_COMPARE, r->alarm_compare, 4);
+	if (!ret)
+		ret = t6050_sleep_pmu_write(s, T6050_RTC_MASK, &mask, 1);
+	if (!ret)
+		ret = t6050_sleep_pmu_write(s, T6050_RTC_CTL, &on, 1);
+	if (!ret)
+		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_CTL,
+					   NULL, &ctl, 1);
+	if (!ret)
+		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_MASK,
+					   NULL, &mask, 1);
+	if (!ret)
+		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE,
+					   NULL, compare, sizeof(compare));
+	if (!ret && (!t6050_rtc_alarm_armed(ctl, mask) ||
+		     memcmp(compare, r->alarm_compare, sizeof(compare))))
+		ret = -EIO;
+	if (ret) {
+		dev_warn(s->dev, "cannot advance the wake alarm: %d\n", ret);
+		sleep_rtc_restore(s, t6050_sleep_pmu_write);
+		s->smc_event_taken = false;
+	}
+	return 0;
+}
+
+static void ultra_event_wake(struct apple_sleep *s);
+
+static void ultra_terminal_notice(void)
+{
+	u32 vote;
+	int ret;
+
+	if (!apple_sleep_managed_notice_allowed() || !ultra.managed_smc ||
+	    !ultra_ans_stop_ready(readl(ultra.mcps[0]), readl(ultra.mcps[1]), true, false) ||
+	    ultra_check_watchdog())
+		return;
+
+	ret = ultra_cio_power_vote(&vote);
+	if (!ret)
+		ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_POWER, vote, NULL);
+	if (ret || ultra_check_watchdog())
+		return;
+	ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_NOTIFY, 0, NULL);
+	if (ret)
+		return;
+	ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_AP_IDLE, 0, NULL);
+	if (!ultra_engine_enabled || ultra_event_alarm(ultra.s, ret))
+		return;
+	if (ultra.s->smc_event_taken)
+		ultra_event_wake(ultra.s);
+	ultra_engine_enter();
+}
+
+static bool ultra_wake_valid(void);
+
+/* Once GPU and SEP have stopped, any failure requires a reset. */
+static void ultra_terminal_ans(void)
+{
+	u32 step = 0, status = 0, run = 0;
+	int ret;
+
+	if (!ultra_ans_stop_ready(readl(ultra.mcps[0]), readl(ultra.mcps[1]),
+				  apple_sleep_gpu_terminal(),
+				  ultra_check_watchdog()) ||
+	    !ultra.ans_halt || !ultra.ans_verified || num_online_cpus() != 1) {
+		return;
+	}
+	ret = ultra_ans_preflight();
+	if (ret)
+		return;
+	ret = ultra.ans_halt(ultra.ans_data, &step, &status, &run);
+	ultra.ans_halt = NULL;
+	if (!ret && step == 5 && !(run & ASC_CPU_CONTROL_RUN) &&
+	    (!ultra_engine_enabled || (status == 0x6e && !run))) {
+		ultra.ans_halted = true;
+		if (ultra_engine_enabled && !ultra_storage_stop()) {
+			return;
+		}
+		ultra_pmp_stop();
+		ultra_terminal_notice();
+	}
+}
+
+static bool ultra_late_layout(void);
+
+static bool __maybe_unused ultra_watch_banks(void);
+
+static bool __maybe_unused ultra_engine_state(bool final, u32 primary, u32 peer,
+					     u32 request, u32 sequence, u32 off)
+{
+	/* The peer has announced CPU idle. Bit 3 remains owned by the
+	 * sequencer. Never write the status word or skip its wait.
+	 */
+	return primary == (final ? 3 : 8) && peer == 0xc &&
+	       request == CLUSTER_ON && ultra_boot_sequence(sequence, ultra_repeat_entry()) &&
+	       off == GENMASK(5, 1);
+}
+
+static bool __maybe_unused ultra_hold_valid(u32 master, u32 phase, u32 ctrl,
+					    u32 previous, u32 count)
+{
+	u32 mask = master & GENMASK(27, 24);
+
+	return (master & BIT(31)) && phase == 0x22 &&
+	       (mask == 0x0a000000 || mask == 0x0e000000) &&
+	       ctrl == 5 && count >= previous && count < 2 * WDT_TICKS_PER_S;
+}
+
+/* The sequencer leaves the stopped PMP core without power, and an
+ * unowned ANE island may be up on the remote die. Restore only the
+ * manual requests observed with all secondary CPUs and devices down.
+ * No ASC access until the parent, SRAM and core all report on.
+ */
+struct ultra_domains {
+	u32 pms, sram, pmp, ane, child[3], gate[4];
+};
+
+static struct ultra_domains ultra_saved_domains[2];
+
+/* The remote SIO and SCODEC paths have no Linux provider restoring
+ * their parents. Only replay manual requests under a live PIOGW.
+ */
+static const u16 ultra_remote_fab[] = { 0x178, 0x288 };
+static u32 ultra_remote_saved[ARRAY_SIZE(ultra_remote_fab)];
+
+static bool ultra_remote_ok(u32 gateway, u32 saved, u32 now)
+{
+	return (gateway & ~PS_FLAGS) == 0x1f0000ff && ultra_fabric_request(saved) &&
+	       (ultra_fabric_request(now) || (now & ~PS_FLAGS) == 0x1000000f ||
+		(now & ~PS_FLAGS) == 0x1f0000ff);
+}
+
+static bool ultra_remote_requests(bool restore)
+{
+	void __iomem *gw = ultra.display[1] + 0x1d8;
+	u32 gateway = readl(gw);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(ultra_remote_fab); i++) {
+		void __iomem *reg = ultra.periph[1] + ultra_remote_fab[i];
+		u32 now = readl(reg);
+
+		if (!restore)
+			ultra_remote_saved[i] = now;
+		if (!ultra_remote_ok(gateway, ultra_remote_saved[i], now))
+			return false;
+	}
+	if (!restore)
+		return true;
+	for (unsigned int i = 0; i < ARRAY_SIZE(ultra_remote_fab); i++) {
+		void __iomem *reg = ultra.periph[1] + ultra_remote_fab[i];
+		u32 now = readl(reg);
+
+		if (!ultra_remote_ok(readl(gw), ultra_remote_saved[i], now) ||
+		    ((now & PS_AUTO_ENABLE) && sleep_ps_restore(reg, ultra_remote_saved[i])))
+			return false;
+		now = readl(reg);
+		if (!ultra_fabric_request(now))
+			return false;
+	}
+	return true;
+}
+
+static void ultra_read_domains(unsigned int d, struct ultra_domains *p, const char *tag)
+{
+	void __iomem *ps = ultra.display[d], *io = ultra.periph[d];
+
+	p->pms = readl(ps + 0x100);
+	p->sram = readl(ps + 0x130);
+	p->pmp = readl(ps + 0x128);
+	p->ane = readl(io + 0x3a8);
+	for (int i = 0; i < ARRAY_SIZE(p->child); i++)
+		p->child[i] = readl(io + 0x3c0 + 8 * i);
+	for (int i = 0; i < ARRAY_SIZE(p->gate); i++)
+		p->gate[i] = readl(ultra.sw[d] + 0x1480 + i * 0x80);
+}
+
+static bool __maybe_unused ultra_domain_manual(u32 ps, bool on)
+{
+	return !(ps & ~(PS_AUTO_STATE | PS_FLAGS | PS_TARGET | PS_ACTUAL)) &&
+	       (ps & (PS_TARGET | PS_ACTUAL)) == (on ? PS_TARGET | PS_ACTUAL : 0);
+}
+
+/* The word that raises a slept PMP's domain, or 0 if the wake left it in no known state. */
+static u32 __maybe_unused ultra_pmp_raise(u32 now)
+{
+	if (now & ~(PS_AUTO_ENABLE | PS_AUTO_STATE | PS_MIN | PS_FLAGS | PS_ACTUAL | PS_TARGET))
+		return 0;
+	return (now & PS_AUTO_STATE) | PS_TARGET;
+}
+
+static bool __maybe_unused ultra_ane_children_idle(const struct ultra_domains *p)
+{
+	for (int i = 0; i < ARRAY_SIZE(p->child); i++)
+		if (!ultra_domain_manual(p->child[i], false))
+			return false;
+	/* The first gate belongs to ANE_SYS itself. It follows the
+	 * parent request independently of all three children.
+	 */
+	for (int i = 1; i < ARRAY_SIZE(p->gate); i++)
+		if (p->gate[i] == U32_MAX || !(p->gate[i] & BIT(30)))
+			return false;
+	return true;
+}
+
+static bool __maybe_unused ultra_ane_can_drop(const struct ultra_domains *saved,
+					      const struct ultra_domains *now)
+{
+	return saved->ane == 0x300 && now->ane == 0x3ff &&
+	       saved->gate[0] == 0xc0090300 && now->gate[0] == 0x80090300 &&
+	       ultra_ane_children_idle(saved) && ultra_ane_children_idle(now) &&
+	       !memcmp(saved->child, now->child, sizeof(saved->child)) &&
+	       !memcmp(saved->gate + 1, now->gate + 1, sizeof(saved->gate) - sizeof(u32));
+}
+
+#if defined(CONFIG_KEXEC_CORE) && defined(CONFIG_ARM64_CTXR_EXECMEM)
+static bool ultra_engine_ready(bool final)
+{
+	struct aura_s2r_mailbox *m = ultra.s->mbox;
+	unsigned int die, i;
+	u32 a = readl(ultra.mcps[0]), b = readl(ultra.mcps[1]);
+	u32 req = readl(ultra.cluster[0]), seq = readl(ultra.cluster[0] + 0x14);
+
+	if (!ultra_engine_state(final, a, b, req, seq, ultra_asleep.confirmed) ||
+	    !ultra_trigger || !ultra_wd_page || !ultra_loader_checked ||
+	    !ultra_gp_restart ||
+	    !ultra_session_task() || !irqs_disabled() || raw_smp_processor_id() ||
+	    num_online_cpus() != 1 || !ultra_gp_hold.armed ||
+	    ultra_gp_hold.owner != current || !apple_sleep_managed_owner() ||
+	    !ultra.context || ultra_asleep.count != 5 || !ultra_asleep.siblings ||
+	    !ultra_masks_checked ||
+	    !ultra.ans_verified || !READ_ONCE(ultra_shn) || ultra.ans_halted != final ||
+	    ultra_terminal != final || ultra.s->entry_committed ||
+	    ultra_phase != (final ? ULTRA_COMMITTED : ULTRA_SUSPENDING) ||
+	    (final && (!ultra_engine_enabled || !apple_sleep_managed_notice_allowed())) ||
+	    !ultra_return_ready || !ultra_boot_slot ||
+	    ultra_vector_checks != (apple_sleep_managed_owner() ? 1 : 5) ||
+	    ultra_table_seen != 0x3f || ultra_sync_seen != 0x3f ||
+	    !ultra_return_mailbox(m, cpu_logical_map(0), false) ||
+	    readq(ultra_boot_slot) != ultra_boot_locked || !ultra_vectors_ok(&ultra_cl[0]) ||
+	    !ultra_stopped(&ultra_cl[0]) || !ultra_watch_banks() ||
+	    !ultra_gp_boundary("entry") || (!final && ultra_gp_wake_check()) ||
+	    ultra_check_watchdog())
+		return false;
+	for (die = 0; die < 2; die++) {
+		void __iomem *bank = ultra.cluster[die];
+
+		for (i = die ? 0 : 1; i < 3; i++)
+			if (!ultra_down_pair(i, readl(bank + i * 4), readl(bank + 0x14 + i * 4)))
+				return false;
+		if (readl(bank + 12) || readl(bank + 16) || readl(bank + 32) != 0x1c01e ||
+		    readl(bank + 36) != 0x1c00a || !ultra_pmp_ready(die))
+			return false;
+	}
+	/* After the first irreversible stop a wake request is a wake
+	 * source for the engine. A refusal here would strand a stopped GPU.
+	 */
+	return final || (time_before(jiffies, ultra_deadline) && !pm_wakeup_pending());
+}
+
+/* Separate the first watchdog epoch from any rearm after the last
+ * cluster goes idle. Keep the original trigger as the time origin,
+ * even if the console is slow. Never extend a stopped timer indefinitely.
+ * The only observations after the trigger are local.
+ */
+static void ultra_engine_hold(u64 start, u32 hz, u32 master, u32 phase, u32 ctrl, u32 count)
+{
+	void __iomem *wd = ultra_wd_page;
+	u32 prev = 0, n = 0;
+	u64 now, next;
+	unsigned int spins;
+
+	now = read_sysreg(cntpct_el0) - start;
+	while (now < hz && n < 10000 && ultra_hold_valid(master, phase, ctrl, prev, count)) {
+		next = min_t(u64, now + hz / 10000, hz);
+		for (spins = 0; spins < 100000; spins++) {
+			now = read_sysreg(cntpct_el0) - start;
+			if (now >= next)
+				break;
+			cpu_relax();
+		}
+		if (now < next)
+			break;
+		prev = count;
+		master = readl(ultra_trigger + 0x4214);
+		phase = readl(ultra.cpu_status[0] + 0xe0);
+		count = readl(wd + WDT_WD2_COUNT);
+		ctrl = readl(wd + WDT_WD2_CTL);
+		n++;
+		if (count <= prev)
+			break;
+		now = read_sysreg(cntpct_el0) - start;
+	}
+}
+
+/* Do not wait for an
+ * acknowledgment from our own CPU in the next round. Leave at most
+ * a quarter millisecond for its other workers, within the 1 ms cap.
+ */
+static void ultra_engine_observe(u64 start, u32 hz)
+{
+	u32 budget = hz / 1000;
+	void __iomem *wd = ultra_wd_page;
+	u32 ctrl, bark, bite, count, phase, master, n = 0;
+	u64 elapsed, limit = budget;
+
+	do {
+		master = readl(ultra_trigger + 0x4214);
+		phase = readl(ultra.cpu_status[0] + 0xe0);
+		elapsed = read_sysreg(cntpct_el0) - start;
+		n++;
+		if (phase == 0x22)
+			limit = min(limit, elapsed + budget / 4);
+		/* A previous wake leaves its final phase visible until
+		 * the new request is accepted. Keep the same timeout.
+		 */
+		if (master == U32_MAX || (phase > 0x22 &&
+		    !(ultra_repeat_entry() && phase == 0x89 && limit == budget)))
+			break;
+		cpu_relax();
+	} while (n < 4096 && elapsed < limit);
+	bark = readl(wd + WDT_WD2_ALARM);
+	bite = readl(wd + 0x24);
+	count = readl(wd + WDT_WD2_COUNT);
+	ctrl = readl(wd + WDT_WD2_CTL);
+	if (bark == 5 * WDT_TICKS_PER_S && bite == 60 * WDT_TICKS_PER_S)
+		ultra_engine_hold(start, hz, master, phase, ctrl, count);
+}
+
+/*
+ * The GPU stop lowers GFX. Its AFR parent is held by the normal
+ * runtime policy. Take each live parent through clock gating before
+ * cutting its request, only after the last reversible check.
+ */
+static bool ultra_afr_stop(void)
+{
+	unsigned int d;
+	u32 v, gate[2];
+
+	if (!apple_sleep_gpu_terminal() || !apple_sleep_managed_owner() ||
+	    !ultra.ans_halted || !ultra.watchdog_armed)
+		return false;
+	for (d = 0; d < ARRAY_SIZE(gate); d++) {
+		v = readl(ultra.afr[d]);
+		gate[d] = ultra_afr_gate(v);
+		if (!gate[d])
+			return false;
+	}
+	for (d = 0; d < ARRAY_SIZE(gate); d++) {
+		void __iomem *reg = ultra.afr[d];
+		u32 mask = GENMASK(19, 16) | PS_TARGET | PS_AUTO_ENABLE;
+		int ret;
+
+		writel(gate[d], reg);
+		ret = readl_poll_timeout_atomic(reg, v, (v & mask) == (gate[d] & mask) &&
+						(v & (PS_BUSY | PS_ACTUAL)) == 0x40, 1, 192000);
+		if (ret)
+			return false;
+		writel(0, reg);
+		ret = readl_poll_timeout_atomic(reg, v, !(v & (PS_TARGET | PS_ACTUAL)),
+						1, 192000);
+		if (ret)
+			return false;
+	}
+	for (d = 0; d < ARRAY_SIZE(gate); d++)
+		if (readl(ultra.afr[d]) & (PS_TARGET | PS_ACTUAL))
+			return false;
+	return true;
+}
+
+/* A one-way attempt after a clean system shutdown. Do not return to
+ * device drivers if the engine stalls, the core wakes locally or the
+ * physical probe returns. CPU0 alone drops the last cluster request.
+ */
+static void ultra_engine_commit(unsigned int slot)
+{
+	struct aura_s2r_mailbox *m = ultra.s->mbox;
+	u64 entry = __pa_symbol(ultra_engine_probe), start;
+	u32 hz = arch_timer_get_cntfrq();
+	bool first = true;
+
+	if (!ultra_storage_matches(2) || !ultra_engine_ready(true) ||
+	    !ultra_loader_enabled(readl(ultra_trigger + 8)) ||
+	    readl(ultra_wd_page + WDT_WD2_CTL) != 1 ||
+	    readl(ultra_wd_page + WDT_WD2_ALARM) != 60 * WDT_TICKS_PER_S ||
+	    readl(ultra_wd_page + 0x24) != U32_MAX ||
+	    !ultra_sync_idle(3, readl(ultra_trigger + 0x4214)) ||
+	    hz < 10000 || t6050_sleep_cpu_prepare(cpu_logical_map(0))) {
+		return;
+	}
+	if (!ultra_afr_stop()) {
+		return;
+	}
+	aic_sleep_mask_all();
+	write_sysreg(ARCH_TIMER_CTRL_IT_MASK, cntp_ctl_el0);
+	write_sysreg(ARCH_TIMER_CTRL_IT_MASK, cntv_ctl_el0);
+	write_sysreg_s(IPI_SR_PENDING, SYS_APL_IPI_SR_EL1);
+	isb();
+	if (!aic_sleep_lines_masked() ||
+	    (read_sysreg_s(SYS_IMP_APL_PMCR0_EL1) & PMCR0_IACT) ||
+	    (read_sysreg_s(SYS_APL_IPI_SR_EL1) & IPI_SR_PENDING) ||
+	    ultra_check_watchdog()) {
+		return;
+	}
+	/* The platform uses the s2idle device callbacks, so
+	 * Linux did not yet save the interrupt routes or stop the tick.
+	 * Everything past this point must either resume here or reset.
+	 */
+	pm_set_suspend_via_firmware();
+	if (syscore_suspend()) {
+		return;
+	}
+	/* CPU0 will re-enter the saved kernel with translation off. */
+	dcache_clean_poc((unsigned long)task_stack_page(current),
+			 (unsigned long)task_stack_page(current) + THREAD_SIZE);
+	dcache_clean_poc((unsigned long)&sleep_save_stash[slot],
+			 (unsigned long)&sleep_save_stash[slot + 1]);
+	dsb(sy);
+	/* Preserve the original watchdog route. */
+	if (!apple_sleep_gpu_terminal() || !apple_sleep_managed_owner() ||
+	    !ultra.ans_halted || !ultra.watchdog_armed || ultra_check_watchdog())
+		return;
+	WRITE_ONCE(m->resume_pa, entry);
+	dcache_clean_inval_poc((unsigned long)m, (unsigned long)(m + 1));
+	dsb(sy);
+	t8140_deep_wfi_arm();
+	isb();
+	writel(0, ultra.cluster[0]);
+	readl(ultra.cluster[0]);
+	dsb(sy);
+	start = read_sysreg(cntpct_el0);
+	writel(1, ultra_trigger);
+	dsb(sy);
+	ultra_engine_observe(start, hz);
+	for (;;) {
+		isb();
+		apple_cpu_wfi();
+		if (first) {
+			first = false;
+		}
+		aic_sleep_ack();
+		write_sysreg_s(IPI_SR_PENDING, SYS_APL_IPI_SR_EL1);
+		dsb(sy);
+	}
+}
+static int ultra_engine_save(unsigned long mask)
+{
+	unsigned int slot;
+	int ret = ultra_frame(mask, &slot);
+
+	if (ret)
+		return ret;
+	ultra_engine_commit(slot);
+	return -EBUSY;
+}
+
+/* Only PMGR pages used for the pre-entry census. No powered-down
+ * controller windows, device callbacks or power writes at this stage.
+ */
+
+static int ultra_wake_status(const char *phase);
+
+/* CPU0 is the only running Linux CPU. The wake engine has just raised
+ * the clusters. Do not use the rollback sequence for a refused sleep:
+ * the secondary cores all lost power, including the boot siblings.
+ */
+static bool ultra_after_wake(void)
+{
+	unsigned int d, i;
+
+	for (d = 0; d < 2; d++) {
+		void __iomem *bank = ultra.cluster[d];
+		void __iomem *gate = ultra.gate[d];
+		u32 start[5];
+
+		if (!ultra_status_on(d))
+			return false;
+		sleep_cpu_start_words(ultra.s, sleep_cpu_bank(ultra.s, cpu_logical_map(d * 18)), start);
+		if (readl(ultra.mcps[d]) != 8 || readl(ultra.cpu_status[d] + 0xe0) != 0x89)
+			return false;
+		for (i = 0; i < 3; i++)
+			if (!ultra_request_on(readl(bank + i * 4)) ||
+			    readl(bank + 20 + i * 4) != T6050_CLUSTER_SEQ_ON_DONE ||
+			    readl(gate + 0x120 + i * 8) != PWRGATE_ON)
+				return false;
+	}
+	return true;
+}
+
+static bool ultra_smc_resume(bool storage)
+{
+	u64 stamps[2] = {}, record[2] = {};
+	int ret;
+
+	ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_AP_ON, 0, NULL);
+	if (ret)
+		return false;
+	for (unsigned int i = 0; i < 20; i++) {
+		ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_STAMPS, 0, stamps);
+		if (ret || stamps[0] == U64_MAX || (stamps[0] > stamps[1] &&
+						   stamps[0] != ultra_stamp_before[0]))
+			break;
+		if (readl(ultra_wd_page + WDT_WD2_COUNT) >= 4 * WDT_TICKS_PER_S)
+			break;
+		mdelay(10);
+	}
+	if (ret || stamps[0] <= stamps[1] || stamps[0] == U64_MAX ||
+	    stamps[0] == ultra_stamp_before[0])
+		return false;
+	ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_RECORD, 0, record);
+	if (ret || !storage || readl(ultra_wd_page + WDT_WD2_COUNT) >= 5 * WDT_TICKS_PER_S)
+		return false;
+	ultra_smc_record = record[1];
+	ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_WAKA, 0, NULL);
+	if (ret)
+		return false;
+	ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_AWAKE, 0, NULL);
+	if (ret)
+		return false;
+	ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_STAMPS, 0, stamps);
+	return !ret && stamps[0] > stamps[1] && stamps[0] != U64_MAX;
+}
+
+static void ultra_ipi_receipt(void *data)
+{
+	cpumask_t *seen = data;
+	unsigned int cpu = raw_smp_processor_id();
+
+	if (this_cpu_read(ultra_restored) && (read_cpuid_mpidr() & MPIDR_HWID_BITMASK) == cpu_logical_map(cpu))
+		cpumask_set_cpu(cpu, seen);
+}
+
+static void ultra_ans_restart_once(void)
+{
+	u32 value, count, limit, status, ctl, alarm, bite;
+	unsigned int step;
+	int ret;
+
+	if (!ultra.ans_wake || !ultra.ans_halted || !ultra.ans_data ||
+	    !pm_resume_via_firmware() || !apple_sleep_managed_owner() ||
+	    !ultra_powered(readl(ultra.periph[0] + 0x140)) ||
+	    !ultra_powered(readl(ultra.periph[0] + 0x268)) ||
+	    !ultra_powered(readl(ultra.periph[0] + 0x270)) ||
+	    readl(ultra.sw[0] + 0x1280) != 0x80070300 ||
+	    readl(ultra.sw[0] + 0x1300) != 0x80070300 ||
+	    readl(ultra_wd_page + WDT_WD2_CTL) != 5 ||
+	    readl(ultra_wd_page + WDT_WD2_COUNT) >= 5 * WDT_TICKS_PER_S ||
+	    readl(ultra_wd_page + WDT_WD2_ALARM) != 10 * WDT_TICKS_PER_S ||
+	    readl(ultra_wd_page + 0x24) != 60 * WDT_TICKS_PER_S) {
+		return;
+	}
+	/* Three bounded waits. Keep the watchdog running with the original
+	 * reset deadline and route. Only move the earlier interrupt.
+	 */
+	limit = 45 * WDT_TICKS_PER_S;
+	writel(limit, ultra_wd_page + WDT_WD2_ALARM);
+	value = readl(ultra_wd_page + WDT_WD2_ALARM);
+	if (value != limit || readl(ultra_wd_page + WDT_WD2_CTL) != 5)
+		return;
+	for (step = 0; step < 3; step++) {
+
+		status = U32_MAX;
+		ret = ultra.ans_wake(ultra.ans_data, step, &status);
+		if (ret)
+			break;
+	}
+	count = readl(ultra_wd_page + WDT_WD2_COUNT);
+	ctl = readl(ultra_wd_page + WDT_WD2_CTL);
+	alarm = readl(ultra_wd_page + WDT_WD2_ALARM);
+	bite = readl(ultra_wd_page + 0x24);
+	/* Accept a completed ANS wake anywhere before the armed WD2 bark so
+	 * slow RTKit/boot-status waits within the 45 s window still reach
+	 * device resume, media verification and APPLE_MANAGED_WD_RETURN.
+	 */
+	if (ultra_ans_restart_ready(step, count, ctl, alarm, bite, limit)) {
+		ultra_finish_data = ultra.ans_data;
+		ultra_finish_disk = ultra.ans_wake;
+		ultra_devices_ready = true;
+	} else if (count < 39 * WDT_TICKS_PER_S) {
+		writel(max_t(u32, 10 * WDT_TICKS_PER_S, count + 5 * WDT_TICKS_PER_S),
+		       ultra_wd_page + WDT_WD2_ALARM);
+	}
+	ultra.ans_wake = NULL;
+}
+
+static void ultra_resume_cpus(void)
+{
+	static cpumask_t seen;
+	unsigned long tick;
+	int ret;
+
+	ultra_irq_links(true);
+	syscore_resume();
+	if (!irqs_disabled() || num_online_cpus() != 1 ||
+	    readl(ultra_wd_page + WDT_WD2_COUNT) >= 5 * WDT_TICKS_PER_S)
+		return;
+	tick = jiffies;
+	local_irq_enable();
+	msleep(20);
+	if (tick == jiffies)
+		goto out;
+	msleep(20);
+	ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_RELEASE, 0, NULL);
+	if (ret)
+		goto out;
+	thaw_secondary_cpus();
+	if (num_online_cpus() != ARRAY_SIZE(ultra_cpus))
+		goto out;
+	/* Require a fresh acknowledgement from every CPU on every wake. */
+	cpumask_clear(&seen);
+	on_each_cpu(ultra_ipi_receipt, &seen, true);
+	if (cpumask_equal(cpu_online_mask, &seen))
+		ultra_ans_restart_once();
+out:
+	local_irq_disable();
+}
+
+/* First restore only the power requests. ANS is still
+ * halted and none of the blocks behind these switches may be accessed.
+ */
+static bool ultra_ans_wake_power(void)
+{
+	void __iomem *ps = ultra.periph[0];
+	u32 wake[ARRAY_SIZE(ultra_ans_chain)], value;
+	unsigned int i;
+
+	ultra_ans_snapshot(wake);
+	if (!ultra.ans_halted || !ultra.watchdog_armed ||
+	    readl(ultra_wd_page + WDT_WD2_CTL) != 5 ||
+	    readl(ultra_wd_page + WDT_WD2_COUNT) >= 5 * WDT_TICKS_PER_S ||
+	    !ultra_fabric_request(ultra_fab_saved[0]) ||
+	    !ultra_fabric_request(ultra_fab_saved[1]) ||
+	    (readl(ultra.display[0] + 0x1d8) & (PS_TARGET | PS_BUSY | PS_DEV_DISABLE)) != PS_TARGET ||
+	    wake[3] != 0x200 || wake[4] != 0xf000300 ||
+	    wake[3] != ultra_ans_saved[3] || wake[4] != ultra_ans_saved[4] ||
+	    (readl(ps + 0x288) & (PS_BUSY | PS_DEV_DISABLE | PS_ACTUAL)) != PS_ACTUAL ||
+	    readl(ps + 0x298) != 0x1000070f || wake[0] != 0xf000300 ||
+	    wake[10] != 0x244 || wake[11] != 0x244 ||
+	    wake[12] != 0xf000300 || wake[13] != 0xf000300 ||
+	    !ultra_gp_is_off(readl(ps + 0x280), readl(ultra.sw[0] + 0x1380))) {
+		return false;
+	}
+	for (i = 0; i < ARRAY_SIZE(ultra_ans_chain); i++) {
+		u32 saved = ultra_ans_saved[i];
+
+		if (i == 3 || i == 4) /* GE was off before entry and stays off. */
+			continue;
+		if ((saved & (PS_RESET | PS_BUSY | PS_DEV_DISABLE | PS_TARGET)) != PS_TARGET ||
+		    (wake[i] & (PS_RESET | PS_BUSY | PS_DEV_DISABLE))) {
+			return false;
+		}
+	}
+
+	/* FAB6 and FAB7 returned in auto. Restore their manual requests
+	 * before accessing children. FAB0 and FAB8 are firmware-owned.
+	 */
+	for (i = 0; i < 2; i++) {
+		void __iomem *reg = ps + 0x138 + i * 0x40;
+		u32 v = readl(reg);
+
+		if ((v & (PS_TARGET | PS_BUSY | PS_DEV_DISABLE | PS_RESET)) != PS_TARGET)
+			return false;
+		writel((v & PS_AUTO_STATE) | PS_TARGET, reg);
+		if (readl_poll_timeout_atomic(reg, value,
+					      (value & (PS_ACTUAL | PS_BUSY)) == PS_ACTUAL,
+					      1, PS_OFF_TIMEOUT_US)) {
+			return false;
+		}
+	}
+	writel(readl(ps + 0x298) & ~PS_DEV_DISABLE, ps + 0x298);
+	if (readl_poll_timeout_atomic(ps + 0x298, value, !(value & (PS_DEV_DISABLE | PS_BUSY)),
+				      1, PS_OFF_TIMEOUT_US)) {
+		return false;
+	}
+	for (i = 0; i < ARRAY_SIZE(ultra_ans_chain); i++) {
+		void __iomem *reg = ps + ultra_ans_chain[i];
+		u32 saved = ultra_ans_saved[i];
+		u32 keep = (saved & ~(PS_AUTO_ENABLE | PS_AUTO_STATE | PS_PARENT_MISSING |
+				      PS_DEV_DISABLE | PS_FLAGS | PS_ACTUAL)) |
+			   (readl(reg) & PS_AUTO_STATE);
+
+		if (i == 3 || i == 4)
+			continue;
+		writel(keep, reg);
+		if (readl_poll_timeout_atomic(reg, value,
+					      (value & (PS_BUSY | PS_ACTUAL)) == PS_ACTUAL,
+					      1, PS_OFF_TIMEOUT_US)) {
+			return false;
+		}
+		if (saved & PS_AUTO_ENABLE)
+			writel(keep | PS_AUTO_ENABLE, reg);
+	}
+	ultra_ans_snapshot(wake);
+	return ultra_powered(wake[0]) && ultra_powered(wake[12]) && ultra_powered(wake[13]) &&
+	       readl(ultra.sw[0] + 0x1280) == 0x80070300 &&
+	       readl(ultra.sw[0] + 0x1300) == 0x80070300;
+}
+
+/* Only the enable words are replayed. In particular do not reissue
+ * PMP's old vote. Leave GPX, AFR and the display request up on both dies.
+ */
+static bool ultra_return_graphics(void)
+{
+	unsigned int d, i;
+	u32 value;
+
+	if (!ultra_captured[0] || ultra.gated != 3 || ultra.down != 0xff ||
+	    !irqs_disabled() || num_online_cpus() != 1 || !pm_resume_via_firmware())
+		return false;
+	for (d = 0; d < 2; d++) {
+		void __iomem *pmc = ultra.pmc[d];
+
+		if (!ultra_pmc_idle(&ultra_offline[0][d], d) ||
+		    readl(ultra.mcps[d]) != 8 || readl(ultra.cpu_status[d] + 0xe0) != 0x89 ||
+		    readl(pmc + 0x14c) || (readl(pmc + 0x150) & 0x80000001) != 0x80000001 ||
+		    readl(pmc + 0x154) != 8 || readl(pmc + 0x2020) || readl(pmc + 0x2024) ||
+		    readl(pmc + 0x2028) || !ultra_powered(readl(ultra.gpx[d])) ||
+		    !ultra_powered(readl(ultra.afr[d])) || readl(ultra.gpx[d] + 0x110) != 0xf0003ff)
+			return false;
+		for (i = 0; i < 4; i++)
+			if (readl(pmc + 0x2000 + 4 * i) != 3)
+				return false;
+		for (i = 0; i < 5; i++) {
+			void __iomem *vote = ultra.voters[d] + i * M5_PMC_STRIDE;
+
+			if (readl(vote) || readl(vote + 4))
+				return false;
+		}
+	}
+	for (d = 0; d < 2; d++) {
+		void __iomem *pmc = ultra.pmc[d];
+
+		for (i = 0; i < 4; i++) {
+			void __iomem *reg = pmc + 0x2000 + 4 * i;
+			u32 saved = ultra_offline[0][d].rails[i];
+
+			writel(saved, reg);
+			if (readl(reg) != saved)
+				return false;
+		}
+		if (readl_poll_timeout_atomic(pmc + 0x150, value,
+					      (value & 0x80000001) == 0x80000001, 1, 10000))
+			return false;
+	}
+	for (d = 0; d < 2; d++) {
+		void __iomem *pmc = ultra.pmc[d];
+		struct ultra_snapshot *p = &ultra_offline[0][d];
+
+		writel(p->extra, pmc + 0x2024);
+		writel(p->rails[4], pmc + 0x2020);
+		writel(p->rails[5], pmc + 0x2028);
+		if (readl(pmc + 0x2024) != p->extra || readl(pmc + 0x2020) != p->rails[4] ||
+		    readl(pmc + 0x2028) != p->rails[5])
+			return false;
+	}
+	for (d = 0; d < 2; d++) {
+		void __iomem *reg = ultra.gpx[d] + 0x110;
+		int ret;
+
+		value = readl(reg);
+		if (value != 0xf0003ff || !ultra_powered(readl(ultra.afr[d])))
+			return false;
+		writel(value & ~PS_TARGET, reg);
+		ret = readl_poll_timeout_atomic(reg, value,
+					       !(value & (PS_TARGET | PS_ACTUAL | PS_BUSY)),
+					       1, PS_OFF_TIMEOUT_US);
+		if (ret || !ultra_powered(readl(ultra.afr[d])))
+			return false;
+	}
+	return true;
+}
+
+static bool ultra_sio_return(unsigned int d)
+{
+	const struct ultra_snapshot *saved = &ultra_offline[0][d];
+	void __iomem *io = ultra.periph[d], *parent = io + 0x290, *child = io + 0x2a0;
+	u32 fabric = readl(io + 0x288), sio = readl(parent), cpu = readl(child);
+	u32 now, mask = PS_TARGET | PS_ACTUAL | PS_AUTO_ENABLE | PS_BUSY | PS_DEV_DISABLE | PS_RESET;
+	int ret = 0;
+
+	if (!ultra_sio_restore_ok(saved, d, fabric, sio, cpu))
+		return false;
+	/* Raise the parent before the child. Return the original
+	 * automatic policy even if the child times out.
+	 */
+	if (!ultra_powered(sio))
+		ret = sleep_ps_restore(parent, saved->sio & ~PS_AUTO_ENABLE);
+	if (!ret && ultra_powered(readl(parent)) && !ultra_powered(cpu))
+		ret = sleep_ps_restore(child, saved->sio_cpu);
+	if ((saved->sio & PS_AUTO_ENABLE) && !(readl(parent) & PS_AUTO_ENABLE))
+		writel((readl(parent) & PS_AUTO_STATE) | PS_AUTO_ENABLE | PS_TARGET, parent);
+	if (!ret)
+		ret = readl_poll_timeout_atomic(parent, now, (now & mask) == (saved->sio & mask),
+						1, PS_OFF_TIMEOUT_US);
+	sio = readl(parent);
+	cpu = readl(child);
+	return !ret && (cpu & mask) == (saved->sio_cpu & mask) &&
+	       (sio & mask) == (saved->sio & mask);
+}
+
+/*
+ * A PMP that ran before the sleep: its words were automatic then, and the wake drops that.
+ * Raise the SRAM, then the core, without it.
+ */
+static bool ultra_pmp_domains_return(unsigned int d)
+{
+	static const unsigned int offset[] = { 0x130, 0x128 };
+	u32 pms = readl(ultra.display[d] + 0x100);
+	unsigned int i;
+
+	if (!ultra_powered(pms) || (pms & PS_RESET))
+		return false;
+	for (i = 0; i < ARRAY_SIZE(offset); i++) {
+		void __iomem *reg = ultra.display[d] + offset[i];
+		u32 word = ultra_pmp_raise(readl(reg));
+
+		if (!word)
+			return false;
+		writel(word, reg);
+		if (readl_poll_timeout_atomic(reg, word, ultra_domain_manual(word, true), 1,
+					      PS_OFF_TIMEOUT_US))
+			return false;
+	}
+	return true;
+}
+
+/* One that never started: its words were manual, and on. */
+static bool ultra_idle_pmp_domains_return(unsigned int d, const struct ultra_domains *saved,
+					  const struct ultra_domains *now)
+{
+	void __iomem *ps = ultra.display[d];
+
+	if (!ultra_powered(saved->pms) || !ultra_powered(now->pms) ||
+	    ((saved->pms ^ now->pms) & (PS_AUTO_ENABLE | PS_TARGET | PS_RESET)) ||
+	    !ultra_domain_manual(saved->pmp, true))
+		return false;
+	if (!ultra_powered(now->sram)) {
+		if (!ultra_domain_manual(saved->sram, true) ||
+		    !ultra_domain_manual(now->sram, false) ||
+		    sleep_ps_restore(ps + 0x130, saved->sram))
+			return false;
+	}
+	if (!ultra_powered(readl(ps + 0x130)))
+		return false;
+	return ultra_domain_manual(now->pmp, true) ||
+	       (ultra_domain_manual(now->pmp, false) &&
+		!sleep_ps_restore(ps + 0x128, saved->pmp));
+}
+
+static bool ultra_domains_return(unsigned int d)
+{
+	struct ultra_domains now, *saved = &ultra_saved_domains[d];
+	void __iomem *ane = ultra.periph[d] + 0x3a8;
+	u32 value;
+
+	ultra_read_domains(d, &now, "wake");
+	if (ultra.pmp[d] ? !ultra_pmp_domains_return(d) :
+			   !ultra_idle_pmp_domains_return(d, saved, &now))
+		return false;
+	if (!ultra_pmp_returned(d))
+		return false;
+
+	/* Die 0 is genpd-managed. Leave that island to its owner. */
+	if (d && now.ane != saved->ane) {
+		void __iomem *gate = ultra.sw[d] + 0x1480;
+		int ret;
+
+		ultra_read_domains(d, &now, "pre-drop");
+		if (!ultra_ane_can_drop(saved, &now) || readl(ane) != now.ane)
+			return false;
+		writel(now.ane & ~PS_TARGET, ane);
+		ret = readl_poll_timeout_atomic(ane, value, value == saved->ane,
+						1, PS_OFF_TIMEOUT_US);
+		if (!ret)
+			ret = readl_poll_timeout_atomic(gate, value, value == saved->gate[0],
+							1, PS_OFF_TIMEOUT_US);
+		if (ret)
+			return false;
+	}
+	ultra_read_domains(d, &now, "return");
+	return ultra_domain_manual(now.pmp, true) && ultra_pmp_returned(d) &&
+	       (!d || (now.gate[0] == 0xc0090300 && ultra_ane_children_idle(&now) &&
+		       ultra_ane_idle(&ultra_cl[5])));
+}
+
+/* Check all slots before sending a single pulse. Any failed start is
+ * terminal, with the holding pen closed and the existing watchdog live.
+ */
+static void ultra_wake_pen(void)
+{
+	bool storage;
+	unsigned int cpu, d, i;
+	u64 start;
+
+	if (!ultra_after_wake() || readq(ultra_boot_slot) != ultra_boot_locked ||
+	    !apple_sleep_managed_owner() || num_online_cpus() != 1)
+		goto refused;
+	spin_table_stop_finished();
+	aic_sleep_restore();
+	if (ultra_wake_status("physical"))
+		goto refused;
+	if (ultra_session_task()) {
+		ultra_smc_physical = ultra_smc_reason();
+		ultra_smc_level = aic_sleep_irq_level(ultra_smc_irq);
+		ultra_physical_reason = ultra_pmu_reason();
+		ultra_physical_level = aic_sleep_irq_level(ultra_pmu_irq);
+	}
+	for (cpu = 1; cpu < ARRAY_SIZE(ultra_cpus); cpu++) {
+		struct ultra_cpu *uc = &ultra_cpus[cpu];
+		void __iomem *slot = sleep_cpu_slot[cpu];
+
+		if (!slot || !uc->vector || !spin_table_cpu_tracked_off(cpu) ||
+		    uc->jumped || uc->returned || !uc->saved ||
+		    !ultra_vector_valid(readq(uc->vector), ultra_boot_locked, uc->saved) ||
+		    sleep_cpu_slot_read(slot, 0) != cpu_logical_map(cpu) ||
+		    !sleep_cpu_slot_read(slot, 16) || sleep_cpu_slot_read(slot, 8) != uc->flag) {
+			goto refused;
+		}
+	}
+	for (d = 0; d < 2; d++)
+		for (i = 0; i <= 0xc0; i += 0xc0) {
+			void __iomem *reg = ultra.gate[d] + i;
+			u32 v = readl(reg);
+
+			if (!(v & PWRGATE_ON)) {
+				writel(v | PWRGATE_ON, reg);
+				if (readl(reg) != (v | PWRGATE_ON))
+					goto refused;
+			}
+		}
+	dsb(sy);
+	start = read_sysreg(cntpct_el0);
+	for (cpu = 1; cpu < ARRAY_SIZE(ultra_cpus); cpu++) {
+		struct ultra_cpu *uc = &ultra_cpus[cpu];
+		void __iomem *slot = sleep_cpu_slot[cpu];
+		u64 id = cpu_logical_map(cpu), flag;
+		unsigned int us;
+
+		if (sleep_cpu_slot_read(slot, 8) != uc->flag ||
+		    readl(ultra_wd_page + WDT_WD2_COUNT) >= 5 * WDT_TICKS_PER_S ||
+		    readl(ultra_wd_page + WDT_WD2_CTL) != 5)
+			goto refused;
+		sleep_cpu_start_request(ultra.s, id);
+		readl(sleep_cpu_bank(ultra.s, id) + CPU_START_CLUSTER(sleep_cpu_cluster(ultra.s, id)));
+		for (us = 0; us < 100000; us += 10) {
+			flag = sleep_cpu_slot_read(slot, 8);
+			if (flag == uc->flag + 2)
+				break;
+			udelay(10);
+		}
+		if (us == 100000) {
+			goto refused;
+		}
+		uc->jumped = true;
+	}
+	if (!ultra_return_graphics()) {
+		return;
+	}
+	if (ultra_session_task()) {
+		bool local = ultra_domains_return(0);
+		bool fabric = ultra_remote_requests(true);
+		bool peer = ultra_domains_return(1);
+		bool sio0 = ultra_sio_return(0);
+		bool sio1 = fabric && ultra_sio_return(1);
+
+		ultra_domains_ready = local && peer && sio0 && sio1;
+	}
+	ultra_pins_ready = ultra_pins_cycle(true);
+	if (ultra_session_task()) {
+		ultra_qspi_ready = ultra_qspi_cycle(true);
+	}
+	storage = ultra_ans_wake_power();
+	/* AP ON acknowledges CPU0 even if storage is fenced. Only issue
+	 * the storage wake notification when both switches have opened.
+	 */
+	if (readl(ultra_wd_page + WDT_WD2_CTL) == 5 &&
+	    readl(ultra_wd_page + WDT_WD2_COUNT) < 4 * WDT_TICKS_PER_S &&
+	    ultra_smc_resume(storage)) {
+		/* Leave the wake record undisturbed through AP ON and waka. */
+		sleep_rtc_restore(ultra.s, t6050_sleep_pmu_write);
+		ultra_resume_cpus();
+	}
+refused:
+	return;
+}
+
+/* A real retained arm64 frame, still in the shutdown capture. With ANS,
+ * SEP and the GPU stopped there is no ordinary device unwind yet.
+ */
+static void ultra_engine_enter(void)
+{
+	struct aura_s2r_mailbox *m = ultra.s->mbox;
+	u64 timer = read_sysreg(cntkctl_el1);
+	u64 siq = read_sysreg_s(SYS_APL_SIQ_CFG_EL1);
+	int ret;
+
+	if (!sleep_save_stash || !ultra_return_ready || !irqs_disabled() ||
+	    !apple_sleep_managed_owner() || !ultra.ans_halted || !ultra.watchdog_armed ||
+	    !is_kernel_in_hyp_mode() || READ_ONCE(ctxr_stay_el2) != 1)
+		return;
+	ret = cpu_suspend(ultra_asleep.confirmed, ultra_engine_save);
+	if (ret) {
+		return;
+	}
+	write_sysreg(timer, cntkctl_el1);
+	isb();
+	write_sysreg_s(siq, SYS_APL_SIQ_CFG_EL1);
+	isb();
+	dcache_inval_poc((unsigned long)m, (unsigned long)(m + 1));
+	if (!irqs_disabled() || raw_smp_processor_id() || !is_kernel_in_hyp_mode() ||
+	    !ultra_return_mailbox(m, cpu_logical_map(0), true))
+		goto halt;
+	pm_set_resume_via_firmware();
+	ultra_restore(cpu_logical_map(0));
+	if (this_cpu_read(ultra_restored) && readl(ultra_wd_page + WDT_WD2_CTL) == 5 &&
+	    readl(ultra_wd_page + WDT_WD2_ALARM) == 10 * WDT_TICKS_PER_S &&
+	    readl(ultra_wd_page + 0x24) == 60 * WDT_TICKS_PER_S)
+		ultra_wake_pen();
+	if (ultra_devices_ready)
+		return;
+halt:
+	pr_emerg("apple-sleep: wake failed, waiting for reset\n");
+	for (;;)
+		wfe();
+}
+#else
+static bool ultra_engine_ready(bool final) { return false; }
+static void ultra_engine_enter(void) { unreachable(); }
+#endif
+
+static int ultra_commit(struct apple_sleep_coproc *gpu)
+{
+	int ret;
+	u32 ps = readl(ultra.periph[0] + 0x298);
+	bool wake = pm_wakeup_pending();
+
+	lockdep_assert_irqs_disabled();
+
+	if (ultra_engine_enabled) {
+		u32 a = readl(ultra.periph[0] + 0x138), b = readl(ultra.periph[0] + 0x178);
+
+		if (ultra_session_task()) {
+			if (!ultra_remote_requests(false))
+				return -EIO;
+			for (int d = 0; d < 2; d++)
+				ultra_read_domains(d, &ultra_saved_domains[d], "save");
+		}
+		if (!ultra_fabric_request(a) || !ultra_fabric_request(b))
+			return -EIO;
+	}
+	if (ultra_engine_enabled)
+		ultra_irq_links(false);
+	if (ultra_engine_enabled && !ultra_pins_cycle(false))
+		return -EBUSY;
+	if (ultra_engine_enabled && ultra_session_task()) {
+		ultra_qspi_ready = false;
+		if (!ultra_qspi_cycle(false))
+			return -EBUSY;
+	}
+	if (ultra_engine_enabled && !ultra_atc_snapshot(true))
+		return -EBUSY;
+	if (!READ_ONCE(ultra_shn) || !apple_sleep_enclave_registered() ||
+	    !ultra_sep_active || !apple_sleep_managed_ans() || !ultra_sep_ready(ps) ||
+	    wake || !ultra_gpu_seen || !ultra_gpu_active || !gpu || !gpu->ready ||
+	    gpu->stopped || !gpu->last_stop || !gpu->data || ultra_asleep.count != 5 ||
+	    !ultra_engine_enabled || !ultra.context || ultra.suspended != 8 || !ultra.active ||
+	    !ultra_session_task() || READ_ONCE(ultra.s->mbox->resume_pa))
+		return -EBUSY;
+
+	if (smp_processor_id() || !ultra_late_layout() ||
+	    !time_before(jiffies, ultra_deadline) || pm_wakeup_pending() ||
+	    !ultra_late_ready(ultra_offline[0]) || apple_sleep_coprocs_check_all())
+		return -EBUSY;
+	ret = ultra.ans_halt ? ultra_ans_preflight() : -ENODEV;
+	if (ret)
+		return ret;
+	if (ultra_gp_restart && !ultra_engine_ready(false))
+		return -EBUSY;
+	if (ultra_session_task()) {
+		if (ultra_engine_enabled) {
+			ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_STAMPS, 0,
+					      ultra_stamp_before);
+			if (ret && ret != -ENOENT)
+				return ret;
+			if (ultra_alarm_snapshot(ultra.s) ||
+			    ultra.s->region->alarm_valid != !!ultra_caller_target ||
+			    ultra_gp_wake_check() || pm_wakeup_pending())
+				return -EBUSY;
+		}
+		/* Point of no return. Only this GPU, never all registered devices. */
+		ultra_phase = ULTRA_COMMITTED;
+		WRITE_ONCE(ultra_terminal, true);
+		ret = gpu->last_stop(gpu->data);
+		dsb(sy);
+		if (ret)
+			goto reset;
+	}
+	ultra_in_stop = true;
+	ret = apple_sleep_enclave_stop_all();
+	ultra_in_stop = false;
+	if (ret) {
+		if (!ultra_terminal)
+			return ret;
+		goto reset;
+	}
+
+	ret = readl_poll_timeout_atomic(ultra.periph[0] + 0x298, ps,
+					(ps & (PS_DEV_DISABLE | PS_ACTUAL)) == PS_DEV_DISABLE,
+					20, 5000000);
+	if (!ret)
+		ultra_terminal_ans();
+	if (ultra_devices_ready)
+		return 0;
+reset:
+	pr_emerg("apple-sleep: power transition failed after commit, waiting for reset\n");
+	for (;;)
+		wfe();
+}
+
+/*
+ * Discover the two mask banks separately. The status bank has its
+ * own opt-in readback and is never written.
+ */
+#define ULTRA_WAKE_WORDS (T6050_WAKE_WORDS + 1)
+
+struct ultra_wake_bank {
+	void __iomem *base[2];
+	u32 saved[ULTRA_WAKE_WORDS];
+	u32 implemented[ULTRA_WAKE_WORDS];
+	u32 mask[ULTRA_WAKE_WORDS];
+};
+
+static struct {
+	struct ultra_wake_bank bank[2];
+	u32 allowed[ULTRA_WAKE_WORDS];
+	unsigned int sampled;
+	bool qualified, tested, pending, armed, failed, status_checked;
+} ultra_wake;
+
+static bool ultra_session_prepared;
+
+static bool ultra_wake_ready(void)
+{
+	return (ultra_wake.tested || (ultra_session_prepared && ultra_wake.qualified)) &&
+	       ultra_wake.status_checked && !ultra_wake.failed &&
+	       !ultra_wake.armed && !ultra_wake.pending;
+}
+
+static bool ultra_wake_valid(void)
+{
+	return ultra_wake.armed && !ultra_wake.failed;
+}
+
+static int ultra_wake_source(u32 *allowed, bool gfx, u32 id)
+{
+	if (id >= (gfx ? 32 : 32 * T6050_WAKE_WORDS))
+		return -EINVAL;
+	allowed[gfx ? T6050_WAKE_WORDS : id / 32] |= BIT(id % 32);
+	return 0;
+}
+
+static int ultra_wake_map(struct device *dev)
+{
+	static const char * const names[2][2] = {
+		{ "wake", "wake-gfx" }, { "wake-die1", "wake-gfx-die1" },
+	};
+	struct device_node *np = dev->of_node;
+	unsigned int gfx, d;
+
+	memset(&ultra_wake, 0, sizeof(ultra_wake));
+	for (gfx = 0; gfx < 2; gfx++) {
+		const char *prop = gfx ? "apple,wake-enable-gfx" : "apple,wake-enable";
+		u32 ids[64];
+		int i, n = of_property_read_variable_u32_array(np, prop, ids, 1,
+							      ARRAY_SIZE(ids));
+
+		if (n < 1)
+			return -EINVAL;
+		for (i = 0; i < n; i++)
+			if (ultra_wake_source(ultra_wake.allowed, gfx, ids[i]))
+				return -EINVAL;
+
+		for (d = 0; d < 2; d++) {
+			const char *name = names[d][gfx];
+			struct resource res;
+			u64 start = (gfx ? 0x2388004000ULL : 0x288004000ULL) + ((u64)d << 38);
+			int idx = of_property_match_string(np, "reg-names", name);
+			void __iomem *base;
+
+			if (idx < 0 || of_address_to_resource(np, idx, &res) ||
+			    res.start != start || resource_size(&res) != 0x4000)
+				return -EINVAL;
+			base = apple_sleep_map(dev, name);
+			if (IS_ERR(base))
+				return PTR_ERR(base);
+			ultra_wake.bank[d].base[gfx] = base + T6050_WAKE_ENABLE;
+		}
+	}
+	return 0;
+}
+
+static void __iomem *ultra_wake_reg(unsigned int die, unsigned int word)
+{
+	struct ultra_wake_bank *b = &ultra_wake.bank[die];
+
+	return word == T6050_WAKE_WORDS ? b->base[1] : b->base[0] + word * 4;
+}
+
+/* For timed wake, allow only the primary PMU wake line.
+ * Never unmask a source outside the discovered device-tree set.
+ */
+static u32 ultra_managed_wake_mask(bool isolated, unsigned int die, unsigned int word,
+				 u32 implemented, u32 normal)
+{
+	if (!isolated)
+		return normal;
+	if (!die && word == ULTRA_PMU_WAKE / 32)
+		return implemented & (normal | ~BIT(ULTRA_PMU_WAKE % 32));
+	return implemented;
+}
+
+static u32 ultra_session_wake_mask(unsigned int die, unsigned int word, u32 implemented,
+				   u32 normal, bool alarm)
+{
+	if (!alarm && !die && word == ULTRA_PMU_WAKE / 32)
+		return implemented;
+	if (!die && word == ULTRA_SMC_WORD)
+		return implemented & (normal | ~ULTRA_SMC_BITS);
+	return ultra_managed_wake_mask(true, die, word, implemented, normal);
+}
+
+static u32 ultra_wake_target(unsigned int die, unsigned int word, bool armed)
+{
+	struct ultra_wake_bank *b = &ultra_wake.bank[die];
+
+	if (!armed)
+		return b->saved[word];
+	if (ultra_gp_restart && READ_ONCE(ultra_session_owner))
+		return ultra_session_wake_mask(die, word, b->implemented[word], b->mask[word],
+					       ultra_caller_target || ultra.s->smc_event_taken);
+	return ultra_managed_wake_mask(ultra_gp_restart, die, word, b->implemented[word],
+				     b->mask[word]);
+}
+
+static bool ultra_wake_matches(bool armed)
+{
+	unsigned int d, i;
+
+	for (d = 0; d < 2; d++) {
+		for (i = 0; i < ULTRA_WAKE_WORDS; i++)
+			if (readl(ultra_wake_reg(d, i)) != ultra_wake_target(d, i, armed))
+				return false;
+	}
+	return true;
+}
+
+/* Button-only entry normally masks the PMU. Open only its verified
+ * die-zero source and keep the SMC mailbox enabled for a second event.
+ */
+static void ultra_event_wake(struct apple_sleep *s)
+{
+	unsigned int word = ULTRA_PMU_WAKE / 32;
+	u32 target = ultra_wake_target(0, word, true);
+
+	if (!(target & BIT(ULTRA_PMU_WAKE % 32))) {
+		writel(target, ultra_wake_reg(0, word));
+		if (ultra_wake_matches(true))
+			return;
+	}
+
+	/* The event may need a second press. Keep the original wake
+	 * sources rather than losing the session after device shutdown.
+	 */
+	dev_warn(s->dev, "cannot enable PMU wake for the idle event\n");
+	sleep_rtc_restore(s, t6050_sleep_pmu_write);
+	s->smc_event_taken = false;
+	writel(ultra_wake_target(0, word, true), ultra_wake_reg(0, word));
+	if (!ultra_wake_matches(true))
+		dev_warn(s->dev, "cannot restore the original wake mask\n");
+}
+
+static int ultra_wake_plan(u32 implemented, u32 allowed, u32 saved, u32 *mask)
+{
+	/* A word already all masked cannot demonstrate independent banks. */
+	if ((allowed & ~implemented) || (saved & ~implemented) || saved == implemented)
+		return -EINVAL;
+	*mask = implemented & ~allowed;
+	return 0;
+}
+
+static int ultra_wake_discover(void)
+{
+	unsigned int d, i;
+
+	if (!ultra_wake_matches(false))
+		return -EBUSY;
+	/* Probe one word at a time, checking the peer before restoring it.
+	 * Always run before device suspend. A deep default can
+	 * arrive with a distant alarm, which the caller checks again
+	 * after restoring the masks.
+	 */
+	for (d = 0; d < 2; d++) {
+		struct ultra_wake_bank *b = &ultra_wake.bank[d];
+
+		for (i = 0; i < ULTRA_WAKE_WORDS; i++) {
+			void __iomem *reg = ultra_wake_reg(d, i);
+			unsigned long flags;
+			u32 peer, restored;
+
+			local_irq_save(flags);
+			writel(U32_MAX, reg);
+			b->implemented[i] = readl(reg);
+			peer = readl(ultra_wake_reg(!d, i));
+			writel(b->saved[i], reg);
+			restored = readl(reg);
+			local_irq_restore(flags);
+			if (restored != b->saved[i] || !ultra_wake_matches(false)) {
+				ultra_wake.failed = true;
+				return -EIO;
+			}
+			if (peer != ultra_wake.bank[!d].saved[i] ||
+			    ultra_wake_plan(b->implemented[i], ultra_wake.allowed[i],
+					    b->saved[i], &b->mask[i]))
+				return -EOPNOTSUPP;
+		}
+	}
+	ultra_wake.qualified = true;
+	return 0;
+}
+
+static void ultra_wake_write(bool arm)
+{
+	int d;
+	unsigned int i;
+
+	/* Finish on the boot die, which receives the PMU alarm. */
+	for (d = 1; d >= 0; d--) {
+		for (i = 0; i < ULTRA_WAKE_WORDS; i++)
+			writel(ultra_wake_target(d, i, arm), ultra_wake_reg(d, i));
+	}
+}
+
+static unsigned int ultra_status_offset(unsigned int index)
+{
+	if (index >= ULTRA_WAKE_WORDS)
+		return 0;
+	return index == T6050_WAKE_WORDS ? T6050_WAKE_STATUS_GFX :
+	       T6050_WAKE_STATUS + sizeof(u32) * index;
+}
+
+/* The latches are sticky. Report a pending source separately from
+ * the enable readback. Only inspect them after an awake read passed.
+ */
+static int ultra_wake_status(const char *phase)
+{
+	unsigned int d, i;
+
+	for (d = 0; d < 2; d++) {
+		struct ultra_wake_bank *b = &ultra_wake.bank[d];
+		u32 pending = 0;
+
+		for (i = 0; i < ULTRA_WAKE_WORDS; i++) {
+			void __iomem *base = b->base[i == T6050_WAKE_WORDS];
+			u32 value;
+
+			value = readl(base + (ultra_status_offset(i) - T6050_WAKE_ENABLE));
+			if (value & ~b->implemented[i])
+				return -EIO;
+			if (value & ultra_wake.allowed[i])
+				pending |= BIT(i);
+		}
+	}
+	return 0;
+}
+
+static u32 __maybe_unused ultra_pmu_reason(void)
+{
+	unsigned int offset = ultra_status_offset(ULTRA_PMU_WAKE / 32) - T6050_WAKE_ENABLE;
+
+	return readl(ultra_wake.bank[0].base[0] + offset);
+}
+
+static u32 ultra_smc_reason(void)
+{
+	unsigned int offset = ultra_status_offset(ULTRA_SMC_WORD) - T6050_WAKE_ENABLE;
+
+	return readl(ultra_wake.bank[0].base[0] + offset);
+}
+
+static bool ultra_smc_quiet(void)
+{
+	int level = aic_sleep_irq_level(ultra_smc_irq);
+	u32 word = ultra_smc_reason();
+	u32 mask = ultra_wake_target(0, ULTRA_SMC_WORD, true);
+
+	bool old = ultra_old_mailbox(ultra_repeat_entry(), ultra_smc_physical, ultra_smc_level,
+				     ultra_smc_prior, word, level);
+
+	/* If the latch clears, never accept a later edge as an old one. */
+	if (!(word & ULTRA_SMC_BITS))
+		ultra_smc_prior = 0;
+	return (ultra_wake.allowed[ULTRA_SMC_WORD] & ULTRA_SMC_BITS) == ULTRA_SMC_BITS &&
+	       !(mask & ULTRA_SMC_BITS) && !level && (!(word & ULTRA_SMC_BITS) || old);
+}
+
+/* An alarm that woke the machine may remain recorded across mask
+ * restore. Accept exactly that word only when it also predates the
+ * new comparator, the actual IRQ is low and the new alarm is far
+ * from expiry. Never write or acknowledge a wake status word.
+ */
+static bool __maybe_unused ultra_prior_alarm(bool repeat, u32 physical, u32 prior,
+					    u32 now, int level, bool armed, bool early)
+{
+	return repeat && physical == BIT(ULTRA_PMU_WAKE % 32) && prior == physical &&
+	       now == prior && !level && armed && early;
+}
+
+static int __maybe_unused ultra_gp_wake_check(void)
+{
+	const unsigned int i = ULTRA_PMU_WAKE / 32;
+	u32 bit = BIT(ULTRA_PMU_WAKE % 32), status;
+
+	if (!ultra_gp_restart || !ultra_wake_valid() || !ultra_wake.status_checked ||
+	    !(ultra_wake.allowed[i] & bit) ||
+	    (!!(ultra_wake_target(0, i, true) & bit) == !!ultra_caller_target) ||
+	    !ultra_wake_matches(true))
+		return -EBUSY;
+	status = ultra_pmu_reason();
+	if (ultra_session_task()) {
+		int level = aic_sleep_irq_level(ultra_pmu_irq);
+		bool early = time_before(jiffies, ultra_deadline);
+		bool old = ultra_prior_alarm(ultra_repeat_entry(), ultra_physical_reason,
+					     ultra_prior_reason, status, level,
+					     ultra_alarm_checked, early);
+
+		if (!ultra_smc_quiet())
+			return -EBUSY;
+		if (old)
+			return 0;
+		if (level || !ultra_alarm_checked || !early)
+			return -EBUSY;
+		/* A later rising edge must never inherit the exception. */
+		if (!(status & bit))
+			ultra_prior_reason = 0;
+	}
+	return status & bit ? -EBUSY : 0;
+}
+
+static int ultra_wake_restore(void)
+{
+	bool held = ultra_wake_matches(true), restored;
+
+	ultra_wake_write(false);
+	ultra.s->smc_event_taken = false;
+	ultra_wake.armed = false;
+	restored = ultra_wake_matches(false);
+	ultra_wake.failed = !restored || !held;
+	return ultra_wake.failed ? -EIO : 0;
+}
+
+static int ultra_wake_apply(void)
+{
+	if (!ultra_wake.qualified || ultra_wake.failed || !ultra_wake_matches(false))
+		return -EBUSY;
+	ultra_wake_write(true);
+	ultra_wake.armed = true;
+	if (!ultra_wake_matches(true)) {
+		ultra_wake_restore();
+		return -EIO;
+	}
+	return 0;
+}
+
+static void ultra_save_wake_bank(void)
+{
+	unsigned int d = ultra_wake.sampled, i;
+
+	for (i = 0; i < ULTRA_WAKE_WORDS; i++) {
+		ultra_wake.bank[d].saved[i] = readl(ultra_wake_reg(d, i));
+	}
+	ultra_wake.sampled++;
+}
+
+/* Qualify once per boot before device PM. Partial discovery is never
+ * reused. Keep the masks restored until the device transition, which
+ * verifies both banks again.
+ */
+static int __maybe_unused ultra_session_prepare_locked(struct apple_sleep *s)
+{
+	struct ultra_snapshot snap = {};
+	unsigned int i;
+	int ret;
+
+	if (ultra_session_prepared || ultra_session_owner || ultra_used ||
+	    ultra_phase != ULTRA_IDLE || ultra_terminal || ultra.gated || ultra.down || ultra.active ||
+	    ultra.pending || ultra_mask_restore_failed || ultra_wake.failed || ultra_wake.armed ||
+	    ultra_wake.pending || num_online_cpus() != ARRAY_SIZE(ultra_cpus) ||
+	    READ_ONCE(s->mbox->resumes) || READ_ONCE(s->mbox->resume_pa))
+		return -EBUSY;
+
+	/* Restart read-only discovery from the beginning after a busy
+	 * device or allocation failure. Never clear a failed restoration.
+	 */
+	ultra_wake.sampled = 0;
+	ultra_wake.status_checked = false;
+	ultra_wake.qualified = false;
+	ultra.audit_pages = 0;
+	ultra.audit_banks = 0;
+	ultra_sync_seen = 0;
+	ultra_table_seen = 0;
+	ultra_loader_checked = false;
+	ultra_bridge_step = 0;
+	ultra_vector_checks = 0;
+	ultra_masks_checked = false;
+	for (i = 0; i < 6; i++) {
+		ret = ultra_sync_probe(i);
+		if (ret)
+			return ret;
+	}
+	ret = ultra_loader_probe();
+	if (!ret)
+		ret = ultra_vector_probe();
+	if (ret || !ultra_return_ready || !ultra_boot_slot || !ultra_boot_locked)
+		return ret ?: -EINVAL;
+	cpus_write_lock();
+	ret = stop_machine_cpuslocked(ultra_check_cpu_masks, NULL, cpumask_of(0));
+	cpus_write_unlock();
+	if (ret)
+		return ret;
+	ultra_masks_checked = true;
+	for (i = 0; i < 2 * ULTRA_PAGES; i++) {
+		ret = ultra_page_read(i / ULTRA_PAGES, i % ULTRA_PAGES, &snap, true);
+		if (ret)
+			return ret;
+		ultra.audit_pages++;
+	}
+	for (i = 0; i < 2; i++) {
+		ret = ultra_display_audit();
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < 4; i++) {
+		ret = ultra_bridge_probe(i);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < 6; i++) {
+		ret = ultra_table_probe(i);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(ultra_wake.bank); i++)
+		ultra_save_wake_bank();
+	ret = ultra_wake_discover();
+	if (ret || !ultra_wake_matches(false))
+		return ret ?: -EIO;
+	ret = ultra_wake_status("awake");
+	if (ret)
+		return ret;
+	ultra_wake.status_checked = true;
+	cpus_write_lock();
+	for (i = 1; i < ARRAY_SIZE(ultra_cl); i++) {
+		ret = ultra_inspect(s, &ultra_cl[i], i);
+		if (ret)
+			break;
+	}
+	cpus_write_unlock();
+	if (ret)
+		return ret;
+	ultra_session_prepared = true;
+	if (!ultra_session_ready()) {
+		ultra_session_prepared = false;
+		return -EBUSY;
+	}
+	return 0;
+}
+
+static const struct platform_s2idle_ops ultra_s2idle_ops;
+
+#if IS_BUILTIN(CONFIG_RTC_CLASS)
+/* Qualify once on explicit selection, before publishing deep as current.
+ * Always recheck the live prerequisites at the point of entry.
+ */
+static int ultra_managed_select(void)
+{
+	struct rtc_device *rtc;
+	struct rtc_wkalrm alarm;
+	cpumask_var_t saved;
+	unsigned int flags;
+	int ret, restore;
+
+	if (!capable(CAP_SYS_BOOT) || current->flags & PF_KTHREAD ||
+	    is_global_init(current) || !cpumask_test_cpu(0, current->cpus_ptr))
+		return -EPERM;
+	if (!alloc_cpumask_var(&saved, GFP_KERNEL))
+		return -ENOMEM;
+	cpumask_copy(saved, current->cpus_ptr);
+	ret = set_cpus_allowed_ptr(current, cpumask_of(0));
+	if (ret)
+		goto free;
+	flags = lock_system_sleep();
+	if (ultra_session_prepared)
+		goto done;
+	ret = -EBUSY;
+	rtc = ultra_rtc_open();
+	if (rtc) {
+		if (of_device_is_compatible(rtc->dev.parent->of_node, "apple,t6050-pmu-rtc") &&
+		    rtc_read_next_alarm(rtc, &alarm) == -ENOENT && !__rtc_read_alarm(rtc, &alarm) &&
+		    !alarm.enabled && !alarm.pending)
+			ret = ultra_session_prepare_locked(ultra.s);
+		rtc_class_close(rtc);
+	}
+	dev_dbg(ultra.s->dev, "session prepared %d\n", ret);
+done:
+	unlock_system_sleep(flags);
+	restore = set_cpus_allowed_ptr(current, saved);
+	if (!ret)
+		ret = restore;
+free:
+	free_cpumask_var(saved);
+	return ret;
+}
+
+static int ultra_managed_mem(int (*enter)(void), bool *use_s2idle)
+{
+	struct rtc_device *rtc __free(rtc_class_close) = NULL;
+	cpumask_var_t saved;
+	time64_t target;
+	int ret, restore;
+
+	/* A mask that did not hold or restore makes wake unreliable. */
+	if (ultra_mask_restore_failed || ultra_wake.failed)
+		return -EIO;
+	if (!capable(CAP_SYS_BOOT) ||
+	    current->flags & PF_KTHREAD || is_global_init(current) ||
+	    !cpumask_test_cpu(0, current->cpus_ptr))
+		goto idle;
+	/*
+	 * A known veto can still use ordinary s2idle. Alarm timers program
+	 * the RTC during device suspend, too late to qualify a deep wake.
+	 * Never retry once ultra_session_run() has started.
+	 */
+	if (!ultra_pmp_sleeps(0) || !ultra_pmp_sleeps(1)) {
+		dev_info(ultra.s->dev, "a PMP can't stop for deep sleep, suspending to idle instead\n");
+		goto idle;
+	}
+	if (ultra_phase == ULTRA_BLOCKED || num_online_cpus() != ARRAY_SIZE(ultra_cpus) ||
+	    ultra_check_media() || alarmtimer_pending() || !ultra_check_links())
+		goto idle;
+	rtc = ultra_rtc_open();
+	if (!rtc)
+		goto idle;
+	ret = ultra_rtc_target(rtc, &target, true);
+	if (ret == -EBUSY)
+		goto idle;
+	if (ret)
+		return ret;
+	ret = -ENOMEM;
+	if (!alloc_cpumask_var(&saved, GFP_KERNEL))
+		goto out;
+	cpumask_copy(saved, current->cpus_ptr);
+	ret = set_cpus_allowed_ptr(current, cpumask_of(0));
+	if (!ret) {
+		/* A deep default bypasses the sysfs selection.
+		 * Qualify under the same lock and CPU affinity, then recheck
+		 * the caller's alarm before touching any devices.
+		 */
+		if (!ultra_session_prepared) {
+			time64_t verified;
+
+			ret = ultra_session_prepare_locked(ultra.s);
+			if (!ret)
+				ret = ultra_rtc_target(rtc, &verified, true);
+			if (!ret && verified != target)
+				ret = -EBUSY;
+		}
+		/* Never hide a failed interrupt or wake mask restoration. */
+		if (ret && !ultra_mask_restore_failed && !ultra_wake.failed) {
+			*use_s2idle = true;
+			ret = 0;
+		} else if (!ret) {
+			ret = ultra_session_run(enter, target);
+		}
+		restore = set_cpus_allowed_ptr(current, saved);
+		if (!ret)
+			ret = restore;
+	}
+	free_cpumask_var(saved);
+out:
+	return ret;
+
+idle:
+	*use_s2idle = true;
+	return 0;
+}
+#endif
+
+static void ultra_clear_callbacks(void)
+{
+	ultra.managed_wd = NULL;
+	ultra.wd_data = NULL;
+	ultra.managed_smc = NULL;
+	ultra.smc_data = NULL;
+}
+
+static void ultra_check_frozen(struct super_block *sb, void *data)
+{
+	bool *ok = data;
+	unsigned int state;
+
+	if (!sb->s_bdev && !(sb->s_type->fs_flags & FS_REQUIRES_DEV))
+		return;
+	state = READ_ONCE(sb->s_writers.frozen);
+	if (!sb_rdonly(sb) && state != SB_FREEZE_COMPLETE)
+		*ok = false;
+}
+
+static int ultra_begin(void)
+{
+	bool frozen = true;
+
+	/* A normal suspend-to-idle request does not own the storage,
+	 * processor or display power domains.
+	 */
+	if (!READ_ONCE(ultra_session_owner))
+		return 0;
+	if (ultra_phase != ULTRA_PREPARING || !apple_sleep_managed_owner() ||
+	    !ultra_router_active || ultra_gp_hold.owner != current ||
+	    !ultra.pending || !ultra_wake_ready() ||
+	    apple_sleep_resume_mailbox() || ultra_gpu_hook(NULL) ||
+	    READ_ONCE(ultra.s->mbox->resume_pa) || pm_suspend_via_firmware())
+		return -EBUSY;
+	iterate_supers(ultra_check_frozen, &frozen);
+	if (!frozen)
+		return -EROFS;
+
+	ultra.pending = false;
+	ultra.combined_late = true;
+	ultra.watchdog_armed = false;
+	ultra_gpu_seen = false;
+	ultra_wake.pending = true;
+	ultra.warn_cancelled = false;
+	ultra_clear_callbacks();
+	ultra.ans_epoch = READ_ONCE(ultra.s->mbox->resumes);
+	apple_sleep_set_external_resume_mailbox(ultra.s->mbox);
+	WRITE_ONCE(ultra_gpu_active, true);
+	WRITE_ONCE(ultra_sep_active, true);
+	ultra.auss_active = true;
+	ultra.ans_active = true;
+	ultra.context = true;
+	ultra.active = true;
+	ultra_phase = ULTRA_SUSPENDING;
+	smp_store_release(&ultra_device_pm, true);
+	return 0;
+}
+
+static unsigned int ultra_prepared_mask(void)
+{
+	unsigned int mask = 0, i;
+
+	guard(mutex)(&sleep_v27_lock);
+	for (i = 0; i < ARRAY_SIZE(sleep_v27); i++)
+		if (sleep_v27[i].dev && READ_ONCE(sleep_v27[i].prepared))
+			mask |= BIT(i);
+	return mask;
+}
+
+static bool ultra_bank_clear(unsigned int die, bool off)
+{
+	const struct apple_sleep_soc *soc = ultra.s->soc;
+	void __iomem *ps = ultra.display[die], *pmc = ultra.pmc[die];
+	const u32 live = PS_TARGET | PS_ACTUAL | PS_BUSY;
+	unsigned int i, j;
+
+	if (readl(ultra.cluster[die] + 16) != 0xf ||
+	    (readl(pmc + T6050_DISP_PMC_ACK) & 0xf) != 0xf ||
+	    readl(pmc + T6050_DISP_PMC_REQ) != (off ? 0 : 8))
+		return false;
+	for (i = 0; i < 4; i++) {
+		unsigned int idx = die * 4 + i;
+		u32 word = t6050_disp_ext_pmc[i].adma;
+		u32 bit = BIT(t6050_disp_ext_pmc[i].boost);
+
+		if ((readl(ps + SLEEP_REGION_OFFSET(word)) & live) ||
+		    !!(readl(pmc + T6050_DISP_PMC_BOOST) & bit) == off)
+			return false;
+		for (j = 0; j < 7; j++) {
+			word = t6050_display_child(soc, idx, j);
+			if (readl(ps + SLEEP_REGION_OFFSET(word)) & live)
+				return false;
+		}
+		for (j = 0; j < 3; j++) {
+			u32 val = readl(ps + SLEEP_REGION_OFFSET(soc->ps.disp[idx][j]));
+
+			if (off ? !!(val & live) : !t6050_display_word_ready(i + 1, val))
+				return false;
+		}
+	}
+	return true;
+}
+
+static bool ultra_display_ready;
+static const unsigned int ultra_bank_order[] = { 5, 6, 7, 4, 3, 2, 1, 0 };
+
+static bool ultra_disp_stopped(u32 req, u32 seq)
+{
+	return !req && seq == 0x1c00a;
+}
+
+/* No DART, display or TVM reads after dropping this request. */
+static int ultra_bank_gate(unsigned int d)
+{
+	void __iomem *req = ultra.cluster[d] + 0x10, *seq = req + 0x14;
+	u32 val, initial, bank = 0xf << (4 * d), open = 0;
+	int ret;
+
+	guard(mutex)(&t6050_disp_pmc_lock);
+	if ((ultra.down & bank) != bank || !ultra_bank_clear(d, true) ||
+	    readl(ultra.tvm[d]) || (readl(ultra.tvm[d] + 0x2a0) & BIT(1)) ||
+	    readl(seq) != T6050_CLUSTER_SEQ_ON_DONE || readl(req) != 0xf)
+		return -EBUSY;
+	if (ultra.audit_banks == 2) {
+		if (!ultra_status_on(d))
+			return -EBUSY;
+		open = ultra_disp_open(d);
+		if (open) {
+			dev_err(ultra.s->dev, "display die%u gates still open %x\n", d, open);
+			return -EBUSY;
+		}
+	}
+	ultra.gated |= BIT(d);
+	writel(0, req);
+	ret = readl_poll_timeout_atomic(req, val, !(val & 0x1f), 1, 8000);
+	initial = readl(seq);
+	udelay(200);
+	ultra.seq_off[d] = readl(seq);
+	val = readl(req);
+	if (ultra.audit_banks == 2)
+		dev_dbg(ultra.s->dev, "display audit d%u before drop open %x seq %x\n",
+			 d, open, ultra.seq_off[d]);
+	dev_dbg(ultra.s->dev, "cluster display die%u down req %x seq %x/%x ret %d\n",
+		 d, val, initial, ultra.seq_off[d], ret);
+	return ret ?: (ultra_disp_stopped(val, ultra.seq_off[d]) ? 0 : -EIO);
+}
+
+static int ultra_bank_raise(unsigned int d)
+{
+	void __iomem *req = ultra.cluster[d] + 0x10, *seq = req + 0x14;
+	u32 val, status, before;
+	int ret;
+
+	guard(mutex)(&t6050_disp_pmc_lock);
+	val = readl(req);
+	before = readl(seq);
+	if (ultra_devices_ready) {
+		u32 rail = readl(ultra.pmc[d] + T6050_DISP_PMC_REQ);
+
+		if (val != 0x2f || before != T6050_CLUSTER_SEQ_ON_DONE || rail != BIT(3))
+			goto stop;
+		writel(val, req);
+		val = readl(req);
+		if (val != 0xf)
+			goto stop;
+		ultra.gated &= ~BIT(d);
+		return 0;
+stop:
+		dev_emerg(ultra.s->dev,
+			  "display wake failed on die %u: req %#x seq %#x rail %#x, waiting for reset\n",
+			  d, val, before, rail);
+		local_irq_disable();
+		for (;;)
+			wfe();
+	}
+	ret = ultra_disp_stopped(val, before) && before == ultra.seq_off[d] ? 0 : -EIO;
+	writel((val & ~BIT(5)) | 0xf, req);
+	if (readl_poll_timeout_atomic(req, val, (val & 0x1f) == 0xf, 1, 8000) ||
+	    readl_poll_timeout_atomic(seq, status, status == T6050_CLUSTER_SEQ_ON_DONE, 1, 8000))
+		panic("display die%u failed to power up, cannot resume DMA", d);
+	val = readl(req);
+	if (val & BIT(5))
+		writel(val, req);
+	if (readl(req) != 0xf)
+		ret = -EIO;
+	ultra.gated &= ~BIT(d);
+	dev_dbg(ultra.s->dev, "cluster display die%u up req %x seq %x/%x ret %d\n",
+		 d, val, before, status, ret);
+	return ret;
+}
+
+/* The same suspend task owns the registry and providers through restore. */
+static int ultra_bank_unwind(unsigned int held, unsigned int done, int ret)
+{
+	unsigned int d;
+
+	lockdep_assert_held(&sleep_v27_lock);
+	for (d = 0; d < 2; d++)
+		if (ultra.gated & BIT(d))
+			ret = ultra_bank_raise(d) ?: ret;
+	while (done) {
+		unsigned int idx = ultra_bank_order[--done];
+		int err;
+
+		err = sleep_v27[idx].ops->managed_idle(sleep_v27[idx].data, true);
+
+		if (err)
+			ret = err;
+	}
+	ultra.group = 0;
+	ultra.suspended = 0;
+	if (!ret && (ultra.down || !ultra_bank_clear(1, false) ||
+		     !ultra_bank_clear(0, false)))
+		ret = -EIO;
+	while (held)
+		module_put(sleep_v27[ultra_bank_order[--held]].module);
+	mutex_unlock(&sleep_v27_lock);
+	dev_dbg(ultra.s->dev, "display bank suspend %u remaining %x ret %d\n",
+		 ultra.active, ultra.down, ret);
+	return ret;
+}
+
+static int ultra_suspend_displays(void)
+{
+	unsigned int i, count, held = 0, done = 0;
+	int ret = 0;
+
+	if (!ultra.active)
+		return 0;
+	count = ARRAY_SIZE(ultra_bank_order);
+	if (ultra_prepared_mask() != GENMASK(7, 0) ||
+	    ultra.down || ultra.gated || !ultra_bank_clear(1, false) || sleep_v27_held ||
+	    !ultra_bank_clear(0, false) || !mutex_trylock(&sleep_v27_lock))
+		return -EBUSY;
+	for (i = 0; i < count; i++) {
+		unsigned int idx = ultra_bank_order[i];
+
+		if (!sleep_v27[idx].prepared || !sleep_v27[idx].dev ||
+		    !device_is_bound(sleep_v27[idx].dev) || !sleep_v27[idx].ops->managed_idle ||
+		    !try_module_get(sleep_v27[idx].module))
+			return ultra_bank_unwind(held, 0, -EBUSY);
+		held++;
+		ultra.group |= BIT(idx);
+	}
+	for (i = 0; i < count; i++) {
+		unsigned int idx = ultra_bank_order[i];
+
+		ret = sleep_v27[idx].ops->managed_idle(sleep_v27[idx].data, false);
+		if (ret)
+			break;
+		done++;
+	}
+	if (!ret && (ultra.down != ultra.group || !ultra_bank_clear(1, true) ||
+		     !ultra_bank_clear(0, true)))
+		ret = -EIO;
+	if (!ret)
+		ret = ultra_bank_gate(1);
+	if (!ret)
+		ret = ultra_bank_gate(0);
+	if (done)
+		msleep(20);
+	if (!ret) {
+		ultra.suspended = done;
+		return 0;
+	}
+	return ultra_bank_unwind(held, done, ret);
+}
+
+static void ultra_bank_resume(void)
+{
+	unsigned int n = ultra.suspended;
+
+	if (n && ultra_bank_unwind(n, n, 0))
+		ultra_display_ready = false;
+}
+
+static int ultra_prepare_devices(void)
+{
+	unsigned int mask;
+	int ret;
+
+	if (!ultra.active)
+		return 0;
+	mask = ultra.suspended ? ultra.down : ultra_prepared_mask();
+	if (mask != GENMASK(7, 0))
+		return -ENODEV;
+	ret = ultra_suspend_clusters(ultra.s);
+	if (!ret)
+		ultra_display_ready = true;
+	return ret;
+}
+
+static int ultra_ans_preflight(void)
+{
+	if (!apple_sleep_managed_ans() || !ultra.ans_check || !ultra.ans_halt || !ultra.ans_wake ||
+	    READ_ONCE(ultra.s->mbox->resumes) != ultra.ans_epoch ||
+	    READ_ONCE(ultra.s->mbox->resume_pa) || apple_sleep_commit_stops_coprocs())
+		return -EBUSY;
+
+	return ultra.ans_check(ultra.ans_data);
+}
+
+#define ULTRA_PMC_SETTLED 0xc0000001U
+
+/* The sequencer enables the PMP before replacing its boot floor. Only
+ * exercise the floor register while all four rails ignore this agent.
+ * The saved nonzero floor is never safe to replay into a live voter.
+ */
+/* The voter can acknowledge before the controller has settled. Only
+ * bit 30 may drop transiently. Never proceed on the partial status.
+ */
+static int ultra_floor_status(u32 now)
+{
+	if (now == ULTRA_PMC_SETTLED)
+		return 0;
+	return now == (ULTRA_PMC_SETTLED & ~BIT(30)) ? -EAGAIN : -EIO;
+}
+
+/* A settled read alone does not cover the subsequent vote and rail
+ * snapshot. Require all three status reads to agree on completion.
+ * Only the known busy indication permits a fresh snapshot.
+ */
+static int ultra_floor_state(const struct ultra_snapshot *p, unsigned int d,
+			     u32 expected, u32 before, u32 after)
+{
+	int first = ultra_floor_status(before);
+	int middle = ultra_floor_status(p->stop_status);
+	int last = ultra_floor_status(after);
+
+	if (!ultra_pmc_idle(p, d) || (p->floor[0] != expected && !p->pmp))
+		return -EBUSY;
+	if (first == -EIO || middle == -EIO || last == -EIO)
+		return -EIO;
+	if (first || middle || last)
+		return -EAGAIN;
+	return 0;
+}
+
+struct ultra_floor_read {
+	struct ultra_snapshot p;
+	u32 before, after, attempts;
+};
+
+static int ultra_floor_sample(unsigned int d, u32 expected, struct ultra_floor_read *sample)
+{
+	if (!ultra_pmp_ready(d))
+		return -EBUSY;
+	sample->attempts++;
+	sample->before = readl(ultra.pmc[d] + 0x150);
+	if (ultra_floor_status(sample->before) == -EIO)
+		return -EIO;
+	ultra_capture_pmc(d, &sample->p);
+	sample->after = readl(ultra.pmc[d] + 0x150);
+	return ultra_floor_state(&sample->p, d, expected, sample->before, sample->after);
+}
+
+/* A masked write disturbs both controller status bits even when
+ * the vote is never honoured. Leave the boot floors untouched for
+ * suspend and check them on both sides of the vote.
+ */
+static int ultra_floor_preflight(void)
+{
+	int d, ret;
+
+	if (!ultra.combined_late || !ultra.watchdog_armed || !irqs_disabled() ||
+	    smp_processor_id() || num_online_cpus() != 1 || !ultra_captured[0] ||
+	    ultra.audit_pages != 2 * ULTRA_PAGES ||
+	    !ultra_idle_pair(ultra_offline[0]))
+		return -EBUSY;
+	for (d = 0; d < 2; d++) {
+		struct ultra_floor_read sample = {};
+		u32 early = ultra_offline[0][d].stop_status;
+		int state;
+
+		if (ultra_floor_status(early) == -EIO)
+			return -EBUSY;
+		ret = read_poll_timeout_atomic(ultra_floor_sample, state, state != -EAGAIN,
+					       1, 10000, false, d, ultra_offline[0][d].floor[0],
+					       &sample);
+		if (ret || state)
+			return ret ?: state;
+	}
+	return 0;
+}
+
+/* Inspect PMGR status before the GPU stops. Never touch a bank
+ * whose parent is gated.
+ */
+static bool ultra_worker_idle(u32 cpu, u32 gfx, bool repeat)
+{
+	return cpu == gfx && cpu == (repeat ? 0x89 : 0);
+}
+
+static bool __maybe_unused ultra_watch_banks(void)
+{
+	unsigned int d;
+
+	if (ultra_repeat_entry()) {
+		u32 master = readl(ultra_trigger + 0x4214), loader = readl(ultra_trigger + 8);
+
+		if (!ultra_sync_idle(3, master) || !ultra_loader_enabled(loader))
+			return false;
+	}
+	for (d = 0; d < 2; d++) {
+		void __iomem *cpu = ultra.cpu_status[d], *gfx = ultra.gfx_status[d];
+		u32 media, c34, c30, c110, g34, g30, g110;
+
+		if (!ultra_status_on(d))
+			return false;
+		c34 = readl(cpu + 4);
+		if (c34 != BIT(8))
+			return false;
+		c30 = readl(cpu);
+		c110 = readl(cpu + 0xe0);
+		media = readl(ultra.memory[d] + 0x100);
+		if ((media & (PS_ACTUAL | PS_BUSY | PS_DEV_DISABLE)) != PS_ACTUAL)
+			return false;
+		g34 = readl(gfx + 4);
+		if (g34 != BIT(8))
+			return false;
+		g30 = readl(gfx);
+		g110 = readl(gfx + 0xe0);
+		if (c30 != BIT(8) || g30 != BIT(8) ||
+		    !ultra_worker_idle(c110, g110, ultra_repeat_entry()))
+			return false;
+	}
+	return true;
+}
+
+static bool ultra_late_layout(void)
+{
+	u32 a = readl(ultra.mcps[0]), b = readl(ultra.mcps[1]);
+
+	return ultra_cut_ready(num_online_cpus(), ultra_asleep.confirmed, ultra.down,
+			       ultra.gated, a, b);
+}
+
+/* Arm the recovery watchdog before the last reversible checks. On
+ * refusal, disarm it here. On wake the resume path owns the watchdog.
+ */
+static int ultra_suspend_late(struct apple_sleep_coproc *gpu)
+{
+	unsigned long flags;
+	u32 route = 0, start = 0, finish = 0, vote = 0;
+	int ret, close, off = 0;
+
+	if (!ultra.managed_smc || !ultra.managed_wd || (ultra_session_task() && !ultra.combined_late) ||
+	    !ultra.ans_verified || pm_wakeup_pending())
+		return -EBUSY;
+	if (ultra.combined_late &&
+	    (!ultra_gpu_seen || !ultra_sep_active || !ultra_wake.armed ||
+	     !ultra_wake_matches(true) || !ultra.auss_active ||
+	     !ultra_late_layout() || !ultra_late_ready(ultra_offline[0])))
+		return -EBUSY;
+	ret = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_OPEN, 0, NULL);
+	if (ret)
+		return ret;
+	local_irq_save(flags);
+	ret = ultra.managed_wd(ultra.wd_data, APPLE_MANAGED_WD_ARM, &route, &start);
+	if (!ret) {
+		ultra.watchdog_armed = true;
+		ret = ultra_ans_preflight();
+		if (!ret && ultra.combined_late)
+			ret = ultra_floor_preflight();
+		if (!ret)
+			ret = ultra_cio_power_vote(&vote);
+		if (!ret)
+			ret = ultra_check_watchdog();
+		if (!ret)
+			ret = ultra_session_task() ? ultra_commit(gpu) : -EPERM;
+		if (ultra_devices_ready) {
+			/* The physical return already thawed all CPUs and released SMC. */
+			ultra_asleep.count = 0;
+			local_irq_restore(flags);
+			apple_sleep_set_external_resume_mailbox(ultra.s->mbox);
+			return 0;
+		}
+		if (!ret && ultra.combined_late)
+			ret = ultra_floor_preflight();
+		if (!ret)
+			ret = ultra_check_watchdog();
+		ultra.watchdog_armed = false;
+		off = ultra.managed_wd(ultra.wd_data, APPLE_MANAGED_WD_OFF, &route, &finish);
+		if (!off && finish <= start)
+			off = -EIO;
+	}
+	local_irq_restore(flags);
+	close = ultra.managed_smc(ultra.smc_data, APPLE_MANAGED_CLOSE, 0, NULL);
+	dev_dbg(ultra.s->dev, "late WD2 route %x counter %u/%u off %d pmVC %x ret %d close %d\n",
+		 route, start, finish, off, vote, ret, close);
+	return off ?: close ?: ret;
+}
+
+static int ultra_prepare_late(void)
+{
+	struct apple_sleep_coproc *gpu = NULL;
+	int ret;
+
+	if (ultra.ans_active) {
+		ret = ultra_ans_preflight();
+		if (ret)
+			return ret;
+		ultra.ans_verified = true;
+		if (ultra_session_task())
+			WRITE_ONCE(ultra_shn, true);
+	}
+
+	/* Device PM has quiesced the GPU. Resolve the hook before parking
+	 * the other CPUs, while the registry and OF lookups can sleep.
+	 */
+	if (ultra_gpu_active) {
+		int hooks = ultra_gpu_hook(&gpu);
+
+		dev_dbg(ultra.s->dev, "GPU suspend enabled %u ready %d\n", ultra_gpu_active, hooks);
+		if (hooks != 1 || apple_sleep_commit_stops_coprocs())
+			return -ENODEV;
+	}
+
+	if (ultra_sep_active) {
+		if (!apple_sleep_enclave_registered())
+			return -ENODEV;
+		dev_dbg(ultra.s->dev, "SEP suspend staged mcps %x/%x gate %x/%x\n",
+			 readl(ultra.mcps[0]), readl(ultra.mcps[1]),
+			 readl(ultra.sw[0] + 0xf80), readl(ultra.sw[1] + 0xf80));
+	}
+	ret = ultra_auss_prepare();
+	if (!ret)
+		ret = ultra_pmp_prepare();
+	if (!ret)
+		ret = ultra_prepare_devices();
+	if (ultra_gpu_active)
+		ultra_gpu_seen = !ret;
+	if (!ret && ultra_wake.pending)
+		ret = pm_wakeup_pending() ? -EBUSY : ultra_wake_apply();
+	if (!ret && ultra_wake.armed && ultra_wake.status_checked)
+		ret = ultra_wake_status("armed");
+	if (!ret && ultra_gp_hold.owner) {
+		ultra_gp_hold.armed = ultra_gp_boundary("armed");
+		if (!ultra_gp_hold.armed)
+			ret = -EIO;
+	}
+	if (!ret && ultra.combined_late)
+		ret = ultra_suspend_late(gpu);
+	if (ultra_devices_ready)
+		return 0;
+	if (!ret && apple_sleep_managed_ans() && !ultra.warn_cancelled)
+		ret = -EIO;
+	if (ret && ultra.auss_active && !ultra_asleep.count) {
+		ultra.auss_pass = false;
+		ultra.auss_active = false;
+		return ultra_auss_restore() ?: ret;
+	}
+	return ret;
+}
+
+/* PMGR only. Both bridge and endpoint config stay fenced until reset. */
+static void ultra_gp_wake_power(void)
+{
+	void __iomem *ps = ultra.periph[0], *sw = ultra.sw[0];
+	u32 value;
+	int ret;
+
+	if (!ultra_pins_ready || !ultra_gp_hold.returned || !ultra_gp_hold.armed ||
+	    ultra_gp_hold.owner != current || ultra_gp_hold.saved != 0xf0003ff ||
+	    readl(ps + 0x118) != 0x2ff || readl(ps + 0x148) != 0xf0003ff ||
+	    readl(ps + 0x1b0) != 0xf0002ff || readl(ps + 0x258) != 0x244 ||
+	    !ultra_powered(readl(ps + 0x138)) || readl(sw + 0xe00) != 0x80090300 ||
+	    !ultra_gp_is_off(readl(ps + 0x280), readl(sw + 0x1380))) {
+		return;
+	}
+	ret = sleep_ps_restore(ps + 0x258, 0x2ff);
+	if (ret || readl(ps + 0x258) != 0x2ff ||
+	    !ultra_gp_is_off(readl(ps + 0x280), readl(sw + 0x1380)))
+		return;
+	ret = sleep_ps_restore(ps + 0x280, ultra_gp_hold.saved);
+	if (!ret)
+		ret = readl_poll_timeout_atomic(sw + 0x1380, value, value == 0x80070300, 1, 5000);
+	ultra_gp_raised = !ret && readl(ps + 0x280) == 0xf0003ff;
+}
+
+static void ultra_restore_early(void)
+{
+	if (ultra_devices_ready) {
+		u32 power[ARRAY_SIZE(ultra_gp_words)], gate[3];
+
+		ultra_gp_power(power, gate);
+	}
+	if (ultra_gp_hold.owner)
+		ultra_gp_hold.returned = ultra_gp_boundary("return");
+	if (ultra_devices_ready)
+		ultra_gp_wake_power();
+	if (ultra_wake.armed && ultra_wake.status_checked && ultra_wake_status("return"))
+		dev_err(ultra.s->dev, "wake status outside implemented mask on return\n");
+	if (ultra_wake.armed && ultra_wake_restore())
+		dev_err(ultra.s->dev, "wake mask failed readback, reboot required\n");
+	ultra_finish_idle();
+	if (ultra.auss_active) {
+		int ret = ultra_auss_restore();
+
+		ultra.auss_pass = !ret;
+		dev_dbg(ultra.s->dev, "AUSS active %u restore %d\n", ultra.auss_active, ret);
+	}
+}
+
+static void ultra_session_resume(void)
+{
+	unsigned long flags;
+	u32 state = 0, count = 0, route = 0;
+	int ret;
+
+	if (!ultra_finish_disk || !ultra.managed_wd || !ultra.watchdog_armed ||
+	    num_online_cpus() != ARRAY_SIZE(ultra_cpus) || !pm_resume_via_firmware())
+		ultra_devices_stop(-ENODEV);
+	ret = ultra_finish_disk(ultra_finish_data, 3, &state);
+	if (ret)
+		ultra_devices_stop(ret);
+	local_irq_save(flags);
+	ret = ultra.managed_wd(ultra.wd_data, APPLE_MANAGED_WD_RETURN, &route, &count);
+	local_irq_restore(flags);
+	if (ret)
+		ultra_devices_stop(ret);
+	ultra.watchdog_armed = false;
+	ultra_session_disk_ok = true;
+}
+
+static void ultra_end(void)
+{
+	if (!ultra_session_task() || ultra_phase == ULTRA_PREPARING)
+		return;
+	smp_store_release(&ultra_device_pm, false);
+	if (ultra_devices_ready) {
+		ultra_session_resume();
+		ultra_phase = ULTRA_RESUMED;
+	}
+
+	/* Device PM has joined all async callbacks, even on a veto. */
+	ultra_pmp_end();
+	ultra_wake.pending = false;
+	WRITE_ONCE(ultra_gpu_active, false);
+	apple_sleep_set_external_resume_mailbox(NULL);
+	ultra_display_pass = ultra_display_ready && !ultra_prepared_mask();
+	ultra_display_ready = false;
+	WRITE_ONCE(ultra_sep_active, false);
+	ultra.combined_late = false;
+	ultra.auss_active = false;
+	ultra.ans_check = NULL;
+	ultra.ans_halt = NULL;
+	ultra.ans_data = NULL;
+	ultra.ans_wake = NULL;
+	ultra_clear_callbacks();
+	ultra.ans_verified = false;
+	ultra.ans_active = false;
+	ultra.context = false;
+	ultra.active = false;
+}
+
+static bool ultra_wake_pending(void)
+{
+	return ultra_devices_ready || pm_wakeup_pending();
+}
+
+static const struct platform_s2idle_ops ultra_s2idle_ops = {
+#if IS_BUILTIN(CONFIG_RTC_CLASS)
+	.suspend_mem = ultra_managed_mem,
+	.enter_mem = ultra_suspend_links,
+#endif
+	.wake = ultra_wake_pending,
+	.begin = ultra_begin,
+	.prepare = ultra_suspend_displays,
+	.prepare_late = ultra_prepare_late,
+	.restore_early = ultra_restore_early,
+	.restore = ultra_bank_resume,
+	.end = ultra_end,
+};
+
+/* These are physical buses, not T6050_RBLK_SPMI operation numbers. The
+ * latter share their namespace with register resources starting at 16.
+ * Do not map a disabled controller, read its queues or acknowledge events.
+ */
+static const u64 ultra_spmi_base[] = {
+	0x28a014000, 0x28a054000, 0x28a094000, 0x28a0d4000, 0x28a114000,
+	0x28a188000, 0x28a1c8000, 0x290914000,
+	0x428a014000, 0x428a054000, 0x428a094000, 0x428a0d4000, 0x428a114000,
+};
+
+static bool ultra_spmi_matches(unsigned int idx, u64 address, u64 size)
+{
+	return idx < ARRAY_SIZE(ultra_spmi_base) && size == 0x4000 &&
+	       address == ultra_spmi_base[idx];
+}
+
+static int ultra_check_spmi(struct device *dev)
+{
+	const char *prop = "apple,spmi-controllers";
+	unsigned int i;
+
+	if (of_count_phandle_with_args(dev->of_node, prop, NULL) != ARRAY_SIZE(ultra_spmi_base))
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(ultra_spmi_base); i++) {
+		struct device_node *bus __free(device_node) =
+			of_parse_phandle(dev->of_node, prop, i);
+		struct resource res;
+
+		if (!bus || !of_device_is_compatible(bus, "apple,t6050-spmi") ||
+		    of_address_to_resource(bus, 0, &res) ||
+		    !ultra_spmi_matches(i, res.start, resource_size(&res)))
+			return dev_err_probe(dev, -EINVAL, "invalid SPMI controller %u\n", i);
+		if (!i && of_device_is_available(bus))
+			ultra.pmu_bus = t6050_find_device(dev, bus);
+	}
+	return 0;
+}
+
+/*
+ * All three banks belong to the same PMGR. Verify the layout relative to
+ * the display bank already checked for this die. A second copy of die 0
+ * would let an idle link on that die hide an active peer on die 1.
+ */
+static bool ultra_peripheral_layout(resource_size_t display,
+				    const struct resource *power,
+				    const struct resource *gates)
+{
+	return resource_size(power) == SZ_16K && resource_size(gates) == SZ_16K &&
+	       power->start == display + 3 * SZ_1M &&
+	       gates->start == power->start + SZ_128K;
+}
+
+static void ultra_put_node(void *np)
+{
+	of_node_put(np);
+}
+
+/* The enabled PMP whose CPU control the sleep controller maps for @die, if any. */
+static int ultra_find_pmp(struct device *dev, unsigned int die)
+{
+	struct device_node *np;
+	struct resource asc, res;
+	int idx;
+
+	idx = of_property_match_string(dev->of_node, "reg-names", die ? "pmp-asc-die1" : "pmp-asc");
+	if (idx < 0 || of_address_to_resource(dev->of_node, idx, &asc))
+		return -EINVAL;
+	for_each_compatible_node(np, NULL, "apple,t6050-pmp-v2") {
+		idx = of_property_match_string(np, "reg-names", "asc");
+		if (idx < 0 || !of_device_is_available(np) ||
+		    of_address_to_resource(np, idx, &res) || res.start != asc.start)
+			continue;
+		ultra.pmp_np[die] = np;
+		return devm_add_action_or_reset(dev, ultra_put_node, np);
+	}
+	return 0;
+}
+
+static int ultra_map_peripheral(struct device *dev, unsigned int die, resource_size_t display)
+{
+	const char *name = die ? "peripheral-gates-die1" : "peripheral-gates";
+	struct device_node *np __free(device_node) =
+		of_parse_phandle(dev->of_node, "apple,peripheral-pmgrs", die);
+	struct resource power, gates;
+	int index;
+
+	index = of_property_match_string(dev->of_node, "reg-names", name);
+	if (index < 0 || !np || !of_device_is_compatible(np, "apple,t6050-pmgr") ||
+	    of_address_to_resource(np, 0, &power) ||
+	    of_address_to_resource(dev->of_node, index, &gates) ||
+	    !ultra_peripheral_layout(display, &power, &gates))
+		return -EINVAL;
+
+	ultra.periph[die] = t6050_of_iomap(dev, np, 0);
+	ultra.sw[die] = t6050_of_iomap(dev, dev->of_node, index);
+	if (!ultra.periph[die] || !ultra.sw[die])
+		return -ENOMEM;
+	return 0;
+}
+
+/* The park and resume tables describe six complete clusters. */
+static bool ultra_full_inventory(const struct apple_sleep *s)
+{
+	return !s->fewer_cpus && s->soc->cpu_count == ARRAY_SIZE(ultra_cpus);
+}
+
+static int ultra_qualify(struct apple_sleep *s)
+{
+	struct device *dev = s->dev;
+	unsigned int die;
+	int ret = ultra_check_spmi(dev);
+
+	if (ret)
+		return ret;
+	ret = apple_sleep_map_mailbox(s);
+	if (ret)
+		return ret;
+	if (READ_ONCE(s->mbox->resume_pa))
+		return -EBUSY;
+	s->cpu_start = apple_sleep_map(dev, "cpu-start");
+	s->cpu_start_die1 = apple_sleep_map(dev, "cpu-start-die1");
+	/* The primary timer starts both sequencers. These shared windows
+	 * are fixed by the dual-die controller layout. The PMGR phandles
+	 * below establish the die selectors and the watchdog resources
+	 * must match ultra_return_check() before entry is possible.
+	 */
+	ultra_pin_base = devm_ioremap(dev, 0x29c000000ULL, 0x1000);
+	ultra_trigger = devm_ioremap(dev, 0x288f04000ULL, 0x8000);
+	ultra_wd_page = devm_ioremap(dev, 0x28836c000ULL, 0x30);
+	if (!ultra_pin_base || !ultra_trigger || !ultra_wd_page)
+		return -ENOMEM;
+	if (IS_ERR(s->cpu_start) || IS_ERR(s->cpu_start_die1))
+		return -ENODEV;
+	for (die = 0; die < 2; die++) {
+		struct device_node *np __free(device_node) =
+			of_parse_phandle(dev->of_node, "apple,display-pmgrs", die);
+		struct resource res;
+		void __iomem *ps;
+
+		if (!np || !of_device_is_compatible(np, "apple,t6050-pmgr") ||
+		    of_address_to_resource(np, 0, &res) || resource_size(&res) != 0x4000 ||
+		    res.start != 0x280600000ULL + die * 0x4000000000ULL)
+			return -EINVAL;
+		ps = of_iomap(np, 0);
+		if (!ps || devm_add_action_or_reset(dev, apple_sleep_iounmap, (void __force *)ps))
+			return -ENOMEM;
+		ultra.display[die] = ps;
+		ret = ultra_map_peripheral(dev, die, res.start);
+		if (ret)
+			return dev_err_probe(dev, ret, "invalid peripheral banks on die %u\n", die);
+		ultra.tvm[die] = devm_ioremap(dev, 0x280718000ULL + ((u64)die << 38), 0x4000);
+		if (!ultra.tvm[die])
+			return -ENOMEM;
+		ultra.pmc[die] = devm_ioremap(dev, T6050_DISP_PMC_BASE + ((u64)die << 38),
+					      T6050_DISP_PMC_SIZE);
+		ultra.usb[die] = devm_ioremap(dev, 0x288300000ULL + ((u64)die << 38), 0x8000);
+		ultra.voters[die] = devm_ioremap(dev, T6050_DISP_PMC_DISP4_BASE + ((u64)die << 38),
+						 4 * M5_PMC_STRIDE + 8);
+		if (!ultra.pmc[die] || !ultra.usb[die] || !ultra.voters[die])
+			return -ENOMEM;
+		ultra.ptd[die] = apple_sleep_map(dev, die ? "ptd-die1" : "ptd");
+		ultra.asc[die] = apple_sleep_map(dev, die ? "pmp-asc-die1" : "pmp-asc");
+		if (IS_ERR(ultra.ptd[die]) || IS_ERR(ultra.asc[die]))
+			return -ENODEV;
+		ret = ultra_find_pmp(dev, die);
+		if (ret)
+			return ret;
+		ultra.cluster[die] = apple_sleep_map(dev, die ? "cluster-die1" : "cluster");
+		ultra.gate[die] = apple_sleep_map(dev, die ? "pwrgate-die1" : "pwrgate");
+		if (IS_ERR(ultra.cluster[die]) || IS_ERR(ultra.gate[die]))
+			return -ENODEV;
+	}
+	s->region = devm_kzalloc(dev, sizeof(*s->region), GFP_KERNEL);
+	if (!s->region)
+		return -ENOMEM;
+	for (die = 0; die < 2; die++) {
+		struct device_node *np __free(device_node) =
+			of_parse_phandle(dev->of_node, "apple,memory-pmgrs", die);
+		struct resource res;
+		u64 stride = (u64)die << 38;
+
+		if (!np || !of_device_is_compatible(np, "apple,t6050-pmgr") ||
+		    of_address_to_resource(np, 0, &res) || resource_size(&res) != 0xc000 ||
+		    res.start != 0x2380600000ULL + stride)
+			return -EINVAL;
+		ultra_aic[die][0] = devm_ioremap(dev, 0x280400000ULL + stride, 0x4000);
+		ultra_aic[die][1] = devm_ioremap(dev, 0x2380400000ULL + stride, 0x4000);
+		if (!ultra_aic[die][0] || !ultra_aic[die][1])
+			return -ENOMEM;
+		ultra.memory[die] = devm_ioremap(dev, res.start, 0x4000);
+		ultra.cpu_status[die] = devm_ioremap(dev, 0x288360030ULL + stride, 0xe4);
+		ultra.gfx_status[die] = devm_ioremap(dev, 0x2388360030ULL + stride, 0xe4);
+		ultra.gpx[die] = devm_ioremap(dev, 0x2300e80000ULL + stride, 0x114);
+		if (!ultra.gpx[die])
+			return -ENOMEM;
+		ultra.afr[die] = ultra.gpx[die] + 0x100;
+		if (!ultra.cpu_status[die] || !ultra.gfx_status[die] || !ultra.afr[die])
+			return -ENOMEM;
+		ultra.mcps[die] = ultra.cpu_status[die] + 8;
+		ultra.media_sw[die] = devm_ioremap(dev, 0x238062c000ULL + stride, 0x4000);
+		if (!ultra.media_sw[die] || !ultra.memory[die])
+			return -ENOMEM;
+	}
+	ret = register_pm_notifier(&ultra_router_nb);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, ultra_router_unregister, NULL);
+	if (ret)
+		return ret;
+	ret = spin_table_set_power_ops(&ultra_hold_ops);
+	if (ret)
+		return ret;
+	ultra_mcps = ultra.mcps[1];
+	/* Publish all mappings before ultra_display_index() can find them. */
+	smp_store_release(&ultra.s, s);
+	dev_set_drvdata(dev, s);
+	s2idle_set_ops(&ultra_s2idle_ops);
+	if (!ultra_full_inventory(s) || !ultra.pmu_bus)
+		return 0;
+	s->region->pmu_bus = &ultra.pmu_bus->dev;
+	s->spmi = devm_ioremap(dev, ultra_spmi_base[0], SZ_16K);
+	if (!s->spmi)
+		return 0;
+	if (!ultra_wake_map(dev)) {
+#if IS_BUILTIN(CONFIG_RTC_CLASS)
+		ret = suspend_set_managed_mem(&ultra_s2idle_ops, ultra_managed_select);
+		if (ret)
+			dev_dbg(dev, "managed suspend unavailable: %d\n", ret);
+#endif
+	} else
+		dev_dbg(dev, "dual wake banks unavailable, deep sleep disabled\n");
+	dev_dbg(dev, "verified %u CPUs and wake mailbox\n", num_present_cpus());
+	return 0;
+}
 
 static int apple_sleep_probe(struct platform_device *pdev)
 {
@@ -11084,15 +18316,24 @@ static int apple_sleep_probe(struct platform_device *pdev)
 		s->spmi_notify_ack = SPMI_NOTIFY_ACK;
 	}
 
-	ret = apple_sleep_profile_check(s);
-	if (ret)
-		return ret;
-
-	/* Reject another board or CPU layout before map_regs can program hardware. */
+	/* Validate even an inventory-only profile before touching any hardware. */
 	if (s->soc->cpu_clusters) {
 		ret = apple_sleep_validate_cpu_topology(s);
 		if (ret)
 			return ret;
+	}
+
+	if (s->soc == &t6050_ultra_sleep_soc)
+		return ultra_qualify(s);
+
+	ret = apple_sleep_profile_check(s);
+	if (ret)
+		return ret;
+
+	if (s->soc->cpu_die_bit) {
+		s->cpu_start_die1 = apple_sleep_map(dev, "cpu-start-die1");
+		if (IS_ERR(s->cpu_start_die1))
+			return PTR_ERR(s->cpu_start_die1);
 	}
 
 	/* Without the boot object's half, a wake would rerun its boot flow. */
@@ -11147,6 +18388,12 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, apple_sleep_gates_release, s);
 	if (ret)
 		return ret;
+
+	if (s->soc->ops->init_domains) {
+		ret = s->soc->ops->init_domains(s);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot attach power domains\n");
+	}
 
 	platform_set_drvdata(pdev, s);
 
@@ -11219,6 +18466,7 @@ static int apple_sleep_probe(struct platform_device *pdev)
 		mem_sleep_current = PM_SUSPEND_TO_IDLE;
 		dev_warn(dev, "deep sleep needs the parts named above: s2idle stays the default\n");
 	}
+	apple_sleep_panel_default(dev);
 
 	dev_info(dev, "deep sleep %s: boot object resumes %llu\n",
 		 s->ps_unread ? "is off" : mem_sleep_current == PM_SUSPEND_MEM ?
@@ -11549,7 +18797,8 @@ static const struct apple_sleep_gate_coproc t8132_gate_coprocs[] = {
 	{ "/soc/dcp@286e00000", true, 0x1e8 },
 	{ "/soc/dcp@48ae00000", true, 0x4f0 },
 	{ "/soc/pmp@380500000", true },	{ "/soc/dma-controller@3ade00000", true },
-	{ "/soc/nvme@40000" },		{ "/soc/mtp@394600000" },
+	{ .compatible = "apple,t8132-nvme-ans2" },
+	{ "/soc/mtp@394600000" },
 	{ "/soc/aop@390600000" },	{ "/soc/smc@38c600000" },
 	{ "/soc/sep@3aa600000" },
 	/* Its driver's last stop lowers the domain. */
@@ -11791,8 +19040,8 @@ static void t8142_lower_io(struct apple_sleep *s)
  * 0x41. T6050's post-timer step at the same addresses (apple,pmu-alarm-rearm 0x43 0x41). The
  * opcode carries the byte count (his follow-up fix). The compare and the counter are read here,
  * before the cores' window, with the notes, and the compare is written back as read: a sleep
- * lasts until a key, the trackpad, the lid, the power button or an alarm already in the
- * compare wakes it.
+ * lasts until a key, the trackpad, the lid, the power button or an alarm still armed in the
+ * PMU wakes it.
  * J813 still resets with it (PMU took all four commands), so this is parity, not the fix.
  */
 static bool sleep_pmu_alarm = true;
@@ -11806,23 +19055,35 @@ static u64 t8142_alarm_counter;
 static int t8142_pmu(struct apple_sleep *s, u32 mask, u8 opcode, u16 address, const u8 *wr,
 		     u8 *rd, unsigned int len)
 {
+	KUNIT_STATIC_STUB_REDIRECT(t8142_pmu, s, mask, opcode, address, wr, rd, len);
 	return t6050_sleep_pmu_xfer_post(s, mask, opcode | (len - 1), address, wr, rd, len);
 }
 
 static void t8142_alarm_prepare(struct apple_sleep *s)
 {
 	u32 mask = s->soc->spmi_notify_sleep;
-	u8 ticks[8] = {};
+	u64 at = __arch_counter_get_cntpct();
+	u8 ticks[8] = {}, control, masked;
 
 	t8142_alarm_ok = false;
 	t8142_post_ret = -ENODATA;
+	s->rtc.read = false;
 	if (!s->spmi || !READ_ONCE(sleep_pmu_alarm))
-		return;
+		goto soon; /* The RTC isn't read: it only says that an event is lost. */
 	t6050_sleep_pmu_drain(s);
-	if (!t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE, NULL, t8142_alarm, 4) &&
+	/*
+	 * A cancelled alarm keeps its compare: only the control and the mask say that it is off.
+	 * Armed again after the timer, it would wake the Mac at a time nobody asked for. An event
+	 * of the SMC's that was read needs the RTC either way (sleep_rtc_wake_soon()).
+	 */
+	if (!t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_CTL, NULL, &control, 1) &&
+	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_MASK, NULL, &masked, 1) &&
+	    (s->smc_event_taken || t6050_rtc_alarm_armed(control, masked)) &&
+	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE, NULL, t8142_alarm, 4) &&
 	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COUNTER, NULL, ticks, 6)) {
 		t8142_alarm_counter = get_unaligned_le64(ticks) >> 16;
-		t8142_alarm_ok = true;
+		t8142_alarm_ok = t6050_rtc_alarm_armed(control, masked);
+		sleep_rtc_found(s, at, control, masked, t8142_alarm, ticks);
 	}
 	t6050_sleep_pmu_drain(s);
 	/*
@@ -11830,13 +19091,19 @@ static void t8142_alarm_prepare(struct apple_sleep *s)
 	 * from an earlier sleep or boot stays in the PMU). Armed again it fires at once and the
 	 * sleep ends within a second (J815: woken by NUB.SPMI0.SW3 after 0.3 s, counter 21934583,
 	 * compare 21932395). Leave the RTC as it is for this sleep, as with pmu_alarm=0: a key,
-	 * the trackpad, the lid or the power button still wake it.
+	 * the trackpad, the lid or the power button still wake it. For an event that was read, a
+	 * sleep that ends at once is what is wanted.
 	 */
-	if (t8142_alarm_ok && get_unaligned_le32(t8142_alarm) <= t8142_alarm_counter) {
+	if (t8142_alarm_ok && !s->smc_event_taken &&
+	    get_unaligned_le32(t8142_alarm) <= t8142_alarm_counter) {
 		pr_info("apple-sleep: T8142 PMU alarm %u already passed (counter %llu): not re-armed\n",
 			get_unaligned_le32(t8142_alarm), t8142_alarm_counter);
 		t8142_alarm_ok = false;
 	}
+soon:
+	/* The timer comes a few milliseconds from here. */
+	s->timer_at = __arch_counter_get_cntpct();
+	sleep_rtc_wake_soon(s, s->timer_at, t8142_alarm, &t8142_alarm_ok);
 }
 
 static void t8142_post_timer(struct apple_sleep *s)
@@ -11865,6 +19132,37 @@ static void t8142_post_timer(struct apple_sleep *s)
 	if (!ret)
 		sleep_spmi_alarm_wake_arm(s);
 	t8142_post_ret = ret;
+}
+
+static int t8142_pmu_wake_write(struct apple_sleep *s, u16 address, const u8 *val,
+				unsigned int len)
+{
+	u32 mask = readl(s->spmi + M5_SPMI_IRQ_EN) & ~M5_SPMI_IRQ_DONE;
+	int ret = t8142_pmu(s, mask, T6050_SPMI_EXT_WRITEL, address, val, NULL, len);
+
+	/* The SPMI driver runs next: a late reply is waited for here, and drained. */
+	if (ret)
+		udelay(T6050_PMU_LATE_REPLY_US);
+	return ret;
+}
+
+/* After the wake, before any device resumes: the RTC as its driver left it. */
+static void t8142_pmu_wake(struct apple_sleep *s)
+{
+	bool locked, skip;
+	u32 enable;
+
+	if (!s->rtc.ours)
+		return;
+	dev_info(s->dev, "an SMC event came in the sleep's last steps: the PMU's alarm was set to wake for it\n");
+	locked = sleep_pmu_lock(s, true, &skip);
+	enable = readl(s->spmi + M5_SPMI_IRQ_EN);
+	t6050_sleep_pmu_drain(s);
+	sleep_rtc_restore(s, t8142_pmu_wake_write);
+	t6050_sleep_pmu_drain(s);
+	writel(enable, s->spmi + M5_SPMI_IRQ_EN);
+	if (locked)
+		apple_spmi_fifo_unlock(s->pmu_bus);
 }
 
 /*
@@ -11999,8 +19297,10 @@ static void t8142_commit_note(struct apple_sleep *s)
 	u8 flags = 0, src = 0xff;
 	int i;
 
-	if (!sleep_notes_on(s))
+	if (!sleep_notes_on(s)) {
+		t8142_alarm_prepare(s); /* Not a note: the alarm has its own parameter. */
 		return;
+	}
 	if (s->cpus_stop_ret)
 		flags |= 0x01;
 	/* 0x02 and 0x04 were the SoC and DCS perf-state steps, which are gone. */
@@ -12022,7 +19322,7 @@ static void t8142_commit_note(struct apple_sleep *s)
 		flags |= 0x20;
 	t8142_commit_digest(s);
 	t8142_alarm_prepare(s);
-	/* +20: the alarm read (1 = ready, 0 = off or failed) */
+	/* +20: the alarm read (1 = ready, 0 = none armed, off or failed) */
 	sleep_note_at(s, 20, t8142_alarm_ok);
 	/* +21: mem_boot (bit 0 asked, bit 1 replayed, bit 2 floor stepped), +22 fingerprint mismatches */
 	sleep_note_at(s, 21, (READ_ONCE(sleep_mem_boot) ? 1 : 0) | (s->mem_boot_done ? 2 : 0) |
@@ -12772,7 +20072,6 @@ static const struct apple_sleep_gate_coproc t8142_gate_coprocs[] = {
 	{ "/soc/gpu@582600000", true },
 };
 
-
 static const struct apple_sleep_ops t8142_sleep_ops = {
 	/* XNU's last-WFI helper is the same code as T8132's and T8140's; plus M5's power-down bits. */
 	.deep_wfi_arm = t8142_deep_wfi_arm,
@@ -12784,6 +20083,7 @@ static const struct apple_sleep_ops t8142_sleep_ops = {
 	.post_timer = t8142_post_timer,
 	.macos_off_at_commit = t8142_macos_off_at_commit,
 	.wake = t8142_wake,
+	.pmu_wake = t8142_pmu_wake,
 	.aic_mask_all = aic_sleep_mask_all,
 	.aic_ack = aic_sleep_ack,
 	.aic_restore = aic_sleep_restore,
@@ -13219,6 +20519,9 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t8152-sleep", .data = &t8152_sleep_soc },
 	{ .compatible = "apple,t6040-sleep", .data = &t6040_sleep_soc },
 	{ .compatible = "apple,t6050-sleep", .data = &t6050_sleep_soc },
+	{ .compatible = "apple,t6050-ultra-sleep", .data = &t6050_ultra_sleep_soc },
+	{ .compatible = "apple,t6050-max-sleep", .data = &t6050_j716c_sleep_soc },
+	/* Older device trees have only this name */
 	{ .compatible = "apple,t6050-j716c-sleep", .data = &t6050_j716c_sleep_soc },
 	{ .compatible = "apple,t6000-sleep", .data = &t6000_sleep_soc },
 	{ .compatible = "apple,t6001-sleep", .data = &t6001_sleep_soc },

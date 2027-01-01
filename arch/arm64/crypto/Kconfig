@@ -163,5 +163,26 @@ config CRYPTO_SM4_ARM64_CE_GCM
 	  - PMULL (Polynomial Multiply Long) instructions
 	  - NEON (Advanced SIMD) extensions
 
+config CRYPTO_WKDM_APPLE
+	tristate "Compression: WKdm (Apple CPUs)"
+	depends on ARM64_16K_PAGES && (ARCH_APPLE || COMPILE_TEST)
+	select CRYPTO_ACOMP2
+	help
+	  WKdm compression of single pages, for zswap. Select it there with
+	  the compressor "wkdm". It compresses more than ten times and
+	  decompresses about four times as fast as LZ4, but pages come out
+	  larger.
+
+	  Architecture: arm64 using:
+	  - The page compression instructions of Apple CPUs
+
+config CRYPTO_WKDM_APPLE_KUNIT_TEST
+	tristate "KUnit tests for WKdm (Apple CPUs)" if !KUNIT_ALL_TESTS
+	depends on KUNIT && CRYPTO_WKDM_APPLE
+	default KUNIT_ALL_TESTS
+	help
+	  Tests that compress pages with the instructions of Apple CPUs and
+	  compare what comes back. They are skipped on other CPUs.
+
 endmenu
 

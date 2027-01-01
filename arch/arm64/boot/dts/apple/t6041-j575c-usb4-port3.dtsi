@@ -7,7 +7,8 @@
  * t604x-usb4-mbox.dtsi) at +0x8000000, with the J575c ADT's interrupts, ECAM
  * window, PCIe ranges and MSI slice (port-number 4: vector base 0x80).
  *
- * Every node is disabled: no J575c row has trained this router yet.
+ * Enabled to match ports 0-2 (t6040-usb4-routers.dtsi, t604x-usb4-typec.dtsi);
+ * the loader hands over router/NHI/PCIe-C tunables and DROM via usb4-3-* aliases.
  */
 
 / {
@@ -31,7 +32,7 @@
 				  "recv-empty", "recv-not-empty";
 		#mbox-cells = <0>;
 		power-domains = <&ps_atc3_cio>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	usb4_3_acio: cio@399ac0000 {
@@ -42,8 +43,10 @@
 		      <0x3 0x99100000 0x0 0x4000>;
 		reg-names = "rc", "sram", "pcie-adapter", "cpu";
 		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1935 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "sram-parity";
+		interrupts = <AIC_IRQ 1935 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1930 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1931 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "sram-parity", "dpin0", "dpin1";
 		mboxes = <&usb4_3_mbox>;
 		resets = <&cio_reset 3>;
 		pinctrl-names = "lstx";
@@ -59,7 +62,7 @@
 		#size-cells = <1>;
 		ranges = <0x0 0x3 0x98000000 0x2000000>;
 		nonposted-mmio;
-		status = "disabled";
+		status = "okay";
 
 		ports {
 			#address-cells = <1>;
@@ -67,7 +70,9 @@
 
 			port@1 {
 				reg = <1>;
-				usb4_3_acio_tbt: endpoint { };
+				usb4_3_acio_tbt: endpoint {
+					remote-endpoint = <&typec3_con_tbt>;
+				};
 			};
 		};
 
@@ -77,7 +82,10 @@
 			#iommu-cells = <1>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1933 IRQ_TYPE_LEVEL_HIGH>;
-			status = "disabled";
+			power-domains = <&ps_atc3_cio>;
+			/* Same DVA window as ACIO0-2 router DARTs (ADT dart-acio3 vm-base). */
+			apple,dma-range = <0x100 0x4000 0x0 0xffff0000>;
+			status = "okay";
 		};
 
 		usb4_3_nhi: nhi@1f00000 {
@@ -129,7 +137,7 @@
 				 <&usb4_3_dart 26>, <&usb4_3_dart 27>;
 			/* To be filled by the loader. */
 			apple,thunderbolt-drom = [00];
-			status = "disabled";
+			status = "okay";
 		};
 	};
 
@@ -138,7 +146,7 @@
 		#size-cells = <2>;
 		ranges;
 		nonposted-mmio;
-		status = "disabled";
+		status = "okay";
 
 		apciec3_dart: iommu@39c000000 {
 			compatible = "apple,t6041-dart", "apple,t8110-dart";
@@ -146,7 +154,11 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1702 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
-			status = "disabled";
+			power-domains = <&ps_atc3_pcie>;
+			apple,bypass-sids = <253 255>;
+			apple,full-error-reporting;
+			apple,ctc-flush;
+			status = "okay";
 		};
 
 		usb4_3_pcie: pcie@1c80000000 {
@@ -184,7 +196,8 @@
 			ranges = <0x43000000 0x14 0x0 0x14 0x0 0x2 0x0>,
 				 <0x02000000 0x0 0x100000 0x16 0x100000 0x0 0x3ff00000>,
 				 <0x42000000 0x0 0x40000000 0x16 0x40000000 0x0 0x40000000>;
-			status = "disabled";
+			apple,pciec-kernel-init;
+			status = "okay";
 
 			usb4_3_pcie_port: pci@0,0 {
 				device_type = "pci";
@@ -213,7 +226,34 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1703 IRQ_TYPE_LEVEL_HIGH>;
 			iommus = <&apciec3_dart 254>;
-			status = "disabled";
+			status = "okay";
+		};
+	};
+};
+
+&ps_atc3_cio {
+	status = "okay";
+};
+
+&ps_atc3_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio_usb {
+	status = "okay";
+};
+
+&typec3 {
+	ports {
+		port@2 {
+			reg = <2>;
+			typec3_con_tbt: endpoint {
+				remote-endpoint = <&usb4_3_acio_tbt>;
+			};
 		};
 	};
 };

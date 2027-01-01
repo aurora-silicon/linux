@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+
+&port00 {
+	compatible = "pciclass,0604";
+	vpcie3v3-supply = <&pcie0_port0_power>;
+
+	pcie0_port0_power: regulator {
+		regulator-name = "pcie0-port0";
+	};
+};
+
+&port01 {
+	compatible = "pciclass,0604";
+	vpcie3v3-supply = <&pcie0_port1_power>;
+
+	pcie0_port1_power: regulator {
+		regulator-name = "pcie0-port1";
+	};
+};

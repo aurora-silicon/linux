@@ -308,6 +308,8 @@ static int latency_exceeded(struct rq_wb *rwb, struct blk_rq_stat *stat)
 {
 	struct backing_dev_info *bdi = rwb->rqos.disk->bdi;
 	struct rq_depth *rqd = &rwb->rq_depth;
+	/* wbt_rotational_changed() can update it while the timer runs */
+	unsigned long min_lat = READ_ONCE(rwb->min_lat_nsec);
 	u64 thislat;
 
 	/*
@@ -321,7 +323,7 @@ static int latency_exceeded(struct rq_wb *rwb, struct blk_rq_stat *stat)
 	 */
 	thislat = rwb_sync_issue_lat(rwb);
 	if (thislat > rwb->cur_win_nsec ||
-	    (thislat > rwb->min_lat_nsec && !stat[READ].nr_samples)) {
+	    (thislat > min_lat && !stat[READ].nr_samples)) {
 		trace_wbt_lat(bdi, thislat);
 		return LAT_EXCEEDED;
 	}
@@ -345,7 +347,7 @@ static int latency_exceeded(struct rq_wb *rwb, struct blk_rq_stat *stat)
 	/*
 	 * If the 'min' latency exceeds our target, step down.
 	 */
-	if (stat[READ].min > rwb->min_lat_nsec) {
+	if (stat[READ].min > min_lat) {
 		trace_wbt_lat(bdi, stat[READ].min);
 		trace_wbt_stat(bdi, stat);
 		return LAT_EXCEEDED;
@@ -368,7 +370,7 @@ static void rwb_trace_step(struct rq_wb *rwb, const char *msg)
 
 static void calc_wb_limits(struct rq_wb *rwb)
 {
-	if (rwb->min_lat_nsec == 0) {
+	if (READ_ONCE(rwb->min_lat_nsec) == 0) {
 		rwb->wb_normal = rwb->wb_background = 0;
 	} else if (rwb->rq_depth.max_depth <= 2) {
 		rwb->wb_normal = rwb->rq_depth.max_depth;
@@ -807,6 +809,28 @@ static u64 wbt_default_latency_nsec(struct request_queue *q)
 	return 2000000ULL;
 }
 
+/*
+ * The default latency target depends on whether the device is rotational, which
+ * can change after wbt was set up: through queue/rotational, or when a driver
+ * revalidates the disk. Follow it, unless the target was set through sysfs.
+ */
+void wbt_rotational_changed(struct gendisk *disk)
+{
+	struct rq_qos *rqos = wbt_rq_qos(disk->queue);
+	struct rq_wb *rwb;
+
+	if (!rqos)
+		return;
+
+	mutex_lock(&disk->rqos_state_mutex);
+	rwb = RQWB(rqos);
+	if (rwb->enable_state == WBT_STATE_ON_DEFAULT ||
+	    rwb->enable_state == WBT_STATE_OFF_DEFAULT)
+		WRITE_ONCE(rwb->min_lat_nsec,
+			   wbt_default_latency_nsec(disk->queue));
+	mutex_unlock(&disk->rqos_state_mutex);
+}
+
 static void wbt_queue_depth_changed(struct rq_qos *rqos)
 {
 	RQWB(rqos)->rq_depth.queue_depth = blk_queue_depth(rqos->disk->queue);
@@ -899,7 +923,7 @@ static int wbt_min_lat_nsec_show(void *data, struct seq_file *m)
 	struct rq_qos *rqos = data;
 	struct rq_wb *rwb = RQWB(rqos);
 
-	seq_printf(m, "%lu\n", rwb->min_lat_nsec);
+	seq_printf(m, "%lu\n", READ_ONCE(rwb->min_lat_nsec));
 	return 0;
 }
 

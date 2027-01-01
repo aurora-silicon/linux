@@ -41,6 +41,12 @@
 #define STRIDE 8192
 #define RX_STRIDE ALIGN(MT7932_RX_CAPACITY, 64)
 
+/* A busy download lost the link with 351 TX0 tokens pending despite an
+ * empty DMA ring. At 128 outstanding, 16 consecutive 100 MiB transfers
+ * completed without a disconnect. This is a host window, not a ring size.
+ */
+#define MT7932_TX_TOKEN_LIMIT 128
+
 DECLARE_EWMA(mt7932_signal, 4, 4)
 
 struct mt7932;
@@ -59,6 +65,7 @@ struct mt7932_ring {
 	u32 reg;
 	u16 count, head, tail, queued;
 	u16 slots, used;
+	bool partial;
 };
 
 struct mt7932 {
@@ -140,7 +147,7 @@ struct mt7932 {
 	bool interface_registered, interface_up;
 	u32 reg_generation, reg_attempted;
 	struct mt7932_reg_snapshot reg_desired;
-	/* A relaxation kept from the firmware while associated; applied by the
+	/* A relaxation kept from the firmware while joining or associated; applied by the
 	 * next pass once the connection has ended. Under response_lock.
 	 */
 	struct mt7932_reg_snapshot reg_deferred;
@@ -248,12 +255,15 @@ struct mt7932 {
 	u8 *data_headers, *data_payloads;
 	dma_addr_t data_headers_dma, data_payloads_dma;
 	bool data_live[512], data_token[512], data_retired[512];
+	/* Both TX0 producers, under data_lock. DMA DONE is independent. */
+	unsigned int tx_tokens_pending;
+	unsigned long tx_progress;
 	struct mt7932_duplicate duplicates[17];
 	u64 tx_released, rx_ethernet;
 	/* Lifetime host RX observations, protected by response_lock. */
 	u64 rx_integrity, rx_malformed, rx_unsupported;
 	u64 rx_wrong_peer, rx_unprotected, rx_duplicate, rx_no_memory;
-	u64 rx_retry, rx_amsdu;
+	u64 rx_retry, rx_amsdu, rx_amsdu_refused;
 	/* Lifetime transport observations for ethtool. The ring and cause
 	 * counters are written only by the interrupt thread; the BSS presence
 	 * counters are under response_lock, the data counters under data_lock.
@@ -359,6 +369,10 @@ void mt_rmw(struct mt7932 *m, u32 reg, u32 mask, u32 value);
 int mt_poll(struct mt7932 *m, u32 reg, u32 mask, u32 expected, u32 timeout);
 void *mt_alloc(struct mt7932 *m, size_t size, dma_addr_t *dma);
 void mt_tx_clean(struct mt7932_ring *q);
+/* Far longer than the firmware needs to read a command, unless it has stopped. */
+#define MT7932_TX_WAIT_MS 2000
+int mt_tx_wait(struct mt7932 *m, struct mt7932_ring *q, unsigned int queued,
+	       unsigned int timeout_ms);
 int mt_request_ext(struct mt7932 *m, u8 cid, u8 ext, bool runtime, bool set, bool wait,
 		      const void *payload, size_t length);
 int mt_request(struct mt7932 *m, u8 cid, bool runtime, bool set, bool wait,
@@ -370,6 +384,11 @@ int mt_cal_procedure(struct mt7932 *m, struct mt7932_cal_piece *pieces,
 int mt_calibration_gate(struct mt7932 *m);
 int mt_cal_drain_requests(struct mt7932 *m, const struct firmware *oca);
 void mt_cal_input_error(struct mt7932 *m, int error, unsigned int tag, const char *stage);
+bool mt_data_room_locked(struct mt7932 *m);
+void mt_data_stop_full_locked(struct mt7932 *m);
+void mt_data_charge_locked(struct mt7932 *m, unsigned int slot);
+void mt_data_reset(struct mt7932 *m);
+void mt_data_timeout(struct net_device *netdev, unsigned int queue);
 void mt_data_clean_locked(struct mt7932 *m);
 void mt_data_kick_locked(struct mt7932 *m);
 void mt_data_clean(struct mt7932 *m);

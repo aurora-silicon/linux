@@ -2,6 +2,7 @@
 /* Copyright 2026 Ryan Murray */
 
 #include <kunit/platform_device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
@@ -57,6 +58,8 @@ struct dropped_test {
 	const char *first_call;
 	/* The display is gone: no present is sent to it (iomfb_atomic_start()). */
 	bool unplugged;
+	/* The swap watchdog ran, and only says so (dropped_test_hold_watchdog()). */
+	bool watchdog_ran, watchdog_held;
 	/* The firmware accepted a swap submitted through the fake transport. */
 	struct completion submitted;
 	u8 reply[0x1000];
@@ -68,6 +71,43 @@ static void dropped_test_noop(struct work_struct *work)
 
 static void dropped_test_noop_delayed(struct work_struct *work)
 {
+}
+
+static void dropped_test_watchdog(struct work_struct *work)
+{
+	struct dropped_test *t = container_of(to_delayed_work(work), struct dropped_test,
+					      dcp.swap_watchdog_wq);
+
+	WRITE_ONCE(t->watchdog_ran, true);
+	if (!t->watchdog_held)
+		dcp_swap_watchdog(work);
+}
+
+/*
+ * The watchdog is armed, or was and ran since: the test may get here only after
+ * the second it takes. In this order, as the work is busy until it has run.
+ */
+static bool dropped_test_watched(struct dropped_test *t)
+{
+	return work_busy(&t->dcp.swap_watchdog_wq.work) || READ_ONCE(t->watchdog_ran);
+}
+
+/* Stop the watchdog: dropped_test_watched() is true once it is armed again. */
+static void dropped_test_stop_watchdog(struct dropped_test *t)
+{
+	cancel_delayed_work_sync(&t->dcp.swap_watchdog_wq);
+	t->watchdog_ran = false;
+}
+
+/*
+ * From here on the watchdog does nothing when it runs, however long the test
+ * takes: for a test that only looks at whether it is armed, or that runs it
+ * by hand (dropped_test_settle()).
+ */
+static void dropped_test_hold_watchdog(struct dropped_test *t)
+{
+	dropped_test_stop_watchdog(t);
+	t->watchdog_held = true;
 }
 
 static void dropped_test_fb_free(struct kref *kref)
@@ -188,6 +228,11 @@ static struct dropped_test *dropped_test_init(struct kunit *test,
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
 
 	iomfb_queue_init(dcp);
+	/*
+	 * After ten seconds the queue declares the coprocessor crashed.  No test
+	 * waits for that, but a machine that stands still may get there.
+	 */
+	INIT_DELAYED_WORK(&dcp->iomfb.timeout, dropped_test_noop_delayed);
 	mutex_init(&dcp->external_lock);
 	mutex_init(&dcp->hpd_mutex);
 	mutex_init(&dcp->swapped_out_fbs_lock);
@@ -199,7 +244,7 @@ static struct dropped_test *dropped_test_init(struct kunit *test,
 	init_waitqueue_head(&dcp->channels_idle_wq);
 	init_waitqueue_head(&dcp->typec_fw_wq);
 	INIT_WORK(&dcp->vblank_wq, dropped_test_noop);
-	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, dcp_swap_watchdog);
+	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, dropped_test_watchdog);
 	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, dropped_test_noop_delayed);
 	INIT_DELAYED_WORK(&dcp->typec_dropped_wq, dropped_test_noop_delayed);
 	INIT_DELAYED_WORK(&dcp->placeholder_edid_wq, dropped_test_noop_delayed);
@@ -350,13 +395,43 @@ static int dropped_test_deliver(struct dropped_test *t, u32 swap_id)
 	return iomfb_h17p_deliver_swap_complete(&t->dcp, swap_id);
 }
 
+/*
+ * The second of the swap watchdog is over: run it here, and see the queue it
+ * freed settle.  A test that waits for that second by the clock fails on a
+ * machine that stands still for a while: the watchdog and the end of the wait
+ * are then due at once, and iomfb_queue_settle() may look first.  The watchdog
+ * is held from here on, so the next present is not retired before its turn.
+ */
+static int dropped_test_settle(struct kunit *test, struct dropped_test *t)
+{
+	struct apple_dcp *dcp = &t->dcp;
+	struct timer_list *watchdog = &dcp->swap_watchdog_wq.timer;
+
+	KUNIT_EXPECT_TRUE(test, dropped_test_watched(t));
+	/*
+	 * It was due a second after it was armed, not before its deadline, and
+	 * before the queue's own timeout.
+	 */
+	KUNIT_EXPECT_TRUE(test, time_before_eq(watchdog->expires,
+					       jiffies + msecs_to_jiffies(DCP_SWAP_WATCHDOG_MS)));
+	KUNIT_EXPECT_TRUE(test, time_after_eq(watchdog->expires, dcp->swap_watchdog_deadline));
+	KUNIT_EXPECT_TRUE(test, time_before(watchdog->expires, dcp->iomfb.timeout.timer.expires));
+
+	dropped_test_hold_watchdog(t);
+	scoped_guard(mutex, &dcp->iomfb.lock)
+		dcp->swap_watchdog_deadline = jiffies;
+	dcp_swap_watchdog(&dcp->swap_watchdog_wq.work);
+	/* What waited behind the present starts from the queue's work, one by one. */
+	while (flush_work(&dcp->iomfb.work))
+		;
+	return iomfb_queue_settle(dcp, 0);
+}
+
 /* Present @i is dropped: the watchdog retires it and retrains the display. */
 static void dropped_test_retire(struct kunit *test, struct dropped_test *t, unsigned int i)
 {
 	dropped_test_present(test, t, i, &t->fb[i + 1]);
-	KUNIT_ASSERT_EQ(test, iomfb_queue_settle(&t->dcp, msecs_to_jiffies(2000)), 0);
-	/* The queue settles before the watchdog retrains, outside the lock. */
-	flush_delayed_work(&t->dcp.swap_watchdog_wq);
+	KUNIT_ASSERT_EQ(test, dropped_test_settle(test, t), 0);
 	KUNIT_ASSERT_TRUE(test, dcp_present_was_retired_h17p(&t->dcp.present_state_h17p,
 							     t->present[i].swap_id));
 }
@@ -371,11 +446,18 @@ static void dropped_present_retired_test(struct kunit *test)
 {
 	struct dropped_test *t = dropped_test_external(test);
 	struct apple_dcp *dcp = &t->dcp;
+	unsigned long start = jiffies, delay = msecs_to_jiffies(DCP_SWAP_WATCHDOG_MS);
 
+	dropped_test_hold_watchdog(t);
 	dropped_test_present(test, t, 0, &t->fb[1]);
-	KUNIT_EXPECT_EQ(test, iomfb_queue_settle(dcp, msecs_to_jiffies(500)), -ETIMEDOUT);
+	/* The watchdog is due a second after the present was accepted. */
+	KUNIT_EXPECT_TRUE(test, time_in_range(dcp->swap_watchdog_deadline,
+					      start + delay, jiffies + delay));
+	KUNIT_EXPECT_TRUE(test, time_in_range(dcp->swap_watchdog_wq.timer.expires,
+					      dcp->swap_watchdog_deadline, jiffies + delay));
+	KUNIT_EXPECT_EQ(test, iomfb_queue_settle(dcp, 0), -ETIMEDOUT);
 
-	KUNIT_EXPECT_EQ(test, iomfb_queue_settle(dcp, msecs_to_jiffies(2000)), 0);
+	KUNIT_EXPECT_EQ(test, dropped_test_settle(test, t), 0);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
 	KUNIT_EXPECT_TRUE(test, t->present[0].released);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->iomfb.timeout));
@@ -618,6 +700,16 @@ static void unplugged_poweroff_retires_present_test(struct kunit *test)
 	unplug_test_expect_settled(test, t);
 }
 
+/*
+ * The power-off and the sleep wait DCP_TYPEC_FW_UNPLUG_MS for the firmware's
+ * report. If that long has passed since @start, before they began to wait, they
+ * may have gone on without the report, and rightly so.
+ */
+static bool unplug_test_report_late(unsigned long start)
+{
+	return time_after_eq(jiffies, start + msecs_to_jiffies(500));
+}
+
 struct unplug_test_poweroff {
 	struct work_struct work;
 	struct dropped_test *t;
@@ -628,6 +720,8 @@ static void unplug_test_poweroff_work(struct work_struct *work)
 	struct unplug_test_poweroff *p = container_of(work, struct unplug_test_poweroff, work);
 
 	dcp_poweroff(p->t->pdev);
+	/* For a test that waits for the clear swap: no more calls come. */
+	complete_all(&p->t->submitted);
 }
 
 /*
@@ -639,17 +733,24 @@ static void unplug_reported_after_poweroff_test(struct kunit *test)
 {
 	struct dropped_test *t = unplug_test_init(test);
 	struct unplug_test_poweroff p = { .t = t };
+	unsigned long start;
+	bool late;
 
+	dropped_test_hold_watchdog(t);
 	unplug_test_presents(test, t);
 	unplug_test_mux_unplug(test, t);
 	INIT_WORK_ONSTACK(&p.work, unplug_test_poweroff_work);
+	start = jiffies;
 	queue_work(system_dfl_wq, &p.work);
 	msleep(50);
-	KUNIT_EXPECT_EQ(test, t->calls, 0U);
 	dcp_typec_fw_hotplug(&t->dcp, false);
+	late = unplug_test_report_late(start);
 	flush_work(&p.work);
 	destroy_work_on_stack(&p.work);
+	if (late)
+		kunit_skip(test, "the machine was too slow to report the unplug in time");
 
+	/* Neither before the report nor after it. */
 	KUNIT_EXPECT_EQ(test, t->calls, 0U);
 	unplug_test_expect_retired(test, t);
 	unplug_test_expect_settled(test, t);
@@ -674,7 +775,7 @@ static void unplug_unreported_poweroff_test(struct kunit *test)
 	 * present, and the power-off behind it is not held until the queue
 	 * declares the coprocessor crashed.
 	 */
-	KUNIT_EXPECT_EQ(test, iomfb_queue_settle(&t->dcp, msecs_to_jiffies(3000)), 0);
+	KUNIT_EXPECT_EQ(test, dropped_test_settle(test, t), 0);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp.crashed));
 	flush_delayed_work(&t->dcp.swap_watchdog_wq);
 }
@@ -767,16 +868,23 @@ static void unplug_reported_during_sleep_test(struct kunit *test)
 	struct dropped_test *t = unplug_test_init(test);
 	struct unplug_test_sleep p = { .t = t };
 	struct apple_dcp *dcp = &t->dcp;
+	unsigned long start;
+	bool late;
 
+	dropped_test_hold_watchdog(t);
 	dropped_test_present(test, t, 0, &t->fb[1]);
 	unplug_test_mux_unplug(test, t);
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
 	INIT_WORK_ONSTACK(&p.work, unplug_test_sleep_work);
+	start = jiffies;
 	queue_work(system_dfl_wq, &p.work);
 	msleep(50);
 	dcp_typec_fw_hotplug(dcp, false);
+	late = unplug_test_report_late(start);
 	flush_work(&p.work);
 	destroy_work_on_stack(&p.work);
+	if (late)
+		kunit_skip(test, "the machine was too slow to report the unplug in time");
 
 	KUNIT_EXPECT_TRUE(test, dcp_present_was_retired_h17p(&dcp->present_state_h17p,
 							     t->present[0].swap_id));
@@ -817,15 +925,16 @@ static void unplugged_present_held_test(struct kunit *test)
 	struct dropped_test *t = unplug_test_init(test);
 	struct apple_dcp *dcp = &t->dcp;
 
+	dropped_test_hold_watchdog(t);
 	dropped_test_present(test, t, 0, &t->fb[1]);
 	dcp->present_state_h17p.nr_retired = IOMFB_DROPPED_MAX;
 	unplug_test_unplug(test, t);
-	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
+	dropped_test_stop_watchdog(t);
 
 	KUNIT_EXPECT_TRUE(test, iomfb_end_unplugged_session_h17p(dcp));
 	KUNIT_EXPECT_EQ(test, t->calls, 0U);
 	KUNIT_EXPECT_TRUE(test, dcp->present_state_h17p.pending);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+	KUNIT_EXPECT_TRUE(test, dropped_test_watched(t));
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
 	dcp->present_state_h17p.nr_retired = 0;
 }
@@ -840,14 +949,15 @@ static void unplugged_held_replaced_test(struct kunit *test)
 	struct dropped_test *t = unplug_test_init(test);
 	struct apple_dcp *dcp = &t->dcp;
 
+	dropped_test_hold_watchdog(t);
 	dropped_test_present(test, t, 0, &t->fb[1]);
 	dcp->present_state_h17p.nr_retired = IOMFB_DROPPED_MAX;
 	unplug_test_unplug(test, t);
 	dcp_typec_fw_hotplug(dcp, true);
-	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
+	dropped_test_stop_watchdog(t);
 
 	KUNIT_EXPECT_FALSE(test, iomfb_end_unplugged_session_h17p(dcp));
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+	KUNIT_EXPECT_TRUE(test, dropped_test_watched(t));
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
 	dcp->present_state_h17p.nr_retired = 0;
 }
@@ -868,20 +978,15 @@ static void unplug_reported_late_test(struct kunit *test)
 	INIT_WORK_ONSTACK(&p.work, unplug_test_poweroff_work);
 	queue_work(system_dfl_wq, &p.work);
 	/* Past the wait for the report: the clear swap is out and accepted. */
-	if (!wait_for_completion_timeout(&t->submitted, msecs_to_jiffies(5000))) {
-		dcp_typec_fw_hotplug(dcp, false);
-		flush_work(&p.work);
-		destroy_work_on_stack(&p.work);
-		KUNIT_FAIL(test, "no clear swap submitted");
-		return;
-	}
+	wait_for_completion(&t->submitted);
+	KUNIT_EXPECT_GT(test, t->calls, 0U);
 	KUNIT_EXPECT_STREQ(test, t->first_call, "dcpep_swap_start");
 	KUNIT_EXPECT_TRUE(test, dcp->present_state_h17p.pending);
 	dcp_typec_fw_hotplug(dcp, false);
 	flush_work(&p.work);
 	destroy_work_on_stack(&p.work);
 
-	KUNIT_EXPECT_EQ(test, iomfb_queue_settle(dcp, msecs_to_jiffies(3000)), 0);
+	KUNIT_EXPECT_EQ(test, dropped_test_settle(test, t), 0);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
 	KUNIT_EXPECT_FALSE(test, dcp->present_state_h17p.pending);
 	flush_delayed_work(&dcp->swap_watchdog_wq);
@@ -912,8 +1017,8 @@ static void dropped_present_fixed_hdmi_test(struct kunit *test)
 	KUNIT_ASSERT_FALSE(test, dcp_has_panel(dcp));
 
 	dropped_test_present(test, t, 0, &t->fb[1]);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
-	KUNIT_EXPECT_EQ(test, iomfb_queue_settle(dcp, msecs_to_jiffies(2000)), 0);
+	KUNIT_EXPECT_TRUE(test, dropped_test_watched(t));
+	KUNIT_EXPECT_EQ(test, dropped_test_settle(test, t), 0);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
 	KUNIT_EXPECT_TRUE(test, t->present[0].released);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->iomfb.timeout));
@@ -921,6 +1026,44 @@ static void dropped_present_fixed_hdmi_test(struct kunit *test)
 							     DROPPED_SWAP_ID));
 	flush_delayed_work(&dcp->swap_watchdog_wq);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->mode_state.valid));
+}
+
+static int unplugged_hdmi_hpd_stub(struct apple_dcp *dcp)
+{
+	return 0;
+}
+
+/*
+ * The HDMI cable is pulled with a present in flight: the firmware swallows the
+ * present, and the desktop turns the CRTC off.  No Type-C unplug counts this
+ * one, but the power-off must leave the present to the watchdog all the same.
+ */
+static void unplugged_poweroff_fixed_hdmi_test(struct kunit *test)
+{
+	struct dropped_test *t = unplug_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	/* Only the stub looks at it. */
+	dcp->hdmi_hpd = (struct gpio_desc *)1;
+	kunit_activate_static_stub(test, dcp_fixed_hdmi_hpd_level,
+				   unplugged_hdmi_hpd_stub);
+	KUNIT_ASSERT_FALSE(test, dcp_is_typec_output(dcp));
+
+	/* The watchdog comes after the power-off, however long that takes. */
+	dropped_test_hold_watchdog(t);
+	dropped_test_present(test, t, 0, &t->fb[1]);
+	t->unplugged = true;
+	dcp_poweroff(t->pdev);
+
+	/* With the present retired the clear swap goes out, and is swallowed too. */
+	KUNIT_EXPECT_EQ(test, dropped_test_settle(test, t), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, dropped_test_settle(test, t), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_TRUE(test, t->present[0].released);
+	KUNIT_EXPECT_TRUE(test, dcp_present_was_retired_h17p(&dcp->present_state_h17p,
+							     t->present[0].swap_id));
+	flush_delayed_work(&dcp->swap_watchdog_wq);
 }
 
 /* A built-in panel keeps its swaps unwatched, as before. */
@@ -947,7 +1090,7 @@ static void dropped_present_buffers_test(struct kunit *test)
 	struct apple_dcp *dcp = &t->dcp;
 
 	dropped_test_present(test, t, 0, &t->fb[1]);
-	KUNIT_ASSERT_EQ(test, iomfb_queue_settle(dcp, msecs_to_jiffies(2000)), 0);
+	KUNIT_ASSERT_EQ(test, dropped_test_settle(test, t), 0);
 	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[1]), 2);
 	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[0]), 2);
 	KUNIT_EXPECT_FALSE(test, list_empty(&dcp->iomfb.dropped));
@@ -976,7 +1119,10 @@ static void completed_present_kept_test(struct kunit *test)
 {
 	struct dropped_test *t = dropped_test_external(test);
 	struct apple_dcp *dcp = &t->dcp;
+	unsigned long before;
 
+	/* The test runs it by hand. */
+	dropped_test_hold_watchdog(t);
 	dropped_test_present(test, t, 0, &t->fb[1]);
 	KUNIT_ASSERT_TRUE(test, dropped_test_complete(t, DROPPED_SWAP_ID));
 	/* As iomfb_queue_advance() after the completion. */
@@ -985,7 +1131,12 @@ static void completed_present_kept_test(struct kunit *test)
 		cancel_delayed_work(&dcp->iomfb.timeout);
 		t->present[0].transaction.release(&t->present[0].transaction);
 	}
+	before = jiffies;
+	dcp->swap_watchdog_deadline = before;
 	dropped_test_present(test, t, 1, &t->fb[2]);
+	/* The present got its own deadline. Keep that ahead on a slow machine. */
+	KUNIT_EXPECT_TRUE(test, time_after(dcp->swap_watchdog_deadline, before));
+	dcp->swap_watchdog_deadline = jiffies + 60 * HZ;
 
 	dcp_swap_watchdog(&dcp->swap_watchdog_wq.work);
 	KUNIT_EXPECT_TRUE(test, dcp->present_state_h17p.pending);
@@ -1012,6 +1163,8 @@ static void stop_deferred_test(struct kunit *test)
 	dcp->external_running = true;
 	dcp->dptxport[0].connected = true;
 	dcp->pipe_enabled_h17p = true;
+	/* The watchdog comes after the power-off, however long that takes. */
+	dropped_test_hold_watchdog(t);
 	dropped_test_present(test, t, 0, &t->fb[1]);
 
 	dcp_poweroff(t->pdev);
@@ -1024,7 +1177,7 @@ static void stop_deferred_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp->external_stop_deferred);
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->external_stop_retry_wq));
 
-	KUNIT_EXPECT_EQ(test, iomfb_queue_settle(dcp, msecs_to_jiffies(2000)), 0);
+	KUNIT_EXPECT_EQ(test, dropped_test_settle(test, t), 0);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
 }
 
@@ -1048,9 +1201,8 @@ static void dropped_present_bounded_test(struct kunit *test)
 		list_add_tail(&dropped_test_scanout(test, &t->fb[0])->link, &dcp->iomfb.dropped);
 	}
 	dropped_test_present(test, t, 0, &t->fb[1]);
-	KUNIT_EXPECT_EQ(test, iomfb_queue_settle(dcp, msecs_to_jiffies(1500)), -ETIMEDOUT);
-	/* The watchdog has given up on the present; let it finish retraining. */
-	flush_delayed_work(&dcp->swap_watchdog_wq);
+	/* The watchdog gives up on the present, and retrains. */
+	KUNIT_EXPECT_EQ(test, dropped_test_settle(test, t), -ETIMEDOUT);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->mode_state.valid));
 	KUNIT_EXPECT_TRUE(test, state->pending);
 	KUNIT_EXPECT_FALSE(test, dcp_present_was_retired_h17p(state, DROPPED_SWAP_ID));
@@ -1096,12 +1248,13 @@ static void legacy_panel_adaptive_watchdog_test(struct kunit *test)
 	dcp->panel.width_mm = 345;
 	dcp->main_display = true;
 	KUNIT_ASSERT_TRUE(test, dcp_vrr_live(dcp));
+	dropped_test_hold_watchdog(t);
 	dcp_swap_watchdog_arm(dcp);
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+	KUNIT_EXPECT_FALSE(test, dropped_test_watched(t));
 
 	dcp->vrr_enabled = true;
 	dcp_swap_watchdog_arm(dcp);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+	KUNIT_EXPECT_TRUE(test, dropped_test_watched(t));
 	dcp_swap_watchdog_complete(dcp);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
 
@@ -1178,6 +1331,7 @@ static void retired_completion_in_flight_test(struct kunit *test)
 
 	dropped_test_retire(test, t, 0);
 	dropped_test_retire(test, t, 1);
+	dropped_test_hold_watchdog(t);
 	dropped_test_present(test, t, 2, &t->fb[3]);
 
 	KUNIT_ASSERT_EQ(test, dropped_test_deliver(t, DROPPED_SWAP_ID), 0);
@@ -1186,7 +1340,7 @@ static void retired_completion_in_flight_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, state->swap_id, DROPPED_SWAP_ID + 2);
 	KUNIT_EXPECT_PTR_EQ(test, dcp->iomfb.active, &t->present[2].transaction);
 	KUNIT_EXPECT_FALSE(test, t->present[2].transaction.completed);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+	KUNIT_EXPECT_TRUE(test, dropped_test_watched(t));
 	KUNIT_EXPECT_EQ(test, list_count_nodes(&dcp->iomfb.dropped), 2);
 	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[1]), 2);
 	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[2]), 2);
@@ -1294,8 +1448,9 @@ static void stalled_present_retired_test(struct kunit *test)
 	t->crtc.event = ev;
 
 	dcp->swap_watchdog_retrains = 2;
+	dropped_test_hold_watchdog(t);
 	dropped_test_present(test, t, 0, &t->fb[1]);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+	KUNIT_EXPECT_TRUE(test, dropped_test_watched(t));
 
 	/* Channels must be idle before retiring a stalled present. */
 	atomic_set(&dcp->pending_acks, 1);
@@ -1313,7 +1468,7 @@ static void stalled_present_retired_test(struct kunit *test)
 	dcp->present_state_h17p.nr_retired = IOMFB_DROPPED_MAX;
 	KUNIT_EXPECT_TRUE(test, iomfb_retire_stalled_present_h17p(dcp));
 	KUNIT_EXPECT_TRUE(test, dcp->present_state_h17p.pending);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+	KUNIT_EXPECT_TRUE(test, dropped_test_watched(t));
 	KUNIT_EXPECT_PTR_EQ(test, t->crtc.event, ev);
 	KUNIT_EXPECT_EQ(test, peer->present_state_h17p.nr_retired, 0U);
 	dcp->present_state_h17p.nr_retired = 0;
@@ -1389,6 +1544,7 @@ static void stalled_present_full_late_completion_test(struct kunit *test)
 	struct apple_dcp *peer;
 	struct drm_pending_vblank_event *ev;
 	unsigned int i;
+	bool last;
 	int ret;
 
 	peer = kunit_kzalloc(test, sizeof(*peer), GFP_KERNEL);
@@ -1408,6 +1564,7 @@ static void stalled_present_full_late_completion_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, ev);
 	t->crtc.event = ev;
 
+	dropped_test_hold_watchdog(t);
 	dropped_test_present(test, t, 0, &t->fb[1]);
 	iomfb_pause_peer(dcp, true);
 
@@ -1417,11 +1574,19 @@ static void stalled_present_full_late_completion_test(struct kunit *test)
 	if (ret == -ETIMEDOUT && iomfb_retire_stalled_present_h17p(dcp)) {
 		KUNIT_EXPECT_TRUE(test, state->pending);
 		KUNIT_EXPECT_EQ(test, state->nr_retired, IOMFB_DROPPED_MAX);
-		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+		KUNIT_EXPECT_TRUE(test, dropped_test_watched(t));
 		KUNIT_EXPECT_PTR_EQ(test, t->crtc.event, ev);
 		KUNIT_EXPECT_EQ(test, peer->present_state_h17p.nr_retired, 0U);
 		queue_delayed_work(system_dfl_wq, &late.work, msecs_to_jiffies(20));
-		ret = iomfb_queue_settle(dcp, msecs_to_jiffies(200));
+		/*
+		 * Only the late completion can settle the queue, and comes while
+		 * this waits. Once it is delivered, the next try has to settle.
+		 */
+		do {
+			last = !work_busy(&late.work.work) &&
+			       !work_busy(&dcp->iomfb.callback_work);
+			ret = iomfb_queue_settle(dcp, msecs_to_jiffies(100));
+		} while (ret == -ETIMEDOUT && !last);
 	}
 	cancel_delayed_work_sync(&late.work);
 	destroy_delayed_work_on_stack(&late.work);
@@ -1456,9 +1621,10 @@ static void unplugged_combined_retire_guards_test(struct kunit *test)
 	struct apple_dcp *dcp = &t->dcp;
 
 	dcp->swap_watchdog_retrains = 2;
+	dropped_test_hold_watchdog(t);
 	dropped_test_present(test, t, 0, &t->fb[1]);
 	unplug_test_unplug(test, t);
-	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
+	dropped_test_stop_watchdog(t);
 
 	/* Busy channels hold the present and re-arm the swap watchdog. */
 	atomic_set(&dcp->pending_acks, 1);
@@ -1466,7 +1632,7 @@ static void unplugged_combined_retire_guards_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp->present_state_h17p.pending);
 	KUNIT_EXPECT_FALSE(test, dcp_present_was_retired_h17p(&dcp->present_state_h17p,
 							      t->present[0].swap_id));
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
+	KUNIT_EXPECT_TRUE(test, dropped_test_watched(t));
 	atomic_set(&dcp->pending_acks, 0);
 
 	/*
@@ -1545,7 +1711,7 @@ static void atomic_sleep_v27_closed_race_no_crash_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, iomfb_queue(dcp, &pres), -EAGAIN);
 	KUNIT_EXPECT_EQ(test, iomfb_queue(dcp, &ctrl), -EBUSY);
 
-	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false);
+	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false, 0, false);
 	flush_work(&dcp->vblank_wq);
 
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
@@ -1557,7 +1723,7 @@ static void atomic_sleep_v27_closed_race_no_crash_test(struct kunit *test)
 		WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_LIVE);
 		dcp->iomfb.stopped = true;
 	}
-	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false);
+	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false, 0, false);
 	flush_work(&dcp->vblank_wq);
 
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
@@ -1585,6 +1751,7 @@ static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(unplug_reported_late_test),
 	KUNIT_CASE(unqueued_unplugged_session_test),
 	KUNIT_CASE(dropped_present_fixed_hdmi_test),
+	KUNIT_CASE(unplugged_poweroff_fixed_hdmi_test),
 	KUNIT_CASE(panel_swap_unwatched_test),
 	KUNIT_CASE(h17p_external_primary_test),
 	KUNIT_CASE(dropped_present_buffers_test),

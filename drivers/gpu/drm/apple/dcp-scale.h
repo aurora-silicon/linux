@@ -516,6 +516,7 @@ static inline bool dcp_scale_cursor_axis(int pd1, int pd2,
 	int hi;
 	int min_dst = (int)DCP_SCALE_MIN_DST;
 	int d1, d2, pd_len, pad_l, pad_r, grow, before;
+	u32 s1, s_len, max_src, over;
 	u64 src_pad_l, src_pad_r;
 	bool active_split;
 
@@ -569,13 +570,37 @@ static inline bool dcp_scale_cursor_axis(int pd1, int pd2,
 				    (u32)pd_len) : 0;
 	src_pad_r = pad_r ? div_u64((u64)pad_r * src_len + (u32)pd_len / 2,
 				    (u32)pd_len) : 0;
+	/* Rounding both ends takes at most one pixel from a 2:1 image. */
+	if (src_len > ((u64)pd_len + 1) * DCP_SCALE_MAX_DOWNSCALE)
+		return false;
+	/* A narrow slice's own scale can round to far over 2:1: pad within it. */
+	if (src_pad_l > (u64)pad_l * DCP_SCALE_MAX_DOWNSCALE)
+		src_pad_l = (u64)pad_l * DCP_SCALE_MAX_DOWNSCALE;
+	if (src_pad_r > (u64)pad_r * DCP_SCALE_MAX_DOWNSCALE)
+		src_pad_r = (u64)pad_r * DCP_SCALE_MAX_DOWNSCALE;
 	if (src_pad_l > pad || src_pad_r > pad ||
 	    src_pad_l > vis_src ||
 	    (u64)vis_src + src_len + src_pad_r > fb_len)
 		return false;
 
-	*src_out = vis_src - (u32)src_pad_l;
-	*src_len_out = src_len + (u32)src_pad_l + (u32)src_pad_r;
+	s1 = vis_src - (u32)src_pad_l;
+	s_len = src_len + (u32)src_pad_l + (u32)src_pad_r;
+
+	/*
+	 * Rounding the image's ends to whole pixels can leave the source a
+	 * pixel or two over the limit. Shorten the transparent padding, or
+	 * else the image at its clipped end, rather than lose the cursor.
+	 */
+	max_src = (u32)(d2 - d1) * DCP_SCALE_MAX_DOWNSCALE;
+	if (s_len > max_src && s_len - max_src <= DCP_SCALE_MAX_DOWNSCALE) {
+		over = s_len - max_src;
+		if (src_pad_l >= over || (src_pad_r < over && clip_lo))
+			s1 += over;
+		s_len = max_src;
+	}
+
+	*src_out = s1;
+	*src_len_out = s_len;
 	*dst_out = (u32)d1;
 	*dst_len_out = (u32)(d2 - d1);
 	return true;

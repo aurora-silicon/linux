@@ -3034,7 +3034,7 @@ pub(crate) struct Board {
     /// The core type and firmware revision the HW data names.
     core_revision: (u32, u32),
     /// Performance states after the off state, the HW data's count.
-    perf_state_count: u32,
+    pub(crate) perf_state_count: u32,
     /// Main-domain performance states. A board with fewer than 13 repeats its top state.
     pub(crate) perf_states: &'static [M5PerfState; 14],
     /// Voltage tables in [`Board::perf_states`].

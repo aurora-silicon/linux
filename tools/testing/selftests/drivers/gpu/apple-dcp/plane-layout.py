@@ -313,6 +313,21 @@ static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm
         prefix += block(plane, 'static int apple_plane_check_scaled(') + '\n'
     else:
         prefix += '#define HAS_HW_SCALING 0\n'
+    # KUnit covers the rule itself (iomfb_v27_test.c); here the check has to ask it.
+    prefix += '#define HAS_OVERLAY_BLOCKED %d\n' % ('apple_overlay_blocked(' in plane)
+    prefix += r'''
+#if HAS_OVERLAY_BLOCKED
+static bool host_overlay_blocked;
+static unsigned int host_overlay_asked;
+static bool apple_overlay_blocked(struct apple_dcp *dcp, const struct drm_atomic_commit *commit,
+                                  const struct drm_plane_state *old, const struct drm_plane_state *new)
+{
+    assert(dcp == &host_dcp_inst && commit && old == &old_plane_state && new->visible);
+    host_overlay_asked++;
+    return host_overlay_blocked;
+}
+#endif
+'''
     for name in ('static int apple_plane_atomic_check(',
                  'static struct dcp_rect drm_to_dcp_rect(',
                  'static struct dcp_rect drm_to_dcp_rect_fp(',
@@ -330,6 +345,18 @@ static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm
     if 'apple_cursor_update_rects(' in plane:
         prefix += 'static bool apple_cursor_update_rects(struct apple_plane_state *as, const struct drm_crtc_state *crtc_state) { (void)as; (void)crtc_state; return true; }\n'
     prefix += block(plane, 'static void apple_plane_atomic_update(') + '\n'
+    if 'bool apple_crtc_overlays_xrgb8888(' in plane:
+        prefix += r'''
+#define HAS_OVERLAY_XRGB 1
+#define DRM_PLANE_TYPE_OVERLAY 0
+#define DRM_PLANE_TYPE_CURSOR 2
+/* The planes on the CRTC, as the new CRTC state's plane mask gives them. */
+static struct drm_plane host_crtc_plane[2];
+static struct drm_plane_state host_crtc_plane_state[2];
+#define drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, crtc_state) \
+ for (int _i = 0; (void)(crtc_state), _i < 2 && (plane = &host_crtc_plane[_i], plane_state = &host_crtc_plane_state[_i], true); _i++)
+'''
+        prefix += block(plane, 'bool apple_crtc_overlays_xrgb8888(') + '\n'
     # A historical --ref must reproduce a layout failure on its own.
     if ref and 'dcp_is_external_h17p(target)' not in plane:
         prefix += '#define LEGACY_H17P_REF 1\n'
@@ -516,6 +543,50 @@ int main(int argc,char **argv) {
   puts("PASS P030 framebuffer extent and plane alignment");
 #else
   puts("SKIP no framebuffer extent helper");
+#endif
+  return 0;
+ }
+ if(!strcmp(test,"overlay-xrgb")) {
+#ifdef HAS_OVERLAY_XRGB
+  static const struct { u32 format; bool blends_x; } formats[]={
+   {DRM_FORMAT_XRGB8888,true},{DRM_FORMAT_XBGR8888,true},{DRM_FORMAT_ARGB8888,false},
+   {DRM_FORMAT_ABGR8888,false},{DRM_FORMAT_XRGB2101010,false},{DRM_FORMAT_NV12,false}};
+  static const int types[]={DRM_PLANE_TYPE_OVERLAY,DRM_PLANE_TYPE_CURSOR};
+  struct drm_format_info primary={0},over={.format=DRM_FORMAT_ARGB8888};
+  struct drm_framebuffer primary_fb={.format=&primary},over_fb={.format=&over};
+  for(u32 f=0;f<sizeof(formats)/sizeof(*formats);f++) for(int t=0;t<2;t++) for(int shown=0;shown<4;shown++)
+  for(int first=0;first<2;first++) {
+   primary.format=formats[f].format;
+   /* The mask's order is not the blend order: the primary may come last. */
+   host_crtc_plane[first].type=DRM_PLANE_TYPE_PRIMARY;
+   host_crtc_plane_state[first]=(struct drm_plane_state){.visible=shown&1,.fb=&primary_fb};
+   host_crtc_plane[!first].type=types[t];
+   host_crtc_plane_state[!first]=(struct drm_plane_state){.visible=shown&2,.fb=&over_fb};
+   assert(apple_crtc_overlays_xrgb8888(&crtc_state)==
+          (formats[f].blends_x&&types[t]==DRM_PLANE_TYPE_OVERLAY&&shown==3));
+  }
+  puts("PASS overlay over a primary whose X byte would blend");
+#else
+  puts("SKIP historical reference without the overlay check");
+#endif
+  return 0;
+ }
+ if(!strcmp(test,"overlay-blocked")) {
+#if HAS_OVERLAY_BLOCKED
+  init(&fmt_NV12,1920,1080,DRM_FORMAT_MOD_LINEAR);
+  host_overlay_blocked=true;
+  /* No display processor behind the CRTC: nobody to ask. */
+  assert(check()==0 && !host_overlay_asked);
+  host_crtc.dcp=&host_dcp_pdev;
+  assert(check()==-EINVAL && host_overlay_asked==1);
+  host_overlay_blocked=false;
+  assert(check()==0 && host_overlay_asked==2);
+  /* A plane that is off takes no layer. */
+  host_overlay_blocked=true;state.base.crtc=NULL;
+  assert(check()==0 && host_overlay_asked==2);
+  puts("PASS overlay refused while its layer is taken");
+#else
+  puts("SKIP historical reference without a shared overlay layer");
 #endif
   return 0;
  }
@@ -725,7 +796,7 @@ CASES = ('matrix', 'format-advertisement', 'linear-only-framework', 'gem-short',
          'linear-short', 'p030-avd-128x64', 'p030-avd-4k', 'p030-avd-8k', 'p030-extent',
          'p030-no-element-geometry', 'p030-misaligned-plane', 'p030-misaligned-offset',
          'p030-misaligned-dma', 'p230-interchange', 'nonvisible-fractional',
-         'nonvisible-valid', 'invisible-disable', 'h17p-external', 'scale-bounds', 'scaled-plane')
+         'nonvisible-valid', 'invisible-disable', 'overlay-xrgb', 'overlay-blocked', 'h17p-external', 'scale-bounds', 'scaled-plane')
 MUTATIONS = {
     'callback-ignores-plane-modifiers': ('if (i == plane->modifier_count)', 'if (i == plane->modifier_count && false)'),
     'fractional-allowed': ('bits % block_pixels)', 'false)'),
@@ -743,6 +814,11 @@ MUTATIONS = {
     'p030-offset-align-removed': ('!IS_ALIGNED(offsets[i], APPLE_IX_P030_ALIGN)', 'false'),
     'p030-dma-align-removed': ('!IS_ALIGNED(first->dma_addr + fb->offsets[i], APPLE_IX_P030_ALIGN)', 'false'),
     'p030-pitch-as-stride': ('return planes[0].stride;', 'return fb->pitches[0];'),
+    'overlay-over-xbgr-allowed': ('state->fb->format->format == DRM_FORMAT_XBGR8888;', 'false;'),
+    'overlay-over-argb-refused': ('xrgb = state->fb->format->format == DRM_FORMAT_XRGB8888 ||', 'xrgb = true ||'),
+    'hidden-overlay-refused': ('if (!state->visible || !state->fb) continue;', 'if (!state->fb) continue;'),
+    'cursor-counted-as-overlay': ('else if (plane->type == DRM_PLANE_TYPE_OVERLAY)', 'else'),
+    'overlay-block-ignored': ('if (target && apple_overlay_blocked(', 'if (target && false && apple_overlay_blocked('),
     'h17p-external-scale-allowed': ('if (target && (dcp_is_external_h17p(target) || target->hw.single_full_frame))', 'if (false)'),
     'single-full-frame-ignored': (' || target->hw.single_full_frame', ''),
     'h17p-primary-position-allowed': ('plane->type != DRM_PLANE_TYPE_PRIMARY,', 'true,'),

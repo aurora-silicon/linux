@@ -136,6 +136,14 @@ struct avd_hevc_decoded_buffer_info {
 	bool is_intra;
 };
 
+/* Bytes of the HEVC scratch buffers that depend on the tile layout */
+struct avd_hevc_tile_scratch {
+	size_t lf_left;
+	size_t lf_left_info;
+	size_t az_above;
+	size_t sw_left;
+};
+
 struct avd_comp {
 	u32 size;
 	/* offset to start of compressed data */
@@ -164,6 +172,8 @@ struct avd_decoded_buffer {
 	/* Driver-owned AV1 reference state kept off the CAPTURE buffer tail. */
 	struct avd_av1_cdfs *av1_cdfs;
 	struct avd_buf av1_seg;
+	/* The picture was decoded, so what it saves for later ones is good. */
+	bool av1_saved;
 	/* Codec scratch bank + 1 of the picture decoded into this buffer */
 	u8 bank;
 	/* Frames in flight that read this buffer, under avd_ctx.ref_lock */
@@ -310,6 +320,8 @@ struct avd_dev {
 	const struct firmware *fw; /* separately installed open firmware */
 
 	void __iomem *code;
+	void __iomem *sram;
+	resource_size_t sram_size;
 	void __iomem *mbox;
 	void __iomem *ctrl;
 
@@ -406,6 +418,11 @@ struct avd_ctx {
 	unsigned int hw_errors;
 	/* Too many hardware errors: fail every frame until streaming restarts. */
 	bool broken;
+	/*
+	 * A frame was refused before it reached the decoder. Set under
+	 * queue_mutex, for the codec to note and clear with the next frame.
+	 */
+	bool frame_refused;
 	bool session_started;
 	u64 session_generation;
 	enum avd_frame_dep next_dep;
@@ -423,6 +440,8 @@ struct avd_ctx {
 	int fifo_idx;
 	/* Pictures of this context the queue may hold at once (0 or 1: one). */
 	unsigned int max_frames;
+	/* Remaining frames to keep AVDQ_FLAG_VP_DONE armed after pipelined demand. */
+	unsigned int vp_overlap_hold;
 	/* VP to PP FIFO for the job being built; 0 means ctx->inst. */
 	dma_addr_t job_fifo;
 	struct avd_job job;
@@ -467,6 +486,11 @@ bool avd_h264_slice_fits(const struct v4l2_ctrl_h264_sps *sps, size_t held,
 			 size_t held_bytes, u32 len, size_t decoded_size);
 bool avd_h264_scaling_is_flat(const struct v4l2_ctrl_h264_pps *pps,
 			      const struct v4l2_ctrl_h264_scaling_matrix *scaling);
+u32 avd_h264_dblk_inst(const struct v4l2_ctrl_h264_slice_params *sl);
+u32 avd_h264_weight_offset_inst(s32 offset, u8 bit_depth_minus8);
+u32 avd_hevc_dblk_inst(const struct v4l2_ctrl_hevc_sps *sps,
+		       const struct v4l2_ctrl_hevc_pps *pps,
+		       const struct v4l2_ctrl_hevc_slice_params *sl);
 int avd_hevc_check_sps_geometry(const struct v4l2_ctrl_hevc_sps *sps);
 int avd_hevc_check_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 			 const struct v4l2_ctrl_hevc_pps *pps);
@@ -479,6 +503,9 @@ int avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 int avd_hevc_kunit_compute_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 				 const struct v4l2_ctrl_hevc_pps *pps,
 				 u32 *tile_ids, size_t n);
+void avd_hevc_tile_scratch_sizes(u32 width, u32 cols, u32 tile_height,
+				 u32 bit_depth,
+				 struct avd_hevc_tile_scratch *size);
 int avd_av1_check_tiles(struct device *dev, unsigned int tile_rows,
 			unsigned int tile_cols,
 			const struct v4l2_ctrl_av1_tile_group_entry *tile_group,
@@ -505,6 +532,9 @@ struct avd_av1_kunit_state_result {
 	bool updated_cdf_survived;
 	bool preserved_cdf_survived;
 	bool error_preserved_cdf;
+	bool saved_ref_accepted;
+	bool lost_ref_refused;
+	bool missing_ref_refused;
 	bool seg_off_capture;
 	bool hw_seg_copied;
 	bool cpu_seg_survived;
@@ -572,6 +602,14 @@ extern const struct avd_coded_fmt_ops avd_hevc_fmt_ops;
 extern const struct avd_coded_fmt_ops avd_vp9_fmt_ops;
 extern const struct avd_coded_fmt_ops avd_av1_fmt_ops;
 
+extern const struct avd_codec_frame_ops avd_h264_frame_ops;
+extern const struct avd_codec_frame_ops avd_hevc_frame_ops;
+extern const struct avd_codec_frame_ops avd_vp9_frame_ops;
+extern const struct avd_codec_frame_ops avd_av1_frame_ops;
+
+void avd_frame_run_init(struct avd_ctx *ctx, struct avd_frame *f,
+			struct avd_run *run);
+
 extern const struct v4l2_ctrl_ops avd_ctrl_ops;
 extern const struct v4l2_ioctl_ops avd_ioctl_ops;
 extern const struct vb2_ops avd_queue_ops;
@@ -630,6 +668,11 @@ void avd_qfw_debug(struct avd_dev *avd, struct avd_frame *f, const char *where);
 bool avd_backend_is_qfw(const struct avd_dev *avd);
 bool avd_backend_is_open(const struct avd_dev *avd);
 bool avd_qfw_has_vp_done(const struct avd_dev *avd);
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_AVD_KUNIT_TEST)
+int avd_qfw_kunit_submit_flags(struct avd_dev *avd, struct avd_frame *f,
+			       bool qfw_vp_done, u32 *flags_out);
+void avd_queue_kunit_retire_vp(struct avd_dev *avd);
+#endif
 unsigned int avd_qfw_picture_banks(const struct avd_dev *avd, unsigned int codec);
 int avd_backend_select(struct avd_dev *avd);
 bool avd_mbox_pop(struct avd_dev *avd, u32 *msg);

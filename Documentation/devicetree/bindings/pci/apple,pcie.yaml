@@ -266,7 +266,7 @@ properties:
 
 patternProperties:
   "^pci@":
-    $ref: /schemas/pci/pci-bus.yaml#
+    $ref: /schemas/pci/pci-pci-bridge.yaml#
     type: object
     description: A single PCI root port
 
@@ -277,6 +277,17 @@ patternProperties:
       pwren-gpios:
         description: Optional GPIO to power on the device
         maxItems: 1
+
+      regulator:
+        $ref: /schemas/regulator/regulator.yaml#
+        description:
+          Fixed switch for the endpoint supply. The enable signal is the
+          port's pwren-gpios line. Its state is inherited from firmware
+          until the root port can safely sequence power and reset.
+        unevaluatedProperties: false
+
+      vpcie3v3-supply:
+        description: Supply for the endpoint behind this root port.
 
       clkreq-gpios:
         description:
@@ -295,6 +306,36 @@ patternProperties:
           the port needs no PERST# line. A T6050 port that also names
           pwren-gpios may be left untrained; the OS then trains it first and
           adopts it the same way.
+
+      apple,resume-perst-gpios:
+        maxItems: 1
+        description:
+          Active-low PERST# for an endpoint handed over with a live link
+          which needs reset only after power loss. Keep this line as found
+          at probe and shutdown. Older hosts treat reset-gpios as permission
+          to reset the endpoint during normal operation and shutdown.
+
+      apple,refclk-to-perst-us:
+        minimum: 100
+        description:
+          Minimum time from stable reference clock to PERST# release when
+          restarting the endpoint after power loss.
+
+      apple,pwren-off-ms:
+        default: 250
+        description:
+          Discharge hold time in milliseconds with pwren-gpios driven low
+          before powering on a cold-trained T6050 endpoint. Set to 0 when
+          the endpoint does not need a power-off discharge cycle, in which
+          case pwren-gpios is asserted high directly.
+
+      apple,pwren-on-ms:
+        minimum: 100
+        default: 150
+        description:
+          Power-on settle time in milliseconds after asserting pwren-gpios
+          before releasing PERST# on a cold-trained T6050 port (at least
+          PCIe CEM r5.0 Tpvperl of 100 ms).
 
       apple,no-refclk-gating:
         type: boolean
@@ -383,6 +424,15 @@ patternProperties:
       - "#interrupt-cells"
       - interrupt-map-mask
       - interrupt-map
+
+    dependencies:
+      apple,resume-perst-gpios:
+        required:
+          - apple,refclk-to-perst-us
+        properties:
+          reset-gpios: false
+          pwren-gpios: false
+      apple,refclk-to-perst-us: [ "apple,resume-perst-gpios" ]
 
     unevaluatedProperties: false
 
@@ -489,6 +539,10 @@ allOf:
         "^pci@":
           properties:
             apple,link-trained-by-bootloader: false
+            apple,resume-perst-gpios: false
+            apple,refclk-to-perst-us: false
+            apple,pwren-off-ms: false
+            apple,pwren-on-ms: false
             apple,apcie-config-tunables: false
             apple,pcie-rc-tunables: false
             apple,pcie-rc-gen3-shadow-tunables: false

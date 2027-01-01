@@ -21,6 +21,7 @@
 #include "backend_zstd.h"
 #include "backend_deflate.h"
 #include "backend_842.h"
+#include "backend_wkdm.h"
 
 static const struct zcomp_ops *backends[] = {
 #if IS_ENABLED(CONFIG_ZRAM_BACKEND_LZO)
@@ -41,6 +42,9 @@ static const struct zcomp_ops *backends[] = {
 #endif
 #if IS_ENABLED(CONFIG_ZRAM_BACKEND_842)
 	&backend_842,
+#endif
+#if IS_ENABLED(CONFIG_ZRAM_BACKEND_WKDM)
+	&backend_wkdm,
 #endif
 	NULL
 };
@@ -74,12 +78,18 @@ static int zcomp_strm_init(struct zcomp *comp, struct zcomp_strm *zstrm)
 	return 0;
 }
 
+static bool backend_available(const struct zcomp_ops *ops)
+{
+	return !ops->available || ops->available();
+}
+
 static const struct zcomp_ops *lookup_backend_ops(const char *comp)
 {
 	int i = 0;
 
 	while (backends[i]) {
-		if (sysfs_streq(comp, backends[i]->name))
+		if (sysfs_streq(comp, backends[i]->name) &&
+		    backend_available(backends[i]))
 			break;
 		i++;
 	}
@@ -102,6 +112,9 @@ ssize_t zcomp_available_show(const char *comp, char *buf, ssize_t at)
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(backends) - 1; i++) {
+		if (!backend_available(backends[i]))
+			continue;
+
 		if (!strcmp(comp, backends[i]->name)) {
 			at += sysfs_emit_at(buf, at, "[%s] ",
 					    backends[i]->name);

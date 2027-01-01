@@ -129,6 +129,7 @@ struct ave_dev {
 	struct ave_reply last_reply;
 	u8 msg[256];
 	u32 msg_len;
+	int usage;
 };
 
 #include <stdarg.h>
@@ -173,7 +174,7 @@ static void ave_ipc_dump(struct ave_dev *ave, const char *why) {}
 static void ave_fw_dump_log(struct ave_dev *ave) {}
 static int halt_result, close_result, complete_result, settle_result;
 static unsigned int halts, closes, freed, suspends, resumes, schedules, barriers;
-static unsigned int completes, settles;
+static unsigned int completes, settles, perf_stops;
 static unsigned int polls, sleep_ms;
 static bool map_fail, ctrl_sticky, stopped_for_sleep;
 static const u64 *(*test_dart_map_tbl)(phys_addr_t phys);
@@ -335,6 +336,36 @@ static void pm_runtime_put_autosuspend(struct device *dev)
 	dev->refs--;
 }
 
+/* Power that goes only at the given sync suspend, as with DARTs that hold it. */
+static unsigned int power_cycles, power_goes_at;
+static void *test_boot_arg_addr;
+static int pm_resume_err;
+static int pm_runtime_put_sync_suspend(struct device *dev)
+{
+	assert(dev->refs);
+	dev->refs--;
+	if (++power_cycles == power_goes_at) {
+		*(u32 *)test_ctrl_addr = 0;
+		*(u32 *)test_boot_arg_addr = 0;
+		stop_seen = power_seen = true;
+	}
+	return 0;
+}
+
+static int pm_runtime_resume_and_get(struct device *dev)
+{
+	if (pm_resume_err)
+		return pm_resume_err;
+	dev->refs++;
+	return 0;
+}
+
+/* Used by drivers before sessions tracked their reference (--ref). */
+static void pm_runtime_get_noresume(struct device *dev)
+{
+	dev->refs++;
+}
+
 static void v4l2_m2m_suspend(void *dev)
 {
 	suspends++;
@@ -476,4 +507,20 @@ static int ave_ipc_negotiate(struct ave_dev *ave, u32 hello[4])
 static int ave_cmd_config(struct ave_dev *ave)
 {
 	abort();
+}
+
+static inline void ave_usage_frame_begin(int *u) { (void)u; }
+static inline void ave_usage_frame_done(int *u) { (void)u; }
+static inline void ave_usage_session_begin(int *u) { (void)u; }
+static inline void ave_usage_session_end(int *u, unsigned int abandoned)
+{
+	(void)u;
+	(void)abandoned;
+}
+
+static inline void ave_usage_cancel_all(int *u) { (void)u; }
+
+static void ave_perf_stop(struct ave_dev *ave)
+{
+	perf_stops++;
 }

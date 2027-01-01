@@ -1000,6 +1000,67 @@ void fuse_copy_init(struct fuse_copy_state *cs, bool write,
 	cs->iter = iter;
 }
 
+#ifdef CONFIG_MM_SUBPAGE
+/*
+ * A page reference does not hold a user page that is smaller than the kernel's.
+ * Take the buffer of such a server one user page at a time.
+ */
+static bool fuse_copy_by_fragment(struct fuse_copy_state *cs)
+{
+	return user_backed_iter(cs->iter) && mm_page_size(current->mm) != PAGE_SIZE;
+}
+
+static int fuse_copy_get_fragment(struct fuse_copy_state *cs)
+{
+	struct iov_iter *iter = cs->iter;
+	unsigned int flags = iov_iter_rw(iter) == READ ? FOLL_WRITE : 0;
+	long nr;
+
+	if (!iov_iter_count(iter))
+		return -EIO;
+	if (iter->nofault)
+		flags |= FOLL_NOFAULT;
+
+	/* Step over empty segments before taking the address. */
+	iov_iter_advance(iter, 0);
+	nr = get_user_fragments_remote(current->mm,
+				       (unsigned long)iter_iov_addr(iter),
+				       min(iter_iov_len(iter), iov_iter_count(iter)),
+				       flags, &cs->fragment, 1);
+	if (nr <= 0)
+		return nr ?: -EIO;
+
+	cs->pg = folio_page(cs->fragment.folio, cs->fragment.offset >> PAGE_SHIFT);
+	cs->offset = offset_in_page(cs->fragment.offset);
+	cs->len = cs->fragment.length;
+	iov_iter_advance(iter, cs->len);
+	return 0;
+}
+
+static bool fuse_copy_put_fragment(struct fuse_copy_state *cs)
+{
+	if (!cs->fragment.folio)
+		return false;
+	release_user_fragments(&cs->fragment, 1, cs->write);
+	return true;
+}
+#else
+static bool fuse_copy_by_fragment(struct fuse_copy_state *cs)
+{
+	return false;
+}
+
+static int fuse_copy_get_fragment(struct fuse_copy_state *cs)
+{
+	return -EOPNOTSUPP;
+}
+
+static bool fuse_copy_put_fragment(struct fuse_copy_state *cs)
+{
+	return false;
+}
+#endif
+
 /* Unmap and put previous page of userspace buffer */
 void fuse_copy_finish(struct fuse_copy_state *cs)
 {
@@ -1010,11 +1071,13 @@ void fuse_copy_finish(struct fuse_copy_state *cs)
 			buf->len = PAGE_SIZE - cs->len;
 		cs->currbuf = NULL;
 	} else if (cs->pg) {
-		if (cs->write) {
+		if (cs->write)
 			flush_dcache_page(cs->pg);
-			set_page_dirty_lock(cs->pg);
+		if (!fuse_copy_put_fragment(cs)) {
+			if (cs->write)
+				set_page_dirty_lock(cs->pg);
+			put_page(cs->pg);
 		}
-		put_page(cs->pg);
 	}
 	cs->pg = NULL;
 }
@@ -1067,6 +1130,10 @@ static int fuse_copy_fill(struct fuse_copy_state *cs)
 			cs->pipebufs++;
 			cs->nr_segs++;
 		}
+	} else if (fuse_copy_by_fragment(cs)) {
+		err = fuse_copy_get_fragment(cs);
+		if (err)
+			return err;
 	} else {
 		size_t off;
 		err = iov_iter_get_pages2(cs->iter, &page, PAGE_SIZE, 1, &off);
