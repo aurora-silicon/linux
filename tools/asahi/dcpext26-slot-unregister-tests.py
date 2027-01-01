@@ -67,15 +67,19 @@ struct apple_dcp_typec_route {
 };
 struct apple_dcp_typec_port {
  struct apple_dcp_typec_route *preferred_route, *tb_last[2], *slots[4];
- struct apple_dcp *split_dcp; bool hpd;
+ struct apple_dcp *split_dcp; bool hpd, dpms_off_unplug_held, dpms_off_unplug_paused;
+ int dpms_off_unplug_wq;
  struct list_head link, routes; void *connector_np;
 };
 static int dcp_typec_fabric_lock;
 static int dcp_ordered_dual_stream_routes, dcp_pinned_dual_stream_routes;
 static int failure, muxes, retired, disconnected, deactivated, deleted, freed, node_puts, split, order, primary;
 static struct apple_dcp_typec_port *current_port;
-static void mock_guard(int *lock) { (void)lock; }
+static void __attribute__((unused)) mock_guard(int *lock) { (void)lock; }
 #define guard(kind) mock_guard
+#define scoped_guard(kind, lock) for (int _sg = ((void)(lock), 1); _sg; _sg = 0)
+static bool cancel_delayed_work(int *w) { (void)w; return false; }
+static bool disable_delayed_work_sync(int *w) { (void)w; return false; }
 static void typec_mux_unregister(int mux) { (void)mux; muxes++; }
 static void dcp_tb_split_teardown_locked(struct apple_dcp_typec_port *port, bool wait) {
  assert(wait); split++; port->split_dcp=NULL;

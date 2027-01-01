@@ -44,12 +44,11 @@ properties:
 
   reg:
     minItems: 2
-    items:
-      - description: NVMe controller registers, including the NVMMU
-          registers on SoCs without a separate NVMMU region
-      - description: ANS2 co-processor control registers
-      - description: NVMMU registers, a separate region since T8132 (and
-          on T604x)
+    maxItems: 3
+    description: |
+      The NVMe controller includes the NVMMU on T8132. Some boot loaders
+      also describe a separate alias for the NVMMU before or after the
+      ANS co-processor registers. Use reg-names to identify each range.
 
   reg-names:
     oneOf:
@@ -171,25 +170,41 @@ allOf:
 
   - if:
       properties:
-        compatible:
+        reg-names:
           contains:
-            enum:
-              - apple,t6041-nvme-ans2
-              - apple,t6050-nvme-ans2
-              - apple,t8132-nvme-ans2
-              - apple,t8140-nvme-ans2
+            const: nvmmu
     then:
       properties:
         reg:
-          minItems: 3
-        reg-names:
           minItems: 3
     else:
       properties:
         reg:
           maxItems: 2
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - apple,t6041-nvme-ans2
+              - apple,t6050-nvme-ans2
+              - apple,t8140-nvme-ans2
+    then:
+      properties:
         reg-names:
-          maxItems: 2
+          minItems: 3
+    else:
+      if:
+        properties:
+          compatible:
+            not:
+              contains:
+                const: apple,t8132-nvme-ans2
+      then:
+        properties:
+          reg-names:
+            maxItems: 2
 
   - if:
       properties:

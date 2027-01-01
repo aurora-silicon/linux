@@ -695,19 +695,20 @@ impl SepData {
         })
     }
 
-    /// The no-bag proof for an unfinished create, if Linux's list shows it
-    /// left nothing behind.
+    /// The no-bag proof for an unfinished create, if Linux's guard list or the
+    /// xART store's max revision shows it left nothing behind.
     fn sks_retry_unfinished_create(&self, slot: keybag::Slot) -> Option<keybag::NoStoredKeyBag> {
         let unfinished = keybag::unfinished(slot).ok()?;
-        let listed = self
-            .with_store(|store| store.guard_listed_at_load())
-            .flatten();
-        if !crate::xart_guard::may_retry_create(unfinished, listed) {
+        let (listed, revision) = self
+            .with_store(|store| (store.guard_listed_at_load(), store.revision_at_load()))
+            .unwrap_or((None, None));
+        if !crate::xart_guard::may_retry_create(unfinished, listed, revision) {
             dev_err_ratelimited!(
                 self.dev,
-                "sks: an earlier CREATE_KEYBAG never completed and may have left a bag (intent {:?}, xART guard list {:?}); not creating another\n",
+                "sks: an earlier CREATE_KEYBAG never completed and may have left a bag (intent {:?}, xART guard list {:?}, xART revision {:?}); not creating another\n",
                 unfinished,
-                listed
+                listed,
+                revision
             );
             return None;
         }
@@ -791,11 +792,15 @@ impl SepData {
             }
         };
         let slot = proof.slot();
-        // A later boot compares this with Linux's list to tell whether the
+        // A later boot compares this with Linux's guard list (when guarded) or
+        // the xART store's max revision (when unguarded) to tell whether the
         // create left anything.
         let unfinished = match self.with_store(|store| store.guard_listed_now()).flatten() {
             Some(entries) => crate::xart_guard::Unfinished::Guarded(entries),
-            None => crate::xart_guard::Unfinished::Unguarded,
+            None => match self.with_store(|store| store.revision_now()).flatten() {
+                Some(rev) => crate::xart_guard::Unfinished::Revision(rev),
+                None => crate::xart_guard::Unfinished::Unguarded,
+            },
         };
         let mut intent = match KeybagCreateIntent::new(&self.dev, slot, unfinished) {
             Some(intent) => intent,

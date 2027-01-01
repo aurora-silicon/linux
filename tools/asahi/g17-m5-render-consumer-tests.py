@@ -141,10 +141,10 @@ def structural(mutation):
             'self.wait_render_sources(packet, &mut source_clock, sleep)?;',
             'self.acquire_render_with_ids(packet, None, sleep)?;')
 
-    resolve_pub = item(submit_rs, 'fn resolve_render_inputs(')
-    resolve_pub = mutate(resolve_pub, '''                if !same_execution {
-                    return Err(EINVAL);
-                }''', '', mutation, 'publish-render-ignores-exec-share')
+    resolve_pub = item(submit_rs, "fn resolve_render_inputs<'a>(")
+    resolve_pub = mutate(resolve_pub, '''                    if !same_execution {
+                        return Err(EINVAL);
+                    }''', '', mutation, 'publish-render-ignores-exec-share')
     resolve_pub = mutate(resolve_pub, 'if dependency.qid() != target_qids[1] {', 'if true {',
                          mutation, 'publish-render-self-hold')
     ordered('runtime/render/submit.rs', resolve_pub,
@@ -156,13 +156,12 @@ def structural(mutation):
             'render_snapshot_dependency(source, generation, &packet.context)?',
             'if !same_execution {',
             'dependencies.push_input_source(dependency, false)?;',
-            'if !same_execution {',
             'dependencies.push_input_source(dependency, true)?;',
             'if dependency.qid() != target_qids[1] {')
 
     pub_render = item(submit_rs, 'pub(super) fn publish_render(')
     ordered('runtime/render/submit.rs', pub_render,
-            'self.resolve_render_inputs(pair_qids, packet, &sources, &mut dependencies)?;',
+            'self.resolve_render_inputs(pair_qids, packet, sources, &mut dependencies)?;',
             'pair.publish(',
             'if packet.is_published() {',
             'queue.note_input_consumer(source);',
@@ -245,7 +244,7 @@ def build_rust_harness(mutation):
                    'if let Some(slot) = Option::<usize>::None {',
                    mutation, 'barriers-skip-qid-dedup')
 
-    direct_fn = item(runtime_rs, 'pub(super) fn resolve_direct_render_sources(')
+    direct_fn = item(runtime_rs, "pub(super) fn resolve_direct_render_sources<'a>(")
     direct_fn = mutate(direct_fn, '''                if !same_execution {
                     return None;
                 }''', '', mutation, 'direct-render-ignores-exec-share')
@@ -273,14 +272,13 @@ def build_rust_harness(mutation):
         direct_fn
         .replace('pub(super) ', '')
         .replace('super::port::', '')
+        .replace('super::sync_input::SourceScratch<\'a, (u8, super::sync_input::Hold)>', 'Vec<(u8, Hold)>')
         .replace('super::sync_input::', '')
         .replace('super::fw::kick::', '')
         .replace('super::queue::render::', '')
-        .replace('holds.push((dep.qid(), hold), GFP_KERNEL).ok()?;', 'holds.push((dep.qid(), hold));')
-        .replace('KVec::new()', 'Vec::new()')
-        .replace('KVec::with_capacity(', 'Vec::with_capacity(')
-        .replace(', GFP_KERNEL).ok()?', ')')
-        .replace('KVec<', 'Vec<')
+        .replace('sources.take_qid_holds()', 'Vec::with_capacity(sources.sources.len())')
+        .replace('sources.take_multi_buf()', 'Vec::with_capacity(4)')
+        .replace('holds.push_within_capacity((dep.qid(), hold)).ok()?;', 'holds.push((dep.qid(), hold));')
     )
 
     return f'''

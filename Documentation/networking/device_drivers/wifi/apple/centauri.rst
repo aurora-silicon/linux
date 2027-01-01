@@ -83,6 +83,12 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   time in milliseconds. On bring-up, the firmware's initial country code
   (command 10) is passed to ``regulatory_hint()`` when valid. Runtime MAC
   address changes are supported via ``.ndo_set_mac_address`` while idle.
+  They stop the station interface (command 3) and start it again (commands
+  1 and 2). On T8142 and T8152 hosts the driver also does this before a join
+  (command ``0x20000``) if the host slept (command 6) after the last
+  completed scan and the last start of the interface. The firmware is not
+  ready for a join then and stops. If the interface does not start again,
+  the driver restarts the chip.
 * **Data Path, NAPI GRO & Ring Resilience:** RX (ring 12 / completion 207)
   is drained via NAPI (``napi_gro_receive()``) and decodes both standard
   and extended-prefix RX frames, returning buffer cookies to the refill
@@ -123,11 +129,18 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   and the frame templates, and opens the multicast TX ring 31
   (``tid=6``) on completion ring 78.
 
-  The channel sequence follows the station: on a 2.4 GHz channel that
-  channel only; on the lower channel of a 5 GHz 40 MHz pair, that
-  channel in every slot but slot 8, which is channel 6 (an idle Apple
-  peer is on those channels in some of those slots); otherwise
-  channels 6 and 149. 5 GHz slots use the
+  The channel sequence follows the station: on a 2.4 GHz channel or on
+  the lower channel of a 5 GHz 40 MHz pair, that channel in every slot
+  but slots 8, 9 and 10, which are channels 6, 44 and 149 (Apple peers
+  are on these in these slots whatever channel their station is on),
+  as far as the firmware's channel list allows these for sending;
+  otherwise channels 6 and 149. While much data flows with a peer, the
+  sequence has the peer's channel in each slot that has one, except
+  channels that are not allowed for sending or need radar detection and
+  the upper channel of a 5 GHz 40 MHz pair, and leaves the station at
+  least four slots (``meets``, ``meet_rc`` and ``meet`` in
+  ``awdl_status``; ``meet_rc`` is 0 again once a sequence that the
+  firmware refused is not wanted any more). 5 GHz slots use the
   80 MHz operating class 128. Writing ``awdl_chanseq`` in debugfs
   (``ch0[,ch1[,ch2]]``, 4-slot blocks) replaces it until the module is
   reloaded or ``station`` is written.
@@ -156,8 +169,9 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   period and AW length at 25..30, presence mode at 31, AW sequence at
   32..33), then the new election state and templates. The receive time
   is the radiotap timestamp field, else TSFT; the TX delay is the action
-  frame header's actual minus planned transmit time. Our own address is
-  never followed, and after 5 s without a frame from the parent the
+  frame header's actual minus planned transmit time. Our own address, a
+  sender that follows us and one ten or more hops from its top master
+  are never followed, and after 5 s without a frame from the parent the
   driver is top master again.
 
   Every peer heard in an action frame or on received data, reported by
@@ -168,7 +182,12 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   sequence when none was heard yet; a peer is not given to the firmware
   again within 5 s. ``awdl_peers`` lists each advertised sequence
   (``seq`` rows) and ``awdl_status`` counts the peers added with their
-  own sequence and how many of those differ from ours. Unicast TX (or an ``add``
+  own sequence and how many of those differ from ours. The peer's HT and VHT
+  capabilities (TLVs ``0x07`` and ``0x11`` of its action frames) follow the
+  sequence in the same command (``0xff11``) when both were heard;
+  ``awdl_status`` counts these and the peers added without them, and a peer
+  heard to have them only after it was added is added again while it has no
+  TX ring. Unicast TX (or an ``add``
   written to ``awdl_peers``) opens one of four per-peer TX rings (32..35,
   also on completion ring 78). When all four are taken, the idle ring
   unused the longest goes to the new peer, and only after 5 s unused;
@@ -176,7 +195,12 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   on completion ring 76 stay with the station interface. Stopping
   ``awdl0`` or recycling a peer ring sends the 4-byte transfer-ring close
   message (opcode ``0x0003``) before ``CEN_AWDL_CMD_STOP`` or reopening
-  the ring.
+  the ring. Each AWDL TX ring has 256 slots, of which at most 128 are in
+  flight, so all five together stay below the 1024 entries of completion
+  ring 78 they share.
+
+  Received data goes through a NAPI instance of ``awdl0``, so GRO merges
+  the segments of a TCP stream before they reach the stack.
 
   When the firmware reports ``fw_llc_encap == 0`` the driver adds the
   16-byte LLC/SNAP + AWDL data header on TX and removes it on RX (also

@@ -40,6 +40,14 @@ MUTANTS = {
     'foreign-ok': ('return word == 0 || word == PMP_FLOOR_VALID;', 'return (void)word, 1;'),
     # Ignore the cluster sum.
     'no-sum': ('(c->cpu_sum_pct && cluster_sum_pct >= c->cpu_sum_pct)', '(cluster_sum_pct && 0)'),
+    # Ignore CPU frequency scaling.
+    'no-clock': ('(unsigned int)((unsigned long long)pct * cur / max)', 'pct'),
+    # Drop the 64-bit cast and overflow on large unsigned int frequencies.
+    'clock-overflow': ('(unsigned long long)pct * cur / max', 'pct * cur / max'),
+    # Drop demand when current clock is unknown (0).
+    'clock-unknown': ('return !cur || cur >= max', 'return cur >= max'),
+    # Inflate demand above the limit or divide by zero when max is 0.
+    'clock-limit': ('return !cur || cur >= max', 'return !cur'),
     # Skip the CPU-client name check.
     'no-names': ('return "CPU clients EACC0/PACC0 not named once";', '(void)0;'),
     # Accept only the macOS 14/15 E-cluster name (refuses 27.2 J516C).
@@ -117,6 +125,16 @@ static int busy(void)
 	CHECK(pmp_floor_cpu_demand(&c, 80, 0) && !pmp_floor_cpu_demand(&c, 79, 89));
 	/* Light work over four CPUs (4 x 20 %) is not. */
 	CHECK(!pmp_floor_cpu_demand(&c, 20, 80));
+	/* Clock-weighted cluster sum: normal scaling, integer truncation, edge cases, 64-bit math. */
+	CHECK(pmp_floor_clock_pct(48, 600000, 3228000) == 8);
+	CHECK(pmp_floor_clock_pct(50, 1, 3) == 16);
+	CHECK(!pmp_floor_cpu_demand(&c, 48, 2 * pmp_floor_clock_pct(48, 600000, 3228000)));
+	CHECK(pmp_floor_clock_pct(0, 600000, 3228000) == 0);
+	CHECK(pmp_floor_clock_pct(48, 3228000, 3228000) == 48);
+	CHECK(pmp_floor_clock_pct(48, 3228000, 1980000) == 48);
+	CHECK(pmp_floor_clock_pct(48, 0, 3228000) == 48);
+	CHECK(pmp_floor_clock_pct(48, 600000, 0) == 48 && pmp_floor_clock_pct(48, 0, 0) == 48);
+	CHECK(pmp_floor_clock_pct(80, 100000000U, 200000000U) == 40);
 	c.cpu_sum_pct = 0;
 	CHECK(!pmp_floor_cpu_demand(&c, 50, 400));
 	CHECK(pmp_floor_busy_pct(0, 0) == 0 && pmp_floor_busy_pct(5, 10) == 50);
@@ -591,7 +609,12 @@ def sampling_checks():
 static bool online[2] = {true, true}, locked, present = true, remove_on_get;
 static int refs, gets, puts;
 static unsigned int mask = 0;
-struct cpufreq_policy { unsigned int *related_cpus; } policy = { &mask };
+#define READ_ONCE(x) (x)
+struct cpufreq_policy {
+    unsigned int *related_cpus;
+    unsigned int cur, max;
+} policy = { &mask, 0, 0 };
+static unsigned int clock_cur = 0, clock_max = 0;
 struct pmp_floor { bool primed; u64 cpu_idle[2], cpu_wall[2]; unsigned int cluster_sum[2]; };
 static void cpus_read_lock(void) { assert(!locked); locked = true; }
 static void cpus_read_unlock(void) { assert(locked && !refs); locked = false; }
@@ -601,13 +624,14 @@ static struct cpufreq_policy *cpufreq_cpu_get(unsigned int cpu)
     (void)cpu; assert(locked); gets++;
     if (!present) return 0;
     refs++;
+    policy.cur = clock_cur; policy.max = clock_max;
     if (remove_on_get) present = false; /* Unpublish after referenced lookup. */
     return &policy;
 }
 static unsigned int cpumask_first(unsigned int *m)
 { assert(locked && refs == 1 && m == &mask); return *m; }
 static void cpufreq_cpu_put(struct cpufreq_policy *p)
-{ assert(p == &policy && refs == 1); refs--; puts++; }
+{ assert(p == &policy && refs == 1); refs--; puts++; policy.cur = policy.max = 0; }
 static unsigned int counter_phase[2];
 static u64 sample_idle = 60, sample_iowait = 40, sample_wall = 1030;
 static u64 get_cpu_idle_time_us(int cpu, u64 *wall)
@@ -635,6 +659,20 @@ int main(void)
 {
     struct pmp_floor f = { .primed = true, .cpu_idle = {100,100}, .cpu_wall = {1000,1000} };
     unsigned int pct = 0, sum = 0;
+    /* 0 < cur < max: cluster sum is clock-weighted while single-CPU pct stays raw. */
+    clock_cur = 600000; clock_max = 3228000;
+    sample_idle = 152; sample_iowait = 0; sample_wall = 1100;
+    pmp_floor_sample_cpus(&f, 30000000, &pct, &sum);
+    assert(pct == 48 && sum == 16 && !refs);
+    pct = sum = 0; f.cpu_idle[0] = f.cpu_idle[1] = 100; f.cpu_wall[0] = f.cpu_wall[1] = 1000;
+    sample_idle = 100; sample_wall = 1100;
+    pmp_floor_sample_cpus(&f, 30000000, &pct, &sum);
+    assert(pct == 100 && sum == 36 && !refs);
+    /* Reset for reference/hotplug checks below. */
+    gets = puts = 0; clock_cur = clock_max = 0;
+    sample_idle = 60; sample_iowait = 40; sample_wall = 1030;
+    f.cpu_idle[0] = f.cpu_idle[1] = 100; f.cpu_wall[0] = f.cpu_wall[1] = 1000;
+    pct = sum = 0;
     pmp_floor_sample_cpus(&f, 30000000, &pct, &sum);
     assert(pct == 100 && sum == 200 && gets == 2 && puts == 2 && !refs);
     present = false; pct = sum = 0; f.cpu_wall[0] = f.cpu_wall[1] = 1000;
@@ -679,6 +717,20 @@ int main(void)
                             *flags, str(d / 'sample.c'), '-o', str(d / 'sample')], check=True)
             subprocess.run([str(d / 'sample')], check=True)
             print(f'pmp-floor: {config} referenced sampling/counter accounting passed')
+        mutants = {
+            'unweighted-sum': ('+= share;', '+= pct;'),
+            'weighted-single': ('*cpct = max(*cpct, pct);', '*cpct = max(*cpct, share);'),
+            'read-after-put': ('f->cluster_sum[key] += share;',
+                               'f->cluster_sum[key] += pol ? pmp_floor_clock_pct(pct, pol->cur, pol->max) : pct;'),
+        }
+        for name, (old, new) in mutants.items():
+            assert harness.count(old) == 1, name
+            (d / 'sample.c').write_text(harness.replace(old, new))
+            subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-w',
+                            str(d / 'sample.c'), '-o', str(d / 'sample')], check=True)
+            r = subprocess.run([str(d / 'sample')], capture_output=True, text=True)
+            assert r.returncode and 'Assertion' in r.stderr, name
+        print(f'pmp-floor: {len(mutants)} sampling mutants rejected')
     print('pmp-floor: referenced sampling, removal and hotplug passed')
 
 

@@ -236,7 +236,6 @@ allOf:
                       contains:
                         enum:
                           - apple,t6030-prores
-                          - apple,t6031-prores
                           - apple,t8122-prores
                 then:
                   properties:

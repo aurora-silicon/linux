@@ -666,6 +666,7 @@ static u16 t6001_order[T6000_DOMAINS_MAX];
 static struct t6000_domain {
 	struct device_node *np;
 	void __iomem *reg;
+	resource_size_t pa;
 	const char *name;
 	u32 saved;
 	/* A display word: its driver lowers it in its suspend, so it is read at .begin */
@@ -683,6 +684,9 @@ static struct {
 
 static struct t6000_sleep {
 	bool is_t6001;
+	bool ane0_managed;
+	int ane0_wake_err;
+	u32 ane0_wake_word;
 	bool drain_polled;
 	u8 drain_timeouts;
 	u8 slc_restore_timeouts;
@@ -916,6 +920,7 @@ static void t6000_domains_init(struct apple_sleep *s)
 			continue;
 		d->np = of_node_get(np);
 		d->reg = base + off;
+		d->pa = start + off;
 		d->name = label;
 		d->always_on = start == t->block_start[T6000_PS_AON];
 		for (i = 0; i < ARRAY_SIZE(t6000_disp_ps); i++)
@@ -932,9 +937,22 @@ static void t6000_domains_save(bool at_begin)
 	unsigned int i;
 
 	t->domains_saved = false;
-	for (i = 0; i < t->ndomains; i++)
-		if (t6000_domains[i].save_at_begin == at_begin)
-			t6000_domains[i].saved = readl(t6000_domains[i].reg);
+	for (i = 0; i < t->ndomains; i++) {
+		u32 val;
+
+		if (t6000_domains[i].save_at_begin != at_begin)
+			continue;
+		val = readl(t6000_domains[i].reg);
+		/*
+		 * An auto-gated domain (TARGET=0xf, AUTO_ENABLE, ACTUAL=0) is
+		 * logically on: mark ACTUAL active so t6000_domain_on() raises
+		 * it on wake instead of skipping it.
+		 */
+		if (!t->is_t6001 && (val & PS_AUTO_ENABLE) &&
+		    FIELD_GET(PS_TARGET, val) == 0xf && !FIELD_GET(PS_ACTUAL, val))
+			val |= PS_ACTUAL;
+		t6000_domains[i].saved = val;
+	}
 	t->domains_saved = !at_begin;
 }
 
@@ -2260,6 +2278,371 @@ static bool t6000_cluster_gate_ok(struct apple_sleep *s, unsigned int cluster)
 	return t6000_gate_off(s, word);
 }
 
+#define T6000_ANE0_TIMEOUT_US	10000
+
+/*
+ * The ANE0 complex as the parent of ane_sys. Firmware leaves it on for good;
+ * as a genpd it is off while no ANE domain is in use. With it off, raising a
+ * member domain or touching ANE registers resets the SoC, while the members'
+ * PMGR words stay readable.
+ */
+struct t6000_ane0 {
+	struct generic_pm_domain genpd;
+	struct syscore syscore;
+	struct notifier_block pm_nb;
+	struct device_node *ane_sys;
+	struct apple_sleep *sleep;
+	spinlock_t lock; /* serializes state, seq, and runtime MMIO */
+	unsigned int seq;
+	bool genpd_registered;
+	bool genpd_on;
+	bool held; /* left powered on across shutdown or retained unwind */
+};
+
+/* Retained across unwind if pm_genpd_remove() refuses due to active child subdomains. */
+static struct t6000_ane0 *t6000_ane0_retained;
+
+static u32 t6000_ane0_readl(struct apple_sleep *s)
+{
+	KUNIT_STATIC_STUB_REDIRECT(t6000_ane0_readl, s);
+	return readl(s->cluster + 4 * T6000_CLUSTER_ANE0);
+}
+
+static void t6000_ane0_writel(struct apple_sleep *s, u32 val)
+{
+	KUNIT_STATIC_STUB_REDIRECT(t6000_ane0_writel, s, val);
+	writel(val, s->cluster + 4 * T6000_CLUSTER_ANE0);
+}
+
+/* Silent, for the wake path where no console is powered yet. */
+static int t6000_ane0_raise(struct apple_sleep *s, u32 *word)
+{
+	int ret;
+
+	/* Enabling during an in-flight transition never completes. */
+	ret = read_poll_timeout_atomic(t6000_ane0_readl, *word,
+				       !(*word & T6000_CLUSTER_PS_BUSY),
+				       1, T6000_ANE0_TIMEOUT_US, false, s);
+	if (ret || FIELD_GET(T6000_CLUSTER_PS_TARGET, *word) == CLUSTER_ON)
+		return ret;
+
+	/* Clear any stale W1C done flag so polling waits for this transition. */
+	if (*word & CLUSTER_UP_DONE)
+		t6000_ane0_writel(s, CLUSTER_UP_DONE);
+	t6000_ane0_writel(s, CLUSTER_ON);
+	return read_poll_timeout_atomic(t6000_ane0_readl, *word, *word & CLUSTER_UP_DONE,
+					1, T6000_ANE0_TIMEOUT_US, false, s);
+}
+
+static int t6000_ane0_enable(struct apple_sleep *s)
+{
+	u32 val;
+	int ret;
+
+	ret = t6000_ane0_raise(s, &val);
+	if (ret)
+		dev_err(s->dev, "ANE0 complex failed to power on: %#x\n", val);
+	return ret;
+}
+
+static void t6000_ane0_hold(struct t6000_ane0 *ane0)
+{
+	guard(spinlock_irqsave)(&ane0->lock);
+
+	WRITE_ONCE(ane0->seq, ane0->seq + 1);
+	if (!ane0->sleep)
+		return;
+	ane0->held = !t6000_ane0_enable(ane0->sleep);
+	ane0->sleep = NULL;
+}
+
+static int t6000_ane0_power_on(struct generic_pm_domain *genpd)
+{
+	struct t6000_ane0 *ane0 = container_of(genpd, struct t6000_ane0, genpd);
+	int ret;
+
+	guard(spinlock_irqsave)(&ane0->lock);
+
+	WRITE_ONCE(ane0->seq, ane0->seq + 1);
+	if (!ane0->sleep) {
+		/* A retained unwind or shutdown leaves ANE0 on if its last enable succeeded. */
+		ret = ane0->held ? 0 : -ENODEV;
+	} else {
+		ret = t6000_ane0_enable(ane0->sleep);
+	}
+	if (!ret)
+		ane0->genpd_on = true;
+	return ret;
+}
+
+static int t6000_ane0_power_off(struct generic_pm_domain *genpd)
+{
+	struct t6000_ane0 *ane0 = container_of(genpd, struct t6000_ane0, genpd);
+	const struct t6000_ps_word *word;
+	struct apple_sleep *s;
+	u32 val;
+	int ret;
+
+	guard(spinlock_irqsave)(&ane0->lock);
+
+	s = ane0->sleep;
+	if (!s)
+		return -EBUSY;
+
+	/* Lowering the complex while a member switch is still BUSY leaves it stuck. */
+	for (word = t6000_gate_ane0; word->offset; word++) {
+		if (readl_poll_timeout_atomic(t6000_ps_reg(s, *word), val,
+					      !(val & (PS_ACTUAL | T6000_PS_BUSY)), 1,
+					      PS_OFF_TIMEOUT_US))
+			return -EBUSY;
+	}
+
+	/* Clear target and stale W1C done flag together. */
+	t6000_ane0_writel(s, CLUSTER_UP_DONE);
+	ret = read_poll_timeout_atomic(t6000_ane0_readl, val, !val, 1,
+				       T6000_ANE0_TIMEOUT_US, false, s);
+	if (ret) {
+		dev_err(s->dev, "ANE0 complex failed to power off: %#x\n", val);
+		if (!t6000_ane0_enable(s))
+			return ret;
+		/* Neither off nor on: report off so the next use retries enable. */
+	}
+
+	ane0->genpd_on = false;
+	return 0;
+}
+
+/*
+ * Lower an idle ANE0 complex whose genpd state is already OFF (after wake or a
+ * deferred probe after late_initcall_sync), polling with IRQs enabled.
+ */
+static void t6000_ane0_try_lower(struct t6000_ane0 *ane0)
+{
+	const struct t6000_ps_word *word;
+	struct apple_sleep *s;
+	unsigned int seq;
+	u32 val;
+	int ret;
+
+	scoped_guard(spinlock_irqsave, &ane0->lock) {
+		s = ane0->sleep;
+		if (!s || ane0->genpd_on)
+			return;
+		val = t6000_ane0_readl(s);
+		if (!val || (val & T6000_CLUSTER_PS_BUSY))
+			return;
+		for (word = t6000_gate_ane0; word->offset; word++) {
+			if (readl(t6000_ps_reg(s, *word)) & (PS_ACTUAL | T6000_PS_BUSY))
+				return;
+		}
+		seq = ane0->seq + 1;
+		WRITE_ONCE(ane0->seq, seq);
+		t6000_ane0_writel(s, CLUSTER_UP_DONE);
+	}
+
+	ret = read_poll_timeout(t6000_ane0_readl, val,
+				READ_ONCE(ane0->seq) != seq || !val,
+				50, T6000_ANE0_TIMEOUT_US, false, s);
+	if (!ret)
+		return;
+
+	guard(spinlock_irqsave)(&ane0->lock);
+	if (ane0->seq == seq) {
+		dev_err(s->dev, "ANE0 complex failed to power off: %#x\n", val);
+		t6000_ane0_enable(s);
+	}
+}
+
+/* Restore hardware power before device resume if hibernation loader powered it off. */
+static void t6000_ane0_syscore_resume(void *data)
+{
+	struct t6000_ane0 *ane0 = data;
+
+	/* Syscore resume runs on one CPU with IRQs disabled; no lock needed. */
+	if (ane0->genpd_on && ane0->sleep)
+		t6000_ane0_enable(ane0->sleep);
+}
+
+/* Leave the complex powered across kexec for kernels unaware of it. */
+static void t6000_ane0_syscore_shutdown(void *data)
+{
+	t6000_ane0_hold(data);
+}
+
+static const struct syscore_ops t6000_ane0_syscore_ops = {
+	.resume = t6000_ane0_syscore_resume,
+	.shutdown = t6000_ane0_syscore_shutdown,
+};
+
+/*
+ * Wake raises ANE0 unconditionally; if no device sits under the ANE domains,
+ * genpd runs no power-off callback on resume, so re-lower it once resume ends.
+ */
+static int t6000_ane0_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct t6000_ane0 *ane0 = container_of(nb, struct t6000_ane0, pm_nb);
+
+	if (action != PM_POST_SUSPEND && action != PM_POST_HIBERNATION &&
+	    action != PM_POST_RESTORE)
+		return NOTIFY_DONE;
+
+	t6000_ane0_try_lower(ane0);
+	return NOTIFY_OK;
+}
+
+static int t6000_ane0_init(struct t6000_ane0 *ane0, struct apple_sleep *s, bool is_off)
+{
+	int ret;
+
+	ret = t6000_ane0_enable(s);
+	if (ret)
+		return ret;
+
+	memset(ane0, 0, sizeof(*ane0));
+	spin_lock_init(&ane0->lock);
+	ane0->sleep = s;
+	ane0->genpd_on = !is_off;
+	ane0->syscore.ops = &t6000_ane0_syscore_ops;
+	ane0->syscore.data = ane0;
+	ane0->pm_nb.notifier_call = t6000_ane0_pm_notify;
+	ane0->genpd.name = "ane0_complex";
+	ane0->genpd.power_on = t6000_ane0_power_on;
+	ane0->genpd.power_off = t6000_ane0_power_off;
+	ane0->genpd.flags = GENPD_FLAG_IRQ_SAFE | GENPD_FLAG_NO_STAY_ON | GENPD_FLAG_NO_SYNC_STATE;
+	ret = pm_genpd_init(&ane0->genpd, NULL, is_off);
+	if (!ret)
+		ane0->genpd_registered = true;
+	return ret;
+}
+
+static bool t6000_ane0_release(struct apple_sleep *s, struct t6000_ane0 *ane0)
+{
+	/* Leave ANE0 powered on and quiesce callbacks before detach or probe unwind. */
+	t6000_ane0_hold(ane0);
+
+	if (ane0->ane_sys) {
+		struct of_phandle_args spec = { .np = ane0->ane_sys };
+
+		of_genpd_detach_subdomains(&ane0->genpd, &spec, 1);
+		of_node_put(ane0->ane_sys);
+		ane0->ane_sys = NULL;
+	}
+
+	if (pm_genpd_remove(&ane0->genpd)) {
+		t6000_ane0_retained = ane0;
+		if (s)
+			dev_warn(s->dev, "retaining busy power domain %s\n", ane0->genpd.name);
+		return false;
+	}
+	ane0->genpd_registered = false;
+	return true;
+}
+
+static void t6000_ane0_remove(void *data)
+{
+	struct t6000_ane0 *ane0 = data;
+	struct apple_sleep *s = ane0->sleep;
+
+	t6000_sleep.ane0_managed = false;
+	if (ane0->ane_sys) {
+		unregister_pm_notifier(&ane0->pm_nb);
+		unregister_syscore(&ane0->syscore);
+	}
+	if (!ane0->genpd_registered || t6000_ane0_release(s, ane0))
+		kfree(ane0);
+}
+
+static int t6000_ane0_attach(struct t6000_ane0 *ane0, struct apple_sleep *s,
+			     struct of_phandle_args *ane_sys)
+{
+	int ret;
+
+	/*
+	 * Start genpd OFF so a deferred probe after late_initcall_sync lowers
+	 * an idle complex immediately; fall back to ON if ane_sys is already active.
+	 */
+	ret = t6000_ane0_init(ane0, s, true);
+	if (ret)
+		return ret;
+
+	ret = of_genpd_attach_subdomains(&ane0->genpd, ane_sys, 1);
+	/* -EINVAL: ane_sys is on, and an off parent cannot take an active child. */
+	if (ret != -EINVAL)
+		return ret;
+
+	if (pm_genpd_remove(&ane0->genpd))
+		return -EBUSY;
+	ane0->genpd_registered = false;
+
+	/*
+	 * Retry initialized on. If ane_sys powers off in this window, ANE0 stays
+	 * on until the next ANE use.
+	 */
+	ret = t6000_ane0_init(ane0, s, false);
+	if (ret)
+		return ret;
+
+	return of_genpd_attach_subdomains(&ane0->genpd, ane_sys, 1);
+}
+
+/* Attach ANE0 above ANE_SYS before publishing sleep ops; defer if PMGR isn't ready yet. */
+static int t6000_sleep_init_domains(struct apple_sleep *s)
+{
+	resource_size_t ane_sys_pa =
+		t6000_sleep.block_start[t6000_gate_ane0[0].block] + t6000_gate_ane0[0].offset;
+	struct of_phandle_args ane_sys = {};
+	struct t6000_ane0 *ane0;
+	unsigned int i;
+	int ret;
+
+	/* T6001 has a second ANE complex, and gating either is unverified there. */
+	if (t6000_sleep.is_t6001)
+		return 0;
+
+	if (t6000_ane0_retained) {
+		dev_warn(s->dev, "ANE0 complex already retained; skipping registration\n");
+		return 0;
+	}
+
+	for (i = 0; i < t6000_sleep.ndomains; i++) {
+		if (t6000_domains[i].pa == ane_sys_pa &&
+		    of_device_is_available(t6000_domains[i].np)) {
+			ane_sys.np = t6000_domains[i].np;
+			break;
+		}
+	}
+	if (!ane_sys.np) {
+		dev_warn(s->dev, "ANE0 complex: ane_sys domain unavailable\n");
+		return 0;
+	}
+
+	ane0 = kzalloc_obj(*ane0);
+	if (!ane0)
+		return -ENOMEM;
+
+	/* Register unwind before attaching in case later probe steps fail. */
+	ret = devm_add_action_or_reset(s->dev, t6000_ane0_remove, ane0);
+	if (ret)
+		return ret;
+
+	ret = t6000_ane0_attach(ane0, s, &ane_sys);
+	if (ret) {
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		devm_release_action(s->dev, t6000_ane0_remove, ane0);
+		dev_warn(s->dev, "ANE0 complex attach failed: %d\n", ret);
+		return 0;
+	}
+
+	ane0->ane_sys = of_node_get(ane_sys.np);
+	t6000_sleep.ane0_managed = true;
+	register_syscore(&ane0->syscore);
+	register_pm_notifier(&ane0->pm_nb);
+
+	t6000_ane0_try_lower(ane0);
+	return 0;
+}
+
 static bool t6000_dcs_set(u32 state)
 {
 	void __iomem *dcs = t6000_sleep.dcs;
@@ -2802,6 +3185,14 @@ static void t6000_sleep_wake(struct apple_sleep *s)
 	for (i = 0; i < T6000_CLUSTERS; i++) {
 		void __iomem *reg = s->cluster + 4 * i;
 
+		if (i == T6000_CLUSTER_ANE0 && t->ane0_managed) {
+			/*
+			 * Domain restore and PMGR resume write member words next;
+			 * the PM notifier lowers an idle complex again afterwards.
+			 */
+			t->ane0_wake_err = t6000_ane0_raise(s, &t->ane0_wake_word);
+			continue;
+		}
 		if (!(t->cluster_written & BIT(i)))
 			continue;
 		if (i == T6000_CLUSTER_AFR && t->afr_cluster_valid &&
@@ -3024,6 +3415,11 @@ static void t6000_sleep_finish(struct apple_sleep *s)
 		t6001_report_drain(s, t);
 	}
 	t6000_report_incomplete(s);
+	if (t->ane0_wake_err) {
+		dev_err(s->dev, "ANE0 complex failed to power on during wake: %#x\n",
+			t->ane0_wake_word);
+		t->ane0_wake_err = 0;
+	}
 	if (t->slc_restore_timeouts) {
 		dev_warn(s->dev, "T6000: SLC restore timed out on AMCCs %#x\n",
 			 t->slc_restore_timeouts);
@@ -3062,6 +3458,7 @@ static const struct apple_sleep_ops t6000_sleep_ops = {
 	.aic_ack       = aic_sleep_ack,
 	.aic_restore   = t6000_aic_restore,
 	.map_regs      = t6000_sleep_map_regs,
+	.init_domains  = t6000_sleep_init_domains,
 	.begin         = t6000_sleep_begin,
 	.before_enclave = t6000_before_enclave,
 	.display_off   = t6000_sleep_display_off,
