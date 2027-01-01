@@ -1505,8 +1505,15 @@ static void t8122_port_start(void __iomem *port)
  * A sleep that ends within about two seconds can leave the lane's clock 1 acknowledge
  * standing, without a request. Clock 0 is then never acknowledged again. Asking for both
  * clocks once, with the lane in reset, and taking both requests back clears that.
+ *
+ * TEST ONLY: where the stuck lane clock is cleared. 1: after the port's start, as in
+ * linux#9420. 2: before it. 3: before it, without the lane reset. 4: after it, and then the
+ * port is set up and started again.
  */
-static void t8122_lane_clock_clear(void __iomem *phy)
+static unsigned int t8122_clear_mode = 2;
+module_param_named(t8122_clear, t8122_clear_mode, uint, 0644);
+
+static void t8122_lane_clock_clear(void __iomem *phy, bool reset)
 {
 	const u32 req = APCIE_PHY_CTRL_CLK0REQ | APCIE_PHY_CTRL_CLK1REQ;
 	u32 val;
@@ -1516,13 +1523,14 @@ static void t8122_lane_clock_clear(void __iomem *phy)
 	val = readl(phy);
 	if ((val & (req | APCIE_PHY_CTRL_CLK1ACK)) != APCIE_PHY_CTRL_CLK1ACK)
 		return;
-	writel(val | APCIE_PHY_CTRL_RESET, phy);
+	if (reset)
+		writel(val | APCIE_PHY_CTRL_RESET, phy);
 	writel(readl(phy) | req, phy);
 	readl_poll_timeout_atomic(phy, val, val & APCIE_PHY_CTRL_CLK0ACK, 1, 1000);
 	writel(readl(phy) & ~req, phy);
 }
 
-static int t8122_port0_wake(struct apple_sleep *s)
+static void t8122_port0_setup(void __iomem *port)
 {
 	static const struct { u32 off, val; } port0_init[] = {
 		{ 0x088, 0x00000110 }, { 0x100, 0xffffffff }, { 0x148, 0xffffffff },
@@ -1533,9 +1541,7 @@ static int t8122_port0_wake(struct apple_sleep *s)
 		{ 0x144, 0x00253770 }, { 0x21c, 0x00000000 }, { 0x834, 0x00000000 },
 		{ 0x83c, 0x00000000 }, { 0x140, 0x00000011 }, { 0x8a4, 0x00002020 },
 	};
-	void __iomem *port = t8122.apcie_port[0].port;
 	unsigned int i;
-	int ret;
 
 	writel(readl(t8122.apcie_axi + 0x600) & ~BIT(16), t8122.apcie_axi + 0x600);
 
@@ -1545,14 +1551,31 @@ static int t8122_port0_wake(struct apple_sleep *s)
 	t8122_port_start(port);
 
 	writel(readl(t8122.apcie_axi + 0x600) | BIT(16), t8122.apcie_axi + 0x600);
+}
+
+static int t8122_port0_wake(struct apple_sleep *s)
+{
+	void __iomem *port = t8122.apcie_port[0].port, *phy = t8122.apcie_port[0].phy;
+	unsigned int mode = READ_ONCE(t8122_clear_mode);
+	bool stuck;
+	int ret;
 
 	sleep_apcie_diag.step = "port 0 clock";
-	sleep_apcie_diag.lane_wake = readl(t8122.apcie_port[0].phy);
-	sleep_apcie_diag.lane_both = 0;
+	sleep_apcie_diag.lane_wake = readl(phy);
+	sleep_apcie_diag.lane_both = mode;
 	sleep_apcie_diag.lane_idle = 0;
 	sleep_apcie_diag.lane_fail = 0;
-	t8122_lane_clock_clear(t8122.apcie_port[0].phy);
-	ret = sleep_apcie_port_clock(port, t8122.apcie_port[0].phy);
+	stuck = (sleep_apcie_diag.lane_wake & (APCIE_PHY_CTRL_CLK0REQ | APCIE_PHY_CTRL_CLK1REQ |
+					       APCIE_PHY_CTRL_CLK1ACK)) == APCIE_PHY_CTRL_CLK1ACK;
+	if (mode == 2 || mode == 3)
+		t8122_lane_clock_clear(phy, mode == 2);
+	sleep_apcie_diag.lane_idle = readl(phy);
+	t8122_port0_setup(port);
+	if (mode == 1 || mode == 4)
+		t8122_lane_clock_clear(phy, true);
+	ret = sleep_apcie_port_clock(port, phy);
+	if (!ret && stuck && mode == 4)
+		t8122_port0_setup(port);
 	sleep_apcie_diag.first = ret;
 	return ret;
 }
