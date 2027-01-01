@@ -4681,6 +4681,140 @@ static void iboot_test_dp_audio_unplug(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, st->reprobe_schedules, 1U);
 }
 
+static void iboot_test_off_retry(struct dcp_iboot *ib)
+{
+	struct iboot_hdmi_test_state *st = kunit_get_current_test()->priv;
+
+	st->reprobe_schedules++;
+}
+
+static void iboot_test_look(struct dcp_iboot *ib)
+{
+	/* In this thread, where the stubs are active. */
+	iboot_hpd_work(&ib->hpd_work.work);
+}
+
+static struct dcp_iboot *iboot_test_off_busy(struct kunit *test, const char *name,
+					     struct iboot_hdmi_test_state **st)
+{
+	struct dcp_iboot *ib = iboot_hdmi_test_setup(test, name, st)->ib;
+
+	kunit_activate_static_stub(test, dcp_iboot_audio_dma_busy, iboot_test_audio_busy);
+	kunit_activate_static_stub(test, iboot_schedule_off_retry, iboot_test_off_retry);
+	ib->disp.hdmi = false;
+	ib->disp.usbc = true;
+	ib->disp.hpd = 1;
+	ib->enabled = true;
+	ib->powered = true;
+	ib->mode_set = true;
+	drm_modeset_lock_init(&ib->crtc.mutex);
+	ib->crtc.state = kunit_kzalloc(test, sizeof(*ib->crtc.state), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ib->crtc.state);
+	(*st)->hpd_gpio_val = 1;
+	(*st)->audio_idle_ret = -EBUSY;
+	iboot_display_off(ib);
+	KUNIT_EXPECT_EQ(test, (*st)->power_offs, 0U);
+	KUNIT_EXPECT_EQ(test, (*st)->phy_deactivates, 0U);
+	KUNIT_EXPECT_EQ(test, (*st)->av_disconnects, 1U);
+	KUNIT_EXPECT_TRUE(test, ib->powered);
+	KUNIT_EXPECT_FALSE(test, ib->mode_set);
+	return ib;
+}
+
+/* Sound plays while the screen is switched off: off once the DMA has ended. */
+static void iboot_test_off_while_playing(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct dcp_iboot *ib = iboot_test_off_busy(test, "iboot-off-playing", &st);
+
+	KUNIT_EXPECT_EQ(test, st->reprobe_schedules, 1U);
+	/* The DMA still reads its registers' power domain. */
+	iboot_test_look(ib);
+	KUNIT_EXPECT_EQ(test, st->power_offs, 0U);
+	KUNIT_EXPECT_EQ(test, st->reprobe_schedules, 2U);
+
+	st->audio_idle_ret = 0;
+	iboot_test_look(ib);
+	KUNIT_EXPECT_EQ(test, st->power_offs, 1U);
+	KUNIT_EXPECT_EQ(test, st->phy_deactivates, 1U);
+	KUNIT_EXPECT_FALSE(test, ib->powered);
+	iboot_test_look(ib);
+	KUNIT_EXPECT_EQ(test, st->power_offs, 1U);
+	KUNIT_EXPECT_EQ(test, st->reprobe_schedules, 2U);
+}
+
+/* A screen that is being switched on, or is off already, is left alone. */
+static void iboot_test_off_overtaken(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct dcp_iboot *ib = iboot_test_off_busy(test, "iboot-off-overtaken", &st);
+
+	/* The commit is swapped in, atomic_enable has not run yet. */
+	st->audio_idle_ret = 0;
+	ib->crtc.state->active = true;
+	iboot_test_look(ib);
+	KUNIT_EXPECT_EQ(test, st->power_offs, 0U);
+	KUNIT_EXPECT_TRUE(test, ib->powered);
+	ib->crtc.state->active = false;
+
+	/* The old request must not come back after an unplug's power-off. */
+	st->audio_idle_ret = -EBUSY;
+	iboot_display_off(ib);
+	st->audio_idle_ret = 0;
+	ib->powered = false;
+	iboot_test_look(ib);
+	ib->powered = true;
+	iboot_test_look(ib);
+	KUNIT_EXPECT_EQ(test, st->power_offs, 0U);
+
+	/* A USB-C link that is being released goes off in detect(). */
+	st->audio_idle_ret = -EBUSY;
+	iboot_display_off(ib);
+	st->audio_idle_ret = 0;
+	ib->dp_release_pending = true;
+	iboot_test_look(ib);
+	KUNIT_EXPECT_EQ(test, st->power_offs, 0U);
+	KUNIT_EXPECT_EQ(test, st->phy_deactivates, 0U);
+}
+
+/* Reading a new sink needs its AUX channel, so the PHY stays up for it. */
+static void iboot_test_off_waits_for_sink(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct dcp_iboot *ib = iboot_test_off_busy(test, "iboot-off-sink", &st);
+
+	st->audio_idle_ret = 0;
+	ib->sink_wait = true;
+	iboot_test_look(ib);
+	KUNIT_EXPECT_EQ(test, st->power_offs, 0U);
+	KUNIT_EXPECT_EQ(test, st->reprobe_schedules, 2U);
+	ib->sink_wait = false;
+	iboot_test_look(ib);
+	KUNIT_EXPECT_EQ(test, st->power_offs, 1U);
+}
+
+/* An HDR mode at 8.1 Gbit/s has to light again after a late power-off. */
+static void iboot_test_off_keeps_hbr3(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct dcp_iboot *ib = iboot_test_off_busy(test, "iboot-off-hbr3", &st);
+
+	spin_lock_init(&ib->dcp->hdr.lock);
+	ib->disp.hbr3 = T8152_HBR3_SET;
+	ib->disp.port[0].link_rate = DP_LINK_BW_8_1;
+	ib->disp.port[0].lanes = 4;
+	ib->mode_set = true;
+	ib->hdr_active = true;
+	iboot_display_off(ib);
+	KUNIT_EXPECT_EQ(test, ib->disp.port[0].link_rate, (u32)DP_LINK_BW_8_1);
+	st->audio_idle_ret = 0;
+	iboot_test_look(ib);
+	KUNIT_EXPECT_EQ(test, st->power_offs, 1U);
+	KUNIT_EXPECT_TRUE(test, ib->restore_hbr3);
+	KUNIT_EXPECT_EQ(test, ib->disp.port[0].link_rate, 0U);
+	KUNIT_EXPECT_EQ(test, ib->disp.port[0].lanes, 0U);
+}
+
 static int iboot_test_retry_edid_read(struct t8152_display *disp, u8 *buf, size_t size)
 {
 	return disp->phy_priv ? -EIO : iboot_test_probe_edid(disp, buf, size);
@@ -5462,6 +5596,10 @@ static struct kunit_case iboot_drm_test_cases[] = {
 #endif
 	KUNIT_CASE(iboot_test_dp_audio_release),
 	KUNIT_CASE(iboot_test_dp_audio_unplug),
+	KUNIT_CASE(iboot_test_off_while_playing),
+	KUNIT_CASE(iboot_test_off_overtaken),
+	KUNIT_CASE(iboot_test_off_waits_for_sink),
+	KUNIT_CASE(iboot_test_off_keeps_hbr3),
 	KUNIT_CASE(iboot_test_dp_hdr_edid_retry),
 	KUNIT_CASE(iboot_test_connected_reprobe),
 	KUNIT_CASE(iboot_test_hdmi_shared_sample),
