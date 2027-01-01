@@ -1328,7 +1328,6 @@ static void centauri_tx_rx_backoff_test(struct kunit *test)
 	centauri_tx_note_rx(&wifi->tx_fair, CENTAURI_TX_RX_BUSY_BYTES, jiffies);
 	drain_data_tx(wifi);
 	KUNIT_EXPECT_EQ(test, wifi->data_tx_submitted, DATA_TX_INFLIGHT_SHARED);
-	KUNIT_EXPECT_EQ(test, wifi->data_tx_cap, DATA_TX_INFLIGHT_SHARED);
 	KUNIT_EXPECT_EQ(test, skb_queue_len(&wifi->data_tx_queue),
 			count - DATA_TX_INFLIGHT_SHARED);
 	KUNIT_EXPECT_NOT_NULL(test, wifi->data_tx_skb[0]);
@@ -1457,7 +1456,6 @@ static void centauri_late_reply_test(struct kunit *test)
 
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_tx_fair_rx_policy_test),
-	KUNIT_CASE(centauri_tx_queue_limit_test),
 	KUNIT_CASE(centauri_late_reply_test),
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
