@@ -1745,10 +1745,12 @@ static void cft_test_fast_die_recovery(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 3000000);
 	KUNIT_EXPECT_EQ(test, ctx->priv->cap_freq, 3000000);
 
+	/* The first governor must see the new ceiling even without a worker. */
 	apple_fast_die_suspend(fd);
 	cft_effort = -EAGAIN;
-	apple_fast_die_resume(fd);
-	flush_work(&fd->work);
+	disable_work_sync(&fd->work);
+	apple_soc_cpufreq_online(ctx->policy);
+	enable_work(&fd->work);
 	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 1200000);
 	KUNIT_EXPECT_EQ(test, ctx->priv->cap_freq, 1200000);
 }

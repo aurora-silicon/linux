@@ -2380,21 +2380,27 @@ static unsigned int apple_fast_die_read_limit(struct apple_fast_die *fd)
 	return limit;
 }
 
-/* Take a sample and queue an update if the limit changes.  Call with @lock held. */
-static void apple_fast_die_sample(struct apple_fast_die *fd)
+/* Take a sample with @lock held. Report whether QoS needs updating. */
+static bool apple_fast_die_update_limit(struct apple_fast_die *fd)
 {
 	unsigned int limit = apple_fast_die_read_limit(fd);
 
-	if (limit != fd->limit) {
-		WRITE_ONCE(fd->limit, limit);
-		apple_fast_die_cap(fd, limit);
-		schedule_work(&fd->work);
-	}
+	if (limit == fd->limit)
+		return false;
+
+	WRITE_ONCE(fd->limit, limit);
+	apple_fast_die_cap(fd, limit);
+	return true;
 }
 
-static void apple_fast_die_work(struct work_struct *work)
+static void apple_fast_die_sample(struct apple_fast_die *fd)
 {
-	struct apple_fast_die *fd = container_of(work, struct apple_fast_die, work);
+	if (apple_fast_die_update_limit(fd))
+		schedule_work(&fd->work);
+}
+
+static void apple_fast_die_publish(struct apple_fast_die *fd)
+{
 	struct apple_cpu_priv *priv = fd->policy->driver_data;
 	unsigned int limit = READ_ONCE(fd->limit);
 	int ret;
@@ -2425,6 +2431,11 @@ static void apple_fast_die_work(struct work_struct *work)
 		apple_fast_die_arm(fd);
 	}
 	spin_unlock_bh(&fd->lock);
+}
+
+static void apple_fast_die_work(struct work_struct *work)
+{
+	apple_fast_die_publish(container_of(work, struct apple_fast_die, work));
 }
 
 static enum hrtimer_restart apple_fast_die_poll(struct hrtimer *t)
@@ -2757,10 +2768,17 @@ static void apple_fast_die_resume(struct apple_fast_die *fd)
 		spin_unlock_bh(&fd->lock);
 		return;
 	}
+	/*
+	 * The first governor request after online uses the QoS aggregate.
+	 * Publish before returning, while sampling is still suspended and
+	 * the previous worker has been drained. QoS notifiers may sleep.
+	 */
+	if (fd->report && apple_fast_die_update_limit(fd)) {
+		spin_unlock_bh(&fd->lock);
+		apple_fast_die_publish(fd);
+		spin_lock_bh(&fd->lock);
+	}
 	fd->suspended = false;
-	/* Recheck the report before restarting with a pre-sleep ceiling. */
-	if (fd->report)
-		apple_fast_die_sample(fd);
 	apple_fast_die_arm(fd);
 	spin_unlock_bh(&fd->lock);
 }
