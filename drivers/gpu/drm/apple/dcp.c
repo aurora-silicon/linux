@@ -9308,6 +9308,7 @@ void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable)
 	disable_delayed_work_sync(&dcp->hybrid_wq);
 	disable_delayed_work_sync(&dcp->peer_recall_wq);
 	disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
+	dcp_typec_off_unplug_suspend(dcp, release_cable);
 	dcp_fabric_pmp_stop(dcp, release_cable ? "driver unbind" : "work disabled");
 }
 
@@ -9335,6 +9336,7 @@ void dcp_enable_typec_work(struct apple_dcp *dcp)
 	dcp_hdmi_enable(dcp);
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_work_enabled = true;
+	dcp_typec_off_unplug_resume(dcp);
 	/* A release answered while the work was off frees its port now. */
 	dcp_typec_attach_repeated(dcp);
 	/* A cable can be routed before the DRM component binds. */

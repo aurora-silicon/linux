@@ -119,6 +119,7 @@ bool centauri_warm_reset_described(struct centauri *c);
 int centauri_start_ipc(struct centauri *c);
 void centauri_save_crash(struct centauri *c);
 bool centauri_beta_running(struct centauri *c);
+bool centauri_beta_unowned(struct centauri *c);
 bool centauri_stop_dma(struct pci_dev *pdev);
 void centauri_sync_irqs(struct centauri *c);
 bool centauri_stop_ipc(struct centauri *c);
@@ -140,4 +141,9 @@ void centauri_wifi_kick(struct centauri *c);
 bool centauri_wifi_stalled(struct centauri *c);
 bool centauri_can_restart(struct centauri *c);
 void centauri_recovery_request(struct centauri *c, const char *why);
+
+#if IS_ENABLED(CONFIG_APPLE_CENTAURI_KUNIT_TEST)
+struct kunit;
+struct centauri_ipc *centauri_test_ipc(struct kunit *test, void __iomem *beta_bar);
+#endif
 #endif
