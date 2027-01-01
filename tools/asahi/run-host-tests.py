@@ -1101,7 +1101,8 @@ ASAHI_TESTS = {
                                      'no-resume-check', 'release-without-fw',
                                      'no-release-after-restart', 'ignore-fw-start',
                                      'no-suspend-check',
-                                     'no-stale-dptx-release'), []),
+                                     'no-stale-dptx-release',
+                                     'no-irq-disable'), []),
     # Non-retained firmware-27 s2r_ext link withdrawal before deep sleep.
     'dcp-s2r-ext-disconnect-tests.py': [([], PASS)]
         + mutations('--mutation', ('always-external', 'short-timeout', 'abort-on-hpd-err',
