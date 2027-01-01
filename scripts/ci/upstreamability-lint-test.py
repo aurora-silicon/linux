@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0
 """Run upstreamability-lint.py on small repositories, one change each."""
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -316,6 +317,22 @@ class Lint(unittest.TestCase):
         self.assertIn('::error file=drivers/a%2Cb.c,line=3::new symbol-get%3A apple_bar', out.stdout)
         self.assertIn('drivers/a,b.c:3: new symbol-get: apple_bar', summary.read_text())
         self.assertNotIn('::error', summary.read_text())
+
+
+class MovedHits(unittest.TestCase):
+    def test_same_file_moves_precede_cross_file_moves(self):
+        mod = runpy.run_path(str(LINT))
+        hit = mod['Hit']
+        added = [hit('text-include', 'new.c', 1, 1, 'a.inc'),
+                 hit('text-include', 'renamed.c', 2, 2, 'a.inc'),
+                 hit('text-include', 'other.c', 3, 3, 'b.inc'),
+                 hit('text-include', 'other.c', 4, 4, 'b.inc'),
+                 hit('text-include', 'other.c', 5, 5, 'c.inc')]
+        removed = [hit('text-include', 'old.c', 2, 2, 'a.inc'),
+                   hit('text-include', 'deleted.c', 1, 1, 'b.inc')]
+        renamed = {'new.c': 'new.c', 'renamed.c': 'old.c', 'other.c': 'other.c'}
+        self.assertEqual(mod['cancel_moved_hits'](added, removed, renamed),
+                         [added[0], added[3], added[4]])
 
 
 class CheckoutScripts(unittest.TestCase):
