@@ -152,6 +152,8 @@ struct centauri_wifi {
 	size_t reply_capacity, reply_size;
 	bool stopping;
 	bool transport_paused, transport_sleep_sent, host_sleep_sent, pm_failed;
+	/* Since the last completed scan or interface start: see station_prepare_join() */
+	bool host_slept;
 	/* WoWLAN: armed by cfg80211 for this sleep; the sleep kept the association */
 	bool wowlan_armed, wowlan_sleep, wow_wakeup_valid;
 	enum centauri_wowlan_trigger wowlan_armed_trigger, wowlan_sleep_trigger;
@@ -290,6 +292,7 @@ static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev, u16 r
 static int fw_disconnect_locked(struct centauri_wifi *wifi,
 				struct net_device *netdev, u16 reason,
 				bool report_cfg80211);
+static int station_prepare_join(struct centauri_wifi *wifi);
 
 static const u32 rx_buffer[5] = { 0, 0, 0x620000, 0x680000, 0x700000 };
 static const u16 ring_size[5] = { 0, 64, 192, 96, 192 };
@@ -1799,8 +1802,8 @@ static int command_reply(struct centauri_wifi *wifi, u32 id, const void *payload
 /*
  * The firmware has stopped: Alpha left execution stage 2, the command ring stays full
  * (a running firmware drains each command before the next is queued), or a sleep wake
- * failed and left the transport paused. Not while the transport is cleanly paused for
- * a system sleep.
+ * failed and left the transport paused or the station interface stopped. Not while the
+ * transport is cleanly paused for a system sleep.
  */
 bool centauri_wifi_stalled(struct centauri *c)
 {
@@ -1840,6 +1843,8 @@ static int station_configure(struct centauri_wifi *wifi, const u8 *address)
 	ret = command(wifi, 1, address, ETH_ALEN);
 	if (!ret)
 		ret = command(wifi, 2, start, start_size);
+	if (!ret)
+		wifi->host_slept = false;
 	return ret;
 }
 
@@ -2332,6 +2337,7 @@ static int run_scan_tlvs(struct centauri_wifi *wifi,
 				return stop_ret == -EIO ? -EIO : -ETIMEDOUT;
 			}
 		}
+		wifi->host_slept = false;
 		if (READ_ONCE(wifi->scan_abort))
 			return -ECANCELED;
 	}
@@ -3131,6 +3137,11 @@ static void connect_worker(struct work_struct *work)
 			if (ring_ret && ring_ret != -EALREADY)
 				dev_warn(&wifi->control->pdev->dev, "data ring %u setup failed: %d\n", ring_ids[n], ring_ret);
 		}
+	}
+	if (station_prepare_join(wifi)) {
+		cancel_connect_locked(wifi);
+		mutex_unlock(&wifi->lock);
+		return;
 	}
 	host_setup_commands(wifi);
 	drain(wifi);
@@ -4598,6 +4609,60 @@ static int station_change_mac(struct centauri_wifi *wifi, const u8 *new_addr,
 	return ret;
 }
 
+/*
+ * After a host sleep the firmware is not ready for a join. It has answered the
+ * host-awake request, but it stops about 25 ms after the join. Neither time nor
+ * another command makes it ready, but a completed scan or a start of the
+ * station interface does. If there was neither since the sleep, stop and start
+ * the interface, as a change of the address does. No join follows an error.
+ */
+static int station_prepare_join(struct centauri_wifi *wifi)
+{
+	/* What wifi_power_mgmt() and ps_worker() last told the firmware. */
+	const u8 ps_mode = wifi->ps_user && !wifi->ps_suppressed ? 0 : 3;
+	int ret;
+
+	lockdep_assert_held(&wifi->lock);
+	if (!wifi->host_slept)
+		return 0;
+	ret = station_stop(wifi);
+	/* Refused: the interface still runs, and the next join tries again. */
+	if (ret && !mac_change_transport_fault(ret))
+		goto failed;
+	if (!ret)
+		ret = station_configure(wifi, wifi->netdev->dev_addr);
+	if (ret) {
+		/*
+		 * Nothing else starts the interface again, and without it no
+		 * scan, join or deep sleep works: restart the chip, as after
+		 * any other wake that failed.
+		 */
+		wifi->configured = false;
+		WRITE_ONCE(wifi->pm_failed, true);
+		centauri_recovery_request(wifi->control, "join: station start failed");
+		goto failed;
+	}
+	/*
+	 * cfg80211 does this when the interface comes up with a new address,
+	 * and goes on if it is refused.
+	 */
+	ret = command(wifi, 7, &ps_mode, sizeof(ps_mode));
+	if (mac_change_transport_fault(ret)) {
+		/* If the firmware runs on, the next join does all of this again. */
+		wifi->host_slept = true;
+		goto failed;
+	}
+	dev_dbg(&wifi->control->pdev->dev,
+		"Wi-Fi interface restarted for the first join after a host sleep\n");
+	/* This took 0.1 s. The join may have been called off meanwhile. */
+	return READ_ONCE(wifi->connect_abort) ? -ECANCELED : 0;
+failed:
+	dev_err(&wifi->control->pdev->dev,
+		"Wi-Fi interface restart after a host sleep failed: %d (status=%u)\n",
+		ret, wifi->reply_status);
+	return ret;
+}
+
 static int net_set_mac_address(struct net_device *netdev, void *data)
 {
 	struct centauri_wifi *wifi = *(struct centauri_wifi **)netdev_priv(netdev);
@@ -5839,6 +5904,7 @@ static int alpha_resume_locked(struct centauri_wifi *wifi)
 		if (ret)
 			return ret;
 		wifi->host_sleep_sent = false;
+		wifi->host_slept = true;
 	}
 	mutex_lock(&wifi->fwlog_lock);
 	WRITE_ONCE(wifi->transport_paused, false);
