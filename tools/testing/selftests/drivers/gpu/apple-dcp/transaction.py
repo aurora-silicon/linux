@@ -612,6 +612,7 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
     check('concurrent-prepare-set-stale-quiescence',concurrent,flags=('-pthread',))
     check('connector-context-lifetime', lifetime(ROOT), flags=('-pthread',))
     check('probe-transaction-rollback', probe(ROOT))
+    check('sn201202x-probe-defer', spmi_probe(ROOT))
     check('provider-unregister-drain', unregister(ROOT), flags=('-pthread',))
     check('park-before-host-role-exit', clock_order(ROOT))
     return tests
@@ -720,7 +721,11 @@ def probe(root):
 #define enable_irq_wake(...) ((void)0)
 #define dev_err_probe(...) (-EINVAL)
 struct fwnode_handle { int unused; };
-static int connect_error,irq_error,register_error,node_puts,mux_get_error,role_get_error,hw_reads,controller_mode;
+struct typec_switch;
+struct typec_retimer;
+static int connect_error,irq_error,register_error,node_puts,mux_get_error,role_get_error,switch_get_error,retimer_get_error,hw_reads,controller_mode;
+static bool role_get_null,switch_get_null,mux_get_null,retimer_get_null;
+static int switch_puts,retimer_puts;
 #define EPROBE_DEFER 517
 /* Real OF/profile combinations are covered by j613-mux-order-tests.py. */
 static bool gate_pending;
@@ -737,8 +742,12 @@ static bool tps6598x_read_power_status(struct tps6598x *t) { (void)t;return true
 static struct fwnode_handle node;
 static struct fwnode_handle *device_get_named_child_node(void *d,const char *s) { (void)d;(void)s;return &node; }
 static void fw_devlink_purge_absent_suppliers(struct fwnode_handle *f) { (void)f; }
-static void *fwnode_usb_role_switch_get(struct fwnode_handle *f) { (void)f;return role_get_error?(void *)(intptr_t)role_get_error:(void *)1; }
-static struct typec_mux *fwnode_typec_mux_get(struct fwnode_handle *f) { (void)f;return mux_get_error?(struct typec_mux *)(intptr_t)mux_get_error:&mux; }
+static void *fwnode_usb_role_switch_get(struct fwnode_handle *f) { (void)f;return role_get_error?(void *)(intptr_t)role_get_error:(role_get_null?NULL:(void *)1); }
+static struct typec_switch *fwnode_typec_switch_get(struct fwnode_handle *f) { (void)f;return switch_get_error?(struct typec_switch *)(intptr_t)switch_get_error:(switch_get_null?NULL:(struct typec_switch *)1); }
+static void typec_switch_put(struct typec_switch *s) { if (s) switch_puts++; }
+static struct typec_mux *fwnode_typec_mux_get(struct fwnode_handle *f) { (void)f;return mux_get_error?(struct typec_mux *)(intptr_t)mux_get_error:(mux_get_null?NULL:&mux); }
+static struct typec_retimer *fwnode_typec_retimer_get(struct fwnode_handle *f) { (void)f;return retimer_get_error?(struct typec_retimer *)(intptr_t)retimer_get_error:(retimer_get_null?NULL:(struct typec_retimer *)1); }
+static void typec_retimer_put(struct typec_retimer *r) { if (r) retimer_puts++; }
 static void fwnode_handle_put(struct fwnode_handle *f) { (void)f;node_puts++; }
 static int devm_tps6598_psy_register(struct tps6598x *t) { (void)t;return 0; }
 static int devm_request_threaded_irq(void *d,int irq,void *h,void *th,int flags,const char *name,void *arg) { (void)d;(void)irq;(void)h;(void)th;(void)flags;(void)name;(void)arg;return irq_error; }
@@ -760,14 +769,15 @@ static int __attribute__((unused)) tipd_apple_boot_power_on(struct tps6598x *t,u
     helpers += block(core, 'static bool cd321x_uses_dp_sid(') + '\n' + block(core, 'u64 tipd_apple_irq_mask(') + '\n'
     helpers += ''.join(line + '\n' for line in core.splitlines() if line.startswith('#define TIPD_PROBE_READ_'))
     helpers += block(core, 'static int tipd_read_plug_state(') + '\n'
-    helpers += 'struct usb_role_switch;\n' + block(core, 'static int tipd_suppliers_ready(') + '\n'
+    helpers += 'struct device;\nstruct usb_role_switch;\n' + block(core, 'int tipd_suppliers_ready(') + '\n'
     unit += helpers + block(core, 'int tipd_init(') + r"""
 static int power_reads_failing;
 static bool flaky_power_status(struct tps6598x *t) { (void)t;return !(power_reads_failing&&power_reads_failing--); }
 static void ready(struct tps6598x *t) { (void)t; }
 static void probe_initial(struct cd321x *c) {
  initial(c);ordinary_port=true;phy_provider.safe_after_role=true;c->tps.irq=1;data.register_port=register_port;data.read_data_status=read_data_status;data.read_power_status=tps6598x_read_power_status;data.connect=connect;
- connect_error=irq_error=register_error=node_puts=mux_get_error=role_get_error=hw_reads=0;
+ connect_error=irq_error=register_error=node_puts=mux_get_error=role_get_error=switch_get_error=retimer_get_error=hw_reads=switch_puts=retimer_puts=0;
+ role_get_null=switch_get_null=mux_get_null=retimer_get_null=false;
  /* tipd_init() resets only a controller it patched (stable a2b95607926d, mainline c5df31f10880) */
  controller_mode=TPS_MODE_PTCH;data.init=apply_patch;
 }
@@ -785,11 +795,29 @@ int main(void) {
  probe_initial(&c);irq_error=-ENOSPC;controller_mode=0;
  assert(tipd_init(&c.tps)==-ENOSPC&&reset_calls==0&&!port.owner&&!port.safe_pending&&unregisters==1);
  probe_initial(&c);mux_get_error=-ENODEV;
- assert(tipd_init(&c.tps)==-ENODEV&&reset_calls==0&&stops==0&&phy_calls==0&&unregisters==0&&node_puts==2);
+ assert(tipd_init(&c.tps)==-ENODEV&&node_puts==1&&!hw_reads&&reset_calls==0&&stops==0&&phy_calls==0&&unregisters==0&&switch_puts==1&&retimer_puts==0);
+ /* Hard lookup errors propagate before hardware access for every supplier */
+ probe_initial(&c);role_get_error=-ENOMEM;
+ assert(tipd_init(&c.tps)==-ENOMEM&&node_puts==1&&!hw_reads&&!reset_calls&&!gpio_calls&&!phy_calls&&!unregisters&&!switch_puts&&!retimer_puts);
+ probe_initial(&c);switch_get_error=-ENODEV;
+ assert(tipd_init(&c.tps)==-ENODEV&&node_puts==1&&!hw_reads&&!reset_calls&&!gpio_calls&&!phy_calls&&!unregisters&&!switch_puts&&!retimer_puts);
+ probe_initial(&c);retimer_get_error=-ENOMEM;
+ assert(tipd_init(&c.tps)==-ENOMEM&&node_puts==1&&!hw_reads&&!reset_calls&&!gpio_calls&&!phy_calls&&!unregisters&&switch_puts==1&&!retimer_puts);
+ /* Combined lookups: earlier hard error wins; optional NULL suppliers do not mask later deferral */
+ probe_initial(&c);role_get_error=-ENOMEM;mux_get_error=-EPROBE_DEFER;
+ assert(tipd_init(&c.tps)==-ENOMEM&&node_puts==1&&!hw_reads&&!reset_calls&&!switch_puts&&!retimer_puts);
+ probe_initial(&c);role_get_null=true;switch_get_null=true;retimer_get_error=-EPROBE_DEFER;
+ assert(tipd_init(&c.tps)==-EPROBE_DEFER&&node_puts==1&&!hw_reads&&!reset_calls&&!switch_puts&&!retimer_puts);
+ probe_initial(&c);role_get_null=true;switch_get_null=true;mux_get_null=true;retimer_get_null=true;
+ assert(tipd_suppliers_ready(c.tps.dev)==0&&node_puts==1&&!hw_reads&&!switch_puts&&!retimer_puts);
  /* A supplier that is not registered yet defers before the controller is touched or anything is registered */
  probe_initial(&c);role_get_error=-EPROBE_DEFER;
  assert(tipd_init(&c.tps)==-EPROBE_DEFER&&node_puts==1&&!hw_reads&&!reset_calls&&!gpio_calls&&!phy_calls&&!unregisters);
+ probe_initial(&c);switch_get_error=-EPROBE_DEFER;
+ assert(tipd_init(&c.tps)==-EPROBE_DEFER&&node_puts==1&&!hw_reads&&!reset_calls&&!gpio_calls&&!phy_calls&&!unregisters);
  probe_initial(&c);mux_get_error=-EPROBE_DEFER;
+ assert(tipd_init(&c.tps)==-EPROBE_DEFER&&node_puts==1&&!hw_reads&&!reset_calls&&!gpio_calls&&!phy_calls&&!unregisters);
+ probe_initial(&c);retimer_get_error=-EPROBE_DEFER;
  assert(tipd_init(&c.tps)==-EPROBE_DEFER&&node_puts==1&&!hw_reads&&!reset_calls&&!gpio_calls&&!phy_calls&&!unregisters);
  probe_initial(&c);register_error=-EIO;
  assert(tipd_init(&c.tps)==-EIO&&reset_calls==0&&stops==0&&phy_calls==0&&unregisters==0);
@@ -802,6 +830,193 @@ int main(void) {
  assert(!tipd_init(&c.tps)&&!(c.tps.status&TPS_STATUS_PLUG_PRESENT));
  data.ready=NULL;power_reads_failing=0;
  puts("PASS actual probe rollback preserves primary errors, blocks reset after SAFE/role/registration errors, resets only a patched controller and defers on missing suppliers before touching it");
+}
+"""
+    return unit
+
+
+def spmi_probe(root):
+    """Verify actual sn201202x_probe() checks display gate and suppliers before IRQ/SPMI wake."""
+    core = (root / 'drivers/usb/typec/tipd/core.c').read_text()
+    spmi = (root / 'drivers/usb/typec/tipd/spmi.c').read_text()
+    unit = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define EPROBE_DEFER 517
+#define GFP_KERNEL 0
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define INIT_DELAYED_WORK(w, f) ((void)(w), (void)(f))
+#define mutex_init(m) ((void)(m))
+#define init_completion(c) ((void)(c))
+#define dev_warn(...) ((void)0)
+#define dev_info(...) ((void)0)
+#define dev_err_probe(d, err, ...) ((void)(d), (err))
+
+struct fwnode_handle { int unused; };
+struct device_node { int unused; };
+struct device { struct device_node *of_node; };
+struct spmi_device { struct device dev; void *drvdata; };
+struct of_device_id { const void *data; };
+struct usb_role_switch { int unused; };
+struct typec_switch { int unused; };
+struct typec_mux { int unused; };
+struct typec_retimer { int unused; };
+struct notifier_block { int (*notifier_call)(struct notifier_block *, unsigned long, void *); };
+struct tps6598x;
+struct tipd_data {
+    size_t tps_struct_size;
+    void (*irq_handler)(int, void *);
+};
+struct tps6598x {
+    int lock;
+    struct device *dev;
+    const struct tipd_data *data;
+    const void *contaminant_ops;
+    int irq;
+    void *sleep_event;
+    void *wake;
+    void *regmap;
+};
+struct cd321x { struct tps6598x tps; };
+struct sn201202x {
+    struct cd321x cd;
+    struct spmi_device *sdev;
+    int ldcm_work;
+    int select_completion, sleep_completion, wake_completion;
+    bool polled, select_polled, idle_sleep, usbw_port;
+    struct notifier_block usbw_nb;
+};
+enum tipd_hw_variant { TIPD_SN201202X = 0 };
+
+static bool display_pending;
+static int role_err, switch_err, mux_err, retimer_err;
+static bool role_null, switch_null, mux_null, retimer_null;
+static int node_puts, role_puts, switch_puts, mux_puts, retimer_puts;
+static int alloc_calls, irq_get_calls, irq_req_calls, regmap_calls, wake_calls, init_calls, sleep_calls, irq_handler_calls;
+static struct sn201202x sn_buf;
+static struct fwnode_handle conn_node;
+static struct usb_role_switch role_obj;
+static struct typec_switch sw_obj;
+static struct typec_mux mux_obj;
+static struct typec_retimer retimer_obj;
+static struct of_device_id match_entry = { .data = (const void *)(uintptr_t)TIPD_SN201202X };
+static const struct of_device_id sn201202x_of_match[1];
+static int sn201202x_contaminant_ops;
+static int tps6598x_regmap_config;
+
+static void fake_irq_handler(int irq, void *data) { (void)irq; (void)data; irq_handler_calls++; }
+static const struct tipd_data variant_data = {
+    .tps_struct_size = sizeof(struct sn201202x),
+    .irq_handler = fake_irq_handler,
+};
+static const struct tipd_data *const tipd_hw_variants[] = { &variant_data };
+
+static const struct of_device_id *of_match_device(const struct of_device_id *m, struct device *d) { (void)m; (void)d; return &match_entry; }
+static bool apple_j613_display_pending(struct device *d) { (void)d; return display_pending; }
+static struct fwnode_handle *device_get_named_child_node(struct device *d, const char *n) { (void)d; (void)n; return &conn_node; }
+static void fwnode_handle_put(struct fwnode_handle *f) { if (f) node_puts++; }
+static struct usb_role_switch *fwnode_usb_role_switch_get(struct fwnode_handle *f) { (void)f; return role_err ? (struct usb_role_switch *)(intptr_t)role_err : (role_null ? NULL : &role_obj); }
+static void usb_role_switch_put(struct usb_role_switch *r) { if (r) role_puts++; }
+static struct typec_switch *fwnode_typec_switch_get(struct fwnode_handle *f) { (void)f; return switch_err ? (struct typec_switch *)(intptr_t)switch_err : (switch_null ? NULL : &sw_obj); }
+static void typec_switch_put(struct typec_switch *s) { if (s) switch_puts++; }
+static struct typec_mux *fwnode_typec_mux_get(struct fwnode_handle *f) { (void)f; return mux_err ? (struct typec_mux *)(intptr_t)mux_err : (mux_null ? NULL : &mux_obj); }
+static void typec_mux_put(struct typec_mux *m) { if (m) mux_puts++; }
+static struct typec_retimer *fwnode_typec_retimer_get(struct fwnode_handle *f) { (void)f; return retimer_err ? (struct typec_retimer *)(intptr_t)retimer_err : (retimer_null ? NULL : &retimer_obj); }
+static void typec_retimer_put(struct typec_retimer *r) { if (r) retimer_puts++; }
+
+static void *devm_kzalloc(struct device *d, size_t sz, int gfp) { (void)d; (void)gfp; assert(sz <= sizeof(sn_buf)); alloc_calls++; memset(&sn_buf, 0, sizeof(sn_buf)); return &sn_buf; }
+static bool of_property_read_bool(struct device_node *np, const char *p) { (void)np; (void)p; return false; }
+static bool of_property_present(struct device_node *np, const char *p) { (void)np; return !strcmp(p, "interrupts"); }
+static int of_irq_get_byname(struct device_node *np, const char *n) { (void)np; (void)n; return ++irq_get_calls; }
+static int sn201202x_select_irq_get(struct device_node *np, bool *polled) { (void)np; *polled = false; return ++irq_get_calls; }
+static int sn201202x_irq(int irq, void *data) { (void)irq; (void)data; return 0; }
+static int devm_request_irq(struct device *d, int irq, int (*fn)(int, void *), unsigned flags, const char *n, void *arg) { (void)d; (void)irq; (void)fn; (void)flags; (void)n; (void)arg; irq_req_calls++; return 0; }
+static void sn201202x_ldcm_work(void) {}
+static void sn201202x_sleep_event(void) {}
+static void sn201202x_cmd_wake(void) {}
+static bool device_property_read_bool(struct device *d, const char *p) { (void)d; (void)p; return false; }
+static void spmi_device_set_drvdata(struct spmi_device *s, void *p) { s->drvdata = p; }
+static void *devm_regmap_init_sn201202x(struct spmi_device *s, const void *cfg) { (void)s; (void)cfg; regmap_calls++; return (void *)1; }
+static int sn201202x_wake(struct sn201202x *sn) { (void)sn; wake_calls++; return 0; }
+static int sn201202x_init(struct sn201202x *sn) { (void)sn; init_calls++; return 0; }
+static void spmi_command_sleep(struct spmi_device *s) { (void)s; sleep_calls++; }
+static void sn201202x_ldcm_event(struct tps6598x *t) { (void)t; }
+static void sn201202x_idle_sleep_start(struct tps6598x *t) { (void)t; }
+static int sn201202x_usbw_notify(struct notifier_block *nb, unsigned long a, void *d) { (void)nb; (void)a; (void)d; return 0; }
+static int apple_sleep_usb_asleep_notifier_register(struct notifier_block *nb) { (void)nb; return 0; }
+static void device_enable_async_suspend(struct device *d) { (void)d; }
+static bool sn201202x_sleep_board(struct sn201202x *sn) { (void)sn; return false; }
+"""
+    unit += block(core, 'int tipd_suppliers_ready(') + '\n'
+    unit += block(spmi, 'static int sn201202x_probe(') + r"""
+static void reset_state(void) {
+    display_pending = false;
+    role_err = switch_err = mux_err = retimer_err = 0;
+    role_null = switch_null = mux_null = retimer_null = false;
+    node_puts = role_puts = switch_puts = mux_puts = retimer_puts = 0;
+    alloc_calls = irq_get_calls = irq_req_calls = regmap_calls = wake_calls = init_calls = sleep_calls = irq_handler_calls = 0;
+}
+
+static void assert_no_hw_side_effects(void) {
+    assert(!alloc_calls && !irq_get_calls && !irq_req_calls && !regmap_calls &&
+           !wake_calls && !init_calls && !sleep_calls && !irq_handler_calls);
+}
+
+int main(void) {
+    struct device_node np = {0};
+    struct spmi_device sdev = { .dev = { .of_node = &np } };
+
+    /* Display gate pending: defer before touching suppliers, IRQs, or SPMI wake */
+    reset_state(); display_pending = true;
+    assert(sn201202x_probe(&sdev) == -EPROBE_DEFER && !node_puts);
+    assert_no_hw_side_effects();
+
+    /* Each missing supplier defers with zero IRQ/regmap/SPMI wake side effects */
+    reset_state(); role_err = -EPROBE_DEFER;
+    assert(sn201202x_probe(&sdev) == -EPROBE_DEFER && node_puts == 1 && !role_puts && !switch_puts && !mux_puts && !retimer_puts);
+    assert_no_hw_side_effects();
+
+    reset_state(); switch_err = -EPROBE_DEFER;
+    assert(sn201202x_probe(&sdev) == -EPROBE_DEFER && node_puts == 1 && role_puts == 1 && !switch_puts && !mux_puts && !retimer_puts);
+    assert_no_hw_side_effects();
+
+    reset_state(); mux_err = -EPROBE_DEFER;
+    assert(sn201202x_probe(&sdev) == -EPROBE_DEFER && node_puts == 1 && role_puts == 1 && switch_puts == 1 && !mux_puts && !retimer_puts);
+    assert_no_hw_side_effects();
+
+    reset_state(); retimer_err = -EPROBE_DEFER;
+    assert(sn201202x_probe(&sdev) == -EPROBE_DEFER && node_puts == 1 && role_puts == 1 && switch_puts == 1 && mux_puts == 1 && !retimer_puts);
+    assert_no_hw_side_effects();
+
+    /* Hard lookup errors propagate directly before IRQ/regmap/SPMI wake */
+    reset_state(); mux_err = -ENODEV;
+    assert(sn201202x_probe(&sdev) == -ENODEV && node_puts == 1 && role_puts == 1 && switch_puts == 1 && !mux_puts && !retimer_puts);
+    assert_no_hw_side_effects();
+
+    reset_state(); role_err = -ENOMEM; retimer_err = -EPROBE_DEFER;
+    assert(sn201202x_probe(&sdev) == -ENOMEM && node_puts == 1 && !role_puts && !switch_puts && !mux_puts && !retimer_puts);
+    assert_no_hw_side_effects();
+
+    /* Optional NULL suppliers proceed cleanly and do not hide a later deferral */
+    reset_state(); role_null = true; switch_null = true; retimer_err = -EPROBE_DEFER;
+    assert(sn201202x_probe(&sdev) == -EPROBE_DEFER && node_puts == 1 && !role_puts && !switch_puts && mux_puts == 1 && !retimer_puts);
+    assert_no_hw_side_effects();
+
+    /* When all suppliers are ready, probe allocates IRQs, wakes SPMI, and initializes */
+    reset_state();
+    assert(sn201202x_probe(&sdev) == 0 && node_puts == 1 && role_puts == 1 && switch_puts == 1 && mux_puts == 1 && retimer_puts == 1);
+    assert(alloc_calls == 1 && irq_req_calls == 3 && regmap_calls == 1 && wake_calls == 1 && init_calls == 1 && !sleep_calls);
+
+    puts("PASS actual sn201202x_probe defers or propagates supplier errors before IRQ/regmap/SPMI wake");
+    return 0;
 }
 """
     return unit

@@ -20,6 +20,7 @@
 #include <linux/usb/typec.h>
 #include <linux/usb/typec_altmode.h>
 #include <linux/usb/typec_mux.h>
+#include <linux/usb/typec_retimer.h>
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
 #include <linux/firmware.h>
@@ -1422,40 +1423,59 @@ static int tipd_read_plug_state(struct tps6598x *tps)
 }
 
 /*
- * Defer before touching the controller or registering anything while a
- * supplier of the connector is still missing. With asynchronous probing both
- * controllers of a Mac can wait here at the same time for the DCP Type-C
- * routes, and a deferral that had already registered the power supply and
- * the port sent a burst of uevents each time and kept the async domain busy.
+ * Check that all connector suppliers are available before touching the
+ * controller or registering anything, returning 0 when ready or the first
+ * negative lookup error (-EPROBE_DEFER or a hard error). With asynchronous
+ * probing both controllers of a Mac can wait here at the same time for the
+ * DCP Type-C routes, and a deferral that had already registered the power
+ * supply and the port sent a burst of uevents each time and kept the async
+ * domain busy.
  */
-static int tipd_suppliers_ready(struct tps6598x *tps)
+int tipd_suppliers_ready(struct device *dev)
 {
 	struct fwnode_handle *fwnode;
 	struct usb_role_switch *role_sw;
+	struct typec_switch *sw;
 	struct typec_mux *mux;
+	struct typec_retimer *retimer;
 	int ret = 0;
 
-	fwnode = device_get_named_child_node(tps->dev, "connector");
+	fwnode = device_get_named_child_node(dev, "connector");
 	if (!fwnode)
 		return 0;
 
 	role_sw = fwnode_usb_role_switch_get(fwnode);
 	if (IS_ERR(role_sw)) {
-		ret = PTR_ERR(role_sw) == -EPROBE_DEFER ? -EPROBE_DEFER : 0;
+		ret = PTR_ERR(role_sw);
 		goto out;
 	}
 	usb_role_switch_put(role_sw);
 
+	sw = fwnode_typec_switch_get(fwnode);
+	if (IS_ERR(sw)) {
+		ret = PTR_ERR(sw);
+		goto out;
+	}
+	typec_switch_put(sw);
+
 	mux = fwnode_typec_mux_get(fwnode);
 	if (IS_ERR(mux)) {
-		ret = PTR_ERR(mux) == -EPROBE_DEFER ? -EPROBE_DEFER : 0;
+		ret = PTR_ERR(mux);
 		goto out;
 	}
 	typec_mux_put(mux);
+
+	retimer = fwnode_typec_retimer_get(fwnode);
+	if (IS_ERR(retimer)) {
+		ret = PTR_ERR(retimer);
+		goto out;
+	}
+	typec_retimer_put(retimer);
 out:
 	fwnode_handle_put(fwnode);
 	return ret;
 }
+EXPORT_SYMBOL_GPL(tipd_suppliers_ready);
 
 int tipd_init(struct tps6598x *tps)
 {
@@ -1472,7 +1492,7 @@ int tipd_init(struct tps6598x *tps)
 
 	dev_dbg(tps->dev, "Type-C probe start\n");
 
-	ret = tipd_suppliers_ready(tps);
+	ret = tipd_suppliers_ready(tps->dev);
 	if (ret)
 		return ret;
 
