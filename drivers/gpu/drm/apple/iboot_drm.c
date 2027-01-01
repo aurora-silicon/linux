@@ -2034,12 +2034,71 @@ out:
 	drm_crtc_vblank_on(crtc);
 }
 
+/* Power the pipe and its PHY down. The audio DMA has to be idle. */
+static void iboot_power_off_locked(struct dcp_iboot *ib)
+{
+	int ret, deact;
+
+	lockdep_assert_held(&ib->lock);
+	ib->mode_set = false;
+	ret = iboot_set_power(ib->dcp, false);
+	if (ret) {
+		ib->restore_hbr3 = false;
+		dev_err(ib->dcp->dev, "set_power off failed: %d\n", ret);
+		return;
+	}
+	ib->powered = false;
+	/*
+	 * KMS stops the PHY directly. A late DEVICE_NOT_RESPONDING
+	 * from the unpowered AUX path is not a training failure.
+	 */
+	t8152_hbr3_idle(&ib->disp);
+	if (ib->dp_hdr)
+		dcp_hdr_metadata_forget(ib->dcp);
+	dev_info(ib->dcp->dev, "display off\n");
+	/* Nothing scans out: power the PHY down as well. */
+	deact = ib->disp.phy->deactivate(&ib->disp);
+	if (deact)
+		dev_err(ib->dcp->dev, "PHY deactivate failed: %d\n", deact);
+	/* A PHY timeout need not mean the old link survived. */
+	if (!deact || ib->restore_hbr3)
+		WRITE_ONCE(ib->disp.port[0].link_rate, 0);
+	if (ib->restore_hbr3)
+		WRITE_ONCE(ib->disp.port[0].lanes, 0);
+}
+
+static void iboot_display_off(struct dcp_iboot *ib)
+{
+	int ret;
+
+	mutex_lock(&ib->lock);
+	ib->enabled = false;
+	ib->relink_pending = false;
+	iboot_cancel_swap_locked(ib);
+	if (ib->powered) {
+		ib->restore_hbr3 = ib->mode_set && ib->hdr_active && !ib->hdr_failed &&
+				   t8152_mode_rate(&ib->disp) == DP_LINK_BW_8_1;
+		if (ib->hdr_active)
+			dcp_hdr_infoframe_stop(ib->dcp, true);
+		ret = iboot_wait_audio_idle(ib->dcp);
+		if (ret) {
+			ib->mode_set = false;
+			ib->restore_hbr3 = false;
+			dev_err(ib->dcp->dev, "set_power off failed: %d\n", ret);
+		} else {
+			iboot_power_off_locked(ib);
+		}
+	}
+	mutex_unlock(&ib->lock);
+	iboot_av_disconnect(ib->dcp);
+}
+
 static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 				      struct drm_atomic_commit *state)
 {
 	struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(state, crtc);
 	struct dcp_iboot *ib = to_dcp_iboot(crtc->dev);
-	int ret, idx;
+	int idx;
 
 	drm_crtc_vblank_off(crtc);
 	/* A mode change: SET_MODE alone switches, as before. */
@@ -2058,50 +2117,7 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 	 * powering down the pipe so the monitor sleeps cleanly.
 	 */
 	dcp_hdcp_quiesce(ib->dcp);
-	mutex_lock(&ib->lock);
-	ib->enabled = false;
-	ib->relink_pending = false;
-	iboot_cancel_swap_locked(ib);
-	if (ib->powered) {
-		ib->restore_hbr3 = ib->mode_set && ib->hdr_active && !ib->hdr_failed &&
-				   t8152_mode_rate(&ib->disp) == DP_LINK_BW_8_1;
-		if (ib->hdr_active)
-			dcp_hdr_infoframe_stop(ib->dcp, true);
-		ret = dcp_iboot_wait_audio_dma_idle(ib->dcp);
-		if (!ret)
-			ret = ibootep_set_power(ib->dcp, false);
-		if (ret) {
-			ib->restore_hbr3 = false;
-			dev_err(ib->dcp->dev, "set_power off failed: %d\n", ret);
-		} else {
-			/*
-			 * KMS stops the PHY directly. A late DEVICE_NOT_RESPONDING
-			 * from the unpowered AUX path is not a training failure.
-			 */
-			t8152_hbr3_idle(&ib->disp);
-			if (ib->dp_hdr)
-				dcp_hdr_metadata_forget(ib->dcp);
-			dev_info(ib->dcp->dev, "display off\n");
-			/* Nothing scans out: power the PHY down as well. */
-			{
-				int deact = ib->disp.phy->deactivate(&ib->disp);
-
-				if (deact)
-					dev_err(ib->dcp->dev,
-						"PHY deactivate failed: %d\n",
-						deact);
-				/* A PHY timeout need not mean the old link survived. */
-				if (!deact || ib->restore_hbr3)
-					WRITE_ONCE(ib->disp.port[0].link_rate, 0);
-				if (ib->restore_hbr3)
-					WRITE_ONCE(ib->disp.port[0].lanes, 0);
-			}
-		}
-		ib->powered = !!ret;
-		ib->mode_set = false;
-	}
-	mutex_unlock(&ib->lock);
-	av_service_disconnect(ib->dcp);
+	iboot_display_off(ib);
 	drm_dev_exit(idx);
 }
 
