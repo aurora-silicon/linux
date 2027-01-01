@@ -244,6 +244,87 @@ static void t6040_sleep_other_modes_test(struct kunit *test)
 }
 
 /*
+ * A DisplayPort link on pin assignment D's pair that goes down with the
+ * display's suspend: the prepare keeps the host for it, the PHY itself goes
+ * down only without the link. A link on all four lanes stops the host.
+ */
+static void t6040_sleep_dp_leaves_test(struct kunit *test)
+{
+	struct t6040_usb2_phy *tphy = t6040_sleep_test_phy(test);
+
+	tphy->dp_alt = true;
+	tphy->dp_two_lanes = true;
+	tphy->usb3_up = true;
+	tphy->pipe_switched = true;
+	tphy->dp_up = true;
+	tphy->dp_mode_two_lanes = true;
+	/* Not announced: one that the display keeps stops the host */
+	KUNIT_EXPECT_FALSE(test, __t6040_can_sleep_in_place(tphy, true));
+	tphy->dp_leaves = true;
+	KUNIT_EXPECT_TRUE(test, __t6040_can_sleep_in_place(tphy, true));
+	KUNIT_EXPECT_FALSE(test, __t6040_can_sleep_in_place(tphy, false));
+	/* As the DP phy's power-off leaves it */
+	tphy->dp_up = false;
+	tphy->dp_mode_two_lanes = false;
+	KUNIT_EXPECT_TRUE(test, __t6040_can_sleep_in_place(tphy, false));
+
+	/* Nothing else of the port may be amiss */
+	tphy->dp_up = true;
+	tphy->dp_mode_two_lanes = true;
+	tphy->sleep_no_keep = true;
+	KUNIT_EXPECT_FALSE(test, __t6040_can_sleep_in_place(tphy, true));
+	tphy->sleep_no_keep = false;
+	/* The mux moved on from D while its link is still up */
+	tphy->dp_two_lanes = false;
+	KUNIT_EXPECT_FALSE(test, __t6040_can_sleep_in_place(tphy, true));
+
+	tphy->dp_mode_two_lanes = false;
+	tphy->usb3_up = false;
+	tphy->pipe_switched = false;
+	tphy->usb3_lent = true;
+	KUNIT_EXPECT_FALSE(test, __t6040_can_sleep_in_place(tphy, true));
+	/* The fixed DisplayPort PHY */
+	tphy->usb3_lent = false;
+	tphy->dp_alt = false;
+	KUNIT_EXPECT_FALSE(test, __t6040_can_sleep_in_place(tphy, true));
+}
+
+/*
+ * A display that promised to leave is still up at PHY suspend. Refusing
+ * the sleep must not change the result needed by the controller's unwind.
+ */
+static void t6040_sleep_dp_refusal_test(struct kunit *test)
+{
+	struct t6040_usb2_phy *tphy = t6040_sleep_test_phy(test);
+	const int results[] = { 0, APPLE_ATCPHY_SLEEP_RESET };
+
+	tphy->dev = kunit_device_register(test, "t6040-dp-refusal");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tphy->dev);
+	pm_runtime_set_active(tphy->dev);
+	KUNIT_ASSERT_EQ(test, devm_pm_runtime_enable(tphy->dev), 0);
+	mutex_init(&tphy->lock);
+	tphy->dp_alt = true;
+	tphy->dp_two_lanes = true;
+	tphy->dp_mode_two_lanes = true;
+	tphy->dp_up = true;
+	tphy->sleep_armed = true;
+
+	for (int i = 0; i < ARRAY_SIZE(results); i++) {
+		tphy->dp_leaves = true;
+		tphy->sleep_after_dp = true;
+		tphy->sleep_ret = results[i];
+
+		KUNIT_EXPECT_EQ(test, t6040_sleep_enter_after_dp(tphy), -EBUSY);
+		KUNIT_EXPECT_EQ(test, tphy->sleep_ret, results[i]);
+		KUNIT_EXPECT_FALSE(test, tphy->sleep_after_dp);
+		KUNIT_EXPECT_FALSE(test, tphy->dp_leaves);
+		KUNIT_EXPECT_FALSE(test, tphy->sleep_down);
+		KUNIT_EXPECT_FALSE(test, tphy->sleep_reset);
+		KUNIT_EXPECT_TRUE(test, tphy->dwc3_running);
+	}
+}
+
+/*
  * CIO taken down for a system sleep: the controller stays in reset (-ENOLINK)
  * until the Type-C controller has set the mux again, whatever that set is.
  */
@@ -550,6 +631,8 @@ static struct kunit_case t6040_sleep_test_cases[] = {
 	KUNIT_CASE(t6040_sleep_usb_test),
 	KUNIT_CASE(t6040_sleep_no_host_test),
 	KUNIT_CASE(t6040_sleep_other_modes_test),
+	KUNIT_CASE(t6040_sleep_dp_leaves_test),
+	KUNIT_CASE(t6040_sleep_dp_refusal_test),
 	KUNIT_CASE(t6040_sleep_failed_test),
 	KUNIT_CASE(t6040_sleep_misses_test),
 	KUNIT_CASE(t6040_sleep_keep_failed_test),
