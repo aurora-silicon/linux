@@ -1376,6 +1376,8 @@ struct apple_sleep {
 	struct apple_tunable *radio_port_tunable;
 	struct apple_tunable *radio_rc_tunable[3];
 	bool radio_trainable;
+	bool radio_appclk_cg;
+	bool radio_lane_cgen;
 	int radio_train_ret;
 	/* The radio's port stop at the commit (sleep_radio_port_stop()), and its first timeout */
 	int radio_stop_ret;
@@ -6234,6 +6236,10 @@ static void apple_sleep_lower_apcie_gen4(struct apple_sleep *s)
 	bool clk0;
 
 	/* The radio's port first: its link runs on this block's PHY. */
+	if (s->radio_trainable) {
+		s->radio_appclk_cg = false;
+		s->radio_lane_cgen = false;
+	}
 	if (s->radio_trainable && on) {
 		s->radio_stop_ret = sleep_radio_port_stop(s);
 	} else if (s->radio_trainable) {
@@ -6445,6 +6451,7 @@ static int apple_sleep_raise_apcie_gen4(struct apple_sleep *s)
 #define RADIO_PORT_LINKSTS_UP	BIT(0)
 #define RADIO_PORT_LINKSTS_BUSY	BIT(2)
 #define RADIO_PORT_APPCLK	0x800
+#define RADIO_PORT_APPCLK_CGDIS	BIT(8)
 #define RADIO_PORT_STATUS	0x804
 #define RADIO_PORT_PERST	0x82c
 #define RADIO_LANE_REQ0		BIT(0)
@@ -6454,6 +6461,7 @@ static int apple_sleep_raise_apcie_gen4(struct apple_sleep *s)
 #define RADIO_LANE_HOLD		BIT(4)
 #define RADIO_LANE_EN0		BIT(9)
 #define RADIO_LANE_EN1		BIT(10)
+#define RADIO_LANE_CGEN		BIT(31)
 #define RADIO_CFG_BUSES		0x18
 #define RADIO_CFG_RO_WR		0x8bc
 #define RADIO_LINK_US		1000000
@@ -6473,6 +6481,23 @@ static void sleep_radio_perst(struct apple_sleep *s, bool asserted)
 
 	writel((readl(reg) & ~(PIN_MODE | PIN_DATA)) | FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |
 	       (high ? PIN_DATA : 0), reg);
+}
+
+static void sleep_radio_save_cg(struct apple_sleep *s)
+{
+	s->radio_appclk_cg = !(readl(s->radio_port + RADIO_PORT_APPCLK) &
+			       RADIO_PORT_APPCLK_CGDIS);
+	s->radio_lane_cgen = !!(readl(s->radio_lane) & RADIO_LANE_CGEN);
+}
+
+static void sleep_radio_restore_cg(struct apple_sleep *s)
+{
+	if (s->radio_appclk_cg)
+		writel(readl(s->radio_port + RADIO_PORT_APPCLK) &
+		       ~RADIO_PORT_APPCLK_CGDIS,
+		       s->radio_port + RADIO_PORT_APPCLK);
+	if (s->radio_lane_cgen)
+		writel(readl(s->radio_lane) | RADIO_LANE_CGEN, s->radio_lane);
 }
 
 /*
@@ -6546,6 +6571,8 @@ static int apple_sleep_radio_train(struct apple_sleep *s)
 
 	/* The root port's buses as the loader set them; the PCI core restores the rest. */
 	writel(0x00010100, cfg + RADIO_CFG_BUSES);
+	/* Restore the port/lane clock gating that was active before the sleep. */
+	sleep_radio_restore_cg(s);
 	/* PCIe's 100 ms from PERST# release to the first configuration request */
 	mdelay(100);
 
@@ -6564,10 +6591,8 @@ static int apple_sleep_radio_train(struct apple_sleep *s)
 #define RADIO_PORT_PERST_GUARD	0x13c
 #define RADIO_PORT_LINKSTS_L2	BIT(6)
 #define RADIO_PORT_LINKSTS_PHY_ALL0	BIT(12)
-#define RADIO_PORT_APPCLK_CGDIS	BIT(8)
 #define RADIO_PORT_OUTS_TRANS	0x820
 #define RADIO_PORT_STATUS_RESET	BIT(2)
-#define RADIO_LANE_CGEN		BIT(31)
 #define RADIO_CFG_DEBUG0	0x728
 #define RADIO_CFG_LTSSM		GENMASK(5, 0)
 #define RADIO_CFG_LTSSM_L1_IDLE	0x14
@@ -6604,12 +6629,18 @@ static int sleep_radio_port_stop(struct apple_sleep *s)
 	u32 val;
 	int ret = 0, err;
 
+	s->radio_appclk_cg = false;
+	s->radio_lane_cgen = false;
+
 	/* A port the loader never brought up has no link to stop. */
 	if (!(readl(port + RADIO_PORT_STATUS) & BIT(0))) {
 		s->radio_stop_step = "port not ready";
 		ret = -ENOLINK;
 		goto pin;
 	}
+
+	/* Snapshot clock-gating state before teardown disables APPCLK/REFCLK gating. */
+	sleep_radio_save_cg(s);
 
 	/*
 	 * Transition the N1 link to L2/L3 Ready via PME_Turn_Off before

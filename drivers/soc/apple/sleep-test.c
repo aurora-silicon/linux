@@ -7925,6 +7925,75 @@ static void apple_sleep_test_ane0_hold_failed(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->ane0.genpd.power_on(&t->ane0.genpd), -ENODEV);
 }
 
+static void apple_sleep_test_t8142_radio_cg(struct kunit *test)
+{
+	struct apple_sleep *s;
+	u32 *port, *lane;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	port = kunit_kcalloc(test, 0x900 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	lane = kunit_kcalloc(test, 1, sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	KUNIT_ASSERT_NOT_NULL(test, lane);
+
+	s->radio_port = (void __iomem *)port;
+	s->radio_lane = (void __iomem *)lane;
+
+	/* 1. Both APPCLK and REFCLK gating active before sleep: both restored. */
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001;
+	*lane = 0x23000663 | RADIO_LANE_CGEN;
+	sleep_radio_save_cg(s);
+	KUNIT_EXPECT_TRUE(test, s->radio_appclk_cg);
+	KUNIT_EXPECT_TRUE(test, s->radio_lane_cgen);
+
+	/* Simulate apple_sleep_radio_train() leaving CGDIS set and CGEN clear. */
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001 | RADIO_PORT_APPCLK_CGDIS;
+	*lane = 0x2300066f;
+	sleep_radio_restore_cg(s);
+	KUNIT_EXPECT_EQ(test, port[RADIO_PORT_APPCLK / sizeof(u32)], 0x00100001U);
+	KUNIT_EXPECT_EQ(test, *lane, 0x2300066fU | RADIO_LANE_CGEN);
+
+	/* 2. Neither active before sleep: restore leaves both disabled. */
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001 | RADIO_PORT_APPCLK_CGDIS;
+	*lane = 0x2300066f;
+	sleep_radio_save_cg(s);
+	KUNIT_EXPECT_FALSE(test, s->radio_appclk_cg);
+	KUNIT_EXPECT_FALSE(test, s->radio_lane_cgen);
+
+	sleep_radio_restore_cg(s);
+	KUNIT_EXPECT_EQ(test, port[RADIO_PORT_APPCLK / sizeof(u32)],
+			0x00100001U | RADIO_PORT_APPCLK_CGDIS);
+	KUNIT_EXPECT_EQ(test, *lane, 0x2300066fU);
+
+	/* 3. Only APPCLK gating active: REFCLK gating stays disabled. */
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001;
+	*lane = 0x2300066f;
+	sleep_radio_save_cg(s);
+	KUNIT_EXPECT_TRUE(test, s->radio_appclk_cg);
+	KUNIT_EXPECT_FALSE(test, s->radio_lane_cgen);
+
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001 | RADIO_PORT_APPCLK_CGDIS;
+	*lane = 0x2300066f;
+	sleep_radio_restore_cg(s);
+	KUNIT_EXPECT_EQ(test, port[RADIO_PORT_APPCLK / sizeof(u32)], 0x00100001U);
+	KUNIT_EXPECT_EQ(test, *lane, 0x2300066fU);
+
+	/* 4. Only REFCLK gating active: APPCLK_CGDIS stays set. */
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001 | RADIO_PORT_APPCLK_CGDIS;
+	*lane = 0x23000663 | RADIO_LANE_CGEN;
+	sleep_radio_save_cg(s);
+	KUNIT_EXPECT_FALSE(test, s->radio_appclk_cg);
+	KUNIT_EXPECT_TRUE(test, s->radio_lane_cgen);
+
+	port[RADIO_PORT_APPCLK / sizeof(u32)] = 0x00100001 | RADIO_PORT_APPCLK_CGDIS;
+	*lane = 0x2300066f;
+	sleep_radio_restore_cg(s);
+	KUNIT_EXPECT_EQ(test, port[RADIO_PORT_APPCLK / sizeof(u32)],
+			0x00100001U | RADIO_PORT_APPCLK_CGDIS);
+	KUNIT_EXPECT_EQ(test, *lane, 0x2300066fU | RADIO_LANE_CGEN);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_state),
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
@@ -8068,6 +8137,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t8142_alarm_params),
 	KUNIT_CASE(apple_sleep_test_t8103_pmu_xfer),
 	KUNIT_CASE(apple_sleep_test_t8103_event_alarm),
+	KUNIT_CASE(apple_sleep_test_t8142_radio_cg),
 	{}
 };
 
