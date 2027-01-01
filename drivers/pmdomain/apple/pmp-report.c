@@ -2440,6 +2440,14 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t602x = {
 	.dvfs_count = 0x30,
 	.floor_ordered_slots = true,
 	.floor_all_clients = true,
+	/*
+	 * This PMP is idled in suspend_late, before the last checks that can
+	 * refuse the sleep, and only a real sleep restarts it. Without the
+	 * panel's request (report@d), its DCP crashed when it was restarted
+	 * after a refused sleep (J416s, firmware 13.5), and the panel stayed
+	 * black until a reboot.
+	 */
+	.sleep_keep = BIT_ULL(13),
 };
 
 /*
