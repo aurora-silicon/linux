@@ -243,7 +243,7 @@ static bool dcp_is_t8132_ext(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_typec_sessionless(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_sink_metadata(struct apple_dcp *d) { (void)d; return false; }
 static void dcp_desktop_metadata_new_sink(struct apple_dcp *d) { (void)d; }
-static void dcp_mode_invalidate(void *s) { (void)s; }
+static void dcp_mode_disconnect(void *s, bool *connected) { (void)s; *connected = false; }
 static void dcp_firmware_metadata_connection(struct apple_dcp *d, u64 g, bool on)
 { (void)d; (void)g; (void)on; }
 static void iomfb_m4_ext_relink_lost(struct apple_dcp *d) { (void)d; }

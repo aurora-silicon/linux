@@ -1487,11 +1487,11 @@ static int dcp_tunnel_set_rate(struct apple_dcp *d,void *phy,...) {
     unit = unit.replace('assert(current(&d,&d.modes[0]));cleanup();runs++;', 'assert(current(&d,&d.modes[0]));assert(hardware_rate==8100 && hardware_lanes==2 && phy_calls==2);cleanup();runs++;')
     unit = unit.replace('struct apple_dcp {', '''struct apple_dcp {
     struct { bool lock,presentation_paused; } iomfb;
-    struct { bool valid,changing; } mode_state;
+    struct { bool valid,changing,crtc_on; } mode_state;
     struct work_struct external_stop_work,vblank_wq;
     bool external_physically_absent,main_display,typec_crtc_off,external_cable,external_error,external_power_attempted,external_stopped;
     bool external_hotplug_pending,external_hotplug_connected,typec_poweron_hpd;
-    bool ext_relinking,ext_plug_wait,hdmi_crtc_off,desktop_external,ext272_pipe_off;
+    bool ext_relinking,ext_plug_wait,desktop_external,ext272_pipe_off;
     u64 external_stop_generation,external_rx_generation,external_crtc_generation;
     unsigned swap_watchdog_retrains;int typec_iomfb_hpd_ready,typec_display_ready;''')
     stubs = r'''
@@ -1505,13 +1505,10 @@ static bool dcp_typec_relink(struct apple_dcp *d) { (void)d;return false; }
 /* Type-C firmware hotplug counting is outside this HPD rate-proof fixture. */
 static void dcp_typec_fw_hotplug(struct apple_dcp *d,bool connected) { (void)d;(void)connected; }
 static void dcp_boot_scanout_fw_hotplug(struct apple_dcp *d,bool connected) { (void)d;(void)connected; }
-/* No built-in HDMI port: no power-up blink holds an unplug. */
+/* No built-in HDMI port: no unplug is held. */
 static bool dcp_hdmi_hold_unplug(struct apple_dcp *d) { (void)d;return false; }
-static bool dcp_hdmi_replugged(struct apple_dcp *d) { (void)d;return false; }
+static void dcp_hdmi_replugged(struct apple_dcp *d) { (void)d; }
 static void av_service_unplug(struct apple_dcp *d) { (void)d; }
-/* The fixed-HDMI standby hold (hdmi_crtc_off) is never armed on this Type-C display. */
-#define queue_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
-#define cancel_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
 /* No T6040 sleep link work runs in this H17P scenario. */
 static void dcp_ext_plug_done(struct apple_dcp *d,bool plug) { (void)d;(void)plug;assert(!"T6040 sleep link work in an H17P scenario"); }
 '''

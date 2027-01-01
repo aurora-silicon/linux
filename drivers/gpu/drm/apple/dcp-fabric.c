@@ -539,6 +539,8 @@ static int dcp_typec_route_take(struct apple_dcp_typec_route *route,
 		iomfb_m4_ext_idle_release(dcp);
 		return ret;
 	}
+	/* Before anything below reaches the Type-C display. */
+	dcp_hdmi_leave_pipeline(dcp);
 
 	if (dcp->fixed_route_selected) {
 		ret = mux_control_deselect(dcp->fixed_xbar);
@@ -625,8 +627,6 @@ static int dcp_typec_route_take(struct apple_dcp_typec_route *route,
 		return ret;
 	}
 
-	/* Nothing held for the HDMI display may reach the Type-C sink. */
-	dcp_hdmi_drop_hold(dcp, "a Type-C display takes the pipeline");
 	dcp_modes_begin_attachment(dcp);
 	apple_connector_edid_set_live(dcp->connector, false);
 	dcp->phy = route->phy;

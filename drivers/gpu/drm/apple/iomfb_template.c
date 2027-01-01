@@ -3859,7 +3859,6 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	struct apple_connector *connector = dcp->connector;
 	/* sampled before complete_all() lets dcp_poweron() clear it */
 	bool poweron_hpd = READ_ONCE(dcp->typec_poweron_hpd);
-	bool hdmi_replug = false;
 	unsigned int action;
 
 	/* DCP issues hotplug_gated callbacks after SetPowerState() calls on
@@ -3891,25 +3890,14 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		return;
 	}
 	/*
-	 * The fixed HDMI output with its CRTC off: the display goes to standby, and some drop
-	 * HPD for about a second as they do. Reported, that unplug and the replug after it make
-	 * the desktop light the returning display, which then turns it off again, over and over.
-	 * Keep the connector as it is; dcp_poweron() connects the link again, and HPD still low
-	 * after DCP_HDMI_OFF_UNPLUG_MS is reported as the unplug (dcp_hdmi_off_unplug_work()).
-	 * A repeated unplug callback keeps the first one's deadline, so a display that keeps
-	 * reporting the unplug cannot postpone it; HPD coming back ends that hold, and the next
-	 * unplug starts its own.
+	 * The fixed HDMI output with its CRTC off, and a display in standby: ahead of
+	 * everything below, which is for a display that is in use.
 	 */
-	if (!(*connected) && READ_ONCE(dcp->hdmi_crtc_off)) {
+	if (!(*connected) && !READ_ONCE(dcp->mode_state.crtc_on) && dcp_hdmi_hold_unplug(dcp)) {
 		dev_dbg(dcp->dev, "cb_hotplug() holding unplug of powered-off HDMI output\n");
-		dcp_mode_invalidate(&dcp->mode_state);
 		schedule_work(&dcp->vblank_wq);
-		queue_delayed_work(system_dfl_wq, &dcp->hdmi_off_unplug_wq,
-				   msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS));
 		return;
 	}
-	if (*connected && READ_ONCE(dcp->hdmi_crtc_off))
-		cancel_delayed_work(&dcp->hdmi_off_unplug_wq);
 	/* The firmware shuts a desktop external pipe down with its display. */
 	if (!(*connected) && !dcp->main_display &&
 	    dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->desktop_external)
@@ -3933,18 +3921,13 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
-	/*
-	 * DCP lost the fixed HDMI display after its converter's power-up HPD
-	 * blink: report the unplug only if HPD stays low, see struct
-	 * dcp_hdmi_blink. Its replug then retrains the mode.
-	 */
+	/* DCP lost the fixed HDMI display after its converter's power-up HPD blink. */
 	if (!(*connected) && dcp_hdmi_hold_unplug(dcp)) {
-		dcp_mode_invalidate(&dcp->mode_state);
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
 	if (*connected)
-		hdmi_replug = dcp_hdmi_replugged(dcp);
+		dcp_hdmi_replugged(dcp);
 	/* The firmware acted on a display change (dcp_typec_fw_display()). */
 	dcp_typec_fw_hotplug(dcp, !!(*connected));
 	if (dcp_is_typec_output(dcp) && *connected && dcp->nr_modes)
@@ -3983,9 +3966,6 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		dcp->swap_watchdog_retrains = 0;
 		action |= DCP_HOTPLUG_NOTIFY;
 	}
-	/* The connector stayed connected through the held unplug. */
-	if (hdmi_replug)
-		action |= DCP_HOTPLUG_NOTIFY;
 	dcp_handle_hotplug_actions(dcp, action);
 	/* Fresh modes and positive firmware HPD, not lane-count negotiation,
 	 * make IOMFB ready for the resume modeset. */

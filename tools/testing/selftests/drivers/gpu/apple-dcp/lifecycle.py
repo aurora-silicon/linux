@@ -1152,14 +1152,13 @@ struct apple_dcp {
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output, usb4_output;
  bool typec_cable_connected, typec_crtc_off, external_native, ext_relinking;
  bool t6041_dpms, dcp_13_5_dpms, dpms_stop_ok, t6041_ext_idle, typec_follow_retiring;
- /* The fixed-HDMI standby hold; these Type-C cases never take it. */
- bool hdmi_off_ready, hdmi_crtc_off;
- int hdmi_off_lock;
  void *active_typec_route;
  u64 external_crtc_generation, typec_unplugs, crtc_unplugs;
 };
 struct platform_device { struct apple_dcp *data; };
 static struct apple_dcp *platform_get_drvdata(struct platform_device *p) { return p->data; }
+/* No built-in HDMI port in these Type-C cases. */
+static void dcp_hdmi_set_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on; }
 static int poweroffs, dpms_offs, hpd_drops, disconnects, retries, av_disconnects;
 static void cancel_delayed_work_sync(struct delayed_work *w) { w->pending = false; }
 static void cancel_delayed_work(struct delayed_work *w) { w->pending = false; }

@@ -22,9 +22,8 @@
  *    the rate those modes use, because not every request of the converter
  *    shows up as a pulse on the GPIO.
  *
- * It also holds the unplug the firmware reports after the converter's HPD
- * blinked as it powered up, while HPD is high again (see struct
- * dcp_hdmi_blink): that display never went away.
+ * It also holds the unplugs the firmware reports for a display that is still
+ * attached (see dcp_hdmi_hold_unplug()).
  *
  * Every coprocessor with a fixed HDMI-A connector and an HDMI HPD GPIO in
  * its DT node uses this: IRQ_HPD is DisplayPort protocol, and the converter
@@ -40,6 +39,9 @@
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
+#include <linux/limits.h>
+#include <linux/lockdep.h>
+#include <linux/minmax.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -61,10 +63,87 @@
 /* ... at this period. */
 #define DCP_HDMI_SERVICE_PERIOD_MS	100
 
+/* How long HPD of a powered-off HDMI display has to stay low before that is an unplug. */
+#define DCP_HDMI_OFF_UNPLUG_MS		3000
+
 /* DPTX remote port call: the sink raised an IRQ_HPD service request. */
 #define DPTX_GROUP_HOTPLUG		8
 #define DPTX_CMD_SINK_IRQ		9
 #define DPTX_SINK_IRQ_PAD		16
+
+/*
+ * How long an unplug is held (dcp_hdmi_hold_unplug()) if no plug ends that. The
+ * display is gone
+ *
+ * - with its CRTC off, once HPD stayed low for DCP_HDMI_OFF_UNPLUG_MS. High HPD is a
+ *   display in standby, for as long as that lasts;
+ * - with its CRTC on, once HPD stayed low for DCP_HDMI_HPD_DEBOUNCE_MS, or if the
+ *   plug does not come for DCP_HDMI_HOLD_MS.
+ *
+ * As the converter gets its power, it blinks HPD and the firmware's plug is to
+ * follow. Both have DCP_HDMI_HOLD_MS from then on, and HPD tells nothing before.
+ *
+ * A look at HPD tells its level at that moment only. It stayed low if every look since
+ * found it low and no edge came in between: an edge starts that time again.
+ *
+ * The caller serializes these with the HDMI port's unplug_lock; times are jiffies.
+ */
+struct dcp_hdmi_wait {
+	bool low;			/* HPD is low, since low_since */
+	unsigned long low_since;
+	unsigned long hpd_tells;	/* HPD tells nothing before this */
+	unsigned long end;		/* with the CRTC on, the plug is overdue */
+};
+
+/* dcp_hdmi_wait_left(): only an event changes anything. */
+#define DCP_HDMI_WAIT_EVENT	ULONG_MAX
+
+/* An unplug gets held, @now. */
+static void dcp_hdmi_wait_begin(struct dcp_hdmi_wait *w, unsigned long now)
+{
+	w->low = false;
+	w->end = now + msecs_to_jiffies(DCP_HDMI_HOLD_MS);
+}
+
+/* The converter gets its power, @now. An unplug may be held already, or only later. */
+static void dcp_hdmi_wait_powered(struct dcp_hdmi_wait *w, unsigned long now)
+{
+	dcp_hdmi_wait_begin(w, now);
+	w->hpd_tells = w->end;
+}
+
+static void dcp_hdmi_wait_edge(struct dcp_hdmi_wait *w)
+{
+	w->low = false;
+}
+
+/*
+ * For how long the unplug is still held @now, with HPD just read as @hpd: 0 if the
+ * display is gone. A failed read (negative) does not find HPD low, and is repeated soon.
+ */
+static unsigned long dcp_hdmi_wait_left(struct dcp_hdmi_wait *w, bool crtc_on, int hpd,
+					unsigned long now)
+{
+	unsigned long debounce = msecs_to_jiffies(DCP_HDMI_HPD_DEBOUNCE_MS);
+	unsigned long gone = w->end;
+
+	if (!w->low)
+		w->low_since = now;
+	w->low = !hpd;
+	if (w->low) {
+		gone = w->low_since + (crtc_on ? debounce :
+				       msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS));
+		if (time_before(gone, w->hpd_tells))
+			gone = w->hpd_tells;
+		if (crtc_on && time_after(gone, w->end))
+			gone = w->end;
+	} else if (!crtc_on) {
+		return hpd < 0 ? debounce : DCP_HDMI_WAIT_EVENT;
+	}
+	if (!time_before(now, gone))
+		return 0;
+	return hpd < 0 ? min(gone - now, debounce) : gone - now;
+}
 
 struct dcp_hdmi {
 	struct apple_dcp *dcp;
@@ -98,9 +177,25 @@ struct dcp_hdmi {
 	bool announced;
 	/* Under lock. */
 	struct dcp_hdmi_blink blink;
-	/* Orders a held unplug's report against the firmware's replug. */
+	/*
+	 * Held as an unplug gets held, goes on or ends (struct dcp_mode_state), with
+	 * what belongs to it: what the CRTC and the pipeline do as it is taken, and all
+	 * of its report before the firmware's next plug. Only a disconnect ends the
+	 * hold without it. Taken in the firmware's callback, so nobody may wait for
+	 * the firmware with it.
+	 */
 	struct mutex unplug_lock;
 	struct delayed_work unplug_work;
+	/* Under unplug_lock, as are bound and known. */
+	struct dcp_hdmi_wait wait;
+	/* The DRM device is there, and an unplug can be reported. */
+	bool bound;
+	/*
+	 * The firmware has plugged a display in since the driver's start, or one was lit.
+	 * Until then the connector shows what the loader left: its modes, and no EDID. The
+	 * start releases that display, and the unplug that follows is no standby.
+	 */
+	bool known;
 };
 
 /*
@@ -313,6 +408,14 @@ bool dcp_hdmi_hpd_edge(struct apple_dcp *dcp)
 	}
 }
 
+/* What decides about a held unplug has changed: dcp_hdmi_unplug_work() looks at it. */
+static void dcp_hdmi_look(struct dcp_hdmi *hdmi)
+{
+	lockdep_assert_held(&hdmi->unplug_lock);
+	if (READ_ONCE(hdmi->dcp->mode_state.unplug_held))
+		mod_delayed_work(system_freezable_wq, &hdmi->unplug_work, 0);
+}
+
 void dcp_hdmi_powered_on(struct apple_dcp *dcp)
 {
 	struct dcp_hdmi *hdmi = dcp->hdmi;
@@ -323,51 +426,64 @@ void dcp_hdmi_powered_on(struct apple_dcp *dcp)
 		dcp_hdmi_blink_poweron(&hdmi->blink, jiffies);
 }
 
-/* From the threaded HPD handler: HPD fell, or rose and held (@debounced). */
+/* From the threaded HPD handler: HPD fell or rose, or it rose and held (@debounced). */
 void dcp_hdmi_hpd_observed(struct apple_dcp *dcp, bool high, bool debounced)
 {
 	struct dcp_hdmi *hdmi = dcp->hdmi;
 
-	if (!hdmi || (high && !debounced))
+	if (!hdmi)
 		return;
-	scoped_guard(raw_spinlock_irqsave, &hdmi->lock)
-		dcp_hdmi_blink_hpd(&hdmi->blink, high, jiffies);
+	if (!high || debounced) {
+		scoped_guard(raw_spinlock_irqsave, &hdmi->lock)
+			dcp_hdmi_blink_hpd(&hdmi->blink, high, jiffies);
+	}
+
+	guard(mutex)(&hdmi->unplug_lock);
+	dcp_hdmi_wait_edge(&hdmi->wait);
+	dcp_hdmi_look(hdmi);
 }
 
 /*
- * What the DCP drives now: its fixed HDMI connector, on its attachment
- * generation, or no HDMI display (sink NULL) while the HDMI display yields
- * or a Type-C display has the pipeline.
+ * The connector of the HDMI display that the DCP drives, or NULL if the display
+ * yields its pipeline or a Type-C display has it.
  */
-static void dcp_hdmi_attachment(struct apple_dcp *dcp,
-				struct dcp_hdmi_attachment *cur)
+static struct apple_connector *dcp_hdmi_connector(struct apple_dcp *dcp)
 {
 	struct apple_connector *connector = READ_ONCE(dcp->connector);
 
-	*cur = (struct dcp_hdmi_attachment){};
 	if (READ_ONCE(dcp->active_typec_route) || READ_ONCE(dcp->hdmi_yielded) ||
-	    !connector || connector != dcp->fixed_connector)
-		return;
-	scoped_guard(mutex, &dcp->modes_lock)
-		cur->generation = dcp->modes_generation;
-	cur->sink = connector;
+	    connector != dcp->fixed_connector)
+		return NULL;
+	return connector;
 }
 
 /*
- * The firmware's unplug of @connector, as dcpep_cb_hotplug() reports it:
- * the display's mode goes, its connector does, and DRM hears of it.
+ * The display of a held unplug is gone. It still has its pipeline (dcp_hdmi_leave_pipeline()).
+ * Who waits for its plug after a sleep hears of it first, as DRM then turns the CRTC off.
  */
-static void dcp_hdmi_report_unplug(struct apple_dcp *dcp,
-				   struct apple_connector *connector)
+static void dcp_hdmi_report_unplug(struct apple_dcp *dcp, int hpd)
 {
+	struct apple_connector *connector = dcp->fixed_connector;
 	unsigned int action;
 
+	dcp_ext_plug_done(dcp, false);
+	if (!READ_ONCE(dcp->mode_state.crtc_on)) {
+		dev_info(dcp->dev, "HDMI display unplugged while its CRTC was off\n");
+		disconnected_hpd_event(connector);
+		return;
+	}
+
+	/* As dcpep_cb_hotplug() reports the firmware's unplug. */
+	dev_info(dcp->dev, "HDMI: reporting the held unplug (HPD %s)\n",
+		 hpd > 0 ? "high, no replug" : "low");
 	WRITE_ONCE(dcp->ext_backlight, false);
 	av_service_unplug(dcp);
 	dcp_firmware_metadata_hotplug(dcp, false);
 	apple_connector_edid_set_live(connector, false);
 	action = dcp_mode_hotplug(&dcp->mode_state, false, &connector->connected);
-	dcp_handle_hotplug_actions(dcp, action);
+	dcp_handle_hotplug_actions(dcp, action & ~DCP_HOTPLUG_NOTIFY);
+	if (action & DCP_HOTPLUG_NOTIFY)
+		dcp_queue_hotplug(connector);
 }
 
 static void dcp_hdmi_unplug_work(struct work_struct *work)
@@ -375,110 +491,194 @@ static void dcp_hdmi_unplug_work(struct work_struct *work)
 	struct dcp_hdmi *hdmi = container_of(to_delayed_work(work),
 					     struct dcp_hdmi, unplug_work);
 	struct apple_dcp *dcp = hdmi->dcp;
-	enum dcp_hdmi_blink_action action;
-	struct dcp_hdmi_attachment cur;
-	int level;
+	unsigned long left;
+	int hpd;
 
 	guard(mutex)(&hdmi->unplug_lock);
-	dcp_hdmi_attachment(dcp, &cur);
-	level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-	scoped_guard(raw_spinlock_irqsave, &hdmi->lock)
-		action = dcp_hdmi_blink_check(&hdmi->blink, level, jiffies, &cur);
-
-	switch (action) {
-	case DCP_HDMI_BLINK_WAIT:
-		mod_delayed_work(system_freezable_wq, &hdmi->unplug_work,
-				 msecs_to_jiffies(DCP_HDMI_HPD_DEBOUNCE_MS));
-		break;
-	case DCP_HDMI_BLINK_REPORT:
-		dev_info(dcp->dev, "HDMI: reporting the held unplug (HPD %s)\n",
-			 level > 0 ? "high, no replug" : "low");
-		/* Still the attachment the unplug was held for. */
-		dcp_hdmi_report_unplug(dcp, cur.sink);
-		break;
-	case DCP_HDMI_BLINK_NONE:
-		break;
-	}
+	/* A disconnect ends a hold without unplug_lock. */
+	if (!READ_ONCE(dcp->mode_state.unplug_held) ||
+	    !READ_ONCE(dcp->fixed_connector->connected))
+		return;
+	hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+	left = dcp_hdmi_wait_left(&hdmi->wait, READ_ONCE(dcp->mode_state.crtc_on), hpd,
+				  jiffies);
+	if (!left)
+		dcp_hdmi_report_unplug(dcp, hpd);
+	else if (left != DCP_HDMI_WAIT_EVENT)
+		mod_delayed_work(system_freezable_wq, &hdmi->unplug_work, left);
 }
 
 /*
- * From dcpep_cb_hotplug(), for an unplug of the fixed HDMI display. True:
- * the unplug is held, the caller only lets the display's mode go.
+ * Hold an unplug of @connector's display. One that is held already goes on with its
+ * times: a display that repeats it puts nothing off. Who waits for the loader's picture
+ * to go hears of every unplug (dcp_boot_scanout_fw_hotplug()).
+ */
+static bool dcp_hdmi_hold(struct dcp_hdmi *hdmi, struct apple_connector *connector)
+{
+	struct dcp_mode_state *state = &hdmi->dcp->mode_state;
+	bool again = READ_ONCE(state->unplug_held);
+
+	lockdep_assert_held(&hdmi->unplug_lock);
+	if (!hdmi->bound || !dcp_mode_hold_unplug(state, &connector->connected))
+		return false;
+	if (!again)
+		dcp_hdmi_wait_begin(&hdmi->wait, jiffies);
+	dcp_hdmi_look(hdmi);
+	dcp_boot_scanout_fw_hotplug(hdmi->dcp, false);
+	return true;
+}
+
+/* The converter gets its power, and the firmware's plug is to follow. */
+static void dcp_hdmi_await_plug(struct dcp_hdmi *hdmi)
+{
+	lockdep_assert_held(&hdmi->unplug_lock);
+	dcp_hdmi_wait_powered(&hdmi->wait, jiffies);
+	dcp_hdmi_look(hdmi);
+}
+
+/*
+ * From dcpep_cb_hotplug(), for an unplug. True: it is held, and the caller leaves
+ * it at that. The firmware reports an HDMI display unplugged that is still
+ * attached, and plugs it in again later:
+ *
+ * - while its CRTC is off, once the display is known. Left without a signal it goes
+ *   to standby, and some drop HPD for about a second as they do. Reported, that
+ *   unplug and the plug after it make the desktop light the returning display, which
+ *   then turns it off again, over and over;
+ * - after the converter's power-up blink (struct dcp_hdmi_blink).
+ *
+ * The connector stays connected then, and only the mode goes. The firmware's plug
+ * ends that. struct dcp_hdmi_wait tells when the display is gone after all.
  */
 bool dcp_hdmi_hold_unplug(struct apple_dcp *dcp)
 {
 	struct dcp_hdmi *hdmi = dcp->hdmi;
-	struct dcp_hdmi_attachment cur;
-	bool held, again;
+	struct apple_connector *connector;
+	bool blinked;
 
 	if (!hdmi)
 		return false;
 
 	guard(mutex)(&hdmi->unplug_lock);
-	/* A Type-C display that borrowed this pipeline has its own HPD. */
-	dcp_hdmi_attachment(dcp, &cur);
-	if (cur.sink && !READ_ONCE(cur.sink->connected))
-		cur.sink = NULL;
-	scoped_guard(raw_spinlock_irqsave, &hdmi->lock) {
-		again = hdmi->blink.held;
-		held = dcp_hdmi_blink_unplug(&hdmi->blink, jiffies, &cur);
-		again &= held;
-	}
-	if (held && !again) {
-		dev_info(dcp->dev, "HDMI: DCP dropped the display after its converter's power-up HPD blink, holding the unplug\n");
-		mod_delayed_work(system_freezable_wq, &hdmi->unplug_work,
-				 msecs_to_jiffies(DCP_HDMI_HPD_DEBOUNCE_MS));
-	}
-	return held;
-}
-
-/*
- * From dcpep_cb_hotplug(), for a plug. True: it ends a held unplug of the
- * same attachment, so the display's connector never left and the caller
- * must retrain its mode.
- */
-bool dcp_hdmi_replugged(struct apple_dcp *dcp)
-{
-	struct dcp_hdmi *hdmi = dcp->hdmi;
-	struct dcp_hdmi_attachment cur;
-	bool held;
-
-	if (!hdmi)
+	connector = dcp_hdmi_connector(dcp);
+	if (!connector || !READ_ONCE(connector->connected))
 		return false;
+	if (READ_ONCE(dcp->mode_state.unplug_held) ||
+	    (!READ_ONCE(dcp->mode_state.crtc_on) && hdmi->known))
+		return dcp_hdmi_hold(hdmi, connector);
 
-	guard(mutex)(&hdmi->unplug_lock);
-	dcp_hdmi_attachment(dcp, &cur);
 	scoped_guard(raw_spinlock_irqsave, &hdmi->lock)
-		held = dcp_hdmi_blink_replug(&hdmi->blink, &cur);
-	if (held) {
-		cancel_delayed_work(&hdmi->unplug_work);
-		dev_info(dcp->dev, "HDMI: DCP plugged the display again, its unplug is dropped\n");
-	}
-	return held;
+		blinked = dcp_hdmi_blink_unplug(&hdmi->blink, jiffies);
+	if (!blinked || !dcp_hdmi_hold(hdmi, connector))
+		return false;
+	dev_info(dcp->dev, "HDMI: DCP dropped the display after its converter's power-up HPD blink, holding the unplug\n");
+	return true;
 }
 
 /*
- * The DCP leaves its HDMI attachment (@why): the HDMI display yields, or a
- * Type-C display or any other attachment takes the pipeline. A held unplug
- * is dropped without a report, as the yield reports the HDMI display gone
- * itself; nothing of it may reach the next sink.
+ * From dcpep_cb_hotplug(), for a plug: it ends a held unplug. Once this returns, that
+ * can no longer be reported on top of the plug.
  */
-void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why)
+void dcp_hdmi_replugged(struct apple_dcp *dcp)
 {
 	struct dcp_hdmi *hdmi = dcp->hdmi;
-	bool held;
 
-	/* The unplug held for a powered-off HDMI output (dcpep_cb_hotplug()) ends too. */
-	dcp_hdmi_off_hold_end(dcp);
+	if (!hdmi)
+		return;
+
+	guard(mutex)(&hdmi->unplug_lock);
+	hdmi->known = true;
+	if (!dcp_mode_end_hold(&dcp->mode_state))
+		return;
+	cancel_delayed_work(&hdmi->unplug_work);
+	if (READ_ONCE(dcp->mode_state.crtc_on))
+		dev_info(dcp->dev, "HDMI: DCP plugged the display again, its unplug is dropped\n");
+}
+
+/*
+ * From dcp_poweron() and dcp_crtc_poweroff(), also if they do nothing else because the
+ * link is still set up after a sleep. What tells that the display of a held unplug is
+ * gone changes with its CRTC: as that comes on, the link does as well, and as it goes
+ * off, the display goes to standby.
+ *
+ * Only a change counts. A pipe that is powered on again while its CRTC is on, and a link
+ * that is requested again, put nothing off: the wait for the plug has to end.
+ */
+void dcp_hdmi_set_crtc(struct apple_dcp *dcp, bool on)
+{
+	struct dcp_hdmi *hdmi = dcp->hdmi;
+
+	if (!hdmi)
+		return;
+
+	guard(mutex)(&hdmi->unplug_lock);
+	if (on)
+		hdmi->known = true;
+	if (!dcp_mode_set_crtc(&dcp->mode_state, on))
+		return;
+	if (on)
+		dcp_hdmi_await_plug(hdmi);
+	else
+		dcp_hdmi_look(hdmi);
+}
+
+/*
+ * A Type-C display takes the pipeline. The HDMI display's link is released, so no plug
+ * can connect it again: this is the last that is reported of it, before the pipeline
+ * belongs to the other display. Without a connected connector, no unplug is held either.
+ */
+void dcp_hdmi_leave_pipeline(struct apple_dcp *dcp)
+{
+	struct apple_connector *connector = dcp->fixed_connector;
+	struct dcp_hdmi *hdmi = dcp->hdmi;
+
 	if (!hdmi)
 		return;
 
 	guard(mutex)(&hdmi->unplug_lock);
 	scoped_guard(raw_spinlock_irqsave, &hdmi->lock)
-		held = dcp_hdmi_blink_drop(&hdmi->blink);
+		dcp_hdmi_blink_reset(&hdmi->blink);
 	cancel_delayed_work(&hdmi->unplug_work);
-	if (held)
-		dev_info(dcp->dev, "HDMI: held unplug dropped, %s\n", why);
+	if (connector && READ_ONCE(connector->connected)) {
+		dev_info(dcp->dev, "HDMI display disconnected: a Type-C display takes its pipeline\n");
+		disconnected_hpd_event(connector);
+	}
+}
+
+/* A held unplug is about to be looked at, and may still need the DCP. */
+bool dcp_hdmi_unplug_pending(struct apple_dcp *dcp)
+{
+	return dcp->hdmi && work_busy(&dcp->hdmi->unplug_work.work);
+}
+
+/* The DRM device is there: unplugs may be held for it, to be reported later. */
+void dcp_hdmi_bind(struct apple_dcp *dcp)
+{
+	struct dcp_hdmi *hdmi = dcp->hdmi;
+
+	if (!hdmi)
+		return;
+	guard(mutex)(&hdmi->unplug_lock);
+	hdmi->bound = true;
+	hdmi->known = false;
+}
+
+/*
+ * The DRM device goes, and its connectors with it. The firmware's callbacks still
+ * arrive until RTKit is released, but no unplug is held from here on. So nothing queues
+ * unplug_work any more, and once this returns, it does not run either.
+ */
+void dcp_hdmi_unbind(struct apple_dcp *dcp)
+{
+	struct dcp_hdmi *hdmi = dcp->hdmi;
+
+	if (!hdmi)
+		return;
+	scoped_guard(mutex, &hdmi->unplug_lock) {
+		hdmi->bound = false;
+		dcp_mode_drop_hold(&dcp->mode_state);
+	}
+	cancel_delayed_work_sync(&hdmi->unplug_work);
 }
 
 /* From DPTX DidChangeLinkConfiguration, with the rate that is now set. */
@@ -524,6 +724,13 @@ void dcp_hdmi_enable(struct apple_dcp *dcp)
 		hdmi->thread_woken = false;
 		hdmi->enabled = true;
 	}
+
+	/*
+	 * The CRTC stayed off through a sleep. The converter and the display come back
+	 * only now, so HPD does not tell yet whether the display is still there.
+	 */
+	guard(mutex)(&hdmi->unplug_lock);
+	dcp_hdmi_await_plug(hdmi);
 }
 
 /* Returns with no request in flight; later edges queue nothing. */
@@ -549,7 +756,7 @@ void dcp_hdmi_disable(struct apple_dcp *dcp)
 	if (wait_irq && dcp->hdmi_hpd_irq > 0)
 		synchronize_irq(dcp->hdmi_hpd_irq);
 	disable_delayed_work_sync(&hdmi->work);
-	/* An unplug still held stays unreported: the connector keeps its state. */
+	/* HPD tells nothing in a sleep. A held unplug stays held: dcp_hdmi_enable() goes on. */
 	disable_delayed_work_sync(&hdmi->unplug_work);
 	scoped_guard(raw_spinlock_irqsave, &hdmi->lock)
 		dcp_hdmi_blink_reset(&hdmi->blink);
@@ -611,3 +818,7 @@ int dcp_hdmi_init(struct apple_dcp *dcp)
 		dev_info(dcp->dev, "HDMI: HPD GPIO can sleep, converter requests are polled only\n");
 	return 0;
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) && IS_ENABLED(CONFIG_GPIOLIB)
+#include "dcp-hdmi-test.c"
+#endif
