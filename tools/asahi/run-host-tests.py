@@ -1087,6 +1087,26 @@ ASAHI_TESTS = {
     'dcp-sleep-phy-hold-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-route', 'no-own-phy', 'class-device', 'no-err-check'), []),
     # An HDMI display kept through a sleep but unplugged during it is released on resume.
+    'dcp-hdmi-held-unplug-tests.py': [([], PASS)]
+        + mutations('--mutation', ('hold-outside-lock', 'plug-outside-lock', 'crtc-outside-lock',
+                                     'look-outside-lock', 'start-is-standby', 'plug-leaves-unknown',
+                                     'lit-leaves-unknown', 'loaders-picture-stays', 'low-needs-no-time',
+                                     'standby-as-short-as-lit',
+                                     'standby-as-lit', 'edge-ignored', 'low-from-before', 'unknown-is-low',
+                                     'unknown-is-not-looked-at-again', 'no-look-after-edge', 'hpd-tells-at-once',
+                                     'low-outlasts-end', 'power-on-gives-no-time', 'power-on-starts-anew',
+                                     'repeated-unplug-starts-anew', 'sleep-gives-no-time', 'restart-gives-no-time',
+                                     'on-known-too-late', 'off-known-too-late', 'power-on-gives-up',
+                                     'plug-keeps-hold', 'disconnect-keeps-hold', 'link-work-waits-on',
+                                     'lost-link-not-held', 'link-work-holds-nothing',
+                                     'leave-after-the-take', 'leave-before-the-link', 'leave-without-report',
+                                     'connects-meanwhile', 'connects-after-the-release', 'connects-never-again',
+                                     'ends-a-larger-move', 'power-off-asks-nothing', 'power-off-asks-for-the-move',
+                                     'power-off-asks-for-the-route', 'power-off-outside-lock', 'offered-once',
+                                     'plug-outlives-disconnect',
+                                     'unbind-leaves-work', 'unbind-does-not-wait', 'unbind-goes-on-holding',
+                                     'connector-only', 'hold-only', 'asks-one-by-one', 'begin-ignores-hold',
+                                     'plug-stays-silent'), []),
     'dcp-hdmi-sleep-release-tests.py': [([], PASS)]
         + mutations('--mutation', ('ignore-route', 'ignore-connected', 'no-mark-on-error', 'no-release-on-refusal',
                                      'no-fabric-lock', 'no-reconnect', 'no-reinit',
