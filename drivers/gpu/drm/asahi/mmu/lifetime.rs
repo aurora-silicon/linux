@@ -292,6 +292,41 @@ impl VmLifetime {
         self.no_reclaim.load(Ordering::Acquire)
     }
 
+    pub(super) fn can_purge(&self) -> bool {
+        !self.no_reclaim.load(Ordering::Acquire)
+            && self.state.try_lock().is_some_and(|state| {
+                state.commits == 0
+                    && !state.blocked
+                    && !state.quarantined
+                    && !state.draining
+                    && !state.closed
+                    && !state.cleanup_failed
+            })
+    }
+
+    /// Non-blocking mapping commit for advised-page purge. Called after
+    /// acquiring the private GPUVM reservation so quarantine, close, and
+    /// deferred cleanup wait until purge finishes mutating page tables.
+    pub(super) fn try_purge_commit(self: &Arc<Self>) -> Option<MappingCommit> {
+        if self.no_reclaim.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut state = self.state.try_lock()?;
+        if state.commits != 0
+            || state.blocked
+            || state.quarantined
+            || state.draining
+            || state.closed
+            || state.cleanup_failed
+        {
+            return None;
+        }
+        state.commits = state.commits.checked_add(1)?;
+        Some(MappingCommit {
+            lifetime: self.clone(),
+        })
+    }
+
     pub(super) fn can_reclaim(&self) -> bool {
         !self.no_reclaim.load(Ordering::Acquire)
             && self.state.try_lock().is_some_and(|state| {
@@ -1819,5 +1854,136 @@ mod tests {
 
         assert!(!lifetime.reclaim_disabled());
         assert!(lifetime.can_reclaim());
+    }
+
+    #[test]
+    fn purge_commit_allows_active_jobs_and_excludes_lifetime_barriers() {
+        let lifetime = VmLifetime::new().unwrap();
+        assert!(lifetime.can_purge());
+
+        // Active healthy jobs do not block advised-page purge.
+        let epoch = {
+            let mut state = lifetime.state.lock();
+            let epoch = state.accept(1, None).unwrap();
+            lifetime.has_active.store(true, Ordering::Release);
+            epoch
+        };
+        let guard = VmJobGuard {
+            lifetime: lifetime.clone(),
+            epoch,
+        };
+        assert!(!lifetime.can_reclaim());
+        assert!(lifetime.can_purge());
+
+        // Holding a purge commit blocks a second concurrent commit and marks commits == 1.
+        let commit = lifetime.try_purge_commit().unwrap();
+        assert!(!lifetime.can_purge());
+        assert!(lifetime.try_purge_commit().is_none());
+        assert_eq!(lifetime.state.lock().commits, 1);
+        drop(commit);
+        assert_eq!(lifetime.state.lock().commits, 0);
+        assert!(lifetime.can_purge());
+
+        // Quarantine, draining, closed, cleanup_failed, and disable_reclaim all block purge.
+        {
+            let mut state = lifetime.state.lock();
+            state.blocked = true;
+            assert!(!lifetime.can_purge());
+            assert!(lifetime.try_purge_commit().is_none());
+            state.blocked = false;
+
+            state.quarantined = true;
+            assert!(!lifetime.can_purge());
+            assert!(lifetime.try_purge_commit().is_none());
+            state.quarantined = false;
+
+            state.draining = true;
+            assert!(!lifetime.can_purge());
+            assert!(lifetime.try_purge_commit().is_none());
+            state.draining = false;
+
+            state.closed = true;
+            assert!(!lifetime.can_purge());
+            assert!(lifetime.try_purge_commit().is_none());
+            state.closed = false;
+
+            state.cleanup_failed = true;
+            assert!(!lifetime.can_purge());
+            assert!(lifetime.try_purge_commit().is_none());
+            state.cleanup_failed = false;
+        }
+        assert!(lifetime.can_purge());
+
+        guard.disable_reclaim();
+        assert!(!lifetime.can_purge());
+        assert!(lifetime.try_purge_commit().is_none());
+        drop(guard);
+    }
+
+    #[test]
+    fn quarantine_waits_for_active_purge_commit() {
+        #[pin_data]
+        struct CommitReleaser {
+            #[pin]
+            work: Work<Self>,
+            lifetime: Arc<VmLifetime>,
+            #[pin]
+            commit: Mutex<Option<MappingCommit>>,
+            released: Arc<AtomicBool>,
+        }
+
+        impl_has_work! {
+            impl HasWork<Self> for CommitReleaser { self.work }
+        }
+
+        impl WorkItem for CommitReleaser {
+            type Pointer = Arc<Self>;
+
+            fn run(this: Arc<Self>) {
+                for _ in 0..200 {
+                    if this.lifetime.state.try_lock().is_some_and(|s| s.blocked) {
+                        break;
+                    }
+                    kernel::time::delay::fsleep(kernel::time::Delta::from_millis(1));
+                }
+                let commit = this.commit.lock().take();
+                this.released.store(true, Ordering::Release);
+                drop(commit);
+            }
+        }
+
+        let lifetime = VmLifetime::new().unwrap();
+        let epoch = {
+            let mut state = lifetime.state.lock();
+            let epoch = state.accept(1, None).unwrap();
+            lifetime.has_active.store(true, Ordering::Release);
+            epoch
+        };
+        let guard = VmJobGuard {
+            lifetime: lifetime.clone(),
+            epoch,
+        };
+        let commit = lifetime.try_purge_commit().unwrap();
+        let released = Arc::new(AtomicBool::new(false), GFP_KERNEL).unwrap();
+        let worker_lifetime = lifetime.clone();
+        let worker_released = released.clone();
+        let worker = Arc::pin_init(
+            pin_init!(CommitReleaser {
+                work <- new_work!("asahi_lifetime_purge_commit_releaser"),
+                lifetime: worker_lifetime,
+                commit <- new_mutex!(Some(commit), "asahi_lifetime_test_purge_commit"),
+                released: worker_released,
+            }),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        assert!(workqueue::system_dfl().enqueue(worker).is_ok());
+
+        guard.quarantine();
+        assert!(released.load(Ordering::Acquire));
+        assert!(lifetime.state.lock().quarantined);
+        assert!(!lifetime.can_purge());
+        assert!(lifetime.try_purge_commit().is_none());
+        drop(guard);
     }
 }

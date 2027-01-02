@@ -5,6 +5,7 @@
 //! This gate protects backing/address preparation as well as accepted jobs.
 //! Its writer never waits for active readers: reclaim skips the VM instead.
 
+use super::lifetime::VmLifetime;
 use super::*;
 use kernel::drm::gem::BaseObject;
 use kernel::{new_condvar, sync::CondVar};
@@ -122,7 +123,20 @@ mod feature_tests {
         let lease = Gate::enter(&gate, || Ok(())).unwrap();
         assert!(!gate.needs_slow_enter());
 
-        gate.note_evicted();
+        // A clean advised purge while a lease is held clears slow_enter on drop
+        // without marking the gate evicted.
+        let purge = Gate::try_purge(&gate).unwrap();
+        assert!(gate.needs_slow_enter());
+        assert!(Gate::try_purge(&gate).is_none());
+        assert!(!gate.purgeable());
+        drop(purge);
+        assert!(!gate.needs_slow_enter());
+        assert!(gate.purgeable());
+
+        // An aborted advised purge marks the gate evicted so the next entry restores.
+        let mut purge = Gate::try_purge(&gate).unwrap();
+        purge.mark_changed();
+        drop(purge);
         assert!(gate.needs_slow_enter());
         drop(lease);
         assert!(gate.needs_slow_enter());
@@ -130,24 +144,32 @@ mod feature_tests {
         let mut restored = 0usize;
         let lease = Gate::enter(&gate, || {
             restored += 1;
+            // Restoration holds the busy gate, excluding concurrent advised purge.
+            assert!(Gate::try_purge(&gate).is_none());
+            assert!(!gate.purgeable());
             Ok(())
         })
         .unwrap();
         assert_eq!(restored, 1);
         assert!(!gate.needs_slow_enter());
+        assert!(gate.purgeable());
         drop(lease);
 
         gate.close();
         assert!(gate.needs_slow_enter());
+        assert!(!gate.purgeable());
+        assert!(Gate::try_purge(&gate).is_none());
         assert!(matches!(Gate::enter(&gate, || Ok(())), Err(ENOENT)));
     }
 
     #[test]
-    fn metadata_entry_succeeds_while_lease_held_after_note_evicted() {
+    fn metadata_entry_succeeds_while_lease_held_after_partial_purge() {
         let gate = Gate::new().unwrap();
         let active = Gate::enter(&gate, || Ok(())).unwrap();
 
-        gate.note_evicted();
+        let mut purge = Gate::try_purge(&gate).unwrap();
+        purge.mark_changed();
+        drop(purge);
         assert!(gate.needs_slow_enter());
 
         // Kernel arena mappings may run while a job already holds a residency lease;
@@ -164,6 +186,80 @@ mod feature_tests {
         })
         .unwrap();
         assert_eq!(restored, 1);
+    }
+
+    #[test]
+    fn try_purge_excludes_reclaim_and_blocks_close_until_drop() {
+        use kernel::{
+            new_work,
+            sync::{Arc, Mutex},
+            workqueue::{self, impl_has_work, Work, WorkItem},
+        };
+
+        #[pin_data]
+        struct PurgeReleaser {
+            #[pin]
+            work: Work<Self>,
+            gate: Arc<Gate>,
+            #[pin]
+            purge: Mutex<Option<Reclaim>>,
+            released: Arc<AtomicBool>,
+        }
+
+        impl_has_work! {
+            impl HasWork<Self> for PurgeReleaser { self.work }
+        }
+
+        impl WorkItem for PurgeReleaser {
+            type Pointer = Arc<Self>;
+
+            fn run(this: Arc<Self>) {
+                for _ in 0..200 {
+                    if this.gate.state.try_lock().is_some_and(|s| s.closed) {
+                        break;
+                    }
+                    kernel::time::delay::fsleep(kernel::time::Delta::from_millis(1));
+                }
+                let guard = this.purge.lock().take();
+                this.released.store(true, Ordering::Release);
+                drop(guard);
+            }
+        }
+
+        let gate = Gate::new().unwrap();
+        gate.state.lock().last_active = 0;
+
+        // Reclaim holds the busy gate and excludes try_purge.
+        let reclaim = Gate::try_reclaim(&gate).unwrap();
+        assert!(Gate::try_purge(&gate).is_none());
+        assert!(!gate.purgeable());
+        drop(reclaim);
+
+        // try_purge holds the busy gate, excludes try_reclaim, and keeps close()
+        // waiting until the purge finishes and drops its guard.
+        let purge = Gate::try_purge(&gate).unwrap();
+        assert!(Gate::try_reclaim(&gate).is_none());
+        assert!(!gate.purgeable());
+
+        let released = Arc::new(AtomicBool::new(false), GFP_KERNEL).unwrap();
+        let worker_gate = gate.clone();
+        let worker_released = released.clone();
+        let worker = Arc::pin_init(
+            pin_init!(PurgeReleaser {
+                work <- new_work!("asahi_residency_purge_releaser"),
+                gate: worker_gate,
+                purge <- new_mutex!(Some(purge), "asahi_residency_test_purge"),
+                released: worker_released,
+            }),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        assert!(workqueue::system_dfl().enqueue(worker).is_ok());
+
+        gate.close();
+        assert!(released.load(Ordering::Acquire));
+        assert!(Gate::try_purge(&gate).is_none());
+        assert!(Gate::try_reclaim(&gate).is_none());
     }
 }
 
@@ -344,6 +440,23 @@ impl Gate {
         })
     }
 
+    /// Advised-page purge may run while jobs hold leases (DONTNEED guarantees
+    /// no pending or future GPU reference until WILLNEED), but it still claims
+    /// the busy gate to exclude concurrent restoration, reclaim, metadata or
+    /// retirement edits, and a closed gate.
+    pub(crate) fn try_purge(gate: &Arc<Self>) -> Option<Reclaim> {
+        let mut state = gate.state.try_lock()?;
+        if state.busy || state.closed {
+            return None;
+        }
+        state.busy = true;
+        gate.update_slow_enter(&state);
+        Some(Reclaim {
+            gate: gate.clone(),
+            changed: false,
+        })
+    }
+
     pub(crate) fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
@@ -362,6 +475,12 @@ impl Gate {
         })
     }
 
+    pub(crate) fn purgeable(&self) -> bool {
+        self.state
+            .try_lock()
+            .is_some_and(|state| !state.busy && !state.closed)
+    }
+
     /// Pressure reclaim released this VM's backing and no user has entered
     /// since: its next job restores first. Never blocks; a contended gate
     /// reads as not evicted.
@@ -369,14 +488,6 @@ impl Gate {
         self.state
             .try_lock()
             .is_some_and(|state| state.evicted && !state.busy && state.users == 0)
-    }
-
-    /// A page-table mutation happened outside a `Reclaim` (the purge path runs
-    /// on busy VMs). The next `enter` restores every INVALIDATED mapping.
-    pub(crate) fn note_evicted(&self) {
-        let mut state = self.state.lock();
-        state.evicted = true;
-        self.update_slow_enter(&state);
     }
 }
 
@@ -668,7 +779,20 @@ impl Vm {
         if !self.reclaim_healthy() {
             return 0;
         }
-        let idle = gate.idle();
+        let can_reclaim = gate.idle()
+            && self
+                .lifetime
+                .as_ref()
+                .is_some_and(|lifetime| lifetime.can_reclaim());
+        let can_purge = !kept
+            && gate.purgeable()
+            && self
+                .lifetime
+                .as_ref()
+                .is_some_and(|lifetime| lifetime.can_purge());
+        if !can_reclaim && !can_purge {
+            return 0;
+        }
         let Some(mut inner) = self.gpuvm.try_lock_private() else {
             return 0;
         };
@@ -689,9 +813,9 @@ impl Vm {
                 (advised || resident != 0) && object.unleased_pages_releasable_locked()
             };
             let counted = if advised {
-                !kept
+                can_purge
             } else {
-                idle && object.keep_resident() == kept
+                can_reclaim && object.keep_resident() == kept
             };
             if object.idle_reclaim_candidate()
                 && counted
@@ -710,12 +834,17 @@ impl Vm {
         pages
     }
 
-    /// Discard the backing of objects userspace marked DONTNEED. This needs
-    /// only the VM reservation: binding edits and restoration hold it too,
-    /// and the advice guarantees no pending or future GPU reference until
-    /// the next WILLNEED. Purged mappings stay INVALIDATED until unbound.
+    /// Discard the backing of objects userspace marked DONTNEED. The busy gate
+    /// excludes restoration, reclaim, metadata/retirement edits and close while
+    /// still permitting active jobs (whose DONTNEED advice guarantees no GPU
+    /// reference until WILLNEED), and the mapping commit serializes page-table
+    /// mutations with quarantine and teardown. Purged mappings stay INVALIDATED
+    /// until unbound.
     fn purge_advised_pages(&self, target: usize) -> usize {
         let Some(gate) = self.residency.as_ref() else {
+            return 0;
+        };
+        let Some(mut purge) = Gate::try_purge(gate) else {
             return 0;
         };
         if !self.reclaim_healthy() {
@@ -724,10 +853,18 @@ impl Vm {
         let Some(mut inner) = self.gpuvm.try_lock_private() else {
             return 0;
         };
+        let Some(commit) = self
+            .lifetime
+            .as_ref()
+            .and_then(VmLifetime::try_purge_commit)
+        else {
+            return 0;
+        };
         let uat = inner.uat_inner.clone();
         let mut purged = 0usize;
-        // SAFETY: The private reservation excludes binding edits and restoration.
-        // Callbacks change PTEs/flags only; all aliases stay linked.
+        // SAFETY: The busy gate, mapping commit and private reservation exclude
+        // restoration, binding edits, retirement and quarantine. Callbacks change
+        // PTEs/flags only; all aliases stay linked.
         let _ = unsafe { inner.for_each_private_bo(|inner, bo| {
             if purged >= target { return Ok(false); }
             let object = bo.obj();
@@ -749,7 +886,8 @@ impl Vm {
             // Any mutation that does not end in a completed purge leaves
             // INVALIDATED aliases with cleared PTEs while madv stays >= 0, so
             // the next WILLNEED would report the contents retained. Record the
-            // eviction so the gate restores those aliases before the next job.
+            // eviction on the busy gate so it restores those aliases before the
+            // next job.
             let mut mutated = false;
             let invalidated = {
                 let Some(shared) = uat.shared.try_lock() else {
@@ -769,13 +907,13 @@ impl Vm {
             };
             if let Err(error) = invalidated {
                 if mutated {
-                    gate.note_evicted();
+                    purge.mark_changed();
                 }
                 return Err(error);
             }
             {
                 let Some(mut segments) = bo.data().segments.try_lock() else {
-                    gate.note_evicted();
+                    purge.mark_changed();
                     return Ok(true);
                 };
                 *segments = None;
@@ -783,11 +921,13 @@ impl Vm {
             if object.purge_locked().is_ok() {
                 purged = purged.saturating_add(object.size() / kernel::page::PAGE_SIZE);
             } else {
-                gate.note_evicted();
+                purge.mark_changed();
             }
             Ok(purged < target)
         }) };
+        drop(commit);
         drop(inner);
+        drop(purge);
         purged
     }
 
