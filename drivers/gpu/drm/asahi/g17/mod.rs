@@ -1195,11 +1195,10 @@ impl Firmware {
     ) -> Result {
         // The performance-controller demand follows the requested effort; the firmware is
         // given, and the state records, the published value (InitData::submission_effort).
-        let bound = state.bound() || (shared.feed.waited_counts_as_bound() && state.waited());
         let published = init.submission_effort(
             effort,
             state.waited(),
-            bound,
+            state.bound(),
             state.compute_waited(),
         );
         port.set_effort_full(effort == power::FULL_EFFORT);
@@ -1330,12 +1329,10 @@ impl Firmware {
             return None;
         }
         let (configured_ms, user_overridden) = power::idle_hold_policy();
-        let bound = self.effort.bound()
-            || (self.primary.state.shared.feed.waited_counts_as_bound() && self.effort.waited());
         let hold_ms = power::effective_idle_hold_ms(
             configured_ms,
             self.init.uses_base_for_light_work() && !user_overridden,
-            bound,
+            self.effort.bound(),
             self.effort.compute_waited(),
         );
         for _ in 0..2 {
