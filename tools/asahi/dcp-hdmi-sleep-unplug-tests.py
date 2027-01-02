@@ -36,7 +36,7 @@ UNGATED_CALL = '\tif (dcp->hdmi_hpd_irq)\n\t\tdcp_hdmi_unplugged_in_sleep(dcp);\
 FW_RUNS_INIT = '\tbool fw_runs = true;\n'
 FW_RUNS_SET = '\tfw_runs = dcp_sleep_13_5_start(dcp);\n'
 
-# (target, old, new) where target is 'dcp', 'release', 'suspend', or 'resume'
+# (target, old, new) where target is 'dcp', 'irq_disable', 'release', 'suspend', or 'resume'
 MUTATIONS = {
     # Keep a T6030 native output's link, which its resume reinit tears down.
     'keep-native': ('suspend',
@@ -88,6 +88,10 @@ MUTATIONS = {
     'no-stale-dptx-release': ('release',
                               '\tif (!connected) {\n\t\tdcp_dptx_disconnect(dcp, 0);\n\t\treturn;\n\t}\n',
                               '\tif (!connected)\n\t\treturn;\n'),
+    # Drop the HPD IRQ disable inside dcp_hdmi_irq_disable_raw().
+    'no-irq-disable': ('irq_disable',
+                       '\tdisable_irq(dcp->hdmi_hpd_irq);\n',
+                       ''),
 }
 
 def block(text, start):
@@ -389,6 +393,7 @@ def main():
     fabric = (ROOT / FABRIC).read_text()
     parts = {
         'dcp': source,
+        'irq_disable': function(source, 'dcp_hdmi_irq_disable_raw'),
         'release': function(fabric, 'dcp_hdmi_release_unplugged_locked'),
         'suspend': function(fabric, 'dcp_hdmi_suspend'),
         'resume': function(fabric, 'dcp_hdmi_unplugged_in_sleep'),
@@ -425,10 +430,13 @@ def main():
         sys.exit('HDMI insertion must be checked after IRQ enable on a live pipeline')
 
     suspend = function(parts['dcp'], 'dcp_platform_suspend')
-    hdmi = block(suspend, suspend.index('\tif (dcp->hdmi_hpd_irq) {\n\t\tdisable_irq'))
-    code = (HARNESS + parts['release'] + '\n' + parts['suspend'] + '\n' +
-            parts['resume'] + '\n' + function(fabric, 'dcp_hdmi_port_attached') +
-            '\n' + function(fabric, 'dcp_hdmi_replay_plug') + '\n' + replug +
+    anchor = '\tif (dcp->hdmi_hpd_irq) {'
+    assert suspend.count(anchor) == 1
+    hdmi = block(suspend, suspend.index(anchor))
+    code = (HARNESS + parts['irq_disable'] + '\n' + parts['release'] + '\n' +
+            parts['suspend'] + '\n' + parts['resume'] + '\n' +
+            function(fabric, 'dcp_hdmi_port_attached') + '\n' +
+            function(fabric, 'dcp_hdmi_replay_plug') + '\n' + replug +
             CHECKS.replace('SUSPEND', hdmi))
 
     with tempfile.TemporaryDirectory() as directory:
