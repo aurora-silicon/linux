@@ -1518,10 +1518,16 @@ static void sart_test_write_order(struct kunit *test)
 {
 	const struct sart_test_ver *v = test->param_value;
 	struct sart_test *t = sart_test_new(test, v);
-	struct platform_device pdev = { .dev = *t->sart.dev };
-	struct sart_write_log log = {};
+	struct platform_device *pdev;
+	struct sart_write_log *log;
 
-	sart_active_write_log = &log;
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	platform_set_drvdata(pdev, &t->sart);
+
+	log = kunit_kzalloc(test, sizeof(*log), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, log);
+	sart_active_write_log = log;
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test, sart_test_clear_write_log, NULL),
 			0);
@@ -1532,46 +1538,45 @@ static void sart_test_write_order(struct kunit *test)
 			apple_sart_add_allowed_region(&t->sart, SART_TEST_PG(0x800100),
 						      SART_TEST_PG(0x40)));
 	if (v->size_reg) {
-		KUNIT_ASSERT_EQ(test, log.count, 3U);
-		KUNIT_EXPECT_EQ(test, log.offsets[0], v->paddr_reg);
-		KUNIT_EXPECT_EQ(test, log.offsets[1], v->size_reg);
-		KUNIT_EXPECT_EQ(test, log.offsets[2], 0x00U);
-		KUNIT_EXPECT_EQ(test, log.vals[2], (u32)v->allow);
+		KUNIT_ASSERT_EQ(test, log->count, 3U);
+		KUNIT_EXPECT_EQ(test, log->offsets[0], v->paddr_reg);
+		KUNIT_EXPECT_EQ(test, log->offsets[1], v->size_reg);
+		KUNIT_EXPECT_EQ(test, log->offsets[2], 0x00U);
+		KUNIT_EXPECT_EQ(test, log->vals[2], (u32)v->allow);
 	} else {
-		KUNIT_ASSERT_EQ(test, log.count, 2U);
-		KUNIT_EXPECT_EQ(test, log.offsets[0], v->paddr_reg);
-		KUNIT_EXPECT_EQ(test, log.offsets[1], 0x00U);
-		KUNIT_EXPECT_EQ(test, log.vals[1], ((u32)v->allow << 24) | 0x40U);
+		KUNIT_ASSERT_EQ(test, log->count, 2U);
+		KUNIT_EXPECT_EQ(test, log->offsets[0], v->paddr_reg);
+		KUNIT_EXPECT_EQ(test, log->offsets[1], 0x00U);
+		KUNIT_EXPECT_EQ(test, log->vals[1], ((u32)v->allow << 24) | 0x40U);
 	}
 
 	/* Remove entry 0: CONFIG (offset 0x00) must be cleared first before PADDR/SIZE. */
-	log.count = 0;
+	log->count = 0;
 	KUNIT_ASSERT_EQ(test, 0,
 			apple_sart_remove_allowed_region(&t->sart, SART_TEST_PG(0x800100),
 							 SART_TEST_PG(0x40)));
 	if (v->size_reg) {
-		KUNIT_ASSERT_EQ(test, log.count, 3U);
-		KUNIT_EXPECT_EQ(test, log.offsets[0], 0x00U);
-		KUNIT_EXPECT_EQ(test, log.vals[0], 0U);
-		KUNIT_EXPECT_EQ(test, log.offsets[1], v->size_reg);
-		KUNIT_EXPECT_EQ(test, log.offsets[2], v->paddr_reg);
+		KUNIT_ASSERT_EQ(test, log->count, 3U);
+		KUNIT_EXPECT_EQ(test, log->offsets[0], 0x00U);
+		KUNIT_EXPECT_EQ(test, log->vals[0], 0U);
+		KUNIT_EXPECT_EQ(test, log->offsets[1], v->size_reg);
+		KUNIT_EXPECT_EQ(test, log->offsets[2], v->paddr_reg);
 	} else {
-		KUNIT_ASSERT_EQ(test, log.count, 2U);
-		KUNIT_EXPECT_EQ(test, log.offsets[0], 0x00U);
-		KUNIT_EXPECT_EQ(test, log.vals[0], 0U);
-		KUNIT_EXPECT_EQ(test, log.offsets[1], v->paddr_reg);
+		KUNIT_ASSERT_EQ(test, log->count, 2U);
+		KUNIT_EXPECT_EQ(test, log->offsets[0], 0x00U);
+		KUNIT_EXPECT_EQ(test, log->vals[0], 0U);
+		KUNIT_EXPECT_EQ(test, log->offsets[1], v->paddr_reg);
 	}
 
 	/* Shutdown must also clear CONFIG first for every non-protected slot. */
 	KUNIT_ASSERT_EQ(test, 0,
 			apple_sart_add_allowed_region(&t->sart, SART_TEST_PG(0x900200),
 						      SART_TEST_PG(0x10)));
-	dev_set_drvdata(&pdev.dev, &t->sart);
-	log.count = 0;
-	apple_sart_shutdown(&pdev);
-	KUNIT_ASSERT_GE(test, log.count, v->size_reg ? 3U : 2U);
-	KUNIT_EXPECT_EQ(test, log.offsets[0], 0x00U);
-	KUNIT_EXPECT_EQ(test, log.vals[0], 0U);
+	log->count = 0;
+	apple_sart_shutdown(pdev);
+	KUNIT_ASSERT_GE(test, log->count, v->size_reg ? 3U : 2U);
+	KUNIT_EXPECT_EQ(test, log->offsets[0], 0x00U);
+	KUNIT_EXPECT_EQ(test, log->vals[0], 0U);
 }
 
 static struct kunit_case sart_test_cases[] = {
