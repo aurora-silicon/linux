@@ -982,19 +982,20 @@ static unsigned short swap_coarse_memcg_id(swp_entry_t entry)
 }
 
 /* One coarse PTE owns a naturally aligned group of native swap entries. */
-vm_fault_t do_swap_coarse_page(struct vm_fault *vmf)
+static vm_fault_t __do_swap_coarse_page(struct vm_fault *vmf, bool unuse)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	struct mm_struct *mm = vma->vm_mm;
 	/* Arm64's largest base user page is 64K, its smallest native page 4K. */
 	struct folio *cache[SZ_64K / PAGE_SIZE];
 	unsigned int nr = mm_pte_native_pages(mm), covered = 0, count = 0, i;
+	unsigned int unfetched_start = nr;
 	swp_entry_t entry = softleaf_from_pte(vmf->orig_pte), next;
 	struct swap_info_struct *si;
 	struct folio *backing = NULL;
-	struct page *page;
+	struct page *page, *poison_page = NULL;
 	unsigned int start;
-	bool copied = false, exclusive, mapped = false;
+	bool copied = false, exclusive, mapped = false, freed_swap = false;
 	vm_fault_t ret = 0;
 	pte_t pte;
 
@@ -1055,19 +1056,44 @@ vm_fault_t do_swap_coarse_page(struct vm_fault *vmf)
 			cond_resched();
 			continue;
 		}
+		if (unuse && folio_test_writeback(folio)) {
+			if (!count) {
+				folio_wait_writeback(folio);
+			} else {
+				for (i = 0; i < count; i++) {
+					folio_unlock(cache[i]);
+					folio_put(cache[i]);
+				}
+				count = 0;
+				covered = 0;
+				folio_wait_writeback(folio);
+				folio_unlock(folio);
+				folio_put(folio);
+				cond_resched();
+				continue;
+			}
+		}
 		cache[count++] = folio;
 		if (!folio_matches_swap_entry(folio, next))
 			goto out;
-		if (!folio_test_uptodate(folio)) {
-			ret = VM_FAULT_SIGBUS;
-			goto out;
-		}
 		start = swp_offset(next) - swp_offset(folio->swap);
 		take = min(nr - covered, folio_nr_pages(folio) - start);
+		if (!folio_test_uptodate(folio)) {
+			if (!unuse) {
+				ret = VM_FAULT_SIGBUS;
+				goto out;
+			}
+			poison_page = NULL;
+			goto unuse_poison;
+		}
 		for (i = 0; i < take; i++) {
 			if (PageHWPoison(folio_page(folio, start + i))) {
-				ret = VM_FAULT_HWPOISON;
-				goto out;
+				if (!unuse) {
+					ret = VM_FAULT_HWPOISON;
+					goto out;
+				}
+				poison_page = folio_page(folio, start + i);
+				goto unuse_poison;
 			}
 		}
 		arch_swap_restore(folio_swap(next, folio), folio);
@@ -1099,8 +1125,12 @@ vm_fault_t do_swap_coarse_page(struct vm_fault *vmf)
 
 				if (copy_mc_user_highpage(dst, src,
 						vmf->address + (covered + j) * PAGE_SIZE, vma)) {
-					ret = VM_FAULT_HWPOISON;
-					goto out;
+					if (!unuse) {
+						ret = VM_FAULT_HWPOISON;
+						goto out;
+					}
+					poison_page = src;
+					goto unuse_poison;
 				}
 				kmsan_copy_page_meta(dst, src);
 			}
@@ -1121,12 +1151,14 @@ vm_fault_t do_swap_coarse_page(struct vm_fault *vmf)
 			exclusive = false;
 	}
 	pte = mk_pte(page, vma->vm_page_prot);
+	if (unuse)
+		pte = pte_mkold(pte);
 	if (pte_swp_soft_dirty(vmf->orig_pte))
 		pte = pte_mksoft_dirty(pte);
 	if (pte_swp_uffd(vmf->orig_pte))
 		pte = pte_mkuffd(pte);
-	if (exclusive && (vma->vm_flags & VM_WRITE) && !userfaultfd_pte_wp(vma, pte) &&
-	    !pte_needs_soft_dirty_wp(vma, pte)) {
+	if (!unuse && exclusive && (vma->vm_flags & VM_WRITE) &&
+	    !userfaultfd_pte_wp(vma, pte) && !pte_needs_soft_dirty_wp(vma, pte)) {
 		pte = pte_mkwrite(pte, vma);
 		if (vmf->flags & FAULT_FLAG_WRITE) {
 			pte = pte_mkdirty(pte);
@@ -1149,6 +1181,7 @@ vm_fault_t do_swap_coarse_page(struct vm_fault *vmf)
 	set_pte_at(mm, vmf->address, vmf->pte, pte);
 	arch_do_swap_page_nr(mm, vma, vmf->address, pte, pte, 1);
 	mapped = true;
+	freed_swap = true;
 	covered = 0;
 	for (i = 0; i < count; i++) {
 		unsigned int take;
@@ -1160,6 +1193,28 @@ vm_fault_t do_swap_coarse_page(struct vm_fault *vmf)
 	}
 	goto out;
 
+unuse_poison:
+	vmf->pte = pte_offset_map_lock(mm, vmf->pmd, vmf->address, &vmf->ptl);
+	if (!vmf->pte || !pte_same(ptep_get(vmf->pte), vmf->orig_pte))
+		goto out;
+	pte = swp_entry_to_pte((poison_page && IS_ENABLED(CONFIG_MEMORY_FAILURE)) ?
+			       make_hwpoison_entry(poison_page) :
+			       make_poisoned_swp_entry());
+	dec_mm_counter(mm, MM_SWAPENTS);
+	set_pte_at(mm, vmf->address, vmf->pte, pte);
+	freed_swap = true;
+	covered = 0;
+	for (i = 0; i < count; i++) {
+		unsigned int take;
+
+		start = swp_offset(entry) + covered - swp_offset(cache[i]->swap);
+		take = min(nr - covered, folio_nr_pages(cache[i]) - start);
+		folio_put_swap_range(cache[i], folio_page(cache[i], start), take);
+		covered += take;
+	}
+	unfetched_start = covered;
+	goto out;
+
 oom:
 	vmf->pte = pte_offset_map_lock(mm, vmf->pmd, vmf->address, &vmf->ptl);
 	if (vmf->pte && pte_same(ptep_get(vmf->pte), vmf->orig_pte))
@@ -1168,7 +1223,7 @@ out:
 	if (copied && !mapped)
 		folio_put(backing);
 	for (i = 0; i < count; i++) {
-		if (mapped)
+		if (freed_swap)
 			folio_free_swap(cache[i]);
 		folio_unlock(cache[i]);
 		folio_put(cache[i]);
@@ -1181,10 +1236,26 @@ out:
 	}
 	if (vmf->pte)
 		pte_unmap_unlock(vmf->pte, vmf->ptl);
+	if (freed_swap && unfetched_start < nr) {
+		swp_entry_t rem = entry;
+
+		rem.val += unfetched_start;
+		swap_put_entries_direct(rem, nr - unfetched_start);
+	}
 	put_swap_device(si);
-	if (!mapped && !(ret & (VM_FAULT_ERROR | VM_FAULT_RETRY)))
+	if (!freed_swap && !(ret & (VM_FAULT_ERROR | VM_FAULT_RETRY)))
 		cond_resched();
 	return ret;
+}
+
+vm_fault_t do_swap_coarse_page(struct vm_fault *vmf)
+{
+	return __do_swap_coarse_page(vmf, false);
+}
+
+vm_fault_t do_swap_coarse_page_unuse(struct vm_fault *vmf)
+{
+	return __do_swap_coarse_page(vmf, true);
 }
 #endif /* CONFIG_SWAP */
 

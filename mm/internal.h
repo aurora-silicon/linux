@@ -1917,6 +1917,7 @@ int process_vm_rw_fragments(struct mm_struct *mm, unsigned long addr,
 
 #if defined(CONFIG_MM_SUBPAGE) && defined(CONFIG_SWAP)
 vm_fault_t do_swap_coarse_page(struct vm_fault *vmf);
+vm_fault_t do_swap_coarse_page_unuse(struct vm_fault *vmf);
 #endif
 
 /* char-mem.c */

@@ -277,7 +277,7 @@ int swap_unuse_coarse_pte(struct vm_area_struct *vma, pmd_t *pmd,
 		.pmd = pmd,
 		.orig_pte = ptent,
 	};
-	vm_fault_t fault = do_swap_coarse_page(&vmf);
+	vm_fault_t fault = do_swap_coarse_page_unuse(&vmf);
 
 	if (fault & VM_FAULT_OOM)
 		return -ENOMEM;
@@ -285,3 +285,7 @@ int swap_unuse_coarse_pte(struct vm_area_struct *vma, pmd_t *pmd,
 		return -EIO;
 	return 0;
 }
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST)
+#include "user-subpage-swap-test.c"
+#endif
