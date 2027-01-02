@@ -149,4 +149,65 @@ mod tests {
         let [first, second] = cfg::tvb_growth_ranges();
         assert!(cfg::compact_ranges().ends_with(&[first, second]));
     }
+
+    #[test]
+    fn reset_scene_clears_partial_state_and_keeps_pointers() {
+        let m5_geo = BlockGeometry::m5(24 * GIB, 8 * BlockGeometry::M5_BLOCK_BYTES as u64).unwrap();
+        let m5_layout = Layout::m5(m5_geo).unwrap();
+        for (geometry, layout, expected_table_off) in [
+            (BlockGeometry::NEO, Layout::NEO, fw::SCENE_TABLE),
+            (m5_geo, m5_layout, 0x400usize),
+        ] {
+            assert_eq!(layout.scenes, expected_table_off);
+            let blocks = [geometry.base + 0x20_0000, geometry.base + 0x30_0000];
+            let args = fw::GraphArgs {
+                fw_va: 0x10_0202_0000,
+                page_list_client: 0x10_0210_0000,
+                metrics: fw::MetricsAddresses {
+                    firmware: 0x10_0220_0000,
+                    client: 0x10_0230_0000,
+                },
+                blocks: &blocks,
+                scratch: geometry.base + 0x10_0000,
+                discard: geometry.base + 0x18_0000,
+                buffer_id: 1,
+                cluster_affinity: 0,
+                generation: 1,
+                normal_blocks: layout.normal_blocks,
+            };
+            let mut buf = KVVec::from_elem(0u8, layout.bytes, GFP_KERNEL).unwrap();
+            layout.initialize(geometry, &args, &mut buf).unwrap();
+
+            let sc_off = layout.scenes + fw::FIRST_SCENE * size_of::<fw::Scene>();
+            let mut before = [0u8; size_of::<fw::Scene>()];
+            before.copy_from_slice(&buf[sc_off..sc_off + size_of::<fw::Scene>()]);
+            assert!(before[0x00..0x08].iter().any(|&b| b != 0));
+            assert!(before[0x08..0x10].iter().any(|&b| b != 0));
+            assert!(before[0x28..0x30].iter().any(|&b| b != 0));
+            assert!(before[0x40..0x48].iter().any(|&b| b != 0));
+
+            let scene: &mut [u8; size_of::<fw::Scene>()] = (&mut buf
+                [sc_off..sc_off + size_of::<fw::Scene>()])
+                .try_into()
+                .unwrap();
+            scene[0x10..0x28].fill(0xa5);
+            scene[0x10..0x14].copy_from_slice(&0x1e8u32.to_le_bytes());
+            scene[0x30..0x40].fill(0x5a);
+            scene[0x48..0x4c].copy_from_slice(&0x208u32.to_le_bytes());
+            scene[0x4c..0x54].copy_from_slice(&99u64.to_le_bytes());
+            scene[0x54..0x80].fill(0xcc);
+            scene[0x54..0x58].copy_from_slice(&0x08u32.to_le_bytes());
+
+            fw::reset_scene(scene, 7);
+
+            assert_eq!(&scene[0x00..0x10], &before[0x00..0x10]);
+            assert_eq!(&scene[0x28..0x30], &before[0x28..0x30]);
+            assert_eq!(&scene[0x40..0x48], &before[0x40..0x48]);
+            assert!(scene[0x10..0x28].iter().all(|&b| b == 0));
+            assert!(scene[0x30..0x40].iter().all(|&b| b == 0));
+            assert_eq!(&scene[0x48..0x4c], &0u32.to_le_bytes());
+            assert_eq!(&scene[0x4c..0x54], &7u64.to_le_bytes());
+            assert!(scene[0x54..0x80].iter().all(|&b| b == 0));
+        }
+    }
 }
