@@ -3095,6 +3095,92 @@ static void relink_dropped_clear_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_relink_probe(&s, 6, relink_ms(t, 120000)));
 }
 
+/*
+ * A sink whose link came up but that DCP never reports, as on some cold boots
+ * with the monitor attached: once the wait for the report ends, it gets the
+ * bounded recovery probes of a dropped sink.
+ */
+static void relink_unreported_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	unsigned int delay_ms = 0;
+	struct dcp_relink_state s;
+
+	relink_fresh(&s, 5, t);
+	KUNIT_EXPECT_TRUE(test, dcp_relink_awaits_report(&s, 5));
+	KUNIT_EXPECT_FALSE(test, dcp_relink_awaits_report(&s, 6));
+	KUNIT_EXPECT_FALSE(test, dcp_relink_overdue(&s, 6, t));
+
+	KUNIT_EXPECT_TRUE(test, dcp_relink_overdue(&s, 5, relink_ms(t, DCP_RELINK_REPORT_MS)));
+	KUNIT_EXPECT_TRUE(test, s.dropped);
+	KUNIT_EXPECT_TRUE(test, s.probing);
+	/* the probe's own connect starts no second wait */
+	KUNIT_EXPECT_FALSE(test, dcp_relink_awaits_report(&s, 5));
+	KUNIT_EXPECT_FALSE(test, dcp_relink_overdue(&s, 5, t));
+
+	/* three probes in all, 4 s and 8 s apart, then stop */
+	dcp_relink_probe_reattach(&s, 6);
+	KUNIT_EXPECT_TRUE(test, dcp_relink_probe_end(&s, relink_ms(t, 6000), &delay_ms));
+	KUNIT_EXPECT_EQ(test, delay_ms, 4000U);
+	dcp_relink_probe_reattach(&s, 7);
+	KUNIT_EXPECT_TRUE(test, dcp_relink_probe_end(&s, relink_ms(t, 11000), &delay_ms));
+	KUNIT_EXPECT_EQ(test, delay_ms, 8000U);
+	dcp_relink_probe_reattach(&s, 8);
+	KUNIT_EXPECT_FALSE(test, dcp_relink_probe_end(&s, relink_ms(t, 20000), &delay_ms));
+	KUNIT_EXPECT_FALSE(test, dcp_relink_awaits_report(&s, 8));
+	/* a forced detect still recovers it */
+	KUNIT_EXPECT_TRUE(test, dcp_relink_probe(&s, 8, relink_ms(t, 60000)));
+	/* and the report ends all of it */
+	dcp_relink_connected(&s, false);
+	KUNIT_EXPECT_FALSE(test, dcp_relink_probe_end(&s, relink_ms(t, 60500), &delay_ms));
+	KUNIT_EXPECT_FALSE(test, s.dropped);
+}
+
+/* What ends the wait for DCP's report, and what goes on waiting. */
+static void relink_unreported_wait_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	struct dcp_relink_state s;
+
+	/* reported: before or after the link wait of the connect ended */
+	relink_fresh(&s, 5, t);
+	dcp_relink_connected(&s, true);
+	dcp_relink_link_up(&s, 5, t);
+	KUNIT_EXPECT_FALSE(test, dcp_relink_awaits_report(&s, 5));
+	KUNIT_EXPECT_FALSE(test, dcp_relink_overdue(&s, 5, t));
+
+	/* reported without a mode: waits for the modes */
+	dcp_relink_modeless(&s, 4);
+	KUNIT_EXPECT_FALSE(test, dcp_relink_awaits_report(&s, 5));
+	dcp_relink_modeless(&s, 5);
+	KUNIT_EXPECT_TRUE(test, dcp_relink_awaits_report(&s, 5));
+	/* a drop of that sink is still relinked */
+	KUNIT_EXPECT_TRUE(test, dcp_relink_unplug(&s, 5, relink_ms(t, 2000)));
+	KUNIT_EXPECT_FALSE(test, s.unreported);
+
+	/* the relink attaches it again, and has its report awaited */
+	KUNIT_EXPECT_FALSE(test, dcp_relink_overdue(&s, 5, t));
+	dcp_relink_reattach(&s, 7, relink_ms(t, 3000));
+	KUNIT_EXPECT_TRUE(test, dcp_relink_awaits_report(&s, 7));
+	KUNIT_EXPECT_FALSE(test, dcp_relink_overdue(&s, 7, t));
+	dcp_relink_end(&s);
+	KUNIT_EXPECT_TRUE(test, dcp_relink_overdue(&s, 7, t));
+
+	/* a sink IRQ's recovery before the report advances the generation */
+	relink_fresh(&s, 5, t);
+	dcp_relink_probe_reattach(&s, 6);
+	dcp_relink_link_up(&s, 6, relink_ms(t, 1000));
+	KUNIT_EXPECT_TRUE(test, dcp_relink_awaits_report(&s, 6));
+
+	/* unplugged, parked, or the work stopped */
+	dcp_relink_probe_cancel(&s, true);
+	KUNIT_EXPECT_FALSE(test, dcp_relink_awaits_report(&s, 6));
+	relink_fresh(&s, 5, t);
+	dcp_relink_enable(&s, false);
+	dcp_relink_enable(&s, true);
+	KUNIT_EXPECT_FALSE(test, dcp_relink_awaits_report(&s, 5));
+}
+
 /* Stand-ins for the HDMI and Type-C connectors; only their identity counts. */
 static char hdmi_sink_obj, typec_sink_obj;
 #define HDMI_SINK ((struct apple_connector *)&hdmi_sink_obj)
@@ -3900,6 +3986,8 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(relink_dropped_forced_probe_test),
 	KUNIT_CASE(relink_dropped_cancel_test),
 	KUNIT_CASE(relink_dropped_clear_test),
+	KUNIT_CASE(relink_unreported_test),
+	KUNIT_CASE(relink_unreported_wait_test),
 	KUNIT_CASE(hdmi_blink_replug_test),
 	KUNIT_CASE(hdmi_blink_unplug_test),
 	KUNIT_CASE(hdmi_blink_window_test),

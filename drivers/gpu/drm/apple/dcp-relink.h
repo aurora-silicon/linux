@@ -27,6 +27,12 @@
 #define DCP_RELINK_DROP_PROBES		3
 #define DCP_RELINK_DROP_DELAY_MS	2000
 #define DCP_RELINK_PROBE_COOLDOWN_MS	2000
+/*
+ * DCP reports an attached sink, with its modes, a few hundred ms after the
+ * link came up. A sink it has not reported by then is treated as one it
+ * dropped: nothing else would connect it again without a cable replug.
+ */
+#define DCP_RELINK_REPORT_MS		5000
 
 struct dcp_relink_state {
 	u64 generation;		/* the Type-C attachment described */
@@ -38,6 +44,7 @@ struct dcp_relink_state {
 	bool dropped;		/* DCP dropped this sink with HPD still high */
 	bool probing;		/* a dropped-sink recovery probe is queued/running */
 	bool probe_auto;	/* running probe belongs to the bounded auto sequence */
+	bool unreported;	/* attached, but not reported by DCP with its modes yet */
 	bool enabled;		/* relinks may be queued */
 };
 
@@ -60,12 +67,14 @@ static inline void dcp_relink_sync(struct dcp_relink_state *s, u64 generation)
 	s->tries = 0;
 	s->drop_probes = 0;
 	s->dropped = false;
+	s->unreported = false;
 }
 
-/* A display was attached as @generation. */
+/* A display was attached as @generation. DCP has yet to report it. */
 static inline void dcp_relink_attach(struct dcp_relink_state *s, u64 generation)
 {
 	dcp_relink_sync(s, generation);
+	s->unreported = true;
 }
 
 /*
@@ -84,11 +93,13 @@ static inline void dcp_relink_link_up(struct dcp_relink_state *s,
  * unplug, new attach, or sink reconnected). Always clears @dropped so a
  * worker that is already running will not re-arm on exit; clears @probing
  * only when the caller actually cancelled pending work before the worker
- * started, preserving ownership for a running worker.
+ * started, preserving ownership for a running worker. The report of an
+ * attached sink is no longer waited for either.
  */
 static inline void dcp_relink_probe_cancel(struct dcp_relink_state *s,
 					   bool pending_cancelled)
 {
+	s->unreported = false;
 	s->dropped = false;
 	s->drop_probes = 0;
 	if (pending_cancelled) {
@@ -108,6 +119,46 @@ static inline void dcp_relink_connected(struct dcp_relink_state *s,
 }
 
 /*
+ * DCP reported the sink of @generation connected, but without any mode, or its
+ * HPD was pulsed for DCP to read its EDID again: a report with modes is due.
+ */
+static inline void dcp_relink_modeless(struct dcp_relink_state *s, u64 generation)
+{
+	if (s->enabled && s->generation == generation)
+		s->unreported = true;
+}
+
+/*
+ * The link of @generation is up. True: wait DCP_RELINK_REPORT_MS for DCP to
+ * report its sink, see dcp_relink_overdue().
+ */
+static inline bool dcp_relink_awaits_report(const struct dcp_relink_state *s,
+					    u64 generation)
+{
+	return s->enabled && s->unreported && !s->probing &&
+	       s->generation == generation;
+}
+
+/*
+ * That wait ended, @now, with the sink of @generation still not reported.
+ * True: the caller runs the first of the bounded automatic recovery probes;
+ * dcp_relink_probe_end() schedules the others.
+ */
+static inline bool dcp_relink_overdue(struct dcp_relink_state *s, u64 generation,
+				      unsigned long now)
+{
+	if (s->active || !dcp_relink_awaits_report(s, generation))
+		return false;
+	s->unreported = false;
+	s->dropped = true;
+	s->drop_probes = 1;
+	s->probing = true;
+	s->probe_auto = true;
+	s->probe_at = dcp_relink_stamp(now);
+	return true;
+}
+
+/*
  * DCP dropped a sink that still asserts HPD, @now. True: queue a relink.
  * False: handle the drop as an unplug, as before. One relink runs at a time.
  * A declined drop while enabled and idle marks @dropped so recovery probes
@@ -119,6 +170,7 @@ static inline bool dcp_relink_unplug(struct dcp_relink_state *s, u64 generation,
 	if (s->active || s->probing || !s->enabled)
 		return false;
 	dcp_relink_sync(s, generation);
+	s->unreported = false;
 	if (!s->linked ||
 	    !time_before(now, s->linked + msecs_to_jiffies(DCP_RELINK_LINKUP_MS)) ||
 	    s->tries >= DCP_RELINK_RETRIES) {
@@ -177,11 +229,13 @@ static inline bool dcp_relink_probe(struct dcp_relink_state *s, u64 generation,
 /*
  * Track the generation advance made by a recovery probe without clearing
  * @dropped: if the sink is still absent, a later forced detect still recovers.
+ * So does the recovery for a sink IRQ that comes before DCP reported the sink:
+ * the report is still waited for.
  */
 static inline void dcp_relink_probe_reattach(struct dcp_relink_state *s,
 					     u64 generation)
 {
-	if (s->dropped || s->probing)
+	if (s->dropped || s->probing || s->unreported)
 		s->generation = generation;
 }
 
@@ -219,6 +273,7 @@ static inline void dcp_relink_reattach(struct dcp_relink_state *s,
 	s->linked = dcp_relink_stamp(now);
 	s->dropped = false;
 	s->drop_probes = 0;
+	s->unreported = true;
 }
 
 static inline void dcp_relink_end(struct dcp_relink_state *s)
@@ -247,6 +302,7 @@ static inline void dcp_relink_enable(struct dcp_relink_state *s, bool enable)
 		s->probe_auto = false;
 		s->dropped = false;
 		s->drop_probes = 0;
+		s->unreported = false;
 	}
 }
 
