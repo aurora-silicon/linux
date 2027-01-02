@@ -278,6 +278,19 @@ class HeaderSelection(unittest.TestCase):
         self.assertEqual(reads, [src])
         self.assertEqual([s for s, text in found.items() if text == 'linux/fixture.h'], owners)
 
+    def test_tracked_names_with_literal_line_breaks(self):
+        for separator in ('\r', '\r\n', '\n'):
+            with self.subTest(separator=repr(separator)):
+                src = f'drivers/gpu/drm/apple/file{separator}name.c'
+                mod, found, reads = self.mentioned({
+                    src: '#include <linux/fixture.h>\n',
+                })
+                owners = [s[0] for s in mod.SUITES if mod.match(src, s[3])]
+                self.assertGreater(len(owners), 1)
+                self.assertEqual(reads, [src])
+                self.assertEqual([s for s, text in found.items()
+                                  if text == 'linux/fixture.h'], owners)
+
 
 class ChangedPaths(unittest.TestCase):
     def check_plan(self, root, args, paths):
