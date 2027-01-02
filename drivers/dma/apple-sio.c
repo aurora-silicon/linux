@@ -659,9 +659,8 @@ static int sio_t6041_check_boot_tables(struct device *dev)
 	u32 size[ARRAY_SIZE(sio_t6041_params)] = {};
 
 	if (sio_t6041_check_node(dev->of_node, addr, size)) {
-		/* T8140 and T8152 still run their firmware, and say so once they do. */
-		if (!of_device_is_compatible(dev->of_node, "apple,t8140-sio") &&
-		    !of_device_is_compatible(dev->of_node, "apple,t8152-sio"))
+		/* T8152 still runs its firmware, and says so once it does. */
+		if (!of_device_is_compatible(dev->of_node, "apple,t8152-sio"))
 			dev_err(dev, "boot tables are not T6041 SIO tables; leaving the SIO stopped\n");
 		return -ENODEV;
 	}
@@ -792,12 +791,11 @@ static const struct sio_hw_data sio_hw_t6031 = {
 };
 
 /*
- * T8140 (MacBook Neo) firmware takes the T6041 boot tables (its ADT
- * describes them alike); its DisplayPort audio channels refill at 0x800
- * (ADT dp-audioN dma-channels): [2, 0, 0x800, 0x800, 0x800, 0].
+ * T8140 (MacBook Neo) and T8142 (M5): T6041 boot tables (their ADTs describe
+ * them alike), 0x800 DisplayPort audio refill (ADT dp-audioN dma-channels:
+ * [2, 0, 0x800, 0x800, 0x800, 0]), and runtime PM enabled.
  */
 static const struct sio_hw_data sio_hw_t8140 = {
-	.firmware_without_tables = true,
 	.stop_at_commit = true,
 	.protocol = 10,
 	.fifo_threshold = 0x800,
@@ -810,10 +808,12 @@ static const struct sio_hw_data sio_hw_t8140 = {
 };
 
 /*
- * T8142 (M5): same T6041 boot tables and 0x800 DP audio refill as T8140,
- * with runtime PM enabled (no firmware_without_tables).
+ * T8152 (M6), T8132 (M4), and T8122 (M3): same T6041 boot tables and 0x800
+ * DP audio refill as T8140, keeping firmware_without_tables until runtime PM
+ * is enabled on those SoCs.
  */
-static const struct sio_hw_data sio_hw_t8142 = {
+static const struct sio_hw_data sio_hw_t8152 = {
+	.firmware_without_tables = true,
 	.stop_at_commit = true,
 	.protocol = 10,
 	.fifo_threshold = 0x800,
@@ -864,24 +864,24 @@ static const struct of_device_id sio_of_match[] = {
 	 * (firmware remapped at 1 TiB, 48-byte ASC-wrapper tunables, 36-byte
 	 * DMA shim records).
 	 */
-	{ .compatible = "apple,t8142-sio", .data = &sio_hw_t8142 },
+	{ .compatible = "apple,t8142-sio", .data = &sio_hw_t8140 },
 	/*
 	 * T8152 (M6): the J873g ADT describes the SIO tables as T8140's
 	 * (firmware remapped at 1 TiB, 36-byte DMA shim records) without
 	 * ASC-wrapper tunables.
 	 */
-	{ .compatible = "apple,t8152-sio", .data = &sio_hw_t8140 },
+	{ .compatible = "apple,t8152-sio", .data = &sio_hw_t8152 },
 	/*
 	 * T8132 (M4): the J773g ADT describes the SIO tables as T8140's and
 	 * its DisplayPort audio channels alike ([2, 0, 0x800, 0x800, 0x800, 0]).
 	 */
-	{ .compatible = "apple,t8132-sio", .data = &sio_hw_t8140 },
+	{ .compatible = "apple,t8132-sio", .data = &sio_hw_t8152 },
 	/*
 	 * T8122 (M3): the J615 ADT describes the SIO tables as T8140's (firmware
 	 * remapped at 1 TiB, 36-byte DMA shim records); its DisplayPort audio
 	 * channel refills at 0x800 too (ADT dp-audio1: [2, 0, 0x800, 0x800, 0, 0]).
 	 */
-	{ .compatible = "apple,t8122-sio", .data = &sio_hw_t8140 },
+	{ .compatible = "apple,t8122-sio", .data = &sio_hw_t8152 },
 	{ .compatible = "apple,t6030-sio", .data = &sio_hw_t6030 },
 	{ .compatible = "apple,t6000-sio", .data = &sio_hw_t6000 },
 	{ .compatible = "apple,sio", .data = &sio_hw_generic },
