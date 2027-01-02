@@ -90,6 +90,7 @@ HARNESS = r"""
 typedef uint32_t u32;
 #define __iomem
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define KUNIT_STATIC_STUB_REDIRECT(...) do {} while (0)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define IS_ERR_OR_NULL(p) ((p) == NULL || (uintptr_t)(p) >= (uintptr_t)-4095)

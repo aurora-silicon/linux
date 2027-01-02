@@ -36,6 +36,7 @@ struct apple_sleep {
 #define WDT_WD1_COUNT 0
 #define sleep_pmu_write_one(...) ((void)0)
 #define sleep_spmi_sources(...) ((void)0)
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define readl_poll_timeout_atomic(reg, val, cond, ...) \
 	((val) = readl(reg), (cond) ? 0 : -1)
 

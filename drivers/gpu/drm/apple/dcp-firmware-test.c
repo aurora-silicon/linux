@@ -2600,6 +2600,1057 @@ static void dcp_ext_idle_fixed_phy_balance(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
 }
 
+enum dcp_test_13_5_idle_op {
+	DCP_TEST_13_5_OP_RAISE = 1,
+	DCP_TEST_13_5_OP_RESTORE_AUTO,
+	DCP_TEST_13_5_OP_A500,
+	DCP_TEST_13_5_OP_RTKIT_IDLE,
+	DCP_TEST_13_5_OP_IDLE_UNDO,
+	DCP_TEST_13_5_OP_MAILBOX_OFF,
+	DCP_TEST_13_5_OP_DISP_STREAMS_OFF,
+	DCP_TEST_13_5_OP_DCP_STREAMS_OFF,
+	DCP_TEST_13_5_OP_DOMAINS_OFF,
+	DCP_TEST_13_5_OP_DOMAINS_ON,
+	DCP_TEST_13_5_OP_DCP_STREAMS_ON,
+	DCP_TEST_13_5_OP_DISP_STREAMS_ON,
+	DCP_TEST_13_5_OP_RTKIT_WAKE,
+};
+
+struct dcp_test_13_5_idle_ctx {
+	struct apple_dcp dcp;
+	struct device dev;
+	struct device dcp_dart;
+	struct device disp_dart;
+	struct device_node node;
+	struct property props[2];
+	u32 coproc_regs[0x20];
+	enum dcp_test_13_5_idle_op ops[16];
+	unsigned int nops;
+	int raise_ret;
+	unsigned int raise_calls;
+	unsigned int restore_auto_calls;
+	int rtkit_idle_ret;
+	bool clear_run_on_idle_fail;
+	bool crash_on_idle_fail;
+	bool set_run_on_wake_fail;
+	int domains_off_ret;
+	int domains_on_ret;
+	int streams_ret;
+	int rtkit_wake_ret;
+	bool domains_off_before_pmgr;
+	bool domains_on_before_pmgr;
+	bool dcp_dart_dark;
+	bool disp_dart_dark;
+	u32 dcp_streams;
+	u32 disp_streams;
+	struct device *domains_off_disp_dart;
+	unsigned int find_darts_calls;
+	unsigned int put_darts_calls;
+	unsigned int sleep_domains_on_calls;
+	unsigned int sleep_domains_off_calls;
+};
+
+static struct dcp_test_13_5_idle_ctx *dcp_test_13_5_idle_cur;
+
+static void dcp_test_13_5_idle_push(struct dcp_test_13_5_idle_ctx *ctx,
+				    enum dcp_test_13_5_idle_op op)
+{
+	if (ctx->nops < ARRAY_SIZE(ctx->ops))
+		ctx->ops[ctx->nops++] = op;
+}
+
+static void dcp_test_13_5_find_darts(struct apple_dcp *dcp)
+{
+	struct dcp_test_13_5_idle_ctx *ctx = dcp_test_13_5_idle_cur;
+
+	ctx->find_darts_calls++;
+	dcp->s2r_dcp_dart = &ctx->dcp_dart;
+	dcp->s2r_disp_dart = &ctx->disp_dart;
+}
+
+static void dcp_test_13_5_put_darts(struct apple_dcp *dcp)
+{
+	struct dcp_test_13_5_idle_ctx *ctx = dcp_test_13_5_idle_cur;
+
+	ctx->put_darts_calls++;
+	dcp->s2r_dcp_dart = NULL;
+	dcp->s2r_disp_dart = NULL;
+}
+
+static int dcp_test_13_5_coproc_raise_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_13_5_idle_ctx *ctx = dcp_test_13_5_idle_cur;
+
+	ctx->raise_calls++;
+	dcp_test_13_5_idle_push(ctx, DCP_TEST_13_5_OP_RAISE);
+	return ctx->raise_ret;
+}
+
+static void dcp_test_13_5_coproc_restore_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_13_5_idle_ctx *ctx = dcp_test_13_5_idle_cur;
+
+	ctx->restore_auto_calls++;
+	dcp_test_13_5_idle_push(ctx, DCP_TEST_13_5_OP_RESTORE_AUTO);
+}
+
+static bool dcp_test_13_5_wanted_stub(struct apple_dcp *dcp)
+{
+	return true;
+}
+
+static int dcp_test_13_5_a500_stub(struct apple_dcp *dcp)
+{
+	dcp_test_13_5_idle_push(dcp_test_13_5_idle_cur, DCP_TEST_13_5_OP_A500);
+	return 0;
+}
+
+static int dcp_test_13_5_rtkit_idle_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_13_5_idle_ctx *ctx = dcp_test_13_5_idle_cur;
+
+	dcp_test_13_5_idle_push(ctx, DCP_TEST_13_5_OP_RTKIT_IDLE);
+	if (ctx->rtkit_idle_ret) {
+		if (ctx->clear_run_on_idle_fail)
+			ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] = 0;
+		if (ctx->crash_on_idle_fail)
+			WRITE_ONCE(dcp->crashed, true);
+	}
+	return ctx->rtkit_idle_ret;
+}
+
+static void dcp_test_13_5_idle_undo_stub(struct apple_dcp *dcp)
+{
+	dcp_test_13_5_idle_push(dcp_test_13_5_idle_cur, DCP_TEST_13_5_OP_IDLE_UNDO);
+}
+
+static void dcp_test_13_5_mailbox_off_stub(struct apple_dcp *dcp)
+{
+	dcp_test_13_5_idle_push(dcp_test_13_5_idle_cur, DCP_TEST_13_5_OP_MAILBOX_OFF);
+}
+
+static int dcp_test_13_5_display_streams_stub(struct device *dev, u32 streams,
+					      bool on, bool flush)
+{
+	struct dcp_test_13_5_idle_ctx *ctx = dcp_test_13_5_idle_cur;
+
+	if (dev == &ctx->disp_dart) {
+		ctx->disp_streams = streams;
+		dcp_test_13_5_idle_push(ctx, on ? DCP_TEST_13_5_OP_DISP_STREAMS_ON :
+						  DCP_TEST_13_5_OP_DISP_STREAMS_OFF);
+	} else {
+		ctx->dcp_streams = streams;
+		dcp_test_13_5_idle_push(ctx, on ? DCP_TEST_13_5_OP_DCP_STREAMS_ON :
+						  DCP_TEST_13_5_OP_DCP_STREAMS_OFF);
+	}
+	return ctx->streams_ret;
+}
+
+static void dcp_test_13_5_quiesce_endpoints_stub(struct apple_dcp *dcp)
+{
+}
+
+static int dcp_test_13_5_power_dark_stub(struct device *dev, bool dark)
+{
+	struct dcp_test_13_5_idle_ctx *ctx = dcp_test_13_5_idle_cur;
+
+	if (dev == &ctx->disp_dart)
+		ctx->disp_dart_dark = dark;
+	else if (dev == &ctx->dcp_dart)
+		ctx->dcp_dart_dark = dark;
+	return 0;
+}
+
+static int dcp_test_13_5_domains_off_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_13_5_idle_ctx *ctx = dcp_test_13_5_idle_cur;
+
+	ctx->domains_off_disp_dart = dcp->s2r_disp_dart;
+	dcp_test_13_5_idle_push(ctx, DCP_TEST_13_5_OP_DOMAINS_OFF);
+	if (ctx->domains_off_ret && ctx->domains_off_before_pmgr)
+		return ctx->domains_off_ret;
+	dcp->s2r_domains_up = false;
+	dcp->ext_idle_domains_off = true;
+	dcp->ext_idle_power = ctx->domains_off_ret ? DCP_EXT_POWER_UNCERTAIN :
+						     DCP_EXT_POWER_OFF;
+	return ctx->domains_off_ret;
+}
+
+static int dcp_test_13_5_domains_on_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_13_5_idle_ctx *ctx = dcp_test_13_5_idle_cur;
+
+	dcp_test_13_5_idle_push(ctx, DCP_TEST_13_5_OP_DOMAINS_ON);
+	if (ctx->domains_on_ret) {
+		if (!ctx->domains_on_before_pmgr)
+			dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+		dcp->ext_idle_domains_off = true;
+		return ctx->domains_on_ret;
+	}
+	dcp->s2r_domains_up = true;
+	dcp->ext_idle_power = DCP_EXT_POWER_ON;
+	dcp->ext_idle_domains_off = false;
+	return 0;
+}
+
+static void dcp_test_13_5_sleep_domains_stub(struct apple_dcp *dcp, bool on)
+{
+	struct dcp_test_13_5_idle_ctx *ctx = dcp_test_13_5_idle_cur;
+
+	if (on)
+		ctx->sleep_domains_on_calls++;
+	else
+		ctx->sleep_domains_off_calls++;
+}
+
+static int dcp_test_13_5_rtkit_wake_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_13_5_idle_ctx *ctx = dcp_test_13_5_idle_cur;
+
+	dcp_test_13_5_idle_push(ctx, DCP_TEST_13_5_OP_RTKIT_WAKE);
+	if (!ctx->rtkit_wake_ret || ctx->set_run_on_wake_fail)
+		ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+			APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+	return ctx->rtkit_wake_ret;
+}
+
+/*
+ * T8103 external DCPs running 13.5 firmware are admitted to runtime idle
+ * power-gating via the retaining-context 13.5 path, while internal panels,
+ * fixed HDMI outputs, and non-retaining 13.5 pipelines remain excluded.
+ */
+static void dcp_ext_idle_13_5_capability(struct kunit *test)
+{
+	static const char compat[] = "apple,t8103-dcpext";
+	struct property props[] = {
+		{ .name = "apple,display-power", .next = &props[1] },
+		{ .name = "compatible", .length = sizeof(compat),
+		  .value = (void *)compat },
+	};
+	struct device_node node = {
+		.name = "dcpext",
+		.full_name = "dcpext",
+		.properties = props,
+	};
+	struct device dev = {
+		.init_name = "dcp-ext-idle-13-5-cap",
+		.of_node = &node,
+	};
+	struct gpio_desc *sentinel = (struct gpio_desc *)0x1000UL;
+	u32 coproc_regs[0x20] = {};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+	dcp->hw = apple_dcp_hw_t8103_dcpext;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp->rtk = (void *)1;
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->ext_idle_lock);
+	INIT_DELAYED_WORK(&dcp->ext_idle_wq, dcp_ext_idle_off_work);
+	dcp->ext_idle_initialized = true;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_test_ext_idle_cleanup, dcp),
+			0);
+
+	/* 13.5 stays off the V27/H17P s2r_ext path while enabling 13.5 idle gating. */
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_ext_capable(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_13_5_capable(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_capable(dcp));
+
+	/* Eligibility requires finished startup (active) and mapped coproc regs. */
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(dcp));
+	dcp->active = true;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(dcp));
+	dcp->coproc_reg = (void __iomem *)coproc_regs;
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_eligible(dcp));
+
+	dcp_ext_idle_open(dcp);
+	dcp_ext_idle_kick(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp->ext_idle_armed);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->ext_idle_wq));
+	dcp_ext_idle_close(dcp, false);
+
+	/* Fixed HDMI, opt-out flag, missing display-power, internal DCP, and non-retaining 13.5. */
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp->hdmi_hpd = sentinel;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
+	dcp->hdmi_hpd = NULL;
+
+	dcp->hw.no_ext_idle = true;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
+	dcp->hw.no_ext_idle = false;
+
+	node.properties = &props[1];
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
+	node.properties = props;
+
+	dcp->hw = apple_dcp_hw_t8103;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
+
+	dcp->hw = apple_dcp_hw_t8112_dcpext;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
+}
+
+static void dcp_test_13_5_noop_work(struct work_struct *work)
+{
+}
+
+static void dcp_test_13_5_idle_cleanup(void *data)
+{
+	struct apple_dcp *dcp = data;
+
+	cancel_work_sync(&dcp->s2r_prewarm_work);
+	cancel_delayed_work_sync(&dcp->s2r_prewarm_off_wq);
+	dcp_test_ext_idle_cleanup(dcp);
+}
+
+static void dcp_test_13_5_idle_reset(struct dcp_test_13_5_idle_ctx *ctx)
+{
+	static const char compat[] = "apple,t8103-dcpext";
+
+	if (ctx->dcp.ext_idle_initialized) {
+		cancel_work_sync(&ctx->dcp.s2r_prewarm_work);
+		cancel_delayed_work_sync(&ctx->dcp.s2r_prewarm_off_wq);
+		cancel_delayed_work_sync(&ctx->dcp.ext_idle_wq);
+	}
+	memset(&ctx->dcp, 0, sizeof(ctx->dcp));
+	memset(&ctx->dev, 0, sizeof(ctx->dev));
+	memset(ctx->coproc_regs, 0, sizeof(ctx->coproc_regs));
+	ctx->nops = 0;
+	ctx->raise_ret = 1;
+	ctx->raise_calls = 0;
+	ctx->restore_auto_calls = 0;
+	ctx->rtkit_idle_ret = 0;
+	ctx->clear_run_on_idle_fail = false;
+	ctx->crash_on_idle_fail = false;
+	ctx->set_run_on_wake_fail = false;
+	ctx->domains_off_ret = 0;
+	ctx->domains_on_ret = 0;
+	ctx->streams_ret = 0;
+	ctx->rtkit_wake_ret = 0;
+	ctx->domains_off_before_pmgr = false;
+	ctx->domains_on_before_pmgr = false;
+	ctx->dcp_dart_dark = false;
+	ctx->disp_dart_dark = false;
+	ctx->dcp_streams = 0;
+	ctx->disp_streams = 0;
+	ctx->domains_off_disp_dart = NULL;
+	ctx->find_darts_calls = 0;
+	ctx->put_darts_calls = 0;
+	ctx->sleep_domains_on_calls = 0;
+	ctx->sleep_domains_off_calls = 0;
+
+	ctx->props[0].name = "apple,display-power";
+	ctx->props[0].next = &ctx->props[1];
+	ctx->props[1].name = "compatible";
+	ctx->props[1].length = sizeof(compat);
+	ctx->props[1].value = (void *)compat;
+	ctx->props[1].next = NULL;
+
+	ctx->node.name = "dcpext";
+	ctx->node.full_name = "dcpext";
+	ctx->node.properties = ctx->props;
+
+	ctx->dev.init_name = "dcp-13-5-idle-test";
+	ctx->dev.of_node = &ctx->node;
+	dev_set_drvdata(&ctx->dev, &ctx->dcp);
+
+	ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+		APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+
+	ctx->dcp.dev = &ctx->dev;
+	ctx->dcp.hw = apple_dcp_hw_t8103_dcpext;
+	ctx->dcp.fw_compat = DCP_FIRMWARE_V_13_5;
+	ctx->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	ctx->dcp.active = true;
+	ctx->dcp.rtk = (void *)1;
+	ctx->dcp.shmem = (void *)1;
+	ctx->dcp.coproc_reg = (void __iomem __force *)ctx->coproc_regs;
+	ctx->dcp.s2r_dcp_dart = &ctx->dcp_dart;
+	ctx->dcp.s2r_disp_dart = &ctx->disp_dart;
+	spin_lock_init(&ctx->dcp.hdr.lock);
+	spin_lock_init(&ctx->dcp.relink_lock);
+	spin_lock_init(&ctx->dcp.metadata.lock);
+	mutex_init(&ctx->dcp.hpd_mutex);
+	mutex_init(&ctx->dcp.ext_idle_lock);
+	mutex_init(&ctx->dcp.iomfb.lock);
+	mutex_init(&ctx->dcp.s2r_prewarm_lock);
+	mutex_init(&ctx->dcp.tb_event_lock);
+	init_waitqueue_head(&ctx->dcp.channels_idle_wq);
+	INIT_LIST_HEAD(&ctx->dcp.iomfb.pending);
+	INIT_LIST_HEAD(&ctx->dcp.iomfb.dropped);
+	INIT_WORK(&ctx->dcp.s2r_prewarm_work, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.s2r_prewarm_off_wq, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.ext_idle_wq, dcp_ext_idle_off_work);
+	INIT_DELAYED_WORK(&ctx->dcp.swap_watchdog_wq, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.iomfb.backlight_retry, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.typec_reconnect_wq, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.placeholder_edid_wq, dcp_test_13_5_noop_work);
+	INIT_WORK(&ctx->dcp.t8132_port_work, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.typec_relink_wq, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.typec_dropped_wq, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.announce_wq, dcp_test_13_5_noop_work);
+	INIT_WORK(&ctx->dcp.external_stop_work, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.external_stop_retry_wq, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.hdmi_settle_wq, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.hdmi_recheck_wq, dcp_test_13_5_noop_work);
+	INIT_WORK(&ctx->dcp.hdmi_reclaim_wq, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.link_recovery_wq, dcp_test_13_5_noop_work);
+	INIT_WORK(&ctx->dcp.tb_event_work, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.hotplug_retrain_retry_wq, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.hybrid_wq, dcp_test_13_5_noop_work);
+	INIT_WORK(&ctx->dcp.typec_dsc_wq, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.peer_recall_wq, dcp_test_13_5_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.hdmi_converter_off_wq, dcp_test_13_5_noop_work);
+	ctx->dcp.typec_work_enabled = true;
+	ctx->dcp.ext_idle_initialized = true;
+	ctx->dcp.ext_idle_state = DCP_EXT_IDLE_ON;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_ON;
+}
+
+/*
+ * Verify T8103 13.5 external idle-off ordering, no spurious wake across system
+ * suspend/resume when already dark, wake ordering on hotplug/hibernation,
+ * refused-idle rollback, and wake failure handling.
+ */
+static void dcp_ext_idle_13_5_off_wake_and_suspend(struct kunit *test)
+{
+	struct dcp_test_13_5_idle_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	bool kept_dark;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dcp_test_13_5_idle_cur = ctx;
+	dcp_test_13_5_idle_reset(ctx);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_test_13_5_idle_cleanup, &ctx->dcp),
+			0);
+
+	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_test_13_5_find_darts);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_test_13_5_put_darts);
+	kunit_activate_static_stub(test, dcp_coproc_raise_retained,
+				   dcp_test_13_5_coproc_raise_stub);
+	kunit_activate_static_stub(test, dcp_coproc_restore_auto,
+				   dcp_test_13_5_coproc_restore_stub);
+	kunit_activate_static_stub(test, dcp_s2r_13_5_a500, dcp_test_13_5_a500_stub);
+	kunit_activate_static_stub(test, dcp_13_5_rtkit_idle, dcp_test_13_5_rtkit_idle_stub);
+	kunit_activate_static_stub(test, dcp_s2r_idle_undo, dcp_test_13_5_idle_undo_stub);
+	kunit_activate_static_stub(test, dcp_s2r_mailbox_off, dcp_test_13_5_mailbox_off_stub);
+	kunit_activate_static_stub(test, dcp_s2r_ext_quiesce_endpoints,
+				   dcp_test_13_5_quiesce_endpoints_stub);
+	kunit_activate_static_stub(test, dcp_s2r_dart_power_dark,
+				   dcp_test_13_5_power_dark_stub);
+	kunit_activate_static_stub(test, dcp_s2r_dart_display_streams,
+				   dcp_test_13_5_display_streams_stub);
+	kunit_activate_static_stub(test, dcp_s2r_domains_off, dcp_test_13_5_domains_off_stub);
+	kunit_activate_static_stub(test, dcp_s2r_domains_on, dcp_test_13_5_domains_on_stub);
+	kunit_activate_static_stub(test, dcp_s2r_13_5_t8103_rtkit_wake,
+				   dcp_test_13_5_rtkit_wake_stub);
+	kunit_activate_static_stub(test, dcp_13_5_ext_idle_sleep_domains,
+				   dcp_test_13_5_sleep_domains_stub);
+
+	/* 1. Idle-off holds DISPEXT_CPU full, stops firmware, drains DARTs, and powers off. */
+	scoped_guard(mutex, &ctx->dcp.ext_idle_lock)
+		KUNIT_ASSERT_EQ(test, dcp_13_5_ext_idle_off(&ctx->dcp), 0);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 7U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_TEST_13_5_OP_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_TEST_13_5_OP_RTKIT_IDLE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_TEST_13_5_OP_MAILBOX_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_TEST_13_5_OP_DISP_STREAMS_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->ops[5], DCP_TEST_13_5_OP_DCP_STREAMS_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->ops[6], DCP_TEST_13_5_OP_DOMAINS_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->raise_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->disp_streams, dcp_s2r_t8103_ext.disp_streams);
+	KUNIT_EXPECT_EQ(test, ctx->dcp_streams, dcp_s2r_t8103_ext.dcp_streams);
+	KUNIT_EXPECT_EQ(test, ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)], 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp.s2r_fw_down));
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_domains_off);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->sleep_domains_off_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->sleep_domains_on_calls, 0U);
+
+	/* 2. Suspend while already dark keeps dcpext off without waking it. */
+	ctx->dcp.ext_idle_state = DCP_EXT_IDLE_OFF;
+	ctx->dcp.ext_idle_paused = true;
+	ctx->dcp.sleep_fw_runs = true;
+	ctx->nops = 0;
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(&ctx->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_sleep_dark);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.sleep_fw_runs);
+	KUNIT_EXPECT_TRUE(test, device_wakeup_path(&ctx->dev));
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+
+	/* Resume from s2idle stays dark without waking or touching PMGR domains. */
+	pm_suspend_clear_flags();
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(&ctx->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_sleep_dark);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+
+	/*
+	 * Resume from real deep sleep (pm_resume_via_firmware()) re-gates the
+	 * hardware-reset DISPEXT domains while keeping dcpext dark.
+	 */
+	if (IS_ENABLED(CONFIG_PM_SLEEP)) {
+		ctx->dcp.s2r_dcp_dart = NULL;
+		ctx->dcp.s2r_disp_dart = NULL;
+		ctx->domains_off_disp_dart = NULL;
+		ctx->find_darts_calls = 0;
+		ctx->put_darts_calls = 0;
+		ctx->nops = 0;
+		KUNIT_EXPECT_EQ(test, dcp_platform_suspend(&ctx->dev), 0);
+		KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
+		KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_sleep_dark);
+		pm_set_resume_via_firmware();
+		KUNIT_EXPECT_EQ(test, dcp_platform_resume(&ctx->dev), 0);
+		pm_suspend_clear_flags();
+		KUNIT_ASSERT_EQ(test, ctx->nops, 1U);
+		KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_DOMAINS_OFF);
+		KUNIT_EXPECT_EQ(test, ctx->find_darts_calls, 1U);
+		KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+		KUNIT_EXPECT_PTR_EQ(test, ctx->domains_off_disp_dart, &ctx->disp_dart);
+		KUNIT_EXPECT_NULL(test, ctx->dcp.s2r_dcp_dart);
+		KUNIT_EXPECT_NULL(test, ctx->dcp.s2r_disp_dart);
+		KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_sleep_dark);
+		KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+	}
+
+	/* 3. Uncertain power state must NOT stay dark on suspend; it wakes instead. */
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+	ctx->nops = 0;
+	ctx->raise_calls = 0;
+	ctx->restore_auto_calls = 0;
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend_mode(&ctx->dcp, false, true, &kept_dark), 0);
+	KUNIT_EXPECT_FALSE(test, kept_dark);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 6U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_DOMAINS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_TEST_13_5_OP_DCP_STREAMS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_TEST_13_5_OP_DISP_STREAMS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_TEST_13_5_OP_RTKIT_WAKE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[5], DCP_TEST_13_5_OP_RESTORE_AUTO);
+	KUNIT_EXPECT_EQ(test, ctx->raise_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 1U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_ON);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp.s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp.ext_idle_paused));
+
+	/* 4. Hibernation suspend (keep_13_5_dark=false) wakes an idle-off 13.5 dcpext. */
+	ctx->dcp.ext_idle_state = DCP_EXT_IDLE_OFF;
+	ctx->dcp.ext_idle_domains_off = true;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_OFF;
+	ctx->dcp.s2r_fw_down = true;
+	ctx->dcp.ext_idle_paused = true;
+	ctx->nops = 0;
+	ctx->raise_calls = 0;
+	ctx->restore_auto_calls = 0;
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(&ctx->dcp), 0);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 6U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_DOMAINS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_TEST_13_5_OP_DCP_STREAMS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_TEST_13_5_OP_DISP_STREAMS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_TEST_13_5_OP_RTKIT_WAKE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[5], DCP_TEST_13_5_OP_RESTORE_AUTO);
+	KUNIT_EXPECT_EQ(test, ctx->raise_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 1U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_ON);
+
+	/*
+	 * 5. Dark suspend disables Type-C work and blocks concurrent wakes
+	 * (hotplug and audio DMA) until dcp_platform_resume() finishes
+	 * re-gating domains and re-enables Type-C work.
+	 */
+	ctx->dcp.ext_idle_state = DCP_EXT_IDLE_OFF;
+	ctx->dcp.ext_idle_domains_off = true;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_OFF;
+	ctx->dcp.s2r_fw_down = true;
+	ctx->dcp.ext_idle_paused = true;
+	ctx->nops = 0;
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(&ctx->dev), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_sleep_dark);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.typec_work_enabled);
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake(&ctx->dcp), -EBUSY);
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake_internal(&ctx->dcp, true), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->dcp.ext_idle_audio_users, 0U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
+	if (IS_ENABLED(CONFIG_PM_SLEEP)) {
+		pm_set_resume_via_firmware();
+		KUNIT_EXPECT_EQ(test, dcp_platform_resume(&ctx->dev), 0);
+		pm_suspend_clear_flags();
+		KUNIT_ASSERT_EQ(test, ctx->nops, 1U);
+		KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_DOMAINS_OFF);
+	} else {
+		KUNIT_EXPECT_EQ(test, dcp_platform_resume(&ctx->dev), 0);
+	}
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_sleep_dark);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.typec_work_enabled);
+	/* Once resumed, a hotplug wake holds DISPEXT_CPU and restores auto-retention. */
+	ctx->nops = 0;
+	ctx->raise_calls = 0;
+	ctx->restore_auto_calls = 0;
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake(&ctx->dcp), 0);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 6U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_DOMAINS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_TEST_13_5_OP_DCP_STREAMS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_TEST_13_5_OP_DISP_STREAMS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_TEST_13_5_OP_RTKIT_WAKE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[5], DCP_TEST_13_5_OP_RESTORE_AUTO);
+	KUNIT_EXPECT_EQ(test, ctx->raise_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 1U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_ON);
+
+	/* 6. Refused idle while CPU RUN is still set undoes AP idle and restores auto-retention. */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->rtkit_idle_ret = -ETIMEDOUT;
+	scoped_guard(mutex, &ctx->dcp.ext_idle_lock)
+		KUNIT_EXPECT_EQ(test, dcp_13_5_ext_idle_off(&ctx->dcp), 1);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 5U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_TEST_13_5_OP_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_TEST_13_5_OP_RTKIT_IDLE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_TEST_13_5_OP_IDLE_UNDO);
+	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_TEST_13_5_OP_RESTORE_AUTO);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp.ext_idle_unsupported));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp.s2r_fw_down));
+
+	/* 7a. Halted idle (RUN cleared, !crashed) skips both undo and auto-retention restore. */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->rtkit_idle_ret = -EIO;
+	ctx->clear_run_on_idle_fail = true;
+	scoped_guard(mutex, &ctx->dcp.ext_idle_lock)
+		KUNIT_EXPECT_EQ(test, dcp_13_5_ext_idle_off(&ctx->dcp), -EIO);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_TEST_13_5_OP_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_TEST_13_5_OP_RTKIT_IDLE);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp.ext_idle_unsupported));
+
+	/* 7b. Crashed idle (crashed=true) skips both undo and dcp_coproc_restore_auto(). */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->rtkit_idle_ret = -EIO;
+	ctx->crash_on_idle_fail = true;
+	scoped_guard(mutex, &ctx->dcp.ext_idle_lock)
+		KUNIT_EXPECT_EQ(test, dcp_13_5_ext_idle_off(&ctx->dcp), -EIO);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_TEST_13_5_OP_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_TEST_13_5_OP_RTKIT_IDLE);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp.ext_idle_unsupported));
+
+	/*
+	 * 8a. Wake RTKit failure runs under the DISPEXT_CPU hold established
+	 * before DART/RTKit wake, clears RUN safely, keeps PS_AUTO_ENABLE clear
+	 * on the halted CPU, and latches FAILED with power ON.
+	 */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->dcp.ext_idle_state = DCP_EXT_IDLE_OFF;
+	ctx->dcp.ext_idle_domains_off = true;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_OFF;
+	ctx->dcp.s2r_fw_down = true;
+	ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] = 0;
+	ctx->rtkit_wake_ret = -ETIMEDOUT;
+	ctx->set_run_on_wake_fail = true;
+	scoped_guard(mutex, &ctx->dcp.ext_idle_lock)
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake_locked(&ctx->dcp), -ETIMEDOUT);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 6U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_DOMAINS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_TEST_13_5_OP_DCP_STREAMS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_TEST_13_5_OP_DISP_STREAMS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_TEST_13_5_OP_RTKIT_WAKE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[5], DCP_TEST_13_5_OP_MAILBOX_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->raise_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)], 0U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp.crashed));
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_ON);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_domains_off);
+	KUNIT_EXPECT_EQ(test, ctx->sleep_domains_on_calls, 1U);
+	/* Non-dark FAILED state (power ON, firmware down) must refuse suspend. */
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(&ctx->dcp), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(&ctx->dev), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.sleep_fw_runs);
+
+	/*
+	 * 8b. Wake CPU domain raise failure aborts before DART restore or RTKit
+	 * wake so coproc_reg MMIO is never touched under PS_AUTO_ENABLE retention
+	 * and firmware stays halted (s2r_fw_down == true).
+	 */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->dcp.ext_idle_state = DCP_EXT_IDLE_OFF;
+	ctx->dcp.ext_idle_domains_off = true;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_OFF;
+	ctx->dcp.s2r_fw_down = true;
+	ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] = 0;
+	ctx->raise_ret = -ETIMEDOUT;
+	scoped_guard(mutex, &ctx->dcp.ext_idle_lock)
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake_locked(&ctx->dcp), -ETIMEDOUT);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_DOMAINS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->raise_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp.s2r_fw_down));
+	KUNIT_EXPECT_EQ(test, ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)], 0U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp.crashed));
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_ON);
+	KUNIT_EXPECT_EQ(test, ctx->sleep_domains_on_calls, 1U);
+
+	/*
+	 * 8c. Wake DART stream restore failure aborts before RTKit wake and keeps
+	 * PS_AUTO_ENABLE clear on the halted coprocessor.
+	 */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->dcp.ext_idle_state = DCP_EXT_IDLE_OFF;
+	ctx->dcp.ext_idle_domains_off = true;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_OFF;
+	ctx->dcp.s2r_fw_down = true;
+	ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] = 0;
+	ctx->streams_ret = -EIO;
+	scoped_guard(mutex, &ctx->dcp.ext_idle_lock)
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake_locked(&ctx->dcp), -EIO);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_DOMAINS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_TEST_13_5_OP_DCP_STREAMS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->raise_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp.s2r_fw_down));
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp.crashed));
+
+	/*
+	 * 8d. Wake domain power-on failure clears driver_down when PMGR state
+	 * became UNCERTAIN (symmetric with dark resume), while keeping
+	 * driver_down set if dcp_s2r_domains_on() failed before touching PMGR.
+	 */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->dcp.ext_idle_state = DCP_EXT_IDLE_OFF;
+	ctx->dcp.ext_idle_domains_off = true;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_OFF;
+	ctx->dcp.s2r_fw_down = true;
+	ctx->domains_on_ret = -ETIMEDOUT;
+	scoped_guard(mutex, &ctx->dcp.ext_idle_lock)
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake_locked(&ctx->dcp), -ETIMEDOUT);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_DOMAINS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->sleep_domains_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_UNCERTAIN);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(&ctx->dev), -ETIMEDOUT);
+
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->dcp.ext_idle_state = DCP_EXT_IDLE_OFF;
+	ctx->dcp.ext_idle_domains_off = true;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_OFF;
+	ctx->dcp.s2r_fw_down = true;
+	ctx->domains_on_ret = -ENODEV;
+	ctx->domains_on_before_pmgr = true;
+	scoped_guard(mutex, &ctx->dcp.ext_idle_lock)
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake_locked(&ctx->dcp), -ENODEV);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_DOMAINS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->sleep_domains_on_calls, 0U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_OFF);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+
+	/*
+	 * 9. failed_dark refuses hibernation (keep_13_5_dark=false) so freeze/thaw
+	 * never touches unpowered T8020 DART MMIO, yet stays dark across system
+	 * sleep and re-gates domains on deep-sleep wake.
+	 */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->dcp.ext_idle_state = DCP_EXT_IDLE_FAILED;
+	ctx->dcp.ext_idle_err = -ETIMEDOUT;
+	ctx->dcp.ext_idle_domains_off = true;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_OFF;
+	ctx->dcp.s2r_fw_down = true;
+	ctx->dcp.crashed = true;
+	ctx->dcp.s2r_dcp_dart = NULL;
+	ctx->dcp.s2r_disp_dart = NULL;
+	KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(&ctx->dcp), -ETIMEDOUT);
+#ifdef CONFIG_HIBERNATION
+	KUNIT_EXPECT_EQ(test, dcp_platform_freeze(&ctx->dev), -ETIMEDOUT);
+#endif
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(&ctx->dev), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_sleep_dark);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.typec_work_enabled);
+	if (IS_ENABLED(CONFIG_PM_SLEEP)) {
+		pm_set_resume_via_firmware();
+		KUNIT_EXPECT_EQ(test, dcp_platform_resume(&ctx->dev), 0);
+		pm_suspend_clear_flags();
+		KUNIT_ASSERT_EQ(test, ctx->nops, 1U);
+		KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_DOMAINS_OFF);
+		KUNIT_EXPECT_EQ(test, ctx->find_darts_calls, 1U);
+		KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+		KUNIT_EXPECT_PTR_EQ(test, ctx->domains_off_disp_dart, &ctx->disp_dart);
+		KUNIT_EXPECT_NULL(test, ctx->dcp.s2r_dcp_dart);
+		KUNIT_EXPECT_NULL(test, ctx->dcp.s2r_disp_dart);
+		KUNIT_EXPECT_EQ(test, ctx->sleep_domains_off_calls, 1U);
+	} else {
+		KUNIT_EXPECT_EQ(test, dcp_platform_resume(&ctx->dev), 0);
+	}
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_sleep_dark);
+	/* Crashed dcpext keeps Type-C work disabled across dark resume. */
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.typec_work_enabled);
+
+	/* A second dark sleep while failed_dark stays balanced without re-disabling Type-C work. */
+	ctx->nops = 0;
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(&ctx->dev), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_sleep_dark);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.typec_work_enabled);
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(&ctx->dev), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_sleep_dark);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.typec_work_enabled);
+
+	/* S4 cold hibernation restore clears driver_down tracking and resets state to ON. */
+	ctx->sleep_domains_on_calls = 0;
+	dcp_ext_idle_hib_restore(&ctx->dcp);
+	KUNIT_EXPECT_EQ(test, ctx->sleep_domains_on_calls, 1U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_ON);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_domains_off);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_ON);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp.s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_sleep_dark);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp.ext_idle_paused));
+
+	/*
+	 * 10. Post-deep-sleep domain power-off failure clears driver_down tracking
+	 * while keeping ext_idle_domains_off=true (so shutdown skips piodma/RTKit
+	 * teardown against dark/uncertain DARTs), latches power=UNCERTAIN /
+	 * state=FAILED / crashed=true, keeps Type-C work disabled, and refuses
+	 * subsequent sleeps.
+	 */
+	if (IS_ENABLED(CONFIG_PM_SLEEP)) {
+		dcp_test_13_5_idle_reset(ctx);
+		ctx->dcp.ext_idle_state = DCP_EXT_IDLE_OFF;
+		ctx->dcp.ext_idle_domains_off = true;
+		ctx->dcp.ext_idle_power = DCP_EXT_POWER_OFF;
+		ctx->dcp.s2r_fw_down = true;
+		ctx->dcp.s2r_dcp_dart = NULL;
+		ctx->dcp.s2r_disp_dart = NULL;
+		ctx->domains_off_ret = -EIO;
+		KUNIT_EXPECT_EQ(test, dcp_platform_suspend(&ctx->dev), 0);
+		pm_set_resume_via_firmware();
+		KUNIT_EXPECT_EQ(test, dcp_platform_resume(&ctx->dev), 0);
+		pm_suspend_clear_flags();
+		KUNIT_EXPECT_EQ(test, ctx->find_darts_calls, 1U);
+		KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+		KUNIT_EXPECT_PTR_EQ(test, ctx->domains_off_disp_dart, &ctx->disp_dart);
+		KUNIT_EXPECT_NULL(test, ctx->dcp.s2r_dcp_dart);
+		KUNIT_EXPECT_NULL(test, ctx->dcp.s2r_disp_dart);
+		KUNIT_EXPECT_EQ(test, ctx->sleep_domains_on_calls, 1U);
+		KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_sleep_dark);
+		KUNIT_EXPECT_FALSE(test, ctx->dcp.typec_work_enabled);
+		KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_domains_off);
+		KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power,
+				(int)DCP_EXT_POWER_UNCERTAIN);
+		KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state,
+				(int)DCP_EXT_IDLE_FAILED);
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp.crashed));
+		/* Subsequent sleep is refused rather than treated as failed-dark. */
+		KUNIT_EXPECT_EQ(test, dcp_platform_suspend(&ctx->dev), -EIO);
+	}
+
+	/*
+	 * 11. dcp_ext_idle_off_work() error after s2r_fw_down=true while domains
+	 * stay powered on (stream stop or pre-PMGR domains_off error) reopens
+	 * both DARTs and keeps PS_AUTO_ENABLE clear on the halted CPU.
+	 */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->dcp.ext_idle_armed = true;
+	ctx->streams_ret = -EIO;
+	dcp_ext_idle_off_work(&ctx->dcp.ext_idle_wq.work);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp.s2r_fw_down));
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_ON);
+	KUNIT_EXPECT_EQ(test, ctx->raise_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp_dart_dark);
+	KUNIT_EXPECT_FALSE(test, ctx->disp_dart_dark);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->dcp.ext_idle_armed = true;
+	ctx->domains_off_ret = -EIO;
+	ctx->domains_off_before_pmgr = true;
+	dcp_ext_idle_off_work(&ctx->dcp.ext_idle_wq.work);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp.s2r_fw_down));
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_ON);
+	KUNIT_EXPECT_EQ(test, ctx->raise_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp_dart_dark);
+	KUNIT_EXPECT_FALSE(test, ctx->disp_dart_dark);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+
+	/* Post-PMGR uncertain-power failure keeps DARTs dark and skips auto-retention restore. */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->dcp.ext_idle_armed = true;
+	ctx->domains_off_ret = -ETIMEDOUT;
+	ctx->domains_off_before_pmgr = false;
+	ctx->domains_on_before_pmgr = false;
+	dcp_ext_idle_off_work(&ctx->dcp.ext_idle_wq.work);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp_dart_dark);
+	KUNIT_EXPECT_TRUE(test, ctx->disp_dart_dark);
+	KUNIT_EXPECT_EQ(test, ctx->raise_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 0U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power,
+			(int)DCP_EXT_POWER_UNCERTAIN);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+
+	/*
+	 * 12. Dark suspend/resume keeps Type-C work disable-depth balanced when
+	 * typec_work_enabled was already false (with !crashed) before suspend.
+	 */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->dcp.ext_idle_state = DCP_EXT_IDLE_OFF;
+	ctx->dcp.ext_idle_domains_off = true;
+	ctx->dcp.ext_idle_power = DCP_EXT_POWER_OFF;
+	ctx->dcp.s2r_fw_down = true;
+	ctx->dcp.typec_work_enabled = false;
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(&ctx->dev), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_sleep_dark);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_sleep_typec_disabled);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.typec_work_enabled);
+	pm_suspend_clear_flags();
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(&ctx->dev), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_sleep_dark);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_sleep_typec_disabled);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.typec_work_enabled);
+
+	/* Normal cycle with typec_work_enabled=true disables and re-enables cleanly. */
+	ctx->dcp.typec_work_enabled = true;
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(&ctx->dev), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_sleep_typec_disabled);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.typec_work_enabled);
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(&ctx->dev), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_sleep_typec_disabled);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.typec_work_enabled);
+}
+
+/*
+ * Verify dcp_s2r_13_5_suspend() holds DISP_CPU out of hardware auto-retention
+ * across dcp_13_5_quiesce_and_halt(), unwinds cleanly on raise failure, and
+ * restores PS_AUTO_ENABLE on quiesce failure only when firmware is not crashed.
+ */
+static void dcp_ext_idle_13_5_suspend_coproc_hold(struct kunit *test)
+{
+	struct dcp_test_13_5_idle_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dcp_test_13_5_idle_cur = ctx;
+	dcp_test_13_5_idle_reset(ctx);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_test_13_5_idle_cleanup, &ctx->dcp),
+			0);
+
+	kunit_activate_static_stub(test, dcp_s2r_13_5_wanted, dcp_test_13_5_wanted_stub);
+	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_test_13_5_find_darts);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_test_13_5_put_darts);
+	kunit_activate_static_stub(test, dcp_coproc_raise_retained,
+				   dcp_test_13_5_coproc_raise_stub);
+	kunit_activate_static_stub(test, dcp_coproc_restore_auto,
+				   dcp_test_13_5_coproc_restore_stub);
+	kunit_activate_static_stub(test, dcp_s2r_13_5_a500, dcp_test_13_5_a500_stub);
+	kunit_activate_static_stub(test, dcp_13_5_rtkit_idle, dcp_test_13_5_rtkit_idle_stub);
+	kunit_activate_static_stub(test, dcp_s2r_idle_undo, dcp_test_13_5_idle_undo_stub);
+	kunit_activate_static_stub(test, dcp_s2r_mailbox_off, dcp_test_13_5_mailbox_off_stub);
+	kunit_activate_static_stub(test, dcp_s2r_ext_quiesce_endpoints,
+				   dcp_test_13_5_quiesce_endpoints_stub);
+	kunit_activate_static_stub(test, dcp_s2r_dart_display_streams,
+				   dcp_test_13_5_display_streams_stub);
+
+	/* 1. Awake T8103 dcpext S2R raises DISPEXT_CPU before A500/idle/halt/streams. */
+	KUNIT_EXPECT_EQ(test, dcp_s2r_13_5_suspend(&ctx->dcp), 0);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 6U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_TEST_13_5_OP_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_TEST_13_5_OP_RTKIT_IDLE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_TEST_13_5_OP_MAILBOX_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_TEST_13_5_OP_DISP_STREAMS_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->ops[5], DCP_TEST_13_5_OP_DCP_STREAMS_OFF);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.s2r_13_5_stopped);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)], 0U);
+
+	/* 2. CPU domain raise failure unwinds DARTs and refuses sleep with -EBUSY. */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->raise_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_13_5_suspend(&ctx->dcp), -EBUSY);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.s2r_13_5_stopped);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)],
+			(u32)APPLE_DCP_COPROC_CPU_CONTROL_RUN);
+
+	/* 3. Quiesce failure while !crashed undoes AP idle and restores PS_AUTO_ENABLE. */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->rtkit_idle_ret = -ETIME;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_13_5_suspend(&ctx->dcp), -EBUSY);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 5U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_TEST_13_5_OP_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_TEST_13_5_OP_RTKIT_IDLE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_TEST_13_5_OP_IDLE_UNDO);
+	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_TEST_13_5_OP_RESTORE_AUTO);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.s2r_13_5_stopped);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+
+	/* 4a. Quiesce failure with crashed=true skips undo and restore. */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->rtkit_idle_ret = -EIO;
+	ctx->crash_on_idle_fail = true;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_13_5_suspend(&ctx->dcp), -EBUSY);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_TEST_13_5_OP_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_TEST_13_5_OP_RTKIT_IDLE);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.s2r_13_5_stopped);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+
+	/* 4b. Quiesce failure with RUN cleared (!crashed) also skips undo and restore. */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->rtkit_idle_ret = -ETIME;
+	ctx->clear_run_on_idle_fail = true;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_13_5_suspend(&ctx->dcp), -EBUSY);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_TEST_13_5_OP_A500);
+	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_TEST_13_5_OP_RTKIT_IDLE);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.s2r_13_5_stopped);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+
+	/* 5. Internal T8103 DCP also holds DISP0_CPU full across S2R quiesce. */
+	dcp_test_13_5_idle_reset(ctx);
+	ctx->dcp.hw = apple_dcp_hw_t8103;
+	ctx->dcp.pipe_off = true;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_13_5_suspend(&ctx->dcp), 0);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 6U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_TEST_13_5_OP_RAISE);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_TEST_13_5_OP_A500);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.s2r_13_5_stopped);
+	KUNIT_EXPECT_EQ(test, ctx->restore_auto_calls, 0U);
+}
+
 static void dcp_firmware_j313_brightness_cap(struct kunit *test)
 {
 	static const char j313_compat[] = "apple,panel-j313\0apple,panel";
@@ -2708,6 +3759,9 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_fixed_phy_disabled_probe),
 	KUNIT_CASE(dcp_h17p_external_refusal_disables_routes),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
+	KUNIT_CASE(dcp_ext_idle_13_5_capability),
+	KUNIT_CASE(dcp_ext_idle_13_5_off_wake_and_suspend),
+	KUNIT_CASE(dcp_ext_idle_13_5_suspend_coproc_hold),
 	KUNIT_CASE(dcp_ext_idle_hdmi_busy_guards),
 	KUNIT_CASE(dcp_ext_idle_audio_domains),
 	KUNIT_CASE(dcp_peer_over_rate_check_v27),

@@ -42,6 +42,11 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
         "\tif (READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->sleep_cold_stopped) ||",
         "\tif (READ_ONCE(dcp->s2r_fw_down) ||",
     ),
+    "treat-retained-as-off": (
+        "dcp.c",
+        "\tif (pwr == DCP_COPROC_POWER_RETAINED)\n\t\treturn true;",
+        "\tif (pwr == DCP_COPROC_POWER_RETAINED)\n\t\treturn false;",
+    ),
 }
 
 HARNESS = r"""
@@ -86,6 +91,8 @@ enum system_states {
 static enum system_states system_state = SYSTEM_RUNNING;
 static bool fake_hibernating;
 static int fake_sleep_domain_check_ret;
+static bool fake_sleep_domain_is_down;
+static bool fake_sleep_domain_on = true;
 static bool fake_sleep_domain_full = true;
 
 struct device_node { int dummy; };
@@ -133,6 +140,8 @@ static struct device_node *of_parse_phandle(const struct device_node *np, const 
 }
 static void of_node_put(struct device_node *np) { (void)np; }
 static int apple_sleep_domain_check(struct device_node *pd) { (void)pd; return fake_sleep_domain_check_ret; }
+static bool apple_sleep_domain_is_down(struct device_node *pd) { (void)pd; return fake_sleep_domain_is_down; }
+static bool apple_sleep_domain_on(struct device_node *pd) { (void)pd; return fake_sleep_domain_on; }
 static bool apple_sleep_domain_full(struct device_node *pd) { (void)pd; return fake_sleep_domain_full; }
 static void dcp_ext272_unbind_native(struct apple_dcp *dcp) { (void)dcp; }
 static int dcp_retain_live_session(struct apple_dcp *dcp)
@@ -299,15 +308,55 @@ int main(void)
 		dcp.coproc_reg = ERR_PTR(-19);
 		assert(!dcp_coproc_running(&dcp));
 
-		/* 11. Powered-down DISP_CPU domain skips coproc MMIO read. */
+		/*
+		 * 11. Distinguish powered-down DISP_CPU (driver_down or PS_ACTUAL == 0)
+		 * from hardware PS_AUTO_ENABLE retention (0 < PS_ACTUAL < 0xf):
+		 * powered-off skips MMIO and returns false; auto-retained skips MMIO
+		 * and treats firmware as live so dcp_release_rtkit() retains DMA.
+		 */
 		{
 			struct device_node np = {};
 			dev.of_node = &np;
 			dcp.coproc_reg = fake_coproc;
 			fake_sleep_domain_check_ret = 0;
+
+			/* PS_ACTUAL == 0: genuinely powered off */
+			fake_coproc[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+				APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+			fake_sleep_domain_is_down = false;
+			fake_sleep_domain_on = false;
 			fake_sleep_domain_full = false;
 			assert(!dcp_coproc_running(&dcp));
+
+			/* driver_down latched: powered off */
+			fake_sleep_domain_is_down = true;
+			fake_sleep_domain_on = true;
 			fake_sleep_domain_full = true;
+			assert(!dcp_coproc_running(&dcp));
+
+			/* Auto-retained (0 < PS_ACTUAL < 0xf): live, do not read MMIO */
+			fake_coproc[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] = 0;
+			fake_sleep_domain_is_down = false;
+			fake_sleep_domain_on = true;
+			fake_sleep_domain_full = false;
+			assert(dcp_coproc_running(&dcp));
+			free_calls = retain_free_calls = shmem_free_calls = retain_session_calls = 0;
+			dcp.retain_dma = false;
+			dcp.quiescing = false;
+			dcp.rtk = &rtk;
+			dcp.shmem = &dev;
+			dcp.shmem_iova = 0x700000;
+			dcp_release_rtkit(&dcp);
+			assert(retain_session_calls == 1 && dcp.retain_dma && dcp.quiescing);
+			assert(free_calls == 0 && retain_free_calls == 1);
+			assert(shmem_free_calls == 0 && dcp.shmem == &dev &&
+			       dcp.shmem_iova == 0x700000);
+
+			/* Full power (PS_ACTUAL == 0xf): reads RUN bit directly */
+			fake_sleep_domain_full = true;
+			assert(!dcp_coproc_running(&dcp));
+			fake_coproc[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+				APPLE_DCP_COPROC_CPU_CONTROL_RUN;
 			assert(dcp_coproc_running(&dcp));
 			dev.of_node = NULL;
 		}
@@ -354,7 +403,8 @@ def main() -> int:
     extracted = "\n\n".join([
         function(iomfb_c_src, r"^void iomfb_free_shmem\([^\n]*\n\{"),
         function(dcp_src, r"^static bool dcp_shutdown_domains_off\([^\n]*\n\{"),
-        function(dcp_src, r"^static bool dcp_coproc_reg_readable\([^\n]*\n\{"),
+        function(dcp_src, r"^enum dcp_coproc_power \{") + ";",
+        function(dcp_src, r"^static enum dcp_coproc_power dcp_coproc_power_state\([^\n]*\n\{"),
         function(dcp_src, r"^static bool dcp_coproc_running\([^\n]*\n\{"),
         function(dcp_src, r"^static bool dcp_unbind_wakes_ext_idle\([^\n]*\n\{"),
         function(dcp_src, r"^static void dcp_rtkit_free\([^\n]*\n\{"),

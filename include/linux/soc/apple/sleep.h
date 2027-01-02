@@ -368,12 +368,23 @@ void apple_sleep_usb_set_wake_ports(unsigned long ports);
  * the domain alone and which apple_sleep_domain_check() reports beforehand.
  */
 int apple_sleep_domain_set(struct device_node *pd, bool on);
+/* Record or clear driver-managed power-down tracking for @pd without PMGR MMIO. */
+int apple_sleep_domain_track(struct device_node *pd, bool down);
+/*
+ * Hold an active or auto-retained @pd at full power with PS_AUTO_ENABLE clear
+ * (hold == true) across register accesses (returning -ENODEV if powered off or
+ * driver-down), or re-enable PS_AUTO_ENABLE (hold == false). Callers must
+ * serialize concurrent hold/release and power-down operations on @pd.
+ */
+int apple_sleep_domain_hold(struct device_node *pd, bool hold);
 int apple_sleep_domain_check(struct device_node *pd);
 
 /* For the PMGR's driver at the wake: a driver took @pd down and brings it up itself. */
 bool apple_sleep_domain_is_down(struct device_node *pd);
 /* @pd at full power, so its block's registers answer (false if unknown). */
 bool apple_sleep_domain_full(struct device_node *pd);
+/* @pd powered on (actual state non-zero, including clock-gated retention). */
+bool apple_sleep_domain_on(struct device_node *pd);
 bool apple_sleep_domain_kept(struct device_node *pd);
 
 /* For the port controller wired to the fixed hub's @port, as it arms USB wake. */
@@ -778,6 +789,16 @@ static inline int apple_sleep_domain_set(struct device_node *pd, bool on)
 	return -ENODEV;
 }
 
+static inline int apple_sleep_domain_track(struct device_node *pd, bool down)
+{
+	return -ENODEV;
+}
+
+static inline int apple_sleep_domain_hold(struct device_node *pd, bool hold)
+{
+	return -ENODEV;
+}
+
 static inline int apple_sleep_domain_check(struct device_node *pd)
 {
 	return -ENODEV;
@@ -789,6 +810,11 @@ static inline bool apple_sleep_domain_is_down(struct device_node *pd)
 }
 
 static inline bool apple_sleep_domain_full(struct device_node *pd)
+{
+	return false;
+}
+
+static inline bool apple_sleep_domain_on(struct device_node *pd)
 {
 	return false;
 }

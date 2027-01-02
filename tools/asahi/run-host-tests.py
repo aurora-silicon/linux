@@ -1162,7 +1162,8 @@ ASAHI_TESTS = {
                                    'discard-keeps-defer-flag', 'dptxport-no-defer-unit0'), []),
     # DP tunnel prepare runs pre-commit in route activation and unwinds on failure.
     'dcp-shutdown-idle-tests.py': [([], PASS)] + mutations(
-        '--mutation', ('wake-on-shutdown', 'drop-ext-idle-domains-off', 'drop-s2r-fw-down-iomfb'), []),
+        '--mutation', ('wake-on-shutdown', 'drop-ext-idle-domains-off',
+                       'drop-s2r-fw-down-iomfb', 'treat-retained-as-off'), []),
     'dcp-tunnel-prepare-tests.py': [([], PASS)]
         + mutations('--mutation', ('ignore-preselect-fail',
                                    'fail-on-preselect-enoent',
