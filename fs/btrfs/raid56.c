@@ -944,7 +944,10 @@ static void rbio_endio_bio_list(struct bio *cur, blk_status_t status)
 static void rbio_orig_end_io(struct btrfs_raid_bio *rbio, blk_status_t status)
 {
 	struct bio *cur = bio_list_get(&rbio->bio_list);
-	struct bio *extra;
+
+	/* An RMW rbio must have RBIO_RMW_LOCKED_BIT set. */
+	if (rbio->operation == BTRFS_RBIO_WRITE)
+		ASSERT(test_bit(RBIO_RMW_LOCKED_BIT, &rbio->flags));
 
 	kfree(rbio->csum_buf);
 	bitmap_free(rbio->csum_bitmap);
@@ -958,21 +961,11 @@ static void rbio_orig_end_io(struct btrfs_raid_bio *rbio, blk_status_t status)
 	 */
 	bitmap_clear(&rbio->dbitmap, 0, rbio->stripe_nsectors);
 
-	/*
-	 * At this moment, rbio->bio_list is empty, however since rbio does not
-	 * always have RBIO_RMW_LOCKED_BIT set and rbio is still linked on the
-	 * hash list, rbio may be merged with others so that rbio->bio_list
-	 * becomes non-empty.
-	 * Once unlock_stripe() is done, rbio->bio_list will not be updated any
-	 * more and we can call bio_endio() on all queued bios.
-	 */
 	unlock_stripe(rbio);
-	extra = bio_list_get(&rbio->bio_list);
+	ASSERT(bio_list_empty(&rbio->bio_list));
 	free_raid_bio(rbio);
 
 	rbio_endio_bio_list(cur, status);
-	if (extra)
-		rbio_endio_bio_list(extra, status);
 }
 
 /*
@@ -1095,7 +1088,7 @@ static struct btrfs_raid_bio *alloc_rbio(struct btrfs_fs_info *fs_info,
 	}
 
 	bio_list_init(&rbio->bio_list);
-	init_waitqueue_head(&rbio->io_wait);
+	init_completion(&rbio->io_done);
 	INIT_LIST_HEAD(&rbio->plug_list);
 	spin_lock_init(&rbio->bio_list_lock);
 	INIT_LIST_HEAD(&rbio->stripe_cache);
@@ -1689,7 +1682,19 @@ static void raid_wait_read_end_io(struct bio *bio)
 
 	bio_put(bio);
 	if (atomic_dec_and_test(&rbio->stripes_pending))
-		wake_up(&rbio->io_wait);
+		complete(&rbio->io_done);
+}
+
+/*
+ * Prepare to wait for the nr bios about to be submitted. With none there is
+ * nothing to wait for.
+ */
+static void rbio_prepare_io_wait(struct btrfs_raid_bio *rbio, int nr)
+{
+	reinit_completion(&rbio->io_done);
+	atomic_set(&rbio->stripes_pending, nr);
+	if (nr == 0)
+		complete(&rbio->io_done);
 }
 
 static void submit_read_wait_bio_list(struct btrfs_raid_bio *rbio,
@@ -1697,7 +1702,7 @@ static void submit_read_wait_bio_list(struct btrfs_raid_bio *rbio,
 {
 	struct bio *bio;
 
-	atomic_set(&rbio->stripes_pending, bio_list_size(bio_list));
+	rbio_prepare_io_wait(rbio, bio_list_size(bio_list));
 	while ((bio = bio_list_pop(bio_list))) {
 		bio->bi_end_io = raid_wait_read_end_io;
 
@@ -1710,7 +1715,7 @@ static void submit_read_wait_bio_list(struct btrfs_raid_bio *rbio,
 		submit_bio(bio);
 	}
 
-	wait_event(rbio->io_wait, atomic_read(&rbio->stripes_pending) == 0);
+	wait_for_completion_io(&rbio->io_done);
 }
 
 static int alloc_rbio_data_pages(struct btrfs_raid_bio *rbio)
@@ -2400,7 +2405,7 @@ static void raid_wait_write_end_io(struct bio *bio)
 		rbio_update_error_bitmap(rbio, bio);
 	bio_put(bio);
 	if (atomic_dec_and_test(&rbio->stripes_pending))
-		wake_up(&rbio->io_wait);
+		complete(&rbio->io_done);
 }
 
 static void submit_write_bios(struct btrfs_raid_bio *rbio,
@@ -2408,7 +2413,7 @@ static void submit_write_bios(struct btrfs_raid_bio *rbio,
 {
 	struct bio *bio;
 
-	atomic_set(&rbio->stripes_pending, bio_list_size(bio_list));
+	rbio_prepare_io_wait(rbio, bio_list_size(bio_list));
 	while ((bio = bio_list_pop(bio_list))) {
 		bio->bi_end_io = raid_wait_write_end_io;
 
@@ -2514,7 +2519,7 @@ static void rmw_rbio(struct btrfs_raid_bio *rbio)
 	/* We should have at least one bio assembled. */
 	ASSERT(bio_list_size(&bio_list));
 	submit_write_bios(rbio, &bio_list);
-	wait_event(rbio->io_wait, atomic_read(&rbio->stripes_pending) == 0);
+	wait_for_completion_io(&rbio->io_done);
 
 	/* We may have more errors than our tolerance during the read. */
 	for (sectornr = 0; sectornr < rbio->stripe_nsectors; sectornr++) {
@@ -2527,6 +2532,24 @@ static void rmw_rbio(struct btrfs_raid_bio *rbio)
 		}
 	}
 out:
+	/*
+	 * If we hit an error early, the rbio won't get
+	 * RBIO_RMW_LOCKED_BIT bit set, and can cause unexpected
+	 * merge during rbio_orig_end_io().
+	 *
+	 * So set that flag before calling rbio_orig_end_io(), and
+	 * we have to hold the bio_list_lock, to make sure
+	 * rbio_can_merge() and merge_rbio() are seeing a stable
+	 * flag.
+	 */
+	if (ret < 0) {
+		spin_lock(&rbio->bio_list_lock);
+		set_bit(RBIO_RMW_LOCKED_BIT, &rbio->flags);
+		spin_unlock(&rbio->bio_list_lock);
+
+		/* Failed write, don't cache for page stealing. */
+		clear_bit(RBIO_CACHE_READY_BIT, &rbio->flags);
+	}
 	rbio_orig_end_io(rbio, errno_to_blk_status(ret));
 }
 
@@ -2974,7 +2997,9 @@ static void scrub_rbio(struct btrfs_raid_bio *rbio)
 	 * and writeback the good content.
 	 */
 	ret = finish_parity_scrub(rbio);
-	wait_event(rbio->io_wait, atomic_read(&rbio->stripes_pending) == 0);
+	/* It submitted its writes if and only if it returned 0. */
+	if (ret == 0)
+		wait_for_completion_io(&rbio->io_done);
 	for (sector_nr = 0; sector_nr < rbio->stripe_nsectors; sector_nr++) {
 		int found_errors;
 
