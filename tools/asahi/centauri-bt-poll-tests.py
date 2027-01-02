@@ -261,6 +261,7 @@ typedef uint64_t dma_addr_t;
 #define __iomem
 #define SZ_1M 0x100000
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define DECLARE_BITMAP(name, bits) unsigned long name[((bits) + 63) / 64]
 #define READ_ONCE(x) (x)
 #define container_of(ptr, type, member) \
 	((type *)((char *)(ptr) - offsetof(type, member)))
@@ -283,10 +284,13 @@ typedef uint64_t dma_addr_t;
 #define HCI_EV_CONN_REQUEST 0x04
 #define HCI_EV_DISCONN_COMPLETE 0x05
 #define HCI_EV_ENCRYPT_CHANGE 0x08
+#define HCI_EV_CMD_COMPLETE 0x0e
 #define HCI_EV_CMD_STATUS 0x0f
 #define HCI_EV_SYNC_CONN_COMPLETE 0x2c
 #define HCI_EV_LE_META 0x3e
 #define HCI_OP_CREATE_CONN 0x0405
+#define HCI_OP_LE_SET_CIG_PARAMS 0x2062
+#define HCI_OP_LE_SET_CIG_PARAMS_TEST 0x2063
 #define CEN_OP_HRB_CREATE_CONN 0xff7b
 struct hci_ev_conn_complete { u8 b[11]; };
 struct hci_ev_sync_conn_complete { u8 b[17]; };
@@ -362,6 +366,7 @@ static bool cen_tx_ready(struct cen_bt *bt, struct sk_buff_head *queue, u16 ring
 	return false;
 }
 static unsigned int cen_poll_max_ms(struct hci_dev *hdev) { (void)hdev; return 8; }
+static bool cen_has_rt_audio(struct hci_dev *hdev) { (void)hdev; return false; }
 static void cen_queue_fault_locked(struct cen_bt *bt) { bt->running = false; }
 static void cen_fixup_event(struct cen_bt *bt, struct sk_buff *skb) { (void)bt; (void)skb; }
 static void cen_normalize_ext_adv(struct sk_buff *skb) { (void)skb; }
