@@ -4,7 +4,7 @@
  * reasons, the codec, the amplifiers, the port controllers and the trackpad
  * actuator. Their ADTs have the same nodes for all of it.
  *
- * target-type: J514c, J514m, J516m
+ * target-type: J514m, J516m
  *
  * Copyright The Asahi Linux Contributors
  */

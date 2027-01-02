@@ -71,7 +71,7 @@ class T6031SepTest(unittest.TestCase):
 
     def test_m3_max_boards_describe_sep_and_sensor(self):
         boards = [
-            ("t6031-j514c", "apple/mesacal-j514c.bin", "disabled"),
+            ("t6031-j514c", "apple/mesacal-j514c.bin", "okay"),
             ("t6031-j516c", "apple/mesacal-j516c.bin", "okay"),
             ("t6034-j514m", "apple/mesacal-j514m.bin", "disabled"),
             ("t6034-j516m", "apple/mesacal-j516m.bin", "disabled"),
