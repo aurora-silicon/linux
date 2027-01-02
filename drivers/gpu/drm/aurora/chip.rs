@@ -2972,7 +2972,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         32768,
-        CHIP_F_NO_VERTEX_CLUSTERING,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_IDLE_POWER_OFF,
         1,
         2,
         0x04_0800_0000,
