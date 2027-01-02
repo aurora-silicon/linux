@@ -124,7 +124,11 @@ impl SepData {
             return;
         }
         let delay = time::msecs_to_jiffies(delay_ms).max(1);
-        let _ = workqueue::system_dfl()
+        // Freezable, like `stac_work` and `pnon_work`: a suspend waits for an
+        // in-flight bring-up or hwrng-survey tick to finish before devices go
+        // down and stops later ticks from running `run_bringup()`, registering
+        // misc devices, or publishing `PHASE_READY` during `.suspend`.
+        let _ = workqueue::system_freezable()
             .enqueue_delayed::<Arc<SepData>, SETTLE_WORK_ID>(this.clone(), delay);
     }
 

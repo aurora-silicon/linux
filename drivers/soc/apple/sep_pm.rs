@@ -56,7 +56,7 @@ impl SepData {
             _ => return Err(EBUSY),
         }
         // One that didn't come up still runs: a commit over it resets the SoC.
-        if self.phase.load(Relaxed) != PHASE_READY || !self.endpoint_present(proto::EP_CONTROL) {
+        if self.phase.load(Acquire) != PHASE_READY || !self.endpoint_present(proto::EP_CONTROL) {
             dev_err_ratelimited!(
                 self.dev,
                 "deep sleep refused: the enclave did not finish coming up, so it can't be put to sleep\n"
@@ -225,6 +225,30 @@ impl SepData {
             Some(_) => Ok(()),
             None => Err(ETIMEDOUT),
         }
+    }
+
+    /// Before a deep sleep, with nothing suspended yet: whether the enclave
+    /// cannot accept a deep-sleep request right now or stopped answering.
+    pub(crate) fn deep_sleep_vetoed(&self) -> bool {
+        let state = pm::DeepSleepState {
+            shutting_down: self.shutting_down.load(Relaxed),
+            registered: self.registered.load(Acquire),
+            ready_phase: self.phase.load(Acquire) == PHASE_READY,
+            has_control: self.endpoint_present(proto::EP_CONTROL),
+            platform_commit: pm::platform_commit(),
+            sleep_at_suspend: self.sleep_at_suspend.load(Relaxed),
+            sleep_unanswered: self.sleep_unanswered.load(Relaxed),
+            gate: self.sleep_gate(),
+        };
+        if let Some(reason) = pm::deep_sleep_unready(state) {
+            dev_info_ratelimited!(
+                self.dev,
+                "deep sleep vetoed: {}; suspending to idle\n",
+                reason
+            );
+            return true;
+        }
+        self.silent_before_sleep()
     }
 
     /// Before a deep sleep, with nothing suspended yet: whether the enclave stopped answering.
