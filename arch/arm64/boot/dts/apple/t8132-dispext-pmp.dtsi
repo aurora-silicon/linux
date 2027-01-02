@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * PMP requests of the two external display coprocessors on M4 (T8132) laptops.
+ * PMP requests of the two external display coprocessors on M4 (T8132) laptops and iMacs.
  *
  * Records 16 and 17 of the ADT's iop-pmp-nub soc-device table are DISPEXT0 and
- * DISPEXT1; the table is the same on the J604, J713 and J715. Each external DCP
- * needs its own acknowledged request for the PMP to scale its display clock
+ * DISPEXT1; the table is the same on the J604, J713, J715, J623 and J624. Each
+ * external DCP needs its own acknowledged request for the PMP to scale its display clock
  * above the boot rate, and without it the driver leaves out the faster modes.
  */
 
