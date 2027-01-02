@@ -4838,12 +4838,18 @@ static int apple_pcie_disable_link_state_default(struct pci_dev *pdev, int state
 static int (*apple_pcie_disable_link_state_fn)(struct pci_dev *pdev, int state) =
 	apple_pcie_disable_link_state_default;
 
+#define APPLE_PCIE_NEO_LINK_STATE_DISABLE \
+	(PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1_1 | PCIE_LINK_STATE_L1_2 | \
+	 PCIE_LINK_STATE_L1_1_PCIPM | PCIE_LINK_STATE_L1_2_PCIPM | \
+	 PCIE_LINK_STATE_CLKPM)
+
 /*
- * T8140 retains the bootloader clock policy and has no qualified runtime
- * ASPM or Clock PM on its radio link. Disable all link power states as soon
- * as the secondary bus is scanned, before drivers bind or userspace changes
- * the global ASPM policy (e.g. to powersupersave before a late-bound or
- * rescanned radio driver attaches).
+ * T8140 retains the bootloader clock policy and supports plain ASPM L1 on its
+ * radio link, while L0s, L1 PM Substates (L1.1/L1.2), and Clock PM are not
+ * qualified (enabling L1.2 drops the link). Mask all unqualified states as soon
+ * as the secondary bus is scanned, before drivers bind or userspace changes the
+ * global ASPM policy (e.g. to powersupersave before a late-bound or rescanned
+ * radio driver attaches).
  */
 static void apple_pcie_neo_disable_link_pm_dev(struct pci_dev *pdev, bool log)
 {
@@ -4851,13 +4857,14 @@ static void apple_pcie_neo_disable_link_pm_dev(struct pci_dev *pdev, bool log)
 
 	if (!pdev || pci_is_root_bus(pdev->bus) || !pci_is_pcie(pdev))
 		return;
-	ret = apple_pcie_disable_link_state_fn(pdev, PCIE_LINK_STATE_ALL);
+	ret = apple_pcie_disable_link_state_fn(pdev,
+					       APPLE_PCIE_NEO_LINK_STATE_DISABLE);
 	if (ret == -EINVAL)	/* no ASPM link state on this link */
 		return;
 	if (ret)
 		pci_warn(pdev, "cannot turn link PM off: %d\n", ret);
 	else if (log)
-		pci_info(pdev, "ASPM and Clock PM off: host retains bootloader clocks\n");
+		pci_info(pdev, "L0s, L1SS, and Clock PM off; ASPM L1 permitted\n");
 }
 
 static void apple_pcie_neo_disable_link_pm(struct pci_dev *root, bool log)
@@ -5664,8 +5671,7 @@ static int apple_pcie_tunnel_pci_notify(struct notifier_block *nb,
 		if (pcie->hw->retain_clocks) {
 			if (pci_pcie_type(pdev) == PCI_EXP_TYPE_ROOT_PORT)
 				pcie_aspm_remove_cap(pdev,
-						     PCI_EXP_LNKCAP_ASPM_L0S |
-						     PCI_EXP_LNKCAP_ASPM_L1);
+						     PCI_EXP_LNKCAP_ASPM_L0S);
 			break;
 		}
 		pm_runtime_get_noresume(&pdev->dev);

@@ -1165,7 +1165,7 @@ static void apple_pcie_t8140_link_pm_test(struct kunit *test)
 			0);
 	apple_pcie_disable_link_state_fn = apple_pcie_test_disable_link_state;
 
-	/* Root port addition strips L0s/L1 caps without taking tunnel PM refs. */
+	/* Root port addition strips L0s while keeping L1 and skips tunnel PM refs. */
 #ifdef CONFIG_PM
 	usage_before = atomic_read(&root->dev.power.usage_count);
 #endif
@@ -1176,7 +1176,7 @@ static void apple_pcie_t8140_link_pm_test(struct kunit *test)
 			NOTIFY_OK);
 #ifdef CONFIG_PCIEASPM
 	KUNIT_EXPECT_EQ(test, (int)root->aspm_l0s_support, 0);
-	KUNIT_EXPECT_EQ(test, (int)root->aspm_l1_support, 0);
+	KUNIT_EXPECT_EQ(test, (int)root->aspm_l1_support, 1);
 #endif
 #ifdef CONFIG_PM
 	KUNIT_EXPECT_EQ(test, atomic_read(&root->dev.power.usage_count), usage_before);
@@ -1207,16 +1207,24 @@ static void apple_pcie_t8140_link_pm_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&ep->dev.power.usage_count), usage_before);
 #endif
 
-	/* Root bus devices are ignored; secondary bus scan disables all link PM. */
+	/* Disable mask blocks L0s, L1SS, and Clock PM while leaving L1 allowed. */
+	KUNIT_EXPECT_EQ(test,
+			APPLE_PCIE_NEO_LINK_STATE_DISABLE & PCIE_LINK_STATE_L1,
+			0);
+	KUNIT_EXPECT_EQ(test,
+			APPLE_PCIE_NEO_LINK_STATE_DISABLE | PCIE_LINK_STATE_L1,
+			PCIE_LINK_STATE_ALL);
+
+	/* Root bus devices are ignored; secondary bus scan masks unqualified PM. */
 	apple_pcie_neo_disable_link_pm_dev(root, true);
 	KUNIT_EXPECT_EQ(test, rec.calls, 0U);
 
 	apple_pcie_neo_disable_link_pm(root, true);
 	KUNIT_EXPECT_EQ(test, rec.calls, 1U);
 	KUNIT_EXPECT_PTR_EQ(test, rec.last_dev, ep);
-	KUNIT_EXPECT_EQ(test, rec.last_state, PCIE_LINK_STATE_ALL);
+	KUNIT_EXPECT_EQ(test, rec.last_state, APPLE_PCIE_NEO_LINK_STATE_DISABLE);
 
-	/* Late driver bind re-asserts link PM off before pci_assign_irq()/probe. */
+	/* Late driver bind re-asserts L0s/L1SS/Clock PM off before probe. */
 	KUNIT_EXPECT_EQ(test,
 			apple_pcie_tunnel_pci_notify(&pcie->tunnel_pci_nb,
 						     BUS_NOTIFY_BIND_DRIVER,
@@ -1224,7 +1232,7 @@ static void apple_pcie_t8140_link_pm_test(struct kunit *test)
 			NOTIFY_OK);
 	KUNIT_EXPECT_EQ(test, rec.calls, 2U);
 	KUNIT_EXPECT_PTR_EQ(test, rec.last_dev, ep);
-	KUNIT_EXPECT_EQ(test, rec.last_state, PCIE_LINK_STATE_ALL);
+	KUNIT_EXPECT_EQ(test, rec.last_state, APPLE_PCIE_NEO_LINK_STATE_DISABLE);
 
 	/* -EINVAL (no ASPM link state) is tolerated silently without warning. */
 	rec.ret = -EINVAL;

@@ -1550,8 +1550,11 @@ static int bt7932_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = bt7932_wait_for_wifi(pdev);
 	if (ret)
 		return ret;
-	/* Admission was qualified with ASPM and clock PM off on this link. */
-	ret = pci_disable_link_state(pdev, PCIE_LINK_STATE_ALL);
+	/*
+	 * Keep L0s, L1 PM Substates (L1.1/L1.2), and Clock PM disabled on the
+	 * shared radio link while leaving ASPM L1 permitted.
+	 */
+	ret = pci_disable_link_state(pdev, MT7932_PCIE_LINK_STATE_DISABLE);
 	if (ret)
 		dev_warn(&pdev->dev, "link power management left as found: %d\n", ret);
 	bt = kzalloc_obj(*bt);
@@ -1982,8 +1985,8 @@ static void bt7932_take_wake_reason(struct bt7932 *bt, bool deep_sleep)
  *   brings bus mastering back for a failed transport.
  *
  * The PCIe link and host bridge stay up in suspend-to-idle anyway, as the
- * Wi-Fi function on the same link is never stopped, and ASPM stays off on
- * this link as the transport was admitted.
+ * Wi-Fi function on the same link is never stopped; ASPM L1 is permitted,
+ * while L1 PM Substates and Clock PM stay off on this link.
  *
  * A deep sleep with wakeup enabled quiesces the transport after HCI has set
  * up its wake scans. The quiesce (sleep control 3, notification 3) is the

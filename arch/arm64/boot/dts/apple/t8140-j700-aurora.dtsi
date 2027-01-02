@@ -2143,6 +2143,12 @@
 	reset-gpios = <&pinctrl_ap 114 GPIO_ACTIVE_LOW>;
 	pwren-gpios = <&smc_gpio 8 GPIO_ACTIVE_HIGH>;
 	max-link-speed = <2>;
+	/*
+	 * CLKREQ# is wired on AP GPIO 101 (pcie0_clkreq above). pcie-apple
+	 * and the MT7932 drivers mask L1 PM Substates and Clock PM until
+	 * qualified, leaving plain ASPM L1 active under the default policy.
+	 */
+	supports-clkreq;
 	status = "okay";
 };
 
