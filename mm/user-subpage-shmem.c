@@ -87,12 +87,31 @@ bool shmem_uffd_range_missing(struct folio *folio, pgoff_t index,
 			      unsigned int offset, unsigned long length)
 {
 	struct address_space *mapping = folio_mapping(folio);
-	unsigned long mask;
 
-	if (!mapping || !shmem_mapping(mapping))
+	if (!mapping || !shmem_mapping(mapping) || !length)
 		return false;
-	mask = shmem_uffd_mask(offset, length);
-	return (shmem_uffd_missing_mask(folio, index) & mask) == mask;
+	index += offset >> PAGE_SHIFT;
+	offset &= ~PAGE_MASK;
+	while (length) {
+		unsigned long size = min(length, PAGE_SIZE - offset);
+		unsigned long mask = shmem_uffd_mask(offset, size);
+
+		if (!folio_contains(folio, index) ||
+		    (shmem_uffd_missing_mask(folio, index) & mask) != mask)
+			return false;
+		index++;
+		offset = 0;
+		length -= size;
+	}
+	return true;
+}
+
+static unsigned long shmem_uffd_reason_for_missing(struct vm_area_struct *vma,
+						   bool all_missing)
+{
+	if (all_missing)
+		return userfaultfd_missing(vma) ? VM_UFFD_MISSING : 0;
+	return userfaultfd_minor(vma) ? VM_UFFD_MINOR : 0;
 }
 
 /* A coarse alias with any populated units preserves them and exposes zero holes. */
@@ -102,9 +121,50 @@ static unsigned long shmem_uffd_reason(struct vm_fault *vmf, unsigned long missi
 	struct vm_page_offset pos = vma_page_offset_at(vma, vmf->address);
 	unsigned long mask = shmem_uffd_mask(pos.offset, mm_page_size(vma->vm_mm));
 
-	if ((missing & mask) == mask)
-		return userfaultfd_missing(vma) ? VM_UFFD_MISSING : 0;
-	return userfaultfd_minor(vma) ? VM_UFFD_MINOR : 0;
+	return shmem_uffd_reason_for_missing(vma, (missing & mask) == mask);
+}
+
+/* Caller holds i_pages.xa_lock (and optionally locks @locked_folio). */
+static bool shmem_uffd_coarse_all_missing_locked(struct inode *inode,
+						 pgoff_t base,
+						 unsigned int nr,
+						 struct folio *locked_folio)
+{
+	struct address_space *mapping = inode->i_mapping;
+	struct xarray *uffd_xa = &SHMEM_I(inode)->uffd_missing;
+	unsigned int i;
+
+	lockdep_assert_held(&mapping->i_pages.xa_lock);
+	for (i = 0; i < nr; i++) {
+		pgoff_t idx = base + i;
+		void *entry;
+
+		if (locked_folio && folio_contains(locked_folio, idx)) {
+			if (shmem_uffd_missing_mask(locked_folio, idx) !=
+			    SHMEM_UFFD_ALL_UNITS)
+				return false;
+			continue;
+		}
+		entry = xa_load(&mapping->i_pages, idx);
+		if (!entry)
+			continue;
+		if (xa_is_value(entry)) {
+			void *partial = xa_load(uffd_xa, idx);
+
+			if (!partial ||
+			    xa_to_value(partial) != SHMEM_UFFD_ALL_UNITS)
+				return false;
+		} else if (!xa_is_internal(entry)) {
+			struct folio *other = entry;
+			struct page *page = folio_page(other,
+						       idx - other->index);
+
+			if (mm_subpage_shmem_missing(page) !=
+			    SHMEM_UFFD_ALL_UNITS)
+				return false;
+		}
+	}
+	return true;
 }
 
 void shmem_uffd_mark_present(struct folio *folio, pgoff_t index,
@@ -286,11 +346,32 @@ void shmem_uffd_partial_hole(struct folio *folio, loff_t start, uoff_t end)
 	}
 }
 
+static unsigned long shmem_uffd_swap_reason_locked(struct inode *inode,
+						   pgoff_t index,
+						   struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct mm_struct *mm = vma->vm_mm;
+	void *partial;
+
+	if (mm_page_size(mm) > PAGE_SIZE) {
+		struct vm_page_offset pos = vma_page_offset_at(vma, vmf->address);
+		unsigned int nr = mm_pte_native_pages(mm);
+
+		if (pos.offset || !IS_ALIGNED(pos.index, nr))
+			return 0;
+		return shmem_uffd_reason_for_missing(vma,
+			shmem_uffd_coarse_all_missing_locked(inode, pos.index,
+							     nr, NULL));
+	}
+	partial = xa_load(&SHMEM_I(inode)->uffd_missing, index);
+	return shmem_uffd_reason(vmf, partial ? xa_to_value(partial) : 0);
+}
+
 int __shmem_uffd_fault_swap(struct inode *inode, pgoff_t index, void *folio,
 			    struct vm_fault *vmf, vm_fault_t *fault_type)
 {
 	unsigned long reason;
-	void *partial;
 
 	/* Cache identity and its persisted mask must describe the same entry. */
 	xa_lock_irq(&inode->i_mapping->i_pages);
@@ -298,8 +379,7 @@ int __shmem_uffd_fault_swap(struct inode *inode, pgoff_t index, void *folio,
 		xa_unlock_irq(&inode->i_mapping->i_pages);
 		return -EAGAIN;
 	}
-	partial = xa_load(&SHMEM_I(inode)->uffd_missing, index);
-	reason = shmem_uffd_reason(vmf, partial ? xa_to_value(partial) : 0);
+	reason = shmem_uffd_swap_reason_locked(inode, index, vmf);
 	xa_unlock_irq(&inode->i_mapping->i_pages);
 	if (reason) {
 		*fault_type = handle_userfault(vmf, reason);
@@ -308,11 +388,46 @@ int __shmem_uffd_fault_swap(struct inode *inode, pgoff_t index, void *folio,
 	return 0;
 }
 
+static unsigned long shmem_uffd_folio_reason(struct folio *folio,
+					     pgoff_t index,
+					     struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct mm_struct *mm = vma->vm_mm;
+
+	if (mm_page_size(mm) > PAGE_SIZE) {
+		struct vm_page_offset pos = vma_page_offset_at(vma, vmf->address);
+		unsigned int nr = mm_pte_native_pages(mm);
+		bool all_missing;
+
+		if (pos.offset || !IS_ALIGNED(pos.index, nr))
+			return 0;
+		if (folio_contains(folio, pos.index) &&
+		    folio_contains(folio, pos.index + nr - 1)) {
+			all_missing = shmem_uffd_range_missing(folio, pos.index,
+							       0,
+							       mm_page_size(mm));
+		} else {
+			struct address_space *mapping = folio_mapping(folio);
+
+			if (!mapping || !shmem_mapping(mapping))
+				return 0;
+			xa_lock_irq(&mapping->i_pages);
+			all_missing = shmem_uffd_coarse_all_missing_locked(mapping->host,
+									   pos.index,
+									   nr,
+									   folio);
+			xa_unlock_irq(&mapping->i_pages);
+		}
+		return shmem_uffd_reason_for_missing(vma, all_missing);
+	}
+	return shmem_uffd_reason(vmf, shmem_uffd_missing_mask(folio, index));
+}
+
 bool __shmem_uffd_fault_folio(struct folio *folio, pgoff_t index,
 			      struct vm_fault *vmf, vm_fault_t *fault_type)
 {
-	unsigned long reason = shmem_uffd_reason(vmf,
-					shmem_uffd_missing_mask(folio, index));
+	unsigned long reason = shmem_uffd_folio_reason(folio, index, vmf);
 
 	if (reason) {
 		folio_unlock(folio);
@@ -501,3 +616,7 @@ vm_fault_t shmem_subpage_fault(struct vm_fault *vmf)
 		return ret | VM_FAULT_LOCKED;
 	}
 }
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST) && IS_ENABLED(CONFIG_USERFAULTFD)
+#include "user-subpage-shmem-test.c"
+#endif
