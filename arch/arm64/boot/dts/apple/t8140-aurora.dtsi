@@ -1221,8 +1221,8 @@
 
 	/*
 	 * The second encoder. A J700 has either this one or ave (the ADT
-	 * describes the one the part has); the bootloader enables it, its
-	 * DARTs and its power states when the ADT has it.
+	 * describes the one the part has). The loader reserves this encoder
+	 * and its DARTs for the kernel to enable after cycling the complex.
 	 */
 	ave1_dart0: iommu@289080000 {
 		compatible = "apple,t8140-dart", "apple,t8110-dart";
@@ -1248,6 +1248,7 @@
 
 	ave1: video-codec@289100000 {
 		compatible = "apple,t8140-ave";
+		apple,ave-boot-controller = <&sleep>;
 		reg = <0x2 0x89100000 0 0x45c000>,
 		      <0x2 0x89050000 0 0x4000>,
 		      <0x2 0x89800000 0 0x800000>;
