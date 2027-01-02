@@ -1396,6 +1396,145 @@ static void apple_mcc_test_map_dcs_ctl(struct kunit *test)
 	dev->of_node = NULL;
 }
 
+static void apple_mcc_test_t8112_probe(struct kunit *test)
+{
+	const resource_size_t min_size =
+		(resource_size_t)(T8103_MCC_NPLANES - 1) * T8103_MCC_PLANE_STRIDE +
+		T8103_MCC_PLANE_LEN;
+	struct resource res[2] = {
+		DEFINE_RES_MEM(0x200100000ULL, 0x80000),
+		DEFINE_RES_MEM(0x200000000ULL, min_size - 1),
+	};
+	struct platform_device *pdev;
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->dummy_io = kunit_kzalloc(test, T8103_MCC_PLANE_LEN, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->dummy_io);
+	mcc = &ctx->mcc;
+	test->priv = ctx;
+
+	kunit_activate_static_stub(test, apple_mcc_ioremap_np,
+				   apple_mcc_test_ioremap_np);
+
+	/* Missing reg[1] must fail probe before mapping any plane. */
+	pdev = apple_mcc_test_t8103_planes_pdev(test, "apple-mcc-t8112-no-planes", res, 1);
+	KUNIT_EXPECT_EQ(test, apple_mcc_probe_t8112(pdev, &apple_mcc_t8112_hw, mcc), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ctx->ioremap_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, mcc->slc_ways_s2idle);
+
+	/* Undersized reg[1] must fail probe before mapping any plane. */
+	pdev = apple_mcc_test_t8103_planes_pdev(test, "apple-mcc-t8112-short-planes", res, 2);
+	KUNIT_EXPECT_EQ(test, apple_mcc_probe_t8112(pdev, &apple_mcc_t8112_hw, mcc), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ctx->ioremap_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, mcc->slc_ways_s2idle);
+
+	/* Exact minimum aperture maps all 4 planes non-posted and enables T8112 s2idle SLC off. */
+	res[1] = (struct resource)DEFINE_RES_MEM(0x200000000ULL, min_size);
+	pdev = apple_mcc_test_t8103_planes_pdev(test, "apple-mcc-t8112-planes", res, 2);
+	KUNIT_EXPECT_EQ(test, apple_mcc_probe_t8112(pdev, &apple_mcc_t8112_hw, mcc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->ioremap_calls, T8103_MCC_NPLANES);
+	KUNIT_EXPECT_EQ(test, ctx->last_ioremap_base,
+			res[1].start + (resource_size_t)(T8103_MCC_NPLANES - 1) *
+				       T8103_MCC_PLANE_STRIDE);
+	KUNIT_EXPECT_EQ(test, ctx->last_ioremap_size, (resource_size_t)T8103_MCC_PLANE_LEN);
+	KUNIT_EXPECT_EQ(test, mcc->nr_planes, T8103_MCC_NPLANES);
+	KUNIT_EXPECT_TRUE(test, mcc->slc_ways_s2idle);
+}
+
+static void apple_mcc_test_t8112_s2idle_slc(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	unsigned int saved_flags = pm_suspend_global_flags;
+	suspend_state_t saved_target = pm_suspend_target_state;
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+	unsigned int p;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mcc = &ctx->mcc;
+	mcc->dev = kunit_device_register(test, "apple-mcc-t8112-s2idle-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
+	dev_set_drvdata(mcc->dev, mcc);
+	mcc->slc_ways_s2idle = apple_mcc_t8112_hw.slc_ways_s2idle;
+	mcc->nr_planes = T8103_MCC_NPLANES;
+
+	ctx->t8103_stuck_off_plane = T8103_MCC_NPLANES;
+	ctx->t8103_stuck_on_plane = T8103_MCC_NPLANES;
+	for (p = 0; p < T8103_MCC_NPLANES; p++) {
+		ctx->t8103_ways_ctrl[p] = 16;
+		ctx->t8103_ways_status[p] = apple_mcc_test_t8103_status(16, 16);
+	}
+	test->priv = ctx;
+
+	kunit_activate_static_stub(test, apple_mcc_t8103_plane_readl,
+				   apple_mcc_test_t8103_plane_readl);
+	kunit_activate_static_stub(test, apple_mcc_t8103_plane_writel,
+				   apple_mcc_test_t8103_plane_writel);
+
+	/* 1. T8112 s2idle powers off all 4 SLC planes and resume restores them. */
+	pm_suspend_global_flags = 0;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_TRUE(test, mcc->s2idle_disabled);
+	KUNIT_EXPECT_EQ(test, mcc->ways, 16U);
+	for (p = 0; p < T8103_MCC_NPLANES; p++) {
+		KUNIT_EXPECT_EQ(test, ctx->t8103_ways_ctrl[p], 0U);
+		KUNIT_EXPECT_EQ(test, ctx->t8103_ways_status[p], 0U);
+	}
+
+	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
+	for (p = 0; p < T8103_MCC_NPLANES; p++) {
+		KUNIT_EXPECT_EQ(test, ctx->t8103_ways_ctrl[p], 16U);
+		KUNIT_EXPECT_EQ(test, ctx->t8103_ways_status[p],
+				apple_mcc_test_t8103_status(16, 16));
+	}
+
+	/* 2. Firmware-driven deep sleep (PM_SUSPEND_MEM) leaves planes to sleep-t8112. */
+	pm_suspend_global_flags = PM_SUSPEND_FLAG_FW_SUSPEND;
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->t8103_plane_writes[0], 2U);
+	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->t8103_plane_writes[0], 2U);
+
+	/* 3. Hibernation freeze (PM_SUSPEND_ON) leaves planes untouched. */
+	pm_suspend_global_flags = 0;
+	pm_suspend_target_state = PM_SUSPEND_ON;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->t8103_plane_writes[0], 2U);
+
+	/* 4. Mismatched ctrl != status skips power-off cleanly. */
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	ctx->t8103_ways_ctrl[2] = 17;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->t8103_plane_writes[0], 2U);
+	ctx->t8103_ways_ctrl[2] = 16;
+
+	/* 5. Drain timeout rolls back all 4 planes to saved ways. */
+	ctx->t8103_stuck_off_plane = 3;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
+	for (p = 0; p < T8103_MCC_NPLANES; p++) {
+		KUNIT_EXPECT_EQ(test, ctx->t8103_ways_ctrl[p], 16U);
+		KUNIT_EXPECT_EQ(test, ctx->t8103_ways_status[p],
+				apple_mcc_test_t8103_status(16, 16));
+	}
+
+	pm_suspend_global_flags = saved_flags;
+	pm_suspend_target_state = saved_target;
+#else
+	kunit_skip(test, "requires CONFIG_SUSPEND");
+#endif
+}
+
 static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_partial_enable),
 	KUNIT_CASE(apple_mcc_test_quiesce),
@@ -1403,6 +1542,8 @@ static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_t8103_dcs_lp),
 	KUNIT_CASE(apple_mcc_test_t8103_s2idle_slc),
 	KUNIT_CASE(apple_mcc_test_t8103_map_planes),
+	KUNIT_CASE(apple_mcc_test_t8112_probe),
+	KUNIT_CASE(apple_mcc_test_t8112_s2idle_slc),
 	KUNIT_CASE(apple_mcc_test_t8132_dcs_pg),
 	KUNIT_CASE(apple_mcc_test_t8142_dcs_pg),
 	KUNIT_CASE(apple_mcc_test_map_dcs_ctl),

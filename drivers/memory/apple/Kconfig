@@ -17,7 +17,9 @@ config APPLE_MCC
 	  allows allocation once the devices that took over DMA from the
 	  bootloader are bound.
 
-	  On T8103, T8132, T600x and T8142 it also enables DCS dynamic power gating.
+	  On T8103, T8132, T600x and T8142 it also enables DCS dynamic power
+	  gating, and on T8103 and T8112 it powers off the SLC planes across
+	  suspend-to-idle.
 
 	  Say 'y' or 'm' here if you have a supported Apple Silicon SoC.
 

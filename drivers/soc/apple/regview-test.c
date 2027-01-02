@@ -387,8 +387,6 @@ static void regview_test_tables_counts(struct kunit *test)
 		unsigned int regs;
 		unsigned int nr_regs;
 	} want[] = {
-		/* 4 regions x start/end/enable + 4 planes */
-		{ "apple,t8112-mcc", 16, 2 },
 		/* ten bus fault and seven queue fault counters */
 		{ "apple,t8112-spmi-sideband", 17, 1 },
 		/* sixteen fault counters of the primary bus */
@@ -458,19 +456,6 @@ static void regview_test_spmi_monitor_no_queue(struct kunit *test)
 	}
 }
 
-/* The T8112 MCC planes live in reg[1]; reg[0] is never read. */
-static void regview_test_t8112_mcc_layout(struct kunit *test)
-{
-	const struct apple_regview_hw *hw = regview_test_hw("apple,t8112-mcc");
-	unsigned int i;
-
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	for (i = 0; i < hw->nr_ranges; i++)
-		KUNIT_EXPECT_EQ(test, hw->ranges[i].reg, 1);
-	KUNIT_EXPECT_EQ(test, regview_test_extent(hw, 1),
-			MCC_PLANE_CACHE_STATUS + 3 * MCC_PLANE_STRIDE + 4);
-}
-
 /* Exact text of the sideband view: one line per register, in list order. */
 static void regview_test_show_format(struct kunit *test)
 {
@@ -529,8 +514,18 @@ static void regview_test_show_values(struct kunit *test)
 /* A strided run reads the word of each plane, not consecutive words. */
 static void regview_test_show_strided(struct kunit *test)
 {
-	const struct apple_regview_hw *hw = regview_test_hw("apple,t8112-mcc");
-	struct regview_test_ctx *ctx = regview_test_setup(test, hw, 0);
+	static const struct apple_regview_range strided_ranges[] = {
+		{ 1, MCC_TZ_BASE + 0x0, MCC_TZ_REGIONS, MCC_TZ_STRIDE, "tz-start" },
+		{ 1, MCC_TZ_BASE + 0x4, MCC_TZ_REGIONS, MCC_TZ_STRIDE, "tz-end" },
+		{ 1, MCC_TZ_BASE + 0x8, MCC_TZ_REGIONS, MCC_TZ_STRIDE, "tz-enable" },
+		{ 1, MCC_PLANE_CACHE_STATUS, 4, MCC_PLANE_STRIDE, "cache-status" },
+	};
+	static const struct apple_regview_hw strided_hw = {
+		.ranges = strided_ranges,
+		.nr_ranges = ARRAY_SIZE(strided_ranges),
+		.nr_regs = 2,
+	};
+	struct regview_test_ctx *ctx = regview_test_setup(test, &strided_hw, 0);
 	const char *want;
 	char line[64];
 	unsigned int j;
@@ -763,10 +758,16 @@ static void regview_test_clear_map_stub(void *data)
 
 static void regview_test_map_nonposted_zero_and_unused(struct kunit *test)
 {
+	static const struct apple_regview_range posted_ranges[] = {
+		{ 1, MCC_PLANE_CACHE_STATUS, 4, MCC_PLANE_STRIDE, "cache-status" },
+	};
+	static const struct apple_regview_hw posted_hw = {
+		.ranges = posted_ranges,
+		.nr_ranges = ARRAY_SIZE(posted_ranges),
+		.nr_regs = 2,
+	};
 	const struct apple_regview_hw *spmi_mon =
 		regview_test_hw("apple,t8103-spmi-monitor");
-	const struct apple_regview_hw *t8112_mcc =
-		regview_test_hw("apple,t8112-mcc");
 	struct regview_map_stub_state *st;
 	struct device *dev;
 	void *group;
@@ -791,11 +792,10 @@ static void regview_test_map_nonposted_zero_and_unused(struct kunit *test)
 	};
 
 	KUNIT_ASSERT_NOT_NULL(test, spmi_mon);
-	KUNIT_ASSERT_NOT_NULL(test, t8112_mcc);
 	KUNIT_EXPECT_FALSE(test, apple_regview_reg_used(spmi_mon, 0));
 	KUNIT_EXPECT_TRUE(test, apple_regview_reg_used(spmi_mon, 1));
-	KUNIT_EXPECT_FALSE(test, apple_regview_reg_used(t8112_mcc, 0));
-	KUNIT_EXPECT_TRUE(test, apple_regview_reg_used(t8112_mcc, 1));
+	KUNIT_EXPECT_FALSE(test, apple_regview_reg_used(&posted_hw, 0));
+	KUNIT_EXPECT_TRUE(test, apple_regview_reg_used(&posted_hw, 1));
 
 	/*
 	 * Allocate stub state with kunit_kzalloc() and activate both stubs
@@ -859,14 +859,14 @@ static void regview_test_map_nonposted_zero_and_unused(struct kunit *test)
 
 	/* Posted resource maps posted, and ioremap failure propagates -ENOMEM. */
 	KUNIT_ASSERT_EQ(test,
-			apple_regview_map_resource(dev, t8112_mcc, 1, &reg1_posted, &maps[1]),
+			apple_regview_map_resource(dev, &posted_hw, 1, &reg1_posted, &maps[1]),
 			0);
 	KUNIT_EXPECT_EQ(test, st->map_calls, 2U);
 	KUNIT_EXPECT_FALSE(test, st->last_nonposted);
 
 	st->fail_map = true;
 	KUNIT_EXPECT_EQ(test,
-			apple_regview_map_resource(dev, t8112_mcc, 1, &reg1_posted, &maps[1]),
+			apple_regview_map_resource(dev, &posted_hw, 1, &reg1_posted, &maps[1]),
 			-ENOMEM);
 	KUNIT_EXPECT_NULL(test, maps[1].base);
 
@@ -889,7 +889,6 @@ static struct kunit_case regview_test_cases[] = {
 	KUNIT_CASE(regview_test_tables_sane),
 	KUNIT_CASE(regview_test_tables_counts),
 	KUNIT_CASE(regview_test_spmi_monitor_no_queue),
-	KUNIT_CASE(regview_test_t8112_mcc_layout),
 	KUNIT_CASE(regview_test_show_format),
 	KUNIT_CASE(regview_test_show_values),
 	KUNIT_CASE(regview_test_show_strided),
