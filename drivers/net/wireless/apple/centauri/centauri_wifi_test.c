@@ -2243,6 +2243,68 @@ static void centauri_late_reply_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wifi->reply_command, 19U | BIT(30));
 }
 
+struct centauri_join_query {
+	struct work_struct work;
+	struct completion done;
+	struct wiphy *wiphy;
+	struct centauri_wifi *wifi;
+	int tx_power_ret;
+	int get_station_ret;
+	int dump_station_ret;
+	int get_channel_ret;
+	int dump_survey_ret;
+};
+
+static void centauri_join_query_work(struct work_struct *work)
+{
+	struct centauri_join_query *q =
+		container_of(work, struct centauri_join_query, work);
+	static const u8 mac[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+	struct cfg80211_chan_def chandef = {};
+	struct station_info sinfo = {};
+	struct survey_info survey = {};
+	u8 dump_mac[ETH_ALEN] = {};
+	int dbm = 0;
+
+	q->tx_power_ret = wifi_get_tx_power(q->wiphy, &q->wifi->wdev, -1, 0, &dbm);
+	q->get_station_ret = wifi_get_station(q->wiphy, &q->wifi->wdev, mac, &sinfo);
+	q->dump_station_ret = wifi_dump_station(q->wiphy, &q->wifi->wdev, 0, dump_mac, &sinfo);
+	q->get_channel_ret = wifi_get_channel(q->wiphy, &q->wifi->wdev, 0, &chandef);
+	q->dump_survey_ret = wifi_dump_survey(q->wiphy, q->wifi->netdev, 0, &survey);
+	complete(&q->done);
+}
+
+/* While connect_worker() holds wifi->lock, nl80211 queries must answer without it. */
+static void centauri_nl80211_queries_during_join_test(struct kunit *test)
+{
+	struct centauri_wifi *wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+	struct centauri_join_query q = { .wifi = wifi };
+	unsigned long left;
+
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	q.wiphy = kunit_kzalloc(test, sizeof(*q.wiphy) + sizeof(wifi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, q.wiphy);
+	mutex_init(&wifi->lock);
+	*(struct centauri_wifi **)wiphy_priv(q.wiphy) = wifi;
+	init_completion(&q.done);
+	INIT_WORK_ONSTACK(&q.work, centauri_join_query_work);
+
+	wifi->connecting = true;
+	mutex_lock(&wifi->lock);
+	schedule_work(&q.work);
+	left = wait_for_completion_timeout(&q.done, 5 * HZ);
+	mutex_unlock(&wifi->lock);
+	flush_work(&q.work);
+	destroy_work_on_stack(&q.work);
+
+	KUNIT_EXPECT_GT(test, left, 0UL);
+	KUNIT_EXPECT_EQ(test, q.tx_power_ret, -ENODATA);
+	KUNIT_EXPECT_EQ(test, q.get_station_ret, -ENOENT);
+	KUNIT_EXPECT_EQ(test, q.dump_station_ret, -ENOENT);
+	KUNIT_EXPECT_EQ(test, q.get_channel_ret, -ENODATA);
+	KUNIT_EXPECT_EQ(test, q.dump_survey_ret, -ENOENT);
+}
+
 #include "centauri_stats_test.h"
 #include "centauri_proto_test.h"
 #include "centauri_tx_test.h"
@@ -2302,6 +2364,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE_PARAM(centauri_join_after_host_sleep_test, centauri_rejoin_gen_params),
 	KUNIT_CASE(centauri_station_down_test),
 	KUNIT_CASE(centauri_proto_null_default_test),
+	KUNIT_CASE(centauri_nl80211_queries_during_join_test),
 	{}
 };
 
