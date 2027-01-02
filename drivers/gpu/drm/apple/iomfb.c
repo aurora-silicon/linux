@@ -6096,14 +6096,27 @@ int dcp_add_scaled_modes(struct drm_connector *connector)
 
 	for (i = 0; i < nr_anchors; i++) {
 		const struct drm_display_mode *base = anchors[i];
-		struct dcp_scale_limits lim = dcp_scale_limits_for_mode(dcp, base);
+		struct dcp_display_mode phys_entry;
+		const struct drm_display_mode *phys = base;
+		struct dcp_scale_limits lim;
 		struct dcp_scale_dims dims[DCP_SCALE_MAX_SYNTH_MODES];
 		int vrefresh = drm_mode_vrefresh(base);
 		unsigned int n;
 
-		n = dcp_scale_synth_hidpi_dims(base->hdisplay, base->vdisplay,
-					       scaling_mode, &lim, dims,
-					       ARRAY_SIZE(dims));
+		/*
+		 * On paced ProMotion panels (dcp_paced_rates()), lower logical
+		 * rates run on the 120 Hz physical wire timing, so filter
+		 * against the resolved physical timing's scanline rate.
+		 */
+		if (lookup_mode(dcp, base, &phys_entry))
+			phys = &phys_entry.mode;
+		lim = dcp_scale_limits_for_mode(dcp, phys);
+
+		n = dcp_scale_synth_hidpi_dims_bw(base->hdisplay, base->vdisplay,
+						  phys->clock > 0 ? phys->clock : 0,
+						  phys->htotal, scaling_mode,
+						  dcp_scale_primary_max_bpp(dcp),
+						  &lim, dims, ARRAY_SIZE(dims));
 		for (j = 0; j < n; j++) {
 			bool exists = false;
 
@@ -8196,6 +8209,10 @@ bool dcp_resolve_phys_mode_for_notch(struct apple_dcp *dcp,
 		dst = (struct dcp_rect){ .x = vp.x, .y = vp.y, .w = vp.w, .h = vp.h };
 		if (dcp_scale_validate_hw_rect(&src, &dst, phys->mode.hdisplay,
 					       phys->mode.vdisplay, &lim))
+			continue;
+		if (dcp_scale_validate_hw_bw(&src, &dst, DCP_SCALE_MIN_RGB_BPP,
+					     phys->mode.clock > 0 ? phys->mode.clock : 0,
+					     phys->mode.htotal, &lim))
 			continue;
 		if (!dcp_phys_mode_admissible(dcp, phys))
 			continue;

@@ -862,6 +862,91 @@ static void scale_cursor_rects(struct kunit *test)
 	}
 }
 
+static void scale_pipe_bandwidth(struct kunit *test)
+{
+	/*
+	 * 14-inch M5 (J704) panel: 3024x1964 @ 120 Hz (804.56 MHz, htotal 3104).
+	 * Switching to 5040x3272 in FP16 (RGhA, 8 Bpp) demands 17.41 GB/s
+	 * ("Required BW(100MB/s) = 175" in firmware) and crashes DCP.
+	 */
+	struct dcp_scale_limits lim = dcp_scale_limits_init(0, 3024, 1964);
+	struct dcp_rect src_5040 = { .w = 5040, .h = 3272 };
+	struct dcp_rect src_4536 = { .w = 4536, .h = 2948 };
+	struct dcp_rect src_4032 = { .w = 4032, .h = 2620 };
+	struct dcp_rect dst_j704 = { .w = 3024, .h = 1964 };
+	struct dcp_scale_dims dims[DCP_SCALE_MAX_SYNTH_MODES] = {};
+	u64 bw;
+	unsigned int i, n;
+
+	bw = dcp_scale_pipe_bw_bps(5040, 3272, 1964, 8, 804560, 3104);
+	KUNIT_EXPECT_EQ(test, div64_u64(bw + 99999999ULL, 100000000ULL), 175ULL);
+	KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_bw(&src_5040, &dst_j704, 8,
+						       804560, 3104, &lim),
+			-ERANGE);
+	/* 4 Bpp (32-bit RGB) at 5040x3272 @ 120 Hz is ~8.71 GB/s and fits. */
+	KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_bw(&src_5040, &dst_j704, 4,
+						       804560, 3104, &lim), 0);
+	/* 4536x2948 @ 120 Hz FP16 (~14.12 GB/s) exceeds 12 GB/s; 4032x2620 (~11.15 GB/s) fits. */
+	KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_bw(&src_4536, &dst_j704, 8,
+						       804560, 3104, &lim),
+			-ERANGE);
+	KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_bw(&src_4032, &dst_j704, 8,
+						       804560, 3104, &lim), 0);
+	/* At 60 Hz (402.28 MHz), 5040x3272 in FP16 (~8.71 GB/s) fits. */
+	KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_bw(&src_5040, &dst_j704, 8,
+						       402280, 3104, &lim), 0);
+
+	/* Native 1:1 is never gated, even against an artificially low ceiling. */
+	{
+		struct dcp_scale_limits tiny = lim;
+
+		tiny.max_pipe_bw_bps = 1;
+		KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_bw(&dst_j704, &dst_j704, 8,
+							       804560, 3104, &tiny), 0);
+	}
+
+	/* J704 120 Hz FP16 synthesis omits 5040x3272 and 4536x2948, keeps up to 4032x2620. */
+	n = dcp_scale_synth_hidpi_dims_bw(3024, 1964, 804560, 3104,
+					  DRM_MODE_SCALE_ASPECT, 8, &lim,
+					  dims, ARRAY_SIZE(dims));
+	KUNIT_ASSERT_EQ(test, n, 3U);
+	for (i = 0; i < n; i++)
+		KUNIT_EXPECT_TRUE(test, dims[i].w <= 4032U);
+
+	/* K114s 14" OLED (3024x1986 @ 120 Hz, 1047.153 MHz, htotal 3064) keeps up to 3476x2284. */
+	lim = dcp_scale_limits_init(0, 3024, 1986);
+	n = dcp_scale_synth_hidpi_dims_bw(3024, 1986, 1047153, 3064,
+					  DRM_MODE_SCALE_ASPECT, 8, &lim,
+					  dims, ARRAY_SIZE(dims));
+	KUNIT_ASSERT_EQ(test, n, 2U);
+	KUNIT_EXPECT_EQ(test, dims[0].w, 2420U);
+	KUNIT_EXPECT_EQ(test, dims[1].w, 3476U);
+	/* At 60 Hz (523.576 MHz), K114s keeps all 5 steps including 5040x3312 (~11.49 GB/s). */
+	n = dcp_scale_synth_hidpi_dims_bw(3024, 1986, 523576, 3064,
+					  DRM_MODE_SCALE_ASPECT, 8, &lim,
+					  dims, ARRAY_SIZE(dims));
+	KUNIT_EXPECT_EQ(test, n, 5U);
+
+	/* 60 Hz laptops (13" Air 2560x1664, Neo 2408x1506) keep all FP16 HiDPI modes. */
+	lim = dcp_scale_limits_init(0, 2560, 1664);
+	n = dcp_scale_synth_hidpi_dims_bw(2560, 1664, 272448, 2640,
+					  DRM_MODE_SCALE_ASPECT, 8, &lim,
+					  dims, ARRAY_SIZE(dims));
+	KUNIT_EXPECT_EQ(test, n, 6U);
+	lim = dcp_scale_limits_init(0, 2408, 1506);
+	n = dcp_scale_synth_hidpi_dims_bw(2408, 1506, 232877, 2488,
+					  DRM_MODE_SCALE_ASPECT, 8, &lim,
+					  dims, ARRAY_SIZE(dims));
+	KUNIT_EXPECT_EQ(test, n, 6U);
+
+	/* Overflow and degenerate timing inputs do not overflow or divide by zero. */
+	KUNIT_EXPECT_EQ(test, dcp_scale_pipe_bw_bps(5040, 3272, 1964, 8, 0, 3104), 0ULL);
+	KUNIT_EXPECT_EQ(test, dcp_scale_pipe_bw_bps(5040, 3272, 1964, 8, 804560, 0), 0ULL);
+	KUNIT_EXPECT_EQ(test, dcp_scale_pipe_bw_bps(5040, 3272, 0, 8, 804560, 3104), U64_MAX);
+	KUNIT_EXPECT_EQ(test, dcp_scale_pipe_bw_bps(U32_MAX, U32_MAX, 1, 8, U32_MAX, 1),
+			U64_MAX);
+}
+
 static struct kunit_case dcp_scale_cases[] = {
 	KUNIT_CASE(scale_limits_derivation),
 	KUNIT_CASE(scale_viewport_modes_and_snap),
@@ -873,6 +958,7 @@ static struct kunit_case dcp_scale_cases[] = {
 	KUNIT_CASE(scale_underscan),
 	KUNIT_CASE(scale_cursor_rects),
 	KUNIT_CASE(scale_cursor_2x_edges),
+	KUNIT_CASE(scale_pipe_bandwidth),
 	{}
 };
 

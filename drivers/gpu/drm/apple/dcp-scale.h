@@ -37,6 +37,26 @@
 #define DCP_SCALE_MAX_SRC_H		4320U
 #define DCP_SCALE_MAX_SRC_PIXELS	(7680ULL * 4320ULL)
 
+/* Minimum and maximum RGB primary bytes-per-pixel advertised by apple-dcp. */
+#define DCP_SCALE_MIN_RGB_BPP		4U
+#define DCP_SCALE_MAX_RGB_BPP		8U
+
+/*
+ * Single-pipe (GP-0) active-line read bandwidth ceiling for hardware-scaled
+ * surfaces, in bytes/second (12.0 GB/s = 120 x 100 MB/s).
+ *
+ * Scaling a source rectangle (@src_w x @src_h) onto a physical destination of
+ * height @dst_h at physical scanline rate (phys_clock_hz / phys_htotal) reads
+ * src_w * bpp * (src_h / dst_h) * (phys_clock_hz / phys_htotal) bytes/second
+ * during active lines.  On a 14-inch M5 (3024x1964 @ 120 Hz, 804.56 MHz,
+ * htotal 3104), 5040x3272 in FP16 (RGhA, 8 Bpp) demands ~17.4 GB/s (reported
+ * by DCP as "Exceeding GP-0 BW. Required BW(100MB/s) = 175") and crashes the
+ * coprocessor.  A 12.0 GB/s cap keeps every 60 Hz laptop scaled mode up to
+ * 5120x3328 and the 120 Hz ProMotion HiDPI range (up to ~11.7 GB/s in FP16),
+ * while rejecting over-budget downscales before they reach DCP.
+ */
+#define DCP_SCALE_MAX_PIPE_BW_BPS	12000000000ULL
+
 /*
  * Snap aspect-fitted viewports within 3 px (and <= 0.5% of panel extent) to
  * the physical panel edge so rounded HiDPI modes (e.g. 2940x1912 or 2944x1912
@@ -52,6 +72,7 @@ struct dcp_scale_limits {
 	u32 max_src_w;
 	u32 max_src_h;
 	u64 max_src_pixels;
+	u64 max_pipe_bw_bps;
 };
 
 struct dcp_scale_viewport {
@@ -90,7 +111,8 @@ dcp_scale_limits_init(u32 pipe_w, u32 phys_w, u32 phys_h)
 
 	return (struct dcp_scale_limits){ .max_src_w = max_w,
 					  .max_src_h = max_h,
-					  .max_src_pixels = max_px };
+					  .max_src_pixels = max_px,
+					  .max_pipe_bw_bps = DCP_SCALE_MAX_PIPE_BW_BPS };
 }
 
 static inline bool dcp_scale_aspect_snaps(u64 fitted, u32 phys)
@@ -331,11 +353,99 @@ static inline int dcp_scale_validate_hw_rect(const struct dcp_rect *src,
 	return 0;
 }
 
-/* True if a full-screen virtual mode fits on @phys_w x @phys_h within hardware limits. */
-static inline bool dcp_scale_mode_supported(u32 virt_w, u32 virt_h,
-					    u32 phys_w, u32 phys_h,
-					    unsigned int scaling_mode,
-					    const struct dcp_scale_limits *limits)
+/*
+ * Active-line read bandwidth in bytes/second (rounded up) required on GP-0
+ * to scan out a (@src_w x @src_h) surface at @bpp bytes/pixel scaled onto
+ * @dst_h physical lines at horizontal line rate (@phys_clock_khz * 1000 /
+ * @phys_htotal).  Returns 0 when physical timing is unspecified, and U64_MAX
+ * on invalid geometry or arithmetic overflow.
+ */
+static inline u64 dcp_scale_pipe_bw_bps(u32 src_w, u32 src_h, u32 dst_h,
+					u32 bpp, u32 phys_clock_khz,
+					u32 phys_htotal)
+{
+	u64 line_bytes, frame_bytes, clk_hz, denom;
+	u64 q, r, q_clk, r_clk, hi, mid, lo;
+
+	if (!phys_clock_khz || !phys_htotal || !bpp)
+		return 0;
+	if (!src_w || !src_h || !dst_h)
+		return U64_MAX;
+	if (src_w > div64_u64(U64_MAX, bpp))
+		return U64_MAX;
+	line_bytes = (u64)src_w * bpp;
+	if (line_bytes > div64_u64(U64_MAX, src_h))
+		return U64_MAX;
+	frame_bytes = line_bytes * src_h;
+	clk_hz = (u64)phys_clock_khz * 1000ULL;
+	denom = (u64)dst_h * phys_htotal;
+
+	if (frame_bytes <= div64_u64(U64_MAX - (denom - 1), clk_hz))
+		return div64_u64(frame_bytes * clk_hz + (denom - 1), denom);
+
+	q = div64_u64(frame_bytes, denom);
+	r = frame_bytes - q * denom;
+	if (q > div64_u64(U64_MAX, clk_hz))
+		return U64_MAX;
+	hi = q * clk_hz;
+	if (!r)
+		return hi;
+	if (r <= div64_u64(U64_MAX - (denom - 1), clk_hz)) {
+		lo = div64_u64(r * clk_hz + (denom - 1), denom);
+		return hi > U64_MAX - lo ? U64_MAX : hi + lo;
+	}
+
+	q_clk = div64_u64(clk_hz, denom);
+	r_clk = clk_hz - q_clk * denom;
+	if (q_clk && r > div64_u64(U64_MAX, q_clk))
+		return U64_MAX;
+	mid = r * q_clk;
+	if (hi > U64_MAX - mid)
+		return U64_MAX;
+	hi += mid;
+	if (!r_clk)
+		return hi;
+	if (r > div64_u64(U64_MAX - (denom - 1), r_clk))
+		return U64_MAX;
+	lo = div64_u64(r * r_clk + (denom - 1), denom);
+	return hi > U64_MAX - lo ? U64_MAX : hi + lo;
+}
+
+/*
+ * Check that a hardware-scaled surface fits inside the single-pipe GP-0
+ * active-line read bandwidth budget.  Native 1:1 surfaces are never gated.
+ */
+static inline int dcp_scale_validate_hw_bw(const struct dcp_rect *src,
+					   const struct dcp_rect *dst,
+					   u32 bpp, u32 phys_clock_khz,
+					   u32 phys_htotal,
+					   const struct dcp_scale_limits *limits)
+{
+	u64 bw;
+
+	if (!src || !dst || !limits)
+		return -EINVAL;
+	if (!limits->max_pipe_bw_bps || !phys_clock_khz || !phys_htotal || !bpp)
+		return 0;
+	if (src->w == dst->w && src->h == dst->h)
+		return 0;
+	bw = dcp_scale_pipe_bw_bps(src->w, src->h, dst->h, bpp,
+				   phys_clock_khz, phys_htotal);
+	return bw > limits->max_pipe_bw_bps ? -ERANGE : 0;
+}
+
+/*
+ * True if a full-screen virtual mode fits on @phys_w x @phys_h within
+ * geometry and (when @phys_clock_khz, @phys_htotal, and @bpp are non-zero)
+ * single-pipe active-line bandwidth limits.
+ */
+static inline bool dcp_scale_mode_supported_bw(u32 virt_w, u32 virt_h,
+					       u32 phys_w, u32 phys_h,
+					       u32 phys_clock_khz,
+					       u32 phys_htotal,
+					       unsigned int scaling_mode,
+					       u32 bpp,
+					       const struct dcp_scale_limits *limits)
 {
 	struct dcp_scale_viewport vp;
 	struct dcp_rect src, dst;
@@ -345,7 +455,20 @@ static inline bool dcp_scale_mode_supported(u32 virt_w, u32 virt_h,
 		return false;
 	src = (struct dcp_rect) { .w = virt_w, .h = virt_h };
 	dst = (struct dcp_rect) { .x = vp.x, .y = vp.y, .w = vp.w, .h = vp.h };
-	return !dcp_scale_validate_hw_rect(&src, &dst, phys_w, phys_h, limits);
+	if (dcp_scale_validate_hw_rect(&src, &dst, phys_w, phys_h, limits))
+		return false;
+	return !dcp_scale_validate_hw_bw(&src, &dst, bpp, phys_clock_khz,
+					 phys_htotal, limits);
+}
+
+/* True if a full-screen virtual mode fits on @phys_w x @phys_h within hardware limits. */
+static inline bool dcp_scale_mode_supported(u32 virt_w, u32 virt_h,
+					    u32 phys_w, u32 phys_h,
+					    unsigned int scaling_mode,
+					    const struct dcp_scale_limits *limits)
+{
+	return dcp_scale_mode_supported_bw(virt_w, virt_h, phys_w, phys_h,
+					   0, 0, scaling_mode, 0, limits);
 }
 
 /*
@@ -431,10 +554,11 @@ static inline bool dcp_scale_build_mode(struct drm_display_mode *out,
  * Heights are derived from the rounded width to minimize aspect-ratio drift.
  */
 static inline unsigned int
-dcp_scale_synth_hidpi_dims(u32 phys_w, u32 phys_h,
-			   unsigned int scaling_mode,
-			   const struct dcp_scale_limits *limits,
-			   struct dcp_scale_dims *out, unsigned int max_out)
+dcp_scale_synth_hidpi_dims_bw(u32 phys_w, u32 phys_h,
+			      u32 phys_clock_khz, u32 phys_htotal,
+			      unsigned int scaling_mode, u32 bpp,
+			      const struct dcp_scale_limits *limits,
+			      struct dcp_scale_dims *out, unsigned int max_out)
 {
 	static const struct {
 		u32 num;
@@ -476,8 +600,10 @@ dcp_scale_synth_hidpi_dims(u32 phys_w, u32 phys_h,
 
 		if (w == phys_w && h == phys_h)
 			continue;
-		if (!dcp_scale_mode_supported((u32)w, (u32)h, phys_w, phys_h,
-					      scaling_mode, limits))
+		if (!dcp_scale_mode_supported_bw((u32)w, (u32)h,
+						 phys_w, phys_h,
+						 phys_clock_khz, phys_htotal,
+						 scaling_mode, bpp, limits))
 			continue;
 
 		for (j = 0; j < count; j++) {
@@ -493,6 +619,17 @@ dcp_scale_synth_hidpi_dims(u32 phys_w, u32 phys_h,
 	}
 
 	return count;
+}
+
+static inline unsigned int
+dcp_scale_synth_hidpi_dims(u32 phys_w, u32 phys_h,
+			   unsigned int scaling_mode,
+			   const struct dcp_scale_limits *limits,
+			   struct dcp_scale_dims *out, unsigned int max_out)
+{
+	return dcp_scale_synth_hidpi_dims_bw(phys_w, phys_h, 0, 0,
+					     scaling_mode, 0,
+					     limits, out, max_out);
 }
 
 /*

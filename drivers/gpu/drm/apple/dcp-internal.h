@@ -3159,6 +3159,26 @@ dcp_scale_limits_for_mode(const struct apple_dcp *dcp,
 				     phys->hdisplay, phys->vdisplay);
 }
 
+static inline u32 dcp_scale_primary_max_bpp(const struct apple_dcp *dcp)
+{
+	if (!dcp)
+		return DCP_SCALE_MAX_RGB_BPP;
+	if (dcp_is_ext26(dcp))
+		return DCP_SCALE_MIN_RGB_BPP;
+	switch (dcp->fw_compat) {
+	case DCP_FIRMWARE_V_12_3:
+	case DCP_FIRMWARE_V_14_7:
+	case DCP_FIRMWARE_V_26_6:
+	case DCP_FIRMWARE_M4:
+		return DCP_SCALE_MIN_RGB_BPP;
+	case DCP_FIRMWARE_H17P:
+		return dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ?
+			DCP_SCALE_MAX_RGB_BPP : DCP_SCALE_MIN_RGB_BPP;
+	default:
+		return DCP_SCALE_MAX_RGB_BPP;
+	}
+}
+
 int dcpext_verify_memory(struct apple_dcp *dcp);
 
 /* How long a sent swap may stay without its completion (dcp_swap_watchdog()). */

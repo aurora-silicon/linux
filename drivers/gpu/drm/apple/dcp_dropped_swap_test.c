@@ -363,6 +363,110 @@ static void h17p_external_primary_test(struct kunit *test)
 	ops->cleanup_fb(s->plane, s);
 }
 
+/*
+ * Scaled primary plane GP-0 read bandwidth check: on a 14" M5 panel
+ * (3024x1964 @ 120 Hz, 804.56 MHz, htotal 3104), 5040x3272 in FP16
+ * (ABGR16161616F / RGhA, 8 Bpp) demands 17.4 GB/s and must be rejected in
+ * atomic_check with -ERANGE, while 4 Bpp RGB, 4032x2620 FP16, and native
+ * 1:1 FP16 are accepted.
+ */
+static void scaled_plane_bandwidth_test(struct kunit *test)
+{
+	const struct drm_plane_helper_funcs *ops = &apple_primary_plane_helper_funcs;
+	struct dropped_test *t = dropped_test_init(test, DCP_FIRMWARE_V_27_0,
+						   DCP_IOMFB_METHODS_DEFAULT);
+	struct drm_framebuffer *fb = &t->fb[1];
+	struct {
+		struct apple_plane plane;
+		struct apple_plane_state old, new;
+		struct drm_crtc_state cs;
+		struct drm_modeset_acquire_ctx ctx;
+		struct drm_gem_dma_object obj;
+	} *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct __drm_planes_state planes = {};
+	struct __drm_crtcs_state crtcs = {};
+	struct drm_atomic_commit commit = { .dev = &t->drm, .planes = &planes, .crtcs = &crtcs };
+	struct drm_display_mode phys = {
+		.clock = 804560,
+		.hdisplay = 3024, .hsync_start = 3032,
+		.hsync_end = 3064, .htotal = 3104,
+		.vdisplay = 1964, .vsync_start = 2066,
+		.vsync_end = 2074, .vtotal = 2160,
+	};
+	struct drm_plane_state *s;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	t->drm.dev = &t->pdev->dev;
+	t->crtc.dcp = t->pdev;
+	t->dcp.scaling_mode = DRM_MODE_SCALE_ASPECT;
+	commit.acquire_ctx = &f->ctx;
+	crtcs.new_state = &f->cs;
+	f->cs.crtc = &t->crtc.base;
+	f->cs.enable = true;
+	f->cs.adjusted_mode = phys;
+	f->plane.base.dev = &t->drm;
+	f->plane.base.type = DRM_PLANE_TYPE_PRIMARY;
+	planes.old_state = &f->old.base;
+	s = &f->new.base;
+	planes.new_state = s;
+	s->state = &commit;
+	s->plane = &f->plane.base;
+	s->crtc = f->cs.crtc;
+	s->fb = fb;
+	s->rotation = DRM_MODE_ROTATE_0;
+	fb->obj[0] = &f->obj.base;
+
+	/* Scaled CRTC 5040x3272 @ 120 Hz: FP16 (8 Bpp) rejected, XRGB8888 (4 Bpp) accepted. */
+	KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&f->cs.mode, &phys, 5040, 3272));
+	fb->format = drm_format_info(DRM_FORMAT_ABGR16161616F);
+	fb->width = 5040;
+	fb->height = 3272;
+	fb->pitches[0] = fb->width * 8;
+	f->obj.base.size = (size_t)fb->pitches[0] * fb->height;
+	s->src_w = 5040U << 16;
+	s->src_h = 3272U << 16;
+	s->crtc_w = 5040;
+	s->crtc_h = 3272;
+	KUNIT_EXPECT_EQ(test, ops->atomic_check(s->plane, &commit), -ERANGE);
+
+	fb->format = drm_format_info(DRM_FORMAT_XRGB8888);
+	fb->pitches[0] = fb->width * 4;
+	KUNIT_EXPECT_EQ(test, ops->atomic_check(s->plane, &commit), 0);
+
+	/* Scaled CRTC 4032x2620 @ 120 Hz: FP16 (11.15 GB/s <= 12 GB/s) accepted. */
+	KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&f->cs.mode, &phys, 4032, 2620));
+	fb->format = drm_format_info(DRM_FORMAT_ABGR16161616F);
+	fb->width = 4032;
+	fb->height = 2620;
+	fb->pitches[0] = fb->width * 8;
+	s->src_w = 4032U << 16;
+	s->src_h = 2620U << 16;
+	s->crtc_w = 4032;
+	s->crtc_h = 2620;
+	KUNIT_EXPECT_EQ(test, ops->atomic_check(s->plane, &commit), 0);
+
+	/* Direct-scanout downscaled 5040x3272 FP16 plane on native CRTC also rejected. */
+	f->cs.mode = phys;
+	fb->width = 5040;
+	fb->height = 3272;
+	fb->pitches[0] = fb->width * 8;
+	s->src_w = 5040U << 16;
+	s->src_h = 3272U << 16;
+	s->crtc_w = 3024;
+	s->crtc_h = 1964;
+	KUNIT_EXPECT_EQ(test, ops->atomic_check(s->plane, &commit), -ERANGE);
+
+	/* Native 1:1 3024x1964 FP16 on native CRTC accepted. */
+	fb->width = 3024;
+	fb->height = 1964;
+	fb->pitches[0] = fb->width * 8;
+	s->src_w = 3024U << 16;
+	s->src_h = 1964U << 16;
+	s->crtc_w = 3024;
+	s->crtc_h = 1964;
+	KUNIT_EXPECT_EQ(test, ops->atomic_check(s->plane, &commit), 0);
+}
+
 /* Queue present @i and let the queue send it; the firmware accepts it. */
 static void dropped_test_present(struct kunit *test, struct dropped_test *t, unsigned int i,
 				 struct drm_framebuffer *fb)
@@ -1754,6 +1858,7 @@ static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(unplugged_poweroff_fixed_hdmi_test),
 	KUNIT_CASE(panel_swap_unwatched_test),
 	KUNIT_CASE(h17p_external_primary_test),
+	KUNIT_CASE(scaled_plane_bandwidth_test),
 	KUNIT_CASE(dropped_present_buffers_test),
 	KUNIT_CASE(completed_present_kept_test),
 	KUNIT_CASE(stop_deferred_test),
