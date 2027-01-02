@@ -83,8 +83,12 @@ struct apple_soc_edac_irq {
 	unsigned int retries;
 	unsigned int backoff_ms;
 	unsigned long armed_jiffies;
-	/* Protects retries, backoff_ms, irq_enabled, suspended, rearm defer, and IRQ mask ops. */
+	/*
+	 * Protects retries, backoff_ms, reported, irq_enabled, suspended,
+	 * rearm defer, and IRQ mask ops.
+	 */
 	struct mutex irq_lock;
+	bool reported;
 	bool irq_enabled;
 	bool suspended;
 	unsigned int pending_backoff_ms;

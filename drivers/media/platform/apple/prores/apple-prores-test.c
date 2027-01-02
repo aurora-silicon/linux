@@ -10,6 +10,7 @@
 #include <kunit/test.h>
 #include <linux/anon_inodes.h>
 #include <linux/bitfield.h>
+#include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/jiffies.h>
@@ -19,7 +20,10 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
+#include <media/v4l2-dev.h>
+#include <media/v4l2-event.h>
 #include <media/v4l2-fh.h>
+#include <media/v4l2-ioctl.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
@@ -2706,6 +2710,226 @@ static void apr_test_release_unsubscribes_ctrl_events_before_ctrl_free(struct ku
 #endif
 }
 
+/* A decoder file on the driver's own ioctl, vb2 and m2m ops. */
+struct apr_test_dec {
+	struct file file;
+	struct v4l2_fh *fh;
+	const struct v4l2_ioctl_ops *ops;
+	struct mutex *lock;	/* the device's ioctl lock */
+};
+
+#define APR_TEST_OUT	V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+#define APR_TEST_CAP	V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+
+static void apr_test_dec_release(void *data)
+{
+	struct apr_test_dec *d = data;
+
+	d->fh->vdev->fops->release(&d->file);
+}
+
+static struct apr_test_dec *apr_test_dec_open(struct kunit *test, const char *name)
+{
+	static const u32 events[] = { V4L2_EVENT_EOS, V4L2_EVENT_SOURCE_CHANGE };
+	struct device *dev = kunit_device_register(test, name);
+	struct v4l2_event_subscription sub = {};
+	struct v4l2_format f = { .type = APR_TEST_OUT };
+	struct v4l2_m2m_dev *m2m_dev;
+	struct apr_test_dec *d;
+	struct apr_dev *apr;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64)), 0);
+	d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, d);
+	m2m_dev = apr_kunit_m2m_init();
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apr_test_release_m2m_action,
+							m2m_dev), 0);
+	apr = apr_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apr_test_free_dev_action,
+							apr), 0);
+	d->file.f_flags = O_NONBLOCK;
+	KUNIT_ASSERT_EQ(test, apr_kunit_open_decoder(apr, &d->file), 0);
+	d->fh = file_to_v4l2_fh(&d->file);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apr_test_dec_release, d), 0);
+	d->ops = d->fh->vdev->ioctl_ops;
+	d->lock = v4l2_m2m_get_src_vq(d->fh->m2m_ctx)->lock;
+
+	for (i = 0; i < ARRAY_SIZE(events); i++) {
+		sub.type = events[i];
+		KUNIT_ASSERT_EQ(test, d->ops->vidioc_subscribe_event(d->fh, &sub), 0);
+	}
+	f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_PRORES;
+	f.fmt.pix_mp.width = 640;
+	f.fmt.pix_mp.height = 480;
+	KUNIT_ASSERT_EQ(test, d->ops->vidioc_s_fmt_vid_out_mplane(&d->file, NULL, &f), 0);
+	return d;
+}
+
+static int apr_test_dec_reqbufs(struct apr_test_dec *d, u32 type, u32 count)
+{
+	struct v4l2_requestbuffers rb = {
+		.type = type,
+		.memory = V4L2_MEMORY_MMAP,
+		.count = count,
+	};
+
+	guard(mutex)(d->lock);
+	return d->ops->vidioc_reqbufs(&d->file, NULL, &rb);
+}
+
+static int apr_test_dec_stream(struct apr_test_dec *d, u32 type, bool on)
+{
+	guard(mutex)(d->lock);
+	return on ? d->ops->vidioc_streamon(&d->file, NULL, type) :
+		    d->ops->vidioc_streamoff(&d->file, NULL, type);
+}
+
+static int apr_test_dec_cmd(struct apr_test_dec *d, u32 cmd)
+{
+	struct v4l2_decoder_cmd dc = { .cmd = cmd };
+
+	guard(mutex)(d->lock);
+	return d->ops->vidioc_decoder_cmd(&d->file, NULL, &dc);
+}
+
+/*
+ * Queue buffer 0, on OUTPUT with a frame in it. VIDIOC_QBUF wants a file of a
+ * registered device; past that it does the same.
+ */
+static int apr_test_dec_qbuf(struct apr_test_dec *d, u32 type, const u8 *frame,
+			     size_t bytes)
+{
+	struct v4l2_plane plane = { .bytesused = bytes };
+	struct v4l2_buffer b = {
+		.type = type,
+		.memory = V4L2_MEMORY_MMAP,
+		.m.planes = &plane,
+		.length = 1,
+	};
+	struct v4l2_m2m_ctx *m2m = d->fh->m2m_ctx;
+	struct vb2_queue *vq = v4l2_m2m_get_vq(m2m, type);
+	int ret;
+
+	guard(mutex)(d->lock);
+	if (frame)
+		memcpy(vb2_plane_vaddr(vb2_get_buffer(vq, 0), 0), frame, bytes);
+	ret = vb2_qbuf(vq, NULL, &b);
+	if (!ret)
+		v4l2_m2m_try_schedule(m2m);
+	return ret;
+}
+
+static int apr_test_dec_dqbuf(struct apr_test_dec *d, u32 type, u32 *flags)
+{
+	struct v4l2_plane plane = {};
+	struct v4l2_buffer b = {
+		.type = type,
+		.memory = V4L2_MEMORY_MMAP,
+		.m.planes = &plane,
+		.length = 1,
+	};
+	int ret;
+
+	guard(mutex)(d->lock);
+	ret = d->ops->vidioc_dqbuf(&d->file, NULL, &b);
+	*flags = b.flags;
+	return ret;
+}
+
+/* The type of the next pending event, or 0. */
+static u32 apr_test_dec_event(struct apr_test_dec *d)
+{
+	struct v4l2_event ev = {};
+
+	return v4l2_event_dequeue(d->fh, &ev, true) ? 0 : ev.type;
+}
+
+/*
+ * Stream both queues, then queue one 320x240 frame for the 640x480 CAPTURE
+ * format and a STOP, before or while the resolution change is pending.
+ */
+static void apr_test_dec_drain_into_change(struct kunit *test, struct apr_test_dec *d,
+					   bool stop_first)
+{
+	size_t bytes;
+	const u8 *frame = apr_test_bitstream(test, false, &bytes);
+	u32 flags;
+
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_reqbufs(d, APR_TEST_OUT, 1), 0);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_reqbufs(d, APR_TEST_CAP, 1), 0);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_OUT, true), 0);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_CAP, true), 0);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_qbuf(d, APR_TEST_OUT, frame, bytes), 0);
+	if (stop_first)
+		KUNIT_ASSERT_EQ(test, apr_test_dec_cmd(d, V4L2_DEC_CMD_STOP), 0);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_qbuf(d, APR_TEST_CAP, NULL, 0), 0);
+	if (!stop_first)
+		KUNIT_ASSERT_EQ(test, apr_test_dec_cmd(d, V4L2_DEC_CMD_STOP), 0);
+
+	/* The change ends the old stream; the drain is not over. */
+	KUNIT_ASSERT_EQ(test, apr_test_dec_dqbuf(d, APR_TEST_CAP, &flags), 0);
+	KUNIT_EXPECT_TRUE(test, flags & V4L2_BUF_FLAG_LAST);
+	KUNIT_EXPECT_EQ(test, apr_test_dec_event(d), (u32)V4L2_EVENT_SOURCE_CHANGE);
+	KUNIT_EXPECT_EQ(test, apr_test_dec_event(d), 0U);
+	KUNIT_EXPECT_EQ(test, apr_test_dec_cmd(d, V4L2_DEC_CMD_START), -EBUSY);
+}
+
+/*
+ * A STOP with a frame of a new size still queued: the client restarts CAPTURE
+ * for the new size and then gets LAST and EOS with that frame. The test device
+ * has no runtime PM, so the frame fails before it reaches the engine.
+ */
+static void apr_test_drain_over_resolution_change(struct kunit *test)
+{
+	static const char * const names[] = { "apr-decoder-0", "apr-decoder-1" };
+	unsigned int i;
+	u32 flags;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		struct apr_test_dec *d = apr_test_dec_open(test, names[i]);
+
+		apr_test_dec_drain_into_change(test, d, i);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_CAP, false), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_reqbufs(d, APR_TEST_CAP, 0), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_reqbufs(d, APR_TEST_CAP, 1), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_qbuf(d, APR_TEST_CAP, NULL, 0), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_CAP, true), 0);
+
+		KUNIT_ASSERT_EQ(test, apr_test_dec_dqbuf(d, APR_TEST_OUT, &flags), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_dqbuf(d, APR_TEST_CAP, &flags), 0);
+		KUNIT_EXPECT_TRUE(test, flags & V4L2_BUF_FLAG_LAST);
+		KUNIT_EXPECT_EQ(test, apr_test_dec_event(d), (u32)V4L2_EVENT_EOS);
+	}
+}
+
+/* Stopping both queues, in either order, drops the drain with its frames. */
+static void apr_test_drain_ends_with_both_queues(struct kunit *test)
+{
+	static const char * const names[] = { "apr-decoder-0", "apr-decoder-1" };
+	unsigned int i;
+	u32 flags;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		struct apr_test_dec *d = apr_test_dec_open(test, names[i]);
+
+		apr_test_dec_drain_into_change(test, d, true);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, i ? APR_TEST_OUT :
+							  APR_TEST_CAP, false), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, i ? APR_TEST_CAP :
+							  APR_TEST_OUT, false), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_OUT, true), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_CAP, true), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_qbuf(d, APR_TEST_CAP, NULL, 0), 0);
+		KUNIT_EXPECT_EQ(test, apr_test_dec_dqbuf(d, APR_TEST_CAP, &flags), -EAGAIN);
+		KUNIT_EXPECT_EQ(test, apr_test_dec_event(d), 0U);
+	}
+}
+
 static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_qmat_regs),
 	KUNIT_CASE(apr_test_dc_scale),
@@ -2766,6 +2990,8 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_unbind_drains_ring),
 	KUNIT_CASE(apr_test_suspend_cancels_watchdog_and_unwinds),
 	KUNIT_CASE(apr_test_release_unsubscribes_ctrl_events_before_ctrl_free),
+	KUNIT_CASE(apr_test_drain_over_resolution_change),
+	KUNIT_CASE(apr_test_drain_ends_with_both_queues),
 	{}
 };
 

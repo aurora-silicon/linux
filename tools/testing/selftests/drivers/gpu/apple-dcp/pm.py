@@ -504,7 +504,7 @@ struct notifier_block { int (*notifier_call)(struct notifier_block *,unsigned lo
     mocks = r'''
 struct cd321x {
  struct tps6598x tps;
- struct work update_work,resume_work,rearm_work;
+ struct work update_work,resume_work,rearm_work,session_work;
  int link_event,ready_event,restore_event;
  struct cd321x_pm_state pm;
  void *mux,*tbt_switch,*port_altmode_dp,*port_altmode_tbt;
@@ -512,6 +512,7 @@ struct cd321x {
  struct typec_mux_state state;
  struct notifier_block tbt_notifier;
  bool state_valid,tbt_notifier_registered;
+ bool tbt_pd_ordered;
 };
 static struct fwnode_handle connector;
 static int mux_error, notifier_error, switch_error;
@@ -521,6 +522,8 @@ static int stop_calls __attribute__((unused));
 struct typec_thunderbolt_switch;
 static bool keep_waiting=true;
 static bool cd321x_tbt_switch_keep_waiting(struct device *d) { (void)d;return keep_waiting; }
+static bool pd_ordered;
+static bool typec_thunderbolt_switch_pd_ordered_stop(struct typec_thunderbolt_switch *s) { return s&&pd_ordered; }
 static int tps6598x_register_port(struct tps6598x *t,struct fwnode_handle *f) {
  (void)f;t->port=t;ports++;return 0;
 }
@@ -591,7 +594,7 @@ static void cd321x_stop_work(struct cd321x *c) {
     controls = r'''
 static void reset(struct cd321x *c) {
  memset(c,0,sizeof(*c));connector.refs=0;
- mux_error=notifier_error=switch_error=0;stop_calls=0;keep_waiting=true;mux_transient=false;
+ mux_error=notifier_error=switch_error=0;stop_calls=0;keep_waiting=true;mux_transient=false;pd_ordered=false;
  assert(!ports&&!altmodes&&!muxes&&!switches&&!notifiers);
 }
 static void balanced(void) {
@@ -667,6 +670,12 @@ int main(void) {
  assert(cd321x_register_port(&c.tps,&connector)==-EPROBE_DEFER);balanced();
  reset(&c);switch_error=-EPROBE_DEFER;keep_waiting=false;
  assert(cd321x_register_port(&c.tps,&connector)==0&&c.state_valid&&!c.tbt_switch);
+ cd321x_unregister_port(&c.tps);balanced();
+ /* The PM notifier reads without the port lock whether it has to stop the router. */
+ reset(&c);assert(cd321x_register_port(&c.tps,&connector)==0&&!c.tbt_pd_ordered);
+ cd321x_unregister_port(&c.tps);balanced();
+ reset(&c);pd_ordered=true;
+ assert(cd321x_register_port(&c.tps,&connector)==0&&c.tbt_pd_ordered);
  cd321x_unregister_port(&c.tps);balanced();
  puts("PASS actual cd321x port: mux defer/reprobe, rollback, fwnode balance and ordinary scope");
 }

@@ -63,6 +63,30 @@ for f in "$here"/bad/*; do
     fi
 done
 
+# An unreadable file or bad YAML is not a clean style check. Check
+# both on the same invocation, including ordered worker diagnostics.
+tmp=$(mktemp -d) || exit 1
+printf 'examples: [\n' > "$tmp/bad.yaml"
+out=$("$tool" -j 2 "$tmp/missing.dts" "$tmp/bad.yaml" 2>&1)
+rc=$?
+case "$out" in
+    *"$tmp/missing.dts: error reading:"*"$tmp/bad.yaml: error loading YAML:"*)
+        if [ "$rc" -ne 1 ]; then
+            echo "FAIL invalid inputs: exit $rc, want 1"
+            fail=$((fail + 1))
+        fi ;;
+    *)
+        echo "FAIL invalid inputs: missing or unordered diagnostics"
+        echo "$out"
+        fail=$((fail + 1)) ;;
+esac
+rm -rf "$tmp"
+
+# Check the multi-file worker limit and unchanged result ordering.
+if ! python3 "$here/worker-limit.py"; then
+    fail=$((fail + 1))
+fi
+
 if [ "$fail" -eq 0 ]; then
     echo "PASS"
     exit 0

@@ -38,17 +38,36 @@ bool avd_backend_is_apple(const struct avd_dev *avd)
 /* Only the CPU callback releases a probability dependency, never the IRQ. */
 static void avd_retire_vp(struct avd_dev *avd)
 {
+	unsigned long flags;
 	unsigned int i;
 
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
 		struct avd_frame *f = &avd->frames[i];
 		const struct avd_coded_fmt_ops *ops;
+		enum avd_frame_state state;
+		bool vp_done;
+		int status;
 
-		if (f->state == AVD_FRAME_FREE || !f->vp_done || f->vp_retired)
+		spin_lock_irqsave(&avd->queue_lock, flags);
+		state = f->state;
+		vp_done = f->vp_done;
+		status = f->status;
+		spin_unlock_irqrestore(&avd->queue_lock, flags);
+
+		if (state == AVD_FRAME_FREE ||
+		    (!vp_done && state != AVD_FRAME_DONE) ||
+		    f->vp_retired)
 			continue;
+		if (!f->ctx || !f->ctx->coded_fmt_desc ||
+		    (f->ctx->coded_fmt_desc->frame_ops &&
+		     (avd_backend_is_apple(avd) ||
+		      !f->ctx->coded_fmt_desc->ops))) {
+			f->vp_retired = true;
+			continue;
+		}
 		ops = f->ctx->coded_fmt_desc->ops;
 		/* A reset/error must not publish partial symbol counts. */
-		if (!f->status && ops && ops->vp_done) {
+		if (!status && !f->scheduler_held && ops && ops->vp_done) {
 			dma_rmb();
 			ops->vp_done(f->ctx, f->dst);
 		}
@@ -237,20 +256,32 @@ static void avd_retire(struct avd_dev *avd)
 			state = f->status ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE;
 			if (!f->status && !f->scheduler_held) {
 				ctx->hw_errors = 0;
-			} else if (f->status && ++ctx->hw_errors >= AVD_CTX_MAX_HW_ERRORS &&
+			} else if (f->hw_failed && ++ctx->hw_errors >= AVD_CTX_MAX_HW_ERRORS &&
 				   !ctx->broken) {
 				ctx->broken = true;
 				dev_err(avd->dev, "stream stopped after %u failed frames; restart streaming to retry\n",
 					ctx->hw_errors);
 			}
-			if (ctx->coded_fmt_desc->frame_ops) {
+			if (ctx->coded_fmt_desc->frame_ops &&
+			    (avd_backend_is_apple(avd) || !ctx->coded_fmt_desc->ops)) {
 				if (ctx->coded_fmt_desc->frame_ops->retire)
 					ctx->coded_fmt_desc->frame_ops->retire(ctx, f, state);
-			} else if (ctx->coded_fmt_desc->ops->done) {
-				ctx->coded_fmt_desc->ops->done(ctx, f->src, f->dst, state);
+			} else {
+				if (!f->vp_retired) {
+					if (!f->status && !f->scheduler_held &&
+					    ctx->coded_fmt_desc->ops->vp_done) {
+						dma_rmb();
+						ctx->coded_fmt_desc->ops->vp_done(ctx, f->dst);
+					}
+					f->vp_retired = true;
+				}
+				if (ctx->coded_fmt_desc->ops->done)
+					ctx->coded_fmt_desc->ops->done(ctx, f->src, f->dst, state);
 			}
 			avd_frame_put_refs(f);
-			if (ctx->coded_fmt_desc->frame_ops && f->src->vb2_buf.req_obj.req)
+			if (ctx->coded_fmt_desc->frame_ops &&
+			    (avd_backend_is_apple(avd) || !ctx->coded_fmt_desc->ops) &&
+			    f->src->vb2_buf.req_obj.req)
 				v4l2_ctrl_request_complete(f->src->vb2_buf.req_obj.req,
 							   &ctx->ctrl_hdl);
 			avd_frame_signal_dst_fence(f, f->status);
@@ -261,6 +292,12 @@ static void avd_retire(struct avd_dev *avd)
 			} else {
 				v4l2_m2m_buf_done(f->dst, state);
 				v4l2_m2m_buf_done(f->src, state);
+			}
+			if (ctx->fh.m2m_ctx) {
+				unsigned int rdy =
+					v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx);
+
+				avd_slot_note_retire_queue(rdy, &ctx->vp_overlap_hold);
 			}
 			spin_lock_irqsave(&avd->queue_lock, flags);
 			f->ctx = NULL;
@@ -351,11 +388,14 @@ static void avd_reset_queue(struct avd_dev *avd, int status)
 			continue;
 		}
 		/*
-		 * A copied partial slice has no firmware ownership. Keep its
-		 * successful completion and CAPTURE hold while the stream
-		 * handles any failure from the older picture.
+		 * A picture that is already finished only waits for retirement:
+		 * the decoder is done with its buffers, so the reset takes
+		 * nothing from it. A copied partial slice never was in the
+		 * decoder at all; it also keeps its CAPTURE hold while the
+		 * stream handles any failure from the older picture. The one
+		 * blamed for this reset fails, even if it finished since.
 		 */
-		if (f->state == AVD_FRAME_DONE && f->scheduler_held && !f->status)
+		if (f->state == AVD_FRAME_DONE && !f->status && !f->hw_failed)
 			continue;
 		f->status = status;
 		f->state = AVD_FRAME_DONE;
@@ -378,8 +418,10 @@ static int avd_send_frame(struct avd_dev *avd, struct avd_frame *f)
 	     f->ctx->session_generation != avd->fw_generation) &&
 	    avd->backend->session_start) {
 		ret = avd->backend->session_start(f->ctx);
-		if (ret)
+		if (ret) {
+			f->hw_failed = ret != -EBUSY;
 			return ret;
+		}
 		f->ctx->session_started = true;
 		f->ctx->session_generation = avd->fw_generation;
 	}
@@ -399,8 +441,9 @@ static void avd_queue_worker(struct work_struct *work)
 {
 	struct avd_dev *avd = container_of(to_delayed_work(work),
 					 struct avd_dev, queue_work);
+	struct avd_frame *t = NULL;
 	struct avd_ctx *ctx;
-	unsigned long flags;
+	unsigned long flags, now;
 	unsigned int i;
 	bool pending;
 	unsigned long delay = AVD_FRAME_TIMEOUT;
@@ -408,22 +451,34 @@ static void avd_queue_worker(struct work_struct *work)
 	mutex_lock(&avd->queue_mutex);
 	if (avd->stopping)
 		goto unlock;
+	/*
+	 * The reset fails every unfinished frame, but only the one that hung the decoder caused
+	 * it. That is the submitted one due first: this can run a while after its deadline, when
+	 * frames that were stuck behind it are overdue too.
+	 */
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	now = jiffies;
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
-		bool expired;
+		struct avd_frame *f = &avd->frames[i];
 
-		spin_lock_irqsave(&avd->queue_lock, flags);
-		expired = avd_slot_expired(&avd->frames[i], jiffies);
-		spin_unlock_irqrestore(&avd->queue_lock, flags);
-		if (expired) {
-			struct avd_frame *t = &avd->frames[i];
+		if (avd_slot_expired(f, now) && (!t || avd_slot_blamed_before(f, t)))
+			t = f;
+	}
+	for (i = 0; i < AVD_MAX_FRAMES; i++) {
+		struct avd_frame *f = &avd->frames[i];
 
-			dev_err(avd->dev, "frame tag %#x timed out (%p4cc, state %d, %u in flight, %s)\n",
-				t->tag, t->ctx ? &t->ctx->coded_fmt_desc->fourcc : &(u32){0},
-				t->state, avd->inflight, avd->backend->name);
-			avd_qfw_debug(avd, t, "timeout");
-			avd_reset_queue(avd, -ETIMEDOUT);
-			break;
-		}
+		/* An error the firmware can't tie to a frame makes all of them due at once. */
+		if (t && t->state == AVD_FRAME_SUBMITTED && f->state == AVD_FRAME_SUBMITTED &&
+		    f->deadline == t->deadline)
+			f->hw_failed = true;
+	}
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	if (t) {
+		dev_err(avd->dev, "frame tag %#x timed out (%p4cc, state %d, %u in flight, %s)\n",
+			t->tag, t->ctx ? &t->ctx->coded_fmt_desc->fourcc : &(u32){0},
+			t->state, avd->inflight, avd->backend->name);
+		avd_qfw_debug(avd, t, "timeout");
+		avd_reset_queue(avd, -ETIMEDOUT);
 	}
 	avd_retire_vp(avd);
 	avd_retire(avd);
@@ -468,8 +523,9 @@ static void avd_queue_worker(struct work_struct *work)
 		delay = min(delay, remaining);
 	}
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	/* Never postpone a kick that a completion queued since retirement. */
 	if (pending)
-		mod_delayed_work(system_dfl_wq, &avd->queue_work, delay);
+		queue_delayed_work(system_dfl_wq, &avd->queue_work, delay);
  unlock:
 	mutex_unlock(&avd->queue_mutex);
 }
@@ -525,8 +581,12 @@ int avd_queue_ready(void *priv)
 	 */
 	ready = !READ_ONCE(ctx->draining) && !READ_ONCE(avd->stopping);
 	if (ready && ctx->next_dep == AVD_DEP_PREV_DONE) {
+		bool use_frame_ops = ctx->coded_fmt_desc &&
+				     ctx->coded_fmt_desc->frame_ops &&
+				     (avd_backend_is_apple(avd) ||
+				      !ctx->coded_fmt_desc->ops);
 		/* Legacy codecs may hold several pictures in separate banks. */
-		unsigned int limit = ctx->coded_fmt_desc && !ctx->coded_fmt_desc->frame_ops ?
+		unsigned int limit = ctx->coded_fmt_desc && !use_frame_ops ?
 				     max(ctx->max_frames, 1U) : 1, held = 0;
 
 		for (i = 0; i < AVD_MAX_FRAMES; i++)
@@ -535,7 +595,9 @@ int avd_queue_ready(void *priv)
 				held++;
 		ready = held < limit;
 	}
-	if (ready && ctx->coded_fmt_desc && !ctx->coded_fmt_desc->frame_ops &&
+	if (ready && ctx->coded_fmt_desc &&
+	    !(ctx->coded_fmt_desc->frame_ops &&
+	      (avd_backend_is_apple(avd) || !ctx->coded_fmt_desc->ops)) &&
 	    ctx->coded_fmt_desc->ops->ready)
 		ready = ctx->coded_fmt_desc->ops->ready(ctx);
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
@@ -557,7 +619,10 @@ static void avd_queue_submit_work(struct work_struct *work)
 {
 	struct avd_ctx *ctx = container_of(work, struct avd_ctx, submit_work);
 	struct avd_dev *avd = ctx->dev;
-	const struct avd_codec_frame_ops *ops = ctx->coded_fmt_desc->frame_ops;
+	const struct avd_codec_frame_ops *ops =
+		(ctx->coded_fmt_desc->frame_ops &&
+		 (avd_backend_is_apple(avd) || !ctx->coded_fmt_desc->ops)) ?
+		ctx->coded_fmt_desc->frame_ops : NULL;
 	struct vb2_v4l2_buffer *src, *dst;
 	struct dma_buf *dbufs[VIDEO_MAX_PLANES];
 	struct avd_frame *f = NULL;
@@ -688,7 +753,9 @@ static void avd_queue_submit_work(struct work_struct *work)
 			if (ret)
 				goto fail;
 		}
+		avd->building = f;
 		ret = ops->prepare(ctx, f);
+		avd->building = NULL;
 	} else {
 		avd->building = f;
 		avd->compat_held = false;
@@ -745,6 +812,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 				f->status = avd->stopping ? -ESHUTDOWN : -ECANCELED;
 			f->state = AVD_FRAME_DONE;
 			spin_unlock_irqrestore(&avd->queue_lock, flags);
+			ctx->frame_refused = true;
 			if (!f->scheduler_held)
 				v4l2_m2m_job_finish_detach(avd->m2m_dev,
 							   ctx->fh.m2m_ctx);
@@ -761,12 +829,24 @@ static void avd_queue_submit_work(struct work_struct *work)
 	if (READ_ONCE(avd->pm.perf_ops))
 		avd_pm_perf_frame_start(avd, fmt_width(ctx), fmt_height(ctx),
 					avd_active_inflight(avd));
+	{
+		bool has_vp_cb = !ops && ctx->coded_fmt_desc->ops &&
+				 ctx->coded_fmt_desc->ops->vp_done;
+		unsigned int ready = ctx->fh.m2m_ctx ?
+			v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx) : 0;
+
+		f->skip_vp_done = avd_slot_should_skip_vp_done(has_vp_cb,
+							       avd_active_inflight(avd),
+							       ready,
+							       &ctx->vp_overlap_hold);
+	}
 	ret = avd_send_frame(avd, f);
 	if (ret && ret != -EBUSY) {
 		spin_lock_irqsave(&avd->queue_lock, flags);
 		f->status = ret;
 		f->state = AVD_FRAME_DONE;
 		spin_unlock_irqrestore(&avd->queue_lock, flags);
+		ctx->frame_refused = true;
 	}
 	/* Atomically detach both buffers to the slot and release dispatch. */
 	if (!f->scheduler_held)
@@ -775,6 +855,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 	goto unlock;
  fail:
+	ctx->frame_refused = true;
 	/* Failed preparation still transfers its buffers before retirement. */
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	f->status = ret;
@@ -792,6 +873,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	avd_pm_queue_changed(avd);
  fail_finish:
+	ctx->frame_refused = true;
 	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	/* Complete the request's controls too, or its fd never signals. */
 	if (src && src->vb2_buf.req_obj.req)
@@ -896,6 +978,7 @@ void avd_queue_drain(struct avd_ctx *ctx)
 	if (finish_deferred) {
 		struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 
+		ctx->frame_refused = true;
 		/* Complete the request's controls too, or its fd never signals. */
 		if (src && src->vb2_buf.req_obj.req)
 			v4l2_ctrl_request_complete(src->vb2_buf.req_obj.req, &ctx->ctrl_hdl);
@@ -936,6 +1019,7 @@ void avd_queue_drain(struct avd_ctx *ctx)
 	    ctx->session_generation == avd->fw_generation)
 		avd->backend->session_stop(ctx);
 	ctx->session_started = false;
+	ctx->vp_overlap_hold = 0;
 	if (avd->compat_ctx == ctx)
 		avd->compat_ctx = NULL;
 	if (!avd->stopping)
@@ -1029,5 +1113,12 @@ void avd_queue_cleanup(struct avd_dev *avd)
 	}
 	mutex_unlock(&avd->queue_mutex);
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_AVD_KUNIT_TEST)
+void avd_queue_kunit_retire_vp(struct avd_dev *avd)
+{
+	avd_retire_vp(avd);
+}
+#endif
 
 MODULE_IMPORT_NS("DMA_BUF");

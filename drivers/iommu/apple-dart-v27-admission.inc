@@ -1,22 +1,36 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Track real clients from probe; lease acquisition still validates every owner. */
-static bool apple_dart_v27_provider(struct device *dev, resource_size_t base)
+/* External firmware/scanout pairs repeat on the second display die. */
+static bool apple_dart_v27_id(resource_size_t base, bool display, bool dual)
 {
-	static const resource_size_t ids[] = {
-		0x48a340000ULL, 0x48a300000ULL, 0x2b2340000ULL, 0x2b2300000ULL,
-		0x392340000ULL, 0x392300000ULL, 0x302340000ULL, 0x302300000ULL,
-		0x306340000ULL, 0x306300000ULL,
+	static const resource_size_t external[] = {
+		0x2b2300000ULL, 0x392300000ULL, 0x302300000ULL, 0x306300000ULL,
 	};
 	unsigned int i;
 
-	if (!IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) ||
-	    !apple_t6050_sleep_described() ||
-	    !of_device_is_compatible(dev->of_node, "apple,t6050-dart"))
-		return false;
-	for (i = 0; i < ARRAY_SIZE(ids); i++)
-		if (base == ids[i])
+	if (dual)
+		base &= ~BIT_ULL(38);
+	if (!display)
+		base -= 0x40000;
+	if (!dual && base == 0x48a300000ULL)
+		return true;
+	for (i = 0; i < ARRAY_SIZE(external); i++)
+		if (base == external[i])
 			return true;
 	return false;
+}
+
+/* Track real clients from probe; lease acquisition still validates every owner. */
+static bool apple_dart_v27_provider(struct device *dev, resource_size_t base)
+{
+	bool dual;
+
+	if (!IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) ||
+	    !of_device_is_compatible(dev->of_node, "apple,t6050-dart"))
+		return false;
+	dual = apple_sleep_property("apple,t6050-ultra-sleep", NULL);
+	if (!dual && !apple_t6050_sleep_described())
+		return false;
+	return apple_dart_v27_id(base, false, dual) || apple_dart_v27_id(base, true, dual);
 }
 
 static int apple_dart_v27_publish(struct apple_dart *d,

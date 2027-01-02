@@ -22,6 +22,7 @@
 #include <linux/sizes.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/ratelimit.h>
 #include <linux/rwsem.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
@@ -57,7 +58,11 @@ struct ane_h16_accel {
 	 * resume rewrites the transport, so unlocked readers use this copy.
 	 */
 	const struct ane_fw_platform *soc;
-	/* Ordered queue for H16_EXEC_SYNC. */
+	/*
+	 * Concurrent queue for H16_EXEC_SYNC / H16_EXEC_TIMELINE. Per-bank and
+	 * shared-surface ordering is enforced by dma_fence dependencies before
+	 * queueing, while session->depth bounds concurrent firmware executions.
+	 */
 	struct workqueue_struct *sync_wq;
 	/* Async wake queued when an O_NONBLOCK request hits a parked engine. */
 	struct work_struct wake_work;
@@ -572,6 +577,31 @@ static int ane_h16_import_external_surfaces(struct ane_h16_accel *a,
 	return 0;
 }
 
+/* LOAD refusals come from userspace input: log a burst, then stay quiet. */
+static DEFINE_RATELIMIT_STATE(h16_load_ioctl_reject_rs, 5 * HZ, 8);
+
+static int ane_h16_load_finish_import(struct ane_h16_accel *a, const struct ane_h16_hwx *hwx,
+				      u32 flags, int ret)
+{
+	const char *item = "LOAD rejected: import";
+	struct ane_h16_session *s;
+	int idx;
+
+	if (!ret && !(flags & DRM_ANE_H16_LOAD_SURFACES)) {
+		ret = ane_h16_load_legacy(hwx);
+		item = "LOAD rejected: legacy";
+	}
+
+	/* Import may have raced unplug. Only use a live session for diagnostics. */
+	if (ret != -ENOEXEC || !drm_dev_enter(&a->drm, &idx))
+		return ret;
+	s = a->session;
+	if (s && s->ops && s->ops->log && __ratelimit(&h16_load_ioctl_reject_rs))
+		s->ops->log(s->ctx, item, hwx->fail_at, (u64)-ret);
+	drm_dev_exit(idx);
+	return ret;
+}
+
 static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct ane_h16_accel *a = to_h16_accel(drm);
@@ -635,8 +665,7 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	if (!ret)
 		ret = ane_h16_hwx_snapshot_from_user(u64_to_user_ptr(args->hwx_ptr),
 						     args->hwx_size, snapshot);
-	if (!ret && !(args->flags & DRM_ANE_H16_LOAD_SURFACES))
-		ret = ane_h16_load_legacy(&snapshot->info);
+	ret = ane_h16_load_finish_import(a, &snapshot->info, args->flags, ret);
 	if (!ret && has_ext)
 		ret = ane_h16_import_external_surfaces(a, args, &snapshot->info,
 						       bank_count, &ext_surfaces,
@@ -2847,7 +2876,8 @@ ane_h16_accel_register_dev(struct device *dev, struct ane_h16_session *session)
 		return a;
 	a->session = session;
 	a->soc = session->transport ? session->transport->soc : NULL;
-	a->sync_wq = alloc_ordered_workqueue("ane-h16-sync", WQ_HIGHPRI | WQ_MEM_RECLAIM);
+	a->sync_wq = alloc_workqueue("ane-h16-sync",
+				     WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 0);
 	if (!a->sync_wq)
 		return ERR_PTR(-ENOMEM);
 	ret = drmm_add_action_or_reset(&a->drm, ane_h16_sync_wq_destroy, a->sync_wq);

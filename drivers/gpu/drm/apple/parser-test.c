@@ -899,8 +899,8 @@ static void parser_legacy_ties(struct kunit *test)
 	kfree(modes);
 }
 
-static void blob_sdr_color(struct parser_blob *blob, s64 id, s64 score,
-			   s64 colorimetry)
+static void blob_sdr_color_range(struct parser_blob *blob, s64 id, s64 score,
+				 s64 colorimetry, s64 range)
 {
 	blob_tag(blob, 1, 8);
 	blob_bool(blob, "IsVirtual", false);
@@ -908,14 +908,21 @@ static void blob_sdr_color(struct parser_blob *blob, s64 id, s64 score,
 	blob_int(blob, "Score", score);
 	blob_int(blob, "Depth", 10);
 	blob_int(blob, "Colorimetry", colorimetry);
-	blob_int(blob, "DynamicRange", DCP_COLOR_YCBCR_RANGE_FULL);
+	blob_int(blob, "DynamicRange", range);
 	blob_int(blob, "EOTF", DCP_EOTF_SDR_GAMMA);
 	blob_int(blob, "PixelEncoding", DCP_COLOR_FORMAT_RGB);
 }
 
+static void blob_sdr_color(struct parser_blob *blob, s64 id, s64 score,
+			   s64 colorimetry)
+{
+	blob_sdr_color_range(blob, id, score, colorimetry, DCP_COLOR_YCBCR_RANGE_FULL);
+}
+
 /*
- * One timing whose BT.2020 SDR element outscores its Default RGB one, as on
- * a firmware 27 external: only a firmware 27 external picks Default RGB.
+ * One timing whose BT.2020 SDR element outscores its Default RGB ones, as on
+ * a firmware 27 external: only a firmware 27 external picks Default RGB, and
+ * of two with the same score the full range one.
  */
 static void parser_sdr_default_rgb(struct kunit *test)
 {
@@ -936,8 +943,10 @@ static void parser_sdr_default_rgb(struct kunit *test)
 	blob_dimension(blob, "HorizontalAttributes", &record, false);
 	blob_dimension(blob, "VerticalAttributes", &record, true);
 	blob_key(blob, "ColorModes");
-	blob_tag(blob, 2, 2);
+	blob_tag(blob, 2, 3);
 	blob_sdr_color(blob, 101, 20, DCP_COLORIMETRY_BT2020_RGB);
+	blob_sdr_color_range(blob, 103, 10, DCP_COLORIMETRY_RGB,
+			     DCP_COLOR_YCBCR_RANGE_LIMITED);
 	blob_sdr_color(blob, 102, 10, DCP_COLORIMETRY_RGB);
 
 	for (int fw27 = 0; fw27 < 2; fw27++) {
@@ -948,6 +957,47 @@ static void parser_sdr_default_rgb(struct kunit *test)
 		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
 		KUNIT_ASSERT_EQ(test, count, 1U);
 		KUNIT_EXPECT_EQ(test, modes[0].color_mode_id, fw27 ? 102U : 101U);
+		kfree(modes);
+	}
+}
+
+/* A timing that takes more than one engine in either direction says so. */
+static void parser_multi_pipe(struct kunit *test)
+{
+	static const struct {
+		s64 horizontal, vertical;
+		bool multi;
+	} counts[] = { { 1, 1, false }, { 2, 1, true }, { 1, 2, true } };
+	struct parser_record record = valid_record(7, 100);
+	struct dcp_display_mode *modes;
+	struct dcp_parse_ctx ctx;
+	unsigned int count;
+
+	for (int i = 0; i < ARRAY_SIZE(counts); i++) {
+		struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, blob);
+		put_unaligned_le32(0xd3, blob->data);
+		blob->size = 4;
+		blob_tag(blob, 2, 1);
+		blob_tag(blob, 1, 8);
+		blob_bool(blob, "IsVirtual", false);
+		blob_int(blob, "ID", record.id);
+		blob_int(blob, "Score", record.score);
+		blob_dimension(blob, "HorizontalAttributes", &record, false);
+		blob_dimension(blob, "VerticalAttributes", &record, true);
+		blob_int(blob, "HorizontalPipeCount", counts[i].horizontal);
+		blob_int(blob, "VerticalPipeCount", counts[i].vertical);
+		blob_key(blob, "ColorModes");
+		blob_tag(blob, 2, 1);
+		blob_sdr_color(blob, 101, 20, DCP_COLORIMETRY_RGB);
+
+		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+		ctx.dcp = &parser_dcp;
+		modes = enumerate_modes(&ctx, &count, 500, 300, 0, false, false);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+		KUNIT_ASSERT_EQ(test, count, 1U);
+		KUNIT_EXPECT_EQ(test, modes[0].multi_pipe, counts[i].multi);
 		kfree(modes);
 	}
 }
@@ -1805,6 +1855,54 @@ static void parser_attributes_backlight_range(struct kunit *test)
 			blob_int(blob, "BacklightLuminanceMin", cases[i].min);
 		if (cases[i].has_max)
 			blob_int(blob, "BacklightLuminanceMax", cases[i].max);
+		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+		KUNIT_ASSERT_EQ(test, dcp_attributes_replace(dcp, &ctx, 0), 0);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_min, cases[i].want_min, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_max, cases[i].want_max, "case %u", i);
+	}
+	dcp_modes_release(dcp);
+}
+
+/*
+ * A display that reports SupportsBacklightControl and a Luminance block but no
+ * BacklightLuminanceMin/Max gets DCP_EXT_BL_FALLBACK_MIN up to its
+ * frame-average luminance; a reported range still wins, and without control
+ * there is no range at all.
+ */
+static void parser_attributes_backlight_luminance_fallback(struct kunit *test)
+{
+	static const struct {
+		bool control, has_range;
+		s64 max_fall;
+		u32 want_min, want_max;
+	} cases[] = {
+		{ true, false, 500 << 16, 4 << 16, 500 << 16 },
+		{ true, true, 500 << 16, 4 << 16, 600 << 16 },
+		{ false, false, 500 << 16, 0, 0 },
+		/* a frame average at or below the policy bottom gives no range */
+		{ true, false, 4 << 16, 0, 0 },
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	struct dcp_parse_ctx ctx;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	parser_modes_init(dcp);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		put_unaligned_le32(0xd3, blob->data);
+		blob->size = 4;
+		blob_tag(blob, 1, 2 + 2 * cases[i].has_range);
+		blob_bool(blob, "SupportsBacklightControl", cases[i].control);
+		if (cases[i].has_range) {
+			blob_int(blob, "BacklightLuminanceMin", 4 << 16);
+			blob_int(blob, "BacklightLuminanceMax", 600 << 16);
+		}
+		blob_key(blob, "Luminance");
+		blob_tag(blob, 1, 2);
+		blob_int(blob, "Max", 1000 << 16);
+		blob_int(blob, "MaxFrameAverage", cases[i].max_fall);
 		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
 		KUNIT_ASSERT_EQ(test, dcp_attributes_replace(dcp, &ctx, 0), 0);
 		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_min, cases[i].want_min, "case %u", i);
@@ -3837,25 +3935,23 @@ static void parser_dsc_default_prefers_higher_refresh(struct kunit *test)
 	kfree(modes);
 }
 
-static void parser_scaling_mode_mask(struct kunit *test)
+static void parser_scaling_mode_property(struct kunit *test)
 {
-	u32 edp_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_eDP);
-	u32 dp_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_DisplayPort);
-	u32 hdmi_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_HDMIA);
-	const u32 scaled = BIT(DRM_MODE_SCALE_FULLSCREEN) |
-			   BIT(DRM_MODE_SCALE_CENTER) |
-			   BIT(DRM_MODE_SCALE_ASPECT);
+	u32 mask = dcp_scaling_mode_mask();
 
 	/* Internal eDP omits None so compositors keep hardware scaling for HiDPI modes. */
-	KUNIT_EXPECT_EQ(test, edp_mask, scaled);
-	KUNIT_EXPECT_EQ(test, edp_mask & BIT(DRM_MODE_SCALE_NONE), 0U);
-	KUNIT_EXPECT_NE(test, edp_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_eDP)), 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_has_scaling_mode_property(DRM_MODE_CONNECTOR_eDP));
+	KUNIT_EXPECT_EQ(test, mask, BIT(DRM_MODE_SCALE_FULLSCREEN) |
+				    BIT(DRM_MODE_SCALE_CENTER) | BIT(DRM_MODE_SCALE_ASPECT));
+	KUNIT_EXPECT_NE(test, mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_eDP)), 0U);
 
-	/* External DP/HDMI outputs keep None as supported and default. */
-	KUNIT_EXPECT_EQ(test, dp_mask, scaled | BIT(DRM_MODE_SCALE_NONE));
-	KUNIT_EXPECT_EQ(test, hdmi_mask, scaled | BIT(DRM_MODE_SCALE_NONE));
-	KUNIT_EXPECT_NE(test, dp_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_DisplayPort)), 0U);
-	KUNIT_EXPECT_NE(test, hdmi_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_HDMIA)), 0U);
+	/* External outputs have no such property and only take the listed modes. */
+	KUNIT_EXPECT_FALSE(test, dcp_has_scaling_mode_property(DRM_MODE_CONNECTOR_DisplayPort));
+	KUNIT_EXPECT_FALSE(test, dcp_has_scaling_mode_property(DRM_MODE_CONNECTOR_HDMIA));
+	KUNIT_EXPECT_EQ(test, dcp_default_scaling_mode(DRM_MODE_CONNECTOR_DisplayPort),
+			DRM_MODE_SCALE_NONE);
+	KUNIT_EXPECT_EQ(test, dcp_default_scaling_mode(DRM_MODE_CONNECTOR_HDMIA),
+			DRM_MODE_SCALE_NONE);
 }
 
 static struct kunit_case parser_cases[] = {
@@ -3888,6 +3984,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_legacy_ties),
 	KUNIT_CASE(parser_color_presence),
 	KUNIT_CASE(parser_sdr_default_rgb),
+	KUNIT_CASE(parser_multi_pipe),
 	KUNIT_CASE(parser_geometry),
 	KUNIT_CASE(parser_bad_geometry),
 	KUNIT_CASE(parser_horizontal_rate),
@@ -3908,6 +4005,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_rejected_replacement),
 	KUNIT_CASE(parser_attribute_epoch),
 	KUNIT_CASE(parser_attributes_backlight_range),
+	KUNIT_CASE(parser_attributes_backlight_luminance_fallback),
 	KUNIT_CASE(parser_attributes_malformed),
 	KUNIT_CASE(parser_optional_flag_extent),
 	KUNIT_CASE(parser_attribute_deferred),
@@ -3923,7 +4021,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_unsafe_preferred_offered),
 	KUNIT_CASE(parser_dsc_default_prefers_higher_refresh),
 	KUNIT_CASE(parser_resolve_phys_mode_policy),
-	KUNIT_CASE(parser_scaling_mode_mask),
+	KUNIT_CASE(parser_scaling_mode_property),
 	{}
 };
 
