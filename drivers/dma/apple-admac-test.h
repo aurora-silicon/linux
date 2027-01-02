@@ -1686,6 +1686,20 @@ static void admac_test_sync_irq_stub(int irq)
 	synchronize_irq(irq);
 }
 
+static void admac_test_noop_tasklet_cb(struct tasklet_struct *t)
+{
+}
+
+static void admac_test_clear_sync_log_action(void *data)
+{
+	admac_test_sync_log = NULL;
+}
+
+static void admac_test_clear_active_log_action(void *data)
+{
+	admac_test_active_log = NULL;
+}
+
 static void admac_test_free_irq_action(void *data)
 {
 	struct admac_test_dummy_irq *di = data;
@@ -1708,13 +1722,16 @@ static void admac_test_free_desc_action(void *data)
  */
 static void admac_terminate_masks_irq_and_synchronizes(struct kunit *test)
 {
-	struct admac_test_sync_irq_log sync_log = {};
+	struct admac_test_sync_irq_log *sync_log;
 	struct admac_test_dummy_irq *di;
 	struct admac_data *ad;
 	struct admac_chan *adchan;
 	struct dma_async_tx_descriptor *desc;
 	struct device *dev;
 	int i;
+
+	sync_log = kunit_kzalloc(test, sizeof(*sync_log), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sync_log);
 
 	di = kunit_kzalloc(test, sizeof(*di), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, di);
@@ -1729,7 +1746,10 @@ static void admac_terminate_masks_irq_and_synchronizes(struct kunit *test)
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test, admac_test_free_irq_action, di), 0);
 
-	admac_test_sync_log = &sync_log;
+	admac_test_sync_log = sync_log;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, admac_test_clear_sync_log_action, NULL),
+			0);
 	kunit_activate_static_stub(test, admac_sync_irq, admac_test_sync_irq_stub);
 
 	/* 1. Non-display ADMAC: mask + clear status, clear nperiod_acks, sync IRQ. */
@@ -1738,7 +1758,7 @@ static void admac_terminate_masks_irq_and_synchronizes(struct kunit *test)
 	ad = admac_test_sleep_alloc(test, dev);
 	ad->irq = di->irq;
 	adchan = &ad->channels[0];
-	tasklet_setup(&adchan->tasklet, admac_test_tasklet_cb);
+	tasklet_setup(&adchan->tasklet, admac_test_noop_tasklet_cb);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, admac_test_kill_tasklets_action, ad),
 			0);
 
@@ -1765,8 +1785,8 @@ static void admac_terminate_masks_irq_and_synchronizes(struct kunit *test)
 
 	writel_relaxed(0, ad->base + REG_TX_START);
 	admac_synchronize(&adchan->chan);
-	KUNIT_EXPECT_EQ(test, sync_log.calls, 1U);
-	KUNIT_EXPECT_EQ(test, sync_log.last_irq, di->irq);
+	KUNIT_EXPECT_EQ(test, sync_log->calls, 1U);
+	KUNIT_EXPECT_EQ(test, sync_log->last_irq, di->irq);
 	KUNIT_EXPECT_TRUE(test, list_empty(&adchan->to_free));
 
 	/* 2. Display ADMAC: terminate overrides admac_display_reset_rings() unmask. */
@@ -1785,10 +1805,9 @@ static void admac_terminate_masks_irq_and_synchronizes(struct kunit *test)
 
 	writel_relaxed(0, ad->base + REG_TX_START);
 	admac_synchronize(&adchan->chan);
-	KUNIT_EXPECT_EQ(test, sync_log.calls, 2U);
-	KUNIT_EXPECT_EQ(test, sync_log.last_irq, di->irq);
+	KUNIT_EXPECT_EQ(test, sync_log->calls, 2U);
+	KUNIT_EXPECT_EQ(test, sync_log->last_irq, di->irq);
 	KUNIT_EXPECT_TRUE(test, list_empty(&adchan->to_free));
-	admac_test_sync_log = NULL;
 }
 
 /*
@@ -1799,20 +1818,28 @@ static void admac_terminate_masks_irq_and_synchronizes(struct kunit *test)
  */
 static void admac_cyclic_realign_boundary_and_reported_pos(struct kunit *test)
 {
-	struct admac_test_desc_log log = {};
-	struct device dev = {};
+	struct admac_test_desc_log *log;
+	struct device *dev;
 	struct admac_data *ad;
 	struct admac_chan *adchan;
 	struct admac_tx tx;
 
-	ad = admac_test_sleep_alloc(test, &dev);
+	log = kunit_kzalloc(test, sizeof(*log), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, log);
+	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+
+	ad = admac_test_sleep_alloc(test, dev);
 	adchan = &ad->channels[1];
 	adchan->realign_bytes = 16;
-	tasklet_setup(&adchan->tasklet, admac_test_tasklet_cb);
+	tasklet_setup(&adchan->tasklet, admac_test_noop_tasklet_cb);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, admac_test_kill_tasklets_action, ad),
 			0);
 
-	admac_test_active_log = &log;
+	admac_test_active_log = log;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, admac_test_clear_active_log_action, NULL),
+			0);
 	kunit_activate_static_stub(test, admac_write_hw_desc,
 				   admac_test_write_hw_desc_stub);
 
@@ -1834,15 +1861,15 @@ static void admac_cyclic_realign_boundary_and_reported_pos(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, adchan->nperiod_acks, 4);
 	KUNIT_EXPECT_EQ(test, tx.reclaimed_pos, 4 * ADMAC_TEST_PERIOD);
 	KUNIT_EXPECT_EQ(test, tx.reported_pos, 4 * ADMAC_TEST_PERIOD);
-	KUNIT_ASSERT_GE(test, log.count, 1U);
-	KUNIT_EXPECT_EQ(test, log.entries[0].addr, tx.buf_addr + 4 * ADMAC_TEST_PERIOD);
-	KUNIT_EXPECT_EQ(test, log.entries[0].len, ADMAC_TEST_PERIOD);
+	KUNIT_ASSERT_GE(test, log->count, 1U);
+	KUNIT_EXPECT_EQ(test, log->entries[0].addr, tx.buf_addr + 4 * ADMAC_TEST_PERIOD);
+	KUNIT_EXPECT_EQ(test, log->entries[0].len, ADMAC_TEST_PERIOD);
 
 	/*
 	 * 2. REG_RESIDUE == 0 before report posted: 0 drained, 4 outstanding > 3
 	 *    unfetched -> active descriptor finished its period, advance by 1.
 	 */
-	memset(&log, 0, sizeof(log));
+	memset(log, 0, sizeof(*log));
 	tx = admac_test_tx(0, ADMAC_TEST_PERIOD - 64);
 	tx.buf_addr = 0x30000000;
 	tx.buf_end = tx.buf_addr + tx.buf_len;
@@ -1857,15 +1884,15 @@ static void admac_cyclic_realign_boundary_and_reported_pos(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, adchan->nperiod_acks, 1);
 	KUNIT_EXPECT_EQ(test, tx.reclaimed_pos, ADMAC_TEST_PERIOD);
 	KUNIT_EXPECT_EQ(test, tx.reported_pos, ADMAC_TEST_PERIOD);
-	KUNIT_ASSERT_GE(test, log.count, 1U);
-	KUNIT_EXPECT_EQ(test, log.entries[0].addr, tx.buf_addr + ADMAC_TEST_PERIOD);
-	KUNIT_EXPECT_EQ(test, log.entries[0].len, ADMAC_TEST_PERIOD);
+	KUNIT_ASSERT_GE(test, log->count, 1U);
+	KUNIT_EXPECT_EQ(test, log->entries[0].addr, tx.buf_addr + ADMAC_TEST_PERIOD);
+	KUNIT_EXPECT_EQ(test, log->entries[0].len, ADMAC_TEST_PERIOD);
 
 	/*
 	 * 3. Paused before first descriptor fetch: 0 drained, 4 outstanding == 4
 	 *    unfetched (RING_FULL), REG_RESIDUE == 0 -> no phantom period advance.
 	 */
-	memset(&log, 0, sizeof(log));
+	memset(log, 0, sizeof(*log));
 	tx = admac_test_tx(0, 0);
 	tx.buf_addr = 0x30000000;
 	tx.buf_end = tx.buf_addr + tx.buf_len;
@@ -1880,15 +1907,15 @@ static void admac_cyclic_realign_boundary_and_reported_pos(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, adchan->nperiod_acks, 0);
 	KUNIT_EXPECT_EQ(test, tx.reclaimed_pos, 0U);
 	KUNIT_EXPECT_EQ(test, tx.reported_pos, 0U);
-	KUNIT_ASSERT_GE(test, log.count, 1U);
-	KUNIT_EXPECT_EQ(test, log.entries[0].addr, tx.buf_addr);
-	KUNIT_EXPECT_EQ(test, log.entries[0].len, ADMAC_TEST_PERIOD);
+	KUNIT_ASSERT_GE(test, log->count, 1U);
+	KUNIT_EXPECT_EQ(test, log->entries[0].addr, tx.buf_addr);
+	KUNIT_EXPECT_EQ(test, log->entries[0].len, ADMAC_TEST_PERIOD);
 
 	/*
 	 * 4. Mid-period unaligned capture rounds up to realign_bytes and syncs
 	 *    tx->reported_pos forward without stepping back.
 	 */
-	memset(&log, 0, sizeof(log));
+	memset(log, 0, sizeof(*log));
 	tx = admac_test_tx(0, 20);
 	tx.buf_addr = 0x30000000;
 	tx.buf_end = tx.buf_addr + tx.buf_len;
@@ -1903,14 +1930,14 @@ static void admac_cyclic_realign_boundary_and_reported_pos(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, adchan->nperiod_acks, 0);
 	KUNIT_EXPECT_EQ(test, tx.reclaimed_pos, 0U);
 	KUNIT_EXPECT_EQ(test, tx.reported_pos, 32U);
-	KUNIT_ASSERT_GE(test, log.count, 1U);
-	KUNIT_EXPECT_EQ(test, log.entries[0].addr, tx.buf_addr + 32);
-	KUNIT_EXPECT_EQ(test, log.entries[0].len, ADMAC_TEST_PERIOD - 32);
+	KUNIT_ASSERT_GE(test, log->count, 1U);
+	KUNIT_EXPECT_EQ(test, log->entries[0].addr, tx.buf_addr + 32);
+	KUNIT_EXPECT_EQ(test, log->entries[0].len, ADMAC_TEST_PERIOD - 32);
 
 	/*
 	 * 5. Wrap across 2 * buf_len when realign rounds to end of last period.
 	 */
-	memset(&log, 0, sizeof(log));
+	memset(log, 0, sizeof(*log));
 	tx = admac_test_tx(2 * ADMAC_TEST_BUFFER - ADMAC_TEST_PERIOD,
 			   2 * ADMAC_TEST_BUFFER - 12);
 	tx.buf_addr = 0x30000000;
@@ -1926,12 +1953,9 @@ static void admac_cyclic_realign_boundary_and_reported_pos(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, adchan->nperiod_acks, 1);
 	KUNIT_EXPECT_EQ(test, tx.reclaimed_pos, 0U);
 	KUNIT_EXPECT_EQ(test, tx.reported_pos, 0U);
-	KUNIT_ASSERT_GE(test, log.count, 1U);
-	KUNIT_EXPECT_EQ(test, log.entries[0].addr, tx.buf_addr);
-	KUNIT_EXPECT_EQ(test, log.entries[0].len, ADMAC_TEST_PERIOD);
-
-	admac_test_active_log = NULL;
-	tasklet_kill(&adchan->tasklet);
+	KUNIT_ASSERT_GE(test, log->count, 1U);
+	KUNIT_EXPECT_EQ(test, log->entries[0].addr, tx.buf_addr);
+	KUNIT_EXPECT_EQ(test, log->entries[0].len, ADMAC_TEST_PERIOD);
 }
 
 static struct kunit_case admac_sleep_cases[] = {
