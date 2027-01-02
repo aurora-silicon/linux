@@ -152,6 +152,7 @@ struct iomfb_transaction {
 	void (*release)(struct iomfb_transaction *transaction);
 	struct dcp_backlight_present backlight;
 	bool backlight_reserved;
+	bool backlight_frame;
 	bool backlight_failed;
 	bool brightness_only;
 	bool presentation;
@@ -898,11 +899,6 @@ struct dcp_camera_indicator {
 
 struct dcp_s2r_test_ops;
 
-/* How long HPD of a powered-off HDMI display may stay low before that is an unplug. */
-#define DCP_HDMI_OFF_UNPLUG_MS	3000
-/* After a failed HPD read in dcp_hdmi_off_unplug_work() */
-#define DCP_HDMI_OFF_RETRY_MS	500
-
 /* Clock pair for the one outstanding single-engine firmware 27 swap. */
 struct dcp_flip_clock {
 	ktime_t mono;
@@ -956,6 +952,8 @@ struct apple_dcp {
 	bool retain_dma;
 	/* RTKit session handed over running by a boot stage (apple,rtkit-handoff) */
 	bool rtkit_adopted;
+	/* Its endpoint map went to that stage only, see dcp_may_have_endpoint() */
+	bool rtkit_map_unknown;
 	/* Fixed-port adopted DPTX release deferred until IOMFB is active */
 	bool adopted_dptx_release_pending;
 	/* From the deferral until that release is over: the loader's display is still up */
@@ -990,6 +988,8 @@ struct apple_dcp {
 	/* The display on this pipeline runs a mode within one pipe. */
 	bool typec_narrow;
 	struct delayed_work hybrid_wq;
+	/* moves a Type-C display its pipeline does not compress to one that does */
+	struct work_struct typec_dsc_wq;
 	struct dcp_peer_tiling peer_tiling;
 	bool peer_unbinding;
 	/*
@@ -2074,18 +2074,6 @@ struct apple_dcp {
 	/* CRTC powered off while the Type-C cable stays attached */
 	bool typec_crtc_off;
 	/*
-	 * The fixed HDMI output's CRTC is off (DPMS) with its display attached: an HPD drop
-	 * meanwhile is held (dcpep_cb_hotplug()) until hdmi_off_unplug_wq finds it lasted.
-	 * hdmi_off_lock orders the worker's check and report against the hold's end (DPMS
-	 * wake, a new attachment); hdmi_off_unplug_disabled pairs unbind's disable with bind.
-	 * hdmi_off_ready: both are set up (probe), so the helpers may touch them.
-	 */
-	bool hdmi_crtc_off;
-	bool hdmi_off_ready;
-	bool hdmi_off_unplug_disabled;
-	struct mutex hdmi_off_lock;
-	struct delayed_work hdmi_off_unplug_wq;
-	/*
 	 * Bounded retry when a fixed-HDMI DPTX connect times out on a
 	 * non-external_native pipe (e.g. J314s link fault 23 at probe).
 	 * hdmi_connect_retry_gen advances on cancel and reschedule so a worker
@@ -2098,6 +2086,10 @@ struct apple_dcp {
 	atomic_t hdmi_connect_retry_gen;
 	struct delayed_work hdmi_connect_retry_wq;
 	bool typec_follow_start;
+	/*
+	 * The pipeline changes hands. Meanwhile no display connects (dcp_session_valid_locked()),
+	 * and the one that leaves is not released by its CRTC (dcp_fixed_display_gone()).
+	 */
 	bool typec_follow_retiring;
 	u64 typec_follow_gen;
 	/* dcp_poweron() reconnects DPTX; its own modeset follows the HPD */
@@ -2562,6 +2554,7 @@ void dcp_external_crtc_released(struct apple_dcp *dcp);
 bool dcp_external_has_sink(struct apple_dcp *dcp);
 void dcp_external_link_fault(struct apple_dcp *dcp);
 irqreturn_t dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp);
+void disconnected_hpd_event(struct apple_connector *con);
 
 /* A KUnit test can wait here for the work it races with. */
 static inline void dcp_test_point(struct apple_dcp *dcp, enum dcp_test_point point)
@@ -2608,7 +2601,6 @@ int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp);
 void dcp_hdmi_connect_retry_work(struct work_struct *work);
 void dcp_hdmi_connect_retry_stop(struct apple_dcp *dcp);
 #endif
-void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
 bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
 bool dcp_vrr_reselect_due(struct apple_dcp *dcp, const struct drm_crtc_state *old,
@@ -2666,6 +2658,7 @@ void dcp_v13_color_mark_unknown(struct apple_dcp *dcp);
 void dcp_v13_color_reset(struct apple_dcp *dcp);
 void dcp_v13_color_retry(struct apple_dcp *dcp);
 bool dcp_has_panel(struct apple_dcp *dcp);
+bool dcp_may_have_endpoint(struct apple_dcp *dcp, u8 endpoint);
 bool dcp_paced_rates(struct apple_dcp *dcp);
 bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old,
 		       const struct drm_display_mode *new);
@@ -3247,6 +3240,7 @@ void dcp_release_rtkit(void *data);
 struct apple_dcp_afkep *dcp_afkep(struct apple_dcp *dcp, u8 endpoint);
 bool dcp_lid_is_closed(void);
 void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged);
+void dcp_fixed_display_gone(struct apple_dcp *dcp);
 void dcp_hdmi_connect_retry_cancel(struct apple_dcp *dcp);
 void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable);
 void dcp_enable_typec_work(struct apple_dcp *dcp);

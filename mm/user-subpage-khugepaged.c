@@ -405,6 +405,16 @@ static enum scan_result block_check_pte(struct vm_area_struct *vma, pte_t pte,
 	return SCAN_SUCCEED;
 }
 
+static enum scan_result block_scan_finish(const struct block_scan *scan,
+					  const struct collapse_control *cc)
+{
+	if (scan->none == BLOCK_PTES)
+		return SCAN_NO_PTE_TABLE;
+	if (cc->policy.anon_require_referenced && !scan->young)
+		return SCAN_LACK_REFERENCED_PAGE;
+	return SCAN_SUCCEED;
+}
+
 static enum scan_result block_check_pmd(pmd_t pmd)
 {
 	if (pmd_none(pmd))
@@ -459,11 +469,7 @@ enum scan_result collapse_scan_subpage_pmd(struct vm_area_struct *vma,
 	pte_unmap_unlock(start, ptl);
 	if (result != SCAN_SUCCEED)
 		return result;
-	if (scan.none == BLOCK_PTES)
-		return SCAN_NO_PTE_TABLE;
-	if (cc->policy.anon_require_referenced && !scan.young)
-		return SCAN_LACK_REFERENCED_PAGE;
-	return SCAN_SUCCEED;
+	return block_scan_finish(&scan, cc);
 }
 
 static enum scan_result block_revalidate(struct mm_struct *mm, unsigned long addr,
@@ -556,6 +562,13 @@ enum scan_result collapse_subpage_pmd(struct mm_struct *mm, unsigned long addr,
 	/* Never let a block and the PTEs it replaces be in the TLB together. */
 	pmd_ptl = pmd_lock(mm, pmd);
 	old = pmdp_get(pmd);
+	result = block_check_pmd(old);
+	if (result != SCAN_SUCCEED) {
+		spin_unlock(pmd_ptl);
+		mmu_notifier_invalidate_range_end(&range);
+		anon_vma_unlock_write(vma->anon_vma);
+		goto unlock_mmap;
+	}
 	pmd_clear(pmd);
 	flush_tlb_range(vma, addr, addr + SZ_2M);
 	spin_unlock(pmd_ptl);
@@ -572,6 +585,8 @@ enum scan_result collapse_subpage_pmd(struct mm_struct *mm, unsigned long addr,
 			break;
 	}
 	pte_unmap_unlock(start, ptl);
+	if (result == SCAN_SUCCEED)
+		result = block_scan_finish(&scan, cc);
 	if (result != SCAN_SUCCEED)
 		goto restore;
 
@@ -649,4 +664,8 @@ free:
 	trace_mm_collapse_huge_page(mm, result == SCAN_SUCCEED, result, order);
 	return result;
 }
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST)
+#include "user-subpage-khugepaged-test.c"
+#endif
 #endif /* CONFIG_MM_SUBPAGE_PMD */

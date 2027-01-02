@@ -837,6 +837,11 @@ avd_vp9_frame_fits(const struct v4l2_ctrl_vp9_frame *frame, u32 width,
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_vp9_frame_fits);
 
+static bool avd_vp9_allows_smaller_frames(const struct avd_dev *avd)
+{
+	return avd_backend_is_open(avd) || avd_backend_is_qfw(avd);
+}
+
 static int validate_dec_params(struct avd_ctx *ctx,
 			       const struct v4l2_ctrl_vp9_frame *dec_params)
 {
@@ -849,12 +854,14 @@ static int validate_dec_params(struct avd_ctx *ctx,
 	/*
 	 * The CAPTURE format is at least 64x64, the minimum of the VP9 frame
 	 * size range, so a smaller frame is decoded into a 64x64 buffer, as
-	 * H.264, HEVC and AV1 frames are. That is measured on the legacy
-	 * transport only. The firmware transports keep the 64-pixel floor
-	 * until it is measured there: an input their firmware does not
-	 * expect can reset the engine instead of failing the frame.
+	 * H.264, HEVC and AV1 frames are. Both open-firmware transports
+	 * (legacy and queued) build the same VP instruction program and
+	 * decode sub-64 frames directly. The Apple and Kopsia firmware
+	 * backends keep the 64-pixel floor until it is measured there: an
+	 * input their firmware does not expect can reset the engine instead
+	 * of failing the frame.
 	 */
-	if (!avd_backend_is_open(ctx->dev) &&
+	if (!avd_vp9_allows_smaller_frames(ctx->dev) &&
 	    (dec_params->frame_width_minus_1 + 1 < 64 ||
 	     dec_params->frame_height_minus_1 + 1 < 64))
 		return -EINVAL;
@@ -871,16 +878,17 @@ static int validate_dec_params(struct avd_ctx *ctx,
 			       64);
 
 	/*
-	 * A larger frame needs a new capture format. On the legacy transport
-	 * a smaller one is decoded into the current buffers with their
-	 * stride: VP9 inter frames can change size and keep predicting from
-	 * references of the old size, which set_refs() scales, so userspace
-	 * may keep the buffers. The firmware transports keep requiring the
-	 * format's size until that is measured there, as for the floor above.
+	 * A larger frame needs a new capture format. On the open-firmware
+	 * transports (legacy and queued) a smaller one is decoded into the
+	 * current buffers with their stride: VP9 inter frames can change
+	 * size and keep predicting from references of the old size, which
+	 * set_refs() scales, so userspace may keep the buffers. The Apple
+	 * and Kopsia firmware backends keep requiring the format's size
+	 * until that is measured there, as for the floor above.
 	 */
 	width = ctx->decoded_fmt.fmt.pix_mp.width;
 	height = ctx->decoded_fmt.fmt.pix_mp.height;
-	if (avd_backend_is_open(ctx->dev) ?
+	if (avd_vp9_allows_smaller_frames(ctx->dev) ?
 	    (aligned_width > width || aligned_height > height) :
 	    (aligned_width != width || aligned_height != height)) {
 		dev_err(ctx->dev->dev,
@@ -3203,6 +3211,110 @@ static void avd_vp9_stale_probs_test(struct kunit *test)
 	}
 }
 
+static void avd_vp9_validate_dec_params_transport_test(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		const struct avd_backend_ops *backend;
+		bool allows_smaller;
+	} backends[] = {
+		{ "open-compat", &avd_open_backend, true },
+		{ "open-queue", &avd_qfw_backend, true },
+		{ "apple", &avd_apple_backend, false },
+		{ "kopsia", &avd_kopsia_backend, false },
+		{ "none", NULL, false },
+	};
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct v4l2_ctrl_vp9_frame frame = {};
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	ctx->dev = avd;
+	ctx->decoded_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(backends); i++) {
+		int small_ret = backends[i].allows_smaller ? 0 : -EINVAL;
+
+		avd->backend = backends[i].backend;
+
+		/* Sub-64x64 into a 64x64 CAPTURE buffer. */
+		ctx->coded_fmt.fmt.pix_mp.width = 64;
+		ctx->coded_fmt.fmt.pix_mp.height = 64;
+		ctx->decoded_fmt.fmt.pix_mp.width = 64;
+		ctx->decoded_fmt.fmt.pix_mp.height = 64;
+
+		frame.frame_width_minus_1 = 7;
+		frame.frame_height_minus_1 = 7;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    small_ret, "%s 8x8 in 64x64",
+				    backends[i].name);
+
+		frame.frame_width_minus_1 = 31;
+		frame.frame_height_minus_1 = 15;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    small_ret, "%s 32x16 in 64x64",
+				    backends[i].name);
+
+		frame.frame_width_minus_1 = 63;
+		frame.frame_height_minus_1 = 31;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    small_ret, "%s 64x32 in 64x64",
+				    backends[i].name);
+
+		frame.frame_width_minus_1 = 31;
+		frame.frame_height_minus_1 = 63;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    small_ret, "%s 32x64 in 64x64",
+				    backends[i].name);
+
+		/* Exact 64x64 works on every backend. */
+		frame.frame_width_minus_1 = 63;
+		frame.frame_height_minus_1 = 63;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    0, "%s 64x64 in 64x64",
+				    backends[i].name);
+
+		/* In-place smaller-than-CAPTURE resize (960x540 in 1920x1088). */
+		ctx->coded_fmt.fmt.pix_mp.width = 1920;
+		ctx->coded_fmt.fmt.pix_mp.height = 1088;
+		ctx->decoded_fmt.fmt.pix_mp.width = 1920;
+		ctx->decoded_fmt.fmt.pix_mp.height = 1088;
+
+		frame.frame_width_minus_1 = 959;
+		frame.frame_height_minus_1 = 539;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    small_ret, "%s 960x540 in 1920x1088",
+				    backends[i].name);
+
+		/* Exact 1920x1080 (aligns to 1920x1088) works on every backend. */
+		frame.frame_width_minus_1 = 1919;
+		frame.frame_height_minus_1 = 1079;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    0, "%s 1920x1080 in 1920x1088",
+				    backends[i].name);
+
+		/* Larger than CAPTURE is refused on every backend. */
+		frame.frame_width_minus_1 = 1983;
+		frame.frame_height_minus_1 = 1079;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    -EINVAL, "%s 1984x1080 in 1920x1088",
+				    backends[i].name);
+
+		/* Larger than OUTPUT coded_fmt is refused even if CAPTURE fits. */
+		ctx->coded_fmt.fmt.pix_mp.width = 640;
+		ctx->coded_fmt.fmt.pix_mp.height = 368;
+		frame.frame_width_minus_1 = 959;
+		frame.frame_height_minus_1 = 539;
+		KUNIT_EXPECT_EQ_MSG(test, validate_dec_params(ctx, &frame),
+				    -EINVAL, "%s 960x540 > coded 640x368",
+				    backends[i].name);
+	}
+}
+
 static struct kunit_case avd_vp9_state_test_cases[] = {
 	KUNIT_CASE(avd_vp9_uses_prev_mv_test),
 	KUNIT_CASE(avd_vp9_past_independence_seg_reset_test),
@@ -3212,6 +3324,7 @@ static struct kunit_case avd_vp9_state_test_cases[] = {
 	KUNIT_CASE(avd_vp9_single_fetch_tiles_test),
 	KUNIT_CASE(avd_vp9_frame_prepare_tiles_test),
 	KUNIT_CASE(avd_vp9_stale_probs_test),
+	KUNIT_CASE(avd_vp9_validate_dec_params_transport_test),
 	{}
 };
 

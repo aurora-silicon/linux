@@ -121,20 +121,41 @@ static int __mincore_unmapped_range(unsigned long addr, unsigned long end,
 				struct vm_area_struct *vma, unsigned char *vec)
 {
 	unsigned long nr = (end - addr) >> mm_page_shift(vma->vm_mm);
-	int i;
+	unsigned long i;
 
 	if (vma->vm_file) {
 		unsigned int shift = mm_page_shift(vma->vm_mm);
 
-		/* Cache indices are native; several user leaves can share one. */
-		for (i = 0; i < nr; ) {
-			struct vm_page_offset pos = vma_page_offset_at(vma, addr);
-			unsigned long batch = min(nr - i, (PAGE_SIZE - pos.offset) >> shift);
-			unsigned char present = mincore_page(vma->vm_file->f_mapping, pos.index);
+		if (shift > PAGE_SHIFT) {
+			unsigned long native = mm_pte_native_pages(vma->vm_mm);
 
-			memset(vec + i, present, batch);
-			i += batch;
-			addr += batch << shift;
+			for (i = 0; i < nr; i++, addr += mm_page_size(vma->vm_mm)) {
+				struct vm_page_offset pos = vma_page_offset_at(vma, addr);
+				unsigned char present = 1;
+				unsigned long j;
+
+				for (j = 0; j < native; j++) {
+					if (!mincore_page(vma->vm_file->f_mapping,
+							  pos.index + j)) {
+						present = 0;
+						break;
+					}
+				}
+				vec[i] = present;
+			}
+		} else {
+			/* Cache indices are native; several user leaves can share one. */
+			for (i = 0; i < nr; ) {
+				struct vm_page_offset pos = vma_page_offset_at(vma, addr);
+				unsigned long batch = min(nr - i,
+							  (PAGE_SIZE - pos.offset) >> shift);
+				unsigned char present = mincore_page(vma->vm_file->f_mapping,
+								     pos.index);
+
+				memset(vec + i, present, batch);
+				i += batch;
+				addr += batch << shift;
+			}
 		}
 	} else {
 		for (i = 0; i < nr; i++)
@@ -156,7 +177,7 @@ static int mincore_pud_entry(pud_t *pudp, unsigned long addr, unsigned long end,
 		struct mm_walk *walk)
 {
 	if (pud_is_huge(pudp_get(pudp))) {
-		const unsigned long nr = (end - addr) >> PAGE_SHIFT;
+		const unsigned long nr = (end - addr) >> mm_page_shift(walk->mm);
 
 		memset(walk->private, 1, nr);
 		walk->private += nr;
@@ -354,3 +375,7 @@ SYSCALL_DEFINE3(mincore, unsigned long, start, size_t, len,
 	kfree(tmp);
 	return retval;
 }
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST) && IS_ENABLED(CONFIG_SHMEM)
+#include "user-subpage-mincore-test.c"
+#endif

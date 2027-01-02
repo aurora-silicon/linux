@@ -26,8 +26,7 @@ use crate::{
         align_down,
         gcd,
         AnyBitPattern,
-        RangeExt,
-        Reader, //
+        RangeExt, //
     }, //
 };
 use core::mem::MaybeUninit;
@@ -1477,21 +1476,9 @@ impl File {
             data.vm_id,
         );
 
-        if data.stride == 0 || data.pad != 0 {
-            cls_pr_debug!(Errors, "vm_bind: Unexpected headers\n");
-            return Err(EINVAL);
-        }
-
-        if let Some(limit) = reg_data.gpu.bind_batch_limit() {
-            if data.num_binds == 0
-                || data.num_binds > limit
-                || data.userptr == 0
-                || data.stride % 8 != 0
-                || data.stride as usize > kernel::page::PAGE_SIZE
-            {
-                cls_pr_debug!(Errors, "vm_bind: Batch outside the GPU's limits\n");
-                return Err(EINVAL);
-            }
+        if let Err(err) = validate_vm_bind_args(data, reg_data.gpu.bind_batch_limit()) {
+            cls_pr_debug!(Errors, "vm_bind: Invalid batch arguments\n");
+            return Err(err);
         }
 
         if reg_data.gpu.as_any().is::<crate::g17::Gpu>() || reg_data.gpu.tracked_submission() {
@@ -1499,19 +1486,29 @@ impl File {
         }
 
         let vm_id = data.vm_id.try_into()?;
+        if data.num_binds == 0 {
+            return Ok(0);
+        }
 
-        let mut vec = KVec::new();
-        let size = usize::try_from(data.stride)?
+        let stride = usize::try_from(data.stride)?;
+        let size = stride
             .checked_mul(usize::try_from(data.num_binds)?)
             .ok_or(EOVERFLOW)?;
-        let reader = UserSlice::new(UserPtr::from_addr(data.userptr as usize), size).reader();
-        reader.read_all(&mut vec, GFP_KERNEL)?;
-        let mut reader = Reader::new(&vec);
+        let mut reader = UserSlice::new(UserPtr::from_addr(data.userptr as usize), size).reader();
 
-        for _i in 0..data.num_binds {
-            let bind: uapi::drm_asahi_gem_bind_op = reader.read_up_to(data.stride as usize)?;
-            Self::do_gem_bind_unbind(device, vm_id, &bind, file)?;
-        }
+        stream_vm_bind_ops(
+            stride,
+            data.num_binds,
+            |dst| reader.read_raw(dst),
+            |bind| {
+                // SAFETY: Checks `fatal_signal_pending(current)`.
+                if unsafe { asahi_userptr_fatal_signal_pending() } {
+                    return Err(EINTR);
+                }
+                Self::do_gem_bind_unbind(device, vm_id, bind, file)?;
+                Ok(())
+            },
+        )?;
 
         Ok(0)
     }
@@ -1525,10 +1522,7 @@ impl File {
         let count = usize::try_from(data.num_binds)?;
         let stride = usize::try_from(data.stride)?;
         let size = stride.checked_mul(count).ok_or(EOVERFLOW)?;
-        let mut bytes = KVVec::new();
-        UserSlice::new(UserPtr::from_addr(data.userptr as usize), size)
-            .reader()
-            .read_all(&mut bytes, GFP_KERNEL)?;
+        let mut reader = UserSlice::new(UserPtr::from_addr(data.userptr as usize), size).reader();
         let (vm, user_range, kernel_range) = {
             let vms = file.inner().vms();
             let guard = vms.lock();
@@ -1539,78 +1533,83 @@ impl File {
                 entry.kernel_range.clone(),
             )
         };
-        let mut batch = mmu::PreparedUserBindBatch::new(&vm, count)?;
+        let mut batch = mmu::PreparedUserBindBatch::new(&vm, count.min(VM_BIND_CHUNK_OPS))?;
         let mut unmaps = 0;
-        // A fresh reader per declared stride also skips extension bytes in longer records.
-        for bytes in bytes.chunks_exact(stride) {
-            let op: uapi::drm_asahi_gem_bind_op = Reader::new(bytes).read_up_to(stride)?;
-            if op.range == 0 || (op.addr | op.range | op.offset) & mmu::UAT_PGMSK as u64 != 0 {
-                return Err(EINVAL);
-            }
-            let range = op.addr..op.addr.checked_add(op.range).ok_or(EINVAL)?;
-            if !user_range.is_superset(range.clone())
-                || kernel_range.overlaps(range.clone())
-                || vm.driver_range_overlaps(range.clone())
-            {
-                return Err(EINVAL);
-            }
-            if op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_UNBIND != 0 {
-                if op.offset != 0
-                    || op.flags != uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_UNBIND
-                    || op.handle != 0
+        stream_vm_bind_ops(
+            stride,
+            data.num_binds,
+            |dst| reader.read_raw(dst),
+            |op| {
+                // SAFETY: Checks `fatal_signal_pending(current)`.
+                if unsafe { asahi_userptr_fatal_signal_pending() } {
+                    return Err(EINTR);
+                }
+                if op.range == 0 || (op.addr | op.range | op.offset) & mmu::UAT_PGMSK as u64 != 0 {
+                    return Err(EINVAL);
+                }
+                let range = op.addr..op.addr.checked_add(op.range).ok_or(EINVAL)?;
+                if !user_range.is_superset(range.clone())
+                    || kernel_range.overlaps(range.clone())
+                    || vm.driver_range_overlaps(range.clone())
                 {
                     return Err(EINVAL);
                 }
-                batch.push_unmap(vm.prepare_user_unmap(op.addr, op.range)?)?;
-                unmaps += 1;
-                continue;
-            }
-            Self::check_map_flags(op.flags, sparse_tiles)?;
-            vm.wait_for_user_map_admission()?;
-            let sparse_tile = op.flags & DRM_ASAHI_BIND_SPARSE_TILE != 0;
-            let cached = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED != 0;
-            let read = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ != 0;
-            let write = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE != 0;
-            if cached && !vm.cached_user_binds() {
-                return Err(EOPNOTSUPP);
-            }
-            let mut prot = match (read, write) {
-                (true, true) => mmu::PROT_GPU_SHARED_RW,
-                (true, false) => mmu::PROT_GPU_SHARED_RO,
-                (false, true) => mmu::PROT_GPU_SHARED_WO,
-                (false, false) => return Err(EINVAL),
-            };
-            if cached {
-                prot = prot.as_cached();
-            }
-            let single_page = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
-            let object = gem::Object::lookup_handle(file, op.handle)?;
-            if cached && !gem::allows_cached_user_bind(&object) {
-                cls_pr_debug!(
-                    Errors,
-                    "vm_bind: CACHED rejected for external/userptr handle={:#x}\n",
-                    op.handle
-                );
-                return Err(EINVAL);
-            }
-            let accessed = if single_page {
-                mmu::UAT_PGSZ as u64
-            } else {
-                op.range
-            };
-            if op.offset.checked_add(accessed).ok_or(EINVAL)? > u64::try_from(object.size())? {
-                return Err(EINVAL);
-            }
-            batch.push_map(vm.prepare_bind_object(
-                &object,
-                op.addr,
-                op.range,
-                op.offset,
-                prot,
-                single_page,
-                sparse_tile,
-            )?)?;
-        }
+                if op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_UNBIND != 0 {
+                    if op.offset != 0
+                        || op.flags != uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_UNBIND
+                        || op.handle != 0
+                    {
+                        return Err(EINVAL);
+                    }
+                    batch.push_unmap(vm.prepare_user_unmap(op.addr, op.range)?)?;
+                    unmaps += 1;
+                    return Ok(());
+                }
+                Self::check_map_flags(op.flags, sparse_tiles)?;
+                vm.wait_for_user_map_admission()?;
+                let sparse_tile = op.flags & DRM_ASAHI_BIND_SPARSE_TILE != 0;
+                let cached = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED != 0;
+                let read = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ != 0;
+                let write = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE != 0;
+                if cached && !vm.cached_user_binds() {
+                    return Err(EOPNOTSUPP);
+                }
+                let mut prot = match (read, write) {
+                    (true, true) => mmu::PROT_GPU_SHARED_RW,
+                    (true, false) => mmu::PROT_GPU_SHARED_RO,
+                    (false, true) => mmu::PROT_GPU_SHARED_WO,
+                    (false, false) => return Err(EINVAL),
+                };
+                if cached {
+                    prot = prot.as_cached();
+                }
+                let single_page =
+                    op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
+                let object = gem::Object::lookup_handle(file, op.handle)?;
+                if cached && !gem::allows_cached_user_bind(&object) {
+                    cls_pr_debug!(
+                        Errors,
+                        "vm_bind: CACHED rejected for external/userptr handle={:#x}\n",
+                        op.handle
+                    );
+                    return Err(EINVAL);
+                }
+                let accessed = vm_bind_accessed_size(single_page, op.range);
+                if op.offset.checked_add(accessed).ok_or(EINVAL)? > u64::try_from(object.size())? {
+                    return Err(EINVAL);
+                }
+                batch.push_map(vm.prepare_bind_object(
+                    &object,
+                    op.addr,
+                    op.range,
+                    op.offset,
+                    prot,
+                    single_page,
+                    sparse_tile,
+                )?)?;
+                Ok(())
+            },
+        )?;
         vm.reserve_deferred_user_unmaps(unmaps)?;
         vm.commit_prepared_user_bind_batch(&mut batch)?;
         Ok(0)
@@ -1705,13 +1704,9 @@ impl File {
         let end = data.addr.checked_add(data.range).ok_or(EINVAL)?;
         let range = start..end;
 
-        let bo_accessed_size = if single_page {
-            mmu::UAT_PGMSK as u64
-        } else {
-            data.range
-        };
+        let bo_accessed_size = vm_bind_accessed_size(single_page, data.range);
         let end_off = data.offset.checked_add(bo_accessed_size).ok_or(EINVAL)?;
-        if end_off as usize > bo.size() {
+        if end_off > u64::try_from(bo.size())? {
             return Err(EINVAL);
         }
 
@@ -2563,6 +2558,321 @@ mod bound_object_charge_tests {
         drop((second, other));
         assert_eq!(a.timestamp_window(), 0);
         assert_eq!(b.timestamp_window(), 0);
+        Ok(())
+    }
+}
+
+const LEGACY_MAX_BINDS: u32 = 1 << 20;
+const VM_BIND_CHUNK_OPS: usize = 16;
+const VM_BIND_DRAIN_CHUNK: usize = 64;
+
+extern "C" {
+    fn asahi_userptr_fatal_signal_pending() -> bool;
+}
+
+const fn vm_bind_accessed_size(single_page: bool, range: u64) -> u64 {
+    if single_page {
+        mmu::UAT_PGSZ as u64
+    } else {
+        range
+    }
+}
+
+fn validate_vm_bind_args(data: &uapi::drm_asahi_vm_bind, limit: Option<u32>) -> Result<usize> {
+    if data.stride == 0 || data.pad != 0 || data.stride as usize > kernel::page::PAGE_SIZE {
+        return Err(EINVAL);
+    }
+
+    if let Some(limit) = limit {
+        if data.num_binds == 0
+            || data.num_binds > limit
+            || data.userptr == 0
+            || data.stride % 8 != 0
+        {
+            return Err(EINVAL);
+        }
+    } else if data.num_binds > LEGACY_MAX_BINDS {
+        return Err(EINVAL);
+    }
+
+    usize::try_from(data.stride)?
+        .checked_mul(usize::try_from(data.num_binds)?)
+        .ok_or(EOVERFLOW)
+}
+
+fn stream_vm_bind_ops(
+    stride: usize,
+    count: u32,
+    mut read_raw: impl FnMut(&mut [MaybeUninit<u8>]) -> Result,
+    mut on_op: impl FnMut(&uapi::drm_asahi_gem_bind_op) -> Result,
+) -> Result {
+    const OP_SIZE: usize = core::mem::size_of::<uapi::drm_asahi_gem_bind_op>();
+    const fn assert_any_bit_pattern<T: AnyBitPattern>() {}
+    const _: fn() = assert_any_bit_pattern::<uapi::drm_asahi_gem_bind_op>;
+
+    if count == 0 {
+        return Ok(());
+    }
+
+    if stride == OP_SIZE {
+        let mut buf = MaybeUninit::<[uapi::drm_asahi_gem_bind_op; VM_BIND_CHUNK_OPS]>::uninit();
+        let mut done = 0u32;
+
+        while done < count {
+            let chunk = ((count - done) as usize).min(VM_BIND_CHUNK_OPS);
+            let raw = buf.as_mut_ptr().cast::<uapi::drm_asahi_gem_bind_op>();
+
+            // SAFETY: `buf` holds `VM_BIND_CHUNK_OPS` contiguous `drm_asahi_gem_bind_op`
+            // entries and `chunk <= VM_BIND_CHUNK_OPS`, so `chunk * OP_SIZE` bytes are
+            // valid for writes.
+            read_raw(unsafe {
+                core::slice::from_raw_parts_mut(raw.cast::<MaybeUninit<u8>>(), chunk * OP_SIZE)
+            })?;
+
+            for offset in 0..chunk {
+                // SAFETY: `read_raw` initialized `chunk` contiguous entries starting at `raw`,
+                // `offset < chunk`, and `drm_asahi_gem_bind_op: AnyBitPattern`.
+                let op = unsafe { raw.add(offset).read() };
+                on_op(&op)?;
+            }
+            done += chunk as u32;
+        }
+        return Ok(());
+    }
+
+    let copy_len = OP_SIZE.min(stride);
+    let tail_len = stride - copy_len;
+    let mut drain = [MaybeUninit::<u8>::uninit(); VM_BIND_DRAIN_CHUNK];
+
+    for _ in 0..count {
+        let mut op = uapi::drm_asahi_gem_bind_op::default();
+
+        // SAFETY: `op` is a live `AnyBitPattern` value (`Default` initializes every byte
+        // including padding) and `copy_len <= OP_SIZE`, so `copy_len` bytes are valid for
+        // writes.
+        read_raw(unsafe {
+            core::slice::from_raw_parts_mut(
+                core::ptr::from_mut(&mut op).cast::<MaybeUninit<u8>>(),
+                copy_len,
+            )
+        })?;
+
+        let mut rem = tail_len;
+        while rem > 0 {
+            let step = rem.min(VM_BIND_DRAIN_CHUNK);
+            read_raw(&mut drain[..step])?;
+            rem -= step;
+        }
+
+        on_op(&op)?;
+    }
+
+    Ok(())
+}
+
+#[kernel::macros::kunit_tests(asahi_vm_bind)]
+mod vm_bind_tests {
+    use super::*;
+
+    fn slice_reader(src: &[u8]) -> impl FnMut(&mut [MaybeUninit<u8>]) -> Result + '_ {
+        let mut off = 0usize;
+        move |dst: &mut [MaybeUninit<u8>]| {
+            let end = off.checked_add(dst.len()).ok_or(EFAULT)?;
+            let chunk = src.get(off..end).ok_or(EFAULT)?;
+            for (d, b) in dst.iter_mut().zip(chunk.iter()) {
+                d.write(*b);
+            }
+            off = end;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn validate_vm_bind_args_enforces_stride_and_batch_bounds() {
+        let op_size = core::mem::size_of::<uapi::drm_asahi_gem_bind_op>() as u32;
+        let page = kernel::page::PAGE_SIZE as u32;
+        let base = uapi::drm_asahi_vm_bind {
+            vm_id: 1,
+            num_binds: 1,
+            stride: op_size,
+            pad: 0,
+            userptr: 0x1000,
+        };
+
+        assert_eq!(validate_vm_bind_args(&base, None), Ok(op_size as usize));
+        assert_eq!(validate_vm_bind_args(&base, Some(4096)), Ok(op_size as usize));
+
+        // Zero stride, non-zero pad, or oversized stride (> PAGE_SIZE, e.g. 64 MiB DoS) fail.
+        assert_eq!(
+            validate_vm_bind_args(&uapi::drm_asahi_vm_bind { stride: 0, ..base }, None),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_vm_bind_args(&uapi::drm_asahi_vm_bind { pad: 1, ..base }, None),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_vm_bind_args(&uapi::drm_asahi_vm_bind { stride: page + 1, ..base }, None),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_vm_bind_args(
+                &uapi::drm_asahi_vm_bind {
+                    stride: 64 * 1024 * 1024,
+                    userptr: 0,
+                    ..base
+                },
+                None,
+            ),
+            Err(EINVAL)
+        );
+
+        // Legacy GPUs keep empty batches valid and bound num_binds to LEGACY_MAX_BINDS.
+        assert_eq!(
+            validate_vm_bind_args(
+                &uapi::drm_asahi_vm_bind {
+                    num_binds: 0,
+                    userptr: 0,
+                    ..base
+                },
+                None,
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            validate_vm_bind_args(
+                &uapi::drm_asahi_vm_bind {
+                    num_binds: LEGACY_MAX_BINDS + 1,
+                    ..base
+                },
+                None,
+            ),
+            Err(EINVAL)
+        );
+
+        // Explicit GPU limits reject num_binds == 0, > limit, userptr == 0, and unaligned stride.
+        assert_eq!(
+            validate_vm_bind_args(&uapi::drm_asahi_vm_bind { num_binds: 0, ..base }, Some(4096)),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_vm_bind_args(&uapi::drm_asahi_vm_bind { num_binds: 4097, ..base }, Some(4096)),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_vm_bind_args(&uapi::drm_asahi_vm_bind { userptr: 0, ..base }, Some(4096)),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_vm_bind_args(&uapi::drm_asahi_vm_bind { stride: 12, ..base }, Some(4096)),
+            Err(EINVAL)
+        );
+
+        // Single-page access checks use full UAT_PGSZ (0x4000), not UAT_PGMSK (0x3fff).
+        assert_eq!(vm_bind_accessed_size(true, 0x8000), mmu::UAT_PGSZ as u64);
+        assert_eq!(vm_bind_accessed_size(false, 0x8000), 0x8000);
+    }
+
+    #[test]
+    fn stream_vm_bind_ops_fast_short_and_extended_strides() -> Result {
+        const OP_SIZE: usize = core::mem::size_of::<uapi::drm_asahi_gem_bind_op>();
+        let count = (VM_BIND_CHUNK_OPS * 2 + 5) as u32;
+
+        // 1. Fast path across multiple chunks preserves exact op order.
+        let mut raw = KVec::with_capacity(count as usize * OP_SIZE, GFP_KERNEL)?;
+        for i in 0..count {
+            let op = uapi::drm_asahi_gem_bind_op {
+                flags: i,
+                handle: i + 100,
+                offset: u64::from(i) * 0x4000,
+                range: 0x4000,
+                addr: 0x1000_0000 + u64::from(i) * 0x4000,
+            };
+            // SAFETY: `op` is `AnyBitPattern` with fully initialized bytes.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(core::ptr::from_ref(&op).cast::<u8>(), OP_SIZE)
+            };
+            raw.extend_from_slice(bytes, GFP_KERNEL)?;
+        }
+
+        let mut seen = 0u32;
+        stream_vm_bind_ops(OP_SIZE, count, slice_reader(&raw), |op| {
+            assert_eq!(op.flags, seen);
+            assert_eq!(op.handle, seen + 100);
+            assert_eq!(op.offset, u64::from(seen) * 0x4000);
+            assert_eq!(op.range, 0x4000);
+            assert_eq!(op.addr, 0x1000_0000 + u64::from(seen) * 0x4000);
+            seen += 1;
+            Ok(())
+        })?;
+        assert_eq!(seen, count);
+
+        // 2. Short stride zero-pads trailing fields beyond declared stride.
+        let short_stride = 8usize;
+        let mut short_raw = [0u8; 16];
+        short_raw[0..4].copy_from_slice(&0x5u32.to_le_bytes());
+        short_raw[4..8].copy_from_slice(&0x42u32.to_le_bytes());
+        short_raw[8..12].copy_from_slice(&0x9u32.to_le_bytes());
+        short_raw[12..16].copy_from_slice(&0x77u32.to_le_bytes());
+        let mut short_seen = 0u32;
+        stream_vm_bind_ops(short_stride, 2, slice_reader(&short_raw), |op| {
+            if short_seen == 0 {
+                assert_eq!(op.flags, 0x5);
+                assert_eq!(op.handle, 0x42);
+            } else {
+                assert_eq!(op.flags, 0x9);
+                assert_eq!(op.handle, 0x77);
+            }
+            assert_eq!(op.offset, 0);
+            assert_eq!(op.range, 0);
+            assert_eq!(op.addr, 0);
+            short_seen += 1;
+            Ok(())
+        })?;
+        assert_eq!(short_seen, 2);
+
+        // 3. Extended stride (> OP_SIZE + VM_BIND_DRAIN_CHUNK) drains tail and propagates EFAULT.
+        let ext_stride = OP_SIZE + VM_BIND_DRAIN_CHUNK + 24;
+        let mut ext_raw = KVec::with_capacity(ext_stride * 2, GFP_KERNEL)?;
+        for i in 0..2u32 {
+            let op = uapi::drm_asahi_gem_bind_op {
+                flags: 1,
+                handle: 200 + i,
+                offset: 0,
+                range: 0x4000,
+                addr: 0x2000_0000 + u64::from(i) * 0x4000,
+            };
+            // SAFETY: `op` is `AnyBitPattern` with fully initialized bytes.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(core::ptr::from_ref(&op).cast::<u8>(), OP_SIZE)
+            };
+            ext_raw.extend_from_slice(bytes, GFP_KERNEL)?;
+            for _ in OP_SIZE..ext_stride {
+                ext_raw.push(0xaa, GFP_KERNEL)?;
+            }
+        }
+        let mut ext_seen = 0u32;
+        stream_vm_bind_ops(ext_stride, 2, slice_reader(&ext_raw), |op| {
+            assert_eq!(op.handle, 200 + ext_seen);
+            ext_seen += 1;
+            Ok(())
+        })?;
+        assert_eq!(ext_seen, 2);
+
+        // Truncating the trailing extension byte must return EFAULT before invoking on_op.
+        let mut fault_seen = 0u32;
+        let res = stream_vm_bind_ops(
+            ext_stride,
+            2,
+            slice_reader(&ext_raw[..ext_stride * 2 - 1]),
+            |_| {
+                fault_seen += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Err(EFAULT));
+        assert_eq!(fault_seen, 1);
+
         Ok(())
     }
 }

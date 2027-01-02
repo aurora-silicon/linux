@@ -58,7 +58,7 @@ struct typec_mux { struct typec_mux_context *context; struct typec_mux_state tra
 struct connector { bool connected; };
 struct apple_dcp { int external_lock,external_error; bool external_cable,external_stopped; struct { bool connected; } dptxport[1]; void *hdmi_hpd; bool active; bool external,typec_cable_connected,typec_crtc_off,s2r_fw_down,external_suspended; void *dev; struct connector *typec_connector; bool ext_backlight; };
 struct apple_dcp_typec_route;
-struct apple_dcp_typec_port { int link; void *connector_np; struct apple_dcp_typec_route *owner,*target,*secondary_target,*preferred_route; void *applied_alt; unsigned long applied_mode; unsigned applied_status,applied_conf; bool applied_valid,safe_pending,safe_finish_ready,dp_wanted,dp_hpd,hpd,busy_noted,drm_wait_noted,dpms_off_unplug_held,dpms_off_unplug_paused; unsigned long dpms_off_unplug_deadline,dpms_off_unplug_rem; int dpms_off_unplug_wq;
+struct apple_dcp_typec_port { int link; void *connector_np; struct apple_dcp_typec_route *owner,*target,*secondary_target,*preferred_route; void *applied_alt; unsigned long applied_mode; unsigned applied_status,applied_conf; bool applied_valid,safe_pending,safe_finish_ready,dp_wanted,dp_hpd,hpd,busy_noted,dsc_moved,drm_wait_noted,dpms_off_unplug_held,dpms_off_unplug_paused; unsigned long dpms_off_unplug_deadline,dpms_off_unplug_rem; int dpms_off_unplug_wq;
     /* Held for a J714s firmware 27 sleep (dcp_fabric_sleep_release()): never here. */
     bool sleep_held,sleep_withdrawn; };
 struct apple_dcp_typec_route { struct apple_dcp_typec_port *port; struct apple_dcp *dcp; void *xbar; bool deactivate_xbar_done; int deactivate_error; bool selected,tunnel; };
@@ -84,6 +84,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *m,struct typec_mux_state 
 static bool dcp_is_external_h17p(struct apple_dcp *d) { return d->external; }
 static int dcp_dptx_disconnect_oob(void *dev,u32 index) { (void)dev;assert(index==0);event('Q');stops++;if(power_error){display.external_error=power_error;return power_error;}display.external_cable=false;display.external_stopped=true;display.dptxport[0].connected=false;display.typec_cable_connected=false;connector.connected=false;return 0; }
 static int __attribute__((unused)) dcp_dptx_unplug_oob(void *dev,u32 index) { return dcp_dptx_disconnect_oob(dev,index); }
+static int __attribute__((unused)) dcp_dptx_disconnect(struct apple_dcp *d,u32 index) { d->dptxport[index].connected=false;return 0; }
 static struct drm_device *dcp_typec_drm(void) { return NULL; }
 static void dcp_typec_plan(struct drm_device *d,struct apple_dcp_typec_port *p,unsigned n) { (void)d;(void)p;(void)n; }
 static bool dcp_typec_tunnel_held(struct apple_dcp *d) { (void)d;return false; }
@@ -109,7 +110,7 @@ struct tipd_data { REMOVE_RETURN (*remove)(struct tps6598x *); void (*unregister
 struct typec_port { struct typec_mux *mux; };
 struct tps6598x;
 struct tipd_contaminant_ops { int (*update)(struct tps6598x *); void (*stop)(struct tps6598x *); };
-struct tps6598x { bool remove_safe_prepared; struct typec_mux *mux; void *partner,*dev,*psy,*role_sw,*reset,*partner_altmode_dp; int irq,wq_poll; struct typec_port *port; struct tipd_data *data; const struct tipd_contaminant_ops *contaminant_ops; };
+struct tps6598x { int lock; bool remove_safe_prepared, removing; struct typec_mux *mux; void *partner,*dev,*psy,*role_sw,*reset,*partner_altmode_dp; int irq,wq_poll; struct typec_port *port; struct tipd_data *data; const struct tipd_contaminant_ops *contaminant_ops; };
 struct cd321x { struct tps6598x tps; struct typec_mux *mux; void *tbt_switch; };
 struct typec_thunderbolt_switch_data { int state; };
 static void cd321x_stop_work(struct cd321x *c) { (void)c;event('W'); }

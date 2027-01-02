@@ -75,7 +75,50 @@
 	};
 };
 
+/*
+ * DRAM interface class for M3 Max (T6031): 512-bit LPDDR5-6400, the 400 GB/s
+ * class (eight 64-bit AMCC channels). Set here, not in t6031.dtsi, because
+ * T6034 shares t6031.dtsi with a six-channel 384-bit (300 GB/s) topology and
+ * unverified PMP DVFS tables. Lower-state rates remain unqualified; the T6031
+ * PMP DVFS domain table lists five DCS states (0..4). State IDs below describe
+ * firmware DCS states, not PMGR codes.
+ */
+/ {
+	dram_opp: opp-table-dram {
+		compatible = "operating-points-v2-apple-dram";
+		opp-shared;
+
+		opp-0 {
+			opp-level = <0>;
+		};
+
+		opp-1 {
+			opp-level = <1>;
+		};
+
+		opp-2 {
+			opp-level = <2>;
+		};
+
+		opp-3 {
+			opp-level = <3>;
+		};
+
+		opp-4 {
+			opp-level = <4>;
+			opp-hz = /bits/ 64 <3200000000>;
+			apple,data-rate = /bits/ 64 <6400000000>;
+		};
+	};
+};
+
 &pmp_report {
+	operating-points-v2 = <&dram_opp>;
+	apple,dram-type = "lpddr5";
+	apple,data-bus-width = <512>;
+	apple,dcs-state-count = <5>;
+	apple,peak-bandwidth-bytes-per-second = /bits/ 64 <409600000000>;
+	apple,bandwidth-class-bytes-per-second = /bits/ 64 <400000000000>;
 	/* SOC/fabric state 2 (class 0x21), DCS state 4 (class 0x25) on CPU/GPU demand. */
 	apple,cpu-memory-floor = <0x21 2 0x25 4>;
 };

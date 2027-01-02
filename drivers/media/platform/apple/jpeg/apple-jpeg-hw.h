@@ -312,17 +312,21 @@ struct apple_jpeg_layout {
 	u32 sizeimage;
 };
 
-static inline void apple_jpeg_raw_layout(u32 width, u32 height,
-					 enum apple_jpeg_subsampling s,
-					 struct apple_jpeg_layout *l)
+static inline void apple_jpeg_raw_layout_stride(u32 width, u32 height,
+						enum apple_jpeg_subsampling s,
+						u32 stride,
+						struct apple_jpeg_layout *l)
 {
-	u64 bpl = ALIGN((u64)width, 16);
+	u64 min_bpl = ALIGN((u64)width, 16);
+	u64 bpl = max_t(u64, min_bpl, ALIGN((u64)stride, 16));
 	u64 rows = ALIGN((u64)height, apple_jpeg_mcu_rows(s));
 	u64 coff, cstride, cbytes, size;
 
 	if (!l)
 		return;
-	l->bytesperline = min_t(u64, bpl, U32_MAX);
+	if (bpl > U32_MAX)
+		bpl = U32_MAX;
+	l->bytesperline = bpl;
 	if (check_mul_overflow(bpl, (u64)height, &coff) || coff > U32_MAX)
 		coff = U32_MAX;
 	l->chroma_offset = coff;
@@ -356,50 +360,77 @@ static inline void apple_jpeg_raw_layout(u32 width, u32 height,
 	l->sizeimage = min_t(u64, size, U32_MAX);
 }
 
+static inline void apple_jpeg_raw_layout(u32 width, u32 height,
+					 enum apple_jpeg_subsampling s,
+					 struct apple_jpeg_layout *l)
+{
+	apple_jpeg_raw_layout_stride(width, height, s, 0, l);
+}
+
 /*
  * Single-plane 32-bit RGB encoder input. Pad the stride to 16 pixels (64 bytes)
  * and the rows to the tallest MCU (16 rows for 4:2:0) so the chroma subsampling
  * control can switch between 4:4:4, 4:2:2, 4:2:0 and greyscale without
  * reallocating buffers.
  */
-static inline void apple_jpeg_rgb_layout(u32 width, u32 height,
-					 struct apple_jpeg_layout *l)
+static inline void apple_jpeg_rgb_layout_stride(u32 width, u32 height,
+						u32 stride,
+						struct apple_jpeg_layout *l)
 {
-	u64 bpl, rows, size;
+	u64 min_bpl, bpl, rows, size;
 
 	if (!l)
 		return;
-	if (check_mul_overflow(ALIGN((u64)width, 16), 4ULL, &bpl))
+	if (check_mul_overflow(ALIGN((u64)width, 16), 4ULL, &min_bpl))
+		min_bpl = U32_MAX;
+	bpl = max_t(u64, min_bpl, ALIGN((u64)stride, 64));
+	if (bpl > U32_MAX)
 		bpl = U32_MAX;
 	rows = ALIGN((u64)height, 16);
 	if (check_mul_overflow(bpl, rows, &size))
 		size = U32_MAX;
-	l->bytesperline = min_t(u64, bpl, U32_MAX);
+	l->bytesperline = bpl;
 	l->chroma_stride = 0;
 	l->chroma_offset = 0;
 	l->sizeimage = min_t(u64, size, U32_MAX);
+}
+
+static inline void apple_jpeg_rgb_layout(u32 width, u32 height,
+					 struct apple_jpeg_layout *l)
+{
+	apple_jpeg_rgb_layout_stride(width, height, 0, l);
 }
 
 /*
  * Single-plane 16-bit packed YUV 4:2:2 encoder input (UYVY, YUYV, YVYU, VYUY).
  * Pad the stride to 16 pixels (32 bytes) and the rows to the 8-row 4:2:2 MCU.
  */
-static inline void apple_jpeg_yuv422_layout(u32 width, u32 height,
-					    struct apple_jpeg_layout *l)
+static inline void apple_jpeg_yuv422_layout_stride(u32 width, u32 height,
+						   u32 stride,
+						   struct apple_jpeg_layout *l)
 {
-	u64 bpl, rows, size;
+	u64 min_bpl, bpl, rows, size;
 
 	if (!l)
 		return;
-	if (check_mul_overflow(ALIGN((u64)width, 16), 2ULL, &bpl))
+	if (check_mul_overflow(ALIGN((u64)width, 16), 2ULL, &min_bpl))
+		min_bpl = U32_MAX;
+	bpl = max_t(u64, min_bpl, ALIGN((u64)stride, 32));
+	if (bpl > U32_MAX)
 		bpl = U32_MAX;
 	rows = ALIGN((u64)height, 8);
 	if (check_mul_overflow(bpl, rows, &size))
 		size = U32_MAX;
-	l->bytesperline = min_t(u64, bpl, U32_MAX);
+	l->bytesperline = bpl;
 	l->chroma_stride = 0;
 	l->chroma_offset = 0;
 	l->sizeimage = min_t(u64, size, U32_MAX);
+}
+
+static inline void apple_jpeg_yuv422_layout(u32 width, u32 height,
+					    struct apple_jpeg_layout *l)
+{
+	apple_jpeg_yuv422_layout_stride(width, height, 0, l);
 }
 
 /* A kept CAPTURE size above the worst case is honoured up to this. */
@@ -502,17 +533,30 @@ struct apple_jpeg_dec_header {
 };
 
 int apple_jpeg_parse_header(void *buf, size_t len, struct apple_jpeg_dec_header *hdr);
+void apple_jpeg_dec_layout_scaled_stride(u32 width, u32 height,
+					 enum apple_jpeg_subsampling coded,
+					 enum apple_jpeg_subsampling out,
+					 u8 scale_shift, u32 stride,
+					 struct apple_jpeg_dec_layout *l);
 void apple_jpeg_dec_layout_scaled(u32 width, u32 height,
 				  enum apple_jpeg_subsampling coded,
 				  enum apple_jpeg_subsampling out, u8 scale_shift,
 				  struct apple_jpeg_dec_layout *l);
 void apple_jpeg_dec_layout(u32 width, u32 height, enum apple_jpeg_subsampling coded,
 			   enum apple_jpeg_subsampling out, struct apple_jpeg_dec_layout *l);
+void apple_jpeg_dec_rgb_layout_scaled_stride(u32 width, u32 height,
+					     enum apple_jpeg_subsampling coded,
+					     u8 scale_shift, u32 stride,
+					     struct apple_jpeg_dec_layout *l);
 void apple_jpeg_dec_rgb_layout_scaled(u32 width, u32 height,
 				      enum apple_jpeg_subsampling coded, u8 scale_shift,
 				      struct apple_jpeg_dec_layout *l);
 void apple_jpeg_dec_rgb_layout(u32 width, u32 height, enum apple_jpeg_subsampling coded,
 			       struct apple_jpeg_dec_layout *l);
+void apple_jpeg_dec_yuv422_layout_scaled_stride(u32 width, u32 height,
+						enum apple_jpeg_subsampling coded,
+						u8 scale_shift, u32 stride,
+						struct apple_jpeg_dec_layout *l);
 void apple_jpeg_dec_yuv422_layout_scaled(u32 width, u32 height,
 					 enum apple_jpeg_subsampling coded, u8 scale_shift,
 					 struct apple_jpeg_dec_layout *l);

@@ -1611,8 +1611,9 @@ retry:
 			}
 
 			folio = vm_normal_folio(src_vma, src_addr, orig_src_pte);
-			if (!folio || (mm_page_size(mm) >= PAGE_SIZE &&
-				       !PageAnonExclusive(&folio->page))) {
+			if (!folio || (mm_page_size(mm) >= PAGE_SIZE ?
+				       !PageAnonExclusive(&folio->page) :
+				       !uffd_subpage_pte_anon_exclusive(mm, orig_src_pte))) {
 				spin_unlock(src_ptl);
 				ret = -EBUSY;
 				goto out;
@@ -1652,15 +1653,6 @@ retry:
 			}
 		}
 
-		if (IS_ENABLED(CONFIG_MM_SUBPAGE) && mm_page_size(mm) < PAGE_SIZE) {
-			ret = uffd_subpage_move_present(mm, dst_vma, src_vma, dst_addr,
-							src_addr, dst_pte, src_pte,
-							orig_dst_pte, orig_src_pte,
-							dst_pmd, dst_pmdval, dst_ptl,
-							src_ptl, src_folio);
-			goto out;
-		}
-
 		/* at this point we have src_folio locked */
 		if (folio_test_large(src_folio)) {
 			/* split_folio() can block */
@@ -1679,6 +1671,15 @@ retry:
 			folio_put(src_folio);
 			src_folio = NULL;
 			goto retry;
+		}
+
+		if (IS_ENABLED(CONFIG_MM_SUBPAGE) && mm_page_size(mm) < PAGE_SIZE) {
+			ret = uffd_subpage_move_present(mm, dst_vma, src_vma, dst_addr,
+							src_addr, dst_pte, src_pte,
+							orig_dst_pte, orig_src_pte,
+							dst_pmd, dst_pmdval, dst_ptl,
+							src_ptl, src_folio);
+			goto out;
 		}
 
 		ret = move_present_ptes(mm, dst_vma, src_vma,

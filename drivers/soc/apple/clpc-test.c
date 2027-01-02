@@ -702,6 +702,42 @@ static void apple_clpc_gpu_cap_test(struct kunit *test)
 	clpc->smc_np = NULL;
 }
 
+static void apple_clpc_thermal_gpu_cap_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_gpu *gpu = kunit_kzalloc(test, sizeof(*gpu), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	clpc->gpu = gpu;
+	clpc->hw = &apple_clpc_hw_t6050;
+	clpc->low_power_mw = 30000;
+	clpc->low_power_gpu_cap_mw = 7500;
+	apple_clpc_publish_gpu_cap(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 7500u);
+
+	/* The package budget doubled, but the emergency cap must not. */
+	clpc->thermal_held = true;
+	apple_clpc_publish_gpu_cap(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 3750u);
+	clpc->adapter_gpu_cap_mw = 3000;
+	apple_clpc_publish_gpu_cap(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 3000u);
+	clpc->adapter_gpu_cap_mw = 0;
+	clpc->thermal_held = false;
+	apple_clpc_publish_gpu_cap(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 7500u);
+
+	/* A lower target and the no-target fallback still apply. */
+	clpc->thermal_held = true;
+	clpc->low_power_mw = 9000;
+	apple_clpc_publish_gpu_cap(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 2250u);
+	clpc->low_power_mw = 0;
+	apple_clpc_publish_gpu_cap(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 2000u);
+}
+
 static void apple_clpc_profile_choices_test(struct kunit *test)
 {
 	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
@@ -1150,6 +1186,7 @@ static struct kunit_case apple_clpc_cases[] = {
 	KUNIT_CASE(apple_clpc_gpu_provider_removal_test),
 	KUNIT_CASE(apple_clpc_low_power_roundup_test),
 	KUNIT_CASE(apple_clpc_gpu_cap_test),
+	KUNIT_CASE(apple_clpc_thermal_gpu_cap_test),
 	KUNIT_CASE(apple_clpc_profile_choices_test),
 	KUNIT_CASE(apple_clpc_profile_ops_test),
 	{}
@@ -1965,7 +2002,7 @@ static void apple_clpc_capacity_ceiling_test(struct kunit *test)
 
 static void apple_clpc_energy_power_test(struct kunit *test)
 {
-	int mw;
+	int mw, last = -1;
 	bool fresh;
 
 	/* 4e9 ticks at 25 pJ/tick over 100 ms (1e8 ns) = 1000 mW exactly. */
@@ -1991,37 +2028,57 @@ static void apple_clpc_energy_power_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_combine_power_mw(-EAGAIN, -ENODEV), -ENODEV);
 
 	/* Fresh 1 Hz SMC reading acts once in either direction or holds in the 90..100% band. */
-	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(3800, 5600, true, 5000, &mw, &fresh), -1);
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(3800, 5600, &last, 5000, &mw, &fresh), -1);
 	KUNIT_EXPECT_TRUE(test, fresh);
 	KUNIT_EXPECT_EQ(test, mw, 5600);
-	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(3800, 4750, true, 5000, &mw, &fresh), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(3800, 4750, &last, 5000, &mw, &fresh), 0);
 	KUNIT_EXPECT_TRUE(test, fresh);
-	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(3200, 4200, true, 5000, &mw, &fresh), 1);
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(3200, 4200, &last, 5000, &mw, &fresh), 1);
 	KUNIT_EXPECT_TRUE(test, fresh);
 
 	/* Stale SMC between 1 Hz updates must not oscillate in either direction. */
-	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(3800, 5600, false, 5000, &mw, &fresh), 0);
+	last = 5600;
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(3800, 5600, &last, 5000, &mw, &fresh), 0);
 	KUNIT_EXPECT_FALSE(test, fresh);
-	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(3200, 3800, false, 5000, &mw, &fresh), 0);
+	last = 3800;
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(3200, 3800, &last, 5000, &mw, &fresh), 0);
 	KUNIT_EXPECT_FALSE(test, fresh);
 
 	/* A fresh 100 ms hardware burst above target steps down at once despite stale low SMC. */
-	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(9000, 2800, false, 5000, &mw, &fresh), -1);
+	last = 2800;
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(9000, 2800, &last, 5000, &mw, &fresh), -1);
 	KUNIT_EXPECT_TRUE(test, fresh);
 	KUNIT_EXPECT_EQ(test, mw, 9000);
 
-	/* Without SMC, hardware energy drives both down and up cleanly. */
-	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(6200, -ENODEV, false, 5000, &mw, &fresh), -1);
-	KUNIT_EXPECT_TRUE(test, fresh);
-	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(4700, -ENODEV, false, 5000, &mw, &fresh), 0);
-	KUNIT_EXPECT_TRUE(test, fresh);
-	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(3200, -ENODEV, false, 5000, &mw, &fresh), 1);
+	/* Losing whole-package feedback cannot allow hardware-only boosts. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(3200, -EIO, &last, 5000, &mw, &fresh), 0);
+	KUNIT_EXPECT_FALSE(test, fresh);
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(6200, -EIO, &last, 5000, &mw, &fresh), -1);
 	KUNIT_EXPECT_TRUE(test, fresh);
 
-	/* Without energy monitor, only fresh SMC readings act. */
-	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(-ENODEV, 5600, false, 5000, &mw, &fresh), 0);
+	/* Without SMC, hardware energy drives both down and up cleanly. */
+	last = -1;
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(6200, -ENODEV, &last, 5000, &mw, &fresh), -1);
+	KUNIT_EXPECT_TRUE(test, fresh);
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(4700, -ENODEV, &last, 5000, &mw, &fresh), 0);
+	KUNIT_EXPECT_TRUE(test, fresh);
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(3200, -ENODEV, &last, 5000, &mw, &fresh), 1);
+	KUNIT_EXPECT_TRUE(test, fresh);
+
+	/* With only an SMC, never interpret zero or a retried sample as headroom. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(-ENODEV, 0, &last, 5000, &mw, &fresh), 0);
 	KUNIT_EXPECT_FALSE(test, fresh);
-	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(-ENODEV, 5600, true, 5000, &mw, &fresh), -1);
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(-ENODEV, 5600, &last, 5000, &mw, &fresh), -1);
+	KUNIT_EXPECT_TRUE(test, fresh);
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(-ENODEV, 4200, &last, 5000, &mw, &fresh), 1);
+	KUNIT_EXPECT_TRUE(test, fresh);
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(-ENODEV, 0, &last, 5000, &mw, &fresh), 0);
+	KUNIT_EXPECT_FALSE(test, fresh);
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(-ENODEV, -EIO, &last, 5000, &mw, &fresh), 0);
+	KUNIT_EXPECT_FALSE(test, fresh);
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(-ENODEV, 4200, &last, 5000, &mw, &fresh), 0);
+	KUNIT_EXPECT_FALSE(test, fresh);
+	KUNIT_EXPECT_EQ(test, apple_clpc_power_step(-ENODEV, 4100, &last, 5000, &mw, &fresh), 1);
 	KUNIT_EXPECT_TRUE(test, fresh);
 }
 
@@ -3501,6 +3558,34 @@ static void apple_clpc_thermal_demand_test(struct kunit *test)
 	clpc->power_next = jiffies;
 	apple_clpc_profile_limit(clpc);
 	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX), 1308000);
+	apple_clpc_test_thermal_expire(clpc);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX),
+			FREQ_QOS_MAX_DEFAULT_VALUE);
+
+	/* The last CPU of a limited cluster goes off: cpufreq keeps the policy and its requests. */
+	apple_clpc_test_thermal_demand(clpc);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX), 1308000);
+	cpumask_clear(pol->cpus);
+	cpumask_clear(clpc->clusters[0].cpus);
+	clpc->power_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX), 1308000);
+
+	/* A CPU may be back before cpufreq uses the policy again. */
+	cpumask_set_cpu(0, clpc->clusters[0].cpus);
+	KUNIT_EXPECT_EQ(test, apple_clpc_cpu_online(0, &clpc->cpuhp_node), 0);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX), 1308000);
+	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->policy_recreated), 1);
+	cpumask_set_cpu(0, pol->cpus);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX), 1308000);
+
+	/* If the hold ends while the cluster is off, the limit goes as well. */
+	cpumask_clear(pol->cpus);
+	cpumask_clear(clpc->clusters[0].cpus);
 	apple_clpc_test_thermal_expire(clpc);
 	apple_clpc_profile_limit(clpc);
 	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX),

@@ -398,6 +398,7 @@ struct tipd_data {
 	irq_handler_t irq_handler;
 	u64 irq_mask1;
 	size_t tps_struct_size;
+	const struct typec_operations *port_ops;
 	bool apple_pd_contract;
 	bool no_mode_control;
 	int (*remove)(struct tps6598x *tps);
@@ -455,6 +456,8 @@ struct tps6598x {
 	 * tps6598x_disconnect() ends it after shutting down the USB role.
 	 */
 	bool remove_safe_prepared;
+	/* Device is being removed or shut down; written and checked under lock */
+	bool removing;
 
 	struct power_supply *psy;
 	struct power_supply_desc psy_desc;
@@ -664,6 +667,7 @@ struct sn201202x {
 extern const struct tipd_data *tipd_hw_variants[];
 extern const struct regmap_config tps6598x_regmap_config;
 
+int tipd_suppliers_ready(struct device *dev);
 int tipd_init(struct tps6598x *tps);
 void tipd_remove(struct tps6598x *tps);
 bool tipd_replug_supported(struct tps6598x *tps);
@@ -744,6 +748,8 @@ int tps6598x_pr_swap(struct tps6598x *tps, enum typec_role role,
 		     u32 cmd_timeout_ms, u32 settle_timeout_us, u32 poll_us);
 int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role);
 int tps6598x_pr_set(struct typec_port *port, enum typec_role role);
+int cd321x_dr_set(struct typec_port *port, enum typec_data_role role);
+int cd321x_pr_set(struct typec_port *port, enum typec_role role);
 void tipd_decode_pd_contract(u16 pwr_status, u32 rdo, u32 pdo,
 			     struct tipd_pd_contract *contract);
 unsigned int tipd_parse_rx_source_caps(const u8 *buf, size_t len,

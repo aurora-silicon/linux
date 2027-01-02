@@ -17,6 +17,9 @@ def recovery_program(source):
 #include <stdbool.h>
 #include <string.h>
 #include <errno.h>
+struct task_struct { int dummy; };
+static struct task_struct fake_current;
+#define current (&fake_current)
 struct pci_dev { unsigned refs; bool locked; };
 struct work_struct { bool pending; };
 struct bcm4377_hw { bool disable_aspm; unsigned long bar2_offset; };
@@ -31,7 +34,8 @@ struct bcm4377_data {
     const struct bcm4377_hw *hw;
     char *bar2;
     struct bcm4377_peripheral_info *peripheral_info;
-    bool needs_reset, own_reset, rom_ready, irq_blocked, removing, reset_with_pci_lock, unquiesce_pending, running;
+    struct task_struct *own_reset_task;
+    bool needs_reset, reset_irq_disabled, rom_ready, irq_blocked, removing, reset_with_pci_lock, unquiesce_pending, running;
     unsigned bootstage, rti_status;
     struct work_struct power_lost_work;
     bool power_lost_booting;
@@ -80,13 +84,13 @@ static int pci_irq_vector(struct pci_dev *p,unsigned index) { assert(p && !index
 static void disable_irq(int irq) { assert(irq==1);irq_disables++; }
 static void enable_irq(int irq) { assert(irq==1);irq_enables++; }
 static void bcm4377_disable_aspm(struct bcm4377_data *b) { (void)b; }
-/* bcm4377_reset_prepare/done must see own_reset across the driver's own reset. */
-static int pci_try_reset_function(struct pci_dev *p) { assert(p==resetting->pdev && resetting->own_reset && !p->locked);pci_resets++;return reset_error; }
+/* bcm4377_reset_prepare/done must see own_reset_task == current across the driver's own reset. */
+static int pci_try_reset_function(struct pci_dev *p) { assert(p==resetting->pdev && resetting->own_reset_task==current && !p->locked);pci_resets++;return reset_error; }
 static void usleep_range(unsigned min, unsigned max) { (void)min; (void)max; }
 /* A PM callback already holds the device lock: taking it again would deadlock. */
 static int pci_reset_function_locked(struct pci_dev *p)
 {
-    assert(p == resetting->pdev && resetting->own_reset && p->locked);
+    assert(p == resetting->pdev && resetting->own_reset_task == current && p->locked);
     pci_resets++;
     return reset_error;
 }
@@ -146,10 +150,10 @@ int main(void)
     /* New firmware starts every completion ring at 0. */
     assert(!b.control_ack_ring.tail && !b.hci_acl_ack_ring.tail && !b.hci_acl_event_ring.tail);
     assert(!b.sco_ack_ring.tail && !b.sco_event_ring.tail);
-    assert(!b.own_reset);
+    assert(!b.own_reset_task);
     assert(!b.needs_reset && !ring.value && boots==1);
     reset_error=-EIO;
-    assert(bcm4377_pci_reset(&b)==-EIO && b.needs_reset && !b.own_reset);
+    assert(bcm4377_pci_reset(&b)==-EIO && b.needs_reset && !b.own_reset_task);
     assert(pci_resets==2 && irq_disables==2 && irq_enables==2 && boots==1);
     /* System resume verified the boot ROM (bootstage 0): no second FLR, just boot. */
     reset_error = 0;
@@ -157,7 +161,7 @@ int main(void)
     bar2_bootstage = 0;
     b.rom_ready = true;
     assert(!bcm4377_pci_reset(&b) && pci_resets == 2 && boots == 2);
-    assert(!b.rom_ready && !b.needs_reset && !b.own_reset);
+    assert(!b.rom_ready && !b.needs_reset && !b.own_reset_task);
     /* Next reset has rom_ready cleared: must run FLR. */
     assert(!bcm4377_pci_reset(&b) && pci_resets == 3 && boots == 3);
     assert(irq_disables == 4 && irq_enables == 4);
@@ -165,12 +169,12 @@ int main(void)
     bar2_bootstage = 2;
     b.rom_ready = true;
     assert(!bcm4377_pci_reset(&b) && pci_resets == 4 && boots == 4);
-    assert(!b.rom_ready && !b.needs_reset && !b.own_reset);
+    assert(!b.rom_ready && !b.needs_reset && !b.own_reset_task);
     assert(irq_disables == 5 && irq_enables == 5);
     bar2_bootstage = 0;
     pci.locked = b.reset_with_pci_lock = true;
     assert(!bcm4377_pci_reset(&b) && pci_resets == 5 && boots == 5);
-    assert(irq_disables == 6 && irq_enables == 6 && !b.own_reset);
+    assert(irq_disables == 6 && irq_enables == 6 && !b.own_reset_task);
     /* High-window radio verified in boot ROM after power-loss sleep: boots without FLR. */
     pci.locked = b.reset_with_pci_lock = false;
     b.dma_window_base = 0x10000100000UL;
@@ -179,7 +183,7 @@ int main(void)
     bar2_bootstage = 0;
     ring.value = 77;
     assert(!bcm4377_pci_reset(&b) && pci_resets == 5 && boots == 6);
-    assert(!b.rom_ready && !b.needs_reset && !b.own_reset && !ring.value);
+    assert(!b.rom_ready && !b.needs_reset && !b.own_reset_task && !ring.value);
     assert(irq_disables == 7 && irq_enables == 7);
     /* High-window radio with nonzero bootstage must refuse FLR even if rom_ready was set. */
     b.needs_reset = true;
@@ -187,7 +191,7 @@ int main(void)
     bar2_bootstage = 2;
     errors = 0;
     assert(bcm4377_pci_reset(&b) == -EIO && pci_resets == 5 && boots == 6);
-    assert(errors == 1 && !b.rom_ready && b.needs_reset && !b.own_reset);
+    assert(errors == 1 && !b.rom_ready && b.needs_reset && !b.own_reset_task);
     assert(irq_disables == 8 && irq_enables == 8);
     return 0;
 }

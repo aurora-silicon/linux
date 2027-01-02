@@ -1083,6 +1083,59 @@ static void tx_power_during_join_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, query.ret, -ENODATA);
 }
 
+struct nl80211_join_query {
+	struct work_struct work;
+	struct completion done;
+	struct wiphy *wiphy;
+	struct centauri_t6050_wifi *wifi;
+	int get_station_ret;
+	int dump_station_ret;
+	int dump_survey_ret;
+};
+
+static void nl80211_join_query_work(struct work_struct *work)
+{
+	struct nl80211_join_query *q =
+		container_of(work, struct nl80211_join_query, work);
+	static const u8 mac[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+	struct station_info sinfo = {};
+	struct survey_info survey = {};
+	u8 dump_mac[ETH_ALEN] = {};
+
+	q->get_station_ret = wifi_get_station(q->wiphy, &q->wifi->wdev, mac, &sinfo);
+	q->dump_station_ret = wifi_dump_station(q->wiphy, &q->wifi->wdev, 0, dump_mac, &sinfo);
+	q->dump_survey_ret = wifi_dump_survey(q->wiphy, q->wifi->netdev, 0, &survey);
+	complete(&q->done);
+}
+
+/* While a join holds wifi->lock, station and survey queries answer without it too. */
+static void nl80211_queries_during_join_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi = ring_test_alloc(test);
+	struct nl80211_join_query q = { .wifi = wifi };
+	unsigned long left;
+
+	q.wiphy = kunit_kzalloc(test, sizeof(*q.wiphy) + sizeof(wifi),
+				GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, q.wiphy);
+	*(struct centauri_t6050_wifi **)wiphy_priv(q.wiphy) = wifi;
+	init_completion(&q.done);
+	INIT_WORK_ONSTACK(&q.work, nl80211_join_query_work);
+
+	wifi->connecting = true;
+	mutex_lock(&wifi->lock);
+	schedule_work(&q.work);
+	left = wait_for_completion_timeout(&q.done, 5 * HZ);
+	mutex_unlock(&wifi->lock);
+	flush_work(&q.work);
+	destroy_work_on_stack(&q.work);
+
+	KUNIT_EXPECT_GT(test, left, 0UL);
+	KUNIT_EXPECT_EQ(test, q.get_station_ret, -ENOENT);
+	KUNIT_EXPECT_EQ(test, q.dump_station_ret, -ENOENT);
+	KUNIT_EXPECT_EQ(test, q.dump_survey_ret, -ENOENT);
+}
+
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(centauri_stats_noise_test),
 	KUNIT_CASE(centauri_stats_counters_test),
@@ -1114,6 +1167,7 @@ static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(set_mac_state_test),
 	KUNIT_CASE(tx_rate_read_test),
 	KUNIT_CASE(tx_power_during_join_test),
+	KUNIT_CASE(nl80211_queries_during_join_test),
 	{}
 };
 

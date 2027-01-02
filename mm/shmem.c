@@ -2798,7 +2798,10 @@ repeat:
 			folio_put(folio);
 			goto repeat;
 		}
-		if (shmem_uffd_fault_folio(inode, index, folio, vmf, fault_type))
+		error = shmem_uffd_fault_folio(inode, index, folio, vmf, fault_type);
+		if (error < 0)
+			goto repeat;
+		if (error > 0)
 			return 0;
 		if (sgp == SGP_WRITE)
 			folio_mark_accessed(folio);
@@ -2825,10 +2828,8 @@ repeat:
 	 * Fast cache lookup and swap lookup did not find it: allocate.
 	 */
 
-	if (vma && userfaultfd_missing(vma)) {
-		*fault_type = handle_userfault(vmf, VM_UFFD_MISSING);
+	if (shmem_uffd_fault_hole(inode, vmf, fault_type))
 		return 0;
-	}
 
 	/* Find hugepage orders that are allowed for anonymous shmem and tmpfs. */
 	orders = shmem_allowable_huge_orders(inode, vma, index, write_end, false);

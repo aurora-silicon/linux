@@ -464,6 +464,58 @@ static void glue_iboot_want_and_connector(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, want);
 }
 
+static struct glue_start_log {
+	u8 endpoints[4];
+	unsigned int count;
+} *glue_start_log;
+
+static int glue_ep_start_stub(struct apple_dcp_afkep *ep)
+{
+	if (glue_start_log->count < ARRAY_SIZE(glue_start_log->endpoints))
+		glue_start_log->endpoints[glue_start_log->count] = ep->endpoint;
+	glue_start_log->count++;
+	return 0;
+}
+
+static bool glue_endpoint_not_in_map(struct apple_dcp *dcp, u8 endpoint)
+{
+	return false;
+}
+
+/* A session that the loader left running has both endpoints, though its map is unknown. */
+static void glue_start_endpoints(struct kunit *test)
+{
+	struct glue_start_log log = {};
+	struct glue_fixture *g = glue_new(test, true);
+
+	g->dcp.dev = kunit_device_register(test, "hdcp-start");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, g->dcp.dev);
+	g->dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+	g->dcp.hw.dptx_endpoint = DPTX_ENDPOINT;
+	g->dcp.rtk = (struct apple_rtkit *)1;
+	glue_start_log = &log;
+	kunit_activate_static_stub(test, dcp_hdcp_ep_start, glue_ep_start_stub);
+
+	/* Where the map is known, it says which ones there are. */
+	kunit_activate_static_stub(test, dcp_may_have_endpoint, glue_endpoint_not_in_map);
+	dcp_hdcp_start_endpoints(&g->dcp);
+	KUNIT_EXPECT_EQ(test, log.count, 0U);
+	KUNIT_EXPECT_NULL(test, g->h.dpdev_ep);
+	kunit_deactivate_static_stub(test, dcp_may_have_endpoint);
+
+	g->dcp.rtkit_map_unknown = true;
+	dcp_hdcp_start_endpoints(&g->dcp);
+	KUNIT_ASSERT_EQ(test, log.count, 2U);
+	KUNIT_EXPECT_EQ(test, log.endpoints[0], DPDEV_ENDPOINT);
+	KUNIT_EXPECT_EQ(test, log.endpoints[1], AV_AUDIO_ENDPOINT_DESKTOP);
+	KUNIT_EXPECT_PTR_EQ(test, dcp_hdcp_route(&g->dcp, DPDEV_ENDPOINT), g->h.dpdev_ep);
+	KUNIT_EXPECT_PTR_EQ(test, dcp_hdcp_route(&g->dcp, AV_AUDIO_ENDPOINT_DESKTOP), g->h.if_ep);
+	/* Once. */
+	dcp_hdcp_start_endpoints(&g->dcp);
+	KUNIT_EXPECT_EQ(test, log.count, 2U);
+	glue_start_log = NULL;
+}
+
 /* The DP device service's endpoint, and what is opened there on firmware 27. */
 static void glue_dpdev_endpoint(struct kunit *test)
 {
@@ -1099,6 +1151,7 @@ static void glue_commit_and_check_skip_t8132_ext(struct kunit *test)
 }
 
 static struct kunit_case dcp_hdcp_glue_cases[] = {
+	KUNIT_CASE(glue_start_endpoints),
 	KUNIT_CASE(glue_dpdev_endpoint),
 	KUNIT_CASE(glue_classic_av_device_bound),
 	KUNIT_CASE(glue_if_endpoint),

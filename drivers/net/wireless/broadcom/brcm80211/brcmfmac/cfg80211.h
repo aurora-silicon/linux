@@ -398,15 +398,18 @@ struct brcmf_cfg80211_wowl {
  * @work: deferrable sampler of the unicast frame counters.
  * @lock: serialises the sampler state and firmware writes with power-save
  *	changes, interface up/down and resume.
- * @kick_lock: serialises @napping, @kicked, @paused, @last_tx and work
- *	re-arming between the TX fast-wake hint and @lock holders.
+ * @kick_lock: serialises @napping, @kicked, @paused, @last_tx,
+ *	@kick_tx_count and work re-arming between the TX fast-wake hint and
+ *	@lock holders.
  * @unicast_rx: primary-STA unicast RX frame counter (excludes multicast/broadcast).
  * @unicast_tx: primary-STA unicast TX frame counter (excludes multicast/broadcast).
  * @frames: unicast rx + tx frames at the last sample.
  * @stamp: jiffies at the last sample.
- * @last_tx: jiffies of the previous unicast TX while napping (0 if none).
+ * @last_tx: jiffies of the first unicast TX in the current kick window while
+ *	napping (0 if none).
  * @applied_ret_ms: last pm2_sleep_ret value written to firmware (0 if unknown).
  * @idle_ticks: consecutive quiet samples at or below BRCMF_PS_NAP_IDLE_FPS.
+ * @kick_tx_count: unicast TX frames counted in the current kick window.
  * @armed: power save is on with no user timeout, so the sampler runs. Kept
  *	while the primary interface is down.
  * @up: the primary interface is up.
@@ -417,7 +420,7 @@ struct brcmf_cfg80211_wowl {
 struct brcmf_ps_nap {
 	struct delayed_work work;
 	struct mutex lock;
-	/* Serialises napping, kicked, paused, last_tx and work re-arming. */
+	/* Serialises napping, kicked, paused, last_tx, kick_tx_count and work re-arming. */
 	spinlock_t kick_lock;
 	atomic_long_t unicast_rx;
 	atomic_long_t unicast_tx;
@@ -426,6 +429,7 @@ struct brcmf_ps_nap {
 	unsigned long last_tx;
 	u32 applied_ret_ms;
 	u8 idle_ticks;
+	u8 kick_tx_count;
 	bool armed;
 	bool up;
 	bool napping;

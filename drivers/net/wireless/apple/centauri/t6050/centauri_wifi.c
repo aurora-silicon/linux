@@ -4690,6 +4690,9 @@ static int wifi_get_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
 	int ret = 0;
 
+	if (wdev != &wifi->wdev || !READ_ONCE(wifi->connected) ||
+	    READ_ONCE(wifi->stopping))
+		return -ENOENT;
 	mutex_lock(&wifi->lock);
 	if (wdev != &wifi->wdev || !wifi->connected ||
 	    READ_ONCE(wifi->stopping) || !ether_addr_equal(mac, wifi->bssid))
@@ -4707,6 +4710,9 @@ static int wifi_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
 	int ret = 0;
 
+	if (index || wdev != &wifi->wdev || !READ_ONCE(wifi->connected) ||
+	    READ_ONCE(wifi->stopping))
+		return -ENOENT;
 	mutex_lock(&wifi->lock);
 	if (index || wdev != &wifi->wdev || !wifi->connected ||
 	    READ_ONCE(wifi->stopping))
@@ -4773,6 +4779,9 @@ static int wifi_dump_survey(struct wiphy *wiphy, struct net_device *netdev,
 	int fw_band, ret = 0;
 
 	if (idx)
+		return -ENOENT;
+	if (netdev != wifi->netdev || !READ_ONCE(wifi->connected) ||
+	    READ_ONCE(wifi->stopping))
 		return -ENOENT;
 	mutex_lock(&wifi->lock);
 	chan = wifi->connect_channel;

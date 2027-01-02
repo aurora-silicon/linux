@@ -503,6 +503,12 @@ int avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 int avd_hevc_kunit_compute_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 				 const struct v4l2_ctrl_hevc_pps *pps,
 				 u32 *tile_ids, size_t n);
+int avd_hevc_kunit_monochrome_done(bool monochrome,
+				   enum avd_image_fmt image_fmt,
+				   u32 bytesperline, u32 height,
+				   enum vb2_buffer_state result,
+				   size_t *grey_offset, bool *grey_10bit,
+				   bool *bank_busy, bool *bank_monochrome);
 void avd_hevc_tile_scratch_sizes(u32 width, u32 cols, u32 tile_height,
 				 u32 bit_depth,
 				 struct avd_hevc_tile_scratch *size);

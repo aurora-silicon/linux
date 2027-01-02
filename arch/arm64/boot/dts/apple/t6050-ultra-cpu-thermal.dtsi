@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * CPU cooling of the two-die T6050: the single-die zone with die 1's three clusters added. The
+ * SMC computes one hotspot for the SoC, so its trip slows the CPUs of both dies.
+ */
+
+#include "t6050-cpu-thermal.dtsi"
+
+&cpu18 {
+	#cooling-cells = <2>;
+};
+
+&cpu19 {
+	#cooling-cells = <2>;
+};
+
+&cpu20 {
+	#cooling-cells = <2>;
+};
+
+&cpu21 {
+	#cooling-cells = <2>;
+};
+
+&cpu22 {
+	#cooling-cells = <2>;
+};
+
+&cpu23 {
+	#cooling-cells = <2>;
+};
+
+&cpu24 {
+	#cooling-cells = <2>;
+};
+
+&cpu25 {
+	#cooling-cells = <2>;
+};
+
+&cpu26 {
+	#cooling-cells = <2>;
+};
+
+&cpu27 {
+	#cooling-cells = <2>;
+};
+
+&cpu28 {
+	#cooling-cells = <2>;
+};
+
+&cpu29 {
+	#cooling-cells = <2>;
+};
+
+&cpu30 {
+	#cooling-cells = <2>;
+};
+
+&cpu31 {
+	#cooling-cells = <2>;
+};
+
+&cpu32 {
+	#cooling-cells = <2>;
+};
+
+&cpu33 {
+	#cooling-cells = <2>;
+};
+
+&cpu34 {
+	#cooling-cells = <2>;
+};
+
+&cpu35 {
+	#cooling-cells = <2>;
+};
+
+/ {
+	thermal-zones {
+		soc-die-thermal {
+			cooling-maps {
+				map3 {
+					trip = <&soc_die_passive>;
+					cooling-device = <&cpu18 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu19 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu20 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu21 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu22 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu23 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map4 {
+					trip = <&soc_die_passive>;
+					cooling-device = <&cpu24 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu25 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu26 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu27 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu28 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu29 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map5 {
+					trip = <&soc_die_passive>;
+					cooling-device = <&cpu30 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu31 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu32 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu33 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu34 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu35 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};

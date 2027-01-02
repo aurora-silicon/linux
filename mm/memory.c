@@ -1866,8 +1866,8 @@ static inline int zap_present_ptes(struct mmu_gather *tlb,
 	if (mm_is_subpage(mm)) {
 		if (folio_test_anon(folio))
 			return zap_present_anon_subpages(tlb, vma, folio, pte,
-					ptent, max_nr, addr, rss, force_flush,
-					force_break, any_skipped);
+					ptent, max_nr, addr, details, rss,
+					force_flush, force_break, any_skipped);
 		/* Native folio batching still expresses physical PAGE_SIZE steps. */
 		max_nr = 1;
 	}
@@ -4740,20 +4740,28 @@ vm_fault_t do_wp_page(struct vm_fault *vmf)
 	 * If we encounter a page that is marked exclusive, we must reuse
 	 * the page without further checks.
 	 */
-	if (folio && folio_test_anon(folio) &&
-	    (PageAnonExclusive(vmf->page) || wp_can_reuse_anon_folio(folio, vma))) {
-		if (!PageAnonExclusive(vmf->page)) {
-			unsigned int i, nr = mm_pte_native_pages(vma->vm_mm);
+	if (folio && folio_test_anon(folio)) {
+		unsigned int i, nr = mm_pte_native_pages(vma->vm_mm);
+		bool all_exclusive = true;
 
-			for (i = 0; i < nr; i++)
-				SetPageAnonExclusive(vmf->page + i);
+		for (i = 0; i < nr; i++) {
+			if (!PageAnonExclusive(vmf->page + i)) {
+				all_exclusive = false;
+				break;
+			}
 		}
-		if (unlikely(unshare)) {
-			pte_unmap_unlock(vmf->pte, vmf->ptl);
+		if (all_exclusive || wp_can_reuse_anon_folio(folio, vma)) {
+			if (!all_exclusive) {
+				for (i = 0; i < nr; i++)
+					SetPageAnonExclusive(vmf->page + i);
+			}
+			if (unlikely(unshare)) {
+				pte_unmap_unlock(vmf->pte, vmf->ptl);
+				return 0;
+			}
+			wp_page_reuse(vmf, folio);
 			return 0;
 		}
-		wp_page_reuse(vmf, folio);
-		return 0;
 	}
 	/*
 	 * Ok, we need to copy. Oh, well..

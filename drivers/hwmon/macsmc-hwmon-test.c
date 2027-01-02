@@ -1214,6 +1214,261 @@ static void macsmc_hwmon_test_groups_of(struct kunit *test)
 }
 #endif
 
+#if IS_ENABLED(CONFIG_THERMAL_OF) && IS_ENABLED(CONFIG_CPU_THERMAL) && \
+	IS_REACHABLE(CONFIG_ARM_APPLE_SOC_CPUFREQ)
+struct cpu_map_test_ctx {
+	struct device_node *bound_trip_np;
+};
+
+static int cpu_map_test_get_max_state(struct thermal_cooling_device *cdev,
+				      unsigned long *state)
+{
+	*state = 1;
+	return 0;
+}
+
+static int cpu_map_test_get_cur_state(struct thermal_cooling_device *cdev,
+				      unsigned long *state)
+{
+	*state = 0;
+	return 0;
+}
+
+static int cpu_map_test_set_cur_state(struct thermal_cooling_device *cdev,
+				      unsigned long state)
+{
+	return 0;
+}
+
+static const struct thermal_cooling_device_ops cpu_map_test_cdev_ops = {
+	.get_max_state = cpu_map_test_get_max_state,
+	.get_cur_state = cpu_map_test_get_cur_state,
+	.set_cur_state = cpu_map_test_set_cur_state,
+};
+
+static int cpu_map_test_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	*temp = 45000;
+	return 0;
+}
+
+static bool cpu_map_test_should_bind(struct thermal_zone_device *tz,
+				     const struct thermal_trip *trip,
+				     struct thermal_cooling_device *cdev,
+				     struct cooling_spec *spec)
+{
+	struct cpu_map_test_ctx *ctx = thermal_zone_device_priv(tz);
+
+	if (cdev->ops != &cpu_map_test_cdev_ops || trip->priv != ctx->bound_trip_np)
+		return false;
+
+	spec->lower = 0;
+	spec->upper = 1;
+	return true;
+}
+
+static const struct thermal_zone_device_ops cpu_map_test_zone_ops = {
+	.get_temp = cpu_map_test_get_temp,
+	.should_bind = cpu_map_test_should_bind,
+};
+
+struct cpu_map_race_work {
+	struct work_struct work;
+	struct completion entered;
+	struct completion done;
+	struct thermal_zone_device *tz;
+	struct device_node *trip_np;
+	struct cpufreq_policy *policy;
+	unsigned int leader_cpu;
+	int ret;
+};
+
+static void cpu_map_race_fn(struct work_struct *work)
+{
+	struct cpu_map_race_work *w = container_of(work, struct cpu_map_race_work, work);
+
+	complete(&w->entered);
+	w->ret = macsmc_hwmon_check_cpu_map(w->tz, w->trip_np, w->policy, &w->leader_cpu);
+	complete(&w->done);
+}
+
+struct cpu_map_policy_lock_fixture {
+	struct device_node bound_np;
+	struct device_node unbound_np;
+	struct device_node active_np;
+	struct cpu_map_test_ctx ctx;
+	struct thermal_trip trips[3];
+	struct cpufreq_policy policy;
+	struct cpu_map_race_work race;
+	struct thermal_cooling_device *cdev;
+	struct thermal_zone_device *tz;
+	bool rwsem_held;
+	bool work_queued;
+};
+
+static void cpu_map_policy_lock_cleanup(void *arg)
+{
+	struct cpu_map_policy_lock_fixture *f = arg;
+
+	if (f->rwsem_held) {
+		if (f->cdev) {
+			thermal_cooling_device_unregister(f->cdev);
+			f->cdev = NULL;
+		}
+		WRITE_ONCE(f->policy.cdev, NULL);
+		up_write(&f->policy.rwsem);
+		f->rwsem_held = false;
+	}
+	if (f->work_queued) {
+		flush_work(&f->race.work);
+		f->work_queued = false;
+	}
+	if (f->tz) {
+		thermal_zone_device_unregister(f->tz);
+		f->tz = NULL;
+	}
+	if (f->cdev) {
+		thermal_cooling_device_unregister(f->cdev);
+		f->cdev = NULL;
+	}
+}
+
+/*
+ * macsmc_hwmon_check_cpu_map() must hold policy->rwsem across policy->cdev
+ * reads and thermal binding checks so concurrent cpufreq_remove_dev() cooling
+ * teardown cannot free policy->cdev while thermal_trip_is_bound_to_cdev() runs.
+ */
+static void macsmc_hwmon_test_cpu_map_policy_lock(struct kunit *test)
+{
+	static const struct thermal_zone_params params = {
+		.governor_name = "step_wise",
+		.no_hwmon = true,
+	};
+	struct cpu_map_policy_lock_fixture *f;
+	struct thermal_cooling_device *cdev;
+	struct thermal_zone_device *tz;
+	unsigned long entered, done;
+	unsigned int leader = 99;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  cpu_map_policy_lock_cleanup,
+						  f),
+			0);
+
+	f->ctx.bound_trip_np = &f->bound_np;
+	f->trips[0].type = THERMAL_TRIP_PASSIVE;
+	f->trips[0].temperature = 90000;
+	f->trips[0].hysteresis = 2000;
+	f->trips[0].priv = &f->bound_np;
+	f->trips[1].type = THERMAL_TRIP_PASSIVE;
+	f->trips[1].temperature = 95000;
+	f->trips[1].hysteresis = 2000;
+	f->trips[1].priv = &f->unbound_np;
+	f->trips[2].type = THERMAL_TRIP_ACTIVE;
+	f->trips[2].temperature = 80000;
+	f->trips[2].hysteresis = 2000;
+	f->trips[2].priv = &f->active_np;
+	f->policy.cpu = 4;
+	init_rwsem(&f->policy.rwsem);
+
+	cdev = thermal_cooling_device_register("macsmc-cpu-map-test", &f->ctx,
+					       &cpu_map_test_cdev_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, cdev);
+	f->cdev = cdev;
+
+	tz = thermal_zone_device_register_with_trips("macsmc_cpu_map_test",
+						     f->trips,
+						     ARRAY_SIZE(f->trips),
+						     &f->ctx,
+						     &cpu_map_test_zone_ops,
+						     &params, 0, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tz);
+	f->tz = tz;
+
+	/* NULL or error cdev defers without dereferencing policy->cdev. */
+	f->policy.cdev = NULL;
+	KUNIT_EXPECT_EQ(test,
+			macsmc_hwmon_check_cpu_map(tz, &f->bound_np, &f->policy,
+						   &leader),
+			-EPROBE_DEFER);
+	KUNIT_EXPECT_EQ(test, leader, 4U);
+
+	f->policy.cdev = ERR_PTR(-ENOMEM);
+	KUNIT_EXPECT_EQ(test,
+			macsmc_hwmon_check_cpu_map(tz, &f->bound_np, &f->policy,
+						   &leader),
+			-EPROBE_DEFER);
+
+	/* Live cdev validates bound passive, unbound passive, active, and missing tz/trip. */
+	f->policy.cdev = cdev;
+	KUNIT_EXPECT_EQ(test,
+			macsmc_hwmon_check_cpu_map(tz, &f->bound_np, &f->policy,
+						   &leader),
+			0);
+	KUNIT_EXPECT_EQ(test, leader, 4U);
+	KUNIT_EXPECT_EQ(test,
+			macsmc_hwmon_check_cpu_map(tz, &f->unbound_np,
+						   &f->policy, &leader),
+			-ENOLINK);
+	KUNIT_EXPECT_EQ(test,
+			macsmc_hwmon_check_cpu_map(tz, &f->active_np,
+						   &f->policy, &leader),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			macsmc_hwmon_check_cpu_map(ERR_PTR(-ENODEV),
+						   &f->bound_np, &f->policy,
+						   &leader),
+			-ENOENT);
+	KUNIT_EXPECT_EQ(test,
+			macsmc_hwmon_check_cpu_map(tz, NULL, &f->policy,
+						   &leader),
+			-ENOENT);
+
+	/*
+	 * Simulate cpufreq_remove_dev() holding policy->rwsem for write across
+	 * cooling teardown: macsmc_hwmon_check_cpu_map() must block until cdev
+	 * is cleared and then observe -EPROBE_DEFER without touching freed cdev.
+	 */
+	INIT_WORK(&f->race.work, cpu_map_race_fn);
+	init_completion(&f->race.entered);
+	init_completion(&f->race.done);
+	f->race.tz = tz;
+	f->race.trip_np = &f->bound_np;
+	f->race.policy = &f->policy;
+	f->race.leader_cpu = 99;
+	f->race.ret = 0;
+
+	down_write(&f->policy.rwsem);
+	f->rwsem_held = true;
+	f->work_queued = true;
+	queue_work(system_unbound_wq, &f->race.work);
+	entered = wait_for_completion_timeout(&f->race.entered, HZ);
+	KUNIT_EXPECT_NE(test, entered, 0UL);
+	if (entered) {
+		msleep(20);
+		KUNIT_EXPECT_FALSE(test, try_wait_for_completion(&f->race.done));
+	}
+
+	thermal_cooling_device_unregister(f->cdev);
+	f->cdev = NULL;
+	WRITE_ONCE(f->policy.cdev, NULL);
+	up_write(&f->policy.rwsem);
+	f->rwsem_held = false;
+
+	done = wait_for_completion_timeout(&f->race.done, HZ);
+	KUNIT_EXPECT_NE(test, done, 0UL);
+	flush_work(&f->race.work);
+	f->work_queued = false;
+	if (done) {
+		KUNIT_EXPECT_EQ(test, f->race.ret, -EPROBE_DEFER);
+		KUNIT_EXPECT_EQ(test, f->race.leader_cpu, 4U);
+	}
+}
+#endif
+
 static struct kunit_case macsmc_hwmon_test_cases[] = {
 	KUNIT_CASE(macsmc_hwmon_test_failed_temp_keeps_slot),
 	KUNIT_CASE(macsmc_hwmon_test_temp_label),
@@ -1239,6 +1494,10 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
 	KUNIT_CASE(macsmc_hwmon_test_sensor_cache_ttl),
 	KUNIT_CASE(macsmc_hwmon_test_sensor_cache_shared_die_hwmon),
 	KUNIT_CASE(macsmc_hwmon_test_sensor_cache_no_error_and_resume),
+#endif
+#if IS_ENABLED(CONFIG_THERMAL_OF) && IS_ENABLED(CONFIG_CPU_THERMAL) && \
+	IS_REACHABLE(CONFIG_ARM_APPLE_SOC_CPUFREQ)
+	KUNIT_CASE(macsmc_hwmon_test_cpu_map_policy_lock),
 #endif
 	{}
 };
@@ -3205,6 +3464,72 @@ static void macsmc_fan_test_cooling_profiles(struct kunit *test)
 	fan_test_released(test, t);
 }
 
+/* A short gap between two hot loads must not restart cold fan spin-up. */
+static void macsmc_fan_test_desktop_rebound(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct macsmc_hwmon *hwmon = &t->hwmon;
+	struct macsmc_hwmon_fans *fans = &hwmon->fan;
+	struct thermal_zone_device *tz;
+	int balanced = PLATFORM_PROFILE_BALANCED;
+
+	fan_test_cooling_init(test, t);
+	hwmon->die_limits_valid = true;
+	hwmon->die_passive_mc = 100000;
+	hwmon->die_hot_mc = 110000;
+	fans->guard_hyst = 10000;
+	fans->ramp_ms = MACSMC_FAN_RAMP_DOWN_MS;
+	fan_test_profile = balanced;
+	kunit_activate_static_stub(test, macsmc_fan_read_profile, fan_test_read_profile);
+
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 96000), 420U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 100000), 600U);
+	fans->desktop = true;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 85000), 0U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 90000), 150U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 96000), 800U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 98000), 800U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit_with_slow(hwmon, balanced,
+								103000, 99000), 800U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 103000), 900U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, 106000), 1000U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, PLATFORM_PROFILE_LOW_POWER,
+						      98000), 200U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, PLATFORM_PROFILE_PERFORMANCE,
+						      90000), 1000U);
+
+	t->temp[0] = t->temp[1] = 0x42200000; /* 40 C */
+	tz = macsmc_fan_register(hwmon);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tz);
+	/* An isolated spike from idle stays quiet. */
+	fan_test_sample(test, tz, 0, 0x42bc0000, 0); /* 94 C */
+	fan_test_released(test, t);
+
+	/* A warm fan stays kernel-owned while it coasts down through 79 C. */
+	fan_test_sample(test, tz, 0, FAN_TEST_T95, 10);
+	KUNIT_ASSERT_TRUE(test, t->fans[0].kernel);
+	fan_test_sample(test, tz, 0, FAN_TEST_T79, 6);
+	KUNIT_ASSERT_TRUE(test, t->fans[0].kernel);
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, 0U);
+	fan_test_elapse(t, 12000);
+	fan_test_watch(t);
+	for (int i = 0; i < ARRAY_SIZE(t->fans); i++)
+		KUNIT_EXPECT_LT(test, t->target[i], FAN_TEST_F3000);
+
+	/* One poll later the filtered zone is still below the pre-spin band. */
+	fan_test_sample(test, tz, 0, 0x42bc0000, 7);
+	KUNIT_EXPECT_LT(test, fans->temp_mc, 85000);
+	KUNIT_EXPECT_EQ(test, fans->profile_limit, 583U);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_thermal_demand(hwmon), 583U);
+	/* 1350 + (5777 - 1350) * 583 / 1000 = 3930 RPM. */
+	for (int i = 0; i < ARRAY_SIZE(t->fans); i++)
+		KUNIT_EXPECT_EQ(test, t->target[i], 0x4575a000U);
+	KUNIT_EXPECT_FALSE(test, fans->guard_hot);
+	fans->ramp_ms = 0;
+	fan_test_sample(test, tz, 0, 0x42480000, 0);
+	fan_test_released(test, t);
+}
+
 /*
  * Disabling macsmc_fans while warm releases thermal fan ownership and disarms
  * the guard for idle fans without disturbing userspace or GPU owners, and
@@ -4782,6 +5107,7 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_cooling_profiles),
 	KUNIT_CASE(macsmc_fan_test_zone_disable),
 	KUNIT_CASE(macsmc_fan_test_ema_time_based),
+	KUNIT_CASE(macsmc_fan_test_desktop_rebound),
 	KUNIT_CASE(macsmc_fan_test_kernel_guard),
 	KUNIT_CASE(macsmc_fan_test_balanced_curve_and_offset),
 	KUNIT_CASE(macsmc_fan_test_cooling_owners),

@@ -1217,8 +1217,6 @@ static int dcp_desktop_shmem_setup(struct apple_dcp *dcp,
 	return 0;
 }
 
-VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con);
-
 bool dcp_is_external_h17p(const struct apple_dcp *dcp)
 {
 	return dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL;
@@ -2277,6 +2275,17 @@ struct apple_dcp_afkep *dcp_afkep(struct apple_dcp *dcp, u8 endpoint)
 	}
 }
 
+/*
+ * For an endpoint that not every firmware has: whether this one may have it. The
+ * map of a session that a boot stage left running went to that stage. Take the
+ * endpoint for present then, like all the others; afk_start() registers it.
+ */
+bool dcp_may_have_endpoint(struct apple_dcp *dcp, u8 endpoint)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_may_have_endpoint, dcp, endpoint);
+	return dcp->rtkit_map_unknown || apple_rtkit_has_endpoint(dcp->rtk, endpoint);
+}
+
 /* Whether something already drives @endpoint (HDCP starts only idle ones). */
 bool dcp_endpoint_routed(struct apple_dcp *dcp, u8 endpoint)
 {
@@ -3111,7 +3120,7 @@ static struct dcp_fabric_session dcp_session_locked(struct apple_dcp *dcp)
 	return session;
 }
 
-/* This tree has no tb_retiring: a route follow is the retiring handoff. */
+/* This tree has no tb_retiring: a route follow, or a takeover, is the retiring handoff. */
 static bool dcp_session_valid_locked(struct apple_dcp *dcp,
 				     struct dcp_fabric_session session, bool cable)
 {
@@ -4291,6 +4300,11 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 	int ret = 0;
 
 	mutex_lock(&dcp->hpd_mutex);
+	/* As dcp_connect_admitted_locked(): the pipeline changes hands. */
+	if (READ_ONCE(dcp->typec_follow_retiring)) {
+		ret = -ESTALE;
+		goto out_unlock;
+	}
 	if (!dcp->phy) {
 		dev_warn(dcp->dev, "dcp_dptx_connect: missing phy\n");
 		ret = -ENODEV;
@@ -4386,8 +4400,6 @@ void dcp_hdmi_yield_link(struct apple_dcp *dcp)
 {
 	int tries = 5, ret;
 
-	/* The yield reports the display gone: an unplug held for it is moot. */
-	dcp_hdmi_drop_hold(dcp, "the HDMI display yields");
 	disconnected_hpd_event(dcp->connector);
 	/* A link the firmware keeps retrying is released between attempts. */
 	while ((ret = dcp_dptx_disconnect(dcp, 0)) && --tries)
@@ -4411,13 +4423,7 @@ irqreturn_t dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 		 * inputs drops HPD on all of them): it ends with the Type-C
 		 * display, not with HPD here.
 		 */
-		if (!READ_ONCE(dcp->active_typec_route) && dcp->connector &&
-		    READ_ONCE(dcp->connector->connected)) {
-			dev_info(dcp->dev, "HDMI display unplugged\n");
-			disconnected_hpd_event(dcp->connector);
-			dcp_dptx_disconnect(dcp, 0);
-			dcp_fabric_hdmi_unplugged(dcp);
-		}
+		dcp_fabric_hdmi_unplugged(dcp);
 		return IRQ_HANDLED;
 	}
 	/*
@@ -5036,7 +5042,7 @@ out:
 	spin_unlock_irqrestore(&dcp->relink_lock, flags);
 }
 
-VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con)
+void disconnected_hpd_event(struct apple_connector *con)
 {
 	struct platform_device *pdev;
 
@@ -5047,6 +5053,10 @@ VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con)
 	if (pdev) {
 		struct apple_dcp *dcp = platform_get_drvdata(pdev);
 
+		WRITE_ONCE(dcp->ext_backlight, false);
+		/* Nothing else reports an HDMI unplug to the firmware metadata. */
+		if (dcp_sink_metadata(dcp))
+			dcp_desktop_metadata_new_sink(dcp);
 		/*
 		 * Userspace can disable the CRTC from the hotplug notification
 		 * below before the firmware finishes tearing down the link and
@@ -5054,15 +5064,12 @@ VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con)
 		 * power-off leaves the unplugged pipe to the firmware instead
 		 * of submitting a clear swap that gets swallowed.
 		 */
-		dcp_mode_invalidate(&dcp->mode_state);
-		WRITE_ONCE(dcp->ext_backlight, false);
-		/* Nothing else reports an HDMI unplug to the firmware metadata. */
-		if (dcp_sink_metadata(dcp))
-			dcp_desktop_metadata_new_sink(dcp);
+		dcp_mode_disconnect(&dcp->mode_state, &con->connected);
+	} else {
+		WRITE_ONCE(con->connected, false);
 	}
 
 	/* May run with DRM modeset locks held; defer property/cache cleanup. */
-	WRITE_ONCE(con->connected, false);
 	if (pdev)
 		dcp_fabric_pmp_idle(platform_get_drvdata(pdev));
 	WRITE_ONCE(con->edid_invalidation_pending, true);
@@ -5221,6 +5228,7 @@ int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_disconnect, dcp, port);
 	if (dcp_is_retained_external(dcp)) {
 		ret = dcp_external_disconnect(dcp, false);
 		dcp_fabric_pmp_idle(dcp);
@@ -7185,11 +7193,23 @@ static bool _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 	return stop_confirmed;
 }
 
+static void dcp_hdmi_irq_disable_raw(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_irq_disable_raw, dcp);
+	disable_irq(dcp->hdmi_hpd_irq);
+}
+
+static void dcp_hdmi_irq_enable_raw(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_irq_enable_raw, dcp);
+	enable_irq(dcp->hdmi_hpd_irq);
+}
+
 static void dcp_resume_enable_irq(void *ctx)
 {
 	struct apple_dcp *dcp = ctx;
 
-	enable_irq(dcp->hdmi_hpd_irq);
+	dcp_hdmi_irq_enable_raw(dcp);
 }
 
 static void dcp_resume_sample(void *ctx)
@@ -7211,12 +7231,30 @@ VISIBLE_IF_KUNIT int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp)
 #define DCP_HDMI_CONNECT_RETRIES	3
 #define DCP_HDMI_CONNECT_RETRY_MS	2000
 
+static bool dcp_hdmi_has_link(const struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->dptxport[0].connected) &&
+	       !READ_ONCE(dcp->dptxport[0].release_timed_out);
+}
+
+/*
+ * Whether the display came up without the retry: the firmware has it plugged in, or
+ * its link is up and the plug is to follow. Its connector alone does not tell, as it
+ * stays connected over an unplug that is held (dcp_hdmi_hold_unplug()).
+ */
+static bool dcp_hdmi_connect_done(struct apple_dcp *dcp)
+{
+	const struct apple_connector *connector = READ_ONCE(dcp->connector);
+
+	return connector && READ_ONCE(connector->connected) &&
+	       (!READ_ONCE(dcp->mode_state.unplug_held) || dcp_hdmi_has_link(dcp));
+}
+
 VISIBLE_IF_KUNIT void dcp_hdmi_connect_retry_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work),
 					     struct apple_dcp,
 					     hdmi_connect_retry_wq);
-	struct apple_connector *connector;
 	unsigned int n;
 	int epoch, ret;
 
@@ -7225,10 +7263,7 @@ VISIBLE_IF_KUNIT void dcp_hdmi_connect_retry_work(struct work_struct *work)
 		return;
 	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing) ||
 	    READ_ONCE(dcp->active_typec_route) ||
-	    READ_ONCE(dcp->hdmi_yielded))
-		return;
-	connector = READ_ONCE(dcp->connector);
-	if (connector && READ_ONCE(connector->connected))
+	    READ_ONCE(dcp->hdmi_yielded) || dcp_hdmi_connect_done(dcp))
 		return;
 
 	n = READ_ONCE(dcp->hdmi_connect_retries);
@@ -7300,8 +7335,8 @@ VISIBLE_IF_KUNIT void dcp_hdmi_connect_retry_stop(struct apple_dcp *dcp)
 
 /*
  * Sample fixed-HDMI HPD and reconnect DPTX port 0 (or power off / report
- * unplug when no sink is present). Shared by initial bring-up and deep sleep
- * recovery.
+ * unplug when no sink is present). Shared by initial bring-up
+ * (@poweroff_unplugged) and deep sleep recovery.
  */
 void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
 {
@@ -7323,6 +7358,9 @@ void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
 
 	if (hpd > 0 && !READ_ONCE(dcp->hdmi_yielded)) {
 		dcp_boot_scanout_clear_unplugged(dcp);
+		/* At the start, the firmware may have the loader's display plugged in. */
+		if (!poweroff_unplugged && !dcp_hdmi_has_link(dcp))
+			dcp_hdmi_link_lost(dcp);
 		ret = dcp_dptx_connect(dcp, 0);
 		if (!ret) {
 			dcp_hdmi_connect_retry_cancel(dcp);
@@ -7340,68 +7378,6 @@ void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
 			disconnected_hpd_event(dcp->connector);
 		}
 	}
-}
-
-/*
- * An HDMI unplug held while the CRTC was off (dcpep_cb_hotplug()): HPD is still low, so the
- * display is gone. Report it as the firmware's unplug would have been.
- */
-static void dcp_hdmi_off_unplug_work(struct work_struct *work)
-{
-	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
-					     hdmi_off_unplug_wq);
-	struct apple_connector *hdmi;
-	int hpd;
-
-	/* Against dcp_hdmi_off_hold_end(): a wake or a new attachment wins outright. */
-	guard(mutex)(&dcp->hdmi_off_lock);
-	if (!dcp->hdmi_crtc_off || READ_ONCE(dcp->active_typec_route) || !dcp->hdmi_hpd)
-		return;
-	hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-	if (hpd < 0) {
-		/* HPD unknown is not HPD high: look again rather than lose the held unplug. */
-		dev_dbg(dcp->dev, "held HDMI unplug: HPD read failed (%d), checking again\n", hpd);
-		queue_delayed_work(system_dfl_wq, &dcp->hdmi_off_unplug_wq,
-				   msecs_to_jiffies(DCP_HDMI_OFF_RETRY_MS));
-		return;
-	}
-	if (hpd)
-		return;
-	/* The hold belongs to the HDMI attachment, never to whatever dcp->connector is now. */
-	hdmi = dcp->fixed_connector;
-	WRITE_ONCE(dcp->hdmi_crtc_off, false);
-	if (!hdmi)
-		return;
-	dev_info(dcp->dev, "HDMI display unplugged while its CRTC was off\n");
-	disconnected_hpd_event(hdmi);
-}
-
-/*
- * The held HDMI unplug is over: DPMS wake reconnects the link, or the DCP leaves its HDMI
- * attachment (dcp_hdmi_drop_hold()). A worker already past its check has reported under
- * hdmi_off_lock before this returns; one that runs later finds nothing held.
- */
-void dcp_hdmi_off_hold_end(struct apple_dcp *dcp)
-{
-	if (!dcp->hdmi_off_ready)
-		return;
-	scoped_guard(mutex, &dcp->hdmi_off_lock)
-		WRITE_ONCE(dcp->hdmi_crtc_off, false);
-	cancel_delayed_work(&dcp->hdmi_off_unplug_wq);
-}
-
-/*
- * Unbind and remove: firmware callbacks still arrive until RTKit is released, and
- * dcpep_cb_hotplug() must not queue the timeout past this point. dcp_comp_bind_pipe()
- * enables it again.
- */
-static void dcp_hdmi_off_hold_stop(struct apple_dcp *dcp)
-{
-	if (!dcp->hdmi_off_ready || dcp->hdmi_off_unplug_disabled)
-		return;
-	WRITE_ONCE(dcp->hdmi_crtc_off, false);
-	disable_delayed_work_sync(&dcp->hdmi_off_unplug_wq);
-	dcp->hdmi_off_unplug_disabled = true;
 }
 
 static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
@@ -7559,7 +7535,7 @@ static void _dcp_poweron(struct apple_dcp *dcp)
 static bool dcp_panel_handover_taken;
 
 /*
- * J293 on DCP 13.5 finds its panel already on from the boot loader
+ * J293 and J313 on DCP 13.5 find their panel already on from the boot loader
  * (set_device_enabled 1 -> 1), so the first power-on only sets a mode:
  * the firmware never powers up its video interface or LTM block and
  * logs that it could not find the Backlight service. It then accepts
@@ -7590,6 +7566,7 @@ int dcp_poweron(struct platform_device *pdev)
 
 	/* A new link: DCP opens a new HDCP session once it is up. */
 	dcp_hdcp_link_changed(dcp);
+	dcp_hdmi_set_crtc(dcp, true);
 
 	/*
 	 * Powered later: on T6040 S2R once the link is back
@@ -7598,9 +7575,6 @@ int dcp_poweron(struct platform_device *pdev)
 	 */
 	if (READ_ONCE(dcp->ext_relinking) || dcp_hib_gated(dcp))
 		return 0;
-
-	/* The link comes back below: an HDMI unplug held meanwhile is over. */
-	dcp_hdmi_off_hold_end(dcp);
 
 	/* The takeover trial powered it on before the eviction. */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
@@ -7776,7 +7750,8 @@ int dcp_poweron(struct platform_device *pdev)
 		if (connected && !READ_ONCE(dcp->hdmi_yielded)) {
 			/* The converter may blink HPD as it powers up now. */
 			dcp_hdmi_powered_on(dcp);
-			dcp_dptx_connect(dcp, 0);
+			if (dcp_dptx_connect(dcp, 0) == -ETIMEDOUT)
+				dcp_hdmi_connect_retry_schedule(dcp);
 		}
 	}
 
@@ -7962,6 +7937,27 @@ void dcp_poweroff(struct platform_device *pdev)
 	dcp_ext_release(dcp);
 }
 
+/*
+ * HPD is low as the CRTC of the fixed output goes off: its display is gone, and so is its
+ * link. A Type-C display may be taking the pipeline, as the fabric lock is not held here.
+ * It has this display disconnected and its link released then, and from there on the
+ * connector, the port and the link are its own.
+ */
+void dcp_fixed_display_gone(struct apple_dcp *dcp)
+{
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		if (READ_ONCE(dcp->typec_follow_retiring) || READ_ONCE(dcp->active_typec_route))
+			return;
+		dev_info(dcp->dev, "HPD is low as the CRTC goes off: its display is gone\n");
+		disconnected_hpd_event(dcp->fixed_connector);
+		if (!dcp_dptx_release_locked(dcp, 0))
+			WRITE_ONCE(dcp->dptxport[0].tile_hint, false);
+	}
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
+		dcp_peer_release_26_6(dcp);
+	dcp_fabric_pmp_idle(dcp);
+}
+
 static bool dcp_crtc_poweroff(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
@@ -7971,6 +7967,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 
 	/* DPMS off ends any HDCP session before the pipe goes down; the next power-on starts another. */
 	dcp_hdcp_quiesce(dcp);
+	dcp_hdmi_set_crtc(dcp, false);
 
 	/*
 	 * Nothing to power off: on T6040 S2R this pipe is off until its link
@@ -8111,15 +8108,6 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 		/* dcp_poweron() reconnects the link on DPMS wake. */
 		cancel_delayed_work(&dcp->typec_reconnect_wq);
 	}
-	/*
-	 * The fixed HDMI output: a display left without a signal goes to standby, and some
-	 * drop HPD for about a second as they do. Hold that unplug (see dcpep_cb_hotplug()).
-	 */
-	if (dcp->hdmi_off_ready && !dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
-	    !READ_ONCE(dcp->active_typec_route)) {
-		guard(mutex)(&dcp->hdmi_off_lock);
-		WRITE_ONCE(dcp->hdmi_crtc_off, true);
-	}
 
 	stop_confirmed = _dcp_poweroff(dcp, false);
 
@@ -8155,8 +8143,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 		}
 	} else if (dcp->hdmi_hpd) {
 		if (!dcp_fixed_hdmi_hpd_level(dcp)) {
-			disconnected_hpd_event(dcp->connector);
-			dcp_dptx_disconnect(dcp, 0);
+			dcp_fixed_display_gone(dcp);
 			/* The unplug timer may have found this CRTC still driving HDMI. */
 			if (dcp->t6041_ext_idle)
 				dcp_ext_idle_kick(dcp);
@@ -9371,6 +9358,7 @@ void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable)
 	}
 	disable_delayed_work_sync(&dcp->hotplug_retrain_retry_wq);
 	disable_delayed_work_sync(&dcp->hybrid_wq);
+	disable_work_sync(&dcp->typec_dsc_wq);
 	disable_delayed_work_sync(&dcp->peer_recall_wq);
 	disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
 	dcp_typec_off_unplug_suspend(dcp, release_cable);
@@ -9394,6 +9382,7 @@ void dcp_enable_typec_work(struct apple_dcp *dcp)
 	enable_work(&dcp->t8132_port_work);
 	enable_delayed_work(&dcp->hotplug_retrain_retry_wq);
 	enable_delayed_work(&dcp->hybrid_wq);
+	enable_work(&dcp->typec_dsc_wq);
 	enable_delayed_work(&dcp->peer_recall_wq);
 	dcp_peer_recall_resume(dcp);
 	enable_delayed_work(&dcp->hdmi_converter_off_wq);
@@ -9942,6 +9931,43 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 }
 
 /*
+ * J313 BrightnessLCD::nitsToDBV on pre-27 firmware (measured on 13.5)
+ * rejects 395 nits and above: iDAC 1956 is accepted and 1957 is not, so
+ * 394 is the brightest level that applies.  apple,max-brightness on this
+ * panel is 420; 100% must land on 394 on those firmware versions while
+ * firmware 27.x keeps the device-tree maximum.
+ */
+#define DCP_J313_MAX_NITS 394U
+
+static bool dcp_panel_is_j313(const struct apple_dcp *dcp,
+			      const struct device_node *panel_np)
+{
+	if (panel_np && of_device_is_compatible(panel_np, "apple,panel-j313"))
+		return true;
+	if (dcp->panel_identity &&
+	    (!strcmp(dcp->panel_identity->metadata.name, "J313") ||
+	     !strcmp(dcp->panel_identity->adt.name, "J313")))
+		return true;
+	return false;
+}
+
+static void dcp_panel_apply_j313_cap(struct apple_dcp *dcp,
+				     const struct device_node *panel_np)
+{
+	if (!dcp_panel_is_j313(dcp, panel_np) ||
+	    dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		return;
+
+	if (dcp->brightness.maximum > DCP_J313_MAX_NITS) {
+		dcp->brightness.maximum = DCP_J313_MAX_NITS;
+		if (dcp->brightness.nits > (int)DCP_J313_MAX_NITS)
+			dcp->brightness.nits = DCP_J313_MAX_NITS;
+		dev_info(dcp->dev, "capping panel backlight at %u nits\n",
+			 DCP_J313_MAX_NITS);
+	}
+}
+
+/*
  * The boot loader hands a panel over lit as an available simple-framebuffer
  * whose "panel" points at it, until the first power-on has cycled it (see
  * dcp_panel_handover_taken).
@@ -9990,11 +10016,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 		return dev_err_probe(dev, -EBUSY,
 				     "Live DCP session cannot be rebound; reboot required\n");
 
-	/* Disabled by the last unbind (dcp_hdmi_off_hold_stop()). */
-	if (dcp->hdmi_off_unplug_disabled) {
-		enable_delayed_work(&dcp->hdmi_off_unplug_wq);
-		dcp->hdmi_off_unplug_disabled = false;
-	}
+	dcp_hdmi_bind(dcp);
 	if (dcp->hdmi_connect_retry_disabled) {
 		enable_delayed_work(&dcp->hdmi_connect_retry_wq);
 		dcp->hdmi_connect_retry_disabled = false;
@@ -10129,13 +10151,19 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 		}
 
 		dcp_panel_read_dimensions(dcp, panel_np);
-		if (of_device_is_compatible(panel_np, "apple,panel-j293"))
+		/* Read target metadata before panel-identity checks (e.g. J313). */
+		dcp_panel_read_adt(dcp);
+		if (dcp_panel_is_j313(dcp, panel_np)) {
 			dcp->panel_cold_poweron =
 				dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
 				dcp_panel_handed_over(panel_np);
+			dcp_panel_apply_j313_cap(dcp, panel_np);
+		} else if (of_device_is_compatible(panel_np, "apple,panel-j293")) {
+			dcp->panel_cold_poweron =
+				dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+				dcp_panel_handed_over(panel_np);
+		}
 		of_node_put(panel_np);
-		/* Read target metadata for H17P and desktop firmware alike. */
-		dcp_panel_read_adt(dcp);
 		dcp_v27_load_prc_cal(dcp);
 		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
 		dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
@@ -10314,6 +10342,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 	if (ret)
 		goto err_piodma;
 	dcp->rtkit_adopted = live || adopt_running;
+	dcp->rtkit_map_unknown = adopt_running;
 	dcp_s2r_check_dt(dcp);
 	/* The host has mapped the DT power chains before component bind. */
 	dcp->t6041_ext_idle = t6041_ext_idle && dcp_t6041_ext_idle_supported(dcp);
@@ -10480,8 +10509,8 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 
 	if (!dcp)
 		return;
-	/* Before any return below: late firmware hotplugs must not queue the HDMI timeout. */
-	dcp_hdmi_off_hold_stop(dcp);
+	/* Before any return below: late firmware hotplugs hold no HDMI unplug for its connector. */
+	dcp_hdmi_unbind(dcp);
 	dcp_hdmi_connect_retry_stop(dcp);
 	dcp_ext272_unbind_native(dcp);
 	/* The touch screen goes back to the whole panel (panel-notch.h). */
@@ -10592,6 +10621,7 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 		/* Its handler talks to the session this unbind leaves behind. */
 		if (dcp->hdmi_hpd_irq)
 			disable_irq(dcp->hdmi_hpd_irq);
+		disable_work_sync(&dcp->typec_dsc_wq);
 		disable_delayed_work_sync(&dcp->peer_recall_wq);
 		/* Its power-down releases the port over that session too. */
 		disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
@@ -10776,24 +10806,32 @@ static bool dcp_fixed_phy_disabled(struct device *dev)
 	return disabled;
 }
 
+/* A processor that also has Type-C routes can go on without its fixed output. */
+static bool dcp_fixed_output_optional(struct apple_dcp *dcp)
+{
+	return dcp->external_native || dcp_has_available_typec_routes(dcp->dev->of_node);
+}
+
 /*
  * A T6030 external processor's fixed (HDMI) output is optional. Its Type-C
  * routes must register whatever happens to that output: every USB-C port
  * lists them and waits for them, as the panel's DRM device waits for this
  * processor. Keep deferring while the HDMI parts may still appear, then go
- * on as a Type-C-only pipe. Elsewhere the error ends the probe, as before.
+ * on as a Type-C-only pipe. Elsewhere the error ends the probe, as before,
+ * unless the fixed output's PHY is disabled (dcp_fixed_phy_get()).
  */
 static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *what)
 {
-	if (!dcp->external_native)
+	if (!dcp_fixed_output_optional(dcp))
 		return err;
 	if (err == -EPROBE_DEFER) {
 		err = driver_deferred_probe_check_state(dcp->dev);
 		if (err == -EPROBE_DEFER)
 			return err;
 	}
-	dev_err(dcp->dev, "HDMI output unusable (%s: %d); USB-C displays are not affected\n",
-		what, err);
+	/* -ENODEV: the boot loader left the output off, which is no fault. */
+	dev_printk(err == -ENODEV ? KERN_INFO : KERN_ERR, dcp->dev,
+		   "HDMI output unusable (%s: %d); USB-C displays are not affected\n", what, err);
 	if (dcp->fixed_route_selected)
 		mux_control_deselect(dcp->fixed_xbar);
 	dcp->fixed_route_selected = false;
@@ -10812,6 +10850,26 @@ static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *wh
 	dcp->fixed_phy = NULL;
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
 	dcp->connector_type = DRM_MODE_CONNECTOR_USB;
+	return 0;
+}
+
+static int dcp_fixed_phy_get(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (dcp_fixed_output_optional(dcp) && dcp_fixed_phy_disabled(dcp->dev))
+		return dcp_fixed_output_error(dcp, -ENODEV, "dp-phy");
+
+	dcp->phy = devm_phy_optional_get(dcp->dev, "dp-phy");
+	if (IS_ERR(dcp->phy) && dcp->external_native) {
+		ret = dcp_fixed_output_error(dcp, PTR_ERR(dcp->phy), "dp-phy");
+		if (ret)
+			return ret;
+	}
+	if (IS_ERR(dcp->phy)) {
+		dev_err(dcp->dev, "Failed to get dp-phy: %ld\n", PTR_ERR(dcp->phy));
+		return PTR_ERR(dcp->phy);
+	}
 	return 0;
 }
 
@@ -11863,9 +11921,6 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	init_completion(&dcp->typec_iomfb_hpd_ready);
 	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq,
 			  dcp_typec_reconnect_work);
-	INIT_DELAYED_WORK(&dcp->hdmi_off_unplug_wq, dcp_hdmi_off_unplug_work);
-	mutex_init(&dcp->hdmi_off_lock);
-	dcp->hdmi_off_ready = true;
 	atomic_set(&dcp->hdmi_connect_retry_gen, 0);
 	INIT_DELAYED_WORK(&dcp->hdmi_connect_retry_wq,
 			  dcp_hdmi_connect_retry_work);
@@ -11975,19 +12030,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (dcp->external && fw_compat == DCP_FIRMWARE_V_27_0)
 		return dcp_ext272_probe(dcp);
 
-	if (dcp->external_native && dcp_fixed_phy_disabled(dev))
-		dcp->phy = ERR_PTR(-ENODEV);
-	else
-		dcp->phy = devm_phy_optional_get(dev, "dp-phy");
-	if (IS_ERR(dcp->phy) && dcp->external_native) {
-		ret = dcp_fixed_output_error(dcp, PTR_ERR(dcp->phy), "dp-phy");
-		if (ret)
-			return ret;
-	}
-	if (IS_ERR(dcp->phy)) {
-		dev_err(dev, "Failed to get dp-phy: %ld\n", PTR_ERR(dcp->phy));
-		return PTR_ERR(dcp->phy);
-	}
+	ret = dcp_fixed_phy_get(dcp);
+	if (ret)
+		return ret;
 	dcp->fixed_phy = dcp->phy;
 
 	if (fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
@@ -12568,7 +12613,7 @@ static void dcp_platform_remove(struct platform_device *pdev)
 		cancel_delayed_work_sync(&dcp->ext_plug_wq);
 		cancel_delayed_work_sync(&dcp->s2r_prewarm_off_wq);
 		cancel_delayed_work_sync(&dcp->dpms_ext_wq);
-		dcp_hdmi_off_hold_stop(dcp);
+		dcp_hdmi_unbind(dcp);
 		dcp_hdmi_connect_retry_stop(dcp);
 		if (system_state == SYSTEM_RUNNING && dcp->sleep_host_stop &&
 		    dcp->dpms_powered_off)
@@ -13897,7 +13942,7 @@ static int dcp_s2r_stop_crashed(struct apple_dcp *dcp)
 void dcp_s2r_hdmi_irq_disable(struct apple_dcp *dcp)
 {
 	if (dcp->hdmi_hpd_irq && !dcp->s2r_hdmi_irq_disabled) {
-		disable_irq(dcp->hdmi_hpd_irq);
+		dcp_hdmi_irq_disable_raw(dcp);
 		dcp->s2r_hdmi_irq_disabled = true;
 	}
 }
@@ -16246,7 +16291,7 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 		    work_busy(&dcp->typec_dropped_wq.work) ||
 		    work_busy(&dcp->hdmi_settle_wq.work) ||
 		    work_busy(&dcp->hdmi_recheck_wq.work) ||
-		    work_busy(&dcp->hdmi_off_unplug_wq.work) ||
+		    dcp_hdmi_unplug_pending(dcp) ||
 		    work_busy(&dcp->tb_event_work)) {
 			defer = true;
 		} else {
@@ -18406,6 +18451,16 @@ static int dcp_platform_suspend(struct device *dev)
 		return ret;
 	}
 
+	/*
+	 * A refused deep sleep left the T8152 firmware stopped with its Type-C work
+	 * and HDMI HPD IRQ already disabled. A light sleep must leave it alone
+	 * rather than falling through to the running suspend path and nesting
+	 * another disable, release, or register access. Keep the deep-sleep branch
+	 * above so the HDMI converter is still switched off before a real deep sleep.
+	 */
+	if (dcp->t8152_s2r_stopped)
+		return 0;
+
 	if ((pm_suspend_via_firmware() || apple_sleep_v27_managed(dev)) && dcp_v27_sleep_selected(dcp))
 		return dcp_v27_sleep_suspend(dcp);
 	if (pm_suspend_via_firmware() && dcp_v27_early_selected(dcp))
@@ -18653,7 +18708,7 @@ err_retained_suspend:
 		av_service_disconnect(dcp);
 
 	if (dcp->hdmi_hpd_irq) {
-		disable_irq(dcp->hdmi_hpd_irq);
+		dcp_hdmi_irq_disable_raw(dcp);
 		/*
 		 * The firmware runs through this sleep, so the HDMI output
 		 * keeps its link as through DPMS off (see dcp_poweroff()), and
@@ -20755,6 +20810,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6050_dcpext = {
  */
 static const struct apple_dcp_hw_data apple_dcp_hw_t8142_dcpext = {
 	.external_processor = true,
+	.pinned_dual_stream = true,
 	.num_dptx_ports = 2,
 	.adopt_live_session = true,
 	.firmware_compat = DCP_FIRMWARE_V_27_0,
@@ -22608,6 +22664,8 @@ static void dcp_ext_link_work(struct work_struct *work)
 	plug = dcp_is_typec_output(dcp) && READ_ONCE(dcp->typec_cable_connected);
 	WRITE_ONCE(dcp->ext_plug_wait, plug);
 	dcp_enable_typec_work(dcp);
+	/* An HDMI display is unplugged until then, also if the firmware never reported that. */
+	dcp_hdmi_link_lost(dcp);
 	if (dcp->fixed_phy_off)
 		dcp_fixed_phy_up(dcp);
 	/* The HDMI port: a sink behind the converter, which its HPD shows once powered. */

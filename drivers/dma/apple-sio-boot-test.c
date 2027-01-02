@@ -555,7 +555,7 @@ static void sio_restore_off_until_next_boot_test(struct kunit *test)
 	}
 
 	test->priv = &ctx;
-	kunit_activate_static_stub(test, sio_restore_mailbox_off,
+	kunit_activate_static_stub(test, sio_mailbox_off,
 				   sio_test_restore_mailbox_off);
 	kunit_activate_static_stub(test, sio_restart_after_restore,
 				   sio_test_restart_after_restore);
@@ -1097,6 +1097,236 @@ static void sio_shmem_v9_arrays_and_hib_off_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.rtk_free_calls, 1U);
 }
 
+struct sio_halt_test_ctx {
+	unsigned int boot_calls;
+	unsigned int mbox_off_calls;
+	unsigned int halt_calls;
+	unsigned int rtk_free_calls;
+	unsigned int rtk_retain_calls;
+	bool run_set_in_boot;
+	bool set_run_in_return;
+	int boot_ret;
+	int halt_ret;
+};
+
+static int sio_halt_test_rtkit_boot(struct sio_data *sio)
+{
+	struct sio_halt_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	ctx->boot_calls++;
+	ctx->run_set_in_boot = !!(readl(sio->base + REG_CPU_CONTROL) & CPU_CONTROL_RUN);
+	return ctx->boot_ret;
+}
+
+static int sio_halt_test_power_cycled_return(struct sio_data *sio)
+{
+	struct sio_halt_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	ctx->boot_calls++;
+	if (ctx->set_run_in_return)
+		writel(CPU_CONTROL_RUN, sio->base + REG_CPU_CONTROL);
+	return ctx->boot_ret;
+}
+
+static void sio_halt_test_mailbox_off(struct sio_data *sio)
+{
+	struct sio_halt_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	ctx->mbox_off_calls++;
+}
+
+static int sio_halt_test_stuck_halt_cpu(struct sio_data *sio)
+{
+	struct sio_halt_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	ctx->halt_calls++;
+	sio_mailbox_off(sio);
+	return ctx->halt_ret;
+}
+
+static void sio_halt_test_rtkit_free(struct apple_rtkit *rtk, bool retain)
+{
+	struct sio_halt_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	if (retain)
+		ctx->rtk_retain_calls++;
+	else
+		ctx->rtk_free_calls++;
+}
+
+static int sio_halt_test_set_param_ok(struct sio_data *sio, u32 key, u32 val)
+{
+	return 0;
+}
+
+/*
+ * When apple_rtkit_boot() fails in sio_probe() after CPU_CONTROL_RUN is set,
+ * sio_boot_cpu() must silence the mailbox and halt the ASC CPU. If the CPU
+ * refuses to halt, rtk_shutdown_failed must be latched so devres unwind
+ * retains RTKit shared DMA buffers instead of freeing them under a live CPU.
+ */
+static void sio_boot_cpu_fail_halt_and_retain_test(struct kunit *test)
+{
+	struct sio_halt_test_ctx *ctx;
+	struct device *dev;
+	struct sio_data *sio;
+	u32 *regs;
+	void *group;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	sio = kunit_kzalloc(test, sizeof(*sio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+	regs = kunit_kcalloc(test, (REG_CPU_CONTROL / sizeof(u32)) + 1,
+			     sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	test->priv = ctx;
+	kunit_activate_static_stub(test, sio_rtkit_boot, sio_halt_test_rtkit_boot);
+	kunit_activate_static_stub(test, sio_mailbox_off, sio_halt_test_mailbox_off);
+	kunit_activate_static_stub(test, sio_rtkit_free, sio_halt_test_rtkit_free);
+
+	dev = kunit_device_register(test, "apple-sio-boot-halt");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	sio->dev = dev;
+	sio->hw = &sio_hw_generic;
+	sio->base = (void __iomem *)regs;
+
+	/* 1. Failed boot with clean halt clears CPU_CONTROL_RUN and frees RTKit. */
+	ctx->boot_ret = -ETIMEDOUT;
+	sio->rtk = (struct apple_rtkit *)0x1;
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(dev, sio_release_rtkit, sio), 0);
+
+	KUNIT_EXPECT_EQ(test, sio_boot_cpu(sio), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->boot_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->run_set_in_boot);
+	KUNIT_EXPECT_EQ(test, ctx->mbox_off_calls, 1U);
+	KUNIT_EXPECT_EQ(test, regs[REG_CPU_CONTROL / sizeof(u32)] & CPU_CONTROL_RUN, 0U);
+	KUNIT_EXPECT_FALSE(test, sio->rtk_shutdown_failed);
+
+	devres_release_group(dev, group);
+	KUNIT_EXPECT_EQ(test, ctx->rtk_free_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->rtk_retain_calls, 0U);
+
+	/* 2. Failed boot whose CPU refuses to halt retains RTKit DMA buffers. */
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->boot_ret = -ETIMEDOUT;
+	ctx->halt_ret = -EBUSY;
+	sio->rtk = (struct apple_rtkit *)0x1;
+	sio->rtk_shutdown_failed = false;
+	kunit_activate_static_stub(test, sio_halt_cpu, sio_halt_test_stuck_halt_cpu);
+
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(dev, sio_release_rtkit, sio), 0);
+
+	KUNIT_EXPECT_EQ(test, sio_boot_cpu(sio), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->halt_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->mbox_off_calls, 1U);
+	KUNIT_EXPECT_NE(test, regs[REG_CPU_CONTROL / sizeof(u32)] & CPU_CONTROL_RUN, 0U);
+	KUNIT_EXPECT_TRUE(test, sio->rtk_shutdown_failed);
+
+	devres_release_group(dev, group);
+	KUNIT_EXPECT_EQ(test, ctx->rtk_free_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->rtk_retain_calls, 1U);
+}
+
+/*
+ * When sio_resume() fails after setting CPU_CONTROL_RUN while rpm_stopped is
+ * still set, a failed halt must latch rtk_shutdown_failed so subsequent unbind
+ * retains both shmem and RTKit buffers instead of freeing them under live DMA.
+ */
+static void sio_resume_fail_halt_and_retain_test(struct kunit *test)
+{
+	struct sio_halt_test_ctx *ctx;
+	struct device *dev;
+	struct sio_data *sio;
+	u32 *regs;
+	void *group;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	sio = kunit_kzalloc(test, sizeof(*sio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+	regs = kunit_kcalloc(test, (REG_CPU_CONTROL / sizeof(u32)) + 1,
+			     sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	test->priv = ctx;
+	kunit_activate_static_stub(test, sio_set_param, sio_halt_test_set_param_ok);
+	kunit_activate_static_stub(test, sio_rtkit_power_cycled_return,
+				   sio_halt_test_power_cycled_return);
+	kunit_activate_static_stub(test, sio_mailbox_off, sio_halt_test_mailbox_off);
+	kunit_activate_static_stub(test, sio_rtkit_free, sio_halt_test_rtkit_free);
+
+	dev = kunit_device_register(test, "apple-sio-resume-halt");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64)), 0);
+	sio->dev = dev;
+	sio->hw = &sio_hw_generic;
+	sio->protocol = 8;
+	sio->base = (void __iomem *)regs;
+	spin_lock_init(&sio->tags.lock);
+	dev_set_drvdata(dev, sio);
+
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sio_shmem_test_reclaim, sio), 0);
+
+	/* 1. Failed runtime resume with clean halt frees shmem and RTKit on unbind. */
+	ctx->boot_ret = -ETIMEDOUT;
+	ctx->set_run_in_return = true;
+	sio->rtk = (struct apple_rtkit *)0x1;
+	WRITE_ONCE(sio->rpm_stopped, true);
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(dev, sio_release_rtkit, sio), 0);
+	KUNIT_ASSERT_EQ(test, sio_alloc_shmem(sio), 0);
+
+	KUNIT_EXPECT_EQ(test, sio_resume(dev), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->mbox_off_calls, 1U);
+	KUNIT_EXPECT_EQ(test, regs[REG_CPU_CONTROL / sizeof(u32)] & CPU_CONTROL_RUN, 0U);
+	KUNIT_EXPECT_FALSE(test, sio->rtk_shutdown_failed);
+
+	devres_release_group(dev, group);
+	KUNIT_EXPECT_NULL(test, sio->shmem);
+	KUNIT_EXPECT_EQ(test, ctx->rtk_free_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->rtk_retain_calls, 0U);
+
+	/* 2. Failed runtime resume with stuck CPU retains shmem and RTKit buffers. */
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->boot_ret = -ETIMEDOUT;
+	ctx->set_run_in_return = true;
+	ctx->halt_ret = -EBUSY;
+	sio->rtk = (struct apple_rtkit *)0x1;
+	sio->rtk_shutdown_failed = false;
+	WRITE_ONCE(sio->rpm_stopped, true);
+	kunit_activate_static_stub(test, sio_halt_cpu, sio_halt_test_stuck_halt_cpu);
+
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(dev, sio_release_rtkit, sio), 0);
+	KUNIT_ASSERT_EQ(test, sio_alloc_shmem(sio), 0);
+
+	KUNIT_EXPECT_EQ(test, sio_resume(dev), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->halt_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, sio->rtk_shutdown_failed);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rpm_stopped));
+
+	devres_release_group(dev, group);
+	KUNIT_EXPECT_NOT_NULL(test, sio->shmem);
+	KUNIT_EXPECT_NE(test, sio->shmem_iova, (dma_addr_t)0);
+	KUNIT_EXPECT_EQ(test, ctx->rtk_free_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->rtk_retain_calls, 1U);
+
+	/* 3. A subsequent clean runtime resume clears rtk_shutdown_failed. */
+	ctx->boot_ret = 0;
+	sio->rtk = (struct apple_rtkit *)0x1;
+	KUNIT_EXPECT_EQ(test, sio_resume(dev), 0);
+	KUNIT_EXPECT_FALSE(test, sio->rtk_shutdown_failed);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->rpm_stopped));
+}
+
 static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_boot_order_test),
 	KUNIT_CASE(sio_boot_optional_tables_test),
@@ -1114,6 +1344,8 @@ static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_runtime_suspend_gate_test),
 	KUNIT_CASE(sio_shmem_non_array_lifecycle_test),
 	KUNIT_CASE(sio_shmem_v9_arrays_and_hib_off_test),
+	KUNIT_CASE(sio_boot_cpu_fail_halt_and_retain_test),
+	KUNIT_CASE(sio_resume_fail_halt_and_retain_test),
 	{}
 };
 

@@ -601,6 +601,7 @@ struct ave_params {
 	u32 gop;
 	u32 rc_mode; /* AVE_RC_* */
 	u32 bitrate;
+	u32 bitrate_max; /* what the highest level allows */
 	u32 bitrate_peak; /* 0: default twice the average bit rate */
 	u32 limit_bytes; /* 0: no data-rate limit */
 	s32 min_qp;
@@ -947,6 +948,7 @@ struct ave_session *ave_sess_create(struct ave_ctx *ctx);
 void ave_sess_destroy(struct ave_ctx *ctx);
 void ave_sess_reap(struct ave_dev *ave);
 int ave_sess_free_slot(struct ave_session *sess);
+u32 ave_sess_frame_bitrate(struct ave_ctx *ctx);
 void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply);
 int ave_sess_input(struct ave_ctx *ctx, unsigned int slot,
 		   struct vb2_v4l2_buffer *src, dma_addr_t *y, dma_addr_t *uv);

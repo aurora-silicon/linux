@@ -334,6 +334,25 @@
 
 #include "hwmon-laptop.dtsi"
 #include "hwmon-fan.dtsi"
+
+#include "t8112-cpu-thermal.dtsi"
+
+/*
+ * Let the kernel's fan zone drive the fan from the die sensors. The guard
+ * watches the same keys as the SoC die zone and forces the fan to its maximum
+ * at that zone's passive limit.
+ */
+&smc_hwmon {
+	apple,fan-guard-keys = "Tg0f", "Tg0n", "Tg0r", "Te05",
+			       "Tp01", "Tp05", "Tp09", "Tp0D";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
+	fan-f0ac {
+		apple,fan-manual-control;
+	};
+};
+
 /*
  * SPI2 uses native chip select. The sensor power line is AP GPIO 178,
  * active high, and the data-ready line is AP GPIO 177. The data-ready edge

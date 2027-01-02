@@ -3853,6 +3853,346 @@ static void apple_jpeg_packed_yuv_grey_v4l2_fmt_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cap.pixelformat, (u32)V4L2_PIX_FMT_NV12);
 }
 
+static void apple_jpeg_custom_stride_layout_test(struct kunit *test)
+{
+	struct apple_jpeg_layout enc;
+	struct apple_jpeg_dec_layout dec;
+
+	/* Encoder planar YUV: align custom stride to 16 B, scale NV24 chroma x2. */
+	apple_jpeg_raw_layout_stride(642, 481, AJ_SUBSAMPLING_420, 769, &enc);
+	KUNIT_EXPECT_EQ(test, enc.bytesperline, 784U);
+	KUNIT_EXPECT_EQ(test, enc.chroma_stride, 784U);
+	KUNIT_EXPECT_EQ(test, enc.chroma_offset, 784U * 481U);
+	KUNIT_EXPECT_EQ(test, enc.sizeimage, 784U * (481U + 248U));
+
+	apple_jpeg_raw_layout_stride(640, 481, AJ_SUBSAMPLING_422, 1024, &enc);
+	KUNIT_EXPECT_EQ(test, enc.bytesperline, 1024U);
+	KUNIT_EXPECT_EQ(test, enc.chroma_stride, 1024U);
+	KUNIT_EXPECT_EQ(test, enc.chroma_offset, 1024U * 481U);
+	KUNIT_EXPECT_EQ(test, enc.sizeimage, 1024U * (481U + 488U));
+
+	apple_jpeg_raw_layout_stride(640, 480, AJ_SUBSAMPLING_444, 768, &enc);
+	KUNIT_EXPECT_EQ(test, enc.bytesperline, 768U);
+	KUNIT_EXPECT_EQ(test, enc.chroma_stride, 1536U);
+	KUNIT_EXPECT_EQ(test, enc.chroma_offset, 768U * 480U);
+	KUNIT_EXPECT_EQ(test, enc.sizeimage, 768U * 480U + 1536U * 480U);
+
+	apple_jpeg_raw_layout_stride(640, 481, AJ_SUBSAMPLING_GREY, 700, &enc);
+	KUNIT_EXPECT_EQ(test, enc.bytesperline, 704U);
+	KUNIT_EXPECT_EQ(test, enc.chroma_stride, 0U);
+	KUNIT_EXPECT_EQ(test, enc.sizeimage, 704U * 488U);
+
+	/* Encoder packed 4:2:2 (32 B align) and RGB32 (64 B align). */
+	apple_jpeg_yuv422_layout_stride(320, 241, 641, &enc);
+	KUNIT_EXPECT_EQ(test, enc.bytesperline, 672U);
+	KUNIT_EXPECT_EQ(test, enc.sizeimage, 672U * 248U);
+
+	apple_jpeg_rgb_layout_stride(320, 241, 1281, &enc);
+	KUNIT_EXPECT_EQ(test, enc.bytesperline, 1344U);
+	KUNIT_EXPECT_EQ(test, enc.sizeimage, 1344U * 256U);
+
+	/* Stride below minimum clamps up to minimum; U32_MAX saturates cleanly. */
+	apple_jpeg_raw_layout_stride(640, 480, AJ_SUBSAMPLING_420, 128, &enc);
+	KUNIT_EXPECT_EQ(test, enc.bytesperline, 640U);
+	apple_jpeg_raw_layout_stride(640, 480, AJ_SUBSAMPLING_420, U32_MAX, &enc);
+	KUNIT_EXPECT_EQ(test, enc.bytesperline, U32_MAX);
+	KUNIT_EXPECT_EQ(test, enc.sizeimage, U32_MAX);
+	apple_jpeg_rgb_layout_stride(640, 480, U32_MAX, &enc);
+	KUNIT_EXPECT_EQ(test, enc.bytesperline, U32_MAX);
+	KUNIT_EXPECT_EQ(test, enc.sizeimage, U32_MAX);
+	apple_jpeg_yuv422_layout_stride(640, 480, U32_MAX, &enc);
+	KUNIT_EXPECT_EQ(test, enc.bytesperline, U32_MAX);
+	KUNIT_EXPECT_EQ(test, enc.sizeimage, U32_MAX);
+
+	/* Decoder planar YUV with custom stride and 1/2, 1/8 downscaling. */
+	apple_jpeg_dec_layout_scaled_stride(1920, 1080, AJ_SUBSAMPLING_420,
+					    AJ_SUBSAMPLING_420, 1, 1024, &dec);
+	KUNIT_EXPECT_EQ(test, dec.coded_width, 960U);
+	KUNIT_EXPECT_EQ(test, dec.coded_height, 544U);
+	KUNIT_EXPECT_EQ(test, dec.bytesperline, 1024U);
+	KUNIT_EXPECT_EQ(test, dec.chroma_stride, 1024U);
+	KUNIT_EXPECT_EQ(test, dec.chroma_offset, 1024U * 544U);
+	KUNIT_EXPECT_EQ(test, dec.chroma_offset & 31U, 0U);
+	KUNIT_EXPECT_EQ(test, dec.sizeimage, 1024U * (544U + 272U));
+
+	/* 1/8 scale of odd-MCU 4:2:2 keeps even coded_height and 32 B chroma alignment. */
+	apple_jpeg_dec_layout_scaled_stride(640, 24, AJ_SUBSAMPLING_422,
+					    AJ_SUBSAMPLING_420, 3, 97, &dec);
+	KUNIT_EXPECT_EQ(test, dec.coded_width, 80U);
+	KUNIT_EXPECT_EQ(test, dec.coded_height, 4U);
+	KUNIT_EXPECT_EQ(test, dec.bytesperline, 112U);
+	KUNIT_EXPECT_EQ(test, dec.chroma_offset, 112U * 4U);
+	KUNIT_EXPECT_EQ(test, dec.chroma_offset & 31U, 0U);
+	KUNIT_EXPECT_EQ(test, dec.sizeimage, 112U * 6U);
+
+	apple_jpeg_dec_layout_scaled_stride(640, 480, AJ_SUBSAMPLING_444,
+					    AJ_SUBSAMPLING_444, 0, 768, &dec);
+	KUNIT_EXPECT_EQ(test, dec.bytesperline, 768U);
+	KUNIT_EXPECT_EQ(test, dec.chroma_stride, 1536U);
+	KUNIT_EXPECT_EQ(test, dec.chroma_offset, 768U * 480U);
+	KUNIT_EXPECT_EQ(test, dec.sizeimage, 768U * 480U + 1536U * 480U);
+
+	apple_jpeg_dec_layout_scaled_stride(320, 160, AJ_SUBSAMPLING_GREY,
+					    AJ_SUBSAMPLING_GREY, 0, 384, &dec);
+	KUNIT_EXPECT_EQ(test, dec.bytesperline, 384U);
+	KUNIT_EXPECT_EQ(test, dec.sizeimage, 384U * 160U);
+
+	apple_jpeg_dec_yuv422_layout_scaled_stride(320, 160, AJ_SUBSAMPLING_420,
+						   1, 353, &dec);
+	KUNIT_EXPECT_EQ(test, dec.bytesperline, 384U);
+	KUNIT_EXPECT_EQ(test, dec.sizeimage, 384U * 80U);
+
+	apple_jpeg_dec_rgb_layout_scaled_stride(320, 160, AJ_SUBSAMPLING_420,
+						1, 705, &dec);
+	KUNIT_EXPECT_EQ(test, dec.bytesperline, 768U);
+	KUNIT_EXPECT_EQ(test, dec.sizeimage, 768U * 80U);
+
+	apple_jpeg_dec_layout_scaled_stride(640, 480, AJ_SUBSAMPLING_420,
+					    AJ_SUBSAMPLING_420, 0, U32_MAX, &dec);
+	KUNIT_EXPECT_EQ(test, dec.bytesperline, U32_MAX);
+	KUNIT_EXPECT_EQ(test, dec.sizeimage, U32_MAX);
+	apple_jpeg_dec_rgb_layout_scaled_stride(640, 480, AJ_SUBSAMPLING_420,
+						0, U32_MAX, &dec);
+	KUNIT_EXPECT_EQ(test, dec.bytesperline, U32_MAX);
+	KUNIT_EXPECT_EQ(test, dec.sizeimage, U32_MAX);
+}
+
+static void apple_jpeg_custom_stride_job_test(struct kunit *test)
+{
+	const struct apple_jpeg_variant *variants[] = {
+		&apple_jpeg_t6000, &apple_jpeg_t8140, &apple_jpeg_t6050,
+	};
+	struct apple_jpeg_write *w = kunit_kcalloc(test, APPLE_JPEG_MAX_WRITES,
+						   sizeof(*w), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	for (unsigned int v = 0; v < ARRAY_SIZE(variants); v++) {
+		const struct apple_jpeg_variant *var = variants[v];
+		const struct apple_jpeg_reg_layout *l = var->layout;
+		u64 base = l->dma_addr_bits == 32 ? 0x100000 : 0x10000100000ULL;
+		u64 out = l->dma_addr_bits == 32 ? 0x1000000 : 0x10001000000ULL;
+		struct apple_jpeg_layout enc_l;
+		struct apple_jpeg_dec_layout dec_l;
+		struct apple_jpeg_job enc;
+		struct apple_jpeg_dec_job dec;
+		int n;
+
+		/* Strided NV24 encode: chroma_stride = 2 * luma_stride. */
+		apple_jpeg_raw_layout_stride(640, 480, AJ_SUBSAMPLING_444, 768, &enc_l);
+		enc = (struct apple_jpeg_job){
+			.width = 640,
+			.height = 480,
+			.subsampling = AJ_SUBSAMPLING_444,
+			.luma_stride = enc_l.bytesperline,
+			.chroma_stride = enc_l.chroma_stride,
+			.luma = base,
+			.chroma = base + enc_l.chroma_offset,
+			.input_end = base + enc_l.sizeimage - 1,
+			.output = out,
+			.output_size = 0x400000,
+			.quality = 80,
+		};
+		n = apple_jpeg_build_job(l, &enc, w, APPLE_JPEG_MAX_WRITES);
+		KUNIT_ASSERT_GT(test, n, 0);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_STRIDE), 768U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE1_STRIDE), 1536U);
+
+		/* Strided NV12 decode across legacy32, wide64, and T6050. */
+		apple_jpeg_dec_layout_scaled_stride(640, 480, AJ_SUBSAMPLING_420,
+						    AJ_SUBSAMPLING_420, 0, 1024, &dec_l);
+		dec = (struct apple_jpeg_dec_job){
+			.width = 640,
+			.height = 480,
+			.coded = AJ_SUBSAMPLING_420,
+			.out = AJ_SUBSAMPLING_420,
+			.input = base,
+			.input_size = 0x10000,
+			.luma = out,
+			.chroma = out + dec_l.chroma_offset,
+			.luma_stride = dec_l.bytesperline,
+			.chroma_stride = dec_l.chroma_stride,
+			.output_end = out + dec_l.sizeimage - 1,
+		};
+		n = apple_jpeg_build_decode(var, &dec, w, APPLE_JPEG_MAX_WRITES);
+		KUNIT_ASSERT_GT(test, n, 0);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_STRIDE), 1024U);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE1_STRIDE), 1024U);
+
+		if (!apple_jpeg_has_rgb(l))
+			continue;
+
+		/* Strided RGB32 encode and 1/2-scale decode on legacy32/wide64. */
+		apple_jpeg_rgb_layout_stride(640, 480, 3072, &enc_l);
+		enc = (struct apple_jpeg_job){
+			.width = 640,
+			.height = 480,
+			.subsampling = AJ_SUBSAMPLING_420,
+			.pixfmt = AJ_PIXFMT_ABGR32,
+			.luma_stride = enc_l.bytesperline,
+			.luma = base,
+			.chroma = base,
+			.input_end = base + enc_l.sizeimage - 1,
+			.output = out,
+			.output_size = 0x400000,
+			.quality = 80,
+		};
+		n = apple_jpeg_build_job(l, &enc, w, APPLE_JPEG_MAX_WRITES);
+		KUNIT_ASSERT_GT(test, n, 0);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_STRIDE), 3072U);
+
+		apple_jpeg_dec_rgb_layout_scaled_stride(640, 480, AJ_SUBSAMPLING_420,
+							1, 1536, &dec_l);
+		dec = (struct apple_jpeg_dec_job){
+			.width = 640,
+			.height = 480,
+			.coded = AJ_SUBSAMPLING_420,
+			.out = AJ_SUBSAMPLING_444,
+			.pixfmt = AJ_PIXFMT_RGBA32,
+			.scale_shift = 1,
+			.alpha = 0xff,
+			.input = base,
+			.input_size = 0x10000,
+			.luma = out,
+			.luma_stride = dec_l.bytesperline,
+			.output_end = out + dec_l.sizeimage - 1,
+		};
+		n = apple_jpeg_build_decode(var, &dec, w, APPLE_JPEG_MAX_WRITES);
+		KUNIT_ASSERT_GT(test, n, 0);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_PX_PLANE0_STRIDE), 1536U);
+	}
+}
+
+static void apple_jpeg_custom_stride_v4l2_fmt_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "apple-jpeg-stride-fmt");
+	struct apple_jpeg *jpeg;
+	struct apple_jpeg_ctx *dec_ctx;
+	struct v4l2_pix_format_mplane src, dst, cap, again;
+	struct apple_jpeg_dec_header hdr = {
+		.width = 1920,
+		.height = 1080,
+		.coded = AJ_SUBSAMPLING_420,
+	};
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	jpeg = aj_kunit_alloc_dev(dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg), 0);
+	aj_kunit_set_variant(jpeg, &apple_jpeg_t6000);
+
+	/* Encoder OUTPUT: honour custom 128 B / 256 B strides and stay idempotent. */
+	src = (struct v4l2_pix_format_mplane){
+		.width = 1280,
+		.height = 720,
+		.pixelformat = V4L2_PIX_FMT_NV12,
+		.plane_fmt[0].bytesperline = 1408,
+	};
+	aj_fill_raw(jpeg, &src);
+	KUNIT_EXPECT_EQ(test, src.plane_fmt[0].bytesperline, 1408U);
+	KUNIT_EXPECT_EQ(test, src.plane_fmt[0].sizeimage, 1408U * (720U + 360U));
+	again = src;
+	aj_fill_raw(jpeg, &again);
+	KUNIT_EXPECT_EQ(test, again.plane_fmt[0].bytesperline, 1408U);
+	KUNIT_EXPECT_EQ(test, again.plane_fmt[0].sizeimage, src.plane_fmt[0].sizeimage);
+
+	/* Coded JPEG CAPTURE keeps bytesperline == 0 regardless of raw stride. */
+	aj_kunit_fill_coded(jpeg, &dst, &src, 0);
+	KUNIT_EXPECT_EQ(test, dst.plane_fmt[0].bytesperline, 0U);
+
+	/* Encoder NV24 caps luma stride at 32768 so chroma_stride stays <= 65536. */
+	src = (struct v4l2_pix_format_mplane){
+		.width = 640,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_NV24,
+		.plane_fmt[0].bytesperline = U32_MAX,
+	};
+	aj_fill_raw(jpeg, &src);
+	KUNIT_EXPECT_EQ(test, src.plane_fmt[0].bytesperline, 32768U);
+	KUNIT_EXPECT_EQ(test, src.plane_fmt[0].sizeimage,
+			32768U * 480U + 65536U * 480U);
+
+	/* Encoder RGB32 rounds up to 64 B and clamps U32_MAX to 65536 without wrap. */
+	src = (struct v4l2_pix_format_mplane){
+		.width = 640,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_ABGR32,
+		.plane_fmt[0].bytesperline = 2561,
+	};
+	aj_fill_raw(jpeg, &src);
+	KUNIT_EXPECT_EQ(test, src.plane_fmt[0].bytesperline, 2624U);
+	KUNIT_EXPECT_EQ(test, src.plane_fmt[0].sizeimage, 2624U * 480U);
+
+	src.plane_fmt[0].bytesperline = U32_MAX;
+	aj_fill_raw(jpeg, &src);
+	KUNIT_EXPECT_EQ(test, src.plane_fmt[0].bytesperline, 65536U);
+	KUNIT_EXPECT_EQ(test, src.plane_fmt[0].sizeimage, 65536U * 480U);
+
+	/* Unsupported fourcc falls back to NV12 with tight default stride. */
+	src = (struct v4l2_pix_format_mplane){
+		.width = 640,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_RGB24,
+		.plane_fmt[0].bytesperline = 4096,
+	};
+	aj_fill_raw(jpeg, &src);
+	KUNIT_EXPECT_EQ(test, src.pixelformat, (u32)V4L2_PIX_FMT_NV12);
+	KUNIT_EXPECT_EQ(test, src.plane_fmt[0].bytesperline, 640U);
+
+	/* Decoder CAPTURE: custom stride with 1/2 scaling and DRC reset. */
+	dec_ctx = aj_kunit_alloc_dec_ctx(jpeg);
+	KUNIT_ASSERT_NOT_NULL(test, dec_ctx);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aj_test_free_dec_ctx_action, dec_ctx),
+			0);
+	aj_kunit_dec_take(dec_ctx, &hdr, &cap);
+	KUNIT_EXPECT_EQ(test, cap.plane_fmt[0].bytesperline, 1920U);
+
+	cap = (struct v4l2_pix_format_mplane){
+		.pixelformat = V4L2_PIX_FMT_ABGR32,
+		.width = 960,
+		.height = 540,
+		.plane_fmt[0].bytesperline = 4096,
+	};
+	KUNIT_ASSERT_EQ(test, aj_kunit_dec_s_fmt_cap(dec_ctx, &cap), 0);
+	KUNIT_EXPECT_EQ(test, cap.width, 960U);
+	KUNIT_EXPECT_EQ(test, cap.height, 544U);
+	KUNIT_EXPECT_EQ(test, cap.plane_fmt[0].bytesperline, 4096U);
+	KUNIT_EXPECT_EQ(test, cap.plane_fmt[0].sizeimage, 4096U * 544U);
+
+	again = cap;
+	KUNIT_ASSERT_EQ(test, aj_kunit_dec_try_fmt_cap(dec_ctx, &again), 0);
+	KUNIT_EXPECT_EQ(test, again.plane_fmt[0].bytesperline, 4096U);
+	KUNIT_EXPECT_EQ(test, again.plane_fmt[0].sizeimage, 4096U * 544U);
+
+	/* Decoder NV24 clamps U32_MAX to 32768; NV12 clamps U32_MAX to 65536. */
+	cap = (struct v4l2_pix_format_mplane){
+		.pixelformat = V4L2_PIX_FMT_NV24,
+		.width = 1920,
+		.height = 1080,
+		.plane_fmt[0].bytesperline = U32_MAX,
+	};
+	KUNIT_ASSERT_EQ(test, aj_kunit_dec_try_fmt_cap(dec_ctx, &cap), 0);
+	KUNIT_EXPECT_EQ(test, cap.plane_fmt[0].bytesperline, 32768U);
+	KUNIT_EXPECT_EQ(test, cap.plane_fmt[0].sizeimage,
+			32768U * 1088U + 65536U * 1088U);
+
+	/* New stream (DRC) resets CAPTURE stride to tight native default. */
+	hdr.width = 640;
+	hdr.height = 480;
+	aj_kunit_dec_take(dec_ctx, &hdr, &cap);
+	KUNIT_EXPECT_EQ(test, cap.pixelformat, (u32)V4L2_PIX_FMT_NV12);
+	KUNIT_EXPECT_EQ(test, cap.plane_fmt[0].bytesperline, 640U);
+	KUNIT_EXPECT_EQ(test, cap.plane_fmt[0].sizeimage, 640U * (480U + 240U));
+
+	/* T6050 supports custom stride on NV12/NV16/NV24 too. */
+	aj_kunit_set_variant(jpeg, &apple_jpeg_t6050);
+	aj_kunit_dec_take(dec_ctx, &hdr, &cap);
+	cap.plane_fmt[0].bytesperline = 768;
+	KUNIT_ASSERT_EQ(test, aj_kunit_dec_s_fmt_cap(dec_ctx, &cap), 0);
+	KUNIT_EXPECT_EQ(test, cap.plane_fmt[0].bytesperline, 768U);
+	KUNIT_EXPECT_EQ(test, cap.plane_fmt[0].sizeimage, 768U * (480U + 240U));
+}
+
 static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_hwrev_test),
 	KUNIT_CASE(apple_jpeg_layout_test),
@@ -3905,6 +4245,9 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_packed_yuv_encode_job_test),
 	KUNIT_CASE(apple_jpeg_packed_yuv_grey_decode_job_test),
 	KUNIT_CASE(apple_jpeg_packed_yuv_grey_v4l2_fmt_test),
+	KUNIT_CASE(apple_jpeg_custom_stride_layout_test),
+	KUNIT_CASE(apple_jpeg_custom_stride_job_test),
+	KUNIT_CASE(apple_jpeg_custom_stride_v4l2_fmt_test),
 	{ }
 };
 

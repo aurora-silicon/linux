@@ -76,6 +76,7 @@ static struct hdmi_retry_test *hdmi_retry_init(struct kunit *test)
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
 	dcp->hdmi_hpd = (struct gpio_desc *)1;
 	dcp->connector = t->con;
+	spin_lock_init(&dcp->mode_state.lock);
 	atomic_set(&dcp->hdmi_connect_retry_gen, 0);
 	INIT_DELAYED_WORK(&dcp->hdmi_connect_retry_wq,
 			  dcp_hdmi_connect_retry_work);
@@ -219,11 +220,42 @@ static void hdmi_retry_guards_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->hdmi_connect_retry_wq));
 }
 
+/*
+ * After a sleep the connector is still connected, as the unplug is held: retry
+ * unless the link came up on another way, such as the CRTC's power-on.
+ */
+static void hdmi_retry_held_unplug_test(struct kunit *test)
+{
+	struct hdmi_retry_test *t = hdmi_retry_init(test);
+	struct apple_dcp *dcp = t->dcp;
+
+	t->retry_rets[0] = 0;
+	t->retry_rets[1] = 0;
+	t->con->connected = true;
+	KUNIT_ASSERT_TRUE(test, dcp_mode_hold_unplug(&dcp->mode_state, &t->con->connected));
+
+	dcp_fixed_hdmi_reconnect(dcp, false);
+	hdmi_retry_run_pending(test, dcp);
+	KUNIT_EXPECT_EQ(test, t->retry_calls, 1U);
+
+	dcp_fixed_hdmi_reconnect(dcp, false);
+	dcp->dptxport[0].connected = true;
+	hdmi_retry_run_pending(test, dcp);
+	KUNIT_EXPECT_EQ(test, t->retry_calls, 1U);
+
+	/* Still marked connected only because its release was not answered. */
+	dcp->dptxport[0].release_timed_out = true;
+	dcp_fixed_hdmi_reconnect(dcp, false);
+	hdmi_retry_run_pending(test, dcp);
+	KUNIT_EXPECT_EQ(test, t->retry_calls, 2U);
+}
+
 static struct kunit_case hdmi_retry_cases[] = {
 	KUNIT_CASE(hdmi_retry_schedules_and_succeeds_test),
 	KUNIT_CASE(hdmi_retry_bounded_attempts_test),
 	KUNIT_CASE(hdmi_retry_cancel_and_stop_test),
 	KUNIT_CASE(hdmi_retry_guards_test),
+	KUNIT_CASE(hdmi_retry_held_unplug_test),
 	{}
 };
 

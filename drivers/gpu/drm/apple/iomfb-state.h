@@ -12,6 +12,17 @@ struct dcp_mode_state {
 	bool invalidated;
 	bool hotplug_pending;
 	bool connected_pending;
+	/*
+	 * The firmware unplugged an HDMI display that is still attached: its
+	 * connector stays connected until the firmware has the display plugged in
+	 * again, or the unplug is reported after all. dcp-hdmi.c decides that, with
+	 * its unplug_lock held. A display that is disconnected ends it, too.
+	 */
+	bool unplug_held;
+	/* The CRTC is on without a mode because of that, and gets it with the plug. */
+	bool awaits_plug;
+	/* The CRTC of an HDMI display is on. */
+	bool crtc_on;
 };
 
 enum dcp_hotplug_action {
@@ -27,8 +38,14 @@ static inline void dcp_mode_begin(struct dcp_mode_state *state)
 	spin_lock_irqsave(&state->lock, flags);
 	state->valid = false;
 	state->changing = true;
-	state->invalidated = false;
 	state->hotplug_pending = false;
+	/*
+	 * An unplug held since the caller looked (dcp_mode_await_plug()) counts
+	 * as one during the mode set: the mode does not become valid, and the
+	 * plug asks for it again.
+	 */
+	state->invalidated = state->unplug_held;
+	state->awaits_plug = state->unplug_held;
 	spin_unlock_irqrestore(&state->lock, flags);
 }
 
@@ -79,6 +96,117 @@ static inline unsigned int dcp_mode_withdraw(struct dcp_mode_state *state)
 	return action;
 }
 
+/*
+ * The driver itself finds the display gone: the connector shows it at once. A plug
+ * that waits for a mode set's end is older, and does not bring the display back.
+ */
+static inline void dcp_mode_disconnect(struct dcp_mode_state *state,
+				       bool *connector_connected)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&state->lock, flags);
+	state->valid = false;
+	state->invalidated = true;
+	state->connected_pending = false;
+	state->unplug_held = false;
+	state->awaits_plug = false;
+	WRITE_ONCE(*connector_connected, false);
+	spin_unlock_irqrestore(&state->lock, flags);
+}
+
+/*
+ * The firmware unplugged a display that is still attached. True: this is held.
+ * The mode is gone, but the connector stays connected.
+ * False: the connector does not show the display, so there is nothing to hold.
+ */
+static inline bool dcp_mode_hold_unplug(struct dcp_mode_state *state,
+					const bool *connector_connected)
+{
+	unsigned long flags;
+	bool held;
+
+	spin_lock_irqsave(&state->lock, flags);
+	held = *connector_connected &&
+	       (!state->hotplug_pending || state->connected_pending);
+	if (held) {
+		state->unplug_held = true;
+		state->valid = false;
+		state->invalidated = true;
+		/* A plug waiting for a mode set's end is older, and does not end this. */
+		state->hotplug_pending = false;
+		if (state->crtc_on)
+			state->awaits_plug = true;
+	}
+	spin_unlock_irqrestore(&state->lock, flags);
+	return held;
+}
+
+/*
+ * The firmware has the display plugged in again. Returns whether that ends a held
+ * unplug. The mode comes back with dcp_mode_hotplug().
+ */
+static inline bool dcp_mode_end_hold(struct dcp_mode_state *state)
+{
+	unsigned long flags;
+	bool held;
+
+	spin_lock_irqsave(&state->lock, flags);
+	held = state->unplug_held;
+	state->unplug_held = false;
+	spin_unlock_irqrestore(&state->lock, flags);
+	return held;
+}
+
+/*
+ * For the mode of a CRTC that is on: whether the firmware has no display plugged in,
+ * and would show nothing. The connector alone does not tell, as it stays connected over
+ * an unplug that is held. The plug then asks for the mode (dcp_mode_apply_hotplug()).
+ */
+static inline bool dcp_mode_await_plug(struct dcp_mode_state *state,
+				       const bool *connector_connected)
+{
+	unsigned long flags;
+	bool await;
+
+	spin_lock_irqsave(&state->lock, flags);
+	await = state->unplug_held || !*connector_connected;
+	if (state->unplug_held)
+		state->awaits_plug = true;
+	spin_unlock_irqrestore(&state->lock, flags);
+	return await;
+}
+
+/* A held unplug is over without a plug or a report. Returns whether there was one. */
+static inline bool dcp_mode_drop_hold(struct dcp_mode_state *state)
+{
+	unsigned long flags;
+	bool held;
+
+	spin_lock_irqsave(&state->lock, flags);
+	held = state->unplug_held;
+	state->unplug_held = false;
+	state->awaits_plug = false;
+	spin_unlock_irqrestore(&state->lock, flags);
+	return held;
+}
+
+/* The CRTC of an HDMI display is on or off from now on. Returns whether that is new. */
+static inline bool dcp_mode_set_crtc(struct dcp_mode_state *state, bool on)
+{
+	unsigned long flags;
+	bool changed;
+
+	spin_lock_irqsave(&state->lock, flags);
+	changed = state->crtc_on != on;
+	if (changed) {
+		state->crtc_on = on;
+		state->awaits_plug = false;
+	}
+	spin_unlock_irqrestore(&state->lock, flags);
+	return changed;
+}
+
 /* The caller holds state->lock. */
 static inline unsigned int
 dcp_mode_apply_hotplug(struct dcp_mode_state *state, bool connected,
@@ -95,6 +223,9 @@ dcp_mode_apply_hotplug(struct dcp_mode_state *state, bool connected,
 		state->valid = false;
 		action |= DCP_HOTPLUG_NOTIFY;
 	}
+	if (connected && state->awaits_plug)
+		action |= DCP_HOTPLUG_NOTIFY;
+	state->awaits_plug = false;
 	return action;
 }
 
@@ -106,6 +237,8 @@ dcp_mode_hotplug(struct dcp_mode_state *state, bool connected,
 	unsigned int action = DCP_HOTPLUG_NONE;
 
 	spin_lock_irqsave(&state->lock, flags);
+	/* The firmware has the display again, or its unplug is reported now. */
+	state->unplug_held = false;
 	if (state->changing) {
 		state->hotplug_pending = true;
 		state->connected_pending = connected;

@@ -430,6 +430,52 @@ static void afk_service_abort_waiters_rules_test(struct kunit *test)
 	bitmap_zero(service->cmd_map, MAX_PENDING_CMDS);
 }
 
+/* Only a command lost with an interface the firmware closed lets the sleep go on. */
+static void afk_service_sleep_idle_test(struct kunit *test)
+{
+	struct apple_epic_service *service = test->priv;
+	ktime_t closed = ms_to_ktime(1000);
+	ktime_t early = ktime_add_ms(closed, AFK_CLOSED_REPLY_MS - 1);
+	ktime_t late = ktime_add_ms(closed, AFK_CLOSED_REPLY_MS);
+	struct completion comp;
+	unsigned int lost = 0;
+
+	KUNIT_ASSERT_TRUE(test, afk_service_reinit(service, NULL, &reusable_ops, 7));
+	KUNIT_EXPECT_TRUE(test, afk_service_sleep_idle(service, late, &lost));
+	KUNIT_EXPECT_EQ(test, lost, 0U);
+
+	/* Timed out on an open interface, or on one only this side retired: held. */
+	set_bit(0, service->cmd_map);
+	service->cmds[0].free_on_ack = true;
+	KUNIT_EXPECT_FALSE(test, afk_service_sleep_idle(service, late, &lost));
+	afk_test_retire(service);
+	KUNIT_EXPECT_FALSE(test, afk_service_sleep_idle(service, late, &lost));
+
+	/* Closed by the firmware: held only while a late reply may still come. */
+	service->fw_closed = true;
+	service->fw_closed_at = closed;
+	KUNIT_EXPECT_FALSE(test, afk_service_sleep_idle(service, early, &lost));
+	KUNIT_EXPECT_EQ(test, lost, 0U);
+	KUNIT_EXPECT_TRUE(test, afk_service_sleep_idle(service, late, &lost));
+	KUNIT_EXPECT_EQ(test, lost, 1U);
+	/* The slot stays reserved for the late reply. */
+	KUNIT_EXPECT_TRUE(test, test_bit(0, service->cmd_map));
+	KUNIT_EXPECT_FALSE(test, afk_service_reinit(service, NULL, &reusable_ops, 8));
+
+	/* Somebody still waits for it, or its late reply frees nothing: held. */
+	init_completion(&comp);
+	service->cmds[0].completion = &comp;
+	KUNIT_EXPECT_FALSE(test, afk_service_sleep_idle(service, late, &lost));
+	service->cmds[0].completion = NULL;
+	service->cmds[0].free_on_ack = false;
+	KUNIT_EXPECT_FALSE(test, afk_service_sleep_idle(service, late, &lost));
+
+	/* A reused slot starts without the old close. */
+	clear_bit(0, service->cmd_map);
+	KUNIT_ASSERT_TRUE(test, afk_service_reinit(service, NULL, &reusable_ops, 8));
+	KUNIT_EXPECT_FALSE(test, service->fw_closed);
+}
+
 #if IS_ENABLED(CONFIG_DRM_APPLE)
 
 #define AFK_TEST_RBEP_GETBUF		0x89ULL
@@ -732,6 +778,7 @@ static struct kunit_case afk_service_cases[] = {
 	KUNIT_CASE(afk_service_singleton_reannounce_test),
 	KUNIT_CASE(afk_service_supersede_aborts_waiter_test),
 	KUNIT_CASE(afk_service_abort_waiters_rules_test),
+	KUNIT_CASE(afk_service_sleep_idle_test),
 	KUNIT_CASE(afk_service_reader_pin_test),
 	KUNIT_CASE(afk_service_pending_reply_test),
 	KUNIT_CASE(afk_service_completed_reader_test),

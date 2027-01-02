@@ -170,7 +170,7 @@ struct apple_nvme {
 	struct device *dev;
 	struct apple_nvme_m5_sleep m5;
 	struct kref ref;
-	/* Serializes the post-M4 controller disable with reset and teardown. */
+	/* Serializes controller disable with reset, recovery, and teardown. */
 	struct mutex disable_lock;
 	/* Protects reset_ready against RTKit crash callbacks. */
 	spinlock_t event_lock;
@@ -183,6 +183,7 @@ struct apple_nvme {
 	bool quarantined;
 	bool detached;
 	bool removing;
+	bool legacy_disabling;
 	bool abort_reset;
 	bool recover_to_live;
 	bool suspended;

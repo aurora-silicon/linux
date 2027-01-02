@@ -264,6 +264,8 @@ struct macsmc_hwmon_fans {
 	bool kernel_boost;
 	/* Optional GPU clamp target reduction (mC, lockless READ_ONCE/WRITE_ONCE). */
 	unsigned int gpu_target_offset_mc;
+	/* Desktop chassis, as reported by the root device tree node. */
+	bool desktop;
 	/* Profile ceiling on the thermal request only, in permille. */
 	unsigned int profile_limit;
 	/* MACSMC_FAN_RAMP_DOWN_MS; 0 lowers the fans at once. */
@@ -2997,15 +2999,18 @@ static void macsmc_hwmon_die_unregister(void *data)
  * passive trip nor a fan guard limit is configured. Guard-only boards use a
  * linear ramp to 1000 permille at the guard limit. Boards with die_hot_mc
  * headroom above the guard limit gently pre-spin Balanced from target - 15 C
- * (0 -> 150 permille at target - 10 C), cap normal Balanced speed at 600
- * permille (400 for Low Power) at target, and ramp overflow above target from
- * a slow 15 s rising average so brief boost spikes stay quiet. Neither GPU
+ * (0 -> 150 permille at target - 10 C). Normal limits are 400 permille for
+ * Low Power and 600 for Balanced, with overflow above target driven by a
+ * slow 15 s rising average. Desktop Balanced allows 800 permille for
+ * sustained combined loads at the start of the Low Power band, leaving the last
+ * 4 C before the passive trip for the fans to take effect. Neither GPU
  * requests nor the independent guard are subject to this limit.
  */
 #define MACSMC_FAN_BALANCED_LEAD_MC	10000
 #define MACSMC_FAN_BALANCED_PRESPIN_MC	15000
 #define MACSMC_FAN_BALANCED_PRESPIN_PM	150U
 #define MACSMC_FAN_BALANCED_CAP_PM	600U
+#define MACSMC_FAN_DESKTOP_CAP_PM	800U
 #define MACSMC_FAN_LOW_POWER_LEAD_MC	4000
 #define MACSMC_FAN_LOW_POWER_CAP_PM	400U
 #define MACSMC_FAN_OVERFLOW_MC		6000
@@ -3068,7 +3073,7 @@ static unsigned int macsmc_fan_profile_limit_with_slow(struct macsmc_hwmon *hwmo
 
 	switch (profile) {
 	case PLATFORM_PROFILE_BALANCED:
-		cap = MACSMC_FAN_BALANCED_CAP_PM;
+		cap = hwmon->fan.desktop ? MACSMC_FAN_DESKTOP_CAP_PM : MACSMC_FAN_BALANCED_CAP_PM;
 		if (temp <= target - MACSMC_FAN_BALANCED_PRESPIN_MC) {
 			limit = 0;
 		} else if (temp <= target - MACSMC_FAN_BALANCED_LEAD_MC) {
@@ -3076,11 +3081,14 @@ static unsigned int macsmc_fan_profile_limit_with_slow(struct macsmc_hwmon *hwmo
 			limit = over * MACSMC_FAN_BALANCED_PRESPIN_PM /
 				(MACSMC_FAN_BALANCED_PRESPIN_MC - MACSMC_FAN_BALANCED_LEAD_MC);
 		} else {
-			over = clamp_t(s64, (s64)temp - ((s64)target - MACSMC_FAN_BALANCED_LEAD_MC),
-				       0, MACSMC_FAN_BALANCED_LEAD_MC);
+			unsigned int span = MACSMC_FAN_BALANCED_LEAD_MC;
+
+			if (hwmon->fan.desktop)
+				span -= MACSMC_FAN_LOW_POWER_LEAD_MC;
+			over = min_t(s64, (s64)temp - (target - MACSMC_FAN_BALANCED_LEAD_MC),
+				     span);
 			limit = MACSMC_FAN_BALANCED_PRESPIN_PM +
-				over * (cap - MACSMC_FAN_BALANCED_PRESPIN_PM) /
-				MACSMC_FAN_BALANCED_LEAD_MC;
+				over * (cap - MACSMC_FAN_BALANCED_PRESPIN_PM) / span;
 		}
 		break;
 	case PLATFORM_PROFILE_LOW_POWER:
@@ -3180,7 +3188,7 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 	unsigned long now;
 	long hottest;
 	int profile = -ENODEV;
-	int raw, slow;
+	int raw, slow, ceiling_temp;
 	int ret;
 
 	if (hwmon->die_count) {
@@ -3216,9 +3224,23 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 	now = jiffies;
 	*temp = macsmc_fan_filter_temp(&hwmon->fan, raw, now);
 	slow = macsmc_fan_filter_slow_temp(&hwmon->fan, raw, now);
+	/*
+	 * The rise filter accepts a brief drop immediately. Reapplying its
+	 * startup delay while the fans are still coasting down can leave
+	 * them at minimum speed as the hotspot returns. In desktop Balanced
+	 * mode use the current sample for the ceiling during active cooling.
+	 * The trip state still follows the filtered reading.
+	 */
+	ceiling_temp = *temp;
+	if (profile == PLATFORM_PROFILE_BALANCED && hwmon->fan.desktop &&
+	    hwmon->fan.manual && macsmc_fan_active_cooling_state(hwmon) &&
+	    !macsmc_hwmon_fans_user_owned(hwmon) &&
+	    macsmc_hwmon_has_kernel_guard_headroom(hwmon))
+		ceiling_temp = raw;
+
 	/* The watch reapplies demand even when the trip state stays fixed. */
 	hwmon->fan.profile_limit =
-		macsmc_fan_profile_limit_with_slow(hwmon, profile, *temp, slow);
+		macsmc_fan_profile_limit_with_slow(hwmon, profile, ceiling_temp, slow);
 	hwmon->fan.temp_valid = true;
 	hwmon->fan.temp_poll_jiffies = now;
 	hwmon->fan.temp_poll_valid = true;
@@ -3525,6 +3547,61 @@ static int macsmc_hwmon_cpu_map_trip(struct thermal_trip *trip, void *data)
 	return 1;
 }
 
+static struct cpufreq_policy *macsmc_hwmon_cpu_policy_get(int cpu)
+{
+	struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+	int online;
+
+	if (policy)
+		return policy;
+
+	/*
+	 * cpufreq_cpu_get() skips offline CPUs; if a sibling in the same
+	 * cluster is online, take a reference through it so every cooling map
+	 * naming that cluster is still checked.
+	 */
+	for_each_online_cpu(online) {
+		policy = cpufreq_cpu_get(online);
+		if (!policy)
+			continue;
+		scoped_guard(cpufreq_policy_read, policy) {
+			if (cpumask_test_cpu(cpu, policy->related_cpus))
+				return policy;
+		}
+		cpufreq_cpu_put(policy);
+	}
+
+	return NULL;
+}
+
+static int macsmc_hwmon_check_cpu_map(struct thermal_zone_device *tz,
+				      struct device_node *trip_np,
+				      struct cpufreq_policy *policy,
+				      unsigned int *leader_cpu)
+{
+	struct macsmc_hwmon_cpu_map check = { .ret = -ENOENT };
+	struct thermal_cooling_device *cdev;
+
+	/*
+	 * Hold policy->rwsem while reading policy->cdev and inspecting its
+	 * thermal bindings so cpufreq_remove_dev() -> cpufreq_unregister_cooling()
+	 * cannot unregister and free cdev concurrently.
+	 * Lock order: cpu_hotplug_lock -> policy->rwsem -> tz->lock -> cdev->lock.
+	 */
+	guard(cpufreq_policy_read)(policy);
+	*leader_cpu = policy->cpu;
+	cdev = READ_ONCE(policy->cdev);
+	if (IS_ERR_OR_NULL(cdev))
+		return -EPROBE_DEFER;
+	if (!IS_ERR(tz) && trip_np) {
+		check.tz = tz;
+		check.trip_np = trip_np;
+		check.cdev = cdev;
+		for_each_thermal_trip(tz, macsmc_hwmon_cpu_map_trip, &check);
+	}
+	return check.ret;
+}
+
 /*
  * The clusters (by policy->cpu) that the CPU cooling maps of this device's
  * zones protect, in @ready, and those with a map that is not live, in
@@ -3536,13 +3613,16 @@ static int macsmc_hwmon_cpu_maps(struct macsmc_hwmon *hwmon, struct cpumask *rea
 {
 	struct device_node *zones __free(device_node) =
 		of_find_node_by_path("/thermal-zones");
+	cpumask_t deferred;
 	int ret = 0;
 
 	cpumask_clear(ready);
 	cpumask_clear(refused);
+	cpumask_clear(&deferred);
 	if (!zones)
 		return 0;
 
+	cpus_read_lock();
 	for_each_available_child_of_node_scoped(zones, zone) {
 		struct device_node *maps __free(device_node) = NULL;
 		struct thermal_zone_device *tz;
@@ -3568,32 +3648,34 @@ static int macsmc_hwmon_cpu_maps(struct macsmc_hwmon *hwmon, struct cpumask *rea
 
 			for (i = 0; !of_parse_phandle_with_args(map, "cooling-device",
 								 "#cooling-cells", i, &cooling); i++) {
-				struct macsmc_hwmon_cpu_map check = { .ret = -ENOENT };
 				struct cpufreq_policy *policy;
+				unsigned int leader_cpu;
 				int cpu = of_cpu_node_to_id(cooling.np);
+				int map_ret;
 
 				of_node_put(cooling.np);
 				if (cpu < 0)
 					continue;
-				policy = cpufreq_cpu_get(cpu);
-				if (!policy || !policy->cdev) {
-					if (policy)
-						cpufreq_cpu_put(policy);
+				policy = macsmc_hwmon_cpu_policy_get(cpu);
+				if (!policy) {
 					ret = -EPROBE_DEFER;
 					continue;
 				}
-				if (!IS_ERR(tz) && trip_np) {
-					check.tz = tz;
-					check.trip_np = trip_np;
-					check.cdev = policy->cdev;
-					for_each_thermal_trip(tz, macsmc_hwmon_cpu_map_trip, &check);
-				}
-				cpumask_set_cpu(policy->cpu, check.ret ? refused : ready);
+				map_ret = macsmc_hwmon_check_cpu_map(tz, trip_np, policy,
+								     &leader_cpu);
 				cpufreq_cpu_put(policy);
+				if (map_ret == -EPROBE_DEFER) {
+					cpumask_set_cpu(leader_cpu, &deferred);
+					ret = -EPROBE_DEFER;
+					continue;
+				}
+				cpumask_set_cpu(leader_cpu, map_ret ? refused : ready);
 			}
 		}
 	}
+	cpus_read_unlock();
 	cpumask_andnot(ready, ready, refused);
+	cpumask_andnot(ready, ready, &deferred);
 	return ret;
 }
 
@@ -3811,6 +3893,45 @@ static int macsmc_hwmon_keys_show(struct seq_file *m, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(macsmc_hwmon_keys);
 
+/*
+ * Report driver ownership without a fresh SMC transaction or advancing the
+ * ramp. Firmware may reclaim a fan, so compare with hwmon target and RPM.
+ */
+static int macsmc_hwmon_fan_policy_show(struct seq_file *m, void *unused)
+{
+	struct macsmc_hwmon *hwmon = m->private;
+	struct macsmc_hwmon_fans *fans = &hwmon->fan;
+	unsigned int i;
+
+	guard(mutex)(&fans->lock);
+	seq_printf(m, "state=%lu profile_limit_permille=%u thermal_permille=%u ",
+		   macsmc_fan_active_cooling_state(hwmon), fans->profile_limit,
+		   macsmc_fan_thermal_demand(hwmon));
+	seq_printf(m, "guard_hot=%d kernel_boost=%d stopped=%d\n",
+		   fans->guard_hot, fans->kernel_boost, fans->stopped);
+	for (i = 0; i < fans->count; i++) {
+		const struct macsmc_hwmon_fan *fan = &fans->fans[i];
+		const char *owner;
+
+		if (fan->release_pending)
+			owner = "releasing";
+		else if (fan->guard_held)
+			owner = "guard";
+		else if (fan->kernel)
+			owner = "kernel";
+		else if (fan->manual)
+			owner = "userspace";
+		else
+			owner = "smc";
+
+		seq_printf(m, "fan%u owner=%s wanted_permille=%u gpu_permille=%u floor_rpm=%ld\n",
+			   i + 1, owner, macsmc_hwmon_fan_wanted(hwmon, fan),
+			   fan->gpu_permille, fan->kernel ? fan->smc_floor : 0L);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(macsmc_hwmon_fan_policy);
+
 static void macsmc_hwmon_debugfs_remove(void *data)
 {
 	debugfs_remove_recursive(data);
@@ -3824,6 +3945,9 @@ static void macsmc_hwmon_debugfs_init(struct macsmc_hwmon *hwmon)
 	if (IS_ERR(dir))
 		return;
 	debugfs_create_file("keys", 0400, dir, hwmon, &macsmc_hwmon_keys_fops);
+	if (hwmon->fan.count)
+		debugfs_create_file("fan_policy", 0400, dir, hwmon,
+				    &macsmc_hwmon_fan_policy_fops);
 	devm_add_action_or_reset(hwmon->dev, macsmc_hwmon_debugfs_remove, dir);
 }
 
@@ -4079,6 +4203,7 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	hwmon->fan.ramp_ms = MACSMC_FAN_RAMP_DOWN_MS;
+	hwmon->fan.desktop = of_property_match_string(of_root, "chassis-type", "desktop") >= 0;
 	INIT_DELAYED_WORK(&hwmon->fan.watch, macsmc_hwmon_fans_watch);
 
 	ret = devm_mutex_init(&pdev->dev, &hwmon->die_lock);

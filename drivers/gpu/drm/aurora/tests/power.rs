@@ -420,7 +420,7 @@ mod suite {
     #[test]
     fn test_agx_stats_telemetry() {
         use crate::fw::{
-            AgxStats, PSTATE_GATED, PSTATE_VALID, STATS_STALE, STATS_UNAVAILABLE,
+            state_frequency, AgxStats, PSTATE_GATED, PSTATE_VALID, STATS_STALE, STATS_UNAVAILABLE,
             STATS_UNSUPPORTED, STATS_UTIL_MAX_AGE_NS_8MS, STATS_UTIL_PERIOD_TICKS_8MS,
             STATS_VALID,
         };
@@ -481,6 +481,10 @@ mod suite {
 
         let table = &[0, 310, 680, 0];
         let mut classic = AgxStats::new(true, STATS_UTIL_PERIOD_TICKS_8MS, STATS_UTIL_MAX_AGE_NS_8MS);
+        /* fdinfo prints the clock of the same view. */
+        let clock = |st: &AgxStats, live| state_frequency(table, st.classic_view(table, live));
+        eqs!(clock(&classic, 2) => Some((Some(680_000_000), 680_000_000)));
+        eqs!(clock(&classic, 3) => Some((None, 680_000_000)));
         let live = classic.classic_snapshot(0, table, 2, Some(1));
         eqs!(live.pstate_status => STATS_VALID, live.pstate => 2);
         eqs!(live.achieved_frequency_hz => 680_000_000);
@@ -497,8 +501,24 @@ mod suite {
         classic.invalidate();
         let _ = classic.pstate_epoch.note_record(0, [0x1b, 1, 0, 1], 2);
         eqs!(classic.classic_snapshot(0, table, 2, None).pstate => 1);
+        eqs!(clock(&classic, 2) => Some((Some(310_000_000), 680_000_000)));
         let _ = classic.pstate_epoch.note_record(0, [0x1b, 2, 0, 2], 2);
         eqs!(classic.classic_snapshot(0, table, 2, None).pstate_status => STATS_UNAVAILABLE);
+        eqs!(clock(&classic, 2) => Some((None, 680_000_000)));
+
+        let _ = classic.pstate_epoch.end_epoch(true);
+        eqs!(clock(&classic, 0) => Some((Some(0), 680_000_000)));
+        /* Gated: neither a stale live sample nor a late report brings the clock back. */
+        eqs!(clock(&classic, 2) => Some((Some(0), 680_000_000)));
+        classic.gate();
+        eqs!(clock(&classic, 2) => Some((Some(0), 680_000_000)));
+        let _ = classic.pstate_epoch.note_record(0, [0x1b, 2, 0, 2], 2);
+        eqs!(clock(&classic, 2) => Some((Some(0), 680_000_000)));
+        eqs!(classic.classic_snapshot(0, table, 2, None).achieved_frequency_hz => 0);
+        let _ = classic.pstate_epoch.end_epoch(false);
+        classic.invalidate();
+        /* Powered up again: no report yet, so the live state counts. */
+        eqs!(clock(&classic, 2) => Some((Some(680_000_000), 680_000_000)));
 
         /* Window expiry marks utilisation stale while powered. */
         let stale = st.snapshot(200_000_000, pv, mhz);
@@ -2794,6 +2814,47 @@ mod suite {
             step(max, 7_875, LowPower, false, 9) => Some(7_750),
             step(7_750, 2_250, LowPower, false, 10) => Some(2_250),
         );
+    }
+
+    #[test]
+    fn test_m5_thermal_feedback_loss() {
+        use fw::{M5PowerProfile::{Balanced, LowPower, Performance}, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const TARGET: Option<i32> = Some(100_000);
+        const MAX: u32 = 345_262;
+
+        // Lose just the temperature, or the whole provider including the passive trip.
+        for missing in [TARGET, None] {
+            let mut st = M5ThermalState::new();
+            let mut step = |trip, temp, live, cap, profile, idle, tick: u64| {
+                st.step(trip, live, MAX, 80_000, false, cap, profile, temp, true, idle, tick * T).0
+            };
+            let hot = ok!(step(TARGET, Some(105_000), MAX, 0, Balanced, false, 1));
+            checks!(hot > 10_000 && hot < MAX);
+            eqs!(
+                // One miss holds the hot budget. Sustained loss applies the PI floor
+                // and reasserts it if firmware rewrites the live word.
+                step(missing, None, hot, 0, Balanced, false, 2) => None,
+                step(missing, None, hot, 0, Balanced, false, 3) => Some(10_000),
+                step(missing, None, MAX, 0, Balanced, false, 4) => Some(10_000),
+                // A tighter CLPC cap takes effect immediately and stays until a good sample.
+                step(missing, None, 10_000, 7_500, LowPower, false, 5) => Some(7_500),
+                step(missing, None, 7_500, 0, Performance, false, 6) => None,
+            );
+            let recovered = ok!(step(TARGET, Some(98_000), 7_500, 0, Performance, false, 7));
+            checks!(recovered > 10_000 && recovered < MAX);
+            eqs!(
+                step(missing, None, recovered, 0, Performance, false, 8) => None,
+                step(TARGET, Some(60_000), recovered, 0, Performance, false, 9) => Some(MAX),
+                // A cold die can heat up during a prolonged outage. Idle still releases.
+                step(missing, None, MAX, 0, Performance, false, 10) => None,
+                step(missing, None, MAX, 0, Performance, false, 11) => Some(10_000),
+                step(None, None, 10_000, 0, Performance, true, 12) => Some(MAX),
+                step(None, None, MAX, 0, Performance, false, 13) => None,
+                step(None, None, MAX, 0, Performance, false, 14) => Some(10_000),
+            );
+        }
     }
 
     #[test]

@@ -254,8 +254,12 @@ static const struct apple_cio_hw apple_cio_t8152_hw = {
 
 /*
  * T8142 has a Type 7 router with an MxWrap CPU already running after CIO
- * reset. Hand LSTX to firmware only after RTKit is ready. DP IN is not yet
- * qualified; the connector's DisplayPort alternate mode is independent.
+ * reset. Hand LSTX to firmware only after RTKit is ready. As on T6040,
+ * two DP IN adapters share one ATC PHY and its AUSPLL. Use the same
+ * notification and shared-rate policy, leaving an unused adapter idle.
+ * Its firmware runs the host router's TMU as well: without host_tmu a DP
+ * OUT adapter behind the port receives the stream but has no time base to
+ * play it out with, and the display stays dark.
  */
 static const struct apple_cio_hw apple_cio_t8142_hw = {
 	.mxwrap = true,
@@ -268,7 +272,8 @@ static const struct apple_cio_hw apple_cio_t8142_hw = {
 	.sleep_removes_domains = true,
 	.restart_on_wake = true,
 	.phy_shared_with_dwc3 = true,
-	.dp = &apple_dpin_disabled,
+	.host_tmu = true,
+	.dp = &apple_dpin_m4,
 };
 
 /*
