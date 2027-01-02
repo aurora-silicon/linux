@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+
+/ {
+	model = "example /*";
+	compatible = "example,board";
+	description = "not a reference: &unused";
+
+	// unused: comment, not a definition
+	unused: device {
+		description = "*/";
+	};
+};

@@ -281,17 +281,14 @@ def parse_property_name(dl):
 
 
 def collect_labels_and_refs(text):
-    """Return (defined_labels, referenced_labels) found anywhere outside
-    /* */ comments and string literals. Labels named fake_intc* (injected
-    by dt-extract-example) are skipped."""
-    # Strip block comments first so labels inside them don't count
-    stripped = re.sub(r'/\*.*?\*/', '', text, flags=re.DOTALL)
-    # Strip line comments
-    stripped = re.sub(r'//[^\n]*', '', stripped)
-    # Strip string literals so words inside quotes (e.g. "Error: foo")
-    # are not picked up as label definitions or &-references.
-    stripped = re.sub(r'"(?:[^"\\]|\\.)*"', '""', stripped)
-    defined = set()
+    """Return (label definition offsets, referenced labels) found outside
+    comments and string literals. Skip fake_intc* (dt-extract-example)."""
+    # Recognize each string or comment as a token before considering the
+    # next. A comment delimiter in a string (or quote in a comment) must
+    # not hide subsequent DTS code. Keep offsets for diagnostics.
+    stripped = re.sub(r'"(?:[^"\\]|\\.)*"|/\*.*?\*/|//[^\n]*',
+                      lambda m: re.sub(r'[^\n]', ' ', m.group()), text, flags=re.DOTALL)
+    defined = {}
     referenced = set()
     # A label precedes a node header; the next non-space token may start
     # with a letter (foo, &ref), a digit (1wire), or '/' (root node).
@@ -300,11 +297,10 @@ def collect_labels_and_refs(text):
             stripped):
         name = m.group(1)
         if not name.startswith('fake_intc'):
-            defined.add(name)
+            defined.setdefault(name, m.start(1))
     for m in re.finditer(r'&([a-zA-Z_][a-zA-Z0-9_]*)', stripped):
         referenced.add(m.group(1))
     return defined, referenced
-
 
 # ---------------------------------------------------------------------------
 # Rule registry
@@ -1022,13 +1018,9 @@ def check_unit_address_format(ctx):
 def check_unused_labels(ctx):
     """Labels defined but never referenced are clutter."""
     defined, referenced = collect_labels_and_refs(ctx.text)
-    for label in sorted(defined - referenced):
-        # Find the line where this label is defined for line-number
-        # reporting.
-        m = re.search(r'(?m)^.*\b' + re.escape(label) + r'\s*:', ctx.text)
-        lineno = ctx.text[:m.start()].count('\n') + 1 if m else 1
+    for label in sorted(defined.keys() - referenced):
+        lineno = ctx.text[:defined[label]].count('\n') + 1
         yield (lineno, 'label %r defined but never &-referenced' % label)
-
 
 def check_value_whitespace(ctx):
     """A <...> cell list must have no whitespace directly after '<'

@@ -1,0 +1,2 @@
+# mode=stricter
+bad/dts-unused-label-in-strings.dts:10: [unused-labels-dts] label 'unused' defined but never &-referenced
