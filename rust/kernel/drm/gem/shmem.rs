@@ -2239,62 +2239,60 @@ mod tests {
         const IOCTLS: &'static [drm::ioctl::DrmIoctlDescriptor] = &[];
     }
 
-    #[test]
-    fn dumb_create_requires_opt_in_and_core_args() -> Result {
+    fn assert_dumb_and_core_hooks<D, O>(
+        name: &'static CStr,
+        expect_core: bool,
+        expect_dumb: bool,
+    ) -> Result
+    where
+        D: drm::Driver<Data = KunitData, Object = Object<O>>,
+        D: drm::Driver<ParentDevice<Bound> = faux::Device<Bound>>,
+        O: gem::DriverObject<Driver = D>,
+    {
         use driver::AllocImpl as _;
 
+        assert_eq!(
+            Object::<O>::ALLOC_OPS.gem_create_object.is_some(),
+            expect_core
+        );
+        assert_eq!(
+            Object::<O>::ALLOC_OPS.gem_prime_import_sg_table.is_some(),
+            expect_core
+        );
+        assert_eq!(Object::<O>::ALLOC_OPS.dumb_create.is_some(), expect_dumb);
+
+        let reg = faux::Registration::new(name, None)?;
+        let drm = UnregisteredDevice::<D>::new(reg.as_ref(), try_pin_init!(KunitData {}))?;
+        // SAFETY: `drm` is live and `driver` points to the static `drm_driver` vtable.
+        let drv = unsafe { &*(*drm.as_raw()).driver };
+        assert_eq!(drv.gem_create_object.is_some(), expect_core);
+        assert_eq!(drv.gem_prime_import_sg_table.is_some(), expect_core);
+        assert_eq!(drv.dumb_create.is_some(), expect_dumb);
+
+        Ok(())
+    }
+
+    #[test]
+    fn dumb_create_requires_opt_in_and_core_args() -> Result {
         // Neither `core_object_args` nor `HAS_DUMB_BUFFERS`: no core-allocated paths.
-        assert!(Object::<KunitObject>::ALLOC_OPS.gem_create_object.is_none());
-        assert!(Object::<KunitObject>::ALLOC_OPS
-            .gem_prime_import_sg_table
-            .is_none());
-        assert!(Object::<KunitObject>::ALLOC_OPS.dumb_create.is_none());
+        assert_dumb_and_core_hooks::<KunitDriver, KunitObject>(c"NoCoreKunit", false, false)?;
 
         // `core_object_args` only (render-only drivers): PRIME import works, dumb buffers stay off.
-        assert!(Object::<CoreArgsObject>::ALLOC_OPS
-            .gem_create_object
-            .is_some());
-        assert!(Object::<CoreArgsObject>::ALLOC_OPS
-            .gem_prime_import_sg_table
-            .is_some());
-        assert!(Object::<CoreArgsObject>::ALLOC_OPS.dumb_create.is_none());
-
-        let reg = faux::Registration::new(c"CoreArgsKunit", None)?;
-        let drm =
-            UnregisteredDevice::<CoreArgsDriver>::new(reg.as_ref(), try_pin_init!(KunitData {}))?;
-        // SAFETY: `drm` is live and `driver` points to the static `drm_driver` vtable.
-        let core_drv = unsafe { &*(*drm.as_raw()).driver };
-        assert!(core_drv.gem_create_object.is_some());
-        assert!(core_drv.gem_prime_import_sg_table.is_some());
-        assert!(core_drv.dumb_create.is_none());
-        drop(drm);
-        drop(reg);
+        assert_dumb_and_core_hooks::<CoreArgsDriver, CoreArgsObject>(
+            c"CoreArgsKunit",
+            true,
+            false,
+        )?;
 
         // Explicit `HAS_DUMB_BUFFERS` with `core_object_args`: dumb buffers are exposed.
-        assert!(Object::<DumbObject>::ALLOC_OPS.gem_create_object.is_some());
-        assert!(Object::<DumbObject>::ALLOC_OPS
-            .gem_prime_import_sg_table
-            .is_some());
-        assert!(Object::<DumbObject>::ALLOC_OPS.dumb_create.is_some());
-
-        let reg = faux::Registration::new(c"DumbKunit", None)?;
-        let drm = UnregisteredDevice::<DumbDriver>::new(reg.as_ref(), try_pin_init!(KunitData {}))?;
-        // SAFETY: `drm` is live and `driver` points to the static `drm_driver` vtable.
-        let dumb_drv = unsafe { &*(*drm.as_raw()).driver };
-        assert!(dumb_drv.dumb_create.is_some());
-        drop(drm);
-        drop(reg);
+        assert_dumb_and_core_hooks::<DumbDriver, DumbObject>(c"DumbKunit", true, true)?;
 
         // `HAS_DUMB_BUFFERS` without `core_object_args`: still disabled to avoid bare objects.
-        assert!(Object::<DumbNoCoreArgsObject>::ALLOC_OPS
-            .gem_create_object
-            .is_none());
-        assert!(Object::<DumbNoCoreArgsObject>::ALLOC_OPS
-            .gem_prime_import_sg_table
-            .is_none());
-        assert!(Object::<DumbNoCoreArgsObject>::ALLOC_OPS
-            .dumb_create
-            .is_none());
+        assert_dumb_and_core_hooks::<DumbNoCoreArgsDriver, DumbNoCoreArgsObject>(
+            c"DumbNoCoreKunit",
+            false,
+            false,
+        )?;
 
         Ok(())
     }

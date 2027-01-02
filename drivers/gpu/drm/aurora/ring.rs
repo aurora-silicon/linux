@@ -23,14 +23,17 @@ const SAMPLER_BYTES: u64 = 8;
 const ZLS_PAGE_BYTES: u64 = 0x4000;
 const ZLS_LINE_BYTES: u64 = 0x80;
 
-/// Checks that `QUEUE_CREATE.usc_exec_base` places its 4 GiB USC shader execution window
-/// `[base, base + 2^32)` strictly within `[spec.vm_start, spec.vm_end)`.
+/// Size of one queue's 32-bit-offset USC shader execution window (4 GiB).
+const USC_WINDOW_SIZE: u64 = 1u64 << 32;
+
+/// Checks that `QUEUE_CREATE.usc_exec_base` is 4 GiB aligned and places its 4 GiB USC shader
+/// execution window `[base, base + 2^32)` strictly within `[spec.vm_start, spec.vm_end)`.
 #[inline]
 pub(crate) const fn valid_usc_exec_base(spec: &crate::chip::ChipSpec, base: u64) -> bool {
-    if base < spec.vm_start {
+    if (base & (USC_WINDOW_SIZE - 1)) != 0 || base < spec.vm_start || base >= spec.vm_end {
         return false;
     }
-    match base.checked_add(1u64 << 32) {
+    match base.checked_add(USC_WINDOW_SIZE) {
         Some(end) => end <= spec.vm_end,
         None => false,
     }
@@ -324,9 +327,14 @@ impl RenderLimits {
         if t.pool < self.vm_start || end > self.vm_end {
             return Err(EINVAL);
         }
-        let code = t.default_program & 0x0000_ffff_ffff_ffff;
-        if code != 0 && !self.va_in_user_range(code) {
-            return Err(EINVAL);
+        if t.default_program != 0 {
+            let code = t.default_program & 0x0000_ffff_ffff_ffff;
+            if (t.default_program & (1u64 << 63)) != 0
+                || code < self.vm_start
+                || code.checked_add(64).is_none_or(|e| e > self.vm_end)
+            {
+                return Err(EINVAL);
+            }
         }
         Ok(())
     }
@@ -698,6 +706,8 @@ fn decode_attachments(
     pay_off: usize,
     pay_len: usize,
     count: u16,
+    vm_start: u64,
+    vm_end: u64,
 ) -> Result<Attachments> {
     let count = usize::from(count);
     if count == 0 || count > MAX_ATTACHMENTS || pay_len != count * ATTACHMENT_SIZE {
@@ -711,7 +721,7 @@ fn decode_attachments(
         let a: uapi::drm_aurora_attachment =
             read_pod(pkt, pay_off + i * ATTACHMENT_SIZE).ok_or(EINVAL)?;
         let end = a.pointer.checked_add(a.size).ok_or(EINVAL)?;
-        if a.pad != 0 || a.flags != 0 || a.size == 0 {
+        if a.pad != 0 || a.flags != 0 || a.size == 0 || a.pointer < vm_start || end > vm_end {
             return Err(EINVAL);
         }
         *range = (a.pointer, end);
@@ -969,13 +979,11 @@ pub(crate) fn decode_packet_into(
                 if is_compute && usize::from(sub.count) > crate::cmd::G17P_MCACHE_MAX_RANGES {
                     return Err(EINVAL);
                 }
-                out.attachments = decode_attachments(pkt, pay_off, pay_len, sub.count)?;
-                let hw_forwarded = is_compute || limits.classic;
-                for &(start, end) in &out.attachments.ranges[..out.attachments.count] {
-                    if end > limits.vm_end || (hw_forwarded && start < limits.vm_start) {
-                        return Err(EINVAL);
-                    }
-                    if is_compute {
+                out.attachments = decode_attachments(
+                    pkt, pay_off, pay_len, sub.count, limits.vm_start, limits.vm_end,
+                )?;
+                if is_compute {
+                    for &(start, end) in &out.attachments.ranges[..out.attachments.count] {
                         let sl = start / 0x80;
                         let el = end.div_ceil(0x80);
                         if el >= (1u64 << 41) || el - sl > u64::from(u32::MAX) {
