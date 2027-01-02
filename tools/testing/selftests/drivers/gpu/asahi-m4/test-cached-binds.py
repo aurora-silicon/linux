@@ -43,6 +43,7 @@ parts = {
     'new_state': item(life, 'new_mutex!(State {').split('new_mutex!(')[1],
     'closed_object': item(life, 'struct ClosedObject {'),
     'lifetime': fns(life, 'vm_status_clean', 'vm_status_healthy', 'can_fast_release_last_job',
+                    'purge_in_flight', 'wait_no_purge', 'wait_for_commits',
                     'drop_mappings_already_drained', 'wait_and_claim_close_drain',
                     'finish_unmap_user_ranges', 'hold', 'release_idle_holds'),
     'job_guard': item(life, 'pub(crate) struct VmJobGuard {'),

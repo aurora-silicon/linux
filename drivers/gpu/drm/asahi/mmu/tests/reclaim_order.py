@@ -48,6 +48,26 @@ def main():
     for name in ("unmap_gpuva", "sm_step_remap"):
         source = mmu[mmu.index("fn " + name):].split("\n    }", 1)[0]
         assert source.index(".unmap_pages(") < source.index("self.invalidate_or_defer("), name
+    # Advised-page purge must claim the busy residency gate and a non-blocking
+    # lifetime mapping commit before mutating PTEs, so it never races with
+    # restore_idle_pages(), close_idle_reclaim(), or fault quarantine.
+    purge = body(residency, "purge_advised_pages")
+    purge_positions = [purge.index("Gate::try_purge(gate)"),
+                       purge.index("self.gpuvm.try_lock_private()"),
+                       purge.index("VmLifetime::try_purge_commit"),
+                       purge.index("for_each_private_bo")]
+    assert purge_positions == sorted(purge_positions), "purge_advised_pages"
+    assert "note_evicted(" not in purge, "purge_advised_pages"
+    assert purge.count("purge.mark_changed()") >= 3, "purge_advised_pages"
+    # Dropping a purge commit runs under fs_reclaim; it must release through
+    # the leaf purge_state mutex rather than blocking on VmLifetime::state.
+    lifetime = (directory / "lifetime.rs").read_text()
+    try_purge = body(lifetime, "try_purge_commit")
+    assert "-> Option<PurgeCommit>" in try_purge, "try_purge_commit"
+    assert ".state.lock(" not in try_purge, "try_purge_commit"
+    purge_drop = lifetime[lifetime.index("impl Drop for PurgeCommit"):].split("\n}\n", 1)[0]
+    assert ".state.lock(" not in purge_drop, "Drop for PurgeCommit"
+    assert ".purge_state.lock()" in purge_drop, "Drop for PurgeCommit"
     # Restore must flush published contexts (including legacy handoff roots),
     # failed legacy work must latch disable_reclaim, and legacy submit must
     # restore before tracking queued_jobs via track_queued_job().
