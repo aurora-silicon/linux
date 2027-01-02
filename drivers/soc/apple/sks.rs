@@ -67,6 +67,18 @@ enum SksRxAction {
 }
 
 impl SksProbe {
+    fn arm(&mut self, selector: u8, seq: u8) {
+        self.expected = Some(SksExpect { selector, seq });
+        self.reply = None;
+        self.set_aside = 0;
+    }
+
+    fn disarm(&mut self) {
+        self.expected = None;
+        self.reply = None;
+        self.set_aside = 0;
+    }
+
     fn take_abandoned(&mut self, selector: u8, seq: u8) -> Option<Abandoned> {
         self.abandoned.iter_mut().find_map(|slot| {
             let a = (*slot)?;
@@ -82,14 +94,28 @@ impl SksProbe {
         wedged: &Atomic<u32>,
         zero_buffers: impl FnOnce(),
     ) -> SksRxAction {
-        if self.active {
-            if self.captured.len() < SKS_MAX_CAPTURE {
-                let _ = self.captured.push(msg, GFP_KERNEL);
+        let r = crate::sks::decode_sks(&msg);
+
+        if let Some(exp) = self.expected {
+            if r.selector == exp.selector && r.seq == exp.seq {
+                if self.reply.is_none() {
+                    self.reply = Some(msg);
+                }
+                return SksRxAction::Wake;
             }
-            return SksRxAction::Wake;
+            if let Some(abandoned) = self.take_abandoned(r.selector, r.seq) {
+                return SksRxAction::LateAnswer {
+                    abandoned,
+                    lifted: false,
+                };
+            }
+            self.set_aside = self.set_aside.saturating_add(1);
+            if self.set_aside >= SKS_MAX_SET_ASIDE {
+                return SksRxAction::Wake;
+            }
+            return SksRxAction::Ignored;
         }
 
-        let r = crate::sks::decode_sks(&msg);
         let Some(abandoned) = self.take_abandoned(r.selector, r.seq) else {
             return SksRxAction::Ignored;
         };
@@ -106,19 +132,15 @@ impl SksProbe {
 
     fn disarm_or_abandon(
         &mut self,
-        examined: usize,
         sent: &SksReply,
         label: &'static CStr,
         waited_ms: u64,
         condemn: bool,
         wedged: &Atomic<u32>,
     ) -> Option<Message> {
-        self.active = false;
-        let leftover = core::mem::take(&mut self.captured);
-        if let Some(m) = leftover.iter().skip(examined).copied().find(|m| {
-            let d = crate::sks::decode_sks(m);
-            d.seq == sent.seq && d.selector == sent.selector
-        }) {
+        self.expected = None;
+        self.set_aside = 0;
+        if let Some(m) = self.reply.take() {
             return Some(m);
         }
 
@@ -135,6 +157,28 @@ impl SksProbe {
         }
         None
     }
+}
+
+fn sks_finish_response(
+    reply: crate::sks::SksReply,
+    read_out: impl FnOnce(usize) -> Result<KVec<u8>>,
+    zero_buffers: impl FnOnce(),
+) -> Result<SksOutcome> {
+    let response = if reply.response_size > 0 {
+        match read_out(reply.response_size as usize) {
+            Ok(bytes) => Secret(bytes),
+            Err(e) => {
+                // The correlated reply means the enclave finished with both OOL buffers.
+                zero_buffers();
+                return Err(e);
+            }
+        }
+    } else {
+        Secret::empty()
+    };
+
+    zero_buffers();
+    Ok(SksOutcome { reply, response })
 }
 
 impl SepData {
@@ -168,24 +212,6 @@ impl SepData {
         }
     }
 
-    fn sks_read_buffer(&self, inbound: bool, len: usize) -> Result<KVec<u8>> {
-        let guard = self.ool_sks.lock();
-        let pair = guard.as_ref().ok_or(ENODEV)?;
-        let src = if inbound {
-            &pair.inbound
-        } else {
-            &pair.outbound
-        };
-        if len > pair.allocated {
-            return Err(EINVAL);
-        }
-        let mut out = KVec::new();
-        // SAFETY: the enclave writes this buffer then signals the mailbox, so it is
-        // quiescent when we read it; the driver is the only other accessor.
-        out.extend_from_slice(unsafe { &src.as_ref()[..len] }, GFP_KERNEL)?;
-        Ok(out)
-    }
-
     fn sks_zero_buffers(&self) -> Result<()> {
         let mut guard = self.ool_sks.lock();
         let pair: &mut Option<OolPair> = &mut guard;
@@ -193,8 +219,8 @@ impl SepData {
         // SAFETY: the enclave touches these only between a request word and its
         // reply, and none is outstanding here; the driver is the only other accessor.
         unsafe {
-            buffers.inbound.as_mut()[..buffers.allocated].fill(0);
-            buffers.outbound.as_mut()[..buffers.allocated].fill(0);
+            image::wipe(&mut buffers.inbound.as_mut()[..buffers.allocated]);
+            image::wipe(&mut buffers.outbound.as_mut()[..buffers.allocated]);
         }
         Ok(())
     }
@@ -266,85 +292,55 @@ impl SepData {
         };
         let _window = boot_policy
             .then(|| crate::xart_guard::BootPolicyWindow::open(timeout_ms.saturating_mul(2)));
-        self.sks_arm();
+        let sent = crate::sks::decode_sks(&msg);
+        self.sks_arm(sent.selector, sent.seq);
         if self.send(msg).is_err() {
             self.sks_disarm();
             let _ = self.sks_zero_buffers();
             return None;
         }
         let started_ns = crate::shim::boottime_ns();
+        self.sks_wait(timeout_ms);
 
-        let sent = crate::sks::decode_sks(&msg);
-        let mut examined = 0usize;
-        let mut set_aside = 0u32;
-        let correlating = loop {
-            self.sks_wait(timeout_ms, examined + 1);
-
-            let next = {
-                let probe = self.sks_probe.lock();
-                let m = probe.captured.get(examined).copied();
-                if m.is_some() {
-                    examined += 1;
-                }
-                m
-            };
-
-            let Some(candidate) = next else { break None };
-
-            let decoded = crate::sks::decode_sks(&candidate);
-            if decoded.seq == sent.seq && decoded.selector == sent.selector {
-                break Some(candidate);
-            }
-
-            set_aside = set_aside.saturating_add(1);
-            if set_aside >= SKS_MAX_SET_ASIDE {
-                break None;
-            }
+        let waited_ms = crate::shim::boottime_ns().saturating_sub(started_ns) / 1_000_000;
+        let found = {
+            let mut probe = self.sks_probe.lock();
+            probe.disarm_or_abandon(&sent, label, waited_ms, condemn, &self.sks_wedged)
         };
-
-        let raw = if let Some(m) = correlating {
-            self.sks_disarm();
-            m
-        } else {
-            let waited_ms = crate::shim::boottime_ns().saturating_sub(started_ns) / 1_000_000;
-            let found = {
-                let mut probe = self.sks_probe.lock();
-                probe.disarm_or_abandon(
-                    examined,
-                    &sent,
-                    label,
-                    waited_ms,
-                    condemn,
-                    &self.sks_wedged,
-                )
-            };
-            let Some(m) = found else {
-                self.left_unanswered.store(true, Relaxed);
-                dev_err_ratelimited!(
-                    self.dev,
-                    "sks: {} got no reply after {} ms\n",
-                    label,
-                    waited_ms
-                );
-                return None;
-            };
-            m
+        let Some(raw) = found else {
+            self.left_unanswered.store(true, Relaxed);
+            dev_err_ratelimited!(
+                self.dev,
+                "sks: {} got no reply after {} ms\n",
+                label,
+                waited_ms
+            );
+            return None;
         };
 
         let reply = crate::sks::decode_sks(&raw);
         // reply.status is signed here on (e.g. -13, not 0xf3).
+        let response_size = reply.response_size;
 
-        let mut response = Secret::empty();
-        if reply.response_size > 0 {
-            if let Ok(bytes) = self.sks_read_buffer(false, reply.response_size as usize) {
-                response = Secret(bytes);
+        match sks_finish_response(
+            reply,
+            |len| self.ool_read(&self.ool_sks, 0, len),
+            || {
+                let _ = self.sks_zero_buffers();
+            },
+        ) {
+            Ok(outcome) => Some(outcome),
+            Err(e) => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sks: {} failed to read {} OOL response bytes ({:?})\n",
+                    label,
+                    response_size,
+                    e
+                );
+                None
             }
         }
-
-        // The correlated reply means the enclave has finished with both OOL buffers.
-        let _ = self.sks_zero_buffers();
-
-        Some(SksOutcome { reply, response })
     }
 
     pub(crate) fn sks_report_response<'a>(
@@ -1286,33 +1282,31 @@ impl SepData {
         true
     }
 
-    fn sks_arm(&self) {
+    fn sks_arm(&self, selector: u8, seq: u8) {
         let mut probe = self.sks_probe.lock();
-        probe.captured.clear();
-        probe.active = true;
+        probe.arm(selector, seq);
     }
 
     fn sks_disarm(&self) {
         let mut probe = self.sks_probe.lock();
-        probe.active = false;
-        probe.captured.clear();
+        probe.disarm();
     }
 
-    fn sks_wait(&self, ms: time::Msecs, until: usize) {
+    fn sks_wait(&self, ms: time::Msecs) {
         let mut remaining = time::msecs_to_jiffies(ms);
         let mut guard = self.sks_probe.lock();
         loop {
             if self.shutting_down.load(Relaxed)
-                || guard.captured.len() >= until || remaining == 0 {
+                || guard.reply.is_some()
+                || guard.set_aside >= SKS_MAX_SET_ASIDE
+                || remaining == 0
+            {
                 return;
             }
             // A reply wait sleeps uninterruptibly: with a signal pending an
             // interruptible wait returns at once with the time left unchanged,
             // so this loop would spin until the reply came, or forever.
-            match self
-                .sks_wq
-                .wait_timeout(&mut guard, remaining)
-            {
+            match self.sks_wq.wait_timeout(&mut guard, remaining) {
                 CondVarTimeoutResult::Woken { jiffies } => remaining = jiffies,
                 CondVarTimeoutResult::Signal { .. } => remaining = 0,
                 CondVarTimeoutResult::Timeout => remaining = 0,
@@ -1720,24 +1714,130 @@ mod tests {
         let other = reply_msg(OP_SKS_CREATE_KEYBAG, Sequence::from_counter(2));
         let matching = reply_msg(OP_SKS_LOAD_KEYBAG, seq);
 
-        probe.active = true;
+        probe.arm(sent.selector, sent.seq);
         let mut zeroed = 0u32;
         assert!(matches!(
             probe.handle_rx(other, &wedged, || zeroed += 1),
-            SksRxAction::Wake
+            SksRxAction::Ignored
         ));
         assert!(matches!(
             probe.handle_rx(matching, &wedged, || zeroed += 1),
             SksRxAction::Wake
         ));
 
-        let found = probe.disarm_or_abandon(1, &sent, c"LOAD_KEYBAG", 2000, true, &wedged);
+        let found = probe.disarm_or_abandon(&sent, c"LOAD_KEYBAG", 2000, true, &wedged);
         assert!(found.is_some());
         assert_eq!(found.unwrap().msg0, matching.msg0);
-        assert!(!probe.active);
+        assert!(probe.expected.is_none());
         assert_eq!(wedged.load(Acquire), 0);
         assert_eq!(zeroed, 0);
         assert!(probe.abandoned.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn correlated_reply_survives_more_than_eight_uncorrelated_messages() {
+        let mut probe = SksProbe::new();
+        let wedged = Atomic::new(0u32);
+        let seq = Sequence::from_counter(5);
+        let sent = decode_sks(&encode_sks_raw(OP_SKS_LOAD_KEYBAG, seq.value(), 0));
+        let matching = reply_msg(OP_SKS_LOAD_KEYBAG, seq);
+
+        probe.arm(sent.selector, sent.seq);
+        for i in 0..12u8 {
+            let noise = reply_msg(OP_SKS_CREATE_KEYBAG, Sequence::from_counter(i));
+            assert!(matches!(
+                probe.handle_rx(noise, &wedged, || {}),
+                SksRxAction::Ignored
+            ));
+        }
+        assert_eq!(probe.set_aside, 12);
+        assert!(matches!(
+            probe.handle_rx(matching, &wedged, || {}),
+            SksRxAction::Wake
+        ));
+
+        let found = probe.disarm_or_abandon(&sent, c"LOAD_KEYBAG", 500, true, &wedged);
+        assert_eq!(found.map(|m| m.msg0), Some(matching.msg0));
+        assert_eq!(wedged.load(Acquire), 0);
+        assert_eq!(probe.set_aside, 0);
+        assert!(probe.abandoned.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn set_aside_limit_wakes_waiter_at_sixteen() {
+        let mut probe = SksProbe::new();
+        let wedged = Atomic::new(0u32);
+        let seq = Sequence::from_counter(6);
+        let sent = decode_sks(&encode_sks_raw(OP_SKS_LOAD_KEYBAG, seq.value(), 0));
+
+        probe.arm(sent.selector, sent.seq);
+        for i in 0..(SKS_MAX_SET_ASIDE - 1) {
+            let noise = reply_msg(OP_SKS_CREATE_KEYBAG, Sequence::from_counter(i as u8));
+            assert!(matches!(
+                probe.handle_rx(noise, &wedged, || {}),
+                SksRxAction::Ignored
+            ));
+        }
+        let last = reply_msg(OP_SKS_CREATE_KEYBAG, Sequence::from_counter(31));
+        assert!(matches!(
+            probe.handle_rx(last, &wedged, || {}),
+            SksRxAction::Wake
+        ));
+        assert_eq!(probe.set_aside, SKS_MAX_SET_ASIDE);
+
+        assert!(probe
+            .disarm_or_abandon(&sent, c"LOAD_KEYBAG", 200, true, &wedged)
+            .is_none());
+        assert_eq!(wedged.load(Acquire), 1);
+        assert!(probe.expected.is_none());
+        assert_eq!(probe.set_aside, 0);
+    }
+
+    #[test]
+    fn late_abandoned_answer_consumed_during_active_exchange() {
+        let mut probe = SksProbe::new();
+        let wedged = Atomic::new(0u32);
+        let old_seq = Sequence::from_counter(2);
+        let old_sent = decode_sks(&encode_sks_raw(OP_SKS_UNLOAD_KEYBAG, old_seq.value(), 0));
+
+        probe.arm(old_sent.selector, old_sent.seq);
+        assert!(probe
+            .disarm_or_abandon(&old_sent, c"UNLOAD_KEYBAG", 1000, false, &wedged)
+            .is_none());
+        assert_eq!(wedged.load(Acquire), 0);
+
+        // Start a newer exchange; a late reply to the earlier non-condemned
+        // request must consume its abandoned slot without zeroing live OOL or
+        // counting toward set_aside.
+        let cur_seq = Sequence::from_counter(3);
+        let cur_sent = decode_sks(&encode_sks_raw(OP_SKS_LOAD_KEYBAG, cur_seq.value(), 0));
+        probe.arm(cur_sent.selector, cur_sent.seq);
+
+        let mut zeroed = 0u32;
+        let action = probe.handle_rx(reply_msg(OP_SKS_UNLOAD_KEYBAG, old_seq), &wedged, || {
+            zeroed += 1;
+        });
+        assert!(matches!(
+            action,
+            SksRxAction::LateAnswer { lifted: false, .. }
+        ));
+        assert_eq!(zeroed, 0);
+        assert_eq!(probe.set_aside, 0);
+        assert!(probe.abandoned.iter().all(Option::is_none));
+
+        // The current exchange still receives its matching reply cleanly.
+        let matching = reply_msg(OP_SKS_LOAD_KEYBAG, cur_seq);
+        assert!(matches!(
+            probe.handle_rx(matching, &wedged, || zeroed += 1),
+            SksRxAction::Wake
+        ));
+        assert_eq!(
+            probe
+                .disarm_or_abandon(&cur_sent, c"LOAD_KEYBAG", 100, true, &wedged)
+                .map(|m| m.msg0),
+            Some(matching.msg0)
+        );
+        assert_eq!(zeroed, 0);
     }
 
     #[test]
@@ -1749,11 +1849,11 @@ mod tests {
         assert_eq!(seq0.value(), seq32.value());
 
         let sent = decode_sks(&encode_sks_raw(OP_SKS_LOAD_KEYBAG, seq0.value(), 0));
-        probe.active = true;
+        probe.arm(sent.selector, sent.seq);
         assert!(probe
-            .disarm_or_abandon(0, &sent, c"LOAD_KEYBAG", 6000, true, &wedged)
+            .disarm_or_abandon(&sent, c"LOAD_KEYBAG", 6000, true, &wedged)
             .is_none());
-        assert!(!probe.active);
+        assert!(probe.expected.is_none());
         assert_eq!(wedged.load(Acquire), 1);
 
         // First matching late reply removes the abandoned entry, zeroes OOL
@@ -1787,9 +1887,9 @@ mod tests {
         let seq = Sequence::from_counter(7);
         let sent = decode_sks(&encode_sks_raw(OP_SKS_UNLOAD_KEYBAG, seq.value(), 0));
 
-        probe.active = true;
+        probe.arm(sent.selector, sent.seq);
         assert!(probe
-            .disarm_or_abandon(0, &sent, c"UNLOAD_KEYBAG", 1000, false, &wedged)
+            .disarm_or_abandon(&sent, c"UNLOAD_KEYBAG", 1000, false, &wedged)
             .is_none());
         assert_eq!(wedged.load(Acquire), 0);
 
@@ -1803,6 +1903,59 @@ mod tests {
         ));
         assert_eq!(zeroed, 0);
         assert!(probe.abandoned.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn finish_response_fails_closed_and_wipes_on_read_error() -> Result<()> {
+        let ok_reply = SksReply {
+            selector: OP_SKS_LOAD_KEYBAG,
+            seq: 1,
+            status: 0,
+            response_size: 16,
+        };
+        let mut wiped = 0u32;
+        let err = sks_finish_response(
+            ok_reply,
+            |len| {
+                assert_eq!(len, 16);
+                Err(EINVAL)
+            },
+            || wiped += 1,
+        );
+        assert!(matches!(err, Err(e) if e == EINVAL));
+        assert_eq!(wiped, 1);
+
+        // Zero-length replies do not touch the outbound OOL reader and still wipe.
+        let empty_reply = SksReply {
+            selector: OP_SKS_LOAD_KEYBAG,
+            seq: 2,
+            status: 0,
+            response_size: 0,
+        };
+        let mut read_called = false;
+        let outcome = sks_finish_response(
+            empty_reply,
+            |_| {
+                read_called = true;
+                Err(EINVAL)
+            },
+            || wiped += 1,
+        )?;
+        assert!(!read_called);
+        assert_eq!(outcome.reply.status, 0);
+        assert!(outcome.response.is_empty());
+        assert_eq!(wiped, 2);
+
+        // SKS declared outbound size (0x4000) stays strictly below SKS_ALLOC (0x8000).
+        let (declared_in, declared_out) = sks_declared_sizes();
+        assert_eq!(declared_in, SKS_ALLOC);
+        assert!(declared_out < SKS_ALLOC);
+
+        // Volatile wipe zeroes the full secret buffer.
+        let mut secret = [0xa5u8; 64];
+        image::wipe(&mut secret);
+        assert_eq!(secret, [0u8; 64]);
+        Ok(())
     }
 
     #[test]
@@ -1829,9 +1982,9 @@ mod tests {
         let sent = decode_sks(&encode_sks_raw(OP_SKS_LOAD_KEYBAG, seq.value(), 0));
         {
             let mut probe = h.probe.lock();
-            probe.active = true;
+            probe.arm(sent.selector, sent.seq);
             assert!(probe
-                .disarm_or_abandon(0, &sent, c"LOAD_KEYBAG", 2000, true, &h.wedged)
+                .disarm_or_abandon(&sent, c"LOAD_KEYBAG", 2000, true, &h.wedged)
                 .is_none());
         }
         assert_eq!(h.wedged.load(Acquire), 1);
@@ -1839,7 +1992,7 @@ mod tests {
         {
             let mut probe = h.probe.lock();
             let action = probe.handle_rx(reply_msg(OP_SKS_LOAD_KEYBAG, seq), &h.wedged, || {
-                h.ool.lock().fill(0);
+                image::wipe(&mut *h.ool.lock());
             });
             assert!(matches!(
                 action,
