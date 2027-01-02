@@ -457,6 +457,7 @@ impl Firmware {
                 classic_waiter_work: AtomicU64::new(0),
                 classic_power_steady: AtomicU64::new(0), classic_globals_cpu: AtomicU64::new(0),
                 power_epoch: Instant::now(), classic_recovery_active: AtomicBool::new(false),
+                classic_tx_quiescing: AtomicBool::new(false),
                 tier3 <- new_spinlock_irq!(None), tier3_event_work: AtomicU64::new(0),
                 tier3_recheck_timer: AtomicU64::new(0),
                 classic_coalesce_timer: AtomicU64::new(0),

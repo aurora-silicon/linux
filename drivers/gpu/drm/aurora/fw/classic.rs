@@ -2025,6 +2025,13 @@ impl Firmware {
         self.classic_recovery_active.load(Ordering::Acquire)
     }
 
+    /// Whether Classic recovery has entered phase 1 and drained in-flight kicks, so
+    /// deferred coalesced TX flushes and doorbell retries must stand down.
+    #[inline]
+    pub(crate) fn is_classic_tx_quiescing(&self) -> bool {
+        self.classic_tx_quiescing.load(Ordering::Acquire)
+    }
+
     /// Whether the kick gate is closed because the device goes to sleep.
     pub(crate) fn sleep_paused(&self) -> bool { self.sleep_paused.load(Ordering::Acquire) }
 
