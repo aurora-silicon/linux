@@ -5,6 +5,7 @@
  * owns only the Beta (Bluetooth) PCI function and its ACIPC rings.
  */
 #include <linux/apple-centauri.h>
+#include <linux/bitmap.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -57,18 +58,54 @@ static bool accept_list;
 module_param(accept_list, bool, 0444);
 MODULE_PARM_DESC(accept_list, "Let the controller filter LE scans by its accept list (off: report its size as 0, the host filters)");
 
+#ifndef HCI_OP_LE_SET_CIG_PARAMS_TEST
+#define HCI_OP_LE_SET_CIG_PARAMS_TEST 0x2063
+#endif
+
+#define CEN_CIG_BYPASS_MODE_ONLY 2
+
+struct cen_cis_params_test {
+	u8 cis_id;
+	u8 nse;
+	__le16 c_sdu;
+	__le16 p_sdu;
+	__le16 c_pdu;
+	__le16 p_pdu;
+	u8 c_phy;
+	u8 p_phy;
+	u8 c_bn;
+	u8 p_bn;
+} __packed;
+
+struct cen_cp_le_set_cig_params_test {
+	u8 cig_id;
+	u8 c_interval[3];
+	u8 p_interval[3];
+	u8 c_ft;
+	u8 p_ft;
+	__le16 iso_interval;
+	u8 sca;
+	u8 packing;
+	u8 framing;
+	u8 num_cis;
+	struct cen_cis_params_test cis[] __counted_by(num_cis);
+} __packed;
+
 #define CEN_OP_READ_PROP_FEATURES 0xffa3
 #define CEN_OP_HRB_CREATE_CONN 0xff7b
 #define CEN_OP_HRB_SETUP_SYNC_CONN 0xfdc7
 #define CEN_OP_HRB_ACCEPT_SYNC_CONN 0xfdf8
 #define CEN_OP_WRITE_VOICE_CONFIG 0xfe10
 #define CEN_OP_FLUSH_DUPLICATES 0xff3f
+#define CEN_OP_CIG_ALLOWLIST_BYPASS 0xfd5f
 #define CEN_PROP_HRB_CREATE BIT(9)
 #define CEN_VOICE_TRANSPARENT 0x0003
 #define CEN_VOICE_TRANSPARENT_16BIT 0x0063
 /* Bits 13:10 select extended high-rate eSCO packet types; keep clear on standard calls. */
 #define CEN_HRB_SYNC_PKT_HDR_MASK 0x3c00
 #define CEN_MAX_HRB_CONNS 16
+#define CEN_MAX_CIGS 0xf0
+#define CEN_MAX_CIS_CONNS 8
 
 struct cen_hrb_conn {
 	bool valid;
@@ -123,6 +160,7 @@ struct cen_bt {
 	u16 message_head, message_tag, tx_head, rx_head, rx_post;
 	u16 le_rx_head, le_rx_post, le_rx_tail;
 	u32 le_rx_packets;
+	u32 iso_tx, iso_ring_full;
 	struct cen_aux_state aux[ARRAY_SIZE(cen_aux_specs)];
 	bool ipc_requested, running;
 	u8 startup_steps;
@@ -136,6 +174,17 @@ struct cen_bt {
 	u8 hrb_last_link_type;
 	u32 scan_dup_rewritten, accept_list_hidden;
 	bool dup_filter_fallback;
+	bool cig_allowlist_bypassed;
+	bool cig_test_pending;
+	DECLARE_BITMAP(active_cigs, CEN_MAX_CIGS);
+	u8 last_remove_cig;
+	bool last_remove_cig_valid;
+	struct {
+		bool valid;
+		bool established;
+		u16 handle;
+	} cis_conns[CEN_MAX_CIS_CONNS];
+	bool cig_oom_logged;
 	bool transport_paused, transport_sleep_sent, deep_d3;
 	u32 saved_memswap[3];
 	/* MSI backed by a DMA buffer, outside the PCI core's IRQ allocation. */
@@ -624,6 +673,151 @@ static void cen_hrb_track_del(struct cen_bt *bt, u16 handle)
 	}
 }
 
+static void cen_cis_clear(struct cen_bt *bt)
+{
+	memset(bt->cis_conns, 0, sizeof(bt->cis_conns));
+}
+
+static void cen_cis_track_update(struct cen_bt *bt, u16 handle,
+				 bool established)
+{
+	unsigned int i, free_slot = CEN_MAX_CIS_CONNS;
+
+	handle &= 0x0fff;
+	if (handle > 0x0eff)
+		return;
+	for (i = 0; i < CEN_MAX_CIS_CONNS; i++) {
+		if (bt->cis_conns[i].valid && bt->cis_conns[i].handle == handle) {
+			if (established)
+				bt->cis_conns[i].established = true;
+			return;
+		}
+		if (!bt->cis_conns[i].valid && free_slot == CEN_MAX_CIS_CONNS)
+			free_slot = i;
+	}
+	if (free_slot < CEN_MAX_CIS_CONNS) {
+		bt->cis_conns[free_slot].valid = true;
+		bt->cis_conns[free_slot].established = established;
+		bt->cis_conns[free_slot].handle = handle;
+	}
+}
+
+static void cen_cis_track_clear_pending(struct cen_bt *bt)
+{
+	unsigned int i;
+
+	for (i = 0; i < CEN_MAX_CIS_CONNS; i++) {
+		if (bt->cis_conns[i].valid && !bt->cis_conns[i].established)
+			bt->cis_conns[i].valid = false;
+	}
+}
+
+static void cen_cis_track_del(struct cen_bt *bt, u16 handle)
+{
+	unsigned int i;
+
+	handle &= 0x0fff;
+	for (i = 0; i < CEN_MAX_CIS_CONNS; i++) {
+		if (bt->cis_conns[i].valid && bt->cis_conns[i].handle == handle)
+			bt->cis_conns[i].valid = false;
+	}
+}
+
+static void cen_cig_state_clear(struct cen_bt *bt)
+{
+	bitmap_zero(bt->active_cigs, CEN_MAX_CIGS);
+	cen_cis_clear(bt);
+	bt->last_remove_cig_valid = false;
+	bt->cig_oom_logged = false;
+	bt->cig_test_pending = false;
+}
+
+static void cen_cig_on_cmd_queued(struct cen_bt *bt, const struct sk_buff *skb)
+{
+	u16 opcode;
+
+	if (hci_skb_pkt_type(skb) != HCI_COMMAND_PKT ||
+	    skb->len < HCI_COMMAND_HDR_SIZE)
+		return;
+	opcode = get_unaligned_le16(skb->data);
+	if (opcode == HCI_OP_LE_CREATE_CIS &&
+	    skb->len >= HCI_COMMAND_HDR_SIZE + sizeof(struct hci_cp_le_create_cis)) {
+		const struct hci_cp_le_create_cis *cp =
+			(const void *)(skb->data + HCI_COMMAND_HDR_SIZE);
+		u8 n = cp->num_cis;
+		int i;
+
+		if (skb->len != HCI_COMMAND_HDR_SIZE + struct_size(cp, cis, n))
+			return;
+		for (i = 0; i < n; i++) {
+			u16 cis_h = le16_to_cpu(cp->cis[i].cis_handle);
+			u16 acl_h = le16_to_cpu(cp->cis[i].acl_handle);
+
+			bt_dev_dbg(bt->hdev,
+				   "LE Create CIS[%d/%u]: cis_handle=0x%04x acl_handle=0x%04x",
+				   i, n, cis_h, acl_h);
+			cen_cis_track_update(bt, cis_h, false);
+		}
+	} else if (opcode == HCI_OP_LE_REMOVE_CIG &&
+		   skb->len == HCI_COMMAND_HDR_SIZE + 1) {
+		bt->last_remove_cig = skb->data[HCI_COMMAND_HDR_SIZE];
+		bt->last_remove_cig_valid = true;
+	}
+}
+
+static void cen_cig_handle_event(struct cen_bt *bt, const struct sk_buff *skb)
+{
+	if (skb->len == 6 && skb->data[0] == HCI_EV_CMD_STATUS &&
+	    get_unaligned_le16(skb->data + 4) == HCI_OP_LE_CREATE_CIS &&
+	    skb->data[2]) {
+		cen_cis_track_clear_pending(bt);
+		return;
+	}
+	if (skb->len >= 6 && skb->data[0] == HCI_EV_CMD_COMPLETE) {
+		u16 opcode = get_unaligned_le16(skb->data + 3);
+		u8 status = skb->data[5];
+
+		if (opcode == HCI_OP_RESET && !status) {
+			cen_cig_state_clear(bt);
+		} else if (opcode == HCI_OP_LE_SET_CIG_PARAMS ||
+			   opcode == HCI_OP_LE_SET_CIG_PARAMS_TEST) {
+			u8 cig_id = skb->len >= 7 ? skb->data[6] : 0xff;
+
+			if (!status && cig_id < CEN_MAX_CIGS) {
+				__set_bit(cig_id, bt->active_cigs);
+				bt->cig_oom_logged = false;
+			} else if (status == 0x07 && !bt->cig_oom_logged) {
+				bt->cig_oom_logged = true;
+				bt_dev_err(bt->hdev,
+					   "LE Set CIG Params failed (0x07): controller out of CIG capacity (cig=%u active_cigs=%*pbl)",
+					   cig_id, CEN_MAX_CIGS, bt->active_cigs);
+			}
+		} else if (opcode == HCI_OP_LE_REMOVE_CIG) {
+			u8 cig_id = skb->len >= 7 ? skb->data[6] :
+				    (bt->last_remove_cig_valid ?
+				     bt->last_remove_cig : 0xff);
+
+			if ((!status || status == 0x02) && cig_id < CEN_MAX_CIGS) {
+				__clear_bit(cig_id, bt->active_cigs);
+				if (bitmap_empty(bt->active_cigs, CEN_MAX_CIGS))
+					cen_cis_clear(bt);
+			}
+			bt->last_remove_cig_valid = false;
+		}
+		return;
+	}
+	if (skb->len >= HCI_EVENT_HDR_SIZE + 1 && skb->data[0] == HCI_EV_LE_META &&
+	    skb->data[2] == HCI_EVT_LE_CIS_ESTABLISHED &&
+	    skb->len >= HCI_EVENT_HDR_SIZE + 1 + sizeof(struct hci_evt_le_cis_established)) {
+		const struct hci_evt_le_cis_established *ev = (const void *)(skb->data + 3);
+
+		if (!ev->status)
+			cen_cis_track_update(bt, le16_to_cpu(ev->handle), true);
+		else
+			cen_cis_track_del(bt, le16_to_cpu(ev->handle));
+	}
+}
+
 static bool cen_hrb_has_handle(const struct cen_bt *bt, u16 handle)
 {
 	unsigned int i;
@@ -668,6 +862,146 @@ static u8 cen_hrb_normalize_link_type(u8 ev_code, u8 link_type)
 	return link_type;
 }
 
+static const struct hci_cp_le_set_cig_params *
+cen_cig_get_params(const struct sk_buff *skb)
+{
+	const struct hci_cp_le_set_cig_params *cp;
+	u8 n;
+
+	if (skb->len < HCI_COMMAND_HDR_SIZE + sizeof(*cp))
+		return NULL;
+	cp = (const void *)(skb->data + HCI_COMMAND_HDR_SIZE);
+	n = cp->num_cis;
+	if (n == 0 || n > 2 ||
+	    skb->len != HCI_COMMAND_HDR_SIZE + struct_size(cp, cis, n))
+		return NULL;
+	return cp;
+}
+
+static bool cen_cig_is_unidir_sink(const struct hci_cp_le_set_cig_params *cp)
+{
+	int i;
+
+	for (i = 0; i < cp->num_cis; i++) {
+		if (le16_to_cpu(cp->cis[i].c_sdu) == 0 ||
+		    le16_to_cpu(cp->cis[i].p_sdu) != 0)
+			return false;
+	}
+	return true;
+}
+
+static u8 cen_cig_pick_phy(u8 phys)
+{
+	if (phys & 0x02)
+		return 0x02;
+	if (phys & 0x01)
+		return 0x01;
+	if (phys & 0x04)
+		return 0x04;
+	return 0;
+}
+
+static bool cen_cig_params_test_eligible(const struct cen_bt *bt,
+					 const struct sk_buff *skb)
+{
+	const struct hci_cp_le_set_cig_params *cp;
+	u32 c_int, iso_int;
+	int i;
+
+	if (!READ_ONCE(bt->cig_allowlist_bypassed))
+		return false;
+
+	cp = cen_cig_get_params(skb);
+	if (!cp || cp->framing != 0 || !cen_cig_is_unidir_sink(cp))
+		return false;
+
+	c_int = get_unaligned_le24(cp->c_interval);
+	if (c_int < 5000 || (c_int % 1250) != 0)
+		return false;
+	iso_int = c_int / 1250;
+	if (iso_int < 4 || iso_int > 0x0c80)
+		return false;
+
+	for (i = 0; i < cp->num_cis; i++) {
+		u16 c_sdu = le16_to_cpu(cp->cis[i].c_sdu);
+
+		if (cp->cis[i].c_rtn == 0 || c_sdu > 251 ||
+		    !cen_cig_pick_phy(cp->cis[i].c_phys))
+			return false;
+		if (cp->cis[i].p_phys && !cen_cig_pick_phy(cp->cis[i].p_phys))
+			return false;
+	}
+	return true;
+}
+
+static u32 cen_translate_cig_params_test(struct cen_bt *bt,
+					 const struct sk_buff *skb,
+					 const struct hci_cp_le_set_cig_params *cp,
+					 u8 *command, u16 footer)
+{
+	struct cen_cp_le_set_cig_params_test *test;
+	u32 c_int, int_ms, ft_c, param_len;
+	u16 c_lat, iso_int;
+	u8 n = cp->num_cis, max_nse, nse0 = 0;
+	int i;
+
+	param_len = struct_size(test, cis, n);
+	if (HCI_COMMAND_HDR_SIZE + param_len > footer)
+		return skb->len;
+
+	c_int = get_unaligned_le24(cp->c_interval);
+	c_lat = le16_to_cpu(cp->c_latency);
+	iso_int = c_int / 1250;
+	int_ms = c_int / 1000;
+	ft_c = (c_lat > 10) ? (c_lat - 10) / int_ms : 1;
+	ft_c = clamp_t(u32, ft_c, 1, 3);
+	max_nse = (n == 1) ? 4 : 3;
+
+	put_unaligned_le16(HCI_OP_LE_SET_CIG_PARAMS_TEST, command);
+	command[2] = param_len;
+
+	test = (struct cen_cp_le_set_cig_params_test *)(command + HCI_COMMAND_HDR_SIZE);
+	test->cig_id = cp->cig_id;
+	put_unaligned_le24(c_int, test->c_interval);
+	put_unaligned_le24(255, test->p_interval);
+	test->c_ft = ft_c;
+	test->p_ft = 1;
+	test->iso_interval = cpu_to_le16(iso_int);
+	test->sca = 7;
+	test->packing = 1;
+	test->framing = 0;
+	test->num_cis = n;
+
+	for (i = 0; i < n; i++) {
+		u16 c_sdu = le16_to_cpu(cp->cis[i].c_sdu);
+		u8 nse = clamp_t(u32, (u32)cp->cis[i].c_rtn + 1, 2, max_nse);
+		u8 c_phy = cen_cig_pick_phy(cp->cis[i].c_phys);
+		u8 p_phy = cen_cig_pick_phy(cp->cis[i].p_phys);
+
+		if (i == 0)
+			nse0 = nse;
+		test->cis[i].cis_id = cp->cis[i].cis_id;
+		test->cis[i].nse = nse;
+		test->cis[i].c_sdu = cpu_to_le16(c_sdu);
+		test->cis[i].p_sdu = 0;
+		test->cis[i].c_pdu = cpu_to_le16(c_sdu);
+		test->cis[i].p_pdu = 0;
+		test->cis[i].c_phy = c_phy;
+		test->cis[i].p_phy = p_phy ? p_phy : c_phy;
+		test->cis[i].c_bn = 1;
+		test->cis[i].p_bn = 0;
+	}
+
+	bt->cig_test_pending = true;
+	bt_dev_dbg(bt->hdev,
+		   "LE Set CIG Params -> 0x2063: cig=%u int=%u lat=%u n=%u sdu0=%u rtn0=%u iso_int=%u nse=%u bn=1 ft=%u pack=1",
+		   cp->cig_id, c_int, c_lat, n,
+		   le16_to_cpu(cp->cis[0].c_sdu), cp->cis[0].c_rtn,
+		   iso_int, nse0, ft_c);
+
+	return HCI_COMMAND_HDR_SIZE + param_len;
+}
+
 static int cen_transmit(struct cen_bt *bt, struct sk_buff_head *queue,
 			u16 ring, u16 slots, u32 offset, u16 footer, u16 *head,
 			bool *active)
@@ -676,14 +1010,18 @@ static int cen_transmit(struct cen_bt *bt, struct sk_buff_head *queue,
 	u16 tail, next;
 	u8 *descriptor;
 	u32 wire_length;
+	bool posted = false;
 
 	while (!skb_queue_empty(queue)) {
 		tail = cen_tail(bt, ring);
 		if (tail >= slots)
 			return -EPROTO;
 		next = (*head + 1) % slots;
-		if (next == tail)
+		if (next == tail) {
+			if (ring == 5)
+				bt->iso_ring_full++;
 			break;
+		}
 		dma_rmb();
 		skb = skb_dequeue(queue);
 		if (!skb)
@@ -701,8 +1039,21 @@ static int cen_transmit(struct cen_bt *bt, struct sk_buff_head *queue,
 			memcpy(descriptor + 16, skb->data, skb->len);
 			wire_length = skb->len;
 		}
-		if (ring == 1 && get_unaligned_le16(skb->data) == HCI_OP_RESET)
+		if (ring == 1 && get_unaligned_le16(skb->data) == HCI_OP_RESET) {
 			cen_hrb_clear(bt);
+			bt->cig_test_pending = false;
+		}
+		if (ring == 1 &&
+		    get_unaligned_le16(skb->data) == HCI_OP_LE_SET_CIG_PARAMS &&
+		    cen_cig_params_test_eligible(bt, skb)) {
+			const struct hci_cp_le_set_cig_params *cp =
+				cen_cig_get_params(skb);
+
+			if (cp)
+				wire_length = cen_translate_cig_params_test(bt, skb, cp,
+									    descriptor + 16,
+									    footer);
+		}
 		if (ring == 1 && READ_ONCE(bt->hrb_supported) &&
 		    get_unaligned_le16(skb->data) == HCI_OP_CREATE_CONN) {
 			u8 *command = descriptor + 16;
@@ -777,16 +1128,20 @@ static int cen_transmit(struct cen_bt *bt, struct sk_buff_head *queue,
 		}
 		put_unaligned_le32(1 | (wire_length << 8), descriptor);
 		*head = next;
-		cen_post(bt, ring, next);
+		posted = true;
 		if (hci_skb_pkt_type(skb) == HCI_COMMAND_PKT)
 			bt->hdev->stat.cmd_tx++;
 		else if (hci_skb_pkt_type(skb) == HCI_ACLDATA_PKT)
 			bt->hdev->stat.acl_tx++;
 		else if (hci_skb_pkt_type(skb) == HCI_SCODATA_PKT)
 			bt->hdev->stat.sco_tx++;
+		else if (hci_skb_pkt_type(skb) == HCI_ISODATA_PKT)
+			bt->iso_tx++;
 		bt->hdev->stat.byte_tx += wire_length;
 		kfree_skb(skb);
 	}
+	if (posted)
+		cen_post(bt, ring, *head);
 	return 0;
 }
 
@@ -901,6 +1256,7 @@ static void cen_fixup_event(struct cen_bt *bt, struct sk_buff *skb)
 			rp->iso_mtu = cpu_to_le16(cen_clamp_mtu(iso_mtu, max_iso));
 		}
 	}
+	cen_cig_handle_event(bt, skb);
 }
 
 static bool cen_rx_pending(struct cen_bt *bt)
@@ -951,6 +1307,13 @@ static bool cen_has_conns(struct hci_dev *hdev)
 					struct hci_conn, list) != NULL;
 	rcu_read_unlock();
 	return active;
+}
+
+static bool cen_has_rt_audio(struct hci_dev *hdev)
+{
+	return READ_ONCE(hdev->conn_hash.sco_num) ||
+	       READ_ONCE(hdev->conn_hash.cis_num) ||
+	       READ_ONCE(hdev->conn_hash.bis_num);
 }
 
 static unsigned int cen_poll_max_ms(struct hci_dev *hdev)
@@ -1085,6 +1448,18 @@ static void cen_poll(struct work_struct *work)
 				bt->hrb_sync_pending_orig = 0;
 				bt->hrb_sync_status_events++;
 			}
+			if (bt->cig_test_pending && length >= 6 &&
+			    skb->data[0] == HCI_EV_CMD_COMPLETE &&
+			    get_unaligned_le16(skb->data + 3) == HCI_OP_LE_SET_CIG_PARAMS_TEST) {
+				put_unaligned_le16(HCI_OP_LE_SET_CIG_PARAMS, skb->data + 3);
+				bt->cig_test_pending = false;
+			} else if (bt->cig_test_pending && length == 6 &&
+				   skb->data[0] == HCI_EV_CMD_STATUS &&
+				   get_unaligned_le16(skb->data + 4) ==
+				   HCI_OP_LE_SET_CIG_PARAMS_TEST) {
+				put_unaligned_le16(HCI_OP_LE_SET_CIG_PARAMS, skb->data + 4);
+				bt->cig_test_pending = false;
+			}
 			/* Normalize vendor 0xf0/0xf1 Connection Complete link types
 			 * to standard ACL_LINK so HCI matches the pending connection,
 			 * and record the handle so subsequent SCO setup uses the
@@ -1119,8 +1494,12 @@ static void cen_poll(struct work_struct *work)
 									    skb->data[11]);
 			if (length == HCI_EVENT_HDR_SIZE + sizeof(struct hci_ev_disconn_complete) &&
 			    skb->data[0] == HCI_EV_DISCONN_COMPLETE &&
-			    !skb->data[2])
-				cen_hrb_track_del(bt, get_unaligned_le16(skb->data + 3));
+			    !skb->data[2]) {
+				u16 disconn_handle = get_unaligned_le16(skb->data + 3);
+
+				cen_hrb_track_del(bt, disconn_handle);
+				cen_cis_track_del(bt, disconn_handle);
+			}
 			cen_normalize_ext_adv(skb);
 			cen_fixup_event(bt, skb);
 			/* A link's data comes before its end. */
@@ -1142,7 +1521,11 @@ static void cen_poll(struct work_struct *work)
 			 CEN_FOOTER, &bt->tx_head, &active))
 		goto protocol_error;
 	/* cen_aux_specs[0/1/2] are BR/EDR ACL (2), SCO (3), and ISO (5) TX rings. */
-	if ((bt->aux[0].opened &&
+	if ((bt->aux[2].opened &&
+	     cen_transmit(bt, &bt->iso_txq, 5, cen_aux_specs[2].slots,
+			  bt->aux[2].offset, cen_aux_specs[2].footer,
+			  &bt->iso_tx_head, &active)) ||
+	    (bt->aux[0].opened &&
 	     cen_transmit(bt, &bt->acl_txq, 2, cen_aux_specs[0].slots,
 			  bt->aux[0].offset, cen_aux_specs[0].footer,
 			  &bt->acl_tx_head, &active)) ||
@@ -1151,19 +1534,18 @@ static void cen_poll(struct work_struct *work)
 	    (bt->aux[1].opened &&
 	     cen_transmit(bt, &bt->sco_txq, 3, cen_aux_specs[1].slots,
 			  bt->aux[1].offset, cen_aux_specs[1].footer,
-			  &bt->sco_tx_head, &active)) ||
-	    (bt->aux[2].opened &&
-	     cen_transmit(bt, &bt->iso_txq, 5, cen_aux_specs[2].slots,
-			  bt->aux[2].offset, cen_aux_specs[2].footer,
-			  &bt->iso_tx_head, &active)))
+			  &bt->sco_tx_head, &active)))
 		goto protocol_error;
 	/*
 	 * Beta's MSI is a DMA-backed mailbox the firmware programs itself, not a
 	 * vector the PCI core hands out (see cen_resume_noirq()), so the rings
 	 * are polled. Back off the interval while idle to avoid waking CPUs
-	 * continuously when no Bluetooth traffic is flowing.
+	 * continuously when no Bluetooth traffic is flowing, while keeping 1 ms
+	 * polling whenever ISO/CIS/BIS/SCO real-time audio links are active.
 	 */
-	delay_ms = cen_next_poll_delay_ms(bt, active, cen_work_pending(bt),
+	delay_ms = cen_next_poll_delay_ms(bt,
+					  active || cen_has_rt_audio(hdev),
+					  cen_work_pending(bt),
 					  cen_poll_max_ms(hdev));
 	mod_delayed_work(system_power_efficient_wq, &bt->poll,
 			 delay_ms ? msecs_to_jiffies(delay_ms) : 0);
@@ -1339,6 +1721,102 @@ static int cen_hci_open(struct hci_dev *hdev)
 	return 0;
 }
 
+static bool cen_transport_running(struct cen_bt *bt)
+{
+	bool running;
+
+	mutex_lock(&bt->lock);
+	running = bt->running && !READ_ONCE(bt->transport_paused);
+	mutex_unlock(&bt->lock);
+	return running;
+}
+
+static int cen_hci_shutdown(struct hci_dev *hdev)
+{
+	struct cen_bt *bt = hci_get_drvdata(hdev);
+	DECLARE_BITMAP(cigs, CEN_MAX_CIGS);
+	u16 cis_handles[CEN_MAX_CIS_CONNS];
+	unsigned int i, n_cis = 0;
+	unsigned int cig;
+
+	mutex_lock(&bt->lock);
+	if (!bt->running || READ_ONCE(bt->transport_paused)) {
+		mutex_unlock(&bt->lock);
+		return 0;
+	}
+	bitmap_copy(cigs, bt->active_cigs, CEN_MAX_CIGS);
+	for (i = 0; i < CEN_MAX_CIS_CONNS; i++) {
+		if (bt->cis_conns[i].valid)
+			cis_handles[n_cis++] = bt->cis_conns[i].handle;
+	}
+	mutex_unlock(&bt->lock);
+
+	if (bitmap_empty(cigs, CEN_MAX_CIGS) && !n_cis)
+		return 0;
+
+	/* hci_dev_close_sync() invokes hdev->shutdown() before flushing
+	 * hdev->conn_hash. Disconnect any active CIS handles first so the controller
+	 * does not reject LE Remove CIG (0x2065) with Command Disallowed (0x0c) and
+	 * leave CIG state allocated across subsequent HCI Reset.
+	 */
+	for (i = 0; i < n_cis; i++) {
+		struct hci_cp_disconnect dc = {
+			.handle = cpu_to_le16(cis_handles[i]),
+			.reason = HCI_ERROR_REMOTE_USER_TERM,
+		};
+		int err;
+
+		if (!cen_transport_running(bt))
+			goto out_clear;
+		err = __hci_cmd_sync_status_sk(hdev, HCI_OP_DISCONNECT,
+					       sizeof(dc), &dc,
+					       HCI_EV_DISCONN_COMPLETE,
+					       msecs_to_jiffies(500), NULL);
+		if (err && err != -ENOTCONN) {
+			bt_dev_warn(hdev,
+				    "CIS disconnect (handle=0x%04x) on shutdown returned %d",
+				    cis_handles[i], err);
+			if (err == -ENETDOWN || !cen_transport_running(bt))
+				goto out_clear;
+		}
+	}
+
+	for_each_set_bit(cig, cigs, CEN_MAX_CIGS) {
+		u8 cig_id = cig;
+		struct sk_buff *skb;
+
+		if (!cen_transport_running(bt))
+			break;
+		skb = __hci_cmd_sync(hdev, HCI_OP_LE_REMOVE_CIG, sizeof(cig_id),
+				     &cig_id, HCI_CMD_TIMEOUT);
+		if (IS_ERR(skb)) {
+			long err = PTR_ERR(skb);
+
+			bt_dev_warn(hdev,
+				    "LE Remove CIG (0x2065) on shutdown failed for cig=%u: %ld",
+				    cig_id, err);
+			if (err == -ETIMEDOUT || err == -ENETDOWN ||
+			    !cen_transport_running(bt))
+				break;
+		} else {
+			u8 st = skb->len ? skb->data[0] : 0xff;
+
+			if (st && st != 0x02)
+				bt_dev_warn(hdev,
+					    "LE Remove CIG (0x2065) on shutdown returned status=0x%02x for cig=%u",
+					    st, cig_id);
+			kfree_skb(skb);
+		}
+	}
+
+out_clear:
+	mutex_lock(&bt->lock);
+	cen_cig_state_clear(bt);
+	mutex_unlock(&bt->lock);
+
+	return 0;
+}
+
 static int cen_hci_close(struct hci_dev *hdev)
 {
 	struct cen_bt *bt = hci_get_drvdata(hdev);
@@ -1347,6 +1825,7 @@ static int cen_hci_close(struct hci_dev *hdev)
 	mutex_lock(&bt->lock);
 	bt->running = false;
 	bt->idle_polls = 0;
+	cen_cig_state_clear(bt);
 	cen_hrb_clear(bt);
 	mutex_unlock(&bt->lock);
 	cancel_delayed_work_sync(&bt->poll);
@@ -1380,6 +1859,8 @@ static void cen_hci_reset(struct hci_dev *hdev)
 	bt->hrb_status_pending = false;
 	bt->hrb_sync_pending_wire = 0;
 	bt->hrb_sync_pending_orig = 0;
+	bt->cig_test_pending = false;
+	bt->last_remove_cig_valid = false;
 	paused = READ_ONCE(bt->transport_paused);
 	if (!paused && bt->bar && bt->arena) {
 		exec = readl(bt->bar + 0x18);
@@ -1449,6 +1930,24 @@ static int cen_hci_post_init(struct hci_dev *hdev)
 		WRITE_ONCE(bt->voice_hci_routed, false);
 	} else {
 		WRITE_ONCE(bt->voice_hci_routed, true);
+	}
+
+	WRITE_ONCE(bt->cig_allowlist_bypassed, false);
+	{
+		u8 mode = CEN_CIG_BYPASS_MODE_ONLY;
+
+		ret = cen_vendor_command(hdev, CEN_OP_CIG_ALLOWLIST_BYPASS,
+					 &mode, sizeof(mode));
+		if (ret) {
+			bt_dev_warn(hdev,
+				    "CIG allowlist bypass (0x%04x mode=%u) failed: %d; falling back to preset normalization",
+				    CEN_OP_CIG_ALLOWLIST_BYPASS, mode, ret);
+		} else {
+			WRITE_ONCE(bt->cig_allowlist_bypassed, true);
+			bt_dev_dbg(hdev,
+				   "CIG allowlist bypass enabled (0x%04x mode=%u)",
+				   CEN_OP_CIG_ALLOWLIST_BYPASS, mode);
+		}
 	}
 
 	WRITE_ONCE(bt->hrb_supported, false);
@@ -1559,6 +2058,202 @@ static int cen_hci_flush(struct hci_dev *hdev)
 	return 0;
 }
 
+/*
+ * Fallback for controllers that reject LE Set CIG Parameters (0x2062)
+ * outside a restricted set of BAP parameter combinations when 0xfd5f
+ * bypass is unavailable.
+ *
+ * Observed accepted combinations use SCA=7, Packing=1 (Interleaved),
+ * Framing=0 (Unframed), and PHY=2 (LE 2M) in both directions; accepted
+ * unidirectional sink combinations use a 10 ms SDU interval
+ * (c_int=10000, p_int=255, lat=95/5, rtn=13/0).
+ */
+static void cen_normalize_cig_params(struct cen_bt *bt, struct sk_buff *skb)
+{
+	struct hci_cp_le_set_cig_params *cp;
+	u32 c_int, p_int;
+	u16 c_sdu = 0, p_sdu = 0, c_lat, p_lat;
+	bool all_c_nonzero = true, any_p_nonzero = false;
+	u8 n;
+	int i;
+
+	if (!cen_cig_get_params(skb) || skb_ensure_writable(skb, skb->len))
+		return;
+	cp = (struct hci_cp_le_set_cig_params *)(skb->data + HCI_COMMAND_HDR_SIZE);
+	n = cp->num_cis;
+	c_int = get_unaligned_le24(cp->c_interval);
+	p_int = get_unaligned_le24(cp->p_interval);
+	c_lat = le16_to_cpu(cp->c_latency);
+	p_lat = le16_to_cpu(cp->p_latency);
+	for (i = 0; i < n; i++) {
+		u16 ci = le16_to_cpu(cp->cis[i].c_sdu);
+		u16 pi = le16_to_cpu(cp->cis[i].p_sdu);
+
+		if (ci == 0)
+			all_c_nonzero = false;
+		if (pi > 0)
+			any_p_nonzero = true;
+		if (ci > c_sdu)
+			c_sdu = ci;
+		if (pi > p_sdu)
+			p_sdu = pi;
+	}
+
+	bt_dev_dbg(bt->hdev,
+		   "LE Set CIG Params in: cig=%u int=%u/%u sca=%u pack=%u fram=%u lat=%u/%u n=%u max_sdu=%u/%u",
+		   cp->cig_id, c_int, p_int, cp->sca, cp->packing, cp->framing,
+		   c_lat, p_lat, n, c_sdu, p_sdu);
+
+	/* Unidirectional C->P (sink only): 10 ms BAP presets */
+	if (cen_cig_is_unidir_sink(cp)) {
+		u16 target_sdu = 0;
+
+		if (c_int != 10000) {
+			bt_dev_warn(bt->hdev,
+				    "LE Set CIG Params: unidir %u us (sdu=%u, n=%u) has no N1 preset; configure 10 ms BAP preset",
+				    c_int, c_sdu, n);
+			return;
+		}
+		if (n == 1) {
+			if (c_sdu <= 60)
+				target_sdu = 60;
+			else if (c_sdu <= 200)
+				target_sdu = 200;
+		} else {
+			if (c_sdu <= 40)
+				target_sdu = 40;
+			else if (c_sdu <= 60)
+				target_sdu = 60;
+			else if (c_sdu <= 100)
+				target_sdu = 100;
+		}
+		if (!target_sdu) {
+			bt_dev_warn(bt->hdev,
+				    "LE Set CIG Params: unidir 10 ms sdu=%u n=%u exceeds N1 allowlist",
+				    c_sdu, n);
+			return;
+		}
+
+		put_unaligned_le24(10000, cp->c_interval);
+		put_unaligned_le24(255, cp->p_interval);
+		cp->sca = 7;
+		cp->packing = 1;
+		cp->framing = 0;
+		cp->c_latency = cpu_to_le16(95);
+		cp->p_latency = cpu_to_le16(5);
+		for (i = 0; i < n; i++) {
+			cp->cis[i].c_sdu = cpu_to_le16(target_sdu);
+			cp->cis[i].p_sdu = 0;
+			cp->cis[i].c_phys = 0x02;
+			cp->cis[i].p_phys = 0x02;
+			cp->cis[i].c_rtn = 13;
+			cp->cis[i].p_rtn = 0;
+		}
+		bt_dev_dbg(bt->hdev,
+			   "LE Set CIG Params -> unidir preset: int=10000/255 lat=95/5 n=%u sdu=%u/0",
+			   n, target_sdu);
+		return;
+	}
+
+	/* Bidirectional (duplex): 7.5 ms and 10 ms BAP presets */
+	if (all_c_nonzero && any_p_nonzero) {
+		/*
+		 * The two-CIS fallback preset only models an asymmetric duplex
+		 * layout (uplink on CIS 0 only, matching BAP AC 8(ii)); leave
+		 * requests with a peripheral-to-central SDU on CIS 1 untouched.
+		 */
+		if (n == 2 && cp->cis[1].p_sdu)
+			return;
+		u16 c0_sdu = 0, p0_sdu = 0;
+		u16 lat = (c_int == 10000) ? 10 : 8;
+
+		if (c_int == 7500 && n == 1) {
+			if (c_sdu <= 60 && p_sdu <= 30) {
+				c0_sdu = 60;
+				p0_sdu = 30;
+			} else if (c_sdu <= 120 && p_sdu <= 60) {
+				c0_sdu = 120;
+				p0_sdu = 60;
+			}
+		} else if (c_int == 7500 && n == 2) {
+			if (c_sdu <= 30 && p_sdu <= 30) {
+				c0_sdu = 30;
+				p0_sdu = 30;
+			} else if (c_sdu <= 60 && p_sdu <= 60) {
+				c0_sdu = 60;
+				p0_sdu = 60;
+			}
+		} else if (c_int == 10000 && n == 2 && c_sdu <= 40 && p_sdu <= 40) {
+			c0_sdu = 40;
+			p0_sdu = 40;
+		}
+		if (!c0_sdu)
+			return;
+
+		put_unaligned_le24(c_int, cp->c_interval);
+		put_unaligned_le24(c_int, cp->p_interval);
+		cp->sca = 7;
+		cp->packing = 1;
+		cp->framing = 0;
+		cp->c_latency = cpu_to_le16(lat);
+		cp->p_latency = cpu_to_le16(lat);
+		cp->cis[0].c_sdu = cpu_to_le16(c0_sdu);
+		cp->cis[0].p_sdu = cpu_to_le16(p0_sdu);
+		cp->cis[0].c_phys = 0x02;
+		cp->cis[0].p_phys = 0x02;
+		cp->cis[0].c_rtn = 2;
+		cp->cis[0].p_rtn = 2;
+		if (n == 2) {
+			cp->cis[1].c_sdu = cpu_to_le16(c0_sdu);
+			cp->cis[1].p_sdu = 0;
+			cp->cis[1].c_phys = 0x02;
+			cp->cis[1].p_phys = 0x02;
+			cp->cis[1].c_rtn = 2;
+			cp->cis[1].p_rtn = 0;
+		}
+		bt_dev_dbg(bt->hdev,
+			   "LE Set CIG Params -> bidir preset: int=%u lat=%u n=%u sdu=%u/%u",
+			   c_int, lat, n, c0_sdu, p0_sdu);
+	}
+}
+
+static void cen_tune_cig_params(struct cen_bt *bt, struct sk_buff *skb)
+{
+	struct hci_cp_le_set_cig_params *cp;
+	u32 c_int, p_int;
+
+	if (!cen_cig_get_params(skb) || skb_ensure_writable(skb, skb->len))
+		return;
+	cp = (struct hci_cp_le_set_cig_params *)(skb->data + HCI_COMMAND_HDR_SIZE);
+
+	c_int = get_unaligned_le24(cp->c_interval);
+	p_int = get_unaligned_le24(cp->p_interval);
+	cp->packing = 1;
+	cp->sca = 7;
+	if (cen_cig_is_unidir_sink(cp)) {
+		put_unaligned_le24(255, cp->p_interval);
+		cp->p_latency = cpu_to_le16(5);
+		p_int = 255;
+	}
+
+	bt_dev_dbg(bt->hdev,
+		   "LE Set CIG Params tuned: cig=%u int=%u/%u sca=%u pack=%u fram=%u lat=%u/%u n=%u",
+		   cp->cig_id, c_int, p_int, cp->sca, cp->packing, cp->framing,
+		   le16_to_cpu(cp->c_latency), le16_to_cpu(cp->p_latency),
+		   cp->num_cis);
+}
+
+static void cen_cig_prepare_cmd(struct cen_bt *bt, struct sk_buff *skb)
+{
+	if (!READ_ONCE(bt->cig_allowlist_bypassed)) {
+		cen_normalize_cig_params(bt, skb);
+		return;
+	}
+	if (cen_cig_params_test_eligible(bt, skb))
+		return;
+	cen_tune_cig_params(bt, skb);
+}
+
 static int cen_hci_send(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct cen_bt *bt = hci_get_drvdata(hdev);
@@ -1642,6 +2337,8 @@ static int cen_hci_send(struct hci_dev *hdev, struct sk_buff *skb)
 			ret = -EMSGSIZE;
 			goto out;
 		}
+		if (opcode == HCI_OP_LE_SET_CIG_PARAMS)
+			cen_cig_prepare_cmd(bt, skb);
 	}
 	mutex_lock(&bt->lock);
 	/*
@@ -1667,6 +2364,7 @@ static int cen_hci_send(struct hci_dev *hdev, struct sk_buff *skb)
 	else if (skb_queue_len(queue) >= 64)
 		ret = -ENOBUFS;
 	else {
+		cen_cig_on_cmd_queued(bt, skb);
 		skb_queue_tail(queue, skb);
 		bt->idle_polls = 0;
 		if (!READ_ONCE(bt->transport_paused))
@@ -1733,9 +2431,28 @@ static int cen_status_show(struct seq_file *s, void *unused)
 		   bt->hdev->stat.sco_tx, bt->hdev->stat.sco_rx,
 		   skb_queue_len(&bt->sco_txq), skb_queue_len(&bt->iso_txq),
 		   bt->hdev->sco_mtu, bt->hdev->sco_pkts);
+	seq_printf(s, "iso_tx=%u iso_ring_head=%u iso_ring_tail=%u iso_ring_full=%u iso_mtu=%u iso_pkts=%u iso_cnt=%u\n",
+		   bt->iso_tx, bt->iso_tx_head,
+		   bt->aux[2].opened ? cen_tail(bt, 5) : 0,
+		   bt->iso_ring_full,
+		   bt->hdev->iso_mtu, bt->hdev->iso_pkts,
+		   bt->hdev->iso_cnt);
+	seq_printf(s, "cig_allowlist_bypassed=%u\n",
+		   READ_ONCE(bt->cig_allowlist_bypassed));
+	{
+		unsigned int n_cis = 0;
+
+		for (i = 0; i < CEN_MAX_CIS_CONNS; i++)
+			if (bt->cis_conns[i].valid)
+				n_cis++;
+		seq_printf(s, "active_cigs=%*pbl active_cis=%u cig_oom_logged=%u\n",
+			   CEN_MAX_CIGS, bt->active_cigs, n_cis,
+			   bt->cig_oom_logged);
+	}
 	seq_printf(s, "messages=%u message_head=%u\n", bt->message_tag, bt->message_head);
 	seq_printf(s, "idle_polls=%u poll_delay_ms=%u poll_max_ms=%u\n",
 		   bt->idle_polls,
+		   cen_has_rt_audio(bt->hdev) ? 1 :
 		   cen_poll_delay_ms(bt->idle_polls, cen_poll_max_ms(bt->hdev)),
 		   cen_poll_max_ms(bt->hdev));
 	for (i = 0; i < ARRAY_SIZE(cen_aux_specs); i++)
@@ -1815,6 +2532,7 @@ static int cen_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	hdev->bus = HCI_PCI;
 	hdev->open = cen_hci_open;
 	hdev->close = cen_hci_close;
+	hdev->shutdown = cen_hci_shutdown;
 	hdev->flush = cen_hci_flush;
 	hdev->send = cen_hci_send;
 	hdev->setup = cen_hci_setup;
@@ -1864,6 +2582,18 @@ static void cen_remove(struct pci_dev *pdev)
 	mutex_unlock(&bt->lock);
 	cancel_delayed_work_sync(&bt->fault_work);
 	debugfs_remove_recursive(bt->debug);
+	/*
+	 * hci_unregister_dev() sets HCI_UNREGISTER before closing the device,
+	 * which makes hci_dev_shutdown() skip hdev->shutdown(). Tear down any
+	 * active CIS/CIG state here while the HCI device is still up.
+	 */
+	if (test_bit(HCI_UP, &bt->hdev->flags)) {
+		hci_req_sync_lock(bt->hdev);
+		if (test_bit(HCI_UP, &bt->hdev->flags) &&
+		    !hci_dev_test_flag(bt->hdev, HCI_USER_CHANNEL))
+			cen_hci_shutdown(bt->hdev);
+		hci_req_sync_unlock(bt->hdev);
+	}
 	hci_unregister_dev(bt->hdev);
 	cen_hci_close(bt->hdev);
 	hci_free_dev(bt->hdev);

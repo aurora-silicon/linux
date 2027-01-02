@@ -241,6 +241,8 @@ static void cen_restore_pci(struct cen_bt *bt)
 	restore_pci_calls++;
 }
 
+static void cen_cig_state_clear(struct cen_bt *bt) { (void)bt; }
+
 static int cen_resume(struct device *dev);
 '''
 
