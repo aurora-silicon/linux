@@ -443,6 +443,20 @@ static inline bool subpage_pte_pages_stable(pte_t *dst_pte, pte_t *src_pte,
 	       pmd_same(dst_pmdval, pmdp_get_lockless(dst_pmd));
 }
 
+/* Caller holds src_ptl while orig_src is present and maps an anon slot. */
+bool uffd_subpage_pte_anon_exclusive(struct mm_struct *mm, pte_t orig_src)
+{
+	struct mm_subpage *slot;
+	bool exclusive;
+
+	slot = mm_subpage_get_from_phys(pte_phys_mm(mm, orig_src));
+	if (!slot)
+		return false;
+	exclusive = mm_subpage_is_exclusive(slot);
+	mm_subpage_put(slot);
+	return exclusive;
+}
+
 long uffd_subpage_move_present(struct mm_struct *mm,
 			       struct vm_area_struct *dst_vma,
 			       struct vm_area_struct *src_vma,
@@ -495,6 +509,13 @@ out:
 	return ret;
 }
 
+static pte_t uffd_subpage_moved_swap_pte(pte_t orig_src)
+{
+	if (pgtable_supports_soft_dirty())
+		orig_src = pte_swp_mksoft_dirty(orig_src);
+	return pte_swp_clear_uffd(orig_src);
+}
+
 /* Both PTLs and, if present, the swap-cache folio lock are held. */
 static int move_swap_subpage(struct mm_struct *mm,
 			     struct vm_area_struct *dst_vma,
@@ -528,8 +549,7 @@ static int move_swap_subpage(struct mm_struct *mm,
 	}
 	/* No mapping count changes: the same-mm exclusive swap PTE is transferred. */
 	orig_src = ptep_get_and_clear(mm, src_addr, src_pte);
-	if (pgtable_supports_soft_dirty())
-		orig_src = pte_swp_mksoft_dirty(orig_src);
+	orig_src = uffd_subpage_moved_swap_pte(orig_src);
 	set_pte_at(mm, dst_addr, dst_pte, orig_src);
 	if (slot)
 		mm_subpage_move_finish(&move);
@@ -559,3 +579,7 @@ int uffd_subpage_move_swap_pte(struct mm_struct *mm,
 	double_pt_unlock(dst_ptl, src_ptl);
 	return ret;
 }
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST)
+#include "user-subpage-uffd-test.c"
+#endif

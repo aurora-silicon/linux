@@ -33,6 +33,7 @@ bool uffd_subpage_try_shmem_hole(struct vm_area_struct *vma, pmd_t *pmd,
 bool uffd_subpage_shmem_range_missing(struct vm_area_struct *dst_vma,
 				      struct folio *folio, pgoff_t pgoff,
 				      unsigned long dst_addr);
+bool uffd_subpage_pte_anon_exclusive(struct mm_struct *mm, pte_t orig_src);
 long uffd_subpage_move_present(struct mm_struct *mm,
 			       struct vm_area_struct *dst_vma,
 			       struct vm_area_struct *src_vma,
@@ -222,6 +223,12 @@ static inline bool uffd_subpage_shmem_range_missing(struct vm_area_struct *dst_v
 						    struct folio *folio,
 						    pgoff_t pgoff,
 						    unsigned long dst_addr)
+{
+	return false;
+}
+
+static inline bool uffd_subpage_pte_anon_exclusive(struct mm_struct *mm,
+						   pte_t orig_src)
 {
 	return false;
 }
