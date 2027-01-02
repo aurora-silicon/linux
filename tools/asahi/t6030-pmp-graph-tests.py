@@ -104,8 +104,10 @@ def main():
         names.insert(0, 'static void apple_pmp_report_dvfs_write(')
     # Skip the forward declaration of the seed check.
     seed = re.search(r'static bool apple_pmp_start_holding_nonseed\([^;]*?\n\{', source)[0]
-    names.extend(['static bool apple_pmp_report_of(', seed,
-                  'void apple_pmp_report_sleep(', 'void apple_pmp_report_wake('])
+    names.extend(['static bool apple_pmp_report_of(', seed])
+    names.extend(name for name in ('static void apple_pmp_report_sleep_one(',
+                                   'static void apple_pmp_report_wake_one(') if name in source)
+    names.extend(['void apple_pmp_report_sleep(', 'void apple_pmp_report_wake('])
     entry_type = re.search(r'struct apple_pmp_report_entry \{.*?\n\};', source, re.S)[0]
     snap_match = re.search(r'struct apple_pmp_entry_snap \{.*?\n\};', source, re.S)
     if snap_match:
@@ -262,11 +264,12 @@ def main():
             ('skip-supplier-wait', 'apple_pmp_report_wait_ready(entry, msecs_to_jiffies(timeout_ms))', '((void)timeout_ms, 0)'),
         ]
         if 'static void apple_pmp_report_replay_dvfs(' in source:
+            wake_tabs = '\t\t' if 'static void apple_pmp_report_wake_one(' in source else '\t\t\t'
             controls += [
                 ('release-invalid', 'ent->dvfs_on : PMP_DVFS_VALID', 'ent->dvfs_on : 0'),
                 ('replay-empty', 'if (rep->dvfs_shadow[i])', 'if (true)'),
-                ('skip-wake-replay', 'apple_pmp_report_replay_dvfs(rep);\n\t\t\twant',
-                 '(void)0;\n\t\t\twant'),
+                ('skip-wake-replay', 'apple_pmp_report_replay_dvfs(rep);\n' + wake_tabs + 'want',
+                 '(void)0;\n' + wake_tabs + 'want'),
             ]
         if sleep:
             sleep_unacked_old = (

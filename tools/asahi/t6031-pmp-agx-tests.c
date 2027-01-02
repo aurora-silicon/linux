@@ -31,6 +31,7 @@ typedef uint8_t u8;
 	.actual = PMP_FLOOR_READ(_ack), \
 	.status = PMP_FLOOR_READ(1)
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
 struct device_node {
@@ -69,6 +70,7 @@ struct apple_pmp_report {
 	int lock;
 	struct apple_pmp_report *list;
 	u64 shadow, known;
+	u64 flushed;
 	bool defer, crashed;
 	struct device_node *native_pmp;
 };

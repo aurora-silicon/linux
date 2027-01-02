@@ -750,6 +750,136 @@ static void pmp_ready_work_replay_test(struct kunit *test)
 	pst_drain(t);
 }
 
+/*
+ * The flush itself waits for the acknowledgments. A request the PMP left
+ * unanswered is then over for every display processor that asks about it in
+ * turn: -EIO would have each of them wait for it again. An answered request,
+ * a late acknowledgment and a request made since are not affected.
+ */
+static void pmp_ready_work_unanswered_test(struct kunit *test)
+{
+	struct apple_pmp_report_entry *ent;
+	struct pst *t = pst_new_dvfs(test, &ent, true);
+
+	t->rep.start = NULL;
+	t->rep.defer = true;
+	INIT_DELAYED_WORK(&t->rep.ready_work, apple_pmp_report_ready_work);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pst_cancel_ready_work, &t->rep), 0);
+	t->rep.known = PST_SEED;
+	t->rep.shadow = PST_SEED;
+	pst_write(t, pst_dvfs_offsets.status, PMP_REPORT_READY);
+	pst_write(t, pst_dvfs_offsets.actual, PST_ACK);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -EIO);
+
+	apple_pmp_report_ready_work(&t->rep.ready_work.work);
+	KUNIT_EXPECT_EQ(test, t->rep.ready_want, PST_SEED);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 0), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -ETIMEDOUT);
+
+	pst_write(t, pst_dvfs_offsets.tgt_read, PST_SEED | BIT_ULL(9));
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 9), -EIO);
+
+	pst_write(t, pst_dvfs_offsets.actual, PST_SEED);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), 0);
+	pst_drain(t);
+}
+
+/* What the flush leaves while it waits: both requests of the seed handed over. */
+static void pst_flush_begin(struct pst *t)
+{
+	t->rep.start = NULL;
+	t->rep.known = PST_SEED;
+	t->rep.shadow = PST_SEED;
+	t->rep.defer = false;
+	t->rep.flushed = PST_SEED;
+	t->rep.flush_timeout = false;
+	pst_write(t, pst_dvfs_offsets.status, PMP_REPORT_READY);
+	pst_write(t, pst_dvfs_offsets.tgt_read, PST_SEED);
+	pst_write(t, pst_dvfs_offsets.actual, 0);
+}
+
+/*
+ * A timeout of the flush belongs to the requests it handed over. One that was
+ * withdrawn and made again is a new request, whether that was after the
+ * timeout or while the flush was still waiting.
+ */
+static void pmp_flush_timeout_epoch_test(struct kunit *test)
+{
+	struct apple_pmp_report_entry *ent;
+	struct pst *t = pst_new_dvfs(test, &ent, true);
+	struct apple_pmp_entry_snap snap = { .prev_known = true, .prev_shadow = true };
+
+	/* Acknowledged late, withdrawn, made again. */
+	pst_flush_begin(t);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -EIO);
+	t->rep.flush_timeout = true;
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -ETIMEDOUT);
+	pst_write(t, pst_dvfs_offsets.actual, PST_SEED);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&t->rep, 5, false, true), 0);
+	pst_write(t, pst_dvfs_offsets.actual, 0);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&t->rep, 5, true, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -EIO);
+	/* The other request of the same flush did not change. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 0), -ETIMEDOUT);
+
+	/* Withdrawn and made again before the flush gives up. */
+	pst_flush_begin(t);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&t->rep, 5, false, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&t->rep, 5, true, true), 0);
+	t->rep.flush_timeout = true;
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -EIO);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 0), -ETIMEDOUT);
+
+	/* Asking again for what is requested already makes no new request. */
+	pst_flush_begin(t);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&t->rep, 5, true, true), 0);
+	t->rep.flush_timeout = true;
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -ETIMEDOUT);
+
+	/* A rollback that turns the request back on makes a new one. */
+	pst_flush_begin(t);
+	t->rep.flush_timeout = true;
+	t->rep.shadow &= ~BIT_ULL(5);
+	ent->id = 5;
+	apple_pmp_report_entry_restore(&t->rep, ent, &snap);
+	KUNIT_EXPECT_EQ(test, t->rep.shadow, PST_SEED);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -EIO);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 0), -ETIMEDOUT);
+	pst_drain(t);
+}
+
+/*
+ * A system sleep withdraws every request, and the wake makes them again. Not
+ * through the public functions: on a Mac these also reach the reports in use.
+ */
+static void pmp_flush_timeout_sleep_test(struct kunit *test)
+{
+	struct apple_pmp_report_entry *ent;
+	struct pst *t = pst_new_dvfs(test, &ent, true);
+
+	/* The flush gives up before the sleep. */
+	pst_flush_begin(t);
+	t->rep.flush_timeout = true;
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -ETIMEDOUT);
+	apple_pmp_report_sleep_one(&t->rep, false);
+	pst_write(t, pst_dvfs_offsets.actual, PST_SEED);
+	apple_pmp_report_wake_one(&t->rep, false);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), 0);
+	pst_write(t, pst_dvfs_offsets.actual, PST_ACK);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -EIO);
+
+	/* The flush gives up after the wake. */
+	pst_flush_begin(t);
+	apple_pmp_report_sleep_one(&t->rep, false);
+	pst_write(t, pst_dvfs_offsets.actual, PST_SEED);
+	apple_pmp_report_wake_one(&t->rep, false);
+	t->rep.flush_timeout = true;
+	pst_write(t, pst_dvfs_offsets.actual, PST_ACK);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 5), -EIO);
+	pst_drain(t);
+}
+
 static struct kunit_case pmp_start_cases[] = {
 	KUNIT_CASE(pmp_start_t6030_deferred_external_test),
 	KUNIT_CASE(pmp_start_t6030_external_first_test),
@@ -774,6 +904,9 @@ static struct kunit_case pmp_start_cases[] = {
 	KUNIT_CASE(pmp_start_nonseed_no_ack_skips_poll_test),
 	KUNIT_CASE(pmp_dvfs_sleep_release_test),
 	KUNIT_CASE(pmp_ready_work_replay_test),
+	KUNIT_CASE(pmp_ready_work_unanswered_test),
+	KUNIT_CASE(pmp_flush_timeout_epoch_test),
+	KUNIT_CASE(pmp_flush_timeout_sleep_test),
 	{}
 };
 
