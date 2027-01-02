@@ -7507,7 +7507,7 @@ static void _dcp_poweron(struct apple_dcp *dcp)
 static bool dcp_panel_handover_taken;
 
 /*
- * J293 on DCP 13.5 finds its panel already on from the boot loader
+ * J293 and J313 on DCP 13.5 find their panel already on from the boot loader
  * (set_device_enabled 1 -> 1), so the first power-on only sets a mode:
  * the firmware never powers up its video interface or LTM block and
  * logs that it could not find the Backlight service. It then accepts
@@ -9892,6 +9892,43 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 }
 
 /*
+ * J313 BrightnessLCD::nitsToDBV on pre-27 firmware (measured on 13.5)
+ * rejects 395 nits and above: iDAC 1956 is accepted and 1957 is not, so
+ * 394 is the brightest level that applies.  apple,max-brightness on this
+ * panel is 420; 100% must land on 394 on those firmware versions while
+ * firmware 27.x keeps the device-tree maximum.
+ */
+#define DCP_J313_MAX_NITS 394U
+
+static bool dcp_panel_is_j313(const struct apple_dcp *dcp,
+			      const struct device_node *panel_np)
+{
+	if (panel_np && of_device_is_compatible(panel_np, "apple,panel-j313"))
+		return true;
+	if (dcp->panel_identity &&
+	    (!strcmp(dcp->panel_identity->metadata.name, "J313") ||
+	     !strcmp(dcp->panel_identity->adt.name, "J313")))
+		return true;
+	return false;
+}
+
+static void dcp_panel_apply_j313_cap(struct apple_dcp *dcp,
+				     const struct device_node *panel_np)
+{
+	if (!dcp_panel_is_j313(dcp, panel_np) ||
+	    dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		return;
+
+	if (dcp->brightness.maximum > DCP_J313_MAX_NITS) {
+		dcp->brightness.maximum = DCP_J313_MAX_NITS;
+		if (dcp->brightness.nits > (int)DCP_J313_MAX_NITS)
+			dcp->brightness.nits = DCP_J313_MAX_NITS;
+		dev_info(dcp->dev, "capping panel backlight at %u nits\n",
+			 DCP_J313_MAX_NITS);
+	}
+}
+
+/*
  * The boot loader hands a panel over lit as an available simple-framebuffer
  * whose "panel" points at it, until the first power-on has cycled it (see
  * dcp_panel_handover_taken).
@@ -10079,13 +10116,19 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 		}
 
 		dcp_panel_read_dimensions(dcp, panel_np);
-		if (of_device_is_compatible(panel_np, "apple,panel-j293"))
+		/* Read target metadata before panel-identity checks (e.g. J313). */
+		dcp_panel_read_adt(dcp);
+		if (dcp_panel_is_j313(dcp, panel_np)) {
 			dcp->panel_cold_poweron =
 				dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
 				dcp_panel_handed_over(panel_np);
+			dcp_panel_apply_j313_cap(dcp, panel_np);
+		} else if (of_device_is_compatible(panel_np, "apple,panel-j293")) {
+			dcp->panel_cold_poweron =
+				dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+				dcp_panel_handed_over(panel_np);
+		}
 		of_node_put(panel_np);
-		/* Read target metadata for H17P and desktop firmware alike. */
-		dcp_panel_read_adt(dcp);
 		dcp_v27_load_prc_cal(dcp);
 		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
 		dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
