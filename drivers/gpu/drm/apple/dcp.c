@@ -20113,6 +20113,11 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8142 = {
 	.s2r_v27_only = true,
 	.s2r_no_secure_port = true,
 	.s2r_layout = &dcp_s2r_t8142,
+	/*
+	 * Firmware 27 only. Measured on J815 (LCD); J704's mini-LED panel goes
+	 * through the compensation setup of T6050, see dcp_v27_prc_cal_needed().
+	 */
+	.v27_idle_cache = true,
 	.fw27_xrgb_alpha_only = true,
 	.ext_holds_int_pipe = true,
 };
