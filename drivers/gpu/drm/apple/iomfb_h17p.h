@@ -17,9 +17,8 @@ static_assert(sizeof(struct dcp_swap_submit_req_h17p) == 0xe9c);
 static_assert(sizeof(struct dcp_swap_submit_resp_h17p) == 0x0c);
 
 /*
- * Retired presents kept until a later one completes. Also the most
- * framebuffers one slot keeps for the owner, and for each peer engine, until
- * a displayed present replaces it (iomfb_slot_fits_h17p()).
+ * The most framebuffers one slot keeps for the owner, and for each peer
+ * engine, until a displayed present replaces it (iomfb_slot_fits_h17p()).
  */
 #define IOMFB_DROPPED_MAX	8
 
@@ -36,9 +35,14 @@ struct dcp_present_state_h17p {
 	/*
 	 * Presents retired without a completion or an abort, until the firmware
 	 * completes a later one: a late completion of any of them is ignored.
+	 * Swap IDs ascend, so the first and the last tell them all.  A firmware
+	 * that starts anew may begin them again.  That does no harm: a completion
+	 * is compared with the present in flight first, and the first present
+	 * that completes ends this.
 	 */
-	unsigned int nr_retired;
-	u32 retired[IOMFB_DROPPED_MAX];
+	bool has_retired;
+	u32 first_retired;
+	u32 last_retired;
 	/*
 	 * The Type-C attachment the present was begun for, as counted by the
 	 * detaches (typec_unplugs): see iomfb_present_begun_h17p().
@@ -99,41 +103,54 @@ dcp_present_was_aborted_h17p(const struct dcp_present_state_h17p *state,
 }
 
 /*
- * The swap watchdog retires an accepted present that neither completed nor
- * was aborted in time.  Nothing from the firmware ended it, so unlike an
- * aborted one it may still complete: it is kept until a later present
- * completes.  Without room for it, the present stays in flight.
- */
-static inline bool
-dcp_present_retire_h17p(struct dcp_present_state_h17p *state, u32 swap_id)
-{
-	if (!state->pending || !state->accepted || state->swap_id != swap_id ||
-	    state->nr_retired >= IOMFB_DROPPED_MAX)
-		return false;
-	state->pending = false;
-	state->accepted = false;
-	state->retired[state->nr_retired++] = swap_id;
-	return true;
-}
-
-/* Record a retired paired present ID on a peer engine so a late completion
- * arriving after the pair stops is ignored instead of crashing the peer.
+ * Record a retired present, also a paired one on a peer engine
+ * (dcp_present_record_peer_h17p()).
  */
 static inline void
 dcp_present_record_retired_h17p(struct dcp_present_state_h17p *state,
 				u32 swap_id)
 {
-	unsigned int i;
+	if (!state->has_retired || (s32)(swap_id - state->first_retired) < 0)
+		state->first_retired = swap_id;
+	if (!state->has_retired || (s32)(swap_id - state->last_retired) > 0)
+		state->last_retired = swap_id;
+	state->has_retired = true;
+}
 
-	for (i = 0; i < state->nr_retired; i++)
-		if (state->retired[i] == swap_id)
-			return;
-	if (state->nr_retired >= IOMFB_DROPPED_MAX) {
-		for (i = 1; i < IOMFB_DROPPED_MAX; i++)
-			state->retired[i - 1] = state->retired[i];
-		state->nr_retired = IOMFB_DROPPED_MAX - 1;
+/*
+ * The swap watchdog retires an accepted present that neither completed nor
+ * was aborted in time.  Nothing from the firmware ended it, so unlike an
+ * aborted one it may still complete: it is known until a later present
+ * completes.
+ */
+static inline bool
+dcp_present_retire_h17p(struct dcp_present_state_h17p *state, u32 swap_id)
+{
+	if (!state->pending || !state->accepted || state->swap_id != swap_id)
+		return false;
+	state->pending = false;
+	state->accepted = false;
+	dcp_present_record_retired_h17p(state, swap_id);
+	return true;
+}
+
+/*
+ * A peer engine may complete a paired present late, after the pair stopped.
+ * Record on it what its @owner has retired or the firmware aborted, so that this
+ * is ignored instead of crashing the peer.
+ */
+static inline void
+dcp_present_record_peer_h17p(struct dcp_present_state_h17p *peer,
+			     const struct dcp_present_state_h17p *owner)
+{
+	if (owner->has_retired) {
+		dcp_present_record_retired_h17p(peer, owner->first_retired);
+		dcp_present_record_retired_h17p(peer, owner->last_retired);
 	}
-	state->retired[state->nr_retired++] = swap_id;
+	if (owner->has_last_aborted) {
+		peer->has_last_aborted = true;
+		peer->last_aborted = owner->last_aborted;
+	}
 }
 
 /* Whether @swap_id was retired; a completion for it is late, not unexpected. */
@@ -141,12 +158,8 @@ static inline bool
 dcp_present_was_retired_h17p(const struct dcp_present_state_h17p *state,
 			     u32 swap_id)
 {
-	unsigned int i;
-
-	for (i = 0; i < state->nr_retired; i++)
-		if (state->retired[i] == swap_id)
-			return true;
-	return false;
+	return state->has_retired && (s32)(swap_id - state->first_retired) >= 0 &&
+	       (s32)(state->last_retired - swap_id) >= 0;
 }
 
 static inline bool
@@ -157,7 +170,7 @@ dcp_present_complete_h17p(struct dcp_present_state_h17p *state, u32 swap_id)
 	state->pending = false;
 	state->accepted = false;
 	/* The firmware is past every present before this one. */
-	state->nr_retired = 0;
+	state->has_retired = false;
 	return true;
 }
 

@@ -147,7 +147,8 @@ static void h17p_present_abort_test(struct kunit *test)
 
 static void h17p_present_retire_test(struct kunit *test)
 {
-	struct dcp_present_state_h17p state = {};
+	struct dcp_present_state_h17p state = {}, peer = {};
+	const u32 first = U32_MAX - 20;
 	u32 id;
 
 	/* Only an accepted present in flight is retired. */
@@ -190,19 +191,41 @@ static void h17p_present_retire_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_present_was_retired_h17p(&state, 8));
 	KUNIT_EXPECT_TRUE(test, dcp_present_was_aborted_h17p(&state, 9));
 
-	/* At most IOMFB_DROPPED_MAX are kept: the next present stays in flight. */
-	for (id = 100; id < 100 + IOMFB_DROPPED_MAX; id++) {
+	/* However many follow each other, also as the IDs wrap around. */
+	for (id = first; id != 100; id++) {
 		KUNIT_ASSERT_TRUE(test, dcp_present_begin_h17p(&state, id));
 		KUNIT_ASSERT_TRUE(test, dcp_present_submit_h17p(&state, id, true));
 		KUNIT_ASSERT_TRUE(test, dcp_present_retire_h17p(&state, id));
 	}
-	KUNIT_ASSERT_TRUE(test, dcp_present_begin_h17p(&state, id));
-	KUNIT_ASSERT_TRUE(test, dcp_present_submit_h17p(&state, id, true));
-	KUNIT_EXPECT_FALSE(test, dcp_present_retire_h17p(&state, id));
-	KUNIT_EXPECT_TRUE(test, state.pending);
-	KUNIT_EXPECT_TRUE(test, dcp_present_was_retired_h17p(&state, 100));
-	KUNIT_EXPECT_FALSE(test, dcp_present_was_retired_h17p(&state, id));
-	KUNIT_EXPECT_TRUE(test, dcp_present_complete_h17p(&state, id));
+	for (id = first; id != 100; id++)
+		KUNIT_ASSERT_TRUE(test, dcp_present_was_retired_h17p(&state, id));
+	KUNIT_EXPECT_FALSE(test, dcp_present_was_retired_h17p(&state, first - 1));
+	KUNIT_EXPECT_FALSE(test, dcp_present_was_retired_h17p(&state, 100));
+	KUNIT_ASSERT_TRUE(test, dcp_present_begin_h17p(&state, 100));
+	KUNIT_ASSERT_TRUE(test, dcp_present_submit_h17p(&state, 100, true));
+	KUNIT_EXPECT_TRUE(test, dcp_present_complete_h17p(&state, 100));
+	KUNIT_EXPECT_FALSE(test, dcp_present_was_retired_h17p(&state, 99));
+
+	/* A peer engine may hear of a later one first. */
+	dcp_present_record_retired_h17p(&state, 110);
+	dcp_present_record_retired_h17p(&state, 108);
+	dcp_present_record_retired_h17p(&state, 109);
+	for (id = 107; id < 112; id++)
+		KUNIT_EXPECT_EQ(test, dcp_present_was_retired_h17p(&state, id),
+				id >= 108 && id <= 110);
+
+	/* As the pair stops, it gets all of them, and the one aborted last. */
+	KUNIT_ASSERT_TRUE(test, dcp_present_begin_h17p(&state, 120));
+	KUNIT_ASSERT_TRUE(test, dcp_present_submit_h17p(&state, 120, true));
+	KUNIT_ASSERT_TRUE(test, dcp_present_abort_h17p(&state, 120));
+	dcp_present_record_peer_h17p(&peer, &(struct dcp_present_state_h17p){});
+	KUNIT_EXPECT_FALSE(test, peer.has_retired || peer.has_last_aborted);
+	dcp_present_record_peer_h17p(&peer, &state);
+	for (id = 107; id < 112; id++)
+		KUNIT_EXPECT_EQ(test, dcp_present_was_retired_h17p(&peer, id),
+				id >= 108 && id <= 110);
+	KUNIT_EXPECT_TRUE(test, dcp_present_was_aborted_h17p(&peer, 120));
+	KUNIT_EXPECT_FALSE(test, peer.pending);
 }
 
 static void h17p_interchange_surface_wire_test(struct kunit *test)

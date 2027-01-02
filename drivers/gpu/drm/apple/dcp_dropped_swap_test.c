@@ -60,6 +60,8 @@ struct dropped_test {
 	bool unplugged;
 	/* The swap watchdog ran, and only says so (dropped_test_hold_watchdog()). */
 	bool watchdog_ran, watchdog_held;
+	/* How often the channels are still found idle (unplug_test_busy_again()). */
+	unsigned int idle_checks;
 	/* The firmware accepted a swap submitted through the fake transport. */
 	struct completion submitted;
 	u8 reply[0x1000];
@@ -917,8 +919,8 @@ static void replaced_poweroff_sends_teardown_test(struct kunit *test)
 }
 
 /*
- * The accepted present cannot be retired, the retired ones having no room
- * left: nothing is sent behind it, and the swap watchdog stays armed.
+ * The accepted present cannot be retired, as a firmware call is unanswered:
+ * nothing is sent behind it, and the swap watchdog stays armed.
  */
 static void unplugged_present_held_test(struct kunit *test)
 {
@@ -927,7 +929,7 @@ static void unplugged_present_held_test(struct kunit *test)
 
 	dropped_test_hold_watchdog(t);
 	dropped_test_present(test, t, 0, &t->fb[1]);
-	dcp->present_state_h17p.nr_retired = IOMFB_DROPPED_MAX;
+	atomic_set(&dcp->pending_acks, 1);
 	unplug_test_unplug(test, t);
 	dropped_test_stop_watchdog(t);
 
@@ -936,7 +938,46 @@ static void unplugged_present_held_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp->present_state_h17p.pending);
 	KUNIT_EXPECT_TRUE(test, dropped_test_watched(t));
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
-	dcp->present_state_h17p.nr_retired = 0;
+	atomic_set(&dcp->pending_acks, 0);
+}
+
+/* A callback of the firmware starts after that many checks. */
+static bool unplug_test_busy_again(struct apple_dcp *dcp)
+{
+	struct dropped_test *t = container_of(dcp, struct dropped_test, dcp);
+
+	if (!t->idle_checks)
+		return false;
+	t->idle_checks--;
+	return true;
+}
+
+/*
+ * The same with a callback that starts only while the present is looked at, one
+ * check later each time: until the present is retired, it has its watchdog.
+ */
+static void unplugged_present_busy_again_test(struct kunit *test)
+{
+	struct dropped_test *t = unplug_test_init(test);
+	struct dcp_present_state_h17p *state = &t->dcp.present_state_h17p;
+	unsigned int checks;
+
+	dropped_test_hold_watchdog(t);
+	dropped_test_present(test, t, 0, &t->fb[1]);
+	unplug_test_unplug(test, t);
+	kunit_activate_static_stub(test, iomfb_channels_idle, unplug_test_busy_again);
+	/* The wait for the present's reply takes the first two. */
+	for (checks = 2; state->pending && checks < 8; checks++) {
+		dropped_test_stop_watchdog(t);
+		t->idle_checks = checks;
+		KUNIT_EXPECT_TRUE(test, iomfb_end_unplugged_session_h17p(&t->dcp));
+		KUNIT_EXPECT_EQ(test, dropped_test_watched(t), state->pending);
+		if (state->pending)
+			KUNIT_EXPECT_FALSE(test, t->present[0].released);
+	}
+	KUNIT_EXPECT_GT(test, checks, 3U);
+	KUNIT_EXPECT_TRUE(test, dcp_present_was_retired_h17p(state, t->present[0].swap_id));
+	KUNIT_EXPECT_EQ(test, t->calls, 0U);
 }
 
 /*
@@ -951,7 +992,7 @@ static void unplugged_held_replaced_test(struct kunit *test)
 
 	dropped_test_hold_watchdog(t);
 	dropped_test_present(test, t, 0, &t->fb[1]);
-	dcp->present_state_h17p.nr_retired = IOMFB_DROPPED_MAX;
+	atomic_set(&dcp->pending_acks, 1);
 	unplug_test_unplug(test, t);
 	dcp_typec_fw_hotplug(dcp, true);
 	dropped_test_stop_watchdog(t);
@@ -959,7 +1000,7 @@ static void unplugged_held_replaced_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, iomfb_end_unplugged_session_h17p(dcp));
 	KUNIT_EXPECT_TRUE(test, dropped_test_watched(t));
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
-	dcp->present_state_h17p.nr_retired = 0;
+	atomic_set(&dcp->pending_acks, 0);
 }
 
 /*
@@ -1181,33 +1222,79 @@ static void stop_deferred_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
 }
 
+/* Send a present again, as another one with the swap ID @swap_id. */
+static void dropped_test_present_as(struct kunit *test, struct dropped_test *t, u32 swap_id,
+				    struct drm_framebuffer *fb)
+{
+	t->present[0] = (struct dropped_present){
+		.t = t,
+		.swap_id = swap_id,
+		.transaction.start = dropped_test_start,
+		.transaction.release = dropped_test_release,
+	};
+	dropped_test_present(test, t, 0, fb);
+}
+
 /*
- * Without a completed present for IOMFB_DROPPED_MAX dropped ones, the next one
- * is not retired: the display is retrained as before and the queue is left to
- * its timeout.
+ * The mode of a display that is not there is set over and over, and the present
+ * after each of them is dropped.  However many that are, each is retired, and
+ * the queue never gets to its timeout.  The firmware keeps only framebuffers it
+ * may still read, and a late completion of any of these presents is ignored.
+ * The display comes back: the next present completes, and ends all that.
  */
-static void dropped_present_bounded_test(struct kunit *test)
+static void dropped_present_series_test(struct kunit *test)
 {
 	struct dropped_test *t = dropped_test_external(test);
 	struct apple_dcp *dcp = &t->dcp;
 	struct dcp_present_state_h17p *state = &dcp->present_state_h17p;
-	unsigned int i;
+	unsigned int i, n = 3 * IOMFB_DROPPED_MAX;
 
-	/* As IOMFB_DROPPED_MAX retirements leave the present state and list. */
-	for (i = 0; i < IOMFB_DROPPED_MAX; i++) {
-		KUNIT_ASSERT_TRUE(test, dcp_present_begin_h17p(state, 100 + i));
-		KUNIT_ASSERT_TRUE(test, dcp_present_submit_h17p(state, 100 + i, true));
-		KUNIT_ASSERT_TRUE(test, dcp_present_retire_h17p(state, 100 + i));
-		list_add_tail(&dropped_test_scanout(test, &t->fb[0])->link, &dcp->iomfb.dropped);
+	for (i = 0; i < n; i++) {
+		dropped_test_present_as(test, t, DROPPED_SWAP_ID + i, &t->fb[1 + i % 2]);
+		KUNIT_ASSERT_EQ(test, dropped_test_settle(test, t), 0);
+		KUNIT_ASSERT_TRUE(test, t->present[0].released);
+		KUNIT_ASSERT_FALSE(test, delayed_work_pending(&dcp->iomfb.timeout));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->mode_state.valid));
 	}
-	dropped_test_present(test, t, 0, &t->fb[1]);
-	/* The watchdog gives up on the present, and retrains. */
-	KUNIT_EXPECT_EQ(test, dropped_test_settle(test, t), -ETIMEDOUT);
-	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->mode_state.valid));
-	KUNIT_EXPECT_TRUE(test, state->pending);
+	for (i = 0; i < 3; i++)
+		KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[i]), 2U);
+	KUNIT_EXPECT_EQ(test, list_count_nodes(&dcp->iomfb.dropped), 2);
+
+	for (i = 0; i < n; i++)
+		KUNIT_ASSERT_EQ(test, dropped_test_deliver(t, DROPPED_SWAP_ID + i), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_EQ(test, list_count_nodes(&dcp->iomfb.dropped), 2);
+
+	dropped_test_present_as(test, t, DROPPED_SWAP_ID + n, &t->fb[1]);
+	KUNIT_ASSERT_EQ(test, dropped_test_deliver(t, DROPPED_SWAP_ID + n), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_FALSE(test, state->pending || state->has_retired);
+	KUNIT_EXPECT_TRUE(test, list_empty(&dcp->iomfb.dropped));
+	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[0]), 1U);
+	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[1]), 2U);
+	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[2]), 1U);
+}
+
+/*
+ * A firmware that is started anew completes nothing that the old one dropped, and
+ * hands out its swap IDs from the start again.
+ */
+static void dropped_present_restart_test(struct kunit *test)
+{
+	struct dropped_test *t = dropped_test_external(test);
+	struct dcp_present_state_h17p *state = &t->dcp.present_state_h17p;
+
+	dropped_test_present_as(test, t, DROPPED_SWAP_ID, &t->fb[1]);
+	KUNIT_ASSERT_EQ(test, dropped_test_settle(test, t), 0);
+	KUNIT_ASSERT_TRUE(test, dcp_present_was_retired_h17p(state, DROPPED_SWAP_ID));
+	iomfb_reset_transport(&t->dcp);
 	KUNIT_EXPECT_FALSE(test, dcp_present_was_retired_h17p(state, DROPPED_SWAP_ID));
-	KUNIT_EXPECT_FALSE(test, t->present[0].released);
-	KUNIT_EXPECT_EQ(test, list_count_nodes(&dcp->iomfb.dropped), IOMFB_DROPPED_MAX);
+
+	dropped_test_present_as(test, t, 1, &t->fb[2]);
+	KUNIT_ASSERT_EQ(test, dropped_test_settle(test, t), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_present_was_retired_h17p(state, 1));
+	KUNIT_EXPECT_FALSE(test, dcp_present_was_retired_h17p(state, 2));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->dcp.crashed));
 }
 
 /* Other firmware keeps the watchdog it had: no present state is touched. */
@@ -1224,7 +1311,7 @@ static void dcp_dropped_legacy_watchdog(struct kunit *test, enum dcp_firmware_ve
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->mode_state.valid));
 	KUNIT_EXPECT_TRUE(test, dcp->present_state_h17p.pending);
 	KUNIT_EXPECT_FALSE(test, dcp->present_state_h17p.has_last_aborted);
-	KUNIT_EXPECT_EQ(test, dcp->present_state_h17p.nr_retired, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp->present_state_h17p.has_retired);
 	dcp->present_state_h17p.pending = false;
 }
 
@@ -1408,26 +1495,11 @@ static void takeover_adopt_watched_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_desktop_swap_watched(dcp));
 }
 
-struct stalled_late_complete {
-	struct delayed_work work;
-	struct apple_dcp *dcp;
-	u32 swap_id;
-};
-
 static void stalled_late_deliver_cb(struct apple_dcp *dcp, void *data, void *cookie)
 {
 	u32 *swap_id = data;
 
 	iomfb_h17p_deliver_swap_complete(dcp, *swap_id);
-}
-
-static void stalled_late_complete_work(struct work_struct *work)
-{
-	struct stalled_late_complete *c =
-		container_of(to_delayed_work(work), struct stalled_late_complete, work);
-
-	iomfb_queue_callback(c->dcp, stalled_late_deliver_cb, &c->swap_id,
-			     sizeof(c->swap_id), NULL);
 }
 
 static void stalled_present_retired_test(struct kunit *test)
@@ -1457,21 +1529,8 @@ static void stalled_present_retired_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, iomfb_retire_stalled_present_h17p(dcp));
 	KUNIT_EXPECT_TRUE(test, dcp->present_state_h17p.pending);
 	KUNIT_EXPECT_PTR_EQ(test, t->crtc.event, ev);
-	KUNIT_EXPECT_EQ(test, peer->present_state_h17p.nr_retired, 0U);
+	KUNIT_EXPECT_FALSE(test, peer->present_state_h17p.has_retired);
 	atomic_set(&dcp->pending_acks, 0);
-
-	/*
-	 * Without room in the retired table, the present stays in flight
-	 * without recording a peer retired ID or signalling vblank, while
-	 * returning true so paired stop still runs its follow-up settle.
-	 */
-	dcp->present_state_h17p.nr_retired = IOMFB_DROPPED_MAX;
-	KUNIT_EXPECT_TRUE(test, iomfb_retire_stalled_present_h17p(dcp));
-	KUNIT_EXPECT_TRUE(test, dcp->present_state_h17p.pending);
-	KUNIT_EXPECT_TRUE(test, dropped_test_watched(t));
-	KUNIT_EXPECT_PTR_EQ(test, t->crtc.event, ev);
-	KUNIT_EXPECT_EQ(test, peer->present_state_h17p.nr_retired, 0U);
-	dcp->present_state_h17p.nr_retired = 0;
 
 	/*
 	 * Retiring a stalled present before the watchdog deadline cancels the
@@ -1523,90 +1582,6 @@ static void stalled_present_retired_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, desktop_dcp->swap_watchdog_retrains, 0U);
 	KUNIT_EXPECT_FALSE(test, desktop_dcp->desktop->takeover_adopted);
 	KUNIT_EXPECT_FALSE(test, dcp_desktop_swap_watched(desktop_dcp));
-}
-
-/*
- * Paired stop's initial settle times out with the retired-present table full.
- * iomfb_retire_stalled_present_h17p() leaves the accepted present in flight
- * without recording a peer retired ID or signalling vblank, yet returns true
- * so the caller still runs its follow-up settle; a late completion arriving
- * during that window clears the retired entries and settles the queue.
- */
-static void stalled_present_full_late_completion_test(struct kunit *test)
-{
-	struct dropped_test *t = dropped_test_external(test);
-	struct apple_dcp *dcp = &t->dcp;
-	struct dcp_present_state_h17p *state = &dcp->present_state_h17p;
-	struct stalled_late_complete late = {
-		.dcp = dcp,
-		.swap_id = DROPPED_SWAP_ID,
-	};
-	struct apple_dcp *peer;
-	struct drm_pending_vblank_event *ev;
-	unsigned int i;
-	bool last;
-	int ret;
-
-	peer = kunit_kzalloc(test, sizeof(*peer), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, peer);
-	mutex_init(&peer->iomfb.lock);
-	dcp->peer_reserved = peer;
-	peer->peer_owner = dcp;
-
-	for (i = 0; i < IOMFB_DROPPED_MAX; i++) {
-		KUNIT_ASSERT_TRUE(test, dcp_present_begin_h17p(state, 100 + i));
-		KUNIT_ASSERT_TRUE(test, dcp_present_submit_h17p(state, 100 + i, true));
-		KUNIT_ASSERT_TRUE(test, dcp_present_retire_h17p(state, 100 + i));
-		list_add_tail(&dropped_test_scanout(test, &t->fb[0])->link,
-			      &dcp->iomfb.dropped);
-	}
-	ev = kzalloc_obj(*ev);
-	KUNIT_ASSERT_NOT_NULL(test, ev);
-	t->crtc.event = ev;
-
-	dropped_test_hold_watchdog(t);
-	dropped_test_present(test, t, 0, &t->fb[1]);
-	iomfb_pause_peer(dcp, true);
-
-	INIT_DELAYED_WORK_ONSTACK(&late.work, stalled_late_complete_work);
-	ret = iomfb_queue_settle(dcp, msecs_to_jiffies(50));
-	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
-	if (ret == -ETIMEDOUT && iomfb_retire_stalled_present_h17p(dcp)) {
-		KUNIT_EXPECT_TRUE(test, state->pending);
-		KUNIT_EXPECT_EQ(test, state->nr_retired, IOMFB_DROPPED_MAX);
-		KUNIT_EXPECT_TRUE(test, dropped_test_watched(t));
-		KUNIT_EXPECT_PTR_EQ(test, t->crtc.event, ev);
-		KUNIT_EXPECT_EQ(test, peer->present_state_h17p.nr_retired, 0U);
-		queue_delayed_work(system_dfl_wq, &late.work, msecs_to_jiffies(20));
-		/*
-		 * Only the late completion can settle the queue, and comes while
-		 * this waits. Once it is delivered, the next try has to settle.
-		 */
-		do {
-			last = !work_busy(&late.work.work) &&
-			       !work_busy(&dcp->iomfb.callback_work);
-			ret = iomfb_queue_settle(dcp, msecs_to_jiffies(100));
-		} while (ret == -ETIMEDOUT && !last);
-	}
-	cancel_delayed_work_sync(&late.work);
-	destroy_delayed_work_on_stack(&late.work);
-	iomfb_pause_peer(dcp, false);
-	dcp->peer_reserved = NULL;
-	peer->peer_owner = NULL;
-
-	KUNIT_EXPECT_EQ(test, ret, 0);
-	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
-	KUNIT_EXPECT_FALSE(test, state->pending);
-	KUNIT_EXPECT_EQ(test, state->nr_retired, 0U);
-	KUNIT_EXPECT_TRUE(test, list_empty(&dcp->iomfb.dropped));
-	KUNIT_EXPECT_TRUE(test, t->present[0].released);
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
-	KUNIT_EXPECT_NULL(test, t->crtc.event);
-	KUNIT_EXPECT_EQ(test, peer->present_state_h17p.nr_retired, 0U);
-	KUNIT_EXPECT_PTR_EQ(test, dcp->iomfb.scanout, t->present[0].scanout);
-	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[0]), 1U);
-	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[1]), 2U);
-	KUNIT_EXPECT_EQ(test, t->freed, 0U);
 }
 
 /*
@@ -1803,6 +1778,7 @@ static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(unplug_reported_during_sleep_test),
 	KUNIT_CASE(replaced_poweroff_sends_teardown_test),
 	KUNIT_CASE(unplugged_present_held_test),
+	KUNIT_CASE(unplugged_present_busy_again_test),
 	KUNIT_CASE(unplugged_held_replaced_test),
 	KUNIT_CASE(unplug_reported_late_test),
 	KUNIT_CASE(unqueued_unplugged_session_test),
@@ -1813,14 +1789,14 @@ static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(dropped_present_buffers_test),
 	KUNIT_CASE(completed_present_kept_test),
 	KUNIT_CASE(stop_deferred_test),
-	KUNIT_CASE(dropped_present_bounded_test),
+	KUNIT_CASE(dropped_present_series_test),
+	KUNIT_CASE(dropped_present_restart_test),
 	KUNIT_CASE(legacy_watchdog_test),
 	KUNIT_CASE(legacy_panel_adaptive_watchdog_test),
 	KUNIT_CASE(h17g_watchdog_test),
 	KUNIT_CASE(older_retired_completion_test),
 	KUNIT_CASE(retired_completion_in_flight_test),
 	KUNIT_CASE(stalled_present_retired_test),
-	KUNIT_CASE(stalled_present_full_late_completion_test),
 	KUNIT_CASE(unplugged_combined_retire_guards_test),
 	KUNIT_CASE(atomic_sleep_v27_closed_race_no_crash_test),
 	KUNIT_CASE(present_complete_refreshes_last_frame_test),
