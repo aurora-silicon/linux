@@ -4481,7 +4481,8 @@ static u8 hci_cc_func(struct hci_dev *hdev, const struct hci_cc *cc,
 static void hci_cmd_complete_evt(struct hci_dev *hdev, void *data,
 				 struct sk_buff *skb, u16 *opcode, u8 *status,
 				 hci_req_complete_t *req_complete,
-				 hci_req_complete_skb_t *req_complete_skb)
+				 hci_req_complete_skb_t *req_complete_skb,
+				 u32 *req_seq)
 {
 	struct hci_ev_cmd_complete *ev = data;
 	int i;
@@ -4518,7 +4519,7 @@ static void hci_cmd_complete_evt(struct hci_dev *hdev, void *data,
 	handle_cmd_cnt_and_timer(hdev, ev->ncmd);
 
 	hci_req_cmd_complete(hdev, *opcode, *status, req_complete,
-			     req_complete_skb);
+			     req_complete_skb, req_seq);
 
 	if (hci_dev_test_flag(hdev, HCI_CMD_PENDING)) {
 		bt_dev_err(hdev,
@@ -4617,7 +4618,8 @@ static const struct hci_cs {
 static void hci_cmd_status_evt(struct hci_dev *hdev, void *data,
 			       struct sk_buff *skb, u16 *opcode, u8 *status,
 			       hci_req_complete_t *req_complete,
-			       hci_req_complete_skb_t *req_complete_skb)
+			       hci_req_complete_skb_t *req_complete_skb,
+			       u32 *req_seq)
 {
 	struct hci_ev_cmd_status *ev = data;
 	int i;
@@ -4644,7 +4646,7 @@ static void hci_cmd_status_evt(struct hci_dev *hdev, void *data,
 	 */
 	if (ev->status || (hdev->req_skb && !hci_skb_event(hdev->req_skb))) {
 		hci_req_cmd_complete(hdev, *opcode, ev->status, req_complete,
-				     req_complete_skb);
+				     req_complete_skb, req_seq);
 		if (hci_dev_test_flag(hdev, HCI_CMD_PENDING)) {
 			bt_dev_err(hdev, "unexpected event for opcode 0x%4.4x",
 				   *opcode);
@@ -7856,7 +7858,8 @@ static const struct hci_le_ev {
 static void hci_le_meta_evt(struct hci_dev *hdev, void *data,
 			    struct sk_buff *skb, u16 *opcode, u8 *status,
 			    hci_req_complete_t *req_complete,
-			    hci_req_complete_skb_t *req_complete_skb)
+			    hci_req_complete_skb_t *req_complete_skb,
+			    u32 *req_seq)
 {
 	struct hci_ev_le_meta *ev = data;
 	const struct hci_le_ev *subev;
@@ -7870,7 +7873,7 @@ static void hci_le_meta_evt(struct hci_dev *hdev, void *data,
 	    hci_skb_event(hdev->req_skb) == ev->subevent) {
 		*opcode = hci_skb_opcode(hdev->req_skb);
 		hci_req_cmd_complete(hdev, *opcode, 0x00, req_complete,
-				     req_complete_skb);
+				     req_complete_skb, req_seq);
 	}
 
 	subev = &hci_le_ev_table[ev->subevent];
@@ -8012,7 +8015,8 @@ static const struct hci_ev {
 		void (*func_req)(struct hci_dev *hdev, void *data,
 				 struct sk_buff *skb, u16 *opcode, u8 *status,
 				 hci_req_complete_t *req_complete,
-				 hci_req_complete_skb_t *req_complete_skb);
+				 hci_req_complete_skb_t *req_complete_skb,
+				 u32 *req_seq);
 	};
 	u16  min_len;
 	u16  max_len;
@@ -8138,7 +8142,8 @@ static const struct hci_ev {
 static void hci_event_func(struct hci_dev *hdev, u8 event, struct sk_buff *skb,
 			   u16 *opcode, u8 *status,
 			   hci_req_complete_t *req_complete,
-			   hci_req_complete_skb_t *req_complete_skb)
+			   hci_req_complete_skb_t *req_complete_skb,
+			   u32 *req_seq)
 {
 	const struct hci_ev *ev = &hci_ev_table[event];
 	void *data;
@@ -8167,7 +8172,7 @@ static void hci_event_func(struct hci_dev *hdev, u8 event, struct sk_buff *skb,
 
 	if (ev->req)
 		ev->func_req(hdev, data, skb, opcode, status, req_complete,
-			     req_complete_skb);
+			     req_complete_skb, req_seq);
 	else
 		ev->func(hdev, data, skb);
 }
@@ -8180,6 +8185,7 @@ void hci_event_packet(struct hci_dev *hdev, struct sk_buff *skb)
 	struct sk_buff *orig_skb = NULL;
 	u8 status = 0, event, req_evt = 0;
 	u16 opcode = HCI_OP_NOP;
+	u32 req_seq = 0;
 
 	if (skb->len < sizeof(*hdr)) {
 		bt_dev_err(hdev, "Malformed HCI Event");
@@ -8203,7 +8209,8 @@ void hci_event_packet(struct hci_dev *hdev, struct sk_buff *skb)
 	    hci_opcode_ogf(hci_skb_opcode(hdev->req_skb)) != 0x08 &&
 	    hci_skb_event(hdev->req_skb) == event) {
 		hci_req_cmd_complete(hdev, hci_skb_opcode(hdev->req_skb),
-				     status, &req_complete, &req_complete_skb);
+				     status, &req_complete, &req_complete_skb,
+				     &req_seq);
 		req_evt = event;
 	}
 
@@ -8221,7 +8228,7 @@ void hci_event_packet(struct hci_dev *hdev, struct sk_buff *skb)
 	bt_dev_dbg(hdev, "event 0x%2.2x", event);
 
 	hci_event_func(hdev, event, skb, &opcode, &status, &req_complete,
-		       &req_complete_skb);
+		       &req_complete_skb, &req_seq);
 
 	hci_dev_lock(hdev);
 	hci_store_wake_reason(hdev, NULL, 0);
@@ -8234,7 +8241,7 @@ void hci_event_packet(struct hci_dev *hdev, struct sk_buff *skb)
 			kfree_skb(orig_skb);
 			orig_skb = NULL;
 		}
-		req_complete_skb(hdev, status, opcode, orig_skb);
+		req_complete_skb(hdev, status, opcode, req_seq, orig_skb);
 	}
 
 done:

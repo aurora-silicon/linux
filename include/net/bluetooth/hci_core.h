@@ -531,6 +531,8 @@ struct hci_dev {
 	wait_queue_head_t	req_wait_q;
 	__u32			req_status;
 	__u32			req_result;
+	__u32			req_seq;
+	__u32			req_seq_next;
 	struct sk_buff		*req_skb;
 	struct sk_buff		*req_rsp;
 
