@@ -166,6 +166,11 @@ static void mprotect_test_try_write_upgrade(struct vm_area_struct *vma,
 	mmap_write_unlock(vma->vm_mm);
 }
 
+static void mprotect_test_folio_put(void *arg)
+{
+	folio_put(arg);
+}
+
 static int mprotect_test_map_coarse_folio(struct vm_area_struct *vma,
 					  unsigned long base,
 					  struct folio *folio,
@@ -184,7 +189,7 @@ static int mprotect_test_map_coarse_folio(struct vm_area_struct *vma,
 		return -ENOMEM;
 	}
 	folio_add_new_anon_rmap(folio, vma, base, RMAP_EXCLUSIVE);
-	folio_ref_add(folio, nr_leaves * native - 1);
+	folio_ref_add(folio, nr_leaves * native);
 	folio_add_lru_vma(folio, vma);
 	add_mm_counter(mm, MM_ANONPAGES, nr_leaves);
 	for (i = 0; i < nr_leaves; i++) {
@@ -253,6 +258,10 @@ static void mprotect_coarse_batch_mixed_exclusivity(struct kunit *test)
 
 	folio = folio_alloc(GFP_KERNEL | __GFP_ZERO, (16 - PAGE_SHIFT) + 1);
 	KUNIT_ASSERT_NOT_NULL(test, folio);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, mprotect_test_folio_put,
+						  folio),
+			0);
 
 	mm0 = mprotect_test_mm(test, 16);
 	KUNIT_ASSERT_NOT_NULL(test, mm0);
@@ -302,6 +311,10 @@ static void mprotect_coarse_single_leaf_trailing_shared(struct kunit *test)
 
 	folio = folio_alloc(GFP_KERNEL | __GFP_ZERO, 16 - PAGE_SHIFT);
 	KUNIT_ASSERT_NOT_NULL(test, folio);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, mprotect_test_folio_put,
+						  folio),
+			0);
 
 	mm0 = mprotect_test_mm(test, 16);
 	KUNIT_ASSERT_NOT_NULL(test, mm0);
@@ -347,6 +360,10 @@ static void mprotect_coarse_all_exclusive_writable(struct kunit *test)
 
 	folio = folio_alloc(GFP_KERNEL | __GFP_ZERO, (16 - PAGE_SHIFT) + 1);
 	KUNIT_ASSERT_NOT_NULL(test, folio);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, mprotect_test_folio_put,
+						  folio),
+			0);
 
 	mm = mprotect_test_mm(test, 16);
 	KUNIT_ASSERT_NOT_NULL(test, mm);

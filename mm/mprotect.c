@@ -84,10 +84,18 @@ static int subpage_exclusive_pte_batch(struct vm_area_struct *vma, pte_t *ptep,
 }
 #endif
 
-static __always_inline bool pte_pages_anon_exclusive(struct page *page,
+static __always_inline bool pte_pages_anon_exclusive(struct folio *folio,
+						     struct page *page,
 						     unsigned long native_pages)
 {
+	unsigned long remaining = folio_nr_pages(folio) -
+				  folio_page_idx(folio, page);
 	unsigned long i;
+
+	if (unlikely(remaining < native_pages)) {
+		VM_WARN_ON_ONCE(1);
+		return false;
+	}
 
 	for (i = 0; i < native_pages; i++) {
 		if (!PageAnonExclusive(page + i))
@@ -111,12 +119,14 @@ static bool can_change_private_pte_writable(struct vm_area_struct *vma,
 	 * any additional checks while holding the PT lock.
 	 */
 	page = vm_normal_page(vma, addr, pte);
+	if (!page || !PageAnon(page))
+		return false;
 #ifdef CONFIG_MM_SUBPAGE
 	if (mm_page_size(vma->vm_mm) < PAGE_SIZE)
-		return page && PageAnon(page) && subpage_pte_exclusive(vma, pte);
+		return subpage_pte_exclusive(vma, pte);
 #endif
-	return page && PageAnon(page) &&
-	       pte_pages_anon_exclusive(page, mm_pte_native_pages(vma->vm_mm));
+	return pte_pages_anon_exclusive(page_folio(page), page,
+					mm_pte_native_pages(vma->vm_mm));
 }
 
 static bool can_change_shared_pte_writable(struct vm_area_struct *vma,
@@ -193,15 +203,18 @@ static __always_inline void prot_commit_flush_ptes(struct vm_area_struct *vma,
  * !PageAnonExclusive() pages, starting from start_idx. Caller must enforce
  * that the ptes point to consecutive pages of the same anon large folio.
  */
-static __always_inline int page_anon_exclusive_batch(int start_idx, int max_len,
-		struct page *first_page, unsigned long native_pages,
-		bool expected_anon_exclusive)
+static __always_inline int page_anon_exclusive_batch(struct folio *folio,
+						     int start_idx, int max_len,
+						     struct page *first_page,
+						     unsigned long native_pages,
+						     bool expected_anon_exclusive)
 {
 	int idx;
 
 	for (idx = start_idx + 1; idx < start_idx + max_len; ++idx) {
 		if (expected_anon_exclusive !=
-		    pte_pages_anon_exclusive(first_page + idx * native_pages,
+		    pte_pages_anon_exclusive(folio,
+					     first_page + idx * native_pages,
 					     native_pages))
 			break;
 	}
@@ -253,11 +266,12 @@ static __always_inline void commit_anon_folio_batch(struct vm_area_struct *vma,
 	while (nr_ptes) {
 		struct page *batch_page = first_page + batch_idx * native_pages;
 
-		expected_anon_exclusive = pte_pages_anon_exclusive(batch_page,
+		expected_anon_exclusive = pte_pages_anon_exclusive(folio,
+								   batch_page,
 								   native_pages);
-		len = page_anon_exclusive_batch(batch_idx, nr_ptes,
-					first_page, native_pages,
-					expected_anon_exclusive);
+		len = page_anon_exclusive_batch(folio, batch_idx, nr_ptes,
+						first_page, native_pages,
+						expected_anon_exclusive);
 		prot_commit_flush_ptes(vma, addr, ptep, oldpte, ptent, len,
 				       batch_idx, expected_anon_exclusive, tlb);
 		batch_idx += len;
@@ -471,7 +485,13 @@ static long change_pte_range(struct mmu_gather *tlb,
 				bool shared = folio && folio_maybe_mapped_shared(folio);
 
 #ifdef CONFIG_MM_SUBPAGE
-				/* Multiple private leaves do not imply shared COW data. */
+				/*
+				 * Multiple private subpage leaves inside a single
+				 * native page do not imply shared COW data. Coarse
+				 * leaves (page_shift > PAGE_SHIFT) always map large
+				 * folios whose NUMA migration is folio-wide, so they
+				 * intentionally keep folio_maybe_mapped_shared().
+				 */
 				if (folio && folio_test_anon(folio) && page_shift < PAGE_SHIFT) {
 					shared = !subpage_pte_exclusive(vma, oldpte);
 					max_nr_ptes = folio_subpage_pte_batch(vma, folio,
