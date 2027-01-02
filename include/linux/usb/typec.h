@@ -146,8 +146,10 @@ struct usb_pd_identity {
 	u32			vdo[3];
 };
 
-int typec_partner_set_identity(struct typec_partner *partner);
-int typec_cable_set_identity(struct typec_cable *cable);
+int typec_partner_set_identity(struct typec_partner *partner,
+			       const struct usb_pd_identity *identity);
+int typec_cable_set_identity(struct typec_cable *cable,
+			     const struct usb_pd_identity *identity);
 
 /*
  * struct typec_altmode_desc - USB Type-C Alternate Mode Descriptor

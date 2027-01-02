@@ -2081,7 +2081,7 @@ static void svdm_consume_identity(struct tcpm_port *port, const u32 *p, int cnt)
 	port->partner_ident.product = product;
 
 	if (port->partner)
-		typec_partner_set_identity(port->partner);
+		typec_partner_set_identity(port->partner, &port->partner_ident);
 
 	tcpm_log(port, "Identity: %04x:%04x.%04x",
 		 PD_IDH_VID(vdo),
@@ -2135,7 +2135,7 @@ static void svdm_consume_identity_sop_prime(struct tcpm_port *port, const u32 *p
 	port->cable = typec_register_cable(port->typec_port, &port->cable_desc);
 	if (IS_ERR_OR_NULL(port->cable))
 		return;
-	typec_cable_set_identity(port->cable);
+	typec_cable_set_identity(port->cable, &port->cable_ident);
 	/* Get SVDM version */
 	svdm_version = PD_VDO_SVDM_VER(p[VDO_INDEX_HDR]);
 	typec_cable_set_svdm_version(port->cable, svdm_version);

@@ -984,7 +984,7 @@ static int ucsi_get_partner_identity(struct ucsi_connector *con)
 	/* VDM Header is not part of struct usb_pd_identity, so dropping it. */
 	con->partner_identity = *(struct usb_pd_identity *)&vdo[1];
 
-	ret = typec_partner_set_identity(con->partner);
+	ret = typec_partner_set_identity(con->partner, &con->partner_identity);
 	if (ret < 0)
 		dev_err(con->ucsi->dev, "Failed to set partner identity (%d)\n", ret);
 
@@ -1003,7 +1003,7 @@ static int ucsi_get_cable_identity(struct ucsi_connector *con)
 
 	con->cable_identity = *(struct usb_pd_identity *)&vdo[1];
 
-	ret = typec_cable_set_identity(con->cable);
+	ret = typec_cable_set_identity(con->cable, &con->cable_identity);
 	if (ret < 0)
 		dev_err(con->ucsi->dev, "Failed to set cable identity (%d)\n", ret);
 

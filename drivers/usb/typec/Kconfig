@@ -122,6 +122,16 @@ config TYPEC_MUX_KUNIT_TEST
 	  an unavailable one. The tests apply a device tree overlay and need
 	  OF_OVERLAY and OF_EARLY_FLATTREE; without them they are skipped.
 
+config TYPEC_IDENTITY_KUNIT_TEST
+	tristate "KUnit tests for the Type-C partner and cable identity" if !KUNIT_ALL_TESTS
+	depends on KUNIT && SYSFS
+	default KUNIT_ALL_TESTS
+	help
+	  Test that the identity files of a Type-C partner and cable keep their
+	  values after the port driver's identity storage is freed, follow
+	  the updates the driver reports, and are absent for a partner or cable
+	  registered without an identity.
+
 source "drivers/usb/typec/mux/Kconfig"
 
 source "drivers/usb/typec/altmodes/Kconfig"

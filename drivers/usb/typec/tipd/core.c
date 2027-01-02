@@ -213,7 +213,7 @@ static int tps6598x_connect(struct tps6598x *tps, u32 status)
 	}
 
 	if (desc.identity)
-		typec_partner_set_identity(tps->partner);
+		typec_partner_set_identity(tps->partner, desc.identity);
 
 	power_supply_changed(tps->psy);
 
