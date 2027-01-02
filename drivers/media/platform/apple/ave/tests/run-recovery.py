@@ -99,6 +99,7 @@ def main():
                        'ave_session_end', 'ave_stop_streaming',
                        'ave_reset_drain', 'ave_job_ready', 'ave_job_fail', 'ave_poll_work'),
         'ave-ipc.c': ('ave_ipc_dispatch', 'ave_ipc_pump'),
+        'ave-writer.c': ('ave_process_bitrate',),
         'ave-cmd.c': ('ave_cmd_start', 'ave_cmd_process'),
         'ave-drv.c': ('ave_runtime_resume', 'ave_runtime_suspend', 'ave_suspend', 'ave_resume', 'ave_inject_wedge'),
     }
@@ -116,6 +117,9 @@ def main():
         groups['ave-fw.c'] = tuple(n for n in groups['ave-fw.c'] if n not in
                                    ('ave_dart_audit_mappings', 'ave_dart_audit_debugfs'))
         code += '#define ave_dart_audit_debugfs(ave) ave_dart_audit(ave, "debugfs")\n'
+    # Older drivers fail the frame on a rate the layout cannot carry.
+    if args.ref and 'ave_process_bitrate(' not in header:
+        del groups['ave-writer.c']
     # Older drivers free ended sessions only in the restart itself.
     reap_first = ('ave_fw_reap_after_reset', 'ave_fw_reap_ended', 'ave_session_reap_ended',
                   'ave_session_cycled', 'ave_session_make_room')

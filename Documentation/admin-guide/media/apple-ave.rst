@@ -136,8 +136,8 @@ Rate control
   ``V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME`` makes the next frame a key frame.
   Neither works with some firmware builds of the M5 family, those for which
   ``ave_layout_for_crc()`` in ``ave-layout.c`` returns ``ave_layout_26a428``.
-  There, a new bit rate ends the stream with an error, and the key frame control
-  fails with ``EOPNOTSUPP``.
+  There, a new bit rate counts only from the next time the stream is started,
+  and the key frame control fails with ``EOPNOTSUPP``.
 - ``V4L2_CID_MPEG_VIDEO_B_FRAMES`` is 3 or 0. H.264 Baseline and H.264 with a
   GOP size of 1 have no B-frames.
 - "Prioritize Speed Over Quality" is a control of this driver
