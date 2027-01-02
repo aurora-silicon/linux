@@ -35,6 +35,7 @@
 use crate::debug::*;
 use crate::fw::buffer;
 use crate::fw::types::*;
+use crate::queue::idle_pool::PoolActivity;
 use crate::queue::preempt_pool::{
     self,
     Outcome,
@@ -411,7 +412,7 @@ struct BufferInner {
     info: GpuObject<buffer::Info::ver>,
     ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
     ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>,
-    blocks: KVec<GpuOnlyArray<u8>>,
+    blocks: KVVec<GpuOnlyArray<u8>>,
     max_blocks: usize,
     max_blocks_nomemless: usize,
     mgr: BufferManager::ver,
@@ -546,13 +547,15 @@ fn scene_scratch_matches(scratch: &buffer::SceneScratch, layout: SceneLayout) ->
 pub(crate) struct SceneScratchPool {
     #[pin]
     free: Mutex<Recycler<Pin<UniqueArc<SceneScratchShared>>, { preempt_pool::DEPTH }>>,
+    activity: Option<Arc<PoolActivity>>,
 }
 
 impl SceneScratchPool {
-    pub(crate) fn new() -> Result<Arc<Self>> {
+    pub(crate) fn new_with_activity(activity: Option<Arc<PoolActivity>>) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
                 free <- new_mutex!(Recycler::new(), "SceneScratchPool::free"),
+                activity,
             }),
             GFP_KERNEL,
         )
@@ -642,6 +645,9 @@ impl SceneScratchPool {
         };
         let vtx_done = SceneScratchVtxDone(shared.clone());
         let frag_done = SceneScratchFragDone(shared.clone());
+        if let Some(activity) = self.activity.as_ref() {
+            activity.note_acquire();
+        }
         Ok((
             vtx_done,
             frag_done,
@@ -650,6 +656,40 @@ impl SceneScratchPool {
                 pool: self.clone(),
             },
         ))
+    }
+
+    /// Returns whether the pool currently caches at least one retired scene scratch set.
+    ///
+    /// Acquires the pool mutex so workqueue checks cannot misreport a contended pool as empty.
+    pub(crate) fn has_cached(&self) -> bool {
+        !self.free.lock().is_empty()
+    }
+
+    /// Non-blocking check for cached scene scratch sets (safe for shrinker callbacks).
+    pub(crate) fn try_has_cached(&self) -> bool {
+        self.free
+            .try_lock()
+            .is_some_and(|guard| !guard.is_empty())
+    }
+
+    /// Non-blocking estimate of cached scene scratch bytes (safe for shrinker accounting).
+    pub(crate) fn cached_bytes(&self) -> usize {
+        let Some(guard) = self.free.try_lock() else {
+            return 0;
+        };
+        guard
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(item.scratch.byte_len()))
+    }
+
+    /// Frees all currently kept scene scratch sets outside the lock without closing the pool.
+    pub(crate) fn drain(&self) -> usize {
+        let kept = self.free.lock().drain();
+        let bytes = kept.iter().flatten().fold(0usize, |acc, item| {
+            acc.saturating_add(item.scratch.byte_len())
+        });
+        drop(kept);
+        bytes
     }
 
     /// Frees kept scene scratch sets and stops reuse, for queue teardown.
@@ -683,18 +723,20 @@ impl Drop for PooledSceneScratch {
         let Some(shared) = self.shared.take() else {
             return;
         };
-        let Some(buf) = Arc::into_unique_or_drop(shared) else {
-            return;
-        };
-        let outcome = if buf.vtx_completed.load(Ordering::Acquire)
-            && buf.frag_completed.load(Ordering::Acquire)
-        {
-            Outcome::Completed
-        } else {
-            Outcome::Failed
-        };
-        let keep = buf.scratch.byte_len() <= preempt_pool::MAX_POOLED_SCENE_BYTES;
-        preempt_pool::give_back_if(|| self.pool.free.lock(), buf, outcome, keep);
+        if let Some(buf) = Arc::into_unique_or_drop(shared) {
+            let outcome = if buf.vtx_completed.load(Ordering::Acquire)
+                && buf.frag_completed.load(Ordering::Acquire)
+            {
+                Outcome::Completed
+            } else {
+                Outcome::Failed
+            };
+            let keep = buf.scratch.byte_len() <= preempt_pool::MAX_POOLED_SCENE_BYTES;
+            preempt_pool::give_back_if(|| self.pool.free.lock(), buf, outcome, keep);
+        }
+        if let Some(activity) = self.pool.activity.as_ref() {
+            activity.note_release();
+        }
     }
 }
 
@@ -868,7 +910,7 @@ impl Buffer::ver {
                     info,
                     ualloc,
                     ualloc_priv,
-                    blocks: KVec::new(),
+                    blocks: KVVec::new(),
                     max_blocks,
                     max_blocks_nomemless,
                     mgr: mgr.clone(),
@@ -964,7 +1006,7 @@ impl Buffer::ver {
         let add_blocks = min_blocks - cur_count;
         let new_count = min_blocks;
 
-        let mut new_blocks: KVec<GpuOnlyArray<u8>> = KVec::with_capacity(add_blocks, GFP_KERNEL)?;
+        let mut new_blocks: KVVec<GpuOnlyArray<u8>> = KVVec::with_capacity(add_blocks, GFP_KERNEL)?;
         inner.blocks.reserve(add_blocks, GFP_KERNEL)?;
 
         // Allocate the new blocks first, so if it fails they will be dropped
@@ -1298,8 +1340,10 @@ mod tests {
         align_tpc_size,
         increment_counter_raw,
         max_listed_blocks,
-        sync_grow_target, //
+        sync_grow_target,
+        BLOCK_SIZE, //
     };
+    use crate::fw::types::GpuOnlyArray;
     use crate::{
         mmu,
         slotalloc, //
@@ -1491,6 +1535,24 @@ mod tests {
         assert_eq!(drops.load(Ordering::Relaxed), 1);
         core::mem::drop(released);
         assert_eq!(drops.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn tvb_block_list_reserve_full_capacity() -> Result {
+        let max_blocks = max_listed_blocks(862_322_688 / BLOCK_SIZE);
+        let max_bytes = max_blocks * core::mem::size_of::<GpuOnlyArray<u8>>();
+        // On 16 KiB pages, growing the TVB block vector exceeds order 3 (128 KiB),
+        // so both `blocks` and `new_blocks` use `KVVec` to allow vmalloc fallback.
+        assert!(max_bytes > 128 * 1024);
+
+        let mut blocks: KVVec<GpuOnlyArray<u8>> = KVVec::new();
+        blocks.reserve(2048, GFP_KERNEL)?;
+        blocks.reserve(max_blocks, GFP_KERNEL)?;
+        assert!(blocks.capacity() >= max_blocks);
+
+        let new_blocks: KVVec<GpuOnlyArray<u8>> = KVVec::with_capacity(max_blocks, GFP_KERNEL)?;
+        assert!(new_blocks.capacity() >= max_blocks);
         Ok(())
     }
 }

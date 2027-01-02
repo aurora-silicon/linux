@@ -56,9 +56,9 @@ static int mutex_trylock(struct mutex *m) { return pthread_mutex_trylock(&m->val
 static void mutex_unlock(struct mutex *m) { assert(!pthread_mutex_unlock(&m->value)); }
 struct typec_mux { struct typec_mux_context *context; struct typec_mux_state transaction; struct task_struct *owner; int srcu_index; unsigned prepared; bool applied; unsigned num_mux_devs; struct typec_mux_dev *mux_devs[3]; bool timeout_transient; };
 struct connector { bool connected; };
-struct apple_dcp { int external_lock,external_error; bool external_cable,external_stopped; struct { bool connected; } dptxport[1]; void *hdmi_hpd; bool active; bool external,typec_cable_connected; void *dev; struct connector *typec_connector; bool ext_backlight; };
+struct apple_dcp { int external_lock,external_error; bool external_cable,external_stopped; struct { bool connected; } dptxport[1]; void *hdmi_hpd; bool active; bool external,typec_cable_connected,typec_crtc_off,s2r_fw_down,external_suspended; void *dev; struct connector *typec_connector; bool ext_backlight; };
 struct apple_dcp_typec_route;
-struct apple_dcp_typec_port { int link; void *connector_np; struct apple_dcp_typec_route *owner,*target,*secondary_target,*preferred_route; void *applied_alt; unsigned long applied_mode; unsigned applied_status,applied_conf; bool applied_valid,safe_pending,safe_finish_ready,dp_wanted,dp_hpd,hpd,busy_noted,drm_wait_noted;
+struct apple_dcp_typec_port { int link; void *connector_np; struct apple_dcp_typec_route *owner,*target,*secondary_target,*preferred_route; void *applied_alt; unsigned long applied_mode; unsigned applied_status,applied_conf; bool applied_valid,safe_pending,safe_finish_ready,dp_wanted,dp_hpd,hpd,busy_noted,drm_wait_noted,dpms_off_unplug_held,dpms_off_unplug_paused; unsigned long dpms_off_unplug_deadline,dpms_off_unplug_rem; int dpms_off_unplug_wq;
     /* Held for a J714s firmware 27 sleep (dcp_fabric_sleep_release()): never here. */
     bool sleep_held,sleep_withdrawn; };
 struct apple_dcp_typec_route { struct apple_dcp_typec_port *port; struct apple_dcp *dcp; void *xbar; bool deactivate_xbar_done; int deactivate_error; bool selected,tunnel; };
@@ -97,6 +97,7 @@ static void __attribute__((unused)) dcp_ext_idle_kick(struct apple_dcp *d) { (vo
 static bool __attribute__((unused)) dcp_peer_lent_v27(struct apple_dcp *d, bool *active) { (void)d;*active=false;return false; }
 static void __attribute__((unused)) dcp_peer_route_left_v27(struct apple_dcp *d) { (void)d; }
 static void __attribute__((unused)) dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
+static bool __attribute__((unused)) cancel_delayed_work(void *w) { (void)w; return false; }
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *r) { deactivate_calls++;r->selected=false;return 0; }
 static void dcp_typec_port_attach(struct apple_dcp_typec_port *p) { (void)p; }
 static int gpiod_get_value_cansleep(void *p) { (void)p;return 0; }
@@ -172,7 +173,7 @@ struct apple_atcphy {
  bool fixed_usb2,fixed_ss,cio_only,host_active,dwc3_running,mode_dirty,pipe_dirty,pipe_pending,usb_off_pending,ss_tunables,usb3_tunables,dp_tunables,cio_tunables,t8132_dp_alt;
  bool usb2_device;
  bool usb3_port_off,park_owed,dp_only,pd_was_off,pd_state_forgotten,t8132_common_owned,t8132_failed;
- bool t8103_dummy_pending,t8103_usb3_retry,t8103_usb3_workaround;
+ bool t8103_dummy_pending,t8103_usb3_retry,t8103_usb3_workaround,cio_usb3_tunnel;
  enum atcphy_mode mode,typec_mode;
  enum atcphy_pipehandler_state pipe_state;
  /* A CIO sleep is T8132's, covered by tools/asahi/atc-cio-sleep-tests.py. */

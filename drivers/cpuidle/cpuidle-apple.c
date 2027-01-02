@@ -261,9 +261,18 @@ static int apple_cpuidle_probe(struct platform_device *pdev)
 	 * tick_freeze() and timekeeping suspension are never reached.
 	 *
 	 * Index 1 calls the cluster parking hooks, which need RCU watching:
-	 * it leaves RCU itself. Its numbers stay those of WFI, so the governors
-	 * and the s2idle selector pick what they did, and its s2idle entry is
-	 * plain WFI.
+	 * it leaves RCU itself, and its s2idle entry is plain WFI.
+	 *
+	 * Give index 1 a 15 us target residency, matching the governors'
+	 * RESIDENCY_THRESHOLD_NS. With a lower value, TEO can skip
+	 * tick_nohz_get_sleep_length() and retain the tick even with index 1
+	 * selected: under a 1-7 us PM QoS latency limit, or when short idles
+	 * dominate. sleep_length_ns then stays KTIME_MAX, so timer wakeups are
+	 * miscounted as intercepts. At 15 us, the QoS, cold start and sub-15 us
+	 * timer (bin 0 hits) cases get the real sleep length. Bursts of short
+	 * non-timer wakeups still select index 0 and retain the tick. Keep
+	 * exit_latency at 1 us so both WFI entries stay equal for s2idle
+	 * latency limits, CFS idle-CPU selection, and cluster parking.
 	 */
 	if (!of_machine_compatible_match(apple_cyc_ovrd_machines)) {
 		struct cpuidle_state *state = &apple_idle_driver.states[STATE_PWRDOWN];
@@ -271,6 +280,7 @@ static int apple_cpuidle_probe(struct platform_device *pdev)
 		*state = apple_idle_driver.states[STATE_WFI];
 		state->enter = apple_enter_wfi_park;
 		state->enter_s2idle = apple_enter_wfi_rcu;
+		state->target_residency = 15;
 		state->flags = CPUIDLE_FLAG_RCU_IDLE;
 	}
 

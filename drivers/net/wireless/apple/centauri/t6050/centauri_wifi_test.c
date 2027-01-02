@@ -872,7 +872,227 @@ static void data_tx_bad_completion_skipped_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, wifi->netdev->stats.tx_packets, 1);
 }
 
+/* An old reply behind the awaited reply must not replace its sequence. */
+static void centauri_t6050_late_reply_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi = ring_test_alloc(test);
+	u8 reply = 0;
+	unsigned int i;
+
+	wifi->reply_capture = 41;
+	wifi->reply_buffer = &reply;
+	wifi->reply_capacity = sizeof(reply);
+	wifi->rx_head[2] = ring_size[2] - 1;
+	for (i = 0; i < 2; i++) {
+		u8 *desc = wifi->a.window + TR_BASE + RING_SPAN + i * 16;
+		u8 *packet = wifi->a.window + rx_buffer[2] + i * BUFFER_SIZE;
+
+		put_unaligned_le16(i, packet + 0x0e);
+		put_unaligned_le16(25, packet + 0x10);
+		put_unaligned_le16(41 - i, packet + 0x12);
+		put_unaligned_le32((19 - i) | BIT(30), packet + 0x14);
+		packet[24] = 41 - i;
+		desc[15] = 4;
+	}
+	index_write(wifi, 1, 2, 2);
+	mutex_lock(&wifi->lock);
+	drain(wifi);
+	mutex_unlock(&wifi->lock);
+	wifi->reply_buffer = NULL;
+
+	KUNIT_EXPECT_EQ(test, wifi->rx_seen[2], 2U);
+	KUNIT_EXPECT_TRUE(test, wifi->reply_valid);
+	KUNIT_EXPECT_EQ(test, reply, 41);
+	KUNIT_EXPECT_EQ(test, wifi->reply_sequence, 41);
+	KUNIT_EXPECT_EQ(test, wifi->reply_status, 0);
+	KUNIT_EXPECT_EQ(test, wifi->reply_command, 19U | BIT(30));
+}
+
+/* Deferred TX skb completion and RX-aware dynamic in-flight cap on t6050. */
+static void data_tx_fair_backoff_and_skb_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi = ring_test_alloc(test);
+	const unsigned int count = DATA_TX_INFLIGHT_MAX + 48;
+	unsigned int i;
+
+	wifi->data_rings_open = BIT(5);
+	wifi->connected = true;
+	wifi->data_tx_completed_at = jiffies;
+	set_bit(__LINK_STATE_START, &wifi->netdev->state);
+	for (i = 0; i < count; i++) {
+		struct sk_buff *skb = alloc_skb(ETH_ZLEN, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, skb);
+		skb_put_zero(skb, ETH_ZLEN);
+		skb_queue_tail(&wifi->data_tx_queue, skb);
+	}
+
+	/* Active RX lowers the cap to DATA_TX_INFLIGHT_SHARED. */
+	centauri_tx_note_rx(&wifi->tx_fair, CENTAURI_TX_RX_BUSY_BYTES, jiffies);
+	spin_lock_bh(&wifi->data_tx_lock);
+	data_tx_run(wifi, false, NULL);
+	spin_unlock_bh(&wifi->data_tx_lock);
+
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_submitted, DATA_TX_INFLIGHT_SHARED);
+	KUNIT_EXPECT_NOT_NULL(test, wifi->data_tx_skb[0]);
+
+	/* Complete the first 32 frames, then clear RX hold -> rises to solo cap. */
+	tx_test_completion(wifi, 0, 32, 32);
+	index_write(wifi, 1, 25, 32);
+	index_write(wifi, 0, 192, 1);
+	centauri_tx_fair_reset(&wifi->tx_fair);
+	spin_lock_bh(&wifi->data_tx_lock);
+	data_tx_run(wifi, false, NULL);
+	spin_unlock_bh(&wifi->data_tx_lock);
+
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_completed, 32);
+	KUNIT_EXPECT_NULL(test, wifi->data_tx_skb[0]);
+	KUNIT_EXPECT_NOT_NULL(test, wifi->data_tx_skb[32]);
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_submitted, DATA_TX_INFLIGHT_MAX + 32);
+	KUNIT_EXPECT_EQ(test, skb_queue_len(&wifi->data_tx_queue), 16);
+
+	clear_bit(__LINK_STATE_START, &wifi->netdev->state);
+	data_tx_flush(wifi);
+	data_tx_release_skbs(wifi);
+	KUNIT_EXPECT_NULL(test, wifi->data_tx_skb[32]);
+	KUNIT_EXPECT_TRUE(test, wifi->data_tx_busy[32]);
+}
+
+#include "../centauri_stats_test.h"
+#include "../centauri_proto_test.h"
+#include "../centauri_tx_test.h"
+
+/* The fields of one TX report record, as firmware 92.4.10 sends them. */
+static void tx_report_record(u8 *report, unsigned int index, u8 qdbm,
+			     u8 preamble, u8 mcs, u8 bw)
+{
+	size_t stride = get_unaligned_le16(report + 2) / 10;
+	struct cen_tx_power_record *rec =
+		(void *)(report + sizeof(struct cen_tlv_hdr) + index * stride);
+
+	rec->flags[0] = 0x27;
+	rec->flags[1] = 0x23;
+	rec->power_qdbm = qdbm;
+	rec->preamble = preamble;
+	rec->mcs = mcs;
+	rec->nss_minus1 = 1;
+	rec->bw = bw;
+}
+
+static void tx_rate_read_test(struct kunit *test)
+{
+	size_t size = sizeof(struct cen_tlv_hdr) + 10 * 32;
+	struct rate_info rate = {};
+	bool valid = true;
+	int dbm = 0;
+	u8 *report;
+
+	report = kunit_kzalloc(test, size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, report);
+	put_unaligned_le16(0xf920, report);
+	put_unaligned_le16(10 * 32, report + 2);
+
+	/* No transmission yet. */
+	KUNIT_EXPECT_FALSE(test, tx_rate_read(report, size, &rate, &dbm, &valid));
+	KUNIT_EXPECT_FALSE(test, valid);
+
+	/* An HE frame at 15 dBm, then EHT-MCS 7 at 160 MHz and 12.25 dBm. */
+	tx_report_record(report, 0, 60, 5, 9, 2);
+	tx_report_record(report, 1, 49, 11, 7, 3);
+	KUNIT_EXPECT_TRUE(test, tx_rate_read(report, size, &rate, &dbm, &valid));
+	KUNIT_EXPECT_TRUE(test, valid);
+	KUNIT_EXPECT_EQ(test, dbm, 12);
+	KUNIT_EXPECT_EQ(test, rate.flags, RATE_INFO_FLAGS_EHT_MCS);
+	KUNIT_EXPECT_EQ(test, rate.mcs, 7);
+	KUNIT_EXPECT_EQ(test, rate.nss, 2);
+	KUNIT_EXPECT_EQ(test, rate.bw, RATE_INFO_BW_160);
+
+	/* The rate without its power: not the power of the other record. */
+	tx_report_record(report, 1, 0, 11, 7, 3);
+	KUNIT_EXPECT_TRUE(test, tx_rate_read(report, size, &rate, &dbm, &valid));
+	KUNIT_EXPECT_FALSE(test, valid);
+
+	/* The highest power there is, and the first value that is none. */
+	tx_report_record(report, 1, 127, 11, 7, 3);
+	KUNIT_EXPECT_TRUE(test, tx_rate_read(report, size, &rate, &dbm, &valid));
+	KUNIT_EXPECT_TRUE(test, valid);
+	KUNIT_EXPECT_EQ(test, dbm, 31);
+	tx_report_record(report, 1, 128, 11, 7, 3);
+	KUNIT_EXPECT_TRUE(test, tx_rate_read(report, size, &rate, &dbm, &valid));
+	KUNIT_EXPECT_FALSE(test, valid);
+
+	/* A report of another length is not read. */
+	tx_report_record(report, 1, 49, 11, 7, 3);
+	put_unaligned_le16(10 * 32 - 4, report + 2);
+	valid = true;
+	KUNIT_EXPECT_FALSE(test, tx_rate_read(report, size, &rate, &dbm, &valid));
+	KUNIT_EXPECT_FALSE(test, valid);
+
+	/* The short records. */
+	memset(report + sizeof(struct cen_tlv_hdr), 0, 10 * 32);
+	put_unaligned_le16(10 * 28, report + 2);
+	tx_report_record(report, 0, 60, 5, 9, 2);
+	tx_report_record(report, 1, 35, 11, 4, 3);
+	KUNIT_EXPECT_TRUE(test, tx_rate_read(report, size, &rate, &dbm, &valid));
+	KUNIT_EXPECT_TRUE(test, valid);
+	KUNIT_EXPECT_EQ(test, dbm, 8);
+	KUNIT_EXPECT_EQ(test, rate.mcs, 4);
+}
+
+struct tx_power_query {
+	struct work_struct work;
+	struct completion done;
+	struct wiphy *wiphy;
+	struct wireless_dev *wdev;
+	int ret;
+};
+
+static void tx_power_query_work(struct work_struct *work)
+{
+	struct tx_power_query *query =
+		container_of(work, struct tx_power_query, work);
+	int dbm;
+
+	query->ret = wifi_get_tx_power(query->wiphy, query->wdev, -1, 0, &dbm);
+	complete(&query->done);
+}
+
+/* While a join holds wifi->lock, a query has to answer without it. */
+static void tx_power_during_join_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi = ring_test_alloc(test);
+	struct tx_power_query query = { .wdev = &wifi->wdev };
+	unsigned long left;
+
+	query.wiphy = kunit_kzalloc(test, sizeof(*query.wiphy) + sizeof(wifi),
+				    GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, query.wiphy);
+	*(struct centauri_t6050_wifi **)wiphy_priv(query.wiphy) = wifi;
+	init_completion(&query.done);
+	INIT_WORK_ONSTACK(&query.work, tx_power_query_work);
+
+	wifi->connecting = true;
+	mutex_lock(&wifi->lock);
+	schedule_work(&query.work);
+	left = wait_for_completion_timeout(&query.done, 5 * HZ);
+	mutex_unlock(&wifi->lock);
+	flush_work(&query.work);
+	destroy_work_on_stack(&query.work);
+
+	KUNIT_EXPECT_GT(test, left, 0UL);
+	KUNIT_EXPECT_EQ(test, query.ret, -ENODATA);
+}
+
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
+	KUNIT_CASE(centauri_stats_noise_test),
+	KUNIT_CASE(centauri_stats_counters_test),
+	KUNIT_CASE(centauri_proto_band_test),
+	KUNIT_CASE(centauri_proto_channel_test),
+	KUNIT_CASE(centauri_proto_rsn_test),
+	KUNIT_CASE(centauri_proto_tlv_test),
+	KUNIT_CASE(centauri_tx_fair_rx_policy_test),
+	KUNIT_CASE(data_tx_fair_backoff_and_skb_test),
+	KUNIT_CASE(centauri_t6050_late_reply_test),
 	KUNIT_CASE(ps_unicast_policy_test),
 	KUNIT_CASE(ps_invalidate_test),
 	KUNIT_CASE(ps_activity_test),
@@ -892,6 +1112,8 @@ static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(data_tx_bad_completion_skipped_test),
 	KUNIT_CASE(s2idle_resume_kick_test),
 	KUNIT_CASE(set_mac_state_test),
+	KUNIT_CASE(tx_rate_read_test),
+	KUNIT_CASE(tx_power_during_join_test),
 	{}
 };
 

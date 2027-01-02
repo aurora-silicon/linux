@@ -416,6 +416,7 @@ static void t6031_sleep_clean(struct apple_sleep *s)
 static int t6031_pmu_xfer(struct apple_sleep *s, u32 mask, u8 opcode, u16 address,
 			  const u8 *wr, u8 *rd, unsigned int len)
 {
+	KUNIT_STATIC_STUB_REDIRECT(t6031_pmu_xfer, s, mask, opcode, address, wr, rd, len);
 	return t6030_spmi_xfer(s->spmi, s->soc->pmu_usid, mask, opcode, address, wr, rd, len);
 }
 
@@ -459,16 +460,19 @@ static void t6031_last_pmu_reads(struct apple_sleep *s)
 static void t6031_alarm_snapshot(struct apple_sleep *s, u32 runtime_mask)
 {
 	u32 mask = runtime_mask & ~T6030_SPMI_DONE;
-	u8 ctl = 0, rmask = 0, ticks[6] = {};
+	u64 at = __arch_counter_get_cntpct();
+	u8 ctl = 0, rmask = 0, ticks[8] = {};
 	u32 compare, now;
 
 	t6031.alarm_valid = false;
+	s->rtc.read = false;
 	if (t6031_pmu_xfer(s, mask, T6030_SPMI_EXT_READL, T6030_RTC_CTL, NULL, &ctl, 1) ||
 	    t6031_pmu_xfer(s, mask, T6030_SPMI_EXT_READL, T6030_RTC_MASK, NULL, &rmask, 1) ||
 	    t6031_pmu_xfer(s, mask, T6030_SPMI_EXT_READL, T6030_RTC_COMPARE, NULL,
 			   t6031.alarm_compare, 4) ||
 	    t6031_pmu_xfer(s, mask, T6030_SPMI_EXT_READL, T6030_RTC_COUNTER, NULL, ticks, 6))
 		goto out;
+	sleep_rtc_found(s, at, ctl, rmask, t6031.alarm_compare, ticks);
 	compare = get_unaligned_le32(t6031.alarm_compare);
 	now = get_unaligned_le32(ticks + 2);
 	t6031.alarm_valid = (ctl & T6030_RTC_CTL_ARMED) && !(rmask & BIT(0)) &&
@@ -2450,6 +2454,7 @@ static int t6031_sleep_commit_notice(struct apple_sleep *s)
 		return ret;
 	if (!s->smc_idle_sent || s->smc_idle_ack < s->smc_idle_sent)
 		return -EPROTO;
+	sleep_rtc_wake_soon(s, t6030_sleep_timer_at(s), t6031.alarm_compare, &t6031.alarm_valid);
 	t6031_mtp_dart_quiet();
 	t6031.dart_aop_staged = false;
 	if (t6031.dart_aop) {
@@ -2857,9 +2862,7 @@ static int t6031_arm_rtc_pmu(struct apple_sleep *s, u32 mask)
 
 static void t6031_sleep_pre_commit(struct apple_sleep *s)
 {
-	u64 freq = arch_timer_get_cntfrq();
-	u64 at = s->smc_idle_sent + freq *
-		 s->soc->smc_policy->idle_to_timer_us / USEC_PER_SEC;
+	u64 at = t6030_sleep_timer_at(s);
 	void __iomem *sio, *sio_cpu;
 	unsigned int i;
 
@@ -3206,6 +3209,7 @@ static void t6031_sleep_pmu_wake(struct apple_sleep *s)
 			     T6030_RTC_CTL, NULL, &ctl, 1);
 	t6031_pmu_xfer(s, runtime & ~T6030_SPMI_DONE, T6030_SPMI_EXT_WRITEL, 0xf801,
 		       &stage, NULL, 1);
+	sleep_rtc_restore(s, t6030_pmu_wake_write);
 	writel(runtime, s->spmi + SPMI_NOTIFY_ENABLE);
 	t6031_last_pmu_reads(s);
 	if (ret)
