@@ -7,9 +7,11 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import unittest
@@ -115,6 +117,92 @@ class ArchKernel(unittest.TestCase):
                 else:
                     self.assertIn('not a plain arm64 Image', result.stdout)
                     self.assertEqual(list(out.iterdir()), [])
+
+
+class ArchHeaders(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.objdir = self.root / 'obj'
+        self.output = self.root / 'out'
+        self.output.mkdir()
+        self.archive = self.root / 'headers.pkg.tar.zst'
+        self.members = {
+            'include/config/kernel.release': b'test\n',
+            'Module.symvers': b'0x1234\tfixture\n',
+            '.config': b'CONFIG_EXAMPLE=y\n',
+            'System.map': b'00000000 T fixture\n',
+        }
+        for name in ('include/config/kernel.release', 'Module.symvers'):
+            path = self.objdir / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(self.members[name])
+        self.calls = self.root / 'tar-calls'
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        wrapper = bin_dir / 'tar'
+        wrapper.write_text('#!/bin/sh\nprintf "%s\\n" tar >> "$TAR_COUNT"\nexec "$REAL_TAR" "$@"\n')
+        wrapper.chmod(0o755)
+        self.env = {**os.environ, 'PATH': f'{bin_dir}:{os.environ["PATH"]}',
+                    'TAR_COUNT': str(self.calls), 'REAL_TAR': shutil.which('tar')}
+
+    def make_archive(self, members, duplicate=None, link=None, duplicate_link=None):
+        with io.BytesIO() as raw:
+            with tarfile.open(fileobj=raw, mode='w') as archive:
+                entries = list(members.items()) + ([duplicate] if duplicate else [])
+                for index, (name, payload) in enumerate(entries):
+                    entry = tarfile.TarInfo(f'usr/lib/modules/test/build/{name}')
+                    if name == link or (duplicate_link and index == len(members)):
+                        entry.type = duplicate_link if index == len(members) else tarfile.SYMTYPE
+                        entry.linkname = 'unrelated'
+                        archive.addfile(entry)
+                    else:
+                        entry.size = len(payload)
+                        archive.addfile(entry, io.BytesIO(payload))
+            self.archive.write_bytes(subprocess.check_output(['zstd', '-qc'], input=raw.getvalue()))
+
+    def stage(self, success):
+        result = subprocess.run(['bash', HERE / 'kernel-release-stage-headers.sh',
+                                 self.archive, 'test', self.objdir, self.output],
+                                capture_output=True, env=self.env)
+        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), ['tar'])
+        self.calls.unlink()
+        if success:
+            self.assertEqual((self.output / 'config-test').read_bytes(), self.members['.config'])
+            self.assertEqual((self.output / 'System.map-test').read_bytes(), self.members['System.map'])
+        else:
+            self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_stage_members_in_one_pass(self):
+        self.make_archive(self.members)
+        self.stage(True)
+
+    def test_missing_or_mismatched_members(self):
+        for name in self.members:
+            with self.subTest(name=name):
+                self.make_archive({k: v for k, v in self.members.items() if k != name})
+                self.stage(False)
+        for name in ('include/config/kernel.release', 'Module.symvers'):
+            with self.subTest(name=name):
+                self.make_archive({**self.members, name: b'wrong'})
+                self.stage(False)
+
+    def test_duplicate_link_or_corrupt_archive(self):
+        for name in self.members:
+            with self.subTest(duplicate=name):
+                self.make_archive(self.members, duplicate=(name, self.members[name]))
+                self.stage(False)
+            with self.subTest(link=name):
+                self.make_archive(self.members, link=name)
+                self.stage(False)
+            for link_type in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+                with self.subTest(duplicate_link=name, link_type=link_type):
+                    self.make_archive(self.members, duplicate=(name, b''), duplicate_link=link_type)
+                    self.stage(False)
+        self.archive.write_bytes(b'not a zstd archive')
+        self.stage(False)
 
 
 class ReleasePackages(unittest.TestCase):

@@ -137,15 +137,7 @@ fi
 cp "${runtimes[0]}" "${headers[0]}" "$D/"
 echo "::endgroup::"
 
-member="usr/lib/modules/$KREL/build"
-for file in include/config/kernel.release Module.symvers; do
-	if [[ ! -s $O/$file ]] || ! tar --zstd -xOf "${headers[0]}" "$member/$file" | cmp - "$O/$file"; then
-		echo "::error::Arch headers missing or mismatched $file"
-		exit 1
-	fi
-done
-tar --zstd -xOf "${headers[0]}" "$member/.config" > "$D/config-$KREL"
-tar --zstd -xOf "${headers[0]}" "$member/System.map" > "$D/System.map-$KREL"
+bash "$S/.github/scripts/kernel-release-stage-headers.sh" "${headers[0]}" "$KREL" "$O" "$D"
 bash "$S/.github/scripts/kernel-release-stage-arch.sh" \
 	"${runtimes[0]}" "$KREL" "$D/System.map-$KREL" "$D"
 if [[ $image_target == vmlinuz.efi ]]; then

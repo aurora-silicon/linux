@@ -44,6 +44,7 @@ on:
       - '.github/workflows/kernel-release.yml'
       - '.github/scripts/kernel-release-build.sh'
       - '.github/scripts/kernel-release-stage-arch.sh'
+      - '.github/scripts/kernel-release-stage-headers.sh'
       - '.github/scripts/kernel-release-zboot.py'
       - '.github/scripts/kernel-smoke-*'
       - '.github/oci-cache/**'
