@@ -194,6 +194,14 @@ static void avd_fill_decoded_pixfmt(struct avd_ctx *ctx,
 	} else {
 		v4l2_fill_pixfmt_mp(pix_mp, pix_mp->pixelformat, pix_mp->width,
 				    pix_mp->height);
+		if (pix_mp->pixelformat == V4L2_PIX_FMT_P030) {
+			u32 bpl = ALIGN(DIV_ROUND_UP(pix_mp->width, 3) * 4, 64);
+
+			pix_mp->plane_fmt[0].bytesperline = bpl;
+			pix_mp->plane_fmt[0].sizeimage =
+				bpl * (pix_mp->height +
+				       DIV_ROUND_UP(pix_mp->height, 2));
+		}
 		comp->start_offset = pix_mp->plane_fmt[0].sizeimage;
 		fill_comp(comp, ctx->image_fmt, pix_mp->width, pix_mp->height);
 		pix_mp->plane_fmt[0].sizeimage += comp->size;
@@ -330,7 +338,7 @@ static const struct avd_ctrls avd_hevc_ctrls = {
 	.num_ctrls = ARRAY_SIZE(avd_hevc_ctrl_descs),
 };
 
-static const struct avd_decoded_fmt_desc avd_h264_hevc_decoded_fmts[] = {
+static const struct avd_decoded_fmt_desc avd_hevc_decoded_fmts[] = {
 	{
 		.fourcc = V4L2_PIX_FMT_NV12,
 		.image_fmt = AVD_IMG_FMT_420_8BIT,
@@ -346,6 +354,11 @@ static const struct avd_decoded_fmt_desc avd_h264_hevc_decoded_fmts[] = {
 	{
 		.fourcc = V4L2_PIX_FMT_P210,
 		.image_fmt = AVD_IMG_FMT_422_10BIT,
+	},
+	{
+		/* After P010, so that P010 stays the default. */
+		.fourcc = V4L2_PIX_FMT_P030,
+		.image_fmt = AVD_IMG_FMT_420_10BIT,
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_APPLE_AX12,
@@ -410,6 +423,33 @@ static const struct avd_ctrl_desc avd_h264_ctrl_descs[] = {
 static const struct avd_ctrls avd_h264_ctrls = {
 	.ctrls = avd_h264_ctrl_descs,
 	.num_ctrls = ARRAY_SIZE(avd_h264_ctrl_descs),
+};
+
+static const struct avd_decoded_fmt_desc avd_h264_decoded_fmts[] = {
+	{
+		.fourcc = V4L2_PIX_FMT_NV12,
+		.image_fmt = AVD_IMG_FMT_420_8BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_P010,
+		.image_fmt = AVD_IMG_FMT_420_10BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_NV16,
+		.image_fmt = AVD_IMG_FMT_422_8BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_P210,
+		.image_fmt = AVD_IMG_FMT_422_10BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_APPLE_AX12,
+		.image_fmt = AVD_IMG_FMT_420_8BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_APPLE_AX03,
+		.image_fmt = AVD_IMG_FMT_420_10BIT,
+	},
 };
 
 static const struct avd_ctrl_desc avd_vp9_ctrl_descs[] = {
@@ -516,9 +556,9 @@ static const struct avd_coded_fmt_desc avd_coded_fmts[] = {
 		.ctrls = &avd_hevc_ctrls,
 		.ops = &avd_hevc_fmt_ops,
 		.frame_ops = &avd_hevc_frame_ops,
-		.num_decoded_fmts = ARRAY_SIZE(avd_h264_hevc_decoded_fmts),
+		.num_decoded_fmts = ARRAY_SIZE(avd_hevc_decoded_fmts),
 		.subsystem_flags = VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF,
-		.decoded_fmts = avd_h264_hevc_decoded_fmts,
+		.decoded_fmts = avd_hevc_decoded_fmts,
 		.capability = AVD_CAPABILITY_HEVC,
 	},
 	{
@@ -534,8 +574,8 @@ static const struct avd_coded_fmt_desc avd_coded_fmts[] = {
 		.ctrls = &avd_h264_ctrls,
 		.ops = &avd_h264_fmt_ops,
 		.frame_ops = &avd_h264_frame_ops,
-		.num_decoded_fmts = ARRAY_SIZE(avd_h264_hevc_decoded_fmts),
-		.decoded_fmts = avd_h264_hevc_decoded_fmts,
+		.num_decoded_fmts = ARRAY_SIZE(avd_h264_decoded_fmts),
+		.decoded_fmts = avd_h264_decoded_fmts,
 		.subsystem_flags = VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF,
 		.capability = AVD_CAPABILITY_H264,
 	},
