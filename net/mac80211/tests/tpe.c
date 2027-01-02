@@ -270,9 +270,93 @@ static void psd_reorder(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, &tmp, &params->out, sizeof(tmp));
 }
 
+static const struct beacon_crc_test_case {
+	const char *desc;
+	enum ieee80211_conn_mode mode;
+	u8 interpret;
+	u8 first, second;
+	bool differs;
+} beacon_crc_cases[] = {
+	{
+		.desc = "same limit",
+		.mode = IEEE80211_CONN_MODE_HE,
+		.interpret = IEEE80211_TPE_REG_CLIENT_EIRP,
+		.first = 40,
+		.second = 40,
+		.differs = false,
+	},
+	{
+		.desc = "lower EIRP limit",
+		.mode = IEEE80211_CONN_MODE_HE,
+		.interpret = IEEE80211_TPE_REG_CLIENT_EIRP,
+		.first = 40,
+		.second = 20,
+		.differs = true,
+	},
+	{
+		.desc = "lower PSD limit",
+		.mode = IEEE80211_CONN_MODE_HE,
+		.interpret = IEEE80211_TPE_REG_CLIENT_EIRP_PSD,
+		.first = 10,
+		.second = 2,
+		.differs = true,
+	},
+	{
+		.desc = "element not used before HE",
+		.mode = IEEE80211_CONN_MODE_VHT,
+		.interpret = IEEE80211_TPE_LOCAL_EIRP,
+		.first = 40,
+		.second = 20,
+		.differs = false,
+	},
+};
+
+KUNIT_ARRAY_PARAM_DESC(beacon_crc, beacon_crc_cases, desc);
+
+static u32 tpe_beacon_crc(struct kunit *test,
+			  const struct beacon_crc_test_case *params, u8 power)
+{
+	const u8 beacon[] = {
+		WLAN_EID_TX_POWER_ENVELOPE, 2,
+		u8_encode_bits(params->interpret,
+			       IEEE80211_TX_PWR_ENV_INFO_INTERPRET),
+		power,
+	};
+	struct ieee80211_elems_parse_params parse_params = {
+		.mode = params->mode,
+		.start = beacon,
+		.len = sizeof(beacon),
+		.type = IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_BEACON,
+		/* any filter turns the CRC on, this one isn't in the beacon */
+		.filter = BIT_ULL(WLAN_EID_COUNTRY),
+		.link_id = -1,
+		.from_ap = true,
+	};
+	struct ieee802_11_elems *elems;
+	u32 crc;
+
+	elems = ieee802_11_parse_elems_full(&parse_params);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, elems);
+	crc = elems->crc;
+	kfree(elems);
+
+	return crc;
+}
+
+/* a beacon whose CRC didn't change isn't processed any further */
+static void beacon_crc(struct kunit *test)
+{
+	const struct beacon_crc_test_case *params = test->param_value;
+	u32 first = tpe_beacon_crc(test, params, params->first);
+	u32 second = tpe_beacon_crc(test, params, params->second);
+
+	KUNIT_EXPECT_EQ(test, first != second, params->differs);
+}
+
 static struct kunit_case tpe_test_cases[] = {
 	KUNIT_CASE_PARAM(subchan_offset, subchan_offset_gen_params),
 	KUNIT_CASE_PARAM(psd_reorder, psd_reorder_gen_params),
+	KUNIT_CASE_PARAM(beacon_crc, beacon_crc_gen_params),
 	{}
 };
 
