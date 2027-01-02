@@ -109,6 +109,7 @@ pub(super) struct DebugfsState {
     pub(super) inner: Mutex<DebugfsBuffers>,
     gating_held: AtomicBool,
     thermal_active: AtomicBool,
+    thermal_feedback_misses: AtomicU32,
     thermal_fans_active: AtomicBool,
     thermal_budget_mw: AtomicU32,
     thermal_max_mw: AtomicU32,
@@ -125,6 +126,7 @@ impl DebugfsState {
                 inner <- new_mutex!(DebugfsBuffers::empty()),
                 gating_held: AtomicBool::new(false),
                 thermal_active: AtomicBool::new(false),
+                thermal_feedback_misses: AtomicU32::new(0),
                 thermal_fans_active: AtomicBool::new(false),
                 thermal_budget_mw: AtomicU32::new(0),
                 thermal_max_mw: AtomicU32::new(0),
@@ -172,13 +174,13 @@ impl DebugfsState {
 
     #[inline]
     pub(super) fn set_thermal(
-        &self, active: bool, budget_mw: u32, max_mw: u32, fans_active: bool,
-        cap_mw: u32, profile: u32,
+        &self, st: &M5ThermalState, cap_mw: u32, profile: u32,
     ) {
-        self.thermal_active.store(active, Ordering::Relaxed);
-        self.thermal_budget_mw.store(budget_mw, Ordering::Relaxed);
-        self.thermal_max_mw.store(max_mw, Ordering::Relaxed);
-        self.thermal_fans_active.store(fans_active, Ordering::Relaxed);
+        self.thermal_active.store(st.active, Ordering::Relaxed);
+        self.thermal_feedback_misses.store(st.feedback_misses, Ordering::Relaxed);
+        self.thermal_budget_mw.store(st.budget_mw, Ordering::Relaxed);
+        self.thermal_max_mw.store(st.max_mw, Ordering::Relaxed);
+        self.thermal_fans_active.store(st.fans_active, Ordering::Relaxed);
         self.clpc_cap_mw.store(cap_mw, Ordering::Relaxed);
         self.clpc_profile.store(profile, Ordering::Relaxed);
     }
@@ -265,13 +267,14 @@ status_cfg_target_mw={} status_cfg_reason={}",
         writeln!(
             f,
             "thermal_active={} thermal_budget_mw={} thermal_max_mw={} \
-thermal_fans_active={} clpc_cap_mw={} clpc_profile={}",
+thermal_fans_active={} clpc_cap_mw={} clpc_profile={} thermal_feedback_misses={}",
             u8::from(self.0.thermal_active.load(Ordering::Relaxed)),
             self.0.thermal_budget_mw.load(Ordering::Relaxed),
             self.0.thermal_max_mw.load(Ordering::Relaxed),
             u8::from(self.0.thermal_fans_active.load(Ordering::Relaxed)),
             self.0.clpc_cap_mw.load(Ordering::Relaxed),
             self.0.clpc_profile.load(Ordering::Relaxed),
+            self.0.thermal_feedback_misses.load(Ordering::Relaxed),
         )
     }
 }

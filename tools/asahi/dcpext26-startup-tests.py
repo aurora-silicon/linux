@@ -94,8 +94,8 @@ identity=pre+codec+r'''
 #define WARN_ON(x) (x)
 struct dcp_parse_ctx {void *dcp;const void *blob;u32 pos,len;};
 struct apple_epic_service;struct apple_dcp_afkep;
-struct apple_epic_service_ops {const char *name;bool reusable,optional,open_later,singleton;bool (*held)(struct apple_epic_service *);int (*prepare)(struct apple_epic_service *,const char *,const char *,s64);int (*revalidate)(struct apple_epic_service *,const char *,const char *,s64);void (*init)(struct apple_epic_service *,const char *,const char *,s64);void (*teardown)(struct apple_epic_service *);void (*init_props)(struct apple_epic_service *,s64,const void *,size_t);};
-struct apple_epic_service {struct apple_dcp_afkep *ep;const struct apple_epic_service_ops *ops;bool enabled,torndown,pending_open,defer_start,started;unsigned users;int lock;u32 channel;void *cookie;const char *pending_name,*pending_class;s64 pending_unit;int cmd_map[1];};
+struct apple_epic_service_ops {const char *name;bool reusable,optional,open_later,singleton,announce_only;bool (*held)(struct apple_epic_service *);int (*prepare)(struct apple_epic_service *,const char *,const char *,s64);int (*revalidate)(struct apple_epic_service *,const char *,const char *,s64);void (*init)(struct apple_epic_service *,const char *,const char *,s64);void (*teardown)(struct apple_epic_service *);void (*init_props)(struct apple_epic_service *,s64,const void *,size_t);};
+struct apple_epic_service {struct apple_dcp_afkep *ep;const struct apple_epic_service_ops *ops;bool enabled,torndown,fw_closed,pending_open,defer_start,started;unsigned users;int lock;u32 channel;void *cookie;const char *pending_name,*pending_class;s64 pending_unit;int cmd_map[1];};
 struct dptx_port {struct apple_epic_service *service;s64 unit;bool enabled,connected,closed;int enable_completion;};
 struct apple_dcp {
  const void *push_out_prefill;

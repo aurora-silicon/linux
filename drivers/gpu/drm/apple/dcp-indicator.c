@@ -1996,4 +1996,6 @@ static struct kunit_suite dcp_indicator_release_test_suite = {
 };
 
 kunit_test_suite(dcp_indicator_release_test_suite);
+/* of_node_init() in the bind tests uses of_node_ktype */
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
 #endif

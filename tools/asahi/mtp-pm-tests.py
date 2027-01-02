@@ -103,7 +103,7 @@ static enum magicmouse_click_event magicmouse_haptic_force_step(
     return MAGICMOUSE_CLICK_NONE;
 }
 struct magicmouse_haptic_motion { u32 press_boost_permille; u32 stationary_pressure; };
-struct magicmouse_sc { struct hid_haptic_device *haptics; bool haptic_button_down, haptic_deep_down, haptic_suspended;
+struct magicmouse_sc { struct hid_haptic_device *haptics; bool haptic_button_down, haptic_deep_down, haptic_suspended, haptic_removing;
     struct magicmouse_force_state haptic_force;
     int haptic_lock;
     struct magicmouse_haptic_motion haptic_motion;
@@ -247,6 +247,16 @@ static int hid_driver_suspend(struct hid_device *h, int state) {
     return h->id == suspend_error_at ? -EBUSY : 0;
 }
 '''
+# The PM fixture uses automatic pressure. KUnit covers the manual stops.
+CLICK_CONTROLS = r'''
+static bool haptic_deep_enabled = true;
+static u8 haptic_primary_force;
+static u16 magicmouse_haptic_primary_threshold(u16 configured, bool explicit,
+                                               enum magicmouse_click_level level, u8 force) {
+    assert(!force);
+    return magicmouse_haptic_threshold(configured, explicit, level);
+}
+'''
 WAVEFORM = r'''
 static void magicmouse_haptic_waveform(struct magicmouse_sc *m, struct hid_device *a,
                                        u16 usage, u8 *strength, u8 *softness) {
@@ -287,6 +297,7 @@ int main(void) {
     struct dockchannel_hid t = {.ifaces = {[0] = &i0, [3] = &empty, [4] = &i4, [8] = &i8}};
     struct device d = {.data = &t}; transport = &t;
     assert(!dockchannel_hid_suspend(&d) && t.suspended);
+    assert(!sleep_reports);
     /* Suspend stops the click workers; nothing is sent until resume. */
     assert(m.haptic_suspended && m.haptic_press_work.cancels == 1 && m.haptic_deep_release_work.cancels == 1);
     assert(!dockchannel_hid_resume(&d) && !t.suspended && !m.haptic_suspended);
@@ -482,6 +493,8 @@ def main():
             'magicmouse_haptic_effects_loaded', 'magicmouse_haptic_click',
             'magicmouse_haptic_suspend', 'magicmouse_haptic_resume', 'magicmouse_switch_mode',
             'apple_upload_effects', 'apple_taptic_playback', 'apple_taptic_erase')) + '\n'
+        if 'magicmouse_haptic_process_click(' in mouse:
+            haptics = CLICK_CONTROLS + function(mouse, 'magicmouse_haptic_process_click') + '\n' + haptics
         if 'magicmouse_queue_press(' in mouse:
             haptics = (function(mouse, 'magicmouse_queue_press') + '\n' +
                        function(mouse, 'magicmouse_queue_release') + '\n' +
@@ -492,7 +505,7 @@ def main():
         if 'magicmouse_mtp_reset_palms(' in mouse:
             palm_assert = '#define ASSERT_PALM_RESET() assert(palm_resets >= 2)\n'
         else:
-            palm_assert = '#define ASSERT_PALM_RESET() ((void)0)\n'
+            palm_assert = '#define ASSERT_PALM_RESET() assert(!palm_resets)\n'
         if 'magicmouse_haptic_force_step(' in mouse:
             click_call = (palm_assert + '#define CHECK_DOUBLE_CLICK\n' +
                           '#define HAPTIC_CLICK_CALL(m, p, b) do { '

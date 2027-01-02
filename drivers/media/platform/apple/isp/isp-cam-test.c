@@ -232,6 +232,9 @@ struct isp_test_nv12_trace {
 	u32 opcode[128];
 	u32 size[128];
 	u32 word[128][3];
+	u32 fail_opcode;
+	int fail_err;
+	u32 reply_cct;
 };
 
 /* Accept every NV12 setup command and record its opcode and first fields. */
@@ -252,6 +255,15 @@ static int isp_test_record(struct apple_isp *isp, void *args, u32 insize,
 	for (unsigned int j = 0; j < 3 && 12 + 4 * j < insize; j++)
 		trace->word[i][j] = words[3 + j];
 	trace->count++;
+	if (trace->fail_opcode && words[1] == trace->fail_opcode)
+		return trace->fail_err ?: -EIO;
+	if (words[1] == CISP_CMD_CH_AWB_CCT_GET && isp->cmd_virt &&
+	    outsize >= sizeof(struct cmd_ch_awb_cct_get)) {
+		struct cmd_ch_awb_cct_get *r = isp->cmd_virt;
+
+		memcpy(r, args, sizeof(*r));
+		r->cct = trace->reply_cct;
+	}
 	return 0;
 }
 
@@ -2235,6 +2247,579 @@ static void isp_test_fast_60fps_crop_and_mlvnr(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace->word[i][1], ISP_DEFAULT_SHARPNESS);
 }
 
+static void isp_test_legacy_power_line_and_sharpness(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_t8103 = {
+		.gen = ISP_GEN_T8103,
+		.fw_abi = ISP_FW_ABI_LEGACY,
+		.meta_size = ISP_META_SIZE_T8103,
+		.meta_exposure = true,
+		.power_line_freq = true,
+		.sharpness_ctrl = true,
+	};
+	static const u32 sharp_run[][2] = {
+		{ CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE, 0x10 },
+		{ CISP_CMD_CH_SHARPNESS_SET, 0x14 },
+		{ CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE, 0x10 },
+	};
+	static const u32 h17_only[] = {
+		CISP_CMD_CH_RNF_STRENGTH_SET,
+		CISP_CMD_CH_MBNR_CONFIG,
+		CISP_CMD_CH_LTM_MODE_SET,
+		CISP_CMD_CH_HR_ENABLE,
+		CISP_CMD_CH_AE_GAIN_CAP_SET,
+		CISP_CMD_CH_AE_INTEGRATION_TABLE_SET,
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX248_1820_01);
+	struct isp_test_nv12_trace *trace;
+	int i, cfg_idx;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+	isp->hw = &hw_t8103;
+	isp->temporal_filter = 0;
+
+	/* Defaults: 50 Hz mains before config select, 0x80 sharpness after. */
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	cfg_idx = isp_test_find(trace, CISP_CMD_CH_CAMERA_CONFIG_SELECT);
+	KUNIT_ASSERT_GE(test, cfg_idx, 0);
+	i = isp_test_find(trace,
+			  CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_LT(test, i, cfg_idx);
+	KUNIT_EXPECT_EQ(test, trace->size[i], 0x10);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 50U << 16);
+
+	isp_test_expect_run(test, trace, sharp_run, ARRAY_SIZE(sharp_run));
+	i = isp_test_find(trace, CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE);
+	KUNIT_EXPECT_GT(test, i, cfg_idx);
+	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], ISP_DEFAULT_SHARPNESS);
+	for (unsigned int k = 0; k < ARRAY_SIZE(h17_only); k++)
+		KUNIT_EXPECT_LT(test, isp_test_find(trace, h17_only[k]), 0);
+
+	/* Custom 60 Hz mains and sharpness 0xc0 propagate to the firmware. */
+	isp->power_line_frequency =
+		v4l2_ctrl_new_std_menu(&isp->ctrl_handler, NULL,
+				       V4L2_CID_POWER_LINE_FREQUENCY,
+				       V4L2_CID_POWER_LINE_FREQUENCY_60HZ,
+				       BIT(V4L2_CID_POWER_LINE_FREQUENCY_DISABLED),
+				       V4L2_CID_POWER_LINE_FREQUENCY_50HZ);
+	isp->sharpness = v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
+					   V4L2_CID_SHARPNESS, 0, 255, 1, 0x80);
+	KUNIT_ASSERT_NOT_NULL(test, isp->power_line_frequency);
+	KUNIT_ASSERT_NOT_NULL(test, isp->sharpness);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->power_line_frequency,
+					       V4L2_CID_POWER_LINE_FREQUENCY_60HZ), 0);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->sharpness, 0xc0), 0);
+
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	i = isp_test_find(trace,
+			  CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 60U << 16);
+	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0xc0);
+
+	/* Failed SHARPNESS_SET still disables knob manual control cleanly. */
+	memset(trace, 0, sizeof(*trace));
+	trace->fail_opcode = CISP_CMD_CH_SHARPNESS_SET;
+	trace->fail_err = -EIO;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	isp_test_expect_run(test, trace, sharp_run, ARRAY_SIZE(sharp_run));
+
+	/* Failed KNOB_MANUAL_CONTROL_ENABLE skips SHARPNESS_SET and DISABLE. */
+	memset(trace, 0, sizeof(*trace));
+	trace->fail_opcode = CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE;
+	trace->fail_err = -EIO;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	KUNIT_EXPECT_GE(test,
+			isp_test_find(trace,
+				      CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE), 0);
+	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET), 0);
+	KUNIT_EXPECT_LT(test,
+			isp_test_find(trace,
+				      CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE), 0);
+}
+
+static void isp_test_ae_bias_table_and_legacy_setup(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_t8103 = {
+		.gen = ISP_GEN_T8103,
+		.fw_abi = ISP_FW_ABI_LEGACY,
+		.meta_size = ISP_META_SIZE_T8103,
+		.meta_exposure = true,
+		.power_line_freq = true,
+		.sharpness_ctrl = true,
+		.ae_bias_ctrl = true,
+		.live_ctrls = true,
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX248_1820_01);
+	struct isp_test_nv12_trace *trace;
+	int meter_idx, bias_idx, stab_idx;
+
+	/* Menu and Q8.8 table are strictly monotonic with exact EV anchors. */
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_qmenu[0], -2000LL);
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_qmenu[ISP_AE_BIAS_DEFAULT], 0LL);
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_qmenu[ISP_AE_BIAS_NUM - 1], 2000LL);
+	for (unsigned int k = 1; k < ISP_AE_BIAS_NUM; k++) {
+		KUNIT_EXPECT_GT(test, isp_ae_bias_qmenu[k],
+				isp_ae_bias_qmenu[k - 1]);
+		KUNIT_EXPECT_GT(test, isp_ae_bias_q8[k], isp_ae_bias_q8[k - 1]);
+	}
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_from_index(0), 0x0040U);
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_from_index(3), 0x0080U);
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_from_index(ISP_AE_BIAS_DEFAULT),
+			ISP_H17_AE_BIAS_NEUTRAL);
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_from_index(9), 0x0200U);
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_from_index(12), 0x0400U);
+	/* Out-of-range indices fall back safely to neutral 1.0x. */
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_from_index(-1),
+			ISP_H17_AE_BIAS_NEUTRAL);
+	KUNIT_EXPECT_EQ(test, isp_ae_bias_from_index(ISP_AE_BIAS_NUM),
+			ISP_H17_AE_BIAS_NEUTRAL);
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+	isp->hw = &hw_t8103;
+	isp->temporal_filter = 0;
+
+	/* Without ae_bias control, legacy T8103 setup sends neutral 0x100. */
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	meter_idx = isp_test_find(trace, CISP_CMD_APPLE_CH_AE_METERING_MODE_SET);
+	bias_idx = isp_test_find(trace, CISP_CMD_CH_AE_BIAS_EXPOSURE_SET);
+	stab_idx = isp_test_find(trace, CISP_CMD_CH_AE_STABILITY_SET);
+	KUNIT_ASSERT_GE(test, meter_idx, 0);
+	KUNIT_ASSERT_GE(test, bias_idx, 0);
+	KUNIT_ASSERT_GE(test, stab_idx, 0);
+	KUNIT_EXPECT_GT(test, bias_idx, meter_idx);
+	KUNIT_EXPECT_LT(test, bias_idx, stab_idx);
+	KUNIT_EXPECT_EQ(test, trace->size[bias_idx], 0x14U);
+	KUNIT_EXPECT_EQ(test, trace->word[bias_idx][0], ISP_H17_AE_BIAS_NEUTRAL);
+	KUNIT_EXPECT_EQ(test, trace->word[bias_idx][1], 0U);
+
+	/* Custom -1.0 EV and +2.0 EV propagate to CISP_CMD_CH_AE_BIAS_EXPOSURE_SET. */
+	isp->ae_bias = v4l2_ctrl_new_int_menu(&isp->ctrl_handler, NULL,
+					      V4L2_CID_AUTO_EXPOSURE_BIAS,
+					      ISP_AE_BIAS_NUM - 1,
+					      ISP_AE_BIAS_DEFAULT,
+					      isp_ae_bias_qmenu);
+	KUNIT_ASSERT_NOT_NULL(test, isp->ae_bias);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->ae_bias, 3), 0);
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	bias_idx = isp_test_find(trace, CISP_CMD_CH_AE_BIAS_EXPOSURE_SET);
+	KUNIT_ASSERT_GE(test, bias_idx, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[bias_idx][0], 0x0080U);
+
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->ae_bias, 12), 0);
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	bias_idx = isp_test_find(trace, CISP_CMD_CH_AE_BIAS_EXPOSURE_SET);
+	KUNIT_ASSERT_GE(test, bias_idx, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[bias_idx][0], 0x0400U);
+
+	/* Non-IPC error on AE_BIAS_EXPOSURE_SET warns without aborting setup. */
+	memset(trace, 0, sizeof(*trace));
+	trace->fail_opcode = CISP_CMD_CH_AE_BIAS_EXPOSURE_SET;
+	trace->fail_err = -EIO;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	KUNIT_EXPECT_GE(test, isp_test_find(trace, CISP_CMD_CH_AE_STABILITY_SET), 0);
+}
+
+static void isp_test_live_ctrl_helpers(struct kunit *test)
+{
+	static const u32 sharp_run[][2] = {
+		{ CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE, 0x10 },
+		{ CISP_CMD_CH_SHARPNESS_SET, 0x14 },
+		{ CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE, 0x10 },
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX248_1820_01);
+	struct isp_test_nv12_trace *trace;
+	int i;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+
+	/* AE bias live helper */
+	KUNIT_EXPECT_EQ(test, apple_isp_set_ae_bias(isp, 9), 0);
+	KUNIT_ASSERT_EQ(test, trace->count, 1U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0],
+			(u32)CISP_CMD_CH_AE_BIAS_EXPOSURE_SET);
+	KUNIT_EXPECT_EQ(test, trace->size[0], 0x14U);
+	KUNIT_EXPECT_EQ(test, trace->word[0][0], 0x0200U);
+	KUNIT_EXPECT_EQ(test, trace->word[0][1], 0U);
+
+	/* Sharpness live helper: success + error unwind */
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, apple_isp_set_sharpness(isp, 0xe0), 0);
+	KUNIT_EXPECT_EQ(test, trace->count, ARRAY_SIZE(sharp_run));
+	isp_test_expect_run(test, trace, sharp_run, ARRAY_SIZE(sharp_run));
+	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0xe0U);
+
+	memset(trace, 0, sizeof(*trace));
+	trace->fail_opcode = CISP_CMD_CH_SHARPNESS_SET;
+	trace->fail_err = -EIO;
+	KUNIT_EXPECT_EQ(test, apple_isp_set_sharpness(isp, 0x40), -EIO);
+	isp_test_expect_run(test, trace, sharp_run, ARRAY_SIZE(sharp_run));
+
+	memset(trace, 0, sizeof(*trace));
+	trace->fail_opcode = CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE;
+	trace->fail_err = -EIO;
+	KUNIT_EXPECT_EQ(test, apple_isp_set_sharpness(isp, 0x40), -EIO);
+	KUNIT_EXPECT_EQ(test, trace->count, 1U);
+
+	/* Power-line frequency live helper */
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test,
+			apple_isp_set_power_line(isp,
+						 V4L2_CID_POWER_LINE_FREQUENCY_60HZ),
+			0);
+	KUNIT_ASSERT_EQ(test, trace->count, 1U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0],
+			(u32)CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET);
+	KUNIT_EXPECT_EQ(test, trace->word[0][0], 60U << 16);
+
+	/* Exposure priority live helper tracks active stream frame rate */
+	memset(trace, 0, sizeof(*trace));
+	isp->frame_rate = 30;
+	KUNIT_EXPECT_EQ(test, apple_isp_set_exposure_priority(isp, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_isp_set_exposure_priority(isp, false), 0);
+	isp->desk_frame_rate = 25;
+	isp->active_vbq = &isp->desk_vbq;
+	KUNIT_EXPECT_EQ(test, apple_isp_set_exposure_priority(isp, false), 0);
+	isp->active_vbq = NULL;
+	KUNIT_ASSERT_EQ(test, trace->count, 3U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0],
+			(u32)CISP_CMD_CH_AE_FRAME_RATE_MIN_SET);
+	KUNIT_EXPECT_EQ(test, trace->word[0][0],
+			(u32)(ISP_FRAME_RATE_MIN * ISP_FRAME_RATE_SCALE));
+	KUNIT_EXPECT_EQ(test, trace->word[1][0],
+			(u32)(30U * ISP_FRAME_RATE_SCALE));
+	KUNIT_EXPECT_EQ(test, trace->word[2][0],
+			(u32)(25U * ISP_FRAME_RATE_SCALE));
+}
+
+static void isp_test_wb_and_3a_lock_helpers(struct kunit *test)
+{
+	static const u32 manual_run[][2] = {
+		{ CISP_CMD_CH_AWB_UPDATE_SUSPEND, 0x0c },
+		{ CISP_CMD_CH_AWB_CCT_MANUAL, 0x14 },
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX248_1820_01);
+	struct isp_test_nv12_trace *trace;
+	u32 cct = 0;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	isp->cmd_virt = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	test->priv = trace;
+
+	/* Manual WB suspends AWB updates first, then programs clamped Kelvin. */
+	KUNIT_EXPECT_EQ(test, apple_isp_set_wb(isp, false, 3200, false), 0);
+	KUNIT_ASSERT_EQ(test, trace->count, ARRAY_SIZE(manual_run));
+	isp_test_expect_run(test, trace, manual_run, ARRAY_SIZE(manual_run));
+	KUNIT_EXPECT_EQ(test, trace->word[1][0], 3200U);
+	KUNIT_EXPECT_EQ(test, trace->word[1][1], 0U);
+
+	/* Out-of-range Kelvin temperatures clamp to [2500, 6500] K. */
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, apple_isp_set_wb(isp, false, 1200, false), 0);
+	KUNIT_ASSERT_EQ(test, trace->count, 2U);
+	KUNIT_EXPECT_EQ(test, trace->word[1][0], (u32)ISP_WB_TEMP_MIN);
+
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, apple_isp_set_wb(isp, false, 9000, true), 0);
+	KUNIT_ASSERT_EQ(test, trace->count, 2U);
+	KUNIT_EXPECT_EQ(test, trace->word[1][0], (u32)ISP_WB_TEMP_MAX);
+
+	/* Suspend failure stops before AWB_CCT_MANUAL. */
+	memset(trace, 0, sizeof(*trace));
+	trace->fail_opcode = CISP_CMD_CH_AWB_UPDATE_SUSPEND;
+	trace->fail_err = -EIO;
+	KUNIT_EXPECT_EQ(test, apple_isp_set_wb(isp, false, 4500, false), -EIO);
+	KUNIT_EXPECT_EQ(test, trace->count, 1U);
+
+	/* Auto WB resumes when unlocked and suspends when WB lock is held. */
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, apple_isp_set_wb(isp, true, 4500, false), 0);
+	KUNIT_ASSERT_EQ(test, trace->count, 1U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0],
+			(u32)CISP_CMD_CH_AWB_UPDATE_RESUME);
+	KUNIT_EXPECT_EQ(test, trace->size[0], 0x0cU);
+
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, apple_isp_set_wb(isp, true, 4500, true), 0);
+	KUNIT_ASSERT_EQ(test, trace->count, 1U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0],
+			(u32)CISP_CMD_CH_AWB_UPDATE_SUSPEND);
+	KUNIT_EXPECT_EQ(test, trace->size[0], 0x0cU);
+
+	/* Live CCT query rejects NULL output and returns firmware Kelvin. */
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, apple_isp_get_wb_temp(isp, NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, trace->count, 0U);
+	trace->reply_cct = 3450;
+	KUNIT_EXPECT_EQ(test, apple_isp_get_wb_temp(isp, &cct), 0);
+	KUNIT_ASSERT_EQ(test, trace->count, 1U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0], (u32)CISP_CMD_CH_AWB_CCT_GET);
+	KUNIT_EXPECT_EQ(test, trace->size[0], 0x10U);
+	KUNIT_EXPECT_EQ(test, cct, 3450U);
+
+	/* 3A lock in auto WB toggles AE and AWB independently. */
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test,
+			apple_isp_set_3a_lock(isp, V4L2_LOCK_EXPOSURE, true),
+			0);
+	KUNIT_ASSERT_EQ(test, trace->count, 2U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0],
+			(u32)CISP_CMD_CH_AE_UPDATE_SUSPEND);
+	KUNIT_EXPECT_EQ(test, trace->opcode[1],
+			(u32)CISP_CMD_CH_AWB_UPDATE_RESUME);
+
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test,
+			apple_isp_set_3a_lock(isp, V4L2_LOCK_WHITE_BALANCE,
+					      true),
+			0);
+	KUNIT_ASSERT_EQ(test, trace->count, 2U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0],
+			(u32)CISP_CMD_CH_AE_UPDATE_RESUME);
+	KUNIT_EXPECT_EQ(test, trace->opcode[1],
+			(u32)CISP_CMD_CH_AWB_UPDATE_SUSPEND);
+
+	/* Manual WB keeps AWB untouched when 3A lock toggles. */
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test,
+			apple_isp_set_3a_lock(isp,
+					      V4L2_LOCK_EXPOSURE |
+					      V4L2_LOCK_WHITE_BALANCE,
+					      false),
+			0);
+	KUNIT_ASSERT_EQ(test, trace->count, 1U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0],
+			(u32)CISP_CMD_CH_AE_UPDATE_SUSPEND);
+}
+
+static void isp_test_post_start_3a_setup(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_t8103 = {
+		.gen = ISP_GEN_T8103,
+		.fw_abi = ISP_FW_ABI_LEGACY,
+		.meta_size = ISP_META_SIZE_T8103,
+		.wb_ctrl = true,
+		.lock_3a_ctrl = true,
+		.live_ctrls = true,
+	};
+	static const struct apple_isp_hw hw_plain = {
+		.gen = ISP_GEN_T8103,
+		.fw_abi = ISP_FW_ABI_LEGACY,
+		.meta_size = ISP_META_SIZE_T8103,
+	};
+	static const u32 default_seq[][2] = {
+		{ CISP_CMD_CH_START, 0x0c },
+		{ CISP_CMD_CH_AE_UPDATE_RESUME, 0x0c },
+		{ CISP_CMD_CH_AWB_UPDATE_RESUME, 0x0c },
+	};
+	static const u32 manual_locked_seq[][2] = {
+		{ CISP_CMD_CH_START, 0x0c },
+		{ CISP_CMD_CH_AE_UPDATE_SUSPEND, 0x0c },
+		{ CISP_CMD_CH_AWB_UPDATE_SUSPEND, 0x0c },
+		{ CISP_CMD_CH_AWB_CCT_MANUAL, 0x14 },
+	};
+	static const u32 auto_wb_locked_seq[][2] = {
+		{ CISP_CMD_CH_START, 0x0c },
+		{ CISP_CMD_CH_AE_UPDATE_RESUME, 0x0c },
+		{ CISP_CMD_CH_AWB_UPDATE_SUSPEND, 0x0c },
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX248_1820_01);
+	struct isp_test_nv12_trace *trace;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+	isp->hw = &hw_t8103;
+
+	isp->auto_wb = v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
+					 V4L2_CID_AUTO_WHITE_BALANCE,
+					 0, 1, 1, 1);
+	isp->wb_temp = v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
+					 V4L2_CID_WHITE_BALANCE_TEMPERATURE,
+					 ISP_WB_TEMP_MIN, ISP_WB_TEMP_MAX,
+					 1, ISP_WB_TEMP_DEFAULT);
+	KUNIT_ASSERT_NOT_NULL(test, isp->auto_wb);
+	KUNIT_ASSERT_NOT_NULL(test, isp->wb_temp);
+	v4l2_ctrl_auto_cluster(2, &isp->auto_wb, 0, false);
+	isp->lock_3a = v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
+					 V4L2_CID_3A_LOCK, 0,
+					 V4L2_LOCK_EXPOSURE |
+					 V4L2_LOCK_WHITE_BALANCE, 0, 0);
+	KUNIT_ASSERT_NOT_NULL(test, isp->lock_3a);
+
+	/* Default auto + unlocked sends AE resume and AWB resume once each. */
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_ASSERT_EQ(test, trace->count, ARRAY_SIZE(default_seq));
+	isp_test_expect_run(test, trace, default_seq, ARRAY_SIZE(default_seq));
+
+	/* Startup manual WB + AE lock applies both after CH_START. */
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->auto_wb, 0), 0);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->wb_temp, 2800), 0);
+	KUNIT_ASSERT_EQ(test,
+			v4l2_ctrl_s_ctrl(isp->lock_3a,
+					 V4L2_LOCK_EXPOSURE |
+					 V4L2_LOCK_WHITE_BALANCE),
+			0);
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_ASSERT_EQ(test, trace->count, ARRAY_SIZE(manual_locked_seq));
+	isp_test_expect_run(test, trace, manual_locked_seq,
+			    ARRAY_SIZE(manual_locked_seq));
+	KUNIT_EXPECT_EQ(test, trace->word[3][0], 2800U);
+
+	/* Startup auto WB + AWB lock suspends AWB without manual CCT. */
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->auto_wb, 1), 0);
+	KUNIT_ASSERT_EQ(test,
+			v4l2_ctrl_s_ctrl(isp->lock_3a, V4L2_LOCK_WHITE_BALANCE),
+			0);
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_ASSERT_EQ(test, trace->count, ARRAY_SIZE(auto_wb_locked_seq));
+	isp_test_expect_run(test, trace, auto_wb_locked_seq,
+			    ARRAY_SIZE(auto_wb_locked_seq));
+
+	/* P010 streams skip post-start 3A commands. */
+	isp_get_current_format(isp)->pixelformat = V4L2_PIX_FMT_P010;
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, trace->count, 1U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0], (u32)CISP_CMD_CH_START);
+
+	/* Unflagged legacy SoCs send only CH_START. */
+	isp_get_current_format(isp)->pixelformat = V4L2_PIX_FMT_NV12;
+	isp->hw = &hw_plain;
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, trace->count, 1U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0], (u32)CISP_CMD_CH_START);
+}
+
+static void isp_test_t6031_power_line_and_controls(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_t6031 = {
+		.gen = ISP_GEN_T6031,
+		.fw_abi = ISP_FW_ABI_LEGACY,
+		.scl1 = true,
+		.lpdp = false,
+		.meta_size = ISP_META_SIZE_T6031,
+		.meta_exposure = true,
+		.power_line_freq = true,
+		.sharpness_ctrl = true,
+		.ae_bias_ctrl = true,
+		.live_ctrls = true,
+	};
+	static const u32 sharp_run[][2] = {
+		{ CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE, 0x10 },
+		{ CISP_CMD_CH_SHARPNESS_SET, 0x14 },
+		{ CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE, 0x10 },
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX558_1921_01);
+	struct isp_test_nv12_trace *trace;
+	int i, cfg_idx;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+	isp->hw = &hw_t6031;
+
+	isp->power_line_frequency =
+		v4l2_ctrl_new_std_menu(&isp->ctrl_handler, NULL,
+				       V4L2_CID_POWER_LINE_FREQUENCY,
+				       V4L2_CID_POWER_LINE_FREQUENCY_60HZ,
+				       BIT(V4L2_CID_POWER_LINE_FREQUENCY_DISABLED),
+				       V4L2_CID_POWER_LINE_FREQUENCY_50HZ);
+	isp->sharpness = v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
+					   V4L2_CID_SHARPNESS, 0, 255, 1, 0x80);
+	isp->ae_bias = v4l2_ctrl_new_int_menu(&isp->ctrl_handler, NULL,
+					      V4L2_CID_AUTO_EXPOSURE_BIAS,
+					      ISP_AE_BIAS_NUM - 1,
+					      ISP_AE_BIAS_DEFAULT,
+					      isp_ae_bias_qmenu);
+	KUNIT_ASSERT_NOT_NULL(test, isp->power_line_frequency);
+	KUNIT_ASSERT_NOT_NULL(test, isp->sharpness);
+	KUNIT_ASSERT_NOT_NULL(test, isp->ae_bias);
+
+	/* T6031 default 50 Hz mains (0x8212, 50 << 16) + SCL1 + IMX558 TNR off. */
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	cfg_idx = isp_test_find(trace, CISP_CMD_CH_CAMERA_CONFIG_SELECT);
+	KUNIT_ASSERT_GE(test, cfg_idx, 0);
+	i = isp_test_find(trace,
+			  CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_LT(test, i, cfg_idx);
+	KUNIT_EXPECT_EQ(test, trace->size[i], 0x10U);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 50U << 16);
+	KUNIT_EXPECT_LT(test,
+			isp_test_find(trace,
+				      CISP_CMD_CH_LPDP_HS_RECEIVER_TUNING_SET),
+			0);
+	KUNIT_EXPECT_GE(test, isp_test_find(trace, CISP_CMD_CH_CROP_SCL1_SET),
+			0);
+	KUNIT_EXPECT_GE(test,
+			isp_test_find(trace,
+				      CISP_CMD_CH_OUTPUT_CONFIG_SCL1_SET), 0);
+	isp_test_expect_run(test, trace, sharp_run, ARRAY_SIZE(sharp_run));
+	i = isp_test_find(trace, CISP_CMD_CH_AE_BIAS_EXPOSURE_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], ISP_H17_AE_BIAS_NEUTRAL);
+
+	/* Switching to 60 Hz emits 0x8212 with 60 << 16 both at start and live. */
+	KUNIT_ASSERT_EQ(test,
+			v4l2_ctrl_s_ctrl(isp->power_line_frequency,
+					 V4L2_CID_POWER_LINE_FREQUENCY_60HZ),
+			0);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->sharpness, 0xb0), 0);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->ae_bias, 8), 0);
+
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	i = isp_test_find(trace,
+			  CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 60U << 16);
+	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0xb0U);
+	i = isp_test_find(trace, CISP_CMD_CH_AE_BIAS_EXPOSURE_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], isp_ae_bias_from_index(8));
+
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test,
+			apple_isp_set_power_line(isp,
+						 V4L2_CID_POWER_LINE_FREQUENCY_50HZ),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			apple_isp_set_power_line(isp,
+						 V4L2_CID_POWER_LINE_FREQUENCY_60HZ),
+			0);
+	KUNIT_ASSERT_EQ(test, trace->count, 2U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0],
+			(u32)CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET);
+	KUNIT_EXPECT_EQ(test, trace->word[0][0], 50U << 16);
+	KUNIT_EXPECT_EQ(test, trace->opcode[1],
+			(u32)CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET);
+	KUNIT_EXPECT_EQ(test, trace->word[1][0], 60U << 16);
+}
+
 static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_call_crop),
 	KUNIT_CASE(isp_test_call_crop_bounds),
@@ -2263,6 +2848,12 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_face_detection_gate),
 	KUNIT_CASE(isp_test_power_line_frequency),
 	KUNIT_CASE(isp_test_sharpness_control),
+	KUNIT_CASE(isp_test_legacy_power_line_and_sharpness),
+	KUNIT_CASE(isp_test_ae_bias_table_and_legacy_setup),
+	KUNIT_CASE(isp_test_live_ctrl_helpers),
+	KUNIT_CASE(isp_test_wb_and_3a_lock_helpers),
+	KUNIT_CASE(isp_test_post_start_3a_setup),
+	KUNIT_CASE(isp_test_t6031_power_line_and_controls),
 	KUNIT_CASE(isp_test_snf_radial),
 	KUNIT_CASE(isp_test_setfile_platform_select),
 	KUNIT_CASE(isp_test_indicator_refusal_keeps_channel_stopped),

@@ -584,8 +584,9 @@ static struct device *macsmc_test_attach_dev(struct kunit *test,
 }
 
 /*
- * An SMC that works through its commands in order. It gets to the first only after the driver
- * stopped waiting for it, and to every other one 20 ms after it came or the one before was done.
+ * An SMC that works through its commands in order. It gets to the first after first_ms, by default
+ * only when the driver stopped waiting for it, and to every other one 20 ms after it came or the
+ * one before was done.
  */
 struct macsmc_test_slow_smc {
 	struct apple_smc *smc;
@@ -599,6 +600,8 @@ struct macsmc_test_slow_smc {
 		u32 written;
 	} cmds[8];
 	unsigned int in, out;
+	/* When the SMC gets to the first command. */
+	unsigned int first_ms;
 	/* The first command is never answered. */
 	bool lose_first;
 	/* The next command can't be sent. */
@@ -675,7 +678,7 @@ static int macsmc_test_slow_send(struct apple_smc *smc, u64 msg)
 	due = jiffies;
 	if (slow->out < slow->in && time_after(slow->cmds[slow->in - 1].due, due))
 		due = slow->cmds[slow->in - 1].due;
-	due += msecs_to_jiffies(slow->in ? 20 : MACSMC_TEST_LATE_MS);
+	due += msecs_to_jiffies(slow->in ? 20 : slow->first_ms);
 	slow->cmds[slow->in].msg = msg;
 	slow->cmds[slow->in++].due = due;
 	/* Without the mailbox's interrupt, a reply comes only when it is polled for. */
@@ -711,6 +714,7 @@ static struct macsmc_test_slow_smc *macsmc_test_slow_start(struct kunit *test, b
 	slow = kunit_kzalloc(test, sizeof(*slow), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, slow);
 	slow->smc = smc;
+	slow->first_ms = MACSMC_TEST_LATE_MS;
 	spin_lock_init(&slow->lock);
 	INIT_DELAYED_WORK(&slow->work, macsmc_test_slow_work);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, macsmc_test_slow_stop, slow), 0);
@@ -2088,6 +2092,52 @@ static void macsmc_commit_event_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, smc->sleep_told);
 }
 
+static int macsmc_test_after_peers(void *data)
+{
+	u64 sent, ack;
+	int ret = apple_smc_sleep_after_peers(data, &sent, &ack);
+
+	return ret < 0 || (sent && ack >= sent) ? ret : -EPROTO;
+}
+
+/* The same for a notice given after the peers' stops (T8142). */
+static void macsmc_after_peers_event_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = macsmc_test_saved_scope(test);
+
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_after_peers), 0);
+	KUNIT_ASSERT_EQ(test, ctx->seen_count, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->seen[0], SMC_KEY(MBSE));
+	KUNIT_EXPECT_EQ(test, ctx->seen[1], (u32)MACSMC_TEST_AP_IDLE);
+
+	/* It came while the peers stopped, and is read for slpa's reply behind it. */
+	smc = macsmc_test_saved_scope(test);
+	macsmc_test_saved_put(ctx, MACSMC_TEST_PORT_EVENT);
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_after_peers), 1);
+	KUNIT_EXPECT_EQ(test, ctx->outbox_out, ctx->outbox_in);
+	KUNIT_EXPECT_EQ(test, ctx->seen_count, 2U);
+	KUNIT_EXPECT_EQ(test, smc->saved_notice_error, 0);
+
+	/* While the answer to AP IDLE is awaited. */
+	smc = macsmc_test_saved_scope(test);
+	ctx->event_before_idle = true;
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_after_peers), 1);
+
+	/* Behind that answer it stays in the outbox, which wakes the SoC. */
+	smc = macsmc_test_saved_scope(test);
+	ctx->event_behind_idle = true;
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_after_peers), 0);
+	KUNIT_EXPECT_EQ(test, ctx->outbox_in - ctx->outbox_out, 1U);
+
+	/* No answer is still an error. */
+	smc = macsmc_test_saved_scope(test);
+	ctx->event_before_idle = true;
+	ctx->idle_result = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_after_peers), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, smc->saved_notice_error, -ETIMEDOUT);
+}
+
 /* The same events while the sleep can still be refused: it is, as before. */
 static void macsmc_reversible_event_test(struct kunit *test)
 {
@@ -2244,6 +2294,342 @@ static void macsmc_port_settle_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, smc->sleep_warned);
 }
 
+static int macsmc_test_saved_open(struct apple_smc *smc)
+{
+	return 0;
+}
+
+static int macsmc_test_prepare(struct apple_smc *smc)
+{
+	return apple_smc_prepare(smc->dev);
+}
+
+static int macsmc_test_begin(struct apple_smc *smc)
+{
+	int ret = apple_smc_sleep_saved_begin(smc);
+
+	if (!ret) {
+		smc->saved_scope = false;
+		smc->saved_blocked = false;
+		mutex_unlock(&smc->mutex);
+	}
+	return ret;
+}
+
+/* The steps of a deep sleep that need the SMC to be done with every command. */
+static const struct macsmc_sleep_step {
+	const char *name;
+	int (*run)(struct apple_smc *smc);
+	/* It goes on to tell the SMC of the sleep. */
+	bool warns;
+} macsmc_sleep_steps[] = {
+	{ "prepare", macsmc_test_prepare, true },
+	{ "saved lane", macsmc_test_begin },
+};
+
+KUNIT_ARRAY_PARAM_DESC(macsmc_sleep, macsmc_sleep_steps, name);
+
+/* A deep sleep on a Mac with the saved lane begins, and the slow SMC answers the commands. */
+static struct macsmc_test_slow_smc *macsmc_test_slow_sleep(struct kunit *test)
+{
+	struct macsmc_test_slow_smc *slow;
+
+	if (!IS_ENABLED(CONFIG_SUSPEND))
+		kunit_skip(test, "CONFIG_SUSPEND disabled");
+
+	slow = macsmc_test_slow_start(test, false);
+	slow->smc->saved_enabled = true;
+	slow->smc->sleep_policy = &macsmc_test_policy;
+	kunit_activate_static_stub(test, apple_smc_saved_open, macsmc_test_saved_open);
+	kunit_activate_static_stub(test, apple_smc_saved_recv, macsmc_test_saved_recv);
+	kunit_activate_static_stub(test, apple_smc_saved_event, macsmc_test_saved_event);
+	pm_suspend_clear_flags();
+	pm_set_suspend_via_firmware();
+	return slow;
+}
+
+/* A read by another thread. */
+struct macsmc_test_reader {
+	struct work_struct work;
+	struct kunit *test;
+	struct apple_smc *smc;
+	u16 value;
+	int ret;
+};
+
+static void macsmc_test_reader_work(struct work_struct *work)
+{
+	struct macsmc_test_reader *reader = container_of(work, struct macsmc_test_reader, work);
+
+	current->kunit_test = reader->test;
+	reader->ret = apple_smc_read_u16(reader->smc, 0x1111, &reader->value);
+	current->kunit_test = NULL;
+}
+
+static void macsmc_test_reader_stop(void *data)
+{
+	struct macsmc_test_reader *reader = data;
+
+	flush_work(&reader->work);
+}
+
+/* Returns with the read on its way to the SMC. */
+static struct macsmc_test_reader *macsmc_test_reader_start(struct kunit *test,
+							   struct macsmc_test_slow_smc *slow)
+{
+	struct macsmc_test_reader *reader;
+	int i;
+
+	reader = kunit_kzalloc(test, sizeof(*reader), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, reader);
+	reader->test = test;
+	reader->smc = slow->smc;
+	INIT_WORK(&reader->work, macsmc_test_reader_work);
+	queue_work(system_dfl_wq, &reader->work);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, macsmc_test_reader_stop, reader), 0);
+	for (i = 0; i < 1000 && !READ_ONCE(slow->in); i++)
+		usleep_range(1000, 2000);
+	KUNIT_ASSERT_EQ(test, slow->in, 1U);
+	return reader;
+}
+
+/* The SMC works on another thread's command, a temperature read for one. The sleep waits for it. */
+static void macsmc_sleep_during_command_test(struct kunit *test)
+{
+	const struct macsmc_sleep_step *step = test->param_value;
+	struct macsmc_test_slow_smc *slow = macsmc_test_slow_sleep(test);
+	struct macsmc_test_reader *reader;
+
+	slow->first_ms = SMC_TIMEOUT_MS / 5;
+	reader = macsmc_test_reader_start(test, slow);
+	KUNIT_EXPECT_EQ(test, step->run(slow->smc), 0);
+	flush_work(&reader->work);
+	KUNIT_EXPECT_EQ(test, reader->ret, 0);
+	KUNIT_EXPECT_EQ(test, reader->value, 0x1111);
+	KUNIT_EXPECT_EQ(test, slow->out, step->warns ? 2U : 1U);
+	KUNIT_EXPECT_EQ(test, slow->cmds[1].written, step->warns ? SMC_KEY(slpw) : 0U);
+	pm_suspend_clear_flags();
+}
+
+/* The SMC takes longer than the driver waits for it. The sleep waits for the late reply too. */
+static void macsmc_sleep_during_late_command_test(struct kunit *test)
+{
+	const struct macsmc_sleep_step *step = test->param_value;
+	struct macsmc_test_slow_smc *slow = macsmc_test_slow_sleep(test);
+	u16 value;
+
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(slow->smc, 0x1111, &value), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, step->run(slow->smc), 0);
+	KUNIT_EXPECT_EQ(test, slow->out, step->warns ? 2U : 1U);
+	pm_suspend_clear_flags();
+}
+
+/*
+ * An SMC that is stuck refuses the sleep, after no more than the command's time and as long again
+ * for its late reply. It isn't told of a sleep then.
+ */
+static void macsmc_sleep_during_stuck_command_test(struct kunit *test)
+{
+	const struct macsmc_sleep_step *step = test->param_value;
+	struct macsmc_test_slow_smc *slow = macsmc_test_slow_sleep(test);
+	struct macsmc_test_reader *reader;
+	unsigned long start;
+
+	slow->lose_first = true;
+	start = jiffies;
+	reader = macsmc_test_reader_start(test, slow);
+	KUNIT_EXPECT_EQ(test, step->run(slow->smc), -EBUSY);
+	KUNIT_EXPECT_LT(test, jiffies_to_msecs(jiffies - start), 3U * SMC_TIMEOUT_MS);
+	flush_work(&reader->work);
+	KUNIT_EXPECT_EQ(test, reader->ret, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, slow->in, 1U);
+	KUNIT_EXPECT_FALSE(test, slow->smc->sleep_warned);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&slow->smc->mutex));
+
+	/* Given up for good after an earlier sleep: there is nothing to wait for. */
+	slow->smc->saved_recovery = true;
+	start = jiffies;
+	KUNIT_EXPECT_EQ(test, step->run(slow->smc), -EBUSY);
+	KUNIT_EXPECT_LT(test, jiffies_to_msecs(jiffies - start), 1U * SMC_TIMEOUT_MS);
+	pm_suspend_clear_flags();
+}
+
+struct macsmc_release_test_ctx {
+	struct work_struct replay_work;
+	struct completion replay_started;
+	struct kunit *test;
+	struct apple_smc *smc;
+	struct macsmc_test_slow_smc *slow;
+	unsigned int close_calls;
+	bool mutex_held_in_close;
+	bool blocked_in_close;
+	bool queue_replay_in_close;
+	bool replay_started_in_close;
+	bool replay_finished_in_close;
+	bool replay_finished;
+	unsigned int in_at_close_end;
+	int replay_ret;
+	u16 replay_val;
+	bool unresolved;
+};
+
+static struct macsmc_release_test_ctx *macsmc_release_ctx;
+
+static void macsmc_release_replay_work(struct work_struct *work)
+{
+	struct macsmc_release_test_ctx *ctx =
+		container_of(work, struct macsmc_release_test_ctx, replay_work);
+
+	current->kunit_test = ctx->test;
+	complete(&ctx->replay_started);
+	ctx->replay_ret = apple_smc_read_u16(ctx->smc, 0x1111, &ctx->replay_val);
+	WRITE_ONCE(ctx->replay_finished, true);
+	current->kunit_test = NULL;
+}
+
+static void macsmc_release_test_cleanup(void *data)
+{
+	struct macsmc_release_test_ctx *ctx = data;
+
+	flush_work(&ctx->replay_work);
+	macsmc_release_ctx = NULL;
+	pm_suspend_clear_flags();
+}
+
+static void macsmc_release_reset_case(struct macsmc_release_test_ctx *ctx)
+{
+	ctx->close_calls = 0;
+	ctx->mutex_held_in_close = false;
+	ctx->blocked_in_close = false;
+	ctx->queue_replay_in_close = false;
+	ctx->replay_started_in_close = false;
+	ctx->replay_finished_in_close = false;
+	ctx->replay_finished = false;
+	ctx->in_at_close_end = 0;
+	ctx->replay_ret = 0;
+	ctx->replay_val = 0;
+	ctx->unresolved = false;
+}
+
+static void macsmc_test_saved_close(struct apple_smc *smc)
+{
+	struct macsmc_release_test_ctx *ctx = macsmc_release_ctx;
+
+	ctx->close_calls++;
+	ctx->mutex_held_in_close = mutex_is_locked(&smc->mutex);
+	ctx->blocked_in_close = smc->saved_blocked;
+	if (ctx->queue_replay_in_close) {
+		reinit_completion(&ctx->replay_started);
+		WRITE_ONCE(ctx->replay_finished, false);
+		queue_work(system_dfl_wq, &ctx->replay_work);
+		ctx->replay_started_in_close =
+			wait_for_completion_timeout(&ctx->replay_started,
+						    msecs_to_jiffies(1000)) > 0;
+		usleep_range(10000, 15000);
+		ctx->replay_finished_in_close = READ_ONCE(ctx->replay_finished);
+		ctx->in_at_close_end = READ_ONCE(ctx->slow->in);
+	}
+}
+
+static bool macsmc_test_saved_unresolved(struct apple_smc *smc)
+{
+	return macsmc_release_ctx->unresolved;
+}
+
+/*
+ * apple_smc_sleep_saved_release() and apple_smc_sleep_saved_begin()'s drain
+ * rollback must call apple_smc_saved_close() while holding smc->mutex and
+ * before clearing saved_blocked so replayed notifications wait for the mutex
+ * rather than racing into saved_blocked == true and getting a spurious -EBUSY,
+ * while unresolved RTKit state still quarantines the lane before unlock.
+ */
+static void macsmc_saved_release_unblock_order_test(struct kunit *test)
+{
+	struct macsmc_test_slow_smc *slow = macsmc_test_slow_sleep(test);
+	struct apple_smc *smc = slow->smc;
+	struct macsmc_test_context *base = container_of(smc, struct macsmc_test_context, smc);
+	struct macsmc_release_test_ctx *ctx;
+	u16 value = 0;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->test = test;
+	ctx->smc = smc;
+	ctx->slow = slow;
+	INIT_WORK(&ctx->replay_work, macsmc_release_replay_work);
+	init_completion(&ctx->replay_started);
+	macsmc_release_ctx = ctx;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, macsmc_release_test_cleanup, ctx), 0);
+
+	slow->first_ms = 0;
+	kunit_activate_static_stub(test, apple_smc_saved_close, macsmc_test_saved_close);
+	kunit_activate_static_stub(test, apple_smc_saved_unresolved,
+				   macsmc_test_saved_unresolved);
+
+	/* 1. Normal release closes RTKit under smc->mutex; replay succeeds after unlock. */
+	KUNIT_ASSERT_EQ(test, apple_smc_sleep_saved_begin(smc), 0);
+	KUNIT_ASSERT_TRUE(test, smc->saved_scope);
+	KUNIT_ASSERT_TRUE(test, smc->saved_blocked);
+	ctx->queue_replay_in_close = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_j813_saved_end(smc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->close_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->mutex_held_in_close);
+	KUNIT_EXPECT_TRUE(test, ctx->blocked_in_close);
+	KUNIT_EXPECT_TRUE(test, ctx->replay_started_in_close);
+	KUNIT_EXPECT_FALSE(test, ctx->replay_finished_in_close);
+	KUNIT_EXPECT_EQ(test, ctx->in_at_close_end, 0U);
+	flush_work(&ctx->replay_work);
+	KUNIT_EXPECT_EQ(test, ctx->replay_ret, 0);
+	KUNIT_EXPECT_EQ(test, ctx->replay_val, 0x1111);
+	KUNIT_EXPECT_EQ(test, slow->in, 1U);
+	KUNIT_EXPECT_FALSE(test, smc->saved_blocked);
+	KUNIT_EXPECT_FALSE(test, smc->saved_scope);
+	KUNIT_EXPECT_FALSE(test, smc->saved_recovery);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&smc->mutex));
+
+	/* 2. Drain-cancel rollback in begin() also holds smc->mutex across saved_close(). */
+	macsmc_release_reset_case(ctx);
+	base->event = true;
+	ctx->queue_replay_in_close = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_sleep_saved_begin(smc), -ECANCELED);
+	base->event = false;
+	KUNIT_EXPECT_EQ(test, ctx->close_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->mutex_held_in_close);
+	KUNIT_EXPECT_TRUE(test, ctx->blocked_in_close);
+	KUNIT_EXPECT_TRUE(test, ctx->replay_started_in_close);
+	KUNIT_EXPECT_FALSE(test, ctx->replay_finished_in_close);
+	KUNIT_EXPECT_EQ(test, ctx->in_at_close_end, 1U);
+	flush_work(&ctx->replay_work);
+	KUNIT_EXPECT_EQ(test, ctx->replay_ret, 0);
+	KUNIT_EXPECT_EQ(test, ctx->replay_val, 0x1111);
+	KUNIT_EXPECT_EQ(test, slow->in, 2U);
+	KUNIT_EXPECT_FALSE(test, smc->saved_blocked);
+	KUNIT_EXPECT_FALSE(test, smc->saved_scope);
+	KUNIT_EXPECT_FALSE(test, smc->saved_recovery);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&smc->mutex));
+
+	/* 3. Unresolved RTKit saved state quarantines the lane before unlocking. */
+	macsmc_release_reset_case(ctx);
+	KUNIT_ASSERT_EQ(test, apple_smc_sleep_saved_begin(smc), 0);
+	ctx->unresolved = true;
+	ctx->queue_replay_in_close = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_j813_saved_end(smc), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->close_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->mutex_held_in_close);
+	KUNIT_EXPECT_TRUE(test, ctx->blocked_in_close);
+	KUNIT_EXPECT_TRUE(test, ctx->replay_started_in_close);
+	KUNIT_EXPECT_FALSE(test, ctx->replay_finished_in_close);
+	KUNIT_EXPECT_EQ(test, ctx->in_at_close_end, 2U);
+	flush_work(&ctx->replay_work);
+	KUNIT_EXPECT_EQ(test, ctx->replay_ret, -EBUSY);
+	KUNIT_EXPECT_FALSE(test, smc->saved_blocked);
+	KUNIT_EXPECT_TRUE(test, smc->saved_recovery);
+	KUNIT_EXPECT_EQ(test, smc->saved_restore_error, -EIO);
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(smc, 0x1111, &value), -EBUSY);
+	KUNIT_EXPECT_EQ(test, slow->in, 2U);
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_radio_wake_relay_test),
 	KUNIT_CASE(macsmc_key_info_lock_test),
@@ -2294,10 +2680,15 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_saved_late_notice_test),
 	KUNIT_CASE(macsmc_telemetry_only_test),
 	KUNIT_CASE(macsmc_commit_event_test),
+	KUNIT_CASE(macsmc_after_peers_event_test),
 	KUNIT_CASE(macsmc_reversible_event_test),
 	KUNIT_CASE(macsmc_saved_pmvc_event_test),
 	KUNIT_CASE(macsmc_told_event_test),
 	KUNIT_CASE(macsmc_port_settle_test),
+	KUNIT_CASE_PARAM(macsmc_sleep_during_command_test, macsmc_sleep_gen_params),
+	KUNIT_CASE_PARAM(macsmc_sleep_during_late_command_test, macsmc_sleep_gen_params),
+	KUNIT_CASE_PARAM(macsmc_sleep_during_stuck_command_test, macsmc_sleep_gen_params),
+	KUNIT_CASE(macsmc_saved_release_unblock_order_test),
 	{}
 };
 

@@ -110,6 +110,14 @@ struct apple_rtkit_inherited_buffer {
  *                 should return true if it handled the message. If it
  *                 returns false, the message will be passed on to the
  *                 worker thread.
+ * @polled_ack:    Optional callback for an application-endpoint message
+ *                 received during a polled sleep transition (with rx_lock
+ *                 held and interrupts disabled). If the firmware blocks its
+ *                 power-state transition until the message is answered,
+ *                 write the reply word to *@reply and return true; RTKit
+ *                 sends it on the same endpoint through the polled echo
+ *                 queue (or hands it off to the acknowledgment worker when
+ *                 polling ends).
  * @shmem_setup:   Setup shared memory buffer. A nonzero input iova requests a
  *                 mapping of firmware-owned memory; validate the ownership
  *                 before mapping it. Otherwise allocate a Linux-owned buffer.
@@ -139,6 +147,7 @@ struct apple_rtkit_ops {
 	void (*recv_message)(void *cookie, u8 endpoint, u64 message);
 	void (*recv_message_timed)(void *cookie, u8 endpoint, u64 message, u64 received_ns);
 	bool (*recv_message_early)(void *cookie, u8 endpoint, u64 message);
+	bool (*polled_ack)(void *cookie, u8 endpoint, u64 message, u64 *reply);
 	int (*shmem_setup)(void *cookie, struct apple_rtkit_shmem *bfr);
 	int (*shmem_setup_ep)(void *cookie, u8 endpoint, struct apple_rtkit_shmem *bfr);
 	void (*shmem_destroy)(void *cookie, struct apple_rtkit_shmem *bfr);
@@ -400,13 +409,17 @@ void apple_rtkit_mailbox_off(struct apple_rtkit *rtk);
  * back from idle without losing power, so that its idle has to follow every refusal.
  * @us is about how long the two acknowledgements took. Only
  * apple_rtkit_warm_restart() follows this, once the sleep has reached the hardware.
+ * On an error the run bit is off already if the mailbox is a counted FIFO, so that
+ * apple_rtkit_mailbox_recv_off() reads all there will be.
  */
 int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_control,
 				  unsigned int *us);
 
 /*
  * Only the mailbox's receive bit, for the moment before that co-processor's run bit
- * goes. Safe with interrupts off, and apple_rtkit_warm_restart() sets it again.
+ * goes. Safe with interrupts off, and apple_rtkit_warm_restart() sets it again. A
+ * counted FIFO has no such bit and is read empty instead. It stays empty only if the
+ * CPU has stopped before, by itself or by its run bit.
  */
 void apple_rtkit_mailbox_recv_off(struct apple_rtkit *rtk);
 u32 apple_rtkit_mailbox_status(struct apple_rtkit *rtk);

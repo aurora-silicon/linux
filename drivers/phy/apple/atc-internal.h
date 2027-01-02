@@ -174,6 +174,7 @@ struct apple_atcphy;
  * @pipe_lock_unacked: The PIPE handler takes the lock request but never
  *                     acknowledges it, so the PIPE changes under the request
  *                     without waiting for the acknowledge
+ * @dcpext_tunnel_clocks: External DCP sources 2 and 4 share one USB4 link rate
  * @dp_banked_tunables: DisplayPort requires separate LIOA/common calibration
  * @dp_t8122: DisplayPort runs the T8122 AUX, AUSPLL and lane sequences
  * @park_dummy_phy: Enable the dummy PIPE backend whenever the PIPE is parked on
@@ -215,6 +216,7 @@ struct atcphy_hw {
 	bool optional_tunables;
 	bool has_t8140_dp;
 	bool dp_t8122;
+	bool dcpext_tunnel_clocks;
 	bool dp_banked_tunables;
 	bool park_pipe_unlocked;
 	bool park_dummy_phy;

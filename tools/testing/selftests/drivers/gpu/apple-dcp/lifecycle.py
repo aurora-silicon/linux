@@ -84,7 +84,8 @@ static int dcp_dptx_connect(struct apple_dcp *d, unsigned port)
 static int dcp_dptx_connect_raw(struct apple_dcp *d, unsigned port, void *unused,
                               struct dcp_fabric_session *s, bool cable, bool recovery,
                               bool cold_converter, bool *released_low)
-{ assert(!released_low && !unused && s->id == 1 && cable && !recovery && !cold_converter);
+{ assert(!released_low && !unused && s->id == 1 && cable && !cold_converter);
+  assert(recovery == d->tunnel);
   return dcp_dptx_connect(d, port); }
 static int dcp_dptx_connect_tile(struct apple_dcp *d)
 { assert(!d->hpd_mutex); tiles++; return 0; }
@@ -108,7 +109,7 @@ int main(void)
    struct apple_dcp d = {.sessionless = sessionless, .tunnel = flow == 1,
                         .t8132 = flow == 2, .typec_cable_connected = true,
                         .typec_generation = 1, .dptxport[0].enabled = true};
-   unsigned limit = flow ? 1 : DPTX_RECONNECT_RETRIES;
+   unsigned limit = d.t8132 ? 1 : DPTX_RECONNECT_RETRIES;
    calls = errors = kicks = tiles = 0;
    connect_result = -ETIMEDOUT;
    request(&d);
@@ -140,7 +141,7 @@ int main(void)
     * ends, but no earlier attachment's, and never in a single-try flow.
     */
    for (unsigned old = 0; old < 2; old++) {
-    unsigned late = old || flow ? limit : DPTX_RECONNECT_LATE_WINDOW / DPTX_RECONNECT_DELAY + 1;
+    unsigned late = old || d.t8132 ? limit : DPTX_RECONNECT_LATE_WINDOW / DPTX_RECONNECT_DELAY + 1;
     calls = errors = 0;
     d.typec_late_answer.open = true;
     d.typec_late_answer.generation = d.typec_generation - old;
@@ -1280,7 +1281,7 @@ int main(void)
  init(4, 4); dcp.fw_compat = DCP_FIRMWARE_V_27_0; dcp_poweroff(&pdev);
  assert(poweroffs == 1 && hpd_drops == 0 && disconnects == 0);
  assert(dcp.dptxport[0].connected && !dcp.typec_reconnect_wq.pending);
- assert(!dcp.typec_crtc_off);
+ assert(dcp.typec_crtc_off);
 
  /* Firmware 27 USB4 tunnels still release DPTX on DPMS off. */
  init(4, 4); dcp.fw_compat = DCP_FIRMWARE_V_27_0; dcp.usb4_output = true; dcp_poweroff(&pdev);
@@ -1867,7 +1868,10 @@ def teardown(root):
                 '_atcphy_dwc3_reset_assert', 'atcphy_dwc3_reset_assert', 'atcphy_mux_set'),
         'phy': ('phy_init', 'phy_exit', 'phy_reset', 'phy_power_on', 'phy_power_off'),
         'core': ('dwc3_phy_power_on', 'dwc3_phy_power_off', 'dwc3_phy_exit', 'dwc3_core_exit'),
-        'apple': ('dwc3_apple_syscore', 'dwc3_apple_host_before_core_init', 'dwc3_apple_core_stop', 'dwc3_apple_core_init', 'dwc3_apple_core_start',
+        'apple': ('dwc3_apple_syscore', 'dwc3_apple_host_before_core_init',
+                  'dwc3_apple_reset_deassert', 'dwc3_apple_reset_assert',
+                  'dwc3_apple_pm_runtime_set_active', 'dwc3_apple_restore_pre_core_rpm',
+                  'dwc3_apple_core_stop', 'dwc3_apple_core_init', 'dwc3_apple_core_start',
                   'dwc3_apple_init', 'dwc3_apple_exit', 'dwc3_apple_role_set', 'dwc3_usb_role_switch_set'),
     }
     names['core'] = ('dwc3_phy_power_on', 'dwc3_phy_power_off', 'dwc3_phy_exit',

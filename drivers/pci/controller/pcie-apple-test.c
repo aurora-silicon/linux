@@ -7,6 +7,13 @@
 
 #include <kunit/platform_device.h>
 #include <kunit/test.h>
+#include <linux/irq.h>
+
+/* Every host: first the internal ones, then with @tunnel set the tunneled ones. */
+#define for_each_apple_pcie_match(id, tunnel)						\
+	for ((tunnel) = 0; (tunnel) < 2; (tunnel)++)					\
+		for ((id) = (tunnel) ? apple_pcie_tunnel_of_match : apple_pcie_of_match;	\
+		     (id)->compatible[0]; (id)++)
 
 static void apple_pcie_test_noop_work(struct work_struct *work)
 {
@@ -86,6 +93,38 @@ static void apple_pcie_remove_quiesces_t6050_sleep_test(struct kunit *test)
 }
 
 /*
+ * A tunneled host is scanned for a second or two after a dock is found. An
+ * asynchronous probe would hold up the loading of every module meanwhile.
+ */
+static void apple_pcie_tunnel_probe_type_test(struct kunit *test)
+{
+	struct device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	const struct of_device_id *id;
+	int tunnel;
+
+	for_each_apple_pcie_match(id, tunnel) {
+		const struct hw_info *hw = id->data;
+
+		KUNIT_EXPECT_EQ_MSG(test, hw->tunneled, !!tunnel, "%s", id->compatible);
+	}
+	KUNIT_EXPECT_PTR_EQ(test, apple_pcie_driver.driver.of_match_table,
+			    &apple_pcie_of_match[0]);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pcie_tunnel_driver.driver.of_match_table,
+			    &apple_pcie_tunnel_of_match[0]);
+	KUNIT_EXPECT_EQ(test, apple_pcie_driver.driver.probe_type, PROBE_PREFER_ASYNCHRONOUS);
+	KUNIT_EXPECT_EQ(test, apple_pcie_tunnel_driver.driver.probe_type, PROBE_FORCE_SYNCHRONOUS);
+
+	/* Code that starts from a PCI device finds the host with either driver. */
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_is_host(NULL));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_is_host(dev));
+	dev->driver = &apple_pcie_driver.driver;
+	KUNIT_EXPECT_TRUE(test, apple_pcie_is_host(dev));
+	dev->driver = &apple_pcie_tunnel_driver.driver;
+	KUNIT_EXPECT_TRUE(test, apple_pcie_is_host(dev));
+}
+
+/*
  * The disk check is registered on the hosts that set their links up again after a deep
  * sleep, and not on a tunnelled host, whose PCIe-C sleep has its own disk handling.
  */
@@ -94,8 +133,9 @@ static void apple_pcie_disk_veto_hosts_test(struct kunit *test)
 	const struct of_device_id *id;
 	const struct hw_info *t8103 = NULL, *t8103_pciec = NULL, *t8132 = NULL, *t6050 = NULL;
 	struct apple_pcie *pcie;
+	int tunnel;
 
-	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+	for_each_apple_pcie_match(id, tunnel) {
 		if (!strcmp(id->compatible, "apple,t8103-pcie"))
 			t8103 = id->data;
 		else if (!strcmp(id->compatible, "apple,t8103-pciec"))
@@ -458,8 +498,9 @@ static void apple_pcie_pme_turn_off_offset_test(struct kunit *test)
 static void apple_pcie_pciec_posted_bars_test(struct kunit *test)
 {
 	const struct of_device_id *id;
+	int tunnel;
 
-	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+	for_each_apple_pcie_match(id, tunnel) {
 		const struct hw_info *hw = id->data;
 
 		KUNIT_EXPECT_EQ_MSG(test, hw->posted_endpoint_bars,
@@ -598,7 +639,7 @@ static void apple_pcie_t8103_pciec_s2idle_hold_test(struct kunit *test)
 	const struct of_device_id *id;
 	const struct hw_info *t8103_pciec = NULL;
 
-	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+	for (id = apple_pcie_tunnel_of_match; id->compatible[0]; id++) {
 		if (!strcmp(id->compatible, "apple,t8103-pciec")) {
 			t8103_pciec = id->data;
 			break;
@@ -829,8 +870,9 @@ static void apple_pcie_s2r_rc_setup_match_test(struct kunit *test)
 {
 	const struct of_device_id *id;
 	unsigned int found = 0;
+	int tunnel;
 
-	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+	for_each_apple_pcie_match(id, tunnel) {
 		const struct hw_info *hw = id->data;
 
 		if (hw == &t6041_hw) {
@@ -1451,8 +1493,9 @@ static void apple_pcie_s2r_keep_l1_2_test(struct kunit *test)
 	struct apple_pcie_port *port;
 	struct pci_bus *root_bus, *child_bus;
 	struct pci_dev *rp, *ep;
+	int tunnel;
 
-	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+	for_each_apple_pcie_match(id, tunnel) {
 		const struct hw_info *mhw = id->data;
 
 		KUNIT_EXPECT_EQ_MSG(test, mhw->s2r_keep_l1_2,
@@ -1583,6 +1626,268 @@ static void apple_pcie_s2r_keep_l1_2_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, port->hib_retrained);
 }
 
+#define APPLE_PCIE_MSI_TEST_NVECS	32
+#define APPLE_PCIE_MSI_TEST_BASE_IRQ	738
+
+struct apple_pcie_msi_test_parent {
+	unsigned int alloc_count;
+	unsigned int free_count;
+	unsigned long active_mask;
+	u32 last_base_hwirq;
+};
+
+struct apple_pcie_msi_test_fixture {
+	struct fwnode_handle *parent_fwnode;
+	struct fwnode_handle *child_fwnode;
+	struct irq_domain *parent_domain;
+	struct irq_domain *child_domain;
+	struct apple_pcie_msi_test_parent parent;
+	struct apple_pcie pcie;
+};
+
+static struct irq_chip apple_pcie_msi_test_parent_chip = {
+	.name = "apple-pcie-msi-test-parent",
+};
+
+static int apple_pcie_msi_test_parent_alloc(struct irq_domain *domain,
+					    unsigned int virq,
+					    unsigned int nr_irqs, void *arg)
+{
+	struct apple_pcie_msi_test_parent *p = domain->host_data;
+	struct irq_fwspec *fwspec = arg;
+	unsigned int i;
+	u32 hwirq;
+
+	if (!fwspec || fwspec->param_count < 2)
+		return -EINVAL;
+
+	hwirq = fwspec->param[fwspec->param_count - 2];
+	p->last_base_hwirq = hwirq;
+
+	for (i = 0; i < nr_irqs; i++) {
+		irq_domain_set_hwirq_and_chip(domain, virq + i, hwirq + i,
+					      &apple_pcie_msi_test_parent_chip,
+					      p);
+		if (hwirq + i >= APPLE_PCIE_MSI_TEST_BASE_IRQ &&
+		    hwirq + i < APPLE_PCIE_MSI_TEST_BASE_IRQ +
+				APPLE_PCIE_MSI_TEST_NVECS)
+			set_bit(hwirq + i - APPLE_PCIE_MSI_TEST_BASE_IRQ,
+				&p->active_mask);
+		p->alloc_count++;
+	}
+
+	return 0;
+}
+
+static void apple_pcie_msi_test_parent_free(struct irq_domain *domain,
+					    unsigned int virq,
+					    unsigned int nr_irqs)
+{
+	struct apple_pcie_msi_test_parent *p = domain->host_data;
+	unsigned int i;
+
+	for (i = 0; i < nr_irqs; i++) {
+		struct irq_data *d = irq_domain_get_irq_data(domain, virq + i);
+
+		if (d && d->hwirq >= APPLE_PCIE_MSI_TEST_BASE_IRQ &&
+		    d->hwirq < APPLE_PCIE_MSI_TEST_BASE_IRQ +
+			       APPLE_PCIE_MSI_TEST_NVECS)
+			clear_bit(d->hwirq - APPLE_PCIE_MSI_TEST_BASE_IRQ,
+				  &p->active_mask);
+		if (d)
+			irq_domain_reset_irq_data(d);
+		p->free_count++;
+	}
+}
+
+static const struct irq_domain_ops apple_pcie_msi_test_parent_ops = {
+	.alloc	= apple_pcie_msi_test_parent_alloc,
+	.free	= apple_pcie_msi_test_parent_free,
+};
+
+static void apple_pcie_msi_test_teardown(void *data)
+{
+	struct apple_pcie_msi_test_fixture *fix = data;
+
+	if (fix->child_domain)
+		irq_domain_remove(fix->child_domain);
+	if (fix->parent_domain)
+		irq_domain_remove(fix->parent_domain);
+	if (fix->child_fwnode)
+		irq_domain_free_fwnode(fix->child_fwnode);
+	if (fix->parent_fwnode)
+		irq_domain_free_fwnode(fix->parent_fwnode);
+}
+
+static struct apple_pcie_msi_test_fixture *
+apple_pcie_msi_test_setup(struct kunit *test)
+{
+	struct apple_pcie_msi_test_fixture *fix;
+
+	fix = kunit_kzalloc(test, sizeof(*fix), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fix);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_pcie_msi_test_teardown,
+						  fix),
+			0);
+
+	mutex_init(&fix->pcie.lock);
+	fix->pcie.nvecs = APPLE_PCIE_MSI_TEST_NVECS;
+	fix->pcie.bitmap = kunit_kcalloc(test,
+					 BITS_TO_LONGS(APPLE_PCIE_MSI_TEST_NVECS),
+					 sizeof(unsigned long), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fix->pcie.bitmap);
+
+	fix->parent_fwnode = irq_domain_alloc_named_fwnode("apple-pcie-test-aic");
+	KUNIT_ASSERT_NOT_NULL(test, fix->parent_fwnode);
+	fix->child_fwnode = irq_domain_alloc_named_fwnode("apple-pcie-test-msi");
+	KUNIT_ASSERT_NOT_NULL(test, fix->child_fwnode);
+
+	fix->parent_domain = irq_domain_create_tree(fix->parent_fwnode,
+						    &apple_pcie_msi_test_parent_ops,
+						    &fix->parent);
+	KUNIT_ASSERT_NOT_NULL(test, fix->parent_domain);
+
+	fix->pcie.fwspec.fwnode = fix->parent_fwnode;
+	fix->pcie.fwspec.param_count = 3;
+	fix->pcie.fwspec.param[0] = 0;
+	fix->pcie.fwspec.param[1] = APPLE_PCIE_MSI_TEST_BASE_IRQ;
+	fix->pcie.fwspec.param[2] = IRQ_TYPE_EDGE_RISING;
+
+	fix->child_domain = irq_domain_create_hierarchy(fix->parent_domain, 0,
+							APPLE_PCIE_MSI_TEST_NVECS,
+							fix->child_fwnode,
+							&apple_msi_domain_ops,
+							&fix->pcie);
+	KUNIT_ASSERT_NOT_NULL(test, fix->child_domain);
+
+	return fix;
+}
+
+static void apple_pcie_msi_domain_free_frees_parent_test(struct kunit *test)
+{
+	struct apple_pcie_msi_test_fixture *fix = apple_pcie_msi_test_setup(test);
+	int virq;
+
+	virq = irq_domain_alloc_irqs(fix->child_domain, 1, NUMA_NO_NODE, NULL);
+	KUNIT_ASSERT_GT(test, virq, 0);
+	KUNIT_EXPECT_EQ(test, fix->parent.alloc_count, 1U);
+	KUNIT_EXPECT_EQ(test, fix->parent.free_count, 0U);
+	KUNIT_EXPECT_EQ(test, fix->parent.active_mask, BIT(0));
+	KUNIT_EXPECT_EQ(test, fix->parent.last_base_hwirq,
+			APPLE_PCIE_MSI_TEST_BASE_IRQ);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(fix->pcie.bitmap,
+					    APPLE_PCIE_MSI_TEST_NVECS), 1U);
+
+	irq_domain_free_irqs(virq, 1);
+
+	KUNIT_EXPECT_EQ(test, fix->parent.free_count, 1U);
+	KUNIT_EXPECT_EQ(test, fix->parent.active_mask, 0UL);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(fix->pcie.bitmap,
+					     APPLE_PCIE_MSI_TEST_NVECS));
+}
+
+static void apple_pcie_msi_domain_multi_msi_recycle_test(struct kunit *test)
+{
+	struct apple_pcie_msi_test_fixture *fix = apple_pcie_msi_test_setup(test);
+	int cycle, virq;
+
+	for (cycle = 0; cycle < 2; cycle++) {
+		virq = irq_domain_alloc_irqs(fix->child_domain, 4,
+					     NUMA_NO_NODE, NULL);
+		KUNIT_ASSERT_GT(test, virq, 0);
+		KUNIT_EXPECT_EQ(test, fix->parent.active_mask, 0xfUL);
+		KUNIT_EXPECT_EQ(test, bitmap_weight(fix->pcie.bitmap,
+						    APPLE_PCIE_MSI_TEST_NVECS), 4U);
+
+		irq_domain_free_irqs(virq, 4);
+
+		KUNIT_EXPECT_EQ(test, fix->parent.free_count,
+				(unsigned int)(4 * (cycle + 1)));
+		KUNIT_EXPECT_EQ(test, fix->parent.active_mask, 0UL);
+		KUNIT_EXPECT_TRUE(test, bitmap_empty(fix->pcie.bitmap,
+						     APPLE_PCIE_MSI_TEST_NVECS));
+	}
+}
+
+static void apple_pcie_msi_domain_alloc_invalid_nr_irqs_test(struct kunit *test)
+{
+	struct apple_pcie_msi_test_fixture *fix = apple_pcie_msi_test_setup(test);
+	int ret, virq;
+
+	ret = apple_msi_domain_alloc(fix->child_domain, 0, 0, NULL);
+	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(fix->pcie.bitmap,
+					     APPLE_PCIE_MSI_TEST_NVECS));
+	KUNIT_EXPECT_EQ(test, fix->parent.alloc_count, 0U);
+
+	virq = irq_domain_alloc_irqs(fix->child_domain, 3, NUMA_NO_NODE, NULL);
+	if (virq > 0)
+		irq_domain_free_irqs(virq, 3);
+	KUNIT_EXPECT_EQ(test, virq, -EINVAL);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(fix->pcie.bitmap,
+					     APPLE_PCIE_MSI_TEST_NVECS));
+	KUNIT_EXPECT_EQ(test, fix->parent.alloc_count, 0U);
+}
+
+static void apple_pcie_msi_domain_alloc_short_fwspec_test(struct kunit *test)
+{
+	struct apple_pcie_msi_test_fixture *fix = apple_pcie_msi_test_setup(test);
+	int virq;
+
+	set_bit(0, fix->pcie.bitmap);
+	fix->pcie.fwspec.param_count = 1;
+
+	virq = irq_domain_alloc_irqs(fix->child_domain, 1, NUMA_NO_NODE, NULL);
+	if (virq > 0)
+		irq_domain_free_irqs(virq, 1);
+	KUNIT_EXPECT_EQ(test, virq, -EINVAL);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(fix->pcie.bitmap,
+					    APPLE_PCIE_MSI_TEST_NVECS), 1U);
+	KUNIT_EXPECT_EQ(test, fix->parent.alloc_count, 0U);
+}
+
+static void apple_pcie_msi_domain_free_null_irq_data_test(struct kunit *test)
+{
+	struct apple_pcie_msi_test_fixture *fix = apple_pcie_msi_test_setup(test);
+
+	set_bit(0, fix->pcie.bitmap);
+	/* Unmapped virq (d == NULL) and nr_irqs == 0 must not crash or alter bitmap. */
+	apple_msi_domain_free(fix->child_domain, 0, 1);
+	apple_msi_domain_free(fix->child_domain, 0, 0);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(fix->pcie.bitmap,
+					    APPLE_PCIE_MSI_TEST_NVECS), 1U);
+}
+
+static void apple_pcie_msi_validate_config_test(struct kunit *test)
+{
+	struct irq_fwspec fwspec3 = {
+		.param_count = 3,
+		.param = { 0, APPLE_PCIE_MSI_TEST_BASE_IRQ, IRQ_TYPE_EDGE_RISING },
+	};
+	struct irq_fwspec fwspec4 = {
+		.param_count = 4,
+		.param = { 0, 0, 1581, IRQ_TYPE_EDGE_RISING },
+	};
+
+	KUNIT_EXPECT_EQ(test, apple_msi_validate_config(&fwspec3, 32), 0);
+	KUNIT_EXPECT_EQ(test, apple_msi_validate_config(&fwspec4, 128), 0);
+
+	KUNIT_EXPECT_EQ(test, apple_msi_validate_config(&fwspec3, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_msi_validate_config(&fwspec3, PORT_MSIMAP_ENABLE),
+			-EINVAL);
+
+	fwspec3.param_count = 1;
+	KUNIT_EXPECT_EQ(test, apple_msi_validate_config(&fwspec3, 32), -EINVAL);
+	fwspec3.param_count = IRQ_DOMAIN_IRQ_SPEC_PARAMS + 1;
+	KUNIT_EXPECT_EQ(test, apple_msi_validate_config(&fwspec3, 32), -EINVAL);
+
+	fwspec3.param_count = 3;
+	fwspec3.param[1] = U32_MAX - 10;
+	KUNIT_EXPECT_EQ(test, apple_msi_validate_config(&fwspec3, 32), -EINVAL);
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_managed_slot_set_test),
 	KUNIT_CASE(apple_pcie_managed_owner_test),
@@ -1594,6 +1899,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_managed_port_test),
 	KUNIT_CASE(apple_pcie_sleep_route_test),
 	KUNIT_CASE(apple_pcie_disk_veto_hosts_test),
+	KUNIT_CASE(apple_pcie_tunnel_probe_type_test),
 #ifdef CONFIG_BLOCK
 	KUNIT_CASE(apple_pcie_disk_in_use_test),
 	KUNIT_CASE(apple_pcie_disk_recheck_test),
@@ -1619,6 +1925,12 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_t6050_cold_timings_test),
 	KUNIT_CASE(apple_pcie_t8140_link_pm_test),
 	KUNIT_CASE(apple_pcie_s2r_keep_l1_2_test),
+	KUNIT_CASE(apple_pcie_msi_domain_free_frees_parent_test),
+	KUNIT_CASE(apple_pcie_msi_domain_multi_msi_recycle_test),
+	KUNIT_CASE(apple_pcie_msi_domain_alloc_invalid_nr_irqs_test),
+	KUNIT_CASE(apple_pcie_msi_domain_alloc_short_fwspec_test),
+	KUNIT_CASE(apple_pcie_msi_domain_free_null_irq_data_test),
+	KUNIT_CASE(apple_pcie_msi_validate_config_test),
 	{}
 };
 

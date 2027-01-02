@@ -80,6 +80,7 @@ typedef uint32_t u32;
 #define spin_unlock_irqrestore(lock,flags) ((void)(flags))
 #define guard(x) fake_guard
 #define lockdep_assert_held(x) ((void)0)
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define WARN_ON_ONCE(x) ((void)(x))
 #define dev_warn(...) ((void)0)
 #define dev_err(...) ((void)0)
@@ -209,6 +210,7 @@ err_free_event_buffers:
 }
 '''
     for name in ["dwc3_apple_syscore", "dwc3_apple_set_ptrcap", "dwc3_apple_host_before_core_init",
+                 "dwc3_apple_reset_deassert", "dwc3_apple_run_core_probe",
                  "dwc3_apple_core_probe", "dwc3_apple_core_init"]:
         program += function(apple,name)
     program += function(states,"dwc3_apple_usb2_mode_before_reset")
@@ -249,7 +251,7 @@ int main(void)
     clean(); dev.host_only=false;
     assert(dwc3_apple_core_init(&a,DWC3_APPLE_DEVICE)==-ETIMEDOUT);
     assert(!role_writes && dctl_writes==1 && releases==1 && a.state==DWC3_APPLE_PROBE_PENDING);
-    assert(!a.dwc.current_dr_role);
+    assert(!a.dwc.current_dr_role && a.dwc.dev==&dev);
     puts("ok 3 - older boards and device paths keep original reset and timeout failure");
     clean(); io_ready=true; a.dwc.dev=&dev;
     struct dwc3_probe_data data={ .dwc=&a.dwc, .initial_role=USB_ROLE_HOST };

@@ -648,6 +648,8 @@ struct apple_sleep_ops {
 
 	/* Optional: the SoC's own register map, in place of the common one */
 	int (*map_regs)(struct apple_sleep *s);
+	/* Optional: attach SoC power domains before publishing ops; may defer. */
+	int (*init_domains)(struct apple_sleep *s);
 	int (*begin)(struct apple_sleep *s);
 	/*
 	 * Optional: what the sleep lowers before the first stop. It comes after every check, as
@@ -1374,6 +1376,8 @@ struct apple_sleep {
 	struct apple_tunable *radio_port_tunable;
 	struct apple_tunable *radio_rc_tunable[3];
 	bool radio_trainable;
+	bool radio_appclk_cg;
+	bool radio_lane_cgen;
 	int radio_train_ret;
 	/* The radio's port stop at the commit (sleep_radio_port_stop()), and its first timeout */
 	int radio_stop_ret;
@@ -1749,6 +1753,22 @@ bool apple_sleep_driver_vetoes_deep(struct device *dev)
 	}
 
 	return false;
+}
+
+/*
+ * What the driver of @np says to a deep sleep: 0 if it takes part in one, -EBUSY if it objects
+ * now, -ENODEV if none is bound that would say.
+ */
+static int sleep_node_takes_deep(const struct device_node *np)
+{
+	struct apple_sleep_deep_veto *veto;
+
+	guard(mutex)(&sleep_deep_veto_lock);
+	list_for_each_entry(veto, &sleep_deep_vetoes, node)
+		if (np && veto->dev->of_node == np)
+			return !veto->vetoes || veto->vetoes(veto->dev) ? -EBUSY : 0;
+
+	return -ENODEV;
 }
 
 /* The internal display coprocessor and the boot framebuffer. The caller puts both. */
@@ -6216,6 +6236,10 @@ static void apple_sleep_lower_apcie_gen4(struct apple_sleep *s)
 	bool clk0;
 
 	/* The radio's port first: its link runs on this block's PHY. */
+	if (s->radio_trainable) {
+		s->radio_appclk_cg = false;
+		s->radio_lane_cgen = false;
+	}
 	if (s->radio_trainable && on) {
 		s->radio_stop_ret = sleep_radio_port_stop(s);
 	} else if (s->radio_trainable) {
@@ -6427,6 +6451,7 @@ static int apple_sleep_raise_apcie_gen4(struct apple_sleep *s)
 #define RADIO_PORT_LINKSTS_UP	BIT(0)
 #define RADIO_PORT_LINKSTS_BUSY	BIT(2)
 #define RADIO_PORT_APPCLK	0x800
+#define RADIO_PORT_APPCLK_CGDIS	BIT(8)
 #define RADIO_PORT_STATUS	0x804
 #define RADIO_PORT_PERST	0x82c
 #define RADIO_LANE_REQ0		BIT(0)
@@ -6436,6 +6461,7 @@ static int apple_sleep_raise_apcie_gen4(struct apple_sleep *s)
 #define RADIO_LANE_HOLD		BIT(4)
 #define RADIO_LANE_EN0		BIT(9)
 #define RADIO_LANE_EN1		BIT(10)
+#define RADIO_LANE_CGEN		BIT(31)
 #define RADIO_CFG_BUSES		0x18
 #define RADIO_CFG_RO_WR		0x8bc
 #define RADIO_LINK_US		1000000
@@ -6455,6 +6481,23 @@ static void sleep_radio_perst(struct apple_sleep *s, bool asserted)
 
 	writel((readl(reg) & ~(PIN_MODE | PIN_DATA)) | FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |
 	       (high ? PIN_DATA : 0), reg);
+}
+
+static void sleep_radio_save_cg(struct apple_sleep *s)
+{
+	s->radio_appclk_cg = !(readl(s->radio_port + RADIO_PORT_APPCLK) &
+			       RADIO_PORT_APPCLK_CGDIS);
+	s->radio_lane_cgen = !!(readl(s->radio_lane) & RADIO_LANE_CGEN);
+}
+
+static void sleep_radio_restore_cg(struct apple_sleep *s)
+{
+	if (s->radio_appclk_cg)
+		writel(readl(s->radio_port + RADIO_PORT_APPCLK) &
+		       ~RADIO_PORT_APPCLK_CGDIS,
+		       s->radio_port + RADIO_PORT_APPCLK);
+	if (s->radio_lane_cgen)
+		writel(readl(s->radio_lane) | RADIO_LANE_CGEN, s->radio_lane);
 }
 
 /*
@@ -6528,6 +6571,8 @@ static int apple_sleep_radio_train(struct apple_sleep *s)
 
 	/* The root port's buses as the loader set them; the PCI core restores the rest. */
 	writel(0x00010100, cfg + RADIO_CFG_BUSES);
+	/* Restore the port/lane clock gating that was active before the sleep. */
+	sleep_radio_restore_cg(s);
 	/* PCIe's 100 ms from PERST# release to the first configuration request */
 	mdelay(100);
 
@@ -6546,10 +6591,8 @@ static int apple_sleep_radio_train(struct apple_sleep *s)
 #define RADIO_PORT_PERST_GUARD	0x13c
 #define RADIO_PORT_LINKSTS_L2	BIT(6)
 #define RADIO_PORT_LINKSTS_PHY_ALL0	BIT(12)
-#define RADIO_PORT_APPCLK_CGDIS	BIT(8)
 #define RADIO_PORT_OUTS_TRANS	0x820
 #define RADIO_PORT_STATUS_RESET	BIT(2)
-#define RADIO_LANE_CGEN		BIT(31)
 #define RADIO_CFG_DEBUG0	0x728
 #define RADIO_CFG_LTSSM		GENMASK(5, 0)
 #define RADIO_CFG_LTSSM_L1_IDLE	0x14
@@ -6586,12 +6629,18 @@ static int sleep_radio_port_stop(struct apple_sleep *s)
 	u32 val;
 	int ret = 0, err;
 
+	s->radio_appclk_cg = false;
+	s->radio_lane_cgen = false;
+
 	/* A port the loader never brought up has no link to stop. */
 	if (!(readl(port + RADIO_PORT_STATUS) & BIT(0))) {
 		s->radio_stop_step = "port not ready";
 		ret = -ENOLINK;
 		goto pin;
 	}
+
+	/* Snapshot clock-gating state before teardown disables APPCLK/REFCLK gating. */
+	sleep_radio_save_cg(s);
 
 	/*
 	 * Transition the N1 link to L2/L3 Ready via PME_Turn_Off before
@@ -6772,6 +6821,7 @@ static void apple_sleep_set_wd2(struct apple_sleep *s, unsigned int secs)
 
 #define PS_PARENT_MISSING	BIT(11)
 #define PS_AUTO_STATE		GENMASK(27, 24)
+#define PS_MIN			GENMASK(19, 16)
 #define PS_REWAKE_PASSES	2
 
 static void sleep_ps_save(struct apple_sleep *s)
@@ -7470,7 +7520,8 @@ static void apple_sleep_match(struct apple_sleep *s)
 		u32 offset = soc->ps_macos_off.offset[i];
 
 		s->ps_off_saved[i] = readl(sleep_power_reg(s, offset));
-		if (!sleep_ps_on(s, offset))
+		/* Decide from the same ACTUAL sample as apple_sleep_match_undo(). */
+		if (!FIELD_GET(PS_ACTUAL, s->ps_off_saved[i]))
 			continue;
 		if (sleep_ps_kept(s, offset, false)) {
 			kept++;
@@ -8287,6 +8338,9 @@ static void t8132_wake(struct apple_sleep *s)
 
 static int apple_sleep_smc_late_notice(struct apple_sleep *s)
 {
+	int ret;
+
+	s->smc_event_taken = false;
 	if (!s->soc->smc_policy && !apple_sleep_smc_defer_notice())
 		return 0;
 	if (!s->smc.dev || !s->smc.late_notice)
@@ -8294,7 +8348,9 @@ static int apple_sleep_smc_late_notice(struct apple_sleep *s)
 	if ((s->soc->early_context || apple_sleep_smc_defer_notice()) &&
 	    (!s->smc.saved_ops || !s->smc.held))
 		return -EBUSY;
-	return s->smc.late_notice(s->smc.data, &s->smc_idle_sent, &s->smc_idle_ack);
+	ret = s->smc.late_notice(s->smc.data, &s->smc_idle_sent, &s->smc_idle_ack);
+	s->smc_event_taken = ret > 0;
+	return min(ret, 0);
 }
 
 /* Past the point of no return: one pmVC write alone, as macOS's after ANS. */
@@ -11442,6 +11498,10 @@ static struct ultra_sleep {
 	void __iomem *cluster[2], *gate[2], *display[2];
 	void __iomem *ptd[2], *asc[2], *pmc[2], *usb[2], *tvm[2];
 	void __iomem *memory[2], *mcps[2], *voters[2];
+	/* Each die's PMP node, or NULL, and its stop in this sleep if it runs */
+	struct device_node *pmp_np[2];
+	struct apple_sleep_coproc *pmp[2];
+	int pmp_ret[2];
 	void __iomem *periph[2], *sw[2], *media_sw[2];
 	unsigned int audit_pages, audit_banks;
 	void __iomem *cpu_status[2], *gfx_status[2], *afr[2], *gpx[2];
@@ -11982,35 +12042,143 @@ static bool ultra_vectors_ok(struct ultra_cluster *cl)
 	return true;
 }
 
-static bool ultra_pmp_stopped(unsigned int d)
+/*
+ * Under AUTO_ENABLE the hardware gates a running PMP's core and SRAM each time it idles, and
+ * raises them again on its own: requested on is all their words can say.
+ */
+static bool ultra_pmp_word_on(u32 ps, bool runs)
+{
+	if (runs && (ps & PS_AUTO_ENABLE))
+		return FIELD_GET(PS_TARGET, ps) == 0xf && !(ps & (PS_DEV_DISABLE | PS_RESET));
+	return ultra_powered(ps);
+}
+
+static bool ultra_pmp_powered(unsigned int d, bool runs)
 {
 	void __iomem *ps = ultra.display[d];
 
-	static const unsigned int offset[] = { 0x100, 0x128, 0x130 };
-	u64 value;
-	unsigned int i;
+	return ultra_powered(readl(ps + 0x100)) && ultra_pmp_word_on(readl(ps + 0x128), runs) &&
+	       ultra_pmp_word_on(readl(ps + 0x130), runs);
+}
 
-	for (i = 0; i < ARRAY_SIZE(offset); i++) {
-		u32 status = readl(ps + offset[i]);
+static bool ultra_pmp_run(unsigned int d)
+{
+	return readl(ultra.asc[d] + ASC_CPU_CONTROL) & ASC_CPU_CONTROL_RUN;
+}
 
-		if (!ultra_powered(status)) {
-			return false;
+/* Never started since the boot: no status and no request in its report either. */
+static bool ultra_pmp_stopped(unsigned int d)
+{
+	return ultra_pmp_powered(d, false) && !ultra_pmp_run(d) &&
+	       !readq(ultra.ptd[d] + M5_PTD_READ(1)) &&
+	       !readq(ultra.ptd[d] + M5_PTD_READ(0x1e0));
+}
+
+/* Before a sleep: the PMP is stopped, or runs with a driver that will stop it. */
+static bool ultra_pmp_sleeps(unsigned int d)
+{
+	return ultra_pmp_stopped(d) ||
+	       (ultra_pmp_powered(d, true) && ultra_pmp_run(d) &&
+		!sleep_node_takes_deep(ultra.pmp_np[d]));
+}
+
+/*
+ * What a PMP has to be during the entry. One that runs is stopped at the last step, past
+ * every refusal, since only a real sleep restarts it. Until then it must hold no request:
+ * its driver withdrew them, and the clusters go off under it. A stopped PMP leaves its last
+ * status word in the report.
+ */
+static bool ultra_pmp_entry_ok(bool taken, bool stopped, bool powered, bool run, u64 status,
+			       u64 request)
+{
+	if (!powered || request)
+		return false;
+	return taken ? run != stopped : !run && !status;
+}
+
+static bool ultra_pmp_ready(unsigned int d)
+{
+	struct apple_sleep_coproc *c = ultra.pmp[d];
+
+	return ultra_pmp_powered(d, c) &&
+	       ultra_pmp_entry_ok(!!c, c && c->stopped, true, ultra_pmp_run(d),
+				  readq(ultra.ptd[d] + M5_PTD_READ(1)),
+				  readq(ultra.ptd[d] + M5_PTD_READ(0x1e0)));
+}
+
+/*
+ * After the wake its core and SRAM have been off, and its driver starts it later. They stay
+ * on until then: their power domains set AUTO_ENABLE again as they resume.
+ */
+static bool __maybe_unused ultra_pmp_returned(unsigned int d)
+{
+	return ultra.pmp[d] ? ultra_pmp_powered(d, false) && !ultra_pmp_run(d) :
+			      ultra_pmp_stopped(d);
+}
+
+/* Device PM is done: every running PMP must have left its stop with the sleep driver. */
+static int ultra_pmp_prepare(void)
+{
+	unsigned int d, i;
+
+	/* Suspend-to-idle leaves them running. */
+	if (!ultra.active)
+		return 0;
+	guard(mutex)(&apple_sleep_coprocs_lock);
+	for (d = 0; d < 2; d++) {
+		ultra.pmp[d] = NULL;
+		ultra.pmp_ret[d] = 0;
+		if (ultra_pmp_stopped(d))
+			continue;
+		for (i = 0; ultra.pmp_np[d] && i < SLEEP_COPROCS; i++) {
+			struct apple_sleep_coproc *c = &apple_sleep_coprocs[i];
+
+			if (c->dev && c->dev->of_node == ultra.pmp_np[d] && c->ready &&
+			    !c->stopped && c->last_stop && c->asc)
+				ultra.pmp[d] = c;
+		}
+		if (!ultra.pmp[d] || !ultra_pmp_ready(d)) {
+			dev_err(ultra.s->dev, "die %u's PMP isn't ready for the sleep\n", d);
+			return -EBUSY;
 		}
 	}
-	if (readl(ultra.asc[d] + ASC_CPU_CONTROL) & ASC_CPU_CONTROL_RUN) {
-		return false;
+	return 0;
+}
+
+/*
+ * The last stops, as on a single die: after ANS, before the SMC hears of the sleep. A PMP
+ * told to idle can't carry on whatever it answered, so the sleep goes on.
+ */
+static void ultra_pmp_stop(void)
+{
+	unsigned int d;
+
+	for (d = 0; d < 2; d++) {
+		struct apple_sleep_coproc *c = ultra.pmp[d];
+
+		if (!c || c->stopped)
+			continue;
+		ultra.pmp_ret[d] = c->last_stop(c->data);
+		apple_sleep_coproc_run_off(c);
 	}
-	value = readq(ultra.ptd[d] + M5_PTD_READ(1));
-	if (value) {
-		return false;
+	dsb(sy);
+}
+
+static void ultra_pmp_end(void)
+{
+	unsigned int d;
+
+	for (d = 0; d < 2; d++) {
+		if (ultra.pmp[d] && ultra.pmp_ret[d])
+			dev_warn(ultra.s->dev, "die %u's PMP didn't idle before the sleep: %d\n",
+				 d, ultra.pmp_ret[d]);
+		ultra.pmp[d] = NULL;
 	}
-	value = readq(ultra.ptd[d] + M5_PTD_READ(0x1e0));
-	return !value;
 }
 
 static bool ultra_unmanaged(struct ultra_cluster *cl)
 {
-	return ultra_pmp_stopped(cl->die);
+	return ultra_pmp_ready(cl->die);
 }
 
 static bool ultra_ane_idle(struct ultra_cluster *cl)
@@ -12478,6 +12646,8 @@ struct ultra_snapshot {
 	u32 req[5], seq[5], rails[6], floor[5], status[5];
 	u32 channels, idle, mcps;
 	u32 honoured[5], stop, stop_status, extra;
+	/* A running PMP changes its vote whenever it likes. */
+	bool pmp;
 };
 
 /* Before committing to the sleep engine, reject an unknown starting
@@ -12494,10 +12664,11 @@ static bool ultra_pmc_idle(const struct ultra_snapshot *p, unsigned int d)
 	for (i = 0; i < 4; i++)
 		if (p->rails[i] != (!d && i < 2 ? 0xa : 0))
 			return false;
-	/* The stopped PMP can leave its boot vote behind. The rail
-	 * masks above must exclude it even when the vote is zero.
+	/* The stopped PMP can leave its boot vote behind, and a running
+	 * one any vote. The rail masks above must exclude it even when
+	 * the vote is zero.
 	 */
-	if (p->floor[0] && p->floor[0] != 0x15)
+	if (p->floor[0] && p->floor[0] != 0x15 && !p->pmp)
 		return false;
 	for (i = 0; i < ARRAY_SIZE(p->floor); i++)
 		if (p->status[i] || p->honoured[i] || (i && p->floor[i]))
@@ -12549,6 +12720,7 @@ static void ultra_capture_pmc(unsigned int die, struct ultra_snapshot *snap)
 	void __iomem *pmc = ultra.pmc[die];
 	unsigned int i;
 
+	snap->pmp = ultra.pmp[die];
 	snap->channels = readl(pmc + T6050_PMC_CHANNELS);
 	snap->idle = readl(pmc + T6050_PMC_CHANNEL_IDLE);
 	if (ultra.audit_pages != 2 * ULTRA_PAGES)
@@ -15109,6 +15281,8 @@ static bool ultra_session_recheck(void)
 {
 	unsigned int i;
 
+	if (!ultra_pmp_sleeps(0) || !ultra_pmp_sleeps(1))
+		return false;
 	guard(cpus_read_lock)();
 	if (!ultra_qspi_ready || !ultra_domains_ready || !ultra_gp_ready || ultra_gp_hold.owner ||
 	    ultra.down || ultra.gated ||
@@ -15140,7 +15314,7 @@ static bool ultra_session_recheck(void)
 		struct ultra_cluster *cl = &ultra_cl[i];
 
 		cl->failed = false;
-		if (ultra_inspect(ultra.s, cl, i) || !ultra_unmanaged(cl) ||
+		if (ultra_inspect(ultra.s, cl, i) ||
 		    (i == 5 && !ultra_ane_idle(cl))) {
 			cl->failed = true;
 			return false;
@@ -15562,6 +15736,7 @@ static void ultra_terminal_ans(void)
 		if (ultra_engine_enabled && !ultra_storage_stop()) {
 			return;
 		}
+		ultra_pmp_stop();
 		ultra_terminal_notice();
 	}
 }
@@ -15665,6 +15840,14 @@ static bool __maybe_unused ultra_domain_manual(u32 ps, bool on)
 	       (ps & (PS_TARGET | PS_ACTUAL)) == (on ? PS_TARGET | PS_ACTUAL : 0);
 }
 
+/* The word that raises a slept PMP's domain, or 0 if the wake left it in no known state. */
+static u32 __maybe_unused ultra_pmp_raise(u32 now)
+{
+	if (now & ~(PS_AUTO_ENABLE | PS_AUTO_STATE | PS_MIN | PS_FLAGS | PS_ACTUAL | PS_TARGET))
+		return 0;
+	return (now & PS_AUTO_STATE) | PS_TARGET;
+}
+
 static bool __maybe_unused ultra_ane_children_idle(const struct ultra_domains *p)
 {
 	for (int i = 0; i < ARRAY_SIZE(p->child); i++)
@@ -15725,7 +15908,7 @@ static bool ultra_engine_ready(bool final)
 			if (!ultra_down_pair(i, readl(bank + i * 4), readl(bank + 0x14 + i * 4)))
 				return false;
 		if (readl(bank + 12) || readl(bank + 16) || readl(bank + 32) != 0x1c01e ||
-		    readl(bank + 36) != 0x1c00a || !ultra_pmp_stopped(die))
+		    readl(bank + 36) != 0x1c00a || !ultra_pmp_ready(die))
 			return false;
 	}
 	/* After the first irreversible stop a wake request is a wake
@@ -16274,30 +16457,66 @@ static bool ultra_sio_return(unsigned int d)
 	       (sio & mask) == (saved->sio & mask);
 }
 
-static bool ultra_domains_return(unsigned int d)
+/*
+ * A PMP that ran before the sleep: its words were automatic then, and the wake drops that.
+ * Raise the SRAM, then the core, without it.
+ */
+static bool ultra_pmp_domains_return(unsigned int d)
 {
-	struct ultra_domains now, *saved = &ultra_saved_domains[d];
-	void __iomem *ps = ultra.display[d], *ane = ultra.periph[d] + 0x3a8;
-	u32 value;
+	static const unsigned int offset[] = { 0x130, 0x128 };
+	u32 pms = readl(ultra.display[d] + 0x100);
+	unsigned int i;
 
-	ultra_read_domains(d, &now, "wake");
-	if (!ultra_powered(saved->pms) || !ultra_powered(now.pms) ||
-	    ((saved->pms ^ now.pms) & (PS_AUTO_ENABLE | PS_TARGET | PS_RESET)) ||
+	if (!ultra_powered(pms) || (pms & PS_RESET))
+		return false;
+	for (i = 0; i < ARRAY_SIZE(offset); i++) {
+		void __iomem *reg = ultra.display[d] + offset[i];
+		u32 word = ultra_pmp_raise(readl(reg));
+
+		if (!word)
+			return false;
+		writel(word, reg);
+		if (readl_poll_timeout_atomic(reg, word, ultra_domain_manual(word, true), 1,
+					      PS_OFF_TIMEOUT_US))
+			return false;
+	}
+	return true;
+}
+
+/* One that never started: its words were manual, and on. */
+static bool ultra_idle_pmp_domains_return(unsigned int d, const struct ultra_domains *saved,
+					  const struct ultra_domains *now)
+{
+	void __iomem *ps = ultra.display[d];
+
+	if (!ultra_powered(saved->pms) || !ultra_powered(now->pms) ||
+	    ((saved->pms ^ now->pms) & (PS_AUTO_ENABLE | PS_TARGET | PS_RESET)) ||
 	    !ultra_domain_manual(saved->pmp, true))
 		return false;
-	if (!ultra_powered(now.sram)) {
+	if (!ultra_powered(now->sram)) {
 		if (!ultra_domain_manual(saved->sram, true) ||
-		    !ultra_domain_manual(now.sram, false) ||
+		    !ultra_domain_manual(now->sram, false) ||
 		    sleep_ps_restore(ps + 0x130, saved->sram))
 			return false;
 	}
 	if (!ultra_powered(readl(ps + 0x130)))
 		return false;
-	if (!ultra_domain_manual(now.pmp, true) &&
-	    (!ultra_domain_manual(now.pmp, false) ||
-	     sleep_ps_restore(ps + 0x128, saved->pmp)))
+	return ultra_domain_manual(now->pmp, true) ||
+	       (ultra_domain_manual(now->pmp, false) &&
+		!sleep_ps_restore(ps + 0x128, saved->pmp));
+}
+
+static bool ultra_domains_return(unsigned int d)
+{
+	struct ultra_domains now, *saved = &ultra_saved_domains[d];
+	void __iomem *ane = ultra.periph[d] + 0x3a8;
+	u32 value;
+
+	ultra_read_domains(d, &now, "wake");
+	if (ultra.pmp[d] ? !ultra_pmp_domains_return(d) :
+			   !ultra_idle_pmp_domains_return(d, saved, &now))
 		return false;
-	if (!ultra_pmp_stopped(d))
+	if (!ultra_pmp_returned(d))
 		return false;
 
 	/* Die 0 is genpd-managed. Leave that island to its owner. */
@@ -16318,7 +16537,7 @@ static bool ultra_domains_return(unsigned int d)
 			return false;
 	}
 	ultra_read_domains(d, &now, "return");
-	return ultra_domain_manual(now.pmp, true) && ultra_pmp_stopped(d) &&
+	return ultra_domain_manual(now.pmp, true) && ultra_pmp_returned(d) &&
 	       (!d || (now.gate[0] == 0xc0090300 && ultra_ane_children_idle(&now) &&
 		       ultra_ane_idle(&ultra_cl[5])));
 }
@@ -17080,6 +17299,10 @@ static int ultra_managed_mem(int (*enter)(void), bool *use_s2idle)
 	 * the RTC during device suspend, too late to qualify a deep wake.
 	 * Never retry once ultra_session_run() has started.
 	 */
+	if (!ultra_pmp_sleeps(0) || !ultra_pmp_sleeps(1)) {
+		dev_info(ultra.s->dev, "a PMP can't stop for deep sleep, suspending to idle instead\n");
+		goto idle;
+	}
 	if (ultra_phase == ULTRA_BLOCKED || num_online_cpus() != ARRAY_SIZE(ultra_cpus) ||
 	    ultra_check_media() || alarmtimer_pending() || !ultra_check_links())
 		goto idle;
@@ -17461,7 +17684,7 @@ static int ultra_floor_state(const struct ultra_snapshot *p, unsigned int d,
 	int middle = ultra_floor_status(p->stop_status);
 	int last = ultra_floor_status(after);
 
-	if (!ultra_pmc_idle(p, d) || p->floor[0] != expected)
+	if (!ultra_pmc_idle(p, d) || (p->floor[0] != expected && !p->pmp))
 		return -EBUSY;
 	if (first == -EIO || middle == -EIO || last == -EIO)
 		return -EIO;
@@ -17477,7 +17700,7 @@ struct ultra_floor_read {
 
 static int ultra_floor_sample(unsigned int d, u32 expected, struct ultra_floor_read *sample)
 {
-	if (!ultra_pmp_stopped(d))
+	if (!ultra_pmp_ready(d))
 		return -EBUSY;
 	sample->attempts++;
 	sample->before = readl(ultra.pmc[d] + 0x150);
@@ -17659,6 +17882,8 @@ static int ultra_prepare_late(void)
 	}
 	ret = ultra_auss_prepare();
 	if (!ret)
+		ret = ultra_pmp_prepare();
+	if (!ret)
 		ret = ultra_prepare_devices();
 	if (ultra_gpu_active)
 		ultra_gpu_seen = !ret;
@@ -17766,6 +17991,7 @@ static void ultra_end(void)
 	}
 
 	/* Device PM has joined all async callbacks, even on a veto. */
+	ultra_pmp_end();
 	ultra_wake.pending = false;
 	WRITE_ONCE(ultra_gpu_active, false);
 	apple_sleep_set_external_resume_mailbox(NULL);
@@ -17856,6 +18082,32 @@ static bool ultra_peripheral_layout(resource_size_t display,
 	       gates->start == power->start + SZ_128K;
 }
 
+static void ultra_put_node(void *np)
+{
+	of_node_put(np);
+}
+
+/* The enabled PMP whose CPU control the sleep controller maps for @die, if any. */
+static int ultra_find_pmp(struct device *dev, unsigned int die)
+{
+	struct device_node *np;
+	struct resource asc, res;
+	int idx;
+
+	idx = of_property_match_string(dev->of_node, "reg-names", die ? "pmp-asc-die1" : "pmp-asc");
+	if (idx < 0 || of_address_to_resource(dev->of_node, idx, &asc))
+		return -EINVAL;
+	for_each_compatible_node(np, NULL, "apple,t6050-pmp-v2") {
+		idx = of_property_match_string(np, "reg-names", "asc");
+		if (idx < 0 || !of_device_is_available(np) ||
+		    of_address_to_resource(np, idx, &res) || res.start != asc.start)
+			continue;
+		ultra.pmp_np[die] = np;
+		return devm_add_action_or_reset(dev, ultra_put_node, np);
+	}
+	return 0;
+}
+
 static int ultra_map_peripheral(struct device *dev, unsigned int die, resource_size_t display)
 {
 	const char *name = die ? "peripheral-gates-die1" : "peripheral-gates";
@@ -17942,6 +18194,9 @@ static int ultra_qualify(struct apple_sleep *s)
 		ultra.asc[die] = apple_sleep_map(dev, die ? "pmp-asc-die1" : "pmp-asc");
 		if (IS_ERR(ultra.ptd[die]) || IS_ERR(ultra.asc[die]))
 			return -ENODEV;
+		ret = ultra_find_pmp(dev, die);
+		if (ret)
+			return ret;
 		ultra.cluster[die] = apple_sleep_map(dev, die ? "cluster-die1" : "cluster");
 		ultra.gate[die] = apple_sleep_map(dev, die ? "pwrgate-die1" : "pwrgate");
 		if (IS_ERR(ultra.cluster[die]) || IS_ERR(ultra.gate[die]))
@@ -18134,6 +18389,12 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, apple_sleep_gates_release, s);
 	if (ret)
 		return ret;
+
+	if (s->soc->ops->init_domains) {
+		ret = s->soc->ops->init_domains(s);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot attach power domains\n");
+	}
 
 	platform_set_drvdata(pdev, s);
 
@@ -18802,24 +19063,28 @@ static int t8142_pmu(struct apple_sleep *s, u32 mask, u8 opcode, u16 address, co
 static void t8142_alarm_prepare(struct apple_sleep *s)
 {
 	u32 mask = s->soc->spmi_notify_sleep;
+	u64 at = __arch_counter_get_cntpct();
 	u8 ticks[8] = {}, control, masked;
 
 	t8142_alarm_ok = false;
 	t8142_post_ret = -ENODATA;
+	s->rtc.read = false;
 	if (!s->spmi || !READ_ONCE(sleep_pmu_alarm))
-		return;
+		goto soon; /* The RTC isn't read: it only says that an event is lost. */
 	t6050_sleep_pmu_drain(s);
 	/*
 	 * A cancelled alarm keeps its compare: only the control and the mask say that it is off.
-	 * Armed again after the timer, it would wake the Mac at a time nobody asked for.
+	 * Armed again after the timer, it would wake the Mac at a time nobody asked for. An event
+	 * of the SMC's that was read needs the RTC either way (sleep_rtc_wake_soon()).
 	 */
 	if (!t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_CTL, NULL, &control, 1) &&
 	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_MASK, NULL, &masked, 1) &&
-	    t6050_rtc_alarm_armed(control, masked) &&
+	    (s->smc_event_taken || t6050_rtc_alarm_armed(control, masked)) &&
 	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE, NULL, t8142_alarm, 4) &&
 	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COUNTER, NULL, ticks, 6)) {
 		t8142_alarm_counter = get_unaligned_le64(ticks) >> 16;
-		t8142_alarm_ok = true;
+		t8142_alarm_ok = t6050_rtc_alarm_armed(control, masked);
+		sleep_rtc_found(s, at, control, masked, t8142_alarm, ticks);
 	}
 	t6050_sleep_pmu_drain(s);
 	/*
@@ -18827,13 +19092,19 @@ static void t8142_alarm_prepare(struct apple_sleep *s)
 	 * from an earlier sleep or boot stays in the PMU). Armed again it fires at once and the
 	 * sleep ends within a second (J815: woken by NUB.SPMI0.SW3 after 0.3 s, counter 21934583,
 	 * compare 21932395). Leave the RTC as it is for this sleep, as with pmu_alarm=0: a key,
-	 * the trackpad, the lid or the power button still wake it.
+	 * the trackpad, the lid or the power button still wake it. For an event that was read, a
+	 * sleep that ends at once is what is wanted.
 	 */
-	if (t8142_alarm_ok && get_unaligned_le32(t8142_alarm) <= t8142_alarm_counter) {
+	if (t8142_alarm_ok && !s->smc_event_taken &&
+	    get_unaligned_le32(t8142_alarm) <= t8142_alarm_counter) {
 		pr_info("apple-sleep: T8142 PMU alarm %u already passed (counter %llu): not re-armed\n",
 			get_unaligned_le32(t8142_alarm), t8142_alarm_counter);
 		t8142_alarm_ok = false;
 	}
+soon:
+	/* The timer comes a few milliseconds from here. */
+	s->timer_at = __arch_counter_get_cntpct();
+	sleep_rtc_wake_soon(s, s->timer_at, t8142_alarm, &t8142_alarm_ok);
 }
 
 static void t8142_post_timer(struct apple_sleep *s)
@@ -18862,6 +19133,37 @@ static void t8142_post_timer(struct apple_sleep *s)
 	if (!ret)
 		sleep_spmi_alarm_wake_arm(s);
 	t8142_post_ret = ret;
+}
+
+static int t8142_pmu_wake_write(struct apple_sleep *s, u16 address, const u8 *val,
+				unsigned int len)
+{
+	u32 mask = readl(s->spmi + M5_SPMI_IRQ_EN) & ~M5_SPMI_IRQ_DONE;
+	int ret = t8142_pmu(s, mask, T6050_SPMI_EXT_WRITEL, address, val, NULL, len);
+
+	/* The SPMI driver runs next: a late reply is waited for here, and drained. */
+	if (ret)
+		udelay(T6050_PMU_LATE_REPLY_US);
+	return ret;
+}
+
+/* After the wake, before any device resumes: the RTC as its driver left it. */
+static void t8142_pmu_wake(struct apple_sleep *s)
+{
+	bool locked, skip;
+	u32 enable;
+
+	if (!s->rtc.ours)
+		return;
+	dev_info(s->dev, "an SMC event came in the sleep's last steps: the PMU's alarm was set to wake for it\n");
+	locked = sleep_pmu_lock(s, true, &skip);
+	enable = readl(s->spmi + M5_SPMI_IRQ_EN);
+	t6050_sleep_pmu_drain(s);
+	sleep_rtc_restore(s, t8142_pmu_wake_write);
+	t6050_sleep_pmu_drain(s);
+	writel(enable, s->spmi + M5_SPMI_IRQ_EN);
+	if (locked)
+		apple_spmi_fifo_unlock(s->pmu_bus);
 }
 
 /*
@@ -18996,8 +19298,10 @@ static void t8142_commit_note(struct apple_sleep *s)
 	u8 flags = 0, src = 0xff;
 	int i;
 
-	if (!sleep_notes_on(s))
+	if (!sleep_notes_on(s)) {
+		t8142_alarm_prepare(s); /* Not a note: the alarm has its own parameter. */
 		return;
+	}
 	if (s->cpus_stop_ret)
 		flags |= 0x01;
 	/* 0x02 and 0x04 were the SoC and DCS perf-state steps, which are gone. */
@@ -19780,6 +20084,7 @@ static const struct apple_sleep_ops t8142_sleep_ops = {
 	.post_timer = t8142_post_timer,
 	.macos_off_at_commit = t8142_macos_off_at_commit,
 	.wake = t8142_wake,
+	.pmu_wake = t8142_pmu_wake,
 	.aic_mask_all = aic_sleep_mask_all,
 	.aic_ack = aic_sleep_ack,
 	.aic_restore = aic_sleep_restore,

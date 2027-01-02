@@ -62,6 +62,18 @@
 #define T8103_SPMI_NOTIFY_ENABLE	(0x20 + 4 * (192 / 32))
 #define T8103_SPMI_NOTIFY_ACK		(0x60 + 4 * (192 / 32))
 #define T8103_SPMI_EXT_WRITEL	0x30
+#define T8103_SPMI_EXT_READL	0x38
+
+/* Sera PMU RTC (USID 0xf, base 0xd000): dedicated W1C event register at +0x0c */
+#define T8103_RTC_CTL		0xd000
+#define   T8103_RTC_CTL_MONITOR	BIT(0)
+#define   T8103_RTC_CTL_ARMED	BIT(6)
+#define T8103_RTC_COUNTER	0xd002
+#define T8103_RTC_COMPARE	0xd008
+#define T8103_RTC_EVENT		0xd00c
+#define   T8103_RTC_EVENT_ALARM	BIT(0)
+#define T8103_RTC_MASK		0xd00e
+#define   T8103_RTC_MASK_ALARM	BIT(0)
 
 /* Second watchdog register block cleared alongside wdt at commit */
 #define T8103_WDT_EXTRA		0x23d2b8000ULL
@@ -253,17 +265,21 @@ static const u32 t8103_cluster[] = { T8103_CLUSTER_E, T8103_CLUSTER_P };
  */
 #define T8103_ACC_E		0x210e20000ULL
 #define T8103_ACC_P		0x211e20000ULL
-#define T8103_ACC_LEN		0x30000
+#define T8103_ACC_LEN		0x60000
 #define T8103_ACC_DVFS		0x00020
 #define T8103_ACC_DVFS_RELOCK	BIT_ULL(42)
 #define T8103_ACC_DVFS_APSC_OFF	BIT_ULL(22)
 #define T8103_ACC_DVFS_PENDING	BIT_ULL(7)
+#define T8103_ACC_APSC_SNOOZE	0x000f8
 #define T8103_ACC_AMX_THRTL	0x20250
 #define T8103_ACC_LLC_THRTL	0x20240
+#define T8103_ACC_CLUSTER_EN	0x240f8
 #define T8103_ACC_PPT_THRTL	0x28400
 #define T8103_ACC_ENERGY	0x28080
 #define T8103_ACC_ENERGY_EN	(BIT_ULL(63) | BIT_ULL(61))
 #define T8103_THRTL_EN		BIT_ULL(63)
+#define T8103_ACC_APSC_SLEEP_LO	0x50210
+#define T8103_ACC_APSC_SLEEP_HI	0x50218
 /* In "ps": DCS, GFX, DISP, SOC, in macOS's order; idle at +0x3e0 bit 1 */
 static const u32 t8103_tvm[] = { 0x48400, 0x48800, 0x48c00, 0x48000 };
 #define T8103_TVM_EN		BIT(0)
@@ -272,6 +288,18 @@ static const u32 t8103_tvm[] = { 0x48400, 0x48800, 0x48c00, 0x48000 };
 #define T8103_QUIESCE_US	10000
 static const u32 t8103_acc_thrtl[] = { T8103_ACC_AMX_THRTL, T8103_ACC_LLC_THRTL,
 				       T8103_ACC_PPT_THRTL };
+/*
+ * Bootloader-programmed ACC registers reset when E/P clusters power off in
+ * deep sleep: the APSC sleep p-state entry, cluster CPM/ACC enable, and APSC
+ * snooze (BIT(40)). Saved unchanged before quiesce and restored before APSC
+ * is re-enabled on wake.
+ */
+static const u32 t8103_acc_boot_regs[] = {
+	T8103_ACC_APSC_SLEEP_LO,
+	T8103_ACC_APSC_SLEEP_HI,
+	T8103_ACC_CLUSTER_EN,
+	T8103_ACC_APSC_SNOOZE,
+};
 
 /*
  * The PMP: the boot loader starts its firmware and no Linux driver owns it here, and a commit
@@ -383,6 +411,10 @@ static const u32 t8103_commit_off[] = {
  * back as the commit found them, pmp first.
  */
 #define T8103_COMMIT_OFF_GFX		0
+#define T8103_COMMIT_OFF_ATC1_PCIE	5
+#define T8103_COMMIT_OFF_ATC1_COMMON	6
+#define T8103_COMMIT_OFF_ATC0_PCIE	7
+#define T8103_COMMIT_OFF_ATC0_COMMON	8
 #define T8103_COMMIT_OFF_PMP		10
 #define T8103_COMMIT_OFF_RMX		9
 
@@ -581,6 +613,8 @@ static struct t8103_sleep {
 	void __iomem *acc[2];
 	void __iomem *ed[2][4];
 	u64 acc_660[2], acc_dvfs[2], acc_energy[2], acc_thrtl[2][ARRAY_SIZE(t8103_acc_thrtl)];
+	u64 acc_boot[2][ARRAY_SIZE(t8103_acc_boot_regs)];
+	bool acc_boot_saved;
 	u32 tvm[ARRAY_SIZE(t8103_tvm)];
 	u32 cluster_state_saved[2];
 	bool quiesced;
@@ -618,47 +652,292 @@ static struct t8103_sleep {
 	u8 mux_wake_timeouts;
 	/* Every interrupt line masked once for this commit (E14 before the timer) */
 	bool aic_masked;
+	/* Late-commit SMC event wake via Sera PMU RTC */
+	bool rtc_event_lost;
+	bool rtc_wake_used;
+	int rtc_arm_ret;
+	int rtc_restore_ret;
 } t8103_sleep;
 
-/*
- * A one-byte PMU write on nub-spmi0 by hand, in the commit, where nothing else talks SPMI: its
- * reply notification masked, a stale reply read first, the command and its data, the reply
- * checked, nothing left in the FIFO, the notification acknowledged and its enable put back.
- */
-static int t8103_pmu_write(struct apple_sleep *s, u16 address, u8 val)
+static u32 t8103_spmi_readl(void __iomem *base, u32 offset)
 {
-	u32 enable, status, reply, command = T8103_SPMI_EXT_WRITEL;
-	unsigned int i;
+	KUNIT_STATIC_STUB_REDIRECT(t8103_spmi_readl, base, offset);
+	return readl(base + offset);
+}
+
+static void t8103_spmi_writel(void __iomem *base, u32 offset, u32 val)
+{
+	KUNIT_STATIC_STUB_REDIRECT(t8103_spmi_writel, base, offset, val);
+	writel(val, base + offset);
+}
+
+/*
+ * A 1..8-byte PMU transfer on nub-spmi0 by hand (EXT_WRITEL 0x30 / EXT_READL 0x38):
+ * its reply notification masked, stale replies drained, command and payload sent,
+ * reply header (opcode, USID, ACK or frame parity) and data words verified, nothing
+ * left in the FIFO, notification acknowledged and its enable put back.
+ */
+static int t8103_pmu_xfer(struct apple_sleep *s, u8 opcode, u16 address,
+			  const u8 *wr, u8 *rd, unsigned int len)
+{
+	u32 enable, status, reply, data;
+	u8 command;
+	unsigned int i, n;
 	int ret = 0;
 
-	enable = readl(s->spmi + T8103_SPMI_NOTIFY_ENABLE);
-	writel(enable & ~SPMI_NOTIFY_REPLY, s->spmi + T8103_SPMI_NOTIFY_ENABLE);
-	for (i = 0; i < SPMI_DRAIN_MAX && !(readl(s->spmi + SPMI_STATUS) & SPMI_STATUS_RX_EMPTY);
-	     i++)
-		readl(s->spmi + SPMI_REPLY);
+	KUNIT_STATIC_STUB_REDIRECT(t8103_pmu_xfer, s, opcode, address, wr, rd, len);
 
-	writel(command | FIELD_PREP(SPMI_CMD_USID, T8103_PMU_USID) | (u32)address << 16 |
-	       SPMI_CMD_ACTIVE, s->spmi + SPMI_CMD);
-	writel(val, s->spmi + SPMI_CMD);
+	if (!s || !s->spmi || !len || len > 8 || (!wr == !rd))
+		return -EINVAL;
+	if (opcode != (wr ? T8103_SPMI_EXT_WRITEL : T8103_SPMI_EXT_READL))
+		return -EINVAL;
 
-	if (readl_poll_timeout_atomic(s->spmi + SPMI_STATUS, status,
-				      !(status & SPMI_STATUS_RX_EMPTY), 1, 1000)) {
+	command = opcode | (len - 1);
+	enable = t8103_spmi_readl(s->spmi, T8103_SPMI_NOTIFY_ENABLE);
+	t8103_spmi_writel(s->spmi, T8103_SPMI_NOTIFY_ENABLE, enable & ~SPMI_NOTIFY_REPLY);
+	for (i = 0; i < SPMI_DRAIN_MAX &&
+	     !(t8103_spmi_readl(s->spmi, SPMI_STATUS) & SPMI_STATUS_RX_EMPTY); i++)
+		t8103_spmi_readl(s->spmi, SPMI_REPLY);
+
+	t8103_spmi_writel(s->spmi, SPMI_CMD,
+			  command | FIELD_PREP(SPMI_CMD_USID, T8103_PMU_USID) |
+			  (u32)address << 16 | SPMI_CMD_ACTIVE);
+	for (i = 0; wr && i < len; i += 4) {
+		data = 0;
+		for (n = 0; n < min(4U, len - i); n++)
+			data |= (u32)wr[i + n] << (8 * n);
+		t8103_spmi_writel(s->spmi, SPMI_CMD, data);
+	}
+
+	if (read_poll_timeout_atomic(t8103_spmi_readl, status,
+				     !(status & SPMI_STATUS_RX_EMPTY), 1, 1000, false,
+				     s->spmi, SPMI_STATUS)) {
 		ret = -ETIMEDOUT;
 		goto out;
 	}
-	reply = readl(s->spmi + SPMI_REPLY);
-	if ((reply & 0xff) != command || ((reply >> 8) & 0x7f) != T8103_PMU_USID ||
-	    !(reply & SPMI_CMD_ACTIVE))
+	reply = t8103_spmi_readl(s->spmi, SPMI_REPLY);
+	if ((reply & 0xff) != command || ((reply >> 8) & 0x7f) != T8103_PMU_USID) {
+		ret = -EIO;
+		goto out;
+	}
+	if (wr && !(reply & SPMI_CMD_ACTIVE)) {
+		ret = -EIO;
+		goto out;
+	}
+	if (rd && (~(reply >> 16) & GENMASK(len - 1, 0))) {
+		ret = -EIO;
+		goto out;
+	}
+	for (i = 0; rd && i < len; i += 4) {
+		if (read_poll_timeout_atomic(t8103_spmi_readl, status,
+					     !(status & SPMI_STATUS_RX_EMPTY), 1, 1000, false,
+					     s->spmi, SPMI_STATUS)) {
+			ret = -ETIMEDOUT;
+			goto out;
+		}
+		data = t8103_spmi_readl(s->spmi, SPMI_REPLY);
+		for (n = 0; n < min(4U, len - i); n++)
+			rd[i + n] = data >> (8 * n);
+	}
+	if (!(t8103_spmi_readl(s->spmi, SPMI_STATUS) & SPMI_STATUS_RX_EMPTY))
 		ret = -EIO;
 out:
 	if (ret)
 		udelay(SPMI_POLL_US / 10);
-	for (i = 0; i < SPMI_DRAIN_MAX && !(readl(s->spmi + SPMI_STATUS) & SPMI_STATUS_RX_EMPTY);
-	     i++)
-		readl(s->spmi + SPMI_REPLY);
-	writel(1, s->spmi + T8103_SPMI_NOTIFY_ACK);
-	writel(enable, s->spmi + T8103_SPMI_NOTIFY_ENABLE);
+	for (i = 0; i < SPMI_DRAIN_MAX &&
+	     !(t8103_spmi_readl(s->spmi, SPMI_STATUS) & SPMI_STATUS_RX_EMPTY); i++)
+		t8103_spmi_readl(s->spmi, SPMI_REPLY);
+	t8103_spmi_writel(s->spmi, T8103_SPMI_NOTIFY_ACK, 1);
+	t8103_spmi_writel(s->spmi, T8103_SPMI_NOTIFY_ENABLE, enable);
 	return ret;
+}
+
+static int t8103_pmu_write(struct apple_sleep *s, u16 address, u8 val)
+{
+	return t8103_pmu_xfer(s, T8103_SPMI_EXT_WRITEL, address, &val, NULL, 1);
+}
+
+static bool t8103_rtc_alarm_armed(u8 control, u8 masked)
+{
+	return (control & T8103_RTC_CTL_ARMED) && !(masked & T8103_RTC_MASK_ALARM);
+}
+
+/*
+ * Restore Sera PMU RTC back to what rtc-apple-pmu left before sleep: mask,
+ * disarm, clear the dedicated W1C event register (0xd00c BIT(0)) and SPMI
+ * RTC vector, then write back the saved compare, mask, and control bytes.
+ */
+static int t8103_rtc_restore_regs(struct apple_sleep *s)
+{
+	u8 ctl_off = (s->rtc.ctl & ~T8103_RTC_CTL_ARMED) | T8103_RTC_CTL_MONITOR;
+	u8 mask_off = s->rtc.mask | T8103_RTC_MASK_ALARM;
+	int ret;
+
+	ret = t8103_pmu_write(s, T8103_RTC_MASK, mask_off);
+	if (!ret)
+		ret = t8103_pmu_write(s, T8103_RTC_CTL, ctl_off);
+	if (!ret)
+		ret = t8103_pmu_write(s, T8103_RTC_EVENT, T8103_RTC_EVENT_ALARM);
+	if (!ret && s->spmi)
+		t8103_spmi_writel(s->spmi, T8103_SPMI_VEC_ACK, T8103_SPMI_VEC_RTC);
+	if (!ret)
+		ret = t8103_pmu_xfer(s, T8103_SPMI_EXT_WRITEL, T8103_RTC_COMPARE,
+				     s->rtc.compare, NULL, sizeof(s->rtc.compare));
+	if (!ret)
+		ret = t8103_pmu_write(s, T8103_RTC_MASK, s->rtc.mask);
+	if (!ret)
+		ret = t8103_pmu_write(s, T8103_RTC_CTL, s->rtc.ctl);
+	return ret;
+}
+
+/*
+ * If apple_sleep_smc_late_notice() consumed an SMC notification past the last
+ * refusal (s->smc_event_taken), SMC.OutboxNotEmpty will not wake the SoC.
+ * Bring Sera's PMU RTC alarm forward (unless a user's future alarm is already
+ * due within SLEEP_RTC_SOON_SECS + SLEEP_RTC_NEAR_SECS with over a full second
+ * of headroom) so NUB.SPMI0Sw3IRQ wakes the SoC in 2-3 s. Runs print-free
+ * inside commit_regs before WFI.
+ */
+static void t8103_rtc_event_alarm(struct apple_sleep *s)
+{
+	struct t8103_sleep *t = &t8103_sleep;
+	u8 ticks[8] = {}, compare[4] = {}, control, masked, event;
+	u8 ctl_off, ctl_on, mask_off, mask_on;
+	bool due_ahead;
+	u64 at, now_ticks;
+	int ret;
+
+	s->rtc.read = false;
+	s->rtc.ours = false;
+	t->rtc_event_lost = false;
+	t->rtc_arm_ret = 0;
+	t->rtc_wake_used = false;
+	t->rtc_restore_ret = 0;
+	if (!s->smc_event_taken)
+		return;
+	if (!s->spmi) {
+		t->rtc_arm_ret = -ENODEV;
+		t->rtc_event_lost = true;
+		return;
+	}
+
+	at = __arch_counter_get_cntpct();
+	ret = t8103_pmu_xfer(s, T8103_SPMI_EXT_READL, T8103_RTC_CTL, NULL, &control, 1);
+	if (!ret)
+		ret = t8103_pmu_xfer(s, T8103_SPMI_EXT_READL, T8103_RTC_MASK, NULL, &masked, 1);
+	if (!ret)
+		ret = t8103_pmu_xfer(s, T8103_SPMI_EXT_READL, T8103_RTC_EVENT, NULL, &event, 1);
+	if (!ret)
+		ret = t8103_pmu_xfer(s, T8103_SPMI_EXT_READL, T8103_RTC_COMPARE, NULL,
+				     compare, sizeof(compare));
+	if (!ret)
+		ret = t8103_pmu_xfer(s, T8103_SPMI_EXT_READL, T8103_RTC_COUNTER, NULL, ticks, 6);
+	if (ret) {
+		t->rtc_arm_ret = ret;
+		t->rtc_event_lost = true;
+		return;
+	}
+
+	sleep_rtc_found(s, at, control, masked, compare, ticks);
+	s->timer_at = __arch_counter_get_cntpct();
+	now_ticks = s->rtc.ticks +
+		    div_u64((s->timer_at - s->rtc.at) << 16, arch_timer_get_cntfrq());
+	/*
+	 * An already-passed, already-fired, or <1 s-away alarm can lose its
+	 * SPMI edge to E12's T8103_SPMI_VEC_RTC ack or the post-E13 wake-latch
+	 * clears before WFI. Advance s->rtc.ticks to s->timer_at (matching
+	 * sleep_rtc_wake_soon()) and require over a full second of headroom
+	 * before trusting the existing alarm to wake the SoC on its own.
+	 */
+	due_ahead = t8103_rtc_alarm_armed(control, masked) &&
+		    !(event & T8103_RTC_EVENT_ALARM) &&
+		    (s32)(get_unaligned_le32(compare) - (u32)(now_ticks >> 16)) > 1;
+	sleep_rtc_wake_soon(s, s->timer_at, compare, &due_ahead);
+	if (!s->rtc.ours)
+		return;
+
+	ctl_off = (s->rtc.ctl & ~T8103_RTC_CTL_ARMED) | T8103_RTC_CTL_MONITOR;
+	ctl_on = s->rtc.ctl | T8103_RTC_CTL_ARMED | T8103_RTC_CTL_MONITOR;
+	mask_off = s->rtc.mask | T8103_RTC_MASK_ALARM;
+	mask_on = s->rtc.mask & ~T8103_RTC_MASK_ALARM;
+	ret = t8103_pmu_write(s, T8103_RTC_MASK, mask_off);
+	if (!ret)
+		ret = t8103_pmu_write(s, T8103_RTC_CTL, ctl_off);
+	if (!ret)
+		ret = t8103_pmu_write(s, T8103_RTC_EVENT, T8103_RTC_EVENT_ALARM);
+	if (!ret) {
+		t8103_spmi_writel(s->spmi, T8103_SPMI_VEC_ACK, T8103_SPMI_VEC_RTC);
+		ret = t8103_pmu_xfer(s, T8103_SPMI_EXT_WRITEL, T8103_RTC_COMPARE,
+				     compare, NULL, sizeof(compare));
+	}
+	if (!ret)
+		ret = t8103_pmu_write(s, T8103_RTC_MASK, mask_on);
+	if (!ret)
+		ret = t8103_pmu_write(s, T8103_RTC_CTL, ctl_on);
+	if (ret) {
+		/*
+		 * Keep s->rtc.ours set if rollback fails transiently so wake
+		 * retries restoring the user's saved Sera RTC registers.
+		 */
+		if (!t8103_rtc_restore_regs(s))
+			s->rtc.ours = false;
+		t->rtc_arm_ret = ret;
+		t->rtc_event_lost = true;
+		return;
+	}
+	t->rtc_wake_used = true;
+}
+
+/*
+ * Run in syscore wake with IRQs off before T8103_SPMI_VEC_ENABLE is restored,
+ * so Sera's event latch and SPMI vector 2 are cleared before local_irq_enable().
+ */
+static void t8103_rtc_wake_restore(struct apple_sleep *s)
+{
+	struct t8103_sleep *t = &t8103_sleep;
+
+	if (!s->rtc.ours)
+		return;
+	t->rtc_restore_ret = t8103_rtc_restore_regs(s);
+	if (!t->rtc_restore_ret)
+		s->rtc.ours = false;
+}
+
+/*
+ * At .pmu_wake (before devices resume): log any late-SMC-event RTC wake or arm
+ * failure recorded during commit/wake, and restore Sera RTC under the SPMI bus
+ * lock if syscore wake did not already restore it cleanly.
+ */
+static void t8103_pmu_wake(struct apple_sleep *s)
+{
+	struct t8103_sleep *t = &t8103_sleep;
+	int restore_ret;
+
+	if (t->rtc_event_lost) {
+		t->rtc_event_lost = false;
+		dev_err(s->dev,
+			"the PMU's alarm can't be armed to wake for the SMC's event (%d)\n",
+			t->rtc_arm_ret);
+	}
+	if (s->rtc.ours) {
+		bool locked, skip;
+
+		s->rtc.ours = false;
+		locked = sleep_pmu_lock(s, true, &skip);
+		t->rtc_restore_ret = t8103_rtc_restore_regs(s);
+		if (locked)
+			apple_spmi_fifo_unlock(s->pmu_bus);
+	}
+	if (t->rtc_wake_used) {
+		t->rtc_wake_used = false;
+		dev_info(s->dev,
+			 "an SMC event came in the sleep's last steps: the PMU's alarm was set to wake for it\n");
+	}
+	restore_ret = t->rtc_restore_ret;
+	t->rtc_restore_ret = 0;
+	if (restore_ret)
+		dev_warn(s->dev, "the RTC's alarm not put back after the wake: %d\n",
+			 restore_ret);
 }
 
 static bool t8103_sleep_cpu_valid(u64 mpidr)
@@ -952,7 +1231,7 @@ static void __iomem *t8103_ioremap(struct apple_sleep *s, phys_addr_t pa, size_t
 static int t8103_sleep_map_regs(struct apple_sleep *s)
 {
 	struct t8103_sleep *t = &t8103_sleep;
-	struct resource res;
+	struct resource res, spmi_res;
 	struct device_node *np;
 	int i, c, ret;
 
@@ -962,11 +1241,22 @@ static int t8103_sleep_map_regs(struct apple_sleep *s)
 	s->wake = t8103_map(s, "wake", T8103_WAKE_STATUS + 4 * T8103_WAKE_WORDS, &res);
 	s->cpu_start = t8103_map(s, "cpu-start", CPU_START_CLUSTER(1) + 4, &res);
 	s->wdt = t8103_map(s, "wdt", WDT_WD1_CTL + 4, &res);
-	s->spmi = t8103_map(s, "spmi", SPMI_NOTIFY_ACK + 4, &res);
+	s->spmi = t8103_map(s, "spmi", SPMI_NOTIFY_ACK + 4, &spmi_res);
 	if (IS_ERR(s->ps) || IS_ERR(s->ps_aon) || IS_ERR(s->clk_mux) || IS_ERR(s->wake) ||
 	    IS_ERR(s->cpu_start) || IS_ERR(s->wdt) || IS_ERR(s->spmi))
 		return dev_err_probe(s->dev, -EINVAL,
 				     "ps, ps-aon, clk-mux, wake, cpu-start, wdt and spmi must all be mapped\n");
+	for_each_compatible_node(np, NULL, "apple,t8103-spmi") {
+		struct platform_device *bus;
+
+		if (of_address_to_resource(np, 0, &res) || res.start != spmi_res.start)
+			continue;
+		bus = of_find_device_by_node(np);
+		if (bus && !devm_add_action_or_reset(s->dev, apple_sleep_put_device, &bus->dev))
+			s->pmu_bus = &bus->dev;
+		of_node_put(np);
+		break;
+	}
 	/*
 	 * The CPU complexes' blocks and the cores' external debug blocks, the memory controller
 	 * and cache, the AIC's per-CPU words, the memory clock's performance state, the
@@ -1135,6 +1425,12 @@ static int t8103_sleep_begin(struct apple_sleep *s)
 	t->gfx_wake_err = 0;
 	t->ans_wake_err = 0;
 	t->nco_forced = 0;
+	s->rtc.read = false;
+	s->rtc.ours = false;
+	t->rtc_event_lost = false;
+	t->rtc_wake_used = false;
+	t->rtc_arm_ret = 0;
+	t->rtc_restore_ret = 0;
 	t8103_save_ans_fabric(s, t);
 	memset(t->cluster_wake_ret, 0, sizeof(t->cluster_wake_ret));
 	return 0;
@@ -1236,6 +1532,35 @@ static void t8103_restore_apcie_gpio(struct apple_sleep *s, struct t8103_sleep *
 	}
 }
 
+static int t8103_ps_restore(void __iomem *reg, u32 saved)
+{
+	KUNIT_STATIC_STUB_REDIRECT(t8103_ps_restore, reg, saved);
+	return sleep_ps_restore(reg, saved);
+}
+
+static void t8103_restore_atc(struct apple_sleep *s, struct t8103_sleep *t)
+{
+	unsigned int i;
+
+	/*
+	 * Restore lowered ATC common/PCIe domains parents-first (atc0_common
+	 * before atc0_pcie, atc1_common before atc1_pcie) before
+	 * t8103_restore_aon() raises their child ps_atc0_usb / ps_atc1_usb
+	 * domains.
+	 */
+	for (i = T8103_COMMIT_OFF_ATC0_COMMON + 1;
+	     i > T8103_COMMIT_OFF_ATC1_PCIE; i--) {
+		unsigned int idx = i - 1;
+
+		if ((t->commit_lowered & BIT(idx)) &&
+		    FIELD_GET(PS_TARGET, t->commit_saved[idx]))
+			t8103_ps_restore(s->ps + t8103_commit_off[idx],
+					 t->commit_saved[idx]);
+	}
+	t->commit_lowered &= ~GENMASK(T8103_COMMIT_OFF_ATC0_COMMON,
+				      T8103_COMMIT_OFF_ATC1_PCIE);
+}
+
 static void t8103_restore_aon(struct apple_sleep *s, struct t8103_sleep *t)
 {
 	unsigned int i;
@@ -1250,9 +1575,16 @@ static void t8103_restore_aon(struct apple_sleep *s, struct t8103_sleep *t)
 		unsigned int idx = i - 1;
 
 		if (t->aon_lowered & BIT(idx))
-			sleep_ps_restore(s->ps_aon + t8103_aon_commit_off[idx], t->aon_saved[idx]);
+			t8103_ps_restore(s->ps_aon + t8103_aon_commit_off[idx],
+					 t->aon_saved[idx]);
 	}
 	t->aon_lowered = 0;
+}
+
+static void t8103_restore_atc_aon(struct apple_sleep *s, struct t8103_sleep *t)
+{
+	t8103_restore_atc(s, t);
+	t8103_restore_aon(s, t);
 }
 
 static void t8103_pre_smc_down(struct apple_sleep *s);
@@ -1631,6 +1963,35 @@ static void t8103_aic_ipi_restore(struct apple_sleep *s)
 	}
 }
 
+static void t8103_acc_boot_save(struct t8103_sleep *t)
+{
+	unsigned int c, i;
+
+	t->acc_boot_saved = false;
+	for (c = 0; c < 2; c++) {
+		if (!t->acc[c])
+			continue;
+		for (i = 0; i < ARRAY_SIZE(t8103_acc_boot_regs); i++)
+			t->acc_boot[c][i] = readq(t->acc[c] + t8103_acc_boot_regs[i]);
+	}
+	t->acc_boot_saved = true;
+}
+
+static void t8103_acc_boot_restore(struct t8103_sleep *t)
+{
+	unsigned int c, i;
+
+	if (!t->acc_boot_saved)
+		return;
+	t->acc_boot_saved = false;
+	for (c = 0; c < 2; c++) {
+		if (!t->acc[c] || t->cluster_wake_ret[c])
+			continue;
+		for (i = 0; i < ARRAY_SIZE(t8103_acc_boot_regs); i++)
+			writeq(t->acc_boot[c][i], t->acc[c] + t8103_acc_boot_regs[i]);
+	}
+}
+
 /* The quiesce, irreversible: in the commit, interrupts off, the boot core alone */
 static void t8103_quiesce(struct apple_sleep *s)
 {
@@ -1641,6 +2002,7 @@ static void t8103_quiesce(struct apple_sleep *s)
 
 	t->quiesced = false;
 	t->quiesce_timeouts = 0;
+	t8103_acc_boot_save(t);
 	for (c = 0; c < 2; c++) {
 		t->acc_660[c] = readq(t->acc[c] + T8103_ACC_QUIESCE_660);
 		writeq(0, t->acc[c] + T8103_ACC_QUIESCE_660);
@@ -1699,6 +2061,7 @@ static void t8103_unquiesce(struct apple_sleep *s)
 	if (!t->quiesced)
 		return;
 	t->quiesced = false;
+	t8103_acc_boot_restore(t);
 	for (c = 0; c < 2; c++) {
 		void __iomem *reg = t->acc[c] + T8103_ACC_DVFS;
 		u64 q;
@@ -2024,8 +2387,9 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 	writel(1, s->spmi + T8103_SPMI_WAKE_ACK);
 	writel(1, t->spmi1 + T8103_SPMI_WAKE_EN);
 	writel(1, t->spmi1 + T8103_SPMI_WAKE_ACK);
-	/* E13: the PMU told the AP sleeps */
+	/* E13: the PMU told the AP sleeps, and armed to wake if an SMC event was read */
 	t8103_pmu_write(s, T8103_PMU_BOOT_STAGE, T8103_PMU_STAGE_SLEEP);
+	t8103_rtc_event_alarm(s);
 	writel(1, s->spmi + T8103_SPMI_WAKE_ACK);
 	writel(1, t->spmi1 + T8103_SPMI_WAKE_ACK);
 	for (i = 0; i < T8103_WAKE_WORDS; i++) {
@@ -2148,6 +2512,7 @@ static void t8103_sleep_wake(struct apple_sleep *s)
 		v = readl(s->ps + T8103_SEP_PS);
 		writel((v & ~0x0f000700U) | (0xfU << 24) | BIT(9), s->ps + T8103_SEP_PS);
 	}
+	t8103_rtc_wake_restore(s);
 	writel(t->spmi_vec, s->spmi + T8103_SPMI_VEC_ENABLE);
 	writel(t->spmi0_vec1, s->spmi + T8103_SPMI0_VEC1_ENABLE);
 	writel(T8103_SPMI0_VEC1_BAT, s->spmi + T8103_SPMI0_VEC1_ACK);
@@ -2183,9 +2548,9 @@ static void t8103_sleep_wake(struct apple_sleep *s)
 				gc->wake_err = gfx_ret;
 		}
 	}
-	t->commit_lowered = 0;
 	t8103_restore_ans_fabric(s, t);
-	t8103_restore_aon(s, t);
+	t8103_restore_atc_aon(s, t);
+	t->commit_lowered = 0;
 	/*
 	 * The sleep reset every AP pin with the gpio domain, and the pin controller's driver
 	 * puts back only the ones it configured: all of them back now, before any device
@@ -2284,6 +2649,7 @@ static const struct apple_sleep_ops t8103_sleep_ops = {
 	.undo_regs = t8103_sleep_undo_regs,
 	.commit_regs = t8103_sleep_commit_regs,
 	.wake = t8103_sleep_wake,
+	.pmu_wake = t8103_pmu_wake,
 	.finish = t8103_sleep_finish,
 	.cpu_prepare = t8103_sleep_cpu_prepare,
 	.cpu_restore = t8103_sleep_cpu_restore,

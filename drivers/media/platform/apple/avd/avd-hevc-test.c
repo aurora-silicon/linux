@@ -10,6 +10,7 @@
 #include <media/videobuf2-core.h>
 
 #include "avd.h"
+#include "avd-inst.h"
 
 /* 64x64 luma samples in 16x16 CTBs: 4x4 CTBs. */
 static void avd_hevc_test_sps(struct v4l2_ctrl_hevc_sps *sps)
@@ -750,6 +751,159 @@ static void avd_hevc_preamble_error_completes_request_test(struct kunit *test)
 	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
 }
 
+static void avd_hevc_dblk_inst_test(struct kunit *test)
+{
+	struct v4l2_ctrl_hevc_sps sps = {};
+	struct v4l2_ctrl_hevc_pps pps = {};
+	struct v4l2_ctrl_hevc_slice_params sl = {};
+	u32 inst;
+
+	/*
+	 * Default H.265 deblocking is enabled whenever slice deblocking is not
+	 * disabled, even with SAO, strong intra smoothing, and PPS deblocking
+	 * control flags all clear.
+	 */
+	inst = avd_hevc_dblk_inst(&sps, &pps, &sl);
+	KUNIT_EXPECT_EQ(test, inst & GENMASK(31, 20), (u32)AVD_OP_DBLK);
+	KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_EN(1), 0U);
+	KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_TILES_EN(1), 0U);
+	KUNIT_EXPECT_EQ(test, inst & AVD_OP_DBLK_FLAG_FULL_EN(1), 0U);
+	KUNIT_EXPECT_EQ(test, inst & AVD_OP_DBLK_FLAG_SAO_LUMA(1), 0U);
+	KUNIT_EXPECT_EQ(test, inst & AVD_OP_DBLK_FLAG_SAO_CHROMA(1), 0U);
+	KUNIT_EXPECT_EQ(test, inst & AVD_OP_DBLK_FLAG_PCM_EN(1), 0U);
+
+	/*
+	 * Negative beta/tc offsets must stay inside 4-bit fields [15:12] and
+	 * [11:8] and never bleed into BIT(16) (AVD_OP_DBLK_FLAG_EN) when a
+	 * slice disables deblocking.
+	 */
+	sl.flags = V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_DEBLOCKING_FILTER_DISABLED;
+	for (s8 off = -6; off <= 6; off++) {
+		sl.slice_beta_offset_div2 = off;
+		sl.slice_tc_offset_div2 = off;
+		inst = avd_hevc_dblk_inst(&sps, &pps, &sl);
+		KUNIT_EXPECT_EQ_MSG(test, inst & AVD_OP_DBLK_FLAG_EN(1), 0U,
+				    "disabled dblk beta=%d", off);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 8) & 0xf, (u32)(off & 0xf),
+				    "disabled dblk tc=%d", off);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 12) & 0xf, (u32)(off & 0xf),
+				    "disabled dblk beta=%d", off);
+	}
+
+	/* Enabled slice with full [-6, +6] offsets and auxiliary flags. */
+	sps.flags = V4L2_HEVC_SPS_FLAG_PCM_ENABLED;
+	pps.flags = V4L2_HEVC_PPS_FLAG_TILES_ENABLED;
+	sl.flags = V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA |
+		   V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_CHROMA |
+		   V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED;
+	for (s8 off = -6; off <= 6; off++) {
+		sl.slice_beta_offset_div2 = off;
+		sl.slice_tc_offset_div2 = -off;
+		inst = avd_hevc_dblk_inst(&sps, &pps, &sl);
+		KUNIT_EXPECT_NE_MSG(test, inst & AVD_OP_DBLK_FLAG_EN(1), 0U,
+				    "enabled dblk beta=%d", off);
+		KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_FULL_EN(1), 0U);
+		KUNIT_EXPECT_EQ(test, inst & AVD_OP_DBLK_FLAG_TILES_EN(1), 0U);
+		KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_SAO_LUMA(1), 0U);
+		KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_SAO_CHROMA(1), 0U);
+		KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_PCM_EN(1), 0U);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 8) & 0xf,
+				    (u32)((-off) & 0xf), "tc=%d", -off);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 12) & 0xf,
+				    (u32)(off & 0xf), "beta=%d", off);
+	}
+}
+
+static void avd_hevc_monochrome_done_test(struct kunit *test)
+{
+	size_t grey_offset = 0;
+	bool grey_10bit = true, busy = true, mono = true;
+
+	/* 8-bit 4:0:0 DONE schedules neutral NV12 chroma fill and clears bank. */
+	KUNIT_ASSERT_EQ(test,
+			avd_hevc_kunit_monochrome_done(true,
+						       AVD_IMG_FMT_420_8BIT,
+						       192, 128,
+						       VB2_BUF_STATE_DONE,
+						       &grey_offset,
+						       &grey_10bit,
+						       &busy, &mono),
+			0);
+	KUNIT_EXPECT_EQ(test, grey_offset, (size_t)192 * 128);
+	KUNIT_EXPECT_FALSE(test, grey_10bit);
+	KUNIT_EXPECT_FALSE(test, busy);
+	KUNIT_EXPECT_FALSE(test, mono);
+
+	/* 10-bit 4:0:0 DONE schedules neutral P010 chroma fill. */
+	KUNIT_ASSERT_EQ(test,
+			avd_hevc_kunit_monochrome_done(true,
+						       AVD_IMG_FMT_420_10BIT,
+						       384, 128,
+						       VB2_BUF_STATE_DONE,
+						       &grey_offset,
+						       &grey_10bit,
+						       &busy, &mono),
+			0);
+	KUNIT_EXPECT_EQ(test, grey_offset, (size_t)384 * 128);
+	KUNIT_EXPECT_TRUE(test, grey_10bit);
+	KUNIT_EXPECT_FALSE(test, busy);
+	KUNIT_EXPECT_FALSE(test, mono);
+
+	/* Failed 4:0:0 picture must clear pre-seeded grey chroma state. */
+	grey_offset = (size_t)384 * 128;
+	grey_10bit = true;
+	KUNIT_ASSERT_EQ(test,
+			avd_hevc_kunit_monochrome_done(true,
+						       AVD_IMG_FMT_420_10BIT,
+						       384, 128,
+						       VB2_BUF_STATE_ERROR,
+						       &grey_offset,
+						       &grey_10bit,
+						       &busy, &mono),
+			0);
+	KUNIT_EXPECT_EQ(test, grey_offset, (size_t)0);
+	KUNIT_EXPECT_FALSE(test, grey_10bit);
+	KUNIT_EXPECT_FALSE(test, busy);
+	KUNIT_EXPECT_FALSE(test, mono);
+
+	/*
+	 * Non-monochrome 4:2:0 DONE on a held CAPTURE buffer must clear stale
+	 * grey chroma fill state left by a prior 4:0:0 slice.
+	 */
+	grey_offset = (size_t)384 * 128;
+	grey_10bit = true;
+	KUNIT_ASSERT_EQ(test,
+			avd_hevc_kunit_monochrome_done(false,
+						       AVD_IMG_FMT_420_8BIT,
+						       192, 128,
+						       VB2_BUF_STATE_DONE,
+						       &grey_offset,
+						       &grey_10bit,
+						       &busy, &mono),
+			0);
+	KUNIT_EXPECT_EQ(test, grey_offset, (size_t)0);
+	KUNIT_EXPECT_FALSE(test, grey_10bit);
+	KUNIT_EXPECT_FALSE(test, busy);
+	KUNIT_EXPECT_FALSE(test, mono);
+
+	/* Non-monochrome 4:2:0 ERROR must also clear pre-seeded grey state. */
+	grey_offset = (size_t)192 * 128;
+	grey_10bit = true;
+	KUNIT_ASSERT_EQ(test,
+			avd_hevc_kunit_monochrome_done(false,
+						       AVD_IMG_FMT_420_8BIT,
+						       192, 128,
+						       VB2_BUF_STATE_ERROR,
+						       &grey_offset,
+						       &grey_10bit,
+						       &busy, &mono),
+			0);
+	KUNIT_EXPECT_EQ(test, grey_offset, (size_t)0);
+	KUNIT_EXPECT_FALSE(test, grey_10bit);
+	KUNIT_EXPECT_FALSE(test, busy);
+	KUNIT_EXPECT_FALSE(test, mono);
+}
+
 static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE_PARAM(avd_hevc_geometry_test, avd_hevc_geometry_gen_params),
 	KUNIT_CASE(avd_hevc_sps_fmt_init_test),
@@ -765,6 +919,8 @@ static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE_PARAM(avd_hevc_tile_slices_test,
 			 avd_hevc_tile_slices_gen_params),
 	KUNIT_CASE(avd_hevc_preamble_error_completes_request_test),
+	KUNIT_CASE(avd_hevc_dblk_inst_test),
+	KUNIT_CASE(avd_hevc_monochrome_done_test),
 	{}
 };
 

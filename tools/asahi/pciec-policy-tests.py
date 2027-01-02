@@ -110,11 +110,16 @@ int main(void)
     struct device_node dart = { .tunables = true };
     const char *intr2axi[] = { "apple,t8112-pciec", "apple,t6000-pciec",
                               "apple,t8142-pciec" };
+    struct device_node internal = { .compat = { "apple,t8103-pcie", "apple,pcie" } };
+
+    /* An internal host stays with the driver that probes asynchronously. */
+    assert(of_match_node(apple_pcie_of_match, &internal));
+    assert(!of_match_node(apple_pcie_tunnel_of_match, &internal));
     for (unsigned int i = 0; i < 3; i++) {
         /* M2 must win over its T8103 fallback, without a board allowlist. */
         struct device_node host = { .compat = { intr2axi[i], i < 2 ? "apple,t8103-pciec" : NULL },
                                    .status = -1, .dart = &dart };
-        const struct of_device_id *id = of_match_node(apple_pcie_of_match, &host);
+        const struct of_device_id *id = of_match_node(apple_pcie_tunnel_of_match, &host);
         assert(id && ((const struct hw_info *)id->data)->tunnel_intr2axi);
         expect(&host, false, false);  /* No implicit cold reset. */
         host.kernel_init = true;
@@ -881,10 +886,11 @@ static inline void dev_warn(struct device *dev, const char *fmt, ...)
 /* PRODUCTION */
 static const struct hw_info *match_compat(const char *compat)
 {
-    for (const struct of_device_id *id = apple_pcie_of_match;
-         id->compatible; id++)
-        if (!strcmp(id->compatible, compat))
-            return id->data;
+    const struct of_device_id *tables[] = { apple_pcie_of_match, apple_pcie_tunnel_of_match };
+    for (unsigned int i = 0; i < 2; i++)
+        for (const struct of_device_id *id = tables[i]; id->compatible; id++)
+            if (!strcmp(id->compatible, compat))
+                return id->data;
     return NULL;
 }
 static void reset_host(struct device *dev, struct apple_pcie *pcie,
@@ -2653,21 +2659,9 @@ T8122_SLEEP_FIXTURE = r'''
 #include <string.h>
 struct apple_dpin_policy { int unused; };
 static const struct apple_dpin_policy apple_dpin_m1, apple_dpin_m2,
-    apple_dpin_m3 __attribute__((unused));
-struct apple_cio_hw {
-    bool sleep_removes_domains;
-    bool restart_on_wake;
-    bool phy_shared_with_dwc3;
-    bool strict_power_cycle;
-    bool mxwrap;
-    bool lstx_explicit;
-    bool strict_fw_ready;
-    bool psd_power_cycle;
-    bool stop_at_reboot;
-    bool sleep_router_on_stop;
-    bool sleep_displays_first;
-    const struct apple_dpin_policy *dp;
-};
+    apple_dpin_m3 __attribute__((unused)), apple_dpin_m4 __attribute__((unused)),
+    apple_dpin_disabled __attribute__((unused));
+/* PRODUCTION_HW_TYPE */
 struct notifier_block { int (*notifier_call)(void); int priority; };
 struct apple_cio { const struct apple_cio_hw *hw; struct notifier_block pm_notifier; };
 struct dwc3_apple { struct notifier_block pm_nb; };
@@ -2792,6 +2786,27 @@ int main(void)
 '''
 
 
+def type7_dp_without_host_tmu(acio):
+    """Type 7 routers that hand DP tunnels to a display, but not their TMU to firmware."""
+    routers = re.findall(r'^(?:static )?const struct apple_cio_hw (apple_cio_\w+_hw)'
+                         r' = \{(.*?)\n\};', acio, re.M | re.S)
+    type7_dp = {name: body for name, body in routers
+                if '.type7 = true,' in body and '&apple_dpin_disabled' not in body}
+    assert 'apple_cio_t8142_hw' in type7_dp
+    return [name for name, body in type7_dp.items() if '.host_tmu = true,' not in body]
+
+
+def test_type7_dp_host_tmu(acio):
+    assert not type7_dp_without_host_tmu(acio)
+    start = acio.index('static const struct apple_cio_hw apple_cio_t8142_hw = {')
+    end = acio.index('\n};', start)
+    router = acio[start:end]
+    assert router.count('\t.host_tmu = true,\n') == 1
+    old = acio[:start] + router.replace('\t.host_tmu = true,\n', '') + acio[end:]
+    assert type7_dp_without_host_tmu(old) == ['apple_cio_t8142_hw']
+    print('PASS: Type 7 routers with DP tunnels leave the host TMU to firmware')
+
+
 def test_shared_phy_cio_sleep(out, acio, soc):
     dwc = (ROOT / 'drivers/usb/dwc3/dwc3-apple.c').read_text()
     hw_sym = f'apple_cio_{soc}_hw'
@@ -2813,8 +2828,11 @@ def test_shared_phy_cio_sleep(out, acio, soc):
                    if c in (compat, 'apple,t6020-usb4-acio', 'apple,t8103-usb4-acio')]
     assert len(match_lines) == 3, match_lines
     code = T8122_SLEEP_FIXTURE.replace('t8122', soc).replace('T8122', soc.upper())
-    # T8122 routers take the M3 DP IN policy (same ATC generation as T6030); T8112 keeps M1.
-    code = code.replace('SOC_DP', {'t8122': 'm3', 't8112': 'm1'}[soc])
+    dp = {'t8112': 'm1', 't8122': 'm3', 't8142': 'm4'}[soc]
+    code = code.replace('SOC_DP', dp)
+    cio_h = (ROOT / 'drivers/thunderbolt/apple-cio.h').read_text()
+    hw_type = re.search(r'^struct apple_cio_hw \{.*?\n\};', cio_h, re.M | re.S)
+    code = code.replace('/* PRODUCTION_HW_TYPE */', hw_type.group())
     code = code.replace('/* PRODUCTION_HW */', '\n'.join(hw_defs))
     code = code.replace('/* MATCH_ENTRIES */', '\n'.join(match_lines))
     code = code.replace('/* PRODUCTION_FN */',
@@ -2827,24 +2845,20 @@ def test_shared_phy_cio_sleep(out, acio, soc):
         'ret = register_pm_notifier(&appledwc->pm_nb);'))
     muts = {
         f'{soc}-drop-match': (f'    {{ "{compat}", &{hw_sym} }},', ''),
-        f'{soc}-drop-sleep-removes-domains': (
-            f'static const struct apple_cio_hw {hw_sym} = {{\n'
-            '\t.sleep_removes_domains = true,\n',
-            f'static const struct apple_cio_hw {hw_sym} = {{\n'),
         't6020-drop-sleep-removes-domains': (
             'static const struct apple_cio_hw apple_cio_t6020_hw = {\n'
             '\t.sleep_removes_domains = true,\n',
             'static const struct apple_cio_hw apple_cio_t6020_hw = {\n'),
         't6020-drop-displays-first': ('\t.sleep_displays_first = true,\n', ''),
-        f'{soc}-drop-phy-shared': (
-            f'static const struct apple_cio_hw {hw_sym} = {{\n'
-            '\t.sleep_removes_domains = true,\n'
-            '\t.restart_on_wake = true,\n'
-            '\t.phy_shared_with_dwc3 = true,\n',
-            f'static const struct apple_cio_hw {hw_sym} = {{\n'
-            '\t.sleep_removes_domains = true,\n'
-            '\t.restart_on_wake = true,\n'),
     }
+    # T8142 has the sleep fields after the router startup controls.
+    router = hw_defs[1]
+    for name, old, new in (
+            ('drop-sleep-removes-domains', '.sleep_removes_domains = true,', ''),
+            ('drop-phy-shared', '.phy_shared_with_dwc3 = true,', ''),
+            ('disable-dpin', f'.dp = &apple_dpin_{dp},', '.dp = &apple_dpin_disabled,')):
+        assert router.count(old) == 1, name
+        muts[f'{soc}-{name}'] = (router, router.replace(old, new))
     if soc == 't8122':
         muts['t8103-drop-sleep-removes-domains'] = (
             'static const struct apple_cio_hw apple_cio_t8103_hw = {\n'
@@ -3815,8 +3829,9 @@ def main():
     defines = '\n'.join(re.findall(r'^#define (?:[^\n]*\\\n)*[^\n]*$', pci, re.M))
     info = re.search(r'^struct hw_info \{.*?\n\};\n', pci, re.M | re.S)[0]
     info += pci[pci.index('static const struct hw_info t8103_hw = {'):
-                pci.index('static const struct of_device_id apple_pcie_of_match[];')]
-    matches = re.search(r'static const struct of_device_id apple_pcie_of_match\[\] = \{.*?\n\};', pci, re.S)[0]
+                pci.index('static const struct of_device_id apple_pcie_tunnel_of_match[];')]
+    matches = '\n'.join(re.search(rf'static const struct of_device_id {table}\[\] = \{{.*?\n\}};', pci, re.S)[0]
+                        for table in ('apple_pcie_of_match', 'apple_pcie_tunnel_of_match'))
     production = '\n'.join((defines, info, matches,
                             function(pci, 'apple_pcie_tunnel_needs_cold_init'),
                             function(acio, 'apple_cio_pciec_eligible'),
@@ -4382,6 +4397,8 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
         test_pm_order(out, acio)
         test_shared_phy_cio_sleep(out, acio, 't8122')
         test_shared_phy_cio_sleep(out, acio, 't8112')
+        test_shared_phy_cio_sleep(out, acio, 't8142')
+        test_type7_dp_host_tmu(acio)
         test_cio_stop(out, acio)
         test_cio_tbt_switch_recheck(out, acio)
         test_cio_link_retry(out, acio)

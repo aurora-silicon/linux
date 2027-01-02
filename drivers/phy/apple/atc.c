@@ -3791,7 +3791,7 @@ static bool apple_atc_tunnel_t8122_clock(struct apple_atcphy *atcphy)
 static int apple_atc_tunnel_pclk(struct apple_atcphy *atcphy, unsigned int source,
 				 unsigned int dpin)
 {
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132)
+	if (atcphy->hw->dcpext_tunnel_clocks)
 		return apple_dp_tunnel_t8132_pclk(source, dpin);
 	return apple_dp_tunnel_t6030_pclk(source, dpin);
 }
@@ -5904,13 +5904,13 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 	    atcphy->tunnel_dpin_rate[dpin] == rate && atcphy->tunnel_rate)
 		return 0;
 	/*
-	 * The DP IN 1 stream of a T8132 PHY only shows with both pixel clocks
+	 * The second stream on a shared-rate PHY needs both pixel clocks
 	 * at its own rate: refuse a stream at another rate than the one
 	 * running. A valid rate change replaces the caller's old link, even
 	 * if the new rate cannot run yet. Otherwise two links falling back
 	 * together each pin the other at their old rate indefinitely.
 	 */
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132) {
+	if (atcphy->hw->dcpext_tunnel_clocks) {
 		u8 other = atcphy->tunnel_users & BIT(1 - dpin) ?
 			   atcphy->tunnel_dpin_rate[1 - dpin] : 0;
 
@@ -5951,8 +5951,8 @@ int apple_atc_dp_tunnel_rate(struct phy *phy, unsigned int dpin, u8 rate)
 		return -EINVAL;
 	atcphy = phy_get_drvdata(phy);
 	/*
-	 * Keep each supported SoC on its qualified clock sequence. Source 0
-	 * is no T8132 source, so this refuses there: T8132 callers name theirs.
+	 * Keep each supported SoC on its qualified clock sequence. Callers on
+	 * PHYs with external DCP clocks must name their source explicitly.
 	 */
 	if (apple_atc_tunnel_t8122_clock(atcphy))
 		return apple_atc_dp_tunnel_rate_source(phy, 0, dpin, rate);
@@ -6105,6 +6105,22 @@ static void atcphy_cio_pds_off(struct apple_atcphy *atcphy)
 
 	for (unsigned int i = pds->num_pds; i > 0; i--)
 		pm_runtime_put_sync(pds->pd_devs[i - 1]);
+}
+
+/*
+ * A DCP whose firmware runs through a sleep keeps driving the DP PHY, and has put
+ * the PHY on the wakeup path (dcp_sleep_hold_phys()). That keeps a power domain on
+ * that hangs on the PHY's device itself. These hang on devices of their own, which
+ * nothing else marks.
+ */
+static void atcphy_cio_pds_hold_awake(struct apple_atcphy *atcphy)
+{
+	struct dev_pm_domain_list *pds = atcphy->cio_pds;
+
+	if (!pds || !device_awake_path(atcphy->dev))
+		return;
+	for (unsigned int i = 0; i < pds->num_pds; i++)
+		device_set_awake_path(pds->pd_devs[i]);
 }
 
 /* The power and reset block as its power-up leaves it, with its domains on */
@@ -10308,6 +10324,7 @@ static int atcphy_suspend(struct device *dev)
 {
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
 
+	atcphy_cio_pds_hold_awake(atcphy);
 	if (atcphy->hw->gen != ATCPHY_GENERATION_T8132 || !atcphy->t8132_ss) {
 		guard(mutex)(&atcphy->lock);
 		atcphy->pd_hold_sleep = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
@@ -10685,6 +10702,7 @@ static const struct atcphy_hw atcphy_hw_t6030 = {
 
 static const struct atcphy_hw atcphy_hw_t8132 = {
 	.gen = ATCPHY_GENERATION_T8132,
+	.dcpext_tunnel_clocks = true,
 	.usb2_only = true,
 	.no_ss_device = true,
 	.usb2phy_sig_host = USB2PHY_SIG_HOST_T8132,
@@ -10711,6 +10729,8 @@ static const struct atcphy_hw atcphy_hw_t8140 = {
 static const struct atcphy_hw atcphy_hw_t8142 = {
 	.configure_post_tunable = atcphy_configure_post_tunable_all_modes,
 	.gen = ATCPHY_GENERATION_T8122,
+	.dcpext_tunnel_clocks = true,
+	.no_ss_device = true,
 	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
 	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
 	.pipe_mux_clk = PIPEHANDLER_MUX_CTRL_CLK_T8142,

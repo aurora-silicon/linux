@@ -25,14 +25,24 @@
 #define AVE_NAME		"apple-ave"
 
 /*
- * Frame size limits and input stride alignment: 320x240 up to 4096x4096,
- * bounded by each codec's sample-area limit so landscape and portrait 4K
- * (4096x2304, 2160x3840) are both accepted.
+ * Frame size limits and input stride alignment: 320x240 up to 4096x4096
+ * (bounded by each codec's sample-area limit so landscape and portrait 4K
+ * are both accepted), and up to 8192x4352 (HEVC Level 6.2) on variants with
+ * hevc_8k enabled while H.264 stays clamped to 4096x4096.
  */
 #define AVE_MIN_W		320
 #define AVE_MIN_H		240
 #define AVE_MAX_W		4096
 #define AVE_MAX_H		4096
+#define AVE_HEVC_8K_MAX_W	8192
+#define AVE_HEVC_8K_MAX_H	4352
+/*
+ * The widest line a client may pad to, in samples: twice a 4096 wide frame
+ * and exactly an 8K one. Room to double an 8K line too would let the eight
+ * OUTPUT buffers every stream gets map 3 GiB of the 4 GiB DART window.
+ */
+#define AVE_MAX_LINE		(2 * AVE_MAX_W)
+static_assert(AVE_MAX_LINE >= AVE_HEVC_8K_MAX_W);
 #define AVE_STEP		16
 #define AVE_STRIDE_ALIGN	64
 #define AVE_DEFAULT_W		1920
@@ -45,7 +55,8 @@
  * AVE_MAX_QUEUE_BUFS (16) OUTPUT frames for both 8-bit NV12 (16 MiB slots,
  * 256 MiB total) and 10-bit P010 (32 MiB slots, 512 MiB total) at 3840x2160
  * and 4096x2304, keeping headroom above AVE_MAX_SLOTS + 1 (8) for
- * VIDIOC_CREATE_BUFS.
+ * VIDIOC_CREATE_BUFS. Every stream gets those eight, also where they take
+ * more: 10-bit 8192x4352 is the most, 1 GiB as P010 and 1.5 GiB as P010M.
  */
 #define AVE_OUTPUT_BUDGET	(512 * SZ_1M)
 #define AVE_CAPTURE_BUDGET	(128 * SZ_1M)
@@ -118,21 +129,37 @@ static bool ave_raw_fmt_ok(const struct ave_dev *ave, u32 coded, u32 fourcc)
 }
 
 /*
- * HEVC Main tier levels 5 to 5.2 allow at most 8,912,896 luma samples, and
- * H.264 Level 5.2 allows at most 36,864 macroblocks (9,437,184 luma samples).
+ * HEVC Main tier levels 5 to 5.2 allow at most 8,912,896 luma samples,
+ * levels 6 to 6.2 allow at most 35,651,584 luma samples (on hevc_8k variants),
+ * and H.264 Level 5.2 allows at most 36,864 macroblocks (9,437,184 samples).
  */
 #define AVE_HEVC_MAX_SAMPLES	8912896
+#define AVE_HEVC_L6_MAX_SAMPLES	35651584
 #define AVE_H264_MAX_SAMPLES	(36864U * 256U)
 
-/* @coded is the coded format the size is for: cap the picture area. */
-static void ave_clamp_size(u32 coded, u32 *w, u32 *h)
+static u32 ave_max_w(const struct ave_dev *ave, u32 coded)
 {
-	u32 max_samples = coded == V4L2_PIX_FMT_HEVC ? AVE_HEVC_MAX_SAMPLES :
-						       AVE_H264_MAX_SAMPLES;
+	return (coded == V4L2_PIX_FMT_HEVC && ave_hevc_8k_supported(ave)) ?
+		AVE_HEVC_8K_MAX_W : AVE_MAX_W;
+}
+
+static u32 ave_max_h(const struct ave_dev *ave, u32 coded)
+{
+	return (coded == V4L2_PIX_FMT_HEVC && ave_hevc_8k_supported(ave)) ?
+		AVE_HEVC_8K_MAX_H : AVE_MAX_H;
+}
+
+/* @coded is the coded format the size is for: cap the picture area. */
+static void ave_clamp_size(const struct ave_dev *ave, u32 coded, u32 *w, u32 *h)
+{
+	bool hevc_8k = coded == V4L2_PIX_FMT_HEVC && ave_hevc_8k_supported(ave);
+	u32 max_samples = coded == V4L2_PIX_FMT_HEVC ?
+		(hevc_8k ? AVE_HEVC_L6_MAX_SAMPLES : AVE_HEVC_MAX_SAMPLES) :
+		AVE_H264_MAX_SAMPLES;
 	u32 cw;
 
-	*w = ALIGN(clamp_t(u32, *w, AVE_MIN_W, AVE_MAX_W), 2);
-	*h = ALIGN(clamp_t(u32, *h, AVE_MIN_H, AVE_MAX_H), 2);
+	*w = ALIGN(clamp_t(u32, *w, AVE_MIN_W, ave_max_w(ave, coded)), 2);
+	*h = ALIGN(clamp_t(u32, *h, AVE_MIN_H, ave_max_h(ave, coded)), 2);
 	cw = ALIGN(*w, 16);
 	if ((u64)cw * ALIGN(*h, 16) > max_samples)
 		*h = rounddown(max_samples / cw, 16);
@@ -153,16 +180,16 @@ static void ave_fill_raw(const struct ave_dev *ave,
 	if (!ave_raw_fmt_ok(ave, coded, f->pixelformat))
 		f->pixelformat = V4L2_PIX_FMT_NV12;
 	bytes = ave_fmt_is_10bit(f->pixelformat) ? 2 : 1;
-	ave_clamp_size(coded, &f->width, &f->height);
+	ave_clamp_size(ave, coded, &f->width, &f->height);
 	/* Keep a client's stride, within reason, rounded to 64 bytes. */
 	y_stride = ALIGN(clamp_t(u32, f->plane_fmt[0].bytesperline, f->width * bytes,
-				 2 * AVE_MAX_W * bytes),
+				 AVE_MAX_LINE * bytes),
 			 AVE_STRIDE_ALIGN);
 	height = ALIGN(f->height, AVE_STEP);
 	if (ave_fmt_is_mplane(f->pixelformat)) {
 		uv_stride = f->plane_fmt[1].bytesperline ?
 			    ALIGN(clamp_t(u32, f->plane_fmt[1].bytesperline,
-					  f->width * bytes, 2 * AVE_MAX_W * bytes),
+					  f->width * bytes, AVE_MAX_LINE * bytes),
 				  AVE_STRIDE_ALIGN) :
 			    y_stride;
 		f->num_planes = 2;
@@ -182,18 +209,25 @@ static void ave_fill_raw(const struct ave_dev *ave,
 	memset(f->reserved, 0, sizeof(f->reserved));
 }
 
-static void ave_fill_coded(struct v4l2_pix_format_mplane *f)
+static void ave_fill_coded(const struct ave_dev *ave,
+			   struct v4l2_pix_format_mplane *f)
 {
-	u32 min;
+	u32 min, max;
+	bool hevc;
 
 	if (!ave_fmt_listed(ave_coded_fmts, ARRAY_SIZE(ave_coded_fmts), f->pixelformat))
 		f->pixelformat = ave_coded_fmts[0];
-	ave_clamp_size(f->pixelformat, &f->width, &f->height);
+	hevc = f->pixelformat == V4L2_PIX_FMT_HEVC;
+	ave_clamp_size(ave, f->pixelformat, &f->width, &f->height);
 	/* The firmware's coded-data capacity plus parameter sets and headers. */
 	min = ALIGN(3 * ALIGN(f->width, 32) * ALIGN(f->height, 16) / 2, SZ_16K) + SZ_64K;
+	/* A client may ask for room for the largest frame any session here can give. */
+	max = ave_coded_cap(hevc ? AVE_CODEC_HEVC : AVE_CODEC_H264, f->width, f->height,
+			    hevc && ave_main10_supported(ave), true) + SZ_64K;
+	max = max3(min, max, (u32)SZ_32M);
 	f->num_planes = 1;
 	f->plane_fmt[0].bytesperline = 0;
-	f->plane_fmt[0].sizeimage = clamp_t(u32, f->plane_fmt[0].sizeimage, min, SZ_32M);
+	f->plane_fmt[0].sizeimage = clamp_t(u32, f->plane_fmt[0].sizeimage, min, max);
 	f->field = V4L2_FIELD_NONE;
 	memset(f->plane_fmt[0].reserved, 0, sizeof(f->plane_fmt[0].reserved));
 	memset(f->reserved, 0, sizeof(f->reserved));
@@ -222,7 +256,7 @@ static void ave_reset_fmts(struct ave_ctx *ctx)
 							     V4L2_PIX_FMT_H264;
 	dst->width = AVE_DEFAULT_W;
 	dst->height = AVE_DEFAULT_H;
-	ave_fill_coded(dst);
+	ave_fill_coded(ctx->ave, dst);
 
 	memset(src, 0, sizeof(*src));
 	src->width = dst->width;
@@ -276,14 +310,19 @@ static int ave_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc *
 static int ave_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *fs)
 {
 	struct ave_ctx *ctx = ave_file_to_ctx(file);
+	bool coded_fmt = ave_fmt_listed(ave_coded_fmts, ARRAY_SIZE(ave_coded_fmts),
+					fs->pixel_format);
+	u32 coded;
 
 	if (fs->index ||
-	    (!ave_fmt_listed(ave_coded_fmts, ARRAY_SIZE(ave_coded_fmts), fs->pixel_format) &&
+	    (!coded_fmt &&
 	     !ave_raw_fmt_ok(ctx->ave, ctx->dst_fmt.pixelformat, fs->pixel_format)))
 		return -EINVAL;
+	coded = coded_fmt ? fs->pixel_format : ctx->dst_fmt.pixelformat;
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fs->stepwise = (struct v4l2_frmsize_stepwise){
-		AVE_MIN_W, AVE_MAX_W, 2, AVE_MIN_H, AVE_MAX_H, 2,
+		AVE_MIN_W, ave_max_w(ctx->ave, coded), 2,
+		AVE_MIN_H, ave_max_h(ctx->ave, coded), 2,
 	};
 	return 0;
 }
@@ -308,7 +347,7 @@ static int ave_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 	/* CAPTURE dimensions are read-only. The encoder uses the whole frame. */
 	dst->width = ctx->src_fmt.width;
 	dst->height = ctx->src_fmt.height;
-	ave_fill_coded(dst);
+	ave_fill_coded(ctx->ave, dst);
 	ave_copy_colorimetry(dst, &ctx->src_fmt);
 	return 0;
 }
@@ -402,7 +441,7 @@ static int ave_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	/* The coded size follows the raw size (crop is the whole frame). */
 	dst.width = src->width;
 	dst.height = src->height;
-	ave_fill_coded(&dst);
+	ave_fill_coded(ctx->ave, &dst);
 	/* TRY_FMT can hide a 10-bit request incompatible with the allocated codec. */
 	if (vb2_is_busy(v4l2_m2m_get_dst_vq(m2m)) &&
 	    (!ave_same_layout(&dst, &ctx->dst_fmt) ||
@@ -739,7 +778,9 @@ static int ave_init_ctrls(struct ave_ctx *ctx)
 					       ~BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN),
 					       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
 	v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
-			       V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1, 0,
+			       ave_hevc_8k_supported(ctx->ave) ?
+				       V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2 :
+				       V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1, 0,
 			       V4L2_MPEG_VIDEO_HEVC_LEVEL_1);
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, 0, 51, 1, 0);
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, 0, 51, 1, 51);
@@ -765,23 +806,44 @@ static int ave_init_ctrls(struct ave_ctx *ctx)
 
 /* Queues */
 
+/* DART window of one plane: the DMA layer maps it at the next power of two. */
+static unsigned long ave_plane_window(unsigned long size)
+{
+	return roundup_pow_of_two(PAGE_ALIGN(size));
+}
+
+/* DART window of the buffers a queue has, which may be larger than its format. */
+static unsigned long ave_queue_window(struct vb2_queue *vq)
+{
+	unsigned long window = 0;
+
+	for (unsigned int i = 0; i < vq->max_num_buffers; i++) {
+		struct vb2_buffer *vb = vb2_get_buffer(vq, i);
+
+		for (unsigned int p = 0; vb && p < vb->num_planes; p++)
+			window += ave_plane_window(vb->planes[p].min_length);
+	}
+	return window;
+}
+
 static int ave_queue_setup(struct vb2_queue *vq, unsigned int *nbufs, unsigned int *nplanes,
 			   unsigned int sizes[], struct device *alloc_devs[])
 {
 	struct ave_ctx *ctx = vb2_get_drv_priv(vq);
 	const struct v4l2_pix_format_mplane *f =
 		V4L2_TYPE_IS_OUTPUT(vq->type) ? &ctx->src_fmt : &ctx->dst_fmt;
+	unsigned long budget = V4L2_TYPE_IS_OUTPUT(vq->type) ? AVE_OUTPUT_BUDGET :
+							       AVE_CAPTURE_BUDGET;
 	unsigned int have = vb2_get_num_buffers(vq);
-	unsigned long slot = 0;
+	unsigned long slot = 0, used;
 	unsigned int max;
 
 	for (unsigned int i = 0; i < f->num_planes; i++)
-		slot += roundup_pow_of_two(PAGE_ALIGN(f->plane_fmt[i].sizeimage));
-	max = (V4L2_TYPE_IS_OUTPUT(vq->type) ? AVE_OUTPUT_BUDGET :
-					       AVE_CAPTURE_BUDGET) / slot;
-
+		slot += ave_plane_window(f->plane_fmt[i].sizeimage);
+	max = budget / slot;
 	max = clamp(max, V4L2_TYPE_IS_OUTPUT(vq->type) ? AVE_MAX_SLOTS + 1U : 2U,
 		    AVE_MAX_QUEUE_BUFS);
+	budget = max(budget, max * slot);
 
 	/* Frames stay with the firmware until encoded; keep one spare. */
 	if (V4L2_TYPE_IS_OUTPUT(vq->type) && have + *nbufs < AVE_MAX_SLOTS + 1)
@@ -799,9 +861,28 @@ static int ave_queue_setup(struct vb2_queue *vq, unsigned int *nbufs, unsigned i
 	if (*nplanes) {
 		if (*nplanes != f->num_planes)
 			return -EINVAL;
-		for (unsigned int i = 0; i < f->num_planes; i++)
-			if (sizes[i] < f->plane_fmt[i].sizeimage)
+		slot = 0;
+		for (unsigned int i = 0; i < f->num_planes; i++) {
+			unsigned long plane;
+
+			if (sizes[i] < f->plane_fmt[i].sizeimage || sizes[i] > budget)
 				return -EINVAL;
+			plane = ave_plane_window(sizes[i]);
+			if (plane > budget - slot)
+				return -ENOMEM;
+			slot += plane;
+		}
+		/*
+		 * VIDIOC_CREATE_BUFS may ask for more than the format needs.
+		 * Count every buffer at its own size, and give no OUTPUT queue
+		 * that is too short to keep the firmware fed.
+		 */
+		used = ave_queue_window(vq);
+		if (used >= budget || slot > budget - used)
+			return -ENOMEM;
+		*nbufs = min(*nbufs, (budget - used) / slot);
+		if (V4L2_TYPE_IS_OUTPUT(vq->type) && have + *nbufs < AVE_MAX_SLOTS + 1)
+			return -ENOMEM;
 		return 0;
 	}
 	*nplanes = f->num_planes;
@@ -1053,14 +1134,22 @@ static int ave_session_attach(struct ave_ctx *ctx)
 	return ret;
 }
 
+/* Free ended sessions' memory if no session is open. Caller holds hw_lock. */
+static int ave_session_reap_ended(struct ave_ctx *ctx)
+{
+	return ave_session_count(ctx->ave) ? 0 : ave_fw_reap_ended(ctx->ave);
+}
+
 /*
- * Attach with the device runtime active and one PM reference held by the
- * caller. A halted coprocessor restarts only from reset, and its power can
- * take a moment to go (the DARTs suspend a little later), so drop the
- * reference and cycle the power a few times before giving up. On return
- * the reference is still held, unless *pm_lost says otherwise.
+ * Run @step (attach, or free ended sessions) with the device runtime active
+ * and one PM reference held by the caller. A halted coprocessor restarts only
+ * from reset, and its power can take a moment to go (the DARTs suspend a
+ * little later), so drop the reference and cycle the power a few times before
+ * giving up. On return the reference is still held, unless *pm_lost says
+ * otherwise.
  */
-static int ave_session_attach_cycled(struct ave_ctx *ctx, bool *pm_lost)
+static int ave_session_cycled(struct ave_ctx *ctx, int (*step)(struct ave_ctx *ctx),
+			      bool *pm_lost)
 {
 	struct ave_dev *ave = ctx->ave;
 	int ret = -EAGAIN;
@@ -1077,11 +1166,11 @@ static int ave_session_attach_cycled(struct ave_ctx *ctx, bool *pm_lost)
 			}
 		}
 		mutex_lock(&ave->hw_lock);
-		ret = ave_session_attach(ctx);
+		ret = step(ctx);
 		mutex_unlock(&ave->hw_lock);
 	}
 	if (ret == -EAGAIN)
-		dev_err(ave->dev, "coprocessor did not power down; cannot restart it\n");
+		dev_err(ave->dev, "coprocessor did not power down\n");
 	return ret;
 }
 
@@ -1090,9 +1179,12 @@ static void ave_session_free(struct ave_ctx *ctx)
 {
 	struct ave_dev *ave = ctx->ave;
 	struct ave_session *sess = ctx->sess;
+	bool pm_held;
 
 	if (!sess)
 		return;
+	/* A session closed for sleep gave its reference back. */
+	pm_held = sess->pm_held || !pm_runtime_resume_and_get(ave->dev);
 	for (unsigned int i = 0; i < sess->p.slots; i++) {
 		struct ave_slot *s = &sess->slot[i];
 
@@ -1105,6 +1197,29 @@ static void ave_session_free(struct ave_ctx *ctx)
 	}
 	atomic_set(&ctx->ready, 0);
 	ave_sess_destroy(ctx);
+	if (!pm_held)
+		return;
+	pm_runtime_mark_last_busy(ave->dev);
+	pm_runtime_put_autosuspend(ave->dev);
+}
+
+/*
+ * An ended session keeps its memory until the coprocessor is seen to have
+ * lost power. The restart for the next session would free it, but only after
+ * that session has its own, and two 10-bit 8K ones do not fit the DART window.
+ * Ask for the proof first. The restart needs the same one, so this costs no
+ * extra power cycle. Failing here is no error: a smaller session still fits.
+ */
+static void ave_session_make_room(struct ave_ctx *ctx)
+{
+	struct ave_dev *ave = ctx->ave;
+	bool pm_lost;
+
+	if (!READ_ONCE(ave->failed_sessions) || pm_runtime_resume_and_get(ave->dev))
+		return;
+	ave_session_cycled(ctx, ave_session_reap_ended, &pm_lost);
+	if (pm_lost)
+		return;
 	pm_runtime_mark_last_busy(ave->dev);
 	pm_runtime_put_autosuspend(ave->dev);
 }
@@ -1140,6 +1255,7 @@ static int ave_session_begin(struct ave_ctx *ctx)
 	    READ_ONCE(ave->fw_state) == AVE_FW_BROKEN ||
 	    READ_ONCE(ave->fw_state) == AVE_FW_RECOVERING)
 		pm_runtime_suspend(ave->dev);
+	ave_session_make_room(ctx);
 	sess = ave_sess_create(ctx);
 	if (IS_ERR(sess)) {
 		dev_err(ave->dev, "cannot set up a session: %ld\n", PTR_ERR(sess));
@@ -1152,7 +1268,8 @@ static int ave_session_begin(struct ave_ctx *ctx)
 		ave_sess_destroy(ctx);
 		return ret;
 	}
-	ret = ave_session_attach_cycled(ctx, &pm_lost);
+	sess->pm_held = true;
+	ret = ave_session_cycled(ctx, ave_session_attach, &pm_lost);
 	if (ret) {
 		dev_err(ave->dev, "cannot start an encoding session: %d\n", ret);
 		if (pm_lost)
@@ -1170,15 +1287,20 @@ static int ave_session_begin(struct ave_ctx *ctx)
  */
 int ave_session_reopen(struct ave_ctx *ctx)
 {
+	struct ave_session *sess = ctx->sess;
 	bool pm_lost;
 	int ret;
 
-	ret = ave_session_attach_cycled(ctx, &pm_lost);
+	if (!sess->pm_held) {
+		ret = pm_runtime_resume_and_get(ctx->ave->dev);
+		if (ret)
+			return ret;
+		sess->pm_held = true;
+	}
+	ret = ave_session_cycled(ctx, ave_session_attach, &pm_lost);
 	if (ret) {
-		if (pm_lost) {
-			/* The session's PM reference is gone; do not drop it again. */
-			pm_runtime_get_noresume(ctx->ave->dev);
-		}
+		if (pm_lost)
+			sess->pm_held = false;
 		return ret;
 	}
 	ctx->sess->resume = false;
@@ -1202,6 +1324,17 @@ void ave_v4l2_suspend(struct ave_dev *ave)
 		cancel_delayed_work(&ctx->poll_work);
 		ave_session_close(ctx, true);
 		ctx->sess->resume = true;
+		/*
+		 * An idle client may not send a frame for hours. Without its
+		 * reference the halted coprocessor can lose power, which other
+		 * clients need to start it again. Frames that are still out
+		 * mean a stuck firmware: keep the reference for its recovery.
+		 */
+		if (ctx->sess->pm_held && !ctx->sess->busy) {
+			ctx->sess->pm_held = false;
+			pm_runtime_mark_last_busy(ave->dev);
+			pm_runtime_put_autosuspend(ave->dev);
+		}
 		/*
 		 * Nothing looks for this session's answers any more. The m2m
 		 * core is paused: it runs the job on resume, which delivers
@@ -1440,7 +1573,7 @@ static int ave_encode_one(struct ave_ctx *ctx)
 	ret = ave_sess_input(ctx, slot, src, &input_y, &input_uv);
 	if (!ret)
 		ret = ave_cmd_process(ctx, slot, src, input_y, input_uv,
-				      READ_ONCE(ctx->bitrate),
+				      ave_sess_frame_bitrate(ctx),
 				      xchg(&ctx->force_key_frame, false), last);
 	if (ret) {
 		v4l2_m2m_buf_done(src, VB2_BUF_STATE_ERROR);
@@ -2224,9 +2357,18 @@ struct ave_fmt_test {
 	struct ave_dev ave;
 	struct ave_ctx ctx;
 	struct file file;
+	struct ave_variant hevc_8k;
 	struct v4l2_ctrl *bitrate;
 	struct v4l2_ctrl *h264;
 };
+
+/* A main10 variant with the 8K sizes, whichever chips have them switched on. */
+static const struct ave_variant *ave_fmt_8k_variant(struct ave_fmt_test *t)
+{
+	t->hevc_8k = ave_t8132;
+	t->hevc_8k.hevc_8k = true;
+	return &t->hevc_8k;
+}
 
 static void ave_fmt_cleanup(void *data)
 {
@@ -2298,6 +2440,25 @@ static void ave_fmt_reqbufs(struct kunit *test, enum v4l2_buf_type type, u32 cou
 		ret = v4l2_m2m_ioctl_reqbufs(&t->file, &t->ctx.fh, &req);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_ASSERT_EQ(test, vb2_is_busy(vq), !!count);
+}
+
+/* The number of buffers VIDIOC_CREATE_BUFS gave for one-plane buffers of @size, or an error. */
+static int ave_fmt_create_bufs(struct kunit *test, enum v4l2_buf_type type, u32 count, u32 size)
+{
+	struct ave_fmt_test *t = test->priv;
+	const struct v4l2_pix_format_mplane *f =
+		V4L2_TYPE_IS_OUTPUT(type) ? &t->ctx.src_fmt : &t->ctx.dst_fmt;
+	struct v4l2_create_buffers create = {
+		.count = count,
+		.memory = V4L2_MEMORY_DMABUF,
+		.format = { .type = type, .fmt.pix_mp = *f },
+	};
+	int ret;
+
+	create.format.fmt.pix_mp.plane_fmt[0].sizeimage = size;
+	scoped_guard(mutex, &t->ave.vdev_lock)
+		ret = v4l2_m2m_ioctl_create_bufs(&t->file, &t->ctx.fh, &create);
+	return ret ?: create.count;
 }
 
 static struct v4l2_format ave_fmt_request(u32 fourcc, u32 width, u32 height)
@@ -2512,15 +2673,252 @@ static void ave_fmt_oversized_test(struct kunit *test)
 	for (unsigned int i = 0; i < ARRAY_SIZE(sizes); i++) {
 		u32 w = sizes[i], h = AVE_MIN_H;
 
-		ave_clamp_size(V4L2_PIX_FMT_H264, &w, &h);
+		ave_clamp_size(NULL, V4L2_PIX_FMT_H264, &w, &h);
 		KUNIT_EXPECT_EQ(test, w, AVE_MAX_W);
 		KUNIT_EXPECT_EQ(test, h, AVE_MIN_H);
 
 		w = AVE_MIN_W;
 		h = sizes[i];
-		ave_clamp_size(V4L2_PIX_FMT_H264, &w, &h);
+		ave_clamp_size(NULL, V4L2_PIX_FMT_H264, &w, &h);
 		KUNIT_EXPECT_EQ(test, w, AVE_MIN_W);
 		KUNIT_EXPECT_EQ(test, h, AVE_MAX_H);
+	}
+}
+
+static void ave_fmt_hevc_8k(struct kunit *test, const struct ave_variant *variant)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_frmsizeenum fs = {
+		.index = 0,
+		.pixel_format = V4L2_PIX_FMT_HEVC,
+	};
+	struct v4l2_format out, cap;
+	struct v4l2_ctrl *hevc_level;
+
+	t->ave.variant = variant;
+	v4l2_ctrl_handler_free(&t->ctx.hdl);
+	KUNIT_ASSERT_EQ(test, ave_init_ctrls(&t->ctx), 0);
+	t->bitrate = v4l2_ctrl_find(&t->ctx.hdl, V4L2_CID_MPEG_VIDEO_BITRATE);
+	t->h264 = v4l2_ctrl_find(&t->ctx.hdl, V4L2_CID_MPEG_VIDEO_H264_PROFILE);
+	KUNIT_ASSERT_NOT_NULL(test, t->bitrate);
+	KUNIT_ASSERT_NOT_NULL(test, t->h264);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(t->bitrate, 8000000), 0);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(t->h264, V4L2_MPEG_VIDEO_H264_PROFILE_HIGH), 0);
+
+	hevc_level = v4l2_ctrl_find(&t->ctx.hdl, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL);
+	KUNIT_ASSERT_NOT_NULL(test, hevc_level);
+	KUNIT_EXPECT_EQ(test, hevc_level->maximum, (s64)V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2);
+
+	/* The chip enumerates 8192x4352 for HEVC while clamping H.264 to 4096x4096. */
+	KUNIT_ASSERT_EQ(test, ave_enum_framesizes(&t->file, &t->ctx.fh, &fs), 0);
+	KUNIT_EXPECT_EQ(test, fs.stepwise.max_width, 8192U);
+	KUNIT_EXPECT_EQ(test, fs.stepwise.max_height, 4352U);
+
+	fs.pixel_format = V4L2_PIX_FMT_H264;
+	KUNIT_ASSERT_EQ(test, ave_enum_framesizes(&t->file, &t->ctx.fh, &fs), 0);
+	KUNIT_EXPECT_EQ(test, fs.stepwise.max_width, 4096U);
+	KUNIT_EXPECT_EQ(test, fs.stepwise.max_height, 4096U);
+
+	/* 8K HEVC negotiates cleanly with coded sizeimage above SZ_32M. */
+	out = ave_fmt_request(V4L2_PIX_FMT_NV12, 8192, 4352);
+	ave_fmt_negotiate(test, &out, 0);
+	KUNIT_EXPECT_EQ(test, out.fmt.pix_mp.width, 8192U);
+	KUNIT_EXPECT_EQ(test, out.fmt.pix_mp.height, 4352U);
+	KUNIT_EXPECT_EQ(test, t->ctx.dst_fmt.width, 8192U);
+	KUNIT_EXPECT_EQ(test, t->ctx.dst_fmt.height, 4352U);
+	KUNIT_EXPECT_GT(test, t->ctx.dst_fmt.plane_fmt[0].sizeimage, (u32)SZ_32M);
+
+	/* Switching to H.264 clamps both queues back within 4096x4096 / Level 5.2. */
+	cap = ave_fmt_request(V4L2_PIX_FMT_H264, 0, 0);
+	ave_fmt_negotiate(test, &cap, 0);
+	KUNIT_EXPECT_EQ(test, cap.fmt.pix_mp.width, 4096U);
+	KUNIT_EXPECT_EQ(test, cap.fmt.pix_mp.height, 2304U);
+	KUNIT_EXPECT_EQ(test, t->ctx.src_fmt.width, 4096U);
+	KUNIT_EXPECT_EQ(test, t->ctx.src_fmt.height, 2304U);
+}
+
+static void ave_fmt_hevc_8k_test(struct kunit *test)
+{
+	ave_fmt_hevc_8k(test, ave_fmt_8k_variant(test->priv));
+}
+
+static void ave_fmt_hevc_8k_t8142_test(struct kunit *test)
+{
+	ave_fmt_hevc_8k(test, &ave_t8142);
+}
+
+/* A client that asks for the most of everything gets eight frames and two outputs. */
+static void ave_fmt_8k_buffers_test(struct kunit *test)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_format cap = ave_fmt_request(V4L2_PIX_FMT_HEVC, 0, 0);
+	struct v4l2_format out = ave_fmt_request(V4L2_PIX_FMT_P010, 8192, 4352);
+	struct v4l2_m2m_ctx *m2m = t->ctx.fh.m2m_ctx;
+
+	t->ave.variant = &ave_t8142;
+	KUNIT_ASSERT_TRUE(test, ave_main10_supported(&t->ave));
+	ave_fmt_negotiate(test, &cap, 0);
+	out.fmt.pix_mp.plane_fmt[0].bytesperline = U32_MAX;
+	ave_fmt_negotiate(test, &out, 0);
+	KUNIT_ASSERT_EQ(test, out.fmt.pix_mp.height, 4352);
+	KUNIT_EXPECT_EQ(test, out.fmt.pix_mp.plane_fmt[0].bytesperline, 16384);
+	cap.fmt.pix_mp.plane_fmt[0].sizeimage = U32_MAX;
+	ave_fmt_negotiate(test, &cap, 0);
+	KUNIT_ASSERT_EQ(test, cap.fmt.pix_mp.height, 4352);
+	KUNIT_EXPECT_EQ(test, roundup_pow_of_two(cap.fmt.pix_mp.plane_fmt[0].sizeimage), SZ_128M);
+
+	ave_fmt_reqbufs(test, out.type, VIDEO_MAX_FRAME);
+	KUNIT_EXPECT_EQ(test, vb2_get_num_buffers(v4l2_m2m_get_vq(m2m, out.type)),
+			AVE_MAX_SLOTS + 1);
+	ave_fmt_reqbufs(test, cap.type, VIDEO_MAX_FRAME);
+	KUNIT_EXPECT_EQ(test, vb2_get_num_buffers(v4l2_m2m_get_vq(m2m, cap.type)), 2);
+}
+
+/*
+ * A client's padding must not take the DART window: whatever stride it asks
+ * for, the OUTPUT buffers of one 8K stream stay within 1.5 GiB of it. A frame
+ * that is 4096 wide can still be padded to twice its width.
+ */
+static void ave_fmt_8k_stride_test(struct kunit *test)
+{
+	static const struct {
+		u32 fmt, width, height, stride;
+		unsigned long window;
+	} cases[] = {
+		{ V4L2_PIX_FMT_NV12, 8192, 4352, 8192, 512 * SZ_1M },
+		{ V4L2_PIX_FMT_NV12M, 8192, 4352, 8192, 768 * SZ_1M },
+		{ V4L2_PIX_FMT_P010, 8192, 4352, 16384, SZ_1G },
+		{ V4L2_PIX_FMT_P010M, 8192, 4352, 16384, 1536UL * SZ_1M },
+		{ V4L2_PIX_FMT_P010, 4096, 4096, 16384, SZ_1G },
+	};
+	struct ave_fmt_test *t = test->priv;
+
+	t->ave.variant = ave_fmt_8k_variant(t);
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct v4l2_pix_format_mplane f = {
+			.pixelformat = cases[i].fmt,
+			.width = cases[i].width,
+			.height = cases[i].height,
+			.plane_fmt = { { .bytesperline = U32_MAX }, { .bytesperline = U32_MAX } },
+		};
+		unsigned long slot = 0;
+
+		ave_fill_raw(&t->ave, &f, V4L2_PIX_FMT_HEVC);
+		KUNIT_EXPECT_EQ(test, f.pixelformat, cases[i].fmt);
+		KUNIT_EXPECT_EQ(test, f.width, cases[i].width);
+		KUNIT_EXPECT_EQ(test, f.height, cases[i].height);
+		for (unsigned int p = 0; p < f.num_planes; p++) {
+			KUNIT_EXPECT_EQ(test, f.plane_fmt[p].bytesperline, cases[i].stride);
+			slot += roundup_pow_of_two(PAGE_ALIGN(f.plane_fmt[p].sizeimage));
+		}
+		KUNIT_EXPECT_EQ(test, (AVE_MAX_SLOTS + 1) * slot, cases[i].window);
+	}
+}
+
+/* Buffers larger than the format count at their own size, whatever the order. */
+static void ave_fmt_create_bufs_test(struct kunit *test)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_format cap = ave_fmt_request(V4L2_PIX_FMT_HEVC, 0, 0);
+	struct v4l2_format out = ave_fmt_request(V4L2_PIX_FMT_NV12, 1920, 1080);
+	struct vb2_queue *vq = v4l2_m2m_get_vq(t->ctx.fh.m2m_ctx, out.type);
+	u32 size;
+
+	ave_fmt_negotiate(test, &cap, 0);
+	ave_fmt_negotiate(test, &out, 0);
+	size = t->ctx.src_fmt.plane_fmt[0].sizeimage;
+	KUNIT_ASSERT_EQ(test, ave_plane_window(size), SZ_4M);
+
+	/* The size is the client's: too small, too large, and one that wraps. */
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 8, size - 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 8, AVE_OUTPUT_BUDGET + 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 8, U32_MAX), -EINVAL);
+	/* Fits the budget, but not as the eight frames a stream needs. */
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 8, SZ_128M), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, vb2_get_num_buffers(vq), 0);
+
+	/* The largest that do fit take all of it, also for smaller ones after them. */
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 16, SZ_64M), 8);
+	KUNIT_EXPECT_EQ(test, ave_queue_window(vq), AVE_OUTPUT_BUDGET);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 1, size), -ENOMEM);
+	ave_fmt_reqbufs(test, out.type, 0);
+
+	/* The format's own size first: larger ones get what is left. */
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 8, size), 8);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 1, 2 * size), 1);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 7, SZ_128M), 3);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 1, SZ_128M), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 16, size), 4);
+	KUNIT_EXPECT_LE(test, ave_queue_window(vq), AVE_OUTPUT_BUDGET);
+	ave_fmt_reqbufs(test, out.type, 0);
+
+	/* CAPTURE has its own budget and needs no minimum. */
+	vq = v4l2_m2m_get_vq(t->ctx.fh.m2m_ctx, cap.type);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, cap.type, 1, U32_MAX), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, cap.type, 4, SZ_64M), 2);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, cap.type, 1,
+						  t->ctx.dst_fmt.plane_fmt[0].sizeimage), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, ave_queue_window(vq), AVE_CAPTURE_BUDGET);
+}
+
+static void ave_fmt_create_bufs_window_overflow_test(struct kunit *test)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_format cap = ave_fmt_request(V4L2_PIX_FMT_HEVC, 0, 0);
+	struct v4l2_format out = ave_fmt_request(V4L2_PIX_FMT_P010M, 8192, 4352);
+	struct vb2_queue *vq = v4l2_m2m_get_vq(t->ctx.fh.m2m_ctx, out.type);
+	unsigned int count = 8, planes = 2;
+	unsigned int sizes[VIDEO_MAX_PLANES] = { SZ_1G + 1, SZ_1G + 1 };
+
+	t->ave.variant = &ave_t8142;
+	KUNIT_ASSERT_TRUE(test, ave_main10_supported(&t->ave));
+	ave_fmt_negotiate(test, &cap, 0);
+	ave_fmt_negotiate(test, &out, 0);
+	KUNIT_ASSERT_EQ(test, out.fmt.pix_mp.num_planes, 2);
+	/* Both requested plane windows round to 2 GiB: never wrap the slot. */
+	KUNIT_EXPECT_EQ(test, ave_queue_setup(vq, &count, &planes, sizes, NULL),
+			-ENOMEM);
+	KUNIT_EXPECT_EQ(test, vb2_get_num_buffers(vq), 0);
+}
+
+/* A client can ask for CAPTURE buffers that hold the largest frame of its session. */
+static void ave_fmt_coded_room_test(struct kunit *test)
+{
+	static const struct {
+		u32 fmt, width, height;
+		bool ten_bit;
+	} cases[] = {
+		{ V4L2_PIX_FMT_HEVC, 8192, 4352, true },
+		{ V4L2_PIX_FMT_HEVC, 8192, 4352, false },
+		{ V4L2_PIX_FMT_HEVC, 4096, 4096, true },
+		{ V4L2_PIX_FMT_H264, 4096, 2304, false },
+		{ V4L2_PIX_FMT_HEVC, 1920, 1080, true },
+	};
+	struct ave_fmt_test *t = test->priv;
+
+	t->ave.variant = ave_fmt_8k_variant(t);
+	KUNIT_ASSERT_TRUE(test, ave_main10_supported(&t->ave));
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct v4l2_pix_format_mplane f = {
+			.pixelformat = cases[i].fmt,
+			.width = cases[i].width,
+			.height = cases[i].height,
+		};
+		bool hevc = cases[i].fmt == V4L2_PIX_FMT_HEVC;
+		u32 cap = ave_coded_cap(hevc ? AVE_CODEC_HEVC : AVE_CODEC_H264, cases[i].width,
+					cases[i].height, cases[i].ten_bit, true);
+		u32 min;
+
+		/* Without a wish the size stays at 1.5 bytes per pixel. */
+		ave_fill_coded(&t->ave, &f);
+		min = f.plane_fmt[0].sizeimage;
+		KUNIT_EXPECT_GE(test, min, 3 * cases[i].width * cases[i].height / 2);
+		KUNIT_EXPECT_LT(test, min, 3 * cases[i].width * cases[i].height / 2 + SZ_256K);
+		f.plane_fmt[0].sizeimage = U32_MAX;
+		ave_fill_coded(&t->ave, &f);
+		KUNIT_EXPECT_GE(test, f.plane_fmt[0].sizeimage, cap + SZ_64K);
+		KUNIT_EXPECT_LE(test, f.plane_fmt[0].sizeimage, (u32)SZ_128M);
 	}
 }
 
@@ -2640,6 +3038,13 @@ static struct kunit_case ave_fmt_cases[] = {
 	KUNIT_CASE(ave_fmt_compatible_test),
 	KUNIT_CASE(ave_fmt_capture_size_test),
 	KUNIT_CASE(ave_fmt_oversized_test),
+	KUNIT_CASE(ave_fmt_hevc_8k_test),
+	KUNIT_CASE(ave_fmt_hevc_8k_t8142_test),
+	KUNIT_CASE(ave_fmt_8k_buffers_test),
+	KUNIT_CASE(ave_fmt_8k_stride_test),
+	KUNIT_CASE(ave_fmt_create_bufs_test),
+	KUNIT_CASE(ave_fmt_create_bufs_window_overflow_test),
+	KUNIT_CASE(ave_fmt_coded_room_test),
 	KUNIT_CASE(ave_fmt_codec_limit_test),
 	KUNIT_CASE(ave_fmt_colorimetry_test),
 	{}

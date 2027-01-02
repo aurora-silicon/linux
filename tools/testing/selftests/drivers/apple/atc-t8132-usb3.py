@@ -258,6 +258,7 @@ static inline int atcphy_restore_after_pd_off(struct apple_atcphy *a) { (void)a;
 static inline bool atcphy_t8152_resume_fw(struct apple_atcphy *a) { (void)a; return false; }
 static inline bool atcphy_cio_mode_is_dp(enum atcphy_mode m) { (void)m; return false; }
 static inline void atcphy_cio_pds_off(struct apple_atcphy *a) { (void)a; assert(0); }
+static inline void atcphy_cio_pds_hold_awake(struct apple_atcphy *a) { (void)a; }
 static inline int atcphy_cio_start(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
 static inline bool atcphy_t8152_dp_lanes_lost(struct apple_atcphy *a) { (void)a; return false; }
 static inline int atcphy_t8152_dp_start(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
@@ -1125,8 +1126,10 @@ int main(void)
 #define BIT(n) (1U<<(n))
 #define guard(x) fake_guard
 #define lockdep_assert_held(x) ((void)0)
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define WARN_ON_ONCE(x) ((void)(x))
 #define dev_err(...) ((void)0)
+#define dev_warn(...) ((void)0)
 #define GFP_KERNEL 0
 #define USB_ROLE_HOST 1
 #define USB_ROLE_NONE 0
@@ -1147,7 +1150,7 @@ struct dwc3 {
     void *mmio_resource,*reset,*usb2_phy; unsigned susp_clk_rate;
     int lock,state; bool core_active,core_exit_pending,reset_pending,shutting_down,fixed_hub;
     unsigned usb2_power_off_pending,usb3_power_off_pending,hub_port;
-    bool host_only,idle_rpm,rpm_held,dt_dis_u3_susphy, dt_dis_u2_susphy,sleep_ddr,sleep_in_place,sleep_gadget_off,sleep_dead;
+    bool host_only,idle_rpm,pre_core_rpm,rpm_held,dt_dis_u3_susphy, dt_dis_u2_susphy,sleep_ddr,sleep_in_place,sleep_gadget_off,sleep_dead;
     int sleep_pm_lock,sleep_start_work,sleep_stop_work,hub_check;
 };
 #define to_dwc3_apple(d) ((struct dwc3_apple *)(d))
@@ -1186,6 +1189,10 @@ static unsigned rpm_puts,cancels;
 static const int dwc3_apple_glue_ops;
 static void pm_runtime_get_noresume(struct device *d) { (void)d;assert(0); }
 static void pm_runtime_allow(struct device *d) { (void)d;assert(0); }
+static bool pm_runtime_status_suspended(struct device *d) { (void)d;return false; }
+static int pm_runtime_set_active(struct device *d) { (void)d;return 0; }
+static void pm_runtime_enable(struct device *d) { (void)d; }
+static int pm_runtime_idle(struct device *d) { (void)d;return 0; }
 static void pm_runtime_mark_last_busy(struct device *d) { (void)d; }
 static void pm_runtime_put_autosuspend(struct device *d) { (void)d;rpm_puts++; }
 static void dwc3_apple_syscore(struct dwc3_apple *a,bool on) { (void)a;assert(!on); }
@@ -1211,7 +1218,7 @@ static int dwc3_core_probe(struct dwc3_probe_data *d) {
     if(failed_probe) { d->dwc->dev->data=NULL;return -EIO; }
     return 0;
 }
-''' + function(dwc,"dwc3_apple_core_probe") + function(dwc,"dwc3_apple_host_exit") + function(dwc,"dwc3_apple_core_stop") + function(dwc,"dwc3_apple_exit") + function(dwc,"dwc3_apple_pm_quiesce") + function(dwc,"dwc3_apple_shutdown") + function(source,"atcphy_shutdown")
+''' + function(dwc,"dwc3_apple_reset_assert") + function(dwc,"dwc3_apple_run_core_probe") + function(dwc,"dwc3_apple_pm_runtime_set_active") + function(dwc,"dwc3_apple_restore_pre_core_rpm") + function(dwc,"dwc3_apple_core_probe") + function(dwc,"dwc3_apple_host_exit") + function(dwc,"dwc3_apple_core_stop") + function(dwc,"dwc3_apple_exit") + function(dwc,"dwc3_apple_pm_quiesce") + function(dwc,"dwc3_apple_shutdown") + function(source,"atcphy_shutdown")
         # Execute the actual early glue-probe prefix through stable owner publication.
         probe = function(dwc,"dwc3_apple_probe")
         prefix = probe[probe.index("\tappledwc->dev ="):probe.index("\n\tappledwc->reset =")]

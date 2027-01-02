@@ -877,12 +877,12 @@ static int tbstream_dev_start(struct tbstream_dev *sdev)
 	return 0;
 
 err_stop:
-	tbstream_ring_stop_hw(sdev->rx_ring.ring);
-	tbstream_ring_stop_hw(sdev->tx_ring.ring);
 	tbstream_xdomain_disable_paths(xd, sdev->out_hopid,
 				       sdev->tx_ring.ring->hop,
 				       sdev->in_hopid,
 				       sdev->rx_ring.ring->hop);
+	tbstream_ring_stop_hw(sdev->rx_ring.ring);
+	tbstream_ring_stop_hw(sdev->tx_ring.ring);
 	tbstream_ring_free(&sdev->rx_ring);
 err_free_rx:
 	scoped_guard(spinlock_irqsave, &sdev->stream_lock) {
@@ -938,9 +938,10 @@ static void tbstream_dev_stop(struct tbstream_dev *sdev)
 		tbstream_ring_flush_hw(sdev->tx_ring.ring, 500);
 	}
 
-	tbstream_ring_stop_hw(sdev->tx_ring.ring);
-	tbstream_ring_stop_hw(sdev->rx_ring.ring);
-
+	/*
+	 * Tear down the paths before the rings so that the data still in
+	 * flight has somewhere to drain to.
+	 */
 	xd = tbstream_dev_xdomain(sdev);
 	if (xd) {
 		tbstream_xdomain_disable_paths(xd, sdev->out_hopid,
@@ -948,6 +949,9 @@ static void tbstream_dev_stop(struct tbstream_dev *sdev)
 					       sdev->in_hopid,
 					       sdev->rx_ring.ring->hop);
 	}
+
+	tbstream_ring_stop_hw(sdev->tx_ring.ring);
+	tbstream_ring_stop_hw(sdev->rx_ring.ring);
 
 	tbstream_ring_free(&sdev->rx_ring);
 	tbstream_ring_free(&sdev->tx_ring);
@@ -2457,6 +2461,7 @@ struct tbstream_test_state {
 	unsigned int disable_paths_calls;
 	unsigned int send_close_calls;
 	bool close_after_stop;
+	bool stop_before_disable;
 	bool sg_unlocked;
 	struct tb_ring tx_ring_obj;
 	struct tb_ring rx_ring_obj;
@@ -2564,6 +2569,10 @@ static int tbstream_test_send_close_stub(struct tbstream_dev *sdev)
 static void tbstream_test_ring_stop_stub(struct tb_ring *ring)
 {
 	tbstream_test_check_sg_locked();
+	/* The paths enabled last must be disabled already. */
+	if (tbstream_test_ctx->disable_paths_calls !=
+	    tbstream_test_ctx->enable_paths_calls)
+		tbstream_test_ctx->stop_before_disable = true;
 	tbstream_test_ctx->ring_stop_calls++;
 }
 
@@ -2831,6 +2840,14 @@ static void tbstream_test_start_partial_tx_unwind(struct kunit *test)
 	tbstream_ring_free(&sdev->tx_ring);
 	tbstream_dev_stop(sdev);
 	KUNIT_EXPECT_EQ(test, st.dma_unmap_calls, 2U);
+
+	/* Fail the first RX frame, now with the paths and rings enabled. */
+	st.dma_fail_at_call = st.dma_map_calls + sdev->ring_size + 1;
+	KUNIT_EXPECT_EQ(test, tbstream_dev_start(sdev), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, st.enable_paths_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st.disable_paths_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st.ring_stop_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, st.stop_before_disable);
 
 	tbstream_test_ctx = NULL;
 	mutex_destroy(&sdev->lock);
@@ -3118,6 +3135,7 @@ static void tbstream_test_detach_stops_active_rings_and_replug(struct kunit *tes
 	tbstream_dev_detach_stream(sdev);
 	KUNIT_EXPECT_EQ(test, st.ring_stop_calls, 6U);
 	KUNIT_EXPECT_EQ(test, st.disable_paths_calls, 3U);
+	KUNIT_EXPECT_FALSE(test, st.stop_before_disable);
 	/* Plain detach does not try to send anything. */
 	KUNIT_EXPECT_EQ(test, st.send_close_calls, 0U);
 	KUNIT_EXPECT_EQ(test, tbstream_dev_fops_release(&inode, &file), 0);

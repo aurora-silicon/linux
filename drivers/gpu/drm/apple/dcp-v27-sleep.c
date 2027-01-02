@@ -13,6 +13,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/irqflags.h>
@@ -921,6 +922,23 @@ static bool dcp_v27_hdmi_replug(struct apple_dcp *dcp, bool down)
 	return true;
 }
 
+static void dcp_v27_hdmi_irq_disable(struct apple_dcp *dcp, struct dcp_v27_sleep *s)
+{
+	if (!s || !dcp->hdmi_hpd_irq || s->ext_hdmi_irq_disabled)
+		return;
+	disable_irq(dcp->hdmi_hpd_irq);
+	s->ext_hdmi_irq_disabled = true;
+}
+
+static bool dcp_v27_hdmi_irq_enable(struct apple_dcp *dcp, struct dcp_v27_sleep *s)
+{
+	if (!s || !dcp->hdmi_hpd_irq || !s->ext_hdmi_irq_disabled)
+		return false;
+	s->ext_hdmi_irq_disabled = false;
+	enable_irq(dcp->hdmi_hpd_irq);
+	return true;
+}
+
 /*
  * The ports take their state again: on a full wake, or when the sleep is given up, by this
  * processor's own suspend or by its restart. A released display comes back the same way in
@@ -952,6 +970,10 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 	 */
 	if (!s || s->phase != V27_FAILED)
 		dcp_fabric_hdmi_converter_idle(dcp);
+	/* An empty port had no link to restore. Sample it after unmasking HPD. */
+	if (dcp_v27_hdmi_irq_enable(dcp, s) && !hdmi && s->phase == V27_LIVE &&
+	    !dcp_ext_idle_failed_dark(dcp))
+		dcp_hdmi_replay_plug(dcp);
 	if (!s || !(wake ? s->ext_wake : s->ext_torn))
 		return;
 	if (wake)
@@ -1227,6 +1249,11 @@ static int dcp_v27_sleep_endpoints_check(struct apple_dcp *dcp)
  */
 static int dcp_v27_sleep_endpoints_open(struct apple_dcp *dcp)
 {
+	/* The sleep handshake needs the DISP0 ring, but has no iBoot display client. */
+	static const struct apple_epic_service_ops disp0[] = {
+		{ .name = "disp0-service", .announce_only = true },
+		{}
+	};
 	static const struct apple_epic_service_ops no_services[] = { {} };
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
 	struct apple_dcp_afkep *ep;
@@ -1250,7 +1277,9 @@ static int dcp_v27_sleep_endpoints_open(struct apple_dcp *dcp)
 			if (!s->ext_wq)
 				return -ENOMEM;
 		}
-		if (served)
+		if (id == DISP0_ENDPOINT)
+			ops = disp0;
+		else if (served)
 			ops = dcp_v27_ext_services;
 		else if (ext && id == AV_AUDIO_ENDPOINT_DESKTOP)
 			ops = dcp_v27_ext_av_services;
@@ -1763,6 +1792,7 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		s->ext_failed_dark = failed_dark;
 		s->ext_idle_dark = idle_dark;
 		s->attempt++;
+		dcp_v27_hdmi_irq_disable(dcp, s);
 		ret = dcp_v27_sleep_register(dcp, s);
 		if (ret) {
 			s->ext_failed_dark = false;
@@ -1812,6 +1842,11 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		cancel_delayed_work_sync(&s->ext_watch);
 	}
 	if (dcp_v27_external(dcp) && dcp_t6050_ext_sleep) {
+		/*
+		 * Quiesce the fixed HDMI HPD interrupt before tearing down the
+		 * sink so edges cannot race release, suspend, or wake replug.
+		 */
+		dcp_v27_hdmi_irq_disable(dcp, s);
 		ret = dcp_v27_ext_release(dcp);
 		if (ret < 0)
 			return ret;
@@ -2096,9 +2131,16 @@ int dcp_v27_sleep_resume(struct apple_dcp *dcp)
 	int ret = dcp_v27_sleep_restart(dcp);
 
 	if (dark) {
-		if (!ret && idle_dark && !pm_dark_wake() && dcp->hdmi_hpd_irq) {
+		if (pm_dark_wake()) {
+			if (dcp->sleep_v27 && dcp->sleep_v27->ext_hdmi_irq_disabled)
+				dcp->sleep_v27->ext_dark_owed = true;
+			return ret;
+		}
+		dcp_v27_hdmi_irq_enable(dcp, dcp->sleep_v27);
+		if (!ret && idle_dark && dcp->hdmi_hpd_irq) {
 			dcp_fabric_hdmi_resume(dcp);
 			dcp_fabric_hdmi_converter_idle(dcp);
+			dcp_hdmi_replay_plug(dcp);
 		}
 		return ret;
 	}
@@ -3516,23 +3558,31 @@ static void dcp_v27_early_endpoints_flush(struct apple_dcp *dcp)
 
 /*
  * Every command of those endpoints answered within @ms, each checked once RTKit's receive
- * work and the endpoint's own have been joined, as afk_host_idle() wants them: else the
- * endpoint still waiting, or 0.
+ * work and the endpoint's own have been joined, as afk_host_sleep_idle() wants them: else
+ * the endpoint still waiting, or 0. A command lost with an interface the firmware closed
+ * is not waited for.
  */
 static unsigned int dcp_v27_early_endpoints_busy(struct apple_dcp *dcp, unsigned int ms)
 {
 	ktime_t deadline = ktime_add_ms(ktime_get(), ms);
 	struct apple_dcp_afkep *eps[0x28];
 	unsigned int n = dcp_v27_early_endpoints(dcp, eps, ARRAY_SIZE(eps)), i;
+	unsigned int lost[0x28];
 
 	for (;;) {
 		apple_rtkit_flush_rx(dcp->rtk);
 		dcp_v27_early_endpoints_flush(dcp);
 		apple_rtkit_flush_rx(dcp->rtk);
-		for (i = 0; i < n && afk_host_idle(eps[i]); i++)
+		for (i = 0; i < n && afk_host_sleep_idle(eps[i], &lost[i]); i++)
 			;
-		if (i == n)
+		if (i == n) {
+			for (i = 0; i < n; i++)
+				if (lost[i])
+					dev_info(dcp->dev,
+						 "V27 sleep: endpoint %#x: %u commands lost with closed interfaces, not waited for\n",
+						 eps[i]->endpoint, lost[i]);
 			return 0;
+		}
 		if (ktime_after(ktime_get(), deadline))
 			return eps[i]->endpoint;
 		usleep_range(1000, 2000);

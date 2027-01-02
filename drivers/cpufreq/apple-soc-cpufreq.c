@@ -126,7 +126,8 @@
  * driver is not loaded or the bootloader did not prepare it.  Until it
  * reports that it is running, the cluster is held at a fallback limit: the
  * fastest state whose power is at most a third of the fastest state's.  If
- * it has not reported running 30 s after the limit was set up, a warning
+ * the last valid effort required a lower limit, retain that until a new
+ * effort is available. If it has not reported running 30 s after setup, a warning
  * says that the fast limit is unavailable; the fallback limit stays until
  * the PMP runs.
  *
@@ -168,7 +169,9 @@
  * @lock: serialises samples and protects the fields below it
  * @limit: last limit derived from a sample, in kHz; 0 forces an update
  * @polling: @poll is armed
- * @waiting: the last sample found no running PMP
+ * @error: error from the last read or the devicetree mapping, 0 on success
+ * @effort: last good effort, -1 until the first successful read
+ * @last_good: jiffies of that read, not a firmware timestamp
  * @warned: the fast limit has been reported unavailable
  * @per_cpu: the per-CPU deferrable timers sample while the limit is at @max
  * @stopping: ->exit() is tearing the limit down; do not arm @poll again
@@ -193,7 +196,9 @@ struct apple_fast_die {
 	spinlock_t lock;	/* serialises samples; protects the fields below */
 	unsigned int limit;
 	bool polling;
-	bool waiting;
+	int error;
+	int effort;
+	unsigned long last_good;
 	bool warned;
 	bool per_cpu;
 	bool stopping;
@@ -236,6 +241,8 @@ struct apple_soc_cpufreq_info {
 	bool verify_transition;
 	/* Fail closed when the DT describes no fast die-temperature limit. */
 	bool needs_thermal_policy;
+	/* With an enabled report, every cluster must have its own local lane. */
+	const char *fast_die_report;
 	bool needs_thermal_owner;
 	bool needs_firmware_thermal_control;
 	/*
@@ -508,6 +515,7 @@ static const struct apple_soc_cpufreq_info soc_t6050_info = {
 	.verify_transition = true,
 	.needs_firmware_thermal_control = true,
 	.fast_die_freq_axis = true,
+	.fast_die_report = "apple,t6050-pmp-v2-report",
 	.transition_timeout_us = 2000,
 	.max_pstate = 31,
 	.ps1_mask = APPLE_DVFS_CMD_PS1,
@@ -1891,6 +1899,50 @@ static int apple_soc_cpufreq_park_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(apple_soc_cpufreq_park);
 
+/*
+ * Park publishes each verified cluster after fast-die setup and withdraws it
+ * before teardown. Report the last successful host sample, which can be old
+ * on an idle cluster. A constant effort is not a firmware heartbeat.
+ */
+static int apple_fast_die_show(struct seq_file *m, void *v)
+{
+	unsigned int cpu;
+
+	guard(mutex)(&apple_park_lock);
+	for_each_possible_cpu(cpu) {
+		struct apple_cpu_priv *priv = per_cpu(apple_park_priv, cpu);
+		struct apple_fast_die *fd;
+		const char *status;
+		unsigned int limit;
+		int error, effort;
+		s64 age = -1;
+
+		if (!priv || cpu != cpumask_first(&priv->park_cpus))
+			continue;
+		fd = priv->fast_die;
+		if (!fd)
+			continue;
+
+		spin_lock_bh(&fd->lock);
+		limit = fd->limit;
+		error = fd->error;
+		effort = fd->effort;
+		if (effort >= 0)
+			age = jiffies64_to_msecs(jiffies - fd->last_good);
+		status = fd->suspended ? "suspended" : !fd->report ? "invalid" :
+			 error ? "waiting" : "ok";
+		spin_unlock_bh(&fd->lock);
+
+		seq_printf(m, "cpus %*pbl report %s lane %d status %s error %d effort %d age_ms %lld limit_khz %u fallback_khz %u\n",
+			   cpumask_pr_args(fd->cpus),
+			   fd->report ? kbasename(fd->report->full_name) : "none",
+			   fd->report ? (int)fd->lane : -1, status, error, effort, age,
+			   limit, fd->fallback);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(apple_fast_die);
+
 /* Hands the idle hooks to cpuidle if a cluster parks. */
 static void apple_soc_cpufreq_park_register(void)
 {
@@ -1912,6 +1964,7 @@ static void apple_soc_cpufreq_park_register(void)
 	apple_park_debugfs = debugfs_create_dir("apple-cpufreq", NULL);
 	debugfs_create_file("park", 0444, apple_park_debugfs, NULL,
 			    &apple_soc_cpufreq_park_fops);
+	debugfs_create_file("fast_die", 0444, apple_park_debugfs, NULL, &apple_fast_die_fops);
 }
 
 /* Removes the hooks; returns once no CPU is between them. */
@@ -2121,6 +2174,14 @@ static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 	bool hibernation = READ_ONCE(apple_soc_cpufreq_hibernation);
 	unsigned long flags;
 
+	/*
+	 * The core continues suspend even if ->suspend() failed and
+	 * restarted sampling. Drain that rollback before adopting the
+	 * hardware state and taking the first post-sleep sample.
+	 */
+	if (priv->fast_die && priv->fast_die->report)
+		apple_fast_die_suspend(priv->fast_die);
+
 	if (hibernation && apple_soc_cpufreq_hibernate_is_restored() &&
 	    priv->fast_die) {
 		struct apple_fast_die *fd = priv->fast_die;
@@ -2137,6 +2198,17 @@ static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 		apple_soc_cpufreq_adopt_state(priv);
 
 	apple_fast_die_resume(priv->fast_die);
+
+	/*
+	 * Unlike hotplug, system resume restarts the existing governor
+	 * without first reading QoS. Refresh the cached bounds before its
+	 * first request, even if the policy update work has yet to run.
+	 * The core calls ->resume() outside the policy lock.
+	 */
+	if (priv->fast_die && priv->fast_die->report && policy->suspended) {
+		guard(cpufreq_policy_write)(policy);
+		refresh_frequency_limits(policy);
+	}
 
 	return 0;
 }
@@ -2233,7 +2305,7 @@ static unsigned int apple_fast_die_limit(const struct apple_fast_die *fd,
 
 static ktime_t apple_fast_die_interval(const struct apple_fast_die *fd)
 {
-	if (!fd->waiting)
+	if (!fd->error)
 		return ms_to_ktime(APPLE_FAST_DIE_POLL_MS);
 	if (!fd->warned)
 		return ms_to_ktime(APPLE_FAST_DIE_WAIT_MS);
@@ -2282,49 +2354,72 @@ static void apple_fast_die_cap(struct apple_fast_die *fd, unsigned int limit)
 	apple_soc_cpufreq_lazy_cap(priv, cap, freq);
 }
 
-/* Take a sample and queue an update if the limit changes.  Call with @lock held. */
-static void apple_fast_die_sample(struct apple_fast_die *fd)
+static int apple_fast_die_read(struct apple_fast_die *fd, u8 *effort)
+{
+#if IS_ENABLED(CONFIG_ARM_APPLE_SOC_CPUFREQ_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_fast_die_read, fd, effort);
+#endif
+	return apple_pmp_report_fast_die_effort(fd->report, fd->lane, effort);
+}
+
+/* Called before publication or with @lock held. */
+static unsigned int apple_fast_die_read_limit(struct apple_fast_die *fd)
 {
 	struct apple_cpu_priv *priv = fd->policy->driver_data;
-	unsigned int limit;
+	unsigned int limit = fd->fallback;
 	u8 effort;
 	int ret;
 
-	ret = apple_pmp_report_fast_die_effort(fd->report, fd->lane, &effort);
+	if (!fd->report)
+		return limit;
+
+	ret = apple_fast_die_read(fd, &effort);
 	if (!ret) {
-		limit = apple_fast_die_limit(fd, effort);
-		fd->waiting = false;
-	} else {
-		limit = fd->fallback;
-		/*
-		 * The PMP stopped after it had run (a resume from disk restarts it):
-		 * the wait, and its warning, start over from now.
-		 */
-		if (!fd->waiting && fd->report) {
-			fd->start = jiffies;
-			fd->warned = false;
-		}
-		fd->waiting = true;
-		if (!fd->warned &&
-		    time_after(jiffies, fd->start + APPLE_FAST_DIE_WARN_S * HZ)) {
-			fd->warned = true;
-			dev_warn(priv->cpu_dev,
-				 "PMP not running after %d s (%d): fast die-temperature limit unavailable, CPUs %*pbl stay limited to %u kHz\n",
-				 APPLE_FAST_DIE_WARN_S, ret,
-				 cpumask_pr_args(fd->cpus), limit);
-		}
+		fd->error = 0;
+		fd->effort = effort;
+		fd->last_good = jiffies;
+		return apple_fast_die_limit(fd, effort);
 	}
 
-	if (limit != fd->limit) {
-		WRITE_ONCE(fd->limit, limit);
-		apple_fast_die_cap(fd, limit);
-		schedule_work(&fd->work);
+	/* Losing the report must not relax an active, tighter limit. */
+	if (fd->effort >= 0)
+		limit = min(limit, apple_fast_die_limit(fd, fd->effort));
+	if (!fd->error) {
+		fd->start = jiffies;
+		fd->warned = false;
 	}
+	fd->error = ret;
+	if (!fd->warned &&
+	    time_after(jiffies, fd->start + APPLE_FAST_DIE_WARN_S * HZ)) {
+		fd->warned = true;
+		dev_warn(priv->cpu_dev,
+			 "PMP not running after %d s (%d): fast die-temperature limit unavailable, CPUs %*pbl stay limited to %u kHz\n",
+			 APPLE_FAST_DIE_WARN_S, ret, cpumask_pr_args(fd->cpus), limit);
+	}
+	return limit;
 }
 
-static void apple_fast_die_work(struct work_struct *work)
+/* Take a sample with @lock held. Report whether QoS needs updating. */
+static bool apple_fast_die_update_limit(struct apple_fast_die *fd)
 {
-	struct apple_fast_die *fd = container_of(work, struct apple_fast_die, work);
+	unsigned int limit = apple_fast_die_read_limit(fd);
+
+	if (limit == fd->limit)
+		return false;
+
+	WRITE_ONCE(fd->limit, limit);
+	apple_fast_die_cap(fd, limit);
+	return true;
+}
+
+static void apple_fast_die_sample(struct apple_fast_die *fd)
+{
+	if (apple_fast_die_update_limit(fd))
+		schedule_work(&fd->work);
+}
+
+static void apple_fast_die_publish(struct apple_fast_die *fd)
+{
 	struct apple_cpu_priv *priv = fd->policy->driver_data;
 	unsigned int limit = READ_ONCE(fd->limit);
 	int ret;
@@ -2355,6 +2450,11 @@ static void apple_fast_die_work(struct work_struct *work)
 		apple_fast_die_arm(fd);
 	}
 	spin_unlock_bh(&fd->lock);
+}
+
+static void apple_fast_die_work(struct work_struct *work)
+{
+	apple_fast_die_publish(container_of(work, struct apple_fast_die, work));
 }
 
 static enum hrtimer_restart apple_fast_die_poll(struct hrtimer *t)
@@ -2468,6 +2568,56 @@ static int apple_fast_die_cpu_offline(unsigned int cpu)
 }
 
 /*
+ * Boards that don't run a PMP may omit the mapping or disable the report.
+ * Once one report is enabled, a missing lane (even an entire missing die)
+ * is a gap in coverage, not an opt-out.
+ */
+static bool apple_fast_die_required(const struct apple_soc_cpufreq_info *info)
+{
+	struct device_node *np;
+
+#if IS_ENABLED(CONFIG_ARM_APPLE_SOC_CPUFREQ_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_fast_die_required, info);
+#endif
+	if (!info->fast_die_report)
+		return info->needs_thermal_policy;
+
+	for_each_compatible_node(np, NULL, info->fast_die_report) {
+		if (of_device_is_available(np)) {
+			of_node_put(np);
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * T6050 MPIDR Aff1 encodes the die in its upper nibble and the cluster
+ * lane in the lower nibble. Binning leaves the remaining MPIDRs intact.
+ * Each die has a 256 GiB physical window. A die can span multiple DT buses.
+ */
+static bool apple_fast_die_matches(u64 mpidr, u64 report, unsigned int lane)
+{
+	return report >> 38 == FIELD_GET(GENMASK(15, 12), mpidr) &&
+	       lane < 3 && lane == FIELD_GET(GENMASK(11, 8), mpidr);
+}
+
+static bool apple_fast_die_local_lane(struct apple_cpu_priv *priv,
+				      struct device_node *cluster,
+				      const struct of_phandle_args *args)
+{
+	struct resource report;
+	u64 mpidr;
+
+	return of_device_is_compatible(args->np, priv->info->fast_die_report) &&
+	       of_device_is_available(args->np) &&
+	       of_property_count_u32_elems(cluster, "apple,fast-die-effort") == 2 &&
+	       !of_address_to_resource(args->np, 0, &report) &&
+	       !of_property_read_reg(priv->cpu_dev->of_node, 0, &mpidr, NULL) &&
+	       apple_fast_die_matches(mpidr, report.start, args->args[0]);
+}
+
+/*
  * Called at the end of ->init(), with the CPU hotplug lock held.  The core
  * fills policy->related_cpus only after ->init() returns, and may call ->exit()
  * before it does, so the limit keeps its own copy of the cluster's CPUs.
@@ -2480,24 +2630,23 @@ static int apple_fast_die_init(struct cpufreq_policy *policy,
 	struct apple_fast_die *fd;
 	unsigned int cpu, i, n = 0;
 	bool have_power = true;
-	u8 effort;
 	int parsed, ret;
 
 	parsed = of_parse_phandle_with_fixed_args(cluster, "apple,fast-die-effort",
 						  1, 0, &args);
-	/*
-	 * A disabled report means the board does not run the PMP: there is no
-	 * effort to follow, as without the property.  The SoC's dtsi can then
-	 * describe the lanes once for every board.
-	 */
+	if (parsed == -ENOENT && !of_property_present(cluster, "apple,fast-die-effort") &&
+	    !apple_fast_die_required(priv->info))
+		return 0;
 	if (!parsed && !of_device_is_available(args.np) &&
-	    !priv->info->needs_thermal_policy) {
+	    !apple_fast_die_required(priv->info)) {
 		of_node_put(args.np);
 		return 0;
 	}
-	/* Required thermal admission must fail closed with an older DT. */
-	if (parsed == -ENOENT && !priv->info->needs_thermal_policy)
-		return 0;
+	if (!parsed && priv->info->fast_die_report &&
+	    !apple_fast_die_local_lane(priv, cluster, &args)) {
+		of_node_put(args.np);
+		parsed = -EINVAL;
+	}
 
 	while (policy->freq_table[n].frequency != CPUFREQ_TABLE_END)
 		n++;
@@ -2552,20 +2701,15 @@ static int apple_fast_die_init(struct cpufreq_policy *policy,
 			 "invalid apple,fast-die-effort (%d): CPUs %*pbl stay limited to %u kHz\n",
 			 parsed, cpumask_pr_args(fd->cpus), fd->fallback);
 		fd->warned = true;
+		fd->error = parsed;
 	} else {
 		fd->report = args.np;
 		fd->lane = args.args[0];
 	}
 
 	/* Sample once at init so CPUs are not throttled when PMP is already running. */
-	if (fd->report &&
-	    !apple_pmp_report_fast_die_effort(fd->report, fd->lane, &effort)) {
-		fd->limit = apple_fast_die_limit(fd, effort);
-	} else {
-		/* Hold the fallback limit until a sample finds the PMP running. */
-		fd->limit = fd->fallback;
-		fd->waiting = true;
-	}
+	fd->effort = -1;
+	fd->limit = apple_fast_die_read_limit(fd);
 	ret = freq_qos_add_request(&policy->constraints, &fd->req, FREQ_QOS_MAX,
 				   fd->limit);
 	if (ret < 0)
@@ -2642,6 +2786,16 @@ static void apple_fast_die_resume(struct apple_fast_die *fd)
 	if (!fd->suspended) {
 		spin_unlock_bh(&fd->lock);
 		return;
+	}
+	/*
+	 * The first governor request after online uses the QoS aggregate.
+	 * Publish before returning, while sampling is still suspended and
+	 * the previous worker has been drained. QoS notifiers may sleep.
+	 */
+	if (fd->report && apple_fast_die_update_limit(fd)) {
+		spin_unlock_bh(&fd->lock);
+		apple_fast_die_publish(fd);
+		spin_lock_bh(&fd->lock);
 	}
 	fd->suspended = false;
 	apple_fast_die_arm(fd);
@@ -2994,11 +3148,9 @@ static void apple_soc_cpufreq_exit(struct cpufreq_policy *policy)
 }
 
 /*
- * Where a cluster needs a thermal owner, the thermal consumer owns QoS requests
- * and a cooling device for the whole policy lifetime, and takes ownership only
- * once. Last-CPU offline must therefore retain the frequency table, MMIO and
- * thermal ownership until the policy itself is removed. Other SoCs retain their
- * existing init/exit lifecycle, including fast-die timer teardown.
+ * Thermal owners and cpufreq cooling devices outlive the last CPU going
+ * offline. Keep the policy's frequency table, MMIO and thermal ownership
+ * until the policy itself is removed.
  */
 static int apple_soc_cpufreq_online(struct cpufreq_policy *policy)
 {
@@ -3057,11 +3209,25 @@ static struct cpufreq_driver apple_soc_cpufreq_driver = {
 	.resume		= apple_soc_cpufreq_resume,
 };
 
-static bool __init apple_soc_cpufreq_needs_thermal_owner(void)
+static bool __init apple_soc_cpufreq_keep_policy(void)
 {
 	const struct apple_soc_cpufreq_info *info;
 	const struct of_device_id *match;
 	struct device_node *np;
+
+	/*
+	 * Match of_cpufreq_cooling_register(). The cooling device may still
+	 * index policy->freq_table to change its QoS limit while offline.
+	 * The hotplug callbacks are shared by all policies in this driver.
+	 */
+	if (IS_ENABLED(CONFIG_CPU_FREQ_THERMAL)) {
+		for_each_of_cpu_node(np) {
+			if (of_property_present(np, "#cooling-cells")) {
+				of_node_put(np);
+				return true;
+			}
+		}
+	}
 
 	for_each_matching_node_and_match(np, apple_soc_cpufreq_of_match, &match) {
 		info = match->data;
@@ -3097,7 +3263,7 @@ static int __init apple_soc_cpufreq_module_init(void)
 		apple_soc_cpufreq_driver.set_boost = NULL;
 	}
 
-	if (apple_soc_cpufreq_needs_thermal_owner()) {
+	if (apple_soc_cpufreq_keep_policy()) {
 		apple_soc_cpufreq_driver.online = apple_soc_cpufreq_online;
 		apple_soc_cpufreq_driver.offline = apple_soc_cpufreq_offline;
 	}

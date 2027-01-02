@@ -1934,6 +1934,50 @@ static u64 apple_smc_saved_stamp(void)
 	return __arch_counter_get_cntpct();
 }
 
+/*
+ * The saved-context guard before a sleep. An ordinary command in flight must not cost the sleep.
+ * Whoever got the mutex has waited for that command: it was answered, or given up after
+ * SMC_TIMEOUT_MS. In that case the late reply gets the same time once more, as before a write. An
+ * SMC that doesn't answer by then is stuck, and the sleep is refused.
+ */
+static int apple_smc_sleep_guard(struct apple_smc *smc)
+{
+	u64 reply;
+	int ret;
+
+	lockdep_assert_held(&smc->mutex);
+	ret = apple_smc_saved_guard(smc);
+	if (ret != -EBUSY || smc->saved_recovery)
+		return ret;
+	if (apple_smc_wait_reply(smc, &reply))
+		dev_err(smc->dev, "Earlier command still pending, not sleeping\n");
+	return apple_smc_saved_guard(smc);
+}
+
+static int apple_smc_saved_open(struct apple_smc *smc)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_saved_open, smc);
+
+	return apple_rtkit_m5_saved_begin(smc->rtk, SMC_ENDPOINT, apple_smc_saved_stamp);
+}
+
+static void apple_smc_saved_close(struct apple_smc *smc)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_saved_close, smc);
+
+	apple_rtkit_m5_saved_end(smc->rtk);
+}
+
+static bool apple_smc_saved_unresolved(struct apple_smc *smc)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_saved_unresolved, smc);
+
+	return apple_rtkit_m5_saved_unresolved(smc->rtk);
+}
+
 static int apple_smc_sleep_saved_begin(void *data)
 {
 	struct apple_smc *smc = data;
@@ -1946,9 +1990,9 @@ static int apple_smc_sleep_saved_begin(void *data)
 	    (!smc->sleep_policy && !apple_sleep_smc_defer_notice() &&
 	     !(smc->managed_warned && apple_sleep_managed_ans())))
 		return -EOPNOTSUPP;
-	if (!mutex_trylock(&smc->mutex))
-		return -EBUSY;
-	ret = apple_smc_saved_guard(smc);
+	/* The mailbox's interrupt has IRQF_NO_SUSPEND: a command in flight still gets its reply. */
+	mutex_lock(&smc->mutex);
+	ret = apple_smc_sleep_guard(smc);
 	if (!ret && (smc->atomic_mode || smc->ap_notified))
 		ret = -EBUSY;
 	if (ret) {
@@ -1960,13 +2004,11 @@ static int apple_smc_sleep_saved_begin(void *data)
 	 */
 	smc->saved_blocked = true;
 	mutex_unlock(&smc->mutex);
-	ret = apple_rtkit_m5_saved_begin(smc->rtk, SMC_ENDPOINT, apple_smc_saved_stamp);
+	ret = apple_smc_saved_open(smc);
 	if (ret)
 		goto unblock;
-	if (!mutex_trylock(&smc->mutex)) {
-		ret = -EBUSY;
-		goto end;
-	}
+	/* With the gate closed nobody holds the mutex while waiting for a reply. */
+	mutex_lock(&smc->mutex);
 	smc->saved_scope = true;
 	smc->saved_committed = false;
 	smc->saved_pmvc_sent = false;
@@ -1977,9 +2019,8 @@ static int apple_smc_sleep_saved_begin(void *data)
 	if (!ret)
 		return 0; /* held until platform wake in the SAME suspend task */
 	smc->saved_scope = false;
-	mutex_unlock(&smc->mutex);
-end:
-	apple_rtkit_m5_saved_end(smc->rtk);
+	apple_smc_saved_close(smc);
+	goto unblock_locked;
 unblock:
 	/* Begin never posts a command or AP notice. A clean setup refusal must
 	 * not poison normal SMC or suppress the earlier slpw/waka rollback.
@@ -1987,8 +2028,9 @@ unblock:
 	 * before SRAM/TX; no callback/work flush is awaited under this lock.
 	 */
 	mutex_lock(&smc->mutex);
+unblock_locked:
 	smc->saved_recovery = smc->saved_pending || smc->saved_fault ||
-		smc->ap_notified || apple_rtkit_m5_saved_unresolved(smc->rtk);
+		smc->ap_notified || apple_smc_saved_unresolved(smc);
 	smc->saved_blocked = false;
 	smc->saved_restore_error = smc->saved_recovery ? ret : 0;
 	smc->saved_notice_error = ret;
@@ -2020,13 +2062,26 @@ static int apple_smc_sleep_saved_release(void *data, bool wake_ap)
 		ret = restore ?: smc->saved_fault;
 	if (!ret && smc->saved_pending)
 		ret = -EBUSY;
-	smc->saved_restore_error = ret;
-	smc->saved_recovery = !!ret;
 	smc->saved_scope = false;
 	smc->saved_committed = false;
+	/*
+	 * Close RTKit's saved lane while still holding smc->mutex and before
+	 * clearing saved_blocked. apple_rtkit_m5_saved_end() only queues
+	 * deferred replay work and re-enables mailbox RX without running or
+	 * flushing callbacks, so holding the mutex cannot deadlock, keeps
+	 * concurrent callers out until saved mode ends, and prevents replayed
+	 * notifications from observing saved_blocked == true and getting a
+	 * spurious -EBUSY.
+	 */
+	apple_smc_saved_close(smc);
+	if (!ret)
+		ret = READ_ONCE(smc->saved_fault);
+	if (!ret && apple_smc_saved_unresolved(smc))
+		ret = -EIO;
+	smc->saved_restore_error = ret;
+	smc->saved_recovery = !!ret;
 	smc->saved_blocked = false;
 	mutex_unlock(&smc->mutex);
-	apple_rtkit_m5_saved_end(smc->rtk);
 	/* Original refusal stays a refusal; this result describes restoration. */
 	return ret;
 }
@@ -2259,7 +2314,7 @@ static const struct apple_sleep_smc_saved_ops apple_smc_saved_ops = {
  * transport is the saved lane: no scheduler, jiffies, IRQ worker or SRAM reuse
  * is needed after the peer stops. Unrelated notifications are retained until
  * resume, except on gen 1, whose are drained once the AP's power-down is
- * answered.
+ * answered. With one retained this returns 1, as .commit_notice does.
  */
 static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 {
@@ -2300,7 +2355,7 @@ static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 		goto out;
 	mdelay(SMC_SLEEP_ARM_MS);
 	smc->ap_notified = true;
-	ret = apple_rtkit_m5_saved_ap_power(smc->rtk, false, sent, ack);
+	ret = apple_smc_saved_ap_idle(smc, sent, ack);
 	if (!ret) {
 		/* Gen 1: what the SMC posted with its answer, out of the mailbox first */
 		if (apple_sleep_smc_gen1_keys())
@@ -2309,7 +2364,7 @@ static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 	}
 out:
 	smc->saved_notice_error = ret;
-	return ret;
+	return ret ?: apple_smc_saved_event(smc);
 }
 
 static int apple_smc_sleep_saved_write_u32(void *data, u32 key, u32 value)
@@ -2368,33 +2423,11 @@ static int apple_smc_prepare_policy(struct apple_smc *smc)
 	return apple_sleep_smc_register_saved(smc->dev, &apple_smc_saved_ops, smc);
 }
 
-/*
- * The saved-context guard, under the command mutex, without waiting for it: a sleep a user asks
- * for doesn't wait on a stuck command. The re-entry right after a counted dark wake does, for at
- * most SMC_DARK_REENTRY_MS: the notification of the event that woke it is still being handled
- * then, its ordinary command in flight, and refusing ended every dark wake in a full one.
- */
-#define SMC_DARK_REENTRY_MS	2000
-
 static int apple_smc_prepare_guard(struct apple_smc *smc)
 {
-	unsigned int ms = 0, limit = smc->dark_wakes ? SMC_DARK_REENTRY_MS : 0;
-	int ret;
+	guard(mutex)(&smc->mutex);
 
-	for (;;) {
-		ret = -EBUSY;
-		if (mutex_trylock(&smc->mutex)) {
-			ret = apple_smc_saved_guard(smc);
-			mutex_unlock(&smc->mutex);
-		}
-		if (ret != -EBUSY || ms >= limit)
-			break;
-		msleep(10);
-		ms += 10;
-	}
-	if (ms)
-		dev_info(smc->dev, "dark wake's re-entry: the SMC was busy for %u ms (%d)\n", ms, ret);
-	return ret;
+	return apple_smc_sleep_guard(smc);
 }
 
 /*
@@ -2511,17 +2544,8 @@ static int apple_smc_prepare(struct device *dev)
 
 	if (!pm_suspend_via_firmware())
 		return 0;
-	if (apple_sleep_smc_policy()) {
-		int ret = 0;
-
-		if (smc->saved_enabled) {
-			/* A sleep right after a dark wake finds the wake's commands in flight */
-			mutex_lock(&smc->mutex);
-			ret = apple_smc_saved_guard(smc);
-			mutex_unlock(&smc->mutex);
-		}
-		return ret;
-	}
+	if (apple_sleep_smc_policy())
+		return smc->saved_enabled ? apple_smc_prepare_guard(smc) : 0;
 	return apple_smc_sleep_prepare(smc);
 }
 

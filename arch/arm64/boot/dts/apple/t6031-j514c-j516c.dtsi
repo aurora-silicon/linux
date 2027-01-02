@@ -75,9 +75,76 @@
 	};
 };
 
+/*
+ * DRAM interface class for M3 Max (T6031): 512-bit LPDDR5-6400, the 400 GB/s
+ * class (eight 64-bit AMCC channels). Set here, not in t6031.dtsi, because
+ * T6034 shares t6031.dtsi with a six-channel 384-bit (300 GB/s) topology and
+ * unverified PMP DVFS tables. Lower-state rates remain unqualified; the T6031
+ * PMP DVFS domain table lists five DCS states (0..4). State IDs below describe
+ * firmware DCS states, not PMGR codes.
+ */
+/ {
+	dram_opp: opp-table-dram {
+		compatible = "operating-points-v2-apple-dram";
+		opp-shared;
+
+		opp-0 {
+			opp-level = <0>;
+		};
+
+		opp-1 {
+			opp-level = <1>;
+		};
+
+		opp-2 {
+			opp-level = <2>;
+		};
+
+		opp-3 {
+			opp-level = <3>;
+		};
+
+		opp-4 {
+			opp-level = <4>;
+			opp-hz = /bits/ 64 <3200000000>;
+			apple,data-rate = /bits/ 64 <6400000000>;
+		};
+	};
+};
+
 &pmp_report {
+	operating-points-v2 = <&dram_opp>;
+	apple,dram-type = "lpddr5";
+	apple,data-bus-width = <512>;
+	apple,dcs-state-count = <5>;
+	apple,peak-bandwidth-bytes-per-second = /bits/ 64 <409600000000>;
+	apple,bandwidth-class-bytes-per-second = /bits/ 64 <400000000000>;
 	/* SOC/fabric state 2 (class 0x21), DCS state 4 (class 0x25) on CPU/GPU demand. */
 	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+};
+
+&pmp_report_venc0_sys {
+	status = "okay";
+};
+
+&pmp_report_venc1_sys {
+	status = "okay";
+};
+
+&pmp_report_msr0 {
+	status = "okay";
+};
+
+&pmp_report_msr1 {
+	status = "okay";
+};
+
+&pmp_report_scodec {
+	status = "okay";
+};
+
+&pmp_report_prores {
+	status = "okay";
 };
 
 /*
@@ -181,9 +248,45 @@
 /*
  * The T6031 video decoder snoops the CPU caches. Set here, not in
  * t6031.dtsi, because the T6034 boards share that file and are untested.
+ * Wire AVD, AVE, scaler and ProRes engines to their PMP performance requests
+ * here for the same reason.
  */
 &avd {
+	power-domains = <&ps_avd_sys>, <&pmp_report_avd_sys>;
+	power-domain-names = "core", "perf";
 	dma-coherent;
+};
+
+&ave0 {
+	power-domains = <&ps_venc0_dma>, <&ps_venc0_pipe4>,
+			<&ps_venc0_pipe5>, <&ps_venc0_me0>,
+			<&ps_venc0_me1>, <&pmp_report_venc0_sys>;
+	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
+};
+
+&ave1 {
+	power-domains = <&ps_venc1_dma>, <&ps_venc1_pipe4>,
+			<&ps_venc1_pipe5>, <&ps_venc1_me0>,
+			<&ps_venc1_me1>, <&pmp_report_venc1_sys>;
+	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
+};
+
+&scaler0 {
+	power-domains = <&ps_msr0>, <&ps_msr0_ase_core>, <&pmp_report_msr0>;
+};
+
+&scaler1 {
+	power-domains = <&ps_msr1>, <&ps_msr1_ase_core>, <&pmp_report_msr1>;
+};
+
+&apr0 {
+	power-domains = <&ps_scodec>, <&pmp_report_scodec>;
+	power-domain-names = "core", "perf";
+};
+
+&apr1 {
+	power-domains = <&ps_prores>, <&pmp_report_prores>;
+	power-domain-names = "core", "perf";
 };
 
 /* apple_sep enables the SEP and its DART when it loads. */

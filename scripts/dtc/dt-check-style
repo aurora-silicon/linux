@@ -1194,6 +1194,10 @@ def check_block(text, mode, file_type):
 # Input drivers (YAML examples vs raw DTS)
 # ---------------------------------------------------------------------------
 
+class InputError(Exception):
+    pass
+
+
 def _yaml_loader():
     return ruamel.yaml.YAML()
 
@@ -1205,9 +1209,7 @@ def iter_yaml_examples(filepath):
         with open(filepath, encoding='utf-8') as f:
             data = yaml.load(f)
     except Exception as e:
-        print('%s: error loading YAML: %s' % (filepath, e),
-              file=sys.stderr)
-        return
+        raise InputError('%s: error loading YAML: %s' % (filepath, e)) from e
     if not isinstance(data, dict) or 'examples' not in data:
         return
     examples = data['examples']
@@ -1229,8 +1231,7 @@ def iter_dts_file(filepath):
         with open(filepath, encoding='utf-8') as f:
             text = f.read()
     except Exception as e:
-        print('%s: error reading: %s' % (filepath, e), file=sys.stderr)
-        return
+        raise InputError('%s: error reading: %s' % (filepath, e)) from e
     yield (text, 1, None)
 
 
@@ -1267,12 +1268,17 @@ def collect_findings(filepath, mode):
         return (['%s: unknown file type, skipping' % filepath], 0)
 
     out = []
-    for text, base, idx in iterator:
-        for lineno, rule, msg in check_block(text, mode, file_type):
-            abs_line = base + lineno - 1
-            ex_tag = '' if idx is None else ' example %d' % idx
-            out.append('%s:%d:%s [%s] %s' %
-                       (filepath, abs_line, ex_tag, rule, msg))
+    try:
+        for text, base, idx in iterator:
+            for lineno, rule, msg in check_block(text, mode, file_type):
+                abs_line = base + lineno - 1
+                ex_tag = '' if idx is None else ' example %d' % idx
+                out.append('%s:%d:%s [%s] %s' %
+                           (filepath, abs_line, ex_tag, rule, msg))
+    except InputError as e:
+        # A failed read/parse is not a clean input. Report it through
+        # the worker result so diagnostics retain input order.
+        out.append(str(e))
     return (out, len(out))
 
 
@@ -1324,9 +1330,12 @@ def main():
             jobs = int(os.environ['PARALLELISM'])
         except (KeyError, ValueError):
             jobs = os.cpu_count() or 1
+    # A pool does not need more workers than there are input files.
+    # Keep malformed non-positive jobserver values on the serial path.
+    jobs = max(1, min(jobs, len(args.files)))
     # Single-process path: keep import surface small for tests and
     # easy debugging.
-    if jobs == 1 or len(args.files) == 1:
+    if jobs == 1:
         total = 0
         for f in args.files:
             lines, n = collect_findings(f, args.mode)

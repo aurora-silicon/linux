@@ -398,6 +398,7 @@ struct tipd_data {
 	irq_handler_t irq_handler;
 	u64 irq_mask1;
 	size_t tps_struct_size;
+	const struct typec_operations *port_ops;
 	bool apple_pd_contract;
 	bool no_mode_control;
 	int (*remove)(struct tps6598x *tps);
@@ -455,6 +456,8 @@ struct tps6598x {
 	 * tps6598x_disconnect() ends it after shutting down the USB role.
 	 */
 	bool remove_safe_prepared;
+	/* Device is being removed or shut down; written and checked under lock */
+	bool removing;
 
 	struct power_supply *psy;
 	struct power_supply_desc psy_desc;
@@ -538,8 +541,12 @@ struct cd321x_status {
 struct cd321x {
 	struct notifier_block session_pm;
 	bool session_pm_registered;
+	/* The session was stopped for this sleep; only the notifier uses it */
 	bool session_pm_armed;
 	bool session_closed;
+	/* session_work is to restore the session; cleared under tps.lock */
+	bool session_restore;
+	struct work_struct session_work;
 	struct tps6598x tps;
 
 	struct tps6598x_dp_sid_status_reg dp_sid_status;
@@ -559,6 +566,8 @@ struct cd321x {
 	/* SN201202x: the partner's DP status is current for this DP connection */
 	bool dp_sid_valid;
 	struct typec_thunderbolt_switch *tbt_switch;
+	/* The PD driver stops tbt_switch; read without tps.lock by cd321x_session_pm() */
+	bool tbt_pd_ordered;
 	struct notifier_block tbt_notifier;
 	bool tbt_notifier_registered;
 	/* Router that had not bound at probe: look it up when a switch registers */
@@ -667,6 +676,7 @@ int tipd_prepare(struct device *dev);
 void tipd_complete(struct device *dev);
 int tipd_suspend(struct tps6598x *tps);
 int tipd_resume(struct tps6598x *tps);
+void tipd_resume_events(struct tps6598x *tps);
 void tipd_poll_stop(struct tps6598x *tps);
 void tipd_poll_start(struct tps6598x *tps);
 int tipd_usbw_locked(struct tps6598x *tps, u8 mode);
@@ -737,6 +747,8 @@ int tps6598x_pr_swap(struct tps6598x *tps, enum typec_role role,
 		     u32 cmd_timeout_ms, u32 settle_timeout_us, u32 poll_us);
 int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role);
 int tps6598x_pr_set(struct typec_port *port, enum typec_role role);
+int cd321x_dr_set(struct typec_port *port, enum typec_data_role role);
+int cd321x_pr_set(struct typec_port *port, enum typec_role role);
 void tipd_decode_pd_contract(u16 pwr_status, u32 rdo, u32 pdo,
 			     struct tipd_pd_contract *contract);
 unsigned int tipd_parse_rx_source_caps(const u8 *buf, size_t len,

@@ -596,6 +596,69 @@ static void dcp_firmware_t8132_per_node_handoff(struct kunit *test)
 }
 #endif
 
+/* An atomic commit may carry a timing over one engine's rate that is not offered. */
+static void dcp_peer_over_rate_check_v27(struct kunit *test)
+{
+	static const struct {
+		bool may_pair, multi_pipe, over_rate, enabling;
+		int ret;
+	} cases[] = {
+		{ false, false, false, true, 0 },
+		{ false, true, false, true, 0 },
+		{ false, false, true, true, 0 },
+		{ false, true, true, true, -EINVAL },
+		{ false, true, true, false, -EINVAL },
+		{ true, true, false, true, 0 },
+		{ true, false, true, true, 0 },
+		{ true, true, true, true, 0 },
+		{ true, false, true, false, -EINVAL },
+		{ true, true, true, false, -EINVAL },
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct drm_crtc_state *state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
+	struct dcp_display_mode *catalog = kunit_kzalloc(test, sizeof(*catalog), GFP_KERNEL);
+	struct device dev = { .init_name = "dcp-firmware-test" };
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	KUNIT_ASSERT_NOT_NULL(test, catalog);
+	catalog->mode = (struct drm_display_mode){
+		DRM_MODE("3840x2160", DRM_MODE_TYPE_DRIVER, 1380041, 3840, 3848, 3880, 3920, 0,
+			 2160, 2427, 2435, 2445, 0, 0)
+	};
+	dcp->dev = &dev;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp_modes_init(dcp);
+	spin_lock_init(&dcp->metadata.lock);
+	dcp->modes = catalog;
+	dcp->nr_modes = 1;
+	dcp->modes_admitted = true;
+	state->enable = true;
+	state->mode_changed = true;
+	drm_mode_copy(&state->adjusted_mode, &catalog->mode);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		dcp->hw.v27_dual_pipe_peer = cases[i].may_pair;
+		catalog->multi_pipe = cases[i].multi_pipe;
+		dcp->dptxport[0].caps.total_rate = 1400000000;
+		if (cases[i].over_rate)
+			dcp->dptxport[0].caps.total_rate = 1380000000;
+		state->active_changed = cases[i].enabling;
+		KUNIT_EXPECT_EQ_MSG(test, dcp_peer_check_v27(dcp, NULL, state), cases[i].ret,
+				    "case %u", i);
+		if (!cases[i].may_pair)
+			KUNIT_EXPECT_EQ_MSG(test,
+					    dcp_peer_mode_limited_v27(dcp, catalog->mode.clock,
+								      cases[i].multi_pipe),
+					    cases[i].ret == -EINVAL, "case %u", i);
+	}
+
+	/* The catalogue is the test's. */
+	dcp->modes = NULL;
+	dcp->nr_modes = 0;
+	dcp_modes_release(dcp);
+}
+
 /*
  * The T6030 internal panel on firmware 27 (a J516s's catalogue): the profile
  * keeps it at the timing iBoot left it at, as on T6050.  Its external
@@ -699,6 +762,68 @@ static void dcp_firmware_27_t6030_boot_rate(struct kunit *test)
 	dcp_modes_release(dcp);
 }
 
+/*
+ * T8152's main processor drives a MacBook's panel, and external displays on a
+ * Mac mini, whose node has no panel: there it is an external processor in
+ * everything, its failure included.
+ */
+static void dcp_main_processor_without_panel(struct kunit *test)
+{
+	static const char main_dcp[] = "apple,t8152-dcp\0apple,dcp";
+	static const char mini_led[] =
+		"apple,panel-j804\0apple,panel-mini-led\0apple,panel";
+	struct property compatible = {
+		.name = "compatible", .length = sizeof(main_dcp), .value = (void *)main_dcp,
+	};
+	struct property panel_compatible = {
+		.name = "compatible", .length = sizeof(mini_led), .value = (void *)mini_led,
+	};
+	struct device_node panel = {
+		.name = "panel", .full_name = "panel", .properties = &panel_compatible,
+	};
+	struct device_node node = {
+		.name = "dcp", .full_name = "dcp", .properties = &compatible, .child = &panel,
+	};
+	struct device dev = {
+		.init_name = "dcp-main-test",
+		.of_node = &node,
+		.driver = &apple_platform_driver.driver,
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	const struct apple_dcp_hw_data *hw;
+	DECLARE_BITMAP(surfaces, DCP_MAX_PLANES) = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	of_node_init(&panel);
+	of_node_init(&node);
+
+	/* The panel's processor (J804): one timing, no DPTX ports, no failsafe. */
+	hw = dcp_hw_data(&dev);
+	KUNIT_EXPECT_PTR_EQ(test, hw, &apple_dcp_hw_t8152);
+	KUNIT_EXPECT_TRUE(test, hw->only_120hz_modes);
+	KUNIT_EXPECT_FALSE(test, dcp_ext_is_failsafe(&dev));
+
+	node.child = NULL;
+	hw = dcp_hw_data(&dev);
+	KUNIT_EXPECT_PTR_EQ(test, hw, &apple_dcp_hw_t8152_dcpext);
+	KUNIT_EXPECT_TRUE(test, hw->external_processor);
+	KUNIT_EXPECT_FALSE(test, hw->only_120hz_modes);
+	KUNIT_EXPECT_EQ(test, hw->num_dptx_ports, 2);
+	KUNIT_EXPECT_EQ(test, hw->dptx_endpoint, DPTX_ENDPOINT);
+	KUNIT_EXPECT_TRUE(test, hw->dptx_controller);
+	KUNIT_EXPECT_TRUE(test, dcp_ext_is_failsafe(&dev));
+
+	/* On firmware 27.2 its output has a cursor plane, over an XRGB primary too. */
+	dcp->hw = *hw;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_variant_methods("27.2.0", hw->v27_variant);
+	dcp_set_xrgb_alpha(dcp, DCP_FIRMWARE_V_27_0);
+	set_bit(0, surfaces);
+	set_bit(APPLE_CURSOR_SURF, surfaces);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	KUNIT_EXPECT_TRUE(test, apple_dcp_cursor_plane(&dev, dcp, surfaces, APPLE_CURSOR_SURF));
+}
+
 static void dcp_typec_routes_available_children(struct kunit *test)
 {
 	static const char disabled[] = "disabled";
@@ -731,6 +856,51 @@ static void dcp_typec_routes_available_children(struct kunit *test)
 	child_status.length = sizeof(okay);
 	child_status.value = (void *)okay;
 	KUNIT_EXPECT_TRUE(test, dcp_has_available_typec_routes(&parent));
+}
+
+static struct apple_dcp *dcp_fixed_phy_dcp(struct kunit *test, const char *name, const char *path)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct device_node *np = of_find_node_by_path(path);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	of_node_put_kunit(test, np);
+	dcp->dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp->dev);
+	dcp->dev->of_node = np;
+	dcp->fixed_connector_type = dcp_connector_type_from_dt(np);
+	dcp->connector_type = dcp->fixed_connector_type;
+	KUNIT_ASSERT_EQ(test, dcp->fixed_connector_type, DRM_MODE_CONNECTOR_HDMIA);
+	return dcp;
+}
+
+/*
+ * A boot loader that does not hand the HDMI output over leaves its PHY
+ * disabled. A processor that also has Type-C routes goes on without that
+ * output instead of deferring its probe; one with nothing else still waits.
+ * An enabled PHY whose driver is late is waited for, or a slow boot would
+ * lose HDMI.
+ */
+static void dcp_fixed_phy_disabled_probe(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+
+	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, dcp_fixed_phy_test), 0);
+
+	dcp = dcp_fixed_phy_dcp(test, "dcp-hybrid", "/dcp-fixed-phy-test/hybrid");
+	KUNIT_EXPECT_EQ(test, dcp_fixed_phy_get(dcp), 0);
+	KUNIT_EXPECT_NULL(test, dcp->phy);
+	KUNIT_EXPECT_EQ(test, dcp->fixed_connector_type, DRM_MODE_CONNECTOR_USB);
+	KUNIT_EXPECT_EQ(test, dcp->connector_type, DRM_MODE_CONNECTOR_USB);
+
+	dcp = dcp_fixed_phy_dcp(test, "dcp-fixed", "/dcp-fixed-phy-test/fixed-only");
+	KUNIT_EXPECT_EQ(test, dcp_fixed_phy_get(dcp), -EPROBE_DEFER);
+	KUNIT_EXPECT_EQ(test, dcp->fixed_connector_type, DRM_MODE_CONNECTOR_HDMIA);
+
+	dcp = dcp_fixed_phy_dcp(test, "dcp-late", "/dcp-fixed-phy-test/hybrid-late");
+	KUNIT_EXPECT_EQ(test, dcp_fixed_phy_get(dcp), -EPROBE_DEFER);
+	KUNIT_EXPECT_EQ(test, dcp->fixed_connector_type, DRM_MODE_CONNECTOR_HDMIA);
 }
 
 static void dcp_test_ext_idle_cleanup(void *data)
@@ -1713,6 +1883,10 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.0.0", false, true, 0 },
 		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.2.0", false, true, 0x4f },
 		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.0.0", false, true, 0 },
+		{ "t8152-dcpext", &apple_dcp_hw_t8152_dcpext, DEF, V27, "27.2.0",
+		  false, true, 0x4f },
+		{ "t8152-dcpext", &apple_dcp_hw_t8152_dcpext, DEF, V27, "27.0.0",
+		  false, true, 0 },
 		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.2.0", false, true, 0x4f },
 		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.0.0", false, true, 0 },
 		{ "t8122", &apple_dcp_hw_t8122, DEF, DCP_FIRMWARE_V_14_7, NULL,
@@ -1722,9 +1896,13 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.3.0", false, true, 0 },
 		{ "t6030", &apple_dcp_hw_t6030, DEF, DCP_FIRMWARE_V_14_7, NULL,
 		  false, false, 0 },
+		{ "t8132", &apple_dcp_hw_t8132_v27, DEF, V27, "27.2.0", false, true, 0x4f },
+		{ "t8132", &apple_dcp_hw_t8132_v27, DEF, V27, "27.0.0", false, true, 0 },
+		{ "t8132", &apple_dcp_hw_t8132_v27, DEF, V27, "27.3.0", false, true, 0 },
 		/* Unverified or refusing (T8112/J493) panels and externals stay off. */
 		{ "t8112", &apple_dcp_hw_t8112, DEF, V27, "27.2.0", false, false, 0 },
-		{ "t8132", &apple_dcp_hw_t8132_v27, DEF, V27, "27.2.0", false, false, 0 },
+		{ "t8132-ext", &apple_dcp_hw_t8132_dcpext_v27, DEF, V27, "27.2.0",
+		  false, false, 0 },
 		{ "t6030-ext", &apple_dcp_hw_t6030_dcpext, DEF, V27, "27.2.0",
 		  false, false, 0 },
 		{ "t6031", &apple_dcp_hw_t6031, DEF, V27, "27.2.0", false, false, 0 },
@@ -2013,6 +2191,40 @@ static void dcp_ext272_dark_wake_keeps_stopped(struct kunit *test)
 	dcp_ext272_unbind_native(dcp);
 	KUNIT_EXPECT_FALSE(test, x->dark_held);
 }
+
+/*
+ * Through suspend-to-idle the firmware keeps running and keeps driving the PHY
+ * of its output, so the PHY's device goes on the wakeup path with the DCP's.
+ */
+static void dcp_ext272_s2idle_holds_phy(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_ext272 *x = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+	struct device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	struct device *provider = kunit_kzalloc(test, sizeof(*provider), GFP_KERNEL);
+	struct phy *phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+	unsigned long dummy_rtk = 1;
+	u32 dummy_reg = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, provider);
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	phy->dev.parent = provider;
+	dcp->dev = dev;
+	dcp->phy = phy;
+	dcp->ext272 = x;
+	dcp->rtk = (struct apple_rtkit *)&dummy_rtk;
+	dcp->coproc_reg = (void __iomem *)&dummy_reg;
+	x->running = true;
+
+	pm_suspend_clear_flags();
+	KUNIT_EXPECT_EQ(test, dcp_ext272_suspend(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, x->stopped);
+	KUNIT_EXPECT_TRUE(test, dev->power.wakeup_path);
+	KUNIT_EXPECT_TRUE(test, provider->power.wakeup_path);
+}
 #endif
 
 /*
@@ -2126,6 +2338,30 @@ static void dcp_firmware_clock_disp_bases(struct kunit *test)
 			fx->dcp.disp_firmware_base[fx->dcp.disp_bw_scratch_index] +
 			fx->dcp.disp_bw_scratch_offset,
 			0x302820000ULL);
+}
+
+/* T8112's panel keeps still pictures on firmware 27; its external DCP does not. */
+static void dcp_firmware_27_t8112_idle_cache(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->hw = apple_dcp_hw_t8112;
+	dcp->main_display = true;
+	dcp->panel.width_mm = 1;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_ASSERT_TRUE(test, dcp_has_panel(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_supported(dcp));
+
+	/* A Mac mini drives a monitor from this processor. */
+	dcp->panel.width_mm = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+	dcp->panel.width_mm = 1;
+
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
+
+	KUNIT_EXPECT_FALSE(test, apple_dcp_hw_t8112_dcpext.v27_idle_cache);
 }
 
 /*
@@ -2372,6 +2608,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_27_pin_precedence),
 	KUNIT_CASE(dcp_firmware_27_h17p_variant),
 	KUNIT_CASE(dcp_firmware_h17p_pin_needs_26),
+	KUNIT_CASE(dcp_firmware_27_t8112_idle_cache),
 	KUNIT_CASE(dcp_firmware_27_t8140_external_profile),
 	KUNIT_CASE(dcp_firmware_clock_disp_bases),
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
@@ -2379,11 +2616,14 @@ static struct kunit_case dcp_firmware_cases[] = {
 #endif
 	KUNIT_CASE(dcp_firmware_27_t6030_boot_rate),
 	KUNIT_CASE(dcp_firmware_t6034_ext_admission),
+	KUNIT_CASE(dcp_main_processor_without_panel),
 	KUNIT_CASE(dcp_typec_routes_available_children),
+	KUNIT_CASE(dcp_fixed_phy_disabled_probe),
 	KUNIT_CASE(dcp_h17p_external_refusal_disables_routes),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
 	KUNIT_CASE(dcp_ext_idle_hdmi_busy_guards),
 	KUNIT_CASE(dcp_ext_idle_audio_domains),
+	KUNIT_CASE(dcp_peer_over_rate_check_v27),
 	KUNIT_CASE(dcp_ext_idle_audio_dma_pin),
 	KUNIT_CASE(dcp_v27_ext_wake_transport_errors),
 	KUNIT_CASE(dcp_ext_idle_failed_suspend),
@@ -2393,6 +2633,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
 	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),
+	KUNIT_CASE(dcp_ext272_s2idle_holds_phy),
 #endif
 	{}
 };

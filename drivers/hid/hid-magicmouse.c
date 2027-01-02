@@ -133,6 +133,30 @@ module_param_cb(haptic_click_level, &param_ops_haptic_click_level,
 MODULE_PARM_DESC(haptic_click_level,
 		 "click strength preset: light, medium (default), or firm");
 
+static u8 haptic_primary_force;
+
+static int param_set_haptic_primary_force(const char *val, const struct kernel_param *kp)
+{
+	u8 *force = kp->arg;
+	u8 stop;
+
+	if (kstrtou8(val, 0, &stop) || stop >= ARRAY_SIZE(magicmouse_primary_press))
+		return -EINVAL;
+
+	WRITE_ONCE(*force, stop);
+	return 0;
+}
+
+static const struct kernel_param_ops param_ops_haptic_primary_force = {
+	.set = param_set_haptic_primary_force,
+	.get = param_get_byte,
+};
+
+module_param_cb(haptic_primary_force, &param_ops_haptic_primary_force,
+		&haptic_primary_force, 0644);
+MODULE_PARM_DESC(haptic_primary_force,
+		 "primary click pressure, 1 (lightest) to 5 (firmest), 0 follows haptic_click_level (default)");
+
 /*
  * Host-driven click feedback: hold the actuator in host-controlled mode and
  * play the pulses from here, which is the only way to change how a press
@@ -218,6 +242,11 @@ static const struct haptic_threshold_param haptic_release_threshold_param = {
 module_param_cb(haptic_release_threshold, &param_ops_haptic_threshold,
 		(void *)&haptic_release_threshold_param, 0644);
 MODULE_PARM_DESC(haptic_release_threshold, "finger pressure at which a click ends (default 75)");
+
+static bool haptic_deep_enabled = true;
+module_param(haptic_deep_enabled, bool, 0644);
+MODULE_PARM_DESC(haptic_deep_enabled,
+		 "enable the Force Click key and deep press and release feedback (default on)");
 
 /*
  * A deep click is a second, firmer press within one click, the way Force Touch
@@ -425,6 +454,7 @@ struct effect_job {
  * @haptic_lock: Serializes input queueing with system-sleep state changes.
  * @haptic_force: Filtered Force Touch click and deep-click state machine.
  * @haptic_suspended: The transport is suspending or suspended; send nothing.
+ * @haptic_removing: Haptics are tearing down; queue no further work.
  * @haptic_motion: Finger motion state used to raise the press threshold during
  *                 gliding and multi-finger gestures.
  * @fw_click: The MTP actuator firmware's own press and release waveforms
@@ -481,6 +511,7 @@ struct magicmouse_sc {
 	spinlock_t haptic_lock;
 	struct magicmouse_force_state haptic_force;
 	bool haptic_suspended;
+	bool haptic_removing;
 	struct magicmouse_haptic_motion haptic_motion;
 	struct {
 		bool read;
@@ -1469,6 +1500,10 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 		if (touch_states) {
 			struct mtp_palm_config cfg = magicmouse_mtp_limits(msc->mtp_tool_res);
 
+			magicmouse_mtp_set_x_bounds(&cfg,
+						    input_abs_get_min(input, ABS_MT_POSITION_X),
+						    input_abs_get_max(input, ABS_MT_POSITION_X),
+						    input_abs_get_res(input, ABS_MT_POSITION_X));
 			magicmouse_mtp_update_palms(cfg, msc->mtp_palm_ids,
 						    msc->mtp_palm_classed, msc->mtp_landed,
 						    data + hdr_sz, num_fingers);
@@ -1566,7 +1601,7 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
  *   48       section tag, 0x02
  *   49       section header size (8)
  *   50       contact record size (48)
- *   51       section payload size, header + count * record size
+ *   51       section payload size (le16), header + count * record size
  *   53       number of contact records
  *   59       bit 4: physical button
  *   52       section header, 8 bytes, then count records of 48 bytes:
@@ -1607,7 +1642,7 @@ static int magicmouse_raw_event_mtp_v2(struct hid_device *hdev, u8 *data, int si
 	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
 	struct input_dev *input = msc->input;
 	struct magicmouse_haptic_contact haptic_contacts[MAX_CONTACTS];
-	int count, i, n = 0;
+	int count, len, i, n = 0;
 	unsigned int n_haptic = 0;
 	int major[MAX_CONTACTS], minor[MAX_CONTACTS], force[MAX_CONTACTS];
 	struct magicmouse_force_sample force_sample = {};
@@ -1618,10 +1653,11 @@ static int magicmouse_raw_event_mtp_v2(struct hid_device *hdev, u8 *data, int si
 		return 0;
 
 	count = data[MTP_V2_COUNT];
+	/* Six records already need more than one byte of length. */
+	len = get_unaligned_le16(data + MTP_V2_SECTION + 3);
 	if (count > MAX_CONTACTS ||
-	    data[MTP_V2_SECTION + 3] !=
-	    data[MTP_V2_SECTION + 1] + count * data[MTP_V2_SECTION + 2] ||
-	    size < MTP_V2_SECTION + 4 + data[MTP_V2_SECTION + 3])
+	    len != data[MTP_V2_SECTION + 1] + count * data[MTP_V2_SECTION + 2] ||
+	    size < MTP_V2_SECTION + 4 + len)
 		return 0;
 
 	for (i = 0; i < count; i++) {
@@ -2179,7 +2215,7 @@ static void magicmouse_mode_worker(struct work_struct *ws)
 	int ret;
 
 	guard(mutex)(&msc->haptics->auto_trigger_mutex);
-	if (msc->haptic_suspended)
+	if (msc->haptic_suspended || msc->haptic_removing)
 		return;
 
 	if (READ_ONCE(haptic_press) || magicmouse_haptic_effects_loaded(msc))
@@ -2220,8 +2256,8 @@ static int param_set_haptic_press(const char *val,
 	guard(mutex)(&magicmouse_haptic_list_lock);
 	list_for_each_entry(msc, &magicmouse_haptic_devs, haptic_list) {
 		scoped_guard(spinlock_irqsave, &msc->haptic_lock) {
-			if (!msc->haptic_suspended && msc->haptics &&
-			    msc->haptics->wq)
+			if (!msc->haptic_suspended && !msc->haptic_removing &&
+			    msc->haptics && msc->haptics->wq)
 				queue_work(msc->haptics->wq,
 					   &msc->haptic_mode_work);
 		}
@@ -2245,11 +2281,11 @@ static void magicmouse_haptic_pulses(struct magicmouse_sc *msc, u16 usage,
 	unsigned int i;
 	int ret;
 
-	if (!pulses)
+	if (!pulses || (deep && !READ_ONCE(haptic_deep_enabled)))
 		return;
 
 	guard(mutex)(&msc->haptics->auto_trigger_mutex);
-	if (msc->haptic_suspended)
+	if (msc->haptic_suspended || msc->haptic_removing)
 		return;
 
 	actuator = magicmouse_get_actuator(msc);
@@ -2276,10 +2312,15 @@ static void magicmouse_haptic_pulses(struct magicmouse_sc *msc, u16 usage,
 
 	use_fw = magicmouse_haptic_waveform_level(msc, actuator, usage, level,
 						  &strength, &softness);
-	gap = (deep && haptic_deep_gap_ms) ? haptic_deep_gap_ms
-					   : haptic_pulse_gap_ms;
+	gap = haptic_pulse_gap_ms;
+	if (deep && usage != (HID_HP_WAVEFORMRELEASE & HID_USAGE) && haptic_deep_gap_ms)
+		gap = haptic_deep_gap_ms;
 
 	for (i = 0; i < pulses; i++) {
+		/* Force Click can be disabled while waiting for the actuator. */
+		if (deep && !READ_ONCE(haptic_deep_enabled))
+			return;
+
 		ret = magicmouse_taptic_play(msc, actuator, usage, strength,
 					     softness, level, use_fw);
 		if (ret) {
@@ -2319,7 +2360,7 @@ static void magicmouse_haptic_release_mode_locked(struct magicmouse_sc *msc)
 {
 	struct hid_device *actuator;
 
-	if (msc->haptic_suspended ||
+	if (msc->haptic_suspended || msc->haptic_removing ||
 	    READ_ONCE(msc->haptics->mode) != HID_HAPTIC_MODE_HOST)
 		return;
 
@@ -2375,7 +2416,7 @@ static void magicmouse_deep_release_worker(struct work_struct *ws)
 	if (!haptic_press)
 		return;
 
-	magicmouse_haptic_pulses(msc, HID_HP_WAVEFORMRELEASE & HID_USAGE, false,
+	magicmouse_haptic_pulses(msc, HID_HP_WAVEFORMRELEASE & HID_USAGE, true,
 				 max_t(u8, haptic_release_pulses, 1));
 }
 
@@ -2422,7 +2463,7 @@ static void magicmouse_haptic_note_motion(struct magicmouse_sc *msc,
 	res_y = input_abs_get_res(msc->input, ABS_MT_POSITION_Y);
 
 	guard(spinlock_irqsave)(&msc->haptic_lock);
-	if (msc->haptic_suspended)
+	if (msc->haptic_suspended || msc->haptic_removing)
 		return;
 
 	magicmouse_haptic_update_motion(&msc->haptic_motion, contacts, count,
@@ -2488,17 +2529,13 @@ static void magicmouse_cancel_clicks(struct magicmouse_sc *msc)
  * Returns the button state to report. Playing the waveform sleeps, so it is
  * left to the workqueue.
  */
-static bool magicmouse_haptic_click(struct magicmouse_sc *msc,
-				    const struct magicmouse_force_sample *sample,
-				    bool firmware_button)
+static bool magicmouse_haptic_process_click(struct magicmouse_sc *msc,
+					    const struct magicmouse_force_sample *sample,
+					    bool firmware_button, bool deep_enabled)
 {
 	enum magicmouse_click_level level = READ_ONCE(haptic_click_level);
-	u16 press_thr = magicmouse_haptic_threshold(
-		READ_ONCE(haptic_press_threshold),
-		READ_ONCE(haptic_press_threshold_set), level);
-	u16 release_thr = magicmouse_haptic_threshold(
-		READ_ONCE(haptic_release_threshold),
-		READ_ONCE(haptic_release_threshold_set), level);
+	u8 force = READ_ONCE(haptic_primary_force);
+	u16 press_thr, release_thr;
 	u16 deep_thr = magicmouse_haptic_threshold(
 		READ_ONCE(haptic_deep_threshold),
 		READ_ONCE(haptic_deep_threshold_set), level);
@@ -2509,12 +2546,12 @@ static bool magicmouse_haptic_click(struct magicmouse_sc *msc,
 	enum magicmouse_click_event ev;
 	bool host_mode, was_deep;
 
-	if (!msc->haptics || !msc->haptics->wq)
+	if (!msc->haptics)
 		return firmware_button;
 
-	/* Do not leave a suspended report queued to play after resume. */
+	/* Do not leave a suspended or tearing-down report queued. */
 	guard(spinlock_irqsave)(&msc->haptic_lock);
-	if (msc->haptic_suspended)
+	if (msc->haptic_suspended || msc->haptic_removing || !msc->haptics->wq)
 		return firmware_button;
 
 	host_mode = READ_ONCE(msc->haptics->mode) == HID_HAPTIC_MODE_HOST;
@@ -2539,6 +2576,23 @@ static bool magicmouse_haptic_click(struct magicmouse_sc *msc,
 	 */
 	if (!READ_ONCE(haptic_press))
 		queue_work(msc->haptics->wq, &msc->haptic_mode_work);
+
+	press_thr = magicmouse_haptic_primary_threshold(READ_ONCE(haptic_press_threshold),
+							READ_ONCE(haptic_press_threshold_set),
+							level, force);
+	release_thr = magicmouse_haptic_primary_threshold(READ_ONCE(haptic_release_threshold),
+							  READ_ONCE(haptic_release_threshold_set),
+							  level, force);
+
+	if (!deep_enabled) {
+		deep_thr = 0;
+		deep_release_thr = 0;
+		/* End a held Force Click without scheduling its release pulse. */
+		if (msc->haptic_force.deep_down) {
+			magicmouse_force_key(msc, false);
+			msc->haptic_force.deep_down = false;
+		}
+	}
 
 	was_deep = msc->haptic_force.deep_down;
 	eff_press_thr = msc->haptic_force.button_down ? press_thr :
@@ -2583,6 +2637,14 @@ static bool magicmouse_haptic_click(struct magicmouse_sc *msc,
 	}
 
 	return msc->haptic_force.button_down;
+}
+
+static bool magicmouse_haptic_click(struct magicmouse_sc *msc,
+				    const struct magicmouse_force_sample *sample,
+				    bool firmware_button)
+{
+	return magicmouse_haptic_process_click(msc, sample, firmware_button,
+					      READ_ONCE(haptic_deep_enabled));
 }
 
 #ifdef CONFIG_PM
@@ -2633,6 +2695,8 @@ static void magicmouse_haptic_resume(struct magicmouse_sc *msc)
 
 	/* The workers see the flag and the mode change together. */
 	guard(mutex)(&msc->haptics->auto_trigger_mutex);
+	if (msc->haptic_removing)
+		return;
 	scoped_guard(spinlock_irqsave, &msc->haptic_lock) {
 		if (msc->haptic_force.deep_down)
 			magicmouse_force_key(msc, false);
@@ -2977,7 +3041,7 @@ static int apple_upload_effects(struct input_dev *trackpad_idev,
 	struct magicmouse_sc *msc = hid_get_drvdata(trackpad_hdev);
 	struct hid_haptic_device *haptics = msc->haptics;
 	struct hid_device *actuator;
-	struct effect_job *job = &msc->haptic_effects[effect->id];
+	struct effect_job *job;
 	enum magicmouse_click_level level = READ_ONCE(haptic_click_level);
 	unsigned long flags;
 	u8 strength, softness;
@@ -2994,8 +3058,9 @@ static int apple_upload_effects(struct input_dev *trackpad_idev,
 	}
 
 	guard(mutex)(&haptics->auto_trigger_mutex);
-	if (msc->haptic_suspended)
+	if (msc->haptic_suspended || msc->haptic_removing || !msc->haptic_effects)
 		return -EBUSY;
+	job = &msc->haptic_effects[effect->id];
 	actuator = magicmouse_get_actuator(msc);
 	if (!actuator)
 		return -ENODEV;
@@ -3050,7 +3115,7 @@ static void haptic_playback_worker(struct work_struct *ws)
 	if (!type)
 		return;
 	guard(mutex)(&job->msc->haptics->auto_trigger_mutex);
-	if (job->msc->haptic_suspended)
+	if (job->msc->haptic_suspended || job->msc->haptic_removing)
 		return;
 	if (READ_ONCE(job->msc->haptics->mode) != HID_HAPTIC_MODE_HOST) {
 		ret = apple_taptic_switch_modes(actuator, HID_HAPTIC_MODE_HOST);
@@ -3071,7 +3136,8 @@ static int apple_taptic_playback(struct input_dev *trackpad_idev, int effect_id,
 	struct magicmouse_sc *msc = hid_get_drvdata(trackpad_hdev);
 
 	guard(spinlock_irqsave)(&msc->haptic_lock);
-	if (msc->haptic_suspended)
+	if (msc->haptic_suspended || msc->haptic_removing ||
+	    !msc->haptics || !msc->haptics->wq || !msc->haptic_effects)
 		return 0;
 	if (value)
 		queue_work(msc->haptics->wq, &msc->haptic_effects[effect_id].work);
@@ -3085,6 +3151,9 @@ static int apple_taptic_erase(struct input_dev *trackpad_idev, int effect_id)
 	struct magicmouse_sc *msc = hid_get_drvdata(trackpad_hdev);
 	int i, ret = 0;
 
+	if (!msc->haptic_effects)
+		return 0;
+
 	cancel_work_sync(&msc->haptic_effects[effect_id].work);
 	WRITE_ONCE(msc->haptic_effects[effect_id].effect_type, 0);
 
@@ -3094,9 +3163,10 @@ static int apple_taptic_erase(struct input_dev *trackpad_idev, int effect_id)
 	}
 
 	/* Drain workers before taking the mutex they need. */
-	flush_workqueue(msc->haptics->wq);
+	if (msc->haptics && msc->haptics->wq)
+		flush_workqueue(msc->haptics->wq);
 	guard(mutex)(&msc->haptics->auto_trigger_mutex);
-	if (msc->haptic_suspended)
+	if (msc->haptic_suspended || msc->haptic_removing)
 		return 0;
 	/* Return to device-controlled mode unless host clicks are enabled. */
 	if (!READ_ONCE(haptic_press) &&
@@ -3120,15 +3190,18 @@ static void apple_taptic_destroy(struct ff_device *ff)
 {
 	struct hid_haptic_device *haptic_dev = ff->private;
 	struct magicmouse_sc *msc = hid_get_drvdata(haptic_dev->hdev);
+	struct workqueue_struct *wq;
+	struct effect_job *effects;
 	int ret;
 
 	/* ff->private is devm-allocated; do not let ff-core kfree() it. */
 	ff->private = NULL;
 
-	flush_workqueue(haptic_dev->wq);
-	{
-		guard(mutex)(&haptic_dev->auto_trigger_mutex);
-		if (msc->haptics && READ_ONCE(msc->haptics->mode) == HID_HAPTIC_MODE_HOST) {
+	scoped_guard(mutex, &haptic_dev->auto_trigger_mutex) {
+		scoped_guard(spinlock_irqsave, &msc->haptic_lock)
+			msc->haptic_removing = true;
+		if (!msc->haptic_suspended && msc->haptics &&
+		    READ_ONCE(msc->haptics->mode) == HID_HAPTIC_MODE_HOST) {
 			ret = magicmouse_switch_mode(msc->haptics->input_dev,
 						     HID_HAPTIC_MODE_DEVICE);
 			if (ret)
@@ -3140,11 +3213,19 @@ static void apple_taptic_destroy(struct ff_device *ff)
 		}
 	}
 
-	destroy_workqueue(haptic_dev->wq);
-	haptic_dev->wq = NULL;
+	scoped_guard(spinlock_irqsave, &msc->haptic_lock) {
+		wq = haptic_dev->wq;
+		haptic_dev->wq = NULL;
+		effects = msc->haptic_effects;
+		msc->haptic_effects = NULL;
+	}
 
-	kfree(msc->haptic_effects);
-	msc->haptic_effects = NULL;
+	if (wq) {
+		flush_workqueue(wq);
+		destroy_workqueue(wq);
+	}
+
+	kfree(effects);
 }
 
 /*
@@ -3328,8 +3409,19 @@ static int magicmouse_init_haptics(struct magicmouse_sc *msc, struct hid_device 
  */
 static void magicmouse_quiesce_haptics(struct magicmouse_sc *msc)
 {
+	unsigned int i;
+
 	if (!msc->haptics)
 		return;
+
+	/*
+	 * Gate all queueing before removing from the list and draining work:
+	 * hid_hw_stop() tears down the input/FF device (and haptics->wq)
+	 * before ll_driver->stop() halts incoming HID reports.
+	 */
+	scoped_guard(mutex, &msc->haptics->auto_trigger_mutex)
+		scoped_guard(spinlock_irqsave, &msc->haptic_lock)
+			msc->haptic_removing = true;
 
 	scoped_guard(mutex, &magicmouse_haptic_list_lock)
 		list_del_init(&msc->haptic_list);
@@ -3338,6 +3430,9 @@ static void magicmouse_quiesce_haptics(struct magicmouse_sc *msc)
 	magicmouse_cancel_clicks(msc);
 	cancel_work_sync(&msc->haptic_deep_work);
 	cancel_work_sync(&msc->haptic_deep_release_work);
+	if (msc->haptic_effects)
+		for (i = 0; i < FF_MAX_EFFECTS; i++)
+			cancel_work_sync(&msc->haptic_effects[i].work);
 }
 
 static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
@@ -3817,6 +3912,7 @@ struct magicmouse_lifecycle_state {
 	unsigned int raw_request_calls;
 	bool fake_waveform;
 	unsigned int waveform_reads;
+	unsigned int deep_work_count;
 	size_t output_len;
 	unsigned int stop_calls;
 
@@ -4604,6 +4700,60 @@ static void test_tp26_input_streams(struct kunit *test)
 	}
 }
 
+/* Every contact count the driver accepts must come through, not just five. */
+static void test_mtp_v2_contact_counts(struct kunit *test)
+{
+	const int max_len = 8 + MAX_CONTACTS * MTP_V2_RECORD_SIZE;
+	struct magicmouse_lifecycle_state *st;
+	struct magicmouse_sc *msc;
+	int count, i, len, active;
+	u8 *data;
+
+	st = magicmouse_lifecycle_setup(test, BUS_HOST, HOST_VENDOR_ID_APPLE,
+					0, HID_TYPE_SPI_MOUSE);
+	msc = kunit_kzalloc(test, sizeof(*msc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msc);
+	msc->hdev = st->hdev;
+	hid_set_drvdata(st->hdev, msc);
+	st->input = input_allocate_device();
+	KUNIT_ASSERT_NOT_NULL(test, st->input);
+	msc->input = st->input;
+	KUNIT_ASSERT_EQ(test, magicmouse_setup_input_mtp(st->input, st->hdev), 0);
+
+	data = kunit_kzalloc(test, MTP_V2_COUNT + max_len, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+
+	for (count = 0; count <= MAX_CONTACTS; count++) {
+		len = 8 + count * MTP_V2_RECORD_SIZE;
+		memset(data, 0, MTP_V2_COUNT + max_len);
+		data[0] = MTP_V2_REPORT_ID;
+		data[MTP_V2_SECTION] = MTP_V2_SECTION_TAG;
+		data[MTP_V2_SECTION + 1] = 8;
+		data[MTP_V2_SECTION + 2] = MTP_V2_RECORD_SIZE;
+		put_unaligned_le16(len, data + MTP_V2_SECTION + 3);
+		data[MTP_V2_COUNT] = count;
+		for (i = 0; i < count; i++) {
+			u8 *rec = data + MTP_V2_PAYLOAD + 8 + i * MTP_V2_RECORD_SIZE;
+
+			rec[1] = i + 1;
+			rec[2] = MTP_V2_PHASE_TOUCH + 1;
+			/* From 10000.0 um up, each contact further right. */
+			put_unaligned_le32(0x461c4000 + (i << 19), rec + MTP_V2_X);
+		}
+
+		/* One byte short: refused, whatever the count. */
+		KUNIT_EXPECT_EQ_MSG(test, magicmouse_raw_event_mtp_v2(st->hdev, data,
+								      MTP_V2_PAYLOAD + len - 1),
+				    0, "count %d", count);
+		KUNIT_EXPECT_EQ_MSG(test, magicmouse_raw_event_mtp_v2(st->hdev, data,
+								      MTP_V2_COUNT + len),
+				    1, "count %d", count);
+		for (i = 0, active = 0; i < st->input->mt->num_slots; i++)
+			active += input_mt_is_active(&st->input->mt->slots[i]);
+		KUNIT_EXPECT_EQ_MSG(test, active, count, "count %d", count);
+	}
+}
+
 static void test_tp26_palm_force(struct kunit *test)
 {
 	struct magicmouse_sc *msc = kunit_kzalloc(test, sizeof(*msc), GFP_KERNEL);
@@ -4682,9 +4832,14 @@ static void magicmouse_test_no_work(struct work_struct *ws)
 {
 }
 
-static void magicmouse_test_destroy_wq(void *wq)
+static void magicmouse_test_destroy_wq(void *data)
 {
-	destroy_workqueue(wq);
+	struct hid_haptic_device *haptics = data;
+
+	if (haptics->wq) {
+		destroy_workqueue(haptics->wq);
+		haptics->wq = NULL;
+	}
 }
 
 /* A standard MTP pad that derives the click from the contact force. */
@@ -4721,7 +4876,7 @@ static void magicmouse_press_setup(struct kunit *test, struct magicmouse_press_t
 	msc->haptics->wq = alloc_ordered_workqueue("magicmouse-test", 0);
 	KUNIT_ASSERT_NOT_NULL(test, msc->haptics->wq);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, magicmouse_test_destroy_wq,
-							msc->haptics->wq), 0);
+							msc->haptics), 0);
 	ctx->st = st;
 	ctx->msc = msc;
 }
@@ -4763,6 +4918,59 @@ static bool magicmouse_test_report(struct kunit *test, struct magicmouse_press_t
 	ctx->releases += !down && was_down;
 	ctx->deep_presses += ctx->msc->haptic_force.deep_down && !was_deep;
 	return down;
+}
+
+static void magicmouse_test_count_deep_work(struct work_struct *ws)
+{
+	magicmouse_test_ctx->deep_work_count++;
+}
+
+static void test_disable_force_click(struct kunit *test)
+{
+	struct magicmouse_force_sample sample = {
+		.active_fingers = 1,
+		.max_pressure = 1000,
+	};
+	struct magicmouse_press_test ctx;
+	struct magicmouse_sc *msc;
+	struct input_dev *input;
+
+	magicmouse_press_setup(test, &ctx);
+	msc = ctx.msc;
+	INIT_WORK(&msc->haptic_deep_work, magicmouse_test_count_deep_work);
+	INIT_WORK(&msc->haptic_deep_release_work, magicmouse_test_count_deep_work);
+	if (haptic_deep_keycode && haptic_deep_keycode <= KEY_MAX) {
+		magicmouse_setup_force_input(msc);
+		KUNIT_ASSERT_NOT_NULL(test, msc->force_input);
+		KUNIT_ASSERT_TRUE(test, test_bit(haptic_deep_keycode, msc->force_input->keybit));
+		kunit_info(test, "Force Click registered key code %u", haptic_deep_keycode);
+	}
+	input = msc->force_input;
+
+	/* Even sustained high pressure must only start a primary click. */
+	KUNIT_ASSERT_TRUE(test, magicmouse_haptic_process_click(msc, &sample, false, false));
+	KUNIT_ASSERT_NOT_NULL(test, msc->active_click);
+	KUNIT_EXPECT_TRUE(test, magicmouse_haptic_process_click(msc, &sample, false, false));
+	KUNIT_EXPECT_FALSE(test, msc->haptic_force.deep_down);
+	if (input)
+		KUNIT_EXPECT_FALSE(test, test_bit(haptic_deep_keycode, input->key));
+	flush_workqueue(msc->haptics->wq);
+	KUNIT_EXPECT_EQ(test, ctx.st->deep_work_count, 0U);
+
+	/* Enable while held, then disable without lifting or easing off. */
+	KUNIT_EXPECT_TRUE(test, magicmouse_haptic_process_click(msc, &sample, false, true));
+	KUNIT_EXPECT_TRUE(test, msc->haptic_force.deep_down);
+	if (input)
+		KUNIT_EXPECT_TRUE(test, test_bit(haptic_deep_keycode, input->key));
+	flush_workqueue(msc->haptics->wq);
+	KUNIT_EXPECT_EQ(test, ctx.st->deep_work_count, 1U);
+
+	KUNIT_EXPECT_TRUE(test, magicmouse_haptic_process_click(msc, &sample, false, false));
+	KUNIT_EXPECT_FALSE(test, msc->haptic_force.deep_down);
+	if (input)
+		KUNIT_EXPECT_FALSE(test, test_bit(haptic_deep_keycode, input->key));
+	flush_workqueue(msc->haptics->wq);
+	KUNIT_EXPECT_EQ(test, ctx.st->deep_work_count, 1U);
 }
 
 /* Hold with one finger, drag with another, press the first one harder. */
@@ -4896,9 +5104,158 @@ static void test_held_click_confirmed_palm(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.presses, 1U);
 	KUNIT_EXPECT_EQ(test, ctx.releases, 1U);
 }
+
+static atomic_t magicmouse_test_teardown_runs;
+
+static void magicmouse_test_count_teardown_work(struct work_struct *ws)
+{
+	atomic_inc(&magicmouse_test_teardown_runs);
+}
+
+static void test_haptics_quiesce_and_destroy_block_queueing(struct kunit *test)
+{
+	struct magicmouse_force_sample press = {
+		.active_fingers = 1,
+		.max_pressure = 1000,
+	};
+	struct ff_effect effect = {
+		.id = 0,
+		.u.haptic.hid_usage = HID_HP_WAVEFORMPRESS & HID_USAGE,
+		.u.haptic.intensity = 50,
+	};
+	struct ff_device ff = { };
+	struct magicmouse_press_test ctx;
+	struct magicmouse_sc *msc;
+	struct tp_finger f;
+	unsigned int i;
+
+	magicmouse_press_setup(test, &ctx);
+	msc = ctx.msc;
+	msc->haptics->hdev = ctx.st->hdev;
+	msc->haptics->input_dev = ctx.st->input;
+	input_set_drvdata(ctx.st->input, ctx.st->hdev);
+	mutex_init(&msc->haptics->auto_trigger_mutex);
+	INIT_LIST_HEAD(&msc->haptic_list);
+
+	msc->haptic_effects = kzalloc_objs(struct effect_job, FF_MAX_EFFECTS);
+	KUNIT_ASSERT_NOT_NULL(test, msc->haptic_effects);
+	for (i = 0; i < FF_MAX_EFFECTS; i++) {
+		msc->haptic_effects[i].msc = msc;
+		spin_lock_init(&msc->haptic_effects[i].lock);
+		INIT_WORK(&msc->haptic_effects[i].work,
+			  magicmouse_test_count_teardown_work);
+	}
+	for (i = 0; i < ARRAY_SIZE(msc->clicks); i++) {
+		msc->clicks[i].msc = msc;
+		INIT_WORK(&msc->clicks[i].press, magicmouse_test_count_teardown_work);
+		INIT_WORK(&msc->clicks[i].release, magicmouse_test_count_teardown_work);
+	}
+	INIT_WORK(&msc->haptic_mode_work, magicmouse_test_count_teardown_work);
+	INIT_WORK(&msc->haptic_deep_work, magicmouse_test_count_teardown_work);
+	INIT_WORK(&msc->haptic_deep_release_work, magicmouse_test_count_teardown_work);
+
+	atomic_set(&magicmouse_test_teardown_runs, 0);
+
+	/* Positive control: playback queues work before quiesce. */
+	KUNIT_ASSERT_EQ(test, apple_taptic_playback(ctx.st->input, 0, 1), 0);
+	flush_workqueue(msc->haptics->wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&magicmouse_test_teardown_runs), 1);
+
+	/* Quiesce sets haptic_removing and drains all pending haptic works. */
+	magicmouse_quiesce_haptics(msc);
+	KUNIT_EXPECT_TRUE(test, msc->haptic_removing);
+	KUNIT_EXPECT_TRUE(test, list_empty(&msc->haptic_list));
+
+	/*
+	 * Incoming touch frames and FF calls between magicmouse_quiesce_haptics()
+	 * and ll_driver->stop() must queue nothing onto haptics->wq.
+	 */
+	atomic_set(&magicmouse_test_teardown_runs, 0);
+	KUNIT_EXPECT_FALSE(test, magicmouse_haptic_process_click(msc, &press, false, true));
+	KUNIT_EXPECT_TRUE(test, magicmouse_haptic_process_click(msc, &press, true, true));
+	f = magicmouse_test_finger(1, 1200, 1000);
+	magicmouse_test_report(test, &ctx, &f, 1);
+	KUNIT_EXPECT_EQ(test, apple_taptic_playback(ctx.st->input, 0, 1), 0);
+	KUNIT_EXPECT_EQ(test, apple_upload_effects(ctx.st->input, &effect, NULL), -EBUSY);
+	flush_workqueue(msc->haptics->wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&magicmouse_test_teardown_runs), 0);
+
+	/*
+	 * apple_taptic_destroy() clears haptics->wq and frees haptic_effects;
+	 * further reports arriving before ll_driver->stop() must not crash.
+	 */
+	msc->haptic_suspended = true;
+	ff.private = msc->haptics;
+	apple_taptic_destroy(&ff);
+	KUNIT_EXPECT_NULL(test, ff.private);
+	KUNIT_EXPECT_NULL(test, msc->haptics->wq);
+	KUNIT_EXPECT_NULL(test, msc->haptic_effects);
+
+	KUNIT_EXPECT_FALSE(test, magicmouse_haptic_process_click(msc, &press, false, true));
+	KUNIT_EXPECT_EQ(test, apple_taptic_playback(ctx.st->input, 0, 1), 0);
+	KUNIT_EXPECT_EQ(test, apple_taptic_erase(ctx.st->input, 0), 0);
+	KUNIT_EXPECT_EQ(test, apple_upload_effects(ctx.st->input, &effect, NULL), -EBUSY);
+	KUNIT_EXPECT_EQ(test, atomic_read(&magicmouse_test_teardown_runs), 0);
+}
 #endif
 
+static void test_primary_force_parameter(struct kunit *test)
+{
+	u8 force = 0;
+	const struct kernel_param kp = { .arg = &force };
+
+	KUNIT_EXPECT_EQ(test, param_set_haptic_primary_force("5\n", &kp), 0);
+	KUNIT_EXPECT_EQ(test, force, 5);
+	KUNIT_EXPECT_EQ(test, param_set_haptic_primary_force("6", &kp), -EINVAL);
+	KUNIT_EXPECT_EQ(test, param_set_haptic_primary_force("255", &kp), -EINVAL);
+	KUNIT_EXPECT_EQ(test, force, 5);
+	KUNIT_EXPECT_EQ(test, param_set_haptic_primary_force("0", &kp), 0);
+	KUNIT_EXPECT_EQ(test, force, 0);
+}
+
+static void test_primary_force_thresholds(struct kunit *test)
+{
+	static const u16 press[] = { 80, 100, 120, 185, 250 };
+	static const u16 release[] = { 50, 63, 75, 116, 156 };
+	const u16 press_base = MAGICMOUSE_PRESS_THRESHOLD_DEFAULT;
+	const u16 release_base = MAGICMOUSE_RELEASE_THRESHOLD_DEFAULT;
+	enum magicmouse_click_level level;
+	unsigned int i;
+
+	for (level = MAGICMOUSE_CLICK_LIGHT; level <= MAGICMOUSE_CLICK_FIRM; level++) {
+		u16 prev_press = 0, prev_release = 0;
+		u16 deep = magicmouse_haptic_threshold(MAGICMOUSE_DEEP_THRESHOLD_DEFAULT,
+						       false, level);
+		u16 p, r;
+
+		p = magicmouse_haptic_primary_threshold(press_base, false, level, 0);
+		r = magicmouse_haptic_primary_threshold(release_base, false, level, 0);
+		KUNIT_EXPECT_EQ(test, p, magicmouse_haptic_threshold(press_base, false, level));
+		KUNIT_EXPECT_EQ(test, r, magicmouse_haptic_threshold(release_base, false, level));
+
+		for (i = 0; i < ARRAY_SIZE(press); i++) {
+			p = magicmouse_haptic_primary_threshold(press_base, false, level, i + 1);
+			r = magicmouse_haptic_primary_threshold(release_base, false, level, i + 1);
+			KUNIT_EXPECT_EQ(test, p, press[i]);
+			KUNIT_EXPECT_EQ(test, r, release[i]);
+			KUNIT_EXPECT_GT(test, p, prev_press);
+			KUNIT_EXPECT_GT(test, r, prev_release);
+			KUNIT_EXPECT_LT(test, r, p);
+			KUNIT_EXPECT_LT(test, p, deep);
+			prev_press = p;
+			prev_release = r;
+		}
+	}
+
+	level = MAGICMOUSE_CLICK_FIRM;
+	KUNIT_EXPECT_EQ(test, magicmouse_haptic_primary_threshold(120, true, level, 5), 120);
+	KUNIT_EXPECT_EQ(test, magicmouse_haptic_primary_threshold(60, true, level, 5), 60);
+	KUNIT_EXPECT_EQ(test, magicmouse_haptic_primary_threshold(0, true, level, 5), 0);
+}
+
 static struct kunit_case magicmouse_lifecycle_test_cases[] = {
+	KUNIT_CASE(test_primary_force_parameter),
+	KUNIT_CASE(test_primary_force_thresholds),
 #if IS_BUILTIN(CONFIG_HID_APPLE_MTP_HAPTIC)
 	KUNIT_CASE(test_double_click_behind_busy_worker),
 	KUNIT_CASE(test_waveform_cache_after_failed_read),
@@ -4914,14 +5271,17 @@ static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 	KUNIT_CASE(test_mtp_default_landing),
 #endif
 	KUNIT_CASE(test_mtp_tool_resolution),
+	KUNIT_CASE(test_mtp_v2_contact_counts),
 	KUNIT_CASE(test_tp26_input_streams),
 	KUNIT_CASE(test_tp26_palm_force),
 #if IS_BUILTIN(CONFIG_HID_APPLE_MTP_HAPTIC)
+	KUNIT_CASE(test_disable_force_click),
 	KUNIT_CASE(test_hard_press_keeps_drag),
 	KUNIT_CASE(test_hard_press_single_force_click),
 	KUNIT_CASE(test_resting_palm_never_clicks),
 	KUNIT_CASE(test_palm_during_held_click),
 	KUNIT_CASE(test_held_click_confirmed_palm),
+	KUNIT_CASE(test_haptics_quiesce_and_destroy_block_queueing),
 #endif
 	{}
 };

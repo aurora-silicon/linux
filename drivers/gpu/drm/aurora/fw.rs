@@ -142,15 +142,17 @@ use self::pm::{
 };
 pub(crate) use self::recovery::{
     sksm_recovery_phase_off, restart_blamed_qid, HeadWatch, sksm_allowance_ms, ProgressWatch,
-    SksmWatch, SksmWedgeTracker,
+    SksmWatch, SksmWedgeTracker, ClassicWait,
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::recovery::{
     fault_va_in_g17p_wide_pool, G17P_RECOVERY_VALID, G17P_RECOVERY_CANCELLED, G17pRecoveryRecord,
     decode_g17p_recovery_record, apply_g17p_recovery_records, M5Blame, m5_restart_blame,
-    sksm_head_watch, Renewal, sksm_head_shares, sksm_renewal, Progress, progress_verdict,
-    g17p_progress_verdict, SKSM_WEDGE_MIN_ASIDS, SKSM_WEDGE_MIN_TIMEOUTS, SKSM_WEDGE_MIN_SPAN_NS,
-    SKSM_WEDGE_MAX_GAP_NS, SksmWedgeAction,
+    sksm_head_watch, Renewal, SKSM_SAME_VM_SHARED, SksmPeerHead, sksm_head_in_own_budget,
+    sksm_head_in_bounded_share, sksm_head_shares, collect_sksm_timeout_kills, sksm_renewal,
+    Progress, progress_verdict, g17p_progress_verdict, SKSM_WEDGE_MIN_ASIDS,
+    SKSM_WEDGE_MIN_TIMEOUTS, SKSM_WEDGE_MIN_SPAN_NS, SKSM_WEDGE_MAX_GAP_NS, SksmWedgeAction,
+    classic_wait_since,
 };
 use self::recovery::{CLASSIC_RECOVERY_PHASE_OFF, SKSM_LIVENESS_NS};
 pub(crate) use self::sksm::{
@@ -164,7 +166,7 @@ pub(crate) use self::sksm::{
 pub(crate) use self::sksm::{
     IdleFlClaim, render_checkout_slot, KillNow, sksm_kill_now, HeldKillAction,
     sksm_held_kill_action, j813_fragment_qid, j813_clear_last_fragment_mask,
-    QuarantinedKillRole, quarantined_graph_kill_role,
+    QuarantinedKillMasks, QuarantinedKillRole, quarantined_graph_kill_role,
 };
 use self::sksm::{
     M5_GATING_IDLE_MS, HeldKill, HeldKillMode, ChannelAck, ChannelAckEntry, ChannelAcks,
@@ -509,6 +511,7 @@ pub(crate) struct SlotEntry {
     watch: Option<ProgressWatch>,
     tiling_seen: u32,
     head: HeadWatch,
+    classic_wait: ClassicWait,
 }
 
 impl SlotEntry {
@@ -537,7 +540,7 @@ impl SlotEntry {
     pub(crate) fn for_test(slot: Arc<StampSlot>, aux_qid: u32) -> Self {
         Self {
             slot, m5_compute: false, user_stamp_cpu: 0, asid: 0, aux_qid, reg_gen: 0,
-            watch: None, tiling_seen: 0, head: HeadWatch::default(),
+            watch: None, tiling_seen: 0, head: HeadWatch::default(), classic_wait: ClassicWait::default(),
         }
     }
 }
@@ -1093,7 +1096,14 @@ impl Firmware {
         let mut waited = 0u32;
         loop {
             let avoid = if is_classic {
-                0
+                let pipes = self.classic_comp_pipes.lock();
+                let mut mask = 0u128;
+                for (i, p) in pipes.iter().enumerate() {
+                    if i < 128 && p.as_ref().is_some_and(|p| p.pin.pin_count() > 0) {
+                        mask |= 1u128 << i;
+                    }
+                }
+                mask
             } else {
                 avoid_mask(self.killed_sched_pages.lock().killed_mask(), self.spec.is_m5_family())
             };
@@ -1157,24 +1167,28 @@ impl Firmware {
             let tiling_seen = watch.as_ref().filter(|w| w.tiling_stamp_cpu != 0)
                 // SAFETY: a watched tiling stamp cell lives as long as the registration.
                 .map_or(0, |w| unsafe { Self::read_stamp_word(w.tiling_stamp_cpu as *mut u8) });
-            let mut slots = self.slots.lock();
-            if let Some(old) = slots[ev as usize].as_ref() {
-                self.aux_slot_aliases.clear_for(old.aux_qid, ev);
-            }
-            let active = slot.in_flight() > 0;
-            let reg_gen = self.slot_reg_gen.fetch_add(1, Ordering::Relaxed);
-            slots[ev as usize] = Some(SlotEntry {
-                slot, m5_compute: self.spec.is_m5_family() && aux_qid == u32::MAX, user_stamp_cpu,
-                asid, aux_qid, reg_gen, watch, tiling_seen, head: HeadWatch::default(),
-            });
-            if alias_aux {
-                self.aux_slot_aliases.set(aux_qid, ev);
-            }
-            if active {
-                self.active_slots.set(ev);
-            } else {
-                self.active_slots.clear(ev);
-            }
+            let _old = {
+                let mut slots = self.slots.lock();
+                if let Some(old) = slots[ev as usize].as_ref() {
+                    self.aux_slot_aliases.clear_for(old.aux_qid, ev);
+                }
+                let active = slot.in_flight() > 0;
+                let reg_gen = self.slot_reg_gen.fetch_add(1, Ordering::Relaxed);
+                let old = slots[ev as usize].replace(SlotEntry {
+                    slot, m5_compute: self.spec.is_m5_family() && aux_qid == u32::MAX,
+                    user_stamp_cpu, asid, aux_qid, reg_gen, watch, tiling_seen,
+                    head: HeadWatch::default(), classic_wait: ClassicWait::default(),
+                });
+                if alias_aux {
+                    self.aux_slot_aliases.set(aux_qid, ev);
+                }
+                if active {
+                    self.active_slots.set(ev);
+                } else {
+                    self.active_slots.clear(ev);
+                }
+                old
+            };
         }
     }
 

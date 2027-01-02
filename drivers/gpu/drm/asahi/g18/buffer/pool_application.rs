@@ -20,7 +20,7 @@ impl G18UmaPoolMemory {
         Ok(actual)
     }
 
-    pub(crate) fn application_aliases(&mut self, uat: &mmu::Uat, vm: &mmu::Vm)
+    pub(crate) fn application_aliases(&mut self, vm: &mmu::Vm)
         -> Result<KVec<mmu::KernelMapping>> {
         if !self.render || self.scratch_plan.is_none() {return Err(EINVAL);}
         self.clear_scratch_for(vm)?;
@@ -37,6 +37,6 @@ impl G18UmaPoolMemory {
             aliases.push(block.map_alias_at(vm,BLOCK_DATA_BASE+index as u64*BLOCK_DATA_STRIDE,
                 mmu::PROT_GPU_SHARED_RW)?,GFP_NOWAIT)?;
         }
-        self.audit_render_mappings(uat,vm)?;Ok(aliases)
+        Ok(aliases)
     }
 }

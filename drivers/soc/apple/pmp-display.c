@@ -89,6 +89,25 @@ static int pmp_vote_begin(struct pmp_power_vote *s, enum pmp_power_kind kind)
 	return 1;
 }
 
+/*
+ * As pmp_vote_begin() for a PMP that started anew: a vote held so far was given to
+ * the one before it, and is sent again. A refused request changes nothing.
+ */
+static int pmp_vote_begin_again(struct pmp_power_vote *s, enum pmp_power_kind kind)
+{
+	if (kind <= PMP_POWER_NONE || kind >= PMP_POWER_COUNT)
+		return -EINVAL;
+	if (s->provider_error)
+		return s->provider_error;
+	if (s->error)
+		return s->error;
+	if (s->pending)
+		return -EBUSY;
+	s->held[kind] = false;
+	s->pending = kind;
+	return 1;
+}
+
 /* One means send the release, zero means the vote is not held. */
 static int pmp_vote_begin_release(struct pmp_power_vote *s, enum pmp_power_kind kind)
 {
@@ -389,7 +408,8 @@ static int pmp_power_check(struct device *consumer, enum pmp_power_kind kind, bo
 	return ret;
 }
 
-static int pmp_power_get(struct device *consumer, enum pmp_power_kind kind)
+/* With @retake the vote is sent again also if it counts as held. */
+static int pmp_power_get(struct device *consumer, enum pmp_power_kind kind, bool retake)
 {
 	struct apple_pmp_display *p = pmp_power_consumer(consumer, kind);
 	u64 request = kind == PMP_POWER_AGX ? PMP_AGX_REQUEST : PMP_DISP_REQUEST;
@@ -410,7 +430,7 @@ static int pmp_power_get(struct device *consumer, enum pmp_power_kind kind)
 		goto out;
 	}
 	spin_lock_irqsave(&p->lock, flags);
-	ret = pmp_vote_begin(&p->vote, kind);
+	ret = retake ? pmp_vote_begin_again(&p->vote, kind) : pmp_vote_begin(&p->vote, kind);
 	spin_unlock_irqrestore(&p->lock, flags);
 	if (ret <= 0)
 		goto out;
@@ -515,7 +535,7 @@ EXPORT_SYMBOL_GPL(apple_pmp_j713_display_check_release);
 
 int apple_pmp_j713_display_get(struct device *consumer)
 {
-	return apple_pmp_j713_board() ? pmp_power_get(consumer, PMP_POWER_DISP) : -ENODEV;
+	return apple_pmp_j713_board() ? pmp_power_get(consumer, PMP_POWER_DISP, false) : -ENODEV;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_j713_display_get);
 
@@ -527,6 +547,16 @@ EXPORT_SYMBOL_GPL(apple_pmp_j713_display_put);
 
 int apple_pmp_j713_gpu_get(struct device *consumer)
 {
-	return apple_pmp_j713_board() ? pmp_power_get(consumer, PMP_POWER_AGX) : -ENODEV;
+	return apple_pmp_j713_board() ? pmp_power_get(consumer, PMP_POWER_AGX, false) : -ENODEV;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_j713_gpu_get);
+
+/*
+ * The AGX vote for a PMP that started anew after a hibernation's power-off: the
+ * restored image has it as held, by a PMP session that is gone.
+ */
+int apple_pmp_j713_gpu_retake(struct device *consumer)
+{
+	return apple_pmp_j713_board() ? pmp_power_get(consumer, PMP_POWER_AGX, true) : -ENODEV;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_j713_gpu_retake);

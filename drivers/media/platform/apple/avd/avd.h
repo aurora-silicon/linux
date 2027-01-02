@@ -172,6 +172,8 @@ struct avd_decoded_buffer {
 	/* Driver-owned AV1 reference state kept off the CAPTURE buffer tail. */
 	struct avd_av1_cdfs *av1_cdfs;
 	struct avd_buf av1_seg;
+	/* The picture was decoded, so what it saves for later ones is good. */
+	bool av1_saved;
 	/* Codec scratch bank + 1 of the picture decoded into this buffer */
 	u8 bank;
 	/* Frames in flight that read this buffer, under avd_ctx.ref_lock */
@@ -416,6 +418,11 @@ struct avd_ctx {
 	unsigned int hw_errors;
 	/* Too many hardware errors: fail every frame until streaming restarts. */
 	bool broken;
+	/*
+	 * A frame was refused before it reached the decoder. Set under
+	 * queue_mutex, for the codec to note and clear with the next frame.
+	 */
+	bool frame_refused;
 	bool session_started;
 	u64 session_generation;
 	enum avd_frame_dep next_dep;
@@ -479,6 +486,11 @@ bool avd_h264_slice_fits(const struct v4l2_ctrl_h264_sps *sps, size_t held,
 			 size_t held_bytes, u32 len, size_t decoded_size);
 bool avd_h264_scaling_is_flat(const struct v4l2_ctrl_h264_pps *pps,
 			      const struct v4l2_ctrl_h264_scaling_matrix *scaling);
+u32 avd_h264_dblk_inst(const struct v4l2_ctrl_h264_slice_params *sl);
+u32 avd_h264_weight_offset_inst(s32 offset, u8 bit_depth_minus8);
+u32 avd_hevc_dblk_inst(const struct v4l2_ctrl_hevc_sps *sps,
+		       const struct v4l2_ctrl_hevc_pps *pps,
+		       const struct v4l2_ctrl_hevc_slice_params *sl);
 int avd_hevc_check_sps_geometry(const struct v4l2_ctrl_hevc_sps *sps);
 int avd_hevc_check_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 			 const struct v4l2_ctrl_hevc_pps *pps);
@@ -491,6 +503,12 @@ int avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 int avd_hevc_kunit_compute_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 				 const struct v4l2_ctrl_hevc_pps *pps,
 				 u32 *tile_ids, size_t n);
+int avd_hevc_kunit_monochrome_done(bool monochrome,
+				   enum avd_image_fmt image_fmt,
+				   u32 bytesperline, u32 height,
+				   enum vb2_buffer_state result,
+				   size_t *grey_offset, bool *grey_10bit,
+				   bool *bank_busy, bool *bank_monochrome);
 void avd_hevc_tile_scratch_sizes(u32 width, u32 cols, u32 tile_height,
 				 u32 bit_depth,
 				 struct avd_hevc_tile_scratch *size);
@@ -520,6 +538,9 @@ struct avd_av1_kunit_state_result {
 	bool updated_cdf_survived;
 	bool preserved_cdf_survived;
 	bool error_preserved_cdf;
+	bool saved_ref_accepted;
+	bool lost_ref_refused;
+	bool missing_ref_refused;
 	bool seg_off_capture;
 	bool hw_seg_copied;
 	bool cpu_seg_survived;

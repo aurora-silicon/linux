@@ -6,6 +6,7 @@
 #include <linux/workqueue.h>
 
 #include "afk-internal.h"
+#include "afkv2-codec.h"
 
 static int afk_parser_test_init(struct kunit *test)
 {
@@ -42,6 +43,29 @@ static void afk_compact_header_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, afk_validate_h17p_header(record, sizeof(record) + 1));
 	put_unaligned_le32(U32_MAX, record + 4);
 	KUNIT_EXPECT_FALSE(test, afk_validate_h17p_header(record, sizeof(record)));
+}
+
+static void afk_announce_only_test(struct kunit *test)
+{
+	static const struct apple_epic_service_ops services[] = {
+		{ .name = "disp0-service", .announce_only = true },
+		{}
+	};
+	struct apple_dcp_afkep *ep = test->priv;
+	u8 name[32] = "disp0-service";
+	unsigned int i;
+
+	ep->wire_v2 = true;
+	ep->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ep->endpoint = DISP0_ENDPOINT;
+	ep->ops = services;
+
+	/* Repeated announcements must leave the existing channel alone. */
+	for (i = 0; i < 2 * AFK_MAX_CHANNEL; i++)
+		afk_recv_handle_init(ep, 3, name, sizeof(name));
+	KUNIT_EXPECT_EQ(test, ep->num_channels, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, afk_epic_find_service(ep, 1), &ep->services[0]);
+	KUNIT_EXPECT_NULL(test, afk_epic_find_service(ep, 3));
 }
 
 static void afk_short_epic_test(struct kunit *test)
@@ -682,6 +706,168 @@ static void afk_compact_pinned_replace_start_fail_test(struct kunit *test)
 	compact_start_cap = NULL;
 }
 
+static const struct apple_epic_service_ops lost_call_ops[] = {
+	{ .name = "lost-call", .reusable = true, .open_later = true },
+	{}
+};
+
+static void lost_call_init(struct apple_dcp_afkep *ep)
+{
+	ep->wire_v2 = true;
+	ep->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ep->endpoint = 0x27;
+	ep->ops = lost_call_ops;
+	ep->num_channels = 0;
+	ep->services[0].enabled = false;
+}
+
+static struct apple_epic_service *lost_call_announce(struct apple_dcp_afkep *ep, u32 channel)
+{
+	u8 name[32] = "lost-call";
+
+	afk_recv_handle_init(ep, channel, name, sizeof(name));
+	return afk_epic_find_service(ep, channel);
+}
+
+/* A command in slot 0 whose sender waits on @done, as afk_send_command() leaves it. */
+static void lost_call_send(struct apple_epic_service *service, struct completion *done,
+			   bool *aborted)
+{
+	init_completion(done);
+	*aborted = false;
+	memset(&service->cmds[0], 0, sizeof(service->cmds[0]));
+	service->cmds[0].tag = 0x10;
+	service->cmds[0].completion = done;
+	service->cmds[0].aborted = aborted;
+	set_bit(0, service->cmd_map);
+}
+
+/* The firmware's CLOSE report, through the receive path. */
+static void lost_call_close(struct kunit *test, struct apple_dcp_afkep *ep, u16 channel)
+{
+	u8 record[AFKV2_HEADER_SIZE];
+	size_t written;
+
+	KUNIT_ASSERT_EQ(test, 0, afkv2_encode_frame(record, sizeof(record), 0, channel, 0,
+						    AFKV2_CLOSE, AFKV2_REPORT, 1, NULL, 0,
+						    &written));
+	afk_recv_handle(ep, 0, 0, record, written);
+}
+
+static void lost_call_expire(struct apple_epic_service *service)
+{
+	service->fw_closed_at = ktime_sub_ms(ktime_get(), AFK_CLOSED_REPLY_MS);
+}
+
+/* A call lost with its interface lets the sleep go on, and its late reply still finds it. */
+static void afk_lost_call_late_reply_test(struct kunit *test)
+{
+	struct apple_dcp_afkep *ep = test->priv;
+	struct epic_cmd reply = {};
+	struct apple_epic_service *service;
+	struct completion done;
+	unsigned int lost;
+	bool aborted;
+
+	lost_call_init(ep);
+	service = lost_call_announce(ep, 7);
+	KUNIT_ASSERT_NOT_NULL(test, service);
+	KUNIT_EXPECT_TRUE(test, afk_host_sleep_idle(ep, &lost));
+
+	/* On an open interface it holds the sleep. */
+	lost_call_send(service, &done, &aborted);
+	KUNIT_EXPECT_FALSE(test, afk_host_sleep_idle(ep, &lost));
+
+	lost_call_close(test, ep, 7);
+	KUNIT_EXPECT_TRUE(test, aborted);
+	KUNIT_EXPECT_TRUE(test, completion_done(&done));
+	KUNIT_EXPECT_TRUE(test, service->fw_closed);
+	service->fw_closed_at = ktime_add_ms(ktime_get(), MSEC_PER_SEC);
+	KUNIT_EXPECT_FALSE(test, afk_host_sleep_idle(ep, &lost));
+	lost_call_expire(service);
+	KUNIT_EXPECT_TRUE(test, afk_host_sleep_idle(ep, &lost));
+	KUNIT_EXPECT_EQ(test, lost, 1U);
+	KUNIT_EXPECT_FALSE(test, afk_host_idle(ep));
+
+	/* The reply, later than the sleep waited, frees the slot. */
+	afk_recv_handle_reply(ep, 7, 0x10, &reply, sizeof(reply));
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(service->cmd_map, MAX_PENDING_CMDS));
+	KUNIT_EXPECT_TRUE(test, afk_host_idle(ep));
+	KUNIT_EXPECT_TRUE(test, afk_host_sleep_idle(ep, &lost));
+	KUNIT_EXPECT_EQ(test, lost, 0U);
+}
+
+/* The same interface announced again never takes over, or hides, the lost call. */
+static void afk_lost_call_reopen_test(struct kunit *test)
+{
+	struct apple_dcp_afkep *ep = test->priv;
+	struct epic_cmd reply = {};
+	struct apple_epic_service *service;
+	struct completion done;
+	unsigned int lost;
+	bool aborted;
+
+	lost_call_init(ep);
+	service = lost_call_announce(ep, 7);
+	KUNIT_ASSERT_NOT_NULL(test, service);
+	lost_call_send(service, &done, &aborted);
+	lost_call_close(test, ep, 7);
+	lost_call_expire(service);
+
+	/* While the call is out, the interface stays closed here. */
+	KUNIT_EXPECT_PTR_EQ(test, lost_call_announce(ep, 7), service);
+	KUNIT_EXPECT_EQ(test, ep->num_channels, 1U);
+	KUNIT_EXPECT_FALSE(test, service->enabled);
+	KUNIT_EXPECT_TRUE(test, afk_host_sleep_idle(ep, &lost));
+	KUNIT_EXPECT_EQ(test, lost, 1U);
+
+	/* Once it is answered, the interface opens as a new one. */
+	afk_recv_handle_reply(ep, 7, 0x10, &reply, sizeof(reply));
+	service = lost_call_announce(ep, 7);
+	KUNIT_ASSERT_NOT_NULL(test, service);
+	KUNIT_EXPECT_TRUE(test, service->enabled);
+	KUNIT_EXPECT_FALSE(test, service->fw_closed);
+
+	/* A call on it holds the sleep again. */
+	lost_call_send(service, &done, &aborted);
+	KUNIT_EXPECT_FALSE(test, afk_host_sleep_idle(ep, &lost));
+	clear_bit(0, service->cmd_map);
+}
+
+/* With a lost call in every service slot the sleep still goes on. */
+static void afk_lost_call_all_slots_test(struct kunit *test)
+{
+	struct apple_dcp_afkep *ep = test->priv;
+	struct epic_cmd reply = {};
+	struct apple_epic_service *service;
+	struct completion done;
+	unsigned int i, lost;
+	bool aborted;
+
+	lost_call_init(ep);
+	for (i = 0; i < AFK_MAX_CHANNEL; i++) {
+		service = lost_call_announce(ep, 1 + 2 * i);
+		KUNIT_ASSERT_NOT_NULL(test, service);
+		lost_call_send(service, &done, &aborted);
+		lost_call_close(test, ep, 1 + 2 * i);
+		lost_call_expire(service);
+		KUNIT_EXPECT_TRUE(test, afk_host_sleep_idle(ep, &lost));
+		KUNIT_EXPECT_EQ(test, lost, i + 1);
+	}
+
+	/* The next interface finds no slot, and that does not hold the sleep. */
+	KUNIT_EXPECT_NULL(test, lost_call_announce(ep, 99));
+	lost_call_close(test, ep, 99);
+	KUNIT_EXPECT_TRUE(test, afk_host_sleep_idle(ep, &lost));
+	KUNIT_EXPECT_EQ(test, lost, (unsigned int)AFK_MAX_CHANNEL);
+
+	/* One late reply makes room again. */
+	afk_recv_handle_reply(ep, 1, 0x10, &reply, sizeof(reply));
+	KUNIT_EXPECT_NOT_NULL(test, lost_call_announce(ep, 101));
+	KUNIT_EXPECT_TRUE(test, afk_host_sleep_idle(ep, &lost));
+	KUNIT_EXPECT_EQ(test, lost, (unsigned int)AFK_MAX_CHANNEL - 1);
+}
+
 static struct kunit_case afk_parser_cases[] = {
 	KUNIT_CASE(afk_serialized_report_test),
 	KUNIT_CASE(afk_compact_service_call_report_test),
@@ -690,6 +876,7 @@ static struct kunit_case afk_parser_cases[] = {
 	KUNIT_CASE(afk_t8152_dptx_short_reply_test),
 #endif
 	KUNIT_CASE(afk_compact_header_test),
+	KUNIT_CASE(afk_announce_only_test),
 	KUNIT_CASE(afk_short_epic_test),
 	KUNIT_CASE(afk_short_reply_test),
 	KUNIT_CASE(afk_reply_index_test),
@@ -699,6 +886,9 @@ static struct kunit_case afk_parser_cases[] = {
 	KUNIT_CASE(afk_compact_cut_before_wildcard_test),
 	KUNIT_CASE(afk_compact_start_failure_test),
 	KUNIT_CASE(afk_compact_pinned_replace_start_fail_test),
+	KUNIT_CASE(afk_lost_call_late_reply_test),
+	KUNIT_CASE(afk_lost_call_reopen_test),
+	KUNIT_CASE(afk_lost_call_all_slots_test),
 	{}
 };
 

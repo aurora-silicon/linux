@@ -346,17 +346,25 @@ impl AgxStats {
     }
 
     /// Classic reports transitions only. Use the always-on sample until this power
-    /// epoch sees a report, without hiding a malformed or conflicting report.
+    /// epoch sees a report, without hiding a malformed or conflicting report. While
+    /// the GPU is gated, a sample or report from before the power-off does not count.
+    pub(crate) fn classic_view(&self, mhz: &[u32], live: u32) -> u32 {
+        if self.gated || self.pstate_epoch.view & PSTATE_GATED != 0 {
+            self.pstate_epoch.view | PSTATE_GATED
+        } else if !self.pstate_epoch.has_pstate && mapped_mhz(mhz, live).is_some() {
+            (PSTATE_VALID << 8) | live
+        } else {
+            self.pstate_epoch.view
+        }
+    }
+
     pub(crate) fn classic_snapshot(
         &self, now_ns: u64, mhz: &[u32], live: u32, requested: Option<u32>,
     ) -> AgxStatsSnapshot {
-        let mapped = |state: u32| mhz.get(state as usize).copied().filter(|&m| m != 0);
-        let mut view = self.pstate_epoch.view;
-        if !self.pstate_epoch.has_pstate && mapped(live).is_some() {
-            view = (PSTATE_VALID << 8) | live;
-        }
-        let mut snap = self.snapshot(now_ns, view, mhz);
-        snap.requested_frequency_hz = requested.and_then(mapped).map(|m| u64::from(m) * 1_000_000);
+        let mut snap = self.snapshot(now_ns, self.classic_view(mhz, live), mhz);
+        snap.requested_frequency_hz = requested
+            .and_then(|state| mapped_mhz(mhz, state))
+            .map(|m| u64::from(m) * 1_000_000);
         snap
     }
 
@@ -451,6 +459,11 @@ pub(crate) fn pstate_report(words: [u32; 3], max_pstate: u32) -> Option<Option<u
     (tag == 0x1b).then_some((state == check && state != 0 && state <= max_pstate).then_some(state))
 }
 
+/// The clock of `state`, if the table has one.
+fn mapped_mhz(mhz: &[u32], state: u32) -> Option<u32> {
+    mhz.get(state as usize).copied().filter(|&m| m != 0)
+}
+
 pub(crate) fn state_frequency(mhz: &[u32], view: u32) -> Option<(Option<u64>, u64)> {
     let max = u64::from(*mhz.iter().max().filter(|&&m| m != 0)?) * 1_000_000;
     let (status, state) = if view & PSTATE_GATED != 0 {
@@ -488,6 +501,11 @@ impl Firmware {
             slot.store(f(i), Ordering::Relaxed);
         }
         self.opp_mhz_len.store(n as u32, Ordering::Release);
+    }
+
+    /// The p-state frequency table (MHz, row 0 unused) for the cooling device's power model.
+    pub(crate) fn cooling_state_mhz(&self) -> ([u32; STATS_STATE_CAP], usize) {
+        self.copy_state_mhz()
     }
 
     fn copy_state_mhz(&self) -> ([u32; STATS_STATE_CAP], usize) {
@@ -799,7 +817,11 @@ impl Firmware {
             return None;
         }
         if !self.sleep_paused.load(Ordering::Acquire) && self.is_healthy() && !self.stopped() {
-            self.observe_stats_power();
+            let live = self.observe_stats_power();
+            if self.spec.is_classic() {
+                let view = self.agx_stats.lock().classic_view(&mhz[..len], live);
+                return state_frequency(&mhz[..len], view);
+            }
         }
         state_frequency(&mhz[..len], self.pstate.view.load(Ordering::Acquire))
     }

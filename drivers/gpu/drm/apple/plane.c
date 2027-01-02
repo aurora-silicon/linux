@@ -2658,36 +2658,6 @@ static const u32 dcp_overlay_formats[] = {
 };
 
 /*
- * Firmware 27 that blends XRGB's X byte as alpha, on a panel whose pipe
- * takes it as opaque once the opaque-X property is set, with the id
- * verified for the build (iomfb_v27_opaque_x_offers_xrgb()): the alpha
- * formats, and XRGB8888 and XBGR8888
- * for compositors that ask for them first. What the 2-bit X of 10-bit
- * XRGB does there is unmeasured, so XRGB2101010 stays out.
- */
-static const u32 dcp_primary_formats_opaque_x[] = {
-	DRM_FORMAT_ABGR16161616F,
-	DRM_FORMAT_ARGB2101010,
-	DRM_FORMAT_XRGB8888,
-	DRM_FORMAT_ARGB8888,
-	DRM_FORMAT_XBGR8888,
-	DRM_FORMAT_ABGR8888,
-	DRM_FORMAT_NV12,
-	DRM_FORMAT_NV16,
-	DRM_FORMAT_NV24,
-	DRM_FORMAT_P010,
-	DRM_FORMAT_P210,
-#if defined(DRM_FORMAT_P410)
-	DRM_FORMAT_P410,
-#endif
-	DRM_FORMAT_P030,
-	DRM_FORMAT_P230,
-#if defined(DRM_FORMAT_P430)
-	DRM_FORMAT_P430,
-#endif
-};
-
-/*
  * Formats for the 12.x firmware which does not support "l10r" / ARGB2101010
  */
 static const u32 dcp_primary_formats_12_x[] = {
@@ -2743,15 +2713,11 @@ VISIBLE_IF_KUNIT const u32 *apple_plane_primary_formats(bool supports_l10r,
 		*num_fmts = ARRAY_SIZE(native_formats);
 		return native_formats;
 	}
-	if (xrgb_is_alpha && xrgb_opaque_x) {
-		*num_fmts = ARRAY_SIZE(dcp_primary_formats_opaque_x);
-		return dcp_primary_formats_opaque_x;
-	}
-	if (xrgb_is_alpha) {
+	if (xrgb_is_alpha && !xrgb_opaque_x) {
 		/*
 		 * The firmware blends the X byte as alpha and this pipe has no
-		 * opaque-X property: offer only formats with alpha, so that
-		 * compositors write it instead of leaving whatever the
+		 * verified opaque-X property: offer only formats with alpha, so
+		 * that compositors write it instead of leaving whatever the
 		 * renderer stored there.
 		 */
 		*num_fmts = ARRAY_SIZE(dcp_overlay_formats);
@@ -2845,10 +2811,12 @@ struct drm_plane *apple_plane_init(struct drm_device *dev,
 					  DRM_COLOR_YCBCR_BT709,
 					  DRM_COLOR_YCBCR_LIMITED_RANGE);
 
-	if (type == DRM_PLANE_TYPE_PRIMARY)
+	if (type == DRM_PLANE_TYPE_PRIMARY) {
+		drm_plane_enable_fb_damage_clips(&plane->base);
 		drm_plane_helper_add(&plane->base, &apple_primary_plane_helper_funcs);
-	else
+	} else {
 		drm_plane_helper_add(&plane->base, &apple_plane_helper_funcs);
+	}
 
 	plane->iomfb_surf = iomfb_surf;
 

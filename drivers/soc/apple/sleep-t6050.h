@@ -641,8 +641,8 @@ static void sleep_region_replay(struct apple_sleep *s)
  * An SMC event that was read past the last refusal (smc_event_taken). SEP, ANS and the displays'
  * coprocessors are stopped by then, so only a wake leads back, and the event is no longer in the
  * SMC's outbox to cause one. The PMU's alarm does: it needs nothing of the SMC, which is idle, and
- * these SoCs arm it after the timer anyway (.post_timer). T6030, T6031 and T6050 have its
- * registers at the same addresses.
+ * these SoCs arm it after the timer anyway (.post_timer). T6030, T6031, T6050, T8142 and T8152
+ * have its registers at the same addresses.
  *
  * The comparator holds whole seconds. 3 more than the one the timer falls in is over 2 s after
  * the timer, which is also the least t6050_sleep_final_check() lets an alarm have.

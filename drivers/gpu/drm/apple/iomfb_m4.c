@@ -2687,9 +2687,12 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 		dcp_m4_swap_set_intent(input, intent, surface_id);
 	/*
 	 * A present on a 120 Hz panel carries the deadline, or the DCP completes
-	 * it only at the second vblank. Not on a retargeted (registering) swap.
+	 * it only at the second vblank. Also stamp IDLE_CACHE (intent 8) swaps
+	 * so the 26.6.2 firmware does not see a zero presentation timing word
+	 * and clamp ProMotion idle refresh to 60 Hz instead of walking down to
+	 * 24 Hz.
 	 */
-	if (!ret && !ext && !intent) {
+	if (!ret && dcp_m4_swap_needs_deadline(ext, intent)) {
 		bool promo = dcp_refresh_is_promotion(r->timing.refresh_16_16);
 		bool shown = (primary && frame) || upper;
 		u64 deadline = dcp_desktop_present_deadline(shown, promo);
@@ -4078,13 +4081,22 @@ static void iomfb_m4_idle_cache_work(struct work_struct *work)
 }
 
 /*
- * Wait for a normal frame swap to carry a pending brightness update before
- * sending a brightness-only swap (which holds dcp->lock across a refresh and
- * stalls an active compositor). 25 ms covers a 60 Hz frame plus scheduling
- * jitter while remaining imperceptible on a static screen, matching
- * iomfb_v26_6.c's DCP_V26_BL_FLIP_WAIT.
+ * Wait for a normal frame swap to carry a new brightness level before sending
+ * a brightness-only swap (which holds dcp->lock across a refresh and stalls an
+ * active compositor). 25 ms covers a 60 Hz frame plus scheduling jitter while
+ * remaining imperceptible on a static screen, matching iomfb_v26_6.c's
+ * DCP_V26_BL_FLIP_WAIT. Behind a recent frame it is DCP_M4_BL_IDLE_MS.
  */
 #define DCP_M4_BL_FLIP_WAIT_MS	25U
+
+/*
+ * No new frame for this long, and the content has stopped: a level goes out
+ * alone, and the next frame may start something else. Any earlier, the
+ * brightness-only swap can go out just ahead of the next frame and make it
+ * late. This is the frame time of 10 fps content, the slowest that keeps its
+ * pace.
+ */
+#define DCP_M4_BL_IDLE_MS	100U
 
 /*
  * About 30 ms after a swap that carries a level, the firmware runs a pass of its
@@ -4098,7 +4110,8 @@ static void iomfb_m4_idle_cache_work(struct work_struct *work)
  * Content that is 30 fps itself is late by the same refresh on every frame, so
  * it is evenly spaced, and holding every other level would undo that. The two
  * look the same from here until a level is held: hold one, and no other until
- * two frames have come closer together.
+ * two frames have come closer together, or after a pause, when it may be other
+ * content.
  *
  * Only new frames wait: a swap of the active frame may be there for the level,
  * and a blank has to carry its zero.
@@ -4112,7 +4125,7 @@ static bool iomfb_m4_hold_level(struct iomfb_m4 *dcp,
 		return false;
 	gap_ms = ktime_ms_delta(now, dcp->frame_sent);
 	dcp->frame_sent = now;
-	if (gap_ms < DCP_M4_BL_FLIP_WAIT_MS)
+	if (gap_ms < DCP_M4_BL_FLIP_WAIT_MS || gap_ms >= DCP_M4_BL_IDLE_MS)
 		dcp->may_hold_level = true;
 	if (!dcp->may_hold_level || !dcp->level_sent)
 		return false;
@@ -7831,7 +7844,7 @@ static void iomfb_m4_backlight_work(struct work_struct *work)
 	    !dcp->active_frame.dva)
 		goto out;
 	if (dcp->last_flip) {
-		unsigned int wait_ms = dcp->owner->edr_ramping ? 16 : DCP_M4_BL_FLIP_WAIT_MS;
+		unsigned int wait_ms = dcp->owner->edr_ramping ? 16 : DCP_M4_BL_IDLE_MS;
 		s64 elapsed_ms = ktime_ms_delta(ktime_get(), dcp->last_flip);
 
 		if (elapsed_ms >= 0 && elapsed_ms < wait_ms) {
