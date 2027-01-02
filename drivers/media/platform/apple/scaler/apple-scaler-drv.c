@@ -62,7 +62,6 @@
 
 #define ASC_NAME		"apple-scaler"
 #define ASC_MIN_REG_SIZE	0x28000
-#define ASC_MAX_SIZE		16384
 #define ASC_STRIDE_ALIGN	128
 #define ASC_JOB_TIMEOUT_MS	500
 #define ASC_IDLE_TIMEOUT_US	10000
@@ -443,6 +442,35 @@ static int asc_image(struct asc_image *img, const struct v4l2_pix_format_mplane 
 		img->stride[1] = g.c_pitch;
 		return 0;
 	}
+	if (img->fmt->interchange) {
+		struct asc_interchange_geom g;
+		u64 base = vb2_dma_contig_plane_dma_addr(vb, 0);
+
+		if (is_dst && (rect->left || rect->top ||
+			       rect->width != pix->width || rect->height != pix->height))
+			return -EINVAL;
+		asc_interchange_geom(pix->width, pix->height, img->fmt->wide, &g);
+		img->width = rect->width;
+		img->height = rect->height;
+		if (!is_dst) {
+			img->buf_width = pix->width;
+			img->buf_height = pix->height;
+			img->left = rect->left;
+			img->top = rect->top;
+		} else {
+			img->buf_width = 0;
+			img->buf_height = 0;
+			img->left = 0;
+			img->top = 0;
+		}
+		img->dva[0] = base;
+		img->dva[1] = base + g.c;
+		img->meta[0] = base + g.y_meta;
+		img->meta[1] = base + g.c_meta;
+		img->stride[0] = g.y_pitch;
+		img->stride[1] = g.c_pitch;
+		return 0;
+	}
 	img->width = rect->width;
 	img->height = rect->height;
 	if (!is_dst) {
@@ -460,11 +488,15 @@ static int asc_image(struct asc_image *img, const struct v4l2_pix_format_mplane 
 		if (pix->num_planes > 1) {
 			img->dva[i] = vb2_dma_contig_plane_dma_addr(vb, i);
 			img->stride[i] = pix->plane_fmt[i].bytesperline;
+		} else if (i == 0) {
+			img->dva[0] = vb2_dma_contig_plane_dma_addr(vb, 0);
+			img->stride[0] = pix->plane_fmt[0].bytesperline;
 		} else {
-			/* Chroma follows luma in the same buffer, at the same stride. */
+			/* Chroma follows luma in the same buffer; stride scales with bpp / hsub. */
 			img->dva[i] = vb2_dma_contig_plane_dma_addr(vb, 0) +
-				      (u64)i * pix->plane_fmt[0].bytesperline * pix->height;
-			img->stride[i] = pix->plane_fmt[0].bytesperline;
+				      (u64)pix->plane_fmt[0].bytesperline * pix->height;
+			img->stride[i] = pix->plane_fmt[0].bytesperline * img->fmt->bpp[i] /
+					 (img->fmt->hsub * img->fmt->bpp[0]);
 		}
 	}
 	if (is_dst) {
@@ -624,59 +656,67 @@ static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *
 	return !f->msr23_only;
 }
 
-static void asc_preserve_msr23_stride(struct v4l2_pix_format_mplane *pix,
-				      const struct v4l2_pix_format_mplane *in,
-				      const struct asc_format *f, u32 w, u32 h)
+static void asc_preserve_linear_stride(struct v4l2_pix_format_mplane *pix,
+				       const struct v4l2_pix_format_mplane *in,
+				       const struct asc_format *f, u32 w, u32 h,
+				       u32 max_bpl, u32 max_size)
 {
 	u32 bpl, min_bpl, align, y_sz, c_bpl, c_sz, total_sz;
+	u64 running_sz = 0, rem_default = 0;
 
 	if (in->pixelformat != f->fourcc)
+		return;
+	if (in->num_planes && in->num_planes != pix->num_planes)
 		return;
 
 	if (pix->num_planes == 1) {
 		bpl = in->plane_fmt[0].bytesperline;
 		min_bpl = w * f->bpp[0];
 		align = f->bpp[0] * f->hsub;
-		if (bpl < min_bpl || !IS_ALIGNED(bpl, align) ||
+		if (bpl < min_bpl || bpl > max_bpl || !IS_ALIGNED(bpl, align) ||
 		    check_mul_overflow(bpl, h, &y_sz))
 			return;
 		if (f->planes == 1) {
-			if (y_sz > MSR23_WIN_SPAN)
+			if (y_sz > max_size)
 				return;
 			pix->plane_fmt[0].bytesperline = bpl;
 			pix->plane_fmt[0].sizeimage = y_sz;
 			return;
 		}
-		if (check_mul_overflow(bpl, (u32)f->bpp[1], &c_bpl))
+		if (!IS_ALIGNED(y_sz, f->bpp[1]) ||
+		    check_mul_overflow(bpl, (u32)f->bpp[1], &c_bpl))
 			return;
 		c_bpl /= f->hsub * f->bpp[0];
-		if (check_mul_overflow(c_bpl, h / f->vsub, &c_sz) ||
+		if (c_bpl > max_bpl ||
+		    check_mul_overflow(c_bpl, h / f->vsub, &c_sz) ||
 		    check_add_overflow(y_sz, c_sz, &total_sz) ||
-		    total_sz > MSR23_WIN_SPAN)
+		    total_sz > max_size)
 			return;
 		pix->plane_fmt[0].bytesperline = bpl;
 		pix->plane_fmt[0].sizeimage = total_sz;
 		return;
 	}
 
-	total_sz = 0;
+	for (unsigned int i = 0; i < pix->num_planes; i++)
+		rem_default += pix->plane_fmt[i].sizeimage;
+
 	for (unsigned int i = 0; i < pix->num_planes; i++) {
 		u32 hdiv = i ? f->hsub : 1;
 		u32 vdiv = i ? f->vsub : 1;
-		u32 p_sz, new_total;
+		u32 p_sz;
 
+		rem_default -= pix->plane_fmt[i].sizeimage;
 		bpl = in->plane_fmt[i].bytesperline;
 		min_bpl = (w / hdiv) * f->bpp[i];
 		align = i ? f->bpp[i] : f->bpp[0] * f->hsub;
-		if (bpl >= min_bpl && IS_ALIGNED(bpl, align) &&
+		if (bpl >= min_bpl && bpl <= max_bpl && IS_ALIGNED(bpl, align) &&
 		    !check_mul_overflow(bpl, h / vdiv, &p_sz) &&
-		    !check_add_overflow(total_sz, p_sz, &new_total) &&
-		    new_total <= MSR23_WIN_SPAN) {
+		    running_sz + p_sz + rem_default <= max_size) {
 			pix->plane_fmt[i].bytesperline = bpl;
 			pix->plane_fmt[i].sizeimage = p_sz;
-			total_sz = new_total;
+			running_sz += p_sz;
 		} else {
-			total_sz += pix->plane_fmt[i].sizeimage;
+			running_sz += pix->plane_fmt[i].sizeimage;
 		}
 	}
 }
@@ -749,14 +789,17 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 		pix->plane_fmt[0].sizeimage = g.bytes;
 	} else {
 		/*
-		 * MSR23: default to 16-byte aligned strides, but accept any
-		 * caller-supplied linear stride that covers the active width
-		 * (e.g. apple-avd width * bpp when width % 16 != 0).
+		 * Default to 16-byte aligned strides on MSR23 and 128-byte
+		 * strides on direct-MMIO, while accepting caller-supplied
+		 * linear strides that cover the active width (e.g. zero-copy
+		 * buffers from apple-avd, apple-isp, or GPU).
 		 */
 		v4l2_fill_pixfmt_mp_aligned(pix, f->fourcc, w, h,
 					    asc->variant->fw_fronted ? 16 : ASC_STRIDE_ALIGN);
-		if (asc->variant->fw_fronted)
-			asc_preserve_msr23_stride(pix, &in, f, w, h);
+		asc_preserve_linear_stride(pix, &in, f, w, h,
+					   asc->variant->fw_fronted ? U32_MAX :
+								      ASC_MAX_LINEAR_STRIDE,
+					   asc->variant->fw_fronted ? MSR23_WIN_SPAN : U32_MAX);
 	}
 	pix->field = V4L2_FIELD_NONE;
 
@@ -849,13 +892,16 @@ static struct v4l2_rect asc_full_rect(const struct v4l2_pix_format_mplane *pix)
  */
 static void asc_fit_rect(struct v4l2_rect *r, u32 old_w, u32 old_h,
 			 const struct v4l2_pix_format_mplane *pix,
-			 const struct asc_format *f, bool reset_lossless)
+			 const struct asc_format *f, bool reset_lossless,
+			 bool reset_interchange)
 {
 	bool whole = !r->left && !r->top && r->width == old_w && r->height == old_h;
 	bool bad_align = f && (r->left % f->hsub || r->top % f->vsub ||
 			       r->width % f->hsub || r->height % f->vsub);
 
-	if (whole || bad_align || (reset_lossless && f && f->lossless) ||
+	if (whole || bad_align ||
+	    (reset_lossless && f && f->lossless) ||
+	    (reset_interchange && f && f->interchange) ||
 	    (u64)r->left + r->width > pix->width ||
 	    (u64)r->top + r->height > pix->height)
 		*r = asc_full_rect(pix);
@@ -944,6 +990,8 @@ static int asc_try_fmt_pair(const struct apple_scaler_ctx *ctx,
 
 		dst->width = ctx->dst_width_req ?: (quarter ? src->height : src->width);
 		dst->height = ctx->dst_height_req ?: (quarter ? src->width : src->height);
+		if (dst->width != ctx->dst.width || dst->height != ctx->dst.height)
+			memset(dst->plane_fmt, 0, sizeof(dst->plane_fmt));
 	}
 	return asc_fill(ctx->asc, dst, src, V4L2_PIX_FMT_ABGR32);
 }
@@ -977,9 +1025,9 @@ static int asc_s_fmt_out_ctx(struct apple_scaler_ctx *ctx, struct v4l2_format *f
 	spin_lock(&ctx->sel_lock);
 	asc_fit_rect(&ctx->crop, ctx->src.width, ctx->src.height, &f->fmt.pix_mp,
 		     asc_find_format(f->fmt.pix_mp.pixelformat),
-		     !ctx->asc->variant->fw_fronted);
+		     !ctx->asc->variant->fw_fronted, false);
 	asc_fit_rect(&ctx->compose, ctx->dst.width, ctx->dst.height, &dst,
-		     asc_find_format(dst.pixelformat), true);
+		     asc_find_format(dst.pixelformat), true, true);
 	spin_unlock(&ctx->sel_lock);
 	ctx->src = f->fmt.pix_mp;
 	ctx->dst = dst;
@@ -1018,7 +1066,7 @@ static int asc_s_fmt_cap_ctx(struct apple_scaler_ctx *ctx, struct v4l2_format *f
 	ctx->dst_height_req = req.height;
 	spin_lock(&ctx->sel_lock);
 	asc_fit_rect(&ctx->compose, ctx->dst.width, ctx->dst.height, &f->fmt.pix_mp,
-		     asc_find_format(f->fmt.pix_mp.pixelformat), true);
+		     asc_find_format(f->fmt.pix_mp.pixelformat), true, true);
 	spin_unlock(&ctx->sel_lock);
 	ctx->dst = f->fmt.pix_mp;
 	return 0;
@@ -1120,19 +1168,78 @@ static int asc_mmio_sel_ok(struct apple_scaler_ctx *ctx,
 	if (!asc_scale_ok(sw, compose.width) ||
 	    !asc_scale_ok(sh, compose.height))
 		return -EINVAL;
-	/* Compressed 32x32-tile lossless buffers are full-frame 1:1 only. */
+	/* Compressed 32x32-tile lossless buffers are full-frame 1:1 only;
+	 * compressed Interchange destinations require whole-frame compose.
+	 */
 	if (s->lossless && (crop.left || crop.top ||
 			    crop.width != ctx->src.width ||
 			    crop.height != ctx->src.height))
 		return -EINVAL;
-	if (d->lossless && (compose.left || compose.top ||
-			    compose.width != ctx->dst.width ||
-			    compose.height != ctx->dst.height))
+	if ((d->lossless || d->interchange) && (compose.left || compose.top ||
+						compose.width != ctx->dst.width ||
+						compose.height != ctx->dst.height))
 		return -EINVAL;
 	if ((s->lossless || d->lossless) &&
 	    (sw != compose.width || sh != compose.height))
 		return -EINVAL;
 	return 0;
+}
+
+static int asc_align_sel_axis(s32 req_start, u32 req_len, u32 bound,
+			      u32 min_sz, u32 align, bool le,
+			      s32 *out_start, u32 *out_len)
+{
+	u32 start, end, len, min_aligned = ALIGN(min_sz, align);
+
+	if (le) {
+		s64 req_s = req_start;
+		s64 req_e = req_s + req_len;
+
+		/*
+		 * Clip [req_start, req_start + req_len] to [0, bound] before
+		 * aligning inward so V4L2_SEL_FLAG_LE stays within both bounds,
+		 * and reject requests where no valid aligned sub-rectangle fits.
+		 */
+		if (req_s >= bound || req_e <= 0)
+			return -ERANGE;
+		start = ALIGN(req_s < 0 ? 0 : (u32)req_s, align);
+		end = ALIGN_DOWN(req_e > bound ? bound : (u32)req_e, align);
+		if (end <= start || end - start < min_aligned)
+			return -ERANGE;
+		*out_start = (s32)start;
+		*out_len = end - start;
+		return 0;
+	}
+
+	if (req_start < 0)
+		start = 0;
+	else if ((u32)req_start > bound - min_aligned)
+		start = bound - min_aligned;
+	else
+		start = (u32)req_start;
+
+	len = clamp_t(u32, req_len, min_aligned, bound);
+	if (start > bound - len)
+		start = bound - len;
+	end = start + len;
+
+	start = ALIGN_DOWN(start, align);
+	end = min(ALIGN(end, align), bound);
+	len = max(end - start, min_aligned);
+	if (start > bound - len)
+		start = ALIGN_DOWN(bound - len, align);
+
+	*out_start = (s32)start;
+	*out_len = len;
+	return 0;
+}
+
+static bool asc_rect_inside(const struct v4l2_rect *inner,
+			    const struct v4l2_rect *outer)
+{
+	return inner->left >= outer->left && inner->top >= outer->top &&
+	       (s64)inner->left + inner->width <= (s64)outer->left + outer->width &&
+	       (s64)inner->top + inner->height <= (s64)outer->top + outer->height;
 }
 
 static int asc_s_selection_ctx(struct apple_scaler_ctx *ctx, struct v4l2_selection *s)
@@ -1152,14 +1259,15 @@ static int asc_s_selection_ctx(struct apple_scaler_ctx *ctx, struct v4l2_selecti
 		return -EINVAL;
 	/* round outwards, or inwards when only V4L2_SEL_FLAG_LE is set */
 	le = (s->flags & (V4L2_SEL_FLAG_LE | V4L2_SEL_FLAG_GE)) == V4L2_SEL_FLAG_LE;
-	r.width = clamp_t(u32, s->r.width, min_sz, pix->width);
-	r.width = le ? ALIGN_DOWN(r.width, align_x) : ALIGN(r.width, align_x);
-	r.height = clamp_t(u32, s->r.height, min_sz, pix->height);
-	r.height = le ? ALIGN_DOWN(r.height, align_y) : ALIGN(r.height, align_y);
-	r.left = clamp_t(s32, s->r.left, 0, pix->width - r.width);
-	r.left = le ? ALIGN(r.left, align_x) : ALIGN_DOWN(r.left, align_x);
-	r.top = clamp_t(s32, s->r.top, 0, pix->height - r.height);
-	r.top = le ? ALIGN(r.top, align_y) : ALIGN_DOWN(r.top, align_y);
+	if (asc_align_sel_axis(s->r.left, s->r.width, pix->width, min_sz, align_x, le,
+			       &r.left, &r.width) ||
+	    asc_align_sel_axis(s->r.top, s->r.height, pix->height, min_sz, align_y, le,
+			       &r.top, &r.height))
+		return -ERANGE;
+	if ((s->flags & V4L2_SEL_FLAG_LE) && !asc_rect_inside(&r, &s->r))
+		return -ERANGE;
+	if ((s->flags & V4L2_SEL_FLAG_GE) && !asc_rect_inside(&s->r, &r))
+		return -ERANGE;
 	streaming = vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
 		    vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
 	if (streaming) {

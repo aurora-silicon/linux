@@ -101,6 +101,12 @@ static const struct asc_format asc_formats[] = {
 		.wswizzle = ASC_SWIZZLE_BGRA_WR, .planes = 1,
 		.bpp = { 4 }, .hsub = 1, .vsub = 1,
 	}, {
+		/* Packed 2-10-10-10 A, R, G, B (V4L2 ARGB2101010, DRM ARGB2101010). */
+		.fourcc = V4L2_PIX_FMT_ARGB2101010, .layout = 0x1, .code = 0x19,
+		.sampling = 0x0, .swizzle = ASC_SWIZZLE_IDENTITY,
+		.wswizzle = ASC_SWIZZLE_IDENTITY, .planes = 1,
+		.bpp = { 4 }, .hsub = 1, .vsub = 1, .alpha = true, .wide = true,
+	}, {
 		.fourcc = V4L2_PIX_FMT_NV12M, .layout = 0xc, .code = 0x1,
 		.sampling = 0x6, .swizzle = ASC_SWIZZLE_CBCR,
 		.wswizzle = ASC_SWIZZLE_CBCR, .planes = 2,
@@ -121,24 +127,56 @@ static const struct asc_format asc_formats[] = {
 		.wswizzle = ASC_SWIZZLE_CRCB_WR, .planes = 2,
 		.bpp = { 1, 2 }, .hsub = 2, .vsub = 2, .yuv = true,
 	}, {
-		/* 10 bits in the top of each 16-bit sample. */
+		/* 10 bits in the top of each 16-bit sample (4:2:0). */
 		.fourcc = V4L2_PIX_FMT_P010, .layout = 0xc, .code = 0x2,
 		.sampling = 0x12, .swizzle = ASC_SWIZZLE_CBCR,
 		.wswizzle = ASC_SWIZZLE_CBCR, .planes = 2,
 		.bpp = { 2, 4 }, .hsub = 2, .vsub = 2, .yuv = true, .wide = true,
 	}, {
-		/*
-		 * MSR23 only. .code is the MSR23 plane code; MSR23 uses neither
-		 * sampling nor swizzle, and .layout only keeps the table's rule
-		 * (0x1 for one plane of R'G'B' or grey, 0xc for two planes).
-		 */
-		.fourcc = V4L2_PIX_FMT_NV16, .layout = 0xc, .code = 0x1, .planes = 2,
-		.bpp = { 1, 2 }, .hsub = 2, .vsub = 1, .yuv = true, .msr23_only = true,
+		.fourcc = V4L2_PIX_FMT_P010M, .layout = 0xc, .code = 0x2,
+		.sampling = 0x12, .swizzle = ASC_SWIZZLE_CBCR,
+		.wswizzle = ASC_SWIZZLE_CBCR, .planes = 2,
+		.bpp = { 2, 4 }, .hsub = 2, .vsub = 2, .yuv = true, .wide = true,
 	}, {
-		.fourcc = V4L2_PIX_FMT_NV24, .layout = 0xc, .code = 0x1, .planes = 2,
-		.bpp = { 1, 2 }, .hsub = 1, .vsub = 1, .yuv = true, .msr23_only = true,
+		/* 8-bit 4:2:2 semi-planar Y'CbCr. */
+		.fourcc = V4L2_PIX_FMT_NV16M, .layout = 0x4, .code = 0x1,
+		.sampling = 0x6, .swizzle = ASC_SWIZZLE_CBCR,
+		.wswizzle = ASC_SWIZZLE_CBCR, .planes = 2,
+		.bpp = { 1, 2 }, .hsub = 2, .vsub = 1, .yuv = true,
 	}, {
-		/* One 8-bit component, no colorimetry: GREY to GREY only. */
+		.fourcc = V4L2_PIX_FMT_NV16, .layout = 0x4, .code = 0x1,
+		.sampling = 0x6, .swizzle = ASC_SWIZZLE_CBCR,
+		.wswizzle = ASC_SWIZZLE_CBCR, .planes = 2,
+		.bpp = { 1, 2 }, .hsub = 2, .vsub = 1, .yuv = true,
+	}, {
+		.fourcc = V4L2_PIX_FMT_NV61M, .layout = 0x4, .code = 0x1,
+		.sampling = 0x6, .swizzle = ASC_SWIZZLE_CRCB_RD,
+		.wswizzle = ASC_SWIZZLE_CRCB_WR, .planes = 2,
+		.bpp = { 1, 2 }, .hsub = 2, .vsub = 1, .yuv = true,
+	}, {
+		.fourcc = V4L2_PIX_FMT_NV61, .layout = 0x4, .code = 0x1,
+		.sampling = 0x6, .swizzle = ASC_SWIZZLE_CRCB_RD,
+		.wswizzle = ASC_SWIZZLE_CRCB_WR, .planes = 2,
+		.bpp = { 1, 2 }, .hsub = 2, .vsub = 1, .yuv = true,
+	}, {
+		/* 10 bits in the top of each 16-bit sample (4:2:2). */
+		.fourcc = V4L2_PIX_FMT_P210, .layout = 0x4, .code = 0x2,
+		.sampling = 0x12, .swizzle = ASC_SWIZZLE_CBCR,
+		.wswizzle = ASC_SWIZZLE_CBCR, .planes = 2,
+		.bpp = { 2, 4 }, .hsub = 2, .vsub = 1, .yuv = true, .wide = true,
+	}, {
+		/* 8-bit 4:4:4 semi-planar Y'CbCr. */
+		.fourcc = V4L2_PIX_FMT_NV24, .layout = 0x0, .code = 0x1,
+		.sampling = 0x6, .swizzle = ASC_SWIZZLE_CBCR,
+		.wswizzle = ASC_SWIZZLE_CBCR, .planes = 2,
+		.bpp = { 1, 2 }, .hsub = 1, .vsub = 1, .yuv = true,
+	}, {
+		.fourcc = V4L2_PIX_FMT_NV42, .layout = 0x0, .code = 0x1,
+		.sampling = 0x6, .swizzle = ASC_SWIZZLE_CRCB_RD,
+		.wswizzle = ASC_SWIZZLE_CRCB_WR, .planes = 2,
+		.bpp = { 1, 2 }, .hsub = 1, .vsub = 1, .yuv = true,
+	}, {
+		/* MSR23 only: one 8-bit component, no colorimetry (GREY to GREY only). */
 		.fourcc = V4L2_PIX_FMT_GREY, .layout = 0x1, .code = 0x1, .planes = 1,
 		.bpp = { 1 }, .hsub = 1, .vsub = 1, .msr23_only = true,
 	}, {
@@ -148,15 +186,18 @@ static const struct asc_format asc_formats[] = {
 		.wswizzle = ASC_SWIZZLE_CBCR, .planes = 2,
 		.bpp = { 1, 2 }, .hsub = 2, .vsub = 2, .yuv = true, .lossless = true,
 	}, {
-		/* Apple Interchange 8-bit 4:2:0 (MSR23). */
+		/* Apple Interchange 8-bit 4:2:0 compressed tiles. */
 		.fourcc = V4L2_PIX_FMT_APPLE_AX12, .layout = 0xc, .code = 0x78,
-		.planes = 2, .bpp = { 1, 2 }, .hsub = 2, .vsub = 2,
-		.yuv = true, .msr23_only = true, .interchange = true,
+		.sampling = 0x46, .swizzle = ASC_SWIZZLE_CBCR,
+		.wswizzle = ASC_SWIZZLE_CBCR, .planes = 2,
+		.bpp = { 1, 2 }, .hsub = 2, .vsub = 2, .yuv = true, .interchange = true,
 	}, {
-		/* Apple Interchange 10-bit 4:2:0 dense (MSR23). */
+		/* Apple Interchange 10-bit 4:2:0 dense compressed tiles. */
 		.fourcc = V4L2_PIX_FMT_APPLE_AX03, .layout = 0xc, .code = 0x7c,
-		.planes = 2, .bpp = { 2, 4 }, .hsub = 2, .vsub = 2,
-		.yuv = true, .wide = true, .msr23_only = true, .interchange = true,
+		.sampling = 0x61, .swizzle = ASC_SWIZZLE_CBCR,
+		.wswizzle = ASC_SWIZZLE_CBCR, .planes = 2,
+		.bpp = { 2, 4 }, .hsub = 2, .vsub = 2,
+		.yuv = true, .wide = true, .interchange = true,
 	},
 };
 
@@ -574,17 +615,18 @@ static void asc_emit_image(struct asc_emit *e, const struct asc_dma_regs *r,
 		(img->top / f->vsub) << 16 | (img->left / f->hsub),
 		0,
 	};
+	bool comp = f->lossless || f->interchange;
 	unsigned int i, nplanes = f->planes == 1 ? 3 : f->planes;
 
 	asc_emit(e, r->layout, f->layout);
 	asc_emit(e, r->code, r->flag | f->code);
 	asc_emit(e, r->sampling, r->flag | f->sampling);
-	/* Lossless compression on: one word per side, two on the read side. */
+	/* Compressed tile layouts: one word on write, two on read. */
 	if (r->flag)
-		asc_emit(e, r->sampling + 4, r->flag | (f->lossless ? ASC_LOSSLESS : 0));
+		asc_emit(e, r->sampling + 4, r->flag | (comp ? ASC_LOSSLESS : 0));
 	else {
-		asc_emit(e, r->sampling + 4, f->lossless ? ASC_LOSSLESS : 0);
-		asc_emit(e, r->sampling + 8, f->lossless ? ASC_LOSSLESS : 0);
+		asc_emit(e, r->sampling + 4, comp ? ASC_LOSSLESS : 0);
+		asc_emit(e, r->sampling + 8, comp ? ASC_LOSSLESS : 0);
 	}
 	for (i = 0; i < nplanes; i++) {
 		u64 dva = i < f->planes ? img->dva[i] : 0;
@@ -598,7 +640,7 @@ static void asc_emit_image(struct asc_emit *e, const struct asc_dma_regs *r,
 		asc_emit(e, r->stride + 4 * i, i < f->planes ? img->stride[i] : 0);
 	}
 	/* Metadata addresses follow the plane address slots. */
-	for (i = 0; f->lossless && i < f->planes; i++) {
+	for (i = 0; comp && i < f->planes; i++) {
 		if (r->addr32) {
 			asc_emit(e, r->meta + 4 * i, lower_32_bits(img->meta[i]));
 		} else {
@@ -666,21 +708,32 @@ static void asc_emit_chroma(struct asc_emit *e, const struct asc_job *job)
 	const struct asc_format *s = job->src.fmt, *d = job->dst.fmt;
 	/*
 	 * Same subsampling on both sides at 1:1 without CSC: chroma passes
-	 * through untouched. Scaled jobs and CSC jobs run in 4:4:4, so chroma
-	 * is upsampled ahead of the scaler/CSC and downsampled afterwards.
+	 * through untouched, except a quarter turn of asymmetric 4:2:2 which
+	 * swaps horizontal and vertical axes and must resample through 4:4:4.
+	 * Scaled jobs and CSC jobs run in 4:4:4, so chroma is upsampled ahead
+	 * of the scaler/CSC and downsampled afterwards.
 	 */
+	bool quarter_asym = asc_rotate_quarter(job->rotate) && s->hsub != s->vsub;
 	bool same = s->yuv && d->yuv && s->hsub == d->hsub && s->vsub == d->vsub &&
-		    !asc_job_scaled(job) && !job->csc;
-	bool up_on = s->yuv && s->hsub > 1 && !same;
+		    !asc_job_scaled(job) && !job->csc && !quarter_asym;
+	bool up_on = s->yuv && (s->hsub > 1 || s->vsub > 1) && !same;
+	u32 down = 0;
 	unsigned int i;
+
+	if (d->yuv && !same) {
+		if (d->hsub > 1 && d->vsub > 1)
+			down = 0x00010103;
+		else if (d->hsub > 1)
+			down = 0x00000001;
+	}
 
 	asc_emit(e, 0x800, up_on ? 0xd : 0xc);
 	/* The weights are loaded for any subsampled source, used only when on. */
-	if (s->yuv && s->hsub > 1)
+	if (s->yuv && (s->hsub > 1 || s->vsub > 1))
 		for (i = 0; i < ARRAY_SIZE(up); i++)
 			asc_emit(e, 0x804 + 4 * i, up[i]);
 	asc_emit(e, 0x824, 0xc);
-	asc_emit(e, 0x900, d->yuv && d->hsub > 1 && !same ? 0x00010103 : 0);
+	asc_emit(e, 0x900, down);
 	if (s->wide && !d->wide) {
 		asc_emit(e, 0xa00, 0x02020200);
 		for (i = 0; i < ARRAY_SIZE(dither); i++)
@@ -910,10 +963,13 @@ static void asc_emit_axis(struct asc_emit *e, const struct asc_job *job, bool ho
 	unsigned int taps = horizontal ? 15 : 9, t, s;
 	u32 sw, sh;
 	u32 in, out;
-	u32 flags = job->src.fmt->yuv && job->src.fmt->hsub > 1 ? BIT(1) : 0;
+	u32 ssub = (horizontal ^ asc_rotate_quarter(job->rotate)) ?
+		   job->src.fmt->hsub : job->src.fmt->vsub;
+	u32 dsub = horizontal ? job->dst.fmt->hsub : job->dst.fmt->vsub;
+	u32 flags = job->src.fmt->yuv && ssub > 1 ? BIT(1) : 0;
 	u32 step, inv;
 	const struct asc_filter *f = NULL;
-	bool sub_to_sub = flags && job->dst.fmt->yuv && job->dst.fmt->hsub > 1;
+	bool sub_to_sub = flags && job->dst.fmt->yuv && dsub > 1;
 	s32 init = 0, cinit;
 
 	asc_job_src_dims(job, &sw, &sh);
@@ -1049,7 +1105,7 @@ static const struct asc_reg asc_job_fixed_msr20[] = {
 static bool asc_image_ok(const struct asc_image *img, bool msr10)
 {
 	const struct asc_format *f = img->fmt;
-	u32 bw, bh;
+	u32 bw, bh, plane_bytes;
 	unsigned int i;
 	u64 min_stride;
 
@@ -1072,7 +1128,7 @@ static bool asc_image_ok(const struct asc_image *img, bool msr10)
 		for (i = 0; i < f->planes; i++) {
 			if (img->dva[i] > U32_MAX)
 				return false;
-			if (f->lossless && img->meta[i] > U32_MAX)
+			if ((f->lossless || f->interchange) && img->meta[i] > U32_MAX)
 				return false;
 		}
 	}
@@ -1094,14 +1150,43 @@ static bool asc_image_ok(const struct asc_image *img, bool msr10)
 			return false;
 		return img->stride[0] >= y_pitch && img->stride[1] >= c_pitch;
 	}
+	if (f->interchange) {
+		u64 y_tx = DIV_ROUND_UP_ULL(bw, 32);
+		u64 y_ty = DIV_ROUND_UP_ULL(bh, 32);
+		u64 c_tx = DIV_ROUND_UP_ULL(DIV_ROUND_UP_ULL(bw, 2), 16);
+		u64 c_ty = DIV_ROUND_UP_ULL(DIV_ROUND_UP_ULL(bh, 2), 16);
+		u64 y_tb = f->wide ? 1280 : 1024;
+		u64 c_tb = f->wide ? 640 : 512;
+		u64 y_pitch, c_pitch, y_data, y_meta, c_data, c_meta, bytes;
+
+		if (y_tx > U32_MAX / y_tb || y_ty > U32_MAX / y_tb ||
+		    c_tx > U32_MAX / c_tb || c_ty > U32_MAX / c_tb)
+			return false;
+		y_pitch = y_tx * y_tb;
+		c_pitch = c_tx * c_tb;
+		y_data = ALIGN(y_tx * y_ty * y_tb, 128ULL);
+		y_meta = ALIGN((u64)roundup_pow_of_two(y_tx) *
+			       roundup_pow_of_two(y_ty) * 32ULL, 128ULL);
+		c_data = ALIGN(c_tx * c_ty * c_tb, 128ULL);
+		c_meta = ALIGN((u64)roundup_pow_of_two(c_tx) *
+			       roundup_pow_of_two(c_ty) * 8ULL, 128ULL);
+		bytes = y_data + y_meta + c_data + c_meta;
+		if (bytes > U32_MAX)
+			return false;
+		return img->stride[0] == y_pitch && img->stride[1] == c_pitch;
+	}
 	if (check_mul_overflow((u64)bw, (u64)f->bpp[0], &min_stride) ||
-	    img->stride[0] < min_stride)
+	    img->stride[0] < min_stride ||
+	    img->stride[0] > ASC_MAX_LINEAR_STRIDE ||
+	    check_mul_overflow(bh, img->stride[0], &plane_bytes))
 		return false;
 	if (f->planes > 1) {
 		u64 cw = bw / f->hsub;
 
 		if (check_mul_overflow(cw, (u64)f->bpp[1], &min_stride) ||
-		    img->stride[1] < min_stride)
+		    img->stride[1] < min_stride ||
+		    img->stride[1] > ASC_MAX_LINEAR_STRIDE ||
+		    check_mul_overflow(bh / f->vsub, img->stride[1], &plane_bytes))
 			return false;
 	}
 	return true;
