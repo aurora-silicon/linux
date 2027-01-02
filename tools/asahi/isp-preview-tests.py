@@ -77,3 +77,84 @@ with tempfile.TemporaryDirectory() as d:
  p=Path(d);(p/'test.c').write_text(code)
  subprocess.run(['clang','-std=gnu11','-Werror','-Wno-unused-function','-fsanitize=address,undefined',str(p/'test.c'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)
+
+# 27.3 stays unknown to the generic parser. Only the measured H13 handoff
+# should select the newer command layout on this board.
+handoff = r'''
+#include <assert.h>
+typedef uint64_t phys_addr_t;
+struct device_node { u32 fw[3], compat[3]; int count; };
+struct apple_isp { struct device *dev; bool camera_light, dcp_np; };
+static bool board = true, hw = true;
+static size_t heap_size = 0x29c000;
+static phys_addr_t heap_base = 0xc64000;
+static int of_property_count_u32_elems(struct device_node *n, const char *s)
+{
+    return n->count;
+}
+static int of_property_read_u32_array(struct device_node *n, const char *s, u32 *v, int count)
+{
+    memcpy(v, strstr(s, "compat") ? n->compat : n->fw, count * sizeof(*v));
+    return 0;
+}
+static bool of_machine_is_compatible(const char *s)
+{
+    return board && !strcmp(s, "apple,j314c");
+}
+static bool of_device_is_compatible(struct device_node *n, const char *s)
+{
+    return hw && !strcmp(s, "apple,t6000-isp");
+}
+static int isp_of_region_iova(struct device *dev, const char *name, phys_addr_t *base, size_t *size)
+{
+    *base = heap_base;
+    *size = heap_size;
+    return strcmp(name, "heap");
+}
+#define dev_err_probe(dev, error, ...) (error)
+'''
+handoff += mod.function(source, 'isp_is_273') + '\n' + mod.function(source, 'isp_j314c_handoff')
+handoff += r'''
+int main(void)
+{
+    struct device_node n = { {27,3,0}, {27,3,0}, 3 };
+    struct device dev = { &n };
+    struct apple_isp isp = { &dev, true, true };
+
+    CHECK(isp_j314c_handoff(&isp) == 1);
+    board = false;
+    CHECK(isp_j314c_handoff(&isp) == 0);
+    board = true;
+    n.count = 4;
+    CHECK(isp_j314c_handoff(&isp) == 0);
+    n.count = 3;
+    n.fw[2]++;
+    CHECK(isp_j314c_handoff(&isp) == -EINVAL);
+    n.fw[2]--;
+    n.compat[1]--;
+    CHECK(isp_j314c_handoff(&isp) == -EINVAL);
+    n.compat[1]++;
+    hw = false;
+    CHECK(isp_j314c_handoff(&isp) == -EINVAL);
+    hw = true;
+    isp.camera_light = false;
+    CHECK(isp_j314c_handoff(&isp) == -EINVAL);
+    isp.camera_light = true;
+    isp.dcp_np = false;
+    CHECK(isp_j314c_handoff(&isp) == -EINVAL);
+    isp.dcp_np = true;
+    heap_size++;
+    CHECK(isp_j314c_handoff(&isp) == -EINVAL);
+    heap_size--;
+    heap_base++;
+    CHECK(isp_j314c_handoff(&isp) == -EINVAL);
+    puts("PASS: J314c 27.3 handoff, firmware pairing, privacy properties and heap");
+    return 0;
+}
+'''
+with tempfile.TemporaryDirectory() as d:
+    p = Path(d)
+    (p/'handoff.c').write_text(preamble + handoff)
+    subprocess.run(['clang', '-std=gnu11', '-Werror', '-Wno-unused-function',
+                    '-fsanitize=address,undefined', str(p/'handoff.c'), '-o', str(p/'handoff')], check=True)
+    subprocess.run([str(p/'handoff')], check=True)
