@@ -11,6 +11,7 @@ stack frame larger than --max-bytes or performs dynamic stack allocation.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from collections.abc import Iterable
 import re
 import subprocess
@@ -44,14 +45,18 @@ POST_INC_RE = re.compile(
 )
 DYN_SP_RE = re.compile(r"^sp,\s*sp,\s*[xw]\d+\b", re.IGNORECASE)
 BRANCH_RE = re.compile(
-    r"^(?:bl|blr|br(?:aa|ab|aaz|abz)?|b(?:\.\w+)?|cbn?z|tbn?z|ret(?:aa|ab)?)$"
+    r"^(?:bl|blr|br(?:aa|ab|aaz|abz)?|bc?\.\w+|b|cbn?z|tbn?z|e?ret(?:aa|ab)?)$"
 )
-BRANCH_TARGET_MNEMONIC_RE = re.compile(r"^(?:b(?:\.\w+)?|cbn?z|tbn?z)$")
+INDIRECT_BRANCH_RE = re.compile(r"^br(?:aa|ab|aaz|abz)?$")
+BRANCH_TARGET_MNEMONIC_RE = re.compile(r"^(?:bc?\.\w+|b|cbn?z|tbn?z)$")
 BRANCH_TARGET_ADDR_RE = re.compile(
     r"^(?:[^,]+,\s*)*(?:0x)?([0-9a-f]+)$",
     re.IGNORECASE,
 )
-TERMINATOR_RE = re.compile(r"^(?:ret(?:aa|ab)?|br(?:aa|ab|aaz|abz)?|b|udf)$")
+BRANCH_TARGET_LABEL_RE = re.compile(r"^(?:[^,]+,\s*)*([A-Za-z_.][\w.$]*)$")
+LABEL_DEF_RE = re.compile(r"^\s*([A-Za-z_.][\w.$]*):\s*(?:(?://|;|#).*)?$")
+SYM_OFFSET_RE = re.compile(r"[+-]0x[0-9a-fA-F]+$")
+TERMINATOR_RE = re.compile(r"^(?:e?ret(?:aa|ab)?|br(?:aa|ab|aaz|abz)?|b|udf)$")
 
 
 def parse_imm(match: re.Match[str]) -> int:
@@ -61,8 +66,8 @@ def parse_imm(match: re.Match[str]) -> int:
     return val
 
 
-def _parse_instruction(line: str) -> tuple[int | None, str, str] | None:
-    """Parse one objdump or assembly line into (addr, mnemonic, operands).
+def _parse_instruction(line: str) -> tuple[int | None, str, str, str | None] | None:
+    """Parse one objdump or assembly line into (addr, mnemonic, operands, target_sym).
 
     Returns None for blank lines, section headers, zero-run ellipses, inline
     data directives, and other non-instruction objdump output.
@@ -94,111 +99,235 @@ def _parse_instruction(line: str) -> tuple[int | None, str, str] | None:
     if mnemonic.endswith(":") or DATA_DIR_RE.match(mnemonic):
         return None
 
-    operands = parts[1].split("<", 1)[0].strip() if len(parts) > 1 else ""
-    return cur_addr, mnemonic, operands
+    target_sym: str | None = None
+    if len(parts) > 1:
+        raw_operands = parts[1]
+        lt = raw_operands.find("<")
+        if lt != -1:
+            operands = raw_operands[:lt].strip()
+            gt = raw_operands.rfind(">", lt + 1)
+            if gt != -1:
+                target_sym = SYM_OFFSET_RE.sub("", raw_operands[lt + 1 : gt])
+        else:
+            operands = raw_operands.strip()
+    else:
+        operands = ""
+    return cur_addr, mnemonic, operands, target_sym
 
 
 class _FunctionAnalyzer:
-    """Incrementally track arm64 stack frame depth across basic blocks."""
+    """Track arm64 stack frame depth via bounded per-function CFG propagation."""
 
     __slots__ = (
+        "func_name",
         "in_entry_prologue",
         "entry_prologue_bytes",
-        "cur_depth",
-        "max_depth",
         "has_dynamic",
-        "after_terminator",
-        "target_depths",
+        "_insns",
+        "_addr_to_idx",
+        "_label_to_idx",
     )
 
-    def __init__(self) -> None:
+    def __init__(self, func_name: str | None = None) -> None:
+        self.func_name = func_name
         self.in_entry_prologue = True
         self.entry_prologue_bytes = 0
-        self.cur_depth = 0
-        self.max_depth = 0
         self.has_dynamic = False
-        self.after_terminator = False
-        self.target_depths: dict[int, int] = {}
+        # Compact per-instruction records:
+        # (delta, target, is_terminator, is_nop, is_indirect_branch)
+        self._insns: list[tuple[int, int | str | None, bool, bool, bool]] = []
+        self._addr_to_idx: dict[int, int] = {}
+        self._label_to_idx: dict[str, int] = {}
 
     def feed(self, line: str) -> None:
+        raw = line.rstrip()
+        if self.func_name is None:
+            fm = FUNC_HEADER_RE.match(raw)
+            if fm:
+                self.func_name = fm.group(1)
+                return
+
+        if not INSN_ADDR_RE.match(raw):
+            lm = LABEL_DEF_RE.match(raw)
+            if lm:
+                self._label_to_idx.setdefault(lm.group(1), len(self._insns))
+                return
+
         parsed = _parse_instruction(line)
         if parsed is None:
             return
-        cur_addr, mnemonic, operands = parsed
+        cur_addr, mnemonic, operands, target_sym = parsed
 
-        if cur_addr is not None and cur_addr in self.target_depths:
-            incoming = self.target_depths[cur_addr]
-            self.cur_depth = (
-                incoming
-                if self.after_terminator
-                else max(self.cur_depth, incoming)
-            )
-            self.after_terminator = False
-            self.in_entry_prologue = False
-        elif self.after_terminator:
-            if mnemonic == "nop":
-                return
-            self.cur_depth = self.entry_prologue_bytes
-            self.after_terminator = False
+        idx = len(self._insns)
+        if cur_addr is not None:
+            self._addr_to_idx.setdefault(cur_addr, idx)
 
         if mnemonic == "sub" and DYN_SP_RE.match(operands):
             self.has_dynamic = True
 
-        if cur_addr is not None and BRANCH_TARGET_MNEMONIC_RE.match(mnemonic):
-            bm = BRANCH_TARGET_ADDR_RE.match(operands)
-            if bm:
-                target_addr = int(bm.group(1), 16)
-                if target_addr > cur_addr:
-                    self.target_depths[target_addr] = max(
-                        self.target_depths.get(target_addr, 0), self.cur_depth
-                    )
+        target: int | str | None = None
+        if BRANCH_TARGET_MNEMONIC_RE.match(mnemonic):
+            is_internal_sym = (
+                self.func_name is None
+                or target_sym is None
+                or target_sym == self.func_name
+                or target_sym.startswith(".L")
+            )
+            if cur_addr is not None:
+                if is_internal_sym:
+                    bm = BRANCH_TARGET_ADDR_RE.match(operands)
+                    if bm:
+                        addr = int(bm.group(1), 16)
+                        if addr != cur_addr:
+                            target = addr
+            else:
+                lm = BRANCH_TARGET_LABEL_RE.match(operands)
+                if lm:
+                    target = lm.group(1)
 
         if BRANCH_RE.match(mnemonic):
             self.in_entry_prologue = False
 
-        sub = 0
+        delta = 0
         if mnemonic == "sub":
             m = SUB_SP_IMM_RE.match(operands)
             if m:
-                sub = parse_imm(m)
+                delta = parse_imm(m)
         elif mnemonic in ("stp", "str"):
             m = PRE_DEC_RE.match(operands)
             if m:
-                sub = int(m.group(1), 0)
-
-        if sub:
-            if self.in_entry_prologue:
-                self.entry_prologue_bytes += sub
-            self.cur_depth += sub
-            if self.cur_depth > self.max_depth:
-                self.max_depth = self.cur_depth
-            return
-
-        add = 0
-        if mnemonic == "add":
+                delta = int(m.group(1), 0)
+        elif mnemonic == "add":
             m = ADD_SP_IMM_RE.match(operands)
             if m:
-                add = parse_imm(m)
+                delta = -parse_imm(m)
         elif mnemonic in ("ldp", "ldr"):
             m = POST_INC_RE.match(operands)
             if m:
-                add = int(m.group(1), 0)
+                delta = -int(m.group(1), 0)
 
-        if add:
+        if delta > 0 and self.in_entry_prologue:
+            self.entry_prologue_bytes += delta
+        elif delta < 0:
             self.in_entry_prologue = False
-            self.cur_depth = max(0, self.cur_depth - add)
 
-        if TERMINATOR_RE.match(mnemonic):
+        is_terminator = bool(TERMINATOR_RE.match(mnemonic))
+        if is_terminator:
             self.in_entry_prologue = False
-            self.after_terminator = True
+        is_indirect = bool(INDIRECT_BRANCH_RE.match(mnemonic))
+
+        self._insns.append(
+            (delta, target, is_terminator, mnemonic == "nop", is_indirect)
+        )
 
     def result(self) -> tuple[int, bool]:
-        return max(self.entry_prologue_bytes, self.max_depth), self.has_dynamic
+        insns = self._insns
+        n = len(insns)
+        if n == 0:
+            return 0, self.has_dynamic
+
+        addr_to_idx = self._addr_to_idx
+        label_to_idx = self._label_to_idx
+        in_depth: list[int | None] = [None] * n
+        path_len = [0] * n
+        in_queue = [False] * n
+        queue: deque[int] = deque()
+        max_depth = 0
+        indirect_seed = self.entry_prologue_bytes
+        unbounded = False
+
+        def propagate(start_idx: int, start_depth: int) -> bool:
+            nonlocal max_depth, indirect_seed
+            prev_start = in_depth[start_idx]
+            if prev_start is not None and start_depth <= prev_start:
+                return True
+            in_depth[start_idx] = start_depth
+            path_len[start_idx] = 0
+            if not in_queue[start_idx]:
+                queue.append(start_idx)
+                in_queue[start_idx] = True
+
+            while queue:
+                i = queue.popleft()
+                in_queue[i] = False
+                cur = in_depth[i]
+                assert cur is not None
+
+                delta, target, is_terminator, _, is_indirect = insns[i]
+                out = cur + delta
+                if out < 0:
+                    out = 0
+                if cur > max_depth:
+                    max_depth = cur
+                if out > max_depth:
+                    max_depth = out
+                if is_indirect and out > indirect_seed:
+                    indirect_seed = out
+
+                succ1 = i + 1 if (not is_terminator and i + 1 < n) else -1
+                succ2 = -1
+                if isinstance(target, int):
+                    t_idx = addr_to_idx.get(target)
+                elif isinstance(target, str):
+                    t_idx = label_to_idx.get(target)
+                else:
+                    t_idx = None
+                if (
+                    t_idx is not None
+                    and 0 <= t_idx < n
+                    and t_idx != i
+                    and t_idx != succ1
+                ):
+                    succ2 = t_idx
+
+                next_len = 0 if out == 0 else path_len[i] + 1
+                for j in (succ1, succ2):
+                    if j < 0:
+                        continue
+                    prev = in_depth[j]
+                    if prev is None or out > prev:
+                        if prev is not None and next_len >= n:
+                            # A strictly increasing stack-depth path of length >= N
+                            # must revisit a node with higher depth: stack-growing cycle.
+                            return False
+                        in_depth[j] = out
+                        path_len[j] = next_len
+                        if not in_queue[j]:
+                            queue.append(j)
+                            in_queue[j] = True
+            return True
+
+        if not propagate(0, 0):
+            unbounded = True
+        else:
+            # Conservatively scan unreachable/indirect blocks (e.g. jump tables or
+            # unaddressed assembly snippets after a terminator) from the live
+            # indirect-branch depth (at least entry prologue depth).
+            seeded_roots: list[int] = []
+            for k in range(n):
+                if in_depth[k] is None and not insns[k][3]:
+                    prev_seed = indirect_seed
+                    if not propagate(k, indirect_seed):
+                        unbounded = True
+                        break
+                    if indirect_seed > prev_seed:
+                        target_seed = indirect_seed
+                        for root in seeded_roots:
+                            if not propagate(root, target_seed):
+                                unbounded = True
+                                break
+                        if unbounded:
+                            break
+                    seeded_roots.append(k)
+
+        return max(self.entry_prologue_bytes, max_depth), (self.has_dynamic or unbounded)
 
 
-def analyze_function(lines: Iterable[str]) -> tuple[int, bool]:
+def analyze_function(
+    lines: Iterable[str], func_name: str | None = None
+) -> tuple[int, bool]:
     """Return (max_frame_bytes, has_dynamic_sp) for one disassembled arm64 function."""
-    analyzer = _FunctionAnalyzer()
+    analyzer = _FunctionAnalyzer(func_name=func_name)
     for line in lines:
         analyzer.feed(line)
     return analyzer.result()
@@ -220,7 +349,7 @@ def scan_lines(lines: Iterable[str]) -> tuple[dict[str, int], list[str]]:
                 if is_dyn:
                     dynamic.append(cur_name)
             cur_name = m.group(1)
-            analyzer = _FunctionAnalyzer()
+            analyzer = _FunctionAnalyzer(func_name=cur_name)
         elif analyzer is not None:
             analyzer.feed(line)
 
@@ -328,7 +457,7 @@ def main() -> int:
 
         for name in dynamic:
             print(
-                f"FAIL: {path}: dynamic stack allocation in {name}",
+                f"FAIL: {path}: dynamic or unbounded stack allocation in {name}",
                 file=sys.stderr,
             )
             failed = True

@@ -307,6 +307,126 @@ class AnalyzeFunctionTests(unittest.TestCase):
         # 0x100 + 0x100 (still in entry prologue across adrp) + 0x80 + 0x80 = 0x300 (768)
         self.assertEqual(MOD.analyze_function(lines), (768, False))
 
+    def test_backward_prologue_edge_propagates_frame_depth(self) -> None:
+        lines = [
+            "0000000000000000 <backward>:",
+            "       0: 14000005\tb\t0x14 <backward+0x14>",
+            "       4: d11003ff\tsub\tsp, sp, #0x400",
+            "       8: 911003ff\tadd\tsp, sp, #0x400",
+            "       c: 911803ff\tadd\tsp, sp, #0x600",
+            "      10: d65f03c0\tret",
+            "      14: d11803ff\tsub\tsp, sp, #0x600",
+            "      18: 17fffffb\tb\t0x4 <backward+0x4>",
+        ]
+        # 1536 (prologue at 0x14) + 1024 (body at 0x4) = 2560 B
+        frames, dynamic = MOD.scan_lines(lines)
+        self.assertEqual(frames, {"backward": 2560})
+        self.assertEqual(dynamic, [])
+
+    def test_balanced_backward_loop_converges_without_false_positive(self) -> None:
+        lines = [
+            "       0: d10103ff\tsub\tsp, sp, #0x40",
+            "       4: d10083ff\tsub\tsp, sp, #0x20",
+            "       8: 910083ff\tadd\tsp, sp, #0x20",
+            "       c: b5ffffc0\tcbnz\tx0, 0x4 <loop+0x4>",
+            "      10: 54ffffa1\tb.ne\t0x4 <loop+0x4>",
+            "      14: 910103ff\tadd\tsp, sp, #0x40",
+            "      18: d65f03c0\tret",
+        ]
+        # 64 (outer) + 32 (balanced loop body) = 96 B; converges cleanly
+        self.assertEqual(MOD.analyze_function(lines), (96, False))
+
+    def test_non_convergent_stack_growing_loop_fails_closed(self) -> None:
+        lines = [
+            "       0: d10103ff\tsub\tsp, sp, #0x40",
+            "       4: b5ffffe0\tcbnz\tx0, 0x0 <growing_loop>",
+            "       8: d65f03c0\tret",
+        ]
+        size, is_dynamic = MOD.analyze_function(lines)
+        self.assertGreaterEqual(size, 64)
+        self.assertTrue(is_dynamic)
+
+    def test_rotated_balanced_jump_table_loop_does_not_false_positive(self) -> None:
+        lines = [
+            "       0: d61f0100\tbr\tx8",
+            "       4: 910003e0\tmov\tx0, sp",
+            "       8: 94000000\tbl\t0x8 <helper>",
+            "       c: 910083ff\tadd\tsp, sp, #0x20",
+            "      10: b4000081\tcbz\tx1, 0x20 <rot_loop+0x20>",
+            "      14: d10083ff\tsub\tsp, sp, #0x20",
+            "      18: 17fffffb\tb\t0x4 <rot_loop+0x4>",
+            "      20: d65f03c0\tret",
+        ]
+        self.assertEqual(MOD.analyze_function(lines), (32, False))
+
+    def test_shrink_wrapped_indirect_jump_table_propagates_live_frame(self) -> None:
+        lines = [
+            "       0: b40000e0\tcbz\tx0, 0x1c <jt+0x1c>",
+            "       4: d11003ff\tsub\tsp, sp, #0x400",
+            "       8: d61f0100\tbr\tx8",
+            "       c: d11803ff\tsub\tsp, sp, #0x600",
+            "      10: 911803ff\tadd\tsp, sp, #0x600",
+            "      14: 911003ff\tadd\tsp, sp, #0x400",
+            "      18: d65f03c0\tret",
+            "      1c: d65f03c0\tret",
+        ]
+        # 1024 (live at br x8) + 1536 (jump-table arm) = 2560 B
+        self.assertEqual(MOD.analyze_function(lines), (2560, False))
+
+    def test_nested_indirect_jump_table_reseeds_earlier_arm(self) -> None:
+        lines = [
+            "       0: b4000180\tcbz\tx0, 0x30 <nested+0x30>",
+            "       4: d10403ff\tsub\tsp, sp, #0x100",
+            "       8: d61f0100\tbr\tx8",
+            "       c: d10c03ff\tsub\tsp, sp, #0x300",
+            "      10: 910c03ff\tadd\tsp, sp, #0x300",
+            "      14: 910803ff\tadd\tsp, sp, #0x200",
+            "      18: 910403ff\tadd\tsp, sp, #0x100",
+            "      1c: d65f03c0\tret",
+            "      20: d10803ff\tsub\tsp, sp, #0x200",
+            "      24: d61f0120\tbr\tx9",
+            "      30: d65f03c0\tret",
+        ]
+        # 256 (outer br x8) + 512 (arm at 0x20 br x9) + 768 (arm at 0xc) = 1536 B
+        self.assertEqual(MOD.analyze_function(lines), (1536, False))
+
+    def test_indirect_tail_call_after_epilogue_does_not_overcount(self) -> None:
+        lines = [
+            "       0: d10103ff\tsub\tsp, sp, #0x40",
+            "       4: 910103ff\tadd\tsp, sp, #0x40",
+            "       8: d61f0200\tbr\tx16",
+        ]
+        self.assertEqual(MOD.analyze_function(lines), (64, False))
+
+    def test_symbolic_label_backward_prologue_propagates_frame_depth(self) -> None:
+        lines = [
+            "\tb\t.Lalloc",
+            ".Lbody:",
+            "\tsub\tsp, sp, #0x400",
+            "\tadd\tsp, sp, #0x400",
+            "\tadd\tsp, sp, #0x600",
+            "\tret",
+            ".Lalloc:",
+            "\tsub\tsp, sp, #0x600",
+            "\tb\t.Lbody",
+        ]
+        # 1536 (.Lalloc) + 1024 (.Lbody) = 2560 B
+        self.assertEqual(MOD.analyze_function(lines), (2560, False))
+
+    def test_unlinked_external_tail_call_reloc_placeholder_ignored(self) -> None:
+        lines = [
+            "0000000000000000 <caller>:",
+            "       0: d10103ff\tsub\tsp, sp, #0x40",
+            "       4: 910103ff\tadd\tsp, sp, #0x40",
+            "       8: 14000000\tb\t0x0 <external_tail_callee>",
+            "000000000000000c <caller_noreturn>:",
+            "       0: d10103ff\tsub\tsp, sp, #0x40",
+            "       4: 14000000\tb\t0x0 <external_noreturn>",
+        ]
+        frames, dynamic = MOD.scan_lines(lines)
+        self.assertEqual(frames, {"caller": 64, "caller_noreturn": 64})
+        self.assertEqual(dynamic, [])
+
 
 class StreamingAndFailureTests(unittest.TestCase):
     def test_nonzero_objdump_exit_fails_closed(self) -> None:
@@ -416,6 +536,113 @@ class StreamingAndFailureTests(unittest.TestCase):
             self.assertEqual(res.returncode, 1)
             self.assertIn("2560 B", res.stdout)
             self.assertIn("exceeds 2048 B limit: live_fallthrough_join", res.stderr)
+
+    def test_cli_fails_closed_on_backward_prologue_overflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake = _make_fake_objdump(
+                tmp_path,
+                "fake-objdump-backward-prologue",
+                (
+                    "print('0000000000000000 <backward>:')\n"
+                    "print('       0: 14000005\\tb\\t0x14 <backward+0x14>')\n"
+                    "print('       4: d11003ff\\tsub\\tsp, sp, #0x400')\n"
+                    "print('       8: 911003ff\\tadd\\tsp, sp, #0x400')\n"
+                    "print('       c: 911803ff\\tadd\\tsp, sp, #0x600')\n"
+                    "print('      10: d65f03c0\\tret')\n"
+                    "print('      14: d11803ff\\tsub\\tsp, sp, #0x600')\n"
+                    "print('      18: 17fffffb\\tb\\t0x4 <backward+0x4>')\n"
+                ),
+            )
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(SCRIPT),
+                    "--max-bytes",
+                    "2048",
+                    "--objdump",
+                    str(fake),
+                    "dummy.o",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("2560 B", res.stdout)
+            self.assertIn("exceeds 2048 B limit: backward", res.stderr)
+
+    def test_cli_fails_closed_on_stack_growing_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake = _make_fake_objdump(
+                tmp_path,
+                "fake-objdump-growing-loop",
+                (
+                    "print('0000000000000000 <growing_loop>:')\n"
+                    "print('       0: d10103ff\\tsub\\tsp, sp, #0x40')\n"
+                    "print('       4: b5ffffe0\\tcbnz\\tx0, 0x0 <growing_loop>')\n"
+                    "print('       8: d65f03c0\\tret')\n"
+                ),
+            )
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(SCRIPT),
+                    "--max-bytes",
+                    "2048",
+                    "--objdump",
+                    str(fake),
+                    "dummy.o",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn(
+                "dynamic or unbounded stack allocation in growing_loop",
+                res.stderr,
+            )
+
+    def test_cli_fails_closed_on_shrink_wrapped_indirect_jump_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake = _make_fake_objdump(
+                tmp_path,
+                "fake-objdump-shrink-wrapped-br",
+                (
+                    "print('0000000000000000 <shrink_wrapped_jt>:')\n"
+                    "print('       0: b40000e0\\tcbz\\tx0, 0x1c <shrink_wrapped_jt+0x1c>')\n"
+                    "print('       4: d11003ff\\tsub\\tsp, sp, #0x400')\n"
+                    "print('       8: d61f0100\\tbr\\tx8')\n"
+                    "print('       c: d11803ff\\tsub\\tsp, sp, #0x600')\n"
+                    "print('      10: 911803ff\\tadd\\tsp, sp, #0x600')\n"
+                    "print('      14: 911003ff\\tadd\\tsp, sp, #0x400')\n"
+                    "print('      18: d65f03c0\\tret')\n"
+                    "print('      1c: d65f03c0\\tret')\n"
+                ),
+            )
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(SCRIPT),
+                    "--max-bytes",
+                    "2048",
+                    "--objdump",
+                    str(fake),
+                    "dummy.o",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("2560 B", res.stdout)
+            self.assertIn("exceeds 2048 B limit: shrink_wrapped_jt", res.stderr)
 
     def test_streaming_large_output_succeeds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
