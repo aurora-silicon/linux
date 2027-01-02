@@ -2454,6 +2454,94 @@ static void macsmc_sleep_during_stuck_command_test(struct kunit *test)
 	pm_suspend_clear_flags();
 }
 
+struct macsmc_release_test_ctx {
+	unsigned int close_calls;
+	bool mutex_held_in_close;
+	bool blocked_in_close;
+	bool probe_read_in_close;
+	int read_ret_in_close;
+	bool unresolved;
+};
+
+static struct macsmc_release_test_ctx *macsmc_release_ctx;
+
+static void macsmc_test_saved_close(struct apple_smc *smc)
+{
+	struct macsmc_release_test_ctx *ctx = macsmc_release_ctx;
+	u16 value = 0;
+
+	ctx->close_calls++;
+	ctx->mutex_held_in_close = mutex_is_locked(&smc->mutex);
+	ctx->blocked_in_close = smc->saved_blocked;
+	if (ctx->probe_read_in_close)
+		ctx->read_ret_in_close = apple_smc_read_u16(smc, 0x1111, &value);
+}
+
+static bool macsmc_test_saved_unresolved(struct apple_smc *smc)
+{
+	return macsmc_release_ctx->unresolved;
+}
+
+/*
+ * apple_smc_sleep_saved_release() must keep saved_blocked set while
+ * apple_rtkit_m5_saved_end() runs outside smc->mutex so concurrent clients
+ * cannot submit while RTKit is still leaving saved mode, and must quarantine
+ * the lane when RTKit reports an unresolved saved-lane state.
+ */
+static void macsmc_saved_release_unblock_order_test(struct kunit *test)
+{
+	struct macsmc_test_slow_smc *slow = macsmc_test_slow_sleep(test);
+	struct apple_smc *smc = slow->smc;
+	struct macsmc_release_test_ctx ctx = {
+		.probe_read_in_close = true,
+	};
+	u16 value = 0;
+
+	slow->first_ms = 0;
+	macsmc_release_ctx = &ctx;
+	kunit_activate_static_stub(test, apple_smc_saved_close, macsmc_test_saved_close);
+	kunit_activate_static_stub(test, apple_smc_saved_unresolved,
+				   macsmc_test_saved_unresolved);
+
+	/* 1. Normal release keeps saved_blocked set until saved_close() returns. */
+	KUNIT_ASSERT_EQ(test, apple_smc_sleep_saved_begin(smc), 0);
+	KUNIT_ASSERT_TRUE(test, smc->saved_scope);
+	KUNIT_ASSERT_TRUE(test, smc->saved_blocked);
+	KUNIT_EXPECT_EQ(test, apple_smc_j813_saved_end(smc), 0);
+	KUNIT_EXPECT_EQ(test, ctx.close_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx.mutex_held_in_close);
+	KUNIT_EXPECT_TRUE(test, ctx.blocked_in_close);
+	KUNIT_EXPECT_EQ(test, ctx.read_ret_in_close, -EBUSY);
+	KUNIT_EXPECT_EQ(test, slow->in, 0U);
+	KUNIT_EXPECT_FALSE(test, smc->saved_blocked);
+	KUNIT_EXPECT_FALSE(test, smc->saved_scope);
+	KUNIT_EXPECT_FALSE(test, smc->saved_recovery);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&smc->mutex));
+
+	/* Normal SMC commands succeed once release finishes. */
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(smc, 0x1111, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 0x1111);
+	KUNIT_EXPECT_EQ(test, slow->in, 1U);
+
+	/* 2. Unresolved RTKit saved state quarantines the lane on release. */
+	memset(&ctx, 0, sizeof(ctx));
+	KUNIT_ASSERT_EQ(test, apple_smc_sleep_saved_begin(smc), 0);
+	ctx.unresolved = true;
+	ctx.probe_read_in_close = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_j813_saved_end(smc), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx.close_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx.blocked_in_close);
+	KUNIT_EXPECT_EQ(test, ctx.read_ret_in_close, -EBUSY);
+	KUNIT_EXPECT_FALSE(test, smc->saved_blocked);
+	KUNIT_EXPECT_TRUE(test, smc->saved_recovery);
+	KUNIT_EXPECT_EQ(test, smc->saved_restore_error, -EIO);
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(smc, 0x1111, &value), -EBUSY);
+	KUNIT_EXPECT_EQ(test, slow->in, 1U);
+
+	macsmc_release_ctx = NULL;
+	pm_suspend_clear_flags();
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_radio_wake_relay_test),
 	KUNIT_CASE(macsmc_key_info_lock_test),
@@ -2512,6 +2600,7 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE_PARAM(macsmc_sleep_during_command_test, macsmc_sleep_gen_params),
 	KUNIT_CASE_PARAM(macsmc_sleep_during_late_command_test, macsmc_sleep_gen_params),
 	KUNIT_CASE_PARAM(macsmc_sleep_during_stuck_command_test, macsmc_sleep_gen_params),
+	KUNIT_CASE(macsmc_saved_release_unblock_order_test),
 	{}
 };
 
