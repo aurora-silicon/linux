@@ -587,13 +587,17 @@ err:
 int of_irq_parse_and_map_pci(const struct pci_dev *dev, u8 slot, u8 pin)
 {
 	struct of_phandle_args oirq;
+	unsigned int virq;
 	int ret;
 
 	ret = of_irq_parse_pci(dev, &oirq);
 	if (ret)
 		return 0; /* Proper return code 0 == NO_IRQ */
 
-	return irq_create_of_mapping(&oirq);
+	virq = irq_create_of_mapping(&oirq);
+	of_node_put(oirq.np);
+
+	return virq;
 }
 EXPORT_SYMBOL_GPL(of_irq_parse_and_map_pci);
 
