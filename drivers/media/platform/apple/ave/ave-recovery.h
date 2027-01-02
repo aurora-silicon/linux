@@ -334,6 +334,23 @@ static inline bool ave_slot_reply_fresh(u64 issue_gen, u64 drained_gen)
  */
 #define AVE_IPC_COMPLETE_MAX	16
 
+/* Completes sent to drain a session */
+#define AVE_DRAIN_COMPLETES	4
+/*
+ * The firmware answers a Complete once it has no frame left, and until then
+ * keeps at most this many. It acknowledges further ones but never answers them.
+ */
+#define AVE_FW_COMPLETES	8
+
+/*
+ * With @unanswered Completes waiting in the firmware, is there room for an
+ * early one (see ave_sess_starved()) and for a drain after it?
+ */
+static inline bool ave_complete_early_room(unsigned int unanswered)
+{
+	return unanswered + 1 + AVE_DRAIN_COMPLETES <= AVE_FW_COMPLETES;
+}
+
 struct ave_reply_route {
 	u64 client;
 	u32 subtype;

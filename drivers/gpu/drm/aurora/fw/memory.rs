@@ -62,6 +62,7 @@ pub(crate) fn pick_qid(
 
 pub(crate) trait PooledGraph {
     fn warm(&self) -> bool;
+    fn warm_bytes(&self) -> u64 { 0 }
     fn named_asid(&self) -> u32 { 0 }
     fn firmware_done(&self) -> bool;
     fn shrink(&mut self);
@@ -71,6 +72,7 @@ pub(crate) trait PooledGraph {
 
 impl<T: PooledGraph> PooledGraph for KBox<T> {
     fn warm(&self) -> bool { (**self).warm() }
+    fn warm_bytes(&self) -> u64 { (**self).warm_bytes() }
     fn named_asid(&self) -> u32 { (**self).named_asid() }
     fn firmware_done(&self) -> bool { (**self).firmware_done() }
     fn shrink(&mut self) { (**self).shrink() }
@@ -160,6 +162,22 @@ impl<G: PooledGraph, const N: usize> IdlePool<G, N> {
             next = Some(next.map_or(retry, |n| n.min(retry)));
         }
         ShrinkStep::Wait(next)
+    }
+
+    /// Sum of reclaimable warm bytes across unheld firmware-done graphs.
+    pub(crate) fn warm_bytes(&self, held: u64) -> u64 {
+        let mut rest = self.warm() & !held;
+        let mut bytes = 0u64;
+        while rest != 0 {
+            let i = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            if let Some(e) = self.slots.get(i).and_then(Option::as_ref) {
+                if e.graph.firmware_done() {
+                    bytes = bytes.saturating_add(e.graph.warm_bytes());
+                }
+            }
+        }
+        bytes
     }
 
     /// Shrinks every unheld warm graph whose firmware work has finished,
@@ -810,6 +828,25 @@ impl FwPool {
     }
 }
 
+/// PTE attributes for page `pg` of an SKSM `SksmContext` allocation, or `None` for Classic.
+///
+/// On G17P (`!is_m5_family()`), page 1 carries `PTE_FW_CACHED_RW` to match firmware's cached
+/// scheduler region. On M5/M6 (`is_m5_family()`), all three pages stay `PTE_FW_SHARED_RW`
+/// while still participating in `CachedFamily::Context` so dropped or poisoned scheduler pages
+/// remain mapped in TTB1 until firmware passes their reuse fence (or shuts down).
+#[inline]
+pub(crate) const fn sksm_context_page_pte(spec: &ChipSpec, pg: usize) -> Option<u64> {
+    if spec.is_classic() {
+        None
+    } else if spec.is_m5_family() {
+        Some(PTE_FW_SHARED_RW)
+    } else if pg == 1 {
+        Some(PTE_FW_CACHED_RW)
+    } else {
+        Some(PTE_FW_SHARED_RW)
+    }
+}
+
 impl Firmware {
     #[inline(never)]
     pub(crate) fn alloc_fw_obj_nosync(&self, size: usize, gpu_accessible: bool) -> Result<FwObj> {
@@ -904,16 +941,17 @@ impl Firmware {
     }
 
     pub(crate) fn alloc_sksm_context_page_nosync(&self) -> Result<FwObj> {
-        if self.spec.is_m5_family() || self.spec.is_classic() {
+        let Some(_) = sksm_context_page_pte(self.spec, 0) else {
             return self.alloc_fw_obj_wc_nosync(SKSM_CTX_SIZE, false);
-        }
+        };
         let witnessed = self.sksm_control_witnessed();
         let entry = self.pool.inner.lock().take_ctx(witnessed);
         if let Some(entry) = entry {
             return Ok(self.pool.reuse(entry));
         }
+        let spec = self.spec;
         self.alloc_cached_wc_nosync(SKSM_CTX_SIZE, CachedFamily::Context, None, |pg| {
-            if pg == 1 { PTE_FW_CACHED_RW } else { PTE_FW_SHARED_RW }
+            sksm_context_page_pte(spec, pg).unwrap_or(PTE_FW_SHARED_RW)
         })
     }
 

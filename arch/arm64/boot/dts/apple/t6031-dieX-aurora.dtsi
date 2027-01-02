@@ -482,6 +482,8 @@
 		reg-names = "dwc3-core", "dwc3-apple";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ DIE_NO 1362 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		dr_mode = "otg";
 		usb-role-switch;
 		role-switch-default-mode = "host";
@@ -651,6 +653,8 @@
 		reg-names = "dwc3-core", "dwc3-apple";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ DIE_NO 1390 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		dr_mode = "otg";
 		usb-role-switch;
 		role-switch-default-mode = "host";
@@ -820,6 +824,8 @@
 		reg-names = "dwc3-core", "dwc3-apple";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ DIE_NO 1418 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		dr_mode = "otg";
 		usb-role-switch;
 		role-switch-default-mode = "host";

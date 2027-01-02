@@ -24,12 +24,22 @@
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sart.h>
 #include <linux/soc/apple/sleep-ans.h>
+#include <linux/bio.h>
+#include <crypto/sha2.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/srcu.h>
 #include <linux/suspend.h>
 
+#include <kunit/static_stub.h>
+
 #include "nvme.h"
 #include "apple-internal.h"
+
+#if IS_ENABLED(CONFIG_NVME_APPLE_KUNIT_TEST)
+#define apple_nvme_m5_kunit_visible
+#else
+#define apple_nvme_m5_kunit_visible static
+#endif
 
 /* T6050's ANS2 in a system sleep: the namespace flushed, the controller's shutdown, the bounds. */
 const struct apple_nvme_m5_policy apple_nvme_t6050_sleep_policy = {
@@ -54,6 +64,7 @@ void apple_nvme_m5_fail_locked(struct apple_nvme *anv, int error)
 	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_FAILED);
 	WRITE_ONCE(anv->suspended, true);
 	WRITE_ONCE(anv->sleep_failed, true);
+	anv->m5.resume_digest_valid = false;
 	apple_nvme_set_reset_ready(anv, false);
 	nvme_quiesce_io_queues(&anv->ctrl);
 	nvme_quiesce_admin_queue(&anv->ctrl);
@@ -73,7 +84,7 @@ static bool apple_nvme_m5_sleep(struct apple_nvme *anv);
  */
 static bool apple_nvme_m5_ns_unwritten(struct apple_nvme *anv, struct nvme_ns *ns)
 {
-	return apple_nvme_m5_sleep(anv) && ns->disk &&
+	return (apple_nvme_m5_sleep(anv) || apple_sleep_managed_ans()) && ns->disk &&
 	       !part_stat_read(ns->disk->part0, sectors[STAT_WRITE]);
 }
 
@@ -169,6 +180,10 @@ static int apple_nvme_m5_pre_shn_check(struct apple_nvme *anv)
 	return 0;
 }
 
+static int apple_nvme_m5_managed_check(void *data);
+static int apple_nvme_m5_managed_wake(void *data, unsigned int step, u32 *status);
+static int apple_nvme_m5_managed_halt(void *data, u32 *step, u32 *status, u32 *run);
+
 /*
  * The shutdown notification, in the last phase that can still sleep and refuse: after every
  * device's .suspend (outside the PM core's per-device watchdog), interrupts on, before the
@@ -220,13 +235,21 @@ int apple_nvme_m5_suspend_late(struct apple_nvme *anv)
 		return ret;
 	}
 	anv->m5.shn_done = true;
+	if (apple_sleep_managed_ans()) {
+		ret = apple_sleep_register_ans_ops(anv, apple_nvme_m5_managed_check,
+					  apple_nvme_m5_managed_halt, apple_nvme_m5_managed_wake);
+		if (ret)
+			return ret;
+		apple_sart_save_now(anv->sart);
+		anv->m5.managed_checked = true;
+		dev_dbg(anv->dev, "ANS shutdown complete in %lld us\n", anv->m5.shn_us);
+	}
 	return 0;
 }
 
 /* Noirq, after SART supplier suspend_late; never sends a stop request. */
-static int apple_nvme_m5_last_check(void *data)
+static int apple_nvme_m5_check(struct apple_nvme *anv, bool managed)
 {
-	struct apple_nvme *anv = data;
 	u32 cc, csts;
 	int ret, shn;
 
@@ -240,17 +263,35 @@ static int apple_nvme_m5_last_check(void *data)
 	    apple_nvme_queue_enabled(&anv->ioq) ||
 	    apple_nvme_queue_enabled(&anv->adminq))
 		return -EBUSY;
-	ret = apple_sleep_ans_m5_preflight(anv->dev);
-	if (ret) {
-		dev_info(anv->dev, "last check: manager preflight %d\n", ret);
-		return ret;
+	if (managed) {
+		u32 ap, iop, status, run;
+
+		if (!apple_sleep_managed_ans() || !anv->m5.managed_checked ||
+		    anv->m5.registered || apple_sleep_ans_late() || !anv->m5.shn_issued ||
+		    anv->hw->m5_sleep != &apple_nvme_t6050_sleep_policy)
+			return -EBUSY;
+		run = readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
+		if (!(run & APPLE_ANS_COPROC_CPU_CONTROL_RUN))
+			return -EIO;
+		ret = apple_rtkit_ans_managed_check(anv->rtk, &ap, &iop, &status);
+		dev_dbg(anv->dev, "ANS RUN %#x AP %#x IOP %#x status %#x RTKit %d\n",
+			 run, ap, iop, status, ret);
+		if (ret)
+			return ret;
+		ret = apple_sart_managed_validate(anv->sart);
+	} else {
+		ret = apple_sleep_ans_m5_preflight(anv->dev);
+		if (ret) {
+			dev_info(anv->dev, "last check: manager preflight %d\n", ret);
+			return ret;
+		}
+		ret = apple_rtkit_ans_check(anv->rtk);
+		if (ret) {
+			dev_info(anv->dev, "last check: RTKit %d\n", ret);
+			return ret;
+		}
+		ret = apple_sart_sleep_validate(anv->sart);
 	}
-	ret = apple_rtkit_ans_check(anv->rtk);
-	if (ret) {
-		dev_info(anv->dev, "last check: RTKit %d\n", ret);
-		return ret;
-	}
-	ret = apple_sart_sleep_validate(anv->sart);
 	if (ret) {
 		dev_info(anv->dev, "last check: SART %d\n", ret);
 		return ret;
@@ -270,6 +311,180 @@ static int apple_nvme_m5_last_check(void *data)
 		return -EIO;
 	}
 	return 0;
+}
+
+static int apple_nvme_m5_last_check(void *data)
+{
+	return apple_nvme_m5_check(data, false);
+}
+
+static int apple_nvme_m5_managed_check(void *data)
+{
+	return apple_nvme_m5_check(data, true);
+}
+
+/* Restart only. Never return this controller or its DMA owners to service. */
+static int apple_nvme_m5_managed_halt(void *data, u32 *step, u32 *status, u32 *run)
+{
+	struct apple_nvme *anv = data;
+	void __iomem *ctl = anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL;
+	int ret;
+
+	if (!irqs_disabled() || !apple_sleep_managed_owner() || num_online_cpus() != 1 ||
+	    !apple_sleep_managed_ans() || anv->m5.registered || !anv->m5.shn_done ||
+	    READ_ONCE(anv->m5.phase) != APPLE_M5_ANS_PREPARED)
+		return -EPERM;
+
+	*run = readl(ctl);
+	if (!(*run & APPLE_ANS_COPROC_CPU_CONTROL_RUN))
+		return -EIO;
+	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_FINAL);
+	ret = apple_rtkit_ans_managed_idle(anv->rtk, step, status);
+	if (ret)
+		return ret;
+	*step = 4;
+	apple_rtkit_mailbox_recv_off(anv->rtk);
+	writel(readl(ctl) & ~APPLE_ANS_COPROC_CPU_CONTROL_RUN, ctl);
+	writel(readl(ctl) & ~APPLE_ANS_COPROC_CPU_CONTROL_RUN, ctl);
+	*run = readl(ctl);
+	if (*run & APPLE_ANS_COPROC_CPU_CONTROL_RUN)
+		return -EIO;
+	*step = 5;
+	return 0;
+}
+
+apple_nvme_m5_kunit_visible int
+apple_nvme_m5_read_media_page(struct block_device *bdev, struct page *page)
+{
+	struct bio_vec bv;
+	struct bio bio;
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_m5_read_media_page, bdev, page);
+	bio_init(&bio, bdev, &bv, 1, REQ_OP_READ | REQ_SYNC);
+	bio.bi_iter.bi_sector = 0;
+	__bio_add_page(&bio, page, PAGE_SIZE, 0);
+	ret = submit_bio_wait(&bio);
+	bio_uninit(&bio);
+	return ret;
+}
+
+/* Complete the terminal shutdown with interrupts masked. The namespace
+ * remains quiesced throughout. Never release the controller queues here.
+ */
+/*
+ * Check the same namespace across power loss. Sample after the filesystem
+ * freeze but before queue freeze. Compare before the PM core thaws writers.
+ * Never depend on the partition layout or retain a signature across attempts.
+ */
+apple_nvme_m5_kunit_visible int
+apple_nvme_m5_check_media(struct apple_nvme *anv, bool resume)
+{
+	struct gendisk *disk = NULL;
+	struct nvme_ns *ns;
+	struct page *page;
+	int idx, ret = -ENOENT;
+
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_m5_check_media, anv, resume);
+	if (resume && !anv->m5.resume_digest_valid)
+		return -ENODATA;
+	anv->m5.resume_digest_valid = false;
+	page = alloc_page(GFP_KERNEL);
+	if (!page)
+		return -ENOMEM;
+	idx = srcu_read_lock(&anv->ctrl.srcu);
+	list_for_each_entry_srcu(ns, &anv->ctrl.namespaces, list,
+				 srcu_read_lock_held(&anv->ctrl.srcu)) {
+		if (ns->head->ns_id != anv->hw->m5_sleep->flush_nsid || !ns->disk ||
+		    !ns->disk->part0 || !test_bit(NVME_NS_READY, &ns->flags) ||
+		    test_bit(GD_DEAD, &ns->disk->state))
+			continue;
+		get_device(disk_to_dev(ns->disk));
+		disk = ns->disk;
+		break;
+	}
+	srcu_read_unlock(&anv->ctrl.srcu, idx);
+	if (disk) {
+		u8 digest[SHA256_DIGEST_SIZE];
+
+		ret = apple_nvme_m5_read_media_page(disk->part0, page);
+		put_disk(disk);
+		if (!ret) {
+			sha256(page_address(page), PAGE_SIZE, digest);
+			if (!resume) {
+				memcpy(anv->m5.resume_digest, digest, sizeof(digest));
+				anv->m5.resume_digest_valid = true;
+			} else if (memcmp(anv->m5.resume_digest, digest, sizeof(digest))) {
+				ret = -EILSEQ;
+			}
+		}
+	}
+	__free_page(page);
+	return ret;
+}
+
+static int apple_nvme_m5_managed_wake(void *data, unsigned int step, u32 *status)
+{
+	struct apple_nvme *anv = data;
+	void __iomem *ctl = anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL;
+	int ret;
+
+	if (step == 3 || step == 4) {
+		if (!apple_sleep_managed_owner() ||
+		    !pm_resume_via_firmware() || irqs_disabled() ||
+		    READ_ONCE(anv->m5.phase) != APPLE_M5_ANS_LIVE ||
+		    anv->m5.held || anv->m5.frozen || anv->m5.admin_frozen ||
+		    nvme_ctrl_state(&anv->ctrl) != NVME_CTRL_LIVE)
+			return -EPERM;
+		return step == 3 ? apple_nvme_m5_check_media(anv, true) :
+				   apple_nvme_emergency_shutdown(anv, status);
+	}
+	if (!apple_sleep_managed_owner() ||
+	    !pm_resume_via_firmware() || irqs_disabled() || num_online_cpus() != 36 ||
+	    !anv->sart || anv->m5.registered || !anv->m5.managed_checked ||
+	    !anv->m5.held || !anv->m5.frozen || !anv->m5.admin_frozen)
+		return -EPERM;
+
+	guard(mutex)(&anv->disable_lock);
+	if (!step) {
+		if (READ_ONCE(anv->m5.phase) != APPLE_M5_ANS_FINAL ||
+		    !anv->m5.shn_done || !anv->m5.shn_issued)
+			return -EPERM;
+		*status = readl(ctl);
+		if (*status & APPLE_ANS_COPROC_CPU_CONTROL_RUN)
+			return -EBUSY;
+		apple_sart_restore(anv->sart);
+		ret = apple_sart_replay(anv->sart);
+		return ret > 0 ? -EIO : ret;
+	}
+	if (step == 1) {
+		if (READ_ONCE(anv->m5.phase) != APPLE_M5_ANS_FINAL ||
+		    (readl(ctl) & APPLE_ANS_COPROC_CPU_CONTROL_RUN))
+			return -EBUSY;
+		WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_STARTING);
+		apple_rtkit_set_handshake_timeout(anv->rtk, 12000);
+		ret = apple_rtkit_ans_start(anv->rtk, ctl);
+		*status = readl(ctl);
+		return ret ?: ((*status & APPLE_ANS_COPROC_CPU_CONTROL_RUN) ? 0 : -EIO);
+	}
+	if (step != 2 || READ_ONCE(anv->m5.phase) != APPLE_M5_ANS_STARTING)
+		return -EINVAL;
+	ret = apple_rtkit_ans_finish(anv->rtk);
+	if (ret) {
+		u32 ap, iop, idle;
+
+		apple_rtkit_ans_managed_check(anv->rtk, &ap, &iop, &idle);
+		*status = (ap << 16) | (iop & 0xffff);
+		return ret;
+	}
+	ret = readl_poll_timeout(anv->mmio_nvme + APPLE_ANS_BOOT_STATUS, *status,
+				 *status == APPLE_ANS_BOOT_STATUS_OK, 100, USEC_PER_SEC);
+	if (!ret) {
+		anv->m5.shn_issued = false;
+		anv->m5.shn_done = false;
+		WRITE_ONCE(anv->sleep_restarted, true);
+	}
+	return ret;
 }
 
 /* Final phase: every SEP/PMP/GFX/ANS cancellation check is already behind us.
@@ -478,9 +693,30 @@ static int apple_nvme_m5_rebuild_expired(struct apple_nvme *anv, int error)
 	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_FAILED);
 	WRITE_ONCE(anv->suspended, true);
 	WRITE_ONCE(anv->sleep_failed, true);
+	anv->m5.resume_digest_valid = false;
 	apple_nvme_set_reset_ready(anv, false);
 	dev_crit(anv->dev, "M5 ANS rebuild unresolved (%d); owner returned fenced, reset required\n", error);
 	return error;
+}
+
+/*
+ * M5 suspend runs on an async PM workqueue while resume runs on another task.
+ * Freeze the admin queue without a task owner, matching nvme_start_freeze()
+ * and nvme_unfreeze(), so lockdep does not see a workqueue lock leak across
+ * suspend-to-resume.
+ */
+void apple_nvme_m5_freeze_admin(struct apple_nvme *anv)
+{
+	blk_freeze_queue_start_non_owner(anv->ctrl.admin_q);
+	anv->m5.admin_frozen = true;
+}
+
+void apple_nvme_m5_unfreeze_admin(struct apple_nvme *anv)
+{
+	if (anv->m5.admin_frozen) {
+		blk_mq_unfreeze_queue_non_owner(anv->ctrl.admin_q);
+		anv->m5.admin_frozen = false;
+	}
 }
 
 /* The PM device lock serializes owner calls. No lock is held across the
@@ -507,10 +743,7 @@ static int apple_nvme_m5_rebuild(struct apple_nvme *anv, bool warm)
 	WRITE_ONCE(anv->m5.rebuild_deadline, deadline);
 	WRITE_ONCE(anv->m5.rebuild_active, true);
 	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_REBUILDING);
-	if (anv->m5.admin_frozen) {
-		blk_mq_unfreeze_queue_nomemrestore(anv->ctrl.admin_q);
-		anv->m5.admin_frozen = false;
-	}
+	apple_nvme_m5_unfreeze_admin(anv);
 	mutex_unlock(&anv->disable_lock);
 	ret = nvme_ctrl_state(&anv->ctrl) == NVME_CTRL_RESETTING ?
 		nvme_try_sched_reset(&anv->ctrl) : nvme_reset_ctrl(&anv->ctrl);
@@ -565,6 +798,7 @@ static int apple_nvme_m5_unprepare(struct apple_nvme *anv)
 
 	if (!mutex_trylock(&anv->disable_lock))
 		return -EBUSY;
+	anv->m5.resume_digest_valid = false;
 	if (apple_nvme_m5_retained(anv)) {
 		mutex_unlock(&anv->disable_lock);
 		return -EIO;
@@ -579,10 +813,7 @@ static int apple_nvme_m5_unprepare(struct apple_nvme *anv)
 		mutex_unlock(&anv->disable_lock);
 		return apple_nvme_m5_rebuild(anv, false);
 	}
-	if (anv->m5.admin_frozen) {
-		blk_mq_unfreeze_queue_nomemrestore(anv->ctrl.admin_q);
-		anv->m5.admin_frozen = false;
-	}
+	apple_nvme_m5_unfreeze_admin(anv);
 	apple_nvme_enable_queue(&anv->adminq);
 	apple_nvme_enable_queue(&anv->ioq);
 	nvme_unquiesce_admin_queue(&anv->ctrl);
@@ -608,41 +839,96 @@ static enum rq_end_io_ret apple_nvme_m5_flush_done(struct request *rq,
 	return RQ_END_IO_FREE;
 }
 
+apple_nvme_m5_kunit_visible bool apple_nvme_m5_managed_ans(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_m5_managed_ans);
+	return apple_sleep_managed_ans();
+}
+
+apple_nvme_m5_kunit_visible bool apple_nvme_m5_rtkit_running(struct apple_nvme *anv)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_m5_rtkit_running, anv);
+	return apple_rtkit_is_running(anv->rtk);
+}
+
+static int apple_nvme_m5_prepare_ready_locked(struct apple_nvme *anv)
+{
+	lockdep_assert_held(&anv->disable_lock);
+	if (READ_ONCE(anv->m5.phase) != APPLE_M5_ANS_LIVE)
+		return -EIO;
+	if (apple_nvme_m5_retained(anv) || READ_ONCE(anv->m5.rebuild_active))
+		return -EBUSY;
+	if (work_busy(&anv->ctrl.reset_work) || work_busy(&anv->ctrl.scan_work) ||
+	    work_busy(&anv->recovery_work) || work_busy(&anv->flush_dwork.work) ||
+	    delayed_work_pending(&anv->flush_dwork))
+		return -EBUSY;
+	if (nvme_ctrl_state(&anv->ctrl) != NVME_CTRL_LIVE || !anv->owns_rtkit ||
+	    READ_ONCE(anv->removing) || !apple_nvme_m5_rtkit_running(anv) ||
+	    test_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags) ||
+	    test_bit(APPLE_NVME_RECOVERY_PENDING, &anv->recovery_flags))
+		return -EBUSY;
+	return 0;
+}
+
 int apple_nvme_m5_prepare(struct apple_nvme *anv)
 {
 	const struct apple_nvme_m5_policy *p = anv->hw->m5_sleep;
 	struct request *flush;
+	bool managed = apple_nvme_m5_managed_ans();
 	s64 generation;
 	int ret;
 
-	/* The owner registers here, in the sleep the manager chose, after its checks. */
-	if (!anv->m5.registered && apple_nvme_m5_sleep(anv)) {
-		ret = apple_nvme_m5_attach(anv);
-		if (ret)
-			return ret;
-	}
-	if (!apple_nvme_m5_sleep(anv) || !anv->m5.registered)
-		return -EOPNOTSUPP;
 	if (READ_ONCE(anv->m5.phase) != APPLE_M5_ANS_LIVE)
 		return -EIO;
+
+	/* The dual-die manager owns the final stop outside regular s2idle. */
+	if (managed) {
+		if (p != &apple_nvme_t6050_sleep_policy || anv->m5.registered ||
+		    apple_sleep_ans_late() || anv->m5.shn_issued)
+			return -EOPNOTSUPP;
+		ret = apple_nvme_m5_resources(anv);
+		if (ret)
+			return ret;
+		/*
+		 * Verify controller health and absence of active reset/freeze
+		 * before issuing blocking media I/O, and drop disable_lock
+		 * across submit_bio_wait() so timeout recovery cannot invert
+		 * against it.
+		 */
+		if (!mutex_trylock(&anv->disable_lock))
+			return -EBUSY;
+		ret = apple_nvme_m5_prepare_ready_locked(anv);
+		mutex_unlock(&anv->disable_lock);
+		if (ret)
+			return ret;
+		ret = apple_nvme_m5_check_media(anv, false);
+		if (ret)
+			return ret;
+	} else {
+		if (!apple_nvme_m5_sleep(anv))
+			return -EOPNOTSUPP;
+		if (!anv->m5.registered) {
+			ret = apple_nvme_m5_attach(anv);
+			if (ret)
+				return ret;
+		}
+	}
 	/* Refuse active background owners instead of importing their possibly
 	 * unresolved command waits into suspend preparation.
 	 */
-	if (!mutex_trylock(&anv->disable_lock))
-		return -EBUSY;
-	if (work_busy(&anv->ctrl.reset_work) || work_busy(&anv->ctrl.scan_work) ||
-	    work_busy(&anv->recovery_work) || work_busy(&anv->flush_dwork.work) ||
-	    delayed_work_pending(&anv->flush_dwork)) {
-		mutex_unlock(&anv->disable_lock);
+	if (!mutex_trylock(&anv->disable_lock)) {
+		anv->m5.resume_digest_valid = false;
 		return -EBUSY;
 	}
-	if (nvme_ctrl_state(&anv->ctrl) != NVME_CTRL_LIVE || !anv->owns_rtkit ||
-	    READ_ONCE(anv->quarantined) || READ_ONCE(anv->removing) ||
-	    !apple_rtkit_is_running(anv->rtk) ||
-	    test_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags) ||
-	    test_bit(APPLE_NVME_RECOVERY_PENDING, &anv->recovery_flags)) {
+	ret = apple_nvme_m5_prepare_ready_locked(anv);
+	if (ret) {
+		anv->m5.resume_digest_valid = false;
 		mutex_unlock(&anv->disable_lock);
-		return -EBUSY;
+		return ret;
+	}
+	if (managed) {
+		init_completion(&anv->m5.rebuild_done);
+		anv->m5.managed_checked = false;
 	}
 	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_PREPARING);
 	WRITE_ONCE(anv->suspended, true); /* timeout stop may run, never schedule reset */
@@ -663,8 +949,7 @@ int apple_nvme_m5_prepare(struct apple_nvme *anv)
 	}
 	nvme_start_freeze(&anv->ctrl);
 	anv->m5.frozen = true;
-	blk_freeze_queue_start(anv->ctrl.admin_q);
-	anv->m5.admin_frozen = true;
+	apple_nvme_m5_freeze_admin(anv);
 	if (blk_mq_freeze_queue_wait_timeout(anv->ctrl.admin_q,
 				msecs_to_jiffies(p->drain_ms)) <= 0) {
 		blk_mq_free_request(flush);
@@ -713,6 +998,8 @@ int apple_nvme_m5_prepare(struct apple_nvme *anv)
 	nvme_quiesce_io_queues(&anv->ctrl);
 	mutex_lock(&anv->disable_lock);
 	ret = apple_rtkit_ans_check(anv->rtk);
+	if (!ret && managed && !apple_nvme_m5_namespace_valid(anv))
+		ret = -ERANGE;
 	if (ret || READ_ONCE(anv->abort_reset) || READ_ONCE(anv->quarantined) ||
 	    test_bit(APPLE_NVME_RECOVERY_PENDING, &anv->recovery_flags) ||
 	    !nvme_change_ctrl_state(&anv->ctrl, NVME_CTRL_RESETTING)) {
@@ -727,7 +1014,8 @@ int apple_nvme_m5_prepare(struct apple_nvme *anv)
 	hrtimer_cancel(&anv->late_cqe_timer);
 	apple_nvme_keep_link_powered(anv);
 	/* SART snapshot comes in supplier suspend_late; last-check validates it. */
-	apple_sleep_coproc_set_ready(anv->dev, true);
+	if (!managed)
+		apple_sleep_coproc_set_ready(anv->dev, true);
 	return 0;
 undo:
 	{
@@ -782,6 +1070,11 @@ int apple_nvme_m5_resume(struct apple_nvme *anv)
 	int ret;
 
 	if (READ_ONCE(anv->m5.phase) == APPLE_M5_ANS_PREPARED) {
+		if (apple_sleep_managed_ans()) {
+			if (anv->m5.managed_checked)
+				apple_sart_discard_early(anv->sart);
+			return apple_nvme_m5_unprepare(anv);
+		}
 		apple_sleep_coproc_set_ready(anv->dev, false);
 		/* No idle or domain change occurred (maybe a shutdown). Controller reset only. */
 		return apple_nvme_m5_unprepare(anv);
@@ -790,6 +1083,14 @@ int apple_nvme_m5_resume(struct apple_nvme *anv)
 		return -EIO;
 	if (READ_ONCE(anv->m5.phase) != APPLE_M5_ANS_STARTING)
 		return 0;
+	/* The suspend task already completed the ANS handshake. The PM
+	 * callback can run on a different thread, even for this rebuild.
+	 */
+	if (pm_resume_via_firmware() && apple_sleep_managed_device_pm()) {
+		if (!READ_ONCE(anv->sleep_restarted) || anv->m5.shn_issued || anv->m5.shn_done)
+			return -EIO;
+		return apple_nvme_m5_rebuild(anv, true);
+	}
 	mutex_lock(&anv->disable_lock);
 	/* One bounded warm handshake; do not send INIT or reallocate buffers. */
 	ret = apple_rtkit_ans_finish(anv->rtk);

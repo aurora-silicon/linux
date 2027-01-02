@@ -54,6 +54,8 @@
 #define PMP_OPC_EVENT			0x110ULL
 #define PMP_OPC_QUERY_TX		0x208ULL
 #define PMP_OPC_QUERY_RX		0x209ULL
+#define PMP_OPC_FAST_DIE_NOTIFY		0x720ULL
+#define PMP_OPC_FAST_DIE_ACK		0x730ULL
 
 #define PMP_SHARED_SIZE			0x10000
 #define PMP_DRAM_CFG_OFF		0x2000
@@ -185,6 +187,20 @@ static int t8103_pmp_send_init(struct t8103_pmp *p, u64 message)
 	return ret;
 }
 
+/*
+ * T8103 PMPv1's FAST_DIE thermal controller latches a pending-ack flag when it
+ * sends 0x720 on endpoint 0x20 and blocks SET_IOP_PWR_STATE(0x201) indefinitely
+ * inside its power-down callback until the host replies with 0x730.
+ */
+static bool t8103_pmp_polled_ack(void *cookie, u8 ep, u64 message, u64 *reply)
+{
+	if (ep != PMP_EP || (message >> PMP_MSG_SHIFT) != PMP_OPC_FAST_DIE_NOTIFY)
+		return false;
+
+	*reply = PMP_OPC_FAST_DIE_ACK << PMP_MSG_SHIFT;
+	return true;
+}
+
 static void t8103_pmp_recv(void *cookie, u8 ep, u64 message)
 {
 	struct t8103_pmp *p = cookie;
@@ -221,6 +237,19 @@ static void t8103_pmp_recv(void *cookie, u8 ep, u64 message)
 		break;
 	case PMP_OPC_EVENT:
 		break;
+	case PMP_OPC_FAST_DIE_NOTIFY: {
+		int ret = t8103_pmp_send_init(p, PMP_OPC_FAST_DIE_ACK << PMP_MSG_SHIFT);
+
+		if (ret)
+			dev_err_ratelimited(p->dev,
+					    "failed to acknowledge FAST_DIE notification: %d\n",
+					    ret);
+		else
+			dev_dbg_ratelimited(p->dev,
+					    "acknowledged PMP FAST_DIE notification (msg %#llx)\n",
+					    message);
+		break;
+	}
 	default:
 		dev_dbg(p->dev, "unhandled PMP opcode %#llx (msg %#llx)\n",
 			opc, message);
@@ -241,6 +270,7 @@ static void t8103_pmp_crashed(void *cookie, const void *crashlog, size_t len)
 
 static const struct apple_rtkit_ops t8103_pmp_rtkit_ops = {
 	.recv_message = t8103_pmp_recv,
+	.polled_ack = t8103_pmp_polled_ack,
 	.crashed = t8103_pmp_crashed,
 };
 

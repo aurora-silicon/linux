@@ -20,14 +20,20 @@ struct apple_sleep_v27_ops {
 	int (*check)(void *data, bool committed);
 	int (*stop)(void *data);
 	int (*disarm)(void *data, bool stopped);
+	/* Gate the display with live mailbox IRQs. Never calls the final stop. */
+	int (*managed_idle)(void *data, bool wake);
 };
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 bool apple_sleep_v27_late(void);
+bool apple_sleep_v27_managed(struct device *dev);
+bool apple_sleep_v27_router_teardown(struct device *dev);
 int apple_sleep_v27_register(struct device *, const struct apple_sleep_v27_ops *,
 	void *data, struct module *owner, bool retain_frontend);
 void apple_sleep_v27_unregister(struct device *);
 void apple_sleep_v27_prepared(struct device *, bool);
 #else
+static inline bool apple_sleep_v27_managed(struct device *dev) { return false; }
+static inline bool apple_sleep_v27_router_teardown(struct device *dev) { return false; }
 static inline bool apple_sleep_v27_late(void) { return false; }
 static inline int apple_sleep_v27_register(struct device *dev,
 	const struct apple_sleep_v27_ops *ops, void *data, struct module *owner,

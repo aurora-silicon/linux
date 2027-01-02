@@ -23,8 +23,9 @@ that runs them.
 - The time runs from the start to the end of a stage, as the firmware reports
   it. It says nothing about how busy the shader cores were.
 - Stages of one engine that overlap are counted once per file by the ``g16``
-  backend and once per queue by ``g17``. The other backends add them up. An
-  engine can therefore show more time than has passed.
+  backend and by ``g14_v27_2`` (M1 and M2 on firmware 27.2), and once per queue
+  by ``g17``. The other backends add them up. An engine can therefore show more
+  time than has passed.
 - Some backends do not count engine time, for example ``m3``. The values stay at
   0 there.
 

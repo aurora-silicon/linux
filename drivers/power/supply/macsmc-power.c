@@ -1330,6 +1330,16 @@ static int macsmc_power_event(struct notifier_block *nb, unsigned long event, vo
 	if ((event & 0xffffff00) == 0x71010100 || /* Charger status change */
 	    (event & 0xffff0000) == 0x71060000 || /* Port charge state change */
 	    (event & 0xffff0000) == 0x71130000) { /* Connector insert/remove event */
+		/*
+		 * Let a charger plugged in or removed end s2idle if user space
+		 * enabled power/wakeup. In deep sleep, the SMC driver decides
+		 * which port events are a full wake and which a dark one.
+		 */
+		if ((event & 0xffff0000) == 0x71130000 &&
+		    pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+		    device_may_wakeup(power->dev))
+			pm_wakeup_dev_event(power->dev, 0, true);
+
 		if (power->batt)
 			power_supply_changed(power->batt);
 		if (power->ac)
@@ -1661,6 +1671,9 @@ static int macsmc_power_probe(struct platform_device *pdev)
 	if (!power->batt && !power->ac)
 		return -ENODEV;
 
+	/* Waking for the charger is opt-in through power/wakeup. */
+	device_set_wakeup_capable(dev, true);
+
 	/* Both work items were set up above, before anything can queue them. */
 	power->nb.notifier_call = macsmc_power_event;
 	blocking_notifier_chain_register(&smc->event_handlers, &power->nb);
@@ -1692,6 +1705,7 @@ static void macsmc_power_remove(struct platform_device *pdev)
 
 	disable_delayed_work_sync(&power->dbg_log_work);
 	cancel_work_sync(&power->critical_work);
+	device_init_wakeup(&pdev->dev, false);
 }
 
 /*

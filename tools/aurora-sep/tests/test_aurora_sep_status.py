@@ -285,10 +285,60 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(rc, 0, report)
         self.assertEqual((v["keybag"], v["touchid"]), ("WARN", "WARN"))
 
+    def test_ready_touchid_on_desktop_without_spi_reader_passes(self):
+        self.compatible(b"apple,j473\0apple,t8112\0apple,arm-platform\0")
+        (self.root / "proc" / "device-tree" / "chassis-type").write_bytes(b"desktop\0")
+        self.set("sensor", "unbound")
+        rc, report, v = self.run_status()
+        self.assertEqual((rc, v["touchid"], v["sensor"]), (0, "PASS", "INFO"), report)
+
+    def test_ready_touchid_never_masks_a_laptop_or_unknown_spi_reader(self):
+        self.set("sensor", "unbound")
+        chassis = self.root / "proc" / "device-tree" / "chassis-type"
+        for value in (b"laptop\0", b"desktop\0laptop\0", b"desktop", None):
+            with self.subTest(chassis=value):
+                if value is None:
+                    chassis.unlink(missing_ok=True)
+                else:
+                    chassis.write_bytes(value)
+                rc, _, v = self.run_status()
+                self.assertEqual((rc, v["touchid"], v["sensor"]), (1, "PASS", "FAIL"))
+
+    def test_desktop_does_not_mask_a_bound_or_failed_spi_reader(self):
+        (self.root / "proc" / "device-tree" / "chassis-type").write_bytes(b"desktop\0")
+        for sensor in ("bound", "failed"):
+            with self.subTest(sensor=sensor):
+                self.set("sensor", sensor)
+                rc, _, v = self.run_status()
+                self.assertEqual((rc, v["sensor"]), (1, "FAIL"))
+
+    def test_desktop_with_disconnected_accessory_still_fails(self):
+        (self.root / "proc" / "device-tree" / "chassis-type").write_bytes(b"desktop\0")
+        self.set("sensor", "unbound")
+        self.set("touchid", "not-ready")
+        rc, _, v = self.run_status()
+        self.assertEqual((rc, v["touchid"]), (1, "FAIL"))
+
+    def test_desktop_does_not_hide_other_diagnostic_failures(self):
+        (self.root / "proc" / "device-tree" / "chassis-type").write_bytes(b"desktop\0")
+        self.set("sensor", "unbound")
+        self.set("sensor_attach", "not-ready")
+        rc, _, v = self.run_status()
+        self.assertEqual((rc, v["sensor"], v["sensor-attach"]), (1, "INFO", "FAIL"))
+
     def test_blocked_matching_fails(self):
         self.set("matching", "blocked")
         rc, _, v = self.run_status()
         self.assertEqual((rc, v["matching"]), (1, "FAIL"))
+
+    def test_a_refused_restore_does_not_advise_enrolling(self):
+        self.set("restore", "refused")
+        rc, report, v = self.run_status()
+        self.assertEqual((rc, v["restore"]), (1, "FAIL"))
+        row = [r for r in report["checks"] if r["check"] == "restore"][0]
+        # The driver's own message may say not to enrol: point there.
+        self.assertIn("don't enrol again yet", row["detail"])
+        self.assertIn("journalctl -k", row["detail"])
 
     def test_no_sep_device_exits_2(self):
         os.unlink(self.sep / "driver")

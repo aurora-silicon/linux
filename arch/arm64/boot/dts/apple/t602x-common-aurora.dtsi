@@ -14,6 +14,8 @@
 		#ifdef APPLE_USE_PMP
 		pmp = &pmp;
 		#endif
+		rtc0 = &smc_rtc;
+		rtc1 = &pmu_rtc;
 	};
 
 	/*
@@ -24,6 +26,7 @@
 		compatible = "apple,t6020-clpc", "apple,clpc";
 		apple,smc = <&smc>;
 		apple,power-key-id = "PHPC";
+		apple,low-power-gpu-cap;
 	};
 
 	gpu_opp: opp-table-gpu {
