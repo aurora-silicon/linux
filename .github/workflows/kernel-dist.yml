@@ -16,7 +16,15 @@
 # branch, so no two kernels share a name. Later runs for the same commit stop at
 # the plan job, because a second build has another signing key and would not
 # match the pins. The build signs the modules with a key it deletes, boots the
-# kernel under QEMU, loads every module, and attests the payload. Pull requests
+# kernel under QEMU, loads every module, and attests the payload. Passing
+# draft=true creates the release as a GitHub draft (--draft) so the signed
+# payload can be tested before publishing the same draft at release time.
+# Caveats for draft=true: (1) the draft reserves its number with the tag
+# dist-draft-<release> (delete that tag only together with a draft that is
+# thrown away); (2) distribution PRs cannot download assets from a draft
+# release without authentication, so pre-release testing pulls from the draft
+# (or the 7-day workflow artifact) directly and release time publishes that
+# same draft rather than rebuilding. Pull requests
 # that touch this machinery build <version>-aurora0 without publishing.
 
 name: kernel-dist
@@ -27,6 +35,10 @@ on:
       commit:
         description: Commit on main or a release/ branch to build (empty = head of main)
         type: string
+      draft:
+        description: Create a draft GitHub release instead of a public prerelease (dispatch once; publish the same draft at release time)
+        type: boolean
+        default: false
   pull_request:
     branches: [main]
     paths:
@@ -98,7 +110,7 @@ jobs:
               awk -F' *= *' '/^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION) *=/ && !($1 in v) { v[$1] = $2 }
                 END { print v["VERSION"] "." v["PATCHLEVEL"] "." v["SUBLEVEL"] v["EXTRAVERSION"] }')
             [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::unexpected version $version"; exit 1; }
-            last=$(sed -nE "s/^.* refs\/tags\/dist-(release-)?${version//./\\.}-aurora([0-9]+)$/\2/p" <<<"$tags" | sort -n | tail -1)
+            last=$(sed -nE "s/^.* refs\/tags\/dist-(release-|draft-)?${version//./\\.}-aurora([0-9]+)$/\2/p" <<<"$tags" | sort -n | tail -1)
             revision=$(( ${last:-0} + 1 ))
           fi
           printf 'sha=%s\nbuild=%s\npublish=%s\nrevision=%s\n' "$SHA" "$build" "$publish" "$revision" | tee -a "$GITHUB_OUTPUT"
@@ -327,6 +339,7 @@ jobs:
           SHA: ${{ needs.plan.outputs.sha }}
           BRANCH: ${{ needs.plan.outputs.branch }}
           PREFIX: ${{ needs.plan.outputs.prefix }}
+          DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
           krel=$(cat dist/kernel.release)
@@ -343,5 +356,10 @@ jobs:
           } | tee notes.md >> "$GITHUB_STEP_SUMMARY"
           # gh keeps a release with files a draft until they are uploaded, and
           # removes the draft when an upload fails.
+          draft_flag=()
+          [[ ${DRAFT:-false} == true ]] && draft_flag=(--draft)
           gh release create "$tag" "dist/$file" --target "$SHA" --prerelease --latest=false \
-            --title "Distribution kernel $krel" --notes-file notes.md
+            "${draft_flag[@]}" --title "Distribution kernel $krel" --notes-file notes.md
+          if [[ ${DRAFT:-false} == true ]]; then
+            gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/dist-draft-$krel" -f sha="$SHA"
+          fi
