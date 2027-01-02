@@ -1127,6 +1127,43 @@ pub(crate) fn tier3_pick_comp_queue(
     }
     best
 }
+
+/// Adjust a fresh pick on G14G. Starting work on each ordered pair of queues
+/// showed that 0 and 2 share a compute lane, as do 1 and 3. In the four pairs
+/// on one lane, the second job started only once the first finished (#7391).
+/// An idle queue can therefore put a new caller behind a whole compute stream.
+///
+/// A caller with two commands outstanding can keep a lane occupied across
+/// retirements. Prefer the other lane while the second command is pending,
+/// even if another caller is already there. Keep the usual pick if both
+/// lanes have such work, or if sharing would queue behind multiple commands.
+pub(crate) fn tier3_paired_comp_queue(
+    pick: usize,
+    in_flight: &[usize; COMP_QUEUES],
+    queued: &[bool; COMP_QUEUES],
+) -> usize {
+    let sibling = pick ^ 2;
+    let a = pick ^ 1;
+    let b = sibling ^ 1;
+    if in_flight[a] == 0 && in_flight[b] == 0 {
+        return if in_flight[pick] != 0 || in_flight[sibling] != 0 {
+            a
+        } else {
+            pick
+        };
+    }
+    if (!queued[pick] && !queued[sibling]) || queued[a] || queued[b] {
+        return pick;
+    }
+
+    let other = if in_flight[b] < in_flight[a] { b } else { a };
+    if in_flight[other] <= 1 {
+        other
+    } else {
+        pick
+    }
+}
+
 /// Render group / submission channels (group 2, matching compute's normal priority).
 pub(crate) const RENDER_GROUP: usize = 2;
 pub(crate) const TA_SUBMISSION_RING: usize = 3 * RENDER_GROUP;
@@ -2173,6 +2210,9 @@ pub(crate) struct Tier3Runtime {
     ta_pos_cpu: usize,
     fs: KBox<Tier3FsHandles>,
     comp_slots: [Arc<StampSlot>; COMP_QUEUES],
+    // Last stamp published behind an outstanding fence of the same userspace
+    // queue. Only a placement hint, never used for ordering or retirement.
+    comp_queued_stamp: [AtomicU64; COMP_QUEUES],
     render_slot: Arc<StampSlot>,
     comp_preempt_bytes: usize,
     #[pin]
@@ -2287,11 +2327,28 @@ impl Tier3Runtime {
     }
 
     pub(crate) fn pick_comp_queue(&self, queue_id: u32, sticky_qi: Option<usize>) -> usize {
+        let paired = sticky_qi.is_none() && self.soc.paired_compute_queues();
         let mut in_flight = [0usize; COMP_QUEUES];
-        for qi in 0..COMP_QUEUES {
-            in_flight[qi] = self.comp_slots[qi].in_flight();
+        let mut queued = [false; COMP_QUEUES];
+        for (i, slot) in self.comp_slots.iter().enumerate() {
+            if paired {
+                let (count, _, retired) = slot.flight_snapshot();
+                in_flight[i] = count;
+                // Picks can race publication or retirement. A stale hint
+                // affects load balancing only, so no ordering is needed.
+                queued[i] = count != 0
+                    && self.comp_queued_stamp[i].load(Ordering::Relaxed) > retired;
+            } else {
+                in_flight[i] = slot.in_flight();
+            }
         }
-        tier3_pick_comp_queue(queue_id, sticky_qi, &in_flight, self.soc.single_compute_queue())
+        let pick =
+            tier3_pick_comp_queue(queue_id, sticky_qi, &in_flight, self.soc.single_compute_queue());
+        if paired {
+            tier3_paired_comp_queue(pick, &in_flight, &queued)
+        } else {
+            pick
+        }
     }
 
     /// Decodes a Tier 3 firmware stamp word (`stamp_seq << 8`) into its `StampSlot` sequence.
@@ -2869,8 +2926,9 @@ impl Tier3Runtime {
             // Invalidate pre-recovery FwSource generations before aborting slots so
             // concurrent submitters cannot adopt a soon-to-be-aborted stamp.
             self.recovery_gen.fetch_add(1, Ordering::AcqRel);
-            for slot in self.comp_slots.iter() {
+            for (slot, stamp) in self.comp_slots.iter().zip(&self.comp_queued_stamp) {
                 slot.abort_all(err);
+                stamp.store(0, Ordering::Relaxed);
             }
             self.render_slot.abort_all(err);
             let mut busy = s.comp_pool.state.busy_mask();
@@ -3491,6 +3549,7 @@ impl Tier3Runtime {
                 ta_pos_cpu,
                 fs: fs_handles,
                 comp_slots,
+                comp_queued_stamp: [const { AtomicU64::new(0) }; COMP_QUEUES],
                 render_slot,
                 comp_preempt_bytes,
                 cursor_gate <- new_spinlock_irq!(cursor_gate_box),
@@ -3796,6 +3855,7 @@ impl Tier3Runtime {
     pub(crate) fn submit_compute(
         &self,
         qi: usize,
+        follows_pending: bool,
         vm: &Arc<Vm>,
         usc_exec_base: u64,
         decoded: &DecodedCmd,
@@ -4081,6 +4141,9 @@ impl Tier3Runtime {
         s.comp_pool.state.publish(slot);
         s.comp_slot_stamp[slot] = stamp_val;
         s.comp_slot_qi[slot] = qi as u8;
+        if follows_pending && self.soc.paired_compute_queues() {
+            self.comp_queued_stamp[qi].store(stamp_val, Ordering::Relaxed);
+        }
         s.comp_slot_vm[slot] = Some(vm.clone());
         s.comp_in_flight += 1;
         s.comp_tx_pending_mask |= bit;

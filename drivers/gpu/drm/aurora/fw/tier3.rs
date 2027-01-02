@@ -99,7 +99,16 @@ impl Firmware {
          * IRQ can neither miss active_slots nor race ahead of the busy edge. */
         self.note_slot_active(ev);
         self.note_pmp_gpu_busy();
-        let res = rt.submit_compute(qi, vm, usc_exec_base, decoded, ts_node, pending_db, hw_waits);
+        let res = rt.submit_compute(
+            qi,
+            sticky_qi.is_some(),
+            vm,
+            usc_exec_base,
+            decoded,
+            ts_node,
+            pending_db,
+            hw_waits,
+        );
         if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
             *sticky_qi = Some(qi);
             self.note_slot_active(ev);

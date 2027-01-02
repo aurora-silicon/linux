@@ -2378,6 +2378,48 @@ mod suite {
     }
 
     #[test]
+    fn test_tier3_paired_compute_queues() {
+        use crate::v27_2_rt::tier3_paired_comp_queue as adjust;
+
+        for id in [0x8103, 0x6000, 0x6001, 0x6002, 0x8112, 0x6020, 0x6021, 0x6022] {
+            assert_eq!(ok!(v27_2_root::lookup_v27_2_soc(id)).paired_compute_queues(), id == 0x8112);
+        }
+        for q in 0..v27_2_rt::COMP_QUEUES {
+            let mut n = [0; v27_2_rt::COMP_QUEUES];
+            let mut queued = [false; v27_2_rt::COMP_QUEUES];
+            let sibling = q ^ 2;
+            let a = q ^ 1;
+            let b = q ^ 3;
+            assert_eq!(adjust(q, &n, &queued), q);
+            n[q] = 1;
+            assert_eq!(adjust(sibling, &n, &queued), b);
+
+            // A second short caller must still avoid q's lane as the
+            // first of the two commands on q retires.
+            queued[q] = true;
+            n[q] = 2;
+            n[a] = 1;
+            assert_eq!(adjust(sibling, &n, &queued), b);
+            n[q] = 1;
+            assert_eq!(adjust(sibling, &n, &queued), b);
+            n[b] = 1;
+            assert_eq!(adjust(sibling, &n, &queued), b);
+
+            // Keep the baseline choice for two streams or no stream,
+            // and when both alternative queues already have waiters.
+            queued[a] = true;
+            assert_eq!(adjust(sibling, &n, &queued), sibling);
+            queued[a] = false;
+            n[a] = 2;
+            n[b] = 2;
+            assert_eq!(adjust(sibling, &n, &queued), sibling);
+            queued[q] = false;
+            n[b] = 0;
+            assert_eq!(adjust(sibling, &n, &queued), sibling);
+        }
+    }
+
+    #[test]
     fn test_tier3_render_double_buffer_spare_side() {
         let mut pub_side = [0usize; v27_2_rt::RENDER_CMD_SLOTS];
         checks!(v27_2_rt::RENDER_CMD_SLOTS > v27_2_rt::RENDER_PASS_SLOTS);
