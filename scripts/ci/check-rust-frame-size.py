@@ -127,7 +127,12 @@ class _FunctionAnalyzer:
         cur_addr, mnemonic, operands = parsed
 
         if cur_addr is not None and cur_addr in self.target_depths:
-            self.cur_depth = self.target_depths[cur_addr]
+            incoming = self.target_depths[cur_addr]
+            self.cur_depth = (
+                incoming
+                if self.after_terminator
+                else max(self.cur_depth, incoming)
+            )
             self.after_terminator = False
             self.in_entry_prologue = False
         elif self.after_terminator:

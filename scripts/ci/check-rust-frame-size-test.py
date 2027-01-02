@@ -269,6 +269,26 @@ class AnalyzeFunctionTests(unittest.TestCase):
         # max(0x100, 0x200) + 0x80 = 0x280 (640)
         self.assertEqual(MOD.analyze_function(lines), (640, False))
 
+    def test_live_fallthrough_join_preserves_deeper_stack_depth(self) -> None:
+        lines = [
+            "0000000000000000 <live_fallthrough_join>:",
+            "       0: d10803ff\tsub\tsp, sp, #0x200",
+            "       4: b4000060\tcbz\tx0, 0x10 <live_fallthrough_join+0x10>",
+            "       8: d11003ff\tsub\tsp, sp, #0x400",
+            "       c: 94000000\tbl\t0xc <work>",
+            "      10: d11003ff\tsub\tsp, sp, #0x400",
+            "      14: 94000000\tbl\t0x14 <join_work>",
+            "      18: 911003ff\tadd\tsp, sp, #0x400",
+            "      1c: 911803ff\tadd\tsp, sp, #0x600",
+            "      20: d65f03c0\tret",
+        ]
+        # 512 (entry) + 1024 (live fallthrough) + 1024 (join block) = 2560 B;
+        # overwriting with the shallower branch target (512 B) would undercount
+        # as 1536 B and falsely pass a 2048 B limit.
+        frames, dynamic = MOD.scan_lines(lines)
+        self.assertEqual(frames, {"live_fallthrough_join": 2560})
+        self.assertEqual(dynamic, [])
+
     def test_symbol_annotations_and_comments_do_not_trigger_false_matches(self) -> None:
         lines = [
             "       0: d10403ff\tsub\tsp, sp, #0x100",
@@ -358,6 +378,44 @@ class StreamingAndFailureTests(unittest.TestCase):
             self.assertEqual(res.returncode, 1)
             self.assertIn("2560 B", res.stdout)
             self.assertIn("exceeds 2048 B limit: big_cold", res.stderr)
+
+    def test_cli_fails_closed_on_live_fallthrough_join_overflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake = _make_fake_objdump(
+                tmp_path,
+                "fake-objdump-fallthrough-join",
+                (
+                    "print('0000000000000000 <live_fallthrough_join>:')\n"
+                    "print('       0: d10803ff\\tsub\\tsp, sp, #0x200')\n"
+                    "print('       4: b4000060\\tcbz\\tx0, 0x10 <live_fallthrough_join+0x10>')\n"
+                    "print('       8: d11003ff\\tsub\\tsp, sp, #0x400')\n"
+                    "print('       c: 94000000\\tbl\\t0xc <work>')\n"
+                    "print('      10: d11003ff\\tsub\\tsp, sp, #0x400')\n"
+                    "print('      14: 94000000\\tbl\\t0x14 <join_work>')\n"
+                    "print('      18: 911003ff\\tadd\\tsp, sp, #0x400')\n"
+                    "print('      1c: 911803ff\\tadd\\tsp, sp, #0x600')\n"
+                    "print('      20: d65f03c0\\tret')\n"
+                ),
+            )
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(SCRIPT),
+                    "--max-bytes",
+                    "2048",
+                    "--objdump",
+                    str(fake),
+                    "dummy.o",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("2560 B", res.stdout)
+            self.assertIn("exceeds 2048 B limit: live_fallthrough_join", res.stderr)
 
     def test_streaming_large_output_succeeds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
