@@ -152,6 +152,7 @@ struct iomfb_transaction {
 	void (*release)(struct iomfb_transaction *transaction);
 	struct dcp_backlight_present backlight;
 	bool backlight_reserved;
+	bool backlight_frame;
 	bool backlight_failed;
 	bool brightness_only;
 	bool presentation;

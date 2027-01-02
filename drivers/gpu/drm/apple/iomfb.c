@@ -605,6 +605,8 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 		cancel_delayed_work(&dcp->iomfb.timeout);
 		if (transaction->brightness_only)
 			dcp->iomfb.backlight_queued = false;
+		else if (transaction->backlight_frame && transaction->completed)
+			WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
 		/* A new level requested during a successful present stays pending. */
 		if (dcp_backlight_pending(dcp)) {
 			if (transaction->completed) {
@@ -9577,8 +9579,11 @@ static int iomfb_prepare_backlight(struct apple_dcp *dcp, bool have_surface,
 	int ret = dcp_backlight_prepare(dcp, have_surface, present);
 
 	if (have_surface && (!ret || ret == -EALREADY) &&
-	    !iomfb_present_brightness_only_h17p(dcp))
+	    !iomfb_present_brightness_only_h17p(dcp)) {
+		if (dcp->iomfb.active)
+			dcp->iomfb.active->backlight_frame = true;
 		WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
+	}
 	return ret;
 }
 
