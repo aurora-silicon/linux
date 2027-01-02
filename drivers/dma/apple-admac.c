@@ -1052,7 +1052,8 @@ static void admac_cyclic_realign(struct admac_chan *adchan)
 	struct admac_data *ad = adchan->host;
 	struct admac_tx *tx = adchan->current_tx;
 	int ch = adchan->no;
-	size_t done, aligned;
+	size_t done = 0, aligned, pos;
+	unsigned int unfetched;
 	int nreports;
 
 	/* Periods completed before the pause */
@@ -1062,8 +1063,20 @@ static void admac_cyclic_realign(struct admac_chan *adchan)
 	tx->reclaimed_pos += nreports * tx->period_len;
 	tx->reclaimed_pos %= 2 * tx->buf_len;
 
-	done = tx->period_len -
-		min_t(size_t, readl_relaxed(ad->base + REG_RESIDUE(ad, ch)), tx->period_len);
+	/*
+	 * Only interpret REG_RESIDUE when an active unreported descriptor is
+	 * still in flight (nperiods_outstanding > unfetched descriptors in
+	 * REG_DESC_RING). When a period finished and posted its report just
+	 * before the pause without the next descriptor loading yet, or when
+	 * paused before the first descriptor was fetched, REG_RESIDUE reads 0
+	 * while nperiods_outstanding == unfetched; treating that as a full
+	 * period would double-count the completed period.
+	 */
+	unfetched = admac_ring_noccupied_slots(readl_relaxed(ad->base + REG_DESC_RING(ad, ch)));
+	if (tx->nperiods_outstanding > unfetched)
+		done = tx->period_len -
+			min_t(size_t, readl_relaxed(ad->base + REG_RESIDUE(ad, ch)),
+			      tx->period_len);
 	aligned = roundup(done, adchan->realign_bytes);
 	if (aligned >= tx->period_len) {
 		adchan->nperiod_acks++;
@@ -1071,6 +1084,9 @@ static void admac_cyclic_realign(struct admac_chan *adchan)
 		tx->reclaimed_pos %= 2 * tx->buf_len;
 		aligned = 0;
 	}
+	pos = (tx->reclaimed_pos + aligned) % (2 * tx->buf_len);
+	if (admac_cyclic_pos_after(tx, tx->reported_pos, pos))
+		tx->reported_pos = pos;
 	if (adchan->nperiod_acks)
 		tasklet_schedule(&adchan->tasklet);
 
@@ -1176,6 +1192,7 @@ static void admac_pm_put(struct admac_data *ad)
 static int admac_terminate_all(struct dma_chan *chan)
 {
 	struct admac_chan *adchan = to_admac_chan(chan);
+	struct admac_data *ad = adchan->host;
 	unsigned long flags;
 
 	spin_lock_irqsave(&adchan->lock, flags);
@@ -1183,12 +1200,25 @@ static int admac_terminate_all(struct dma_chan *chan)
 		admac_stop_chan(adchan);
 		admac_reset_rings(adchan);
 		/* macOS stops a display ADMAC channel again once it is reset. */
-		if (adchan->host->display)
+		if (ad->display)
 			admac_stop_chan(adchan);
+		/*
+		 * Mask channel IRQs (overriding admac_display_reset_rings() on
+		 * display ADMAC) and clear latched status before
+		 * admac_synchronize() drains any in-flight interrupt handler.
+		 */
+		writel_relaxed(0, ad->base + REG_CHAN_INTMASK(ad, adchan->no, ad->irq_index));
+		if (ad->display)
+			admac_display_clear_status(ad, adchan->no);
+		else
+			writel_relaxed(STATUS_DESC_DONE | STATUS_ERR,
+				       ad->base + REG_CHAN_INTSTATUS(ad, adchan->no,
+								     ad->irq_index));
 	}
 
 	adchan->parking_tx = NULL;
 	adchan->paused = false;
+	adchan->nperiod_acks = 0;
 	if (adchan->current_tx) {
 		list_add_tail(&adchan->current_tx->node, &adchan->to_free);
 		adchan->current_tx = NULL;
@@ -1202,6 +1232,12 @@ static int admac_terminate_all(struct dma_chan *chan)
 	spin_unlock_irqrestore(&adchan->lock, flags);
 
 	return 0;
+}
+
+static void admac_sync_irq(int irq)
+{
+	KUNIT_STATIC_STUB_REDIRECT(admac_sync_irq, irq);
+	synchronize_irq(irq);
 }
 
 static void admac_synchronize(struct dma_chan *chan)
@@ -1231,6 +1267,13 @@ static void admac_synchronize(struct dma_chan *chan)
 		if (rpm > 0)
 			admac_pm_put(ad);
 	}
+
+	/*
+	 * Drain any in-flight interrupt handler before killing the tasklet,
+	 * freeing descriptors, or releasing runtime PM in free_chan_resources().
+	 */
+	if (ad->irq > 0)
+		admac_sync_irq(ad->irq);
 
 	spin_lock_irqsave(&adchan->lock, flags);
 	list_splice_tail_init(&adchan->to_free, &head);
@@ -1387,13 +1430,12 @@ static int admac_drain_reports(struct admac_data *ad, int channo)
 	return count;
 }
 
-static void admac_handle_status_err(struct admac_data *ad, int channo)
+static void admac_handle_status_err_locked(struct admac_data *ad, int channo)
 {
 	struct admac_chan *adchan = &ad->channels[channo];
-	unsigned long flags;
 	bool handled = false;
 
-	spin_lock_irqsave(&adchan->lock, flags);
+	lockdep_assert_held(&adchan->lock);
 	if (adchan->park_state == ADMAC_PARK_ACTIVE && adchan->current_tx) {
 		adchan->current_tx->error = true;
 		adchan->nperiod_acks = 0;
@@ -1417,20 +1459,18 @@ static void admac_handle_status_err(struct admac_data *ad, int channo)
 		admac_modify(ad, REG_CHAN_INTMASK(ad, channo, ad->irq_index),
 			     STATUS_ERR, 0);
 	}
-	spin_unlock_irqrestore(&adchan->lock, flags);
 }
 
-static void admac_handle_status_desc_done(struct admac_data *ad, int channo)
+static void admac_handle_status_desc_done_locked(struct admac_data *ad, int channo)
 {
 	struct admac_chan *adchan = &ad->channels[channo];
-	unsigned long flags;
 	int nreports;
 
+	lockdep_assert_held(&adchan->lock);
 	if (!ad->display)
 		writel_relaxed(STATUS_DESC_DONE,
 			       ad->base + REG_CHAN_INTSTATUS(ad, channo, ad->irq_index));
 
-	spin_lock_irqsave(&adchan->lock, flags);
 	nreports = admac_drain_reports(ad, channo);
 	if (ad->display && nreports && !adchan->reported) {
 		adchan->reported = true;
@@ -1457,15 +1497,13 @@ static void admac_handle_status_desc_done(struct admac_data *ad, int channo)
 			goto error;
 		if (nreports)
 			tasklet_schedule(&adchan->tasklet);
-		goto out;
+		return;
 error:
 		tx->error = true;
 		adchan->nperiod_acks = 0;
 		admac_stop_chan(adchan);
 		dev_err_ratelimited(ad->dev, "ch%d completion accounting error\n", channo);
 	}
-out:
-	spin_unlock_irqrestore(&adchan->lock, flags);
 }
 
 /*
@@ -1473,34 +1511,42 @@ out:
  * errors: the transfer ends there, and they stay masked until the channel
  * starts again.
  */
-static void admac_display_handle_err(struct admac_data *ad, int channo, u32 cause)
+static void admac_display_handle_err_locked(struct admac_data *ad, int channo, u32 cause)
 {
 	struct admac_chan *adchan = &ad->channels[channo];
-	unsigned long flags;
 
-	spin_lock_irqsave(&adchan->lock, flags);
+	lockdep_assert_held(&adchan->lock);
 	if (adchan->current_tx) {
 		adchan->current_tx->error = true;
 		adchan->nperiod_acks = 0;
 		admac_stop_chan(adchan);
 	}
 	admac_modify(ad, REG_CHAN_INTMASK(ad, channo, ad->irq_index), cause, 0);
-	spin_unlock_irqrestore(&adchan->lock, flags);
-	dev_err_ratelimited(ad->dev, "ch%d error status %#x\n", channo, cause);
 }
 
 static void admac_handle_chan_int(struct admac_data *ad, int no)
 {
-	u32 cause = readl_relaxed(ad->base + REG_CHAN_INTSTATUS(ad, no, ad->irq_index));
+	struct admac_chan *adchan = &ad->channels[no];
+	unsigned long flags;
+	u32 cause, display_err = 0;
 
+	spin_lock_irqsave(&adchan->lock, flags);
+	cause = readl_relaxed(ad->base + REG_CHAN_INTSTATUS(ad, no, ad->irq_index));
 	cause &= readl_relaxed(ad->base + REG_CHAN_INTMASK(ad, no, ad->irq_index));
 
 	if (ad->display) {
-		admac_display_clear_status(ad, no);
-		if (cause & ~DISPLAY_STATUS_REPORT)
-			admac_display_handle_err(ad, no, cause & ~DISPLAY_STATUS_REPORT);
+		if (cause)
+			admac_display_clear_status(ad, no);
+		if (cause & ~DISPLAY_STATUS_REPORT) {
+			display_err = cause & ~DISPLAY_STATUS_REPORT;
+			admac_display_handle_err_locked(ad, no, display_err);
+		}
 		if (cause & DISPLAY_STATUS_REPORT)
-			admac_handle_status_desc_done(ad, no);
+			admac_handle_status_desc_done_locked(ad, no);
+		spin_unlock_irqrestore(&adchan->lock, flags);
+		if (display_err)
+			dev_err_ratelimited(ad->dev, "ch%d error status %#x\n",
+					    no, display_err);
 		return;
 	}
 
@@ -1508,12 +1554,14 @@ static void admac_handle_chan_int(struct admac_data *ad, int no)
 		if (cause & STATUS_DESC_DONE)
 			writel_relaxed(STATUS_DESC_DONE,
 				       ad->base + REG_CHAN_INTSTATUS(ad, no, ad->irq_index));
-		admac_handle_status_err(ad, no);
+		admac_handle_status_err_locked(ad, no);
+		spin_unlock_irqrestore(&adchan->lock, flags);
 		return;
 	}
 
 	if (cause & STATUS_DESC_DONE)
-		admac_handle_status_desc_done(ad, no);
+		admac_handle_status_desc_done_locked(ad, no);
+	spin_unlock_irqrestore(&adchan->lock, flags);
 }
 
 static irqreturn_t admac_interrupt(int irq, void *devid)
