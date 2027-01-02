@@ -182,7 +182,6 @@ const OOL_SIZE_SCRD: usize = 0x4000;
 
 const SKS_ALLOC: usize = 0x8000;
 const SKS_SECRET_LEN: usize = 32;
-const SKS_MAX_CAPTURE: usize = 8;
 const SKS_TIMEOUT_MS: time::Msecs = 2000;
 /// The per-try wait for the 13.5 key store.
 const SKS_TIMEOUT_13_MS: time::Msecs = 6000;
@@ -317,9 +316,16 @@ struct Abandoned {
     waited_ms: u64,
 }
 
+#[derive(Clone, Copy)]
+struct SksExpect {
+    selector: u8,
+    seq: u8,
+}
+
 struct SksProbe {
-    active: bool,
-    captured: KVec<Message>,
+    expected: Option<SksExpect>,
+    reply: Option<Message>,
+    set_aside: u32,
     abandoned: [Option<Abandoned>; SKS_MAX_ABANDONED],
     abandoned_next: usize,
 }
@@ -327,8 +333,9 @@ struct SksProbe {
 impl SksProbe {
     fn new() -> Self {
         SksProbe {
-            active: false,
-            captured: KVec::new(),
+            expected: None,
+            reply: None,
+            set_aside: 0,
             abandoned: [None; SKS_MAX_ABANDONED],
             abandoned_next: 0,
         }
