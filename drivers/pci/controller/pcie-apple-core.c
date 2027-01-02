@@ -696,10 +696,23 @@ static const struct irq_domain_ops apple_msi_domain_ops = {
 	.free	= apple_msi_domain_free,
 };
 
+/*
+ * Disabling the chained parent does not stop the IRQ core from unmasking
+ * a child on resume. A T8132 port lost during noirq restore stays down
+ * until restart and its registers may no longer be accessible. The
+ * host bridge callbacks can still run for a disconnected function.
+ */
+static bool apple_pcie_t8132_link_failed(struct apple_pcie_port *port)
+{
+	return READ_ONCE(port->link_failed) && port->pcie->t8132_sleep;
+}
+
 static void apple_port_irq_mask(struct irq_data *data)
 {
 	struct apple_pcie_port *port = irq_data_get_irq_chip_data(data);
 
+	if (apple_pcie_t8132_link_failed(port))
+		return;
 	guard(raw_spinlock_irqsave)(&port->lock);
 	apple_pcie_port_rmw_set(port, BIT(data->hwirq), PORT_INTMSK);
 }
@@ -708,6 +721,8 @@ static void apple_port_irq_unmask(struct irq_data *data)
 {
 	struct apple_pcie_port *port = irq_data_get_irq_chip_data(data);
 
+	if (apple_pcie_t8132_link_failed(port))
+		return;
 	guard(raw_spinlock_irqsave)(&port->lock);
 	apple_pcie_port_rmw_clear(port, BIT(data->hwirq), PORT_INTMSK);
 }
@@ -721,7 +736,7 @@ static void apple_port_irq_ack(struct irq_data *data)
 {
 	struct apple_pcie_port *port = irq_data_get_irq_chip_data(data);
 
-	if (!hwirq_is_intx(data->hwirq))
+	if (!hwirq_is_intx(data->hwirq) && !apple_pcie_t8132_link_failed(port))
 		apple_pcie_port_writel(port, BIT(data->hwirq), PORT_INTSTAT);
 }
 
@@ -4980,7 +4995,7 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
 	port = apple_pcie_get_port(pdev);
 	if (!port)
 		return 0;
-	if (port->sleep_clock_failed)
+	if (port->sleep_clock_failed || apple_pcie_t8132_link_failed(port))
 		return -ENODEV;
 
 	if (!pcie->hw->adopt_link && !pcie->hw->tunneled)
@@ -5094,7 +5109,8 @@ static void apple_pcie_disable_device(struct pci_host_bridge *bridge, struct pci
 	int idx;
 
 	port = apple_pcie_get_port(pdev);
-	if (!port || port->pcie->hw->adopt_link || port->sleep_clock_failed)
+	if (!port || port->pcie->hw->adopt_link || port->sleep_clock_failed ||
+	    apple_pcie_t8132_link_failed(port))
 		return;
 
 	mutex_lock(&port->pcie->lock);
@@ -5187,6 +5203,10 @@ static bool apple_pcie_t8132_port_lost(struct apple_pcie *pcie, struct pci_bus *
 				       unsigned int devfn)
 {
 	struct apple_pcie_port *port;
+
+	/* Even a probe of an empty root slot needs the shared config window. */
+	if (READ_ONCE(pcie->t8132_host_failed))
+		return true;
 
 	for (; !pci_is_root_bus(bus); bus = bus->parent) {
 		if (!bus->self)
@@ -6874,8 +6894,11 @@ static int apple_pcie_t8132_port_restore_begin(struct apple_pcie_port *port)
 		ret = gpiod_direction_input(port->sleep_clkreq);
 	if (!ret)
 		ret = apple_pcie_t8132_port_clock(port);
-	if (ret)
+	if (ret) {
+		/* Even the cleanup must leave this port alone until restart. */
+		port->sleep_clock_failed = true;
 		return ret;
+	}
 	apple_pcie_t8132_port_limits(port);
 	apple_pcie_t8132_port_routes(port);
 	/* The DART before anything behind the port can reach it. */
@@ -6893,16 +6916,17 @@ static int apple_pcie_t8132_port_restore_begin(struct apple_pcie_port *port)
 /*
  * The endpoint goes back into reset, and nothing reads the port or what's behind it any more:
  * their state didn't survive, and a port without its clocks doesn't answer. It stays so, with
- * its interrupt off, until a restart. The other ports are not affected. Skip port MMIO when
- * @touch_mmio is false (shared APCIe domain/clock raise failed).
+ * its interrupt off, until a restart. The other ports are not affected.
  */
-static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err, bool touch_mmio)
+static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(port->pcie);
+	const char *reason = "sleep";
 	struct pci_dev *rp;
 
 	gpiod_direction_output(port->sleep_perst, 1);
-	if (touch_mmio)
+	/* A failed shared raise or local clock setup precedes link training. */
+	if (!port->sleep_clock_failed)
 		apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
 	WRITE_ONCE(port->link_failed, true);
 	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
@@ -6912,9 +6936,12 @@ static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err, 
 		pci_dev_set_disconnected(rp, NULL);
 		pci_dev_put(rp);
 	}
+	if (READ_ONCE(port->pcie->t8132_host_failed))
+		reason = pm_resume_via_firmware() ? "deep APCIe raise failure" :
+						    "s2idle APCIe raise failure";
 	dev_err(port->pcie->dev,
 		"port %d: not back after %s: %d; its functions are out of reach until a restart\n",
-		port->idx, touch_mmio ? "sleep" : "s2idle APCIe raise failure", err);
+		port->idx, reason, err);
 }
 
 /*
@@ -6933,10 +6960,16 @@ static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
 
 	pcie->t8132_sleep_down = false;
 
-	if (s2idle_lowered && apple_sleep_s2idle_ans_failed()) {
-		list_for_each_entry(port, &pcie->ports, entry)
+	if (apple_sleep_apcie_raise_failed() ||
+	    (s2idle_lowered && apple_sleep_s2idle_ans_failed())) {
+		/* No port can be used again until a restart. */
+		WRITE_ONCE(pcie->t8132_host_failed, true);
+		list_for_each_entry(port, &pcie->ports, entry) {
+			/* Even a previously lost port can still have a RID slot to release. */
+			port->sleep_clock_failed = true;
 			if (!READ_ONCE(port->link_failed))
-				apple_pcie_t8132_port_failed(port, -EIO, false);
+				apple_pcie_t8132_port_failed(port, -EIO);
+		}
 		return 0;
 	}
 
@@ -6953,7 +6986,7 @@ static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
 			continue;
 		ret = apple_pcie_t8132_port_restore_begin(port);
 		if (ret) {
-			apple_pcie_t8132_port_failed(port, ret, true);
+			apple_pcie_t8132_port_failed(port, ret);
 			continue;
 		}
 		active |= BIT(port->idx);
@@ -6969,7 +7002,7 @@ static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
 		ret = gpiod_set_value(port->sleep_perst, 0);
 		if (ret) {
 			active &= ~BIT(port->idx);
-			apple_pcie_t8132_port_failed(port, ret, true);
+			apple_pcie_t8132_port_failed(port, ret);
 		}
 	}
 	if (!active)
@@ -6988,7 +7021,7 @@ static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
 					 val & PORT_LINKSTS_UP, 1000, T8132_LINK_UP_US);
 		if (ret) {
 			active &= ~BIT(port->idx);
-			apple_pcie_t8132_port_failed(port, ret, true);
+			apple_pcie_t8132_port_failed(port, ret);
 		}
 	}
 	if (!active)
