@@ -179,16 +179,21 @@ static struct sk_buff *complete_tx(u32 idx)
 	return s;
 }
 
-static struct sk_buff *complete_rx(u32 idx)
+static struct sk_buff *complete_rx_kind(u32 idx, u8 kind)
 {
 	struct sk_buff *s;
 	int acq = acquires;
 	bool was = in_completion;	/* a nested one models another CPU */
 	in_completion = true;
-	s = brcmf_msgbuf_get_rx_pktid(&ids, idx, 0, 8, NULL);
+	s = brcmf_msgbuf_get_rx_pktid(&ids, idx, 0, 8, kind, NULL);
 	in_completion = was;
-	CHECK(acquires == acq + 1);
+	CHECK(acquires >= acq + 1);
 	return s;
+}
+
+static struct sk_buff *complete_rx(u32 idx)
+{
+	return complete_rx_kind(idx, BRCMF_MSGBUF_RX_KIND_DATA);
 }
 
 static u32 filling;
@@ -423,7 +428,9 @@ int main(void)
 	/* The same for an RX slot. */
 	ids.direction = DMA_FROM_DEVICE;
 	expect_skb = NULL;
-	CHECK(brcmf_msgbuf_alloc_rx_pktid(&ids, &pool, 0, &phys, &idx) == 0);
+	CHECK(brcmf_msgbuf_alloc_rx_pktid(&ids, &pool, 0,
+					  BRCMF_MSGBUF_RX_KIND_DATA,
+					  &phys, &idx) == 0);
 	{
 		int e = errors;
 		stray_calls = 0;
@@ -459,19 +466,27 @@ int main(void)
 	}
 	CHECK(skb_frees == 1 && a.freed && !b.freed);
 
-	/* RX slots follow the same states. */
+	/* RX slots follow the same states and enforce ring kind isolation. */
 	setup();
 	ids.direction = DMA_FROM_DEVICE;
 	expect_skb = NULL;
-	CHECK(brcmf_msgbuf_alloc_rx_pktid(&ids, &pool, 2, &phys, &idx) == 0);
+	CHECK(brcmf_msgbuf_alloc_rx_pktid(&ids, &pool, 2,
+					  BRCMF_MSGBUF_RX_KIND_EVENT,
+					  &phys, &idx) == 0);
 	CHECK(slots[idx].allocated.counter == BRCMF_MSGBUF_PKTID_READY);
-	CHECK(complete_rx(idx) != NULL);
+	errors = 0;
+	CHECK(complete_rx_kind(idx, BRCMF_MSGBUF_RX_KIND_DATA) == NULL && errors == 1);
+	CHECK(complete_rx_kind(idx, BRCMF_MSGBUF_RX_KIND_IOCTL) == NULL && errors == 2);
+	CHECK(slots[idx].allocated.counter == BRCMF_MSGBUF_PKTID_READY && pool.nr_free == NBUF - 1);
+	CHECK(complete_rx_kind(idx, BRCMF_MSGBUF_RX_KIND_EVENT) != NULL);
 	CHECK(slots[idx].allocated.counter == BRCMF_MSGBUF_PKTID_FREE && pool.nr_free == NBUF);
 	ids.last_allocated_idx = idx ? idx - 1 : 3;
 	filling = idx;
 	stray_calls = 0;
 	mid_fill = stray_rx_completion;
-	CHECK(brcmf_msgbuf_alloc_rx_pktid(&ids, &pool, 2, &phys, &idx2) == 0);
+	CHECK(brcmf_msgbuf_alloc_rx_pktid(&ids, &pool, 2,
+					  BRCMF_MSGBUF_RX_KIND_DATA,
+					  &phys, &idx2) == 0);
 	CHECK(idx2 == idx && stray_calls == 1);
 	CHECK(complete_rx(idx) != NULL && pool.nr_free == NBUF);
 
@@ -523,6 +538,9 @@ def main():
     states = ''.join(re.findall(r'^#define BRCMF_MSGBUF_PKTID_\w+\s+\d+\n', source, re.M))
     if len(states.splitlines()) != 4:
         raise SystemExit('missing BRCMF_MSGBUF_PKTID_* states')
+    kinds = ''.join(re.findall(r'^#define BRCMF_MSGBUF_RX_KIND_\w+\s+\d+\n', source, re.M))
+    if len(kinds.splitlines()) != 3:
+        raise SystemExit('missing BRCMF_MSGBUF_RX_KIND_* kinds')
     structs = ''.join(struct(source, n) for n in
                       ('brcmf_msgbuf_pool', 'brcmf_msgbuf_pktid', 'brcmf_msgbuf_pktids'))
     body = ''.join(function(source, n) for n in NAMES)
@@ -534,7 +552,7 @@ def main():
             raise SystemExit(f'mutation {args.mutation} does not apply')
         body = body.replace(old, new)
     # The test reads atomic state directly; the code under test may not.
-    code = (PREFIX + states + structs.replace('atomic_t  allocated', 'atomic_t allocated')
+    code = (PREFIX + states + kinds + structs.replace('atomic_t  allocated', 'atomic_t allocated')
             + body + MAIN)
 
     def run(out):

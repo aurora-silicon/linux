@@ -365,9 +365,14 @@ struct brcmf_msgbuf {
 #define BRCMF_MSGBUF_PKTID_READY	2
 #define BRCMF_MSGBUF_PKTID_CLAIMED	3
 
+#define BRCMF_MSGBUF_RX_KIND_DATA	1
+#define BRCMF_MSGBUF_RX_KIND_EVENT	2
+#define BRCMF_MSGBUF_RX_KIND_IOCTL	3
+
 struct brcmf_msgbuf_pktid {
 	atomic_t  allocated;
 	u16 data_offset;
+	u8 rx_kind;
 	struct sk_buff *skb;
 	dma_addr_t physaddr;
 	/* the posted buffer, physaddr being its DMA address */
@@ -563,7 +568,7 @@ static void brcmf_msgbuf_buf_put(struct brcmf_msgbuf_pool *pool, u32 buf)
 static int
 brcmf_msgbuf_alloc_rx_pktid(struct brcmf_msgbuf_pktids *pktids,
 			    struct brcmf_msgbuf_pool *pool, u16 data_offset,
-			    dma_addr_t *physaddr, u32 *idx)
+			    u8 rx_kind, dma_addr_t *physaddr, u32 *idx)
 {
 	struct brcmf_msgbuf_pktid *pktid;
 	u32 buf;
@@ -581,6 +586,7 @@ brcmf_msgbuf_alloc_rx_pktid(struct brcmf_msgbuf_pktids *pktids,
 
 	pktid = &pktids->array[*idx];
 	pktid->data_offset = data_offset;
+	pktid->rx_kind = rx_kind;
 	pktid->physaddr = *physaddr;
 	pktid->skb = NULL;
 	pktid->pool = pool;
@@ -671,12 +677,13 @@ brcmf_msgbuf_unclaim_tx_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx)
  */
 static struct sk_buff *
 brcmf_msgbuf_get_rx_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx,
-			  u32 offset, u32 len, bool *taken)
+			  u32 offset, u32 len, u8 expected_kind, bool *taken)
 {
 	struct brcmf_msgbuf_pktid *pktid;
 	struct brcmf_msgbuf_pool *pool;
 	struct sk_buff *skb = NULL;
 	u32 size;
+	int state;
 
 	if (taken)
 		*taken = false;
@@ -686,10 +693,26 @@ brcmf_msgbuf_get_rx_pktid(struct brcmf_msgbuf_pktids *pktids, u32 idx,
 		return NULL;
 	}
 	pktid = &pktids->array[idx];
-	switch (atomic_cmpxchg_acquire(&pktid->allocated,
-				       BRCMF_MSGBUF_PKTID_READY,
-				       BRCMF_MSGBUF_PKTID_CLAIMED)) {
+	state = atomic_read_acquire(&pktid->allocated);
+	if (state == BRCMF_MSGBUF_PKTID_READY &&
+	    pktid->rx_kind != expected_kind) {
+		brcmf_err("packet id %d: wrong ring kind %u (expected %u)\n",
+			  idx, pktid->rx_kind, expected_kind);
+		return NULL;
+	}
+	if (state == BRCMF_MSGBUF_PKTID_READY)
+		state = atomic_cmpxchg_acquire(&pktid->allocated,
+					       BRCMF_MSGBUF_PKTID_READY,
+					       BRCMF_MSGBUF_PKTID_CLAIMED);
+	switch (state) {
 	case BRCMF_MSGBUF_PKTID_READY:
+		if (pktid->rx_kind != expected_kind) {
+			atomic_set_release(&pktid->allocated,
+					   BRCMF_MSGBUF_PKTID_READY);
+			brcmf_err("packet id %d: wrong ring kind %u (expected %u)\n",
+				  idx, pktid->rx_kind, expected_kind);
+			return NULL;
+		}
 		break;
 	case BRCMF_MSGBUF_PKTID_RESERVED:
 		brcmf_err("packet id %d: completion before the slot was posted\n",
@@ -1597,6 +1620,7 @@ brcmf_msgbuf_process_ioctl_complete(struct brcmf_msgbuf *msgbuf, void *buf)
 	struct sk_buff *skb;
 	u16 resp_len;
 	u16 trans_id;
+	bool taken;
 
 	ioctl_resp = (struct msgbuf_ioctl_resp_hdr *)buf;
 	resp_len = le16_to_cpu(ioctl_resp->resp_len);
@@ -1605,7 +1629,10 @@ brcmf_msgbuf_process_ioctl_complete(struct brcmf_msgbuf *msgbuf, void *buf)
 	/* Take the buffer back now: a waiter that timed out never will. */
 	skb = brcmf_msgbuf_get_rx_pktid(msgbuf->rx_pktids,
 					le32_to_cpu(ioctl_resp->msg.request_id),
-					0, resp_len, NULL);
+					0, resp_len, BRCMF_MSGBUF_RX_KIND_IOCTL,
+					&taken);
+	if (!taken)
+		return;
 
 	if (trans_id != READ_ONCE(msgbuf->reqid) ||
 	    brcmf_msgbuf_ctl_completed(msgbuf)) {
@@ -1734,6 +1761,7 @@ static u32 brcmf_msgbuf_rxbuf_data_post(struct brcmf_msgbuf *msgbuf, u32 count)
 		if (brcmf_msgbuf_alloc_rx_pktid(msgbuf->rx_pktids,
 						&msgbuf->rx_data_pool,
 						msgbuf->rx_metadata_offset,
+						BRCMF_MSGBUF_RX_KIND_DATA,
 						&physaddr, &pktid)) {
 			bphy_err(drvr, "No PKTID available !!\n");
 			brcmf_commonring_write_cancel(commonring, alloced - i);
@@ -1840,6 +1868,9 @@ brcmf_msgbuf_rxbuf_ctrl_post(struct brcmf_msgbuf *msgbuf, bool event_buf,
 
 		if (brcmf_msgbuf_alloc_rx_pktid(msgbuf->rx_pktids,
 						&msgbuf->rx_ctl_pool, 0,
+						event_buf ?
+						BRCMF_MSGBUF_RX_KIND_EVENT :
+						BRCMF_MSGBUF_RX_KIND_IOCTL,
 						&physaddr, &pktid)) {
 			bphy_err(drvr, "No PKTID available !!\n");
 			brcmf_commonring_write_cancel(commonring, alloced - i);
@@ -1920,6 +1951,7 @@ static void brcmf_msgbuf_process_event(struct brcmf_msgbuf *msgbuf, void *buf)
 	struct msgbuf_rx_event *event;
 	u32 idx;
 	u16 buflen;
+	bool taken;
 	struct sk_buff *skb;
 	struct brcmf_if *ifp;
 
@@ -1928,11 +1960,13 @@ static void brcmf_msgbuf_process_event(struct brcmf_msgbuf *msgbuf, void *buf)
 	buflen = le16_to_cpu(event->event_data_len);
 
 	skb = brcmf_msgbuf_get_rx_pktid(msgbuf->rx_pktids, idx,
-					msgbuf->rx_dataoffset, buflen, NULL);
-
-	if (msgbuf->cur_eventbuf)
-		msgbuf->cur_eventbuf--;
-	brcmf_msgbuf_rxbuf_event_post(msgbuf);
+					msgbuf->rx_dataoffset, buflen,
+					BRCMF_MSGBUF_RX_KIND_EVENT, &taken);
+	if (taken) {
+		if (msgbuf->cur_eventbuf)
+			msgbuf->cur_eventbuf--;
+		brcmf_msgbuf_rxbuf_event_post(msgbuf);
+	}
 
 	if (!skb)
 		return;
@@ -1976,7 +2010,8 @@ brcmf_msgbuf_process_rx_complete(struct brcmf_msgbuf *msgbuf, void *buf)
 
 	skb = brcmf_msgbuf_get_rx_pktid(msgbuf->rx_pktids, idx,
 					data_offset ?: msgbuf->rx_dataoffset,
-					buflen, &taken);
+					buflen, BRCMF_MSGBUF_RX_KIND_DATA,
+					&taken);
 	/*
 	 * After the copy, so that the refill can post this buffer again. Also
 	 * when the copy failed: the firmware no longer has the buffer.
@@ -3882,6 +3917,7 @@ static void brcmf_msgbuf_ioctl_trans_id_and_null_buf_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test,
 			brcmf_msgbuf_alloc_rx_pktid(msgbuf->rx_pktids,
 						    &msgbuf->rx_ctl_pool, 0,
+						    BRCMF_MSGBUF_RX_KIND_IOCTL,
 						    &phys, &pktid1),
 			0);
 	memcpy(brcmf_msgbuf_buf_cpu(&msgbuf->rx_ctl_pool,
@@ -3902,6 +3938,7 @@ static void brcmf_msgbuf_ioctl_trans_id_and_null_buf_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test,
 			brcmf_msgbuf_alloc_rx_pktid(msgbuf->rx_pktids,
 						    &msgbuf->rx_ctl_pool, 0,
+						    BRCMF_MSGBUF_RX_KIND_IOCTL,
 						    &phys, &pktid2),
 			0);
 	memcpy(brcmf_msgbuf_buf_cpu(&msgbuf->rx_ctl_pool,
@@ -3921,6 +3958,7 @@ static void brcmf_msgbuf_ioctl_trans_id_and_null_buf_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test,
 			brcmf_msgbuf_alloc_rx_pktid(msgbuf->rx_pktids,
 						    &msgbuf->rx_ctl_pool, 0,
+						    BRCMF_MSGBUF_RX_KIND_IOCTL,
 						    &phys, &pktid3),
 			0);
 	memcpy(brcmf_msgbuf_buf_cpu(&msgbuf->rx_ctl_pool,
@@ -3939,6 +3977,7 @@ static void brcmf_msgbuf_ioctl_trans_id_and_null_buf_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test,
 			brcmf_msgbuf_alloc_rx_pktid(msgbuf->rx_pktids,
 						    &msgbuf->rx_ctl_pool, 0,
+						    BRCMF_MSGBUF_RX_KIND_IOCTL,
 						    &phys, &pktid4),
 			0);
 	memcpy(brcmf_msgbuf_buf_cpu(&msgbuf->rx_ctl_pool,
@@ -4255,7 +4294,132 @@ brcmf_msgbuf_delete_flowring_spares_replaced_ring_test(struct kunit *test)
 	brcmf_flowring_detach(flow);
 }
 
+static void brcmf_msgbuf_rx_kind_and_untaken_ctrl_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_commonring rxpost_ring = {};
+	struct brcmf_commonring *commonrings[2] = { &env->ctrl_ring, &rxpost_ring };
+	struct msgbuf_ioctl_resp_hdr resp = {};
+	struct msgbuf_rx_event ev = {};
+	struct msgbuf_rx_complete rxc = {};
+	dma_addr_t phys = 0;
+	u32 data_id = 0, event_id = 0, ioctl_id = 0;
+	bool taken = false;
+	struct sk_buff *skb;
+
+	brcmf_commonring_config(&rxpost_ring, 0, 64, NULL);
+	msgbuf->commonrings = commonrings;
+	msgbuf->rx_pktids = brcmf_msgbuf_init_pktids(8, DMA_FROM_DEVICE);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->rx_pktids);
+	KUNIT_ASSERT_EQ(test,
+			brcmf_msgbuf_pool_init(&env->pdev->dev,
+					       &msgbuf->rx_data_pool, 4,
+					       256, DMA_FROM_DEVICE),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			brcmf_msgbuf_pool_init(&env->pdev->dev,
+					       &msgbuf->rx_ctl_pool, 4,
+					       256, DMA_FROM_DEVICE),
+			0);
+
+	KUNIT_ASSERT_EQ(test,
+			brcmf_msgbuf_alloc_rx_pktid(msgbuf->rx_pktids,
+						    &msgbuf->rx_data_pool, 0,
+						    BRCMF_MSGBUF_RX_KIND_DATA,
+						    &phys, &data_id),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			brcmf_msgbuf_alloc_rx_pktid(msgbuf->rx_pktids,
+						    &msgbuf->rx_ctl_pool, 0,
+						    BRCMF_MSGBUF_RX_KIND_EVENT,
+						    &phys, &event_id),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			brcmf_msgbuf_alloc_rx_pktid(msgbuf->rx_pktids,
+						    &msgbuf->rx_ctl_pool, 0,
+						    BRCMF_MSGBUF_RX_KIND_IOCTL,
+						    &phys, &ioctl_id),
+			0);
+
+	msgbuf->max_rxbufpost = 4;
+	msgbuf->rxbufpost = 4;
+	msgbuf->max_eventbuf = 4;
+	msgbuf->cur_eventbuf = 4;
+	msgbuf->max_ioctlrespbuf = 4;
+	msgbuf->cur_ioctlrespbuf = 4;
+	WRITE_ONCE(msgbuf->reqid, 77);
+	WRITE_ONCE(msgbuf->ctl_completed, false);
+
+	/* Cross-ring completions must leave posted buffers intact and counters untouched. */
+	rxc.msg.request_id = cpu_to_le32(event_id);
+	rxc.data_len = cpu_to_le16(64);
+	brcmf_msgbuf_process_rx_complete(msgbuf, &rxc);
+	KUNIT_EXPECT_EQ(test, msgbuf->rxbufpost, 4U);
+	KUNIT_EXPECT_EQ(test,
+			atomic_read(&msgbuf->rx_pktids->array[event_id].allocated),
+			BRCMF_MSGBUF_PKTID_READY);
+
+	ev.msg.request_id = cpu_to_le32(data_id);
+	ev.event_data_len = cpu_to_le16(64);
+	brcmf_msgbuf_process_event(msgbuf, &ev);
+	KUNIT_EXPECT_EQ(test, msgbuf->cur_eventbuf, 4U);
+	KUNIT_EXPECT_EQ(test,
+			atomic_read(&msgbuf->rx_pktids->array[data_id].allocated),
+			BRCMF_MSGBUF_PKTID_READY);
+
+	/* Invalid event request_id must not decrement cur_eventbuf or post refills. */
+	ev.msg.request_id = cpu_to_le32(999);
+	brcmf_msgbuf_process_event(msgbuf, &ev);
+	KUNIT_EXPECT_EQ(test, msgbuf->cur_eventbuf, 4U);
+	KUNIT_EXPECT_EQ(test, env->ctrl_ring.w_ptr, (u16)0);
+
+	/* Invalid or wrong-ring ioctl request_id must not wake waiter or refill. */
+	resp.trans_id = cpu_to_le16(77);
+	resp.resp_len = cpu_to_le16(16);
+	resp.msg.request_id = cpu_to_le32(999);
+	brcmf_msgbuf_process_ioctl_complete(msgbuf, &resp);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(msgbuf->ctl_completed));
+	KUNIT_EXPECT_EQ(test, msgbuf->cur_ioctlrespbuf, 4U);
+	KUNIT_EXPECT_EQ(test, env->ctrl_ring.w_ptr, (u16)0);
+
+	resp.msg.request_id = cpu_to_le32(event_id);
+	brcmf_msgbuf_process_ioctl_complete(msgbuf, &resp);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(msgbuf->ctl_completed));
+	KUNIT_EXPECT_EQ(test, msgbuf->cur_ioctlrespbuf, 4U);
+	KUNIT_EXPECT_EQ(test,
+			atomic_read(&msgbuf->rx_pktids->array[event_id].allocated),
+			BRCMF_MSGBUF_PKTID_READY);
+
+	/* Matching ring kinds still complete and release their buffers cleanly. */
+	skb = brcmf_msgbuf_get_rx_pktid(msgbuf->rx_pktids, data_id, 0, 16,
+					BRCMF_MSGBUF_RX_KIND_DATA, &taken);
+	KUNIT_EXPECT_TRUE(test, taken);
+	KUNIT_EXPECT_NOT_NULL(test, skb);
+	brcmu_pkt_buf_free_skb(skb);
+
+	skb = brcmf_msgbuf_get_rx_pktid(msgbuf->rx_pktids, event_id, 0, 16,
+					BRCMF_MSGBUF_RX_KIND_EVENT, &taken);
+	KUNIT_EXPECT_TRUE(test, taken);
+	KUNIT_EXPECT_NOT_NULL(test, skb);
+	brcmu_pkt_buf_free_skb(skb);
+
+	skb = brcmf_msgbuf_get_rx_pktid(msgbuf->rx_pktids, ioctl_id, 0, 16,
+					BRCMF_MSGBUF_RX_KIND_IOCTL, &taken);
+	KUNIT_EXPECT_TRUE(test, taken);
+	KUNIT_EXPECT_NOT_NULL(test, skb);
+	brcmu_pkt_buf_free_skb(skb);
+
+	KUNIT_EXPECT_EQ(test, msgbuf->rx_data_pool.nr_free, 4U);
+	KUNIT_EXPECT_EQ(test, msgbuf->rx_ctl_pool.nr_free, 4U);
+
+	brcmf_msgbuf_release_pktids(msgbuf);
+	brcmf_flowring_detach(msgbuf->flow);
+}
+
 static struct kunit_case brcmf_msgbuf_detach_cases[] = {
+	KUNIT_CASE(brcmf_msgbuf_rx_kind_and_untaken_ctrl_test),
 	KUNIT_CASE(brcmf_msgbuf_detach_stops_queued_txflow_before_free_test),
 	KUNIT_CASE(brcmf_msgbuf_txflow_worker_skips_when_suspended_test),
 	KUNIT_CASE(brcmf_flowring_create_full_returns_invalid_id_test),
