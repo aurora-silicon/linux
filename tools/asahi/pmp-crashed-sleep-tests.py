@@ -5,9 +5,9 @@
 A two-die SoC has one PMP per die: their registrations and sleeps are separate, a crash
 of either counts for both.
 
-The crash hook, the veto, its registration and the late suspend callback are
-extracted from pmp-export.c; the sleep driver, the firmware and the locks are
-stubs. Each mutation must fail the same checks.
+The crash hook, the veto, its registration, the late suspend callback and the last
+check are extracted from pmp-export.c; the sleep driver, the firmware and the
+locks are stubs. Each mutation must fail the same checks.
 """
 from pathlib import Path
 import subprocess
@@ -110,8 +110,13 @@ int main(void)
 	assert(apple_pmp_register(&pmp, &pmp) == 0 && notifiers == 2);
 	idled = 0;
 
+	/* Healthy at the last check too. */
+	assert(!apple_pmp_commit_check(b0) && !apple_pmp_commit_check(b1));
+
 	/* Crashed in the dark wake: the veto isn't asked again, the late callback refuses. */
 	apple_pmp_firmware_crashed();
+	/* A crash on either die refuses the final commit for both. */
+	assert(apple_pmp_commit_check(b0) == -EIO && apple_pmp_commit_check(b1) == -EIO);
 	assert(apple_pmp_suspend_late(&pmp) == -EIO && !idled && !b0->asleep);
 	assert(apple_pmp_suspend_late(&pmp1) == -EIO && !idled && !b1->asleep);
 
@@ -145,12 +150,14 @@ int main(void)
 
 MUTATIONS = {
     "crash not recorded": ("WRITE_ONCE(pmp_crashed, true)", "(void)0"),
-    "veto never given": ("return READ_ONCE(pmp_crashed)", "return false"),
-    "veto always given": ("return READ_ONCE(pmp_crashed)", "return true"),
+    "veto never given": ("return READ_ONCE(pmp_crashed);", "return false;"),
+    "veto always given": ("return READ_ONCE(pmp_crashed);", "return true;"),
     "veto not registered": ("devm_apple_sleep_deep_veto(dev, apple_pmp_vetoes_deep)", "0"),
     "a die's PMP looked up as the other's": ("pmp_bridges[i].data && pmp_bridges[i].dev == dev", "pmp_bridges[i].data"),
     "failed registration left behind": ("b->dev = NULL;", ""),
     "crash forgotten at registration": ("b->data = data;", "b->data = data; pmp_crashed = false;"),
+    "last check passes a crash": ("return READ_ONCE(pmp_crashed) ? -EIO : 0", "return 0"),
+    "last check refuses a healthy PMP": ("return READ_ONCE(pmp_crashed) ? -EIO : 0", "return -EIO"),
     "late callback doesn't check": ("if (READ_ONCE(pmp_crashed))", "if (0)"),
     "light sleep refused too": ("if (!pm_suspend_via_firmware() && !managed)\n\t\treturn 0;", ""),
     "PMP left running in the M5 Ultra's deep sleep": ("if (!pm_suspend_via_firmware() && !managed)", "if (!pm_suspend_via_firmware())"),
@@ -170,6 +177,7 @@ def main():
             function("static void apple_pmp_bridge_put(") +
             function("void apple_pmp_firmware_crashed(") +
             function("static bool apple_pmp_vetoes_deep(") +
+            function("static int apple_pmp_commit_check(") +
             function("int apple_pmp_register(") +
             function("void apple_pmp_unregister(") +
             function("static int apple_pmp_suspend_late("))

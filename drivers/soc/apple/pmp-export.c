@@ -448,6 +448,15 @@ static int apple_pmp_commit_stop_fn(void *data)
 }
 
 /*
+ * Before any coprocessor stops, interrupts off: a crash noticed since suspend_late can still
+ * refuse the sleep here.
+ */
+static int apple_pmp_commit_check(void *unused)
+{
+	return READ_ONCE(pmp_crashed) ? -EIO : 0;
+}
+
+/*
  * Whether the PMP's stop can go to the sleep's last step: the sleep driver is built and the
  * DT has a sleep controller for it (apple_pmp_commit_available() registers there).
  */
@@ -517,6 +526,7 @@ static bool apple_pmp_commit_available(struct apple_pmp_bridge *b)
 					 ret);
 		}
 	}
+	apple_sleep_coproc_set_last_check(dev, apple_pmp_commit_check);
 	b->commit_registered = true;
 
 	return true;
