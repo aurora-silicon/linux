@@ -31,7 +31,7 @@ struct apple_atcphy {
 	bool t8132_common_owned, cio_tunables, t8132_failed, mode_dirty, pipe_dirty,
 		pipe_pending;
 	bool swap_lanes, host_active, tunnel_clock_on, tunnel_ack_stale, pd_was_off, pd_state_forgotten,
-		t8132_suspended, cio_sleep_planned, pd_hold_sleep;
+		t8132_suspended, cio_sleep_planned, pd_hold_sleep, pipe_set_up;
 	unsigned int pipe_state;
 	enum atcphy_mode mode;
 	struct atcphy_cio_sleep cio_sleep;
@@ -176,6 +176,14 @@ static void atcphy_t8132_cio_config(struct apple_atcphy *p, bool keep_swap)
 	regs[ACIOPHY_LANE_MODE_T8122 / 4] = 0xdead;
 	regs[ACIOPHY_CROSSBAR_T8122 / 4] = 0xbeef;
 }
+/* The PIPE handler lost its state with the power: set up once the PHY runs again */
+static void atcphy_setup_pipehandler(struct apple_atcphy *p)
+{
+	assert(config && regs[ATCPHY_POWER_CTRL / 4] == 0x1b);
+	assert(!p->host_active && !p->cio_sleep.restored);
+	p->pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY;
+	p->pipe_set_up = true;
+}
 /* ACTUAL_FUNCTIONS */
 static struct hw hw = { .gen = ATCPHY_GENERATION_T8132 };
 static struct apple_atcphy atc;
@@ -209,6 +217,9 @@ static void reset(bool swap, unsigned int users)
 static void check_on(unsigned int users, bool swap)
 {
 	assert(atc.cio_sleep.restored && !atc.pd_was_off);
+	/* Each power cycle takes the PIPE handler down again. */
+	assert(atc.pipe_set_up);
+	atc.pipe_set_up = false;
 	assert(regs[ATCPHY_POWER_CTRL / 4] == 0x1b);
 	assert(regs[ATCPHY_MISC / 4] == (1U | (swap ? BIT(2) : 0)));
 	assert(regs[ACIOPHY_LANE_MODE_T8122 / 4] == 0x1000);

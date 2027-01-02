@@ -40,6 +40,7 @@ def main():
         'forget-clock-owners': ('atcphy->tunnel_users = s->clock_users;', 'atcphy->tunnel_users = 0;'),
         'forget-pd-restore': ('WRITE_ONCE(atcphy->pd_was_off, false);', ''),
         'forget-stale-ack': ('atcphy->tunnel_ack_stale = true;', 'atcphy->tunnel_ack_stale = false;'),
+        'forget-pipe-setup': ('atcphy_setup_pipehandler(atcphy);', ''),
         'drop-owners-after-failed-restart': ('atcphy->tunnel_users = s->clock_users;\n\t\t\tfor (unsigned int i = 0; i < 2; i++) {\n\t\t\t\tatcphy->tunnel_dpin_rate[i]',
                                              'for (unsigned int i = 0; i < 2; i++) {\n\t\t\t\tatcphy->tunnel_dpin_rate[i]'),
         'no-clock-restart-after-failed-stop': ('if (s->clock_users && atcphy_cio_restart_clocks(atcphy, s))',
