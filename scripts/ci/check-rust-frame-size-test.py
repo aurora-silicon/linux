@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""Unit tests for scripts/ci/check-rust-frame-size.py."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+
+SCRIPT = Path(__file__).resolve().with_name("check-rust-frame-size.py")
+
+
+def _load_module():
+    spec = importlib.util.spec_from_file_location("check_rust_frame_size", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+MOD = _load_module()
+
+
+def _make_fake_objdump(directory: Path, name: str, body: str) -> Path:
+    path = directory / name
+    path.write_text(f"#!{sys.executable}\n{body}\n", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+class AnalyzeFunctionTests(unittest.TestCase):
+    def test_normal_single_prologue_and_epilogue(self) -> None:
+        lines = [
+            "       0: d10103ff\tsub\tsp, sp, #0x40",
+            "       4: a9bf7bfd\tstp\tx29, x30, [sp, #-0x10]!",
+            "       8: 94000000\tbl\t0x8 <helper>",
+            "       c: a8c17bfd\tldp\tx29, x30, [sp], #0x10",
+            "      10: 910103ff\tadd\tsp, sp, #0x40",
+            "      14: d65f03c0\tret",
+        ]
+        self.assertEqual(MOD.analyze_function(lines), (80, False))
+
+    def test_shifted_immediate_and_dynamic_sp(self) -> None:
+        lines = [
+            "       0: d14007ff\tsub\tsp, sp, #0x1, lsl #12",
+            "       4: d10043ff\tsub\tsp, sp, #0x10",
+            "       8: cb2863ff\tsub\tsp, sp, x8",
+            "       c: 910043ff\tadd\tsp, sp, #0x10",
+            "      10: 914007ff\tadd\tsp, sp, #0x1, lsl #12",
+            "      14: d65f03c0\tret",
+        ]
+        self.assertEqual(MOD.analyze_function(lines), (4112, True))
+
+    def test_shrink_wrapped_early_ret_before_prologue(self) -> None:
+        lines = [
+            "       0: b5000060\tcbnz\tx0, 0xc <func+0xc>",
+            "       4: 52800000\tmov\tw0, #0x0",
+            "       8: d65f03c0\tret",
+            "       c: d10203ff\tsub\tsp, sp, #0x80",
+            "      10: a9bf7bfd\tstp\tx29, x30, [sp, #-0x10]!",
+            "      14: 94000000\tbl\t0x14 <work>",
+            "      18: a8c17bfd\tldp\tx29, x30, [sp], #0x10",
+            "      1c: 910203ff\tadd\tsp, sp, #0x80",
+            "      20: d65f03c0\tret",
+        ]
+        self.assertEqual(MOD.analyze_function(lines), (144, False))
+
+    def test_shrink_wrapped_early_ret_before_prologue_no_addrs(self) -> None:
+        lines = [
+            "\tcbnz\tx0, .Lbody",
+            "\tmov\tw0, #0",
+            "\tret",
+            "\tsub\tsp, sp, #128",
+            "\tstp\tx29, x30, [sp, #-16]!",
+            "\tbl\twork",
+            "\tldp\tx29, x30, [sp], #16",
+            "\tadd\tsp, sp, #128",
+            "\tret",
+        ]
+        self.assertEqual(MOD.analyze_function(lines), (144, False))
+
+    def test_two_independent_shrink_wrapped_paths_do_not_overcount(self) -> None:
+        lines = [
+            "       0: b4000100\tcbz\tx0, 0x20 <func+0x20>",
+            "       4: d10103ff\tsub\tsp, sp, #0x40",
+            "       8: a9bf7bfd\tstp\tx29, x30, [sp, #-0x10]!",
+            "       c: 94000000\tbl\t0xc <fast_work>",
+            "      10: a8c17bfd\tldp\tx29, x30, [sp], #0x10",
+            "      14: 910103ff\tadd\tsp, sp, #0x40",
+            "      18: d65f03c0\tret",
+            "      20: d10203ff\tsub\tsp, sp, #0x80",
+            "      24: a9bf7bfd\tstp\tx29, x30, [sp, #-0x10]!",
+            "      28: 94000000\tbl\t0x28 <slow_work>",
+            "      2c: a8c17bfd\tldp\tx29, x30, [sp], #0x10",
+            "      30: 910203ff\tadd\tsp, sp, #0x80",
+            "      34: d65f03c0\tret",
+        ]
+        self.assertEqual(MOD.analyze_function(lines), (144, False))
+
+    def test_early_epilogue_ret_then_cold_block_stack_ops(self) -> None:
+        lines = [
+            "       0: d11003ff\tsub\tsp, sp, #0x400",
+            "       4: a9bf7bfd\tstp\tx29, x30, [sp, #-0x10]!",
+            "       8: b40000a0\tcbz\tx0, 0x1c <func+0x1c>",
+            "       c: a8c17bfd\tldp\tx29, x30, [sp], #0x10",
+            "      10: 911003ff\tadd\tsp, sp, #0x400",
+            "      14: d65f03c0\tret",
+            "      18: 00000000\t.word\t0x00000000",
+            "      1c: d11803ff\tsub\tsp, sp, #0x600",
+            "      20: 94000000\tbl\t0x20 <cold_path>",
+            "      24: 911803ff\tadd\tsp, sp, #0x600",
+            "      28: a8c17bfd\tldp\tx29, x30, [sp], #0x10",
+            "      2c: 911003ff\tadd\tsp, sp, #0x400",
+            "      30: d65f03c0\tret",
+        ]
+        # 1024 + 16 (prologue) + 1536 (cold block) = 2576
+        self.assertEqual(MOD.analyze_function(lines), (2576, False))
+
+    def test_early_epilogue_ret_then_cold_block_no_addrs(self) -> None:
+        lines = [
+            "\tsub\tsp, sp, #1024",
+            "\tstp\tx29, x30, [sp, #-16]!",
+            "\tcbz\tx0, .Lcold",
+            "\tldp\tx29, x30, [sp], #16",
+            "\tadd\tsp, sp, #1024",
+            "\tret",
+            "\tsub\tsp, sp, #1536",
+            "\tbl\tcold_path",
+            "\tadd\tsp, sp, #1536",
+            "\tldp\tx29, x30, [sp], #16",
+            "\tadd\tsp, sp, #1024",
+            "\tret",
+        ]
+        self.assertEqual(MOD.analyze_function(lines), (2576, False))
+
+    def test_early_epilogue_ret_then_second_epilogue_ret(self) -> None:
+        lines = [
+            "       0: d11003ff\tsub\tsp, sp, #0x400",
+            "       4: a9bf7bfd\tstp\tx29, x30, [sp, #-0x10]!",
+            "       8: b40000a0\tcbz\tx0, 0x1c <func+0x1c>",
+            "       c: 52800020\tmov\tw0, #0x1",
+            "      10: a8c17bfd\tldp\tx29, x30, [sp], #0x10",
+            "      14: 911003ff\tadd\tsp, sp, #0x400",
+            "      18: d65f03c0\tret",
+            "      1c: 52800000\tmov\tw0, #0x0",
+            "      20: a8c17bfd\tldp\tx29, x30, [sp], #0x10",
+            "      24: 911003ff\tadd\tsp, sp, #0x400",
+            "      28: d65f03c0\tret",
+        ]
+        self.assertEqual(MOD.analyze_function(lines), (1040, False))
+
+    def test_tail_call_epilogue_and_pac_ret_preserve_cold_depth(self) -> None:
+        lines = [
+            "       0: d10403ff\tsub\tsp, sp, #0x100",
+            "       4: b40000a0\tcbz\tx0, 0x18 <func+0x18>",
+            "       8: 910403ff\tadd\tsp, sp, #0x100",
+            "       c: 14000000\tb\t0xc <tail_callee>",
+            "      18: d10203ff\tsub\tsp, sp, #0x80",
+            "      1c: 94000000\tbl\t0x1c <slow>",
+            "      20: 910203ff\tadd\tsp, sp, #0x80",
+            "      24: 910403ff\tadd\tsp, sp, #0x100",
+            "      28: d65f0bff\tretaa",
+        ]
+        self.assertEqual(MOD.analyze_function(lines), (384, False))
+
+    def test_shrink_wrapped_prologue_then_early_ret_then_cold_block(self) -> None:
+        lines = [
+            "       0: b5000060\tcbnz\tx0, 0xc <func+0xc>",
+            "       4: 52800000\tmov\tw0, #0x0",
+            "       8: d65f03c0\tret",
+            "       c: d11003ff\tsub\tsp, sp, #0x400",
+            "      10: b4000081\tcbz\tx1, 0x20 <func+0x20>",
+            "      14: 911003ff\tadd\tsp, sp, #0x400",
+            "      18: d65f03c0\tret",
+            "      20: d11803ff\tsub\tsp, sp, #0x600",
+            "      24: 94000000\tbl\t0x24 <cold>",
+            "      28: 911803ff\tadd\tsp, sp, #0x600",
+            "      2c: 911003ff\tadd\tsp, sp, #0x400",
+            "      30: d65f03c0\tret",
+        ]
+        self.assertEqual(MOD.analyze_function(lines), (2560, False))
+
+    def test_post_ret_nop_alignment_padding_and_ellipsis_preserve_target(self) -> None:
+        lines = [
+            "Disassembly of section .text:",
+            "       0: d11003ff\tsub\tsp, sp, #0x400",
+            "       4: a9bf7bfd\tstp\tx29, x30, [sp, #-0x10]!",
+            "       8: b4000100\tcbz\tx0, 0x28 <func+0x28>",
+            "       c: a8c17bfd\tldp\tx29, x30, [sp], #0x10",
+            "      10: 911003ff\tadd\tsp, sp, #0x400",
+            "      14: d65f03c0\tret",
+            "      18: d503201f\tnop",
+            "      1c: d503201f\tnop",
+            "\t...",
+            "      28: d11803ff\tsub\tsp, sp, #0x600",
+            "      2c: 94000000\tbl\t0x2c <cold_path>",
+            "      30: 911803ff\tadd\tsp, sp, #0x600",
+            "      34: a8c17bfd\tldp\tx29, x30, [sp], #0x10",
+            "      38: 911003ff\tadd\tsp, sp, #0x400",
+            "      3c: d65f03c0\tret",
+        ]
+        # 1024 + 16 (prologue) + 1536 (cold block) = 2576
+        self.assertEqual(MOD.analyze_function(lines), (2576, False))
+
+    def test_noreturn_panic_block_restores_branch_target_depth(self) -> None:
+        lines = [
+            "       0: d11003ff\tsub\tsp, sp, #0x400",
+            "       4: b40000a0\tcbz\tx0, 0x18 <func+0x18>",
+            "       8: 911003ff\tadd\tsp, sp, #0x400",
+            "       c: 94000000\tbl\t0xc <core::panicking::panic>",
+            "      18: d11803ff\tsub\tsp, sp, #0x600",
+            "      1c: 94000000\tbl\t0x1c <cold_path>",
+            "      20: 911803ff\tadd\tsp, sp, #0x600",
+            "      24: 911003ff\tadd\tsp, sp, #0x400",
+            "      28: d65f03c0\tret",
+        ]
+        self.assertEqual(MOD.analyze_function(lines), (2560, False))
+
+    def test_udf_trap_block_restores_branch_target_depth(self) -> None:
+        lines = [
+            "       0: d11003ff\tsub\tsp, sp, #0x400",
+            "       4: b40000a0\tcbz\tx0, 0x18 <func+0x18>",
+            "       8: 911003ff\tadd\tsp, sp, #0x400",
+            "       c: 00000000\tudf\t#0x0",
+            "      10: d503201f\tnop",
+            "      18: d11803ff\tsub\tsp, sp, #0x600",
+            "      1c: 911803ff\tadd\tsp, sp, #0x600",
+            "      20: 911003ff\tadd\tsp, sp, #0x400",
+            "      24: d65f03c0\tret",
+        ]
+        self.assertEqual(MOD.analyze_function(lines), (2560, False))
+
+    def test_brk_warn_on_fallthrough_preserves_cur_depth(self) -> None:
+        lines = [
+            "       0: d11003ff\tsub\tsp, sp, #0x400",
+            "       4: b4000100\tcbz\tx0, 0x24 <func+0x24>",
+            "       8: d10403ff\tsub\tsp, sp, #0x100",
+            "       c: d4210000\tbrk\t#0x800",
+            "      10: d10803ff\tsub\tsp, sp, #0x200",
+            "      14: 910803ff\tadd\tsp, sp, #0x200",
+            "      18: 910403ff\tadd\tsp, sp, #0x100",
+            "      1c: 911003ff\tadd\tsp, sp, #0x400",
+            "      20: d65f03c0\tret",
+            "      24: 911003ff\tadd\tsp, sp, #0x400",
+            "      28: d65f03c0\tret",
+        ]
+        # 1024 + 256 + 512 = 1792; brk must not reset cur_depth to entry prologue
+        self.assertEqual(MOD.analyze_function(lines), (1792, False))
+
+    def test_multiple_branches_to_same_target_use_max_depth(self) -> None:
+        lines = [
+            "       0: d10403ff\tsub\tsp, sp, #0x100",
+            "       4: b4000100\tcbz\tx0, 0x24 <func+0x24>",
+            "       8: d10403ff\tsub\tsp, sp, #0x100",
+            "       c: b40000c1\tcbz\tx1, 0x24 <func+0x24>",
+            "      10: 910803ff\tadd\tsp, sp, #0x200",
+            "      14: d65f03c0\tret",
+            "      24: d10203ff\tsub\tsp, sp, #0x80",
+            "      28: 910a03ff\tadd\tsp, sp, #0x280",
+            "      2c: d65f03c0\tret",
+        ]
+        # max(0x100, 0x200) + 0x80 = 0x280 (640)
+        self.assertEqual(MOD.analyze_function(lines), (640, False))
+
+    def test_symbol_annotations_and_comments_do_not_trigger_false_matches(self) -> None:
+        lines = [
+            "       0: d10403ff\tsub\tsp, sp, #0x100",
+            "       4: 90000000\tadrp\tx0, 0x0 <aurora::hdcp::ret::check+0x0> // ret b br",
+            "       8: d10403ff\tsub\tsp, sp, #0x100",
+            "       c: b4000100\tcbz\tx0, 0x2c <aurora::hdcp::ret::check+0x2c> // ret b br",
+            "      10: d10203ff\tsub\tsp, sp, #0x80",
+            "      14: 94000000\tbl\t0x14 <aurora::hdcp::ret::check+0xc> // ret b br",
+            "      18: d10203ff\tsub\tsp, sp, #0x80",
+            "      1c: 910c03ff\tadd\tsp, sp, #0x300",
+            "      20: d65f03c0\tret",
+            "      2c: d10103ff\tsub\tsp, sp, #0x40",
+            "      30: 910903ff\tadd\tsp, sp, #0x240",
+            "      34: d65f03c0\tret",
+        ]
+        # 0x100 + 0x100 (still in entry prologue across adrp) + 0x80 + 0x80 = 0x300 (768)
+        self.assertEqual(MOD.analyze_function(lines), (768, False))
+
+
+class StreamingAndFailureTests(unittest.TestCase):
+    def test_nonzero_objdump_exit_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake = _make_fake_objdump(
+                tmp_path,
+                "fake-objdump-fail",
+                (
+                    "import sys\n"
+                    "print('0000000000000000 <ok_fn>:')\n"
+                    "print('       0: d10043ff\\tsub\\tsp, sp, #0x10')\n"
+                    "print('       4: 910043ff\\tadd\\tsp, sp, #0x10')\n"
+                    "print('       8: d65f03c0\\tret')\n"
+                    "sys.stdout.flush()\n"
+                    "sys.stderr.write('truncated object\\n' * 8192)\n"
+                    "sys.exit(2)\n"
+                ),
+            )
+
+            with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                MOD.scan_object(str(fake), "dummy.o")
+            self.assertEqual(ctx.exception.returncode, 2)
+            self.assertIn("truncated object", ctx.exception.stderr)
+
+            res = subprocess.run(
+                [sys.executable, "-I", str(SCRIPT), "--objdump", str(fake), "dummy.o"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("exit 2", res.stderr)
+            self.assertIn("truncated object", res.stderr)
+
+    def test_cli_detects_cold_block_frame_overflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake = _make_fake_objdump(
+                tmp_path,
+                "fake-objdump-overflow",
+                (
+                    "print('0000000000000000 <big_cold>:')\n"
+                    "print('       0: d11003ff\\tsub\\tsp, sp, #0x400')\n"
+                    "print('       4: b4000080\\tcbz\\tx0, 0x14 <big_cold+0x14>')\n"
+                    "print('       8: 911003ff\\tadd\\tsp, sp, #0x400')\n"
+                    "print('       c: d65f03c0\\tret')\n"
+                    "print('      14: d11803ff\\tsub\\tsp, sp, #0x600')\n"
+                    "print('      18: 911803ff\\tadd\\tsp, sp, #0x600')\n"
+                    "print('      1c: 911003ff\\tadd\\tsp, sp, #0x400')\n"
+                    "print('      20: d65f03c0\\tret')\n"
+                ),
+            )
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(SCRIPT),
+                    "--max-bytes",
+                    "2048",
+                    "--objdump",
+                    str(fake),
+                    "dummy.o",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("2560 B", res.stdout)
+            self.assertIn("exceeds 2048 B limit: big_cold", res.stderr)
+
+    def test_streaming_large_output_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake = _make_fake_objdump(
+                tmp_path,
+                "fake-objdump-stream",
+                (
+                    "import sys\n"
+                    "out = sys.stdout.write\n"
+                    "for i in range(500):\n"
+                    "    out(f'{i * 64:016x} <fn_{i}>:\\n')\n"
+                    "    out('       0: d10103ff\\tsub\\tsp, sp, #0x40\\n')\n"
+                    "    for j in range(18):\n"
+                    "        out(f'      {4 + j * 4:x}: d503201f\\tnop\\n')\n"
+                    "    out('      50: 910103ff\\tadd\\tsp, sp, #0x40\\n')\n"
+                    "    out('      54: d65f03c0\\tret\\n')\n"
+                ),
+            )
+            frames, dynamic = MOD.scan_object(str(fake), "dummy.o")
+            self.assertEqual(len(frames), 500)
+            self.assertEqual(max(frames.values()), 64)
+            self.assertEqual(dynamic, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
