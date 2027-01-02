@@ -42,11 +42,12 @@ struct apple_sleep {
 static void dev_dbg(void *dev, const char *format, ...) {}
 
 static unsigned int sleep_ps_keep, reads, writes;
-static u32 word, next_actual;
+static u32 bank[2], next_actual, last_write;
+#define word bank[1]
 
 static void *sleep_power_reg(struct apple_sleep *s, u32 offset)
 {
-	assert(offset == s->soc->ps_macos_off.offset[0]);
+	assert(offset == sizeof(u32) && s->ps == bank);
 	return &word;
 }
 
@@ -67,6 +68,7 @@ static void writel(u32 value, void *reg)
 		return;
 
 	writes++;
+	last_write = value;
 	/* The mock completes each software request immediately. */
 	word = (value & ~(PS_FLAGS | PS_ACTUAL)) |
 		(FIELD_GET(PS_TARGET, value) << __builtin_ctz(PS_ACTUAL));
@@ -84,7 +86,7 @@ static void check(u32 initial, u32 next, bool kept, bool extra)
 		.ps_keep = &keep,
 		.nps_keep = 1,
 	};
-	struct apple_sleep s = { .soc = &soc, .spmi = &s, .wdt = &s };
+	struct apple_sleep s = { .soc = &soc, .spmi = &s, .wdt = &s, .ps = bank };
 	const u32 policy = PS_AUTO_ENABLE | PS_TARGET;
 	bool lower = initial && !kept;
 	bool undo_extra = extra && !initial && next && !kept;
@@ -107,8 +109,41 @@ static void check(u32 initial, u32 next, bool kept, bool extra)
 		assert(!writes);
 }
 
+static void check_on(u32 initial, u32 expected)
+{
+	const u32 offset = sizeof(u32);
+	const struct apple_sleep_soc soc = { .ps_macos_on = { &offset, 1 } };
+	struct apple_sleep s = { .soc = &soc, .spmi = &s, .wdt = &s, .ps = bank };
+	const u32 policy = PS_TARGET | PS_AUTO_ENABLE;
+	unsigned int before, before_reads;
+
+	reads = writes = sleep_ps_keep = 0;
+	word = initial;
+	next_actual = initial & PS_ACTUAL;
+	apple_sleep_match(&s);
+	assert(s.matched && s.ps_on_saved[0] == initial);
+	assert((word & PS_TARGET) == PS_TARGET);
+	/* The hardware's automatic state has changed since entry. */
+	word = (word & ~PS_AUTO_STATE) | BIT(24);
+	before = writes;
+	before_reads = reads;
+	apple_sleep_match_undo(&s);
+	assert(!s.matched && (word & policy) == expected);
+	if ((initial & PS_ACTUAL) == PS_ACTUAL) {
+		assert(!writes);
+	} else if (!(initial & PS_ACTUAL) && expected) {
+		assert(writes == before + 1 && reads == before_reads + 1);
+		assert(last_write == (expected | BIT(24) | (initial & BIT(16))));
+	}
+	before = writes;
+	apple_sleep_match_undo(&s);
+	assert(writes == before);
+}
+
 int main(void)
 {
+	const u32 active = PS_AUTO_ENABLE | PS_TARGET;
+
 	check(0, PS_ACTUAL, false, false);
 	check(PS_ACTUAL, 0, false, false);
 	check(4U << __builtin_ctz(PS_ACTUAL), 0, false, false);
@@ -116,6 +151,18 @@ int main(void)
 	check(PS_ACTUAL, PS_ACTUAL, false, false);
 	check(PS_ACTUAL, 0, true, false);
 	check(0, PS_ACTUAL, false, true);
+	check_on(active, active);
+	check_on(active | PS_FLAGS | PS_AUTO_STATE | BIT(16), active);
+	check_on(active | (4U << __builtin_ctz(PS_ACTUAL)), active);
+	check_on(active | PS_ACTUAL, active);
+	check_on(0, 0);
+	check_on(PS_TARGET, 0);
+	check_on(PS_AUTO_ENABLE, 0);
+	check_on(PS_AUTO_ENABLE | 4, 0);
+	check_on(active | PS_DEV_DISABLE, 0);
+	check_on(active | PS_RESET, 0);
+	check_on(active | PS_UNLATCH, 0);
+	check_on(active | PS_BUSY, 0);
 	puts("sleep match and undo passed");
 	return 0;
 }

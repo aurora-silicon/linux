@@ -7619,12 +7619,20 @@ static void apple_sleep_match_undo(struct apple_sleep *s)
 			sleep_ps_lower(s, offset);
 	}
 	for (i = soc->ps_macos_on.count - 1; i >= 0; i--) {
+		u32 offset = soc->ps_macos_on.offset[i];
 		u32 val = s->ps_on_saved[i];
+		u32 actual = FIELD_GET(PS_ACTUAL, val);
 
-		if (!FIELD_GET(PS_ACTUAL, val))
-			sleep_ps_lower(s, soc->ps_macos_on.offset[i]);
-		else if (FIELD_GET(PS_ACTUAL, val) != 0xf)
-			writel(val & ~PS_FLAGS, s->ps + soc->ps_macos_on.offset[i]);
+		/* AUTO can idle an active request. Restore it without waiting for ACTUAL. */
+		if (!actual && (val & PS_AUTO_ENABLE) && (val & PS_TARGET) == PS_TARGET &&
+		    !(val & (PS_BUSY | PS_RESET | PS_UNLATCH | PS_DEV_DISABLE))) {
+			sleep_ps_restore(sleep_power_reg(s, offset), val);
+			dev_dbg(s->dev, "wrote idle AUTO request at PS %#x\n", offset);
+		} else if (!actual) {
+			sleep_ps_lower(s, offset);
+		} else if (actual != 0xf) {
+			writel(val & ~PS_FLAGS, s->ps + offset);
+		}
 	}
 	/* What the PMU sent while the SoC slept (its wake), before the run-time mask */
 	sleep_spmi_sources(s, 1);
