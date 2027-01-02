@@ -1756,11 +1756,22 @@ static void dcp_s2r_test_restore_state(void *data)
 #endif
 }
 
-static struct dcp_s2r_test_ctx *dcp_s2r_t8103_13_5_dpms_setup(struct kunit *test,
-							      u32 *dummy_shmem)
+static int dcp_s2r_test_13_5_warm_rtkit_wake(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	dcp_s2r_test_push(ctx, DCP_S2R_TEST_WARM_RTKIT_BOOT);
+	return ctx->rtkit_wake_ret;
+}
+
+static struct dcp_s2r_test_ctx *dcp_s2r_13_5_dpms_setup_hw(struct kunit *test,
+							   const struct apple_dcp_hw_data *hw,
+							   u32 *dummy_shmem)
 {
 	struct dcp_s2r_test_saved_state *saved;
-	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8103);
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, hw);
 	struct apple_dcp *dcp = ctx->dcp;
 
 	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
@@ -1800,8 +1811,16 @@ static struct dcp_s2r_test_ctx *dcp_s2r_t8103_13_5_dpms_setup(struct kunit *test
 	kunit_activate_static_stub(test, dcp_s2r_domains_off, dcp_s2r_test_domains_off);
 	kunit_activate_static_stub(test, dcp_s2r_13_5_t8103_rtkit_wake,
 				   dcp_s2r_test_t8103_13_5_rtkit_wake);
+	kunit_activate_static_stub(test, dcp_13_5_warm_rtkit_wake,
+				   dcp_s2r_test_13_5_warm_rtkit_wake);
 	kunit_activate_static_stub(test, dcp_s2r_rtkit_crashed, dcp_s2r_test_rtkit_crashed);
 	return ctx;
+}
+
+static struct dcp_s2r_test_ctx *dcp_s2r_t8103_13_5_dpms_setup(struct kunit *test,
+							      u32 *dummy_shmem)
+{
+	return dcp_s2r_13_5_dpms_setup_hw(test, &apple_dcp_hw_t8103, dummy_shmem);
 }
 
 /*
@@ -1904,6 +1923,110 @@ static void dcp_s2r_t8103_13_5_dpms_off_on_order(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_S2R_TEST_DISP_STREAMS_ON);
 		KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_S2R_TEST_T8103_13_5_RTKIT_WAKE);
 	}
+}
+
+/*
+ * Internal T8112 panels on 13.5 firmware gate DISP0 domains and DART streams
+ * on DPMS off and wake via warm RTKit restart; external DCPExt and desktop
+ * outputs stay excluded.
+ */
+static void dcp_s2r_t8112_13_5_dpms_off_on_order(struct kunit *test)
+{
+	u32 dummy_shmem = 0;
+	struct dcp_s2r_test_ctx *ctx =
+		dcp_s2r_13_5_dpms_setup_hw(test, &apple_dcp_hw_t8112, &dummy_shmem);
+	struct apple_dcp *dcp = ctx->dcp;
+	unsigned int cycle;
+
+	KUNIT_EXPECT_TRUE(test, dcp_13_5_dpms_capable(dcp));
+
+	for (cycle = 0; cycle < 2; cycle++) {
+		ctx->nops = 0;
+		ctx->put_darts_calls = 0;
+		ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+			APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+
+		KUNIT_ASSERT_TRUE(test, dcp_dpms_power_off(dcp));
+		KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->sleep_cold_stopped));
+		KUNIT_EXPECT_EQ(test,
+				ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] &
+				APPLE_DCP_COPROC_CPU_CONTROL_RUN, 0U);
+		KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+		KUNIT_ASSERT_EQ(test, ctx->nops, 6U);
+		KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_13_5_A500);
+		KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_S2R_TEST_13_5_IDLE);
+		KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_S2R_TEST_MAILBOX_OFF);
+		KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_S2R_TEST_DISP_STREAMS_OFF);
+		KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_S2R_TEST_DCP_STREAMS_OFF);
+		KUNIT_EXPECT_EQ(test, ctx->ops[5], DCP_S2R_TEST_DOMAINS_OFF);
+		KUNIT_EXPECT_EQ(test, ctx->disp_streams, dcp_s2r_t8112.disp_streams);
+		KUNIT_EXPECT_EQ(test, ctx->dcp_streams, dcp_s2r_t8112.dcp_streams);
+
+		ctx->nops = 0;
+		ctx->put_darts_calls = 0;
+		ctx->domains_on_saw_up = true;
+
+		KUNIT_ASSERT_TRUE(test, dcp_dpms_power_on(dcp));
+		KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+		KUNIT_EXPECT_FALSE(test, ctx->domains_on_saw_up);
+		KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
+		KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+		KUNIT_ASSERT_EQ(test, ctx->nops, 4U);
+		KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_ON);
+		KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_S2R_TEST_DCP_STREAMS_ON);
+		KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_S2R_TEST_DISP_STREAMS_ON);
+		KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_S2R_TEST_WARM_RTKIT_BOOT);
+	}
+
+	/* Fixed-HDMI desktop outputs on T8112 (e.g. Mac mini) stay excluded. */
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	KUNIT_EXPECT_FALSE(test, dcp_13_5_dpms_capable(dcp));
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
+	KUNIT_EXPECT_TRUE(test, dcp_13_5_dpms_capable(dcp));
+
+	/* External T8112 DCPExt is excluded from internal panel DPMS. */
+	dcp->hw = apple_dcp_hw_t8112_dcpext;
+	KUNIT_EXPECT_FALSE(test, dcp_13_5_dpms_capable(dcp));
+}
+
+/*
+ * Warm RTKit wake failure on T8112 13.5 DPMS on must clear RUN, disable the
+ * mailbox, latch crashed and sleep_cold_stopped, and keep dpms_powered_off.
+ */
+static void dcp_s2r_t8112_13_5_dpms_wake_fail(struct kunit *test)
+{
+	u32 dummy_shmem = 0;
+	struct dcp_s2r_test_ctx *ctx =
+		dcp_s2r_13_5_dpms_setup_hw(test, &apple_dcp_hw_t8112, &dummy_shmem);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+		APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+	KUNIT_ASSERT_TRUE(test, dcp_dpms_power_off(dcp));
+
+	ctx->nops = 0;
+	ctx->put_darts_calls = 0;
+	ctx->rtkit_wake_ret = -ETIMEDOUT;
+	ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+		APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+
+	KUNIT_ASSERT_TRUE(test, dcp_dpms_power_on(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->sleep_cold_stopped));
+	KUNIT_EXPECT_EQ(test,
+			ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] &
+			APPLE_DCP_COPROC_CPU_CONTROL_RUN, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 5U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_S2R_TEST_WARM_RTKIT_BOOT);
+	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_S2R_TEST_MAILBOX_OFF);
 }
 
 /*
@@ -3035,6 +3158,8 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8103_13_5_dpms_capable),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_dpms_off_on_order),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_dpms_off_unwind),
+	KUNIT_CASE(dcp_s2r_t8112_13_5_dpms_off_on_order),
+	KUNIT_CASE(dcp_s2r_t8112_13_5_dpms_wake_fail),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_dpms_on_wake_fail),
 #ifdef CONFIG_PM_SLEEP
 	KUNIT_CASE(dcp_s2r_t8103_13_5_dpms_sleep_guards),
