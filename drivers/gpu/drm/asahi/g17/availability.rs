@@ -93,8 +93,12 @@ impl Availability {
             }
             return Ok(None);
         }
-        entry.next = state.waiters.take();
-        state.waiters = Some(entry);
+        // Append to tail for strict FIFO fairness (prevents LIFO starvation under contention).
+        let mut cur = &mut state.waiters;
+        while let Some(node) = cur {
+            cur = &mut node.next;
+        }
+        *cur = Some(entry);
         Ok(Some(Fence::from_fence(&fence)))
     }
 
@@ -110,8 +114,35 @@ impl Availability {
                 kernel::time::msecs_to_jiffies(timeout_ms) as isize,
             )
         };
-        if waited < 0 {
-            return Err(Error::from_errno(waited as i32));
+        if waited <= 0 {
+            // Unlink our own entry if still queued so an interrupted or timed-out head waiter
+            // never consumes a subsequent notify_one() wakeup. If notify_one() already popped
+            // our entry concurrently, relay the wakeup to the next waiter.
+            let mut removed = None;
+            {
+                let mut state = self.state.lock();
+                let mut cur = &mut state.waiters;
+                while let Some(node) = cur {
+                    if node.fence.raw() == fence.raw() {
+                        let mut found = cur.take().unwrap();
+                        *cur = found.next.take();
+                        removed = Some(found);
+                        break;
+                    }
+                    cur = &mut cur.as_mut().unwrap().next;
+                }
+                if state.waiters.is_none() {
+                    self.has_waiters.store(false, Ordering::Release);
+                }
+            }
+            if let Some(entry) = removed {
+                entry.fence.signal();
+            } else {
+                self.notify_one();
+            }
+            if waited < 0 {
+                return Err(Error::from_errno(waited as i32));
+            }
         }
         Ok(())
     }
@@ -120,6 +151,36 @@ impl Availability {
     /// callbacks run outside the domain lock.
     pub(crate) fn notify(&self) {
         self.advance();
+    }
+
+    /// Wakes only the oldest (FIFO head) waiter of this domain to prevent thundering herds.
+    pub(crate) fn notify_one(&self) {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if !self.observed.load(Ordering::Relaxed) && !self.has_waiters.load(Ordering::Relaxed) {
+            return;
+        }
+        self.observed.store(false, Ordering::SeqCst);
+        let _ = self.generation.fetch_add(1, Ordering::SeqCst);
+        if !self.has_waiters.load(Ordering::SeqCst) {
+            return;
+        }
+        let head = {
+            let mut state = self.state.lock();
+            let head = state.waiters.take();
+            if let Some(mut first) = head {
+                state.waiters = first.next.take();
+                if state.waiters.is_none() {
+                    self.has_waiters.store(false, Ordering::Release);
+                }
+                Some(first)
+            } else {
+                self.has_waiters.store(false, Ordering::Release);
+                None
+            }
+        };
+        if let Some(entry) = head {
+            entry.fence.signal();
+        }
     }
 
     /// [`Self::notify`] for a caller that sampled `observed` and is giving back its own claim,

@@ -180,11 +180,23 @@ pub(crate) fn total_ram_bytes() -> u64 {
     (info.totalram as u64).saturating_mul(u64::from(info.mem_unit))
 }
 
+fn sysfs_limits_for(total_ram: u64, pct: u32, client_param_pct: u32) -> Limits {
+    let client_pct = match client_param_pct {
+        c if c != 0 && (1..100).contains(&pct) => c,
+        _ => pct,
+    };
+    limits_for(total_ram, pct, client_pct)
+}
+
 /// Sets every limit, on all objects and on what idle reclaim never releases, from the percentage
 /// written through sysfs.
 #[no_mangle]
 pub extern "C" fn asahi_set_mem_limit_pct(pct: u32) {
-    let limits = limits_for(total_ram_bytes(), pct, pct);
+    let limits = sysfs_limits_for(
+        total_ram_bytes(),
+        pct,
+        crate::module_parameters::client_mem_limit_pct.value(),
+    );
     LEDGER.set_limits(limits);
     LEDGER.set_unreclaimable_limits(limits);
     pr_info!(
@@ -1002,6 +1014,23 @@ mod tests {
         // No device limit leaves the client limit alone.
         let l = limits_for(8 * GIB, 0, 25);
         assert_eq!(l, Limits { device: 0, client: 2 * GIB });
+    }
+
+    #[test]
+    fn sysfs_write_respects_disable_and_client_param() {
+        // Writing 0 or >= 100 disables both limits even when client_mem_limit_pct is set.
+        assert_eq!(sysfs_limits_for(8 * GIB, 0, 15), Limits { device: 0, client: 0 });
+        assert_eq!(sysfs_limits_for(8 * GIB, 100, 15), Limits { device: 0, client: 0 });
+        assert_eq!(sysfs_limits_for(8 * GIB, 150, 15), Limits { device: 0, client: 0 });
+        // Writing 1..=99 keeps a non-zero client_mem_limit_pct, clamped to the device limit.
+        let l = sysfs_limits_for(8 * GIB, 50, 15);
+        assert_eq!(l.device, 4 * GIB);
+        assert_eq!(l.client, 8 * GIB * 15 / 100);
+        let l = sysfs_limits_for(8 * GIB, 25, 50);
+        assert_eq!(l, Limits { device: 2 * GIB, client: 2 * GIB });
+        // Without a client module parameter, both limits follow the written percentage.
+        let l = sysfs_limits_for(8 * GIB, 50, 0);
+        assert_eq!(l, Limits { device: 4 * GIB, client: 4 * GIB });
     }
 
     #[test]
