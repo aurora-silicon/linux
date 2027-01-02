@@ -62,6 +62,7 @@ def main() -> None:
             "apple_pcie_s2r_keep_rc_setup",
             "apple_pcie_table_holds",
             "apple_pcie_s2r_restore_rc",
+            "apple_pcie_hib_radio_usable",
             "apple_pcie_hib_port_start",
         )
     ]

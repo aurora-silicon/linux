@@ -115,6 +115,9 @@ int iomfb_m4_set_ctm(struct apple_dcp *dcp, const struct drm_color_ctm *ctm,
 int iomfb_m4_sync_edr(struct apple_dcp *dcp, ktime_t *presented);
 int iomfb_m4_suspend(struct apple_dcp *dcp);
 int iomfb_m4_resume(struct apple_dcp *dcp);
+void iomfb_m4_hib_cold(struct apple_dcp *dcp);
+bool iomfb_m4_cold_pending(struct apple_dcp *dcp);
+int iomfb_m4_cold_restart(struct apple_dcp *dcp);
 void iomfb_m4_configure_backlight(struct apple_dcp *dcp);
 void iomfb_m4_quiesce(struct apple_dcp *dcp);
 void iomfb_m4_debugfs_init(struct apple_dcp *dcp, struct dentry *root);
@@ -238,6 +241,9 @@ static inline int iomfb_m4_sync_edr(struct apple_dcp *dcp, ktime_t *presented)
 }
 static inline int iomfb_m4_suspend(struct apple_dcp *dcp) { return -ENODEV; }
 static inline int iomfb_m4_resume(struct apple_dcp *dcp) { return -ENODEV; }
+static inline void iomfb_m4_hib_cold(struct apple_dcp *dcp) {}
+static inline bool iomfb_m4_cold_pending(struct apple_dcp *dcp) { return false; }
+static inline int iomfb_m4_cold_restart(struct apple_dcp *dcp) { return 0; }
 static inline void iomfb_m4_configure_backlight(struct apple_dcp *dcp) { }
 static inline void iomfb_m4_quiesce(struct apple_dcp *dcp) { }
 static inline void iomfb_m4_debugfs_init(struct apple_dcp *dcp, struct dentry *root) { }

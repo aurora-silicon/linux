@@ -233,7 +233,8 @@ void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port,
 		pipeline->tunnel_held = dcp_typec_tunnel_held(dcp);
 		pipeline->presence = dcp_hdmi_presence(dcp);
 		pipeline->services_ready = tunnel ? dcp_tb_services_ready(dcp) :
-						    !iomfb_m4_ext_failed(dcp);
+						    !iomfb_m4_ext_failed(dcp) &&
+						    !iomfb_m4_cold_pending(dcp);
 		pipeline->external = dcp->external;
 		route->core.pipeline = pipeline;
 		route->core.tunnel = route->tunnel;
@@ -887,6 +888,9 @@ static int dcp_typec_port_busy(struct apple_dcp_typec_port *port,
 
 	/* This tree reports a port without a pipeline as -ENOSPC. */
 	if (port->busy_noted || dcp_typec_port_handback(port))
+		return -ENOSPC;
+	/* After a resume from disk: t8132_ext_drm_cold() routes it. */
+	if (iomfb_m4_cold_pending(dcp))
 		return -ENOSPC;
 	port->busy_noted = true;
 	of_property_read_string(port->connector_np, "label", &label);

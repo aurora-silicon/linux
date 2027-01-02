@@ -263,6 +263,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 507 IRQ_TYPE_LEVEL_HIGH>;
+			apple,wd1-hibernation-backstop;
 		};
 
 		pinctrl_smc: pinctrl@38c820000 {

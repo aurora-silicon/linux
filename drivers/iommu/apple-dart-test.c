@@ -1519,6 +1519,49 @@ static void apple_dart_test_resume_retained(struct kunit *test)
 			dart->hw->ttbr_valid | 0x1000);
 }
 
+/* What the radio's host is told, with the test device taken for one of this driver. */
+static int apple_dart_test_radio_usable(struct apple_dart *dart)
+{
+	struct device_driver *drv = dart->dev->driver;
+	int ret;
+
+	dart->dev->driver = &apple_dart_driver.driver;
+	ret = apple_dart_radio_usable(dart->dev);
+	dart->dev->driver = drv;
+	return ret;
+}
+
+/* A hibernation keeps the radio's DART on, and takes a display DART only when it is down. */
+static void apple_dart_test_hib_freeze(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_sleeping(test);
+
+	dart->managed_sids = BIT(1) | BIT(2);
+	/* A runtime suspend, which has no sleep target either. */
+	KUNIT_EXPECT_EQ(test, apple_dart_suspend(dart->dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, dart->s2idle_kept);
+	KUNIT_EXPECT_EQ(test, apple_dart_radio_usable(NULL), -ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_dart_radio_usable(dart->dev), -ENODEV);
+	dart->hib_freeze = true;
+	KUNIT_ASSERT_EQ(test, apple_dart_suspend(dart->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_radio_usable(dart), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_radio_usable(dart), 0);
+	/* Lost with a cold boot: not taken for kept. */
+	KUNIT_ASSERT_EQ(test, apple_dart_suspend(dart->dev), 0);
+	writel(0, dart->regs + DART_TTBR(dart, 2, 0));
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), -EIO);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_radio_usable(dart), -EIO);
+
+	dart->managed_sids = 0;
+	dart->preserve_display = true;
+	KUNIT_EXPECT_EQ(test, apple_dart_suspend(dart->dev), -EBUSY);
+	WRITE_ONCE(dart->host_off, true);
+	KUNIT_EXPECT_EQ(test, apple_dart_suspend(dart->dev), 0);
+	WRITE_ONCE(dart->host_off, false);
+	dart->hib_freeze = false;
+}
+
 static void apple_dart_test_resume_lost(struct kunit *test)
 {
 	struct apple_dart *dart = apple_dart_test_sleeping(test);
@@ -2419,6 +2462,290 @@ static void apple_dart_test_host_power_tables(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, apple_dart_host_power_on(dart), 0);
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_T8110_TLB_CMD), DART_T8110_TLB_CMD_V2);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->host_off));
+}
+
+#define APPLE_DART_TEST_INHERITED	2	/* root slot of the boot loader's */
+#define APPLE_DART_TEST_OURS		5	/* root slot this kernel filled */
+#define APPLE_DART_TEST_LEAF		0x105e5b58000ULL	/* not RAM in the test VM */
+
+/*
+ * A display DART's SID0 as at a resume from disk: powered down in the image
+ * with one inherited slot and one of this kernel's, then set up again by the
+ * boot loader, which knows only its own slot.
+ */
+static struct apple_dart *apple_dart_test_cold_dart(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_host_dart(test);
+	const u32 ttbr = dart->hw->ttbr_valid | 0x4000;
+	const u64 leaf = (APPLE_DART_TEST_LEAF >> 4) | 1 | (0xfffULL << 40);
+	struct apple_dart_dcp *dcp;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dart = dart;
+	dcp->ttbr = ttbr;
+	spin_lock_init(&dcp->lock);
+	dcp->root = kunit_kzalloc(test, DCP_DART_ENTRIES * sizeof(u64), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->root);
+	for (unsigned int i = 0; i < 2; i++) {
+		unsigned int slot = i ? APPLE_DART_TEST_OURS : APPLE_DART_TEST_INHERITED;
+
+		dcp->table[slot] = kunit_kzalloc(test, DCP_DART_ENTRIES * sizeof(u64), GFP_KERNEL);
+		dcp->expected[slot] = kunit_kzalloc(test, DCP_DART_ENTRIES * sizeof(u64),
+						    GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, dcp->table[slot]);
+		KUNIT_ASSERT_NOT_NULL(test, dcp->expected[slot]);
+		dcp->entry[slot] = (0x5670000ULL + i * SZ_16K) >> 4 | 1;
+		dcp->root[slot] = dcp->entry[slot];
+		dcp->table[slot][7] = leaf;
+		dcp->expected[slot][7] = leaf;
+	}
+	set_bit(APPLE_DART_TEST_INHERITED, dcp->foreign);
+	dcp->leaf_regions[0] = DEFINE_RES_MEM(APPLE_DART_TEST_LEAF, SZ_16K);
+	dcp->nr_leaf_regions = 1;
+	dart->frontend[0] = dcp;
+
+	writel(DART_T8110_TCR_TRANSLATE_ENABLE, dart->regs + DART_TCR(dart, 0));
+	writel(ttbr, dart->regs + DART_TTBR(dart, 0, 0));
+	KUNIT_ASSERT_EQ(test, apple_dart_host_power_off(dart), 0);
+
+	/* The cold boot. */
+	dcp->root[APPLE_DART_TEST_OURS] = 0;
+	writel(BIT(0) | BIT(1), dart->regs + DART_T8110_ENABLE_STREAMS);
+	writel(0, dart->regs + DART_T8110_TLB_CMD);
+	return dart;
+}
+
+static void apple_dart_test_cold_adopt(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_cold_dart(test);
+	struct apple_dart_dcp *dcp = dart->frontend[0];
+
+	KUNIT_ASSERT_EQ(test, apple_dart_host_cold_adopt(dart), 0);
+	KUNIT_EXPECT_EQ(test, dcp->root[APPLE_DART_TEST_OURS], dcp->entry[APPLE_DART_TEST_OURS]);
+	KUNIT_EXPECT_EQ(test, dcp->root[APPLE_DART_TEST_INHERITED],
+			dcp->entry[APPLE_DART_TEST_INHERITED]);
+	KUNIT_EXPECT_NE(test, readl(dart->regs + DART_T8110_TLB_CMD), 0U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->host_off));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->commands_gated));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->failed));
+	/* Only for a DART that was powered down in the image. */
+	KUNIT_EXPECT_EQ(test, apple_dart_host_cold_adopt(dart), -EALREADY);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->failed));
+}
+
+/*
+ * Userspace runs before the adoption: its unmaps and maps change this kernel's
+ * leaf tables only, and the adoption publishes them. Without a cold boot a
+ * vacated slot is a loss as before.
+ */
+static void apple_dart_test_cold_tables(struct kunit *test)
+{
+	const u64 old = DCP_DART_ALIAS + APPLE_DART_TEST_OURS * DCP_DART_SLICE + 7 * DCP_DART_PAGE;
+	const u64 new = DCP_DART_ALIAS + 9 * DCP_DART_SLICE;
+	struct iommu_iotlb_gather gather;
+	struct apple_dart_dcp *dcp;
+	struct apple_dart *dart;
+	struct page *page;
+	size_t mapped = 0;
+
+	page = alloc_page(GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	dart = apple_dart_test_cold_dart(test);
+	dcp = dart->frontend[0];
+	WRITE_ONCE(dart->host_off_cold, true);
+	iommu_iotlb_gather_init(&gather);
+	KUNIT_EXPECT_EQ(test, apple_dart_dcp_unmap(dcp, old, DCP_DART_PAGE, 1, &gather),
+			(size_t)DCP_DART_PAGE);
+	KUNIT_EXPECT_EQ(test, dcp->table[APPLE_DART_TEST_OURS][7], 0ULL);
+	KUNIT_EXPECT_EQ(test, apple_dart_dcp_map(dcp, new, page_to_phys(page), DCP_DART_PAGE, 1,
+						 IOMMU_READ, GFP_KERNEL, &mapped), 0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)DCP_DART_PAGE);
+	/* The live root table is still the boot loader's. */
+	KUNIT_EXPECT_EQ(test, dcp->root[APPLE_DART_TEST_OURS], 0ULL);
+	KUNIT_EXPECT_EQ(test, dcp->root[9], 0ULL);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_T8110_TLB_CMD), 0U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->failed));
+
+	KUNIT_EXPECT_EQ(test, apple_dart_host_cold_adopt(dart), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->host_off_cold));
+	KUNIT_EXPECT_NE(test, dcp->root[9], 0ULL);
+	KUNIT_EXPECT_EQ(test, dcp->root[9], dcp->entry[9]);
+	KUNIT_EXPECT_EQ(test, dcp->root[APPLE_DART_TEST_OURS], dcp->entry[APPLE_DART_TEST_OURS]);
+	free_page((unsigned long)dcp->table[9]);
+	free_page((unsigned long)dcp->expected[9]);
+	__free_page(page);
+
+	dart = apple_dart_test_cold_dart(test);
+	dcp = dart->frontend[0];
+	dcp->expected[APPLE_DART_TEST_OURS][7] = 0;
+	dcp->table[APPLE_DART_TEST_OURS][7] = 0;
+	/* Refused; with no page to retain the range still counts as retired. */
+	apple_dart_dcp_unmap(dcp, old, DCP_DART_PAGE, 1, &gather);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->failed));
+}
+
+/* Anything else than the state this kernel adopted: refused, with no slot written. */
+static void apple_dart_test_cold_adopt_refused(struct kunit *test)
+{
+	static const char * const what[] = {
+		"inherited slot", "inherited leaf", "our slot taken", "new slot", "TTBR", "TCR",
+		"unprotected", "stream off", "unsafe leaf",
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(what); i++) {
+		struct apple_dart *dart = apple_dart_test_cold_dart(test);
+		struct apple_dart_dcp *dcp = dart->frontend[0];
+		u64 before;
+
+		switch (i) {
+		case 0:
+			dcp->root[APPLE_DART_TEST_INHERITED] += SZ_16K >> 4;
+			break;
+		case 1:
+			dcp->table[APPLE_DART_TEST_INHERITED][8] =
+				dcp->table[APPLE_DART_TEST_INHERITED][7];
+			break;
+		case 2:
+			dcp->root[APPLE_DART_TEST_OURS] = 0x9990001;
+			break;
+		case 3:
+			dcp->root[APPLE_DART_TEST_OURS + 1] = 0x9990001;
+			break;
+		case 4:
+			writel(dcp->ttbr + 4, dart->regs + DART_TTBR(dart, 0, 0));
+			break;
+		case 5:
+			writel(0, dart->regs + DART_TCR(dart, 0));
+			break;
+		case 6:
+			writel(0, dart->regs + DART_T8110_PROTECT);
+			break;
+		case 7:
+			writel(BIT(1), dart->regs + DART_T8110_ENABLE_STREAMS);
+			break;
+		case 8:
+			/* The same leaf as before, now over memory of this kernel. */
+			dcp->table[APPLE_DART_TEST_INHERITED][7] =
+				(virt_to_phys(dcp->root) & ~(DCP_DART_PAGE - 1)) >> 4 | 1;
+			dcp->expected[APPLE_DART_TEST_INHERITED][7] =
+				dcp->table[APPLE_DART_TEST_INHERITED][7];
+			break;
+		}
+		before = dcp->root[APPLE_DART_TEST_OURS];
+		KUNIT_EXPECT_NE_MSG(test, apple_dart_host_cold_adopt(dart), 0, "%s", what[i]);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->root[APPLE_DART_TEST_OURS], before, "%s", what[i]);
+		KUNIT_EXPECT_TRUE_MSG(test, READ_ONCE(dart->host_off), "%s", what[i]);
+		KUNIT_EXPECT_TRUE_MSG(test, READ_ONCE(dcp->failed), "%s", what[i]);
+	}
+}
+
+/*
+ * An external display DART, which its DCP powers down through the CIO owner's
+ * transaction: the same adoption, and the DART open again.
+ */
+static struct apple_dart_cio *apple_dart_test_cold_cio(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_cold_dart(test);
+	struct apple_dart_cio *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	spin_lock_init(&dart->managed_lock);
+	/* Down through its owner, not through the internal display's path. */
+	WRITE_ONCE(dart->host_off, false);
+	WRITE_ONCE(dart->host_off_cold, true);
+	s->dart = dart;
+	s->owner = dart->dev;
+	s->changed = true;
+	dart->cio = s;
+	dart->cio_active = true;
+	WRITE_ONCE(dart->sleep_closed, true);
+	WRITE_ONCE(dart->commands_gated, true);
+	return s;
+}
+
+static void apple_dart_test_cio_cold_adopt(struct kunit *test)
+{
+	struct apple_dart_cio *s = apple_dart_test_cold_cio(test);
+	struct apple_dart *dart = s->dart;
+	struct apple_dart_dcp *dcp = dart->frontend[0];
+
+	KUNIT_EXPECT_TRUE(test, apple_dart_cio_down(dart));
+	KUNIT_ASSERT_EQ(test, apple_dart_cio_cold_adopt(s), 0);
+	KUNIT_EXPECT_EQ(test, dcp->root[APPLE_DART_TEST_OURS], dcp->entry[APPLE_DART_TEST_OURS]);
+	KUNIT_EXPECT_EQ(test, dcp->root[APPLE_DART_TEST_INHERITED],
+			dcp->entry[APPLE_DART_TEST_INHERITED]);
+	KUNIT_EXPECT_NE(test, readl(dart->regs + DART_T8110_TLB_CMD), 0U);
+	KUNIT_EXPECT_TRUE(test, s->restored);
+	KUNIT_EXPECT_FALSE(test, apple_dart_cio_down(dart));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->host_off_cold));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->sleep_closed));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->commands_gated));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->failed));
+	/* Once per power-down. */
+	KUNIT_EXPECT_EQ(test, apple_dart_cio_cold_adopt(s), -EALREADY);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->failed));
+}
+
+/* Not the DART this kernel knew: no slot written, no command, and it stays closed. */
+static void apple_dart_test_cio_cold_refused(struct kunit *test)
+{
+	for (unsigned int i = 0; i < 3; i++) {
+		struct apple_dart_cio *s = apple_dart_test_cold_cio(test);
+		struct apple_dart *dart = s->dart;
+		struct apple_dart_dcp *dcp = dart->frontend[0];
+
+		if (i == 0)
+			dcp->root[APPLE_DART_TEST_INHERITED] += SZ_16K >> 4;
+		else if (i == 1)
+			writel(dcp->ttbr + 4, dart->regs + DART_TTBR(dart, 0, 0));
+		else
+			dart->frontend[0] = NULL;
+		KUNIT_EXPECT_NE_MSG(test, apple_dart_cio_cold_adopt(s), 0, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->root[APPLE_DART_TEST_OURS], 0ULL, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, readl(dart->regs + DART_T8110_TLB_CMD), 0U, "case %u", i);
+		KUNIT_EXPECT_FALSE_MSG(test, s->restored, "case %u", i);
+		KUNIT_EXPECT_TRUE_MSG(test, READ_ONCE(dart->sleep_closed), "case %u", i);
+		KUNIT_EXPECT_TRUE_MSG(test, READ_ONCE(dart->commands_gated), "case %u", i);
+		if (dart->frontend[0])
+			KUNIT_EXPECT_TRUE_MSG(test, READ_ONCE(dcp->failed), "case %u", i);
+	}
+}
+
+/* The DCP's log moves on every boot: its new place is accepted, and the old one no more. */
+static void apple_dart_test_cold_moved_region(struct kunit *test)
+{
+	const struct resource first = DEFINE_RES_MEM(0x1000f33c000ULL, 0x24000);
+	const u64 second = 0x1000eb00000ULL, third = 0x1000e000000ULL;
+	struct apple_dart_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+#define LEAF(pa) (((pa) >> 4) | 1 | (0xfffULL << 40))
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->leaf_regions[0] = DEFINE_RES_MEM(APPLE_DART_TEST_LEAF, SZ_16K);
+	dcp->leaf_regions[1] = first;
+	dcp->nr_leaf_regions = 2;
+	/* What was reserved at this kernel's start, the log's old place included. */
+	dcp->excluded_regions[0] = first;
+	dcp->excluded_regions[1] = (struct resource)DEFINE_RES_MEM(second, 0x24000);
+	dcp->nr_excluded_regions = 2;
+	KUNIT_EXPECT_TRUE(test, apple_dart_dcp_leaf_safe(dcp, LEAF(first.start)));
+	KUNIT_EXPECT_FALSE(test, apple_dart_dcp_leaf_safe(dcp, LEAF(second)));
+
+	KUNIT_EXPECT_EQ(test, apple_dart_dcp_move_leaf_region(dcp, &first, second, 0x20000),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_dart_dcp_move_leaf_region(dcp, &first, second + 0x1000,
+							      0x24000), -EINVAL);
+	KUNIT_ASSERT_EQ(test, apple_dart_dcp_move_leaf_region(dcp, &first, second, 0x24000), 0);
+	KUNIT_EXPECT_TRUE(test, apple_dart_dcp_leaf_safe(dcp, LEAF(second)));
+	KUNIT_EXPECT_TRUE(test, apple_dart_dcp_leaf_safe(dcp, LEAF(second + 0x20000)));
+	KUNIT_EXPECT_FALSE(test, apple_dart_dcp_leaf_safe(dcp, LEAF(first.start)));
+	KUNIT_EXPECT_TRUE(test, apple_dart_dcp_leaf_safe(dcp, LEAF(APPLE_DART_TEST_LEAF)));
+
+	/* A second hibernation of the same kernel. */
+	KUNIT_ASSERT_EQ(test, apple_dart_dcp_move_leaf_region(dcp, &first, third, 0x24000), 0);
+	KUNIT_EXPECT_TRUE(test, apple_dart_dcp_leaf_safe(dcp, LEAF(third)));
+	KUNIT_EXPECT_FALSE(test, apple_dart_dcp_leaf_safe(dcp, LEAF(second)));
+#undef LEAF
 }
 #endif
 
@@ -5675,6 +6002,11 @@ static void apple_dart_test_sleep_passthrough_cleanup(void *data)
 	apple_dart_sleep_passthrough_unregister(data);
 }
 
+static bool apple_dart_test_restored_cold(void)
+{
+	return true;
+}
+
 static struct apple_dart *apple_dart_test_mtp_narrowed_dart(struct kunit *test)
 {
 	struct apple_dart *dart = apple_dart_test_tunnel(test);
@@ -5802,7 +6134,26 @@ static void apple_dart_test_sleep_passthrough_balance(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_T8110_TLB_CMD), busy);
 
+	/* After a hibernation restore by another boot it does flush: here BUSY stays set. */
+	kunit_activate_static_stub(test, apple_dart_restored_cold, apple_dart_test_restored_cold);
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
+	KUNIT_EXPECT_FALSE(test, dart->reset_incomplete);
+	/* All streams. */
+	writel(0, dart->regs + DART_T8110_TLB_CMD);
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
+	kunit_deactivate_static_stub(test, apple_dart_restored_cold);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(DART_T8110_TLB_CMD_STREAM,
+					readl(dart->regs + DART_T8110_TLB_CMD)),
+			dart->num_streams - 1);
+
 	/* If pass-through state was lost across sleep, exit flags it for non-retained resume. */
+	dart->tunables = kunit_kzalloc(test, struct_size(dart->tunables, values, 1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart->tunables);
+	dart->tunables->sz = 1;
+	/* The T8132 MTP's, for its bypass filter. */
+	dart->tunables->values[0].offset = 0x300;
+	dart->tunables->values[0].mask = 0x1f31;
+	dart->tunables->values[0].value = 0x1;
 	writel(0, dart->regs + DART_T8110_TLB_CMD);
 	apple_dart_sleep_passthrough_enter_one(dart);
 	writel(0, dart->regs + DART_TCR(dart, 0));
@@ -5813,6 +6164,17 @@ static void apple_dart_test_sleep_passthrough_balance(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), tcr_4l);
 	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
 	KUNIT_EXPECT_FALSE(test, dart->sleep_passthrough_lost);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x300), 0x1U);
+
+	/* Set up by another boot's loader instead: without the tunables, as at probe. */
+	writel(0, dart->regs + 0x300);
+	writel(DART_T8110_TTBR_VALID | 0x4320U, dart->regs + DART_TTBR(dart, 0, 0));
+	kunit_activate_static_stub(test, apple_dart_restored_cold, apple_dart_test_restored_cold);
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
+	kunit_deactivate_static_stub(test, apple_dart_restored_cold);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 0, 0)),
+			DART_T8110_TTBR_VALID | 0x1234U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x300), 0U);
 
 	/* On v2.4+ (TCR bypass does not read back), TTBR(0,0) change still flags state loss. */
 	dart->version = 0x0204;
@@ -6858,6 +7220,13 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_host_power_lost),
 	KUNIT_CASE(apple_dart_test_host_power_refused),
 	KUNIT_CASE(apple_dart_test_host_power_tables),
+	KUNIT_CASE(apple_dart_test_hib_freeze),
+	KUNIT_CASE(apple_dart_test_cold_adopt),
+	KUNIT_CASE(apple_dart_test_cold_adopt_refused),
+	KUNIT_CASE(apple_dart_test_cold_tables),
+	KUNIT_CASE(apple_dart_test_cio_cold_adopt),
+	KUNIT_CASE(apple_dart_test_cio_cold_refused),
+	KUNIT_CASE(apple_dart_test_cold_moved_region),
 	KUNIT_CASE(apple_dart_test_host_power_slept_invalid_ttbr),
 	KUNIT_CASE(apple_dart_test_host_power_slept_write_back),
 	KUNIT_CASE(apple_dart_test_host_power_slept_valid_ttbr),

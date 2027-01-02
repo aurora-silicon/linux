@@ -224,7 +224,9 @@ void dcp_dark_finish(struct platform_device *pdev);
 void dcp_dark_wake_end(struct platform_device *pdev);
 int dcp_t6041_s2r_all(bool start);
 bool dcp_ext_relinks(struct apple_dcp *dcp);
+void dcp_t8132_sleep_reconnect(struct apple_dcp *dcp);
 void dcp_t6041_hib_restore(void);
+bool dcp_hibernating(void);
 int dcp_t6041_s2idle(bool start);
 
 int iomfb_start_rtkit(struct apple_dcp *dcp);

@@ -31,6 +31,7 @@ typedef int irqreturn_t;
 
 #define IRQ_HANDLED 1
 #define EINVAL 22
+#define ENODEV 19
 #define ETIMEDOUT 110
 #define __packed __attribute__((packed))
 #define __iomem
@@ -158,6 +159,7 @@ struct bcm4377_data {
 	u32 bootstage;
 	u32 rti_status;
 	bool irq_blocked;
+	u64 dma_window_base;
 	bool running;
 	bool rpm_suspended;
 	bool wake_armed;
@@ -388,6 +390,20 @@ int main(void)
 	assert(bcm4377_enqueue(&d, &ring, payload, sizeof(payload), false) == 0);
 	assert(sleep_write_cnt == 1 && sleep_writes[0] == BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
 
+	/*
+	 * 8. A high-window radio that isn't back after a sleep or hibernation is
+	 * not written to. Low-window radios are as before.
+	 */
+	d.irq_blocked = true;
+	sleep_write_cnt = doorbell_write_cnt = 0;
+	assert(bcm4377_enqueue(&d, &ring, payload, sizeof(payload), false) == 0);
+	assert(sleep_write_cnt == 1 && doorbell_write_cnt == 1);
+	d.dma_window_base = 1ULL << 40;
+	assert(bcm4377_enqueue(&d, &ring, payload, sizeof(payload), false) == -ENODEV);
+	assert(sleep_write_cnt == 1 && doorbell_write_cnt == 1);
+	d.irq_blocked = false;
+	assert(bcm4377_enqueue(&d, &ring, payload, sizeof(payload), false) == 0);
+
 	puts("PASS: bcm4377 peripheral sleep handshake, wake timeout recovery, s2idle AWAKE pin, quiesce wake, legacy fallback");
 	return 0;
 }
@@ -422,6 +438,7 @@ def main() -> None:
         "bcm4377_sleep_quiesce",
         "bcm4377_handle_sleep_state",
         "bcm4377_irq",
+        "bcm4377_radio_blocked",
         "bcm4377_enqueue",
     ]
     extracted = "\n".join(extract(src, fn) for fn in funcs)

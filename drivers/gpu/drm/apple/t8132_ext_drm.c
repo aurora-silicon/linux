@@ -54,6 +54,8 @@
 #include <drm/drm_vblank.h>
 
 #include "av.h"
+#include "dcp.h"
+#include "dcp-fabric.h"
 #include "iomfb_m4.h"
 #include "t8132_ext_drm.h"
 
@@ -1259,6 +1261,41 @@ static void t8132_ext_sleep_end(struct t8132_ext_out *out)
 }
 
 /*
+ * After a resume from disk through a cold boot: whether an output's DCP waits
+ * for a new session; with @restart, start them now, one after the other. Their
+ * outputs are still in the sleep: PM_POST_HIBERNATION comes after it.
+ *
+ * The port controllers read their ports before that, and one that was reset
+ * sets its port up anew: its display has lost its route by now and waits for a
+ * DCP. So all of them start first, then the waiting displays get a route, and
+ * last the displays are connected as after a deep sleep. The route of a DCP
+ * that failed stays parked and its type-C work off.
+ */
+bool t8132_ext_drm_cold(bool restart)
+{
+	unsigned long started = 0;
+	bool cold = false;
+	unsigned int i;
+
+	mutex_lock(&t8132_ext_reg_lock);
+	for (i = 0; i < t8132_ext_nouts; i++) {
+		struct apple_dcp *owner = t8132_ext_owner(t8132_ext_outs[i]);
+
+		if (!owner || !iomfb_m4_cold_pending(owner))
+			continue;
+		cold = true;
+		if (restart && !iomfb_m4_cold_restart(owner))
+			__set_bit(i, &started);
+	}
+	if (cold && restart)
+		dcp_typec_reorder();
+	for_each_set_bit(i, &started, t8132_ext_nouts)
+		dcp_t8132_sleep_reconnect(t8132_ext_owner(t8132_ext_outs[i]));
+	mutex_unlock(&t8132_ext_reg_lock);
+	return cold;
+}
+
+/*
  * The layer's sleep handling, for every output, called from appledrm's PM
  * notifier (apple_drm_pm_notify()). A sleep this refuses gets no
  * PM_POST_SUSPEND here, since the chain rolls back only the notifiers before
@@ -1271,7 +1308,7 @@ int t8132_ext_drm_pm_event(unsigned long event)
 	int ret = 0;
 
 	mutex_lock(&t8132_ext_reg_lock);
-	if (event == PM_SUSPEND_PREPARE) {
+	if (event == PM_SUSPEND_PREPARE || event == PM_HIBERNATION_PREPARE) {
 		for (i = 0; i < t8132_ext_nouts && !ret; i++)
 			ret = t8132_ext_sleep_prepare(t8132_ext_outs[i]);
 		for (i = 0; ret && i < t8132_ext_nouts; i++)
@@ -1283,7 +1320,7 @@ int t8132_ext_drm_pm_event(unsigned long event)
 	 * Displays released for the sleep are connected again side by side:
 	 * waited for together, against one deadline, before any replay.
 	 */
-	if (event == PM_POST_SUSPEND) {
+	if (event == PM_POST_SUSPEND || event == PM_POST_HIBERNATION) {
 		deadline = jiffies + msecs_to_jiffies(T8132_EXT_RELINK_MS);
 		for (i = 0; i < t8132_ext_nouts; i++)
 			t8132_ext_relink_wait(t8132_ext_outs[i], deadline);

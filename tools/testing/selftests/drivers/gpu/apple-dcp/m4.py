@@ -853,7 +853,7 @@ struct iomfb_m4 {
     void *ext_avserv;
     int lock,state_lock,error;
     struct { unsigned calls; } transaction;
-    bool gated,ext_stopped,ext_idle_stopped,ext_dart_down;
+    bool gated,ext_stopped,ext_idle_stopped,ext_dart_down,cold_pending;
     u64 gate_cycles;
     s64 gate_off_us,gate_on_us;
 };
@@ -861,6 +861,8 @@ static char steps[512];
 static void trace(const char *s) { strcat(steps,s); strcat(steps," "); }
 static bool tx_open=true,rx_open=true,wake_fails,late_afk_deferred,late_afk_worker,pmgr_is_off_val=true;
 static int pmgr_off_ret,pmgr_on_ret;
+static bool hibernating;
+static bool dcp_hibernating(void) { return hibernating; }
 static unsigned afk_rx_checks,late_msg_count,dart_off_fail_at,dart_off_calls,dart_on_calls[2];
 static bool dart_changed[2],dart_restored[2];
 static struct apple_dart_cio *g_darts[2];
@@ -1003,6 +1005,21 @@ int main(void)
     assert(!strcmp(steps,"A500 idle stop dart-off dart-off cpu-off cpu-on dart-on dart-on rx-discard wake run "));
     assert(!dcp.ext_stopped && !dcp.gated && !r.qualified && !dcp.error && tx_open && rx_open);
     late_afk_deferred=false;
+
+    /* The same stop for a hibernation allows the word, as a deep sleep does. */
+    steps[0]=0; afk_rx_checks=0; late_afk_deferred=true; hibernating=true;
+    r.qualified=true;
+    assert(!iomfb_m4_ext_stop(&dcp,true));
+    assert(!strcmp(steps,"A500 idle stop dart-off dart-off cpu-off "));
+    assert(dcp.ext_stopped && dcp.gated && !dcp.error);
+    late_afk_deferred=hibernating=false;
+    /* After a cold restore its firmware is the boot loader's: nothing is touched. */
+    steps[0]=0; dcp.cold_pending=true;
+    assert(iomfb_m4_ext_start(&dcp,false)==-EAGAIN);
+    assert(!steps[0] && dcp.ext_stopped && dcp.gated && !dcp.error);
+    dcp.cold_pending=false;
+    assert(!iomfb_m4_ext_start(&dcp,false));
+    assert(!dcp.ext_stopped && !dcp.gated && !dcp.error && tx_open && rx_open);
 
     /* Late runtime message unwinds via CPU-domain reset and clears stale RX queue. */
     steps[0]=0; afk_rx_checks=0; late_msg_count=2;
@@ -1169,6 +1186,272 @@ int main(void)
 '''
 
 
+def buffers(root):
+    """The buffers of an earlier session, and the count of all of them, are
+    taken under spares_lock by RTKit's worker, the AFK endpoints' and the
+    D451 callback, and nothing that can sleep runs under it."""
+    backend = (root / APPLE / 'iomfb_m4.c').read_text()
+    helpers = ('static bool dcp_m4_spare_get(', 'static bool dcp_m4_spare_put(',
+               'static void dcp_m4_spare_unget(', 'static bool dcp_m4_account(',
+               'static void dcp_m4_unaccount(')
+    users = ('static int dcp_m4_shmem_setup(', 'static void dcp_m4_shmem_destroy(',
+             'static int dcp_m4_shared_reuse(', 'static void *dcp_m4_afk_alloc(')
+    return PREFIX + r'''
+#include <stdlib.h>
+#define READ_ONCE(x) (x)
+#define SZ_16K 0x4000U
+#define SZ_16M 0x1000000U
+#define SZ_64M 0x4000000U
+#define PAGE_SHIFT 14
+#define PAGE_SIZE (1UL << PAGE_SHIFT)
+#define IS_ALIGNED(x,a) (!((x) & ((a)-1)))
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define GFP_KERNEL 0
+#define VM_MAP 0
+#define PAGE_KERNEL 0
+#define PHYS_PFN(x) ((x) >> PAGE_SHIFT)
+#define pgprot_writecombine(x) (x)
+#define dma_wmb() ((void)0)
+#define dev_info(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define __iomem
+typedef u64 dma_addr_t;
+typedef u64 phys_addr_t;
+typedef int spinlock_t;
+static int locked;
+static spinlock_t *spin_take(spinlock_t *l) { assert(!*l && !locked); *l=locked=1; return l; }
+static void spin_drop(spinlock_t **l) { assert(**l && locked); **l=locked=0; }
+#define guard(kind) guard_##kind
+#define guard_spinlock(l) \
+    spinlock_t *held __attribute__((cleanup(spin_drop),unused)) = spin_take(l)
+struct device;
+struct page { int x; };
+struct iommu_domain;
+struct dcp_m4_spare { void *cpu; u64 phys, dva, size; bool mapped; };
+struct dcp_m4_spares { int x; };
+struct apple_rtkit_shmem { size_t size; void *buffer; void *iomem; dma_addr_t iova; bool is_mapped; };
+struct iomfb_m4 {
+    struct device *dev; size_t allocated; bool cold_boot, cold_pending;
+    spinlock_t spares_lock; struct dcp_m4_spares spares;
+};
+struct apple_dcp { struct iomfb_m4 *v26_6; };
+static struct iomfb_m4 dcp;
+static char memory[SZ_16K];
+static bool have_spare, no_memory;
+static unsigned gets, puts_, ungets, allocs, failures;
+static size_t counted;
+/* The lists, which must be locked, and what sleeps, which must not be. */
+static bool dcp_m4_spares_get(struct dcp_m4_spares *s, bool rtkit, u64 size, struct dcp_m4_spare *out)
+{
+    (void)s; (void)rtkit; assert(locked); gets++;
+    if (!have_spare) return false;
+    *out = (struct dcp_m4_spare){ .cpu = memory, .phys = SZ_16K, .dva = 1ULL << 40, .size = size };
+    return true;
+}
+static bool dcp_m4_spares_put(struct dcp_m4_spares *s, const struct dcp_m4_spare *b)
+{ (void)s; (void)b; assert(locked); puts_++; return true; }
+static void dcp_m4_spares_unget(struct dcp_m4_spares *s, const struct dcp_m4_spare *b)
+{ (void)s; (void)b; assert(locked); ungets++; }
+static void *dcp_m4_dma_alloc(struct device *dev, size_t size, dma_addr_t *dva)
+{
+    (void)dev; (void)size; assert(!locked); allocs++; counted = dcp.allocated;
+    if (no_memory) return (void *)(intptr_t)-ENOMEM;
+    *dva = 1ULL << 40; return memory;
+}
+static void *ioremap_wc(u64 pa, size_t size)
+{ (void)pa; (void)size; assert(!locked); counted = dcp.allocated; return no_memory ? NULL : memory; }
+static void iounmap(void *p) { (void)p; assert(!locked); }
+static void *kcalloc(size_t n, size_t s, int gfp) { (void)gfp; assert(!locked); return calloc(n, s); }
+static void kfree(void *p) { free(p); }
+static struct page *pfn_to_page(u64 pfn) { return (struct page *)memory + pfn; }
+static void *vmap(struct page **p, unsigned n, int flags, int prot)
+{ (void)p; (void)n; (void)flags; (void)prot; assert(!locked); return no_memory ? NULL : memory; }
+static void vunmap(void *p) { (void)p; assert(!locked); }
+static struct iommu_domain *iommu_get_domain_for_dev(struct device *d) { (void)d; return NULL; }
+static u64 iommu_iova_to_phys(struct iommu_domain *d, u64 iova) { (void)d; (void)iova; return 0; }
+static int dcp_m4_dart_check(struct device *d) { (void)d; assert(!locked); return 0; }
+static int dcp_m4_dart_check_buffer(struct device *d, u64 iova, size_t size)
+{ (void)d; (void)iova; (void)size; return 0; }
+static bool dcp_m4_range(u64 base, u64 span, u64 addr, u64 size)
+{ return addr >= base && size <= span && addr - base <= span - size; }
+static bool dcp_m4_moved_oslog(struct iomfb_m4 *d, u64 pa, size_t size)
+{ (void)d; (void)pa; (void)size; return false; }
+static bool dcp_m4_reserved(struct iomfb_m4 *d, u64 pa, size_t size, bool oslog)
+{ (void)d; (void)pa; (void)size; return oslog; }
+static void dcp_m4_failed(struct iomfb_m4 *d, int error) { (void)d; assert(error); failures++; }
+''' + '\n'.join(block(backend, m) for m in helpers if m in backend) + '\n' + \
+        '\n'.join(block(backend, m) for m in users) + r'''
+int main(void)
+{
+    struct apple_dcp owner = { .v26_6 = &dcp };
+    struct apple_rtkit_shmem b = { .size = SZ_16K };
+    dma_addr_t dva;
+    u64 phys, at;
+
+    /* New buffers are counted before they are allocated, so two requests cannot both fit. */
+    assert(!dcp_m4_shmem_setup(&dcp, &b) && gets == 1 && allocs == 1);
+    assert(counted == SZ_16K && dcp.allocated == SZ_16K && b.buffer == memory);
+    /* Its session over, it becomes a spare, still counted. */
+    dcp.cold_pending = true;
+    dcp_m4_shmem_destroy(&dcp, &b);
+    assert(puts_ == 1 && dcp.allocated == SZ_16K);
+    /* The spare is handed out also at the limit: it adds nothing. */
+    have_spare = true;
+    dcp.allocated = SZ_64M;
+    b = (struct apple_rtkit_shmem){ .size = SZ_16K };
+    assert(!dcp_m4_shmem_setup(&dcp, &b) && allocs == 1 && dcp.allocated == SZ_64M);
+    assert(dcp_m4_afk_alloc(&owner, SZ_16K, &dva) == memory && allocs == 1);
+    assert(!dcp_m4_shared_reuse(&dcp, SZ_16K, &phys, &at) && !ungets);
+    no_memory = true;
+    assert(dcp_m4_shared_reuse(&dcp, SZ_16K, &phys, &at) == -ENOMEM && ungets == 1);
+    no_memory = have_spare = false;
+    /* A new one is refused there. */
+    b = (struct apple_rtkit_shmem){ .size = SZ_16K };
+    assert(dcp_m4_shmem_setup(&dcp, &b) && failures == 1 && allocs == 1);
+    assert(dcp.allocated == SZ_64M);
+    /* What was not allocated or mapped is not counted. */
+    dcp.allocated = 0;
+    no_memory = true;
+    b = (struct apple_rtkit_shmem){ .size = SZ_16K };
+    assert(dcp_m4_shmem_setup(&dcp, &b) == -ENOMEM && !dcp.allocated && !b.buffer);
+    b = (struct apple_rtkit_shmem){ .size = SZ_16K, .iova = SZ_16M };
+    assert(dcp_m4_shmem_setup(&dcp, &b) == -ENOMEM && !dcp.allocated);
+    no_memory = false;
+    b = (struct apple_rtkit_shmem){ .size = SZ_16K, .iova = SZ_16M };
+    assert(!dcp_m4_shmem_setup(&dcp, &b) && counted == SZ_16K && dcp.allocated == SZ_16K);
+    dcp_m4_shmem_destroy(&dcp, &b);
+    assert(!dcp.allocated && !locked);
+    assert(dcp_m4_afk_alloc(&owner, SZ_16K, &dva) == memory && dcp.allocated == SZ_16K);
+    puts("PASS a DCP's buffers are taken and counted under their lock, and allocated outside it");
+    return 0;
+}
+'''
+
+
+def cold_failed(root):
+    """A session restart after a hibernation that fails at any step leaves the
+    DCP failed and marked down, and later sleeps leave it alone."""
+    backend = (root / APPLE / 'iomfb_m4.c').read_text()
+    return PREFIX + r'''
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+static void note(int *dev, const char *fmt, ...) { (void)dev; (void)fmt; }
+#define dev_info note
+#define dev_err note
+#define ktime_get() 0
+#define ktime_ms_delta(a,b) ((long long)((a)-(b)))
+#define readl(p) (*(p))
+#define DCP_M4_CPU_CONTROL 0
+#define DCP_M4_CPU_RUN BIT(4)
+#define DCP_M4_EXT_IDLE_DELAY_MS 1000
+#define spin_lock_irqsave(l,f) ((void)(f))
+#define spin_unlock_irqrestore(l,f) ((void)(f))
+#define spin_lock(l) ((void)0)
+#define spin_unlock(l) ((void)0)
+#define cancel_delayed_work_sync(w) ((void)0)
+#define cancel_work_sync(w) ((void)0)
+#define atomic_inc(p) (++*(p))
+typedef long long ktime_t;
+struct dcp_m4_timing { u32 hdisplay, vdisplay; };
+struct dcp_m4_runtime {
+    struct dcp_m4_timing timing;
+    int idle, ext_async_work;
+    bool scanout_started, ext_prop_open, ext_connected;
+    u32 ext_local_calls, ext_width, ext_height, ext_cur_color;
+};
+struct iomfb_m4;
+struct apple_dcp { struct iomfb_m4 *v26_6; int hpd_mutex, afk_tx_lock; bool afk_tx_closed; };
+struct piodma { int dev; };
+struct iomfb_m4 {
+    struct apple_dcp *owner; int *dev; u32 *coproc; void *rtkit;
+    struct piodma *piodma; struct dcp_m4_runtime *runtime; void *ext_darts[2];
+    int lock, state_lock, error;
+    int gate_work, idle_cache, backlight_work, adapt_work, ext_idle_work, ext_edid_retry;
+    bool external, gated, powered_off, display_off, cold_pending, cold_boot, cold_adopting;
+    bool ext_stopped, ext_idle_stopped, ext_dptx_live, ext_dart_down;
+    unsigned ext_idle_delay_ms, ext_pm_epoch;
+};
+static int step, fail_at, rx_paused;
+static int next(void) { return ++step == fail_at ? -EIO : 0; }
+static void mutex_lock(int *m) { assert(!*m); *m = 1; }
+static void mutex_unlock(int *m) { assert(*m); *m = 0; }
+static void dcp_m4_failed(struct iomfb_m4 *d, int error)
+{ assert(error && d->cold_pending); if (!d->error) d->error = error; d->owner->afk_tx_closed = true; }
+static int apple_pmgr_ps_consumer_adopt(int *d) { (void)d; return next(); }
+static int apple_pmc_interface_consumer_on(int *d) { (void)d; return next(); }
+static int apple_dart_dcp_cold_adopt(int *d) { (void)d; return next(); }
+static int apple_dart_cio_cold_adopt(void *d) { (void)d; return next(); }
+static int apple_dart_cio_finish(void *d) { (void)d; return 0; }
+static int iomfb_m4_session_reset(struct iomfb_m4 *d, struct dcp_m4_runtime *r)
+{ (void)d; (void)r; return next(); }
+static int dcp_m4_adopt(struct iomfb_m4 *d) { assert(!d->gated); return next(); }
+static int dcp_m4_startup(struct iomfb_m4 *d, struct dcp_m4_runtime *r)
+{ (void)r; int ret = next(); if (!ret) d->cold_adopting = false; return ret; }
+static int iomfb_m4_activate_locked(struct iomfb_m4 *d) { (void)d; return next(); }
+static void dcp_m4_probe_endpoints(struct iomfb_m4 *d) { d->ext_dptx_live = !next(); }
+static void iomfb_m4_matrix_lost(struct iomfb_m4 *d) { (void)d; }
+static void iomfb_m4_external_link_gone(struct apple_dcp *o) { (void)o; }
+static void iomfb_m4_ext_retire_endpoints(struct iomfb_m4 *d) { (void)d; }
+static void dcp_m4_ext_reset_swap_state(struct dcp_m4_runtime *r) { (void)r; }
+static void iomfb_m4_ext_idle_arm_locked(struct iomfb_m4 *d, unsigned ms) { (void)d; (void)ms; }
+static void iomfb_m4_ext_afk_pause_rx(struct iomfb_m4 *d) { assert(d->lock); rx_paused = 1; }
+static void apple_rtkit_flush_rx(void *r) { (void)r; }
+static int starts;
+static int iomfb_m4_ext_start(struct iomfb_m4 *d, bool runtime)
+{ (void)runtime; starts++; d->ext_stopped = false; return d->error; }
+static int dcp_m4_set_power_state(struct iomfb_m4 *d, bool on)
+{ (void)d; (void)on; assert(!"power state"); return 0; }
+static int dcp_m4_runtime_health(struct dcp_m4_runtime *r)
+{ (void)r; assert(!"registers of a failed DCP"); return 0; }
+''' + block(backend, 'static int iomfb_m4_ext_cold_restart(') + '\n' + \
+        block(backend, 'int iomfb_m4_cold_restart(') + '\n' + \
+        block(backend, 'int iomfb_m4_resume(') + r'''
+static int run(bool external, int fail)
+{
+    static int dev; static u32 control = DCP_M4_CPU_RUN; static struct piodma piodma;
+    struct apple_dcp owner = { .afk_tx_closed = true };
+    struct dcp_m4_runtime r = { .timing = { 2560, 1664 } };
+    struct iomfb_m4 d = {
+        .owner = &owner, .dev = &dev, .coproc = &control, .piodma = &piodma, .runtime = &r,
+        .external = external, .gated = true, .display_off = !external, .cold_pending = true,
+        .ext_stopped = external,
+    };
+    int ret;
+
+    owner.v26_6 = &d;
+    step = rx_paused = starts = 0;
+    fail_at = fail;
+    ret = iomfb_m4_cold_restart(&owner);
+    assert(!d.lock && !owner.hpd_mutex && !d.cold_pending && !d.cold_adopting);
+    if (!ret) {
+        assert(!d.error && !d.gated && !d.ext_stopped && step < fail);
+        return 0;
+    }
+    assert(step == fail && d.error && d.gated && owner.afk_tx_closed);
+    assert(rx_paused == external && d.ext_stopped == external);
+    /* The next sleep's resume neither starts it nor says that it runs. */
+    assert(!iomfb_m4_resume(&owner) && !starts);
+    assert(d.gated && d.ext_stopped == external && !d.lock);
+    return ret;
+}
+
+int main(void)
+{
+    unsigned n;
+
+    for (n = 1; run(false, n); n++)
+        ;
+    assert(n == 9);
+    for (n = 1; run(true, n); n++)
+        ;
+    assert(n == 8);
+    puts("PASS a restart after a hibernation that fails at any step leaves the DCP down");
+    return 0;
+}
+'''
+
+
 def backend(root):
     """The actual present/blank and panel-matrix paths over a bounded mock transport."""
     backend = (root / APPLE / 'iomfb_m4.c').read_text()
@@ -1307,7 +1590,7 @@ struct iomfb_m4 {
     struct work_struct adapt_work;
     s64 adapt[9];
     bool adapt_active,adapt_pending;
-    bool powered_off;
+    bool powered_off,cold_pending;
     bool display_off;
     u64 display_off_cycles;
     s64 display_off_us,display_off_us_max,display_on_us,display_on_us_max;
@@ -1508,6 +1791,12 @@ int main(void)
         assert(fb.refs==1 && !dcp.active_fb && !dcp.error);
         assert(dcp.display_off && power_ons==ons_before);
         dcp.powered_off=false;
+        /* So it is after a resume from disk, until its session starts again. */
+        dcp.cold_pending=true;
+        assert(iomfb_m4_present(&owner,&fb,0x10000100000ULL,0x2000000)==-EAGAIN);
+        assert(fb.refs==1 && !dcp.active_fb && !dcp.error);
+        assert(dcp.display_off && power_ons==ons_before);
+        dcp.cold_pending=false;
         assert(!dcp_backlight_dpms(&owner,true));
         assert(deferred_kicks==kicks_before+2); /* This second kick is still deferred. */
         assert(!iomfb_m4_present(&owner,&fb,0x10000100000ULL,0x2000000));

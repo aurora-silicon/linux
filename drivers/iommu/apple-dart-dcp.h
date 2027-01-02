@@ -25,6 +25,11 @@ struct apple_dart_dcp {
 	u64 entry[DCP_DART_ENTRIES];
 	struct resource leaf_regions[64];
 	unsigned int nr_leaf_regions;
+	/*
+	 * 1 + the leaf region a resume from disk found elsewhere (0: none). Only
+	 * the DCP's log moves, and a DCP with two is refused at its adoption.
+	 */
+	unsigned int moved_leaf_region;
 	struct resource excluded_regions[128];
 	unsigned int nr_excluded_regions;
 	DECLARE_BITMAP(foreign, DCP_DART_ENTRIES);
@@ -536,6 +541,18 @@ static bool apple_dart_dcp_leaf_safe(const struct apple_dart_dcp *dcp, u64 leaf)
 	pa = dcp_dart_pte_phys(leaf);
 	if (dcp_dart_pte_check(leaf, true) || pa > U64_MAX - DCP_DART_PAGE)
 		return false;
+	/*
+	 * After a resume from disk: where this boot put the region, which
+	 * aura_hibernate_boot_region() found to be the boot loader's and in no
+	 * other reserved region. The memory map and the excluded regions below
+	 * are those of the boot the kernel was started on.
+	 */
+	if (dcp->moved_leaf_region) {
+		const struct resource *moved = &dcp->leaf_regions[dcp->moved_leaf_region - 1];
+
+		if (pa >= moved->start && pa + DCP_DART_PAGE - 1 <= moved->end)
+			return true;
+	}
 #ifdef CONFIG_ARM64
 	if (pfn_is_map_memory(PHYS_PFN(pa)))
 		return false;
@@ -553,6 +570,114 @@ static bool apple_dart_dcp_leaf_safe(const struct apple_dart_dcp *dcp, u64 leaf)
 			return false;
 	return region_intersects(pa, DCP_DART_PAGE, IORESOURCE_SYSTEM_RAM,
 				 IORES_DESC_NONE) == REGION_DISJOINT;
+}
+
+/* The DCP's log is in another place this boot: accept leaves there, not at the old one. */
+static int apple_dart_dcp_move_leaf_region(struct apple_dart_dcp *dcp, const struct resource *old,
+					   u64 phys, u64 size)
+{
+	if (!size || size != resource_size(old) || !IS_ALIGNED(phys, DCP_DART_PAGE) ||
+	    phys > U64_MAX - size)
+		return -EINVAL;
+	for (unsigned int i = 0; i < dcp->nr_leaf_regions; i++) {
+		struct resource *res = &dcp->leaf_regions[i];
+
+		/* A second resume finds it where the last one left it. */
+		if (dcp->moved_leaf_region ? i != dcp->moved_leaf_region - 1 :
+		    res->start != old->start || res->end != old->end)
+			continue;
+		res->start = phys;
+		res->end = phys + size - 1;
+		dcp->moved_leaf_region = i + 1;
+		return 0;
+	}
+	return -ENOENT;
+}
+
+/*
+ * After a resume from disk, before the inherited leaves are checked: the boot
+ * loader allocates the DCP's log (apple,dcp-os-log) anew on every boot, so the
+ * address this kernel read at its own start is stale. Only the firmware DART's
+ * stream maps it. Sleeps.
+ */
+static int apple_dart_dcp_refresh_regions(struct apple_dart_dcp *dcp)
+{
+	struct device_node *consumer;
+	int count, ret = 0;
+
+	if (dcp->sid != 23)
+		return 0;
+	consumer = of_find_node_by_path(dcp->dart->dcp_instance->dcp);
+	if (!consumer)
+		return -ENODEV;
+	count = of_property_count_u32_elems(consumer, "memory-region");
+	for (int i = 0; i < count && !ret; i++) {
+		struct device_node *node;
+		struct resource old;
+		u64 phys, size;
+
+		ret = apple_dart_dcp_region(consumer, i, &node);
+		if (ret || !node)
+			continue;
+		if (of_property_read_bool(node, "apple,dcp-os-log"))
+			ret = of_address_to_resource(node, 0, &old) ?:
+			      aura_hibernate_boot_region(consumer, i, &phys, &size) ?:
+			      apple_dart_dcp_move_leaf_region(dcp, &old, phys, size);
+		of_node_put(node);
+	}
+	of_node_put(consumer);
+	return ret;
+}
+
+/*
+ * Whether the boot that resumed this kernel from disk left the stream's tables
+ * as the one it was started on did, so that this kernel's own slots can go
+ * back in: every inherited slot names the same table with leaves as safe as at
+ * admission, and every other slot is vacant (or, if a resume was done over,
+ * holds this kernel's entry). Changes nothing. dcp->lock held.
+ */
+static int apple_dart_dcp_republish_check(struct apple_dart_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->lock);
+	for (unsigned int i = 0; i < DCP_DART_ENTRIES; i++) {
+		u64 live = READ_ONCE(dcp->root[i]);
+
+		if (!test_bit(i, dcp->foreign)) {
+			if (live && live != dcp->entry[i])
+				return -EEXIST;
+			continue;
+		}
+		if (live != dcp->entry[i] || !dcp->table[i])
+			return -ESTALE;
+		for (unsigned int j = 0; j < DCP_DART_ENTRIES; j++) {
+			u64 leaf = READ_ONCE(dcp->table[i][j]);
+
+			/* As apple_dart_dcp_import(): SID23's leaves are the firmware's. */
+			if (dcp->sid != 23 && leaf != dcp->expected[i][j])
+				return -ESTALE;
+			if (!apple_dart_dcp_leaf_safe(dcp, leaf))
+				return -EPERM;
+		}
+	}
+	return 0;
+}
+
+/* Put this kernel's slots back, after apple_dart_dcp_republish_check(). dcp->lock held. */
+static unsigned int apple_dart_dcp_republish(struct apple_dart_dcp *dcp)
+{
+	unsigned int slots = 0;
+
+	lockdep_assert_held(&dcp->lock);
+	/* The leaf tables came back with the image: visible before their slots are. */
+	dma_wmb();
+	for (unsigned int i = 0; i < DCP_DART_ENTRIES; i++) {
+		if (!dcp->entry[i] || test_bit(i, dcp->foreign))
+			continue;
+		WRITE_ONCE(dcp->root[i], dcp->entry[i]);
+		slots++;
+	}
+	dma_wmb();
+	return slots;
 }
 
 /*
@@ -1273,6 +1398,22 @@ static int apple_dart_dcp_flush(struct apple_dart_dcp *dcp)
 	return apple_dart_dcp_invalidate_tlb(&map);
 }
 
+/*
+ * Whether root slot @root still holds what this kernel left there. After a
+ * resume from disk through a cold boot the boot loader's root tables lack this
+ * kernel's slots until apple_dart_host_cold_adopt(): userspace may map and
+ * unmap before that, in the leaf tables only, which no live slot names then.
+ * dcp->lock held.
+ */
+static bool apple_dart_dcp_root_kept(struct apple_dart_dcp *dcp, unsigned int root)
+{
+	u64 live = READ_ONCE(dcp->root[root]);
+
+	lockdep_assert_held(&dcp->lock);
+	return live == dcp->entry[root] ||
+	       (!live && READ_ONCE(dcp->dart->host_off_cold) && !test_bit(root, dcp->foreign));
+}
+
 static int apple_dart_dcp_map_owned(struct apple_dart_dcp *dcp, u64 iova, phys_addr_t phys,
 				    size_t size, size_t count, int prot, gfp_t gfp,
 				    size_t *mapped, bool shared)
@@ -1345,7 +1486,7 @@ static int apple_dart_dcp_map_owned(struct apple_dart_dcp *dcp, u64 iova, phys_a
 		ret = -EPERM;
 		goto out;
 	}
-	if (dcp->failed || READ_ONCE(dcp->root[root]) != dcp->entry[root]) {
+	if (dcp->failed || !apple_dart_dcp_root_kept(dcp, root)) {
 		apple_dart_dcp_fail(dcp, "map: root %u changed: %016llx, adopted %016llx", root,
 				    READ_ONCE(dcp->root[root]), dcp->entry[root]);
 		ret = -EIO;
@@ -1354,9 +1495,13 @@ static int apple_dart_dcp_map_owned(struct apple_dart_dcp *dcp, u64 iova, phys_a
 	if (!dcp->table[root]) {
 		u64 entry = (virt_to_phys(fresh) >> 4) | 1;
 
-		/* Publish a zeroed, host-owned table; never replace a foreign entry. */
+		/*
+		 * Publish a zeroed, host-owned table; never replace a foreign entry.
+		 * Before apple_dart_host_cold_adopt() the slot waits for it.
+		 */
 		dma_wmb();
-		if (cmpxchg64(&dcp->root[root], 0, entry)) {
+		if (!READ_ONCE(dcp->dart->host_off_cold) &&
+		    cmpxchg64(&dcp->root[root], 0, entry)) {
 			apple_dart_dcp_fail(dcp, "map: root %u was taken meanwhile", root);
 			ret = -EBUSY;
 			goto out;
@@ -1500,7 +1645,7 @@ static size_t __apple_dart_dcp_unmap(struct apple_dart_dcp *dcp, u64 iova,
 			goto refuse;
 		goto out;
 	}
-	if (dcp->failed || READ_ONCE(dcp->root[root]) != dcp->entry[root])
+	if (dcp->failed || !apple_dart_dcp_root_kept(dcp, root))
 		goto refuse;
 	for (size_t i = 0; i < count; i++) {
 		if (READ_ONCE(dcp->table[root][leaf + i]) != dcp->expected[root][leaf + i]) {

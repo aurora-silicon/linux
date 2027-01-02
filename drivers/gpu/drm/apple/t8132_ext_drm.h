@@ -35,6 +35,7 @@ int t8132_ext_drm_sink_eld(struct device *dcpext, u8 *eld, size_t size);
 void t8132_ext_drm_flip_done(struct device *dcpext);
 /* System-sleep event from appledrm's PM notifier: a notifier return value. */
 int t8132_ext_drm_pm_event(unsigned long event);
+bool t8132_ext_drm_cold(bool restart);
 #else
 static inline int t8132_ext_drm_init(struct drm_device *drm) { return 0; }
 static inline void t8132_ext_drm_fini(struct drm_device *drm) { }
@@ -49,6 +50,7 @@ static inline int t8132_ext_drm_sink_eld(struct device *dcpext, u8 *eld, size_t 
 }
 static inline void t8132_ext_drm_flip_done(struct device *dcpext) { }
 static inline int t8132_ext_drm_pm_event(unsigned long event) { return NOTIFY_DONE; }
+static inline bool t8132_ext_drm_cold(bool restart) { return false; }
 #endif
 
 #endif

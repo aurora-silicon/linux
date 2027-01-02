@@ -22,6 +22,7 @@ names = (
     "apple_radio_seal",
     "apple_radio_abort",
     "apple_radio_finish",
+    "apple_pcie_radio_prepare",
     "apple_pcie_radio_suspend_noirq",
     "apple_pcie_radio_resume_noirq",
 )

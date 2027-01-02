@@ -20,6 +20,8 @@ typedef uint64_t u64;
 #define dma_wmb() ((void)0)
 /* The MMIO mock records write order synchronously. */
 #define mb() ((void)0)
+#define dev_err(dev, ...) ((void)(dev))
+#define dev_info(dev, ...) ((void)(dev))
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define FIELD_GET(mask, v) (((v) & (mask)) >> __builtin_ctz(mask))
 #define DART_PARAMS2 4
@@ -44,6 +46,15 @@ struct device {
 struct regmap {
 	u32 word;
 };
+#define EPROBE_DEFER 517
+#define GFP_KERNEL 0
+#define IS_ENABLED(option) 1
+#define ERR_PTR(err) ((void *)(intptr_t)(err))
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define dev_err_probe(dev, err, ...) ((void)(dev), (err))
+/* What the lookup of the clock-protection bank gives. */
+static struct regmap *lookup;
 struct apple_dart_hw {
 	unsigned int type, ttbr_count, enable_streams;
 };
@@ -53,6 +64,7 @@ struct apple_dart {
 	void *regs;
 	unsigned int num_streams, version, managed_sids;
 	bool sleep_closed, commands_gated;
+	struct apple_dart_sleep_state *hib_state;
 };
 struct apple_dart_sleep {
 	void *private;
@@ -127,6 +139,21 @@ static int regmap_update_bits(struct regmap *m, u32 off, u32 mask, u32 v)
 	assert(off == APPLE_PS_PROT_SLICE(28));
 	m->word = (m->word & ~mask) | (v & mask);
 	return 0;
+}
+static struct regmap *apple_dart_managed_gapf(struct apple_dart *d)
+{
+	(void)d;
+	return lookup;
+}
+/* Each allocation replaces the one before. */
+static void *devm_kzalloc(struct device *dev, size_t size, int flags)
+{
+	static u64 mem[1024];
+
+	(void)dev;
+	(void)flags;
+	assert(size <= sizeof(mem));
+	return memset(mem, 0, sizeof(mem));
 }
 static u32 apple_dart_readl(struct apple_dart *d, u32 off)
 {
@@ -249,8 +276,25 @@ static void power_off(void)
 	assert(!regs[0xc00 / 4] && gapf.word == 0x802);
 	critical = false;
 }
+/* At probe: only a lookup that can succeed later holds the DART back. */
+static void hib_init(void)
+{
+	fresh();
+	dart.hib_state = NULL;
+	lookup = ERR_PTR(-EPROBE_DEFER);
+	assert(apple_dart_managed_hib_init(&dart) == -EPROBE_DEFER);
+	assert(!dart.hib_state);
+	lookup = ERR_PTR(-ENODEV);
+	assert(!apple_dart_managed_hib_init(&dart));
+	assert(dart.hib_state && !dart.hib_state->gapf);
+	lookup = &gapf;
+	assert(!apple_dart_managed_hib_init(&dart));
+	assert(dart.hib_state->gapf == &gapf && dart.hib_state->dart == &dart);
+	dart.hib_state = NULL;
+}
 int main(void)
 {
+	hib_init();
 	fresh();
 	assert(apple_dart_sleep_power_ready(&record) == -ENODATA);
 	assert(!writes);
@@ -300,6 +344,7 @@ int main(void)
 	memset(regs, 0, sizeof(regs));
 	drop_offset = 0x1408;
 	assert(apple_dart_sleep_power_restore(&record) == -EIO);
+	assert(regs[0x4060 / 4] == 0);
 	assert(!regs[0xc00 / 4] && dart.commands_gated && dart.sleep_closed &&
 	       !record.verified);
 	fresh();
@@ -337,6 +382,37 @@ int main(void)
 	regs[4 / 4] = 0;
 	assert(apple_dart_sleep_power_off(&record) == -EIO);
 	assert(!writes);
+	/* Hibernation: set up again after another boot, from what the image holds. */
+	fresh();
+	dart.hib_state = &state;
+	assert(apple_dart_managed_hib_restore(&dart) == -ENODATA);
+	assert(!apple_dart_sleep_power_capture(&state));
+	u32 params = regs[4 / 4];
+
+	memset(regs, 0, sizeof(regs));
+	regs[4 / 4] = params;
+	assert(!apple_dart_managed_hib_restore(&dart));
+	assert(regs[0xc00 / 4] == (6 | BIT(16) | BIT(18)) && regs[0x4060 / 4] == 0);
+	assert(enabled_at > flush_at && flush_at > last_translation);
+	/* Once only: the image's record is used up. */
+	assert(apple_dart_managed_hib_restore(&dart) == -ENODATA);
+	/* Not idle: nothing is touched. */
+	fresh();
+	dart.hib_state = &state;
+	assert(!apple_dart_sleep_power_capture(&state));
+	regs[0x230 / 4] = 1;
+	writes = 0;
+	assert(apple_dart_managed_hib_restore(&dart) == -ETIMEDOUT);
+	assert(!writes);
+	/* A register that doesn't take: no stream is on, and the errors are not left masked. */
+	fresh();
+	dart.hib_state = &state;
+	assert(!apple_dart_sleep_power_capture(&state));
+	memset(regs, 0, sizeof(regs));
+	regs[4 / 4] = params;
+	drop_offset = 0x1408;
+	assert(apple_dart_managed_hib_restore(&dart) == -EIO);
+	assert(!regs[0xc00 / 4] && regs[0x4060 / 4] == 0);
 	fresh();
 	stopped_counter = true;
 	regs[0x80 / 4] = BIT(31);

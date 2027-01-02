@@ -2,6 +2,7 @@
 #ifndef APPLE_DCP_M4_MEMORY_H
 #define APPLE_DCP_M4_MEMORY_H
 
+#include <linux/array_size.h>
 #include <linux/errno.h>
 #include <linux/log2.h>
 #include <linux/string.h>
@@ -225,6 +226,141 @@ static inline int dcp_m4_memory_callback(struct dcp_m4_memory *memory,
 failed:
 	memory->failed = true;
 	return ret < 0 ? ret : -EPROTO;
+}
+
+/*
+ * The buffers of a firmware session that a cold boot ended, for the next one to
+ * ask for again: DCP DMA is never freed, and its DARTs have room for a few
+ * sessions only. @cpu is set for an RTKit buffer, @phys for a D451 one.
+ */
+struct dcp_m4_spare {
+	void *cpu;
+	u64 phys, dva, size;
+	bool mapped;	/* D201 mapped it, which stays so */
+};
+
+struct dcp_m4_spares {
+	struct dcp_m4_spare spare[DCP_M4_MEMORY_OBJECTS + 16];
+	/* The D451 buffers in use that an earlier session had mapped */
+	u64 mapped[DCP_M4_MEMORY_OBJECTS];
+	/*
+	 * External DCP: where a D451 buffer was mapped in SID0 and SID16 (0:
+	 * nowhere), by its address. These mappings stay too.
+	 */
+	struct {
+		u64 phys, dva0, dva16;
+	} ext[DCP_M4_MEMORY_OBJECTS];
+};
+
+/* Where an earlier session mapped the buffer at @phys in SID16 (@sid16) or SID0; 0: nowhere. */
+static inline u64 dcp_m4_spares_ext_dva(const struct dcp_m4_spares *spares, u64 phys, bool sid16)
+{
+	for (unsigned int i = 0; phys && i < ARRAY_SIZE(spares->ext); i++)
+		if (spares->ext[i].phys == phys)
+			return sid16 ? spares->ext[i].dva16 : spares->ext[i].dva0;
+	return 0;
+}
+
+static inline void dcp_m4_spares_ext_keep(struct dcp_m4_spares *spares,
+					  const struct dcp_m4_memory_object *object)
+{
+	if (!object->mapped0 && !object->mapped16)
+		return;
+	for (unsigned int i = 0; i < ARRAY_SIZE(spares->ext); i++) {
+		if (spares->ext[i].phys && spares->ext[i].phys != object->phys)
+			continue;
+		spares->ext[i].phys = object->phys;
+		if (object->mapped0)
+			spares->ext[i].dva0 = object->dva0;
+		if (object->mapped16)
+			spares->ext[i].dva16 = object->dva16;
+		return;
+	}
+}
+
+/* False without a free slot: the buffer then stays allocated, but unused. */
+static inline bool dcp_m4_spares_put(struct dcp_m4_spares *spares,
+				     const struct dcp_m4_spare *buffer)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(spares->spare); i++) {
+		if (!spares->spare[i].size) {
+			spares->spare[i] = *buffer;
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Whether the D451 buffer in use at @dva came mapped from an earlier session. */
+static inline bool dcp_m4_spares_mapped(const struct dcp_m4_spares *spares, u64 dva)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(spares->mapped); i++)
+		if (dva && spares->mapped[i] == dva)
+			return true;
+	return false;
+}
+
+/* Take an RTKit (@rtkit) or a D451 buffer of exactly @size. */
+static inline bool dcp_m4_spares_get(struct dcp_m4_spares *spares, bool rtkit, u64 size,
+				     struct dcp_m4_spare *out)
+{
+	for (unsigned int i = 0; size && i < ARRAY_SIZE(spares->spare); i++) {
+		struct dcp_m4_spare *spare = &spares->spare[i];
+		unsigned int slot = 0;
+
+		if (spare->size != size || !!spare->cpu != rtkit)
+			continue;
+		if (spare->mapped) {
+			while (slot < ARRAY_SIZE(spares->mapped) && spares->mapped[slot])
+				slot++;
+			if (slot == ARRAY_SIZE(spares->mapped))
+				return false;
+			spares->mapped[slot] = spare->dva;
+		}
+		*out = *spare;
+		*spare = (struct dcp_m4_spare) {};
+		return true;
+	}
+	return false;
+}
+
+/* Put back a buffer that dcp_m4_spares_get() gave and nobody used. */
+static inline void dcp_m4_spares_unget(struct dcp_m4_spares *spares,
+				       const struct dcp_m4_spare *buffer)
+{
+	for (unsigned int i = 0; buffer->mapped && i < ARRAY_SIZE(spares->mapped); i++) {
+		if (spares->mapped[i] == buffer->dva) {
+			spares->mapped[i] = 0;
+			break;
+		}
+	}
+	/* Its own slot is free. */
+	dcp_m4_spares_put(spares, buffer);
+}
+
+/*
+ * The session that owned @memory is over: its objects become spares, retired
+ * ones too, and @memory is as new. The number of objects without a free slot.
+ */
+static inline unsigned int dcp_m4_spares_retire(struct dcp_m4_spares *spares,
+						struct dcp_m4_memory *memory)
+{
+	unsigned int lost = 0;
+
+	for (unsigned int i = 0; i < memory->count; i++) {
+		const struct dcp_m4_memory_object *object = &memory->object[i];
+
+		dcp_m4_spares_ext_keep(spares, object);
+		lost += !dcp_m4_spares_put(spares, &(struct dcp_m4_spare) {
+			.phys = object->phys, .dva = object->dva, .size = object->size,
+			.mapped = object->mapped || dcp_m4_spares_mapped(spares, object->dva) });
+	}
+	memset(spares->mapped, 0, sizeof(spares->mapped));
+	memset(memory->object, 0, sizeof(memory->object));
+	memory->count = 0;
+	memory->bytes = 0;
+	memory->failed = false;
+	return lost;
 }
 
 #endif

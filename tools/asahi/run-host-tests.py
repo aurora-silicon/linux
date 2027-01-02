@@ -909,7 +909,11 @@ ASAHI_TESTS = {
                                    'unlocked-recovery-reset', 'resume-mmio-guard',
                                    'rom-present-guard', 's2idle-window-reset',
                                    'high-window-rom-boot', 'high-window-live-keep',
-                                   'high-window-rom-irq-guard', 'unquiesce-pending',
+                                   'hibernation-rebind', 'hibernation-unknown',
+                                   'high-window-rom-irq-guard',
+                                   'hibernation-live-firmware', 'sleep-live-firmware',
+                                   'blocked-suspend', 'blocked-resume',
+                                   'unquiesce-pending',
                                    'deep-sleep-msi-wake'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'bcm4377-suspend-notifier-tests.py': [([], PASS)]
@@ -1786,6 +1790,9 @@ ASAHI_TESTS = {
                                    'noirq-rc-stopped-keep-hib-saved',
                                    'skip-save-port-cfg',
                                    'resume-port-up-noirq',
+                                   'keep-port-without-bridge',
+                                   'keep-function-without-config',
+                                   'failed-port-irq-on',
                                    'irq-on-for-dead-port',
                                    'irq-on-after-refusal'), []),
     'pcie-apple-storm-guard-tests.py': [([], PASS)]
@@ -1793,7 +1800,8 @@ ASAHI_TESTS = {
     'pcie-apple-phased-resume-tests.py': [([], PASS)]
         + mutations('--mutation', ('unmask-before-link-up', 'skip-link-up-ack'), []),
     'pcie-apple-pwren-link-tests.py': [([], PASS)]
-        + mutations('--mutation', ('drop-boot-trained-gpios',
+        + mutations('--mutation', ('cold-radio-config-open',
+                                   'drop-boot-trained-gpios',
                                    'wrong-reset-direction',
                                    'drop-aux-phased-guard',
                                    'drop-asis-enoent',

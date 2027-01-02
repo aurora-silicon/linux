@@ -67,6 +67,11 @@ int apple_dart_dcp_dispext_state(struct device_node *consumer);
 int apple_dart_dcp_power_check(struct device *dev);
 int apple_dart_dcp_power_off(struct device *dev);
 int apple_dart_dcp_power_on(struct device *dev);
+/*
+ * Instead of the power-on when the kernel was resumed from disk by a cold boot:
+ * the boot loader's new tables checked and this kernel's slots put back.
+ */
+int apple_dart_dcp_cold_adopt(struct device *dev);
 
 /*
  * Remappable host windows in SID0 of an external display DART: one or two
@@ -89,6 +94,7 @@ static inline int apple_dart_dcp_check(struct device *dev) { return -EOPNOTSUPP;
 static inline int apple_dart_dcp_power_check(struct device *dev) { return -EOPNOTSUPP; }
 static inline int apple_dart_dcp_power_off(struct device *dev) { return -EOPNOTSUPP; }
 static inline int apple_dart_dcp_power_on(struct device *dev) { return -EOPNOTSUPP; }
+static inline int apple_dart_dcp_cold_adopt(struct device *dev) { return -EOPNOTSUPP; }
 static inline int apple_dart_dcp_check_buffer(struct device *dev, dma_addr_t iova, size_t size)
 {
 	return -EOPNOTSUPP;
@@ -189,6 +195,7 @@ int apple_dart_save_tunnel_state(struct device *dev);
 int apple_dart_restore_tunnel_state(struct device *dev);
 /* Registered J713 managed radio provider, with no owned valid root or fault. */
 int apple_dart_radio_check_idle(struct device *dev);
+int apple_dart_radio_usable(struct device *dev);
 /* A firmware-owned buffer's address for a host copy; Linux's own mappings refused. */
 int apple_dart_fw_remote(struct device *dev, dma_addr_t iova, bool write, phys_addr_t *phys);
 /*
@@ -207,6 +214,7 @@ static inline int apple_dart_resume_commands(struct device *dev) { return 0; }
 static inline int apple_dart_save_tunnel_state(struct device *dev) { return -EOPNOTSUPP; }
 static inline int apple_dart_restore_tunnel_state(struct device *dev) { return -EOPNOTSUPP; }
 static inline int apple_dart_radio_check_idle(struct device *dev) { return -EOPNOTSUPP; }
+static inline int apple_dart_radio_usable(struct device *dev) { return -EOPNOTSUPP; }
 static inline int apple_dart_fw_remote(struct device *dev, dma_addr_t iova, bool write,
 				       phys_addr_t *phys)
 {

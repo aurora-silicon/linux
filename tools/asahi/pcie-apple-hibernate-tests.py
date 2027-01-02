@@ -63,9 +63,11 @@ def check_pm_ops_wiring(src: str) -> None:
 def build_production(src: str) -> str:
     fns = [
         "apple_pcie_s2r_reinit",
+        "apple_pcie_hib_reinit",
         "apple_pcie_rc_running",
         "apple_pcie_hib_save",
         "apple_pcie_hib_restore_noirq",
+        "apple_pcie_hib_radio_usable",
         "apple_pcie_hib_port_failed",
         "apple_pcie_hib_ports_up_noirq",
         "apple_pcie_hib_enable_irqs",
@@ -200,6 +202,7 @@ struct apple_pcie_port {
 	int idx;
 	bool irq_disabled;
 	bool sleep_clock_failed;
+	bool managed;
 	bool hib_link_up;
 	bool hib_cold;
 	bool hib_config_blocked;
@@ -233,6 +236,10 @@ struct apple_pcie_hib_fn {
 	struct apple_pcie_port *port;
 };
 
+struct apple_radio { struct { struct device *provider; } dart; };
+static int g_radio_usable;
+static int apple_dart_radio_usable(struct device *dev) { (void)dev; return g_radio_usable; }
+
 struct apple_pcie {
 	struct device *dev;
 	uint8_t *base;
@@ -243,6 +250,7 @@ struct apple_pcie {
 	struct list_head hib_fns;
 	bool managed_sids;
 	void *piodma_supplier;
+	struct apple_radio *radio;
 	bool hib_saved;
 };
 
@@ -411,6 +419,7 @@ static int apple_pcie_hib_keep_fn(struct pci_dev *pdev, void *data)
 	return 0;
 }
 
+static bool g_no_saved_state;
 static void pci_walk_bus(struct pci_bus *bus,
 			 int (*cb)(struct pci_dev *, void *), void *data)
 {
@@ -420,6 +429,8 @@ static void pci_walk_bus(struct pci_bus *bus,
 	(void)bus;
 	assert(cb == apple_pcie_hib_keep_fn);
 	g_walk_calls++;
+	if (g_no_saved_state)
+		return;
 	list_for_each_entry(port, &pcie->ports, entry) {
 		if (!port->hib_cold)
 			continue;
@@ -433,19 +444,29 @@ static void pci_walk_bus(struct pci_bus *bus,
 	}
 }
 
+static int g_bridge_ret;
 static int apple_pcie_hib_restore_bridge(struct apple_pcie_hib_fn *fn, const char *what)
 {
 	(void)what;
 	assert(g_restore_order_idx < 8);
 	g_restore_order[g_restore_order_idx++] = fn->pdev->id;
+	return g_bridge_ret;
+}
+
+static int g_disconnected_fn;
+static int pci_dev_set_disconnected(struct pci_dev *pdev, void *unused)
+{
+	(void)unused;
+	g_disconnected_fn = pdev->id;
 	return 0;
 }
 
+static int g_fn_ret;
 static int apple_pcie_hib_restore_fn(struct apple_pcie_hib_fn *fn)
 {
 	assert(g_restore_order_idx < 8);
 	g_restore_order[g_restore_order_idx++] = fn->pdev->id;
-	return 0;
+	return g_fn_ret;
 }
 
 static void apple_pcie_hib_links_no_l1_2(struct apple_pcie *pcie, bool s2r)
@@ -471,7 +492,7 @@ static bool apple_pcie_hib_phased_ok(struct apple_pcie *pcie)
 }
 
 static void apple_pcie_hib_port_failed(struct apple_pcie *pcie,
-				       struct apple_pcie_port *port, int ret);
+				       struct apple_pcie_port *port, const char *what, int ret);
 
 static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 {
@@ -482,7 +503,7 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 		if (!port->hib_cold)
 			continue;
 		if (port->port_up_ret) {
-			apple_pcie_hib_port_failed(pcie, port, port->port_up_ret);
+			apple_pcie_hib_port_failed(pcie, port, "S2R", port->port_up_ret);
 			continue;
 		}
 		port->reg_linksts = PORT_LINKSTS_UP;
@@ -549,6 +570,7 @@ static void init_host(struct apple_pcie *pcie, struct device *dev,
 
 int main(void)
 {
+	struct apple_radio radio = {0};
 	struct apple_pcie pcie;
 	struct device dev;
 	struct device cold_dart = { .id = 99 };
@@ -621,6 +643,49 @@ int main(void)
 	assert(port.irq_disabled == false);
 	assert(pcie.hib_saved == false);
 
+	/* 2b. The managed radio's host: no part in a firmware sleep, but saved and restored here */
+	reset_globals();
+	hw = (struct hw_info){ .s2r_noirq = true };
+	init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+	pcie.managed_sids = true;
+	assert(apple_pcie_freeze_noirq(&dev) == 0);
+	assert(pcie.hib_saved == false);
+	pcie.radio = &radio;
+	port.managed = true;
+	assert(!apple_pcie_s2r_reinit(&pcie));
+	assert(apple_pcie_freeze_noirq(&dev) == 0);
+	assert(pcie.hib_saved == true);
+	port.reg_linksts = 0;
+	g_fw_resume = false;
+	assert(apple_pcie_restore_noirq(&dev) == 0);
+	assert(port.hib_cold == true);
+	assert(apple_pcie_restore(&dev) == 0);
+	assert(port.port_up_calls == 1);
+	assert(port.irq_disabled == false);
+	assert(pcie.hib_saved == false);
+
+	/* 2c. Its link is up (a loading kernel started it): not used without its DART either */
+	for (int ready = 0; ready < 2; ready++) {
+		reset_globals();
+		hw = (struct hw_info){ .s2r_noirq = true };
+		init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+		pcie.managed_sids = true;
+		pcie.radio = &radio;
+		port.managed = true;
+		g_radio_usable = ready ? 0 : -EIO;
+		assert(apple_pcie_freeze_noirq(&dev) == 0);
+		assert(apple_pcie_restore_noirq(&dev) == 0);
+		assert(port.hib_cold == false);
+		assert(apple_pcie_restore(&dev) == 0);
+		assert(port.port_up_calls == 0);
+		assert(port.rid2sid_calls == ready);
+		assert(port.disconnect_calls == !ready);
+		assert(port.hib_config_blocked == !ready);
+		assert(port.irq_disabled == !ready);
+		assert(ready || port.reg_intmsk == ~0U);
+	}
+	g_radio_usable = 0;
+
 	/* 3. Thaw / snapshot abort clears hib_saved and re-enables port IRQ */
 	reset_globals();
 	hw = (struct hw_info){ .s2r_noirq = true };
@@ -690,6 +755,48 @@ int main(void)
 	assert(port.hib_config_blocked == true);
 	assert(port.disconnect_calls == 1);
 	assert(port.irq_disabled == true);
+
+	/*
+	 * 7b. The link is back, but the bridge is not restored, or its configuration was
+	 *     not kept: given up like a port without a link, its functions not touched.
+	 */
+	for (int kept = 0; kept < 2; kept++) {
+		reset_globals();
+		hw = (struct hw_info){ .s2r_noirq = true };
+		init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+		assert(apple_pcie_freeze_noirq(&dev) == 0);
+		port.reg_linksts = 0;
+		g_no_saved_state = !kept;
+		g_bridge_ret = kept ? -EIO : 0;
+		assert(apple_pcie_restore_noirq(&dev) == 0);
+		assert(apple_pcie_restore(&dev) == 0);
+		assert(port.port_up_calls == 1);
+		assert(g_restore_order_idx == kept);
+		assert(port.disconnect_calls == 1);
+		assert(port.hib_config_blocked == true);
+		assert(port.irq_disabled == true);
+		assert(port.reg_intmsk == ~0U);
+		assert(!port.hib_cold && !port.hib_link_up && !port.hib_retrained);
+		g_no_saved_state = false;
+		g_bridge_ret = 0;
+	}
+
+	/* 7c. Only a function is not restored: it is disconnected, the port stays. */
+	for (int fail = 0; fail < 2; fail++) {
+		reset_globals();
+		hw = (struct hw_info){ .s2r_noirq = true };
+		init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+		assert(apple_pcie_freeze_noirq(&dev) == 0);
+		port.reg_linksts = 0;
+		g_disconnected_fn = 0;
+		g_fn_ret = fail ? -EIO : 0;
+		assert(apple_pcie_restore_noirq(&dev) == 0);
+		assert(apple_pcie_restore(&dev) == 0);
+		assert(g_disconnected_fn == (fail ? g_ep_dev.id : 0));
+		assert(port.disconnect_calls == 0 && port.hib_link_up);
+		assert(!port.hib_config_blocked && !port.irq_disabled);
+		g_fn_ret = 0;
+	}
 
 	/* 8. T8103/T600x/T8112 S2R: RC ready via CORE_RC_STAT_READY with CORE_RC_CTL == 0 */
 	reset_globals();
@@ -955,6 +1062,18 @@ int main(void)
 def apply_mutation(src: str, mutation: str | None) -> str:
     if not mutation:
         return src
+    if mutation == "keep-port-without-bridge":
+        old = "\t\tif (port->hib_cold && !port->hib_retrained)\n\t\t\tapple_pcie_hib_port_failed(pcie, port, what, -EIO);"
+        assert old in src
+        return src.replace(old, "\t\t(void)port;", 1)
+    if mutation == "keep-function-without-config":
+        old = "\t\t\tpci_dev_set_disconnected(fn->pdev, NULL);\n\t\t}"
+        assert old in src
+        return src.replace(old, "\t\t}", 1)
+    if mutation == "failed-port-irq-on":
+        old = "\tapple_pcie_port_disable_irq(port);\n\tapple_pcie_port_writel(port, ~0, PORT_INTMSK);"
+        assert old in src
+        return src.replace(old, "\tapple_pcie_port_writel(port, ~0, PORT_INTMSK);", 1)
     if mutation == "irq-on-for-dead-port":
         old = "\t\t\tif (!READ_ONCE(port->hib_config_blocked))\n\t\t\t\tapple_pcie_port_enable_irq(port);"
         assert old in src

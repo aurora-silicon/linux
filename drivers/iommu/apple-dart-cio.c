@@ -446,6 +446,53 @@ int apple_dart_cio_on(struct apple_dart_cio *s)
 }
 EXPORT_SYMBOL_GPL(apple_dart_cio_on);
 
+/* Powered down by its owner, its registers not restored since. */
+bool apple_dart_cio_down(struct apple_dart *dart)
+{
+	return dart->cio && READ_ONCE(dart->cio_active) && dart->cio->changed &&
+	       !dart->cio->restored;
+}
+
+#if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
+/*
+ * Instead of apple_dart_cio_on() after a resume from disk, for an external
+ * display DART that was powered down when the image was taken: the boot loader
+ * of the cold boot in between set it up again, locked, for the DCP it started.
+ * The saved registers are not written; the streams are checked and get this
+ * kernel's slots back, as in apple_dart_host_cold_adopt(). Its clock protection
+ * stays as the boot loader left it. The caller has made sure that the DART's
+ * power domain is on. On failure the borrowed streams are retired and the DART
+ * stays closed. Either way apple_dart_cio_finish() ends the transaction.
+ */
+int apple_dart_cio_cold_adopt(struct apple_dart_cio *s)
+{
+	struct apple_dart *dart;
+	unsigned int slots = 0;
+	const char *why;
+	int ret;
+
+	if (!s)
+		return -EINVAL;
+	dart = s->dart;
+	if (!apple_dart_cio_down(dart))
+		return -EALREADY;
+	/* Writers stay closed (memory only) until the reopening. */
+	ret = apple_dart_cold_streams(dart, &slots, &why);
+	if (!ret) {
+		why = "reopening";
+		ret = apple_dart_cio_reopen(s);
+	}
+	if (ret) {
+		apple_dart_cold_failed(dart, why, ret);
+		return ret;
+	}
+	s->restored = true;
+	dev_info(dart->dev, "adopted again after a resume from disk: %u slots put back\n", slots);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_dart_cio_cold_adopt);
+#endif
+
 /*
  * Always ends the transaction. If the DART was not restored it stays closed for
  * the rest of the boot, its streams off: page-table updates go to memory only

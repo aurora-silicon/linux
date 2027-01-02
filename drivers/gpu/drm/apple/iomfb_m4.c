@@ -44,6 +44,8 @@
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/sysfs.h>
+#include <linux/vmalloc.h>
+#include <linux/soc/apple/aura-hibernate.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/dart-cio.h>
 #include <linux/soc/apple/rtkit.h>
@@ -270,6 +272,23 @@ struct iomfb_m4 {
 	bool ext_idle_closed;
 	unsigned int ext_idle_delay_ms;
 	struct delayed_work gate_work;
+	/*
+	 * Restored from disk through a cold boot, which started the DCP anew:
+	 * nothing uses it until iomfb_m4_cold_restart(). @cold_boot from then
+	 * on: the firmware regions are where that boot put them.
+	 */
+	bool cold_pending;
+	bool cold_boot;
+	/* READY of the new session is awaited (state_lock), the old runtime kept */
+	bool cold_adopting;
+	/*
+	 * Guards @allocated and the buffers in @spares: RTKit's receive work,
+	 * the work of each AFK endpoint and the callbacks under @lock take from
+	 * them at the same time. RTKit's cannot take @lock: its holder waits for
+	 * RTKit. What else is in @spares is used under @lock only.
+	 */
+	spinlock_t spares_lock;
+	struct dcp_m4_spares spares;
 	u64 gate_cycles;
 	s64 gate_off_us, gate_on_us;
 	/* Exact completed successor or blank is the only framebuffer retirement. */
@@ -457,6 +476,26 @@ static bool dcp_m4_range(u64 base, u64 length, u64 addr, u64 size)
 		size <= length - (addr - base);
 }
 
+/*
+ * The DCP's log after a cold boot: the boot loader puts it in another place on
+ * every boot, and the device tree of this kernel names the one of its own.
+ */
+static bool dcp_m4_moved_oslog(struct iomfb_m4 *dcp, u64 pa, size_t size)
+{
+	struct device_node *node;
+	bool found = false;
+	u64 phys, len;
+
+	for (int i = 0; !found &&
+	     (node = of_parse_phandle(dcp->dev->of_node, "memory-region", i)); i++) {
+		found = of_property_read_bool(node, "apple,dcp-os-log") &&
+			!aura_hibernate_boot_region(dcp->dev->of_node, i, &phys, &len) &&
+			dcp_m4_range(phys, len, pa, size);
+		of_node_put(node);
+	}
+	return found;
+}
+
 /* Only the consumer's own no-map ASC reservations may back firmware buffers. */
 static bool dcp_m4_reserved(struct iomfb_m4 *dcp, u64 pa, size_t size, bool oslog)
 {
@@ -507,6 +546,42 @@ static void dcp_m4_failed(struct iomfb_m4 *dcp, int error)
 	dcp_m4_runtime_wake(dcp);
 }
 
+/* Take a buffer of an earlier session, still counted in dcp->allocated. */
+static bool dcp_m4_spare_get(struct iomfb_m4 *dcp, bool rtkit, u64 size,
+			     struct dcp_m4_spare *spare)
+{
+	guard(spinlock)(&dcp->spares_lock);
+	return dcp_m4_spares_get(&dcp->spares, rtkit, size, spare);
+}
+
+static bool dcp_m4_spare_put(struct iomfb_m4 *dcp, const struct dcp_m4_spare *spare)
+{
+	guard(spinlock)(&dcp->spares_lock);
+	return dcp_m4_spares_put(&dcp->spares, spare);
+}
+
+static void dcp_m4_spare_unget(struct iomfb_m4 *dcp, const struct dcp_m4_spare *spare)
+{
+	guard(spinlock)(&dcp->spares_lock);
+	dcp_m4_spares_unget(&dcp->spares, spare);
+}
+
+/* Count @size bytes before they are allocated or mapped, 64 MiB at most in all. */
+static bool dcp_m4_account(struct iomfb_m4 *dcp, size_t size)
+{
+	guard(spinlock)(&dcp->spares_lock);
+	if (size > SZ_64M || dcp->allocated > SZ_64M - size)
+		return false;
+	dcp->allocated += size;
+	return true;
+}
+
+static void dcp_m4_unaccount(struct iomfb_m4 *dcp, size_t size)
+{
+	guard(spinlock)(&dcp->spares_lock);
+	dcp->allocated -= size;
+}
+
 static int dcp_m4_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
 {
 	struct iomfb_m4 *dcp = cookie;
@@ -514,23 +589,43 @@ static int dcp_m4_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
 	phys_addr_t pa;
 	int ret = -EINVAL;
 
-	if (!bfr->size || bfr->size > SZ_16M || dcp->allocated > SZ_64M - bfr->size ||
-	    dcp_m4_dart_check(dcp->dev))
+	if (!bfr->size || bfr->size > SZ_16M || dcp_m4_dart_check(dcp->dev))
 		goto fail;
 	if (!bfr->iova) {
+		struct dcp_m4_spare spare;
+
+		/* Mapped again by apple_dart_dcp_cold_adopt(), and still counted. */
+		if (dcp_m4_spare_get(dcp, true, bfr->size, &spare)) {
+			memset(spare.cpu, 0, spare.size);
+			dma_wmb();
+			bfr->buffer = spare.cpu;
+			bfr->iova = spare.dva;
+			bfr->is_mapped = false;
+			return 0;
+		}
+		if (!dcp_m4_account(dcp, bfr->size))
+			goto fail;
 		bfr->buffer = dcp_m4_dma_alloc(dcp->dev, bfr->size, &bfr->iova);
 		if (IS_ERR(bfr->buffer)) {
+			dcp_m4_unaccount(dcp, bfr->size);
 			ret = PTR_ERR(bfr->buffer);
 			bfr->buffer = NULL;
 			goto fail;
 		}
 		/* Allocation stays pinned even if subsequent transport validation fails. */
-		dcp->allocated += bfr->size;
 		if (!dcp_m4_range(1ULL << 40, 1ULL << 36, bfr->iova, bfr->size) ||
 		    dcp_m4_dart_check(dcp->dev))
 			goto fail;
 		bfr->is_mapped = false;
 		dev_info(dcp->dev, "RTKit allocated %zu bytes at %pad\n", bfr->size, &bfr->iova);
+		return 0;
+	}
+	/*
+	 * After a cold boot the log is outside what this kernel knows as
+	 * reserved. Nothing here reads it: take note of it, without a mapping.
+	 */
+	if (dcp->cold_boot && dcp_m4_moved_oslog(dcp, bfr->iova, bfr->size)) {
+		bfr->is_mapped = true;
 		return 0;
 	}
 	/* OSLOG is explicitly marked physical; other requests are SID23 DVAs. */
@@ -560,14 +655,17 @@ static int dcp_m4_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
 			if (iommu_iova_to_phys(domain, bfr->iova + off) != pa + off)
 				goto fail;
 	}
+	ret = -EINVAL;
+	if (!dcp_m4_account(dcp, bfr->size))
+		goto fail;
 	/* Firmware payload is Normal-NC, independent of coherent WB table walks. */
 	bfr->iomem = ioremap_wc(pa, bfr->size);
 	if (!bfr->iomem) {
+		dcp_m4_unaccount(dcp, bfr->size);
 		ret = -ENOMEM;
 		goto fail;
 	}
 	bfr->is_mapped = true;
-	dcp->allocated += bfr->size;
 	dev_info(dcp->dev, "RTKit borrowed %zu bytes at %pad -> %pa\n",
 		 bfr->size, &bfr->iova, &pa);
 	return 0;
@@ -578,7 +676,27 @@ fail:
 
 static void dcp_m4_shmem_destroy(void *cookie, struct apple_rtkit_shmem *bfr)
 {
-	/* No qualified ownership-return boundary yet. Never recycle firmware DMA. */
+	struct iomfb_m4 *dcp = cookie;
+
+	/*
+	 * No qualified ownership-return boundary: never recycle firmware DMA,
+	 * except when a cold boot ended the session it belonged to.
+	 */
+	if (!READ_ONCE(dcp->cold_pending))
+		return;
+	if (bfr->is_mapped) {
+		if (bfr->iomem) {
+			iounmap(bfr->iomem);
+			dcp_m4_unaccount(dcp, bfr->size);
+		}
+	} else if (bfr->buffer) {
+		struct dcp_m4_spare spare = {
+			.cpu = bfr->buffer, .dva = bfr->iova, .size = bfr->size,
+		};
+
+		if (!dcp_m4_spare_put(dcp, &spare))
+			dev_warn(dcp->dev, "a firmware buffer is not reused\n");
+	}
 }
 
 static void dcp_m4_crashed(void *cookie, const void *log, size_t size)
@@ -620,7 +738,7 @@ static bool dcp_m4_receive_early(void *cookie, u8 endpoint, u64 message)
 		dcp_m4_failed(dcp, -EPROTO);
 		return true;
 	}
-	if (READ_ONCE(dcp->runtime)) {
+	if (READ_ONCE(dcp->runtime) && !READ_ONCE(dcp->cold_adopting)) {
 		dcp_m4_runtime_receive(dcp, message);
 		return true;
 	}
@@ -682,7 +800,9 @@ static int dcp_m4_adopt(struct iomfb_m4 *dcp)
 		goto fail;
 	}
 	dev_info(dev, "RTKit awake; endpoint 0x37 advertised\n");
-	dcp->rpc = dcp_m4_dma_alloc(dev, DCP_M4_RPC_SIZE, &dcp->rpc_dva);
+	/* After a cold boot the buffer of the last session is mapped again. */
+	if (!dcp->rpc)
+		dcp->rpc = dcp_m4_dma_alloc(dev, DCP_M4_RPC_SIZE, &dcp->rpc_dva);
 	if (IS_ERR(dcp->rpc)) {
 		ret = PTR_ERR(dcp->rpc);
 		dcp->rpc = NULL;
@@ -764,11 +884,54 @@ static int dcp_m4_ext_piodma(struct iomfb_m4 *dcp, const char *why)
 	return ret;
 }
 
+/*
+ * A D451 buffer of the session before the cold boot, cleared: the firmware
+ * that asks does not know it yet, and the one that did is gone. -ENOENT if
+ * there is none of that size.
+ */
+static int dcp_m4_shared_reuse(struct iomfb_m4 *dcp, u32 size, u64 *phys, u64 *dva)
+{
+	struct dcp_m4_spare spare;
+	unsigned int count = size >> PAGE_SHIFT;
+	struct page **pages;
+	void *cpu;
+
+	if (!IS_ALIGNED(size, PAGE_SIZE) ||
+	    !dcp_m4_spare_get(dcp, false, size, &spare))
+		return -ENOENT;
+	pages = kcalloc(count, sizeof(*pages), GFP_KERNEL);
+	if (!pages) {
+		dcp_m4_spare_unget(dcp, &spare);
+		return -ENOMEM;
+	}
+	for (unsigned int i = 0; i < count; i++)
+		pages[i] = pfn_to_page(PHYS_PFN(spare.phys) + i);
+	/* Not through the cached direct mapping, which the DCP does not snoop. */
+	cpu = vmap(pages, count, VM_MAP, pgprot_writecombine(PAGE_KERNEL));
+	kfree(pages);
+	if (!cpu) {
+		dcp_m4_spare_unget(dcp, &spare);
+		return -ENOMEM;
+	}
+	memset(cpu, 0, size);
+	dma_wmb();
+	vunmap(cpu);
+	*phys = spare.phys;
+	*dva = spare.dva;
+	return 0;
+}
+
 static int dcp_m4_shared_alloc(void *cookie, u32 size, u64 *phys, u64 *dva)
 {
 	struct iomfb_m4 *dcp = cookie;
 	int ret;
 
+	/* The mappings it has are kept: ext_pair_dva, dcp_m4_spares_ext_dva(). */
+	if (dcp->external) {
+		ret = dcp_m4_shared_reuse(dcp, size, phys, dva);
+		if (ret != -ENOENT)
+			return ret;
+	}
 	/*
 	 * D451 maps through the coprocessor's own DART (SID23). An
 	 * external DCP with a usable PIODMA consumer also reserves the slot in
@@ -797,6 +960,9 @@ static int dcp_m4_shared_alloc(void *cookie, u32 size, u64 *phys, u64 *dva)
 	}
 	if (!dcp->piodma)
 		return -ENODEV;
+	ret = dcp_m4_shared_reuse(dcp, size, phys, dva);
+	if (ret != -ENOENT)
+		return ret;
 	return apple_dart_dcp_shared_alloc(dcp->dev, &dcp->piodma->dev, size, phys, dva);
 }
 
@@ -806,6 +972,9 @@ static int dcp_m4_shared_map(void *cookie, u64 phys, u64 dva, u32 size)
 
 	if (!dcp->piodma)
 		return -ENODEV;
+	/* Of an earlier session that had mapped it: so it is again. */
+	if (dcp_m4_spares_mapped(&dcp->spares, dva))
+		return 0;
 	return apple_dart_dcp_shared_map(dcp->dev, &dcp->piodma->dev, phys, dva, size);
 }
 
@@ -838,8 +1007,13 @@ static int dcp_m4_ext_usable(void *cookie, unsigned int flag)
 static int dcp_m4_shared_map_sid0(void *cookie, u64 phys, u32 size, u64 *dva)
 {
 	struct iomfb_m4 *dcp = cookie;
-	int ret = apple_dart_dcp_dispext_map(&dcp->piodma->dev, 0, phys, size, dva);
+	int ret;
 
+	/* Of a session before a cold boot: still mapped. */
+	*dva = dcp_m4_spares_ext_dva(&dcp->spares, phys, false);
+	if (*dva)
+		return 0;
+	ret = apple_dart_dcp_dispext_map(&dcp->piodma->dev, 0, phys, size, dva);
 	dev_dbg(dcp->dev, "D201 flag 0: %#x bytes in SID0 at IOVA %#llx: %d\n",
 		size, ret ? 0 : *dva, ret);
 	return ret;
@@ -855,6 +1029,10 @@ static int dcp_m4_shared_map_sid16(void *cookie, u64 phys, u64 dva, u32 size, u6
 	bool paired = false;
 	int ret;
 
+	/* Of a session before a cold boot: still mapped. */
+	*out = dcp_m4_spares_ext_dva(&dcp->spares, phys, true);
+	if (*out)
+		return 0;
 	for (unsigned int i = 0; i < dcp->ext_pairs; i++)
 		paired |= dcp->ext_pair_dva[i] == dva;
 	if (paired) {
@@ -875,6 +1053,23 @@ static const struct dcp_m4_memory_ops dcp_m4_memory_ops = {
 	.map_sid16 = dcp_m4_shared_map_sid16,
 	.usable = dcp_m4_ext_usable,
 };
+
+/*
+ * The DCP powers its display DART down in its own suspend, and only the PIODMA
+ * child refers to that DART. Without a link the PM core can suspend the DART
+ * first, which refuses that while the DART is on.
+ */
+static void dcp_m4_link_display_dart(struct iomfb_m4 *dcp, struct device_node *piodma)
+{
+	struct device_node *node = of_parse_phandle(piodma, "iommus", 0);
+	struct platform_device *dart = node ? of_find_device_by_node(node) : NULL;
+
+	if (!dart || !device_link_add(dcp->dev, &dart->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
+		dev_warn(dcp->dev, "no link to the display DART: hibernation can be refused\n");
+	if (dart)
+		put_device(&dart->dev);
+	of_node_put(node);
+}
 
 static int dcp_m4_create_piodma(struct iomfb_m4 *dcp)
 {
@@ -902,6 +1097,8 @@ static int dcp_m4_create_piodma(struct iomfb_m4 *dcp)
 		ret = of_dma_configure(&dcp->piodma->dev, node, true);
 	if (!ret)
 		ret = dcp_m4_dart_check(&dcp->piodma->dev);
+	if (!ret)
+		dcp_m4_link_display_dart(dcp, node);
 out:
 	of_node_put(alias);
 	of_node_put(node);
@@ -2842,7 +3039,8 @@ static int dcp_m4_boot_framebuffer_check(void)
 	return found > 1 ? -EINVAL : ret;
 }
 
-static int dcp_m4_startup(struct iomfb_m4 *dcp)
+/* @again: the runtime of the last session, reset for one after a cold boot. */
+static int dcp_m4_startup(struct iomfb_m4 *dcp, struct dcp_m4_runtime *again)
 {
 	struct device *dev = dcp->dev;
 	struct dcp_m4_runtime *r;
@@ -2857,9 +3055,13 @@ static int dcp_m4_startup(struct iomfb_m4 *dcp)
 	ret = dcp->external ? 0 : dcp_m4_boot_framebuffer_check();
 	if (ret)
 		goto failed;
-	ret = dcp->external ? 0 : dcp_m4_create_piodma(dcp);
+	ret = dcp->external || again ? 0 : dcp_m4_create_piodma(dcp);
 	if (ret)
 		goto failed;
+	if (again) {
+		r = again;
+		goto publish;
+	}
 	r = kzalloc(sizeof(*r), GFP_KERNEL);
 	dcp->memory = kzalloc(sizeof(*dcp->memory), GFP_KERNEL);
 	if (!r || !dcp->memory) {
@@ -2896,8 +3098,10 @@ static int dcp_m4_startup(struct iomfb_m4 *dcp)
 		ret = -ENOMEM;
 		goto failed;
 	}
+publish:
 	spin_lock_irqsave(&dcp->state_lock, flags);
 	smp_store_release(&dcp->runtime, r);
+	WRITE_ONCE(dcp->cold_adopting, false);
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
 	/* An external DCP's callbacks may use streams 0..3. */
 	dcp->transaction.external = dcp->external;
@@ -3213,6 +3417,7 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	mutex_init(&dcp->lock);
 	mutex_init(&dcp->ext_modes_lock);
 	spin_lock_init(&dcp->state_lock);
+	spin_lock_init(&dcp->spares_lock);
 	init_completion(&dcp->reply);
 	INIT_DELAYED_WORK(&dcp->backlight_work, iomfb_m4_backlight_work);
 	INIT_WORK(&dcp->adapt_work, iomfb_m4_adapt_work);
@@ -3350,10 +3555,21 @@ static const struct apple_epic_service_ops dcp_m4_probe_ops[] = {
 static void *dcp_m4_afk_alloc(struct apple_dcp *owner, size_t size, dma_addr_t *dva)
 {
 	struct iomfb_m4 *dcp = owner->v26_6;
-	void *buf = dcp_m4_dma_alloc(dcp->dev, size, dva);
+	struct dcp_m4_spare spare;
+	void *buf;
 
-	if (!IS_ERR(buf))
+	/* Of the session before a cold boot, still counted. */
+	if (dcp_m4_spare_get(dcp, true, size, &spare)) {
+		memset(spare.cpu, 0, spare.size);
+		dma_wmb();
+		*dva = spare.dva;
+		return spare.cpu;
+	}
+	buf = dcp_m4_dma_alloc(dcp->dev, size, dva);
+	if (!IS_ERR(buf)) {
+		guard(spinlock)(&dcp->spares_lock);
 		dcp->allocated += size;
+	}
 	return buf;
 }
 
@@ -3421,7 +3637,7 @@ int iomfb_m4_adopt_external(struct apple_dcp *owner)
 		dcp_m4_probe_endpoints(dcp);
 		/* A failed startup quarantines the session; the device stays bound. */
 		mutex_lock(&dcp->lock);
-		dcp_m4_startup(dcp);
+		dcp_m4_startup(dcp, NULL);
 		mutex_unlock(&dcp->lock);
 		mutex_lock(&dcp_m4_peer_lock);
 		if (!dcp->peer_unbinding && list_empty(&dcp->ext_peer_node))
@@ -3470,7 +3686,7 @@ int iomfb_m4_start(struct apple_dcp *owner, struct device *scanout)
 	ret = dcp_m4_adopt(dcp);
 	if (ret)
 		goto fail;
-	ret = dcp_m4_startup(dcp);
+	ret = dcp_m4_startup(dcp, NULL);
 	if (ret)
 		goto fail;
 	r = dcp->runtime;
@@ -3489,19 +3705,12 @@ out:
 	return ret;
 }
 
-int iomfb_m4_activate(struct apple_dcp *owner)
+/* dcp->lock held. Fails the session on an error. */
+static int iomfb_m4_activate_locked(struct iomfb_m4 *dcp)
 {
-	struct iomfb_m4 *dcp = owner->v26_6;
-	struct dcp_m4_runtime *r;
+	struct dcp_m4_runtime *r = dcp->runtime;
 	int ret;
 
-	if (!dcp || !dcp->runtime)
-		return -ENODEV;
-	mutex_lock(&dcp->lock);
-	ret = READ_ONCE(dcp->error);
-	if (ret || READ_ONCE(dcp->runtime->qualified))
-		goto out;
-	r = dcp->runtime;
 	/* Preserve the firmware-qualified blank -> power vote -> surface
 	 * sequence, entirely after KMS owns the aperture and is registered.
 	 */
@@ -3526,10 +3735,23 @@ int iomfb_m4_activate(struct apple_dcp *owner)
 		goto failed;
 	WRITE_ONCE(r->qualified, true);
 	dev_info(dcp->dev, "firmware 26.6.2 KMS scanout activated\n");
-	goto out;
+	return 0;
 failed:
 	dcp_m4_failed(dcp, ret);
-out:
+	return ret;
+}
+
+int iomfb_m4_activate(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	int ret;
+
+	if (!dcp || !dcp->runtime)
+		return -ENODEV;
+	mutex_lock(&dcp->lock);
+	ret = READ_ONCE(dcp->error);
+	if (!ret && !READ_ONCE(dcp->runtime->qualified))
+		ret = iomfb_m4_activate_locked(dcp);
 	mutex_unlock(&dcp->lock);
 	return ret;
 }
@@ -4521,6 +4743,11 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
 	/* A power-down not yet started is not needed; one under way finishes first. */
 	cancel_delayed_work(&dcp->gate_work);
 	mutex_lock(&dcp->lock);
+	/* Without a session until iomfb_m4_cold_restart(), whose resume shows the frame. */
+	if (dcp->cold_pending) {
+		ret = -EAGAIN;
+		goto out;
+	}
 	ret = dcp_m4_runtime_live(dcp->runtime);
 	if (!ret && dcp->powered_off)
 		ret = -EAGAIN;
@@ -7240,16 +7467,17 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 		goto fail;
 	}
 	/*
-	 * During a deep sleep (!runtime), the display was already released before
-	 * this stop and the CPU is about to power off and restart from reset on
-	 * wake. Keep checking AFK worker quiescence, but allow unadmitted deferred
-	 * RX words buffered while rx_paused (such as delayed replies to a timed-out
-	 * set_hpd(0)/release_display) that are discarded on wake. During runtime
-	 * idle, any late AFK word still interrupts the stop.
+	 * During a deep sleep (!runtime) or a hibernation, the display was
+	 * already released before this stop, and the CPU is about to power off
+	 * and restart from reset on wake. Keep checking AFK worker quiescence,
+	 * but allow unadmitted deferred RX words buffered while rx_paused (such
+	 * as delayed replies to a timed-out set_hpd(0)/release_display) that are
+	 * discarded on wake. During runtime idle, any late AFK word still
+	 * interrupts the stop.
 	 */
 	if (!ret) {
 		step = "late AFK";
-		ret = iomfb_m4_ext_afk_rx_check(dcp, !runtime);
+		ret = iomfb_m4_ext_afk_rx_check(dcp, !runtime || dcp_hibernating());
 	}
 	if (ret)
 		goto unwind;
@@ -7403,6 +7631,9 @@ static int iomfb_m4_ext_start(struct iomfb_m4 *dcp, bool runtime)
 	lockdep_assert_held(&dcp->lock);
 	if (!dcp->ext_stopped)
 		return READ_ONCE(dcp->error);
+	/* Its firmware is the boot loader's now: iomfb_m4_ext_cold_restart(). */
+	if (READ_ONCE(dcp->cold_pending))
+		return -EAGAIN;
 	ret = READ_ONCE(dcp->error);
 	if (!ret)
 		ret = apple_pmgr_ps_consumer_on(dcp->dev);
@@ -7678,6 +7909,7 @@ bool iomfb_m4_sleep_stopped(struct apple_dcp *owner)
 int iomfb_m4_suspend(struct apple_dcp *owner)
 {
 	struct iomfb_m4 *dcp = owner->v26_6;
+	bool hibernating = dcp_hibernating();
 	int ret;
 
 	/*
@@ -7721,14 +7953,24 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 		WRITE_ONCE(dcp->ext_dart_down, true);
 		dcp->ext_dart_since_sleep = true;
 		ret = 0;
-		/* A deep sleep powers it off: stop it first, if it has a session. */
-		if (!dcp->ext_stopped && pm_suspend_target_state == PM_SUSPEND_MEM &&
-		    dcp->runtime) {
+		/*
+		 * A deep sleep powers it off: stop it first, if it has a session.
+		 * So does a hibernation, with the idle stop: no sleep target is
+		 * set.
+		 */
+		if (!dcp->ext_stopped && dcp->runtime &&
+		    (hibernating || pm_suspend_target_state == PM_SUSPEND_MEM)) {
 			/* Pairs with the release store of r->done in startup. */
 			bool session = smp_load_acquire(&dcp->runtime->done);
 
 			if (session)
-				ret = iomfb_m4_ext_stop(dcp, false);
+				ret = iomfb_m4_ext_stop(dcp, hibernating);
+			/*
+			 * Not idle: its display is connected again right after the
+			 * thaw, which needs the firmware. The resume starts it.
+			 */
+			if (session && !ret && hibernating)
+				WRITE_ONCE(dcp->ext_idle_stopped, false);
 		}
 		if (ret) {
 			dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
@@ -7767,8 +8009,16 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 		 */
 		ret = 0;
 		if (dcp->gate_capable && !dcp->gated &&
-		    (READ_ONCE(power_gate_ms) || pm_suspend_via_firmware()))
+		    (READ_ONCE(power_gate_ms) || pm_suspend_via_firmware() || hibernating))
 			iomfb_m4_power_gate(dcp);
+		/* An image can only hold a DCP that is down. */
+		if (hibernating && !dcp->gated) {
+			dev_warn(dcp->dev, "refusing hibernation: the display did not power down\n");
+			ret = -EBUSY;
+		}
+	} else if (hibernating) {
+		dev_warn(dcp->dev, "refusing hibernation: the display is not blanked\n");
+		ret = -EBUSY;
 	} else {
 		ret = dcp_m4_set_power_state(dcp, false);
 		if (!ret)
@@ -7777,6 +8027,393 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 	mutex_unlock(&dcp->lock);
 	if (!ret)
 		cancel_delayed_work_sync(&dcp->backlight_work);
+	return ret;
+}
+
+/*
+ * This kernel came back from a hibernation image through a cold boot: the boot
+ * loader started the DCP anew, and the session in the image is gone. It is
+ * down in the image, so failing it here is enough: nothing powers it up or
+ * uses its registers again.
+ */
+static void iomfb_m4_hib_lost(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (dcp && dcp->runtime)
+		dcp_m4_failed(dcp, -EHOSTDOWN);
+}
+
+/*
+ * As iomfb_m4_hib_lost(), for a DCP that is down in the image as it should be:
+ * its session starts again once the PMP is back (iomfb_m4_cold_restart()),
+ * after the devices' .restore.
+ */
+void iomfb_m4_hib_cold(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (!dcp)
+		return;
+	mutex_lock(&dcp->lock);
+	if (dcp->gated && dcp->runtime && !READ_ONCE(dcp->error) &&
+	    (!dcp->external || dcp->ext_stopped))
+		WRITE_ONCE(dcp->cold_pending, true);
+	mutex_unlock(&dcp->lock);
+	if (!READ_ONCE(dcp->cold_pending))
+		iomfb_m4_hib_lost(owner);
+}
+
+bool iomfb_m4_cold_pending(struct apple_dcp *owner)
+{
+	return owner->v26_6 && READ_ONCE(owner->v26_6->cold_pending);
+}
+
+/*
+ * Forget the firmware session that ended with the machine's power, keeping
+ * its DMA: the RTKit buffers and D451 objects become spares. dcp->lock held,
+ * the display's works stopped, and cold_adopting set by the caller.
+ */
+static int iomfb_m4_session_reset(struct iomfb_m4 *dcp, struct dcp_m4_runtime *r)
+{
+	struct dcp_m4_properties *props = r->properties;
+	unsigned int lost = 0;
+	int ret;
+
+	/* Before the buffers it hands to dcp_m4_shmem_destroy() can be asked for. */
+	ret = apple_rtkit_reinit(dcp->rtkit);
+	if (ret)
+		return ret;
+	/* Held since the power-down (iomfb_m4_power_gate()). */
+	apple_rtkit_resume_rx(dcp->rtkit);
+	scoped_guard(spinlock, &dcp->spares_lock)
+		lost = dcp_m4_spares_retire(&dcp->spares, dcp->memory);
+	if (lost)
+		dev_warn(dcp->dev, "%u firmware buffers are not reused\n", lost);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(props->raw); i++)
+		kvfree(props->raw[i].data);
+	kvfree(props->chunk);
+	memset(props, 0, sizeof(*props));
+
+	memset(&dcp->transaction, 0, sizeof(dcp->transaction));
+	reinit_completion(&dcp->reply);
+	dcp->ready_word = 0;
+	dcp->started = false;
+	dcp->init_sent = false;
+	dcp->ready = false;
+	dcp->startup_started = false;
+	dcp->powered_off = false;
+
+	reinit_completion(&r->received);
+	memset(&r->timing, 0, sizeof(r->timing));
+	memset(&r->swap, 0, sizeof(r->swap));
+	r->head = 0;
+	r->count = 0;
+	r->callbacks = 0;
+	r->deadline = 0;
+	r->swap_done_ts = 0;
+	r->background_started = false;
+	r->background_done = false;
+	r->background_id = 0;
+	r->power_started = false;
+	r->power_done = false;
+	r->scanout_done = false;
+	r->idle_state = 0;
+	r->idle_fences = 0;
+	r->idle_registered = false;
+	r->done = false;
+	WRITE_ONCE(r->qualified, false);
+	return 0;
+}
+
+/*
+ * The AFK endpoints of the session that ended: their services are closed, their
+ * rings become spares, and the DPTX ports take the next session's services
+ * (dptx_service_bind() refuses a second one otherwise). Nothing can be under
+ * way on them: the type-C work is disabled since the suspend, and the caller
+ * holds the owner's hpd_mutex, as every connect and release does. Endpoints
+ * and services themselves stay until the device goes, for callers that still
+ * have a pointer to one; their calls fail.
+ */
+static void iomfb_m4_ext_retire_endpoints(struct iomfb_m4 *dcp)
+{
+	struct apple_dcp *owner = dcp->owner;
+	struct apple_dcp_afkep *eps[DCP_M4_EXT_AFK_SLOTS];
+	unsigned long flags;
+
+	lockdep_assert_held(&owner->hpd_mutex);
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	dcp->ext_avserv = NULL;
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+	for (unsigned int i = 0; i < ARRAY_SIZE(owner->dptxport); i++) {
+		struct dptx_port *port = &owner->dptxport[i];
+
+		if (port->service)
+			dptx_service_unbind(port->service);
+	}
+	WRITE_ONCE(dcp->ext_route_ready, false);
+	for (unsigned int i = 0; i < ARRAY_SIZE(eps); i++)
+		eps[i] = iomfb_m4_ext_afk_ep(dcp, i);
+	for (unsigned int i = 0; i < ARRAY_SIZE(dcp->probe_ep); i++)
+		WRITE_ONCE(dcp->probe_ep[i], NULL);
+	dcp->ext_dptx_live = false;
+	WRITE_ONCE(owner->dptxep, NULL);
+	WRITE_ONCE(owner->t8132_release_late, false);
+	for (unsigned int i = 0; i < ARRAY_SIZE(eps); i++) {
+		struct apple_dcp_afkep *ep = eps[i];
+		struct dcp_m4_spare spare;
+
+		if (!ep)
+			continue;
+		afk_quiesce(ep);
+		if (!ep->bfr)
+			continue;
+		spare = (struct dcp_m4_spare) {
+			.cpu = ep->bfr, .dva = ep->bfr_dma, .size = ep->bfr_size,
+		};
+		ep->txbfr.ready = false;
+		ep->rxbfr.ready = false;
+		ep->bfr = NULL;
+		if (!dcp_m4_spare_put(dcp, &spare))
+			dev_warn(dcp->dev, "an endpoint's ring is not reused\n");
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(owner->dptxport); i++) {
+		struct dptx_port *port = &owner->dptxport[i];
+
+		WRITE_ONCE(port->service, NULL);
+		WRITE_ONCE(port->closed, false);
+		port->release_owed = false;
+	}
+}
+
+/*
+ * An external DCP's session again after a resume from disk through a cold boot,
+ * as iomfb_m4_cold_restart() for the internal one. The image holds it stopped
+ * (iomfb_m4_ext_stop()), its two DARTs in their owner's transaction; the boot
+ * loader has started its firmware anew, which knows nothing of the endpoints and
+ * port services of the old session. So both DARTs are adopted again, then the
+ * firmware as at probe, with new endpoints. Its display is connected again by
+ * the caller (t8132_ext_drm_cold()). A failure fails the session, and a DART
+ * that did not come back stays closed: no external display until a reboot.
+ */
+static int iomfb_m4_ext_cold_restart(struct iomfb_m4 *dcp)
+{
+	struct apple_dcp *owner = dcp->owner;
+	struct dcp_m4_runtime *r = dcp->runtime;
+	ktime_t start = ktime_get();
+	unsigned long flags;
+	const char *step;
+	int ret, finish;
+
+	cancel_delayed_work_sync(&dcp->ext_idle_work);
+	cancel_delayed_work_sync(&dcp->ext_edid_retry);
+	cancel_delayed_work_sync(&r->ext_async_work);
+	cancel_work_sync(&r->idle);
+	/* Whatever sink it had is to be reported anew. */
+	iomfb_m4_external_link_gone(owner);
+
+	mutex_lock(&dcp->lock);
+	step = "CPU";
+	/* Its DARTs are in the same power domain: on before any of their registers is read. */
+	ret = apple_pmgr_ps_consumer_adopt(dcp->dev);
+	if (!ret && !(readl(dcp->coproc + DCP_M4_CPU_CONTROL) & DCP_M4_CPU_RUN))
+		ret = -ENODEV;
+	if (!ret) {
+		step = "firmware DART";
+		ret = apple_dart_cio_cold_adopt(dcp->ext_darts[0]);
+	}
+	if (!ret) {
+		step = "display DART";
+		ret = apple_dart_cio_cold_adopt(dcp->ext_darts[1]);
+	}
+	for (unsigned int i = 0; i < 2; i++) {
+		finish = apple_dart_cio_finish(dcp->ext_darts[1 - i]);
+		if (!ret && finish) {
+			step = "DART owner";
+			ret = finish;
+		}
+	}
+	mutex_unlock(&dcp->lock);
+	if (ret)
+		goto fail;
+
+	mutex_lock(&owner->hpd_mutex);
+	iomfb_m4_ext_retire_endpoints(dcp);
+	mutex_unlock(&owner->hpd_mutex);
+
+	mutex_lock(&dcp->lock);
+	/* READY is not for the old session's queue. */
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	WRITE_ONCE(dcp->cold_adopting, true);
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+	step = "session reset";
+	dcp->cold_boot = true;
+	ret = iomfb_m4_session_reset(dcp, r);
+	if (!ret) {
+		dcp_m4_ext_reset_swap_state(r);
+		r->ext_local_calls = 0;
+		r->ext_prop_open = false;
+		r->ext_connected = false;
+		r->ext_width = 0;
+		r->ext_height = 0;
+		r->ext_cur_color = 0;
+		WRITE_ONCE(dcp->ext_dart_down, true);
+		/* The endpoints to come may send. */
+		spin_lock_irqsave(&dcp->state_lock, flags);
+		spin_lock(&owner->afk_tx_lock);
+		ret = dcp->error;
+		if (!ret) {
+			WRITE_ONCE(dcp->gated, false);
+			owner->afk_tx_closed = false;
+		}
+		spin_unlock(&owner->afk_tx_lock);
+		spin_unlock_irqrestore(&dcp->state_lock, flags);
+	}
+	if (!ret) {
+		step = "adoption";
+		ret = dcp_m4_adopt(dcp);
+	}
+	mutex_unlock(&dcp->lock);
+	if (ret)
+		goto fail;
+	step = "endpoints";
+	dcp_m4_probe_endpoints(dcp);
+	if (!dcp->ext_dptx_live) {
+		ret = -ENODEV;
+		goto fail;
+	}
+	mutex_lock(&dcp->lock);
+	step = "startup";
+	ret = dcp_m4_startup(dcp, r);
+	if (!ret) {
+		dcp->ext_stopped = false;
+		WRITE_ONCE(dcp->ext_idle_stopped, false);
+		WRITE_ONCE(dcp->cold_pending, false);
+		dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+		iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+	}
+	mutex_unlock(&dcp->lock);
+	if (ret)
+		goto fail;
+	/* As at the end of a sleep (iomfb_m4_resume()). */
+	apple_rtkit_flush_rx(dcp->rtkit);
+	atomic_inc(&dcp->ext_pm_epoch);
+	dev_info(dcp->dev, "external display session started again after a resume from disk (%lld ms)\n",
+		 ktime_ms_delta(ktime_get(), start));
+	return 0;
+fail:
+	dev_err(dcp->dev, "restart after a resume from disk failed at %s: %d; no external display here until a reboot\n",
+		step, ret);
+	mutex_lock(&dcp->lock);
+	dcp_m4_failed(dcp, ret);
+	/*
+	 * Down for good, as far as this driver goes: no use of its registers or
+	 * DARTs. Stopped as if while idle, so that a later resume leaves it
+	 * stopped. If its firmware has the DARTs in use already, they refuse a
+	 * later deep sleep or hibernation: its processor would still run then.
+	 */
+	iomfb_m4_ext_afk_pause_rx(dcp);
+	WRITE_ONCE(dcp->gated, true);
+	WRITE_ONCE(dcp->ext_idle_stopped, true);
+	WRITE_ONCE(dcp->cold_adopting, false);
+	WRITE_ONCE(dcp->cold_pending, false);
+	mutex_unlock(&dcp->lock);
+	return ret;
+}
+
+/*
+ * Start the internal display's session again after a resume from disk through
+ * a cold boot. The image holds the DCP powered down (iomfb_m4_power_gate());
+ * the boot loader has since powered it up, started its firmware and lit the
+ * panel, as at any boot, and the kernel that loaded the image left it alone.
+ * So the providers are only told that it is on, in the order of a power-up,
+ * its DARTs get this kernel's mappings back, and the firmware is adopted as at
+ * probe. After the PMP's own restore, before the DRM state is resumed. A
+ * failure fails the session: the display stays off until a reboot.
+ */
+int iomfb_m4_cold_restart(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	struct dcp_m4_timing timing;
+	struct dcp_m4_runtime *r;
+	ktime_t start = ktime_get();
+	unsigned long flags;
+	const char *step;
+	int ret;
+
+	if (!dcp || !READ_ONCE(dcp->cold_pending))
+		return 0;
+	if (dcp->external)
+		return iomfb_m4_ext_cold_restart(dcp);
+	cancel_delayed_work_sync(&dcp->gate_work);
+	cancel_delayed_work_sync(&dcp->idle_cache);
+	cancel_delayed_work_sync(&dcp->backlight_work);
+	cancel_work_sync(&dcp->adapt_work);
+	cancel_work_sync(&dcp->runtime->idle);
+
+	mutex_lock(&dcp->lock);
+	r = dcp->runtime;
+	timing = r->timing;
+	step = "CPU";
+	/* Before anything is written: the boot loader's DCP has to be running. */
+	ret = apple_pmgr_ps_consumer_adopt(dcp->dev);
+	if (!ret)
+		ret = apple_pmc_interface_consumer_on(dcp->dev);
+	if (!ret && !(readl(dcp->coproc + DCP_M4_CPU_CONTROL) & DCP_M4_CPU_RUN))
+		ret = -ENODEV;
+	if (!ret) {
+		step = "DART";
+		ret = apple_dart_dcp_cold_adopt(dcp->dev);
+	}
+	if (!ret)
+		ret = dcp->piodma ? apple_dart_dcp_cold_adopt(&dcp->piodma->dev) : -ENODEV;
+	if (ret)
+		goto fail;
+
+	/* No reply of the old session is waited for; READY is not for its queue. */
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	WRITE_ONCE(dcp->cold_adopting, true);
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+	step = "session reset";
+	dcp->cold_boot = true;
+	ret = iomfb_m4_session_reset(dcp, r);
+	if (!ret) {
+		WRITE_ONCE(dcp->gated, false);
+		step = "adoption";
+		ret = dcp_m4_adopt(dcp);
+	}
+	if (ret)
+		goto fail;
+	step = "startup";
+	ret = dcp_m4_startup(dcp, r);
+	if (!ret && (r->timing.hdisplay != timing.hdisplay ||
+		     r->timing.vdisplay != timing.vdisplay))
+		ret = -EINVAL;
+	if (!ret) {
+		step = "activation";
+		r->scanout_started = true;
+		ret = iomfb_m4_activate_locked(dcp);
+	}
+	if (ret)
+		goto fail;
+	/* Lit by the boot loader, with a black frame of ours now. */
+	dcp->display_off = false;
+	iomfb_m4_matrix_lost(dcp);
+	WRITE_ONCE(dcp->cold_pending, false);
+	mutex_unlock(&dcp->lock);
+	dev_info(dcp->dev, "display session started again after a resume from disk (%lld ms)\n",
+		 ktime_ms_delta(ktime_get(), start));
+	return 0;
+fail:
+	dev_err(dcp->dev, "restart after a resume from disk failed at %s: %d; display off until a reboot\n",
+		step, ret);
+	dcp_m4_failed(dcp, ret);
+	/* Down for good, as far as this driver goes: no use of its registers. */
+	WRITE_ONCE(dcp->gated, true);
+	WRITE_ONCE(dcp->cold_adopting, false);
+	WRITE_ONCE(dcp->cold_pending, false);
+	mutex_unlock(&dcp->lock);
 	return ret;
 }
 

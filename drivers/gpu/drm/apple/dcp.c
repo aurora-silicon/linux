@@ -655,8 +655,6 @@ static void dcp_s2r_check_dt(struct apple_dcp *dcp)
 		dev_info(dcp->dev, "firmware stop enabled (apple,sleep-tested)\n");
 }
 
-static bool dcp_hibernating(void);
-
 static bool dcp_shutdown_domains_off(struct apple_dcp *dcp)
 {
 	KUNIT_STATIC_STUB_REDIRECT(dcp_shutdown_domains_off, dcp);
@@ -12599,7 +12597,7 @@ static void dcp_platform_remove(struct platform_device *pdev)
  */
 static bool dcp_hib_in_progress;
 
-static bool dcp_hibernating(void)
+bool dcp_hibernating(void)
 {
 	return READ_ONCE(dcp_hib_in_progress);
 }
@@ -12607,7 +12605,7 @@ static bool dcp_hibernating(void)
 static int dcp_hib_prepare(struct apple_dcp *dcp);
 static bool dcp_t6041_hib_capable(void);
 #else
-static bool dcp_hibernating(void)
+bool dcp_hibernating(void)
 {
 	return false;
 }
@@ -12648,6 +12646,12 @@ VISIBLE_IF_KUNIT void dcp_platform_shutdown(struct platform_device *pdev)
 	 */
 	if (dcp && dcp_hibernating()) {
 		pr_emerg("dcp: hibernation power-off, skipping teardown\n");
+		/*
+		 * The panel's is down since .freeze. An external one may run
+		 * again since .thaw, but its IOMFB work is frozen.
+		 */
+		if (iomfb_is_m4(dcp))
+			return;
 		dcp_hdmi_connect_retry_stop(dcp);
 		iomfb_queue_stop(dcp);
 		cancel_delayed_work_sync(&dcp->bl_fallback_wq);
@@ -16922,7 +16926,8 @@ void dcp_dark_wake_end(struct platform_device *pdev)
  */
 static void dcp_t8132_sleep_release(struct apple_dcp *dcp)
 {
-	if (!dcp_is_t8132_ext(dcp) || pm_suspend_target_state != PM_SUSPEND_MEM)
+	if (!dcp_is_t8132_ext(dcp) ||
+	    (pm_suspend_target_state != PM_SUSPEND_MEM && !dcp_hibernating()))
 		return;
 	dcp_disable_typec_work(dcp, false);
 	/*
@@ -16940,7 +16945,7 @@ static void dcp_t8132_sleep_release(struct apple_dcp *dcp)
 }
 
 /* After the sleep, or a suspend that failed: the route back, then the link. */
-static void dcp_t8132_sleep_reconnect(struct apple_dcp *dcp)
+void dcp_t8132_sleep_reconnect(struct apple_dcp *dcp)
 {
 	if (!dcp->t8132_sleep_released)
 		return;
@@ -19762,9 +19767,12 @@ static int dcp_platform_freeze_common(struct device *dev, bool keep_awake)
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 	int ret;
 
-	/* The T8132 power-down keeps a retained session that no image can carry. */
+	/*
+	 * T8132: the DCPs go down as for a deep sleep, or the hibernation is
+	 * refused (iomfb_m4_suspend()), so the image holds them down.
+	 */
 	if (iomfb_is_m4(dcp))
-		return -EBUSY;
+		return dcp_platform_suspend(dev);
 	if (dcp_takeover_was_aborted(dcp))
 		return 0;
 	if (READ_ONCE(dcp->ext_dead)) {
@@ -19842,6 +19850,9 @@ static int dcp_platform_thaw(struct device *dev)
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
 	dcp->hib_poweroff_entered = false;
+	/* Its DARTs came back with it: nothing was deferred for them. */
+	if (iomfb_is_m4(dcp))
+		return dcp_platform_resume(dev);
 	/* The image is written, or hibernation failed: the firmware ran on. */
 	dcp_hib_darts(dcp, false);
 	if (dcp->hib_rx_held) {
@@ -19902,6 +19913,19 @@ static int dcp_platform_restore(struct device *dev)
 
 	if (dcp_takeover_was_aborted(dcp) || READ_ONCE(dcp->ext_dead))
 		return 0;
+	/*
+	 * T8132: down in the image. In the kernel that wrote it, as after a
+	 * thaw; after a cold boot it starts again after the PMP
+	 * (iomfb_m4_cold_restart()).
+	 */
+	if (iomfb_is_m4(dcp)) {
+		if (!pm_hibernate_restored_cold())
+			return dcp_platform_thaw(dev);
+		iomfb_m4_hib_cold(dcp);
+		if (!iomfb_m4_cold_pending(dcp))
+			dev_err(dev, "hibernation restore: display off until a reboot\n");
+		return 0;
+	}
 	/* Dropped at restore_early (dcp_platform_restore_early()); its DMA now. */
 	if (dcp_hib_is_ext(dcp) &&
 	    READ_ONCE(dcp->hib_phase) == DCP_HIB_QUIESCED) {

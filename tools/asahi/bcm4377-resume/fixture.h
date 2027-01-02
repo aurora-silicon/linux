@@ -195,7 +195,7 @@ static bool pm_dark_wake(void) { return dark_wake; }
 
 static void bcm4377_queue_rebind(struct bcm4377_data *b, const char *why, bool failure)
 {
-	assert(b == active && why && failure);
+	assert(b == active && why && failure == !!strcmp(why, "restored from hibernation"));
 	rebind_count++;
 }
 static void *kmalloc(size_t n,int flags) {return allocation_error?NULL:malloc(n);}
@@ -274,7 +274,10 @@ static int apple_radio_sleep_endpoint_prepare(struct device *d,
 }
 static int apple_radio_sleep_endpoint_suspended(struct device *d) { return 0; }
 static int apple_radio_sleep_endpoint_resume(struct device *d) { return 0; }
-static void apple_radio_sleep_endpoint_resumed(struct device *d, int result) {}
+static int endpoint_result;
+static void apple_radio_sleep_endpoint_resumed(struct device *d, int result) { endpoint_result = result; }
+static int restored_cold;
+static int pm_hibernate_restored_cold(void) { return restored_cold; }
 static int wake_irq_error, pci_save_error;
 static unsigned int wake_irq_disarms;
 static unsigned int wake_irq_calls, pci_save_calls;

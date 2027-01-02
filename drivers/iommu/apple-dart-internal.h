@@ -500,6 +500,14 @@ struct apple_dart {
 	 * and restores.
 	 */
 	bool host_off;
+	/*
+	 * With host_off, from a .restore through a cold boot until
+	 * apple_dart_host_cold_adopt(): the boot loader rebuilt the root
+	 * tables without this kernel's slots and its DCP uses them.
+	 */
+	bool host_off_cold;
+	/* Inside .freeze or .poweroff of a hibernation (apple_dart_freeze()). */
+	bool hib_freeze;
 	u32 off_streams, off_protect, off_lock;
 	/* Its clock-protection slice in the PS_PROT bank, if it has one. */
 	struct regmap *ps_prot;
@@ -570,6 +578,8 @@ struct apple_dart {
 	/* Serialize owned TCR publication against IRQ quarantine. */
 	spinlock_t managed_lock;
 	struct apple_dart_sleep *sleep_record;
+	/* The radio's DART as it was when a hibernation image was taken. */
+	struct apple_dart_sleep_state *hib_state;
 	struct apple_dart_cio *cio;
 	bool cio_active;
 	/* The CIO transaction is a system sleep's (apple_dart_cio_prepare()), not a runtime one. */
@@ -726,13 +736,21 @@ extern struct platform_driver apple_dart_driver;
 
 bool apple_dart_fault_pending(struct apple_dart *dart);
 void apple_dart_t8110_enable_errors(struct apple_dart *dart);
+#if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
+int apple_dart_cold_streams(struct apple_dart *dart, unsigned int *slots, const char **why);
+void apple_dart_cold_failed(struct apple_dart *dart, const char *why, int error);
+#endif
 
 /* apple-dart-sleep.c */
 int apple_dart_sleep_close(struct apple_dart *dart);
+int apple_dart_managed_hib_init(struct apple_dart *dart);
+void apple_dart_managed_hib_save(struct apple_dart *dart);
+int apple_dart_managed_hib_restore(struct apple_dart *dart);
 
 /* apple-dart-cio.c */
 int apple_dart_cio_init(struct apple_dart *dart, resource_size_t size, bool skip);
 void apple_dart_cio_release(struct apple_dart *dart);
+bool apple_dart_cio_down(struct apple_dart *dart);
 #if IS_ENABLED(CONFIG_KUNIT)
 int apple_dart_cio_claim(struct device *owner, struct apple_dart *dart,
 			 struct apple_dart_cio **state);

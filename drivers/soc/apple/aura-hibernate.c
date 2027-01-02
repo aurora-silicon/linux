@@ -310,7 +310,8 @@ static bool aura_fw_region_kept(u64 start, u64 size)
 {
 	u64 end = start + size, a;
 
-	if (end < start)
+	/* Nor in the last page, where the loop below would wrap. */
+	if (end < start || end > (U64_MAX & PAGE_MASK))
 		return false;
 	/*
 	 * Inside the range aura keeps from Linux below its device tree slot, where the boot
@@ -386,6 +387,66 @@ static bool aura_fdt_dma_ranges_identity(const void *fdt, int parent, u64 addr, 
 	return true;
 }
 
+/* The first reg entry of @region, whose parent translates no address. */
+static int aura_fdt_region_reg(const void *fdt, int region, u64 *phys, u64 *size)
+{
+	int parent = fdt_parent_offset(fdt, region), ac, sc, len;
+	const fdt32_t *prop;
+
+	if (parent < 0)
+		return -EINVAL;
+	prop = fdt_getprop(fdt, parent, "ranges", &len);
+	if (prop && len)
+		return -EINVAL;
+	ac = fdt_address_cells(fdt, parent);
+	sc = fdt_size_cells(fdt, parent);
+	prop = fdt_getprop(fdt, region, "reg", &len);
+	if (ac < 1 || ac > 2 || sc < 1 || sc > 2 || !prop ||
+	    len < (int)((ac + sc) * sizeof(*prop)))
+		return -EINVAL;
+	*phys = aura_fdt_read_cells(prop, ac);
+	*size = aura_fdt_read_cells(prop + ac, sc);
+	return 0;
+}
+
+/*
+ * Whether [@start, @start + @size), where @region is, touches no other enabled region beside it
+ * in /reserved-memory. One without a reg has no address yet and one of size 0 is a placeholder.
+ */
+static bool aura_fdt_region_alone(const void *fdt, int region, u64 start, u64 size)
+{
+	int parent = fdt_parent_offset(fdt, region), other, ac, sc, len, pos;
+	const fdt32_t *reg;
+	const char *status;
+
+	if (parent < 0)
+		return false;
+	ac = fdt_address_cells(fdt, parent);
+	sc = fdt_size_cells(fdt, parent);
+	if (ac < 1 || ac > 2 || sc < 1 || sc > 2)
+		return false;
+	fdt_for_each_subnode(other, fdt, parent) {
+		if (other == region)
+			continue;
+		status = fdt_getprop(fdt, other, "status", NULL);
+		if (status && strcmp(status, "okay") && strcmp(status, "ok"))
+			continue;
+		reg = fdt_getprop(fdt, other, "reg", &len);
+		if (!reg)
+			continue;
+		if (len % (int)((ac + sc) * sizeof(*reg)))
+			return false;
+		for (pos = 0; pos < len / (int)sizeof(*reg); pos += ac + sc) {
+			u64 base = aura_fdt_read_cells(reg + pos, ac);
+			u64 bytes = aura_fdt_read_cells(reg + pos + ac, sc);
+
+			if (bytes && (base <= start ? start - base < bytes : base - start < size))
+				return false;
+		}
+	}
+	return true;
+}
+
 /*
  * Reads the firmware memory-regions of @np (its memory-region phandles, each
  * region's reg and the iommu-addresses entry naming @np) from the device tree
@@ -398,7 +459,7 @@ static bool aura_fdt_dma_ranges_identity(const void *fdt, int parent, u64 addr, 
 int aura_hibernate_boot_fw_regions(struct device_node *np, struct aura_fw_region *out,
 				   unsigned int max)
 {
-	const fdt32_t *phandles, *p;
+	const fdt32_t *phandles;
 	unsigned int n = 0;
 	int node, parent, len, ret, i;
 	u32 own;
@@ -435,28 +496,16 @@ int aura_hibernate_boot_fw_regions(struct device_node *np, struct aura_fw_region
 		goto out;
 
 	for (i = 0; i < len / (int)sizeof(*phandles); i++) {
-		int region, rparent, ac, sc, cells, pos, plen;
-		const fdt32_t *reg, *iommu;
+		int region, cells, pos, plen;
+		const fdt32_t *iommu;
 		u64 phys, size, iova = 0, length = 0;
 		bool found = false;
 
 		region = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(phandles[i]));
 		if (region < 0)
 			goto out;
-		rparent = fdt_parent_offset(fdt, region);
-		if (rparent < 0)
+		if (aura_fdt_region_reg(fdt, region, &phys, &size))
 			goto out;
-		p = fdt_getprop(fdt, rparent, "ranges", &plen);
-		if (p && plen)
-			goto out;
-		ac = fdt_address_cells(fdt, rparent);
-		sc = fdt_size_cells(fdt, rparent);
-		reg = fdt_getprop(fdt, region, "reg", &plen);
-		if (ac < 1 || ac > 2 || sc < 1 || sc > 2 || !reg ||
-		    plen < (int)((ac + sc) * sizeof(*reg)))
-			goto out;
-		phys = aura_fdt_read_cells(reg, ac);
-		size = aura_fdt_read_cells(reg + ac, sc);
 
 		/* Entries: owner phandle, then an address and a size in the owner's bus cells. */
 		iommu = fdt_getprop(fdt, region, "iommu-addresses", &plen);
@@ -511,6 +560,71 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(aura_hibernate_boot_fw_regions);
+
+/*
+ * Reads where the device tree of the running boot puts the @index-th
+ * memory-region of @np. Unlike aura_hibernate_boot_fw_regions() this takes a
+ * region without iommu-addresses, such as a DCP's log, which only its firmware
+ * maps. Returns 0, -ENODEV when aura does not hand the tree over at a fixed
+ * address, -ENOENT without such a region, or -EBUSY when it is memory Linux owns
+ * or overlaps another reserved region of that boot. Those of the boot the kernel
+ * was started on say nothing here: the boot firmware may have moved them as well.
+ */
+int aura_hibernate_boot_region(struct device_node *np, unsigned int index, u64 *phys, u64 *size)
+{
+	int node, region, len, ret;
+	const fdt32_t *prop;
+	u64 start, bytes;
+	char *path;
+	void *fdt;
+
+	if (!aura_boot_dt || !np)
+		return -ENODEV;
+	path = kasprintf(GFP_KERNEL, "%pOF", np);
+	if (!path)
+		return -ENOMEM;
+	fdt = memremap(aura_boot_dt, AURA_BOOT_DT_MAX, MEMREMAP_WB);
+	if (!fdt) {
+		kfree(path);
+		return -ENOMEM;
+	}
+	ret = -EINVAL;
+	if (!aura_slot_tree_valid(fdt, aura_boot_dt, aura_layout))
+		goto out;
+	ret = -ENOENT;
+	node = fdt_path_offset(fdt, path);
+	if (node < 0)
+		goto out;
+	prop = fdt_getprop(fdt, node, "memory-region", &len);
+	if (!prop || len <= 0 || len % sizeof(*prop) || index >= len / sizeof(*prop))
+		goto out;
+	region = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(prop[index]));
+	if (region < 0)
+		goto out;
+	ret = -EINVAL;
+	if (aura_fdt_region_reg(fdt, region, &start, &bytes) || !bytes)
+		goto out;
+	if (!aura_fw_region_kept(start, bytes)) {
+		pr_warn("%pOF: this boot's memory-region %u [%#llx, +%#llx) is memory Linux owns\n",
+			np, index, start, bytes);
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!aura_fdt_region_alone(fdt, region, start, bytes)) {
+		pr_warn("%pOF: this boot's memory-region %u [%#llx, +%#llx) overlaps another one\n",
+			np, index, start, bytes);
+		ret = -EBUSY;
+		goto out;
+	}
+	*phys = start;
+	*size = bytes;
+	ret = 0;
+out:
+	memunmap(fdt);
+	kfree(path);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(aura_hibernate_boot_region);
 
 struct aura_hibernate_reprobe {
 	struct work_struct work;
@@ -714,8 +828,54 @@ static void __init aura_reservation_is_ram_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, aura_reservation_is_ram(&np, none));
 }
 
+static int __init aura_test_region(void *fdt, const char *name, u64 start, u64 size,
+				   const char *status)
+{
+	fdt64_t reg[] = { cpu_to_fdt64(start), cpu_to_fdt64(size) };
+
+	return fdt_begin_node(fdt, name) ?: fdt_property(fdt, "reg", reg, sizeof(reg)) ?:
+	       (status ? fdt_property_string(fdt, "status", status) : 0) ?: fdt_end_node(fdt);
+}
+
+/* A firmware region of this boot must not lie in another one of this boot. */
+static void __init aura_fdt_region_alone_test(struct kunit *test)
+{
+	const u64 log = 0x1000e768000ULL, len = 0x24000;
+	void *fdt = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	int region;
+
+	KUNIT_ASSERT_NOT_NULL(test, fdt);
+	KUNIT_ASSERT_EQ(test, fdt_create(fdt, SZ_4K), 0);
+	KUNIT_ASSERT_EQ(test, fdt_finish_reservemap(fdt), 0);
+	KUNIT_ASSERT_EQ(test, fdt_begin_node(fdt, ""), 0);
+	KUNIT_ASSERT_EQ(test, fdt_begin_node(fdt, "reserved-memory"), 0);
+	KUNIT_ASSERT_EQ(test, fdt_property_u32(fdt, "#address-cells", 2), 0);
+	KUNIT_ASSERT_EQ(test, fdt_property_u32(fdt, "#size-cells", 2), 0);
+	KUNIT_ASSERT_EQ(test, aura_test_region(fdt, "log", log, len, NULL), 0);
+	/* Right before and after it, a placeholder in it, and a disabled one. */
+	KUNIT_ASSERT_EQ(test, aura_test_region(fdt, "before", log - SZ_16K, SZ_16K, NULL), 0);
+	KUNIT_ASSERT_EQ(test, aura_test_region(fdt, "after", log + len, SZ_1M, "okay"), 0);
+	KUNIT_ASSERT_EQ(test, aura_test_region(fdt, "empty", log + SZ_16K, 0, NULL), 0);
+	KUNIT_ASSERT_EQ(test, aura_test_region(fdt, "off", log, SZ_16K, "disabled"), 0);
+	KUNIT_ASSERT_EQ(test, fdt_begin_node(fdt, "dynamic"), 0);
+	KUNIT_ASSERT_EQ(test, fdt_end_node(fdt), 0);
+	KUNIT_ASSERT_EQ(test, fdt_end_node(fdt), 0);
+	KUNIT_ASSERT_EQ(test, fdt_end_node(fdt), 0);
+	KUNIT_ASSERT_EQ(test, fdt_finish(fdt), 0);
+	region = fdt_path_offset(fdt, "/reserved-memory/log");
+	KUNIT_ASSERT_GE(test, region, 0);
+
+	KUNIT_EXPECT_TRUE(test, aura_fdt_region_alone(fdt, region, log, len));
+	/* One byte into either neighbour, all of one, and inside one. */
+	KUNIT_EXPECT_FALSE(test, aura_fdt_region_alone(fdt, region, log - 1, len));
+	KUNIT_EXPECT_FALSE(test, aura_fdt_region_alone(fdt, region, log, len + 1));
+	KUNIT_EXPECT_FALSE(test, aura_fdt_region_alone(fdt, region, log - SZ_1M, SZ_2M));
+	KUNIT_EXPECT_FALSE(test, aura_fdt_region_alone(fdt, region, log + len + SZ_16K, len));
+}
+
 static struct kunit_case __refdata aura_hibernate_test_cases[] = {
 	KUNIT_CASE(aura_reservation_is_ram_test),
+	KUNIT_CASE(aura_fdt_region_alone_test),
 	{}
 };
 
