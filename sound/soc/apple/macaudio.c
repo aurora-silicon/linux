@@ -39,6 +39,7 @@
 #include <sound/core.h>
 #include <sound/jack.h>
 #include <sound/pcm.h>
+#include <sound/pcm_params.h>
 #include <sound/simple_card_utils.h>
 #include <sound/soc.h>
 #include <sound/soc-jack.h>
@@ -69,6 +70,9 @@
  *  TAS2764  24.576 MHz
  */
 #define MACAUDIO_MAX_BCLK_FREQ	24576000
+
+/* The speaker protection models are qualified only at this PCM rate. */
+#define MACAUDIO_SPEAKER_RATE	48000
 
 #define SPEAKER_MAGIC_VALUE (s32)0xdec1be15
 /* Primary, Secondary and Speaker Sense */
@@ -3571,6 +3575,10 @@ static int macaudio_dpcm_hw_params(struct snd_pcm_substream *substream,
 
 			return 0;
 		} else {
+			/* DPCM can add this route after the front-end was opened. */
+			if (params_rate(params) != MACAUDIO_SPEAKER_RATE)
+				return -EINVAL;
+
 			/*
 			 * Set the sense PCM rate control to inform userspace of the
 			 * new sample rate.
@@ -3637,6 +3645,15 @@ static int macaudio_fe_startup(struct snd_pcm_substream *substream)
 					   0, ma->max_channels);
 	if (ret < 0)
 		return ret;
+
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+	    macaudio_fe_drives_speakers(ma, rtd, substream->stream)) {
+		ret = snd_pcm_hw_constraint_single(substream->runtime,
+						   SNDRV_PCM_HW_PARAM_RATE,
+						   MACAUDIO_SPEAKER_RATE);
+		if (ret < 0)
+			return ret;
+	}
 
 	max_rate = MACAUDIO_MAX_BCLK_FREQ / props->bclk_ratio;
 	ret = snd_pcm_hw_constraint_minmax(substream->runtime,
