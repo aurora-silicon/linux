@@ -13,6 +13,7 @@
 
 #include <kunit/static_stub.h>
 
+#include "av.h"
 #include "dcp.h"
 #include "dcp-fabric.h"
 #include "dcp-fabric-effects.h"
@@ -904,6 +905,8 @@ bool dcp_hdmi_connect_fixed(void *ctx)
 	dcp_hdmi_connect_failed(dcp, ret);
 	if (!ret) {
 		hpd_dropped = xchg(&dcp->hdmi_hpd_dropped, false);
+		if (hpd_dropped && dcp->avep && !READ_ONCE(dcp->crashed))
+			av_service_connect(dcp);
 		con = READ_ONCE(dcp->connector);
 		if (!READ_ONCE(dcp->crashed) && !dcp->external &&
 		    dcp_hdmi_hpd_retrain_needed(was_connected, hpd_dropped,
