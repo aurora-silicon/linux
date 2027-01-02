@@ -251,6 +251,50 @@ impl Firmware {
         shim::sleep_stop_now(self.raw_dev, crate::sleep::policy_flags(self.spec), peers)
     }
 
+    /// Saves the SGX SRAM and registers the stop `apple-sleep` runs at the sleep's commit. An error
+    /// means the firmware still runs.
+    fn stage_a_commit_prepare(&self, peers: [shim::SleepPeer; 2]) -> Result<*mut c_void> {
+        let null = core::ptr::null_mut();
+        let flags = crate::sleep::policy_flags(self.spec);
+        // The SRAM window and the commit-time stop both want the GFX domain held on by hand.
+        if crate::sleep::stop_holds_gpu(self.spec) { self.pause_auto_pm()?; }
+        if let Some(sram) = self.spec.sleep_sram {
+            if self.sgx_base.is_null() {
+                return Err(ENODEV);
+            }
+            // As in drm/asahi, confirm ps_gfx is on before touching the SRAM window.
+            if flags & crate::sleep::SLEEP_F_COMMIT_SRAM != 0 {
+                shim::sleep_sram_ready(self.raw_dev)?;
+            }
+            let snap = crate::sleep::SramSnapshot::save(self.sgx_size, sram, |off| {
+                // SAFETY: SramSnapshot::save verified offset + save_len <= sgx_size.
+                unsafe { shim::readq(self.sgx_base.add(off)) }
+            })?;
+            *self.stage_a_sram.lock() = Some(snap);
+        }
+        let runtime = if self.spec.is_tier3() {
+            let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
+            if let Err(e) = rt.sleep_prepare(&self.crashed) {
+                *self.stage_a_sram.lock() = None;
+                if !rt.healthy.load(Ordering::Acquire) {
+                    self.fail_stop("Tier 3 sleep preparation lost device health");
+                }
+                return Err(e);
+            }
+            Some(rt)
+        } else { None };
+        let result = shim::sleep_commit_prepare(self.raw_dev, flags, peers, null, null);
+        if result.is_err() {
+            *self.stage_a_sram.lock() = None;
+            if let Some(rt) = runtime {
+                if rt.sleep_complete(false, &self.crashed).is_err() {
+                    self.fail_stop("Tier 3 sleep rollback failed");
+                }
+            }
+        }
+        result
+    }
+
     fn stage_a_register_stop(&self, allow_live: bool) -> Result<*mut c_void> {
         if !self.stage_a_mmio_supported() { return Err(ENODEV); }
         let peers = crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role));
@@ -259,50 +303,16 @@ impl Firmware {
             if self.any_work_in_flight() || self.kick_in_flight.load(Ordering::Acquire) != 0 {
                 return Err(EBUSY);
             }
-            if self.spec.sleep_stop == crate::chip::SleepStop::Prepare {
-                let stopped = self.stage_a_stop_now(peers);
-                if stopped.is_err() {
-                    *self.stage_a_sram.lock() = None;
-                    if crate::sleep::stop_holds_gpu(self.spec) { self.enable_auto_pm(); }
-                }
-                return stopped;
-            }
-            let flags = crate::sleep::policy_flags(self.spec);
-            if let Some(sram) = self.spec.sleep_sram {
-                if self.sgx_base.is_null() {
-                    return Err(ENODEV);
-                }
-                // As in drm/asahi, confirm ps_gfx is on before touching the SRAM window.
-                if flags & crate::sleep::SLEEP_F_COMMIT_SRAM != 0 {
-                    shim::sleep_sram_ready(self.raw_dev)?;
-                }
-                let snap = crate::sleep::SramSnapshot::save(self.sgx_size, sram, |off| {
-                    // SAFETY: SramSnapshot::save verified offset + save_len <= sgx_size.
-                    unsafe { shim::readq(self.sgx_base.add(off)) }
-                })?;
-                *self.stage_a_sram.lock() = Some(snap);
-            }
-            let runtime = if self.spec.is_tier3() {
-                let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
-                if let Err(e) = rt.sleep_prepare(&self.crashed) {
-                    *self.stage_a_sram.lock() = None;
-                    if !rt.healthy.load(Ordering::Acquire) {
-                        self.fail_stop("Tier 3 sleep preparation lost device health");
-                    }
-                    return Err(e);
-                }
-                Some(rt)
-            } else { None };
-            let result = shim::sleep_commit_prepare(self.raw_dev, flags, peers, null, null);
-            if result.is_err() {
+            let stopped = if self.spec.sleep_stop == crate::chip::SleepStop::Prepare {
+                self.stage_a_stop_now(peers)
+            } else {
+                self.stage_a_commit_prepare(peers)
+            };
+            if stopped.is_err() {
                 *self.stage_a_sram.lock() = None;
-                if let Some(rt) = runtime {
-                    if rt.sleep_complete(false, &self.crashed).is_err() {
-                        self.fail_stop("Tier 3 sleep rollback failed");
-                    }
-                }
+                if crate::sleep::stop_holds_gpu(self.spec) { self.enable_auto_pm(); }
             }
-            return result;
+            return stopped;
         }
         let ack = self.channel_acks.lock();
         let pending = ack.head != ack.tail || ack.overflow.iter().any(|&v| v != 0);
@@ -898,6 +908,8 @@ impl Firmware {
             crate::sleep::CompleteAction::ParkRefused => self.stage_a_park_refused(),
             crate::sleep::CompleteAction::AbortedBeforeStop => {
                 *self.stage_a_sram.lock() = None;
+                // The firmware never stopped, and still has its idle policy.
+                if crate::sleep::stop_holds_gpu(self.spec) { self.enable_auto_pm(); }
                 if self.spec.is_tier3() {
                     let rt = self.tier3.lock().clone();
                     let res = rt.ok_or(ENODEV).and_then(|r| r.sleep_complete(false, &self.crashed));

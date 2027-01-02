@@ -596,6 +596,10 @@ mod suite {
         check_words!(rd64, &bundle_c; rt + 0x028 => pva_c + 0x408, rt + 0x1a8 => pva_c + 0x08);
         check_words!(rd32, &glob_c; 0x0e2d + 0x408 => 3, 0x0e31 + 0x408 => 1);
         check_words!(rd32, &pwr_c; 0x2f34 => 0, 0x6ac8 => 0, 0x62b4 => 0);
+        /* T6034 has the same image and layout, and powers the GPU off while idle. */
+        let (root_h, _, glob_h, _, _, _) = build(ok!(chip::lookup_by_id(0x6034)));
+        eqs!(rd64(&root_h, 0) => abi::ROOT_VER_CLASSIC_G15C_27_2);
+        check_words!(rd32, &glob_h; 0x0e2d + 0x408 => 3, 0x09bc => 40, 0x09c0 => 2);
 
         /* G16G regression check: G16G root version + globals +4, no G15G words. */
         let (root_4, _, glob_4, pwr_4, _, _) = build(g16g);

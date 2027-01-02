@@ -35,8 +35,8 @@ mod suite {
     #[test]
     fn test_idle_power_off_and_powered_access() {
         use chip::PoweredAccess as P;
-        /* Stock g16/hw.rs `FwLayout::{idle_power_off, powered}`, which holds T6030 powered. */
-        const IDLE_OFF: &[u32] = &[0x8122, 0x6030, 0x8132];
+        /* Stock g16/hw.rs `FwLayout::{idle_power_off, powered}`, which holds T6030 and T6034 powered. */
+        const IDLE_OFF: &[u32] = &[0x8122, 0x6030, 0x6034, 0x8132];
         for spec in chip::CHIPS.iter() {
             let idle = IDLE_OFF.contains(&spec.chip_id);
             let access = match (idle, spec.chip_id) {
