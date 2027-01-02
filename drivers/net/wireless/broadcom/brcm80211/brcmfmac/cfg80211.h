@@ -6,6 +6,8 @@
 #ifndef BRCMFMAC_CFG80211_H
 #define BRCMFMAC_CFG80211_H
 
+#include <linux/spinlock.h>
+
 /* for brcmu_d11inf */
 #include <brcmu_d11.h>
 #include <brcmu_wifi.h>
@@ -238,6 +240,14 @@ struct vif_saved_ie {
 	u32 assoc_res_ie_len;
 };
 
+#define BRCMF_AP_FW_DEL_MAX		32
+#define BRCMF_AP_FW_DEL_WINDOW		msecs_to_jiffies(2000)
+
+struct brcmf_ap_fw_del {
+	u8 mac[ETH_ALEN];
+	unsigned long expires;
+};
+
 /**
  * struct brcmf_cfg80211_vif - virtual interface specific information.
  *
@@ -261,6 +271,8 @@ struct vif_saved_ie {
  * @cqm_rssi_low: Lower RSSI limit for CQM monitoring
  * @cqm_rssi_high: Upper RSSI limit for CQM monitoring
  * @cqm_rssi_last: Last RSSI reading for CQM monitoring
+ * @ap_fw_del_lock: protects @ap_fw_del between firmware events and nl80211 ops.
+ * @ap_fw_del: recent firmware-reported AP station disconnects awaiting userspace cleanup.
  */
 struct brcmf_cfg80211_vif {
 	struct brcmf_if *ifp;
@@ -282,6 +294,8 @@ struct brcmf_cfg80211_vif {
 	s32 cqm_rssi_low;
 	s32 cqm_rssi_high;
 	s32 cqm_rssi_last;
+	spinlock_t ap_fw_del_lock; /* protects ap_fw_del */
+	struct brcmf_ap_fw_del ap_fw_del[BRCMF_AP_FW_DEL_MAX];
 };
 
 /* association inform */

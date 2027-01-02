@@ -1028,6 +1028,90 @@ static bool brcmf_is_apmode(struct brcmf_cfg80211_vif *vif)
 	return iftype == NL80211_IFTYPE_AP || iftype == NL80211_IFTYPE_P2P_GO;
 }
 
+static void brcmf_ap_fw_del_record(struct brcmf_cfg80211_vif *vif,
+				   const u8 *mac)
+{
+	unsigned long now = jiffies;
+	unsigned long expires = now + BRCMF_AP_FW_DEL_WINDOW;
+	struct brcmf_ap_fw_del *slot = NULL;
+	struct brcmf_ap_fw_del *oldest = NULL;
+	unsigned int i;
+
+	if (!is_valid_ether_addr(mac))
+		return;
+
+	spin_lock(&vif->ap_fw_del_lock);
+	for (i = 0; i < ARRAY_SIZE(vif->ap_fw_del); i++) {
+		struct brcmf_ap_fw_del *entry = &vif->ap_fw_del[i];
+
+		if (ether_addr_equal(entry->mac, mac)) {
+			entry->expires = expires;
+			spin_unlock(&vif->ap_fw_del_lock);
+			return;
+		}
+		if (!slot && (is_zero_ether_addr(entry->mac) ||
+			      time_after_eq(now, entry->expires)))
+			slot = entry;
+		if (!oldest || time_before(entry->expires, oldest->expires))
+			oldest = entry;
+	}
+	if (!slot)
+		slot = oldest;
+	ether_addr_copy(slot->mac, mac);
+	slot->expires = expires;
+	spin_unlock(&vif->ap_fw_del_lock);
+}
+
+static bool brcmf_ap_fw_del_consume(struct brcmf_cfg80211_vif *vif,
+				    const u8 *mac)
+{
+	unsigned long now = jiffies;
+	unsigned int i;
+
+	if (!is_valid_ether_addr(mac))
+		return false;
+
+	spin_lock(&vif->ap_fw_del_lock);
+	for (i = 0; i < ARRAY_SIZE(vif->ap_fw_del); i++) {
+		struct brcmf_ap_fw_del *entry = &vif->ap_fw_del[i];
+
+		if (ether_addr_equal(entry->mac, mac)) {
+			bool active = time_before(now, entry->expires);
+
+			eth_zero_addr(entry->mac);
+			spin_unlock(&vif->ap_fw_del_lock);
+			return active;
+		}
+	}
+	spin_unlock(&vif->ap_fw_del_lock);
+	return false;
+}
+
+static void brcmf_ap_fw_del_clear(struct brcmf_cfg80211_vif *vif,
+				  const u8 *mac)
+{
+	unsigned int i;
+
+	if (!is_valid_ether_addr(mac))
+		return;
+
+	spin_lock(&vif->ap_fw_del_lock);
+	for (i = 0; i < ARRAY_SIZE(vif->ap_fw_del); i++) {
+		if (ether_addr_equal(vif->ap_fw_del[i].mac, mac)) {
+			eth_zero_addr(vif->ap_fw_del[i].mac);
+			break;
+		}
+	}
+	spin_unlock(&vif->ap_fw_del_lock);
+}
+
+static void brcmf_ap_fw_del_flush(struct brcmf_cfg80211_vif *vif)
+{
+	spin_lock(&vif->ap_fw_del_lock);
+	memset(vif->ap_fw_del, 0, sizeof(vif->ap_fw_del));
+	spin_unlock(&vif->ap_fw_del_lock);
+}
+
 static bool brcmf_is_ibssmode(struct brcmf_cfg80211_vif *vif)
 {
 	return vif->wdev.iftype == NL80211_IFTYPE_ADHOC;
@@ -3504,6 +3588,8 @@ brcmf_cfg80211_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 	}
 
 	err = send_key_to_dongle(ifp, key);
+	if (!err && ext_key && brcmf_is_apmode(ifp->vif))
+		brcmf_ap_fw_del_clear(ifp->vif, mac_addr);
 	if (ext_key || err)
 		goto done;
 
@@ -7568,6 +7654,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 	}
 
 	brcmf_config_ap_mgmt_ie(ifp->vif, &settings->beacon);
+	brcmf_ap_fw_del_flush(ifp->vif);
 	set_bit(BRCMF_VIF_STATUS_AP_CREATED, &ifp->vif->sme_state);
 	brcmf_net_setcarrier(ifp, true);
 
@@ -7609,6 +7696,7 @@ static int brcmf_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *ndev,
 
 		if (ifp->vif->mbss) {
 			err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
+			brcmf_ap_fw_del_flush(ifp->vif);
 			return err;
 		}
 
@@ -7646,6 +7734,7 @@ static int brcmf_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *ndev,
 			bphy_err(drvr, "bss_enable config failed %d\n", err);
 	}
 	brcmf_set_mpc(ifp, 1);
+	brcmf_ap_fw_del_flush(ifp->vif);
 	clear_bit(BRCMF_VIF_STATUS_AP_CREATED, &ifp->vif->sme_state);
 	brcmf_configure_arp_nd_offload(ifp, true);
 	brcmf_net_setcarrier(ifp, false);
@@ -7685,6 +7774,24 @@ brcmf_cfg80211_del_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	if (!check_vif_up(ifp->vif))
 		return -EIO;
 
+	/*
+	 * After a firmware-reported AP station disconnect, userspace (e.g.
+	 * hostapd_notif_disassoc -> ap_free_sta -> sta_remove) echoes
+	 * NL80211_CMD_DEL_STATION with no subtype or reason, which nl80211
+	 * defaults to DEAUTH with reason 2. When a client returns without
+	 * having sent a prior deauth/disassoc, firmware has already accepted
+	 * the new association before this cleanup arrives; forwarding
+	 * SCB_DEAUTHENTICATE_FOR_REASON would kick the new session.
+	 */
+	if (brcmf_is_apmode(ifp->vif) &&
+	    params->subtype == (IEEE80211_STYPE_DEAUTH >> 4) &&
+	    params->reason_code == WLAN_REASON_PREV_AUTH_NOT_VALID &&
+	    brcmf_ap_fw_del_consume(ifp->vif, params->mac)) {
+		brcmf_dbg(TRACE, "Skip redundant del_station %pM\n",
+			  params->mac);
+		return 0;
+	}
+
 	memcpy(&scbval.ea, params->mac, ETH_ALEN);
 	scbval.val = cpu_to_le32(params->reason_code);
 	err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_SCB_DEAUTHENTICATE_FOR_REASON,
@@ -7716,12 +7823,15 @@ brcmf_cfg80211_change_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	if (!(params->sta_flags_mask & BIT(NL80211_STA_FLAG_AUTHORIZED)))
 		return 0;
 
-	if (params->sta_flags_set & BIT(NL80211_STA_FLAG_AUTHORIZED))
+	if (params->sta_flags_set & BIT(NL80211_STA_FLAG_AUTHORIZED)) {
+		if (brcmf_is_apmode(ifp->vif))
+			brcmf_ap_fw_del_clear(ifp->vif, mac);
 		err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_SET_SCB_AUTHORIZE,
 					     (void *)mac, ETH_ALEN);
-	else
+	} else {
 		err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_SET_SCB_DEAUTHORIZE,
 					     (void *)mac, ETH_ALEN);
+	}
 	if (err < 0)
 		bphy_err(drvr, "Setting SCB (de-)authorize failed, %d\n", err);
 
@@ -8318,6 +8428,7 @@ struct brcmf_cfg80211_vif *brcmf_alloc_vif(struct brcmf_cfg80211_info *cfg,
 	init_completion(&vif->mgmt_tx);
 	init_completion(&vif->link_down);
 	init_completion(&vif->join_cancel_done);
+	spin_lock_init(&vif->ap_fw_del_lock);
 
 	brcmf_init_prof(&vif->profile);
 
@@ -9161,6 +9272,7 @@ brcmf_notify_connect_status_ap(struct brcmf_cfg80211_info *cfg,
 			       struct net_device *ndev,
 			       const struct brcmf_event_msg *e, void *data)
 {
+	struct brcmf_if *ifp = netdev_priv(ndev);
 	struct brcmf_pub *drvr = cfg->pub;
 	static int generation;
 	u32 event = e->event_code;
@@ -9198,6 +9310,7 @@ brcmf_notify_connect_status_ap(struct brcmf_cfg80211_info *cfg,
 	} else if ((event == BRCMF_E_DISASSOC_IND) ||
 		   (event == BRCMF_E_DEAUTH_IND) ||
 		   (event == BRCMF_E_DEAUTH)) {
+		brcmf_ap_fw_del_record(ifp->vif, e->addr);
 		cfg80211_del_sta(ndev->ieee80211_ptr, e->addr, GFP_KERNEL);
 	}
 	return 0;
@@ -12227,8 +12340,231 @@ static struct kunit_suite brcmf_ie_parse_suite = {
 	.test_cases = brcmf_ie_parse_cases,
 };
 
+struct brcmf_ap_del_sta_test_ctx {
+	struct wiphy *wiphy;
+	struct brcmf_pub *drvr;
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_cfg80211_vif *vif;
+	struct net_device *ndev;
+	struct brcmf_if *ifp;
+	struct brcmf_bus bus_if;
+	struct brcmf_proto proto;
+	unsigned int deauth_calls;
+	unsigned int auth_calls;
+	u8 last_deauth_mac[ETH_ALEN];
+	u32 last_deauth_reason;
+};
+
+static int brcmf_ap_del_sta_test_set_dcmd(struct brcmf_pub *drvr, int ifidx,
+					  uint cmd, void *buf, uint len,
+					  int *fwerr)
+{
+	struct brcmf_ap_del_sta_test_ctx *ctx = drvr->proto->pd;
+
+	if (fwerr)
+		*fwerr = 0;
+	if (cmd == BRCMF_C_SCB_DEAUTHENTICATE_FOR_REASON &&
+	    len >= sizeof(struct brcmf_scb_val_le)) {
+		const struct brcmf_scb_val_le *scbval = buf;
+
+		ctx->deauth_calls++;
+		ether_addr_copy(ctx->last_deauth_mac, scbval->ea);
+		ctx->last_deauth_reason = le32_to_cpu(scbval->val);
+	} else if (cmd == BRCMF_C_SET_SCB_AUTHORIZE) {
+		ctx->auth_calls++;
+	}
+	return 0;
+}
+
+static struct brcmf_ap_del_sta_test_ctx *
+brcmf_ap_del_sta_test_alloc(struct kunit *test, enum nl80211_iftype iftype)
+{
+	struct brcmf_ap_del_sta_test_ctx *ctx;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	ctx->wiphy = kunit_kzalloc(test, sizeof(*ctx->wiphy) +
+				   sizeof(*ctx->drvr), GFP_KERNEL);
+	ctx->cfg = kunit_kzalloc(test, sizeof(*ctx->cfg), GFP_KERNEL);
+	ctx->vif = kunit_kzalloc(test, sizeof(*ctx->vif), GFP_KERNEL);
+	ctx->ndev = kunit_kzalloc(test, sizeof(*ctx->ndev) +
+				  sizeof(*ctx->ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->cfg);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->vif);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->ndev);
+
+	ctx->drvr = wiphy_priv(ctx->wiphy);
+	ctx->cfg->pub = ctx->drvr;
+	ctx->cfg->wiphy = ctx->wiphy;
+	ctx->drvr->config = ctx->cfg;
+	ctx->drvr->wiphy = ctx->wiphy;
+	mutex_init(&ctx->drvr->proto_block);
+	ctx->bus_if.state = BRCMF_BUS_UP;
+	ctx->drvr->bus_if = &ctx->bus_if;
+	ctx->proto.set_dcmd = brcmf_ap_del_sta_test_set_dcmd;
+	ctx->proto.pd = ctx;
+	ctx->drvr->proto = &ctx->proto;
+
+	ctx->ifp = netdev_priv(ctx->ndev);
+	ctx->ifp->drvr = ctx->drvr;
+	ctx->ifp->vif = ctx->vif;
+	ctx->ifp->ndev = ctx->ndev;
+	ctx->vif->ifp = ctx->ifp;
+	ctx->vif->wdev.wiphy = ctx->wiphy;
+	ctx->vif->wdev.netdev = ctx->ndev;
+	ctx->vif->wdev.iftype = iftype;
+	ctx->ndev->ieee80211_ptr = &ctx->vif->wdev;
+	spin_lock_init(&ctx->vif->ap_fw_del_lock);
+	set_bit(BRCMF_VIF_STATUS_READY, &ctx->vif->sme_state);
+	set_bit(BRCMF_VIF_STATUS_AP_CREATED, &ctx->vif->sme_state);
+
+	return ctx;
+}
+
+static void brcmf_ap_del_station_skips_fw_echo_test(struct kunit *test)
+{
+	static const u8 sta1[ETH_ALEN] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01 };
+	static const u8 sta2[ETH_ALEN] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02 };
+	static const u8 bcast[ETH_ALEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	struct brcmf_ap_del_sta_test_ctx *ctx;
+	struct station_del_parameters del = {
+		.mac = sta1,
+		.subtype = IEEE80211_STYPE_DEAUTH >> 4,
+		.reason_code = WLAN_REASON_PREV_AUTH_NOT_VALID,
+	};
+	struct station_parameters chg = {
+		.sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED),
+		.sta_flags_set = BIT(NL80211_STA_FLAG_AUTHORIZED),
+	};
+
+	ctx = brcmf_ap_del_sta_test_alloc(test, NL80211_IFTYPE_AP);
+
+	/* Active kick with no prior firmware disconnect reaches firmware. */
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_del_station(ctx->wiphy,
+							 &ctx->vif->wdev, &del), 0);
+	KUNIT_EXPECT_EQ(test, ctx->deauth_calls, 1U);
+	KUNIT_EXPECT_MEMEQ(test, ctx->last_deauth_mac, sta1, ETH_ALEN);
+	KUNIT_EXPECT_EQ(test, ctx->last_deauth_reason,
+			(u32)WLAN_REASON_PREV_AUTH_NOT_VALID);
+
+	/* Firmware disconnect echo (default DEAUTH reason 2) is consumed once. */
+	brcmf_ap_fw_del_record(ctx->vif, sta1);
+	brcmf_ap_fw_del_record(ctx->vif, sta1); /* duplicate event stays 1 entry */
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_del_station(ctx->wiphy,
+							 &ctx->vif->wdev, &del), 0);
+	KUNIT_EXPECT_EQ(test, ctx->deauth_calls, 1U);
+
+	/* A subsequent explicit del_station for the same STA reaches firmware. */
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_del_station(ctx->wiphy,
+							 &ctx->vif->wdev, &del), 0);
+	KUNIT_EXPECT_EQ(test, ctx->deauth_calls, 2U);
+
+	/* Explicit DISASSOC (e.g. ACL reject) or non-2 reason is never skipped. */
+	brcmf_ap_fw_del_record(ctx->vif, sta1);
+	del.subtype = IEEE80211_STYPE_DISASSOC >> 4;
+	del.reason_code = WLAN_REASON_UNSPECIFIED;
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_del_station(ctx->wiphy,
+							 &ctx->vif->wdev, &del), 0);
+	KUNIT_EXPECT_EQ(test, ctx->deauth_calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->last_deauth_reason, (u32)WLAN_REASON_UNSPECIFIED);
+
+	del.subtype = IEEE80211_STYPE_DEAUTH >> 4;
+	del.reason_code = WLAN_REASON_4WAY_HANDSHAKE_TIMEOUT;
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_del_station(ctx->wiphy,
+							 &ctx->vif->wdev, &del), 0);
+	KUNIT_EXPECT_EQ(test, ctx->deauth_calls, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->last_deauth_reason,
+			(u32)WLAN_REASON_4WAY_HANDSHAKE_TIMEOUT);
+
+	/* Authorizing the rejoined STA clears any unconsumed pending record. */
+	del.reason_code = WLAN_REASON_PREV_AUTH_NOT_VALID;
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_change_station(ctx->wiphy,
+							    &ctx->vif->wdev,
+							    sta1, &chg), 0);
+	KUNIT_EXPECT_EQ(test, ctx->auth_calls, 1U);
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_del_station(ctx->wiphy,
+							 &ctx->vif->wdev, &del), 0);
+	KUNIT_EXPECT_EQ(test, ctx->deauth_calls, 5U);
+
+	/* Expired record does not swallow a later del_station. */
+	brcmf_ap_fw_del_record(ctx->vif, sta2);
+	ctx->vif->ap_fw_del[0].expires = jiffies - 1;
+	del.mac = sta2;
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_del_station(ctx->wiphy,
+							 &ctx->vif->wdev, &del), 0);
+	KUNIT_EXPECT_EQ(test, ctx->deauth_calls, 6U);
+
+	/* Flush clears pending records and broadcast always passes through. */
+	brcmf_ap_fw_del_record(ctx->vif, sta2);
+	brcmf_ap_fw_del_flush(ctx->vif);
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_del_station(ctx->wiphy,
+							 &ctx->vif->wdev, &del), 0);
+	KUNIT_EXPECT_EQ(test, ctx->deauth_calls, 7U);
+
+	del.mac = bcast;
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_del_station(ctx->wiphy,
+							 &ctx->vif->wdev, &del), 0);
+	KUNIT_EXPECT_EQ(test, ctx->deauth_calls, 8U);
+}
+
+static void brcmf_ap_del_station_table_eviction_and_non_ap_test(struct kunit *test)
+{
+	struct brcmf_ap_del_sta_test_ctx *ap_ctx;
+	struct brcmf_ap_del_sta_test_ctx *sta_ctx;
+	u8 mac[ETH_ALEN] = { 0x02, 0x10, 0x20, 0x30, 0x40, 0x00 };
+	struct station_del_parameters del = {
+		.mac = mac,
+		.subtype = IEEE80211_STYPE_DEAUTH >> 4,
+		.reason_code = WLAN_REASON_PREV_AUTH_NOT_VALID,
+	};
+	unsigned int i;
+
+	ap_ctx = brcmf_ap_del_sta_test_alloc(test, NL80211_IFTYPE_AP);
+	for (i = 0; i <= BRCMF_AP_FW_DEL_MAX; i++) {
+		mac[5] = i + 1;
+		brcmf_ap_fw_del_record(ap_ctx->vif, mac);
+		/* Make slot 0 strictly oldest to test deterministic eviction. */
+		if (i == 0)
+			ap_ctx->vif->ap_fw_del[0].expires = jiffies + 1;
+	}
+
+	/* Entry 1 was evicted, latest entry is present and skipped once. */
+	mac[5] = BRCMF_AP_FW_DEL_MAX + 1;
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_del_station(ap_ctx->wiphy,
+							 &ap_ctx->vif->wdev,
+							 &del), 0);
+	KUNIT_EXPECT_EQ(test, ap_ctx->deauth_calls, 0U);
+
+	mac[5] = 1;
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_del_station(ap_ctx->wiphy,
+							 &ap_ctx->vif->wdev,
+							 &del), 0);
+	KUNIT_EXPECT_EQ(test, ap_ctx->deauth_calls, 1U);
+
+	/* Non-AP interfaces are unaffected. */
+	sta_ctx = brcmf_ap_del_sta_test_alloc(test, NL80211_IFTYPE_STATION);
+	brcmf_ap_fw_del_record(sta_ctx->vif, mac);
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_del_station(sta_ctx->wiphy,
+							 &sta_ctx->vif->wdev,
+							 &del), 0);
+	KUNIT_EXPECT_EQ(test, sta_ctx->deauth_calls, 1U);
+}
+
+static struct kunit_case brcmf_ap_del_sta_cases[] = {
+	KUNIT_CASE(brcmf_ap_del_station_skips_fw_echo_test),
+	KUNIT_CASE(brcmf_ap_del_station_table_eviction_and_non_ap_test),
+	{}
+};
+
+static struct kunit_suite brcmf_ap_del_sta_suite = {
+	.name = "brcmfmac-ap-del-station",
+	.test_cases = brcmf_ap_del_sta_cases,
+};
+
 kunit_test_suites(&brcmf_escan_teardown_suite, &brcmf_ie_parse_suite,
-		  &brcmf_fwsup_roam_suite);
+		  &brcmf_fwsup_roam_suite, &brcmf_ap_del_sta_suite);
 #endif
 
 #if IS_ENABLED(CONFIG_BRCMFMAC_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
