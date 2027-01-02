@@ -13,10 +13,25 @@
 
 /* How long HPD of a powered-off Type-C DP display may stay low before unplugging. */
 #define DCP_TYPEC_OFF_UNPLUG_MS	3000
+/*
+ * How long a powered-off Thunderbolt DP display's tunnel may stay down across
+ * a standby HPD bounce before reporting the unplug to DRM.
+ */
+#define DCP_TB_OFF_UNPLUG_MS	5000
 
 struct dcp_display_mode;
 struct typec_altmode;
 struct typec_mux_state;
+
+struct dcp_tb_off_unplug {
+	struct apple_dcp_typec_port *port;
+	struct apple_dcp_typec_route *route;
+	struct apple_connector *connector;
+	struct dcp_display_mode *modes;
+	unsigned int nr_modes;
+	unsigned long deadline;
+	struct delayed_work wq;
+};
 
 struct apple_dcp_typec_port {
 	struct dcp_fabric_port core;
@@ -105,6 +120,13 @@ struct apple_dcp_typec_port {
 	 */
 	struct apple_dcp_typec_route *tb_last[2];
 	unsigned long tb_last_until[2];
+	/*
+	 * A Thunderbolt DP sink's tunnel tore down while its CRTC was powered
+	 * off (DPMS standby): hold off the DRM unplug notification for
+	 * DCP_TB_OFF_UNPLUG_MS so a standby HPD bounce does not remove and
+	 * re-add the output (which makes compositors light it again).
+	 */
+	struct dcp_tb_off_unplug tb_off[DCP_FABRIC_DPIN_MAX];
 };
 
 static_assert(offsetof(struct apple_dcp_typec_port, dpin_owner[1]) ==
@@ -222,6 +244,13 @@ int dcp_tb_split_join_locked(struct apple_dcp_typec_port *port,
 bool dcp_typec_port_untileable(struct apple_dcp_typec_port *port);
 void dcp_tb_clear_owner_locked(struct apple_dcp_typec_port *port,
 			       struct apple_dcp_typec_route **slot);
+void dcp_tb_off_unplug_work(struct work_struct *work);
+void dcp_tb_off_unplug_evict_locked(struct apple_dcp *dcp,
+				    struct apple_dcp_typec_route *incoming_tunnel,
+				    struct apple_connector *incoming_connector);
+void dcp_tb_off_unplug_drop_route_locked(struct apple_dcp_typec_port *port,
+					 struct apple_dcp_typec_route *route);
+void dcp_tb_off_unplug_disable_sync(struct apple_dcp_typec_port *port);
 
 /* dcp-fabric-hdmi.c */
 bool dcp_typec_hybrid_first(void);

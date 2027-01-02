@@ -201,6 +201,7 @@ void dcp_send_message(struct apple_dcp *dcp, u8 endpoint, u64 message);
 
 int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port);
 void dcp_typec_attach_deferred(struct apple_dcp *dcp);
+void dcp_typec_attach_standby(struct apple_dcp *dcp);
 void dcp_typec_attach_repeated(struct apple_dcp *dcp);
 bool dcp_t6030_ext_native(const struct device_node *np);
 bool dcp_ext_firmware_admitted(const struct device_node *np);
@@ -216,6 +217,7 @@ int dcp_dptx_recover_irq(struct apple_dcp *dcp);
 int dcp_dptx_park(struct apple_dcp *dcp);
 int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port);
 int dcp_dptx_unplug_oob(struct platform_device *pdev, u32 port);
+int dcp_dptx_unplug_deferred_oob(struct platform_device *pdev, u32 port);
 int dcp_fabric_pm_register(void);
 void dcp_fabric_pm_unregister(void);
 bool dcp_hold_resume_event(struct platform_device *pdev);

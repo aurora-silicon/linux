@@ -341,6 +341,7 @@ struct dcp_tb_attach_context {
 	struct mux_control *ctl;
 	unsigned int dpin;
 	bool active;
+	bool standby_hold;
 	int (*set_active)(void *binding, bool active);
 	void *binding;
 };
@@ -487,6 +488,14 @@ static void iomfb_m4_ext_idle_release(struct apple_dcp *dcp)
 { (void)dcp; }
 static void dcp_peer_release_26_6(struct apple_dcp *dcp) { (void)dcp; }
 static void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why) { (void)dcp; (void)why; }
+static void dcp_tb_off_unplug_evict_locked(struct apple_dcp *dcp,
+					   struct apple_dcp_typec_route *incoming_tunnel,
+					   struct apple_connector *incoming_connector)
+{ (void)dcp; (void)incoming_tunnel; (void)incoming_connector; }
+static bool dcp_tb_off_unplug_claim_locked(struct apple_dcp_typec_port *port,
+					   struct apple_dcp_typec_route *best,
+					   unsigned int slot_idx, unsigned int dpin)
+{ (void)port; (void)best; (void)slot_idx; (void)dpin; return false; }
 static void dcp_modes_begin_attachment(struct apple_dcp *dcp)
 { (void)dcp; record(EV_COMMIT_MODES); }
 static void apple_connector_edid_set_live(struct apple_connector *c, bool live)

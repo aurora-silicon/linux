@@ -80,6 +80,10 @@ static void __attribute__((unused)) mock_guard(int *lock) { (void)lock; }
 #define scoped_guard(kind, lock) for (int _sg = ((void)(lock), 1); _sg; _sg = 0)
 static bool cancel_delayed_work(int *w) { (void)w; return false; }
 static bool disable_delayed_work_sync(int *w) { (void)w; return false; }
+static void dcp_tb_off_unplug_drop_route_locked(struct apple_dcp_typec_port *p,
+						struct apple_dcp_typec_route *r)
+{ (void)p; (void)r; }
+static void dcp_tb_off_unplug_disable_sync(struct apple_dcp_typec_port *p) { (void)p; }
 static void typec_mux_unregister(int mux) { (void)mux; muxes++; }
 static void dcp_tb_split_teardown_locked(struct apple_dcp_typec_port *port, bool wait) {
  assert(wait); split++; port->split_dcp=NULL;

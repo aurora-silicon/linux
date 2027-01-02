@@ -2593,6 +2593,8 @@ struct dcp_s2r_test_ops {
 };
 #endif
 
+void disconnected_hpd_event(struct apple_connector *con);
+
 #if IS_ENABLED(CONFIG_KUNIT)
 struct dcp_swap_v27;
 void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
@@ -2606,7 +2608,6 @@ int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp);
 void dcp_hdmi_connect_retry_work(struct work_struct *work);
 void dcp_hdmi_connect_retry_stop(struct apple_dcp *dcp);
 #endif
-void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
 bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
 bool dcp_vrr_reselect_due(struct apple_dcp *dcp, const struct drm_crtc_state *old,

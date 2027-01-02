@@ -27,11 +27,11 @@ def mutate(f, old, new):
 
 
 if '--release-on-relink' in sys.argv:
-    mutate('dcp.c', 'return dcp_dptx_drop_oob(pdev, port, false);',
-           'return dcp_dptx_drop_oob(pdev, port, true);')
+    mutate('dcp.c', 'return dcp_dptx_drop_oob(pdev, port, false, false);',
+           'return dcp_dptx_drop_oob(pdev, port, true, false);')
 if '--keep-on-unplug' in sys.argv:
-    mutate('dcp.c', 'return dcp_dptx_drop_oob(pdev, port, true);',
-           'return dcp_dptx_drop_oob(pdev, port, false);')
+    mutate('dcp.c', 'return dcp_dptx_drop_oob(pdev, port, true, false);',
+           'return dcp_dptx_drop_oob(pdev, port, false, false);')
 if '--release-on-sleep' in sys.argv:
     mutate('dcp-fabric-tunnel.c', '\t\tif (READ_ONCE(dcp_fabric_sleeping))\n', '\t\tif (false)\n')
 if '--release-at-prepare' in sys.argv:
@@ -76,7 +76,8 @@ if not re.search(r'dcp_fabric_pm_nb = \{\s*\.notifier_call = dcp_fabric_pm_notif
 # The sink IRQ handler was renamed; take the one this tree has.
 sink_irq = 'dcp_dptx_sink_irq' if 'int dcp_dptx_sink_irq(' in src['dcp.c'] else 'dcp_external_sink_irq'
 drop = [function('dcp.c', n) for n in ('dcp_dptx_drop_oob', 'dcp_dptx_disconnect_oob',
-                                       'dcp_dptx_unplug_oob') if re.search(r'\b' + n + r'\(struct', src['dcp.c'])]
+                                       'dcp_dptx_unplug_oob', 'dcp_dptx_unplug_deferred_oob')
+        if re.search(r'\b' + n + r'\(struct', src['dcp.c'])]
 relink = re.sub(r'^#include.*\n', '', src['dcp-relink.h'], flags=re.M)
 
 pre = r'''
@@ -287,16 +288,34 @@ static int dcp_dptx_connect(struct apple_dcp *d, u32 p)
 }
 static int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port);
 static int dcp_dptx_unplug_oob(struct platform_device *pdev, u32 port);
+static int dcp_dptx_unplug_deferred_oob(struct platform_device *pdev, u32 port);
 static int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port);
 static void dcp_retrain_oob(struct apple_connector *c) { (void)c; }
 
 /* Thunderbolt */
+struct dcp_display_mode { int unused; };
 struct apple_dcp_typec_route { struct apple_dcp *dcp; u64 tunnel_generation; };
 struct apple_dcp_typec_port {
 	struct apple_dcp_typec_route *slots[2], *tb_last[2];
 	unsigned long tb_last_until[2];
 	bool hpd;
 };
+static bool dcp_tb_off_unplug_eligible(struct apple_dcp *d, struct apple_connector *c)
+{
+	return !dcp_fabric_sleeping && pm_suspend_target_state == PM_SUSPEND_ON &&
+	       d->typec_crtc_off && d->typec_cable_connected && c &&
+	       d->connector == c && c->connected;
+}
+static struct dcp_display_mode *dcp_modes_dup(struct apple_dcp *d, struct apple_connector *c,
+					      unsigned int *n, u64 *g)
+{ (void)d; (void)c; *n = 0; *g = 0; return NULL; }
+static bool IS_ERR(const void *p) { (void)p; return false; }
+static void kfree(const void *p) { (void)p; }
+static void dcp_tb_off_unplug_arm_locked(struct apple_dcp_typec_port *p, unsigned int idx,
+					 struct apple_dcp_typec_route *r,
+					 struct apple_connector *c,
+					 struct dcp_display_mode *m, unsigned int n)
+{ (void)p; (void)idx; (void)r; (void)c; (void)m; (void)n; }
 static struct apple_dcp_typec_route **dcp_tb_slot(struct apple_dcp_typec_port *p, unsigned int n)
 { return &p->slots[n]; }
 static int dcp_tb_split_teardown_locked(struct apple_dcp_typec_port *p, bool f) { (void)p; (void)f; return 0; }
@@ -467,6 +486,10 @@ int main(void)
 	dcp_fabric_pm_notify(NULL, PM_POST_SUSPEND, NULL);
 	check("one that goes after the sleep gives it back",
 	      !dcp_tb_release_locked(&port, 0) && released());
+	reset(); port.slots[0] = &route; dcp.typec_crtc_off = true;
+	check("a powered-off Thunderbolt display holds off CRTC release on tunnel bounce",
+	      !dcp_tb_release_locked(&port, 0) && !con.release_crtc_wq.pending && !releases &&
+	      dcp.typec_crtc_off);
 	return failed;
 }
 '''.replace('SINK_IRQ', sink_irq)
