@@ -152,7 +152,7 @@ pub(crate) use self::recovery::{
     sksm_head_in_bounded_share, sksm_head_shares, collect_sksm_timeout_kills, sksm_renewal,
     Progress, progress_verdict, g17p_progress_verdict, SKSM_WEDGE_MIN_ASIDS,
     SKSM_WEDGE_MIN_TIMEOUTS, SKSM_WEDGE_MIN_SPAN_NS, SKSM_WEDGE_MAX_GAP_NS, SksmWedgeAction,
-    classic_wait_since,
+    classic_wait_since, classic_recovery_should_quiesce_tx,
 };
 use self::recovery::{CLASSIC_RECOVERY_PHASE_OFF, SKSM_LIVENESS_NS};
 pub(crate) use self::sksm::{
@@ -177,9 +177,10 @@ pub(crate) use self::submit::{
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::submit::{
-    encode_g17p_page_pool_desc, classic_tx_remaining_mask, ClassicRenderTxMarks,
-    ClassicComputeTxMarks, CLASSIC_COALESCE_MAX_CMDS, CLASSIC_COALESCE_MAX_ENTRIES,
-    PendingClassicTx, ClassicTxCoalescer, devctl_try_advance, devctl_witnessed, devctl_fence,
+    encode_g17p_page_pool_desc, classic_tx_flush_allowed, classic_tx_remaining_mask,
+    ClassicRenderTxMarks, ClassicComputeTxMarks, CLASSIC_COALESCE_MAX_CMDS,
+    CLASSIC_COALESCE_MAX_ENTRIES, PendingClassicTx, ClassicTxCoalescer, devctl_try_advance,
+    devctl_witnessed, devctl_fence,
 };
 use self::submit::{ClassicTxState, alloc_classic_tx, SksmTxState};
 pub(crate) use self::telemetry::{
@@ -663,6 +664,7 @@ pub(crate) struct Firmware {
     classic_globals_cpu: AtomicU64,
     power_epoch: Instant<Monotonic>,
     classic_recovery_active: AtomicBool,
+    classic_tx_quiescing: AtomicBool,
     /// Tier 3 (G13/G14 firmware 27.2) runtime, set once `boot_tier3` succeeds.
     #[pin]
     tier3: SpinLockIrq<Option<Arc<crate::v27_2_rt::Tier3Runtime>>>,

@@ -13,6 +13,13 @@ pub(super) const CLASSIC_RECOVERY_PHASE_OFF: usize = 0x18000 + 0x5190;
 /// Whether a valid GPU fault address (`finfo & 1 != 0`) lies in the shared G17P wide pool window
 /// (render pools, grown compute pools, and second-graph pools on non-M5 SKSM silicon).
 #[inline]
+pub(crate) const fn classic_recovery_should_quiesce_tx(
+    is_classic: bool, phase: u32, drained: bool,
+) -> bool {
+    is_classic && phase == 1 && drained
+}
+
+#[inline]
 pub(crate) fn fault_va_in_g17p_wide_pool(is_m5: bool, fault_va: u64) -> bool {
     !is_m5 && crate::target::G17P_WIDE_POOL_WINDOW.iter().any(|r| r.contains(&fault_va))
 }
@@ -921,6 +928,18 @@ impl Firmware {
                     }
                 }
                 if is_classic {
+                    /*
+                     * Quiesce coalesced TX flushes and doorbell retries only after
+                     * phase 1 is observed and the kick gate has drained, so a
+                     * recovery run that stays at phase 0 still lets pending
+                     * coalesced submissions flush, ring, and complete.
+                     */
+                    if classic_recovery_should_quiesce_tx(is_classic, phase, drained) {
+                        self.classic_tx_quiescing.store(true, Ordering::Release);
+                    }
+                    shim::hrtimer_cancel(load_ptr(&self.classic_coalesce_timer));
+                    self.discard_classic_tx_coalesced();
+                    shim::work_flush(load_ptr(&self.classic_doorbell_work));
                     /* Firmware may advance cancelled compute stamps at the restart; retire
                      * what already completed, then only ticks prove the rest ran. */
                     let slots = self.slots.lock();
@@ -1020,6 +1039,7 @@ impl Firmware {
                 }
             }
         }
+        self.classic_tx_quiescing.store(false, Ordering::Release);
         self.classic_recovery_active.store(false, Ordering::Release);
         if self.spec.is_classic() {
             self.reclaim_quarantined_classic();

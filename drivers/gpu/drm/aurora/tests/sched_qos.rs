@@ -1786,6 +1786,64 @@ mod suite {
         c.discard_unreserve(&mut reserved);
         assert!(c.pending.is_none());
         eqs!(reserved[0] => 1, reserved[1] => 1);
+
+        /* Coalesced TX flushes and doorbell retries stand down while Classic TX is quiesced. */
+        checks!(
+            fw::classic_tx_flush_allowed(true, false),
+            !fw::classic_tx_flush_allowed(true, true),
+            !fw::classic_tx_flush_allowed(false, false),
+            !fw::classic_tx_flush_allowed(false, true),
+        );
+    }
+
+    #[test]
+    fn test_classic_recovery_phase0_allows_pending_coalesce_flush() {
+        use fw::{ClassicTxCoalescer, PendingClassicTx};
+
+        let sample = PendingClassicTx::Compute {
+            ch: 2, qinfo_va: 0x1000, head: 3, event_id: 0x20, entries: 12, cmds: 1,
+        };
+
+        /*
+         * Phase 0 (no firmware fault observed) must not quiesce coalesced TX flushes
+         * or doorbells even after the kick gate drains, so pending submissions still
+         * publish and complete instead of stalling recovery until its 1000 ms budget.
+         */
+        let quiesce_phase0_before_drain = fw::classic_recovery_should_quiesce_tx(true, 0, false);
+        let quiesce_phase0_after_drain = fw::classic_recovery_should_quiesce_tx(true, 0, true);
+        let quiesce_phase1_before_drain = fw::classic_recovery_should_quiesce_tx(true, 1, false);
+        checks!(
+            !quiesce_phase0_before_drain,
+            !quiesce_phase0_after_drain,
+            !quiesce_phase1_before_drain,
+            !fw::classic_recovery_should_quiesce_tx(false, 1, true),
+        );
+
+        let mut c = ClassicTxCoalescer::new();
+        let mut reserved = [0u32; 12];
+        c.pending = Some(sample);
+        reserved[2] = 1;
+        let flushed = c.take_for_flush(&mut reserved, true, quiesce_phase0_after_drain);
+        assert!(flushed == Some(sample));
+        assert!(c.pending.is_none());
+        eqs!(reserved[2] => 0);
+        assert!(fw::classic_tx_flush_allowed(true, quiesce_phase0_after_drain));
+
+        /* Once Classic recovery reaches phase 1 and drains in-flight kicks, quiesce drops TX. */
+        let quiesce_phase1 = fw::classic_recovery_should_quiesce_tx(true, 1, true);
+        assert!(quiesce_phase1);
+        c.pending = Some(sample);
+        reserved[2] = 1;
+        assert!(c.take_for_flush(&mut reserved, true, quiesce_phase1).is_none());
+        assert!(c.pending.is_none());
+        eqs!(reserved[2] => 0);
+        assert!(!fw::classic_tx_flush_allowed(true, quiesce_phase1));
+
+        /* Clearing quiescing at recovery exit restores normal flushing. */
+        c.pending = Some(sample);
+        reserved[2] = 1;
+        assert!(c.take_for_flush(&mut reserved, true, false) == Some(sample));
+        eqs!(reserved[2] => 0);
     }
 
     #[test]

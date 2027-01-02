@@ -150,6 +150,11 @@ pub(crate) const CLASSIC_COALESCE_MAX_CMDS: u32 = 16;
 pub(crate) const CLASSIC_COALESCE_MAX_ENTRIES: u32 = 240;
 
 #[inline]
+pub(crate) const fn classic_tx_flush_allowed(healthy: bool, quiescing: bool) -> bool {
+    healthy && !quiescing
+}
+
+#[inline]
 pub(crate) const fn classic_ioctl_coalesce_eligible(
     in_flight: usize,
     is_first: bool,
@@ -266,6 +271,14 @@ impl ClassicTxCoalescer {
                 && ptae.saturating_add(ta_entries) <= CLASSIC_COALESCE_MAX_ENTRIES
                 && pfse.saturating_add(fs_entries) <= CLASSIC_COALESCE_MAX_ENTRIES
         )
+    }
+
+    pub(crate) fn take_for_flush(
+        &mut self, reserved: &mut [u32; 12], healthy: bool, quiescing: bool,
+    ) -> Option<PendingClassicTx> {
+        let pending = self.pending.take()?;
+        Self::unreserve_item(pending, reserved);
+        classic_tx_flush_allowed(healthy, quiescing).then_some(pending)
     }
 
     pub(crate) fn discard_unreserve(&mut self, reserved: &mut [u32; 12]) {
@@ -575,13 +588,13 @@ impl Firmware {
     /// Write and publish any pending coalesced Classic TX record under `classic_tx` lock.
     /// Returns the bitmask of channels whose doorbells must be rung after dropping `tx`.
     fn flush_pending_tx_locked(&self, tx: &mut ClassicTxState, priv_cpu: *mut u8, ring_hdr: usize) -> u32 {
-        let Some(pending) = tx.coalesce.pending.take() else {
+        let Some(pending) = tx.coalesce.take_for_flush(
+            &mut tx.reserved,
+            self.is_healthy() && !priv_cpu.is_null(),
+            self.is_classic_tx_quiescing(),
+        ) else {
             return 0;
         };
-        ClassicTxCoalescer::unreserve_item(pending, &mut tx.reserved);
-        if priv_cpu.is_null() || !self.is_healthy() {
-            return 0;
-        }
         match pending {
             PendingClassicTx::Compute { ch, qinfo_va, head, event_id, .. } => {
                 let prod = tx.prod[ch] & 0xff;
@@ -672,13 +685,18 @@ impl Firmware {
     pub(super) fn run_classic_doorbell_retry(&self) {
         self.classic_doorbell_retry_active.store(true, Ordering::Release);
         loop {
-            if !self.is_healthy() {
+            if !classic_tx_flush_allowed(self.is_healthy(), self.is_classic_tx_quiescing()) {
                 self.classic_doorbell_retry_mask.store(0, Ordering::Release);
                 self.classic_doorbell_retry_active.store(false, Ordering::Release);
                 return;
             }
             let res = {
                 let _guard = self.classic_doorbell_lock.lock();
+                if !classic_tx_flush_allowed(self.is_healthy(), self.is_classic_tx_quiescing()) {
+                    self.classic_doorbell_retry_mask.store(0, Ordering::Release);
+                    self.classic_doorbell_retry_active.store(false, Ordering::Release);
+                    return;
+                }
                 let mask = self.classic_doorbell_retry_mask.swap(0, Ordering::AcqRel);
                 if mask == 0 {
                     self.classic_doorbell_retry_active.store(false, Ordering::Release);
@@ -690,7 +708,9 @@ impl Firmware {
             match res {
                 None => {
                     if self.classic_doorbell_retry_mask.load(Ordering::Acquire) != 0
-                        && self.is_healthy()
+                        && classic_tx_flush_allowed(
+                            self.is_healthy(), self.is_classic_tx_quiescing(),
+                        )
                     {
                         self.classic_doorbell_retry_active.store(true, Ordering::Release);
                         continue;
@@ -700,7 +720,7 @@ impl Firmware {
                 Some(Ok(())) => {}
                 Some(Err(e)) => {
                     self.classic_doorbell_retry_active.store(false, Ordering::Release);
-                    if self.is_healthy() {
+                    if classic_tx_flush_allowed(self.is_healthy(), self.is_classic_tx_quiescing()) {
                         let _ = self.classic_coalesce_err.compare_exchange(
                             0, e.to_errno(), Ordering::AcqRel, Ordering::Acquire,
                         );
@@ -713,23 +733,29 @@ impl Firmware {
     }
 
     fn ring_classic_tx_mask(&self, mask: u32, atomic_ctx: bool) -> Result {
+        if mask == 0
+            || !classic_tx_flush_allowed(self.is_healthy(), self.is_classic_tx_quiescing())
+        {
+            return Ok(());
+        }
         if !atomic_ctx {
             if self.classic_doorbell_retry_mask.load(Ordering::Acquire) != 0
                 || self.classic_doorbell_retry_active.load(Ordering::Acquire)
             {
                 let _guard = self.classic_doorbell_lock.lock();
+                if !classic_tx_flush_allowed(self.is_healthy(), self.is_classic_tx_quiescing()) {
+                    self.classic_doorbell_retry_mask.store(0, Ordering::Release);
+                    return Ok(());
+                }
                 let pending = self.classic_doorbell_retry_mask.swap(0, Ordering::AcqRel);
                 return self.ring_classic_tx_mask_sleeping(mask | pending);
             }
             return self.ring_classic_tx_mask_sleeping(mask);
         }
-        if mask == 0 {
-            return Ok(());
-        }
         if self.classic_doorbell_retry_mask.load(Ordering::Acquire) != 0
             || self.classic_doorbell_retry_active.load(Ordering::Acquire)
         {
-            if self.is_healthy() {
+            if classic_tx_flush_allowed(self.is_healthy(), self.is_classic_tx_quiescing()) {
                 self.classic_doorbell_retry_mask.fetch_or(mask, Ordering::AcqRel);
                 queue_work(&self.classic_doorbell_work);
             }
@@ -743,7 +769,7 @@ impl Firmware {
             if (mask & (1u32 << ch)) != 0 {
                 let db_msg = CLASSIC_DOORBELL_PREFIX | u64::from(ch);
                 if let Err(e) = self.send_traced_doorbell_atomic(rtk.ptr, db_msg, ch, 0) {
-                    if self.is_healthy() {
+                    if classic_tx_flush_allowed(self.is_healthy(), self.is_classic_tx_quiescing()) {
                         let rem = classic_tx_remaining_mask(mask, ch);
                         self.classic_doorbell_retry_mask.fetch_or(rem, Ordering::AcqRel);
                         queue_work(&self.classic_doorbell_work);
@@ -768,7 +794,10 @@ impl Firmware {
             self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr)
         };
         let res = self.ring_classic_tx_mask(mask, atomic_ctx);
-        if !atomic_ctx && res.is_err() && self.is_healthy() {
+        if !atomic_ctx
+            && res.is_err()
+            && classic_tx_flush_allowed(self.is_healthy(), self.is_classic_tx_quiescing())
+        {
             self.published_or_lost(res, "coalesced classic doorbell refused");
         }
     }
