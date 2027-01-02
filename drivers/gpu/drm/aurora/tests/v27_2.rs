@@ -1649,17 +1649,45 @@ mod suite {
     }
 
     #[test]
-    fn test_tier3_render_shares_compute_priority_group() {
-        /* Render (TA/FS) and compute must share normal priority group 2 so
-         * sustained render queues do not starve concurrent compute queues. */
+    fn test_tier3_render_leaves_gap() {
+        use v27_2_rt::tier3_render_leaves_gap as gap;
+        let (t, late) = (Some(1_000_000), 1_250_000);
         eqs!(
-            v27_2_rt::RENDER_GROUP => 2,
-            v27_2_rt::TA_SUBMISSION_RING => 6,
-            v27_2_rt::FS_SUBMISSION_RING => 7,
+            gap(0, 1, t, late) => true,
+            gap(0, 1, t, late - 1) => false,
+            // Nothing to wait for, no compute, a clock that went back, shared group.
+            gap(0, 0, t, late) => false,
+            gap(0, 1, None, late) => false,
+            gap(0, 1, t, 0) => false,
+            gap(2, 1, t, late) => false
+        );
+    }
+
+    #[test]
+    fn test_tier3_render_priority_group() {
+        // Render shares compute's group 2, so that neither starves the other. M1 Pro has
+        // separate groups and gaps between renders instead.
+        use v27_2_root::V27_2_MSG_TX_DOORBELL as DB;
+        for (id, group, ta, fs) in [
+            (0x8103u32, 2, 6, 7),
+            (0x6000, 0, 0, 1),
+            (0x6001, 2, 6, 7),
+            (0x6002, 2, 6, 7),
+            (0x8112, 2, 6, 7),
+            (0x6020, 2, 6, 7),
+            (0x6021, 2, 6, 7),
+            (0x6022, 2, 6, 7),
+        ] {
+            let g = ok!(v27_2_root::lookup_v27_2_soc(id)).render_group();
+            assert_eq!(g, group);
+            assert_eq!(v27_2_rt::ta_submission_ring(g), ta);
+            assert_eq!(v27_2_rt::fs_submission_ring(g), fs);
+            assert_eq!(v27_2_rt::ta_doorbell(g), DB | (4 * group) as u64);
+            assert_eq!(v27_2_rt::fs_doorbell(g), DB | (4 * group + 1) as u64);
+        }
+        eqs!(
             v27_2_root::V27_2_CHAN_COMPUTE_PRIO2 => 8,
-            v27_2_rt::TA_DOORBELL => v27_2_root::V27_2_MSG_TX_DOORBELL | 8,
-            v27_2_rt::FS_DOORBELL => v27_2_root::V27_2_MSG_TX_DOORBELL | 9,
-            v27_2_root::V27_2_COMPUTE_KICK_PRIO2 => v27_2_root::V27_2_MSG_TX_DOORBELL | 10
+            v27_2_root::V27_2_COMPUTE_KICK_PRIO2 => DB | 10
         );
     }
 
