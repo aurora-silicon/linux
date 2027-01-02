@@ -698,7 +698,9 @@ def bubble_up_test_results(test: Test) -> None:
 	elif test.counts.get_status() == TestStatus.TEST_CRASHED:
 		test.status = TestStatus.TEST_CRASHED
 
-	if status == TestStatus.FAILURE and test.counts.get_status() == TestStatus.SUCCESS:
+	# An explicit failing parent is not a skipped test, even if every
+	# child was skipped. Propagate failures not represented by children.
+	if status == TestStatus.FAILURE and counts.get_status() in (TestStatus.SUCCESS, TestStatus.SKIPPED):
 		counts.add_status(status)
 
 def took_all_lines(test: Test) -> bool:
