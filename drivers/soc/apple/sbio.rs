@@ -135,6 +135,53 @@ fn post_capture_sensor(
         PostCaptureSensor::PauseAfterTouch
     }
 }
+
+/// Outcome of waiting for the finger to leave the sensor after a touch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LiftWait {
+    /// Finger is off (or no lift wait was pending, or the 60 s wait settled).
+    Ready,
+    /// The operation was cancelled while waiting.
+    Cancelled,
+    /// The sensor failed to answer or stayed silent; drop it for a fresh bring-up.
+    Unreadable,
+}
+
+/// How long consecutive silent (all-zero) status reads are tolerated during
+/// `await_finger_lift()` before treating the sensor as unreadable.
+const LIFT_SILENT_WAIT_MS: u32 = 100;
+
+/// Classification of one status sample inside `await_finger_lift()`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LiftPoll {
+    Lifted,
+    SilentRetry,
+    SilentBail,
+    StillDown,
+}
+
+fn classify_lift_status(
+    silent: bool,
+    finger_off: bool,
+    now_ns: u64,
+    silent_since: &mut Option<u64>,
+) -> LiftPoll {
+    if silent {
+        let since = *silent_since.get_or_insert(now_ns);
+        if now_ns.saturating_sub(since) >= u64::from(LIFT_SILENT_WAIT_MS) * 1_000_000 {
+            LiftPoll::SilentBail
+        } else {
+            LiftPoll::SilentRetry
+        }
+    } else {
+        *silent_since = None;
+        if finger_off {
+            LiftPoll::Lifted
+        } else {
+            LiftPoll::StillDown
+        }
+    }
+}
 /// Further frames of a no-match touch relayed before the retry pass ends.
 const NOMATCH_EXTRA_FRAMES: u32 = 3;
 /// How long the retry pass waits for each extra frame of the same touch.
@@ -222,6 +269,72 @@ fn cold_restore_report(
         ColdRestoreReport::NothingEnrolled
     } else {
         ColdRestoreReport::Unavailable
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_finger_lift)]
+mod finger_lift_tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+
+    #[test]
+    fn single_silent_read_retries_then_accepts_real_lift() {
+        let mut silent_since = None;
+        assert_eq!(
+            classify_lift_status(true, false, 10 * MS, &mut silent_since),
+            LiftPoll::SilentRetry
+        );
+        assert_eq!(silent_since, Some(10 * MS));
+        assert_eq!(
+            classify_lift_status(false, true, 30 * MS, &mut silent_since),
+            LiftPoll::Lifted
+        );
+        assert_eq!(silent_since, None);
+    }
+
+    #[test]
+    fn live_finger_down_resets_silent_window() {
+        let mut silent_since = None;
+        assert_eq!(
+            classify_lift_status(true, false, 0, &mut silent_since),
+            LiftPoll::SilentRetry
+        );
+        assert_eq!(
+            classify_lift_status(true, false, 80 * MS, &mut silent_since),
+            LiftPoll::SilentRetry
+        );
+        assert_eq!(
+            classify_lift_status(false, false, 100 * MS, &mut silent_since),
+            LiftPoll::StillDown
+        );
+        assert_eq!(silent_since, None);
+        assert_eq!(
+            classify_lift_status(true, false, 120 * MS, &mut silent_since),
+            LiftPoll::SilentRetry
+        );
+        assert_eq!(silent_since, Some(120 * MS));
+    }
+
+    #[test]
+    fn persistent_silence_bails_at_threshold() {
+        let mut silent_since = None;
+        for step in 0..5u64 {
+            assert_eq!(
+                classify_lift_status(true, false, step * 20 * MS, &mut silent_since),
+                LiftPoll::SilentRetry
+            );
+        }
+        assert_eq!(
+            classify_lift_status(
+                true,
+                false,
+                u64::from(LIFT_SILENT_WAIT_MS) * MS,
+                &mut silent_since
+            ),
+            LiftPoll::SilentBail
+        );
     }
 }
 
@@ -1082,17 +1195,19 @@ impl SepData {
     /// the next capture within 2 ms of the lift; a finger lifted before the
     /// result came back costs nothing here. While the finger stays down the
     /// person is told to lift it. Frames the sensor took before the pause took
-    /// effect are read and dropped, as macOS does. Returns false if the
-    /// operation was cancelled meanwhile.
-    fn await_finger_lift(&self, what: &CStr) -> bool {
+    /// effect are read and dropped, as macOS does. A single silent status read
+    /// is retried, while persistent silence (~100 ms) or a bus error exits with
+    /// [`LiftWait::Unreadable`] so the caller drops the sensor instead of
+    /// stalling on `Guidance::Lift` or arming an unresponsive sensor.
+    fn await_finger_lift(&self, what: &CStr) -> LiftWait {
         let paused_at = self.paused_at_ns.load(Relaxed);
         if paused_at == 0 {
-            return true;
+            return LiftWait::Ready;
         }
         // Bring-up does not finish without the data-ready interrupt.
         if !sensor::irq_available() {
             self.forget_finger_lift();
-            return true;
+            return LiftWait::Ready;
         }
         sensor::irq_arm();
         let started = shim::boottime_ns();
@@ -1100,61 +1215,79 @@ impl SepData {
         let mut dropped: u32 = 0;
         let mut told = false;
         let mut first: Option<[u8; sensor::STATUS_LEN]> = None;
+        let mut silent_since: Option<u64> = None;
         loop {
             if !self.capture_live() {
-                return false;
+                return LiftWait::Cancelled;
             }
             let Ok(st) = sensor::status() else {
-                // The capture that follows reports an unreadable sensor.
+                // Drop the sensor so the next attempt starts from a fresh
+                // bring-up or reports an unreadable sensor.
                 self.forget_finger_lift();
-                return true;
+                return LiftWait::Unreadable;
             };
-            // Lifted: the sensor stopped imaging (idle, or armed for a new
-            // finger) and its finger detector is clear. macOS reads the same
-            // status (state 0, flags 0x0c) at the lift interrupt.
-            let lifted = st.finger_off();
             if first.is_none() {
                 first = Some(st.raw);
             }
-            if lifted {
-                self.forget_finger_lift();
-                let now = shim::boottime_ns();
-                dev_info_ratelimited!(
-                    self.dev,
-                    "{}: finger off the sensor {} ms after the last touch ended (waited {} ms, {} late frame(s) dropped; status {} then {}); arming the capture\n",
-                    what,
-                    now.saturating_sub(paused_at) / 1_000_000,
-                    now.saturating_sub(started) / 1_000_000,
-                    dropped,
-                    Hex(&first.unwrap_or(st.raw)),
-                    Hex(&st.raw)
-                );
-                return true;
-            }
-            if let Some(n) = st.available().filter(|n| *n > 0) {
-                if sensor::read_capture(n).is_ok() {
-                    dropped = dropped.saturating_add(1);
+            let now = shim::boottime_ns();
+            match classify_lift_status(st.is_silent(), st.finger_off(), now, &mut silent_since) {
+                LiftPoll::Lifted => {
+                    self.forget_finger_lift();
+                    dev_info_ratelimited!(
+                        self.dev,
+                        "{}: finger off the sensor {} ms after the last touch ended (waited {} ms, {} late frame(s) dropped; status {} then {}); arming the capture\n",
+                        what,
+                        now.saturating_sub(paused_at) / 1_000_000,
+                        now.saturating_sub(started) / 1_000_000,
+                        dropped,
+                        Hex(&first.unwrap_or(st.raw)),
+                        Hex(&st.raw)
+                    );
+                    return LiftWait::Ready;
                 }
-            }
-            if !told {
-                told = true;
-                if bio::capture_guide(
-                    &mut self.bio_session.lock(),
-                    self.capture_epoch.load(Relaxed),
-                    bio::Guidance::Lift,
-                ) {
-                    self.bio_wake();
+                LiftPoll::SilentBail => {
+                    self.forget_finger_lift();
+                    dev_warn_ratelimited!(
+                        self.dev,
+                        "{}: sensor stayed silent for {} ms while waiting for finger lift; dropping sensor\n",
+                        what,
+                        now.saturating_sub(silent_since.unwrap_or(now)) / 1_000_000
+                    );
+                    return LiftWait::Unreadable;
                 }
-            }
-            if shim::boottime_ns() >= deadline {
-                dev_warn_ratelimited!(
-                    self.dev,
-                    "{}: the finger stayed on the sensor for {} ms; arming the capture anyway\n",
-                    what,
-                    LIFT_WAIT_MS
-                );
-                self.idle_and_settle(what);
-                return true;
+                LiftPoll::SilentRetry => {
+                    if now >= deadline {
+                        self.forget_finger_lift();
+                        return LiftWait::Unreadable;
+                    }
+                }
+                LiftPoll::StillDown => {
+                    if let Some(n) = st.available().filter(|n| *n > 0) {
+                        if sensor::read_capture(n).is_ok() {
+                            dropped = dropped.saturating_add(1);
+                        }
+                    }
+                    if !told {
+                        told = true;
+                        if bio::capture_guide(
+                            &mut self.bio_session.lock(),
+                            self.capture_epoch.load(Relaxed),
+                            bio::Guidance::Lift,
+                        ) {
+                            self.bio_wake();
+                        }
+                    }
+                    if now >= deadline {
+                        dev_warn_ratelimited!(
+                            self.dev,
+                            "{}: the finger stayed on the sensor for {} ms; arming the capture anyway\n",
+                            what,
+                            LIFT_WAIT_MS
+                        );
+                        self.idle_and_settle(what);
+                        return LiftWait::Ready;
+                    }
+                }
             }
             let _ = sensor::irq_wait(LIFT_IRQ_WAIT_MS);
             sensor::irq_arm();
@@ -3028,14 +3161,31 @@ impl SepData {
                 && self.match_scope_gen.load(Relaxed) == self.bio_open_gen.load(Relaxed)
                 && self.match_context.lock().is_some()
             {
-                let lifted = self.await_finger_lift(c"verify");
-                if !self.verify_wanted() {
-                    return false;
+                match self.await_finger_lift(c"verify") {
+                    LiftWait::Ready => {
+                        if !self.verify_wanted() {
+                            return false;
+                        }
+                        return true;
+                    }
+                    LiftWait::Cancelled => {
+                        if !self.verify_wanted() {
+                            return false;
+                        }
+                        self.finish_verify(
+                            bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR),
+                            token_bytes,
+                        );
+                        return false;
+                    }
+                    LiftWait::Unreadable => {
+                        // await_finger_lift() already cleared paused_at_ns.
+                        // Unconditionally end the match scope and power off the
+                        // silent/unreadable sensor before checking
+                        // verify_wanted() in register_for_capture(), so a
+                        // concurrent cancel cannot leave a dead sensor kept.
+                    }
                 }
-                if !lifted {
-                    self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR), token_bytes);
-                }
-                return lifted;
             }
             self.end_match_scope(c"a fresh sensor registration");
             self.release_capture_sensor();
@@ -3969,8 +4119,10 @@ impl SepData {
                 if self.paused_at_ns.load(Relaxed) == 0 {
                     self.pause_after_touch(c"enrol");
                 }
-                if !self.await_finger_lift(c"enrol") {
-                    break None;
+                match self.await_finger_lift(c"enrol") {
+                    LiftWait::Ready => {}
+                    LiftWait::Cancelled => break None,
+                    LiftWait::Unreadable => break Some(Err(ENROL_STATUS_SENSOR)),
                 }
             }
         };
@@ -4927,7 +5079,7 @@ impl SepData {
     fn await_sensor_state(&self, want: u8, _why: &CStr) -> bool {
         for _attempt in 0..PATCH_POLL_ATTEMPTS {
             match sensor::status() {
-                Ok(st) if st.state == want => {
+                Ok(st) if !st.is_silent() && st.state == want => {
                     return true;
                 }
                 Ok(_) => {}
