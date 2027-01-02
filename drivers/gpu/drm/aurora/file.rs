@@ -76,6 +76,8 @@ pub(crate) enum QuotaKind {
     /// A queue's second SKSM render graph, only there for speed: it has to fit into the share
     /// beside the first ones, but never counts against one of them.
     SksmSecondGraph,
+    /// An open SKSM queue (may stay open with `NO_QID` while idle QIDs are parked).
+    SksmQueue,
 }
 
 impl QuotaKind {
@@ -83,11 +85,14 @@ impl QuotaKind {
     /// Classic render pair, which a VM keeps until its last queue detaches (stock
     /// `queue_share.rs` `may_take_held`, :56-61).
     pub(crate) const fn kept(self) -> bool {
-        matches!(self, Self::Vm | Self::ClassicRenderPair | Self::VmObject)
+        matches!(
+            self,
+            Self::Vm | Self::ClassicRenderPair | Self::VmObject | Self::SksmQueue
+        )
     }
 }
 
-const QUOTA_KINDS: usize = 6;
+const QUOTA_KINDS: usize = 7;
 
 /// Entries of the device's pools one process holds.
 struct ProcessShare {
@@ -157,6 +162,7 @@ impl FileQuota {
                     crate::fw::CLASSIC_RENDER_MAX_PAIRS as u32,
                     MAX_DEVICE_VMS,
                     crate::fw::SKSM_RENDER_GRAPH_SLOTS as u32,
+                    crate::fw::SKSM_QUEUE_LIMIT as u32,
                 ],
                 processes <- new_mutex!(KVec::new()),
             }),
@@ -225,6 +231,11 @@ fn current_key() -> (usize, Option<ARef<Mm>>) {
     (mm.as_ref().map_or(0, |mm| mm.as_raw() as usize), mm)
 }
 
+/// The current process's `mm` key, without taking an extra `mm` reference.
+pub(crate) fn current_mm_key() -> usize {
+    kernel::current!().mm().map_or(0, |mm| (&**mm).as_raw() as usize)
+}
+
 /// One pool entry counted against the process that took it until dropped. It moves with the
 /// entry: into a quarantine slot when the driver has to keep the entry out of use.
 pub(crate) struct QuotaClaim {
@@ -234,6 +245,11 @@ pub(crate) struct QuotaClaim {
 }
 
 impl QuotaClaim {
+    /// The process key (`mm_struct` address, or `0` for a kernel thread) this claim counts against.
+    pub(crate) fn key(&self) -> usize {
+        self.key
+    }
+
     /// The claim of a graph that goes into the quarantine. A second render graph cannot come back
     /// for a first one from there, so it counts as one from now on.
     pub(crate) fn quarantined(mut self) -> Self {
@@ -1630,9 +1646,15 @@ impl AuroraFile {
             args.render_scs_layout,
         )?;
         let vm = file.inner().find_vm(args.vm_id)?;
-        /* The queue holds this claim for its compute QID; a quarantine, or a pipe that the VM's
-         * other queues still share, takes it over. */
-        let claim = file.inner().quota.claim(QuotaKind::Queue)?;
+        /* SKSM queues may stay open with `NO_QID` while idle QIDs are parked, so they hold a
+         * `SksmQueue` claim for their lifetime and claim `Queue` only while holding a QID.
+         * Classic and Tier 3 queues hold their `Queue` claim for their lifetime (or hand it to
+         * a quarantine or shared Classic pipe). */
+        let claim = file.inner().quota.claim(if reg.fw.is_sksm() {
+            QuotaKind::SksmQueue
+        } else {
+            QuotaKind::Queue
+        })?;
         let queue_id = alloc_nonzero_id(&reg.next_queue_id);
         let raw_file = core::ptr::from_ref::<drm::File<Self>>(file) as *mut bindings::drm_file;
         let q = Queue::new(

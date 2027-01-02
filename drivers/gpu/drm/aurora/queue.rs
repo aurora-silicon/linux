@@ -536,6 +536,7 @@ pub(crate) struct Queue {
     compute_policy: Option<M5Policy>,
     fw: Arc<Firmware>,
     _tier3_lease: Option<Tier3QueueLease>,
+    _sksm_queue_claim: Option<QuotaClaim>,
     dev: ARef<AuroraDrmDevice>,
     ring_bo: ARef<AuroraBo>,
     progress_bo: ARef<AuroraBo>,
@@ -677,6 +678,39 @@ impl Queue {
     }
 
     #[inline(never)]
+    fn take_initial_qid(
+        fw: &Firmware, spec: &'static ChipSpec, quota: &Arc<FileQuota>,
+        initial_claim: QuotaClaim,
+    ) -> Result<(u32, Option<QuotaClaim>, Option<QuotaClaim>)> {
+        let parkable = fw.is_sksm();
+        if parkable && fw.sksm_queue_count() >= crate::fw::SKSM_QUEUE_LIMIT {
+            return Err(ENOSPC);
+        }
+        if spec.is_tier3() {
+            Ok((NO_QID, Some(initial_claim), None))
+        } else if parkable {
+            let (qid, qid_claim) = match quota.claim(QuotaKind::Queue) {
+                Ok(claim) => match fw.alloc_qid() {
+                    Ok(qid) => (qid, Some(claim)),
+                    Err(e) if e == ENOSPC => {
+                        drop(claim);
+                        (NO_QID, None)
+                    }
+                    Err(e) => {
+                        drop(claim);
+                        return Err(e);
+                    }
+                },
+                Err(e) if e == ENOSPC => (NO_QID, None),
+                Err(e) => return Err(e),
+            };
+            Ok((qid, qid_claim, Some(initial_claim)))
+        } else {
+            Ok((fw.alloc_qid()?, Some(initial_claim), None))
+        }
+    }
+
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>, owner_file: *mut bindings::drm_file,
@@ -707,25 +741,8 @@ impl Queue {
         let total_ring_bo_size = ring_bytes as usize;
         let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
         pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL)?;
-        let cmds_scratch = KVVec::with_capacity(KICK_BATCH, GFP_KERNEL)?;
         let kick_scratch = KickScratch::new_boxed()?;
-        let sksm_siblings = KVec::with_capacity(COMPUTE_CHANNELS_MAX, GFP_KERNEL)?;
         let backlog = [Fifo::with_capacity(FIFO_KEEP)?, Fifo::with_capacity(FIFO_KEEP)?];
-        let head_box = KBox::<Deferred>::new_uninit(GFP_KERNEL)?;
-        let completed_backlog = if spec.is_classic_or_tier3() {
-            KVec::new()
-        } else {
-            KVec::with_capacity(BACKLOG_WN_BATCH_CAP, GFP_KERNEL)?
-        };
-        let mut retained = [KVVec::new(), KVVec::new()];
-        let mut replay_members = KVec::new();
-        if !spec.is_classic() && !spec.is_m5_family() {
-            for (store, &n) in retained.iter_mut().zip(RETAINED.iter()) {
-                store.reserve(n, GFP_KERNEL)?;
-                for _ in 0..n { store.push(None, GFP_KERNEL)?; }
-            }
-            replay_members.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL)?;
-        }
         let ledger = ddev.registration_data_with(|reg| reg.ledger.clone());
         let ring_bo = gem::create_internal_bo(ddev, total_ring_bo_size, false, &ledger, mem)?;
         let ring_mmap_offset = ring_bo.create_mmap_offset()?;
@@ -741,14 +758,6 @@ impl Queue {
             core::ptr::write_bytes(prog_ptr.cast::<u8>(), 0, PAGE_SIZE);
         }
         let render_pairs = spec.queue_render_pairs(num_clusters, num_cores);
-        let (render_live, render_scratch_fp) = if spec.is_m5_family() || render_pairs > 1 {
-            let mut live = KVVec::new();
-            live.resize(
-                render_pairs * render_depth(spec.is_m5_family(), render_pairs),
-                None, GFP_KERNEL,
-            )?;
-            (Some(live), Some(Footprint::new_scratch()?))
-        } else { (None, None) };
         // SAFETY: `prog_ptr` is pinned by `progress_vmap` for the lifetime of `Queue`, and
         // `progress_timeline.detach()` runs in `PinnedDrop::drop` before `progress_vmap` drops.
         let progress_timeline =
@@ -756,26 +765,18 @@ impl Queue {
                 .ok_or(ENOMEM)?;
         let render_log = RenderLog::new()?;
         let comp_log = ComputeLog::new()?;
-        /* A G17P queue opened while every compute QID is taken gets one at its first compute
-         * (`Queue::compute_qid`), so the device takes more open queues than QIDs. */
+        /* An SKSM queue opened while every compute QID (or its quota share) is taken gets one at
+         * its first compute (`Queue::compute_qid`), so the device takes more open queues than
+         * QIDs. */
         let tier3_lease = if spec.is_tier3() {
             Some(Tier3QueueLease::acquire(fw.clone())?)
         } else {
             None
         };
-        let parkable = fw.is_sksm();
-        if parkable && fw.sksm_queue_count() >= crate::fw::SKSM_QUEUE_LIMIT { return Err(ENOSPC); }
-        let qid = if spec.is_tier3() {
-            NO_QID
-        } else {
-            match fw.alloc_qid() {
-                Ok(qid) => qid,
-                Err(e) if e == ENOSPC && parkable => NO_QID,
-                Err(e) => return Err(e),
-            }
-        };
+        let (qid, qid_claim, sksm_queue_claim) =
+            Self::take_initial_qid(&fw, spec, &quota, qid_claim)?;
         let mut hold =
-            QidHold { fw: fw.clone(), vm: vm.clone(), qid, claim: Some(qid_claim), lease: None };
+            QidHold { fw: fw.clone(), vm: vm.clone(), qid, claim: qid_claim, lease: None };
         let classic_compute = if spec.is_classic() {
             let timeout_ms = compute_wait_ms(compute_timeout_ms);
             let owner = ComputeOwner::new(timeout_ms)?;
@@ -820,6 +821,7 @@ impl Queue {
                 compute_policy: if spec.is_m5_family() { compute_policy } else { None },
                 fw,
                 _tier3_lease: tier3_lease,
+                _sksm_queue_claim: sksm_queue_claim,
                 dev: ARef::from(&**ddev),
                 ring_bo,
                 progress_bo,
@@ -845,7 +847,7 @@ impl Queue {
                 has_sibling_stamps: AtomicBool::new(false),
                 inner <- new_mutex!(QueueInner {
                     cons_bytes: 0, own_compute: OwnCompute::default(), sksm_compute: None,
-                    sksm_siblings,
+                    sksm_siblings: KVec::new(),
                     comp_order: [0; COMPUTE_CHANNELS_MAX],
                     comp_visibility: [ComputeVisibility::default(); COMPUTE_CHANNELS_MAX],
                     comp_seq: 0, sksm_render: None, render_sibling: None, sibling_backoff_until: 0,
@@ -857,15 +859,17 @@ impl Queue {
                     tier3_comp_fence: None, tier3_comp_qi: None, tier3_render_fence: None,
                     tier3_comp_ts_fence: None, tier3_render_ts_fence: None,
                     last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
-                    last_fs_kick: [None; RENDER_PAIRS_MAX], render_live,
-                    render_scratch_fp, render_scratch_fp_valid: false, render_live_seq: 0,
+                    last_fs_kick: [None; RENDER_PAIRS_MAX], render_live: None,
+                    render_scratch_fp: None, render_scratch_fp_valid: false, render_live_seq: 0,
                     pending_render_ts: false, pending_comp_ts: false,
                     foreign_ts_writers: ForeignTsWriters::new(), kept_seq: 0,
                     last_sksm_reset_gen: 0, classic_room_since: None, classic_slot_since: None,
                     replay_seen: [0; 2], drain_wait_since: [0; 2],
-                    destroyed: false, closed: Closed::Open, cmds_scratch, retained,
-                    replay_members, mesh_ticket: [None, None], backlog, lane_seq: [1; LANES],
-                    lane_done: [0; LANES], head_box: Some(head_box), completed_backlog,
+                    destroyed: false, closed: Closed::Open, cmds_scratch: KVVec::new(),
+                    retained: [KVVec::new(), KVVec::new()],
+                    replay_members: KVec::new(), mesh_ticket: [None, None], backlog,
+                    lane_seq: [1; LANES], lane_done: [0; LANES], head_box: None,
+                    completed_backlog: KVec::new(),
                     worker: None,
                     want_tvb_promote: false,
                     ring_vmap_ptr: ring_ptr, progress_vmap_ptr: prog_ptr,
@@ -875,18 +879,60 @@ impl Queue {
         )?;
         attach.keep();
         q.inner.lock().qid_claim = hold.keep();
+        Self::finish_init(&q, owner_file)?;
+        Ok(q)
+    }
+
+    #[inline(never)]
+    fn finish_init(q: &Arc<Self>, owner_file: *mut bindings::drm_file) -> Result {
         if !q.spec.is_classic_or_tier3() {
             q.fw.note_sksm_queue(true);
             if q.render_pairs > 1 { q.reclaim_render_siblings(crate::fw::SKSM_RENDER_GRAPH_SLOTS); }
         }
+        let cmds_scratch = KVVec::with_capacity(KICK_BATCH, GFP_KERNEL)?;
+        let sksm_siblings = KVec::with_capacity(COMPUTE_CHANNELS_MAX, GFP_KERNEL)?;
+        let head_box = KBox::<Deferred>::new_uninit(GFP_KERNEL)?;
+        let completed_backlog = if q.spec.is_classic_or_tier3() {
+            KVec::new()
+        } else {
+            KVec::with_capacity(BACKLOG_WN_BATCH_CAP, GFP_KERNEL)?
+        };
+        let mut retained = [KVVec::new(), KVVec::new()];
+        let mut replay_members = KVec::new();
+        if !q.spec.is_classic() && !q.spec.is_m5_family() {
+            for (store, &n) in retained.iter_mut().zip(RETAINED.iter()) {
+                store.reserve(n, GFP_KERNEL)?;
+                for _ in 0..n { store.push(None, GFP_KERNEL)?; }
+            }
+            replay_members.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL)?;
+        }
+        let (render_live, render_scratch_fp) = if q.spec.is_m5_family() || q.render_pairs > 1 {
+            let mut live = KVVec::new();
+            live.resize(
+                q.render_pairs * render_depth(q.spec.is_m5_family(), q.render_pairs),
+                None, GFP_KERNEL,
+            )?;
+            (Some(live), Some(Footprint::new_scratch()?))
+        } else { (None, None) };
+        {
+            let mut g = q.inner.lock();
+            g.cmds_scratch = cmds_scratch;
+            g.sksm_siblings = sksm_siblings;
+            g.head_box = Some(head_box);
+            g.completed_backlog = completed_backlog;
+            g.retained = retained;
+            g.replay_members = replay_members;
+            g.render_live = render_live;
+            g.render_scratch_fp = render_scratch_fp;
+        }
         crate::shim::vma_allow(q.ring_bo.as_raw(), owner_file)?;
         crate::shim::vma_allow(q.progress_bo.as_raw(), owner_file)?;
-        let worker = shim::Backlog::new_pooled(q.fw.backlog_pool(), backlog_work, Arc::as_ptr(&q).cast_mut().cast(), q.fw.backlog_util_min(),
+        let worker = shim::Backlog::new_pooled(q.fw.backlog_pool(), backlog_work, Arc::as_ptr(q).cast_mut().cast(), q.fw.backlog_util_min(),
         ).ok_or(ENOMEM)?;
         if !q.spec.is_classic_or_tier3() {
             let dwork = shim::delayed_work_alloc(
                 sksm_tvb_idle_work_cb,
-                Arc::as_ptr(&q).cast_mut().cast(),
+                Arc::as_ptr(q).cast_mut().cast(),
             );
             if dwork.is_null() {
                 return Err(ENOMEM);
@@ -903,10 +949,10 @@ impl Queue {
              * checked above may let concurrent opens past it. A queue not on it could never
              * be parked. */
             q.fw.sksm_park_owners().lock()
-                .push_within_capacity(SiblingOwner(core::ptr::from_ref(&*q)))
+                .push_within_capacity(SiblingOwner(core::ptr::from_ref(&**q)))
                 .map_err(|_| ENOSPC)?;
         }
-        Ok(q)
+        Ok(())
     }
 
     #[inline]

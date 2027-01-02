@@ -762,10 +762,13 @@ impl Queue {
                     && g.sksm_render.is_none() && g.sksm_render_claim.is_none()
             };
             if need_claim {
-                let claim = self.quota.claim(QuotaKind::SksmRenderGraph)?;
+                let claim =
+                    self.claim_with_self_park(QuotaKind::SksmRenderGraph, Park::Render)?;
                 let leftover = {
                     let mut g = self.inner.lock();
-                    if g.sksm_render.is_none() && g.sksm_render_claim.is_none() {
+                    if g.closed == Closed::Open && !self.vm.is_faulted()
+                        && g.sksm_render.is_none() && g.sksm_render_claim.is_none()
+                    {
                         g.sksm_render_claim = Some(claim);
                         None
                     } else { Some(claim) }
@@ -838,7 +841,7 @@ impl Queue {
                         Some(sib)
                     };
                     if let Some(sib) = rejected {
-                        self.unbuild_compute_sibling(sib, SksmReleaseFailure::NONE);
+                        let _ = self.unbuild_compute_sibling(sib, SksmReleaseFailure::NONE);
                     }
                 } else {
                     self.inner.lock().sibling_backoff_until =
@@ -1953,6 +1956,25 @@ impl Queue {
         let c = if render { &self.g17p_render_claimed } else { &self.g17p_comp_pool_claimed };
         c.load(Ordering::Acquire) != 0
     }
+    /// Claims one quota entry of `kind`, parking only this process's own idle graphs/QIDs if
+    /// refused by `FileQuota`. Never evicts another process's queue, never waits/spins on busy
+    /// queues, never strips `SksmSecondGraph`s, and never raises `first_graph_waits`.
+    fn claim_with_self_park(&self, kind: QuotaKind, park: Park) -> Result<QuotaClaim> {
+        let owner = crate::file::current_mm_key();
+        for _ in 0..crate::fw::SKSM_QUEUE_LIMIT {
+            match self.quota.claim(kind) {
+                Err(e) if e == ENOSPC && self.fw.is_sksm() => {}
+                res => return res,
+            }
+            if !self.fw.is_healthy() || self.vm.is_faulted() { return Err(ENOSPC); }
+            let parked = {
+                let Some(_gate) = self.fw.try_enter_kick_gate() else { return Err(ENOSPC); };
+                park_idle_queue(&self.fw, core::ptr::from_ref(self), park, Some(owner))
+            };
+            if !parked { return Err(ENOSPC); }
+        }
+        self.quota.claim(kind)
+    }
     /// The compute QID this queue holds, or (SKSM) one taken now: a free one, or one an idle
     /// client parks for it. Called under the queue's submit claim, which keeps
     /// [`park_idle_queue`] away from it until the QID's graph is installed and kicked.
@@ -1964,23 +1986,37 @@ impl Queue {
     pub(super) fn compute_qid(&self) -> Result<u32> {
         let held = self.qid();
         if held != NO_QID { return Ok(held); }
+        /* Acquire the per-process quota claim first (self-parking only this process's own idle
+         * QIDs if over share); only then enter global park_retry for a physical QID slot. */
+        let mut claim = Some(self.claim_with_self_park(QuotaKind::Queue, Park::Qid)?);
         let qid = self.park_retry(Park::Qid, || true, || self.fw.alloc_qid())?;
+        let mut prev_claim = None;
         let published = {
-            let g = self.inner.lock();
+            let mut g = self.inner.lock();
             if g.closed != Closed::Open || self.vm.is_faulted() {
                 Err(if self.vm.is_faulted() { EIO } else { ENODEV })
             } else {
-                Ok(self.qid.compare_exchange(NO_QID, qid, Ordering::AcqRel, Ordering::Acquire))
+                match self.qid.compare_exchange(NO_QID, qid, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => {
+                        prev_claim = g.qid_claim.take();
+                        g.qid_claim = claim.take();
+                        Ok(Ok(qid))
+                    }
+                    Err(held) => Ok(Err(held)),
+                }
             }
         };
+        drop(prev_claim);
         match published {
-            Ok(Ok(_)) => Ok(qid),
+            Ok(Ok(qid)) => Ok(qid),
             Ok(Err(held)) => {
                 self.fw.free_qid(qid);
+                drop(claim);
                 Ok(held)
             }
             Err(e) => {
                 self.fw.free_qid(qid);
+                drop(claim);
                 Err(e)
             }
         }
@@ -2030,7 +2066,7 @@ impl Queue {
                          * enough, and a queue that holds one is not parked. */
                         if siblings { self.reclaim_render_siblings(1); }
                         (siblings && !full())
-                            || park_idle_queue(&self.fw, core::ptr::from_ref(self), park)
+                            || park_idle_queue(&self.fw, core::ptr::from_ref(self), park, None)
                     })
                 }
             };
@@ -2452,13 +2488,14 @@ impl Queue {
         Ok(ComputeSibling { graph, slot, claim: Some(claim) })
     }
     /// Gives back a compute channel, `failure` being the state of its context. Returns whether its
-    /// graph went to the quarantine, which keeps the QID until the graph leaves it.
+    /// graph went to the quarantine (which keeps the QID and quota claim until it leaves), and any
+    /// unquarantined quota claim for the caller to drop outside queue/owner locks.
     pub(super) fn unbuild_compute_sibling(
         &self, mut sib: ComputeSibling, mut failure: SksmReleaseFailure,
-    ) -> bool {
+    ) -> (bool, Option<QuotaClaim>) {
         let qid = sib.graph.qid;
         let kept = self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim, &mut failure);
         if !kept { self.fw.free_qid(qid); }
-        kept
+        (kept, sib.claim)
     }
 }
