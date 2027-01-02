@@ -1627,12 +1627,15 @@ pub(crate) fn sg_cursor_init(
 pub(crate) fn sg_cursor_fill(c: &mut SgCursor, out: &mut [u64]) {
     let page_sz = bindings::PAGE_SIZE as u64;
     for dst in out.iter_mut() {
-        // SAFETY: `c.sg` is valid and covers at least `out.len()` remaining pages per `init`.
+        // Mirror sg_dma_address() and sg_dma_len() without two out-of-line
+        // helper calls per page. The DMA length can differ from the CPU length.
+        // SAFETY: init validated the range and the mapping lives through the walk.
         let (addr, len) = unsafe {
-            (
-                bindings::sg_dma_address(c.sg),
-                u64::from(bindings::sg_dma_len(c.sg)),
-            )
+            #[cfg(CONFIG_NEED_SG_DMA_LENGTH)]
+            let len = (*c.sg).dma_length;
+            #[cfg(not(CONFIG_NEED_SG_DMA_LENGTH))]
+            let len = (*c.sg).length;
+            ((*c.sg).dma_address, u64::from(len))
         };
         *dst = addr + c.off;
         c.off += page_sz;
