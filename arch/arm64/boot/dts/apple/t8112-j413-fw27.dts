@@ -3,3 +3,8 @@
 #include "t8112-j413.dts"
 #include "t8112-mtp-fw27.dtsi"
 #include "t8112-ane-fw27.dtsi"
+
+/* External-display deep sleep verified on J413 27.2 (#7130). */
+&dcpext {
+	/delete-property/ apple,display-lost-in-deep-sleep;
+};
