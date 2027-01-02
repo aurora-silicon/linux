@@ -2019,8 +2019,8 @@ static int apple_smc_sleep_saved_begin(void *data)
 	if (!ret)
 		return 0; /* held until platform wake in the SAME suspend task */
 	smc->saved_scope = false;
-	mutex_unlock(&smc->mutex);
 	apple_smc_saved_close(smc);
+	goto unblock_locked;
 unblock:
 	/* Begin never posts a command or AP notice. A clean setup refusal must
 	 * not poison normal SMC or suppress the earlier slpw/waka rollback.
@@ -2028,6 +2028,7 @@ unblock:
 	 * before SRAM/TX; no callback/work flush is awaited under this lock.
 	 */
 	mutex_lock(&smc->mutex);
+unblock_locked:
 	smc->saved_recovery = smc->saved_pending || smc->saved_fault ||
 		smc->ap_notified || apple_smc_saved_unresolved(smc);
 	smc->saved_blocked = false;
@@ -2061,25 +2062,24 @@ static int apple_smc_sleep_saved_release(void *data, bool wake_ap)
 		ret = restore ?: smc->saved_fault;
 	if (!ret && smc->saved_pending)
 		ret = -EBUSY;
+	smc->saved_scope = false;
+	smc->saved_committed = false;
+	/*
+	 * Close RTKit's saved lane while still holding smc->mutex and before
+	 * clearing saved_blocked. apple_rtkit_m5_saved_end() only queues
+	 * deferred replay work and re-enables mailbox RX without running or
+	 * flushing callbacks, so holding the mutex cannot deadlock, keeps
+	 * concurrent callers out until saved mode ends, and prevents replayed
+	 * notifications from observing saved_blocked == true and getting a
+	 * spurious -EBUSY.
+	 */
+	apple_smc_saved_close(smc);
+	if (!ret)
+		ret = READ_ONCE(smc->saved_fault);
 	if (!ret && apple_smc_saved_unresolved(smc))
 		ret = -EIO;
 	smc->saved_restore_error = ret;
 	smc->saved_recovery = !!ret;
-	smc->saved_scope = false;
-	smc->saved_committed = false;
-	/*
-	 * Keep saved_blocked set across apple_rtkit_m5_saved_end() so no
-	 * concurrent SMC client can submit before m5_saved.active is cleared
-	 * and mailbox RX resumes, mirroring apple_smc_sleep_saved_begin().
-	 */
-	mutex_unlock(&smc->mutex);
-	apple_smc_saved_close(smc);
-	mutex_lock(&smc->mutex);
-	if (!ret && apple_smc_saved_unresolved(smc)) {
-		ret = -EIO;
-		smc->saved_restore_error = ret;
-		smc->saved_recovery = true;
-	}
 	smc->saved_blocked = false;
 	mutex_unlock(&smc->mutex);
 	/* Original refusal stays a refusal; this result describes restoration. */
