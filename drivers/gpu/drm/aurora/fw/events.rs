@@ -1277,7 +1277,9 @@ impl Firmware {
         ))
     }
 
-    pub(super) fn sweep_quarantine_soon(&self) {
+    // Also sweep after first insertion: ContextKilled may predate the graph.
+    // A failed sweep reinserts directly and waits for the next event.
+    pub(crate) fn sweep_quarantine_soon(&self) {
         if self.sksm_quarantine_waiting.sweep_due() { queue_work(&self.sksm_event_work); }
         if self.classic_quarantine_waiting.sweep_due() { queue_work(&self.classic_reclaim_work); }
     }

@@ -406,6 +406,7 @@ impl SksmContext {
         let held = self.kill_cookie.load(Ordering::Acquire);
         if held != 0 || !post { return held; }
         let failed = failed || self.is_failed();
+        let cookie = self.fw.kill_token(cookie);
         self.kill_cookie.store(cookie, Ordering::Release);
         self.fw.kill_or_hold(self, cookie, failed);
         cookie
@@ -440,6 +441,7 @@ impl SksmContext {
         } else {
             self.poison();
             let failed = failed || self.is_failed();
+            let fallback_cookie = self.fw.kill_token(fallback_cookie);
             self.kill_cookie.store(fallback_cookie, Ordering::Release);
             self.fw.kill_or_hold(self, fallback_cookie, failed);
         }
@@ -1521,7 +1523,7 @@ impl SksmComputeGraph {
     }
     pub(crate) fn leave_quarantine(mut g: KBox<Self>, fw: &Firmware, stopped: bool) {
         let qid = g.qid;
-        match quarantine_exit(stopped, || g.items_consumed()) {
+        match quarantine_exit(stopped, || g.items_consumed() || g.retract_unread(fw)) {
             QuarantineExit::Free => {
                 fw.finish_slot(qid);
                 g.unbind_pinned_vm();
@@ -1593,6 +1595,32 @@ impl SksmComputeGraph {
             || self.freelist_counters_settled(),
         )
     }
+    fn retract_unread(&mut self, fw: &Firmware) -> bool {
+        if !self.m5_installed || self.m5_install_end.is_some() || self.ctx.bound.is_some()
+            || self.kill_cookie == 0
+        {
+            return false;
+        }
+        let Some(_gate) = fw.killed_queue_gate(&[self.qid], self.quarantine_rgen) else {
+            return false;
+        };
+        let old = [self.item_prod];
+        let (d, r, _) = self.item_cursors();
+        let (done, read) = ([d], [r]);
+        let Some(tail) = killed_item_tail(
+            self.kill_acked.load(Ordering::Acquire), !fw.is_classic_recovering(), old, done, read,
+        ) else { return false };
+        [self.item_prod] = tail;
+        self.publish_item_prod();
+        self.kick_parent.clear();
+        shim::dsb_sy();
+        self.started = 0;
+        self.registered = None;
+        self.consume_since = None;
+        fw.log_sksm_retracted(self.qid, &old, &tail);
+        true
+    }
+
     pub(super) fn item_cursors(&self) -> (u32, u32, u32) {
         self.graph.sync_for_cpu(SKSM_GRAPH_CURSORS_OFF, 0x80);
         // SAFETY: `SKSM_GRAPH_CURSORS_OFF + 0x80 <= 0xc000`.

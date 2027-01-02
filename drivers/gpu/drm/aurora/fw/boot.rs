@@ -286,6 +286,7 @@ impl Firmware {
         )?;
         let killed_cookies_init = KBox::init(
             init!(KilledCookies {
+                serial: 0,
                 ring <- pin_init::init_array_from_fn(|_| 0u64),
                 head: 0,
             }),

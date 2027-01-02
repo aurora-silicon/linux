@@ -1632,7 +1632,7 @@ impl SksmRenderGraph {
     }
     pub(crate) fn leave_quarantine(mut g: KBox<Self>, fw: &Firmware, stopped: bool) {
         let slot_id = g.slot_id;
-        match quarantine_exit(stopped, || g.items_consumed()) {
+        match quarantine_exit(stopped, || g.items_consumed() || g.retract_unread(fw)) {
             QuarantineExit::Free => {
                 fw.clear_idle_fl_slot(slot_id);
                 fw.clear_j813_last_fragment_qid(g.fs_qid);
@@ -1675,6 +1675,32 @@ impl SksmRenderGraph {
             }
         }
     }
+    fn retract_unread(&mut self, fw: &Firmware) -> bool {
+        if self.previous_queues.is_some() || !self.m5_installed
+            || self.m5_install_end.is_some() || self.ctx.bound.is_some()
+            || self.kill_cookie == 0
+        {
+            return false;
+        }
+        let Some(_gate) = fw.killed_queue_gate(&self.qids(), self.quarantine_rgen) else {
+            return false;
+        };
+        let old = [self.ta_item_prod, self.fs_item_prod];
+        let [(dt, rt, _), (df, rf, _)] = self.item_cursors();
+        let (done, read) = ([dt, df], [rt, rf]);
+        let Some(tail) = killed_item_tail(
+            self.kill_acked.load(Ordering::Acquire), !fw.is_classic_recovering(), old, done, read,
+        ) else { return false };
+        [self.ta_item_prod, self.fs_item_prod] = tail;
+        self.publish_item_prods();
+        shim::dsb_sy();
+        // Keep the last KSM priority for invalidation on a different priority.
+        self.started = 0;
+        self.consume_since = None;
+        fw.log_sksm_retracted(self.fs_qid, &old, &tail);
+        true
+    }
+
     pub(super) fn item_cursors(&self) -> [(u32, u32, u32); 2] {
         self.queues.sync_for_cpu(0x9000, 0x100);
         // SAFETY: `0x9000..0x9100` lies inside `queues`.

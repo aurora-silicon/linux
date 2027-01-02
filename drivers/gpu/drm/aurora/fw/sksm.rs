@@ -551,6 +551,7 @@ pub(super) struct SksmRenderGraphPool {
 }
 
 pub(super) struct KilledCookies {
+    pub(super) serial: u64,
     pub(super) ring: [u64; 64],
     pub(super) head: usize,
 }
@@ -728,6 +729,48 @@ impl Firmware {
             return !give_up;
         }
         true
+    }
+
+    // A reused QID and the same watchdog delay can otherwise match an earlier
+    // ContextKilled still in the history. All M5 kill paths share this sequence.
+    pub(crate) fn kill_token(&self, fallback: u64) -> u64 {
+        if !self.spec.is_m5_family() { return fallback; }
+        let mut kc = self.killed_cookies.lock();
+        kc.serial = kc.serial.wrapping_add(1);
+        (1 << 63) | kc.serial
+    }
+
+    // The killed graph is exclusively owned by the sweep. A work slot on any
+    // priority can still name its old item end. Wait for both ring consumers
+    // before sampling the item cursors, without sleeping under sksm_tx.
+    pub(crate) fn killed_queue_gate(&self, qids: &[u32], gen: u64) -> Option<KickGateGuard<'_>> {
+        let gate = self.try_enter_kick_gate()?;
+        if !self.is_healthy() || self.reset_generation() != gen
+            || self.channel_ack_pending(qids, false)
+        {
+            return None;
+        }
+        let tx = self.sksm_tx.lock();
+        shim::dsb_ld();
+        for (st, prod) in tx.work_states.iter().copied().zip(tx.work_prod) {
+            Self::ring_idle(st, prod).ok()?;
+        }
+        shim::dsb_ld();
+        Some(gate)
+    }
+
+    pub(super) fn ring_idle(st: *mut FwRingState, prod: u32) -> Result {
+        if st.is_null() { return Err(ENODEV); }
+        // SAFETY: init_store owns these WC states throughout the warm session.
+        let (cons, done, published) = unsafe {
+            (
+                u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer)),
+                u32::from_le(core::ptr::read_volatile(&raw const (*st).completion)),
+                u32::from_le(core::ptr::read_volatile(&raw const (*st).producer)),
+            )
+        };
+        if cons != published || done != published || published != prod { return Err(EBUSY); }
+        Ok(())
     }
 
     pub(super) fn was_cookie_killed(&self, cookie: u64) -> bool {

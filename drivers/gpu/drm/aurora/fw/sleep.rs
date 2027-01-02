@@ -351,16 +351,7 @@ impl Firmware {
         let ctrl_count = if dual { 2 } else { 1 };
         let control = [(primary, tx.devctl_prod), (secondary, 1)].into_iter().take(ctrl_count);
         for (st, prod) in Iterator::chain(control, work) {
-            if st.is_null() { return Err(ENODEV); }
-            // SAFETY: init_store owns these WC states throughout the warm session.
-            let (cons, done, published) = unsafe {
-                (
-                    u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer)),
-                    u32::from_le(core::ptr::read_volatile(&raw const (*st).completion)),
-                    u32::from_le(core::ptr::read_volatile(&raw const (*st).producer)),
-                )
-            };
-            if cons != published || done != published || published != prod { return Err(EBUSY); }
+            Self::ring_idle(st, prod)?;
         }
         drop(tx);
         let q = self.stage_a_quiescence();

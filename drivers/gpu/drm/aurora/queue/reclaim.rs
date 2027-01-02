@@ -1081,6 +1081,18 @@ pub(crate) enum QuarantineExit {
     Free,
 }
 
+pub(crate) fn killed_item_tail<const N: usize>(
+    confirmed: bool, idle: bool, prod: [u32; N], done: [u32; N], read: [u32; N],
+) -> Option<[u32; N]> {
+    // Never advance a firmware cursor. Only retract the host producer across
+    // unread items, and require both halves of a render pair to be safe.
+    (confirmed && idle && done == read && prod != done
+        && prod.iter().zip(done).all(|(&p, d)| {
+            let count = SKSM_ITEM_RING_ENTRIES;
+            p < count && d < count && (p + count - d) % count <= (4 * SKSM_COMP_WINDOW) as u32
+        })).then_some(done)
+}
+
 pub(crate) fn quarantine_exit(stopped: bool, consumed: impl FnOnce() -> bool) -> QuarantineExit {
     if stopped {
         QuarantineExit::Free
@@ -1789,14 +1801,16 @@ impl Queue {
         );
         sc.kill_acked.store(false, Ordering::Release);
         sc.kill_ack_rgen.store(0, Ordering::Release);
+        let (done, read, _) = sc.item_cursors();
         self.fw.log_sksm_quarantine(
             "compute", qid, self.vm.asid(), log_drained, sc.submitted,
-            sc.item_prod, sc.read_item_done(),
+            sc.item_prod, done, read,
         );
         sc.quarantine_rgen = self.fw.reset_generation();
         sc.pinned_vm = Some(self.vm.clone());
         sc.quarantine_claim = claim.take();
         self.fw.quarantine_sksm_comp_graph(sc);
+        self.fw.sweep_quarantine_soon();
         self.fw.kick_held_kills_work();
         true
     }
@@ -1878,16 +1892,17 @@ impl Queue {
         );
         sr.kill_acked.store(false, Ordering::Release);
         sr.kill_ack_rgen.store(0, Ordering::Release);
-        let (d_ta, d_fs) = sr.read_pair_done();
+        let [(d_ta, r_ta, _), (d_fs, r_fs, _)] = sr.item_cursors();
         fw.log_sksm_quarantine(
             "render", sr.fs_qid, vm.asid(), log_drained, sr.submitted,
             (sr.ta_item_prod << 16) | (sr.fs_item_prod & 0xffff),
-            (d_ta << 16) | (d_fs & 0xffff),
+            (d_ta << 16) | (d_fs & 0xffff), (r_ta << 16) | (r_fs & 0xffff),
         );
         sr.quarantine_rgen = fw.reset_generation();
         sr.pinned_vm = Some(vm.clone());
         sr.quarantine_claim = claim.take().map(QuotaClaim::quarantined);
         fw.quarantine_sksm_render_graph(slot_id, sr);
+        fw.sweep_quarantine_soon();
         fw.kick_held_kills_work();
         true
     }

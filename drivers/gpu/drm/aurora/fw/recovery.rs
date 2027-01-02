@@ -731,11 +731,21 @@ impl Firmware {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn log_sksm_quarantine(
         &self, kind: &str, qid: u32, asid: u32, drained: bool, submitted: u64, prod: u32, done: u32,
+        read: u32,
     ) {
         if let Some(dev) = self.dev() {
             dev_warn!(dev,
-                "quarantining SKSM {} qid={} asid={} drained={} submitted={} prod={} done={}\n",
-                kind, qid, asid, drained, submitted, prod, done,
+                "quarantining SKSM {} qid={} asid={} drained={} submitted={} prod={} done={} read={}\n",
+                kind, qid, asid, drained, submitted, prod, done, read,
+            );
+        }
+    }
+
+    pub(crate) fn log_sksm_retracted(&self, qid: u32, old: &[u32], end: &[u32]) {
+        if let Some(dev) = self.dev() {
+            dev_info!(dev,
+                "SKSM ContextKilled qid={} retracted unread items prod={:?} read=done={:?}\n",
+                qid, old, end,
             );
         }
     }
@@ -1656,7 +1666,9 @@ impl Firmware {
             );
         }
         for (ev, ctx) in kills.iter().flatten() {
-            let cookie = SKSM_WATCHDOG_KILL | (u64::from(*ev) + 1) | (t.at_head_ms << 8);
+            let cookie = self.kill_token(
+                SKSM_WATCHDOG_KILL | (u64::from(*ev) + 1) | (t.at_head_ms << 8),
+            );
             let Some(killed) = ctx.watchdog_kill(cookie) else { continue };
             if let Some(dev) = dev {
                 let st = if killed {
