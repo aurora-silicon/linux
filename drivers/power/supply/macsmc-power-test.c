@@ -1519,6 +1519,8 @@ struct macsmc_ac_test {
 	u32 acpw;
 	u16 cell_sample;
 	u16 b0nc;
+	struct apple_smc_key_info b0nc_info;
+	int b0nc_info_err;
 	s64 baac;
 	int err;
 	u16 milli_all;
@@ -1983,6 +1985,20 @@ static void macsmc_power_get_property_error_preserves_val_test(struct kunit *tes
 	}
 }
 
+static int ac_test_get_key_info(struct apple_smc *smc, smc_key key,
+				struct apple_smc_key_info *info)
+{
+	struct macsmc_ac_test *t = container_of(smc, struct macsmc_ac_test, smc);
+
+	if (key != SMC_KEY(B0NC))
+		return -ENOENT;
+	if (t->b0nc_info_err)
+		return t->b0nc_info_err;
+	if (info)
+		*info = t->b0nc_info;
+	return 0;
+}
+
 static void macsmc_battery_nominal_test(struct kunit *test)
 {
 	struct macsmc_ac_test *t = test->priv;
@@ -1995,6 +2011,7 @@ static void macsmc_battery_nominal_test(struct kunit *test)
 	char *buf;
 	u32 uah = 0xdeadbeef;
 	ssize_t n;
+	unsigned int native;
 
 	KUNIT_EXPECT_TRUE(test, macsmc_b0nc_key_usable(&info));
 
@@ -2009,25 +2026,58 @@ static void macsmc_battery_nominal_test(struct kunit *test)
 	info.type_code = __SMC_KEY('s', 'i', '1', '6');
 	KUNIT_EXPECT_FALSE(test, macsmc_b0nc_key_usable(&info));
 
+	/*
+	 * Expose charge_full_nominal on both !b0rm_native (pre-fw27) and
+	 * b0rm_native firmware whenever B0NC passes macsmc_b0nc_key_usable().
+	 */
+	kunit_activate_static_stub(test, apple_smc_get_key_info,
+				   ac_test_get_key_info);
+	for (native = 0; native < 2; native++) {
+		t->power.b0rm_native = native;
+		t->b0nc_info = (struct apple_smc_key_info){
+			.type_code = __SMC_KEY('u', 'i', '1', '6'),
+			.size = sizeof(u16),
+			.flags = APPLE_SMC_READABLE | APPLE_SMC_FUNCTION,
+		};
+		t->b0nc_info_err = 0;
+		KUNIT_EXPECT_PTR_EQ_MSG(test, macsmc_battery_attr_groups(&t->power),
+					&macsmc_battery_groups[0], "b0rm_native=%u", native);
+
+		t->b0nc_info.type_code = __SMC_KEY('s', 'i', '1', '6');
+		KUNIT_EXPECT_NULL_MSG(test, macsmc_battery_attr_groups(&t->power),
+				      "wrong type b0rm_native=%u", native);
+
+		t->b0nc_info.type_code = __SMC_KEY('u', 'i', '1', '6');
+		t->b0nc_info.flags = APPLE_SMC_FUNCTION;
+		KUNIT_EXPECT_NULL_MSG(test, macsmc_battery_attr_groups(&t->power),
+				      "unreadable b0rm_native=%u", native);
+
+		t->b0nc_info.flags = APPLE_SMC_READABLE;
+		t->b0nc_info_err = -ENOENT;
+		KUNIT_EXPECT_NULL_MSG(test, macsmc_battery_attr_groups(&t->power),
+				      "missing B0NC b0rm_native=%u", native);
+	}
+
 	buf = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, buf);
 
-	/* B0NC reads independently of B0FC (charge_full stays on B0FC). */
-	t->cell_sample = 8143;
-	t->b0nc = 8387;
-	{
+	/* B0NC reads as native little-endian u16 independently of B0FC and b0rm_native. */
+	t->cell_sample = 3632;
+	t->b0nc = 3762;
+	for (native = 0; native < 2; native++) {
 		union power_supply_propval val;
 
+		t->power.b0rm_native = native;
 		KUNIT_ASSERT_EQ(test,
 				macsmc_battery_get_property(&psy,
 							    POWER_SUPPLY_PROP_CHARGE_FULL,
 							    &val),
 				0);
-		KUNIT_EXPECT_EQ(test, val.intval, 8143000);
+		KUNIT_EXPECT_EQ(test, val.intval, 3632000);
+		n = charge_full_nominal_show(&psy.dev, &dev_attr_charge_full_nominal, buf);
+		KUNIT_ASSERT_GT(test, n, 0);
+		KUNIT_EXPECT_STREQ(test, buf, "3762000\n");
 	}
-	n = charge_full_nominal_show(&psy.dev, &dev_attr_charge_full_nominal, buf);
-	KUNIT_ASSERT_GT(test, n, 0);
-	KUNIT_EXPECT_STREQ(test, buf, "8387000\n");
 
 	/* Extremes: 0 and U16_MAX mAh without overflow. */
 	t->b0nc = 0;
