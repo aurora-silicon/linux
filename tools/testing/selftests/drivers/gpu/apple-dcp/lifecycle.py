@@ -27,7 +27,7 @@ struct apple_dcp {
  int hpd_mutex; void *dev; bool crashed, external, typec_cable_connected;
  struct { bool external_processor; } hw;
  bool typec_follow_retiring, external_error, sessionless, tunnel, t8132;
- bool typec_reconnect_recovery;
+ bool typec_reconnect_recovery, typec_reconnect_cancelled, typec_reconnect_parked;
  u32 typec_reconnect_generation, typec_reconnect_tries;
  struct dcp_fabric_session typec_reconnect_session;
  struct delayed_work typec_reconnect_wq;
@@ -829,7 +829,7 @@ def bounce(root):
          ' void *phy, *dev, *active_typec_route;\n'
          ' int dptx_die, dptx_phy, dptx_dfp_port, connector_type;\n'
          ' bool external, external_link_ready, crashed, rtkit_adopted, clamshell;\n'
-         ' bool ext_idle_paused, ext272, dptx_tunnel;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
+         ' bool ext_idle_paused, ext272, dptx_tunnel, typec_reconnect_cancelled;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
          ' struct { bool fw_14_7_endpoints; } hw;\n'
          ' struct { bool active; } split;\n'
          ' bool hdmi_hpd;')
@@ -1227,8 +1227,8 @@ static int dcp_fixed_hdmi_hpd_level(struct apple_dcp *d)
 { return gpiod_get_value_cansleep(d->hdmi_hpd); }
 static void disconnected_hpd_event(struct apple_connector *connector) { (void)connector; }
 /* The CRTC turned off, under hpd_mutex, for a display still attached. */
-static void dcp_typec_crtc_turned_off(struct apple_dcp *d)
-{ if (d->typec_cable_connected) d->typec_crtc_off = true; }
+static void dcp_typec_crtc_turned_off(struct apple_dcp *d, bool release_link)
+{ (void)release_link; if (d->typec_cable_connected) d->typec_crtc_off = true; }
 /* The T8142 external-display hold is tested on hardware; here it only has to be reached. */
 static void dcp_ext_release(struct apple_dcp *d) { (void)d; }
 ''' + panel_predicate + '\n' + keep_dptx + '\n' + crtc_poweroff + '\n' + poweroff + r'''

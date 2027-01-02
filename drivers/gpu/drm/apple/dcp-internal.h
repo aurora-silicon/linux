@@ -2119,6 +2119,9 @@ struct apple_dcp {
 	} typec_late_answer;
 	/* The queued connect must not wake a CRTC turned off (hpd_mutex). */
 	bool typec_reconnect_recovery;
+	/* DPMS cancels the queued and running connects separately (hpd_mutex). */
+	bool typec_reconnect_parked;
+	bool typec_reconnect_cancelled;
 	/* hpd_mutex: what DRM reports for the external display, and when */
 	struct dcp_announce announce;
 	struct delayed_work announce_wq;
