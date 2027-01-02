@@ -396,8 +396,28 @@ static void tipd_dr_swap_unplug_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, port->data_role, TYPEC_HOST);
 }
 
+static void tipd_role_swap_removing_returns_enodev_test(struct kunit *test)
+{
+	struct tipd_pr_swap_test *t = tipd_pr_swap_fixture(test, TYPEC_SOURCE);
+	struct typec_port *port = t->tps.port;
+
+	typec_set_data_role(port, TYPEC_HOST);
+	t->tps.removing = true;
+
+	KUNIT_EXPECT_EQ(test, tps6598x_dr_set(port, TYPEC_DEVICE), -ENODEV);
+	KUNIT_EXPECT_EQ(test,
+			tps6598x_pr_swap(&t->tps, TYPEC_SINK, 50,
+					 100 * USEC_PER_MSEC, 5 * USEC_PER_MSEC),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, t->ctrl.cmd1_writes, 0U);
+	KUNIT_EXPECT_EQ(test, t->ctrl.status_reads, 0U);
+	KUNIT_EXPECT_EQ(test, port->data_role, TYPEC_HOST);
+	KUNIT_EXPECT_EQ(test, port->pwr_role, TYPEC_SOURCE);
+}
+
 static struct kunit_case tipd_pr_swap_cases[] = {
 	KUNIT_CASE(tipd_dr_swap_unplug_test),
+	KUNIT_CASE(tipd_role_swap_removing_returns_enodev_test),
 	KUNIT_CASE_SLOW(tipd_pr_swap_slow_cmd_succeeds_test),
 	KUNIT_CASE(tipd_pr_swap_task_timeout_then_settles_test),
 	KUNIT_CASE(tipd_pr_swap_host_timeout_then_settles_test),
