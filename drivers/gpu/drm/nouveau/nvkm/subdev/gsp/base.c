@@ -20,7 +20,9 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  */
 #include "priv.h"
+#include <core/pci.h>
 #include <nvif/cl0080.h>
+#include <linux/pci.h>
 
 int
 nvkm_gsp_intr_nonstall(struct nvkm_gsp *gsp, enum nvkm_subdev_type type, int inst)
@@ -57,6 +59,30 @@ nvkm_gsp_gcx_ready(struct nvkm_gsp *gsp)
 	return gsp->rm->api->gsp->gcx_ready(gsp);
 }
 
+bool
+nvkm_gsp_is_external_pcie(struct nvkm_gsp *gsp)
+{
+	struct nvkm_device *device = gsp->subdev.device;
+	struct pci_dev *pdev, *parent;
+
+	if (device->type != NVKM_DEVICE_PCI)
+		return false;
+
+	pdev = container_of(device, struct nvkm_device_pci, device)->pdev;
+	if (pdev->untrusted || pdev->external_facing ||
+	    dev_is_removable(&pdev->dev) ||
+	    pci_is_thunderbolt_attached(pdev))
+		return true;
+
+	for (parent = pci_upstream_bridge(pdev); parent;
+	     parent = pci_upstream_bridge(parent)) {
+		if (parent->external_facing || parent->untrusted)
+			return true;
+	}
+
+	return false;
+}
+
 static int
 nvkm_gsp_fini(struct nvkm_subdev *subdev, enum nvkm_suspend_state suspend)
 {
@@ -64,6 +90,17 @@ nvkm_gsp_fini(struct nvkm_subdev *subdev, enum nvkm_suspend_state suspend)
 
 	if (!gsp->func->fini || !gsp->running)
 		return 0;
+
+	if (subdev->device->type == NVKM_DEVICE_PCI) {
+		struct pci_dev *pdev =
+			container_of(subdev->device, struct nvkm_device_pci,
+				     device)->pdev;
+
+		if (!pci_device_is_present(pdev) || pci_channel_offline(pdev)) {
+			gsp->running = false;
+			return 0;
+		}
+	}
 
 	return gsp->func->fini(gsp, suspend);
 }

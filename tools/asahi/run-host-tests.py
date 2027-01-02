@@ -497,6 +497,15 @@ ASAHI_TESTS = {
                                    'drop-saved-assigned-check',
                                    'drop-resize-dev-cmd-check',
                                    'drop-resize-dev-subordinate-walk'), out()),
+    'nouveau-gsp-external-pcie-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-external-facing-walk',
+                                   'drop-link-speed-lock',
+                                   'allow-gen2-gen3-switch',
+                                   'drop-pcie-power-control',
+                                   'drop-registry-dedup',
+                                   'drop-r535-sysinfo-flags',
+                                   'drop-r570-sysinfo-flags',
+                                   'drop-fini-present-guard'), out()),
     'pci-root-hotplug-dist-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-32bit-high-skip',
                                    'drop-bar-bus-align',
