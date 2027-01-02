@@ -23,6 +23,24 @@ const AURORA_CLPC_IDLE_MS: u32 = 50;
 const AURORA_CLPC_EFFORT_IDLE_NS: i64 = 2_000_000;
 const AURORA_CLPC_EFFORT_LIGHT_ENTER: u32 = 160;
 const AURORA_CLPC_EFFORT_LIGHT_EXIT: u32 = 180;
+const AURORA_CLPC_EFFORT_LIGHT_EXIT_GRADED: u32 = 450;
+const AURORA_CLPC_EFFORT_ULTRA_LIGHT_ENTER: u32 = 60;
+const AURORA_CLPC_EFFORT_ULTRA_LIGHT_EXIT: u32 = 120;
+const AURORA_CLPC_ULTRA_LIGHT_MAX_RUN_ENTER_US: u32 = 2000;
+const AURORA_CLPC_ULTRA_LIGHT_MAX_RUN_EXIT_US: u32 = 4000;
+const AURORA_CLPC_LIGHT_MAX_RUN_ENTER_US: u32 = 6000;
+const AURORA_CLPC_MAX_RUN_FULL_US: u32 = 8000;
+const AURORA_CLPC_ULTRA_LIGHT_LIFT_MS: u32 = 5;
+const AURORA_CLPC_ULTRA_LIGHT_LIFT_NS: u64 = (AURORA_CLPC_ULTRA_LIGHT_LIFT_MS as u64) * 1_000_000;
+const AURORA_CLPC_LIGHT_LIFT_MS: u32 = 8;
+const AURORA_CLPC_LIGHT_LIFT_NS: u64 = (AURORA_CLPC_LIGHT_LIFT_MS as u64) * 1_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ClpcEffortTier {
+    Full,
+    Light,
+    UltraLight,
+}
 
 pub(super) type ClpcInFlightFn = unsafe extern "C" fn(*mut c_void) -> bool;
 
@@ -33,9 +51,17 @@ struct ClpcInFlight {
 
 struct ClpcState {
     drain_seq: u64,
+    busy_start_ns: u64,
+    light_effort: u32,
+    ultra_light_effort: u32,
     busy_valid: bool,
-    effort_light: bool,
+    effort_tier: ClpcEffortTier,
+    window_forced_full: bool,
+    window_ran_subfull: bool,
     split_effort: bool,
+    busy_permille: u32,
+    busy_exec_permille: u32,
+    demand_target: u32,
 }
 
 const AURORA_CLPC_PROFILE_BALANCED: u32 = 0;
@@ -318,6 +344,12 @@ mod macsmc_ffi {
 }
 
 #[inline]
+fn clpc_ktime_get_ns() -> u64 {
+    // SAFETY: `ktime_get` reads the monotonic kernel clock.
+    unsafe { bindings::ktime_get().max(0) as u64 }
+}
+
+#[inline]
 fn jiffies_now() -> usize {
     // SAFETY: `jiffies` is a volatile kernel global updated by the timer tick.
     unsafe { ptr::read_volatile(ptr::addr_of!(bindings::jiffies)) }
@@ -367,18 +399,35 @@ pub(crate) struct ClpcCtx {
     idle_work: Opaque<bindings::delayed_work>,
     #[pin]
     effort_timer: Opaque<bindings::hrtimer>,
+    #[pin]
+    lift_timer: Opaque<bindings::hrtimer>,
     active: AtomicI32,
     effort_held: AtomicI32,
+    effort_value: AtomicU32,
     gpu_busy: AtomicBool,
+    force_full: AtomicBool,
+    boost_busy: AtomicBool,
+    clpc_busy_scaled: AtomicBool,
     dying: AtomicI32,
     pmgr_tracked: bool,
     pmgr_busy: AtomicBool,
     demand_effort: AtomicBool,
-    effort: AtomicU32,
     effort_ptr: AtomicPtr<u8>,
     last_poke_jiffies: AtomicUsize,
     #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
     kunit_active_calls: AtomicI32,
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    kunit_inactive_calls: AtomicI32,
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    kunit_clear_busy_calls: AtomicI32,
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    kunit_clpc_busy_valid: AtomicBool,
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    kunit_last_clpc_busy: AtomicU32,
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    kunit_has_profile_override: AtomicBool,
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    kunit_profile_override: AtomicU32,
 }
 
 impl ClpcCtx {
@@ -388,6 +437,14 @@ impl ClpcCtx {
         // SAFETY: `this` points to a valid pinned `ClpcCtx`; `&raw const` preserves
         // whole-object provenance for `container_of!` in `clpc_effort_timer_fn`.
         Opaque::cast_into(unsafe { &raw const (*this).effort_timer })
+    }
+
+    #[inline]
+    fn raw_lift_timer(&self) -> *mut bindings::hrtimer {
+        let this = ptr::from_ref(self);
+        // SAFETY: `this` points to a valid pinned `ClpcCtx`; `&raw const` preserves
+        // whole-object provenance for `container_of!` in `clpc_lift_timer_fn`.
+        Opaque::cast_into(unsafe { &raw const (*this).lift_timer })
     }
 }
 
@@ -460,15 +517,6 @@ fn clpc_write_effort(ptr: *mut u8, val: u32) {
 }
 
 #[inline]
-fn clpc_target_effort_locked(ctx: &ClpcCtx) -> u32 {
-    if ctx.demand_effort.load(Ordering::Relaxed) {
-        ctx.effort.load(Ordering::Relaxed)
-    } else {
-        FULL_EFFORT
-    }
-}
-
-#[inline]
 fn m5_sync_below_full(ctx: &ClpcCtx) {
     let demand = ctx.demand_effort.load(Ordering::Relaxed);
     let below = demand
@@ -476,7 +524,7 @@ fn m5_sync_below_full(ctx: &ClpcCtx) {
         && ctx.dying.load(Ordering::Relaxed) == 0
         && ctx.active.load(Ordering::Relaxed) != 0
         && (ctx.effort_held.load(Ordering::Relaxed) == 0
-            || ctx.effort.load(Ordering::Relaxed) < FULL_EFFORT);
+            || ctx.effort_value.load(Ordering::Relaxed) < FULL_EFFORT);
 
     if demand {
         M5_BELOW_FULL.store(i32::from(below), Ordering::Relaxed);
@@ -502,12 +550,14 @@ pub(super) extern "C" fn __aurora_clpc_boost_for_waiter() {
             && ctx.demand_effort.load(Ordering::Relaxed)
             && !effort_ptr.is_null()
             && (ctx.effort_held.load(Ordering::Relaxed) == 0
-                || ctx.effort.load(Ordering::Relaxed) < FULL_EFFORT)
+                || ctx.effort_value.load(Ordering::Relaxed) < FULL_EFFORT)
         {
             // SAFETY: `effort_timer` is initialized; non-blocking cancel under spinlock.
             unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_effort_timer()) };
+            // SAFETY: `ctx.state_lock` is held.
+            unsafe { (*ctx.state.get()).demand_target = FULL_EFFORT };
             ctx.effort_held.store(1, Ordering::Relaxed);
-            ctx.effort.store(FULL_EFFORT, Ordering::Relaxed);
+            ctx.effort_value.store(FULL_EFFORT, Ordering::Relaxed);
             clpc_write_effort(effort_ptr, FULL_EFFORT);
             M5_BELOW_FULL.store(0, Ordering::Relaxed);
         }
@@ -519,8 +569,134 @@ pub(super) extern "C" fn __aurora_clpc_boost_for_waiter() {
 }
 
 #[inline]
-fn clpc_effort_light_locked(state: &ClpcState) -> bool {
-    state.busy_valid && state.effort_light
+fn clpc_is_perf_profile(ctx: &ClpcCtx) -> bool {
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    if ctx.kunit_has_profile_override.load(Ordering::Relaxed) {
+        return ctx.kunit_profile_override.load(Ordering::Relaxed)
+            == AURORA_CLPC_PROFILE_PERFORMANCE;
+    }
+    if ctx.gpu.is_null() {
+        return false;
+    }
+    clpc_ffi::profile(ctx.gpu) == bindings::platform_profile_option_PLATFORM_PROFILE_PERFORMANCE
+}
+
+#[inline]
+fn clpc_effort_light_locked(ctx: &ClpcCtx, state: &ClpcState) -> bool {
+    if !state.busy_valid || state.effort_tier == ClpcEffortTier::Full {
+        return false;
+    }
+    if state.light_effort != 0
+        && (ctx.force_full.load(Ordering::Relaxed) || clpc_is_perf_profile(ctx))
+    {
+        return false;
+    }
+    true
+}
+
+#[inline]
+fn clpc_effort_target_locked(ctx: &ClpcCtx, state: &ClpcState) -> u32 {
+    if ctx.demand_effort.load(Ordering::Relaxed) {
+        return state.demand_target;
+    }
+    if state.light_effort == 0 || !clpc_effort_light_locked(ctx, state) {
+        return FULL_EFFORT;
+    }
+    if state.effort_tier == ClpcEffortTier::UltraLight && state.ultra_light_effort != 0 {
+        return state.ultra_light_effort;
+    }
+    state.light_effort
+}
+
+#[inline]
+fn clpc_scale_busy(permille: u32, light_effort: u32) -> u32 {
+    ((u64::from(permille) * u64::from(light_effort) + u64::from(FULL_EFFORT >> 1))
+        / u64::from(FULL_EFFORT)) as u32
+}
+
+/// Caller must hold `ctx.state_lock`.
+fn clpc_reported_busy_locked(ctx: &ClpcCtx, state: &ClpcState, exec_permille: u32) -> (u32, bool) {
+    if state.light_effort != 0
+        && !ctx.demand_effort.load(Ordering::Relaxed)
+        && ctx.boost_busy.load(Ordering::Relaxed)
+    {
+        return (1000, false);
+    }
+    let target = clpc_effort_target_locked(ctx, state);
+    if state.light_effort != 0 && !ctx.demand_effort.load(Ordering::Relaxed) && target < FULL_EFFORT
+    {
+        return (clpc_scale_busy(exec_permille, target), true);
+    }
+    (state.busy_permille, false)
+}
+
+/// Caller must hold `ctx.state_lock`.
+fn clpc_push_busy_locked(ctx: &ClpcCtx, reported: u32, scaled: bool) {
+    ctx.clpc_busy_scaled.store(scaled, Ordering::Relaxed);
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    {
+        ctx.kunit_last_clpc_busy.store(reported, Ordering::Relaxed);
+        ctx.kunit_clpc_busy_valid.store(true, Ordering::Relaxed);
+    }
+    if !ctx.gpu.is_null() {
+        clpc_ffi::set_busy(ctx.gpu, reported);
+    }
+}
+
+/// Caller must hold `ctx.state_lock`.
+fn clpc_clear_busy_locked(ctx: &ClpcCtx) {
+    ctx.clpc_busy_scaled.store(false, Ordering::Relaxed);
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    {
+        ctx.kunit_clpc_busy_valid.store(false, Ordering::Relaxed);
+        ctx.kunit_clear_busy_calls.fetch_add(1, Ordering::Relaxed);
+    }
+    if !ctx.gpu.is_null() {
+        clpc_ffi::clear_busy(ctx.gpu);
+    }
+}
+
+fn clpc_gpu_set_inactive(ctx: &ClpcCtx) {
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    ctx.kunit_inactive_calls.fetch_add(1, Ordering::Relaxed);
+    if !ctx.gpu.is_null() {
+        clpc_ffi::set_active(ctx.gpu, false);
+    }
+}
+
+/// Caller must hold `ctx.state_lock`.
+fn clpc_restore_unscaled_busy_locked(ctx: &ClpcCtx, state: &ClpcState) {
+    if ctx.clpc_busy_scaled.load(Ordering::Relaxed) && state.busy_valid {
+        let reported = if state.light_effort != 0
+            && !ctx.demand_effort.load(Ordering::Relaxed)
+            && ctx.boost_busy.load(Ordering::Relaxed)
+        {
+            1000
+        } else {
+            state.busy_permille
+        };
+        clpc_push_busy_locked(ctx, reported, false);
+    }
+}
+
+#[inline]
+fn clpc_need_effort_update(ctx: &ClpcCtx, has_demand_val: bool, effort: u32) -> bool {
+    if ctx.effort_held.load(Ordering::Relaxed) == 0 {
+        return true;
+    }
+    let cur = ctx.effort_value.load(Ordering::Relaxed);
+    if ctx.demand_effort.load(Ordering::Relaxed) {
+        return has_demand_val && cur != effort;
+    }
+    if cur == 0 {
+        return true;
+    }
+    if (cur != FULL_EFFORT || ctx.clpc_busy_scaled.load(Ordering::Relaxed))
+        && (ctx.force_full.load(Ordering::Relaxed) || clpc_is_perf_profile(ctx))
+    {
+        return true;
+    }
+    false
 }
 
 /// Caller must hold `ctx.state_lock`.
@@ -535,10 +711,11 @@ fn clpc_effort_try_clear_locked(ctx: &ClpcCtx) -> bool {
     {
         return false;
     }
-    if !state.split_effort || !clpc_effort_light_locked(state) {
+    if !state.split_effort || !clpc_effort_light_locked(ctx, state) {
         return false;
     }
     ctx.effort_held.store(0, Ordering::Relaxed);
+    ctx.effort_value.store(0, Ordering::Relaxed);
     clpc_write_effort(ctx.effort_ptr.load(Ordering::Relaxed), 0);
     m5_sync_below_full(ctx);
     true
@@ -555,6 +732,135 @@ unsafe extern "C" fn clpc_effort_timer_fn(
     // SAFETY: `ctx.state_lock` is initialized and paired with `spin_unlock_irqrestore`.
     let flags = unsafe { bindings::spin_lock_irqsave(ctx.state_lock.get()) };
     clpc_effort_try_clear_locked(ctx);
+    // SAFETY: Paired with `spin_lock_irqsave` above.
+    unsafe { bindings::spin_unlock_irqrestore(ctx.state_lock.get(), flags) };
+    bindings::hrtimer_restart::HRTIMER_NORESTART
+}
+
+#[inline]
+fn clpc_can_enter_light(max_run_us: u32, light_effort: u32) -> bool {
+    // Predict whether a peak single run measured at `FULL_EFFORT` stays under
+    // `AURORA_CLPC_LIGHT_MAX_RUN_ENTER_US` (6 ms), leaving a 2 ms wall-overhead
+    // margin below the 8 ms `Light` in-flight lift guard and `Full` exit cutoff.
+    u64::from(max_run_us) * u64::from(FULL_EFFORT)
+        < u64::from(AURORA_CLPC_LIGHT_MAX_RUN_ENTER_US) * u64::from(light_effort)
+}
+
+/// Caller must hold `ctx.state_lock`.
+#[inline]
+fn clpc_lift_ns_locked(ctx: &ClpcCtx, state: &ClpcState) -> Option<u64> {
+    if state.light_effort == 0 || ctx.demand_effort.load(Ordering::Relaxed) {
+        return None;
+    }
+    let target = clpc_effort_target_locked(ctx, state);
+    if target >= FULL_EFFORT {
+        return None;
+    }
+    if state.ultra_light_effort != 0 && target == state.ultra_light_effort {
+        Some(AURORA_CLPC_ULTRA_LIGHT_LIFT_NS)
+    } else {
+        Some(AURORA_CLPC_LIGHT_LIFT_NS)
+    }
+}
+
+/// Caller must hold `ctx.state_lock`.
+/// Returns `true` when an in-flight sub-full run exceeded its tier lift deadline
+/// (5 ms in `UltraLight`, 8 ms in `Light`) and lifted both GPU effort and the
+/// CLPC memory floor out of DCS 0.
+fn clpc_sync_lift_locked(ctx: &ClpcCtx, state: &mut ClpcState) -> bool {
+    let lift_ns = if ctx.dying.load(Ordering::Relaxed) != 0
+        || !ctx.gpu_busy.load(Ordering::Relaxed)
+        || ctx.active.load(Ordering::Relaxed) == 0
+        || ctx.effort_ptr.load(Ordering::Relaxed).is_null()
+    {
+        None
+    } else {
+        clpc_lift_ns_locked(ctx, state)
+    };
+    let Some(lift_ns) = lift_ns else {
+        // SAFETY: `lift_timer` is initialized; non-blocking cancel under spinlock.
+        unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_lift_timer()) };
+        return false;
+    };
+    let now_ns = clpc_ktime_get_ns();
+    if state.busy_start_ns == 0 || now_ns < state.busy_start_ns {
+        state.busy_start_ns = now_ns;
+    }
+    let elapsed_ns = now_ns - state.busy_start_ns;
+    if elapsed_ns >= lift_ns {
+        state.effort_tier = ClpcEffortTier::Full;
+        state.busy_permille = 1000;
+        state.busy_exec_permille = 1000;
+        state.busy_valid = true;
+        // SAFETY: `lift_timer` is initialized; non-blocking cancel under spinlock.
+        unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_lift_timer()) };
+        return true;
+    }
+    let rem_ns = lift_ns - elapsed_ns;
+    // SAFETY: `lift_timer` was initialized in `clpc_ctx_alloc_init`.
+    unsafe {
+        bindings::hrtimer_start_range_ns(
+            ctx.raw_lift_timer(),
+            rem_ns as i64,
+            0,
+            bindings::hrtimer_mode_HRTIMER_MODE_REL_SOFT,
+        );
+    }
+    false
+}
+
+/// Caller must hold `ctx.state_lock`.
+fn clpc_lift_try_locked(ctx: &ClpcCtx) -> bool {
+    if ctx.dying.load(Ordering::Relaxed) != 0
+        || !ctx.gpu_busy.load(Ordering::Relaxed)
+        || ctx.active.load(Ordering::Relaxed) == 0
+    {
+        return false;
+    }
+    let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
+    if effort_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: Caller holds `ctx.state_lock`.
+    let state = unsafe { &mut *ctx.state.get() };
+    let Some(lift_ns) = clpc_lift_ns_locked(ctx, state) else {
+        return false;
+    };
+    if state.busy_start_ns == 0 {
+        return false;
+    }
+    let now_ns = clpc_ktime_get_ns();
+    if now_ns < state.busy_start_ns || now_ns - state.busy_start_ns < lift_ns {
+        return false;
+    }
+    state.effort_tier = ClpcEffortTier::Full;
+    state.busy_permille = 1000;
+    state.busy_exec_permille = 1000;
+    state.busy_valid = true;
+    if ctx.effort_held.load(Ordering::Relaxed) == 0
+        || ctx.effort_value.load(Ordering::Relaxed) != FULL_EFFORT
+    {
+        ctx.effort_held.store(1, Ordering::Relaxed);
+        ctx.effort_value.store(FULL_EFFORT, Ordering::Relaxed);
+        clpc_write_effort(effort_ptr, FULL_EFFORT);
+    }
+    // Lift the CLPC memory floor out of DCS 0 alongside GPU effort so a
+    // bandwidth-bound spike frame is not memory-starved until window close.
+    clpc_push_busy_locked(ctx, 1000, false);
+    true
+}
+
+unsafe extern "C" fn clpc_lift_timer_fn(
+    timer: *mut bindings::hrtimer,
+) -> bindings::hrtimer_restart {
+    // SAFETY: `timer` is the embedded `lift_timer` field of a live pinned `ClpcCtx`;
+    // `clpc_put` synchronously cancels `lift_timer` before freeing `ClpcCtx`.
+    let ctx = unsafe {
+        &*kernel::container_of!(timer.cast::<Opaque<bindings::hrtimer>>(), ClpcCtx, lift_timer)
+    };
+    // SAFETY: `ctx.state_lock` is initialized and paired with `spin_unlock_irqrestore`.
+    let flags = unsafe { bindings::spin_lock_irqsave(ctx.state_lock.get()) };
+    clpc_lift_try_locked(ctx);
     // SAFETY: Paired with `spin_lock_irqsave` above.
     unsafe { bindings::spin_unlock_irqrestore(ctx.state_lock.get(), flags) };
     bindings::hrtimer_restart::HRTIMER_NORESTART
@@ -582,19 +888,6 @@ unsafe extern "C" fn clpc_wake_fn(work: *mut bindings::work_struct) {
     unsafe { bindings::mutex_unlock(ctx.lock.get()) };
 }
 
-// Leave the busy share alone: `power::ClpcBusyShare` owns it and keeps it across
-// gaps shorter than `CLPC_BUSY_IDLE_RESET_NS`, which is longer than `AURORA_CLPC_IDLE_MS`.
-fn clpc_clear_active(ctx: &ClpcCtx, put_pmgr: bool) {
-    // SAFETY: Caller holds `ctx.lock`.
-    unsafe { bindings::mutex_assert_is_held(ctx.lock.get()) };
-    if !ctx.gpu.is_null() {
-        clpc_ffi::set_active(ctx.gpu, false);
-    }
-    if put_pmgr {
-        pmgr_ffi::busy_put();
-    }
-}
-
 pub(crate) fn clpc_quiesce(ctx: *mut ClpcCtx) {
     if ctx.is_null() {
         return;
@@ -612,25 +905,37 @@ pub(crate) fn clpc_quiesce(ctx: *mut ClpcCtx) {
     let flags = unsafe { bindings::spin_lock_irqsave(ctx.state_lock.get()) };
     ctx.active.store(0, Ordering::Relaxed);
     ctx.effort_held.store(0, Ordering::Relaxed);
+    ctx.effort_value.store(0, Ordering::Relaxed);
     ctx.gpu_busy.store(false, Ordering::Relaxed);
+    ctx.force_full.store(false, Ordering::Relaxed);
+    ctx.boost_busy.store(false, Ordering::Relaxed);
     // SAFETY: `ctx.state_lock` is held.
     {
         let state = unsafe { &mut *ctx.state.get() };
+        state.busy_start_ns = 0;
         state.busy_valid = false;
-        state.effort_light = false;
+        state.effort_tier = ClpcEffortTier::Full;
+        state.window_forced_full = false;
+        state.window_ran_subfull = false;
+        state.busy_permille = 0;
+        state.busy_exec_permille = 0;
+        state.demand_target = 0;
     }
-    ctx.effort.store(0, Ordering::Relaxed);
     clpc_write_effort(ctx.effort_ptr.load(Ordering::Relaxed), 0);
     m5_sync_below_full(ctx);
+    clpc_clear_busy_locked(ctx);
     let put_pmgr = ctx.pmgr_busy.load(Ordering::Relaxed);
     ctx.pmgr_busy.store(false, Ordering::Relaxed);
     // SAFETY: Paired with `spin_lock_irqsave` above.
     unsafe { bindings::spin_unlock_irqrestore(ctx.state_lock.get(), flags) };
-    // SAFETY: `effort_timer` is initialized; called outside `state_lock` so callback can finish.
-    unsafe { bindings::hrtimer_cancel(ctx.raw_effort_timer()) };
-    clpc_clear_active(ctx, put_pmgr);
-    if !ctx.gpu.is_null() {
-        clpc_ffi::clear_busy(ctx.gpu);
+    // SAFETY: Both timers are initialized; called outside `state_lock` so callbacks can finish.
+    unsafe {
+        bindings::hrtimer_cancel(ctx.raw_effort_timer());
+        bindings::hrtimer_cancel(ctx.raw_lift_timer());
+    }
+    clpc_gpu_set_inactive(ctx);
+    if put_pmgr {
+        pmgr_ffi::busy_put();
     }
     // SAFETY: Paired with `mutex_lock` above.
     unsafe { bindings::mutex_unlock(ctx.lock.get()) };
@@ -700,11 +1005,29 @@ unsafe extern "C" fn clpc_idle_fn(work: *mut bindings::work_struct) {
         ctx.active.store(1, Ordering::Relaxed);
         if ctx.gpu_busy.load(Ordering::Relaxed) {
             let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
-            if !effort_ptr.is_null() && ctx.effort_held.load(Ordering::Relaxed) == 0 {
-                let eff = clpc_target_effort_locked(ctx);
+            // SAFETY: `ctx.state_lock` is held.
+            let state = unsafe { &mut *ctx.state.get() };
+            if state.busy_start_ns == 0 {
+                state.busy_start_ns = clpc_ktime_get_ns();
+            }
+            let lifted = !ctx.demand_effort.load(Ordering::Relaxed)
+                && clpc_sync_lift_locked(ctx, state);
+            let eff = clpc_effort_target_locked(ctx, state);
+            if !ctx.demand_effort.load(Ordering::Relaxed) && eff < FULL_EFFORT {
+                state.window_ran_subfull = true;
+            }
+            if !effort_ptr.is_null()
+                && (ctx.effort_held.load(Ordering::Relaxed) == 0
+                    || ctx.effort_value.load(Ordering::Relaxed) != eff)
+            {
                 ctx.effort_held.store(1, Ordering::Relaxed);
-                ctx.effort.store(eff, Ordering::Relaxed);
+                ctx.effort_value.store(eff, Ordering::Relaxed);
                 clpc_write_effort(effort_ptr, eff);
+            }
+            if lifted {
+                clpc_push_busy_locked(ctx, 1000, false);
+            } else if !ctx.demand_effort.load(Ordering::Relaxed) && eff == FULL_EFFORT {
+                clpc_restore_unscaled_busy_locked(ctx, state);
             }
         }
         m5_sync_below_full(ctx);
@@ -721,23 +1044,39 @@ unsafe extern "C" fn clpc_idle_fn(work: *mut bindings::work_struct) {
     }
 
     ctx.effort_held.store(0, Ordering::Relaxed);
+    ctx.effort_value.store(0, Ordering::Relaxed);
     ctx.gpu_busy.store(false, Ordering::Relaxed);
+    ctx.force_full.store(false, Ordering::Relaxed);
+    ctx.boost_busy.store(false, Ordering::Relaxed);
     // SAFETY: `ctx.state_lock` is held.
-    {
-        let state = unsafe { &mut *ctx.state.get() };
-        state.busy_valid = false;
-        state.effort_light = false;
+    let state = unsafe { &mut *ctx.state.get() };
+    state.busy_start_ns = 0;
+    state.effort_tier = ClpcEffortTier::Full;
+    state.window_forced_full = false;
+    state.window_ran_subfull = false;
+    state.demand_target = 0;
+    // SAFETY: Both timers are initialized; non-blocking cancel under spinlock.
+    unsafe {
+        bindings::hrtimer_try_to_cancel(ctx.raw_effort_timer());
+        bindings::hrtimer_try_to_cancel(ctx.raw_lift_timer());
     }
-    ctx.effort.store(0, Ordering::Relaxed);
-    // SAFETY: `effort_timer` is initialized; non-blocking cancel under spinlock.
-    unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_effort_timer()) };
     clpc_write_effort(ctx.effort_ptr.load(Ordering::Relaxed), 0);
     m5_sync_below_full(ctx);
+    // Leave `busy_valid`, `busy_permille`, `busy_exec_permille`, `clpc_busy_scaled`,
+    // and CLPC's busy share untouched here: `power::ClpcBusyShare` is the sole owner
+    // of busy-share transitions across 50-100 ms gaps and resets it after
+    // `CLPC_BUSY_IDLE_RESET_NS` (100 ms). Resetting `effort_tier = Full` above
+    // ensures any wake after a 50 ms lull starts at full 0x10000 effort (and
+    // restores unscaled `busy_permille` if CLPC was scaled down) without pushing
+    // 0 permille out-of-band before `ClpcBusyShare` arms `below_top`.
     let put_pmgr = ctx.pmgr_busy.load(Ordering::Relaxed);
     ctx.pmgr_busy.store(false, Ordering::Relaxed);
     // SAFETY: Paired with `spin_lock_irqsave` above.
     unsafe { bindings::spin_unlock_irqrestore(ctx.state_lock.get(), flags) };
-    clpc_clear_active(ctx, put_pmgr);
+    clpc_gpu_set_inactive(ctx);
+    if put_pmgr {
+        pmgr_ffi::busy_put();
+    }
     // SAFETY: Paired with `mutex_lock` above.
     unsafe { bindings::mutex_unlock(ctx.lock.get()) };
 }
@@ -772,9 +1111,17 @@ fn clpc_ctx_alloc_init(gpu: *mut AppleClpcGpu, pmgr_tracked: bool) -> Result<*mu
             }),
             state: UnsafeCell::new(ClpcState {
                 drain_seq: 0,
+                busy_start_ns: 0,
+                light_effort: 0,
+                ultra_light_effort: 0,
                 busy_valid: false,
-                effort_light: false,
+                effort_tier: ClpcEffortTier::Full,
+                window_forced_full: false,
+                window_ran_subfull: false,
                 split_effort: false,
+                busy_permille: 0,
+                busy_exec_permille: 0,
+                demand_target: 0,
             }),
             poke_seq: AtomicU64::new(0),
             wake_work <- Opaque::ffi_init(|slot| {
@@ -820,18 +1167,45 @@ fn clpc_ctx_alloc_init(gpu: *mut AppleClpcGpu, pmgr_tracked: bool) -> Result<*mu
                     );
                 }
             }),
+            lift_timer <- Opaque::ffi_init(|slot: *mut bindings::hrtimer| {
+                // SAFETY: `slot` is pinned inside `KBox`; zero then setup `CLOCK_MONOTONIC`/`REL_SOFT`.
+                unsafe {
+                    ptr::write_bytes(slot, 0, 1);
+                    bindings::hrtimer_setup(
+                        slot,
+                        Some(clpc_lift_timer_fn),
+                        bindings::CLOCK_MONOTONIC as bindings::clockid_t,
+                        bindings::hrtimer_mode_HRTIMER_MODE_REL_SOFT,
+                    );
+                }
+            }),
             active: AtomicI32::new(0),
             effort_held: AtomicI32::new(0),
+            effort_value: AtomicU32::new(0),
             gpu_busy: AtomicBool::new(false),
+            force_full: AtomicBool::new(false),
+            boost_busy: AtomicBool::new(false),
+            clpc_busy_scaled: AtomicBool::new(false),
             dying: AtomicI32::new(0),
             pmgr_tracked,
             pmgr_busy: AtomicBool::new(false),
             demand_effort: AtomicBool::new(false),
-            effort: AtomicU32::new(0),
             effort_ptr: AtomicPtr::new(ptr::null_mut()),
             last_poke_jiffies: AtomicUsize::new(0),
             #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
             kunit_active_calls: AtomicI32::new(0),
+            #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+            kunit_inactive_calls: AtomicI32::new(0),
+            #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+            kunit_clear_busy_calls: AtomicI32::new(0),
+            #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+            kunit_clpc_busy_valid: AtomicBool::new(false),
+            #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+            kunit_last_clpc_busy: AtomicU32::new(0),
+            #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+            kunit_has_profile_override: AtomicBool::new(false),
+            #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+            kunit_profile_override: AtomicU32::new(0),
         }),
         GFP_KERNEL,
     )?;
@@ -896,14 +1270,23 @@ fn clpc_put(ctx_ptr: *mut ClpcCtx) {
     ctx.dying.store(1, Ordering::Relaxed);
     ctx.active.store(0, Ordering::Relaxed);
     ctx.effort_held.store(0, Ordering::Relaxed);
+    ctx.effort_value.store(0, Ordering::Relaxed);
     ctx.gpu_busy.store(false, Ordering::Relaxed);
+    ctx.force_full.store(false, Ordering::Relaxed);
+    ctx.boost_busy.store(false, Ordering::Relaxed);
+    ctx.clpc_busy_scaled.store(false, Ordering::Relaxed);
     // SAFETY: `ctx.state_lock` is held.
     {
         let state = unsafe { &mut *ctx.state.get() };
+        state.busy_start_ns = 0;
         state.busy_valid = false;
-        state.effort_light = false;
+        state.effort_tier = ClpcEffortTier::Full;
+        state.window_forced_full = false;
+        state.window_ran_subfull = false;
+        state.busy_permille = 0;
+        state.busy_exec_permille = 0;
+        state.demand_target = 0;
     }
-    ctx.effort.store(0, Ordering::Relaxed);
     if M5_EFFORT_CTX.load(Ordering::Relaxed) == ctx_ptr {
         M5_EFFORT_CTX.store(ptr::null_mut(), Ordering::Relaxed);
         M5_BELOW_FULL.store(0, Ordering::Relaxed);
@@ -914,9 +1297,12 @@ fn clpc_put(ctx_ptr: *mut ClpcCtx) {
         bindings::spin_unlock_irqrestore(m5_lock, flags);
     }
 
-    // Cancel `effort_timer` before disabling work items; `dying == 1` blocks any re-arm.
-    // SAFETY: `effort_timer` was initialized in `clpc_ctx_alloc_init`.
-    unsafe { bindings::hrtimer_cancel(ctx.raw_effort_timer()) };
+    // Cancel timers before disabling work items; `dying == 1` blocks any re-arm.
+    // SAFETY: Both timers were initialized in `clpc_ctx_alloc_init`.
+    unsafe {
+        bindings::hrtimer_cancel(ctx.raw_effort_timer());
+        bindings::hrtimer_cancel(ctx.raw_lift_timer());
+    }
     // Disable `idle_work` BEFORE `wake_work` because `idle_work` can re-queue `wake_work`.
     // SAFETY: Both work items were initialized in `clpc_ctx_alloc_init` and `ctx` stays alive until return.
     unsafe {
@@ -1012,6 +1398,147 @@ pub(crate) fn clpc_set_in_flight_cb(
     unsafe { bindings::mutex_unlock(ctx.lock.get()) };
 }
 
+pub(crate) fn clpc_set_light_effort(
+    ctx_ptr: *mut ClpcCtx,
+    light_effort: u32,
+    ultra_light_effort: u32,
+) {
+    if ctx_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ctx_ptr` is held alive by the caller's `ClpcGuard`.
+    let ctx = unsafe { &*ctx_ptr };
+    let clamped = if light_effort < FULL_EFFORT {
+        light_effort
+    } else {
+        0
+    };
+    let clamped_ultra = if clamped != 0 && ultra_light_effort < clamped {
+        ultra_light_effort
+    } else {
+        0
+    };
+    // SAFETY: Lock order is `ctx.lock` -> `ctx.state_lock`.
+    unsafe { bindings::mutex_lock(ctx.lock.get()) };
+    // SAFETY: `ctx.state_lock` is initialized and paired with `spin_unlock_irqrestore`.
+    let flags = unsafe { bindings::spin_lock_irqsave(ctx.state_lock.get()) };
+    // SAFETY: `ctx.state_lock` is held.
+    let state = unsafe { &mut *ctx.state.get() };
+    state.light_effort = clamped;
+    state.ultra_light_effort = clamped_ultra;
+    if clamped_ultra == 0 && state.effort_tier == ClpcEffortTier::UltraLight {
+        state.effort_tier = ClpcEffortTier::Light;
+    }
+    if ctx.dying.load(Ordering::Relaxed) == 0 && !ctx.demand_effort.load(Ordering::Relaxed) {
+        let lifted = clpc_sync_lift_locked(ctx, state);
+        let target = clpc_effort_target_locked(ctx, state);
+        if ctx.gpu_busy.load(Ordering::Relaxed) && target < FULL_EFFORT {
+            state.window_ran_subfull = true;
+        }
+        let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
+        if !effort_ptr.is_null()
+            && ctx.active.load(Ordering::Relaxed) != 0
+            && (ctx.effort_held.load(Ordering::Relaxed) != 0
+                || (lifted && ctx.gpu_busy.load(Ordering::Relaxed)))
+            && (ctx.effort_held.load(Ordering::Relaxed) == 0
+                || ctx.effort_value.load(Ordering::Relaxed) != target)
+        {
+            ctx.effort_held.store(1, Ordering::Relaxed);
+            ctx.effort_value.store(target, Ordering::Relaxed);
+            clpc_write_effort(effort_ptr, target);
+        }
+        if lifted {
+            clpc_push_busy_locked(ctx, 1000, false);
+        } else if target == FULL_EFFORT {
+            clpc_restore_unscaled_busy_locked(ctx, state);
+        } else if state.busy_valid && ctx.clpc_busy_scaled.load(Ordering::Relaxed) {
+            let (reported, scaled) =
+                clpc_reported_busy_locked(ctx, state, state.busy_exec_permille);
+            clpc_push_busy_locked(ctx, reported, scaled);
+        }
+    }
+    // SAFETY: Paired with `spin_lock_irqsave` and `mutex_lock` above.
+    unsafe {
+        bindings::spin_unlock_irqrestore(ctx.state_lock.get(), flags);
+        bindings::mutex_unlock(ctx.lock.get());
+    }
+}
+
+pub(crate) fn clpc_set_force_full(ctx_ptr: *mut ClpcCtx, force_full: bool, boost_busy: bool) {
+    if ctx_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ctx_ptr` is held alive by the caller's `ClpcGuard`.
+    let ctx = unsafe { &*ctx_ptr };
+    if ctx.dying.load(Ordering::Relaxed) != 0
+        || (ctx.force_full.load(Ordering::Relaxed) == force_full
+            && ctx.boost_busy.load(Ordering::Relaxed) == boost_busy)
+    {
+        return;
+    }
+    // SAFETY: `ctx.state_lock` is initialized and paired with `spin_unlock_irqrestore`.
+    let flags = unsafe { bindings::spin_lock_irqsave(ctx.state_lock.get()) };
+    let old_force = ctx.force_full.load(Ordering::Relaxed);
+    let old_boost = ctx.boost_busy.load(Ordering::Relaxed);
+    if ctx.dying.load(Ordering::Relaxed) == 0 && (old_force != force_full || old_boost != boost_busy)
+    {
+        let force_changed = old_force != force_full;
+        let boost_changed = old_boost != boost_busy;
+        // SAFETY: `ctx.state_lock` is held.
+        let state = unsafe { &mut *ctx.state.get() };
+        if old_force || force_full {
+            state.window_forced_full = true;
+        }
+        ctx.force_full.store(force_full, Ordering::Relaxed);
+        ctx.boost_busy.store(boost_busy, Ordering::Relaxed);
+        if state.light_effort != 0 && !ctx.demand_effort.load(Ordering::Relaxed) && force_changed {
+            let lifted = clpc_sync_lift_locked(ctx, state);
+            let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
+            if force_full {
+                // SAFETY: `effort_timer` is initialized; non-blocking cancel under spinlock.
+                unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_effort_timer()) };
+                if !effort_ptr.is_null()
+                    && ctx.active.load(Ordering::Relaxed) != 0
+                    && (ctx.gpu_busy.load(Ordering::Relaxed)
+                        || ctx.effort_held.load(Ordering::Relaxed) != 0)
+                    && ctx.effort_value.load(Ordering::Relaxed) != FULL_EFFORT
+                {
+                    ctx.effort_held.store(1, Ordering::Relaxed);
+                    ctx.effort_value.store(FULL_EFFORT, Ordering::Relaxed);
+                    clpc_write_effort(effort_ptr, FULL_EFFORT);
+                }
+            } else if !effort_ptr.is_null()
+                && ctx.active.load(Ordering::Relaxed) != 0
+                && (ctx.effort_held.load(Ordering::Relaxed) != 0
+                    || (lifted && ctx.gpu_busy.load(Ordering::Relaxed)))
+            {
+                let target = clpc_effort_target_locked(ctx, state);
+                if ctx.gpu_busy.load(Ordering::Relaxed) && target < FULL_EFFORT {
+                    state.window_ran_subfull = true;
+                }
+                if ctx.effort_held.load(Ordering::Relaxed) == 0
+                    || ctx.effort_value.load(Ordering::Relaxed) != target
+                {
+                    ctx.effort_held.store(1, Ordering::Relaxed);
+                    ctx.effort_value.store(target, Ordering::Relaxed);
+                    clpc_write_effort(effort_ptr, target);
+                }
+            }
+        }
+        if state.light_effort != 0
+            && !ctx.demand_effort.load(Ordering::Relaxed)
+            && state.busy_valid
+            && (boost_changed || force_changed)
+        {
+            let (reported, scaled) =
+                clpc_reported_busy_locked(ctx, state, state.busy_exec_permille);
+            clpc_push_busy_locked(ctx, reported, scaled);
+        }
+    }
+    // SAFETY: Paired with `spin_lock_irqsave` above.
+    unsafe { bindings::spin_unlock_irqrestore(ctx.state_lock.get(), flags) };
+}
+
 pub(crate) fn clpc_set_effort(
     ctx_ptr: *mut ClpcCtx,
     effort_ptr: *mut u8,
@@ -1024,48 +1551,110 @@ pub(crate) fn clpc_set_effort(
     // SAFETY: `ctx_ptr` is held alive by the caller's `ClpcGuard`.
     let ctx = unsafe { &*ctx_ptr };
 
-    let m5_lock = m5_effort_lock_ptr();
-    // SAFETY: Lock order is `ctx.lock` -> `M5_EFFORT_LOCK` -> `ctx.state_lock`.
+    // SAFETY: `ctx.lock` serializes configuration updates.
     unsafe { bindings::mutex_lock(ctx.lock.get()) };
-    // SAFETY: `M5_EFFORT_LOCK` is initialized and paired with `spin_unlock_irqrestore`.
-    let flags = unsafe { bindings::spin_lock_irqsave(m5_lock) };
-    // SAFETY: IRQs are disabled by `spin_lock_irqsave` above.
-    unsafe { bindings::spin_lock(ctx.state_lock.get()) };
 
-    ctx.effort_ptr.store(effort_ptr, Ordering::Relaxed);
-    ctx.demand_effort.store(demand_effort, Ordering::Relaxed);
-    // SAFETY: `ctx.state_lock` is held.
-    unsafe { (*ctx.state.get()).split_effort = !effort_ptr.is_null() && split_effort };
-    let dying = ctx.dying.load(Ordering::Relaxed) != 0;
-    if !effort_ptr.is_null() && demand_effort && !dying {
-        M5_EFFORT_CTX.store(ctx_ptr, Ordering::Relaxed);
-    } else if M5_EFFORT_CTX.load(Ordering::Relaxed) == ctx_ptr {
-        M5_EFFORT_CTX.store(ptr::null_mut(), Ordering::Relaxed);
-        M5_BELOW_FULL.store(0, Ordering::Relaxed);
-    }
-    if effort_ptr.is_null() {
-        ctx.effort_held.store(0, Ordering::Relaxed);
-    } else if ctx.effort_held.load(Ordering::Relaxed) != 0 && !dying {
-        let eff = clpc_target_effort_locked(ctx);
-        clpc_write_effort(effort_ptr, eff);
-    }
-    m5_sync_below_full(ctx);
+    if demand_effort || effort_ptr.is_null() {
+        let m5_lock = m5_effort_lock_ptr();
+        // SAFETY: Lock order is `ctx.lock` -> `M5_EFFORT_LOCK` -> `ctx.state_lock`.
+        let flags = unsafe { bindings::spin_lock_irqsave(m5_lock) };
+        // SAFETY: IRQs are disabled by `spin_lock_irqsave` above.
+        unsafe { bindings::spin_lock(ctx.state_lock.get()) };
 
-    // SAFETY: Release spinlocks before synchronously cancelling `effort_timer`.
-    unsafe {
-        bindings::spin_unlock(ctx.state_lock.get());
-        bindings::spin_unlock_irqrestore(m5_lock, flags);
+        ctx.effort_ptr.store(effort_ptr, Ordering::Relaxed);
+        ctx.demand_effort.store(demand_effort, Ordering::Relaxed);
+        // SAFETY: `ctx.state_lock` is held.
+        let state = unsafe { &mut *ctx.state.get() };
+        state.split_effort = !effort_ptr.is_null() && split_effort;
+        let dying = ctx.dying.load(Ordering::Relaxed) != 0;
+        if !effort_ptr.is_null() && demand_effort && !dying {
+            M5_EFFORT_CTX.store(ctx_ptr, Ordering::Relaxed);
+        } else if M5_EFFORT_CTX.load(Ordering::Relaxed) == ctx_ptr {
+            M5_EFFORT_CTX.store(ptr::null_mut(), Ordering::Relaxed);
+            M5_BELOW_FULL.store(0, Ordering::Relaxed);
+        }
+        if effort_ptr.is_null() {
+            ctx.effort_held.store(0, Ordering::Relaxed);
+            ctx.effort_value.store(0, Ordering::Relaxed);
+        } else if ctx.effort_held.load(Ordering::Relaxed) != 0 && !dying {
+            let target = state.demand_target;
+            ctx.effort_value.store(target, Ordering::Relaxed);
+            clpc_write_effort(effort_ptr, target);
+        }
+        m5_sync_below_full(ctx);
+
+        // SAFETY: Paired with `spin_lock` and `spin_lock_irqsave` above.
+        unsafe {
+            bindings::spin_unlock(ctx.state_lock.get());
+            bindings::spin_unlock_irqrestore(m5_lock, flags);
+        }
+    } else {
+        if ctx.demand_effort.load(Ordering::Relaxed)
+            || M5_EFFORT_CTX.load(Ordering::Acquire) == ctx_ptr
+        {
+            let m5_lock = m5_effort_lock_ptr();
+            // SAFETY: Lock order is `ctx.lock` -> `M5_EFFORT_LOCK` -> `ctx.state_lock`.
+            let flags = unsafe { bindings::spin_lock_irqsave(m5_lock) };
+            // SAFETY: IRQs are disabled by `spin_lock_irqsave` above.
+            unsafe { bindings::spin_lock(ctx.state_lock.get()) };
+            if M5_EFFORT_CTX.load(Ordering::Relaxed) == ctx_ptr {
+                M5_EFFORT_CTX.store(ptr::null_mut(), Ordering::Relaxed);
+                M5_BELOW_FULL.store(0, Ordering::Relaxed);
+            }
+            ctx.demand_effort.store(false, Ordering::Relaxed);
+            // SAFETY: Paired with `spin_lock` and `spin_lock_irqsave` above.
+            unsafe {
+                bindings::spin_unlock(ctx.state_lock.get());
+                bindings::spin_unlock_irqrestore(m5_lock, flags);
+            }
+        }
+        // SAFETY: `ctx.state_lock` is held without `M5_EFFORT_LOCK` so CLPC FFI calls stay out
+        // of the waiter-boost lock class.
+        let flags = unsafe { bindings::spin_lock_irqsave(ctx.state_lock.get()) };
+        ctx.effort_ptr.store(effort_ptr, Ordering::Relaxed);
+        // SAFETY: `ctx.state_lock` is held.
+        let state = unsafe { &mut *ctx.state.get() };
+        state.split_effort = split_effort;
+        if ctx.dying.load(Ordering::Relaxed) == 0 {
+            let lifted = clpc_sync_lift_locked(ctx, state);
+            if ctx.effort_held.load(Ordering::Relaxed) != 0 || lifted {
+                let target = clpc_effort_target_locked(ctx, state);
+                if ctx.gpu_busy.load(Ordering::Relaxed) && target < FULL_EFFORT {
+                    state.window_ran_subfull = true;
+                }
+                ctx.effort_held.store(1, Ordering::Relaxed);
+                ctx.effort_value.store(target, Ordering::Relaxed);
+                clpc_write_effort(effort_ptr, target);
+                if lifted {
+                    clpc_push_busy_locked(ctx, 1000, false);
+                } else if target == FULL_EFFORT {
+                    clpc_restore_unscaled_busy_locked(ctx, state);
+                }
+            }
+        }
+        // SAFETY: Paired with `spin_lock_irqsave` above.
+        unsafe { bindings::spin_unlock_irqrestore(ctx.state_lock.get(), flags) };
     }
+
     if effort_ptr.is_null() || !split_effort {
         // SAFETY: `effort_timer` is initialized; called outside `state_lock`.
         unsafe { bindings::hrtimer_cancel(ctx.raw_effort_timer()) };
+    }
+    if effort_ptr.is_null() {
+        // SAFETY: `lift_timer` is initialized; called outside `state_lock`.
+        unsafe { bindings::hrtimer_cancel(ctx.raw_lift_timer()) };
     }
     // SAFETY: Paired with `mutex_lock` above.
     unsafe { bindings::mutex_unlock(ctx.lock.get()) };
 }
 
 #[cold]
-fn clpc_poke_effort_transition(ctx: &ClpcCtx, mut effort: u32, seen_waits: u64) -> bool {
+fn clpc_poke_effort_transition(
+    ctx: &ClpcCtx,
+    mut effort: u32,
+    seen_waits: u64,
+    force_flags: Option<(bool, bool)>,
+) -> bool {
     let mut need_wake = false;
     // SAFETY: `ctx.state_lock` is initialized and paired with `spin_unlock_irqrestore`.
     let flags = unsafe { bindings::spin_lock_irqsave(ctx.state_lock.get()) };
@@ -1073,38 +1662,80 @@ fn clpc_poke_effort_transition(ctx: &ClpcCtx, mut effort: u32, seen_waits: u64) 
         let was_active = ctx.active.load(Ordering::Relaxed) != 0;
         let was_held = ctx.effort_held.load(Ordering::Relaxed) != 0;
         let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
+        // SAFETY: `ctx.state_lock` is held.
+        let state = unsafe { &mut *ctx.state.get() };
 
-        ctx.gpu_busy.store(true, Ordering::Relaxed);
-        // SAFETY: `effort_timer` is initialized; non-blocking cancel under spinlock.
-        unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_effort_timer()) };
-
-        if ctx.demand_effort.load(Ordering::Relaxed) && effort < FULL_EFFORT && !effort_ptr.is_null()
-        {
-            M5_BELOW_FULL.store(1, Ordering::Relaxed);
-            // Dekker pairing with `aurora_out_enable_signaling()`:
-            // order `below_full = 1` before reading waiter counters.
-            fence(Ordering::SeqCst);
-            // SAFETY: Static atomics in `shim/fence.rs`.
-            let (waiters, waits) = unsafe {
-                (
-                    aurora_out_waiters.load(Ordering::Relaxed),
-                    aurora_out_waits.load(Ordering::Relaxed) as u64,
-                )
-            };
-            if waiters > 0 || waits != seen_waits {
-                effort = FULL_EFFORT;
+        let mut force_or_boost_changed = false;
+        if let Some((force_full, boost_busy)) = force_flags {
+            let old_force = ctx.force_full.load(Ordering::Relaxed);
+            let old_boost = ctx.boost_busy.load(Ordering::Relaxed);
+            if old_force || force_full {
+                state.window_forced_full = true;
+            }
+            if old_force != force_full || old_boost != boost_busy {
+                force_or_boost_changed = true;
+                ctx.force_full.store(force_full, Ordering::Relaxed);
+                ctx.boost_busy.store(boost_busy, Ordering::Relaxed);
             }
         }
+        if ctx.force_full.load(Ordering::Relaxed) || clpc_is_perf_profile(ctx) {
+            state.window_forced_full = true;
+        }
+        if !ctx.gpu_busy.load(Ordering::Relaxed) {
+            ctx.gpu_busy.store(true, Ordering::Relaxed);
+            state.busy_start_ns = clpc_ktime_get_ns();
+        }
+        // SAFETY: `effort_timer` is initialized; non-blocking cancel under spinlock.
+        unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_effort_timer()) };
         if !was_active {
             ctx.active.store(1, Ordering::Relaxed);
             need_wake = true;
         }
-        if !was_active || !was_held || ctx.effort.load(Ordering::Relaxed) != effort {
+
+        let (target, lifted) = if ctx.demand_effort.load(Ordering::Relaxed) {
+            if effort < FULL_EFFORT && !effort_ptr.is_null() {
+                M5_BELOW_FULL.store(1, Ordering::Relaxed);
+                // Dekker pairing with `aurora_out_enable_signaling()`:
+                // order `below_full = 1` before reading waiter counters.
+                fence(Ordering::SeqCst);
+                // SAFETY: Static atomics in `shim/fence.rs`.
+                let (waiters, waits) = unsafe {
+                    (
+                        aurora_out_waiters.load(Ordering::Relaxed),
+                        aurora_out_waits.load(Ordering::Relaxed) as u64,
+                    )
+                };
+                if waiters > 0 || waits != seen_waits {
+                    effort = FULL_EFFORT;
+                }
+            }
+            state.demand_target = effort;
+            (effort, false)
+        } else {
+            let lifted = clpc_sync_lift_locked(ctx, state);
+            let target = clpc_effort_target_locked(ctx, state);
+            if target < FULL_EFFORT {
+                state.window_ran_subfull = true;
+            }
+            (target, lifted)
+        };
+        if !was_active || !was_held || ctx.effort_value.load(Ordering::Relaxed) != target {
             ctx.effort_held.store(1, Ordering::Relaxed);
-            ctx.effort.store(effort, Ordering::Relaxed);
-            clpc_write_effort(effort_ptr, effort);
+            ctx.effort_value.store(target, Ordering::Relaxed);
+            clpc_write_effort(effort_ptr, target);
         }
         m5_sync_below_full(ctx);
+        if !ctx.demand_effort.load(Ordering::Relaxed) {
+            if lifted {
+                clpc_push_busy_locked(ctx, 1000, false);
+            } else if force_or_boost_changed && state.light_effort != 0 && state.busy_valid {
+                let (reported, scaled) =
+                    clpc_reported_busy_locked(ctx, state, state.busy_exec_permille);
+                clpc_push_busy_locked(ctx, reported, scaled);
+            } else if target == FULL_EFFORT {
+                clpc_restore_unscaled_busy_locked(ctx, state);
+            }
+        }
     }
     // SAFETY: Paired with `spin_lock_irqsave` above.
     unsafe { bindings::spin_unlock_irqrestore(ctx.state_lock.get(), flags) };
@@ -1134,7 +1765,12 @@ fn clpc_poke_pmgr_confirm(ctx: &ClpcCtx) {
 }
 
 #[inline]
-pub(crate) fn clpc_poke_effort(ctx_ptr: *mut ClpcCtx, effort: u32, seen_waits: u64) {
+fn clpc_poke_effort_inner(
+    ctx_ptr: *mut ClpcCtx,
+    effort: u32,
+    seen_waits: u64,
+    force_flags: Option<(bool, bool)>,
+) {
     if ctx_ptr.is_null() {
         return;
     }
@@ -1153,12 +1789,16 @@ pub(crate) fn clpc_poke_effort(ctx_ptr: *mut ClpcCtx, effort: u32, seen_waits: u
     // Pair with the idle worker's and drain handler's barriers.
     fence(Ordering::SeqCst);
 
+    let force_mismatch = force_flags.is_some_and(|(force_full, boost_busy)| {
+        ctx.force_full.load(Ordering::Relaxed) != force_full
+            || ctx.boost_busy.load(Ordering::Relaxed) != boost_busy
+    });
     let need_wake = if ctx.active.load(Ordering::Relaxed) == 0
-        || ctx.effort_held.load(Ordering::Relaxed) == 0
+        || force_mismatch
+        || clpc_need_effort_update(ctx, true, effort)
         || !ctx.gpu_busy.load(Ordering::Relaxed)
-        || ctx.effort.load(Ordering::Relaxed) != effort
     {
-        clpc_poke_effort_transition(ctx, effort, seen_waits)
+        clpc_poke_effort_transition(ctx, effort, seen_waits, force_flags)
     } else {
         false
     };
@@ -1176,29 +1816,67 @@ pub(crate) fn clpc_poke_effort(ctx_ptr: *mut ClpcCtx, effort: u32, seen_waits: u
     }
 }
 
+#[inline]
+pub(crate) fn clpc_poke_effort(ctx_ptr: *mut ClpcCtx, effort: u32, seen_waits: u64) {
+    clpc_poke_effort_inner(ctx_ptr, effort, seen_waits, None);
+}
+
+#[inline]
+pub(crate) fn clpc_poke_effort_force(
+    ctx_ptr: *mut ClpcCtx,
+    effort: u32,
+    seen_waits: u64,
+    force_full: bool,
+    boost_busy: bool,
+) {
+    clpc_poke_effort_inner(ctx_ptr, effort, seen_waits, Some((force_full, boost_busy)));
+}
+
 #[cold]
 fn clpc_repoke_effort_transition(ctx: &ClpcCtx) {
     let mut need_wake = false;
     // SAFETY: `ctx.state_lock` is initialized and paired with `spin_unlock_irqrestore`.
     let flags = unsafe { bindings::spin_lock_irqsave(ctx.state_lock.get()) };
     if ctx.dying.load(Ordering::Relaxed) == 0 {
-        ctx.gpu_busy.store(true, Ordering::Relaxed);
+        let was_active = ctx.active.load(Ordering::Relaxed) != 0;
+        let was_held = ctx.effort_held.load(Ordering::Relaxed) != 0;
+        // SAFETY: `ctx.state_lock` is held.
+        let state = unsafe { &mut *ctx.state.get() };
+
+        if ctx.force_full.load(Ordering::Relaxed) || clpc_is_perf_profile(ctx) {
+            state.window_forced_full = true;
+        }
+        if !ctx.gpu_busy.load(Ordering::Relaxed) {
+            ctx.gpu_busy.store(true, Ordering::Relaxed);
+            state.busy_start_ns = clpc_ktime_get_ns();
+        }
         // SAFETY: `effort_timer` is initialized; non-blocking cancel under spinlock.
         unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_effort_timer()) };
-        if ctx.active.load(Ordering::Relaxed) == 0 {
+        if !was_active {
             ctx.active.store(1, Ordering::Relaxed);
+            if ctx.demand_effort.load(Ordering::Relaxed) {
+                state.demand_target = FULL_EFFORT;
+            }
             need_wake = true;
         }
-        if need_wake || ctx.effort_held.load(Ordering::Relaxed) == 0 {
-            let eff = if need_wake {
-                FULL_EFFORT
-            } else {
-                clpc_target_effort_locked(ctx)
-            };
+        let lifted = !ctx.demand_effort.load(Ordering::Relaxed)
+            && clpc_sync_lift_locked(ctx, state);
+        let target = clpc_effort_target_locked(ctx, state);
+        if !ctx.demand_effort.load(Ordering::Relaxed) && target < FULL_EFFORT {
+            state.window_ran_subfull = true;
+        }
+        if !was_active || !was_held || ctx.effort_value.load(Ordering::Relaxed) != target {
             ctx.effort_held.store(1, Ordering::Relaxed);
-            ctx.effort.store(eff, Ordering::Relaxed);
-            clpc_write_effort(ctx.effort_ptr.load(Ordering::Relaxed), eff);
-            m5_sync_below_full(ctx);
+            ctx.effort_value.store(target, Ordering::Relaxed);
+            clpc_write_effort(ctx.effort_ptr.load(Ordering::Relaxed), target);
+        }
+        m5_sync_below_full(ctx);
+        if !ctx.demand_effort.load(Ordering::Relaxed) {
+            if lifted {
+                clpc_push_busy_locked(ctx, 1000, false);
+            } else if target == FULL_EFFORT {
+                clpc_restore_unscaled_busy_locked(ctx, state);
+            }
         }
     }
     // SAFETY: Paired with `spin_lock_irqsave` above.
@@ -1209,6 +1887,31 @@ fn clpc_repoke_effort_transition(ctx: &ClpcCtx) {
         }
         mod_delayed_work_dfl(ctx.idle_work.get(), msecs_to_jiffies(AURORA_CLPC_IDLE_MS));
     }
+}
+
+#[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+fn clpc_is_ultra_light(ctx_ptr: *const ClpcCtx) -> bool {
+    if ctx_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `ctx_ptr` is held alive by the caller's test guard.
+    let ctx = unsafe { &*ctx_ptr };
+    if ctx.dying.load(Ordering::Relaxed) != 0 {
+        return false;
+    }
+    // SAFETY: `ctx.state_lock` is initialized and paired with `spin_unlock_irqrestore`.
+    let flags = unsafe { bindings::spin_lock_irqsave(ctx.state_lock.get()) };
+    // SAFETY: `ctx.state_lock` is held.
+    let state = unsafe { &*ctx.state.get() };
+    let is_ultra = !ctx.demand_effort.load(Ordering::Relaxed)
+        && state.ultra_light_effort != 0
+        && state.busy_valid
+        && state.effort_tier == ClpcEffortTier::UltraLight
+        && !ctx.force_full.load(Ordering::Relaxed)
+        && !clpc_is_perf_profile(ctx);
+    // SAFETY: Paired with `spin_lock_irqsave` above.
+    unsafe { bindings::spin_unlock_irqrestore(ctx.state_lock.get(), flags) };
+    is_ultra
 }
 
 #[inline]
@@ -1229,7 +1932,7 @@ pub(crate) fn clpc_repoke_effort(ctx_ptr: *mut ClpcCtx) {
     // Pair with the idle worker's and drain handler's barriers.
     fence(Ordering::SeqCst);
     if ctx.active.load(Ordering::Relaxed) == 0
-        || ctx.effort_held.load(Ordering::Relaxed) == 0
+        || clpc_need_effort_update(ctx, false, 0)
         || !ctx.gpu_busy.load(Ordering::Relaxed)
     {
         clpc_repoke_effort_transition(ctx);
@@ -1261,23 +1964,46 @@ pub(crate) fn clpc_drained(ctx_ptr: *mut ClpcCtx, poke_seq: u64) {
     // SAFETY: `ctx.state_lock` is initialized and paired with `spin_unlock_irqrestore`.
     let flags = unsafe { bindings::spin_lock_irqsave(ctx.state_lock.get()) };
     if ctx.dying.load(Ordering::Relaxed) == 0 && ctx.gpu_busy.load(Ordering::Relaxed) {
+        // SAFETY: `ctx.state_lock` is held.
+        let state = unsafe { &mut *ctx.state.get() };
+        if ctx.force_full.load(Ordering::Relaxed) || clpc_is_perf_profile(ctx) {
+            state.window_forced_full = true;
+        }
         ctx.gpu_busy.store(false, Ordering::Relaxed);
         // Pair with poke()'s barrier after incrementing `poke_seq`.
         fence(Ordering::SeqCst);
         if ctx.poke_seq.load(Ordering::Relaxed) != poke_seq {
             ctx.gpu_busy.store(true, Ordering::Relaxed);
+            if state.busy_start_ns == 0 {
+                state.busy_start_ns = clpc_ktime_get_ns();
+            }
+            if !ctx.demand_effort.load(Ordering::Relaxed) && clpc_sync_lift_locked(ctx, state) {
+                let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
+                if !effort_ptr.is_null()
+                    && ctx.active.load(Ordering::Relaxed) != 0
+                    && (ctx.effort_held.load(Ordering::Relaxed) == 0
+                        || ctx.effort_value.load(Ordering::Relaxed) != FULL_EFFORT)
+                {
+                    ctx.effort_held.store(1, Ordering::Relaxed);
+                    ctx.effort_value.store(FULL_EFFORT, Ordering::Relaxed);
+                    clpc_write_effort(effort_ptr, FULL_EFFORT);
+                }
+                clpc_push_busy_locked(ctx, 1000, false);
+            }
             // SAFETY: Paired with `spin_lock_irqsave` above.
             unsafe { bindings::spin_unlock_irqrestore(ctx.state_lock.get(), flags) };
             return;
         }
-        // SAFETY: `ctx.state_lock` is held.
-        let state = unsafe { &mut *ctx.state.get() };
+        state.busy_start_ns = 0;
+        // SAFETY: `lift_timer` is initialized; non-blocking cancel under spinlock.
+        unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_lift_timer()) };
         state.drain_seq = poke_seq;
         if !ctx.effort_ptr.load(Ordering::Relaxed).is_null()
             && state.split_effort
             && ctx.active.load(Ordering::Relaxed) != 0
             && ctx.effort_held.load(Ordering::Relaxed) != 0
-            && clpc_effort_light_locked(state)
+            && ctx.effort_value.load(Ordering::Relaxed) != 0
+            && clpc_effort_light_locked(ctx, state)
         {
             // SAFETY: `effort_timer` was initialized in `clpc_ctx_alloc_init`.
             unsafe {
@@ -1320,7 +2046,12 @@ pub(crate) fn clpc_set_power_mw(ctx_ptr: *mut ClpcCtx, power_mw: u32) {
     clpc_ffi::set_power_mw(ctx.gpu, power_mw);
 }
 
-pub(crate) fn clpc_set_busy(ctx_ptr: *mut ClpcCtx, permille: u32) {
+pub(crate) fn clpc_set_busy_exec(
+    ctx_ptr: *mut ClpcCtx,
+    permille: u32,
+    exec_permille: u32,
+    max_run_us: u32,
+) {
     if ctx_ptr.is_null() {
         return;
     }
@@ -1330,35 +2061,150 @@ pub(crate) fn clpc_set_busy(ctx_ptr: *mut ClpcCtx, permille: u32) {
         return;
     }
     let clamped = permille.min(1000);
+    let clamped_exec = exec_permille.min(1000);
     // SAFETY: `ctx.state_lock` is initialized and paired with `spin_unlock_irqrestore`.
     let flags = unsafe { bindings::spin_lock_irqsave(ctx.state_lock.get()) };
     if ctx.dying.load(Ordering::Relaxed) == 0 {
         // SAFETY: `ctx.state_lock` is held.
         let state = unsafe { &mut *ctx.state.get() };
+        state.busy_permille = clamped;
+        state.busy_exec_permille = clamped_exec;
         state.busy_valid = true;
-        if clamped < AURORA_CLPC_EFFORT_LIGHT_ENTER {
-            state.effort_light = true;
-        } else if clamped >= AURORA_CLPC_EFFORT_LIGHT_EXIT {
-            state.effort_light = false;
+        if state.light_effort != 0 {
+            let forced_now = ctx.force_full.load(Ordering::Relaxed) || clpc_is_perf_profile(ctx);
+            let graded_active = !forced_now && !state.window_forced_full;
+            let light_sample = clamped_exec;
+            if light_sample >= AURORA_CLPC_EFFORT_LIGHT_EXIT_GRADED
+                || max_run_us >= AURORA_CLPC_MAX_RUN_FULL_US
+            {
+                state.effort_tier = ClpcEffortTier::Full;
+            } else if !graded_active {
+                if !state.window_ran_subfull
+                    && !clpc_can_enter_light(max_run_us, state.light_effort)
+                {
+                    state.effort_tier = ClpcEffortTier::Full;
+                } else if state.effort_tier == ClpcEffortTier::UltraLight
+                    || light_sample < AURORA_CLPC_EFFORT_LIGHT_ENTER
+                {
+                    state.effort_tier = ClpcEffortTier::Light;
+                }
+            } else if state.effort_tier == ClpcEffortTier::UltraLight {
+                if light_sample >= AURORA_CLPC_EFFORT_ULTRA_LIGHT_EXIT
+                    || max_run_us >= AURORA_CLPC_ULTRA_LIGHT_MAX_RUN_EXIT_US
+                {
+                    state.effort_tier = ClpcEffortTier::Light;
+                }
+            } else if state.effort_tier == ClpcEffortTier::Light {
+                if state.ultra_light_effort != 0
+                    && light_sample < AURORA_CLPC_EFFORT_ULTRA_LIGHT_ENTER
+                    && max_run_us < AURORA_CLPC_ULTRA_LIGHT_MAX_RUN_ENTER_US
+                {
+                    state.effort_tier = ClpcEffortTier::UltraLight;
+                }
+            } else if light_sample < AURORA_CLPC_EFFORT_LIGHT_ENTER
+                && clpc_can_enter_light(max_run_us, state.light_effort)
+            {
+                state.effort_tier = ClpcEffortTier::Light;
+            }
+            state.window_forced_full = forced_now;
+        } else {
+            if clamped < AURORA_CLPC_EFFORT_LIGHT_ENTER {
+                state.effort_tier = ClpcEffortTier::Light;
+            } else if clamped >= AURORA_CLPC_EFFORT_LIGHT_EXIT {
+                state.effort_tier = ClpcEffortTier::Full;
+            }
+            state.window_forced_full = false;
         }
-        if !clpc_effort_light_locked(state) {
+        let _ = clpc_sync_lift_locked(ctx, state);
+        let target = clpc_effort_target_locked(ctx, state);
+        state.window_ran_subfull =
+            !ctx.demand_effort.load(Ordering::Relaxed) && target < FULL_EFFORT;
+        let cur = ctx.effort_value.load(Ordering::Relaxed);
+        let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
+        if !clpc_effort_light_locked(ctx, state) {
             // SAFETY: `effort_timer` is initialized; non-blocking cancel under spinlock.
             unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_effort_timer()) };
-            let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
             if !effort_ptr.is_null()
-                && ctx.gpu_busy.load(Ordering::Relaxed)
                 && ctx.active.load(Ordering::Relaxed) != 0
-                && ctx.effort_held.load(Ordering::Relaxed) == 0
+                && (ctx.gpu_busy.load(Ordering::Relaxed)
+                    || ctx.effort_held.load(Ordering::Relaxed) != 0)
+                && (ctx.effort_held.load(Ordering::Relaxed) == 0 || cur != target)
             {
-                let eff = clpc_target_effort_locked(ctx);
                 ctx.effort_held.store(1, Ordering::Relaxed);
-                ctx.effort.store(eff, Ordering::Relaxed);
-                clpc_write_effort(effort_ptr, eff);
+                ctx.effort_value.store(target, Ordering::Relaxed);
+                clpc_write_effort(effort_ptr, target);
                 m5_sync_below_full(ctx);
             }
+        } else if !effort_ptr.is_null()
+            && ctx.active.load(Ordering::Relaxed) != 0
+            && ctx.effort_held.load(Ordering::Relaxed) != 0
+            && cur != target
+        {
+            ctx.effort_value.store(target, Ordering::Relaxed);
+            clpc_write_effort(effort_ptr, target);
+            m5_sync_below_full(ctx);
         }
-        if !ctx.gpu.is_null() {
-            clpc_ffi::set_busy(ctx.gpu, clamped);
+        let (reported, scaled) = clpc_reported_busy_locked(ctx, state, state.busy_exec_permille);
+        clpc_push_busy_locked(ctx, reported, scaled);
+    }
+    // SAFETY: Paired with `spin_lock_irqsave` above.
+    unsafe { bindings::spin_unlock_irqrestore(ctx.state_lock.get(), flags) };
+}
+
+#[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+fn clpc_set_busy(ctx_ptr: *mut ClpcCtx, permille: u32) {
+    clpc_set_busy_exec(ctx_ptr, permille, permille, 0);
+}
+
+pub(crate) fn clpc_idle_reset(ctx_ptr: *mut ClpcCtx) {
+    if ctx_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ctx_ptr` is held alive by the caller's `ClpcGuard`.
+    let ctx = unsafe { &*ctx_ptr };
+    if ctx.dying.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    // SAFETY: `ctx.state_lock` is initialized and paired with `spin_unlock_irqrestore`.
+    let flags = unsafe { bindings::spin_lock_irqsave(ctx.state_lock.get()) };
+    if ctx.dying.load(Ordering::Relaxed) == 0 {
+        let cur = ctx.effort_value.load(Ordering::Relaxed);
+        // SAFETY: `ctx.state_lock` is held.
+        let state = unsafe { &mut *ctx.state.get() };
+        state.effort_tier = ClpcEffortTier::Full;
+        state.window_forced_full =
+            ctx.force_full.load(Ordering::Relaxed) || clpc_is_perf_profile(ctx);
+        state.window_ran_subfull = false;
+        state.busy_permille = 0;
+        state.busy_exec_permille = 0;
+        // SAFETY: Both timers are initialized; non-blocking cancel under spinlock.
+        unsafe {
+            bindings::hrtimer_try_to_cancel(ctx.raw_effort_timer());
+            bindings::hrtimer_try_to_cancel(ctx.raw_lift_timer());
+        }
+        let target = clpc_effort_target_locked(ctx, state);
+        let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
+        if !effort_ptr.is_null()
+            && ctx.active.load(Ordering::Relaxed) != 0
+            && (ctx.gpu_busy.load(Ordering::Relaxed)
+                || ctx.effort_held.load(Ordering::Relaxed) != 0)
+            && (ctx.effort_held.load(Ordering::Relaxed) == 0 || cur != target)
+        {
+            ctx.effort_held.store(1, Ordering::Relaxed);
+            ctx.effort_value.store(target, Ordering::Relaxed);
+            clpc_write_effort(effort_ptr, target);
+            m5_sync_below_full(ctx);
+        }
+        if state.light_effort == 0
+            || ctx.demand_effort.load(Ordering::Relaxed)
+            || clpc_is_perf_profile(ctx)
+        {
+            state.busy_valid = false;
+            clpc_clear_busy_locked(ctx);
+        } else {
+            state.busy_valid = true;
+            let (reported, scaled) = clpc_reported_busy_locked(ctx, state, 0);
+            clpc_push_busy_locked(ctx, reported, scaled);
         }
     }
     // SAFETY: Paired with `spin_lock_irqsave` above.
@@ -1377,27 +2223,35 @@ pub(crate) fn clpc_clear_busy(ctx_ptr: *mut ClpcCtx) {
     // SAFETY: `ctx.state_lock` is initialized and paired with `spin_unlock_irqrestore`.
     let flags = unsafe { bindings::spin_lock_irqsave(ctx.state_lock.get()) };
     if ctx.dying.load(Ordering::Relaxed) == 0 {
+        let cur = ctx.effort_value.load(Ordering::Relaxed);
         // SAFETY: `ctx.state_lock` is held.
         let state = unsafe { &mut *ctx.state.get() };
         state.busy_valid = false;
-        state.effort_light = false;
-        // SAFETY: `effort_timer` is initialized; non-blocking cancel under spinlock.
-        unsafe { bindings::hrtimer_try_to_cancel(ctx.raw_effort_timer()) };
+        state.effort_tier = ClpcEffortTier::Full;
+        state.window_forced_full =
+            ctx.force_full.load(Ordering::Relaxed) || clpc_is_perf_profile(ctx);
+        state.window_ran_subfull = false;
+        state.busy_permille = 0;
+        state.busy_exec_permille = 0;
+        // SAFETY: Both timers are initialized; non-blocking cancel under spinlock.
+        unsafe {
+            bindings::hrtimer_try_to_cancel(ctx.raw_effort_timer());
+            bindings::hrtimer_try_to_cancel(ctx.raw_lift_timer());
+        }
+        let target = clpc_effort_target_locked(ctx, state);
         let effort_ptr = ctx.effort_ptr.load(Ordering::Relaxed);
         if !effort_ptr.is_null()
-            && ctx.gpu_busy.load(Ordering::Relaxed)
             && ctx.active.load(Ordering::Relaxed) != 0
-            && ctx.effort_held.load(Ordering::Relaxed) == 0
+            && (ctx.gpu_busy.load(Ordering::Relaxed)
+                || ctx.effort_held.load(Ordering::Relaxed) != 0)
+            && (ctx.effort_held.load(Ordering::Relaxed) == 0 || cur != target)
         {
-            let eff = clpc_target_effort_locked(ctx);
             ctx.effort_held.store(1, Ordering::Relaxed);
-            ctx.effort.store(eff, Ordering::Relaxed);
-            clpc_write_effort(effort_ptr, eff);
+            ctx.effort_value.store(target, Ordering::Relaxed);
+            clpc_write_effort(effort_ptr, target);
             m5_sync_below_full(ctx);
         }
-        if !ctx.gpu.is_null() {
-            clpc_ffi::clear_busy(ctx.gpu);
-        }
+        clpc_clear_busy_locked(ctx);
     }
     // SAFETY: Paired with `spin_lock_irqsave` above.
     unsafe { bindings::spin_unlock_irqrestore(ctx.state_lock.get(), flags) };
@@ -2221,6 +3075,22 @@ mod tests {
             unsafe { bindings::hrtimer_active(self.ctx().raw_effort_timer()) }
         }
 
+        fn lift_timer_active(&self) -> bool {
+            // SAFETY: `lift_timer` is initialized for the lifetime of `self`.
+            unsafe { bindings::hrtimer_active(self.ctx().raw_lift_timer()) }
+        }
+
+        fn detach_timers(&self) {
+            // SAFETY: `idle_work` is initialized for the lifetime of `self`.
+            unsafe { bindings::cancel_delayed_work_sync(self.ctx().idle_work.get()) };
+            clpc_drained(self.raw, clpc_poke_seq(self.raw));
+            // SAFETY: Both timers are initialized for the lifetime of `self`.
+            unsafe {
+                bindings::hrtimer_cancel(self.ctx().raw_effort_timer());
+                bindings::hrtimer_cancel(self.ctx().raw_lift_timer());
+            }
+        }
+
         fn idle_work_pending(&self) -> bool {
             // SAFETY: `idle_work` is initialized for the lifetime of `self`.
             let work = unsafe { ptr::addr_of_mut!((*self.ctx().idle_work.get()).work) };
@@ -2263,7 +3133,7 @@ mod tests {
         t.poke();
         assert_eq!(t.read_effort(), FULL_EFFORT);
         assert_eq!(t.ctx().active.load(Ordering::Relaxed), 1);
-        assert_eq!(t.ctx().effort_held.load(Ordering::Relaxed), 1);
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), FULL_EFFORT);
 
         // While work is still running (not drained), effort stays at full.
         sleep_us(5000, 6000);
@@ -2274,13 +3144,14 @@ mod tests {
         clpc_drained(t.raw, clpc_poke_seq(t.raw));
         sleep_us(6000, 8000);
         assert_eq!(t.read_effort(), 0);
-        assert_eq!(t.ctx().effort_held.load(Ordering::Relaxed), 0);
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), 0);
         assert_eq!(t.ctx().active.load(Ordering::Relaxed), 1);
 
         // Next paced 60 Hz frame restores full effort immediately on poke.
         t.poke();
         assert_eq!(t.read_effort(), FULL_EFFORT);
         assert_eq!(t.ctx().effort_held.load(Ordering::Relaxed), 1);
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), FULL_EFFORT);
         assert_eq!(t.ctx().active.load(Ordering::Relaxed), 1);
     }
 
@@ -2309,7 +3180,7 @@ mod tests {
         // timer callback racing with `set_busy()` cannot clear effort.
         clpc_set_busy(t.raw, 20);
         t.poke();
-        clpc_set_busy(t.raw, 300);
+        clpc_set_busy(t.raw, AURORA_CLPC_EFFORT_LIGHT_EXIT);
         clpc_drained(t.raw, clpc_poke_seq(t.raw));
         assert!(!t.effort_timer_active());
         let cleared = {
@@ -2372,16 +3243,16 @@ mod tests {
         clpc_drained(t.raw, clpc_poke_seq(t.raw));
         sleep_us(6000, 8000);
         assert_eq!(t.read_effort(), 0);
-        assert_eq!(t.ctx().effort_held.load(Ordering::Relaxed), 0);
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), 0);
 
-        // 170 permille stays in light mode without thrashing across 160..180.
+        // 170 permille stays in light mode without thrashing across 160..180 (light_effort=0).
         clpc_set_busy(t.raw, 170);
         t.poke();
         clpc_drained(t.raw, clpc_poke_seq(t.raw));
         sleep_us(6000, 8000);
         assert_eq!(t.read_effort(), 0);
 
-        // 185 permille (>=180) exits light mode and holds effort across drain.
+        // 185 permille (>=180) exits light mode when light_effort=0 and holds effort.
         clpc_set_busy(t.raw, 185);
         t.poke();
         clpc_drained(t.raw, clpc_poke_seq(t.raw));
@@ -2404,6 +3275,7 @@ mod tests {
             // SAFETY: Acquiring `state_lock` to inject cleared effort state.
             let flags = unsafe { bindings::spin_lock_irqsave(t.ctx().state_lock.get()) };
             t.ctx().effort_held.store(0, Ordering::Relaxed);
+            t.ctx().effort_value.store(0, Ordering::Relaxed);
             clpc_write_effort(t.effort_ptr(), 0);
             // SAFETY: Paired with `spin_lock_irqsave`.
             unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
@@ -2411,6 +3283,137 @@ mod tests {
         clpc_set_busy(t.raw, 185);
         assert_eq!(t.read_effort(), FULL_EFFORT);
         assert_eq!(t.ctx().effort_held.load(Ordering::Relaxed), 1);
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), FULL_EFFORT);
+
+        // force_full and Performance profile are no-ops when light_effort == 0.
+        clpc_set_busy(t.raw, 100);
+        clpc_set_force_full(t.raw, true, false);
+        t.ctx()
+            .kunit_profile_override
+            .store(AURORA_CLPC_PROFILE_PERFORMANCE, Ordering::Relaxed);
+        t.ctx()
+            .kunit_has_profile_override
+            .store(true, Ordering::Relaxed);
+        t.poke();
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        sleep_us(6000, 8000);
+        assert_eq!(t.read_effort(), 0);
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), 0);
+        t.ctx()
+            .kunit_has_profile_override
+            .store(false, Ordering::Relaxed);
+        clpc_set_force_full(t.raw, false, false);
+    }
+
+    #[test]
+    fn aurora_clpc_effort_graded_floor_and_gates_test() {
+        let t = TestClpcCtx::new();
+        const LIGHT_FLOOR: u32 = 0x6443;
+
+        clpc_set_light_effort(t.raw, LIGHT_FLOOR, 0);
+        clpc_set_effort(t.raw, t.effort_ptr(), false, true);
+
+        // No valid busy share yet -> must poke full 0x10000.
+        t.poke();
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), FULL_EFFORT);
+
+        // Entering light mode (<160) drops active effort to 0x6443 and scales CLPC share.
+        clpc_set_busy(t.raw, 153);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 60);
+
+        // Draining clears to 0 after 2 ms; next poke restores 0x6443 (not 0x10000).
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        sleep_us(6000, 8000);
+        assert_eq!(t.read_effort(), 0);
+        t.poke();
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), LIGHT_FLOOR);
+        t.detach_timers();
+
+        // 160..449 holds light floor without oscillating and keeps CLPC share scaled.
+        clpc_set_busy(t.raw, 400);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 157);
+
+        // >=450 exits immediately to 0x10000 and reports unscaled busy share to CLPC.
+        clpc_set_busy(t.raw, 450);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 450);
+
+        // Closed-loop 240 submits/s stream: exec-share hysteresis prevents 200 ms oscillation,
+        // while an unmeasured window falling back to wall (575 permille) exits immediately.
+        clpc_set_busy_exec(t.raw, 120, 120, 0);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 47);
+        for _ in 0..5 {
+            clpc_set_busy_exec(t.raw, 575, 306, 0);
+            assert_eq!(t.read_effort(), LIGHT_FLOOR);
+            assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 120);
+        }
+        clpc_set_busy_exec(t.raw, 575, 575, 0);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 575);
+
+        // Re-enter light mode, then verify Performance profile forces 0x10000
+        // and pushes the unscaled CLPC busy share immediately on the next poke.
+        clpc_set_busy(t.raw, 100);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 39);
+        t.ctx()
+            .kunit_profile_override
+            .store(AURORA_CLPC_PROFILE_PERFORMANCE, Ordering::Relaxed);
+        t.ctx()
+            .kunit_has_profile_override
+            .store(true, Ordering::Relaxed);
+        t.poke();
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 100);
+        clpc_set_busy(t.raw, 100);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 100);
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        assert!(!t.effort_timer_active());
+
+        // Returning to Balanced resumes 0x6443 on next busy update.
+        t.ctx()
+            .kunit_profile_override
+            .store(AURORA_CLPC_PROFILE_BALANCED, Ordering::Relaxed);
+        t.poke();
+        clpc_set_busy(t.raw, 100);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 39);
+
+        // force_full (compute-only) lifts effort while keeping measured share.
+        clpc_set_force_full(t.raw, true, false);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 100);
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        assert!(!t.effort_timer_active());
+        clpc_set_force_full(t.raw, false, false);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 39);
+
+        // repoke_effort keeps single active-call accounting and writes light floor.
+        let calls_before = t.ctx().kunit_active_calls.load(Ordering::Relaxed);
+        let seq_before = clpc_poke_seq(t.raw);
+        t.poke();
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        sleep_us(6000, 8000);
+        assert_eq!(t.read_effort(), 0);
+        clpc_repoke_effort(t.raw);
+        assert_eq!(
+            t.ctx().kunit_active_calls.load(Ordering::Relaxed),
+            calls_before + 1
+        );
+        assert_eq!(clpc_poke_seq(t.raw), seq_before + 2);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+
+        // clear_busy restores full 0x10000 immediately while busy.
+        clpc_clear_busy(t.raw);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
     }
 
     #[test]
@@ -2551,20 +3554,40 @@ mod tests {
         flight.busy.store(0, Ordering::Relaxed);
         sleep_ms(AURORA_CLPC_IDLE_MS + 40);
         assert_eq!(t.ctx().active.load(Ordering::Relaxed), 0);
-        assert_eq!(t.ctx().effort_held.load(Ordering::Relaxed), 0);
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), 0);
+        assert_eq!(t.read_effort(), 0);
+
+        // Graded light-effort job running >50 ms lifts to FULL via the 8 ms
+        // in-flight guard and stays non-zero while in flight.
+        clpc_set_light_effort(t.raw, 0x6443, 0);
+        clpc_set_busy(t.raw, 80);
+        flight.busy.store(1, Ordering::Relaxed);
+        flight.calls.store(0, Ordering::Relaxed);
+        t.poke();
+        assert_eq!(t.read_effort(), 0x6443);
+        sleep_ms(AURORA_CLPC_IDLE_MS + 40);
+        assert!(flight.calls.load(Ordering::Relaxed) > 0);
+        assert_eq!(t.ctx().active.load(Ordering::Relaxed), 1);
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), FULL_EFFORT);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
+        flight.busy.store(0, Ordering::Relaxed);
+        sleep_ms(AURORA_CLPC_IDLE_MS + 40);
+        assert_eq!(t.ctx().active.load(Ordering::Relaxed), 0);
         assert_eq!(t.read_effort(), 0);
 
         // If idle_fn clears active during a >50 ms gap between poke and commit,
         // repoke_effort must restore active and re-arm idle_work.
+        clpc_set_light_effort(t.raw, 0, 0);
         clpc_repoke_effort(t.raw);
         assert_eq!(t.ctx().active.load(Ordering::Relaxed), 1);
-        assert_eq!(t.ctx().effort_held.load(Ordering::Relaxed), 1);
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), FULL_EFFORT);
         assert_eq!(t.read_effort(), FULL_EFFORT);
         assert!(t.idle_work_pending());
 
         sleep_ms(AURORA_CLPC_IDLE_MS + 40);
         assert_eq!(t.ctx().active.load(Ordering::Relaxed), 0);
-        assert_eq!(t.ctx().effort_held.load(Ordering::Relaxed), 0);
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), 0);
         assert_eq!(t.read_effort(), 0);
 
         clpc_set_in_flight_cb(t.raw, None, ptr::null_mut());
@@ -2642,22 +3665,64 @@ mod tests {
         }
         {
             let t = TestClpcCtx::new();
+            // SAFETY: Static atomics in `shim/fence.rs`.
+            let (waiters, waits) = unsafe {
+                (
+                    aurora_out_waiters.load(Ordering::Relaxed),
+                    aurora_out_waits.load(Ordering::Relaxed) as u64,
+                )
+            };
+            assert_eq!(waiters, 0);
+
             clpc_set_effort(t.raw, t.effort_ptr(), true, true);
             assert_eq!(M5_EFFORT_CTX.load(Ordering::Relaxed), t.raw);
 
             // Demand effort at 0 arms M5_BELOW_FULL for immediate waiter lift.
-            // SAFETY: Static atomic in `shim/fence.rs`.
-            let waits = unsafe { aurora_out_waits.load(Ordering::Relaxed) as u64 };
             clpc_poke_effort(t.raw, 0, waits);
+            // SAFETY: `idle_work` is initialized for `t`.
+            unsafe { bindings::cancel_delayed_work_sync(t.ctx().idle_work.get()) };
             assert_eq!(t.read_effort(), 0);
             assert_eq!(t.ctx().effort_held.load(Ordering::Relaxed), 1);
+            assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), 0);
+            assert_eq!(M5_BELOW_FULL.load(Ordering::Relaxed), 1);
+            assert!(!clpc_is_ultra_light(t.raw));
+
+            // Second poke at 0, repoke, busy updates, idle_reset, and clear_busy keep 0.
+            clpc_poke_effort(t.raw, 0, waits);
+            clpc_repoke_effort(t.raw);
+            clpc_set_busy(t.raw, 40);
+            assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 40);
+            clpc_set_force_full(t.raw, true, true);
+            assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 40);
+            clpc_set_force_full(t.raw, false, false);
+            clpc_set_busy(t.raw, 500);
+            assert_eq!(t.read_effort(), 0);
             assert_eq!(M5_BELOW_FULL.load(Ordering::Relaxed), 1);
 
+            clpc_idle_reset(t.raw);
+            assert_eq!(t.read_effort(), 0);
+            assert!(!t.ctx().kunit_clpc_busy_valid.load(Ordering::Relaxed));
+            clpc_clear_busy(t.raw);
+            assert_eq!(t.read_effort(), 0);
+            clpc_set_effort(t.raw, t.effort_ptr(), true, true);
+            assert_eq!(t.read_effort(), 0);
+
+            // Host waiter lift raises effort to 0x10000 immediately and clears below_full.
             __aurora_clpc_boost_for_waiter();
             assert_eq!(t.read_effort(), FULL_EFFORT);
             assert_eq!(t.ctx().effort_held.load(Ordering::Relaxed), 1);
             assert_eq!(M5_BELOW_FULL.load(Ordering::Relaxed), 0);
 
+            // Attempting to drop from 0x10000 to 0 with stale seen_waits stays at
+            // 0x10000 via the Dekker waiter check; matching waits drops cleanly to 0.
+            clpc_poke_effort(t.raw, 0, waits.wrapping_sub(1));
+            assert_eq!(t.read_effort(), FULL_EFFORT);
+            assert_eq!(M5_BELOW_FULL.load(Ordering::Relaxed), 0);
+            clpc_poke_effort(t.raw, 0, waits);
+            assert_eq!(t.read_effort(), 0);
+            assert_eq!(M5_BELOW_FULL.load(Ordering::Relaxed), 1);
+
+            // Light drain clears held effort after 2 ms and re-arms waiter boost.
             clpc_set_busy(t.raw, 20);
             clpc_poke_effort(t.raw, FULL_EFFORT, 0);
             assert_eq!(t.read_effort(), FULL_EFFORT);
@@ -2669,7 +3734,7 @@ mod tests {
             assert_eq!(t.ctx().effort_held.load(Ordering::Relaxed), 0);
             assert_eq!(M5_BELOW_FULL.load(Ordering::Relaxed), 1);
 
-            // Host waiter boost must cancel any timer, lift effort_held and effort to FULL.
+            // Host waiter boost cancels any timer and lifts effort_held and effort to FULL.
             __aurora_clpc_boost_for_waiter();
             assert_eq!(t.read_effort(), FULL_EFFORT);
             assert_eq!(t.ctx().effort_held.load(Ordering::Relaxed), 1);
@@ -2677,5 +3742,987 @@ mod tests {
         }
         assert!(M5_EFFORT_CTX.load(Ordering::Relaxed).is_null());
         assert_eq!(M5_BELOW_FULL.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn aurora_clpc_idle_reset_and_boost_separation_test() {
+        let t = TestClpcCtx::new();
+        let plain = TestClpcCtx::new();
+        const LIGHT_FLOOR: u32 = 0x6443;
+
+        let read_state = |tc: &TestClpcCtx| -> (bool, ClpcEffortTier) {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(tc.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            let res = unsafe {
+                let s = &*tc.ctx().state.get();
+                (s.busy_valid, s.effort_tier)
+            };
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(tc.ctx().state_lock.get(), flags) };
+            res
+        };
+
+        clpc_set_light_effort(t.raw, LIGHT_FLOOR, 0);
+        clpc_set_effort(t.raw, t.effort_ptr(), false, true);
+        clpc_set_effort(plain.raw, plain.effort_ptr(), false, true);
+
+        // 2 ms light drain clears effort only and must NOT release CLPC active.
+        clpc_set_busy(t.raw, 40);
+        t.poke();
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        sleep_us(6000, 8000);
+        assert_eq!(t.read_effort(), 0);
+        assert_eq!(t.ctx().active.load(Ordering::Relaxed), 1);
+        assert_eq!(t.ctx().kunit_inactive_calls.load(Ordering::Relaxed), 0);
+
+        // 50 ms idle_fn releases CLPC active once, leaves CLPC busy share owned
+        // by ClpcBusyShare (preserving scaled 16 permille without pushing 0 or
+        // clearing), and resets effort_tier=Full for cold full-effort bursts.
+        let clears_before = t.ctx().kunit_clear_busy_calls.load(Ordering::Relaxed);
+        let inactive_before = t.ctx().kunit_inactive_calls.load(Ordering::Relaxed);
+        t.ctx().last_poke_jiffies.store(
+            jiffies_now().wrapping_sub(msecs_to_jiffies(AURORA_CLPC_IDLE_MS + 10)),
+            Ordering::Relaxed,
+        );
+        // SAFETY: `idle_work.work` is embedded in live `t.ctx()`.
+        unsafe { clpc_idle_fn(ptr::addr_of_mut!((*t.ctx().idle_work.get()).work)) };
+        assert_eq!(t.ctx().active.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            t.ctx().kunit_inactive_calls.load(Ordering::Relaxed),
+            inactive_before + 1
+        );
+        assert_eq!(
+            t.ctx().kunit_clear_busy_calls.load(Ordering::Relaxed),
+            clears_before
+        );
+        assert_eq!(read_state(&t), (true, ClpcEffortTier::Full));
+        assert!(t.ctx().kunit_clpc_busy_valid.load(Ordering::Relaxed));
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 16);
+
+        // Waking at 55-99 ms (before 100 ms IdleReset) wakes at full 0x10000 and
+        // restores the unscaled 40 permille busy share (still DCS 0).
+        t.poke();
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert!(t.ctx().kunit_clpc_busy_valid.load(Ordering::Relaxed));
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 40);
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        assert!(!t.effort_timer_active());
+
+        // Heavy burst (1000 permille, ClpcBusyShare.below_top == false) across a
+        // 55-99 ms lull: 50 ms idle_fn must NOT push 0 permille out-of-band, so
+        // the next heavy burst wake keeps CLPC busy at 1000 permille (never
+        // pinned at 0 while ClpcBusyShare.steady_until() stays active).
+        clpc_set_busy(t.raw, 1000);
+        t.poke();
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        let clears_before = t.ctx().kunit_clear_busy_calls.load(Ordering::Relaxed);
+        t.ctx().last_poke_jiffies.store(
+            jiffies_now().wrapping_sub(msecs_to_jiffies(AURORA_CLPC_IDLE_MS + 10)),
+            Ordering::Relaxed,
+        );
+        // SAFETY: `idle_work.work` is embedded in live `t.ctx()`.
+        unsafe { clpc_idle_fn(ptr::addr_of_mut!((*t.ctx().idle_work.get()).work)) };
+        assert_eq!(t.ctx().active.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            t.ctx().kunit_clear_busy_calls.load(Ordering::Relaxed),
+            clears_before
+        );
+        assert_eq!(read_state(&t), (true, ClpcEffortTier::Full));
+        assert!(t.ctx().kunit_clpc_busy_valid.load(Ordering::Relaxed));
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
+        t.poke();
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert!(t.ctx().kunit_clpc_busy_valid.load(Ordering::Relaxed));
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        assert!(!t.effort_timer_active());
+
+        // ClpcBusyAction::IdleReset keeps busy_valid=true at 0 permille while
+        // resetting effort_tier=Full and lifting active effort to full 0x10000.
+        clpc_set_busy(t.raw, 80);
+        t.poke();
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 31);
+        let clears_before = t.ctx().kunit_clear_busy_calls.load(Ordering::Relaxed);
+        clpc_idle_reset(t.raw);
+        assert_eq!(
+            t.ctx().kunit_clear_busy_calls.load(Ordering::Relaxed),
+            clears_before
+        );
+        assert_eq!(read_state(&t), (true, ClpcEffortTier::Full));
+        assert!(t.ctx().kunit_clpc_busy_valid.load(Ordering::Relaxed));
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 0);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        t.detach_timers();
+
+        // FeedDetector boost on top of IdleReset lifts CLPC busy to 1000 and restores 0.
+        clpc_set_force_full(t.raw, true, true);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
+        clpc_set_force_full(t.raw, false, false);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 0);
+
+        // Small periodic compute-only VM (20 permille) gets full 0x10000 effort
+        // with its measured 20 permille share; FeedDetector boost lifts to 1000.
+        clpc_set_busy(t.raw, 20);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 8);
+        clpc_set_force_full(t.raw, true, false);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 20);
+        clpc_set_force_full(t.raw, true, true);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
+        clpc_set_force_full(t.raw, true, false);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 20);
+        clpc_set_force_full(t.raw, false, false);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 8);
+
+        // FeedDetector boost/release preserves graded exec scaling on wall-guarded streams.
+        clpc_set_busy_exec(t.raw, 575, 306, 0);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 120);
+        clpc_set_force_full(t.raw, true, true);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
+        clpc_set_force_full(t.raw, false, false);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 120);
+
+        // Performance profile clears CLPC busy on 100 ms IdleReset while
+        // leaving CLPC busy share intact across 50 ms idle_fn gaps.
+        t.ctx()
+            .kunit_profile_override
+            .store(AURORA_CLPC_PROFILE_PERFORMANCE, Ordering::Relaxed);
+        t.ctx()
+            .kunit_has_profile_override
+            .store(true, Ordering::Relaxed);
+        let clears_before = t.ctx().kunit_clear_busy_calls.load(Ordering::Relaxed);
+        clpc_idle_reset(t.raw);
+        assert!(!read_state(&t).0);
+        assert!(!t.ctx().kunit_clpc_busy_valid.load(Ordering::Relaxed));
+        assert_eq!(
+            t.ctx().kunit_clear_busy_calls.load(Ordering::Relaxed),
+            clears_before + 1
+        );
+        clpc_set_busy(t.raw, 80);
+        let clears_before = t.ctx().kunit_clear_busy_calls.load(Ordering::Relaxed);
+        t.ctx().last_poke_jiffies.store(
+            jiffies_now().wrapping_sub(msecs_to_jiffies(AURORA_CLPC_IDLE_MS + 10)),
+            Ordering::Relaxed,
+        );
+        // SAFETY: `idle_work.work` is embedded in live `t.ctx()`.
+        unsafe { clpc_idle_fn(ptr::addr_of_mut!((*t.ctx().idle_work.get()).work)) };
+        assert_eq!(read_state(&t), (true, ClpcEffortTier::Full));
+        assert!(t.ctx().kunit_clpc_busy_valid.load(Ordering::Relaxed));
+        assert_eq!(
+            t.ctx().kunit_clear_busy_calls.load(Ordering::Relaxed),
+            clears_before
+        );
+
+        // Non-graded chips (light_effort == 0) stay untouched.
+        clpc_idle_reset(plain.raw);
+        assert!(!read_state(&plain).0);
+        assert!(!plain.ctx().kunit_clpc_busy_valid.load(Ordering::Relaxed));
+        assert_eq!(plain.ctx().kunit_clear_busy_calls.load(Ordering::Relaxed), 1);
+
+        clpc_set_busy(plain.raw, 80);
+        plain.poke();
+        clpc_set_force_full(plain.raw, true, true);
+        assert_eq!(plain.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 80);
+        clpc_set_force_full(plain.raw, false, false);
+        assert_eq!(plain.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 80);
+
+        clpc_idle_reset(plain.raw);
+        assert!(!read_state(&plain).0);
+        assert!(!plain.ctx().kunit_clpc_busy_valid.load(Ordering::Relaxed));
+        assert_eq!(plain.ctx().kunit_clear_busy_calls.load(Ordering::Relaxed), 2);
+
+        clpc_set_busy(plain.raw, 80);
+        plain.ctx().last_poke_jiffies.store(
+            jiffies_now().wrapping_sub(msecs_to_jiffies(AURORA_CLPC_IDLE_MS + 10)),
+            Ordering::Relaxed,
+        );
+        // SAFETY: `idle_work.work` is embedded in live `plain.ctx()`.
+        unsafe { clpc_idle_fn(ptr::addr_of_mut!((*plain.ctx().idle_work.get()).work)) };
+        assert_eq!(read_state(&plain), (true, ClpcEffortTier::Full));
+        assert!(plain.ctx().kunit_clpc_busy_valid.load(Ordering::Relaxed));
+        assert_eq!(plain.ctx().kunit_clear_busy_calls.load(Ordering::Relaxed), 2);
+
+        // Graded chip on Balanced enters DCS 0 on IdleReset while keeping full effort.
+        clpc_set_light_effort(plain.raw, LIGHT_FLOOR, 0);
+        clpc_idle_reset(plain.raw);
+        assert_eq!(read_state(&plain), (true, ClpcEffortTier::Full));
+        assert!(plain.ctx().kunit_clpc_busy_valid.load(Ordering::Relaxed));
+        assert_eq!(plain.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 0);
+    }
+
+    unsafe extern "C" fn kunit_idle_force_poke_race_cb(arg: *mut c_void) -> bool {
+        // SAFETY: `arg` points to a heap-allocated `KUnitIdleRace` outliving `TestClpcCtx`.
+        let r = unsafe { &*arg.cast::<KUnitIdleRace>() };
+        if !r.fired.swap(true, Ordering::AcqRel) {
+            let ctx = r.ctx.load(Ordering::Acquire);
+            // Simulate `poke_clpc_for()` racing between `clpc_idle_fn()`'s initial
+            // `(poke_seq, last_poke_jiffies)` sample and its `state_lock` check.
+            clpc_poke_effort_force(ctx, FULL_EFFORT, 0, true, true);
+        }
+        false
+    }
+
+    #[test]
+    fn aurora_clpc_idle_vs_poke_force_full_race_test() {
+        let race = KBox::new(
+            KUnitIdleRace {
+                ctx: AtomicPtr::new(ptr::null_mut()),
+                fired: AtomicBool::new(false),
+            },
+            GFP_KERNEL,
+        )
+        .expect("alloc KUnitIdleRace");
+        let t = TestClpcCtx::new();
+        const LIGHT_FLOOR: u32 = 0x6443;
+        const ULTRA_FLOOR: u32 = 0x36d5;
+        race.ctx.store(t.raw, Ordering::Release);
+
+        clpc_set_light_effort(t.raw, LIGHT_FLOOR, ULTRA_FLOOR);
+        clpc_set_effort(t.raw, t.effort_ptr(), false, true);
+        clpc_set_busy(t.raw, 40);
+        t.poke();
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 16);
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        sleep_us(6000, 8000);
+        assert_eq!(t.read_effort(), 0);
+
+        // Interleaving 1: `clpc_poke_effort_force(true, true)` races `clpc_idle_fn`
+        // after `idle_fn` sampled `(poke_seq, last_poke_jiffies)`. Because `poke_seq`
+        // advances before `force_full`/`boost_busy` are written, `idle_fn` backs off
+        // and preserves both flags, full effort, and 1000-permille CLPC busy share.
+        clpc_set_in_flight_cb(
+            t.raw,
+            Some(kunit_idle_force_poke_race_cb),
+            ptr::from_ref(&*race).cast_mut().cast::<c_void>(),
+        );
+        t.ctx().last_poke_jiffies.store(
+            jiffies_now().wrapping_sub(msecs_to_jiffies(AURORA_CLPC_IDLE_MS + 10)),
+            Ordering::Relaxed,
+        );
+        // SAFETY: `idle_work.work` is embedded in live `t.ctx()`.
+        unsafe { clpc_idle_fn(ptr::addr_of_mut!((*t.ctx().idle_work.get()).work)) };
+        clpc_set_in_flight_cb(t.raw, None, ptr::null_mut());
+
+        assert!(race.fired.load(Ordering::Acquire));
+        assert_eq!(t.ctx().active.load(Ordering::Relaxed), 1);
+        assert!(t.ctx().gpu_busy.load(Ordering::Relaxed));
+        assert!(t.ctx().force_full.load(Ordering::Relaxed));
+        assert!(t.ctx().boost_busy.load(Ordering::Relaxed));
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
+
+        // Interleaving 2: `clpc_idle_fn` finishes idling first (clearing `force_full`
+        // and `boost_busy`), then `clpc_poke_effort_force(true, true)` wakes the GPU
+        // and atomically sets both flags, full effort, and 1000-permille CLPC busy.
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        t.ctx().last_poke_jiffies.store(
+            jiffies_now().wrapping_sub(msecs_to_jiffies(AURORA_CLPC_IDLE_MS + 10)),
+            Ordering::Relaxed,
+        );
+        // SAFETY: `idle_work.work` is embedded in live `t.ctx()`.
+        unsafe { clpc_idle_fn(ptr::addr_of_mut!((*t.ctx().idle_work.get()).work)) };
+        assert_eq!(t.ctx().active.load(Ordering::Relaxed), 0);
+        assert!(!t.ctx().force_full.load(Ordering::Relaxed));
+        assert!(!t.ctx().boost_busy.load(Ordering::Relaxed));
+
+        clpc_poke_effort_force(t.raw, FULL_EFFORT, 0, true, true);
+        assert_eq!(t.ctx().active.load(Ordering::Relaxed), 1);
+        assert!(t.ctx().gpu_busy.load(Ordering::Relaxed));
+        assert!(t.ctx().force_full.load(Ordering::Relaxed));
+        assert!(t.ctx().boost_busy.load(Ordering::Relaxed));
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
+
+        // Compute-only atomic poke (`force_full=true, boost_busy=false`) from
+        // UltraLight cancels `lift_timer`, lifts effort to FULL_EFFORT,
+        // and restores measured 40 permille immediately.
+        clpc_poke_effort_force(t.raw, FULL_EFFORT, 0, false, false);
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        t.detach_timers();
+        // First window after `window_forced_full` steps to LIGHT, second enters ULTRA.
+        clpc_set_busy(t.raw, 40);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_set_busy(t.raw, 40);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 9);
+        t.poke();
+        // SAFETY: `idle_work` is initialized for `t`.
+        unsafe { bindings::cancel_delayed_work_sync(t.ctx().idle_work.get()) };
+        assert!(t.lift_timer_active());
+        clpc_poke_effort_force(t.raw, FULL_EFFORT, 0, true, false);
+        assert!(t.ctx().force_full.load(Ordering::Relaxed));
+        assert!(!t.ctx().boost_busy.load(Ordering::Relaxed));
+        assert!(!t.lift_timer_active());
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 40);
+        t.detach_timers();
+    }
+
+    fn div_round_closest(num: u32, den: u32) -> u32 {
+        (num + den / 2) / den
+    }
+
+    fn model_step(
+        t: &TestClpcCtx,
+        light_floor: u32,
+        ultra_floor: u32,
+        work_at_618: u32,
+        peak_us_at_618: u32,
+    ) -> u32 {
+        let cur = t.read_effort();
+        let freq_mhz = if cur != 0 && cur <= ultra_floor {
+            338
+        } else if cur != 0 && cur <= light_floor {
+            618
+        } else {
+            1578
+        };
+        let exec_permille = div_round_closest(work_at_618 * 618, freq_mhz).min(1000);
+        let max_run_us = div_round_closest(peak_us_at_618 * 618, freq_mhz);
+        clpc_set_busy_exec(t.raw, exec_permille, exec_permille, max_run_us);
+        t.read_effort()
+    }
+
+    #[test]
+    fn aurora_clpc_effort_ultra_light_tier_test() {
+        let t = TestClpcCtx::new();
+        let plain = TestClpcCtx::new();
+        const LIGHT_FLOOR: u32 = 0x6443;
+        const ULTRA_FLOOR: u32 = 0x36d5;
+
+        clpc_set_light_effort(t.raw, LIGHT_FLOOR, ULTRA_FLOOR);
+        clpc_set_effort(t.raw, t.effort_ptr(), false, true);
+
+        // Cold start with no valid busy share must poke full 0x10000.
+        t.poke();
+        t.detach_timers();
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+
+        // First light window (< 160 permille) steps FULL -> LIGHT (0x6443) first
+        // so moderate 25..59 permille full-clock workloads never undershoot to opp01.
+        clpc_set_busy_exec(t.raw, 7, 7, 300);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 3);
+
+        // Exact 59/60 permille and 1999/2000 us boundaries gate ULTRA_LIGHT entry.
+        clpc_set_busy_exec(t.raw, 60, 60, 300);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_set_busy_exec(t.raw, 59, 59, 2000);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_set_busy_exec(t.raw, 59, 59, 1999);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        assert!(clpc_is_ultra_light(t.raw));
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), ULTRA_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 13);
+
+        // Exact 119/120 permille and 3999/4000/7999/8000 us boundaries gate exit.
+        clpc_set_busy_exec(t.raw, 119, 119, 3999);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 25);
+        clpc_set_busy_exec(t.raw, 120, 120, 500);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert!(!clpc_is_ultra_light(t.raw));
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 47);
+
+        clpc_set_busy_exec(t.raw, 33, 33, 500);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 7);
+        clpc_set_busy_exec(t.raw, 33, 33, 4000);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_set_busy_exec(t.raw, 33, 33, 500);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        clpc_set_busy_exec(t.raw, 33, 33, 7999);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_set_busy_exec(t.raw, 33, 33, 500);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        clpc_set_busy_exec(t.raw, 33, 33, 8000);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+
+        // Steady 60 fps video loop: 2 ms drain clears to 0; next poke and
+        // repoke_effort restore 0x36d5 with single active-call accounting.
+        clpc_set_busy_exec(t.raw, 18, 18, 300);
+        clpc_set_busy_exec(t.raw, 33, 33, 300);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        t.poke();
+        // SAFETY: `idle_work` is initialized for `t`.
+        unsafe { bindings::cancel_delayed_work_sync(t.ctx().idle_work.get()) };
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        sleep_us(6000, 8000);
+        assert_eq!(t.read_effort(), 0);
+        let calls_before = t.ctx().kunit_active_calls.load(Ordering::Relaxed);
+        let seq_before = clpc_poke_seq(t.raw);
+        t.poke();
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        sleep_us(6000, 8000);
+        assert_eq!(t.read_effort(), 0);
+        clpc_repoke_effort(t.raw);
+        t.detach_timers();
+        assert_eq!(
+            t.ctx().kunit_active_calls.load(Ordering::Relaxed),
+            calls_before + 1
+        );
+        assert_eq!(clpc_poke_seq(t.raw), seq_before + 2);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+
+        // >= 450 permille jumps directly from ULTRA_LIGHT to FULL.
+        clpc_set_busy_exec(t.raw, 450, 450, 500);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 450);
+
+        // Cold-burst protection: IdleReset resets ULTRA_LIGHT to FULL (0x10000)
+        // while keeping busy_valid=true at 0 permille (DCS 0).
+        clpc_set_busy_exec(t.raw, 10, 10, 300);
+        clpc_set_busy_exec(t.raw, 10, 10, 300);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        clpc_idle_reset(t.raw);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 0);
+        t.poke();
+        t.detach_timers();
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+
+        // Low-Power profile keeps ULTRA_LIGHT active; live disable clamps to LIGHT.
+        t.ctx()
+            .kunit_profile_override
+            .store(AURORA_CLPC_PROFILE_LOW_POWER, Ordering::Relaxed);
+        t.ctx()
+            .kunit_has_profile_override
+            .store(true, Ordering::Relaxed);
+        clpc_set_busy_exec(t.raw, 20, 20, 300);
+        clpc_set_busy_exec(t.raw, 20, 20, 300);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        clpc_set_light_effort(t.raw, LIGHT_FLOOR, 0);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 8);
+
+        // Invalid ultra_light_effort >= light_effort is rejected while keeping
+        // light_floor active; disabled light_effort (0, x) stays full no-op.
+        let read_floors = |tc: &TestClpcCtx| -> (u32, u32) {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(tc.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            let res = unsafe {
+                let s = &*tc.ctx().state.get();
+                (s.light_effort, s.ultra_light_effort)
+            };
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(tc.ctx().state_lock.get(), flags) };
+            res
+        };
+        clpc_set_effort(plain.raw, plain.effort_ptr(), false, true);
+        plain.poke();
+        plain.detach_timers();
+        clpc_set_light_effort(plain.raw, LIGHT_FLOOR, LIGHT_FLOOR);
+        assert_eq!(read_floors(&plain), (LIGHT_FLOOR, 0));
+        clpc_set_busy_exec(plain.raw, 10, 10, 300);
+        clpc_set_busy_exec(plain.raw, 10, 10, 300);
+        assert_eq!(plain.read_effort(), LIGHT_FLOOR);
+
+        clpc_set_light_effort(plain.raw, LIGHT_FLOOR, LIGHT_FLOOR + 1);
+        assert_eq!(read_floors(&plain), (LIGHT_FLOOR, 0));
+        clpc_set_busy_exec(plain.raw, 10, 10, 300);
+        assert_eq!(plain.read_effort(), LIGHT_FLOOR);
+
+        clpc_set_light_effort(plain.raw, 0, ULTRA_FLOOR);
+        clpc_set_busy_exec(plain.raw, 10, 10, 300);
+        clpc_set_busy_exec(plain.raw, 10, 10, 300);
+        assert_eq!(plain.read_effort(), FULL_EFFORT);
+    }
+
+    #[test]
+    fn aurora_clpc_effort_ultra_light_guards_test() {
+        let t = TestClpcCtx::new();
+        const LIGHT_FLOOR: u32 = 0x6443;
+        const ULTRA_FLOOR: u32 = 0x36d5;
+
+        let read_tier = |tc: &TestClpcCtx| -> ClpcEffortTier {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(tc.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            let tier = unsafe { (*tc.ctx().state.get()).effort_tier };
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(tc.ctx().state_lock.get(), flags) };
+            tier
+        };
+
+        clpc_set_light_effort(t.raw, LIGHT_FLOOR, ULTRA_FLOOR);
+        clpc_set_effort(t.raw, t.effort_ptr(), false, true);
+        t.poke();
+        t.detach_timers();
+
+        // 1) Steady 58 permille / 1200 us at 618 MHz steps FULL -> LIGHT -> ULTRA_LIGHT
+        //    (106 permille / 2194 us at 338 MHz) and never oscillates.
+        assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 58, 1200), LIGHT_FLOOR);
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 58, 1200), ULTRA_FLOOR);
+        }
+
+        // 2) Steady 66 permille / 1200 us at 618 MHz (121 permille at 338 MHz)
+        //    promotes ULTRA_LIGHT -> LIGHT and stays stably in LIGHT.
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 66, 1200), LIGHT_FLOOR);
+        }
+
+        // 3) Peak-run closed-loop hysteresis: 1900 us @ 618 MHz holds ULTRA_LIGHT;
+        //    2200 us @ 618 MHz exits to LIGHT and holds LIGHT without oscillating.
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 30, 1900), ULTRA_FLOOR);
+        }
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 30, 2200), LIGHT_FLOOR);
+        }
+
+        // 4) Bursty 5 ms @ 618 MHz single-frame vsync guard enters LIGHT without
+        //    entering ULTRA_LIGHT; switching to 500 us frames enters ULTRA_LIGHT.
+        clpc_idle_reset(t.raw);
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 59, 5000), LIGHT_FLOOR);
+        }
+        assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 58, 500), ULTRA_FLOOR);
+
+        // 5) Heavy load jumps straight to FULL and stays in FULL.
+        for _ in 0..5 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 511, 3000), FULL_EFFORT);
+        }
+
+        // 6) Sticky window_forced_full guard across force_full and Performance -> Balanced.
+        clpc_set_busy_exec(t.raw, 30, 30, 300);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_set_force_full(t.raw, true, false);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        clpc_set_force_full(t.raw, false, false);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_set_busy_exec(t.raw, 59, 59, 500);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_set_busy_exec(t.raw, 59, 59, 500);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+
+        clpc_set_force_full(t.raw, true, true);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
+        clpc_set_force_full(t.raw, false, false);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        clpc_set_busy_exec(t.raw, 59, 59, 500);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+
+        clpc_set_busy_exec(t.raw, 20, 20, 300);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        t.ctx()
+            .kunit_profile_override
+            .store(AURORA_CLPC_PROFILE_PERFORMANCE, Ordering::Relaxed);
+        t.ctx()
+            .kunit_has_profile_override
+            .store(true, Ordering::Relaxed);
+        t.poke();
+        t.detach_timers();
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        t.ctx()
+            .kunit_profile_override
+            .store(AURORA_CLPC_PROFILE_BALANCED, Ordering::Relaxed);
+        clpc_set_busy_exec(t.raw, 20, 20, 300);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_set_busy_exec(t.raw, 20, 20, 300);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        t.ctx()
+            .kunit_has_profile_override
+            .store(false, Ordering::Relaxed);
+
+        // 7) Prompt 5 ms in-flight lift in ULTRA_LIGHT:
+        //    - poke arms lift_timer; early callback (< 5 ms) is ignored;
+        //      drain cancels lift_timer cleanly.
+        //    - continuous in-flight run > 5 ms lifts immediately to FULL and
+        //      raises CLPC busy share to 1000 permille (lifting DCS out of DCS 0).
+        clpc_set_busy_exec(t.raw, 30, 30, 300);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 6);
+        t.poke();
+        // SAFETY: `idle_work` is initialized for `t`.
+        unsafe { bindings::cancel_delayed_work_sync(t.ctx().idle_work.get()) };
+        assert!(t.lift_timer_active());
+        let lifted = {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(t.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            unsafe { (*t.ctx().state.get()).busy_start_ns = clpc_ktime_get_ns() };
+            let r = clpc_lift_try_locked(t.ctx());
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
+            r
+        };
+        assert!(!lifted);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        // SAFETY: `effort_timer` is initialized.
+        unsafe { bindings::hrtimer_cancel(t.ctx().raw_effort_timer()) };
+        assert!(!t.lift_timer_active());
+
+        t.poke();
+        // SAFETY: `idle_work` is initialized for `t`.
+        unsafe { bindings::cancel_delayed_work_sync(t.ctx().idle_work.get()) };
+        assert!(t.lift_timer_active());
+        sleep_ms(AURORA_CLPC_ULTRA_LIGHT_LIFT_MS + 10);
+        assert_eq!(read_tier(&t), ClpcEffortTier::Full);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().effort_value.load(Ordering::Relaxed), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
+    }
+
+    #[test]
+    fn aurora_clpc_effort_ultra_light_120hz_lift_test() {
+        let t = TestClpcCtx::new();
+        const LIGHT_FLOOR: u32 = 0x6443;
+        const ULTRA_FLOOR: u32 = 0x36d5;
+
+        let read_tier = |tc: &TestClpcCtx| -> ClpcEffortTier {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(tc.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            let tier = unsafe { (*tc.ctx().state.get()).effort_tier };
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(tc.ctx().state_lock.get(), flags) };
+            tier
+        };
+
+        assert_eq!(AURORA_CLPC_ULTRA_LIGHT_LIFT_MS, 5);
+
+        // Worst-case 120 Hz frame (8333 us at 618 MHz) runs LIFT_MS at 338 MHz
+        // and finishes at 1578 MHz: total must remain strictly under 8333 us.
+        let worst_120hz_us = AURORA_CLPC_ULTRA_LIGHT_LIFT_MS * 1000
+            + (8333 * 618 - AURORA_CLPC_ULTRA_LIGHT_LIFT_MS * 1000 * 338).div_ceil(1578);
+        assert!(worst_120hz_us < 8333);
+
+        clpc_set_light_effort(t.raw, LIGHT_FLOOR, ULTRA_FLOOR);
+        clpc_set_effort(t.raw, t.effort_ptr(), false, true);
+        t.poke();
+        t.detach_timers();
+
+        // Step FULL -> LIGHT -> ULTRA_LIGHT.
+        clpc_set_busy_exec(t.raw, 25, 25, 400);
+        clpc_set_busy_exec(t.raw, 25, 25, 400);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        assert!(clpc_is_ultra_light(t.raw));
+
+        // A steady 1.9 ms @ 618 MHz run stretches to ~3.5 ms at 338 MHz (< 5 ms)
+        // and must NOT trigger an in-flight lift.
+        t.poke();
+        // SAFETY: `idle_work` is initialized for `t`.
+        unsafe { bindings::cancel_delayed_work_sync(t.ctx().idle_work.get()) };
+        let lifted = {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(t.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            unsafe {
+                (*t.ctx().state.get()).busy_start_ns = clpc_ktime_get_ns() - 3_500_000;
+            }
+            let r = clpc_lift_try_locked(t.ctx());
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
+            r
+        };
+        assert!(!lifted);
+        assert_eq!(read_tier(&t), ClpcEffortTier::UltraLight);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        assert!(clpc_is_ultra_light(t.raw));
+
+        // Once a 120 Hz spike reaches 5 ms in flight, lift immediately to FULL
+        // and lift CLPC busy share to 1000 permille out of DCS 0.
+        let lifted = {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(t.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            unsafe {
+                (*t.ctx().state.get()).busy_start_ns =
+                    clpc_ktime_get_ns() - AURORA_CLPC_ULTRA_LIGHT_LIFT_NS;
+            }
+            let r = clpc_lift_try_locked(t.ctx());
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
+            r
+        };
+        assert!(lifted);
+        assert_eq!(read_tier(&t), ClpcEffortTier::Full);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert!(!clpc_is_ultra_light(t.raw));
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
+        t.detach_timers();
+
+        // Sync-lift via clpc_set_effort() also lifts CLPC busy share to 1000 permille,
+        // and a stale clpc_drained() mismatch preserves an active busy_start_ns.
+        clpc_set_busy_exec(t.raw, 25, 25, 400);
+        clpc_set_busy_exec(t.raw, 25, 25, 400);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        t.poke();
+        // SAFETY: `idle_work` is initialized for `t`.
+        unsafe { bindings::cancel_delayed_work_sync(t.ctx().idle_work.get()) };
+        let stale_seq = clpc_poke_seq(t.raw);
+        let pinned_start = clpc_ktime_get_ns() - 2_000_000;
+        {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(t.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            unsafe { (*t.ctx().state.get()).busy_start_ns = pinned_start };
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
+        }
+        t.poke();
+        clpc_drained(t.raw, stale_seq);
+        let after_start = {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(t.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            let s = unsafe { (*t.ctx().state.get()).busy_start_ns };
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
+            s
+        };
+        assert_eq!(after_start, pinned_start);
+        {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(t.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            unsafe {
+                (*t.ctx().state.get()).busy_start_ns =
+                    clpc_ktime_get_ns() - AURORA_CLPC_ULTRA_LIGHT_LIFT_NS;
+            }
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
+        }
+        clpc_set_effort(t.raw, t.effort_ptr(), false, true);
+        assert_eq!(read_tier(&t), ClpcEffortTier::Full);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
+        t.detach_timers();
+
+        // Periodic 5.5 ms @ 618 MHz frames enter LIGHT and stay out of ULTRA_LIGHT,
+        // while 7 ms @ 618 MHz frames (>= 6 ms clock-scaled Light entry cutoff) stay FULL.
+        for _ in 0..6 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 55, 7000), FULL_EFFORT);
+        }
+        assert!(!clpc_is_ultra_light(t.raw));
+        for _ in 0..6 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 55, 5500), LIGHT_FLOOR);
+        }
+        assert!(!clpc_is_ultra_light(t.raw));
+    }
+
+    #[test]
+    fn aurora_clpc_effort_light_paced_render_and_scroll_test() {
+        let t = TestClpcCtx::new();
+        const LIGHT_FLOOR: u32 = 0x6443;
+        const ULTRA_FLOOR: u32 = 0x36d5;
+
+        let read_tier = |tc: &TestClpcCtx| -> ClpcEffortTier {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(tc.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            let tier = unsafe { (*tc.ctx().state.get()).effort_tier };
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(tc.ctx().state_lock.get(), flags) };
+            tier
+        };
+
+        clpc_set_light_effort(t.raw, LIGHT_FLOOR, ULTRA_FLOOR);
+        clpc_set_effort(t.raw, t.effort_ptr(), false, true);
+        t.poke();
+        t.detach_timers();
+
+        // 1) 30 Hz paced render (5 ms @ 1578 MHz = 150 permille, ~12.8 ms / 383 permille
+        //    at 618 MHz): stays in FULL from Full, and promotes out of Light on
+        //    max_run_us >= 8000 without oscillating back into Light.
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 383, 12767), FULL_EFFORT);
+        }
+        // Start from Light (e.g. active 60 Hz desktop before 30 Hz render starts):
+        clpc_set_busy_exec(t.raw, 40, 40, 500);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        // Exact 7999/8000 us boundary in Light.
+        clpc_set_busy_exec(t.raw, 383, 383, 7999);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 150);
+        clpc_set_busy_exec(t.raw, 383, 383, 8000);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 383);
+        // Subsequent Full-clock 30 Hz windows (150 permille, 5000 us) stay FULL.
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 383, 12767), FULL_EFFORT);
+        }
+
+        // 2) 25 Hz (6 ms @ 1578 MHz = 150 permille, ~15.3 ms / 383 permille @ 618 MHz),
+        //    24 Hz (6 ms @ 1578 MHz = 144 permille, ~15.3 ms / 368 permille @ 618 MHz),
+        //    and 12 ms / 80 ms heavy frame alongside 60 Hz desktop (150 permille,
+        //    ~30.6 ms @ 618 MHz) all promote out of Light and stay in FULL.
+        for &(work_at_618, peak_us_at_618) in &[(383, 15320), (368, 15320), (383, 30640)] {
+            clpc_set_busy_exec(t.raw, 40, 40, 500);
+            assert_eq!(t.read_effort(), LIGHT_FLOOR);
+            for _ in 0..10 {
+                assert_eq!(
+                    model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, work_at_618, peak_us_at_618),
+                    FULL_EFFORT
+                );
+            }
+        }
+
+        // 3) Exact clock-scaled Full -> Light boundary on T6041 (0x6443):
+        //    2350 us @ Full projects to 6000.3 us (>= 6000 us) -> stays FULL;
+        //    2349 us @ Full projects to 5997.8 us (< 6000 us) -> enters LIGHT cleanly.
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        clpc_set_busy_exec(t.raw, 150, 150, 2350);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        clpc_set_busy_exec(t.raw, 150, 150, 2349);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+
+        // 4) !graded_active (window_forced_full) distinguishes Full-only windows
+        //    from mixed sub-full windows:
+        //    - Full-only window (e.g. Performance/force_full during a 30 Hz render
+        //      at 150 permille, 5000 us @ Full) scales max_run_us and stays FULL.
+        //    - Mixed Light window (120 Hz scroll at 368 permille, 3064 us @ 618 MHz
+        //      with a brief compute-only force_full toggle) must NOT double-scale
+        //      and stays LIGHT.
+        //    - Mixed UltraLight window (59 permille, 2500 us @ 338 MHz with a brief
+        //      force_full toggle) steps to LIGHT, not FULL.
+        clpc_idle_reset(t.raw);
+        clpc_set_force_full(t.raw, true, false);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        clpc_set_busy_exec(t.raw, 150, 150, 5000);
+        clpc_set_force_full(t.raw, false, false);
+        clpc_set_busy_exec(t.raw, 150, 150, 5000);
+        assert_eq!(read_tier(&t), ClpcEffortTier::Full);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+
+        clpc_set_busy_exec(t.raw, 144, 144, 1200);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_set_force_full(t.raw, true, false);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        clpc_set_force_full(t.raw, false, false);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_set_busy_exec(t.raw, 368, 368, 3064);
+        assert_eq!(read_tier(&t), ClpcEffortTier::Light);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+
+        clpc_set_busy_exec(t.raw, 40, 40, 400);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        clpc_set_force_full(t.raw, true, false);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        clpc_set_force_full(t.raw, false, false);
+        assert_eq!(t.read_effort(), ULTRA_FLOOR);
+        clpc_set_busy_exec(t.raw, 59, 59, 2500);
+        assert_eq!(read_tier(&t), ClpcEffortTier::Light);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+
+        // 5) 8 ms in-flight lift guard in Light (including when UltraLight == 0):
+        //    leaves a 2 ms wall-overhead margin above the 6 ms projected exec entry
+        //    cutoff so a 60 Hz 2.2 ms @ Full frame (~5.62 ms exec + 1.12 ms wall
+        //    overhead = 6.74 ms wall in Light) does NOT spuriously lift or oscillate,
+        //    while an 8 ms in-flight run lifts to FULL + 1000 permille CLPC busy.
+        clpc_set_light_effort(t.raw, LIGHT_FLOOR, 0);
+        clpc_idle_reset(t.raw);
+        clpc_set_busy_exec(t.raw, 132, 132, 2200);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 52);
+        t.poke();
+        // SAFETY: `idle_work` is initialized for `t`.
+        unsafe { bindings::cancel_delayed_work_sync(t.ctx().idle_work.get()) };
+        assert!(t.lift_timer_active());
+        let lifted_early = {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(t.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            unsafe {
+                (*t.ctx().state.get()).busy_start_ns = clpc_ktime_get_ns() - 6_740_000;
+            }
+            let r = clpc_lift_try_locked(t.ctx());
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
+            r
+        };
+        assert!(!lifted_early);
+        assert_eq!(read_tier(&t), ClpcEffortTier::Light);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+
+        let lifted = {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(t.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            unsafe {
+                (*t.ctx().state.get()).busy_start_ns =
+                    clpc_ktime_get_ns() - AURORA_CLPC_LIGHT_LIFT_NS;
+            }
+            let r = clpc_lift_try_locked(t.ctx());
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
+            r
+        };
+        assert!(lifted);
+        assert_eq!(read_tier(&t), ClpcEffortTier::Full);
+        assert_eq!(t.read_effort(), FULL_EFFORT);
+        assert_eq!(t.ctx().kunit_last_clpc_busy.load(Ordering::Relaxed), 1000);
+        t.detach_timers();
+
+        // 6) Contrasting workload: 120 Hz light scroll bursts (~0.6-1.5 ms) must
+        //    still cleanly enter Light / UltraLight and never trip the lift guard.
+        clpc_set_light_effort(t.raw, LIGHT_FLOOR, ULTRA_FLOOR);
+        // 120 Hz scroll: 0.6 ms @ Full (72 permille -> 1532 us / 184 permille @ 618 MHz) -> LIGHT.
+        clpc_idle_reset(t.raw);
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 184, 1532), LIGHT_FLOOR);
+        }
+        // 120 Hz scroll: 1.2 ms @ Full (144 permille -> 3064 us / 368 permille @ 618 MHz) -> LIGHT.
+        clpc_idle_reset(t.raw);
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 368, 3064), LIGHT_FLOOR);
+        }
+        // 120 Hz light scroll: 0.6 ms @ 618 MHz (28 -> 72 permille) -> LIGHT.
+        clpc_idle_reset(t.raw);
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 72, 600), LIGHT_FLOOR);
+        }
+        // 120 Hz very light scroll: 0.4 ms @ 618 MHz (48 permille @ 618 MHz ->
+        // 88 permille / 731 us @ 338 MHz) steps FULL -> LIGHT -> ULTRA_LIGHT.
+        clpc_idle_reset(t.raw);
+        assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 48, 400), LIGHT_FLOOR);
+        for _ in 0..10 {
+            assert_eq!(model_step(&t, LIGHT_FLOOR, ULTRA_FLOOR, 48, 400), ULTRA_FLOOR);
+        }
+        assert!(clpc_is_ultra_light(t.raw));
+
+        // 1.5 ms in-flight burst in Light never lifts and cancels cleanly on drain.
+        clpc_set_busy_exec(t.raw, 184, 184, 1500);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        t.poke();
+        // SAFETY: `idle_work` is initialized for `t`.
+        unsafe { bindings::cancel_delayed_work_sync(t.ctx().idle_work.get()) };
+        let lifted_scroll = {
+            // SAFETY: Acquiring `state_lock` for unit test verification.
+            let flags = unsafe { bindings::spin_lock_irqsave(t.ctx().state_lock.get()) };
+            // SAFETY: `state_lock` is held.
+            unsafe {
+                (*t.ctx().state.get()).busy_start_ns = clpc_ktime_get_ns() - 1_500_000;
+            }
+            let r = clpc_lift_try_locked(t.ctx());
+            // SAFETY: Paired with `spin_lock_irqsave`.
+            unsafe { bindings::spin_unlock_irqrestore(t.ctx().state_lock.get(), flags) };
+            r
+        };
+        assert!(!lifted_scroll);
+        assert_eq!(read_tier(&t), ClpcEffortTier::Light);
+        assert_eq!(t.read_effort(), LIGHT_FLOOR);
+        clpc_drained(t.raw, clpc_poke_seq(t.raw));
+        // SAFETY: `effort_timer` is initialized.
+        unsafe { bindings::hrtimer_cancel(t.ctx().raw_effort_timer()) };
+        assert!(!t.lift_timer_active());
     }
 }
