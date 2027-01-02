@@ -189,9 +189,18 @@ impl Vm {
         let VmInner { pt, mappings, binding, .. } = &mut *inner;
         let asid = binding.asid();
         let mut restored_any = false;
+        let note_progress = |restored| {
+            if restored {
+                self.last_restore
+                    .store(shim::timer_counter().max(1), Ordering::Relaxed);
+            }
+        };
         for (&va, m) in mappings.tree.iter_mut() {
             if !m.evicted { continue; }
-            let bo = m._bo.as_ref().ok_or(EIO)?;
+            let Some(bo) = m._bo.as_ref() else {
+                note_progress(restored_any);
+                return Err(EIO);
+            };
             /* Purged DONTNEED objects have no contents to restore; keep them
              * displaced on scratch until userspace unbinds them. A concurrent
              * out-of-lock purge holding `dma_resv` may finish while we wait in
@@ -211,6 +220,8 @@ impl Vm {
                         gfp,
                         e,
                     );
+                    // Preserve partial progress across a failed restore attempt.
+                    note_progress(restored_any);
                     return Err(e);
                 }
             };
@@ -236,10 +247,7 @@ impl Vm {
             m.evicted = false;
             restored_any = true;
         }
-        if restored_any {
-            self.last_restore
-                .store(shim::timer_counter().max(1), Ordering::Relaxed);
-        }
+        note_progress(restored_any);
         self.residency.reopen();
         Ok(())
     }
