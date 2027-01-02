@@ -3,7 +3,9 @@
  * The receive FIFO never empties and the send FIFO never gains space.
  */
 #include <kunit/test.h>
+#include <linux/irq.h>
 #include <linux/kthread.h>
+#include <linux/pm_runtime.h>
 #include <linux/sched/signal.h>
 
 static void apple_g17_test_rx(struct apple_mbox *mbox,
@@ -487,6 +489,243 @@ static void apple_mbox_tx_wait_ignores_sigkill_test(struct kunit *test)
 			ctx.msg.msg1);
 }
 
+struct apple_mbox_link_test_ctx {
+	struct platform_device *supplier;
+	struct platform_device *consumer;
+	struct apple_mbox mbox;
+	struct apple_mbox *got;
+	int consumer_probe_ret;
+};
+
+static struct apple_mbox_link_test_ctx *apple_mbox_link_ctx;
+
+static int apple_mbox_test_supplier_probe(struct platform_device *pdev)
+{
+	platform_set_drvdata(pdev, &apple_mbox_link_ctx->mbox);
+	return 0;
+}
+
+static struct platform_driver apple_mbox_test_supplier_drv = {
+	.driver = { .name = "apple-mbox-kunit-supplier" },
+	.probe = apple_mbox_test_supplier_probe,
+};
+
+static int apple_mbox_test_consumer_probe(struct platform_device *pdev)
+{
+	apple_mbox_link_ctx->got = apple_mbox_get_from_pdev(&pdev->dev,
+							    apple_mbox_link_ctx->supplier);
+	return apple_mbox_link_ctx->consumer_probe_ret;
+}
+
+static struct platform_driver apple_mbox_test_consumer_drv = {
+	.driver = { .name = "apple-mbox-kunit-consumer" },
+	.probe = apple_mbox_test_consumer_probe,
+};
+
+static void apple_mbox_test_pdev_unregister(void *data)
+{
+	platform_device_unregister(data);
+}
+
+static void apple_mbox_test_pdrv_unregister(void *data)
+{
+	platform_driver_unregister(data);
+}
+
+static void apple_mbox_test_link_ctx_clear(void *data)
+{
+	apple_mbox_link_ctx = NULL;
+}
+
+static void apple_mbox_devlink_supplier_state_test(struct kunit *test)
+{
+	static const enum dl_dev_state bad_states[] = {
+		DL_DEV_NO_DRIVER,
+		DL_DEV_PROBING,
+		DL_DEV_UNBINDING,
+	};
+	struct apple_mbox_link_test_ctx *ctx;
+	struct apple_mbox *got;
+	size_t i;
+
+	KUNIT_EXPECT_TRUE(test, apple_mbox_driver.driver.suppress_bind_attrs);
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	apple_mbox_link_ctx = ctx;
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, apple_mbox_test_link_ctx_clear, NULL));
+
+	ctx->supplier = platform_device_register_simple("apple-mbox-kunit-supplier",
+							PLATFORM_DEVID_NONE, NULL, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->supplier));
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, apple_mbox_test_pdev_unregister,
+						  ctx->supplier));
+
+	ctx->consumer = platform_device_register_simple("apple-mbox-kunit-consumer",
+							PLATFORM_DEVID_NONE, NULL, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->consumer));
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, apple_mbox_test_pdev_unregister,
+						  ctx->consumer));
+
+	/* Unbound supplier must defer even if drvdata were populated. */
+	platform_set_drvdata(ctx->supplier, &ctx->mbox);
+	got = apple_mbox_get_from_pdev(&ctx->consumer->dev, ctx->supplier);
+	KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(got), -EPROBE_DEFER);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->supplier->dev.links.consumers));
+	platform_set_drvdata(ctx->supplier, NULL);
+
+	/* Self-link must fail with -EINVAL without self-deadlock. */
+	got = apple_mbox_get_from_pdev(&ctx->supplier->dev, ctx->supplier);
+	KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(got), -EINVAL);
+
+	/* Bind supplier via real platform_driver. */
+	KUNIT_ASSERT_EQ(test, 0, platform_driver_register(&apple_mbox_test_supplier_drv));
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, apple_mbox_test_pdrv_unregister,
+						  &apple_mbox_test_supplier_drv));
+	KUNIT_ASSERT_TRUE(test, device_is_bound(&ctx->supplier->dev));
+
+	/* Consumer probe deferral must auto-remove the device link. */
+	ctx->consumer_probe_ret = -EPROBE_DEFER;
+	KUNIT_ASSERT_EQ(test, 0, platform_driver_register(&apple_mbox_test_consumer_drv));
+	KUNIT_EXPECT_PTR_EQ(test, ctx->got, &ctx->mbox);
+	KUNIT_EXPECT_FALSE(test, device_is_bound(&ctx->consumer->dev));
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->supplier->dev.links.consumers));
+	platform_driver_unregister(&apple_mbox_test_consumer_drv);
+
+	/* Consumer bind keeps link; consumer unbind auto-removes it. */
+	ctx->got = NULL;
+	ctx->consumer_probe_ret = 0;
+	KUNIT_ASSERT_EQ(test, 0, platform_driver_register(&apple_mbox_test_consumer_drv));
+	KUNIT_EXPECT_PTR_EQ(test, ctx->got, &ctx->mbox);
+	KUNIT_EXPECT_TRUE(test, device_is_bound(&ctx->consumer->dev));
+	KUNIT_EXPECT_FALSE(test, list_empty(&ctx->supplier->dev.links.consumers));
+	platform_driver_unregister(&apple_mbox_test_consumer_drv);
+	KUNIT_EXPECT_FALSE(test, device_is_bound(&ctx->consumer->dev));
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->supplier->dev.links.consumers));
+
+	/* Any non-BOUND supplier link status must defer and add no link. */
+	for (i = 0; i < ARRAY_SIZE(bad_states); i++) {
+		device_lock(&ctx->supplier->dev);
+		ctx->supplier->dev.links.status = bad_states[i];
+		device_unlock(&ctx->supplier->dev);
+
+		got = apple_mbox_get_from_pdev(&ctx->consumer->dev, ctx->supplier);
+		KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(got), -EPROBE_DEFER);
+		KUNIT_EXPECT_TRUE(test, list_empty(&ctx->supplier->dev.links.consumers));
+	}
+
+	device_lock(&ctx->supplier->dev);
+	ctx->supplier->dev.links.status = DL_DEV_DRIVER_BOUND;
+	device_unlock(&ctx->supplier->dev);
+}
+
+static irqreturn_t apple_mbox_kunit_dummy_irq(int irq, void *data)
+{
+	return IRQ_NONE;
+}
+
+struct apple_mbox_kunit_irq {
+	int irq;
+	void *dev_id;
+};
+
+static void apple_mbox_kunit_free_irq(void *data)
+{
+	struct apple_mbox_kunit_irq *ki = data;
+
+	free_irq(ki->irq, ki->dev_id);
+}
+
+static void apple_mbox_kunit_free_irq_desc(void *data)
+{
+	irq_free_desc((unsigned long)data);
+}
+
+static void apple_mbox_kunit_pm_disable(void *data)
+{
+	pm_runtime_disable(data);
+}
+
+/*
+ * apple_mbox_stop() must mask and drain an unmasked IRQF_NO_SUSPEND TX-empty
+ * interrupt left armed by an earlier TX-full stall, without double-disabling
+ * on repeated stops.
+ */
+static void apple_mbox_stop_masks_tx_irq_test(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct apple_mbox_kunit_irq *ki;
+	struct apple_mbox *mbox;
+	struct irq_data *irqd;
+	int irq;
+
+	pdev = platform_device_register_simple("apple-mbox-kunit-stop",
+					       PLATFORM_DEVID_NONE, NULL, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(pdev));
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, apple_mbox_test_pdev_unregister, pdev));
+
+	pm_runtime_enable(&pdev->dev);
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, apple_mbox_kunit_pm_disable, &pdev->dev));
+	KUNIT_ASSERT_GE(test, pm_runtime_get_sync(&pdev->dev), 0);
+
+	irq = irq_alloc_desc(0);
+	KUNIT_ASSERT_GT(test, irq, 0);
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, apple_mbox_kunit_free_irq_desc,
+						  (void *)(unsigned long)irq));
+	irq_set_chip_and_handler(irq, &dummy_irq_chip, handle_simple_irq);
+
+	mbox = kunit_kzalloc(test, sizeof(*mbox), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, mbox);
+	ki = kunit_kzalloc(test, sizeof(*ki), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ki);
+	ki->irq = irq;
+	ki->dev_id = mbox;
+
+	KUNIT_ASSERT_EQ(test, 0,
+			request_irq(irq, apple_mbox_kunit_dummy_irq,
+				    IRQF_NO_AUTOEN | IRQF_NO_SUSPEND,
+				    "apple-mbox-kunit", mbox));
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, apple_mbox_kunit_free_irq, ki));
+
+	irqd = irq_get_irq_data(irq);
+	KUNIT_ASSERT_NOT_NULL(test, irqd);
+	KUNIT_ASSERT_TRUE(test, irqd_irq_disabled(irqd));
+
+	mbox->dev = &pdev->dev;
+	mbox->irq_recv_not_empty = -ENXIO;
+	mbox->irq_send_empty = irq;
+	mbox->active = true;
+	mutex_init(&mbox->lifecycle_lock);
+	spin_lock_init(&mbox->tx_lock);
+	init_completion(&mbox->tx_empty);
+
+	/* Simulate TX-full wait leaving irq_send_empty unmasked (depth 1 -> 0). */
+	mbox->tx_irq_unmasked = true;
+	enable_irq(irq);
+	KUNIT_ASSERT_FALSE(test, irqd_irq_disabled(irqd));
+
+	apple_mbox_stop(mbox);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(mbox->active));
+	KUNIT_EXPECT_FALSE(test, mbox->tx_irq_unmasked);
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(irqd));
+	KUNIT_EXPECT_TRUE(test, completion_done(&mbox->tx_empty));
+
+	/* Repeated stop is a no-op and must not increment disable depth past 1. */
+	apple_mbox_stop(mbox);
+	enable_irq(irq);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irqd));
+	disable_irq(irq);
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(irqd));
+}
+
 static struct kunit_case apple_g17_stall_cases[] = {
 	KUNIT_CASE(apple_g17_rx_flood_bounded_test),
 	KUNIT_CASE(apple_g17_hardirq_fast_defer_and_flood_test),
@@ -495,6 +734,8 @@ static struct kunit_case apple_g17_stall_cases[] = {
 	KUNIT_CASE(apple_mbox_tx_wait_ignores_sigkill_test),
 	KUNIT_CASE(apple_g17_rx_util_min_test),
 	KUNIT_CASE(apple_v4_outer_lock_drain_test),
+	KUNIT_CASE(apple_mbox_devlink_supplier_state_test),
+	KUNIT_CASE(apple_mbox_stop_masks_tx_irq_test),
 	{ }
 };
 static struct kunit_suite apple_g17_stall_suite = {

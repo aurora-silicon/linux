@@ -1361,6 +1361,23 @@ out_unlock:
 }
 EXPORT_SYMBOL(apple_mbox_start);
 
+static void apple_mbox_mask_tx_irq(struct apple_mbox *mbox)
+{
+	unsigned long flags;
+
+	/* Serialize once-only masking with the IRQ and send-error paths. */
+	spin_lock_irqsave(&mbox->tx_lock, flags);
+	if (mbox->irq_send_empty >= 0 && mbox->tx_irq_unmasked) {
+		disable_irq_nosync(mbox->irq_send_empty);
+		mbox->tx_irq_unmasked = false;
+	}
+	spin_unlock_irqrestore(&mbox->tx_lock, flags);
+	/* The handler takes tx_lock, so drain it after releasing the lock. */
+	if (mbox->irq_send_empty >= 0)
+		synchronize_irq(mbox->irq_send_empty);
+	complete_all(&mbox->tx_empty);
+}
+
 static void apple_mbox_stop_locked(struct apple_mbox *mbox)
 {
 	if (!mbox->active)
@@ -1369,6 +1386,7 @@ static void apple_mbox_stop_locked(struct apple_mbox *mbox)
 	WRITE_ONCE(mbox->active, false);
 	if (mbox->irq_recv_not_empty >= 0)
 		disable_irq(mbox->irq_recv_not_empty);
+	apple_mbox_mask_tx_irq(mbox);
 	if (mbox->rx_threaded) {
 		unsigned long flags;
 
@@ -1539,17 +1557,7 @@ static void apple_mbox_quiesce(void *data)
 		pm_runtime_put_autosuspend(mbox->dev);
 	}
 
-	/* Serialize once-only masking with the IRQ and send-error paths. */
-	spin_lock_irqsave(&mbox->tx_lock, flags);
-	if (mbox->tx_irq_unmasked) {
-		disable_irq_nosync(mbox->irq_send_empty);
-		mbox->tx_irq_unmasked = false;
-	}
-	spin_unlock_irqrestore(&mbox->tx_lock, flags);
-	/* The handler takes tx_lock, so drain it after releasing the lock. */
-	if (mbox->irq_send_empty >= 0)
-		synchronize_irq(mbox->irq_send_empty);
-	complete_all(&mbox->tx_empty);
+	apple_mbox_mask_tx_irq(mbox);
 	if (mbox->irq_recv_not_empty >= 0)
 		synchronize_irq(mbox->irq_recv_not_empty);
 
@@ -1576,6 +1584,36 @@ static void apple_mbox_quiesce(void *data)
 	pm_runtime_barrier(mbox->dev);
 }
 
+static struct apple_mbox *apple_mbox_get_from_pdev(struct device *dev,
+						   struct platform_device *pdev)
+{
+	struct device_link *link;
+	struct apple_mbox *mbox;
+
+	if (dev == &pdev->dev)
+		return ERR_PTR(-EINVAL);
+
+	device_lock(&pdev->dev);
+	if (!device_is_bound(&pdev->dev) ||
+	    READ_ONCE(pdev->dev.links.status) != DL_DEV_DRIVER_BOUND) {
+		device_unlock(&pdev->dev);
+		return ERR_PTR(-EPROBE_DEFER);
+	}
+
+	mbox = platform_get_drvdata(pdev);
+	if (!mbox) {
+		device_unlock(&pdev->dev);
+		return ERR_PTR(-EPROBE_DEFER);
+	}
+
+	link = device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
+	device_unlock(&pdev->dev);
+	if (!link)
+		return ERR_PTR(-ENODEV);
+
+	return mbox;
+}
+
 struct apple_mbox *apple_mbox_get_prop(struct device *dev, const char *prop, int index)
 {
 	struct of_phandle_args args;
@@ -1594,18 +1632,7 @@ struct apple_mbox *apple_mbox_get_prop(struct device *dev, const char *prop, int
 	if (!pdev)
 		return ERR_PTR(-EPROBE_DEFER);
 
-	mbox = platform_get_drvdata(pdev);
-	if (!mbox) {
-		mbox = ERR_PTR(-EPROBE_DEFER);
-		goto out_put_pdev;
-	}
-
-	if (!device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
-		mbox = ERR_PTR(-ENODEV);
-		goto out_put_pdev;
-	}
-
-out_put_pdev:
+	mbox = apple_mbox_get_from_pdev(dev, pdev);
 	put_device(&pdev->dev);
 
 	return mbox;
@@ -2247,6 +2274,7 @@ static struct platform_driver apple_mbox_driver = {
 		.name = "apple-mailbox",
 		.of_match_table = apple_mbox_of_match,
 		.pm = pm_sleep_ptr(&apple_mbox_pm_ops),
+		.suppress_bind_attrs = true,
 	},
 	.probe = apple_mbox_probe,
 	.remove = apple_mbox_remove,
