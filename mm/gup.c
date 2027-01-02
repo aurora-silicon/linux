@@ -3490,7 +3490,7 @@ static int follow_subpage_fragment(struct vm_area_struct *vma, unsigned long add
 	struct mm_struct *mm = vma->vm_mm;
 	struct mm_subpage *slot = NULL;
 	struct folio *folio;
-	struct page *page;
+	struct page *base, *page;
 	pgd_t *pgd = pgd_offset(mm, addr);
 	p4d_t *p4d;
 	pud_t *pud;
@@ -3536,7 +3536,8 @@ static int follow_subpage_fragment(struct vm_area_struct *vma, unsigned long add
 	if (!pte_present(pte) || (pte_protnone(pte) && !gup_can_follow_protnone(vma, flags)))
 		goto out;
 	phys = pte_phys_mm(mm, pte);
-	page = vm_normal_page(vma, addr, pte);
+	base = vm_normal_page(vma, addr, pte);
+	page = base;
 	if (mm_page_size(mm) > PAGE_SIZE) {
 		unsigned long offset = (addr & (mm_page_size(mm) - 1)) & PAGE_MASK;
 
@@ -3555,19 +3556,32 @@ static int follow_subpage_fragment(struct vm_area_struct *vma, unsigned long add
 		}
 		if (flags & FOLL_WRITE)
 			goto out;
-		folio = page_folio(pfn_to_page(PHYS_PFN(phys)));
+		page = pfn_to_page(PHYS_PFN(phys));
+		if (!pte_write(pte) && gup_must_unshare(vma, flags, page)) {
+			ret = -EMLINK;
+			goto out;
+		}
+		folio = page_folio(page);
 		if (flags & FOLL_GET)
 			folio_get(folio);
 	} else {
 		folio = page_folio(page);
 		/* Coarse leaves use ordinary native-page ownership, not slots. */
 		if (mm_page_size(mm) > PAGE_SIZE) {
-			if ((flags & FOLL_WRITE) &&
-			    !can_follow_write_pte(pte, page, vma, flags))
-				goto out;
-			if (!pte_write(pte) && gup_must_unshare(vma, flags, page)) {
-				ret = -EMLINK;
-				goto out;
+			if (!pte_write(pte)) {
+				unsigned int i, nr = mm_pte_native_pages(mm);
+
+				for (i = 0; i < nr; i++) {
+					if ((flags & FOLL_WRITE) &&
+					    !can_follow_write_pte(pte, base + i,
+								  vma, flags))
+						goto out;
+					if (gup_must_unshare(vma, flags,
+							     base + i)) {
+						ret = -EMLINK;
+						goto out;
+					}
+				}
 			}
 			ret = try_grab_folio(folio, 1, flags);
 			if (ret)
@@ -3635,7 +3649,7 @@ acquired:
 	    !pte_dirty(pte) && !folio_test_dirty(folio))
 		folio_mark_dirty(folio);
 	folio_mark_accessed(folio);
-	flush_anon_page(vma, &folio->page, addr);
+	flush_anon_page(vma, page, addr);
 	flush_dcache_folio(folio);
 	fragment->folio = folio;
 	fragment->subpage = slot;
@@ -4186,3 +4200,7 @@ int folio_add_pins(struct folio *folio, unsigned int pins)
 	return try_grab_folio(folio, pins, FOLL_PIN);
 }
 EXPORT_SYMBOL_GPL(folio_add_pins);
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST) && IS_ENABLED(CONFIG_MM_SUBPAGE)
+#include "user-subpage-gup-test.c"
+#endif
