@@ -21,7 +21,10 @@ static int dchid_parser_test_init(struct kunit *test)
 	iface->out_flags = 0x80;
 	iface->tx_seq = 7;
 	init_completion(&iface->out_complete);
+	mutex_init(&dchid->ring_mutex);
+	mutex_init(&iface->power_lock);
 	spin_lock_init(&iface->resp_lock);
+	INIT_WORK(&iface->restart_work, dchid_restart_work);
 	dchid->ifaces[1] = iface;
 	test->priv = iface;
 	return 0;
@@ -582,12 +585,425 @@ static void dchid_restart_work_skips_when_stopping_test(struct kunit *test)
 
 	/* A teardown can drain the queue with a restart in it. */
 	init_completion(&iface->ready);
+	iface->open = true;
 	iface->off_for_sleep = true;
 	iface->dchid->stopping = true;
 	dchid_restart_work(&iface->restart_work);
 	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
 	KUNIT_EXPECT_FALSE(test, iface->starting);
 	KUNIT_EXPECT_FALSE(test, completion_done(&iface->ready));
+}
+
+static void dchid_restart_work_skips_when_closed_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+
+	/* A close before a wake restart runs leaves the interface powered off. */
+	init_completion(&iface->ready);
+	iface->open = false;
+	iface->off_for_sleep = true;
+	dchid_restart_work(&iface->restart_work);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_FALSE(test, iface->starting);
+	KUNIT_EXPECT_FALSE(test, completion_done(&iface->ready));
+}
+
+static struct {
+	unsigned int calls;
+	u8 last_state;
+	int ret;
+} dchid_pm2_stub;
+
+static int dchid_stub_pm2_set_power(struct dchid_iface *iface, u8 state)
+{
+	dchid_pm2_stub.calls++;
+	dchid_pm2_stub.last_state = state;
+	return dchid_pm2_stub.ret;
+}
+
+static void dchid_close_powers_off_kiwi_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct gpio_desc *fake_afe_reset = (struct gpio_desc *)0x1;
+	struct gpio_desc *fake_own_reset = (struct gpio_desc *)0x2;
+	static u8 image[] = { 0x10 };
+	struct hid_device *hdev;
+
+	hdev = kunit_kzalloc(test, sizeof(*hdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdev);
+	hdev->driver_data = iface;
+
+	memset(&dchid_pm2_stub, 0, sizeof(dchid_pm2_stub));
+	kunit_activate_static_stub(test, dchid_pm2_set_power,
+				   dchid_stub_pm2_set_power);
+
+	iface->dchid->afe_reset = fake_afe_reset;
+	iface->power_method = DCHID_POWER_METHOD_2;
+	iface->firmware_managed_reset = false;
+	iface->reset = fake_own_reset;
+	iface->fw_data = image;
+	iface->fw_size = sizeof(image);
+	INIT_WORK(&iface->restart_work, dchid_restart_work);
+	init_completion(&iface->ready);
+	complete_all(&iface->ready);
+	iface->open = true;
+
+	/* Last close powers kiwi off and re-arms ready for the next open. */
+	dchid_close(hdev);
+	KUNIT_EXPECT_FALSE(test, iface->open);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_TRUE(test, iface->off_when_closed);
+	KUNIT_EXPECT_FALSE(test, iface->close_off_failed);
+	KUNIT_EXPECT_FALSE(test, completion_done(&iface->ready));
+	KUNIT_EXPECT_EQ(test, dchid_pm2_stub.calls, 1U);
+	KUNIT_EXPECT_EQ(test, dchid_pm2_stub.last_state, DCHID_POWER_STATE_OFF);
+
+	/* Already powered off: neither a repeat close nor sleep powers off again. */
+	dchid_close(hdev);
+	KUNIT_EXPECT_EQ(test, dchid_pm2_stub.calls, 1U);
+	dchid_power_off_for_sleep(iface->dchid);
+	KUNIT_EXPECT_EQ(test, dchid_pm2_stub.calls, 1U);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+
+	/*
+	 * If the MTP rejects power-off on close, ready stays set so system
+	 * sleep still tries to power the uncertain device off, and
+	 * close_off_failed stays set so the next open still forces a restart.
+	 */
+	dchid_pm2_stub.ret = -EIO;
+	iface->off_when_closed = false;
+	complete_all(&iface->ready);
+	iface->open = true;
+	dchid_close(hdev);
+	KUNIT_EXPECT_FALSE(test, iface->open);
+	KUNIT_EXPECT_FALSE(test, iface->off_when_closed);
+	KUNIT_EXPECT_TRUE(test, iface->close_off_failed);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->ready));
+	KUNIT_EXPECT_EQ(test, dchid_pm2_stub.calls, 2U);
+
+	/*
+	 * Double-error path (failed close OFF -> failed sleep OFF -> closed
+	 * wake): under s2idle physical power is not guaranteed lost, so
+	 * restart_work must keep close_off_failed set and off_when_closed
+	 * false so the next sleep retries power-off instead of skipping it.
+	 */
+	dchid_pm2_stub.ret = -EIO;
+	dchid_power_off_for_sleep(iface->dchid);
+	KUNIT_EXPECT_EQ(test, dchid_pm2_stub.calls, 3U);
+	KUNIT_EXPECT_TRUE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_TRUE(test, iface->sleep_off_failed);
+	KUNIT_EXPECT_FALSE(test, completion_done(&iface->ready));
+
+	dchid_restart_work(&iface->restart_work);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_FALSE(test, iface->sleep_off_failed);
+	KUNIT_EXPECT_FALSE(test, iface->off_when_closed);
+	KUNIT_EXPECT_TRUE(test, iface->close_off_failed);
+
+	/* Next system sleep still retries powering off until it succeeds. */
+	dchid_pm2_stub.ret = 0;
+	dchid_power_off_for_sleep(iface->dchid);
+	KUNIT_EXPECT_EQ(test, dchid_pm2_stub.calls, 4U);
+	KUNIT_EXPECT_EQ(test, dchid_pm2_stub.last_state, DCHID_POWER_STATE_OFF);
+	KUNIT_EXPECT_TRUE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_FALSE(test, iface->sleep_off_failed);
+	KUNIT_EXPECT_FALSE(test, completion_done(&iface->ready));
+
+	/* Wake restart_work after confirmed sleep OFF marks off_when_closed. */
+	dchid_restart_work(&iface->restart_work);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_TRUE(test, iface->off_when_closed);
+	KUNIT_EXPECT_FALSE(test, iface->close_off_failed);
+
+	/* Subsequent sleep skips once confirmed powered off. */
+	dchid_power_off_for_sleep(iface->dchid);
+	KUNIT_EXPECT_EQ(test, dchid_pm2_stub.calls, 4U);
+
+	/* Close racing with wake after a failed sleep OFF stays uncertain. */
+	iface->off_when_closed = false;
+	iface->off_for_sleep = true;
+	iface->sleep_off_failed = true;
+	iface->open = true;
+	dchid_close(hdev);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_FALSE(test, iface->sleep_off_failed);
+	KUNIT_EXPECT_FALSE(test, iface->off_when_closed);
+	KUNIT_EXPECT_TRUE(test, iface->close_off_failed);
+	KUNIT_EXPECT_EQ(test, dchid_pm2_stub.calls, 4U);
+
+	/*
+	 * Reopen after a failed close power-off must not clobber ready while a
+	 * start is already in progress, and must re-arm ready once starting is
+	 * clear so a full restart runs despite ready still being complete.
+	 */
+	iface->off_when_closed = false;
+	iface->close_off_failed = true;
+	complete_all(&iface->ready);
+	iface->starting = true;
+	KUNIT_EXPECT_EQ(test, dchid_open(hdev), -EINPROGRESS);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->ready));
+	iface->starting = false;
+
+	iface->dchid->use_rx_ring = true;
+	iface->dchid->ring_registered = true;
+	iface->dchid->ring_error = -EIO;
+	KUNIT_EXPECT_EQ(test, dchid_open(hdev), -EIO);
+	KUNIT_EXPECT_FALSE(test, completion_done(&iface->ready));
+	KUNIT_EXPECT_FALSE(test, iface->starting);
+	KUNIT_EXPECT_TRUE(test, iface->close_off_failed);
+	iface->dchid->use_rx_ring = false;
+	iface->dchid->ring_registered = false;
+	iface->dchid->ring_error = 0;
+}
+
+static void dchid_open_restart_work_race_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	struct hid_device *hdev;
+
+	hdev = kunit_kzalloc(test, sizeof(*hdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdev);
+	hdev->driver_data = iface;
+
+	iface->wq = alloc_ordered_workqueue("dchid-test-open", 0);
+	KUNIT_ASSERT_NOT_NULL(test, iface->wq);
+	init_completion(&iface->ready);
+	complete_all(&iface->ready);
+
+	/*
+	 * Open clears off_for_sleep, so a restart_work queued before open (or
+	 * running right after open) becomes a no-op and neither marks the live
+	 * device off_when_closed nor calls dchid_start_interface() again.
+	 */
+	dchid->use_rx_ring = true;
+	dchid->ring_registered = true;
+	dchid->ring_error = -EIO;
+	iface->open = false;
+	iface->off_for_sleep = true;
+	iface->sleep_off_failed = false;
+	iface->off_when_closed = false;
+	iface->close_off_failed = false;
+
+	KUNIT_EXPECT_EQ(test, dchid_open(hdev), 0);
+	KUNIT_EXPECT_TRUE(test, iface->open);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_FALSE(test, iface->off_when_closed);
+
+	/* Late restart_work after open must not clobber state or re-start. */
+	dchid_restart_work(&iface->restart_work);
+	KUNIT_EXPECT_TRUE(test, iface->open);
+	KUNIT_EXPECT_FALSE(test, iface->off_when_closed);
+	KUNIT_EXPECT_FALSE(test, iface->close_off_failed);
+	KUNIT_EXPECT_FALSE(test, iface->starting);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->ready));
+
+	/*
+	 * Queued restart_work on iface->wq is cancelled/drained by dchid_open()
+	 * without deadlocking or leaving stale off_when_closed on the live dev.
+	 */
+	iface->open = false;
+	iface->off_for_sleep = true;
+	queue_work(iface->wq, &iface->restart_work);
+	KUNIT_EXPECT_EQ(test, dchid_open(hdev), 0);
+	flush_workqueue(iface->wq);
+	KUNIT_EXPECT_TRUE(test, iface->open);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_FALSE(test, iface->off_when_closed);
+	KUNIT_EXPECT_FALSE(test, iface->close_off_failed);
+
+	/* Failed open after failed sleep OFF keeps close_off_failed set. */
+	iface->open = false;
+	iface->off_for_sleep = true;
+	iface->sleep_off_failed = true;
+	reinit_completion(&iface->ready);
+	KUNIT_EXPECT_EQ(test, dchid_open(hdev), -EIO);
+	KUNIT_EXPECT_FALSE(test, iface->open);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_FALSE(test, iface->sleep_off_failed);
+	KUNIT_EXPECT_TRUE(test, iface->close_off_failed);
+
+	destroy_workqueue(iface->wq);
+	iface->wq = NULL;
+}
+
+static void dchid_close_resume_race_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	struct gpio_desc *fake_afe_reset = (struct gpio_desc *)0x1;
+	struct gpio_desc *fake_own_reset = (struct gpio_desc *)0x2;
+	static u8 image[] = { 0x10 };
+	struct hid_device *hdev;
+
+	hdev = kunit_kzalloc(test, sizeof(*hdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdev);
+	hdev->driver_data = iface;
+	dev_set_drvdata(dchid->dev, dchid);
+
+	dchid->afe_reset = fake_afe_reset;
+	iface->power_method = DCHID_POWER_METHOD_2;
+	iface->firmware_managed_reset = false;
+	iface->reset = fake_own_reset;
+	iface->fw_data = image;
+	iface->fw_size = sizeof(image);
+	iface->wq = alloc_ordered_workqueue("dchid-test-close", 0);
+	KUNIT_ASSERT_NOT_NULL(test, iface->wq);
+	init_completion(&iface->ready);
+
+	/*
+	 * Close winning the lock before resume consumes sleep_off_failed into
+	 * close_off_failed and clears off_for_sleep, so resume does not queue
+	 * restart_work and the uncertain state is preserved.
+	 */
+	iface->open = true;
+	iface->off_for_sleep = true;
+	iface->sleep_off_failed = true;
+	dchid_close(hdev);
+	KUNIT_EXPECT_FALSE(test, iface->open);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_FALSE(test, iface->sleep_off_failed);
+	KUNIT_EXPECT_FALSE(test, iface->off_when_closed);
+	KUNIT_EXPECT_TRUE(test, iface->close_off_failed);
+
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_resume(dchid->dev), 0);
+	KUNIT_EXPECT_FALSE(test, work_pending(&iface->restart_work));
+	flush_workqueue(iface->wq);
+	KUNIT_EXPECT_FALSE(test, iface->off_when_closed);
+	KUNIT_EXPECT_TRUE(test, iface->close_off_failed);
+
+	/*
+	 * Even if restart_work was queued by resume just before close acquired
+	 * power_lock and consumed sleep_off_failed, the late restart_work sees
+	 * !off_for_sleep and must not overwrite close_off_failed/off_when_closed.
+	 */
+	dchid_restart_work(&iface->restart_work);
+	KUNIT_EXPECT_FALSE(test, iface->off_when_closed);
+	KUNIT_EXPECT_TRUE(test, iface->close_off_failed);
+
+	/*
+	 * Resume queueing restart_work while closed after failed sleep OFF
+	 * preserves close_off_failed when close runs concurrently.
+	 */
+	iface->open = false;
+	iface->off_for_sleep = true;
+	iface->sleep_off_failed = true;
+	iface->off_when_closed = false;
+	iface->close_off_failed = false;
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_resume(dchid->dev), 0);
+	dchid_close(hdev);
+	flush_workqueue(iface->wq);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_FALSE(test, iface->sleep_off_failed);
+	KUNIT_EXPECT_FALSE(test, iface->off_when_closed);
+	KUNIT_EXPECT_TRUE(test, iface->close_off_failed);
+
+	destroy_workqueue(iface->wq);
+	iface->wq = NULL;
+}
+
+static void dchid_raw_request_when_closed_off_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct hid_device *hdev;
+	u8 buf[4] = { 1, 2, 3, 4 };
+
+	hdev = kunit_kzalloc(test, sizeof(*hdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdev);
+	hdev->driver_data = iface;
+
+	/* Powered off on close: raw requests fail fast without touching MTP. */
+	iface->off_when_closed = true;
+	KUNIT_EXPECT_EQ(test,
+			dchid_raw_request(hdev, 1, buf, sizeof(buf),
+					  HID_FEATURE_REPORT, HID_REQ_GET_REPORT),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test,
+			dchid_raw_request(hdev, 1, buf, sizeof(buf),
+					  HID_FEATURE_REPORT, HID_REQ_SET_REPORT),
+			-ENODEV);
+
+	/* Close power-off failed (uncertain chip state): also fails fast. */
+	iface->off_when_closed = false;
+	iface->close_off_failed = true;
+	KUNIT_EXPECT_EQ(test,
+			dchid_raw_request(hdev, 1, buf, sizeof(buf),
+					  HID_FEATURE_REPORT, HID_REQ_GET_REPORT),
+			-ENODEV);
+	iface->close_off_failed = false;
+
+	/* When powered on, raw_request proceeds past the closed-off guard. */
+	KUNIT_EXPECT_EQ(test,
+			dchid_raw_request(hdev, 1, buf, sizeof(buf),
+					  HID_FEATURE_REPORT, 0xff),
+			-EIO);
+}
+
+static void dchid_close_skips_non_kiwi_and_sleep_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct gpio_desc *fake_afe_reset = (struct gpio_desc *)0x1;
+	struct gpio_desc *fake_own_reset = (struct gpio_desc *)0x2;
+	static u8 image[] = { 0x10 };
+	struct hid_device *hdev;
+
+	hdev = kunit_kzalloc(test, sizeof(*hdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdev);
+	hdev->driver_data = iface;
+
+	memset(&dchid_pm2_stub, 0, sizeof(dchid_pm2_stub));
+	kunit_activate_static_stub(test, dchid_pm2_set_power,
+				   dchid_stub_pm2_set_power);
+
+	iface->dchid->afe_reset = fake_afe_reset;
+	iface->power_method = DCHID_POWER_METHOD_2;
+	iface->firmware_managed_reset = false;
+	iface->fw_data = image;
+	iface->fw_size = sizeof(image);
+	INIT_WORK(&iface->restart_work, dchid_restart_work);
+	init_completion(&iface->ready);
+	complete_all(&iface->ready);
+
+	/* Trackpad on shared AFE reset must stay powered on close. */
+	iface->reset = fake_afe_reset;
+	iface->open = true;
+	dchid_close(hdev);
+	KUNIT_EXPECT_FALSE(test, iface->open);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->ready));
+	KUNIT_EXPECT_EQ(test, dchid_pm2_stub.calls, 0U);
+
+	/* Kiwi during teardown (stopping) must not touch the transport. */
+	iface->reset = fake_own_reset;
+	iface->dchid->stopping = true;
+	iface->open = true;
+	dchid_close(hdev);
+	KUNIT_EXPECT_FALSE(test, iface->open);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->ready));
+	KUNIT_EXPECT_EQ(test, dchid_pm2_stub.calls, 0U);
+	iface->dchid->stopping = false;
+
+	/* Kiwi while suspended clears off_for_sleep without issuing MTP I/O. */
+	iface->dchid->suspended = true;
+	iface->off_for_sleep = true;
+	iface->open = true;
+	dchid_close(hdev);
+	KUNIT_EXPECT_FALSE(test, iface->open);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_TRUE(test, iface->off_when_closed);
+	KUNIT_EXPECT_EQ(test, dchid_pm2_stub.calls, 0U);
+	iface->dchid->suspended = false;
+
+	/* Kiwi still off_for_sleep before wake restart clears off_for_sleep only. */
+	reinit_completion(&iface->ready);
+	iface->off_when_closed = false;
+	iface->off_for_sleep = true;
+	iface->open = true;
+	dchid_close(hdev);
+	KUNIT_EXPECT_FALSE(test, iface->open);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_TRUE(test, iface->off_when_closed);
+	KUNIT_EXPECT_FALSE(test, completion_done(&iface->ready));
+	KUNIT_EXPECT_EQ(test, dchid_pm2_stub.calls, 0U);
 }
 
 static void dchid_wait_ready_timeout_clears_starting_test(struct kunit *test)
@@ -905,6 +1321,12 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_firmware_kept_after_first_load_test),
 	KUNIT_CASE(dchid_restart_after_sleep_selection_test),
 	KUNIT_CASE(dchid_restart_work_skips_when_stopping_test),
+	KUNIT_CASE(dchid_restart_work_skips_when_closed_test),
+	KUNIT_CASE(dchid_close_powers_off_kiwi_test),
+	KUNIT_CASE(dchid_open_restart_work_race_test),
+	KUNIT_CASE(dchid_close_resume_race_test),
+	KUNIT_CASE(dchid_raw_request_when_closed_off_test),
+	KUNIT_CASE(dchid_close_skips_non_kiwi_and_sleep_test),
 	KUNIT_CASE(dchid_wait_ready_timeout_clears_starting_test),
 	KUNIT_CASE(dchid_stm_id_error_test),
 	KUNIT_CASE(dchid_report_ts_wake_test),

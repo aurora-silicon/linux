@@ -174,9 +174,12 @@ struct completion { bool done; };
 static void reinit_completion(struct completion *c) { c->done = false; }
 static bool completion_done(struct completion *c) { return c->done; }
 #define DCHID_POWER_STATE_OFF 0
+static void mutex_lock(int *m) { assert(!*m); *m = 1; }
+static void mutex_unlock(int *m) { assert(*m); *m = 0; }
 struct dchid_iface { struct hid_device *hid; const char *name; void *wq;
+    int power_lock;
     struct work_struct restart_work; struct completion ready; bool off_for_sleep;
-    bool own_lines_fw; unsigned power_offs; int power_off_error; };
+    bool sleep_off_failed; bool own_lines_fw; unsigned power_offs; int power_off_error; };
 struct device;
 struct dockchannel_hid { struct dchid_iface *ifaces[MAX_INTERFACES]; bool suspended, host_asleep, use_rx_ring, ring_resync, ring_resynced;
     struct device *dev; };
