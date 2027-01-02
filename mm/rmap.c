@@ -2226,10 +2226,23 @@ static int rmap_try_share_anon_pte(struct folio *folio, struct page *page,
 	 * clearing any PageAnonExclusive bit so a pinned backoff leaves every
 	 * bit intact, mirroring __folio_try_share_anon_rmap().
 	 */
-	if (!folio_is_device_private(folio) && folio_maybe_dma_pinned(folio))
+	nr = mm_pte_native_pages(vma->vm_mm);
+	if (unlikely(folio_is_device_private(folio))) {
+		for (i = 0; i < nr; i++) {
+			if (PageAnonExclusive(page + i))
+				ClearPageAnonExclusive(page + i);
+		}
+		return 0;
+	}
+
+	if (IS_ENABLED(CONFIG_HAVE_GUP_FAST)) {
+		/* Paired with the memory barrier in try_grab_folio(). */
+		smp_mb();
+	}
+
+	if (unlikely(folio_maybe_dma_pinned(folio)))
 		return -EBUSY;
 
-	nr = mm_pte_native_pages(vma->vm_mm);
 	for (i = 0; i < nr; i++) {
 		if (PageAnonExclusive(page + i))
 			ClearPageAnonExclusive(page + i);
@@ -2563,12 +2576,6 @@ void try_to_unmap(struct folio *folio, enum ttu_flags flags)
 		rmap_walk(folio, &rwc);
 }
 
-/*
- * @arg: enum ttu_flags will be passed to this argument.
- *
- * If TTU_SPLIT_HUGE_PMD is specified any PMD mappings will be split into PTEs
- * containing migration entries.
- */
 static struct page *rmap_find_hwpoison_page(struct folio *folio,
 					    struct page *subpage,
 					    struct mm_struct *mm)
@@ -2586,6 +2593,12 @@ static struct page *rmap_find_hwpoison_page(struct folio *folio,
 	return NULL;
 }
 
+/*
+ * @arg: enum ttu_flags will be passed to this argument.
+ *
+ * If TTU_SPLIT_HUGE_PMD is specified any PMD mappings will be split into PTEs
+ * containing migration entries.
+ */
 static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 		     struct rmap_walk_range rmap, void *arg)
 {
