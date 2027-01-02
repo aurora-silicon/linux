@@ -75,6 +75,8 @@ struct apple_dcp_typec_port {
 	struct delayed_work dpms_off_unplug_wq;
 	/* the wait for a pipeline was logged since the port entered DP mode */
 	bool busy_noted;
+	/* moved for DSC: not again before DSC is seen to be offered, or the cable leaves */
+	bool dsc_moved;
 	/* the wait for the DRM device's registration was logged */
 	bool drm_wait_noted;
 	/* dcp_typec_rebalance_locked()'s plan for the port's two streams */
@@ -182,6 +184,9 @@ void dcp_typec_route_waiting(void);
 struct apple_dcp_typec_route *dcp_typec_rebalance_locked(struct apple_dcp_typec_port *arriving,
 							 unsigned int dpin);
 void dcp_typec_pipeline_freed(void);
+void dcp_typec_dsc_work(struct work_struct *work);
+bool dcp_display_lacks_dsc(struct apple_dcp *dcp);
+bool dcp_typec_dsc_move_locked(struct apple_dcp *hyb);
 bool dcp_t8142_ext(struct apple_dcp *dcp);
 int dcp_typec_route_prepare(struct typec_mux_dev *mux,
 			    struct typec_mux_state *state);

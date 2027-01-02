@@ -990,6 +990,8 @@ struct apple_dcp {
 	/* The display on this pipeline runs a mode within one pipe. */
 	bool typec_narrow;
 	struct delayed_work hybrid_wq;
+	/* moves a Type-C display its pipeline does not compress to one that does */
+	struct work_struct typec_dsc_wq;
 	struct dcp_peer_tiling peer_tiling;
 	bool peer_unbinding;
 	/*

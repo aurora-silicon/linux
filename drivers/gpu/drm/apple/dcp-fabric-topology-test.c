@@ -6,6 +6,8 @@
 #include <kunit/of.h>
 #include <kunit/platform_device.h>
 #include <kunit/test.h>
+#include <drm/display/drm_dp_helper.h>
+#include "dcp-dp-link.h"
 
 OF_OVERLAY_DECLARE(dcp_route_supplier_test);
 
@@ -1267,6 +1269,394 @@ static void topology_dpms_off_dark_wake_parked_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_paused);
 }
 
+struct topology_dsc {
+	struct dcp_topology_test *t;
+	struct dcp_display_mode mode;
+	struct apple_dcp_typec_route *no_activate;
+	struct apple_dcp_typec_route *no_deactivate;
+	struct platform_device *no_disconnect;
+	unsigned int failures;
+	unsigned int disconnects;
+	u8 dsc_support;
+	bool hdmi_arrives;
+};
+
+static bool topology_crtcs_not_fixed(void)
+{
+	return false;
+}
+
+static int topology_dsc_disconnect(struct platform_device *pdev, u32 port)
+{
+	struct topology_dsc *ctx = kunit_get_current_test()->priv;
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	ctx->disconnects++;
+	/* As the real one: reported gone before the firmware is asked. */
+	WRITE_ONCE(dcp->typec_cable_connected, false);
+	WRITE_ONCE(dcp->connector->connected, false);
+	if (pdev == ctx->no_disconnect && ctx->failures) {
+		ctx->failures--;
+		return -EIO;
+	}
+	dcp->dptxport[0].connected = false;
+	return 0;
+}
+
+static int topology_dsc_release(struct apple_dcp *dcp, u32 port)
+{
+	dcp->dptxport[port].connected = false;
+	return 0;
+}
+
+/* As the real one: a port that is still connected is skipped. */
+static int topology_dsc_connect(struct platform_device *pdev, u32 port)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	if (dcp->dptxport[port].connected)
+		return 0;
+	dcp->dptxport[port].connected = true;
+	WRITE_ONCE(dcp->connector->connected, true);
+	return 0;
+}
+
+static int topology_dsc_dpcd_read(struct apple_dcp *dcp, u32 addr, void *buf, size_t len)
+{
+	struct topology_dsc *ctx = kunit_get_current_test()->priv;
+
+	if (addr != DP_DSC_SUPPORT || len != 1)
+		return -EINVAL;
+	*(u8 *)buf = ctx->dsc_support;
+	return 0;
+}
+
+static int topology_dsc_activate(struct apple_dcp_typec_route *route, struct mux_control *xbar)
+{
+	struct topology_dsc *ctx = kunit_get_current_test()->priv;
+
+	if (route == ctx->no_activate && ctx->failures) {
+		ctx->failures--;
+		return -EIO;
+	}
+	if (route->dcp->active_typec_route)
+		return -EBUSY;
+	route->selected = true;
+	route->dcp->active_typec_route = route;
+	return 0;
+}
+
+static int topology_dsc_deactivate(struct apple_dcp_typec_route *route)
+{
+	struct topology_dsc *ctx = kunit_get_current_test()->priv;
+
+	if (route == ctx->no_deactivate && ctx->failures) {
+		ctx->failures--;
+		return -EIO;
+	}
+	route->selected = false;
+	route->dcp->active_typec_route = NULL;
+	if (ctx->hdmi_arrives)
+		ctx->t->dcp[0].hdmi_presence.state = DCP_FABRIC_PRESENT;
+	return 0;
+}
+
+static void topology_dsc_unlist(void *data)
+{
+	struct topology_dsc *ctx = data;
+
+	cancel_work_sync(&ctx->t->dcp[0].typec_dsc_wq);
+	guard(mutex)(&dcp_typec_fabric_lock);
+	for (unsigned int p = 0; p < 2; p++)
+		list_del(&ctx->t->port[p].link);
+}
+
+/* Port 0's display on the hybrid dcp[0], port 1's on the Type-C-only dcp[1]. */
+static struct topology_dsc *topology_dsc_init(struct kunit *test)
+{
+	struct dcp_topology_test *t = topology_init(test);
+	struct topology_dsc *ctx;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->t = t;
+	test->priv = ctx;
+	kunit_activate_static_stub(test, dcp_typec_fixed_crtcs, topology_crtcs_not_fixed);
+	kunit_activate_static_stub(test, dcp_dptx_disconnect_oob, topology_dsc_disconnect);
+	kunit_activate_static_stub(test, dcp_dptx_connect_oob, topology_dsc_connect);
+	kunit_activate_static_stub(test, dcp_dptx_disconnect, topology_dsc_release);
+	kunit_activate_static_stub(test, dcp_typec_route_activate, topology_dsc_activate);
+	kunit_activate_static_stub(test, dcp_typec_route_deactivate, topology_dsc_deactivate);
+	kunit_activate_static_stub(test, dcp_dpcd_read, topology_dsc_dpcd_read);
+	kunit_activate_static_stub(test, dcp_typec_awaits_drm, topology_dpms_not_awaiting_drm);
+
+	t->dcp[0].fixed_phy = kunit_kzalloc(test, sizeof(*t->dcp[0].fixed_phy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t->dcp[0].fixed_phy);
+	/* Only its presence counts: the pipeline is not active. */
+	t->dcp[0].hdmi_hpd = (struct gpio_desc *)t->dcp[0].fixed_phy;
+	t->dcp[0].nr_typec_routes = 2;
+	for (unsigned int i = 0; i < 2; i++) {
+		raw_spin_lock_init(&t->dcp[i].hdmi_presence_lock);
+		t->dcp[i].hdmi_presence.state = DCP_FABRIC_ABSENT;
+		t->dcp[i].fw_compat = DCP_FIRMWARE_V_27_0;
+		t->dcp[i].typec_work_enabled = true;
+		t->dcp[i].modes = &ctx->mode;
+		t->dcp[i].nr_modes = 1;
+		t->dcp[i].modes_admitted = true;
+	}
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		for (unsigned int p = 0; p < 2; p++) {
+			struct apple_dcp_typec_port *port = &t->port[p];
+
+			port->owner = &t->route[p][p];
+			port->owner->selected = true;
+			t->dcp[p].active_typec_route = port->owner;
+			port->dp_wanted = true;
+			port->dp_hpd = true;
+			port->hpd = true;
+			t->dcp[p].typec_cable_connected = true;
+			t->dcp[p].dptxport[0].connected = true;
+			t->dcp[p].connector = &t->connector[p][p];
+			t->dcp[p].typec_connector = &t->connector[p][p];
+			t->connector[p][p].connected = true;
+			INIT_WORK(&t->dcp[p].typec_dsc_wq, topology_noop);
+			list_add_tail(&port->link, &dcp_typec_ports);
+		}
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, topology_dsc_unlist, ctx), 0);
+	return ctx;
+}
+
+static void topology_dsc_expect(struct kunit *test, struct topology_dsc *ctx, bool exchanged)
+{
+	struct dcp_topology_test *t = ctx->t;
+
+	for (unsigned int p = 0; p < 2; p++) {
+		struct apple_dcp_typec_route *route = &t->route[p][p ^ exchanged];
+
+		KUNIT_EXPECT_PTR_EQ(test, t->port[p].owner, route);
+		KUNIT_EXPECT_PTR_EQ(test, route->dcp->active_typec_route, route);
+		KUNIT_EXPECT_TRUE(test, t->port[p].hpd);
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(route->dcp->typec_cable_connected));
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(route->dcp->connector->connected));
+	}
+}
+
+static void topology_dsc_exchange_test(struct kunit *test)
+{
+	struct topology_dsc *ctx = topology_dsc_init(test);
+	struct apple_dcp *hyb = &ctx->t->dcp[0];
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	KUNIT_EXPECT_TRUE(test, dcp_typec_dsc_move_locked(hyb));
+	topology_dsc_expect(test, ctx, true);
+	/* Not again while both stay plugged in. */
+	ctx->disconnects = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_typec_dsc_move_locked(hyb));
+	KUNIT_EXPECT_EQ(test, ctx->disconnects, 0U);
+}
+
+static void topology_dsc_free_pipeline_test(struct kunit *test)
+{
+	struct topology_dsc *ctx = topology_dsc_init(test);
+	struct dcp_topology_test *t = ctx->t;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	t->port[1].owner = NULL;
+	t->port[1].dp_wanted = false;
+	t->port[1].dp_hpd = false;
+	t->dcp[1].active_typec_route = NULL;
+	KUNIT_EXPECT_TRUE(test, dcp_typec_dsc_move_locked(&t->dcp[0]));
+	KUNIT_EXPECT_PTR_EQ(test, t->port[0].owner, &t->route[0][1]);
+	KUNIT_EXPECT_NULL(test, t->dcp[0].active_typec_route);
+}
+
+/* Whichever step fails once, both displays are back where they were. */
+static void topology_dsc_rollback_test(struct kunit *test)
+{
+	for (unsigned int step = 0; step < 6; step++) {
+		struct topology_dsc *ctx = topology_dsc_init(test);
+		struct dcp_topology_test *t = ctx->t;
+
+		if (step < 2)
+			ctx->no_deactivate = &t->route[step][step];
+		else if (step < 4)
+			ctx->no_activate = &t->route[step - 2][3 - step];
+		else
+			ctx->no_disconnect = t->pdev[step - 4];
+		ctx->failures = 1;
+		scoped_guard(mutex, &dcp_typec_fabric_lock)
+			KUNIT_EXPECT_TRUE(test, dcp_typec_dsc_move_locked(&t->dcp[0]));
+		KUNIT_EXPECT_EQ(test, ctx->failures, 0U);
+		topology_dsc_expect(test, ctx, false);
+		KUNIT_EXPECT_TRUE(test, t->port[0].dsc_moved);
+		kunit_release_action(test, topology_dsc_unlist, ctx);
+	}
+}
+
+/* A route that stays broken costs no display its picture. */
+static void topology_dsc_broken_route_test(struct kunit *test)
+{
+	struct topology_dsc *ctx = topology_dsc_init(test);
+	struct dcp_topology_test *t = ctx->t;
+
+	ctx->no_activate = &t->route[0][1];
+	ctx->failures = UINT_MAX;
+	guard(mutex)(&dcp_typec_fabric_lock);
+	KUNIT_EXPECT_TRUE(test, dcp_typec_dsc_move_locked(&t->dcp[0]));
+	topology_dsc_expect(test, ctx, false);
+}
+
+static void topology_dsc_left_alone_test(struct kunit *test)
+{
+	struct topology_dsc *ctx = topology_dsc_init(test);
+	struct dcp_topology_test *t = ctx->t;
+	struct apple_dcp *hyb = &t->dcp[0];
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	/* The other display uses DSC, or is not described yet. */
+	ctx->mode.nr_colors = 1;
+	ctx->mode.colors[0].flags = DCP_COLOR_FLAG_DSC;
+	KUNIT_EXPECT_FALSE(test, dcp_typec_dsc_move_locked(hyb));
+	ctx->mode.nr_colors = 0;
+	t->dcp[1].modes_admitted = false;
+	KUNIT_EXPECT_FALSE(test, dcp_typec_dsc_move_locked(hyb));
+	t->dcp[1].modes_admitted = true;
+	/* Its unplug is held back while its CRTC is off. */
+	t->port[1].dp_hpd = false;
+	t->port[1].dpms_off_unplug_held = true;
+	KUNIT_EXPECT_FALSE(test, dcp_typec_dsc_move_locked(hyb));
+	t->port[1].dp_hpd = true;
+	t->port[1].dpms_off_unplug_held = false;
+	/* A pair, a stopped pipeline, and a route for tunnels only. */
+	WRITE_ONCE(t->dcp[1].peer_owner, hyb);
+	KUNIT_EXPECT_FALSE(test, dcp_typec_dsc_move_locked(hyb));
+	WRITE_ONCE(t->dcp[1].peer_owner, NULL);
+	WRITE_ONCE(t->dcp[1].quiescing, true);
+	KUNIT_EXPECT_FALSE(test, dcp_typec_dsc_move_locked(hyb));
+	WRITE_ONCE(t->dcp[1].quiescing, false);
+	/* One whose driver is being unbound. */
+	WRITE_ONCE(t->dcp[1].typec_work_enabled, false);
+	KUNIT_EXPECT_FALSE(test, dcp_typec_dsc_move_locked(hyb));
+	WRITE_ONCE(t->dcp[1].typec_work_enabled, true);
+	t->route[1][0].core.tunnel_only = true;
+	KUNIT_EXPECT_FALSE(test, dcp_typec_dsc_move_locked(hyb));
+	t->route[1][0].core.tunnel_only = false;
+	/* An HDMI display has just left the hybrid and may come back. */
+	t->dcp[0].hdmi_presence.state = DCP_FABRIC_SETTLING;
+	KUNIT_EXPECT_FALSE(test, dcp_typec_dsc_move_locked(hyb));
+	t->dcp[0].hdmi_presence.state = DCP_FABRIC_ABSENT;
+	KUNIT_EXPECT_EQ(test, ctx->disconnects, 0U);
+	KUNIT_EXPECT_FALSE(test, t->port[0].dsc_moved);
+	topology_dsc_expect(test, ctx, false);
+}
+
+/* The displays of a move that brought no DSC stay, those of one that did may move again. */
+static void topology_dsc_once_test(struct kunit *test)
+{
+	struct topology_dsc *ctx = topology_dsc_init(test);
+	struct dcp_topology_test *t = ctx->t;
+	bool moved;
+
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		moved = dcp_typec_dsc_move_locked(&t->dcp[0]);
+	KUNIT_ASSERT_TRUE(test, moved);
+	dcp_typec_dsc_work(&t->dcp[1].typec_dsc_wq);
+	KUNIT_EXPECT_TRUE(test, t->port[0].dsc_moved);
+	KUNIT_EXPECT_TRUE(test, t->port[1].dsc_moved);
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		KUNIT_EXPECT_FALSE(test, dcp_typec_dsc_move_locked(&t->dcp[0]));
+
+	ctx->mode.nr_colors = 1;
+	ctx->mode.colors[0].flags = DCP_COLOR_FLAG_DSC;
+	dcp_typec_dsc_work(&t->dcp[1].typec_dsc_wq);
+	KUNIT_EXPECT_FALSE(test, t->port[0].dsc_moved);
+	KUNIT_EXPECT_FALSE(test, t->port[1].dsc_moved);
+	flush_work(&t->dcp[0].typec_dsc_wq);
+	topology_dsc_expect(test, ctx, true);
+}
+
+/* HDMI takes the hybrid halfway: the display that was not on it is back. */
+static void topology_dsc_hdmi_arrives_test(struct kunit *test)
+{
+	struct topology_dsc *ctx = topology_dsc_init(test);
+	struct dcp_topology_test *t = ctx->t;
+
+	ctx->hdmi_arrives = true;
+	guard(mutex)(&dcp_typec_fabric_lock);
+	KUNIT_EXPECT_TRUE(test, dcp_typec_dsc_move_locked(&t->dcp[0]));
+	KUNIT_EXPECT_NULL(test, t->port[0].owner);
+	KUNIT_EXPECT_PTR_EQ(test, t->port[1].owner, &t->route[1][1]);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(t->dcp[1].connector->connected));
+}
+
+/* A pulled cable ends in SAFE without an HPD low: what is plugged in next may move. */
+static void topology_dsc_unplug_test(struct kunit *test)
+{
+	struct topology_dsc *ctx = topology_dsc_init(test);
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+	struct typec_mux_state safe = { .mode = TYPEC_STATE_SAFE };
+	struct typec_mux_desc desc = {
+		.name = dev_name(&ctx->t->pdev[0]->dev),
+		.set = dcp_typec_route_set,
+		.drvdata = &ctx->t->route[0][0],
+	};
+	struct typec_mux_dev *mux = typec_mux_register(&ctx->t->pdev[0]->dev, &desc);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mux);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, topology_dpms_mux_cleanup, mux), 0);
+	port->dsc_moved = true;
+	port->safe_pending = true;
+	KUNIT_EXPECT_EQ(test, dcp_typec_route_set(mux, &safe), 0);
+	dcp_typec_route_commit(mux, &safe);
+	KUNIT_EXPECT_NULL(test, port->owner);
+	KUNIT_EXPECT_FALSE(test, port->dsc_moved);
+}
+
+static void topology_dsc_mode(struct dcp_display_mode *mode, int clock, u8 depth, u8 flags)
+{
+	mode->mode.clock = clock;
+	mode->nr_colors = 1;
+	mode->colors[0] = (struct dcp_color_entry){
+		.eotf = DCP_EOTF_SDR_GAMMA,
+		.format = DCP_COLOR_FORMAT_RGB,
+		.depth = depth,
+		.flags = flags,
+	};
+}
+
+static void topology_dsc_lacks_test(struct kunit *test)
+{
+	struct topology_dsc *ctx = topology_dsc_init(test);
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	struct dcp_display_mode *modes;
+
+	modes = kunit_kcalloc(test, 3, sizeof(*modes), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, modes);
+	dcp->modes = modes;
+	dcp->nr_modes = 3;
+	ctx->dsc_support = DP_DSC_DECOMPRESSION_IS_SUPPORTED;
+
+	/* The fastest timing has less depth than a slower one. */
+	topology_dsc_mode(&modes[0], 25175, 8, 0);
+	topology_dsc_mode(&modes[1], 594000, 10, 0);
+	topology_dsc_mode(&modes[2], 1188000, 8, 0);
+	KUNIT_EXPECT_TRUE(test, dcp_display_lacks_dsc(dcp));
+	/* The display cannot decompress. */
+	ctx->dsc_support = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_display_lacks_dsc(dcp));
+	ctx->dsc_support = DP_DSC_DECOMPRESSION_IS_SUPPORTED;
+	/* Only a slow timing has less depth. */
+	topology_dsc_mode(&modes[2], 1188000, 10, 0);
+	KUNIT_EXPECT_FALSE(test, dcp_display_lacks_dsc(dcp));
+	/* The pipeline offers DSC. */
+	topology_dsc_mode(&modes[1], 594000, 10, DCP_COLOR_FLAG_DSC);
+	topology_dsc_mode(&modes[2], 1188000, 8, 0);
+	KUNIT_EXPECT_FALSE(test, dcp_display_lacks_dsc(dcp));
+	dcp->modes = &ctx->mode;
+	dcp->nr_modes = 1;
+}
+
 static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_pipeline_identity_test),
 	KUNIT_CASE(topology_adopt_release_test),
@@ -1285,6 +1675,15 @@ static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_dpms_poweron_during_grace_test),
 	KUNIT_CASE(topology_dpms_off_suspend_resume_test),
 	KUNIT_CASE(topology_dpms_off_dark_wake_parked_test),
+	KUNIT_CASE(topology_dsc_exchange_test),
+	KUNIT_CASE(topology_dsc_free_pipeline_test),
+	KUNIT_CASE(topology_dsc_rollback_test),
+	KUNIT_CASE(topology_dsc_broken_route_test),
+	KUNIT_CASE(topology_dsc_left_alone_test),
+	KUNIT_CASE(topology_dsc_once_test),
+	KUNIT_CASE(topology_dsc_hdmi_arrives_test),
+	KUNIT_CASE(topology_dsc_unplug_test),
+	KUNIT_CASE(topology_dsc_lacks_test),
 	{}
 };
 

@@ -105,6 +105,7 @@ void dcp_typec_pipeline_changed(struct apple_dcp *dcp);
 void dcp_typec_handback_done(struct apple_dcp *dcp);
 bool dcp_typec_compositor(struct apple_dcp *dcp);
 bool dcp_typec_follows_crtc(struct apple_dcp *dcp);
+void dcp_typec_display_described(struct apple_dcp *dcp);
 bool dcp_typec_follow_holder_off(struct drm_atomic_commit *state, struct drm_crtc *crtc,
 				 struct apple_connector *connector, struct apple_dcp *back);
 int dcp_typec_follow_check(struct apple_dcp *dcp, struct drm_crtc *crtc,

@@ -692,6 +692,7 @@ int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 	bool ended_attachment;
 	int ret = 0;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_typec_route_deactivate, route);
 	if (route->port && route->port->dpms_off_unplug_held &&
 	    route->port->owner == route) {
 		route->port->dpms_off_unplug_held = false;
@@ -898,12 +899,14 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	mutex_init(&dcp->hdmi_converter_lock);
 	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, dcp_hdmi_converter_off_work);
 	INIT_DELAYED_WORK(&dcp->hybrid_wq, dcp_hybrid_work);
+	INIT_WORK(&dcp->typec_dsc_wq, dcp_typec_dsc_work);
 	INIT_DELAYED_WORK(&dcp->peer_recall_wq, dcp_peer_recall_work);
 	disable_delayed_work(&dcp->hdmi_settle_wq);
 	disable_delayed_work(&dcp->hdmi_recheck_wq);
 	disable_work(&dcp->hdmi_reclaim_wq);
 	disable_delayed_work(&dcp->hdmi_converter_off_wq);
 	disable_delayed_work(&dcp->hybrid_wq);
+	disable_work(&dcp->typec_dsc_wq);
 	disable_delayed_work(&dcp->peer_recall_wq);
 }
 

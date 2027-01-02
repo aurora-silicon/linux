@@ -5411,6 +5411,8 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 	/* RX lifetime is drained before connector cleanup; work rechecks ownership. */
 	if (ready)
 		dcp_queue_hotplug(ready);
+	if (!ret && nr_modes)
+		dcp_typec_display_described(dcp);
 	return ret;
 }
 
