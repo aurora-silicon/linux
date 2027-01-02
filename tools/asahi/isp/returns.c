@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* BUFFER FIXTURE */
-enum vb2_buffer_state { VB2_BUF_STATE_ERROR, VB2_BUF_STATE_DONE };
 #define V4L2_FIELD_NONE 0
 
 static bool allocation_failure, change_after_copy;
@@ -87,6 +86,8 @@ int main(void)
 
 		INIT_LIST_HEAD(&isp.bufs_pending);
 		INIT_LIST_HEAD(&isp.bufs_submitted);
+		INIT_LIST_HEAD(&isp.bufs_returned);
+		INIT_LIST_HEAD(&isp.bufs_held);
 		memset(memory, 0, sizeof(memory));
 		isp.ipc_error = 0;
 		isp.sequence = 0;
@@ -221,6 +222,8 @@ int main(void)
 			}
 		}
 		expected_state = test == 18 ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE;
+		/* Only a running stream completes a frame right away. */
+		isp.state = 1UL << ISP_STATE_STREAMING;
 		bl->num_buffers = count;
 		CHECK((ipc_bt_handle(&isp, &chan) == 0) == valid);
 		if (valid && count) {

@@ -161,6 +161,9 @@ def main():
     if 'isp_stream_set_running(isp)' in bodies.get('apple_isp_start_streaming', ''):
         bodies = {'isp_stream_set_running': function(
             (DRIVER / 'isp-v4l2.c').read_text(), 'isp_stream_set_running'), **bodies}
+    if 'isp_complete_buffers(isp, ' in bodies.get('isp_stream_set_running', ''):
+        bodies = {'isp_complete_buffers': function(
+            (DRIVER / 'isp-v4l2.c').read_text(), 'isp_complete_buffers'), **bodies}
     if 'apple_isp_indicator_end(isp);' in bodies.get('apple_isp_stop_capture', ''):
         end_indicator = function((DRIVER / 'isp-cam.c').read_text(), 'apple_isp_indicator_end')
         bodies = {'apple_isp_indicator_end': end_indicator, **bodies}
