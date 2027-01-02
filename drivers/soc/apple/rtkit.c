@@ -2338,11 +2338,19 @@ int apple_rtkit_readopt(struct apple_rtkit *rtk)
 		return -EINVAL;
 
 	apple_mbox_hold_rx(rtk->mbox);
-	/* Acknowledgments still queued belong to the instance that is gone. */
+	/*
+	 * Acknowledgments and OSLOG echoes still queued belong to the instance
+	 * that is gone. Clear oslog_owed before flushing rtk->wq so any queued
+	 * OSLOG work skips echoing the dead session's counter into the
+	 * readopted firmware, then reset both fields after the flush.
+	 */
+	WRITE_ONCE(rtk->oslog_owed, 0);
 	if (cancel_work_sync(&rtk->sync_ack_work))
 		apple_rtkit_saved_job_done(rtk);
 	flush_workqueue(rtk->wq);
 	kfifo_reset(&rtk->sync_ack_fifo);
+	WRITE_ONCE(rtk->oslog_owed, 0);
+	WRITE_ONCE(rtk->v27_rx_failed, false);
 
 	reinit_completion(&rtk->iop_pwr_ack_completion);
 	reinit_completion(&rtk->ap_pwr_ack_completion);
@@ -3045,6 +3053,8 @@ static int apple_rtkit_prepare_restart(struct apple_rtkit *rtk, bool full_handsh
 	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_OFF;
 	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_OFF;
 	kfifo_reset(&rtk->sync_ack_fifo);
+	WRITE_ONCE(rtk->oslog_owed, 0);
+	WRITE_ONCE(rtk->v27_rx_failed, false);
 
 	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
 	WRITE_ONCE(rtk->shutting_down, false);
@@ -3151,8 +3161,10 @@ static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers
 	if (!keep_started)
 		rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_OFF;
 
-	/* Acknowledgements still queued belong to the old firmware session. */
+	/* Acknowledgements and OSLOG state still queued belong to the old firmware session. */
 	kfifo_reset(&rtk->sync_ack_fifo);
+	WRITE_ONCE(rtk->oslog_owed, 0);
+	WRITE_ONCE(rtk->v27_rx_failed, false);
 
 	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
 	WRITE_ONCE(rtk->shutting_down, false);

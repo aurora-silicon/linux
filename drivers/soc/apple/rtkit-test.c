@@ -2992,6 +2992,172 @@ static void rtk_test_saved_idle_timeout(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, rtk->m5_saved.ap_pending);
 }
 
+/*
+ * A pending OSLOG counter stranded when rx_work is flushed under shutting_down
+ * (plus any v27_rx_failed latch from the old session) must be cleared by
+ * apple_rtkit_reset_session() so the next session neither emits a stale echo
+ * on polled sleep nor drops new OSLOG echoes on replay.
+ */
+static void rtk_test_reset_session_clears_oslog_owed(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 old_oslog = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 0x21;
+	u64 new_oslog = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 0x22;
+	struct apple_mbox_msg new_msg = {
+		.msg0 = new_oslog,
+		.msg1 = APPLE_RTKIT_EP_OSLOG,
+	};
+
+	rtk_test_polled_setup(test, -1);
+	rtk->oslog_echo = true;
+	WRITE_ONCE(rtk->oslog_owed, old_oslog);
+	WRITE_ONCE(rtk->v27_rx_failed, true);
+
+	apple_rtkit_reset_session(rtk, false, false);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(rtk->oslog_owed), 0ULL);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(rtk->v27_rx_failed));
+	KUNIT_EXPECT_EQ(test, apple_rtkit_v27_rx_drained(rtk),
+			IS_ENABLED(CONFIG_APPLE_SOC_SLEEP));
+
+	/* Polled sleep in the new session must not echo the dead session's counter. */
+	rtk_test_polled_begin(rtk);
+	KUNIT_EXPECT_TRUE(test, kfifo_is_empty(&rtk->polled_echoes));
+
+	/* New session's OSLOG replay is accepted and echoed cleanly. */
+	set_bit(APPLE_RTKIT_EP_OSLOG, rtk->endpoints);
+	apple_rtkit_replay(rtk, new_msg, false);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, APPLE_RTKIT_EP_OSLOG, new_oslog);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(rtk->oslog_owed), 0ULL);
+}
+
+/*
+ * apple_rtkit_prepare_restart() (via apple_rtkit_warm_restart()) must also
+ * clear stale oslog_owed and v27_rx_failed while RX is quiesced.
+ */
+static void rtk_test_prepare_restart_clears_oslog_owed(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 old_oslog = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 0x31;
+
+	rtk_test_polled_setup(test, -1);
+	rtk->oslog_echo = true;
+	WRITE_ONCE(rtk->oslog_owed, old_oslog);
+	WRITE_ONCE(rtk->v27_rx_failed, true);
+
+	/* Have apple_mbox_start() return -ENODEV without touching hardware MMIO. */
+	ctx->mbox.removing = true;
+	KUNIT_EXPECT_EQ(test, apple_rtkit_warm_restart(rtk), -ENODEV);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(rtk->oslog_owed), 0ULL);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(rtk->v27_rx_failed));
+	KUNIT_EXPECT_EQ(test, apple_rtkit_v27_rx_drained(rtk),
+			IS_ENABLED(CONFIG_APPLE_SOC_SLEEP));
+
+	rtk_test_polled_begin(rtk);
+	KUNIT_EXPECT_TRUE(test, kfifo_is_empty(&rtk->polled_echoes));
+}
+
+struct rtk_test_wq_blocker {
+	struct work_struct work;
+	struct completion entered;
+	struct completion release;
+};
+
+static void rtk_test_wq_block_fn(struct work_struct *work)
+{
+	struct rtk_test_wq_blocker *b = container_of(work, struct rtk_test_wq_blocker, work);
+
+	complete(&b->entered);
+	wait_for_completion_timeout(&b->release, HZ * 5);
+}
+
+struct rtk_test_readopt_fixture {
+	struct rtk_test_wq_blocker blocker;
+	struct rtk_test_readopt_work rw;
+};
+
+static void rtk_test_readopt_cleanup(void *data)
+{
+	struct rtk_test_readopt_fixture *f = data;
+
+	complete_all(&f->blocker.release);
+	flush_work(&f->rw.work);
+	flush_work(&f->blocker.work);
+}
+
+/*
+ * apple_rtkit_readopt() must clear oslog_owed before flushing rtk->wq so a
+ * queued pre-hibernation OSLOG rx_work does not echo the dead firmware's
+ * counter into the readopted instance, and must clear v27_rx_failed.
+ */
+static void rtk_test_readopt_clears_oslog_owed(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	struct rtk_test_readopt_fixture *f;
+	u64 old_oslog = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 0x41;
+	u64 new_oslog = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 0x42;
+	struct apple_mbox_msg old_msg = {
+		.msg0 = old_oslog,
+		.msg1 = APPLE_RTKIT_EP_OSLOG,
+	};
+	struct apple_mbox_msg new_msg = {
+		.msg0 = new_oslog,
+		.msg1 = APPLE_RTKIT_EP_OSLOG,
+	};
+	unsigned long deadline;
+
+	rtk_test_polled_setup(test, -1);
+	ctx->mbox.irq_recv_not_empty = -1;
+	rtk->oslog_echo = true;
+	set_bit(APPLE_RTKIT_EP_OSLOG, rtk->endpoints);
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	INIT_WORK(&f->blocker.work, rtk_test_wq_block_fn);
+	init_completion(&f->blocker.entered);
+	init_completion(&f->blocker.release);
+	f->rw.rtk = rtk;
+	INIT_WORK(&f->rw.work, rtk_test_readopt_runner);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, rtk_test_readopt_cleanup, f), 0);
+
+	queue_work(rtk->wq, &f->blocker.work);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&f->blocker.entered, HZ * 5), 0UL);
+
+	/* Deliver an old-session OSLOG message that queues rx_work behind blocker. */
+	apple_rtkit_rx(&ctx->mbox, old_msg, rtk);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(rtk->oslog_owed), old_oslog);
+	WRITE_ONCE(rtk->v27_rx_failed, true);
+
+	queue_work(system_unbound_wq, &f->rw.work);
+
+	/* Wait until apple_rtkit_readopt() has cleared oslog_owed before unblocking rtk->wq. */
+	deadline = jiffies + HZ * 5;
+	while (READ_ONCE(rtk->oslog_owed) && time_before(jiffies, deadline))
+		usleep_range(1000, 2000);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(rtk->oslog_owed), 0ULL);
+
+	complete_all(&f->blocker.release);
+	flush_work(&f->rw.work);
+	flush_work(&f->blocker.work);
+
+	KUNIT_EXPECT_EQ(test, f->rw.ret, 0);
+	/* Queued dead-session OSLOG rx_work must not have echoed into readopted firmware. */
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(rtk->oslog_owed), 0ULL);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(rtk->v27_rx_failed));
+	KUNIT_EXPECT_EQ(test, apple_rtkit_v27_rx_drained(rtk),
+			IS_ENABLED(CONFIG_APPLE_SOC_SLEEP));
+
+	/* New session's OSLOG replay succeeds cleanly. */
+	apple_rtkit_replay(rtk, new_msg, false);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, APPLE_RTKIT_EP_OSLOG, new_oslog);
+}
+
 static void rtk_test_log_mark(struct rtk_test_ctx *ctx)
 {
 	kmsg_dump_rewind(&ctx->log);
@@ -3550,6 +3716,9 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_saved_idle_log_word),
 	KUNIT_CASE(rtk_test_saved_idle_event_log_word),
 	KUNIT_CASE(rtk_test_saved_idle_timeout),
+	KUNIT_CASE(rtk_test_reset_session_clears_oslog_owed),
+	KUNIT_CASE(rtk_test_prepare_restart_clears_oslog_owed),
+	KUNIT_CASE(rtk_test_readopt_clears_oslog_owed),
 	{}
 };
 
