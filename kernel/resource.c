@@ -1937,6 +1937,11 @@ bool iomem_is_exclusive(u64 addr)
 				     PAGE_SIZE);
 }
 
+bool iomem_strict_checks(void)
+{
+	return strict_iomem_checks != 0;
+}
+
 struct resource_entry *resource_list_create_entry(struct resource *res,
 						  size_t extra_size)
 {

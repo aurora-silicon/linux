@@ -6,8 +6,10 @@
  */
 
 #include <linux/io.h>
+#include <linux/ioport.h>
 #include <linux/memblock.h>
 #include <linux/mm.h>
+#include <linux/of.h>
 #include <linux/types.h>
 
 #include <asm/cpufeature.h>
@@ -57,14 +59,61 @@ int valid_phys_addr_range(phys_addr_t addr, size_t size)
 }
 
 /*
+ * Walk in address order. A small register bank can cover part of a page,
+ * but no page in the mapping may fall entirely between resources.
+ */
+static int devmem_cover_pages(struct resource *res, void *arg)
+{
+	unsigned long *next = arg;
+
+	if (PHYS_PFN(res->start) > *next)
+		return -EINVAL;
+	*next = PHYS_PFN(res->end) + 1;
+	return 0;
+}
+
+static bool devmem_pages_present(phys_addr_t start, size_t size)
+{
+	phys_addr_t last;
+	unsigned long next = PHYS_PFN(start);
+
+	if (!size)
+		return false;
+	last = start + size - 1;
+	if (walk_iomem_res_desc(IORES_DESC_NONE, IORESOURCE_MEM, start, last,
+				&next, devmem_cover_pages))
+		return false;
+	return next > PHYS_PFN(last);
+}
+
+/*
  * Do not allow /dev/mem mappings beyond the supported physical range.
  */
 int valid_mmap_phys_addr_range(unsigned long pfn, size_t size)
 {
 	const phys_addr_t limit = PHYS_MASK + 1;
 
-	return size <= limit && pfn <= (limit - size) >> PAGE_SHIFT;
+	if (size > limit || pfn > (limit - size) >> PAGE_SHIFT)
+		return 0;
+
+	/*
+	 * On Apple platforms a read from an undecoded address can raise
+	 * an uncontainable SError. Require an iomem resource on each page
+	 * before installing the mapping unless relaxed via iomem=relaxed.
+	 * The usual strict /dev/mem checks still exclude RAM and exclusive
+	 * resources.
+	 */
+	if (IS_ENABLED(CONFIG_ARCH_APPLE) && IS_ENABLED(CONFIG_STRICT_DEVMEM) &&
+	    iomem_strict_checks() &&
+	    of_machine_is_compatible("apple,arm-platform"))
+		return devmem_pages_present(PFN_PHYS(pfn), size);
+
+	return 1;
 }
+
+#if IS_ENABLED(CONFIG_ARM64_DEVMEM_KUNIT_TEST)
+#include "mmap_kunit.c"
+#endif
 
 static int __init adjust_protection_map(void)
 {
