@@ -515,6 +515,22 @@ mod suite {
         }
     }
 
+    #[test] fn test_sksm_watchdog_full_time_after_a_stop() {
+        const MS: u64 = 1_000_000;
+        let base = 60_000 * MS;
+        let mut head = fw::sksm_head_watch(base, None, 2000 * MS);
+        // Deferred at 4013 ms, its next check is due 24 ms after the other VM was stopped.
+        head.next_expiry = base + 6013 * MS;
+        let stop = base + 5989 * MS;
+        head.grant_full_time(stop, 2000);
+        eqs!(head.next_expiry => stop + 2000 * MS, head.origin => base,
+            fw::sksm_renewal(&mut head, 7989, 2000, false, false, None) => None);
+        head.grant_full_time(stop, 1);
+        eqs!(head.next_expiry => stop + 2000 * MS);
+        head.grant_full_time(stop, 10_000);
+        eqs!(head.next_expiry => stop + 10_000 * MS);
+    }
+
     /// Render-first timeout on a VM still collects every distinct in-flight compute context of
     /// that VM for immediate watchdog ContextKill, without touching idle or foreign slots.
     #[test] fn test_sksm_timeout_collect_kills() {
