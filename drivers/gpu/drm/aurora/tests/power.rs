@@ -1769,35 +1769,50 @@ mod suite {
         eqs!(det_ov.take_clpc_exec() => (900_000, false));
         eqs!(det_ov.take_clpc_exec() => (0, false));
 
-        // Out-of-order retirements (render [3.0, 3.3] ms before compute [0.5, 3.2] ms with
-        // end <= global_prev, and render [3.0, 3.3] ms before compute [0.5, 3.4] ms with
-        // end > global_prev && start < prev_start) must flag unmeasured_pass so the window
-        // falls back cleanly to wall time instead of under-counting execution time.
+        // Out-of-order retirements across QIDs that overlap the active covered run (QID 1 newer
+        // [3.0, 3.3] ms before QID 2 older [0.5, 3.2] ms with end <= global_prev, and QID 1
+        // [3.0, 3.3] ms before QID 2 [0.5, 3.4] ms with end > global_prev && start < prev_start)
+        // must NOT poison unmeasured_pass and must accumulate only the uncovered timeline union
+        // without double-counting overlapped intervals.
         let det_ooo_end = fw::FeedDetector::new_gated(HZ);
         det_ooo_end.note_pass(1, 3000 * US_TICKS, 3300 * US_TICKS, T0, true);
         det_ooo_end.note_pass(2, 500 * US_TICKS, 3200 * US_TICKS, T0 + 1, true);
         let (exec_end, unm_end) = det_ooo_end.take_clpc_exec();
-        assert!(unm_end);
+        eqs!(exec_end => 2_800_000, unm_end => false);
         let mut s_ooo_end = ClpcBusyShare::new();
         eqs!(s_ooo_end.on_publish(T0) => None);
         s_ooo_end.record_exec(exec_end, unm_end);
         eqs!(s_ooo_end.on_drain(T0 + 40_000_000) => None);
         eqs!(s_ooo_end.on_publish(T0 + 100_000_000) => None);
         eqs!(s_ooo_end.on_drain(T0 + 140_000_000) => None); // 80 ms / 200 ms = 400 permille wall
-        eqs!(s_ooo_end.on_service(T0 + WIN, false) => Some(A::Set(400)));
+        eqs!(s_ooo_end.on_service(T0 + WIN, false) => Some(A::Set(14)));
 
         let det_ooo_start = fw::FeedDetector::new_gated(HZ);
         det_ooo_start.note_pass(1, 3000 * US_TICKS, 3300 * US_TICKS, T0, true);
         det_ooo_start.note_pass(2, 500 * US_TICKS, 3400 * US_TICKS, T0 + 1, true);
         let (exec_start, unm_start) = det_ooo_start.take_clpc_exec();
-        assert!(unm_start);
+        eqs!(exec_start => 2_900_000, unm_start => false);
         let mut s_ooo_start = ClpcBusyShare::new();
         eqs!(s_ooo_start.on_publish(T0) => None);
         s_ooo_start.record_exec(exec_start, unm_start);
         eqs!(s_ooo_start.on_drain(T0 + 40_000_000) => None);
         eqs!(s_ooo_start.on_publish(T0 + 100_000_000) => None);
         eqs!(s_ooo_start.on_drain(T0 + 140_000_000) => None);
-        eqs!(s_ooo_start.on_service(T0 + WIN, false) => Some(A::Set(400)));
+        eqs!(s_ooo_start.on_service(T0 + WIN, false) => Some(A::Set(14)));
+
+        // Disjoint QID-order out-of-order retirement (QID 1 newer [2.0, 2.2] ms before disjoint
+        // QID 2 older [1.0, 1.2] ms) leaves an uncovered gap and must flag unmeasured_pass so
+        // CLPC falls back to wall time; subsequent exact overlap and end <= start edge cases
+        // stay measured and do not double-count.
+        let det_qid = fw::FeedDetector::new_gated(HZ);
+        det_qid.note_pass(1, 2000 * US_TICKS, 2200 * US_TICKS, T0, true); // +200 us
+        det_qid.note_pass(2, 1000 * US_TICKS, 1200 * US_TICKS, T0 + 1, true); // disjoint -> unm
+        eqs!(det_qid.take_clpc_exec() => (200_000, true));
+        det_qid.note_pass(1, 3000 * US_TICKS, 3200 * US_TICKS, T0 + 2, true); // +200 us
+        det_qid.note_pass(2, 3000 * US_TICKS, 3200 * US_TICKS, T0 + 3, true); // exact overlap
+        det_qid.note_pass(1, 4000 * US_TICKS, 4000 * US_TICKS, T0 + 4, true); // end == start
+        det_qid.note_pass(1, 4500 * US_TICKS, 4200 * US_TICKS, T0 + 5, true); // end < start
+        eqs!(det_qid.take_clpc_exec() => (200_000, false));
 
         // (b) StampSlot::retire_hardirq_with_feed flags measured=true with HW timestamps
         // and measured=false when HW timestamps are missing (synthetic, zero gpu_ts, or failed).
@@ -3328,5 +3343,243 @@ mod suite {
         let t_post = T0 + WIN + 10 * MS;
         eqs!(low.on_publish(t_post) => None);
         eqs!(low.steady_until() => Some(t_post + WIN));
+    }
+
+    #[test]
+    fn test_g17p_stamp_wait_and_ooo_exec_accounting() {
+        use fence::{FwTimes, COMMAND_TIMESTAMP_HZ as HZ, ENGINE_COMPUTE, ENGINE_RENDER};
+        use kernel::sync::Arc;
+        use power::{ClpcBusyAction, ClpcBusyShare};
+        const US: u64 = HZ / 1_000_000;
+
+        // (a) Replay G17P fw 27.2.0 ooo_start stamp-wait pattern at ~48.9% true GPU busy:
+        // each 10 ms frame runs 4890 us of real work (renders + dependent computes whose raw
+        // G17pCompute t[0] was stamped at frame kickoff before stamp waits resolved), followed by
+        // 5110 us idle. FeedDetector exec_ticks must reflect the true ~48.9% union instead of
+        // inflating or poisoning unmeasured_pass on repeated ooo_start retirements.
+        let det_mid = fw::FeedDetector::new_gated(HZ);
+        let mut t_us = 10_000u64;
+        for _ in 0..20u32 {
+            let now_ns = (t_us + 5_000) * 1_000;
+            det_mid.note_pass(1, t_us * US, (t_us + 1_500) * US, now_ns, true);
+            det_mid.note_pass(1, (t_us + 1_500) * US, (t_us + 3_000) * US, now_ns, true);
+            det_mid.note_pass(1, (t_us + 3_000) * US, (t_us + 4_500) * US, now_ns, true);
+            det_mid.note_pass(1, (t_us + 20) * US, (t_us + 4_890) * US, now_ns, true);
+            det_mid.note_pass(1, (t_us + 10) * US, (t_us + 2_900) * US, now_ns, true);
+            t_us += 10_000;
+        }
+        let (exec_ns, unm) = det_mid.take_clpc_exec();
+        eqs!(unm => false, exec_ns => 20 * 4_890_000);
+
+        // (b) StampSlot clamps G17pCompute and G17pRender start against waited producer end_ticks
+        // and same-slot covered high-water mark for fdinfo EngineTime, FeedDetector, and
+        // ComputeOwner EWMA, without turning same-tick completions unmeasured.
+        let usage = ok!(fence::EngineTime::new(false));
+        let rend_slot = stamp_slot!(32);
+        let comp_slot = stamp_slot!(33);
+        rend_slot.set_usage(Arc::clone(&usage));
+        comp_slot.set_usage(Arc::clone(&usage));
+        let det_slot = fw::FeedDetector::new_gated(HZ);
+        let owner = ok!(fence::ComputeOwner::new(2_000));
+
+        det_slot.note_pass(1, 1_000 * US, 2_000 * US, 2_000_000, true);
+        let r1_ticks = [5_000 * US, 5_600 * US];
+        let (f_r1, s_r1) = ok!(c4_slot_push(
+            &rend_slot,
+            false,
+            FwTimes::G17pRender(r1_ticks.as_ptr()),
+        ));
+        let mut c1_prep = ok!(comp_slot.prepare(true));
+        c1_prep.owner = Some(owner.clone());
+        let (f_c1, s_c1) = ok!(comp_slot.push_full(
+            &mut c1_prep,
+            None,
+            FwTimes::G17pCompute([2_200 * US, 5_700 * US]),
+        ));
+        comp_slot.set_producer(s_c1, &f_r1);
+
+        let r2_ticks = [5_100 * US, 6_000 * US];
+        let (_f_r2, s_r2) = ok!(c4_slot_push(
+            &rend_slot,
+            false,
+            FwTimes::G17pRender(r2_ticks.as_ptr()),
+        ));
+        rend_slot.set_producer(s_r2, &f_c1);
+        let r3_ticks = [5_200 * US, 6_000 * US];
+        let (_f_r3, s_r3) = ok!(c4_slot_push(
+            &rend_slot,
+            false,
+            FwTimes::G17pRender(r3_ticks.as_ptr()),
+        ));
+
+        let (_f_c2, _s_c2) = ok!(c4_slot_push(
+            &comp_slot,
+            true,
+            FwTimes::G17pCompute([5_200 * US, 5_850 * US]),
+        ));
+        let mut c3_prep = ok!(comp_slot.prepare(true));
+        c3_prep.owner = Some(owner.clone());
+        let (_f_c3, s_c3) = ok!(comp_slot.push_full(
+            &mut c3_prep,
+            None,
+            FwTimes::G17pCompute([5_300 * US, 5_850 * US]),
+        ));
+
+        eqs!(rend_slot.retire_hardirq_with_feed(s_r1, 6_000 * US, |a, b, m| {
+            det_slot.note_pass(1, a, b, 5_600_000, m);
+        }) => 1);
+        eqs!(comp_slot.retire_hardirq_with_feed(s_c1, 6_000 * US, |a, b, m| {
+            det_slot.note_pass(1, a, b, 5_700_000, m);
+        }) => 1);
+        eqs!(owner.ewma_us() => 100);
+        eqs!(rend_slot.retire_hardirq_with_feed(s_r3, 6_100 * US, |a, b, m| {
+            det_slot.note_pass(1, a, b, 6_000_000, m);
+        }) => 2);
+        eqs!(comp_slot.retire_hardirq_with_feed(s_c3, 6_200 * US, |a, b, m| {
+            det_slot.note_pass(1, a, b, 6_000_000, m);
+        }) => 2);
+        eqs!(
+            owner.ewma_us() => 100,
+            usage.ns(ENGINE_RENDER) => 900_000,
+            usage.ns(ENGINE_COMPUTE) => 250_000,
+            det_slot.take_clpc_exec() => (2_000_000, false),
+        );
+        checks!(rend_slot.sustained(), comp_slot.sustained());
+
+        // (c) Contrasting saturated workload: continuous overlapping renders + computes at 100%
+        // GPU busy must still report full union exec_ticks and engage bound() / sustained().
+        let det_sat = fw::FeedDetector::new_gated(HZ);
+        let mut st_us = 10_000u64;
+        for _ in 0..40u32 {
+            let now_ns = (st_us + 1_000) * 1_000;
+            det_sat.note_pass(2, st_us * US, (st_us + 1_000) * US, now_ns, true);
+            det_sat.note_pass(2, (st_us + 400) * US, (st_us + 1_000) * US, now_ns, true);
+            st_us += 1_000;
+        }
+        let sat_end_ns = st_us * 1_000;
+        let (sat_exec, sat_unm) = det_sat.take_clpc_exec();
+        eqs!(sat_unm => false, sat_exec => 40_000_000);
+        checks!(det_sat.bound(sat_end_ns), det_sat.sustained(sat_end_ns));
+
+        // (d) EWMA preservation under OOO overlap (`end <= global_prev`): an out-of-order pass
+        // filling a trailing (or paced) gap must add its uncovered `prefix` to `exec_ticks`
+        // without mutating the 8-sample decayed `idle`/`busy` EWMA accumulators.
+        let det_ewma = fw::FeedDetector::new_gated(HZ);
+        let mut ew_us = 10_000u64;
+        for _ in 0..16u32 {
+            let now_ns = (ew_us + 1_000) * 1_000;
+            // 500 us busy + 500 us idle (< max_refill_ticks 2000 us): refill-bound -> wanted().
+            det_ewma.note_pass(1, ew_us * US, (ew_us + 500) * US, now_ns, true);
+            ew_us += 1_000;
+        }
+        let ew_now_ns = ew_us * 1_000;
+        checks!(det_ewma.wanted(ew_now_ns));
+        let (idle_before, busy_before) = det_ewma.ewma_ticks();
+        checks!(idle_before > 0, busy_before > 0);
+        // Clear exec window, then add a paced jump (10 ms gap >= max_refill_ticks) and an OOO
+        // pass with a large 8 ms `prefix` inside that paced gap.
+        let _ = det_ewma.take_clpc_exec();
+        let paced_start = ew_us + 10_000;
+        det_ewma.note_pass(1, paced_start * US, (paced_start + 500) * US, ew_now_ns + 1_000, true);
+        let (idle_after_paced, busy_after_paced) = det_ewma.ewma_ticks();
+        det_ewma.note_pass(
+            2,
+            (ew_us + 2_000) * US,
+            (paced_start + 300) * US,
+            ew_now_ns + 2_000,
+            true,
+        );
+        eqs!(
+            det_ewma.ewma_ticks() => (idle_after_paced, busy_after_paced),
+            det_ewma.take_clpc_exec() => (8_500_000, false),
+        );
+        checks!(det_ewma.wanted(ew_now_ns + 2_000));
+
+        // (e) Backwards timestamp counter discontinuity (> 60 s reset, e.g. firmware restart or
+        // sleep/resume) must reset timeline state and flag unmeasured_pass so CLPC falls back to
+        // wall-clock busy share for the transition window and resumes clean accounting afterwards.
+        const WIN: u64 = 200_000_000;
+        const T0: u64 = 1_000_000_000;
+        let det_disc = fw::FeedDetector::new_gated(HZ);
+        let hi_us = 100_000_000u64; // 100 s
+        det_disc.note_pass(1, hi_us * US, (hi_us + 1_000) * US, T0, true);
+        eqs!(det_disc.take_clpc_exec() => (1_000_000, false));
+        // Firmware counter resets back to 1 ms: must poison this window and reset last_end.
+        det_disc.note_pass(1, 1_000 * US, 1_500 * US, T0 + 1_000_000, true);
+        let (disc_exec, disc_unm) = det_disc.take_clpc_exec();
+        checks!(disc_unm);
+        let mut s_disc = ClpcBusyShare::new();
+        eqs!(s_disc.on_publish(T0) => None);
+        s_disc.record_exec(disc_exec, disc_unm);
+        eqs!(s_disc.on_drain(T0 + 40_000_000) => None);
+        eqs!(s_disc.on_publish(T0 + 100_000_000) => None);
+        eqs!(s_disc.on_drain(T0 + 140_000_000) => None); // 80 ms / 200 ms = 400 permille wall
+        eqs!(s_disc.on_service(T0 + WIN, false) => Some(ClpcBusyAction::Set(400)));
+        // Post-reset passes in the next window measure normally with unmeasured == false.
+        det_disc.note_pass(1, 2_000 * US, 2_600 * US, T0 + WIN + 1_000, true);
+        det_disc.note_pass(1, 2_600 * US, 3_200 * US, T0 + WIN + 2_000, true);
+        eqs!(det_disc.take_clpc_exec() => (1_200_000, false));
+
+        // Discontinuity reset must also clear the 200 ms turnaround busy window so pre-reset
+        // high utilization cannot pin busy_share_permille and trigger wanted() on light bursts.
+        let det_disc_win = fw::FeedDetector::new_gated(HZ);
+        det_disc_win.note_pass(1, hi_us * US, (hi_us + 180_000) * US, T0, true);
+        det_disc_win.note_pass(1, 1_000 * US, 1_500 * US, T0 + 1_000_000, true);
+        let mut dw_us = 50_000u64;
+        for _ in 0..16u32 {
+            let now_ns = T0 + dw_us * 1_000;
+            det_disc_win.note_pass(1, dw_us * US, (dw_us + 600) * US, now_ns, true);
+            dw_us += 700;
+        }
+        checks!(!det_disc_win.wanted(T0 + dw_us * 1_000));
+
+        // Short-uptime backwards reset (< 60 s) also flags unmeasured_pass via disjoint check
+        // instead of pinning CLPC exec to (0, false).
+        let det_short_rst = fw::FeedDetector::new_gated(HZ);
+        det_short_rst.note_pass(1, 5_000_000 * US, 5_001_000 * US, T0, true);
+        let _ = det_short_rst.take_clpc_exec();
+        det_short_rst.note_pass(1, 1_000 * US, 1_500 * US, T0 + 1_000, true);
+        eqs!(det_short_rst.take_clpc_exec() => (0, true));
+
+        // (f) Disjoint and > 1-gap-lagged OOO retirements must flag unmeasured_pass = true
+        // instead of silently dropping active GPU ticks.
+        // Case f1: [3000, 3500], then disjoint [1000, 1500], then [2000, 2500] (even across a
+        // take_clpc_exec boundary), plus [100, 200), [500, 600), [250, 300), [350, 400).
+        let det_disjoint = fw::FeedDetector::new_gated(HZ);
+        det_disjoint.note_pass(1, 3_000 * US, 3_500 * US, T0, true);
+        det_disjoint.note_pass(2, 1_000 * US, 1_500 * US, T0 + 1, true);
+        eqs!(det_disjoint.take_clpc_exec() => (500_000, true));
+        det_disjoint.note_pass(3, 2_000 * US, 2_500 * US, T0 + 2, true);
+        eqs!(det_disjoint.take_clpc_exec() => (0, true));
+
+        let det_hole = fw::FeedDetector::new_gated(HZ);
+        det_hole.note_pass(1, 100 * US, 200 * US, T0, true);
+        det_hole.note_pass(2, 500 * US, 600 * US, T0 + 1, true);
+        det_hole.note_pass(3, 250 * US, 300 * US, T0 + 2, true);
+        det_hole.note_pass(4, 350 * US, 400 * US, T0 + 3, true);
+        eqs!(det_hole.take_clpc_exec() => (200_000, true));
+
+        // Case f2: slower QID retires spanning behind `old_prev_end` after >= 2 gaps on a faster
+        // QID (both end <= global_prev and end > global_prev).
+        let det_lag = fw::FeedDetector::new_gated(HZ);
+        det_lag.note_pass(1, 1_000 * US, 1_500 * US, T0, true);
+        det_lag.note_pass(1, 2_500 * US, 3_000 * US, T0 + 1, true); // gap 1: (1500, 2500)
+        det_lag.note_pass(1, 4_000 * US, 4_500 * US, T0 + 2, true); // gap 2: (3000, 4000)
+        let _ = det_lag.take_clpc_exec();
+        det_lag.note_pass(2, 2_000 * US, 4_200 * US, T0 + 3, true); // behind prev_end=3000
+        let (_, lag_unm1) = det_lag.take_clpc_exec();
+        checks!(lag_unm1);
+        det_lag.note_pass(2, 2_000 * US, 4_800 * US, T0 + 4, true); // behind prev_end, end > last
+        let (_, lag_unm2) = det_lag.take_clpc_exec();
+        checks!(lag_unm2);
+
+        // Case f3: contiguous back-to-back run after a single gap keeps `covered_lo` at run
+        // start so an OOO pass overlapping the gap and contiguous run stays exact and measured.
+        let det_contig = fw::FeedDetector::new_gated(HZ);
+        det_contig.note_pass(1, 1_000 * US, 1_500 * US, T0, true); // +500
+        det_contig.note_pass(1, 3_000 * US, 3_500 * US, T0 + 1, true); // +500, prev=1500, cov=3000
+        det_contig.note_pass(1, 3_500 * US, 4_000 * US, T0 + 2, true); // +500, contiguous cov=3000
+        det_contig.note_pass(2, 2_000 * US, 3_200 * US, T0 + 3, true); // +1000, in-gap cov->2000
+        eqs!(det_contig.take_clpc_exec() => (2_500_000, false));
     }
 }

@@ -246,7 +246,8 @@ pub(crate) struct FeedDetector {
     busy_win_start: AtomicU64,
     busy_win_prev: AtomicU64,
     busy_win_cur: AtomicU64,
-    last_start: AtomicU64,
+    prev_end: AtomicU64,
+    covered_lo: AtomicU64,
     exec_ticks: AtomicU64,
     unmeasured_pass: AtomicBool,
     context_tag: [AtomicU32; crate::chip::MAX_ASIDS],
@@ -279,6 +280,9 @@ impl FeedDetector {
     const TURNAROUND_ENTER_DIV: u64 = 16;
     const TURNAROUND_HOLD_DIV: u64 = Self::TURNAROUND_ENTER_DIV * 3;
     const OVERLAP_CONCURRENT_DIV: u64 = 4;
+    /// Backwards firmware timestamp jump threshold treated as a counter discontinuity
+    /// (firmware restart or sleep/resume reset), matching `fence.rs`.
+    const DISCONTINUITY_S: u64 = 60;
 
     const fn new_inner(counter_hz: u64, min_run_ticks: u64) -> Self {
         Self {
@@ -291,7 +295,8 @@ impl FeedDetector {
             busy_win_start: AtomicU64::new(0),
             busy_win_prev: AtomicU64::new(0),
             busy_win_cur: AtomicU64::new(0),
-            last_start: AtomicU64::new(0),
+            prev_end: AtomicU64::new(0),
+            covered_lo: AtomicU64::new(0),
             exec_ticks: AtomicU64::new(0),
             unmeasured_pass: AtomicBool::new(false),
             context_tag: [const { AtomicU32::new(u32::MAX) }; crate::chip::MAX_ASIDS],
@@ -419,6 +424,19 @@ impl FeedDetector {
         self.note_pass(context, start, end, now_ns, true);
     }
 
+    #[cfg(CONFIG_KUNIT)]
+    pub(crate) fn ewma_ticks(&self) -> (u64, u64) {
+        (self.idle.load(Ordering::Acquire), self.busy.load(Ordering::Acquire))
+    }
+
+    /// Record a retired GPU pass in `[start, end]` firmware ticks.
+    ///
+    /// Live firmware callers serialize invocations under `Firmware::slots.lock()`; the
+    /// `(prev_end, covered_lo, last_end)` state maintains the maximal contiguous covered run
+    /// `[covered_lo, last_end]` and single trailing uncovered gap `(prev_end, covered_lo)` so
+    /// overlapping or in-gap out-of-order retirements never double-count `exec_ticks`, while
+    /// backwards counter discontinuities, disjoint gaps, and passes behind `prev_end` mark
+    /// `unmeasured_pass` so CLPC falls back cleanly to wall time.
     pub(crate) fn note_pass(
         &self, context: u32, start: u64, end: u64, now_ns: u64, measured: bool,
     ) {
@@ -426,24 +444,94 @@ impl FeedDetector {
             self.unmeasured_pass.store(true, Ordering::Release);
         }
         if start == 0 || end <= start || self.max_refill_ticks == 0 { return; }
+        let pass = end - start;
         let slot = (context as usize) & (crate::chip::MAX_ASIDS - 1);
-        let global_prev = self.last_end.fetch_max(end, Ordering::AcqRel);
-        if global_prev != 0 && end <= global_prev {
-            if measured {
-                self.unmeasured_pass.store(true, Ordering::Release);
+        let global_prev = self.last_end.load(Ordering::Acquire);
+        let discontinuity_ticks = self.counter_hz.saturating_mul(Self::DISCONTINUITY_S);
+
+        // Guard against firmware timestamp counter resets or backwards discontinuities (e.g.
+        // firmware restart or sleep/resume): reset timeline tracking and poison the current
+        // CLPC window so it falls back to wall-clock busy share rather than sticking `last_end`
+        // at the pre-reset high-water mark and pinning `exec_ticks` to 0.
+        if global_prev != 0 && end < global_prev && global_prev - end > discontinuity_ticks {
+            self.last_end.store(end, Ordering::Release);
+            self.prev_end.store(0, Ordering::Release);
+            self.covered_lo.store(start, Ordering::Release);
+            self.idle.store(0, Ordering::Release);
+            self.busy.store(0, Ordering::Release);
+            self.streak.store(0, Ordering::Release);
+            for tag in &self.context_tag {
+                tag.store(u32::MAX, Ordering::Release);
             }
+            self.busy_win_start.store(0, Ordering::Release);
+            self.busy_win_prev.store(0, Ordering::Release);
+            self.busy_win_cur.store(0, Ordering::Release);
+            self.unmeasured_pass.store(true, Ordering::Release);
+            return;
+        }
+
+        let old_covered_lo = self.covered_lo.load(Ordering::Acquire);
+        let old_prev_end = self.prev_end.load(Ordering::Acquire);
+        let (prefix, suffix, ooo_unmeasured) = if global_prev == 0 {
+            self.last_end.store(end, Ordering::Release);
+            self.prev_end.store(0, Ordering::Release);
+            self.covered_lo.store(start, Ordering::Release);
+            (0u64, pass, false)
+        } else if start > global_prev {
+            self.last_end.store(end, Ordering::Release);
+            self.prev_end.store(global_prev, Ordering::Release);
+            self.covered_lo.store(start, Ordering::Release);
+            (0u64, pass, false)
+        } else if start == global_prev {
+            // Contiguous with `[old_covered_lo, global_prev]`: extend the covered run without
+            // discarding `old_covered_lo` / `old_prev_end`.
+            self.last_end.store(end, Ordering::Release);
+            (0u64, pass, false)
+        } else if start >= old_covered_lo {
+            // `[start, end.min(global_prev)]` lies wholly inside `[old_covered_lo, global_prev]`.
+            let s = if end > global_prev {
+                self.last_end.store(end, Ordering::Release);
+                end - global_prev
+            } else {
+                0u64
+            };
+            (0u64, s, false)
+        } else if end < old_covered_lo {
+            // Disjoint out-of-order pass before `old_covered_lo` leaves an uncovered hole
+            // `(end, old_covered_lo)` that our single-run state cannot represent. Keep
+            // `[old_covered_lo, global_prev]` intact and fall back to wall time.
+            (0u64, 0u64, true)
+        } else {
+            // `start < old_covered_lo && end >= old_covered_lo`: extends `[old_covered_lo,
+            // global_prev]` down to `start.max(old_prev_end)`. If `start < old_prev_end`, part
+            // of the pass falls behind the 1-gap horizon, so fall back to wall time.
+            let fell_behind = start < old_prev_end;
+            let u_lo = start.max(old_prev_end);
+            let p = old_covered_lo.saturating_sub(u_lo);
+            if p > 0 {
+                self.covered_lo.store(u_lo, Ordering::Release);
+            }
+            let s = if end > global_prev {
+                self.last_end.store(end, Ordering::Release);
+                end - global_prev
+            } else {
+                0u64
+            };
+            (p, s, fell_behind)
+        };
+
+        if ooo_unmeasured {
+            self.unmeasured_pass.store(true, Ordering::Release);
+        }
+        let union_add = prefix.saturating_add(suffix);
+        if measured && union_add > 0 {
+            self.exec_ticks.fetch_add(union_add, Ordering::Relaxed);
+        }
+        if global_prev != 0 && end <= global_prev {
             return;
         }
         let eff_start = if global_prev == 0 || start >= global_prev { start } else { global_prev };
         let busy_permille = self.note_busy_window(eff_start, end);
-        if measured {
-            let prev_start = self.last_start.fetch_max(start, Ordering::AcqRel);
-            if prev_start != 0 && start < prev_start {
-                self.unmeasured_pass.store(true, Ordering::Release);
-            } else {
-                self.exec_ticks.fetch_add(end - eff_start, Ordering::Relaxed);
-            }
-        }
         let prev_tag = self.context_tag[slot].swap(context, Ordering::AcqRel);
         let ctx_prev = if prev_tag == context {
             self.context_end[slot].fetch_max(end, Ordering::AcqRel)
@@ -477,7 +565,6 @@ impl FeedDetector {
             ctx_streak >= Self::STREAK_ON && end.saturating_sub(ctx_run_start) >= self.min_run_ticks;
         let paced = global_prev == 0
             || (start >= global_prev && start - global_prev >= self.max_refill_ticks);
-        let pass = end - start;
         let overlap = if global_prev > ctx_prev && start < global_prev {
             end.min(global_prev) - start
         } else { 0 };
