@@ -1386,6 +1386,11 @@ impl Firmware {
         seq
     }
 
+    #[inline]
+    pub(super) fn clpc_is_ultra_light(&self) -> bool {
+        false
+    }
+
     pub(super) fn sksm_clpc_busy_drained(&self, poke_seq: u64) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
         let action = {

@@ -245,9 +245,12 @@ impl Firmware {
                                 self.clear_slot_if_idle(ev, &ent.slot);
                             } else {
                                 let asid = ent.asid;
+                                let ultra_light = self.clpc_is_ultra_light();
                                 let (retired, slot_more) = ent.slot.retire_hardirq_into(
                                     hw_stamp, gpu_ts, &mut batch, |start, end, measured| {
-                                        self.feed.note_pass(asid, start, end, now_ns, measured);
+                                        self.feed.note_pass_tier(
+                                            asid, start, end, now_ns, measured, ultra_light,
+                                        );
                                     },
                                 );
                                 more = slot_more;
