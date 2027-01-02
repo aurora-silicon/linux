@@ -3547,6 +3547,61 @@ static int macsmc_hwmon_cpu_map_trip(struct thermal_trip *trip, void *data)
 	return 1;
 }
 
+static struct cpufreq_policy *macsmc_hwmon_cpu_policy_get(int cpu)
+{
+	struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+	int online;
+
+	if (policy)
+		return policy;
+
+	/*
+	 * cpufreq_cpu_get() skips offline CPUs; if a sibling in the same
+	 * cluster is online, take a reference through it so every cooling map
+	 * naming that cluster is still checked.
+	 */
+	for_each_online_cpu(online) {
+		policy = cpufreq_cpu_get(online);
+		if (!policy)
+			continue;
+		scoped_guard(cpufreq_policy_read, policy) {
+			if (cpumask_test_cpu(cpu, policy->related_cpus))
+				return policy;
+		}
+		cpufreq_cpu_put(policy);
+	}
+
+	return NULL;
+}
+
+static int macsmc_hwmon_check_cpu_map(struct thermal_zone_device *tz,
+				      struct device_node *trip_np,
+				      struct cpufreq_policy *policy,
+				      unsigned int *leader_cpu)
+{
+	struct macsmc_hwmon_cpu_map check = { .ret = -ENOENT };
+	struct thermal_cooling_device *cdev;
+
+	/*
+	 * Hold policy->rwsem while reading policy->cdev and inspecting its
+	 * thermal bindings so cpufreq_remove_dev() -> cpufreq_unregister_cooling()
+	 * cannot unregister and free cdev concurrently.
+	 * Lock order: cpu_hotplug_lock -> policy->rwsem -> tz->lock -> cdev->lock.
+	 */
+	guard(cpufreq_policy_read)(policy);
+	*leader_cpu = policy->cpu;
+	cdev = READ_ONCE(policy->cdev);
+	if (IS_ERR_OR_NULL(cdev))
+		return -EPROBE_DEFER;
+	if (!IS_ERR(tz) && trip_np) {
+		check.tz = tz;
+		check.trip_np = trip_np;
+		check.cdev = cdev;
+		for_each_thermal_trip(tz, macsmc_hwmon_cpu_map_trip, &check);
+	}
+	return check.ret;
+}
+
 /*
  * The clusters (by policy->cpu) that the CPU cooling maps of this device's
  * zones protect, in @ready, and those with a map that is not live, in
@@ -3558,13 +3613,16 @@ static int macsmc_hwmon_cpu_maps(struct macsmc_hwmon *hwmon, struct cpumask *rea
 {
 	struct device_node *zones __free(device_node) =
 		of_find_node_by_path("/thermal-zones");
+	cpumask_t deferred;
 	int ret = 0;
 
 	cpumask_clear(ready);
 	cpumask_clear(refused);
+	cpumask_clear(&deferred);
 	if (!zones)
 		return 0;
 
+	cpus_read_lock();
 	for_each_available_child_of_node_scoped(zones, zone) {
 		struct device_node *maps __free(device_node) = NULL;
 		struct thermal_zone_device *tz;
@@ -3590,32 +3648,34 @@ static int macsmc_hwmon_cpu_maps(struct macsmc_hwmon *hwmon, struct cpumask *rea
 
 			for (i = 0; !of_parse_phandle_with_args(map, "cooling-device",
 								 "#cooling-cells", i, &cooling); i++) {
-				struct macsmc_hwmon_cpu_map check = { .ret = -ENOENT };
 				struct cpufreq_policy *policy;
+				unsigned int leader_cpu;
 				int cpu = of_cpu_node_to_id(cooling.np);
+				int map_ret;
 
 				of_node_put(cooling.np);
 				if (cpu < 0)
 					continue;
-				policy = cpufreq_cpu_get(cpu);
-				if (!policy || !policy->cdev) {
-					if (policy)
-						cpufreq_cpu_put(policy);
+				policy = macsmc_hwmon_cpu_policy_get(cpu);
+				if (!policy) {
 					ret = -EPROBE_DEFER;
 					continue;
 				}
-				if (!IS_ERR(tz) && trip_np) {
-					check.tz = tz;
-					check.trip_np = trip_np;
-					check.cdev = policy->cdev;
-					for_each_thermal_trip(tz, macsmc_hwmon_cpu_map_trip, &check);
-				}
-				cpumask_set_cpu(policy->cpu, check.ret ? refused : ready);
+				map_ret = macsmc_hwmon_check_cpu_map(tz, trip_np, policy,
+								     &leader_cpu);
 				cpufreq_cpu_put(policy);
+				if (map_ret == -EPROBE_DEFER) {
+					cpumask_set_cpu(leader_cpu, &deferred);
+					ret = -EPROBE_DEFER;
+					continue;
+				}
+				cpumask_set_cpu(leader_cpu, map_ret ? refused : ready);
 			}
 		}
 	}
+	cpus_read_unlock();
 	cpumask_andnot(ready, ready, refused);
+	cpumask_andnot(ready, ready, &deferred);
 	return ret;
 }
 
