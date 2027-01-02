@@ -2,12 +2,15 @@
 
 //! DRM MM range allocator
 //!
-//! C header: [`include/drm/drm_mm.h`](../../../../include/drm/drm_mm.h)
+//! C header: [`include/drm/drm_mm.h`](srctree/include/drm/drm_mm.h)
 
 use crate::{
     alloc::flags::*,
     bindings,
-    error::{code::{EINVAL, EOVERFLOW}, to_result, Result},
+    error::{
+        code::{EINVAL, EOVERFLOW},
+        to_result, Result,
+    },
     sync::{new_mutex, Arc, Mutex, UniqueArc},
     types::Opaque,
 };
@@ -38,7 +41,12 @@ impl<T> AllocInner<T> for () {}
 /// The `drm_mm` struct is valid and initialized.
 struct MmInner<A: AllocInner<T>, T>(Opaque<bindings::drm_mm>, A, PhantomData<T>);
 
-/// Represents a single allocated node in the MM allocator
+/// Represents a single allocated node in the MM allocator.
+///
+/// # Invariants
+///
+/// * When `self.valid` is `true`, `self.node` is an allocated `struct drm_mm_node` linked into
+///   `self.mm`, and `self` is pinned so its address does not change while linked.
 pub struct NodeData<A: AllocInner<T>, T> {
     node: bindings::drm_mm_node,
     mm: Arc<Mutex<MmInner<A, T>>>,
@@ -48,9 +56,14 @@ pub struct NodeData<A: AllocInner<T>, T> {
     inner: T,
 }
 
-// SAFETY: Allocator ops take the mutex; node mutation requires exclusive pinned access.
+// SAFETY: `drm_mm_node` has no thread-affine state; allocator operations (including list-link
+// updates on neighboring nodes) take `self.mm`'s mutex, `node.{start,size,color}` mutations
+// require exclusive `Pin<&mut Self>`, and `A: Send` + `T: Send` permit dropping `self` (and
+// invoking `AllocInner::drop_object`) on another thread.
 unsafe impl<A: Send + AllocInner<T>, T: Send> Send for NodeData<A, T> {}
-// SAFETY: Allocator ops take the mutex; node mutation requires exclusive pinned access.
+// SAFETY: Shared `&self` access only reads `node.{start,size,color}` (mutated only under exclusive
+// `Pin<&mut Self>`), locks `self.mm` (protected by `Mutex` with `A: Send`), and borrows `inner`
+// (`T: Sync`).
 unsafe impl<A: Send + AllocInner<T>, T: Sync> Sync for NodeData<A, T> {}
 
 /// Available MM node insertion modes
@@ -154,7 +167,10 @@ impl<T> NodeData<(), T> {
             NodeData {
                 // SAFETY: The native node starts empty before reservation.
                 node: unsafe { core::mem::zeroed() },
-                mm: self.mm.clone(), valid: false, _pin: PhantomPinned, inner,
+                mm: self.mm.clone(),
+                valid: false,
+                _pin: PhantomPinned,
+                inner,
             },
             GFP_KERNEL,
         )?;
@@ -163,7 +179,9 @@ impl<T> NodeData<(), T> {
         let front = unsafe { self.get_unchecked_mut() };
         let guard = front.mm.lock();
         // SAFETY: The allocator is initialized and protected by guard.
-        if unsafe { (*guard.0.get()).color_adjust.is_some() } { return Err(EINVAL); }
+        if unsafe { (*guard.0.get()).color_adjust.is_some() } {
+            return Err(EINVAL);
+        }
         let old_size = front.node.size;
         tail.node.start = front.node.start + old_size - size;
         tail.node.size = size;
@@ -176,14 +194,20 @@ impl<T> NodeData<(), T> {
             let first = bindings::drm_mm_reserve_node(guard.0.get(), &mut front.node);
             if first != 0 {
                 front.node.size = old_size;
-                assert_eq!(bindings::drm_mm_reserve_node(guard.0.get(), &mut front.node), 0);
+                assert_eq!(
+                    bindings::drm_mm_reserve_node(guard.0.get(), &mut front.node),
+                    0
+                );
                 return to_result(first).map(|_| unreachable!());
             }
             let second = bindings::drm_mm_reserve_node(guard.0.get(), &mut tail.node);
             if second != 0 {
                 bindings::drm_mm_remove_node(&mut front.node);
                 front.node.size = old_size;
-                assert_eq!(bindings::drm_mm_reserve_node(guard.0.get(), &mut front.node), 0);
+                assert_eq!(
+                    bindings::drm_mm_reserve_node(guard.0.get(), &mut front.node),
+                    0
+                );
                 return to_result(second).map(|_| unreachable!());
             }
         }
@@ -195,19 +219,29 @@ impl<T> NodeData<(), T> {
     /// detached and may only be dropped; its payload is not destroyed here.
     /// Errors leave both reservations unchanged.
     pub fn rejoin_tail(self: Pin<&mut Self>, tail: Pin<&mut Self>) -> Result {
-        if !self.valid || !tail.valid || !core::ptr::eq(&*self.mm, &*tail.mm)
+        if !self.valid
+            || !tail.valid
+            || !core::ptr::eq(&*self.mm, &*tail.mm)
             || self.node.start.checked_add(self.node.size) != Some(tail.node.start)
-            || self.node.color != tail.node.color {
+            || self.node.color != tail.node.color
+        {
             return Err(EINVAL);
         }
-        let combined = self.node.size.checked_add(tail.node.size).ok_or(EOVERFLOW)?;
+        let combined = self
+            .node
+            .size
+            .checked_add(tail.node.size)
+            .ok_or(EOVERFLOW)?;
         // SAFETY: Exclusive pinned access permits field mutation, not moving
-        // the linked native nodes. The mutex excludes every other MM operation.
+        // the linked native node. The mutex excludes every other MM operation.
         let front = unsafe { self.get_unchecked_mut() };
+        // SAFETY: Same as above for `tail`.
         let tail = unsafe { tail.get_unchecked_mut() };
         let guard = front.mm.lock();
         // SAFETY: The allocator remains initialized and locked.
-        if unsafe { (*guard.0.get()).color_adjust.is_some() } { return Err(EINVAL); }
+        if unsafe { (*guard.0.get()).color_adjust.is_some() } {
+            return Err(EINVAL);
+        }
         let old_size = front.node.size;
         // SAFETY: The two adjacent reservations cover exactly combined bytes.
         // No other node can enter the temporary hole while the mutex is held.
@@ -218,8 +252,14 @@ impl<T> NodeData<(), T> {
             let result = bindings::drm_mm_reserve_node(guard.0.get(), &mut front.node);
             if result != 0 {
                 front.node.size = old_size;
-                assert_eq!(bindings::drm_mm_reserve_node(guard.0.get(), &mut front.node), 0);
-                assert_eq!(bindings::drm_mm_reserve_node(guard.0.get(), &mut tail.node), 0);
+                assert_eq!(
+                    bindings::drm_mm_reserve_node(guard.0.get(), &mut front.node),
+                    0
+                );
+                assert_eq!(
+                    bindings::drm_mm_reserve_node(guard.0.get(), &mut tail.node),
+                    0
+                );
                 return to_result(result);
             }
         }
@@ -271,11 +311,8 @@ impl<A: AllocInner<T>, T> Allocator<A, T> {
         // SAFETY: The allocator is initialized for the lifetime of `self`.
         // Its mutex prevents node removal while the returned pointer is read.
         // drm_mm returns its end sentinel when no interval intersects.
-        let node = unsafe {
-            bindings::__drm_mm_interval_first(
-                guard.0.get(), range.start, range.end - 1,
-            )
-        };
+        let node =
+            unsafe { bindings::__drm_mm_interval_first(guard.0.get(), range.start, range.end - 1) };
         // SAFETY: drm_mm_interval_first returns a valid node or the allocator
         // end sentinel, both of which remain live while `guard` is held.
         let node = unsafe { node.as_ref().ok_or(EINVAL)? };
@@ -291,14 +328,13 @@ impl<A: AllocInner<T>, T> Allocator<A, T> {
     /// be protected by the same lock. If not required, `()` can be used.
     #[track_caller]
     pub fn new(start: u64, size: u64, inner: A) -> Result<Allocator<A, T>> {
-        // SAFETY: We call `Mutex::init_lock` below.
         let mm = UniqueArc::pin_init(
-            new_mutex!(MmInner(Opaque::uninit(), inner, PhantomData)),
+            new_mutex!(MmInner(Opaque::zeroed(), inner, PhantomData)),
             GFP_KERNEL,
         )?;
 
-        // SAFETY: The Opaque instance provides a valid pointer, and it is initialized after
-        // this call.
+        // SAFETY: `mm` is uniquely owned and `self.0` was zero-initialized above as required by
+        // `drm_mm_init()`, establishing `MmInner`'s initialized invariant before `mm` is shared.
         unsafe {
             bindings::drm_mm_init(mm.lock().0.get(), start, size);
         }
@@ -430,5 +466,6 @@ impl<A: AllocInner<T>, T> Drop for MmInner<A, T> {
     }
 }
 
-// SAFETY: MmInner is safely Send if the AllocInner user type is Send.
+// SAFETY: `struct drm_mm` has no thread-affine state, `MmInner` owns no `T` values directly, and
+// `A: Send` permits moving and dropping the inner allocator state on another thread.
 unsafe impl<A: Send + AllocInner<T>, T> Send for MmInner<A, T> {}

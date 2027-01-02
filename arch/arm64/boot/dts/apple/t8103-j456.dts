@@ -10,7 +10,9 @@
 /dts-v1/;
 
 #include "t8103.dtsi"
+#include "t8103-aurora.dtsi"
 #include "t8103-jxxx.dtsi"
+#include "t8103-jxxx-aurora.dtsi"
 
 / {
 	compatible = "apple,j456", "apple,t8103", "apple,arm-platform";
@@ -169,4 +171,4 @@
 /* Two fans on the 4-port model, from the product spec, not an ADT. */
 #include "hwmon-fan-dual.dtsi"
 
-#include "t8103-j456-control.dtsi"
+#include "t8103-j45x-control.dtsi"

@@ -97,24 +97,6 @@ MODULE_PARM_DESC(map_batch,
 #define CMD_BUF_BDX 0
 #define KRN_BUF_BDX 1
 
-/*
- * A BO owns its IOVA range (mm, iova) from BO_INIT to its free, but its
- * pages are in the DART only while @mapped: from the first SUBMIT that
- * names it until a SUBMIT that does not (see ane_dart_confine()).
- */
-struct ane_bo {
-	struct drm_gem_object base;
-	struct list_head node;
-	struct list_head mapped_node;
-	struct drm_mm_node *mm;
-	u32 npages;
-	struct page **pages;
-	dma_addr_t iova;
-	u64 job_seq;
-	int prot;
-	bool mapped;
-};
-
 #define to_bo(gem) (container_of(gem, struct ane_bo, base))
 
 static struct ane_bo *bo_lookup(struct drm_file *file, u32 handle)
@@ -335,10 +317,12 @@ static int ane_bo_dart_map(struct ane_device *ane, struct ane_bo *bo)
 		return 0;
 	if (!bo->mm)
 		return -EINVAL;
-	if (WARN_ON_ONCE(ane_dart_scratch_in(ane, bo->mm)))
-		return -EBUSY;
 
 	mutex_lock(&ane->iommu_lock);
+	if (WARN_ON_ONCE(ane_dart_scratch_in(ane, bo->mm))) {
+		mutex_unlock(&ane->iommu_lock);
+		return -EBUSY;
+	}
 	if (READ_ONCE(map_batch))
 		err = ane_iommu_map_batch(ane, bo, bo->prot);
 	else
@@ -394,9 +378,13 @@ static void ane_iommu_unmap_pages(struct ane_device *ane, struct ane_bo *bo)
 
 	list_del_init(&bo->node);
 	ane_bo_dart_unmap(ane, bo);
-	/* ane_gem_free_object() preserves a range that holds a drain page. */
-	WARN_ON_ONCE(ane_dart_scratch_in(ane, mm));
 	mutex_lock(&ane->iommu_lock);
+	/*
+	 * ane_gem_free_object() preserves a range that holds a drain page;
+	 * driver removal tears down remaining live BOs once quiescent.
+	 */
+	if (!ane->removed)
+		WARN_ON_ONCE(ane_dart_scratch_in(ane, mm));
 	drm_mm_remove_node(mm);
 	bo->mm = NULL;
 	bo->iova = 0;
@@ -408,17 +396,25 @@ static void ane_iommu_unmap_pages(struct ane_device *ane, struct ane_bo *bo)
 /*
  * All files share one DART domain, and the task descriptors of a job
  * address memory as a tile base plus an offset the kernel cannot check.
- * So the DART is the bound: before the engine starts, every BO that is
- * not part of this job leaves the DART and every BO of the job is put
- * in. A descriptor that leaves the job's buffers then lands in a hole
- * and faults (see ane_dart_drain_fault()) instead of reaching another
- * file's buffer. Jobs run one at a time under engine_lock, and a job's
+ * So the DART is the bound: before the engine starts, every BO that
+ * another client created and this job does not name leaves the DART, and
+ * every BO of the job is put in. A descriptor that leaves the job's
+ * buffers then reaches its own client's memory or lands in a hole and
+ * faults (see ane_dart_drain_fault()), but never another client's
+ * buffer. Jobs run one at a time under engine_lock, and a job's
  * lookup references keep its BOs alive until it completed, so the set
- * cannot change under a running job. A BO that the next job names again
- * stays mapped, so repeated jobs on the same buffers cost no remapping.
+ * cannot change under a running job. The client's other BOs stay mapped,
+ * so a client that alternates between programs does not remap them.
  */
-static int ane_dart_confine(struct ane_device *ane, struct ane_bo **job,
-			    int count)
+VISIBLE_IF_KUNIT bool ane_bo_stays_mapped(const struct ane_bo *bo, u64 job_seq,
+					  u64 client_id)
+{
+	return bo->job_seq == job_seq || bo->client_id == client_id;
+}
+EXPORT_SYMBOL_IF_KUNIT(ane_bo_stays_mapped);
+
+static int ane_dart_confine(struct ane_device *ane, u64 client_id,
+			    struct ane_bo **job, int count)
 {
 	struct ane_bo *bo, *tmp;
 	u64 seq;
@@ -430,7 +426,7 @@ static int ane_dart_confine(struct ane_device *ane, struct ane_bo **job,
 		job[i]->job_seq = seq;
 
 	list_for_each_entry_safe(bo, tmp, &ane->mapped_list, mapped_node)
-		if (bo->job_seq != seq)
+		if (!ane_bo_stays_mapped(bo, seq, client_id))
 			ane_bo_dart_unmap(ane, bo);
 
 	for (int i = 0; i < count; i++) {
@@ -511,7 +507,7 @@ EXPORT_SYMBOL_IF_KUNIT(ane_release_preserved_pages);
 void ane_reclaim_preserved(struct ane_device *ane)
 {
 	struct ane_preserved *p, *tmp;
-	unsigned long count = 0;
+	unsigned long count = 0, retained = 0;
 
 	lockdep_assert_held(&ane->engine_lock);
 	ane_dart_release_scratch(ane, ane->scratch, ane->scratch_pages);
@@ -519,9 +515,16 @@ void ane_reclaim_preserved(struct ane_device *ane)
 
 	list_for_each_entry_safe(p, tmp, &ane->preserved_list, list) {
 		u64 iova = p->mm->start;
+		bool retain_mm;
 
 		mutex_lock(&ane->iommu_lock);
-		/* Its drain pages went with the scratch release above. */
+		/*
+		 * Drain pages usually went with the scratch release above,
+		 * except when a short unmap or failed TLB invalidation
+		 * retained a host-backed scratch IOVA fail-closed. Keep the
+		 * drm_mm node reserved in that case so no later BO_INIT can
+		 * allocate the retained range.
+		 */
 		for (u32 i = 0; p->mapped && i < p->npages; i++) {
 			size_t unmapped;
 
@@ -533,20 +536,48 @@ void ane_reclaim_preserved(struct ane_device *ane)
 					"preserved unmap short at %#llx: %zu\n",
 					iova + ((u64)i << ane->shift), unmapped);
 		}
-		drm_mm_remove_node(p->mm);
+		retain_mm = ane_dart_scratch_in(ane, p->mm);
+		if (!retain_mm)
+			drm_mm_remove_node(p->mm);
 		mutex_unlock(&ane->iommu_lock);
 
-		kfree(p->mm);
+		if (retain_mm) {
+			retained++;
+		} else {
+			kfree(p->mm);
+			count++;
+		}
 		ane_release_preserved_pages(p->pages, p->npages);
 		list_del(&p->list);
 		kfree(p);
-		count++;
 	}
 	if (count)
 		dev_info(ane->dev,
 			 "reclaimed %lu wedge-preserved mapping(s) after quiesce\n",
 			 count);
+	if (retained)
+		dev_warn(ane->dev,
+			 "retained %lu preserved IOVA range(s) with failed scratch teardown\n",
+			 retained);
 }
+EXPORT_SYMBOL_IF_KUNIT(ane_reclaim_preserved);
+
+VISIBLE_IF_KUNIT void ane_mm_release_retained(struct ane_device *ane)
+{
+	struct drm_mm_node *node, *next;
+
+	lockdep_assert_held(&ane->engine_lock);
+	mutex_lock(&ane->iommu_lock);
+	drm_mm_for_each_node_safe(node, next, &ane->mm) {
+		if (node->color != ANE_MM_SCRATCH &&
+		    node->color != ANE_MM_PRESERVED)
+			continue;
+		drm_mm_remove_node(node);
+		kfree(node);
+	}
+	mutex_unlock(&ane->iommu_lock);
+}
+EXPORT_SYMBOL_IF_KUNIT(ane_mm_release_retained);
 
 static vm_fault_t ane_gem_vm_fault(struct vm_fault *vmf)
 {
@@ -585,13 +616,18 @@ static void ane_gem_free_object(struct drm_gem_object *gem)
 
 	mutex_lock(&ane->engine_lock);
 	if (bo->mm) {
+		bool has_scratch;
+
+		mutex_lock(&ane->iommu_lock);
+		has_scratch = ane_dart_scratch_in(ane, bo->mm);
+		mutex_unlock(&ane->iommu_lock);
 		/*
 		 * A drain page in the range of a BO that is not in the DART
-		 * stays until the recovery that follows the wedge, and the
-		 * range must stay reserved until then.
+		 * stays until the recovery that follows the wedge (or
+		 * permanently if its unmap or TLB invalidation failed), and
+		 * the range must stay reserved until then.
 		 */
-		if ((atomic_read(&ane->wedged) && bo->mapped) ||
-		    ane_dart_scratch_in(ane, bo->mm)) {
+		if ((atomic_read(&ane->wedged) && bo->mapped) || has_scratch) {
 			/* Fail closed: keep the mapping and the pages so no
 			 * IOVA is torn down or page reused underneath active
 			 * DMA. The range's node stays reserved and tracked
@@ -621,10 +657,48 @@ static void ane_gem_free_object(struct drm_gem_object *gem)
 	kfree(bo);
 }
 
-static const struct drm_gem_object_funcs ane_gem_object_funcs = {
+static int ane_gem_mmap(struct drm_gem_object *gem, struct vm_area_struct *vma)
+{
+	struct ane_bo *bo = to_bo(gem);
+
+	/*
+	 * Set vm_pgoff (used as a fake buffer offset by DRM) to 0 and map the
+	 * whole buffer from the start.
+	 */
+	vma->vm_pgoff = 0;
+
+	if (vma_pages(vma) == 0)
+		return -ENXIO;
+	if (!bo->pages)
+		return -EINVAL;
+
+	/*
+	 * Cacheable CPU mapping when bit 1 of map_mode is set, paired with
+	 * IOMMU_CACHE DART descriptors: device accesses cohere with the CPU
+	 * caches and read-back stops paying uncached-mode DRAM latency.
+	 * Default (bit clear) keeps the write-combine mapping. VM_IO stays
+	 * set either way (no struct-page identity is promised).
+	 */
+	vm_flags_mod(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP, VM_PFNMAP);
+
+	if (map_mode & 2) {
+		vma->vm_page_prot =
+			pgprot_decrypted(vma_get_page_prot(vma));
+	} else {
+		vma->vm_page_prot =
+			pgprot_writecombine(vma_get_page_prot(vma));
+		vma->vm_page_prot = pgprot_decrypted(vma->vm_page_prot);
+	}
+
+	return vm_map_pages(vma, bo->pages, bo->npages);
+}
+
+VISIBLE_IF_KUNIT const struct drm_gem_object_funcs ane_gem_object_funcs = {
 	.free = ane_gem_free_object,
+	.mmap = ane_gem_mmap,
 	.vm_ops = &drm_gem_ane_vm_ops,
 };
+EXPORT_SYMBOL_IF_KUNIT(ane_gem_object_funcs);
 
 static int ane_get_caps(struct drm_device *drm, void *data,
 			struct drm_file *file)
@@ -663,6 +737,7 @@ static int ane_bo_init(struct drm_device *drm, void *data,
 		return -ENOMEM;
 	INIT_LIST_HEAD(&bo->node);
 	INIT_LIST_HEAD(&bo->mapped_node);
+	bo->client_id = file->client_id;
 
 	gem = &bo->base;
 	gem->funcs = &ane_gem_object_funcs;
@@ -866,7 +941,7 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		goto unlock;
 	}
 
-	err = ane_dart_confine(ane, job, njob);
+	err = ane_dart_confine(ane, file->client_id, job, njob);
 	if (err) {
 		dev_err_ratelimited(ane->dev, "job buffers not mapped: %d\n", err);
 		goto unlock;
@@ -907,11 +982,47 @@ put:
 	return err;
 }
 
+/*
+ * Run one request with the device powered and pm_lock held. The DRM core calls
+ * this after it copied the arguments in, and copies them out after it: a fault
+ * on user memory can wait for as long as whoever backs it likes (FUSE), and
+ * open, close and the requests of every other client would wait with it.
+ */
+static int ane_powered(struct drm_device *drm, void *data, struct drm_file *file,
+		       drm_ioctl_t *fn)
+{
+	struct ane_device *ane = drm->dev_private;
+	int err;
+
+	guard(mutex)(&ane->pm_lock);
+	err = pm_runtime_resume_and_get(ane->dev);
+	if (err < 0)
+		return err;
+	err = fn(drm, data, file);
+	pm_runtime_put_autosuspend(ane->dev);
+	return err;
+}
+
+static int ane_bo_init_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	return ane_powered(drm, data, file, ane_bo_init);
+}
+
+static int ane_bo_free_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	return ane_powered(drm, data, file, ane_bo_free);
+}
+
+static int ane_submit_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	return ane_powered(drm, data, file, ane_submit);
+}
+
 static const struct drm_ioctl_desc ane_drm_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(ANE_GET_CAPS, ane_get_caps, 0),
-	DRM_IOCTL_DEF_DRV(ANE_BO_INIT, ane_bo_init, 0),
-	DRM_IOCTL_DEF_DRV(ANE_BO_FREE, ane_bo_free, 0),
-	DRM_IOCTL_DEF_DRV(ANE_SUBMIT, ane_submit, 0),
+	DRM_IOCTL_DEF_DRV(ANE_BO_INIT, ane_bo_init_ioctl, 0),
+	DRM_IOCTL_DEF_DRV(ANE_BO_FREE, ane_bo_free_ioctl, 0),
+	DRM_IOCTL_DEF_DRV(ANE_SUBMIT, ane_submit_ioctl, 0),
 };
 
 static ssize_t wedged_show(struct device *dev, struct device_attribute *attr,
@@ -1057,11 +1168,6 @@ static long ane_drm_ioctl(struct file *file, unsigned int cmd,
 			  long (*dispatch)(struct file *, unsigned int,
 					   unsigned long))
 {
-	struct drm_file *filp = file->private_data;
-	struct drm_device *drm = filp->minor->dev;
-	struct ane_device *ane = drm->dev_private;
-	long err;
-
 	/* Reject anything outside the drm type ('d') namespace outright, and
 	 * core ioctls that would read a DRM master the accel node does not
 	 * have (GET_UNIQUE, GET_MAP, ... dereference NULL); clients need
@@ -1078,18 +1184,7 @@ static long ane_drm_ioctl(struct file *file, unsigned int cmd,
 	    _IOC_NR(cmd) >= DRM_COMMAND_END)
 		return -ENOTTY;
 
-	mutex_lock(&ane->pm_lock);
-	err = pm_runtime_resume_and_get(ane->dev);
-	if (err < 0)
-		goto unlock_pm;
-
-	err = dispatch(file, cmd, arg);
-
-	pm_runtime_put_autosuspend(ane->dev);
-
-unlock_pm:
-	mutex_unlock(&ane->pm_lock);
-	return err;
+	return dispatch(file, cmd, arg);
 }
 
 static long ane_drm_unlocked_ioctl(struct file *file, unsigned int cmd,
@@ -1098,7 +1193,7 @@ static long ane_drm_unlocked_ioctl(struct file *file, unsigned int cmd,
 	return ane_drm_ioctl(file, cmd, arg, drm_ioctl);
 }
 
-/* 32-bit callers get the same command filter and PM reference. */
+/* 32-bit callers get the same command filter. */
 #ifdef CONFIG_COMPAT
 static long ane_drm_compat_ioctl(struct file *file, unsigned int cmd,
 				 unsigned long arg)
@@ -1137,49 +1232,7 @@ static int ane_drm_release(struct inode *inode, struct file *file)
 	return err;
 }
 
-static int ane_drm_mmap(struct file *file, struct vm_area_struct *vma)
-{
-	struct drm_gem_object *gem;
-	struct ane_bo *bo;
-	int err;
-
-	err = drm_gem_mmap(file, vma);
-	if (err < 0)
-		return err;
-
-	/*
-	 * Set vm_pgoff (used as a fake buffer offset by DRM) to 0 and map the
-	 * whole buffer from the start.
-	 */
-	vma->vm_pgoff = 0;
-	gem = vma->vm_private_data;
-	bo = to_bo(gem);
-
-	if (vma_pages(vma) == 0)
-		return -ENXIO;
-
-	/*
-	 * Cacheable CPU mapping when bit 1 of map_mode is set, paired with
-	 * IOMMU_CACHE DART descriptors: device accesses cohere with the CPU
-	 * caches and read-back stops paying uncached-mode DRAM latency.
-	 * Default (bit clear) keeps the write-combine mapping. VM_IO stays
-	 * set either way (no struct-page identity is promised).
-	 */
-	vm_flags_mod(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP, VM_PFNMAP);
-
-	if (map_mode & 2) {
-		vma->vm_page_prot =
-			pgprot_decrypted(vm_get_page_prot(vma->vm_flags));
-	} else {
-		vma->vm_page_prot =
-			pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
-		vma->vm_page_prot = pgprot_decrypted(vma->vm_page_prot);
-	}
-
-	return vm_map_pages(vma, bo->pages, bo->npages);
-}
-
-static const struct file_operations ane_drm_fops = {
+VISIBLE_IF_KUNIT const struct file_operations ane_drm_fops = {
 	.owner = THIS_MODULE,
 	.fop_flags = FOP_UNSIGNED_OFFSET,
 	.open = accel_open,
@@ -1189,8 +1242,9 @@ static const struct file_operations ane_drm_fops = {
 	.poll = drm_poll,
 	.read = drm_read,
 	.llseek = noop_llseek,
-	.mmap = ane_drm_mmap,
+	.mmap = drm_gem_mmap,
 };
+EXPORT_SYMBOL_IF_KUNIT(ane_drm_fops);
 
 static const struct drm_driver ane_drm_driver = {
 	.driver_features = DRIVER_GEM | DRIVER_COMPUTE_ACCEL,
@@ -1491,6 +1545,7 @@ static int ane_platform_probe(struct platform_device *pdev)
 
 	dev_info(dev, "loaded ane\n");
 
+	device_enable_async_suspend(dev);
 	pm_runtime_put_autosuspend(dev);
 	return 0;
 
@@ -1543,6 +1598,7 @@ static void ane_platform_remove(struct platform_device *pdev)
 	ane_reclaim_preserved(ane);
 	list_for_each_entry_safe(bo, tmp, &ane->bo_list, node)
 		ane_iommu_unmap_pages(ane, bo);
+	ane_mm_release_retained(ane);
 	drm_mm_takedown(&ane->mm);
 
 	ane_detach_genpd(ane);
@@ -1809,9 +1865,69 @@ static void ane_remove_wedged_unlocks_locks_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&ane->pm_lock));
 }
 
+/* Stands in for drm_ioctl(), which reads and writes user memory. */
+static long ane_ioctl_test_dispatch(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct drm_file *priv = file->private_data;
+	struct ane_device *ane = priv->minor->dev->dev_private;
+
+	return mutex_is_locked(&ane->pm_lock) ? -EDEADLK : 0;
+}
+
+/* User memory that faults for long must not hold up open and close. */
+static void ane_ioctl_copies_unlocked_test(struct kunit *test)
+{
+	struct ane_remove_test_ctx *ctx = ane_remove_test_setup(test);
+	struct ane_device *ane = ctx->ane;
+	struct drm_minor *minor;
+	struct drm_file *priv;
+	struct file *file;
+
+	minor = kunit_kzalloc(test, sizeof(*minor), GFP_KERNEL);
+	priv = kunit_kzalloc(test, sizeof(*priv), GFP_KERNEL);
+	file = kunit_kzalloc(test, sizeof(*file), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, minor);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	KUNIT_ASSERT_NOT_NULL(test, file);
+	ane->drm.dev_private = ane;
+	minor->dev = &ane->drm;
+	priv->minor = minor;
+	file->private_data = priv;
+
+	pm_runtime_enable(&ctx->pdev->dev);
+	KUNIT_EXPECT_EQ(test, ane_drm_ioctl(file, DRM_IOCTL_ANE_SUBMIT, 0,
+					    ane_ioctl_test_dispatch), 0);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&ane->pm_lock));
+	pm_runtime_disable(&ctx->pdev->dev);
+}
+
+static int ane_powered_test_fn(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct ane_device *ane = drm->dev_private;
+
+	lockdep_assert_held(&ane->pm_lock);
+	return atomic_read(&ane->dev->power.usage_count);
+}
+
+/* The requests themselves run with pm_lock and one PM reference. */
+static void ane_powered_test(struct kunit *test)
+{
+	struct ane_remove_test_ctx *ctx = ane_remove_test_setup(test);
+	struct ane_device *ane = ctx->ane;
+
+	ane->drm.dev_private = ane;
+	pm_runtime_enable(&ctx->pdev->dev);
+	KUNIT_EXPECT_EQ(test, ane_powered(&ane->drm, NULL, NULL, ane_powered_test_fn), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->pdev->dev.power.usage_count), 0);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&ane->pm_lock));
+	pm_runtime_disable(&ctx->pdev->dev);
+}
+
 static struct kunit_case ane_remove_test_cases[] = {
 	KUNIT_CASE(ane_remove_perf_exit_error_unlocks_locks_test),
 	KUNIT_CASE(ane_remove_wedged_unlocks_locks_test),
+	KUNIT_CASE(ane_ioctl_copies_unlocked_test),
+	KUNIT_CASE(ane_powered_test),
 	{}
 };
 

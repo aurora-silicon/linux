@@ -57,7 +57,8 @@ const BASE: Config = Config {
     perf: Some(&PERF),
     opps: OPPS,
     // The no-map tables are needed until the boot loader adds the UAT ranges to /memory. The
-    // rest is the policy the M4 Pro has run with; none of it was tested otherwise.
+    // rest is the policy the M4 Pro has run with; none of it was tested otherwise, except the
+    // shared pool window split.
     uat_quirks: UatQuirks {
         reserved_tables: true,
         clean_tables: true,
@@ -66,7 +67,7 @@ const BASE: Config = Config {
         handoff_slot: 0xffff_ffff,
         handoff_unk2: 0,
         native_gpu_permissions: true,
-        narrow_pool_window: true,
+        narrow_pool_window: false,
     },
     region_c: Some(&REGION_C),
     chip: None,
@@ -298,56 +299,6 @@ const BUILD_25G83: fw::variant::Build = fw::variant::Build {
     config: None,
 };
 
-/// The ranges iBoot fills in the 26B123 G16S TEXT: 0x224, 0x23c, the 39 boot parameter records
-/// from 0x5d88c and the two tunable tables at 0x5dabd/0x5de0d.
-pub(crate) const BOOT_FILLED_26B123: &[(u32, u32)] = &[
-    (0x224, 4),
-    (0x23c, 8),
-    (0x5d894, 8),
-    (0x5d8a4, 8),
-    (0x5d8b4, 8),
-    (0x5d8c4, 8),
-    (0x5d8d4, 8),
-    (0x5d8e4, 8),
-    (0x5d8f4, 8),
-    (0x5d904, 4),
-    (0x5d910, 1),
-    (0x5d919, 8),
-    (0x5d929, 8),
-    (0x5d939, 4),
-    (0x5d945, 8),
-    (0x5d955, 1),
-    (0x5d95e, 1),
-    (0x5d967, 8),
-    (0x5d977, 8),
-    (0x5d987, 8),
-    (0x5d997, 8),
-    (0x5d9a7, 8),
-    (0x5d9b7, 8),
-    (0x5d9c7, 8),
-    (0x5d9d7, 8),
-    (0x5d9e7, 8),
-    (0x5d9f7, 8),
-    (0x5da07, 8),
-    (0x5da17, 8),
-    (0x5da27, 4),
-    (0x5da33, 8),
-    (0x5da43, 4),
-    (0x5da4f, 4),
-    (0x5da5b, 8),
-    (0x5da6b, 8),
-    (0x5da7b, 1),
-    (0x5da84, 8),
-    (0x5da94, 8),
-    (0x5daa4, 4),
-    (0x5dab0, 1),
-    (0x5dab9, 4),
-    (0x5dac0, 1),
-    (0x5dac1, 0x34c),
-    (0x5de10, 1),
-    (0x5de11, 0x34c),
-];
-
 /// The macOS 27.2 boot firmware (iBoot mBoot-20457.41.3) loads the 26B123 GPU firmware: the
 /// M4 Max's TEXT and DATA sizes, record offsets and interface.
 const BUILD_26B123: fw::variant::Build = fw::variant::Build {
@@ -362,7 +313,7 @@ const BUILD_26B123: fw::variant::Build = fw::variant::Build {
             text_size: 0x64000,
             data_size: 0xcc000,
             entropy: &[[0x5d88c, 0x5d96f]],
-            boot_filled: BOOT_FILLED_26B123,
+            boot_filled: super::t604x::BOOT_FILLED_26B123,
             text_sha256: [
                 0x7b, 0x99, 0x6e, 0xe7, 0x65, 0x38, 0x2c, 0x13, 0xb3, 0x6c, 0x5d, 0xc8, 0xc3, 0xa5,
                 0xb1, 0x4e, 0x63, 0x59, 0x5d, 0x1f, 0xd3, 0x24, 0x79, 0xa4, 0x61, 0xa4, 0xa9, 0x68,

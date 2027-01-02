@@ -2,8 +2,11 @@
 /*
  * DisplayPort over Thunderbolt on Apple silicon: the pieces that bring up a
  * DP tunnel live in the Thunderbolt glue, appledrm, the ATC PHY and the
- * display crossbar. They find each other with symbol_get(), so none of these
- * modules has to be built or loaded for the others to work.
+ * display crossbar. None of these modules has to be built or loaded for the
+ * others to work: appledrm calls the PHYs and the crossbar through the
+ * operations they register (struct apple_atc_dp_ops, struct apple_t6050_dp_ops
+ * and struct apple_dpxbar_ops), and finds the Thunderbolt glue with
+ * symbol_get().
  */
 #ifndef _LINUX_SOC_APPLE_DP_TUNNEL_H_
 #define _LINUX_SOC_APPLE_DP_TUNNEL_H_
@@ -16,6 +19,11 @@
 struct device_node;
 struct mux_control;
 struct phy;
+
+/* The router drains callbacks before retiring a binding. */
+struct apple_dp_tunnel_binding {
+	int (*sleep_release)(struct apple_dp_tunnel_binding *binding);
+};
 
 /*
  * appledrm: route a display pipeline to (active) or away from (!active) the
@@ -36,7 +44,8 @@ struct phy;
  */
 int apple_dcp_tb_dp_tunnel(struct device_node *connector_np, unsigned int dpin,
 			   u64 generation, bool active,
-			   int (*set_active)(void *binding, bool active), void *binding);
+			   int (*set_active)(void *binding, bool active),
+			   struct apple_dp_tunnel_binding *binding);
 
 /*
  * Thunderbolt glue: is the tunnel handed to appledrm with @binding still
@@ -118,19 +127,12 @@ static inline int apple_dp_tunnel_t8132_rate_ok(u8 rate, u8 other)
 }
 
 /*
- * T6030 and T8132: keep the source owning the pixel clock across rate changes
- * and stop.
+ * T6030 and T8132: identify the source across rate changes and stop.
+ * On T8132, a rate conflict during link retraining releases the caller's
+ * previous clock and leaves the peer running.
  */
 int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 				    unsigned int dpin, u8 rate);
-
-/*
- * T6050 ATC PHY in USB4/TBT mode: run tunnel pixel clock @clock (1-4, which
- * feeds the display crossbar's pixel clock @clock) at DP link rate code @rate
- * (0x06 RBR, 0x0a HBR, 0x14 HBR2, 0x1e HBR3, 0x81 UHBR10, 0x82 UHBR20), or
- * stop it (@rate == 0). A running clock holds its clock gate.
- */
-int apple_t6050_dp_tunnel_clock(struct phy *phy, unsigned int clock, u8 rate);
 
 /*
  * ATC PHY: wake the DP clock path of a PHY in Thunderbolt/USB4 mode ahead of
@@ -140,32 +142,95 @@ int apple_t6050_dp_tunnel_clock(struct phy *phy, unsigned int clock, u8 rate);
 int apple_atc_dp_tunnel_open(struct phy *phy);
 
 /*
- * Display crossbar: take the connection of an already selected output down or
- * bring it back up (clock gates and enables) around a link reconfiguration.
- * The mux selection is left alone; link_down() also leaves the ATC output
- * enable set and link_up() re-asserts it. The caller keeps the output
- * selected (holds the mux) around both. Supports t8103 and T602X crossbars.
+ * The operations below belong to optional providers. Each kind has the same
+ * four functions:
+ *
+ * *_register_ops() and *_unregister_ops() are for the provider's module init
+ * and exit. There is one provider at a time: registering returns -EBUSY if
+ * there is one. Unregistering waits for the calls in flight.
+ *
+ * *_get_ops() returns the provider's operations, or NULL if there is no
+ * provider: the caller then takes its own fallback. Unless it returned NULL,
+ * call *_put_ops() right after using them. All may sleep.
  */
-/* Fixed DP PHY: obtain its live clock and coding; other PHYs return unsupported. */
-int apple_dp_phy_link_config(struct phy *phy, unsigned int *pclk, bool *uhbr);
 
-/* Configure a selected, inactive route on the four-clock crossbar layout. */
-int apple_dpxbar_link_configure(struct mux_control *mux, unsigned int pclk, bool uhbr);
-int apple_dpxbar_link_down(struct mux_control *mux);
-int apple_dpxbar_link_up(struct mux_control *mux);
-/* The output routes on select and runs its clocks only between link up and down. */
-bool apple_dpxbar_clocks_on_link(struct mux_control *mux);
-/* A never-selected output is already idle (no preselect register write needed). */
-bool apple_dpxbar_idle_unselected(struct mux_control *mux);
-int apple_dpxbar_tunnel_select_source(struct mux_control *mux, int state);
+/* ATC PHY: DP tunnel clocks, see apple_atc_dp_tunnel_open() and so on above. */
+struct apple_atc_dp_ops {
+	int (*tunnel_open)(struct phy *phy);
+	int (*tunnel_rate)(struct phy *phy, unsigned int dpin, u8 rate);
+	int (*tunnel_rate_source)(struct phy *phy, unsigned int source,
+				  unsigned int dpin, u8 rate);
+};
+
+int apple_atc_dp_register_ops(const struct apple_atc_dp_ops *ops);
+void apple_atc_dp_unregister_ops(const struct apple_atc_dp_ops *ops);
+const struct apple_atc_dp_ops *apple_atc_dp_get_ops(void);
+void apple_atc_dp_put_ops(void);
+
+/* T6050 DP and Type-C combo PHY. Both return -EOPNOTSUPP for other PHYs. */
+struct apple_t6050_dp_ops {
+	/* Fixed DP PHY: obtain its live clock and coding. */
+	int (*link_config)(struct phy *phy, unsigned int *pclk, bool *uhbr);
+	/*
+	 * PHY in USB4/TBT mode: run tunnel pixel clock @clock (1-4, which
+	 * feeds the display crossbar's pixel clock @clock) at DP link rate
+	 * code @rate (0x06 RBR, 0x0a HBR, 0x14 HBR2, 0x1e HBR3, 0x81 UHBR10,
+	 * 0x82 UHBR20), or stop it (@rate == 0). A running clock holds its
+	 * clock gate.
+	 */
+	int (*tunnel_clock)(struct phy *phy, unsigned int clock, u8 rate);
+};
+
+int apple_t6050_dp_register_ops(const struct apple_t6050_dp_ops *ops);
+void apple_t6050_dp_unregister_ops(const struct apple_t6050_dp_ops *ops);
+const struct apple_t6050_dp_ops *apple_t6050_dp_get_ops(void);
+void apple_t6050_dp_put_ops(void);
+
+/* Display crossbar. */
+struct apple_dpxbar_ops {
+	/* Configure a selected, inactive route on the four-clock crossbar layout. */
+	int (*link_configure)(struct mux_control *mux, unsigned int pclk, bool uhbr);
+	/*
+	 * Take the connection of an already selected output down or bring it
+	 * back up (clock gates and enables) around a link reconfiguration.
+	 * The mux selection is left alone; link_down() also leaves the ATC
+	 * output enable set and link_up() re-asserts it. The caller keeps the
+	 * output selected (holds the mux) around both.
+	 */
+	int (*link_down)(struct mux_control *mux);
+	int (*link_up)(struct mux_control *mux);
+	/* The output routes on select and runs its clocks only between link up and down. */
+	bool (*clocks_on_link)(struct mux_control *mux);
+	/* A never-selected output is already idle (no preselect register write needed). */
+	bool (*idle_unselected)(struct mux_control *mux);
+	/* Point a DP IN output at source @state (-1: reset) before DCP probes AUX. */
+	int (*tunnel_select_source)(struct mux_control *mux, int state);
+	/*
+	 * Point a DP IN output that is not selected yet at source @state
+	 * without bringing the connection up, or back at its idle source
+	 * (MUX_IDLE_DISCONNECT). The later mux selection does the rest.
+	 * -EOPNOTSUPP on T602X crossbars.
+	 */
+	int (*preselect)(struct mux_control *mux, int state);
+};
+
+int apple_dpxbar_register_ops(const struct apple_dpxbar_ops *ops);
+void apple_dpxbar_unregister_ops(const struct apple_dpxbar_ops *ops);
+const struct apple_dpxbar_ops *apple_dpxbar_get_ops(void);
+void apple_dpxbar_put_ops(void);
 
 /*
- * Display crossbar: point a DP IN output that is not selected yet at source
- * @state without bringing the connection up, or back at its idle source
- * (MUX_IDLE_DISCONNECT). The later mux selection does the rest.
- * -EOPNOTSUPP on T602X crossbars.
+ * Display crossbar AUX-only routing (T8142/T6050 layout): temporarily point
+ * an unselected output at an AP AUX source (9 = AUX0, 10 = AUX1) and enable
+ * its route clocks for AUX transfers, then tear them down on release.
+ * Returns -EBUSY if a DCP source is selected on the output, its video link
+ * is active, or AUX is already held; -EINVAL for unsupported selectors;
+ * -ENODEV if the crossbar is unbound; and -EOPNOTSUPP on other layouts.
  */
-int apple_dpxbar_preselect(struct mux_control *mux, int state);
+#define APPLE_DPXBAR_SRC_AUX0	9U
+#define APPLE_DPXBAR_SRC_AUX1	10U
+int apple_dpxbar_aux_acquire(struct mux_control *mux, unsigned int aux_src);
+void apple_dpxbar_aux_release(struct mux_control *mux);
 
 /* Shared with the pure fabric classifier; a partial named pair is invalid. */
 static inline bool apple_dp_tunnel_wiring_dual(unsigned int endpoints,

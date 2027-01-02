@@ -3,6 +3,8 @@
  * The receive FIFO never empties and the send FIFO never gains space.
  */
 #include <kunit/test.h>
+#include <linux/kthread.h>
+#include <linux/sched/signal.h>
 
 static void apple_g17_test_rx(struct apple_mbox *mbox,
 			      struct apple_mbox_msg msg, void *cookie)
@@ -119,9 +121,25 @@ static void apple_g17_v8_excluded_test(struct kunit *test)
 struct apple_g17_fast_ctx {
 	unsigned int fast_calls;
 	unsigned int slow_calls;
+	unsigned int remaining;
+	unsigned int defer_at;
+	bool finite;
 	bool accept_fast;
 	struct apple_mbox_msg last_slow;
 };
+
+static void apple_g17_fast_advance_fifo(struct apple_mbox *mbox,
+					struct apple_g17_fast_ctx *ctx)
+{
+	if (!ctx->finite)
+		return;
+	if (ctx->remaining > 0)
+		ctx->remaining--;
+	if (ctx->remaining == 0)
+		writel(mbox->hw->control_empty, mbox->regs + mbox->hw->i2a_control);
+	else
+		writeq(0x10000ULL + ctx->remaining, mbox->regs + mbox->hw->i2a_recv0);
+}
 
 static bool apple_g17_test_rx_fast(struct apple_mbox *mbox,
 				   struct apple_mbox_msg msg, void *cookie)
@@ -129,7 +147,10 @@ static bool apple_g17_test_rx_fast(struct apple_mbox *mbox,
 	struct apple_g17_fast_ctx *ctx = cookie;
 
 	ctx->fast_calls++;
-	return ctx->accept_fast;
+	if (!ctx->accept_fast || (ctx->defer_at && ctx->fast_calls == ctx->defer_at))
+		return false;
+	apple_g17_fast_advance_fifo(mbox, ctx);
+	return true;
 }
 
 static void apple_g17_test_rx_slow(struct apple_mbox *mbox,
@@ -139,6 +160,7 @@ static void apple_g17_test_rx_slow(struct apple_mbox *mbox,
 
 	ctx->slow_calls++;
 	ctx->last_slow = msg;
+	apple_g17_fast_advance_fifo(mbox, ctx);
 }
 
 static void apple_g17_hardirq_fast_defer_and_flood_test(struct kunit *test)
@@ -158,6 +180,7 @@ static void apple_g17_hardirq_fast_defer_and_flood_test(struct kunit *test)
 		.cookie = &ctx,
 	};
 	void *regs = kunit_kzalloc(test, 32, GFP_KERNEL);
+	unsigned int cycle;
 
 	KUNIT_ASSERT_NOT_NULL(test, regs);
 	mbox.regs = (void __iomem *)regs;
@@ -179,18 +202,122 @@ static void apple_g17_hardirq_fast_defer_and_flood_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, mbox.rx_deferred_valid);
 	KUNIT_EXPECT_EQ(test, ctx.slow_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx.last_slow.msg0, 0x12345678ULL);
+	KUNIT_EXPECT_EQ(test, mbox.rx_flood_streak, 0U);
 
-	/* Saturated flood drains exactly one budget in hardirq and sleeps in thread without doubling. */
-	ctx.accept_fast = true;
-	ctx.fast_calls = 0;
-	ctx.slow_calls = 0;
+	/* Exact-budget drain that empties the FIFO finishes in hardirq with no flood. */
+	ctx = (struct apple_g17_fast_ctx){
+		.accept_fast = true,
+		.finite = true,
+		.remaining = APPLE_G17_MBOX_RX_BUDGET,
+	};
+	writel(0, mbox.regs);
+	KUNIT_EXPECT_EQ(test, apple_mbox_recv_hardirq(0, &mbox), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx.fast_calls, (unsigned int)APPLE_G17_MBOX_RX_BUDGET);
+	KUNIT_EXPECT_FALSE(test, mbox.rx_flooded);
+	KUNIT_EXPECT_EQ(test, mbox.rx_flood_streak, 0U);
+
+	/*
+	 * Finite burst exceeding one 64-message hardirq budget continues in
+	 * threaded fast-path without sleeping and resets the flood streak.
+	 */
+	ctx = (struct apple_g17_fast_ctx){
+		.accept_fast = true,
+		.finite = true,
+		.remaining = 150,
+	};
 	writel(0, mbox.regs);
 	KUNIT_EXPECT_EQ(test, apple_mbox_recv_hardirq(0, &mbox), IRQ_WAKE_THREAD);
 	KUNIT_EXPECT_EQ(test, ctx.fast_calls, (unsigned int)APPLE_G17_MBOX_RX_BUDGET);
 	KUNIT_EXPECT_TRUE(test, mbox.rx_flooded);
+	KUNIT_EXPECT_EQ(test, mbox.rx_flood_streak, 1U);
+	KUNIT_EXPECT_EQ(test, apple_mbox_recv_irq(0, &mbox), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx.fast_calls, 150U);
+	KUNIT_EXPECT_EQ(test, ctx.slow_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, mbox.rx_flooded);
+	KUNIT_EXPECT_EQ(test, mbox.rx_flood_streak, 0U);
+
+	/* Mid-burst deferral during threaded fast-drain hands off cleanly to rx(). */
+	ctx = (struct apple_g17_fast_ctx){
+		.accept_fast = true,
+		.finite = true,
+		.remaining = 100,
+		.defer_at = APPLE_G17_MBOX_RX_BUDGET + 6,
+	};
+	writel(0, mbox.regs);
+	KUNIT_EXPECT_EQ(test, apple_mbox_recv_hardirq(0, &mbox), IRQ_WAKE_THREAD);
+	KUNIT_EXPECT_EQ(test, apple_mbox_recv_irq(0, &mbox), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx.fast_calls, (unsigned int)APPLE_G17_MBOX_RX_BUDGET + 6U);
+	KUNIT_EXPECT_EQ(test, ctx.slow_calls, 100U - (APPLE_G17_MBOX_RX_BUDGET + 5U));
+	KUNIT_EXPECT_FALSE(test, mbox.rx_deferred_valid);
+	KUNIT_EXPECT_FALSE(test, mbox.rx_flooded);
+	KUNIT_EXPECT_EQ(test, mbox.rx_flood_streak, 0U);
+
+	/*
+	 * Permanently saturated FIFO drains the burst grace window on cycle 1,
+	 * then stops doubling in the thread and ramps into progressive backoff.
+	 */
+	ctx = (struct apple_g17_fast_ctx){ .accept_fast = true };
+	writel(0, mbox.regs);
+	KUNIT_EXPECT_EQ(test, apple_mbox_recv_hardirq(0, &mbox), IRQ_WAKE_THREAD);
+	KUNIT_EXPECT_EQ(test, ctx.fast_calls, (unsigned int)APPLE_G17_MBOX_RX_BUDGET);
+	KUNIT_EXPECT_TRUE(test, mbox.rx_flooded);
+	KUNIT_EXPECT_EQ(test, mbox.rx_flood_streak, 1U);
 	KUNIT_EXPECT_EQ(test, apple_mbox_recv_irq(0, &mbox), IRQ_HANDLED);
 	KUNIT_EXPECT_FALSE(test, mbox.rx_flooded);
+	KUNIT_EXPECT_EQ(test, ctx.fast_calls,
+			(unsigned int)APPLE_G17_MBOX_RX_BURST_BATCHES *
+			APPLE_G17_MBOX_RX_BUDGET);
 	KUNIT_EXPECT_EQ(test, ctx.slow_calls, 0U);
+	KUNIT_EXPECT_EQ(test, mbox.rx_flood_streak,
+			(unsigned int)APPLE_G17_MBOX_RX_BURST_BATCHES);
+
+	for (cycle = APPLE_G17_MBOX_RX_BURST_BATCHES + 1;
+	     cycle <= APPLE_G17_MBOX_RX_LIGHT_BACKOFF_STREAK; cycle++) {
+		ctx.fast_calls = 0;
+		ctx.slow_calls = 0;
+		KUNIT_EXPECT_EQ(test, apple_mbox_recv_hardirq(0, &mbox), IRQ_WAKE_THREAD);
+		KUNIT_EXPECT_EQ(test, ctx.fast_calls, (unsigned int)APPLE_G17_MBOX_RX_BUDGET);
+		KUNIT_EXPECT_TRUE(test, mbox.rx_flooded);
+		KUNIT_EXPECT_EQ(test, apple_mbox_recv_irq(0, &mbox), IRQ_HANDLED);
+		KUNIT_EXPECT_FALSE(test, mbox.rx_flooded);
+		KUNIT_EXPECT_EQ(test, ctx.fast_calls, (unsigned int)APPLE_G17_MBOX_RX_BUDGET);
+		KUNIT_EXPECT_EQ(test, ctx.slow_calls, 0U);
+		KUNIT_EXPECT_EQ(test, mbox.rx_flood_streak, cycle);
+	}
+
+	/* Draining to an empty FIFO resets the flood streak immediately. */
+	ctx = (struct apple_g17_fast_ctx){
+		.accept_fast = true,
+		.finite = true,
+		.remaining = 1,
+	};
+	writel(0, mbox.regs);
+	KUNIT_EXPECT_EQ(test, apple_mbox_recv_hardirq(0, &mbox), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx.fast_calls, 1U);
+	KUNIT_EXPECT_EQ(test, mbox.rx_flood_streak, 0U);
+
+	/* Threaded-only (no rx_fast) shares the same burst grace and flood bound. */
+	mbox.rx_fast = NULL;
+	ctx = (struct apple_g17_fast_ctx){ .finite = true, .remaining = 150 };
+	writel(0, mbox.regs);
+	KUNIT_EXPECT_EQ(test, apple_mbox_recv_hardirq(0, &mbox), IRQ_WAKE_THREAD);
+	KUNIT_EXPECT_EQ(test, apple_mbox_recv_irq(0, &mbox), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx.slow_calls, 150U);
+	KUNIT_EXPECT_EQ(test, mbox.rx_flood_streak, 0U);
+
+	ctx = (struct apple_g17_fast_ctx){ 0 };
+	writel(0, mbox.regs);
+	KUNIT_EXPECT_EQ(test, apple_mbox_recv_irq(0, &mbox), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx.slow_calls,
+			(unsigned int)APPLE_G17_MBOX_RX_BURST_BATCHES *
+			APPLE_G17_MBOX_RX_BUDGET);
+	KUNIT_EXPECT_EQ(test, mbox.rx_flood_streak,
+			(unsigned int)APPLE_G17_MBOX_RX_BURST_BATCHES);
+	ctx.slow_calls = 0;
+	KUNIT_EXPECT_EQ(test, apple_mbox_recv_irq(0, &mbox), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx.slow_calls, (unsigned int)APPLE_G17_MBOX_RX_BUDGET);
+	KUNIT_EXPECT_EQ(test, mbox.rx_flood_streak,
+			(unsigned int)APPLE_G17_MBOX_RX_BURST_BATCHES + 1U);
 }
 
 struct apple_v4_burst_ctx {
@@ -282,11 +409,90 @@ static void apple_v4_outer_lock_drain_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, popped.msg1, 0x25U);
 }
 
+struct apple_mbox_sigkill_ctx {
+	struct apple_mbox *mbox;
+	struct apple_mbox_msg msg;
+	struct completion ready;
+	struct completion go;
+	struct completion done;
+	int ret;
+};
+
+static int apple_mbox_sigkill_sender(void *data)
+{
+	struct apple_mbox_sigkill_ctx *ctx = data;
+
+	allow_signal(SIGKILL);
+	complete(&ctx->ready);
+	wait_for_completion(&ctx->go);
+	ctx->ret = apple_mbox_send(ctx->mbox, ctx->msg, false);
+	complete(&ctx->done);
+	return 0;
+}
+
+static void apple_mbox_tx_wait_ignores_sigkill_test(struct kunit *test)
+{
+	const struct apple_mbox_hw hw = {
+		.a2i_control = 0,
+		.a2i_send0 = 8,
+		.a2i_send1 = 16,
+		.control_full = BIT(16),
+	};
+	struct apple_mbox mbox = {
+		.hw = &hw,
+		.irq_send_empty = 0,
+		.tx_irq_unmasked = true,
+	};
+	struct apple_mbox_sigkill_ctx ctx = {
+		.mbox = &mbox,
+		.msg = { .msg0 = 0x008300000000000aULL, .msg1 = 0x21 },
+		.ret = -EINVAL,
+	};
+	struct task_struct *task;
+	void *regs = kunit_kzalloc(test, 32, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	mbox.regs = (void __iomem *)regs;
+	writel(BIT(16), mbox.regs);
+	spin_lock_init(&mbox.tx_lock);
+	init_completion(&mbox.tx_empty);
+	init_completion(&ctx.ready);
+	init_completion(&ctx.go);
+	init_completion(&ctx.done);
+
+	task = kthread_create(apple_mbox_sigkill_sender, &ctx,
+			      "mbox-sigkill-kunit");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	get_task_struct(task);
+	wake_up_process(task);
+
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx.ready, 2 * HZ), 0UL);
+	send_sig(SIGKILL, task, 1);
+	complete(&ctx.go);
+
+	/* Pending SIGKILL must not abort the TX FIFO wait with -ERESTARTSYS. */
+	msleep(20);
+	KUNIT_EXPECT_FALSE(test, completion_done(&ctx.done));
+
+	writel(0, mbox.regs);
+	complete_all(&mbox.tx_empty);
+
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx.done, 2 * HZ), 0UL);
+	put_task_struct(task);
+
+	KUNIT_EXPECT_EQ(test, ctx.ret, 0);
+	KUNIT_EXPECT_EQ(test, readq_relaxed(mbox.regs + hw.a2i_send0), ctx.msg.msg0);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_MBOX_MSG1_MSG,
+					readq_relaxed(mbox.regs + hw.a2i_send1)),
+			ctx.msg.msg1);
+}
+
 static struct kunit_case apple_g17_stall_cases[] = {
 	KUNIT_CASE(apple_g17_rx_flood_bounded_test),
 	KUNIT_CASE(apple_g17_hardirq_fast_defer_and_flood_test),
 	KUNIT_CASE(apple_g17_v8_excluded_test),
 	KUNIT_CASE(apple_g17_tx_stall_bounded_test),
+	KUNIT_CASE(apple_mbox_tx_wait_ignores_sigkill_test),
 	KUNIT_CASE(apple_g17_rx_util_min_test),
 	KUNIT_CASE(apple_v4_outer_lock_drain_test),
 	{ }

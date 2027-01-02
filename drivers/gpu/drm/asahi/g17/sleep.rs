@@ -791,6 +791,7 @@ impl Firmware {
         // VAs would be written into table[qid]+8 by QueueConfig (command 0xf).
         // Vacate slots and free QIDs so post-restore clients allocate them fresh.
         self.queues.retire_for_cold_boot();
+        shared.clear_all_render_missed_events();
         // Dropping the retired pairs only returns their rings to the stock, where
         // written rings stay mapped in the kernel-lower window. Release that
         // storage locally (no firmware teardown command) so a new Queue::render

@@ -12,20 +12,46 @@
 #include "xe_pci_rebar.h"
 #include "xe_printk.h"
 
-static void resize_bar(struct xe_device *xe, int resno, resource_size_t size)
+static int resize_bar(struct xe_device *xe, int resno, int bar_size)
 {
 	struct pci_dev *pdev = to_pci_dev(xe->drm.dev);
-	int bar_size = pci_rebar_bytes_to_size(size);
 	int ret;
 
 	ret = pci_resize_resource(pdev, resno, bar_size, 0);
-	if (ret) {
-		xe_info(xe, "Failed to resize BAR%d to %dMiB (%pe). Consider enabling 'Resizable BAR' support in your BIOS\n",
-			resno, 1 << bar_size, ERR_PTR(ret));
-		return;
-	}
+	if (ret)
+		return ret;
 
 	xe_info(xe, "BAR%d resized to %dMiB\n", resno, 1 << bar_size);
+	return 0;
+}
+
+/*
+ * Without a forced size, try the largest supported size first and step down
+ * through the smaller supported sizes while the host bridge aperture has no
+ * room (-ENOSPC). pci_resize_resource() restores the previous BAR on failure,
+ * so each attempt starts from the original layout. Stop at the current size.
+ */
+static int resize_bar_fit(struct xe_device *xe, int resno, int bar_size,
+			  resource_size_t current_size)
+{
+	struct pci_dev *pdev = to_pci_dev(xe->drm.dev);
+	u64 sizes = pci_rebar_get_possible_sizes(pdev, resno);
+	int ret = -ENOSPC;
+
+	for (; bar_size >= 0 && pci_rebar_size_to_bytes(bar_size) > current_size;
+	     bar_size--) {
+		if (!(sizes & BIT_ULL(bar_size)))
+			continue;
+
+		ret = resize_bar(xe, resno, bar_size);
+		if (ret != -ENOSPC)
+			break;
+
+		xe_dbg(xe, "BAR%d: %dMiB does not fit the host aperture, trying a smaller size\n",
+		       resno, 1 << bar_size);
+	}
+
+	return ret;
 }
 
 /*
@@ -33,7 +59,7 @@ static void resize_bar(struct xe_device *xe, int resno, resource_size_t size)
  * @xe: xe device instance
  *
  * If vram_bar_size module param is set, attempt to set to the requested size
- * else set to maximum possible size.
+ * else set to the largest supported size that fits the host bridge aperture.
  */
 void xe_pci_rebar_resize(struct xe_device *xe)
 {
@@ -43,7 +69,7 @@ void xe_pci_rebar_resize(struct xe_device *xe)
 	resource_size_t current_size;
 	resource_size_t rebar_size;
 	struct resource *root_res;
-	int max_size, i;
+	int max_size, i, ret;
 	u32 pci_cmd;
 
 	/* gather some relevant info */
@@ -99,7 +125,14 @@ void xe_pci_rebar_resize(struct xe_device *xe)
 	pci_read_config_dword(pdev, PCI_COMMAND, &pci_cmd);
 	pci_write_config_dword(pdev, PCI_COMMAND, pci_cmd & ~PCI_COMMAND_MEMORY);
 
-	resize_bar(xe, LMEM_BAR, rebar_size);
+	if (force_vram_bar_size)
+		ret = resize_bar(xe, LMEM_BAR, pci_rebar_bytes_to_size(rebar_size));
+	else
+		ret = resize_bar_fit(xe, LMEM_BAR, pci_rebar_bytes_to_size(rebar_size),
+				     current_size);
+	if (ret)
+		xe_info(xe, "Failed to resize BAR%d to %lluMiB (%pe). Consider enabling 'Resizable BAR' support in your BIOS\n",
+			LMEM_BAR, (u64)rebar_size >> ilog2(SZ_1M), ERR_PTR(ret));
 
 	pci_assign_unassigned_bus_resources(pdev->bus);
 	pci_write_config_dword(pdev, PCI_COMMAND, pci_cmd);

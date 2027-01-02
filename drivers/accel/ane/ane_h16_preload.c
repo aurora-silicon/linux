@@ -28,7 +28,7 @@ static bool ane_h16_preload_block(const struct ane_h16_preload_rule *rule)
 static bool ane_h16_preload_rule_valid(const struct ane_h16_preload_rule *rule)
 {
 	size_t data_size;
-	u32 next = 8;
+	u64 next = 8;
 	unsigned int i;
 
 	data_size = ane_h16_preload_data_size(rule);
@@ -37,18 +37,18 @@ static bool ane_h16_preload_rule_valid(const struct ane_h16_preload_rule *rule)
 		return false;
 	if (ane_h16_preload_block(rule))
 		return !rule->cells && !rule->cell_count &&
-		       rule->patchbay_start + 8 < rule->patchbay_end &&
+		       (u64)rule->patchbay_start + 8 < rule->patchbay_end &&
 		       rule->zero_start >= rule->patchbay_end &&
 		       rule->zero_start <= rule->zero_end && rule->zero_end <= data_size;
 	if (!rule->cells || !rule->cell_count)
 		return false;
 	for (i = 0; i < rule->cell_count; i++) {
 		const struct ane_h16_preload_cell *c = &rule->cells[i];
+		u64 end = (u64)c->value + c->width;
 
-		if (!c->width || c->value < next ||
-		    c->value + c->width > data_size)
+		if (!c->width || c->value < next || end > data_size)
 			return false;
-		next = c->value + c->width + 8;
+		next = end + 8;
 	}
 	return rule->zero_start >= next - 8 && rule->zero_start <= rule->zero_end &&
 	       rule->zero_end <= data_size;
@@ -83,7 +83,7 @@ static int ane_h16_preload_block_framed(const struct ane_h16_preload_rule *rule,
 		width = get_unaligned_le32(bytes + pos + 4);
 		if (!width || width > rule->patchbay_end - pos - 8)
 			return -ENOEXEC;
-		pos += 8 + width;
+		pos += 8 + (size_t)width;
 	}
 	return 0;
 }
@@ -102,7 +102,7 @@ static size_t ane_h16_preload_hash_block(const struct ane_h16_preload_rule *rule
 
 		sha256_update(ctx, bytes + cursor, pos + 8 - cursor);
 		ane_h16_hash_zeros(ctx, width);
-		cursor = pos + 8 + width;
+		cursor = pos + 8 + (size_t)width;
 		pos = cursor;
 	}
 	return cursor;
@@ -146,7 +146,7 @@ int ane_h16_preload_digest(const struct ane_h16_preload_rule *rule,
 			continue;
 		sha256_update(&ctx, bytes + cursor, c->value - cursor);
 		ane_h16_hash_zeros(&ctx, c->width);
-		cursor = c->value + c->width;
+		cursor = (size_t)c->value + c->width;
 	}
 	sha256_update(&ctx, bytes + cursor, rule->zero_start - cursor);
 	ane_h16_hash_zeros(&ctx, rule->zero_end - rule->zero_start);
@@ -173,3 +173,108 @@ EXPORT_SYMBOL_GPL(ane_h16_preload_validate);
 
 MODULE_DESCRIPTION("H16 resident firmware identity validation");
 MODULE_LICENSE("Dual MIT/GPL");
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_FW_KUNIT_TEST) && !defined(MODULE)
+#include <kunit/test.h>
+
+static void ane_h16_preload_block_start_overflow_test(struct kunit *test)
+{
+	u8 text[64] = {};
+	u8 data[64] = {};
+	u8 digest[SHA256_DIGEST_SIZE];
+	struct ane_h16_preload_rule rule = {
+		.patchbay_start = U32_MAX - 3,
+		.patchbay_end = 16,
+		.zero_start = 16,
+		.zero_end = 16,
+		.text_size = sizeof(text),
+		.data_size = sizeof(data),
+	};
+
+	KUNIT_ASSERT_FALSE(test, ane_h16_preload_rule_valid(&rule));
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_preload_digest(&rule, text, sizeof(text),
+					       data, sizeof(data), digest),
+			-EINVAL);
+
+	rule.patchbay_start = U32_MAX - 7;
+	KUNIT_ASSERT_FALSE(test, ane_h16_preload_rule_valid(&rule));
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_preload_digest(&rule, text, sizeof(text),
+					       data, sizeof(data), digest),
+			-EINVAL);
+
+	/* Empty payload block (8-byte header only) stays rejected; 9-byte block is valid. */
+	rule.patchbay_start = 0;
+	rule.patchbay_end = 8;
+	KUNIT_EXPECT_FALSE(test, ane_h16_preload_rule_valid(&rule));
+	rule.patchbay_end = 9;
+	KUNIT_EXPECT_TRUE(test, ane_h16_preload_rule_valid(&rule));
+}
+
+static void ane_h16_preload_cell_end_overflow_test(struct kunit *test)
+{
+	static const struct ane_h16_preload_cell cells[] = {
+		{ .tag = "TEST", .value = U32_MAX - 7, .width = 16, .mutable = true },
+	};
+	u8 text[64] = {};
+	u8 data[64] = {};
+	u8 digest[SHA256_DIGEST_SIZE];
+	struct ane_h16_preload_rule rule = {
+		.cells = cells,
+		.cell_count = ARRAY_SIZE(cells),
+		.zero_start = 16,
+		.zero_end = 16,
+		.text_size = sizeof(text),
+		.data_size = sizeof(data),
+	};
+
+	KUNIT_ASSERT_FALSE(test, ane_h16_preload_rule_valid(&rule));
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_preload_digest(&rule, text, sizeof(text),
+					       data, sizeof(data), digest),
+			-EINVAL);
+}
+
+static void ane_h16_preload_cell_next_overflow_test(struct kunit *test)
+{
+	static const struct ane_h16_preload_cell wrap_cells[] = {
+		{ .tag = "AAA0", .value = U32_MAX - 15, .width = 8, .mutable = true },
+		{ .tag = "BBB1", .value = 4, .width = 4, .mutable = true },
+	};
+	static const struct ane_h16_preload_cell edge_cell[] = {
+		{ .tag = "EDGE", .value = U32_MAX - 8, .width = 8, .mutable = true },
+	};
+	struct ane_h16_preload_rule rule = {
+		.cells = wrap_cells,
+		.cell_count = ARRAY_SIZE(wrap_cells),
+		.zero_start = 8,
+		.zero_end = 8,
+		.text_size = 64,
+		.data_size = U32_MAX,
+	};
+
+	KUNIT_EXPECT_FALSE(test, ane_h16_preload_rule_valid(&rule));
+
+	/* A single cell ending exactly at U32_MAX with zero_start == U32_MAX is valid. */
+	rule.cells = edge_cell;
+	rule.cell_count = ARRAY_SIZE(edge_cell);
+	rule.zero_start = U32_MAX;
+	rule.zero_end = U32_MAX;
+	KUNIT_EXPECT_TRUE(test, ane_h16_preload_rule_valid(&rule));
+}
+
+static struct kunit_case ane_h16_preload_overflow_cases[] = {
+	KUNIT_CASE(ane_h16_preload_block_start_overflow_test),
+	KUNIT_CASE(ane_h16_preload_cell_end_overflow_test),
+	KUNIT_CASE(ane_h16_preload_cell_next_overflow_test),
+	{}
+};
+
+static struct kunit_suite ane_h16_preload_overflow_suite = {
+	.name = "ane-h16-preload-overflow",
+	.test_cases = ane_h16_preload_overflow_cases,
+};
+
+kunit_test_suite(ane_h16_preload_overflow_suite);
+#endif

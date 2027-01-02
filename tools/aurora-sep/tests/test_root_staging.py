@@ -277,7 +277,9 @@ m3max_kit_setup --yes
         # The check sources the script. With root's id differing from the invoking user's, it
         # is run through runuser for that user, reading root's copy from its standard input.
         log = self.root / 'runuser.log'
-        (self.bin / 'id').write_text('#!/bin/sh\nif [ "$*" = "-u" ]; then echo 0; else exec /usr/bin/id "$@"; fi\n')
+        fake_uid = 0 if os.geteuid() else 1
+        (self.bin / 'id').write_text(
+            f'#!/bin/sh\nif [ "$*" = "-u" ]; then echo {fake_uid}; else exec /usr/bin/id "$@"; fi\n')
         (self.bin / 'runuser').write_text(
             f'#!/bin/sh\necho "$*" >>"{log}"\nreadlink /proc/self/fd/0 >>"{log}"\nshift 3\nexec "$@"\n')
         for name in ('id', 'runuser'):

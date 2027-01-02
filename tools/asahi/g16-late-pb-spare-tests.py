@@ -64,7 +64,10 @@ def fixture(root, mutation):
     hw = (asahi / 'g16/hw.rs').read_text()
     sizes = '\n'.join(
         re.sub(r'^\s*pub\(crate\) ', 'pub ', line) for line in hw.splitlines()
-        if re.match(r'\s*pub\(crate\) const (BASE_PB_SLOTS|WARM_PB_SLOTS|EXT_PB_SLOTS|PB_SLOTS|MAX_VMS):', line))
+        if re.match(r'\s*pub\(crate\) const (BASE_PB_SLOTS|WARM_PB_SLOTS|EXT_PB_SLOTS|PB_SLOTS|MAX_VMS|QUEUE_CAP):', line))
+    limits = '\n'.join(line.replace('super::budget::LIMIT', 'sizes::QUEUE_CAP')
+                       for line in pools.splitlines()
+                       if line.startswith(('const PINNED_VM_LIMIT:', 'const QUARANTINED_EPOCH_LIMIT:')))
     pools_fns = '\n'.join(item(pools, s) for s in POOLS_FNS).replace('super::vm::', '')
     resources = resources.replace('super::hw::sizes::', 'sizes::')
     late = 'pub(crate) fn pb_stranded(' in resources
@@ -105,6 +108,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 type Error = i32;
 type Result<T = ()> = std::result::Result<T, Error>;
 const EINVAL: Error = -22;
+const EIO: Error = -5;
 const ENOMEM: Error = -12;
 const ENOSPC: Error = -28;
 #[derive(Clone, Copy)] struct Flags;
@@ -171,6 +175,17 @@ impl PbEpoch {
 }
 fn epoch(vm: &Arc<VmState>) -> Arc<PbEpoch> { Arc::new(PbEpoch { _vm: vm.clone(), exposed: AtomicBool::new(true) }) }
 #[derive(Default)] struct PbStats { kept: u64, released: u64 }
+''' + limits + r'''
+trait PushWithinCapacity<T> {
+    fn push_within_capacity(&mut self, value: T) -> std::result::Result<(), T>;
+}
+impl<T> PushWithinCapacity<T> for Vec<T> {
+    fn push_within_capacity(&mut self, value: T) -> std::result::Result<(), T> {
+        if self.len() == self.capacity() { return Err(value); }
+        self.push(value);
+        Ok(())
+    }
+}
 struct Pools {
     stats: PbStats,
     owners: [Option<Arc<PbEpoch>>; sizes::PB_SLOTS],
@@ -190,7 +205,8 @@ struct Pools {
     inflight: [u32; sizes::PB_SLOTS],
     quarantined: [bool; sizes::PB_SLOTS],
     abandoned: [Option<u64>; sizes::PB_SLOTS],
-    quarantined_epochs: [Option<Arc<PbEpoch>>; sizes::PB_SLOTS],
+    quarantined_epochs: Vec<Arc<PbEpoch>>,
+    quarantined_vms: u64,
     vm_last: [Option<Arc<PbEpoch>>; VM_LAST_ENTRIES],
     closed_vm_last: bool,
 }
@@ -201,7 +217,8 @@ impl Pools {
                pending_vms: Default::default(), pending_arenas: Default::default(), pending_uma: Default::default(),
                binds: [0; sizes::PB_SLOTS], keep: [false; sizes::PB_SLOTS], active: None, pub_seq: 0,
                slot_seq: [0; sizes::PB_SLOTS], undisplaced: [false; sizes::PB_SLOTS], inflight: [0; sizes::PB_SLOTS],
-               quarantined: [false; sizes::PB_SLOTS], abandoned: [None; sizes::PB_SLOTS], quarantined_epochs: Default::default(),
+               quarantined: [false; sizes::PB_SLOTS], abandoned: [None; sizes::PB_SLOTS],
+               quarantined_epochs: Vec::with_capacity(QUARANTINED_EPOCH_LIMIT), quarantined_vms: 0,
                vm_last: std::array::from_fn(|_| None), closed_vm_last: false }
     }
     fn quarantined_mask(&self) -> u32 {
@@ -329,7 +346,7 @@ fn hang(pools: &mut Pools, shared: &Arc<Shared>, b: &Client) {
     pools.bind(k, false);
     pools.publish_flight(k);
     pools.invalidate();
-    pools.quarantine_flight(k, Some(epoch(&b.vm)));
+    pools.quarantine_flight(k, Some(epoch(&b.vm))).unwrap();
     b.vm.status.0.store(-62, Ordering::Release);
     shared.quarantined_pb_mask.store(pools.quarantined_mask(), Ordering::Release);
 }

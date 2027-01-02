@@ -21,6 +21,7 @@ struct vb2_plane {
 
 struct vb2_buffer {
 	enum vb2_memory memory;
+	unsigned int num_planes;
 	struct vb2_plane planes[VB2_MAX_PLANES];
 };
 

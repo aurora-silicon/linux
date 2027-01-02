@@ -212,7 +212,10 @@ static struct llist_node *llist_del_all(struct llist_head *head)
 {
 	return __atomic_exchange_n(&head->first, NULL, __ATOMIC_ACQ_REL);
 }
-struct asahi_g17_scope { struct llist_node ready; };
+struct asahi_g17_deferred {
+	struct llist_node ready;
+	void (*complete)(struct asahi_g17_deferred *node);
+};
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 static __thread struct llist_head *active_scopes;
 #define __this_cpu_read(var) (var)
@@ -221,7 +224,6 @@ static __thread struct llist_head *active_scopes;
 #define preempt_enable() do { } while (0)
 #define local_irq_save(fl) ((fl) = 0)
 #define local_irq_restore(fl) ((void)(fl))
-static void scope_complete(struct asahi_g17_scope *scope) { (void)scope; abort(); }
 static void scope_defer_list(struct llist_node *nodes) { if (nodes) abort(); }
 
 void asahi_g17_signal_fence(struct dma_fence *fence);
@@ -271,6 +273,8 @@ pub const GFP_KERNEL: Flags = Flags;
 pub struct KVec<T>(Vec<T>);
 impl<T> KVec<T> {
     pub fn new() -> Self { Self(Vec::new()) }
+    pub fn with_capacity(cap: usize, _: Flags) -> Result<Self> { Ok(Self(Vec::with_capacity(cap))) }
+    pub fn capacity(&self) -> usize { self.0.capacity() }
     pub fn push(&mut self, value: T, _: Flags) -> Result { self.0.push(value); Ok(()) }
     pub fn clear(&mut self) { self.0.clear(); }
     pub fn iter(&self) -> core::slice::Iter<'_, T> { self.0.iter() }
@@ -385,6 +389,7 @@ pub mod g17 {
     pub mod trace {
         pub fn output(_fence: &dyn crate::kernel::dma_fence::RawDmaFence, _result: i32) {}
     }
+    pub mod kick { pub const QID_COUNT: usize = 128; }
     pub mod fw { pub mod kick {
         #[derive(Clone, Copy)] pub struct KickTimestamp;
         impl KickTimestamp { pub fn is_later_than(self, _: Self) -> bool { false } }
@@ -431,7 +436,7 @@ fn main() {
 SCENARIOS = r'''
 fn new_aggregate(scoped: bool) -> Aggregate {
     let mut export = ExportFence {
-        source: Some(Submission::with_work(None, false).unwrap()),
+        source: Some(Submission::with_work_and_status(None, None, 0, false, 0, false).unwrap()),
         scoped,
         compute_only: false,
         waited: AtomicBool::new(false),
@@ -590,7 +595,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='g17-output-fence-') as td:
         td = Path(td)
         (td / 'model.c').write_text(C_PRELUDE + scope_source(args.mutation) + C_EPILOGUE)
-        subprocess.run([cc, '-O2', '-g', '-Wall', '-Wextra', '-Werror', '-pthread', '-c',
+        subprocess.run([cc, '-O2', '-g', '-Wall', '-Wextra', '-Werror', '-fPIE', '-pthread', '-c',
                         '-o', str(td / 'model.o'), str(td / 'model.c')], check=True)
         subprocess.run(['ar', 'rcs', str(td / 'libmodel.a'), str(td / 'model.o')], check=True)
         (td / 'scenarios.rs').write_text(SCENARIOS)

@@ -247,6 +247,8 @@ struct sio_data {
 	bool rtk_unavailable;
 	/* Hibernation restore left firmware unbooted; stays off until next boot. */
 	bool hib_off;
+	/* Unexpectedly found running on hibernation restore: refuse deep sleep. */
+	bool hib_fw_running;
 	bool removing;
 	bool rtk_stopped;
 	bool rtk_shutdown_failed;
@@ -657,9 +659,8 @@ static int sio_t6041_check_boot_tables(struct device *dev)
 	u32 size[ARRAY_SIZE(sio_t6041_params)] = {};
 
 	if (sio_t6041_check_node(dev->of_node, addr, size)) {
-		/* T8140, T8142 and T8152 still run their firmware, and say so once they do. */
+		/* T8140 and T8152 still run their firmware, and say so once they do. */
 		if (!of_device_is_compatible(dev->of_node, "apple,t8140-sio") &&
-		    !of_device_is_compatible(dev->of_node, "apple,t8142-sio") &&
 		    !of_device_is_compatible(dev->of_node, "apple,t8152-sio"))
 			dev_err(dev, "boot tables are not T6041 SIO tables; leaving the SIO stopped\n");
 		return -ENODEV;
@@ -809,6 +810,22 @@ static const struct sio_hw_data sio_hw_t8140 = {
 };
 
 /*
+ * T8142 (M5): same T6041 boot tables and 0x800 DP audio refill as T8140,
+ * with runtime PM enabled (no firmware_without_tables).
+ */
+static const struct sio_hw_data sio_hw_t8142 = {
+	.stop_at_commit = true,
+	.protocol = 10,
+	.fifo_threshold = 0x800,
+	.cfg_word4 = 0x800,
+	.cfg_six_words = true,
+	.clear_period_desc = true,
+	.arrays = &sio_t6041_arrays,
+	.check_boot_tables = sio_t6041_check_boot_tables,
+	.send_dt_params = sio_t6041_send_dt_params,
+};
+
+/*
  * T6041's, less the tunables (sio_t6041_check_node), and stopped by the sleep's commit. Its
  * channel words come from the device tree, else they are the generic ones.
  */
@@ -847,7 +864,7 @@ static const struct of_device_id sio_of_match[] = {
 	 * (firmware remapped at 1 TiB, 48-byte ASC-wrapper tunables, 36-byte
 	 * DMA shim records).
 	 */
-	{ .compatible = "apple,t8142-sio", .data = &sio_hw_t8140 },
+	{ .compatible = "apple,t8142-sio", .data = &sio_hw_t8142 },
 	/*
 	 * T8152 (M6): the J873g ADT describes the SIO tables as T8140's
 	 * (firmware remapped at 1 TiB, 36-byte DMA shim records) without
@@ -2099,6 +2116,13 @@ int apple_sio_synchronize_bounded(struct dma_chan *chan)
 }
 EXPORT_SYMBOL_GPL(apple_sio_synchronize_bounded);
 
+/* See include/linux/dma/apple-sio.h */
+bool apple_sio_owns_chan(struct dma_chan *chan)
+{
+	return chan->device->device_synchronize == sio_synchronize;
+}
+EXPORT_SYMBOL_GPL(apple_sio_owns_chan);
+
 /*
  * A system sleep's prepare runs with tasks frozen, and the SIO's before that
  * of its DMA clients, which its device links order after it: a client that
@@ -2679,6 +2703,7 @@ static int sio_set_param(struct sio_data *sio, u32 key, u32 val)
 {
 	int err;
 
+	KUNIT_STATIC_STUB_REDIRECT(sio_set_param, sio, key, val);
 	err = sio_call(sio, FIELD_PREP(SIOMSG_TYPE, MSG_SETUP) |
 			    FIELD_PREP(SIOMSG_PARAM, key & 0xff) |
 			    FIELD_PREP(SIOMSG_EP, key >> 8) |
@@ -2752,9 +2777,33 @@ static int sio_send_v9_dt_params(struct sio_data *sio, const __be32 *params,
 	return 0;
 }
 
-static void sio_free_v9_shmem(void *data)
+static int sio_rtkit_shutdown(struct sio_data *sio)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_rtkit_shutdown, sio);
+	return apple_rtkit_shutdown(sio->rtk);
+}
+
+static void sio_rtkit_free(struct apple_rtkit *rtk, bool retain)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_rtkit_free, rtk, retain);
+	if (retain)
+		apple_rtkit_free_retaining_buffers(rtk);
+	else
+		apple_rtkit_free(rtk);
+}
+
+static void sio_release_rtkit(void *data)
 {
 	struct sio_data *sio = data;
+
+	sio_rtkit_free(sio->rtk, sio->rtk_shutdown_failed);
+	sio->rtk = NULL;
+}
+
+static void sio_free_shmem(void *data)
+{
+	struct sio_data *sio = data;
+	size_t shmem_size;
 	int err;
 
 	if (sio->rtk_shutdown_failed)
@@ -2762,16 +2811,29 @@ static void sio_free_v9_shmem(void *data)
 	if (!sio->rpm_stopped && !sio->asleep && !sio->rtk_stopped &&
 	    !READ_ONCE(sio->hib_off)) {
 		/* An acknowledged shutdown must precede releasing firmware DMA targets. */
-		err = apple_rtkit_shutdown(sio->rtk);
+		err = sio_rtkit_shutdown(sio);
 		if (err) {
 			dev_err(sio->dev, "SIO shutdown failed: %d; retaining DMA buffers\n", err);
+			sio->rtk_shutdown_failed = true;
 			return;
 		}
+		sio->rtk_stopped = true;
 	}
-	dma_free_coherent(sio->dev, sio->arrays->responses * sio->arrays->response_size,
-			  sio->responses, sio->responses_iova);
-	dma_free_coherent(sio->dev, sio->arrays->segments * sio->arrays->segment_size,
-			  sio->shmem, sio->shmem_iova);
+	if (sio->responses) {
+		dma_free_coherent(sio->dev,
+				  (size_t)sio->arrays->responses * sio->arrays->response_size,
+				  sio->responses, sio->responses_iova);
+		sio->responses = NULL;
+		sio->responses_iova = 0;
+	}
+	if (sio->shmem) {
+		shmem_size = sio->arrays ?
+			(size_t)sio->arrays->segments * sio->arrays->segment_size :
+			SIO_SHMEM_SIZE;
+		dma_free_coherent(sio->dev, shmem_size, sio->shmem, sio->shmem_iova);
+		sio->shmem = NULL;
+		sio->shmem_iova = 0;
+	}
 }
 
 static int sio_send_v9_shmem(struct sio_data *sio,
@@ -2834,12 +2896,15 @@ static int sio_alloc_shmem(struct sio_data *sio)
 			err = -ENOMEM;
 			goto free_shmem;
 		}
-		/* Registered before publication, released before the RTKit handle. */
-		err = devm_add_action_or_reset(sio->dev, sio_free_v9_shmem, sio);
-		if (err)
-			return err;
-		return sio_send_v9_shmem(sio, sio_set_param);
 	}
+
+	/* Registered before publication, released before the RTKit handle. */
+	err = devm_add_action_or_reset(sio->dev, sio_free_shmem, sio);
+	if (err)
+		return err;
+
+	if (arrays)
+		return sio_send_v9_shmem(sio, sio_set_param);
 
 	err = sio_set_param(sio, 1, sio->shmem_iova >> 12);
 	if (err)
@@ -2849,6 +2914,8 @@ static int sio_alloc_shmem(struct sio_data *sio)
 free_shmem:
 	/* No address has been published yet. */
 	dma_free_coherent(sio->dev, size, sio->shmem, sio->shmem_iova);
+	sio->shmem = NULL;
+	sio->shmem_iova = 0;
 	return err;
 }
 
@@ -2931,6 +2998,8 @@ static int sio_commit_stop(void *data)
 	unsigned int us;
 	int ret;
 
+	if (READ_ONCE(sio->hib_fw_running))
+		return -EBUSY;
 	if (READ_ONCE(sio->rpm_stopped) || READ_ONCE(sio->hib_off))
 		return 0;
 
@@ -2944,10 +3013,23 @@ static int sio_commit_stop(void *data)
 	return ret;
 }
 
-/* T6030's firmware doesn't come back from a runtime suspend. */
+/*
+ * Runtime resume relies on apple_sleep_engine_reset() to reset an idled SIO
+ * engine when a sibling domain keeps the shared SIO power switch on; without
+ * CONFIG_APPLE_SOC_SLEEP that helper is a -EOPNOTSUPP stub and the first
+ * resume times out (-ETIME). T6030/T6031 firmware also does not return from
+ * runtime suspend (commit_no_cpu_down).
+ */
+static bool sio_has_sleep_engine_reset(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_has_sleep_engine_reset);
+	return IS_ENABLED(CONFIG_APPLE_SOC_SLEEP);
+}
+
 static bool sio_can_runtime_suspend(const struct sio_data *sio)
 {
-	return !sio->hw->commit_stop && !sio->hw->firmware_without_tables &&
+	return sio_has_sleep_engine_reset() &&
+	       !sio->hw->commit_stop && !sio->hw->firmware_without_tables &&
 	       !sio->hw->commit_no_cpu_down;
 }
 
@@ -2982,6 +3064,14 @@ static int sio_probe(struct platform_device *pdev)
 	bool firmware_only;
 	int nchannels;
 	int err, i;
+
+	/*
+	 * Do not start SIO firmware in a restore kernel while a
+	 * resume-from-disk attempt is pending: firmware started by the
+	 * loading boot cannot be booted again by the restored kernel.
+	 */
+	if (pm_hibernate_resume_pending())
+		return -EPROBE_DEFER;
 
 	match = of_match_node(sio_of_match, np);
 	if (!match)
@@ -3028,6 +3118,18 @@ static int sio_probe(struct platform_device *pdev)
 	if (IS_ERR(sio->base))
 		return PTR_ERR(sio->base);
 
+	sio->rtk = apple_rtkit_init(&pdev->dev, sio, NULL, 0, &sio_rtkit_ops);
+	if (IS_ERR(sio->rtk)) {
+		err = PTR_ERR(sio->rtk);
+		dev_err(&pdev->dev, "couldn't initialize rtkit\n");
+		return err;
+	}
+	err = devm_add_action_or_reset(&pdev->dev, sio_release_rtkit, sio);
+	if (err)
+		return err;
+	if (hw->oslog_echo)
+		apple_rtkit_set_oslog_echo(sio->rtk, true);
+
 	pm_runtime_get_noresume(&pdev->dev);
 	pm_runtime_set_active(&pdev->dev);
 	err = devm_pm_runtime_enable(&pdev->dev);
@@ -3035,15 +3137,6 @@ static int sio_probe(struct platform_device *pdev)
 		dev_err_probe(&pdev->dev, err, "pm_runtime_enable failed: %d\n", err);
 		goto err_rpm_put;
 	}
-
-	sio->rtk = devm_apple_rtkit_init(&pdev->dev, sio, NULL, 0, &sio_rtkit_ops);
-	if (IS_ERR(sio->rtk)) {
-		err = PTR_ERR(sio->rtk);
-		dev_err(&pdev->dev, "couldn't initialize rtkit\n");
-		goto err_rpm_put;
-	}
-	if (hw->oslog_echo)
-		apple_rtkit_set_oslog_echo(sio->rtk, true);
 	mutex_init(&sio->config_lock);
 	sio_init_tags(sio);
 
@@ -3099,7 +3192,7 @@ static int sio_probe(struct platform_device *pdev)
 	err = apple_rtkit_start_ep(sio->rtk, EP_SIO);
 	if (err) {
 		dev_err_probe(&pdev->dev, err, "starting SIO endpoint\n");
-		goto err_rpm_put;
+		goto err_rtkit_shutdown;
 	}
 
 	err = sio_call(sio, FIELD_PREP(SIOMSG_TYPE, MSG_START));
@@ -3107,19 +3200,19 @@ static int sio_probe(struct platform_device *pdev)
 		if (err == 0)
 			err = -ENXIO;
 		dev_err_probe(&pdev->dev, err, "starting SIO service\n");
-		goto err_rpm_put;
+		goto err_rtkit_shutdown;
 	}
 	if (hw->protocol && sio->protocol != hw->protocol) {
 		err = dev_err_probe(&pdev->dev, -ENODEV,
 				    "SIO firmware protocol %u, this SoC's is %u\n",
 				    sio->protocol, hw->protocol);
-		goto err_rpm_put;
+		goto err_rtkit_shutdown;
 	}
 
 	err = sio_send_dt_params(sio);
 	if (err < 0) {
 		dev_err_probe(&pdev->dev, err, "failed to send boot-up parameters\n");
-		goto err_rpm_put;
+		goto err_rtkit_shutdown;
 	}
 	if (sio->tables_mismatch) {
 		sio->firmware_only = true;
@@ -3128,13 +3221,13 @@ static int sio_probe(struct platform_device *pdev)
 
 	err = sio_alloc_shmem(sio);
 	if (err < 0)
-		goto err_rpm_put;
+		goto err_rtkit_shutdown;
 
 	if (hw->commit_stop) {
 		err = sio_register_commit_stop(&pdev->dev, sio);
 		if (err) {
 			dev_err_probe(&pdev->dev, err, "registering the sleep's stop\n");
-			goto err_rpm_put;
+			goto err_rtkit_shutdown;
 		}
 	}
 
@@ -3166,6 +3259,7 @@ rpm_put:
 	 * Firmware stopped at the sleep commit without runtime PM stays active
 	 * at runtime so its domain cannot power down under live firmware.
 	 */
+	device_enable_async_suspend(&pdev->dev);
 	if (sio_can_runtime_suspend(sio)) {
 		pm_runtime_set_autosuspend_delay(&pdev->dev, 500);
 		pm_runtime_use_autosuspend(&pdev->dev);
@@ -3178,7 +3272,23 @@ rpm_put:
 err_unregister_coproc:
 	if (sio->commit_stop_registered)
 		apple_sleep_coproc_unregister(&pdev->dev);
+err_rtkit_shutdown:
+	WRITE_ONCE(sio->removing, true);
+	if (!sio->rtk_stopped && !sio->rtk_shutdown_failed) {
+		int shutdown_err = sio_rtkit_shutdown(sio);
+
+		if (shutdown_err) {
+			dev_err(sio->dev,
+				"SIO shutdown failed: %d; retaining DMA buffers\n",
+				shutdown_err);
+			sio->rtk_shutdown_failed = true;
+		} else {
+			sio->rtk_stopped = true;
+		}
+		apple_rtkit_mailbox_off(sio->rtk);
+	}
 err_rpm_put:
+	WRITE_ONCE(sio->removing, true);
 	pm_runtime_put_noidle(&pdev->dev);
 	return err;
 }
@@ -3224,17 +3334,15 @@ static void sio_remove(struct platform_device *pdev)
 	/* Quiesce RTKit report producers before the final drain and tasklet kill. */
 	if (!READ_ONCE(sio->rpm_stopped) && !READ_ONCE(sio->asleep) &&
 	    !READ_ONCE(sio->hib_off)) {
-		if (sio->arrays) {
-			int err = apple_rtkit_shutdown(sio->rtk);
+		int err = sio_rtkit_shutdown(sio);
 
-			if (err) {
-				dev_err(sio->dev,
-					"SIO shutdown failed: %d; retaining DMA buffers\n",
-					err);
-				sio->rtk_shutdown_failed = true;
-			} else {
-				sio->rtk_stopped = true;
-			}
+		if (err) {
+			dev_err(sio->dev,
+				"SIO shutdown failed: %d; retaining DMA buffers\n",
+				err);
+			sio->rtk_shutdown_failed = true;
+		} else {
+			sio->rtk_stopped = true;
 		}
 		apple_rtkit_mailbox_off(sio->rtk);
 	}
@@ -3295,16 +3403,24 @@ static bool sio_tags_live(struct sio_data *sio)
 	return live;
 }
 
+static __maybe_unused int sio_resume(struct device *dev);
+
+/*
+ * After an error other than -EBUSY or -EAGAIN, runtime PM refuses every later resume, and
+ * after any error the device stays active. So a firmware that did not stop returns -EBUSY,
+ * and one that is gone is restarted here, as no runtime resume follows to do it.
+ */
 static __maybe_unused int sio_suspend(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (!sio_can_runtime_suspend(sio) || sio->asleep || sio->rpm_stopped ||
-	    READ_ONCE(sio->hib_off))
+	if (sio->asleep || sio->rpm_stopped || READ_ONCE(sio->hib_off))
 		return 0;
-	if (READ_ONCE(sio->removing))
+	if (READ_ONCE(sio->removing) || !sio->rtk || IS_ERR(sio->rtk))
 		return -EBUSY;
+	if (!sio_can_runtime_suspend(sio))
+		return 0;
 
 	for (i = 0; i < sio->nchannels; i++) {
 		if (sio_chan_busy(&sio->channels[i]))
@@ -3313,24 +3429,33 @@ static __maybe_unused int sio_suspend(struct device *dev)
 	if (sio_tags_live(sio))
 		return -EBUSY;
 
+	/* An earlier restart failed: there is no firmware to stop. */
+	if (READ_ONCE(sio->rtk_unavailable))
+		goto restart;
+
 	ret = apple_rtkit_sleep_stop(sio->rtk, sio->base + REG_CPU_CONTROL);
 	if (ret) {
 		dev_err(dev, "firmware did not stop for runtime suspend: %d\n", ret);
-		if (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL)) {
-			dev_err(dev, "firmware did not come back\n");
-			/*
-			 * Runtime PM returns dev to RPM_ACTIVE on suspend error:
-			 * keep admission closed until RTKit restarts cleanly.
-			 */
-			WRITE_ONCE(sio->rtk_unavailable, true);
-		}
-		return ret;
+		/* A crashed firmware takes no message, but still counts as on there. */
+		if (!apple_rtkit_is_crashed(sio->rtk) &&
+		    !apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL))
+			return -EBUSY;
+		dev_err(dev, "firmware did not come back\n");
+		/* Keep admission closed until RTKit restarts cleanly. */
+		WRITE_ONCE(sio->rtk_unavailable, true);
+		goto restart;
 	}
 	WRITE_ONCE(sio->rpm_stopped, true);
 	if (sio->commit_registered || sio->commit_stop_registered)
 		apple_sleep_coproc_set_quiesced(dev);
 
 	return 0;
+
+restart:
+	/* As after a clean stop: CPU halted, mailbox off, and no channel in use. */
+	sio_halt_cpu(sio);
+	sio_resume(dev);
+	return -EBUSY;
 }
 
 static __maybe_unused int sio_resume(struct device *dev)
@@ -3427,6 +3552,8 @@ static int sio_suspend_firmware(struct sio_data *sio)
 	struct device *dev = sio->dev;
 	int i, ret;
 
+	if (READ_ONCE(sio->hib_fw_running))
+		return -EBUSY;
 	if (READ_ONCE(sio->hib_off))
 		return 0;
 
@@ -3499,6 +3626,11 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
 
+	if (READ_ONCE(sio->hib_fw_running)) {
+		if (pm_suspend_via_firmware())
+			return -EBUSY;
+		return 0;
+	}
 	if (sio->asleep || sio->rpm_stopped || READ_ONCE(sio->hib_off)) {
 		if (sio->commit_registered || sio->commit_stop_registered)
 			apple_sleep_coproc_set_quiesced(dev);
@@ -3604,6 +3736,7 @@ static int sio_restart_after_restore(struct sio_data *sio)
 	err = apple_rtkit_reinit(sio->rtk);
 	if (err)
 		return err;
+	apple_rtkit_set_recv_enabled(sio->rtk, true);
 	writel(CPU_CONTROL_RUN, sio->base + REG_CPU_CONTROL);
 	err = apple_rtkit_boot(sio->rtk);
 	if (err)
@@ -3721,8 +3854,11 @@ static __maybe_unused int sio_restore(struct device *dev)
 		return ret;
 	sio_restore_mailbox_off(sio);
 	if (readl(sio->base + REG_CPU_CONTROL) & CPU_CONTROL_RUN) {
+		WRITE_ONCE(sio->hib_fw_running, true);
+		if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+			apple_sleep_coproc_set_ready(dev, false);
 		pm_runtime_put(dev);
-		dev_warn(dev, "firmware started by the boot that loaded the image: off until the next boot\n");
+		dev_warn(dev, "firmware started by the boot that loaded the image: off until the next boot; refusing deep sleep\n");
 		return 0;
 	}
 	ret = sio_restart_after_restore(sio);
@@ -3731,13 +3867,23 @@ static __maybe_unused int sio_restore(struct device *dev)
 		if (readl(sio->base + REG_CPU_CONTROL) & CPU_CONTROL_RUN) {
 			dev_err(dev, "SIO CPU did not halt after failed restore; retaining DMA buffers\n");
 			sio->rtk_shutdown_failed = true;
+			WRITE_ONCE(sio->hib_fw_running, true);
+			if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+				apple_sleep_coproc_set_ready(dev, false);
+		} else {
+			WRITE_ONCE(sio->hib_fw_running, false);
+			if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+				apple_sleep_coproc_set_quiesced(dev);
 		}
 		pm_runtime_put(dev);
 		dev_err(dev, "firmware not booted again after the hibernation: %d\n", ret);
 		return 0;
 	}
 	WRITE_ONCE(sio->hib_off, false);
+	WRITE_ONCE(sio->hib_fw_running, false);
 	WRITE_ONCE(sio->rtk_unavailable, false);
+	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+		apple_sleep_coproc_set_ready(dev, false);
 	pm_runtime_put(dev);
 	dev_info(dev, "firmware booted again after the hibernation restore\n");
 
@@ -3761,6 +3907,7 @@ static struct platform_driver apple_sio_driver = {
 	.driver = {
 		.name = "apple-sio",
 		.of_match_table = sio_of_match,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.pm             = pm_ptr(&sio_pm_ops),
 	},
 	.probe = sio_probe,

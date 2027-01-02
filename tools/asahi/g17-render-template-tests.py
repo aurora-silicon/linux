@@ -102,14 +102,14 @@ def build_and_run_rust_tests(mutation: str | None = None):
     elif mutation == 'skip_key_width_check':
         fw_render_template = mutate_once(
             fw_render_template,
-            'width,\n            height,',
-            'width: _,\n            height,',
+            'width,\n        height,',
+            'width: _,\n        height,',
             mutation,
         )
         fw_render_template = mutate_once(
             fw_render_template,
-            'RenderPass {\n            width,',
-            'RenderPass {\n            width: 0,',
+            'RenderPass {\n        width,',
+            'RenderPass {\n        width: 0,',
             mutation,
         )
     elif mutation == 'unmask-gtp4-7':

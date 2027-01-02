@@ -11,8 +11,9 @@
 //! chain report be checked against something no earlier boot stage can
 //! write.
 //!
-//! The driver sends exactly one request: read the blessed LocalPolicy nonce
-//! digest, once after the bring-up. Recorded on a J616s under macOS 27 (a
+//! The driver sends one request of its own: read the blessed LocalPolicy nonce
+//! digest, once after the bring-up, and once more if no answer comes (see
+//! [`DIGEST_WAITS_MS`]). Recorded on a J616s under macOS 27 (a
 //! system daemon asks the same at every display power change):
 //!
 //! ```text
@@ -119,6 +120,16 @@ static_assert!(HEADER_LEN <= 2 * SEP_PAGE && DIGEST_REPLY_LEN <= 2 * SEP_PAGE);
 /// recording.
 pub(crate) const PNON_TIMEOUT_MS: u32 = 2000;
 
+/// The waits of the driver's own digest read: the request goes out before each
+/// of them, and any answer ends the read. At some starts of a T8112 the first
+/// request after the bring-up is never answered
+/// (https://github.com/aurora-silicon/linux/issues/7193). The read may be
+/// repeated, no other operation is: it changes nothing in the enclave, and the
+/// digest is the same until the next boot, so it does not matter which of two
+/// identical requests an answer belongs to, nor that the enclave may write the
+/// same reply twice.
+pub(crate) const DIGEST_WAITS_MS: [u32; 2] = [500, PNON_TIMEOUT_MS - 500];
+
 /// How long a request that rewrites the policy record gets: each rewrite is
 /// a saved previous value plus a flushed xART write on the host. The
 /// keystore's 6 s floor, plus 30 s for a host stall: an answer within that
@@ -183,20 +194,22 @@ pub(crate) enum Outcome {
     Reply { result: u32 },
 }
 
-/// The operations root may send through `/dev/sep-pnon`: the nonce reads, the
-/// pairing check, a local-policy nonce transaction (begin, reset; the commit is
-/// checked on its own, see [`commit_frame_ok`]), creating the paired recovery
-/// and main LocalPolicies of a new volume group, re-signing an existing policy
-/// under the proposed nonce, the policy check before a commit, and a named
-/// digest of a policy.
-pub(crate) const USER_OPS: [u32; 16] = [
+/// The operations root may send through `/dev/sep-pnon`: the nonce, OIC, and
+/// booted-LocalPolicy reads, the pairing check, a local-policy nonce
+/// transaction (begin, reset; the commit is checked on its own, see
+/// [`commit_frame_ok`]), creating the paired recovery and main LocalPolicies
+/// of a new volume group, re-signing an existing policy under the proposed
+/// nonce, the policy check before a commit, and a named digest of a policy.
+pub(crate) const USER_OPS: [u32; 18] = [
     0x0b,
     0x0d,
     0x0e,
     0x0f,
     0x10,
+    OP_READ_OIC,
     0x2d,
-    0x3e, // nonce and state reads
+    OP_READ_BOOTED_POLICY,
+    0x3e, // nonce, OIC, booted LocalPolicy, and state reads
     0x44, // is this recovery policy paired to this main policy
     OP_BEGIN_LOCAL,
     OP_RESET_LOCAL,
@@ -210,6 +223,10 @@ pub(crate) const USER_OPS: [u32; 16] = [
 pub(crate) const OP_BEGIN_LOCAL: u32 = 0x02;
 pub(crate) const OP_COMMIT_LOCAL: u32 = 0x03;
 pub(crate) const OP_RESET_LOCAL: u32 = 0x04;
+/// Read-only query returning the enclave's Owner Identity Certificate chain.
+pub(crate) const OP_READ_OIC: u32 = 0x26;
+/// Read-only query returning the booted LocalPolicy IM4M.
+pub(crate) const OP_READ_BOOTED_POLICY: u32 = 0x36;
 /// The fixed frame of the transaction operations: the header, a 16-bit
 /// owner-context length and room for the context.
 pub(crate) const TXN_REQUEST_LEN: usize = 0x124;
@@ -241,6 +258,11 @@ pub(crate) fn user_op(req: &[u8]) -> Option<u32> {
 /// nothing but the operation.
 pub(crate) fn commit_frame_ok(req: &[u8]) -> bool {
     req.len() == TXN_REQUEST_LEN && req[8..].iter().all(|&b| b == 0)
+}
+
+/// A header-only read query carries nothing beyond the signature and operation.
+pub(crate) fn header_only_ok(req: &[u8]) -> bool {
+    req.len() == HEADER_LEN && req[8..].iter().all(|&b| b == 0)
 }
 
 /// Checks a reply kept whole: `status` and `len` from the mailbox word,
@@ -297,10 +319,12 @@ pub(crate) struct Exchange {
     /// The caller wants the whole reply, kept in `reply`.
     full: bool,
     reply: KVec<u8>,
-    /// A request went unanswered and may still be answered. The reply
-    /// header carries no operation, so until its answer comes no other
-    /// request is sent: a late answer would be taken as that one's.
-    stray: bool,
+    /// Requests sent and not answered yet. The reply header carries no
+    /// operation, so while one is left over from an earlier exchange no
+    /// other exchange starts: a late answer would be taken as that one's.
+    unanswered: u32,
+    // One answer proves liveness even when a duplicate digest read is still outstanding.
+    answered: bool,
 }
 
 impl Exchange {
@@ -311,27 +335,48 @@ impl Exchange {
             outcome: None,
             full: false,
             reply: KVec::new(),
-            stray: false,
+            unanswered: 0,
+            answered: false,
         }
     }
 
-    /// Gives up waiting on the exchange. Its answer may still come, and no
-    /// other exchange starts until it does: if the enclave never answers,
-    /// the endpoint stays closed until the driver is bound again.
-    pub(crate) fn abandon(&mut self) {
-        self.end();
-        self.stray = true;
+    /// Counts a request about to be sent.
+    pub(crate) fn sending(&mut self) {
+        self.unanswered = self.unanswered.saturating_add(1);
     }
 
-    /// Whether an abandoned exchange may still be answered.
+    /// The request counted last did not go out.
+    pub(crate) fn not_sent(&mut self) {
+        self.unanswered = self.unanswered.saturating_sub(1);
+    }
+
+    /// Counts an answer: `false` if no request was waiting for one.
+    pub(crate) fn arrived(&mut self) -> bool {
+        let expected = self.unanswered != 0;
+        self.answered |= expected;
+        self.unanswered = self.unanswered.saturating_sub(1);
+        expected
+    }
+
+    /// Whether a request of an earlier exchange may still be answered. No
+    /// exchange starts until it is: if the enclave never answers, the
+    /// endpoint stays closed until the driver is bound again.
     pub(crate) fn stray_pending(&self) -> bool {
-        self.stray
+        !self.waiting && self.unanswered != 0
     }
 
-    /// Takes a late answer to the abandoned exchange: `true` if one was
-    /// pending, and it no longer is.
-    pub(crate) fn drain_stray(&mut self) -> bool {
-        core::mem::replace(&mut self.stray, false)
+    fn silent(&self) -> bool {
+        self.stray_pending() && !self.answered
+    }
+
+    // Only the driver's digest read can be repeated. Keep counting every
+    // copy so that a late reply can never satisfy a different request.
+    fn retry_digest(&mut self) -> bool {
+        if !self.silent() || self.full {
+            return false;
+        }
+        self.sending();
+        true
     }
 
     /// Starts an exchange; returns its number. With `full`, the answer's
@@ -341,6 +386,7 @@ impl Exchange {
         self.waiting = true;
         self.outcome = None;
         self.full = full;
+        self.answered = false;
         self.reply = KVec::new();
         self.generation
     }
@@ -370,9 +416,10 @@ impl Exchange {
         core::mem::replace(&mut self.reply, KVec::new())
     }
 
-    /// The exchange a message arriving now can answer, if one is waiting.
+    /// The exchange a message arriving now can answer, if one is waiting and
+    /// has no answer yet.
     pub(crate) fn current(&self) -> Option<u64> {
-        if self.waiting {
+        if self.waiting && self.outcome.is_none() {
             Some(self.generation)
         } else {
             None
@@ -403,6 +450,76 @@ impl Exchange {
     }
 }
 
+/// What [`ask`] needs from the endpoint.
+pub(crate) trait Link {
+    /// Rings the request already in the send buffer.
+    fn send(&mut self) -> Result<()>;
+    /// Waits up to `ms` for the answer to the exchange; `None` if none came.
+    fn wait(&mut self, ms: u32) -> Result<Option<Outcome>>;
+}
+
+/// Sends the request before each of `waits_ms` until an answer comes. Returns
+/// the answer and how many requests went out. More than one wait only for a
+/// request the enclave may be asked twice (see [`DIGEST_WAITS_MS`]).
+///
+/// Between two requests neither buffer is touched: the enclave may be reading
+/// or writing them for the first.
+pub(crate) fn ask(link: &mut impl Link, waits_ms: &[u32]) -> Result<(Option<Outcome>, u32)> {
+    let mut sent = 0;
+    for &ms in waits_ms {
+        match link.send() {
+            Ok(()) => sent += 1,
+            Err(e) if sent == 0 => return Err(e),
+            // The one already sent may still be answered.
+            Err(_) => {}
+        }
+        if let Some(outcome) = link.wait(ms)? {
+            return Ok((Some(outcome), sent));
+        }
+    }
+    Ok((None, sent))
+}
+
+/// [`Link`] to the enclave, for a request of `len` bytes.
+struct Endpoint<'a> {
+    sep: &'a SepData,
+    len: u32,
+}
+
+impl Link for Endpoint<'_> {
+    fn send(&mut self) -> Result<()> {
+        // Counted first: the answer can arrive before send() returns.
+        self.sep.pnon_rx.lock().sending();
+        let sent = self.sep.send(request_message(self.len));
+        if sent.is_err() {
+            self.sep.pnon_rx.lock().not_sent();
+        }
+        sent
+    }
+
+    fn wait(&mut self, ms: u32) -> Result<Option<Outcome>> {
+        let mut remaining = time::msecs_to_jiffies(ms);
+        let mut guard = self.sep.pnon_rx.lock();
+        loop {
+            if self.sep.shutting_down.load(Relaxed) {
+                return Err(ENODEV);
+            }
+            if let Some(outcome) = guard.take() {
+                return Ok(Some(outcome));
+            }
+            if remaining == 0 {
+                return Ok(None);
+            }
+            // Uninterruptible, as the other reply waits.
+            match self.sep.pnon_wq.wait_timeout(&mut guard, remaining) {
+                CondVarTimeoutResult::Woken { jiffies } => remaining = jiffies,
+                CondVarTimeoutResult::Signal { .. } => remaining = 0,
+                CondVarTimeoutResult::Timeout => remaining = 0,
+            }
+        }
+    }
+}
+
 impl SepData {
     /// The buffer sizes for the endpoint, if the enclave offers it as the
     /// driver knows it.
@@ -428,7 +545,7 @@ impl SepData {
     /// Queues the digest read, once after the bring-up. Runs on a freezable
     /// queue, so a suspend waits for an exchange in flight.
     pub(crate) fn queue_pnon_digest(this: Arc<SepData>) {
-        if this.shutting_down.load(Relaxed) {
+        if this.shutting_down.load(Relaxed) || this.pnon_done.load(Relaxed) {
             return;
         }
         let _ = workqueue::system_freezable().enqueue::<Arc<SepData>, PNON_WORK_ID>(this);
@@ -494,25 +611,73 @@ impl SepData {
             .map(|(outcome, _)| outcome)
     }
 
+    /// Check once before deep sleep. Ring the very same read again without
+    /// touching either shared buffer. A reply to any copy suffices.
+    pub(crate) fn pnon_silent_before_sleep(&self) -> bool {
+        if !self.pnon_rx.lock().silent() {
+            return false;
+        }
+        // Never wait for an unrelated operation in the suspend path.
+        let Some(_one) = self.pnon_serial.try_lock() else {
+            return self.pnon_rx.lock().silent();
+        };
+        let Some(_keystore) = self.sks_exchange_lock.try_lock() else {
+            return self.pnon_rx.lock().silent();
+        };
+        if !self.ool_registered(&self.ool_pnon) {
+            return self.pnon_rx.lock().silent();
+        }
+        let mut rx = self.pnon_rx.lock();
+        if !rx.retry_digest() {
+            return rx.silent();
+        }
+        drop(rx);
+
+        let sent = self.send(request_message(HEADER_LEN as u32));
+        let mut rx = self.pnon_rx.lock();
+        if sent.is_err() {
+            rx.not_sent();
+            return rx.silent();
+        }
+        let mut remaining = time::msecs_to_jiffies(PNON_TIMEOUT_MS);
+        while rx.silent() && remaining != 0 && !self.shutting_down.load(Relaxed) {
+            remaining = match self.pnon_wq.wait_timeout(&mut rx, remaining) {
+                CondVarTimeoutResult::Woken { jiffies } => jiffies,
+                _ => 0,
+            };
+        }
+        rx.silent()
+    }
+
     /// Sends one request and waits for its answer. With `full`, a reply that
     /// checks out is [`Outcome::Reply`] and comes back with its bytes;
     /// without, the reply must be a digest.
     ///
-    /// One request at a time: the endpoint has one reply buffer. After a
-    /// request goes unanswered, none is sent (EBUSY) until its late answer
-    /// has arrived; if it never does, until the driver is bound again.
+    /// The endpoint has one reply buffer. After a timeout, new exchanges
+    /// fail with EBUSY until all late replies arrive.
+    ///
+    /// Every request holds the keystore's exchange lock until it is answered
+    /// or given up, so none is sent while the key store works on a request, or
+    /// the other way round. Overlapping requests are a suspect in
+    /// https://github.com/aurora-silicon/linux/issues/7193, where neither
+    /// service answered. The control messages that register the buffers go
+    /// out earlier and don't take the lock.
     ///
     /// A request that makes the enclave rewrite its policy record (see
     /// [`rewrites_policy_record`]) waits [`PNON_REWRITE_TIMEOUT_MS`] and, for
-    /// all of it, holds the keystore's exchange lock and the xART guard's
-    /// boot-policy window, so a slow request finishes inside its own window
-    /// and no keystore request runs in it.
+    /// all of it, also holds the xART guard's boot-policy window, so a slow
+    /// request finishes inside its own window and no keystore request runs in
+    /// it. Only the driver's own digest read can be repeated.
     pub(crate) fn pnon_call(&self, req: &[u8], full: bool) -> Result<(Outcome, KVec<u8>)> {
         if req.len() < HEADER_LEN || req.len() > OOL_SIZE_PNON {
             return Err(EINVAL);
         }
         let op = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
         let rewrites = full && rewrites_policy_record(op);
+        // Only this exact request can be repeated before deep sleep.
+        if !full && req != digest_request() {
+            return Err(EINVAL);
+        }
         let _one = self.pnon_serial.lock();
         if !self.ool_registered(&self.ool_pnon) {
             return Err(ENODEV);
@@ -520,45 +685,50 @@ impl SepData {
         if self.pnon_rx.lock().stray_pending() {
             return Err(EBUSY);
         }
-        let timeout_ms = if rewrites {
-            PNON_REWRITE_TIMEOUT_MS
+        let waits_ms: &[u32] = if rewrites {
+            &[PNON_REWRITE_TIMEOUT_MS]
+        } else if !full && op == OP_READ_BLESSED_DIGEST {
+            &DIGEST_WAITS_MS
         } else {
-            PNON_TIMEOUT_MS
+            &[PNON_TIMEOUT_MS]
         };
-        let _keystore = rewrites.then(|| self.sks_exchange_lock.lock());
-        let _window = rewrites.then(|| crate::xart_guard::BootPolicyWindow::open(timeout_ms));
+        let _keystore = self.sks_exchange_lock.lock();
+        let _window =
+            rewrites.then(|| crate::xart_guard::BootPolicyWindow::open(PNON_REWRITE_TIMEOUT_MS));
         self.pnon_rx.lock().begin(full);
         // The last answer must not be taken for this one's.
         self.ool_repoison(&self.ool_pnon, 0, OOL_SIZE_PNON);
-        let sent = self
+        let mut link = Endpoint {
+            sep: self,
+            len: req.len() as u32,
+        };
+        let asked = self
             .ool_write(&self.ool_pnon, 0, req)
-            .and_then(|()| self.send(request_message(req.len() as u32)));
-        if let Err(e) = sent {
-            self.pnon_rx.lock().end();
-            return Err(e);
+            .and_then(|()| ask(&mut link, waits_ms));
+        let mut rx = self.pnon_rx.lock();
+        let (outcome, sent) = match asked {
+            // An answer that came after the last wait still counts.
+            Ok((outcome, sent)) => (outcome.or_else(|| rx.take()), sent),
+            Err(e) => {
+                rx.end();
+                return Err(e);
+            }
+        };
+        let Some(outcome) = outcome else {
+            rx.end();
+            self.left_unanswered.store(true, Relaxed);
+            return Ok((Outcome::NoReply, KVec::new()));
+        };
+        let reply = rx.take_reply();
+        drop(rx);
+        if sent > 1 {
+            dev_info_ratelimited!(
+                self.dev,
+                "pnon: the boot-policy service answered after {} requests\n",
+                sent
+            );
         }
-
-        let mut remaining = time::msecs_to_jiffies(timeout_ms);
-        let mut guard = self.pnon_rx.lock();
-        loop {
-            if self.shutting_down.load(Relaxed) {
-                guard.end();
-                return Err(ENODEV);
-            }
-            if let Some(outcome) = guard.take() {
-                return Ok((outcome, guard.take_reply()));
-            }
-            if remaining == 0 {
-                guard.abandon();
-                return Ok((Outcome::NoReply, KVec::new()));
-            }
-            // Uninterruptible, as the other reply waits.
-            match self.pnon_wq.wait_timeout(&mut guard, remaining) {
-                CondVarTimeoutResult::Woken { jiffies } => remaining = jiffies,
-                CondVarTimeoutResult::Signal { .. } => remaining = 0,
-                CondVarTimeoutResult::Timeout => remaining = 0,
-            }
-        }
+        Ok((outcome, reply))
     }
 
     pub(crate) fn on_pnon(&self, msg: Message) {
@@ -570,10 +740,14 @@ impl SepData {
         // meanwhile and is followed by another must not take this answer.
         let (generation, full) = {
             let mut rx = self.pnon_rx.lock();
+            let late = rx.arrived();
             let Some(generation) = rx.current() else {
-                // The late answer to a request given up on: nothing waits
-                // for it, and the endpoint may take requests again.
-                let late = rx.drain_stray();
+                if late {
+                    self.pnon_wq.notify_all();
+                }
+                // The late answer to a request given up on, or to one of two
+                // digest reads: nothing waits for it. Once none is left, the
+                // endpoint may take requests again.
                 drop(rx);
                 if late {
                     self.ool_repoison(&self.ool_pnon, 0, OOL_SIZE_PNON);
@@ -851,18 +1025,204 @@ mod tests {
     }
 
     #[test]
+    fn a_late_digest_allows_sleep_but_cannot_free_another_request() {
+        let mut x = Exchange::new();
+        x.begin(false);
+        x.sending();
+        assert!(!x.retry_digest());
+        x.end();
+        assert!(x.silent());
+        assert!(x.retry_digest());
+        x.not_sent();
+        assert!(x.silent());
+        assert!(x.retry_digest());
+        assert!(x.silent());
+        assert!(x.arrived());
+        assert!(!x.silent());
+        assert!(!x.retry_digest());
+        assert!(x.stray_pending());
+        assert!(x.arrived());
+        assert!(!x.stray_pending());
+    }
+
+    #[test]
+    fn sleep_never_repeats_a_policy_operation() {
+        let mut x = Exchange::new();
+        x.begin(true);
+        x.sending();
+        x.end();
+        assert!(x.silent());
+        assert!(!x.retry_digest());
+        assert!(x.arrived());
+        assert!(!x.silent());
+        assert!(!x.stray_pending());
+    }
+
+    #[test]
     fn an_abandoned_exchange_holds_the_endpoint_until_answered() {
         let mut x = Exchange::new();
         let _ = x.begin(true);
-        x.abandon();
+        x.sending();
+        assert!(!x.stray_pending());
+        x.end();
         // Nothing is waiting, so a late answer cannot complete anything...
         assert_eq!(x.current(), None);
         // ...and the endpoint is held until it comes, however long that is.
         assert!(x.stray_pending());
         assert!(x.stray_pending());
-        assert!(x.drain_stray());
+        assert!(x.arrived());
         assert!(!x.stray_pending());
-        assert!(!x.drain_stray());
+        assert!(!x.arrived());
+    }
+
+    /// An enclave on simulated time. Answers go through [`Exchange`] in the
+    /// steps of `on_pnon()`, except that they are not read from a buffer.
+    struct FakeEnclave {
+        rx: Exchange,
+        generation: u64,
+        now_ms: u32,
+        /// When each request is answered, counted from its sending; `None`
+        /// drops it.
+        delays_ms: [Option<u32>; 2],
+        /// The sends that fail.
+        refuse_send: [bool; 2],
+        due: [Option<u32>; 2],
+        attempts: usize,
+        digest: u8,
+    }
+
+    impl FakeEnclave {
+        fn new(delays_ms: [Option<u32>; 2]) -> Self {
+            let mut rx = Exchange::new();
+            let generation = rx.begin(false);
+            FakeEnclave {
+                rx,
+                generation,
+                now_ms: 0,
+                delays_ms,
+                refuse_send: [false; 2],
+                due: [None; 2],
+                attempts: 0,
+                digest: 0x5a,
+            }
+        }
+
+        /// Delivers what is due by `until`; stops at the first answer the
+        /// exchange takes, as the waiter wakes there.
+        fn deliver(&mut self, until: u32) -> bool {
+            loop {
+                let next = self.due.iter_mut().filter(|d| d.is_some()).min();
+                let Some(slot) = next.filter(|d| d.is_some_and(|at| at <= until)) else {
+                    return false;
+                };
+                let at = slot.take().unwrap_or(until);
+                self.now_ms = self.now_ms.max(at);
+                assert!(self.rx.arrived());
+                if self.rx.current() == Some(self.generation)
+                    && self
+                        .rx
+                        .answer(self.generation, Outcome::Digest([self.digest; DIGEST_LEN]))
+                {
+                    return true;
+                }
+            }
+        }
+
+        fn read(&mut self) -> Result<(Option<Outcome>, u32)> {
+            let result = ask(self, &DIGEST_WAITS_MS);
+            self.rx.end();
+            result
+        }
+    }
+
+    impl Link for FakeEnclave {
+        fn send(&mut self) -> Result<()> {
+            let n = self.attempts;
+            self.attempts += 1;
+            self.rx.sending();
+            if self.refuse_send[n] {
+                self.rx.not_sent();
+                return Err(EAGAIN);
+            }
+            self.due[n] = self.delays_ms[n].map(|d| self.now_ms + d);
+            Ok(())
+        }
+
+        fn wait(&mut self, ms: u32) -> Result<Option<Outcome>> {
+            let end = self.now_ms + ms;
+            if !self.deliver(end) {
+                self.now_ms = end;
+            }
+            Ok(self.rx.take())
+        }
+    }
+
+    const DIGEST: Outcome = Outcome::Digest([0x5a; DIGEST_LEN]);
+
+    #[test]
+    fn an_answered_digest_read_is_sent_once() {
+        let mut sep = FakeEnclave::new([Some(1), Some(1)]);
+        assert_eq!(sep.read(), Ok((Some(DIGEST), 1)));
+        assert_eq!(sep.now_ms, 1);
+        assert!(!sep.rx.stray_pending());
+    }
+
+    #[test]
+    fn a_dropped_digest_read_is_asked_again() {
+        let mut sep = FakeEnclave::new([None, Some(1)]);
+        assert_eq!(sep.read(), Ok((Some(DIGEST), 2)));
+        assert_eq!(sep.now_ms, DIGEST_WAITS_MS[0] + 1);
+        // The first may still be answered, so nothing else is sent.
+        assert!(sep.rx.stray_pending());
+    }
+
+    #[test]
+    fn a_delayed_answer_ends_the_read_and_the_second_is_drained() {
+        // The first answer comes after the second request.
+        let mut sep = FakeEnclave::new([Some(DIGEST_WAITS_MS[0] + 100), Some(300)]);
+        assert_eq!(sep.read(), Ok((Some(DIGEST), 2)));
+        assert_eq!(sep.now_ms, DIGEST_WAITS_MS[0] + 100);
+        // The endpoint is held until the second one has come too.
+        assert!(sep.rx.stray_pending());
+        assert!(!sep.deliver(PNON_TIMEOUT_MS));
+        assert!(!sep.rx.stray_pending());
+    }
+
+    #[test]
+    fn two_answers_at_once_leave_nothing_pending() {
+        // The second arrives before the waiter has taken the first.
+        let mut x = Exchange::new();
+        let generation = x.begin(false);
+        x.sending();
+        x.sending();
+        assert!(x.arrived());
+        assert_eq!(x.current(), Some(generation));
+        assert!(x.answer(generation, DIGEST));
+        assert!(x.arrived());
+        assert_eq!(x.current(), None);
+        assert!(!x.answer(generation, DIGEST));
+        assert_eq!(x.take(), Some(DIGEST));
+        assert!(!x.stray_pending());
+    }
+
+    #[test]
+    fn a_silent_enclave_ends_the_read_in_the_same_time_as_before() {
+        let mut sep = FakeEnclave::new([None, None]);
+        assert_eq!(sep.read(), Ok((None, 2)));
+        assert_eq!(sep.now_ms, PNON_TIMEOUT_MS);
+        assert!(sep.rx.stray_pending());
+    }
+
+    #[test]
+    fn a_failed_second_send_keeps_waiting_for_the_first() {
+        let mut sep = FakeEnclave::new([Some(PNON_TIMEOUT_MS - 1), None]);
+        sep.refuse_send = [false, true];
+        assert_eq!(sep.read(), Ok((Some(DIGEST), 1)));
+        assert!(!sep.rx.stray_pending());
+        let mut sep = FakeEnclave::new([Some(1), None]);
+        sep.refuse_send = [true, false];
+        assert_eq!(sep.read(), Err(EAGAIN));
+        assert!(!sep.rx.stray_pending());
     }
 
     #[test]

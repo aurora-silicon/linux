@@ -65,11 +65,12 @@ static void v14_bl_level_block(struct kunit *test)
 	memcpy(before, swap, DCP_V14_SWAP_SIZE);
 
 	/* Above the wire bound: refused, the record untouched. */
-	KUNIT_EXPECT_EQ(test, dcp_v14_encode_nits(swap, true, DCP_V14_NITS_MAX + 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_v14_encode_nits(swap, true, DCP_V14_NITS_MAX * DCP_BL_NIT + 1),
+			-EINVAL);
 	KUNIT_EXPECT_EQ(test, memcmp(swap, before, DCP_V14_SWAP_SIZE), 0);
 
 	/* A level touches only the present byte and the binary64. */
-	KUNIT_EXPECT_EQ(test, dcp_v14_encode_nits(swap, true, 140), 0);
+	KUNIT_EXPECT_EQ(test, dcp_v14_encode_nits(swap, true, 140 * DCP_BL_NIT), 0);
 	for (i = 0; i < DCP_V14_SWAP_SIZE; i++) {
 		if (i == DCP_V14_SWAP_NITS_PRESENT ||
 		    (i >= DCP_V14_SWAP_NITS && i < DCP_V14_SWAP_NITS + 8))
@@ -141,6 +142,7 @@ static void v14_bl_boards(struct kunit *test)
 	static const char *const t6030_j514[] = { "apple,t6030-dcp", "apple,panel-j514" };
 	static const char *const j613[] = { "apple,t8122-dcp", "apple,panel-j613" };
 	static const char *const j615[] = { "apple,t8122-dcp", "apple,panel-j615" };
+	static const char *const j433[] = { "apple,t8122-dcp", "apple,panel-j433" };
 	static const char *const t8122_no_panel[] = { "apple,t8122-dcp", NULL };
 	static const char *const j504[] = { "apple,t8122-dcp", "apple,panel-j504" };
 	static const char *const j516c[] = { "apple,t6031-dcp", "apple,panel-j516" };
@@ -160,6 +162,9 @@ static void v14_bl_boards(struct kunit *test)
 	board = v14_bl_board(j615, &known);
 	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j615);
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
+	board = v14_bl_board(j433, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j433);
+	KUNIT_EXPECT_TRUE(test, board->panel_nits);
 	board = v14_bl_board(j504, &known);
 	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j504);
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
@@ -168,7 +173,7 @@ static void v14_bl_boards(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
 	board = v14_bl_board(j514c, &known);
 	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j514c);
-	KUNIT_EXPECT_FALSE(test, board->panel_nits);
+	KUNIT_EXPECT_TRUE(test, board->panel_nits);
 	/* Without a panel node a T8122 or T6031 DCP gets no record. */
 	KUNIT_EXPECT_NULL(test, v14_bl_board(t8122_no_panel, &known));
 	KUNIT_EXPECT_TRUE(test, known);
@@ -366,14 +371,17 @@ static bool v14_bl_queued(struct apple_dcp_v14 *v14)
 }
 
 /*
- * The production paths on J514C: no policy is consulted, no
- * level is encoded, the work does nothing, sleep leaves the gate alone.
+ * The production paths on a board without panel_nits: no policy is consulted,
+ * no level is encoded, the work does nothing, sleep leaves the gate alone.
  */
 static void v14_bl_other_boards_untouched(struct kunit *test)
 {
+	struct dcp_v14_board no_panel_nits = dcp_v14_board_j514c;
 	const struct dcp_v14_board *boards[] = {
-		&dcp_v14_board_j514c,
+		&no_panel_nits,
 	};
+
+	no_panel_nits.panel_nits = false;
 	struct dcp_backlight_present present;
 	unsigned int i;
 
@@ -660,15 +668,15 @@ static void v14_edr_plan_ramp_and_exit(struct kunit *test)
 	dcp->panel.edr_ceiling = 16000;
 
 	/* SDR panel or SDR mode leaves the swap untouched. */
-	dcp_v14_plan_edr(dcp, false, true, false, 140, &plan);
+	dcp_v14_plan_edr(dcp, false, true, false, 140 * DCP_BL_NIT, &plan);
 	KUNIT_EXPECT_FALSE(test, plan.active);
-	dcp_v14_plan_edr(dcp, true, true, false, 140, &plan);
+	dcp_v14_plan_edr(dcp, true, true, false, 140 * DCP_BL_NIT, &plan);
 	KUNIT_EXPECT_FALSE(test, plan.active);
 
 	/* Enable EDR: ramps from unity to 1600/140 (11.428x), tracking bl_limit. */
 	dcp->output_edr = true;
 	for (steps = 0; steps < 100; steps++) {
-		dcp_v14_plan_edr(dcp, true, true, false, 140, &plan);
+		dcp_v14_plan_edr(dcp, true, true, false, 140 * DCP_BL_NIT, &plan);
 		KUNIT_ASSERT_TRUE(test, plan.active);
 		if (!plan.encode)
 			break;
@@ -690,14 +698,14 @@ static void v14_edr_plan_ramp_and_exit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 11428U);
 
 	/* Settled steady-state frame encodes nothing. */
-	dcp_v14_plan_edr(dcp, true, true, false, 140, &plan);
+	dcp_v14_plan_edr(dcp, true, true, false, 140 * DCP_BL_NIT, &plan);
 	KUNIT_EXPECT_TRUE(test, plan.active);
 	KUNIT_EXPECT_FALSE(test, plan.encode);
 	KUNIT_EXPECT_FALSE(test, plan.ramping);
 
 	/* Exiting EDR returns to unity and lifts bl_limit to peak (never 0.0). */
 	dcp->output_edr = false;
-	dcp_v14_plan_edr(dcp, true, true, false, 140, &plan);
+	dcp_v14_plan_edr(dcp, true, true, false, 140 * DCP_BL_NIT, &plan);
 	KUNIT_EXPECT_TRUE(test, plan.encode);
 	KUNIT_EXPECT_FALSE(test, plan.ramping);
 	KUNIT_EXPECT_EQ(test, plan.next_hm, 0U);
@@ -720,11 +728,11 @@ static void v14_edr_retarget_at_current_headroom(struct kunit *test)
 	dcp->output_edr = true;
 
 	/* A 500-nit first step followed by a drop to 94 nits holds the level. */
-	dcp_v14_plan_edr(dcp, true, true, true, 500, &plan);
+	dcp_v14_plan_edr(dcp, true, true, true, 500 * DCP_BL_NIT, &plan);
 	dcp->edr_hm = plan.next_hm;
 	dcp->edr_sdr = plan.next_sdr;
 	dcp->edr_sent = plan.next_sent;
-	dcp_v14_plan_edr(dcp, true, true, true, 94, &plan);
+	dcp_v14_plan_edr(dcp, true, true, true, 94 * DCP_BL_NIT, &plan);
 	KUNIT_ASSERT_TRUE(test, plan.ramping);
 	KUNIT_ASSERT_TRUE(test, plan.wire.set_limit);
 	KUNIT_ASSERT_EQ(test, plan.next_hm, 5574U);
@@ -732,7 +740,7 @@ static void v14_edr_retarget_at_current_headroom(struct kunit *test)
 	dcp->edr_sdr = plan.next_sdr;
 
 	/* 1600 / 287 is already 5.574x. Lift the limit on this last swap. */
-	dcp_v14_plan_edr(dcp, true, true, true, 287, &plan);
+	dcp_v14_plan_edr(dcp, true, true, true, 287 * DCP_BL_NIT, &plan);
 	KUNIT_EXPECT_FALSE(test, plan.ramping);
 	KUNIT_EXPECT_EQ(test, plan.next_hm, dcp->edr_hm);
 	KUNIT_EXPECT_TRUE(test, plan.wire.set_limit);
@@ -749,12 +757,12 @@ static void v14_edr_dark_panel_and_restart(struct kunit *test)
 	dcp->panel.edr_ceiling = 16000;
 	dcp->output_edr = true;
 	dcp->edr_hm = 8000;
-	dcp->edr_sdr = 200;
+	dcp->edr_sdr = 200 * DCP_BL_NIT;
 	dcp->edr_sent = true;
 	dcp->edr_restart = true;
 
 	/* Blank swap winds down EDR without consuming edr_restart. */
-	dcp_v14_plan_edr(dcp, true, false, false, 200, &plan);
+	dcp_v14_plan_edr(dcp, true, false, false, 200 * DCP_BL_NIT, &plan);
 	KUNIT_EXPECT_TRUE(test, plan.encode);
 	KUNIT_EXPECT_FALSE(test, plan.clear_restart);
 	KUNIT_EXPECT_EQ(test, plan.next_hm, 0U);
@@ -771,7 +779,7 @@ static void v14_edr_dark_panel_and_restart(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, plan.next_sdr, 0U);
 
 	/* First lit frame consumes edr_restart and restarts the ramp from unity. */
-	dcp_v14_plan_edr(dcp, true, true, true, 140, &plan);
+	dcp_v14_plan_edr(dcp, true, true, true, 140 * DCP_BL_NIT, &plan);
 	KUNIT_EXPECT_TRUE(test, plan.encode);
 	KUNIT_EXPECT_TRUE(test, plan.clear_restart);
 	KUNIT_EXPECT_TRUE(test, plan.ramping);

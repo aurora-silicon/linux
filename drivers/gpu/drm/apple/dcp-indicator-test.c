@@ -67,7 +67,7 @@ static void indicator_image_matches_request(struct kunit *test)
 /* A modeset to another size or notch offset needs a new image. */
 static void indicator_geometry_change_redraws(struct kunit *test)
 {
-	struct dcp_ind_geometry a = { 3024, 1890, 74, true };
+	struct dcp_ind_geometry a = { 3024, 1890, 74, true, false };
 	struct dcp_ind_geometry b = a;
 
 	KUNIT_EXPECT_TRUE(test, dcp_ind_same_geometry(a, b));
@@ -665,6 +665,252 @@ static void dot_visible_bounds_exclude_min_surface_padding(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, h, 13);
 }
 
+static void indicator_v3_rect_bounds_and_corners(struct kunit *test)
+{
+	const struct dcp_privacy_rect pill = { 1453, 16, 118, 64, 32, 32 };
+	const struct dcp_privacy_corners rounded = {
+		.top_left = 32, .top_right = 32,
+		.bottom_right = 32, .bottom_left = 32,
+		.valid = true,
+	};
+	const struct dcp_privacy_corners sharp = { .valid = true };
+
+	/* J313 basic panel (2560x1600, sharp corners): full active scanout valid. */
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_rect_in_bounds(2560, 1600, 0, NULL, 0, 0,
+							   &sharp, 0, 0, 12, 12));
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_rect_in_bounds(2560, 1600, 0, NULL, 0, 0,
+							   &sharp, 2548, 1588, 12, 12));
+	/* 1 px off right or bottom edge, or negative coords: rejected. */
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_rect_in_bounds(2560, 1600, 0, NULL, 0, 0,
+							    &sharp, 2549, 1588, 12, 12));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_rect_in_bounds(2560, 1600, 0, NULL, 0, 0,
+							    &sharp, 2548, 1589, 12, 12));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_rect_in_bounds(2560, 1600, 0, NULL, 0, 0,
+							    &sharp, -1, 0, 12, 12));
+
+	/* Notched 14" panel with rounded corners and join fillets. */
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_rect_in_bounds(3024, 1964, 0, &test_notch, 8, 8,
+							    &rounded, 1306, 10, 12, 12));
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_rect_in_bounds(3024, 1964, 0, &test_notch, 8, 8,
+							   &rounded, 1292, 10, 12, 12));
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_rect_in_bounds(3024, 1964, 0, &test_notch, 8, 8,
+							   &rounded, 1720, 10, 12, 12));
+	/* Rounded corner masks reject rects tucked into any of the 4 corners. */
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_rect_in_bounds(3024, 1964, 0, &test_notch, 0, 0,
+							    &rounded, 0, 0, 12, 12));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_rect_in_bounds(3024, 1964, 0, &test_notch, 0, 0,
+							    &rounded, 3012, 0, 12, 12));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_rect_in_bounds(3024, 1964, 0, &test_notch, 0, 0,
+							    &rounded, 0, 1952, 12, 12));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_rect_in_bounds(3024, 1964, 0, &test_notch, 0, 0,
+							    &rounded, 3012, 1952, 12, 12));
+	/* Insets clearing circular arc (dx^2+dy^2 <= R^2) are accepted. */
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_rect_in_bounds(3024, 1964, 0, &test_notch, 0, 0,
+							   &rounded, 16, 16, 12, 12));
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_rect_in_bounds(3024, 1964, 0, &test_notch, 0, 0,
+							   &rounded, 2996, 1936, 12, 12));
+
+	/* Cropped scanout (scanout_y=74): notch & top corners sit above active scanout. */
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_rect_in_bounds(3024, 1890, 74, &test_notch, 0, 0,
+							   &rounded, 0, 0, 12, 12));
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_rect_in_bounds(3024, 1890, 74, &test_notch, 0, 0,
+							   &rounded, 1400, 10, 12, 12));
+
+	/* Floating pill cutout blocks interior overlap, permits below/beside it. */
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_rect_in_bounds(3024, 1986, 0, &pill, 0, 0,
+							    &rounded, 1460, 20, 12, 12));
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_rect_in_bounds(3024, 1986, 0, &pill, 0, 0,
+							   &rounded, 1460, 84, 12, 12));
+}
+
+static void indicator_v3_custom_dot_layout_and_palette(struct kunit *test)
+{
+	const struct dcp_privacy_palette pal = {
+		.camera = 0x38bdf8,
+		.hq_mic = 0xf43f5e,
+		.raw_mic = 0xf59e0b,
+	};
+	struct dcp_privacy_dot d;
+	unsigned int px;
+
+	/* Arbitrary bottom-right placement on 2560x1600 with custom 10 pt (20 px) dot. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_custom_dot_layout(2560, 1600, 0, 0, 2,
+							      NULL, 0, 0, NULL,
+							      10, true, 2500, 1540,
+							      0, 0, &d));
+	KUNIT_EXPECT_EQ(test, d.radius, 10 * DCP_PRIVACY_UNIT);
+	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 2510);
+	KUNIT_EXPECT_EQ(test, dot_centre_y(&d), 1550);
+	px = dcp_privacy_dot_pixel_palette(&d, DCP_PRIVACY_CAMERA,
+					   d.cx / DCP_PRIVACY_UNIT,
+					   d.cy / DCP_PRIVACY_UNIT, true, pal);
+	KUNIT_EXPECT_EQ(test, px, 0xff000000U | pal.camera);
+
+	/* Reject undersized (< 6 pt), oversized (> 32 pt), or clipped placement. */
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_custom_dot_layout(2560, 1600, 0, 0, 2,
+							       NULL, 0, 0, NULL,
+							       5, true, 100, 100,
+							       0, 0, &d));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_custom_dot_layout(2560, 1600, 0, 0, 2,
+							       NULL, 0, 0, NULL,
+							       33, true, 100, 100,
+							       0, 0, &d));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_custom_dot_layout(2560, 1600, 0, 0, 2,
+							       NULL, 0, 0, NULL,
+							       10, true, 2550, 1540,
+							       0, 0, &d));
+}
+
+static void indicator_v3_sprite_layout_and_padding(struct kunit *test)
+{
+	struct dcp_privacy_sprite_place sp;
+
+	/* Small 16x16 sprite at bottom-right pads to 32x32 surface with exact blit offset. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_sprite_layout(2560, 1600, 0, 0, 2,
+							  NULL, 0, 0, NULL,
+							  16, 16, 0, 0, 16, 16,
+							  true, 2544, 1584, 0, 0, &sp));
+	KUNIT_EXPECT_EQ(test, sp.surf_x, 2528);
+	KUNIT_EXPECT_EQ(test, sp.surf_y, 1568);
+	KUNIT_EXPECT_EQ(test, sp.surf_w, DCP_PRIVACY_MIN_SURFACE);
+	KUNIT_EXPECT_EQ(test, sp.surf_h, DCP_PRIVACY_MIN_SURFACE);
+	KUNIT_EXPECT_EQ(test, sp.off_x, 16);
+	KUNIT_EXPECT_EQ(test, sp.off_y, 16);
+	KUNIT_EXPECT_EQ(test, sp.vis_x, 2544);
+	KUNIT_EXPECT_EQ(test, sp.vis_y, 1584);
+	KUNIT_EXPECT_EQ(test, sp.vis_w, 16);
+	KUNIT_EXPECT_EQ(test, sp.vis_h, 16);
+
+	/* Transparent margin inside a 32x32 sprite reports tight visible bbox. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_sprite_layout(2560, 1600, 0, 0, 2,
+							  NULL, 0, 0, NULL,
+							  32, 32, 8, 8, 16, 16,
+							  true, 100, 200, 0, 0, &sp));
+	KUNIT_EXPECT_EQ(test, sp.vis_x, 108);
+	KUNIT_EXPECT_EQ(test, sp.vis_y, 208);
+	KUNIT_EXPECT_EQ(test, sp.vis_w, 16);
+	KUNIT_EXPECT_EQ(test, sp.vis_h, 16);
+
+	/* Scale-aware floor: 12x12 passes on 2x, fails on 3x; 18x18 passes on 3x. */
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_sprite_layout(2560, 1600, 0, 0, 2,
+							  NULL, 0, 0, NULL,
+							  12, 12, 0, 0, 12, 12,
+							  true, 100, 100, 0, 0, &sp));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_sprite_layout(2560, 1600, 0, 0, 3,
+							   NULL, 0, 0, NULL,
+							   12, 12, 0, 0, 12, 12,
+							   true, 100, 100, 0, 0, &sp));
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_sprite_layout(2560, 1600, 0, 0, 3,
+							  NULL, 0, 0, NULL,
+							  18, 18, 0, 0, 18, 18,
+							  true, 100, 100, 0, 0, &sp));
+
+	/* Modeset shrink invalidates stored high coordinate so caller falls back to default. */
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_sprite_layout(1280, 800, 0, 0, 2,
+							   NULL, 0, 0, NULL,
+							   32, 32, 0, 0, 32, 32,
+							   true, 2400, 1500, 0, 0, &sp));
+
+	/* Default placement on notched panel snaps clear of the notch. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_sprite_layout(3024, 1964, 0, 74, 2,
+							  &test_notch, 0, 0, NULL,
+							  24, 24, 0, 0, 24, 24,
+							  false, 0, 0, -50, 0, &sp));
+	KUNIT_EXPECT_TRUE(test,
+			  sp.vis_x >= test_notch.x + test_notch.width ||
+			  sp.vis_x + sp.vis_w <= test_notch.x);
+
+	/* Straight vs premultiplied ARGB conversion. */
+	KUNIT_EXPECT_EQ(test, dcp_privacy_sprite_pixel(0x80ff8040U, false), 0x80ff8040U);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_sprite_pixel(0x80ff8040U, true), 0x80804020U);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_sprite_pixel(0x00ffffffU, true), 0U);
+}
+
+static void indicator_v3_ctm_and_lut_survival(struct kunit *test)
+{
+	static u32 chromatic[16 * 16];
+	static u32 badge[16 * 16];
+	static u16 white_lut[256][4];
+	static const u16 black_lut[256][4];
+	const struct dcp_privacy_palette blue_pal = {
+		.camera = 0x38bdf8,
+		.hq_mic = 0xf43f5e,
+		.raw_mic = 0xf59e0b,
+	};
+	u64 zero[9] = {};
+	u64 warm[9] = { CTM_ONE, 0, 0, 0, CTM(800), 0, 0, 0, CTM(450) };
+	u64 no_green[9] = { CTM_ONE, 0, 0, 0, 0, 0, 0, 0, CTM_ONE };
+	u64 no_blue[9] = { 0, 0, 0, 0, 0, 0, 0, 0, CTM_ONE };
+	unsigned int i, x, y;
+
+	for (i = 0; i < 256; i++) {
+		chromatic[i] = 0xff5fc481U;
+		white_lut[i][0] = 0xffff;
+		white_lut[i][1] = 0xffff;
+		white_lut[i][2] = 0xffff;
+	}
+	for (y = 0; y < 16; y++)
+		for (x = 0; x < 16; x++)
+			badge[y * 16 + x] = (x >= 4 && x < 12 && y >= 4 && y < 12) ?
+					    0xffffffffU : 0xff000000U;
+
+	/* Custom palette check follows custom RGBs, not just hardcoded green/red/orange. */
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_palette_mask_survives(CAM, blue_pal,
+								  warm, NULL, 0, 4));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_palette_mask_survives(CAM, blue_pal,
+								   zero, NULL, 0, 4));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_palette_mask_survives(MIC, blue_pal,
+								   no_blue, NULL, 0, 4));
+
+	/* Chromatic custom sprite: warm survives, zero/no_green/black LUT fail. */
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_sprite_survives(chromatic, 16, 16, 204, false,
+							    NULL, NULL, 0, 4));
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_sprite_survives(chromatic, 16, 16, 204, false,
+							    warm, NULL, 0, 4));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_sprite_survives(chromatic, 16, 16, 204, false,
+							     zero, NULL, 0, 4));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_sprite_survives(chromatic, 16, 16, 204, false,
+							     no_green, NULL, 0, 4));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_sprite_survives(chromatic, 16, 16, 204, false,
+							     NULL, &black_lut[0][0], 256, 4));
+
+	/* Two-tone badge survives warm Night Shift but fails black AND all-white collapse LUTs. */
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_sprite_survives(badge, 16, 16, 204, true,
+							    warm, NULL, 0, 4));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_sprite_survives(badge, 16, 16, 204, true,
+							     zero, NULL, 0, 4));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_sprite_survives(badge, 16, 16, 204, true,
+							     NULL, &black_lut[0][0], 256, 4));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_sprite_survives(badge, 16, 16, 204, true,
+							     NULL, &white_lut[0][0], 256, 4));
+}
+
+static void indicator_v3_cache_keys_and_custom_style(struct kunit *test)
+{
+	struct dcp_ind_presentation want = { .gen = 4, .theme_seq = 2, .mask = CAM };
+	struct dcp_ind_presentation have = want;
+	struct dcp_ind_geometry g1 = { 2560, 1600, 0, true, false };
+	struct dcp_ind_geometry g2 = g1;
+	struct dcp_ind_visible custom;
+
+	KUNIT_EXPECT_TRUE(test, dcp_ind_image_current(have, want));
+	have.theme_seq = 1;
+	KUNIT_EXPECT_FALSE(test, dcp_ind_image_current(have, want));
+
+	KUNIT_EXPECT_TRUE(test, dcp_ind_same_geometry(g1, g2));
+	g2.force_default = true;
+	KUNIT_EXPECT_FALSE(test, dcp_ind_same_geometry(g1, g2));
+
+	custom = dcp_ind_visible_from_frame_ex(CAM, false, true, DCP_IND_PANEL_BASIC,
+					       0, 2400, 1500, 24, 24);
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_state_name(custom.state), "camera");
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_style_name(custom.style), "custom");
+	KUNIT_EXPECT_EQ(test, custom.x, 2400);
+	KUNIT_EXPECT_EQ(test, custom.y, 1500);
+	KUNIT_EXPECT_EQ(test, custom.width, 24);
+	KUNIT_EXPECT_EQ(test, custom.height, 24);
+}
+
 static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_shape_per_panel_class),
 	KUNIT_CASE(indicator_image_matches_request),
@@ -693,6 +939,11 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(privacy_colour_matrix_cannot_hide_the_indicator),
 	KUNIT_CASE(indicator_visible_reports_state_rect_and_style),
 	KUNIT_CASE(dot_visible_bounds_exclude_min_surface_padding),
+	KUNIT_CASE(indicator_v3_rect_bounds_and_corners),
+	KUNIT_CASE(indicator_v3_custom_dot_layout_and_palette),
+	KUNIT_CASE(indicator_v3_sprite_layout_and_padding),
+	KUNIT_CASE(indicator_v3_ctm_and_lut_survival),
+	KUNIT_CASE(indicator_v3_cache_keys_and_custom_style),
 	{}
 };
 

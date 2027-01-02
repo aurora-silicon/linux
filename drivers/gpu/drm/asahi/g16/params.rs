@@ -83,6 +83,18 @@ pub(crate) fn recovery() -> bool {
     module_parameters::g16_recovery.value() != 0
 }
 
+unsafe extern "C" {
+    fn asahi_g16_vertex_clustering() -> i32;
+}
+
+/// Multi-cluster vertex clustering policy (-1=per-GPU default, 0=off, 1=32x32 1x, 2=all 1x utiles,
+/// 3=all single-layer).
+pub(crate) fn vertex_clustering_mode(cfg: &super::Config) -> u32 {
+    // SAFETY: Reads a module parameter via READ_ONCE; no other effect.
+    let raw = unsafe { asahi_g16_vertex_clustering() };
+    cfg.vertex_clustering_mode(raw)
+}
+
 /// Fills the generation part of GET_PARAMS group 0.
 pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Result {
     params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS)

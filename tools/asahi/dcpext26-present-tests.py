@@ -62,7 +62,7 @@ static void dcp_swap_submit(struct apple_dcp *d,bool oob,void *r,void (*cb)(stru
 check=r'''
 static struct apple_dcp fresh(bool native) {
  struct apple_dcp d={.native=native};d.swap.h17p.swap.swap_id=7;
- failures=events=armed=watchdogs=completed=sent=published=aborts=0;published_rows=~0U;submit_result=0;begin_allowed=true;return d;
+ failures=events=armed=watchdogs=completed=sent=published=aborts=ind_started=0;published_rows=~0U;submit_result=0;begin_allowed=true;return d;
 }
 int main(void) {
  struct dcp_swap_submit_resp bad={1},ok={0};struct apple_dcp d=fresh(true);
@@ -82,8 +82,8 @@ int main(void) {
  struct dcp_swap_start_resp start={8,1};d=fresh(true);dcp_swap_started(&d,&start,NULL);assert(d.crashed&&d.ext26_blocked&&!armed&&!sent);
  d=fresh(false);dcp_swap_started(&d,&start,NULL);assert(!d.crashed&&!sent);
  d=fresh(true);start=(struct dcp_swap_start_resp){0,0};dcp_swap_started(&d,&start,NULL);assert(d.crashed&&!sent);
- d=fresh(true);start.swap_id=8;begin_allowed=false;dcp_swap_started(&d,&start,NULL);assert(d.crashed&&!sent&&!armed);
- d=fresh(true);dcp_swap_started(&d,&start,NULL);assert(!d.crashed&&sent==1&&armed==1&&d.swap.h17p.swap.swap_id==8);
+ d=fresh(true);start.swap_id=8;begin_allowed=false;dcp_swap_started(&d,&start,NULL);assert(d.crashed&&!sent&&!armed&&!ind_started);
+ d=fresh(true);dcp_swap_started(&d,&start,NULL);assert(!d.crashed&&sent==1&&armed==1&&ind_started==1&&d.swap.h17p.swap.swap_id==8);
  puts("PASS actual native DRM start/submit rejection, classic controls, original-time early D590 joining and notch publish on accepted swaps only");
 }
 '''

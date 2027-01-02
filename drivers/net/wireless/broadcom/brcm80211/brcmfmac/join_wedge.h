@@ -15,11 +15,17 @@
  *    request and reports it aborted instead (BRCMF_WEDGE_BUSY_ABORT_MS),
  *    which keeps userspace retrying and the refusals coming;
  *  - every join fails within a few tens of milliseconds, too fast for any
- *    frame to have been exchanged with the AP, while scans keep working.
+ *    frame to have been exchanged with the AP, while scans keep working;
+ *  - a join, typically a supplicant-driven roam that replaces a live
+ *    association, is taken and never answered (minutes, until an rfkill
+ *    cycle), and iwd waits for its result with no timeout of its own. The
+ *    driver gives such a join up after BRCMF_WEDGE_JOIN_ANSWER_MS
+ *    (brcmf_wedge_join_unanswered()); this one needs no reload.
  *
- * Neither clears on retry, on an rfkill or interface cycle, or on a
- * supplicant restart; reloading the firmware does. This tracker only decides
- * when the firmware is wedged; the caller resets the chip.
+ * The first two clear on nothing but a reload: not on retry, on an rfkill or
+ * interface cycle, or on a supplicant restart. This tracker only decides when
+ * the firmware is wedged; the caller resets the chip, and a join that is only
+ * unanswered is given up by the caller instead.
  *
  * Only joins on the primary interface are timed, so joins on other
  * interfaces cannot lend each other their start times. A reload takes every
@@ -50,6 +56,12 @@
 /* Fast join failures in a row: at least this many, over at least this long. */
 #define BRCMF_WEDGE_JOIN_FAIL_MIN	5
 #define BRCMF_WEDGE_JOIN_FAIL_MS	10000
+/*
+ * A join handed to the firmware gets a result, success or failure, within a
+ * few seconds (the slowest seen on BCM4387 took 4.1 s). With none after this
+ * long the firmware has dropped it.
+ */
+#define BRCMF_WEDGE_JOIN_ANSWER_MS	10000
 
 enum brcmf_wedge_kind {
 	BRCMF_WEDGE_NONE,
@@ -107,10 +119,16 @@ static inline void brcmf_wedge_join_started(struct brcmf_join_wedge *w,
 	w->join_pending = true;
 }
 
-/* The firmware did not take the join after all. */
-static inline void brcmf_wedge_join_aborted(struct brcmf_join_wedge *w)
+/*
+ * The join is over without the firmware's answer: nothing waits for it any
+ * more. Returns whether one was still pending.
+ */
+static inline bool brcmf_wedge_join_aborted(struct brcmf_join_wedge *w)
 {
+	bool pending = w->join_pending;
+
 	w->join_pending = false;
+	return pending;
 }
 
 /*
@@ -152,6 +170,27 @@ brcmf_wedge_join_done(struct brcmf_join_wedge *w, unsigned long now,
 			  msecs_to_jiffies(BRCMF_WEDGE_JOIN_FAIL_MS)))
 		return BRCMF_WEDGE_JOIN_FAST_FAIL;
 	return BRCMF_WEDGE_NONE;
+}
+
+/*
+ * Whether the pending join has gone BRCMF_WEDGE_JOIN_ANSWER_MS without a
+ * result. If not, *@left is how much longer to wait, 0 when no join is
+ * pending.
+ */
+static inline bool
+brcmf_wedge_join_unanswered(const struct brcmf_join_wedge *w,
+			    unsigned long now, unsigned long *left)
+{
+	unsigned long deadline = w->join_start +
+				 msecs_to_jiffies(BRCMF_WEDGE_JOIN_ANSWER_MS);
+
+	*left = 0;
+	if (!w->join_pending)
+		return false;
+	if (time_after_eq(now, deadline))
+		return true;
+	*left = deadline - now;
+	return false;
 }
 
 static inline const char *brcmf_wedge_reason(enum brcmf_wedge_kind kind)

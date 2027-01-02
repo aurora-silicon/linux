@@ -139,7 +139,7 @@ pub mod bindings { pub const EOPNOTSUPP:i32=95; }
 pub mod prelude { pub type Result<T=()> = core::result::Result<T,i32>; pub const EINVAL:i32=-22; pub const E2BIG:i32=-7; pub const EOVERFLOW:i32=-75; }
 pub(crate) mod timestamp {
     pub(crate) struct Destinations;
-    impl Destinations { pub(crate) const fn empty() -> Self { Self } }
+    impl Destinations { pub(crate) const fn empty() -> Self { Self } pub(crate) fn is_empty(&self) -> bool { true } }
 }
 pub(crate) struct KBox<T>(Box<T>);
 impl<T> KBox<T> { fn new(v: T, _: u32) -> Result<Self> { Ok(Self(Box::new(v))) } }
@@ -592,11 +592,11 @@ fn historical_priors_enforce_entry_bounds() {
 fn geometry_capacity_boundary_uses_the_real_encoder() {
     let mut r=render(); r.width_px=16384; r.height_px=16384;
     r.utile_width_px=16; r.utile_height_px=16;
-    let g=encode::Geometry::new(&r,0);
+    let g=encode::Geometry::new_for(&r,0,1,16);
     assert_eq!((g.tpc_bytes,g.tilemap_bytes),(8<<20,5<<20));
     assert!(check_stream(&entry(CMD_RENDER,&data(&r)[..256],[NONE;2])).is_ok());
     r.layers=2;
-    let g=encode::Geometry::new(&r,0);
+    let g=encode::Geometry::new_for(&r,0,1,16);
     assert_eq!((g.tpc_bytes,g.tilemap_bytes),(16<<20,10<<20));
     assert_eq!(check_stream(&entry(CMD_RENDER,&data(&r)[..256],[NONE;2])),Err(E2BIG));
     let mut g=encode::Geometry::default();

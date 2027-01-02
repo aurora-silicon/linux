@@ -36,6 +36,75 @@ use kernel::{
     sync::{aref::ARef, Arc},
 };
 
+/// Selects the placement for a VM's base render UMA allocators (`local` `0..BASE_PB_SLOTS`)
+/// from the GPU's configured `render_seeds` and render-SCS capability.
+///
+/// Standard 32 MiB pools (`BASE_RENDER_SEEDS`) stay in the shrinkable `Placement::Base` slots.
+/// Larger base pools (such as `T6031_RENDER_SEEDS` = 128 MiB on T6031, where
+/// `supports_render_scs` is false) occupy the standard render SCS windows
+/// (`[0x70d0000000, 0x70e0000000)` and `[0x70e0000000, 0x70f0000000)`) with a 4 MiB freelist
+/// ring and no idle shrink. Refuses larger base seeds whenever `supports_render_scs` or
+/// `wide_render_scs` is set so base allocators can never collide with runtime SCS allocators.
+pub(crate) const fn base_render_placement(
+    render_seeds: u32,
+    supports_render_scs: bool,
+    wide_render_scs: bool,
+) -> Result<Placement> {
+    if render_seeds == sizes::BASE_RENDER_SEEDS {
+        return Ok(Placement::Base);
+    }
+    if render_seeds < sizes::BASE_RENDER_SEEDS
+        || supports_render_scs
+        || wide_render_scs
+        || render_seeds % super::rt::SEEDS_PER_ROW != 0
+        || render_seeds > super::rt::MAX_SCS_SEEDS
+        || render_seeds > super::rt::MAX_RENDER_SEEDS
+        || super::rt::window_bytes(render_seeds) > client::SCS_POOL_WINDOW
+    {
+        return Err(EINVAL);
+    }
+    Ok(Placement::Scs {
+        seeds: render_seeds,
+    })
+}
+
+const _: () = {
+    use super::{fw::graph::pools::row_words, rt};
+    assert!(sizes::BASE_RENDER_SEEDS == rt::BASE_SEEDS);
+    assert!(sizes::T6031_RENDER_SEEDS == 32768);
+    assert!(sizes::T6031_RENDER_SEEDS as u64 * rt::SEED_BYTES == 128 << 20);
+    assert!(rt::freelist_records(sizes::T6031_RENDER_SEEDS) == rt::SCS_FREELIST_RECORDS);
+    assert!(rt::freelist_bytes(sizes::T6031_RENDER_SEEDS) == 4 << 20);
+    assert!(rt::window_bytes(sizes::T6031_RENDER_SEEDS) == 0x0840_0000);
+    assert!(rt::window_bytes(sizes::T6031_RENDER_SEEDS) <= client::SCS_POOL_WINDOW);
+    assert!(client::render_scs_pool(0, false) == 0x70d0000000);
+    assert!(
+        client::render_scs_pool(0, false) + rt::window_bytes(sizes::T6031_RENDER_SEEDS)
+            == 0x70d8400000
+    );
+    assert!(client::render_scs_pool(1, false) == 0x70e0000000);
+    assert!(
+        client::render_scs_pool(1, false) + rt::window_bytes(sizes::T6031_RENDER_SEEDS)
+            == 0x70e8400000
+    );
+    assert!(
+        client::render_scs_pool(1, false) + rt::window_bytes(sizes::T6031_RENDER_SEEDS)
+            <= client::CT
+    );
+    assert!(row_words(sizes::BASE_RENDER_SEEDS) == 128);
+    assert!(row_words(sizes::T6031_RENDER_SEEDS) == 512);
+    assert!(
+        (sizes::T6031_RENDER_SEEDS / rt::SEEDS_PER_ROW) as usize
+            * buffer::uma_pools::POOL_TABLE_STRIDE
+            == 0x1000
+    );
+    assert!(
+        (sizes::T6031_RENDER_SEEDS / rt::SEEDS_PER_ROW) as usize
+            * buffer::uma_pools::POOL_TABLE_STRIDE
+            <= 0x4000
+    );
+};
+
 /// Start-full + 5 s idle-shrink render UMA counters.
 pub(crate) struct UmaShrinkStats {
     /// Shrinkable base render pools built (started full at 8192 = 2048 + 6x1024).
@@ -129,7 +198,6 @@ pub(crate) struct AllocatorRefs {
     pub(crate) uma_gpu: u64,
     pub(crate) pb_mgr: u64,
     pub(crate) mgr_misc: u64,
-    pub(crate) init_blocks: u32,
     pub(crate) parameter_id: u32,
     #[allow(dead_code)]
     pub(crate) submitted_fw: u64,
@@ -160,6 +228,10 @@ pub(crate) struct Allocator {
     published: AtomicBool,
     retired_submitted: AtomicU64,
     id: u32,
+    /// Freelist entries of a UMA pool that can't shrink.
+    seeds: u32,
+    /// [`Pools::hib_generation`] when a render or a hibernation last checked the seeding.
+    hib_generation: AtomicU32,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -241,6 +313,7 @@ fn write_records<const N: usize>(
 }
 impl Allocator {
     /// Render allocator at per-VM VA index `k` and matching device-wide hardware slot `k`.
+    #[cfg(test)]
     pub(crate) fn new(
         o: &mut Objects,
         fw_factory: &Factory,
@@ -392,6 +465,8 @@ impl Allocator {
             published: AtomicBool::new(false),
             retired_submitted: AtomicU64::new(0),
             id: hw_slot,
+            seeds: placement.seeds(),
+            hib_generation: AtomicU32::new(0),
         })
     }
     /// Whether this allocator has ever been published to firmware.
@@ -418,7 +493,6 @@ impl Allocator {
             uma_gpu: gva(&self.auxiliary)?,
             pb_mgr: 0,
             mgr_misc: 0,
-            init_blocks: buffer::MAX_BLOCKS,
             parameter_id: self.id,
             submitted_fw: self.submitted.va,
             counter_completed_fw: self.descriptor.va + 0x54,
@@ -467,6 +541,11 @@ impl Allocator {
         let submitted = read64(&self.submitted, 0)?;
         Ok(submitted != 0 && submitted == self.retired_submitted.load(Ordering::Acquire))
     }
+    /// Whether a render that a recovery aborted used this allocator, once nothing is in flight: it
+    /// never retires. Its VM failed, so no render takes the allocator again.
+    pub(crate) fn abandoned(&self) -> bool {
+        self.published() && matches!(self.retired(), Ok(false))
+    }
     /// Whether the uncached submission counter accounts for `renders` additional renders
     /// reaching `target` beyond previously retired flights, and matches exact host conservation
     /// when `idle` drains render flights. The descriptor itself is ASC-cached (`FwCoherent`) so
@@ -505,6 +584,46 @@ impl Allocator {
     }
     pub(crate) fn heap_gva(&self) -> Result<u64> {
         gva(&self.heap)
+    }
+    /// Seeds the pool and its descriptor again if they were last used on a firmware that a
+    /// hibernation's power-off ended: what it had cached of them is lost. `generation` is the
+    /// current [`Pools::hib_generation`]. Allocates nothing: also called under the device lock.
+    pub(crate) fn hib_reseed(&self, generation: u32) -> Result {
+        if self.hib_generation.load(Ordering::Acquire) == generation {
+            return Ok(());
+        }
+        if self.published() {
+            if !self.retired()? {
+                return Err(EBUSY);
+            }
+            self.seed_again()?;
+        }
+        self.hib_generation.store(generation, Ordering::Release);
+        Ok(())
+    }
+    fn seed_again(&self) -> Result {
+        if let Some(uma) = self.uma.as_deref() {
+            let _pieces = uma.pieces.lock();
+            return self.reseed_uma(uma.pool_va, uma.backed.load(Ordering::Acquire));
+        }
+        let pool_va = gva(&self.pool)?;
+        super::slots::init_uma_pool(&self.state, &self.list, pool_va, self.seeds)?;
+        let mut image = buffer::uma_manager_image(
+            self.descriptor.va,
+            engine::RENDER_UMA_SLOT + self.id,
+            gva(&self.state)?,
+            gva(&self.list)?,
+            self.submitted.va,
+            self.seeds,
+            super::rt::freelist_records(self.seeds),
+        );
+        let completed = self.retired_submitted.load(Ordering::Acquire);
+        image[uma_manager::COMPLETED..uma_manager::COMPLETED + 8]
+            .copy_from_slice(&completed.to_le_bytes());
+        super::regs::wmb();
+        self.descriptor.write(0, &image)?;
+        super::regs::wmb();
+        Ok(())
     }
     /// True while this unit owns a shrinkable render UMA pool that is full.
     pub(crate) fn uma_can_shrink(&self) -> bool {
@@ -726,6 +845,11 @@ impl Allocator {
         Ok(())
     }
 }
+/// Client leaf of the PB heap and its extension chunks. The tiler writes the heap and the fragment
+/// stage reads it back. The CPU has no mapping of it and the firmware is never given its upper
+/// address, so the GPU may cache it, as on G15 (`g15/vm.rs`).
+const HEAP_LEAF: u64 = pte::LEAF_CACHED;
+
 /// Maps one contiguous PB heap extension chunk (`start_block..start_block + blocks`) inside the
 /// VM's 256 MiB [`client::PB_HEAP_SIZE`] window so demand-grown heaps extend seamlessly after the
 /// base [`PoolSet`] allocation without unmapping any in-flight base range.
@@ -747,18 +871,19 @@ pub(crate) fn alloc_pb_heap_chunk(
         o,
         blocks as usize * buffer::BLOCK_BYTES as usize,
         Class::Shared,
-        Some((gva, pte::LEAF_NC)),
+        Some((gva, HEAP_LEAF)),
         false,
     )
 }
 
 impl PoolSet {
+    #[cfg(test)]
     pub(crate) fn new(o: &mut Objects, fw_factory: &Factory) -> Result<Self> {
         Self::new_with_slots(o, fw_factory, [0, 1])
     }
     /// Base render allocator units mapped at per-VM local VA indices `0..BASE_PB_SLOTS` and
     /// bound to device-wide physical PB/UMA slots `slots`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn new_with_slots(
         o: &mut Objects,
         fw_factory: &Factory,
@@ -782,6 +907,11 @@ impl PoolSet {
         shrink_vm: Option<&crate::mmu::Vm>,
         slots: [usize; sizes::BASE_PB_SLOTS],
     ) -> Result<Self> {
+        let placement = base_render_placement(
+            fw_factory.render_seeds,
+            fw_factory.supports_render_scs,
+            fw_factory.wide_render_scs,
+        )?;
         // The firmware copes with a full PB without the host (its overflow counters move and
         // the scene completes), so the heap is sized well below the 256 MiB window.
         let heap_blocks = super::params::pb_heap_blocks().min(buffer::MAX_BLOCKS);
@@ -789,29 +919,28 @@ impl PoolSet {
             o,
             heap_blocks as usize * buffer::BLOCK_BYTES as usize,
             Class::Shared,
-            Some((client::pb_heap(0), pte::LEAF_NC)),
+            Some((client::pb_heap(0), HEAP_LEAF)),
             false,
         )?;
         let mut units = KVec::with_capacity(sizes::BASE_PB_SLOTS, GFP_KERNEL)?;
         for (local, &hw_slot) in slots.iter().enumerate() {
-            let unit = if let Some(vm) = shrink_vm {
-                Allocator::new_at_shrinkable(
+            let unit = match (placement, shrink_vm) {
+                (Placement::Base, Some(vm)) => Allocator::new_at_shrinkable(
                     o,
                     fw_factory,
                     vm,
                     local as u64,
                     hw_slot as u32,
                     &heap,
-                )?
-            } else {
-                Allocator::new_at(
+                )?,
+                (placement, _) => Allocator::new_at(
                     o,
                     fw_factory,
                     local as u64,
                     hw_slot as u32,
                     &heap,
-                    Placement::Base,
-                )?
+                    placement,
+                )?,
             };
             units.push(unit, GFP_KERNEL)?;
         }
@@ -819,7 +948,7 @@ impl PoolSet {
             units,
             heap,
             heap_blocks,
-            seeds: Placement::Base.seeds(),
+            seeds: placement.seeds(),
         })
     }
     /// The SCS-capable allocators of this set's VM (ray-query scratch): one per base PB slot,
@@ -841,6 +970,13 @@ impl PoolSet {
             heap_blocks: self.heap_blocks,
             seeds,
         })
+    }
+    /// Seeds every allocator again for a new firmware.
+    pub(crate) fn hib_reseed(&self, generation: u32) -> Result {
+        for unit in self.units.iter().filter(|unit| !unit.abandoned()) {
+            unit.hib_reseed(generation)?;
+        }
+        Ok(())
     }
     /// Freelist entries of the set's UMA pools.
     pub(crate) fn seeds(&self) -> u32 {
@@ -971,7 +1107,7 @@ pub(crate) struct Pools {
     /// another slot releases the slot ([`Self::retire_flight`]).
     abandoned: [Option<u64>; sizes::PB_SLOTS],
     /// Aborted epochs, deduplicated and bounded by VM count and per-VM admission credits.
-    quarantined_epochs: KVec<Arc<PbEpoch>>,
+    quarantined_epochs: KVVec<Arc<PbEpoch>>,
     /// ASIDs of the VMs held by `quarantined_epochs`. An epoch keeps its ASID bound,
     /// so it cannot be reassigned while its bit is set.
     quarantined_vms: u64,
@@ -983,6 +1119,9 @@ pub(crate) struct Pools {
     vm_last: [Option<Arc<PbEpoch>>; VM_LAST_ENTRIES],
     /// A closed VM's [`Self::vm_last`] entry was recorded since the last reclaim pass.
     closed_vm_last: bool,
+    /// Counts the hibernations that powered the machine off: each ended a firmware, with what it
+    /// had cached of the allocators ([`Allocator::hib_reseed`]).
+    hib_generation: u32,
 }
 /// Entries of [`Pools::vm_last`]: one per TTBAT user slot (ASIDs `1..=MAX_VMS`).
 const VM_LAST_ENTRIES: usize = sizes::MAX_VMS as usize + 1;
@@ -991,39 +1130,13 @@ const PINNED_VM_LIMIT: usize = sizes::MAX_VMS as usize / 2;
 /// Each epoch keeps its VM's admission permit, including after client close.
 const QUARANTINED_EPOCH_LIMIT: usize = PINNED_VM_LIMIT * super::budget::LIMIT as usize;
 impl Pools {
-    #[allow(dead_code)]
-    pub(crate) fn new(dev: &AsahiDrmDevice) -> Self {
-        Self {
-            dev: dev.as_ref().as_ref().into(),
-            stats: PbStats::default(),
-            owners: [const { None }; sizes::PB_SLOTS],
-            retained_pb: [const { None }; sizes::PB_SLOTS],
-            owner_vms: [const { None }; sizes::PB_SLOTS],
-            owner_arenas: [const { None }; sizes::PB_SLOTS],
-            retained_uma: [const { None }; sizes::PB_SLOTS],
-            pending_vms: [const { None }; sizes::PB_SLOTS],
-            pending_arenas: [const { None }; sizes::PB_SLOTS],
-            pending_uma: [const { None }; sizes::PB_SLOTS],
-            binds: [0; sizes::PB_SLOTS],
-            keep: [false; sizes::PB_SLOTS],
-            active: None,
-            pub_seq: 0,
-            slot_seq: [0; sizes::PB_SLOTS],
-            undisplaced: [false; sizes::PB_SLOTS],
-            inflight: [0; sizes::PB_SLOTS],
-            quarantined: [false; sizes::PB_SLOTS],
-            abandoned: [None; sizes::PB_SLOTS],
-            quarantined_epochs: KVec::new(),
-            quarantined_vms: 0,
-            vm_last: [const { None }; VM_LAST_ENTRIES],
-            closed_vm_last: false,
-        }
-    }
     /// Allocates [`Pools`] directly on the heap so probe/backend bring-up does not stage the
     /// per-slot lease arrays on the kernel stack.
     #[allow(dead_code)]
     #[inline(never)]
     pub(crate) fn new_boxed(dev: &AsahiDrmDevice) -> Result<KBox<Self>> {
+        // The first aborted render must not need memory under the device lock.
+        let quarantined_epochs = KVVec::with_capacity(QUARANTINED_EPOCH_LIMIT, GFP_KERNEL)?;
         Ok(KBox::init(
             init!(Self {
                 dev: dev.as_ref().as_ref().into(),
@@ -1045,10 +1158,11 @@ impl Pools {
                 inflight: [0; sizes::PB_SLOTS],
                 quarantined: [false; sizes::PB_SLOTS],
                 abandoned: [None; sizes::PB_SLOTS],
-                quarantined_epochs: KVec::new(),
+                quarantined_epochs: quarantined_epochs,
                 quarantined_vms: 0,
                 vm_last: [const { None }; VM_LAST_ENTRIES],
                 closed_vm_last: false,
+                hib_generation: 0,
             }),
             GFP_KERNEL,
         )?)
@@ -1607,7 +1721,9 @@ impl Pools {
                 }
                 // The caller still owns the flight on failure. Never forget another epoch
                 // when a displaced allocator slot is used by a later faulting client.
-                self.quarantined_epochs.push(epoch.clone(), GFP_NOWAIT)?;
+                self.quarantined_epochs
+                    .push_within_capacity(epoch.clone())
+                    .map_err(|_| EIO)?;
                 self.quarantined_vms |= bit;
             }
         }
@@ -1661,6 +1777,15 @@ impl Pools {
         if let Some(keep) = self.keep.get_mut(k) {
             *keep = false;
         }
+    }
+    /// The number of the firmware since the boot, counted by hibernations.
+    pub(crate) fn hib_generation(&self) -> u32 {
+        self.hib_generation
+    }
+    /// A hibernation's power-off ended the firmware. Returns the new generation.
+    pub(crate) fn hib_advance(&mut self) -> u32 {
+        self.hib_generation = self.hib_generation.wrapping_add(1);
+        self.hib_generation
     }
     /// A firmware recovery started: no epoch bound so far is reused, also not by a render that
     /// retires after it (its binding no longer matches); each slot's next render starts fresh.
@@ -2108,5 +2233,85 @@ impl Firmware {
             return Err(super::boot::eproto());
         }
         Ok(())
+    }
+}
+
+#[cfg_attr(not(test), kernel::macros::kunit_tests(asahi_g16_render_uma))]
+#[cfg(any(test, CONFIG_KUNIT))]
+mod render_uma_tests {
+    use super::*;
+
+    #[test]
+    fn base_render_placement_rules() {
+        assert_eq!(
+            base_render_placement(sizes::BASE_RENDER_SEEDS, true, false),
+            Ok(Placement::Base)
+        );
+        assert_eq!(
+            base_render_placement(sizes::BASE_RENDER_SEEDS, true, true),
+            Ok(Placement::Base)
+        );
+        assert_eq!(
+            base_render_placement(sizes::BASE_RENDER_SEEDS, false, false),
+            Ok(Placement::Base)
+        );
+        assert_eq!(
+            base_render_placement(sizes::T6031_RENDER_SEEDS, false, false),
+            Ok(Placement::Scs {
+                seeds: sizes::T6031_RENDER_SEEDS,
+            })
+        );
+        // Never overlap runtime SCS windows or accept unaligned / out-of-range seeds.
+        assert_eq!(
+            base_render_placement(sizes::T6031_RENDER_SEEDS, true, false),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            base_render_placement(sizes::T6031_RENDER_SEEDS, false, true),
+            Err(EINVAL)
+        );
+        assert_eq!(base_render_placement(0, false, false), Err(EINVAL));
+        assert_eq!(base_render_placement(4096, false, false), Err(EINVAL));
+        assert_eq!(
+            base_render_placement(sizes::T6031_RENDER_SEEDS + 1, false, false),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            base_render_placement(super::super::rt::MAX_SCS_SEEDS + 512, false, false),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn t6031_render_uma_descriptor_and_windows() {
+        let placement = base_render_placement(sizes::T6031_RENDER_SEEDS, false, false).unwrap();
+        assert_eq!(placement.pool_bytes(), 128 << 20);
+        assert_eq!(placement.freelist_bytes(), 4 << 20);
+
+        let image = buffer::uma_manager_image(
+            0xfffffc2001000000,
+            engine::RENDER_UMA_SLOT,
+            0x70d8000000,
+            client::scs_render_records(0) + client::RENDER_LIST_OFF,
+            0xfffffc2001004000,
+            placement.seeds(),
+            super::super::rt::freelist_records(placement.seeds()),
+        );
+        let r32 = |off: usize| u32::from_le_bytes(image[off..off + 4].try_into().unwrap());
+        assert_eq!(r32(0x1c), super::super::rt::SCS_FREELIST_RECORDS);
+        assert_eq!(r32(0x24), sizes::T6031_RENDER_SEEDS);
+        assert_eq!(r32(0x2c), sizes::T6031_RENDER_SEEDS);
+        assert_eq!(r32(0x48), 512);
+
+        // Per-VM delta for 2 base allocators: 264 MiB vs 64.25 MiB full (+199.75 MiB) and
+        // vs 16.25 MiB shrunk (+247.75 MiB).
+        let t6031_vm = (placement.pool_bytes() + placement.freelist_bytes()) * sizes::BASE_PB_SLOTS;
+        let base_full = (Placement::Base.pool_bytes() + Placement::Base.freelist_bytes())
+            * sizes::BASE_PB_SLOTS;
+        let base_shrunk =
+            (uma_shrink::BASE_BYTES + Placement::Base.freelist_bytes()) * sizes::BASE_PB_SLOTS;
+        assert_eq!(t6031_vm, 264 << 20);
+        assert_eq!(t6031_vm - base_full, 209_453_056);
+        assert_eq!(t6031_vm - base_shrunk, 259_784_704);
     }
 }

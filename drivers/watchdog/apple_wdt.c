@@ -21,6 +21,7 @@
 #include <linux/platform_device.h>
 #include <linux/of_device.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/sleep-ans.h>
 #include <linux/suspend.h>
 #include <linux/watchdog.h>
 
@@ -101,7 +102,12 @@ struct apple_wdt {
 	void __iomem *reconfig;
 	void __iomem *deadline;	/* optional SMC AP deadline */
 	unsigned long clk_rate;
+	bool managed_armed;
+	u32 managed_route, managed_bite, managed_bark;
+	bool wd1_hib_backstop;
 	bool hib_backstop;
+	/* the backstop is a live SMC deadline that probe found, see apple_wdt_ping() */
+	bool deadline_adopted;
 };
 
 static unsigned int hibernation_restore_timeout =
@@ -278,7 +284,7 @@ static int apple_wdt_start(struct watchdog_device *wdd)
 {
 	struct apple_wdt *wdt = to_apple_wdt(wdd);
 
-	if (apple_wdt_sleep_owned(wdd->parent))
+	if (READ_ONCE(wdt->managed_armed) || apple_wdt_sleep_owned(wdd->parent))
 		return 0;
 
 	apple_wdt_start_hw(wdt);
@@ -299,6 +305,9 @@ static int apple_wdt_stop(struct watchdog_device *wdd)
 			apple_wdt_deadline_disarm(wdt);
 		if (wdt->reconfig && !wdt->hib_backstop)
 			apple_wdt_write_ap_config(wdt, 0);
+		/* No deadline is left: a later start must run WD1 again. */
+		wdt->hib_backstop = false;
+		wdt->deadline_adopted = false;
 		writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
 		return 0;
 	}
@@ -308,22 +317,60 @@ static int apple_wdt_stop(struct watchdog_device *wdd)
 	return 0;
 }
 
+/*
+ * An SMC deadline that was live at probe covers the restore this boot may be
+ * for. Left alone it would reset a healthy system, so WD1 takes over once no
+ * resume is pending.
+ *
+ * Until then the deadline stays. The restore freezes user space before it
+ * reads the image and arms the deadline again only after that, and WD1 would
+ * not last through a slow read. If user space has opened the watchdog, its
+ * pings push the deadline out, by no less than the timeout it asked for: a
+ * resume whose device never appears stays pending for good.
+ */
+static void apple_wdt_ping_adopted_deadline(struct apple_wdt *wdt)
+{
+	if (!wdt->deadline_adopted || apple_wdt_sleep_owned(wdt->wdd.parent))
+		return;
+
+	if (pm_hibernate_resume_pending()) {
+		if (watchdog_active(&wdt->wdd))
+			apple_wdt_deadline_arm(wdt, max(hibernation_restore_timeout,
+							wdt->wdd.timeout));
+		return;
+	}
+
+	wdt->deadline_adopted = false;
+	wdt->hib_backstop = false;
+	apple_wdt_start_hw(wdt);
+	apple_wdt_deadline_disarm(wdt);
+	dev_info(wdt->wdd.parent, "no hibernation restore: SMC AP deadline disarmed, WD1 running\n");
+}
+
 static int apple_wdt_ping(struct watchdog_device *wdd)
 {
 	struct apple_wdt *wdt = to_apple_wdt(wdd);
 	u32 cur_off;
 
-	if (apple_wdt_sleep_owned(wdd->parent))
+	if (READ_ONCE(wdt->managed_armed))
 		return 0;
 
-	if (wdt->hib_backstop && apple_wdt_use_smc_deadline(wdt))
-		return 0;
-
+	/*
+	 * Next to an SMC deadline the everyday watchdog is WD1 and a sleep's
+	 * safety net is WD2: a sleep does not own WD1, so keep feeding it until
+	 * apple_wdt_suspend() stops it.
+	 */
 	if (apple_wdt_use_smc_deadline(wdt)) {
-		writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
-		(void)readl(wdt->regs + APPLE_WDT_WD1_CUR_TIME);
+		apple_wdt_ping_adopted_deadline(wdt);
+		if (!wdt->hib_backstop) {
+			writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
+			(void)readl(wdt->regs + APPLE_WDT_WD1_CUR_TIME);
+		}
 		return 0;
 	}
+
+	if (apple_wdt_sleep_owned(wdd->parent))
+		return 0;
 
 	if (wdt->reconfig) {
 		u32 ctrl = readl(wdt->regs + APPLE_WDT_WD2_CTRL);
@@ -538,7 +585,8 @@ static int apple_wdt_map_deadline(struct device *dev, struct apple_wdt *wdt,
 
 /*
  * The hibernation backstop: the SMC AP deadline where the DT provides one,
- * otherwise WD2 on the simple-reconfig cold-reset route, for
+ * WD2 on the simple-reconfig cold-reset route where "reconfig" is present,
+ * or WD1 where the DT opts in via "apple,wd1-hibernation-backstop", for
  * hibernation_restore_timeout seconds.
  */
 static int apple_wdt_hib_arm(void)
@@ -553,6 +601,7 @@ static int apple_wdt_hib_arm(void)
 		s = hibernation_restore_timeout;
 		if (!s)
 			return 0;
+		wdt->deadline_adopted = false;
 		dl = apple_wdt_deadline_arm(wdt, s);
 		wdt->hib_backstop = true;
 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
@@ -560,8 +609,8 @@ static int apple_wdt_hib_arm(void)
 			dl, apple_wdt_smc_now_seconds(), (u32)ktime_get_boottime_seconds());
 		return 0;
 	}
-	if (!wdt->reconfig) {
-		pr_err("hibernation restore backstop needs simple-reconfig or an SMC AP deadline\n");
+	if (!wdt->reconfig && !wdt->wd1_hib_backstop) {
+		pr_err("hibernation restore backstop needs simple-reconfig, an SMC AP deadline, or apple,wd1-hibernation-backstop\n");
 		return -ENODEV;
 	}
 
@@ -575,10 +624,25 @@ static int apple_wdt_hib_arm(void)
 	if (!s)
 		return -EINVAL;
 
-	apple_wdt_wd2_arm(wdt, apple_wdt_timeout_ticks(wdt, s));
+	if (wdt->reconfig) {
+		apple_wdt_wd2_arm(wdt, apple_wdt_timeout_ticks(wdt, s));
+		wdt->hib_backstop = true;
+		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+		pr_info("hibernation backstop: WD2 simple-reconfig cold-reset in %u s\n", s);
+		return 0;
+	}
+
+	writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
+	(void)readl(wdt->regs + APPLE_WDT_WD1_CTRL);
+	writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
+	writel_relaxed(apple_wdt_timeout_ticks(wdt, s),
+		       wdt->regs + APPLE_WDT_WD1_BITE_TIME);
+	writel_relaxed(APPLE_WDT_CTRL_RESET_EN,
+		       wdt->regs + APPLE_WDT_WD1_CTRL);
+	(void)readl(wdt->regs + APPLE_WDT_WD1_CUR_TIME);
 	wdt->hib_backstop = true;
 	set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
-	pr_info("hibernation backstop: WD2 simple-reconfig cold-reset in %u s\n", s);
+	pr_info("hibernation backstop: WD1 reset in %u s\n", s);
 	return 0;
 }
 
@@ -591,9 +655,12 @@ static void apple_wdt_hib_disarm(void)
 
 	if (apple_wdt_use_smc_deadline(wdt))
 		apple_wdt_deadline_disarm(wdt);
-	else
+	else if (wdt->reconfig)
 		writel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CTRL);
+	else
+		writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
 	wdt->hib_backstop = false;
+	wdt->deadline_adopted = false;
 	if (watchdog_active(&wdt->wdd))
 		apple_wdt_start(&wdt->wdd);
 	else
@@ -623,7 +690,7 @@ static int apple_wdt_probe(struct platform_device *pdev)
 	u32 wdt_ctrl;
 	int ret;
 
-	wdt = devm_kzalloc(dev, sizeof(*wdt), GFP_KERNEL);
+	wdt = devm_kzalloc_obj(dev, *wdt);
 	if (!wdt)
 		return -ENOMEM;
 
@@ -648,6 +715,9 @@ static int apple_wdt_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 	}
+
+	wdt->wd1_hib_backstop = of_property_read_bool(dev->of_node,
+						      "apple,wd1-hibernation-backstop");
 
 	min_regs = (wdt->reconfig ? APPLE_WDT_WD2_CTRL : APPLE_WDT_WD1_CTRL) +
 		   sizeof(u32);
@@ -695,12 +765,13 @@ static int apple_wdt_probe(struct platform_device *pdev)
 
 		if (apple_wdt_use_smc_deadline(wdt)) {
 			/*
-			 * Leftover WD1/WD2 from firmware or an older kernel
-			 * is not the v2 runtime route: stop it. Adopt a
-			 * live SMC deadline (and only that) as the backstop.
+			 * Leftover WD2 from firmware or an older kernel is not
+			 * the v2 runtime route: stop it. Adopt a live SMC
+			 * deadline as the hibernation backstop; otherwise adopt
+			 * a running WD1 watchdog (e.g. an Aura trial boot) on
+			 * the runtime WD1 route so watchdog.open_timeout still
+			 * enforces a reset if startup hangs.
 			 */
-			if (wd1_ctrl)
-				writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
 			if (wd2_ctrl) {
 				writel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CTRL);
 				dev_info(dev, "stopped leftover WD2; v2 runtime reset is the SMC deadline\n");
@@ -711,11 +782,19 @@ static int apple_wdt_probe(struct platform_device *pdev)
 						 wdt->wdd.timeout;
 
 				wdt->hib_backstop = true;
+				wdt->deadline_adopted = true;
 				set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 				deadline = apple_wdt_deadline_arm(wdt, s);
 				dev_info(dev, "adopted SMC AP deadline, refreshed to 0x%x\n",
 					 deadline);
+			} else if ((wd1_ctrl & APPLE_WDT_CTRL_RESET_EN) && !is_kdump_kernel()) {
+				set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+				apple_wdt_start_hw(wdt);
+				dev_info(dev, "adopted running WD1 watchdog, refreshing to %u s\n",
+					 wdt->wdd.timeout);
 			} else {
+				if (wd1_ctrl)
+					writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
 				apple_wdt_set_timeout(&wdt->wdd, wdt->wdd.timeout);
 			}
 		} else {
@@ -796,6 +875,7 @@ static int apple_wdt_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	device_enable_async_suspend(dev);
 	return 0;
 }
 
@@ -826,16 +906,127 @@ static int apple_wdt_resume(struct device *dev)
 	return 0;
 }
 
+/* Called during the noirq window, after the normal watchdog suspend.
+ * Never displace another owner. The normal resume restarts a running
+ * watchdog after the suspend callback has restored the stopped state.
+ */
+static bool apple_wdt_managed_route(u32 route)
+{
+	return (route & (APPLE_WDT_RECONFIG_MASK | APPLE_WDT_RECONFIG_HALT | BIT(17))) ==
+		APPLE_WDT_RECONFIG_WD2;
+}
+
+static int apple_wdt_managed(void *data, enum apple_managed_wd_step step, u32 *route, u32 *count)
+{
+	struct apple_wdt *wdt = data;
+	void __iomem *regs = wdt->regs;
+	u32 limit = apple_wdt_timeout_ticks(wdt, 60);
+	u32 ctrl, first;
+
+	if (!irqs_disabled() || !wdt->reconfig || wdt->deadline ||
+	    apple_wdt_sleep_owned(wdt->wdd.parent))
+		return -EPERM;
+	*route = readl(wdt->reconfig);
+	ctrl = readl(regs + APPLE_WDT_WD2_CTRL);
+	if (step == APPLE_MANAGED_WD_RETURN) {
+		if (!wdt->managed_armed || !apple_sleep_managed_owner() ||
+		    !apple_wdt_managed_route(*route) ||
+		    ctrl != (APPLE_WDT_CTRL_IRQ_EN | APPLE_WDT_CTRL_RESET_EN) ||
+		    readl(regs + APPLE_WDT_WD2_BITE_TIME) != limit ||
+		    readl(regs + APPLE_WDT_WD2_BARK_TIME) != limit / 4 * 3)
+			return -EIO;
+		*count = readl(regs + APPLE_WDT_WD2_CUR_TIME);
+		/* CPUs and storage have returned. A slow device resume must
+		 * not turn a successful wake into a watchdog reset.
+		 */
+		writel(0, regs + APPLE_WDT_WD2_CTRL);
+		if (readl(regs + APPLE_WDT_WD2_CTRL))
+			return -EIO;
+		writel(wdt->managed_bark, regs + APPLE_WDT_WD2_BARK_TIME);
+		writel(wdt->managed_bite, regs + APPLE_WDT_WD2_BITE_TIME);
+		apple_wdt_write_ap_config(wdt, wdt->managed_route);
+		WRITE_ONCE(wdt->managed_armed, false);
+		if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
+			apple_wdt_start_hw(wdt);
+		return 0;
+	}
+	if (step == APPLE_MANAGED_WD_CHECK) {
+		if (!wdt->managed_armed || !apple_wdt_managed_route(*route) ||
+		    ctrl != APPLE_WDT_CTRL_IRQ_EN ||
+		    readl(regs + APPLE_WDT_WD2_BARK_TIME) != limit)
+			return -EIO;
+		first = readl(regs + APPLE_WDT_WD2_CUR_TIME);
+		udelay(100);
+		*count = readl(regs + APPLE_WDT_WD2_CUR_TIME);
+		return *count > first && *count < limit / 2 ? 0 : -ETIMEDOUT;
+	}
+	if (step == APPLE_MANAGED_WD_OFF) {
+		if (!wdt->managed_armed)
+			return -EINVAL;
+		*count = readl(regs + APPLE_WDT_WD2_CUR_TIME);
+		writel(0, regs + APPLE_WDT_WD2_CTRL);
+		if (readl(regs + APPLE_WDT_WD2_CTRL) & APPLE_WDT_CTRL_IRQ_EN)
+			return -EIO;
+		writel(wdt->managed_bark, regs + APPLE_WDT_WD2_BARK_TIME);
+		writel(wdt->managed_bite, regs + APPLE_WDT_WD2_BITE_TIME);
+		apple_wdt_write_ap_config(wdt, wdt->managed_route);
+		wdt->managed_armed = false;
+		return readl(wdt->reconfig) == wdt->managed_route &&
+		       apple_wdt_managed_route(*route) && ctrl == APPLE_WDT_CTRL_IRQ_EN &&
+		       *count < limit ? 0 : -EIO;
+	}
+	if (step != APPLE_MANAGED_WD_ARM || ctrl || wdt->managed_armed || !limit ||
+	    wdt->wdd.max_hw_heartbeat_ms < 60000 ||
+	    (*route & (BIT(17) | APPLE_WDT_RECONFIG_HALT)) ||
+	    readl(regs + APPLE_WDT_WD1_CTRL) & APPLE_WDT_CTRL_RESET_EN)
+		return -EBUSY;
+	wdt->managed_route = *route;
+	wdt->managed_bite = readl(regs + APPLE_WDT_WD2_BITE_TIME);
+	wdt->managed_bark = readl(regs + APPLE_WDT_WD2_BARK_TIME);
+	wdt->managed_armed = true;
+	apple_wdt_wd2_arm(wdt, limit);
+	*route = readl(wdt->reconfig);
+	first = readl(regs + APPLE_WDT_WD2_CUR_TIME);
+	udelay(100);
+	*count = readl(regs + APPLE_WDT_WD2_CUR_TIME);
+	if (!apple_wdt_managed_route(*route) || *count <= first || *count >= limit / 2 ||
+	    readl(regs + APPLE_WDT_WD2_CTRL) != APPLE_WDT_CTRL_IRQ_EN ||
+	    readl(regs + APPLE_WDT_WD2_BARK_TIME) != limit ||
+	    readl(regs + APPLE_WDT_WD2_BITE_TIME) != U32_MAX) {
+		apple_wdt_managed(wdt, APPLE_MANAGED_WD_OFF, route, count);
+		return -EIO;
+	}
+	return 0;
+}
+
 static int apple_wdt_suspend(struct device *dev)
 {
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
 
 	/* The sleep's safety net: a hang in a later .suspend still resets. */
-	if (apple_wdt_sleep_owned(dev))
+	if (apple_wdt_sleep_owned(dev)) {
+		/*
+		 * Next to an SMC deadline that net is WD2, and nothing feeds a
+		 * running WD1 through the sleep. Stop WD1 alone: apple_wdt_stop()
+		 * does nothing during a sleep, and it clears the reconfig word
+		 * that routes WD2. apple_wdt_sleep_restore() starts WD1 again.
+		 */
+		if (apple_wdt_use_smc_deadline(wdt)) {
+			writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
+			(void)readl(wdt->regs + APPLE_WDT_WD1_CTRL);
+		}
 		return 0;
+	}
 
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		apple_wdt_stop(&wdt->wdd);
+	if (apple_sleep_managed_ans()) {
+		int ret = apple_sleep_managed_wd_register(wdt, apple_wdt_managed);
+
+		if (ret)
+			apple_wdt_resume(dev);
+		return ret;
+	}
 
 	return 0;
 }
@@ -849,6 +1040,17 @@ static int apple_wdt_freeze(struct device *dev)
 		return 0;
 
 	return apple_wdt_suspend(dev);
+}
+
+/* Keep the hibernation backstop untouched while the image is written. */
+static int apple_wdt_thaw(struct device *dev)
+{
+	struct apple_wdt *wdt = dev_get_drvdata(dev);
+
+	if (wdt->hib_backstop)
+		return 0;
+
+	return apple_wdt_resume(dev);
 }
 
 /*
@@ -870,6 +1072,7 @@ static int apple_wdt_restore(struct device *dev)
 	    (had_backstop || apple_wdt_hw_armed(wdt))) {
 		apple_wdt_deadline_disarm(wdt);
 		wdt->hib_backstop = false;
+		wdt->deadline_adopted = false;
 		if (watchdog_active(&wdt->wdd)) {
 			apple_wdt_set_timeout(&wdt->wdd, wdt->wdd.timeout);
 			apple_wdt_start(&wdt->wdd);
@@ -883,15 +1086,16 @@ static int apple_wdt_restore(struct device *dev)
 
 	/*
 	 * The restore-kernel backstop keeps ticking across the image jump.
-	 * Adopt it so a successful restore is not reset once the timeout elapses.
+	 * Keep it armed through the rest of dpm_resume() and PM_POST_HIBERNATION
+	 * (disarmed by hibernation_backstop_disarm() at hibernate exit) so any
+	 * later restore hang still resets cleanly instead of hanging forever.
 	 */
 	wdt->hib_backstop = false;
 	if (apple_wdt_hw_armed(wdt)) {
 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 		if (!watchdog_active(&wdt->wdd)) {
-			apple_wdt_stop(&wdt->wdd);
-			clear_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
-			dev_info(dev, "adopted hibernation-restore backstop and stopped it\n");
+			wdt->hib_backstop = true;
+			dev_info(dev, "adopted hibernation-restore backstop; keeping armed until hibernate exit\n");
 			return 0;
 		}
 		dev_info(dev, "adopted hibernation-restore backstop; refreshing timeout\n");
@@ -906,7 +1110,7 @@ static const struct dev_pm_ops apple_wdt_pm_ops = {
 	.suspend = pm_sleep_ptr(apple_wdt_suspend),
 	.resume = pm_sleep_ptr(apple_wdt_resume),
 	.freeze = pm_sleep_ptr(apple_wdt_freeze),
-	.thaw = pm_sleep_ptr(apple_wdt_resume),
+	.thaw = pm_sleep_ptr(apple_wdt_thaw),
 	.poweroff = pm_sleep_ptr(apple_wdt_freeze),
 	.restore = pm_sleep_ptr(apple_wdt_restore),
 };

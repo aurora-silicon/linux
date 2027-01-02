@@ -865,14 +865,14 @@ VISIBLE_IF_KUNIT netdev_tx_t mt_awdl_xmit(struct sk_buff *skb,
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	spin_lock_irqsave(&m->data_lock, flags);
 	if (!READ_ONCE(m->awdl.active) || !READ_ONCE(m->awdl.sync_enabled) ||
-	    !READ_ONCE(m->data_ready)) {
+	    !READ_ONCE(m->data_ready) || READ_ONCE(m->hif_suspended) ||
+	    READ_ONCE(m->stopping)) {
 		spin_unlock_irqrestore(&m->data_lock, flags);
 		goto drop;
 	}
 	mt_data_clean_locked(m);
 	slot = q->head;
-	if (!READ_ONCE(m->awdl.slot_open) || m->data_live[slot] ||
-	    q->queued >= q->count - 1) {
+	if (!READ_ONCE(m->awdl.slot_open) || !mt_data_room_locked(m)) {
 		netif_stop_queue(netdev);
 		mt_data_kick_locked(m);
 		spin_unlock_irqrestore(&m->data_lock, flags);
@@ -895,15 +895,15 @@ VISIBLE_IF_KUNIT netdev_tx_t mt_awdl_xmit(struct sk_buff *skb,
 	desc->address = cpu_to_le32(lower_32_bits(dma));
 	desc->second = 0;
 	desc->info = cpu_to_le32(upper_32_bits(dma));
-	m->data_live[slot] = m->data_token[slot] = true;
-	m->data_retired[slot] = false;
+	mt_data_charge_locked(m, slot);
 	dma_wmb();
 	desc->control = cpu_to_le32((64 << 16) | BIT(30));
 	q->head = (slot + 1) % q->count;
 	q->queued++;
 	dma_wmb();
 	m->data_unkicked++;
-	if (!netdev_xmit_more() || q->queued >= q->count - 1)
+	mt_data_stop_full_locked(m);
+	if (!netdev_xmit_more() || netif_queue_stopped(netdev))
 		mt_data_kick_locked(m);
 	spin_unlock_irqrestore(&m->data_lock, flags);
 	netdev->stats.tx_packets++;
@@ -925,6 +925,7 @@ static const struct net_device_ops mt_awdl_net_ops = {
 	.ndo_open = mt_awdl_net_open,
 	.ndo_stop = mt_awdl_net_stop,
 	.ndo_start_xmit = mt_awdl_xmit,
+	.ndo_tx_timeout = mt_data_timeout,
 	.ndo_set_mac_address = eth_mac_addr,
 };
 

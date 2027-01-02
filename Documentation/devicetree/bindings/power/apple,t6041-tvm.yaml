@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/apple,t6041-tvm.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple T6041 temperature voltage margin (TVM) blocks
+
+maintainers:
+  - AxxzyWasTaken <axxzytte@gmail.com>
+
+description: |
+  Each TVM block lowers the voltage of one rail by the margin that the die does
+  not need at its present temperature. The boot loader fills the lookup tables
+  and leaves the blocks disabled. T6041 has five blocks in the SoC PMGR bank
+  (SoC, two DCS DRAM controllers, internal display and external display, with
+  status at +0x250) and three blocks in the GFX PMGR bank (two GPU rails and
+  AFR, with status at +0x3e0). Both PMGR banks require non-posted MMIO writes.
+  Unlike T8132 (apple,t8132-gfx-tvm.yaml), ps_gfx does not require a TVM parent
+  power domain, so this node is not a power domain provider.
+
+properties:
+  compatible:
+    const: apple,t6041-tvm
+
+  reg:
+    items:
+      - description: SoC rail block
+      - description: DCS 0 rail block
+      - description: DCS 1 rail block
+      - description: Internal display rail block
+      - description: External display (DISP2) rail block
+      - description: GPU rail 0 block
+      - description: GPU rail 1 block
+      - description: GPU AFR rail block
+
+  reg-names:
+    items:
+      - const: soc
+      - const: dcs0
+      - const: dcs1
+      - const: disp
+      - const: disp2
+      - const: gfx0
+      - const: gfx1
+      - const: afr
+
+  nonposted-mmio: true
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - nonposted-mmio
+
+additionalProperties: false
+
+examples:
+  - |
+    bus {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        voltage-controller@502900000 {
+            compatible = "apple,t6041-tvm";
+            reg = <0x5 0x02900000 0x0 0x254>,
+                  <0x5 0x02908000 0x0 0x254>,
+                  <0x5 0x02910000 0x0 0x254>,
+                  <0x5 0x02918000 0x0 0x254>,
+                  <0x5 0x02920000 0x0 0x254>,
+                  <0x2 0x88e94000 0x0 0x3e4>,
+                  <0x2 0x88e94400 0x0 0x3e4>,
+                  <0x2 0x88e95000 0x0 0x3e4>;
+            reg-names = "soc", "dcs0", "dcs1", "disp", "disp2",
+                        "gfx0", "gfx1", "afr";
+            nonposted-mmio;
+        };
+    };

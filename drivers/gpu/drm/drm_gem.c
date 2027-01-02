@@ -31,6 +31,7 @@
 #include <linux/fs.h>
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 #include <linux/fs_context.h>
+#include <linux/huge_mm.h>
 #endif
 #include <linux/iosys-map.h>
 #include <linux/mem_encrypt.h>
@@ -138,6 +139,31 @@ int drm_gem_huge_mnt_create(struct drm_device *dev, const char *value)
 	return drmm_add_action_or_reset(dev, drm_gem_huge_mnt_free, NULL);
 }
 EXPORT_SYMBOL_GPL(drm_gem_huge_mnt_create);
+
+/**
+ * drm_gem_huge_mnt_set_compact_order - Configure target huge compaction order
+ * @dev: DRM device using a huge tmpfs mountpoint
+ * @order: Target folio order (0 disables compaction override)
+ *
+ * Configures the single folio order at which drm_gem_get_pages() permits
+ * bounded direct compaction and kswapd wakeup on @dev's huge tmpfs mount.
+ * Clamped to min(HPAGE_PMD_ORDER, pageblock_order) because memory compaction
+ * does not build free blocks larger than pageblock_order.
+ */
+void drm_gem_huge_mnt_set_compact_order(struct drm_device *dev,
+					unsigned int order)
+{
+	unsigned int max_order = min_t(unsigned int, HPAGE_PMD_ORDER,
+				       pageblock_order);
+
+	if (IS_ERR_OR_NULL(dev->huge_mnt) || !order) {
+		dev->huge_compact_order = 0;
+		return;
+	}
+
+	dev->huge_compact_order = min(order, max_order);
+}
+EXPORT_SYMBOL_GPL(drm_gem_huge_mnt_set_compact_order);
 #endif
 
 static void
@@ -354,8 +380,11 @@ void drm_gem_object_handle_put_unlocked(struct drm_gem_object *obj)
 	}
 	mutex_unlock(&dev->object_name_lock);
 
-	if (final)
+	if (final) {
+		if (obj->funcs->handle_free)
+			obj->funcs->handle_free(obj);
 		drm_gem_object_put(obj);
+	}
 }
 
 /*
@@ -669,6 +698,9 @@ struct page **drm_gem_get_pages(struct drm_gem_object *obj)
 	struct folio *folio;
 	struct folio_batch fbatch;
 	unsigned long i, j, npages;
+	unsigned int compact_order = obj->dev ?
+		drm_gem_get_huge_compact_order(obj->dev) : 0;
+	unsigned int compact_misses = 0;
 
 	if (WARN_ON(!obj->filp))
 		return ERR_PTR(-EINVAL);
@@ -693,15 +725,26 @@ struct page **drm_gem_get_pages(struct drm_gem_object *obj)
 	i = 0;
 	while (i < npages) {
 		unsigned long nr;
+		unsigned int req_order = 0;
 
 		if (fatal_signal_pending(current)) {
 			folio = ERR_PTR(-EINTR);
 			goto fail;
 		}
-		folio = shmem_read_folio_gfp(mapping, i,
-				mapping_gfp_mask(mapping));
+		if (compact_order &&
+		    IS_ALIGNED(i, 1UL << compact_order) &&
+		    npages - i >= (1UL << compact_order))
+			req_order = compact_order;
+		folio = shmem_read_folio_gfp_order(mapping, i,
+				mapping_gfp_mask(mapping), req_order);
 		if (IS_ERR(folio))
 			goto fail;
+		if (req_order) {
+			if (folio_order(folio) >= req_order)
+				compact_misses = 0;
+			else if (++compact_misses >= 2)
+				compact_order = 0;
+		}
 		nr = min(npages - i, folio_nr_pages(folio));
 		for (j = 0; j < nr; j++, i++)
 			pages[i] = folio_file_page(folio, i);
@@ -1657,15 +1700,13 @@ EXPORT_SYMBOL(drm_gem_lru_move_tail);
  * @nr_to_scan: The number of pages to try to reclaim
  * @remaining: The number of pages left to reclaim, should be initialized by caller
  * @shrink: Callback to try to shrink/reclaim the object.
- * @ticket: Optional ww_acquire_ctx context to use for locking
  */
 unsigned long
 drm_gem_lru_scan(struct drm_device *dev,
 		 struct drm_gem_lru *lru,
 		 unsigned int nr_to_scan,
 		 unsigned long *remaining,
-		 bool (*shrink)(struct drm_gem_object *obj, struct ww_acquire_ctx *ticket),
-		 struct ww_acquire_ctx *ticket)
+		 bool (*shrink)(struct drm_gem_object *obj))
 {
 	struct drm_gem_lru still_in_lru;
 	struct drm_gem_object *obj;
@@ -1698,20 +1739,17 @@ drm_gem_lru_scan(struct drm_device *dev,
 		 */
 		mutex_unlock(&dev->gem_lru_mutex);
 
-		if (ticket)
-			ww_acquire_init(ticket, &reservation_ww_class);
-
 		/*
 		 * Note that this still needs to be trylock, since we can
 		 * hit shrinker in response to trying to get backing pages
 		 * for this obj (ie. while it's lock is already held)
 		 */
-		if (!ww_mutex_trylock(&obj->resv->lock, ticket)) {
+		if (!ww_mutex_trylock(&obj->resv->lock, NULL)) {
 			*remaining += obj->size >> PAGE_SHIFT;
 			goto tail;
 		}
 
-		if (shrink(obj, ticket)) {
+		if (shrink(obj)) {
 			freed += obj->size >> PAGE_SHIFT;
 
 			/*
@@ -1734,9 +1772,6 @@ drm_gem_lru_scan(struct drm_device *dev,
 		}
 
 		dma_resv_unlock(obj->resv);
-
-		if (ticket)
-			ww_acquire_fini(ticket);
 
 tail:
 		drm_gem_object_put(obj);
