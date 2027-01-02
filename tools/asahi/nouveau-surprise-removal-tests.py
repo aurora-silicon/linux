@@ -48,9 +48,14 @@ def build_source(mutation: str | None) -> str:
     drm_c = DRM_C.read_text()
 
     ttm_c = DRM_C.with_name("nouveau_ttm.c").read_text()
+    bo_c = DRM_C.with_name("nouveau_bo.c").read_text()
     mem_c = DRM_C.with_name("nouveau_mem.c").read_text()
     fn_release = extract_function(ttm_c, "nouveau_ttm_release")
     fn_mem_fini = extract_function(mem_c, "nouveau_mem_fini")
+    fn_drm_open = extract_function(drm_c, "nouveau_drm_open")
+    fn_drm_shutdown = extract_function(drm_c, "nouveau_drm_shutdown")
+    fn_bo_move = extract_function(bo_c, "nouveau_bo_move")
+    fn_io_mem_reserve = extract_function(bo_c, "nouveau_ttm_io_mem_reserve")
     fini = extract_function(drm_c, "nouveau_drm_device_fini")
     if fini.index("nouveau_cli_fini(cli)") > fini.index("nouveau_ttm_fini(drm)"):
         raise RuntimeError("client UVMM outlives TTM")
@@ -240,6 +245,36 @@ def build_source(mutation: str | None) -> str:
             "if (!drm_dev_enter(dev, &idx))\n\t\treturn -ENODEV;",
             "idx = 42;",
         )
+    elif mutation == "drop-drm-open-unplug-guard":
+        fn_drm_open = fn_drm_open.replace(
+            "if (!drm_dev_enter(dev, &dev_index))\n\t\treturn -ENODEV;",
+            "dev_index = 42;",
+        )
+    elif mutation == "drop-shutdown-gone-check":
+        fn_drm_shutdown = fn_drm_shutdown.replace(
+            "if (nvkm_device_is_gone(drm->nvkm) ||\n\t    nvkm_rd32(drm->nvkm, 0x000000) == 0xffffffff) {",
+            "if (0) {",
+        )
+    elif mutation == "drop-bo-move-unplug-guard":
+        fn_bo_move = fn_bo_move.replace(
+            "if (!drm_dev_enter(drm->dev, &idx))\n\t\treturn -ENODEV;",
+            "idx = 42;",
+        )
+    elif mutation == "drop-bo-move-detached-guard":
+        fn_bo_move = fn_bo_move.replace(
+            "if (drm->ttm.detached || nvkm_device_is_gone(drm->nvkm)) {",
+            "if (0) {",
+        )
+    elif mutation == "drop-bo-move-memcpy-gone-check":
+        fn_bo_move = fn_bo_move.replace(
+            "if (ret && !nvkm_device_is_gone(drm->nvkm)) {",
+            "if (ret) {",
+        )
+    elif mutation == "drop-io-mem-reserve-detached-guard":
+        fn_io_mem_reserve = fn_io_mem_reserve.replace(
+            "if (drm->ttm.detached || nvkm_device_is_gone(device)) {",
+            "if (0) {",
+        )
 
     return f"""
 #include <assert.h>
@@ -248,6 +283,7 @@ def build_source(mutation: str | None) -> str:
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 typedef uint32_t u32;
 typedef unsigned long long u64;
@@ -322,6 +358,7 @@ struct nvkm_inth {{
 
 struct nvkm_device_func {{
 	bool (*disconnected)(struct nvkm_device *device);
+	u64 (*resource_addr)(struct nvkm_device *device, unsigned int bar);
 }};
 
 struct nvkm_device_intr {{
@@ -407,6 +444,7 @@ struct nvkm_sec2 {{
 
 static int g_warn_count;
 static int g_sec2_send_ret;
+static int g_inth_blocked;
 
 #define WARN_ON(cond) ({{ bool __c = !!(cond); if (__c) g_warn_count++; __c; }})
 #define nvkm_msec(dev, ms, cond) do {{ (void)(dev); (void)(ms); cond; }} while (0)
@@ -440,6 +478,7 @@ static int nvkm_falcon_cmdq_send(struct nvkm_falcon_cmdq *q,
 static void nvkm_inth_block(int *inth)
 {{
 	(void)inth;
+	g_inth_blocked++;
 }}
 
 static void nvkm_falcon_cmdq_fini(struct nvkm_falcon_cmdq *q)
@@ -463,6 +502,7 @@ struct drm_device {{
 	int enter_depth;
 	struct device *dev;
 	struct nouveau_drm *dev_private;
+	int switch_power_state;
 	bool fb_active;
 	bool fb_poisoned;
 	bool mode_config_cleaned;
@@ -484,17 +524,34 @@ struct drm_gem_object {{
 	struct dma_resv *resv;
 	bool imported;
 	void *import_attach;
+	int vma_node;
 }};
 
 struct ttm_device {{
 	int *wq;
 	struct nouveau_drm *drm;
+	void *dev_mapping;
+}};
+
+struct ttm_resource_bus {{
+	u64 offset;
+	void *addr;
+	bool is_iomem;
+	bool is_nonposted;
+	int caching;
+}};
+
+struct ttm_resource {{
+	int mem_type;
+	u64 start;
+	struct ttm_resource_bus bus;
 }};
 
 struct ttm_buffer_object {{
 	struct drm_gem_object base;
 	struct ttm_device *bdev;
 	struct ttm_tt *ttm;
+	struct ttm_resource *resource;
 	void *sg;
 }};
 
@@ -529,6 +586,18 @@ struct drm_connector_list_iter {{
 	bool yielded;
 }};
 
+struct nvif_mmu_type_stub {{
+	u32 type;
+}};
+
+struct nvif_mmu {{
+	struct nvif_mmu_type_stub type[4];
+}};
+
+struct nvif_mem_oclass_stub {{
+	int oclass;
+}};
+
 struct nouveau_drm {{
 	struct nvkm_device *nvkm;
 	struct drm_device *dev;
@@ -536,17 +605,43 @@ struct nouveau_drm {{
 	struct nouveau_display *display;
 	bool freed;
 	int client_mutex;
-	struct {{ struct {{ int vmm; }} vmm; }} client;
+	int clients_lock;
+	struct list_head clients;
+	struct {{
+		struct {{ int vmm; }} vmm;
+		struct {{
+			struct {{ int family; }} info;
+		}} device;
+		struct nvif_mmu mmu;
+		struct nvif_mem_oclass_stub *mem;
+	}} client;
 	struct {{
 		struct ttm_device bdev;
 		bool detached;
 		int io_reserve_mutex;
+		struct list_head io_reserve_lru;
+		int type_vram;
+		void *move;
 	}} ttm;
 }};
 
+struct nvif_mem_stub {{
+	struct {{
+		int oclass;
+	}} object;
+}};
+
 struct nouveau_mem {{
+	struct ttm_resource base;
 	struct nouveau_drm *drm;
-	int vma[2], mem;
+	int vma[2];
+	struct nvif_mem_stub mem;
+	u32 kind;
+	u32 comp;
+}};
+
+struct nouveau_drm_tile {{
+	int dummy;
 }};
 
 struct nouveau_bo {{
@@ -554,6 +649,8 @@ struct nouveau_bo {{
 	u32 valid_domains;
 	bool no_share;
 	struct drm_gem_object *r_obj;
+	struct nouveau_drm_tile *tile;
+	struct list_head io_reserve_lru;
 }};
 
 struct drm_minor {{
@@ -563,6 +660,8 @@ struct drm_minor {{
 struct drm_file {{
 	struct nouveau_cli *cli;
 	struct drm_minor *minor;
+	void *driver_priv;
+	int *pid;
 }};
 
 struct file {{
@@ -583,6 +682,7 @@ struct nouveau_vmm {{
 
 struct nouveau_cli {{
 	struct nouveau_vmm vmm;
+	struct list_head head;
 	bool freed;
 }};
 
@@ -669,7 +769,7 @@ static void mutex_lock(int *lock) {{ assert(!*lock); *lock = 1; }}
 static void mutex_unlock(int *lock) {{ assert(*lock); *lock = 0; }}
 static void mutex_destroy(int *lock) {{ assert(!*lock); }}
 static void nvif_vmm_put(int *vmm, int *vma) {{ g_nvif_calls++; }}
-static void nvif_mem_dtor(int *mem) {{ g_nvif_calls++; }}
+static void nvif_mem_dtor(struct nvif_mem_stub *mem) {{ (void)mem; g_nvif_calls++; }}
 static int ttm_bo_reserve(struct ttm_buffer_object *bo, bool a, bool b, void *c) {{ (void)a; (void)b; (void)c; assert(!bo->base.dev->unplugged); return 0; }}
 static void ttm_bo_unreserve(struct ttm_buffer_object *bo) {{ (void)bo; }}
 static struct nouveau_vma *nouveau_vma_find(struct nouveau_bo *nvbo, struct nouveau_vmm *vmm) {{ (void)nvbo; (void)vmm; return g_found_vma; }}
@@ -690,6 +790,8 @@ struct vm_fault {{
 static int g_reserve_notify_calls;
 static int g_fault_reserved_calls;
 static int g_dummy_page_calls;
+static int g_lru_del_calls;
+static int g_lru_add_calls;
 
 static vm_fault_t ttm_bo_vm_reserve(struct ttm_buffer_object *bo, struct vm_fault *vmf)
 {{
@@ -733,11 +835,13 @@ static vm_fault_t nouveau_ttm_fault_reserve_notify(struct ttm_buffer_object *bo)
 static void nouveau_bo_del_io_reserve_lru(struct ttm_buffer_object *bo)
 {{
 	assert(!bo->base.dev->unplugged);
+	g_lru_del_calls++;
 }}
 
 static void nouveau_bo_add_io_reserve_lru(struct ttm_buffer_object *bo)
 {{
 	assert(!bo->base.dev->unplugged);
+	g_lru_add_calls++;
 }}
 
 static vm_fault_t ttm_bo_vm_fault_reserved(struct vm_fault *vmf, pgprot_t prot,
@@ -806,6 +910,7 @@ static int drm_gem_ttm_mmap(struct drm_gem_object *gem,
 
 static int g_intr_unarm_calls;
 static int g_intr_rearm_calls;
+static int g_intr_block_calls;
 static int g_intr_warn_once_calls;
 static int g_inth_handler_calls;
 static u32 g_intr_pending_val;
@@ -834,6 +939,7 @@ static void nvkm_intr_block_locked(struct nvkm_intr *intr, int leaf, u32 mask)
 	(void)intr;
 	(void)leaf;
 	(void)mask;
+	g_intr_block_calls++;
 }}
 
 static bool mock_intr_pending(struct nvkm_intr *intr)
@@ -868,8 +974,17 @@ static bool mock_disconnected(struct nvkm_device *dev)
 	return dev->pci_disc;
 }}
 
+static u64 mock_resource_addr(struct nvkm_device *dev, unsigned int bar)
+{{
+	(void)bar;
+	assert(dev != NULL);
+	assert(!dev->gone);
+	return 0xf0000000ULL;
+}}
+
 static const struct nvkm_device_func mock_func = {{
 	.disconnected = mock_disconnected,
+	.resource_addr = mock_resource_addr,
 }};
 
 {fn_mark}
@@ -1220,6 +1335,225 @@ static int nouveau_gem_object_open_live(struct drm_gem_object *gem, struct drm_f
 
 {fn_prime_unpin}
 
+/* Additional mocks for nouveau_drm_open, nouveau_drm_shutdown, nouveau_bo_move,
+ * and nouveau_ttm_io_mem_reserve.
+ */
+#define DRM_SWITCH_POWER_ON 0
+#define DRM_SWITCH_POWER_OFF 1
+#define DRM_SWITCH_POWER_DYNAMIC_OFF 2
+#define PCI_D3hot 3
+#define TTM_PL_SYSTEM 0
+#define TTM_PL_TT 1
+#define TTM_PL_VRAM 2
+#define NV_DEVICE_INFO_V0_TESLA 0x50
+#define NVIF_CLASS_MEM_NV50 0x50
+#define NVIF_CLASS_MEM_GF100 0x100
+#define NVIF_MEM_UNCACHED 0x01
+#define NVKM_BAR1_FB 1
+#define EMULTIHOP 72
+#define ttm_uncached 1
+#define ttm_write_combined 2
+#define IS_ENABLED(x) 0
+#define fallthrough __attribute__((__fallthrough__))
+#define list_add(n, h) list_add_tail(n, h)
+#define list_del_init(e) do {{ (e)->next = (e); (e)->prev = (e); }} while (0)
+#define list_first_entry_or_null(ptr, type, member) \
+	((ptr)->next == (ptr) ? NULL : container_of((ptr)->next, type, member))
+#define nouveau_drm(d) ((d)->dev_private)
+#define nouveau_mem(r) container_of(r, struct nouveau_mem, base)
+#define nvxx_device(d) ((d)->nvkm)
+
+struct pci_dev {{
+	struct nouveau_drm *drvdata;
+}};
+
+struct task_stub {{
+	const char *comm;
+}};
+
+static struct task_stub g_current_task = {{ .comm = "test" }};
+#define current (&g_current_task)
+
+struct ttm_operation_ctx {{
+	bool interruptible;
+}};
+
+struct ttm_place {{
+	unsigned int fpfn, lpfn, mem_type, flags;
+}};
+
+struct nv50_mem_map_v0 {{
+	u32 version, ro, kind, comp;
+}};
+
+struct gf100_mem_map_v0 {{
+	u32 version, ro, kind;
+}};
+
+static struct nouveau_cli g_alloc_cli;
+#define kzalloc_obj(x) (memset(&g_alloc_cli, 0, sizeof(g_alloc_cli)), &g_alloc_cli)
+static inline void rcu_read_lock(void) {{}}
+static inline void rcu_read_unlock(void) {{}}
+static inline int *rcu_dereference(int *p) {{ return p; }}
+static inline int pid_nr(int *p) {{ return p ? *p : 0; }}
+
+static int g_cli_init_calls;
+static int g_shutdown_suspend_calls;
+static int g_shutdown_quiesce_calls;
+static int g_pci_save_calls;
+static int g_pci_disable_calls;
+static int g_pci_power_calls;
+static int g_bo_move_ntfy_calls;
+static int g_bo_move_m2mf_calls;
+static int g_bo_move_memcpy_calls;
+static int g_bo_move_m2mf_ret;
+static bool g_bo_move_m2mf_marks_gone;
+static int g_map_handle_calls;
+static int g_map_handle_ret = 1;
+
+static int nouveau_cli_init(struct nouveau_drm *drm, const char *name,
+			    struct nouveau_cli *cli)
+{{
+	(void)name;
+	(void)cli;
+	assert(!drm->dev->unplugged);
+	assert(!drm->freed);
+	g_cli_init_calls++;
+	return 0;
+}}
+
+static struct nouveau_drm *pci_get_drvdata(struct pci_dev *pdev)
+{{
+	return pdev->drvdata;
+}}
+
+static void nouveau_drm_quiesce_pollers(struct nouveau_drm *drm)
+{{
+	(void)drm;
+	g_shutdown_quiesce_calls++;
+}}
+
+static int nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
+{{
+	(void)runtime;
+	assert(!drm->nvkm->gone);
+	g_shutdown_suspend_calls++;
+	return 0;
+}}
+
+static void pci_save_state(struct pci_dev *pdev) {{ (void)pdev; g_pci_save_calls++; }}
+static void pci_disable_device(struct pci_dev *pdev) {{ (void)pdev; g_pci_disable_calls++; }}
+static void pci_set_power_state(struct pci_dev *pdev, int st) {{ (void)pdev; (void)st; g_pci_power_calls++; }}
+static void usleep_range(unsigned long a, unsigned long b) {{ (void)a; (void)b; }}
+
+static int nouveau_ttm_tt_bind(struct ttm_device *bdev, struct ttm_tt *ttm,
+			       struct ttm_resource *reg)
+{{
+	(void)bdev; (void)ttm; (void)reg;
+	return 0;
+}}
+static void nouveau_ttm_tt_unbind(struct ttm_device *bdev, struct ttm_tt *ttm)
+{{
+	(void)bdev; (void)ttm;
+}}
+static void drm_gpuvm_bo_gem_evict(struct drm_gem_object *obj, bool evict)
+{{
+	(void)obj; (void)evict;
+}}
+static void nouveau_bo_move_ntfy(struct ttm_buffer_object *bo,
+				 struct ttm_resource *new_reg)
+{{
+	struct nouveau_drm *drm = nouveau_bdev(bo->bdev);
+	(void)new_reg;
+	assert(!drm->dev->unplugged);
+	assert(!drm->ttm.detached);
+	assert(!drm->nvkm->gone);
+	g_bo_move_ntfy_calls++;
+}}
+static int ttm_bo_wait_ctx(struct ttm_buffer_object *bo, struct ttm_operation_ctx *ctx)
+{{
+	(void)bo; (void)ctx;
+	return 0;
+}}
+static int nouveau_bo_vm_bind(struct ttm_buffer_object *bo, struct ttm_resource *reg,
+			      struct nouveau_drm_tile **tile)
+{{
+	(void)bo; (void)reg; (void)tile;
+	return 0;
+}}
+static void nouveau_bo_vm_cleanup(struct ttm_buffer_object *bo,
+				  struct nouveau_drm_tile *n,
+				  struct nouveau_drm_tile **o)
+{{
+	(void)bo; (void)n; (void)o;
+}}
+static void ttm_bo_move_null(struct ttm_buffer_object *bo, struct ttm_resource *reg)
+{{
+	bo->resource = reg;
+}}
+static void ttm_resource_free(struct ttm_buffer_object *bo, struct ttm_resource **res)
+{{
+	(void)bo;
+	*res = NULL;
+}}
+static void ttm_bo_assign_mem(struct ttm_buffer_object *bo, struct ttm_resource *reg)
+{{
+	bo->resource = reg;
+}}
+static int nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, bool evict,
+				struct ttm_operation_ctx *ctx,
+				struct ttm_resource *new_reg)
+{{
+	struct nouveau_drm *drm = nouveau_bdev(bo->bdev);
+	(void)evict; (void)ctx; (void)new_reg;
+	assert(!drm->dev->unplugged);
+	assert(!drm->ttm.detached);
+	assert(!drm->nvkm->gone);
+	g_bo_move_m2mf_calls++;
+	if (g_bo_move_m2mf_marks_gone)
+		nvkm_device_mark_gone(drm->nvkm);
+	return g_bo_move_m2mf_ret;
+}}
+static int ttm_bo_move_memcpy(struct ttm_buffer_object *bo,
+			      struct ttm_operation_ctx *ctx,
+			      struct ttm_resource *new_reg)
+{{
+	struct nouveau_drm *drm = nouveau_bdev(bo->bdev);
+	(void)ctx; (void)new_reg;
+	assert(!drm->dev->unplugged);
+	assert(!drm->ttm.detached);
+	assert(!drm->nvkm->gone);
+	g_bo_move_memcpy_calls++;
+	return 0;
+}}
+static bool nvkm_device_bar_nonposted(struct nvkm_device *dev, unsigned int bar)
+{{
+	(void)dev; (void)bar;
+	return false;
+}}
+static int nvif_object_map_handle(void *obj, void *args, u32 argc, u64 *handle, u64 *length)
+{{
+	(void)obj; (void)args; (void)argc;
+	g_map_handle_calls++;
+	*handle = 0xf0010000ULL;
+	*length = 4096;
+	return g_map_handle_ret;
+}}
+static void drm_vma_node_unmap(void *node, void *mapping) {{ (void)node; (void)mapping; }}
+static void nouveau_ttm_io_mem_free_locked(struct nouveau_drm *drm,
+					   struct ttm_resource *reg)
+{{
+	(void)drm; (void)reg;
+}}
+
+{fn_drm_open}
+
+{fn_drm_shutdown}
+
+{fn_bo_move}
+
+{fn_io_mem_reserve}
+
 int main(void)
 {{
 	struct device guest_dev = {{ .translated = true }};
@@ -1318,6 +1652,7 @@ int main(void)
 	assert(cmdq.fini_calls == 1);
 	assert(sec2.falcon.disabled == 0);
 	assert(sec2.falcon.put_calls == 1);
+	assert(g_inth_blocked == 1);
 
 	dev.gone = false;
 	g_sec2_send_ret = 0;
@@ -1325,6 +1660,7 @@ int main(void)
 	assert(cmdq.send_calls == 1);
 	assert(sec2.falcon.disabled == 1);
 	assert(g_warn_count == 0);
+	assert(g_inth_blocked == 2);
 
 	/* TTM fault on live device uses normal fault path; unplugged uses dummy page */
 	struct drm_device ddev = {{ .unplugged = false }};
@@ -1337,6 +1673,7 @@ int main(void)
 	assert(g_reserve_notify_calls == 1);
 	assert(g_fault_reserved_calls == 1);
 	assert(g_dummy_page_calls == 0);
+	assert(g_lru_del_calls == 1 && g_lru_add_calls == 1);
 	assert(resv.locked == 0);
 
 	ddev.unplugged = true;
@@ -1344,6 +1681,7 @@ int main(void)
 	assert(g_reserve_notify_calls == 1);
 	assert(g_fault_reserved_calls == 1);
 	assert(g_dummy_page_calls == 1);
+	assert(g_lru_del_calls == 1 && g_lru_add_calls == 1);
 	assert(resv.locked == 0);
 
 	/* Client and hardware disappear first. Software can still free BOs. */
@@ -1520,6 +1858,7 @@ int main(void)
 	assert(!dev.intr.armed);
 	assert(dev.boot0_reads == 0);
 	assert(g_intr_unarm_calls == 0);
+	assert(g_intr_block_calls == 0);
 
 	/* Post-unplug VMA open/close/access and mmap must not touch freed drm/ram */
 	struct nvkm_ram vram_ram = {{ .freed = true }};
@@ -1664,6 +2003,194 @@ int main(void)
 	assert(g_core_drm_ioctl_calls == 1);
 	assert(ioctl_ddev.enter_depth == 2);
 
+	/*
+	 * nouveau_drm_open() must reject an unplugged device before touching
+	 * pm_runtime, nouveau_cli_init(), or drm->clients_lock.
+	 */
+	struct drm_device open_ddev = {{ .unplugged = true, .dev = &pci_dev }};
+	struct nouveau_drm open_drm = {{ .dev = &open_ddev, .freed = true }};
+	int open_pid = 1234;
+	struct drm_file open_fpriv = {{ .pid = &open_pid }};
+	open_ddev.dev_private = &open_drm;
+	INIT_LIST_HEAD(&open_drm.clients);
+
+	g_runtime_get = 0;
+	g_cli_init_calls = 0;
+	assert(nouveau_drm_open(&open_ddev, &open_fpriv) == -ENODEV);
+	assert(g_runtime_get == 0);
+	assert(g_cli_init_calls == 0);
+	assert(open_fpriv.driver_priv == NULL);
+
+	/* Live device open initializes client and links it under drm_dev_enter */
+	open_ddev.unplugged = false;
+	open_drm.freed = false;
+	assert(nouveau_drm_open(&open_ddev, &open_fpriv) == 0);
+	assert(g_runtime_get == 1);
+	assert(g_cli_init_calls == 1);
+	assert(open_fpriv.driver_priv == &g_alloc_cli);
+	assert(open_ddev.enter_depth == 1);
+
+	/*
+	 * nouveau_drm_shutdown() must skip suspend and PCI power transitions
+	 * when the GPU link is already gone or reads all-ones on NV_PMC_BOOT_0.
+	 */
+	struct nvkm_device shut_nvkm = {{
+		.gone = true,
+		.func = &mock_func,
+		.boot0 = 0x134000a1,
+	}};
+	struct drm_device shut_ddev = {{ .switch_power_state = DRM_SWITCH_POWER_ON }};
+	struct nouveau_drm shut_drm = {{ .dev = &shut_ddev, .nvkm = &shut_nvkm }};
+	struct pci_dev shut_pdev = {{ .drvdata = &shut_drm }};
+
+	g_shutdown_suspend_calls = g_shutdown_quiesce_calls = 0;
+	g_pci_save_calls = g_pci_disable_calls = g_pci_power_calls = 0;
+	nouveau_drm_shutdown(&shut_pdev);
+	assert(shut_nvkm.boot0_reads == 0);
+	assert(g_shutdown_quiesce_calls == 1);
+	assert(g_shutdown_suspend_calls == 0);
+	assert(g_pci_save_calls == 0 && g_pci_disable_calls == 0 && g_pci_power_calls == 0);
+
+	/* Dead link not yet flagged gone: BOOT_0 == 0xffffffff marks gone and skips suspend */
+	shut_nvkm.gone = false;
+	shut_nvkm.boot0 = 0xffffffff;
+	nouveau_drm_shutdown(&shut_pdev);
+	assert(shut_nvkm.boot0_reads == 1);
+	assert(shut_nvkm.gone);
+	assert(g_shutdown_quiesce_calls == 2);
+	assert(g_shutdown_suspend_calls == 0);
+	assert(g_pci_save_calls == 0);
+
+	/* Live device shuts down normally */
+	shut_nvkm.gone = false;
+	shut_nvkm.boot0 = 0x134000a1;
+	nouveau_drm_shutdown(&shut_pdev);
+	assert(shut_nvkm.boot0_reads == 2);
+	assert(!shut_nvkm.gone);
+	assert(g_shutdown_suspend_calls == 1);
+	assert(g_pci_save_calls == 1 && g_pci_disable_calls == 1 && g_pci_power_calls == 1);
+
+	/*
+	 * nouveau_bo_move() must fail cleanly with -ENODEV on unplugged,
+	 * detached, or gone devices, and never fall back to BAR1 memcpy if
+	 * the GPU disappears mid-move.
+	 */
+	struct nvkm_ram move_ram = {{ .freed = false }};
+	struct nvkm_fb move_fb = {{ .ram = &move_ram }};
+	struct nvkm_device move_nvkm = {{ .gone = false, .func = &mock_func }};
+	struct drm_device move_ddev = {{ .unplugged = true }};
+	struct nouveau_drm move_drm = {{
+		.dev = &move_ddev,
+		.nvkm = &move_nvkm,
+		.fb = &move_fb,
+		.client = {{ .device = {{ .info = {{ .family = NV_DEVICE_INFO_V0_TESLA }} }} }},
+		.ttm = {{ .move = (void *)1 }},
+	}};
+	move_drm.ttm.bdev.drm = &move_drm;
+	struct ttm_resource move_old = {{ .mem_type = TTM_PL_VRAM }};
+	struct ttm_resource move_new = {{ .mem_type = TTM_PL_TT }};
+	struct ttm_operation_ctx move_ctx = {{ 0 }};
+	struct ttm_place move_hop = {{ 0 }};
+	struct nouveau_bo move_bo = {{
+		.bo = {{
+			.base = {{ .dev = &move_ddev }},
+			.bdev = &move_drm.ttm.bdev,
+			.resource = &move_old,
+		}},
+	}};
+
+	g_bo_move_ntfy_calls = g_bo_move_m2mf_calls = g_bo_move_memcpy_calls = 0;
+	g_fb_active_get_calls = g_fb_active_put_calls = 0;
+	assert(nouveau_bo_move(&move_bo.bo, true, &move_ctx, &move_new, &move_hop) == -ENODEV);
+	assert(g_bo_move_ntfy_calls == 0 && g_bo_move_m2mf_calls == 0 && g_bo_move_memcpy_calls == 0);
+
+	/* Detached TTM (e.g. failed init teardown) must not touch NVKM */
+	move_ddev.unplugged = false;
+	move_drm.ttm.detached = true;
+	move_drm.nvkm = NULL;
+	assert(nouveau_bo_move(&move_bo.bo, true, &move_ctx, &move_new, &move_hop) == -ENODEV);
+	assert(g_bo_move_ntfy_calls == 0 && g_bo_move_m2mf_calls == 0 && g_bo_move_memcpy_calls == 0);
+
+	/* Already-gone GPU skips move */
+	move_drm.ttm.detached = false;
+	move_drm.nvkm = &move_nvkm;
+	move_nvkm.gone = true;
+	assert(nouveau_bo_move(&move_bo.bo, true, &move_ctx, &move_new, &move_hop) == -ENODEV);
+	assert(g_bo_move_ntfy_calls == 0 && g_bo_move_m2mf_calls == 0 && g_bo_move_memcpy_calls == 0);
+
+	/* Surprise removal during m2mf skips BAR1 memcpy fallback and dead VMM rollback */
+	move_nvkm.gone = false;
+	g_bo_move_m2mf_ret = -ENODEV;
+	g_bo_move_m2mf_marks_gone = true;
+	assert(nouveau_bo_move(&move_bo.bo, true, &move_ctx, &move_new, &move_hop) == -ENODEV);
+	assert(g_bo_move_ntfy_calls == 1);
+	assert(g_bo_move_m2mf_calls == 1);
+	assert(g_bo_move_memcpy_calls == 0);
+	assert(g_fb_active_get_calls == 1 && g_fb_active_put_calls == 1);
+
+	/* Live m2mf failure without surprise removal still falls back to software copy */
+	move_nvkm.gone = false;
+	g_bo_move_m2mf_ret = -EIO;
+	g_bo_move_m2mf_marks_gone = false;
+	assert(nouveau_bo_move(&move_bo.bo, true, &move_ctx, &move_new, &move_hop) == 0);
+	assert(g_bo_move_m2mf_calls == 2);
+	assert(g_bo_move_memcpy_calls == 1);
+	assert(g_fb_active_get_calls == 2 && g_fb_active_put_calls == 2);
+
+	/*
+	 * nouveau_ttm_io_mem_reserve() must reject VRAM/TT BAR1 reservations
+	 * when TTM is detached or NVKM is gone, while still allowing SYSTEM.
+	 */
+	struct nvif_mem_oclass_stub res_mem_oclass = {{ .oclass = NVIF_CLASS_MEM_GF100 }};
+	struct nvkm_device res_nvkm = {{ .gone = false, .func = &mock_func }};
+	struct nouveau_drm res_drm = {{
+		.nvkm = &res_nvkm,
+		.client = {{
+			.device = {{ .info = {{ .family = NV_DEVICE_INFO_V0_TESLA }} }},
+			.mem = &res_mem_oclass,
+		}},
+		.ttm = {{ .detached = true, .type_vram = 0 }},
+	}};
+	res_drm.ttm.bdev.drm = &res_drm;
+	INIT_LIST_HEAD(&res_drm.ttm.io_reserve_lru);
+
+	struct nouveau_mem sys_mem = {{ .base = {{ .mem_type = TTM_PL_SYSTEM }}, .drm = &res_drm }};
+	struct nouveau_mem vram_mem = {{
+		.base = {{ .mem_type = TTM_PL_VRAM }},
+		.drm = &res_drm,
+		.mem = {{ .object = {{ .oclass = NVIF_CLASS_MEM_GF100 }} }},
+	}};
+	struct nouveau_mem tt_mem = {{
+		.base = {{ .mem_type = TTM_PL_TT }},
+		.drm = &res_drm,
+		.kind = 1,
+		.mem = {{ .object = {{ .oclass = NVIF_CLASS_MEM_GF100 }} }},
+	}};
+
+	g_map_handle_calls = 0;
+	res_drm.nvkm = NULL;
+	assert(nouveau_ttm_io_mem_reserve(&res_drm.ttm.bdev, &sys_mem.base) == 0);
+	assert(nouveau_ttm_io_mem_reserve(&res_drm.ttm.bdev, &vram_mem.base) == -ENODEV);
+	assert(nouveau_ttm_io_mem_reserve(&res_drm.ttm.bdev, &tt_mem.base) == -ENODEV);
+	assert(g_map_handle_calls == 0);
+	assert(!res_drm.ttm.io_reserve_mutex);
+
+	/* Gone device (not yet detached) also returns -ENODEV */
+	res_drm.ttm.detached = false;
+	res_drm.nvkm = &res_nvkm;
+	res_nvkm.gone = true;
+	assert(nouveau_ttm_io_mem_reserve(&res_drm.ttm.bdev, &vram_mem.base) == -ENODEV);
+	assert(nouveau_ttm_io_mem_reserve(&res_drm.ttm.bdev, &tt_mem.base) == -ENODEV);
+	assert(g_map_handle_calls == 0);
+
+	/* Live device reserves VRAM BAR1 handle normally */
+	res_nvkm.gone = false;
+	assert(nouveau_ttm_io_mem_reserve(&res_drm.ttm.bdev, &vram_mem.base) == 0);
+	assert(g_map_handle_calls == 1);
+	assert(vram_mem.base.bus.is_iomem);
+	assert(vram_mem.base.bus.offset == 0xf0010000ULL);
+	assert(!res_drm.ttm.io_reserve_mutex);
+
 	printf("nouveau-surprise-removal-tests: ALL PASSED\\n");
 	return 0;
 }}
@@ -1701,6 +2228,12 @@ def main() -> int:
             "drop-gem-mmap-unplug-guard",
             "eager-mode-config-cleanup",
             "drop-ioctl-unplug-guard",
+            "drop-drm-open-unplug-guard",
+            "drop-shutdown-gone-check",
+            "drop-bo-move-unplug-guard",
+            "drop-bo-move-detached-guard",
+            "drop-bo-move-memcpy-gone-check",
+            "drop-io-mem-reserve-detached-guard",
         ],
     )
     args = ap.parse_args()

@@ -1159,12 +1159,20 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
 	struct drm_gem_object *obj = &bo->base;
 	struct ttm_resource *old_reg = bo->resource;
 	struct nouveau_drm_tile *new_tile = NULL;
-	int ret = 0;
+	int idx, ret = 0;
+
+	if (!drm_dev_enter(drm->dev, &idx))
+		return -ENODEV;
+
+	if (drm->ttm.detached || nvkm_device_is_gone(drm->nvkm)) {
+		ret = -ENODEV;
+		goto out_exit;
+	}
 
 	if (new_reg->mem_type == TTM_PL_TT) {
 		ret = nouveau_ttm_tt_bind(bo->bdev, bo->ttm, new_reg);
 		if (ret)
-			return ret;
+			goto out_exit;
 	}
 
 	drm_gpuvm_bo_gem_evict(obj, evict);
@@ -1200,6 +1208,11 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
 		goto out;
 	}
 
+	if (nvkm_device_is_gone(drm->nvkm)) {
+		ret = -ENODEV;
+		goto out;
+	}
+
 	/* Hardware assisted copy. */
 	if (drm->ttm.move) {
 		if ((old_reg->mem_type == TTM_PL_SYSTEM &&
@@ -1210,7 +1223,8 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
 			hop->lpfn = 0;
 			hop->mem_type = TTM_PL_TT;
 			hop->flags = 0;
-			return -EMULTIHOP;
+			ret = -EMULTIHOP;
+			goto out_exit;
 		}
 		if (nvxx_fb(drm))
 			nvkm_ram_fb_active_get(nvxx_fb(drm)->ram);
@@ -1222,7 +1236,7 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
 		ret = -ENODEV;
 	}
 
-	if (ret) {
+	if (ret && !nvkm_device_is_gone(drm->nvkm)) {
 		/* Fallback to software copy. */
 		ret = ttm_bo_move_memcpy(bo, ctx, new_reg);
 	}
@@ -1238,9 +1252,12 @@ out:
 	}
 out_ntfy:
 	if (ret) {
-		nouveau_bo_move_ntfy(bo, bo->resource);
+		if (!nvkm_device_is_gone(drm->nvkm))
+			nouveau_bo_move_ntfy(bo, bo->resource);
 		drm_gpuvm_bo_gem_evict(obj, !evict);
 	}
+out_exit:
+	drm_dev_exit(idx);
 	return ret;
 }
 
@@ -1276,11 +1293,18 @@ nouveau_ttm_io_mem_reserve(struct ttm_device *bdev, struct ttm_resource *reg)
 
 	mutex_lock(&drm->ttm.io_reserve_mutex);
 retry:
-	switch (reg->mem_type) {
-	case TTM_PL_SYSTEM:
+	if (reg->mem_type == TTM_PL_SYSTEM) {
 		/* System memory */
 		ret = 0;
 		goto out;
+	}
+
+	if (drm->ttm.detached || nvkm_device_is_gone(device)) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	switch (reg->mem_type) {
 	case TTM_PL_TT:
 #if IS_ENABLED(CONFIG_AGP)
 		if (drm->agp.bridge) {
