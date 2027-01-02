@@ -243,8 +243,23 @@ struct dchid_iface {
 	void *fw_buf;
 	dma_addr_t fw_dma;
 
+	/*
+	 * Serializes per-interface sleep/power/start state transitions
+	 * (starting, off_for_sleep, sleep_off_failed, off_when_closed,
+	 * close_off_failed) across open, close, wake restart, and system PM.
+	 * Never held across cancel_work_sync()/flush_work() of restart_work.
+	 * Lock order: hdev->ll_open_lock -> power_lock -> ring_mutex /
+	 * out_mutex -> tx_mutex.
+	 */
+	struct mutex power_lock;
 	/* Powered off for a system sleep: started again after the wake. */
 	bool off_for_sleep;
+	/* Power-off for sleep failed: chip may still be on under s2idle. */
+	bool sleep_off_failed;
+	/* Confirmed powered off while closed; restarted on the next open. */
+	bool off_when_closed;
+	/* Power-off on close failed: chip state is uncertain until sleep or open. */
+	bool close_off_failed;
 	struct work_struct restart_work;
 };
 
@@ -435,6 +450,7 @@ dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 	init_completion(&iface->out_complete);
 	init_completion(&iface->ready);
 	mutex_init(&iface->out_mutex);
+	mutex_init(&iface->power_lock);
 	spin_lock_init(&iface->resp_lock);
 	INIT_WORK(&iface->create_work, dchid_create_interface_work);
 	INIT_WORK(&iface->restart_work, dchid_restart_work);
@@ -907,6 +923,8 @@ static int dchid_pm2_set_power(struct dchid_iface *iface, u8 state)
 	u8 msg[DCHID_PM2_CMD_SIZE];
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dchid_pm2_set_power, iface, state);
+
 	dchid_pm2_command(iface->index, state, false, msg);
 	ret = dchid_comm_cmd(dchid, msg, sizeof(msg));
 	if (ret < 0)
@@ -1131,6 +1149,8 @@ static int dchid_start_interface(struct dchid_iface *iface)
 	dev_dbg(iface->dchid->dev, "Starting interface %s\n", iface->name);
 
 	iface->starting = true;
+	if (iface->close_off_failed)
+		reinit_completion(&iface->ready);
 	ret = dchid_register_ring(iface->dchid);
 	if (ret < 0)
 		goto err;
@@ -1307,7 +1327,7 @@ static int dchid_wait_ready(struct dchid_iface *iface, unsigned int timeout_ms)
 static bool dchid_needs_restart_after_sleep(struct dchid_iface *iface)
 {
 	return dchid_has_own_lines(iface) && iface->fw_data &&
-	       completion_done(&iface->ready);
+	       (completion_done(&iface->ready) || iface->close_off_failed);
 }
 
 /* The start sequence of dchid_open(), run again after a system sleep. */
@@ -1315,15 +1335,38 @@ static void dchid_restart_work(struct work_struct *work)
 {
 	struct dchid_iface *iface = container_of(work, struct dchid_iface, restart_work);
 	struct dockchannel_hid *dchid = iface->dchid;
+	bool was_sleep_off_failed;
 	int ret;
 
-	iface->off_for_sleep = false;
-	if (READ_ONCE(dchid->stopping))
+	mutex_lock(&iface->power_lock);
+	if (!iface->off_for_sleep) {
+		mutex_unlock(&iface->power_lock);
 		return;
+	}
+	was_sleep_off_failed = iface->sleep_off_failed;
+	iface->off_for_sleep = false;
+	iface->sleep_off_failed = false;
+	if (READ_ONCE(dchid->stopping)) {
+		mutex_unlock(&iface->power_lock);
+		return;
+	}
+	if (!READ_ONCE(iface->open)) {
+		WRITE_ONCE(iface->off_when_closed, !was_sleep_off_failed);
+		WRITE_ONCE(iface->close_off_failed, was_sleep_off_failed);
+		mutex_unlock(&iface->power_lock);
+		return;
+	}
 
 	ret = dchid_start_interface(iface);
 	if (!ret)
 		ret = dchid_wait_ready(iface, PM2_START_TIMEOUT_MS);
+	if (!ret) {
+		WRITE_ONCE(iface->off_when_closed, false);
+		WRITE_ONCE(iface->close_off_failed, false);
+	} else if (was_sleep_off_failed) {
+		WRITE_ONCE(iface->close_off_failed, true);
+	}
+	mutex_unlock(&iface->power_lock);
 	if (ret < 0)
 		dev_err(dchid->dev, "%s: not started again after the sleep: %d\n",
 			iface->name, ret);
@@ -1333,33 +1376,110 @@ static int dchid_open(struct hid_device *hdev)
 {
 	struct dchid_iface *iface = hdev->driver_data;
 	unsigned int timeout_ms;
-	int ret;
+	int ret = 0;
 
 	if (READ_ONCE(iface->dchid->stopping))
 		return -ESHUTDOWN;
 
-	if (!completion_done(&iface->ready)) {
+	cancel_work_sync(&iface->restart_work);
+
+	mutex_lock(&iface->power_lock);
+	if (READ_ONCE(iface->dchid->stopping)) {
+		ret = -ESHUTDOWN;
+		goto out_unlock;
+	}
+
+	/*
+	 * Take ownership of any pending post-sleep restart before starting:
+	 * if dockchannel_hid_resume() queues restart_work concurrently,
+	 * clearing off_for_sleep here makes that work item a no-op.
+	 */
+	if (iface->sleep_off_failed)
+		WRITE_ONCE(iface->close_off_failed, true);
+	iface->off_for_sleep = false;
+	iface->sleep_off_failed = false;
+
+	if (!completion_done(&iface->ready) || iface->close_off_failed) {
 		ret = dchid_start_interface(iface);
 		if (ret < 0)
-			return ret;
+			goto out_unlock;
 
 		timeout_ms = iface->power_method == DCHID_POWER_METHOD_2 ?
 			     PM2_START_TIMEOUT_MS : START_TIMEOUT_MS;
 		ret = dchid_wait_ready(iface, timeout_ms);
 		if (ret < 0)
-			return ret;
+			goto out_unlock;
 	}
 
+	WRITE_ONCE(iface->off_when_closed, false);
+	WRITE_ONCE(iface->close_off_failed, false);
 	/* Pairs with the acquire in dchid_handle_report(); publishes iface->hid. */
 	smp_store_release(&iface->open, true);
-	return 0;
+
+out_unlock:
+	mutex_unlock(&iface->power_lock);
+	return ret;
 }
 
 static void dchid_close(struct hid_device *hdev)
 {
 	struct dchid_iface *iface = hdev->driver_data;
+	struct dockchannel_hid *dchid = iface->dchid;
+	bool was_off_for_sleep;
+	bool was_sleep_off_failed;
+	int ret;
 
 	WRITE_ONCE(iface->open, false);
+
+	if (!dchid_has_own_lines(iface) || !iface->fw_data)
+		return;
+	if (READ_ONCE(dchid->stopping))
+		return;
+
+	cancel_work_sync(&iface->restart_work);
+
+	mutex_lock(&iface->power_lock);
+	if (READ_ONCE(dchid->stopping))
+		goto out_unlock;
+
+	was_off_for_sleep = iface->off_for_sleep;
+	was_sleep_off_failed = iface->sleep_off_failed;
+	iface->off_for_sleep = false;
+	iface->sleep_off_failed = false;
+	if (was_off_for_sleep) {
+		WRITE_ONCE(iface->off_when_closed, !was_sleep_off_failed);
+		WRITE_ONCE(iface->close_off_failed, was_sleep_off_failed);
+		goto out_unlock;
+	}
+
+	if (READ_ONCE(dchid->suspended) || !completion_done(&iface->ready))
+		goto out_unlock;
+
+	/*
+	 * An interface with its own power/reset lines and host-loaded firmware
+	 * (kiwi) streams frames continuously while powered, burning idle power
+	 * even with no userspace consumers. Power it off when the last user
+	 * closes it; the next dchid_open() restarts it from the cached image.
+	 *
+	 * Only clear ready and mark off_when_closed once power-off succeeds:
+	 * if the MTP rejects it, leave ready set so a subsequent system sleep
+	 * still attempts power-off, and record close_off_failed so the next
+	 * dchid_open() still performs a full restart.
+	 */
+	ret = dchid_pm2_set_power(iface, DCHID_POWER_STATE_OFF);
+	if (ret < 0) {
+		WRITE_ONCE(iface->close_off_failed, true);
+		dev_warn(dchid->dev, "%s: not powered off on close: %d\n",
+			 iface->name, ret);
+		goto out_unlock;
+	}
+
+	WRITE_ONCE(iface->close_off_failed, false);
+	WRITE_ONCE(iface->off_when_closed, true);
+	reinit_completion(&iface->ready);
+
+out_unlock:
+	mutex_unlock(&iface->power_lock);
 }
 
 static int dchid_parse(struct hid_device *hdev)
@@ -1388,6 +1508,9 @@ static int dchid_raw_request(struct hid_device *hdev,
 	/* Fail fast: an answer that arrives in suspend-to-idle is not waited for. */
 	if (READ_ONCE(iface->dchid->suspended))
 		return -EBUSY;
+	/* Fail fast when a closed own-lines interface is powered off or uncertain. */
+	if (READ_ONCE(iface->off_when_closed) || READ_ONCE(iface->close_off_failed))
+		return -ENODEV;
 
 	switch (reqtype) {
 	case HID_REQ_GET_REPORT:
@@ -2991,13 +3114,18 @@ static void dchid_power_off_for_sleep(struct dockchannel_hid *dchid)
 			continue;
 		/* A restart from the last wake may still be waiting for the chip. */
 		flush_work(&iface->restart_work);
-		if (!dchid_needs_restart_after_sleep(iface))
+		mutex_lock(&iface->power_lock);
+		if (!dchid_needs_restart_after_sleep(iface)) {
+			mutex_unlock(&iface->power_lock);
 			continue;
+		}
 
 		/* Its power goes either way: restart it after the wake even if this fails. */
 		reinit_completion(&iface->ready);
 		iface->off_for_sleep = true;
 		ret = dchid_pm2_set_power(iface, DCHID_POWER_STATE_OFF);
+		iface->sleep_off_failed = ret < 0;
+		mutex_unlock(&iface->power_lock);
 		if (ret < 0)
 			dev_warn(dchid->dev, "%s: not powered off for the sleep: %d\n",
 				 iface->name, ret);
@@ -3078,8 +3206,12 @@ static int dockchannel_hid_resume(struct device *dev)
 		int err;
 
 		/* Off since the suspend: its start waits on the chip, so not here. */
-		if (iface && iface->off_for_sleep)
-			queue_work(iface->wq, &iface->restart_work);
+		if (iface) {
+			mutex_lock(&iface->power_lock);
+			if (iface->off_for_sleep)
+				queue_work(iface->wq, &iface->restart_work);
+			mutex_unlock(&iface->power_lock);
+		}
 		if (!iface || !iface->hid)
 			continue;
 		err = hid_driver_resume(iface->hid);
