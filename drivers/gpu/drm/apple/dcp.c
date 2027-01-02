@@ -11336,13 +11336,11 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
  * XRGB's fourth byte as straight alpha all the same (on AGX, B8G8R8X8
  * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
  * and cyans black on the panel): their primaries offer alpha formats only
- * unless opaque-X is verified for the build. The T6050, T8152 (J804),
- * T8122 (J615), T6030 and T8132 (J713) panels, and T8142 external
- * processors, blend X as alpha too while offering XRGB (linux#4453,
- * linux#7914, linux#8483) and are verified to accept A352 0x4f on
- * firmware 27.2.
- * Other chips (e.g. T8112/J493) refuse 0x4f, so fw27_xrgb_x_alpha stays
- * opt-in per verified chip.
+ * unless opaque-X is verified for the build. Other primaries, including
+ * the T8140 panel and T8142 external processors, offer XRGB regardless
+ * and can request opaque X on firmware 27 (linux#4453, #7914, #8483,
+ * #8625). Some processors refuse it (T8112/J493), so keep the request
+ * opt-in for each display processor.
  */
 VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 					 enum dcp_firmware_version fw_compat)
@@ -20000,6 +19998,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140 = {
 	.s2r_layout = &dcp_s2r_t8140,
 	.supports_interchange = true,
 	.surface_element_geometry = true,
+	.fw27_xrgb_x_alpha = true,
 };
 
 /* Separate from the established internal-panel H17P profile. */

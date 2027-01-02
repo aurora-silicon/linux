@@ -1792,8 +1792,9 @@ static void dcp_ext_idle_legacy_domains_off(struct kunit *test)
 
 /*
  * The probe flags behind the opaque-X property: which primaries offer only
- * alpha formats and which panels send it, per SoC and firmware, and the id
- * that follows from them (0x4f on 27.2, none on 27.0).
+ * alpha formats and which pipes send it, per SoC and firmware, the id
+ * that follows from them (0x4f on 27.2, none on 27.0), and whether XRGB is
+ * offered on the strength of a verified build.
  */
 static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 {
@@ -1805,66 +1806,78 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 		const char *table;
 		bool alpha_only, x_alpha;
 		u32 id;
+		bool offers_xrgb;
 	} rows[] = {
 #define DEF DCP_IOMFB_METHODS_DEFAULT
 #define V27 DCP_FIRMWARE_V_27_0
 		/* T8142 on firmware 27 runs the default profile. */
-		{ "t8142", &apple_dcp_hw_t8142, DEF, V27, "27.2.0", true, true, 0x4f },
-		{ "t8142", &apple_dcp_hw_t8142, DEF, V27, "27.0.0", true, true, 0 },
+		{ "t8142", &apple_dcp_hw_t8142, DEF, V27, "27.2.0", true, true, 0x4f, true },
+		{ "t8142", &apple_dcp_hw_t8142, DEF, V27, "27.0.0", true, true, 0, false },
 		/* T8142 on its H17P 26.x firmware: H17G, alpha only, no property. */
 		{ "t8142", &apple_dcp_hw_t8142, DCP_IOMFB_METHODS_H17G,
-		  DCP_FIRMWARE_H17P, NULL, true, true, 0 },
+		  DCP_FIRMWARE_H17P, NULL, true, true, 0, false },
 		/* T8142 external: keeps XRGB offered, sends opaque-X on 27.2. */
 		{ "t8142-dcpext", &apple_dcp_hw_t8142_dcpext, DEF, V27, "27.2.0",
-		  false, true, 0x4f },
+		  false, true, 0x4f, true },
 		{ "t8142-dcpext", &apple_dcp_hw_t8142_dcpext, DEF, V27, "27.0.0",
-		  false, true, 0 },
+		  false, true, 0, false },
 		{ "t8142-dcpext", &apple_dcp_hw_t8142_dcpext, DEF, V27, "27.3.0",
-		  false, true, 0 },
-		{ "t6041", &apple_dcp_hw_t6041, DEF, V27, "27.2.0", true, true, 0x4f },
-		{ "t6041", &apple_dcp_hw_t6041, DEF, V27, "27.0.0", true, true, 0 },
+		  false, true, 0, false },
+		/*
+		 * T8140 on firmware 27.2 (H17P table): sends 0x4f and keeps
+		 * offering XRGB8888, like T6050 and T8152.
+		 */
+		{ "t8140", &apple_dcp_hw_t8140, DEF, V27, "27.2.0", false, true, 0x4f, false },
+		/* T8140 on 26.x H17P firmware: keeps H17P's own opaque-X path. */
+		{ "t8140", &apple_dcp_hw_t8140, DEF, DCP_FIRMWARE_H17P, NULL,
+		  false, false, 0, false },
+		/* T8140 external on 27.2: untouched. */
+		{ "t8140-ext", &apple_dcp_hw_t8140_dcpext_v27, DEF, V27, "27.2.0",
+		  false, false, 0, false },
+		{ "t6041", &apple_dcp_hw_t6041, DEF, V27, "27.2.0", true, true, 0x4f, true },
+		{ "t6041", &apple_dcp_hw_t6041, DEF, V27, "27.0.0", true, true, 0, false },
 		/* T6041 on its desktop 26.x firmware: neither. */
 		{ "t6041", &apple_dcp_hw_t6041, DEF, DCP_FIRMWARE_V_26_6_DESKTOP, NULL,
-		  false, false, 0 },
+		  false, false, 0, false },
 		/* T6041 external: alpha-only on firmware 27, opaque-X on 27.2. */
 		{ "t6041-dcpext", &apple_dcp_hw_t6041_dcpext, DEF, V27, "27.2.0",
-		  true, true, 0x4f },
+		  true, true, 0x4f, true },
 		{ "t6041-dcpext", &apple_dcp_hw_t6041_dcpext, DEF, V27, "27.0.0",
-		  true, true, 0 },
+		  true, true, 0, false },
 		{ "t6041-dcpext", &apple_dcp_hw_t6041_dcpext, DEF,
-		  DCP_FIRMWARE_V_26_6_DESKTOP, NULL, false, false, 0 },
-		/* Verified firmware 27 panels: XRGB offered, 0x4f sent on 27.2. */
-		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.2.0", false, true, 0x4f },
-		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.0.0", false, true, 0 },
-		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.2.0", false, true, 0x4f },
-		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.0.0", false, true, 0 },
+		  DCP_FIRMWARE_V_26_6_DESKTOP, NULL, false, false, 0, false },
+		/* Verified firmware 27 panels: XRGB offered, 0x4f sent on common 27.2. */
+		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.2.0", false, true, 0x4f, true },
+		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.0.0", false, true, 0, false },
+		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.2.0", false, true, 0x4f, true },
+		{ "t8152", &apple_dcp_hw_t8152, DEF, V27, "27.0.0", false, true, 0, false },
 		{ "t8152-dcpext", &apple_dcp_hw_t8152_dcpext, DEF, V27, "27.2.0",
-		  false, true, 0x4f },
+		  false, true, 0x4f, true },
 		{ "t8152-dcpext", &apple_dcp_hw_t8152_dcpext, DEF, V27, "27.0.0",
-		  false, true, 0 },
-		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.2.0", false, true, 0x4f },
-		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.0.0", false, true, 0 },
+		  false, true, 0, false },
+		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.2.0", false, true, 0x4f, true },
+		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.0.0", false, true, 0, false },
 		{ "t8122", &apple_dcp_hw_t8122, DEF, DCP_FIRMWARE_V_14_7, NULL,
-		  false, false, 0 },
-		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.2.0", false, true, 0x4f },
-		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.0.0", false, true, 0 },
-		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.3.0", false, true, 0 },
+		  false, false, 0, false },
+		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.2.0", false, true, 0x4f, true },
+		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.0.0", false, true, 0, false },
+		{ "t6030", &apple_dcp_hw_t6030, DEF, V27, "27.3.0", false, true, 0, false },
 		{ "t6030", &apple_dcp_hw_t6030, DEF, DCP_FIRMWARE_V_14_7, NULL,
-		  false, false, 0 },
-		{ "t8132", &apple_dcp_hw_t8132_v27, DEF, V27, "27.2.0", false, true, 0x4f },
-		{ "t8132", &apple_dcp_hw_t8132_v27, DEF, V27, "27.0.0", false, true, 0 },
-		{ "t8132", &apple_dcp_hw_t8132_v27, DEF, V27, "27.3.0", false, true, 0 },
+		  false, false, 0, false },
+		{ "t8132", &apple_dcp_hw_t8132_v27, DEF, V27, "27.2.0", false, true, 0x4f, true },
+		{ "t8132", &apple_dcp_hw_t8132_v27, DEF, V27, "27.0.0", false, true, 0, false },
+		{ "t8132", &apple_dcp_hw_t8132_v27, DEF, V27, "27.3.0", false, true, 0, false },
 		/* Unverified or refusing (T8112/J493) panels and externals stay off. */
-		{ "t8112", &apple_dcp_hw_t8112, DEF, V27, "27.2.0", false, false, 0 },
+		{ "t8112", &apple_dcp_hw_t8112, DEF, V27, "27.2.0", false, false, 0, false },
 		{ "t8132-ext", &apple_dcp_hw_t8132_dcpext_v27, DEF, V27, "27.2.0",
-		  false, false, 0 },
+		  false, false, 0, false },
 		{ "t6030-ext", &apple_dcp_hw_t6030_dcpext, DEF, V27, "27.2.0",
-		  false, false, 0 },
-		{ "t6031", &apple_dcp_hw_t6031, DEF, V27, "27.2.0", false, false, 0 },
+		  false, false, 0, false },
+		{ "t6031", &apple_dcp_hw_t6031, DEF, V27, "27.2.0", false, false, 0, false },
 		{ "t8122-ext", &apple_dcp_hw_t8122_dcpext, DEF, V27, "27.2.0",
-		  false, false, 0 },
+		  false, false, 0, false },
 		{ "t6050-ext", &apple_dcp_hw_t6050_dcpext, DEF, V27, "27.2.0",
-		  false, false, 0 },
+		  false, false, 0, false },
 #undef V27
 #undef DEF
 	};
@@ -1892,9 +1905,9 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 				    "%s row %u", rows[i].name, i);
 		KUNIT_EXPECT_EQ_MSG(test, iomfb_v27_opaque_x_id(dcp), rows[i].id,
 				    "%s row %u", rows[i].name, i);
-		/* XRGB is offered where the id is known; only 27.2 has one, verified. */
+		/* Only a verified table can enable XRGB on an alpha-only primary. */
 		KUNIT_EXPECT_EQ_MSG(test, iomfb_v27_opaque_x_offers_xrgb(dcp),
-				    rows[i].id != 0, "%s row %u", rows[i].name, i);
+				    rows[i].offers_xrgb, "%s row %u", rows[i].name, i);
 		/* An internal pipe without a panel identity sends nothing. */
 		if (!dcp->hw.external_processor) {
 			dcp->panel_identity = NULL;

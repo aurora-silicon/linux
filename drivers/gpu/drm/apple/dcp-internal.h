@@ -1116,15 +1116,15 @@ struct apple_dcp {
 	const struct dcp_method_entry *v27_methods;
 	/*
 	 * The primary plane offers only formats with alpha: the firmware blends
-	 * XRGB's X byte as alpha (H17G, and T8142/T6041 on firmware 27), unless
-	 * the opaque-X property is sent (iomfb_v27_opaque_x_id()).
+	 * XRGB's X byte as alpha (H17G, and T8142/T6041 on firmware 27),
+	 * unless the opaque-X property is sent and verified for the build
+	 * (iomfb_v27_opaque_x_offers_xrgb()).
 	 */
 	bool xrgb_alpha_only;
 	/*
-	 * This panel's firmware is known to blend XRGB's X byte as alpha: the
-	 * alpha-only primaries above, and panels verified to accept opaque-X
-	 * on firmware 27 (T6050 linux#4453, T8152, T8122 linux#7914, T6030,
-	 * T8132). Where the opaque-X property is sent on firmware 27.
+	 * This pipe's firmware is known to blend XRGB's X byte as alpha: the
+	 * alpha-only primaries above and the panels that keep offering XRGB
+	 * while requesting opaque X on firmware 27 (linux#4453, #7914, #8625).
 	 */
 	bool xrgb_x_alpha;
 	bool external;
