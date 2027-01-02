@@ -973,6 +973,12 @@ static int apple_dart_fw_invalidate(struct apple_dart_stream_map *stream_map,
 				    u64 lo, u64 hi);
 
 static int
+apple_dart_fw_invalidate_detached(struct apple_dart *dart, int sid,
+				  const u64 *live, const u64 *owned,
+				  const struct apple_dart_fw_root *fw,
+				  u64 lo, u64 hi);
+
+static int
 apple_dart_hw_unmap_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx);
 
 static void apple_dart_filter_unowned_sids(struct apple_dart_stream_map *stream)
@@ -1007,8 +1013,12 @@ apple_dart_hw_map_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx)
 		u64 *l1_tbl, *owned;
 		bool four;
 
-		if (dart->locked_ttbr[sid][idx])
+		spin_lock_irqsave(&dart->lock, flags);
+		if (dart->locked_ttbr[sid][idx]) {
+			spin_unlock_irqrestore(&dart->lock, flags);
 			continue;
+		}
+		spin_unlock_irqrestore(&dart->lock, flags);
 		four = dart->hw->tcr_4level &&
 		       (apple_dart_readl(dart, DART_TCR(dart, sid)) & dart->hw->tcr_4level);
 		/* The matched firmware handoff exports three-level tables only. */
@@ -1060,6 +1070,14 @@ apple_dart_hw_map_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx)
 		if (!idx)
 			tree = apple_dart_snapshot_fw_tree(dart, sid, l1_tbl);
 		spin_lock_irqsave(&dart->lock, flags);
+		if (dart->locked_ttbr[sid][idx]) {
+			spin_unlock_irqrestore(&dart->lock, flags);
+			apple_dart_free_fw_tree(dart, tree);
+			apple_dart_free_fw_root(dart, fw);
+			devm_kfree(dart->dev, owned);
+			devm_memunmap(dart->dev, l1_tbl);
+			continue;
+		}
 		dart->locked_owned[sid][idx] = owned;
 		dart->locked_ttbr[sid][idx] = l1_tbl;
 		dart->locked_fw[sid][idx] = fw;
@@ -1099,33 +1117,32 @@ apple_dart_hw_unmap_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx
 	int sid, ret = 0;
 
 	for_each_set_bit(sid, stream_map->sidmap, dart->num_streams) {
-		u64 *live = dart->locked_ttbr[sid][idx];
-		u64 *owned = dart->locked_owned[sid][idx];
 		struct apple_dart_fw_tree *tree = NULL;
 		struct apple_dart_fw_root *fw;
+		u64 *live, *owned;
 		unsigned long flags;
 		bool first = false;
 		int err = 0;
 
-		if (!live)
-			continue;
-		apple_dart_retire_root(live, owned, dart->pgsize / sizeof(*live));
-		if ((dart->fw_mirror || dart->fw_handoff) &&
-		    dart->version >= 0x0202 && !idx) {
-			struct apple_dart_stream_map stream = { .dart = dart };
-
-			__set_bit(sid, stream.sidmap);
-			err = apple_dart_fw_invalidate(&stream, 0, U64_MAX);
-			ret = ret ?: err;
-		}
+		/*
+		 * Retire Linux-owned root slots and clear all locked_* state
+		 * atomically under dart->lock so concurrent sync or teardown
+		 * paths never observe half-cleared pointers or double-free.
+		 */
 		spin_lock_irqsave(&dart->lock, flags);
-		if (err && !dart->locked_retire_err[sid]) {
-			dart->locked_retire_err[sid] = err;
-			first = true;
+		live = dart->locked_ttbr[sid][idx];
+		if (!live) {
+			spin_unlock_irqrestore(&dart->lock, flags);
+			continue;
 		}
+		owned = dart->locked_owned[sid][idx];
 		fw = dart->locked_fw[sid][idx];
+		if (owned)
+			apple_dart_retire_root(live, owned,
+					       dart->pgsize / sizeof(*live));
 		dart->locked_fw[sid][idx] = NULL;
 		dart->locked_ttbr[sid][idx] = NULL;
+		dart->locked_owned[sid][idx] = NULL;
 		dart->locked_phys[sid][idx] = 0;
 		dart->locked_cfg[sid] = NULL;
 		if (!idx) {
@@ -1135,6 +1152,22 @@ apple_dart_hw_unmap_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx
 			__clear_bit(sid, dart->locked_tcr_four);
 		}
 		spin_unlock_irqrestore(&dart->lock, flags);
+
+		if ((dart->fw_mirror || dart->fw_handoff) &&
+		    dart->version >= 0x0202 && !idx) {
+			err = apple_dart_fw_invalidate_detached(dart, sid, live,
+								owned, fw, 0,
+								U64_MAX);
+			ret = ret ?: err;
+			if (err) {
+				spin_lock_irqsave(&dart->lock, flags);
+				if (!dart->locked_retire_err[sid]) {
+					dart->locked_retire_err[sid] = err;
+					first = true;
+				}
+				spin_unlock_irqrestore(&dart->lock, flags);
+			}
+		}
 		/* Once per stream: the error is never cleared. */
 		if (first)
 			dev_warn(dart->dev,
@@ -1144,7 +1177,6 @@ apple_dart_hw_unmap_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx
 		apple_dart_free_fw_tree(dart, tree);
 		devm_memunmap(dart->dev, live);
 		devm_kfree(dart->dev, owned);
-		dart->locked_owned[sid][idx] = NULL;
 	}
 	return ret;
 }
@@ -1445,97 +1477,123 @@ static bool apple_dart_fw_slot_foreign(const u64 *live, const u64 *owned,
  * slots resolve to, so only invalidate the parts of [lo, hi] reached through
  * other root slots, by DVA range, on three-level and four-level streams alike.
  */
-static int apple_dart_fw_invalidate(struct apple_dart_stream_map *stream_map,
-				    u64 lo, u64 hi)
+static int apple_dart_fw_invalidate_sid(struct apple_dart *dart, int sid,
+					const u64 *live, const u64 *owned,
+					const struct apple_dart_fw_root *fw,
+					u64 lo, u64 hi, bool detached)
 {
 	const u32 op = DART_T8110_TLB_CMD_OP_FLUSH_SID;
-	struct apple_dart *dart = stream_map->dart;
 	struct apple_dart_stream_map stream = { .dart = dart };
 	size_t entries = dart->pgsize / sizeof(u64);
 	u32 table_bits = ilog2(entries);
 	DECLARE_BITMAP(fw_slots, DART_MAX_ROOT_ENTRIES);
+	u64 base, span, start_dva, end_dva;
 	size_t first, last, i, end;
 	unsigned long flags;
-	int sid, ret = 0;
+	bool four_level;
+	u32 slot_shift;
+	int ret = 0;
 
-#if IS_ENABLED(CONFIG_APPLE_DART_KUNIT_TEST)
-	KUNIT_STATIC_STUB_REDIRECT(apple_dart_fw_invalidate, stream_map, lo, hi);
-#endif
 	if (entries > DART_MAX_ROOT_ENTRIES)
 		return 0;
 
-	for_each_set_bit(sid, stream_map->sidmap, dart->num_streams) {
-		const struct apple_dart_fw_root *fw;
-		const u64 *live, *owned;
-		u64 base, span, start_dva, end_dva;
-		bool four_level;
-		u32 slot_shift;
+	__set_bit(sid, stream.sidmap);
+	four_level = apple_dart_readl(dart, DART_TCR(dart, sid)) &
+		     dart->hw->tcr_4level;
+	if (four_level) {
+		/*
+		 * A four-level stream walks the whole DVA: its root slots
+		 * cover the input address space from zero.
+		 */
+		slot_shift = ilog2(dart->pgsize) + 2 * table_bits;
+		span = BIT_ULL(min(slot_shift + table_bits, dart->ias));
+		base = 0;
+	} else {
+		/*
+		 * A three-level stream walks the low bits of the DVA; the
+		 * TLB is tagged with the whole DVA, inside the window of
+		 * the stream's domain.
+		 */
+		slot_shift = ilog2(dart->pgsize) + table_bits;
+		span = BIT_ULL(slot_shift + table_bits);
+		base = READ_ONCE(dart->locked_window[sid]) & ~(span - 1);
+	}
+	if (hi < base || lo > base + span - 1)
+		return 0;
+	start_dva = max(lo, base);
+	end_dva = min(hi, base + span - 1);
+	first = (start_dva - base) >> slot_shift;
+	last = (end_dva - base) >> slot_shift;
 
-		__set_bit(sid, stream.sidmap);
-		four_level = apple_dart_readl(dart, DART_TCR(dart, sid)) &
-			     dart->hw->tcr_4level;
-		if (four_level) {
-			/*
-			 * A four-level stream walks the whole DVA: its root slots
-			 * cover the input address space from zero.
-			 */
-			slot_shift = ilog2(dart->pgsize) + 2 * table_bits;
-			span = BIT_ULL(min(slot_shift + table_bits, dart->ias));
-			base = 0;
-		} else {
-			/*
-			 * A three-level stream walks the low bits of the DVA; the
-			 * TLB is tagged with the whole DVA, inside the window of
-			 * the stream's domain.
-			 */
-			slot_shift = ilog2(dart->pgsize) + table_bits;
-			span = BIT_ULL(slot_shift + table_bits);
-			base = READ_ONCE(dart->locked_window[sid]) & ~(span - 1);
-		}
-		if (hi < base || lo > base + span - 1)
-			goto next;
-		start_dva = max(lo, base);
-		end_dva = min(hi, base + span - 1);
-		first = (start_dva - base) >> slot_shift;
-		last = (end_dva - base) >> slot_shift;
-
-		/* Nothing of Linux reaches the hardware without the root. */
-		bitmap_zero(fw_slots, entries);
+	/* Nothing of Linux reaches the hardware without the root. */
+	bitmap_zero(fw_slots, entries);
+	if (!detached) {
 		spin_lock_irqsave(&dart->lock, flags);
 		live = dart->locked_ttbr[sid][0];
 		owned = dart->locked_owned[sid][0];
 		fw = dart->locked_fw[sid][0];
-		/*
-		 * Four-level roots are not snapshotted, and with the reserved-table
-		 * handoff firmware may replace its slots' descendants: there every
-		 * valid slot Linux did not publish is firmware's.
-		 */
-		for (i = first; live && i <= last; i++)
-			if (four_level || dart->fw_handoff ?
-			    apple_dart_fw_slot_foreign(live, owned, i) :
-			    apple_dart_fw_slot_owned(fw, live, i))
-				__set_bit(i, fw_slots);
+	}
+	/*
+	 * Four-level roots are not snapshotted, and with the reserved-table
+	 * handoff firmware may replace its slots' descendants: there every
+	 * valid slot Linux did not publish is firmware's.
+	 */
+	for (i = first; live && i <= last; i++)
+		if (four_level || dart->fw_handoff ?
+		    apple_dart_fw_slot_foreign(live, owned, i) :
+		    apple_dart_fw_slot_owned(fw, live, i))
+			__set_bit(i, fw_slots);
+	if (!detached)
 		spin_unlock_irqrestore(&dart->lock, flags);
-		if (!live)
-			goto next;
+	if (!live)
+		return 0;
 
-		for (i = find_next_zero_bit(fw_slots, last + 1, first); i <= last;
-		     i = find_next_zero_bit(fw_slots, last + 1, end + 1)) {
-			u64 start, stop;
+	for (i = find_next_zero_bit(fw_slots, last + 1, first); i <= last;
+	     i = find_next_zero_bit(fw_slots, last + 1, end + 1)) {
+		u64 start, stop;
 
-			end = find_next_bit(fw_slots, last + 1, i) - 1;
-			start = max(start_dva, base + ((u64)i << slot_shift));
-			stop = min(end_dva, base + ((u64)(end + 1) << slot_shift) - 1);
-			ret = dart->hw->gen3 ?
-			      apple_dart_gen3_hw_tlb_command_range(&stream, true,
-								   start, stop) :
-			      apple_dart_t8110_hw_tlb_command_range(&stream, op, true,
-								    start, stop);
-			if (ret)
-				break;
-		}
-next:
-		__clear_bit(sid, stream.sidmap);
+		end = find_next_bit(fw_slots, last + 1, i) - 1;
+		start = max(start_dva, base + ((u64)i << slot_shift));
+		stop = min(end_dva, base + ((u64)(end + 1) << slot_shift) - 1);
+		ret = dart->hw->gen3 ?
+		      apple_dart_gen3_hw_tlb_command_range(&stream, true,
+							   start, stop) :
+		      apple_dart_t8110_hw_tlb_command_range(&stream, op, true,
+							    start, stop);
+		if (ret)
+			break;
+	}
+	return ret;
+}
+
+static int
+apple_dart_fw_invalidate_detached(struct apple_dart *dart, int sid,
+				  const u64 *live, const u64 *owned,
+				  const struct apple_dart_fw_root *fw,
+				  u64 lo, u64 hi)
+{
+#if IS_ENABLED(CONFIG_APPLE_DART_KUNIT_TEST)
+	struct apple_dart_stream_map stream = { .dart = dart };
+
+	__set_bit(sid, stream.sidmap);
+	KUNIT_STATIC_STUB_REDIRECT(apple_dart_fw_invalidate, &stream, lo, hi);
+#endif
+	return apple_dart_fw_invalidate_sid(dart, sid, live, owned, fw, lo, hi,
+					    true);
+}
+
+static int apple_dart_fw_invalidate(struct apple_dart_stream_map *stream_map,
+				    u64 lo, u64 hi)
+{
+	struct apple_dart *dart = stream_map->dart;
+	int sid, ret;
+
+#if IS_ENABLED(CONFIG_APPLE_DART_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_dart_fw_invalidate, stream_map, lo, hi);
+#endif
+	for_each_set_bit(sid, stream_map->sidmap, dart->num_streams) {
+		ret = apple_dart_fw_invalidate_sid(dart, sid, NULL, NULL, NULL,
+						   lo, hi, false);
 		if (ret)
 			return ret;
 	}
@@ -3718,13 +3776,19 @@ static bool apple_dart_locked_ttbr_unmapped(struct apple_dart_stream_map *stream
 					    u8 idx)
 {
 	struct apple_dart *dart = stream->dart;
+	unsigned long flags;
+	bool unmapped = false;
 	int sid;
 
+	spin_lock_irqsave(&dart->lock, flags);
 	for_each_set_bit(sid, stream->sidmap, dart->num_streams) {
-		if (!dart->locked_ttbr[sid][idx])
-			return true;
+		if (!dart->locked_ttbr[sid][idx]) {
+			unmapped = true;
+			break;
+		}
 	}
-	return false;
+	spin_unlock_irqrestore(&dart->lock, flags);
+	return unmapped;
 }
 
 static void apple_dart_unmap_finalize_ttbrs(struct apple_dart_domain *dart_domain,
