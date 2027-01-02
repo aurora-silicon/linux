@@ -20,6 +20,7 @@
 #include <linux/spmi.h>
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
+#include <linux/usb/typec.h>
 
 #include "tps6598x.h"
 
@@ -43,6 +44,12 @@ struct sn201202x_test {
 	unsigned int sleeps;
 	int sleep_error;
 	int wakeup_error;
+	int read_error;
+	int cmd_error;
+	u8 ldcm_status[SN201202X_LDCM_STATUS_LEN];
+	u8 last_data1;
+	u8 last_ldcm_arg;
+	unsigned int ldcm_cmds;
 	/* MODE reads as zeros: the controller is not in a mode the driver knows */
 	bool bad_mode;
 	unsigned int wakeups;
@@ -104,6 +111,8 @@ static int sn201202x_test_read_cmd(struct spmi_controller *ctrl, u8 opcode, u8 s
 	struct sn201202x_test *t = spmi_controller_get_drvdata(ctrl);
 
 	memset(buf, 0, len);
+	if (t->read_error)
+		return t->read_error;
 	if (t->asleep)
 		return 0;
 	if (opcode == SPMI_CMD_READ && addr == 0)
@@ -113,6 +122,9 @@ static int sn201202x_test_read_cmd(struct spmi_controller *ctrl, u8 opcode, u8 s
 	else if (opcode == SPMI_CMD_EXT_READ && addr == 0x20 &&
 		 t->selected == TPS_REG_MODE && !t->bad_mode)
 		memcpy(buf, "APP ", min(len, 4));
+	else if (opcode == SPMI_CMD_EXT_READ && addr == 0x20 &&
+		 t->selected == 0x74)
+		memcpy(buf, t->ldcm_status, min(len, sizeof(t->ldcm_status)));
 	else if (opcode == SPMI_CMD_EXT_READ && addr == 0x20 && t->events) {
 		if (t->selected == SN201202X_TEST_INT_EVENT1)
 			memcpy(buf, &t->event, min(len, sizeof(t->event)));
@@ -134,12 +146,21 @@ static int sn201202x_test_write_cmd(struct spmi_controller *ctrl, u8 opcode, u8 
 
 	if (opcode == SPMI_CMD_ZERO_WRITE && !t->asleep)
 		t->selected = buf[0];
-	if (opcode == SPMI_CMD_EXT_WRITE && addr == 0xa0 && t->events && !t->asleep &&
-	    len == sizeof(u64)) {
-		if (t->selected == SN201202X_TEST_INT_MASK1)
-			memcpy(&t->mask, buf, len);
-		else if (t->selected == SN201202X_TEST_INT_CLEAR1)
-			t->event &= ~get_unaligned((const __le64 *)buf);
+	else if (opcode == SPMI_CMD_EXT_WRITE && addr == 0xa0 && !t->asleep) {
+		if (t->events && len == sizeof(u64)) {
+			if (t->selected == SN201202X_TEST_INT_MASK1)
+				memcpy(&t->mask, buf, len);
+			else if (t->selected == SN201202X_TEST_INT_CLEAR1)
+				t->event &= ~get_unaligned((const __le64 *)buf);
+		}
+		if (t->selected == 0x09 && len >= 1)
+			t->last_data1 = buf[0];
+		else if (t->selected == 0x08 && len >= 4 && !memcmp(buf, "LDCM", 4)) {
+			t->ldcm_cmds++;
+			t->last_ldcm_arg = t->last_data1;
+			if (t->cmd_error)
+				return t->cmd_error;
+		}
 	}
 
 	return 0;
@@ -933,6 +954,7 @@ static void sn201202x_sleep_mask_wet_reset_test(struct kunit *test)
 	tps->contaminant_ops = &ops;
 	tps->contaminant = TYPEC_CONTAMINANT_LIQUID;
 	t->sn.ldcm_mitigated = true;
+	t->sn.ldcm_mitigation_known = true;
 	t->sn.cd.sleep_plug = false;
 
 	/* Wet and mitigated: it may sleep */
@@ -944,6 +966,45 @@ static void sn201202x_sleep_mask_wet_reset_test(struct kunit *test)
 	t->event = cpu_to_le64(BIT_ULL(63));
 	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
 	KUNIT_EXPECT_TRUE(test, t->sn.cd.pm.setup_pending);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 1);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+	tps->contaminant_ops = NULL;
+}
+
+static void sn201202x_test_refresh_remove_fail(struct tps6598x *tps)
+{
+	if (sn201202x_ldcm_set_mitigation(tps, false))
+		tps->contaminant = TYPEC_CONTAMINANT_UNKNOWN;
+	else
+		tps->contaminant = TYPEC_CONTAMINANT_NONE;
+}
+
+/*
+ * A wet, mitigated port whose mitigation-removal command fails during sleep
+ * entry keeps ldcm_mitigated true with ldcm_mitigation_known false and
+ * contaminant unknown: suspend must raise a wakeup rather than sleep.
+ */
+static void sn201202x_sleep_mask_wet_unknown_mitigation_test(struct kunit *test)
+{
+	static const struct tipd_contaminant_ops ops = {
+		.refresh = sn201202x_test_refresh_remove_fail,
+	};
+	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+	struct tps6598x *tps = &t->sn.cd.tps;
+
+	tps->contaminant_ops = &ops;
+	tps->contaminant = TYPEC_CONTAMINANT_LIQUID;
+	t->sn.ldcm_requested = true;
+	t->sn.ldcm_mitigated = true;
+	t->sn.ldcm_mitigation_known = true;
+	t->sn.cd.sleep_plug = false;
+	t->cmd_refused = true;
+	t->event = cpu_to_le64(SN201202X_INT_LDCM_UPDATE);
+
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, tps->contaminant, TYPEC_CONTAMINANT_UNKNOWN);
+	KUNIT_EXPECT_TRUE(test, t->sn.ldcm_mitigated);
+	KUNIT_EXPECT_FALSE(test, t->sn.ldcm_mitigation_known);
 	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 1);
 	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
 	tps->contaminant_ops = NULL;
@@ -2141,6 +2202,167 @@ static void sn201202x_ldcm_read_failure_with_result_test(struct kunit *test)
 	sn201202x_ldcm_test_actions(test, &t, actions, ARRAY_SIZE(actions));
 }
 
+static void sn201202x_test_noop_work(struct work_struct *work)
+{
+}
+
+static void sn201202x_test_stop_prepare(void *data)
+{
+	struct sn201202x *sn = data;
+
+	scoped_guard(mutex, &sn->cd.tps.lock)
+		cd321x_pm_remove(&sn->cd.pm);
+	cancel_delayed_work_sync(&sn->ldcm_work);
+	cancel_delayed_work_sync(&sn->cd.resume_work);
+	cancel_delayed_work_sync(&sn->cd.update_work);
+	cancel_delayed_work_sync(&sn->cd.rearm_work);
+	if (sn->cd.tps.port)
+		typec_unregister_port(sn->cd.tps.port);
+}
+
+static struct sn201202x_test *sn201202x_test_prepare_port(struct kunit *test)
+{
+	struct typec_capability cap = {
+		.type = TYPEC_PORT_DRP,
+		.data = TYPEC_PORT_DRD,
+	};
+	struct sn201202x_test *t = __sn201202x_test_port(test, false);
+	struct tps6598x *tps = &t->sn.cd.tps;
+
+	INIT_DELAYED_WORK(&t->sn.ldcm_work, sn201202x_test_noop_work);
+	INIT_DELAYED_WORK(&t->sn.cd.resume_work, sn201202x_test_noop_work);
+	INIT_DELAYED_WORK(&t->sn.cd.update_work, sn201202x_test_noop_work);
+	INIT_DELAYED_WORK(&t->sn.cd.rearm_work, sn201202x_test_noop_work);
+	tps->port = typec_register_port(t->dev, &cap);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tps->port);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, sn201202x_test_stop_prepare, &t->sn),
+			0);
+	tps->contaminant_ops = &sn201202x_contaminant_ops;
+	return t;
+}
+
+/*
+ * A wet port whose controller may have reset (setup_pending set before setup
+ * could observe INT_MASK1) must not trust stale ldcm_mitigated in prepare().
+ */
+static void sn201202x_prepare_wet_setup_pending_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_prepare_port(test);
+	struct tps6598x *tps = &t->sn.cd.tps;
+
+	tps->contaminant = TYPEC_CONTAMINANT_LIQUID;
+	t->sn.ldcm_mitigated = true;
+	t->sn.ldcm_mitigation_known = true;
+	t->read_error = -EIO;
+
+	/* With setup_pending set, prepare() must refuse sleep when reads fail. */
+	t->sn.cd.pm.phase = CD321X_PM_RUNNING;
+	t->sn.cd.pm.setup_pending = true;
+	KUNIT_EXPECT_EQ(test, sn201202x_prepare(t->dev), -EIO);
+	KUNIT_EXPECT_FALSE(test, t->sn.ldcm_mitigated);
+	KUNIT_EXPECT_FALSE(test, t->sn.ldcm_mitigation_known);
+
+	/* Positive control: without setup_pending, acknowledged mitigation suffices. */
+	t->sn.cd.pm.phase = CD321X_PM_RUNNING;
+	t->sn.cd.pm.setup_pending = false;
+	t->sn.ldcm_mitigated = true;
+	t->sn.ldcm_mitigation_known = true;
+	KUNIT_EXPECT_EQ(test, sn201202x_prepare(t->dev), 0);
+	KUNIT_EXPECT_TRUE(test, t->sn.ldcm_mitigated);
+}
+
+/*
+ * After a failed mitigation removal, ldcm_mitigated stays true while
+ * ldcm_mitigation_known turns false. If a measurement is running on sleep
+ * entry, prepare() must still re-send mitigation instead of trusting
+ * ldcm_mitigated alone.
+ */
+static void sn201202x_prepare_unknown_mitigation_measuring_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_prepare_port(test);
+	struct tps6598x *tps = &t->sn.cd.tps;
+
+	tps->contaminant = TYPEC_CONTAMINANT_UNKNOWN;
+	t->sn.ldcm_mitigated = true;
+	t->sn.ldcm_mitigation_known = false;
+	t->sn.cd.pm.phase = CD321X_PM_RUNNING;
+	t->sn.cd.pm.setup_pending = false;
+	/* LDCM_STATE != IDLE -> measurement in progress (-EINPROGRESS). */
+	t->ldcm_status[1] = 0x02;
+
+	KUNIT_EXPECT_EQ(test, sn201202x_prepare(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, t->ldcm_cmds, 1U);
+	KUNIT_EXPECT_EQ(test, t->last_ldcm_arg, (u8)BIT(6));
+	KUNIT_EXPECT_TRUE(test, t->sn.ldcm_mitigation_known);
+	KUNIT_EXPECT_TRUE(test, t->sn.ldcm_mitigated);
+
+	/* If re-mitigation fails, stale ldcm_mitigated must not allow sleep. */
+	t->sn.cd.pm.phase = CD321X_PM_RUNNING;
+	t->sn.ldcm_mitigated = true;
+	t->sn.ldcm_mitigation_known = false;
+	t->cmd_error = -EIO;
+	KUNIT_EXPECT_EQ(test, sn201202x_prepare(t->dev), -EIO);
+	KUNIT_EXPECT_EQ(test, t->ldcm_cmds, 2U);
+	KUNIT_EXPECT_FALSE(test, t->sn.ldcm_mitigation_known);
+}
+
+/* A dry port with setup pending sleeps without refusal or extra LDCM commands. */
+static void sn201202x_prepare_dry_setup_pending_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_prepare_port(test);
+	struct tps6598x *tps = &t->sn.cd.tps;
+
+	tps->contaminant = TYPEC_CONTAMINANT_NONE;
+	t->sn.ldcm_mitigated = false;
+	t->sn.ldcm_mitigation_known = true;
+	t->sn.cd.pm.phase = CD321X_PM_RUNNING;
+	t->sn.cd.pm.setup_pending = true;
+	/* LDCM_STATE == IDLE, DETECTED == 0 -> dry. */
+	t->ldcm_status[0] = 0;
+	t->ldcm_status[1] = 0;
+
+	KUNIT_EXPECT_EQ(test, sn201202x_prepare(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, t->ldcm_cmds, 0U);
+	KUNIT_EXPECT_EQ(test, tps->contaminant, TYPEC_CONTAMINANT_NONE);
+}
+
+/*
+ * macOS sleep entry skips reading the detector, so it must not trust cached
+ * mitigation while setup is pending or after an unconfirmed LDCM command.
+ */
+static void sn201202x_macos_dry_test(struct kunit *test)
+{
+	struct sn201202x *sn = kunit_kzalloc(test, sizeof(*sn), GFP_KERNEL);
+	struct tps6598x *tps;
+
+	KUNIT_ASSERT_NOT_NULL(test, sn);
+	tps = &sn->cd.tps;
+	mutex_init(&tps->lock);
+	tps->contaminant_ops = &sn201202x_contaminant_ops;
+	tps->contaminant = TYPEC_CONTAMINANT_LIQUID;
+	sn->ldcm_mitigated = true;
+	sn->ldcm_mitigation_known = true;
+
+	/* Confirmed mitigation with no pending setup may take macOS entry. */
+	KUNIT_EXPECT_TRUE(test, sn201202x_macos_dry(sn));
+
+	/* Pending setup: controller may have reset and dropped mitigation. */
+	sn->cd.pm.setup_pending = true;
+	KUNIT_EXPECT_FALSE(test, sn201202x_macos_dry(sn));
+
+	/* Unconfirmed mitigation (e.g. failed LDCM removal): must not trust. */
+	sn->cd.pm.setup_pending = false;
+	sn->ldcm_mitigation_known = false;
+	KUNIT_EXPECT_FALSE(test, sn201202x_macos_dry(sn));
+
+	/* Dry port still takes macOS entry even while setup is pending. */
+	tps->contaminant = TYPEC_CONTAMINANT_NONE;
+	sn->ldcm_mitigated = false;
+	sn->cd.pm.setup_pending = true;
+	KUNIT_EXPECT_TRUE(test, sn201202x_macos_dry(sn));
+}
+
 /*
  * A dry port, maybe with a dock or a display on it, is not mitigated for a
  * failed read: only for SN201202X_LDCM_READ_TRIES failures in a row.
@@ -2453,6 +2675,10 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_ldcm_dry_read_failure_retried_test),
 	KUNIT_CASE(sn201202x_ldcm_read_failure_not_dry_test),
 	KUNIT_CASE(sn201202x_ldcm_stop_requeue_test),
+	KUNIT_CASE(sn201202x_prepare_wet_setup_pending_test),
+	KUNIT_CASE(sn201202x_prepare_unknown_mitigation_measuring_test),
+	KUNIT_CASE(sn201202x_prepare_dry_setup_pending_test),
+	KUNIT_CASE(sn201202x_macos_dry_test),
 	KUNIT_CASE(sn201202x_idle_sleep_test),
 	KUNIT_CASE(sn201202x_atomic_access_test),
 	KUNIT_CASE(sn201202x_idle_sleep_retry_test),
@@ -2476,6 +2702,7 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_mask_reset_test),
 	KUNIT_CASE(sn201202x_sleep_mask_entry_reset_test),
 	KUNIT_CASE(sn201202x_sleep_mask_wet_reset_test),
+	KUNIT_CASE(sn201202x_sleep_mask_wet_unknown_mitigation_test),
 	KUNIT_CASE(sn201202x_sleep_mask_failure_test),
 	KUNIT_CASE(sn201202x_sleep_mask_not_armed_test),
 	KUNIT_CASE(sn201202x_select_irq_test),
