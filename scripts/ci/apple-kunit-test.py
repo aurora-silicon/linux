@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,6 @@ drivers/fpga/tests/.kunitconfig
 drivers/gpu/drm/amd/display/amdgpu_dm/tests/.kunitconfig
 drivers/gpu/drm/i915/.kunitconfig
 drivers/gpu/drm/scheduler/.kunitconfig
-drivers/gpu/drm/tests/.kunitconfig
 drivers/gpu/drm/ttm/tests/.kunitconfig
 drivers/gpu/drm/vc4/tests/.kunitconfig
 drivers/gpu/drm/vkms/tests/.kunitconfig
@@ -93,14 +93,40 @@ def options(path):
     return {line for line in (ROOT / path).read_text().splitlines() if line and not line.startswith('#')}
 
 
+def kunit_makefile_sources():
+    """Map CONFIG_* test symbols to the tracked .c/.rs files their Makefiles build."""
+    sources = {}
+    makefiles = subprocess.run(['git', 'ls-files', '*Makefile'], cwd=ROOT, check=True,
+                               capture_output=True, text=True).stdout.splitlines()
+    for mk in makefiles:
+        directory = str(Path(mk).parent)
+        text = (ROOT / mk).read_text(errors='replace').replace('\\\n', ' ')
+        for m in re.finditer(r'obj-\$\((CONFIG_[A-Z0-9_]+)\)\s*\+=\s*([^\n#]+)', text):
+            sym, objs = m.group(1), m.group(2).split()
+            for obj in objs:
+                if not obj.endswith('.o'):
+                    continue
+                stem = obj[:-2]
+                for ext in ('.c', '.rs'):
+                    cand = f'{directory}/{stem}{ext}' if directory != '.' else f'{stem}{ext}'
+                    if (ROOT / cand).is_file():
+                        sources.setdefault(sym, set()).add(cand)
+    return sources
+
+
 class Suites(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.suites = {s[0]: s[1] for s in load().SUITES}
-        cls.names = [s[0] for s in load().SUITES]
+        cls.mod = load()
+        cls.suites = {s[0]: s[1] for s in cls.mod.SUITES}
+        cls.names = [s[0] for s in cls.mod.SUITES]
+        cls.all_files = subprocess.run(['git', 'ls-files'], cwd=ROOT, check=True,
+                                       capture_output=True, text=True).stdout.splitlines()
         cls.tree = subprocess.run(['git', 'ls-files', '*kunitconfig*', '*kunit.config'], cwd=ROOT, check=True,
                                   capture_output=True, text=True).stdout.splitlines()
         cls.listed = [*UPSTREAM, *IN_SUITE, *BY_HAND]
+        cls.wf_re = cls.mod.workflow_pr_paths_re(ROOT / cls.mod.SELF[0])
+        cls.mk_sources = kunit_makefile_sources()
 
     def test_every_config_is_run_or_listed(self):
         self.assertTrue(self.tree)
@@ -123,6 +149,83 @@ class Suites(unittest.TestCase):
         for path, suite in IN_SUITE.items():
             with self.subTest(path):
                 self.assertEqual(options(path) - options(self.suites[suite]), set())
+
+    def test_workflow_triggers_every_suite_file(self):
+        self.assertEqual(self.mod.untriggered(), [],
+                         'every suite file and kunitconfig must match apple-build-kunit.yml pull_request paths')
+
+    def test_every_suite_has_a_selection(self):
+        missing = []
+        for name, cfg, _, pats, _ in self.mod.SUITES:
+            if not pats:
+                missing.append(f'{name}: empty paths')
+                continue
+            matched = [f for f in self.all_files if self.mod.match(f, pats)]
+            if not matched:
+                missing.append(f'{name}: no tracked file matches {pats}')
+            names_for_cfg, _ = self.mod.plan([cfg])
+            if name not in names_for_cfg:
+                missing.append(f'{name}: kunitconfig {cfg} selects {names_for_cfg}')
+        self.assertEqual(missing, [], 'every suite in SUITES must have a working path selection')
+
+    def test_in_suite_configs_select_their_suite(self):
+        missing = []
+        for cfg, suite in IN_SUITE.items():
+            names, _ = self.mod.plan([cfg])
+            if suite not in names:
+                missing.append(f'{cfg}: plan selected {names}, expected {suite}')
+            if not self.wf_re.fullmatch(cfg):
+                missing.append(f'{cfg}: not matched by apple-build-kunit.yml pull_request paths')
+        self.assertEqual(missing, [])
+
+    def test_suite_kunit_tests_are_selected(self):
+        """Every KUnit test source built by a suite's kunitconfig must trigger CI and select that suite."""
+        missing = []
+        for name, cfg, _, _, extra in self.mod.SUITES:
+            globs = [a for a in extra if not a.startswith('--')]
+            for line in options(cfg):
+                m = re.match(r'^(CONFIG_[A-Z0-9_]+)=(?:y|m)$', line)
+                if not m:
+                    continue
+                sym = m.group(1)
+                if sym == 'CONFIG_KUNIT' or ('KUNIT' not in sym and 'TEST' not in sym):
+                    continue
+                for src in sorted(self.mk_sources.get(sym, ())):
+                    stem = Path(src).stem
+                    if globs and not any(
+                        self.mod.match(stem, [g]) or
+                        self.mod.match(stem.replace('_', '-'), [g.replace('_', '-')])
+                        for g in globs
+                    ):
+                        continue
+                    names, _ = self.mod.plan([src])
+                    if name not in names:
+                        missing.append(f'{src} ({sym} in {name}): plan selected {names}')
+                    if not self.wf_re.fullmatch(src):
+                        missing.append(f'{src} ({sym} in {name}): not matched by apple-build-kunit.yml')
+        self.assertEqual(missing, [], 'KUnit test files enabled by a suite must have workflow + planner selection')
+
+    def test_drm_shmem_and_sdhci_gli_selections(self):
+        for f in ('drivers/gpu/drm/drm_gem_shmem_helper.c',
+                  'drivers/gpu/drm/tests/drm_gem_shmem_test.c',
+                  'drivers/gpu/drm/tests/.kunitconfig'):
+            names, _ = self.mod.plan([f])
+            self.assertIn('drm-shmem', names, f)
+            self.assertIsNotNone(self.wf_re.fullmatch(f), f)
+        self.assertIn('--build_dir=.kunit-16k', self.mod.BY_NAME['drm-shmem'][4])
+        self.assertIn('--kconfig_add=CONFIG_ARM64_16K_PAGES=y', self.mod.BY_NAME['drm-shmem'][4])
+        self.assertIn('--qemu_args=-m 512', self.mod.BY_NAME['drm-shmem'][4])
+        self.assertIn('drm_gem_shmem*', self.mod.BY_NAME['drm-shmem'][4])
+
+        for f in ('drivers/mmc/host/sdhci-pci-gli.c',
+                  'drivers/mmc/host/sdhci-pci-gli-tune-test.c'):
+            names, _ = self.mod.plan([f])
+            self.assertIn('core', names, f)
+            self.assertIsNotNone(self.wf_re.fullmatch(f), f)
+
+        names, _ = self.mod.plan(['drivers/gpu/drm/drm_edid.c'])
+        self.assertNotIn('drm-shmem', names)
+        self.assertIsNone(self.wf_re.fullmatch('drivers/gpu/drm/drm_edid.c'))
 
 
 class ResultCheck(unittest.TestCase):
