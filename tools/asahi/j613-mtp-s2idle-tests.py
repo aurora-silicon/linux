@@ -7,6 +7,7 @@ import subprocess,sys,tempfile
 # python3 -I, as run-host-tests.py runs it, leaves this directory off sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from apple_dart_source import dart_source  # noqa: E402
+from sleep_test_utils import function  # noqa: E402
 R=Path(__file__).resolve().parents[2]
 def fn(s,n,restype='int'):
  normalized=s.replace('static int __maybe_unused ', 'static int ').replace('static __maybe_unused int ', 'static int ');a=normalized.index('static '+restype+' '+n+'(');b=normalized.index('\n}',a)+2;return normalized[a:b]
@@ -30,21 +31,33 @@ pre=r'''
 static int pm_suspend_target_state=1;
 struct device {void *data,*of_node;bool awake;};
 struct hw {unsigned tcr_bypass;};
-struct apple_dart {bool live_mtp,live_mtp_sleep,sleep_passthrough_failed,pmp_sleep_managed,pmp_wake_gated,cio_sleep,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip,display_unpowered,locked,restore_pending,restore_resume_pending,hib_live_restored;struct hw *hw;unsigned tcr;};
+struct apple_dart {
+ bool live_mtp,live_mtp_sleep,sleep_passthrough_failed,pmp_sleep_managed,pmp_wake_gated;
+ bool cio_sleep,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip,display_unpowered;
+ bool locked,restore_pending,restore_resume_pending,hib_live_restored;
+ struct hw *hw;
+ unsigned tcr;
+ bool host_resumes,commands_gated,host_irq_disabled,managed_sids,sleep_record,cio_active;
+ bool isp_host,isp_sleep,isp_sleep_lost,restore_on_power_up;
+ struct { unsigned count; } sleep_restore;
+ int irq;
+};
 struct apple_rtkit_helper {bool adopted;void *rtk;unsigned char *asc_base;};
 static void *dev_get_drvdata(struct device *d){return d->data;}
 static unsigned apple_dart_readl(struct apple_dart *d,unsigned sid){assert(sid==1);return d->tcr;}
 static void device_set_awake_path(struct device *d){d->awake=true;}
 static unsigned forced_suspend,forced_resume;
-static int pm_runtime_force_suspend(struct device *d){forced_suspend++;return 7;}
-static int pm_runtime_force_resume(struct device *d){forced_resume++;return 8;}
+static bool port_test;
+static int pm_runtime_force_suspend(struct device *d){forced_suspend++;return port_test ? 0 : 7;}
+static int pm_runtime_force_resume(struct device *d){forced_resume++;return port_test ? 0 : 8;}
 static unsigned readl(void *p){return *(unsigned *)p;}
 /* Managed suspend also selects noirq before the firmware flag is set. */
 #define IS_ENABLED(x) 0
-static bool via_fw, managed;
+static bool via_fw, managed, refused, lowered;
 static bool apple_sleep_managed_device_pm(void){return managed;}
 static bool pm_suspend_via_firmware(void){return via_fw;}
-static bool pm_resume_via_firmware(void){return via_fw;}
+static bool pm_resume_via_firmware(void){return via_fw && !refused;}
+static bool apple_sleep_s2idle_apcie_lowered(void){return lowered;}
 #define CONFIG_HIBERNATION 1
 #define pm_sleep_ptr(fn) (fn)
 #define RUNTIME_PM_OPS(...)
@@ -61,17 +74,33 @@ static void apple_dart_display_irq_disable(struct apple_dart *d){assert(d);displ
 static int pm_runtime_resume_and_get(struct device *d){assert(0);return 0;}
 static void apple_dart_reimport_locked(struct apple_dart *d){assert(0);}
 static void pm_runtime_put(struct device *d){assert(0);}
-static unsigned noirq_resume;
-static int apple_dart_resume_noirq(struct device *d){noirq_resume++;return 9;}
+#define __free(x)
+#define of_parse_phandle(...) ((struct device_node *)0)
+#define pm_runtime_status_suspended(d) false
+#define apple_sleep_domain_is_down(pd) false
+#define apple_sleep_refusal_cycled(pd) ((void)(pd), false)
+#define apple_dart_dapf_replay(d,force) ((void)0)
+static unsigned restores, masked;
+static bool fail_restore;
+static void disable_irq_nosync(int irq){assert(irq==1 && !masked);masked++;}
+static void enable_irq(int irq){assert(irq==1 && masked);masked--;}
+static int apple_dart_resume(struct device *d){
+ struct apple_dart *a=dev_get_drvdata(d);
+ assert(!a->commands_gated && masked);
+ restores++;
+ return fail_restore ? -EIO : 0;
+}
 static int apple_sleep_pmp_wake_error(void){assert(!"PMP wake path");return 0;}
 static int apple_rtkit_helper_ap_idle(struct apple_rtkit_helper *h){assert(!"firmware-driven path in s2idle");return 0;}
 /* Its AP-on notice is a no-op without an earlier idle notice. */
 static void apple_rtkit_helper_ap_on(struct apple_rtkit_helper *h){assert(h);}
 '''
 body=fn(s,'apple_dart_managed_device_pm','bool')+fn(s,'apple_dart_pm_noirq_sleep','bool')
+body+=function(s,'apple_dart_resume_in_noirq')
 body+=fn(s,'apple_dart_system_suspend')+fn(s,'apple_dart_system_resume')+fn(h,'apple_rtkit_helper_suspend')+fn(h,'apple_rtkit_helper_resume')
 for forbidden in ['writel','hw_reset','invalidate_tlb','apple_rtkit_wake','apple_rtkit_boot','apple_rtkit_quiesce']:
  assert forbidden not in body,forbidden
+body+=fn(s,'apple_dart_resume_noirq')+function(s,'apple_dart_host_resume')
 body+=fn(s,'apple_dart_sys_suspend_noirq')+fn(s,'apple_dart_sys_resume_noirq')
 body+='\nstatic int apple_dart_hib_freeze_noirq(struct device *d){return apple_dart_sys_suspend_noirq(d);}\nstatic int apple_dart_hib_thaw_noirq(struct device *d){return apple_dart_sys_resume_noirq(d);}\nstatic int apple_dart_hib_restore_noirq(struct device *d){return apple_dart_sys_resume_noirq(d);}\n'
 body+=fn(s,'apple_dart_pm_keep_live','bool')
@@ -80,6 +109,36 @@ for callback in ('restore','pm_suspend','pm_resume','pm_suspend_noirq','pm_resum
 start=s.index('static const struct dev_pm_ops apple_dart_pm_ops = {')
 body+='\n'+s[start:s.index('\n};',start)+3]
 checks=r'''
+enum port_result { CLOCK_DOWN, RESTORE_FAILED, CLOCK_UP };
+
+static void check_port(bool host, bool cycled, enum port_result result)
+{
+ const struct dev_pm_ops *pm=&apple_dart_pm_ops;
+ struct apple_dart a={.host_resumes=host,.irq=1};
+ struct device d={.data=&a};
+ bool gate=host && (cycled || pm_resume_via_firmware());
+ bool clock_up=result!=CLOCK_DOWN;
+
+ fail_restore=result==RESTORE_FAILED;
+
+ port_test=true;
+ forced_suspend=forced_resume=restores=masked=0;
+ lowered=false;
+ assert(!pm->suspend(&d) && !pm->suspend_noirq(&d) && forced_suspend==1);
+ /* Only now does the platform know whether APCIe actually went down. */
+ lowered=cycled;
+ assert(!pm->resume_noirq(&d));
+ assert(a.commands_gated==gate && masked==gate);
+ assert(forced_resume==(via_fw || gate));
+ if (host && clock_up)
+  assert(apple_dart_host_resume(&d)==(fail_restore ? -EIO : 0));
+ assert(restores==(gate && clock_up));
+ assert(!pm->resume(&d) && forced_resume==1);
+ assert(a.commands_gated==(gate && result!=CLOCK_UP));
+ assert(masked==a.commands_gated && a.host_irq_disabled==a.commands_gated);
+ lowered=port_test=false;
+}
+
 int main(void){
  struct hw hw={.tcr_bypass=3};struct apple_dart a={.live_mtp=true,.hw=&hw,.tcr=3};struct device d={.data=&a};
  assert(!apple_dart_system_suspend(&d)&&d.awake&&a.live_mtp_sleep);
@@ -103,20 +162,20 @@ int main(void){
  // Exercise the actual PM ops, including the hibernation wiring.
  const struct dev_pm_ops *pm=&apple_dart_pm_ops;
  a.keep_live=true;forced_suspend=forced_resume=0;d.awake=false;
- assert(!pm->suspend(&d)&&d.awake&&!pm->suspend_noirq(&d)&&!pm->resume_noirq(&d)&&!pm->resume(&d)&&!forced_suspend&&!noirq_resume&&!forced_resume);
+ assert(!pm->suspend(&d)&&d.awake&&!pm->suspend_noirq(&d)&&!pm->resume_noirq(&d)&&!pm->resume(&d)&&!forced_suspend&&!forced_resume);
  // Managed suspend must save the DART even before the firmware flag is set.
  managed=true;d.awake=false;
  assert(!pm->suspend(&d)&&!d.awake&&!forced_suspend);
  via_fw=true;
  assert(pm->suspend_noirq(&d)==7&&forced_suspend==1);
- assert(pm->resume_noirq(&d)==9&&noirq_resume==1&&!pm->resume(&d)&&!forced_resume);
- via_fw=managed=false;forced_suspend=forced_resume=noirq_resume=0;
+ assert(pm->resume_noirq(&d)==8&&forced_resume==1&&!pm->resume(&d)&&forced_resume==1);
+ via_fw=managed=false;forced_suspend=forced_resume=0;
  // Firmware deep sleep powers off the SoC, so keep_live USB DARTs must save and restore in noirq.
  via_fw=true;d.awake=false;
  assert(!pm->suspend(&d)&&!d.awake&&pm->suspend_noirq(&d)==7&&forced_suspend==1);
- assert(pm->resume_noirq(&d)==9&&noirq_resume==1&&!pm->resume(&d)&&!forced_resume);
+ assert(pm->resume_noirq(&d)==8&&forced_resume==1&&!pm->resume(&d)&&forced_resume==1);
  a.keep_live=false;
- assert(pm->suspend_noirq(&d)==7&&forced_suspend==2&&pm->resume_noirq(&d)==9&&noirq_resume==2);
+ assert(pm->suspend_noirq(&d)==7&&forced_suspend==2&&pm->resume_noirq(&d)==8&&forced_resume==2);
  via_fw=false;
  assert(pm->suspend(&d)==7&&pm->resume(&d)==8);
  // S4 must restore even a marked DART from the image kernel, not retain the boot roots.
@@ -146,10 +205,23 @@ int main(void){
  assert(apple_rtkit_helper_suspend(&d)==-EHOSTDOWN);
  h.rtk=0;regs[0x44/4]=16;assert(apple_rtkit_helper_suspend(&d)==-ENODEV&&apple_rtkit_helper_resume(&d)==-ENODEV);
  h.adopted=false;assert(!apple_rtkit_helper_suspend(&d)&&!apple_rtkit_helper_resume(&d));
+ // Port DARTs wait for the host only when the shared block lost power.
+ check_port(true, true, CLOCK_UP);
+ check_port(true, true, CLOCK_DOWN);
+ check_port(true, true, RESTORE_FAILED);
+ check_port(true, false, CLOCK_UP);
+ check_port(false, true, CLOCK_UP);
+ // Deep sleep and its refusal still balance runtime PM in noirq.
+ via_fw=true;
+ pm_suspend_target_state=2;
+ check_port(true, false, CLOCK_UP);
+ refused=true;
+ check_port(true, false, CLOCK_UP);
 }
 '''
 with tempfile.TemporaryDirectory() as t:
  p=Path(t)/'pm.c';p.write_text(pre+body+checks)
  subprocess.run(['clang','-std=gnu11','-Wall','-Werror','-fsanitize=address,undefined',str(p),'-o',str(p.with_suffix(''))],check=True)
  subprocess.run([str(p.with_suffix(''))],check=True)
+print('PASS APCIe DART resume order, IRQ mask, failed restore and runtime PM balance')
 print('PASS actual MTP/DART system PM: retained normal/abort cycles, runtime delegation, non-s2idle refusal, lost bypass/RUN refuses without reset/INIT')

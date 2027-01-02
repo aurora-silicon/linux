@@ -10255,6 +10255,18 @@ static int apple_dart_system_suspend(struct device *dev)
 	return 0;
 }
 
+/*
+ * Suspend-to-idle can power-cycle APCIe after the device suspend callbacks.
+ * Gate its port DARTs before the host's noirq resume and balance the runtime
+ * suspend exactly once, even if the host could not bring the clocks back.
+ * The platform keeps the result until the end of the sleep transition.
+ */
+static bool apple_dart_resume_in_noirq(struct apple_dart *dart)
+{
+	return apple_dart_pm_noirq_sleep() ||
+	       (dart->host_resumes && apple_sleep_s2idle_apcie_lowered());
+}
+
 static int apple_dart_system_resume(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
@@ -10265,7 +10277,7 @@ static int apple_dart_system_resume(struct device *dev)
 	if (READ_ONCE(dart->cio_sleep))
 		return 0;
 	if (!dart->live_mtp)
-		return apple_dart_pm_noirq_sleep() ? 0 : pm_runtime_force_resume(dev);
+		return apple_dart_resume_in_noirq(dart) ? 0 : pm_runtime_force_resume(dev);
 	if (!dart->live_mtp_sleep)
 		return 0;
 	dart->live_mtp_sleep = false;
@@ -10320,7 +10332,7 @@ static __maybe_unused int apple_dart_sys_resume_noirq(struct device *dev)
 		scoped_guard(spinlock_irqsave, &dart->lock)
 			WRITE_ONCE(dart->pmp_wake_gated, false);
 	}
-	return apple_dart_pm_noirq_sleep() ? apple_dart_resume_noirq(dev) : 0;
+	return apple_dart_resume_in_noirq(dart) ? apple_dart_resume_noirq(dev) : 0;
 }
 
 #ifdef CONFIG_HIBERNATION
