@@ -153,6 +153,16 @@ static inline struct appletbdrm_plane_state *to_appletbdrm_plane_state(struct dr
 	return container_of(state, struct appletbdrm_plane_state, base.base);
 }
 
+static int appletbdrm_usb_bulk_msg(struct usb_device *udev, unsigned int pipe,
+				   void *data, int len, int *actual_length,
+				   int timeout)
+{
+	KUNIT_STATIC_STUB_REDIRECT(appletbdrm_usb_bulk_msg, udev, pipe, data,
+				   len, actual_length, timeout);
+
+	return usb_bulk_msg(udev, pipe, data, len, actual_length, timeout);
+}
+
 static int appletbdrm_send_request(struct appletbdrm_device *adev,
 				   struct appletbdrm_msg_request_header *request, size_t size)
 {
@@ -164,8 +174,9 @@ static int appletbdrm_send_request(struct appletbdrm_device *adev,
 
 	udev = adev_to_udev(adev);
 
-	ret = usb_bulk_msg(udev, usb_sndbulkpipe(udev, adev->out_ep),
-			   request, size, &actual_size, APPLETBDRM_BULK_MSG_TIMEOUT);
+	ret = appletbdrm_usb_bulk_msg(udev, usb_sndbulkpipe(udev, adev->out_ep),
+				      request, size, &actual_size,
+				      APPLETBDRM_BULK_MSG_TIMEOUT);
 	if (ret) {
 		drm_err(drm, "Failed to send message (%d)\n", ret);
 		return ret;
@@ -195,11 +206,18 @@ static int appletbdrm_read_response(struct appletbdrm_device *adev,
 	udev = adev_to_udev(adev);
 
 retry:
-	ret = usb_bulk_msg(udev, usb_rcvbulkpipe(udev, adev->in_ep),
-			   response, size, &actual_size, APPLETBDRM_BULK_MSG_TIMEOUT);
+	ret = appletbdrm_usb_bulk_msg(udev, usb_rcvbulkpipe(udev, adev->in_ep),
+				      response, size, &actual_size,
+				      APPLETBDRM_BULK_MSG_TIMEOUT);
 	if (ret) {
 		drm_err(drm, "Failed to read response (%d)\n", ret);
 		return ret;
+	}
+
+	if (actual_size < 0 || (size_t)actual_size < sizeof(*response)) {
+		drm_err(drm, "Actual size (%d) is smaller than response header (%zu)\n",
+			actual_size, sizeof(*response));
+		return -EBADMSG;
 	}
 
 	/*
@@ -217,7 +235,7 @@ retry:
 		return -EINTR;
 	}
 
-	if (actual_size != size) {
+	if ((size_t)actual_size != size) {
 		drm_err(drm, "Actual size (%d) doesn't match expected size (%zu)\n",
 			actual_size, size);
 		return -EBADMSG;
@@ -338,17 +356,30 @@ static int appletbdrm_primary_plane_helper_begin_fb_access(struct drm_plane *pla
 
 	drm_atomic_helper_damage_iter_init(&iter, plane->state, new_plane_state);
 	drm_atomic_for_each_plane_damage(&iter, &damage) {
-		frames_size += struct_size((struct appletbdrm_frame *)0, buf, rect_size(&damage));
+		size_t frame_size = struct_size((struct appletbdrm_frame *)0,
+						buf, rect_size(&damage));
+
+		frames_size = size_add(frames_size, frame_size);
 	}
 
 	if (!frames_size)
 		return 0;
 
-	request_size = ALIGN(sizeof(struct appletbdrm_fb_request) +
-		       frames_size +
-		       sizeof(struct appletbdrm_fb_request_footer), 16);
+	request_size = size_add(sizeof(struct appletbdrm_fb_request) +
+				sizeof(struct appletbdrm_fb_request_footer),
+				frames_size);
+	if (request_size > KMALLOC_MAX_SIZE)
+		return -ENOMEM;
 
-	appletbdrm_state->request = kvzalloc(request_size, GFP_KERNEL);
+	request_size = ALIGN(request_size, 16);
+	if (request_size > KMALLOC_MAX_SIZE)
+		return -ENOMEM;
+
+	/*
+	 * request is passed directly to usb_bulk_msg(), so it must come from
+	 * physically contiguous DMA-mappable memory rather than vmalloc().
+	 */
+	appletbdrm_state->request = kzalloc(request_size, GFP_KERNEL);
 
 	if (!appletbdrm_state->request)
 		return -ENOMEM;
@@ -561,7 +592,7 @@ static void appletbdrm_primary_plane_destroy_state(struct drm_plane *plane,
 {
 	struct appletbdrm_plane_state *appletbdrm_state = to_appletbdrm_plane_state(state);
 
-	kvfree(appletbdrm_state->request);
+	kfree(appletbdrm_state->request);
 	kfree(appletbdrm_state->response);
 
 	__drm_gem_destroy_shadow_plane_state(&appletbdrm_state->base);
@@ -902,6 +933,7 @@ MODULE_LICENSE("GPL");
 #include <kunit/test.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
+#include <linux/mm.h>
 
 struct appletbdrm_test_dmabuf_ctx {
 	int begin_ret;
@@ -1126,10 +1158,224 @@ static void appletbdrm_test_probe_clear_display_error_unregisters(struct kunit *
 		drm_dev_unregister(&adev->drm);
 }
 
+struct appletbdrm_test_bulk_step {
+	int ret;
+	int actual_len;
+	__le32 msg;
+	bool write_msg;
+};
+
+struct appletbdrm_test_bulk_ctx {
+	const struct appletbdrm_test_bulk_step *steps;
+	unsigned int num_steps;
+	unsigned int calls;
+};
+
+static int appletbdrm_test_usb_bulk_msg_stub(struct usb_device *udev,
+					     unsigned int pipe, void *data,
+					     int len, int *actual_length,
+					     int timeout)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct appletbdrm_test_bulk_ctx *ctx = test->priv;
+	const struct appletbdrm_test_bulk_step *step;
+
+	if (ctx->calls >= ctx->num_steps)
+		return -EIO;
+
+	step = &ctx->steps[ctx->calls++];
+	*actual_length = step->actual_len;
+	if (step->write_msg && len >= (int)sizeof(struct appletbdrm_msg_response_header)) {
+		struct appletbdrm_msg_response_header *hdr = data;
+
+		hdr->msg = step->msg;
+	} else if (step->actual_len > 0 && step->actual_len <= len) {
+		memset(data, 0, step->actual_len);
+	}
+
+	return step->ret;
+}
+
+static void appletbdrm_test_read_response_short_read(struct kunit *test)
+{
+	static const struct appletbdrm_test_bulk_step stale_retry_steps[] = {
+		{
+			.ret = 0,
+			.actual_len = sizeof(struct appletbdrm_msg_response_header),
+			.msg = APPLETBDRM_MSG_SIGNAL_READINESS,
+			.write_msg = true,
+		},
+		{
+			.ret = 0,
+			.actual_len = 4,
+			.write_msg = false,
+		},
+	};
+	static const struct appletbdrm_test_bulk_step zlp_steps[] = {
+		{
+			.ret = 0,
+			.actual_len = 0,
+			.write_msg = false,
+		},
+		{
+			.ret = 0,
+			.actual_len = 0,
+			.write_msg = false,
+		},
+	};
+	static const struct appletbdrm_test_bulk_step valid_retry_steps[] = {
+		{
+			.ret = 0,
+			.actual_len = sizeof(struct appletbdrm_msg_response_header),
+			.msg = APPLETBDRM_MSG_SIGNAL_READINESS,
+			.write_msg = true,
+		},
+		{
+			.ret = 0,
+			.actual_len = sizeof(struct appletbdrm_fb_request_response),
+			.msg = APPLETBDRM_MSG_UPDATE_COMPLETE,
+			.write_msg = true,
+		},
+	};
+	struct appletbdrm_test_bulk_ctx ctx;
+	struct appletbdrm_fb_request_response resp = {};
+	struct appletbdrm_device *adev;
+	struct usb_interface *intf;
+	struct usb_device *udev;
+	int ret;
+
+	udev = kunit_kzalloc(test, sizeof(*udev), GFP_KERNEL);
+	intf = kunit_kzalloc(test, sizeof(*intf), GFP_KERNEL);
+	adev = kunit_kzalloc(test, sizeof(*adev), GFP_KERNEL);
+	KUNIT_ASSERT_TRUE(test, udev && intf && adev);
+
+	intf->dev.parent = &udev->dev;
+	adev->drm.dev = &intf->dev;
+	adev->in_ep = 1;
+
+	kunit_activate_static_stub(test, appletbdrm_usb_bulk_msg,
+				   appletbdrm_test_usb_bulk_msg_stub);
+
+	/* Short read after SIGNAL_READINESS must not inspect stale msg field. */
+	ctx = (struct appletbdrm_test_bulk_ctx) {
+		.steps = stale_retry_steps,
+		.num_steps = ARRAY_SIZE(stale_retry_steps),
+	};
+	test->priv = &ctx;
+	ret = appletbdrm_read_response(adev, &resp.header, sizeof(resp),
+				       APPLETBDRM_MSG_UPDATE_COMPLETE);
+	KUNIT_EXPECT_EQ(test, ret, -EBADMSG);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 2U);
+
+	/* 0-byte read must not inspect pre-existing buffer contents or retry. */
+	resp.header.msg = APPLETBDRM_MSG_SIGNAL_READINESS;
+	ctx = (struct appletbdrm_test_bulk_ctx) {
+		.steps = zlp_steps,
+		.num_steps = ARRAY_SIZE(zlp_steps),
+	};
+	test->priv = &ctx;
+	ret = appletbdrm_read_response(adev, &resp.header, sizeof(resp),
+				       APPLETBDRM_MSG_UPDATE_COMPLETE);
+	KUNIT_EXPECT_EQ(test, ret, -EBADMSG);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 1U);
+
+	/* Valid header-sized SIGNAL_READINESS followed by full response succeeds. */
+	memset(&resp, 0, sizeof(resp));
+	ctx = (struct appletbdrm_test_bulk_ctx) {
+		.steps = valid_retry_steps,
+		.num_steps = ARRAY_SIZE(valid_retry_steps),
+	};
+	test->priv = &ctx;
+	ret = appletbdrm_read_response(adev, &resp.header, sizeof(resp),
+				       APPLETBDRM_MSG_UPDATE_COMPLETE);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 2U);
+}
+
+static void appletbdrm_test_begin_fb_access_no_vmalloc(struct kunit *test)
+{
+	struct drm_format_info fmt = {
+		.num_planes = 0,
+	};
+	struct appletbdrm_device *adev;
+	struct drm_property *prop;
+	struct drm_object_properties *props;
+	struct drm_crtc *crtc;
+	struct drm_framebuffer *fb;
+	struct drm_plane *plane;
+	struct appletbdrm_plane_state *old_state;
+	struct appletbdrm_plane_state *new_state;
+	u32 oversized_h;
+	int ret;
+
+	adev = kunit_kzalloc(test, sizeof(*adev), GFP_KERNEL);
+	prop = kunit_kzalloc(test, sizeof(*prop), GFP_KERNEL);
+	props = kunit_kzalloc(test, sizeof(*props), GFP_KERNEL);
+	crtc = kunit_kzalloc(test, sizeof(*crtc), GFP_KERNEL);
+	fb = kunit_kzalloc(test, sizeof(*fb), GFP_KERNEL);
+	plane = kunit_kzalloc(test, sizeof(*plane), GFP_KERNEL);
+	old_state = kunit_kzalloc(test, sizeof(*old_state), GFP_KERNEL);
+	new_state = kunit_kzalloc(test, sizeof(*new_state), GFP_KERNEL);
+	KUNIT_ASSERT_TRUE(test, adev && prop && props && crtc && fb && plane &&
+			  old_state && new_state);
+
+	prop->base.id = 1;
+	adev->drm.mode_config.prop_fb_damage_clips = prop;
+	props->count = 1;
+	props->properties[0] = prop;
+
+	fb->format = &fmt;
+	plane->dev = &adev->drm;
+	plane->base.properties = props;
+	plane->state = &old_state->base.base;
+	old_state->base.base.plane = plane;
+	new_state->base.base.plane = plane;
+	new_state->base.base.crtc = crtc;
+	new_state->base.base.fb = fb;
+	new_state->base.base.visible = true;
+
+	/* Normal Touch Bar full frame (60x2008) must be kmalloc / DMA-mappable. */
+	new_state->base.base.src_w = 60U << 16;
+	new_state->base.base.src_h = 2008U << 16;
+	new_state->base.base.src.x2 = 60 << 16;
+	new_state->base.base.src.y2 = 2008 << 16;
+
+	ret = appletbdrm_primary_plane_helper_begin_fb_access(plane,
+							      &new_state->base.base);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NOT_NULL(test, new_state->request);
+	KUNIT_EXPECT_FALSE(test, new_state->request &&
+			   is_vmalloc_addr(new_state->request));
+	kvfree(new_state->request);
+	kfree(new_state->response);
+	new_state->request = NULL;
+	new_state->response = NULL;
+	new_state->request_size = 0;
+	new_state->frames_size = 0;
+
+	/* Oversized damage (> KMALLOC_MAX_SIZE) must fail, never return vmalloc. */
+	oversized_h = (KMALLOC_MAX_SIZE / (3 * 1024)) + 64;
+	new_state->base.base.src_w = 1024U << 16;
+	new_state->base.base.src_h = oversized_h << 16;
+	new_state->base.base.src.x2 = 1024 << 16;
+	new_state->base.base.src.y2 = oversized_h << 16;
+
+	ret = appletbdrm_primary_plane_helper_begin_fb_access(plane,
+							      &new_state->base.base);
+	KUNIT_EXPECT_EQ(test, ret, -ENOMEM);
+	KUNIT_EXPECT_FALSE(test, new_state->request &&
+			   is_vmalloc_addr(new_state->request));
+	KUNIT_EXPECT_NULL(test, new_state->request);
+	kvfree(new_state->request);
+	kfree(new_state->response);
+}
+
 static struct kunit_case appletbdrm_test_cases[] = {
 	KUNIT_CASE(appletbdrm_test_flush_damage_begin_cpu_access_error),
 	KUNIT_CASE(appletbdrm_test_get_information_send_error),
 	KUNIT_CASE(appletbdrm_test_probe_clear_display_error_unregisters),
+	KUNIT_CASE(appletbdrm_test_read_response_short_read),
+	KUNIT_CASE(appletbdrm_test_begin_fb_access_no_vmalloc),
 	{}
 };
 
