@@ -7,6 +7,7 @@
 
 #include <linux/fiemap.h>
 #include <linux/fs.h>
+#include <linux/iomap.h>
 #include <linux/minmax.h>
 #include <linux/vmalloc.h>
 
@@ -1953,7 +1954,7 @@ int ni_read_folio_cmpr(struct ntfs_inode *ni, struct folio *folio)
 
 	if (vbo >= i_size_read(&ni->vfs_inode)) {
 		folio_zero_range(folio, 0, folio_size(folio));
-		folio_mark_uptodate(folio);
+		iomap_folio_mark_uptodate(folio);
 		err = 0;
 		goto out;
 	}
@@ -2462,7 +2463,6 @@ static int ni_read_one_frame(struct ntfs_inode *ni, u64 frame_vbo,
 		}
 		vbo_disk = frame_vbo;
 	} else {
-		__builtin_unreachable();
 		err = -EINVAL;
 		goto out1;
 	}
@@ -2552,7 +2552,7 @@ int ni_read_frame(struct ntfs_inode *ni, u64 frame_vbo, struct page **pages,
 
 	if (!err) {
 		for (i = 0; i < pages_per_frame; i++)
-			SetPageUptodate(pages[i]);
+			iomap_folio_mark_uptodate(page_folio(pages[i]));
 	}
 
 	return err;
