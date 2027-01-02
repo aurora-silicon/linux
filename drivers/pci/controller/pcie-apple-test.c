@@ -2058,10 +2058,210 @@ static void apple_pcie_t8152_shared_phy_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, port->hib_link_up);
 	KUNIT_EXPECT_FALSE(test, pcie->hib_saved);
 	pcie->hw = &t8103_hw;
-	KUNIT_EXPECT_TRUE(test, apple_pcie_rc_running(pcie));
+	KUNIT_EXPECT_EQ(test, apple_pcie_rc_running(pcie), true);
+}
+
+struct apple_pcie_rid2sid_test_ctx {
+	struct pci_host_bridge *bridge;
+	struct apple_pcie *pcie;
+	struct apple_pcie_port *port;
+	struct pci_bus *root_bus;
+	struct pci_bus *bus;
+	struct pci_dev *fn;
+	struct pci_config_window cfg;
+	u32 *regs;
+	unsigned long sid_map;
+	unsigned int table_idx;
+};
+
+static struct apple_pcie_rid2sid_test_ctx *
+apple_pcie_rid2sid_test_setup(struct kunit *test, const struct hw_info *hw,
+			      bool managed, u16 managed_sids, u8 bus_num,
+			      u8 devfn)
+{
+	struct apple_pcie_rid2sid_test_ctx *ctx;
+	struct device *dev;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->bridge = kunit_kzalloc(test, sizeof(*ctx->bridge) + sizeof(*ctx->pcie),
+				    GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->bridge);
+	ctx->port = kunit_kzalloc(test, sizeof(*ctx->port), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->port);
+	ctx->root_bus = kunit_kzalloc(test, sizeof(*ctx->root_bus), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->root_bus);
+	ctx->bus = kunit_kzalloc(test, sizeof(*ctx->bus), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->bus);
+	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	ctx->regs = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->regs);
+
+	dev_set_drvdata(dev, ctx->bridge);
+	ctx->cfg.parent = dev;
+	ctx->pcie = pci_host_bridge_priv(ctx->bridge);
+	ctx->pcie->dev = dev;
+	ctx->pcie->hw = hw;
+	ctx->pcie->managed_sids = managed_sids;
+	mutex_init(&ctx->pcie->lock);
+	INIT_LIST_HEAD(&ctx->pcie->ports);
+
+	ctx->port->pcie = ctx->pcie;
+	ctx->port->base = (__force void __iomem *)ctx->regs;
+	ctx->port->sid_map = &ctx->sid_map;
+	ctx->port->sid_map_sz = 16;
+	ctx->port->managed = managed;
+	ctx->table_idx = hw->port_rid2sid / 4;
+	list_add_tail(&ctx->port->entry, &ctx->pcie->ports);
+
+	INIT_LIST_HEAD(&ctx->root_bus->devices);
+	INIT_LIST_HEAD(&ctx->bus->devices);
+	ctx->bridge->bus = ctx->root_bus;
+	ctx->bridge->enable_device = apple_pcie_enable_device;
+	ctx->bridge->disable_device = apple_pcie_disable_device;
+	ctx->root_bus->bridge = &ctx->bridge->dev;
+	ctx->root_bus->ops = &apple_pcie_test_no_cfg_ops;
+	ctx->bus->ops = &apple_pcie_test_no_cfg_ops;
+	ctx->bus->number = bus_num;
+	ctx->bus->parent = ctx->root_bus;
+	ctx->bus->self = apple_pcie_test_fn(test, ctx->root_bus, PCI_DEVFN(0, 0),
+					    PCI_EXP_TYPE_ROOT_PORT);
+	ctx->bus->self->subordinate = ctx->bus;
+	device_initialize(&ctx->bus->self->dev);
+
+	ctx->fn = apple_pcie_test_fn(test, ctx->bus, devfn, PCI_EXP_TYPE_ENDPOINT);
+	ctx->fn->sysdata = &ctx->cfg;
+	return ctx;
+}
+
+static void apple_pcie_rid2sid_idempotent_conventional_test(struct kunit *test)
+{
+	struct apple_pcie_rid2sid_test_ctx *ctx;
+	u32 rid, want;
+
+	ctx = apple_pcie_rid2sid_test_setup(test, &t8103_hw, false, 0, 1,
+					    PCI_DEVFN(0, 0));
+	rid = pci_dev_id(ctx->fn);
+	want = PORT_RID2SID_VALID | (2U << PORT_RID2SID_SID_SHIFT) | rid;
+
+	mutex_lock(&ctx->pcie->lock);
+	KUNIT_EXPECT_EQ(test, apple_pcie_rid2sid_enable_locked(ctx->port, ctx->fn, rid, 2), 0);
+	KUNIT_EXPECT_EQ(test, ctx->sid_map, BIT(0));
+	KUNIT_EXPECT_EQ(test, ctx->regs[ctx->table_idx], want);
+
+	/* Re-enabling the same (RID, SID) must be idempotent without leaking a CAM slot. */
+	KUNIT_EXPECT_EQ(test, apple_pcie_rid2sid_enable_locked(ctx->port, ctx->fn, rid, 2), 0);
+	KUNIT_EXPECT_EQ(test, ctx->sid_map, BIT(0));
+	KUNIT_EXPECT_EQ(test, ctx->regs[ctx->table_idx], want);
+	KUNIT_EXPECT_EQ(test, ctx->regs[ctx->table_idx + 1], 0U);
+
+	/* Mapping the same RID to a different SID must fail instead of duplicating the entry. */
+	KUNIT_EXPECT_EQ(test, apple_pcie_rid2sid_enable_locked(ctx->port, ctx->fn, rid, 3), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->sid_map, BIT(0));
+	mutex_unlock(&ctx->pcie->lock);
+
+	apple_pcie_disable_device(ctx->bridge, ctx->fn);
+	KUNIT_EXPECT_EQ(test, ctx->sid_map, 0UL);
+	KUNIT_EXPECT_EQ(test, ctx->regs[ctx->table_idx], 0U);
+}
+
+static void apple_pcie_rid2sid_idempotent_sid_indexed_test(struct kunit *test)
+{
+	struct apple_pcie_rid2sid_test_ctx *ctx;
+	u32 rid, want;
+
+	ctx = apple_pcie_rid2sid_test_setup(test, &t8140_hw, false, 0, 1,
+					    PCI_DEVFN(0, 1));
+	rid = pci_dev_id(ctx->fn);
+	want = PORT_RID2SID_VALID | (3U << PORT_RID2SID_SID_SHIFT) | rid;
+
+	mutex_lock(&ctx->pcie->lock);
+	KUNIT_EXPECT_EQ(test, apple_pcie_rid2sid_enable_locked(ctx->port, ctx->fn, rid, 3), 0);
+	KUNIT_EXPECT_EQ(test, ctx->sid_map, BIT(3));
+	KUNIT_EXPECT_EQ(test, ctx->regs[ctx->table_idx + 3], want);
+
+	/* Re-enabling the same (RID, SID) must succeed instead of failing with -EBUSY. */
+	KUNIT_EXPECT_EQ(test, apple_pcie_rid2sid_enable_locked(ctx->port, ctx->fn, rid, 3), 0);
+	KUNIT_EXPECT_EQ(test, ctx->sid_map, BIT(3));
+	KUNIT_EXPECT_EQ(test, ctx->regs[ctx->table_idx + 3], want);
+
+	/* A different RID targeting the same SID must still fail with -EBUSY. */
+	KUNIT_EXPECT_EQ(test, apple_pcie_rid2sid_enable_locked(ctx->port, ctx->fn, rid + 1, 3),
+			-EBUSY);
+
+	/* A failed-write reserved slot (bit set, HW reg 0) must remain reserved. */
+	set_bit(4, &ctx->sid_map);
+	ctx->regs[ctx->table_idx + 4] = 0;
+	KUNIT_EXPECT_EQ(test, apple_pcie_rid2sid_enable_locked(ctx->port, ctx->fn, rid + 2, 4),
+			-EBUSY);
+	mutex_unlock(&ctx->pcie->lock);
+
+	apple_pcie_disable_device(ctx->bridge, ctx->fn);
+	KUNIT_EXPECT_EQ(test, ctx->sid_map, BIT(4));
+	KUNIT_EXPECT_EQ(test, ctx->regs[ctx->table_idx + 3], 0U);
+}
+
+static void apple_pcie_rid2sid_idempotent_managed_test(struct kunit *test)
+{
+	struct apple_pcie_rid2sid_test_ctx *ctx;
+	u32 rid, want;
+
+	ctx = apple_pcie_rid2sid_test_setup(test, &t8152_hw, true,
+					    BIT(1) | BIT(2), 1, PCI_DEVFN(0, 0));
+	rid = pci_dev_id(ctx->fn);
+	want = PORT_RID2SID_VALID | (1U << PORT_RID2SID_SID_SHIFT) | rid;
+
+	mutex_lock(&ctx->pcie->lock);
+	KUNIT_EXPECT_EQ(test, apple_pcie_rid2sid_enable_locked(ctx->port, ctx->fn, 0, 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_pcie_rid2sid_enable_locked(ctx->port, ctx->fn, rid, 3),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_pcie_rid2sid_enable_locked(ctx->port, ctx->fn, rid, 1), 0);
+	KUNIT_EXPECT_EQ(test, ctx->sid_map, BIT(1));
+	KUNIT_EXPECT_EQ(test, ctx->regs[ctx->table_idx + 1], want);
+
+	/* Re-enabling the same managed (RID, SID) is idempotent. */
+	KUNIT_EXPECT_EQ(test, apple_pcie_rid2sid_enable_locked(ctx->port, ctx->fn, rid, 1), 0);
+	KUNIT_EXPECT_EQ(test, ctx->sid_map, BIT(1));
+
+	/* Different RID on the same SID or same RID on another managed SID fails with -EBUSY. */
+	KUNIT_EXPECT_EQ(test, apple_pcie_rid2sid_enable_locked(ctx->port, ctx->fn, rid + 1, 1),
+			-EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_pcie_rid2sid_enable_locked(ctx->port, ctx->fn, rid, 2), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->sid_map, BIT(1));
+	mutex_unlock(&ctx->pcie->lock);
+
+	apple_pcie_disable_device(ctx->bridge, ctx->fn);
+	KUNIT_EXPECT_EQ(test, ctx->sid_map, 0UL);
+	KUNIT_EXPECT_EQ(test, ctx->regs[ctx->table_idx + 1], 0U);
+}
+
+static void apple_pcie_disable_requires_valid_rid2sid_test(struct kunit *test)
+{
+	struct apple_pcie_rid2sid_test_ctx *ctx;
+
+	/* RID 0 matches (0 & 0xffff) on an invalid reserved slot if VALID is not checked. */
+	ctx = apple_pcie_rid2sid_test_setup(test, &t8103_hw, false, 0, 0,
+					    PCI_DEVFN(0, 0));
+	KUNIT_ASSERT_EQ(test, pci_dev_id(ctx->fn), 0U);
+
+	/* Slot 0: invalid reserved entry (VALID == 0); Slot 1: real valid entry for RID 0. */
+	set_bit(0, &ctx->sid_map);
+	ctx->regs[ctx->table_idx + 0] = 0U;
+	set_bit(1, &ctx->sid_map);
+	ctx->regs[ctx->table_idx + 1] = PORT_RID2SID_VALID | (2U << PORT_RID2SID_SID_SHIFT) | 0U;
+
+	apple_pcie_disable_device(ctx->bridge, ctx->fn);
+	KUNIT_EXPECT_EQ(test, ctx->sid_map, BIT(0));
+	KUNIT_EXPECT_EQ(test, ctx->regs[ctx->table_idx + 0], 0U);
+	KUNIT_EXPECT_EQ(test, ctx->regs[ctx->table_idx + 1], 0U);
 }
 
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
+	KUNIT_CASE(apple_pcie_rid2sid_idempotent_conventional_test),
+	KUNIT_CASE(apple_pcie_rid2sid_idempotent_sid_indexed_test),
+	KUNIT_CASE(apple_pcie_rid2sid_idempotent_managed_test),
+	KUNIT_CASE(apple_pcie_disable_requires_valid_rid2sid_test),
 	KUNIT_CASE(apple_pcie_managed_slot_set_test),
 	KUNIT_CASE(apple_pcie_managed_owner_test),
 	KUNIT_CASE(apple_pcie_managed_order_test),

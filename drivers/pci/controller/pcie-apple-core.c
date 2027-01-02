@@ -4935,14 +4935,94 @@ static int apple_pcie_configure_default_ltr(struct pci_dev *pdev, void *data)
 	return 0;
 }
 
+static int apple_pcie_rid2sid_enable_locked(struct apple_pcie_port *port,
+					    struct pci_dev *pdev,
+					    u32 rid, u32 sid)
+{
+	struct apple_pcie *pcie = port->pcie;
+	u32 val, readback;
+	int idx, err;
+
+	if (port->managed) {
+		if (sid >= port->sid_map_sz)
+			return -EINVAL;
+		err = apple_pcie_managed_word(pcie->managed_sids, rid, sid, &val);
+		if (err)
+			return err;
+	} else {
+		if (pcie->hw->sid_indexed_rid2sid && sid >= port->sid_map_sz)
+			return -EINVAL;
+		val = PORT_RID2SID_VALID | (sid << PORT_RID2SID_SID_SHIFT) | rid;
+	}
+
+	if (port->managed || pcie->hw->sid_indexed_rid2sid) {
+		if (test_bit(sid, port->sid_map)) {
+			u32 entry = apple_pcie_port_readl(port,
+							  port_rid2sid_offset(port, sid));
+
+			if (entry == val) {
+				dev_dbg(&pdev->dev,
+					"RID%x already mapped to SID%x (index %u)\n",
+					rid, sid, sid);
+				return 0;
+			}
+			return -EBUSY;
+		}
+		if (port->managed) {
+			unsigned int other;
+
+			for (other = 0; other < 16; other++) {
+				u32 entry = apple_pcie_port_readl(port,
+								  port_rid2sid_offset(port, other));
+
+				if ((entry & PORT_RID2SID_VALID) &&
+				    (other == sid || (entry & 0xffff) == rid))
+					return -EBUSY;
+			}
+		}
+		set_bit(sid, port->sid_map);
+		idx = sid;
+	} else {
+		for_each_set_bit(idx, port->sid_map, port->sid_map_sz) {
+			u32 entry = apple_pcie_port_readl(port,
+							  port_rid2sid_offset(port, idx));
+
+			if (entry == val) {
+				dev_dbg(&pdev->dev,
+					"RID%x already mapped to SID%x (index %d)\n",
+					rid, sid, idx);
+				return 0;
+			}
+			if ((entry & PORT_RID2SID_VALID) &&
+			    (entry & 0xffff) == rid)
+				return -EBUSY;
+		}
+		idx = bitmap_find_free_region(port->sid_map, port->sid_map_sz, 0);
+		if (idx < 0)
+			return -ENOSPC;
+	}
+
+	readback = apple_pcie_rid2sid_write(port, idx, val);
+	if ((port->managed || pcie->hw->sid_indexed_rid2sid) && readback != val) {
+		dev_err(&pdev->dev, "RID-to-SID readback %#x expected %#x\n",
+			readback, val);
+		/* Reserve the failed slot; do not enable or recycle it. */
+		return -EIO;
+	}
+
+	dev_dbg(&pdev->dev, "mapping RID%x to SID%x (index %d)\n",
+		rid, sid, idx);
+	return 0;
+}
+
 static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_dev *pdev)
 {
 	struct apple_pcie *pcie = pci_host_bridge_priv(bridge);
 	struct resource *res;
-	u32 sid, val, readback, rid = pci_dev_id(pdev);
+	u32 sid, rid = pci_dev_id(pdev);
 	struct apple_pcie_port *port;
 	struct of_phandle_args iommu_spec = {};
-	int idx, err;
+	int err;
 
 	/* A generic rescan must not enable cached children of failed admission. */
 	if (pcie->piodma_supplier && !pci_is_root_bus(pdev->bus)) {
@@ -5030,61 +5110,11 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
 		return -EBUSY;
 	}
 
-	if (port->managed || port->pcie->hw->sid_indexed_rid2sid) {
-		if (sid >= port->sid_map_sz ||
-		    (port->managed && (!rid || !sid || sid >= 16 ||
-				       !(pcie->managed_sids & BIT(sid)))))
-			idx = -EINVAL;
-		else if (test_and_set_bit(sid, port->sid_map))
-			idx = -EBUSY;
-		else
-			idx = sid;
-	} else {
-		idx = bitmap_find_free_region(port->sid_map, port->sid_map_sz, 0);
-		if (idx < 0)
-			idx = -ENOSPC;
-	}
-	if (idx >= 0 && port->managed) {
-		unsigned int other;
-
-		for (other = 0; other < 16; other++) {
-			u32 entry = apple_pcie_port_readl(port, port_rid2sid_offset(port, other));
-
-			if ((entry & PORT_RID2SID_VALID) &&
-			    (other == sid || (entry & 0xffff) == rid)) {
-				bitmap_release_region(port->sid_map, idx, 0);
-				idx = -EBUSY;
-				break;
-			}
-		}
-	}
-	if (idx >= 0) {
-		if (port->managed) {
-			err = apple_pcie_managed_word(pcie->managed_sids, rid, sid, &val);
-			if (err) {
-				bitmap_release_region(port->sid_map, idx, 0);
-				mutex_unlock(&port->pcie->lock);
-				return err;
-			}
-		} else {
-			val = PORT_RID2SID_VALID | (sid << PORT_RID2SID_SID_SHIFT) | rid;
-		}
-		readback = apple_pcie_rid2sid_write(port, idx, val);
-		if ((port->managed || pcie->hw->sid_indexed_rid2sid) && readback != val) {
-			dev_err(&pdev->dev, "RID-to-SID readback %#x expected %#x\n",
-				readback, val);
-			/* Reserve the failed slot; do not enable or recycle it. */
-			mutex_unlock(&port->pcie->lock);
-			return -EIO;
-		}
-
-		dev_dbg(&pdev->dev, "mapping RID%x to SID%x (index %d)\n",
-			rid, sid, idx);
-	}
+	err = apple_pcie_rid2sid_enable_locked(port, pdev, rid, sid);
 
 	mutex_unlock(&port->pcie->lock);
 
-	return idx >= 0 ? 0 : idx;
+	return err;
 }
 
 static void apple_pcie_disable_device(struct pci_host_bridge *bridge, struct pci_dev *pdev)
@@ -5106,7 +5136,7 @@ static void apple_pcie_disable_device(struct pci_host_bridge *bridge, struct pci
 
 		val = apple_pcie_port_readl(port,
 					    port_rid2sid_offset(port, idx));
-		if ((val & 0xffff) == rid) {
+		if ((val & PORT_RID2SID_VALID) && (val & 0xffff) == rid) {
 			val = apple_pcie_rid2sid_write(port, idx, 0);
 			if (port->managed && val) {
 				dev_err(&pdev->dev,
