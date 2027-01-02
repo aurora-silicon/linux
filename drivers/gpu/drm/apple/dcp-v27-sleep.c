@@ -527,6 +527,7 @@ static bool dcp_v27_transport_ready(struct apple_dcp *dcp)
 
 bool dcp_v27_sleep_selected(struct apple_dcp *dcp)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_sleep_selected, dcp);
 	return (apple_sleep_v27_late() || apple_sleep_v27_managed(dcp->dev)) &&
 	       dcp_v27_transport_ready(dcp);
 }
