@@ -2798,7 +2798,10 @@ repeat:
 			folio_put(folio);
 			goto repeat;
 		}
-		if (shmem_uffd_fault_folio(inode, index, folio, vmf, fault_type))
+		error = shmem_uffd_fault_folio(inode, index, folio, vmf, fault_type);
+		if (error < 0)
+			goto repeat;
+		if (error > 0)
 			return 0;
 		if (sgp == SGP_WRITE)
 			folio_mark_accessed(folio);
