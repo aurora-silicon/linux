@@ -5663,28 +5663,15 @@ bool dcp_caches_scanout(struct platform_device *pdev)
 static int panel_hdr = -1;
 module_param(panel_hdr, int, 0444);
 MODULE_PARM_DESC(panel_hdr,
-		 "Offer HDR on the built-in panel: -1 when firmware can clear the layer-0 SDR curve (default), 0 never, 1 on every panel with HDR headroom");
-
-/*
- * Whether the firmware interface supports clearing a leftover layer-0 SDR
- * colour curve (see dcp_panel_clear_layer0_curve()).  With an SDR curve left
- * on layer 0, PQ content above about 10 nits renders as full white while
- * software state reads back as expected.
- */
-static bool dcp_panel_can_clear_curve(const struct apple_dcp *dcp)
-{
-	return dcp->v27_methods &&
-	       dcp->v27_methods[dcpep_v27_get_block_a120].tag[0];
-}
+		 "Offer HDR on the built-in panel: -1 on supported firmware (default), 0 never, 1 on every panel with HDR headroom");
 
 /*
  * Whether to offer userspace HDR on @pdev's internal panel, shown as EDR.  The
  * panel has to have EDR headroom (the ADT's EDRPotentialHeadroom, see
  * dcp_panel_read_adt()), and the firmware interface has to be one whose swaps
  * carry EDR, which the driver implements for firmware 13.5, 14.7, 26.x and 27
- * (dcp_panel_edr_supported()).  By default, HDR is offered only when the
- * firmware can clear a leftover layer-0 SDR colour curve
- * (dcp_panel_can_clear_curve()); the panel_hdr parameter can override that.
+ * (dcp_panel_edr_supported()).  By default, HDR is offered only for tested
+ * curve handling protocols. The panel_hdr parameter can override that.
  */
 bool dcp_panel_edr(struct platform_device *pdev)
 {
@@ -5692,12 +5679,12 @@ bool dcp_panel_edr(struct platform_device *pdev)
 	bool able = dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) &&
 		    dcp->panel.edr_ceiling;
 	bool offer = dcp_panel_hdr_offer(panel_hdr, able,
-					 dcp_panel_can_clear_curve(dcp));
+					 iomfb_v27_panel_hdr_default(dcp));
 
 	if (able && !offer)
 		dev_info(dcp->dev,
 			 "HDR on the built-in panel isn't offered: %s\n",
-			 panel_hdr ? "firmware cannot clear layer-0 SDR curve" :
+			 panel_hdr ? "panel HDR not enabled by default" :
 				     "panel_hdr=0");
 	return offer;
 }

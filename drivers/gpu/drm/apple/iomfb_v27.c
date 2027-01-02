@@ -99,6 +99,18 @@ void iomfb_serialize_present_v27_a407(struct dcp_swap_submit_req_v27_a407 *wire,
 static_assert(offsetof(struct dcp_surface, unk_num) == 0x1f5);
 static_assert(offsetof(struct dcp_surface, unk_denom) == 0x1f9);
 
+/*
+ * The 27.0 curve calls still need a panel test. Keep them opt-in, including
+ * the J714s copy of the table. Do not expose new FP16 formats on that basis.
+ */
+bool iomfb_v27_panel_hdr_default(const struct apple_dcp *dcp)
+{
+	const struct dcp_method_entry *methods = dcp->v27_methods;
+
+	return methods && !dcp->v27_a407 && methods != iomfb_v27_methods("27.0.0") &&
+	       methods[dcpep_v27_get_block_a120].tag[0];
+}
+
 /* Capability discovery is independent of the first active PQ commit. */
 bool iomfb_v27_linear_fp16(const struct apple_dcp *dcp, bool panel_edr)
 {
@@ -110,7 +122,7 @@ bool iomfb_v27_linear_fp16(const struct apple_dcp *dcp, bool panel_edr)
 	 * The A120 readback is also required for panel curve handling.
 	 */
 	return panel_edr && !dcp->external && dcp->connector_type == DRM_MODE_CONNECTOR_eDP &&
-	       methods && !dcp->v27_a407 && methods[dcpep_v27_get_block_a120].tag[0] &&
+	       iomfb_v27_panel_hdr_default(dcp) &&
 	       !memcmp(methods[dcpep_swap_submit].tag, "A458", 4);
 }
 
@@ -301,6 +313,9 @@ static const struct dcp_method_entry dcp_methods_27_0[dcpep_num_methods] = {
 	IOMFB_METHOD("A372", dcpep_v27_peer_a372),
 	IOMFB_METHOD("A373", dcpep_v27_peer_a373),
 	IOMFB_METHOD("A449", dcpep_v27_peer_a449),
+	/* Block set/get: dcp_panel_clear_layer0_curve(). */
+	IOMFB_METHOD("A119", dcpep_v27_set_block_a119),
+	IOMFB_METHOD("A120", dcpep_v27_get_block_a120),
 };
 
 /*

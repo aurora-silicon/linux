@@ -2486,6 +2486,19 @@ static void v27_panel_curve_clear_active_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
 	KUNIT_EXPECT_EQ(test, w->get_calls, 1U);
 	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+
+	/* Firmware 27.0 carries the same A119/A120 block methods. */
+	WRITE_ONCE(dcp->panel_curve_checked, false);
+	w->get_calls = 0;
+	w->set_calls = 0;
+	memset(w->set_masks, 0, sizeof(w->set_masks));
+	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->get_calls, 1U);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 2U);
+	KUNIT_EXPECT_EQ(test, w->set_masks[0], 7ULL);
+	KUNIT_EXPECT_EQ(test, w->set_masks[1], 1ULL);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->panel_curve_checked));
 }
 
 static void v27_panel_curve_clear_absent_test(struct kunit *test)
@@ -2510,9 +2523,9 @@ static void v27_panel_curve_clear_absent_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->panel_curve_checked));
 
-	/* A table without the block methods (27.0) sends nothing. */
+	/* A table without the block methods (27.3) sends nothing. */
 	WRITE_ONCE(dcp->panel_curve_checked, false);
-	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	dcp->v27_methods = iomfb_v27_methods("27.3.0");
 	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
 	KUNIT_EXPECT_EQ(test, w->get_calls, 2U);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->panel_curve_checked));
@@ -2834,6 +2847,25 @@ static void v27_fp16_headroom_test(struct kunit *test)
 	dcp->external = true;
 	apple_panel_publish_headroom(dcp, true);
 	KUNIT_EXPECT_EQ(test, dcp->fp16_hm, 1000U);
+}
+
+static void v27_panel_hdr_default_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_edr_test_dcp(test);
+
+	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_panel_hdr_default(dcp));
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_panel_hdr_default(dcp));
+	dcp->v27_methods = iomfb_v27_variant_methods("27.2.0", DCP_V27_VARIANT_H17P);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_panel_hdr_default(dcp));
+	dcp->v27_a407 = true;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_panel_hdr_default(dcp));
+	dcp->v27_a407 = false;
+	dcp->v27_methods = iomfb_v27_methods("27.3.0");
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_panel_hdr_default(dcp));
+	dcp->v27_methods = NULL;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_panel_hdr_default(dcp));
 }
 
 static void v27_linear_fp16_scope_test(struct kunit *test)
@@ -6427,6 +6459,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_surface_sweep_test),
 	KUNIT_CASE(v27_surface_formats_test),
 	KUNIT_CASE(v27_fp16_headroom_test),
+	KUNIT_CASE(v27_panel_hdr_default_test),
 	KUNIT_CASE(v27_linear_fp16_scope_test),
 	KUNIT_CASE(v27_panel_curve_clear_active_test),
 	KUNIT_CASE(v27_panel_curve_clear_absent_test),
