@@ -3,6 +3,7 @@
 #ifndef __LINUX_USB_TYPEC_H
 #define __LINUX_USB_TYPEC_H
 
+#include <linux/list.h>
 #include <linux/types.h>
 
 /* USB Type-C Specification releases */
@@ -429,5 +430,52 @@ static inline void typec_deattach(struct typec_connector *con, struct device *de
 	if (con && con->deattach)
 		con->deattach(con, dev);
 }
+
+/**
+ * enum usb_typec_connector_state - Host-side connection state of a Type-C port
+ * @USB_TYPEC_CONNECTOR_UNBOUND: No Type-C port controller supervises this connector
+ * @USB_TYPEC_CONNECTOR_IDLE: Supervised, no active USB host-role partner attached
+ * @USB_TYPEC_CONNECTOR_HOST_ACTIVE: Supervised, partner attached in host data role
+ */
+enum usb_typec_connector_state {
+	USB_TYPEC_CONNECTOR_UNBOUND = 0,
+	USB_TYPEC_CONNECTOR_IDLE,
+	USB_TYPEC_CONNECTOR_HOST_ACTIVE,
+};
+
+struct usb_typec_connector_listener {
+	struct fwnode_handle *fwnode;
+	void (*notify)(struct usb_typec_connector_listener *listener,
+		       enum usb_typec_connector_state state);
+	struct list_head node;
+};
+
+#if IS_ENABLED(CONFIG_USB_COMMON)
+int usb_typec_connector_update(struct fwnode_handle *fwnode,
+			       enum usb_typec_connector_state state);
+void usb_typec_connector_unregister(struct fwnode_handle *fwnode);
+void usb_typec_connector_register_listener(struct usb_typec_connector_listener *listener);
+void usb_typec_connector_unregister_listener(struct usb_typec_connector_listener *listener);
+#else
+static inline int usb_typec_connector_update(struct fwnode_handle *fwnode,
+					     enum usb_typec_connector_state state)
+{
+	return 0;
+}
+
+static inline void usb_typec_connector_unregister(struct fwnode_handle *fwnode)
+{
+}
+
+static inline void
+usb_typec_connector_register_listener(struct usb_typec_connector_listener *listener)
+{
+}
+
+static inline void
+usb_typec_connector_unregister_listener(struct usb_typec_connector_listener *listener)
+{
+}
+#endif
 
 #endif /* __LINUX_USB_TYPEC_H */

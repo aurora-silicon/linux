@@ -132,8 +132,11 @@ static int sn201202x_test_write_cmd(struct spmi_controller *ctrl, u8 opcode, u8 
 {
 	struct sn201202x_test *t = spmi_controller_get_drvdata(ctrl);
 
-	if (opcode == SPMI_CMD_ZERO_WRITE && !t->asleep)
+	if (opcode == SPMI_CMD_ZERO_WRITE && !t->asleep) {
 		t->selected = buf[0];
+		if (!t->sn.select_polled)
+			complete(&t->sn.select_completion);
+	}
 	if (opcode == SPMI_CMD_EXT_WRITE && addr == 0xa0 && t->events && !t->asleep &&
 	    len == sizeof(u64)) {
 		if (t->selected == SN201202X_TEST_INT_MASK1)
@@ -519,6 +522,31 @@ static void sn201202x_unconfirmed_idle_sleep_failed_wakeup_test(struct kunit *te
 	t->wakeup_error = 0;
 	KUNIT_EXPECT_EQ(test, sn201202x_test_access(t), 0);
 	KUNIT_EXPECT_FALSE(test, t->asleep);
+}
+
+/* A command on a port with select notifications can span several accesses. */
+static void sn201202x_idle_command_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_port(test);
+	struct tps6598x *tps = &t->sn.cd.tps;
+
+	t->sn.select_polled = false;
+	tps->sleep_event = NULL;
+	KUNIT_ASSERT_EQ(test, pm_runtime_suspend(t->dev), 0);
+
+	scoped_guard(mutex, &tps->lock) {
+		KUNIT_ASSERT_EQ(test, sn201202x_test_access(t), 0);
+		KUNIT_EXPECT_EQ(test, t->wakeups, 1U);
+		/* Autosuspend races the interval between two register accesses. */
+		KUNIT_EXPECT_EQ(test, pm_runtime_suspend(t->dev), -EAGAIN);
+		KUNIT_EXPECT_FALSE(test, t->asleep);
+		KUNIT_EXPECT_EQ(test, sn201202x_test_access(t), 0);
+		KUNIT_EXPECT_EQ(test, t->wakeups, 1U);
+	}
+	KUNIT_EXPECT_EQ(test, pm_runtime_suspend(t->dev), 0);
+	KUNIT_EXPECT_TRUE(test, t->asleep);
+	KUNIT_EXPECT_EQ(test, t->sleeps, 2U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), 0);
 }
 
 /* A display link keeps it awake. */
@@ -2459,6 +2487,7 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_idle_sleep_gives_up_test),
 	KUNIT_CASE(sn201202x_idle_sleep_tries_restart_test),
 	KUNIT_CASE(sn201202x_unconfirmed_idle_sleep_failed_wakeup_test),
+	KUNIT_CASE(sn201202x_idle_command_test),
 	KUNIT_CASE(sn201202x_display_link_test),
 	KUNIT_CASE(sn201202x_display_unplugged_test),
 	KUNIT_CASE(sn201202x_dbma_test),

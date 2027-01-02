@@ -50,9 +50,9 @@
 #define TPS_REG_MAX	0x7f
 
 /*
- * Whether an open "command" file holds the controller in "DBMa". Read
- * without tps->lock, by runtime suspend: remove unregisters only once the
- * bus has woken the controller, so no runtime suspend runs then.
+ * Whether an open "command" file holds the controller in "DBMa".
+ * Remove unregisters only once the bus has woken the controller,
+ * so no runtime suspend runs then.
  */
 bool tipd_debugfs_dbma_held(struct tps6598x *tps)
 {
