@@ -2610,7 +2610,7 @@ int main(void)
     dcps[1].external_prepared = true;
     external_probe_error = -EIO;
     assert(apple_drm_init_dcp(&master) == -EIO);
-    assert(probes[1] == 1 && node_puts == 1);
+    assert(probes[1] == 1 && node_puts == 1 && references == released);
 
     /* The panel's processor must come up before the boot framebuffer goes. */
     for (unsigned int failure = 0; failure < 2; failure++) {
@@ -2618,6 +2618,7 @@ int main(void)
         dcps[1].external_prepared = true;
         if (failure) start_error[0] = -EIO; else ready_error[0] = -ETIMEDOUT;
         assert(apple_drm_init_dcp(&master) == -ENODEV);
+        assert(references == released);
         assert(start_report_flushes == 0);
         /* A processor that did not start is not waited for. */
         assert(starts[0] == 1 && waits[0] == (int)!failure && waits[1] == 1);
@@ -2626,12 +2627,12 @@ int main(void)
     initial(true);
     dcps[1].external_prepared = true;
     ready_error[1] = -ETIMEDOUT;
-    assert(apple_drm_init_dcp(&master) == 0);
+    assert(apple_drm_init_dcp(&master) == 0 && references == released);
     assert(start_report_flushes == 1);
     initial(true);
     dcps[1].external_prepared = true;
     start_error[1] = -EIO;
-    assert(apple_drm_init_dcp(&master) == 0 && waits[1] == 0);
+    assert(apple_drm_init_dcp(&master) == 0 && waits[1] == 0 && references == released);
     assert(start_report_flushes == 1);
     puts("PASS: automatic hardware/firmware matching, delayed/preflight-failed providers, synchronous publication, readiness rejection, boot framebuffer kept without the panel processor");
     return 0;

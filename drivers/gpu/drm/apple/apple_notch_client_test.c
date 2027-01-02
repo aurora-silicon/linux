@@ -236,12 +236,101 @@ static void commit_tail_hdcp_before_hw_done(struct kunit *test)
 }
 #endif
 
+static void apple_crtc_test_pdev_unregister(void *data)
+{
+	platform_device_unregister(data);
+}
+
+static const struct drm_plane_funcs apple_crtc_test_plane_funcs = {
+	.destroy = drm_plane_cleanup,
+	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
+};
+
+static const u32 apple_crtc_test_formats[] = { DRM_FORMAT_XRGB8888 };
+
+/* CRTC owns a struct device reference on its DCP platform_device until cleanup. */
+static void apple_crtc_cleanup_puts_dcp_ref(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct device *dev;
+	struct apple_drm_private *apple;
+	struct drm_plane *plane1, *plane2;
+	struct apple_crtc *crtc1, *crtc2;
+	unsigned int base_refs;
+
+	pdev = platform_device_register_simple("apple-crtc-dcp-ref-test",
+					       PLATFORM_DEVID_NONE, NULL, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(pdev));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_crtc_test_pdev_unregister,
+						  pdev),
+			0);
+
+	plane1 = kunit_kzalloc(test, sizeof(*plane1), GFP_KERNEL);
+	plane2 = kunit_kzalloc(test, sizeof(*plane2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, plane1);
+	KUNIT_ASSERT_NOT_NULL(test, plane2);
+
+	dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	apple = drm_kunit_helper_alloc_drm_device(test, dev, struct apple_drm_private, drm,
+						  DRIVER_MODESET | DRIVER_ATOMIC);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, apple);
+
+	KUNIT_ASSERT_EQ(test,
+			drm_universal_plane_init(&apple->drm, plane1, 0,
+						 &apple_crtc_test_plane_funcs,
+						 apple_crtc_test_formats,
+						 ARRAY_SIZE(apple_crtc_test_formats),
+						 NULL, DRM_PLANE_TYPE_PRIMARY, NULL),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			drm_universal_plane_init(&apple->drm, plane2, 0,
+						 &apple_crtc_test_plane_funcs,
+						 apple_crtc_test_formats,
+						 ARRAY_SIZE(apple_crtc_test_formats),
+						 NULL, DRM_PLANE_TYPE_PRIMARY, NULL),
+			0);
+
+	/* Freed by apple_crtc_cleanup(). */
+	crtc1 = kzalloc_obj(*crtc1);
+	KUNIT_ASSERT_NOT_NULL(test, crtc1);
+	KUNIT_ASSERT_EQ(test,
+			drm_crtc_init_with_planes(&apple->drm, &crtc1->base,
+						  plane1, NULL,
+						  &apple_crtc_funcs, NULL),
+			0);
+
+	base_refs = kref_read(&pdev->dev.kobj.kref);
+	apple_crtc_set_dcp(crtc1, pdev);
+	KUNIT_EXPECT_PTR_EQ(test, crtc1->dcp, pdev);
+	KUNIT_EXPECT_EQ(test, kref_read(&pdev->dev.kobj.kref), base_refs + 1);
+
+	/* A CRTC whose dcp pointer is NULL must also clean up safely. */
+	crtc2 = kzalloc_obj(*crtc2);
+	KUNIT_ASSERT_NOT_NULL(test, crtc2);
+	KUNIT_ASSERT_EQ(test,
+			drm_crtc_init_with_planes(&apple->drm, &crtc2->base,
+						  plane2, NULL,
+						  &apple_crtc_funcs, NULL),
+			0);
+
+	apple_crtc_cleanup(&crtc2->base);
+	KUNIT_EXPECT_EQ(test, kref_read(&pdev->dev.kobj.kref), base_refs + 1);
+
+	apple_crtc_cleanup(&crtc1->base);
+	KUNIT_EXPECT_EQ(test, kref_read(&pdev->dev.kobj.kref), base_refs);
+}
+
 static struct kunit_case notch_client_test_cases[] = {
 	KUNIT_CASE(notch_choice_ends_with_client),
 	KUNIT_CASE(notch_choice_kept_over_vt_switch),
 	KUNIT_CASE(notch_choice_kept_before_commit_tail),
 	KUNIT_CASE(notch_sysfs_choice_outlives_client),
 	KUNIT_CASE(notch_change_invalidates_v27_idle),
+	KUNIT_CASE(apple_crtc_cleanup_puts_dcp_ref),
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
 	KUNIT_CASE(commit_tail_hdcp_before_hw_done),
 #endif
