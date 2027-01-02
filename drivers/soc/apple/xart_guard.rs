@@ -1341,6 +1341,7 @@ mod tests {
         assert_eq!(level(-1, profile::T6020.xart_guard), Some(1));
         assert_eq!(level(-1, profile::T6020_SEPOS13.xart_guard), Some(1));
         assert_eq!(level(-1, profile::T8112.xart_guard), Some(1));
+        assert_eq!(level(-1, profile::T8112_SEPOS13.xart_guard), Some(1));
         assert_eq!(level(-1, profile::T8122.xart_guard), Some(1));
         assert_eq!(level(-1, profile::T6030.xart_guard), Some(1));
         // Off on the Neo, whose Linux records predate the list.
