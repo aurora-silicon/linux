@@ -1745,9 +1745,10 @@ struct AopData {
     epic_v4: bool,
     /// Runs the service registrations one at a time; drained on removal.
     registration_queue: OwnedQueue,
-    /// The services that have a device, registered or queued. Taken to queue
-    /// a registration and by the start of removal, so that nothing is queued
-    /// once the queue drains. Never held across a drain.
+    /// The services in use, those with a device registered or queued. Taken
+    /// to queue a registration, to look a service up and by the start of
+    /// removal, so that nothing is queued once the queue drains. Never held
+    /// across a drain.
     #[pin]
     registration_gate: Mutex<aop_services::Claims>,
     motion: Arc<Mutex<MotionCalibration>>,
@@ -2160,7 +2161,7 @@ impl AopData {
                 ep.drop_message(
                     &self.dev,
                     fmt!(
-                        "service \"{}\" on channel {}: {:?} (its name or channel has a device)",
+                        "service \"{}\" on channel {}: {:?} (its name or channel is in use)",
                         BStr::from_bytes(name),
                         channel,
                         e
