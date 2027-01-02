@@ -227,6 +227,7 @@ struct apple_pcie_port {
 	bool hib_config_blocked;
 	bool hib_link_up;
 	bool hib_cold;
+	bool hib_retrained;
 	bool managed;
 };
 
@@ -624,6 +625,24 @@ int main(void)
 	assert(!apple_pcie_hib_config_blocked(&pcie, &fake_sub_bus, PCI_DEVFN(0, 0)));
 	port.hib_config_blocked = true;
 	assert(apple_pcie_hib_config_blocked(&pcie, &fake_sub_bus, PCI_DEVFN(0, 0)));
+	port.hib_config_blocked = false;
+
+	/*
+	 * A cold port with a running root complex: its root port stays open. What is
+	 * behind the managed radio's waits for the bridge, other ports are as before.
+	 */
+	port.hib_cold = true;
+	assert(!apple_pcie_hib_config_blocked(&pcie, &fake_sub_bus, PCI_DEVFN(0, 0)));
+	port.managed = true;
+	assert(!apple_pcie_hib_config_blocked(&pcie, &fake_root_bus, PCI_DEVFN(2, 0)));
+	assert(apple_pcie_hib_config_blocked(&pcie, &fake_sub_bus, PCI_DEVFN(0, 0)));
+	assert(apple_pcie_hib_config_blocked(&pcie, &fake_sub_bus, PCI_DEVFN(0, 1)));
+	port.hib_retrained = true;
+	assert(!apple_pcie_hib_config_blocked(&pcie, &fake_sub_bus, PCI_DEVFN(0, 0)));
+	port.hib_cold = false;
+	port.hib_retrained = false;
+	assert(!apple_pcie_hib_config_blocked(&pcie, &fake_sub_bus, PCI_DEVFN(0, 0)));
+	port.managed = false;
 
 	/* 1. Bootloader-trained port acquires GPIOs with GPIOD_ASIS and links PWREN at probe */
 	reset_env();
@@ -820,6 +839,9 @@ def check_setup_port_wiring(src: str, sleep_src: str, smc_src: str) -> None:
     phased = extract_function(src, "apple_pcie_hib_ports_phased")
     if "gpiod_direction_output(port->perst_gpio, 1)" not in phased:
         raise AssertionError("apple_pcie_hib_ports_phased must assert PERST# via gpiod_direction_output")
+    port_up = extract_function(src, "apple_pcie_hib_port_up")
+    if not -1 < port_up.find("apple_pcie_hib_radio_usable(") < port_up.find("for (attempt"):
+        raise AssertionError("apple_pcie_hib_port_up must ask for the radio's DART before the slot gets power")
     reset_ep = extract_function(src, "apple_pcie_port_reset_endpoint")
     if "gpiod_direction_output(port->perst, 1)" not in reset_ep:
         raise AssertionError("apple_pcie_port_reset_endpoint must assert PERST# via gpiod_direction_output")
@@ -926,6 +948,10 @@ def check_setup_port_wiring(src: str, sleep_src: str, smc_src: str) -> None:
 
 
 def apply_mutation(src: str, sleep_src: str, smc_src: str, mutation: str) -> tuple[str, str, str]:
+    if mutation == "cold-radio-config-open":
+        old = "\t\treturn downstream && port->managed && READ_ONCE(port->hib_cold) &&\n\t\t       !READ_ONCE(port->hib_retrained);"
+        assert old in src
+        return src.replace(old, "\t\treturn false;", 1), sleep_src, smc_src
     if mutation == "drop-boot-trained-gpios":
         old = "\t\t} else {\n\t\t\tret = apple_pcie_get_port_gpios(pcie, port, np,\n\t\t\t\t\t\t\tGPIOD_ASIS);\n\t\t\tif (ret)\n\t\t\t\tgoto err_teardown;\n\t\t}"
         assert old in src
@@ -1421,6 +1447,7 @@ int main(void)
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mutation", choices=[
+        "cold-radio-config-open",
         "drop-boot-trained-gpios",
         "wrong-reset-direction",
         "drop-aux-phased-guard",

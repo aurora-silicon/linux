@@ -2350,6 +2350,23 @@ static int apple_dart_managed_admit(struct apple_dart *dart, bool *init_bypass)
 	return 0;
 }
 
+/* Whether the radio's DART still lets it do DMA: its host asks before it starts the link. */
+int apple_dart_radio_usable(struct device *dev)
+{
+	struct apple_dart *dart;
+
+	if (!dev || dev->driver != &apple_dart_driver.driver)
+		return -ENODEV;
+	dart = dev_get_drvdata(dev);
+	if (!dart || !dart->managed_sids)
+		return -ENODEV;
+	/* Cleared last by its resume: pairs with apple_dart_resume_retained(). */
+	if (smp_load_acquire(&dart->s2idle_kept))
+		return -EBUSY;
+	return READ_ONCE(dart->managed_failed) ? -EIO : 0;
+}
+EXPORT_SYMBOL_GPL(apple_dart_radio_usable);
+
 /* The host may start its cold link only before any owned root is published. */
 int apple_dart_radio_check_idle(struct device *dev)
 {
@@ -7751,6 +7768,11 @@ static int apple_dart_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, -EINVAL, "invalid apple,sid16-page\n");
 	}
 	spin_lock_init(&dart->managed_lock);
+	if (dart->managed_sids) {
+		ret = apple_dart_managed_hib_init(dart);
+		if (ret)
+			return ret;
+	}
 	ret = apple_dart_cio_init(dart, resource_size(res), j713_display);
 	if (ret)
 		return ret;
@@ -9393,9 +9415,18 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 			/* Powered down by its DCP, which restores it at power-up. */
 			if (READ_ONCE(dart->host_off))
 				return 0;
-			return -EBUSY;
+			/*
+			 * The radio's DART stays on while a hibernation image is
+			 * taken and written, as in suspend-to-idle. After a cold
+			 * boot it is set up again from what is saved here.
+			 */
+			if (!dart->hib_freeze || !dart->managed_sids ||
+			    apple_dart_has_borrowed(dart))
+				return -EBUSY;
 		}
 		apple_dart_save_state(dart);
+		if (dart->hib_freeze && dart->managed_sids)
+			apple_dart_managed_hib_save(dart);
 		dart->s2idle_kept = true;
 		return 0;
 	}
@@ -9620,17 +9651,47 @@ static int apple_dart_invalidate_each_stream(struct apple_dart *dart)
  */
 static int apple_dart_resume_retained(struct apple_dart *dart)
 {
+	int ret = 0;
+
 	if (!dart->s2idle_kept)
 		return -EBUSY;
-	dart->s2idle_kept = false;
+	/* Not known whether another boot loaded the image: taken as so. */
+	if (dart->managed_sids && pm_hibernate_restored_cold()) {
+		/* The fault handler's quarantine must not mix with the write-back. */
+		if (dart->irq > 0)
+			disable_irq(dart->irq);
+		if (READ_ONCE(dart->managed_failed)) {
+			/* No error, so that the handler still runs. */
+			dev_err(dart->dev, "fault before the restore, radio stays quarantined\n");
+			apple_dart_managed_quarantine(dart);
+		} else {
+			int err = apple_dart_managed_hib_restore(dart);
+
+			if (err) {
+				/* No error here either: the mark keeps the radio off. */
+				dev_err(dart->dev, "not set up again after hibernation: %d\n", err);
+				apple_dart_managed_quarantine(dart);
+			} else if (apple_dart_fault_pending(dart)) {
+				/* Not left to the handler: the host may ask before it runs. */
+				apple_dart_managed_quarantine(dart);
+			}
+		}
+		if (dart->irq > 0)
+			enable_irq(dart->irq);
+		goto out;
+	}
 	if (apple_dart_state_retained(dart))
-		return 0;
+		goto out;
 
 	dev_err(dart->dev, "retained DMA state lost in suspend-to-idle\n");
 	if (dart->managed_sids)
 		apple_dart_managed_quarantine(dart);
 	apple_dart_quarantine_borrowed(dart, "retained DMA state lost in suspend-to-idle");
-	return -EIO;
+	ret = -EIO;
+out:
+	/* After any quarantine: pairs with apple_dart_radio_usable(). */
+	smp_store_release(&dart->s2idle_kept, false);
+	return ret;
 }
 
 /*
@@ -10785,12 +10846,29 @@ static int apple_dart_pm_resume_noirq(struct device *dev)
 		0 : apple_dart_sys_resume_noirq(dev);
 }
 
+/*
+ * No sleep target is set during a hibernation, which apple_dart_suspend() takes
+ * for a runtime suspend: tell it. It always runs in this phase, not in the noirq
+ * one: hibernation_snapshot() clears the firmware sleep flags, only ACPI sets them
+ * for a hibernation, and a managed sleep never freezes devices.
+ */
+static __maybe_unused int apple_dart_freeze(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+	int ret;
+
+	dart->hib_freeze = true;
+	ret = apple_dart_system_suspend(dev);
+	dart->hib_freeze = false;
+	return ret;
+}
+
 static const struct dev_pm_ops apple_dart_pm_ops = {
 	.suspend = pm_sleep_ptr(apple_dart_pm_suspend),
 	.resume = pm_sleep_ptr(apple_dart_pm_resume),
-	.freeze = pm_sleep_ptr(apple_dart_system_suspend),
+	.freeze = pm_sleep_ptr(apple_dart_freeze),
 	.thaw = pm_sleep_ptr(apple_dart_system_resume),
-	.poweroff = pm_sleep_ptr(apple_dart_system_suspend),
+	.poweroff = pm_sleep_ptr(apple_dart_freeze),
 #ifdef CONFIG_HIBERNATION
 	.restore = apple_dart_restore,
 #else

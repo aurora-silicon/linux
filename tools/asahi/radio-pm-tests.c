@@ -23,8 +23,12 @@ typedef uint64_t u64;
 #define dev_err(...) ((void)0)
 #define dev_info(...) ((void)0)
 #define dev_emerg(...) ((void)0)
+#define U64_MAX UINT64_MAX
+struct device_driver {
+	const char *name;
+};
 struct device {
-	int unused;
+	struct device_driver *driver;
 };
 struct task_struct {
 	int unused;
@@ -34,11 +38,16 @@ struct pci_dev {
 	struct device dev;
 	u16 command;
 	int writes;
-	bool fail_write, state_saved;
+	bool fail_write, state_saved, disconnected;
 };
+static bool pci_dev_is_disconnected(struct pci_dev *p) { return p->disconnected; }
 struct apple_radio_sleep;
+struct apple_pcie_port {
+	bool hib_config_blocked;
+};
 struct apple_pcie {
 	struct device *dev;
+	unsigned int managed_sids;
 	int lock;
 	unsigned int radio_writers;
 	bool radio_closed;
@@ -76,7 +85,8 @@ struct apple_radio_sleep {
 	enum apple_radio_phase phase;
 	bool bound, host_suspended, snapshot, recovery_ready, config_ready;
 	struct pci_dev *root;
-	void *port;
+	struct apple_pcie_port *port;
+	bool ports_pending;
 };
 static struct apple_radio_sleep *apple_pcie_radio_active;
 static bool irqoff, fw_suspend, fw_resume;
@@ -226,9 +236,26 @@ static void apple_radio_ports_restore(struct apple_radio_sleep *rs)
 	ports_restored++;
 }
 
+static struct apple_pcie host;
+static int begins;
+
+static struct apple_pcie *apple_pcie_lookup(struct device *dev)
+{
+	(void)dev;
+	return &host;
+}
+
+static int apple_radio_begin(struct apple_radio_sleep *rs, u64 generation)
+{
+	assert(generation == rs->generation + 1);
+	begins++;
+	return 0;
+}
+
 /* ACTUAL_FUNCTIONS */
 static struct apple_radio_sleep s;
-static struct apple_pcie host;
+static struct apple_pcie_port port;
+static struct device_driver wifi_driver = { "brcmfmac" }, bt_driver = { "hci_bcm4377" };
 static struct pci_dev wifi, bt, root;
 static void fresh(void)
 {
@@ -239,6 +266,12 @@ static void fresh(void)
 	wifi.command = bt.command = 7;
 	s.fn[0].pdev = &wifi;
 	s.fn[1].pdev = &bt;
+	wifi.dev.driver = &wifi_driver;
+	bt.dev.driver = &bt_driver;
+	port.hib_config_blocked = false;
+	s.port = &port;
+	begins = 0;
+	host.managed_sids = 6;
 	s.pcie = &host;
 	host.radio = &s;
 	s.bound = true;
@@ -267,6 +300,17 @@ static void fresh(void)
 }
 int main(void)
 {
+	/* A port given up after a hibernation refuses the sleep before a device suspends. */
+	fresh();
+	assert(!apple_pcie_radio_prepare(NULL) && begins == 1);
+	port.hib_config_blocked = true;
+	assert(apple_pcie_radio_prepare(NULL) == -ENODEV && begins == 1);
+	fw_suspend = false;
+	assert(!apple_pcie_radio_prepare(NULL) && begins == 1);
+	/* The same for a single function that was not restored. */
+	fresh();
+	bt.disconnected = true;
+	assert(apple_pcie_radio_prepare(NULL) == -ENODEV && !begins);
 	fresh();
 	assert(apple_radio_seal(&s, 8) == -ESTALE);
 	assert(!wifi.writes);

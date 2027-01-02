@@ -51,6 +51,7 @@ typedef unsigned int gfp_t;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define READ_ONCE(x) (x)
+#define smp_store_release(p, v) (*(p) = (v))
 #define DART_MAX_STREAMS 32
 #define DART_MAX_TTBR 4
 #define DART_TCR(d, sid) (0x100 + 4 * (sid))
@@ -82,6 +83,7 @@ struct apple_dart {
     struct apple_dart_dcp *dcp, *frontend[2];
     void *dev;
     unsigned int num_streams;
+    int irq;
     u32 ias;
     u32 save_tcr[DART_MAX_STREAMS], save_ttbr[DART_MAX_STREAMS][DART_MAX_TTBR];
     u32 regs[0x400 / 4];
@@ -90,6 +92,15 @@ struct apple_dart_stream_map { struct apple_dart *dart; unsigned long sidmap[4];
 static u32 apple_dart_readl(struct apple_dart *d, unsigned int o) { return d->regs[o / 4]; }
 static unsigned long disabled;
 static void apple_dart_hw_disable_dma(struct apple_dart_stream_map *m) { disabled |= m->sidmap[0]; }
+static int restored_cold, hib_restores, hib_restore_ret;
+static bool irq_off, fault_pending;
+static bool apple_dart_fault_pending(struct apple_dart *d) { assert(irq_off); return fault_pending; }
+static void disable_irq(int irq) { assert(irq == 7 && !irq_off); irq_off = true; }
+static void enable_irq(int irq) { assert(irq == 7 && irq_off); irq_off = false; }
+static int pm_hibernate_restored_cold(void) { return restored_cold; }
+/* The host may not take the DART for ready before this is done. */
+static int apple_dart_managed_hib_restore(struct apple_dart *d)
+{ assert(d->s2idle_kept && irq_off && !d->managed_failed); hib_restores++; return hib_restore_ret; }
 
 enum { IOMMU_DOMAIN_UNMANAGED, IOMMU_DOMAIN_DMA, IOMMU_DOMAIN_DMA_FQ };
 struct iommu_domain { unsigned int type; struct { u64 aperture_start; } geometry; };
@@ -137,6 +148,7 @@ static void setup(void)
     front1 = (struct apple_dart_dcp){ .sid = 1, .dart = &d };
     d.hw = &hw;
     d.num_streams = 16;
+    d.irq = 7;
     d.managed_sids = BIT(1) | BIT(2);
     d.dcp = &dcp;
     d.frontend[0] = &front0;
@@ -201,6 +213,37 @@ int main(void)
     memset(d.save_tcr, 0, sizeof(d.save_tcr));
     memset(d.save_ttbr, 0, sizeof(d.save_ttbr));
     expect_quarantined(apple_dart_resume_retained(&d));
+
+    /* Restored from hibernation by another boot: set up again, not compared. */
+    setup();
+    restored_cold = 1;
+    memset(d.regs, 0, sizeof(d.regs));
+    assert(apple_dart_resume_retained(&d) == 0 && hib_restores == 1);
+    assert(!d.managed_failed && !disabled && !errors && !d.s2idle_kept);
+    /* The same if the loading kernel left no record. */
+    setup();
+    restored_cold = -ENODATA;
+    memset(d.regs, 0, sizeof(d.regs));
+    assert(apple_dart_resume_retained(&d) == 0 && hib_restores == 2);
+    assert(!d.managed_failed && !disabled && !errors && !d.s2idle_kept);
+    /* That failed: the radio gets no more DMA. */
+    setup();
+    hib_restore_ret = -EIO;
+    assert(apple_dart_resume_retained(&d) == 0 && hib_restores == 3);
+    assert(d.managed_failed && disabled == d.managed_sids && !d.s2idle_kept);
+    /* A fault before the restore: the streams are not set up, and stay quarantined. */
+    setup();
+    hib_restore_ret = 0;
+    d.managed_failed = true;
+    assert(apple_dart_resume_retained(&d) == 0 && hib_restores == 3 && !irq_off);
+    assert(d.managed_failed && disabled == d.managed_sids && !d.s2idle_kept);
+    /* A fault during the restore: quarantined before the handler runs. */
+    setup();
+    fault_pending = true;
+    assert(apple_dart_resume_retained(&d) == 0 && hib_restores == 4 && !irq_off);
+    assert(d.managed_failed && disabled == d.managed_sids && !d.s2idle_kept);
+    fault_pending = false;
+    restored_cold = 0;
 
     /* No suspend-to-idle suspend: refused, nothing quarantined. */
     setup();

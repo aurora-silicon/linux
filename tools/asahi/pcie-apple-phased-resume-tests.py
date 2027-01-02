@@ -145,6 +145,7 @@ struct apple_pcie_port {
 	int start_calls;
 	int disconnect_calls;
 	int refclk_ret;
+	int radio_ret;
 };
 
 struct apple_pcie {
@@ -245,6 +246,11 @@ static void apple_pcie_port_writel(struct apple_pcie_port *port, u32 val, u32 of
 	}
 }
 
+static void apple_pcie_port_disable_irq(struct apple_pcie_port *port)
+{
+	port->irq_enabled = false;
+}
+
 static void apple_pcie_port_enable_irq(struct apple_pcie_port *port)
 {
 	bool link_up = port->link_up_after_polls &&
@@ -278,6 +284,12 @@ static void usleep_range(unsigned long min, unsigned long max)
 })
 
 #define dev_err(dev, fmt, ...) do { (void)(dev); } while (0)
+
+static int apple_pcie_hib_radio_usable(struct apple_pcie *pcie, struct apple_pcie_port *port)
+{
+	(void)pcie;
+	return port->radio_ret;
+}
 
 /* PRODUCTION_CODE */
 
@@ -421,6 +433,23 @@ int main(void)
 	assert(!p1.hib_config_blocked && p1.hib_link_up && p1.disconnect_calls == 0);
 	assert(!p2.hib_config_blocked && p2.hib_link_up && p2.disconnect_calls == 0);
 
+	/* 5. The radio's DART did not come back: its slot gets no power, the other port trains. */
+	memset(&pcie, 0, sizeof(pcie));
+	pcie.dev = &dev;
+	pcie.hw = &hw;
+	INIT_LIST_HEAD(&pcie.ports);
+	memset(&pwren0, 0, sizeof(pwren0));
+	memset(&pwren1, 0, sizeof(pwren1));
+	init_port(&pcie, &p0, &np0, &perst0, &pwren0, 0, 1);
+	init_port(&pcie, &p1, &np1, &perst1, &pwren1, 1, 1);
+	p0.radio_ret = -EIO;
+
+	apple_pcie_hib_ports_phased(&pcie);
+
+	assert(pwren0.value == 0 && p0.start_calls == 0 && !p0.irq_enabled);
+	assert(p0.hib_config_blocked && !p0.hib_link_up && p0.disconnect_calls == 1);
+	assert(pwren1.value == 1 && p1.hib_retrained && p1.irq_enabled);
+
 	printf("pcie-apple-phased-resume-tests: all assertions passed\n");
 	return 0;
 }
@@ -431,8 +460,8 @@ def apply_mutation(src: str, mutation: str | None) -> str:
     if not mutation:
         return src
     if mutation == "unmask-before-link-up":
-        old = "\t\tret = apple_pcie_hib_port_start(pcie, port);\n\t\tif (ret)\n\t\t\tapple_pcie_hib_port_failed(pcie, port, ret);"
-        new = "\t\tret = apple_pcie_hib_port_start(pcie, port);\n\t\tif (ret) {\n\t\t\tapple_pcie_hib_port_failed(pcie, port, ret);\n\t\t\tcontinue;\n\t\t}\n\t\tapple_pcie_port_enable_irq(port);"
+        old = "\t\tret = apple_pcie_hib_port_start(pcie, port);\n\t\tif (ret)\n\t\t\tapple_pcie_hib_port_failed(pcie, port, \"S2R\", ret);"
+        new = "\t\tret = apple_pcie_hib_port_start(pcie, port);\n\t\tif (ret) {\n\t\t\tapple_pcie_hib_port_failed(pcie, port, \"S2R\", ret);\n\t\t\tcontinue;\n\t\t}\n\t\tapple_pcie_port_enable_irq(port);"
         assert old in src
         return src.replace(old, new, 1)
     if mutation == "skip-link-up-ack":
