@@ -552,6 +552,19 @@ pub(crate) const G15C_26B123: Layout = Layout {
     ..G15S_26B123
 };
 
+/// The six contiguous MCC windows of the narrower G15C use the same per-bank
+/// mapping. The live fabric must match this span before any bank is mapped.
+pub(crate) const G15C_26B123_SIX_MCC: Layout = Layout {
+    loaders: &G15C_SIX_MCC_LOADERS,
+    ..G15C_26B123
+};
+
+const G15C_SIX_MCC_LOADERS: [Loader; LOADER_COUNT] = {
+    let mut out = G15C_LOADERS;
+    out[3].length = 6 * out[3].requested;
+    out
+};
+
 /// [`POWER_CEILING_U32`] without the word at 0x279e: it lies in the sensor tables that G15C has
 /// wider, and no G15 image reads it.
 const POWER_CEILING_G15C: &[usize] = POWER_CEILING_U32.split_last().expect("the ceiling words").1;
@@ -1043,6 +1056,7 @@ const fn retention_fits(layout: &Layout) -> bool {
     }
 }
 const _: () = assert!(layout_fits(&V25G83) && layout_fits(&V26B123) && layout_fits(&G15S_26B123));
+const _: () = assert!(layout_fits(&G15C_26B123_SIX_MCC));
 const _: () = assert!(layout_fits(&G15G_26B123) && layout_fits(&G15C_26B123));
 const _: () = assert!(match G15G_26B123.state_bound {
     Some(at) =>
