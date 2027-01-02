@@ -1215,6 +1215,7 @@ ASAHI_TESTS = {
                                    'early-empty-retire', 'no-compute-recheck',
                                    'ignore-overlap-flag', 'pick-dependent-render',
                                    'keep-recheck-on-stop', 'keep-pmp-floor-on-failure',
+                                   'keep-pmp-agx-on-failure',
                                    'charge-stopped-compute', 'charge-stopped-render',
                                    'drop-ended-compute', 'drop-ended-render'), out()),
     'g15-boot-filled-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],

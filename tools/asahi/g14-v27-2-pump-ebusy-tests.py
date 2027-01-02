@@ -97,6 +97,8 @@ def build_harness(mutation=None):
         'fn pmgr_gpu_busy_put() {}',
         'static PMP_FLOOR: StdMutex<Vec<bool>> = StdMutex::new(Vec::new());',
         'fn pmp_floor_gpu_activity(busy: bool) { PMP_FLOOR.lock().unwrap().push(busy); }',
+        'static PMP_AGX: StdMutex<Vec<bool>> = StdMutex::new(Vec::new());',
+        'fn pmp_agx_activity(busy: bool) { PMP_AGX.lock().unwrap().push(busy); }',
     ])
     state_impl = extract_item(g14_src, 'impl State {\n    /// Stop publishing')
     rt_impl = extract_item(g14_src, 'impl Runtime {')
@@ -221,6 +223,10 @@ def build_harness(mutation=None):
         rt_methods['stop'] = rt_methods['stop'].replace(old, 'let _ = state;', 1)
     elif mutation == 'keep-pmp-floor-on-failure':
         old = '        pmp_floor_gpu_activity(false);\n'
+        assert old in rt_methods['fail_all']
+        rt_methods['fail_all'] = rt_methods['fail_all'].replace(old, '', 1)
+    elif mutation == 'keep-pmp-agx-on-failure':
+        old = '        state.release_pmp_agx();\n'
         assert old in rt_methods['fail_all']
         rt_methods['fail_all'] = rt_methods['fail_all'].replace(old, '', 1)
     elif mutation in ('charge-stopped-compute', 'drop-ended-compute'):
@@ -1301,6 +1307,7 @@ struct State {{
     waiting_ring: Option<FirmwareWait>,
     recheck: Option<Recheck>,
     gpu_busy_held: bool,
+    pmp_agx_held: bool,
     last_work: Option<Instant<Monotonic>>,
     tick: g14_v27_2_abi::TickWatch,
     clpc: Option<ClpcCap>,
@@ -1386,6 +1393,7 @@ impl Runtime {{
                 waiting_ring: None,
                 recheck: Some(Recheck::default()),
                 gpu_busy_held: false,
+                pmp_agx_held: false,
                 last_work: None,
                 tick: Default::default(),
                 clpc: None,
@@ -2653,6 +2661,59 @@ fn test_pmp_floor_follows_work_in_flight() {{
     assert_eq!(edges().last(), Some(&false));
 }}
 
+fn test_pmp_agx_vote_follows_work_in_flight() {{
+    // The T6000/T6001 PMP AGX vote is reference-counted, so begin/end must stay paired 1:1
+    // across compute/render retirement, idle stop, and failure followed by stop.
+    let edges = || PMP_AGX.lock().unwrap().clone();
+    reset_clock();
+    PMP_AGX.lock().unwrap().clear();
+
+    // Stopping an idle runtime never emits an unbalanced end.
+    let idle_rt = Runtime::new();
+    idle_rt.stop();
+    assert_eq!(edges(), Vec::<bool>::new());
+
+    let rt = Runtime::new();
+    let vm = mmu::Vm::new(1);
+    assert_eq!(rt.submit(Packet::compute(vm.clone(), 2)), Ok(()));
+    assert_eq!(edges(), [true]);
+    let (retired, stamp) = {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        (s.root.compute_retired.clone(), s.root.compute_stamp.clone())
+    }};
+    stamp.store(0x200, Ordering::SeqCst);
+    retired.store(1, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(edges(), [true], "one command is still in flight");
+    retired.store(2, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(edges(), [true, false]);
+
+    let queue = render::QueueRender::new();
+    assert_eq!(rt.submit(Packet::render(vm.clone(), queue)), Ok(()));
+    assert_eq!(edges(), [true, false, true]);
+    let render_done = rt.state.lock().as_ref().unwrap().root.render_done_flags.clone();
+    render_done[TILER].store(true, Ordering::SeqCst);
+    render_done[FRAGMENT].store(true, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(edges(), [true, false, true, false]);
+
+    // Fatal failure releases the vote once, and a later stop() must not emit a second end.
+    let hung = Packet::compute(vm, 1);
+    assert_eq!(rt.submit(hung.clone()), Ok(()));
+    assert_eq!(edges(), [true, false, true, false, true]);
+    {{
+        let mut g = rt.state.lock();
+        let s = g.as_mut().unwrap();
+        rt.fail_all(s, ETIMEDOUT);
+    }}
+    assert_eq!(hung.outcome(), Some(Err(ETIMEDOUT)));
+    assert_eq!(edges(), [true, false, true, false, true, false]);
+    rt.stop();
+    assert_eq!(edges(), [true, false, true, false, true, false]);
+}}
+
 fn test_last_free_pool_slot_waits_for_the_rest_to_settle() {{
     // linux#7122: every compute-budget slot but one is linked by the firmware and another
     // compute slot is running. Taking the last compute slot now could leave the compute
@@ -2937,6 +2998,7 @@ fn main() {{
     test_slot_search_reads_few_slots();
     test_unlink_deadline_ends_with_its_last_waiting_command();
     test_pmp_floor_follows_work_in_flight();
+    test_pmp_agx_vote_follows_work_in_flight();
     test_last_free_pool_slot_waits_for_the_rest_to_settle();
     test_compute_burst_leaves_budget_for_paired_render();
     test_clpc_cap_holds_the_performance_ceiling();
@@ -2963,7 +3025,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 38 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 39 cases passed");
 }}
 '''
 
