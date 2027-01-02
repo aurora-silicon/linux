@@ -2851,8 +2851,9 @@ impl SepData {
                 self.dev,
                 "Touch ID: the persisted identity keybag did not recover\n"
             );
-            // Only the 13.5 key store records the UUID it generated. An M2
-            // Pro/Max uses it through system firmware 26.3 and variant 5 after.
+            // Only the 13.5 key store records the UUID it generated. An M2 or
+            // M2 Pro/Max uses it through system firmware 26.3 and variant 5
+            // after.
             if self.profile.key_store == profile::KeyStore::Variant5
                 && stored.uuid_provenance() == crate::keybag::UuidProvenance::AsGenerated
             {
@@ -2872,7 +2873,7 @@ impl SepData {
             {
                 dev_err_ratelimited!(
                     self.dev,
-                    "Touch ID: failed to load the host-stored keybag (created either by the 13.5 fallback or by the variant-5 key store; if on M2 Pro/Max, please report this with the \"M2 Pro/Max on system firmware\" line)\n"
+                    "Touch ID: failed to load the host-stored keybag (created either by the 13.5 fallback or by the variant-5 key store; if on M2 or M2 Pro/Max, please report this with the \"on system firmware\" line)\n"
                 );
             }
             diag::keybag(diag::Keybag::Failed);

@@ -21,7 +21,8 @@
 //! * `T8140` / J700 (MacBook Neo, A18 Pro): iBoot boots sepOS before the AP
 //!   OS, so the driver uses the warm registration path.
 //! * `T8112` / J413, J415 (MacBook Air, M2): iBoot hands over a running SEP and
-//!   a powered sensor, so the driver uses the warm registration path.
+//!   a powered sensor, so the driver uses the warm registration path. Through
+//!   system firmware 26.3 the enclave speaks the T8103 key store.
 //! * `T8122` / J613, J615 (MacBook Air, M3): the T8112 warm registration with
 //!   the T8140 SEP DART aperture above 4 GiB.
 //! * `T6040` / J616s (MacBook Pro 16", M4 Pro): iBoot boots sepOS, so the
@@ -125,8 +126,9 @@ pub(crate) struct KeybagCreate {
 
 /// Which key-store protocol the enclave speaks. It follows the sepOS the
 /// firmware hands the SEP, not the SoC alone: the T8103 stub boots the 13.5
-/// (22G74) sepOS, whose request shapes are the 13.5 ones; the T6020 sepOS
-/// speaks them too through system firmware 26.3 (see [`t6020_profile`]).
+/// (22G74) sepOS, whose request shapes are the 13.5 ones; the T6020 and T8112
+/// sepOS speak them too through system firmware 26.3 (see [`t6020_profile`]
+/// and [`t8112_profile`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyStore {
     /// macOS 13.5's key store. Before any other request the endpoint is
@@ -439,6 +441,23 @@ pub(crate) const T8112: PlatformProfile = PlatformProfile {
     xart_guard: 1,
 };
 
+/// MacBook Air M2 (J413, J415) on system firmware through 26.3. Their enclave
+/// refuses the variant-5 create (status -13, empty reply: J413 on 14.4.1) and
+/// takes the 13.5 key store, as T8103 and T6020 through 26.3 do. Everything
+/// else is [`T8112`].
+pub(crate) const T8112_SEPOS13: PlatformProfile = PlatformProfile {
+    name: "T8112/J415 (13.5 key store)",
+    keybag_create: KeybagCreate {
+        variant: T8103.keybag_create.variant,
+        bag_type: T8103.keybag_create.bag_type,
+        arg: T8103.keybag_create.arg,
+    },
+    key_store: KeyStore::Sepos13 {
+        cpx_encryption_mode: 2,
+    },
+    ..T8112
+};
+
 /// MacBook Air M3 (J613, J615). The J613 and J615 ADTs (26.6.2, 25G83) are
 /// wired identically: the Mesa sensor (`R3`) sits on spi2 at `0x2a1108000`,
 /// 8 MHz, chip select 0, with the same `reg` bytes as J415's, so this keeps
@@ -685,11 +704,12 @@ pub(crate) fn machine_has(compatible: &[u8]) -> bool {
 }
 
 /// iBoot builds through 26.3's (betas 13822.80, release 13822.81) get the 13.5
-/// key store. The 26.0, 26.2 and 26.3 enclaves refuse the variant-5 create,
-/// while 26.6.2 and 27.0 take it; 26.4 and 26.5 are untested and keep variant
-/// 5, as before. Firmware from 26.4 on has an `mBoot-` build and never gets
-/// here.
-const T6020_SEPOS13_BEFORE: (u32, u32) = (13822, 82);
+/// key store on the M2 family (T8112 and T6020/T6021/T6022). The 14.4.1
+/// (T8112), 26.0, 26.2 and 26.3 (T6020/T6021) enclaves refuse the variant-5
+/// create, while 26.6.2 and 27.0 take it; 26.4 and 26.5 are untested and keep
+/// variant 5, as before. Firmware from 26.4 on has an `mBoot-` build and never
+/// gets here.
+const M2_SEPOS13_BEFORE: (u32, u32) = (13822, 82);
 
 /// The leading `major.minor` of an `iBoot-` build string, as m1n1 copies the
 /// machine's own iBoot into `asahi,iboot1-version` ("iBoot-13822.61.10").
@@ -720,10 +740,10 @@ fn parse_iboot_build(raw: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-fn t6020_uses_sepos13(iboot: Option<&[u8]>) -> bool {
+fn m2_uses_sepos13(iboot: Option<&[u8]>) -> bool {
     iboot
         .and_then(parse_iboot_build)
-        .is_some_and(|build| build < T6020_SEPOS13_BEFORE)
+        .is_some_and(|build| build < M2_SEPOS13_BEFORE)
 }
 
 /// `names` is the boot loader's `aurora,` name, then its old `asahi,` name.
@@ -746,18 +766,23 @@ fn shown(raw: &Option<KVec<u8>>) -> &kernel::str::BStr {
     kernel::str::BStr::from_bytes(&raw[..end])
 }
 
-/// The M2 Pro/Max profile for the machine's system firmware. Only an iBoot
-/// build through 26.3's selects the 13.5 key store; anything else, including
-/// a missing property, keeps [`T6020`], so a machine that works today keeps
-/// the encoding it works with.
-fn t6020_profile() -> &'static PlatformProfile {
+fn m2_profile(
+    family: &str,
+    sepos13_profile: &'static PlatformProfile,
+    variant5_profile: &'static PlatformProfile,
+) -> &'static PlatformProfile {
     let iboot = chosen_string([c"aurora,iboot1-version", c"asahi,iboot1-version"]);
     let firmware = chosen_string([c"aurora,system-fw-version", c"asahi,system-fw-version"]);
     let os_firmware = chosen_string([c"aurora,os-fw-version", c"asahi,os-fw-version"]);
-    let sepos13 = t6020_uses_sepos13(iboot.as_deref());
-    let profile = if sepos13 { &T6020_SEPOS13 } else { &T6020 };
+    let sepos13 = m2_uses_sepos13(iboot.as_deref());
+    let profile = if sepos13 {
+        sepos13_profile
+    } else {
+        variant5_profile
+    };
     pr_info_once!(
-        "M2 Pro/Max on system firmware {} ({}), OS firmware {}: using {}\n",
+        "{} on system firmware {} ({}), OS firmware {}: using {}\n",
+        family,
         shown(&firmware),
         shown(&iboot),
         shown(&os_firmware),
@@ -770,6 +795,21 @@ fn t6020_profile() -> &'static PlatformProfile {
     profile
 }
 
+/// The M2 Pro/Max profile for the machine's system firmware. Only an iBoot
+/// build through 26.3's selects the 13.5 key store; anything else, including
+/// a missing property, keeps [`T6020`], so a machine that works today keeps
+/// the encoding it works with.
+fn t6020_profile() -> &'static PlatformProfile {
+    m2_profile("M2 Pro/Max", &T6020_SEPOS13, &T6020)
+}
+
+/// The M2 (T8112) profile for the machine's system firmware. Only an iBoot
+/// build through 26.3's selects the 13.5 key store; anything else, including
+/// a missing property, keeps [`T8112`], so machines on 26.6.2+ keep variant 5.
+fn t8112_profile() -> &'static PlatformProfile {
+    m2_profile("M2", &T8112_SEPOS13, &T8112)
+}
+
 /// Select the profile for the running machine. An unsupported SoC is refused
 /// rather than guessed at, so the driver cannot run a handshake with the wrong
 /// geometry. A device tree that does not describe the SEP (no `apple,sep`
@@ -778,15 +818,22 @@ pub(crate) fn detect() -> Result<&'static PlatformProfile> {
     if crate::dt::sep_node().is_none() {
         return Err(ENODEV);
     }
-    select(&machine_has, &t6020_profile, &crate::dt::has_r3_sensor)
+    select(
+        &machine_has,
+        &t6020_profile,
+        &t8112_profile,
+        &crate::dt::has_r3_sensor,
+    )
 }
 
 /// The profile for a machine whose root `compatible` list `has` answers for,
-/// with `t6020` choosing the M2 Pro and Max key-store dialect and `r3_sensor`
-/// reporting whether the device tree describes an R3-generation Mesa sensor.
+/// with `t6020` and `t8112` choosing the M2-family key-store dialect and
+/// `r3_sensor` reporting whether the device tree describes an R3-generation
+/// Mesa sensor.
 fn select(
     has: &dyn Fn(&[u8]) -> bool,
     t6020: &dyn Fn() -> &'static PlatformProfile,
+    t8112: &dyn Fn() -> &'static PlatformProfile,
     r3_sensor: &dyn Fn() -> bool,
 ) -> Result<&'static PlatformProfile> {
     if has(b"apple,t8103") {
@@ -822,7 +869,7 @@ fn select(
         return Ok(&T8140);
     }
     if has(b"apple,t8112") {
-        return Ok(&T8112);
+        return Ok(t8112());
     }
     // Every profile below is SoC facts: the SEP, its DART window and
     // handshake, and the SPI controller the SoC wires to the Touch ID
@@ -895,7 +942,7 @@ mod tests {
         ];
         for (soc, board, admitted) in cases {
             let has = |c: &[u8]| c == soc || c == board;
-            let selected = select(&has, &|| &T6020, &|| false);
+            let selected = select(&has, &|| &T6020, &|| &T8112, &|| false);
             assert_eq!(
                 matches!(selected, Ok(profile) if profile.name == T8142.name),
                 admitted
@@ -905,17 +952,19 @@ mod tests {
 
     #[test]
     fn old_firmware_uses_the_legacy_key_store() {
-        assert!(t6020_uses_sepos13(Some(b"iBoot-13822.79.1\0")));
-        assert!(t6020_uses_sepos13(Some(b"iBoot-13821.999\0")));
-        assert!(t6020_uses_sepos13(Some(b"iBoot-13822.80\0")));
-        assert!(t6020_uses_sepos13(Some(b"iBoot-13822.81.10\0")));
-        assert!(!t6020_uses_sepos13(Some(b"iBoot-13822.82\0")));
-        assert!(!t6020_uses_sepos13(Some(b"iBoot-13822.82.1\0")));
+        assert!(m2_uses_sepos13(Some(b"iBoot-10151.101.3\0")));
+        assert!(m2_uses_sepos13(Some(b"iBoot-13822.79.1\0")));
+        assert!(m2_uses_sepos13(Some(b"iBoot-13821.999\0")));
+        assert!(m2_uses_sepos13(Some(b"iBoot-13822.80\0")));
+        assert!(m2_uses_sepos13(Some(b"iBoot-13822.81.10\0")));
+        assert!(!m2_uses_sepos13(Some(b"iBoot-13822.82\0")));
+        assert!(!m2_uses_sepos13(Some(b"iBoot-13822.82.1\0")));
+        assert!(!m2_uses_sepos13(Some(b"mBoot-18000.161.10\0")));
     }
 
     #[test]
     fn unknown_firmware_preserves_the_current_dialect() {
-        assert!(!t6020_uses_sepos13(None));
+        assert!(!m2_uses_sepos13(None));
         for raw in [
             &b""[..],
             &b"mBoot-1.2"[..],
@@ -925,7 +974,48 @@ mod tests {
             &b"iBoot-1.1234567"[..],
             &b"iBoot-1.2x"[..],
         ] {
-            assert!(!t6020_uses_sepos13(Some(raw)));
+            assert!(!m2_uses_sepos13(Some(raw)));
+        }
+    }
+
+    #[test]
+    fn t8112_selects_key_store_from_firmware() {
+        let pick_t8112 = |compatibles: &[&[u8]], iboot: Option<&[u8]>| {
+            let has = |c: &[u8]| compatibles.iter().any(|x| *x == c);
+            let t8112 = || {
+                if m2_uses_sepos13(iboot) {
+                    &T8112_SEPOS13
+                } else {
+                    &T8112
+                }
+            };
+            select(&has, &|| &T6020, &t8112, &|| false)
+                .ok()
+                .map(|p| p.name)
+        };
+
+        for compatibles in [
+            &[&b"apple,j413"[..], &b"apple,t8112"[..]][..],
+            &[&b"apple,j415"[..], &b"apple,t8112"[..]][..],
+            &[&b"apple,t8112"[..]][..],
+        ] {
+            assert_eq!(
+                pick_t8112(compatibles, Some(b"iBoot-10151.101.3\0")),
+                Some(T8112_SEPOS13.name)
+            );
+            assert_eq!(
+                pick_t8112(compatibles, Some(b"iBoot-13822.81.10\0")),
+                Some(T8112_SEPOS13.name)
+            );
+            assert_eq!(
+                pick_t8112(compatibles, Some(b"iBoot-13822.82\0")),
+                Some(T8112.name)
+            );
+            assert_eq!(
+                pick_t8112(compatibles, Some(b"mBoot-18000.161.10\0")),
+                Some(T8112.name)
+            );
+            assert_eq!(pick_t8112(compatibles, None), Some(T8112.name));
         }
     }
 
@@ -943,6 +1033,18 @@ mod tests {
         assert!(matches!(T6020_SEPOS13.key_store, KeyStore::Sepos13 { .. }));
         assert!(T6020_SEPOS13.shmem_capacity == T6020.shmem_capacity);
         assert!(T6020_SEPOS13.sensor.controller_base == T6020.sensor.controller_base);
+        assert!(!T8112_SEPOS13.nonce_session);
+        assert!(matches!(
+            T8112_SEPOS13.key_store,
+            KeyStore::Sepos13 {
+                cpx_encryption_mode: 2
+            }
+        ));
+        assert!(T8112_SEPOS13.shmem_capacity == T8112.shmem_capacity);
+        assert!(T8112_SEPOS13.sensor.controller_base == T8112.sensor.controller_base);
+        assert!(!T8112_SEPOS13.wide_dma_mask);
+        assert!(core::ptr::eq(T8112_SEPOS13.dart_window, T8112.dart_window));
+        assert!(T8112_SEPOS13.xart_guard == T8112.xart_guard);
         assert!(!T8122.nonce_session);
         assert!(T8122.wide_dma_mask);
         assert!(T8122.shmem_capacity == T8112.shmem_capacity);
@@ -963,9 +1065,11 @@ mod tests {
             assert!(!p.designate_unanswered);
             assert!(p.per_user_keybags());
         }
-        // The measured unanswered DESIGNATE.
-        assert!(T8112.designate_unanswered);
-        assert!(!T8112.per_user_keybags());
+        // The measured unanswered DESIGNATE on T8112 (inherited by T8112_SEPOS13).
+        for p in [&T8112, &T8112_SEPOS13] {
+            assert!(p.designate_unanswered);
+            assert!(!p.per_user_keybags());
+        }
         // Every other variant-5 enclave.
         for p in [
             &T6020, &T8140, &T8122, &T6040, &T6041, &T6050, &T8132, &T8142,
@@ -986,7 +1090,9 @@ mod tests {
     /// whether the device tree names an R3 Mesa sensor.
     fn picked_with_r3(compatibles: &[&[u8]], r3_sensor: bool) -> Option<&'static str> {
         let has = |c: &[u8]| compatibles.iter().any(|x| *x == c);
-        select(&has, &|| &T6020, &|| r3_sensor).ok().map(|p| p.name)
+        select(&has, &|| &T6020, &|| &T8112, &|| r3_sensor)
+            .ok()
+            .map(|p| p.name)
     }
 
     /// The profile follows the SoC compatible alone; the board compatible
@@ -1091,13 +1197,14 @@ mod tests {
         ];
         for compatibles in macs {
             let has = |c: &[u8]| compatibles.iter().any(|x| *x == c);
-            let selected = select(&has, &|| &T6020, &|| false);
+            let selected = select(&has, &|| &T6020, &|| &T8112, &|| false);
             assert!(selected.is_ok());
             if let Ok(profile) = selected {
                 assert!(crate::sensor::KNOWN_IDENTIFIERS.contains(&profile.sensor.expected_id));
             }
         }
         assert!(crate::sensor::KNOWN_IDENTIFIERS.contains(&T6020_SEPOS13.sensor.expected_id));
+        assert!(crate::sensor::KNOWN_IDENTIFIERS.contains(&T8112_SEPOS13.sensor.expected_id));
         assert!(crate::sensor::KNOWN_IDENTIFIERS.contains(&T8132_R3.sensor.expected_id));
     }
 
@@ -1160,10 +1267,12 @@ mod dart_window_tests {
 
     #[test]
     fn t8112_has_no_offset_and_stays_below_4_gib() {
-        assert_eq!(offset(T8112.dart_window), 0);
-        assert_eq!(range(T8112.dart_window), (0x4000, 0x4000 + 0xffff_0000));
-        // The whole window fits the 32-bit DART input aperture.
-        assert!(range(T8112.dart_window).1 <= 1 << 32);
+        for profile in [&T8112, &T8112_SEPOS13] {
+            assert_eq!(offset(profile.dart_window), 0);
+            assert_eq!(range(profile.dart_window), (0x4000, 0x4000 + 0xffff_0000));
+            // The whole window fits the 32-bit DART input aperture.
+            assert!(range(profile.dart_window).1 <= 1 << 32);
+        }
     }
 
     #[test]

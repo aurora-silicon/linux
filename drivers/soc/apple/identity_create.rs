@@ -193,7 +193,12 @@ mod tests {
     /// enclave, and the host no longer has its record.
     #[test]
     fn a_second_setup_gets_a_host_stored_bag() {
-        for profile in [&profile::T8103, &profile::T6000, &profile::T6020_SEPOS13] {
+        for profile in [
+            &profile::T8103,
+            &profile::T6000,
+            &profile::T6020_SEPOS13,
+            &profile::T8112_SEPOS13,
+        ] {
             let first = &profile.keybag_create;
             let mut enclave = Enclave::new(false);
             assert!(provision(&mut enclave, first) == (*first, 0));
@@ -317,7 +322,12 @@ mod tests {
     /// alone, so each profile's must be its key store's.
     #[test]
     fn each_profile_sends_its_key_stores_form() {
-        for p in [&profile::T8103, &profile::T6000, &profile::T6020_SEPOS13] {
+        for p in [
+            &profile::T8103,
+            &profile::T6000,
+            &profile::T6020_SEPOS13,
+            &profile::T8112_SEPOS13,
+        ] {
             assert!(matches!(p.key_store, KeyStore::Sepos13 { .. }));
             assert!(p.keybag_create == KEPT);
         }
