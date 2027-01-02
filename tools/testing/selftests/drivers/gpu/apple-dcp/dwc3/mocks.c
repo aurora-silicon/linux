@@ -129,7 +129,7 @@ struct dwc3_apple {
 	enum dwc3_apple_state sleep_state;
 	/* Votes sleep DDR while the host is up; the fixtures leave it off. */
 	bool sleep_ddr;
-	bool rpm_held, host_only;
+	bool rpm_held, host_only, idle_rpm;
 	/* T8132 only: runtime PM before the first core probe; never set here. */
 	bool pre_core_rpm;
 	/* J714s only: the start after a sleep waits for its Type-C PHY; never set here. */
@@ -511,6 +511,31 @@ static void dwc3_apple_set_ptrcap(struct dwc3_apple *a, u32 mode)
 { (void)a; (void)mode; assert(!"J713 pre-init path entered a legacy fixture"); }
 
 /* Runtime-PM ownership is observable even though this fixture has no device PM core. */
+struct device;
+
+static bool pm_runtime_status_suspended(struct device *dev)
+{
+	(void)dev;
+	return false;
+}
+
+static int pm_runtime_set_active(struct device *dev)
+{
+	(void)dev;
+	return 0;
+}
+
+static void pm_runtime_enable(struct device *dev)
+{
+	(void)dev;
+}
+
+static int pm_runtime_idle(struct device *dev)
+{
+	(void)dev;
+	return 0;
+}
+
 static int pm_runtime_resume_and_get(void *dev)
 {
 	(void)dev;
