@@ -95,6 +95,7 @@ static struct vm_area_struct *mprotect_test_fork_vma(struct mm_struct *dst_mm,
 	vma_set_page_offset(dst, vma_page_offset_at(src, start));
 	mmap_write_lock(src->vm_mm);
 	mmap_write_lock_nested(dst_mm, SINGLE_DEPTH_NESTING);
+	vma_set_anon_pgoff(dst, vma_start_pgoff(dst));
 	ret = anon_vma_fork(dst, src);
 	if (!ret) {
 		VMA_ITERATOR(vmi, dst_mm, start);
@@ -419,6 +420,10 @@ static void mprotect_subpage_4k_mixed_exclusivity(struct kunit *test)
 	/* Fork mm so both 4K subpages become shared COW, then write-fault only page 0. */
 	child = mprotect_test_mm(test, 12);
 	KUNIT_ASSERT_NOT_NULL(test, child);
+	/*
+	 * Follow dup_mm() / test_dup_mmap(): copy VM counters under the write
+	 * lock of @mm, which dup_mmap() asserts held on entry and drops on exit.
+	 */
 	uprobe_start_dup_mmap();
 	mmap_write_lock(mm);
 	child->total_vm = mm->total_vm;
