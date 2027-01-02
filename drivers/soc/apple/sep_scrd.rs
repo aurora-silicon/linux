@@ -13,7 +13,7 @@ use kernel::{
 };
 
 use crate::{
-    boottime_ms, image, keybag, proto, scrd, OolPair, Secret, SepData, SBIO_PROBE_USER_ID,
+    boottime_ms, image, keybag, proto, scrd, shim, OolPair, Secret, SepData, SBIO_PROBE_USER_ID,
 };
 
 const SCRD_MAX_CAPTURE: usize = 8;
@@ -406,6 +406,122 @@ impl SepData {
         }
 
         Some(acm_handle.into_inner())
+    }
+}
+
+pub(crate) struct ScrdAuthContext<'a> {
+    sep: &'a SepData,
+    handle: [u8; crate::scrd::SCRD_ACM_HANDLE_LEN],
+}
+
+impl ScrdAuthContext<'_> {
+    pub(crate) fn handle(&self) -> &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN] {
+        &self.handle
+    }
+}
+
+impl Drop for ScrdAuthContext<'_> {
+    fn drop(&mut self) {
+        self.sep.close_unlock_evaluation(&self.handle);
+        crate::image::wipe(&mut self.handle);
+    }
+}
+
+impl SepData {
+    pub(crate) fn mint_scrd_accessory_auth_handle(
+        &self,
+        wait_ms: u32,
+    ) -> Option<ScrdAuthContext<'_>> {
+        if !self.scrd_ready() {
+            return None;
+        }
+        let user = crate::sbio::UserId::new(SBIO_PROBE_USER_ID)?;
+        let du = crate::sks::DesignateUser::new(SBIO_PROBE_USER_ID)?;
+        let special = du.special_handle();
+        let stored = match keybag::read(keybag::Slot::Identity) {
+            Ok(keybag::State::Present(s)) => s,
+            _ => return None,
+        };
+
+        let (status, _) = self.scrd_command(&crate::scrd::scrd_initialize())?;
+        if status != 0 {
+            dev_warn_ratelimited!(self.dev, "stac: scrd init status {}\n", status);
+            return None;
+        }
+        let (status, out) =
+            self.scrd_command(&crate::scrd::scrd_context_create_tracked(user.value()))?;
+        if status != 0 || out.len() < crate::scrd::SCRD_ACM_HANDLE_LEN {
+            dev_warn_ratelimited!(self.dev, "stac: scrd context create status {}\n", status);
+            return None;
+        }
+        let mut handle = [0u8; crate::scrd::SCRD_ACM_HANDLE_LEN];
+        handle.copy_from_slice(&out[..crate::scrd::SCRD_ACM_HANDLE_LEN]);
+        let auth = ScrdAuthContext { sep: self, handle };
+
+        let (status, _) = self.scrd_command(&crate::scrd::scrd_context_externalize(auth.handle()))?;
+        if status != 0 {
+            dev_warn_ratelimited!(self.dev, "stac: scrd externalize status {}\n", status);
+            return None;
+        }
+        let out = self.sks_send(self.sks_req_verify_secret(special, stored.secret(), auth.handle()))?;
+        if out.reply.status != 0 {
+            dev_warn_ratelimited!(self.dev, "stac: sks verify_secret status {}\n", out.reply.status);
+            return None;
+        }
+
+        if wait_ms > 0 {
+            dev_info_ratelimited!(
+                self.dev,
+                "stac: double-press the Mac power button (built-in Touch ID on laptops) now (waiting up to {} s)...\n",
+                wait_ms / 1000
+            );
+        }
+
+        let step_ms: u32 = 200;
+        let mut elapsed: u32 = 0;
+        let mut add_st: i32 = -1;
+        let mut satisfied = false;
+        loop {
+            if self.shutting_down.load(Relaxed) || shim::stac_ta_is_detached() {
+                return None;
+            }
+            if let Some((st, _)) = self.scrd_command(&crate::scrd::scrd_add_credential(
+                auth.handle(),
+                crate::scrd::ACM_CRED_PUSH_BUTTON_SECONDARY,
+            )) {
+                add_st = st;
+                if add_st == 0 {
+                    // Use preflight=true so maxUsageCount=1 is NOT consumed before stac 0x14!
+                    if let Some((pol_st, pol_out)) = self.scrd_command(
+                        &crate::scrd::scrd_verify_accessory_authorization_preflight(auth.handle()),
+                    ) {
+                        satisfied = pol_st == 0
+                            && pol_out.len() >= 4
+                            && u32::from_le_bytes([pol_out[0], pol_out[1], pol_out[2], pol_out[3]])
+                                != 0;
+                        if satisfied {
+                            break;
+                        }
+                    }
+                }
+            }
+            if elapsed >= wait_ms {
+                break;
+            }
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(i64::from(step_ms)));
+            elapsed = elapsed.saturating_add(step_ms);
+        }
+
+        dev_info_ratelimited!(
+            self.dev,
+            "stac: scrd AccessoryAuthorization preflight add_st={} satisfied={}\n",
+            add_st,
+            satisfied
+        );
+        if add_st != 0 || !satisfied {
+            return None;
+        }
+        Some(auth)
     }
 
     pub(crate) fn establish_scrd_match_context(&self, user: crate::sbio::UserId) -> bool {

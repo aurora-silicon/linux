@@ -73,6 +73,13 @@ mod srep;
 mod sks;
 mod sse;
 mod stac;
+mod stac_client;
+#[allow(dead_code)]
+mod stac_lifecycle;
+#[allow(dead_code)]
+mod stac_ops;
+#[allow(dead_code)]
+mod stac_ta_wire;
 mod store;
 mod transfer;
 mod trusted;
@@ -93,7 +100,7 @@ use sep_attach::FirmwareMap;
 pub(crate) use sep_bio::{
     bio_ioctl_trampoline, bio_open_trampoline, bio_ready_trampoline, bio_release_trampoline,
     rearm_ioctl_trampoline, rearm_open_trampoline, rearm_ready_trampoline,
-    rearm_release_trampoline, BioSubject, CaptureWait, EnrolMaterial, ImageContext, ImageOutcome,
+    rearm_release_trampoline, BioSubject, CaptureWait, EnrolMaterial, ImageContext,
     LoadAnswer, OpenEnrolment, ParametersApplied, PatchLoaded, RestoreOutcome, SbioOutcome,
     SubjectScope, BIO_PREEMPT_POLL_MS, BIO_PREEMPT_WAIT_MS, BRINGUP_ESTABLISHED, BRINGUP_FRESH,
     BRINGUP_IDENTIFIED, BRINGUP_PAUSE_STEP_MS, CALIBRATION_FIRMWARE, ENROL_CAPTURE_TIMEOUT_MS,
@@ -605,9 +612,20 @@ struct SepData {
     stac_rx: Mutex<stac::Exchange>,
     #[pin]
     stac_wq: CondVar,
+    #[pin]
+    stac_op: Mutex<()>,
+    #[pin]
+    stac_event_lock: Mutex<()>,
+    #[pin]
+    stac_lc: Mutex<stac_lifecycle::Lifecycle>,
+    #[pin]
+    stac_attach: Mutex<Option<stac_client::Attach>>,
+    #[pin]
+    stac_ready_uid: Mutex<Option<[u8; stac_ops::ACCESSORY_ID_LEN]>>,
     stac_named: Atomic<bool>,
     stac_layout: Atomic<u32>,
     stac_absent_logged: Atomic<bool>,
+    stac_ta_session: Atomic<bool>,
 
     // The HDCP endpoint (see `hdcp`): its buffers, the sessions per slot
     // (held for a whole step, so one exchange is in flight), the reply wait,
@@ -705,6 +723,7 @@ struct SepData {
 
     #[pin]
     bio_dev: Mutex<Option<shim::BioChardev>>,
+    bio_waiting_for_accessory: Atomic<bool>,
 
     // /dev/sep-bio-rearm: reports the Touch ID lockout and clears it after a
     // password authentication.
@@ -1159,9 +1178,15 @@ impl SepData {
                 ool_stac <- new_mutex!(Some(ool_stac)),
                 stac_rx <- new_mutex!(stac::Exchange::new()),
                 stac_wq <- new_condvar!("SepData::stac_wq"),
+                stac_op <- new_mutex!(()),
+                stac_event_lock <- new_mutex!(()),
+                stac_lc <- new_mutex!(stac_lifecycle::Lifecycle::new()),
+                stac_attach <- new_mutex!(None),
+                stac_ready_uid <- new_mutex!(None),
                 stac_named: Atomic::new(false),
                 stac_layout: Atomic::new(0),
                 stac_absent_logged: Atomic::new(false),
+                stac_ta_session: Atomic::new(true),
                 ool_hdcp <- new_mutex!(Some(ool_hdcp)),
                 hdcp_state <- new_mutex!(hdcp::State::new()),
                 hdcp_rx <- new_mutex!(hdcp::Exchange::new()),
@@ -1211,6 +1236,7 @@ impl SepData {
                 bio_session <- new_mutex!(bio::Session::new()),
                 bio_index <- new_mutex!(bio_index),
                 bio_dev <- new_mutex!(None),
+                bio_waiting_for_accessory: Atomic::new(false),
                 rearm_dev <- new_mutex!(None),
                 key_dev <- new_mutex!(None),
                 key_calls: Atomic::new(0),
@@ -1745,6 +1771,7 @@ impl SepData {
             self.trusted_ready.notify_all();
         }
         bio::release(&mut self.bio_session.lock());
+        shim::ta_bio_notify_detach();
         self.worker_gone.notify_all();
         self.rng_shutdown.store(true, Relaxed);
         self.wake_all_waiters();
@@ -1893,7 +1920,11 @@ impl MailCallback for SepData {
     }
 }
 
-struct SepDriver(Arc<SepData>, attach::Attribute);
+struct SepDriver {
+    data: Arc<SepData>,
+    attribute: attach::Attribute,
+    stac: stac_client::Client,
+}
 
 // Deliberately not exported as a module alias: udev must not load the driver
 // on its own. The loader service loads it once the iBoot system container's
@@ -2013,16 +2044,25 @@ impl platform::Driver for SepDriver {
         if let Err(e) = data.register_attest() {
             dev_warn_ratelimited!(dev, "could not register sep-attest ({:?})\n", e);
         }
+        let stac = stac_client::Client::register(data.clone());
         probe_guard.dismiss();
-        Ok(SepDriver(data, attribute))
+        Ok(SepDriver {
+            data,
+            attribute,
+            stac,
+        })
     }
 }
 
 impl Drop for SepDriver {
     fn drop(&mut self) {
-        self.0.unpublish_handoff();
-        self.1.unregister();
-        self.0.remove();
+        // Stop sysfs attach completion and SEP workers (verify/enrol/stac)
+        // before tearing down the TA shim and freeing its capture buffer;
+        // `self.stac` keeps `Arc<SepData>` live.
+        self.data.unpublish_handoff();
+        self.attribute.unregister();
+        self.data.remove();
+        self.stac.unregister();
     }
 }
 
