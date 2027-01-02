@@ -1467,6 +1467,134 @@ static void macaudio_route_moved_before_the_grant(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), 0);
 }
 
+/*
+ * Renewing right at the lease boundary must never report success while the
+ * hard-IRQ callback closes the gate and floors the amps, and must not corrupt
+ * the hrtimer queue.
+ */
+static void macaudio_spk_renewal_racing_expiry(struct kunit *test)
+{
+	struct macaudio_test_spk t;
+	unsigned int i;
+
+	macaudio_test_spk_card(test, &t, &macaudio_j316_cfg, SN012776_0DB);
+	macaudio_test_take(test, &t);
+
+	for (i = 0; i < 30; i++) {
+		unsigned long delay_us = (SPEAKER_LEASE_MIN_MS - 1) * 1000 +
+					 (i % 10) * 250;
+		int ret;
+
+		KUNIT_ASSERT_EQ(test, macaudio_test_write(test, &t, SPEAKER_LEASE_MIN_MS), 0);
+		usleep_range(delay_us, delay_us + 200);
+		ret = macaudio_test_write(test, &t, SPEAKER_LEASE_MAX_MS);
+		kthread_flush_work(&t.ma->spk_expire_work);
+
+		if (ret == 0) {
+			KUNIT_EXPECT_TRUE(test, READ_ONCE(t.ma->spk_granted));
+			KUNIT_EXPECT_TRUE(test, t.ma->spk_active);
+			KUNIT_EXPECT_FALSE(test, t.ma->spk_lapsed);
+			KUNIT_EXPECT_TRUE(test, hrtimer_active(&t.ma->spk_lease_timer));
+			macaudio_test_expect_vols(test, &t, SN012776_0DB);
+			KUNIT_ASSERT_EQ(test, macaudio_test_write(test, &t, 0), 0);
+		} else {
+			KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
+			KUNIT_EXPECT_FALSE(test, READ_ONCE(t.ma->spk_granted));
+			KUNIT_EXPECT_FALSE(test, t.ma->spk_active);
+			KUNIT_EXPECT_FALSE(test, t.ma->spk_lapsed);
+			KUNIT_EXPECT_FALSE(test, hrtimer_active(&t.ma->spk_lease_timer));
+			macaudio_test_expect_vols(test, &t, 0);
+		}
+		macaudio_test_settle(t.ma);
+	}
+}
+
+/*
+ * The lease timer callback must never mutate timer->node.expires or return
+ * HRTIMER_RESTART: renewals serialize via hrtimer_cancel() before re-arming.
+ */
+static void macaudio_spk_timer_does_not_restart(struct kunit *test)
+{
+	struct macaudio_test_spk t;
+	enum hrtimer_restart restart;
+	ktime_t orig_expires;
+
+	macaudio_test_spk_card(test, &t, &macaudio_j316_cfg, SN012776_0DB);
+	macaudio_test_take(test, &t);
+	KUNIT_ASSERT_EQ(test, macaudio_test_write(test, &t, SPEAKER_LEASE_MAX_MS), 0);
+
+	hrtimer_cancel(&t.ma->spk_lease_timer);
+	orig_expires = hrtimer_get_expires(&t.ma->spk_lease_timer);
+	WRITE_ONCE(t.ma->spk_lease_end, ktime_add_ms(ktime_get(), SPEAKER_LEASE_MAX_MS));
+
+	restart = macaudio_spk_lease_timer(&t.ma->spk_lease_timer);
+	KUNIT_EXPECT_EQ(test, restart, HRTIMER_NORESTART);
+	KUNIT_EXPECT_EQ(test, hrtimer_get_expires(&t.ma->spk_lease_timer), orig_expires);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t.ma->spk_granted));
+
+	macaudio_test_settle(t.ma);
+	KUNIT_EXPECT_FALSE(test, t.ma->spk_active);
+	macaudio_test_expect_vols(test, &t, 0);
+}
+
+struct macaudio_test_pm_race {
+	struct macaudio_snd_data *ma;
+	struct completion ready;
+	struct completion done;
+};
+
+static int macaudio_test_pm_suspend_fn(void *data)
+{
+	struct macaudio_test_pm_race *r = data;
+
+	wait_for_completion(&r->ready);
+	macaudio_pm_notify(&r->ma->pm_nb, PM_SUSPEND_PREPARE, NULL);
+	complete(&r->done);
+	return 0;
+}
+
+/*
+ * Concurrent PM_SUSPEND_PREPARE during active lease renewals must leave the
+ * timer stopped and the speakers floored, never returning a spurious renewal
+ * error or re-arming the timer after the sleep notifier completes.
+ */
+static void macaudio_spk_renewal_racing_sleep(struct kunit *test)
+{
+	struct macaudio_test_spk t;
+	unsigned int i;
+
+	macaudio_test_spk_card(test, &t, &macaudio_j316_cfg, SN012776_0DB);
+	macaudio_test_take(test, &t);
+
+	for (i = 0; i < 10; i++) {
+		struct macaudio_test_pm_race r = { .ma = t.ma };
+		struct task_struct *task;
+		int ret;
+
+		init_completion(&r.ready);
+		init_completion(&r.done);
+		KUNIT_ASSERT_EQ(test, macaudio_test_write(test, &t, SPEAKER_LEASE_MAX_MS), 0);
+
+		task = kthread_run(macaudio_test_pm_suspend_fn, &r, "spk-pm-race");
+		KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+		complete(&r.ready);
+
+		ret = macaudio_test_write(test, &t, SPEAKER_LEASE_MAX_MS);
+		wait_for_completion(&r.done);
+
+		KUNIT_EXPECT_TRUE(test, ret == 0 || ret == -EBUSY);
+		KUNIT_EXPECT_FALSE(test, hrtimer_active(&t.ma->spk_lease_timer));
+		KUNIT_EXPECT_FALSE(test, t.ma->spk_active);
+		macaudio_test_expect_vols(test, &t, 0);
+
+		KUNIT_ASSERT_EQ(test,
+				macaudio_pm_notify(&t.ma->pm_nb, PM_POST_SUSPEND, NULL),
+				NOTIFY_OK);
+		KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, SPEAKER_LEASE_MAX_MS),
+				-ETIMEDOUT);
+	}
+}
+
 static struct kunit_case macaudio_protection_cases[] = {
 	KUNIT_CASE(macaudio_route_is_protected),
 	KUNIT_CASE(macaudio_route_fixed_while_granted),
@@ -1505,6 +1633,9 @@ static struct kunit_case macaudio_protection_cases[] = {
 	KUNIT_CASE(macaudio_spk_fixed_ceiling),
 	KUNIT_CASE(macaudio_spk_floor_waits_for_the_resume),
 	KUNIT_CASE(macaudio_spk_grant_needs_d0),
+	KUNIT_CASE(macaudio_spk_renewal_racing_expiry),
+	KUNIT_CASE(macaudio_spk_timer_does_not_restart),
+	KUNIT_CASE(macaudio_spk_renewal_racing_sleep),
 	{}
 };
 
