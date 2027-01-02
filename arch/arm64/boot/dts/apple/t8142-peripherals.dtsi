@@ -2,6 +2,29 @@
 /* Shared SoC resources; firmware ownership and enables need qualification. */
 
 &{/soc} {
+	/* Both ADT register views of each AP DisplayPort AUX controller alias. */
+	dptx0_aux: aux@39a760000 {
+		compatible = "apple,t8142-dptx-aux", "apple,dptx-aux";
+		reg = <0x3 0x9a760000 0x0 0x4000>,
+		      <0x3 0x9a760000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 609 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_global_aux_ctrl0>;
+		resets = <&ps_global_aux_ctrl0>;
+		apple,ufp-endpoint = <5>;
+	};
+
+	dptx1_aux: aux@39a764000 {
+		compatible = "apple,t8142-dptx-aux", "apple,dptx-aux";
+		reg = <0x3 0x9a764000 0x0 0x4000>,
+		      <0x3 0x9a764000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 610 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_global_aux_ctrl1>;
+		resets = <&ps_global_aux_ctrl1>;
+		apple,ufp-endpoint = <6>;
+	};
+
 	atc0_dpin0: displayport@401e50000 {
 		compatible = "apple,t8142-dpin", "apple,dpin";
 		reg = <0x4 0x01e50000 0x0 0x4000>;
@@ -653,6 +676,23 @@
 };
 
 &pmgr {
+	/* GLOBAL_AUX_CTRL0/1, PMGR devices 32 and 33. */
+	ps_global_aux_ctrl0: power-controller@1a0 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x1a0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "global-aux-ctrl0";
+	};
+
+	ps_global_aux_ctrl1: power-controller@1a8 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x1a8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "global-aux-ctrl1";
+	};
+
 	/* ADT pmgr device JPG (id 64), parent AFISOCNI1 (no power state). */
 	ps_jpg: power-controller@2a0 {
 		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
