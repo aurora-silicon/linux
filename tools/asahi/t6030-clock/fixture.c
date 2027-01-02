@@ -113,6 +113,10 @@ static __attribute__((unused)) bool dcp_fabric_t6030_xbar(void)
 {
 	return !strcmp(machine, "apple,t6030");
 }
+static __attribute__((unused)) bool dcp_fabric_t6031_xbar(void)
+{
+	return !strcmp(machine, "apple,t6031");
+}
 static __attribute__((unused)) bool dcp_fabric_t6050_xbar(void)
 {
 	return !strcmp(machine, "apple,t6050");
@@ -337,10 +341,13 @@ int main(int argc, char **argv)
 {
 	assert(argc == 2);
 	const char *name = argv[1];
-	for (unsigned source = 0; source < 5; source++)
-		for (unsigned dpin = 0; dpin < 4; dpin++)
+	for (unsigned source = 0; source < 9; source++)
+		for (unsigned dpin = 0; dpin < 4; dpin++) {
 			assert(dcp_fabric_t6030_pclk(source, dpin) ==
 			       apple_dp_tunnel_t6030_pclk(source, dpin));
+			assert(dcp_fabric_t6031_pclk(source, dpin) ==
+			       apple_dp_tunnel_t6031_pclk(source, dpin));
+		}
 	u8 regs[0x10000] = { 0 };
 	registers = regs;
 	struct atcphy_hw hw = { .gen = ATCPHY_GENERATION_T8122 };

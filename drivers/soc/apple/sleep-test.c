@@ -3409,6 +3409,47 @@ static void apple_sleep_test_t6031_topology(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, soc->cpu_valid(BIT_ULL(32) | 0x10200));
 }
 
+static void apple_sleep_test_t6031_displays(struct kunit *test)
+{
+	static const char * const dcp_paths[1 + T6031_DISPEXT_COUNT] = {
+		"/soc/dcp@386c00000",
+		"/soc/dcp@306c00000",
+		"/soc/dcp@44ac00000",
+		"/soc/dcp@44ec00000",
+		"/soc/dcp@2cac00000",
+	};
+	const struct apple_sleep_soc *soc = &t6031_sleep_soc;
+	unsigned int i, j;
+
+	KUNIT_ASSERT_EQ(test, soc->ndisp, 1U + T6031_DISPEXT_COUNT);
+	KUNIT_EXPECT_LE(test, soc->ngate_coprocs, (unsigned int)SLEEP_GATES_MAX);
+	KUNIT_EXPECT_EQ(test, soc->ps.disp[0][0], (u32)SLEEP_REGION_WORD(T6031_PS0, 0x2a0));
+	KUNIT_EXPECT_EQ(test, soc->ps.disp[0][1], (u32)SLEEP_REGION_WORD(T6031_PS0, 0x298));
+	KUNIT_EXPECT_EQ(test, soc->ps.disp[0][2], (u32)SLEEP_REGION_WORD(T6031_PS0, 0x200));
+	for (i = 0; i < T6031_DISPEXT_COUNT; i++) {
+		KUNIT_EXPECT_EQ(test, soc->ps.disp[1 + i][0], t6031_dispext_info[i].cpu);
+		KUNIT_EXPECT_EQ(test, soc->ps.disp[1 + i][1], t6031_dispext_info[i].fe);
+		KUNIT_EXPECT_EQ(test, soc->ps.disp[1 + i][2], t6031_dispext_info[i].sys);
+	}
+	for (i = 0; i < soc->ndisp; i++) {
+		bool found = false;
+
+		for (j = 0; j < 3; j++)
+			KUNIT_EXPECT_TRUE(test, t6031_is_disp_ps(soc->ps.disp[i][j]));
+		for (j = 0; j < soc->ngate_coprocs; j++) {
+			if (soc->gate_coprocs[j].path &&
+			    !strcmp(soc->gate_coprocs[j].path, dcp_paths[i])) {
+				KUNIT_EXPECT_TRUE(test, soc->gate_coprocs[j].must_stop);
+				KUNIT_EXPECT_EQ(test, soc->gate_coprocs[j].ps,
+						soc->ps.disp[i][0]);
+				found = true;
+			}
+		}
+		KUNIT_EXPECT_TRUE(test, found);
+	}
+	KUNIT_EXPECT_FALSE(test, t6031_is_disp_ps(SLEEP_REGION_WORD(T6031_PS1, 0x550)));
+}
+
 /*
  * T8152 has 12 cores across two hardware complexes (EACC 0..5, PACC0 6..11)
  * whose P (Aff2=1) and M (Aff2=4) cores share Aff1=1 and Aff0=0..5.
@@ -8184,6 +8225,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_ultra_display_rollback),
 	KUNIT_CASE(apple_sleep_test_t6050_external_banks),
 	KUNIT_CASE(apple_sleep_test_t6031_topology),
+	KUNIT_CASE(apple_sleep_test_t6031_displays),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
 	KUNIT_CASE(apple_sleep_test_unbound_coproc_veto),

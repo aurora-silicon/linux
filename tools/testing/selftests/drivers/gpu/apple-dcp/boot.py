@@ -1127,7 +1127,7 @@ struct device_node {
         'static void __init gate_t8122_dcpext_one(', 'static void __init gate_t8122_dcpext('))
     return prelude + r'''
 #define __init
-#define GATE_T8122_XBARS 3
+#define GATE_T8122_XBARS 4
 #define PMGR_PS_ACTIVE 15
 #define IS_ENABLED(x) 1
 #define gate_warn(...)
@@ -1135,7 +1135,8 @@ struct device_node {
 #define gate_ext_refuse(n,why) (++refusals)
 #define gate_ext_firmware_ok(n) false
 #define gate_t8122_dcp_routes_bad(...) NULL
-#define gate_t6031_dpin_valid(np, xbar) true
+#define gate_t6031_dpin_valid(np, xbar, direct) true
+#define gate_t8122_record_cs(cs) (gate_t8122_dcpext_cs = (cs))
 #define gate_t8122_dcpext_piodma_window(...) (-EINVAL)
 #define gate_display_add_dart(cs,n) 0
 #define gate_set_u32(cs,n,k,v) 0
@@ -1145,7 +1146,7 @@ struct device_node {
 #define gate_cs_alloc() (&changes)
 #define gate_cs_free(cs) ((void)(cs))
 #define gate_report_entry(r,e) NULL
-#define gate_report_entry_any(r,e) get(&report)
+#define gate_report_entry_any(r,e) get_report(e)
 #define gate_ps_parent(n) get(&cpu)
 #define gate_t8122_atc_common(n) get(&common_node)
 #define of_get_available_child_by_name(n,k) NULL
@@ -1159,9 +1160,12 @@ static const struct { const char *pwrstate_compat, *dispext_entry; }
     gate_t6031 = {"apple,t6031-pmgr-pwrstate", "report@11"}, *gate_soc = &gate_t6031;
 static struct { bool report; } gate_reuse;
 static struct device_node panel, ext, io, data_dart, display_dart, mailbox, fe, cpu, report;
-static struct device_node xbars[3], common_node, route_nodes[3], route_parent;
+static struct device_node xbars[4], common_node, route_nodes[3], route_parent;
 static unsigned refusals;
+static int mux_count = 3;
+static char last_report_entry[16];
 static bool nomodeset;
+static struct device_node *get_report(const char *e) { snprintf(last_report_entry, sizeof(last_report_entry), "%s", e); of_node_refs++; return &report; }
 static struct device_node *get(struct device_node *np) { of_node_refs++; return np; }
 static struct device_node *of_get_child_by_name(struct device_node *np, const char *name)
 {
@@ -1177,7 +1181,7 @@ static struct device_node *of_parse_phandle(struct device_node *np, const char *
 }
 static int of_count_phandle_with_args(const struct device_node *np, const char *list, const char *cells)
 {
-    return !strcmp(list, "mux-controls") ? 3 : 1;
+    return !strcmp(list, "mux-controls") ? mux_count : 1;
 }
 static int of_parse_phandle_with_args(const struct device_node *np, const char *list,
                                       const char *cells, int i, struct of_phandle_args *a)
@@ -1228,13 +1232,15 @@ static void reset(void)
     report.phandle = 1;
     report.status = "disabled";
     gate_reuse.report = true;
-    for (unsigned i=0; i<3; i++) {
-        route_nodes[i].status = "disabled";
+    for (unsigned i=0; i<4; i++) {
+        if (i < 3) route_nodes[i].status = "disabled";
         xbars[i] = (struct device_node){ .compatible = "apple,t6020-display-crossbar", .status = "disabled" };
     }
     changes = (struct of_changeset){};
     gate_t8122_dcpext_cs = NULL;
     refusals = 0;
+    mux_count = 3;
+    last_report_entry[0] = '\0';
     nomodeset = false;
 }
 static void expect(bool image, bool admitted)
@@ -1277,6 +1283,15 @@ int main(void)
     reset(); gate_reuse.report = false; expect(true, false);
     reset(); report.phandle = 0; expect(true, false);
     reset(); cpu.label = "dispext_cpu"; expect(true, false);
+    reset(); fe.label = "dispext1_fe"; cpu.label = "dispext1_cpu"; expect(true, true); assert(!strcmp(last_report_entry, "report@12"));
+    reset(); fe.label = "dispext2_fe"; cpu.label = "dispext2_cpu"; expect(true, true); assert(!strcmp(last_report_entry, "report@13"));
+    reset(); fe.label = "dispext3_fe"; cpu.label = "dispext3_cpu"; expect(true, true); assert(!strcmp(last_report_entry, "report@14"));
+    reset(); fe.label = "dispext1_fe"; cpu.label = "dispext0_cpu"; expect(true, false);
+    reset(); fe.label = "dispext4_fe"; cpu.label = "dispext4_cpu"; expect(true, false);
+    reset(); mux_count = 9; expect(true, true);
+    reset(); mux_count = 10; expect(true, true);
+    reset(); mux_count = 8; expect(true, false);
+    reset(); mux_count = 11; expect(true, false);
     reset(); nomodeset = true; expect(true, false);
     return 0;
 }

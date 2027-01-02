@@ -157,9 +157,9 @@ static const struct {
 	u32 child[7];
 } t6031_dispext_info[T6031_DISPEXT_COUNT] = {
 	{
-		.sys = T6031_W(T6031_PS1, 0x440),
-		.fe = T6031_W(T6031_PS1, 0x4a0),
-		.cpu = T6031_W(T6031_PS1, 0x4a8),
+		.sys = T6031_PS_DISPEXT0_SYS,
+		.fe = T6031_PS_DISPEXT0_FE,
+		.cpu = T6031_PS_DISPEXT0_CPU,
 		.ret_ff = 0x0ab4, .ret_mem = 0x0ad8,
 		.child = {
 			T6031_W(T6031_PS1, 0x648), T6031_W(T6031_PS1, 0x640),
@@ -169,9 +169,9 @@ static const struct {
 		},
 	},
 	{
-		.sys = T6031_W(T6031_PS1, 0x470),
-		.fe = T6031_W(T6031_PS1, 0x4f0),
-		.cpu = T6031_W(T6031_PS1, 0x4f8),
+		.sys = T6031_PS_DISPEXT1_SYS,
+		.fe = T6031_PS_DISPEXT1_FE,
+		.cpu = T6031_PS_DISPEXT1_CPU,
 		.ret_ff = 0x0e34, .ret_mem = 0x0e58,
 		.child = {
 			T6031_W(T6031_PS1, 0x658), T6031_W(T6031_PS1, 0x650),
@@ -181,9 +181,9 @@ static const struct {
 		},
 	},
 	{
-		.sys = T6031_W(T6031_PS1, 0x478),
-		.fe = T6031_W(T6031_PS1, 0x500),
-		.cpu = T6031_W(T6031_PS1, 0x508),
+		.sys = T6031_PS_DISPEXT2_SYS,
+		.fe = T6031_PS_DISPEXT2_FE,
+		.cpu = T6031_PS_DISPEXT2_CPU,
 		.ret_ff = 0x11b4, .ret_mem = 0x11d8,
 		.child = {
 			T6031_W(T6031_PS1, 0x668), T6031_W(T6031_PS1, 0x660),
@@ -193,9 +193,9 @@ static const struct {
 		},
 	},
 	{
-		.sys = T6031_W(T6031_PS1, 0x420),
-		.fe = T6031_W(T6031_PS1, 0x480),
-		.cpu = T6031_W(T6031_PS1, 0x488),
+		.sys = T6031_PS_DISPEXT3_SYS,
+		.fe = T6031_PS_DISPEXT3_FE,
+		.cpu = T6031_PS_DISPEXT3_CPU,
 		.ret_ff = 0x1534, .ret_mem = 0x1558,
 		.child = {
 			T6031_W(T6031_PS1, 0x630), T6031_W(T6031_PS1, 0x628),
@@ -2928,6 +2928,21 @@ static void t6031_sleep_wfi_again(struct apple_sleep *s)
 	writel(1, s->commit);
 }
 
+static bool t6031_is_disp_ps(u32 w)
+{
+	unsigned int i;
+
+	if (w == T6031_PS_DISP_CPU || w == T6031_PS_DISP_FE || w == T6031_PS_DISP_SYS)
+		return true;
+	for (i = 0; i < T6031_DISPEXT_COUNT; i++) {
+		if (w == t6031_dispext_info[i].cpu ||
+		    w == t6031_dispext_info[i].fe ||
+		    w == t6031_dispext_info[i].sys)
+			return true;
+	}
+	return false;
+}
+
 /* Wake callbacks. */
 static void t6031_ps_restore_remaining(struct apple_sleep *s)
 {
@@ -2949,10 +2964,7 @@ static void t6031_ps_restore_remaining(struct apple_sleep *s)
 			u32 w = p->power.offset[i];
 			u32 saved = r->saved[i];
 
-			if (w == T6031_PS_GFX || w == T6031_PS_SEP ||
-			    w == T6031_PS_DISP_CPU || w == T6031_PS_DISP_FE ||
-			    w == T6031_PS_DISP_SYS || w == T6031_PS_DISPEXT0_CPU ||
-			    w == T6031_PS_DISPEXT0_FE || w == T6031_PS_DISPEXT0_SYS)
+			if (w == T6031_PS_GFX || w == T6031_PS_SEP || t6031_is_disp_ps(w))
 				continue;
 			if (test_bit(i, r->driver_down) || test_bit(i, r->manager_down))
 				continue;
@@ -3229,6 +3241,12 @@ static const struct apple_sleep_gate_coproc t6031_gate_coprocs[] = {
 	  .ps = T6031_PS_DISP_CPU },
 	{ .path = "/soc/dcp@306c00000", .must_stop = true,
 	  .ps = T6031_PS_DISPEXT0_CPU },
+	{ .path = "/soc/dcp@44ac00000", .must_stop = true,
+	  .ps = T6031_PS_DISPEXT1_CPU },
+	{ .path = "/soc/dcp@44ec00000", .must_stop = true,
+	  .ps = T6031_PS_DISPEXT2_CPU },
+	{ .path = "/soc/dcp@2cac00000", .must_stop = true,
+	  .ps = T6031_PS_DISPEXT3_CPU },
 	{ .path = "/soc/dma-controller@391c00000", .must_stop = true,
 	  .ps = T6031_PS_SIO_CPU,
 	  .explicit_run_index = true, .run_index = 0 },
@@ -3310,12 +3328,15 @@ static const struct apple_sleep_soc t6031_sleep_soc = {
 	.cpu_valid = t6031_sleep_cpu_valid,
 	.cluster_cpu = { T6031_CLUSTER_E, T6031_CLUSTER_P0, T6031_CLUSTER_P1 },
 	.ncluster_cpu = 3,
-	.ndisp = 2,
+	.ndisp = 5,
 	.regions = &t6031_region_profile,
 	.ps = {
 		.disp = {
 			{ T6031_PS_DISP_CPU, T6031_PS_DISP_FE, T6031_PS_DISP_SYS },
 			{ T6031_PS_DISPEXT0_CPU, T6031_PS_DISPEXT0_FE, T6031_PS_DISPEXT0_SYS },
+			{ T6031_PS_DISPEXT1_CPU, T6031_PS_DISPEXT1_FE, T6031_PS_DISPEXT1_SYS },
+			{ T6031_PS_DISPEXT2_CPU, T6031_PS_DISPEXT2_FE, T6031_PS_DISPEXT2_SYS },
+			{ T6031_PS_DISPEXT3_CPU, T6031_PS_DISPEXT3_FE, T6031_PS_DISPEXT3_SYS },
 		},
 		.sio_cpu = T6031_PS_SIO_CPU,
 		.sep = T6031_PS_SEP,

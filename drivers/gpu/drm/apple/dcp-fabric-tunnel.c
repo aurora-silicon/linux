@@ -62,6 +62,7 @@ int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 {
 	bool t8132 = dcp_t8132_ext_hw(route->dcp);
 	bool t6030 = dcp_fabric_t6030_xbar();
+	bool t6031 = dcp_fabric_t6031_xbar();
 	const struct apple_atc_dp_ops *atc;
 	int ret;
 
@@ -89,15 +90,16 @@ int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 		return ret;
 	}
 
-	/* A T8132 dcpext names its source (2 or 4), as T6030 does. */
-	if ((t6030 || t8132) &&
+	/* A T8132 dcpext names its source (2 or 4), as T6030 and T6031 do. */
+	if ((t6030 || t6031 || t8132) &&
 	    (t8132 ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
+	     t6031 ? dcp_fabric_t6031_pclk(route->mux_index, dpin) < 0 :
 		     dcp_fabric_t6030_pclk(route->mux_index, dpin) < 0))
 		return -EOPNOTSUPP;
 	atc = apple_atc_dp_get_ops();
 	if (!atc)
 		return -ENOENT;
-	if (t6030 || t8132)
+	if (t6030 || t6031 || t8132)
 		ret = atc->tunnel_rate_source(phy, route->mux_index, dpin, rate);
 	else
 		ret = atc->tunnel_rate(phy, dpin, rate);
@@ -668,7 +670,7 @@ int dcp_tunnel_set_rate(struct apple_dcp *dcp, struct phy *phy, u32 unit,
 			u32 link_rate)
 {
 	struct apple_dcp_typec_route *route;
-	bool refused;
+	bool refused, t6031_xbar;
 	int ret;
 
 	guard(mutex)(&dcp->tb_lock);
@@ -716,10 +718,13 @@ int dcp_tunnel_set_rate(struct apple_dcp *dcp, struct phy *phy, u32 unit,
 		}
 		return ret;
 	}
-	if (dcp_fabric_t6030_xbar() &&
+	t6031_xbar = dcp_fabric_t6031_xbar();
+
+	if ((dcp_fabric_t6030_xbar() || t6031_xbar) &&
 	    (unit || dcp->dptx_dfp_port != 1 + route->tunnel_dpin ||
-	     apple_dp_tunnel_t6030_pclk(route->mux_index,
-				      route->tunnel_dpin) < 0))
+	     (t6031_xbar ?
+	      apple_dp_tunnel_t6031_pclk(route->mux_index, route->tunnel_dpin) :
+	      apple_dp_tunnel_t6030_pclk(route->mux_index, route->tunnel_dpin)) < 0))
 		return -EOPNOTSUPP;
 	if (unit) {
 		/* Each DP IN owns a reference, including on a shared clock. */

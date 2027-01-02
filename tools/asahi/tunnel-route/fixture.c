@@ -61,11 +61,16 @@ struct apple_dcp_typec_port {
 	struct apple_connector *connector, *secondary_connector;
 	bool dp_wanted, dp_hpd, typec_yielded;
 };
-static bool t6030, t8132_ext, t8132_m4, ext_failed;
+static bool t6030, t6031, t8132_ext, t8132_m4, ext_failed;
 /* Production: the T6030 display crossbar block is in the device tree. */
 static bool dcp_fabric_t6030_xbar(void)
 {
 	return t6030;
+}
+/* Production: the T6031 display crossbar block is in the device tree. */
+static bool dcp_fabric_t6031_xbar(void)
+{
+	return t6031;
 }
 /* Production: an M4-adopted apple,t8132-dcpext (dcp_t8132_ext_m4_node()). */
 static bool __attribute__((unused)) dcp_is_t8132_ext(const struct apple_dcp *dcp)
@@ -198,6 +203,28 @@ int main(void)
 	}
 	t8132_ext = false;
 	t8132_m4 = false;
+	t6030 = false;
+	/*
+	 * T6031 dcpext0..3 are even crossbar sources 0, 2, 4 and 6 on DP IN0/1,
+	 * while odd sources and >= 8 are blocked.
+	 */
+	t6031 = true;
+	for (unsigned int source = 0; source < 9; source++) {
+		struct apple_dcp_typec_route r = {
+			.dcp = &dcp,
+			.xbar = &chip.mux[0],
+			.mux_index = source,
+		};
+		struct apple_dcp_typec_port p = { .routes = &r };
+		bool ok = source < 8 && !(source & 1);
+
+		dcp_fabric_snapshot_port(&p, true);
+		assert(r.core.tunnel_clock_blocked == (ok ? 0 : 3));
+		for (unsigned int dpin = 0; dpin < 2; dpin++)
+			assert(dcp_typec_tunnel_ctl(&r, dpin) ==
+			       (ok ? &chip.mux[1 + dpin] : NULL));
+	}
+	t6031 = false;
 	/*
 	 * T6050: a T8142-layout crossbar has an output per DP IN, named or by
 	 * the legacy order; a four-output one has no DP IN 3.

@@ -148,6 +148,7 @@ extern unsigned int dcp_hybrid_fails;
 /* dcp-fabric.c */
 bool dcp_typec_route_no_dp_alt(const struct apple_dcp_typec_route *route);
 bool dcp_fabric_t6030_xbar(void);
+bool dcp_fabric_t6031_xbar(void);
 bool dcp_fabric_t6050_xbar(void);
 u8 dcp_route_tunnel_clock_blocked(const struct apple_dcp_typec_route *route);
 bool dcp_typec_route_fixed_output_busy(struct apple_dcp_typec_route *route);
