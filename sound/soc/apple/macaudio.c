@@ -1808,19 +1808,8 @@ static enum hrtimer_restart macaudio_spk_lease_timer(struct hrtimer *timer)
 {
 	struct macaudio_snd_data *ma = container_of(timer, struct macaudio_snd_data,
 						    spk_lease_timer);
-	ktime_t end;
 
-	if (READ_ONCE(ma->spk_dead))
-		return HRTIMER_NORESTART;
-
-	end = READ_ONCE(ma->spk_lease_end);
-
-	/* Renewed while the timer was already firing */
-	if (ktime_before(ktime_get(), end)) {
-		hrtimer_set_expires(timer, end);
-		return HRTIMER_RESTART;
-	}
-	if (!READ_ONCE(ma->spk_granted))
+	if (READ_ONCE(ma->spk_dead) || !READ_ONCE(ma->spk_granted))
 		return HRTIMER_NORESTART;
 
 	macaudio_spk_close_gate(ma, "the lease's end");
@@ -1956,6 +1945,13 @@ static int macaudio_pm_notify(struct notifier_block *nb, unsigned long action,
 		 * and no start from here on, and the running streams stop.
 		 */
 		WRITE_ONCE(ma->pm_quiesced, true);
+		/*
+		 * Order pm_quiesced before spk_granted = false in
+		 * macaudio_spk_close_gate(); pairs with smp_load_acquire() in
+		 * macaudio_spk_admitted() so macaudio_spk_put() sees
+		 * pm_quiesced and returns -EBUSY instead of -ETIMEDOUT.
+		 */
+		smp_wmb();
 		macaudio_spk_close_gate(ma, "system sleep");
 		t0 = ktime_get();
 		mutex_lock(&ma->spk_mutex);
@@ -2390,21 +2386,33 @@ static int macaudio_spk_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_v
 	}
 
 	/*
-	 * A renewal. A lease that has already run out is not renewed, whether
-	 * the timer has closed the gate yet or not: the owner stalled.
+	 * A renewal. Cancel any armed or running lease timer before checking
+	 * admission and re-arming, so the hard-IRQ callback never races with
+	 * hrtimer_start() or closes the gate after a renewal reports success.
+	 * The callback never takes spk_mutex.
 	 */
+	hrtimer_cancel(&ma->spk_lease_timer);
+	if (READ_ONCE(ma->pm_quiesced)) {
+		macaudio_spk_floor(ma, "system sleep");
+		ret = -EBUSY;
+		goto out;
+	}
 	if (!macaudio_spk_admitted(ma)) {
-		macaudio_spk_floor(ma, "lease expired");
-		ret = -ETIMEDOUT;
+		/*
+		 * Pairs with smp_wmb() in macaudio_pm_notify() via
+		 * smp_load_acquire(&ma->spk_granted) above.
+		 */
+		if (READ_ONCE(ma->pm_quiesced)) {
+			macaudio_spk_floor(ma, "system sleep");
+			ret = -EBUSY;
+		} else {
+			macaudio_spk_floor(ma, "lease expired");
+			ret = -ETIMEDOUT;
+		}
 		goto out;
 	}
 	WRITE_ONCE(ma->spk_lease_end, ktime_add_ms(ktime_get(), ms));
 	hrtimer_start(&ma->spk_lease_timer, ms_to_ktime(ms), HRTIMER_MODE_REL_HARD);
-	/* The old lease ran out between the check and the new end */
-	if (!READ_ONCE(ma->spk_granted)) {
-		macaudio_spk_floor(ma, "lease expired");
-		ret = -ETIMEDOUT;
-	}
 out:
 	mutex_unlock(&ma->spk_mutex);
 	return ret;
