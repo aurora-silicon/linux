@@ -106,7 +106,7 @@ use self::debugfs::{CachedPoolView, DebugfsState, DebugfsFiles, create_debugfs_f
 pub(crate) use self::events::{
     decode_compute_record_control, WAIT_UTIL_MIN_BASE, SYNCOBJ_WAIT_HINT_SHORT_MS,
     SYNCOBJ_WAIT_HINT_LONG_MS, syncobj_wait_hint_ms, take_event,
-    any_active_slot_in_flight_except,
+    any_active_slot_in_flight_except, SksmEvent7Harness,
 };
 pub(crate) use self::events::{
     top_cpu_util_min, backlog_cpu_util_min, ActiveSlotMask, AuxSlotAliases, FeedDetector,
