@@ -442,7 +442,7 @@ static bool dcp_t6030_ext_native(const struct device_node *np)
 }
 static bool ext26;
 static bool dcp_ext26_admitted(struct device_node *np) { return ext26; }
-''' + helper + '\n' + methods_decl + '\n' + v27_tables + '\n' + selector + '\n'
+''' + helper + '\n' + methods_decl + '\n' + 'static bool test_j314c; static bool j314c_26c62(void) { return test_j314c; }\n' + v27_tables + '\n' + selector + '\n'
 
 
 def v27_panel_handoff(root):
@@ -956,7 +956,7 @@ static void *devm_kmemdup(struct device *dev, const void *src, size_t len, unsig
         memcpy(copy, src, len);
     return copy;
 }
-''' + methods_decl + '\n' + v27_tables + '\n' + transport + r'''
+''' + methods_decl + '\n' + 'static bool test_j314c; static bool j314c_26c62(void) { return test_j314c; }\n' + v27_tables + '\n' + transport + r'''
 static void expect_tag(const struct dcp_method_entry *methods, const char *in, const char *want)
 {
     char out[4] = { 'X', 'X', 'X', 'X' };
@@ -1040,6 +1040,17 @@ int main(void)
         expect_tag_fail(m27_3, missing_27_3[i]);
     assert(!iomfb_v27_sleep_methods_complete(m27_3));
     assert(iomfb_v27_missing_method(m27_3, &missing_count) && missing_count > 0);
+    test_j314c = true;
+    const struct dcp_method_entry *local = iomfb_v27_variant_methods("27.3.0", DCP_V27_VARIANT_COMMON);
+    assert(iomfb_j314c_273(local));
+    assert(!iomfb_v27_missing_method(local, &missing_count) && !missing_count);
+    assert(!memcmp(local[dcpep_swap_start].tag, "A456", 4));
+    assert(!memcmp(local[dcpep_swap_submit].tag, "A458", 4));
+    assert(!iomfb_v27_opaque_x_property(local));
+    assert(iomfb_v27_variant_methods("27.2.0", DCP_V27_VARIANT_COMMON) == m27_2);
+    assert(!iomfb_v27_variant_methods("27.3.0", DCP_V27_VARIANT_H17P));
+    test_j314c = false;
+    assert(iomfb_v27_variant_methods("27.3.0", DCP_V27_VARIANT_COMMON) == m27_3);
 
     /* Dropping an optional sleep/paired entry does not block basic boot admission,
      * but does mark sleep incomplete when a sleep entry is missing, and any table
