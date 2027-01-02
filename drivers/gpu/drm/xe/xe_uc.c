@@ -76,6 +76,10 @@ int xe_uc_init(struct xe_uc *uc)
 		ret = xe_wopcm_init(&uc->wopcm);
 		if (ret)
 			goto err;
+
+		ret = xe_guc_reset(&uc->guc);
+		if (ret)
+			goto err;
 	}
 
 	ret = xe_guc_min_load_for_hwconfig(&uc->guc);

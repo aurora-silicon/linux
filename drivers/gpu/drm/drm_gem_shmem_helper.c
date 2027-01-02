@@ -4,6 +4,7 @@
  */
 
 #include <linux/dma-buf.h>
+#include <linux/dma-map-ops.h>
 #include <linux/export.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -15,6 +16,8 @@
 
 #ifdef CONFIG_X86
 #include <asm/set_memory.h>
+#elif defined(CONFIG_ARM64)
+#include <asm/cacheflush.h>
 #endif
 
 #include <kunit/visibility.h>
@@ -40,6 +43,9 @@ MODULE_IMPORT_NS("DMA_BUF");
  * named functions with an _object_ infix (e.g., drm_gem_shmem_object_vmap() wraps
  * drm_gem_shmem_vmap()). These helpers perform the necessary type conversion.
  */
+
+/* PTEs one CPU fault may fill, as many as TTM_BO_VM_NUM_PREFAULT */
+#define DRM_GEM_SHMEM_FAULT_AROUND	16
 
 static const struct drm_gem_object_funcs drm_gem_shmem_funcs = {
 	.free = drm_gem_shmem_object_free,
@@ -271,6 +277,50 @@ static void drm_gem_shmem_pages_changed(struct drm_gem_shmem_object *shmem)
 				     shmem->cpu_pages_count);
 }
 
+/*
+ * On non-coherent arm64 devices, shmem allocates, zeroes and swaps pages
+ * through the cacheable linear map while write-combined user VMAs map them
+ * Normal-NC. Clean and invalidate the backing page's linear-map alias directly
+ * to PoC (infallible and never SWIOTLB-bounced): before exposing a newly
+ * fetched page to a WC mapping so stale dirty linear-map lines cannot overwrite
+ * WC writes, and when returning WC pages without an active sgt so speculative
+ * clean lines are dropped without discarding any dirty SWIOTLB copy-back lines
+ * written to the linear map during dma_unmap_sgtable().
+ */
+#ifdef CONFIG_ARM64
+static void drm_gem_shmem_sync_wc_page(struct drm_gem_shmem_object *shmem,
+				       struct page *page)
+{
+	struct device *dev = shmem->base.dev->dev;
+	unsigned long start;
+
+	if (!shmem->map_wc || !dev || dev_is_dma_coherent(dev))
+		return;
+
+	start = (unsigned long)page_address(page);
+	dcache_clean_inval_poc(start, start + PAGE_SIZE);
+}
+#else
+static inline void drm_gem_shmem_sync_wc_page(struct drm_gem_shmem_object *shmem,
+					      struct page *page)
+{
+}
+#endif
+
+static void drm_gem_shmem_clear_bounded_reclaim_locked(struct drm_gem_shmem_object *shmem)
+{
+	struct drm_gem_object *obj = &shmem->base;
+
+	dma_resv_assert_held(obj->resv);
+
+	if (!shmem->pages_bounded_reclaim || !obj->filp)
+		return;
+
+	shmem->pages_bounded_reclaim = false;
+	mapping_set_gfp_mask(obj->filp->f_mapping,
+			     mapping_gfp_mask(obj->filp->f_mapping) | __GFP_IO | __GFP_FS);
+}
+
 static int drm_gem_shmem_get_pages_locked(struct drm_gem_shmem_object *shmem)
 {
 	struct drm_gem_object *obj = &shmem->base;
@@ -289,6 +339,13 @@ static int drm_gem_shmem_get_pages_locked(struct drm_gem_shmem_object *shmem)
 	}
 
 	/*
+	 * Bounded reclaim applies to initial population only. Once the backing
+	 * has been populated, restore __GFP_IO | __GFP_FS so post-eviction
+	 * restores under memory pressure can reclaim and swap normally.
+	 */
+	drm_gem_shmem_clear_bounded_reclaim_locked(shmem);
+
+	/*
 	 * TODO: Allocating WC pages which are correctly flushed is only
 	 * supported on x86. Ideal solution would be a GFP_WC flag, which also
 	 * ttm_pool.c could use.
@@ -296,6 +353,13 @@ static int drm_gem_shmem_get_pages_locked(struct drm_gem_shmem_object *shmem)
 #ifdef CONFIG_X86
 	if (shmem->map_wc)
 		set_pages_array_wc(pages, obj->size >> PAGE_SHIFT);
+#elif defined(CONFIG_ARM64)
+	if (shmem->map_wc && obj->dev->dev && !dev_is_dma_coherent(obj->dev->dev)) {
+		unsigned long i, npages = obj->size >> PAGE_SHIFT;
+
+		for (i = 0; i < npages; i++)
+			drm_gem_shmem_sync_wc_page(shmem, pages[i]);
+	}
 #endif
 
 	shmem->pages = pages;
@@ -323,6 +387,14 @@ void drm_gem_shmem_put_pages_locked(struct drm_gem_shmem_object *shmem)
 #ifdef CONFIG_X86
 		if (shmem->map_wc)
 			set_pages_array_wb(shmem->pages, obj->size >> PAGE_SHIFT);
+#elif defined(CONFIG_ARM64)
+		if (shmem->map_wc && !shmem->sgt && obj->dev->dev &&
+		    !dev_is_dma_coherent(obj->dev->dev)) {
+			unsigned long i, npages = obj->size >> PAGE_SHIFT;
+
+			for (i = 0; i < npages; i++)
+				drm_gem_shmem_sync_wc_page(shmem, shmem->pages[i]);
+		}
 #endif
 
 		drm_gem_put_pages(obj, shmem->pages,
@@ -583,13 +655,18 @@ static struct page *drm_gem_shmem_cpu_page_locked(struct drm_gem_shmem_object *s
 {
 	struct drm_gem_object *obj = &shmem->base;
 	struct address_space *mapping = file_inode(obj->filp)->i_mapping;
+	unsigned long npages = obj->size >> PAGE_SHIFT;
+	unsigned int compact_order = obj->dev ?
+		drm_gem_get_huge_compact_order(obj->dev) : 0;
+	unsigned int req_order = 0;
+	struct folio *folio;
 	struct page *page;
 
 	dma_resv_assert_held(obj->resv);
 
 	if (!shmem->cpu_pages) {
-		shmem->cpu_pages = kvcalloc(obj->size >> PAGE_SHIFT,
-					    sizeof(*shmem->cpu_pages), GFP_KERNEL);
+		shmem->cpu_pages = kvcalloc(npages, sizeof(*shmem->cpu_pages),
+					    GFP_KERNEL);
 		if (!shmem->cpu_pages)
 			return ERR_PTR(-ENOMEM);
 	}
@@ -603,9 +680,31 @@ static struct page *drm_gem_shmem_cpu_page_locked(struct drm_gem_shmem_object *s
 	 * for the device array; the flag is cleared when the last holder goes.
 	 */
 	mapping_set_unevictable(mapping);
-	page = shmem_read_mapping_page(mapping, index);
-	if (IS_ERR(page))
-		return page;
+	if (compact_order && shmem->huge_compact_misses < 2) {
+		unsigned long nr = 1UL << compact_order;
+		pgoff_t base = round_down(index, nr);
+
+		if (base <= npages && npages - base >= nr &&
+		    !shmem->cpu_pages[base])
+			req_order = compact_order;
+	}
+	folio = shmem_read_folio_gfp_order(mapping, index,
+					   mapping_gfp_mask(mapping),
+					   req_order);
+	if (IS_ERR(folio))
+		return ERR_CAST(folio);
+	if (req_order) {
+		if (folio_order(folio) >= req_order)
+			shmem->huge_compact_misses = 0;
+		else
+			shmem->huge_compact_misses++;
+	}
+	page = folio_file_page(folio, index);
+	if (PageHWPoison(page)) {
+		folio_put(folio);
+		return ERR_PTR(-EIO);
+	}
+	drm_gem_shmem_sync_wc_page(shmem, page);
 	shmem->cpu_pages[index] = page;
 	shmem->cpu_pages_count++;
 	drm_gem_shmem_pages_changed(shmem);
@@ -631,6 +730,8 @@ static void drm_gem_shmem_put_cpu_pages_locked(struct drm_gem_shmem_object *shme
 
 		if (!shmem->cpu_pages[i])
 			continue;
+		if (!shmem->sgt)
+			drm_gem_shmem_sync_wc_page(shmem, shmem->cpu_pages[i]);
 		folio = page_folio(shmem->cpu_pages[i]);
 		folio_mark_dirty(folio);
 		folio_mark_accessed(folio);
@@ -646,6 +747,7 @@ static void drm_gem_shmem_put_cpu_pages_locked(struct drm_gem_shmem_object *shme
 	}
 	kvfree(shmem->cpu_pages);
 	shmem->cpu_pages = NULL;
+	shmem->huge_compact_misses = 0;
 	drm_gem_shmem_pages_changed(shmem);
 }
 
@@ -689,6 +791,7 @@ EXPORT_SYMBOL_GPL(drm_gem_shmem_idle_pages_releasable_locked);
 int drm_gem_shmem_release_idle_pages_locked(struct drm_gem_shmem_object *shmem)
 {
 	struct drm_gem_object *obj = &shmem->base;
+	bool released_cpu = false;
 
 	dma_resv_assert_held(obj->resv);
 
@@ -704,11 +807,15 @@ int drm_gem_shmem_release_idle_pages_locked(struct drm_gem_shmem_object *shmem)
 	/* Zap revocable PFNs under resv so no fault can reinsert them. */
 	if (shmem->reclaimable_cpu_mappings && refcount_read(&shmem->cpu_vma_count)) {
 		drm_vma_node_unmap(&obj->vma_node, obj->dev->anon_inode->i_mapping);
+		released_cpu = shmem->cpu_pages;
 		drm_gem_shmem_put_cpu_pages_locked(shmem);
 	}
 
-	if (!shmem->sgt)
+	if (!shmem->sgt) {
+		if (released_cpu)
+			drm_gem_shmem_clear_bounded_reclaim_locked(shmem);
 		return 0;
+	}
 
 	dma_unmap_sgtable(obj->dev->dev, shmem->sgt, DMA_BIDIRECTIONAL, 0);
 	sg_free_table(shmem->sgt);
@@ -717,6 +824,7 @@ int drm_gem_shmem_release_idle_pages_locked(struct drm_gem_shmem_object *shmem)
 
 	shmem->pages_mark_dirty_on_put = true;
 	drm_gem_shmem_put_pages_locked(shmem);
+	drm_gem_shmem_clear_bounded_reclaim_locked(shmem);
 
 	return 0;
 }
@@ -817,6 +925,20 @@ static void drm_gem_shmem_record_mkwrite(struct vm_fault *vmf)
 	folio_mark_dirty(page_folio(page));
 }
 
+static vm_fault_t drm_gem_shmem_insert_pte(struct vm_area_struct *vma,
+					   unsigned long addr, unsigned long pfn,
+					   bool write)
+{
+#ifdef CONFIG_MM_SUBPAGE
+	struct vm_page_offset pos = vma_page_offset_at(vma, addr);
+
+	return vmf_insert_pfn_prot_mkwrite_offset(vma, addr, pfn, pos.offset,
+						  vma->vm_page_prot, write);
+#else
+	return vmf_insert_pfn_mkwrite(vma, addr, pfn, write);
+#endif
+}
+
 /*
  * Because the vm_ops have a .pfn_mkwrite() callback, vma_set_page_prot()
  * has cleared the write bit from vma->vm_page_prot.  vmf_insert_pfn()
@@ -835,14 +957,7 @@ static vm_fault_t try_insert_pfn(struct vm_fault *vmf, unsigned int order,
 	vm_fault_t ret = VM_FAULT_FALLBACK;
 
 	if (!order) {
-#ifdef CONFIG_MM_SUBPAGE
-		struct vm_page_offset pos = vma_page_offset_at(vmf->vma, vmf->address);
-
-		ret = vmf_insert_pfn_prot_mkwrite_offset(vmf->vma, vmf->address,
-			pfn, pos.offset, vmf->vma->vm_page_prot, write);
-#else
-		ret = vmf_insert_pfn_mkwrite(vmf->vma, vmf->address, pfn, write);
-#endif
+		ret = drm_gem_shmem_insert_pte(vmf->vma, vmf->address, pfn, write);
 #ifdef CONFIG_ARCH_SUPPORTS_PMD_PFNMAP
 	} else if (order == PMD_ORDER) {
 		unsigned long paddr = pfn << PAGE_SHIFT;
@@ -863,6 +978,50 @@ static vm_fault_t try_insert_pfn(struct vm_fault *vmf, unsigned int order,
 	if (ret == VM_FAULT_NOPAGE && write)
 		drm_gem_shmem_record_mkwrite(vmf);
 	return ret;
+}
+
+/*
+ * A fault costs far more than a PTE, and a CPU that touches one page of a
+ * buffer usually goes on to the next. Map the aligned window of pages around
+ * the fault along with it, as the page cache does for reads. Only pages that
+ * are already there are mapped: nothing is allocated or pinned here.
+ *
+ * The neighbours of a write fault are mapped writable, since a read-only
+ * entry would cost each of them the fault this is meant to save. As in
+ * try_insert_pfn(), .pfn_mkwrite() does not run for them: mark them dirty.
+ */
+static void drm_gem_shmem_fault_around(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct drm_gem_object *obj = vma->vm_private_data;
+	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
+	unsigned long step = mm_page_size(vma->vm_mm);
+	unsigned long window = DRM_GEM_SHMEM_FAULT_AROUND * step;
+	unsigned long start = ALIGN_DOWN(vmf->address, window);
+	unsigned long end = min(start + window, vma->vm_end);
+	bool write = vmf->flags & FAULT_FLAG_WRITE;
+	unsigned long addr;
+
+	dma_resv_assert_held(obj->resv);
+
+	for (addr = max(start, vma->vm_start); addr < end; addr += step) {
+		pgoff_t index = drm_gem_shmem_object_offset(obj,
+						vma_page_offset_at(vma, addr).index);
+		struct page *page;
+
+		if (addr == vmf->address)
+			continue;
+		if (index >= obj->size >> PAGE_SHIFT)
+			break;
+		page = drm_gem_shmem_present_page(shmem, index);
+		if (!page)
+			continue;
+		if (drm_gem_shmem_insert_pte(vma, addr, page_to_pfn(page),
+					     write) != VM_FAULT_NOPAGE)
+			break;
+		if (write)
+			folio_mark_dirty(page_folio(page));
+	}
 }
 
 static vm_fault_t drm_gem_shmem_any_fault(struct vm_fault *vmf, unsigned int order)
@@ -911,8 +1070,11 @@ static vm_fault_t drm_gem_shmem_any_fault(struct vm_fault *vmf, unsigned int ord
 	pfn = page_to_pfn(page);
 
 	ret = try_insert_pfn(vmf, order, pfn);
-	if (ret == VM_FAULT_NOPAGE)
+	if (ret == VM_FAULT_NOPAGE) {
 		folio_mark_accessed(folio);
+		if (!order)
+			drm_gem_shmem_fault_around(vmf);
+	}
 
 out:
 	dma_resv_unlock(obj->resv);

@@ -220,6 +220,20 @@ impl Window {
         Ok(window)
     }
 
+    /// Forgets the tables published to a firmware that a power-off ended: the reservations are as
+    /// the boot loader left them, and [`Self::bootstrap`] admits and publishes them again.
+    pub(crate) fn hib_reset(&mut self, cold: KVec<u64>) {
+        self.cold = cold;
+        self.image.iter_mut().for_each(|entry| *entry = 0);
+        self.firmware_root = [0; 2];
+        self.published = false;
+    }
+
+    /// The buffer [`Self::hib_reset`] takes, allocated before any lock is held.
+    pub(crate) fn cold_buffer() -> Result<KVec<u64>> {
+        Ok(KVec::with_capacity(COLD_WORDS, GFP_KERNEL)?)
+    }
+
     /// Word `index` of the admitted no-map reservations: the root tables, then the shared L2.
     fn cold_word(&self, index: usize) -> Result<u64> {
         match index.checked_sub(TABLE_WORDS) {
@@ -479,6 +493,13 @@ impl Window {
                 (self.root.phys() + table_offset) | attributes
             };
             if self.firmware_root[index] != 0 || observed != expected {
+                pr_err!(
+                    "asahi g16: firmware root[{}] is {:#x}, not {:#x} or {:#x}\n",
+                    index,
+                    observed,
+                    self.firmware_root[index],
+                    expected
+                );
                 return Err(EIO);
             }
             self.firmware_root[index] = observed;

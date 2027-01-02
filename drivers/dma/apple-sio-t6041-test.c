@@ -271,7 +271,7 @@ static void sio_t6041_match_test(struct kunit *test)
 			break;
 	KUNIT_ASSERT_TRUE(test, id->compatible[0] != '\0');
 	KUNIT_EXPECT_PTR_EQ(test, id->data, (const void *)&sio_hw_t6041);
-	/* T8140 and T8142 take the T6041 tables, with T8140's channel record */
+	/* T8140 and T8152 stay on sio_hw_t8140; T8142 enables runtime PM via sio_hw_t8142 */
 	for (id = sio_of_match; id->compatible[0]; id++)
 		if (!strcmp(id->compatible, "apple,t8140-sio"))
 			break;
@@ -281,7 +281,17 @@ static void sio_t6041_match_test(struct kunit *test)
 		if (!strcmp(id->compatible, "apple,t8142-sio"))
 			break;
 	KUNIT_ASSERT_TRUE(test, id->compatible[0] != '\0');
-	KUNIT_EXPECT_PTR_EQ(test, id->data, (const void *)&sio_hw_t8140);
+	KUNIT_EXPECT_PTR_EQ(test, id->data, (const void *)&sio_hw_t8142);
+	KUNIT_EXPECT_EQ(test, sio_hw_t8142.protocol, 10U);
+	KUNIT_EXPECT_EQ(test, sio_hw_t8142.fifo_threshold, 0x800U);
+	KUNIT_EXPECT_EQ(test, sio_hw_t8142.cfg_word4, 0x800U);
+	KUNIT_EXPECT_TRUE(test, sio_hw_t8142.stop_at_commit);
+	KUNIT_EXPECT_TRUE(test, sio_hw_t8142.clear_period_desc);
+	KUNIT_EXPECT_FALSE(test, sio_hw_t8142.firmware_without_tables);
+	KUNIT_EXPECT_FALSE(test, sio_hw_t8142.commit_no_cpu_down);
+	KUNIT_EXPECT_PTR_EQ(test, sio_hw_t8142.arrays, &sio_t6041_arrays);
+	KUNIT_EXPECT_TRUE(test, sio_hw_t8142.check_boot_tables == sio_t6041_check_boot_tables);
+	KUNIT_EXPECT_TRUE(test, sio_hw_t8142.send_dt_params == sio_t6041_send_dt_params);
 	for (id = sio_of_match; id->compatible[0]; id++)
 		if (!strcmp(id->compatible, "apple,t8152-sio"))
 			break;
@@ -316,9 +326,15 @@ static void sio_t6041_t6031_test(struct kunit *test)
 		if (!strcmp(id->compatible, "apple,t6031-sio"))
 			break;
 	KUNIT_ASSERT_TRUE(test, id->compatible[0] != '\0');
-	KUNIT_EXPECT_PTR_EQ(test, id->data, (const void *)&sio_hw_t6041);
+	KUNIT_EXPECT_PTR_EQ(test, id->data, (const void *)&sio_hw_t6031);
+	KUNIT_EXPECT_PTR_EQ(test, sio_hw_t6031.arrays, &sio_t6041_arrays);
+	KUNIT_EXPECT_TRUE(test, sio_hw_t6031.check_boot_tables == sio_t6041_check_boot_tables);
+	KUNIT_EXPECT_TRUE(test, sio_hw_t6031.send_dt_params == sio_t6041_send_dt_params);
+	KUNIT_EXPECT_TRUE(test, sio_hw_t6031.stop_at_commit);
+	KUNIT_EXPECT_TRUE(test, sio_hw_t6031.commit_no_cpu_down);
+	KUNIT_EXPECT_TRUE(test, sio_hw_t6031.commit_early);
 	/* A table mismatch leaves the SIO stopped rather than firmware-only. */
-	KUNIT_EXPECT_FALSE(test, sio_hw_t6041.firmware_without_tables);
+	KUNIT_EXPECT_FALSE(test, sio_hw_t6031.firmware_without_tables);
 
 	/* Any loader order: the firmware's order, with 0x2a = 0 before the shims */
 	for (rot = 0; rot < n; rot += 2) {

@@ -26,12 +26,22 @@ struct ave_vb2_mem {
 	bool mapped;
 };
 
-struct ave_vb2_mem *ave_vb2_get(struct vb2_buffer *vb)
+struct ave_vb2_mem *ave_vb2_get_plane(struct vb2_buffer *vb, unsigned int plane)
 {
-	struct ave_vb2_mem *mem = vb->planes[0].mem_priv;
+	struct ave_vb2_mem *mem;
 
+	if (plane >= vb->num_planes)
+		return NULL;
+	mem = vb->planes[plane].mem_priv;
+	if (!mem)
+		return NULL;
 	refcount_inc(&mem->refs);
 	return mem;
+}
+
+struct ave_vb2_mem *ave_vb2_get(struct vb2_buffer *vb)
+{
+	return ave_vb2_get_plane(vb, 0);
 }
 
 void ave_vb2_put(void *buf_priv)

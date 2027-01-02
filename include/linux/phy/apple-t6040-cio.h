@@ -20,14 +20,8 @@ struct phy;
 
 #if IS_REACHABLE(CONFIG_PHY_APPLE_T6040_USB2)
 /*
- * 1: CIO up and tuned by the PHY firmware; 0: not in CIO; -ENODEV: @phy is
- * not a T6040 Type-C PHY.
- */
-int apple_t6040_cio_state(struct phy *phy);
-
-/*
  * Before the router starts: marks it running on the PHY's CIO link.
- * -EAGAIN unless CIO is up; -ENODEV as above.
+ * -EAGAIN unless CIO is up; -ENODEV: @phy is not a T6040 Type-C PHY.
  */
 int apple_t6040_cio_router_started(struct phy *phy);
 
@@ -45,11 +39,6 @@ void apple_t6040_cio_router_stopped(struct phy *phy);
  */
 int apple_t6040_cio_usb3_tunnel(struct phy *phy, bool on);
 #else
-static inline int apple_t6040_cio_state(struct phy *phy)
-{
-	return -ENODEV;
-}
-
 static inline int apple_t6040_cio_router_started(struct phy *phy)
 {
 	return -ENODEV;

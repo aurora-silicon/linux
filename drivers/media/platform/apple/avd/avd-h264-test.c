@@ -4,6 +4,7 @@
  * video decoder.
  */
 
+#include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/sizes.h>
 #include <media/v4l2-common.h>
@@ -12,6 +13,7 @@
 #include "avd.h"
 #include "avd-h264-params.h"
 #include "avd-h264-parse.h"
+#include "avd-inst.h"
 
 struct avd_slice_data_case {
 	const char *desc;
@@ -1628,6 +1630,116 @@ static void avd_frame_mode_framing_test(struct kunit *test)
 			-EINVAL);
 }
 
+static void avd_h264_bank_ownership_test(struct kunit *test)
+{
+	struct avd_h264_kunit_bank_result res;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "avd-h264-bank-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, avd_h264_kunit_bank_ownership(dev, &res), 0);
+	KUNIT_EXPECT_TRUE(test, res.pick_clears_old_dst);
+	KUNIT_EXPECT_TRUE(test, res.done_preserves_live_bank);
+	KUNIT_EXPECT_TRUE(test, res.done_clears_idle_stale);
+	KUNIT_EXPECT_TRUE(test, res.done_retires_owner);
+	KUNIT_EXPECT_TRUE(test, res.abort_checks_owner);
+	KUNIT_EXPECT_TRUE(test, res.run_frame_clears_held_dst);
+	KUNIT_EXPECT_TRUE(test, res.stop_clears_cap_banks);
+}
+
+static void avd_h264_slice_validation_test(struct kunit *test)
+{
+	struct avd_h264_kunit_validation_result res;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "avd-h264-val-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, avd_h264_kunit_slice_validation(dev, &res), 0);
+	KUNIT_EXPECT_TRUE(test, res.reject_p_over_16_refs);
+	KUNIT_EXPECT_TRUE(test, res.reject_b_l1_over_16_refs);
+	KUNIT_EXPECT_TRUE(test, res.reject_slice_ctrl_over_16_refs);
+	KUNIT_EXPECT_TRUE(test, res.allow_16_refs);
+	KUNIT_EXPECT_TRUE(test, res.reject_idr_p_slice);
+	KUNIT_EXPECT_TRUE(test, res.reject_idr_b_slice);
+	KUNIT_EXPECT_TRUE(test, res.reject_held_intra_then_inter);
+	KUNIT_EXPECT_TRUE(test, res.allow_non_idr_i_then_p);
+	KUNIT_EXPECT_TRUE(test, res.reject_cabac_header_u32_wrap);
+	KUNIT_EXPECT_TRUE(test, res.allow_normal_cabac_header);
+}
+
+static void avd_h264_dblk_inst_test(struct kunit *test)
+{
+	struct v4l2_ctrl_h264_slice_params sl = {};
+	u32 inst;
+
+	/* idc=1 disables deblocking even if stale beta/alpha offsets are negative. */
+	sl.disable_deblocking_filter_idc = 1;
+	for (s8 off = -6; off <= 6; off++) {
+		sl.slice_beta_offset_div2 = off;
+		sl.slice_alpha_c0_offset_div2 = off;
+		inst = avd_h264_dblk_inst(&sl);
+		KUNIT_EXPECT_EQ(test, inst & GENMASK(31, 20), (u32)AVD_OP_DBLK);
+		KUNIT_EXPECT_EQ_MSG(test, inst & AVD_OP_DBLK_FLAG_EN(1), 0U,
+				    "idc=1 beta=%d", off);
+		KUNIT_EXPECT_EQ_MSG(test, inst & AVD_OP_DBLK_FLAG_FULL_EN(1), 0U,
+				    "idc=1 beta=%d", off);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 8) & 0xf, (u32)(off & 0xf),
+				    "idc=1 alpha=%d", off);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 12) & 0xf, (u32)(off & 0xf),
+				    "idc=1 beta=%d", off);
+	}
+
+	/* idc=0 enables full deblocking; idc=2 enables deblocking within slice only. */
+	for (s8 off = -6; off <= 6; off++) {
+		sl.disable_deblocking_filter_idc = 0;
+		sl.slice_beta_offset_div2 = off;
+		sl.slice_alpha_c0_offset_div2 = -off;
+		inst = avd_h264_dblk_inst(&sl);
+		KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_EN(1), 0U);
+		KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_FULL_EN(1), 0U);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 8) & 0xf,
+				    (u32)((-off) & 0xf), "idc=0 alpha=%d", -off);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 12) & 0xf,
+				    (u32)(off & 0xf), "idc=0 beta=%d", off);
+
+		sl.disable_deblocking_filter_idc = 2;
+		inst = avd_h264_dblk_inst(&sl);
+		KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_EN(1), 0U);
+		KUNIT_EXPECT_EQ(test, inst & AVD_OP_DBLK_FLAG_FULL_EN(1), 0U);
+	}
+}
+
+static void avd_h264_weight_offset_inst_test(struct kunit *test)
+{
+	static const u8 shifts[] = { 0, 2 };
+
+	for (unsigned int s = 0; s < ARRAY_SIZE(shifts); s++) {
+		u8 shift = shifts[s];
+
+		for (int off = -128; off <= 127; off++) {
+			u32 inst = avd_h264_weight_offset_inst(off, shift);
+			s16 expected = off * (1 << shift);
+
+			KUNIT_EXPECT_EQ_MSG(test, inst & GENMASK(31, 20),
+					    (u32)AVD_OP_OFFSETS,
+					    "off=%d shift=%u", off, shift);
+			KUNIT_EXPECT_EQ_MSG(test, (s16)(inst & 0xffff),
+					    expected,
+					    "off=%d shift=%u", off, shift);
+		}
+	}
+
+	/* Spot-check negative 10-bit fade offsets and clamp on huge shifts. */
+	KUNIT_EXPECT_EQ(test, avd_h264_weight_offset_inst(-16, 2),
+			(u32)(AVD_OP_OFFSETS | 0xffc0));
+	KUNIT_EXPECT_EQ(test, avd_h264_weight_offset_inst(-128, 2),
+			(u32)(AVD_OP_OFFSETS | 0xfe00));
+	KUNIT_EXPECT_EQ(test, avd_h264_weight_offset_inst(127, 2),
+			(u32)(AVD_OP_OFFSETS | 0x01fc));
+	KUNIT_EXPECT_EQ(test, avd_h264_weight_offset_inst(-1, 255),
+			(u32)(AVD_OP_OFFSETS | 0xff00));
+}
+
 static struct kunit_case avd_h264_test_cases[] = {
 	KUNIT_CASE(avd_scaling_flat_test),
 	KUNIT_CASE_PARAM(avd_slice_data_test, avd_slice_data_gen_params),
@@ -1647,6 +1759,10 @@ static struct kunit_case avd_h264_test_cases[] = {
 	KUNIT_CASE(avd_slice_hdr_pred_weights_test),
 	KUNIT_CASE(avd_slice_hdr_marking_test),
 	KUNIT_CASE(avd_slice_hdr_real_annexb_test),
+	KUNIT_CASE(avd_h264_bank_ownership_test),
+	KUNIT_CASE(avd_h264_slice_validation_test),
+	KUNIT_CASE(avd_h264_dblk_inst_test),
+	KUNIT_CASE(avd_h264_weight_offset_inst_test),
 	{}
 };
 

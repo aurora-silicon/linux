@@ -2,9 +2,9 @@
 
 //! User VMs on G16.
 //!
-//! A user VM is a shared-layer [`mmu::Vm`] created by the adopted UAT, with tracked status
-//! ([`mmu::Vm::with_tracked_status`]: VM_STATUS, mirror, job guards, deferred close; no residency
-//! reclaim). At creation:
+//! A user VM is a shared-layer [`mmu::Vm`] created by the adopted UAT, with tracked status and
+//! idle-VM residency reclaim ([`mmu::Vm::with_status`]: VM_STATUS, mirror, job guards, deferred
+//! close, shrinkers and pressure-triggered idle reclaim). At creation:
 //!
 //! - install the client aliases of the firmware objects marked for every user VM
 //!   ([`object::Objects::clients`]) as driver mappings at their fixed GVAs, and reserve
@@ -27,11 +27,11 @@
 //! holds a `Vm` reference. The registry drops its reference once the shared lifetime reports the
 //! client's handle closed ([`mmu::Vm::is_closed`]), via the shared close hook. After the last
 //! queue, job or retained resource owner releases it, preallocated cleanup releases the slot
-//! outside the completion mutex (failed jobs are retained until reboot, and their VM's slot
-//! with them).
+//! outside the completion mutex. Quarantined firmware storage may retain a binding after
+//! the last job guard has drained the user mappings.
 //!
 //! User page tables are cleaned to the point of coherency by the shared `pgtable.rs` (enabled by
-//! the adopted UAT); user objects are prepared at creation (`gpu::Gpu::prepare_new_objects`).
+//! the adopted UAT); user objects populate lazily on first bind or CPU fault.
 //! User leaves use the shared GPU-shared protections (AttrIndex 2) for NC and WRITEBACK objects
 //! alike.
 
@@ -342,6 +342,22 @@ impl Registry {
         drop(state);
     }
 
+    /// Seeds the render pools of every open VM again for a new firmware. Those of closed VMs with
+    /// a render that still waits follow with that render
+    /// ([`super::resources::Prepared::hib_reseed_pb`]).
+    pub(crate) fn hib_reseed(&self, generation: u32) -> Result {
+        let mut live = KVec::with_capacity(hw::sizes::MAX_VMS as usize, GFP_KERNEL)?;
+        for state in self.vms.lock().iter() {
+            live.push_within_capacity(state.clone()).map_err(|_| ENOMEM)?;
+        }
+        for state in live.iter() {
+            if let Some(cache) = state.resources.as_ref() {
+                cache.hib_reseed(generation)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Drops the registry's references to VMs whose client handle is closed.
     fn prune(&self) {
         loop {
@@ -479,7 +495,7 @@ pub(crate) fn new_vm(
     let mut vm = gpu
         .uat
         .new_vm(id, kernel_range.clone())?
-        .with_tracked_status()?;
+        .with_status()?;
     if let Some(memory) = memory {
         vm = vm.with_memory_client(memory);
     }

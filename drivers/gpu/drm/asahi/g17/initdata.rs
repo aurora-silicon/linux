@@ -1479,7 +1479,9 @@ impl InitData {
                         phys.try_into()?,
                         size.try_into()?,
                         mmu::PROT_FW_MMIO_RW,
-                    )?,
+                    ).inspect_err(|e| {
+                        dev_err!(env.dev.as_ref(), "G17 MMIO map {:#x} failed: {:?}\n", va, e)
+                    })?,
                     GFP_KERNEL,
                 )?;
             }

@@ -21,6 +21,7 @@
 /*#define DEBUG*/
 
 #include <linux/pm_qos.h>
+#include <kunit/visibility.h>
 #include <linux/sched.h>
 #include <linux/spinlock.h>
 #include <linux/slab.h>
@@ -159,7 +160,7 @@ static void pm_qos_flags_remove_req(struct pm_qos_flags *pqf,
 	list_for_each_entry(req, &pqf->list, node)
 		val |= req->flags;
 
-	pqf->effective_flags = val;
+	WRITE_ONCE(pqf->effective_flags, val);
 }
 
 /**
@@ -193,7 +194,7 @@ bool pm_qos_update_flags(struct pm_qos_flags *pqf,
 		req->flags = val;
 		INIT_LIST_HEAD(&req->node);
 		list_add_tail(&req->node, &pqf->list);
-		pqf->effective_flags |= val;
+		WRITE_ONCE(pqf->effective_flags, pqf->effective_flags | val);
 		break;
 	default:
 		/* no action */
@@ -573,6 +574,7 @@ void freq_constraints_init(struct freq_constraints *qos)
 	c->notifiers = &qos->max_freq_notifiers;
 	BLOCKING_INIT_NOTIFIER_HEAD(c->notifiers);
 }
+EXPORT_SYMBOL_IF_KUNIT(freq_constraints_init);
 
 /**
  * freq_qos_read_value - Get frequency QoS constraint for a given list.

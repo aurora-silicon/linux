@@ -162,6 +162,15 @@ static void bt7932_release_dma_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, bt7932_release_dma(false, false, true));
 }
 
+static void bt7932_host_supported_test(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, bt7932_devfn_supported(PCI_DEVFN(0, 1)));
+	KUNIT_EXPECT_FALSE(test, bt7932_devfn_supported(PCI_DEVFN(0, 0)));
+	KUNIT_EXPECT_FALSE(test, bt7932_devfn_supported(PCI_DEVFN(1, 1)));
+	KUNIT_EXPECT_FALSE(test, bt7932_devfn_supported(PCI_DEVFN(0, 2)));
+	KUNIT_EXPECT_FALSE(test, bt7932_host_supported(NULL));
+}
+
 static struct kunit_case bt7932_test_cases[] = {
 	KUNIT_CASE(bt7932_hci_length_command_test),
 	KUNIT_CASE(bt7932_hci_length_event_test),
@@ -171,6 +180,7 @@ static struct kunit_case bt7932_test_cases[] = {
 	KUNIT_CASE(bt7932_boot_state_test),
 	KUNIT_CASE(bt7932_flr_scope_test),
 	KUNIT_CASE(bt7932_release_dma_test),
+	KUNIT_CASE(bt7932_host_supported_test),
 	{}
 };
 

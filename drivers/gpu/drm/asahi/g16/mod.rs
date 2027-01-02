@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! Classic GPU support for T8132 G16G (25G83 and 26B123), T6030 G15S (26B123) and T8122 G15G
-//! (26B123). T6031 G15C (26B123) is admitted and not started yet (see [`hw::t6031`]).
+//! Classic GPU support for T8132 G16G (25G83 and 26B123), T6030 G15S, T6031 G15C and T8122 G15G
+//! (26B123).
 //!
 //! Classic firmware uses one ring per engine (TA, FS, compute) and expresses ordering through
 //! in-ring barrier records that wait on another queue's stamp, unlike the G17 kick-ring/QID
@@ -24,8 +24,8 @@
 //! - [`Gpu`] implements [`crate::gpu::Gpu`]: GET_PARAMS identity, VM creation (`new_vm`),
 //!   queues (`new_queue`, see [`queue`]) and timestamp buffers.
 //! - User VMs are shared-layer [`mmu::Vm`]s on a [`mmu::Uat::new_adopted`] UAT with tracked
-//!   status ([`mmu::Vm::with_tracked_status`]); `file.rs` handles VM_BIND, GEM, syncobjs,
-//!   VM_STATUS(_MIRROR) and MADVISE.
+//!   status and idle-VM residency reclaim ([`mmu::Vm::with_status`]); `file.rs` handles VM_BIND,
+//!   GEM, syncobjs, VM_STATUS(_MIRROR), GEM_RESIDENCY and MADVISE.
 //!
 //! # Locking
 //!
@@ -171,6 +171,13 @@ impl platform::Driver for Driver {
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let cfg = *info.ok_or(ENODEV)?;
+        if !crate::driver::g15_g16_enabled(pdev.as_ref(), cfg.handoff_property) {
+            dev_dbg!(
+                pdev.as_ref(),
+                "G16: skipping probe by generation policy\n"
+            );
+            return Err(ENODEV);
+        }
         if cfg.needs_handoff_marker && !adt::claims(pdev.as_ref(), cfg) {
             return Err(ENODEV);
         }
@@ -298,6 +305,10 @@ pub(crate) struct Shared {
     pub(crate) data: Range<u64>,
     /// Physical address of the accepted RTKit buffer, 0 before.
     pub(crate) rtkit_buffer: AtomicU64,
+    /// The mapping of that buffer and its physical address. A firmware that starts after a
+    /// hibernation names the buffer again.
+    rtkit_map: AtomicPtr<core::ffi::c_void>,
+    rtkit_mapped: AtomicU64,
     /// A firmware session whose start or backend start failed: retained, rings still drained.
     pub(crate) orphaned: AtomicBool,
     /// From a system sleep's `.prepare` until the firmware restarted: nothing reads its
@@ -329,6 +340,20 @@ pub(crate) struct Shared {
     sleep_ps: AtomicU32,
     /// Monotonic sleep/wake epoch for statistics telemetry invalidation across system sleep.
     pub(crate) sleep_epoch: AtomicU64,
+    /// A hibernation closed publication, with the firmware left running. Stays set on a kernel
+    /// restored after a power-off, where that firmware is gone.
+    pub(crate) hib_closed: AtomicBool,
+    /// Restored after a power-off with everything ready for a firmware that has yet to start.
+    hib_cold: AtomicBool,
+    /// The PM notifier is registered, which starts the firmware after a power-off.
+    pm_notified: AtomicBool,
+    /// A sleep lowered the domain of a GPU that a hibernation lost: `.complete` raises it again.
+    hib_lowered: AtomicBool,
+    /// Jobs that arrive while the firmware starts after a power-off, when `state` is empty.
+    /// `None` at any other time. Taken with `state` held. The result is the engine's answer once
+    /// it was asked.
+    #[pin]
+    hib_jobs: Mutex<Option<KVec<(Arc<job::Job>, Result)>>>,
     /// The stop left to a system sleep's commit, until `.complete` finishes it.
     sleep_commit: AtomicPtr<core::ffi::c_void>,
     /// Dedicated high-priority per-CPU workqueue for immediate completion polling.
@@ -458,7 +483,14 @@ impl Shared {
         unit: &pools::Allocator,
         f: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
-        let state = self.state.lock();
+        let mut state = self.state.lock();
+        // The firmware starts after a hibernation: wait for it, a refusal would count as a loss
+        // of the device for this VM.
+        while state.is_none() && self.hib_jobs.lock().is_some() {
+            drop(state);
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(1));
+            state = self.state.lock();
+        }
         let Some(fw) = state.as_deref() else {
             return Ok(None);
         };
@@ -829,6 +861,8 @@ impl Gpu {
                 started: AtomicBool::new(false),
                 data,
                 rtkit_buffer: AtomicU64::new(0),
+                rtkit_map: AtomicPtr::new(core::ptr::null_mut()),
+                rtkit_mapped: AtomicU64::new(0),
                 orphaned: AtomicBool::new(false),
                 sleeping: AtomicBool::new(false),
                 sleep_dark_held: AtomicBool::new(false),
@@ -844,6 +878,11 @@ impl Gpu {
                 active_render_vms,
                 sleep_ps: AtomicU32::new(0),
                 sleep_epoch: AtomicU64::new(0),
+                hib_closed: AtomicBool::new(false),
+                hib_cold: AtomicBool::new(false),
+                pm_notified: AtomicBool::new(false),
+                hib_lowered: AtomicBool::new(false),
+                hib_jobs <- new_mutex!(None, "g16::Shared::hib_jobs"),
                 sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
                 events,
                 events_unbound,
@@ -981,12 +1020,22 @@ impl Firmware {
             let compute_cmds = resources::ComputeCmds::new()?;
             let render_uma_pool = resources::RenderUmaPool::new()?;
             let pb_record_pool = resources::PbRecordPool::new()?;
+            let compute_layout = booted.init.abi.compute();
+            let cluster_meta_size = if cfg.supports_vertex_clustering(booted.init.abi) {
+                hw::cluster_meta_capacity(cfg.num_clusters)
+            } else {
+                0
+            };
             let private_factory = booted.objects.private_factory(
                 render_cmds,
                 compute_cmds,
                 render_uma_pool,
                 pb_record_pool,
+                compute_layout,
+                cfg.supports_render_scs,
                 cfg.wide_render_scs(),
+                cfg.render_seeds,
+                cluster_meta_size,
             );
             let graph = graph::Graphs::finish(dev, graph_session, &private_factory)?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;
@@ -1115,6 +1164,14 @@ impl gpu::Gpu for Gpu {
         true
     }
 
+    fn supports_gem_residency(&self) -> bool {
+        true
+    }
+
+    fn supports_bounded_reclaim(&self) -> bool {
+        true
+    }
+
     fn queue_limits(&self) -> Option<uapi::drm_asahi_queue_limits> {
         Some(params::queue_limits())
     }
@@ -1149,10 +1206,6 @@ impl gpu::Gpu for Gpu {
     /// G16 programs no fault mode into the firmware: an unmapped shader access behaves as the
     /// firmware's default fault mode makes it. `fault_control` (default 0xb) stays the opt-out.
     fn soft_faults(&self) -> bool {
-        true
-    }
-
-    fn prepare_new_objects(&self) -> bool {
         true
     }
 

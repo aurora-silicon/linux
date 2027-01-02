@@ -73,9 +73,9 @@ struct  cs42l42_private {
 	unsigned int remote_saved[CS42L83_REMOTE_NUM_SAVED_REGS];
 	bool hp_adc_up_pending;
 	/*
-	 * Unmutes from ASoC's card resume, held until the host clocks the ASP again (bit
-	 * per stream direction), the streams the host has triggered since, the DAI, and
-	 * the work that runs them.
+	 * Unmutes from ASoC's card resume, and those of streams still unmuted at suspend,
+	 * held until the host clocks the ASP again (bit per stream direction), the streams
+	 * the host has triggered since, the DAI, and the work that runs them.
 	 */
 	unsigned long resume_unmute;
 	unsigned long resume_unmute_clocked;
@@ -108,6 +108,7 @@ irqreturn_t cs42l42_irq_thread(int irq, void *data);
 int cs42l42_suspend(struct device *dev);
 int cs42l42_resume(struct device *dev);
 void cs42l42_resume_restore(struct device *dev);
+int cs42l42_common_probe_hw(struct cs42l42_private *cs42l42);
 int cs42l42_common_probe(struct cs42l42_private *cs42l42,
 			 const struct snd_soc_component_driver *component_drv,
 			 struct snd_soc_dai_driver *dai);

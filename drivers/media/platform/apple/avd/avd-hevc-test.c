@@ -5,8 +5,12 @@
  */
 
 #include <kunit/test.h>
+#include <media/v4l2-ctrls.h>
+#include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-core.h>
 
 #include "avd.h"
+#include "avd-inst.h"
 
 /* 64x64 luma samples in 16x16 CTBs: 4x4 CTBs. */
 static void avd_hevc_test_sps(struct v4l2_ctrl_hevc_sps *sps)
@@ -106,6 +110,14 @@ static void avd_hevc_sps_fmt_init_test(struct kunit *test)
 	sps.bit_depth_luma_minus8 = 2;
 	sps.bit_depth_chroma_minus8 = 0;
 	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), -EINVAL);
+
+	/* No picture size yet is a value to store, not one to decode with. */
+	sps.bit_depth_luma_minus8 = 0;
+	sps.pic_width_in_luma_samples = 0;
+	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), -EINVAL);
+	sps.pic_height_in_luma_samples = 0;
+	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), 0);
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_sps_geometry(&sps), -EINVAL);
 }
 
 struct avd_hevc_tiles_case {
@@ -219,6 +231,55 @@ static void avd_hevc_no_tiles_test(struct kunit *test)
 			0);
 }
 
+struct avd_hevc_tile_scratch_case {
+	const char *desc;
+	u16 width;
+	u16 cols;
+	u16 tile_height;
+	u8 bit_depth;
+	/* highest sw_left offset seen to fault, 0 if none was */
+	u32 fault;
+	struct avd_hevc_tile_scratch size;
+};
+
+/*
+ * Tile columns only, 32x32 CTBs. The faults are the DART faults of a T8152 that
+ * decoded these 10-bit pictures with sw_left at its 8-bit size. The mapping of
+ * that size ends at 0xc000, 0x10000 and 0x20000.
+ */
+static const struct avd_hevc_tile_scratch_case avd_hevc_tile_scratch_cases[] = {
+	{ "8-bit 1280x720", 1280, 2, 736, 8, 0,
+	  { 6768, 1656, 3008, 39744 } },
+	{ "8-bit 1920x1080", 1920, 3, 1088, 8, 0,
+	  { 9936, 2448, 4576, 58752 } },
+	{ "8-bit 3840x2160", 3840, 5, 2176, 8, 0,
+	  { 19728, 4896, 9152, 117504 } },
+	{ "10-bit 1280x720", 1280, 2, 736, 10, 0xc000,
+	  { 8460, 1656, 3728, 49680 } },
+	{ "10-bit 1920x1080", 1920, 3, 1088, 10, 0x11a00,
+	  { 12420, 2448, 5656, 73440 } },
+	{ "10-bit 3840x2160", 3840, 5, 2176, 10, 0x22880,
+	  { 24660, 4896, 11312, 146880 } },
+};
+
+KUNIT_ARRAY_PARAM_DESC(avd_hevc_tile_scratch, avd_hevc_tile_scratch_cases,
+		       desc);
+
+static void avd_hevc_tile_scratch_test(struct kunit *test)
+{
+	const struct avd_hevc_tile_scratch_case *c = test->param_value;
+	struct avd_hevc_tile_scratch size;
+
+	avd_hevc_tile_scratch_sizes(c->width, c->cols, c->tile_height,
+				    c->bit_depth, &size);
+
+	KUNIT_EXPECT_GT(test, size.sw_left, (size_t)c->fault);
+	KUNIT_EXPECT_EQ(test, size.lf_left, c->size.lf_left);
+	KUNIT_EXPECT_EQ(test, size.lf_left_info, c->size.lf_left_info);
+	KUNIT_EXPECT_EQ(test, size.az_above, c->size.az_above);
+	KUNIT_EXPECT_EQ(test, size.sw_left, c->size.sw_left);
+}
+
 struct avd_hevc_slices_case {
 	const char *desc;
 	bool tiles;
@@ -253,6 +314,10 @@ static const struct avd_hevc_slices_case avd_hevc_slices_cases[] = {
 	  .payload = 99, .ret = -EINVAL },
 	{ "slice header longer than the slice", .type = V4L2_HEVC_SLICE_TYPE_I,
 	  .bytes = 10, .data_offset = 11, .payload = 100, .ret = -EINVAL },
+	{ "slice with one byte of data", .type = V4L2_HEVC_SLICE_TYPE_I,
+	  .bytes = 11, .data_offset = 10, .payload = 11 },
+	{ "slice header as long as the slice", .type = V4L2_HEVC_SLICE_TYPE_I,
+	  .bytes = 10, .data_offset = 10, .payload = 100, .ret = -EINVAL },
 	{ "payload beyond the 31-bit range", .type = V4L2_HEVC_SLICE_TYPE_I,
 	  .bytes = 100, .payload = U32_MAX, .ret = -EINVAL },
 	{ "P slice, collocated picture in the list",
@@ -277,6 +342,14 @@ static const struct avd_hevc_slices_case avd_hevc_slices_cases[] = {
 	  .type = V4L2_HEVC_SLICE_TYPE_I, .bytes = 100, .data_offset = 10,
 	  .num_entry_points = 1, .entry_point = 40,
 	  .available_entry_points = 1, .payload = 100 },
+	{ "two tiles, the first one empty", .tiles = true,
+	  .type = V4L2_HEVC_SLICE_TYPE_I, .bytes = 100, .data_offset = 10,
+	  .num_entry_points = 1, .entry_point = 0,
+	  .available_entry_points = 1, .payload = 100, .ret = -EINVAL },
+	{ "two tiles, the last one empty", .tiles = true,
+	  .type = V4L2_HEVC_SLICE_TYPE_I, .bytes = 100, .data_offset = 10,
+	  .num_entry_points = 1, .entry_point = 90,
+	  .available_entry_points = 1, .payload = 100, .ret = -EINVAL },
 	{ "two tiles, entry point past the payload", .tiles = true,
 	  .type = V4L2_HEVC_SLICE_TYPE_I, .bytes = 100, .data_offset = 10,
 	  .num_entry_points = 1, .entry_point = 91,
@@ -331,6 +404,61 @@ static void avd_hevc_slices_test(struct kunit *test)
 					      c->available_entry_points,
 					      c->payload),
 			c->ret);
+}
+
+struct avd_hevc_weights_case {
+	const char *desc;
+	u8 type;
+	u64 pps_flags;
+	u8 luma;
+	s8 delta_chroma;
+	int ret;
+};
+
+static const struct avd_hevc_weights_case avd_hevc_weights_cases[] = {
+	{ "P slice, largest denominators", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 7, 0, 0 },
+	{ "P slice, chroma denominator below luma", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 7, -7, 0 },
+	{ "P slice, luma denominator past 7", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 8, -8, -EINVAL },
+	{ "P slice, luma shift past 31", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 255, 1, -EINVAL },
+	{ "P slice, chroma denominator past 7", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 7, 1, -EINVAL },
+	{ "B slice, negative chroma denominator", V4L2_HEVC_SLICE_TYPE_B,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_BIPRED, 0, -1, -EINVAL },
+	{ "P slice without weighted prediction", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_BIPRED, 255, 0, 0 },
+	{ "I slice", V4L2_HEVC_SLICE_TYPE_I,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 255, 0, 0 },
+};
+
+KUNIT_ARRAY_PARAM_DESC(avd_hevc_weights, avd_hevc_weights_cases, desc);
+
+/* The V4L2 core does not check the weight denominators of a slice. */
+static void avd_hevc_weights_test(struct kunit *test)
+{
+	const struct avd_hevc_weights_case *c = test->param_value;
+	struct v4l2_ctrl_hevc_decode_params *decode;
+	struct v4l2_ctrl_hevc_slice_params *sl;
+	struct v4l2_ctrl_hevc_pps pps = { .flags = c->pps_flags };
+	struct v4l2_ctrl_hevc_sps sps;
+	u32 ep = 0;
+
+	decode = kunit_kzalloc(test, sizeof(*decode), GFP_KERNEL);
+	sl = kunit_kzalloc(test, sizeof(*sl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, decode);
+	KUNIT_ASSERT_NOT_NULL(test, sl);
+
+	avd_hevc_test_sps(&sps);
+	sl->slice_type = c->type;
+	sl->bit_size = 100 * 8;
+	sl->pred_weight_table.luma_log2_weight_denom = c->luma;
+	sl->pred_weight_table.delta_chroma_log2_weight_denom = c->delta_chroma;
+
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
+						    &ep, 1, 100), c->ret);
 }
 
 /* A slice only fits after the ones before it. */
@@ -471,17 +599,237 @@ static void avd_hevc_tile_slices_test(struct kunit *test)
 			c->ret);
 }
 
+static void *avd_hevc_test_cookie(struct vb2_buffer *vb, void *buf_priv)
+{
+	return buf_priv;
+}
+
+static const struct vb2_mem_ops avd_hevc_test_mem_ops = {
+	.cookie = avd_hevc_test_cookie,
+};
+
+static void avd_hevc_test_expect_request_completed(struct kunit *test,
+						   struct avd_ctx *ctx,
+						   struct media_request *req,
+						   int expected_ret)
+{
+	struct media_request_object *obj, *tmp;
+	unsigned int completed = 0;
+
+	KUNIT_EXPECT_EQ(test, avd_hevc_fmt_ops.run(ctx), expected_ret);
+	KUNIT_EXPECT_EQ(test, req->state, MEDIA_REQUEST_STATE_COMPLETE);
+
+	req->state = MEDIA_REQUEST_STATE_CLEANING;
+	list_for_each_entry_safe(obj, tmp, &req->objects, list) {
+		if (obj->completed)
+			completed++;
+		media_request_object_unbind(obj);
+		media_request_object_put(obj);
+	}
+	KUNIT_EXPECT_EQ(test, completed, 1U);
+}
+
+/*
+ * Legacy AVD codecs own v4l2_ctrl_request_complete() for every run, including
+ * error exits from preamble setup (such as an undersized FIFO or a missing
+ * required control). Leaving the request uncompleted stalls userspace poll().
+ */
+static void avd_hevc_preamble_error_completes_request_test(struct kunit *test)
+{
+	static const struct v4l2_ctrl_config slice_cfg = {
+		.id = V4L2_CID_STATELESS_HEVC_SLICE_PARAMS,
+		.flags = V4L2_CTRL_FLAG_DYNAMIC_ARRAY,
+		.type = V4L2_CTRL_TYPE_HEVC_SLICE_PARAMS,
+		.dims = { 16 },
+	};
+	static const struct v4l2_ctrl_config ep_cfg = {
+		.id = V4L2_CID_STATELESS_HEVC_ENTRY_POINT_OFFSETS,
+		.dims = { 16 },
+		.max = 0xffffffff,
+		.step = 1,
+	};
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct v4l2_m2m_ctx *m2m;
+	struct v4l2_m2m_buffer *src;
+	struct avd_decoded_buffer *dst;
+	struct media_request *req;
+	dma_addr_t src_dma = 0x220000000ULL;
+	dma_addr_t dst_dma = 0x230000000ULL;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	m2m = kunit_kzalloc(test, sizeof(*m2m), GFP_KERNEL);
+	src = kunit_kzalloc(test, sizeof(*src), GFP_KERNEL);
+	dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, m2m);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+
+	ctx->dev = avd;
+	ctx->fh.m2m_ctx = m2m;
+	ctx->decoded_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+	ctx->decoded_fmt.fmt.pix_mp.width = 1920;
+	ctx->decoded_fmt.fmt.pix_mp.height = 1088;
+	ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = 1920;
+	/* Force avd_run_preamble() to latch setup_err = -EINVAL. */
+	ctx->fifo_size = 0;
+	spin_lock_init(&ctx->ref_lock);
+	INIT_LIST_HEAD(&ctx->refs);
+	init_waitqueue_head(&ctx->ref_wait);
+
+	INIT_LIST_HEAD(&m2m->out_q_ctx.rdy_queue);
+	INIT_LIST_HEAD(&m2m->cap_q_ctx.rdy_queue);
+	spin_lock_init(&m2m->out_q_ctx.rdy_spinlock);
+	spin_lock_init(&m2m->cap_q_ctx.rdy_spinlock);
+	m2m->out_q_ctx.q.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	m2m->out_q_ctx.q.mem_ops = &avd_hevc_test_mem_ops;
+	m2m->cap_q_ctx.q.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	m2m->cap_q_ctx.q.mem_ops = &avd_hevc_test_mem_ops;
+
+	req->mdev = &avd->mdev;
+	req->state = MEDIA_REQUEST_STATE_QUEUED;
+	kref_init(&req->kref);
+	/* Hold an extra ref so media_request_object_complete() does not kfree(req). */
+	kref_get(&req->kref);
+	spin_lock_init(&req->lock);
+	INIT_LIST_HEAD(&req->objects);
+	init_waitqueue_head(&req->poll_wait);
+
+	src->vb.vb2_buf.vb2_queue = &m2m->out_q_ctx.q;
+	src->vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src->vb.vb2_buf.num_planes = 1;
+	src->vb.vb2_buf.planes[0].mem_priv = &src_dma;
+	src->vb.vb2_buf.planes[0].length = 64;
+	src->vb.vb2_buf.planes[0].bytesused = 64;
+	src->vb.vb2_buf.req_obj.req = req;
+
+	dst->base.vb.vb2_buf.vb2_queue = &m2m->cap_q_ctx.q;
+	dst->base.vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst->base.vb.vb2_buf.num_planes = 1;
+	dst->base.vb.vb2_buf.planes[0].mem_priv = &dst_dma;
+	dst->base.vb.vb2_buf.planes[0].length = 1920 * 1088 * 2;
+
+	v4l2_m2m_buf_queue(m2m, &src->vb);
+	v4l2_m2m_buf_queue(m2m, &dst->base.vb);
+
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 2);
+	KUNIT_ASSERT_NOT_NULL(test, v4l2_ctrl_new_custom(&ctx->ctrl_hdl,
+							 &slice_cfg, NULL));
+	KUNIT_ASSERT_NOT_NULL(test, v4l2_ctrl_new_custom(&ctx->ctrl_hdl,
+							 &ep_cfg, NULL));
+	KUNIT_ASSERT_EQ(test, ctx->ctrl_hdl.error, 0);
+
+	/* Case 1: avd_run_preamble() sets setup_err = -EINVAL (undersized FIFO). */
+	avd_hevc_test_expect_request_completed(test, ctx, req, -EINVAL);
+
+	/*
+	 * Case 2: FIFO fits and slice/entry-point controls exist, but picture
+	 * controls are absent (the preamble refuses them with -ENOMEM).
+	 */
+	req->state = MEDIA_REQUEST_STATE_QUEUED;
+	req->num_incomplete_objects = 0;
+	kref_init(&req->kref);
+	kref_get(&req->kref);
+	ctx->fifo_size = 0x1000000;
+	avd_hevc_test_expect_request_completed(test, ctx, req, -ENOMEM);
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+
+	/* Case 3: FIFO fits, but required slice/entry-point controls are absent. */
+	req->state = MEDIA_REQUEST_STATE_QUEUED;
+	req->num_incomplete_objects = 0;
+	kref_init(&req->kref);
+	kref_get(&req->kref);
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 0);
+	KUNIT_ASSERT_EQ(test, ctx->ctrl_hdl.error, 0);
+
+	avd_hevc_test_expect_request_completed(test, ctx, req, -EINVAL);
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+}
+
+static void avd_hevc_dblk_inst_test(struct kunit *test)
+{
+	struct v4l2_ctrl_hevc_sps sps = {};
+	struct v4l2_ctrl_hevc_pps pps = {};
+	struct v4l2_ctrl_hevc_slice_params sl = {};
+	u32 inst;
+
+	/*
+	 * Default H.265 deblocking is enabled whenever slice deblocking is not
+	 * disabled, even with SAO, strong intra smoothing, and PPS deblocking
+	 * control flags all clear.
+	 */
+	inst = avd_hevc_dblk_inst(&sps, &pps, &sl);
+	KUNIT_EXPECT_EQ(test, inst & GENMASK(31, 20), (u32)AVD_OP_DBLK);
+	KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_EN(1), 0U);
+	KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_TILES_EN(1), 0U);
+	KUNIT_EXPECT_EQ(test, inst & AVD_OP_DBLK_FLAG_FULL_EN(1), 0U);
+	KUNIT_EXPECT_EQ(test, inst & AVD_OP_DBLK_FLAG_SAO_LUMA(1), 0U);
+	KUNIT_EXPECT_EQ(test, inst & AVD_OP_DBLK_FLAG_SAO_CHROMA(1), 0U);
+	KUNIT_EXPECT_EQ(test, inst & AVD_OP_DBLK_FLAG_PCM_EN(1), 0U);
+
+	/*
+	 * Negative beta/tc offsets must stay inside 4-bit fields [15:12] and
+	 * [11:8] and never bleed into BIT(16) (AVD_OP_DBLK_FLAG_EN) when a
+	 * slice disables deblocking.
+	 */
+	sl.flags = V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_DEBLOCKING_FILTER_DISABLED;
+	for (s8 off = -6; off <= 6; off++) {
+		sl.slice_beta_offset_div2 = off;
+		sl.slice_tc_offset_div2 = off;
+		inst = avd_hevc_dblk_inst(&sps, &pps, &sl);
+		KUNIT_EXPECT_EQ_MSG(test, inst & AVD_OP_DBLK_FLAG_EN(1), 0U,
+				    "disabled dblk beta=%d", off);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 8) & 0xf, (u32)(off & 0xf),
+				    "disabled dblk tc=%d", off);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 12) & 0xf, (u32)(off & 0xf),
+				    "disabled dblk beta=%d", off);
+	}
+
+	/* Enabled slice with full [-6, +6] offsets and auxiliary flags. */
+	sps.flags = V4L2_HEVC_SPS_FLAG_PCM_ENABLED;
+	pps.flags = V4L2_HEVC_PPS_FLAG_TILES_ENABLED;
+	sl.flags = V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA |
+		   V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_CHROMA |
+		   V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED;
+	for (s8 off = -6; off <= 6; off++) {
+		sl.slice_beta_offset_div2 = off;
+		sl.slice_tc_offset_div2 = -off;
+		inst = avd_hevc_dblk_inst(&sps, &pps, &sl);
+		KUNIT_EXPECT_NE_MSG(test, inst & AVD_OP_DBLK_FLAG_EN(1), 0U,
+				    "enabled dblk beta=%d", off);
+		KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_FULL_EN(1), 0U);
+		KUNIT_EXPECT_EQ(test, inst & AVD_OP_DBLK_FLAG_TILES_EN(1), 0U);
+		KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_SAO_LUMA(1), 0U);
+		KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_SAO_CHROMA(1), 0U);
+		KUNIT_EXPECT_NE(test, inst & AVD_OP_DBLK_FLAG_PCM_EN(1), 0U);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 8) & 0xf,
+				    (u32)((-off) & 0xf), "tc=%d", -off);
+		KUNIT_EXPECT_EQ_MSG(test, (inst >> 12) & 0xf,
+				    (u32)(off & 0xf), "beta=%d", off);
+	}
+}
+
 static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE_PARAM(avd_hevc_geometry_test, avd_hevc_geometry_gen_params),
 	KUNIT_CASE(avd_hevc_sps_fmt_init_test),
 	KUNIT_CASE_PARAM(avd_hevc_tiles_test, avd_hevc_tiles_gen_params),
 	KUNIT_CASE(avd_hevc_tiles_array_test),
 	KUNIT_CASE(avd_hevc_no_tiles_test),
+	KUNIT_CASE_PARAM(avd_hevc_tile_scratch_test,
+			 avd_hevc_tile_scratch_gen_params),
 	KUNIT_CASE_PARAM(avd_hevc_slices_test, avd_hevc_slices_gen_params),
+	KUNIT_CASE_PARAM(avd_hevc_weights_test, avd_hevc_weights_gen_params),
 	KUNIT_CASE(avd_hevc_two_slices_test),
 	KUNIT_CASE(avd_hevc_entry_points_sum_test),
 	KUNIT_CASE_PARAM(avd_hevc_tile_slices_test,
 			 avd_hevc_tile_slices_gen_params),
+	KUNIT_CASE(avd_hevc_preamble_error_completes_request_test),
+	KUNIT_CASE(avd_hevc_dblk_inst_test),
 	{}
 };
 

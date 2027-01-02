@@ -43,6 +43,7 @@
 &dcp {
 	apple,bw-scratch = <&dcpext0_pmc 0 5 0x20000>;
 	apple,clock-ids = <361 458>;
+	apple,fw27-vrr-live;
 	clocks = <&dcp_fw_clk361>, <&dcp_fw_clk458>;
 	clock-names = "firmware-0", "firmware-1";
 

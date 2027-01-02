@@ -26,6 +26,7 @@ properties:
               - apple,t6022-clpc
               - apple,t6030-clpc
               - apple,t6031-clpc
+              - apple,t8103-clpc
               - apple,t8112-clpc
               - apple,t8122-clpc
           - const: apple,clpc
@@ -73,9 +74,11 @@ properties:
   apple,low-power-gpu-cap:
     type: boolean
     description:
-      The low-power profile's power limit also caps the GPU's power budget,
-      and takes its steps there first while the GPU is busy, before the CPU
-      clusters' ceilings.
+      The low-power profile also limits the GPU. With a power target
+      (apple,low-power-mw), the power limit caps the GPU's power budget and
+      takes its steps there first while the GPU is busy, before the CPU
+      clusters' ceilings. Without a power target, the GPU is held at a fixed
+      ceiling below its top performance state.
 
   apple,low-power-smc-notice:
     type: boolean

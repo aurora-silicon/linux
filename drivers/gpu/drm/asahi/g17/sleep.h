@@ -7,6 +7,9 @@ struct apple_mbox;
 struct apple_rtkit;
 struct asahi_g17_commit;
 struct device;
+struct resource;
+
+int asahi_g17_boot_l2(struct resource *res);
 
 int asahi_g17_pmp_request(struct device *dev, bool enable);
 struct asahi_g17_commit *asahi_g17_commit_prepare(struct device *dev,
@@ -27,8 +30,8 @@ bool asahi_g17_commit_required(void);
 bool asahi_g17_commit_stops_firmware(void);
 int asahi_g17_power_auto_off(struct device *dev, u32 *saved);
 int asahi_g17_power_lower(struct device *dev);
-int asahi_g17_asc_reset(struct device *dev);
-int asahi_g17_power_word(struct device *dev, u32 *val, bool *active);
+bool asahi_g17_power_off_after_stop(struct device *dev);
+int asahi_g17_power_for_probe(struct device *dev);
 int asahi_g17_power_raise(struct device *dev, u32 saved);
 int asahi_g17_power_auto_on(struct device *dev, u32 saved);
 int asahi_g16_register_pm_notify(struct device *dev,

@@ -258,6 +258,41 @@ struct Active {
     total: u32,
     payload: KVec<u8>,
     seq: u16,
+    started: bool,
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        crate::image::wipe(&mut self.payload);
+    }
+}
+
+/// Appends `chunk` to `buf`. When growth is needed, allocates a fresh buffer,
+/// copies existing bytes plus `chunk` into it, and volatile-wipes the replaced
+/// buffer before returning it so reply payloads are never left in freed slab
+/// memory by `krealloc()`.
+fn wipe_extend_retiring(buf: &mut KVec<u8>, chunk: &[u8]) -> Result<Option<KVec<u8>>> {
+    let needed = buf.len().checked_add(chunk.len()).ok_or(ENOMEM)?;
+    if needed <= buf.capacity() {
+        buf.extend_from_slice(chunk, GFP_KERNEL)?;
+        return Ok(None);
+    }
+    let next_cap = match buf.capacity().checked_mul(2) {
+        Some(doubled) if doubled <= isize::MAX as usize => needed.max(doubled),
+        _ => needed,
+    };
+    let mut next = KVec::with_capacity(next_cap, GFP_KERNEL)?;
+    next.extend_from_slice(buf, GFP_KERNEL)?;
+    next.extend_from_slice(chunk, GFP_KERNEL)?;
+    let mut old = core::mem::replace(buf, next);
+    crate::image::wipe(&mut old);
+    Ok(Some(old))
+}
+
+fn wipe_extend(buf: &mut KVec<u8>, chunk: &[u8]) -> Result<()> {
+    let old = wipe_extend_retiring(buf, chunk)?;
+    drop(old);
+    Ok(())
 }
 
 pub(crate) struct Completed {
@@ -323,17 +358,29 @@ impl Reassembly {
         self.generation
     }
 
+    fn clear_done_retiring(&mut self) -> Option<KVec<u8>> {
+        self.done.take().map(|mut done| {
+            crate::image::wipe(&mut done.payload);
+            done.payload
+        })
+    }
+
+    fn clear_done(&mut self) {
+        drop(self.clear_done_retiring());
+    }
+
     pub(crate) fn begin(&mut self, opcode: u32) -> Result<()> {
         if self.active.is_some() {
             return Err(EBUSY);
         }
-        self.done = None;
+        self.clear_done();
         self.generation = self.generation.wrapping_add(1);
         self.active = Some(Active {
             opcode,
             total: 0,
             payload: KVec::new(),
             seq: 0,
+            started: false,
         });
         Ok(())
     }
@@ -366,6 +413,7 @@ impl Reassembly {
 
     pub(crate) fn abort_with(&mut self, status: DeviceStatus) {
         if self.active.take().is_some() {
+            self.clear_done();
             self.done = Some(Completed {
                 status,
                 payload: KVec::new(),
@@ -390,6 +438,9 @@ impl Reassembly {
         if marker < MARKER_FIRST {
             return Progress::Notification;
         }
+        if generation != self.generation {
+            return Progress::Ignored;
+        }
 
         // 0xFE is flow control for the request being sent, answered from `sending`.
         if marker == MARKER_REQUEST {
@@ -406,9 +457,6 @@ impl Reassembly {
         let Some(active_opcode) = self.active.as_ref().map(|a| a.opcode) else {
             return Progress::Ignored;
         };
-        if generation != self.generation {
-            return Progress::Ignored;
-        }
 
         // Checked before the opcode test below, deliberately.
         if marker == MARKER_ERROR {
@@ -444,27 +492,49 @@ impl Reassembly {
                 let Some(active) = self.active.as_ref() else {
                     return Progress::Ignored;
                 };
-                if !active.payload.is_empty() {
+                if active.started || packet.offset != 0 {
                     self.fail();
                     return Progress::Failed;
                 }
-                if packet.offset != 0 {
+                if payload.len() > packet.total as usize {
+                    self.fail();
+                    return Progress::Failed;
+                }
+                if packet.err == 0 && packet.total > 0 && payload.is_empty() {
                     self.fail();
                     return Progress::Failed;
                 }
                 if let Some(active) = self.active.as_mut() {
                     active.total = packet.total;
+                    active.started = true;
                 }
             }
             MARKER_NEXT => {
                 let Some(active) = self.active.as_ref() else {
                     return Progress::Ignored;
                 };
+                if !active.started {
+                    self.fail();
+                    return Progress::Failed;
+                }
                 if packet.offset as usize != active.payload.len() {
                     self.fail();
                     return Progress::Failed;
                 }
                 if packet.total != active.total {
+                    self.fail();
+                    return Progress::Failed;
+                }
+                if packet.err == 0 && payload.is_empty() {
+                    self.fail();
+                    return Progress::Failed;
+                }
+                if !active
+                    .payload
+                    .len()
+                    .checked_add(payload.len())
+                    .is_some_and(|end| end <= active.total as usize)
+                {
                     self.fail();
                     return Progress::Failed;
                 }
@@ -486,11 +556,7 @@ impl Reassembly {
             return Progress::Complete;
         }
 
-        if active
-            .payload
-            .extend_from_slice(payload, GFP_KERNEL)
-            .is_err()
-        {
+        if wipe_extend(&mut active.payload, payload).is_err() {
             self.abort();
             return Progress::Failed;
         }
@@ -498,7 +564,7 @@ impl Reassembly {
         let received = active.payload.len() as u32;
         let total = active.total;
 
-        if received >= total {
+        if received == total {
             let collected = core::mem::take(&mut active.payload);
             self.finish(DeviceStatus::Answered(0), collected);
             Progress::Complete
@@ -515,10 +581,18 @@ impl Reassembly {
 
     fn finish(&mut self, status: DeviceStatus, payload: KVec<u8>) {
         self.active = None;
+        self.clear_done();
         self.done = Some(Completed { status, payload });
     }
 }
 
+impl Drop for Reassembly {
+    fn drop(&mut self) {
+        self.clear_done();
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[kernel::macros::kunit_tests(apple_sep_transfer)]
 mod tests {
     use super::*;
@@ -910,5 +984,254 @@ mod tests {
         });
         assert!(sent.is_ok_and(|v| v == 7));
         assert!(send_for_reply(&dma, || -> Result<()> { Err(EIO) }).is_err());
+    }
+
+    #[test]
+    fn marker_next_before_marker_first_fails() {
+        // Zero-length continuation before MARKER_FIRST must not falsely complete.
+        let mut rx = Reassembly::new();
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_NEXT, &reply(0), &[]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
+
+        // Non-empty continuation before MARKER_FIRST must also fail.
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_NEXT, &data(8, 0, 8), &[0x11u8; 8]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
+
+        // Error-carrying MARKER_NEXT before MARKER_FIRST is malformed framing.
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_NEXT, &reply(0x16), &[]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
+    }
+
+    #[test]
+    fn chunk_exceeding_declared_total_fails() {
+        // First chunk larger than packet.total must fail.
+        let mut rx = Reassembly::new();
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(4, 0, 8), &[0x22u8; 8]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
+
+        // Continuation chunk that would push received past active.total must fail.
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(10, 0, 8), &[0x33u8; 8]),
+            Progress::NeedMore(_)
+        ));
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_NEXT, &data(10, 8, 4), &[0x44u8; 4]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
+    }
+
+    #[test]
+    fn zero_length_chunk_before_completion_fails() {
+        // Zero-length MARKER_FIRST with total > 0 and err == 0 fails instead of stalling.
+        let mut rx = Reassembly::new();
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(16, 0, 0), &[]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
+
+        // Zero-length MARKER_NEXT while received < total fails instead of livelocking.
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(16, 0, 8), &[0x55u8; 8]),
+            Progress::NeedMore(_)
+        ));
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_NEXT, &data(16, 8, 0), &[]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
+
+        // Positive control: zero-length error reply on MARKER_FIRST or MARKER_NEXT still completes.
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        let first_err = Packet {
+            total: 16,
+            ..reply(0x16)
+        };
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &first_err, &[]),
+            Progress::Complete
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| done.status.answered() == Some(0x16) && done.payload.is_empty()));
+
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(16, 0, 8), &[0x66u8; 8]),
+            Progress::NeedMore(_)
+        ));
+        let next_err = Packet {
+            total: 16,
+            offset: 8,
+            ..reply(0x2a)
+        };
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_NEXT, &next_err, &[]),
+            Progress::Complete
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| done.status.answered() == Some(0x2a) && done.payload.len() == 8));
+    }
+
+    #[test]
+    fn duplicate_marker_first_fails() {
+        let mut rx = Reassembly::new();
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(16, 0, 8), &[0x77u8; 8]),
+            Progress::NeedMore(_)
+        ));
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(8, 0, 8), &[0x88u8; 8]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
+    }
+
+    #[test]
+    fn stale_generation_grant_is_ignored() {
+        let mut rx = Reassembly::new();
+        assert!(rx.begin(OPCODE).is_ok());
+        rx.begin_send(OPCODE);
+        let stale = rx.generation();
+        rx.end_send();
+        rx.abort();
+        assert!(rx.take_done().is_some());
+
+        // Retry starts a new exchange; a late grant sampled during the first
+        // exchange must not wake or advance the new send.
+        assert!(rx.begin(OPCODE).is_ok());
+        rx.begin_send(OPCODE);
+        assert!(matches!(
+            rx.on_chunk(stale, MARKER_REQUEST, &Packet::NONE, &[]),
+            Progress::Ignored
+        ));
+        assert!(!rx.take_grant());
+
+        let current = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(current, MARKER_REQUEST, &Packet::NONE, &[]),
+            Progress::Grant
+        ));
+        assert!(rx.take_grant());
+        assert!(!rx.take_grant());
+    }
+
+    #[test]
+    fn wipe_extend_wipes_replaced_buffers_on_growth() {
+        let mut buf = KVec::with_capacity(8, GFP_KERNEL).unwrap();
+        assert!(wipe_extend_retiring(&mut buf, &[0xa5u8; 8])
+            .unwrap()
+            .is_none());
+
+        // Growing past capacity returns the replaced buffer with all bytes zeroed.
+        let retired1 = wipe_extend_retiring(&mut buf, &[0x5au8; 12])
+            .unwrap()
+            .expect("expected reallocation on growth");
+        assert_eq!(retired1.len(), 8);
+        assert!(retired1.iter().all(|&b| b == 0));
+        assert_eq!(&buf[..8], &[0xa5u8; 8]);
+        assert_eq!(&buf[8..20], &[0x5au8; 12]);
+
+        // Second growth wipes the 20-byte buffer before replacing it.
+        let retired2 = wipe_extend_retiring(&mut buf, &[0xc3u8; 40])
+            .unwrap()
+            .expect("expected second reallocation on growth");
+        assert_eq!(retired2.len(), 20);
+        assert!(retired2.iter().all(|&b| b == 0));
+        assert_eq!(buf.len(), 60);
+    }
+
+    #[test]
+    fn reassembly_clear_done_and_drop_wipe_payloads() {
+        let mut rx = Reassembly::new();
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(16, 0, 8), &[0xdeu8; 8]),
+            Progress::NeedMore(_)
+        ));
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_NEXT, &data(16, 8, 8), &[0xadu8; 8]),
+            Progress::Complete
+        ));
+
+        // Clearing an untaken completed reply wipes every payload byte.
+        let wiped = rx
+            .clear_done_retiring()
+            .expect("expected completed payload");
+        assert_eq!(wiped.len(), 16);
+        assert!(wiped.iter().all(|&b| b == 0));
+        assert!(rx.take_done().is_none());
+
+        // Overwriting an untaken reply via begin(), aborting a partial reply,
+        // and dropping Reassembly with active/done payloads all succeed cleanly.
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(8, 0, 8), &[0xbeu8; 8]),
+            Progress::Complete
+        ));
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(16, 0, 8), &[0xefu8; 8]),
+            Progress::NeedMore(_)
+        ));
+        rx.abort();
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(16, 0, 8), &[0x33u8; 8]),
+            Progress::NeedMore(_)
+        ));
+        drop(rx);
     }
 }

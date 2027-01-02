@@ -64,41 +64,10 @@ properties:
       unsupported format are skipped. These channels do not change the indices
       used by thermal-sensors references to temperature-* children. With
       apple,discover-temperatures, a listed key adds no channel; its
-      discovered channel (labelled with the key) supplies the zone. Likewise,
+      discovered channel supplies the zone regardless of its label. Likewise,
       a listed key whose temperature-* child has
       apple,no-data-below-millicelsius adds no channel; that child supplies
       the zone, and its readings below the threshold are left out of it.
-
-  apple,soc-die-fan-trip-millicelsius:
-    maxItems: 1
-    description:
-      Active trip temperature, in millidegrees Celsius, on the macsmc_soc_die
-      thermal zone for kernel hotspot fan assistance. Intended to be populated
-      by the boot loader (Aura) from the machine's ADT or SMC rather than
-      hardcoded in static board .dts files. Requires a single key in
-      apple,soc-die-keys, apple,soc-die-fan-hysteresis-millicelsius, and
-      apple,soc-die-fan-hold-ms. Without these properties, hotspot fan
-      assistance stays off.
-
-  apple,soc-die-fan-hysteresis-millicelsius:
-    maxItems: 1
-    description:
-      Hysteresis, in millidegrees Celsius, below
-      apple,soc-die-fan-trip-millicelsius for the macsmc_soc_die active trip
-      (release temperature is trip minus hysteresis). Intended to be populated
-      by the boot loader (Aura) from the machine's ADT or SMC rather than
-      hardcoded in static board .dts files. Must be strictly positive and less
-      than the trip temperature.
-
-  apple,soc-die-fan-hold-ms:
-    minimum: 1
-    description:
-      Minimum hold time, in milliseconds, that kernel hotspot fan assistance
-      keeps fans boosted after the GPU goes idle or the SoC die temperature
-      falls below the release temperature before returning them to SMC
-      automatic control. Intended to be populated by the boot loader (Aura)
-      from the machine's ADT or SMC rather than hardcoded in static board .dts
-      files.
 
   apple,soc-die-passive-millicelsius:
     maxItems: 1
@@ -116,6 +85,13 @@ properties:
       state at this temperature. Taken from the machine's ADT. Must be above
       apple,soc-die-passive-millicelsius. The trip reports the event without
       shutting the machine down.
+  apple,pmp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Phandle to the Apple PMP node supplying SoC/GPU hotspot telemetry for
+      active fan cooling on platforms where SMC GPU sensors report placeholder
+      values while Linux drives the GPU.
+
   apple,fan-guard-keys:
     $ref: /schemas/types.yaml#/definitions/string-array
     minItems: 1
@@ -167,9 +143,21 @@ properties:
       Enumerate readable, non-function temperature keys from the running SMC
       instead of providing a board-specific temperature table. Only keys
       beginning with T and reporting a four-byte floating-point value are
-      exposed. Labels are the key identifiers, without inferred locations.
-      Channels are reporting-only; their indices depend on the firmware and
-      must not be used by a static thermal policy.
+      exposed. Labels default to the key identifiers. Channels are
+      reporting-only; their indices depend on the firmware and must not be
+      used by a static thermal policy.
+
+  apple,temperature-labels:
+    $ref: /schemas/types.yaml#/definitions/string-array
+    minItems: 1
+    items:
+      pattern: '^T[A-Za-z0-9]{3}:[!-~][ -~]{0,30}$'
+    description: |
+      Labels for discovered temperatures, each a case-sensitive SMC FourCC
+      followed by a colon and a human-readable label (e.g. "Tm00:Core 0").
+      List each key at most once. Entries for keys that were not discovered
+      are ignored. Labels do not affect channel order, thermal zones or fan
+      control.
 
   "#thermal-sensor-cells":
     const: 1
@@ -250,7 +238,8 @@ patternProperties:
           The SMC firmware of this machine accepts a manual speed for this
           fan from the host and returns it to firmware control when asked,
           so the fan's target speed can be set from the OS. Requires
-          apple,fan-target and apple,fan-mode. Without it the fan is only
+          apple,fan-target and apple,fan-mode, and for a speed set by
+          userspace also apple,fan-guard-keys. Without it the fan is only
           monitored, and driven by the thermal framework where the SMC
           node is a cooling device.
 
@@ -267,18 +256,8 @@ patternProperties:
     unevaluatedProperties: false
 
 dependentRequired:
-  apple,soc-die-fan-trip-millicelsius:
-    - apple,soc-die-keys
-    - apple,soc-die-fan-hysteresis-millicelsius
-    - apple,soc-die-fan-hold-ms
-  apple,soc-die-fan-hysteresis-millicelsius:
-    - apple,soc-die-keys
-    - apple,soc-die-fan-trip-millicelsius
-    - apple,soc-die-fan-hold-ms
-  apple,soc-die-fan-hold-ms:
-    - apple,soc-die-keys
-    - apple,soc-die-fan-trip-millicelsius
-    - apple,soc-die-fan-hysteresis-millicelsius
+  apple,temperature-labels:
+    - apple,discover-temperatures
   apple,soc-die-passive-millicelsius:
     - apple,soc-die-keys
     - apple,soc-die-hot-millicelsius

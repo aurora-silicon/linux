@@ -207,6 +207,27 @@ EXPORT_SYMBOL_GPL(alarm_expires_remaining);
 
 #ifdef CONFIG_RTC_CLASS
 /**
+ * alarmtimer_pending - Check for wake timers before freezing tasks
+ *
+ * Platforms that must know the wake source before device suspend can
+ * use this snapshot to choose a lighter sleep. New timers can still
+ * arrive, so the platform must recheck the RTC before powering down.
+ */
+bool alarmtimer_pending(void)
+{
+	int i;
+
+	for (i = 0; i < ALARM_NUMTYPE; i++) {
+		struct alarm_base *base = &alarm_bases[i];
+
+		guard(spinlock_irqsave)(&base->lock);
+		if (timerqueue_getnext(&base->timerqueue))
+			return true;
+	}
+	return false;
+}
+
+/**
  * alarmtimer_suspend - Suspend time callback
  * @dev: unused
  *

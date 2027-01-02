@@ -40,7 +40,6 @@ bool apple_pmp_display_retained_board(void);
  */
 struct apple_pmp_display *apple_pmp_display_register(struct device *dev,
 		const void *cookie, int (*send)(const void *cookie, u64 word));
-bool apple_pmp_display_receive(struct apple_pmp_display *display, u8 endpoint, u64 word);
 void apple_pmp_display_fail(struct apple_pmp_display *display, int error);
 /* Internal: caller holds the bound supplier device lock. */
 struct apple_pmp_display *apple_pmp_display_bound_owner(struct device *dev);
@@ -59,5 +58,6 @@ int apple_pmp_j713_display_check(struct device *consumer);
 int apple_pmp_j713_display_check_release(struct device *consumer);
 int apple_pmp_j713_gpu_prepare(struct device *consumer);
 int apple_pmp_j713_gpu_get(struct device *consumer);
+int apple_pmp_j713_gpu_retake(struct device *consumer);
 
 #endif
