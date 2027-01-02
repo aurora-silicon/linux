@@ -4242,16 +4242,10 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	intmask = brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask);
 	if (devinfo->d3_unacked) {
 		/*
-		 * No hot resume into a firmware that had stopped answering. The
-		 * reprobe doesn't reset the chip before it frees the rings, so
-		 * do it here if the chip kept its power.
+		 * No hot resume into a firmware that had stopped answering;
+		 * cleanup below quiesces and resets the chip if it kept power.
 		 */
 		devinfo->d3_unacked = false;
-		if (intmask && intmask != 0xffffffff) {
-			/* IRQ and MSI go first, see brcmf_pcie_reset(). */
-			brcmf_pcie_release_irq(devinfo);
-			brcmf_pcie_reset_device(devinfo);
-		}
 		goto cleanup;
 	}
 	if (intmask && intmask != 0xffffffff) {
@@ -4282,6 +4276,24 @@ cleanup:
 		devinfo->resume_failed = true;
 		apple_radio_sleep_endpoint_resumed(dev, -EUCLEAN);
 		return -EUCLEAN;
+	}
+	if (intmask && intmask != 0xffffffff) {
+		/*
+		 * The chip kept its power while hot resume was refused or
+		 * failed, so firmware may still be running and DMA-ing into the
+		 * rings. brcmf_pcie_reprobe() detaches devinfo->ci before
+		 * calling brcmf_pcie_remove() (skipping chip reset), and a dark
+		 * wake defers reprobe altogether. Stop bus mastering, release
+		 * IRQ/MSI, wake sub-region power domains via passive mode,
+		 * reset the chip, and release srpwr/HT requests before rings
+		 * are unmapped.
+		 */
+		pci_clear_master(devinfo->pdev);
+		brcmf_pcie_release_irq(devinfo);
+		if (devinfo->ci)
+			brcmf_chip_set_passive(devinfo->ci);
+		brcmf_pcie_reset_device(devinfo);
+		brcmf_chip_srpwr_release(devinfo->ci);
 	}
 	if (pm_dark_wake()) {
 		bus->dark_held = true;
