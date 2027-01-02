@@ -4941,6 +4941,51 @@ static void v27_overlay_over_xrgb_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false), 0);
 }
 
+/* The flip is reported before the scanout, by what the firmware needs to take a swap. */
+static void v27_flip_latch_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = v27_edr_test_dcp(test);
+	const ktime_t sent = ms_to_ktime(1000);
+	struct dcp_flip_clock swap = { .mono = sent, .period_ns = 16666667 };
+	ktime_t shown = ktime_add_us(sent, 5000);
+	u32 minimum;
+
+	/* A built-in panel: a fixed 2 ms, at any rate and from the first frame on. */
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), ktime_sub_us(shown, 2000));
+	swap.period_ns = 8333333;
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), ktime_sub_us(shown, 2000));
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, NULL, shown), ktime_sub_us(shown, 2000));
+	KUNIT_EXPECT_EQ(test, dcp->flip_latch.missed_ns, 0);
+
+	/* Not with adaptive sync, and not without a scanout time. */
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, KTIME_MIN), KTIME_MIN);
+	dcp->vrr_enabled = true;
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), shown);
+
+	/* A live 120 Hz mode can switch to fixed refresh without a mode set. */
+	dcp_vrr_floor_arm(&dcp->vrr_floor, 48 << 16, 120 << 16, 120 << 16);
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), shown);
+	KUNIT_ASSERT_TRUE(test, dcp_vrr_floor_next(&dcp->vrr_floor, false, &minimum));
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), ktime_sub_us(shown, 2000));
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, KTIME_MIN), KTIME_MIN);
+	KUNIT_ASSERT_TRUE(test, dcp_vrr_floor_next(&dcp->vrr_floor, true, &minimum));
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), shown);
+	dcp->vrr_enabled = false;
+
+	/* An external display still learns its lead from the swaps it missed. */
+	dcp->panel.width_mm = 0;
+	swap.period_ns = 16666667;
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), shown);
+	shown = ktime_add_ns(sent, 16666667 + 2100000);
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), ktime_sub_us(shown, 2100));
+	shown = ktime_add_us(sent, 5000);
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), ktime_sub_us(shown, 2100));
+
+	/* A desktop's own HDMI output keeps the scanout time. */
+	dcp->main_display = true;
+	KUNIT_EXPECT_EQ(test, dcp_flip_latch_v27(dcp, &swap, shown), shown);
+}
+
 /*
  * Firmware 27's default-framebuffer registration call stores a 1-byte boolean
  * in byte 0 of its 4-byte reply and leaves bytes 1..3 untouched.
@@ -6447,6 +6492,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),
 	KUNIT_CASE(v27_cursor_plane_opaque_x_test),
 	KUNIT_CASE(v27_overlay_over_xrgb_test),
+	KUNIT_CASE(v27_flip_latch_test),
 	KUNIT_CASE(v27_dfb_register_reply_test),
 	KUNIT_CASE(v27_notification_callbacks_test),
 	KUNIT_CASE(v27_idle_linear_element_geometry_test),
