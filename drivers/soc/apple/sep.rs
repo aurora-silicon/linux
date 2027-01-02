@@ -1962,7 +1962,13 @@ impl platform::Driver for SepDriver {
         if let Some(h) = &data.handoff {
             h.replay(|msg, fields| data.on_discovery(msg, fields));
         }
-        *data.mbox.lock() = Some(Mailbox::new_byname(dev, c"mbox", data.clone())?);
+        // Hold `data.mbox` while starting the mailbox so an immediate Stage 2
+        // handoff RX IRQ cannot race `send_reply()` against `None` and drop
+        // the enclave's reply.
+        {
+            let mut mbox_slot = data.mbox.lock();
+            *mbox_slot = Some(Mailbox::new_byname(dev, c"mbox", data.clone())?);
+        }
         // Once the mailbox is installed, `data.mbox` and the mailbox RX
         // callback form an `Arc<SepData>` cycle; any error return below must
         // run `data.remove()` to detach the mailbox, break the cycle, and
