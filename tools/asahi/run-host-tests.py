@@ -1938,6 +1938,10 @@ ASAHI_TESTS = {
                                    'drop-port-words'), []),
     't8132-display-gate-tests.py': [([], PASS)],
     't8132-sleep-refuse-tests.py': [([], PASS)],
+    'tipd-charger-veto-tests.py': [([], PASS)]
+        + mutations('--mutation', ('role-ignored', 'connection-ignored', 'never-vetoes',
+                                   'drvdata-unchecked', 'property-ignored', 'not-registered',
+                                   'dt-missing', 'fw27-kept', 'j314c-dt-missing'), []),
     'sleep-match-tests.py': [([], PASS)] + mutations('--mutation', ('resample',), []),
     'sleep-s2idle-fallback-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-fallback', 'drop-no-platform',
