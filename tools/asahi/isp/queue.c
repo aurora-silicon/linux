@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* BUFFER FIXTURE */
-enum vb2_buffer_state { VB2_BUF_STATE_ERROR, VB2_BUF_STATE_DONE };
 #define ISP_STATE_STREAMING 0
 
 static unsigned int completed, stopped;
@@ -57,6 +56,8 @@ int main(void)
 	isp.vbq.priv = &isp;
 	INIT_LIST_HEAD(&isp.bufs_pending);
 	INIT_LIST_HEAD(&isp.bufs_submitted);
+	INIT_LIST_HEAD(&isp.bufs_returned);
+	INIT_LIST_HEAD(&isp.bufs_held);
 	for (unsigned int i = 0; i < ARRAY_SIZE(metadata); i++) {
 		metadata[i] =
 			(struct isp_surf){ .iova = 0x100000000ULL + i * 4096 };

@@ -155,6 +155,9 @@ def main():
     if 'isp_stream_set_running(' in bodies.get('apple_isp_start_streaming', ''):
         bodies = {'isp_stream_set_running': function(
             (DRIVER / 'isp-v4l2.c').read_text(), 'isp_stream_set_running'), **bodies}
+    if 'isp_complete_buffers(isp, ' in bodies.get('isp_stream_set_running', ''):
+        bodies = {'isp_complete_buffers': function(
+            (DRIVER / 'isp-v4l2.c').read_text(), 'isp_complete_buffers'), **bodies}
     if 'isp_append_meta(' in bodies.get('isp_submit_buffers', ''):
         bodies = {'isp_append_meta': function(
             (DRIVER / 'isp-v4l2.c').read_text(), 'isp_append_meta'), **bodies}
