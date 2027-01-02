@@ -377,6 +377,15 @@ unsigned char *sep_tk_blob_ptr(struct trusted_key_payload *p);
 unsigned int sep_tk_blob_len(const struct trusted_key_payload *p);
 void sep_tk_set_blob_len(struct trusted_key_payload *p, unsigned int n);
 
+#if IS_REACHABLE(CONFIG_KUNIT) && IS_ENABLED(CONFIG_APPLE_SEP_KUNIT_TEST)
+int sep_tk_kunit_exercise_callbacks(sep_tk_init_fn init,
+				    sep_tk_init_fn noop_init,
+				    sep_tk_seal_fn seal,
+				    sep_tk_unseal_fn unseal,
+				    sep_tk_random_fn random,
+				    sep_tk_exit_fn noop_exit);
+#endif
+
 
 /* -- hdcp_shim.c ------------------------------------------------------- */
 

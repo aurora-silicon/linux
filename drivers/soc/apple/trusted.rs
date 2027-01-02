@@ -83,11 +83,23 @@ fn seal_should_warn(err: Error) -> bool {
 /// pointer while registered; `null` otherwise, and the cmpxchg once-guard.
 static SEP: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
+/// Opaque handle matching C's `struct trusted_key_payload`.
+///
+/// The layout varies with kernel config (`MAX_KEY_SIZE`, `MAX_BLOB_SIZE`, and
+/// `struct rcu_head`), so field accesses stay in `trusted_shim.c`. Keeping the
+/// C struct name here instead of `c_void` makes `tk_seal` and `tk_unseal` emit
+/// the kCFI type hash that `sep_tk_seal_fn` and `sep_tk_unseal_fn` expect.
+#[allow(non_camel_case_types)]
+#[repr(C)]
+struct trusted_key_payload {
+    _private: [u8; 0],
+}
+
 extern "C" {
     fn sep_tk_register(
         init: unsafe extern "C" fn() -> c_int,
-        seal: unsafe extern "C" fn(*mut c_void, *mut c_char) -> c_int,
-        unseal: unsafe extern "C" fn(*mut c_void, *mut c_char) -> c_int,
+        seal: unsafe extern "C" fn(*mut trusted_key_payload, *mut c_char) -> c_int,
+        unseal: unsafe extern "C" fn(*mut trusted_key_payload, *mut c_char) -> c_int,
         random: unsafe extern "C" fn(*mut u8, usize) -> c_int,
         exit: unsafe extern "C" fn(),
     ) -> c_int;
@@ -99,13 +111,13 @@ extern "C" {
     fn sep_tk_max_key_size() -> usize;
     fn sep_tk_max_blob_size() -> usize;
 
-    fn sep_tk_key_ptr(p: *mut c_void) -> *mut u8;
-    fn sep_tk_key_len(p: *const c_void) -> c_uint;
-    fn sep_tk_set_key_len(p: *mut c_void, n: c_uint);
+    fn sep_tk_key_ptr(p: *mut trusted_key_payload) -> *mut u8;
+    fn sep_tk_key_len(p: *const trusted_key_payload) -> c_uint;
+    fn sep_tk_set_key_len(p: *mut trusted_key_payload, n: c_uint);
 
-    fn sep_tk_blob_ptr(p: *mut c_void) -> *mut u8;
-    fn sep_tk_blob_len(p: *const c_void) -> c_uint;
-    fn sep_tk_set_blob_len(p: *mut c_void, n: c_uint);
+    fn sep_tk_blob_ptr(p: *mut trusted_key_payload) -> *mut u8;
+    fn sep_tk_blob_len(p: *const trusted_key_payload) -> c_uint;
+    fn sep_tk_set_blob_len(p: *mut trusted_key_payload, n: c_uint);
 }
 
 /// Soundness rests on [`unregister`] calling `sep_tk_unregister()` before
@@ -155,7 +167,7 @@ unsafe extern "C" fn tk_init() -> c_int {
 ///
 /// # Safety
 /// Called by the framework with a live `struct trusted_key_payload *p`.
-unsafe extern "C" fn tk_seal(p: *mut c_void, _datablob: *mut c_char) -> c_int {
+unsafe extern "C" fn tk_seal(p: *mut trusted_key_payload, _datablob: *mut c_char) -> c_int {
     let rc = with_sep(|sep| {
         // SAFETY: `p` is a live payload; key_len <= MAX_KEY_SIZE bytes at p->key.
         let key_len = unsafe { sep_tk_key_len(p.cast_const()) } as usize;
@@ -217,7 +229,7 @@ unsafe extern "C" fn tk_seal(p: *mut c_void, _datablob: *mut c_char) -> c_int {
 
 /// # Safety
 /// Called by the framework with a live `struct trusted_key_payload *p`.
-unsafe extern "C" fn tk_unseal(p: *mut c_void, _datablob: *mut c_char) -> c_int {
+unsafe extern "C" fn tk_unseal(p: *mut trusted_key_payload, _datablob: *mut c_char) -> c_int {
     let rc = with_sep(|sep| {
         // Fail fast before inspecting the blob when the enclave is not yet
         // ready, shutting down, or permanently unavailable: none of those
@@ -443,5 +455,41 @@ mod tests {
         for err in [EIO, ENODEV, EINVAL, ENOMEM, ETIMEDOUT] {
             assert!(seal_should_warn(err));
         }
+    }
+
+    #[test]
+    fn callbacks_dispatch_through_c_shim() {
+        extern "C" {
+            fn sep_tk_kunit_exercise_callbacks(
+                init: unsafe extern "C" fn() -> c_int,
+                noop_init: unsafe extern "C" fn() -> c_int,
+                seal: unsafe extern "C" fn(*mut trusted_key_payload, *mut c_char) -> c_int,
+                unseal: unsafe extern "C" fn(*mut trusted_key_payload, *mut c_char) -> c_int,
+                random: unsafe extern "C" fn(*mut u8, usize) -> c_int,
+                noop_exit: unsafe extern "C" fn(),
+            ) -> c_int;
+        }
+
+        unsafe extern "C" fn noop_init() -> c_int {
+            0
+        }
+
+        unsafe extern "C" fn noop_exit() {}
+
+        // SAFETY: test-only helper in trusted_shim_test.c registers these
+        // callbacks and invokes them through the C shim's indirect pointers,
+        // exercising kCFI type checks under CONFIG_CFI. With SEP unset, every
+        // callback returns -ENODEV without dereferencing the payload pointer.
+        let rc = unsafe {
+            sep_tk_kunit_exercise_callbacks(
+                tk_init,
+                noop_init,
+                tk_seal,
+                tk_unseal,
+                tk_get_random,
+                noop_exit,
+            )
+        };
+        assert_eq!(rc, 0);
     }
 }
