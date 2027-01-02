@@ -443,7 +443,7 @@ mod suite {
         eqs!(init.util_status => STATS_UNAVAILABLE);
         eqs!(init.pstate_status => STATS_UNAVAILABLE);
         eqs!(init.busy_status => STATS_VALID);
-        eqs!(init.busy_ns => 0);
+        eqs!(init.busy_ns => 0, init.busy_accounted_ns => 0, init.busy_unaccounted_gap_ns => 0);
 
         /* First sample sets busy mark; second integrates 8 ms @ 65% = 5.2 ms. */
         st.record_util(1_000_000, 25, 75, 50, 100_000_000, true);
@@ -463,6 +463,8 @@ mod suite {
         eqs!(snap.pstate => 1);
         eqs!(snap.achieved_frequency_hz => 338_000_000);
         eqs!(snap.busy_ns => 9_200_000);
+        eqs!(snap.busy_accounted_ns => 16_000_000);
+        eqs!(snap.busy_unaccounted_gap_ns => 25_666_666);
 
         /* Verify qualified agx_stats sysfs text schema. */
         let mut out = FixedBuf { buf: [0; 512], len: 0 };
@@ -477,6 +479,8 @@ mod suite {
         checks!(text.contains("requested_frequency_hz unsupported\n"));
         checks!(text.contains("achieved_frequency_hz 338000000\n"));
         checks!(text.contains("busy_ns 9200000\n"));
+        checks!(text.contains("busy_accounted_ns 16000000\n"));
+        checks!(text.contains("busy_unaccounted_gap_ns 25666666\n"));
         checks!(text.contains("utilisation_source firmware-statistics-tag-0x13\n"));
 
         let table = &[0, 310, 680, 0];
@@ -534,7 +538,8 @@ mod suite {
         eqs!(gated.pstate_status => STATS_VALID);
         eqs!(gated.pstate => 0);
         eqs!(gated.achieved_frequency_hz => 0);
-        eqs!(gated.busy_ns => 9_200_000);
+        eqs!(gated.busy_ns => 9_200_000, gated.busy_accounted_ns => 16_000_000);
+        eqs!(gated.busy_unaccounted_gap_ns => 25_666_666);
 
         /* Out-of-range percentages invalidate utilisation. */
         st.invalidate();
