@@ -122,8 +122,8 @@ static bool isp_p010_buffer_matches(const struct isp_format *fmt,
  * A metadata buffer starts with a table of section offsets. The fourth section
  * opens with the frame's exposure: the integration time in microseconds (le32
  * at 0) and the total sensor gain in 1/256 steps, 256 for unity (le16 at 6).
- * Observed on T6040, T8140 and T8142 with AE converging under a fixed scene
- * and with the frame rate capping the integration time, on T8122 and T6030
+ * Observed on T6040, T8140 and T8142 with AE converging under a fixed scene,
+ * with the frame rate capping integration time, on T8122, T6030 and T6031
  * running 27.2 firmware, and on T8103 running 13.5 firmware.
  */
 #define ISP_META_SECTIONS		0x10

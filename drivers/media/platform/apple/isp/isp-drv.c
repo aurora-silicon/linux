@@ -1559,6 +1559,11 @@ static const struct apple_isp_hw apple_isp_hw_t6031 = {
 	.scl1 = true,
 	.lpdp = false,
 	.meta_size = ISP_META_SIZE_T6031,
+	.meta_exposure = true,
+	.power_line_freq = true,
+	.sharpness_ctrl = true,
+	.ae_bias_ctrl = true,
+	.live_ctrls = true,
 };
 
 /*
