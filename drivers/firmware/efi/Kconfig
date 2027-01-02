@@ -66,6 +66,31 @@ config EFI_PARAMS_FROM_FDT
 	  the EFI runtime support gets system table address, memory
           map address, and other parameters from the device tree.
 
+config EFI_RO_VARS_SNAPSHOT
+	bool "Snapshot read-only UEFI runtime variables after ExitBootServices"
+	depends on EFI_PARAMS_FROM_FDT
+	default n
+	help
+	  Capture a read-only snapshot of UEFI runtime variables in the EFI
+	  stub immediately after ExitBootServices() and expose it through
+	  read-only GetVariable/GetNextVariableName callbacks when native EFI
+	  runtime services are disabled (for example with efi=noruntime,
+	  PREEMPT_RT, or hypervisor/page-table monitors that disallow runtime
+	  firmware execution).
+
+	  When native EFI runtime services remain enabled, the reserved
+	  snapshot memory is freed during postcore init.
+
+	  If unsure, say N.
+
+config EFI_RO_VARS_SNAPSHOT_KUNIT_TEST
+	tristate "KUnit tests for EFI read-only variable snapshot parser" if !KUNIT_ALL_TESTS
+	depends on EFI_RO_VARS_SNAPSHOT && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Run KUnit tests covering the EFI read-only variable snapshot parser
+	  and lookup/enumeration callbacks without touching hardware.
+
 config EFI_RUNTIME_WRAPPERS
 	bool
 

@@ -68,6 +68,8 @@ SUITES = [
     ('apple-soc-cpufreq', 'drivers/cpufreq/apple-soc-cpufreq.kunitconfig', False,
      ['drivers/cpufreq/apple-soc-cpufreq*'], ['--qemu_args=-smp 2']),
     ('apple-soc-edac', 'drivers/edac/apple_soc_edac.kunitconfig', False, ['drivers/edac/apple_soc_edac*'], []),
+    ('efi-ro-vars', 'drivers/firmware/efi/ro-vars.kunitconfig', False,
+     ['drivers/firmware/efi/ro-vars*', 'drivers/firmware/efi/libstub/ro-vars*'], []),
     ('gpio-macsmc', 'drivers/gpio/gpio-macsmc.kunitconfig', False,
      ['drivers/gpio/gpio-macsmc*', 'drivers/mfd/macsmc*'], []),
     ('macsmc-reboot', 'drivers/power/reset/macsmc-reboot.kunitconfig', False,

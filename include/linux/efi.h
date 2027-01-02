@@ -422,6 +422,7 @@ void efi_native_runtime_setup(void);
 #define LINUX_EFI_COCO_SECRET_AREA_GUID		EFI_GUID(0xadf956ad, 0xe98c, 0x484c,  0xae, 0x11, 0xb5, 0x1c, 0x7d, 0x33, 0x64, 0x47)
 #define LINUX_EFI_BOOT_MEMMAP_GUID		EFI_GUID(0x800f683f, 0xd08b, 0x423a,  0xa2, 0x93, 0x96, 0x5c, 0x3c, 0x6f, 0xe2, 0xb4)
 #define LINUX_EFI_UNACCEPTED_MEM_TABLE_GUID	EFI_GUID(0xd5d1de3c, 0x105c, 0x44f9,  0x9e, 0xa9, 0xbc, 0xef, 0x98, 0x12, 0x00, 0x31)
+#define LINUX_EFI_RO_VARS_TABLE_GUID		EFI_GUID(0x6b2f94c1, 0x3d8e, 0x4a7b,  0x91, 0x5c, 0x2e, 0x74, 0x8a, 0x19, 0xd0, 0x63)
 
 #define RISCV_EFI_BOOT_PROTOCOL_GUID		EFI_GUID(0xccd15fec, 0x6f73, 0x4eec,  0x83, 0x95, 0x3e, 0x69, 0xe4, 0xb9, 0x40, 0xbf)
 
@@ -650,6 +651,7 @@ extern struct efi {
 	unsigned long			tpm_final_log;		/* TPM2 Final Events Log table */
 	unsigned long                   ovmf_debug_log;
 	unsigned long			mokvar_table;		/* MOK variable config table */
+	unsigned long			ro_vars;		/* Post-EBS read-only EFI variable snapshot */
 	unsigned long			coco_secret;		/* Confidential computing secret table */
 	unsigned long			unaccepted;		/* Unaccepted memory table */
 	unsigned long			mem_reserve;		/* Persistent memory reservations */
@@ -1337,6 +1339,43 @@ static inline struct efi_mokvar_table_entry *efi_mokvar_entry_find(
 {
 	return NULL;
 }
+#endif
+
+#ifdef CONFIG_EFI_RO_VARS_SNAPSHOT
+#define LINUX_EFI_RO_VARS_MAGIC		0x52564645U /* "EFVR" */
+#define LINUX_EFI_RO_VARS_VERSION	1U
+#define LINUX_EFI_RO_VARS_FLAG_TRUNCATED	BIT(0)
+#define LINUX_EFI_RO_VARS_FLAG_READ_ERROR	BIT(1)
+#define LINUX_EFI_RO_VARS_MAX_COUNT	1024U
+#define LINUX_EFI_RO_VARS_MAX_SIZE	SZ_1M
+#define LINUX_EFI_RO_VARS_NAME_LEN	512U
+#define LINUX_EFI_RO_VARS_NAME_BYTES	(LINUX_EFI_RO_VARS_NAME_LEN * sizeof(efi_char16_t))
+
+struct linux_efi_ro_vars_header {
+	u32 magic;
+	u32 version;
+	u32 flags;
+	u32 nr_vars;
+	u32 total_size;
+	u32 used_size;
+};
+
+struct linux_efi_ro_var_entry {
+	efi_guid_t guid;
+	u32 attributes;
+	u32 name_size;
+	u32 data_size;
+	u32 reserved;
+	/* Followed by u8 name[name_size] and u8 data[data_size], 8-byte aligned */
+};
+
+void __init efi_ro_vars_reserve(void);
+int __init efi_ro_vars_activate(void);
+void __init efi_ro_vars_free(void);
+#else
+static inline void efi_ro_vars_reserve(void) { }
+static inline int efi_ro_vars_activate(void) { return -ENOENT; }
+static inline void efi_ro_vars_free(void) { }
 #endif
 
 extern void efifb_setup_from_dmi(struct screen_info *si, const char *opt);

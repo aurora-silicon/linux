@@ -48,6 +48,7 @@ struct efi __read_mostly efi = {
 	.ovmf_debug_log         = EFI_INVALID_TABLE_ADDR,
 	.mem_reserve		= EFI_INVALID_TABLE_ADDR,
 	.mokvar_table		= EFI_INVALID_TABLE_ADDR,
+	.ro_vars		= EFI_INVALID_TABLE_ADDR,
 	.coco_secret		= EFI_INVALID_TABLE_ADDR,
 	.unaccepted		= EFI_INVALID_TABLE_ADDR,
 };
@@ -445,6 +446,11 @@ static int __init efipostcore_init(void)
 			efi.runtime_supported_mask = 0;
 		}
 	}
+
+	if (!efi_enabled(EFI_RUNTIME_SERVICES))
+		efi_ro_vars_activate();
+	efi_ro_vars_free();
+
 	return 0;
 }
 postcore_initcall(efipostcore_init);
@@ -471,7 +477,8 @@ static int __init efisubsys_init(void)
 		return -ENOMEM;
 	}
 
-	if (IS_ENABLED(CONFIG_PREEMPT_RT) && efi.runtime_supported_mask) {
+	if (IS_ENABLED(CONFIG_PREEMPT_RT) && efi_enabled(EFI_RUNTIME_SERVICES) &&
+	    efi.runtime_supported_mask) {
 		if (sysfs_create_file(efi_kobj, &efi_runtime_attr.attr))
 			pr_warn("unable to register efi dynamic sysfs interface\n");
 	}
@@ -664,6 +671,9 @@ static const efi_config_table_type_t common_tables[] __initconst = {
 #endif
 #ifdef CONFIG_LOAD_UEFI_KEYS
 	{LINUX_EFI_MOK_VARIABLE_TABLE_GUID,	&efi.mokvar_table,	"MOKvar"	},
+#endif
+#ifdef CONFIG_EFI_RO_VARS_SNAPSHOT
+	{LINUX_EFI_RO_VARS_TABLE_GUID,		&efi.ro_vars,		"ROVARS"	},
 #endif
 #ifdef CONFIG_EFI_COCO_SECRET
 	{LINUX_EFI_COCO_SECRET_AREA_GUID,	&efi.coco_secret,	"CocoSecret"	},
