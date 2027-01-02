@@ -1675,6 +1675,8 @@
 		reg-names = "dwc3-core", "dwc3-apple", "drd-cfg";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1619 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		/*
 		 * A role switch rather than a fixed host: the PD controller
 		 * resets the eUSB2 repeater on every connect, so the PHY and
@@ -1760,6 +1762,8 @@
 		reg-names = "dwc3-core", "dwc3-apple", "drd-cfg";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1651 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		/*
 		 * A role switch rather than a fixed host: the PD controller
 		 * resets the eUSB2 repeater on every connect, so the PHY and
@@ -1845,6 +1849,8 @@
 		reg-names = "dwc3-core", "dwc3-apple", "drd-cfg";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1683 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_usb_suspend>;
+		clock-names = "suspend";
 		/*
 		 * A role switch rather than a fixed host: the PD controller
 		 * resets the eUSB2 repeater on every connect, so the PHY and
@@ -2101,6 +2107,17 @@
 		interrupts = <AIC_IRQ 1544 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_jpg>;
 		status = "disabled";
+	};
+
+	/*
+	 * The USB controllers' suspend clock. The ADT does not give its rate.
+	 * J616s, J773s and J575c have 13 of its periods in a 16 kHz period.
+	 */
+	clk_usb_suspend: clock-usb-suspend {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <200000>;
+		clock-output-names = "clk_usb_suspend";
 	};
 
 	/* The QSPIMC input is ADT clock 434 (200 MHz). */
