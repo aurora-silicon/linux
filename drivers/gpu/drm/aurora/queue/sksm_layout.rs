@@ -222,7 +222,7 @@ pub(super) enum Install {
 }
 
 pub(crate) const fn sksm_render_slots(is_m5: bool) -> usize {
-    if is_m5 { 64 } else { 32 }
+    if is_m5 { 64 } else { 36 }
 }
 pub(crate) const SKSM_RENDER_SLOTS_MAX: usize = sksm_render_slots(true);
 pub(super) const SKSM_RENDER_REC_SLOTS: usize = 64;
@@ -231,8 +231,10 @@ pub(super) const SKSM_RENDER_REC_STRIDE: usize = 0x4000;
 pub(super) const SKSM_REC_TS_OFF: usize = 0x1000;
 const _: () = assert!(SKSM_RENDER_SLOTS_MAX <= SKSM_RENDER_REC_SLOTS);
 const _: () = assert!(
-    sksm_render_slots(false) <= 0x24
+    sksm_render_slots(false) <= SKSM_RENDER_SLOTS_MAX
+        && sksm_render_slots(false) <= SKSM_G17P_PB_SCRATCH_SLOTS
         && SKSM_PB_FIRST_SCENE + sksm_render_slots(false) <= SKSM_PB_SCENES
+        && SKSM_RENDER_SLOTS_MAX <= template::RING_SLOTS_MAX
 );
 const _: () = assert!(SKSM_COMP_WINDOW <= SKSM_COMP_REC_SLOTS);
 const _: () = assert!(SKSM_RENDER_SLOTS_MAX <= crate::fence::STAMP_RING_SIZE);
@@ -530,18 +532,6 @@ pub(crate) struct SksmComputeLayout {
 }
 
 impl SksmComputeLayout {
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new(is_m5: bool, qid: u32) -> Self { Self::new_for(is_m5, false, qid) }
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new_for(is_m5: bool, is_v26b123: bool, qid: u32) -> Self {
-        Self::new_for_clusters(is_m5, is_v26b123, 2, qid)
-    }
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new_for_clusters(is_m5: bool, is_v26b123: bool, clusters: u32, qid: u32) -> Self {
-        let (ctrl_base, user_base, pool_base) = Self::bases(is_m5, is_v26b123, clusters, qid);
-        let pool = SksmPoolLayout::new(is_m5, false, pool_base);
-        Self { is_m5, is_v26b123, is_hal400: false, clusters, ctrl_base, user_base, pool }
-    }
     pub(super) fn bases(is_m5: bool, is_v26b123: bool, clusters: u32, qid: u32) -> (u64, u64, u64) {
         let slot = u64::from(qid) & 31;
         if is_m5 {
@@ -939,10 +929,19 @@ pub(super) fn apply_tvb_shrink<E>(
 }
 
 const _: () = {
-    let tpc_gtp_end = 0x0080_0000 + (sksm_render_slots(false) as u64) * DEFAULT_RECORD_STRIDE
+    let g17p_slots = sksm_render_slots(false) as u64;
+    let desc_end = 0x0008_0000 + g17p_slots * (SKSM_RENDER_DESC_STRIDE as u64);
+    let state_end = 0x0008_0000 + g17p_slots * (SKSM_STATE_SLOT_STRIDE as u64);
+    let tpc_plain_end = 0x0080_0000 + g17p_slots * DEFAULT_RECORD_STRIDE
+        + TpcGeometry::default_for(false).bytes(false);
+    let tpc_gtp_end = 0x0080_0000 + g17p_slots * DEFAULT_RECORD_STRIDE
         + TpcGeometry::default_for(true).bytes(true);
     let tvb_start = 0x0180_0000u64;
     let tvb_end = tvb_start + (cmd::G17P_TVB_BLOCKS as u64 - 1) * 0x28000 + 0x20000;
+    assert!(desc_end <= crate::target::G17P_WIDE_RENDER_CTRL_STRIDE);
+    assert!(desc_end <= 0x0020_0000);
+    assert!(state_end <= 0x0080_0000);
+    assert!(tpc_plain_end <= 0x0100_0000);
     assert!(tpc_gtp_end <= tvb_start);
     assert!(tvb_end <= sksm_render_compact_slice(false, false));
 };
@@ -1166,6 +1165,12 @@ impl SksmPoolLayout {
     pub(super) const fn with_g18_compute_plan(mut self, chunk_demand: u32) -> Self {
         self.g18_chunks = [0, chunk_demand];
         self.g18_policy = hal400::COMPUTE_PLANNED_POLICY;
+        self
+    }
+    pub(crate) const fn with_g18_render_chunks(mut self, chunk_demand: u32) -> Self {
+        if chunk_demand > self.g18_chunks[1] {
+            self.g18_chunks = [0, chunk_demand];
+        }
         self
     }
     pub(super) fn for_spec(

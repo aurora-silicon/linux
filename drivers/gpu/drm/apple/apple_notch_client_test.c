@@ -52,6 +52,8 @@ static struct notch_client_test *notch_client_test_new(struct kunit *test)
 	t->dcp.bottom_rows = 54;
 	t->dcp.hidden_policy = TOP;
 	t->dcp.hidden_default = TOP;
+	spin_lock_init(&t->dcp.v27_idle_lock);
+	INIT_DELAYED_WORK(&t->dcp.v27_idle_cache_work, notch_client_test_noop);
 	platform_set_drvdata(&t->pdev, &t->dcp);
 
 	/* Freed by appledrm_connector_cleanup(). */
@@ -395,6 +397,35 @@ static void notch_offer(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_notch_free_mm(199, 188, rows, &edges, all), 184);
 }
 
+/* Changing notch policy (e.g. DRM master handoff) invalidates armed FW 27 idle cache. */
+static void notch_change_invalidates_v27_idle(struct kunit *test)
+{
+	struct notch_client_test *t = notch_client_test_new(test);
+
+	notch_client_test_set(t, &t->a, true);
+	t->dcp.v27_idle_template_valid = true;
+	t->dcp.v27_blm_valid = true;
+
+	KUNIT_ASSERT_EQ(test, apple_connector_commit_hidden(t->conn, TOP, 0), 0);
+	KUNIT_EXPECT_FALSE(test, t->dcp.v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, t->dcp.v27_blm_valid);
+
+	/* Master handoff back to default notch policy also invalidates armed state. */
+	t->dcp.v27_idle_template_valid = true;
+	t->dcp.v27_blm_valid = true;
+	notch_client_test_drop(t, &t->a);
+	notch_client_test_set(t, &t->b, true);
+	KUNIT_EXPECT_FALSE(test, t->dcp.v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, t->dcp.v27_blm_valid);
+
+	/* Hiding only the bottom edge also changes the cached geometry. */
+	t->dcp.v27_idle_template_valid = true;
+	t->dcp.v27_blm_valid = true;
+	KUNIT_ASSERT_EQ(test, apple_connector_commit_hidden(t->conn, BOTTOM, BOTTOM), 0);
+	KUNIT_EXPECT_FALSE(test, t->dcp.v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, t->dcp.v27_blm_valid);
+}
+
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
 static bool commit_test_hdcp_after_hw_done;
 static unsigned int commit_test_hdcp_commits;
@@ -446,6 +477,7 @@ static struct kunit_case notch_client_test_cases[] = {
 	KUNIT_CASE(notch_bottom_rows),
 	KUNIT_CASE(notch_geometries),
 	KUNIT_CASE(notch_offer),
+	KUNIT_CASE(notch_change_invalidates_v27_idle),
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
 	KUNIT_CASE(commit_tail_hdcp_before_hw_done),
 #endif

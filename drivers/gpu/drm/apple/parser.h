@@ -216,6 +216,8 @@ struct dcp_display_mode {
 	 */
 	bool color_mode_dsc;
 	bool pq_dsc;
+	/* The firmware spreads the timing over more than one engine. */
+	bool multi_pipe;
 	/* The firmware score of the timing */
 	s64 score;
 	/* The sync polarity flags of the timing, if it reports them */

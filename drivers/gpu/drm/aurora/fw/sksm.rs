@@ -139,6 +139,28 @@ pub(crate) const fn is_sksm_render_qid(qid: u32) -> bool {
                     + 2 * (SKSM_RENDER_GRAPH_SLOTS as u32 - SKSM_LOW_RENDER_PAIRS))
 }
 
+#[inline]
+pub(crate) const fn j813_fragment_token(fs_qid: u32, kick_ts: u64) -> u64 {
+    ((fs_qid as u64) << 40) | (kick_ts & ((1u64 << 40) - 1))
+}
+
+#[inline]
+pub(crate) const fn j813_fragment_qid(token: u64) -> Option<u32> {
+    if token == 0 { None } else { Some((token >> 40) as u32) }
+}
+
+/// Clears `last` if it references a QID in `qid_mask`, returning whether it was cleared.
+#[inline]
+pub(crate) fn j813_clear_last_fragment_mask(last: &mut u64, qid_mask: u128) -> bool {
+    if let Some(qid) = j813_fragment_qid(*last) {
+        if qid < u128::BITS && (qid_mask & (1u128 << qid)) != 0 {
+            *last = 0;
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IdleFlEntry {
     pub(crate) ta_qid: u32,
@@ -147,6 +169,15 @@ pub(crate) struct IdleFlEntry {
     pub(crate) fl_slot: u32,
     pub(crate) ta_prod: u32,
     pub(crate) fs_prod: u32,
+    pub(crate) stamp: u64,
+    pub(crate) rgen: u64,
+}
+
+#[inline]
+pub(crate) const fn idle_fl_entry_retired(
+    retired: u64, settled_unfinished: bool, stamp: u64, cur_rgen: u64, entry_rgen: u64,
+) -> bool {
+    stamp != 0 && cur_rgen == entry_rgen && !settled_unfinished && retired >= stamp
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -182,17 +213,32 @@ impl IdleFlTable {
         }
     }
 
-    pub(crate) fn queue_armed_if(&mut self, mut is_idle: impl FnMut(u32) -> bool) -> bool {
+    pub(crate) fn queue_armed_if(
+        &mut self, mut is_ready: impl FnMut(&IdleFlEntry) -> bool,
+    ) -> bool {
         let mut queued = false;
         for slot in &mut self.slots {
             if let IdleFlSlot::Armed(entry) = *slot {
-                if is_idle(entry.fs_qid) {
+                if is_ready(&entry) {
                     *slot = IdleFlSlot::Queued(entry);
                     queued = true;
                 }
             }
         }
         queued
+    }
+
+    pub(crate) fn cancel_fs_qid(&mut self, fs_qid: u32) {
+        for slot in &mut self.slots {
+            match *slot {
+                IdleFlSlot::Armed(entry) | IdleFlSlot::Queued(entry)
+                    if entry.fs_qid == fs_qid =>
+                {
+                    *slot = IdleFlSlot::Inactive;
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(crate) fn begin_next_queued(&mut self) -> Option<(u32, IdleFlEntry)> {
@@ -281,10 +327,85 @@ const SKSM_KILL_BESIDE_INTERVAL_NS: u64 = 250_000_000;
 const SKSM_KILL_RECOVERY_WAIT_NS: u64 = 26_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldKillMode {
+    /// Normal runtime: acquire the kick gate and hold kills while foreign GPU work is active.
+    Runtime,
+    /// Deep-sleep prepare after `stage_c_drain`: live submissions are paused and drained, so
+    /// bypass the kick gate and foreign-work hold while still validating every scheduler page.
+    SleepDrained,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuarantinedKillRole {
+    /// Count this graph as active foreign work (block another context's `ContextKill`).
+    BlockForeign,
+    /// Do not count this graph (or any registered slot for it) as foreign work.
+    IgnoreForForeign,
+}
+
+pub(crate) const fn quarantined_graph_kill_role(
+    lets_stop: bool, drained: bool, kill_pending_in_held: bool,
+) -> QuarantinedKillRole {
+    if lets_stop || drained || kill_pending_in_held {
+        QuarantinedKillRole::IgnoreForForeign
+    } else {
+        QuarantinedKillRole::BlockForeign
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct QuarantinedKillMasks {
+    pub(crate) active_comp: u128,
+    pub(crate) active_render: u128,
+    pub(crate) ignore_slots: u128,
+    /// The next slot generation when the masks were read. A slot registered since then belongs to
+    /// a later owner of its QID, so `ignore_slots` says nothing about it.
+    pub(crate) before: u64,
+}
+
+impl QuarantinedKillMasks {
+    /// Whether the slot registered as `reg_gen` for `qids` is no foreign work for a context that
+    /// holds the QIDs `own`.
+    pub(crate) const fn skips(&self, own: u128, qids: u128, reg_gen: u64) -> bool {
+        qids & own != 0 || (qids & self.ignore_slots != 0 && reg_gen < self.before)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KillNow {
     Now,
     Beside,
     Hold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldKillAction {
+    /// Scheduler page is live and names only this context's QIDs: publish `ContextKill`.
+    Publish,
+    /// Firmware already marked the context killed (`state.killed != 0`): do not send a duplicate
+    /// `ContextKill`; record the cookie so quarantined graphs settle normally.
+    AlreadyKilled,
+    /// Context is detached (`slot == 0xff` and `qids == 0`): do not send `ContextKill`; drained
+    /// graphs may clear their kill cookie while undrained graphs hold until firmware stop.
+    Detached,
+    /// Unreadable page or foreign/reserved QID mismatch: refuse `ContextKill` and hold matching
+    /// quarantined graphs until firmware stop.
+    RefuseHold,
+}
+
+pub(crate) const fn sksm_held_kill_action(
+    state: Option<crate::queue::SksmSchedState>, own_qids: u128, foreign_qids: u128,
+) -> HeldKillAction {
+    let Some(st) = state else { return HeldKillAction::RefuseHold; };
+    if st.killed != 0 {
+        HeldKillAction::AlreadyKilled
+    } else if st.slot == 0xff && st.qids == 0 {
+        HeldKillAction::Detached
+    } else if st.kill_valid(own_qids, foreign_qids) {
+        HeldKillAction::Publish
+    } else {
+        HeldKillAction::RefuseHold
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -615,6 +736,14 @@ impl Firmware {
         kc.ring.contains(&cookie)
     }
 
+    pub(super) fn record_killed_cookie(&self, cookie: u64) {
+        if cookie == 0 { return; }
+        let mut kc = self.killed_cookies.lock();
+        let idx = kc.head & 63;
+        kc.ring[idx] = cookie;
+        kc.head = kc.head.wrapping_add(1);
+    }
+
     pub(crate) fn register_tvb(&self, slot: u32, owner: tvb::Owner) {
         if let Some(pair) = tvb::pair(slot) {
             let old = self.sksm_tvb_queue.lock().owners[pair].replace(owner);
@@ -828,6 +957,31 @@ impl Firmware {
         }
     }
 
+    pub(crate) fn clear_j813_last_fragment(&self) {
+        if self.spec.is_j813_forms() {
+            *self.j813_last_fragment.lock() = 0;
+        }
+    }
+
+    pub(crate) fn clear_j813_last_fragment_mask(&self, qid_mask: u128) {
+        if self.spec.is_j813_forms() && qid_mask != 0 {
+            let mut last = self.j813_last_fragment.lock();
+            let _ = j813_clear_last_fragment_mask(&mut last, qid_mask);
+        }
+    }
+
+    pub(crate) fn clear_j813_last_fragment_qid(&self, fs_qid: u32) {
+        if fs_qid < u128::BITS {
+            self.clear_j813_last_fragment_mask(1u128 << fs_qid);
+        }
+    }
+
+    pub(crate) fn cancel_idle_fl_for_fs_qid(&self, fs_qid: u32) {
+        if sksm_idle_render_freelist_release(self.spec) {
+            self.idle_fl.lock().cancel_fs_qid(fs_qid);
+        }
+    }
+
     pub(crate) fn clear_idle_fl_slots(&self) {
         self.idle_fl.lock().clear_all();
     }
@@ -865,20 +1019,31 @@ impl Firmware {
     pub(super) fn run_idle_fl_releases(&self) {
         if !sksm_idle_render_freelist_release(self.spec)
             || !self.is_healthy()
+            || self.is_classic_recovering()
             || self.sksm_parked.load(Ordering::Acquire)
         {
             return;
         }
         let _post = self.idle_fl_post.lock();
         loop {
-            if !self.is_healthy() || self.sksm_parked.load(Ordering::Acquire) { break; }
+            if !self.is_healthy()
+                || self.is_classic_recovering()
+                || self.sksm_parked.load(Ordering::Acquire)
+            {
+                break;
+            }
             let next = self.idle_fl.lock().begin_next_queued();
             let Some((slot_id, entry)) = next else { break; };
-            let ready = !self.active_slots.is_set(entry.fs_qid)
+            let retired = {
+                let slots = self.slots.lock();
+                self.idle_fl_slot_retired_locked(&slots, &entry)
+            };
+            let ready = retired
                 && self.sksm_render_queues_consumed(
                     entry.ta_qid, entry.fs_qid, entry.ta_prod, entry.fs_prod,
                 )
-                && !self.active_slots.is_set(entry.fs_qid);
+                && !self.active_slots.is_set(entry.fs_qid)
+                && !self.is_classic_recovering();
             let posted = if ready {
                 match self.sksm_devctl_publish_ring(false, |r| {
                     put_u32(r, 0x00, abi::DEVCTL_FREELIST_RELEASE);
@@ -971,25 +1136,170 @@ impl Firmware {
         (word >> SKSM_COMP_QID_BASE) & (u64::MAX >> (u64::BITS as usize - SKSM_COMP_GRAPH_SLOTS))
     }
 
-    fn foreign_work(&self, own: u128, now: u64) -> (bool, bool, bool) {
+    fn sksm_comp_qids_held_trylock(&self) -> Option<u64> {
+        const_assert!(SKSM_COMP_QID_BASE as usize + SKSM_COMP_GRAPH_SLOTS <= u64::BITS as usize);
+        let word = self.qids.try_lock()?.bitmap[0];
+        Some(
+            (word >> SKSM_COMP_QID_BASE)
+                & (u64::MAX >> (u64::BITS as usize - SKSM_COMP_GRAPH_SLOTS)),
+        )
+    }
+
+    /// Read-only non-blocking estimate of reclaimable warm SKSM cached graph scratch bytes.
+    /// Safe for shrinker `count` with zero side effects.
+    pub(crate) fn reclaimable_warm_scratch_bytes_trylock(&self) -> u64 {
+        if !self.is_sksm()
+            || self.shutdown_done.load(Ordering::Acquire)
+            || !self.is_healthy()
+            || self.stopped()
+        {
+            return 0;
+        }
+        let mut bytes = 0u64;
+        if let Some(held) = self.sksm_comp_qids_held_trylock() {
+            if let Some(pool) = self.sksm_comp_graphs.try_lock() {
+                bytes = bytes.saturating_add(pool.warm_bytes(held));
+            }
+        }
+        if let Some(pool) = self.sksm_render_graphs.try_lock() {
+            let held = u64::from(pool.in_use);
+            bytes = bytes.saturating_add(pool.graphs.warm_bytes(held));
+        }
+        bytes
+    }
+
+    fn held_kill_qids(&self) -> u128 {
+        let mut mask = 0u128;
+        for k in self.held_kills.lock().iter() {
+            mask |= k.ctx.active_qid_mask();
+        }
+        mask
+    }
+
+    pub(crate) fn kick_held_kills_work(&self) {
+        if !self.held_kills.lock().is_empty() {
+            queue_work(&self.sksm_event_work);
+        }
+    }
+
+    fn quarantined_kill_masks(&self) -> QuarantinedKillMasks {
+        /* First, and with the slots locked: whoever gets one of the QIDs below after it was read
+         * registers its slot after this. */
+        let before = {
+            let _slots = self.slots.lock();
+            self.slot_reg_gen.load(Ordering::Relaxed)
+        };
+        let held_qids = self.held_kill_qids();
+        let killed = |c| self.was_cookie_killed(c);
+        let mut masks = QuarantinedKillMasks { before, ..Default::default() };
+        for g in self.quarantined_sksm_comp.lock().iter().flatten() {
+            if g.qid >= u128::BITS { continue; }
+            let bit = 1u128 << g.qid;
+            match quarantined_graph_kill_role(
+                g.lets_firmware_stop(killed), g.is_drained(), (held_qids & bit) != 0,
+            ) {
+                QuarantinedKillRole::BlockForeign => masks.active_comp |= bit,
+                QuarantinedKillRole::IgnoreForForeign => masks.ignore_slots |= bit,
+            }
+        }
+        for g in self.quarantined_sksm_render.lock().iter().flatten() {
+            let mut bits = 0u128;
+            for qid in g.qids() {
+                if qid < u128::BITS {
+                    bits |= 1u128 << qid;
+                }
+            }
+            if bits == 0 { continue; }
+            match quarantined_graph_kill_role(
+                g.lets_firmware_stop(killed), g.is_drained(), (held_qids & bits) != 0,
+            ) {
+                QuarantinedKillRole::BlockForeign => masks.active_render |= bits,
+                QuarantinedKillRole::IgnoreForForeign => masks.ignore_slots |= bits,
+            }
+        }
+        masks
+    }
+
+    pub(crate) fn foreign_qids_for(&self, own_va: u64) -> u128 {
+        let mut foreign = 0u128;
+        {
+            let slots = self.slots.lock();
+            for (qid, e) in slots.iter().enumerate() {
+                let Some(e) = e.as_ref() else { continue; };
+                let Some(w) = e.watch.as_ref().and_then(|w| w.sksm.as_ref()) else { continue; };
+                if w.ctx.scheduler_va() == own_va { continue; }
+                if qid < u128::BITS as usize {
+                    foreign |= 1u128 << qid;
+                }
+                if w.render && e.aux_qid < u128::BITS {
+                    foreign |= 1u128 << e.aux_qid;
+                }
+            }
+        }
+        for g in self.quarantined_sksm_comp.lock().iter().flatten() {
+            if g.ctx.scheduler_va() != own_va && g.qid < u128::BITS {
+                foreign |= 1u128 << g.qid;
+            }
+        }
+        for g in self.quarantined_sksm_render.lock().iter().flatten() {
+            if g.ctx.scheduler_va() != own_va {
+                for qid in g.qids() {
+                    if qid < u128::BITS {
+                        foreign |= 1u128 << qid;
+                    }
+                }
+            }
+        }
+        foreign
+    }
+
+    fn settle_skipped_kill(&self, cookie: u64, detached: bool) {
+        for g in self.quarantined_sksm_comp.lock().iter_mut().flatten() {
+            if g.clear_skipped_kill(cookie, detached) == Some(true)
+                && self.sksm_quarantine_waiting.hold(&mut g.held_until_stop)
+            {
+                self.note_quarantine_held(false);
+            }
+        }
+        for g in self.quarantined_sksm_render.lock().iter_mut().flatten() {
+            if g.clear_skipped_kill(cookie, detached) == Some(true)
+                && self.sksm_quarantine_waiting.hold(&mut g.held_until_stop)
+            {
+                self.note_quarantine_held(true);
+            }
+        }
+    }
+
+    fn foreign_work(
+        &self, ctx: &crate::queue::SksmContext, now: u64, qmasks: QuarantinedKillMasks,
+    ) -> (bool, bool, bool) {
         let slots = self.slots.lock();
-        let (mut compute, mut render, mut retired_at) = (false, false, 0u64);
+        /* Only with the slots locked: a QID is given back before its next owner registers a slot
+         * for it, so the list cannot be older than the slots it is compared with. */
+        let own = ctx.active_qid_mask();
+        let (mut compute, mut render, mut retired_at) = (
+            (qmasks.active_comp & !own) != 0,
+            (qmasks.active_render & !own) != 0,
+            0u64,
+        );
         for (qid, e) in slots.iter().enumerate() {
             let Some(e) = e.as_ref() else { continue; };
             retired_at = retired_at.max(e.slot.newest_retired().1);
             let Some(w) = e.watch.as_ref().and_then(|w| w.sksm.as_ref()) else { continue; };
-            let mine = |q: u32| 1u128.checked_shl(q).is_some_and(|bit| own & bit != 0);
-            if mine(qid as u32) || (w.render && mine(e.aux_qid)) || e.slot.in_flight() == 0 {
-                continue;
-            }
+            let bit = |q: u32| 1u128.checked_shl(q).unwrap_or(0);
+            let qids = bit(qid as u32) | if w.render { bit(e.aux_qid) } else { 0 };
+            if qmasks.skips(own, qids, e.reg_gen) || e.slot.in_flight() == 0 { continue; }
             if w.render { render = true; } else { compute = true; }
         }
         let stalled = retired_at == 0 || now.saturating_sub(retired_at) >= SKSM_LIVENESS_NS;
         (compute, render, stalled)
     }
 
-    fn kill_decision(&self, own: u128, failed: bool, held_ns: u64, now: u64) -> KillNow {
-        let (compute, render, stalled) = self.foreign_work(own, now);
+    fn kill_decision(
+        &self, ctx: &crate::queue::SksmContext, failed: bool, held_ns: u64, now: u64,
+        qmasks: QuarantinedKillMasks,
+    ) -> KillNow {
+        let (compute, render, stalled) = self.foreign_work(ctx, now, qmasks);
         let token = now.saturating_sub(self.kill_beside_at.load(Ordering::Relaxed))
             >= SKSM_KILL_BESIDE_INTERVAL_NS;
         sksm_kill_now(
@@ -1001,44 +1311,170 @@ impl Firmware {
     pub(crate) fn kill_or_hold(
         &self, ctx: &Arc<crate::queue::SksmContext>, cookie: u64, failed: bool,
     ) {
+        if failed { ctx.note_failed(); }
         ctx.poison();
         let now = crate::fence::now_ns();
-        if self.kill_decision(ctx.qid_mask(), failed, 0, now) == KillNow::Hold {
-            let kill = HeldKill { ctx: ctx.clone(), cookie, failed, since: now };
-            if self.held_kills.lock().push(kill, GFP_KERNEL).is_ok() { return; }
+        let mut failed = failed || ctx.is_failed();
+        let qmasks = self.quarantined_kill_masks();
+        if self.kill_decision(ctx, failed, 0, now, qmasks) == KillNow::Hold {
+            let mut held = self.held_kills.lock();
+            let failed_now = failed || ctx.is_failed();
+            if failed_now == failed
+                || self.kill_decision(ctx, true, 0, now, qmasks) == KillNow::Hold
+            {
+                let kill = HeldKill { ctx: ctx.clone(), cookie, failed: failed_now, since: now };
+                if held.push(kill, GFP_KERNEL).is_ok() {
+                    queue_work(&self.sksm_event_work);
+                    return;
+                }
+            }
+            failed = failed_now;
         }
-        let _ = self.sksm_context_kill(ctx.scheduler_va(), cookie);
+        if let Some(_gate) = self.try_enter_kick_gate() {
+            if self.is_healthy() && !self.is_classic_recovering()
+                && !self.is_sleep_paused_or_parked()
+            {
+                let foreign_qids = self.foreign_qids_for(ctx.scheduler_va());
+                match sksm_held_kill_action(
+                    ctx.read_sched_state(), ctx.qid_mask(), foreign_qids,
+                ) {
+                    HeldKillAction::Publish => {
+                        let _ = self.sksm_context_kill(ctx.scheduler_va(), cookie);
+                        return;
+                    }
+                    HeldKillAction::AlreadyKilled => {
+                        self.record_killed_cookie(cookie);
+                        return;
+                    }
+                    HeldKillAction::Detached | HeldKillAction::RefuseHold => {}
+                }
+            }
+        }
+        let mut held = self.held_kills.lock();
+        let failed_now = failed || ctx.is_failed();
+        let kill = HeldKill { ctx: ctx.clone(), cookie, failed: failed_now, since: now };
+        if held.push(kill, GFP_KERNEL).is_ok() {
+            queue_work(&self.sksm_event_work);
+        }
     }
 
-    pub(super) fn post_held_kills(&self) {
+    pub(super) fn promote_held_kills(&self, asid: u32) {
+        if asid == 0 { return; }
+        let mut held = self.held_kills.lock();
+        for k in held.iter_mut() {
+            if k.ctx.asid() == asid {
+                k.failed = true;
+                k.ctx.note_failed();
+            }
+        }
+    }
+
+    pub(super) fn post_held_kills(&self, mode: HeldKillMode) {
         loop {
-            if !self.is_healthy() || self.is_classic_recovering() { return; }
+            if !self.is_healthy() || self.is_classic_recovering()
+                || self.sksm_parked.load(Ordering::Acquire)
+            {
+                return;
+            }
+            let _gate = match mode {
+                HeldKillMode::Runtime => {
+                    let Some(gate) = self.try_enter_kick_gate() else { return; };
+                    if !self.is_healthy() || self.is_classic_recovering()
+                        || self.is_sleep_paused_or_parked()
+                    {
+                        return;
+                    }
+                    Some(gate)
+                }
+                HeldKillMode::SleepDrained => None,
+            };
             let now = crate::fence::now_ns();
-            let (kill, why, held_ns) = {
+            let qmasks = match mode {
+                HeldKillMode::Runtime => self.quarantined_kill_masks(),
+                HeldKillMode::SleepDrained => QuarantinedKillMasks::default(),
+            };
+            let (kill, why, held_ns, failed) = {
                 let mut held = self.held_kills.lock();
-                let mut pick = None;
-                for (i, k) in held.iter().enumerate() {
-                    let held_ns = now.saturating_sub(k.since);
-                    let why = self.kill_decision(k.ctx.qid_mask(), k.failed, held_ns, now);
-                    if why != KillNow::Hold {
-                        pick = Some((i, why, held_ns));
-                        break;
+                let pick = match mode {
+                    HeldKillMode::SleepDrained => held.first().map(|k| {
+                        let failed = k.failed || k.ctx.is_failed();
+                        (0usize, KillNow::Now, now.saturating_sub(k.since), failed)
+                    }),
+                    HeldKillMode::Runtime => {
+                        let mut found = None;
+                        for (i, k) in held.iter().enumerate() {
+                            let held_ns = now.saturating_sub(k.since);
+                            let failed = k.failed || k.ctx.is_failed();
+                            let why = self.kill_decision(
+                                &k.ctx, failed, held_ns, now, qmasks,
+                            );
+                            if why != KillNow::Hold {
+                                found = Some((i, why, held_ns, failed));
+                                break;
+                            }
+                        }
+                        found
+                    }
+                };
+                let Some((i, why, held_ns, failed)) = pick else { return; };
+                let Ok(kill) = held.remove(i) else { return; };
+                (kill, why, held_ns, failed)
+            };
+            let own_qids = kill.ctx.qid_mask();
+            let foreign_qids = self.foreign_qids_for(kill.ctx.scheduler_va());
+            let sched_state = kill.ctx.read_sched_state();
+            match sksm_held_kill_action(sched_state, own_qids, foreign_qids) {
+                HeldKillAction::Publish => {
+                    if why == KillNow::Beside {
+                        self.kill_beside_at.store(now.max(1), Ordering::Relaxed);
+                    }
+                    let posted = self.sksm_context_kill(kill.ctx.scheduler_va(), kill.cookie);
+                    if let Some(dev) = self.dev() {
+                        let failed = if failed { ", its work failed" } else { "" };
+                        let reason = if mode == HeldKillMode::SleepDrained {
+                            "; for sleep"
+                        } else if why == KillNow::Beside {
+                            "; beside their compute"
+                        } else {
+                            ""
+                        };
+                        let taken = if posted { "" } else { "; firmware did not take it" };
+                        dev_warn!(dev,
+                            "ContextKill of a closed context (cookie {:#x}{}) published after {} ms held while other contexts' work ran{}{}\n",
+                            kill.cookie, failed, held_ns / 1_000_000, reason, taken,
+                        );
                     }
                 }
-                let Some((i, why, held_ns)) = pick else { return; };
-                let Ok(kill) = held.remove(i) else { return; };
-                (kill, why, held_ns)
-            };
-            if why == KillNow::Beside { self.kill_beside_at.store(now.max(1), Ordering::Relaxed); }
-            let posted = self.sksm_context_kill(kill.ctx.scheduler_va(), kill.cookie);
-            if let Some(dev) = self.dev() {
-                let failed = if kill.failed { ", its compute failed" } else { "" };
-                let beside = if why == KillNow::Beside { "; beside their compute" } else { "" };
-                let taken = if posted { "" } else { "; firmware did not take it" };
-                dev_warn!(dev,
-                    "ContextKill of a closed context (cookie {:#x}{}) published after {} ms held while other contexts' work ran{}{}\n",
-                    kill.cookie, failed, held_ns / 1_000_000, beside, taken,
-                );
+                HeldKillAction::AlreadyKilled => {
+                    self.record_killed_cookie(kill.cookie);
+                    if let Some(dev) = self.dev() {
+                        dev_warn!(dev,
+                            "ContextKill of a closed context (cookie {:#x}) skipped after {} ms held: firmware already marked context killed\n",
+                            kill.cookie, held_ns / 1_000_000,
+                        );
+                    }
+                }
+                HeldKillAction::Detached => {
+                    self.settle_skipped_kill(kill.cookie, true);
+                    if let Some(dev) = self.dev() {
+                        dev_warn!(dev,
+                            "ContextKill of a closed context (cookie {:#x}) skipped after {} ms held: scheduler page already detached (slot=0xff)\n",
+                            kill.cookie, held_ns / 1_000_000,
+                        );
+                    }
+                }
+                HeldKillAction::RefuseHold => {
+                    self.settle_skipped_kill(kill.cookie, false);
+                    if let Some(dev) = self.dev() {
+                        let (slot, qids, killed) = sched_state
+                            .map_or((0xff, 0, 0), |s| (s.slot, s.qids, s.killed));
+                        dev_warn!(dev,
+                            "ContextKill of a closed context (cookie {:#x}) refused after {} ms held (slot={:#x} killed={} qids={:#x} own={:#x} foreign={:#x}); holding quarantined graphs until stop\n",
+                            kill.cookie, held_ns / 1_000_000, slot, killed, qids, own_qids,
+                            foreign_qids,
+                        );
+                    }
+                }
             }
         }
     }
@@ -1062,7 +1498,7 @@ impl Firmware {
             };
             let Some((i, ctx, seed)) = picked else { break; };
             next_comp = i + 1;
-            let actual = ctx.kill(seed, true, false);
+            let actual = ctx.kill(seed, true, ctx.is_failed());
             if actual != seed {
                 let mut q = self.quarantined_sksm_comp.lock();
                 if let Some(g) = q[i].as_mut() {
@@ -1087,7 +1523,7 @@ impl Firmware {
             };
             let Some((i, ctx, seed)) = picked else { break; };
             next_rend = i + 1;
-            let actual = ctx.kill(seed, true, false);
+            let actual = ctx.kill(seed, true, ctx.is_failed());
             if actual != seed {
                 let mut q = self.quarantined_sksm_render.lock();
                 if let Some(g) = q[i].as_mut() {
@@ -1098,7 +1534,11 @@ impl Firmware {
     }
 
     pub(crate) fn reclaim_quarantined_sksm(&self) {
-        self.post_held_kills();
+        self.reclaim_quarantined_sksm_inner(HeldKillMode::Runtime);
+    }
+
+    pub(super) fn reclaim_quarantined_sksm_inner(&self, mode: HeldKillMode) {
+        self.post_held_kills(mode);
         let cur_rgen = self.reset_generation();
         let stopped = self.stopped();
         if !self.is_healthy() && !self.stopped() { return; }
@@ -1486,7 +1926,9 @@ impl Firmware {
                 {
                     next = Some(next.map_or(w, |n| n.min(w)));
                 }
-                if let Some(w) = crate::queue::vacate_open_sksm_render_pools(self, None, true).1 {
+                if let Some(w) =
+                    crate::queue::vacate_open_sksm_render_pools(self, None, !pressed).1
+                {
                     next = Some(next.map_or(w, |n| n.min(w)));
                 }
             }

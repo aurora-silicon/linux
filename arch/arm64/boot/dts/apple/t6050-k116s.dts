@@ -16,7 +16,9 @@
 /* The N1's firmware and this board's ADT board-id, for t6050-k114-k116.dtsi */
 #define T6050_K_N1_FIRMWARE	"apple/centauri/k116s-ftab.bin"
 #define T6050_K_BOARD_ID	0x16
+#include <dt-bindings/pinctrl/apple.h>
 #include "t6050-k114-k116.dtsi"
+#include <dt-bindings/pinctrl/apple.h>
 
 / {
 	compatible = "apple,k116s", "apple,t6050", "apple,arm-platform";
@@ -36,11 +38,20 @@
 &pinctrl_ap {
 	/*
 	 * Pin 112 takes an SError when read, so only the pins a node names are
-	 * exposed: 80/81 (PCIe ports 0 and 1's PERST#), 106/107 (amp fault, amp
-	 * shutdown), 134/139 (jack codec interrupt, reset), 136/137 (speaker ID)
-	 * and 138 (Touch ID data ready).
+	 * exposed: 76/77 (PCIe ports 0 and 1's CLKREQ#, ADT pci-bridge0 and
+	 * pci-bridge1 function-clkreq), 80/81 (their PERST#), 106/107 (amp
+	 * fault, amp shutdown), 134/139 (jack codec interrupt, reset), 136/137
+	 * (speaker ID) and 138 (Touch ID data ready).
 	 */
-	gpio-reserved-ranges = <0 80>, <82 24>, <108 26>, <135 1>, <140 81>;
+	gpio-reserved-ranges = <0 76>, <78 2>, <82 24>, <108 26>, <135 1>, <140 81>;
+
+	wifi_clkreq_pins: wifi-clkreq-pins {
+		pinmux = <APPLE_PINMUX(76, 1)>;
+	};
+
+	sd_clkreq_pins: sd-clkreq-pins {
+		pinmux = <APPLE_PINMUX(77, 1)>;
+	};
 };
 
 /*
@@ -49,6 +60,20 @@
  */
 &port01 {
 	pwren-gpios = <&smc_pcio 2 GPIO_ACTIVE_HIGH>;
+	supports-clkreq;
+};
+
+/*
+ * CLKREQ# of both ports, as on K114s, J714s and J716c, so that pcie-apple and
+ * centauri-t6050 can use ASPM L1/L1SS and clock gating.
+ */
+&pcie0 {
+	pinctrl-0 = <&wifi_clkreq_pins &sd_clkreq_pins>;
+	pinctrl-names = "default";
+};
+
+&port00 {
+	supports-clkreq;
 };
 
 /*
@@ -75,15 +100,6 @@
 	apple,afe-reset-gpios = <&smc_gpio_low 28 GPIO_ACTIVE_LOW>;
 
 	keyboard: keyboard {
-	};
-
-	/*
-	 * The touchscreen's MTP interface. Its GPIO functions (reset, power, clock,
-	 * display sync) are not described yet, so the interface stays off until
-	 * they are, as a pending GPIO request from the firmware stalls the others.
-	 */
-	kiwi {
-		status = "disabled";
 	};
 };
 
@@ -216,6 +232,47 @@
 #include "t6050-k116-display.dtsi"
 
 /*
+ * ADT mtp-transport/kiwi: dedicated power (nub-gpio0 0x1a) and reset
+ * (nub-gpio0 0x19), with the 24 MHz clock (nub-gpio0 0x16) and display
+ * sync (gpio0 0xb) muxed by the MTP transport, matching K114s and K116c.
+ * The touch range covers the full 16-inch panel, including the notch rows.
+ */
+&ps_nub_gpio {
+	status = "okay";
+};
+
+&nub_gpio0 {
+	status = "okay";
+
+	kiwi_clk24_pins: kiwi-clk24-pins {
+		pinmux = <APPLE_PINMUX(22, 1)>;
+	};
+};
+
+&pinctrl_ap {
+	kiwi_dsync_pins: kiwi-dsync-pins {
+		pinmux = <APPLE_PINMUX(11, 1)>;
+	};
+};
+
+&mtp_hid {
+	pinctrl-0 = <&kiwi_clk24_pins>, <&kiwi_dsync_pins>;
+	pinctrl-names = "default";
+};
+
+&kiwi {
+	firmware-name = "apple/tpkiwifw-k116s.bin";
+	apple,power-method = <2>;
+	apple,reset-gpios = <&nub_gpio0 25 GPIO_ACTIVE_LOW>;
+	apple,power-gpios = <&nub_gpio0 26 GPIO_ACTIVE_HIGH>;
+	touchscreen-size-x = <3472>;
+	touchscreen-size-y = <2266>;
+	touchscreen-x-mm = <345>;
+	touchscreen-y-mm = <223>;
+	status = "okay";
+};
+
+/*
  * As t6050-j714s.dts: the GPU on the PMP's GFX report entry (report@f, on ps_gfx), so the PMP
  * is told the GPU is on only while it is powered. This board runs the PMP with its report
  * (&pmp0_report above).
@@ -244,15 +301,6 @@
  * both. Everything stays disabled until the loader has reserved the firmware.
  */
 #include "t6050-isp.dtsi"
-
-/*
- * The CPU PMU the shared T6050 files turn on for every board (t6050-base.dtsi, measured on
- * the J714s) is held back here until it has been tried on the K116s. To try it, remove
- * this block.
- */
-&cpu_pmu {
-	status = "disabled";
-};
 
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-k116s.bin", "apple/msrk-k116s.bin"
@@ -294,3 +342,9 @@
 &aop_spmi0 {
 	status = "okay";
 };
+
+/*
+ * SMC rail voltages, currents and powers observed on K116s (in addition to
+ * t6050-hwmon-laptop.dtsi, included via t6050-k114-k116.dtsi).
+ */
+#include "t6050-k116s-hwmon-rails.dtsi"

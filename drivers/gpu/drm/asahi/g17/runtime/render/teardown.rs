@@ -268,7 +268,7 @@ fn counts_idle(release: bool, kill_published: bool, idle: bool, executed: bool, 
 /// Keeps a killed guilty pair until the firmware stops (see `detach_context`); if even that
 /// cannot be recorded, it is leaked rather than dropped.
 fn keep_pair(kept: &mut KVec<crate::g17::queue::render::parked::ParkedPair>, pair: crate::g17::queue::render::parked::ParkedPair) {
-    if kept.reserve(1, GFP_KERNEL).is_ok() {
+    if kept.reserve(1, GFP_NOWAIT).is_ok() {
         if let Err(error) = kept.push_within_capacity(pair) {
             LEAKED_GRAPHS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             core::mem::forget(error.0);
@@ -314,7 +314,7 @@ fn keep_graph(
     kept: &mut KVec<crate::g17::queue::render::RetiredBinding>,
     graph: crate::g17::queue::render::RetiredBinding,
 ) {
-    if kept.reserve(1, GFP_KERNEL).is_ok() {
+    if kept.reserve(1, GFP_NOWAIT).is_ok() {
         if let Err(error) = kept.push_within_capacity(graph) {
             LEAKED_GRAPHS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             core::mem::forget(error.0);

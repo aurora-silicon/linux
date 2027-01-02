@@ -58,6 +58,58 @@ const _: () = {
     assert!(META_SLOT_BYTES % PAGE_SIZE as u64 == 0);
 };
 
+/// Active `(offset, len)` sub-ranges inside one `META_SLOT_BYTES` per-render clustering metadata
+/// copy (`gtp[4..8]`) that the TA tiler reads and writes:
+/// - `gtp[4]` (`0x0000`, `0x1c948`): cluster state, `groups * 0x300 + 0x680`
+/// - `gtp[5]` (`0x4000`, `0x1c888`): cluster scratch, `max(groups * 0x5c0, 0x2800 / 0xa00)`
+/// - `gtp[6]` (`0x8000`, `0x16c41`/`0x1ca40`): PB groups,
+///   `max((pb_pages.div_ceil(0x1800) + 1) * 8 * 64, 0x1c00)` (128-byte aligned)
+/// - `gtp[7]` (`0xc000`, `0x1c920`): tiler trailer, `0x4000` for >2 clusters (`0x80` otherwise)
+///
+/// Sizing takes the max of stock `TargetSlices` and multi-cluster `ClassicClusterLayout` floors so
+/// 4-cluster T6041 TA hardware never sees stale state across renders while skipping the unused
+/// inter-slice gaps and the 176 KiB trailing padding past `gtp[7] + 0x4000`. The backing object is
+/// zero-initialized at allocation (`__GFP_ZERO`), and each range is bounded by its slice capacity.
+pub(crate) const fn meta_clear_ranges(num_clusters: u32, max_pb_pages: u64) -> [(usize, usize); 4] {
+    const OFF4: usize = (M5_TAIL_SLICES[1].1 - META_TAIL_OFF) as usize;
+    const OFF5: usize = (M5_TAIL_SLICES[2].1 - META_TAIL_OFF) as usize;
+    const OFF6: usize = (M5_TAIL_SLICES[3].1 - META_TAIL_OFF) as usize;
+    const OFF7: usize = (M5_TAIL_SLICES[4].1 - META_TAIL_OFF) as usize;
+    const CAP4: u64 = (OFF5 - OFF4) as u64;
+    const CAP5: u64 = (OFF6 - OFF5) as u64;
+    const CAP6: u64 = (OFF7 - OFF6) as u64;
+    const CAP7: u64 = META_SLOT_BYTES - (OFF7 as u64);
+    const GTP5_MIN_2C: u64 = 0xa00;
+    const GTP5_MIN_4C: u64 = 0x2800;
+    const GTP6_MIN: u64 = 0x1c00;
+    const GTP7_MIN_2C: u64 = 0x80;
+    const GTP7_MIN_4C: u64 = 0x4000;
+    const _: () = {
+        assert!(M5_TAIL_SLICES[1].0 == 4);
+        assert!(M5_TAIL_SLICES[2].0 == 5);
+        assert!(M5_TAIL_SLICES[3].0 == 6);
+        assert!(M5_TAIL_SLICES[4].0 == 7);
+        assert!(GTP5_MIN_4C <= CAP5);
+        assert!(GTP6_MIN <= CAP6);
+        assert!(GTP7_MIN_4C <= CAP7);
+    };
+
+    let groups = if num_clusters == 0 { 1u64 } else { num_clusters as u64 };
+    let len4_raw = align_up(sat_add(sat_mul(groups, 0x300), 0x680), 64);
+    let len4 = if len4_raw > CAP4 { CAP4 } else { len4_raw } as usize;
+    let gtp5_stock = sat_mul(groups, 0x5c0);
+    let gtp5_floor = if groups > 2 { GTP5_MIN_4C } else { GTP5_MIN_2C };
+    let len5_raw = align_up(if gtp5_stock > gtp5_floor { gtp5_stock } else { gtp5_floor }, 64);
+    let len5 = if len5_raw > CAP5 { CAP5 } else { len5_raw } as usize;
+    let pages = if max_pb_pages == 0 { 1u64 } else { max_pb_pages };
+    let pb_groups = sat_add(pages.div_ceil(0x1800), 1);
+    let gtp6_stock = sat_mul(pb_groups, 8 * M5_SEGMENTS);
+    let len6_raw = align_up(if gtp6_stock > GTP6_MIN { gtp6_stock } else { GTP6_MIN }, 128);
+    let len6 = if len6_raw > CAP6 { CAP6 } else { len6_raw } as usize;
+    let len7 = (if groups > 2 { GTP7_MIN_4C } else { GTP7_MIN_2C }) as usize;
+    [(OFF4, len4), (OFF5, len5), (OFF6, len6), (OFF7, len7)]
+}
+
 /// Grown records and TPC objects take GPU VA directly above the render graphs' compact slices
 /// (`SksmRenderLayout`, which end here), in the part of the compact window userspace leaves the
 /// kernel: on M5 from their client VM's own window (`Vm::alloc_window_va`), as stock maps a render
@@ -865,7 +917,7 @@ impl GrownObj {
             Place::Blocks { .. } => {
                 ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, bytes))
             }
-            Place::Whole { .. } => vm.charge_grown(bytes)?,
+            Place::Whole { .. } => vm.charge_grown_with_reclaim(ddev, bytes)?,
         };
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = ddev.as_ref().as_ref();
         let mem = if access == GrownAccess::CpuUncached {
@@ -1340,6 +1392,21 @@ impl SksmTargets {
     /// or past a GPU recovery. Never allocates.
     pub(crate) fn release(&mut self, vm: &Vm) {
         self.take_all().discard(vm);
+    }
+
+    /// Bytes pinned by this graph's grown target objects (records, TPC, meta, retired).
+    pub(crate) fn pinned_bytes(&self) -> u64 {
+        let mut bytes = 0u64;
+        for obj in [self.records.as_ref(), self.tpc.as_ref(), self.meta.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            bytes = bytes.saturating_add(obj.mem.size() as u64);
+        }
+        for (obj, _) in self.retired.iter() {
+            bytes = bytes.saturating_add(obj.mem.size() as u64);
+        }
+        bytes
     }
 
     /// Detach all grown target objects without allocating or acquiring `vm.inner`, resetting

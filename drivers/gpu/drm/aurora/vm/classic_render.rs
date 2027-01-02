@@ -1289,10 +1289,17 @@ impl Vm {
             if already {
                 continue;
             }
-            let avail = crate::shim::available_bytes();
             let (fits, charge) = ddev.registration_data_with(|reg| {
-                let fits = reg.ledger.fits(range.1, crate::shim::available_bytes);
-                if !classic_pb_tier_eligible(ext_idx + 1, cur_mapped, range.1, avail, fits) {
+                let mut h = crate::shim::mem_headroom();
+                let mut adm =
+                    reg.ledger.headroom_admission(range.1, reg.ledger.reserve(), || h);
+                if adm.shortfall > 0 && reg.ledger.has_reclaimable_activity() {
+                    reg.idle.reclaim_shortfall(reg, Some(self.uid), adm);
+                    h = crate::shim::mem_headroom();
+                    adm = reg.ledger.headroom_admission(range.1, reg.ledger.reserve(), || h);
+                }
+                let fits = adm.shortfall == 0;
+                if !classic_pb_tier_eligible(ext_idx + 1, cur_mapped, range.1, h.avail, fits) {
                     return (false, None);
                 }
                 (true, Some(gem::MemReservation::kernel(&reg.ledger, range.1)))

@@ -87,11 +87,7 @@
 
 			trips {
 				soc_die_passive: soc-die-passive {
-					/*
-					 * 10 C under the 110 C the SMC firmware
-					 * treats as its own hot limit, so the
-					 * CPUs settle before the firmware acts.
-					 */
+					/* Match the passive trip of macsmc_soc_die. */
 					temperature = <100000>;
 					/*
 					 * Release the cooling states well under

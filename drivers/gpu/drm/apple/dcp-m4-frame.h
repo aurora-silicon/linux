@@ -696,6 +696,17 @@ static inline void dcp_m4_swap_set_colorspace(void *output, bool primary,
 }
 
 /*
+ * Whether an internal-panel swap carries a presentation timing deadline.
+ * Normal presents (intent 0) and idle-cache swaps (intent 8) both stamp the
+ * deadline so the 26.6.2 firmware completes on the next vblank and lets
+ * ProMotion idle refresh walk down to 24 Hz instead of clamping at 60 Hz.
+ */
+static inline bool dcp_m4_swap_needs_deadline(bool ext, u32 intent)
+{
+	return !ext && (!intent || intent == DCP_M4_SWAP_INTENT_IDLE_CACHE);
+}
+
+/*
  * Set an encoded swap's presentation deadline: IOMobileFramebuffer timestamp
  * types 1, 2 and 7 (+0x0, +0x8, +0x30), as the firmware 26 desktop path
  * fills them (dcp_desktop_present_deadline()). Left 0 on a 120 Hz panel, the

@@ -66,7 +66,12 @@
 	apple,force-disable;
 };
 
-#if DIE_NO != 0 && !defined(APPLE_T6022_DIE1_ATC23)
+#if DIE_NO == 0 || defined(APPLE_T6022_DIE1_ATC23)
+&DIE_NODE(ps_atc3_usb) {
+	/* The HDMI DCP keeps driving this PHY through s2idle. */
+	apple,sleep-wakeup-path;
+};
+#else
 /delete-node/ &DIE_NODE(ps_atc2_usb_aon);
 /delete-node/ &DIE_NODE(ps_atc3_usb_aon);
 /delete-node/ &DIE_NODE(ps_atc2_usb);

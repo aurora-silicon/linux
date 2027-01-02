@@ -163,3 +163,54 @@
 &hpm1 {
 	apple,sleep-ssps;
 };
+
+&smc {
+	/* VDD_CIO: bit 8 applies the mask; t8142_lower_io lowers ATC0 and ATC1. */
+	apple,sleep-pmvc = <0x100>;
+};
+
+/*
+ * Feature report 0x21 0x00 returns the trackpad actuator to device-controlled
+ * mode before MTP enters HOST_STATE_SLEEP (matching T6030, T6031 and T6050).
+ */
+&mtp_hid {
+	actuator {
+		apple,sleep-report = /bits/ 8 <0x21 0x00>;
+	};
+};
+
+/*
+ * AOP2 (ADT /arm-io/aop2, reg 0x181600000 + arm-io 0x210000000 = 0x391600000,
+ * IRQs 498-501, dart-aop stream 16 vm-base-16 0x10040000000 vm-size-16
+ * 0x2000000000): started so the host can idle it before AOP on deep sleep,
+ * matching T6050.
+ */
+&{/soc} {
+	aop2_mbox: mailbox@391608000 {
+		compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x3 0x91608000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 498 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 499 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 500 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 501 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+	};
+
+	aop2: aop@391600000 {
+		compatible = "apple,t8142-aop2", "apple,aop2";
+		reg = <0x3 0x91600000 0x0 0x4000>;
+		reg-names = "asc";
+		mboxes = <&aop2_mbox>;
+		mbox-names = "mbox";
+		iommus = <&aop_dart 16>;
+		apple,dma-range = <0x110 0x0 0x10 0x0>;
+		apple,init-arg = <0x100>;
+		apple,sleep-message = <0x0 0x4 0x2>;
+		apple,wake-message = <0x0 0x4 0x4>;
+		apple,open-endpoints = <0x20 0x2c 0x22 0x21 0x23 0x24>;
+		apple,sleep-endpoints = <0x22 0x20 0x2c 0x21 0x23 0x24>;
+	};
+};

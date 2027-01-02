@@ -157,6 +157,8 @@ struct apple_cio {
 	struct apple_rtkit *rtk;
 	/* T6040: the Type-C PHY whose CIO link the router runs on, from "phys" */
 	struct phy *t6040_phy;
+	/* T8132: the same Type-C PHY, the "cio" entry of "phys" */
+	struct phy *atc_phy;
 
 	void __iomem *rc_base;
 	struct resource *rc_res;
@@ -296,6 +298,8 @@ struct apple_cio {
 		unsigned int idx;
 		struct apple_dpin_state state;
 		struct apple_dpin_tokens tokens;
+		u64 sleep_reoffer; /* released display, retained tunnel */
+		unsigned int reoffer_tries;
 		unsigned long settle_until;	/* new tunnel's admission deadline */
 		struct apple_dpin_binding *binding; /* worker-owned, handed to DCP */
 		bool dcp_touched;	/* DCP ran the handshake on this mapping */
@@ -379,7 +383,6 @@ struct apple_nhi {
 	/* DP IN analog/AUX: poll adapter CS after the tunnel is up. */
 	struct delayed_work dp_aux_work;
 	u8 dp_in_port;
-	u32 analog_base;
 	u32 dp_in_cs[14];
 	bool dp_aux_armed;
 	unsigned int dp_aux_polls;

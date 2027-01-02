@@ -191,20 +191,20 @@ def structural(mutation):
                 'sync_input::coalesce_source(',
                 'sync_input::Sources::new(heads, sources, coalesced_errors, publication_waits, chain).ok()')
 
-    guard_eagain = '''            if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
-                return Err(EAGAIN);
-            }'''
+    guard_eagain = '''                if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
+                    return Err(EAGAIN);
+                }'''
     guard_none = '''            if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
                 return None;
             }'''
     for text, fn, guard, status, name in (
         (runtime_rs, 'fn publish_compute_inputs(', guard_eagain,
          'if source.submission.source_status()? { continue; }', 'guard-compute-rejects-chained'),
-        (runtime_rs, 'fn resolve_direct_sources(', guard_none,
+        (runtime_rs, "fn resolve_direct_sources<'a>(", guard_none,
          'if source.submission.source_status().ok()? {', 'guard-direct-compute-rejects-chained'),
-        (runtime_rs, 'pub(super) fn resolve_direct_render_sources(', guard_none,
+        (runtime_rs, "pub(super) fn resolve_direct_render_sources<'a>(", guard_none,
          'if source.submission.source_status().ok()? {', 'guard-direct-render-rejects-chained'),
-        (submit_rs, 'fn resolve_render_inputs(', guard_eagain,
+        (submit_rs, "fn resolve_render_inputs<'a>(", guard_eagain,
          'if source.submission.source_status()? {', 'guard-render-rejects-chained'),
     ):
         body = item(text, fn)
