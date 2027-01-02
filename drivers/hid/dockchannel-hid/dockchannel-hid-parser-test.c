@@ -21,7 +21,12 @@ static int dchid_parser_test_init(struct kunit *test)
 	iface->out_flags = 0x80;
 	iface->tx_seq = 7;
 	init_completion(&iface->out_complete);
+	init_completion(&iface->ready);
 	spin_lock_init(&iface->resp_lock);
+	mutex_init(&dchid->ring_mutex);
+	mutex_init(&dchid->ring_rx_lock);
+	INIT_WORK(&iface->restart_work, dchid_restart_work);
+	dev_set_drvdata(dchid->dev, dchid);
 	dchid->ifaces[1] = iface;
 	test->priv = iface;
 	return 0;
@@ -576,6 +581,329 @@ static void dchid_restart_after_sleep_selection_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
 }
 
+static void dchid_restart_after_cold_restore_selection_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct gpio_desc *fake_afe_reset = (struct gpio_desc *)0x1;
+	static u8 image[] = { 0x10 };
+
+	/* Multi-touch on shared AFE reset: firmware cached and ready -> restart. */
+	iface->dchid->afe_reset = fake_afe_reset;
+	iface->power_method = DCHID_POWER_METHOD_2;
+	iface->firmware_managed_reset = false;
+	iface->reset = fake_afe_reset;
+	iface->fw_data = image;
+	iface->fw_size = sizeof(image);
+	WRITE_ONCE(iface->open, false);
+	init_completion(&iface->ready);
+	complete_all(&iface->ready);
+	KUNIT_EXPECT_TRUE(test, dchid_needs_restart_after_cold_restore(iface));
+
+	/* Open in userspace across cold restore -> restart even if ready was reset. */
+	reinit_completion(&iface->ready);
+	WRITE_ONCE(iface->open, true);
+	KUNIT_EXPECT_TRUE(test, dchid_needs_restart_after_cold_restore(iface));
+
+	/* Never started or opened -> wait for normal first open. */
+	WRITE_ONCE(iface->open, false);
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_cold_restore(iface));
+
+	/* Non-firmware interface (keyboard/actuator) -> no firmware upload needed. */
+	iface->fw_data = NULL;
+	WRITE_ONCE(iface->open, true);
+	complete_all(&iface->ready);
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_cold_restore(iface));
+	WRITE_ONCE(iface->open, false);
+}
+
+static struct {
+	u8 cmds[6];
+	bool ring_reg[6];
+	unsigned int count;
+	bool fail_first_register;
+	bool fail_all_registers;
+	bool drain_ring_on_register;
+	int drain_ret;
+} dchid_comm_stub;
+
+static int dchid_stub_comm_cmd_retcode(struct dockchannel_hid *dchid, void *cmd,
+				       size_t size, u32 *retcode_out)
+{
+	u8 opcode = *(u8 *)cmd;
+	unsigned int idx = dchid_comm_stub.count;
+
+	if (idx < ARRAY_SIZE(dchid_comm_stub.cmds)) {
+		dchid_comm_stub.cmds[idx] = opcode;
+		dchid_comm_stub.ring_reg[idx] = READ_ONCE(dchid->ring_registered);
+	}
+	dchid_comm_stub.count++;
+
+	if (retcode_out)
+		*retcode_out = 0;
+	if (opcode == CMD_REGISTER_RING) {
+		if (dchid_comm_stub.fail_all_registers)
+			return -ETIMEDOUT;
+		if (dchid_comm_stub.fail_first_register) {
+			dchid_comm_stub.fail_first_register = false;
+			return -EIO;
+		}
+		if (dchid_comm_stub.drain_ring_on_register) {
+			/*
+			 * Simulate the RX thread draining the CMD_REGISTER_RING
+			 * ACK from dchid->ring while ring_mutex is held.
+			 */
+			struct {
+				struct dchid_hdr hdr;
+				struct dchid_subhdr sub;
+				u8 id;
+				u8 pad[3];
+				__le32 checksum;
+			} __packed frame = {
+				.hdr = {
+					.hdr_len = sizeof(struct dchid_hdr),
+					.channel = DCHID_CHANNEL_CMD,
+					.length = sizeof(struct dchid_subhdr) + 4,
+					.seq = 7,
+					.iface = 1,
+				},
+				.sub = { .flags = 0x80, .length = 1 },
+				.id = 0x10,
+			};
+			u32 *indices = dchid->ring;
+
+			frame.checksum = cpu_to_le32(U32_MAX -
+				dchid_checksum(&frame, sizeof(frame) - 4));
+			memcpy((u8 *)dchid->ring + DCHID_RING_HEADER_SIZE,
+			       &frame, sizeof(frame));
+			WRITE_ONCE(indices[0], sizeof(frame));
+			dchid_comm_stub.drain_ret = dchid_process_rx_ring(dchid);
+		}
+	}
+	return (int)size;
+}
+
+static void dchid_ring_cold_restore_order_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	u32 *indices;
+
+	dchid_test_ring(test, 0x40, 0x80);
+	indices = dchid->ring;
+	kunit_activate_static_stub(test, dchid_comm_cmd_retcode,
+				   dchid_stub_comm_cmd_retcode);
+
+	/*
+	 * Initramfs already switched MTP to ring mode: re-point the ring
+	 * before CMD_HOST_STATE while keeping ring_registered set for its ACK.
+	 */
+	memset(&dchid_comm_stub, 0, sizeof(dchid_comm_stub));
+	dchid->ring_restore_pending = true;
+	dchid->ring_resync = true;
+	KUNIT_EXPECT_EQ(test, dchid_register_ring(dchid), 0);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.count, 2U);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.cmds[0], (u8)CMD_REGISTER_RING);
+	KUNIT_EXPECT_TRUE(test, dchid_comm_stub.ring_reg[0]);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.cmds[1], (u8)CMD_HOST_STATE);
+	KUNIT_EXPECT_TRUE(test, dchid_comm_stub.ring_reg[1]);
+	KUNIT_EXPECT_EQ(test, indices[0], 0U);
+	KUNIT_EXPECT_EQ(test, indices[1], 0U);
+	KUNIT_EXPECT_EQ(test, dchid->ring_read, 0U);
+	KUNIT_EXPECT_FALSE(test, dchid->ring_restore_pending);
+
+	/*
+	 * Minimal initrd without dockchannel-hid: clear ring_registered while
+	 * sending CMD_HOST_STATE over FIFO, then re-arm and send 0x91.
+	 */
+	memset(&dchid_comm_stub, 0, sizeof(dchid_comm_stub));
+	dchid_comm_stub.fail_first_register = true;
+	indices[0] = 0x20;
+	indices[1] = 0x10;
+	dchid->ring_read = 0x10;
+	dchid->ring_restore_pending = true;
+	KUNIT_EXPECT_EQ(test, dchid_register_ring(dchid), 0);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.count, 3U);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.cmds[0], (u8)CMD_REGISTER_RING);
+	KUNIT_EXPECT_TRUE(test, dchid_comm_stub.ring_reg[0]);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.cmds[1], (u8)CMD_HOST_STATE);
+	KUNIT_EXPECT_FALSE(test, dchid_comm_stub.ring_reg[1]);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.cmds[2], (u8)CMD_REGISTER_RING);
+	KUNIT_EXPECT_TRUE(test, dchid_comm_stub.ring_reg[2]);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dchid->ring_registered));
+	KUNIT_EXPECT_EQ(test, dchid->ring_error, 0);
+}
+
+static int dchid_stub_cold_restore_state;
+
+static int dchid_stub_hibernate_restored_cold(void)
+{
+	return dchid_stub_cold_restore_state;
+}
+
+static void dchid_test_destroy_wq(void *data)
+{
+	destroy_workqueue(data);
+}
+
+static struct {
+	unsigned int resume_calls;
+	unsigned int cmds_before_hid_resume;
+	bool ring_reg_at_hid_resume;
+	bool pending_at_hid_resume;
+	bool suspended_at_hid_resume;
+	u32 ring_read_at_hid_resume;
+	bool restart_ran;
+} dchid_restore_obs;
+
+static void dchid_test_noop_restart_work(struct work_struct *work)
+{
+	struct dchid_iface *iface =
+		container_of(work, struct dchid_iface, restart_work);
+
+	iface->off_for_sleep = false;
+	WRITE_ONCE(dchid_restore_obs.restart_ran, true);
+}
+
+static int dchid_test_hid_driver_resume(struct hid_device *hdev)
+{
+	struct dchid_iface *iface = hdev->driver_data;
+	struct dockchannel_hid *dchid = iface->dchid;
+
+	dchid_restore_obs.resume_calls++;
+	dchid_restore_obs.cmds_before_hid_resume = dchid_comm_stub.count;
+	dchid_restore_obs.ring_reg_at_hid_resume =
+		READ_ONCE(dchid->ring_registered);
+	dchid_restore_obs.pending_at_hid_resume = dchid->ring_restore_pending;
+	dchid_restore_obs.suspended_at_hid_resume = READ_ONCE(dchid->suspended);
+	dchid_restore_obs.ring_read_at_hid_resume = dchid->ring_read;
+	return 0;
+}
+
+static void dchid_restore_sync_before_hid_resume_test(struct kunit *test)
+{
+	static struct hid_driver test_hid_drv = {
+		.name = "dchid-restore-test",
+		.resume = dchid_test_hid_driver_resume,
+	};
+	static u8 fw_image[] = { 0x42 };
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	struct hid_device *hid;
+
+	dchid_test_ring(test, 0xc0, 0xc0);
+	iface->wq = alloc_ordered_workqueue("dchid-test-restore", 0);
+	KUNIT_ASSERT_NOT_NULL(test, iface->wq);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							dchid_test_destroy_wq,
+							iface->wq), 0);
+	INIT_WORK(&iface->restart_work, dchid_test_noop_restart_work);
+
+	hid = hid_allocate_device();
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hid);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							dchid_test_destroy_hid,
+							hid), 0);
+	hid->ll_driver = &dchid_ll;
+	hid->driver = &test_hid_drv;
+	hid->driver_data = iface;
+	iface->hid = hid;
+	iface->fw_data = fw_image;
+	iface->fw_size = sizeof(fw_image);
+	complete_all(&iface->ready);
+
+	kunit_activate_static_stub(test, dchid_comm_cmd_retcode,
+				   dchid_stub_comm_cmd_retcode);
+	kunit_activate_static_stub(test, dchid_hibernate_restored_cold,
+				   dchid_stub_hibernate_restored_cold);
+
+	/*
+	 * Cold restore: CMD_REGISTER_RING and CMD_HOST_STATE must complete
+	 * synchronously before hid_driver_resume() runs, even when the ring
+	 * was unregistered in the saved image while initramfs enabled it.
+	 */
+	memset(&dchid_comm_stub, 0, sizeof(dchid_comm_stub));
+	memset(&dchid_restore_obs, 0, sizeof(dchid_restore_obs));
+	WRITE_ONCE(dchid->ring_registered, false);
+	WRITE_ONCE(dchid->suspended, true);
+	dchid->host_asleep = true;
+	dchid_stub_cold_restore_state = 1;
+
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_restore(dchid->dev), 0);
+	flush_work(&iface->restart_work);
+
+	KUNIT_EXPECT_EQ(test, dchid_restore_obs.resume_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dchid_restore_obs.cmds_before_hid_resume, 2U);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.cmds[0], (u8)CMD_REGISTER_RING);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.cmds[1], (u8)CMD_HOST_STATE);
+	KUNIT_EXPECT_TRUE(test, dchid_restore_obs.ring_reg_at_hid_resume);
+	KUNIT_EXPECT_FALSE(test, dchid_restore_obs.pending_at_hid_resume);
+	KUNIT_EXPECT_FALSE(test, dchid_restore_obs.suspended_at_hid_resume);
+	KUNIT_EXPECT_EQ(test, dchid_restore_obs.ring_read_at_hid_resume, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dchid_restore_obs.restart_ran));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dchid->ring_resync));
+
+	/*
+	 * Warm in-place restore (test_resume, cold == 0): keep existing ring
+	 * session, arm ring_resync, and do not restart firmware interfaces.
+	 */
+	memset(&dchid_comm_stub, 0, sizeof(dchid_comm_stub));
+	memset(&dchid_restore_obs, 0, sizeof(dchid_restore_obs));
+	complete_all(&iface->ready);
+	WRITE_ONCE(dchid->suspended, true);
+	dchid_stub_cold_restore_state = 0;
+
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_restore(dchid->dev), 0);
+	flush_work(&iface->restart_work);
+
+	KUNIT_EXPECT_EQ(test, dchid_restore_obs.resume_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.count, 0U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dchid_restore_obs.restart_ran));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dchid->ring_resync));
+}
+
+static void dchid_rx_ring_reset_drain_sync_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	u32 *indices;
+
+	dchid_test_ring(test, 0x80, 0xc0);
+	indices = dchid->ring;
+	kunit_activate_static_stub(test, dchid_comm_cmd_retcode,
+				   dchid_stub_comm_cmd_retcode);
+
+	/*
+	 * Live RX drain while CMD_REGISTER_RING holds ring_mutex must take
+	 * ring_rx_lock without deadlocking and consume the registration ACK
+	 * from offset 0 after dchid_reset_rx_ring().
+	 */
+	memset(&dchid_comm_stub, 0, sizeof(dchid_comm_stub));
+	dchid_comm_stub.drain_ring_on_register = true;
+	dchid_comm_stub.drain_ret = -EINVAL;
+	dchid->ring_restore_pending = true;
+	dchid->ring_resync = true;
+	reinit_completion(&iface->out_complete);
+	iface->out_report = 0x10;
+	iface->out_flags = 0x80;
+	iface->tx_seq = 7;
+
+	KUNIT_EXPECT_EQ(test, dchid_register_ring(dchid), 0);
+	KUNIT_EXPECT_EQ(test, dchid_comm_stub.drain_ret, 0);
+	KUNIT_EXPECT_TRUE(test, completion_done(&iface->out_complete));
+	KUNIT_EXPECT_EQ(test, dchid->ring_read, 24U);
+	KUNIT_EXPECT_EQ(test, indices[1], 24U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dchid->ring_resynced));
+
+	/* ring_rx_lock provides mutual exclusion against concurrent resets. */
+	mutex_lock(&dchid->ring_rx_lock);
+	KUNIT_EXPECT_EQ(test, mutex_trylock(&dchid->ring_rx_lock), 0);
+	dchid_reset_rx_ring(dchid);
+	mutex_unlock(&dchid->ring_rx_lock);
+	KUNIT_EXPECT_EQ(test, dchid->ring_read, 0U);
+	KUNIT_EXPECT_EQ(test, indices[0], 0U);
+	KUNIT_EXPECT_EQ(test, indices[1], 0U);
+}
+
 static void dchid_restart_work_skips_when_stopping_test(struct kunit *test)
 {
 	struct dchid_iface *iface = test->priv;
@@ -904,6 +1232,10 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_pm2_fallback_binds_afe_reset_test),
 	KUNIT_CASE(dchid_firmware_kept_after_first_load_test),
 	KUNIT_CASE(dchid_restart_after_sleep_selection_test),
+	KUNIT_CASE(dchid_restart_after_cold_restore_selection_test),
+	KUNIT_CASE(dchid_ring_cold_restore_order_test),
+	KUNIT_CASE(dchid_restore_sync_before_hid_resume_test),
+	KUNIT_CASE(dchid_rx_ring_reset_drain_sync_test),
 	KUNIT_CASE(dchid_restart_work_skips_when_stopping_test),
 	KUNIT_CASE(dchid_wait_ready_timeout_clears_starting_test),
 	KUNIT_CASE(dchid_stm_id_error_test),

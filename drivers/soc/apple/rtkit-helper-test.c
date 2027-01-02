@@ -50,6 +50,12 @@ struct rtkh_test {
 
 	/* Adopted session re-adoption stub state (mirrors single-owner mbox RX). */
 	struct apple_rtkit *mbox_owner;
+	struct apple_rtkit *rx_held_rtk;
+	bool rx_currently_held;
+	unsigned int hold_rx_calls;
+	unsigned int flush_rx_calls;
+	unsigned int resume_rx_calls;
+	unsigned int resume_rx_at_free;
 	unsigned int free_calls;
 	unsigned int adopt_calls;
 	int adopt_err;
@@ -84,6 +90,9 @@ static void rtkh_stub_free_retaining(struct apple_rtkit *rtk)
 
 	KUNIT_ASSERT_NOT_NULL(test, rtk);
 	KUNIT_ASSERT_PTR_EQ(test, ctx->mbox_owner, rtk);
+	KUNIT_EXPECT_FALSE(test, ctx->rx_currently_held);
+	KUNIT_EXPECT_NULL(test, ctx->rx_held_rtk);
+	ctx->resume_rx_at_free = ctx->resume_rx_calls;
 	ctx->mbox_owner = NULL;
 	ctx->free_calls++;
 }
@@ -91,22 +100,38 @@ static void rtkh_stub_free_retaining(struct apple_rtkit *rtk)
 static void rtkh_stub_hold_rx(struct apple_rtkit *rtk)
 {
 	struct kunit *test = kunit_get_current_test();
+	struct rtkh_test *ctx = test->priv;
 
 	KUNIT_ASSERT_NOT_NULL(test, rtk);
+	KUNIT_ASSERT_PTR_EQ(test, ctx->mbox_owner, rtk);
+	KUNIT_EXPECT_FALSE(test, ctx->rx_currently_held);
+	ctx->rx_currently_held = true;
+	ctx->rx_held_rtk = rtk;
+	ctx->hold_rx_calls++;
 }
 
 static void rtkh_stub_flush_rx(struct apple_rtkit *rtk)
 {
 	struct kunit *test = kunit_get_current_test();
+	struct rtkh_test *ctx = test->priv;
 
 	KUNIT_ASSERT_NOT_NULL(test, rtk);
+	KUNIT_ASSERT_PTR_EQ(test, ctx->mbox_owner, rtk);
+	ctx->flush_rx_calls++;
 }
 
 static void rtkh_stub_resume_rx(struct apple_rtkit *rtk)
 {
 	struct kunit *test = kunit_get_current_test();
+	struct rtkh_test *ctx = test->priv;
 
 	KUNIT_ASSERT_NOT_NULL(test, rtk);
+	KUNIT_ASSERT_PTR_EQ(test, ctx->mbox_owner, rtk);
+	KUNIT_EXPECT_TRUE(test, ctx->rx_currently_held);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->rx_held_rtk, rtk);
+	ctx->rx_currently_held = false;
+	ctx->rx_held_rtk = NULL;
+	ctx->resume_rx_calls++;
 }
 
 static int rtkh_stub_quiesce(struct apple_rtkit_helper *helper)
@@ -994,19 +1019,52 @@ static void rtkh_pm_adopted_refuses(struct kunit *test)
 	pm_suspend_target_state = PM_SUSPEND_MEM;
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_suspend(dev), 0);
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_freeze(dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_thaw(dev), 0);
 
 	ctx->helper.adopted = true;
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_suspend(dev), -EBUSY);
 	/*
-	 * Hibernation no longer refuses an adopted session: the boot kernel of
-	 * a resume from disk hands it over and .restore adopts it again.
+	 * Hibernation no longer refuses an adopted session: image freeze holds
+	 * mailbox RX and thaw balances it when image creation aborts or ends.
 	 */
+	KUNIT_EXPECT_FALSE(test, apple_rtkit_hib_restoring());
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_freeze(dev), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->helper.rx_held);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_thaw(dev), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->helper.rx_held);
 
 	/* Not adopted: a stopped CPU does not matter on resume. */
 	ctx->helper.adopted = false;
 	rtkh_set_run(ctx, false);
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_resume(dev), 0);
+}
+
+static void rtkh_pm_adopted_freeze_thaw_balances_rx(struct kunit *test)
+{
+	struct rtkh_test *ctx = test->priv;
+	struct device *dev = ctx->dev;
+
+	ctx->helper.adopted = true;
+	rtkh_set_run(ctx, true);
+	KUNIT_ASSERT_FALSE(test, apple_rtkit_hib_restoring());
+
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_freeze(dev), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->helper.rx_held);
+	KUNIT_EXPECT_TRUE(test, ctx->rx_currently_held);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->rx_held_rtk, &ctx->rtk);
+	KUNIT_EXPECT_EQ(test, ctx->hold_rx_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->flush_rx_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->resume_rx_calls, 0);
+
+	/* A subsequent .poweroff (same callback) keeps RX held once. */
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_freeze(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->hold_rx_calls, 1);
+
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_thaw(dev), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->helper.rx_held);
+	KUNIT_EXPECT_FALSE(test, ctx->rx_currently_held);
+	KUNIT_EXPECT_NULL(test, ctx->rx_held_rtk);
+	KUNIT_EXPECT_EQ(test, ctx->resume_rx_calls, 1);
 }
 
 static void rtkh_pm_adopted_restore_releases_old_first(struct kunit *test)
@@ -1026,7 +1084,16 @@ static void rtkh_pm_adopted_restore_releases_old_first(struct kunit *test)
 	rtkh_inventory(ctx, cells, ARRAY_SIZE(cells));
 
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_freeze(dev), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->helper.rx_held);
+	KUNIT_EXPECT_TRUE(test, ctx->rx_currently_held);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->rx_held_rtk, &ctx->rtk);
+	KUNIT_EXPECT_EQ(test, ctx->hold_rx_calls, 1);
+
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_restore(dev), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->helper.rx_held);
+	KUNIT_EXPECT_FALSE(test, ctx->rx_currently_held);
+	KUNIT_EXPECT_EQ(test, ctx->resume_rx_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->resume_rx_at_free, 1);
 	KUNIT_EXPECT_EQ(test, ctx->free_calls, 1);
 	KUNIT_EXPECT_EQ(test, ctx->adopt_calls, 1);
 	KUNIT_EXPECT_PTR_EQ(test, ctx->helper.rtk, &ctx->rtk_new);
@@ -1034,6 +1101,28 @@ static void rtkh_pm_adopted_restore_releases_old_first(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ctx->helper.ap_idle);
 	KUNIT_EXPECT_FALSE(test, ctx->helper.idle_unanswered);
 	KUNIT_EXPECT_FALSE(test, ctx->helper.idle_pending);
+}
+
+static void rtkh_pm_adopted_restore_early_fail_balances_rx(struct kunit *test)
+{
+	struct rtkh_test *ctx = test->priv;
+	struct device *dev = ctx->dev;
+
+	ctx->helper.adopted = true;
+	rtkh_set_run(ctx, true);
+	rtkh_node(ctx, "apple,t8140-mtp");
+	rtkh_handoff(ctx, "bad-v0");
+
+	/* Early restore error before tearing down old session balances RX. */
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_freeze(dev), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->helper.rx_held);
+	KUNIT_EXPECT_EQ(test, ctx->hold_rx_calls, 1);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_restore(dev), -EINVAL);
+	KUNIT_EXPECT_FALSE(test, ctx->helper.rx_held);
+	KUNIT_EXPECT_FALSE(test, ctx->rx_currently_held);
+	KUNIT_EXPECT_EQ(test, ctx->resume_rx_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->free_calls, 0);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->helper.rtk, &ctx->rtk);
 }
 
 static void rtkh_pm_adopted_restore_fail_clears_rtk(struct kunit *test)
@@ -1047,13 +1136,31 @@ static void rtkh_pm_adopted_restore_fail_clears_rtk(struct kunit *test)
 	rtkh_node(ctx, "apple,t8140-mtp");
 	rtkh_handoff(ctx, APPLE_RTKIT_HELPER_HANDOFF);
 
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_freeze(dev), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->helper.rx_held);
+	KUNIT_EXPECT_EQ(test, ctx->hold_rx_calls, 1);
+
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_restore(dev), -ENODEV);
+	KUNIT_EXPECT_FALSE(test, ctx->helper.rx_held);
+	KUNIT_EXPECT_FALSE(test, ctx->rx_currently_held);
+	KUNIT_EXPECT_EQ(test, ctx->resume_rx_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->resume_rx_at_free, 1);
 	KUNIT_EXPECT_EQ(test, ctx->free_calls, 1);
 	KUNIT_EXPECT_EQ(test, ctx->adopt_calls, 1);
 	KUNIT_EXPECT_NULL(test, ctx->helper.rtk);
 	KUNIT_EXPECT_NULL(test, ctx->mbox_owner);
 
-	/* Release and PM callbacks must stay safe after a failed re-adopt. */
+	/*
+	 * Release and PM callbacks (including hibernation freeze/thaw with the
+	 * coprocessor CPU still running) must stay safe when helper->rtk is
+	 * NULL after a failed re-adopt.
+	 */
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_freeze(dev), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->helper.rx_held);
+	KUNIT_EXPECT_EQ(test, ctx->hold_rx_calls, 1);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_thaw(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->resume_rx_calls, 1);
+
 	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_suspend(dev), -ENODEV);
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_resume(dev), -ENODEV);
@@ -1249,7 +1356,9 @@ static struct kunit_case apple_rtkit_helper_test_cases[] = {
 	KUNIT_CASE(rtkh_pm_ap_on_fails),
 	KUNIT_CASE(rtkh_pm_adopted_s2idle),
 	KUNIT_CASE(rtkh_pm_adopted_refuses),
+	KUNIT_CASE(rtkh_pm_adopted_freeze_thaw_balances_rx),
 	KUNIT_CASE(rtkh_pm_adopted_restore_releases_old_first),
+	KUNIT_CASE(rtkh_pm_adopted_restore_early_fail_balances_rx),
 	KUNIT_CASE(rtkh_pm_adopted_restore_fail_clears_rtk),
 	KUNIT_CASE(rtkh_inherited_input),
 	KUNIT_CASE(rtkh_preserves_input),

@@ -10326,15 +10326,45 @@ static __maybe_unused int apple_dart_sys_resume_noirq(struct device *dev)
 #ifdef CONFIG_HIBERNATION
 #if IS_BUILTIN(CONFIG_APPLE_DART)
 /*
- * Universal __nosavedata sink page table for a live self-started coprocessor
- * (such as T8112 MTP) whose CPU stays running across swsusp_arch_resume().
- * All 2048 L1 entries point to sink_l2, and all 2048 L2 entries point to
- * sink_page, covering the entire 36-bit IOVA space in 48 KiB of .data..nosave
- * memory so DMA cannot touch restored kernel DRAM or trigger DART faults.
+ * Universal __nosavedata sink page tables for a live coprocessor (such as MTP)
+ * whose CPU stays running across swsusp_arch_resume(). Each 2048-entry table
+ * points to the next level down to sink_page, covering both 3-level (36-bit)
+ * and 4-level (up to 47-bit) 16 KiB DART2 IOVA spaces in 64 KiB of
+ * .data..nosave memory so DMA cannot touch restored kernel DRAM or fault.
  */
+static u64 apple_dart_hib_sink_l0[SZ_16K / sizeof(u64)] __nosavedata __aligned(SZ_16K);
 static u64 apple_dart_hib_sink_l1[SZ_16K / sizeof(u64)] __nosavedata __aligned(SZ_16K);
 static u64 apple_dart_hib_sink_l2[SZ_16K / sizeof(u64)] __nosavedata __aligned(SZ_16K);
 static u8 apple_dart_hib_sink_page[SZ_16K] __nosavedata __aligned(SZ_16K);
+
+static bool apple_dart_hib_is_loading(void)
+{
+#if IS_ENABLED(CONFIG_APPLE_DART_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_dart_hib_is_loading);
+#endif
+	return pm_hibernate_is_loading();
+}
+
+static bool apple_dart_hib_live_eligible(struct apple_dart *dart)
+{
+	lockdep_assert_held(&dart->lock);
+
+	if (dart->hw->type != DART_T8110 || dart->hw->fmt != APPLE_DART2 ||
+	    dart->hw->gen3 || dart->pgsize != SZ_16K)
+		return false;
+	if (dart->locked || dart->live_mtp || dart->retained_mtp ||
+	    dart->power_retained ||
+	    (dart->retained_mtp_narrow && !dart->retained_mtp_narrowed))
+		return false;
+	if (dart->managed_sids || dart->preserve_display || dart->dispext ||
+	    dart->cold_ane || dart->isp_host || dart->tunneled ||
+	    dart->sleep_saved || dart->sleep_prepare.count ||
+	    dart->sleep_restore.count || dart->sleep_restore_late.count ||
+	    dart->host_resumes || apple_dart_has_borrowed(dart) ||
+	    !bitmap_empty(dart->static_bypass, dart->num_streams))
+		return false;
+	return true;
+}
 
 int apple_dart_hib_mark_live_consumer(struct device *consumer)
 {
@@ -10350,14 +10380,18 @@ int apple_dart_hib_mark_live_consumer(struct device *consumer)
 
 	for_each_stream_map(i, cfg, stream_map) {
 		struct apple_dart *dart = stream_map->dart;
+		bool ok = false;
 
-		if (dart->hw->type != DART_T8110 || dart->hw->fmt != APPLE_DART2 ||
-		    dart->hw->gen3 || dart->pgsize != SZ_16K ||
-		    dart->locked || dart->four_level || dart->live_mtp)
+		scoped_guard(spinlock_irqsave, &dart->lock) {
+			if (apple_dart_hib_live_eligible(dart)) {
+				bitmap_or(dart->hib_live_sids, dart->hib_live_sids,
+					  stream_map->sidmap, dart->num_streams);
+				dart->hib_live_consumer = true;
+				ok = true;
+			}
+		}
+		if (!ok)
 			continue;
-		bitmap_or(dart->hib_live_sids, dart->hib_live_sids,
-			  stream_map->sidmap, dart->num_streams);
-		dart->hib_live_consumer = true;
 		marked++;
 		dev_dbg(dart->dev, "marked live hibernation consumer %s\n",
 			dev_name(consumer));
@@ -10366,12 +10400,12 @@ int apple_dart_hib_mark_live_consumer(struct device *consumer)
 }
 EXPORT_SYMBOL_GPL(apple_dart_hib_mark_live_consumer);
 
-static phys_addr_t apple_dart_hib_sink_init(void)
+static void apple_dart_hib_sink_init(bool four_level)
 {
 	phys_addr_t l1_pa = __pa_symbol(apple_dart_hib_sink_l1);
 	phys_addr_t l2_pa = __pa_symbol(apple_dart_hib_sink_l2);
 	phys_addr_t page_pa = __pa_symbol(apple_dart_hib_sink_page);
-	u64 l1_pte, l2_pte;
+	u64 l0_pte, l1_pte, l2_pte;
 	unsigned int i;
 
 	l2_pte = ((page_pa >> 4) & GENMASK_ULL(37, 10)) |
@@ -10379,52 +10413,183 @@ static phys_addr_t apple_dart_hib_sink_init(void)
 		 FIELD_PREP(GENMASK_ULL(51, 40), 0xfff) |
 		 BIT_ULL(0);
 	l1_pte = ((l2_pa >> 4) & GENMASK_ULL(37, 10)) | BIT_ULL(0);
+	l0_pte = ((l1_pa >> 4) & GENMASK_ULL(37, 10)) | BIT_ULL(0);
 
 	for (i = 0; i < ARRAY_SIZE(apple_dart_hib_sink_l2); i++)
 		WRITE_ONCE(apple_dart_hib_sink_l2[i], l2_pte);
 	for (i = 0; i < ARRAY_SIZE(apple_dart_hib_sink_l1); i++)
 		WRITE_ONCE(apple_dart_hib_sink_l1[i], l1_pte);
+	if (four_level) {
+		for (i = 0; i < ARRAY_SIZE(apple_dart_hib_sink_l0); i++)
+			WRITE_ONCE(apple_dart_hib_sink_l0[i], l0_pte);
+	}
 	memset(apple_dart_hib_sink_page, 0, sizeof(apple_dart_hib_sink_page));
 
 	/* Ensure the nosave sink tables are visible before switching TTBR. */
 	dma_wmb();
-	return l1_pa;
+}
+
+static void apple_dart_hib_program_stream(struct apple_dart *dart,
+					  unsigned int sid, u32 want_tcr,
+					  const u32 *want_ttbr)
+{
+	u32 cur_tcr = apple_dart_readl(dart, DART_TCR(dart, sid));
+	bool cur_trans = !!(cur_tcr & dart->hw->tcr_enabled);
+	bool want_trans = !!(want_tcr & dart->hw->tcr_enabled) &&
+			  !!(want_ttbr[0] & dart->hw->ttbr_valid);
+	unsigned int idx;
+
+	if (!want_trans) {
+		/*
+		 * Leaving translation (to disabled, bypass, or remap): update
+		 * TCR before TTBR so hardware never sees tcr_enabled paired
+		 * with an invalid TTBR.
+		 */
+		apple_dart_writel(dart, want_tcr, DART_TCR(dart, sid));
+		/* Order TCR disable/bypass/remap before clearing TTBR. */
+		wmb();
+		(void)apple_dart_readl(dart, DART_TCR(dart, sid));
+		for (idx = 0; idx < dart->hw->ttbr_count; idx++)
+			apple_dart_writel(dart, want_ttbr[idx],
+					  DART_TTBR(dart, sid, idx));
+		return;
+	}
+
+	if (cur_trans &&
+	    ((cur_tcr ^ want_tcr) & dart->hw->tcr_4level)) {
+		/*
+		 * Never let an active stream walk a 3-level table in 4-level
+		 * mode or vice versa across a cross-configuration restore.
+		 */
+		apple_dart_writel(dart, dart->hw->tcr_disabled,
+				  DART_TCR(dart, sid));
+		/* Order TCR disable before reprogramming TTBR for new depth. */
+		wmb();
+		(void)apple_dart_readl(dart, DART_TCR(dart, sid));
+	}
+
+	for (idx = 0; idx < dart->hw->ttbr_count; idx++)
+		apple_dart_writel(dart, want_ttbr[idx],
+				  DART_TTBR(dart, sid, idx));
+	/* Order TTBR writes before readback flush and TCR enable. */
+	wmb();
+	(void)apple_dart_readl(dart, DART_TTBR(dart, sid, 0));
+	apple_dart_writel(dart, want_tcr, DART_TCR(dart, sid));
+}
+
+static void apple_dart_hib_unpark_streams(struct apple_dart *dart,
+					  struct apple_dart_stream_map *stream_map)
+{
+	unsigned int sid;
+
+	lockdep_assert_held(&dart->lock);
+
+	dart->hib_sink_parked = false;
+	for_each_set_bit(sid, dart->hib_parked_sids, dart->num_streams) {
+		apple_dart_hib_program_stream(dart, sid, dart->save_tcr[sid],
+					      dart->save_ttbr[sid]);
+		__set_bit(sid, stream_map->sidmap);
+	}
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		if ((dart->save_tcr[sid] & DART_T8110_TCR_REMAP_ENABLE) ||
+		    test_bit(sid, dart->remapped))
+			__set_bit(sid, stream_map->sidmap);
+	}
+	bitmap_zero(dart->hib_parked_sids, dart->num_streams);
 }
 
 static int apple_dart_hib_freeze_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 	struct apple_dart_stream_map stream_map = { .dart = dart };
-	phys_addr_t l1_pa;
+	phys_addr_t l0_pa = __pa_symbol(apple_dart_hib_sink_l0);
+	phys_addr_t l1_pa = __pa_symbol(apple_dart_hib_sink_l1);
+	u32 ttbr_3lvl, ttbr_4lvl;
+	bool park = false;
 	unsigned int sid;
-	u32 ttbr;
 	int ret;
 
 	dart->hib_live_restored = false;
-	if (!pm_hibernate_is_loading() || !dart->hib_live_consumer ||
-	    bitmap_empty(dart->hib_live_sids, dart->num_streams))
+	if (apple_dart_hib_is_loading()) {
+		scoped_guard(spinlock_irqsave, &dart->lock)
+			park = dart->hib_live_consumer &&
+			       !bitmap_empty(dart->hib_live_sids,
+					     dart->num_streams);
+	}
+	if (!park)
 		return apple_dart_sys_suspend_noirq(dev);
 
-	if (!dart->state_saved)
+	apple_dart_hib_sink_init(dart->four_level);
+	ttbr_3lvl = dart->hw->ttbr_valid |
+		    ((l1_pa >> dart->hw->ttbr_shift) << dart->hw->ttbr_addr_field_shift);
+	ttbr_4lvl = dart->hw->ttbr_valid |
+		    ((l0_pa >> dart->hw->ttbr_shift) << dart->hw->ttbr_addr_field_shift);
+
+	/*
+	 * Park every marked consumer stream and every active translating
+	 * sibling stream on this DART, while keeping remapped streams pointed
+	 * at their parked target and flushing all parked and remapped TLBs.
+	 */
+	scoped_guard(spinlock_irqsave, &dart->lock) {
 		apple_dart_save_state(dart);
+		bitmap_zero(dart->hib_parked_sids, dart->num_streams);
+		for (sid = 0; sid < dart->num_streams; sid++) {
+			u32 orig_tcr = dart->save_tcr[sid];
 
-	l1_pa = apple_dart_hib_sink_init();
-	ttbr = dart->hw->ttbr_valid |
-	       ((l1_pa >> dart->hw->ttbr_shift) << dart->hw->ttbr_addr_field_shift);
+			if (orig_tcr & DART_T8110_TCR_REMAP_ENABLE) {
+				unsigned int dst = FIELD_GET(DART_T8110_TCR_REMAP,
+							     orig_tcr);
 
-	bitmap_copy(stream_map.sidmap, dart->hib_live_sids, dart->num_streams);
-	for_each_set_bit(sid, dart->hib_live_sids, dart->num_streams) {
-		apple_dart_writel(dart, ttbr, DART_TTBR(dart, sid, 0));
-		/* Order TTBR writes before readback flush and TCR enable. */
-		wmb();
-		(void)apple_dart_readl(dart, DART_TTBR(dart, sid, 0));
-		apple_dart_writel(dart, dart->hw->tcr_enabled, DART_TCR(dart, sid));
+				__set_bit(sid, stream_map.sidmap);
+				if (test_bit(sid, dart->hib_live_sids) &&
+				    dst < dart->num_streams &&
+				    !(dart->save_tcr[dst] & DART_T8110_TCR_REMAP_ENABLE))
+					__set_bit(dst, dart->hib_parked_sids);
+				continue;
+			}
+			if (test_bit(sid, dart->remapped))
+				__set_bit(sid, stream_map.sidmap);
+			if ((orig_tcr & dart->hw->tcr_enabled) ||
+			    test_bit(sid, dart->hib_live_sids))
+				__set_bit(sid, dart->hib_parked_sids);
+		}
+
+		for_each_set_bit(sid, dart->hib_parked_sids, dart->num_streams) {
+			u32 orig_tcr = dart->save_tcr[sid];
+			u32 sink_ttbr[DART_MAX_TTBR] = {};
+			u32 sink_tcr;
+			bool sid_4lvl;
+
+			if (orig_tcr & dart->hw->tcr_enabled)
+				sid_4lvl = dart->four_level &&
+					   (orig_tcr & dart->hw->tcr_4level);
+			else
+				sid_4lvl = dart->four_level;
+
+			sink_ttbr[0] = sid_4lvl ? ttbr_4lvl : ttbr_3lvl;
+			sink_tcr = dart->hw->tcr_enabled |
+				   (sid_4lvl ? dart->hw->tcr_4level : 0);
+			apple_dart_hib_program_stream(dart, sid, sink_tcr,
+						      sink_ttbr);
+			__set_bit(sid, stream_map.sidmap);
+		}
 	}
 
 	ret = dart->hw->invalidate_tlb(&stream_map);
-	if (ret)
-		dev_warn(dev, "hibernation: live consumer sink TLB flush failed: %d\n", ret);
-	dart->hib_sink_parked = true;
+	if (ret) {
+		/*
+		 * PM core does not add a failed freeze_noirq device to
+		 * dpm_noirq_list, so thaw_noirq will not run; unpark inline.
+		 */
+		bitmap_zero(stream_map.sidmap, dart->num_streams);
+		scoped_guard(spinlock_irqsave, &dart->lock)
+			apple_dart_hib_unpark_streams(dart, &stream_map);
+		(void)dart->hw->invalidate_tlb(&stream_map);
+		dev_err(dev, "hibernation: live consumer sink TLB flush failed: %d\n", ret);
+		return ret;
+	}
+	scoped_guard(spinlock_irqsave, &dart->lock)
+		dart->hib_sink_parked = true;
 	dev_info(dev, "hibernation: parked live consumer stream(s) onto nosave sink\n");
 	return 0;
 }
@@ -10433,23 +10598,18 @@ static int apple_dart_hib_thaw_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 	struct apple_dart_stream_map stream_map = { .dart = dart };
-	unsigned int sid, idx;
+	bool unparked = false;
 	int ret;
 
-	if (!dart->hib_sink_parked)
+	scoped_guard(spinlock_irqsave, &dart->lock) {
+		if (dart->hib_sink_parked) {
+			apple_dart_hib_unpark_streams(dart, &stream_map);
+			unparked = true;
+		}
+	}
+	if (!unparked)
 		return apple_dart_sys_resume_noirq(dev);
 
-	dart->hib_sink_parked = false;
-	bitmap_copy(stream_map.sidmap, dart->hib_live_sids, dart->num_streams);
-	for_each_set_bit(sid, dart->hib_live_sids, dart->num_streams) {
-		for (idx = 0; idx < dart->hw->ttbr_count; idx++)
-			apple_dart_writel(dart, dart->save_ttbr[sid][idx],
-					  DART_TTBR(dart, sid, idx));
-		/* Order restored TTBR writes before readback flush and TCR restore. */
-		wmb();
-		(void)apple_dart_readl(dart, DART_TTBR(dart, sid, 0));
-		apple_dart_writel(dart, dart->save_tcr[sid], DART_TCR(dart, sid));
-	}
 	ret = dart->hw->invalidate_tlb(&stream_map);
 	if (ret)
 		dev_warn(dev, "hibernation: thaw unpark TLB flush failed: %d\n", ret);
@@ -10459,7 +10619,7 @@ static int apple_dart_hib_thaw_noirq(struct device *dev)
 static int apple_dart_hib_restore_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
-	unsigned int sid, idx, i;
+	unsigned int sid, i;
 	int ret;
 
 	if (!dart->hib_live_consumer || !dart->state_saved)
@@ -10468,18 +10628,24 @@ static int apple_dart_hib_restore_noirq(struct device *dev)
 	/*
 	 * Glitchlessly switch the live consumer's DART from the boot kernel's
 	 * nosave sink back to the restored image's page tables without calling
-	 * apple_dart_hw_reset() under a running coprocessor, then flush TLBs.
+	 * apple_dart_hw_reset() under a running coprocessor. Restore active
+	 * translating streams first so remapped streams updated in the second
+	 * pass always point at a valid target root, then flush all stream TLBs.
 	 */
-	for (sid = 0; sid < dart->num_streams; sid++)
-		for (idx = 0; idx < dart->hw->ttbr_count; idx++)
-			apple_dart_writel(dart, dart->save_ttbr[sid][idx],
-					  DART_TTBR(dart, sid, idx));
-	/* Order restored TTBR writes before readback flush and TCR restore. */
-	wmb();
-	(void)apple_dart_readl(dart, DART_TTBR(dart, 0, 0));
-
-	for (sid = 0; sid < dart->num_streams; sid++)
-		apple_dart_writel(dart, dart->save_tcr[sid], DART_TCR(dart, sid));
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		if ((dart->save_tcr[sid] & dart->hw->tcr_enabled) &&
+		    (dart->save_ttbr[sid][0] & dart->hw->ttbr_valid))
+			apple_dart_hib_program_stream(dart, sid,
+						      dart->save_tcr[sid],
+						      dart->save_ttbr[sid]);
+	}
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		if (!((dart->save_tcr[sid] & dart->hw->tcr_enabled) &&
+		      (dart->save_ttbr[sid][0] & dart->hw->ttbr_valid)))
+			apple_dart_hib_program_stream(dart, sid,
+						      dart->save_tcr[sid],
+						      dart->save_ttbr[sid]);
+	}
 	apple_dart_hw_apply_remaps(dart);
 	for (i = 0; i < BITS_TO_U32(dart->num_streams); i++)
 		apple_dart_writel(dart, U32_MAX, dart->hw->enable_streams + 4 * i);
