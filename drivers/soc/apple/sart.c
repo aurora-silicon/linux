@@ -11,6 +11,7 @@
  * a single device are subject to SART filtering.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/soc/apple/sart.h>
 #include <linux/atomic.h>
 #include <linux/bits.h>
@@ -109,6 +110,12 @@ struct apple_sart {
 	bool replay_valid;
 };
 
+static void sart_writel(struct apple_sart *sart, u32 val, unsigned int offset)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sart_writel, sart, val, offset);
+	writel(val, sart->regs + offset);
+}
+
 static void sart0_get_entry(struct apple_sart *sart, int index, u8 *flags,
 	phys_addr_t *paddr, size_t *size)
 {
@@ -129,8 +136,14 @@ static void sart0_set_entry(struct apple_sart *sart, int index, u8 flags,
 	cfg = FIELD_PREP(APPLE_SART0_CONFIG_FLAGS, flags);
 	cfg |= FIELD_PREP(APPLE_SART0_CONFIG_SIZE, size_shifted);
 
-	writel(paddr_shifted, sart->regs + APPLE_SART0_PADDR(index));
-	writel(cfg, sart->regs + APPLE_SART0_CONFIG(index));
+	if (!flags) {
+		sart_writel(sart, cfg, APPLE_SART0_CONFIG(index));
+		sart_writel(sart, paddr_shifted, APPLE_SART0_PADDR(index));
+		return;
+	}
+
+	sart_writel(sart, paddr_shifted, APPLE_SART0_PADDR(index));
+	sart_writel(sart, cfg, APPLE_SART0_CONFIG(index));
 }
 
 static struct apple_sart_ops sart_ops_v0 = {
@@ -162,8 +175,14 @@ static void sart2_set_entry(struct apple_sart *sart, int index, u8 flags,
 	cfg = FIELD_PREP(APPLE_SART2_CONFIG_FLAGS, flags);
 	cfg |= FIELD_PREP(APPLE_SART2_CONFIG_SIZE, size_shifted);
 
-	writel(paddr_shifted, sart->regs + APPLE_SART2_PADDR(index));
-	writel(cfg, sart->regs + APPLE_SART2_CONFIG(index));
+	if (!flags) {
+		sart_writel(sart, cfg, APPLE_SART2_CONFIG(index));
+		sart_writel(sart, paddr_shifted, APPLE_SART2_PADDR(index));
+		return;
+	}
+
+	sart_writel(sart, paddr_shifted, APPLE_SART2_PADDR(index));
+	sart_writel(sart, cfg, APPLE_SART2_CONFIG(index));
 }
 
 static struct apple_sart_ops sart_ops_v2 = {
@@ -189,9 +208,16 @@ static void sart3_get_entry(struct apple_sart *sart, int index, u8 *flags,
 static void sart3_set_entry(struct apple_sart *sart, int index, u8 flags,
 			    phys_addr_t paddr_shifted, size_t size_shifted)
 {
-	writel(paddr_shifted, sart->regs + sart->ops->paddr_reg + 4 * index);
-	writel(size_shifted, sart->regs + sart->ops->size_reg + 4 * index);
-	writel(flags, sart->regs + APPLE_SART3_CONFIG(index));
+	if (!flags) {
+		sart_writel(sart, 0, APPLE_SART3_CONFIG(index));
+		sart_writel(sart, size_shifted, sart->ops->size_reg + 4 * index);
+		sart_writel(sart, paddr_shifted, sart->ops->paddr_reg + 4 * index);
+		return;
+	}
+
+	sart_writel(sart, paddr_shifted, sart->ops->paddr_reg + 4 * index);
+	sart_writel(sart, size_shifted, sart->ops->size_reg + 4 * index);
+	sart_writel(sart, flags, APPLE_SART3_CONFIG(index));
 }
 
 static struct apple_sart_ops sart_ops_v3 = {
