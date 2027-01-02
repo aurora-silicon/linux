@@ -1055,14 +1055,22 @@ static void t8122_sleep_match_undo(struct apple_sleep *s)
 	}
 }
 
-/* A port's and its PHY lane's shutdown, PERST# asserted; nothing on a lane that is off. */
+/*
+ * A port's and its PHY lane's shutdown, PERST# asserted; nothing on a lane that is off.
+ * Its interrupts are masked first, as in apple_sleep_pcie_ports_quiesce(): a link-down that
+ * comes with PERST# can keep the port's line at the AIC asserted after a sleep too short for
+ * the port to lose its power. The host puts its own mask back in the resume.
+ */
 static void t8122_port_down(void __iomem *port, void __iomem *phy)
 {
 	u32 val;
 
+	writel(~0U, port + APCIE_PORT_INTMSK);
+	writel(~0U, port + APCIE_PORT_INTSTAT);
 	writel(readl(port + 0x13c) | 0x100, port + 0x13c);
 	writel(0, port + APCIE_PORT_PERST);
 	writel(readl(port + 0x13c) & ~0x100, port + 0x13c);
+	writel(~0U, port + APCIE_PORT_INTSTAT);
 	writel(readl(phy) & ~BIT(10), phy);
 	writel(readl(phy) & ~BIT(9), phy);
 	writel(readl(phy) | BIT(4), phy);

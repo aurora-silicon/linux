@@ -26,6 +26,13 @@ DEFINES = re.findall(
     r"APCIE_PORT_PERST|APCIE_POLL_US|T8122_APCIE_PORTS|T8122_APCIE_PORT_INTR2AXI)\b.*$",
     SLEEP + T8122, re.M,
 )
+PORT_DOWN = function(T8122, "t8122_port_down")
+PERST = PORT_DOWN.index("writel(0, port + APCIE_PORT_PERST)")
+for step in ("writel(~0U, port + APCIE_PORT_INTMSK)", "writel(~0U, port + APCIE_PORT_INTSTAT)"):
+    if step not in PORT_DOWN[:PERST]:
+        sys.exit("a port's interrupts have to be masked and cleared before its PERST#")
+if "writel(~0U, port + APCIE_PORT_INTSTAT)" not in PORT_DOWN[PERST:]:
+    sys.exit("an interrupt that comes with PERST# has to be cleared")
 PORT_WORDS = re.search(r"^static const u16 t8122_port_words\[\].*?^\};", T8122, re.M | re.S)
 
 FIXTURE = r"""
