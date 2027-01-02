@@ -1687,9 +1687,11 @@ static void atomic_sleep_v27_closed_race_no_crash_test(struct kunit *test)
 }
 
 /*
- * Completing a compositor presentation refreshes backlight.last_frame so
- * dcp_backlight_frames_flow() measures idle time from vblank completion rather
- * than commit submit, while a brightness-only swap leaves last_frame alone.
+ * Completing a compositor presentation that accepted backlight preparation
+ * refreshes backlight.last_frame so dcp_backlight_frames_flow() measures idle
+ * time from vblank completion rather than commit submit, while presentations
+ * that skipped backlight preparation (e.g. cursor updates retaining a PQ
+ * plane) and brightness-only swaps leave last_frame alone.
  */
 static void present_complete_refreshes_last_frame_test(struct kunit *test)
 {
@@ -1701,6 +1703,7 @@ static void present_complete_refreshes_last_frame_test(struct kunit *test)
 
 	WRITE_ONCE(dcp->backlight.last_frame, stale);
 	t->present[0].transaction.presentation = true;
+	t->present[0].transaction.backlight_frame = true;
 	dropped_test_present(test, t, 0, &t->fb[1]);
 	KUNIT_ASSERT_EQ(test, iomfb_queue_callback(dcp, stalled_late_deliver_cb,
 						   &t->present[0].swap_id,
@@ -1711,10 +1714,9 @@ static void present_complete_refreshes_last_frame_test(struct kunit *test)
 	KUNIT_EXPECT_GT(test, ktime_to_ns(after_frame), ktime_to_ns(stale));
 	KUNIT_EXPECT_TRUE(test, t->present[0].released);
 
-	/* Brightness-only swaps must not keep frames_flow alive on a still screen. */
+	/* A presentation that skipped backlight preparation leaves last_frame alone. */
 	WRITE_ONCE(dcp->backlight.last_frame, stale);
 	t->present[1].transaction.presentation = true;
-	t->present[1].transaction.brightness_only = true;
 	dropped_test_present(test, t, 1, &t->fb[2]);
 	KUNIT_ASSERT_EQ(test, iomfb_queue_callback(dcp, stalled_late_deliver_cb,
 						   &t->present[1].swap_id,
@@ -1724,6 +1726,20 @@ static void present_complete_refreshes_last_frame_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ktime_to_ns(READ_ONCE(dcp->backlight.last_frame)),
 			ktime_to_ns(stale));
 	KUNIT_EXPECT_TRUE(test, t->present[1].released);
+
+	/* Brightness-only swaps must not keep frames_flow alive on a still screen. */
+	WRITE_ONCE(dcp->backlight.last_frame, stale);
+	t->present[2].transaction.presentation = true;
+	t->present[2].transaction.brightness_only = true;
+	dropped_test_present(test, t, 2, &t->fb[3]);
+	KUNIT_ASSERT_EQ(test, iomfb_queue_callback(dcp, stalled_late_deliver_cb,
+						   &t->present[2].swap_id,
+						   sizeof(t->present[2].swap_id),
+						   NULL), 0);
+	flush_work(&dcp->iomfb.callback_work);
+	KUNIT_EXPECT_EQ(test, ktime_to_ns(READ_ONCE(dcp->backlight.last_frame)),
+			ktime_to_ns(stale));
+	KUNIT_EXPECT_TRUE(test, t->present[2].released);
 }
 
 static struct kunit_case dropped_swap_cases[] = {

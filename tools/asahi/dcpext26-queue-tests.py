@@ -84,7 +84,7 @@ static unsigned long jiffies;
 static u64 ktime_get(void){return 1;}
 struct apple_dcp;
 struct apple_crtc {struct drm_crtc base;};
-struct iomfb_transaction {struct list_head link;void (*start)(struct apple_dcp *,struct iomfb_transaction *);void (*release)(struct iomfb_transaction *);bool brightness_only,presentation,completed,shown,backlight_failed;u32 pace_ns;};
+struct iomfb_transaction {struct list_head link;void (*start)(struct apple_dcp *,struct iomfb_transaction *);void (*release)(struct iomfb_transaction *);bool brightness_only,presentation,completed,shown,backlight_failed,backlight_frame;u32 pace_ns;};
 struct iomfb_scanout_h17p {int request;struct drm_framebuffer *fb[4];struct list_head link;};
 struct apple_dcp {
  void *dev;bool s2r_scanout_stale,s2r_scanout_hold,sleep_v27_closed;
