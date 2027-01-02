@@ -121,15 +121,14 @@ static inline u64 ane_t6021_scratch64_join(u32 lo, u32 hi)
  * cfg_size = 0x500000, [0x18] = 0x10000000 - size, [0x20] heap
  * DVA, [0x28] heap size, [0x30] fw-load progress, [0x50] boot ordinal,
  * [0x58] pool DMA base, [0x60] pool word0, [0x68] count 64,
- * template[0x00] = 0, template+0xC0 = 4. The struct values are fixed
- * BEFORE the preflight gate can open (no unresolved field silently
- * zero; no partial boot). The caller MUST zero the full 0x174 block
+ * template[0x00] = 0, template+0xC0 = 4. The caller MUST zero the full
+ * 0x174 block
  * first (coherent alloc): gaps [0x34..37]/[0x64..67] are never
  * written and sit inside fw-read u64 units.
  */
 /* Init-suballocation field producers:
  *
- * STATIC sources (fixed before the preflight can open):
+ * STATIC sources:
  *   fw_dva      -> [0x00] staged selene ('FWIM') surface DVA,
  *   ipc_dva     -> [0x08] 'IPC ' surface DVA,
  *   cfg_size    -> [0x10] = 0x500000; [0x18] =
@@ -397,13 +396,10 @@ ane_t6021_boot_prepare_publish(const struct ane_t6021_init_sources *s,
  * window, so kernel offsets == trace offsets) and the io backend.
  * ane_t6021_boot_run() executes the resolved total order against ANY
  * backend: the kernel wraps readl/writeq/udelay; a host test can wrap
- * a recording fake (trace asserts: full order, no writes when
- * the preflight gate is closed, publish strictly after poll A).
+ * a recording fake (trace asserts: full order, publish strictly after
+ * poll A).
  */
 
-#define ANE_T6021_BOOT_REG_TABLE0	0x00000b38
-#define ANE_T6021_BOOT_REG_TABLE1	0x00000b98
-#define ANE_T6021_BOOT_REG_TABLE2	0x00000bf8
 #define ANE_T6021_BOOT_REG_RVBAR	0x01050000
 #define ANE_T6021_BOOT_REG_CPUCTRL	0x01400044
 #define ANE_T6021_BOOT_REG_SCRATCH0	0x01840048
@@ -420,7 +416,6 @@ ane_t6021_boot_prepare_publish(const struct ane_t6021_init_sources *s,
  * here.
  */
 #define ANE_T6021_BOOT_REG_TICK		0x01160008
-#define ANE_T6021_BOOT_TABLE_VALUE	0x01ff01ffU
 #define ANE_T6021_BOOT_TABLE_POLLS	1000
 
 struct ane_t6021_boot_io {
@@ -445,114 +440,27 @@ struct ane_t6021_boot_io {
 	int (*prepare)(void *ctx, u32 *lo, u32 *hi);
 };
 
-struct ane_t6021_boot_cfg {
-	int preflight_ok;	/* EVERY prerequisite closed (no
-				 * partial boot — the whole sequence or
-				 * nothing)
-				 */
-	int preboot_table_mode;	/* gating of the pre-CPU table block,
-				 * whose writes have wedged the machine:
-				 * 0 = ABORT: -EAGAIN, zero writes
-				 *   (accidental-repeat prevention),
-				 * 1 = WRITE the table block,
-				 * 2 = SKIP the table block, run the rest
-				 *   (diagnostic: tests fw-alive without
-				 *   the pre-CPU table config).
-				 */
-	u64 fw_dva;		/* staged surface DVA (fold input) */
-	int rtb_mode;		/* 1 = S1 writes SCRATCH6=0 (RTBuddy/RTKit-app-
-				 * endpoint select) instead of 1
-				 * (legacy ChMan/MBI). In RTBuddy mode the fw
-				 * may skip READY/DONE; listen on mailbox.
-				 * Run semantics: P4 READY is recorded, not
-				 * required; no legacy publish/wake runs;
-				 * aliveness is gated by the RTKit HELLO.
-				 */
-	int stop_after;		/* fw-start-debug step bisect:
-				 * 0 = full run; N in 1..4 = stop AFTER
-				 * step N completes, return -ECANCELED
-				 * (1 grant tunables, 2 scratch, 3 rvbar,
-				 * 4 cpu release + poll A). A poll-A
-				 * timeout inside step 4 still returns
-				 * -ETIMEDOUT — the timeout is the
-				 * answer. Steps complete = writes done;
-				 * the stop never splits a step.
-				 */
-};
-
-/* Ownership: a started CPU may be fetching from the staged surfaces —
- * the DMA memory is NOT reclaimable on failure/remove while
- * cpu_started; reclaimable only via the domain-off reset (reboot).
- */
-static inline int ane_t6021_boot_dma_reclaimable(int cpu_started)
-{
-	return !cpu_started;
-}
-
-/* The cleanup decision the predicate implements: while cpu_started,
- * remove() is HELD (H13 wedged-pin pattern — surfaces, rings, IRQ and
- * power-domain links preserved; reboot reclaims).
- */
-static inline int ane_t6021_boot_remove_held(int cpu_started)
-{
-	return cpu_started;
-}
-
-/* Returns 0 (DONE observed, booted), -ENODATA (preflight closed: ZERO
- * io writes), or -ETIMEDOUT (poll A/B: cpu_started holds, DMA stays
- * unreclaimable, no publish/wake happened on poll A timeout).
+/* Returns 0 (DONE observed, booted), the prepare() error, or -ETIMEDOUT
+ * (poll A/B). The CPU runs on every return, so the DMA memory is not
+ * reclaimable; no publish/wake happened on a poll A timeout.
  */
 static inline int
-ane_t6021_boot_run(const struct ane_t6021_boot_io *io,
-		   const struct ane_t6021_boot_cfg *cfg,
-		   int *cpu_started, int *fw_alive, int *booted,
-		   u64 *scratch_result)
+ane_t6021_boot_run(const struct ane_t6021_boot_io *io, u64 fw_dva,
+		   int *fw_alive, int *booted, u64 *scratch_result)
 {
 	unsigned int i;
 	u32 v;
 	u64 rvbar;
 
-	*cpu_started = 0;
 	*fw_alive = 0;
 	*booted = 0;
 	*scratch_result = 0;
 
-	/* All gates checked BEFORE any boot write — no partial
-	 * sequence when the preflight is closed.
+	/* The three pre-CPU engine table words (eng+0xb38/0xb98/0xbf8) are not
+	 * written: that has wedged the machine, and the firmware boots
+	 * without them.
 	 */
-	if (!cfg->preflight_ok)
-		return -ENODATA;
-
-	/* pre-CPU engine table (REQUIRED on every clock/power enable).
-	 * This block has also wedged the machine (after the P0 marker,
-	 * possibly at the FIRST write; P1 never reached), so
-	 * preboot_table_mode decides whether it runs.
-	 */
-	switch (cfg->preboot_table_mode) {
-	case 0:
-		return -EAGAIN;	/* BEFORE any write: accidental-repeat
-				 * prevention
-				 */
-	case 1:
-		io->phase(io->ctx, "P0 preboot-table");
-		io->phase(io->ctx, "P0-1 eng+0xb38");
-		io->wr32(io->ctx, ANE_T6021_BOOT_REG_TABLE0,
-			 ANE_T6021_BOOT_TABLE_VALUE);
-		io->phase(io->ctx, "P0-2 eng+0xb98");
-		io->wr32(io->ctx, ANE_T6021_BOOT_REG_TABLE1,
-			 ANE_T6021_BOOT_TABLE_VALUE);
-		io->phase(io->ctx, "P0-3 eng+0xbf8");
-		io->wr32(io->ctx, ANE_T6021_BOOT_REG_TABLE2,
-			 ANE_T6021_BOOT_TABLE_VALUE);
-		break;
-	case 2:
-	default:
-		/* diagnostic skip: NO table writes — tests fw-alive
-		 * without the pre-CPU table config.
-		 */
-		io->phase(io->ctx, "P0 table SKIPPED (diagnostic)");
-		break;
-	}
+	io->phase(io->ctx, "P0 pre-CPU table not written");
 
 	/* P-1: write-grant tunables (a write class that does not abort;
 	 * it leaves the aperture unlocked — 12 engine-aperture writes
@@ -591,25 +499,18 @@ ane_t6021_boot_run(const struct ane_t6021_boot_io *io,
 		}
 		io->phase(io->ctx, "P-1 grant-tunables end");
 	}
-	if (cfg->stop_after == 1)
-		return -ECANCELED;	/* tunables done, nothing else fired */
 
 	io->phase(io->ctx, "P1 scratch-clear+pulse");
-	/* S1: scratch init — clear ALL cells, SCRATCH6 = rtb_mode ? 0 (RTBuddy) : 1
-	 * (legacy ChMan/MBI); pulse SCRATCH7 1 -> 0 (stale cleared).
+	/* S1: scratch init — clear ALL cells, SCRATCH6 = 1 (legacy ChMan/MBI;
+	 * 0 would select RTBuddy); pulse SCRATCH7 1 -> 0 (stale cleared).
 	 */
 	for (i = 0; i < 8; i++)
 		io->wr32(io->ctx,
 			 ANE_T6021_BOOT_REG_SCRATCH0 + 4 * i, 0);
-	io->wr32(io->ctx, ANE_T6021_BOOT_REG_SCRATCH6,
-		 cfg->rtb_mode ? 0 : 1);
-	io->phase(io->ctx, cfg->rtb_mode ?
-		  "P1 S1 SCRATCH6=0 (RTBuddy select)" :
-		  "P1 S1 SCRATCH6=1 (legacy ChMan/MBI select)");
+	io->wr32(io->ctx, ANE_T6021_BOOT_REG_SCRATCH6, 1);
+	io->phase(io->ctx, "P1 S1 SCRATCH6=1 (legacy ChMan/MBI select)");
 	io->wr32(io->ctx, ANE_T6021_BOOT_REG_SCRATCH7, 1);
 	io->wr32(io->ctx, ANE_T6021_BOOT_REG_SCRATCH7, 0);
-	if (cfg->stop_after == 2)
-		return -ECANCELED;	/* scratch programmed, CPU untouched */
 
 	io->phase(io->ctx, "P2 rvbar");
 	/* S2: RVBAR skip-or-fold (bit0 set = lawful skip branch; no
@@ -618,9 +519,7 @@ ane_t6021_boot_run(const struct ane_t6021_boot_io *io,
 	rvbar = io->rd64(io->ctx, ANE_T6021_BOOT_REG_RVBAR);
 	if (!ane_t6021_rvbar_latched(rvbar))
 		io->wr64(io->ctx, ANE_T6021_BOOT_REG_RVBAR,
-			 ane_t6021_rvbar_compose(cfg->fw_dva));
-	if (cfg->stop_after == 3)
-		return -ECANCELED;	/* entry decision recorded, no RUN */
+			 ane_t6021_rvbar_compose(fw_dva));
 
 	io->phase(io->ctx, "P3 cpu-release");
 	/* S3: CPU release — both paths, strictly 0 then 0x10. */
@@ -628,37 +527,19 @@ ane_t6021_boot_run(const struct ane_t6021_boot_io *io,
 	io->phase(io->ctx, "P3b cpu-release RUN=0x10");
 	io->wr32(io->ctx, ANE_T6021_BOOT_REG_CPUCTRL,
 		 ANE_T6021_CPU_RUN_RELEASE);
-	*cpu_started = 1;
 
 	io->phase(io->ctx, "P4 pollA-READY");
-	/* S4: poll A — FRESH READY (the pulse made it unambiguous).
-	 * RTBuddy mode (SCRATCH6=0; the firmware runs in RTBuddy mode
-	 * when SCRATCH6 == 0): the fw does not publish BOOT_ACK to SCRATCH7
-	 * and no legacy publication follows — aliveness is gated by the
-	 * RTKit HELLO after boot_run returns.
-	 * A missing READY is recorded, not fatal, and
-	 * *fw_alive stays 0 — never fabricated.
-	 */
+	/* S4: poll A — FRESH READY (the pulse made it unambiguous). */
 	for (i = 0; i < ANE_T6021_BOOT_TABLE_POLLS; i++) {
 		v = io->rd32(io->ctx, ANE_T6021_BOOT_REG_SCRATCH7);
 		if (v == ANE_T6021_BOOT_ACK)
 			break;
 		io->poll_wait(io->ctx);
 	}
-	if (v == ANE_T6021_BOOT_ACK) {
-		*fw_alive = 1;
-		io->phase(io->ctx, "P4 pollA READY observed");
-	} else if (cfg->rtb_mode) {
-		io->phase(io->ctx,
-			  "P4 pollA no READY (RTBuddy: HELLO-gated)");
-		return 0;	/* RTBuddy: no legacy publish/wake */
-	} else {
+	if (v != ANE_T6021_BOOT_ACK)
 		return -ETIMEDOUT;
-	}
-	if (cfg->stop_after == 4)
-		return -ECANCELED;	/* fw alive, publish/wake withheld */
-	if (cfg->rtb_mode)
-		return 0;	/* RTBuddy: no legacy publish/wake */
+	*fw_alive = 1;
+	io->phase(io->ctx, "P4 pollA READY observed");
 
 	io->phase(io->ctx, "P5 prepare+publish");
 	/* S5-S6: prepare (alloc/fill; kernel backend owns DMA), then the

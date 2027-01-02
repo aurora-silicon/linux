@@ -30,7 +30,6 @@
 #include "ane_t6021_lifetime.h"
 #include "ane_t6021_pm.h"
 
-struct apple_rtkit;
 struct device_node;
 struct dev_pm_ops;
 struct drm_driver;
@@ -159,9 +158,7 @@ struct ane_rtclient {
 	u32 retired_allocated;
 	size_t retired_bytes;
 	const struct ane_t602x_soc *soc;
-	struct apple_rtkit *rtk;
 	struct reset_control *cpu_rst;
-	struct delayed_work poll_work;
 	struct ane_t6021_pm sleep_pm;
 	struct ane_rtclient_restart *sleep_restart;
 	/* A system resume left the firmware restart to sleep_work. */
@@ -170,7 +167,7 @@ struct ane_rtclient {
 	bool sleep_cycle;
 	struct work_struct sleep_work;
 
-	/* fw_start=1 view over the shared boot/fwload helpers. */
+	/* View over the shared boot/fwload helpers. */
 	struct ane_t6021 *fw;
 
 	/* A CPU we released is (or may be) running: state HELD — surfaces,
@@ -178,8 +175,6 @@ struct ane_rtclient {
 	 * (wedged-pin rule).
 	 */
 	bool held;
-
-	bool boot_done;
 
 	/* ChMan descriptor table validated against the 'IPC ' surface. */
 	bool chman_ok;
@@ -256,11 +251,6 @@ static inline struct ane_t6021_drm *to_ane_t6021_drm(struct drm_device *drm)
 /* Shared synchronization and state (ane_t6021_rtclient_main.c) */
 extern struct mutex ane_t6021_fw_lock;
 extern atomic_t ane_t6021_quarantined;
-extern int ane_t6021_fw_start_table_mode;
-extern bool ane_t6021_fw_start_rtb_mode;
-extern bool ane_t6021_scratch3_ack;
-extern bool ane_t6021_legacy_only;
-extern bool ane_t6021_legacy_query;
 
 const struct ane_fw_platform *
 ane_rtclient_platform(struct device_node *np, const struct ane_t602x_soc *soc);
