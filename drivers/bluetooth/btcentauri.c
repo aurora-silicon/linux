@@ -1006,6 +1006,15 @@ static unsigned int cen_next_poll_delay_ms(struct cen_bt *bt, bool active,
 	return cen_poll_delay_ms(bt->idle_polls, max_ms);
 }
 
+/*
+ * A state word of the firmware. All ones, without a read, behind a port that its host has given
+ * up: a read may hang there.
+ */
+static u32 cen_state(struct cen_bt *bt, unsigned int offset)
+{
+	return pci_dev_is_disconnected(bt->pdev) ? U32_MAX : readl(bt->bar + offset);
+}
+
 static void cen_queue_fault_locked(struct cen_bt *bt)
 {
 	bt->running = false;
@@ -1279,8 +1288,7 @@ static int cen_transport_sleep_locked(struct cen_bt *bt)
 	int ret;
 
 	lockdep_assert_held(&bt->lock);
-	if (!bt->ipc_requested || readl(bt->bar + 0x18) != 2 ||
-	    readl(bt->bar) != 2)
+	if (!bt->ipc_requested || cen_state(bt, 0x18) != 2 || cen_state(bt, 0) != 2)
 		return 0;
 	if (bt->transport_sleep_sent && cen_sleep_status(bt) == 3)
 		return 0;
@@ -1310,7 +1318,7 @@ static int cen_hci_open(struct hci_dev *hdev)
 	int ret;
 
 	mutex_lock(&bt->lock);
-	if (bt->removing || bt->faulted) {
+	if (bt->removing || bt->faulted || pci_dev_is_disconnected(bt->pdev)) {
 		mutex_unlock(&bt->lock);
 		return -ENETDOWN;
 	}
@@ -1382,8 +1390,8 @@ static void cen_hci_reset(struct hci_dev *hdev)
 	bt->hrb_sync_pending_orig = 0;
 	paused = READ_ONCE(bt->transport_paused);
 	if (!paused && bt->bar && bt->arena) {
-		exec = readl(bt->bar + 0x18);
-		ipc = readl(bt->bar);
+		exec = cen_state(bt, 0x18);
+		ipc = cen_state(bt, 0);
 		bt_dev_err(hdev,
 			   "HCI command timeout (exec=%u ipc=%u running=%u tx=%u/%u rx=%u/%u)",
 			   exec, ipc, bt->running, bt->tx_head, cen_tail(bt, 1),
@@ -1700,7 +1708,7 @@ static int cen_status_show(struct seq_file *s, void *unused)
 
 	mutex_lock(&bt->lock);
 	seq_printf(s, "exec=%u ipc=%u running=%u tx_head=%u tx_consumed=%u rx_head=%u rx_consumed=%u queued=%u\n",
-		   readl(bt->bar + 0x18), readl(bt->bar), bt->running,
+		   cen_state(bt, 0x18), cen_state(bt, 0), bt->running,
 		   bt->tx_head, cen_tail(bt, 1), bt->rx_head, cen_tail(bt, 7),
 		   skb_queue_len(&bt->txq));
 	seq_printf(s, "peripheral_exec=%u peripheral_ipc=%u sleep_status=%u transport_paused=%u transport_sleep_sent=%u\n",
@@ -1754,6 +1762,10 @@ static int cen_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	struct hci_dev *hdev;
 	int ret;
 	struct pci_host_bridge *bridge = pci_find_host_bridge(pdev->bus);
+
+	/* Loaded again behind a port that its host has given up: nothing may read the chip. */
+	if (pci_dev_is_disconnected(pdev))
+		return -ENODEV;
 
 	/*
 	 * The T6050 transport (btcentauri_t6050.c) owns every N1 function behind
@@ -1913,7 +1925,7 @@ static int cen_suspend(struct device *dev)
 			!pci_read_config_word(pdev, cap + PCI_MSI_DATA_64, &bt->sleep_msi.data);
 	}
 	dev_dbg(dev, "Beta suspend exec=%x ipc=%x fallback MSI saved=%d\n",
-		readl(bt->bar + 0x18), readl(bt->bar), bt->sleep_msi.saved);
+		cen_state(bt, 0x18), cen_state(bt, 0), bt->sleep_msi.saved);
 	bt->deep_d3 = false;
 	if (pm_suspend_via_firmware()) {
 		u32 id = 0;

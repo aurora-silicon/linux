@@ -9415,10 +9415,13 @@ static void apple_pcie_neo_save_functions(struct apple_pcie *pcie);
 static bool apple_pcie_s2r_reinit(struct apple_pcie *pcie);
 static void apple_pcie_hib_save(struct apple_pcie *pcie);
 static void apple_pcie_hib_arm_commit_pwren(struct apple_pcie *pcie);
-static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie);
+static int apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie);
 static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *what,
 					 bool defer_bringup);
 static void apple_pcie_hib_ports_up_noirq(struct apple_pcie *pcie);
+static bool apple_pcie_left_stopped(struct apple_pcie *pcie);
+static void apple_pcie_hib_give_up(struct apple_pcie *pcie);
+static void apple_pcie_hib_enable_irqs(struct apple_pcie *pcie);
 /*
  * The J716c radio drivers save PCI state without entering D3. The PCI core
  * keeps the root port in D0 as well. Its host and DART have no switchable
@@ -10822,9 +10825,17 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 		bool s2r_reinit = apple_pcie_s2r_reinit(pcie) && pm_suspend_via_firmware();
 
 		if (s2r_reinit) {
+			int ret;
+
 			apple_pcie_hib_save(pcie);
 			apple_pcie_hib_arm_commit_pwren(pcie);
-			apple_pcie_hib_arm_commit_quiesce(pcie);
+			ret = apple_pcie_hib_arm_commit_quiesce(pcie);
+			if (ret) {
+				/* No resume_noirq follows for a host that refuses here. */
+				pcie->hib_saved = false;
+				apple_pcie_hib_enable_irqs(pcie);
+				return ret;
+			}
 		}
 		/*
 		 * Keep the host's power domains on across genpd noirq suspend
@@ -11447,7 +11458,9 @@ static int apple_pcie_resume_noirq(struct device *dev)
 	}
 	if (!pcie->hw->tunneled) {
 		if (pcie->hib_saved) {
-			if (pm_resume_via_firmware()) {
+			if (pm_resume_via_firmware() && apple_pcie_left_stopped(pcie)) {
+				apple_pcie_hib_give_up(pcie);
+			} else if (pm_resume_via_firmware()) {
 				apple_pcie_hib_restore_noirq(pcie, "S2R",
 							     !pcie->hw->s2r_noirq);
 				if (pcie->hw->s2r_noirq)
@@ -12834,6 +12847,16 @@ static bool apple_pcie_s2r_reinit(struct apple_pcie *pcie)
 }
 
 /*
+ * T8152: the commit also stops the PHY that all ports share. A wake that finds it still behind
+ * its closed power gate leaves the block so, and nothing there may be read, the ports' and
+ * lanes' registers included.
+ */
+static bool apple_pcie_left_stopped(struct apple_pcie *pcie)
+{
+	return pcie->hw->pipe_rst && apple_sleep_pcie_left_stopped();
+}
+
+/*
  * T8103/T600x/T8112 start the root complex via CORE_RC_PHYIF_CTL and leave
  * CORE_RC_CTL zero while CORE_RC_STAT_READY stays asserted; newer complexes
  * set CORE_RC_CTL_RUN and assert CORE_RC_STAT_READY. A stopped complex clears
@@ -12843,6 +12866,8 @@ static bool apple_pcie_rc_running(struct apple_pcie *pcie)
 {
 	u32 ctl, stat;
 
+	if (apple_pcie_left_stopped(pcie))
+		return false;
 	if (!pcie->base)
 		return true;
 	ctl = readl(pcie->base + CORE_RC_CTL);
@@ -12852,12 +12877,17 @@ static bool apple_pcie_rc_running(struct apple_pcie *pcie)
 	return (ctl & CORE_RC_CTL_RUN) || (stat & CORE_RC_STAT_READY);
 }
 
+/*
+ * The port is lost until a restart. It can keep its clock until the next deep sleep, but nothing
+ * starts it after that one. So from here on it counts as a port without a clock.
+ */
 static void apple_pcie_hib_disconnect_port(struct apple_pcie *pcie,
 					   struct apple_pcie_port *port)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
 	struct pci_dev *rp;
 
+	port->sleep_clock_failed = true;
 	if (!bridge || !bridge->bus)
 		return;
 	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
@@ -12986,20 +13016,28 @@ static void apple_pcie_hib_arm_commit_pwren(struct apple_pcie *pcie)
  * reinit hosts whose DT declares the axi2af window. Performs no hardware
  * writes in suspend_noirq so refused sleeps and pm_test=platform leave the
  * root ports intact.
+ *
+ * On T8152 the shared PHY and its PLLs stop after the ports, so a port that is
+ * clocked but has no link is armed too. A port that can't be armed refuses the
+ * sleep there: the PHY can't stop under it, and the SoC doesn't go down with
+ * the other ports stopped and the PHY running.
  */
-static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie)
+static int apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie)
 {
+	bool every_port = pcie->hw->pipe_rst && apple_pcie_rc_running(pcie);
 	struct apple_pcie_port *port;
 
 	if (!pcie->hw->port_pme_turn_off)
-		return;
+		return 0;
 	if (!pcie->hw->pipe_rst && (!pcie->axi2af || !pcie->hw->port_refclk))
-		return;
+		return 0;
 
 	list_for_each_entry(port, &pcie->ports, entry) {
 		struct apple_sleep_pcie_port_quiesce desc = {
 			.port = port->base,
 			.phy = port->phy,
+			.dbi = pcie->cfg->win +
+			       PCIE_ECAM_OFFSET(0, PCI_DEVFN(port->idx, 0), 0),
 			.axi2af = pcie->axi2af,
 			.port_idx = port->idx,
 			.pme_turn_off = pcie->hw->port_pme_turn_off,
@@ -13010,8 +13048,9 @@ static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie)
 			.pipe_rst = pcie->hw->pipe_rst,
 		};
 		struct device_node *perst_np = NULL;
+		int ret = 0;
 
-		if (!port->hib_link_up || !port->base || !port->phy)
+		if (!(port->hib_link_up || every_port))
 			continue;
 		if (pcie->hw->pipe_rst && port->np) {
 			struct of_phandle_args reset_args;
@@ -13024,26 +13063,24 @@ static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie)
 					desc.perst_active_low =
 						!!(reset_args.args[1] & GPIO_ACTIVE_LOW);
 					perst_np = reset_args.np;
-					apple_sleep_pcie_wake_perst_arm(perst_np,
-									desc.perst_pin,
-									desc.perst_active_low);
 				} else {
 					of_node_put(reset_args.np);
 				}
 			}
 		}
-		/*
-		 * T8152 ports with an SMC warm-reset sequence (N1 radio) hang
-		 * sleep commit if driven through L2/PERST#/PIPE_RST quiesce;
-		 * only hold their PERST# on wake via apple_sleep_pcie_wake_perst_arm().
-		 */
-		if (pcie->hw->pipe_rst && port->hib_warm_reset.count) {
-			of_node_put(perst_np);
-			continue;
-		}
-		apple_sleep_pcie_port_quiesce_arm(perst_np, &desc);
+		if (perst_np)
+			ret = apple_sleep_pcie_wake_perst_arm(perst_np, desc.perst_pin,
+							      desc.perst_active_low);
+		if (!ret)
+			ret = apple_sleep_pcie_port_quiesce_arm(perst_np, &desc);
 		of_node_put(perst_np);
+		if (ret && pcie->hw->pipe_rst) {
+			dev_err(pcie->dev, "S2R: %pOF can't be stopped for a deep sleep: %d\n",
+				port->np, ret);
+			return ret;
+		}
 	}
+	return 0;
 }
 
 static void apple_pcie_hib_free_fns(struct apple_pcie *pcie)
@@ -13096,6 +13133,23 @@ static int apple_pcie_hib_keep_fn(struct pci_dev *pdev, void *data)
 warn:
 	pci_warn(pdev, "S2R: out of memory retaining saved PCI configuration\n");
 	return 0;
+}
+
+/*
+ * After a wake with the block left stopped: no port comes back, and none has a clock. They are
+ * marked before the PCI core resumes the functions, so that it leaves them alone.
+ */
+static void apple_pcie_hib_give_up(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+
+	dev_err(pcie->dev, "S2R: the PCIe block kept its power and is still stopped, its functions stay unreachable until a restart\n");
+	list_for_each_entry(port, &pcie->ports, entry) {
+		port->hib_link_up = false;
+		WRITE_ONCE(port->hib_config_blocked, true);
+		apple_pcie_hib_disconnect_port(pcie, port);
+	}
+	pcie->hib_saved = false;
 }
 
 /* Before the PCI core restores the functions; nothing is written to a port in this phase. */
@@ -13763,14 +13817,13 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 		return 0;
 	}
 	list_for_each_entry(port, &pcie->ports, entry) {
+		/* Given up on, in this resume or an earlier one: it may have no clock. */
 		if (port->sleep_clock_failed)
 			continue;
 		if (!port->hib_link_up) {
 			apple_pcie_port_writel(port, ~0, PORT_INTMSK);
 			apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
-			/* Not on a port given up on, in this resume or an earlier one. */
-			if (!READ_ONCE(port->hib_config_blocked))
-				apple_pcie_port_enable_irq(port);
+			apple_pcie_port_enable_irq(port);
 			continue;
 		}
 		if (!port->hib_cold) {

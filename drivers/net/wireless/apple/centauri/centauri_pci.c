@@ -37,7 +37,7 @@ static int centauri_status_show(struct seq_file *s, void *unused)
 	mutex_lock(&c->boot_lock);
 	seq_printf(s, "pci=%s vendor=%04x device=%04x\n",
 		   pci_name(c->pdev), c->pdev->vendor, c->pdev->device);
-	if (c->link_ready)
+	if (c->link_ready && !pci_dev_is_disconnected(c->pdev))
 		seq_printf(s, "bar0_size=%pa exec_stage=%#x\n", &c->size,
 			   readl(c->bar + c->stage_offset));
 	else
@@ -138,7 +138,7 @@ static int centauri_rom_boot(struct centauri *c)
 		return -ENODEV;
 	if (!c->link_ready || c->boot_attempted)
 		return -EBUSY;
-	stage = readl(c->bar + 0x8000);
+	stage = centauri_stage(c);
 	if (stage != 0 && stage != 4 && stage != 1)
 		return -EBUSY;
 	ret = centauri_request_firmware(dev, board, &fw, &fw_name);
@@ -240,6 +240,9 @@ static bool centauri_recover_from_rom(const struct centauri *c, u32 stage)
  * then the boot steps 1-3 as at probe. btcentauri is released first: it drives function 2
  * over the IPC that is freed here.
  *
+ * If the host has given up the port, which it does for good when the port is not back after a
+ * sleep, this only takes Wi-Fi and Bluetooth down.
+ *
  * Not safe against function 0 being removed under the PCI rescan lock (sysfs remove, host
  * unbind, hot unplug) while a restart runs: remove waits for the restart, which waits for the
  * rescan lock. The debugfs boot steps have the same limit.
@@ -247,10 +250,11 @@ static bool centauri_recover_from_rom(const struct centauri *c, u32 stage)
 static int centauri_recover(struct centauri *c)
 {
 	struct device *dev = &c->pdev->dev;
-	u32 stage = readl(c->bar + 0x8000);
+	u32 stage = centauri_stage(c);
 	bool from_rom = centauri_recover_from_rom(c, stage);
 	struct pci_dev *beta;
 	int ret, reset_ret, i;
+	bool freed;
 
 	if (!c->warm_reset)
 		return -EOPNOTSUPP;
@@ -264,8 +268,14 @@ static int centauri_recover(struct centauri *c)
 	pci_dev_put(beta);
 	/* Old Beta instance is now unbound; drop any stale fault it reported. */
 	WRITE_ONCE(c->beta_fault, false);
+	freed = centauri_free_boot(c);
+	if (pci_dev_is_disconnected(c->pdev)) {
+		/* Nothing brings the link back, so there is no other try. */
+		c->link_ready = false;
+		return -ENODEV;
+	}
 	/* Nothing is reset while the firmware's buffers are still its own. */
-	if (!centauri_free_boot(c))
+	if (!freed)
 		return -EBUSY;
 	/*
 	 * Take the link out of ASPM L1/L1SS before removing sibling functions
@@ -690,7 +700,7 @@ static int centauri_boot_step(struct centauri *c, u32 value)
 			c->restart_failed = false;
 			memset(c->recover_at, 0, sizeof(c->recover_at));
 		}
-	} else if (!c->firmware || !c->link_ready || readl(c->bar + 0x8000) != 4) {
+	} else if (!c->firmware || !c->link_ready || centauri_stage(c) != 4) {
 		ret = -EBUSY;
 	} else {
 		c->link_ready = false;
@@ -776,7 +786,7 @@ static void centauri_boot_worker(struct work_struct *work)
 	if (READ_ONCE(c->removing))
 		goto out;
 	dev = &c->pdev->dev;
-	stage = readl(c->bar + 0x8000);
+	stage = centauri_stage(c);
 	if (centauri_stage_needs_warm_reset(stage)) {
 		if (!c->warm_reset) {
 			dev_err(dev, "autoboot: firmware already at stage %#x and warm reset unavailable\n",
@@ -868,6 +878,10 @@ static int centauri_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	void *page;
 	int ret;
 	struct pci_host_bridge *bridge = pci_find_host_bridge(pdev->bus);
+
+	/* Loaded again behind a port that its host has given up: nothing may read the chip. */
+	if (pci_dev_is_disconnected(pdev))
+		return -ENODEV;
 
 	/* The T6050 transport owns every function behind an adopted host. */
 	if (bridge && bridge->dev.parent &&

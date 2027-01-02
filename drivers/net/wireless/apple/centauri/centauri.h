@@ -111,6 +111,15 @@ struct centauri {
 	u32 saved_memswap[3];
 };
 
+/*
+ * The execution stage. All ones, without a read, behind a port that its host has given up: a
+ * read may hang there.
+ */
+static inline u32 centauri_stage(struct centauri *c)
+{
+	return pci_dev_is_disconnected(c->pdev) ? U32_MAX : readl(c->bar + 0x8000);
+}
+
 extern const struct centauri_board centauri_boards[];	/* ends with an empty entry */
 
 const struct centauri_board *centauri_board_lookup(void);

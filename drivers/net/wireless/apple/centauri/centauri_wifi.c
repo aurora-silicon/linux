@@ -352,6 +352,15 @@ static void completions(struct centauri_wifi *wifi)
 	dma_wmb();
 }
 
+/*
+ * Alpha's execution stage for the debugfs files, which don't ask for transport_paused. Like
+ * centauri_stage(), all ones without a read behind a port that its host has given up.
+ */
+static u32 alpha_stage(struct centauri_wifi *wifi)
+{
+	return pci_dev_is_disconnected(wifi->control->pdev) ? U32_MAX : readl(wifi->a.bar + 8);
+}
+
 static int alpha_message(struct centauri_wifi *wifi, const void *message, size_t size)
 {
 	u16 head = wifi->main_head % 16;
@@ -4843,7 +4852,7 @@ static ssize_t fwlog_start_write(struct file *file, const char __user *input,
 report:
 	dev_info(&wifi->control->pdev->dev,
 		 "Wi-Fi DRAM logger: rc=%d initialized=%u stage=%u\n",
-		 ret, wifi->fwlog_ready, readl(wifi->a.bar + 8));
+		 ret, wifi->fwlog_ready, alpha_stage(wifi));
 out:
 	mutex_unlock(&wifi->fwlog_lock);
 	mutex_unlock(&wifi->lock);
@@ -5025,7 +5034,7 @@ static int data_probe_locked(struct centauri_wifi *wifi, unsigned int id, bool i
 	} else {
 		return -EINVAL;
 	}
-	if (readl(wifi->a.bar + 8) != 2) {
+	if (alpha_stage(wifi) != 2) {
 		ret = -EIO;
 		return ret;
 	}
@@ -5141,7 +5150,7 @@ static ssize_t data_status_read(struct file *file, char __user *output,
 	dma_rmb();
 	length = scnprintf(status, size,
 			   "stage=%u tx_cr=%u tx_tr=%u/%u rx_cr=%u rx_tr=%u/%u received=%u reposted=%u bad=%u samples=%u normal_tx_tr=%u/%u submitted=%u completed=%u failed=%u queued=%u coalesced=%u tx_bad=%u\n",
-			   readl(wifi->a.bar + 8), index_read(wifi, 0, 192),
+			   alpha_stage(wifi), index_read(wifi, 0, 192),
 			   index_read(wifi, 1, 24), index_read(wifi, 3, 24),
 			   index_read(wifi, 0, 207), index_read(wifi, 1, 12),
 			   index_read(wifi, 3, 12), wifi->data_rx_received,
@@ -5385,7 +5394,7 @@ static ssize_t host_wakeup_write(struct file *file, const char __user *input,
 	}
 	ret = command(wifi, 6, payload, sizeof(payload));
 	dev_info(&wifi->control->pdev->dev, "host wakeup state=0 rc=%d status=%u stage=%u\n",
-		 ret, wifi->reply_status, readl(wifi->a.bar + 8));
+		 ret, wifi->reply_status, alpha_stage(wifi));
 out:
 	mutex_unlock(&wifi->lock);
 	return ret ?: count;
@@ -6532,6 +6541,7 @@ void centauri_wifi_unregister(struct centauri *c)
 	struct centauri_wifi *wifi = c->wifi;
 	struct centauri_awdl *awdl;
 
+	KUNIT_STATIC_STUB_REDIRECT(centauri_wifi_unregister, c);
 	if (!wifi)
 		return;
 	WRITE_ONCE(wifi->stopping, true);

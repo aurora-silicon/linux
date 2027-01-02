@@ -141,11 +141,13 @@ struct apple_sleep_pcie_pwren {
  * A conventional reinit PCIe root port to quiesce past the deep-sleep commit
  * boundary (PME_Turn_Off -> L2, axi2af guard, PERST#, REFCLK/PHY/APPCLK off)
  * before the PCIe power domains lower. Refused sleeps and pm_test=platform
- * leave the port untouched.
+ * leave the port untouched. @dbi is the root port's configuration space, for
+ * the ports whose stop follows the link's state (@pipe_rst).
  */
 struct apple_sleep_pcie_port_quiesce {
 	void __iomem *port;
 	void __iomem *phy;
+	void __iomem *dbi;
 	void __iomem *axi2af;
 	unsigned int port_idx;
 	u32 pme_turn_off;
@@ -538,6 +540,11 @@ int apple_sleep_pcie_port_quiesce_arm(struct device_node *perst_np,
 				      const struct apple_sleep_pcie_port_quiesce *desc);
 int apple_sleep_pcie_wake_perst_arm(struct device_node *perst_np,
 				    int pin, bool active_low);
+/*
+ * T8152: the last wake found the PCIe block that all ports share still stopped by the commit,
+ * and left it so. Nothing of the block, its ports and their lanes may be read then.
+ */
+bool apple_sleep_pcie_left_stopped(void);
 #else
 static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) { return NULL; }
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }
@@ -993,6 +1000,11 @@ apple_sleep_pcie_wake_perst_arm(struct device_node *perst_np,
 				int pin, bool active_low)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline bool apple_sleep_pcie_left_stopped(void)
+{
+	return false;
 }
 #endif
 

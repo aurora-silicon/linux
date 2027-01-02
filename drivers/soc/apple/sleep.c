@@ -1266,6 +1266,9 @@ struct apple_sleep {
 	unsigned int pcie_quiesce_l2_ok;
 	unsigned int pcie_quiesce_l2_timeout;
 	u32 pcie_quiesce_l2_timeout_mask;
+	/* The first wait of a port's whole stop that timed out, and the port */
+	const char *pcie_quiesce_step;
+	unsigned int pcie_quiesce_step_port;
 	/* The radio port's PERST# among them, or -1 */
 	int radio_perst;
 	bool radio_perst_low;
@@ -1943,6 +1946,7 @@ static void apple_sleep_pcie_port_quiesce_clear(struct apple_sleep *s)
 	s->pcie_quiesce_l2_ok = 0;
 	s->pcie_quiesce_l2_timeout = 0;
 	s->pcie_quiesce_l2_timeout_mask = 0;
+	s->pcie_quiesce_step = NULL;
 	spin_unlock_irqrestore(&apple_sleep_pcie_pwren_lock, flags);
 }
 
@@ -1959,6 +1963,9 @@ static void apple_sleep_pcie_port_quiesce_report(struct apple_sleep *s)
 	else if (s->pcie_quiesce_l2_ok)
 		dev_info(s->dev, "PCIe quiesce: L2 reached on %u port(s)\n",
 			 s->pcie_quiesce_l2_ok);
+	if (s->pcie_quiesce_step)
+		dev_info(s->dev, "PCIe quiesce: port %u: %s timed out\n",
+			 s->pcie_quiesce_step_port, s->pcie_quiesce_step);
 }
 
 int apple_sleep_pcie_port_quiesce_arm(struct device_node *perst_np,
@@ -1970,7 +1977,7 @@ int apple_sleep_pcie_port_quiesce_arm(struct device_node *perst_np,
 	int ret = 0;
 
 	if (!s || !desc || !desc->port || !desc->phy || !desc->pme_turn_off ||
-	    (!desc->port_refclk && !desc->pipe_rst) || !desc->port_perst)
+	    (!desc->port_refclk && (!desc->pipe_rst || !desc->dbi)) || !desc->port_perst)
 		return -EINVAL;
 	if (desc->perst_pin >= 0 &&
 	    (!s->pins || !s->pins_np || !perst_np || perst_np != s->pins_np ||
@@ -2086,6 +2093,8 @@ EXPORT_SYMBOL_GPL(apple_sleep_pcie_pwren_arm);
 #define SLEEP_PCIE_PHY_LANE_CTL_CFGACC	BIT(15)
 
 static bool sleep_ps_on(struct apple_sleep *s, u32 offset);
+static int sleep_gen4_port_disable(void __iomem *port, u32 port_perst, void __iomem *lane,
+				   void __iomem *dbi, bool phy_status, const char **first);
 
 /*
  * Quiesce armed conventional reinit PCIe root ports past the commit boundary
@@ -2160,13 +2169,21 @@ static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
 		}
 
 		if (!q->port_refclk) {
-			/* T8152: L2 + PERST# + PIPE reset; keep lane clocks up for PMGR2 sleep. */
-			writel(readl(q->port + APCIE_PORT_PERST_GUARD) | BIT(8),
-			       q->port + APCIE_PORT_PERST_GUARD);
-			writel(q->pipe_rst ? BIT(16) : 0, q->port + q->port_perst);
-			writel(readl(q->port + APCIE_PORT_PERST_GUARD) & ~BIT(8),
-			       q->port + APCIE_PORT_PERST_GUARD);
-			writel(~0U, q->port + APCIE_PORT_INTSTAT);
+			const char *step = NULL;
+
+			/*
+			 * T8152: the whole stop, for the radio's port too, before the shared PHY
+			 * and its PLLs stop (t8152_apcie_stop()). With that port stopped and
+			 * those left on, the SoC doesn't go down. Left running, the port comes
+			 * back from the power loss in a random state, and the PHY's start can
+			 * put a write into it that keeps the next sleep from going down.
+			 */
+			sleep_gen4_port_disable(q->port, q->port_perst, q->phy, q->dbi, false,
+						&step);
+			if (step && !s->pcie_quiesce_step) {
+				s->pcie_quiesce_step = step;
+				s->pcie_quiesce_step_port = q->port_idx;
+			}
 			continue;
 		}
 
@@ -6597,37 +6614,90 @@ static int apple_sleep_radio_train(struct apple_sleep *s)
 #define RADIO_CFG_LTSSM		GENMASK(5, 0)
 #define RADIO_CFG_LTSSM_L1_IDLE	0x14
 
-/* One of disablePortHardware's waits: macOS logs a timeout and goes on, and so does this. */
-static int sleep_radio_poll(struct apple_sleep *s, const char *step, void __iomem *reg,
-			    u32 mask, u32 want, unsigned int us)
+/* One of the port stop's waits. A timeout is noted, and the stop goes on. */
+static int sleep_port_poll(const char **first, const char *step, void __iomem *reg,
+			   u32 mask, u32 want, unsigned int us)
 {
 	u32 val;
 	int ret = readl_poll_timeout_atomic(reg, val, (val & mask) == want, 1, us);
 
-	if (ret && !s->radio_stop_step)
-		s->radio_stop_step = step;
+	if (ret && !*first)
+		*first = step;
 	return ret;
 }
 
 /*
+ * A port's stop once its link has been asked into L2, on T8142 and T8152, in this order (the
+ * limits in brackets): PORT_STS's link reset flag (10 ms), the outstanding transactions
+ * drained (10 ms), the PERST# guard bit, the link out of L1 (errata #55), PHY_STATUS_ALL0
+ * (5 ms, @phy_status: T8152's stop has no such wait), the lane's PIPE reset status (10 ms),
+ * the port's PERST# handshake with LANE_UCTRL_IDLE_ACK (2 ms), PERST# asserted in the port,
+ * the lane's reference clocks off, the interrupts cleared, the application clock off and the
+ * port's ready flag gone. A wait that times out is only noted (@first: the first one), and the
+ * rest still runs. @dbi is the root port's configuration space.
+ */
+static int sleep_gen4_port_disable(void __iomem *port, u32 port_perst, void __iomem *lane,
+				   void __iomem *dbi, bool phy_status, const char **first)
+{
+	void __iomem *perst = port + port_perst;
+	u32 val;
+	int ret = 0, err;
+
+	ret |= sleep_port_poll(first, "PORT_STS link reset", port + RADIO_PORT_STATUS,
+			       RADIO_PORT_STATUS_RESET, RADIO_PORT_STATUS_RESET, 10000);
+	err = readl_poll_timeout_atomic(port + RADIO_PORT_OUTS_TRANS, val,
+					!(val & GENMASK(8, 0)) || !(val & GENMASK(23, 16)),
+					1, 10000);
+	if (err && !*first)
+		*first = "OUTS_TRANS_STS";
+	ret |= err;
+	writel(readl(port + RADIO_PORT_PERST_GUARD) | BIT(8), port + RADIO_PORT_PERST_GUARD);
+
+	err = read_poll_timeout_atomic(readl, val,
+				       FIELD_GET(RADIO_CFG_LTSSM, val) != RADIO_CFG_LTSSM_L1_IDLE,
+				       5, 5000, false, dbi + RADIO_CFG_DEBUG0);
+	if (err && !*first)
+		*first = "LTSSM stuck in L1 idle";
+	ret |= err;
+	if (phy_status)
+		ret |= sleep_port_poll(first, "PHY_STATUS_ALL0", port + RADIO_PORT_LINKSTS,
+				       RADIO_PORT_LINKSTS_PHY_ALL0, RADIO_PORT_LINKSTS_PHY_ALL0,
+				       5000);
+	ret |= sleep_port_poll(first, "LANE_PIPE_RESET_STATUS", port + RADIO_PORT_PIPE_STS, BIT(0),
+			       BIT(0), 10000);
+	writel(readl(perst) | BIT(24), perst);
+	ret |= sleep_port_poll(first, "LANE_UCTRL_IDLE_ACK", port + RADIO_PORT_PIPE_STS, BIT(16),
+			       BIT(16), 2000);
+	writel(readl(perst) | BIT(16), perst);
+	udelay(1);
+	writel(readl(perst) & ~BIT(0), perst);
+	udelay(1);
+	writel(readl(perst) & ~BIT(24), perst);
+	writel(readl(port + RADIO_PORT_PERST_GUARD) & ~BIT(8), port + RADIO_PORT_PERST_GUARD);
+
+	writel(readl(lane) & ~RADIO_LANE_CGEN, lane);
+	writel(readl(lane) & ~RADIO_LANE_EN1, lane);
+	writel(readl(lane) & ~RADIO_LANE_EN0, lane);
+	writel(readl(lane) | RADIO_LANE_HOLD, lane);
+	writel(readl(lane) & ~RADIO_LANE_REQ0, lane);
+	writel(readl(lane) & ~RADIO_LANE_REQ1, lane);
+
+	writel(~0, port + RADIO_PORT_INTSTAT);
+	writel(readl(port + RADIO_PORT_APPCLK) & ~BIT(0), port + RADIO_PORT_APPCLK);
+	ret |= sleep_port_poll(first, "port stop", port + RADIO_PORT_STATUS, BIT(0), 0, 250000);
+	return ret ? -ETIMEDOUT : 0;
+}
+
+/*
  * The reverse of apple_sleep_radio_train(), just before the shared block's PHY stops and its
- * power goes, in disablePortHardware's order (27.2.1 AppleT8142PCIe; its timeouts in
- * brackets): PORT_STS's link reset flag (10 ms), the outstanding transactions drained
- * (10 ms), the PERST# guard bit, the link out of L1 (errata #55), PHY_STATUS_ALL0 (5 ms),
- * the lane's PIPE reset status (10 ms), the port's PERST# handshake with LANE_UCTRL_IDLE_ACK
- * (2 ms), PERST# asserted in the port, the lane's reference clocks off, the interrupts
- * cleared, the application clock off and the port's ready flag gone. Like macOS, a wait
- * that times out is only noted, and the rest still runs. Then PERST# on the pin, as macOS
- * holds the Neo's radio across a sleep (T8140, measured): in reset, its power and firmware
- * kept, until the wake's train releases it. Before this the N1 saw its link vanish with
- * PERST# released. Derived from the binary, never run.
+ * power goes: the link into L2, then the port's stop. Then PERST# on the pin: the radio stays
+ * in reset across the sleep, its power and firmware kept, until the wake's train releases it.
+ * Before this the N1 saw its link vanish with PERST# released.
  */
 static int sleep_radio_port_stop(struct apple_sleep *s)
 {
-	void __iomem *port = s->radio_port, *lane = s->radio_lane, *cfg = s->radio_cfg;
-	void __iomem *perst = port + RADIO_PORT_PERST;
-	u32 val;
-	int ret = 0, err;
+	void __iomem *port = s->radio_port;
+	int ret = 0;
 
 	s->radio_appclk_cg = false;
 	s->radio_lane_cgen = false;
@@ -6651,56 +6721,17 @@ static int sleep_radio_port_stop(struct apple_sleep *s)
 		       port + RADIO_PORT_APPCLK);
 		writel(RADIO_PORT_PME_SEND | RADIO_PORT_PME_BIT4,
 		       port + RADIO_PORT_PME_TURN_OFF);
-		ret |= sleep_radio_poll(s, "PME_Turn_Off send",
-					port + RADIO_PORT_PME_TURN_OFF,
-					RADIO_PORT_PME_SEND, 0, 25000);
-		ret |= sleep_radio_poll(s, "PME_Turn_Off L2",
-					port + RADIO_PORT_LINKSTS,
-					RADIO_PORT_LINKSTS_L2,
-					RADIO_PORT_LINKSTS_L2, 25000);
+		ret |= sleep_port_poll(&s->radio_stop_step, "PME_Turn_Off send",
+				       port + RADIO_PORT_PME_TURN_OFF,
+				       RADIO_PORT_PME_SEND, 0, 25000);
+		ret |= sleep_port_poll(&s->radio_stop_step, "PME_Turn_Off L2",
+				       port + RADIO_PORT_LINKSTS,
+				       RADIO_PORT_LINKSTS_L2,
+				       RADIO_PORT_LINKSTS_L2, 25000);
 	}
 
-	ret |= sleep_radio_poll(s, "PORT_STS link reset", port + RADIO_PORT_STATUS,
-				RADIO_PORT_STATUS_RESET, RADIO_PORT_STATUS_RESET, 10000);
-	err = readl_poll_timeout_atomic(port + RADIO_PORT_OUTS_TRANS, val,
-					!(val & GENMASK(8, 0)) || !(val & GENMASK(23, 16)),
-					1, 10000);
-	if (err && !s->radio_stop_step)
-		s->radio_stop_step = "OUTS_TRANS_STS";
-	ret |= err;
-	writel(readl(port + RADIO_PORT_PERST_GUARD) | BIT(8), port + RADIO_PORT_PERST_GUARD);
-
-	err = read_poll_timeout_atomic(readl, val,
-				       FIELD_GET(RADIO_CFG_LTSSM, val) != RADIO_CFG_LTSSM_L1_IDLE,
-				       5, 5000, false, cfg + RADIO_CFG_DEBUG0);
-	if (err && !s->radio_stop_step)
-		s->radio_stop_step = "LTSSM stuck in L1 idle";
-	ret |= err;
-	ret |= sleep_radio_poll(s, "PHY_STATUS_ALL0", port + RADIO_PORT_LINKSTS,
-				RADIO_PORT_LINKSTS_PHY_ALL0, RADIO_PORT_LINKSTS_PHY_ALL0, 5000);
-	ret |= sleep_radio_poll(s, "LANE_PIPE_RESET_STATUS", port + RADIO_PORT_PIPE_STS, BIT(0),
-				BIT(0), 10000);
-	writel(readl(perst) | BIT(24), perst);
-	ret |= sleep_radio_poll(s, "LANE_UCTRL_IDLE_ACK", port + RADIO_PORT_PIPE_STS, BIT(16),
-				BIT(16), 2000);
-	writel(readl(perst) | BIT(16), perst);
-	udelay(1);
-	writel(readl(perst) & ~BIT(0), perst);
-	udelay(1);
-	writel(readl(perst) & ~BIT(24), perst);
-	writel(readl(port + RADIO_PORT_PERST_GUARD) & ~BIT(8), port + RADIO_PORT_PERST_GUARD);
-
-	writel(readl(lane) & ~RADIO_LANE_CGEN, lane);
-	writel(readl(lane) & ~RADIO_LANE_EN1, lane);
-	writel(readl(lane) & ~RADIO_LANE_EN0, lane);
-	writel(readl(lane) | RADIO_LANE_HOLD, lane);
-	writel(readl(lane) & ~RADIO_LANE_REQ0, lane);
-	writel(readl(lane) & ~RADIO_LANE_REQ1, lane);
-
-	writel(~0, port + RADIO_PORT_INTSTAT);
-	writel(readl(port + RADIO_PORT_APPCLK) & ~BIT(0), port + RADIO_PORT_APPCLK);
-	ret |= sleep_radio_poll(s, "port stop", port + RADIO_PORT_STATUS, BIT(0), 0, 250000);
-	ret = ret ? -ETIMEDOUT : 0;
+	ret |= sleep_gen4_port_disable(port, RADIO_PORT_PERST, s->radio_lane, s->radio_cfg, true,
+				       &s->radio_stop_step);
 pin:
 	if (sleep_ps_on(s, s->soc->ps.gpio))
 		sleep_radio_perst(s, true);
