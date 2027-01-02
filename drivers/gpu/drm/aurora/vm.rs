@@ -54,16 +54,18 @@ pub(crate) use self::classic_compute::{
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::classic_compute::{
-    classic_compute_client_ranges, classic_compute_scratch_ranges, classic_scs_render_ranges,
-    pick_classic_compute_scratch, CLASSIC_SCS_UMA_BASE, classic_scs_pool_gva,
-    classic_scs_ranges_with_sizes, classic_scs_ranges_with_ctx, classic_scs_ranges,
-    classic_scs_pte, encode_classic_compute_uma_manager,
+    classic_compute_client_ranges, classic_compute_pte, classic_compute_scratch_ranges,
+    classic_scs_render_ranges, pick_classic_compute_scratch, CLASSIC_SCS_UMA_BASE,
+    classic_scs_pool_gva, classic_scs_ranges_with_sizes, classic_scs_ranges_with_ctx,
+    classic_scs_ranges, classic_scs_pte, encode_classic_compute_uma_manager,
 };
 use self::classic_compute::{
     VmClassicComputeState, VmClassicScs, CLASSIC_SCS_RENDER_RECORDS_GVA, R_AUX_OFF,
 };
 #[cfg(CONFIG_KUNIT = "y")]
-use self::classic_compute::{UMA_SEEDS, CLASSIC_SCS_RENDER_POOL_GVA};
+use self::classic_compute::{
+    UMA_SEEDS, CLASSIC_SCS_RENDER_POOL_GVA, COMPUTE_CTX_STORE_BYTES, COMPUTE_PREEMPT_BYTES,
+};
 pub(crate) use self::classic_render::{
     CLASSIC_RENDER_SLOTS, CLASSIC_RENDER_INITIAL_SLOTS, CLASSIC_TPC_BYTES,
     CLASSIC_TILEMAP_BYTES, PB_HEAP_BLOCK_BYTES, CLASSIC_CT_BYTES, CLASSIC_REINIT_IDLE,
@@ -76,7 +78,7 @@ pub(crate) use self::classic_render::{
     PB_HEAP_TIER1_BLOCKS, PB_HEAP_MAX_BLOCKS, PB_HEAP_BYTES, PB_HEAP_MAX_BYTES,
     PB_HEAP_EXT_RANGES, PB_HEAP_TIER_BLOCKS, classic_pb_target_tier, classic_pb_tier_eligible,
     classic_pb_ext_index,
-    CLASSIC_CT_PTE, classic_gpu_only_pte, CLASSIC_PASS_SLOT_BYTES, classic_render_base_bytes,
+    CLASSIC_CT_PTE, CLASSIC_GPU_ONLY_PTE, CLASSIC_PASS_SLOT_BYTES, classic_render_base_bytes,
     classic_render_pool_bytes, CLASSIC_RENDER_BASE_BYTES, CLASSIC_RENDER_POOL_BYTES,
     classic_render_target_slots, CLASSIC_RENDER_CLIENT_RANGES,
     CLASSIC_MAX_FS_RING_ENTRIES, prepare_unlocked, kick_lease, hold_idle_pair,
