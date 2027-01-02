@@ -187,7 +187,8 @@ struct apple_dcp {
     bool external_link_ready, typec_cable_connected, hdmi_hpd, active_typec_route;
     bool adopted_dptx_up;
 };
-static bool native, v27, reported_plugged;
+static bool native, v27, m4, reported_plugged;
+static bool av_m4_audio_role(const struct apple_dcp *dcp) {(void)dcp; return m4;}
 static int call_ret, hook;
 static struct audiosrv_data *hook_asrv;
 static struct apple_epic_service *hook_next;
@@ -260,6 +261,16 @@ int main(void)
     assert(calls == 1);
     av_service_disconnect(&dcp);
     assert(!asrv.is_open && calls == 2 && last_cmd == 5 && disconnects == 1 && !retires);
+
+    /* On a retained USB-C route, wait for the handshake and the cable. */
+    m4 = dcp.dptxport[0].connected = dcp.typec_cable_connected = true;
+    assert(!av_native_sink_present(&dcp));
+    dcp.external_link_ready = true;
+    assert(av_native_sink_present(&dcp));
+    dcp.typec_cable_connected = false;
+    dcp.hdmi_hpd = true;
+    assert(!av_native_sink_present(&dcp));
+    m4 = dcp.external_link_ready = false;
 
     /* An audio owner, firmware 27 native link: one start per instance. */
     native = v27 = true;

@@ -53,6 +53,7 @@
 #include <linux/soc/apple/t8132.h>
 
 #include "afk.h"
+#include "av.h"
 #include "dcp.h"
 #include "dcp-display-metadata.h"
 #include "dcp-edr.h"
@@ -608,7 +609,7 @@ static bool dcp_m4_receive_early(void *cookie, u8 endpoint, u64 message)
 			/* Pairs with smp_store_release() in dptxep_init_desktop(). */
 			ep = smp_load_acquire(&dcp->owner->dptxep);
 		} else if (dcp->external && endpoint >= 0x20 && endpoint < 0x40) {
-			/* Pairs with smp_store_release() in dcp_m4_probe_endpoints(). */
+			/* Pairs with dcp_m4_probe_endpoints() or av_start_endpoint(). */
 			ep = smp_load_acquire(&dcp->probe_ep[endpoint - 0x20]);
 		}
 		if (ep) {
@@ -3291,9 +3292,8 @@ release:
 
 /*
  * The auxiliary endpoints of an external DCP are started so that the
- * firmware finds them up. Of their services only the sink's AV service on
- * EP 0x28 is used (dcp_m4_avserv_init()); every other one announced is only
- * noted.
+ * firmware finds them up. Use the sink's AV service on EP 0x28 for EDID
+ * and, if wired, the audio interface on EP 0x29 for playback.
  */
 static void dcp_m4_probe_init(struct apple_epic_service *service, const char *name,
 			      const char *class, s64 unit)
@@ -3370,6 +3370,19 @@ static void dcp_m4_probe_endpoints(struct iomfb_m4 *dcp)
 
 		if (!apple_rtkit_has_endpoint(dcp->rtkit, eps[i]))
 			continue;
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+		if (eps[i] == AV_ENDPOINT && hdmi_audio &&
+		    av_m4_audio_node(dcp->dev->of_node)) {
+			struct apple_dcp_afkep **slot = &dcp->probe_ep[AV_ENDPOINT - 0x20];
+
+			ret = av_m4_init(dcp->owner, slot);
+			if (ret)
+				dev_warn(dcp->dev, "DP audio init failed: %d\n", ret);
+			/* Never issue a second INIT, even on a late reply. */
+			if (*slot)
+				continue;
+		}
+#endif
 		ep = afk_init(dcp->owner, eps[i], dcp_m4_probe_ops);
 		if (IS_ERR(ep)) {
 			dev_warn(dcp->dev, "endpoint %02x init failed: %ld\n", eps[i],
@@ -7130,6 +7143,7 @@ static int iomfb_m4_ext_reset_finish(struct iomfb_m4 *dcp)
 	WRITE_ONCE(dcp->owner->t8132_release_late, false);
 	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++)
 		afk_compact_rx_reset(iomfb_m4_ext_afk_ep(dcp, i));
+	av_m4_audio_reset(dcp->owner);
 	/* Replay AFK words deferred during retained wake once RTKit is ON. */
 	iomfb_m4_ext_afk_resume_rx(dcp, true);
 	afk_flush_rx(dptxep);

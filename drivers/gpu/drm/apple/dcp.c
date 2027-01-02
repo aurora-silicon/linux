@@ -3631,7 +3631,7 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 		if (ret)
 			goto out_unlock;
 	}
-	if (dcp->external || (!port && dcp_is_v27_external(dcp)))
+	if (dcp->external || (!port && (dcp_is_v27_external(dcp) || dcp_is_t8132_ext(dcp))))
 		smp_store_release(&dcp->external_link_ready, false);
 	/* Its calls go out under the provider's admission from here. */
 	dcp_dptx_gate_arm(dcp, port ? NULL : session);
@@ -3863,7 +3863,7 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 		}
 		smp_store_release(&dcp->external_link_ready, true);
 		mutex_unlock(&dcp->hpd_mutex);
-	} else if (!port && dcp_is_v27_external(dcp)) {
+	} else if (!port && (dcp_is_v27_external(dcp) || dcp_is_t8132_ext(dcp))) {
 		/* The second port of a tiled display does not own the audio jack. */
 		guard(mutex)(&dcp->hpd_mutex);
 		if (dcp->dptxport[0].connected && !READ_ONCE(dcp->crashed)) {
@@ -5062,7 +5062,7 @@ int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 	int ret;
 
 	lockdep_assert_held(&dcp->hpd_mutex);
-	if (dcp->external || (!port && dcp_is_v27_external(dcp)))
+	if (dcp->external || (!port && (dcp_is_v27_external(dcp) || dcp_is_t8132_ext(dcp))))
 		smp_store_release(&dcp->external_link_ready, false);
 	if (dptx_service_available(&dcp->dptxport[port]) &&
 	    (dcp->dptxport[port].connected || dcp->dptxport[port].release_owed)) {
@@ -16932,6 +16932,10 @@ static void dcp_t8132_sleep_release(struct apple_dcp *dcp)
 	if (dptx_service_available(&dcp->dptxport[0]) &&
 	    READ_ONCE(dcp->dptxport[0].connected))
 		iomfb_m4_ext_relink_expect(dcp);
+	/* As for an unplug, close the audio service while the sink is still up. */
+	smp_store_release(&dcp->external_link_ready, false);
+	if (dcp->avep)
+		av_service_disconnect(dcp);
 	dcp_t8132_hpd_low(dcp, 0);
 	/* Released whatever the firmware answers (dcp_dptx_release_locked()). */
 	dcp_dptx_disconnect(dcp, 0);

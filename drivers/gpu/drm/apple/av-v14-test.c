@@ -516,6 +516,111 @@ static void av_desktop_service_admission(struct kunit *test)
 	dcp_audiosrv_close(t->dcp->dev);
 }
 
+static void av_m4_reset_reannounce(struct kunit *test)
+{
+	struct av_v14_test *t = av_v14_setup(test);
+	struct apple_dcp *dcp = t->dcp;
+	u64 gen = t->asrv->gen;
+
+	dcp->fw_compat = DCP_FIRMWARE_M4;
+	dcp->hw.external_processor = true;
+	dcp->avep = &t->ep;
+	t->ep.endpoint = AV_ENDPOINT;
+	t->ep.compact = true;
+	KUNIT_ASSERT_EQ(test, dcp_audiosrv_open(dcp->dev), 0);
+	av_service_disconnect(dcp);
+	KUNIT_EXPECT_NULL(test, t->asrv->open_srv);
+	KUNIT_ASSERT_EQ(test, t->ncalls, 2U);
+	KUNIT_EXPECT_EQ(test, t->calls[1], t->asrv->cmds.close);
+	av_m4_audio_reset(dcp);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->avep, &t->ep);
+	KUNIT_EXPECT_NULL(test, t->asrv->srv);
+	KUNIT_EXPECT_FALSE(test, t->asrv->plugged);
+	KUNIT_EXPECT_FALSE(test, t->svc.enabled);
+	KUNIT_EXPECT_EQ(test, t->svc.users, 0U);
+
+	av_v14_publish(t);
+	KUNIT_EXPECT_GT(test, t->asrv->gen, gen);
+	KUNIT_EXPECT_TRUE(test, t->asrv->plugged);
+	KUNIT_ASSERT_EQ(test, dcp_audiosrv_open(dcp->dev), 0);
+	KUNIT_EXPECT_EQ(test, t->asrv->open_gen, t->asrv->gen);
+	dcp_audiosrv_close(dcp->dev);
+}
+
+static void av_m4_node_admission(struct kunit *test)
+{
+	__be32 version[] = { cpu_to_be32(26), cpu_to_be32(6), cpu_to_be32(2) };
+	__be32 ready = cpu_to_be32(1);
+	struct property props[] = {
+		{ .name = "compatible", .value = "apple,t8132-dcpext",
+		  .length = sizeof("apple,t8132-dcpext"), .next = &props[1] },
+		{ .name = "apple,firmware-version", .value = version,
+		  .length = sizeof(version), .next = &props[2] },
+		{ .name = "apple,t8132-dcpext-firmware-ready", .value = &ready,
+		  .length = sizeof(ready), .next = &props[3] },
+		{ .name = "apple,connector-type", .value = "USB-C", .length = sizeof("USB-C") },
+		{ .name = "apple,clock-ids" },
+	};
+	struct device_node node = { .properties = props };
+
+	KUNIT_EXPECT_EQ(test, av_m4_audio_node(&node), IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132));
+	props[3].next = &props[4];
+	KUNIT_EXPECT_FALSE(test, av_m4_audio_node(&node));
+	props[3].next = NULL;
+	ready = 0;
+	KUNIT_EXPECT_FALSE(test, av_m4_audio_node(&node));
+	ready = cpu_to_be32(1);
+	props[3].value = "HDMI-A";
+	props[3].length = sizeof("HDMI-A");
+	KUNIT_EXPECT_FALSE(test, av_m4_audio_node(&node));
+	props[2].next = NULL;
+	KUNIT_EXPECT_FALSE(test, av_m4_audio_node(&node));
+}
+
+static void av_m4_service_admission(struct kunit *test)
+{
+	struct av_v14_test *t = av_v14_setup(test);
+	const char *name = "dcpav-audio-interface-";
+	struct apple_dcp *dcp = t->dcp;
+	struct apple_epic_service *svc = &t->svc;
+
+	dcp->fw_compat = DCP_FIRMWARE_M4;
+	dcp->external = false;
+	dcp->external_native = false;
+	dcp->desktop_external = false;
+	t->ep.endpoint = AV_ENDPOINT;
+	t->ep.compact = true;
+	KUNIT_EXPECT_FALSE(test, dcp_audiosrv_native_link(dcp->dev));
+	KUNIT_EXPECT_EQ(test, av_m4_audio_prepare(svc, name, name, -1), -EINVAL);
+	dcp->hw.external_processor = true;
+	KUNIT_EXPECT_TRUE(test, dcp_audiosrv_native_link(dcp->dev));
+	KUNIT_EXPECT_FALSE(test, dcp_audiosrv_link_by_format(dcp->dev));
+	KUNIT_EXPECT_TRUE(test, afk_compact_cut_of(av_m4_ops, name));
+	KUNIT_EXPECT_EQ(test, av_m4_audio_prepare(svc, name, name, -1), 0);
+	KUNIT_EXPECT_EQ(test, av_m4_audio_prepare(svc, name, name, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, av_m4_audio_prepare(svc, name, "other", -1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, av_m4_audio_prepare(svc, "dcpav-video-interface-", name, -1),
+			-EINVAL);
+	KUNIT_EXPECT_FALSE(test, av_native_sink_present(dcp));
+	dcp->typec_cable_connected = true;
+	KUNIT_EXPECT_FALSE(test, av_native_sink_present(dcp));
+	dcp->dptxport[0].connected = true;
+	KUNIT_EXPECT_FALSE(test, av_native_sink_present(dcp));
+	dcp->external_link_ready = true;
+	KUNIT_EXPECT_TRUE(test, av_native_sink_present(dcp));
+	dcp->typec_cable_connected = false;
+	KUNIT_EXPECT_FALSE(test, av_native_sink_present(dcp));
+	t->ep.compact = false;
+	KUNIT_EXPECT_EQ(test, av_m4_audio_prepare(svc, name, name, -1), -EINVAL);
+	t->ep.compact = true;
+	t->ep.endpoint = AV_AUDIO_ENDPOINT_DESKTOP;
+	KUNIT_EXPECT_EQ(test, av_m4_audio_prepare(svc, name, name, -1), -EINVAL);
+	t->ep.endpoint = AV_ENDPOINT;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_EQ(test, av_m4_audio_prepare(svc, name, name, -1), -EINVAL);
+	dcp_audiosrv_close(dcp->dev);
+}
+
 static const bool av_native_desktop[] = { false, true };
 
 /*
@@ -678,6 +783,9 @@ static struct kunit_case av_v14_cases[] = {
 	KUNIT_CASE_PARAM(av_v14_terminate_unpublished, av_native_gen_params),
 	KUNIT_CASE_PARAM(av_native_link_payload_status, av_native_gen_params),
 	KUNIT_CASE_PARAM(av_desktop_service_admission, av_native_gen_params),
+	KUNIT_CASE(av_m4_reset_reannounce),
+	KUNIT_CASE(av_m4_node_admission),
+	KUNIT_CASE(av_m4_service_admission),
 	KUNIT_CASE_PARAM(av_elements_capacity, av_native_gen_params),
 	{}
 };
