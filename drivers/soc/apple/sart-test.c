@@ -1362,8 +1362,9 @@ static struct sart_link_test_ctx *sart_link_ctx;
 
 static int sart_test_supplier_probe(struct platform_device *pdev)
 {
+	sart_link_ctx->sart.dev = &pdev->dev;
 	platform_set_drvdata(pdev, &sart_link_ctx->sart);
-	return 0;
+	return apple_sart_register_provider(&pdev->dev, &sart_link_ctx->sart);
 }
 
 static struct platform_driver sart_test_supplier_drv = {
@@ -1411,8 +1412,9 @@ static void sart_test_devlink_consumer_autoremove(struct kunit *test)
 	struct sart_link_test_ctx *ctx;
 	struct apple_sart *sart;
 
-	/* Prevent userspace sysfs unbind of a live SART provider. */
+	/* Prevent runtime unbinding of a live SART provider. */
 	KUNIT_EXPECT_TRUE(test, apple_sart_driver.driver.suppress_bind_attrs);
+	KUNIT_EXPECT_NULL(test, apple_sart_driver.remove);
 
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
@@ -1471,16 +1473,22 @@ static void sart_test_devlink_consumer_autoremove(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, device_is_bound(&ctx->consumer->dev));
 	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->supplier->dev.links.consumers));
 
-	/* Supplier marked unbinding must defer and create no device link. */
+	/* Consumer probe must not nest device_lock(&supplier->dev). */
+	ctx->got = NULL;
+	ctx->consumer_probe_ret = -EPROBE_DEFER;
 	device_lock(&ctx->supplier->dev);
-	ctx->supplier->dev.links.status = DL_DEV_UNBINDING;
+	KUNIT_ASSERT_EQ(test, 0, platform_driver_register(&sart_test_consumer_drv));
 	device_unlock(&ctx->supplier->dev);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->got, &ctx->sart);
+	KUNIT_EXPECT_FALSE(test, device_is_bound(&ctx->consumer->dev));
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->supplier->dev.links.consumers));
+	platform_driver_unregister(&sart_test_consumer_drv);
+
+	/* Unregistered supplier must defer and create no device link. */
+	apple_sart_unregister_provider(&ctx->sart);
 	sart = apple_sart_get_from_pdev(&ctx->consumer->dev, ctx->supplier);
 	KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(sart), -EPROBE_DEFER);
 	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->supplier->dev.links.consumers));
-	device_lock(&ctx->supplier->dev);
-	ctx->supplier->dev.links.status = DL_DEV_DRIVER_BOUND;
-	device_unlock(&ctx->supplier->dev);
 }
 
 struct sart_write_log {
