@@ -2374,15 +2374,10 @@ static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
  *    1TB     101        10GB
  *   10TB     320        32GB
  */
-static bool inactive_is_low(struct lruvec *lruvec, enum lru_list inactive_lru)
+static bool inactive_ratio_is_low(unsigned long inactive, unsigned long active)
 {
-	enum lru_list active_lru = inactive_lru + LRU_ACTIVE;
-	unsigned long inactive, active;
 	unsigned long inactive_ratio;
 	unsigned long gb;
-
-	inactive = lruvec_page_state(lruvec, NR_LRU_BASE + inactive_lru);
-	active = lruvec_page_state(lruvec, NR_LRU_BASE + active_lru);
 
 	gb = (inactive + active) >> (30 - PAGE_SHIFT);
 	if (gb)
@@ -2391,6 +2386,29 @@ static bool inactive_is_low(struct lruvec *lruvec, enum lru_list inactive_lru)
 		inactive_ratio = 1;
 
 	return inactive * inactive_ratio < active;
+}
+
+static bool inactive_is_low(struct lruvec *lruvec, enum lru_list inactive_lru)
+{
+	enum lru_list active_lru = inactive_lru + LRU_ACTIVE;
+	unsigned long inactive, active;
+
+	inactive = lruvec_page_state(lruvec, NR_LRU_BASE + inactive_lru);
+	active = lruvec_page_state(lruvec, NR_LRU_BASE + active_lru);
+
+	return inactive_ratio_is_low(inactive, active);
+}
+
+static bool lruvec_inactive_is_low(struct lruvec *lruvec,
+				   enum lru_list inactive_lru, int zid)
+{
+	enum lru_list active_lru = inactive_lru + LRU_ACTIVE;
+	unsigned long inactive, active;
+
+	inactive = lruvec_lru_size(lruvec, inactive_lru, zid);
+	active = lruvec_lru_size(lruvec, active_lru, zid);
+
+	return inactive_ratio_is_low(inactive, active);
 }
 
 enum scan_balance {
@@ -3726,7 +3744,7 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 			   struct mm_walk *args)
 {
 	int i;
-	bool dirty;
+	bool dirty = false;
 	pte_t *pte;
 	spinlock_t *ptl;
 	unsigned long addr;
@@ -3815,7 +3833,7 @@ static void walk_pmd_range_locked(pud_t *pud, unsigned long addr, struct vm_area
 				  struct mm_walk *args, unsigned long *bitmap, unsigned long *first)
 {
 	int i;
-	bool dirty;
+	bool dirty = false;
 	pmd_t *pmd;
 	spinlock_t *ptl;
 	struct folio *last = NULL;
@@ -4381,14 +4399,16 @@ static void set_initial_priority(struct pglist_data *pgdat, struct scan_control 
 static unsigned long lruvec_evictable_size(struct lruvec *lruvec, int swappiness)
 {
 	int gen, type, zone;
-	unsigned long seq, total = 0;
+	unsigned long total = 0;
 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
-	DEFINE_MAX_SEQ(lruvec);
-	DEFINE_MIN_SEQ(lruvec);
 
 	for_each_evictable_type(type, swappiness) {
-		for (seq = min_seq[type]; seq <= max_seq; seq++) {
-			gen = lru_gen_from_seq(seq);
+		/*
+		 * Reparenting can leave folios accounted for in
+		 * generations outside [min_seq, max_seq]. Count
+		 * them as well to ensure reclaim makes progress.
+		 */
+		for (gen = 0; gen < MAX_NR_GENS; gen++) {
 			for (zone = 0; zone < MAX_NR_ZONES; zone++)
 				total += max(READ_ONCE(lrugen->nr_pages[gen][type][zone]), 0L);
 		}
@@ -4483,7 +4503,7 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw, unsigned int nr)
 {
 	int i;
-	bool dirty;
+	bool dirty = false;
 	unsigned long start;
 	unsigned long end;
 	struct lru_gen_mm_walk *walk;
@@ -4709,66 +4729,6 @@ unlock:
 	}
 }
 
-bool recheck_lru_gen_max_memcg(struct mem_cgroup *memcg, int nid)
-{
-	struct lruvec *lruvec = get_lruvec(memcg, nid);
-	int type;
-
-	for (type = 0; type < ANON_AND_FILE; type++) {
-		if (get_nr_gens(lruvec, type) != MAX_NR_GENS)
-			return false;
-	}
-
-	return true;
-}
-
-static void try_to_inc_max_seq_nowalk(struct mem_cgroup *memcg,
-				      struct lruvec *lruvec)
-{
-	struct lru_gen_mm_list *mm_list = get_mm_list(memcg);
-	struct lru_gen_mm_state *mm_state = get_mm_state(lruvec);
-	int swappiness = mem_cgroup_swappiness(memcg);
-	DEFINE_MAX_SEQ(lruvec);
-	bool success = false;
-
-	/*
-	 * We are not iterating the mm_list here, updating mm_state->seq is just
-	 * to make mm walkers work properly.
-	 */
-	if (mm_state) {
-		spin_lock(&mm_list->lock);
-		VM_WARN_ON_ONCE(mm_state->seq + 1 < max_seq);
-		if (max_seq > mm_state->seq) {
-			WRITE_ONCE(mm_state->seq, mm_state->seq + 1);
-			success = true;
-		}
-		spin_unlock(&mm_list->lock);
-	} else {
-		success = true;
-	}
-
-	if (success)
-		inc_max_seq(lruvec, max_seq, swappiness);
-}
-
-/*
- * We need to ensure that the folios of child memcg can be reparented to the
- * same gen of the parent memcg, so the gens of the parent memcg needed be
- * incremented to the MAX_NR_GENS before reparenting.
- */
-void max_lru_gen_memcg(struct mem_cgroup *memcg, int nid)
-{
-	struct lruvec *lruvec = get_lruvec(memcg, nid);
-	int type;
-
-	for (type = 0; type < ANON_AND_FILE; type++) {
-		while (get_nr_gens(lruvec, type) < MAX_NR_GENS) {
-			try_to_inc_max_seq_nowalk(memcg, lruvec);
-			cond_resched();
-		}
-	}
-}
-
 /*
  * Compared to traditional LRU, MGLRU faces the following challenges:
  *
@@ -4794,15 +4754,9 @@ void max_lru_gen_memcg(struct mem_cgroup *memcg, int nid)
  * during reparenting.
  *
  * The same generation has different meanings in the parent and child memcg,
- * so this compromise method will cause the LRU inversion problem. But as the
- * system runs, this problem will be fixed automatically.
- *
- * Move all MAX_NR_GENS lists, not only the gens from min_seq to max_seq.
- * An earlier reparenting can leave a folio whose gen is older than the list
- * it is on. Once min_seq passes that gen, sort_folio() puts the folio on the
- * list for max_seq + 1, where it stays until the next aging. If that list
- * were skipped, the folio would stay behind on a memcg that is about to be
- * freed. The parent has MAX_NR_GENS gens here, so every index is valid in it.
+ * so this compromise method will cause the LRU inversion problem. Subsequent
+ * aging and reclaim will gradually correct this. For the same reason, move
+ * all MAX_NR_GENS lists regardless of the [min_seq, max_seq] range.
  */
 static void __lru_gen_reparent_memcg(struct lruvec *child_lruvec, struct lruvec *parent_lruvec,
 				     int zone, int type)
@@ -6348,10 +6302,15 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 	/*
 	 * Even if we did not try to evict anon pages at all, we want to
-	 * rebalance the anon lru active/inactive ratio.
+	 * rebalance the anon lru active/inactive ratio. Use synchronous
+	 * per-lruvec sizes rather than rate-limited rstat so a fast memcg
+	 * burst that drains inactive_anon within the flush window still
+	 * deactivates active_anon before declaring OOM.
 	 */
 	if (can_age_anon_pages(lruvec, sc) &&
-	    inactive_is_low(lruvec, LRU_INACTIVE_ANON))
+	    (lruvec_inactive_is_low(lruvec, LRU_INACTIVE_ANON, sc->reclaim_idx) ||
+	     (sc->force_deactivate &&
+	      lruvec_lru_size(lruvec, LRU_ACTIVE_ANON, sc->reclaim_idx))))
 		shrink_active_list(SWAP_CLUSTER_MAX, lruvec,
 				   sc, LRU_ACTIVE_ANON);
 }

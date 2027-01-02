@@ -23,6 +23,8 @@ struct apple_atomic_state {
 	struct drm_atomic_commit base;
 	/* Failed route transactions suppress both CRTC enables in this commit. */
 	u32 failed_routes;
+	/* Presents the standing frame at a new level (drm_crtc_set_brightness()) */
+	bool brightness_only;
 	/* Of its CRTCs whose flush has not taken them (dcp_reserve_scanout()) */
 	struct list_head reservations;
 };
@@ -50,17 +52,6 @@ struct apple_crtc {
 
 #define to_apple_crtc(x) container_of(x, struct apple_crtc, base)
 
-/*
- * The pmgr-misc fabric hold (linux/soc/apple/pmgr-misc.h, 010-soc). Declared
- * here until that header is in this tree; apple_drv.c resolves both with
- * symbol_get() and behaves as their !CONFIG_APPLE_PMGR_MISC stubs without a
- * provider.
- */
-#ifndef __LINUX_SOC_APPLE_PMGR_MISC_H
-int apple_pmgr_fabric_hold(void);
-void apple_pmgr_fabric_release(void);
-#endif
-
 struct apple_encoder {
 	struct drm_encoder base;
 };
@@ -86,10 +77,18 @@ bool dcp_peer_tiling_state_v27(struct apple_dcp *dcp, bool write,
 void dcp_peer_display_ids_v27(struct apple_dcp *dcp, u32 own, u32 related);
 int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_vrr);
 bool dcp_peer_needs_pair_v27(struct apple_dcp *dcp, u32 clock_khz);
-bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz);
+bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz, bool multi_pipe);
 bool dcp_peer_may_pair_v27(struct apple_dcp *dcp);
 u32 dcp_peer_split_width_v27(struct apple_dcp *dcp);
 void dcp_peer_limit_update_v27(struct drm_device *drm);
+#define DCP_PEER_RECALL_POLL_MS	1000
+bool dcp_peer_lent_v27(struct apple_dcp *dcp, bool *active);
+bool dcp_peer_recall_v27(struct apple_dcp *lent);
+bool dcp_peer_claim_v27(struct apple_dcp *dcp);
+void dcp_peer_claim_done_v27(struct apple_dcp *dcp);
+void dcp_peer_route_left_v27(struct apple_dcp *dcp);
+bool dcp_peer_replug_run_v27(struct apple_dcp *dcp);
+bool dcp_peer_recall_run_v27(struct apple_dcp *dcp, bool waited, bool *freed);
 int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 		       struct drm_crtc_state *crtc_state);
 int dcp_peer_color_v27(struct apple_dcp *dcp, struct iomfb_set_matrix_req *matrix);
@@ -222,6 +221,7 @@ void dcp_fabric_pm_unregister(void);
 bool dcp_hold_resume_event(struct platform_device *pdev);
 bool dcp_s2r_firmware_stopped(struct platform_device *pdev);
 void dcp_dark_finish(struct platform_device *pdev);
+void dcp_dark_wake_end(struct platform_device *pdev);
 int dcp_t6041_s2r_all(bool start);
 bool dcp_ext_relinks(struct apple_dcp *dcp);
 void dcp_t6041_hib_restore(void);
@@ -297,7 +297,7 @@ void dcp_hdmi_yield_link(struct apple_dcp *dcp);
 void dcp_link_recovery_schedule(struct apple_dcp *dcp);
 void dcp_ext_plug_done(struct apple_dcp *dcp, bool plug);
 
-/* Desktop 26.6 dual-pipe peer (dcp-peer-v26_6.inc, included from dcp.c) */
+/* Desktop 26.6 dual-pipe peer (dcp-peer-v26_6.c) */
 struct dptx_port;
 int dcp_peer_hints_26_6(struct apple_dcp *dcp, struct dptx_port *port,
 			const void *data, size_t size,

@@ -96,6 +96,9 @@ use kernel::{
 };
 
 const AOP_MAX_CALLS: usize = 8;
+/// Recently evicted abandoned EPIC v2 tags remembered so late replies are still
+/// recognized and dropped cleanly without warning about an unmatched reply.
+const AOP_RETIRED_CALLS: usize = 32;
 const AOP_MMIO_SIZE: usize = 0x1e0000;
 const ASC_MMIO_SIZE: usize = 0x4000;
 const BOOTARGS_OFFSET: usize = 0x22c;
@@ -228,6 +231,14 @@ const ALS_SENSOR_MESSAGE_LEN: usize = 216;
 
 mod aop_ring;
 mod aop_services;
+
+// The original orders in t6050-j714s-sleep-soc.dtsi.
+const LEGACY_SLEEP_ORDER: &[u8] = &[
+    0x2b, 0x2c, 0x21, 0x2a, 0x24, 0x26, 0x27, 0x25, 0x28, 0x29, 0x23, 0x20, 0x22,
+];
+const LEGACY_WAKE_ORDER: &[u8] = &[
+    0x22, 0x28, 0x27, 0x23, 0x21, 0x20, 0x29, 0x24, 0x2c, 0x26, 0x25, 0x2a, 0x2b,
+];
 
 /// Index into the AFK endpoint tables for RTKit endpoint `ep`, if it is one
 /// of the endpoints this driver drives.
@@ -383,11 +394,18 @@ struct EPICHeaderV4 {
 
 const _: () = assert!(mem::size_of::<EPICHeaderV4>() == mem::size_of::<EPICHeader>());
 
+/// Where a sensor report's sub-header of version 2 has the time of the sample: a report has no
+/// tag, and the low half of its sample count comes first.
+const REPORT_TIME_OFFSET: usize = mem::offset_of!(EPICHeader, _unk1);
+
 /// The EPIC header fields that message dispatch needs.
 struct EPICHeaderFields {
     category: u8,
     subtype: u16,
     tag: u16,
+    /// Of a sensor report: when the sample was taken, in microseconds of the AOP's clock. Seen
+    /// on the T6050; the listener decides whether its service has it.
+    sampled_us: u64,
 }
 
 impl EPICHeaderFields {
@@ -399,15 +417,20 @@ impl EPICHeaderFields {
             return None;
         }
         let (hdr, data) = msg.split_at(mem::size_of::<EPICHeader>());
-        let tag_offset = if hdr[mem::offset_of!(EPICHeader, sub_version)] >= 4 {
-            mem::offset_of!(EPICHeaderV4, tag)
+        let (tag_offset, time_offset) = if hdr[mem::offset_of!(EPICHeader, sub_version)] >= 4 {
+            (
+                mem::offset_of!(EPICHeaderV4, tag),
+                mem::offset_of!(EPICHeaderV4, sub_timestamp),
+            )
         } else {
-            mem::offset_of!(EPICHeader, tag)
+            (mem::offset_of!(EPICHeader, tag), REPORT_TIME_OFFSET)
         };
         let fields = EPICHeaderFields {
             category: hdr[mem::offset_of!(EPICHeader, category)],
             subtype: le_u16(hdr, mem::offset_of!(EPICHeader, subtype)),
             tag: le_u16(hdr, tag_offset),
+            sampled_us: u64::from(le_u32(hdr, time_offset))
+                | u64::from(le_u32(hdr, time_offset + 4)) << 32,
         };
         Some((fields, data))
     }
@@ -465,6 +488,9 @@ impl<T: Unpin> FutureValue<T> {
         }
         (ret_guard.take(), left)
     }
+    fn try_take(&self) -> Option<T> {
+        self.val.lock().take()
+    }
     fn reset(&self) {
         *self.val.lock() = None;
     }
@@ -481,15 +507,324 @@ struct CallResult {
     extra_data: Option<KVec<u8>>,
 }
 
-/// An EPIC call in flight on an endpoint. The slot index plus one is the tag
-/// the firmware echoes in the reply.
+const fn next_nonzero_u16(tag: u16) -> u16 {
+    match tag.checked_add(1) {
+        Some(next) => next,
+        None => 1,
+    }
+}
+
+const fn is_generic_reply_subtype(subtype: u16) -> bool {
+    matches!(
+        subtype,
+        EPIC_SUBTYPE_RETCODE_PAYLOAD
+            | EPIC_SUBTYPE_RETCODE
+            | EPIC_SUBTYPE_STRING
+            | EPIC_SUBTYPE_CLIENT_OPEN_REPLY
+            | EPIC_SUBTYPE_CLIENT_CLOSE_REPLY
+    )
+}
+
+/// An EPIC call in flight on an endpoint.
+///
+/// On EPIC v2, the wire `tag` is decoupled from the array index so reclaiming
+/// an abandoned slot assigns a fresh monotonic tag and never aliases a late
+/// reply onto a new call. On EPIC v4, replies carry no tag, so abandoned slots
+/// are never reclaimed until their late reply arrives.
 enum CallSlot {
     /// The caller waits for the reply; the buffer receives the reply payload.
-    Pending(Arc<FutureValue<CallResult>>, Option<KVec<u8>>),
-    /// The caller gave up waiting. The slot stays reserved, so that its tag is
-    /// not handed to a later call that the late reply would then complete,
-    /// until that reply arrives and is dropped.
-    Abandoned,
+    Pending {
+        tag: u16,
+        /// The subtype this call's own reply carries (request subtype with
+        /// [`EPIC_SUBTYPE_REPLY_BIT`] set), besides generic return codes.
+        /// `None` on version 4 firmware.
+        reply_subtype: Option<u16>,
+        future: Arc<FutureValue<CallResult>>,
+        ret: Option<KVec<u8>>,
+    },
+    /// The caller gave up waiting (timed out or doorbell failed). Its future
+    /// and reply buffer have already been dropped; only metadata stays
+    /// recorded until the late reply arrives or the slot is reclaimed on
+    /// EPIC v2.
+    Abandoned {
+        tag: u16,
+        reply_subtype: Option<u16>,
+        order: u64,
+    },
+}
+
+impl CallSlot {
+    fn tag(&self) -> u16 {
+        match self {
+            Self::Pending { tag, .. } | Self::Abandoned { tag, .. } => *tag,
+        }
+    }
+
+    fn reply_subtype(&self) -> Option<u16> {
+        match self {
+            Self::Pending { reply_subtype, .. } | Self::Abandoned { reply_subtype, .. } => {
+                *reply_subtype
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RetiredCall {
+    tag: u16,
+    reply_subtype: Option<u16>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SlotReservation {
+    slot: usize,
+    tag: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallAllocError {
+    /// EPIC v4 cannot issue another call until the tagless late reply arrives.
+    WaitingLateReply,
+    /// Every slot is occupied by a live pending call.
+    TooManyInflight,
+}
+
+enum ReplyMatch {
+    /// Matched a pending call; complete `future`.
+    Pending {
+        future: Arc<FutureValue<CallResult>>,
+        ret: Option<KVec<u8>>,
+    },
+    /// Matched an abandoned or recently retired call; drop cleanly.
+    Late { tag: u16 },
+    /// No active or retired call matched.
+    Unmatched,
+}
+
+struct CallTable {
+    slots: [Option<CallSlot>; AOP_MAX_CALLS],
+    /// Monotonic nonzero EPIC v2 wire tag (`1..=u16::MAX`).
+    next_tag: u16,
+    /// Monotonic sequence ordering abandoned slots for FIFO eviction.
+    abandon_seq: u64,
+    /// Ring of evicted abandoned EPIC v2 tags remembered for late-reply matching.
+    retired: [Option<RetiredCall>; AOP_RETIRED_CALLS],
+    retired_next: usize,
+}
+
+impl CallTable {
+    fn new() -> Self {
+        Self {
+            slots: [const { None }; AOP_MAX_CALLS],
+            next_tag: 1,
+            abandon_seq: 0,
+            retired: [None; AOP_RETIRED_CALLS],
+            retired_next: 0,
+        }
+    }
+
+    fn tag_in_use(&self, tag: u16) -> bool {
+        self.slots.iter().flatten().any(|slot| slot.tag() == tag)
+            || self.retired.iter().flatten().any(|r| r.tag == tag)
+    }
+
+    fn peek_next_tag(&self) -> u16 {
+        let mut tag = if self.next_tag == 0 { 1 } else { self.next_tag };
+        while self.tag_in_use(tag) {
+            tag = next_nonzero_u16(tag);
+        }
+        tag
+    }
+
+    /// Selects a slot and wire tag for a new call without mutating the table,
+    /// so failures before ring insertion leave no state changed.
+    fn prepare_slot(&self, epic_v4: bool) -> core::result::Result<SlotReservation, CallAllocError> {
+        if epic_v4 {
+            if self
+                .slots
+                .iter()
+                .any(|c| matches!(c, Some(CallSlot::Abandoned { .. })))
+            {
+                return Err(CallAllocError::WaitingLateReply);
+            }
+            let slot = self
+                .slots
+                .iter()
+                .position(|c| c.is_none())
+                .ok_or(CallAllocError::TooManyInflight)?;
+            return Ok(SlotReservation {
+                slot,
+                tag: (slot + 1) as u16,
+            });
+        }
+
+        let slot = self
+            .slots
+            .iter()
+            .position(|c| c.is_none())
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| match c {
+                        Some(CallSlot::Abandoned { order, .. }) => Some((i, *order)),
+                        _ => None,
+                    })
+                    .min_by_key(|&(_, order)| order)
+                    .map(|(i, _)| i)
+            })
+            .ok_or(CallAllocError::TooManyInflight)?;
+
+        Ok(SlotReservation {
+            slot,
+            tag: self.peek_next_tag(),
+        })
+    }
+
+    /// Commits a previously prepared reservation. If an abandoned EPIC v2 slot
+    /// is evicted, records its tag in `retired` and returns the evicted tag.
+    fn install(
+        &mut self,
+        res: SlotReservation,
+        epic_v4: bool,
+        reply_subtype: Option<u16>,
+        future: Arc<FutureValue<CallResult>>,
+        ret: Option<KVec<u8>>,
+    ) -> Option<u16> {
+        let evicted = match self.slots[res.slot].take() {
+            Some(CallSlot::Abandoned {
+                tag, reply_subtype, ..
+            }) => {
+                self.retired[self.retired_next] = Some(RetiredCall { tag, reply_subtype });
+                self.retired_next = (self.retired_next + 1) % AOP_RETIRED_CALLS;
+                Some(tag)
+            }
+            _ => None,
+        };
+        self.slots[res.slot] = Some(CallSlot::Pending {
+            tag: res.tag,
+            reply_subtype,
+            future,
+            ret,
+        });
+        if !epic_v4 {
+            self.next_tag = next_nonzero_u16(res.tag);
+        }
+        evicted
+    }
+
+    /// Transitions a pending slot to abandoned, dropping its future and reply
+    /// buffer immediately.
+    fn abandon_slot(&mut self, slot: usize) {
+        if let Some(CallSlot::Pending {
+            tag, reply_subtype, ..
+        }) = self.slots[slot]
+        {
+            let order = self.abandon_seq;
+            self.abandon_seq = self.abandon_seq.wrapping_add(1);
+            self.slots[slot] = Some(CallSlot::Abandoned {
+                tag,
+                reply_subtype,
+                order,
+            });
+        }
+    }
+
+    /// Gives up on `call`. Returns `true` if `call` was still pending and was
+    /// transitioned to abandoned, or `false` if its reply already completed it.
+    fn abandon_call(&mut self, call: &Arc<FutureValue<CallResult>>) -> bool {
+        for i in 0..self.slots.len() {
+            if matches!(
+                &self.slots[i],
+                Some(CallSlot::Pending { future, .. }) if Arc::ptr_eq(future, call)
+            ) {
+                self.abandon_slot(i);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Matches an incoming EPIC reply against active and retired calls.
+    /// Validates subtype and minimum payload length before consuming any slot.
+    fn match_reply(
+        &mut self,
+        epic_v4: bool,
+        tag: u16,
+        subtype: u16,
+        data_len: usize,
+    ) -> Result<ReplyMatch> {
+        let generic = is_generic_reply_subtype(subtype);
+        if epic_v4 {
+            if !generic {
+                return Err(EINVAL);
+            }
+            if data_len < mem::size_of::<u32>() {
+                return Err(EMSGSIZE);
+            }
+            // The version 4 firmware does not echo the tag. Calls on such an
+            // endpoint are serialized, and none is started while an abandoned
+            // one is outstanding, so at most one slot is in use and the reply
+            // belongs to it.
+            let Some(slot) = self.slots.iter().position(|c| c.is_some()) else {
+                return Ok(ReplyMatch::Unmatched);
+            };
+            return Ok(match self.slots[slot].take() {
+                Some(CallSlot::Pending { future, ret, .. }) => ReplyMatch::Pending { future, ret },
+                Some(CallSlot::Abandoned { tag, .. }) => ReplyMatch::Late { tag },
+                None => ReplyMatch::Unmatched,
+            });
+        }
+
+        if tag == 0 {
+            return Err(EINVAL);
+        }
+
+        if let Some(slot) = self
+            .slots
+            .iter()
+            .position(|c| c.as_ref().is_some_and(|s| s.tag() == tag))
+        {
+            let own_reply = self.slots[slot]
+                .as_ref()
+                .is_some_and(|s| s.reply_subtype() == Some(subtype));
+            if !generic && !own_reply {
+                return Err(EINVAL);
+            }
+            if data_len < mem::size_of::<u32>() {
+                return Err(EMSGSIZE);
+            }
+            return Ok(match self.slots[slot].take() {
+                Some(CallSlot::Pending { future, ret, .. }) => ReplyMatch::Pending { future, ret },
+                Some(CallSlot::Abandoned { tag, .. }) => ReplyMatch::Late { tag },
+                None => ReplyMatch::Unmatched,
+            });
+        }
+
+        if let Some(idx) = self
+            .retired
+            .iter()
+            .position(|r| r.is_some_and(|r| r.tag == tag))
+        {
+            let own_reply = self.retired[idx].is_some_and(|r| r.reply_subtype == Some(subtype));
+            if !generic && !own_reply {
+                return Err(EINVAL);
+            }
+            if data_len < mem::size_of::<u32>() {
+                return Err(EMSGSIZE);
+            }
+            self.retired[idx] = None;
+            return Ok(ReplyMatch::Late { tag });
+        }
+
+        if !generic {
+            return Err(EINVAL);
+        }
+        if data_len < mem::size_of::<u32>() {
+            return Err(EMSGSIZE);
+        }
+        Ok(ReplyMatch::Unmatched)
+    }
 }
 
 struct AFKEndpoint {
@@ -500,11 +835,7 @@ struct AFKEndpoint {
     txbuf: Option<AFKRingBuffer>,
     rxbuf: Option<AFKRingBuffer>,
     seq: u16,
-    calls: [Option<CallSlot>; AOP_MAX_CALLS],
-    /// For each slot in `calls`, the subtype its call's own reply carries
-    /// (the request's subtype with [`EPIC_SUBTYPE_REPLY_BIT`] set), besides
-    /// the generic return codes. None on version 4 firmware.
-    reply_subtypes: [Option<u16>; AOP_MAX_CALLS],
+    calls: CallTable,
     /// Messages this endpoint could not handle, for throttling their logging.
     dropped: u32,
 }
@@ -518,8 +849,7 @@ impl AFKEndpoint {
             txbuf: None,
             rxbuf: None,
             seq: 0,
-            calls: [const { None }; AOP_MAX_CALLS],
-            reply_subtypes: [None; AOP_MAX_CALLS],
+            calls: CallTable::new(),
             dropped: 0,
         }
     }
@@ -869,51 +1199,20 @@ impl AFKEndpoint {
                 || subtype == EPIC_SUBTYPE_GYRO_REPORT
                 || subtype == EPIC_SUBTYPE_ACCEL_REPORT
             {
-                return client.process_fakehid_report(self, qhdr.channel, data);
+                return client.process_fakehid_report(self, qhdr.channel, data, ehdr.sampled_us);
             } else if client.process_report(self, qhdr.channel, subtype, data)? {
                 return Ok(());
             }
             // A report nobody listens for.
             return Err(ENOENT);
         } else if ehdr.category == EPIC_CATEGORY_REPLY {
-            // A reply in its call's own subtype names that call by its tag.
-            let own_reply = (ehdr.tag as usize)
-                .checked_sub(1)
-                .filter(|&slot| slot < self.calls.len() && self.calls[slot].is_some())
-                .is_some_and(|slot| self.reply_subtypes[slot] == Some(subtype));
-            if subtype == EPIC_SUBTYPE_RETCODE_PAYLOAD
-                || subtype == EPIC_SUBTYPE_RETCODE
-                || subtype == EPIC_SUBTYPE_STRING
-                || subtype == EPIC_SUBTYPE_CLIENT_OPEN_REPLY
-                || subtype == EPIC_SUBTYPE_CLIENT_CLOSE_REPLY
-                || own_reply
-            {
-                if data.len() < mem::size_of::<u32>() {
-                    return Err(EMSGSIZE);
-                }
-                let retcode = le_u32(data, 0);
-                let tag = ehdr.tag as usize;
-                let slot = match tag.checked_sub(1) {
-                    Some(slot) if slot < self.calls.len() && self.calls[slot].is_some() => slot,
-                    // The version 4 firmware does not echo the tag. Calls on
-                    // such an endpoint are serialized, and none is started
-                    // while an abandoned one is outstanding, so at most one
-                    // slot is in use and the reply belongs to it.
-                    _ if client.epic_v4 => {
-                        match self.calls.iter().position(|c| c.is_some()) {
-                            Some(slot) => slot,
-                            None => return Self::stale_reply_after_restore(client),
-                        }
-                    }
-                    _ if tag == 0 || tag > self.calls.len() => return Err(EINVAL),
-                    _ => return Self::stale_reply_after_restore(client),
-                };
-                let tag = slot + 1;
-                let (future, ret) = match self.calls[slot].take() {
-                    Some(CallSlot::Pending(future, ret)) => (future, ret),
-                    Some(CallSlot::Abandoned) => {
-                        // The late reply to a call that timed out; its slot
-                        // is free again.
+            let (future, ret) =
+                match self
+                    .calls
+                    .match_reply(client.epic_v4, ehdr.tag, subtype, data.len())?
+                {
+                    ReplyMatch::Pending { future, ret } => (future, ret),
+                    ReplyMatch::Late { tag } => {
                         if Self::stale_reply_after_restore(client).is_err() {
                             dev_warn!(
                                 client.dev,
@@ -924,22 +1223,20 @@ impl AFKEndpoint {
                         }
                         return Ok(());
                     }
-                    None => return Self::stale_reply_after_restore(client),
+                    ReplyMatch::Unmatched => return Self::stale_reply_after_restore(client),
                 };
-                let extra_data = ret.map(|mut ret| {
-                    let len = cmp::min(data.len() - 4, ret.len());
-                    ret[..len].copy_from_slice(&data[4..(len + 4)]);
-                    ret.truncate(len);
-                    ret
-                });
-                future.complete(CallResult {
-                    retcode,
-                    extra_data,
-                });
-
-                return Ok(());
-            }
-            return Err(EINVAL);
+            let retcode = le_u32(data, 0);
+            let extra_data = ret.map(|mut ret| {
+                let len = cmp::min(data.len() - 4, ret.len());
+                ret[..len].copy_from_slice(&data[4..(len + 4)]);
+                ret.truncate(len);
+                ret
+            });
+            future.complete(CallResult {
+                retcode,
+                extra_data,
+            });
+            return Ok(());
         }
         Err(EINVAL)
     }
@@ -1069,36 +1366,34 @@ impl AFKEndpoint {
         if client.crashed.load(Acquire) {
             return Err(ENODEV);
         }
-        if client.epic_v4
-            && self
-                .calls
-                .iter()
-                .any(|c| matches!(c, Some(CallSlot::Abandoned)))
-        {
-            // Replies carry no tag here: until the reply to the abandoned call
-            // has arrived, a new call's reply could not be told from it.
-            dev_dbg!(
-                client.dev,
-                "Endpoint {:#04x} waits for a late reply, call refused",
-                self.index
-            );
-            return Err(EIO);
-        }
-        let Some(slot) = self.calls.iter().position(|c| c.is_none()) else {
-            dev_err!(
-                client.dev,
-                "Too many inflight calls on endpoint {}",
-                self.index
-            );
-            return Err(EIO);
+        let res = match self.calls.prepare_slot(client.epic_v4) {
+            Ok(res) => res,
+            Err(CallAllocError::WaitingLateReply) => {
+                // Replies carry no tag here: until the reply to the abandoned call
+                // has arrived, a new call's reply could not be told from it.
+                dev_dbg!(
+                    client.dev,
+                    "Endpoint {:#04x} waits for a late reply, call refused",
+                    self.index
+                );
+                return Err(EIO);
+            }
+            Err(CallAllocError::TooManyInflight) => {
+                dev_err!(
+                    client.dev,
+                    "Too many inflight calls on endpoint {}",
+                    self.index
+                );
+                return Err(EIO);
+            }
         };
         // Besides the generic return codes, a service may answer with the
         // request's own subtype and bit 7 set (the voice trigger's start,
         // 0x23, with 0xa3; its configure command, 0x22, with 0xa2). The
         // version 4 firmware echoes no tag to match such a reply by.
-        self.reply_subtypes[slot] = (!client.epic_v4).then_some(subtype | EPIC_SUBTYPE_REPLY_BIT);
+        let reply_subtype = (!client.epic_v4).then_some(subtype | EPIC_SUBTYPE_REPLY_BIT);
         let call = Arc::pin_init(FutureValue::pin_init(), GFP_KERNEL)?;
-        let tag = (slot + 1) as u16;
+        let tag = res.tag;
         let hdr_v2 = EPICHeader {
             version: 2,
             seq: self.seq,
@@ -1140,25 +1435,31 @@ impl AFKEndpoint {
         };
         let doorbell = self.write_entry(client, channel, EPIC_TYPE_NOTIFY, hdr_bytes, data)?;
         self.seq = self.seq.wrapping_add(1);
-        self.calls[slot] = Some(CallSlot::Pending(call.clone(), ret));
+        if let Some(evicted) =
+            self.calls
+                .install(res, client.epic_v4, reply_subtype, call.clone(), ret)
+        {
+            dev_dbg!(
+                client.dev,
+                "Endpoint {:#04x}: reclaimed abandoned tag {} for new tag {}",
+                self.index,
+                evicted,
+                tag
+            );
+        }
         if let Err(e) = rtkit.send_message(self.index, doorbell) {
             // The entry is in the ring and the next doorbell delivers it, so
-            // its reply still arrives; keep the tag reserved until it does.
-            self.calls[slot] = Some(CallSlot::Abandoned);
+            // its reply still arrives; keep the tag reserved until it does (or
+            // until EPIC v2 evicts the oldest abandoned slot with a new tag).
+            self.calls.abandon_slot(res.slot);
             return Err(e);
         }
         Ok(call)
     }
-    /// Gives up on `call`: its slot stays reserved until the reply arrives.
-    fn abandon_call(&mut self, call: &Arc<FutureValue<CallResult>>) {
-        for slot in self.calls.iter_mut() {
-            if let Some(CallSlot::Pending(pending, _)) = slot {
-                if Arc::ptr_eq(pending, call) {
-                    *slot = Some(CallSlot::Abandoned);
-                    return;
-                }
-            }
-        }
+    /// Gives up on `call`. Returns `true` if `call` was still pending and was
+    /// transitioned to abandoned, or `false` if its reply already completed it.
+    fn abandon_call(&mut self, call: &Arc<FutureValue<CallResult>>) -> bool {
+        self.calls.abandon_call(call)
     }
 }
 
@@ -1472,6 +1773,9 @@ struct AopData {
     setup_queue: Option<OwnedQueue>,
     /// A setup-port message could not be queued from the interrupt handler.
     setup_lost: Atomic<bool>,
+    /// The ambient light sensor's calibration file is missing, so the sensor
+    /// cannot report until the AOP starts again.
+    als_uncalibrated: Atomic<bool>,
     #[pin]
     setup: Mutex<SetupState>,
     /// Signalled after every setup-port message.
@@ -1656,21 +1960,43 @@ impl AopData {
         order.extend_from_slice(default, GFP_KERNEL)?;
         Ok(order)
     }
+
+    /// Older device trees supplied both orders for the whole 0x20..=0x2c
+    /// map. Later firmware also advertises services above it. Stop those
+    /// before AP IDLE, too. Other lists may deliberately omit endpoints.
+    fn fixup_sleep_orders(sleep: &mut KVec<u8>, wake: &mut KVec<u8>) -> Result {
+        if sleep.as_slice() != LEGACY_SLEEP_ORDER || wake.as_slice() != LEGACY_WAKE_ORDER {
+            return Ok(());
+        }
+
+        // Stop the additional services first and start them last, keeping
+        // 0x22 next to the AP power transition. Only started endpoints
+        // get a sleep request, and only stopped ones get a wake request.
+        let count = sleep.len();
+        for ep in AfkOrder::new(&[]).skip(count) {
+            sleep.push(ep, GFP_KERNEL)?;
+            wake.push(ep, GFP_KERNEL)?;
+        }
+        sleep.rotate_left(count);
+        Ok(())
+    }
+
     fn new(
         dev: &platform::Device<Core<'_>>,
         cfg: &AopHwConfig,
         setup_port: bool,
     ) -> Result<Arc<AopData>> {
-        let sleep_endpoints = Self::endpoint_order(
+        let mut sleep_endpoints = Self::endpoint_order(
             dev.as_ref(),
             c_str!("apple,sleep-endpoints"),
             cfg.sleep_endpoints,
         )?;
-        let wake_endpoints = Self::endpoint_order(
+        let mut wake_endpoints = Self::endpoint_order(
             dev.as_ref(),
             c_str!("apple,wake-endpoints"),
             cfg.wake_endpoints,
         )?;
+        Self::fixup_sleep_orders(&mut sleep_endpoints, &mut wake_endpoints)?;
         let registration_queue = OwnedQueue::new_ordered(c_str!("apple-aop"))?;
         let setup_queue = if setup_port {
             Some(OwnedQueue::new_ordered(c_str!("apple-aop-setup"))?)
@@ -1696,6 +2022,7 @@ impl AopData {
                     required_endpoints: cfg.required_endpoints,
                     setup_queue,
                     setup_lost: Atomic::new(false),
+                    als_uncalibrated: Atomic::new(false),
                     setup <- new_mutex!(SetupState::new(
                         cfg.setup_epmap_endpoints,
                         cfg.setup_wait_system_endpoints
@@ -1808,6 +2135,11 @@ impl AopData {
         channel: u32,
         name: &[u8],
     ) -> Result<()> {
+        // A sensor that cannot report gets no device: userspace would offer
+        // automatic brightness and poll it for a first reading forever.
+        if name == b"als" && self.als_uncalibrated.load(Acquire) {
+            return Ok(());
+        }
         let svc = EPICService {
             channel,
             endpoint: ep.index,
@@ -1862,11 +2194,17 @@ impl AopData {
         Ok(false)
     }
 
-    fn process_fakehid_report(&self, ep: &AFKEndpoint, ch: u32, data: &[u8]) -> Result<()> {
+    fn process_fakehid_report(
+        &self,
+        ep: &AFKEndpoint,
+        ch: u32,
+        data: &[u8],
+        sampled_us: u64,
+    ) -> Result<()> {
         let guard = self.hid_listeners.lock();
         for entry in &*guard {
             if entry.svc.endpoint == ep.index && entry.svc.channel == ch {
-                return entry.listener.process_fakehid_report(data);
+                return entry.listener.process_timed_report(data, sampled_us);
             }
         }
         Ok(())
@@ -2114,7 +2452,13 @@ impl AopData {
         if result.is_err() {
             self.sleep_undo();
         } else {
-            dev_dbg!(self.dev, "Endpoints stopped and AP idle notice answered for a sleep\n");
+            dev_dbg!(
+                self.dev,
+                "Sleep: stopped endpoint mask {:#x} (base {:#x}), AP idle {}\n",
+                self.sleep_stopped.load(Relaxed),
+                AFK_ENDPOINT_START,
+                self.ap_idle.load(Relaxed)
+            );
         }
         result
     }
@@ -2735,7 +3079,11 @@ impl AopData {
         if let Some(res) = call.wait_timeout(EPIC_CALL_TIMEOUT_MS) {
             return Ok(res);
         }
-        self.endpoints[ep_idx].lock().abandon_call(&call);
+        if !self.endpoints[ep_idx].lock().abandon_call(&call) {
+            if let Some(res) = call.try_take() {
+                return Ok(res);
+            }
+        }
         dev_err!(
             self.dev,
             "EPIC call {:#x} on channel {} timed out after {} ms{}",
@@ -3414,7 +3762,8 @@ impl AopData {
     /// node's firmware-name, before the AFK endpoints start. Without it the
     /// sensor answers property reads and accepts its reporting interval but
     /// never reports; the trusted side does not start it. A missing file is
-    /// not an error: the AOP's other services work without it.
+    /// not an error: the AOP's other services work without it, and the sensor
+    /// gets no device.
     ///
     /// Only firmware that asks for the ALS endpoint's setup buffer takes its
     /// calibration this way: T8140's fixed endpoint set includes it, and where
@@ -3451,6 +3800,7 @@ impl AopData {
                     &*name,
                     e
                 );
+                self.als_uncalibrated.store(true, Release);
                 return Ok(());
             }
         };
@@ -3700,9 +4050,12 @@ const HW_CFG_T6000: AopHwConfig = AopHwConfig {
     without_fw_regions: None,
     s2r_notice: AOP_S2R_ENDPOINTS | AOP_S2R_AP_IDLE,
 };
+/// `nCal` keeps the firmware's own value, as on T8112 and T6000: with 0 the
+/// T6020 accelerometer, gyroscope and devmotion6 services bind but never
+/// report.
 const HW_CFG_T6020: AopHwConfig = AopHwConfig {
     ec0p: 0x0100_00000000,
-    ncal: Some(0),
+    ncal: None,
     aopt: 0,
     alig: 64,
     patch_bootargs: true,
@@ -4248,6 +4601,71 @@ module_platform_driver! {
 mod tests {
     use super::*;
 
+    /// The packet of an accelerometer report of a J714c (T6050), without the report.
+    #[test]
+    fn test_report_header() {
+        const PACKET: [u8; 40] = [
+            0x02, 0x1e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0xe6, 0xe5, 0xc5, 0x00, 0x00,
+            0x00, 0x00, 0x16, 0x00, 0x00, 0x00, 0x02, 0x00, 0xc2, 0x00, 0xa0, 0xea, 0xd0, 0xc2,
+            0xe5, 0xc5, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+
+        let Some((fields, data)) = EPICHeaderFields::decode(&PACKET) else {
+            panic!();
+        };
+        assert_eq!(fields.category, EPIC_CATEGORY_REPORT);
+        assert_eq!(fields.subtype, EPIC_SUBTYPE_ACCEL_REPORT);
+        // 9.2 ms before the packet's own time, 3320178346.
+        assert_eq!(fields.sampled_us, 3_320_169_168);
+        assert!(data.is_empty());
+    }
+
+    #[test]
+    fn test_extended_sleep_map() -> Result {
+        let mut sleep = KVec::new();
+        let mut wake = KVec::new();
+        sleep.extend_from_slice(LEGACY_SLEEP_ORDER, GFP_KERNEL)?;
+        wake.extend_from_slice(LEGACY_WAKE_ORDER, GFP_KERNEL)?;
+        AopData::fixup_sleep_orders(&mut sleep, &mut wake)?;
+
+        // The extended map skips 0x28. No started endpoint may remain
+        // running at AP IDLE or stopped at the next sleep.
+        let started = 0x1feffu32;
+        let mut stopped = 0u32;
+        for _ in 0..2 {
+            for ep in AfkOrder::new(&sleep) {
+                stopped |= started & (1 << afk_endpoint_index(ep).ok_or(EINVAL)?);
+            }
+            assert_eq!(stopped, started);
+            for ep in AfkOrder::new(&wake) {
+                stopped &= !(1 << afk_endpoint_index(ep).ok_or(EINVAL)?);
+            }
+            assert_eq!(stopped, 0);
+        }
+
+        // Extra endpoints must bracket the old sequence, so 0x22 still
+        // stops last and starts first. Older firmware skips all four.
+        let extra = 0x2d..=0x30;
+        assert!(AfkOrder::new(&sleep).eq(Iterator::chain(
+            extra.clone(),
+            LEGACY_SLEEP_ORDER.iter().copied()
+        )));
+        assert!(AfkOrder::new(&wake).eq(Iterator::chain(LEGACY_WAKE_ORDER.iter().copied(), extra)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_explicit_sleep_subset() -> Result {
+        let mut sleep = KVec::new();
+        let mut wake = KVec::new();
+        sleep.extend_from_slice(LEGACY_SLEEP_ORDER, GFP_KERNEL)?;
+        wake.extend_from_slice(&[0x22, 0x20], GFP_KERNEL)?;
+        AopData::fixup_sleep_orders(&mut sleep, &mut wake)?;
+        assert_eq!(sleep.as_slice(), LEGACY_SLEEP_ORDER);
+        assert_eq!(wake.as_slice(), &[0x22, 0x20]);
+        Ok(())
+    }
+
     #[test]
     fn test_should_sleep_enter() {
         assert!(should_sleep_enter(true, false));
@@ -4266,5 +4684,251 @@ mod tests {
         assert_eq!(AFKEndpoint::stale_reply_result(true, true), Ok(()));
         // Freshly reprobed session after restore while sticky flag stays set: error.
         assert_eq!(AFKEndpoint::stale_reply_result(false, true), Err(ENOENT));
+    }
+
+    fn new_test_future() -> Arc<FutureValue<CallResult>> {
+        let Ok(fut) = Arc::pin_init(FutureValue::pin_init(), GFP_KERNEL) else {
+            panic!();
+        };
+        fut
+    }
+
+    fn prepare_ok(table: &CallTable, epic_v4: bool) -> SlotReservation {
+        let Ok(res) = table.prepare_slot(epic_v4) else {
+            panic!();
+        };
+        res
+    }
+
+    #[test]
+    fn test_call_table_v2_normal_and_own_reply() {
+        let mut table = CallTable::new();
+        let f1 = new_test_future();
+        let r1 = prepare_ok(&table, false);
+        assert_eq!(r1.tag, 1);
+        assert!(table
+            .install(
+                r1,
+                false,
+                Some(0x23 | EPIC_SUBTYPE_REPLY_BIT),
+                f1.clone(),
+                None
+            )
+            .is_none());
+
+        // Tag 0, unrelated subtype, and truncated payload are rejected without
+        // consuming the pending slot.
+        assert!(matches!(
+            table.match_reply(false, 0, EPIC_SUBTYPE_RETCODE, 4),
+            Err(e) if e == EINVAL
+        ));
+        assert!(matches!(
+            table.match_reply(false, r1.tag, 0x99 | 0x40, 4),
+            Err(e) if e == EINVAL
+        ));
+        assert!(matches!(
+            table.match_reply(false, r1.tag, 0x23 | EPIC_SUBTYPE_REPLY_BIT, 3),
+            Err(e) if e == EMSGSIZE
+        ));
+
+        // Own reply subtype matches the pending call and frees the slot.
+        assert!(matches!(
+            table.match_reply(false, r1.tag, 0x23 | EPIC_SUBTYPE_REPLY_BIT, 4),
+            Ok(ReplyMatch::Pending { future, .. }) if Arc::ptr_eq(&future, &f1)
+        ));
+
+        // Next call reuses slot 0 with a monotonic wire tag.
+        let f2 = new_test_future();
+        let r2 = prepare_ok(&table, false);
+        assert_eq!(r2.slot, 0);
+        assert_eq!(r2.tag, 2);
+        assert!(table
+            .install(
+                r2,
+                false,
+                Some(0x20 | EPIC_SUBTYPE_REPLY_BIT),
+                f2.clone(),
+                None
+            )
+            .is_none());
+        assert!(matches!(
+            table.match_reply(false, r2.tag, EPIC_SUBTYPE_RETCODE_PAYLOAD, 8),
+            Ok(ReplyMatch::Pending { future, .. }) if Arc::ptr_eq(&future, &f2)
+        ));
+    }
+
+    #[test]
+    fn test_call_table_v2_reclaims_abandoned_without_aliasing() {
+        let mut table = CallTable::new();
+
+        // Abandon all AOP_MAX_CALLS slots (simulating 8 timeouts / send errors).
+        for expected_tag in 1..=(AOP_MAX_CALLS as u16) {
+            let fut = new_test_future();
+            let res = prepare_ok(&table, false);
+            assert_eq!(res.tag, expected_tag);
+            assert!(table
+                .install(
+                    res,
+                    false,
+                    Some(0x20 | EPIC_SUBTYPE_REPLY_BIT),
+                    fut.clone(),
+                    None
+                )
+                .is_none());
+            assert!(table.abandon_call(&fut));
+        }
+
+        // The 9th call reclaims the oldest abandoned slot (slot 0, tag 1) with
+        // a brand-new monotonic tag (9) instead of failing with EIO.
+        let f9 = new_test_future();
+        let r9 = prepare_ok(&table, false);
+        assert_eq!(r9.slot, 0);
+        assert_eq!(r9.tag, (AOP_MAX_CALLS + 1) as u16);
+        assert_eq!(
+            table.install(
+                r9,
+                false,
+                Some(0x23 | EPIC_SUBTYPE_REPLY_BIT),
+                f9.clone(),
+                None
+            ),
+            Some(1)
+        );
+
+        // A late reply for evicted tag 1 is recognized via `retired` and does
+        // not complete or alias the live call with tag 9 in slot 0.
+        assert!(matches!(
+            table.match_reply(false, 1, 0x20 | EPIC_SUBTYPE_REPLY_BIT, 4),
+            Ok(ReplyMatch::Late { tag: 1 })
+        ));
+        // Duplicate late reply for tag 1 is now unmatched.
+        assert!(matches!(
+            table.match_reply(false, 1, EPIC_SUBTYPE_RETCODE_PAYLOAD, 4),
+            Ok(ReplyMatch::Unmatched)
+        ));
+
+        // A late reply for still-in-slot abandoned tag 2 clears slot 1.
+        assert!(matches!(
+            table.match_reply(false, 2, EPIC_SUBTYPE_RETCODE_PAYLOAD, 4),
+            Ok(ReplyMatch::Late { tag: 2 })
+        ));
+
+        // The real reply for tag 9 completes f9 cleanly.
+        assert!(matches!(
+            table.match_reply(false, r9.tag, 0x23 | EPIC_SUBTYPE_REPLY_BIT, 4),
+            Ok(ReplyMatch::Pending { future, .. }) if Arc::ptr_eq(&future, &f9)
+        ));
+
+        // Sustained bursts beyond AOP_MAX_CALLS + AOP_RETIRED_CALLS continue
+        // reclaiming slots cleanly without exhausting the endpoint.
+        for _ in 0..(AOP_MAX_CALLS + AOP_RETIRED_CALLS + 5) {
+            let fut = new_test_future();
+            let res = prepare_ok(&table, false);
+            assert_ne!(res.tag, 0);
+            table.install(
+                res,
+                false,
+                Some(0x20 | EPIC_SUBTYPE_REPLY_BIT),
+                fut.clone(),
+                None,
+            );
+            assert!(table.abandon_call(&fut));
+        }
+    }
+
+    #[test]
+    fn test_call_table_v2_tag_wrap_and_all_pending() {
+        let mut table = CallTable::new();
+        // Put tag 1 in slots[0] (abandoned) and tag 2 in retired[0], then wrap
+        // next_tag from u16::MAX past 0, 1, and 2 to 3.
+        let f1 = new_test_future();
+        let r1 = prepare_ok(&table, false);
+        table.install(r1, false, Some(0xa0), f1.clone(), None);
+        assert!(table.abandon_call(&f1));
+        table.retired[0] = Some(RetiredCall {
+            tag: 2,
+            reply_subtype: Some(0xa0),
+        });
+        table.next_tag = u16::MAX;
+
+        let f_max = new_test_future();
+        let r_max = prepare_ok(&table, false);
+        assert_eq!(r_max.tag, u16::MAX);
+        table.install(r_max, false, Some(0xa0), f_max.clone(), None);
+
+        let f_wrap = new_test_future();
+        let r_wrap = prepare_ok(&table, false);
+        assert_eq!(r_wrap.tag, 3);
+        table.install(r_wrap, false, Some(0xa0), f_wrap.clone(), None);
+
+        // Filling all AOP_MAX_CALLS slots with live Pending calls rejects the next.
+        let mut full = CallTable::new();
+        for _ in 0..AOP_MAX_CALLS {
+            let fut = new_test_future();
+            let res = prepare_ok(&full, false);
+            full.install(res, false, Some(0xa0), fut, None);
+        }
+        assert!(matches!(
+            full.prepare_slot(false),
+            Err(CallAllocError::TooManyInflight)
+        ));
+    }
+
+    #[test]
+    fn test_call_table_v4_refuses_while_abandoned_and_recovers() {
+        let mut table = CallTable::new();
+        let f1 = new_test_future();
+        let r1 = prepare_ok(&table, true);
+        assert_eq!(r1.slot, 0);
+        assert_eq!(r1.tag, 1);
+        assert!(table.install(r1, true, None, f1.clone(), None).is_none());
+
+        // Abandoning a v4 call blocks subsequent calls until its tagless reply arrives.
+        assert!(table.abandon_call(&f1));
+        assert!(matches!(
+            table.prepare_slot(true),
+            Err(CallAllocError::WaitingLateReply)
+        ));
+
+        // Tagless late reply (tag 0) clears the abandoned slot.
+        assert!(matches!(
+            table.match_reply(true, 0, EPIC_SUBTYPE_RETCODE, 4),
+            Ok(ReplyMatch::Late { tag: 1 })
+        ));
+
+        // Subsequent v4 call succeeds and completes on tagless reply.
+        let f2 = new_test_future();
+        let r2 = prepare_ok(&table, true);
+        assert_eq!(r2.slot, 0);
+        assert_eq!(r2.tag, 1);
+        table.install(r2, true, None, f2.clone(), None);
+        assert!(matches!(
+            table.match_reply(true, 0, EPIC_SUBTYPE_RETCODE_PAYLOAD, 8),
+            Ok(ReplyMatch::Pending { future, .. }) if Arc::ptr_eq(&future, &f2)
+        ));
+    }
+
+    #[test]
+    fn test_call_table_abandon_race_recovers_completed_future() {
+        let mut table = CallTable::new();
+        let fut = new_test_future();
+        let res = prepare_ok(&table, false);
+        table.install(res, false, Some(0xa0), fut.clone(), None);
+
+        // Simulate handle_ipc completing the call right as wait_timeout expired.
+        let Ok(ReplyMatch::Pending { future, .. }) =
+            table.match_reply(false, res.tag, EPIC_SUBTYPE_RETCODE, 4)
+        else {
+            panic!();
+        };
+        future.complete(CallResult {
+            retcode: 0x1234,
+            extra_data: None,
+        });
+
+        // abandon_call reports false (already completed) and try_take recovers it.
+        assert!(!table.abandon_call(&fut));
+        let recovered = fut.try_take().unwrap();
+        assert_eq!(recovered.retcode, 0x1234);
     }
 }

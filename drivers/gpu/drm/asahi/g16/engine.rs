@@ -737,8 +737,8 @@ pub(crate) struct Engine {
     /// The device's shared state, for the transport-error latch; set by the first poll or
     /// submission.
     pub(crate) shared: Option<Arc<Shared>>,
-    /// Authenticated GPU tick tuple captured by [`Firmware::retired_snapshot`] for the oldest
-    /// flight (`[start, end, 0, 0]` for compute; `[ta_start, ta_end, fs_start, fs_end]` for
+    /// Authenticated GPU tick tuple captured by [`Firmware::retired_snapshot_at`] for the
+    /// oldest flight (`[start, end, 0, 0]` for compute; `[ta_start, ta_end, fs_start, fs_end]` for
     /// render), reused by accounting without re-reading WC cells.
     pub(crate) retired_ticks: [u64; 4],
     /// Host compute ordinal, per-pipe compute ordinals, draw ordinal and per-render-pair draw
@@ -865,6 +865,28 @@ impl Engine {
             // the device mutex. Publication must never enter direct reclaim here.
             scratch: Some(Scratch::new_boxed()?),
         })
+    }
+
+    /// Counts from zero again for a new firmware, with nothing published. What waits stays.
+    pub(crate) fn hib_reset(&mut self) {
+        self.retired_ticks = [0; 4];
+        self.ordinal = 0;
+        self.pipe_ordinal = [0; sizes::COMPUTE_PIPES];
+        self.draw = 0;
+        self.pair_draw = [0; sizes::RENDER_PAIRS];
+        self.target = [0; sizes::COMPUTE_PIPES];
+        self.head = [0; sizes::COMPUTE_PIPES];
+        self.ta_target = [0; sizes::RENDER_PAIRS];
+        self.fs_target = [0; sizes::RENDER_PAIRS];
+        self.ta_head = [0; sizes::RENDER_PAIRS];
+        self.fs_head = [0; sizes::RENDER_PAIRS];
+        self.events = 0;
+        self.stage_seen = 0;
+        self.queue_registered = [false; sizes::COMPUTE_PIPES];
+        self.render_registered = [false; sizes::RENDER_PAIRS];
+        self.ta_registered = [false; sizes::RENDER_PAIRS];
+        self.progress_flight = [0; sizes::COMPUTE_PIPES + sizes::RENDER_PAIRS];
+        self.progress = [None; sizes::COMPUTE_PIPES + 2 * sizes::RENDER_PAIRS];
     }
 
     /// The oldest published prefix.
@@ -2925,6 +2947,8 @@ impl Firmware {
         engine_behind: bool,
     ) -> Result<(RenderRefs, bool, Arc<super::pools::PbEpoch>, u64)> {
         let generation = job.vm.generation;
+        job.resources
+            .hib_reseed_pb(alloc_slot, self.pools.hib_generation())?;
         let mut a = job
             .resources
             .prepare_pb_in_flight(alloc_slot, draw, render_pipelined)?;

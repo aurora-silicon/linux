@@ -206,14 +206,13 @@ unsigned long __thp_vma_allowable_orders(struct vm_area_struct *vma,
 
 		if (!cont_order || !vma_is_anonymous(vma))
 			return 0;
-		if (type != TVA_PAGEFAULT && type != TVA_SMAPS)
+		if (__vma_thp_disabled(vma, vm_flags, forced_collapse))
 			return 0;
-		if (__vma_thp_disabled(vma, vm_flags, false))
-			return 0;
-		if (subpage_pmd_mm(vma->vm_mm))
-			orders &= BIT(cont_order) | BIT(get_order(SZ_2M));
+		/* Only blocks can be collapsed. Contiguous PTEs come from faults. */
+		if (type == TVA_PAGEFAULT || type == TVA_SMAPS)
+			orders &= BIT(cont_order) | subpage_pmd_orders(vma->vm_mm);
 		else
-			orders &= BIT(cont_order);
+			orders &= subpage_pmd_orders(vma->vm_mm);
 		if (!orders)
 			return 0;
 	} else

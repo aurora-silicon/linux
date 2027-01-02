@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * GPU die temperature sensors of the T8132 (M4).
+ *
+ * The 18 SMC Tg0* keys are the GPU die temperature channels.  They read a
+ * powered-down placeholder below 10 C while the GPU is off, reported as no
+ * data; keys the running SMC lacks are skipped at probe.  The nodes are
+ * emitted after the board temperature channels so the existing hwmon
+ * indices do not change.
+ */
+
+&smc_hwmon {
+	/*
+	 * GPU die temperature sensors.  The SMC returns a powered-down
+	 * placeholder (below 10 C) while the GPU is off, reported as no
+	 * data; keys the running SMC lacks are skipped at probe.
+	 */
+	temperature-Tg0C {
+		apple,key-id = "Tg0C";
+		label = "GPU Tg0C";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0D {
+		apple,key-id = "Tg0D";
+		label = "GPU Tg0D";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0G {
+		apple,key-id = "Tg0G";
+		label = "GPU Tg0G";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0H {
+		apple,key-id = "Tg0H";
+		label = "GPU Tg0H";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0K {
+		apple,key-id = "Tg0K";
+		label = "GPU Tg0K";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0L {
+		apple,key-id = "Tg0L";
+		label = "GPU Tg0L";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0O {
+		apple,key-id = "Tg0O";
+		label = "GPU Tg0O";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0P {
+		apple,key-id = "Tg0P";
+		label = "GPU Tg0P";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0U {
+		apple,key-id = "Tg0U";
+		label = "GPU Tg0U";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0V {
+		apple,key-id = "Tg0V";
+		label = "GPU Tg0V";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0X {
+		apple,key-id = "Tg0X";
+		label = "GPU Tg0X";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0Y {
+		apple,key-id = "Tg0Y";
+		label = "GPU Tg0Y";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0d {
+		apple,key-id = "Tg0d";
+		label = "GPU Tg0d";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0e {
+		apple,key-id = "Tg0e";
+		label = "GPU Tg0e";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0j {
+		apple,key-id = "Tg0j";
+		label = "GPU Tg0j";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0k {
+		apple,key-id = "Tg0k";
+		label = "GPU Tg0k";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0m {
+		apple,key-id = "Tg0m";
+		label = "GPU Tg0m";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0n {
+		apple,key-id = "Tg0n";
+		label = "GPU Tg0n";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+};

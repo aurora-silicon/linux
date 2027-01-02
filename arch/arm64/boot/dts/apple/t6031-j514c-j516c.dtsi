@@ -80,32 +80,27 @@
 	apple,cpu-memory-floor = <0x21 2 0x25 4>;
 };
 
-&mcc {
-	apple,boot-dma-devices = <&pmp>;
+&pmp_report_venc0_sys {
 	status = "okay";
 };
 
-&dart_ave00 {
+&pmp_report_venc1_sys {
 	status = "okay";
 };
 
-&dart_ave01 {
+&pmp_report_msr0 {
 	status = "okay";
 };
 
-&ave0 {
+&pmp_report_msr1 {
 	status = "okay";
 };
 
-&dart_ave10 {
+&pmp_report_scodec {
 	status = "okay";
 };
 
-&dart_ave11 {
-	status = "okay";
-};
-
-&ave1 {
+&pmp_report_prores {
 	status = "okay";
 };
 
@@ -210,9 +205,45 @@
 /*
  * The T6031 video decoder snoops the CPU caches. Set here, not in
  * t6031.dtsi, because the T6034 boards share that file and are untested.
+ * Wire AVD, AVE, scaler and ProRes engines to their PMP performance requests
+ * here for the same reason.
  */
 &avd {
+	power-domains = <&ps_avd_sys>, <&pmp_report_avd_sys>;
+	power-domain-names = "core", "perf";
 	dma-coherent;
+};
+
+&ave0 {
+	power-domains = <&ps_venc0_dma>, <&ps_venc0_pipe4>,
+			<&ps_venc0_pipe5>, <&ps_venc0_me0>,
+			<&ps_venc0_me1>, <&pmp_report_venc0_sys>;
+	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
+};
+
+&ave1 {
+	power-domains = <&ps_venc1_dma>, <&ps_venc1_pipe4>,
+			<&ps_venc1_pipe5>, <&ps_venc1_me0>,
+			<&ps_venc1_me1>, <&pmp_report_venc1_sys>;
+	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
+};
+
+&scaler0 {
+	power-domains = <&ps_msr0>, <&ps_msr0_ase_core>, <&pmp_report_msr0>;
+};
+
+&scaler1 {
+	power-domains = <&ps_msr1>, <&ps_msr1_ase_core>, <&pmp_report_msr1>;
+};
+
+&apr0 {
+	power-domains = <&ps_scodec>, <&pmp_report_scodec>;
+	power-domain-names = "core", "perf";
+};
+
+&apr1 {
+	power-domains = <&ps_prores>, <&pmp_report_prores>;
+	power-domain-names = "core", "perf";
 };
 
 /* apple_sep enables the SEP and its DART when it loads. */

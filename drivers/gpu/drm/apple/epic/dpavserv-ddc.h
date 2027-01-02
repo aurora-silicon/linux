@@ -32,6 +32,13 @@
 /* DDC/CI messages are at most 39 bytes; an EDID block is 128. */
 #define DCPAV_I2C_MAX_DATA		128
 #define DCPAV_I2C_MSG_MAX		(DCPAV_I2C_HEADER + DCPAV_I2C_MAX_DATA)
+/*
+ * Firmware retries an unanswered DDC/CI I2C-over-AUX probe for ~6 s before
+ * returning a non-zero status (e.g. 0xe0114000 or 0xe0114103). Wait past that
+ * window so the caller receives -EREMOTEIO instead of timing out at 1 s and
+ * stacking additional in-flight I2C requests onto the DCP.
+ */
+#define DCPAV_I2C_TIMEOUT_MS		10000U
 
 #define DCPAV_I2C_W_STATUS		0x40
 #define DCPAV_I2C_W_CHIP		0x50

@@ -74,6 +74,22 @@ static inline bool apple_pmp_dvfs_word(u32 main_level, const u32 *class_levels,
 	return true;
 }
 
+/*
+ * Older bootloaders derived T6000/T6001 AVD's ADT performance request into
+ * class 0x21 only, leaving the main level (bits 4:0) at 0. On T6000/T6001 the
+ * PMP drives SOC0_AVD from the main level, so mirror class 0x21 into bits 4:0
+ * when the bootloader omitted it.
+ */
+static inline u64 apple_pmp_t600x_avd_dvfs_word(u64 word)
+{
+	u32 main_level = word & PMP_DVFS_MAIN_LEVEL_MAX;
+	u32 class21 = pmp_floor_level(word, PMP_DVFS_CLASS_FIRST);
+
+	if (!main_level && class21)
+		word |= class21;
+	return word;
+}
+
 /* The PTD request read, request update and acknowledgment apertures. */
 static inline bool apple_pmp_ranges_valid(const u8 *table, size_t len,
 					  u32 request_read, u32 request_write,

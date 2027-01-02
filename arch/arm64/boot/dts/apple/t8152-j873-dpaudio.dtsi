@@ -28,7 +28,7 @@
 			port@0 {
 				reg = <0>;
 				dpaudio0_dcp: endpoint {
-					remote-endpoint = <&dcp_iboot_audio>;
+					remote-endpoint = <&dcp_audio>;
 				};
 			};
 		};
@@ -48,7 +48,7 @@
 			port@0 {
 				reg = <0>;
 				dpaudio1_dcpext0: endpoint {
-					remote-endpoint = <&dcpext_iboot_audio>;
+					remote-endpoint = <&dcpext0_audio>;
 				};
 			};
 		};
@@ -68,7 +68,7 @@
 			port@0 {
 				reg = <0>;
 				dpaudio2_dcpext1: endpoint {
-					remote-endpoint = <&dcpext1_iboot_audio>;
+					remote-endpoint = <&dcpext1_audio>;
 				};
 			};
 		};
@@ -192,42 +192,42 @@
 	};
 };
 
-&dcp_iboot {
+&dcp {
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
 
 		port@0 {
 			reg = <0>;
-			dcp_iboot_audio: endpoint {
+			dcp_audio: endpoint {
 				remote-endpoint = <&dpaudio0_dcp>;
 			};
 		};
 	};
 };
 
-&dcpext_iboot {
+&dcpext0 {
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
 
 		port@0 {
 			reg = <0>;
-			dcpext_iboot_audio: endpoint {
+			dcpext0_audio: endpoint {
 				remote-endpoint = <&dpaudio1_dcpext0>;
 			};
 		};
 	};
 };
 
-&dcpext1_iboot {
+&dcpext1 {
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
 
 		port@0 {
 			reg = <0>;
-			dcpext1_iboot_audio: endpoint {
+			dcpext1_audio: endpoint {
 				remote-endpoint = <&dpaudio2_dcpext1>;
 			};
 		};

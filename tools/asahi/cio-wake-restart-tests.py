@@ -247,7 +247,7 @@ static u32 readl(const void *p) { (void)p; readl_calls++; return 0; }
 static int system_freezable_wq, system_dfl_wq;
 static bool s2idle_teardown, router_sleep, resume_recovery, ratelimit_allow, peer_present, tears_down_flag;
 static bool pcie_present, expect_unlocked_on_mod, domain_aborted;
-static int t6050_sleep_restart_ms, fault_notifies, restore_notifies;
+static int fault_notifies, restore_notifies;
 static int domain_suspend_calls, domain_resume_calls;
 static struct platform_device pcie_pdev;
 
@@ -315,12 +315,37 @@ static void apple_cio_lstx_hold(struct apple_cio *acio, bool h)
 	lstx_hold_calls++;
 	lstx_hold_last_high = h;
 }
-static void apple_cio_test_log_guards(struct apple_cio *acio) { (void)acio; }
 static void apple_cio_power_down(struct apple_cio *acio) { (void)acio; }
 static void apple_t6040_cio_router_stopped(void *p) { (void)p; }
+#define APPLE_CIO_PM_POST_S2IDLE	0
+#define APPLE_CIO_PM_POST_HIB_CLEAR	1
+#define APPLE_CIO_PM_POST_RESTART	2
+#define APPLE_CIO_PM_POST_DP		3
+
+static bool apple_cio_pm_post_busy(struct apple_cio *acio)
+{
+	(void)acio;
+	return false;
+}
+static void apple_cio_pm_post_defer(struct apple_cio *acio, unsigned int bit)
+{
+	(void)acio;
+	(void)bit;
+}
+static void apple_cio_pm_post_restart_locked(struct apple_cio *acio, bool *owed,
+					     bool *early, unsigned int *delay)
+{
+	*owed = acio->sleep_restart_owed;
+	*early = acio->sleep_aborted_early;
+	*delay = acio->sleep_t6050 ?
+		 0 :
+		 APPLE_CIO_SLEEP_RESTART_FALLBACK_MS;
+	acio->sleep_aborted_early = false;
+	acio->sleep_hibernation = false;
+}
 static bool apple_cio_sleep_tears_down(struct apple_cio *acio) { (void)acio; return tears_down_flag; }
-static void apple_cio_sleep_close_owed(struct apple_cio *acio) { assert(!forbid_blocking_lock); (void)acio; }
-static int apple_cio_sleep_teardown(struct apple_cio *acio, bool hib) { (void)acio; (void)hib; return 0; }
+static int apple_cio_sleep_close_owed(struct apple_cio *acio) { assert(!forbid_blocking_lock); (void)acio; return 0; }
+static int apple_cio_sleep_teardown(struct apple_cio *acio, bool hib, bool trylock) { (void)acio; (void)hib; (void)trylock; return 0; }
 static int apple_nhi_cio_suspend(struct apple_nhi *anhi) { (void)anhi; return 0; }
 static int apple_nhi_cio_resume(struct apple_nhi *anhi) { (void)anhi; return 0; }
 static bool apple_nhi_pcie_link_kept(struct apple_cio *acio) { (void)acio; return false; }

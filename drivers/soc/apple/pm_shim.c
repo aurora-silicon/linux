@@ -17,6 +17,7 @@
 #include <linux/kexec.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/mfd/syscon.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
@@ -38,8 +39,10 @@
 #include "shim.h"
 
 /* The state word of a PMGR power domain, as pmgr-pwrstate has it. */
+#define SEP_PS_AUTO_ENABLE	BIT(28)
 #define SEP_PS_DEV_DISABLE	BIT(10)
 #define SEP_PS_ACTUAL		GENMASK(7, 4)
+#define SEP_PS_TARGET		GENMASK(3, 0)
 
 /*
  * After its sleep request, the enclave has gone down: DEV_DISABLE where its firmware sets
@@ -153,6 +156,34 @@ static struct notifier_block sep_reboot_nb = {
 	.notifier_call = sep_reboot_notify,
 };
 
+/*
+ * Asked before a deep sleep starts, while it can still become s2idle. The lock keeps an unbind
+ * from freeing what @sep_pm_silent uses while it waits for the enclave.
+ */
+static bool (*sep_pm_silent)(void);
+static DEFINE_MUTEX(sep_pm_silent_lock);
+
+static bool sep_pm_deep_vetoed(struct device *dev)
+{
+	guard(mutex)(&sep_pm_silent_lock);
+	return sep_pm_silent && sep_pm_silent();
+}
+
+int sep_pm_veto_register(void *ptr, bool (*silent)(void))
+{
+	scoped_guard(mutex, &sep_pm_silent_lock)
+		sep_pm_silent = silent;
+
+	return devm_apple_sleep_deep_veto(ptr, sep_pm_deep_vetoed);
+}
+
+/* Returns only once the enclave isn't being asked any more. */
+void sep_pm_veto_unregister(void)
+{
+	guard(mutex)(&sep_pm_silent_lock);
+	sep_pm_silent = NULL;
+}
+
 /* The enclave's own domain is the first one its node lists. */
 static int sep_pm_domain(struct device *dev, struct regmap **regmap, u32 *offset)
 {
@@ -200,8 +231,8 @@ int sep_pm_wait_gated(void *ptr, unsigned int timeout_ms)
 int sep_pm_clear_dev_disable(void *ptr)
 {
 	struct regmap *regmap;
-	u32 offset, val;
-	int ret;
+	u32 offset, val, target;
+	int ret, poll_ret;
 
 	ret = sep_pm_domain(ptr, &regmap, &offset);
 	if (ret)
@@ -211,7 +242,23 @@ int sep_pm_clear_dev_disable(void *ptr)
 	if (ret || !(val & SEP_PS_DEV_DISABLE))
 		return ret;
 
-	return regmap_write(regmap, offset, val & ~SEP_PS_DEV_DISABLE);
+	target = FIELD_GET(SEP_PS_TARGET, val);
+	ret = regmap_write(regmap, offset, val & ~SEP_PS_DEV_DISABLE);
+	if (ret || !target || (val & SEP_PS_AUTO_ENABLE))
+		return ret;
+
+	poll_ret = read_poll_timeout(regmap_read, ret,
+				     ret || FIELD_GET(SEP_PS_ACTUAL, val) == target,
+				     10, 50 * USEC_PER_MSEC, false,
+				     regmap, offset, &val);
+	if (ret)
+		return ret;
+	if (poll_ret)
+		dev_warn(ptr,
+			 "SEP power domain stayed at %#x after clearing DEV_DISABLE\n",
+			 val);
+
+	return 0;
 }
 
 /* The enclave's DART, the first one its node lists, with a reference held. */
@@ -259,7 +306,7 @@ int sep_pm_dart_prepare(void *ptr)
  */
 bool sep_pm_platform_commit(void)
 {
-	return apple_sleep_commit_stops_coprocs();
+	return apple_sleep_commit_stops_coprocs() || apple_sleep_enclave_managed();
 }
 
 void sep_pm_dart_restore(void *ptr)
@@ -336,6 +383,9 @@ static int sep_pm_commit_stop(void *data)
 	bool prepared = false;
 	int ret = 0;
 
+	if (apple_sleep_enclave_managed() && !apple_sleep_sep_stop_allowed(false))
+		return -EOPNOTSUPP;
+
 	c->sent = false;
 	c->answered = false;
 	c->answer_us = 0;
@@ -367,6 +417,10 @@ static int sep_pm_commit_stop(void *data)
 	}
 	if (xchg(&sleep_refuse_before_send, false)) {
 		dev_info(c->dev, "test: precommit refusal before SEP SLEEP; request not sent\n");
+		ret = -ECANCELED;
+		goto out;
+	}
+	if (apple_sleep_enclave_managed() && !apple_sleep_sep_stop_allowed(true)) {
 		ret = -ECANCELED;
 		goto out;
 	}
@@ -524,6 +578,8 @@ int sep_pm_commit_finish(void *ptr)
 
 	if (!c->registered || c->dev != ptr)
 		return -ENOENT;
+	if (apple_sleep_enclave_managed())
+		dev_dbg(c->dev, "SEP managed finish sent %u\n", c->sent);
 	if (c->sent && !pm_resume_via_firmware())
 		panic("SEP SLEEP was sent without a physical sleep/wake");
 	apple_sleep_enclave_unregister(c->dev);
@@ -551,7 +607,7 @@ static int __maybe_unused sep_pm_suspend(struct device *dev)
 	int (*sleep)(void) = READ_ONCE(sep_pm_sleep);
 	int ret;
 
-	if (!pm_suspend_via_firmware() || !sleep)
+	if (!sleep || (!pm_suspend_via_firmware() && !apple_sleep_enclave_managed()))
 		return 0;
 
 	WRITE_ONCE(sep_pm_suspending, true);

@@ -30,14 +30,18 @@ use kernel::{
 };
 
 use super::hw::{SleepSram, SleepStop};
+use super::job::{self, Completions};
 use super::recovery::now_ns;
 use super::regs::{self, ASC_RUN};
 use super::{Firmware, Gpu, Shared};
 use crate::driver::{AsahiPlatformDriverData, SleepOps};
+use crate::gpu::HibRestoreContain;
 
 /// Time work in flight gets to finish before the sleep is refused.
 const DRAIN_NS: u64 = 3_000_000_000;
 const DRAIN_TICK_MS: i64 = 2;
+/// Jobs that can wait for the firmware's start after a hibernation without an allocation.
+const HIB_JOBS: usize = 128;
 
 extern "C" {
     fn asahi_g16_tvm_enable(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
@@ -321,8 +325,12 @@ impl Shared {
             return Ok(());
         }
         if self.sleeping.load(Ordering::Acquire) {
-            // After a sleep refused past the stop, only the domain is left to lower.
+            // After a sleep refused past the stop, or on a GPU that a hibernation lost, only the
+            // domain is left to lower.
             self.lower_domain();
+            if self.hib_closed.load(Ordering::Acquire) {
+                self.hib_lowered.store(true, Ordering::Release);
+            }
             return Ok(());
         }
         if self.crashed.load(Ordering::Acquire) {
@@ -370,6 +378,62 @@ impl Shared {
                 Err(error)
             }
         }
+    }
+
+    /// Waits for quiet and closes publication for a hibernation. The firmware keeps running, idle:
+    /// after a stop with no real wake it wouldn't start again. A refusal changes nothing.
+    fn hib_close(self: &Arc<Self>) -> Result {
+        // A sleep refused past the stop already closed publication and left nothing running.
+        if self.sleeping.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let lost = self.crashed.load(Ordering::Acquire);
+        if !lost {
+            self.wait_quiet(now_ns().saturating_add(DRAIN_NS))?;
+        }
+        self.sleeping.store(true, Ordering::Release);
+        self.join_workers();
+        self.hib_closed.store(true, Ordering::Release);
+        if lost {
+            return Ok(());
+        }
+        let quiet = match self.state.lock().as_deref_mut() {
+            Some(firmware) => firmware.sleep_quiet().inspect(|&quiet| {
+                if quiet {
+                    // The image must not hold the floors as taken, as for a sleep.
+                    firmware.power.release_clpc_now();
+                }
+            }),
+            None => Err(ENODEV),
+        };
+        match quiet {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                self.hib_reopen();
+                Err(EBUSY)
+            }
+            Err(error) => {
+                self.hib_reopen();
+                Err(error)
+            }
+        }
+    }
+
+    /// Reopens publication to the firmware that never stopped.
+    fn hib_reopen(self: &Arc<Self>) {
+        // A lost GPU stays closed. No poll pass comes to fail what is queued.
+        if self.crashed.load(Ordering::Acquire) {
+            if self.hib_closed.load(Ordering::Acquire) {
+                self.hib_failed(self.check().err().unwrap_or(EIO));
+            }
+            return;
+        }
+        if !self.hib_closed.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        self.feed.resume();
+        self.sleeping.store(false, Ordering::Release);
+        self.poll_now();
     }
 
     /// Keeps the firmware stopped after a sleep that never reached the hardware. False if
@@ -457,6 +521,21 @@ impl Gpu {
 
     /// Called after every device resumed, whether or not the sleep reached the hardware.
     fn sleep_complete(&self) {
+        // Closed by a hibernation, not by a sleep. Still so here only after a power-off, with the
+        // firmware yet to start (the PM notifier does that) or the device lost. A later sleep
+        // lowered the lost one's domain: raise it, as for any other lost GPU.
+        if self.shared.hib_closed.load(Ordering::Acquire) {
+            if self.shared.hib_lowered.swap(false, Ordering::AcqRel) {
+                if let Err(error) = self.shared.raise_domain() {
+                    dev_warn!(
+                        self.shared.dev.as_ref(),
+                        "GPU domain not back after the sleep: {:?}\n",
+                        error
+                    );
+                }
+            }
+            return;
+        }
         if !self.shared.sleeping.load(Ordering::Acquire) {
             return;
         }
@@ -518,9 +597,307 @@ impl Gpu {
     }
 }
 
-/// g16 has not opted into hibernation-restore containment; it keeps its
-/// current behaviour via the no-op default.
-impl crate::gpu::HibRestoreContain for Gpu {}
+impl Firmware {
+    /// Whether the memory that a firmware reads may be written: nothing is published, and no
+    /// firmware runs. Needs the GPU's domain on.
+    fn hib_check_idle(&self) -> Result {
+        if !self.engine.flights.is_empty() || self.recovery.failed().is_some() {
+            return Err(EBUSY);
+        }
+        super::boot::hib_check_stopped(&self.session)
+    }
+
+    /// Everything a new firmware needs in memory, as at the first start, with the live VMs' roots
+    /// and none of the old firmware's state. After [`Self::hib_check_idle`].
+    fn hib_prepare(&mut self, cold: KVec<u64>) -> Result {
+        self.init.hib_rewrite()?;
+        self.channels.hib_reset()?;
+        self.graph.hib_clear()?;
+        self.engine.hib_reset();
+        self.power.hib_reset();
+        self.pools.invalidate();
+        self.slots.restart_compute_uma();
+        self.slots.invalidate_scrub();
+        regs::mb();
+        let uat = self.session.uat();
+        {
+            let mut window = self.objects.window.lock();
+            window.hib_reset(cold);
+            window.bootstrap(self.session.dev.as_ref(), &uat)?;
+        }
+        let bound = uat.hib_restore_bindings()?;
+        super::uat::tlbi_all();
+        uat.check_adopted_bindings()?;
+        dev_info!(
+            self.session.dev,
+            "GPU restart: tables and objects ready, {} address spaces kept\n",
+            bound
+        );
+        Ok(())
+    }
+
+    fn hib_start(&mut self, loader: Option<&super::regs::Mapping>) -> Result {
+        super::boot::hib_start(
+            &mut self.session,
+            &mut self.events,
+            &self.init,
+            &mut self.channels,
+            &self.objects.window,
+            self.cfg,
+            loader,
+        )?;
+        self.init_graphs()
+    }
+}
+
+impl Shared {
+    /// After a power-off, before anything is thawed: programs may change their address spaces
+    /// from then on, which needs the tables in place.
+    fn hib_cold_prepare(&self) -> Result {
+        // Before anything is changed: whether the firmware can be started later at all.
+        if !self.pm_notified.load(Ordering::Acquire) {
+            return Err(ENODEV);
+        }
+        let start = match self.state.lock().as_deref() {
+            Some(firmware) => firmware.session.adt.layout.start,
+            None => return Err(ENODEV),
+        };
+        if start != super::hw::Start::Wake25G83 {
+            return Err(ENOTSUPP);
+        }
+        // Not under the locks below, which are also taken where fences are signalled.
+        let mut events = super::event::Events::new();
+        events.reserve()?;
+        let recovery = super::recovery::Recovery::new()?;
+        let cold = super::uat::Window::cold_buffer()?;
+        let mut saved = 0;
+        // SAFETY: `dev` is the live GPU device and `saved` is writable.
+        kernel::error::to_result(unsafe {
+            asahi_g17_power_auto_off(self.dev.as_raw().cast(), &mut saved)
+        })?;
+        self.sleep_ps.store(saved, Ordering::Relaxed);
+        self.hib_cold_tables(saved, events, recovery, cold)
+            .inspect_err(|_| self.hib_auto_on())
+    }
+
+    /// Gives the GPU's domain the automatic power management back that the preparation switched
+    /// off, or it would stay off until a reboot.
+    fn hib_auto_on(&self) {
+        let saved = self.sleep_ps.load(Ordering::Relaxed);
+        // SAFETY: `dev` is the live GPU device.
+        let ret = unsafe { asahi_g17_power_auto_on(self.dev.as_raw().cast(), saved) };
+        if ret != 0 {
+            dev_warn!(self.dev.as_ref(), "GPU domain, automatic on: {}\n", ret);
+        }
+    }
+
+    /// The part of the preparation that needs the GPU's domain on.
+    fn hib_cold_tables(
+        &self,
+        saved: u32,
+        mut events: super::event::Events,
+        recovery: super::recovery::Recovery,
+        cold: KVec<u64>,
+    ) -> Result {
+        // SAFETY: `dev` is the live GPU device.
+        let enabled =
+            kernel::error::to_result(unsafe { asahi_g16_tvm_enable(self.dev.as_raw().cast()) });
+        // Also after a failure, as its automatic power management is off since above.
+        // SAFETY: `dev` is the live GPU device.
+        let raised = kernel::error::to_result(unsafe {
+            asahi_g17_power_raise(self.dev.as_raw().cast(), saved)
+        });
+        enabled?;
+        raised?;
+        // Before the first write. Nothing publishes in between: publication is closed.
+        let generation = match self.state.lock().as_deref_mut() {
+            Some(firmware) => {
+                firmware.hib_check_idle()?;
+                firmware.pools.hib_advance()
+            }
+            None => return Err(ENODEV),
+        };
+        self.vms.hib_reseed(generation)?;
+        let mut state = self.state.lock();
+        let firmware = state.as_deref_mut().ok_or(ENODEV)?;
+        events.configure_telemetry(
+            firmware.cfg.telemetry_protocol,
+            firmware.power.top,
+            super::stats::MAX_AGE_NS,
+        );
+        firmware.hib_prepare(cold)?;
+        firmware.events = events;
+        firmware.recovery = recovery;
+        Ok(())
+    }
+
+    /// The GPU does not come back: fails what programs had queued, as no poll pass comes to do it.
+    fn hib_failed(&self, error: Error) {
+        let mut done = Completions::new();
+        if let Some(firmware) = self.state.lock().as_deref_mut() {
+            firmware.fail_stop(error, &mut done);
+        }
+        self.fail_stop(error);
+        job::complete_all(done);
+        self.notify_wedged();
+    }
+
+    /// Starts the firmware without the device lock, which is also taken where fences are
+    /// signalled: the start waits for the PMP and for RTKit, whose worker allocates. Nothing else
+    /// finds the firmware meanwhile, and new jobs wait in `hib_jobs`. Also returns whether the
+    /// start switched the domain's automatic power management on.
+    fn hib_start(
+        self: &Arc<Self>,
+        loader: Option<&super::regs::Mapping>,
+    ) -> (Result, bool) {
+        // Before the locks: under them the list can only grow without reclaim, and a failure costs
+        // a program its queue. If this allocation fails, the list grows as it is filled.
+        let jobs = KVec::with_capacity(HIB_JOBS, GFP_KERNEL).unwrap_or_default();
+        let mut firmware = {
+            let mut state = self.state.lock();
+            let Some(firmware) = state.take() else {
+                return (Err(ENODEV), false);
+            };
+            *self.hib_jobs.lock() = Some(jobs);
+            firmware
+        };
+        let result = firmware.hib_start(loader);
+        let automatic = firmware.session.auto_pm_enabled();
+        let mut done = Completions::new();
+        let jobs = {
+            let mut state = self.state.lock();
+            let mut jobs = self.hib_jobs.lock().take().unwrap_or_default();
+            // Publication is still closed: these only join the engine's queue, in order.
+            for (job, accepted) in jobs.iter_mut() {
+                *accepted = self.submit_locked(&mut firmware, job.clone(), &mut done);
+            }
+            *state = Some(firmware);
+            jobs
+        };
+        job::complete_all(done);
+        for (job, accepted) in jobs {
+            if let Err(error) = accepted {
+                job.refused(error);
+            }
+        }
+        (result, automatic)
+    }
+
+    /// After the PMP's own restore: starts the firmware and reopens publication.
+    fn hib_cold_start(self: &Arc<Self>) {
+        if !self.hib_cold.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let started = now_ns();
+        // Mapped here, as in the preparation: not under the lock.
+        let table = match self.state.lock().as_deref() {
+            Some(firmware) => super::boot::loader_table(&firmware.session, &firmware.init),
+            None => None,
+        };
+        let loader = table
+            .map(|(phys, size)| super::regs::Mapping::write_combined(phys, size))
+            .transpose();
+        let (result, automatic) = match &loader {
+            Ok(loader) => self.hib_start(loader.as_ref()),
+            Err(error) => (Err(*error), false),
+        };
+        // Also after a failure. As after a sleep, before the PMP's request is set.
+        if !automatic {
+            self.hib_auto_on();
+        }
+        self.sleep_epoch.fetch_add(1, Ordering::AcqRel);
+        match result {
+            Ok(()) => {
+                self.pmp_request(true);
+                dev_info!(
+                    self.dev.as_ref(),
+                    "GPU firmware started again after the power-off, in {} us\n",
+                    now_ns().saturating_sub(started) / 1000
+                );
+                self.hib_reopen();
+            }
+            Err(error) => {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "GPU firmware did not start after the power-off: {:?}\n",
+                    error
+                );
+                self.hib_failed(error);
+            }
+        }
+    }
+}
+
+/// Whether the machine was powered off between the image and this restore.
+fn hib_cold() -> bool {
+    // SAFETY: Reads a global hibernation state flag.
+    crate::gpu::hib_restore_is_cold(unsafe { bindings::pm_hibernate_restored_cold() })
+}
+
+/// After a power-off the firmware starts from zero, as at a boot: its data and the page tables it
+/// shares with the driver are in reserved memory, which the image doesn't hold. The programs'
+/// queues are the driver's alone, and they and their address spaces stay. If it doesn't start, the
+/// device is lost until a reboot, and the system stays up.
+impl HibRestoreContain for Gpu {
+    fn hib_restore_contain(&self) {
+        if hib_cold() {
+            // Publication stays closed, so that no worker reads a register of the dead firmware.
+            self.shared.sleeping.store(true, Ordering::Release);
+            self.shared.hib_closed.store(true, Ordering::Release);
+            // The image may be from a dark wake. The firmware that was kept stopped for the
+            // resume is gone: the PM notifier must not restart it.
+            self.shared.sleep_dark_held.store(false, Ordering::Release);
+            if !self.shared.crashed.load(Ordering::Acquire) {
+                self.shared.hib_cold.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn hib_freeze(&self) -> Result {
+        self.shared.hib_close().inspect_err(|error| {
+            dev_warn!(
+                self.shared.dev.as_ref(),
+                "GPU refused hibernation: {:?}\n",
+                error
+            );
+        })
+    }
+
+    fn hib_thaw(&self) {
+        self.shared.hib_reopen();
+    }
+
+    fn holds_pd_across_freeze(&self) -> bool {
+        true
+    }
+
+    fn hib_poweroff(&self) -> Result {
+        self.hib_freeze()
+    }
+
+    fn hib_restore(&self, _start_cpu: &dyn Fn(), _stop_cpu: &dyn Fn()) {
+        // Also the end of a hibernation that failed to power off.
+        if !hib_cold() {
+            self.shared.hib_reopen();
+            return;
+        }
+        if !self.shared.hib_cold.load(Ordering::Acquire) {
+            // Lost before the image: the same.
+            self.shared
+                .hib_failed(self.shared.check().err().unwrap_or(EIO));
+            return;
+        }
+        if let Err(error) = self.shared.hib_cold_prepare() {
+            self.shared.hib_cold.store(false, Ordering::Release);
+            dev_err!(
+                self.shared.dev.as_ref(),
+                "GPU not ready for a start after the power-off: {:?}\n",
+                error
+            );
+            self.shared.hib_failed(error);
+        }
+    }
+}
 
 /// # Safety
 ///
@@ -568,11 +945,76 @@ unsafe extern "C" fn sleep_suspend_noirq(dev: *mut bindings::device) -> core::ff
     unsafe { asahi_sleep_pd_suspend_noirq_hold(dev.cast(), hold_firmware) }
 }
 
+/// Before the image is taken.
+unsafe extern "C" fn sleep_freeze(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by the PM core with a bound GPU device.
+    match unsafe { sleep_gpu(dev) } {
+        Some(gpu) => kernel::error::from_result(|| gpu.hib_freeze().map(|_| 0)),
+        None => 0,
+    }
+}
+
+/// The firmware runs on while the image is taken: its domain stays on. The same for `poweroff`,
+/// which only a hibernation through a platform driver has. That can still fail, and
+/// `restore_noirq` ends the hold then as well.
+unsafe extern "C" fn sleep_freeze_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by the PM core with a bound GPU device.
+    let hold = unsafe { sleep_gpu(dev) }.is_some_and(|gpu| gpu.holds_pd_across_freeze());
+    // SAFETY: `dev` is a bound GPU device with sleep_pd initialized at probe.
+    unsafe { asahi_sleep_pd_suspend_noirq_hold(dev.cast(), hold) }
+}
+
+/// The image is taken, or the hibernation failed.
+unsafe extern "C" fn sleep_thaw(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by the PM core with a bound GPU device.
+    if let Some(gpu) = unsafe { sleep_gpu(dev) } {
+        gpu.hib_thaw();
+    }
+    0
+}
+
+/// Before the power-off, with the image written.
+unsafe extern "C" fn sleep_poweroff(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by the PM core with a bound GPU device.
+    match unsafe { sleep_gpu(dev) } {
+        Some(gpu) => kernel::error::from_result(|| gpu.hib_poweroff().map(|_| 0)),
+        None => 0,
+    }
+}
+
+/// On the restored kernel, before any worker runs: the hold the image was taken with goes, and
+/// after a power-off publication stays closed until another firmware runs.
+unsafe extern "C" fn sleep_restore_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by the PM core with a bound GPU device.
+    let ret = unsafe { crate::driver::sleep_resume_noirq(dev) };
+    // SAFETY: Called by the PM core with a bound GPU device.
+    if let Some(gpu) = unsafe { sleep_gpu(dev) } {
+        gpu.hib_restore_contain();
+    }
+    ret
+}
+
+unsafe extern "C" fn sleep_restore(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by the PM core with a bound GPU device.
+    if let Some(gpu) = unsafe { sleep_gpu(dev) } {
+        gpu.hib_restore(&|| (), &|| ());
+    }
+    0
+}
+
 static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     prepare: Some(sleep_prepare),
     complete: Some(sleep_complete),
     suspend_noirq: Some(sleep_suspend_noirq),
     resume_noirq: Some(crate::driver::sleep_resume_noirq),
+    freeze: Some(sleep_freeze),
+    freeze_noirq: Some(sleep_freeze_noirq),
+    thaw_noirq: Some(crate::driver::sleep_resume_noirq),
+    thaw: Some(sleep_thaw),
+    poweroff: Some(sleep_poweroff),
+    poweroff_noirq: Some(sleep_freeze_noirq),
+    restore_noirq: Some(sleep_restore_noirq),
+    restore: Some(sleep_restore),
     // SAFETY: All-zero is the absence of every other callback.
     ..unsafe { core::mem::zeroed() }
 });
@@ -581,6 +1023,7 @@ unsafe extern "C" fn sleep_post_suspend(dev: *mut bindings::device) {
     // SAFETY: Called by the PM notifier while `dev` is bound.
     if let Some(gpu) = unsafe { sleep_gpu(dev) } {
         gpu.sleep_dark_finish();
+        gpu.shared.hib_cold_start();
     }
 }
 
@@ -588,7 +1031,9 @@ pub(super) fn register_pm_notify(shared: &Shared) -> Result {
     // SAFETY: `dev` is the live GPU device; devm unregisters on unbind.
     kernel::error::to_result(unsafe {
         asahi_g16_register_pm_notify(shared.dev.as_raw().cast(), sleep_post_suspend)
-    })
+    })?;
+    shared.pm_notified.store(true, Ordering::Release);
+    Ok(())
 }
 
 /// The G16 driver's sleep callbacks.

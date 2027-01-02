@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Run both PMPs of an M5 Ultra (ADT pmp0 and pmp1, dart-pmp0 and dart-pmp1).
+ *
+ * Each die has its own PMP. It runs the control loop on its die's hot-spot
+ * sensors and publishes the efforts of its die's three CPU clusters, so all six
+ * clusters get their limit only if both run. Die 1's blocks are die 0's at die
+ * 1's offset, with the same interrupt numbers on die 1's AIC.
+ *
+ * iBoot loads both firmwares and the driver starts them. The boot loader fills
+ * in the boot arguments and apple,tunable-* of every enabled PMP, and programs
+ * both DARTs' address filters.
+ *
+ * Neither PMP votes on the PMC yet (its agents 0 and 4), and the GPU does not
+ * request power from them: the memory and fabric floors stay as they are
+ * without a PMP.
+ *
+ * Include it after t6050-peripherals.dtsi.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+&ps_pms {
+	status = "okay";
+};
+
+&ps_pmp {
+	status = "okay";
+};
+
+&ps_pms_sram {
+	status = "okay";
+};
+
+&pmp0_dart {
+	status = "okay";
+};
+
+&pmp0_mbox {
+	status = "okay";
+};
+
+&pmp0 {
+	status = "okay";
+};
+
+&pmp0_report {
+	apple,pmp = <&pmp0>;
+	status = "okay";
+
+	/* No internal display */
+	report@12 {
+		status = "disabled";
+	};
+};
+
+&pmgr0_die1 {
+	/* As on die 0 (t6050-peripherals.dtsi): the running PMP needs all three */
+	ps_pms_die1: power-controller@100 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x100 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "pms_die1";
+		apple,always-on;
+	};
+
+	ps_pmp_die1: power-controller@128 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x128 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "pmp_die1";
+		power-domains = <&ps_pms_die1>;
+		apple,always-on;
+	};
+
+	ps_pms_sram_die1: power-controller@130 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x130 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "pms-sram_die1";
+		power-domains = <&ps_pms_die1>;
+		apple,always-on;
+	};
+};
+
+&die1 {
+	pmp1: pmp@4284e00000 {
+		compatible = "apple,t6050-pmp-v2", "apple,t6000-pmp-v2";
+		reg = <0x42 0x84500000 0x0 0x100000>,
+		      <0x42 0x84e00000 0x0 0x4000>;
+		reg-names = "pmp", "asc";
+		mboxes = <&pmp1_mbox>;
+		mbox-names = "mbox";
+		iommus = <&pmp1_dart 0>;
+		power-domains = <&ps_pmp_die1>, <&ps_pms_sram_die1>;
+	};
+
+	pmp1_mbox: mailbox@4284e08000 {
+		compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x42 0x84e08000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 1 396 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 397 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 398 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 399 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_pmp_die1>;
+	};
+
+	/* Die 1's report. The GPU, displays and storage report to die 0's. */
+	pmp1_report: pmp-report@4284240000 {
+		compatible = "apple,t6050-pmp-v2-report";
+		reg = <0x42 0x84240000 0x0 0x20000>;
+		power-domains = <&ps_pms_sram_die1>;
+		apple,pmp = <&pmp1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* The CPU clusters: MACC0, MACC1, PACC */
+		report@c {
+			compatible = "apple,t6050-pmp-v2-report-entry",
+				     "apple,t6000-pmp-v2-report-entry";
+			reg = <0xc>;
+			label = "pmp-macc0-die1";
+			#power-domain-cells = <0>;
+			apple,always-on;
+		};
+
+		report@d {
+			compatible = "apple,t6050-pmp-v2-report-entry",
+				     "apple,t6000-pmp-v2-report-entry";
+			reg = <0xd>;
+			label = "pmp-macc1-die1";
+			#power-domain-cells = <0>;
+			apple,always-on;
+		};
+
+		report@e {
+			compatible = "apple,t6050-pmp-v2-report-entry",
+				     "apple,t6000-pmp-v2-report-entry";
+			reg = <0xe>;
+			label = "pmp-pacc-die1";
+			#power-domain-cells = <0>;
+			apple,always-on;
+		};
+	};
+
+	pmp1_dart: iommu@42841a0000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		reg = <0x42 0x841a0000 0x0 0xc000>,
+		      <0x42 0x841b0000 0x0 0x4000>;
+		reg-names = "dart", "dapf";
+		interrupts = <AIC_IRQ 1 371 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		apple,dma-range = /bits/ 64 <0x10000000000 0x1000000000>;
+		power-domains = <&ps_pmp_die1>;
+	};
+};
+
+/* Die 1's lanes, in die 0's order (t6050-peripherals.dtsi) */
+&cpufreq_mc0_die1 {
+	apple,fast-die-effort = <&pmp1_report 0>;
+};
+
+&cpufreq_mc1_die1 {
+	apple,fast-die-effort = <&pmp1_report 1>;
+};
+
+&cpufreq_pc_die1 {
+	apple,fast-die-effort = <&pmp1_report 2>;
+};

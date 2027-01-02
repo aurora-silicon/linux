@@ -11,6 +11,9 @@ enum brcmf_btcoex_mode {
 };
 
 int brcmf_btcoex_attach(struct brcmf_cfg80211_info *cfg);
+void brcmf_btcoex_stop(struct brcmf_cfg80211_info *cfg);
+void brcmf_btcoex_vif_removed(struct brcmf_cfg80211_info *cfg,
+			      struct brcmf_cfg80211_vif *vif);
 void brcmf_btcoex_detach(struct brcmf_cfg80211_info *cfg);
 int brcmf_btcoex_set_mode(struct brcmf_cfg80211_vif *vif,
 			  enum brcmf_btcoex_mode mode, u16 duration);
