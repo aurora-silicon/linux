@@ -246,19 +246,6 @@ static void ane_h16_delay(void *ctx, unsigned int us)
 		usleep_range(us, us + 50);
 }
 
-static bool ane_h16_log_is_failure(const char *item)
-{
-	return strstr(item, "failed") || strstr(item, "FAILED") ||
-	       strstr(item, "refused") || strstr(item, "refusal") ||
-	       strstr(item, "quarantine") || strstr(item, "timeout") ||
-	       strstr(item, "no register table") ||
-	       strstr(item, "no process pool") ||
-	       strstr(item, "differs") ||
-	       strstr(item, "lost across sleep") ||
-	       strstr(item, "EXECUTE ") ||
-	       strstr(item, "fwlog");
-}
-
 static void ane_h16_log(void *ctx, const char *item, u64 a, u64 b)
 {
 	struct ane_h16_device *h = ctx;
@@ -432,13 +419,38 @@ static int ane_h16_suspend_firmware(struct ane_h16_device *h)
 	return status & BIT(2) ? 0 : -ETIMEDOUT;
 }
 
+/*
+ * Power that goes while the firmware still runs can leave ANE_SYS latched with
+ * BUSY set until reboot, so stop it first. A quarantined session's firmware is
+ * not asked, and one that does not stop loses its power all the same.
+ */
+static void ane_h16_stop_firmware(struct ane_h16_device *h)
+{
+	struct ane_h16_boot *b = &h->boot;
+	u32 status;
+	int ret;
+
+	if (!ane_fw_stop_enabled || READ_ONCE(h->session.quarantined))
+		return;
+	ret = ane_h16_stop(b);
+	if (ret > 0)
+		return;
+	status = b->ops->read32(b->ctx, ANE_H16_ENGINE, b->build->cpu_control + 4);
+	if (ret)
+		dev_warn(h->dev, "H16 ANE: firmware did not stop (%d), wrapper status %#x; powering off\n",
+			 ret, status);
+	else
+		dev_dbg(h->dev, "H16 ANE: firmware stopped, wrapper status %#x\n", status);
+}
+
 #define ANE_H16_DART_IDLE_TIMEOUT_US 10000
 
 /*
- * On cold-sleep platforms, hold the ANE CPU before removing sub-domain power,
- * power off base, td, mpm and cpu and confirm each settled off while the DARTs
- * and sys stay powered so any in-flight DMA still has live translations, wait
- * for every DART port to drain, then suspend the DARTs and drop sys last.
+ * On cold-sleep platforms, stop the firmware of a healthy engine and hold the
+ * ANE CPU before removing sub-domain power, power off base, td, mpm and cpu and
+ * confirm each settled off while the DARTs and sys stay powered so any in-flight
+ * DMA still has live translations, wait for every DART port to drain, then
+ * suspend the DARTs and drop sys last.
  * Returns -EBUSY (leaving DARTs and sys powered) if a subdomain or DART fails
  * to settle, rather than cutting sys under live DMA.
  */
@@ -453,6 +465,7 @@ static int ane_h16_power_down(struct ane_h16_device *h)
 	ane_h16_irq_wait_set(h, false);
 	if (h->engine_on) {
 		if (cold_platform) {
+			ane_h16_stop_firmware(h);
 			h->boot.ops->write32(h->boot.ctx, ANE_H16_ENGINE,
 					     h->boot.build->cpu_control, 0);
 			(void)h->boot.ops->read32(h->boot.ctx, ANE_H16_ENGINE,
@@ -1910,13 +1923,16 @@ static u64 ane_h16_now(void *ctx)
  * sleep therefore also ends on the channel IRQ, the way macOS drains the
  * rings from IRQ 1054; the timeout keeps the polled cadence as a bound.
  */
-static void ane_h16_irq_pause(struct ane_h16_device *h, u64 waited_ns)
+static void ane_h16_irq_pause(struct ane_h16_device *h, u64 waited_ns,
+			      const bool *active)
 {
 	unsigned int min_us, max_us;
 	unsigned long seq = 0;
 	bool armed = false;
 	long ret;
 
+	if (!ane_fw_request_active(active))
+		return;
 	min_us = ane_fw_poll_sleep_us(waited_ns, &max_us);
 	scoped_guard(spinlock_irqsave, &h->irq_lock) {
 		if (h->irq_wait) {
@@ -1929,10 +1945,13 @@ static void ane_h16_irq_pause(struct ane_h16_device *h, u64 waited_ns)
 		}
 	}
 	if (!armed) {
-		ane_fw_poll_pause(waited_ns);
+		if (ane_fw_request_active(active))
+			ane_fw_poll_pause(waited_ns);
 		return;
 	}
-	ret = wait_event_hrtimeout(h->irq_wq, READ_ONCE(h->irq_seq) != seq,
+	ret = wait_event_hrtimeout(h->irq_wq,
+				   READ_ONCE(h->irq_seq) != seq ||
+				   !ane_fw_request_active(active),
 				   us_to_ktime(max_t(u32, min_us, 1000)));
 	scoped_guard(spinlock_irqsave, &h->irq_lock) {
 		if (ret)
@@ -1943,15 +1962,24 @@ static void ane_h16_irq_pause(struct ane_h16_device *h, u64 waited_ns)
 }
 
 /* The waiting half of relax(); callers may hold no lock. */
-static void ane_h16_pause(void *ctx, u64 waited_ns)
+static void ane_h16_pause(void *ctx, u64 waited_ns, const bool *active)
 {
 	struct ane_h16_device *h = ctx;
 
+	if (!ane_fw_request_active(active))
+		return;
 	if (READ_ONCE(h->irq_wait) && waited_ns >= ANE_FW_POLL_SPIN_NS &&
 	    !READ_ONCE(h->boot.transport.error))
-		ane_h16_irq_pause(h, waited_ns);
+		ane_h16_irq_pause(h, waited_ns, active);
 	else
 		ane_fw_poll_pause(waited_ns);
+}
+
+static void ane_h16_wake(void *ctx)
+{
+	struct ane_h16_device *h = ctx;
+
+	wake_up_all(&h->irq_wq);
 }
 
 static int ane_h16_service_check(struct ane_h16_device *h,
@@ -1976,7 +2004,7 @@ static void ane_h16_service(void *ctx)
 static void ane_h16_relax(void *ctx, u64 waited_ns)
 {
 	ane_h16_service(ctx);
-	ane_h16_pause(ctx, waited_ns);
+	ane_h16_pause(ctx, waited_ns, NULL);
 }
 
 static int ane_h16_alloc_shared(void *ctx, size_t size, u32 tag, struct ane_fw_surface *out)
@@ -2660,6 +2688,7 @@ static const struct ane_fw_transport_ops ane_h16_transport_ops = {
 	.now_ns = ane_h16_now,
 	.relax = ane_h16_relax,
 	.pause = ane_h16_pause,
+	.wake = ane_h16_wake,
 	.service = ane_h16_service,
 	.alloc = ane_h16_alloc_shared,
 	.refused = ane_h16_refused,
@@ -2763,7 +2792,7 @@ static irqreturn_t ane_h16_irq(int irq, void *data)
 		}
 		WRITE_ONCE(h->irq_seq, h->irq_seq + 1);
 	}
-	wake_up(&h->irq_wq);
+	wake_up_all(&h->irq_wq);
 	if (READ_ONCE(h->peer_on))
 		queue_work(system_highpri_wq, &h->peer_work);
 	return IRQ_HANDLED;

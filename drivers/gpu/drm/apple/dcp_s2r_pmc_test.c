@@ -5,6 +5,7 @@
  * succeeds on a subsequent unblank.
  */
 #include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 
 #define DCP_S2R_PMC_COPROC_SIZE	(APPLE_DCP_COPROC_CPU_STATUS + sizeof(u32))
@@ -1030,6 +1031,295 @@ static void dcp_s2r_pmc_refused_already_off_skips_dart(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 6U);
 }
 
+#if IS_ENABLED(CONFIG_OF_DYNAMIC)
+struct dcp_s2r_pmc_test_cs {
+	struct of_changeset cs;
+	bool applied;
+};
+
+static void dcp_s2r_pmc_test_cs_release(void *data)
+{
+	struct dcp_s2r_pmc_test_cs *t = data;
+
+	if (t->applied)
+		of_changeset_revert(&t->cs);
+	of_changeset_destroy(&t->cs);
+}
+
+static struct of_changeset *dcp_s2r_pmc_test_cs(struct kunit *test,
+						struct dcp_s2r_pmc_test_cs **out)
+{
+	struct dcp_s2r_pmc_test_cs *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	of_changeset_init(&t->cs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_s2r_pmc_test_cs_release, t), 0);
+	*out = t;
+	return &t->cs;
+}
+
+static void dcp_s2r_pmc_test_cs_apply(struct kunit *test, struct dcp_s2r_pmc_test_cs *t)
+{
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	t->applied = true;
+}
+
+KUNIT_DEFINE_ACTION_WRAPPER(dcp_s2r_pmc_test_node_put, of_node_put, struct device_node *);
+
+static struct device_node *dcp_s2r_pmc_test_node(struct kunit *test, struct of_changeset *cs,
+						 struct device_node *parent, const char *name)
+{
+	struct device_node *np = of_changeset_create_node(cs, parent, name);
+
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_s2r_pmc_test_node_put, np), 0);
+	return np;
+}
+
+static phandle dcp_s2r_pmc_test_free_phandle(phandle from)
+{
+	struct device_node *np;
+
+	while ((np = of_find_node_by_phandle(from))) {
+		of_node_put(np);
+		from++;
+	}
+	return from;
+}
+
+struct dcp_s2r_pmc_bridge_spy {
+	struct dcp_s2r_pmc_test_ctx *ctx;
+	struct device_node *last_np;
+	unsigned int calls;
+	u32 fe_at_call;
+	u32 cpu_at_call;
+	int ret;
+};
+
+static int dcp_s2r_pmc_test_reapply_bridge_stub(struct device_node *np)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_s2r_pmc_bridge_spy *spy = test->priv;
+
+	spy->calls++;
+	spy->last_np = np;
+	spy->fe_at_call = spy->ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_fe / 4];
+	spy->cpu_at_call = spy->ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4];
+	return spy->ret;
+}
+
+/*
+ * dcp_s2r_domains_on() raises DISP_FE directly via MMIO outside genpd, so it
+ * must re-apply the domain's idle bridge once the domains are up (and skip it
+ * on rollback), resolving DISP_FE across direct, reset-anchored, and wrapper
+ * power-domain topologies while rejecting domains in another PMGR bank.
+ */
+static void dcp_s2r_pmc_domains_on_reapplies_idle_bridge(struct kunit *test)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	static const u32 pmgr_reg[4] = { 0x2, 0x3b700000, 0x0, 0x14000 };
+	static const u32 other_pmgr_reg[4] = { 0x2, 0x3d280000, 0x0, 0x4000 };
+	static const u32 fe_reg[2] = { 0x8, 4 };
+	static const u32 cpu_reg[2] = { 0xc, 4 };
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 0, 0);
+	struct dcp_s2r_pmc_bridge_spy spy = { .ctx = ctx };
+	struct dcp_s2r_pmc_test_cs *tree, *links;
+	struct device_node *box, *pmgr, *other_pmgr, *dcp_power, *other_power;
+	struct device_node *ps_fe, *ps_cpu, *ps_other_fe, *pmp_wrap, *non_pmgr_rst;
+	struct device_node *n_dcp_reset, *n_dcp_wrap, *n_dcp_direct, *n_dcp_fallback;
+	struct device_node *n_dcp_wrong_pmgr, *n_dcp_other_bank;
+	struct device_node *found;
+	struct of_changeset *cs;
+	struct apple_dcp *dcp = &ctx->dcp;
+	char name[48];
+	phandle ph;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	cs = dcp_s2r_pmc_test_cs(test, &tree);
+	snprintf(name, sizeof(name), "kunit-dcp-idle-bridge-%d", atomic_inc_return(&instance));
+	box = dcp_s2r_pmc_test_node(test, cs, of_root, name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, box, "status", "disabled"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, box, "#address-cells", 2), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, box, "#size-cells", 2), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, box, "ranges", NULL, 0), 0);
+
+	pmgr = dcp_s2r_pmc_test_node(test, cs, box, "power-management@23b700000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, pmgr, "#address-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, pmgr, "#size-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, pmgr, "reg", pmgr_reg,
+							      ARRAY_SIZE(pmgr_reg)), 0);
+
+	ps_fe = dcp_s2r_pmc_test_node(test, cs, pmgr, "power-controller@8");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, ps_fe, "compatible",
+							   "apple,t8103-pmgr-pwrstate"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, ps_fe, "reg", fe_reg,
+							      ARRAY_SIZE(fe_reg)), 0);
+
+	ps_cpu = dcp_s2r_pmc_test_node(test, cs, pmgr, "power-controller@c");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, ps_cpu, "compatible",
+							   "apple,pmgr-pwrstate"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, ps_cpu, "reg", cpu_reg,
+							      ARRAY_SIZE(cpu_reg)), 0);
+
+	other_pmgr = dcp_s2r_pmc_test_node(test, cs, box, "power-management@23d280000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, other_pmgr, "#address-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, other_pmgr, "#size-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, other_pmgr, "reg",
+							      other_pmgr_reg,
+							      ARRAY_SIZE(other_pmgr_reg)), 0);
+
+	ps_other_fe = dcp_s2r_pmc_test_node(test, cs, other_pmgr, "power-controller@8");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, ps_other_fe, "compatible",
+							   "apple,pmgr-pwrstate"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, ps_other_fe, "reg", fe_reg,
+							      ARRAY_SIZE(fe_reg)), 0);
+
+	dcp_power = dcp_s2r_pmc_test_node(test, cs, box, "display-power@23b700000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, dcp_power, "reg", pmgr_reg,
+							      ARRAY_SIZE(pmgr_reg)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, dcp_power, "reg-names", "ps"), 0);
+
+	other_power = dcp_s2r_pmc_test_node(test, cs, box, "display-power@23d280000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, other_power, "reg",
+							      other_pmgr_reg,
+							      ARRAY_SIZE(other_pmgr_reg)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, other_power, "reg-names", "ps"), 0);
+
+	pmp_wrap = dcp_s2r_pmc_test_node(test, cs, box, "report@9");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, pmp_wrap, "compatible",
+							   "apple,t8112-pmp-v2-report-entry"), 0);
+
+	non_pmgr_rst = dcp_s2r_pmc_test_node(test, cs, box, "reset-controller");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, non_pmgr_rst, "compatible",
+							   "apple,other-reset"), 0);
+
+	n_dcp_reset = dcp_s2r_pmc_test_node(test, cs, box, "dcp-reset");
+	n_dcp_wrap = dcp_s2r_pmc_test_node(test, cs, box, "dcp-wrap");
+	n_dcp_direct = dcp_s2r_pmc_test_node(test, cs, box, "dcp-direct");
+	n_dcp_fallback = dcp_s2r_pmc_test_node(test, cs, box, "dcp-fallback");
+	n_dcp_wrong_pmgr = dcp_s2r_pmc_test_node(test, cs, box, "dcp-wrong-pmgr");
+	n_dcp_other_bank = dcp_s2r_pmc_test_node(test, cs, box, "dcp-other-bank");
+	dcp_s2r_pmc_test_cs_apply(test, tree);
+
+	ph = dcp_s2r_pmc_test_free_phandle(0x7fff4000);
+	ps_fe->phandle = ph;
+	ps_cpu->phandle = dcp_s2r_pmc_test_free_phandle(ph + 1);
+	ps_other_fe->phandle = dcp_s2r_pmc_test_free_phandle(ps_cpu->phandle + 1);
+	dcp_power->phandle = dcp_s2r_pmc_test_free_phandle(ps_other_fe->phandle + 1);
+	other_power->phandle = dcp_s2r_pmc_test_free_phandle(dcp_power->phandle + 1);
+	pmp_wrap->phandle = dcp_s2r_pmc_test_free_phandle(other_power->phandle + 1);
+	non_pmgr_rst->phandle = dcp_s2r_pmc_test_free_phandle(pmp_wrap->phandle + 1);
+
+	cs = dcp_s2r_pmc_test_cs(test, &links);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, ps_cpu, "power-domains",
+							ps_fe->phandle), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, pmp_wrap, "power-domains",
+							ps_cpu->phandle), 0);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, n_dcp_reset, "apple,display-power",
+							dcp_power->phandle), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, n_dcp_reset, "resets",
+							ps_cpu->phandle), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, n_dcp_reset, "power-domains",
+							pmp_wrap->phandle), 0);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, n_dcp_wrap, "apple,display-power",
+							dcp_power->phandle), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, n_dcp_wrap, "power-domains",
+							pmp_wrap->phandle), 0);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, n_dcp_direct, "apple,display-power",
+							dcp_power->phandle), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, n_dcp_direct, "power-domains",
+							ps_fe->phandle), 0);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, n_dcp_fallback, "apple,display-power",
+							dcp_power->phandle), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, n_dcp_fallback, "resets",
+							non_pmgr_rst->phandle), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, n_dcp_fallback, "power-domains",
+							ps_cpu->phandle), 0);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, n_dcp_wrong_pmgr, "apple,display-power",
+							other_power->phandle), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, n_dcp_wrong_pmgr, "resets",
+							ps_cpu->phandle), 0);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, n_dcp_other_bank, "apple,display-power",
+							dcp_power->phandle), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, n_dcp_other_bank, "power-domains",
+							ps_other_fe->phandle), 0);
+	dcp_s2r_pmc_test_cs_apply(test, links);
+
+	test->priv = &spy;
+	kunit_activate_static_stub(test, dcp_s2r_reapply_idle_bridge,
+				   dcp_s2r_pmc_test_reapply_bridge_stub);
+
+	/* Success path: re-applies idle bridge on ps_fe after FE and CPU reach active state. */
+	dcp->dev->of_node = n_dcp_reset;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_on(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_EQ(test, spy.calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, spy.last_np, ps_fe);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(GENMASK(7, 4), spy.fe_at_call), 0xfU);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(GENMASK(7, 4), spy.cpu_at_call), 0xfU);
+
+	/* Non-fatal bridge helper errors must not fail domain power-on. */
+	spy.ret = -EOPNOTSUPP;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_on(dcp), 0);
+	KUNIT_EXPECT_EQ(test, spy.calls, 2U);
+	spy.ret = -EPERM;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_on(dcp), 0);
+	KUNIT_EXPECT_EQ(test, spy.calls, 3U);
+	spy.ret = -EBUSY;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_on(dcp), 0);
+	KUNIT_EXPECT_EQ(test, spy.calls, 4U);
+	spy.ret = 0;
+
+	/* Rollback on DISP_CPU timeout must not touch idle-bridge tuning. */
+	memset(ctx->ps_regs, 0, sizeof(ctx->ps_regs));
+	dcp->s2r_domains_up = false;
+	ctx->cpu_stuck = true;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_domains_on(dcp), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_EQ(test, spy.calls, 4U);
+	ctx->cpu_stuck = false;
+
+	/* Wrapper domain (pmp-v2 report), direct FE, and non-PMGR resets fallback all resolve. */
+	dcp->dev->of_node = n_dcp_wrap;
+	found = dcp_s2r_find_fe_pd(dcp, dcp_s2r_pmc_test_layout.disp_fe);
+	KUNIT_EXPECT_PTR_EQ(test, found, ps_fe);
+	of_node_put(found);
+
+	dcp->dev->of_node = n_dcp_direct;
+	found = dcp_s2r_find_fe_pd(dcp, dcp_s2r_pmc_test_layout.disp_fe);
+	KUNIT_EXPECT_PTR_EQ(test, found, ps_fe);
+	of_node_put(found);
+
+	dcp->dev->of_node = n_dcp_fallback;
+	found = dcp_s2r_find_fe_pd(dcp, dcp_s2r_pmc_test_layout.disp_fe);
+	KUNIT_EXPECT_PTR_EQ(test, found, ps_fe);
+	of_node_put(found);
+
+	/* Wrong PMGR bank (both directions), missing display-power, and zero offset return NULL. */
+	dcp->dev->of_node = n_dcp_wrong_pmgr;
+	KUNIT_EXPECT_NULL(test, dcp_s2r_find_fe_pd(dcp, dcp_s2r_pmc_test_layout.disp_fe));
+
+	dcp->dev->of_node = n_dcp_other_bank;
+	KUNIT_EXPECT_NULL(test, dcp_s2r_find_fe_pd(dcp, dcp_s2r_pmc_test_layout.disp_fe));
+
+	dcp->dev->of_node = non_pmgr_rst;
+	KUNIT_EXPECT_NULL(test, dcp_s2r_find_fe_pd(dcp, dcp_s2r_pmc_test_layout.disp_fe));
+
+	dcp->dev->of_node = n_dcp_reset;
+	KUNIT_EXPECT_NULL(test, dcp_s2r_find_fe_pd(dcp, 0));
+
+	dcp->dev->of_node = NULL;
+}
+#endif
+
 static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_failure),
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_boot_failure),
@@ -1056,6 +1346,9 @@ static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_off_rollback_failure_cpu_timeout_blocks_restart),
 	KUNIT_CASE(dcp_s2r_pmc_off_restore_cpu_timeout_blocks_restart),
 	KUNIT_CASE(dcp_s2r_pmc_refused_already_off_skips_dart),
+#if IS_ENABLED(CONFIG_OF_DYNAMIC)
+	KUNIT_CASE(dcp_s2r_pmc_domains_on_reapplies_idle_bridge),
+#endif
 	{}
 };
 

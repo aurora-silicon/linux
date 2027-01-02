@@ -45,6 +45,7 @@ typedef int32_t s32;
 #define wiphy_work_init(w, f) ((void)(w))
 #define INIT_DEFERRABLE_WORK(w, f) ((void)(w))
 #define mutex_init(l) ((void)(l))
+#define spin_lock_init(l) ((void)(l))
 #define INIT_LIST_HEAD(l) ((void)(l))
 #define init_vif_event(e) ((void)(e))
 #define SET_NETDEV_DEV(n, d) ((void)(d))
@@ -86,7 +87,7 @@ struct brcmf_cfg80211_info {
 	struct wiphy *wiphy;
 	struct brcmf_pub *pub;
 	int vif_event, awdl_timeout, awdl_cleanup, vif_list, p2p;
-	struct { int work, lock; } ps_nap;
+	struct { int work, lock, kick_lock; } ps_nap;
 	bool force_band_setup;
 	struct { u8 io_type; } d11inf;
 };

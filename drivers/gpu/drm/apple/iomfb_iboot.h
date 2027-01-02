@@ -60,6 +60,8 @@ struct dcp_iboot {
 	bool untouched;
 	bool s2r_stopped;
 	bool s2r_was_ready;
+	/* The CRTC is off for a sleep that leaves the DCP running (s2idle). */
+	bool s2idle_off;
 	/*
 	 * The bootloader's picture stays on a USB-C monitor until the port
 	 * driver has reported it: dcp_iboot_start_work().
@@ -84,13 +86,9 @@ struct dcp_iboot {
 	struct drm_rect stale[DCP_IBOOT_SCANOUT_BUFS];
 	/* when scan[i] stopped being the requested surface */
 	ktime_t retired[DCP_IBOOT_SCANOUT_BUFS];
-	/* the last SET_SURFACE of a new buffer */
-	ktime_t last_swap;
-	/*
-	 * A frame written within one refresh of the last swap waits in
-	 * scan[pending] (-1: none) for swap_timer, at most one swap per
-	 * refresh; a newer frame overwrites it.
-	 */
+	/* Scheduled start of the next swap, or zero after cancellation. */
+	ktime_t next_swap;
+	/* Before next_swap, updates replace scan[pending] (-1 if none). */
 	int pending;
 	u32 pending_w, pending_h, pending_pitch;
 	struct hrtimer swap_timer;
@@ -110,6 +108,16 @@ struct dcp_iboot {
 	unsigned int nr_cmodes;
 	struct iboot_timing_mode cur_mode;
 	bool mode_set;
+	bool dp_hdr;
+	bool hdr_active;
+	bool restore_hbr3;
+	/* Snapshot for SET_MODE replay after an asynchronous AV start. */
+	struct hdr_output_metadata hdr_metadata;
+	/* Successful HDR timing, invalidated when the sink's EDID changes. */
+	struct drm_display_mode hdr_mode;
+	bool hdr_failed;
+	bool hdr_notify;
+	bool hdr_reprobe;
 	/*
 	 * The sink's modes are awaited since a plug: hpd_work looks again at
 	 * sink_next, until sink_deadline.
@@ -117,9 +125,12 @@ struct dcp_iboot {
 	bool sink_wait;
 	unsigned long sink_next;
 	unsigned long sink_deadline;
-	/* SET_MODE of cur_mode failed; the next plug sets it again */
-	bool mode_failed;
+	/* detect() closed the audio service of a sink that is gone */
+	bool audio_closed;
+	/* A USB-C link still owned by firmware until audio DMA suspends. */
+	bool dp_release_pending;
 	/* USB-C: connect the sink anew when it stopped answering */
+	bool relink_pending;
 	struct work_struct relink_work;
 	unsigned long relink_time;
 	/* USB-C: rate-limit reconnects on active-stream HPD bounces */
@@ -165,6 +176,7 @@ int dcp_iboot_probe(struct apple_dcp *dcp);
 void dcp_iboot_remove(struct apple_dcp *dcp);
 int dcp_iboot_suspend(struct apple_dcp *dcp);
 int dcp_iboot_resume(struct apple_dcp *dcp);
+bool dcp_iboot_audio_dma_busy(struct apple_dcp *dcp);
 int dcp_iboot_wait_audio_dma_idle(struct apple_dcp *dcp);
 int dcp_iboot_poll_hpd(struct dcp_iboot *ib, bool again);
 int dcp_iboot_wait_hpd(struct dcp_iboot *ib);

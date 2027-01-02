@@ -13,6 +13,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/irqflags.h>
@@ -517,11 +518,17 @@ static int dcp_v27_rtkit_cycle(struct apple_dcp *dcp, unsigned int pause_ms)
 	return ret;
 }
 
-bool dcp_v27_sleep_selected(struct apple_dcp *dcp)
+static bool dcp_v27_transport_ready(struct apple_dcp *dcp)
 {
-	return apple_sleep_v27_late() && dcp->v27_sleep_transport &&
+	return dcp->v27_sleep_transport &&
 		dcp->hw.adopt_live_session && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 		dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_DEFAULT;
+}
+
+bool dcp_v27_sleep_selected(struct apple_dcp *dcp)
+{
+	return (apple_sleep_v27_late() || apple_sleep_v27_managed(dcp->dev)) &&
+	       dcp_v27_transport_ready(dcp);
 }
 
 bool dcp_v27_sleep_active(struct apple_dcp *dcp)
@@ -915,6 +922,23 @@ static bool dcp_v27_hdmi_replug(struct apple_dcp *dcp, bool down)
 	return true;
 }
 
+static void dcp_v27_hdmi_irq_disable(struct apple_dcp *dcp, struct dcp_v27_sleep *s)
+{
+	if (!s || !dcp->hdmi_hpd_irq || s->ext_hdmi_irq_disabled)
+		return;
+	disable_irq(dcp->hdmi_hpd_irq);
+	s->ext_hdmi_irq_disabled = true;
+}
+
+static bool dcp_v27_hdmi_irq_enable(struct apple_dcp *dcp, struct dcp_v27_sleep *s)
+{
+	if (!s || !dcp->hdmi_hpd_irq || !s->ext_hdmi_irq_disabled)
+		return false;
+	s->ext_hdmi_irq_disabled = false;
+	enable_irq(dcp->hdmi_hpd_irq);
+	return true;
+}
+
 /*
  * The ports take their state again: on a full wake, or when the sleep is given up, by this
  * processor's own suspend or by its restart. A released display comes back the same way in
@@ -946,6 +970,10 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 	 */
 	if (!s || s->phase != V27_FAILED)
 		dcp_fabric_hdmi_converter_idle(dcp);
+	/* An empty port had no link to restore. Sample it after unmasking HPD. */
+	if (dcp_v27_hdmi_irq_enable(dcp, s) && !hdmi && s->phase == V27_LIVE &&
+	    !dcp_ext_idle_failed_dark(dcp))
+		dcp_hdmi_replay_plug(dcp);
 	if (!s || !(wake ? s->ext_wake : s->ext_torn))
 		return;
 	if (wake)
@@ -1221,6 +1249,11 @@ static int dcp_v27_sleep_endpoints_check(struct apple_dcp *dcp)
  */
 static int dcp_v27_sleep_endpoints_open(struct apple_dcp *dcp)
 {
+	/* The sleep handshake needs the DISP0 ring, but has no iBoot display client. */
+	static const struct apple_epic_service_ops disp0[] = {
+		{ .name = "disp0-service", .announce_only = true },
+		{}
+	};
 	static const struct apple_epic_service_ops no_services[] = { {} };
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
 	struct apple_dcp_afkep *ep;
@@ -1244,7 +1277,9 @@ static int dcp_v27_sleep_endpoints_open(struct apple_dcp *dcp)
 			if (!s->ext_wq)
 				return -ENOMEM;
 		}
-		if (served)
+		if (id == DISP0_ENDPOINT)
+			ops = disp0;
+		else if (served)
 			ops = dcp_v27_ext_services;
 		else if (ext && id == AV_AUDIO_ENDPOINT_DESKTOP)
 			ops = dcp_v27_ext_av_services;
@@ -1660,7 +1695,10 @@ VISIBLE_IF_KUNIT int dcp_v27_late_disarm(void *data, bool stopped)
 	return 0;
 }
 
+static int dcp_v27_managed_idle(void *data, bool wake);
+
 static const struct apple_sleep_v27_ops dcp_v27_late_ops = {
+	.managed_idle = dcp_v27_managed_idle,
 	.arm = dcp_v27_late_arm, .check = dcp_v27_late_check,
 	.stop = dcp_v27_late_stop, .disarm = dcp_v27_late_disarm,
 };
@@ -1754,6 +1792,7 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		s->ext_failed_dark = failed_dark;
 		s->ext_idle_dark = idle_dark;
 		s->attempt++;
+		dcp_v27_hdmi_irq_disable(dcp, s);
 		ret = dcp_v27_sleep_register(dcp, s);
 		if (ret) {
 			s->ext_failed_dark = false;
@@ -1803,6 +1842,11 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		cancel_delayed_work_sync(&s->ext_watch);
 	}
 	if (dcp_v27_external(dcp) && dcp_t6050_ext_sleep) {
+		/*
+		 * Quiesce the fixed HDMI HPD interrupt before tearing down the
+		 * sink so edges cannot race release, suspend, or wake replug.
+		 */
+		dcp_v27_hdmi_irq_disable(dcp, s);
 		ret = dcp_v27_ext_release(dcp);
 		if (ret < 0)
 			return ret;
@@ -1867,6 +1911,13 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 	if (!dcp->s2r_dcp_dart || !dcp->s2r_disp_dart) {
 		dcp_s2r_put_darts(dcp);
 		return -ENODEV;
+	}
+	if (apple_sleep_v27_managed(dcp->dev)) {
+		ret = apple_dart_m5_display_ready(dcp->s2r_dcp_dart);
+		if (ret) {
+			dcp_s2r_put_darts(dcp);
+			return ret;
+		}
 	}
 	iomfb_edr_wind_down_v27(dcp);
 	dcp_v27_sleep_unpublish(dcp);
@@ -2080,9 +2131,16 @@ int dcp_v27_sleep_resume(struct apple_dcp *dcp)
 	int ret = dcp_v27_sleep_restart(dcp);
 
 	if (dark) {
-		if (!ret && idle_dark && !pm_dark_wake() && dcp->hdmi_hpd_irq) {
+		if (pm_dark_wake()) {
+			if (dcp->sleep_v27 && dcp->sleep_v27->ext_hdmi_irq_disabled)
+				dcp->sleep_v27->ext_dark_owed = true;
+			return ret;
+		}
+		dcp_v27_hdmi_irq_enable(dcp, dcp->sleep_v27);
+		if (!ret && idle_dark && dcp->hdmi_hpd_irq) {
 			dcp_fabric_hdmi_resume(dcp);
 			dcp_fabric_hdmi_converter_idle(dcp);
+			dcp_hdmi_replay_plug(dcp);
 		}
 		return ret;
 	}
@@ -2110,7 +2168,7 @@ void dcp_v27_dark_replug_owed(struct apple_dcp *dcp)
 
 bool dcp_v27_ext_idle_capable(struct apple_dcp *dcp)
 {
-	if (!dcp_v27_external(dcp) ||
+	if (!dcp_v27_external(dcp) || apple_sleep_v27_managed(dcp->dev) ||
 	    !dcp_v27_sleep_selected(dcp) ||
 	    !iomfb_v27_sleep_described(dcp) ||
 	    !v27_cycle_power ||
@@ -2561,11 +2619,104 @@ static int dcp_v27_ext_idle_boot(struct apple_dcp *dcp)
  * stalls before hotplug notification. Keep both DARTs dark across the power
  * drop because runtime IOMMU users remain active outside system suspend.
  */
+static int dcp_v27_idle_cut(struct apple_dcp *dcp)
+{
+	u32 status, tx_errors;
+	int ret;
+
+	apple_rtkit_flush_rx(dcp->rtk);
+	ret = dcp_v27_sleep_settle(dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "dcpext idle: V27 wake cycle pre-idle settle failed: %d\n", ret);
+		return ret;
+	}
+
+	tx_errors = atomic_read(&dcp->tx_errors);
+	if (dcp->secure_rtk && dcp->secure_answered) {
+		dcp_secure_poll_stop(dcp);
+		ret = apple_rtkit_idle_strict_with(dcp->rtk, dcp_secure_port_idle_strict, dcp);
+	} else {
+		ret = apple_rtkit_idle_strict(dcp->rtk);
+	}
+	if (ret) {
+		dev_warn(dcp->dev, "dcpext idle: V27 wake cycle RTKit idle failed: %d\n", ret);
+		return ret;
+	}
+	ret = readl_poll_timeout(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS, status,
+		(status & (APPLE_DCP_COPROC_CPU_STATUS_IDLE | APPLE_DCP_COPROC_CPU_STATUS_STOPPED)) ==
+		(APPLE_DCP_COPROC_CPU_STATUS_IDLE | APPLE_DCP_COPROC_CPU_STATUS_STOPPED), 10, 5000);
+	if (ret) {
+		dev_warn(dcp->dev, "dcpext idle: V27 wake cycle CPU did not stop (%#x)\n", status);
+		return ret;
+	}
+
+	apple_rtkit_set_recv_enabled(dcp->rtk, false);
+	apple_rtkit_hold_rx(dcp->rtk);
+	apple_rtkit_flush_rx(dcp->rtk);
+	ret = dcp_v27_sleep_settle(dcp);
+	if (!ret && atomic_read(&dcp->tx_errors) != tx_errors)
+		ret = -EIO;
+	dcp_v27_ext_idle_mailbox_stop(dcp);
+	apple_rtkit_resume_rx(dcp->rtk);
+	dcp_v27_ext_idle_drain_endpoints(dcp);
+	dcp_s2r_cpu_stop(dcp);
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+	if (ret) {
+		dev_warn(dcp->dev, "dcpext idle: V27 wake cycle post-idle settle failed: %d\n", ret);
+		return ret;
+	}
+
+	ret = dcp_v27_ext_idle_power_off_with_darts(dcp);
+	if (ret)
+		return ret;
+
+	return 0;
+}
+
+/* Sleep preparation closed all 13 endpoints. Keep them closed until the
+ * normal device resume. The runtime path owns both DARTs while dark.
+ */
+static int dcp_v27_managed_idle(void *data, bool wake)
+{
+	struct dcp_v27_sleep *s = data;
+	struct apple_dcp *dcp = s->dcp;
+	int ret;
+
+	if (!apple_sleep_v27_managed(dcp->dev) || irqs_disabled() ||
+	    s->phase != V27_PREPARED || !s->power_off || s->rx || s->display ||
+	    s->firmware || !dcp->s2r_disp_dart || !dcp->s2r_dcp_dart ||
+	    s->closed != GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0))
+		return -EBUSY;
+	if (wake) {
+		if (!dcp->ext_idle_domains_off || !READ_ONCE(dcp->s2r_fw_down))
+			return -EINVAL;
+		ret = dcp_v27_ext_idle_boot(dcp);
+	} else {
+		if (dcp->ext_idle_domains_off || dcp->ext_idle_power != DCP_EXT_POWER_ON ||
+		    !apple_rtkit_v27_live(dcp->rtk) || READ_ONCE(dcp->crashed) ||
+		    READ_ONCE(dcp->quiescing) || !READ_ONCE(dcp->sleep_v27_closed))
+			return -EBUSY;
+		ret = apple_sleep_display_v27_power_ready(dcp->dev);
+		if (ret)
+			return ret;
+		ret = dcp_v27_idle_cut(dcp);
+		if (ret && dcp->ext_idle_domains_off && READ_ONCE(dcp->s2r_fw_down)) {
+			int undo = dcp_v27_ext_idle_boot(dcp);
+
+			if (!undo)
+				return ret;
+			ret = undo;
+		}
+	}
+	if (ret)
+		return dcp_v27_fail(s, ret);
+	return 0;
+}
+
 VISIBLE_IF_KUNIT int dcp_v27_ext_idle_cycle(struct apple_dcp *dcp)
 {
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
 	unsigned int i;
-	u32 status, tx_errors;
 	int ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_ext_idle_cycle, dcp);
@@ -2593,49 +2744,7 @@ VISIBLE_IF_KUNIT int dcp_v27_ext_idle_cycle(struct apple_dcp *dcp)
 		s->closed |= BIT(i);
 	}
 
-	apple_rtkit_flush_rx(dcp->rtk);
-	ret = dcp_v27_sleep_settle(dcp);
-	if (ret) {
-		dev_warn(dcp->dev, "dcpext idle: V27 wake cycle pre-idle settle failed: %d\n", ret);
-		goto out_fail;
-	}
-
-	tx_errors = atomic_read(&dcp->tx_errors);
-	if (dcp->secure_rtk && dcp->secure_answered) {
-		dcp_secure_poll_stop(dcp);
-		ret = apple_rtkit_idle_strict_with(dcp->rtk, dcp_secure_port_idle_strict, dcp);
-	} else {
-		ret = apple_rtkit_idle_strict(dcp->rtk);
-	}
-	if (ret) {
-		dev_warn(dcp->dev, "dcpext idle: V27 wake cycle RTKit idle failed: %d\n", ret);
-		goto out_fail;
-	}
-	ret = readl_poll_timeout(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS, status,
-		(status & (APPLE_DCP_COPROC_CPU_STATUS_IDLE | APPLE_DCP_COPROC_CPU_STATUS_STOPPED)) ==
-		(APPLE_DCP_COPROC_CPU_STATUS_IDLE | APPLE_DCP_COPROC_CPU_STATUS_STOPPED), 10, 5000);
-	if (ret) {
-		dev_warn(dcp->dev, "dcpext idle: V27 wake cycle CPU did not stop (%#x)\n", status);
-		goto out_fail;
-	}
-
-	apple_rtkit_set_recv_enabled(dcp->rtk, false);
-	apple_rtkit_hold_rx(dcp->rtk);
-	apple_rtkit_flush_rx(dcp->rtk);
-	ret = dcp_v27_sleep_settle(dcp);
-	if (!ret && atomic_read(&dcp->tx_errors) != tx_errors)
-		ret = -EIO;
-	dcp_v27_ext_idle_mailbox_stop(dcp);
-	apple_rtkit_resume_rx(dcp->rtk);
-	dcp_v27_ext_idle_drain_endpoints(dcp);
-	dcp_s2r_cpu_stop(dcp);
-	WRITE_ONCE(dcp->s2r_fw_down, true);
-	if (ret) {
-		dev_warn(dcp->dev, "dcpext idle: V27 wake cycle post-idle settle failed: %d\n", ret);
-		goto out_fail;
-	}
-
-	ret = dcp_v27_ext_idle_power_off_with_darts(dcp);
+	ret = dcp_v27_idle_cut(dcp);
 	if (ret)
 		goto out_fail;
 
@@ -2862,7 +2971,7 @@ bool dcp_v27_early_selected(struct apple_dcp *dcp)
 	       of_property_present(dcp->dev->of_node, "apple,display-power");
 }
 
-/* Stopped by a suspend or DPMS: its resume or DPMS-on starts it, and nothing else talks to it until then. */
+/* Only resume or DPMS-on may restart a DCP stopped by suspend or DPMS. */
 bool dcp_v27_early_held(struct apple_dcp *dcp)
 {
 	return dcp->v27_early && (dcp->v27_early->closed || dcp->v27_early->stopped);

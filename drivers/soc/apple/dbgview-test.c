@@ -468,6 +468,69 @@ static void dbgview_test_of_match_dwi(struct kunit *test)
 	}
 }
 
+/* Snapshot caps IRQ-off reads and buffer allocation at PAGE_SIZE. */
+static void dbgview_test_snapshot_page_cap(struct kunit *test)
+{
+	resource_size_t size = 2 * PAGE_SIZE + 0x40;
+	struct dbgview_test_ctx *ctx = dbgview_test_setup(test, size, true);
+	size_t expected_words = PAGE_SIZE / 4;
+	size_t seq_size = expected_words * 20 + 256;
+	struct seq_file s = { };
+	char last[32];
+
+	ctx->seq_buf = kunit_kzalloc(test, seq_size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->seq_buf);
+	s.buf = ctx->seq_buf;
+	s.size = seq_size - 1;
+	s.private = &ctx->dv;
+
+	KUNIT_ASSERT_EQ(test, dbgview_snapshot(&s, 0xffffffff), 0);
+	KUNIT_EXPECT_FALSE(test, seq_has_overflowed(&s));
+	ctx->seq_buf[s.count] = '\0';
+	KUNIT_EXPECT_EQ(test, dbgview_test_lines(ctx->seq_buf),
+			expected_words + 3);
+	snprintf(last, sizeof(last), "\n%04zx %08x\ncntvct_after ",
+		 (expected_words - 1) * 4,
+		 dbgview_test_word(expected_words - 1));
+	KUNIT_EXPECT_NOT_NULL(test, strstr(ctx->seq_buf, last));
+}
+
+/* Trailing bytes below 4 on non-word-multiple apertures return EOF, not -EINVAL. */
+static void dbgview_test_read_non_multiple_size_eof(struct kunit *test)
+{
+	struct dbgview_test_ctx *ctx = dbgview_test_setup(test, 0x42, true);
+	loff_t pos = 0;
+
+	dbgview_test_poison_user(test, ctx);
+	KUNIT_EXPECT_EQ(test, dbgview_test_read(ctx, 0x100, &pos), 0x40);
+	KUNIT_EXPECT_EQ(test, pos, 0x40);
+	dbgview_test_expect_words(test, ctx, 0, 0x40);
+	KUNIT_EXPECT_EQ(test, dbgview_test_read(ctx, 0x10, &pos), 0);
+	KUNIT_EXPECT_EQ(test, pos, 0x40);
+}
+
+static void dbgview_test_validate_resource(struct kunit *test)
+{
+	struct resource zero = DEFINE_RES_MEM(0x23b108000ULL, 0);
+	struct resource small = DEFINE_RES_MEM(0x23b108000ULL, 3);
+	struct resource unaligned = DEFINE_RES_MEM(0x23b108002ULL, 0x100);
+	struct resource irq_res = DEFINE_RES_IRQ(42);
+	struct resource ok_posted = DEFINE_RES_MEM(0x23b108000ULL, 4);
+	struct resource ok_np = {
+		.start = 0x23b108000ULL,
+		.end = 0x23b108fffULL,
+		.flags = IORESOURCE_MEM | IORESOURCE_MEM_NONPOSTED,
+	};
+
+	KUNIT_EXPECT_EQ(test, dbgview_validate_resource(NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dbgview_validate_resource(&irq_res), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dbgview_validate_resource(&zero), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dbgview_validate_resource(&small), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dbgview_validate_resource(&unaligned), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dbgview_validate_resource(&ok_posted), 0);
+	KUNIT_EXPECT_EQ(test, dbgview_validate_resource(&ok_np), 0);
+}
+
 static struct kunit_case dbgview_test_cases[] = {
 	KUNIT_CASE(dbgview_test_read_whole),
 	KUNIT_CASE(dbgview_test_read_offset),
@@ -486,6 +549,9 @@ static struct kunit_case dbgview_test_cases[] = {
 	KUNIT_CASE(dbgview_test_snapshot_rpm_error),
 	KUNIT_CASE(dbgview_test_fops_read_only),
 	KUNIT_CASE(dbgview_test_of_match_dwi),
+	KUNIT_CASE(dbgview_test_snapshot_page_cap),
+	KUNIT_CASE(dbgview_test_read_non_multiple_size_eof),
+	KUNIT_CASE(dbgview_test_validate_resource),
 	{}
 };
 

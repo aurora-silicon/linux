@@ -46,7 +46,12 @@ OWNER = 'return sysfs_emit(buf, desktop ? "none\\n" : "kernel\\n");'
 
 STALE = '/* No revoke of it can come any more; drop one still queued. */\n\t\t\tWRITE_ONCE(slot->revoked, false);'
 DROP_CANCEL = '\tcancel_work_sync(&slot->revoke);\n\tguard(mutex)(&aop_capture_gate_lock);\n\t*slot = (struct aop_capture_gate_slot){};'
-DETACH_CLEAR = '\t\tif (had_pcm)\n\t\t\tWRITE_ONCE(slot->pcm, NULL);'
+DETACH_CLEAR = (
+    '\t\tif (slot->mic == gdev->mic && slot->prop &&\n'
+    '\t\t    !strcmp(slot->prop, gdev->prop) &&\n'
+    '\t\t    slot->pcm == gdev->pcm)\n'
+    '\t\t\tWRITE_ONCE(slot->pcm, NULL);'
+)
 
 
 def extract_fn(src: str, name: str) -> str:
@@ -93,9 +98,19 @@ struct capture_privacy_consumer_ops {
 };
 struct capture_privacy_handle { int held; void (*revoke)(void *data); void *data; };
 
-static int aop_capture_owner_lock, aop_capture_gate_lock;
+static int aop_capture_owner_lock, aop_capture_gate_lock, aop_capture_revoke_lock;
 static int gate_lock_depth;
-static int *_lock_enter(int *lock) { if (lock == &aop_capture_gate_lock) gate_lock_depth++; return lock; }
+static int revoke_lock_enters;
+static int *_lock_enter(int *lock)
+{
+	if (lock == &aop_capture_gate_lock)
+		gate_lock_depth++;
+	if (lock == &aop_capture_revoke_lock) {
+		assert(gate_lock_depth == 0);
+		revoke_lock_enters++;
+	}
+	return lock;
+}
 static void _lock_cleanup(int **lockp) { if (*lockp == &aop_capture_gate_lock) gate_lock_depth--; }
 #define _GUARD_VAR(line) _guard_##line
 #define _GUARD_NAME(line) _GUARD_VAR(line)
@@ -339,21 +354,44 @@ int main(void)
 	assert(hq.refs == 0 && lp.refs == 0 && display.refs == 0);
 
 	/*
-	 * Card disconnect detaches slot->pcm and drains queued revoke work before ALSA
-	 * frees the PCM, while keeping the privacy handle held until firmware stops.
+	 * Card disconnect detaches slot->pcm and drains in-flight revoke work via
+	 * aop_capture_revoke_lock before ALSA frees the PCM, without calling
+	 * cancel_work_sync() (solely owned by aop_capture_gate_drop()), while
+	 * keeping the privacy handle held until firmware stops.
 	 */
-	aop_capture_gate_pcm(&mic, HQ, &pcm_hq);
-	assert(aop_capture_gates[0].pcm == &pcm_hq);
 	assert(aop_capture_gate(&mic, HQ, MIC, true) == 0 && held == 1);
+	aop_capture_gates[0].pcm = &pcm_hq;
 	aop_capture_privacy_revoke(&aop_capture_gates[0]);
 	assert(aop_capture_gates[0].revoke.queued == 1);
-	aop_capture_gate_detach_pcm(&aop_capture_gates[0]);
+	struct snd_pcm pcm_other = {};
+	struct aop_capture_gate_dev stale_gdev = {
+		.slot = &aop_capture_gates[0],
+		.mic = &mic,
+		.prop = HQ,
+		.pcm = &pcm_other,
+	};
+	struct aop_capture_gate_dev gdev = {
+		.slot = &aop_capture_gates[0],
+		.mic = &mic,
+		.prop = HQ,
+		.pcm = &pcm_hq,
+	};
+	int prev_cancels = cancel_calls;
+	int prev_revokes = revoke_lock_enters;
+	/* Stale binding must not clear a mismatched slot->pcm, but still drains. */
+	aop_capture_gate_detach_binding(&stale_gdev);
+	assert(aop_capture_gates[0].pcm == &pcm_hq);
+	assert(revoke_lock_enters == prev_revokes + 1);
+	assert(cancel_calls == prev_cancels);
+	/* Matching binding clears slot->pcm and drains without cancel_work_sync(). */
+	aop_capture_gate_detach_binding(&gdev);
 	assert(aop_capture_gates[0].pcm == NULL);
-	assert(aop_capture_gates[0].revoke.queued == 0);
+	assert(revoke_lock_enters == prev_revokes + 2);
+	assert(cancel_calls == prev_cancels);
 	assert(held == 1 && aop_capture_gates[0].h != NULL);
 	/* Idempotent when called again on card free. */
-	int prev_cancels = cancel_calls;
-	aop_capture_gate_detach_pcm(&aop_capture_gates[0]);
+	aop_capture_gate_detach_binding(&gdev);
+	assert(revoke_lock_enters == prev_revokes + 3);
 	assert(cancel_calls == prev_cancels);
 
 	/*
@@ -409,8 +447,8 @@ def main() -> int:
              '\t.cover_changed = aop_capture_privacy_cover,\n};',
              extract_fn(src, 'aop_capture_gate_slot'),
              extract_fn(src, 'aop_capture_gate'),
-             extract_fn(src, 'aop_capture_gate_pcm'),
-             extract_fn(src, 'aop_capture_gate_detach_pcm'),
+             extract_struct(src, 'aop_capture_gate_dev'),
+             extract_fn(src, 'aop_capture_gate_detach_binding'),
              extract_fn(src, 'aop_capture_gate_drop')]
     code = '\n\n'.join(parts)
     assert all(code.count(x) == 1 for x in (NOTIFY, GATE, OWNER, STALE, DROP_CANCEL, DETACH_CLEAR))
@@ -435,7 +473,7 @@ def main() -> int:
             '\t}\n}'
         )
     if args.no_detach_pcm:
-        code = code.replace(DETACH_CLEAR, '')
+        code = code.replace(DETACH_CLEAR, '\t\t(void)slot;')
 
     with tempfile.TemporaryDirectory() as tmp:
         work = args.out or Path(tmp)

@@ -677,6 +677,13 @@ static void sio_test_pm_domain_cleanup(void *data)
  * non-firmware sleeps, hib_off, and stop_at_commit profiles and never failing
  * system resume if the idle re-arm fails.
  */
+static bool sio_test_sleep_engine_reset;
+
+static bool sio_test_has_sleep_engine_reset(void)
+{
+	return sio_test_sleep_engine_reset;
+}
+
 static void sio_system_resume_idle_rearm_test(struct kunit *test)
 {
 	struct device *dev;
@@ -709,6 +716,9 @@ static void sio_system_resume_idle_rearm_test(struct kunit *test)
 			0);
 
 	test->priv = &ctx;
+	sio_test_sleep_engine_reset = true;
+	kunit_activate_static_stub(test, sio_has_sleep_engine_reset,
+				   sio_test_has_sleep_engine_reset);
 	kunit_activate_static_stub(test, sio_resume_needs_idle_rearm,
 				   sio_test_resume_needs_idle_rearm);
 
@@ -763,6 +773,16 @@ static void sio_system_resume_idle_rearm_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.resume_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rpm_stopped));
 	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+
+	/* 6. Without sleep engine reset, runtime suspend is disabled and re-arm skips. */
+	sio_test_sleep_engine_reset = false;
+	ctx.rearm = true;
+	ctx.resume_ret = 0;
+	ctx.resume_calls = 0;
+	WRITE_ONCE(sio->rpm_stopped, true);
+	KUNIT_EXPECT_EQ(test, sio_system_resume(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.resume_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rpm_stopped));
 }
 
 static int sio_test_coproc_reg_ret;
@@ -816,6 +836,54 @@ static void sio_commit_stop_eopnotsupp_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, sio->commit_stop_registered);
 	KUNIT_EXPECT_EQ(test, sio_suspend_firmware(sio), 0);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->asleep));
+}
+
+static void sio_runtime_suspend_gate_test(struct kunit *test)
+{
+	struct sio_data *sio = kunit_kzalloc(test, sizeof(*sio), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+
+	/* 1. Unstubbed follows CONFIG_APPLE_SOC_SLEEP. */
+	sio->hw = &sio_hw_generic;
+	KUNIT_EXPECT_EQ(test, sio_can_runtime_suspend(sio),
+			IS_ENABLED(CONFIG_APPLE_SOC_SLEEP));
+
+	sio->hw = &sio_hw_t6041;
+	KUNIT_EXPECT_EQ(test, sio_can_runtime_suspend(sio),
+			IS_ENABLED(CONFIG_APPLE_SOC_SLEEP));
+
+	/* 2. With sleep engine reset available, only eligible hw profiles pass. */
+	sio_test_sleep_engine_reset = true;
+	kunit_activate_static_stub(test, sio_has_sleep_engine_reset,
+				   sio_test_has_sleep_engine_reset);
+
+	sio->hw = &sio_hw_generic;
+	KUNIT_EXPECT_TRUE(test, sio_can_runtime_suspend(sio));
+
+	sio->hw = &sio_hw_t6041;
+	KUNIT_EXPECT_TRUE(test, sio_can_runtime_suspend(sio));
+
+	sio->hw = &sio_hw_t6030;
+	KUNIT_EXPECT_FALSE(test, sio_can_runtime_suspend(sio));
+
+	sio->hw = &sio_hw_t6031;
+	KUNIT_EXPECT_FALSE(test, sio_can_runtime_suspend(sio));
+
+	sio->hw = &sio_hw_t6050;
+	KUNIT_EXPECT_FALSE(test, sio_can_runtime_suspend(sio));
+
+	sio->hw = &sio_hw_t8140;
+	KUNIT_EXPECT_FALSE(test, sio_can_runtime_suspend(sio));
+
+	/* 3. Without sleep engine reset, runtime suspend is disabled everywhere. */
+	sio_test_sleep_engine_reset = false;
+
+	sio->hw = &sio_hw_generic;
+	KUNIT_EXPECT_FALSE(test, sio_can_runtime_suspend(sio));
+
+	sio->hw = &sio_hw_t6041;
+	KUNIT_EXPECT_FALSE(test, sio_can_runtime_suspend(sio));
 }
 
 struct sio_shmem_test_ctx {
@@ -1043,6 +1111,7 @@ static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_restore_off_until_next_boot_test),
 	KUNIT_CASE(sio_system_resume_idle_rearm_test),
 	KUNIT_CASE(sio_commit_stop_eopnotsupp_test),
+	KUNIT_CASE(sio_runtime_suspend_gate_test),
 	KUNIT_CASE(sio_shmem_non_array_lifecycle_test),
 	KUNIT_CASE(sio_shmem_v9_arrays_and_hib_off_test),
 	{}

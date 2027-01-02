@@ -5,7 +5,6 @@
 
 #include <kunit/device.h>
 #include <kunit/test.h>
-#include <kunit/test-bug.h>
 #include <linux/completion.h>
 #include <linux/module.h>
 #include <linux/property.h>
@@ -106,6 +105,8 @@ struct cd321x_tbt_test {
 	int last_state;
 	/* What the router's sleep_stop answers: the selected sleep powers it off. */
 	bool sleep_powers_off;
+	/* What the router answers to TYPEC_THUNDERBOLT_SWITCH_SLEEP. */
+	int sleep_ret;
 };
 
 static void cd321x_tbt_test_unregister_nodes(void *unused)
@@ -136,16 +137,17 @@ static int cd321x_tbt_test_init(struct kunit *test)
 static int cd321x_tbt_test_set(struct typec_thunderbolt_switch_dev *sw,
 			       const struct typec_thunderbolt_switch_data *data)
 {
-	struct cd321x_tbt_test *ctx = kunit_get_current_test()->priv;
+	/* Not kunit_get_current_test(): the session is restored from a workqueue. */
+	struct cd321x_tbt_test *ctx = typec_thunderbolt_switch_get_drvdata(sw);
 
 	ctx->set_calls++;
 	ctx->last_state = data->state;
-	return 0;
+	return data->state == TYPEC_THUNDERBOLT_SWITCH_SLEEP ? ctx->sleep_ret : 0;
 }
 
 static bool cd321x_tbt_test_sleep_stop(struct typec_thunderbolt_switch_dev *sw)
 {
-	struct cd321x_tbt_test *ctx = kunit_get_current_test()->priv;
+	struct cd321x_tbt_test *ctx = typec_thunderbolt_switch_get_drvdata(sw);
 
 	return ctx->sleep_powers_off;
 }
@@ -176,6 +178,7 @@ static void cd321x_tbt_router_bound_test(struct kunit *test)
 	struct typec_thunderbolt_switch_desc desc = {
 		.fwnode = software_node_fwnode(&cd321x_test_router),
 		.set = cd321x_tbt_test_set,
+		.drvdata = ctx,
 	};
 	struct typec_thunderbolt_switch_dev *sw_dev;
 	struct typec_thunderbolt_switch *sw;
@@ -269,6 +272,7 @@ static void cd321x_tbt_test_add_router_ordered(struct kunit *test,
 	struct typec_thunderbolt_switch_desc desc = {
 		.fwnode = software_node_fwnode(node),
 		.set = cd321x_tbt_test_set,
+		.drvdata = test->priv,
 		.name = node->name,
 		.pd_ordered_stop = pd_ordered_stop,
 		.sleep_stop = cd321x_tbt_test_sleep_stop,
@@ -367,6 +371,7 @@ static void cd321x_tbt_router_rebinds_test(struct kunit *test)
 	struct typec_thunderbolt_switch_desc desc = {
 		.fwnode = software_node_fwnode(&cd321x_test_router),
 		.set = cd321x_tbt_test_set,
+		.drvdata = test->priv,
 		.name = "router-first",
 	};
 	struct typec_thunderbolt_switch_dev *sw_dev;
@@ -481,6 +486,7 @@ static void cd321x_tbt_sleep_router_ordered_test(struct kunit *test)
 	}
 	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_POST_SUSPEND, NULL),
 			NOTIFY_OK);
+	flush_work(&cd->session_work);
 	KUNIT_EXPECT_EQ(test, ctx->set_calls, 2);
 	KUNIT_EXPECT_EQ(test, ctx->last_state, TYPEC_THUNDERBOLT_SWITCH_WAKE);
 }
@@ -525,6 +531,7 @@ static void cd321x_tbt_sleep_follows_selected_state_test(struct kunit *test)
 	scoped_guard(mutex, &cd->tps.lock)
 		cd->pm.phase = CD321X_PM_INITIALIZING;
 	cd321x_session_pm(&cd->session_pm, PM_POST_SUSPEND, NULL);
+	flush_work(&cd->session_work);
 	KUNIT_EXPECT_EQ(test, ctx->set_calls, 2);
 	KUNIT_EXPECT_EQ(test, ctx->last_state, TYPEC_THUNDERBOLT_SWITCH_WAKE);
 
@@ -534,6 +541,172 @@ static void cd321x_tbt_sleep_follows_selected_state_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
 			NOTIFY_DONE);
 	KUNIT_EXPECT_EQ(test, ctx->set_calls, 2);
+}
+
+/* Another thread that holds the port, as a worker does that waits for a USB device. */
+struct cd321x_tbt_holder {
+	struct cd321x *cd;
+	struct work_struct work;
+	struct completion held;
+	struct completion release;
+	bool timed_out;
+};
+
+static void cd321x_tbt_holder_work(struct work_struct *work)
+{
+	struct cd321x_tbt_holder *h = container_of(work, struct cd321x_tbt_holder, work);
+
+	guard(mutex)(&h->cd->tps.lock);
+	complete(&h->held);
+	/* Lets go on its own: a notifier that waits for the port fails its test, not hangs. */
+	h->timed_out = !wait_for_completion_timeout(&h->release, 5 * HZ);
+}
+
+/* Use no KUNIT_ASSERT until cd321x_tbt_holder_release(): the holder must not outlive the test. */
+static struct cd321x_tbt_holder *cd321x_tbt_holder_get(struct kunit *test, struct cd321x *cd)
+{
+	struct cd321x_tbt_holder *h = kunit_kzalloc(test, sizeof(*h), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	h->cd = cd;
+	init_completion(&h->held);
+	init_completion(&h->release);
+	INIT_WORK(&h->work, cd321x_tbt_holder_work);
+	queue_work(system_dfl_wq, &h->work);
+	wait_for_completion(&h->held);
+	return h;
+}
+
+/* Returns whether the port was held all the time, so that nothing waited for it. */
+static bool cd321x_tbt_holder_release(struct cd321x_tbt_holder *h)
+{
+	complete(&h->release);
+	flush_work(&h->work);
+	return !h->timed_out;
+}
+
+/*
+ * A worker that holds the port can be waiting for a USB driver that unregisters
+ * its own PM notifier, which waits for the chain: the notifier must not wait for
+ * the port, neither before nor after a sleep.
+ */
+static void cd321x_tbt_sleep_busy_port_test(struct kunit *test)
+{
+	struct cd321x_tbt_test *ctx = test->priv;
+	struct cd321x *cd = cd321x_tbt_test_live_port(test);
+	struct cd321x_tbt_holder *h = cd321x_tbt_holder_get(test, cd);
+
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_POST_SUSPEND, NULL),
+			NOTIFY_OK);
+	KUNIT_EXPECT_TRUE(test, cd321x_tbt_holder_release(h));
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 0);
+}
+
+/* A busy port that has to be stopped for the sleep refuses it and stays as it is. */
+static void cd321x_tbt_sleep_busy_ordered_port_test(struct kunit *test)
+{
+	struct cd321x_tbt_test *ctx = test->priv;
+	struct cd321x *cd = cd321x_tbt_test_port(test, true);
+	struct cd321x_tbt_holder *h;
+
+	ctx->sleep_powers_off = true;
+	h = cd321x_tbt_holder_get(test, cd);
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
+			notifier_from_errno(-EBUSY));
+	KUNIT_EXPECT_TRUE(test, cd321x_tbt_holder_release(h));
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 0);
+	scoped_guard(mutex, &cd->tps.lock)
+		KUNIT_EXPECT_EQ(test, cd->pm.phase, CD321X_PM_RUNNING);
+}
+
+/* The end of the sleep does not wait for the port either; the router is woken once it is free. */
+static void cd321x_tbt_wake_busy_ordered_port_test(struct kunit *test)
+{
+	struct cd321x_tbt_test *ctx = test->priv;
+	struct cd321x *cd = cd321x_tbt_test_port(test, true);
+	struct cd321x_tbt_holder *h;
+
+	ctx->sleep_powers_off = true;
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_OK);
+	scoped_guard(mutex, &cd->tps.lock)
+		cd->pm.phase = CD321X_PM_INITIALIZING;
+
+	h = cd321x_tbt_holder_get(test, cd);
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_POST_SUSPEND, NULL),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 1);
+	KUNIT_EXPECT_TRUE(test, cd321x_tbt_holder_release(h));
+
+	flush_work(&cd->session_work);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 2);
+	KUNIT_EXPECT_EQ(test, ctx->last_state, TYPEC_THUNDERBOLT_SWITCH_WAKE);
+}
+
+/* No PM_POST_SUSPEND follows a refused PREPARE: the port comes back without one. */
+static void cd321x_tbt_sleep_router_refuses_test(struct kunit *test)
+{
+	struct cd321x_tbt_test *ctx = test->priv;
+	struct cd321x *cd = cd321x_tbt_test_port(test, true);
+
+	/* There is no controller to reread. */
+	disable_delayed_work_sync(&cd->resume_work);
+	ctx->sleep_powers_off = true;
+	ctx->sleep_ret = -EBUSY;
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
+			notifier_from_errno(-EBUSY));
+	KUNIT_EXPECT_FALSE(test, cd->session_pm_armed);
+	flush_work(&cd->session_work);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 2);
+	KUNIT_EXPECT_EQ(test, ctx->last_state, TYPEC_THUNDERBOLT_SWITCH_WAKE);
+	scoped_guard(mutex, &cd->tps.lock)
+		KUNIT_EXPECT_EQ(test, cd->pm.phase, CD321X_PM_REVALIDATE);
+}
+
+/* A restore still queued when the next sleep stops the router waits for that sleep's end. */
+static void cd321x_tbt_sleep_before_restore_test(struct kunit *test)
+{
+	struct cd321x_tbt_test *ctx = test->priv;
+	struct cd321x *cd = cd321x_tbt_test_port(test, true);
+
+	ctx->sleep_powers_off = true;
+	disable_work_sync(&cd->session_work);
+	cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL);
+	cd321x_session_pm(&cd->session_pm, PM_POST_SUSPEND, NULL);
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 2);
+
+	enable_and_queue_work(system_freezable_wq, &cd->session_work);
+	flush_work(&cd->session_work);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 2);
+	KUNIT_EXPECT_EQ(test, ctx->last_state, TYPEC_THUNDERBOLT_SWITCH_SLEEP);
+
+	scoped_guard(mutex, &cd->tps.lock)
+		cd->pm.phase = CD321X_PM_INITIALIZING;
+	cd321x_session_pm(&cd->session_pm, PM_POST_SUSPEND, NULL);
+	flush_work(&cd->session_work);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 3);
+	KUNIT_EXPECT_EQ(test, ctx->last_state, TYPEC_THUNDERBOLT_SWITCH_WAKE);
+}
+
+/*
+ * A dark wake that ends before the port is prepared again runs no .complete:
+ * PM_POST_SUSPEND still has a cut debug link rearmed. Without the board's key,
+ * as here, that ends the rearming.
+ */
+static void cd321x_tbt_wake_rearms_debug_link_test(struct kunit *test)
+{
+	struct cd321x *cd = cd321x_tbt_test_live_port(test);
+
+	scoped_guard(mutex, &cd->tps.lock)
+		cd->rearm_pending = true;
+	cd321x_session_pm(&cd->session_pm, PM_POST_SUSPEND, NULL);
+	flush_delayed_work(&cd->rearm_work);
+	scoped_guard(mutex, &cd->tps.lock)
+		KUNIT_EXPECT_FALSE(test, cd->rearm_pending);
 }
 
 /* A plain TPS6598x has no struct cd321x around it: its shutdown has no USB4 session to stop. */
@@ -719,6 +892,12 @@ static struct kunit_case cd321x_tbt_cases[] = {
 	KUNIT_CASE(cd321x_tbt_sleep_router_ordered_test),
 	KUNIT_CASE(cd321x_tbt_sleep_router_kept_up_test),
 	KUNIT_CASE(cd321x_tbt_sleep_follows_selected_state_test),
+	KUNIT_CASE(cd321x_tbt_sleep_busy_port_test),
+	KUNIT_CASE_SLOW(cd321x_tbt_sleep_busy_ordered_port_test),
+	KUNIT_CASE(cd321x_tbt_wake_busy_ordered_port_test),
+	KUNIT_CASE(cd321x_tbt_sleep_router_refuses_test),
+	KUNIT_CASE(cd321x_tbt_sleep_before_restore_test),
+	KUNIT_CASE(cd321x_tbt_wake_rearms_debug_link_test),
 	KUNIT_CASE(cd321x_tbt_shutdown_plain_port_test),
 	KUNIT_CASE(tipd_shutdown_quiesces_replug_work_test),
 	KUNIT_CASE(tipd_replug_busy_rejects_concurrent_queue_test),
