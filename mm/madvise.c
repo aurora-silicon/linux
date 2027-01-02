@@ -1992,9 +1992,12 @@ static int check_input_range(struct mm_struct *mm, unsigned long start,
 			if (!mm_subpage_contpte_order(mm))
 				return -EOPNOTSUPP;
 			break;
+		case MADV_COLLAPSE:
+			if (!subpage_pmd_mm(mm))
+				return -EOPNOTSUPP;
+			break;
 		case MADV_MERGEABLE:
 		case MADV_UNMERGEABLE:
-		case MADV_COLLAPSE:
 		case MADV_HWPOISON:
 		case MADV_SOFT_OFFLINE:
 			return -EOPNOTSUPP;

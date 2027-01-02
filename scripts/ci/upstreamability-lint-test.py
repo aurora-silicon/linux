@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0
 """Run upstreamability-lint.py on small repositories, one change each."""
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 LINT = Path(__file__).resolve().with_name('upstreamability-lint.py')
 ENV = {**{k: v for k, v in os.environ.items() if not k.startswith('GITHUB_')},
@@ -164,6 +166,36 @@ class Lint(unittest.TestCase):
                '#include <generated/oob.c>\n',
             'drivers/soc/apple/foo_test.c': CODE + '#include "foo.c"\n'}), [])
 
+    def test_unchanged_include_becomes_late(self):
+        old = '#include "table.inc"\n'
+        self.assertEqual(self.errors({C: CODE + old}, {C: old}),
+                         [f'{C}:2 text-include table.inc'])
+
+    def test_unchanged_include_leaves_test_block(self):
+        old = '#ifdef CONFIG_KUNIT\n#include "whole.c"\n#endif\n'
+        self.assertEqual(self.errors({C: '#include "whole.c"\n'}, {C: old}),
+                         [f'{C}:1 text-include whole.c'])
+
+    def test_pure_rename_out_of_a_test(self):
+        test = 'drivers/soc/apple/foo-test.c'
+        old = '#include "whole.c"\n' + CODE
+        self.assertEqual(self.errors({test: None, C: old}, {test: old}),
+                         [f'{C}:1 text-include whole.c'])
+
+    def test_pure_rename_into_a_test(self):
+        test = 'drivers/soc/apple/foo-test.c'
+        old = '#include "whole.c"\n' + CODE
+        self.assertEqual(self.errors({C: None, test: old}, {C: old}), [])
+
+    def test_unchanged_hit_is_not_reported_instead_of_new_duplicate(self):
+        old = '#include "whole.c"\n' + CODE
+        self.assertEqual(self.errors({C: old + '#include "whole.c"\n'}, {C: old}),
+                         [f'{C}:3 text-include whole.c'])
+
+    def test_line_shift_of_existing_hit_is_not_new(self):
+        old = '#include "whole.c"\n'
+        self.assertEqual(self.errors({C: CODE + old}, {C: old}), [])
+
     # driver-data
 
     def test_driver_data(self):
@@ -216,6 +248,95 @@ class Lint(unittest.TestCase):
     def test_file_names(self):
         path = 'drivers/soc/apple/é b.c'
         self.assertEqual(self.errors({path: GET}), [f'{path}:3 symbol-get apple_bar'])
+
+    def test_raw_and_patch_path_boundaries(self):
+        paths = ['drivers/soc/apple/a\tb.c', 'drivers/soc/apple/cr\rname.c',
+                 'drivers/soc/apple/line\nname.c', 'drivers/soc/apple/quote"slash\\name.c',
+                 'drivers/soc/apple/é b.c']
+        untouched = 'drivers/mode.c'
+        renamed = 'drivers/old.c'
+        deleted = 'drivers/deleted.c'
+        binary = 'drivers/blob.bin'
+        source = 'first\nold\nlast\n'
+        self.commit({**{p: source for p in paths}, untouched: 'mode\n',
+                     renamed: 'unique rename content\n', deleted: 'delete\n', binary: 'old'})
+        (self.repo / binary).write_bytes(b'\x00\xff')
+        self.commit({**{p: 'first\nnew\nlast\nadded\n' for p in paths},
+                     renamed: None, 'drivers/new.c': 'unique rename content\n',
+                     deleted: None, 'drivers/added.c': 'add\n'})
+        self.git('update-index', '--chmod=+x', untouched)
+        self.git('commit', '--amend', '-q', '--no-edit')
+        mod = runpy.run_path(str(LINT))
+        calls = []
+
+        def git(*args):
+            calls.append(args)
+            return subprocess.check_output(['git', *args], cwd=self.repo, env=ENV)
+
+        with patch.dict(mod['read_changes'].__globals__, {'git': git}):
+            changes = {c.path: c for c in mod['read_changes']('HEAD~1', 'HEAD')}
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertEqual(changes[path].added, {2, 4})
+                self.assertEqual(changes[path].removed, {2})
+        self.assertEqual(changes[untouched].added, set())
+        self.assertEqual(changes[untouched].removed, set())
+        self.assertEqual(changes['drivers/new.c'].old, renamed)
+        self.assertEqual(changes['drivers/new.c'].status, 'R')
+        self.assertEqual(changes['drivers/new.c'].added, set())
+        self.assertEqual(changes[deleted].removed, {1})
+        self.assertEqual(changes['drivers/added.c'].added, {1})
+        self.assertEqual(changes[binary].added, set())
+        self.assertEqual(changes[binary].removed, set())
+        self.assertEqual(len(calls), 1)
+
+    def test_raw_and_patch_type_changes(self):
+        symlink = 'drivers/a-type.c'
+        gitlink = 'drivers/b-type'
+        renamed = 'drivers/m-rename.c'
+        renamed_to = 'drivers/n-renamed.c'
+        changed = 'drivers/z-change.c'
+        self.commit({symlink: 'old symlink content\nsecond line\n',
+                     gitlink: 'old gitlink content\nsecond line\n',
+                     renamed: 'unique rename content\n',
+                     changed: 'first\n'})
+        base = self.git('rev-parse', 'HEAD')
+        (self.repo / symlink).unlink()
+        (self.repo / symlink).symlink_to('z-change.c')
+        (self.repo / gitlink).unlink()
+        (self.repo / renamed).rename(self.repo / renamed_to)
+        (self.repo / changed).write_text('first\nsecond\n')
+        self.git('add', '-A')
+        # Model a submodule entry locally without a checkout/network access.
+        self.git('update-index', '--add', '--cacheinfo', f'160000,{base},{gitlink}')
+        self.git('commit', '-q', '-m', 'type changes')
+        mod = runpy.run_path(str(LINT))
+
+        def git(*args):
+            return subprocess.check_output(['git', *args], cwd=self.repo, env=ENV)
+
+        with patch.dict(mod['read_changes'].__globals__, {'git': git}):
+            for before, after, reverse in [('HEAD~1', 'HEAD', False), ('HEAD', 'HEAD~1', True)]:
+                with self.subTest(reverse=reverse):
+                    changes = {c.path: c for c in mod['read_changes'](before, after)}
+                    for path in (symlink, gitlink):
+                        self.assertEqual(changes[path].status, 'T')
+                        self.assertEqual(changes[path].removed, {1} if reverse else {1, 2})
+                        self.assertEqual(changes[path].added, {1, 2} if reverse else {1})
+                    rename = changes[renamed if reverse else renamed_to]
+                    self.assertEqual(rename.status, 'R')
+                    self.assertEqual(rename.old, renamed_to if reverse else renamed)
+                    self.assertEqual((rename.added, rename.removed), (set(), set()))
+                    self.assertEqual(changes[changed].added, set() if reverse else {2})
+                    self.assertEqual(changes[changed].removed, {2} if reverse else set())
+                    self.assertEqual(len(changes), 4)
+
+    def test_empty_diff(self):
+        mod = runpy.run_path(str(LINT))
+        with patch.dict(mod['read_changes'].__globals__, {
+            'git': lambda *args: subprocess.check_output(['git', *args], cwd=self.repo, env=ENV),
+        }):
+            self.assertEqual(mod['read_changes']('HEAD', 'HEAD'), [])
 
     def test_binary_file_and_no_newline(self):
         self.commit({'drivers/x.bin': 'x'})
@@ -278,6 +399,19 @@ class Lint(unittest.TestCase):
         # That line of b.dts is as bad, but old.
         self.assertNotIn('b.dts:4:', out.stdout)
 
+    def test_dt_report_does_not_hide_input_errors(self):
+        mod = runpy.run_path(str(LINT))
+        path = 'Documentation/devicetree/bindings/broken.yaml'
+        blob = 'a' * 40
+        change = mod['Change']('A', path, path, '0' * 40, blob, {1}, set())
+        report = mod['dt_report']
+        for error in ('error loading YAML: invalid input', 'error reading: failed to open'):
+            message = f'{path}: {error}'
+            result = subprocess.CompletedProcess([], 1, stdout='', stderr=message + '\n')
+            with (patch.dict(report.__globals__, {'read_blobs': lambda ids: {blob: 'examples: [\n'}}),
+                  patch('subprocess.run', return_value=result)):
+                self.assertEqual(report([change]), ['Device tree style: not fully checked, ' + message])
+
     def test_actions_output(self):
         self.commit({'drivers/a,b.c': GET})
         summary = self.repo / 'summary'
@@ -286,6 +420,40 @@ class Lint(unittest.TestCase):
         self.assertIn('::error file=drivers/a%2Cb.c,line=3::new symbol-get%3A apple_bar', out.stdout)
         self.assertIn('drivers/a,b.c:3: new symbol-get: apple_bar', summary.read_text())
         self.assertNotIn('::error', summary.read_text())
+
+
+class MovedHits(unittest.TestCase):
+    def test_same_file_moves_precede_cross_file_moves(self):
+        mod = runpy.run_path(str(LINT))
+        hit = mod['Hit']
+        added = [hit('text-include', 'new.c', 1, 1, 'a.inc'),
+                 hit('text-include', 'renamed.c', 2, 2, 'a.inc'),
+                 hit('text-include', 'other.c', 3, 3, 'b.inc'),
+                 hit('text-include', 'other.c', 4, 4, 'b.inc'),
+                 hit('text-include', 'other.c', 5, 5, 'c.inc')]
+        removed = [hit('text-include', 'old.c', 2, 2, 'a.inc'),
+                   hit('text-include', 'deleted.c', 1, 1, 'b.inc')]
+        renamed = {'new.c': 'new.c', 'renamed.c': 'old.c', 'other.c': 'other.c'}
+        self.assertEqual(mod['cancel_moved_hits'](added, removed, renamed),
+                         [added[0], added[3], added[4]])
+
+
+class CheckoutScripts(unittest.TestCase):
+    def test_dt_style_scripts_are_executable(self):
+        # make dt_style_selftest executes run.sh directly, and run.sh
+        # executes dt-check-style directly. Invoking the checker through
+        # Python in the lint test cannot catch a lost executable bit.
+        paths = ['scripts/dtc/dt-check-style', 'scripts/dtc/dt-style-selftest/run.sh']
+        staged = subprocess.run(['git', 'ls-files', '--stage', '--', *paths],
+                                cwd=LINT.parents[2], check=True,
+                                capture_output=True, text=True).stdout.splitlines()
+        modes = {}
+        for line in staged:
+            meta, path = line.split('\t', 1)
+            mode, _, stage = meta.split()
+            self.assertEqual(stage, '0', path)
+            modes[path] = mode
+        self.assertEqual(modes, {path: '100755' for path in paths})
 
 
 if __name__ == '__main__':

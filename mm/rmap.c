@@ -911,6 +911,10 @@ struct folio_referenced_arg {
 	int referenced;
 	vma_flags_t vma_flags;
 	struct mem_cgroup *memcg;
+#ifdef CONFIG_MM_SUBPAGE
+	/* Pointer identity only; never dereferenced across anon_vma locks. */
+	struct vm_area_struct *first_ref_vma;
+#endif
 };
 
 /*
@@ -1038,7 +1042,18 @@ static bool folio_referenced_one(struct folio *folio,
 	if (referenced) {
 		vma_flags_t vma_flags = vma->flags;
 
+#ifdef CONFIG_MM_SUBPAGE
+		if (!rmap.subpage) {
+			pra->referenced++;
+		} else if (!pra->first_ref_vma) {
+			pra->first_ref_vma = vma;
+			pra->referenced = 1;
+		} else if (pra->first_ref_vma != vma) {
+			pra->referenced++;
+		}
+#else
 		pra->referenced++;
+#endif
 		vma_flags_clear(&vma_flags, VMA_LOCKED_BIT);
 		vma_flags_set_mask(&pra->vma_flags, vma_flags);
 	}

@@ -26,9 +26,12 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define __iomem
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define U32_MAX UINT32_MAX
 #define U64_MAX UINT64_MAX
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_load_acquire(p) (*(p))
+#define dma_wmb() ((void)0)
 #define BIT(n) (1U << (n))
 
 /* DEFINES */
@@ -43,6 +46,7 @@ struct apple_rtkit {
 	bool polled;
 	int send_err_at;
 	int send_err;
+	int async_send_err;
 	int poll_err_at;
 	int poll_err;
 	int poll_return;
@@ -61,6 +65,9 @@ struct apple_rtkit {
 	unsigned int polled_begin_calls;
 	unsigned int polled_end_calls;
 	unsigned int send_calls;
+	unsigned int async_send_calls;
+	u8 last_async_ep;
+	u64 last_async_msg;
 	unsigned int poll_calls;
 	unsigned int exchange_calls;
 	unsigned int sleep_return_calls;
@@ -74,19 +81,25 @@ struct device {
 	u32 sram_keep[4];
 	int sram_keep_err;
 	unsigned int errors;
+	unsigned int warns;
 };
 
 struct t8103_pmp {
 	struct device *dev;
 	void __iomem *asc;
 	void __iomem *sram;
+	void __iomem *dcs;
+	bool dcs_bw_active;
+	bool dcs_bw_owned;
 	struct apple_rtkit *rtk;
+	u64 shared_dma;
 	u32 *sram_buf;
 	u32 sram_off;
 	unsigned int sram_words;
 	bool sram_saved;
 	struct completion ready;
 	struct completion reply;
+	u64 expected;
 	int error;
 	bool sleep_registered;
 	bool rx_held;
@@ -95,6 +108,11 @@ struct t8103_pmp {
 };
 
 static u32 asc_regs[0x20];
+static u32 dcs_regs[PMP_DCS_MAP_SIZE / sizeof(u32)];
+static u32 dcs_stuck_off = UINT32_MAX;
+static unsigned int dcs_writes;
+static bool expect_dcs_on_sleep_return;
+static bool dcs_ok_on_sleep_return;
 static bool pm_suspend_fw = true;
 static bool pm_resume_fw = true;
 static bool sleep_ready;
@@ -112,6 +130,30 @@ static void dev_err(struct device *dev, const char *fmt, ...)
 {
 	(void)fmt;
 	dev->errors++;
+}
+
+static void dev_err_ratelimited(struct device *dev, const char *fmt, ...)
+{
+	(void)fmt;
+	dev->errors++;
+}
+
+static void dev_dbg(struct device *dev, const char *fmt, ...)
+{
+	(void)dev;
+	(void)fmt;
+}
+
+static void dev_dbg_ratelimited(struct device *dev, const char *fmt, ...)
+{
+	(void)dev;
+	(void)fmt;
+}
+
+static void dev_warn(struct device *dev, const char *fmt, ...)
+{
+	(void)fmt;
+	dev->warns++;
 }
 
 static void complete(struct completion *c)
@@ -206,8 +248,15 @@ static int apple_rtkit_polled_exchange(struct apple_rtkit *rtk, u8 ep, u64 msg,
 static int apple_rtkit_send_message(struct apple_rtkit *rtk, u8 ep, u64 msg,
 				    struct completion *c, bool atomic)
 {
-	(void)ep; (void)msg; (void)c;
-	assert(atomic && rtk->polled);
+	(void)c;
+	if (!atomic) {
+		assert(!rtk->polled);
+		rtk->async_send_calls++;
+		rtk->last_async_ep = ep;
+		rtk->last_async_msg = msg;
+		return rtk->async_send_err;
+	}
+	assert(rtk->polled);
 	/* The atomic mailbox sender only waits for TX, it cannot drain RX. */
 	if (rtk->tx_full)
 		return -ETIMEDOUT;
@@ -244,10 +293,14 @@ static void apple_rtkit_polled_step(struct apple_rtkit *rtk)
 	}
 }
 
+static bool t8103_pmp_dcs_bw_counting(void __iomem *dcs);
+
 static int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *ctl)
 {
 	(void)ctl;
 	rtk->sleep_return_calls++;
+	if (expect_dcs_on_sleep_return)
+		dcs_ok_on_sleep_return = t8103_pmp_dcs_bw_counting(dcs_regs);
 	return rtk->sleep_return_err;
 }
 
@@ -260,10 +313,34 @@ static int t8103_pmp_awake_queries(struct t8103_pmp *p)
 
 static u32 readl(const void __iomem *addr)
 {
-	uintptr_t off = (const uint8_t *)addr - (const uint8_t *)asc_regs;
+	const uint8_t *p = addr;
 
-	assert(off < sizeof(asc_regs) && (off & 3U) == 0);
-	return asc_regs[off / sizeof(u32)];
+	if (p >= (const uint8_t *)asc_regs && p < (const uint8_t *)(asc_regs + ARRAY_SIZE(asc_regs))) {
+		uintptr_t off = p - (const uint8_t *)asc_regs;
+
+		assert((off & 3U) == 0);
+		return asc_regs[off / sizeof(u32)];
+	}
+	assert(p >= (const uint8_t *)dcs_regs && p < (const uint8_t *)(dcs_regs + ARRAY_SIZE(dcs_regs)));
+	{
+		uintptr_t off = p - (const uint8_t *)dcs_regs;
+
+		assert((off & 3U) == 0);
+		return dcs_regs[off / sizeof(u32)];
+	}
+}
+
+static void writel(u32 val, void __iomem *addr)
+{
+	uint8_t *p = addr;
+	uintptr_t off = p - (uint8_t *)dcs_regs;
+
+	assert(p >= (uint8_t *)dcs_regs && p < (uint8_t *)(dcs_regs + ARRAY_SIZE(dcs_regs)));
+	assert((off & 3U) == 0);
+	dcs_writes++;
+	if (off == dcs_stuck_off)
+		return;
+	dcs_regs[off / sizeof(u32)] = val;
 }
 
 #define readl_poll_timeout_atomic(addr, val, cond, delay_us, timeout_us) ({ \
@@ -712,6 +789,202 @@ static void test_sleep_health_and_poll(void)
 	free(buf);
 }
 
+static void reset_dcs_regs(void)
+{
+	memset(dcs_regs, 0, sizeof(dcs_regs));
+	dcs_stuck_off = UINT32_MAX;
+	dcs_writes = 0;
+	expect_dcs_on_sleep_return = false;
+	dcs_ok_on_sleep_return = false;
+}
+
+static bool dcs_regs_all_zero(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(dcs_regs); i++) {
+		if (dcs_regs[i])
+			return false;
+	}
+	return true;
+}
+
+static void test_dcs_bw_counters(void)
+{
+	struct device dev;
+	struct apple_rtkit rtk;
+	struct t8103_pmp p;
+	u32 *buf = calloc((PMP_SRAM_SIZE - 0x2c000U) / sizeof(u32), sizeof(u32));
+	u32 before[ARRAY_SIZE(dcs_regs)];
+
+	assert(buf);
+
+	/* 1. Cold enable programs slots 7/8, control, and enable, and teardown clears them. */
+	reset_dcs_regs();
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	p.dcs = dcs_regs;
+	assert(t8103_pmp_dcs_bw_enable(&p) == 0);
+	assert(p.dcs_bw_active && p.dcs_bw_owned);
+	assert(dcs_regs[PMP_DCS_CONTROL / 4] == PMP_DCS_CONTROL_VAL);
+	assert(dcs_regs[PMP_DCS_ENABLE / 4] == PMP_DCS_BW_MASK);
+	assert(dcs_regs[PMP_DCS_BW_SELECTOR / 4] == PMP_DCS_BW_TRANSFER);
+	assert(dcs_regs[(PMP_DCS_BW_SELECTOR + PMP_DCS_BW_FILTER_OFF) / 4] == PMP_DCS_BW_FILTER_RD);
+	assert(dcs_regs[(PMP_DCS_BW_SELECTOR + PMP_DCS_BW_STRIDE) / 4] == PMP_DCS_BW_TRANSFER);
+	assert(dcs_regs[(PMP_DCS_BW_SELECTOR + PMP_DCS_BW_STRIDE + PMP_DCS_BW_FILTER_OFF) / 4] ==
+	       PMP_DCS_BW_FILTER_WR);
+	assert(t8103_pmp_dcs_bw_counting(p.dcs));
+
+	t8103_pmp_dcs_bw_disable(&p);
+	assert(!p.dcs_bw_active && !p.dcs_bw_owned);
+	assert(dcs_regs_all_zero());
+
+	/* 2. Already-matching counters are adopted without taking ownership. */
+	reset_dcs_regs();
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	p.dcs = dcs_regs;
+	dcs_regs[PMP_DCS_CONTROL / 4] = PMP_DCS_CONTROL_VAL;
+	dcs_regs[PMP_DCS_ENABLE / 4] = PMP_DCS_BW_MASK | BIT(0);
+	dcs_regs[PMP_DCS_BW_SELECTOR / 4] = PMP_DCS_BW_TRANSFER;
+	dcs_regs[(PMP_DCS_BW_SELECTOR + PMP_DCS_BW_FILTER_OFF) / 4] = PMP_DCS_BW_FILTER_RD;
+	dcs_regs[(PMP_DCS_BW_SELECTOR + PMP_DCS_BW_STRIDE) / 4] = PMP_DCS_BW_TRANSFER;
+	dcs_regs[(PMP_DCS_BW_SELECTOR + PMP_DCS_BW_STRIDE + PMP_DCS_BW_FILTER_OFF) / 4] =
+		PMP_DCS_BW_FILTER_WR;
+	memcpy(before, dcs_regs, sizeof(before));
+	assert(t8103_pmp_dcs_bw_enable(&p) == 0);
+	assert(p.dcs_bw_active && !p.dcs_bw_owned);
+	assert(dcs_writes == 0);
+	t8103_pmp_dcs_bw_disable(&p);
+	assert(!memcmp(dcs_regs, before, sizeof(before)));
+
+	/* 3. Preconfigured non-matching counters are refused without clobbering. */
+	u32 busy_offs[] = {
+		PMP_DCS_ENABLE,
+		PMP_DCS_CONTROL,
+		PMP_DCS_BW_SELECTOR,
+		PMP_DCS_BW_SELECTOR + 4,
+		PMP_DCS_BW_SELECTOR + PMP_DCS_BW_STRIDE + PMP_DCS_BW_FILTER_OFF,
+	};
+	for (unsigned int i = 0; i < ARRAY_SIZE(busy_offs); i++) {
+		reset_dcs_regs();
+		setup_sleep_pmp(&dev, &rtk, &p, buf);
+		p.dcs = dcs_regs;
+		dcs_regs[busy_offs[i] / 4] = 0x10;
+		memcpy(before, dcs_regs, sizeof(before));
+		assert(t8103_pmp_dcs_bw_enable(&p) == -EBUSY);
+		assert(!p.dcs_bw_active && !p.dcs_bw_owned);
+		assert(dcs_writes == 0);
+		assert(!memcmp(dcs_regs, before, sizeof(before)));
+	}
+
+	/* 4. A stuck register fails with -EIO and rolls back written selectors. */
+	reset_dcs_regs();
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	p.dcs = dcs_regs;
+	dcs_stuck_off = PMP_DCS_CONTROL;
+	assert(t8103_pmp_dcs_bw_enable(&p) == -EIO);
+	assert(!p.dcs_bw_active && !p.dcs_bw_owned);
+	assert(dcs_regs_all_zero());
+
+	/*
+	 * 5. SLP_DDR=0 deep sleep: sleep-t8103 restores DCS_ENABLE (0x180) while
+	 * DCS_CONTROL and slot selectors reset to zero. resume_early must reprogram
+	 * them before apple_rtkit_sleep_return().
+	 */
+	reset_dcs_regs();
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	p.dcs = dcs_regs;
+	assert(t8103_pmp_dcs_bw_enable(&p) == 0);
+	assert(t8103_pmp_suspend_late(&dev) == 0);
+	assert(t8103_pmp_commit_stop(&p) == 0);
+	simulate_deep_sleep_wake(0x2c000U);
+	memset(dcs_regs, 0, sizeof(dcs_regs));
+	dcs_regs[PMP_DCS_ENABLE / 4] = PMP_DCS_BW_MASK;
+	expect_dcs_on_sleep_return = true;
+	sleep_stopped = true;
+	assert(t8103_pmp_resume_early(&dev) == 0);
+	assert(dcs_ok_on_sleep_return);
+	assert(t8103_pmp_dcs_bw_counting(p.dcs));
+	assert(dev.warns == 0);
+
+	/* 6. Shallow wake with DCS registers retained performs zero DCS writes. */
+	dcs_writes = 0;
+	assert(t8103_pmp_dcs_bw_restore(&p) == 0);
+	assert(dcs_writes == 0);
+
+	/* 7. Unexpected non-zero DCS_CONTROL on wake warns without failing PMP resume. */
+	assert(t8103_pmp_suspend_late(&dev) == 0);
+	assert(t8103_pmp_commit_stop(&p) == 0);
+	simulate_deep_sleep_wake(0x2c000U);
+	memset(dcs_regs, 0, sizeof(dcs_regs));
+	dcs_regs[PMP_DCS_CONTROL / 4] = 0x99;
+	expect_dcs_on_sleep_return = false;
+	sleep_stopped = true;
+	assert(t8103_pmp_resume_early(&dev) == 0);
+	assert(dev.warns == 1);
+	assert(dcs_regs[PMP_DCS_CONTROL / 4] == 0x99);
+
+	/* 8. Teardown does not clobber counters taken over by another owner. */
+	t8103_pmp_dcs_bw_disable(&p);
+	assert(dcs_regs[PMP_DCS_CONTROL / 4] == 0x99);
+
+	free(buf);
+}
+
+static void test_fast_die_ack(void)
+{
+	struct device dev;
+	struct apple_rtkit rtk;
+	struct t8103_pmp p;
+	u32 *buf = calloc((PMP_SRAM_SIZE - 0x2c000U) / sizeof(u32), sizeof(u32));
+	u64 reply = 0xdeadbeefULL;
+
+	assert(buf);
+
+	/* 1. Normal runtime FAST_DIE 0x720 notification is answered with 0x730. */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	t8103_pmp_recv(&p, PMP_EP, PMP_OPC_FAST_DIE_NOTIFY << PMP_MSG_SHIFT);
+	assert(rtk.async_send_calls == 1);
+	assert(rtk.last_async_ep == PMP_EP);
+	assert(rtk.last_async_msg == (PMP_OPC_FAST_DIE_ACK << PMP_MSG_SHIFT));
+	assert(p.error == 0 && dev.errors == 0 && !t8103_pmp_deep_vetoed(&dev));
+
+	/* 2. FAST_DIE arriving during an awake query does not disturb p->expected. */
+	p.expected = (PMP_OPC_QUERY_RX << PMP_MSG_SHIFT) | 0x680000ULL;
+	p.reply.done = 0;
+	t8103_pmp_recv(&p, PMP_EP, PMP_OPC_FAST_DIE_NOTIFY << PMP_MSG_SHIFT);
+	assert(rtk.async_send_calls == 2);
+	assert(rtk.last_async_msg == (PMP_OPC_FAST_DIE_ACK << PMP_MSG_SHIFT));
+	assert(p.expected == ((PMP_OPC_QUERY_RX << PMP_MSG_SHIFT) | 0x680000ULL));
+	assert(p.reply.done == 0);
+	t8103_pmp_recv(&p, PMP_EP, p.expected);
+	assert(p.expected == 0 && p.reply.done == 1);
+
+	/* 3. Unrelated opcodes or endpoints send nothing. */
+	t8103_pmp_recv(&p, PMP_EP, PMP_OPC_EVENT << PMP_MSG_SHIFT);
+	t8103_pmp_recv(&p, PMP_EP + 1, PMP_OPC_FAST_DIE_NOTIFY << PMP_MSG_SHIFT);
+	assert(rtk.async_send_calls == 2);
+
+	/* 4. Failed FAST_DIE ACK latches p->error and vetoes deep sleep. */
+	rtk.async_send_err = -ETIMEDOUT;
+	t8103_pmp_recv(&p, PMP_EP, PMP_OPC_FAST_DIE_NOTIFY << PMP_MSG_SHIFT);
+	assert(p.error == -ETIMEDOUT && dev.errors == 1);
+	assert(t8103_pmp_deep_vetoed(&dev));
+
+	/* 5. Polled commit-time callback answers only PMP_EP 0x720 with 0x730. */
+	assert(t8103_pmp_polled_ack(&p, PMP_EP,
+				    PMP_OPC_FAST_DIE_NOTIFY << PMP_MSG_SHIFT, &reply));
+	assert(reply == (PMP_OPC_FAST_DIE_ACK << PMP_MSG_SHIFT));
+
+	reply = 0xdeadbeefULL;
+	assert(!t8103_pmp_polled_ack(&p, PMP_EP, PMP_OPC_EVENT << PMP_MSG_SHIFT, &reply));
+	assert(!t8103_pmp_polled_ack(&p, PMP_EP, PMP_OPC_FAST_DIE_ACK << PMP_MSG_SHIFT, &reply));
+	assert(!t8103_pmp_polled_ack(&p, PMP_EP + 1,
+				     PMP_OPC_FAST_DIE_NOTIFY << PMP_MSG_SHIFT, &reply));
+	assert(reply == 0xdeadbeefULL);
+
+	free(buf);
+}
+
 int main(void)
 {
 	test_fw_layout(0x2c000U, 3);
@@ -719,7 +992,9 @@ int main(void)
 	test_sram_keep_dt();
 	test_bad_headers();
 	test_sleep_health_and_poll();
-	puts("T8103 PMP SRAM and sleep tests passed");
+	test_dcs_bw_counters();
+	test_fast_die_ack();
+	puts("T8103 PMP SRAM, sleep, DCS counter, and FAST_DIE tests passed");
 	return 0;
 }
 """
@@ -765,6 +1040,29 @@ def apply_mutation(funcs: str, mutation: str) -> str:
     elif mutation == "drop-resume-error-latch":
         old = "WRITE_ONCE(p->error, ret);"
         new = "(void)ret;"
+    elif mutation == "skip-dcs-resume-restore":
+        old = "ret = t8103_pmp_dcs_bw_restore(p);"
+        new = "ret = 0;"
+    elif mutation == "skip-dcs-enable-busy":
+        old = "if (readl(p->dcs + PMP_DCS_ENABLE) || readl(p->dcs + PMP_DCS_CONTROL) ||"
+        new = "if (0 && (readl(p->dcs + PMP_DCS_ENABLE) || readl(p->dcs + PMP_DCS_CONTROL) ||"
+        funcs = funcs.replace(
+            "\t    !t8103_pmp_dcs_bw_slots_match(p->dcs, false))",
+            "\t    !t8103_pmp_dcs_bw_slots_match(p->dcs, false)))",
+            1,
+        )
+    elif mutation == "skip-dcs-filter-wr":
+        old = "writel(PMP_DCS_BW_FILTER_WR, base + PMP_DCS_BW_STRIDE + PMP_DCS_BW_FILTER_OFF);"
+        new = "writel(PMP_DCS_BW_FILTER_RD, base + PMP_DCS_BW_STRIDE + PMP_DCS_BW_FILTER_OFF);"
+    elif mutation == "drop-fast-die-recv-ack":
+        old = "case PMP_OPC_FAST_DIE_NOTIFY: {"
+        new = "case 0x7ffULL: {"
+    elif mutation == "wrong-fast-die-ack-opc":
+        old = "*reply = PMP_OPC_FAST_DIE_ACK << PMP_MSG_SHIFT;"
+        new = "*reply = PMP_OPC_FAST_DIE_NOTIFY << PMP_MSG_SHIFT;"
+    elif mutation == "drop-fast-die-polled-ack":
+        old = "if (ep != PMP_EP || (message >> PMP_MSG_SHIFT) != PMP_OPC_FAST_DIE_NOTIFY)"
+        new = "if (1 || ep != PMP_EP || (message >> PMP_MSG_SHIFT) != PMP_OPC_FAST_DIE_NOTIFY)"
     else:
         raise SystemExit(f"unknown mutation: {mutation}")
     mutated = funcs.replace(old, new)
@@ -779,19 +1077,33 @@ def main():
     args = parser.parse_args()
 
     source = SOURCE.read_text()
+    assert ".polled_ack = t8103_pmp_polled_ack," in source, "missing polled_ack hook in rtkit_ops"
     defines = re.findall(
         r"^#define (?:ASC_CPU_CONTROL|ASC_CPU_STATUS(?:_STOPPED|_IDLE|_DOWN)?|PMP_EP|"
-        r"PMP_SLEEP_IDLE_US|PMP_SRAM_(?:SIZE|HDR_DATA_START|DATA_PAGE_MASK))\s+[^\n]+",
+        r"PMP_MSG_SHIFT|PMP_OPC_(?:INIT_REQ|INIT_SHMEM|CAPS(?:_ACK)?|MAP(?:_ACK)?|"
+        r"READY|EVENT|QUERY_(?:TX|RX)|FAST_DIE_(?:NOTIFY|ACK))|"
+        r"PMP_SLEEP_IDLE_US|PMP_SRAM_(?:SIZE|HDR_DATA_START|DATA_PAGE_MASK)|"
+        r"PMP_DCS_(?:MAP_SIZE|CONTROL(?:_VAL)?|ENABLE|"
+        r"BW_(?:FIRST_SLOT|MASK|SELECTOR|STRIDE|TRANSFER|FILTER_(?:OFF|RD|WR))))\s+[^\n]+",
         source, re.M,
     )
-    assert len(defines) == 10, f"expected 10 PMP/ASC defines, got {defines}"
+    assert len(defines) == 35, f"expected 35 PMP/ASC/DCS defines, got {len(defines)}: {defines}"
     rtkit = SOURCE.with_name("rtkit.c").read_text()
     defines += re.findall(r"^#define APPLE_RTKIT_POLLED_(?:STEP_US|LOOPS)\s+[^\n]+", rtkit, re.M)
 
     funcs = "\n".join([
         extract_function(rtkit, "static int apple_rtkit_polled_room("),
         extract_function(rtkit, "int apple_rtkit_polled_send("),
+        extract_function(source, "static int t8103_pmp_send_init("),
+        extract_function(source, "static bool t8103_pmp_polled_ack("),
+        extract_function(source, "static void t8103_pmp_recv("),
         extract_function(source, "static void t8103_pmp_crashed("),
+        extract_function(source, "static bool t8103_pmp_dcs_bw_slots_match("),
+        extract_function(source, "static bool t8103_pmp_dcs_bw_counting("),
+        extract_function(source, "static int t8103_pmp_dcs_bw_program("),
+        extract_function(source, "static int t8103_pmp_dcs_bw_enable("),
+        extract_function(source, "static int t8103_pmp_dcs_bw_restore("),
+        extract_function(source, "static void t8103_pmp_dcs_bw_disable("),
         extract_function(source, "static int t8103_pmp_sram_range_validate("),
         extract_function(source, "static int t8103_pmp_resolve_sram_range("),
         extract_function(source, "static unsigned int t8103_pmp_sram_count_diffs("),

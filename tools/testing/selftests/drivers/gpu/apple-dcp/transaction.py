@@ -45,6 +45,7 @@ def controls(ROOT):
      /* desktop 26.x hybrid hand-over and dual-pipe state; fw_compat is never desktop here */
      bool peer_starved,typec_narrow,hdmi_yielded;
      struct apple_dcp_typec_route *active_typec_route,*typec_routes;
+     struct { struct { unsigned index; } base; } *crtc;
      struct connector *connector,*fixed_connector;int connector_type,fixed_connector_type;
      struct mux_control *direct_xbar_up; bool external_native, ext_dead; int fw_compat; unsigned long long tb_generation;
      int modes_lock; unsigned long long modes_generation; bool modes_admitted,modes_provisional;
@@ -54,7 +55,8 @@ def controls(ROOT):
      struct apple_dcp_typec_route *tb_event_route;
     ''',1)
     # The hybrid hand-over walks a port's routes; the only route is this port's.
-    actual=actual.replace('struct apple_dcp_typec_port { int link;', 'struct apple_dcp_typec_port { int link,routes; bool typec_yielded;',1)
+    actual=actual.replace('struct apple_dcp_typec_port { int link;',
+        'struct apple_dcp_typec_port { int link,routes; bool typec_yielded; struct connector *connector,*secondary_connector;',1)
     # A port's owner slots are one array, as in production (one per DP IN with fixed
     # CRTCs): the model's owner is slot 0, and the others stay NULL on this port.
     actual=actual.replace('struct apple_dcp_typec_route *owner,*target,', 'union { struct apple_dcp_typec_route *owner; struct apple_dcp_typec_route *slots[DCP_FABRIC_DPIN_MAX]; }; struct apple_dcp_typec_route *target,',1)
@@ -81,6 +83,11 @@ def controls(ROOT):
     #define TYPEC_DP_STATE_F 15
     #define DP_STATUS_HPD_STATE 1
     #define DP_STATUS_IRQ_HPD 2
+    #define DCP_TYPEC_OFF_UNPLUG_MS 3000
+    #define system_freezable_wq NULL
+    static unsigned long __attribute__((unused)) jiffies;
+    static unsigned long __attribute__((unused)) msecs_to_jiffies(unsigned long ms) { return ms; }
+    static bool __attribute__((unused)) queue_delayed_work(void *wq, void *w, unsigned long d) { (void)wq;(void)w;(void)d;return true; }
     #define DRM_MODE_CONNECTOR_USB 1
     #define MUX_IDLE_DISCONNECT -1
     #define symbol_get(fn) (&fn)
@@ -110,6 +117,9 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static bool drm_unregistered;
     struct apple_dcp_typec_port;
     static bool dcp_typec_awaits_drm(struct apple_dcp_typec_port *p) { (void)p; return drm_unregistered; }
+    /* Which pipeline a waiting display will take is recomputed; counted here. */
+    static int awaited_notes;
+    static void dcp_typec_note_awaited(void) { awaited_notes++; }
     static __attribute__((unused)) struct apple_dcp_typec_route *dcp_typec_lowest_free(struct apple_dcp_typec_port *p) { (void)p;return &route; }
     static struct apple_dcp_typec_route * __attribute__((unused)) dcp_typec_free_route(struct apple_dcp_typec_port *p) { (void)p;return &route; }
     /* No panel pipe with a Type-C route among these: nothing is handed back or moved. */
@@ -125,6 +135,10 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static bool xbar_idle_unselected;
     static bool dcp_dpxbar_idle_unselected(struct mux_control *m) { (void)m;return xbar_idle_unselected; }
     static bool dcp_typec_fixed_crtcs(void) { return false; }
+    /* Releasing a connector republishes its mask, including a surviving sibling's. */
+    bool dcp_typec_ordered_dual_stream(void);
+    enum { DCP_FIRMWARE_V_12_3 = 1, DCP_FIRMWARE_V_13_5 };
+    #define drm_crtc_mask(c) BIT((c)->index)
     /* Deactivation retires queued DP IN events and drains their work. */
     static int tb_event_cancels;
     static bool cancel_work_sync(int *w) { assert(w==&display.tb_event_work);tb_event_cancels++;return false; }
@@ -151,8 +165,11 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static int __attribute__((unused)) of_property_read_string(void *np,const char *name,const char **out) { (void)np;(void)name;(void)out;return -EINVAL; }
     static void __attribute__((unused)) dcp_bind_connector(struct apple_dcp *d,struct apple_connector *c) { WRITE_ONCE(d->connector,c); }
     '''+''.join(apple_function(ROOT,name) for name in ('apple_connector_invalidate_edid','apple_connector_set_pipeline','dcp_modes_end_typec','dcp_typec_port_busy','dcp_tb_events_retire'))
+    extra+=''.join(apple_function(ROOT,name) for name in (
+        'dcp_typec_follows_crtc','dcp_typec_owner_mask','dcp_typec_set_port_mask'))
     pos=actual.index('static int dcp_typec_route_deactivate(')
-    if 'dcp_fabric_hdmi_converter_idle(' in block(dcp,dcp.rindex('static int dcp_typec_route_deactivate(')):
+    deactivate_body=block(dcp,'static int dcp_typec_route_deactivate(')
+    if 'dcp_fabric_hdmi_converter_idle(' in deactivate_body:
         # No pipeline in these scenarios has an HDMI converter to power down.
         extra+='    static void dcp_fabric_hdmi_converter_idle(struct apple_dcp *d) { (void)d; }\n'
     actual=actual[:pos]+extra+actual[pos:]
@@ -164,7 +181,8 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         'static bool dcp_typec_safe_held(struct apple_dcp *dcp)\n{', 'bool dcp_typec_dual_stream(void)\n{',
         'bool dcp_typec_ordered_dual_stream(void)\n{',
         'static bool dcp_hdmi_settle_enabled(struct apple_dcp *dcp)\n{',
-        'static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp)\n{') if marker in dcp)
+        'static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp)\n{')
+        if marker in dcp or (marker.startswith('static ') and '\n' + marker[len('static '):] in dcp))
     # Route-follow: the fixed output, or a failed T6030 external processor, keeps the route busy.
     available+=apple_function(ROOT,'dcp_typec_route_busy')
     # Hybrid-first policy: the real helper over the module parameter's and the
@@ -177,14 +195,19 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         available='''#define atomic_read(p) (*(p))
     #define spin_lock_irqsave(l,f) ((void)(l),(f)=0)
     #define spin_unlock_irqrestore(l,f) ((void)(l),(void)(f))
+    #define raw_spin_lock_irqsave(l,f) spin_lock_irqsave(l,f)
+    #define raw_spin_unlock_irqrestore(l,f) spin_unlock_irqrestore(l,f)
     static int dcp_ordered_dual_stream_routes, dcp_pinned_dual_stream_routes;
     '''+available
     actual=actual.replace(block(actual,'static bool dcp_typec_route_available('), 'static bool dcp_typec_route_fixed_output_busy(struct apple_dcp_typec_route *r) { (void)r;return false; }\n'+available+block(dcp,'static bool dcp_typec_route_available('),1)
-    actual=actual.replace(block(actual,'static int dcp_typec_route_deactivate('),block(dcp,dcp.rindex('static int dcp_typec_route_deactivate(')),1)
+    actual=actual.replace(block(actual,'static int dcp_typec_route_deactivate('),deactivate_body,1)
     pos=actual.index('static struct typec_mux_dev phy_provider')
     # route_set asks whether a tunnel holds any of the port's slots: the real helper.
     tunneled='#ifndef ARRAY_SIZE\n#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))\n#endif\n'+apple_function(ROOT,'dcp_typec_port_tunneled')
     tunneled += block(dcp, 'static int dcp_typec_unplug(')
+    hpd_low = apple_function(ROOT, 'dcp_typec_hpd_low_locked')
+    if hpd_low:
+        tunneled += '\n' + hpd_low
     route_apply=apple_function(ROOT,'dcp_typec_route_apply')
     if route_apply:
         # The ordinary SAFE fixture supplies a leaf for the T8142-only finish
@@ -252,6 +275,15 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
       assert(ret==-ENOSPC&&!port.owner&&!route.selected&&connect_calls==0&&port.dp_wanted&&port.dp_hpd&&port.drm_wait_noted&&!port.applied_valid);
       data.status=DP_STATUS_HPD_STATE|DP_STATUS_IRQ_HPD;
       assert(typec_mux_set(&mux,&dp)==-ENOSPC&&!port.owner&&!route.selected&&connect_calls==0&&sink_irqs==0);
+      /* Unplugged while it waits: the pipeline it would have taken is no longer spoken for. */
+      int notes=awaited_notes;
+      struct typec_mux_state safe={.mode=TYPEC_STATE_SAFE};
+      ret=typec_mux_set(&mux,&safe);
+      fprintf(stderr,"unplugged before registration: ret=%d wanted=%d dp_hpd=%d notes=%d->%d\n",ret,port.dp_wanted,port.dp_hpd,notes,awaited_notes);
+      assert(ret==0&&!port.owner&&!port.dp_wanted&&!port.dp_hpd&&awaited_notes==notes+1);
+      /* Plugged in again, it waits as before. */
+      data.status=DP_STATUS_HPD_STATE;notes=awaited_notes;
+      assert(typec_mux_set(&mux,&dp)==-ENOSPC&&!port.owner&&port.dp_wanted&&port.dp_hpd&&awaited_notes==notes+1);
       /* Registered: the next state routes it as before (connecting is not modeled: dcp_typec_port_attach() is a stub). */
       drm_unregistered=false;data.status=DP_STATUS_HPD_STATE;
       ret=typec_mux_set(&mux,&dp);
@@ -449,6 +481,10 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
     static int infos;
     static void dev_info(struct device *d, const char *fmt, ...) { (void)d; (void)fmt; infos++; }
     static bool dcp_typec_keep_order(void) { return false; }
+    #define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
+    /* The pipelines waiting displays will take are recomputed at registration; counted here. */
+    static int awaited_notes;
+    static void dcp_typec_note_awaited(void) { awaited_notes++; }
     static void dcp_typec_rebalance_locked(struct apple_dcp_typec_port *p, unsigned dpin) { (void)p; (void)dpin; assert(!"no pairing pass on single-stream wiring"); }
     /* the port's first route nobody has selected */
     static struct apple_dcp_typec_route *dcp_typec_free_route(struct apple_dcp_typec_port *port) {
@@ -504,7 +540,9 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
      assert(!pipe_port.owner && connects == 0);
      drm.registered = true;
      assert(!dcp_typec_awaits_drm(&pipe_port));
+     assert(awaited_notes == 0);
      dcp_typec_reorder();
+     assert(awaited_notes == 1);
      fprintf(stderr, "after registration: pipe owner=%p selected=%d hpd=%d connects=%d\n", (void *)pipe_port.owner, pipe_route.selected, pipe_port.hpd, connects);
      assert(pipe_port.owner == &pipe_route && pipe_route.selected && pipe_port.hpd && connects == 1 && connected[0] == &pipe_pdev.dev && pipe.typec_cable_connected);
      /* Nothing left waiting: a second pass does nothing. */

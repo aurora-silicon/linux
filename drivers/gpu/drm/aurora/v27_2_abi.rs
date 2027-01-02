@@ -387,9 +387,12 @@ pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0x9bc, 40),
     (0x9c0, 5),
     (0x9c8, 750),
-    (0x9cc, 800),
+    (0x9cc, COMPUTE_KILL_TICKS),
     (0xe28, 3),
 ];
+/// The compute kill timeout (Globals +0x9cc) and the length of its tick.
+pub(crate) const COMPUTE_KILL_TICKS: u32 = 800;
+pub(crate) const COMPUTE_WATCHDOG_TICK_MS: u32 = 4;
 
 /// Size of the 27.2 Globals object.
 pub(crate) const GLOBALS_BYTES: usize = 0xe48;
@@ -1766,8 +1769,9 @@ pub(crate) const LAYOUT_G14X: Layout = Layout {
     queue_scheduler: 0x78,
     queue_sentinels: &[0x2c, 0x48, 0x4c],
     scheduler_marker: 0x33,
-    // +0xfe4 is set; +0xfc4, set on T8112, stays clear on T6020.
-    hardware_words: &[(0xfe4, 1), (0xfc4, 0)],
+    // +0xfe4 is set. +0xfc4 (progress recovery) keeps the shared 1: with 0 the firmware saw a
+    // stuck tiler after 101 ms on T6020 and opened no recovery round.
+    hardware_words: &[(0xfe4, 1)],
     render: RENDER_G14X,
     compute: COMPUTE_G14X,
     pmp_agx_vote: true,
@@ -2023,7 +2027,7 @@ mod tests {
                 assert_ne!(offset, 0x1054);
             }
         }
-        assert_eq!(LAYOUT_G14X.hardware_words, &[(0xfe4, 1), (0xfc4, 0)]);
+        assert_eq!(LAYOUT_G14X.hardware_words, &[(0xfe4, 1)]);
         assert!(LAYOUT_G14G.hardware_words.is_empty());
     }
 
