@@ -203,7 +203,7 @@ static void user4k_uffd_move_contpte_large_folio(struct kunit *test)
 	struct vm_area_struct *src, *dst;
 	struct folio *folio;
 	phys_addr_t base_phys;
-	unsigned int order, nr_ptes, i;
+	unsigned int order, got_order, nr_ptes, i;
 	pte_t pte;
 	ssize_t ret;
 
@@ -224,7 +224,12 @@ static void user4k_uffd_move_contpte_large_folio(struct kunit *test)
 
 	folio = uffd_test_get_folio(src, UFFD_TEST_SRC_VA);
 	KUNIT_ASSERT_NOT_NULL(test, folio);
-	KUNIT_ASSERT_EQ(test, folio_order(folio), order);
+	got_order = folio_order(folio);
+	if (got_order != order) {
+		folio_put(folio);
+		KUNIT_FAIL_AND_ABORT(test, "expected folio order %u, got %u",
+				     order, got_order);
+	}
 	nr_ptes = (PAGE_SIZE << order) / SZ_4K;
 	base_phys = PFN_PHYS(folio_pfn(folio));
 	for (i = 0; i < nr_ptes; i++)
@@ -379,7 +384,7 @@ static void user4k_uffd_move_subpage_pmd_block(struct kunit *test)
 	struct vm_area_struct *src, *dst;
 	struct folio *folio;
 	phys_addr_t base_phys;
-	unsigned int i;
+	unsigned int got_order, i;
 	pmd_t *pmd;
 	pte_t pte;
 	bool was_huge;
@@ -403,7 +408,12 @@ static void user4k_uffd_move_subpage_pmd_block(struct kunit *test)
 
 	folio = uffd_test_get_folio(src, UFFD_TEST_SRC_VA);
 	KUNIT_ASSERT_NOT_NULL(test, folio);
-	KUNIT_ASSERT_EQ(test, folio_order(folio), (unsigned int)get_order(SZ_2M));
+	got_order = folio_order(folio);
+	if (got_order != (unsigned int)get_order(SZ_2M)) {
+		folio_put(folio);
+		KUNIT_FAIL_AND_ABORT(test, "expected folio order %u, got %u",
+				     (unsigned int)get_order(SZ_2M), got_order);
+	}
 	base_phys = PFN_PHYS(folio_pfn(folio));
 	for (i = 0; i < ARRAY_SIZE(probes); i++)
 		memset(folio_address(folio) + probes[i] * SZ_4K, 0x30 + i, SZ_4K);
