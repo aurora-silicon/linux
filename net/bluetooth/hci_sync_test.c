@@ -66,12 +66,12 @@ static void hci_sync_kunit_cleanup_dev(void *data)
 	struct hci_dev *hdev = data;
 
 	hci_dev_set_flag(hdev, HCI_CMD_DRAIN_WORKQUEUE);
-	hci_cmd_q_purge(&hdev->cmd_q);
 	cancel_work_sync(&hdev->cmd_work);
 	cancel_delayed_work_sync(&hdev->cmd_timer);
 	cancel_delayed_work_sync(&hdev->ncmd_timer);
 	cancel_work_sync(&hdev->cmd_work);
 	cancel_work_sync(&hdev->cmd_sync_cancel_work);
+	hci_cmd_q_purge(&hdev->cmd_q);
 	if (hdev->workqueue) {
 		destroy_workqueue(hdev->workqueue);
 		hdev->workqueue = NULL;
@@ -656,8 +656,8 @@ static struct sk_buff *hci_sync_kunit_alloc_inq_complete_evt(struct kunit *test)
 	return skb;
 }
 
-static u32 hci_sync_kunit_arm_req(struct kunit *test, struct hci_dev *hdev,
-				  u16 opcode, u8 event, struct sock *sk)
+static int hci_sync_kunit_try_arm_req(struct hci_dev *hdev, u16 opcode,
+				      u8 event, struct sock *sk, u32 *seq_out)
 {
 	struct hci_request req;
 	struct sk_buff *old_rsp;
@@ -666,7 +666,8 @@ static u32 hci_sync_kunit_arm_req(struct kunit *test, struct hci_dev *hdev,
 
 	hci_request_init(&req, hdev);
 	hci_cmd_sync_add(&req, opcode, 0, NULL, event, sk);
-	KUNIT_ASSERT_EQ(test, req.err, 0);
+	if (req.err)
+		return req.err;
 
 	spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
 	seq = ++hdev->req_seq_next;
@@ -680,7 +681,20 @@ static u32 hci_sync_kunit_arm_req(struct kunit *test, struct hci_dev *hdev,
 	spin_unlock_irqrestore(&hdev->req_wait_q.lock, flags);
 	kfree_skb(old_rsp);
 
-	KUNIT_ASSERT_EQ(test, hci_req_sync_run(&req, seq), 0);
+	if (seq_out)
+		*seq_out = seq;
+	return hci_req_sync_run(&req, seq);
+}
+
+static u32 hci_sync_kunit_arm_req(struct kunit *test, struct hci_dev *hdev,
+				  u16 opcode, u8 event, struct sock *sk)
+{
+	u32 seq = 0;
+
+	KUNIT_ASSERT_EQ(test,
+			hci_sync_kunit_try_arm_req(hdev, opcode, event, sk,
+						   &seq),
+			0);
 	return seq;
 }
 
@@ -693,13 +707,16 @@ static u32 hci_sync_kunit_arm_req(struct kunit *test, struct hci_dev *hdev,
 static void hci_cmd_sync_suspend_cancel_then_send_test(struct kunit *test)
 {
 	struct hci_sync_kunit_priv *priv;
-	struct hci_dev *hdev = hci_sync_kunit_alloc_dev(test, &priv);
+	struct hci_dev *hdev;
 	struct sock *dummy_sk;
 	u32 seq_a, seq_b, seq_c, seq_d;
 
+	/* Allocate dummy_sk before hdev so LIFO cleanup releases sk refs first. */
 	dummy_sk = kunit_kzalloc(test, sizeof(*dummy_sk), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dummy_sk);
 	refcount_set(&dummy_sk->sk_refcnt, 1);
+
+	hdev = hci_sync_kunit_alloc_dev(test, &priv);
 
 	hci_sync_kunit_mark_up(hdev);
 	atomic_set(&hdev->cmd_cnt, 1);
@@ -781,13 +798,16 @@ static void hci_cmd_sync_suspend_cancel_then_send_test(struct kunit *test)
 static void hci_cmd_sync_cancelled_unsent_event_cmd_test(struct kunit *test)
 {
 	struct hci_sync_kunit_priv *priv;
-	struct hci_dev *hdev = hci_sync_kunit_alloc_dev(test, &priv);
+	struct hci_dev *hdev;
 	struct sock *dummy_sk;
 	u32 seq_b;
 
+	/* Allocate dummy_sk before hdev so LIFO cleanup releases sk refs first. */
 	dummy_sk = kunit_kzalloc(test, sizeof(*dummy_sk), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dummy_sk);
 	refcount_set(&dummy_sk->sk_refcnt, 1);
+
+	hdev = hci_sync_kunit_alloc_dev(test, &priv);
 
 	hci_sync_kunit_mark_up(hdev);
 	atomic_set(&hdev->cmd_cnt, 0);
@@ -891,6 +911,7 @@ static void hci_cmd_sync_smp_send_vs_exit_test(struct kunit *test)
 	struct hci_dev *hdev = hci_sync_kunit_alloc_dev(test, &priv);
 	unsigned long flags;
 	u32 seq_b;
+	int err;
 
 	hci_sync_kunit_mark_up(hdev);
 	atomic_set(&hdev->cmd_cnt, 1);
@@ -901,16 +922,19 @@ static void hci_cmd_sync_smp_send_vs_exit_test(struct kunit *test)
 	 * __hci_cmd_sync_sk() exiting on another CPU.
 	 */
 	hci_dev_lock(hdev);
-	hci_sync_kunit_arm_req(test, hdev, 0xfc06, 0, NULL);
-	usleep_range(2000, 4000);
+	err = hci_sync_kunit_try_arm_req(hdev, 0xfc06, 0, NULL, NULL);
+	if (!err) {
+		usleep_range(2000, 4000);
 
-	spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
-	hdev->req_seq = 0;
-	WRITE_ONCE(hdev->req_status, 0);
-	hdev->req_result = 0;
-	hci_dev_clear_flag(hdev, HCI_CMD_PENDING);
-	spin_unlock_irqrestore(&hdev->req_wait_q.lock, flags);
+		spin_lock_irqsave(&hdev->req_wait_q.lock, flags);
+		hdev->req_seq = 0;
+		WRITE_ONCE(hdev->req_status, 0);
+		hdev->req_result = 0;
+		hci_dev_clear_flag(hdev, HCI_CMD_PENDING);
+		spin_unlock_irqrestore(&hdev->req_wait_q.lock, flags);
+	}
 	hci_dev_unlock(hdev);
+	KUNIT_ASSERT_EQ(test, err, 0);
 
 	flush_workqueue(hdev->workqueue);
 
@@ -940,14 +964,17 @@ static void hci_cmd_sync_smp_send_vs_exit_test(struct kunit *test)
 static void hci_cmd_sync_send_fail_rollback_test(struct kunit *test)
 {
 	struct hci_sync_kunit_priv *priv;
-	struct hci_dev *hdev = hci_sync_kunit_alloc_dev(test, &priv);
+	struct hci_dev *hdev;
 	struct sock *dummy_sk;
 	struct sk_buff *res;
 	u32 seq_b;
 
+	/* Allocate dummy_sk before hdev so LIFO cleanup releases sk refs first. */
 	dummy_sk = kunit_kzalloc(test, sizeof(*dummy_sk), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dummy_sk);
 	refcount_set(&dummy_sk->sk_refcnt, 1);
+
+	hdev = hci_sync_kunit_alloc_dev(test, &priv);
 
 	hci_sync_kunit_mark_up(hdev);
 	atomic_set(&hdev->cmd_cnt, 1);
