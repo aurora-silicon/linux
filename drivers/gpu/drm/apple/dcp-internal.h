@@ -1127,6 +1127,7 @@ struct apple_dcp {
 	 * T8132). Where the opaque-X property is sent on firmware 27.
 	 */
 	bool xrgb_x_alpha;
+	const struct iomfb_v27_build *v27_build;
 	bool external;
 	/*
 	 * Any external processor, whatever its SoC; set at probe: apple,dcpext,

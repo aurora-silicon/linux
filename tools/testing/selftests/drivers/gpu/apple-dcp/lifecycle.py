@@ -3031,11 +3031,13 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
+#define IS_ENABLED(x) 1
 #define DCP_FIRMWARE_H17P 1
 #define DCP_FIRMWARE_V_26_6_DESKTOP 5
 #define DCP_FIRMWARE_V_27_0 6
 #define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
 #define DCP_IOMFB_METHODS_H17G 3
+#define DCP_IOMFB_METHODS_J613_EXT26 4
 #define DCP_MAX_CALL_DEPTH 8
 #define IOMFB_MAX_CB 600
 #define DCP_PACKET_ALIGNMENT 64
@@ -3138,4 +3140,5 @@ int main(void)
     desktop = (root / "drivers/gpu/drm/apple/iomfb_v26_6_desktop.c").read_text()
     checker = block(desktop, 'static bool iomfb_check_callback_exact_v26_6_desktop(')
     alias = '\n#define iomfb_check_callback_v26_6_desktop iomfb_check_callback_exact_v26_6_desktop\n'
-    return prefix + checker + alias + source[start:end] + suffix
+    ext26 = internal_inline(root, 'dcp_is_ext26')
+    return prefix + ext26 + checker + alias + source[start:end] + suffix
