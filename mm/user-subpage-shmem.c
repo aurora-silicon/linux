@@ -438,6 +438,42 @@ bool __shmem_uffd_fault_folio(struct folio *folio, pgoff_t index,
 	return false;
 }
 
+static unsigned long shmem_uffd_hole_reason(struct inode *inode,
+					    struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct mm_struct *mm = vma->vm_mm;
+
+	if (mm_page_size(mm) > PAGE_SIZE) {
+		struct vm_page_offset pos = vma_page_offset_at(vma, vmf->address);
+		unsigned int nr = mm_pte_native_pages(mm);
+		bool all_missing;
+
+		if (!pos.offset && IS_ALIGNED(pos.index, nr)) {
+			xa_lock_irq(&inode->i_mapping->i_pages);
+			all_missing = shmem_uffd_coarse_all_missing_locked(inode,
+									   pos.index,
+									   nr,
+									   NULL);
+			xa_unlock_irq(&inode->i_mapping->i_pages);
+			return shmem_uffd_reason_for_missing(vma, all_missing);
+		}
+	}
+	return userfaultfd_missing(vma) ? VM_UFFD_MISSING : 0;
+}
+
+bool __shmem_uffd_fault_hole(struct inode *inode, struct vm_fault *vmf,
+			     vm_fault_t *fault_type)
+{
+	unsigned long reason = shmem_uffd_hole_reason(inode, vmf);
+
+	if (reason) {
+		*fault_type = handle_userfault(vmf, reason);
+		return true;
+	}
+	return false;
+}
+
 struct folio *shmem_uffd_prepare_folio(struct vm_area_struct *vma,
 				       unsigned long address, bool *new)
 {

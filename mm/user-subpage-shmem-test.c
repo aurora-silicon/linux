@@ -125,6 +125,10 @@ static void shmem_uffd_coarse_range_missing_test(struct kunit *test)
 		kunit_skip(test, "requires a user leaf larger than native pages");
 		return;
 	}
+	if (!IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)) {
+		kunit_skip(test, "requires CONFIG_TRANSPARENT_HUGEPAGE");
+		return;
+	}
 
 	mm = shmem_uffd_test_mm(test, 16);
 	KUNIT_ASSERT_NOT_NULL(test, mm);
@@ -182,6 +186,10 @@ static void shmem_uffd_coarse_folio_reason_test(struct kunit *test)
 
 	if (PAGE_SHIFT >= 16) {
 		kunit_skip(test, "requires a user leaf larger than native pages");
+		return;
+	}
+	if (!IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)) {
+		kunit_skip(test, "requires CONFIG_TRANSPARENT_HUGEPAGE");
 		return;
 	}
 
@@ -402,11 +410,120 @@ static void shmem_uffd_coarse_swap_and_4k_reason_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, r4_pop, (unsigned long)VM_UFFD_MINOR);
 }
 
+/*
+ * Faulting on a hole native index inside a partially populated coarse leaf must
+ * inspect all sibling indices in the leaf, even when SHMEM_F_UFFD_SUBPAGE is
+ * not set: populated sibling folios or swap entries suppress VM_UFFD_MISSING
+ * and deliver VM_UFFD_MINOR instead of falling through to missing-only logic.
+ */
+static void shmem_uffd_coarse_hole_reason_test(struct kunit *test)
+{
+	struct vm_area_struct *vma_m, *vma_min, *vma_both, *vma4_m;
+	struct vm_fault vmf_m = {}, vmf_min = {}, vmf_both = {}, vmf4_m = {};
+	struct mm_struct *mm64, *mm4;
+	struct file *file;
+	struct inode *inode;
+	struct folio *folio2 = NULL;
+	int err;
+
+	if (PAGE_SHIFT >= 16 || PAGE_SHIFT <= 12) {
+		kunit_skip(test, "requires 16K native pages for 4K and 64K tests");
+		return;
+	}
+
+	mm64 = shmem_uffd_test_mm(test, 16);
+	KUNIT_ASSERT_NOT_NULL(test, mm64);
+	mm4 = shmem_uffd_test_mm(test, 12);
+	KUNIT_ASSERT_NOT_NULL(test, mm4);
+
+	file = shmem_file_setup("user-subpage-shmem-test", 2 * SZ_64K,
+				EMPTY_VMA_FLAGS);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  shmem_uffd_test_file_put,
+						  file),
+			0);
+	inode = file_inode(file);
+
+	vma_m = shmem_uffd_test_vma(mm64, file, SHMEM_UFFD_TEST_VA,
+				    SZ_64K, VM_UFFD_MISSING);
+	KUNIT_ASSERT_NOT_NULL(test, vma_m);
+	vma_min = shmem_uffd_test_vma(mm64, file, SHMEM_UFFD_TEST_VA + SZ_64K,
+				      SZ_64K, VM_UFFD_MINOR);
+	KUNIT_ASSERT_NOT_NULL(test, vma_min);
+	vma_both = shmem_uffd_test_vma(mm64, file,
+				       SHMEM_UFFD_TEST_VA + 2 * SZ_64K,
+				       SZ_64K,
+				       VM_UFFD_MISSING | VM_UFFD_MINOR);
+	KUNIT_ASSERT_NOT_NULL(test, vma_both);
+	vma4_m = shmem_uffd_test_vma(mm4, file, SHMEM_UFFD_TEST_VA,
+				     PAGE_SIZE, VM_UFFD_MISSING);
+	KUNIT_ASSERT_NOT_NULL(test, vma4_m);
+
+	vmf_m.vma = vma_m;
+	vmf_m.address = SHMEM_UFFD_TEST_VA;
+	vmf_min.vma = vma_min;
+	vmf_min.address = SHMEM_UFFD_TEST_VA + SZ_64K;
+	vmf_both.vma = vma_both;
+	vmf_both.address = SHMEM_UFFD_TEST_VA + 2 * SZ_64K;
+	vmf4_m.vma = vma4_m;
+	vmf4_m.address = SHMEM_UFFD_TEST_VA;
+
+	/* Pure hole leaf: all 4 native indices unallocated. */
+	KUNIT_EXPECT_EQ(test, shmem_uffd_hole_reason(inode, &vmf_m),
+			(unsigned long)VM_UFFD_MISSING);
+	KUNIT_EXPECT_EQ(test, shmem_uffd_hole_reason(inode, &vmf_min), 0UL);
+	KUNIT_EXPECT_EQ(test, shmem_uffd_hole_reason(inode, &vmf_both),
+			(unsigned long)VM_UFFD_MISSING);
+	KUNIT_EXPECT_EQ(test, shmem_uffd_hole_reason(inode, &vmf4_m),
+			(unsigned long)VM_UFFD_MISSING);
+
+	/* Populated sibling folio at index 2 with SHMEM_F_UFFD_SUBPAGE clear. */
+	err = shmem_get_folio(inode, 2, 0, &folio2, SGP_CACHE);
+	KUNIT_ASSERT_EQ(test, err, 0);
+	folio_unlock(folio2);
+	KUNIT_EXPECT_FALSE(test, shmem_uffd_subpage_active(inode));
+	KUNIT_EXPECT_EQ(test, shmem_uffd_hole_reason(inode, &vmf_m), 0UL);
+	KUNIT_EXPECT_EQ(test, shmem_uffd_hole_reason(inode, &vmf_min),
+			(unsigned long)VM_UFFD_MINOR);
+	KUNIT_EXPECT_EQ(test, shmem_uffd_hole_reason(inode, &vmf_both),
+			(unsigned long)VM_UFFD_MINOR);
+	KUNIT_EXPECT_EQ(test, shmem_uffd_hole_reason(inode, &vmf4_m),
+			(unsigned long)VM_UFFD_MISSING);
+
+	/* Mark sibling index 2 all-missing (enables SHMEM_F_UFFD_SUBPAGE). */
+	folio_lock(folio2);
+	KUNIT_ASSERT_EQ(test,
+			shmem_uffd_set_missing(folio2, 2, SHMEM_UFFD_ALL_UNITS),
+			0);
+	folio_unlock(folio2);
+	folio_put(folio2);
+	KUNIT_EXPECT_EQ(test, shmem_uffd_hole_reason(inode, &vmf_m),
+			(unsigned long)VM_UFFD_MISSING);
+	KUNIT_EXPECT_EQ(test, shmem_uffd_hole_reason(inode, &vmf_min), 0UL);
+	KUNIT_EXPECT_EQ(test, shmem_uffd_hole_reason(inode, &vmf_both),
+			(unsigned long)VM_UFFD_MISSING);
+
+	/* Populated sibling swap entry at index 3 overrides all-missing index 2. */
+	KUNIT_ASSERT_EQ(test,
+			xa_err(xa_store_irq(&inode->i_mapping->i_pages, 3,
+					    xa_mk_value(1), GFP_KERNEL)),
+			0);
+	KUNIT_EXPECT_EQ(test, shmem_uffd_hole_reason(inode, &vmf_m), 0UL);
+	KUNIT_EXPECT_EQ(test, shmem_uffd_hole_reason(inode, &vmf_min),
+			(unsigned long)VM_UFFD_MINOR);
+	KUNIT_EXPECT_EQ(test, shmem_uffd_hole_reason(inode, &vmf_both),
+			(unsigned long)VM_UFFD_MINOR);
+	xa_erase_irq(&inode->i_mapping->i_pages, 3);
+}
+
 static struct kunit_case user_subpage_shmem_cases[] = {
 	KUNIT_CASE(shmem_uffd_coarse_range_missing_test),
 	KUNIT_CASE(shmem_uffd_coarse_folio_reason_test),
 	KUNIT_CASE(shmem_uffd_coarse_order0_and_holes_test),
 	KUNIT_CASE(shmem_uffd_coarse_swap_and_4k_reason_test),
+	KUNIT_CASE(shmem_uffd_coarse_hole_reason_test),
 	{}
 };
 

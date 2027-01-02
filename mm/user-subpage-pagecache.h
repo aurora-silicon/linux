@@ -29,6 +29,8 @@ int __shmem_uffd_fault_swap(struct inode *inode, pgoff_t index, void *folio,
 			    struct vm_fault *vmf, vm_fault_t *fault_type);
 bool __shmem_uffd_fault_folio(struct folio *folio, pgoff_t index,
 			      struct vm_fault *vmf, vm_fault_t *fault_type);
+bool __shmem_uffd_fault_hole(struct inode *inode, struct vm_fault *vmf,
+			     vm_fault_t *fault_type);
 
 static inline void shmem_uffd_inode_init(struct shmem_inode_info *info)
 {
@@ -67,6 +69,15 @@ static inline bool shmem_uffd_fault_folio(struct inode *inode, pgoff_t index,
 		return __shmem_uffd_fault_folio(folio, index, vmf, fault_type);
 	return false;
 }
+
+static inline bool shmem_uffd_fault_hole(struct inode *inode,
+					 struct vm_fault *vmf,
+					 vm_fault_t *fault_type)
+{
+	if (unlikely(vmf && vmf->vma && userfaultfd_armed(vmf->vma)))
+		return __shmem_uffd_fault_hole(inode, vmf, fault_type);
+	return false;
+}
 #else
 static inline void shmem_uffd_inode_init(struct shmem_inode_info *info) { }
 static inline void shmem_uffd_inode_destroy(struct inode *inode) { }
@@ -94,6 +105,17 @@ static inline bool shmem_uffd_fault_folio(struct inode *inode, pgoff_t index,
 					  struct vm_fault *vmf,
 					  vm_fault_t *fault_type)
 {
+	return false;
+}
+
+static inline bool shmem_uffd_fault_hole(struct inode *inode,
+					 struct vm_fault *vmf,
+					 vm_fault_t *fault_type)
+{
+	if (vmf && vmf->vma && userfaultfd_missing(vmf->vma)) {
+		*fault_type = handle_userfault(vmf, VM_UFFD_MISSING);
+		return true;
+	}
 	return false;
 }
 #endif
