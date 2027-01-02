@@ -77,6 +77,7 @@ static void clk_disable_unprepare(struct clk *c) { assert(c->refs == 1); --c->re
 static u64 clk_get_rate(struct clk *c) { return 24000000; }
 static bool of_property_read_bool(const void *np, const char *name) { return false; }
 static void msleep(unsigned int ms) { (void)ms; }
+static void usleep_range(unsigned long min, unsigned long max) { (void)min; (void)max; }
 static void pm_runtime_get_noresume(struct device *d) { ++d->refs; }
 static void pm_runtime_put_noidle(struct device *d) { assert(d->refs > 0); --d->refs; }
 static int pm_runtime_resume_and_get(struct device *d) {
