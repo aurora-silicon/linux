@@ -18623,6 +18623,37 @@ static const struct apple_sleep_wake_name t8140_wake_names[] = {
 	{ 231, "AOP2.TrustedOutboxNotEmpty" }, { 236, "AOP2.CPUWakeupAP" },
 };
 
+/*
+ * Strictly non-wake T8140 power words used across suspend-to-idle:
+ *  - s2idle_ps_extra: msg, pms_fpwm0..4, soc_rc, fpwm1/2, i2c1/3/4, spi0/1/3,
+ *    dpa0. Every unused non-wake T8140 main-PMGR word sits in
+ *    t8140_ps_macos_off[], so placing all 16 here covers both s2idle
+ *    lowering/restore and apple_sleep_match_undo() post-deep wake-leak cleanup
+ *    (leaving s2idle_ps_off empty). Active DT domains (fpwm0, i2c0/2, aes,
+ *    spi2, qspi, dpa1), core/wake parents (pms_c1ppt, sio_cpu, spi_p, uart_p,
+ *    dpa_p), loader-managed media/ISP/ML blocks, pmgr_soc_ocla (0x180), and
+ *    the C2S deep-sleep marker ap_tmm (0x1a0) are excluded.
+ *  - s2idle_aon_off: nub_ocla (0x80), smc_i2cm0 (0x8028) (both unused non-wake
+ *    domains in t8140_ps_aon_macos_off[]; active AOP audio words 0x40f8 and
+ *    0x4140 and wake words 0x78, 0x88, 0x8030, 0x8038 are excluded).
+ *  - s2idle_aon_auto: AON AUTO_ENABLE-capable NUB/debug blocks that wake on
+ *    bus access (debug_gated, nub_spmi0, nub_spmi1, nub_spmi_a0, nub_sram,
+ *    debug_switch; nub_fabric 0xa0 and AOP SPMI no-auto words 0x4078/0x4080
+ *    are excluded).
+ */
+static const u32 t8140_s2idle_ps_extra[] = {
+	0x108, 0x140, 0x148, 0x150, 0x158, 0x160, 0x170,
+	0x2b8, 0x2c0, 0x2d0, 0x2e0, 0x2e8, 0x330, 0x338, 0x348, 0x390,
+};
+
+static const u32 t8140_s2idle_aon_off[] = {
+	0x80, 0x8028,
+};
+
+static const u32 t8140_s2idle_aon_auto[] = {
+	0x0, 0x58, 0x60, 0x68, 0xa8, 0xb0,
+};
+
 static const struct apple_sleep_ops t8140_sleep_ops = {
 	.deep_wfi_arm = t8140_deep_wfi_arm,
 	.lower_io = apple_sleep_lower_io,
@@ -18691,6 +18722,9 @@ static const struct apple_sleep_soc t8140_sleep_soc = {
 	.ps_aon_macos_no_auto = SLEEP_WORDS(t8140_ps_aon_macos_no_auto),
 	.ps_wake_order = SLEEP_WORDS(t8140_ps_wake_order),
 	.ps_aon_wake_order = SLEEP_WORDS(t8140_ps_aon_wake_order),
+	.s2idle_ps_extra = SLEEP_WORDS(t8140_s2idle_ps_extra),
+	.s2idle_aon_off = SLEEP_WORDS(t8140_s2idle_aon_off),
+	.s2idle_aon_auto = SLEEP_WORDS(t8140_s2idle_aon_auto),
 	.ps_still_on = SLEEP_WORDS(t8140_ps_still_on),
 	.ps_engine_polled = SLEEP_WORDS(t8140_ps_engine_polled),
 	.stray = t8140_stray_words,
