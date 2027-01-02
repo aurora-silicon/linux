@@ -750,6 +750,7 @@ mod suite {
                 for m5 in [false, true] { checks!(matches!(m.perm(m5), Cp::Ro | Cp::None)); }
             }
             for m5 in [false, true] {
+                checks!(m.perm(m5) != Cp::CachedRw);
                 if m.obj == Co::Pool {
                     eqs!(m.perm(m5) => Cp::PoolSplit, m.lower_map(m5, true) => Lm::PoolSplit,
                         m.lower_map(m5, false) => Lm::None);
@@ -768,8 +769,11 @@ mod suite {
                 if m.obj == Ro::Pool {
                     eqs!(m.perm(m5) => Cp::PoolSplit, m.lower_map(m5, true) => Lm::PoolSplit,
                         m.lower_map(m5, false) => Lm::None);
+                } else if m.obj == Ro::Tvb {
+                    eqs!(m.perm(m5) => Cp::CachedRw, m.lower_map(m5, true) => Lm::CachedRw,
+                        m.lower_map(m5, false) => Lm::None);
                 } else {
-                    checks!(m.perm(m5) != Cp::PoolSplit);
+                    checks!(!matches!(m.perm(m5), Cp::PoolSplit | Cp::CachedRw));
                     eqs!(m.lower_map(m5, m.lower) => if m.lower { Lm::SharedRw } else { Lm::None });
                 }
             }

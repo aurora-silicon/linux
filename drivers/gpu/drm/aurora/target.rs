@@ -732,6 +732,8 @@ pub(crate) struct GrownObj {
 enum GrownAccess {
     /// GPU-only, uncached (`PTE_GPU_SHARED_RW`); safe for multi-cluster shared tilemaps/mesh.
     GpuUncached,
+    /// GPU-only, L2 + SLC write-back cached (`PTE_GPU_CACHED_RW`); never CPU-mapped.
+    GpuCached,
     /// GPU-only SKSM pool split at `table_bytes` (page-aligned): `[0, table_bytes)` uncached
     /// (`PTE_GPU_SHARED_RW`, CPU-seeded directory/freelist) and `[table_bytes, bytes)` GPU L2 +
     /// SLC write-back cached (`PTE_GPU_CACHED_RW`, GPU-only USC scratch & RT traversal blocks).
@@ -760,7 +762,7 @@ impl GrownObj {
             vm,
             VaFrom::Targets,
             bytes,
-            GrownAccess::GpuUncached,
+            GrownAccess::GpuCached,
             Place::Blocks { blk, stride },
         )
     }
@@ -782,7 +784,7 @@ impl GrownObj {
             vm,
             VaFrom::Window,
             bytes,
-            GrownAccess::GpuUncached,
+            GrownAccess::GpuCached,
             Place::Blocks { blk, stride },
         )
     }
@@ -943,6 +945,12 @@ impl GrownObj {
         };
         let pages = obj.mem.pages();
         let map = |va: u64, pages: &[u64]| match access {
+            GrownAccess::GpuCached => vm.map_internal_cached_pages(va, pages).and_then(|()| {
+                if from == VaFrom::Window {
+                    return Ok(());
+                }
+                fw.map_lower_cached_pages(va, pages)
+            }),
             GrownAccess::PoolSplit { table_bytes } => vm
                 .map_internal_split_pool_pages(va, pages, table_bytes)
                 .and_then(|()| {
