@@ -3073,6 +3073,20 @@ static void rtk_test_wq_block_fn(struct work_struct *work)
 	wait_for_completion_timeout(&b->release, HZ * 5);
 }
 
+struct rtk_test_readopt_fixture {
+	struct rtk_test_wq_blocker blocker;
+	struct rtk_test_readopt_work rw;
+};
+
+static void rtk_test_readopt_cleanup(void *data)
+{
+	struct rtk_test_readopt_fixture *f = data;
+
+	complete_all(&f->blocker.release);
+	flush_work(&f->rw.work);
+	flush_work(&f->blocker.work);
+}
+
 /*
  * apple_rtkit_readopt() must clear oslog_owed before flushing rtk->wq so a
  * queued pre-hibernation OSLOG rx_work does not echo the dead firmware's
@@ -3082,8 +3096,7 @@ static void rtk_test_readopt_clears_oslog_owed(struct kunit *test)
 {
 	struct rtk_test_ctx *ctx = test->priv;
 	struct apple_rtkit *rtk = ctx->rtk;
-	struct rtk_test_wq_blocker blocker;
-	struct rtk_test_readopt_work rw = {};
+	struct rtk_test_readopt_fixture *f;
 	u64 old_oslog = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 0x41;
 	u64 new_oslog = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 0x42;
 	struct apple_mbox_msg old_msg = {
@@ -3101,20 +3114,25 @@ static void rtk_test_readopt_clears_oslog_owed(struct kunit *test)
 	rtk->oslog_echo = true;
 	set_bit(APPLE_RTKIT_EP_OSLOG, rtk->endpoints);
 
-	INIT_WORK_ONSTACK(&blocker.work, rtk_test_wq_block_fn);
-	init_completion(&blocker.entered);
-	init_completion(&blocker.release);
-	queue_work(rtk->wq, &blocker.work);
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&blocker.entered, HZ * 5), 0UL);
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	INIT_WORK(&f->blocker.work, rtk_test_wq_block_fn);
+	init_completion(&f->blocker.entered);
+	init_completion(&f->blocker.release);
+	f->rw.rtk = rtk;
+	INIT_WORK(&f->rw.work, rtk_test_readopt_runner);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, rtk_test_readopt_cleanup, f), 0);
+
+	queue_work(rtk->wq, &f->blocker.work);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&f->blocker.entered, HZ * 5), 0UL);
 
 	/* Deliver an old-session OSLOG message that queues rx_work behind blocker. */
 	apple_rtkit_rx(&ctx->mbox, old_msg, rtk);
 	KUNIT_ASSERT_EQ(test, READ_ONCE(rtk->oslog_owed), old_oslog);
 	WRITE_ONCE(rtk->v27_rx_failed, true);
 
-	rw.rtk = rtk;
-	INIT_WORK_ONSTACK(&rw.work, rtk_test_readopt_runner);
-	queue_work(system_unbound_wq, &rw.work);
+	queue_work(system_unbound_wq, &f->rw.work);
 
 	/* Wait until apple_rtkit_readopt() has cleared oslog_owed before unblocking rtk->wq. */
 	deadline = jiffies + HZ * 5;
@@ -3122,13 +3140,11 @@ static void rtk_test_readopt_clears_oslog_owed(struct kunit *test)
 		usleep_range(1000, 2000);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(rtk->oslog_owed), 0ULL);
 
-	complete(&blocker.release);
-	flush_work(&rw.work);
-	flush_work(&blocker.work);
-	destroy_work_on_stack(&rw.work);
-	destroy_work_on_stack(&blocker.work);
+	complete_all(&f->blocker.release);
+	flush_work(&f->rw.work);
+	flush_work(&f->blocker.work);
 
-	KUNIT_EXPECT_EQ(test, rw.ret, 0);
+	KUNIT_EXPECT_EQ(test, f->rw.ret, 0);
 	/* Queued dead-session OSLOG rx_work must not have echoed into readopted firmware. */
 	KUNIT_EXPECT_EQ(test, ctx->n_sent, 0U);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(rtk->oslog_owed), 0ULL);
