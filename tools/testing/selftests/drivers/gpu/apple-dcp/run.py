@@ -41,6 +41,14 @@ def parking_unit(root):
     return ''.join(fixture[k] for k in ('prefix', 'production', 'suffix'))
 
 
+def transaction_controls(root, group):
+    # Transaction and accounting controls are lifecycle cases. Avoid
+    # extracting their unrelated production functions for focused groups.
+    if group not in ('all', 'lifecycle', 'quiesce'):
+        return []
+    return transaction.controls(root) + accounting.controls(root)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[6])
@@ -165,7 +173,7 @@ def main():
         ('lifecycle', 'dispatcher-scope', lifecycle.dispatcher, ((),), ()),
         ('lifecycle', 'hdmi-converter-power', lifecycle.converter, ((),), ()),
     ]
-    transaction_tests = transaction.controls(root) + accounting.controls(root)
+    transaction_tests = transaction_controls(root, args.group)
     tests.extend(('lifecycle', name, lambda r, u=unit: u, cases, flags)
                  for name, unit, cases, flags in transaction_tests)
     tests.append(('phy', 'usb-kconfig', lambda r: pm.kconfig(r, output), (), ()))

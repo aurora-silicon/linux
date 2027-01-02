@@ -2013,6 +2013,7 @@ ASAHI_RUST.append('legacy-rx-util-tests.rs')
 # script directory on sys.path (-E -s instead of -I).
 SUITES = [
     ('apple-dcp', GPU / 'apple-dcp', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
+    ('apple-dcp-group-selection', GPU / 'apple-dcp', ['python3', '-E', '-s', '-B', 'test-group-selection.py']),
     ('apple-dcp-plane-layout', GPU / 'apple-dcp',
      ['python3', '-E', '-s', '-B', 'plane-layout.py', '--mutations', '--output', '{out}']),
     ('dcp-backlight-retry', ROOT / 'tools/testing/apple',
