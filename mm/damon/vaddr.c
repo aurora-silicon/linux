@@ -834,6 +834,17 @@ isolate:
 	list_add(&folio->lru, &migration_lists[i]);
 }
 
+static unsigned int damos_va_folio_pte_step(struct vm_area_struct *vma,
+					    struct folio *folio, pte_t *pte,
+					    pte_t ptent, unsigned int max_nr)
+{
+#ifdef CONFIG_MM_SUBPAGE
+	if (mm_page_size(vma->vm_mm) != PAGE_SIZE)
+		return folio_subpage_pte_batch(vma, folio, pte, ptent, max_nr, 0);
+#endif
+	return folio_nr_pages(folio) - folio_page_idx(folio, pte_page(ptent));
+}
+
 static int damos_va_migrate_pmd_entry(pmd_t *pmd, unsigned long addr,
 		unsigned long next, struct mm_walk *walk)
 {
@@ -841,10 +852,11 @@ static int damos_va_migrate_pmd_entry(pmd_t *pmd, unsigned long addr,
 	struct list_head *migration_lists = priv->migration_lists;
 	struct damos *s = priv->scheme;
 	struct damos_migrate_dests *dests = &s->migrate_dests;
+	unsigned long page_size = mm_page_size(walk->mm);
 	struct folio *folio;
 	spinlock_t *ptl;
 	pte_t *start_pte, *pte, ptent;
-	int nr;
+	unsigned int nr;
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 	ptl = pmd_trans_huge_lock(pmd, walk->vma);
@@ -866,12 +878,14 @@ huge_out:
 	}
 #endif	/* CONFIG_TRANSPARENT_HUGEPAGE */
 
-	start_pte = pte = pte_offset_map_lock(walk->mm, pmd, addr, &ptl);
-	if (!pte)
+	addr = ALIGN_DOWN(addr, page_size);
+	start_pte = pte_offset_map_lock(walk->mm, pmd, addr, &ptl);
+	if (!start_pte)
 		return 0;
+	pte = start_pte;
 
-	for (; addr < next; pte += nr, addr += nr * PAGE_SIZE) {
-		unsigned long page_idx;
+	for (; addr < next; pte += nr, addr += nr * page_size) {
+		unsigned int max_nr = DIV_ROUND_UP(next - addr, page_size);
 
 		nr = 1;
 		ptent = ptep_get(pte);
@@ -885,8 +899,8 @@ huge_out:
 			continue;
 		damos_va_migrate_dests_add(folio, walk->vma, addr, dests,
 				migration_lists);
-		page_idx = folio_page_idx(folio, pte_page(ptent));
-		nr = folio_nr_pages(folio) - page_idx;
+		nr = damos_va_folio_pte_step(walk->vma, folio, pte, ptent,
+					     max_nr);
 	}
 	pte_unmap_unlock(start_pte, ptl);
 	return 0;
@@ -921,19 +935,32 @@ static unsigned long damos_madvise(struct damon_target *target,
 	return 0;
 }
 #else
+static unsigned long damos_madvise_mm(struct mm_struct *mm,
+				      struct damon_region *r, int behavior)
+{
+	unsigned long page_size = mm_page_size(mm);
+	unsigned long start = ALIGN(r->ar.start, page_size);
+	unsigned long end = ALIGN_DOWN(r->ar.end, page_size);
+	unsigned long len;
+
+	if (start < r->ar.start || end <= start)
+		return 0;
+
+	len = end - start;
+	return do_madvise(mm, start, len, behavior) ? 0 : len;
+}
+
 static unsigned long damos_madvise(struct damon_target *target,
 		struct damon_region *r, int behavior)
 {
 	struct mm_struct *mm;
-	unsigned long start = PAGE_ALIGN(r->ar.start);
-	unsigned long len = PAGE_ALIGN(damon_sz_region(r));
 	unsigned long applied;
 
 	mm = damon_get_mm(target);
 	if (!mm)
 		return 0;
 
-	applied = do_madvise(mm, start, len, behavior) ? 0 : len;
+	applied = damos_madvise_mm(mm, r, behavior);
 	mmput(mm);
 
 	return applied;
@@ -1004,10 +1031,11 @@ static int damos_va_stat_pmd_entry(pmd_t *pmd, unsigned long addr,
 	struct damos *s = priv->scheme;
 	unsigned long *sz_filter_passed = priv->sz_filter_passed;
 	struct vm_area_struct *vma = walk->vma;
+	unsigned long page_size = mm_page_size(vma->vm_mm);
 	struct folio *folio;
 	spinlock_t *ptl;
 	pte_t *start_pte, *pte, ptent;
-	int nr;
+	unsigned int nr;
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 	ptl = pmd_trans_huge_lock(pmd, vma);
@@ -1031,12 +1059,14 @@ huge_unlock:
 		return 0;
 	}
 #endif
-	start_pte = pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
+	addr = ALIGN_DOWN(addr, page_size);
+	start_pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
 	if (!start_pte)
 		return 0;
+	pte = start_pte;
 
-	for (; addr < next; pte += nr, addr += nr * PAGE_SIZE) {
-		unsigned long page_idx;
+	for (; addr < next; pte += nr, addr += nr * page_size) {
+		unsigned int max_nr = DIV_ROUND_UP(next - addr, page_size);
 
 		nr = 1;
 		ptent = ptep_get(pte);
@@ -1051,8 +1081,7 @@ huge_unlock:
 
 		if (!damos_va_filter_out(s, folio, vma, addr, pte, NULL))
 			*sz_filter_passed += folio_size(folio);
-		page_idx = folio_page_idx(folio, pte_page(ptent));
-		nr = folio_nr_pages(folio) - page_idx;
+		nr = damos_va_folio_pte_step(vma, folio, pte, ptent, max_nr);
 		s->last_applied = folio;
 	}
 	pte_unmap_unlock(start_pte, ptl);

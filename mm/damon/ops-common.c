@@ -59,6 +59,8 @@ struct folio *damon_get_monitor_folio(unsigned long pfn)
 
 void damon_ptep_mkold(pte_t *pte, struct vm_area_struct *vma, unsigned long addr)
 {
+	unsigned long page_size = mm_page_size(vma->vm_mm);
+	unsigned long aligned_addr = ALIGN_DOWN(addr, page_size);
 	pte_t pteval = ptep_get(pte);
 	struct folio *folio;
 	bool young = false;
@@ -83,9 +85,9 @@ void damon_ptep_mkold(pte_t *pte, struct vm_area_struct *vma, unsigned long addr
 		 * Arch implementation of ptep_test_and_clear_young() may
 		 * require aligned @addr
 		 */
-		young |= ptep_test_and_clear_young(vma, PAGE_ALIGN_DOWN(addr),
-				pte);
-	young |= mmu_notifier_clear_young(vma->vm_mm, addr, addr + PAGE_SIZE);
+		young |= ptep_test_and_clear_young(vma, aligned_addr, pte);
+	young |= mmu_notifier_clear_young(vma->vm_mm, aligned_addr,
+					  aligned_addr + page_size);
 	if (young)
 		folio_set_young(folio);
 

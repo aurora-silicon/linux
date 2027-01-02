@@ -9,6 +9,11 @@
 #define _DAMON_VADDR_TEST_H
 
 #include <kunit/test.h>
+#ifdef CONFIG_MM_SUBPAGE
+#include <linux/kthread.h>
+#include <linux/migrate.h>
+#include <linux/pgalloc.h>
+#endif
 
 static int __link_vmas(struct maple_tree *mt, struct vm_area_struct *vmas,
 			ssize_t nr_vmas)
@@ -266,12 +271,394 @@ static void damon_test_apply_three_regions4(struct kunit *test)
 			new_three_regions, expected, ARRAY_SIZE(expected));
 }
 
+#ifdef CONFIG_MM_SUBPAGE
+
+#define DAMON_TEST_VA		0x10000000UL
+
+static void damon_test_mm_free(void *arg)
+{
+	mmput(arg);
+}
+
+static int damon_test_select_granule(struct mm_struct *mm, unsigned int shift)
+{
+	pgd_t *native_pgd = mm->pgd;
+	pgd_t *new_pgd;
+	unsigned long flag = shift == 12 ? MMCF_USER_4K :
+			     shift == 14 ? MMCF_USER_16K : MMCF_USER_64K;
+
+	mm->context.flags |= flag;
+	new_pgd = pgd_alloc(mm);
+	mm->context.flags &= ~flag;
+	if (!new_pgd)
+		return -ENOMEM;
+	pgd_free(mm, native_pgd);
+	mm->pgd = new_pgd;
+	mm->context.flags |= flag;
+	return 0;
+}
+
+static struct mm_struct *damon_test_mm(struct kunit *test, unsigned int shift)
+{
+	struct mm_struct *mm = mm_alloc();
+
+	if (!mm)
+		return NULL;
+	if (kunit_add_action_or_reset(test, damon_test_mm_free, mm))
+		return NULL;
+	if (shift != PAGE_SHIFT && damon_test_select_granule(mm, shift))
+		return NULL;
+	return mm;
+}
+
+static struct vm_area_struct *damon_test_vma(struct mm_struct *mm,
+					     unsigned long base,
+					     unsigned long len)
+{
+	vm_flags_t flags = VM_READ | VM_WRITE | VM_MAYREAD | VM_MAYWRITE;
+	struct vm_area_struct *vma;
+	int ret;
+
+	vma = vm_area_alloc(mm);
+	if (!vma)
+		return NULL;
+	vma_set_anonymous(vma);
+	vma->vm_start = base;
+	vma->vm_end = base + len;
+	vm_flags_init(vma, flags);
+	vma->vm_page_prot = vm_get_page_prot(flags);
+	mmap_write_lock(mm);
+	ret = insert_vm_struct(mm, vma);
+	mmap_write_unlock(mm);
+	if (ret) {
+		vm_area_free(vma);
+		return NULL;
+	}
+	return vma;
+}
+
+static bool damon_test_fault(struct vm_area_struct *vma, unsigned long addr)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	vm_fault_t fault;
+
+	mmap_read_lock(mm);
+	fault = handle_mm_fault(vma, addr, FAULT_FLAG_WRITE | FAULT_FLAG_REMOTE,
+				NULL);
+	mmap_read_unlock(mm);
+	return !(fault & (VM_FAULT_ERROR | VM_FAULT_RETRY));
+}
+
+static unsigned long damon_test_walk_stat(struct kunit *test,
+					  struct mm_struct *mm,
+					  unsigned long start,
+					  unsigned long end)
+{
+	struct damos *scheme;
+	struct damos_va_stat_private priv;
+	struct mm_walk_ops walk_ops = {
+		.pmd_entry = damos_va_stat_pmd_entry,
+	};
+	unsigned long sz = 0;
+
+	scheme = kunit_kzalloc(test, sizeof(*scheme), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, scheme);
+	scheme->core_filters_allowed = true;
+
+	priv.scheme = scheme;
+	priv.sz_filter_passed = &sz;
+	damon_va_walk_page_range(mm, start, end, &walk_ops, &priv);
+	return sz;
+}
+
+static void damon_test_stat_non_native_granule(struct kunit *test)
+{
+	struct mm_struct *mm4k, *mm64k;
+	struct vm_area_struct *vma4k, *vma64k;
+
+	if (PAGE_SHIFT != 14)
+		kunit_skip(test, "requires 16K host kernel");
+
+	mm4k = damon_test_mm(test, 12);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mm4k);
+	vma4k = damon_test_vma(mm4k, DAMON_TEST_VA, 2 * PAGE_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, vma4k);
+	KUNIT_ASSERT_TRUE(test, damon_test_fault(vma4k, DAMON_TEST_VA));
+	KUNIT_ASSERT_TRUE(test, damon_test_fault(vma4k, DAMON_TEST_VA + PAGE_SIZE));
+
+	KUNIT_EXPECT_EQ(test,
+			damon_test_walk_stat(test, mm4k, DAMON_TEST_VA,
+					     DAMON_TEST_VA + 2 * PAGE_SIZE),
+			2UL * PAGE_SIZE);
+
+	mm64k = damon_test_mm(test, 16);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mm64k);
+	vma64k = damon_test_vma(mm64k, DAMON_TEST_VA, 2 * SZ_64K);
+	KUNIT_ASSERT_NOT_NULL(test, vma64k);
+	KUNIT_ASSERT_TRUE(test, damon_test_fault(vma64k, DAMON_TEST_VA));
+	KUNIT_ASSERT_TRUE(test, damon_test_fault(vma64k, DAMON_TEST_VA + SZ_64K));
+
+	KUNIT_EXPECT_EQ(test,
+			damon_test_walk_stat(test, mm64k, DAMON_TEST_VA,
+					     DAMON_TEST_VA + 2 * SZ_64K),
+			2UL * SZ_64K);
+
+	/* Unaligned DAMON sub-region straddling both 64K leaves. */
+	KUNIT_EXPECT_EQ(test,
+			damon_test_walk_stat(test, mm64k,
+					     DAMON_TEST_VA + PAGE_SIZE,
+					     DAMON_TEST_VA + SZ_64K + PAGE_SIZE),
+			2UL * SZ_64K);
+}
+
+static void damon_test_putback_list(void *arg)
+{
+	putback_movable_pages(arg);
+}
+
+static void damon_test_migrate_non_native_granule(struct kunit *test)
+{
+	struct mm_struct *mm4k, *mm64k;
+	struct vm_area_struct *vma4k, *vma64k;
+	struct damos *scheme;
+	struct list_head *list4k, *list64k;
+	struct damos_va_migrate_private priv;
+	struct mm_walk_ops walk_ops = {
+		.pmd_entry = damos_va_migrate_pmd_entry,
+	};
+	struct folio *folio;
+	unsigned int count;
+
+	if (PAGE_SHIFT != 14)
+		kunit_skip(test, "requires 16K host kernel");
+	if (!IS_ENABLED(CONFIG_MIGRATION))
+		kunit_skip(test, "requires CONFIG_MIGRATION");
+
+	scheme = kunit_kzalloc(test, sizeof(*scheme), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, scheme);
+	scheme->core_filters_allowed = true;
+
+	mm4k = damon_test_mm(test, 12);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mm4k);
+	vma4k = damon_test_vma(mm4k, DAMON_TEST_VA, 2 * PAGE_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, vma4k);
+	KUNIT_ASSERT_TRUE(test, damon_test_fault(vma4k, DAMON_TEST_VA));
+	KUNIT_ASSERT_TRUE(test, damon_test_fault(vma4k, DAMON_TEST_VA + PAGE_SIZE));
+	lru_add_drain_all();
+
+	list4k = kunit_kzalloc(test, sizeof(*list4k), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, list4k);
+	INIT_LIST_HEAD(list4k);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							damon_test_putback_list,
+							list4k), 0);
+	priv.scheme = scheme;
+	priv.migration_lists = list4k;
+	damon_va_walk_page_range(mm4k, DAMON_TEST_VA,
+				 DAMON_TEST_VA + 2 * PAGE_SIZE, &walk_ops, &priv);
+	count = 0;
+	list_for_each_entry(folio, list4k, lru)
+		count++;
+	KUNIT_EXPECT_EQ(test, count, 2U);
+
+	mm64k = damon_test_mm(test, 16);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mm64k);
+	vma64k = damon_test_vma(mm64k, DAMON_TEST_VA, 2 * SZ_64K);
+	KUNIT_ASSERT_NOT_NULL(test, vma64k);
+	KUNIT_ASSERT_TRUE(test, damon_test_fault(vma64k, DAMON_TEST_VA));
+	KUNIT_ASSERT_TRUE(test, damon_test_fault(vma64k, DAMON_TEST_VA + SZ_64K));
+	lru_add_drain_all();
+
+	list64k = kunit_kzalloc(test, sizeof(*list64k), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, list64k);
+	INIT_LIST_HEAD(list64k);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							damon_test_putback_list,
+							list64k), 0);
+	priv.scheme = scheme;
+	priv.migration_lists = list64k;
+	damon_va_walk_page_range(mm64k, DAMON_TEST_VA,
+				 DAMON_TEST_VA + 2 * SZ_64K, &walk_ops, &priv);
+	count = 0;
+	list_for_each_entry(folio, list64k, lru)
+		count++;
+	KUNIT_EXPECT_EQ(test, count, 2U);
+}
+
+#ifdef CONFIG_MMU_NOTIFIER
+struct damon_test_mn {
+	struct mmu_notifier mn;
+	struct mm_struct *mm;
+	unsigned long start;
+	unsigned long end;
+	unsigned int calls;
+};
+
+static bool damon_test_mn_clear_young(struct mmu_notifier *mn,
+				      struct mm_struct *mm,
+				      unsigned long start, unsigned long end)
+{
+	struct damon_test_mn *tmn = container_of(mn, struct damon_test_mn, mn);
+
+	tmn->start = start;
+	tmn->end = end;
+	tmn->calls++;
+	return false;
+}
+
+static const struct mmu_notifier_ops damon_test_mn_ops = {
+	.clear_young = damon_test_mn_clear_young,
+};
+
+static void damon_test_mn_unregister(void *arg)
+{
+	struct damon_test_mn *tmn = arg;
+
+	mmu_notifier_unregister(&tmn->mn, tmn->mm);
+}
+#endif
+
+static void damon_test_mkold_non_native_granule(struct kunit *test)
+{
+	struct mm_struct *mm4k, *mm64k;
+	struct vm_area_struct *vma4k, *vma64k;
+#ifdef CONFIG_MMU_NOTIFIER
+	struct damon_test_mn *tmn4k, *tmn64k;
+#endif
+
+	if (PAGE_SHIFT != 14)
+		kunit_skip(test, "requires 16K host kernel");
+
+	mm4k = damon_test_mm(test, 12);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mm4k);
+	vma4k = damon_test_vma(mm4k, DAMON_TEST_VA, PAGE_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, vma4k);
+	KUNIT_ASSERT_TRUE(test, damon_test_fault(vma4k, DAMON_TEST_VA + SZ_4K));
+	lru_add_drain_all();
+
+#ifdef CONFIG_MMU_NOTIFIER
+	tmn4k = kunit_kzalloc(test, sizeof(*tmn4k), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tmn4k);
+	tmn4k->mn.ops = &damon_test_mn_ops;
+	tmn4k->mm = mm4k;
+	KUNIT_ASSERT_EQ(test, mmu_notifier_register(&tmn4k->mn, mm4k), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							damon_test_mn_unregister,
+							tmn4k), 0);
+#endif
+	damon_va_mkold(mm4k, DAMON_TEST_VA + SZ_4K);
+	KUNIT_EXPECT_FALSE(test, damon_va_young(mm4k, DAMON_TEST_VA + SZ_4K));
+#ifdef CONFIG_MMU_NOTIFIER
+	KUNIT_EXPECT_EQ(test, tmn4k->calls, 1U);
+	KUNIT_EXPECT_EQ(test, tmn4k->start, DAMON_TEST_VA + SZ_4K);
+	KUNIT_EXPECT_EQ(test, tmn4k->end, DAMON_TEST_VA + 2 * SZ_4K);
+#endif
+
+	mm64k = damon_test_mm(test, 16);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mm64k);
+	vma64k = damon_test_vma(mm64k, DAMON_TEST_VA, SZ_64K);
+	KUNIT_ASSERT_NOT_NULL(test, vma64k);
+	KUNIT_ASSERT_TRUE(test, damon_test_fault(vma64k, DAMON_TEST_VA));
+	lru_add_drain_all();
+
+#ifdef CONFIG_MMU_NOTIFIER
+	tmn64k = kunit_kzalloc(test, sizeof(*tmn64k), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tmn64k);
+	tmn64k->mn.ops = &damon_test_mn_ops;
+	tmn64k->mm = mm64k;
+	KUNIT_ASSERT_EQ(test, mmu_notifier_register(&tmn64k->mn, mm64k), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							damon_test_mn_unregister,
+							tmn64k), 0);
+#endif
+	damon_va_mkold(mm64k, DAMON_TEST_VA + PAGE_SIZE);
+	KUNIT_EXPECT_FALSE(test, damon_va_young(mm64k, DAMON_TEST_VA + PAGE_SIZE));
+#ifdef CONFIG_MMU_NOTIFIER
+	KUNIT_EXPECT_EQ(test, tmn64k->calls, 1U);
+	KUNIT_EXPECT_EQ(test, tmn64k->start, DAMON_TEST_VA);
+	KUNIT_EXPECT_EQ(test, tmn64k->end, DAMON_TEST_VA + SZ_64K);
+#endif
+}
+
+#ifdef CONFIG_ADVISE_SYSCALLS
+static void damon_test_madvise_non_native_granule(struct kunit *test)
+{
+	struct mm_struct *mm4k, *mm64k;
+	struct vm_area_struct *vma4k, *vma64k;
+	struct damon_region r;
+	unsigned long applied;
+
+	if (PAGE_SHIFT != 14)
+		kunit_skip(test, "requires 16K host kernel");
+
+	mm4k = damon_test_mm(test, 12);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mm4k);
+	vma4k = damon_test_vma(mm4k, DAMON_TEST_VA, PAGE_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, vma4k);
+	KUNIT_ASSERT_TRUE(test, damon_test_fault(vma4k, DAMON_TEST_VA));
+
+	r.ar.start = DAMON_TEST_VA + SZ_4K;
+	r.ar.end = DAMON_TEST_VA + 3 * SZ_4K;
+	kthread_use_mm(mm4k);
+	applied = damos_madvise_mm(mm4k, &r, MADV_COLD);
+	kthread_unuse_mm(mm4k);
+	KUNIT_EXPECT_EQ(test, applied, 2UL * SZ_4K);
+
+	mm64k = damon_test_mm(test, 16);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mm64k);
+	vma64k = damon_test_vma(mm64k, DAMON_TEST_VA, 2 * SZ_64K);
+	KUNIT_ASSERT_NOT_NULL(test, vma64k);
+	KUNIT_ASSERT_TRUE(test, damon_test_fault(vma64k, DAMON_TEST_VA + SZ_64K));
+
+	r.ar.start = DAMON_TEST_VA + PAGE_SIZE;
+	r.ar.end = DAMON_TEST_VA + 2 * SZ_64K;
+	kthread_use_mm(mm64k);
+	applied = damos_madvise_mm(mm64k, &r, MADV_COLD);
+	kthread_unuse_mm(mm64k);
+	KUNIT_EXPECT_EQ(test, applied, (unsigned long)SZ_64K);
+}
+#endif
+
+static void damon_test_stat_coarse_pmd_end(struct kunit *test)
+{
+	struct mm_struct *mm64k;
+	struct vm_area_struct *vma64k;
+	unsigned long pmd_end, base;
+
+	if (PAGE_SHIFT != 14)
+		kunit_skip(test, "requires 16K host kernel");
+
+	mm64k = damon_test_mm(test, 16);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mm64k);
+	pmd_end = pmd_size_mm(mm64k);
+	base = pmd_end - 2 * SZ_64K;
+	vma64k = damon_test_vma(mm64k, base, 2 * SZ_64K);
+	KUNIT_ASSERT_NOT_NULL(test, vma64k);
+	KUNIT_ASSERT_TRUE(test, damon_test_fault(vma64k, base));
+	KUNIT_ASSERT_TRUE(test, damon_test_fault(vma64k, base + SZ_64K));
+
+	KUNIT_EXPECT_EQ(test,
+			damon_test_walk_stat(test, mm64k, base, pmd_end),
+			2UL * SZ_64K);
+}
+
+#endif /* CONFIG_MM_SUBPAGE */
+
 static struct kunit_case damon_test_cases[] = {
 	KUNIT_CASE(damon_test_three_regions_in_vmas),
 	KUNIT_CASE(damon_test_apply_three_regions1),
 	KUNIT_CASE(damon_test_apply_three_regions2),
 	KUNIT_CASE(damon_test_apply_three_regions3),
 	KUNIT_CASE(damon_test_apply_three_regions4),
+#ifdef CONFIG_MM_SUBPAGE
+	KUNIT_CASE(damon_test_stat_non_native_granule),
+	KUNIT_CASE(damon_test_migrate_non_native_granule),
+	KUNIT_CASE(damon_test_mkold_non_native_granule),
+#ifdef CONFIG_ADVISE_SYSCALLS
+	KUNIT_CASE(damon_test_madvise_non_native_granule),
+#endif
+	KUNIT_CASE(damon_test_stat_coarse_pmd_end),
+#endif
 	{},
 };
 
