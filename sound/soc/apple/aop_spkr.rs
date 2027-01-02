@@ -65,10 +65,7 @@
 use core::{
     ffi::c_void,
     mem, ptr, slice,
-    sync::atomic::{
-        fence, AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
-        Ordering,
-    },
+    sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering},
 };
 
 use kernel::{
@@ -77,7 +74,11 @@ use kernel::{
     new_mutex,
     prelude::*,
     soc::apple::aop::from_fourcc,
-    sync::{aref::ARef, Arc, Mutex},
+    sync::{
+        aref::ARef,
+        barrier::{dma_mb, Read},
+        new_spinlock_irq, Arc, Mutex, SpinLockIrq,
+    },
     types::Opaque,
 };
 
@@ -272,7 +273,7 @@ pub(crate) struct Service {
     pwrd_param: u32,
     /// The speaker service's sense ring; `None` for the jack's services or a speaker stream
     /// without V/I sense.
-    ring: Option<SenseRing>,
+    ring: Option<Pin<KBox<SenseRing>>>,
     /// The playback channel a stop left running on silence (see `defer_tx_stop`), until
     /// the serializer is down to `pw1 `.
     deferred_tx: AtomicPtr<bindings::dma_chan>,
@@ -292,13 +293,18 @@ impl Service {
         pwrd_param: u32,
         ring: bool,
     ) -> Result<Arc<Self>> {
+        let ring = if ring {
+            Some(KBox::pin_init(SenseRing::new(), GFP_KERNEL)?)
+        } else {
+            None
+        };
         Arc::pin_init(
             pin_init!(Service {
                 aop,
                 dev_id,
                 tag,
                 pwrd_param,
-                ring: ring.then(SenseRing::new),
+                ring,
                 deferred_tx: AtomicPtr::new(ptr::null_mut()),
                 tx_started: AtomicBool::new(false),
                 rate: AtomicU32::new(48000),
@@ -1057,24 +1063,30 @@ where
 }
 
 const SENSE_FRAME_BYTES: usize = SENSE_CHANNELS as usize * 2;
-/// 2.5 ms periods (120 frames at 48 kHz), 32 of them: the same 80 ms ring, delivered in chunks
-/// small enough that a 512-frame front-end period completes within 2.5 ms of its last frame.
-/// Whole frames, so ring offsets on period edges stay on frames.
-const SENSE_RING_PERIOD_BYTES: usize = 120 * SENSE_FRAME_BYTES;
-const SENSE_RING_BYTES: usize = 32 * SENSE_RING_PERIOD_BYTES;
+/// 512-frame periods (~10.67 ms at 48 kHz, 93.75 Hz), 8 of them (4096 frames, ~85.33 ms, 96 KiB =
+/// 6 x 16 KiB pages): >4.2x fewer ADMAC interrupts than 2.5 ms (120-frame, 400 Hz) periods while
+/// matching PipeWire's 512-frame speaker quantum 1:1 and giving IRQ-driven 512-frame/3-period
+/// capture clients full-period headroom even on unaligned starts with tasklet jitter. `pcm_pointer`
+/// pulls newly DMA'd whole frames directly from the ring on demand, so followers observe ADMAC
+/// burst-granularity frame availability without waiting for the next ring IRQ. Whole frames, so
+/// ring offsets on period edges stay on frames.
+const SENSE_RING_PERIOD_BYTES: usize = 512 * SENSE_FRAME_BYTES;
+const SENSE_RING_BYTES: usize = 8 * SENSE_RING_PERIOD_BYTES;
 /// The sense rate (see the front-ends' `rate_min`/`rate_max`).
 const SENSE_RATE: u64 = 48000;
 const NSEC_PER_SEC: u64 = 1_000_000_000;
-/// The ring's and one ring period's length in time.
+/// The ring's length (floored) and one ring period's length (rounded up) in time, so the lap
+/// threshold `SENSE_RING_NS - SENSE_RING_PERIOD_NS` stays strictly conservative.
 const SENSE_RING_NS: u64 =
     (SENSE_RING_BYTES / SENSE_FRAME_BYTES) as u64 * NSEC_PER_SEC / SENSE_RATE;
 const SENSE_RING_PERIOD_NS: u64 =
-    (SENSE_RING_PERIOD_BYTES / SENSE_FRAME_BYTES) as u64 * NSEC_PER_SEC / SENSE_RATE;
-/// SNDRV_PCM_STATE_RUNNING and _XRUN (cast macros the bindings do not carry).
+    ((SENSE_RING_PERIOD_BYTES / SENSE_FRAME_BYTES) as u64 * NSEC_PER_SEC).div_ceil(SENSE_RATE);
+/// SNDRV_PCM_STATE_RUNNING, _XRUN and SNDRV_PCM_POS_XRUN (cast macros the bindings do not carry).
 const PCM_STATE_RUNNING: bindings::snd_pcm_state_t = 3;
 const PCM_STATE_XRUN: bindings::snd_pcm_state_t = 4;
+const PCM_POS_XRUN: bindings::snd_pcm_uframes_t = bindings::snd_pcm_uframes_t::MAX;
 
-/// The ring may have gone round once or more in `elapsed_ns` since the last callback: its
+/// The ring may have gone round once or more in `elapsed_ns` since the last advance: its
 /// position alone cannot tell a lap from no advance, or two laps from one. The DMA runs at the
 /// sense rate and its reported position lags it by less than a ring period, so a lap needs at
 /// least the ring's time less a period.
@@ -1082,55 +1094,196 @@ fn sense_ring_may_lap(elapsed_ns: i64) -> bool {
     elapsed_ns < 0 || elapsed_ns as u64 + SENSE_RING_PERIOD_NS >= SENSE_RING_NS
 }
 
+/// Converts a DMA residue into a whole-frame byte offset in `0..SENSE_RING_BYTES`, or `None` if
+/// the residue is out of range.
+fn sense_ring_offset(residue: usize) -> Option<usize> {
+    if residue > SENSE_RING_BYTES {
+        return None;
+    }
+    Some((SENSE_RING_BYTES - residue) % SENSE_RING_BYTES / SENSE_FRAME_BYTES * SENSE_FRAME_BYTES)
+}
+
+/// Bytes advanced in the circular sense ring from whole-frame offset `from` to `now`.
+fn sense_ring_delta(from: usize, now: usize) -> usize {
+    (now + SENSE_RING_BYTES - from) % SENSE_RING_BYTES
+}
+
+/// Frames the front-end has captured that its reader has not taken yet:
+/// `hw_ptr - appl_ptr` modulo `boundary`. `appl_ptr` is the reader's, so it
+/// can hold any value; `None` unless both pointers are positions below a
+/// non-zero `boundary`, and the caller stops the stream with an XRUN.
+fn sense_fe_unread(hw_ptr: usize, appl_ptr: usize, boundary: usize) -> Option<usize> {
+    if boundary == 0 || hw_ptr >= boundary || appl_ptr >= boundary {
+        return None;
+    }
+    if hw_ptr >= appl_ptr {
+        Some(hw_ptr - appl_ptr)
+    } else {
+        // Both below `boundary`: the difference fits, the sum is checked anyway.
+        hw_ptr.checked_add(boundary - appl_ptr)
+    }
+}
+
+/// Returns whether `incoming` frames fit strictly inside the capture front-end
+/// ring buffer of `buffer_frames` without overwriting unread frames
+/// (`unread_alsa`) or frames already copied since the last pointer sync
+/// (`pending`), and without advancing the modulo pointer back to the same
+/// position (an exact full-buffer advance is ambiguous to ALSA's pointer check).
+fn sense_ring_has_fe_space(
+    buffer_frames: usize,
+    unread_alsa: usize,
+    pending: usize,
+    incoming: usize,
+) -> bool {
+    unread_alsa
+        .checked_add(pending)
+        .and_then(|used| used.checked_add(incoming))
+        .is_some_and(|total| total < buffer_frames)
+}
+
+/// Whether a running front-end of `buffer_frames` takes `incoming` more frames:
+/// its pointers are valid positions and the frames fit. Otherwise the caller
+/// reports an XRUN.
+fn sense_fe_takes(
+    buffer_frames: usize,
+    hw_ptr: usize,
+    appl_ptr: usize,
+    boundary: usize,
+    pending: usize,
+    incoming: usize,
+) -> bool {
+    sense_fe_unread(hw_ptr, appl_ptr, boundary)
+        .is_some_and(|unread| sense_ring_has_fe_space(buffer_frames, unread, pending, incoming))
+}
+
+/// Returns the newly completed period index if `fe_pos` has crossed at least one
+/// `period_frames` boundary past `notified_period` AND at least `period_frames` have elapsed
+/// since ALSA's `hw_ptr_interrupt` (guarding against `SNDRV_PCM_IOCTL_RESET` while running when
+/// `buffer_size` is not a multiple of `period_frames`).
+fn sense_should_notify_period(
+    fe_pos: usize,
+    period_frames: usize,
+    notified_period: usize,
+    hw_ptr: usize,
+    hw_ptr_interrupt: usize,
+    boundary: usize,
+    pending: usize,
+) -> Option<usize> {
+    let period = period_frames.max(1);
+    let completed = fe_pos / period;
+    if completed <= notified_period {
+        return None;
+    }
+    let since_irq = sense_fe_unread(hw_ptr, hw_ptr_interrupt, boundary)
+        .and_then(|u| u.checked_add(pending))?;
+    (since_irq >= period).then_some(completed)
+}
+
+/// Result of querying the active sense DMA channel under `SenseRing::dma`.
+enum DmaQuery {
+    /// Channel is stopped or not yet started (`active == false`).
+    Inactive,
+    /// DMA reported an error or out-of-range residue.
+    Error,
+    /// Valid whole-frame byte offset and `CLOCK_MONOTONIC` timestamp.
+    Position(usize, i64),
+}
+
+/// Result of draining the sense ring into an attached front-end under its stream lock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainOutcome {
+    /// No XRUN and no period notification required.
+    Ok,
+    /// At least one front-end period has completed since the last notification.
+    Elapsed,
+    /// Ring lapped or front-end buffer overran: stop the stream with an XRUN.
+    Xrun,
+}
+
+/// DMA channel and ring-consumption state protected by `SenseRing::dma`.
+///
+/// Lock hierarchy (strict, never inverted):
+///   `substream->stream_lock` -> `SenseRing::dma` -> `adchan->lock`
+///   `Service::state` -> `SenseRing::dma` -> `adchan->lock`
+///
+/// `Service::state` and `substream->stream_lock` never nest. Every reader of `chan` and `cpu`
+/// checks `active` inside `SenseRing::dma` and finishes all accesses before releasing it, so
+/// clearing `active` under `SenseRing::dma` in `stop` guarantees zero use-after-free when
+/// `release` frees the DMA buffer and channel.
+struct SenseRingDma {
+    chan: *mut bindings::dma_chan,
+    cpu: *mut u8,
+    handle: bindings::dma_addr_t,
+    cookie: bindings::dma_cookie_t,
+    /// True while a cyclic transfer is active; cleared under `dma` before terminating the channel.
+    active: bool,
+    /// Ring offset (a whole frame) up to which frames have been consumed.
+    done: usize,
+    /// When `done` was last moved (or the ring started), CLOCK_MONOTONIC ns.
+    done_at: i64,
+}
+
+impl SenseRingDma {
+    const fn empty() -> Self {
+        Self {
+            chan: ptr::null_mut(),
+            cpu: ptr::null_mut(),
+            handle: 0,
+            cookie: 0,
+            active: false,
+            done: 0,
+            done_at: 0,
+        }
+    }
+}
+
+// SAFETY: `SenseRingDma` is accessed exclusively under `SpinLockIrq<SenseRingDma>`; the raw
+// kernel DMA channel and coherent buffer pointers remain valid until `release` frees them after
+// clearing `active` and synchronizing the channel.
+unsafe impl Send for SenseRingDma {}
+
 /// The driver-owned sense capture (base-ns ADMAC RX0): a cyclic ring armed before every `pwrd`,
 /// so ring offset 0 is slot 0 of a frame and every whole-frame offset is a frame start.
-///
-/// The ring fields change only with the channel stopped and synchronized (no callback runs);
-/// `start` publishes them before the channel starts.
+#[pin_data]
 struct SenseRing {
-    chan: AtomicPtr<bindings::dma_chan>,
-    cpu: AtomicPtr<u8>,
-    handle: AtomicU64,
-    cookie: AtomicI32,
-    /// Ring offset (a whole frame) up to which the callback has consumed the data.
-    done: AtomicUsize,
-    /// When `done` was last moved (or the ring started), CLOCK_MONOTONIC ns.
-    done_at: AtomicI64,
+    #[pin]
+    dma: SpinLockIrq<SenseRingDma>,
     /// The attached sense front-end, or null; cleared under that front-end's stream lock, which
-    /// the callback holds while it uses the front-end.
+    /// both `sense_ring_done` and `pcm_pointer` hold while they use the front-end.
     sub: AtomicPtr<bindings::snd_pcm_substream>,
     /// Frames delivered to the front-end since its start; changed under its stream lock.
     fe_pos: AtomicUsize,
+    /// Completed front-end period count last reported via
+    /// `snd_pcm_period_elapsed_under_stream_lock`; changed under its stream lock.
+    fe_notified_period: AtomicUsize,
     /// The front-end runs (its trigger sets this under the stream lock).
     fe_running: AtomicBool,
 }
 
 impl SenseRing {
-    fn new() -> Self {
-        Self {
-            chan: AtomicPtr::new(ptr::null_mut()),
-            cpu: AtomicPtr::new(ptr::null_mut()),
-            handle: AtomicU64::new(0),
-            cookie: AtomicI32::new(0),
-            done: AtomicUsize::new(0),
-            done_at: AtomicI64::new(0),
+    fn new() -> impl PinInit<Self> {
+        pin_init!(Self {
+            dma <- new_spinlock_irq!(SenseRingDma::empty()),
             sub: AtomicPtr::new(ptr::null_mut()),
             fe_pos: AtomicUsize::new(0),
+            fe_notified_period: AtomicUsize::new(0),
             fe_running: AtomicBool::new(false),
-        }
+        })
     }
 
     /// Requests the channel and the ring (once per power-up of the service) and starts the cyclic
     /// transfer. The caller holds the service lock with the fabric powered and the serializer
-    /// stopped.
+    /// stopped (`active` is false).
     fn start(&self, dev: &device::Device) -> Result<()> {
-        let mut chan = self.chan.load(Ordering::Acquire);
+        let (mut chan, mut handle) = {
+            let d = self.dma.lock();
+            (d.chan, d.handle)
+        };
         if chan.is_null() {
             // SAFETY: the device is live and the name NUL-terminated.
             chan = from_err_ptr(unsafe {
                 bindings::dma_request_chan(dev.as_raw(), c_str!("sense").as_char_ptr())
             })?;
-            let mut handle: bindings::dma_addr_t = 0;
             // SAFETY: the channel's device is the ADMAC behind AOP DART stream 8; it outlives the
             // ring, which `release` frees before the channel.
             let cpu = unsafe {
@@ -1147,11 +1300,11 @@ impl SenseRing {
                 unsafe { bindings::dma_release_channel(chan) };
                 return Err(ENOMEM);
             }
-            self.cpu.store(cpu.cast(), Ordering::Release);
-            self.handle.store(handle as u64, Ordering::Release);
-            self.chan.store(chan, Ordering::Release);
+            let mut d = self.dma.lock();
+            d.cpu = cpu.cast();
+            d.handle = handle;
+            d.chan = chan;
         }
-        let handle = self.handle.load(Ordering::Acquire) as bindings::dma_addr_t;
         let mut cfg = bindings::dma_slave_config::default();
         cfg.direction = bindings::dma_transfer_direction_DMA_DEV_TO_MEM;
         cfg.src_addr_width = bindings::dma_slave_buswidth_DMA_SLAVE_BUSWIDTH_2_BYTES;
@@ -1168,6 +1321,7 @@ impl SenseRing {
                 return Err(Error::from_errno(ret));
             }
             let prep = (*dma).device_prep_dma_cyclic.ok_or(ENOSYS)?;
+            let issue = (*dma).device_issue_pending.ok_or(ENOSYS)?;
             let desc = prep(
                 chan,
                 handle,
@@ -1181,28 +1335,37 @@ impl SenseRing {
             }
             (*desc).callback = Some(sense_ring_done);
             (*desc).callback_param = ptr::from_ref(self).cast_mut().cast();
-            self.done.store(0, Ordering::Release);
-            // SAFETY: no preconditions.
-            self.done_at.store(bindings::ktime_get(), Ordering::Release);
             let cookie = ((*desc).tx_submit.ok_or(EIO)?)(desc);
             if cookie < 0 {
                 return Err(Error::from_errno(cookie));
             }
-            self.cookie.store(cookie, Ordering::Release);
-            if let Some(f) = (*dma).device_issue_pending {
-                f(chan);
-            }
+            let mut d = self.dma.lock();
+            d.cookie = cookie;
+            d.done = 0;
+            // SAFETY: no preconditions.
+            d.done_at = bindings::ktime_get();
+            // `admac_issue_pending` only takes `adchan->lock` (non-sleeping), keeping the
+            // `SenseRing::dma -> adchan->lock` order and ensuring readers never observe
+            // `active == true` before the transfer is issued.
+            issue(chan);
+            d.active = true;
         }
         Ok(())
     }
 
     /// Stops the transfer and waits for its callback; a no-op without a channel.
     fn stop(&self) {
-        let chan = self.chan.load(Ordering::Acquire);
+        let chan = {
+            let mut d = self.dma.lock();
+            d.active = false;
+            d.chan
+        };
         if chan.is_null() {
             return;
         }
         // SAFETY: our live channel; terminate and synchronize are valid on an idle one.
+        // Clearing `active` under `self.dma` above guarantees no concurrent `pcm_pointer` or
+        // `sense_ring_done` still accesses `chan` or `cpu`.
         unsafe {
             let dma = (*chan).device;
             if let Some(f) = (*dma).device_terminate_all {
@@ -1217,18 +1380,24 @@ impl SenseRing {
     /// Stops, then frees the ring and the channel (with the fabric still powered).
     fn release(&self) {
         self.stop();
-        let chan = self.chan.swap(ptr::null_mut(), Ordering::AcqRel);
+        let (chan, cpu, handle) = {
+            let mut d = self.dma.lock();
+            let chan = mem::replace(&mut d.chan, ptr::null_mut());
+            let cpu = mem::replace(&mut d.cpu, ptr::null_mut());
+            let handle = mem::replace(&mut d.handle, 0);
+            (chan, cpu, handle)
+        };
         if chan.is_null() {
             return;
         }
-        // SAFETY: the transfer is stopped and synchronized; the ring was allocated on this
-        // channel's device in `start`.
+        // SAFETY: the transfer is stopped, `active` was cleared under `self.dma`, and callbacks
+        // are synchronized; the ring was allocated on this channel's device in `start`.
         unsafe {
             bindings::dma_free_attrs(
                 (*(*chan).device).dev,
                 SENSE_RING_BYTES,
-                self.cpu.swap(ptr::null_mut(), Ordering::AcqRel).cast(),
-                self.handle.load(Ordering::Acquire) as bindings::dma_addr_t,
+                cpu.cast(),
+                handle,
                 0,
             );
             bindings::dma_release_channel(chan);
@@ -1238,6 +1407,7 @@ impl SenseRing {
     fn attach(&self, substream: *mut bindings::snd_pcm_substream) {
         self.fe_running.store(false, Ordering::Relaxed);
         self.fe_pos.store(0, Ordering::Relaxed);
+        self.fe_notified_period.store(0, Ordering::Relaxed);
         self.sub.store(substream, Ordering::Release);
     }
 
@@ -1252,22 +1422,90 @@ impl SenseRing {
         unsafe {
             let flags = bindings::_snd_pcm_stream_lock_irqsave(substream);
             self.sub.store(ptr::null_mut(), Ordering::Release);
+            self.fe_running.store(false, Ordering::Relaxed);
             bindings::snd_pcm_stream_unlock_irqrestore(substream, flags);
         }
     }
 
-    /// Copies `bytes` (whole frames) from ring offset `from` into a running front-end's buffer.
+    /// Queries the current whole-frame DMA offset and timestamp while `d` is held.
+    fn query_dma_locked(d: &SenseRingDma) -> DmaQuery {
+        if !d.active || d.chan.is_null() {
+            return DmaQuery::Inactive;
+        }
+        let mut state = bindings::dma_tx_state {
+            last: 0,
+            used: 0,
+            residue: 0,
+            in_flight_bytes: 0,
+        };
+        // SAFETY: `d.active` is true under `self.dma`, so `d.chan` is live and active.
+        let status = unsafe {
+            match (*(*d.chan).device).device_tx_status {
+                Some(f) => f(d.chan, d.cookie, &mut state),
+                None => return DmaQuery::Error,
+            }
+        };
+        // SAFETY: no preconditions.
+        let now_ns = unsafe { bindings::ktime_get() };
+        if status == bindings::dma_status_DMA_ERROR {
+            return DmaQuery::Error;
+        }
+        let Some(now) = sense_ring_offset(state.residue as usize) else {
+            return DmaQuery::Error;
+        };
+        // The device wrote everything up to here before it reported the residue.
+        dma_mb(Read);
+        DmaQuery::Position(now, now_ns)
+    }
+
+    /// Snaps `done` and `done_at` to the current ADMAC write position when a front-end starts so
+    /// frames captured prior to `TRIGGER_START` are not delivered as a stale startup burst.
+    ///
+    /// Called under `substream->stream_lock`
+    /// (`substream->stream_lock -> SenseRing::dma -> adchan->lock`).
+    fn sync_head(&self) -> Result<()> {
+        let mut d = self.dma.lock();
+        match Self::query_dma_locked(&d) {
+            DmaQuery::Inactive => Ok(()),
+            DmaQuery::Error => Err(EIO),
+            DmaQuery::Position(now, now_ns) => {
+                d.done = now;
+                d.done_at = now_ns;
+                Ok(())
+            }
+        }
+    }
+
+    /// Advances `done` and `done_at` without an attached front-end, discarding unread ring frames
+    /// so `done_at` stays fresh across idle periods.
+    fn advance_discard(&self) {
+        let mut d = self.dma.lock();
+        let DmaQuery::Position(now, now_ns) = Self::query_dma_locked(&d) else {
+            return;
+        };
+        if sense_ring_may_lap(now_ns - d.done_at) || sense_ring_delta(d.done, now) > 0 {
+            d.done = now;
+            d.done_at = now_ns;
+        }
+    }
+
+    /// Drains newly DMA'd whole frames from the sense ring into `sub`'s capture buffer.
+    ///
+    /// Releases `SenseRing::dma` before returning so callers can safely invoke ALSA helpers
+    /// (`snd_pcm_period_elapsed_under_stream_lock`, which calls back into `pcm_pointer`) under
+    /// `sub`'s stream lock without recursion on `SenseRing::dma`.
     ///
     /// # Safety
     ///
-    /// `sub` must be a substream this ring had attached. The substream itself belongs to the PCM
-    /// and outlives the ring's use of it: the ring stops and synchronizes with this callback when
-    /// the service's last user goes, before the card can go.
-    unsafe fn deliver(&self, sub: *mut bindings::snd_pcm_substream, from: usize, bytes: usize) {
-        // SAFETY: by the caller's contract; the stream lock orders this with the trigger, the
-        // pointer callback and `detach`.
-        let flags = unsafe { bindings::_snd_pcm_stream_lock_irqsave(sub) };
-        // Still attached under the lock: the runtime lives until after the front-end's close.
+    /// The caller must hold `sub`'s stream lock, and `sub` must be a substream this ring had
+    /// attached (which outlives the ring's callbacks).
+    unsafe fn drain_under_stream_lock(
+        &self,
+        sub: *mut bindings::snd_pcm_substream,
+        notify_period: bool,
+    ) -> DrainOutcome {
+        // Still attached under the stream lock: the runtime lives until after
+        // the front-end's close.
         let rt = if self.sub.load(Ordering::Acquire) == sub {
             // SAFETY: as above.
             unsafe { (*sub).runtime }
@@ -1275,83 +1513,145 @@ impl SenseRing {
             ptr::null_mut()
         };
         // SAFETY: an attached front-end's runtime (see above).
-        if !rt.is_null()
+        let fe_active = !rt.is_null()
             && self.fe_running.load(Ordering::Relaxed)
             && unsafe { (*rt).state } == PCM_STATE_RUNNING
-            && unsafe { (*rt).frame_bits } as usize == SENSE_FRAME_BYTES * 8
-        {
-            // SAFETY: as above.
-            let (area, frames, period) = unsafe {
-                (
-                    (*rt).dma_area,
-                    (*rt).buffer_size as usize,
-                    (*rt).period_size as usize,
-                )
+            && unsafe { (*rt).frame_bits } as usize == SENSE_FRAME_BYTES * 8;
+
+        let mut d = self.dma.lock();
+        let (now, now_ns) = match Self::query_dma_locked(&d) {
+            DmaQuery::Inactive => return DrainOutcome::Ok,
+            DmaQuery::Error => {
+                return if fe_active {
+                    DrainOutcome::Xrun
+                } else {
+                    DrainOutcome::Ok
+                };
+            }
+            DmaQuery::Position(now, now_ns) => (now, now_ns),
+        };
+        let from = d.done;
+        let last_ns = d.done_at;
+        // An exact lap shows no advance, and a longer one only the remainder.
+        if sense_ring_may_lap(now_ns - last_ns) {
+            d.done = now;
+            d.done_at = now_ns;
+            return if fe_active {
+                DrainOutcome::Xrun
+            } else {
+                DrainOutcome::Ok
             };
-            let ring = self.cpu.load(Ordering::Acquire);
-            let mut pos = self.fe_pos.load(Ordering::Relaxed);
-            let first = pos;
-            let mut src = from;
-            let mut left = bytes / SENSE_FRAME_BYTES;
-            while left > 0 && frames > 0 {
-                let off = pos % frames;
-                let n = left
-                    .min(frames - off)
-                    .min((SENSE_RING_BYTES - src) / SENSE_FRAME_BYTES);
-                // SAFETY: `n` frames fit at `off` in the front-end buffer and at `src` in the
-                // ring; the DMA wrote them before the residue we read said so.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        ring.add(src),
-                        area.add(off * SENSE_FRAME_BYTES),
-                        n * SENSE_FRAME_BYTES,
+        }
+        let bytes = sense_ring_delta(from, now);
+        if bytes == 0 {
+            // Do not advance `done_at` on zero progress so polling cannot mask a stalled DMA.
+            drop(d);
+            if notify_period && fe_active {
+                // SAFETY: `fe_active` confirmed `rt` is live under the stream lock.
+                let (frames, period, hw_ptr, hw_ptr_irq, boundary) = unsafe {
+                    (
+                        (*rt).buffer_size as usize,
+                        (*rt).period_size as usize,
+                        (*(*rt).status).hw_ptr as usize,
+                        (*rt).hw_ptr_interrupt as usize,
+                        (*rt).boundary as usize,
                     )
                 };
-                pos += n;
-                left -= n;
-                src = (src + n * SENSE_FRAME_BYTES) % SENSE_RING_BYTES;
+                if frames > 0 {
+                    let pos = self.fe_pos.load(Ordering::Relaxed);
+                    let pending = (pos % frames + frames - hw_ptr % frames) % frames;
+                    let notified = self.fe_notified_period.load(Ordering::Relaxed);
+                    if let Some(completed) = sense_should_notify_period(
+                        pos, period, notified, hw_ptr, hw_ptr_irq, boundary, pending,
+                    ) {
+                        self.fe_notified_period.store(completed, Ordering::Relaxed);
+                        return DrainOutcome::Elapsed;
+                    }
+                }
             }
-            self.fe_pos.store(pos, Ordering::Relaxed);
-            // Once per completed period, as ALSA's interrupt accounting expects: it treats a call
-            // that advanced less than a period, some jiffies after the last one, as a missed
-            // buffer wrap (and the sense front-end's rate is 0 until a playback sets it, which
-            // makes that window two jiffies), so a period longer than one ring chunk overran.
-            if first / period.max(1) != pos / period.max(1) {
-                // SAFETY: a running, attached front-end, under its stream lock.
-                unsafe { bindings::snd_pcm_period_elapsed_under_stream_lock(sub) };
-            }
+            return DrainOutcome::Ok;
         }
-        // SAFETY: locked above.
-        unsafe { bindings::snd_pcm_stream_unlock_irqrestore(sub, flags) };
-    }
+        d.done = now;
+        d.done_at = now_ns;
+        if !fe_active || d.cpu.is_null() {
+            return DrainOutcome::Ok;
+        }
+        // SAFETY: `fe_active` confirmed `rt` is live and running under the stream lock; status
+        // and control pages are valid while running. The reader may map the control page and
+        // update `appl_ptr` concurrently: read it once with `read_volatile`.
+        let (area, frames, period, hw_ptr, hw_ptr_irq, appl_ptr, boundary) = unsafe {
+            (
+                (*rt).dma_area,
+                (*rt).buffer_size as usize,
+                (*rt).period_size as usize,
+                (*(*rt).status).hw_ptr as usize,
+                (*rt).hw_ptr_interrupt as usize,
+                ptr::addr_of!((*(*rt).control).appl_ptr).read_volatile() as usize,
+                (*rt).boundary as usize,
+            )
+        };
+        let incoming = bytes / SENSE_FRAME_BYTES;
+        if area.is_null() || frames == 0 || incoming == 0 {
+            return DrainOutcome::Ok;
+        }
+        let mut pos = self.fe_pos.load(Ordering::Relaxed);
+        let pending = (pos % frames + frames - hw_ptr % frames) % frames;
+        if !sense_fe_takes(frames, hw_ptr, appl_ptr, boundary, pending, incoming) {
+            return DrainOutcome::Xrun;
+        }
+        let mut src = from;
+        let mut left = incoming;
+        while left > 0 {
+            let off = pos % frames;
+            let n = left
+                .min(frames - off)
+                .min((SENSE_RING_BYTES - src) / SENSE_FRAME_BYTES);
+            // SAFETY: `n` frames fit at `off` in the front-end buffer and at `src` in the ring;
+            // `d.cpu` stays live while `self.dma` is held; post-copy lap validation below rejects
+            // the batch if DMA could have reached `from` before the copy finished.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    d.cpu.add(src),
+                    area.add(off * SENSE_FRAME_BYTES),
+                    n * SENSE_FRAME_BYTES,
+                )
+            };
+            pos += n;
+            left -= n;
+            src = (src + n * SENSE_FRAME_BYTES) % SENSE_RING_BYTES;
+        }
+        fence(Ordering::SeqCst);
+        // SAFETY: no preconditions.
+        if sense_ring_may_lap(unsafe { bindings::ktime_get() } - last_ns) {
+            return DrainOutcome::Xrun;
+        }
+        self.fe_pos.store(pos, Ordering::Relaxed);
+        drop(d);
 
-    /// The ring may have lapped since the last callback: the frames since then are lost or
-    /// overwritten, and delivering what the position shows would shift the sense against the
-    /// playback without a sign. Stop a running front-end with an XRUN instead.
-    ///
-    /// # Safety
-    ///
-    /// As for [`SenseRing::deliver`].
-    unsafe fn lost(&self, sub: *mut bindings::snd_pcm_substream) {
-        // SAFETY: as in `deliver`.
-        let flags = unsafe { bindings::_snd_pcm_stream_lock_irqsave(sub) };
-        if self.sub.load(Ordering::Acquire) == sub && self.fe_running.load(Ordering::Relaxed) {
-            // SAFETY: an attached front-end, under its stream lock; its runtime lives until
-            // after its close.
-            let rt = unsafe { (*sub).runtime };
-            // SAFETY: as above.
-            if !rt.is_null() && unsafe { (*rt).state } == PCM_STATE_RUNNING {
-                // SAFETY: a running front-end, under its stream lock.
-                unsafe { bindings::snd_pcm_stop(sub, PCM_STATE_XRUN) };
+        // Notify ALSA once per completed front-end period (even if an earlier `pcm_pointer` call
+        // already copied the frames that crossed the period boundary).
+        if notify_period {
+            let new_pending = pending + incoming;
+            let notified = self.fe_notified_period.load(Ordering::Relaxed);
+            if let Some(completed) = sense_should_notify_period(
+                pos,
+                period,
+                notified,
+                hw_ptr,
+                hw_ptr_irq,
+                boundary,
+                new_pending,
+            ) {
+                self.fe_notified_period.store(completed, Ordering::Relaxed);
+                return DrainOutcome::Elapsed;
             }
         }
-        // SAFETY: locked above.
-        unsafe { bindings::snd_pcm_stream_unlock_irqrestore(sub, flags) };
+        DrainOutcome::Ok
     }
 }
 
-/// The ring's period callback (the ADMAC tasklet): hands the whole frames written since the last
-/// call to a running sense front-end, or drops them.
+/// The ring's period callback (the ADMAC tasklet): drains whole frames written since the last
+/// advance to a running sense front-end, or discards them.
 ///
 /// # Safety
 ///
@@ -1360,52 +1660,32 @@ impl SenseRing {
 unsafe extern "C" fn sense_ring_done(param: *mut c_void) {
     // SAFETY: by the function's contract.
     let ring = unsafe { &*param.cast::<SenseRing>() };
-    let chan = ring.chan.load(Ordering::Acquire);
-    if chan.is_null() {
-        return;
-    }
-    let mut state = bindings::dma_tx_state {
-        last: 0,
-        used: 0,
-        residue: 0,
-        in_flight_bytes: 0,
-    };
-    // SAFETY: our live channel and cookie.
-    let status = unsafe {
-        match (*(*chan).device).device_tx_status {
-            Some(f) => f(chan, ring.cookie.load(Ordering::Acquire), &mut state),
-            None => return,
-        }
-    };
-    // SAFETY: no preconditions.
-    let now_ns = unsafe { bindings::ktime_get() };
-    let residue = state.residue as usize;
-    if status == bindings::dma_status_DMA_ERROR || residue > SENSE_RING_BYTES {
-        return;
-    }
-    // The device wrote everything up to here before it reported the residue.
-    fence(Ordering::SeqCst);
-    let now =
-        (SENSE_RING_BYTES - residue) % SENSE_RING_BYTES / SENSE_FRAME_BYTES * SENSE_FRAME_BYTES;
-    let from = ring.done.swap(now, Ordering::AcqRel);
-    let last_ns = ring.done_at.swap(now_ns, Ordering::AcqRel);
     let sub = ring.sub.load(Ordering::Acquire);
-    // An exact lap shows no advance, and a longer one only the remainder.
-    if sense_ring_may_lap(now_ns - last_ns) {
-        if !sub.is_null() {
-            // SAFETY: a substream the ring had attached (`lost` re-checks under its lock).
-            unsafe { ring.lost(sub) };
+    if sub.is_null() {
+        ring.advance_discard();
+        return;
+    }
+    // Acquire `sub`'s stream lock BEFORE `SenseRing::dma` to match `pcm_pointer` and `pcm_trigger`.
+    // SAFETY: `sub` is a substream this ring had attached, which belongs to the PCM and outlives
+    // the ring's callbacks.
+    let flags = unsafe { bindings::_snd_pcm_stream_lock_irqsave(sub) };
+    // SAFETY: `sub`'s stream lock is held above.
+    let outcome = unsafe { ring.drain_under_stream_lock(sub, true) };
+    match outcome {
+        DrainOutcome::Xrun => {
+            // SAFETY: `DrainOutcome::Xrun` is only returned when `sub` is attached and running
+            // under its stream lock.
+            unsafe { bindings::snd_pcm_stop(sub, PCM_STATE_XRUN) };
         }
-        return;
+        DrainOutcome::Elapsed => {
+            // SAFETY: `DrainOutcome::Elapsed` is only returned when `sub` is attached and running
+            // under its stream lock, and `SenseRing::dma` has already been released.
+            unsafe { bindings::snd_pcm_period_elapsed_under_stream_lock(sub) };
+        }
+        DrainOutcome::Ok => {}
     }
-    let bytes = (now + SENSE_RING_BYTES - from) % SENSE_RING_BYTES;
-    if bytes == 0 {
-        return;
-    }
-    if !sub.is_null() {
-        // SAFETY: a substream the ring had attached (`deliver` re-checks under its lock).
-        unsafe { ring.deliver(sub, from, bytes) };
-    }
+    // SAFETY: locked above.
+    unsafe { bindings::snd_pcm_stream_unlock_irqrestore(sub, flags) };
 }
 
 // ---- the ASoC component ----
@@ -1645,10 +1925,27 @@ unsafe fn sense_ring<'a>(
     if !stream.ring {
         return None;
     }
-    ctx.service(stream.svc).ring.as_ref()
+    ctx.service(stream.svc).ring.as_deref()
 }
 
-/// The sense front-end's buffer: plain memory the ring callback copies whole frames into.
+/// Hardware constraints for the sense capture front-end: `period_bytes_min` matches
+/// `SENSE_RING_PERIOD_BYTES` (512 frames) and `periods_min = 3` (`buffer_size >= 1536` frames).
+/// Because the sense ring runs asynchronously relative to `TRIGGER_START`, an unaligned start can
+/// accumulate up to `period - 1` frames before IRQ #1 and then receive `>= 512` frames on IRQ #2
+/// (including live ADMAC residue past the period boundary); three periods preserve a full ring
+/// period (`>= 512` frames, `>= 10.67 ms`) of usable headroom under strict `< buffer_size` above
+/// that worst-case pre-wakeup occupancy.
+fn sense_hw() -> bindings::snd_pcm_hardware {
+    let mut hw = dmaengine_hw();
+    hw.info |= bindings::SNDRV_PCM_INFO_BLOCK_TRANSFER;
+    hw.formats = SENSE_FORMATS;
+    hw.period_bytes_min = SENSE_RING_PERIOD_BYTES;
+    hw.periods_min = 3;
+    hw.periods_max = (PCM_BUFFER_MAX / SENSE_RING_PERIOD_BYTES) as u32;
+    hw
+}
+
+/// The sense front-end's buffer: plain memory the ring copies whole frames into.
 fn sense_open(substream: *mut bindings::snd_pcm_substream) -> i32 {
     // SAFETY: a live substream in its open.
     unsafe {
@@ -1664,10 +1961,7 @@ fn sense_open(substream: *mut bindings::snd_pcm_substream) -> i32 {
                 return ret;
             }
         }
-        let mut hw = dmaengine_hw();
-        hw.info |= bindings::SNDRV_PCM_INFO_BLOCK_TRANSFER | bindings::SNDRV_PCM_INFO_BATCH;
-        hw.formats = SENSE_FORMATS;
-        (*(*substream).runtime).hw = hw;
+        (*(*substream).runtime).hw = sense_hw();
     }
     0
 }
@@ -1947,11 +2241,18 @@ unsafe extern "C" fn pcm_trigger(
     if let Some(ring) = unsafe { sense_ring(component, substream) } {
         match cmd as u32 {
             bindings::SNDRV_PCM_TRIGGER_START => {
+                if let Err(e) = ring.sync_head() {
+                    return e.to_errno();
+                }
                 ring.fe_pos.store(0, Ordering::Relaxed);
+                ring.fe_notified_period.store(0, Ordering::Relaxed);
                 ring.fe_running.store(true, Ordering::Relaxed);
             }
             bindings::SNDRV_PCM_TRIGGER_RESUME | bindings::SNDRV_PCM_TRIGGER_PAUSE_RELEASE => {
-                ring.fe_running.store(true, Ordering::Relaxed)
+                if let Err(e) = ring.sync_head() {
+                    return e.to_errno();
+                }
+                ring.fe_running.store(true, Ordering::Relaxed);
             }
             bindings::SNDRV_PCM_TRIGGER_STOP
             | bindings::SNDRV_PCM_TRIGGER_SUSPEND
@@ -2062,6 +2363,15 @@ unsafe extern "C" fn pcm_pointer(
     }
     // SAFETY: as above; ALSA calls this under the stream lock with a live runtime.
     if let Some(ring) = unsafe { sense_ring(component, substream) } {
+        if ring.fe_running.load(Ordering::Relaxed)
+            && matches!(
+                // SAFETY: ALSA holds `substream`'s stream lock here.
+                unsafe { ring.drain_under_stream_lock(substream, false) },
+                DrainOutcome::Xrun
+            )
+        {
+            return PCM_POS_XRUN;
+        }
         // SAFETY: as above.
         let frames = unsafe { (*(*substream).runtime).buffer_size } as usize;
         return (ring.fe_pos.load(Ordering::Relaxed) % frames.max(1))
@@ -2602,9 +2912,300 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_is_80_ms_of_2_5_ms_periods() {
-        assert_eq!(SENSE_RING_NS, 80_000_000);
-        assert_eq!(SENSE_RING_PERIOD_NS, 2_500_000);
+    fn the_ring_is_8_periods_of_512_frames() {
+        assert_eq!(SENSE_RING_PERIOD_BYTES, 512 * SENSE_FRAME_BYTES);
+        assert_eq!(SENSE_RING_BYTES, 8 * SENSE_RING_PERIOD_BYTES);
+        assert_eq!(SENSE_RING_BYTES % 16384, 0);
+        assert_eq!(SENSE_RING_NS, 85_333_333);
+        assert_eq!(SENSE_RING_PERIOD_NS, 10_666_667);
+    }
+
+    #[test]
+    fn sense_hw_guarantees_ring_period_headroom() {
+        let hw = sense_hw();
+        assert_eq!(hw.formats, SENSE_FORMATS);
+        assert_eq!(hw.period_bytes_min, SENSE_RING_PERIOD_BYTES);
+        assert!(hw.period_bytes_min <= hw.period_bytes_max);
+        assert_eq!(hw.periods_min, 3);
+        assert!(hw.periods_min <= hw.periods_max);
+        assert!(hw.periods_max as usize * hw.period_bytes_min <= hw.buffer_bytes_max);
+        assert_ne!(hw.info & bindings::SNDRV_PCM_INFO_BLOCK_TRANSFER, 0);
+        assert_eq!(hw.info & bindings::SNDRV_PCM_INFO_BATCH, 0);
+
+        let min_period_frames = hw.period_bytes_min / SENSE_FRAME_BYTES;
+        let min_buffer_frames = min_period_frames * hw.periods_min as usize;
+        assert_eq!(min_period_frames, 512);
+        assert_eq!(min_buffer_frames, 1536);
+        let boundary = 1usize << 20;
+
+        // With `periods_min = 2` (1024 frames), an unaligned start with minimal tasklet latency on
+        // IRQ #2 hits `pending + incoming >= 1024` before the reader is ever woken:
+        // - start_offset = 1: IRQ #1 copies 511 (no notify), IRQ #2 at 1025 copies 513 -> 1024.
+        // - start_offset = 4: IRQ #1 copies 508 (no notify), IRQ #2 at 1028 copies 516 -> 1024.
+        assert!(!sense_fe_takes(1024, 0, 0, boundary, 511, 513));
+        assert!(!sense_fe_takes(1024, 0, 0, boundary, 508, 516));
+
+        // With `periods_min = 3` (1536 frames), both cases — and up to `period - 1` pre-wakeup
+        // frames plus a full 512-frame period and >10 ms of jitter — fit strictly inside the
+        // front-end buffer.
+        assert!(sense_fe_takes(min_buffer_frames, 0, 0, boundary, 511, 513));
+        assert!(sense_fe_takes(min_buffer_frames, 0, 0, boundary, 508, 516));
+        assert!(sense_fe_takes(
+            min_buffer_frames,
+            min_period_frames - 1,
+            0,
+            boundary,
+            0,
+            PERIOD_FRAMES as usize + 512,
+        ));
+    }
+
+    #[test]
+    fn blocking_reader_without_pointer_polling_never_xruns() {
+        let ring_period = PERIOD_FRAMES as usize;
+        let ring_frames = RING_FRAMES as usize;
+
+        // Historical 2-period configs XRUN before the first wakeup:
+        // - 2 x 256 (512 frames) fails on IRQ #1 even when boundary-aligned.
+        // - 2 x 512 (1024 frames) fails on IRQ #2 when starting 1 frame into a period and
+        //   sampling callback #1 at frame 512 (511 frames, no notify) and callback #2 at frame
+        //   1025 (513 frames, 511 + 513 == 1024), or starting 4 frames into a period and sampling
+        //   at frames 512 and 1028 (508 + 516 == 1024).
+        assert!(!sense_fe_takes(512, 0, 0, 512 * 16, 0, ring_period));
+        let j1_d1 = sense_ring_delta(SENSE_FRAME_BYTES, 512 * SENSE_FRAME_BYTES)
+            / SENSE_FRAME_BYTES;
+        let j1_d2 = sense_ring_delta(512 * SENSE_FRAME_BYTES, 1025 * SENSE_FRAME_BYTES)
+            / SENSE_FRAME_BYTES;
+        assert_eq!((j1_d1, j1_d2), (511, 513));
+        assert!(!sense_fe_takes(1024, 0, 0, 1024 * 16, j1_d1, j1_d2));
+        let d1 = sense_ring_delta(4 * SENSE_FRAME_BYTES, 512 * SENSE_FRAME_BYTES)
+            / SENSE_FRAME_BYTES;
+        let d2 = sense_ring_delta(512 * SENSE_FRAME_BYTES, 1028 * SENSE_FRAME_BYTES)
+            / SENSE_FRAME_BYTES;
+        assert_eq!((d1, d2), (508, 516));
+        assert!(!sense_fe_takes(1024, 0, 0, 1024 * 16, d1, d2));
+
+        let hw = sense_hw();
+        let min_period = hw.period_bytes_min / SENSE_FRAME_BYTES;
+        let min_buffer = min_period * hw.periods_min as usize;
+
+        // Non-boundary ADMAC residue jitter (in frames past each nominal 512-frame boundary).
+        // Callback #1 at 512 (+0) and callback #2 at 1028 (+4) explicitly hit the (512, 1028)
+        // unaligned-start sequence; later steps inject up to 128 frames (~2.67 ms) of tasklet
+        // latency so `incoming` genuinely exceeds `ring_period`.
+        let jitters = [0usize, 4, 0, 1, 32, 128, 16, 0];
+        // Extra frames observed by the immediate `pcm_pointer()` inside
+        // `snd_pcm_period_elapsed_under_stream_lock` and by userspace's wakeup `SYNC_PTR` before
+        // `appl_ptr` advances.
+        let ptr_extra = 4usize;
+        let wakeup_extra = 32usize;
+
+        // Simulate a blocking reader (`poll` + `snd_pcm_readi` with zero intervening
+        // `pcm_pointer` polling) across aligned and unaligned starts (`0, 1, 4, 200, 511`) at the
+        // minimum legal 3-period config (3 x 512 = 1536) and non-power-of-two 3-period configs
+        // (3 x 600 = 1800, 3 x 768 = 2304).
+        for (period, buffer) in [
+            (min_period, min_buffer),
+            (600usize, 1800usize),
+            (768usize, 2304usize),
+        ] {
+            // ALSA always sets `runtime->boundary` to a power-of-two multiple of `buffer_size`.
+            let boundary = buffer * 16;
+            for start_offset in [0usize, 1, 4, 200, ring_period - 1] {
+                let mut done = start_offset * SENSE_FRAME_BYTES;
+                let mut fe_pos = 0usize;
+                let mut notified = 0usize;
+                let mut hw_ptr = 0usize;
+                let mut hw_ptr_irq = 0usize;
+                let mut appl_ptr = 0usize;
+                let mut wakeups = 0usize;
+                let mut saw_gt_ring_period = false;
+
+                // 96 DMA callbacks (~49152 frames) wrap both the sense ring and `boundary`
+                // (up to 2304 * 16 = 36864 frames).
+                for cb in 1..=96usize {
+                    let jitter = jitters[(cb - 1) % jitters.len()];
+                    let now_frames = (cb * ring_period + jitter) % ring_frames;
+                    let now = now_frames * SENSE_FRAME_BYTES;
+                    let bytes = sense_ring_delta(done, now);
+                    done = now;
+                    let incoming = bytes / SENSE_FRAME_BYTES;
+                    assert!(incoming > 0);
+                    if incoming > ring_period {
+                        saw_gt_ring_period = true;
+                    }
+
+                    let pending = (fe_pos % buffer + buffer - hw_ptr % buffer) % buffer;
+                    assert!(sense_fe_takes(
+                        buffer, hw_ptr, appl_ptr, boundary, pending, incoming,
+                    ));
+                    fe_pos += incoming;
+                    let mut new_pending = pending + incoming;
+                    if let Some(completed) = sense_should_notify_period(
+                        fe_pos,
+                        period,
+                        notified,
+                        hw_ptr,
+                        hw_ptr_irq,
+                        boundary,
+                        new_pending,
+                    ) {
+                        notified = completed;
+                        // `snd_pcm_period_elapsed_under_stream_lock` immediately invokes
+                        // `pcm_pointer()`, which may drain extra frames that arrived during copy
+                        // before syncing `hw_ptr` and `hw_ptr_interrupt`.
+                        assert!(sense_fe_takes(
+                            buffer,
+                            hw_ptr,
+                            appl_ptr,
+                            boundary,
+                            new_pending,
+                            ptr_extra,
+                        ));
+                        done = (done + ptr_extra * SENSE_FRAME_BYTES) % SENSE_RING_BYTES;
+                        fe_pos += ptr_extra;
+                        new_pending += ptr_extra;
+
+                        hw_ptr = (hw_ptr + new_pending) % boundary;
+                        let mut irq_delta = (hw_ptr + boundary - hw_ptr_irq) % boundary;
+                        irq_delta -= irq_delta % period;
+                        hw_ptr_irq = (hw_ptr_irq + irq_delta) % boundary;
+
+                        // Userspace wakes up after scheduler latency and calls `SYNC_PTR` /
+                        // `pcm_pointer()` before advancing `appl_ptr`.
+                        assert!(sense_fe_takes(
+                            buffer,
+                            hw_ptr,
+                            appl_ptr,
+                            boundary,
+                            0,
+                            wakeup_extra,
+                        ));
+                        done = (done + wakeup_extra * SENSE_FRAME_BYTES) % SENSE_RING_BYTES;
+                        fe_pos += wakeup_extra;
+                        hw_ptr = (hw_ptr + wakeup_extra) % boundary;
+
+                        while sense_fe_unread(hw_ptr, appl_ptr, boundary).unwrap() >= period {
+                            appl_ptr = (appl_ptr + period) % boundary;
+                        }
+                        wakeups += 1;
+                    }
+                }
+                assert!(saw_gt_ring_period);
+                assert!(wakeups >= 40);
+            }
+        }
+    }
+
+    #[test]
+    fn ring_offset_and_wraparound_delta_stay_frame_aligned() {
+        assert_eq!(sense_ring_offset(SENSE_RING_BYTES), Some(0));
+        assert_eq!(sense_ring_offset(0), Some(0));
+        assert_eq!(sense_ring_offset(SENSE_RING_BYTES + 1), None);
+        // 16-byte ADMAC burst is < 1 frame (24 bytes), so it floors to 0; 32 bytes -> 1 frame.
+        assert_eq!(sense_ring_offset(SENSE_RING_BYTES - 16), Some(0));
+        assert_eq!(
+            sense_ring_offset(SENSE_RING_BYTES - 32),
+            Some(SENSE_FRAME_BYTES)
+        );
+        assert_eq!(
+            sense_ring_offset(SENSE_RING_BYTES - 48),
+            Some(2 * SENSE_FRAME_BYTES)
+        );
+
+        // Straight advance and wraparound across `SENSE_RING_BYTES`.
+        assert_eq!(sense_ring_delta(0, 0), 0);
+        assert_eq!(
+            sense_ring_delta(0, SENSE_RING_PERIOD_BYTES),
+            SENSE_RING_PERIOD_BYTES
+        );
+        let near_end = SENSE_RING_BYTES - 90 * SENSE_FRAME_BYTES;
+        let past_start = 100 * SENSE_FRAME_BYTES;
+        assert_eq!(
+            sense_ring_delta(near_end, past_start),
+            190 * SENSE_FRAME_BYTES
+        );
+        assert_eq!(sense_ring_delta(near_end, 0), 90 * SENSE_FRAME_BYTES);
+    }
+
+    #[test]
+    fn fe_buffer_overrun_and_boundary_wrap_are_caught() {
+        let boundary = 1usize << 20;
+        assert_eq!(sense_fe_unread(512, 0, boundary), Some(512));
+        assert_eq!(sense_fe_unread(128, boundary - 256, boundary), Some(384));
+        assert_eq!(sense_fe_unread(0, 0, 0), None);
+        assert_eq!(sense_fe_unread(boundary, 0, boundary), None);
+        assert_eq!(sense_fe_unread(0, boundary, boundary), None);
+
+        // Exact full-buffer advance wraps `pos % frames` back to `hw_ptr % frames`: must XRUN.
+        assert!(!sense_ring_has_fe_space(512, 0, 0, 512));
+        assert!(sense_ring_has_fe_space(513, 0, 0, 512));
+        assert!(!sense_ring_has_fe_space(513, 1, 0, 512));
+        assert!(!sense_ring_has_fe_space(513, 0, 1, 512));
+        assert!(!sense_ring_has_fe_space(2048, usize::MAX, 0, 1));
+
+        // An aligned 1024-frame buffer fits a single 512-frame IRQ (while `sense_hw()` requires
+        // `periods_min = 3`, i.e. 1536 frames, for unaligned starts with tasklet jitter).
+        assert!(sense_fe_takes(1024, 0, 0, boundary, 0, 512));
+        // PipeWire 512-frame quantum on a 2048-frame buffer fits cleanly; a stalled reader XRUNs.
+        assert!(sense_fe_takes(2048, 512, 512, boundary, 480, 32));
+        assert!(!sense_fe_takes(2048, 1024, 0, boundary, 512, 512));
+    }
+
+    #[test]
+    fn period_elapsed_tracks_pointer_pulls_and_reset_safely() {
+        let boundary = 1usize << 20;
+        // 512-frame ring IRQ wakes a 512-frame period immediately on IRQ 1.
+        assert_eq!(
+            sense_should_notify_period(512, 512, 0, 0, 0, boundary, 512),
+            Some(1)
+        );
+        // PipeWire's `pcm_pointer` pulled 512 frames ahead of the IRQ (`hw_ptr = 512`,
+        // `hw_ptr_irq = 0`, `pending = 0`): the IRQ notifies once and does not duplicate.
+        assert_eq!(
+            sense_should_notify_period(512, 512, 0, 512, 0, boundary, 0),
+            Some(1)
+        );
+        assert_eq!(
+            sense_should_notify_period(512, 512, 1, 512, 0, boundary, 0),
+            None
+        );
+        assert_eq!(
+            sense_should_notify_period(960, 512, 1, 512, 0, boundary, 448),
+            None
+        );
+        // Next crossing notifies period 2.
+        assert_eq!(
+            sense_should_notify_period(1024, 512, 1, 512, 512, boundary, 512),
+            Some(2)
+        );
+        // `SNDRV_PCM_IOCTL_RESET` while running with non-divisible `buffer_size = 1500,
+        // period = 512` resets `hw_ptr = hw_ptr_irq = 0` at `fe_pos = 1500`: 36 frames later
+        // (`fe_pos = 1536`) must NOT notify early; notification waits until 512 frames elapse.
+        assert_eq!(
+            sense_should_notify_period(1536, 512, 2, 0, 0, boundary, 36),
+            None
+        );
+        assert_eq!(
+            sense_should_notify_period(2012, 512, 2, 0, 0, boundary, 512),
+            Some(3)
+        );
+        // Boundary wrap when `period` does not divide `boundary` (`buffer_size = 1600`,
+        // `boundary = 25600`, `25600 % 512 = 0` vs `buffer_size = 1560`, `boundary = 24960`,
+        // `24960 % 512 = 384`): `hw_ptr` wrapped to 128 past `hw_ptr_irq = 24576` (`48 * 512`),
+        // giving `since_irq = (24960 - 24576) + 128 = 512 >= 512`.
+        let non_div_boundary = 1560 * 16;
+        assert_eq!(non_div_boundary % 512, 384);
+        assert_eq!(
+            sense_should_notify_period(25088, 512, 48, 128, 24576, non_div_boundary, 0),
+            Some(49)
+        );
+        // Smaller front-end period (e.g. 192 frames) crossing multiple periods in one 512-frame
+        // IRQ.
+        assert_eq!(
+            sense_should_notify_period(512, 192, 0, 0, 0, boundary, 512),
+            Some(2)
+        );
     }
 
     #[test]
