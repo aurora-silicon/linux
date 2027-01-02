@@ -609,6 +609,97 @@ static void t6050_aop_test_wake_handshake_race(struct kunit *test)
 	}
 }
 
+static u64 t6050_aop_last_sent;
+
+static int t6050_aop_record_send_stub(struct t6050_aop *aop, u8 ep, u64 message)
+{
+	t6050_aop_last_sent = message;
+	return 0;
+}
+
+/*
+ * A resume from disk that finds the CPU halted forgets the session: no endpoint is open and none
+ * has a ring, and the next firmware's first GETBUF gets a buffer of its own size.
+ */
+static void t6050_aop_test_forgotten_session(struct kunit *test)
+{
+	struct t6050_aop *aop = t6050_aop_test_alloc(test);
+	struct t6050_aop_ring *r = &aop->ring[0];
+	const u64 getbuf = FIELD_PREP(AFK_TYPE, AFK_GETBUF);
+
+	aop->dev->coherent_dma_mask = DMA_BIT_MASK(42);
+	kunit_activate_static_stub(test, t6050_aop2_send_msg, t6050_aop_record_send_stub);
+
+	t6050_aop_recv(aop, AOP_EP_FIRST, getbuf | FIELD_PREP(AFK_GETBUF_SIZE, 0x40));
+	KUNIT_ASSERT_NOT_NULL(test, r->buf);
+	KUNIT_EXPECT_EQ(test, r->size, 0x40 << AFK_BLOCK_SHIFT);
+	t6050_aop_recv(aop, AOP_EP_FIRST, FIELD_PREP(AFK_TYPE, AFK_INIT_TX));
+	t6050_aop_recv(aop, AOP_EP_FIRST, FIELD_PREP(AFK_TYPE, AFK_INIT_RX));
+	t6050_aop_recv(aop, AOP_EP_FIRST, FIELD_PREP(AFK_TYPE, AFK_START_ACK));
+	KUNIT_EXPECT_EQ(test, aop->opened, BIT(0));
+	r->seq = 7;
+	r->closed = true;
+	aop->asleep = true;
+
+	t6050_aop_forget_session(aop);
+	KUNIT_EXPECT_NULL(test, r->buf);
+	KUNIT_EXPECT_FALSE(test, r->tx_ready || r->rx_ready || r->closed);
+	KUNIT_EXPECT_EQ(test, r->seq, 0);
+	KUNIT_EXPECT_EQ(test, aop->opened, 0UL);
+	KUNIT_EXPECT_EQ(test, aop->seen, 0UL);
+	KUNIT_EXPECT_FALSE(test, aop->asleep);
+
+	/* More than the old buffer held. */
+	t6050_aop_last_sent = 0;
+	t6050_aop_recv(aop, AOP_EP_FIRST, getbuf | FIELD_PREP(AFK_GETBUF_SIZE, 0x80));
+	KUNIT_ASSERT_NOT_NULL(test, r->buf);
+	KUNIT_EXPECT_EQ(test, r->size, 0x80 << AFK_BLOCK_SHIFT);
+	KUNIT_EXPECT_EQ(test, t6050_aop_last_sent,
+			FIELD_PREP(AFK_TYPE, AFK_GETBUF_ACK) |
+			FIELD_PREP(AFK_GETBUF_IOVA, r->iova));
+	t6050_aop_forget_session(aop);
+}
+
+/* A CPU that runs after a resume from disk is another kernel's: nothing is sent to it again. */
+static void t6050_aop_test_restore_running_cpu(struct kunit *test)
+{
+	struct t6050_aop *aop = t6050_aop_test_alloc(test);
+	u32 *regs = kunit_kzalloc(test, AOP_CPU_CONTROL + sizeof(*regs), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	regs[AOP_CPU_CONTROL / sizeof(*regs)] = AOP_CPU_CONTROL_RUN;
+	aop->asc = (void __iomem *)regs;
+	aop->opened = BIT(0);
+	aop->idle_ret = -ETIMEDOUT;
+	dev_set_drvdata(aop->dev, aop);
+
+	/* There is no RTKit here: a message to the firmware would not get past it. */
+	KUNIT_EXPECT_EQ(test, t6050_aop_restore(aop->dev), 0);
+	KUNIT_EXPECT_TRUE(test, aop->lost);
+	KUNIT_EXPECT_EQ(test, t6050_aop_sleep_stop(aop), 0);
+	KUNIT_EXPECT_EQ(test, aop->idle_ret, 0);
+	KUNIT_EXPECT_FALSE(test, aop->asleep);
+	aop->asleep = true;
+	KUNIT_EXPECT_EQ(test, t6050_aop_thaw(aop->dev), 0);
+	aop->registered = true;
+	KUNIT_EXPECT_EQ(test, t6050_aop_resume(aop->dev), 0);
+	KUNIT_EXPECT_EQ(test, regs[AOP_CPU_CONTROL / sizeof(*regs)], (u32)AOP_CPU_CONTROL_RUN);
+	dev_set_drvdata(aop->dev, NULL);
+}
+
+/* The freeze for an image of this kernel's own leaves the firmware running. */
+static void t6050_aop_test_freeze_for_own_image(struct kunit *test)
+{
+	struct t6050_aop *aop = t6050_aop_test_alloc(test);
+
+	aop->idle_ret = -ETIMEDOUT;
+	dev_set_drvdata(aop->dev, aop);
+	KUNIT_EXPECT_EQ(test, t6050_aop_freeze(aop->dev), 0);
+	KUNIT_EXPECT_FALSE(test, aop->asleep);
+	KUNIT_EXPECT_EQ(test, t6050_aop_thaw(aop->dev), 0);
+	dev_set_drvdata(aop->dev, NULL);
+}
+
 static struct kunit_case t6050_aop_test_cases[] = {
 	KUNIT_CASE(t6050_aop_test_first_getbuf_allocates),
 	KUNIT_CASE(t6050_aop_test_empty_getbuf_refused),
@@ -625,6 +716,9 @@ static struct kunit_case t6050_aop_test_cases[] = {
 	KUNIT_CASE(t6050_aop_test_ring_reinit_no_torn_view),
 	KUNIT_CASE(t6050_aop_test_wake_code_wrap),
 	KUNIT_CASE(t6050_aop_test_wake_handshake_race),
+	KUNIT_CASE(t6050_aop_test_forgotten_session),
+	KUNIT_CASE(t6050_aop_test_restore_running_cpu),
+	KUNIT_CASE(t6050_aop_test_freeze_for_own_image),
 	{}
 };
 

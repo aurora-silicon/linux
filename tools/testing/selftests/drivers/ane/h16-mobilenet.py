@@ -18,6 +18,7 @@ import ctypes
 import fcntl
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import statistics
@@ -44,6 +45,8 @@ def top1(surface):
         total = 0.0
         for h in range(7):
             total += sum(struct.unpack_from("<7e", surface, c * PLANE + h * ROW))
+        if not math.isfinite(total):
+            raise ValueError(f"nonfinite or unwritten output in class {c}")
         if best_mean is None or total > best_mean:
             best, best_mean = c, total
     return best
@@ -71,11 +74,21 @@ def main():
     parser.add_argument("--timing-runs", type=int, default=20,
                         help="extra EXECUTEs of image 0 for host latency")
     args = parser.parse_args()
+    if args.images < 1 or args.timing_runs < 0:
+        print("FAIL: need positive images and nonnegative timing runs")
+        return KSFT_FAIL
 
     run = load_module("ane_run", "ane-run.py")
     hwx = (args.package / "linked/program-0.hwx").read_bytes()
     refs = args.package / "refs"
-    want_top1 = json.loads((refs / "top1.json").read_text())["top1"][:args.images]
+    expected = json.loads((refs / "top1.json").read_text())["top1"]
+    if not isinstance(expected, list) or len(expected) < args.images:
+        print("FAIL: insufficient top-1 references")
+        return KSFT_FAIL
+    want_top1 = expected[:args.images]
+    if any(type(t) is not int or not 0 <= t < CLASSES for t in want_top1):
+        print("FAIL: invalid top-1 reference")
+        return KSFT_FAIL
     try:
         built, ids, bar_refs, tasks = load_module("h16_sections", "h16-sections.py").build(hwx)
     except ValueError as e:
@@ -123,7 +136,12 @@ def main():
         print("FAIL: MobileNet must have one input and one output surface")
         return KSFT_FAIL
     in_size, out_size = sizes
+    if in_size == 0 or out_size < CLASSES * PLANE or out_size % 2:
+        print("FAIL: invalid MobileNet surface sizes")
+        os.close(fd)
+        return KSFT_FAIL
     buffers = [ctypes.create_string_buffer(in_size), ctypes.create_string_buffer(out_size)]
+    poison = bytes([POISON]) * out_size
     exec_table = b"".join(run.BUFFER.pack(ctypes.addressof(b), len(b)) for b in buffers)
     exec_buf = ctypes.create_string_buffer(exec_table, len(exec_table))
 
@@ -135,34 +153,43 @@ def main():
         ctypes.memset(buffers[1], POISON, out_size)
         start = time.perf_counter()
         fcntl.ioctl(fd, run.IOCTL_H16_EXEC, run.EXEC.pack(ctypes.addressof(exec_buf), count, 0))
-        return time.perf_counter() - start
+        elapsed = time.perf_counter() - start
+        if buffers[1].raw == poison:
+            raise ValueError("output untouched")
+        return elapsed
 
     result, matched = KSFT_PASS, 0
     for image in range(args.images):
         try:
+            reference = (refs / f"output_{image:02d}.bin").read_bytes()
+            if len(reference) != out_size:
+                raise ValueError("reference surface length mismatch")
+            top1(reference)  # Reject nonfinite CPU logits before submitting any work for this image.
             seconds = execute(image)
+            got = buffers[1].raw
+            t = top1(got)
+            exact, total, worst = compare(got, reference)
         except (OSError, ValueError) as e:
             print(f"img{image}: FAIL: {e}")
             result = KSFT_FAIL
             break
-        got = buffers[1].raw
-        if got == bytes([POISON]) * out_size:
-            print(f"img{image}: FAIL: output untouched")
-            result = KSFT_FAIL
-            break
-        t = top1(got)
-        exact, total, worst = compare(got, (refs / f"output_{image:02d}.bin").read_bytes())
         ok = t == want_top1[image]
         matched += ok
         print(f"img{image}: ANE top1={t} ref={want_top1[image]} {'OK' if ok else 'DIFF'}; "
               f"{exact}/{total} logits equal the CPU chain, max |diff| {worst:.4g}; "
               f"{seconds * 1e3:.3f} ms")
+        if not ok:
+            result = KSFT_FAIL
+            break
     if result == KSFT_PASS:
         times = []
         for _ in range(args.timing_runs):
             try:
-                times.append(execute(0))
-            except OSError as e:
+                elapsed = execute(0)
+                if top1(buffers[1].raw) != want_top1[0]:
+                    raise ValueError("incorrect top-1 on timing run")
+                times.append(elapsed)
+            except (OSError, ValueError) as e:
                 print(f"timing: FAIL: {e}")
                 result = KSFT_FAIL
                 break

@@ -98,6 +98,13 @@
 			label = "pmp-venc0-sys";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_venc0_sys>;
+			/*
+			 * soc-device 22 (VENC0_SYS): ACK flag clear, DVFS slot 0x21b,
+			 * VENC0-SOC-VMAX main level 2, VENC0-FAB-VMAX class 0x21 level 2.
+			 */
+			apple,no-ack;
+			apple,dvfs = <0x21b 2>;
+			apple,dvfs-request-levels = <0x21 2>;
 			status = "disabled";
 		};
 
@@ -108,6 +115,13 @@
 			label = "pmp-venc1-sys";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_venc1_sys>;
+			/*
+			 * soc-device 23 (VENC1_SYS): ACK flag clear, DVFS slot 0x21c,
+			 * VENC1-SOC-VMAX main level 2, VENC1-FAB-VMAX class 0x21 level 2.
+			 */
+			apple,no-ack;
+			apple,dvfs = <0x21c 2>;
+			apple,dvfs-request-levels = <0x21 2>;
 			status = "disabled";
 		};
 
@@ -118,6 +132,12 @@
 			label = "pmp-avd-sys";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_avd_sys>;
+			/*
+			 * soc-device 24 (AVD_SYS): ACK flag clear, DVFS slot 0x21d,
+			 * AVD-SOC-VMAX main level 2.
+			 */
+			apple,no-ack;
+			apple,dvfs = <0x21d 2>;
 		};
 
 		pmp_report_msr0: report@18 {
@@ -127,6 +147,12 @@
 			label = "pmp-msr0";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_msr0>;
+			/*
+			 * soc-device 25 (MSR0): ACK flag clear, DVFS slot 0x21e,
+			 * MSR0-SOC-VMAX main level 2.
+			 */
+			apple,no-ack;
+			apple,dvfs = <0x21e 2>;
 			status = "disabled";
 		};
 
@@ -137,6 +163,12 @@
 			label = "pmp-msr1";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_msr1>;
+			/*
+			 * soc-device 26 (MSR1): ACK flag clear, DVFS slot 0x21f,
+			 * MSR1-SOC-VMAX main level 2.
+			 */
+			apple,no-ack;
+			apple,dvfs = <0x21f 2>;
 			status = "disabled";
 		};
 
@@ -163,6 +195,12 @@
 			label = "pmp-scodec";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_scodec>;
+			/*
+			 * soc-device 28 (SCODEC): ACK flag clear, DVFS slot 0x221,
+			 * SCODEC-SOC-VMAX main level 2.
+			 */
+			apple,no-ack;
+			apple,dvfs = <0x221 2>;
 			status = "disabled";
 		};
 
@@ -173,6 +211,12 @@
 			label = "pmp-prores";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_prores>;
+			/*
+			 * soc-device 29 (PRORES): ACK flag clear, DVFS slot 0x222,
+			 * PRORES-SOC-VMAX main level 2.
+			 */
+			apple,no-ack;
+			apple,dvfs = <0x222 2>;
 			status = "disabled";
 		};
 	};

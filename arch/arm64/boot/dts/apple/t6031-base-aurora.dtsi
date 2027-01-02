@@ -216,6 +216,18 @@
 		clock-output-names = "clk_200m";
 	};
 
+	/*
+	 * The USB controllers' suspend clock. The ADT does not give its rate.
+	 * On J516c, 13 of its periods per 16 kHz period (~200 kHz) gives the
+	 * expected USB3 link-setup timings instead of the 25 MHz reset scale.
+	 */
+	clk_usb_suspend: clock-usb-suspend {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <200000>;
+		clock-output-names = "clk_usb_suspend";
+	};
+
 	clk_dispext0: clock-dispext0 {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;

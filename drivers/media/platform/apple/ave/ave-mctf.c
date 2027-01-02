@@ -367,10 +367,10 @@ static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	 * as on 26.6.2 (9003.78.0).
 	 */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8140_26B123, 12, true),
-	/* M5 Pro (T6050, K114s), macOS 27.2 (26B8125): 26B123 layout, stream 12 */
+	/* M5 Pro/Max (T6050): 26B123 layout, stream 12 */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6050_26B8125, 12, true),
-	/* M5 Pro/Max (T6050), other 27.2+ builds: not yet tested on hardware */
-	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6050_26B123, 12, false),
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6050_26B123, 12, true),
+	/* T6050 26C5035 has not been tested on hardware. */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6050_26C5035, 12, false),
 	/*
 	 * M5 (T8142, J815), macOS 27.2 (26B123): runs on DART stream 0. With
@@ -687,7 +687,6 @@ int ave_mctf_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 	s->busy = true;
 	s->status = 0;
 	sess->progress = jiffies;
-	sess->last_sent = jiffies;
 	sess->busy++;
 	ave_usage_frame_begin(&ave->usage);
 	sess->frames++;

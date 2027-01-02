@@ -1,21 +1,31 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Sub-PMD shmem folio promotion for larger-than-native user granules.
+ * Sub-PMD shmem folio promotion for larger-than-native user granules, and
+ * anonymous 2 MiB block promotion for 4K user granules.
  */
 
 #include <linux/dax.h>
 #include <linux/highmem.h>
 #include <linux/khugepaged.h>
+#include <linux/memcontrol.h>
 #include <linux/mm.h>
 #include <linux/mm_inline.h>
+#include <linux/mm_subpage.h>
+#include <linux/mmu_notifier.h>
 #include <linux/pagemap.h>
+#include <linux/pgalloc.h>
 #include <linux/rmap.h>
+#include <linux/sched/mm.h>
 #include <linux/shmem_fs.h>
+#include <linux/slab.h>
 #include <linux/swap.h>
 #include <linux/xarray.h>
 
+#include <asm/tlbflush.h>
+
 #include "collapse.h"
 #include "internal.h"
+#include "user-subpage-internal.h"
 #include <trace/events/huge_memory.h>
 
 static int collapse_user_page_errno(enum scan_result result)
@@ -335,3 +345,308 @@ int collapse_file_user_page(struct mm_struct *mm, struct file *file, pgoff_t sta
 	lru_add_drain_all();
 	return collapse_user_page_errno(collapse_shmem_subpmd(mm, file, start, order));
 }
+
+#ifdef CONFIG_MM_SUBPAGE_PMD
+#define BLOCK_PTES	(SZ_2M / SZ_4K)
+#define BLOCK_PAGES	(SZ_2M / PAGE_SIZE)
+
+struct block_scan {
+	unsigned int none;
+	unsigned int young;
+};
+
+/* The limit is set in native PTEs of a native PMD. Keep its proportion. */
+static unsigned int block_max_ptes_none(struct collapse_control *cc)
+{
+	return cc->policy.pmd.max_ptes_none * BLOCK_PTES / HPAGE_PMD_NR;
+}
+
+/*
+ * May this PTE move into a block? If it maps memory, return its slot with a
+ * lookup reference in @slotp. Caller holds the PTE lock.
+ */
+static enum scan_result block_check_pte(struct vm_area_struct *vma, pte_t pte,
+					struct collapse_control *cc,
+					struct block_scan *scan,
+					struct mm_subpage **slotp)
+{
+	struct mm_subpage *slot;
+
+	*slotp = NULL;
+	if (pte_none(pte)) {
+		if (++scan->none > block_max_ptes_none(cc)) {
+			count_mthp_stat(get_order(SZ_2M), MTHP_STAT_COLLAPSE_EXCEED_NONE);
+			return SCAN_EXCEED_NONE_PTE;
+		}
+		return SCAN_SUCCEED;
+	}
+	/* Swap, migration and marker entries keep their table. */
+	if (!pte_present(pte))
+		return SCAN_PTE_NON_PRESENT;
+	if (pte_uffd(pte))
+		return SCAN_PTE_UFFD;
+	if (pte_special(pte))
+		return SCAN_PAGE_NULL;
+	slot = mm_subpage_get_from_phys(pte_phys_mm(vma->vm_mm, pte));
+	if (!slot)
+		return SCAN_PAGE_NULL;
+	if (cc->policy.anon_skip_lazyfree && mm_subpage_is_lazyfree(slot)) {
+		mm_subpage_put(slot);
+		return SCAN_PAGE_LAZYFREE;
+	}
+	/* One mapping, no pin and no other reference: nobody else can write it. */
+	if (!mm_subpage_can_zap(slot)) {
+		mm_subpage_put(slot);
+		return SCAN_PAGE_COUNT;
+	}
+	if (pte_young(pte))
+		scan->young++;
+	*slotp = slot;
+	return SCAN_SUCCEED;
+}
+
+static enum scan_result block_check_pmd(pmd_t pmd)
+{
+	if (pmd_none(pmd))
+		return SCAN_NO_PTE_TABLE;
+	if (!pmd_present(pmd))
+		return SCAN_NO_PTE_TABLE;
+	if (pmd_trans_huge(pmd))
+		return SCAN_PMD_MAPPED;
+	return pmd_bad(pmd) ? SCAN_NO_PTE_TABLE : SCAN_SUCCEED;
+}
+
+static bool block_vma_collapsible(struct vm_area_struct *vma, unsigned long addr)
+{
+	/* Subpage copies do not carry user tags. */
+	return subpage_pmd_suitable(vma, addr) && !(vma->vm_flags & VM_MTE);
+}
+
+/* Cheap check under mmap_lock for read. collapse_subpage_pmd() repeats it. */
+enum scan_result collapse_scan_subpage_pmd(struct vm_area_struct *vma,
+		unsigned long addr, struct collapse_control *cc)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	enum scan_result result;
+	struct block_scan scan = {};
+	struct mm_subpage *slot;
+	pte_t *start, *pte;
+	spinlock_t *ptl;
+	unsigned int i;
+	pmd_t *pmd;
+
+	mmap_assert_locked(mm);
+	cc->progress++;
+	if (!block_vma_collapsible(vma, addr))
+		return SCAN_VMA_CHECK;
+	pmd = mm_find_pmd(mm, addr);
+	if (!pmd)
+		return SCAN_NO_PTE_TABLE;
+	result = block_check_pmd(pmdp_get_lockless(pmd));
+	if (result != SCAN_SUCCEED)
+		return result;
+	start = pte_offset_map_lock(mm, pmd, addr, &ptl);
+	if (!start)
+		return SCAN_NO_PTE_TABLE;
+	cc->progress += BLOCK_PAGES;
+	for (i = 0, pte = start; i < BLOCK_PTES; i++, pte++) {
+		result = block_check_pte(vma, ptep_get(pte), cc, &scan, &slot);
+		if (result != SCAN_SUCCEED)
+			break;
+		if (slot)
+			mm_subpage_put(slot);
+	}
+	pte_unmap_unlock(start, ptl);
+	if (result != SCAN_SUCCEED)
+		return result;
+	if (scan.none == BLOCK_PTES)
+		return SCAN_NO_PTE_TABLE;
+	if (cc->policy.anon_require_referenced && !scan.young)
+		return SCAN_LACK_REFERENCED_PAGE;
+	return SCAN_SUCCEED;
+}
+
+static enum scan_result block_revalidate(struct mm_struct *mm, unsigned long addr,
+					 struct collapse_control *cc,
+					 struct vm_area_struct **vmap)
+{
+	struct vm_area_struct *vma;
+
+	if (collapse_test_exit_or_disable(mm))
+		return SCAN_ANY_PROCESS;
+	*vmap = vma = vma_lookup(mm, addr);
+	if (!vma)
+		return SCAN_VMA_NULL;
+	if (!thp_vma_allowable_order(vma, vma->vm_flags, cc->policy.tva_type,
+				     get_order(SZ_2M)) ||
+	    !block_vma_collapsible(vma, addr))
+		return SCAN_VMA_CHECK;
+	return vma_has_anon_rmap(vma) ? SCAN_SUCCEED : SCAN_PAGE_ANON;
+}
+
+/* khugepaged is a kernel thread. Charge the owner metadata to @mm's memcg. */
+static int block_alloc_owners(struct mm_struct *mm, struct folio *folio,
+			      struct mm_subpage_owner **owners)
+{
+	struct mem_cgroup *memcg = get_mem_cgroup_from_mm(mm);
+	struct mem_cgroup *old_memcg = set_active_memcg(memcg);
+	int ret = mm_subpage_alloc_large_owners(folio, mm_page_shift(mm),
+						GFP_KERNEL, owners);
+
+	set_active_memcg(old_memcg);
+	mem_cgroup_put(memcg);
+	return ret;
+}
+
+/*
+ * Replace a table of private anonymous 4K PTEs with one block, copying the
+ * contents. Called without locks. Every allocation happens before the locks.
+ *
+ * With mmap_lock and the VMA write locked and the anon_vma write locked, the
+ * detached table has no other user: faults, zaps and fork need one of the
+ * first two, rmap walkers the last, and GUP-fast never walks these tables.
+ * A slot with a single mapping and no other reference then has stable
+ * contents once the TLB flush has completed. Migration that already looked
+ * at a source folio waits in its rmap walk and then finds it unmapped here,
+ * exactly as if it had raced with a zap.
+ */
+enum scan_result collapse_subpage_pmd(struct mm_struct *mm, unsigned long addr,
+		struct collapse_control *cc)
+{
+	const unsigned int order = get_order(SZ_2M);
+	struct mm_subpage_owner **owners;
+	struct mmu_notifier_range range;
+	struct vm_area_struct *vma;
+	struct block_scan scan = {};
+	struct mm_subpage **slots;
+	pgtable_t table, old_table = NULL;
+	enum scan_result result;
+	struct folio *folio = NULL;
+	unsigned int i, nr = 0;
+	spinlock_t *pmd_ptl, *ptl;
+	pmd_t *pmd, old;
+	pte_t *start, entry;
+
+	slots = kmalloc_array(BLOCK_PTES, sizeof(*slots), GFP_KERNEL);
+	owners = kmalloc_array(BLOCK_PAGES, sizeof(*owners), GFP_KERNEL);
+	table = alloc_deposit_pte_table(mm);
+	result = SCAN_ALLOC_HUGE_PAGE_FAIL;
+	if (!slots || !owners || !table)
+		goto free;
+	result = alloc_charge_folio(&folio, mm, cc, order);
+	if (result != SCAN_SUCCEED)
+		goto free;
+	result = SCAN_ALLOC_HUGE_PAGE_FAIL;
+	if (folio_memcg_alloc_deferred(folio) || block_alloc_owners(mm, folio, owners))
+		goto free;
+
+	mmap_write_lock(mm);
+	result = block_revalidate(mm, addr, cc, &vma);
+	if (result != SCAN_SUCCEED)
+		goto unlock_mmap;
+	vma_start_write(vma);
+	pmd = mm_find_pmd(mm, addr);
+	result = pmd ? block_check_pmd(pmdp_get_lockless(pmd)) : SCAN_NO_PTE_TABLE;
+	if (result != SCAN_SUCCEED)
+		goto unlock_mmap;
+
+	anon_vma_lock_write(vma->anon_vma);
+	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, addr, addr + SZ_2M);
+	mmu_notifier_invalidate_range_start(&range);
+	/* Never let a block and the PTEs it replaces be in the TLB together. */
+	pmd_ptl = pmd_lock(mm, pmd);
+	old = pmdp_get(pmd);
+	pmd_clear(pmd);
+	flush_tlb_range(vma, addr, addr + SZ_2M);
+	spin_unlock(pmd_ptl);
+	mmu_notifier_invalidate_range_end(&range);
+
+	start = pte_offset_map_lock(mm, &old, addr, &ptl);
+	if (WARN_ON_ONCE(!start)) {
+		result = SCAN_NO_PTE_TABLE;
+		goto restore;
+	}
+	for (; nr < BLOCK_PTES; nr++) {
+		result = block_check_pte(vma, ptep_get(start + nr), cc, &scan, &slots[nr]);
+		if (result != SCAN_SUCCEED)
+			break;
+	}
+	pte_unmap_unlock(start, ptl);
+	if (result != SCAN_SUCCEED)
+		goto restore;
+
+	for (i = 0; i < BLOCK_PTES; i++) {
+		struct page *page = folio_page(folio, i * SZ_4K / PAGE_SIZE);
+		unsigned int offset = offset_in_page(i * SZ_4K);
+
+		if (!slots[i]) {
+			clear_user_subpage(page, offset);
+		} else if (copy_user_subpage(page, offset, mm_subpage_page(slots[i]),
+					     mm_subpage_offset(slots[i]))) {
+			result = SCAN_COPY_MC;
+			goto restore;
+		}
+	}
+	/* Its barrier orders the copy before the block becomes visible. */
+	__folio_mark_uptodate(folio);
+
+	/* Nothing below can fail. Retire the old mappings but not their slots. */
+	old_table = pmd_pgtable(old);
+	start = pte_offset_map_lock(mm, &old, addr, &ptl);
+	clear_full_ptes(mm, addr, start, BLOCK_PTES, 0);
+	for (i = 0; i < BLOCK_PTES; i++)
+		if (slots[i])
+			mm_subpage_remove_anon_rmap(slots[i], vma);
+	pte_unmap_unlock(start, ptl);
+
+	mm_subpage_add_new_anon_rmap_large(folio, owners, BLOCK_PAGES, vma, addr);
+	add_mm_counter(mm, MM_ANONPAGES, scan.none);
+	entry = phys_pte_mm(mm, PFN_PHYS(folio_pfn(folio)), vma->vm_page_prot);
+	entry = pte_mkwrite(pte_mkdirty(pte_sw_mkyoung(entry)), vma);
+	/* Also makes copied instructions coherent for an executable mapping. */
+	set_ptes(mm, addr, table, entry, BLOCK_PTES);
+	mm_subpage_deposit(owners[0], table);
+	/* Publish the complete fragment before the block, as a fault does. */
+	smp_wmb();
+	pmd_ptl = pmd_lock(mm, pmd);
+	VM_WARN_ON_ONCE(!pmd_none(*pmd));
+	set_pmd(pmd, pmd_mkhuge(pte_pmd(entry)));
+	folio_add_lru_vma(folio, vma);
+	spin_unlock(pmd_ptl);
+	anon_vma_unlock_write(vma->anon_vma);
+	mmap_write_unlock(mm);
+
+	/* The table count is unchanged: the deposited table replaces this one. */
+	pte_free_defer(mm, old_table);
+	table = NULL;
+	folio = NULL;
+	goto put_slots;
+
+restore:
+	pmd_ptl = pmd_lock(mm, pmd);
+	pmd_populate(mm, pmd, pmd_pgtable(old));
+	spin_unlock(pmd_ptl);
+	anon_vma_unlock_write(vma->anon_vma);
+unlock_mmap:
+	mmap_write_unlock(mm);
+	mm_subpage_free_large_owners(folio, owners, BLOCK_PAGES);
+put_slots:
+	for (i = 0; i < nr; i++) {
+		if (!slots[i])
+			continue;
+		mm_subpage_put(slots[i]);
+		/* On success also drop the reference its PTE held. */
+		if (old_table)
+			mm_subpage_put(slots[i]);
+	}
+free:
+	if (folio)
+		folio_put(folio);
+	if (table)
+		pte_free(mm, table);
+	kfree(owners);
+	kfree(slots);
+	trace_mm_collapse_huge_page(mm, result == SCAN_SUCCEED, result, order);
+	return result;
+}
+#endif /* CONFIG_MM_SUBPAGE_PMD */

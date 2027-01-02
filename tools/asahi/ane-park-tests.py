@@ -43,13 +43,19 @@ struct ane_h16_device {
 };
 
 static u32 control, after;
-static unsigned int puts_seen, writes;
+static unsigned int puts_seen, writes, stops;
+static void ane_h16_stop_firmware(struct ane_h16_device *h)
+{
+	assert(h->engine_on && h->sys_on && !puts_seen && !writes);
+	stops++;
+}
 static void pm_runtime_put_sync(int dev) { (void)dev; puts_seen++; }
 static void barrier(void *ctx) { (void)ctx; }
 static void usleep_range(int a, int b) { (void)a; (void)b; control = after; }
 static void write32(void *ctx, int window, u32 reg, u32 value)
 {
 	assert(!ctx && window == ANE_H16_ENGINE && reg == 42 && !value);
+	assert(stops == 1);
 	writes++;
 }
 static u32 read32(void *ctx, int window, u32 reg)
@@ -72,9 +78,9 @@ static void run(bool warm, u32 readback, u32 settled, int expected)
 
 	control = readback;
 	after = settled;
-	puts_seen = writes = 0;
+	puts_seen = writes = stops = 0;
 	assert(ane_h16_power_down(&h) == expected);
-	assert(writes == !warm);
+	assert(stops == !warm && writes == !warm);
 	assert(puts_seen == (expected ? 0 : 8));
 	assert(h.engine_on == !!expected && h.sys_on == !!expected);
 }

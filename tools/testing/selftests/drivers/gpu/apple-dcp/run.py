@@ -105,6 +105,7 @@ def main():
         ('m4', 'm4-panel-adaptation', m4.adaptation, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('m4', 'm4-backlight-defer', m4.backlight_defer, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('m4', 'm4-backlight-cadence', m4.backlight_cadence, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
+        ('m4', 'm4-backlight-worker', m4.backlight_worker, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('m4', 'm4-no-swap-seq', m4.no_swap_seq, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-power-gate', m4.gate, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-ext-wake', m4.ext_wake, ((),), ('-Wno-unused-function',)),

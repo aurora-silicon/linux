@@ -20,6 +20,7 @@
 #include "t6000-aurora.dtsi"
 #include "t600x-j314-j316.dtsi"
 #include "t600x-j314-j316-aurora.dtsi"
+#include "t600x-pcie-power.dtsi"
 #include "t6000-hwmon-rails.dtsi"
 
 / {

@@ -152,6 +152,10 @@
 		 * loader leaves ATC0-3_USB on; with USB_AON they hold the
 		 * controllers' reset and the USB2 PHY setup it did, which Linux
 		 * cannot redo yet, so they stay on.
+		 *
+		 * The DisplayPort lanes' states of the USB-C ports are off at boot.
+		 * The firmware of a display processor runs through suspend-to-idle
+		 * and keeps driving its link, so they have to stay on with it.
 		 */
 		pmgr_atc: power-management@308290000 {
 			compatible = "apple,t8152-pmgr", "apple,t8103-pmgr",
@@ -168,6 +172,7 @@
 				#reset-cells = <0>;
 				label = "atc0_common_dp_0";
 				apple,no-auto-pm;
+				apple,sleep-wakeup-path;
 			};
 
 			ps_atc0_common_dp_1: power-controller@20 {
@@ -178,6 +183,7 @@
 				#reset-cells = <0>;
 				label = "atc0_common_dp_1";
 				apple,no-auto-pm;
+				apple,sleep-wakeup-path;
 			};
 
 			ps_atc1_common_dp_0: power-controller@40 {
@@ -188,6 +194,7 @@
 				#reset-cells = <0>;
 				label = "atc1_common_dp_0";
 				apple,no-auto-pm;
+				apple,sleep-wakeup-path;
 			};
 
 			ps_atc1_common_dp_1: power-controller@60 {
@@ -198,6 +205,7 @@
 				#reset-cells = <0>;
 				label = "atc1_common_dp_1";
 				apple,no-auto-pm;
+				apple,sleep-wakeup-path;
 			};
 
 			ps_atc2_common_dp_0: power-controller@80 {
@@ -228,6 +236,7 @@
 				#reset-cells = <0>;
 				label = "atc3_common_dp_0";
 				apple,no-auto-pm;
+				apple,sleep-wakeup-path;
 			};
 
 			ps_atc3_common_dp_1: power-controller@e0 {
@@ -238,6 +247,7 @@
 				#reset-cells = <0>;
 				label = "atc3_common_dp_1";
 				apple,no-auto-pm;
+				apple,sleep-wakeup-path;
 			};
 
 			/*
