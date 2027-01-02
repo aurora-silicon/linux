@@ -2245,6 +2245,7 @@ static void centauri_late_reply_test(struct kunit *test)
 
 #include "centauri_stats_test.h"
 #include "centauri_proto_test.h"
+#include "centauri_ring_test.h"
 #include "centauri_tx_test.h"
 
 static struct kunit_case centauri_wifi_cases[] = {
@@ -2254,6 +2255,9 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_proto_channel_test),
 	KUNIT_CASE(centauri_proto_rsn_test),
 	KUNIT_CASE(centauri_proto_tlv_test),
+	KUNIT_CASE(centauri_ring_data_rx_frame_test),
+	KUNIT_CASE(centauri_ring_index_ack_test),
+	KUNIT_CASE(centauri_ring_post_receive_test),
 	KUNIT_CASE(centauri_tx_fair_rx_policy_test),
 	KUNIT_CASE(centauri_late_reply_test),
 	KUNIT_CASE(centauri_station_stats_len_test),

@@ -960,6 +960,7 @@ static void data_tx_fair_backoff_and_skb_test(struct kunit *test)
 
 #include "../centauri_stats_test.h"
 #include "../centauri_proto_test.h"
+#include "../centauri_ring_test.h"
 #include "../centauri_tx_test.h"
 
 /* The fields of one TX report record, as firmware 92.4.10 sends them. */
@@ -1090,6 +1091,9 @@ static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(centauri_proto_channel_test),
 	KUNIT_CASE(centauri_proto_rsn_test),
 	KUNIT_CASE(centauri_proto_tlv_test),
+	KUNIT_CASE(centauri_ring_data_rx_frame_test),
+	KUNIT_CASE(centauri_ring_index_ack_test),
+	KUNIT_CASE(centauri_ring_post_receive_test),
 	KUNIT_CASE(centauri_tx_fair_rx_policy_test),
 	KUNIT_CASE(data_tx_fair_backoff_and_skb_test),
 	KUNIT_CASE(centauri_t6050_late_reply_test),
