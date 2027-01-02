@@ -13,6 +13,11 @@ FUNCTIONS = (
     'apple_dart_dcp_arena_claim',
     '__apple_dart_dcp_dispext_scanout_alloc',
     '__apple_dart_dcp_dispext_scanout_map_peer',
+    'apple_dart_dcp_reserved_root',
+    '__apple_dart_dcp_dispext_scanout_reserve',
+    '__apple_dart_dcp_dispext_scanout_unreserve',
+    '__apple_dart_dcp_dispext_scanout_populate',
+    '__apple_dart_dcp_dispext_scanout_map_peer_reserved',
     '__apple_dart_dcp_dispext_window_claim',
     'apple_dart_dcp_window_root',
     '__apple_dart_dcp_dispext_window_map',
@@ -87,6 +92,31 @@ def apply_mutation(bodies, mutation):
         new = 'if (peer_pio->sid != 16 || !peer_pio->dart->dispext)'
         assert old in fn
         mutated['__apple_dart_dcp_dispext_scanout_map_peer'] = fn.replace(old, new, 1)
+    elif mutation == 'reserve-no-claim':
+        fn = mutated['__apple_dart_dcp_dispext_scanout_reserve']
+        old = 'root = apple_dart_dcp_arena_claim(dcp, slices, false);'
+        new = 'root = apple_dart_dcp_arena_find(dcp, slices);'
+        assert old in fn
+        mutated['__apple_dart_dcp_dispext_scanout_reserve'] = fn.replace(old, new, 1)
+    elif mutation == 'populate-clears-reserved-on-oom':
+        fn = mutated['__apple_dart_dcp_dispext_scanout_populate']
+        old = (
+            '\tspin_lock_irqsave(&dcp->lock, flags);\n'
+            '\troot = apple_dart_dcp_reserved_root(dcp, dva, &reserved);\n'
+            '\tspin_unlock_irqrestore(&dcp->lock, flags);'
+        )
+        new = (
+            '\tspin_lock_irqsave(&dcp->lock, flags);\n'
+            '\troot = apple_dart_dcp_reserved_root(dcp, dva, &reserved);\n'
+            '\tif (root >= 0 && reserved == slices) {\n'
+            '\t\tfor (unsigned int s = 0; s < slices; s++)\n'
+            '\t\t\tclear_bit(root + s, dcp->reserved);\n'
+            '\t\tdcp->reserved_slices[root] = 0;\n'
+            '\t}\n'
+            '\tspin_unlock_irqrestore(&dcp->lock, flags);'
+        )
+        assert old in fn
+        mutated['__apple_dart_dcp_dispext_scanout_populate'] = fn.replace(old, new, 1)
     else:
         raise ValueError(f'unknown mutation {mutation}')
     return mutated
@@ -210,6 +240,8 @@ struct apple_dart_dcp {
 	unsigned long arena[DCP_DART_ENTRIES / 64];
 	unsigned long window[DCP_DART_ENTRIES / 64];
 	u8 window_slices[DCP_DART_ENTRIES];
+	unsigned long reserved[DCP_DART_ENTRIES / 64];
+	u8 reserved_slices[DCP_DART_ENTRIES];
 };
 
 static bool test_bit(unsigned int bit, const unsigned long *map)
@@ -220,6 +252,11 @@ static bool test_bit(unsigned int bit, const unsigned long *map)
 static void set_bit(unsigned int bit, unsigned long *map)
 {
 	map[bit / 64] |= 1UL << (bit % 64);
+}
+
+static void clear_bit(unsigned int bit, unsigned long *map)
+{
+	map[bit / 64] &= ~(1UL << (bit % 64));
 }
 
 static void mutex_lock(int *m) { assert(!*m); *m = 1; }
@@ -789,6 +826,137 @@ static void test_peer_scanout_map(void)
 	puts("PASS peer SID0 scanout mapping shares pages cleanly across distinct display DARTs");
 }
 
+static void test_reserve_populate_unreserve_and_peer(void)
+{
+	static const unsigned int src_slots[] = { 2, 3, 6 };
+	static const unsigned int peer_slots[] = { 8, 9, 12 };
+	const size_t size_4k = 3840ULL * 2160 * 4;
+	const size_t size_5k2k = 5120ULL * 2160 * 4;
+	const unsigned int pages_5k2k = size_5k2k / PAGE_SIZE;
+	struct apple_dart src_dart, peer_dart;
+	struct apple_dart_dcp src_dcp, peer_dcp, peer_pio;
+	struct apple_dart_domain src_dom = {}, peer_dom = {};
+	struct device src_dev = { .dom = &src_dom };
+	struct device peer_dev = { .dom = &peer_dom };
+	struct device same_dart_dev = { .dom = &src_dom };
+	u64 dva1 = 0, dva2 = 0, win_dva = 0, peer_dva1 = 0, peer_dva2 = 0;
+	void *cpu;
+
+	setup_dcp(&src_dart, &src_dcp, src_slots, sizeof(src_slots) / sizeof(src_slots[0]));
+	src_dom.dcp = &pio_dcp;
+
+	/* Reserve a 1-slice copy slot (4K) without allocating pages or L2 tables. */
+	assert(__apple_dart_dcp_dispext_scanout_reserve(&src_dev, size_4k, &dva1) == 0);
+	assert(dva1 == DCP_DART_ALIAS + 2ULL * DCP_DART_SLICE);
+	assert(live_pages == 0 && live_remaps == 0 && live_descriptors == 0);
+	assert(src_dcp.allocated == 0 && src_dcp.table[2] == NULL);
+	assert(test_bit(2, src_dcp.reserved) && test_bit(2, src_dcp.claimed));
+
+	/* Windows cannot steal the reserved slice: a 1-slice window gets slot 3. */
+	assert(__apple_dart_dcp_dispext_window_claim(&src_dev, DCP_DART_SLICE, &win_dva) == 0);
+	assert(win_dva == DCP_DART_ALIAS + 3ULL * DCP_DART_SLICE);
+
+	/* Unreserving the unused 1-slice slot releases it cleanly; invalid DVAs fail. */
+	assert(__apple_dart_dcp_dispext_scanout_unreserve(&src_dev, win_dva) == -EINVAL);
+	assert(__apple_dart_dcp_dispext_scanout_unreserve(&src_dev, dva1) == 0);
+	assert(!test_bit(2, src_dcp.reserved) && !test_bit(2, src_dcp.claimed));
+	assert(__apple_dart_dcp_dispext_scanout_unreserve(&src_dev, dva1) == -EINVAL);
+
+	/* Fresh arena: reserve a 2-slice slot (5K) and verify window cannot take slots 2..3. */
+	setup_dcp(&src_dart, &src_dcp, src_slots, sizeof(src_slots) / sizeof(src_slots[0]));
+	src_dom.dcp = &pio_dcp;
+	assert(__apple_dart_dcp_dispext_scanout_reserve(&src_dev, size_5k2k, &dva2) == 0);
+	assert(dva2 == DCP_DART_ALIAS + 2ULL * DCP_DART_SLICE);
+	assert(live_pages == 0 && src_dcp.allocated == 0);
+	assert(__apple_dart_dcp_dispext_window_claim(&src_dev, DCP_DART_SLICE, &win_dva) == 0);
+	assert(win_dva == DCP_DART_ALIAS + 6ULL * DCP_DART_SLICE);
+	assert(__apple_dart_dcp_dispext_window_claim(&src_dev, DCP_DART_SLICE, &win_dva) == -ENOSPC);
+
+	/* Mismatched slice count fails without touching reservation. */
+	cpu = __apple_dart_dcp_dispext_scanout_populate(&src_dev, dva2, size_4k);
+	assert(PTR_ERR(cpu) == -EINVAL);
+	assert(test_bit(2, src_dcp.reserved) && test_bit(3, src_dcp.reserved));
+
+	/* -ENOMEM during page allocation or remap keeps reservation intact for retry. */
+	fail_alloc_page_at = 3;
+	cpu = __apple_dart_dcp_dispext_scanout_populate(&src_dev, dva2, size_5k2k);
+	assert(PTR_ERR(cpu) == -ENOMEM);
+	fail_alloc_page_at = -1;
+	assert(live_pages == 0 && live_remaps == 0 && live_descriptors == 0);
+	assert(src_dcp.allocated == 0 && !src_dart.retired);
+	assert(test_bit(2, src_dcp.reserved) && test_bit(3, src_dcp.reserved));
+
+	fail_remap = true;
+	cpu = __apple_dart_dcp_dispext_scanout_populate(&src_dev, dva2, size_5k2k);
+	assert(PTR_ERR(cpu) == -ENOMEM);
+	fail_remap = false;
+	assert(live_pages == 0 && live_remaps == 0 && live_descriptors == 0);
+	assert(src_dcp.allocated == 0 && !src_dart.retired);
+	assert(test_bit(2, src_dcp.reserved) && test_bit(3, src_dcp.reserved));
+
+	/* Retry populate succeeds in-place at the reserved DVA. */
+	cpu = __apple_dart_dcp_dispext_scanout_populate(&src_dev, dva2, size_5k2k);
+	assert(!IS_ERR(cpu));
+	assert(live_pages == pages_5k2k && live_remaps == 1 && live_descriptors == 1);
+	assert(src_dcp.allocated == size_5k2k && !src_dart.retired);
+	assert(!test_bit(2, src_dcp.reserved) && !test_bit(3, src_dcp.reserved));
+	assert(test_bit(2, src_dcp.claimed) && test_bit(3, src_dcp.claimed));
+
+	/* Once populated, neither unreserve nor second populate is allowed. */
+	assert(__apple_dart_dcp_dispext_scanout_unreserve(&src_dev, dva2) == -EINVAL);
+	assert(PTR_ERR(__apple_dart_dcp_dispext_scanout_populate(&src_dev, dva2, size_5k2k)) == -EINVAL);
+
+	/* Peer DART: reserve 1-slice then upgrade to 2-slice and map primary pages with 0 extra RAM. */
+	memset(&peer_dart, 0, sizeof(peer_dart));
+	memset(&peer_dcp, 0, sizeof(peer_dcp));
+	memset(&peer_pio, 0, sizeof(peer_pio));
+	peer_dart.dispext = true;
+	peer_dcp.dart = &peer_dart;
+	peer_dcp.sid = 0;
+	INIT_LIST_HEAD(&peer_dcp.allocations);
+	peer_pio.dart = &peer_dart;
+	peer_pio.sid = 16;
+	peer_dart.frontend[0] = &peer_dcp;
+	peer_dart.frontend[1] = &peer_pio;
+	peer_dom.dcp = &peer_pio;
+	for (size_t i = 0; i < sizeof(peer_slots) / sizeof(peer_slots[0]); i++)
+		set_bit(peer_slots[i], peer_dcp.arena);
+
+	assert(__apple_dart_dcp_dispext_scanout_reserve(&peer_dev, size_4k, &peer_dva1) == 0);
+	assert(peer_dva1 == DCP_DART_ALIAS + 8ULL * DCP_DART_SLICE);
+	assert(peer_dcp.allocated == 0 && live_pages == pages_5k2k);
+
+	/* Wrong slice count (1-slice peer slot for 2-slice primary) fails cleanly. */
+	assert(__apple_dart_dcp_dispext_scanout_map_peer_reserved(&src_dev, dva2, &peer_dev,
+								  peer_dva1) == -EINVAL);
+	assert(__apple_dart_dcp_dispext_scanout_map_peer_reserved(&src_dev, dva2, &same_dart_dev,
+								  peer_dva1) == -ENODEV);
+	assert(__apple_dart_dcp_dispext_scanout_map_peer_reserved(&src_dev, dva2 + DCP_DART_SLICE,
+								  &peer_dev, peer_dva1) == -ENOENT);
+
+	/* Unreserve 1-slice peer slot, reserve 2-slice peer slot, map primary pages. */
+	assert(__apple_dart_dcp_dispext_scanout_unreserve(&peer_dev, peer_dva1) == 0);
+	assert(__apple_dart_dcp_dispext_scanout_reserve(&peer_dev, size_5k2k, &peer_dva2) == 0);
+	assert(peer_dva2 == DCP_DART_ALIAS + 8ULL * DCP_DART_SLICE);
+	assert(__apple_dart_dcp_dispext_scanout_map_peer_reserved(&src_dev, dva2, &peer_dev,
+								  peer_dva2) == 0);
+	assert(live_pages == pages_5k2k);
+	assert(peer_dcp.allocated == size_5k2k);
+	assert(!test_bit(8, peer_dcp.reserved) && !test_bit(9, peer_dcp.reserved));
+	assert(__apple_dart_dcp_dispext_scanout_unreserve(&peer_dev, peer_dva2) == -EINVAL);
+	for (unsigned int i = 0; i < pages_5k2k; i++) {
+		u64 s_phys = apple_dart_dcp_translate(&src_dcp, dva2 + (u64)i * PAGE_SIZE);
+		u64 p_phys = apple_dart_dcp_translate(&peer_dcp, peer_dva2 + (u64)i * PAGE_SIZE);
+
+		assert(s_phys != 0 && s_phys == p_phys);
+	}
+	assert(!src_dart.retired && !peer_dart.retired);
+
+	free_dcp_tables(&peer_dcp);
+	free_dcp_tables(&src_dcp);
+	puts("PASS deferred dispext SID0 reserve/unreserve/populate and peer reserved mapping");
+}
+
 int main(void)
 {
 	test_one_and_two_slice_lifecycle();
@@ -796,6 +964,7 @@ int main(void)
 	test_slice1_drift_fails_closed_atomically();
 	test_scanout_enomem_retry_and_postpub_pin();
 	test_peer_scanout_map();
+	test_reserve_populate_unreserve_and_peer();
 	return 0;
 }
 '''
@@ -808,7 +977,8 @@ def main():
     parser.add_argument('--mutation',
                         choices=('single-slice-only', 'allow-second-slice-dva',
                                  'skip-second-slice-unmap', 'claim-before-alloc',
-                                 'peer-allow-same-dart'))
+                                 'peer-allow-same-dart', 'reserve-no-claim',
+                                 'populate-clears-reserved-on-oom'))
     args = parser.parse_args()
 
     text = args.source.read_text()

@@ -691,6 +691,365 @@ unlock:
  * both frontends, SID0 and SID16 (PIODMA).
  */
 
+/* The reserved copy-surface root at @dva and its slice count, or -1 if none. */
+static int apple_dart_dcp_reserved_root(struct apple_dart_dcp *dcp, u64 dva, unsigned int *slices)
+{
+	unsigned int root = (dva >> 25) & 2047;
+	unsigned int n;
+
+	if (!apple_dart_dcp_iova(dva) || (dva & (DCP_DART_SLICE - 1)) ||
+	    dva != DCP_DART_ALIAS + (u64)root * DCP_DART_SLICE)
+		return -1;
+	n = dcp->reserved_slices[root];
+	if (!n || n > DCP_DART_DISPEXT_MAX_SLICES || root + n > DCP_DART_ENTRIES)
+		return -1;
+	for (unsigned int s = 0; s < n; s++) {
+		unsigned int r = root + s;
+
+		if (!test_bit(r, dcp->reserved) || !test_bit(r, dcp->claimed) ||
+		    !test_bit(r, dcp->arena) || test_bit(r, dcp->window) ||
+		    test_bit(r, dcp->foreign) || dcp->entry[r] || READ_ONCE(dcp->root[r]))
+			return -1;
+	}
+	*slices = n;
+	return root;
+}
+
+/*
+ * J713 external DCP: reserve one or two contiguous free SID0 arena slices
+ * covering @size bytes at *@dva without allocating backing pages or L2 tables.
+ * Reserved slices are marked claimed so direct-scanout windows cannot exhaust
+ * the arena before a copy fallback populates them.
+ */
+static int __apple_dart_dcp_dispext_scanout_reserve(struct device *piodma, size_t size, u64 *dva)
+{
+	struct apple_dart_dcp *pio, *dcp;
+	unsigned int slices;
+	unsigned long flags;
+	int root, ret;
+
+	if (!piodma || !dva || !size || size > DCP_DART_DISPEXT_MAX_SIZE ||
+	    dev_is_dma_coherent(piodma))
+		return -EINVAL;
+	ret = __apple_dart_dcp_check(piodma);
+	if (ret)
+		return ret;
+	pio = to_dart_domain(iommu_get_domain_for_dev(piodma))->dcp;
+	if (pio->sid != 16 || !pio->dart->dispext)
+		return -ENODEV;
+	dcp = pio->dart->frontend[0];
+	if (!dcp)
+		return -ENODEV;
+	slices = DIV_ROUND_UP(PAGE_ALIGN(size), DCP_DART_SLICE);
+	mutex_lock(&dcp->alloc_lock);
+	ret = -EIO;
+	if (apple_dart_dispext_retired(dcp->dart) || !apple_dart_dcp_registers(dcp))
+		goto unlock;
+	if (apple_dart_fault_pending(dcp->dart)) {
+		apple_dart_dcp_dispext_fail(dcp->dart, "a DART fault is pending (scanout reserve)");
+		goto unlock;
+	}
+	spin_lock_irqsave(&dcp->lock, flags);
+	root = apple_dart_dcp_arena_claim(dcp, slices, false);
+	if (root >= 0) {
+		for (unsigned int s = 0; s < slices; s++)
+			set_bit(root + s, dcp->reserved);
+		dcp->reserved_slices[root] = slices;
+		*dva = DCP_DART_ALIAS + (u64)root * DCP_DART_SLICE;
+		ret = 0;
+	} else {
+		ret = root;
+	}
+	spin_unlock_irqrestore(&dcp->lock, flags);
+unlock:
+	mutex_unlock(&dcp->alloc_lock);
+	return ret;
+}
+
+/*
+ * Release an unpopulated SID0 copy-surface reservation. Touches no DART
+ * hardware because no L2 table, PTE, or backing was ever published for it.
+ */
+static int __apple_dart_dcp_dispext_scanout_unreserve(struct device *piodma, u64 dva)
+{
+	struct apple_dart_dcp *pio = apple_dart_dcp_dispext_pio(piodma);
+	struct apple_dart_dcp *dcp = pio ? pio->dart->frontend[0] : NULL;
+	unsigned int slices = 0;
+	unsigned long flags;
+	int root, ret = -EINVAL;
+
+	if (!dcp)
+		return -ENODEV;
+	mutex_lock(&dcp->alloc_lock);
+	spin_lock_irqsave(&dcp->lock, flags);
+	root = apple_dart_dcp_reserved_root(dcp, dva, &slices);
+	if (root >= 0) {
+		for (unsigned int s = 0; s < slices; s++) {
+			clear_bit(root + s, dcp->reserved);
+			clear_bit(root + s, dcp->claimed);
+			clear_bit(root + s, dcp->shared_roots);
+		}
+		dcp->reserved_slices[root] = 0;
+		ret = 0;
+	}
+	spin_unlock_irqrestore(&dcp->lock, flags);
+	mutex_unlock(&dcp->alloc_lock);
+	return ret;
+}
+
+/*
+ * J713 external DCP: populate a previously reserved SID0 arena slot at @dva
+ * with zeroed pages behind a Normal-NC CPU mapping. On host allocation failure
+ * (-ENOMEM), the IOVA reservation stays intact for retry.
+ */
+static void *__apple_dart_dcp_dispext_scanout_populate(struct device *piodma, u64 dva, size_t size)
+{
+	struct apple_dart_dcp_allocation *allocation;
+	struct apple_dart_dcp *pio, *dcp;
+	unsigned int slices, reserved = 0, count, allocated = 0;
+	unsigned long flags;
+	void *result;
+	int root, ret;
+
+	if (!piodma || !dva || !size || size > DCP_DART_DISPEXT_MAX_SIZE ||
+	    dev_is_dma_coherent(piodma))
+		return ERR_PTR(-EINVAL);
+	ret = __apple_dart_dcp_check(piodma);
+	if (ret)
+		return ERR_PTR(ret);
+	pio = to_dart_domain(iommu_get_domain_for_dev(piodma))->dcp;
+	if (pio->sid != 16 || !pio->dart->dispext)
+		return ERR_PTR(-ENODEV);
+	dcp = pio->dart->frontend[0];
+	if (!dcp)
+		return ERR_PTR(-ENODEV);
+	size = PAGE_ALIGN(size);
+	slices = DIV_ROUND_UP(size, DCP_DART_SLICE);
+	count = size / PAGE_SIZE;
+	mutex_lock(&dcp->alloc_lock);
+	result = ERR_PTR(-EIO);
+	if (apple_dart_dispext_retired(dcp->dart))
+		goto unlock;
+	if (!apple_dart_dcp_registers(dcp))
+		goto unlock;
+	if (apple_dart_fault_pending(dcp->dart)) {
+		apple_dart_dcp_dispext_fail(dcp->dart, "a DART fault is pending (scanout populate)");
+		goto unlock;
+	}
+	result = ERR_PTR(-ENOSPC);
+	if (dcp->allocated > DCP_DART_DISPEXT_SCANOUT_MAX - size)
+		goto unlock;
+	spin_lock_irqsave(&dcp->lock, flags);
+	root = apple_dart_dcp_reserved_root(dcp, dva, &reserved);
+	spin_unlock_irqrestore(&dcp->lock, flags);
+	if (root < 0 || reserved != slices) {
+		result = ERR_PTR(-EINVAL);
+		goto unlock;
+	}
+	/* Complete all fallible host allocations before consuming the reservation. */
+	result = ERR_PTR(-ENOMEM);
+	allocation = kzalloc(struct_size(allocation, pages, count), GFP_KERNEL);
+	if (!allocation)
+		goto unlock;
+	allocation->size = size;
+	for (allocated = 0; allocated < count; allocated++) {
+		allocation->pages[allocated] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (!allocation->pages[allocated])
+			goto free_unpublished;
+		arch_dma_prep_coherent(allocation->pages[allocated], PAGE_SIZE);
+	}
+	allocation->cpu = dma_common_pages_remap(allocation->pages, size,
+						 dma_pgprot(piodma, PAGE_KERNEL, 0),
+						 __builtin_return_address(0));
+	if (!allocation->cpu)
+		goto free_unpublished;
+	spin_lock_irqsave(&dcp->lock, flags);
+	root = apple_dart_dcp_reserved_root(dcp, dva, &reserved);
+	if (root >= 0 && reserved == slices) {
+		for (unsigned int s = 0; s < slices; s++)
+			clear_bit(root + s, dcp->reserved);
+		dcp->reserved_slices[root] = 0;
+	} else {
+		root = -EINVAL;
+	}
+	spin_unlock_irqrestore(&dcp->lock, flags);
+	if (root < 0) {
+		result = ERR_PTR(root);
+		goto free_unpublished;
+	}
+	allocation->dva = dva;
+	list_add_tail(&allocation->link, &dcp->allocations);
+	dcp->allocated += size;
+	/* Every outcome after the first possible PTE retains all backing and claims. */
+	for (unsigned int i = 0; i < count; i++) {
+		size_t mapped = 0;
+
+		ret = apple_dart_dcp_map_owned(dcp, allocation->dva + (u64)i * PAGE_SIZE,
+					       page_to_phys(allocation->pages[i]), PAGE_SIZE, 1,
+					       IOMMU_READ | IOMMU_WRITE, GFP_KERNEL, &mapped, true);
+		if (!ret && mapped != PAGE_SIZE)
+			ret = -EIO;
+		if (ret)
+			goto pin_failure;
+	}
+	ret = apple_dart_dcp_flush(dcp);
+	if (!ret)
+		ret = __apple_dart_dcp_check(piodma);
+	for (unsigned int i = 0; !ret && i < count; i++) {
+		u64 addr = allocation->dva + (u64)i * PAGE_SIZE;
+		unsigned int r = (addr >> 25) & 2047;
+		unsigned int leaf = (addr >> 14) & 2047;
+		u64 pte = READ_ONCE(dcp->table[r][leaf]);
+
+		if (apple_dart_dcp_translate(dcp, addr) != page_to_phys(allocation->pages[i]) ||
+		    pte != dcp->expected[r][leaf] || !dcp_dart_pte_frontend(pte))
+			ret = -EIO;
+	}
+	for (unsigned int s = 0; !ret && s < slices; s++)
+		if (READ_ONCE(dcp->root[root + s]) != dcp->entry[root + s])
+			ret = -EIO;
+	if (ret)
+		goto pin_failure;
+	result = allocation->cpu;
+	goto unlock;
+pin_failure:
+	apple_dart_dcp_dispext_fail(dcp->dart, "SID0 scanout surface populate failed: %d", ret);
+	dev_err(piodma, "retaining %zu SID0 scanout bytes after their mapping failure: %d\n",
+		size, ret);
+	result = ERR_PTR(ret);
+	goto unlock;
+free_unpublished:
+	if (allocation->cpu)
+		dma_common_free_remap(allocation->cpu, size);
+	while (allocated)
+		__free_page(allocation->pages[--allocated]);
+	kfree(allocation);
+unlock:
+	mutex_unlock(&dcp->alloc_lock);
+	return result;
+}
+
+/*
+ * J713 external DCP dual-pipe peer: map the physical pages of an existing
+ * retained SID0 scanout surface (@src_dva on @src_piodma) into a previously
+ * reserved SID0 arena slot (@peer_dva on @peer_piodma). Zero extra RAM.
+ */
+static int __apple_dart_dcp_dispext_scanout_map_peer_reserved(struct device *src_piodma,
+							      u64 src_dva,
+							      struct device *peer_piodma,
+							      u64 peer_dva)
+{
+	struct apple_dart_dcp *src_pio, *src_dcp, *peer_pio, *peer_dcp;
+	struct apple_dart_dcp_allocation *iter, *found = NULL;
+	struct page **pages;
+	size_t size;
+	unsigned int slices, reserved = 0, count;
+	unsigned long flags;
+	int root, ret;
+
+	if (!src_piodma || !peer_piodma || src_piodma == peer_piodma || !src_dva || !peer_dva ||
+	    dev_is_dma_coherent(src_piodma) || dev_is_dma_coherent(peer_piodma))
+		return -EINVAL;
+	src_pio = apple_dart_dcp_dispext_pio(src_piodma);
+	src_dcp = src_pio ? src_pio->dart->frontend[0] : NULL;
+	if (!src_dcp)
+		return -ENODEV;
+	mutex_lock(&src_dcp->alloc_lock);
+	list_for_each_entry(iter, &src_dcp->allocations, link) {
+		if (iter->dva == src_dva) {
+			found = iter;
+			break;
+		}
+	}
+	if (!found || !found->size || found->size > DCP_DART_DISPEXT_MAX_SIZE ||
+	    (found->size & (PAGE_SIZE - 1))) {
+		mutex_unlock(&src_dcp->alloc_lock);
+		return -ENOENT;
+	}
+	pages = found->pages;
+	size = found->size;
+	mutex_unlock(&src_dcp->alloc_lock);
+
+	ret = __apple_dart_dcp_check(peer_piodma);
+	if (ret)
+		return ret;
+	peer_pio = to_dart_domain(iommu_get_domain_for_dev(peer_piodma))->dcp;
+	if (peer_pio->sid != 16 || !peer_pio->dart->dispext || peer_pio->dart == src_pio->dart)
+		return -ENODEV;
+	peer_dcp = peer_pio->dart->frontend[0];
+	if (!peer_dcp)
+		return -ENODEV;
+	slices = DIV_ROUND_UP(size, DCP_DART_SLICE);
+	count = size / PAGE_SIZE;
+
+	mutex_lock(&peer_dcp->alloc_lock);
+	ret = -EIO;
+	if (apple_dart_dispext_retired(peer_dcp->dart))
+		goto unlock;
+	if (!apple_dart_dcp_registers(peer_dcp))
+		goto unlock;
+	if (apple_dart_fault_pending(peer_dcp->dart)) {
+		apple_dart_dcp_dispext_fail(peer_dcp->dart,
+					    "a DART fault is pending (peer scanout map)");
+		goto unlock;
+	}
+	ret = -ENOSPC;
+	if (peer_dcp->allocated > DCP_DART_DISPEXT_SCANOUT_MAX - size)
+		goto unlock;
+	spin_lock_irqsave(&peer_dcp->lock, flags);
+	root = apple_dart_dcp_reserved_root(peer_dcp, peer_dva, &reserved);
+	if (root >= 0 && reserved == slices) {
+		for (unsigned int s = 0; s < slices; s++)
+			clear_bit(root + s, peer_dcp->reserved);
+		peer_dcp->reserved_slices[root] = 0;
+	} else {
+		root = -EINVAL;
+	}
+	spin_unlock_irqrestore(&peer_dcp->lock, flags);
+	if (root < 0) {
+		ret = root;
+		goto unlock;
+	}
+	peer_dcp->allocated += size;
+	for (unsigned int i = 0; i < count; i++) {
+		size_t mapped = 0;
+
+		ret = apple_dart_dcp_map_owned(peer_dcp, peer_dva + (u64)i * PAGE_SIZE,
+					       page_to_phys(pages[i]), PAGE_SIZE, 1,
+					       IOMMU_READ | IOMMU_WRITE, GFP_KERNEL, &mapped, true);
+		if (!ret && mapped != PAGE_SIZE)
+			ret = -EIO;
+		if (ret)
+			goto pin_failure;
+	}
+	ret = apple_dart_dcp_flush(peer_dcp);
+	if (!ret)
+		ret = __apple_dart_dcp_check(peer_piodma);
+	for (unsigned int i = 0; !ret && i < count; i++) {
+		u64 addr = peer_dva + (u64)i * PAGE_SIZE;
+		unsigned int r = (addr >> 25) & 2047;
+		unsigned int leaf = (addr >> 14) & 2047;
+		u64 pte = READ_ONCE(peer_dcp->table[r][leaf]);
+
+		if (apple_dart_dcp_translate(peer_dcp, addr) != page_to_phys(pages[i]) ||
+		    pte != peer_dcp->expected[r][leaf] || !dcp_dart_pte_frontend(pte))
+			ret = -EIO;
+	}
+	for (unsigned int s = 0; !ret && s < slices; s++)
+		if (READ_ONCE(peer_dcp->root[root + s]) != peer_dcp->entry[root + s])
+			ret = -EIO;
+	if (ret)
+		goto pin_failure;
+	goto unlock;
+pin_failure:
+	apple_dart_dcp_dispext_fail(peer_dcp->dart, "peer SID0 scanout mapping failed: %d", ret);
+	dev_err(peer_piodma, "retaining %zu peer SID0 scanout bytes after mapping failure: %d\n",
+		size, ret);
+unlock:
+	mutex_unlock(&peer_dcp->alloc_lock);
+	return ret;
+}
+
 /*
  * The SID0 frontend of an external display DART, from its PIODMA
  * child, once that child's check (registers, roots, ownership) passed; a
@@ -1092,6 +1451,42 @@ int apple_dart_dcp_dispext_scanout_map_peer(struct device *src_piodma, u64 src_d
 							  peer_piodma, peer_dva));
 }
 EXPORT_SYMBOL_GPL(apple_dart_dcp_dispext_scanout_map_peer);
+
+int apple_dart_dcp_dispext_scanout_reserve(struct device *piodma, size_t size, u64 *dva)
+{
+	return APPLE_DART_DISPEXT_GATED(piodma,
+		__apple_dart_dcp_dispext_scanout_reserve(piodma, size, dva));
+}
+EXPORT_SYMBOL_GPL(apple_dart_dcp_dispext_scanout_reserve);
+
+int apple_dart_dcp_dispext_scanout_unreserve(struct device *piodma, u64 dva)
+{
+	return __apple_dart_dcp_dispext_scanout_unreserve(piodma, dva);
+}
+EXPORT_SYMBOL_GPL(apple_dart_dcp_dispext_scanout_unreserve);
+
+void *apple_dart_dcp_dispext_scanout_populate(struct device *piodma, u64 dva, size_t size)
+{
+	struct apple_dart *dart = apple_dart_dcp_dispext_gate(piodma);
+	void *ret;
+
+	if (dart && !apple_dart_pm_get(dart))
+		return ERR_PTR(-EAGAIN);
+	ret = __apple_dart_dcp_dispext_scanout_populate(piodma, dva, size);
+	if (dart)
+		apple_dart_pm_put(dart);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_dart_dcp_dispext_scanout_populate);
+
+int apple_dart_dcp_dispext_scanout_map_peer_reserved(struct device *src_piodma, u64 src_dva,
+						     struct device *peer_piodma, u64 peer_dva)
+{
+	return APPLE_DART_DISPEXT_GATED(peer_piodma,
+		__apple_dart_dcp_dispext_scanout_map_peer_reserved(src_piodma, src_dva,
+								   peer_piodma, peer_dva));
+}
+EXPORT_SYMBOL_GPL(apple_dart_dcp_dispext_scanout_map_peer_reserved);
 
 int apple_dart_dcp_dispext_qualify(struct device *piodma)
 {
