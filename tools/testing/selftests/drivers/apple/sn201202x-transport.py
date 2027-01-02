@@ -36,6 +36,7 @@ def main():
 typedef uint8_t u8;
 #define TPS_MAX_LEN 64
 #define WARN_ON(x) ((void)(x))
+#define READ_ONCE(x) (x)
 #define dev_warn(...) ((void)0)
 #define dev_err_ratelimited(...) ((void)0)
 #define min_t(type,a,b) ((type)(a)<(type)(b) ? (type)(a) : (type)(b))
@@ -161,6 +162,9 @@ int main(void)
     clean(&s); sn.polled=false; sn.select_polled=false; select_irq_done=true;
     busy_cycles=0; t8132_compat=true; reg=0x5f; advertised=0;
     assert(!regmap_sn201202x_read(&s,&reg,1,out,4) && !length_reads && bytes==4);
+    clean(&s); sn.polled=false; sn.select_polled=false; sn.atomic=true;
+    reg=0x5f; advertised=0;
+    assert(!regmap_sn201202x_read(&s,&reg,1,out,4) && polls==3 && completed && bytes==4);
     puts("ok 5 - older SN201202x and IRQ-backed select transport behavior preserved");
     clean(&s); sn.polled=true; sn.select_polled=false; t8132_compat=true; reg=0x5f; advertised=4;
     memset(out,0xa5,sizeof(out));
