@@ -44,6 +44,7 @@ PRELUDE = r'''
 #define AVD_RECOVER_GAP_MS 20
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW 60000
+#define AVD_POWER_CYCLE_REST 1000
 #define msecs_to_jiffies(x) (x)
 #define AVD_CTX_MAX_HW_ERRORS 1
 #define AVD_PROGRAM_SIZE 4096
@@ -1204,6 +1205,36 @@ int main(void) {
  m[0].src=&src[18];m[0].dst=&dst[18];submit(&c[0]);
  assert(!running&&wakes==old_wakes+1&&irq_enables==1&&!d.rest_until&&!d.storm_count);
  complete(&d,&c[0],0);assert(!pm_refs&&!c[0].frame_refused);
+ /* A rest for a power cycle, within the budget, leaves the budget spent. */
+ d.rest_until=jiffies;d.storm_count=2;src[18].done=dst[18].done=false;
+ m[0].src=&src[18];m[0].dst=&dst[18];submit(&c[0]);
+ assert(!running&&wakes==old_wakes+2&&irq_enables==2&&!d.rest_until&&d.storm_count==2);
+ d.storm_count=0;irq_enables=1;
+ complete(&d,&c[0],0);assert(!pm_refs&&!c[0].frame_refused);
+ /* Not powered off when a storm's rest ends: rest again, do not retire. */
+ {
+  int req_again=0;
+  struct vb2_v4l2_buffer again_src[3]={{.vb2_buf.req_obj.req=&req_again}},again_dst[3]={};
+  unsigned int reqs_before=req_completes,old_sent=send_count;
+
+  old_wakes=wakes;
+  d.rest_until=jiffies;d.storm_count=3;wake_error=-EAGAIN;
+  m[0].src=&again_src[0];m[0].dst=&again_dst[0];submit(&c[0]);
+  assert(!d.faulted&&d.rest_until==jiffies+AVD_POWER_CYCLE_REST&&d.storm_count==3);
+  assert(wakes==old_wakes+1&&irq_enables==1&&send_count==old_sent&&c[0].frame_refused);
+  avd_retire(&d);assert(!running&&!d.inflight&&!pm_refs&&!c[0].broken);
+  assert(again_src[0].result==VB2_BUF_STATE_ERROR&&again_dst[0].result==VB2_BUF_STATE_ERROR);
+  assert(req_completes==reqs_before+1&&last_req==&req_again);
+  /* The new rest holds no PM reference, so the decoder can power off. */
+  m[0].src=&again_src[1];m[0].dst=&again_dst[1];submit(&c[0]);
+  assert(!running&&!pm_refs&&wakes==old_wakes+1&&again_src[1].done);
+  jiffies=d.rest_until;wake_error=0;c[0].frame_refused=false;
+  m[0].src=&again_src[2];m[0].dst=&again_dst[2];submit(&c[0]);
+  assert(wakes==old_wakes+2&&irq_enables==2&&!d.rest_until&&!d.storm_count);
+  assert(send_count==old_sent+1&&!c[0].frame_refused);
+  irq_enables=1;
+  complete(&d,&c[0],0);assert(!pm_refs&&again_dst[2].result==VB2_BUF_STATE_DONE);
+ }
  /* Perf floor hooks stay silent without perf_ops and track streams when enabled. */
  assert(!perf_starts&&perf_idles);
  {
