@@ -2016,7 +2016,8 @@ static void apple_nvme_start_freeze(struct apple_nvme *anv)
 	enum nvme_ctrl_state state = nvme_ctrl_state(&anv->ctrl);
 
 	if ((state == NVME_CTRL_LIVE || state == NVME_CTRL_RESETTING ||
-	     (state == NVME_CTRL_DELETING && READ_ONCE(anv->removing))) &&
+	     (state == NVME_CTRL_DELETING &&
+	      READ_ONCE(anv->final_shutdown_start))) &&
 	    !test_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags))
 		nvme_start_freeze(&anv->ctrl);
 }
@@ -2360,7 +2361,7 @@ static int apple_nvme_disable_legacy_locked(struct apple_nvme *anv,
 
 	if (!dead) {
 		if (apple_nvme_queue_enabled(&anv->ioq))
-			apple_nvme_remove_ioq(anv, shutdown);
+			apple_nvme_remove_ioq(anv, false);
 
 		/*
 		 * Always disable the NVMe controller after shutdown.
