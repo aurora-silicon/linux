@@ -1039,6 +1039,8 @@ struct apple_sleep {
 	void __iomem *dcs;
 	void __iomem *ps_aon;
 	void __iomem *spmi_a0;
+	void __iomem *spmi_a1;
+	void __iomem *spmi_a1_ps;
 	void __iomem *hpm_spmi;
 	void __iomem *wdt_aux, *disp_gate, *pmc_rails;
 	/* The port controller whose cold reset ends the debug link. */
@@ -1112,6 +1114,8 @@ struct apple_sleep {
 	bool *ps_done;
 	bool *ps_aon_done;
 	u32 spmi_saved[2];
+	u32 spmi_a1_saved;
+	bool spmi_a1_masked;
 	bool matched;
 	void __iomem *dvfm[SLEEP_CLUSTERS];
 	struct aura_s2r_mailbox *mbox;
@@ -7503,6 +7507,12 @@ static void apple_sleep_match(struct apple_sleep *s)
 	s->spmi_saved[1] = readl(s->spmi_a0);
 	writel(soc->spmi_notify_sleep, s->spmi + s->spmi_notify_enable);
 	writel(soc->spmi_notify_sleep, s->spmi_a0);
+	s->spmi_a1_masked = false;
+	if (s->spmi_a1 && (!s->spmi_a1_ps || FIELD_GET(PS_ACTUAL, readl(s->spmi_a1_ps)))) {
+		s->spmi_a1_saved = readl(s->spmi_a1);
+		writel(soc->spmi_notify_sleep, s->spmi_a1);
+		s->spmi_a1_masked = true;
+	}
 
 	for (i = 0; i < soc->ps_macos_on.count; i++) {
 		u32 offset = soc->ps_macos_on.offset[i];
@@ -7629,6 +7639,11 @@ static void apple_sleep_match_undo(struct apple_sleep *s)
 	sleep_spmi_sources(s, 1);
 	writel(s->spmi_saved[0], s->spmi + s->spmi_notify_enable);
 	writel(s->spmi_saved[1], s->spmi_a0);
+	if (s->spmi_a1_masked) {
+		s->spmi_a1_masked = false;
+		if (!s->spmi_a1_ps || FIELD_GET(PS_ACTUAL, readl(s->spmi_a1_ps)))
+			writel(s->spmi_a1_saved, s->spmi_a1);
+	}
 }
 
 /*
@@ -10160,11 +10175,33 @@ static int apple_sleep_map_displays(struct apple_sleep *s)
 	return 0;
 }
 
+static void __iomem *apple_sleep_map_res(struct device *dev,
+					 const struct resource *res)
+{
+	void __iomem *base;
+
+	/*
+	 * Shared with the drivers of these blocks, so not claimed. Non-posted where the bus says
+	 * so: on T8103 a posted write to these blocks is an SError.
+	 */
+	if (res->flags & IORESOURCE_MEM_NONPOSTED) {
+		base = ioremap_np(res->start, resource_size(res));
+		if (!base ||
+		    devm_add_action_or_reset(dev, apple_sleep_iounmap, (void __force *)base))
+			return IOMEM_ERR_PTR(-ENOMEM);
+		return base;
+	}
+	base = devm_ioremap(dev, res->start, resource_size(res));
+	if (!base)
+		return IOMEM_ERR_PTR(-ENOMEM);
+
+	return base;
+}
+
 static void __iomem *apple_sleep_map(struct device *dev, const char *name)
 {
 	struct device_node *np = dev->of_node;
 	struct resource res;
-	void __iomem *base;
 	int index;
 
 	index = of_property_match_string(np, "reg-names", name);
@@ -10173,22 +10210,70 @@ static void __iomem *apple_sleep_map(struct device *dev, const char *name)
 	if (of_address_to_resource(np, index, &res))
 		return IOMEM_ERR_PTR(-EINVAL);
 
-	/*
-	 * Shared with the drivers of these blocks, so not claimed. Non-posted where the bus says
-	 * so: on T8103 a posted write to these blocks is an SError.
-	 */
-	if (res.flags & IORESOURCE_MEM_NONPOSTED) {
-		base = ioremap_np(res.start, resource_size(&res));
-		if (!base ||
-		    devm_add_action_or_reset(dev, apple_sleep_iounmap, (void __force *)base))
-			return IOMEM_ERR_PTR(-ENOMEM);
-		return base;
-	}
-	base = devm_ioremap(dev, res.start, resource_size(&res));
-	if (!base)
-		return IOMEM_ERR_PTR(-ENOMEM);
+	return apple_sleep_map_res(dev, &res);
+}
 
-	return base;
+/*
+ * Optional second HPM SPMI bus (nub-spmi-a1, e.g. J704 right USB-C): boards without it leave
+ * both "spmi-a1" and apple,spmi-a1 absent. Maps only the notify-enable word, matching spmi-a0.
+ */
+static int apple_sleep_map_spmi_a1(struct apple_sleep *s)
+{
+	struct device_node *np, *pd, *pmgr;
+	struct resource res, aon_res, pmgr_res;
+	void __iomem *base;
+	u32 pd_reg[2];
+	int aon_idx;
+
+	base = apple_sleep_map(s->dev, "spmi-a1");
+	if (!IS_ERR(base)) {
+		s->spmi_a1 = base;
+		return 0;
+	}
+	if (PTR_ERR(base) == -ENOMEM)
+		return dev_err_probe(s->dev, -ENOMEM, "cannot map spmi-a1 registers\n");
+
+	np = of_parse_phandle(s->dev->of_node, "apple,spmi-a1", 0);
+	if (!np)
+		return 0;
+	if (!of_device_is_available(np)) {
+		of_node_put(np);
+		return 0;
+	}
+	if (of_address_to_resource(np, 0, &res) ||
+	    resource_size(&res) < s->spmi_notify_enable + sizeof(u32)) {
+		of_node_put(np);
+		return dev_err_probe(s->dev, -EINVAL, "invalid apple,spmi-a1 registers\n");
+	}
+	res.start += s->spmi_notify_enable;
+	res.end = res.start + sizeof(u32) - 1;
+	base = apple_sleep_map_res(s->dev, &res);
+	if (IS_ERR(base)) {
+		of_node_put(np);
+		return dev_err_probe(s->dev, PTR_ERR(base), "cannot map apple,spmi-a1\n");
+	}
+	s->spmi_a1 = base;
+
+	/* If the bus sits under ps-aon, track its power-state word so we never fault if off. */
+	pd = of_parse_phandle(np, "power-domains", 0);
+	if (pd && s->ps_aon) {
+		pmgr = of_get_parent(pd);
+		aon_idx = of_property_match_string(s->dev->of_node, "reg-names", "ps-aon");
+		if (pmgr && aon_idx >= 0 &&
+		    !of_address_to_resource(s->dev->of_node, aon_idx, &aon_res) &&
+		    !of_address_to_resource(pmgr, 0, &pmgr_res) &&
+		    pmgr_res.start == aon_res.start &&
+		    of_property_count_u32_elems(pd, "reg") == 2 &&
+		    !of_property_read_u32_array(pd, "reg", pd_reg, 2) &&
+		    !(pd_reg[0] & 3) && pd_reg[1] >= sizeof(u32) &&
+		    resource_size(&aon_res) >= sizeof(u32) &&
+		    pd_reg[0] <= resource_size(&aon_res) - sizeof(u32))
+			s->spmi_a1_ps = s->ps_aon + pd_reg[0];
+		of_node_put(pmgr);
+	}
+	of_node_put(pd);
+	of_node_put(np);
+	return 0;
 }
 
 /* The register blocks every sleep writes, by their reg-names. */
@@ -10320,6 +10405,10 @@ static int apple_sleep_map_regs(struct apple_sleep *s)
 
 	if (s->soc->spmi_gen4 && !s->soc->regions)
 		sleep_map_pmu_bus(s);
+
+	ret = apple_sleep_map_spmi_a1(s);
+	if (ret)
+		return ret;
 
 	/* T8142: each complex's ACC word, used only with apple_sleep.acc_wake */
 	s->acc_e = apple_sleep_map(s->dev, "acc-e");
