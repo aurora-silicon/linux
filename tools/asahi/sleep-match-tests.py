@@ -35,6 +35,7 @@ def main():
 
     functions = [function(source, name) for name in (
         "sleep_ps_lower_finish", "sleep_ps_wait_on", "sleep_ps_lower",
+        "sleep_ps_raise_start_at", "sleep_ps_raise_finish_at",
         "sleep_ps_raise_start", "sleep_ps_raise_finish", "sleep_ps_raise",
         "sleep_ps_wait_off", "sleep_ps_on", "sleep_ps_find", "sleep_ps_kept",
     )]
