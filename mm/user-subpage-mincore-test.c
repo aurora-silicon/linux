@@ -318,7 +318,7 @@ static void mincore_subpage_4k_file_and_anon(struct kunit *test)
 static void mincore_pud_entry_granule_count(struct kunit *test)
 {
 	unsigned long host_page = PAGE_SIZE;
-	unsigned char vec[16];
+	unsigned char vec[(2 * SZ_64K) / SZ_4K + 1];
 	pud_t pud = __pud(1UL << 2);
 	struct mm_walk walk = {};
 
