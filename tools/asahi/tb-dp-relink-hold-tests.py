@@ -98,6 +98,7 @@ FUNCTIONS = [
     ('dpin', 'apple_dpin_admission_blocked'), ('dpin', 'apple_dpin_awaits_display'),
     ('dpin', 'apple_dpin_retirable'), ('dpin', 'apple_dpin_request_event'),
     ('dpin', 'apple_dpin_step'),
+    ('apple', 'apple_dpin_from_handoff'),
     ('apple', 'apple_dpin_request'), ('apple', 'apple_dpin_dcp_set_active'),
     ('apple', 'apple_dpin_index_for_port'), ('apple', 'apple_dpin_valid'),
     ('apple', 'apple_nhi_dp_tunnel_changed'), ('apple', 'apple_nhi_dp_tunnel_awaits_display'),
@@ -231,7 +232,7 @@ MUTATIONS = {
 
 
 def function(text, name):
-    match = re.search(r'^(?:VISIBLE_IF_KUNIT\s+)?[A-Za-z_][^\n;{}#()]*?\b' + re.escape(name) +
+    match = re.search(r'^(?:VISIBLE_IF_KUNIT\s+)?[A-Za-z_][^\n;{}#()]*?\s*\b' + re.escape(name) +
                       r'\((?:[^;{}])*?\)\n\{', text, re.M)
     assert match, 'missing production function ' + name
     pos = text.index('\n{', match.start()) + 2
@@ -755,7 +756,12 @@ struct apple_dpin_ctx {
 };
 struct apple_cio { struct device *dev; const struct apple_dpin_policy *dp; void *dp_wq; unsigned int dpin_count; struct apple_dpin_ctx dpin[2]; };
 struct apple_nhi { struct tb_nhi nhi; struct tb *tb; struct apple_cio *acio; };
-struct apple_dpin_binding { struct apple_dpin_ctx *ctx; u64 generation; };
+struct apple_dp_tunnel_binding { int unused; };
+struct apple_dpin_binding {
+    struct apple_dp_tunnel_binding handoff;
+    struct apple_dpin_ctx *ctx;
+    u64 generation;
+};
 static struct apple_nhi *nhi_to_anhi(struct tb_nhi *nhi) { return container_of(nhi, struct apple_nhi, nhi); }
 static void apple_dpin_request_inactive(void *data) {}
 static void apple_dpin_request_mask_irqs(void *data) {}
@@ -915,7 +921,7 @@ static int activate(struct apple_dpin_ctx *c, u64 gen)
 {
     struct apple_dpin_binding b = { .ctx = c, .generation = gen };
 
-    return apple_dpin_dcp_set_active(&b, true);
+    return apple_dpin_dcp_set_active(&b.handoff, true);
 }
 /* A display is handed the request: admitted, Activate meets it, the call returns. */
 static u64 display_takes(struct apple_dpin_ctx *c)

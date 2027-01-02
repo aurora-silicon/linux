@@ -9,6 +9,7 @@
 #include <linux/of_device.h>
 #include <linux/phy/phy.h>
 #include <linux/suspend.h>
+#include <linux/soc/apple/dcp-v27-sleep.h>
 #include <linux/soc/apple/dp-tunnel.h>
 #include <linux/workqueue.h>
 
@@ -56,10 +57,17 @@ static int dcp_phy_tunnel_rate(struct phy *phy, unsigned int dpin, u8 rate)
 	return phy_configure(phy, &opts);
 }
 
+/* The T8142-layout crossbar (one per ATC on T6050) */
+static bool dcp_xbar_t8142(struct mux_control *mux)
+{
+	return mux && of_device_is_compatible(mux->chip->dev.parent->of_node,
+					      "apple,t8142-display-crossbar");
+}
+
 int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 				struct phy *phy, unsigned int dpin, u8 rate)
 {
-	bool t8132 = dcp_t8132_ext_hw(route->dcp);
+	bool dcpext = dcp_t8132_ext_hw(route->dcp) || dcp_xbar_t8142(route->xbar);
 	bool t6030 = dcp_fabric_t6030_xbar();
 	const struct apple_atc_dp_ops *atc;
 	int ret;
@@ -88,15 +96,19 @@ int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 		return ret;
 	}
 
-	/* A T8132 dcpext names its source (2 or 4), as T6030 does. */
-	if ((t6030 || t8132) &&
-	    (t8132 ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
-		     dcp_fabric_t6030_pclk(route->mux_index, dpin) < 0))
+	/*
+	 * Keep each external DCP's source across rate changes and teardown.
+	 * Passing the implicit source 0 for both makes a second tunnel look
+	 * like the first pipeline trying to claim another DP IN.
+	 */
+	if ((t6030 || dcpext) &&
+	    (dcpext ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
+		      dcp_fabric_t6030_pclk(route->mux_index, dpin) < 0))
 		return -EOPNOTSUPP;
 	atc = apple_atc_dp_get_ops();
 	if (!atc)
 		return -ENOENT;
-	if (t6030 || t8132)
+	if (t6030 || dcpext)
 		ret = atc->tunnel_rate_source(phy, route->mux_index, dpin, rate);
 	else
 		ret = atc->tunnel_rate(phy, dpin, rate);
@@ -130,13 +142,6 @@ int dcp_dpxbar_tunnel_select_source(struct mux_control *mux, int state)
 	ret = ops->tunnel_select_source(mux, state);
 	apple_dpxbar_put_ops();
 	return ret;
-}
-
-/* The T8142-layout crossbar (one per ATC on T6050) */
-static bool dcp_xbar_t8142(struct mux_control *mux)
-{
-	return mux && of_device_is_compatible(mux->chip->dev.parent->of_node,
-					      "apple,t8142-display-crossbar");
 }
 
 /* The T6041-layout crossbar (one per ATC on T6040/T6041) */
@@ -1457,8 +1462,9 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 	 * frozen desktop; it resumes disabled (dcp_crtc_mode_fixup()), and the display's
 	 * return after the wake sets its mode again. Its next connect clears the mark.
 	 */
-	if (pm_suspend_target_state == PM_SUSPEND_MEM && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    !READ_ONCE(dcp->sleep_v27_torn)) {
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !READ_ONCE(dcp->sleep_v27_torn) &&
+	    (pm_suspend_target_state == PM_SUSPEND_MEM ||
+	     (READ_ONCE(dcp_fabric_sleeping) && apple_sleep_v27_router_teardown(dcp->dev)))) {
 		WRITE_ONCE(dcp->sleep_v27_torn, true);
 		dev_info(dcp->dev, "tunnel display released for the sleep\n");
 	}
@@ -1622,7 +1628,8 @@ static int dcp_tb_dispatch(void *data, const struct dcp_fabric_port *found)
 
 int apple_dcp_tb_dp_tunnel(struct device_node *connector_np, unsigned int dpin,
 			   u64 generation, bool active,
-			   int (*set_active)(void *binding, bool active), void *binding)
+			   int (*set_active)(void *binding, bool active),
+			   struct apple_dp_tunnel_binding *binding)
 {
 	struct apple_dcp_typec_port *pos;
 	struct dcp_fabric_port *ports = NULL, **tail = &ports;

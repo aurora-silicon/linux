@@ -58,6 +58,12 @@ type Write = (u32, u32);
 /// they still come 25 at a time, at 100 Hz as at 800 Hz (J714c).
 const BATCH_MAX: u32 = 25;
 
+/// The free fall event until someone sets it otherwise: every sample below 0.4 g for 80 ms.
+const FALL_LIMIT: i32 = 26_214;
+const FALL_PERIOD_US: u32 = 80_000;
+/// The longest period the event takes, in seconds.
+const FALL_PERIOD_MAX_S: i32 = 10;
+
 /// The M5's companion properties before the zero interval of a stop.
 const STOP_COMPANIONS: [Write; 2] = [(PROP_BATCH, 0), (PROP_RAW, 0)];
 
@@ -282,6 +288,8 @@ struct Stream<T> {
     calibrated: bool,
     /// A buffer is enabled.
     buffer_on: bool,
+    /// The free fall event is enabled.
+    event_on: bool,
     /// Reports are held on for recent direct reads until this deadline.
     direct_until: Option<T>,
     /// A start for a direct read failed with this error; direct reads return
@@ -298,6 +306,7 @@ impl<T> Stream<T> {
         Self {
             calibrated: false,
             buffer_on: false,
+            event_on: false,
             direct_until: None,
             failed_until: None,
             parked: false,
@@ -306,7 +315,17 @@ impl<T> Stream<T> {
     }
 
     fn want(&self) -> bool {
-        !self.parked && (self.buffer_on || self.direct_until.is_some())
+        !self.parked && (self.buffer_on || self.event_on || self.direct_until.is_some())
+    }
+
+    /// How many reports the firmware may gather. The IIO core sets the watermark `asked` for
+    /// before it enables the buffer, and leaves it when that fails.
+    fn batch(&self, asked: u32) -> u32 {
+        if self.buffer_on && !self.event_on {
+            asked
+        } else {
+            1
+        }
     }
 
     fn next_action(&self) -> SyncAction {
@@ -360,8 +379,11 @@ struct Control {
     /// The rate of the next start, in Hz: one of the protocol's. Changed under the stream lock.
     rate_hz: Atomic<i32>,
     /// How many reports the next start for a buffer asks for at a time: the
-    /// buffer's watermark, at most `BATCH_MAX`, and 1 while no buffer is on.
+    /// buffer's watermark, at most `BATCH_MAX`, and 1 while no buffer or the free fall event
+    /// is on.
     batch: Atomic<u32>,
+    /// Counts the starts of the reports: samples from different ones don't follow each other.
+    starts: Atomic<u32>,
     /// Serializes starting and stopping the reports.
     #[pin]
     stream: Mutex<Stream<Instant<Monotonic>>>,
@@ -408,6 +430,7 @@ impl Control {
                 protocol,
                 rate_hz: Atomic::new(protocol.default_hz),
                 batch: Atomic::new(1),
+                starts: Atomic::new(0),
                 stream <- new_mutex!(Stream::new()),
                 idle_work <- new_delayed_work!("Control::idle_work"),
             }),
@@ -491,11 +514,12 @@ impl Control {
     /// Starts the reports. A refused companion property leaves the service
     /// silent, so it fails the start like a refused interval; a failed start
     /// is undone (see start_or_undo()).
-    fn start_reports(&self) -> Result {
+    fn start_reports(&self, batch: u32) -> Result {
+        self.starts.fetch_add(1, Relaxed);
         let hz = self.rate_hz.load(Relaxed);
         let companions = [
             (PROP_MODE, MODE_ON),
-            (PROP_BATCH, batch_us(self.batch.load(Relaxed), hz)),
+            (PROP_BATCH, batch_us(batch, hz)),
             (PROP_RAW, 0),
         ];
         start_or_undo(
@@ -504,6 +528,11 @@ impl Control {
             |(prop, value)| self.set(prop, &value.to_le_bytes()),
             || self.undo_start(),
         )
+    }
+
+    /// How many reports the firmware gathers for the users there are now.
+    fn gathered(&self) -> u32 {
+        self.stream.lock().batch(self.batch.load(Relaxed))
     }
 
     fn stop_reports(&self) -> Result {
@@ -546,7 +575,7 @@ impl Control {
         let mut s = self.stream.lock();
         self.calibrate()?;
         s.calibrated = true;
-        self.start_reports()?;
+        self.start_reports(1)?;
         self.stop_reports()
     }
 
@@ -559,7 +588,7 @@ impl Control {
                     self.calibrate()?;
                     s.calibrated = true;
                 }
-                self.start_reports()?;
+                self.start_reports(s.batch(self.batch.load(Relaxed)))?;
                 s.active = true;
                 Ok(())
             }
@@ -582,11 +611,17 @@ impl Control {
         if s.buffer_on {
             return Err(EBUSY);
         }
-        if self.rate_hz.xchg(hz, Relaxed) == hz || !s.active {
+        if self.rate_hz.load(Relaxed) == hz {
             return Ok(());
         }
+        if !s.active {
+            self.rate_hz.store(hz, Relaxed);
+            return Ok(());
+        }
+        // Until they stop, the reports come at the old rate.
         self.stop_reports()?;
         s.active = false;
+        self.rate_hz.store(hz, Relaxed);
         self.sync_locked(&mut s)
     }
 
@@ -621,7 +656,9 @@ impl Control {
         if on {
             s.direct_until = None;
             s.failed_until = None;
-        } else {
+        }
+        // A fall is over before a batch is full.
+        if !on || s.event_on {
             self.batch.store(1, Relaxed);
         }
         // Reports that run for a direct read come one at a time.
@@ -701,6 +738,56 @@ struct Sample {
     valid: bool,
 }
 
+/// Watches the samples for a free fall, in which the sensor shows next to
+/// nothing on all three axes instead of 1 g.
+#[derive(Clone, Copy)]
+struct FreeFall {
+    on: bool,
+    /// The samples of a fall are shorter than this, in raw counts.
+    limit: i32,
+    /// For how long they have to be, in microseconds.
+    period_us: u32,
+    /// How many were in a row up to now.
+    below: u32,
+    /// The rate and the start of the reports these came with.
+    source: (i32, u32),
+}
+
+impl FreeFall {
+    const fn new() -> Self {
+        Self {
+            on: false,
+            limit: FALL_LIMIT,
+            period_us: FALL_PERIOD_US,
+            below: 0,
+            source: (0, 0),
+        }
+    }
+
+    fn switch(&mut self, on: bool) {
+        self.on = on;
+        self.below = 0;
+    }
+
+    /// Takes a sample. True for the one that completes a fall, so once in
+    /// each: the next needs a sample at or above the limit in between. After
+    /// another rate or a new start, as after a sleep, the count begins again.
+    fn feed(&mut self, xyz: [i32; 3], hz: i32, start: u32) -> bool {
+        if self.source != (hz, start) {
+            self.source = (hz, start);
+            self.below = 0;
+        }
+        let square = |v: i32| u64::from(v.unsigned_abs()).pow(2);
+        if !self.on || xyz.into_iter().map(square).sum::<u64>() >= square(self.limit) {
+            self.below = 0;
+            return false;
+        }
+        self.below = self.below.saturating_add(1);
+        // The first sample below the limit starts the period.
+        self.below == self.period_us.div_ceil(interval_us(hz)) + 1
+    }
+}
+
 /// One buffer scan: X, Y and Z, then the timestamp at the next 8-byte
 /// boundary, where the IIO core expects it.
 #[repr(C, align(8))]
@@ -719,6 +806,8 @@ struct State {
     control: Arc<Control>,
     #[pin]
     sample: SpinLock<Sample>,
+    #[pin]
+    fall: SpinLock<FreeFall>,
 }
 
 impl State {
@@ -822,7 +911,37 @@ impl State {
         // which is the only scan mask the device offers, followed by the
         // timestamp. The core copies what the enabled buffers take.
         unsafe { bindings::iio_push_to_buffers(self.iio.0, ptr::from_ref(&scan).cast()) };
+        let control = &self.control;
+        let (hz, start) = (control.rate_hz.load(Relaxed), control.starts.load(Relaxed));
+        if self.fall.lock().feed(xyz, hz, start) {
+            // SAFETY: As above.
+            unsafe { bindings::iio_push_event(self.iio.0, FALL_EVENT, timestamp) };
+        }
         Ok(())
+    }
+
+    /// Turns the free fall event on or off and with it the reports. A buffer
+    /// that gathers its reports keeps them that way, so the event has to wait.
+    fn set_event(&self, on: bool) -> Result {
+        let mut s = self.control.stream.lock();
+        // Reports that should run but don't, after a failed resume or rate change, get another try.
+        if s.event_on == on && s.next_action() == SyncAction::None {
+            return Ok(());
+        }
+        if on && s.buffer_on && self.control.batch.load(Relaxed) > 1 {
+            return Err(EBUSY);
+        }
+        if on {
+            s.failed_until = None;
+        }
+        s.event_on = on;
+        self.fall.lock().switch(on);
+        let ret = self.control.sync_locked(&mut s);
+        if on && ret.is_err() {
+            s.event_on = false;
+            self.fall.lock().switch(false);
+        }
+        ret
     }
 }
 
@@ -963,6 +1082,108 @@ unsafe extern "C" fn motion_write_raw(
     }
 }
 
+/// The `read_event_config` callback of the accelerometer: whether the free
+/// fall event is on.
+///
+/// # Safety
+///
+/// As [`motion_read_raw`].
+unsafe extern "C" fn fall_read_config(
+    indio_dev: *mut bindings::iio_dev,
+    _chan: *const bindings::iio_chan_spec,
+    _type: bindings::iio_event_type,
+    _dir: bindings::iio_event_direction,
+) -> c_int {
+    // SAFETY: As in `motion_read_raw()`.
+    let state = unsafe { Arc::<State>::borrow((*indio_dev).priv_.cast()) };
+    let on = state.fall.lock().on;
+    on.into()
+}
+
+/// The `write_event_config` callback of the accelerometer.
+///
+/// # Safety
+///
+/// As [`motion_read_raw`].
+unsafe extern "C" fn fall_write_config(
+    indio_dev: *mut bindings::iio_dev,
+    _chan: *const bindings::iio_chan_spec,
+    _type: bindings::iio_event_type,
+    _dir: bindings::iio_event_direction,
+    on: bool,
+) -> c_int {
+    // SAFETY: As in `motion_read_raw()`.
+    let state = unsafe { Arc::<State>::borrow((*indio_dev).priv_.cast()) };
+    match state.set_event(on) {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
+/// The `read_event_value` callback of the accelerometer: the limit in raw
+/// counts and the period in seconds.
+///
+/// # Safety
+///
+/// As [`motion_read_raw`].
+unsafe extern "C" fn fall_read_value(
+    indio_dev: *mut bindings::iio_dev,
+    _chan: *const bindings::iio_chan_spec,
+    _type: bindings::iio_event_type,
+    _dir: bindings::iio_event_direction,
+    info: bindings::iio_event_info,
+    val: *mut c_int,
+    val2: *mut c_int,
+) -> c_int {
+    // SAFETY: As in `motion_read_raw()`.
+    let state = unsafe { Arc::<State>::borrow((*indio_dev).priv_.cast()) };
+    let fall = *state.fall.lock();
+    let (int, frac, ret) = match info {
+        bindings::iio_event_info_IIO_EV_INFO_VALUE => (fall.limit, 0, bindings::IIO_VAL_INT),
+        bindings::iio_event_info_IIO_EV_INFO_PERIOD => (
+            (fall.period_us / 1_000_000) as c_int,
+            (fall.period_us % 1_000_000) as c_int,
+            bindings::IIO_VAL_INT_PLUS_MICRO,
+        ),
+        _ => return EINVAL.to_errno(),
+    };
+    // SAFETY: `val` and `val2` point to the caller's result variables.
+    unsafe {
+        *val = int;
+        *val2 = frac;
+    }
+    ret as c_int
+}
+
+/// The `write_event_value` callback of the accelerometer.
+///
+/// # Safety
+///
+/// As [`motion_read_raw`].
+unsafe extern "C" fn fall_write_value(
+    indio_dev: *mut bindings::iio_dev,
+    _chan: *const bindings::iio_chan_spec,
+    _type: bindings::iio_event_type,
+    _dir: bindings::iio_event_direction,
+    info: bindings::iio_event_info,
+    val: c_int,
+    val2: c_int,
+) -> c_int {
+    // SAFETY: As in `motion_read_raw()`.
+    let state = unsafe { Arc::<State>::borrow((*indio_dev).priv_.cast()) };
+    let mut fall = state.fall.lock();
+    match (info, val, val2) {
+        (bindings::iio_event_info_IIO_EV_INFO_VALUE, 1.., 0) => fall.limit = val,
+        (bindings::iio_event_info_IIO_EV_INFO_PERIOD, 0..FALL_PERIOD_MAX_S, 0..1_000_000)
+        | (bindings::iio_event_info_IIO_EV_INFO_PERIOD, FALL_PERIOD_MAX_S, 0) => {
+            fall.period_us = val as u32 * 1_000_000 + val2 as u32;
+        }
+        _ => return EINVAL.to_errno(),
+    }
+    fall.below = 0;
+    0
+}
+
 /// Takes the watermark of a buffer that is about to be enabled: the firmware
 /// gathers that many reports, as far as it can, so that the CPU wakes up once
 /// for all of them. Their times stay those of the samples.
@@ -1050,7 +1271,7 @@ unsafe fn batch_of(dev: *mut bindings::device) -> u32 {
         let indio_dev = kernel::container_of!(dev, bindings::iio_dev, dev);
         Arc::<State>::borrow((*indio_dev).priv_.cast())
     };
-    state.control.batch.load(Relaxed)
+    state.control.gathered()
 }
 
 /// # Safety
@@ -1161,6 +1382,42 @@ fn axis_channel(chan_type: u32, modifier: u32, index: i32) -> bindings::iio_chan
     chan
 }
 
+/// A free fall, as other accelerometers report it: all axes below a limit. The
+/// driver compares the length of all three together, which is a little stricter.
+const FALL_MODIFIER: u32 = bindings::iio_modifier_IIO_MOD_X_AND_Y_AND_Z;
+const FALL_TYPE: bindings::iio_event_type = bindings::iio_event_type_IIO_EV_TYPE_MAG;
+const FALL_DIR: bindings::iio_event_direction = bindings::iio_event_direction_IIO_EV_DIR_FALLING;
+/// `IIO_MOD_EVENT_CODE()` of it.
+const FALL_EVENT: u64 = ((FALL_TYPE as u64) << 56)
+    | ((FALL_DIR as u64) << 48)
+    | ((FALL_MODIFIER as u64) << 40)
+    | ((bindings::BINDINGS_IIO_ACCEL as u64) << 32);
+
+static FALL_SPEC: bindings::iio_event_spec = bindings::iio_event_spec {
+    type_: FALL_TYPE,
+    dir: FALL_DIR,
+    mask_separate: (1usize << bindings::iio_event_info_IIO_EV_INFO_ENABLE)
+        | (1usize << bindings::iio_event_info_IIO_EV_INFO_VALUE)
+        | (1usize << bindings::iio_event_info_IIO_EV_INFO_PERIOD),
+    mask_shared_by_type: 0,
+    mask_shared_by_dir: 0,
+    mask_shared_by_all: 0,
+};
+
+/// The channel that carries the free fall event; it has no value.
+fn fall_channel() -> bindings::iio_chan_spec {
+    let mut chan = bindings::iio_chan_spec {
+        type_: bindings::BINDINGS_IIO_ACCEL,
+        channel2: FALL_MODIFIER as i32,
+        scan_index: -1,
+        event_spec: &FALL_SPEC,
+        num_event_specs: 1,
+        ..Default::default()
+    };
+    chan.set_modified(1);
+    chan
+}
+
 fn timestamp_channel(index: i32) -> bindings::iio_chan_spec {
     bindings::iio_chan_spec {
         type_: bindings::BINDINGS_IIO_TIMESTAMP,
@@ -1179,7 +1436,8 @@ fn timestamp_channel(index: i32) -> bindings::iio_chan_spec {
 }
 
 struct Spec {
-    channels: [bindings::iio_chan_spec; 4],
+    /// The gyroscope has all but the last one.
+    channels: [bindings::iio_chan_spec; 5],
     info: bindings::iio_info,
     _p: PhantomPinned,
 }
@@ -1236,11 +1494,16 @@ impl MotionIio {
                     axis_channel(kind.chan_type, bindings::BINDINGS_IIO_MOD_Y, 1),
                     axis_channel(kind.chan_type, bindings::BINDINGS_IIO_MOD_Z, 2),
                     timestamp_channel(3),
+                    fall_channel(),
                 ],
                 info: bindings::iio_info {
                     read_raw: Some(motion_read_raw),
                     read_avail: Some(motion_read_avail),
                     write_raw: Some(motion_write_raw),
+                    read_event_config: Some(fall_read_config),
+                    write_event_config: Some(fall_write_config),
+                    read_event_value: Some(fall_read_value),
+                    write_event_value: Some(fall_write_value),
                     // Only the M5's firmware takes a batch interval.
                     hwfifo_set_watermark: if kind.protocol.companions {
                         Some(hwfifo_set_watermark)
@@ -1267,6 +1530,7 @@ impl MotionIio {
                 iio: IioPtr(indio_dev),
                 control,
                 sample <- new_spinlock!(Sample::default()),
+                fall <- new_spinlock!(FreeFall::new()),
             }),
             GFP_KERNEL,
         ) {
@@ -1277,13 +1541,14 @@ impl MotionIio {
                 return Err(e);
             }
         };
+        let has_fall = kind.chan_type == bindings::BINDINGS_IIO_ACCEL;
         // SAFETY: `indio_dev` was allocated above and is not registered yet;
         // `spec` is pinned and lives as long as the device.
         unsafe {
             (*indio_dev).priv_ = state.clone().into_foreign().cast();
             (*indio_dev).name = kind.name.as_char_ptr();
             (*indio_dev).channels = spec.channels.as_ptr();
-            (*indio_dev).num_channels = spec.channels.len() as i32;
+            (*indio_dev).num_channels = spec.channels.len() as i32 - i32::from(!has_fall);
             (*indio_dev).info = &spec.info;
             (*indio_dev).modes = bindings::INDIO_DIRECT_MODE as i32;
             (*indio_dev).available_scan_masks = SCAN_MASKS.as_ptr();
@@ -1624,6 +1889,10 @@ mod tests {
     /// goes when that private data is freed, and notes that in `gone`.
     struct FakeAop {
         gone: Arc<Atomic<bool>>,
+        /// The batch interval last written.
+        batch_us: Arc<Atomic<u32>>,
+        /// Starts and stops are refused.
+        refuse: Arc<Atomic<bool>>,
     }
 
     impl Drop for FakeAop {
@@ -1640,7 +1909,12 @@ mod tests {
         ) -> Result {
             write()
         }
-        fn epic_call(&self, _svc: &EPICService, _subtype: u16, _msg: &[u8]) -> Result<u32> {
+        fn epic_call(&self, _svc: &EPICService, _subtype: u16, msg: &[u8]) -> Result<u32> {
+            match (le_u32(msg, 4), le_u32(msg, 8)) {
+                (Some(PROP_BATCH), Some(v)) => self.batch_us.store(v, Relaxed),
+                (Some(PROP_INTERVAL), Some(_)) if self.refuse.load(Relaxed) => return Ok(1),
+                _ => {}
+            }
             Ok(0)
         }
         fn epic_call_ret(
@@ -1715,6 +1989,72 @@ mod tests {
         assert_eq!(batch_us(BATCH_MAX, 800), 31_250);
     }
 
+    /// Feeds `n` samples and returns after which one of them the event came.
+    fn feed(fall: &mut FreeFall, n: u32, xyz: [i32; 3], hz: i32) -> KVec<u32> {
+        let mut events = KVec::new();
+        for i in 1..=n {
+            if fall.feed(xyz, hz, 0) {
+                let _ = events.push(i, GFP_KERNEL);
+            }
+        }
+        events
+    }
+
+    /// A fall is told once, after the period, at every rate; a shorter one and a Mac at rest
+    /// are not, and neither is a fall while the event is off.
+    #[test]
+    fn free_fall() {
+        let rest = [0, 0, -65_536];
+        let falls = [700, -900, 1_200];
+        let mut fall = FreeFall::new();
+        assert!(feed(&mut fall, 100, falls, 100).is_empty());
+
+        fall.on = true;
+        for (hz, at) in [(50, 5), (100, 9), (200, 17), (400, 33), (800, 65)] {
+            assert!(feed(&mut fall, 1_000, rest, hz).is_empty());
+            assert!(feed(&mut fall, at - 1, falls, hz).is_empty());
+            assert!(feed(&mut fall, 1, rest, hz).is_empty());
+            assert_eq!(&feed(&mut fall, 1_000, falls, hz)[..], &[at]);
+        }
+    }
+
+    /// The limit is on the length of all three axes together and belongs to the rest; the
+    /// largest values don't overflow.
+    #[test]
+    fn free_fall_limit() {
+        let mut fall = FreeFall {
+            on: true,
+            period_us: 0,
+            limit: 5_000,
+            below: 0,
+            source: (100, 0),
+        };
+        assert!(!fall.feed([3_000, -4_000, 0], 100, 0));
+        assert!(!fall.feed([0, 3_000, 4_001], 100, 0));
+        assert!(fall.feed([-3_000, 0, 3_999], 100, 0));
+        assert!(!fall.feed([i32::MIN; 3], 100, 0));
+        fall.limit = i32::MAX;
+        assert!(!fall.feed([i32::MIN; 3], 100, 0));
+        assert!(fall.feed([i32::MAX - 1, 0, 0], 100, 0));
+    }
+
+    /// The event keeps the reports running by itself, but not through sleep.
+    #[test]
+    fn event_wants_reports() {
+        let mut s = Stream::<()>::new();
+        s.event_on = true;
+        assert_eq!(s.next_action(), SyncAction::Start { calibrate: true });
+        s.active = true;
+        s.parked = true;
+        assert_eq!(s.next_action(), SyncAction::Stop);
+        s.parked = false;
+        s.buffer_on = true;
+        s.event_on = false;
+        assert_eq!(s.next_action(), SyncAction::None);
+        s.buffer_on = false;
+        assert_eq!(s.next_action(), SyncAction::Stop);
+    }
+
     /// A device resource registered after the IIO device is set up, so that
     /// it is released first: it notes whether the IIO device's private data
     /// was already freed when the release of the resources began.
@@ -1745,7 +2085,14 @@ mod tests {
         let fdev: &faux::Device<Bound> = reg.as_ref();
         let dev: &device::Device<Bound> = fdev.as_ref();
         let plain: &device::Device = dev;
-        let aop: Arc<dyn AOP> = Arc::new(FakeAop { gone: gone.clone() }, GFP_KERNEL)?;
+        let aop: Arc<dyn AOP> = Arc::new(
+            FakeAop {
+                gone: gone.clone(),
+                batch_us: Arc::new(Atomic::new(0), GFP_KERNEL)?,
+                refuse: Arc::new(Atomic::new(false), GFP_KERNEL)?,
+            },
+            GFP_KERNEL,
+        )?;
         let control = Arc::pin_init(
             pin_init!(Control {
                 dev: plain.into(),
@@ -1758,6 +2105,7 @@ mod tests {
                 protocol: ACCEL.protocol,
                 rate_hz: Atomic::new(ACCEL.protocol.default_hz),
                 batch: Atomic::new(1),
+                starts: Atomic::new(0),
                 stream <- new_mutex!(Stream::new()),
                 idle_work <- new_delayed_work!("Control::idle_work"),
             }),
@@ -1795,5 +2143,143 @@ mod tests {
         assert!(!gone_before.load(Relaxed));
         assert!(gone_after_release);
         Ok(())
+    }
+
+    /// Runs `check` with an M5 accelerometer on a fake AOP.
+    fn with_accel(
+        name: &CStr,
+        check: impl FnOnce(&State, &Atomic<u32>, &Atomic<bool>) -> Result,
+    ) -> Result {
+        let batch_us = Arc::new(Atomic::new(0), GFP_KERNEL)?;
+        let refuse = Arc::new(Atomic::new(false), GFP_KERNEL)?;
+        let reg = faux::Registration::new(name, None)?;
+        let fdev: &faux::Device<Bound> = reg.as_ref();
+        let dev: &device::Device<Bound> = fdev.as_ref();
+        let plain: &device::Device = dev;
+        let aop: Arc<dyn AOP> = Arc::new(
+            FakeAop {
+                gone: Arc::new(Atomic::new(false), GFP_KERNEL)?,
+                batch_us: batch_us.clone(),
+                refuse: refuse.clone(),
+            },
+            GFP_KERNEL,
+        )?;
+        let control = Arc::pin_init(
+            pin_init!(Control {
+                dev: plain.into(),
+                aop,
+                service: EPICService {
+                    channel: 0,
+                    endpoint: 0,
+                },
+                packets: [KVec::new(), KVec::new(), KVec::new()],
+                protocol: ACCEL_T8142.protocol,
+                rate_hz: Atomic::new(ACCEL_T8142.protocol.default_hz),
+                batch: Atomic::new(1),
+                starts: Atomic::new(0),
+                stream <- new_mutex!(Stream::new()),
+                idle_work <- new_delayed_work!("Control::idle_work"),
+            }),
+            GFP_KERNEL,
+        )?;
+        let (iio, state) = MotionIio::new(dev, &ACCEL_T8142, control)?;
+        let ret = check(&state, &batch_us, &refuse);
+        drop(iio);
+        ret
+    }
+
+    /// Another rate and a new start of the reports begin the count again, and the fall is told.
+    #[test]
+    fn free_fall_counts_one_start() {
+        let falls = [0; 3];
+        let mut fall = FreeFall::new();
+        fall.switch(true);
+        // 80 ms are 65 samples at 800 Hz and 9 at 100 Hz.
+        for _ in 0..60 {
+            assert!(!fall.feed(falls, 800, 1));
+        }
+        for n in 1..=20 {
+            assert_eq!(fall.feed(falls, 100, 1), n == 9);
+        }
+        fall.switch(true);
+        for _ in 0..8 {
+            assert!(!fall.feed(falls, 100, 1));
+        }
+        for n in 1..=20 {
+            assert_eq!(fall.feed(falls, 100, 2), n == 9);
+        }
+    }
+
+    /// The IIO core sets the watermark some time before it enables the buffer. An event that is
+    /// switched on in between still gets every report by itself.
+    #[test]
+    fn event_between_watermark_and_buffer() -> Result {
+        with_accel(c"iio-aop-motion-start", |state, batch_us, _| {
+            state.control.batch.store(BATCH_MAX, Relaxed);
+            state.set_event(true)?;
+            assert_eq!(state.control.gathered(), 1);
+            state.control.set_buffer(true)?;
+            assert_eq!(batch_us.load(Relaxed), super::batch_us(1, 100));
+            // The rate starts them again.
+            state.control.set_buffer(false)?;
+            state.control.batch.store(BATCH_MAX, Relaxed);
+            state.control.set_rate(200)?;
+            assert_eq!(batch_us.load(Relaxed), super::batch_us(1, 200));
+            // Without the event the buffer gets its watermark.
+            state.set_event(false)?;
+            state.control.batch.store(BATCH_MAX, Relaxed);
+            state.control.set_buffer(true)?;
+            assert_eq!(batch_us.load(Relaxed), super::batch_us(BATCH_MAX, 200));
+            assert_eq!(state.control.gathered(), BATCH_MAX);
+            Ok(())
+        })
+    }
+
+    /// A rate that can't be set leaves the old one, at which the reports go on.
+    #[test]
+    fn failed_stop_keeps_the_rate() -> Result {
+        with_accel(c"iio-aop-motion-rate", |state, _, refuse| {
+            state.set_event(true)?;
+            refuse.store(true, Relaxed);
+            assert!(state.control.set_rate(200).is_err());
+            assert_eq!(state.control.rate_hz.load(Relaxed), 100);
+            assert!(state.control.stream.lock().active);
+            refuse.store(false, Relaxed);
+            state.control.set_rate(200)?;
+            assert_eq!(state.control.rate_hz.load(Relaxed), 200);
+            Ok(())
+        })
+    }
+
+    /// Each start of the reports is a new one for the count of a fall.
+    #[test]
+    fn sleep_and_rate_are_new_starts() -> Result {
+        with_accel(c"iio-aop-motion-starts", |state, _, _| {
+            state.set_event(true)?;
+            let first = state.control.starts.load(Relaxed);
+            state.control.set_parked(true, false)?;
+            state.control.set_parked(false, false)?;
+            assert_eq!(state.control.starts.load(Relaxed), first + 1);
+            state.control.set_rate(200)?;
+            assert_eq!(state.control.starts.load(Relaxed), first + 2);
+            Ok(())
+        })
+    }
+
+    /// After a failed start at resume, switching the event on again starts the reports or
+    /// returns the error.
+    #[test]
+    fn event_after_a_failed_resume() -> Result {
+        with_accel(c"iio-aop-motion-resume", |state, _, refuse| {
+            state.set_event(true)?;
+            state.control.set_parked(true, false)?;
+            refuse.store(true, Relaxed);
+            assert!(state.control.set_parked(false, false).is_err());
+            assert!(state.set_event(true).is_err());
+            refuse.store(false, Relaxed);
+            state.set_event(true)?;
+            assert!(state.control.stream.lock().active);
+            Ok(())
+        })
     }
 }

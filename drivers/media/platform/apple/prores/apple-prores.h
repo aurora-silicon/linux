@@ -353,6 +353,11 @@ int apr_encoder_cmd(struct file *file, void *priv,
 void apr_write(struct apr_dev *apr, u32 reg, u32 val);
 u32 apr_read(struct apr_dev *apr, u32 reg);
 int apr_hw_reset(struct apr_dev *apr);
+int apr_reset_line(struct apr_dev *apr);
+int apr_dart_save(struct device *dart);
+int apr_dart_restore(struct device *dart);
+void apr_kunit_set_reset(struct apr_dev *apr, struct device *dart0,
+			 struct device *dart1);
 void apr_bounce_free(struct apr_dev *apr, struct apr_bounce *b);
 void apr_complete(struct apr_dev *apr, struct apr_job *job);
 int apr_force_suspend(struct device *dev);
@@ -392,6 +397,8 @@ void apr_kunit_get_quarantine_state(struct apr_dev *apr,
 int apr_kunit_job_err(const struct apr_job *job);
 void apr_kunit_set_ctx_file(struct apr_dev *apr, bool decode, struct file *file);
 unsigned int apr_kunit_parked(struct apr_dev *apr, bool decode);
+struct v4l2_m2m_dev *apr_kunit_m2m_init(void);
+int apr_kunit_open_decoder(struct apr_dev *apr, struct file *file);
 int apr_kunit_release_with_ctrl_event(struct apr_dev *apr);
 #endif
 

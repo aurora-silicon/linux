@@ -124,6 +124,10 @@ struct iomfb_atomic_input {
 	bool primary_shown;
 	/* Only the primary plane is attached to the CRTC (no overlays or cursor) */
 	bool primary_only;
+	/* Primary plane FB_DAMAGE_CLIPS present and smaller than a mini-LED zone */
+	bool primary_subzone_damage;
+	u32 primary_damage_px;
+	u64 v27_blm_dirty_gen;
 	/* Of the new CRTC state, and the mode the output scans out (dcp_crtc_phys_mode()) */
 	struct drm_display_mode mode;
 	struct drm_display_mode phys_mode;
@@ -631,6 +635,12 @@ struct apple_dcp_hw_data {
 	 */
 	bool afk_adopt_endpoints;
 	/*
+	 * iBoot leaves the processor asleep, and a boot stage that lit a display
+	 * may have woken it: probe sets @afk_adopt_endpoints for the one that was
+	 * left running (dcp_rtkit_left_running()).
+	 */
+	bool loader_may_start_rtkit;
+	/*
 	 * AFK services are matched by the name in their announcement; the
 	 * properties after it are not parsed (afk_recv_handle_init()).
 	 */
@@ -728,6 +738,11 @@ struct apple_dcp_hw_data {
 	bool bw_scratch_ram;
 	/* Number of per-dcp-index entries in @s2r_layout (0 = single layout). */
 	u8 s2r_indexed_layouts;
+	/*
+	 * A main processor's data on a board without a built-in panel, where it
+	 * drives external outputs as the external processors do (dcp_hw_data()).
+	 */
+	const struct apple_dcp_hw_data *without_panel;
 };
 
 static inline bool dcp_hw_is_h17p_external(const struct apple_dcp_hw_data *hw)
@@ -1108,8 +1123,8 @@ struct apple_dcp {
 	/*
 	 * This panel's firmware is known to blend XRGB's X byte as alpha: the
 	 * alpha-only primaries above, and panels verified to accept opaque-X
-	 * on firmware 27 (T6050 linux#4453, T8152, T8122 linux#7914). Where
-	 * the opaque-X property is sent on firmware 27.
+	 * on firmware 27 (T6050 linux#4453, T8152, T8122 linux#7914, T6030,
+	 * T8132). Where the opaque-X property is sent on firmware 27.
 	 */
 	bool xrgb_x_alpha;
 	bool external;
@@ -1360,8 +1375,6 @@ struct apple_dcp {
 
 	/* swap id of the last completed swap */
 	u32 last_swap_id;
-	/* last_swap_id is only meaningful after the first swap completes */
-	bool have_swap_complete;
 	/* swap id of the last started swap */
 	u32 started_swap_id;
 	/*
@@ -1592,9 +1605,12 @@ struct apple_dcp {
 	bool pmp_req_crtc_on;
 
 	/* Firmware 27 internal-panel static-frame idle cache ("replay") */
+#define DCP_V27_IDLE_MAX_RETIRED	3U
 	spinlock_t v27_idle_lock;
 	struct delayed_work v27_idle_cache_work;
 	struct drm_gem_dma_object *v27_idle_obj;
+	struct drm_gem_dma_object *v27_idle_retired_objs[DCP_V27_IDLE_MAX_RETIRED];
+	unsigned int v27_idle_retired_cnt;
 	size_t v27_idle_obj_size;
 	struct dcp_surface v27_idle_pending_surf;
 	struct dcp_rect v27_idle_pending_src;
@@ -1614,6 +1630,7 @@ struct apple_dcp {
 	u32 v27_idle_state;
 	u32 v27_idle_mem_total;
 	u32 v27_idle_swap_id;
+	u32 v27_idle_surf_id;
 	u8 v27_idle_uses_host;
 	unsigned int v27_idle_fences;
 	bool v27_idle_method_set;
@@ -1637,6 +1654,11 @@ struct apple_dcp {
 	dma_addr_t v27_blm_pending_iova;
 	u32 v27_blm_pending_hz;
 	bool v27_blm_pending_valid;
+	bool v27_blm_pending_skip;
+	u32 v27_blm_skipped_area;
+	u64 v27_blm_dirty_gen;
+	u64 v27_blm_pending_dirty_gen;
+	bool v27_blm_needs_full_settle;
 	struct dcp_surface v27_blm_surf;
 	struct dcp_rect v27_blm_src_rect;
 	struct dcp_rect v27_blm_dst_rect;
@@ -1693,6 +1715,7 @@ struct apple_dcp {
 	bool sleep_v27_unhandled;
 	bool s2r_active;
 	bool s2r_stopped;
+	bool t8152_s2r_stopped;
 	bool s2r_hdmi_irq_disabled;
 	/* DPMS off stopped the firmware and lowered the domains; DPMS on brings them back. */
 	bool dpms_powered_off;
@@ -1813,6 +1836,10 @@ struct apple_dcp {
 	bool surfaces_cleared;
 	bool boot_surface_pending;
 	bool boot_scanout_reserved;
+
+	/* The first power-on must cycle the panel handed over lit. */
+	bool panel_cold_poweron;
+
 	/*
 	 * Boot scanout retirement state (DCP_BOOT_SCANOUT_* bitmask): tracks
 	 * adopted DPTX release, firmware connection state, and startup
@@ -2056,6 +2083,18 @@ struct apple_dcp {
 	bool hdmi_off_unplug_disabled;
 	struct mutex hdmi_off_lock;
 	struct delayed_work hdmi_off_unplug_wq;
+	/*
+	 * Bounded retry when a fixed-HDMI DPTX connect times out on a
+	 * non-external_native pipe (e.g. J314s link fault 23 at probe).
+	 * hdmi_connect_retry_gen advances on cancel and reschedule so a worker
+	 * racing an HPD edge drops its stale retry under dcp_typec_fabric_lock.
+	 */
+	bool hdmi_connect_retry_ready;
+	bool hdmi_connect_retry_disabled;
+	unsigned int hdmi_connect_retries;
+	int hdmi_connect_retry_epoch;
+	atomic_t hdmi_connect_retry_gen;
+	struct delayed_work hdmi_connect_retry_wq;
 	bool typec_follow_start;
 	bool typec_follow_retiring;
 	u64 typec_follow_gen;
@@ -2069,6 +2108,15 @@ struct apple_dcp {
 	u32 typec_reconnect_tries; /* hpd_mutex */
 	u32 typec_reconnect_generation; /* hpd_mutex; independent of the fabric session */
 	struct dcp_fabric_session typec_reconnect_session; /* hpd_mutex */
+	/*
+	 * hpd_mutex: a connect of the attachment of @generation had a call go
+	 * unanswered: its reconnect keeps trying until @until (jiffies).
+	 */
+	struct {
+		bool open;
+		u64 generation;
+		unsigned long until;
+	} typec_late_answer;
 	/* The queued connect must not wake a CRTC turned off (hpd_mutex). */
 	bool typec_reconnect_recovery;
 	/* hpd_mutex: what DRM reports for the external display, and when */
@@ -2461,7 +2509,8 @@ bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp);
 bool iomfb_uses_queue(struct apple_dcp *dcp);
 bool iomfb_present_lost(struct apple_dcp *dcp, bool poweroff);
 void iomfb_present_begun_h17p(struct apple_dcp *dcp, u64 attachment);
-int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
+int iomfb_atomic_input_get(struct apple_dcp *dcp, struct iomfb_atomic_input *in,
+			   struct drm_crtc *crtc,
 			   struct drm_atomic_commit *commit);
 void iomfb_atomic_input_put(struct iomfb_atomic_input *in);
 bool iomfb_end_unplugged_session_h17p(struct apple_dcp *dcp);
@@ -2554,6 +2603,8 @@ void dcp_platform_shutdown(struct platform_device *pdev);
 void dcp_swap_watchdog(struct work_struct *work);
 #if IS_ENABLED(CONFIG_KUNIT)
 int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp);
+void dcp_hdmi_connect_retry_work(struct work_struct *work);
+void dcp_hdmi_connect_retry_stop(struct apple_dcp *dcp);
 #endif
 void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
@@ -2581,6 +2632,7 @@ void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret);
 void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			struct drm_atomic_commit *state, u64 cursor_seq,
 			bool cursor_off, u64 overlay_seq, bool overlay_off);
+extern const struct apple_dcp_hw_data apple_dcp_hw_t6041;
 #endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
@@ -3027,22 +3079,28 @@ static inline u8 dcp_default_scaling_mode(int connector_type)
 }
 
 /*
- * External outputs have a built-in scaler and must support "None" (default)
- * per drm_connector_attach_scaling_mode_property(). Internal eDP panels have
- * no panel scaler and rely on DCP hardware scaling for non-native and
- * synthesized HiDPI modes, so omitting "None" matches i915 and prevents
- * compositors like KWin from resetting scaling_mode to None when selecting
- * kernel-advertised HiDPI modes.
+ * Only built-in panels get the "scaling mode" property.  Mutter takes it as a
+ * promise that the output can scale, whatever its value, and offers modes of
+ * its own next to the display's.  An external display only takes the modes on
+ * the firmware's list, so choosing one of those fails the whole commit and
+ * leaves the other displays without a mode as well.  Its own scaler shows
+ * smaller modes.
  */
-static inline u32 dcp_scaling_mode_mask(int connector_type)
+static inline bool dcp_has_scaling_mode_property(int connector_type)
 {
-	u32 mask = BIT(DRM_MODE_SCALE_FULLSCREEN) |
-		   BIT(DRM_MODE_SCALE_CENTER) |
-		   BIT(DRM_MODE_SCALE_ASPECT);
+	return connector_type == DRM_MODE_CONNECTOR_eDP;
+}
 
-	if (connector_type != DRM_MODE_CONNECTOR_eDP)
-		mask |= BIT(DRM_MODE_SCALE_NONE);
-	return mask;
+/*
+ * Internal eDP panels have no panel scaler and rely on DCP hardware scaling
+ * for non-native and synthesized HiDPI modes, so omitting "None" matches i915
+ * and prevents compositors like KWin from resetting scaling_mode to None when
+ * selecting kernel-advertised HiDPI modes.
+ */
+static inline u32 dcp_scaling_mode_mask(void)
+{
+	return BIT(DRM_MODE_SCALE_FULLSCREEN) | BIT(DRM_MODE_SCALE_CENTER) |
+	       BIT(DRM_MODE_SCALE_ASPECT);
 }
 
 /*
@@ -3161,7 +3219,6 @@ void dcp_queue_typec_reconnect_locked(struct apple_dcp *dcp, unsigned long delay
 extern struct mutex dcp_peer_lock;
 extern struct rw_semaphore dcp_peer_retire_rwsem;
 extern wait_queue_head_t dcp_peer_stop_wq;
-extern const struct attribute_group *dcp_peer_probe_groups[];
 struct device *dcp_peer_idle_get_locked(struct apple_dcp *peer);
 void dcp_peer_idle_put_locked(struct apple_dcp *peer);
 void dcp_peer_idle_drain(struct apple_dcp *dcp);
@@ -3188,6 +3245,7 @@ void dcp_release_rtkit(void *data);
 struct apple_dcp_afkep *dcp_afkep(struct apple_dcp *dcp, u8 endpoint);
 bool dcp_lid_is_closed(void);
 void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged);
+void dcp_hdmi_connect_retry_cancel(struct apple_dcp *dcp);
 void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable);
 void dcp_enable_typec_work(struct apple_dcp *dcp);
 int dcp_ext_pmp_wait_ready(struct device_node *entry,

@@ -39,6 +39,7 @@
 #include <sound/core.h>
 #include <sound/jack.h>
 #include <sound/pcm.h>
+#include <sound/pcm_params.h>
 #include <sound/simple_card_utils.h>
 #include <sound/soc.h>
 #include <sound/soc-jack.h>
@@ -70,9 +71,14 @@
  */
 #define MACAUDIO_MAX_BCLK_FREQ	24576000
 
+/* The speaker protection models are qualified only at this PCM rate. */
+#define MACAUDIO_SPEAKER_RATE	48000
+
 #define SPEAKER_MAGIC_VALUE (s32)0xdec1be15
 /* Primary, Secondary and Speaker Sense */
 #define MACAUDIO_NUM_FE_LINKS	3
+/* Minimum period size in frames for Speaker Sense capture */
+#define MACAUDIO_SENSE_MIN_PERIOD_FRAMES	512
 /* The "Speaker Volume Unlock" lease, in milliseconds */
 #define SPEAKER_LOCK_TIMEOUT 250
 /*
@@ -3569,6 +3575,10 @@ static int macaudio_dpcm_hw_params(struct snd_pcm_substream *substream,
 
 			return 0;
 		} else {
+			/* DPCM can add this route after the front-end was opened. */
+			if (params_rate(params) != MACAUDIO_SPEAKER_RATE)
+				return -EINVAL;
+
 			/*
 			 * Set the sense PCM rate control to inform userspace of the
 			 * new sample rate.
@@ -3609,6 +3619,24 @@ static int macaudio_fe_startup(struct snd_pcm_substream *substream)
 		 * so do not time out.
 		 */
 		substream->wait_time = MAX_SCHEDULE_TIMEOUT;
+
+		/*
+		 * Userspace daemons such as speakersafetyd leave period_size
+		 * unconstrained while negotiating the lowest rate (8 kHz) on
+		 * a stream clocked by the speaker back-end (48 kHz+). Without
+		 * a floor, ALSA picks tiny periods (e.g. 48 frames, 1000 Hz
+		 * ADMAC IRQs at 48 kHz). A 512-frame floor matches the v2
+		 * speaker protection quantum, divides speakersafetyd's
+		 * 4096-frame reads evenly, and stays within 64 KiB DMA
+		 * segments even at 16 channels S32_LE.
+		 */
+		ret = snd_pcm_hw_constraint_minmax(substream->runtime,
+						   SNDRV_PCM_HW_PARAM_PERIOD_SIZE,
+						   MACAUDIO_SENSE_MIN_PERIOD_FRAMES,
+						   UINT_MAX);
+		if (ret < 0)
+			return ret;
+
 		return 0;
 	}
 
@@ -3617,6 +3645,15 @@ static int macaudio_fe_startup(struct snd_pcm_substream *substream)
 					   0, ma->max_channels);
 	if (ret < 0)
 		return ret;
+
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+	    macaudio_fe_drives_speakers(ma, rtd, substream->stream)) {
+		ret = snd_pcm_hw_constraint_single(substream->runtime,
+						   SNDRV_PCM_HW_PARAM_RATE,
+						   MACAUDIO_SPEAKER_RATE);
+		if (ret < 0)
+			return ret;
+	}
 
 	max_rate = MACAUDIO_MAX_BCLK_FREQ / props->bclk_ratio;
 	ret = snd_pcm_hw_constraint_minmax(substream->runtime,
@@ -5703,6 +5740,7 @@ MODULE_LICENSE("GPL");
 #include "macaudio-pm-volumes-test.h"
 #include "macaudio-vlimit-test.h"
 #include "macaudio-iface-test.h"
+#include "macaudio-sense-period-test.h"
 #if IS_ENABLED(CONFIG_OF_OVERLAY)
 #include "macaudio-amp-level-test.h"
 #include "macaudio-of-refcount-test.h"

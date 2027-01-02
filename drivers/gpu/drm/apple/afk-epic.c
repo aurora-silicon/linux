@@ -361,6 +361,11 @@ VISIBLE_IF_KUNIT void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 chann
 		ops = ep->ops;
 	if (!ops)
 		ops = ep->unmatched_ops;
+	if (ops && ops->announce_only) {
+		dev_dbg(ep->dcp->dev, "AFK[ep:%02x]: observed %s on channel %u without OPEN\n",
+			ep->endpoint, service_name, channel);
+		goto free;
+	}
 	if (!ops) {
 		if (!strcmp(service_name, "test-service") ||
 		    !strcmp(service_name, "aop-test") ||
@@ -521,6 +526,10 @@ static void afk_recv_handle_teardown(struct apple_dcp_afkep *ep, u32 channel)
 	afk_remove_service_debugfs(service);
 
 	spin_lock_irqsave(&service->lock, flags);
+	if (!service->fw_closed) {
+		service->fw_closed = true;
+		service->fw_closed_at = ktime_get();
+	}
 	if (service->torndown) {
 		spin_unlock_irqrestore(&service->lock, flags);
 		return;

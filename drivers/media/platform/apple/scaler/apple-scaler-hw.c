@@ -9,6 +9,7 @@
  * values the engine is driven with for those layouts.
  */
 #include <linux/array_size.h>
+#include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/errno.h>
 #include <linux/export.h>
@@ -28,13 +29,25 @@
 
 /*
  * RDMA/WDMA component crossbar: byte k selects component 0..3 of the engine's
- * native B,G,R,A (or Y,Cb,Cr) pipe. 0x03020100 keeps native memory order
- * [B, G, R, A] (V4L2 ABGR32/XBGR32); self-inverse 0x00010203 reverses it to
- * [A, R, G, B] (V4L2 ARGB32/XRGB32).
+ * native [B, G, R, A] (or [Cr, Cb, Y, -]) internal pipe.
+ *
+ * Self-inverse permutations use the same word on both RDMA and WDMA:
+ *  - 0x03020100: [B, G, R, A] (V4L2 ABGR32/XBGR32)
+ *  - 0x00010203: [A, R, G, B] (V4L2 ARGB32/XRGB32)
+ *  - 0x03000102: [R, G, B, A] (V4L2 RGBA32/RGBX32) and [Y, Cb, Cr] (NV12/P010/AL8V)
+ *
+ * Non-involutive permutations use inverse words on RDMA and WDMA:
+ *  - BGRA32/BGRX32 ([A, B, G, R]): RDMA 0x00030201, WDMA 0x02010003
+ *  - NV21/NV21M ([Y, Cr, Cb]):     RDMA 0x03000201, WDMA 0x03010002
  */
 #define ASC_SWIZZLE_IDENTITY	0x03020100
 #define ASC_SWIZZLE_CBCR	0x03000102
 #define ASC_SWIZZLE_ARGB	0x00010203
+#define ASC_SWIZZLE_RGBA	0x03000102
+#define ASC_SWIZZLE_BGRA_RD	0x00030201
+#define ASC_SWIZZLE_BGRA_WR	0x02010003
+#define ASC_SWIZZLE_CRCB_RD	0x03000201
+#define ASC_SWIZZLE_CRCB_WR	0x03010002
 /* Compression word value for the lossless formats */
 #define ASC_LOSSLESS		0x40
 
@@ -42,35 +55,76 @@ static const struct asc_format asc_formats[] = {
 	{
 		/* Bytes B, G, R, A in memory (V4L2 ABGR32, DRM ARGB8888). */
 		.fourcc = V4L2_PIX_FMT_ABGR32, .layout = 0x1, .code = 0x1e,
-		.sampling = 0x0, .swizzle = ASC_SWIZZLE_IDENTITY, .planes = 1,
+		.sampling = 0x0, .swizzle = ASC_SWIZZLE_IDENTITY,
+		.wswizzle = ASC_SWIZZLE_IDENTITY, .planes = 1,
 		.bpp = { 4 }, .hsub = 1, .vsub = 1, .alpha = true,
 	}, {
 		/* Bytes B, G, R, X in memory (V4L2 XBGR32, DRM XRGB8888). */
 		.fourcc = V4L2_PIX_FMT_XBGR32, .layout = 0x1, .code = 0x1e,
-		.sampling = 0x0, .swizzle = ASC_SWIZZLE_IDENTITY, .planes = 1,
+		.sampling = 0x0, .swizzle = ASC_SWIZZLE_IDENTITY,
+		.wswizzle = ASC_SWIZZLE_IDENTITY, .planes = 1,
+		.bpp = { 4 }, .hsub = 1, .vsub = 1,
+	}, {
+		/* Bytes R, G, B, A in memory (V4L2 RGBA32, DRM ABGR8888). */
+		.fourcc = V4L2_PIX_FMT_RGBA32, .layout = 0x1, .code = 0x1e,
+		.sampling = 0x0, .swizzle = ASC_SWIZZLE_RGBA,
+		.wswizzle = ASC_SWIZZLE_RGBA, .planes = 1,
+		.bpp = { 4 }, .hsub = 1, .vsub = 1, .alpha = true,
+	}, {
+		/* Bytes R, G, B, X in memory (V4L2 RGBX32, DRM XBGR8888). */
+		.fourcc = V4L2_PIX_FMT_RGBX32, .layout = 0x1, .code = 0x1e,
+		.sampling = 0x0, .swizzle = ASC_SWIZZLE_RGBA,
+		.wswizzle = ASC_SWIZZLE_RGBA, .planes = 1,
 		.bpp = { 4 }, .hsub = 1, .vsub = 1,
 	}, {
 		/* Bytes A, R, G, B in memory (V4L2 ARGB32), via DMA swizzle. */
 		.fourcc = V4L2_PIX_FMT_ARGB32, .layout = 0x1, .code = 0x1e,
-		.sampling = 0x0, .swizzle = ASC_SWIZZLE_ARGB, .planes = 1,
+		.sampling = 0x0, .swizzle = ASC_SWIZZLE_ARGB,
+		.wswizzle = ASC_SWIZZLE_ARGB, .planes = 1,
 		.bpp = { 4 }, .hsub = 1, .vsub = 1, .alpha = true,
 	}, {
 		/* Bytes X, R, G, B in memory (V4L2 XRGB32), via DMA swizzle. */
 		.fourcc = V4L2_PIX_FMT_XRGB32, .layout = 0x1, .code = 0x1e,
-		.sampling = 0x0, .swizzle = ASC_SWIZZLE_ARGB, .planes = 1,
+		.sampling = 0x0, .swizzle = ASC_SWIZZLE_ARGB,
+		.wswizzle = ASC_SWIZZLE_ARGB, .planes = 1,
+		.bpp = { 4 }, .hsub = 1, .vsub = 1,
+	}, {
+		/* Bytes A, B, G, R in memory (V4L2 BGRA32), via DMA swizzle. */
+		.fourcc = V4L2_PIX_FMT_BGRA32, .layout = 0x1, .code = 0x1e,
+		.sampling = 0x0, .swizzle = ASC_SWIZZLE_BGRA_RD,
+		.wswizzle = ASC_SWIZZLE_BGRA_WR, .planes = 1,
+		.bpp = { 4 }, .hsub = 1, .vsub = 1, .alpha = true,
+	}, {
+		/* Bytes X, B, G, R in memory (V4L2 BGRX32), via DMA swizzle. */
+		.fourcc = V4L2_PIX_FMT_BGRX32, .layout = 0x1, .code = 0x1e,
+		.sampling = 0x0, .swizzle = ASC_SWIZZLE_BGRA_RD,
+		.wswizzle = ASC_SWIZZLE_BGRA_WR, .planes = 1,
 		.bpp = { 4 }, .hsub = 1, .vsub = 1,
 	}, {
 		.fourcc = V4L2_PIX_FMT_NV12M, .layout = 0xc, .code = 0x1,
-		.sampling = 0x6, .swizzle = ASC_SWIZZLE_CBCR, .planes = 2,
+		.sampling = 0x6, .swizzle = ASC_SWIZZLE_CBCR,
+		.wswizzle = ASC_SWIZZLE_CBCR, .planes = 2,
 		.bpp = { 1, 2 }, .hsub = 2, .vsub = 2, .yuv = true,
 	}, {
 		.fourcc = V4L2_PIX_FMT_NV12, .layout = 0xc, .code = 0x1,
-		.sampling = 0x6, .swizzle = ASC_SWIZZLE_CBCR, .planes = 2,
+		.sampling = 0x6, .swizzle = ASC_SWIZZLE_CBCR,
+		.wswizzle = ASC_SWIZZLE_CBCR, .planes = 2,
+		.bpp = { 1, 2 }, .hsub = 2, .vsub = 2, .yuv = true,
+	}, {
+		.fourcc = V4L2_PIX_FMT_NV21M, .layout = 0xc, .code = 0x1,
+		.sampling = 0x6, .swizzle = ASC_SWIZZLE_CRCB_RD,
+		.wswizzle = ASC_SWIZZLE_CRCB_WR, .planes = 2,
+		.bpp = { 1, 2 }, .hsub = 2, .vsub = 2, .yuv = true,
+	}, {
+		.fourcc = V4L2_PIX_FMT_NV21, .layout = 0xc, .code = 0x1,
+		.sampling = 0x6, .swizzle = ASC_SWIZZLE_CRCB_RD,
+		.wswizzle = ASC_SWIZZLE_CRCB_WR, .planes = 2,
 		.bpp = { 1, 2 }, .hsub = 2, .vsub = 2, .yuv = true,
 	}, {
 		/* 10 bits in the top of each 16-bit sample. */
 		.fourcc = V4L2_PIX_FMT_P010, .layout = 0xc, .code = 0x2,
-		.sampling = 0x12, .swizzle = ASC_SWIZZLE_CBCR, .planes = 2,
+		.sampling = 0x12, .swizzle = ASC_SWIZZLE_CBCR,
+		.wswizzle = ASC_SWIZZLE_CBCR, .planes = 2,
 		.bpp = { 2, 4 }, .hsub = 2, .vsub = 2, .yuv = true, .wide = true,
 	}, {
 		/*
@@ -90,7 +144,8 @@ static const struct asc_format asc_formats[] = {
 	}, {
 		/* The AVE temporal filter's picture form; one buffer, four regions. */
 		.fourcc = V4L2_PIX_FMT_APPLE_L8V0, .layout = 0xc, .code = 0x78,
-		.sampling = 0x46, .swizzle = ASC_SWIZZLE_CBCR, .planes = 2,
+		.sampling = 0x46, .swizzle = ASC_SWIZZLE_CBCR,
+		.wswizzle = ASC_SWIZZLE_CBCR, .planes = 2,
 		.bpp = { 1, 2 }, .hsub = 2, .vsub = 2, .yuv = true, .lossless = true,
 	}, {
 		/* Apple Interchange 8-bit 4:2:0 (MSR23). */
@@ -211,8 +266,200 @@ static s16 asc_q12(s64 num, s64 den, s64 sn, s64 sd)
 #define ASC_LUMA_BLACK	(0x1010 << 8)
 #define ASC_CHROMA_MID	(0x8020 << 8)
 
+static enum v4l2_ycbcr_encoding asc_norm_enc(enum v4l2_ycbcr_encoding enc)
+{
+	switch (enc) {
+	case V4L2_YCBCR_ENC_601:
+	case V4L2_YCBCR_ENC_XV601:
+		return V4L2_YCBCR_ENC_601;
+	case V4L2_YCBCR_ENC_709:
+	case V4L2_YCBCR_ENC_XV709:
+		return V4L2_YCBCR_ENC_709;
+	default:
+		return enc;
+	}
+}
+
+static bool asc_desc_limited(const struct asc_csc_desc *d)
+{
+	if (d->yuv)
+		return d->quant != V4L2_QUANTIZATION_FULL_RANGE;
+	return d->quant == V4L2_QUANTIZATION_LIM_RANGE;
+}
+
+/* Reduced range scale ratio (dst_span / src_span) cancelling the common /255. */
+static void asc_range_scale(bool src_lim, s64 src_span, bool dst_lim, s64 dst_span,
+			    s64 *sn, s64 *sd)
+{
+	if (src_lim && dst_lim) {
+		*sn = src_span == dst_span ? 1 : dst_span;
+		*sd = src_span == dst_span ? 1 : src_span;
+	} else if (dst_lim) {
+		*sn = dst_span;
+		*sd = 255;
+	} else if (src_lim) {
+		*sn = 255;
+		*sd = src_span;
+	} else {
+		*sn = 1;
+		*sd = 1;
+	}
+}
+
 /**
- * asc_csc_compute - colour conversion between Y'CbCr and R'G'B'
+ * asc_csc_needed - whether converting @src to @dst requires the CSC block
+ * @src: source colour space and quantization
+ * @dst: destination colour space and quantization
+ *
+ * Return: true when the families, Y'CbCr encodings, or quantization ranges differ.
+ */
+bool asc_csc_needed(const struct asc_csc_desc *src,
+		    const struct asc_csc_desc *dst)
+{
+	if (!src || !dst)
+		return false;
+	if (src->yuv != dst->yuv)
+		return true;
+	if (asc_desc_limited(src) != asc_desc_limited(dst))
+		return true;
+	if (src->yuv)
+		return asc_norm_enc(src->enc) != asc_norm_enc(dst->enc);
+	return false;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_csc_needed);
+
+/**
+ * asc_csc_compute_pair - colour and range conversion for any src/dst pair
+ * @src: source colour space, encoding and quantization
+ * @dst: destination colour space, encoding and quantization
+ * @csc: result in register encoding
+ *
+ * Computes a single-pass affine 3x3 matrix and offsets for Y'CbCr <-> R'G'B',
+ * Y'CbCr -> Y'CbCr (matrix and/or range conversion), or R'G'B' -> R'G'B'
+ * (range conversion) in exact rational arithmetic rounded once to Q3.12.
+ *
+ * Return: 0, or -EINVAL for an encoding the matrix cannot express.
+ */
+int asc_csc_compute_pair(const struct asc_csc_desc *src,
+			 const struct asc_csc_desc *dst,
+			 struct asc_csc *csc)
+{
+	const s64 one = 10000;
+	bool slim, dlim;
+	s64 ysn, ysd, csn, csd;
+	int i;
+
+	if (!src || !dst || !csc)
+		return -EINVAL;
+	slim = asc_desc_limited(src);
+	dlim = asc_desc_limited(dst);
+	memset(csc, 0, sizeof(*csc));
+
+	if (src->yuv && !dst->yuv) {
+		struct asc_luma l;
+		s64 kg;
+
+		if (asc_luma_coefs(src->enc, &l))
+			return -EINVAL;
+		kg = one - l.kr - l.kb;
+		asc_range_scale(slim, 219, dlim, 219, &ysn, &ysd);
+		asc_range_scale(slim, 224, dlim, 219, &csn, &csd);
+		/* R = Y + 2(1-Kr) Cr, B = Y + 2(1-Kb) Cb, G from Y = Kr R + Kg G + Kb B */
+		for (i = 0; i < 3; i++)
+			csc->coef[i][0] = asc_q12(1, 1, ysn, ysd);
+		csc->coef[0][2] = asc_q12(2 * (one - l.kr), one, csn, csd);
+		csc->coef[1][1] = asc_q12(-2 * l.kb * (one - l.kb), one * kg, csn, csd);
+		csc->coef[1][2] = asc_q12(-2 * l.kr * (one - l.kr), one * kg, csn, csd);
+		csc->coef[2][1] = asc_q12(2 * (one - l.kb), one, csn, csd);
+		csc->pre[0] = slim ? -ASC_LUMA_BLACK : 0;
+		csc->pre[1] = -ASC_CHROMA_MID;
+		csc->pre[2] = -ASC_CHROMA_MID;
+		if (dlim)
+			for (i = 0; i < 3; i++)
+				csc->post[i] = ASC_LUMA_BLACK;
+		return 0;
+	}
+
+	if (!src->yuv && dst->yuv) {
+		struct asc_luma l;
+		s64 kg;
+
+		if (asc_luma_coefs(dst->enc, &l))
+			return -EINVAL;
+		kg = one - l.kr - l.kb;
+		asc_range_scale(slim, 219, dlim, 219, &ysn, &ysd);
+		asc_range_scale(slim, 219, dlim, 224, &csn, &csd);
+		/* Y = Kr R + Kg G + Kb B, Cb = (B - Y) / 2(1-Kb), Cr = (R - Y) / 2(1-Kr) */
+		csc->coef[0][0] = asc_q12(l.kr, one, ysn, ysd);
+		csc->coef[0][1] = asc_q12(kg, one, ysn, ysd);
+		csc->coef[0][2] = asc_q12(l.kb, one, ysn, ysd);
+		csc->coef[1][0] = asc_q12(-l.kr, 2 * (one - l.kb), csn, csd);
+		csc->coef[1][1] = asc_q12(-kg, 2 * (one - l.kb), csn, csd);
+		csc->coef[1][2] = asc_q12(1, 2, csn, csd);
+		csc->coef[2][0] = asc_q12(1, 2, csn, csd);
+		csc->coef[2][1] = asc_q12(-kg, 2 * (one - l.kr), csn, csd);
+		csc->coef[2][2] = asc_q12(-l.kb, 2 * (one - l.kr), csn, csd);
+		if (slim)
+			for (i = 0; i < 3; i++)
+				csc->pre[i] = -ASC_LUMA_BLACK;
+		csc->post[0] = dlim ? ASC_LUMA_BLACK : 0;
+		csc->post[1] = ASC_CHROMA_MID;
+		csc->post[2] = ASC_CHROMA_MID;
+		return 0;
+	}
+
+	if (!src->yuv && !dst->yuv) {
+		s16 diag;
+
+		asc_range_scale(slim, 219, dlim, 219, &ysn, &ysd);
+		diag = asc_q12(1, 1, ysn, ysd);
+		for (i = 0; i < 3; i++) {
+			csc->coef[i][i] = diag;
+			csc->pre[i] = slim ? -ASC_LUMA_BLACK : 0;
+			csc->post[i] = dlim ? ASC_LUMA_BLACK : 0;
+		}
+		return 0;
+	}
+
+	/* Y'CbCr -> Y'CbCr: exact composition M_r2y(dst) * M_y2r(src). */
+	{
+		struct asc_luma l1, l2;
+		s64 kg1, kg2, ycn, ycd;
+
+		if (asc_luma_coefs(src->enc, &l1) || asc_luma_coefs(dst->enc, &l2))
+			return -EINVAL;
+		kg1 = one - l1.kr - l1.kb;
+		kg2 = one - l2.kr - l2.kb;
+		asc_range_scale(slim, 219, dlim, 219, &ysn, &ysd);
+		asc_range_scale(slim, 224, dlim, 219, &ycn, &ycd);
+		asc_range_scale(slim, 224, dlim, 224, &csn, &csd);
+
+		csc->coef[0][0] = asc_q12(1, 1, ysn, ysd);
+		csc->coef[0][1] = asc_q12(2 * (one - l1.kb) * (l2.kb * kg1 - kg2 * l1.kb),
+					  one * one * kg1, ycn, ycd);
+		csc->coef[0][2] = asc_q12(2 * (one - l1.kr) * (l2.kr * kg1 - kg2 * l1.kr),
+					  one * one * kg1, ycn, ycd);
+		csc->coef[1][1] = asc_q12((one - l1.kb) * (kg2 * l1.kb + (one - l2.kb) * kg1),
+					  one * (one - l2.kb) * kg1, csn, csd);
+		csc->coef[1][2] = asc_q12((one - l1.kr) * (kg2 * l1.kr - l2.kr * kg1),
+					  one * (one - l2.kb) * kg1, csn, csd);
+		csc->coef[2][1] = asc_q12((one - l1.kb) * (kg2 * l1.kb - l2.kb * kg1),
+					  one * (one - l2.kr) * kg1, csn, csd);
+		csc->coef[2][2] = asc_q12((one - l1.kr) * ((one - l2.kr) * kg1 + kg2 * l1.kr),
+					  one * (one - l2.kr) * kg1, csn, csd);
+		csc->pre[0] = slim ? -ASC_LUMA_BLACK : 0;
+		csc->pre[1] = -ASC_CHROMA_MID;
+		csc->pre[2] = -ASC_CHROMA_MID;
+		csc->post[0] = dlim ? ASC_LUMA_BLACK : 0;
+		csc->post[1] = ASC_CHROMA_MID;
+		csc->post[2] = ASC_CHROMA_MID;
+		return 0;
+	}
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_csc_compute_pair);
+
+/**
+ * asc_csc_compute - colour conversion between Y'CbCr and full-range R'G'B'
  * @enc: Y'CbCr encoding (luma coefficients)
  * @quant: range of the Y'CbCr side (the R'G'B' side is full range)
  * @yuv_to_rgb: direction
@@ -224,47 +471,11 @@ int asc_csc_compute(enum v4l2_ycbcr_encoding enc,
 		    enum v4l2_quantization quant, bool yuv_to_rgb,
 		    struct asc_csc *csc)
 {
-	const s64 one = 10000;
-	bool limited = quant != V4L2_QUANTIZATION_FULL_RANGE;
-	/* Range scales: luma 219/255 and chroma 224/255 for limited range. */
-	s64 yn = limited ? 219 : 1, yd = limited ? 255 : 1;
-	s64 cn = limited ? 224 : 1, cd = limited ? 255 : 1;
-	struct asc_luma l;
-	s64 kg;
-	int i;
+	struct asc_csc_desc yuv = { .yuv = true, .enc = enc, .quant = quant };
+	struct asc_csc_desc rgb = { .yuv = false, .quant = V4L2_QUANTIZATION_FULL_RANGE };
 
-	if (!csc || asc_luma_coefs(enc, &l))
-		return -EINVAL;
-	kg = one - l.kr - l.kb;
-	memset(csc, 0, sizeof(*csc));
-
-	if (yuv_to_rgb) {
-		/* R = Y + 2(1-Kr) Cr, B = Y + 2(1-Kb) Cb, G from Y = Kr R + Kg G + Kb B */
-		for (i = 0; i < 3; i++)
-			csc->coef[i][0] = asc_q12(1, 1, yd, yn);
-		csc->coef[0][2] = asc_q12(2 * (one - l.kr), one, cd, cn);
-		csc->coef[1][1] = asc_q12(-2 * l.kb * (one - l.kb), one * kg, cd, cn);
-		csc->coef[1][2] = asc_q12(-2 * l.kr * (one - l.kr), one * kg, cd, cn);
-		csc->coef[2][1] = asc_q12(2 * (one - l.kb), one, cd, cn);
-		csc->pre[0] = limited ? -ASC_LUMA_BLACK : 0;
-		csc->pre[1] = -ASC_CHROMA_MID;
-		csc->pre[2] = -ASC_CHROMA_MID;
-	} else {
-		/* Y = Kr R + Kg G + Kb B, Cb = (B - Y) / 2(1-Kb), Cr = (R - Y) / 2(1-Kr) */
-		csc->coef[0][0] = asc_q12(l.kr, one, yn, yd);
-		csc->coef[0][1] = asc_q12(kg, one, yn, yd);
-		csc->coef[0][2] = asc_q12(l.kb, one, yn, yd);
-		csc->coef[1][0] = asc_q12(-l.kr, 2 * (one - l.kb), cn, cd);
-		csc->coef[1][1] = asc_q12(-kg, 2 * (one - l.kb), cn, cd);
-		csc->coef[1][2] = asc_q12(1, 2, cn, cd);
-		csc->coef[2][0] = asc_q12(1, 2, cn, cd);
-		csc->coef[2][1] = asc_q12(-kg, 2 * (one - l.kr), cn, cd);
-		csc->coef[2][2] = asc_q12(-l.kb, 2 * (one - l.kr), cn, cd);
-		csc->post[0] = limited ? ASC_LUMA_BLACK : 0;
-		csc->post[1] = ASC_CHROMA_MID;
-		csc->post[2] = ASC_CHROMA_MID;
-	}
-	return 0;
+	return asc_csc_compute_pair(yuv_to_rgb ? &yuv : &rgb,
+				    yuv_to_rgb ? &rgb : &yuv, csc);
 }
 EXPORT_SYMBOL_IF_KUNIT(asc_csc_compute);
 
@@ -397,7 +608,7 @@ static void asc_emit_image(struct asc_emit *e, const struct asc_dma_regs *r,
 	}
 	for (i = 0; i < 3; i++)
 		asc_emit(e, r->offset + 4 * i, i < f->planes ? off[i] : 0);
-	asc_emit(e, r->swizzle, f->swizzle);
+	asc_emit(e, r->swizzle, r->flag ? f->wswizzle : f->swizzle);
 	asc_emit(e, r->size, img->width);
 	asc_emit(e, r->size + 4, img->height);
 	for (i = 0; i < 3; i++) {
@@ -454,11 +665,12 @@ static void asc_emit_chroma(struct asc_emit *e, const struct asc_job *job)
 	static const u32 dither[16] = { 0, 2, 0, 2, 3, 1, 3, 1, 0, 2, 0, 2, 3, 1, 3, 1 };
 	const struct asc_format *s = job->src.fmt, *d = job->dst.fmt;
 	/*
-	 * Same subsampling on both sides at 1:1: chroma passes through untouched.
-	 * A scaled job filters 4:4:4, so chroma is upsampled and downsampled.
+	 * Same subsampling on both sides at 1:1 without CSC: chroma passes
+	 * through untouched. Scaled jobs and CSC jobs run in 4:4:4, so chroma
+	 * is upsampled ahead of the scaler/CSC and downsampled afterwards.
 	 */
 	bool same = s->yuv && d->yuv && s->hsub == d->hsub && s->vsub == d->vsub &&
-		    !asc_job_scaled(job);
+		    !asc_job_scaled(job) && !job->csc;
 	bool up_on = s->yuv && s->hsub > 1 && !same;
 	unsigned int i;
 
@@ -696,13 +908,19 @@ static void asc_emit_axis(struct asc_emit *e, const struct asc_job *job, bool ho
 {
 	u32 base = horizontal ? 0x2000 : 0x1000;
 	unsigned int taps = horizontal ? 15 : 9, t, s;
-	u32 in = horizontal ? job->src.width : job->src.height;
-	u32 out = horizontal ? job->dst.width : job->dst.height;
+	u32 sw, sh;
+	u32 in, out;
 	u32 flags = job->src.fmt->yuv && job->src.fmt->hsub > 1 ? BIT(1) : 0;
-	u32 step = asc_scale_ratio(in, out), inv = asc_scale_ratio(out, in);
+	u32 step, inv;
 	const struct asc_filter *f = NULL;
 	bool sub_to_sub = flags && job->dst.fmt->yuv && job->dst.fmt->hsub > 1;
 	s32 init = 0, cinit;
+
+	asc_job_src_dims(job, &sw, &sh);
+	in = horizontal ? sw : sh;
+	out = horizontal ? job->dst.width : job->dst.height;
+	step = asc_scale_ratio(in, out);
+	inv = asc_scale_ratio(out, in);
 
 	if (in != out) {
 		f = asc_filter_for(step);
@@ -779,13 +997,43 @@ static void asc_emit_csc(struct asc_emit *e, const struct asc_csc *csc)
 /* Control words the engine is driven with for every job on macOS. */
 static const struct asc_reg asc_job_fixed[] = {
 	{ 0x000e4, 0x00000000 }, { 0x000e8, 0x00000038 }, { 0x00124, 0x00000000 },
-	{ 0x00380, 0x00000000 }, { 0x03000, 0x00000000 }, { 0x07418, 0xffffffff },
+	{ 0x03000, 0x00000000 }, { 0x07418, 0xffffffff },
 	{ 0x16000, 0x00000000 }, { 0x16004, 0x244024c0 }, { 0x16080, 0x00000000 },
 	{ 0x16084, 0x0b710367 }, { 0x16088, 0x00000128 }, { 0x16504, 0x02000500 },
 	{ 0x16508, 0x00003200 }, { 0x1651c, 0x00851400 }, { 0x16534, 0x00000008 },
 	{ 0x16568, 0x00250500 }, { 0x16588, 0x00496513 }, { 0x16600, 0x00000015 },
 	{ 0x16800, 0x00000000 }, { 0x25080, 0x00000000 },
 };
+
+/*
+ * Orientation control at ASC_FLIP_ROTATE (0x380): bits 1:0 encode clockwise
+ * quarter turns (0, 90, 180, 270), bit 2 mirrors top-to-bottom, and bit 3
+ * mirrors left-to-right. Reduce every (rotate, hflip, vflip) combination to
+ * its canonical D4 representation (clockwise rotation followed by mirroring
+ * the rotated picture).
+ */
+static u32 asc_job_orient(const struct asc_job *job)
+{
+	unsigned int rot = job->rotate / 90;
+	bool h = job->hflip, v = job->vflip;
+
+	if (h && v) {
+		rot = (rot + 2) & 3;
+		h = false;
+		v = false;
+	}
+	if (rot == 2 && (h || v)) {
+		rot = 0;
+		swap(h, v);
+	}
+	if (rot == 3 && (h || v)) {
+		rot = 1;
+		swap(h, v);
+	}
+	return FIELD_PREP(ASC_FLIP_ROTATE_ROT_MASK, rot) |
+	       (v ? ASC_FLIP_ROTATE_VFLIP : 0) |
+	       (h ? ASC_FLIP_ROTATE_HFLIP : 0);
+}
 
 /*
  * The MSR20 generation (M4, M4 Pro/Max, A18 Pro) has a control block at
@@ -873,34 +1121,43 @@ int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max
 	const struct asc_format *s, *d;
 	struct asc_emit e = { .w = w, .max = max };
 	unsigned int i;
+	u32 sw, sh;
 
 	if (!job || (!w && max) || (job->msr10 && job->msr20))
+		return -EINVAL;
+	if (job->rotate % 90 || job->rotate > 270)
 		return -EINVAL;
 	/* Destination compose is applied to dst.dva by the caller. */
 	if (job->dst.left || job->dst.top || job->dst.buf_width || job->dst.buf_height)
 		return -EINVAL;
 	s = job->src.fmt;
 	d = job->dst.fmt;
+	asc_job_src_dims(job, &sw, &sh);
 	if (!asc_image_ok(&job->src, job->msr10) || !asc_image_ok(&job->dst, job->msr10) ||
-	    !asc_scale_ok(job->src.width, job->dst.width) ||
-	    !asc_scale_ok(job->src.height, job->dst.height))
+	    !asc_scale_ok(sw, job->dst.width) ||
+	    !asc_scale_ok(sh, job->dst.height))
 		return -EINVAL;
 	/* The lossless layouts are converted at 1:1 only. */
 	if ((s->lossless || d->lossless) && asc_job_scaled(job))
 		return -EINVAL;
-	/* Y'CbCr <-> R'G'B' needs a matrix; same-family jobs must not have one. */
-	if ((s->yuv != d->yuv) != !!job->csc)
+	/*
+	 * Y'CbCr <-> R'G'B' requires a matrix; same-family jobs may also carry
+	 * one for colourimetry or quantization range conversion.
+	 */
+	if (s->yuv != d->yuv && !job->csc)
 		return -EINVAL;
 
 	asc_emit(&e, ASC_CSC_CTRL, ASC_CSC_CTRL_BYPASS);
 	asc_emit_image(&e, job->msr10 ? &asc_rdma_msr10 : &asc_rdma, &job->src);
 	asc_emit_image(&e, job->msr10 ? &asc_wdma_msr10 : &asc_wdma, &job->dst);
+	asc_emit(&e, ASC_FLIP_ROTATE, asc_job_orient(job));
 	asc_emit_memory(&e, job);
 	/*
 	 * Alpha fill: constant opaque alpha for R'G'B' written from a source
 	 * without alpha. The engine applies fill on internal channel 3 before
-	 * WDMA swizzle (byte 3 for ABGR32/XBGR32, byte 0 for ARGB32/XRGB32),
-	 * and writes XBGR32/XRGB32 destinations just like ABGR32/ARGB32.
+	 * WDMA swizzle (byte 3 for ABGR32/XBGR32/RGBA32/RGBX32, byte 0 for
+	 * ARGB32/XRGB32/BGRA32/BGRX32), and writes X* destinations just like
+	 * their A* counterparts.
 	 */
 	asc_emit(&e, 0x8c, (!d->yuv && !s->alpha ? BIT(31) : 0) | 0xffff);
 	asc_emit_chroma(&e, job);

@@ -221,6 +221,7 @@ struct apple_epic_service {
 	u32 channel;
 	bool enabled;
 	bool torndown;
+	bool fw_closed;
 	void *cookie;
 	char name[33];
 	s64 unit;

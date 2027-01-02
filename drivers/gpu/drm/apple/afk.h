@@ -83,6 +83,9 @@ struct apple_epic_service {
 	u32 channel;
 	bool enabled;
 	bool torndown;
+	/* The firmware itself closed @channel, and when (lock). */
+	bool fw_closed;
+	ktime_t fw_closed_at;
 
 	/* Provider-owned prepare/init ticket; AFK core never interprets it. */
 	struct { u64 generation, epoch; } admission;
@@ -142,6 +145,8 @@ struct apple_epic_service_ops {
 	bool singleton;
 	/* AFKV2: the provider sends this service's OPEN itself, afk_service_open(). */
 	bool open_later;
+	/* EPIC: recognize the announcement without allocating a slot or sending OPEN. */
+	bool announce_only;
 	/* Compact EPIC: do not send compact start (0x12) on announcement. */
 	bool defer_start;
 
@@ -436,6 +441,40 @@ static inline bool afk_service_reclaimable(struct apple_epic_service *service)
 		 bitmap_empty(service->cmd_map, MAX_PENDING_CMDS));
 }
 
+/* How long after the firmware's close a late reply may still hold a sleep */
+#define AFK_CLOSED_REPLY_MS	200
+
+/*
+ * Whether no command of @service needs to hold a sleep. The firmware may
+ * never answer a command left open on an interface it closed. Once
+ * AFK_CLOSED_REPLY_MS have passed since that close, a command nobody waits
+ * for is taken as lost. Its slot and DMA buffers stay reserved: a late reply
+ * still finds them (free_on_ack). @lost, if given, counts those commands.
+ */
+static inline bool afk_service_sleep_idle(struct apple_epic_service *service,
+					  ktime_t now, unsigned int *lost)
+{
+	unsigned long flags;
+	unsigned int idx, n = 0;
+	bool closed, idle = true;
+
+	spin_lock_irqsave(&service->lock, flags);
+	closed = service->fw_closed && service->torndown && !service->enabled &&
+		 ktime_ms_delta(now, service->fw_closed_at) >= AFK_CLOSED_REPLY_MS;
+	for_each_set_bit(idx, service->cmd_map, MAX_PENDING_CMDS) {
+		if (!closed || service->cmds[idx].completion ||
+		    !service->cmds[idx].free_on_ack) {
+			idle = false;
+			break;
+		}
+		n++;
+	}
+	spin_unlock_irqrestore(&service->lock, flags);
+	if (idle && lost)
+		*lost += n;
+	return idle;
+}
+
 static inline bool
 afk_service_reinit(struct apple_epic_service *service,
 		   struct apple_dcp_afkep *ep,
@@ -449,6 +488,7 @@ afk_service_reinit(struct apple_epic_service *service,
 	if (reusable) {
 		service->enabled = !ops->prepare;
 		service->torndown = false;
+		service->fw_closed = false;
 		service->ops = ops;
 		service->ep = ep;
 		service->channel = channel;
@@ -800,6 +840,8 @@ int afk_service_open(struct apple_epic_service *service);
 void afk_cancel_commands(struct apple_dcp_afkep *ep);
 /* A sampled host boundary, never a remote-producer or DMA fence. */
 bool afk_host_idle(struct apple_dcp_afkep *ep);
+/* As afk_host_idle(), but for commands lost with an interface the firmware closed. */
+bool afk_host_sleep_idle(struct apple_dcp_afkep *ep, unsigned int *lost);
 
 unsigned int afk_compact_orphans_drop(struct apple_dcp_afkep *ep);
 bool afk_compact_orphans_pending(struct apple_dcp_afkep *ep);
@@ -840,6 +882,10 @@ int afk_send_command_timeout(struct apple_epic_service *service, u8 type,
 int afk_send_command_len(struct apple_epic_service *service, u8 type,
 			 const void *payload, size_t payload_len, void *output,
 			 size_t output_len, u32 *retcode, size_t *received);
+int afk_send_command_timeout_len(struct apple_epic_service *service, u8 type,
+				 const void *payload, size_t payload_len,
+				 void *output, size_t output_len, u32 *retcode,
+				 unsigned int timeout_ms, size_t *received);
 unsigned int afk_service_timeout_ms(struct apple_epic_service *service);
 int afk_service_call(struct apple_epic_service *service, u16 group, u32 command,
 		     const void *data, size_t data_len, size_t data_pad,
@@ -864,6 +910,7 @@ int afk_service_call_timeout_len(struct apple_epic_service *service, u16 group,
 				 size_t *received);
 bool afk_service_call_ring_unread(struct apple_epic_service *service, u16 group,
 				  u32 command, const void *data, size_t data_len);
+unsigned int afk_service_pending_cmds(struct apple_epic_service *service);
 int afk_service_call_nowait(struct apple_epic_service *service, u16 group,
 			    u32 command, const void *data, size_t data_len,
 			    size_t data_pad, size_t output_pad);
@@ -879,6 +926,12 @@ int afk_service_call_ticket(struct apple_epic_service *service, u16 group,
 int afk_send_command_with_reply_len(struct apple_epic_service *service, u8 type,
 		const void *payload, size_t payload_len, void *output,
 		size_t output_len, u32 *retcode, size_t *reply_len);
+int afk_send_command_with_reply_len_timeout(struct apple_epic_service *service,
+					    u8 type, const void *payload,
+					    size_t payload_len, void *output,
+					    size_t output_len, u32 *retcode,
+					    unsigned int timeout_ms,
+					    size_t *reply_len);
 int afk_service_call_with_reply_len(struct apple_epic_service *service,
 		u16 group, u32 command, const void *data, size_t data_len,
 		size_t data_pad, void *output, size_t output_len,

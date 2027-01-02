@@ -128,12 +128,11 @@ static const char *dummycon_startup(void)
 
 static void dummycon_init(struct vc_data *vc, bool init)
 {
-    vc->vc_can_do_color = 1;
-    if (init) {
-	vc->vc_cols = DUMMY_COLUMNS;
-	vc->vc_rows = DUMMY_ROWS;
-    } else
-	vc_resize(vc, DUMMY_COLUMNS, DUMMY_ROWS);
+	vc->vc_can_do_color = 1;
+	if (init) {
+		vc->vc_cols = DUMMY_COLUMNS;
+		vc->vc_rows = DUMMY_ROWS;
+	}
 }
 
 static void dummycon_deinit(struct vc_data *vc) { }

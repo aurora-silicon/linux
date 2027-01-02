@@ -30,6 +30,8 @@ static atomic64_t apple_pmp_telemetry_generation = ATOMIC64_INIT(0);
 
 struct apple_pmp_temp_layout {
 	const struct apple_pmp_temp_record *records;
+	const struct apple_pmp_temp_format *fmt;
+	const struct apple_pmp_temp_format *fallback_fmt;
 	/* Every record counts towards the hotspot, @named have a channel too. */
 	unsigned int count;
 	unsigned int named;
@@ -109,16 +111,28 @@ static void apple_pmp_temps_locate(struct work_struct *work)
 	data = readl_relaxed(sensors->sram + PMP_TEMP_DATA_START_HDR);
 	if (!(data & 3) && data < sensors->size)
 		start = data;
-	ret = apple_pmp_temp_locate_records(sensors->sram, start, sensors->size,
-					    layout->records, layout->count, &map);
+	ret = apple_pmp_temp_locate_records_fmt(sensors->sram, start, sensors->size,
+						layout->records, layout->count,
+						layout->fmt, &map);
+	if (ret == -ENOENT && layout->fallback_fmt)
+		ret = apple_pmp_temp_locate_records_fmt(sensors->sram, start,
+							sensors->size,
+							layout->records,
+							layout->count,
+							layout->fallback_fmt,
+							&map);
 	if (!apple_pmp_telemetry_online(sensors))
 		return;
 	if (!ret) {
-		for (i = 0; i < map.count; i++)
-			WRITE_ONCE(sensors->temps.offset[i], map.offset[i]);
+		WRITE_ONCE(sensors->temps.fmt, map.fmt);
+		for (i = 0; i < map.count; i++) {
+			/* Pairs with smp_load_acquire() in apple_pmp_temp_sample_map(). */
+			smp_store_release(&sensors->temps.offset[i], map.offset[i]);
+		}
 		dev_info(sensors->dev,
-			 "%u temperature records at %#x to %#x (data from %#zx)\n",
-			 map.count, map.offset[0], map.offset[map.count - 1], start);
+			 "%u temperature records at %#x to %#x (data from %#zx, stride %#x)\n",
+			 map.count, map.offset[0], map.offset[map.count - 1],
+			 start, map.fmt->stride);
 		return;
 	}
 	if (++sensors->locate_tries < PMP_TEMP_LOCATE_TRIES) {
@@ -413,6 +427,14 @@ static const struct apple_pmp_temp_layout apple_pmp_t8140_temps = {
 	.named = PMP_TEMP_CHANNELS - 1,
 };
 
+static const struct apple_pmp_temp_layout apple_pmp_t8112_temps = {
+	.records = apple_pmp_t8112_temp_records,
+	.fmt = &apple_pmp_temp_fmt_t8112,
+	.fallback_fmt = &apple_pmp_temp_fmt_legacy,
+	.count = ARRAY_SIZE(apple_pmp_t8112_temp_records),
+	.named = ARRAY_SIZE(apple_pmp_t8112_temp_records),
+};
+
 static const struct apple_pmp_temp_layout apple_pmp_t8142_temps = {
 	.records = apple_pmp_t8142_temp_records,
 	.count = ARRAY_SIZE(apple_pmp_t8142_temp_records),
@@ -426,6 +448,7 @@ static const struct of_device_id apple_pmp_temps_match[] = {
 	{ .compatible = "apple,t8122-pmp-v2", .data = &apple_pmp_t8132_temps },
 	{ .compatible = "apple,t6030-pmp-v2", .data = &apple_pmp_t8132_temps },
 	{ .compatible = "apple,t8140-pmp-v2", .data = &apple_pmp_t8140_temps },
+	{ .compatible = "apple,t8112-pmp-v2", .data = &apple_pmp_t8112_temps },
 	{}
 };
 
@@ -490,7 +513,9 @@ int apple_pmp_telemetry_register(struct device *dev, void __iomem *sram,
 	min_size = layout->defaults ?
 			   apple_pmp_temp_records[PMP_TEMP_CHANNELS - 1].offset +
 				   PMP_TEMP_RECORD_SIZE :
-			   PMP_TEMP_DATA_START_HDR + sizeof(u32);
+			   max_t(size_t, PMP_TEMP_DATA_START_HDR + sizeof(u32),
+				 layout->fmt ? layout->fmt->record_size :
+					       PMP_TEMP_RECORD_SIZE);
 	if (size < min_size)
 		return -EINVAL;
 	sensors = devm_kzalloc(dev, sizeof(*sensors), GFP_KERNEL);
@@ -502,7 +527,8 @@ int apple_pmp_telemetry_register(struct device *dev, void __iomem *sram,
 	if (layout->defaults)
 		apple_pmp_temp_map_default(&sensors->temps);
 	else
-		apple_pmp_temp_map_init(&sensors->temps, layout->records, layout->count);
+		apple_pmp_temp_map_init_fmt(&sensors->temps, layout->records,
+					    layout->count, layout->fmt);
 	INIT_DELAYED_WORK(&sensors->locate, apple_pmp_temps_locate);
 	INIT_LIST_HEAD(&sensors->list);
 	spin_lock_init(&sensors->gpu_lock);

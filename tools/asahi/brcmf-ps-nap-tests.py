@@ -127,14 +127,15 @@ struct brcmf_if { struct brcmf_pub *drvr; struct brcmf_cfg80211_vif *vif; struct
 struct brcmf_ps_nap { struct delayed_work work; struct mutex lock; spinlock_t kick_lock;
 		      atomic_long_t unicast_rx; atomic_long_t unicast_tx;
 		      unsigned long frames; unsigned long stamp; unsigned long last_tx;
-		      u32 applied_ret_ms; u8 idle_ticks;
+		      u32 applied_ret_ms; u8 idle_ticks; u8 kick_tx_count;
 		      bool armed; bool up; bool napping; bool kicked; bool paused; };
 struct wiphy { struct brcmf_cfg80211_info *cfg; };
 struct brcmf_cfg80211_wowl { bool active, lpas, nd_enabled; int pre_pmmode; };
 struct brcmf_cfg80211_info { struct wiphy *wiphy; struct brcmf_pub *pub; bool pwr_save;
 	bool suspended, radio_downed; struct mutex usr_sync; struct brcmf_cfg80211_wowl wowl;
 	struct brcmf_ps_nap ps_nap; };
-struct brcmf_bus { bool dark_held; };
+enum brcmf_bus_state { BRCMF_BUS_DOWN, BRCMF_BUS_UP };
+struct brcmf_bus { enum brcmf_bus_state state; bool dark_held; };
 struct brcmf_pub { struct brcmf_cfg80211_info *config; struct brcmf_if *iflist[2]; struct brcmf_bus *bus_if; };
 
 static struct brcmf_cfg80211_info *wiphy_to_cfg(struct wiphy *w) { return w->cfg; }
@@ -267,6 +268,7 @@ static void setup(void)
 {
 	memset(&cfg, 0, sizeof(cfg)); memset(&vif, 0, sizeof(vif)); memset(&ndev, 0, sizeof(ndev));
 	memset(&bus_if, 0, sizeof(bus_if));
+	bus_if.state = BRCMF_BUS_UP;
 	vif.wdev = wdev;
 	ndev.priv = &ifp; ndev.ieee80211_ptr = &vif.wdev;
 	ifp = (struct brcmf_if){ &pub, &vif, &ndev, 0 };
@@ -314,17 +316,101 @@ int main(void)
 	ndev.stats.rx_packets += 500; traffic(2); run_work(&cfg.ps_nap.work);
 	CHECK(fw_pm2 == BRCMF_PS_NAP_TIMEOUT_MS && cfg.ps_nap.napping);
 
-	/* Unicast TX fast-wake kick: 1 Hz keepalives stay quiet, 2 TX within 250 ms wake immediately. */
+	/* Unicast TX fast-wake kick: 4-packet SYN probes and paced 5 Hz keepalives
+	 * stay quiet; KICK_TX_COUNT (5) TX within 250 ms wake immediately to 200 ms. */
+	for (int i = 0; i < BRCMF_PS_NAP_KICK_TX_COUNT - 1; i++) {
+		brcmf_ps_nap_tx_kick(&cfg);
+		CHECK(cfg.ps_nap.napping && !cfg.ps_nap.kicked && cfg.ps_nap.work.delay > 0);
+	}
+	/* A quiet sampler tick mid-burst preserves the partial burst count. */
+	run_work(&cfg.ps_nap.work);
+	CHECK(fw_pm2 == BRCMF_PS_NAP_TIMEOUT_MS && cfg.ps_nap.napping &&
+	      cfg.ps_nap.kick_tx_count == BRCMF_PS_NAP_KICK_TX_COUNT - 1);
+	/* Exact window expiry boundary on the KICK_TX_COUNT-th TX resets to 1. */
+	jiffies = cfg.ps_nap.last_tx + BRCMF_PS_NAP_KICK_WINDOW + 1;
 	brcmf_ps_nap_tx_kick(&cfg);
-	CHECK(cfg.ps_nap.napping && !cfg.ps_nap.kicked && cfg.ps_nap.work.delay > 0);
+	CHECK(cfg.ps_nap.napping && !cfg.ps_nap.kicked && cfg.ps_nap.kick_tx_count == 1);
+	/* Exact inclusive boundary: WINDOW still counts and does not slide last_tx. */
+	unsigned long burst_start = cfg.ps_nap.last_tx;
+	jiffies = burst_start + BRCMF_PS_NAP_KICK_WINDOW;
+	brcmf_ps_nap_tx_kick(&cfg);
+	CHECK(cfg.ps_nap.napping && !cfg.ps_nap.kicked &&
+	      cfg.ps_nap.kick_tx_count == 2 && cfg.ps_nap.last_tx == burst_start);
+	jiffies += BRCMF_PS_NAP_KICK_WINDOW + 5;
+	/* Steady 5 Hz keepalives (one every 200 ms) must not accumulate past window end. */
+	for (int i = 0; i < BRCMF_PS_NAP_KICK_TX_COUNT + 4; i++) {
+		brcmf_ps_nap_tx_kick(&cfg);
+		CHECK(cfg.ps_nap.napping && !cfg.ps_nap.kicked && cfg.ps_nap.work.delay > 0);
+		jiffies += HZ / 5;
+	}
+	/* Straddling burst: 4 frames before window end + 4 after expiry stay quiet;
+	 * a 5th frame at exact WINDOW wakes immediately to 200 ms. */
 	jiffies += BRCMF_PS_NAP_KICK_WINDOW + 5;
 	brcmf_ps_nap_tx_kick(&cfg);
-	CHECK(cfg.ps_nap.napping && !cfg.ps_nap.kicked && cfg.ps_nap.work.delay > 0);
-	jiffies += 2;
+	burst_start = cfg.ps_nap.last_tx;
+	jiffies = burst_start + BRCMF_PS_NAP_KICK_WINDOW - 2;
+	for (int i = 1; i < BRCMF_PS_NAP_KICK_TX_COUNT - 1; i++)
+		brcmf_ps_nap_tx_kick(&cfg);
+	CHECK(cfg.ps_nap.napping && !cfg.ps_nap.kicked &&
+	      cfg.ps_nap.kick_tx_count == BRCMF_PS_NAP_KICK_TX_COUNT - 1);
+	jiffies = burst_start + BRCMF_PS_NAP_KICK_WINDOW + 1;
+	for (int i = 0; i < BRCMF_PS_NAP_KICK_TX_COUNT - 1; i++) {
+		brcmf_ps_nap_tx_kick(&cfg);
+		CHECK(cfg.ps_nap.napping && !cfg.ps_nap.kicked && cfg.ps_nap.work.delay > 0);
+	}
+	jiffies = cfg.ps_nap.last_tx + BRCMF_PS_NAP_KICK_WINDOW;
 	brcmf_ps_nap_tx_kick(&cfg);
 	CHECK(!cfg.ps_nap.napping && cfg.ps_nap.kicked && cfg.ps_nap.work.delay == 0);
+	CHECK(cfg.ps_nap.kick_tx_count == 0);
 	run_work(&cfg.ps_nap.work);
 	CHECK(fw_pm2 == BRCMF_PS_NAP_BUSY_TIMEOUT_MS && !cfg.ps_nap.napping && !cfg.ps_nap.kicked);
+
+	/* Deterministic IDLE_FPS boundary: <= 8 fps stays quiet, 9 fps enters 200 ms,
+	 * and interactive SSH-rate traffic (~15 fps) holds 200 ms. */
+	for (int i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++) {
+		traffic(BRCMF_PS_NAP_IDLE_FPS); run_work(&cfg.ps_nap.work);
+	}
+	CHECK(fw_pm2 == BRCMF_PS_NAP_TIMEOUT_MS && cfg.ps_nap.napping);
+	traffic(BRCMF_PS_NAP_IDLE_FPS); run_work(&cfg.ps_nap.work);
+	CHECK(fw_pm2 == BRCMF_PS_NAP_TIMEOUT_MS && cfg.ps_nap.napping);
+	traffic(BRCMF_PS_NAP_IDLE_FPS + 1); run_work(&cfg.ps_nap.work);
+	CHECK(fw_pm2 == BRCMF_PS_NAP_BUSY_TIMEOUT_MS && !cfg.ps_nap.napping);
+	for (int i = 0; i < BRCMF_PS_NAP_IDLE_TICKS + 2; i++) {
+		traffic(15); run_work(&cfg.ps_nap.work);
+		CHECK(fw_pm2 == BRCMF_PS_NAP_BUSY_TIMEOUT_MS && !cfg.ps_nap.napping);
+	}
+	/* Return to quiet tier and verify jiffies wrap across 0 still wakes on 5 TX. */
+	for (int i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++) {
+		traffic(2); run_work(&cfg.ps_nap.work);
+	}
+	CHECK(fw_pm2 == BRCMF_PS_NAP_TIMEOUT_MS && cfg.ps_nap.napping);
+	unsigned long saved_jiffies = jiffies;
+	jiffies = (unsigned long)-2;
+	brcmf_ps_nap_tx_kick(&cfg);
+	CHECK(cfg.ps_nap.last_tx == (unsigned long)-2 && cfg.ps_nap.kick_tx_count == 1);
+	jiffies = 0; /* exercises jiffies ?: 1 across wrap */
+	brcmf_ps_nap_tx_kick(&cfg);
+	CHECK(cfg.ps_nap.napping && cfg.ps_nap.kick_tx_count == 2);
+	jiffies = BRCMF_PS_NAP_KICK_WINDOW - 3;
+	for (int i = 2; i < BRCMF_PS_NAP_KICK_TX_COUNT; i++)
+		brcmf_ps_nap_tx_kick(&cfg);
+	CHECK(!cfg.ps_nap.napping && cfg.ps_nap.kicked && cfg.ps_nap.work.delay == 0);
+	jiffies = saved_jiffies + HZ;
+	run_work(&cfg.ps_nap.work);
+	CHECK(fw_pm2 == BRCMF_PS_NAP_BUSY_TIMEOUT_MS && !cfg.ps_nap.napping && !cfg.ps_nap.kicked);
+	/* Down/up resync clears a partial 4-TX burst count so the next 1st TX stays quiet. */
+	for (int i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++) {
+		traffic(2); run_work(&cfg.ps_nap.work);
+	}
+	CHECK(fw_pm2 == BRCMF_PS_NAP_TIMEOUT_MS && cfg.ps_nap.napping);
+	for (int i = 0; i < BRCMF_PS_NAP_KICK_TX_COUNT - 1; i++)
+		brcmf_ps_nap_tx_kick(&cfg);
+	CHECK(cfg.ps_nap.kick_tx_count == BRCMF_PS_NAP_KICK_TX_COUNT - 1);
+	CHECK(brcmf_cfg80211_down(&ndev) == 0);
+	CHECK(cfg.ps_nap.kick_tx_count == 0);
+	CHECK(brcmf_cfg80211_up(&ndev) == 0);
+	brcmf_ps_nap_tx_kick(&cfg);
+	CHECK(cfg.ps_nap.napping && !cfg.ps_nap.kicked && cfg.ps_nap.kick_tx_count == 1);
 
 	/* A failed rewrite on up is retried by the next idle sample. */
 	CHECK(brcmf_cfg80211_down(&ndev) == 0);
@@ -381,7 +467,7 @@ int main(void)
 		CHECK(lpas_restores == lpas);
 	}
 
-	/* Failed 200 ms write leaves napping off so TX pairs don't retry-storm firmware. */
+	/* Failed 200 ms write leaves napping off so TX bursts don't retry-storm firmware. */
 	setup();
 	CHECK(brcmf_cfg80211_set_power_mgmt(&wiphy, &ndev, true, -1) == 0);
 	fw_fail = 1;
@@ -424,6 +510,9 @@ MUTATIONS = {
     # Cancel after the teardown, as the first version did.
     'stop-after-teardown': ('\tif (ifp->bsscfgidx == 0)\n\t\tbrcmf_ps_nap_stop(cfg, false);\n\n\tmutex_lock(&cfg->usr_sync);\n\terr = __brcmf_cfg80211_down(ifp);\n\tmutex_unlock(&cfg->usr_sync);\n',
                             '\tmutex_lock(&cfg->usr_sync);\n\terr = __brcmf_cfg80211_down(ifp);\n\tmutex_unlock(&cfg->usr_sync);\n\tif (ifp->bsscfgidx == 0)\n\t\tbrcmf_ps_nap_stop(cfg, false);\n'),
+    # Sliding the kick window on every TX lets steady 5 Hz keepalives false-wake.
+    'kick-sliding-window': ('\t\t\tif (++cfg->ps_nap.kick_tx_count >=\n\t\t\t    BRCMF_PS_NAP_KICK_TX_COUNT) {',
+                            '\t\t\tcfg->ps_nap.last_tx = now;\n\t\t\tif (++cfg->ps_nap.kick_tx_count >=\n\t\t\t    BRCMF_PS_NAP_KICK_TX_COUNT) {'),
 }
 
 
@@ -438,7 +527,8 @@ def main():
         'BRCMF_PS_MAX_TIMEOUT_MS', 'BRCMF_PS_NAP_TIMEOUT_MS',
         'BRCMF_PS_NAP_IDLE_FPS', 'BRCMF_PS_NAP_BULK_FPS',
         'BRCMF_PS_NAP_IDLE_TICKS', 'BRCMF_PS_NAP_BUSY_TIMEOUT_MS',
-        'BRCMF_PS_NAP_KICK_WINDOW', 'BRCMF_PS_NAP_SAMPLE_MS',
+        'BRCMF_PS_NAP_KICK_WINDOW', 'BRCMF_PS_NAP_KICK_TX_COUNT',
+        'BRCMF_PS_NAP_SAMPLE_MS',
         'BRCMF_RXCHAIN_PS_QUIET_TIME', 'BRCMF_RXCHAIN_PS_PPS'))
     names = ['brcmf_ps_nap_clear_kick', 'brcmf_ps_nap_frames',
              'brcmf_ps_nap_tx_kick',

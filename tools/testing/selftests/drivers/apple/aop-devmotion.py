@@ -356,8 +356,9 @@ impl Transport {
     }
 }
 #[derive(Default)]
-struct Control { dev: (), service: (), aop: Transport, enables: Cell<u32> }
+struct Control { dev: (), service: (), aop: Transport, bias_lines: Cell<u32>, enables: Cell<u32> }
 impl Control {
+    fn send_bias_line(&self) { self.bias_lines.set(self.bias_lines.get() + 1); }
     fn enable(&self, _: u32) -> Result {
         self.enables.set(self.enables.get() + 1);
         Ok(())
@@ -472,6 +473,8 @@ fn ambiguous_open_blocks_retry_but_acknowledged_close_allows_reopen() {
     assert_eq!(*state.control.aop.calls.borrow(),
                [SUBTYPE_CLIENT_OPEN, SUBTYPE_CLIENT_CLOSE, SUBTYPE_CLIENT_OPEN]);
     assert_eq!(state.control.enables.get(), 2);
+    // The firmware may have restarted in between, so every start sends the line.
+    assert_eq!(state.control.bias_lines.get(), 2);
 }
 }
 ''']

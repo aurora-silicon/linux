@@ -48,6 +48,7 @@ use crate::{
     hw, mmu, queue,
     m3::m3_submit::{Command, Packet},
     stats::{QualifiedReader, StatsSnapshot},
+    usage::Engine,
 };
 
 /// `Readout::util_source` for `sysfs.c`: the power controller's GPU-busy percentage, which has
@@ -208,73 +209,19 @@ impl FirmwareWait {
 }
 
 use crate::pmgr::{
+    clpc_ceiling,
     pmgr_gpu_busy_get,
     pmgr_gpu_busy_put,
     pmgr_gpu_tracking_start,
     pmgr_gpu_tracking_stop,
+    ClpcCap, //
 };
-
-extern "C" {
-    fn asahi_clpc_gpu_get(dev: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void)
-        -> core::ffi::c_int;
-    fn asahi_clpc_gpu_set_active(gpu: *mut core::ffi::c_void, active: bool);
-    fn asahi_clpc_gpu_power_cap_level(gpu: *mut core::ffi::c_void,
-                                      max_level: *mut core::ffi::c_uint) -> core::ffi::c_uint;
-    fn asahi_clpc_gpu_put(gpu: *mut core::ffi::c_void);
-}
 
 /// Reports an idle/busy edge of the GPU to the PMP memory-floor governor
 /// (`apple,cpu-memory-floor`), a no-op on a machine without one.
 fn pmp_floor_gpu_activity(busy: bool) {
     // SAFETY: Callable in any context but NMI; takes no GPU state.
     unsafe { kernel::bindings::apple_pmp_floor_gpu_activity(busy) };
-}
-
-/// The DT-selected CLPC's low-power GPU cap (`apple,clpc`), when the GPU node names one and it
-/// offers the cap (`apple,low-power-gpu-cap` with a Low Power mode ceiling). The runtime reports
-/// when work is in flight, which is when the cap may step down, and holds the firmware's
-/// performance ceiling at the cap's level (`g14_v27_2_abi::clpc_ceiling`).
-struct ClpcCap(core::ptr::NonNull<core::ffi::c_void>);
-
-// SAFETY: the provider's leaf spinlock and READ_ONCE/WRITE_ONCE serialize every access; the
-// reference has its own lifetime, independent of the provider device.
-unsafe impl Send for ClpcCap {}
-// SAFETY: as above; shared access never changes the reference's lifetime.
-unsafe impl Sync for ClpcCap {}
-
-impl ClpcCap {
-    /// The cap, `None` without one, or `EPROBE_DEFER` while its provider has not probed.
-    fn get(dev: &device::Device) -> Result<Option<Self>> {
-        let mut out = core::ptr::null_mut();
-        // SAFETY: a live platform device and a writable result; C returns an owned reference,
-        // or NULL when the GPU has no CLPC cap.
-        let ret = unsafe { asahi_clpc_gpu_get(dev.as_raw().cast(), &mut out) };
-        if ret == ENODEV.to_errno() {
-            return Ok(None);
-        }
-        kernel::error::to_result(ret)?;
-        Ok(core::ptr::NonNull::new(out).map(Self))
-    }
-
-    fn set_active(&self, active: bool) {
-        // SAFETY: the reference returned by get is live until Drop.
-        unsafe { asahi_clpc_gpu_set_active(self.0.as_ptr(), active) };
-    }
-
-    /// The cap's reduction level and its maximum (0 when uncapped).
-    fn level(&self) -> (u32, u32) {
-        let mut max_level: core::ffi::c_uint = 0;
-        // SAFETY: the reference is live and `max_level` is writable.
-        let level = unsafe { asahi_clpc_gpu_power_cap_level(self.0.as_ptr(), &mut max_level) };
-        (level, max_level)
-    }
-}
-
-impl Drop for ClpcCap {
-    fn drop(&mut self) {
-        // SAFETY: releases exactly the reference returned by get (clearing its activity).
-        unsafe { asahi_clpc_gpu_put(self.0.as_ptr()) };
-    }
 }
 
 /// The ASC control page and Fender operating-point page, kept mapped until the firmware is stopped.
@@ -675,12 +622,15 @@ pub(crate) fn family_layout(cfg: &hw::HwConfig) -> Result<&'static g14_v27_2_abi
 /// Whether this chip allows an independent render and compute command to be in
 /// flight together on firmware 27.2.
 ///
-/// Verified on M1 Pro (G13S), which preserves all concurrent compute writes
-/// across forced fragment timeouts. G14 (M2) drops pre-reset compute writes on
-/// full fragment recovery; G13G (M1), G13C (M1 Max) and G13D (M1 Ultra) are not
-/// yet measured and stay on the serialized queue path.
+/// On M1 Pro (G13S) and M1 Max (G13C), concurrent compute came out complete in
+/// every forced fragment timeout tested. G14 (M2) drops pre-reset compute writes
+/// on full fragment recovery; G13G (M1) and G13D (M1 Ultra) are not yet measured
+/// and stay on the serialized queue path.
 pub(crate) const fn allow_render_compute_overlap(cfg: &hw::HwConfig) -> bool {
-    matches!((cfg.gpu_gen, cfg.gpu_variant), (hw::GpuGen::G13, hw::GpuVariant::S))
+    matches!(
+        (cfg.gpu_gen, cfg.gpu_variant),
+        (hw::GpuGen::G13, hw::GpuVariant::S | hw::GpuVariant::C)
+    )
 }
 
 /// Starts the firmware and retires the boot job.
@@ -741,7 +691,7 @@ pub(crate) fn start<'a>(
     let binding = unsafe { crate::binding::Owner::new(pdev.as_ref(), &drm)? };
     let uat = mmu::Uat::new_adopted(&drm, geometry, &window.regions())?;
     let graph = GpuManagerG14V13_5::build_graph(&drm, &resources, cfg, KBox::new(uat, GFP_KERNEL)?,
-                                                gpu::GraphProfile::G14V27_2)?;
+                                                gpu::GraphProfile::G14V27_2, None)?;
     let root = RootV27_2::build(&graph, &board)?;
     let pool = CommandPool::new(&mut gpu::GpuManager::alloc(&*graph), cfg, layout)?;
     // Pre-link the timestamp aperture's tables before the initial boot-time mirror; once
@@ -843,6 +793,8 @@ struct Inflight {
     started: Instant<Monotonic>,
     /// Set when the firmware stopped this command: it fails its packet when it leaves the queue.
     doomed: Option<Error>,
+    /// The firmware stopped this very command, not another one of its packet.
+    stopped: bool,
     _bind: mmu::VmBind,
 }
 
@@ -865,6 +817,8 @@ struct RenderFlight {
     fragment: FragmentFlight,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
+    /// The stages (tiler, fragment) that had ended when a recovery doomed the render.
+    ended: [bool; 2],
     publication_error: Option<Error>,
 }
 
@@ -1220,7 +1174,7 @@ impl State {
         let Some(clpc) = &self.clpc else { return; };
         let (level, max_level) = clpc.level();
         let top = self.root.top_pstate();
-        let ceiling = g14_v27_2_abi::clpc_ceiling(top, level, max_level).min(top);
+        let ceiling = clpc_ceiling(top, level, max_level).min(top);
         if ceiling == self.perf_ceiling {
             return;
         }
@@ -1894,7 +1848,8 @@ impl Runtime {
         // Commit ownership before the firmware can see the new work.
         let flight = Inflight {
             packet: packet.clone(), last, stamp, slot, ordinal,
-            publication_error: None, started: Instant::now(), doomed: None, _bind: bind,
+            publication_error: None, started: Instant::now(), doomed: None, stopped: false,
+            _bind: bind,
         };
         if let Err(err) = state.inflight.push(flight, GFP_KERNEL) {
             drop(submission);
@@ -1996,7 +1951,7 @@ impl Runtime {
             fragment: fs_post.as_ref().map_or(FragmentFlight::Pending(fs_work),
                 |post| FragmentFlight::Published(post.target())),
             started: Instant::now(),
-            doomed: None, publication_error: None,
+            doomed: None, ended: [false; 2], publication_error: None,
         };
         if state.rendering.push_within_capacity(flight).is_err() {
             drop(ta_post);
@@ -2050,6 +2005,17 @@ impl Runtime {
                     g14_v27_2_abi::retired_render_stamps(requested[dm].map(|va| va != 0), written)),
                 Err(err) => dev_err!(self.dev, "GPU: render stamp read failed {:?}\n", err),
             }
+        }
+    }
+
+    /// Charges the retired command in pool slot `slot` to the DRM file that submitted it. The
+    /// file's union needs an engine's commands in the order they started, which is the order of
+    /// its one firmware queue and of their retirement.
+    fn charge(&self, state: &State, packet: &Packet, slot: usize, engine: Engine) {
+        let Some(queue) = packet.render_queue.as_ref() else { return };
+        match state.pool.stage_times(slot) {
+            Ok(times) => queue.charge(engine, times),
+            Err(err) => dev_err!(self.dev, "GPU: stage times not readable {:?}\n", err),
         }
     }
 
@@ -2132,6 +2098,15 @@ impl Runtime {
             }
             if flight.doomed.is_none() {
                 self.publish_render_stamps(state, &flight);
+            }
+            // A stage that ended before a recovery stopped the other one ran all the same.
+            if flight.doomed.is_none() || flight.ended[TILER] {
+                self.charge(state, &flight.packet, flight.slots[TILER], Engine::Vertex);
+            }
+            if flight.ended[FRAGMENT] || (flight.doomed.is_none()
+                && matches!(flight.fragment, FragmentFlight::Published(_)))
+            {
+                self.charge(state, &flight.packet, flight.slots[FRAGMENT], Engine::Fragment);
             }
             self.retire_slot(state, flight.slots[TILER]);
             if matches!(flight.fragment, FragmentFlight::Published(_)) {
@@ -2245,12 +2220,21 @@ impl Runtime {
             Stopped::Render => {
                 // The active renders share a DRM queue and buffer. On error,
                 // retain both scenes and report loss of their shared VM.
-                // Concurrent compute on G13S completes intact.
+                // Concurrent compute completed intact in every test on G13S and G13C.
                 for index in 0..state.rendering.len() {
                     let packet = state.rendering[index].packet.clone();
                     self.reserve_kept(state, &packet)?;
                 }
-                for flight in state.rendering.iter_mut() { flight.doomed.get_or_insert(error); }
+                for flight in state.rendering.iter_mut() {
+                    if flight.doomed.is_none() {
+                        // The firmware writes a stamp only when the stage ends normally. Its
+                        // retired position can follow later, before the render leaves here.
+                        let ended = |dm: usize| state.root.render_queue(dm).1 >= flight.stamps[dm];
+                        let published = matches!(flight.fragment, FragmentFlight::Published(_));
+                        flight.ended = [ended(TILER), published && ended(FRAGMENT)];
+                    }
+                    flight.doomed.get_or_insert(error);
+                }
                 let flight = state.rendering.get(render_index.ok_or(EIO)?).ok_or(EIO)?;
                 latch_guilty(&flight.packet, error);
                 Blamed { owner: flight.packet.owner,
@@ -2263,6 +2247,10 @@ impl Runtime {
                     .map(|i| (state.inflight[i].packet.clone(), state.inflight[i].ordinal))
                     else { return Err(EIO); };
                 self.quarantine_compute(state, &packet, error)?;
+                for flight in state.inflight.iter_mut() {
+                    let same = Arc::ptr_eq(&flight.packet, &packet);
+                    flight.stopped |= same && flight.ordinal == stopped;
+                }
                 latch_guilty(&packet, error);
                 Blamed { owner: packet.owner, stamps: [stamp, state.queue_stamp()],
                          stopped: Some(stopped) }
@@ -2733,6 +2721,9 @@ impl Runtime {
                     // queue order, so a backlog of slow commands is progress, not a hang.
                     if let Some(next) = state.inflight.first_mut() {
                         next.started = Instant::now();
+                    }
+                    if !done.stopped {
+                        self.charge(state, &done.packet, done.slot, Engine::Compute);
                     }
                     self.retire_slot(state, done.slot);
                     if let Some(err) = done.doomed {
@@ -3458,6 +3449,7 @@ impl gpu::Gpu for Backend {
     fn is_crashed(&self) -> bool { !self.runtime.healthy() }
     fn get_params(&self, params: &mut uapi::drm_asahi_params_global) -> Result {
         <GpuManagerG14V13_5 as gpu::Gpu>::get_params(&self.graph, params)?;
+        params.features &= !(uapi::DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM as u64);
         params.max_commands_per_submission = crate::m3::agx_uapi::UAPI_MAX_HARDWARE_COMMANDS;
         params.max_attachments = crate::m3::agx_uapi::UAPI_MAX_ATTACHMENTS as u32;
         Ok(())
@@ -3480,9 +3472,11 @@ impl gpu::Gpu for Backend {
     }
     fn new_queue(&self, vm: mmu::Vm, ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
         ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>, priority: u32,
-        usc_exec_base: u64, _usage: Arc<crate::usage::Client>) -> Result<KBox<dyn queue::Queue>> {
-        let render = Arc::new(render::QueueRender::new(self.graph.clone(), ualloc, ualloc_priv.clone())?,
-                              GFP_KERNEL)?;
+        usc_exec_base: u64, usage: Arc<crate::usage::Client>) -> Result<KBox<dyn queue::Queue>> {
+        let render = Arc::new(
+            render::QueueRender::new(self.graph.clone(), ualloc, ualloc_priv.clone(), usage)?,
+            GFP_KERNEL,
+        )?;
         // One single-runqueue scheduler per logical queue, matching G15/G16: avoids cross-queue
         // drm_sched starvation and pending_list HoL-blocking while Runtime::pick_pending handles
         // priority ordering with aging.
@@ -3520,10 +3514,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn render_compute_overlap_is_limited_to_g13s() {
+    fn render_compute_overlap_is_limited_to_g13s_and_g13c() {
         let cases = [
             (&hw::t600x::HWCONFIG_T6000, true, 2500u32, 3000u32),
-            (&hw::t600x::HWCONFIG_T6001, false, 750, 800),
+            (&hw::t600x::HWCONFIG_T6001, true, 2500, 3000),
             (&hw::t600x::HWCONFIG_T6002, false, 750, 800),
             (&hw::t8103::HWCONFIG, false, 750, 800),
             (&hw::t8112::HWCONFIG, false, 750, 800),

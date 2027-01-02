@@ -19,6 +19,7 @@ The report after them never fails: the lines changed in core kernel code, and
 what dt-check-style says about the added device tree and binding lines.
 """
 import collections
+from bisect import bisect_left
 import os
 import re
 import subprocess
@@ -183,32 +184,46 @@ def scan(path, text):
 
 def read_changes(base, head):
     """The files of the diff, with the numbers of the lines it adds and removes."""
-    opts = ['-M', '--no-ext-diff', '--no-textconv', '--no-color', '--src-prefix=a/', '--dst-prefix=b/', base, head]
-    raw = git('diff', '--raw', '-z', '--no-abbrev', *opts).decode(errors='surrogateescape').split('\0')
-    changes, i = {}, 0
-    while i < len(raw) - 1:
+    opts = ['-M', '--no-ext-diff', '--no-textconv', '--no-color', '--submodule=short',
+            '--src-prefix=a/', '--dst-prefix=b/', base, head]
+    output = git('diff', '--raw', '-z', '--no-abbrev', '--patch', '--unified=0', *opts)
+    if not output:
+        return []
+    # A combined raw/patch diff puts the NUL-framed raw records first, then
+    # a second NUL before the patch. Both list the same ordered file pairs.
+    # Do not read paths back from quoted ---/+++ headers: even with
+    # core.quotePath=false, Git quotes filenames containing tabs or quotes.
+    raw, separator, patch = output.partition(b'\0\0')
+    if not separator:
+        raise SystemExit('git diff: missing raw/patch separator')
+    raw = raw.decode(errors='surrogateescape').split('\0')
+    changes, i = [], 0
+    while i < len(raw):
         _, _, old_blob, blob, status = raw[i].split()
         names = raw[i + 1:i + 3] if status[0] in 'RC' else [raw[i + 1]] * 2
         i += 3 if status[0] in 'RC' else 2
-        changes[names[1]] = Change(status[0], *names, old_blob, blob, set(), set())
-    patch = git('-c', 'core.quotePath=false', 'diff', '--unified=0', *opts).decode(errors='surrogateescape')
-    old, change, skip = None, None, 0
-    for line in patch.split('\n'):
+        changes.append(Change(status[0], *names, old_blob, blob, set(), set()))
+    # Git emits a deletion and an addition patch for a type change, but
+    # only one raw T record. Both sections update that same file pair.
+    sections = [c for c in changes for _ in range(2 if c.status == 'T' else 1)]
+    index, change, skip = 0, None, 0
+    for line in patch.decode(errors='surrogateescape').split('\n'):
         if skip:
             skip -= not line.startswith('\\')
-        elif line.startswith('--- '):
-            old = line[6:].rstrip('\t')
-        elif line.startswith('+++ '):
-            new = line[6:].rstrip('\t')
-            change = changes.get(old if line == '+++ /dev/null' else new)
+        elif line.startswith('diff --git '):
+            if index == len(sections):
+                raise SystemExit('git diff: more patch sections than expected')
+            change = sections[index]
+            index += 1
         elif line.startswith('@@ ') and change:
             nums = re.match(r'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@', line).groups()
             a, removed, b, added = (1 if n is None else int(n) for n in nums)
             change.removed.update(range(a, a + removed))
             change.added.update(range(b, b + added))
             skip = removed + added
-    return list(changes.values())
-
+    if index != len(sections):
+        raise SystemExit('git diff: fewer patch sections than expected')
+    return changes
 
 def read_blobs(ids):
     """Blob id -> text."""
@@ -230,23 +245,66 @@ def read_blobs(ids):
 def new_hits(changes):
     """What the change adds, less what it only moves."""
     source = [c for c in changes if SOURCE.fullmatch(c.path) or SOURCE.fullmatch(c.old)]
-    blobs = read_blobs([c.blob for c in source if c.added] + [c.old_blob for c in source if c.removed])
+    blobs = read_blobs([c.blob for c in source] + [c.old_blob for c in source])
     added, removed = [], []
+
+    def unchanged(h, lines, sorted_lines):
+        # The rank among unchanged lines is the same on both sides of a
+        # diff, even if earlier lines were inserted or deleted.
+        if lines.isdisjoint(range(h.line, h.last + 1)):
+            offset = bisect_left(sorted_lines, h.line)
+            return h.check, h.key, h.line - offset, h.last - offset
+        return None
+
+    def keyed(hits, lines):
+        sorted_lines = sorted(lines)
+        return [(h, unchanged(h, lines, sorted_lines)) for h in hits]
+
     for c in source:
-        for lines, path, blob, out in (c.added, c.path, c.blob, added), (c.removed, c.old, c.old_blob, removed):
-            if lines and blob in blobs:
-                out += [h for h in scan(path, blobs[blob]) if not lines.isdisjoint(range(h.line, h.last + 1))]
+        # A context or pathname change can create a hit without touching
+        # the hit's own lines (late includes, renamed test files, etc.).
+        # Read both sides and pair their genuinely unchanged hits first.
+        old_hits = scan(c.old, blobs[c.old_blob]) if c.old_blob in blobs and c.status != 'C' else []
+        new_hits = scan(c.path, blobs[c.blob]) if c.blob in blobs else []
+        before, after = keyed(old_hits, c.removed), keyed(new_hits, c.added)
+        common = (collections.Counter(k for _, k in before if k is not None) &
+                  collections.Counter(k for _, k in after if k is not None))
+        for pairs, out in ((before, removed), (after, added)):
+            identical = common.copy()
+            for h, k in pairs:
+                if k is not None and identical[k]:
+                    identical[k] -= 1
+                else:
+                    out.append(h)
     renamed = {c.path: c.old for c in changes}
-    # A hit moved within its file goes first, so the report names the file that gained one.
-    for same_file in True, False:
-        for h in removed[:]:
-            for new in added:
-                if new[0] == h.check and new.key == h.key and (not same_file or renamed[new.path] == h.path):
-                    added.remove(new)
-                    removed.remove(h)
-                    break
+    added = cancel_moved_hits(added, removed, renamed)
     return added + [Hit('driver-data', c.path, 1, 1, c.path.rpartition('/')[2]) for c in changes
                     if driver_data(c.path) and (c.status in 'AC' or c.status == 'R' and not driver_data(c.old))]
+
+
+def cancel_moved_hits(added, removed, renamed):
+    # A hit moved within its file goes first, so the report names the file
+    # that gained one. Keep candidate indices in original order for each
+    # key instead of searching and removing from the entire list per hit.
+    if not added or not removed:
+        return added
+    remaining = [True] * len(added)
+    for same_file in True, False:
+        candidates = collections.defaultdict(collections.deque)
+        for i, h in enumerate(added):
+            if remaining[i]:
+                key = (h.check, h.key, renamed[h.path]) if same_file else (h.check, h.key)
+                candidates[key].append(i)
+        unmatched = []
+        for h in removed:
+            key = (h.check, h.key, h.path) if same_file else (h.check, h.key)
+            slots = candidates.get(key)
+            if slots:
+                remaining[slots.popleft()] = False
+            else:
+                unmatched.append(h)
+        removed = unmatched
+    return [h for i, h in enumerate(added) if remaining[i]]
 
 
 def driver_data(path):
@@ -303,6 +361,9 @@ def dt_report(changes, limit=50):
         return ['Device tree style: not checked, dt-check-style failed: ' + (out.stderr.split('\n')[-2:] + ['?'])[0]]
     found = []
     for line in out.stderr.splitlines():
+        if any(line.startswith(path + ': error reading:') or
+               line.startswith(path + ': error loading YAML:') for path in files):
+            return ['Device tree style: not fully checked, ' + line]
         m = re.match(r'(.+?):(\d+):', line)
         if m and m[1] in files and int(m[2]) in files[m[1]].added:
             found.append(line)

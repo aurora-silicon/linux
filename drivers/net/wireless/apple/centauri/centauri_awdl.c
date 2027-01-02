@@ -25,6 +25,7 @@
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 #include <net/ieee80211_radiotap.h>
+#include <net/sock.h>
 #include "centauri.h"
 #include "centauri_awdl.h"
 
@@ -59,9 +60,15 @@ static const u8 cen_awdl_rfc1042_llc[6] = {
 
 #define CEN_AWDL_PEER_SEQS	16
 
+/* What a peer last advertised about itself, for its PEER_ADD. */
 struct cen_awdl_peer_seq {
 	u8 mac[ETH_ALEN];
+	bool has_seq;
 	struct cen_awdl_chanseq seq;
+	bool has_ht;
+	u8 ht[CEN_AWDL_PEER_HT_LEN];
+	bool has_vht;
+	u8 vht[CEN_AWDL_PEER_VHT_LEN];
 	unsigned long seen;
 };
 
@@ -99,6 +106,8 @@ struct centauri_awdl {
 	struct centauri_wifi *wifi;
 	struct net_device *netdev;
 	struct sk_buff_head tx_queue;
+	struct napi_struct rx_napi;
+	struct sk_buff_head rx_queue;
 	struct cen_awdl_tx_ring rings[CEN_AWDL_TOTAL_TX_RINGS];
 	struct work_struct peer_work;
 	/*
@@ -115,6 +124,9 @@ struct centauri_awdl {
 	int idle_add_rc;
 	u32 peer_seq_adds;	/* PEER_ADDs that carried the peer's own sequence */
 	u32 peer_seq_differs;	/* ... of them, a sequence other than ours */
+	u32 peer_ht_adds;	/* PEER_ADDs with the peer's HT capabilities */
+	u32 peer_vht_adds;	/* ... and with its VHT capabilities */
+	u32 peer_plain_adds;	/* PEER_ADDs without either */
 	struct cen_awdl_pending_peer pending_peers[CEN_AWDL_PENDING_PEERS_MAX];
 	u8 pending_peer_count;
 	bool pending_election;
@@ -641,6 +653,56 @@ static void cen_awdl_parse_peer_chanseq(const u8 *val, u16 tlen,
 	info->has_chanseq = true;
 }
 
+/*
+ * TLV 0x07: two reserved bytes, then the HT capability fields, cut after the
+ * last MCS byte in use. At least the capability word, the A-MPDU parameters
+ * and one MCS byte have to be there. The firmware is given these fields, so a
+ * peer without a rate for one spatial stream counts as one without HT.
+ */
+static void cen_awdl_parse_peer_ht(const u8 *val, u16 tlen,
+				   struct cen_awdl_rx_peer_info *info)
+{
+	if (tlen < 6 || !val[5])
+		return;
+	memset(info->ht, 0, sizeof(info->ht));
+	memcpy(info->ht, val + 2,
+	       min_t(size_t, tlen - 2U, sizeof(info->ht)));
+	info->has_ht = true;
+}
+
+/*
+ * The channel width is not the reserved value, and there are rates for one
+ * spatial stream in both directions.
+ */
+static bool cen_awdl_vht_valid(const u8 *vht)
+{
+	return (get_unaligned_le32(vht + 2) &
+		IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK) !=
+			IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK &&
+	       (get_unaligned_le16(vht + 6) & 3) !=
+			IEEE80211_VHT_MCS_NOT_SUPPORTED &&
+	       (get_unaligned_le16(vht + 10) & 3) !=
+			IEEE80211_VHT_MCS_NOT_SUPPORTED;
+}
+
+/* TLV 0x11: 802.11 elements; only the VHT capabilities are kept. */
+static void cen_awdl_parse_peer_vht(const u8 *val, u16 tlen,
+				    struct cen_awdl_rx_peer_info *info)
+{
+	size_t pos = 0;
+
+	while (pos + 2 <= tlen && val[pos + 1] <= tlen - pos - 2) {
+		if (val[pos] == WLAN_EID_VHT_CAPABILITY &&
+		    val[pos + 1] == sizeof(info->vht) - 2) {
+			info->has_vht = cen_awdl_vht_valid(val + pos);
+			if (info->has_vht)
+				memcpy(info->vht, val + pos, sizeof(info->vht));
+			return;
+		}
+		pos += 2 + val[pos + 1];
+	}
+}
+
 static bool cen_awdl_parse_action_frame(const u8 *frame, size_t frame_len,
 					struct cen_awdl_rx_peer_info *info)
 {
@@ -731,6 +793,12 @@ static bool cen_awdl_parse_action_frame(const u8 *frame, size_t frame_len,
 			break;
 		case CEN_AWDL_OTA_TLV_CHANSEQ:
 			cen_awdl_parse_peer_chanseq(val, tlen, info);
+			break;
+		case CEN_AWDL_OTA_TLV_HT_CAPS:
+			cen_awdl_parse_peer_ht(val, tlen, info);
+			break;
+		case CEN_AWDL_OTA_TLV_IE_CONTAINER:
+			cen_awdl_parse_peer_vht(val, tlen, info);
 			break;
 		case CEN_AWDL_OTA_TLV_ARPA:
 			if (tlen >= 3) {
@@ -1074,13 +1142,31 @@ static size_t cen_awdl_build_start_payload(const struct centauri_awdl *awdl,
 	return off;
 }
 
-static void cen_awdl_build_peer_add(struct cen_awdl_peer_add_req *req,
-				    const u8 *mac,
-				    const struct cen_awdl_chanseq *chanseq)
+/*
+ * The firmware picks the rates and the aggregation it uses towards a peer, so
+ * it is told what the peer can receive: @ht and @vht are the peer's own
+ * capabilities, NULL when it has not advertised any. Returns the length to
+ * send.
+ */
+static size_t cen_awdl_build_peer_add(struct cen_awdl_peer_add_req *req,
+				      const u8 *mac,
+				      const struct cen_awdl_chanseq *chanseq,
+				      const u8 *ht, const u8 *vht)
 {
 	memset(req, 0, sizeof(*req));
 	ether_addr_copy(req->mac, mac);
-	req->chanseq = *chanseq;
+	memcpy(req->chanseq, chanseq, sizeof(req->chanseq));
+	if (!ht)
+		return CEN_AWDL_PEER_ADD_BASE_LEN;
+	req->ht_eid = WLAN_EID_HT_CAPABILITY;
+	req->ht_len = sizeof(req->ht);
+	memcpy(req->ht, ht, sizeof(req->ht));
+	if (!vht)
+		return CEN_AWDL_PEER_ADD_BASE_LEN;
+	req->vht_hdr.tag = cpu_to_le16(CEN_AWDL_TLV_PEER_VHT);
+	req->vht_hdr.length = cpu_to_le16(sizeof(req->vht));
+	memcpy(req->vht, vht, sizeof(req->vht));
+	return sizeof(*req);
 }
 
 /* 0xfe0a as the traced host sends it after START and every ~5 s; meaning unknown. */
@@ -1889,15 +1975,18 @@ static bool cen_awdl_seq_channels_differ(const struct cen_awdl_chanseq *a,
 	return memcmp(a->channels, b->channels, sizeof(a->channels));
 }
 
-/* Remember the sequence @info's sender advertises; a free slot, else the oldest. */
-static void cen_awdl_note_peer_seq(struct centauri_awdl *awdl,
-				   const struct cen_awdl_rx_peer_info *info)
+/*
+ * Remember the sequence and the capabilities @info's sender advertises; a
+ * free slot, else the oldest.
+ */
+static void cen_awdl_note_peer(struct centauri_awdl *awdl,
+			       const struct cen_awdl_rx_peer_info *info)
 {
 	struct cen_awdl_peer_seq *slot = &awdl->peer_seqs[0];
 	unsigned long flags;
 	unsigned int i;
 
-	if (!info->has_chanseq)
+	if (!info->has_chanseq && !info->has_ht && !info->has_vht)
 		return;
 	spin_lock_irqsave(&awdl->peer_lock, flags);
 	for (i = 0; i < CEN_AWDL_PEER_SEQS; i++) {
@@ -1914,15 +2003,29 @@ static void cen_awdl_note_peer_seq(struct centauri_awdl *awdl,
 		if (time_before(p->seen, slot->seen))
 			slot = p;
 	}
-	ether_addr_copy(slot->mac, info->mac);
-	slot->seq = info->chanseq;
+	if (!ether_addr_equal(slot->mac, info->mac)) {
+		memset(slot, 0, sizeof(*slot));
+		ether_addr_copy(slot->mac, info->mac);
+	}
+	if (info->has_chanseq) {
+		slot->seq = info->chanseq;
+		slot->has_seq = true;
+	}
+	if (info->has_ht) {
+		memcpy(slot->ht, info->ht, sizeof(slot->ht));
+		slot->has_ht = true;
+	}
+	if (info->has_vht) {
+		memcpy(slot->vht, info->vht, sizeof(slot->vht));
+		slot->has_vht = true;
+	}
 	slot->seen = jiffies;
 	spin_unlock_irqrestore(&awdl->peer_lock, flags);
 }
 
-/* The sequence to register @mac with: its own when it advertised one. */
-static bool cen_awdl_peer_seq_of(struct centauri_awdl *awdl, const u8 *mac,
-				 struct cen_awdl_chanseq *seq)
+/* What @mac advertised about itself; false when it was not heard yet. */
+static bool cen_awdl_peer_note_of(struct centauri_awdl *awdl, const u8 *mac,
+				  struct cen_awdl_peer_seq *note)
 {
 	unsigned long flags;
 	bool found = false;
@@ -1931,7 +2034,7 @@ static bool cen_awdl_peer_seq_of(struct centauri_awdl *awdl, const u8 *mac,
 	spin_lock_irqsave(&awdl->peer_lock, flags);
 	for (i = 0; i < CEN_AWDL_PEER_SEQS; i++) {
 		if (ether_addr_equal(awdl->peer_seqs[i].mac, mac)) {
-			*seq = awdl->peer_seqs[i].seq;
+			*note = awdl->peer_seqs[i];
 			found = true;
 			break;
 		}
@@ -2000,22 +2103,33 @@ static int cen_awdl_add_peer_locked(struct centauri_awdl *awdl, const u8 *mac,
 	}
 
 	if (!known) {
-		struct cen_awdl_chanseq seq;
+		struct cen_awdl_peer_seq note = {};
+		size_t len;
 
+		cen_awdl_peer_note_of(awdl, mac, &note);
 		/* The peer's own sequence, else ours stands in for it. */
-		if (cen_awdl_peer_seq_of(awdl, mac, &seq)) {
+		if (note.has_seq) {
 			awdl->peer_seq_adds++;
-			if (cen_awdl_seq_channels_differ(&seq, &awdl->chanseq))
+			if (cen_awdl_seq_channels_differ(&note.seq,
+							 &awdl->chanseq))
 				awdl->peer_seq_differs++;
 		} else {
-			seq = awdl->chanseq;
+			note.seq = awdl->chanseq;
 		}
-		cen_awdl_build_peer_add(&req, mac, &seq);
+		len = cen_awdl_build_peer_add(&req, mac, &note.seq,
+					      note.has_ht ? note.ht : NULL,
+					      note.has_vht ? note.vht : NULL);
 		ret = cen_awdl_cmd(awdl,
 				   CEN_AWDL_CMD_PEER_ADD,
-				   &req, sizeof(req), NULL, NULL);
+				   &req, len, NULL, NULL);
 		if (ret)
 			return ret;
+		if (len > CEN_AWDL_PEER_ADD_BASE_LEN)
+			awdl->peer_vht_adds++;
+		if (note.has_ht)
+			awdl->peer_ht_adds++;
+		else
+			awdl->peer_plain_adds++;
 	}
 	if (!want_ring)
 		return 0;
@@ -2068,11 +2182,12 @@ static int cen_awdl_del_peer_locked(struct centauri_awdl *awdl, const u8 *mac)
 
 /*
  * Whether the firmware was given @mac within CEN_AWDL_PEER_RETRY before
- * @now. When it was not, @mac is recorded as given at @now in place of the
- * oldest entry of @recent.
+ * @now, with @caps capability elements or more. When it was not, @mac is
+ * recorded as given at @now in place of the oldest entry of @recent.
  */
 static bool cen_awdl_peer_added_lately(struct cen_awdl_recent_peer *recent,
-				       const u8 *mac, unsigned long now)
+				       const u8 *mac, u8 caps,
+				       unsigned long now)
 {
 	struct cen_awdl_recent_peer *slot = &recent[0];
 	unsigned int i;
@@ -2081,7 +2196,8 @@ static bool cen_awdl_peer_added_lately(struct cen_awdl_recent_peer *recent,
 		struct cen_awdl_recent_peer *r = &recent[i];
 
 		if (ether_addr_equal(r->mac, mac)) {
-			if (time_before(now, r->added + CEN_AWDL_PEER_RETRY))
+			if (caps <= r->caps &&
+			    time_before(now, r->added + CEN_AWDL_PEER_RETRY))
 				return true;
 			slot = r;
 			break;
@@ -2094,8 +2210,23 @@ static bool cen_awdl_peer_added_lately(struct cen_awdl_recent_peer *recent,
 			slot = r;
 	}
 	ether_addr_copy(slot->mac, mac);
+	slot->caps = caps;
 	slot->added = now;
 	return false;
+}
+
+/*
+ * Whether the firmware knows @mac with all the peer advertises about itself.
+ * A peer can be added for a data frame, before its first action frame.
+ */
+static bool cen_awdl_peer_known_locked(struct centauri_awdl *awdl,
+				       const u8 *mac)
+{
+	struct cen_awdl_peer_seq note = {};
+
+	cen_awdl_peer_note_of(awdl, mac, &note);
+	return cen_awdl_peer_added_lately(awdl->recent_peers, mac,
+					  note.has_ht + note.has_vht, jiffies);
 }
 
 /*
@@ -2349,8 +2480,7 @@ static void cen_awdl_peer_work(struct work_struct *work)
 
 		if (cen_awdl_find_peer_ring(awdl, peers[i].mac))
 			continue;
-		known = cen_awdl_peer_added_lately(awdl->recent_peers,
-						   peers[i].mac, jiffies);
+		known = cen_awdl_peer_known_locked(awdl, peers[i].mac);
 		if (known && !peers[i].want_ring) {
 			awdl->peer_holds++;
 			continue;
@@ -2385,11 +2515,16 @@ static int cen_awdl_net_open(struct net_device *netdev)
 	struct centauri_awdl *awdl = *(struct centauri_awdl **)netdev_priv(netdev);
 	int ret;
 
+	/* A frame can arrive as soon as AWDL is started. */
+	napi_enable(&awdl->rx_napi);
 	mutex_lock(centauri_wifi_lock_ptr(awdl->wifi));
 	ret = cen_awdl_start_locked(awdl);
 	mutex_unlock(centauri_wifi_lock_ptr(awdl->wifi));
-	if (ret)
+	if (ret) {
+		napi_disable(&awdl->rx_napi);
+		skb_queue_purge(&awdl->rx_queue);
 		return ret;
+	}
 	netif_carrier_on(netdev);
 	netif_start_queue(netdev);
 	return 0;
@@ -2404,6 +2539,9 @@ static int cen_awdl_net_stop(struct net_device *netdev)
 	mutex_lock(centauri_wifi_lock_ptr(awdl->wifi));
 	cen_awdl_stop_locked(awdl);
 	mutex_unlock(centauri_wifi_lock_ptr(awdl->wifi));
+	/* Stopped: centauri_awdl_rx_frame() queues nothing more. */
+	napi_disable(&awdl->rx_napi);
+	skb_queue_purge(&awdl->rx_queue);
 	cancel_work_sync(&awdl->peer_work);
 	cancel_delayed_work_sync(&awdl->follow_work);
 	cancel_delayed_work_sync(&awdl->refresh_work);
@@ -2433,6 +2571,7 @@ static netdev_tx_t cen_awdl_net_xmit(struct sk_buff *skb,
 		netif_stop_queue(netdev);
 		return NETDEV_TX_BUSY;
 	}
+	sk_pacing_shift_update(skb->sk, CEN_AWDL_TX_PACING_SHIFT);
 	skb_queue_tail(&awdl->tx_queue, skb);
 	if (skb_queue_len(&awdl->tx_queue) >= CEN_AWDL_TX_QUEUE_LIMIT)
 		netif_stop_queue(netdev);
@@ -2516,6 +2655,37 @@ bool centauri_awdl_data_busy(struct centauri_awdl *awdl)
 	return busy;
 }
 
+static int cen_awdl_rx_poll(struct napi_struct *napi, int budget)
+{
+	struct centauri_awdl *awdl =
+		container_of(napi, struct centauri_awdl, rx_napi);
+	struct sk_buff *skb;
+	int done = 0;
+
+	while (done < budget && (skb = skb_dequeue(&awdl->rx_queue))) {
+		napi_gro_receive(napi, skb);
+		done++;
+	}
+	if (done < budget && napi_complete_done(napi, done) &&
+	    !skb_queue_empty(&awdl->rx_queue))
+		napi_schedule(napi);
+	return done;
+}
+
+/*
+ * Hand the frames taken from the receive rings to the stack, called once per
+ * pass over them so that GRO sees a burst at once: TCP then acknowledges the
+ * burst and not every second frame of it, which leaves the air to the peer.
+ */
+void centauri_awdl_rx_flush(struct centauri_awdl *awdl)
+{
+	if (!awdl || skb_queue_empty(&awdl->rx_queue))
+		return;
+	local_bh_disable();
+	napi_schedule(&awdl->rx_napi);
+	local_bh_enable();
+}
+
 void centauri_awdl_rx_frame(struct centauri_awdl *awdl, const u8 *frame,
 			    unsigned int length)
 {
@@ -2528,7 +2698,8 @@ void centauri_awdl_rx_frame(struct centauri_awdl *awdl, const u8 *frame,
 			awdl->rx_dropped++;
 		return;
 	}
-	if (!frame || length < ETH_HLEN || length > CEN_AWDL_TX_BUF_SIZE) {
+	if (!frame || length < ETH_HLEN || length > CEN_AWDL_TX_BUF_SIZE ||
+	    skb_queue_len_lockless(&awdl->rx_queue) >= CEN_AWDL_RX_QUEUE_LIMIT) {
 		awdl->rx_dropped++;
 		awdl->netdev->stats.rx_dropped++;
 		return;
@@ -2558,7 +2729,7 @@ void centauri_awdl_rx_frame(struct centauri_awdl *awdl, const u8 *frame,
 		awdl->rx_decap++;
 	awdl->netdev->stats.rx_packets++;
 	awdl->netdev->stats.rx_bytes += eth_len;
-	netif_rx(skb);
+	skb_queue_tail(&awdl->rx_queue, skb);
 }
 
 void centauri_awdl_rx_mgmt(struct centauri_awdl *awdl, const u8 *payload,
@@ -2624,7 +2795,7 @@ void centauri_awdl_rx_mgmt(struct centauri_awdl *awdl, const u8 *payload,
 			WRITE_ONCE(awdl->parent_seen, jiffies);
 	}
 
-	cen_awdl_note_peer_seq(awdl, &info);
+	cen_awdl_note_peer(awdl, &info);
 	/* Every peer heard in a sync or master indication frame is registered. */
 	cen_awdl_queue_peer(awdl, info.mac, false);
 
@@ -2754,8 +2925,9 @@ void centauri_awdl_drain_tx(struct centauri_awdl *awdl)
 				full_mask |= BIT(ridx);
 				continue;
 			}
-			if (r->inflight >= CEN_AWDL_TX_INFLIGHT_MAX &&
-			    time_before(jiffies, r->completed_at + HZ / 2)) {
+			if (r->inflight >= CEN_AWDL_TX_STALLED_MAX ||
+			    (r->inflight >= CEN_AWDL_TX_INFLIGHT_MAX &&
+			     time_before(jiffies, r->completed_at + HZ / 2))) {
 				full_mask |= BIT(ridx);
 				continue;
 			}
@@ -2930,6 +3102,9 @@ static int cen_awdl_status_show(struct seq_file *s, void *unused)
 		   awdl->meets, awdl->meet_rc, awdl->meet.mac);
 	seq_printf(s, "peer_seq_adds=%u peer_seq_differs=%u\n",
 		   awdl->peer_seq_adds, awdl->peer_seq_differs);
+	seq_printf(s, "peer_ht_adds=%u peer_vht_adds=%u peer_plain_adds=%u\n",
+		   awdl->peer_ht_adds, awdl->peer_vht_adds,
+		   awdl->peer_plain_adds);
 	seq_printf(s, "idle_resets=%u idle_parent_resets=%u idle_del_rc=%d idle_add_rc=%d\n",
 		   awdl->idle_resets, awdl->idle_parent_resets,
 		   awdl->idle_del_rc, awdl->idle_add_rc);
@@ -2987,7 +3162,7 @@ static int cen_awdl_peers_show(struct seq_file *s, void *unused)
 		spin_lock_irqsave(&awdl->peer_lock, flags);
 		p = awdl->peer_seqs[i];
 		spin_unlock_irqrestore(&awdl->peer_lock, flags);
-		if (is_zero_ether_addr(p.mac))
+		if (is_zero_ether_addr(p.mac) || !p.has_seq)
 			continue;
 		seq_printf(s, "seq %pM age_ms=%u %s", p.mac,
 			   jiffies_to_msecs(jiffies - p.seen),
@@ -3033,8 +3208,7 @@ static ssize_t cen_awdl_peers_write(struct file *file, const char __user *ubuf,
 	if (add) {
 		/* Remember only an address the add below does not refuse. */
 		bool known = awdl->active && is_valid_ether_addr(mac) &&
-			     cen_awdl_peer_added_lately(awdl->recent_peers,
-							mac, jiffies);
+			     cen_awdl_peer_known_locked(awdl, mac);
 
 		ret = cen_awdl_add_peer_locked(awdl, mac, known, true);
 	} else {
@@ -3291,6 +3465,8 @@ int centauri_awdl_register(struct centauri_wifi *wifi,
 	awdl->wifi = wifi;
 	awdl->netdev = netdev;
 	skb_queue_head_init(&awdl->tx_queue);
+	skb_queue_head_init(&awdl->rx_queue);
+	netif_napi_add(netdev, &awdl->rx_napi, cen_awdl_rx_poll);
 	spin_lock_init(&awdl->peer_lock);
 	INIT_WORK(&awdl->peer_work, cen_awdl_peer_work);
 	INIT_DELAYED_WORK(&awdl->follow_work, cen_awdl_follow_work);

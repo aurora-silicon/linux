@@ -48,7 +48,10 @@
 #define CEN_POLL_GRACE_POLLS 25
 #define CEN_POLL_STEP_POLLS 4
 #define CEN_POLL_CONN_MAX_MS 8
-#define CEN_POLL_IDLE_MAX_MS 50
+#define CEN_POLL_ACTIVE_MAX_MS 50
+#define CEN_POLL_CONNECTABLE_MAX_MS 250
+#define CEN_POLL_QUIET_MAX_MS 1000
+#define CEN_POLL_MAX_SHIFT 10
 
 static bool accept_list;
 module_param(accept_list, bool, 0444);
@@ -98,7 +101,7 @@ static const struct cen_aux_spec cen_aux_specs[] = {
 
 struct cen_aux_state {
 	u32 offset, packets;
-	u16 head, post;
+	u16 head, post, tail;
 	bool opened;
 };
 
@@ -118,7 +121,7 @@ struct cen_bt {
 	struct sk_buff_head acl_txq, le_txq, sco_txq, iso_txq;
 	u16 acl_tx_head, le_tx_head, sco_tx_head, iso_tx_head;
 	u16 message_head, message_tag, tx_head, rx_head, rx_post;
-	u16 le_rx_head, le_rx_post;
+	u16 le_rx_head, le_rx_post, le_rx_tail;
 	u32 le_rx_packets;
 	struct cen_aux_state aux[ARRAY_SIZE(cen_aux_specs)];
 	bool ipc_requested, running;
@@ -422,22 +425,44 @@ static int cen_aux_start(struct cen_bt *bt)
 	return 0;
 }
 
-static int cen_aux_drain(struct cen_bt *bt, bool repost, bool *active)
+/*
+ * Note how far the firmware has filled the ACL, SCO and ISO rings. Events have
+ * a ring of their own, and data depends on them: the host drops a packet for a
+ * connection it does not know yet, and refuses a channel on a link it does not
+ * know to be encrypted. The event ring is read after this and delivered first,
+ * so every event sent before a packet noted here is ahead of that packet.
+ */
+static int cen_note_data(struct cen_bt *bt)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cen_aux_specs); i++) {
+		if (!bt->aux[i].opened || !cen_aux_specs[i].receive)
+			continue;
+		bt->aux[i].tail = cen_tail(bt, cen_aux_specs[i].id);
+		if (bt->aux[i].tail >= cen_aux_specs[i].slots)
+			return -EPROTO;
+	}
+	bt->le_rx_tail = cen_tail(bt, 10);
+	if (bt->le_rx_tail >= CEN_LE_SLOTS)
+		return -EPROTO;
+	/* The event ring's tail must not be read before these. */
+	dma_rmb();
+	return 0;
+}
+
+static void cen_aux_drain(struct cen_bt *bt, bool repost, bool *active)
 {
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(cen_aux_specs); i++) {
 		const struct cen_aux_spec *spec = &cen_aux_specs[i];
 		struct cen_aux_state *state = &bt->aux[i];
-		u16 tail;
 		int budget = spec->slots;
 
 		if (!state->opened || !spec->receive)
 			continue;
-		tail = cen_tail(bt, spec->id);
-		if (tail >= spec->slots)
-			return -EPROTO;
-		while (state->head != tail && budget--) {
+		while (state->head != state->tail && budget--) {
 			u8 *descriptor = bt->arena + state->offset + state->head * (16 + spec->footer);
 			u32 length;
 
@@ -449,8 +474,8 @@ static int cen_aux_drain(struct cen_bt *bt, bool repost, bool *active)
 				bt->hdev->stat.err_rx++;
 				dev_warn_ratelimited(&bt->pdev->dev,
 						     "Dropping RX descriptor with bad length (ring=%u head=%u tail=%u len=%u)\n",
-						     spec->id, state->head, tail,
-						     length);
+						     spec->id, state->head,
+						     state->tail, length);
 			} else {
 				if (repost) {
 					if (spec->id == 8)
@@ -470,7 +495,35 @@ static int cen_aux_drain(struct cen_bt *bt, bool repost, bool *active)
 			}
 		}
 	}
-	return 0;
+}
+
+/* Deliver what cen_note_data() has seen on every data ring. */
+static void cen_drain_data(struct cen_bt *bt, bool *active)
+{
+	int budget = CEN_LE_SLOTS;
+
+	cen_aux_drain(bt, true, active);
+	while (bt->le_rx_head != bt->le_rx_tail && budget--) {
+		u8 *descriptor = bt->arena + CEN_LE_RX + bt->le_rx_head * CEN_LE_STRIDE;
+		u32 length;
+
+		*active = true;
+		dma_rmb();
+		length = get_unaligned_le32(descriptor) >> 8;
+		if (length > CEN_LE_FOOTER) {
+			bt->hdev->stat.err_rx++;
+			dev_warn_ratelimited(&bt->pdev->dev,
+					     "Dropping RX descriptor with bad length (ring=10 head=%u tail=%u len=%u)\n",
+					     bt->le_rx_head, bt->le_rx_tail, length);
+		} else {
+			bt->le_rx_packets++;
+			cen_receive_acl(bt, descriptor + 16, length);
+		}
+		bt->le_rx_head = (bt->le_rx_head + 1) % CEN_LE_SLOTS;
+		cen_le_rx_buffer(bt, bt->le_rx_post);
+		bt->le_rx_post = (bt->le_rx_post + 1) % CEN_LE_SLOTS;
+		cen_post(bt, 10, bt->le_rx_post);
+	}
 }
 
 static int cen_start(struct cen_bt *bt)
@@ -900,22 +953,45 @@ static bool cen_has_conns(struct hci_dev *hdev)
 	return active;
 }
 
-static unsigned int cen_poll_delay_ms(unsigned int idle_polls, bool has_conns)
+static unsigned int cen_poll_max_ms(struct hci_dev *hdev)
 {
-	unsigned int max_ms = has_conns ? CEN_POLL_CONN_MAX_MS : CEN_POLL_IDLE_MAX_MS;
+	if (cen_has_conns(hdev))
+		return CEN_POLL_CONN_MAX_MS;
+	if (test_bit(HCI_INQUIRY, &hdev->flags) ||
+	    test_bit(HCI_ISCAN, &hdev->flags) ||
+	    hci_dev_test_flag(hdev, HCI_LE_SCAN) ||
+	    hci_dev_test_flag(hdev, HCI_ADVERTISING) ||
+	    hci_dev_test_flag(hdev, HCI_LE_ADV) ||
+	    hci_dev_test_flag(hdev, HCI_LE_PER_ADV) ||
+	    hci_dev_test_flag(hdev, HCI_PA_SYNC) ||
+	    hci_dev_test_flag(hdev, HCI_DISCOVERABLE) ||
+	    hci_dev_test_flag(hdev, HCI_PERIODIC_INQ) ||
+	    hci_dev_test_flag(hdev, HCI_CMD_PENDING) ||
+	    hci_dev_test_flag(hdev, HCI_USER_CHANNEL))
+		return CEN_POLL_ACTIVE_MAX_MS;
+	if (test_bit(HCI_PSCAN, &hdev->flags) ||
+	    hci_dev_test_flag(hdev, HCI_CONNECTABLE))
+		return CEN_POLL_CONNECTABLE_MAX_MS;
+	return CEN_POLL_QUIET_MAX_MS;
+}
+
+static unsigned int cen_poll_delay_ms(unsigned int idle_polls,
+				      unsigned int max_ms)
+{
 	unsigned int shift, delay_ms;
 
 	if (idle_polls < CEN_POLL_GRACE_POLLS)
 		return 1;
 	shift = (idle_polls - CEN_POLL_GRACE_POLLS) / CEN_POLL_STEP_POLLS + 1;
-	if (shift > 6)
-		shift = 6;
+	if (shift > CEN_POLL_MAX_SHIFT)
+		shift = CEN_POLL_MAX_SHIFT;
 	delay_ms = 1U << shift;
 	return delay_ms > max_ms ? max_ms : delay_ms;
 }
 
 static unsigned int cen_next_poll_delay_ms(struct cen_bt *bt, bool active,
-					   bool work_pending, bool has_conns)
+					   bool work_pending,
+					   unsigned int max_ms)
 {
 	if (work_pending) {
 		bt->idle_polls = 0;
@@ -927,7 +1003,7 @@ static unsigned int cen_next_poll_delay_ms(struct cen_bt *bt, bool active,
 	}
 	if (bt->idle_polls < UINT_MAX)
 		bt->idle_polls++;
-	return cen_poll_delay_ms(bt->idle_polls, has_conns);
+	return cen_poll_delay_ms(bt->idle_polls, max_ms);
 }
 
 static void cen_queue_fault_locked(struct cen_bt *bt)
@@ -960,35 +1036,12 @@ static void cen_poll(struct work_struct *work)
 		/* Count already completed frames after abort, without posting
 		 * any more buffers or ringing doorbells to the failed firmware.
 		 */
-		if (ipc == 2)
+		if (ipc == 2 && !cen_note_data(bt))
 			cen_aux_drain(bt, false, NULL);
 		goto protocol_error;
 	}
-	if (cen_aux_drain(bt, true, &active))
+	if (cen_note_data(bt))
 		goto protocol_error;
-	tail = cen_tail(bt, 10);
-	if (tail >= CEN_LE_SLOTS)
-		goto protocol_error;
-	while (bt->le_rx_head != tail && budget--) {
-		active = true;
-		dma_rmb();
-		descriptor = bt->arena + CEN_LE_RX + bt->le_rx_head * CEN_LE_STRIDE;
-		length = get_unaligned_le32(descriptor) >> 8;
-		if (length > CEN_LE_FOOTER) {
-			hdev->stat.err_rx++;
-			dev_warn_ratelimited(&bt->pdev->dev,
-					     "Dropping RX descriptor with bad length (ring=10 head=%u tail=%u len=%u)\n",
-					     bt->le_rx_head, tail, length);
-		} else {
-			bt->le_rx_packets++;
-			cen_receive_acl(bt, descriptor + 16, length);
-		}
-		bt->le_rx_head = (bt->le_rx_head + 1) % CEN_LE_SLOTS;
-		cen_le_rx_buffer(bt, bt->le_rx_post);
-		bt->le_rx_post = (bt->le_rx_post + 1) % CEN_LE_SLOTS;
-		cen_post(bt, 10, bt->le_rx_post);
-	}
-	budget = CEN_RX_SLOTS;
 	tail = cen_tail(bt, 7);
 	if (tail >= CEN_RX_SLOTS)
 		goto protocol_error;
@@ -1070,6 +1123,9 @@ static void cen_poll(struct work_struct *work)
 				cen_hrb_track_del(bt, get_unaligned_le16(skb->data + 3));
 			cen_normalize_ext_adv(skb);
 			cen_fixup_event(bt, skb);
+			/* A link's data comes before its end. */
+			if (skb->data[0] == HCI_EV_DISCONN_COMPLETE)
+				cen_drain_data(bt, &active);
 			hci_skb_pkt_type(skb) = HCI_EVENT_PKT;
 			hdev->stat.byte_rx += length;
 			hci_recv_frame(hdev, skb);
@@ -1081,6 +1137,7 @@ static void cen_poll(struct work_struct *work)
 		bt->rx_post = (bt->rx_post + 1) % CEN_RX_SLOTS;
 		cen_post(bt, 7, bt->rx_post);
 	}
+	cen_drain_data(bt, &active);
 	if (cen_transmit(bt, &bt->txq, 1, CEN_TX_SLOTS, CEN_TX,
 			 CEN_FOOTER, &bt->tx_head, &active))
 		goto protocol_error;
@@ -1107,7 +1164,7 @@ static void cen_poll(struct work_struct *work)
 	 * continuously when no Bluetooth traffic is flowing.
 	 */
 	delay_ms = cen_next_poll_delay_ms(bt, active, cen_work_pending(bt),
-					  cen_has_conns(hdev));
+					  cen_poll_max_ms(hdev));
 	mod_delayed_work(system_power_efficient_wq, &bt->poll,
 			 delay_ms ? msecs_to_jiffies(delay_ms) : 0);
 	goto unlock;
@@ -1153,19 +1210,131 @@ static void cen_fault_work(struct work_struct *work)
 	apple_centauri_n1_beta_fault(bt->pdev, "Bluetooth transport stopped");
 }
 
+/*
+ * Beta ACIPC host-sleep uses BAR0 + 0x1078 for sleep_control (3 = sleep,
+ * 0 = wake) and polls peripheral_info.sleep_status at context + 0x70
+ * (3 = asleep, <= 1 = awake). Keep all ring doorbells paused until wake.
+ */
+static u32 cen_sleep_status(struct cen_bt *bt)
+{
+	dma_rmb();
+	return le32_to_cpu(READ_ONCE(*(__le32 *)(bt->arena + 0x70)));
+}
+
+static int cen_transport_state(struct cen_bt *bt, bool asleep, bool *posted)
+{
+	u32 status;
+	int ret;
+
+	lockdep_assert_held(&bt->lock);
+	if (posted)
+		*posted = false;
+	if (readl(bt->bar + 0x18) != 2 || readl(bt->bar) != 2)
+		return -EIO;
+	dma_wmb();
+	writel(asleep ? 3 : 0, bt->bar + 0x1078);
+	if (posted)
+		*posted = true;
+	ret = read_poll_timeout(cen_sleep_status, status,
+				(asleep ? status == 3 : status <= 1) ||
+				readl(bt->bar + 0x18) != 2,
+				100, 2000000, false, bt);
+	dma_rmb();
+	if (readl(bt->bar + 0x18) != 2)
+		ret = -EIO;
+	dev_dbg(&bt->pdev->dev,
+		"ACIPC host %s: ret=%d status=%u exec=%u ipc=%u\n",
+		asleep ? "sleep" : "wake", ret, status,
+		readl(bt->bar + 0x18), readl(bt->bar));
+	return ret;
+}
+
+static int cen_transport_wake_locked(struct cen_bt *bt)
+{
+	int ret;
+
+	lockdep_assert_held(&bt->lock);
+	if (!bt->transport_sleep_sent)
+		return 0;
+
+	ret = cen_transport_state(bt, false, NULL);
+	if (!ret) {
+		bt->transport_sleep_sent = false;
+		return 0;
+	}
+	/*
+	 * Clear transport_sleep_sent if firmware stopped or host IPC ownership
+	 * dropped. On a timeout with exec=2 and ipc=2, keep it set so a later
+	 * open retries wake instead of ringing doorbells against a sleeping
+	 * transport.
+	 */
+	if (readl(bt->bar + 0x18) != 2 || readl(bt->bar) != 2)
+		bt->transport_sleep_sent = false;
+	return ret;
+}
+
+static int cen_transport_sleep_locked(struct cen_bt *bt)
+{
+	bool posted;
+	int ret;
+
+	lockdep_assert_held(&bt->lock);
+	if (!bt->ipc_requested || readl(bt->bar + 0x18) != 2 ||
+	    readl(bt->bar) != 2)
+		return 0;
+	if (bt->transport_sleep_sent && cen_sleep_status(bt) == 3)
+		return 0;
+
+	ret = cen_transport_state(bt, true, &posted);
+	if (!ret || posted)
+		bt->transport_sleep_sent = true;
+	return ret;
+}
+
+static void cen_transport_sleep_unwind_locked(struct cen_bt *bt)
+{
+	lockdep_assert_held(&bt->lock);
+	if (readl(bt->bar + 0x18) != 2) {
+		bt->transport_sleep_sent = false;
+		cen_queue_fault_locked(bt);
+		return;
+	}
+	if (bt->transport_sleep_sent && cen_transport_wake_locked(bt) &&
+	    readl(bt->bar + 0x18) != 2)
+		cen_queue_fault_locked(bt);
+}
+
 static int cen_hci_open(struct hci_dev *hdev)
 {
 	struct cen_bt *bt = hci_get_drvdata(hdev);
+	int ret;
 
 	mutex_lock(&bt->lock);
 	if (bt->removing || bt->faulted) {
 		mutex_unlock(&bt->lock);
 		return -ENETDOWN;
 	}
-	bt->running = true;
-	bt->idle_polls = 0;
-	if (!READ_ONCE(bt->transport_paused))
+	if (!READ_ONCE(bt->transport_paused)) {
+		ret = cen_transport_wake_locked(bt);
+		if (ret) {
+			u32 exec = readl(bt->bar + 0x18);
+			u32 ipc = readl(bt->bar);
+
+			dev_err(&bt->pdev->dev,
+				"Beta host wake failed on open (ret=%d exec=%u ipc=%u)\n",
+				ret, exec, ipc);
+			if (exec != 2)
+				cen_queue_fault_locked(bt);
+			mutex_unlock(&bt->lock);
+			return ret;
+		}
+		bt->running = true;
+		bt->idle_polls = 0;
 		mod_delayed_work(system_power_efficient_wq, &bt->poll, 0);
+	} else {
+		bt->running = true;
+		bt->idle_polls = 0;
+	}
 	mutex_unlock(&bt->lock);
 	return 0;
 }
@@ -1173,6 +1342,7 @@ static int cen_hci_open(struct hci_dev *hdev)
 static int cen_hci_close(struct hci_dev *hdev)
 {
 	struct cen_bt *bt = hci_get_drvdata(hdev);
+	int ret;
 
 	mutex_lock(&bt->lock);
 	bt->running = false;
@@ -1185,6 +1355,18 @@ static int cen_hci_close(struct hci_dev *hdev)
 	skb_queue_purge(&bt->le_txq);
 	skb_queue_purge(&bt->sco_txq);
 	skb_queue_purge(&bt->iso_txq);
+	mutex_lock(&bt->lock);
+	if (!bt->running && !bt->removing && !bt->faulted &&
+	    !READ_ONCE(bt->transport_paused)) {
+		ret = cen_transport_sleep_locked(bt);
+		if (ret) {
+			dev_warn(&bt->pdev->dev,
+				 "Beta idle host sleep failed: %d (exec=%u ipc=%u)\n",
+				 ret, readl(bt->bar + 0x18), readl(bt->bar));
+			cen_transport_sleep_unwind_locked(bt);
+		}
+	}
+	mutex_unlock(&bt->lock);
 	return 0;
 }
 
@@ -1521,11 +1703,11 @@ static int cen_status_show(struct seq_file *s, void *unused)
 		   readl(bt->bar + 0x18), readl(bt->bar), bt->running,
 		   bt->tx_head, cen_tail(bt, 1), bt->rx_head, cen_tail(bt, 7),
 		   skb_queue_len(&bt->txq));
-	seq_printf(s, "peripheral_exec=%u peripheral_ipc=%u sleep_status=%u transport_paused=%u\n",
+	seq_printf(s, "peripheral_exec=%u peripheral_ipc=%u sleep_status=%u transport_paused=%u transport_sleep_sent=%u\n",
 		   le32_to_cpu(READ_ONCE(*(__le32 *)(bt->arena + 0x68))),
 		   le32_to_cpu(READ_ONCE(*(__le32 *)(bt->arena + 0x6c))),
-		   le32_to_cpu(READ_ONCE(*(__le32 *)(bt->arena + 0x70))),
-		   bt->transport_paused);
+		   cen_sleep_status(bt),
+		   bt->transport_paused, bt->transport_sleep_sent);
 	seq_printf(s, "commands=%u events=%u tx_bytes=%u rx_bytes=%u tx_errors=%u rx_errors=%u\n",
 		   bt->hdev->stat.cmd_tx, bt->hdev->stat.evt_rx,
 		   bt->hdev->stat.byte_tx, bt->hdev->stat.byte_rx,
@@ -1552,8 +1734,10 @@ static int cen_status_show(struct seq_file *s, void *unused)
 		   skb_queue_len(&bt->sco_txq), skb_queue_len(&bt->iso_txq),
 		   bt->hdev->sco_mtu, bt->hdev->sco_pkts);
 	seq_printf(s, "messages=%u message_head=%u\n", bt->message_tag, bt->message_head);
-	seq_printf(s, "idle_polls=%u poll_delay_ms=%u\n", bt->idle_polls,
-		   cen_poll_delay_ms(bt->idle_polls, cen_has_conns(bt->hdev)));
+	seq_printf(s, "idle_polls=%u poll_delay_ms=%u poll_max_ms=%u\n",
+		   bt->idle_polls,
+		   cen_poll_delay_ms(bt->idle_polls, cen_poll_max_ms(bt->hdev)),
+		   cen_poll_max_ms(bt->hdev));
 	for (i = 0; i < ARRAY_SIZE(cen_aux_specs); i++)
 		if (cen_aux_specs[i].receive && bt->aux[i].opened)
 			seq_printf(s, "aux_rx ring=%u packets=%u consumed=%u device_tail=%u\n",
@@ -1686,36 +1870,6 @@ static void cen_remove(struct pci_dev *pdev)
 	cen_stop(bt);
 }
 
-/*
- * Beta ACIPC host-sleep uses BAR0 + 0x1078 for sleep_control (3 = sleep,
- * 0 = wake) and polls peripheral_info.sleep_status at context + 0x70
- * (3 = asleep, <= 1 = awake). Keep all ring doorbells paused until wake.
- */
-static u32 cen_sleep_status(struct cen_bt *bt)
-{
-	return le32_to_cpu(READ_ONCE(*(__le32 *)(bt->arena + 0x70)));
-}
-
-static int cen_transport_state(struct cen_bt *bt, bool asleep)
-{
-	u32 status;
-	int ret;
-
-	if (readl(bt->bar + 0x18) != 2 || readl(bt->bar) != 2)
-		return -EIO;
-	dma_wmb();
-	writel(asleep ? 3 : 0, bt->bar + 0x1078);
-	ret = read_poll_timeout(cen_sleep_status, status,
-				asleep ? status == 3 : status <= 1,
-				100, 2000000, false, bt);
-	dma_rmb();
-	dev_dbg(&bt->pdev->dev,
-		"ACIPC host %s: ret=%d status=%u exec=%u ipc=%u\n",
-		asleep ? "sleep" : "wake", ret, status,
-		readl(bt->bar + 0x18), readl(bt->bar));
-	return ret;
-}
-
 static int cen_resume(struct device *dev);
 
 static int cen_suspend(struct device *dev)
@@ -1732,15 +1886,20 @@ static int cen_suspend(struct device *dev)
 	/*
 	 * Tell Beta's firmware the host is going to sleep on every N1 board, as
 	 * Alpha does. Only a running firmware can take the request; one that
-	 * isn't running has nothing to quiesce.
+	 * isn't running has nothing to quiesce, and a closed HCI that already
+	 * put Beta into host sleep stays asleep without re-posting.
 	 */
-	if (bt->ipc_requested && readl(bt->bar + 0x18) == 2 &&
-	    readl(bt->bar) == 2) {
-		bt->transport_sleep_sent = true;
-		ret = cen_transport_state(bt, true);
-		if (ret)
-			goto undo;
+	mutex_lock(&bt->lock);
+	ret = cen_transport_sleep_locked(bt);
+	if (ret && !bt->running) {
+		cen_transport_sleep_unwind_locked(bt);
+		WRITE_ONCE(bt->transport_paused, false);
+		mutex_unlock(&bt->lock);
+		return ret;
 	}
+	mutex_unlock(&bt->lock);
+	if (ret)
+		goto undo;
 	bt->sleep_msi.saved = false;
 	cap = pci_find_capability(pdev, PCI_CAP_ID_MSI);
 	if (cap && !pdev->msi_enabled &&
@@ -1868,8 +2027,8 @@ static int cen_resume(struct device *dev)
 	if (pci_read_config_dword(bt->pdev, PCI_VENDOR_ID, &id) || id == ~0U) {
 		bt->deep_d3 = false;
 		bt->sleep_msi.saved = false;
-		bt->transport_sleep_sent = false;
 		mutex_lock(&bt->lock);
+		bt->transport_sleep_sent = false;
 		WRITE_ONCE(bt->transport_paused, false);
 		if (bt->running) {
 			bt->running = false;
@@ -1880,16 +2039,15 @@ static int cen_resume(struct device *dev)
 	}
 	if (bt->deep_d3 || bt->sleep_msi.saved)
 		cen_restore_pci(bt);
-	if (bt->transport_sleep_sent) {
-		bt->transport_sleep_sent = false;
-		ret = cen_transport_state(bt, false);
+	mutex_lock(&bt->lock);
+	if (bt->running) {
+		ret = cen_transport_wake_locked(bt);
 		if (ret) {
 			u32 exec = readl(bt->bar + 0x18);
 			u32 ipc = readl(bt->bar);
 
 			dev_err(dev, "Beta wake failed (ret=%d exec=%u ipc=%u)\n",
 				ret, exec, ipc);
-			mutex_lock(&bt->lock);
 			WRITE_ONCE(bt->transport_paused, false);
 			bt->running = false;
 			if (exec != 2)
@@ -1897,12 +2055,40 @@ static int cen_resume(struct device *dev)
 			mutex_unlock(&bt->lock);
 			return ret;
 		}
-	}
-	mutex_lock(&bt->lock);
-	WRITE_ONCE(bt->transport_paused, false);
-	if (bt->running) {
+		WRITE_ONCE(bt->transport_paused, false);
 		bt->idle_polls = 0;
 		mod_delayed_work(system_power_efficient_wq, &bt->poll, 0);
+	} else {
+		if (bt->ipc_requested && !bt->removing) {
+			u32 exec = readl(bt->bar + 0x18);
+			u32 ipc = readl(bt->bar);
+
+			if (!bt->faulted && exec != 2) {
+				dev_err(dev,
+					"Beta stopped during sleep (exec=%u ipc=%u)\n",
+					exec, ipc);
+				bt->transport_sleep_sent = false;
+				WRITE_ONCE(bt->transport_paused, false);
+				cen_queue_fault_locked(bt);
+				mutex_unlock(&bt->lock);
+				return -EIO;
+			}
+			if (exec != 2 || ipc != 2) {
+				bt->transport_sleep_sent = false;
+			} else if (!bt->faulted && bt->transport_sleep_sent &&
+				   cen_sleep_status(bt) != 3) {
+				ret = cen_transport_sleep_locked(bt);
+				if (ret) {
+					dev_warn(dev,
+						 "Beta idle host sleep after resume failed: %d\n",
+						 ret);
+					cen_transport_sleep_unwind_locked(bt);
+				}
+			}
+		} else if (bt->removing && readl(bt->bar + 0x18) != 2) {
+			bt->transport_sleep_sent = false;
+		}
+		WRITE_ONCE(bt->transport_paused, false);
 	}
 	mutex_unlock(&bt->lock);
 	return 0;

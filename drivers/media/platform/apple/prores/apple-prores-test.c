@@ -10,6 +10,7 @@
 #include <kunit/test.h>
 #include <linux/anon_inodes.h>
 #include <linux/bitfield.h>
+#include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/jiffies.h>
@@ -19,7 +20,10 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
+#include <media/v4l2-dev.h>
+#include <media/v4l2-event.h>
 #include <media/v4l2-fh.h>
+#include <media/v4l2-ioctl.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
@@ -2385,6 +2389,143 @@ static void apr_test_watchdog_reset_ok_retires_uncertain(struct kunit *test)
 	apr_kunit_vb2_release_mem(dec_dst);
 }
 
+struct apr_test_dart_state {
+	struct apr_test_hw_state hw;	/* first: the other stubs use it */
+	struct device *dart[2];
+	int save_err[2], reset_err, restore_err[2];
+	char log[16];
+	unsigned int n;
+};
+
+static void apr_test_dart_log(struct apr_test_dart_state *st, char c)
+{
+	if (st->n < sizeof(st->log) - 1)
+		st->log[st->n++] = c;
+}
+
+/* The log: a and b save the DARTs, ! resets the engine, A and B restore. */
+static int apr_test_stub_dart_save(struct device *dart)
+{
+	struct apr_test_dart_state *st = kunit_get_current_test()->priv;
+	unsigned int i = dart == st->dart[1];
+
+	apr_test_dart_log(st, 'a' + i);
+	return st->save_err[i];
+}
+
+static int apr_test_stub_reset_line(struct apr_dev *apr)
+{
+	struct apr_test_dart_state *st = kunit_get_current_test()->priv;
+
+	apr_test_dart_log(st, '!');
+	return st->reset_err;
+}
+
+static int apr_test_stub_dart_restore(struct device *dart)
+{
+	struct apr_test_dart_state *st = kunit_get_current_test()->priv;
+	unsigned int i = dart == st->dart[1];
+
+	apr_test_dart_log(st, 'A' + i);
+	return st->restore_err[i];
+}
+
+/* One job times out on an engine with a reset line and two DARTs. */
+static void apr_test_run_dart_reset(struct kunit *test,
+				    struct apr_test_dart_state *st,
+				    const char *log, bool want_broken)
+{
+	bool broken = !want_broken, quarantined = true;
+	struct apr_vb2_mem *src, *dst;
+	struct device *dev;
+	struct apr_dev *apr;
+	int ret;
+
+	dev = kunit_device_register(test, "apr-dart-reset");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	st->dart[0] = kunit_device_register(test, "apr-dart0");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, st->dart[0]);
+	st->dart[1] = kunit_device_register(test, "apr-dart1");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, st->dart[1]);
+
+	apr = apr_kunit_alloc_dev(dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	ret = kunit_add_action_or_reset(test, apr_test_free_dev_action, apr);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	apr_kunit_set_reset(apr, st->dart[0], st->dart[1]);
+
+	src = apr_kunit_alloc_mem(false, false);
+	dst = apr_kunit_alloc_mem(false, false);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+
+	test->priv = st;
+	kunit_activate_static_stub(test, apr_read, apr_test_stub_read);
+	kunit_activate_static_stub(test, apr_write, apr_test_stub_write);
+	kunit_activate_static_stub(test, apr_complete, apr_test_stub_complete);
+	kunit_activate_static_stub(test, apr_dart_save, apr_test_stub_dart_save);
+	kunit_activate_static_stub(test, apr_reset_line, apr_test_stub_reset_line);
+	kunit_activate_static_stub(test, apr_dart_restore,
+				   apr_test_stub_dart_restore);
+
+	apr_kunit_set_watchdog_state(apr, true, false, false);
+	apr_kunit_set_ring_ptrs(apr, APR_ENCODE_DESC_BYTES, 0, 1,
+				jiffies - 10 * HZ);
+	apr_kunit_queue_job(apr, false, 0, APR_ENCODE_DESC_BYTES, src, dst, NULL);
+	apr_kunit_run_watchdog(apr);
+
+	apr_kunit_get_watchdog_state(apr, NULL, &broken, NULL, NULL);
+	apr_kunit_get_quarantine_state(apr, &quarantined, NULL, NULL, NULL,
+				       NULL, NULL, NULL, 0);
+	KUNIT_EXPECT_STREQ(test, st->log, log);
+	KUNIT_EXPECT_EQ(test, broken, want_broken);
+	/* After a reset the buffers go back and the Mac can sleep. */
+	KUNIT_EXPECT_EQ(test, quarantined, st->reset_err != 0);
+	KUNIT_EXPECT_EQ(test, st->hw.completions, 1U);
+
+	apr_kunit_vb2_release_mem(src);
+	apr_kunit_vb2_release_mem(dst);
+}
+
+static void apr_test_reset_keeps_darts(struct kunit *test)
+{
+	struct apr_test_dart_state *st;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	apr_test_run_dart_reset(test, st, "ab!AB", false);
+}
+
+static void apr_test_reset_dart_restore_fails(struct kunit *test)
+{
+	struct apr_test_dart_state *st;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	st->restore_err[0] = -EIO;
+	apr_test_run_dart_reset(test, st, "ab!AB", true);
+}
+
+static void apr_test_reset_dart_save_fails(struct kunit *test)
+{
+	struct apr_test_dart_state *st;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	st->save_err[0] = -EBUSY;
+	apr_test_run_dart_reset(test, st, "ab!B", true);
+}
+
+static void apr_test_reset_fails_restores_darts(struct kunit *test)
+{
+	struct apr_test_dart_state *st;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	st->reset_err = -ETIMEDOUT;
+	apr_test_run_dart_reset(test, st, "ab!AB", true);
+}
+
 static void apr_test_watchdog_failed_reset_quarantines_dma(struct kunit *test)
 {
 	struct apr_test_hw_state *st;
@@ -2706,6 +2847,226 @@ static void apr_test_release_unsubscribes_ctrl_events_before_ctrl_free(struct ku
 #endif
 }
 
+/* A decoder file on the driver's own ioctl, vb2 and m2m ops. */
+struct apr_test_dec {
+	struct file file;
+	struct v4l2_fh *fh;
+	const struct v4l2_ioctl_ops *ops;
+	struct mutex *lock;	/* the device's ioctl lock */
+};
+
+#define APR_TEST_OUT	V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+#define APR_TEST_CAP	V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+
+static void apr_test_dec_release(void *data)
+{
+	struct apr_test_dec *d = data;
+
+	d->fh->vdev->fops->release(&d->file);
+}
+
+static struct apr_test_dec *apr_test_dec_open(struct kunit *test, const char *name)
+{
+	static const u32 events[] = { V4L2_EVENT_EOS, V4L2_EVENT_SOURCE_CHANGE };
+	struct device *dev = kunit_device_register(test, name);
+	struct v4l2_event_subscription sub = {};
+	struct v4l2_format f = { .type = APR_TEST_OUT };
+	struct v4l2_m2m_dev *m2m_dev;
+	struct apr_test_dec *d;
+	struct apr_dev *apr;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64)), 0);
+	d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, d);
+	m2m_dev = apr_kunit_m2m_init();
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apr_test_release_m2m_action,
+							m2m_dev), 0);
+	apr = apr_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apr_test_free_dev_action,
+							apr), 0);
+	d->file.f_flags = O_NONBLOCK;
+	KUNIT_ASSERT_EQ(test, apr_kunit_open_decoder(apr, &d->file), 0);
+	d->fh = file_to_v4l2_fh(&d->file);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apr_test_dec_release, d), 0);
+	d->ops = d->fh->vdev->ioctl_ops;
+	d->lock = v4l2_m2m_get_src_vq(d->fh->m2m_ctx)->lock;
+
+	for (i = 0; i < ARRAY_SIZE(events); i++) {
+		sub.type = events[i];
+		KUNIT_ASSERT_EQ(test, d->ops->vidioc_subscribe_event(d->fh, &sub), 0);
+	}
+	f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_PRORES;
+	f.fmt.pix_mp.width = 640;
+	f.fmt.pix_mp.height = 480;
+	KUNIT_ASSERT_EQ(test, d->ops->vidioc_s_fmt_vid_out_mplane(&d->file, NULL, &f), 0);
+	return d;
+}
+
+static int apr_test_dec_reqbufs(struct apr_test_dec *d, u32 type, u32 count)
+{
+	struct v4l2_requestbuffers rb = {
+		.type = type,
+		.memory = V4L2_MEMORY_MMAP,
+		.count = count,
+	};
+
+	guard(mutex)(d->lock);
+	return d->ops->vidioc_reqbufs(&d->file, NULL, &rb);
+}
+
+static int apr_test_dec_stream(struct apr_test_dec *d, u32 type, bool on)
+{
+	guard(mutex)(d->lock);
+	return on ? d->ops->vidioc_streamon(&d->file, NULL, type) :
+		    d->ops->vidioc_streamoff(&d->file, NULL, type);
+}
+
+static int apr_test_dec_cmd(struct apr_test_dec *d, u32 cmd)
+{
+	struct v4l2_decoder_cmd dc = { .cmd = cmd };
+
+	guard(mutex)(d->lock);
+	return d->ops->vidioc_decoder_cmd(&d->file, NULL, &dc);
+}
+
+/*
+ * Queue buffer 0, on OUTPUT with a frame in it. VIDIOC_QBUF wants a file of a
+ * registered device; past that it does the same.
+ */
+static int apr_test_dec_qbuf(struct apr_test_dec *d, u32 type, const u8 *frame,
+			     size_t bytes)
+{
+	struct v4l2_plane plane = { .bytesused = bytes };
+	struct v4l2_buffer b = {
+		.type = type,
+		.memory = V4L2_MEMORY_MMAP,
+		.m.planes = &plane,
+		.length = 1,
+	};
+	struct v4l2_m2m_ctx *m2m = d->fh->m2m_ctx;
+	struct vb2_queue *vq = v4l2_m2m_get_vq(m2m, type);
+	int ret;
+
+	guard(mutex)(d->lock);
+	if (frame)
+		memcpy(vb2_plane_vaddr(vb2_get_buffer(vq, 0), 0), frame, bytes);
+	ret = vb2_qbuf(vq, NULL, &b);
+	if (!ret)
+		v4l2_m2m_try_schedule(m2m);
+	return ret;
+}
+
+static int apr_test_dec_dqbuf(struct apr_test_dec *d, u32 type, u32 *flags)
+{
+	struct v4l2_plane plane = {};
+	struct v4l2_buffer b = {
+		.type = type,
+		.memory = V4L2_MEMORY_MMAP,
+		.m.planes = &plane,
+		.length = 1,
+	};
+	int ret;
+
+	guard(mutex)(d->lock);
+	ret = d->ops->vidioc_dqbuf(&d->file, NULL, &b);
+	*flags = b.flags;
+	return ret;
+}
+
+/* The type of the next pending event, or 0. */
+static u32 apr_test_dec_event(struct apr_test_dec *d)
+{
+	struct v4l2_event ev = {};
+
+	return v4l2_event_dequeue(d->fh, &ev, true) ? 0 : ev.type;
+}
+
+/*
+ * Stream both queues, then queue one 320x240 frame for the 640x480 CAPTURE
+ * format and a STOP, before or while the resolution change is pending.
+ */
+static void apr_test_dec_drain_into_change(struct kunit *test, struct apr_test_dec *d,
+					   bool stop_first)
+{
+	size_t bytes;
+	const u8 *frame = apr_test_bitstream(test, false, &bytes);
+	u32 flags;
+
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_reqbufs(d, APR_TEST_OUT, 1), 0);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_reqbufs(d, APR_TEST_CAP, 1), 0);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_OUT, true), 0);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_CAP, true), 0);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_qbuf(d, APR_TEST_OUT, frame, bytes), 0);
+	if (stop_first)
+		KUNIT_ASSERT_EQ(test, apr_test_dec_cmd(d, V4L2_DEC_CMD_STOP), 0);
+	KUNIT_ASSERT_EQ(test, apr_test_dec_qbuf(d, APR_TEST_CAP, NULL, 0), 0);
+	if (!stop_first)
+		KUNIT_ASSERT_EQ(test, apr_test_dec_cmd(d, V4L2_DEC_CMD_STOP), 0);
+
+	/* The change ends the old stream; the drain is not over. */
+	KUNIT_ASSERT_EQ(test, apr_test_dec_dqbuf(d, APR_TEST_CAP, &flags), 0);
+	KUNIT_EXPECT_TRUE(test, flags & V4L2_BUF_FLAG_LAST);
+	KUNIT_EXPECT_EQ(test, apr_test_dec_event(d), (u32)V4L2_EVENT_SOURCE_CHANGE);
+	KUNIT_EXPECT_EQ(test, apr_test_dec_event(d), 0U);
+	KUNIT_EXPECT_EQ(test, apr_test_dec_cmd(d, V4L2_DEC_CMD_START), -EBUSY);
+}
+
+/*
+ * A STOP with a frame of a new size still queued: the client restarts CAPTURE
+ * for the new size and then gets LAST and EOS with that frame. The test device
+ * has no runtime PM, so the frame fails before it reaches the engine.
+ */
+static void apr_test_drain_over_resolution_change(struct kunit *test)
+{
+	static const char * const names[] = { "apr-decoder-0", "apr-decoder-1" };
+	unsigned int i;
+	u32 flags;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		struct apr_test_dec *d = apr_test_dec_open(test, names[i]);
+
+		apr_test_dec_drain_into_change(test, d, i);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_CAP, false), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_reqbufs(d, APR_TEST_CAP, 0), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_reqbufs(d, APR_TEST_CAP, 1), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_qbuf(d, APR_TEST_CAP, NULL, 0), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_CAP, true), 0);
+
+		KUNIT_ASSERT_EQ(test, apr_test_dec_dqbuf(d, APR_TEST_OUT, &flags), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_dqbuf(d, APR_TEST_CAP, &flags), 0);
+		KUNIT_EXPECT_TRUE(test, flags & V4L2_BUF_FLAG_LAST);
+		KUNIT_EXPECT_EQ(test, apr_test_dec_event(d), (u32)V4L2_EVENT_EOS);
+	}
+}
+
+/* Stopping both queues, in either order, drops the drain with its frames. */
+static void apr_test_drain_ends_with_both_queues(struct kunit *test)
+{
+	static const char * const names[] = { "apr-decoder-0", "apr-decoder-1" };
+	unsigned int i;
+	u32 flags;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		struct apr_test_dec *d = apr_test_dec_open(test, names[i]);
+
+		apr_test_dec_drain_into_change(test, d, true);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, i ? APR_TEST_OUT :
+							  APR_TEST_CAP, false), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, i ? APR_TEST_CAP :
+							  APR_TEST_OUT, false), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_OUT, true), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_stream(d, APR_TEST_CAP, true), 0);
+		KUNIT_ASSERT_EQ(test, apr_test_dec_qbuf(d, APR_TEST_CAP, NULL, 0), 0);
+		KUNIT_EXPECT_EQ(test, apr_test_dec_dqbuf(d, APR_TEST_CAP, &flags), -EAGAIN);
+		KUNIT_EXPECT_EQ(test, apr_test_dec_event(d), 0U);
+	}
+}
+
 static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_qmat_regs),
 	KUNIT_CASE(apr_test_dc_scale),
@@ -2761,11 +3122,17 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_watchdog_unpowered_no_mmio),
 	KUNIT_CASE(apr_test_watchdog_acked_retires_normally),
 	KUNIT_CASE(apr_test_watchdog_reset_ok_retires_uncertain),
+	KUNIT_CASE(apr_test_reset_keeps_darts),
+	KUNIT_CASE(apr_test_reset_dart_restore_fails),
+	KUNIT_CASE(apr_test_reset_dart_save_fails),
+	KUNIT_CASE(apr_test_reset_fails_restores_darts),
 	KUNIT_CASE(apr_test_watchdog_failed_reset_quarantines_dma),
 	KUNIT_CASE(apr_test_watchdog_failed_reset_parks_open_jobs),
 	KUNIT_CASE(apr_test_unbind_drains_ring),
 	KUNIT_CASE(apr_test_suspend_cancels_watchdog_and_unwinds),
 	KUNIT_CASE(apr_test_release_unsubscribes_ctrl_events_before_ctrl_free),
+	KUNIT_CASE(apr_test_drain_over_resolution_change),
+	KUNIT_CASE(apr_test_drain_ends_with_both_queues),
 	{}
 };
 

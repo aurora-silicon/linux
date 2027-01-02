@@ -139,6 +139,8 @@ struct apple_rtkit {
 	/* The polled idle's receipts: how many, and the last one. */
 	unsigned int polled_seen;
 	struct apple_mbox_msg polled_last;
+	/* The firmware has sent IDLE_NOTIFY, the last message of one that sends it. */
+	bool polled_idle_done;
 	/* What apple_rtkit_polled_exchange() waits for. */
 	u8 polled_ep;
 	u64 polled_mask, polled_want;

@@ -176,6 +176,9 @@ enum ave_opcode {
 #define V4L2_CID_APPLE_AVE_BASE (V4L2_CTRL_CLASS_CODEC | 0x1200)
 #define V4L2_CID_APPLE_AVE_PRIORITIZE_SPEED (V4L2_CID_APPLE_AVE_BASE + 0)
 
+/* H.264 stays within 4096x4096 on Apple AVE hardware. */
+#define AVE_H264_MAX_DIM 4096
+
 /* The firmware build whose command layouts the driver generates */
 #define AVE_FW_TEXT_CRC_9003_78_0 0x69c54454
 /* The M4 Pro (T6040) build of the same 25G83 firmware. */
@@ -233,6 +236,11 @@ enum ave_opcode {
 #define AVE_FW_TEXT_CRC_T8122_26B123 0x918d70d3
 /* The M3 Pro (T6030) build preloaded by the macOS 27.2 (26B123) stub. */
 #define AVE_FW_TEXT_CRC_T6030_26B123 0xbe797089
+/*
+ * The M2 Pro (T6020) build preloaded by the macOS 27.2 (26B123) stub:
+ * TEXT 0x13c000 (unchanged across boots), DATA 0x134000.
+ */
+#define AVE_FW_TEXT_CRC_T6020_26B123 0xc600702e
 /*
  * The M2 (T8112) build preloaded by the macOS 27.2 (26B123) stub, with the
  * per-boot word at TEXT 0x4224 zeroed.
@@ -418,6 +426,8 @@ struct ave_variant {
 	bool boot_qualified;
 	/* 6070 Config carries a 64 KiB shared area (T6022). */
 	bool config_shared;
+	/* HEVC Main/Main10 supports up to 8192x4352 (Level 6.2). */
+	bool hevc_8k;
 };
 
 /* Start surfaces of an MCTF session, aliases included */
@@ -591,6 +601,7 @@ struct ave_params {
 	u32 gop;
 	u32 rc_mode; /* AVE_RC_* */
 	u32 bitrate;
+	u32 bitrate_max; /* what the highest level allows */
 	u32 bitrate_peak; /* 0: default twice the average bit rate */
 	u32 limit_bytes; /* 0: no data-rate limit */
 	s32 min_qp;
@@ -602,7 +613,7 @@ struct ave_params {
 	u32 bit_depth; /* zero also means the existing 8-bit API */
 	u32 initial_qp; /* CQ only; bit-rate modes use 26 */
 	bool speed; /* prioritize encoding speed over quality */
-	bool vui_color; /* emit HEVC SPS VUI signal-type and colour description */
+	bool vui_color; /* emit SPS VUI signal-type and colour description */
 	u8 vui_primaries; /* ITU-T H.273 colour_primaries */
 	u8 vui_transfer; /* ITU-T H.273 transfer_characteristics */
 	u8 vui_matrix; /* ITU-T H.273 matrix_coeffs */
@@ -645,7 +656,7 @@ struct ave_frame_result {
 #define AVE_TILE_BUFS 8
 #define AVE_ENTROPY_SETS 4
 #define AVE_NEIGHBOUR_SETS 4
-#define AVE_6070_LOWRES_RESULTS 4
+#define AVE_6070_LOWRES_RESULTS 8
 #define AVE_6070_AVC_ENTROPY_TILES 2
 
 /* H.265 QpBdOffsetY/C for 10-bit (6 * (10 - 8)). */
@@ -673,7 +684,7 @@ struct ave_session {
 	struct ave_buf ref_b[AVE_MAX_REFS];
 	struct ave_buf ref_c[AVE_MAX_REFS];
 	size_t ref_c_meta;
-	struct ave_buf ref_d[AVE_MAX_REFS];
+	struct ave_buf ref_d[AVE_6070_LOWRES_RESULTS];
 	struct ave_buf ref_e[AVE_MAX_REFS];
 	struct ave_buf ref_f[AVE_MAX_REFS];
 	struct ave_buf mb;
@@ -712,6 +723,7 @@ struct ave_session {
 	unsigned int index; /* in ave_dev.sessions[] */
 	bool fw_open; /* Open sent, Close not yet */
 	bool resume; /* closed for system sleep, reopen on next frame */
+	bool pm_held; /* holds a runtime PM reference on the encoder */
 	bool copy_noted;
 	/* CBR: bytes under budget so far, and who pads (see ave_sess_cbr_fill()) */
 	s64 cbr_surplus;
@@ -802,9 +814,9 @@ static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 	return container_of(file_to_v4l2_fh(file), struct ave_ctx, fh);
 }
 
-extern const struct ave_variant ave_t6000, ave_t6022, ave_t6030, ave_t6031,
+extern const struct ave_variant ave_t6000, ave_t6020, ave_t6022, ave_t6030, ave_t6031,
 	ave_t6031_probe_only, ave_t6041, ave_t6050, ave_t8103, ave_t8112,
-	ave_t8122, ave_t8132, ave_t8140, ave_m3;
+	ave_t8122, ave_t8132, ave_t8140, ave_t8142, ave_m3;
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);
@@ -843,6 +855,7 @@ const char *ave_fw_filter_gap(struct ave_dev *ave,
 int ave_fw_check_filter(struct ave_dev *ave);
 void ave_fw_remove(struct ave_dev *ave);
 int ave_fw_ensure_running(struct ave_dev *ave);
+int ave_fw_reap_ended(struct ave_dev *ave);
 int ave_dart_audit_debugfs(struct ave_dev *ave);
 struct seq_file;
 void ave_dart_dump(struct ave_dev *ave, struct seq_file *m);
@@ -919,8 +932,14 @@ struct ave_vb2_mem *ave_vb2_get_plane(struct vb2_buffer *vb,
 struct ave_vb2_mem *ave_vb2_get(struct vb2_buffer *vb);
 void ave_vb2_put(void *buf_priv);
 
+static inline bool ave_hevc_8k_supported(const struct ave_dev *ave)
+{
+	return ave && ave->variant && ave->variant->hevc_8k;
+}
+
 /* ave-sess.c */
 u32 ave_cq_initial_qp(u32 quality);
+u32 ave_coded_cap(enum ave_codec codec, u32 width, u32 height, bool ten_bit, bool cq);
 void ave_sess_fill_vui(const struct ave_ctx *ctx, struct ave_params *p);
 int ave_sess_decode_result(const struct ave_fw_layout *fw, enum ave_codec codec,
 			   const u8 *meta, size_t meta_bytes,
@@ -929,6 +948,7 @@ struct ave_session *ave_sess_create(struct ave_ctx *ctx);
 void ave_sess_destroy(struct ave_ctx *ctx);
 void ave_sess_reap(struct ave_dev *ave);
 int ave_sess_free_slot(struct ave_session *sess);
+u32 ave_sess_frame_bitrate(struct ave_ctx *ctx);
 void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply);
 int ave_sess_input(struct ave_ctx *ctx, unsigned int slot,
 		   struct vb2_v4l2_buffer *src, dma_addr_t *y, dma_addr_t *uv);

@@ -3,7 +3,7 @@
 #define of_device_is_compatible(...) false
 struct apple_atcphy {
 	/* T8132-only paths are covered by drivers/apple/atc-t8132-usb3.py. */
-	bool t8132_ss, t8132_common_owned, t8132_failed, cio_tunables, t8132_dp_alt;
+	bool t8132_ss, t8132_common_owned, t8132_failed, cio_tunables, t8132_dp_alt, cio_usb3_tunnel;
 	/* A device role without SuperSpeed device mode runs on USB2 (hw->no_ss_device). */
 	bool usb2_device;
 	/* A CIO sleep is T8132's too, covered by tools/asahi/atc-cio-sleep-tests.py. */
@@ -16,7 +16,7 @@ struct apple_atcphy {
 
 	const struct atcphy_hw *hw;
 	struct {
-		unsigned char *core, *lpdptx, *lioa, *pipehandler, *usb2phy, *usb2evt;
+		unsigned char *core, *lpdptx, *lioa, *pipehandler, *usb2phy, *usb2evt, *dp_clock;
 	} regs;
 	struct reset_controller_dev rcdev;
 	void *dev;
@@ -30,6 +30,9 @@ struct apple_atcphy {
 		bool aux, pll;
 		unsigned int pairs, rate;
 	} dp_t8122;
+	struct {
+		unsigned int rate, lanes;
+	} dp_t8152;
 	bool fixed_usb2, fixed_usb3, fixed_ss, cio_only, host_active, dwc3_running, mode_dirty, pipe_dirty, ss_tunables,
 		usb3_tunables, dp_tunables, aux_power_requested, usb2_need_reset;
 	unsigned int dp_owned_pmas, dp_idle_pmas;
@@ -122,11 +125,11 @@ struct dwc3_apple {
 	struct phy *usb2_phy, *usb3_phy;
 	bool fixed_hub, core_active, core_exit_pending, reset_pending, shutting_down;
 	/* Stopped for a deep sleep, and the state to bring back. */
-	bool sleep_stopped, sleep_dead, sleep_t6050, ss_diag_only, sleep_wakeup;
+	bool sleep_stopped, sleep_managed, sleep_dead, sleep_t6050, ss_diag_only, sleep_wakeup;
 	enum dwc3_apple_state sleep_state;
 	/* Votes sleep DDR while the host is up; the fixtures leave it off. */
 	bool sleep_ddr;
-	bool rpm_held, host_only;
+	bool rpm_held, host_only, idle_rpm;
 	/* T8132 only: runtime PM before the first core probe; never set here. */
 	bool pre_core_rpm;
 	/* J714s only: the start after a sleep waits for its Type-C PHY; never set here. */
@@ -293,6 +296,22 @@ static int __attribute__((unused)) atcphy_configure_pipehandler_usb3_host_t8152(
 { (void)p; assert(false); return -EOPNOTSUPP; }
 static void __attribute__((unused)) atcphy_lanes_down_t8152(struct apple_atcphy *p)
 { (void)p; assert(false); }
+static int __attribute__((unused))
+atcphy_t8152_dp_start(struct apple_atcphy *p, enum atcphy_mode mode)
+{
+	(void)p;
+	(void)mode;
+	assert(false);
+	return -EOPNOTSUPP;
+}
+
+static int __attribute__((unused))
+atcphy_t8152_dp_stop(struct apple_atcphy *p)
+{
+	(void)p;
+	assert(false);
+	return -EOPNOTSUPP;
+}
 
 
 static void __attribute__((unused)) atcphy_t8152_usb2_reset(struct apple_atcphy *p)
@@ -492,6 +511,31 @@ static void dwc3_apple_set_ptrcap(struct dwc3_apple *a, u32 mode)
 { (void)a; (void)mode; assert(!"J713 pre-init path entered a legacy fixture"); }
 
 /* Runtime-PM ownership is observable even though this fixture has no device PM core. */
+struct device;
+
+static bool pm_runtime_status_suspended(struct device *dev)
+{
+	(void)dev;
+	return false;
+}
+
+static int pm_runtime_set_active(struct device *dev)
+{
+	(void)dev;
+	return 0;
+}
+
+static void pm_runtime_enable(struct device *dev)
+{
+	(void)dev;
+}
+
+static int pm_runtime_idle(struct device *dev)
+{
+	(void)dev;
+	return 0;
+}
+
 static int pm_runtime_resume_and_get(void *dev)
 {
 	(void)dev;

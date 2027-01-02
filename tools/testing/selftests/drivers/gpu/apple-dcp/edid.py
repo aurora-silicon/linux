@@ -44,6 +44,7 @@ static void bitmap_release_region(unsigned long *p,unsigned int bit,int order) {
 #define dev_info_ratelimited(...) do { diagnostic_information++; } while (0)
 
 static unsigned diagnostic_errors,diagnostic_information,legacy_publishes;
+static inline u64 ktime_get(void) { return 1; }
 #define DCP_FIRMWARE_H17P 17
 /* The T6030 14.7 backend never matches these H17P scenarios. */
 #define DCP_FIRMWARE_V_14_7 (DCP_FIRMWARE_H17P + 1)
@@ -83,12 +84,12 @@ static bool __attribute__((unused)) cancel_work_sync(struct work_struct *w) { bo
 struct apple_dcp;struct apple_dcp_afkep;struct apple_epic_service;
 void afk_service_retry(struct apple_dcp_afkep *ep);
 /* open_later: a firmware 27 panel service that sends its own OPEN; none is here. */
-struct apple_epic_service_ops { char name[32];bool reusable,optional,open_later,singleton;bool (*held)(struct apple_epic_service *);void (*init)(struct apple_epic_service *,const char *,const char *,s64);int (*prepare)(struct apple_epic_service *,const char *,const char *,s64);int (*revalidate)(struct apple_epic_service *,const char *,const char *,s64);void (*init_props)(struct apple_epic_service *,s64,const void *,size_t);void (*teardown)(struct apple_epic_service *); };
+struct apple_epic_service_ops { char name[32];bool reusable,optional,open_later,singleton,announce_only;bool (*held)(struct apple_epic_service *);void (*init)(struct apple_epic_service *,const char *,const char *,s64);int (*prepare)(struct apple_epic_service *,const char *,const char *,s64);int (*revalidate)(struct apple_epic_service *,const char *,const char *,s64);void (*init_props)(struct apple_epic_service *,s64,const void *,size_t);void (*teardown)(struct apple_epic_service *); };
 /* AFK_TICKET */
 struct epic_cmd_info { u16 tag;u8 type;size_t reply_length,reply_len;bool reply_len_valid;void *rxbuf,*txbuf;dma_addr_t rxbuf_dma,txbuf_dma;size_t rxlen,txlen;u64 tx_end;u32 retcode;bool done,free_on_ack,keep_on_abort;int *completion;bool *aborted;struct afk_ticket *ticket;u32 ticket_seq;bool service_call,require_full_reply;u16 service_group;u32 service_command; };
 struct apple_epic_service {
     struct apple_dcp_afkep *ep;const struct apple_epic_service_ops *ops;
-    bool lock,enabled,torndown,defer_start,started;unsigned int users;u32 channel;u8 cmd_tag;
+    bool lock,enabled,torndown,fw_closed,defer_start,started;u64 fw_closed_at;unsigned int users;u32 channel;u8 cmd_tag;
     u8 last_slot;
     unsigned long cmd_map[1];struct epic_cmd_info cmds[MAX_PENDING_CMDS];
     struct { u64 generation,epoch; } admission;void *cookie;
@@ -331,6 +332,11 @@ static void repeated_announcements(void)
     assert(usbc);afk_service_discard(usbc);assert(!prepare(5,1,name,native_class));
     usbc=prepare(5,0,name,"AppleDCPDP2HDMI"); /* M5 Pro USB-C to HDMI: unit 0 */
     assert(usbc);afk_service_discard(usbc);assert(!prepare(5,1,name,"AppleDCPDP2HDMI"));
+    usbc=prepare(21,0,name,"DCPDPService"); /* M4 Pro USB-C to HDMI dock: unit 0 */
+    assert(usbc);afk_service_discard(usbc);
+    assert(!prepare(21,1,name,"DCPDPService"));
+    assert(!prepare(21,21,name,"DCPDPService"));
+    assert(!prepare(0,0,name,"DCPDPService"));
     /* A DP2X tunnel provider on the V2 endpoint uses unit zero. */
     assert(!prepare(1,0,name,"DCPDP2XService"));
     d.dptx_tunnel=true;
@@ -872,13 +878,16 @@ int main(void)
         dcpavserv_teardown(&s);
         assert(!hdr_bound && !s.users);
     }
-    /* Firmware 27 T6050 PS190 AV service binds HDR metadata on EP 0x2a with unit 0. */
+    /* Firmware 27 PS190 and DCPDPService AV services bind HDR metadata on EP 0x2a with unit 0. */
     av.endpoint=0x2a; d.hw.iomfb_method_profile=0; s.enabled=true;
-    assert(!dcpavserv_prepare(&s, name, "AppleDCPPS190", 0));
-    dcpavserv_init(&s, name, "AppleDCPPS190", 0);
-    assert(hdr_bound == &s && s.users == 2);
-    dcpavserv_teardown(&s);
-    assert(!hdr_bound && !s.users);
+    const char *v2a_unit0_classes[] = {"AppleDCPPS190", "DCPDPService"};
+    for (size_t i = 0; i < sizeof(v2a_unit0_classes) / sizeof(v2a_unit0_classes[0]); i++) {
+        assert(!dcpavserv_prepare(&s, name, v2a_unit0_classes[i], 0));
+        dcpavserv_init(&s, name, v2a_unit0_classes[i], 0);
+        assert(hdr_bound == &s && s.users == 2);
+        dcpavserv_teardown(&s);
+        assert(!hdr_bound && !s.users);
+    }
     av.wire_v2=false; av.endpoint=0x28; d.hw.iomfb_method_profile=0;
     d.dcpavserv.enabled=false; assert(!dcpavserv_prepare(&s,name,NULL,0));
     assert(dcpavserv_prepare(&s,name,class,1)==-ENODEV);
@@ -1660,6 +1669,7 @@ static bool dcp_fabric_unplug_pending(bool pending, bool unplugged, int ret)
 static void dpavservep_detach(struct apple_dcp *dcp) { (void)dcp; }
 static void dcp_relink_enable(int *relink, bool en) { *relink = en ? 1 : 0; }
 static void dcp_hdmi_disable(struct apple_dcp *dcp) { (void)dcp; }
+static void dcp_typec_off_unplug_suspend(struct apple_dcp *dcp, bool cancel) { (void)dcp; (void)cancel; }
 static void dcp_fabric_pmp_stop(struct apple_dcp *dcp, const char *why) { (void)dcp; (void)why; }
 
 static unsigned int hpd_drops, hpd_asserts, drop_hpd_lows;

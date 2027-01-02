@@ -316,8 +316,8 @@ out:
 
 static void zap_present_subpage(struct mmu_gather *tlb,
 		struct vm_area_struct *vma, pte_t *pte, pte_t ptent,
-		unsigned long addr, int *rss, bool *force_flush,
-		bool *force_break, bool *any_skipped)
+		unsigned long addr, struct zap_details *details, int *rss,
+		bool *force_flush, bool *force_break, bool *any_skipped)
 {
 	struct mm_subpage *slot = mm_subpage_get_from_phys(pte_phys_mm(tlb->mm, ptent));
 
@@ -329,6 +329,10 @@ static void zap_present_subpage(struct mmu_gather *tlb,
 	ptep_get_and_clear_full(tlb->mm, addr, pte, tlb->fullmm);
 	arch_check_zapped_pte(vma, ptent);
 	tlb_remove_tlb_entry(tlb, pte, addr);
+	if (unlikely(userfaultfd_pte_wp(vma, ptent)) &&
+	    (!details || !(details->zap_flags & ZAP_FLAG_DROP_MARKER)) &&
+	    cond_install_uffd_wp_ptes(vma, addr, pte, ptent, 1))
+		*any_skipped = true;
 	mm_subpage_remove_anon_rmap(slot, vma);
 	rss[MM_ANONPAGES]--;
 	/* Drop the lookup ref, then transfer the PTE ref to the TLB batch. */
@@ -341,8 +345,9 @@ static void zap_present_subpage(struct mmu_gather *tlb,
 
 static int zap_present_subpage_batch(struct mmu_gather *tlb,
 		struct vm_area_struct *vma, struct folio *folio, pte_t *pte,
-		pte_t ptent, unsigned int max_nr, unsigned long addr, int *rss,
-		bool *force_flush, bool *force_break, bool *any_skipped)
+		pte_t ptent, unsigned int max_nr, unsigned long addr,
+		struct zap_details *details, int *rss, bool *force_flush,
+		bool *force_break, bool *any_skipped)
 {
 	struct mm_subpage *slots[SUBPAGE_PTE_BATCH_MAX];
 	struct mm_struct *mm = tlb->mm;
@@ -354,7 +359,7 @@ static int zap_present_subpage_batch(struct mmu_gather *tlb,
 	nr = folio_subpage_pte_batch(vma, folio, pte, ptent, batch_max, 0);
 	nr = tlb_subpage_room(tlb, nr);
 	if (nr <= 1) {
-		zap_present_subpage(tlb, vma, pte, ptent, addr, rss,
+		zap_present_subpage(tlb, vma, pte, ptent, addr, details, rss,
 				    force_flush, force_break, any_skipped);
 		return 1;
 	}
@@ -364,8 +369,9 @@ static int zap_present_subpage_batch(struct mmu_gather *tlb,
 		if (WARN_ON_ONCE(!slots[i])) {
 			while (i--)
 				mm_subpage_put(slots[i]);
-			zap_present_subpage(tlb, vma, pte, ptent, addr, rss,
-					    force_flush, force_break, any_skipped);
+			zap_present_subpage(tlb, vma, pte, ptent, addr,
+					    details, rss, force_flush,
+					    force_break, any_skipped);
 			return 1;
 		}
 	}
@@ -389,16 +395,17 @@ static int zap_present_subpage_batch(struct mmu_gather *tlb,
 
 int zap_present_anon_subpages(struct mmu_gather *tlb, struct vm_area_struct *vma,
 		struct folio *folio, pte_t *pte, pte_t ptent, unsigned int max_nr,
-		unsigned long addr, int *rss, bool *force_flush, bool *force_break,
-		bool *any_skipped)
+		unsigned long addr, struct zap_details *details, int *rss,
+		bool *force_flush, bool *force_break, bool *any_skipped)
 {
 	if (unlikely(folio_test_large(folio) && max_nr > 1 &&
 		     !userfaultfd_pte_wp(vma, ptent)))
 		return zap_present_subpage_batch(tlb, vma, folio, pte, ptent,
-						 max_nr, addr, rss, force_flush,
-						 force_break, any_skipped);
-	zap_present_subpage(tlb, vma, pte, ptent, addr, rss, force_flush,
-			    force_break, any_skipped);
+						 max_nr, addr, details, rss,
+						 force_flush, force_break,
+						 any_skipped);
+	zap_present_subpage(tlb, vma, pte, ptent, addr, details, rss,
+			    force_flush, force_break, any_skipped);
 	return 1;
 }
 
@@ -1294,6 +1301,97 @@ static unsigned long anon_subpage_missing_mask(pte_t *first, unsigned int nr,
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 #ifdef CONFIG_MM_SUBPAGE_PMD
+static bool subpage_pmd_pte_table_empty_nolock(struct mm_struct *mm,
+					       pmd_t *pmd, unsigned long addr,
+					       unsigned long fault_addr,
+					       unsigned int slots)
+{
+	unsigned int fault_idx = (fault_addr - addr) >> mm_page_shift(mm);
+	pte_t *start_pte;
+	spinlock_t *ptl; /* PTE table lock pointer returned by helper */
+	unsigned int i;
+	bool empty = true;
+
+	start_pte = pte_offset_map_ro_nolock(mm, pmd, addr, &ptl);
+	if (!start_pte)
+		return false;
+	/*
+	 * Probe the faulting slot, its immediate neighbours, and table
+	 * boundary/midpoint slots first so CoW, sequential, stack, and sparse
+	 * populated 4K tables reject in O(1) before scanning all 512 entries.
+	 */
+	if (!pte_none(ptep_get_lockless(start_pte + fault_idx)) ||
+	    !pte_none(ptep_get_lockless(start_pte + ((fault_idx - 1) & (slots - 1)))) ||
+	    !pte_none(ptep_get_lockless(start_pte + ((fault_idx + 1) & (slots - 1)))) ||
+	    !pte_none(ptep_get_lockless(start_pte)) ||
+	    !pte_none(ptep_get_lockless(start_pte + (slots >> 1))) ||
+	    !pte_none(ptep_get_lockless(start_pte + slots - 1))) {
+		empty = false;
+		goto out;
+	}
+	for (i = 0; i < slots; i++) {
+		if (!pte_none(ptep_get_lockless(start_pte + i))) {
+			empty = false;
+			break;
+		}
+	}
+out:
+	pte_unmap(start_pte);
+	return empty;
+}
+
+/*
+ * Caller holds pmd_lock(mm, vmf->pmd) in vmf->ptl. If *vmf->pmd is a present
+ * PTE table whose entries are all pte_none(), clear the PMD, flush walk caches
+ * for BBM before the caller installs a block descriptor, update nr_ptes, and
+ * return the detached table in *old_table for deferred RCU freeing outside locks.
+ */
+static bool subpage_pmd_reclaim_empty_pte_locked(struct vm_fault *vmf,
+						 unsigned long addr,
+						 unsigned int slots,
+						 pgtable_t *old_table)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct mm_struct *mm = vma->vm_mm;
+	pmd_t old_pmd = pmdp_get(vmf->pmd);
+	pmd_t pmdval;
+	pte_t *start_pte;
+	spinlock_t *ptl; /* nested PTE lock under vmf->ptl */
+	unsigned int i;
+
+	if (pmd_none(old_pmd))
+		return true;
+	if (!pmd_present(old_pmd) || pmd_trans_huge(old_pmd))
+		return false;
+
+	start_pte = pte_offset_map_rw_nolock(mm, vmf->pmd, addr, &pmdval, &ptl);
+	if (!start_pte)
+		return false;
+	if (!pmd_same(pmdval, old_pmd)) {
+		pte_unmap(start_pte);
+		return false;
+	}
+	if (ptl != vmf->ptl)
+		spin_lock_nested(ptl, SINGLE_DEPTH_NESTING);
+	for (i = 0; i < slots; i++) {
+		if (!pte_none(ptep_get(start_pte + i))) {
+			if (ptl != vmf->ptl)
+				spin_unlock(ptl);
+			pte_unmap(start_pte);
+			return false;
+		}
+	}
+	pte_unmap(start_pte);
+	pmd_clear(vmf->pmd);
+	flush_tlb_range(vma, addr, addr + pmd_size_mm(mm));
+	pmdp_get_lockless_sync();
+	if (ptl != vmf->ptl)
+		spin_unlock(ptl);
+	*old_table = pmd_pgtable(old_pmd);
+	mm_dec_nr_ptes(mm);
+	return true;
+}
+
 /*
  * A block is always writable, private and anonymous. @addr is block aligned.
  * Shared by the fault and collapse paths.
@@ -1309,14 +1407,15 @@ bool subpage_pmd_suitable(struct vm_area_struct *vma, unsigned long addr)
 
 /*
  * A private block can keep all 512 logical PTE mappings intact until the
- * first operation needing finer granularity. Never replace an existing
- * table, even if all its entries appear empty: that is left to khugepaged
- * and MADV_COLLAPSE, which exclude the table's other users.
+ * first operation needing finer granularity. Also reclaim an existing PTE
+ * table if every one of its 512 entries is pte_none() (verified under
+ * pmd_lock + pte_lock) so 2 MiB blocks survive purge/refault cycles without
+ * permanently degrading to 4K PTEs.
  *
  * A read may fault in a block too. There is no zero page at this granule, so
  * a read already allocates writable memory, and the table it would leave
  * behind keeps later writes from getting a block.
- * Called with an empty PMD in an mm for which subpage_pmd_mm() is true.
+ * Called for a none or table PMD in an mm where subpage_pmd_mm() is true.
  */
 vm_fault_t do_anonymous_subpage_pmd(struct vm_fault *vmf)
 {
@@ -1328,13 +1427,20 @@ vm_fault_t do_anonymous_subpage_pmd(struct vm_fault *vmf)
 	const unsigned int slots = SZ_2M / SZ_4K;
 	struct mm_subpage_owner **owners;
 	struct folio *folio;
+	pgtable_t old_table = NULL;
 	pgtable_t table;
 	vm_fault_t ret;
+	pmd_t orig_pmd = vmf->orig_pmd;
 	gfp_t gfp;
 	pte_t entry;
 
 	if (!thp_vma_allowable_order(vma, vma->vm_flags, TVA_PAGEFAULT, order) ||
 	    !subpage_pmd_suitable(vma, addr))
+		return VM_FAULT_FALLBACK;
+
+	if (!pmd_none(orig_pmd) &&
+	    (!pmd_present(orig_pmd) || pmd_trans_huge(orig_pmd) ||
+	     !subpage_pmd_pte_table_empty_nolock(mm, vmf->pmd, addr, vmf->address, slots)))
 		return VM_FAULT_FALLBACK;
 
 	ret = vmf_anon_prepare(vmf);
@@ -1367,7 +1473,7 @@ vm_fault_t do_anonymous_subpage_pmd(struct vm_fault *vmf)
 
 	vmf->ptl = pmd_lock(mm, vmf->pmd);
 	ret = check_stable_address_space(mm);
-	if (ret || !pmd_none(*vmf->pmd)) {
+	if (ret || !subpage_pmd_reclaim_empty_pte_locked(vmf, addr, slots, &old_table)) {
 		spin_unlock(vmf->ptl);
 		mm_subpage_free_large_owners(folio, owners, nr);
 		goto put;
@@ -1385,6 +1491,8 @@ vm_fault_t do_anonymous_subpage_pmd(struct vm_fault *vmf)
 	set_pmd(vmf->pmd, pmd_mkhuge(pte_pmd(entry)));
 	folio_add_lru_vma(folio, vma);
 	spin_unlock(vmf->ptl);
+	if (old_table)
+		pte_free_defer(mm, old_table);
 	kfree(owners);
 	count_mthp_stat(order, MTHP_STAT_ANON_FAULT_ALLOC);
 	return 0;
@@ -2103,3 +2211,7 @@ struct page *get_user_fragment_page_remote(struct mm_struct *mm, unsigned long a
 	return got > 0 ? folio_page(fragment->folio, fragment->offset >> PAGE_SHIFT) :
 		ERR_PTR(got ?: -EFAULT);
 }
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST) && IS_ENABLED(CONFIG_USERFAULTFD)
+#include "user-subpage-zap-test.c"
+#endif

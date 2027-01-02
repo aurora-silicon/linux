@@ -36,7 +36,7 @@ UNGATED_CALL = '\tif (dcp->hdmi_hpd_irq)\n\t\tdcp_hdmi_unplugged_in_sleep(dcp);\
 FW_RUNS_INIT = '\tbool fw_runs = true;\n'
 FW_RUNS_SET = '\tfw_runs = dcp_sleep_13_5_start(dcp);\n'
 
-# (target, old, new) where target is 'dcp', 'release', 'suspend', or 'resume'
+# (target, old, new) where target is 'dcp', 'irq_disable', 'release', 'suspend', or 'resume'
 MUTATIONS = {
     # Keep a T6030 native output's link, which its resume reinit tears down.
     'keep-native': ('suspend',
@@ -88,6 +88,10 @@ MUTATIONS = {
     'no-stale-dptx-release': ('release',
                               '\tif (!connected) {\n\t\tdcp_dptx_disconnect(dcp, 0);\n\t\treturn;\n\t}\n',
                               '\tif (!connected)\n\t\treturn;\n'),
+    # Drop the HPD IRQ disable inside dcp_hdmi_irq_disable_raw().
+    'no-irq-disable': ('irq_disable',
+                       '\tdisable_irq(dcp->hdmi_hpd_irq);\n',
+                       ''),
 }
 
 def block(text, start):
@@ -115,7 +119,14 @@ struct device { int unused; };
 struct gpio_desc { int level; };
 struct apple_connector { bool connected; };
 struct dptx_port { bool connected; };
+enum { V27_LIVE, V27_FAILED };
+struct dcp_v27_sleep {
+	bool ext_hdmi_irq_disabled, ext_dark_owed, ext_hdmi, ext_wake, ext_torn, ext_watch_ready;
+	int phase, ext_polls, ext_resumed;
+};
 struct apple_dcp {
+	struct dcp_v27_sleep *sleep_v27;
+	bool sleep_v27_hdmi;
 	struct device *dev;
 	void *active_typec_route;
 	struct apple_connector *connector;
@@ -127,6 +138,31 @@ struct apple_dcp {
 static unsigned hpd_events, disconnects, fabric_unplugs, irq_off;
 static int dcp_typec_fabric_lock;
 static int gpiod_get_value_cansleep(struct gpio_desc *g) { return g->level; }
+#define KUNIT_STATIC_STUB_REDIRECT(...)
+static unsigned int replays, enables, reconnects;
+static bool dark_wake, failed_dark;
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define dev_warn(...) ((void)0)
+#define ktime_get() 0
+#define queue_delayed_work(...) ((void)0)
+static bool pm_dark_wake(void) { return dark_wake; }
+static bool dcp_v27_external(struct apple_dcp *dcp) { return true; }
+static bool dcp_ext_idle_failed_dark(struct apple_dcp *dcp) { return failed_dark; }
+static void dcp_fabric_sleep_done(struct apple_dcp *dcp) {}
+static void dcp_fabric_hdmi_converter_idle(struct apple_dcp *dcp) {}
+static void dcp_fabric_hdmi_reinit(struct apple_dcp *dcp, const char *why) {}
+static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff) { reconnects++; }
+static void enable_irq(int irq)
+{
+	assert(irq == 7);
+	enables++;
+}
+static void irq_wake_thread(int irq, struct apple_dcp *dcp)
+{
+	assert(irq == 7 && dcp->hdmi_hpd_irq == irq);
+	assert(!dcp->sleep_v27 || (enables && !dcp->sleep_v27->ext_hdmi_irq_disabled));
+	replays++;
+}
 static void disable_irq(int irq)
 {
 	assert(!dcp_typec_fabric_lock);
@@ -181,6 +217,7 @@ int main(void)
 	struct apple_connector con;
 	struct gpio_desc hpd;
 	struct apple_dcp dcp;
+	struct dcp_v27_sleep sleep = { .ext_hdmi_irq_disabled = true };
 	int route;
 
 #define SETUP(name, L, N) do { case_name = name; reset(); con.connected = true; \
@@ -195,6 +232,68 @@ int main(void)
 	      !dcp_typec_fabric_lock);
 	dcp_hdmi_unplugged_in_sleep(&dcp);
 	CHECK(con.connected && !disconnects && !fabric_unplugs && !dcp_typec_fabric_lock);
+
+	dcp_hdmi_replay_plug(&dcp);
+	CHECK(!replays);
+
+	SETUP("plugged-in-sleep", 0, false);
+	con.connected = dcp.dptxport[0].connected = false;
+	dcp_hdmi_replay_plug(&dcp);
+	hpd.level = -1;
+	dcp_hdmi_replay_plug(&dcp);
+	hpd.level = 1;
+	dcp.active_typec_route = &route;
+	dcp_hdmi_replay_plug(&dcp);
+	CHECK(!replays);
+	dcp.active_typec_route = NULL;
+	dcp_hdmi_replay_plug(&dcp);
+	CHECK(replays == 1);
+
+	SETUP("v27-empty-before-sleep", 1, false);
+	dcp.sleep_v27 = &sleep;
+	con.connected = dcp.dptxport[0].connected = false;
+	replays = 0;
+	dcp_v27_ext_replug(&dcp, true);
+	CHECK(enables == 1 && replays == 1 && !reconnects);
+
+	enables = replays = 0;
+	case_name = "v27-dark-wake-ended";
+	sleep.ext_hdmi_irq_disabled = true;
+	dark_wake = true;
+	dcp_v27_ext_replug(&dcp, true);
+	dcp_v27_dark_replug_owed(&dcp);
+	CHECK(sleep.ext_dark_owed && sleep.ext_hdmi_irq_disabled && !enables && !replays);
+	dark_wake = false;
+	dcp_v27_dark_replug_owed(&dcp);
+	dcp_v27_dark_replug_owed(&dcp);
+	CHECK(!sleep.ext_dark_owed && enables == 1 && replays == 1);
+
+	enables = replays = 0;
+	case_name = "v27-released-display";
+	sleep.ext_hdmi_irq_disabled = dcp.sleep_v27_hdmi = true;
+	dcp_v27_ext_replug(&dcp, true);
+	CHECK(enables == 1 && reconnects == 1 && !replays);
+
+	enables = replays = 0;
+	case_name = "v27-failed-restart";
+	sleep.ext_hdmi_irq_disabled = true;
+	sleep.phase = V27_FAILED;
+	dcp_v27_ext_replug(&dcp, false);
+	CHECK(enables == 1 && !replays);
+
+	enables = replays = 0;
+	case_name = "v27-failed-dark";
+	sleep.phase = V27_LIVE;
+	sleep.ext_hdmi_irq_disabled = failed_dark = true;
+	dcp_v27_ext_replug(&dcp, true);
+	CHECK(enables == 1 && !replays);
+
+	enables = replays = 0;
+	case_name = "v27-sleep-refused";
+	failed_dark = false;
+	sleep.ext_hdmi_irq_disabled = true;
+	dcp_v27_ext_replug(&dcp, false);
+	CHECK(enables == 1 && replays == 1);
 
 	/* Unplugged during the sleep: released on resume, fabric told. */
 	SETUP("unplugged-in-sleep", 1, false);
@@ -294,6 +393,7 @@ def main():
     fabric = (ROOT / FABRIC).read_text()
     parts = {
         'dcp': source,
+        'irq_disable': function(source, 'dcp_hdmi_irq_disable_raw'),
         'release': function(fabric, 'dcp_hdmi_release_unplugged_locked'),
         'suspend': function(fabric, 'dcp_hdmi_suspend'),
         'resume': function(fabric, 'dcp_hdmi_unplugged_in_sleep'),
@@ -317,10 +417,27 @@ def main():
         print('FAIL line 0 (resume: the release does not follow whether the 13.5 firmware runs)')
         sys.exit(1)
 
+    sleep = (ROOT / 'drivers/gpu/drm/apple/dcp-v27-sleep.c').read_text()
+    v27 = function(sleep, 'dcp_v27_sleep_resume')
+    replug = '\n'.join(function(sleep, name) for name in (
+        'dcp_v27_hdmi_replug', 'dcp_v27_hdmi_irq_enable', 'dcp_v27_ext_replug',
+        'dcp_v27_dark_replug_owed'))
+    replay = 'dcp_hdmi_replay_plug(dcp);'
+    if (resume.index('dcp_fabric_run_resume(') > resume.index(replay) or
+            'if (fw_runs)\n\t\t\t' + replay not in resume or
+            v27.index('dcp_v27_hdmi_irq_enable(') > v27.index(replay) or
+            replay not in block(v27, v27.index('if (!ret && idle_dark && dcp->hdmi_hpd_irq)'))):
+        sys.exit('HDMI insertion must be checked after IRQ enable on a live pipeline')
+
     suspend = function(parts['dcp'], 'dcp_platform_suspend')
-    hdmi = block(suspend, suspend.index('\tif (dcp->hdmi_hpd_irq) {\n\t\tdisable_irq'))
-    code = (HARNESS + parts['release'] + '\n' + parts['suspend'] + '\n' +
-            parts['resume'] + CHECKS.replace('SUSPEND', hdmi))
+    anchor = '\tif (dcp->hdmi_hpd_irq) {'
+    assert suspend.count(anchor) == 1
+    hdmi = block(suspend, suspend.index(anchor))
+    code = (HARNESS + parts['irq_disable'] + '\n' + parts['release'] + '\n' +
+            parts['suspend'] + '\n' + parts['resume'] + '\n' +
+            function(fabric, 'dcp_hdmi_port_attached') + '\n' +
+            function(fabric, 'dcp_hdmi_replay_plug') + '\n' + replug +
+            CHECKS.replace('SUSPEND', hdmi))
 
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / 'check.c'

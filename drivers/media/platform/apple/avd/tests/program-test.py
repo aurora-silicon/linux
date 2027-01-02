@@ -1032,8 +1032,16 @@ def check_hevc_banks(out, qfw):
     hevc = (ROOT / 'avd-hevc.c').read_text()
     declarations = hevc[hevc.index('#define AVD_HEVC_BANKS'):hevc.index('static void stream_refs')]
     wire = qfw[qfw.index('#define AVDQ_MAGIC'):qfw.index('/* Arguments of dev_dbg()')]
+    hevc_prelude = PRELUDE.replace(
+        'struct avd_decoded_buffer { struct v4l2_m2m_buffer base; bool h264_intra; struct avd_comp comp; unsigned int bank; };',
+        'struct avd_decoded_buffer { struct v4l2_m2m_buffer base; bool h264_intra; struct avd_comp comp; size_t grey_chroma_offset; bool grey_chroma_10bit; unsigned int bank; };\n'
+        'struct v4l2_pix_format_mplane { u32 pixelformat, height; struct { u32 bytesperline; } plane_fmt[1]; };',
+    ).replace(
+        'struct { struct { struct { u32 pixelformat; struct { u32 bytesperline; } plane_fmt[1]; } pix_mp; } fmt; } decoded_fmt;',
+        'struct { struct { struct v4l2_pix_format_mplane pix_mp; } fmt; } decoded_fmt;',
+    )
     code = out / 'hevc-banks.c'
-    code.write_text(PRELUDE + wire + declarations +
+    code.write_text(hevc_prelude + wire + declarations +
                     'enum vb2_buffer_state { VB2_BUF_STATE_DONE, VB2_BUF_STATE_ERROR };\n' +
                     function(qfw, 'avd_qfw_picture_banks') +
                     function(hevc, 'avd_hevc_pick_bank') +
@@ -1043,6 +1051,8 @@ int main(void) {
  struct avd_dev dev={.qfw=&q};struct avd_ctx ctx={.dev=&dev};
  struct avd_hevc_ctx hc={};ctx.priv=&hc;
  struct avd_decoded_buffer dst[AVD_MAX_FRAMES]={};
+ ctx.decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline=192;
+ ctx.decoded_fmt.fmt.pix_mp.height=128;
  for(unsigned int mode=0;mode<3;mode++) {
   dev.queued=mode!=0;q.multi_vp=mode==2;
   hc.nbanks=avd_qfw_picture_banks(&dev,AVD_CODEC_HEVC);
@@ -1053,16 +1063,40 @@ int main(void) {
   }
   assert(avd_hevc_pick_bank(&ctx,&dst[hc.nbanks])==-EBUSY);
   /* Completion selects CAPTURE's saved bank, not the current builder. */
+  hc.bank[0].monochrome=true;
+  ctx.image_fmt=AVD_IMG_FMT_420_10BIT;
+  dst[0].grey_chroma_offset=0;dst[0].grey_chroma_10bit=false;
   avd_hevc_done(&ctx,NULL,&dst[0].base.vb,VB2_BUF_STATE_DONE);
-  assert(!hc.bank[0].busy&&!dst[0].bank);
+  assert(!hc.bank[0].busy&&!hc.bank[0].monochrome&&!dst[0].bank);
+  assert(dst[0].grey_chroma_offset==192U*128U&&dst[0].grey_chroma_10bit);
   for(unsigned int n=1;n<hc.nbanks;n++)assert(hc.bank[n].busy);
+  /* Reusing a held CAPTURE buffer for 4:2:0 must clear stale grey fill. */
   assert(!avd_hevc_pick_bank(&ctx,&dst[0])&&hc.b==&hc.bank[0]);
+  hc.bank[0].monochrome=false;
+  avd_hevc_done(&ctx,NULL,&dst[0].base.vb,VB2_BUF_STATE_DONE);
+  assert(!hc.bank[0].busy&&!hc.bank[0].monochrome&&!dst[0].bank);
+  assert(!dst[0].grey_chroma_offset&&!dst[0].grey_chroma_10bit);
+  /* 8-bit monochrome fill, then ERROR clears pre-seeded grey fill. */
+  assert(!avd_hevc_pick_bank(&ctx,&dst[0])&&hc.b==&hc.bank[0]);
+  hc.bank[0].monochrome=true;
+  ctx.image_fmt=AVD_IMG_FMT_420_8BIT;
+  dst[0].grey_chroma_10bit=true;
+  avd_hevc_done(&ctx,NULL,&dst[0].base.vb,VB2_BUF_STATE_DONE);
+  assert(dst[0].grey_chroma_offset==192U*128U&&!dst[0].grey_chroma_10bit);
+  assert(!avd_hevc_pick_bank(&ctx,&dst[0])&&hc.b==&hc.bank[0]);
+  hc.bank[0].monochrome=true;
+  dst[0].grey_chroma_10bit=true;
   for(unsigned int n=hc.nbanks;n>0;n--)
    avd_hevc_done(&ctx,NULL,&dst[n-1].base.vb,VB2_BUF_STATE_ERROR);
-  for(unsigned int n=0;n<hc.nbanks;n++)assert(!hc.bank[n].busy&&!dst[n].bank);
+  assert(!dst[0].grey_chroma_offset&&!dst[0].grey_chroma_10bit);
+  for(unsigned int n=0;n<hc.nbanks;n++)assert(!hc.bank[n].busy&&!hc.bank[n].monochrome&&!dst[n].bank);
+  /* Error before bank pick (bank==0) must also clear stale grey fill. */
+  dst[0].grey_chroma_offset=192U*128U;dst[0].grey_chroma_10bit=true;
+  avd_hevc_done(&ctx,NULL,&dst[0].base.vb,VB2_BUF_STATE_ERROR);
+  assert(!dst[0].grey_chroma_offset&&!dst[0].grey_chroma_10bit);
  }
  assert(!jiffies && !vp_completed && !completed && !reset_requested);
- puts("PASS: production HEVC pool-sized banks, old firmware/legacy fallback, exhaustion, saved-bank PP and error retirement");
+ puts("PASS: production HEVC pool-sized banks, old firmware/legacy fallback, exhaustion, saved-bank PP, monochrome fill and error retirement");
 }
 ''')
     exe = out / 'hevc-banks'
