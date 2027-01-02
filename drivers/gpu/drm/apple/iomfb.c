@@ -6577,31 +6577,6 @@ bool dcp_edr_live(struct platform_device *pdev)
 	return dcp_panel_edr_supported(platform_get_drvdata(pdev));
 }
 
-#define DCP_IOMFB_BLOCK_COLOR_CURVE	0x34U
-#define DCP_IOMFB_COLOR_CURVE_SIZE	0x290U
-#define DCP_IOMFB_COLOR_CURVE_VERSION	1U
-#define DCP_COLOR_CURVE_NONE		0U
-#define DCP_COLOR_CURVE_PARAMETRIC	4U
-#define DCP_COLOR_CURVE_PQ_ENCODE	6U
-#define DCP_COLOR_CURVE_PARAMS		5U
-/* Curve slots. */
-#define DCP_COLOR_STAGE_LAYER		0U
-#define DCP_COLOR_STAGE_BLEND		0xcU
-#define DCP_COLOR_STAGE_OUTPUT		0xfU
-
-struct dcp_iomfb_get_block_req {
-	struct dcp_iomfb_block_args args;
-	__le64 data_size;
-} __packed;
-
-struct dcp_iomfb_get_block_resp {
-	u8 data[DCP_IOMFB_BLOCK_MAX_DATA];
-	__le32 status;
-} __packed;
-
-static_assert(sizeof(struct dcp_iomfb_get_block_req) == 0x5c);
-static_assert(sizeof(struct dcp_iomfb_get_block_resp) == 0x1004);
-
 /*
  * One block call on its own IOMFB transaction, with the references of
  * dcp_v27_set_cm_mode(): the transaction's release owns one and the caller
@@ -6914,16 +6889,6 @@ int dcp_v27_upload_prc_cal(struct apple_dcp *dcp)
 	return dcp_v27_upload_prc_cal_locked(dcp, false);
 }
 
-/* Slot @stage of the colour curve block, on layer 0, for the channels in @mask. */
-static void dcp_color_curve_args(struct dcp_iomfb_block_args *args, u32 stage,
-				 u64 mask)
-{
-	args->block_type = cpu_to_le32(DCP_IOMFB_BLOCK_COLOR_CURVE);
-	args->params[1] = cpu_to_le64(stage);
-	args->params[2] = cpu_to_le64(mask);
-	args->param_count = cpu_to_le32(4);
-}
-
 /* @params: DCP_COLOR_CURVE_PARAMS words, or NULL for a curve without any. */
 static int dcp_set_color_curve(struct apple_dcp *dcp, u32 stage, u64 mask,
 			       u32 type, const u32 *params)
@@ -7026,7 +6991,8 @@ int dcp_set_pq_curves(struct apple_dcp *dcp)
  *
  * Done once per firmware session (dcp->panel_curve_checked), so a failing
  * call is not repeated on every frame.  Only queue pipes serialise the
- * calls against swaps, and only the 27.2 table names them.
+ * calls against swaps, and only the 27.2 table names them.  Firmware 14.7
+ * has its own calls, see dcp_v14_clear_curve_locked().
  */
 VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 {
@@ -7046,7 +7012,7 @@ VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 	resp = kzalloc_obj(*resp);
 	if (!req || !resp)
 		return -ENOMEM;
-	dcp_color_curve_args(&req->args, DCP_COLOR_STAGE_LAYER, 7);
+	dcp_layer0_curve_args(&req->args, 7);
 	req->data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE);
 	ret = dcp_block_call(dcp, dcpep_v27_get_block_a120, req, sizeof(*req),
 			     resp, sizeof(*resp));
@@ -7055,9 +7021,8 @@ VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 	if (ret)
 		goto fail;
 
-	curve_type = get_unaligned_le32(resp->data + 8);
-	if (get_unaligned_le32(resp->data) != DCP_IOMFB_COLOR_CURVE_VERSION ||
-	    !curve_type)
+	curve_type = dcp_layer0_curve_type(resp);
+	if (!curve_type)
 		return 0;
 	ret = dcp_clear_color_curve(dcp, DCP_COLOR_STAGE_LAYER);
 	if (ret)
