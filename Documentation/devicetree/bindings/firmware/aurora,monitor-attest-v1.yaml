@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/firmware/aurora,monitor-attest-v1.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Aurora EL2 monitor attestation v1 guest transport
+
+maintainers:
+  - František Balázsy <frantisekbalazsy@gmail.com>
+
+description: |
+  Firmware interface exposed by an Aurora EL2 monitor to let the OS request a
+  signed TPM2 quote and device certificate chain over Arm SMCCC64 vendor
+  hypervisor fast calls using an agreed 16 KiB guest-owned reserved memory
+  bounce region.
+
+properties:
+  compatible:
+    const: aurora,monitor-attest-v1
+
+  memory-region:
+    maxItems: 1
+    description:
+      Phandle to the 16 KiB-aligned, 16 KiB reserved-memory bounce region used
+      for attestation request headers and chunked response framing.
+
+required:
+  - compatible
+  - memory-region
+
+additionalProperties: false
+
+examples:
+  - |
+    aurora-attest {
+        compatible = "aurora,monitor-attest-v1";
+        memory-region = <&attest_bounce>;
+    };
