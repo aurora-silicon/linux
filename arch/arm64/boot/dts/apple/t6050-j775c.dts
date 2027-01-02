@@ -867,3 +867,10 @@
 
 /* Last: what else this tree describes differently from the shared files */
 #include "t6050-j775c-compat.dtsi"
+
+&i2c6 {
+	retimer@1b {
+		compatible = "apple,t6050-atcrt", "apple,atcrt";
+		reg = <0x1b>;
+	};
+};
