@@ -1888,6 +1888,136 @@ static void apple_pcie_msi_validate_config_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_msi_validate_config(&fwspec3, 32), -EINVAL);
 }
 
+/*
+ * Verify lazy T6050 warm-reset resolution: returns false without a radio port
+ * or warm-reset DT properties, and short-circuits to true once populated.
+ */
+static void apple_pcie_t6050_ensure_warm_reset_test(struct kunit *test)
+{
+	struct apple_pcie *pcie;
+	struct apple_pcie_port *port;
+
+	pcie = kunit_kzalloc(test, sizeof(*pcie), GFP_KERNEL);
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pcie);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	mutex_init(&pcie->lock);
+
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_ensure_warm_reset(pcie));
+
+	pcie->t6050_port = port;
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_ensure_warm_reset(pcie));
+	KUNIT_EXPECT_EQ(test, pcie->t6050_warm.count, 0U);
+
+	pcie->t6050_warm.count = 2;
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_ensure_warm_reset(pcie));
+	KUNIT_EXPECT_EQ(test, pcie->t6050_warm.count, 2U);
+}
+
+/*
+ * T6050 warm-reset install/release lifecycle:
+ *  - device_link_add() failure drops the parsed SMC reference and installs nothing;
+ *  - a concurrent loser drops both its stateless device link ref and SMC ref;
+ *  - apple_pcie_t6050_warm_reset_release() removes the winner's link and SMC ref
+ *    and blocks any late installer from repopulating t6050_warm.
+ */
+static void apple_pcie_t6050_warm_reset_lifecycle_test(struct kunit *test)
+{
+	struct platform_device *pcie_pdev, *smc_pdev;
+	struct apple_pcie *pcie;
+	struct apple_pcie_port *port;
+	struct apple_smc_warm_reset wr = {};
+	unsigned int pcie_refs_base, smc_refs_after_win;
+
+	pcie_pdev = kunit_platform_device_alloc(test, "apple-pcie-wr-test", -1);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pcie_pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pcie_pdev), 0);
+
+	smc_pdev = kunit_platform_device_alloc(test, "apple-smc-wr-test", -1);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, smc_pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, smc_pdev), 0);
+
+	pcie = kunit_kzalloc(test, sizeof(*pcie), GFP_KERNEL);
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pcie);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	mutex_init(&pcie->lock);
+	pcie->dev = &pcie_pdev->dev;
+	pcie->t6050_port = port;
+
+	pcie_refs_base = kref_read(&pcie_pdev->dev.kobj.kref);
+
+	/* Error path: consumer == supplier makes device_link_add() fail cleanly. */
+	wr.smc = pcie_pdev;
+	wr.count = 1;
+	if (IS_REACHABLE(CONFIG_MFD_MACSMC))
+		get_device(&pcie_pdev->dev);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_install_warm_reset(pcie, &wr));
+	KUNIT_EXPECT_EQ(test, pcie->t6050_warm.count, 0U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&pcie_pdev->dev.links.suppliers));
+	if (IS_REACHABLE(CONFIG_MFD_MACSMC))
+		KUNIT_EXPECT_EQ(test, kref_read(&pcie_pdev->dev.kobj.kref),
+				pcie_refs_base);
+
+	/* Winner installs the warm-reset record and stateless device link. */
+	memset(&wr, 0, sizeof(wr));
+	wr.smc = smc_pdev;
+	wr.count = 1;
+	if (IS_REACHABLE(CONFIG_MFD_MACSMC))
+		get_device(&smc_pdev->dev);
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_install_warm_reset(pcie, &wr));
+	KUNIT_EXPECT_EQ(test, pcie->t6050_warm.count, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, pcie->t6050_warm.smc, smc_pdev);
+	KUNIT_EXPECT_FALSE(test, list_empty(&pcie_pdev->dev.links.suppliers));
+	smc_refs_after_win = kref_read(&smc_pdev->dev.kobj.kref);
+
+	/*
+	 * Concurrent race loser: adds a second stateless link ref before taking
+	 * pcie->lock, loses to the winner, and must drop both its link ref and
+	 * SMC device ref.
+	 */
+	memset(&wr, 0, sizeof(wr));
+	wr.smc = smc_pdev;
+	wr.count = 2;
+	if (IS_REACHABLE(CONFIG_MFD_MACSMC))
+		get_device(&smc_pdev->dev);
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_install_warm_reset(pcie, &wr));
+	KUNIT_EXPECT_EQ(test, pcie->t6050_warm.count, 1U);
+	KUNIT_EXPECT_FALSE(test, list_empty(&pcie_pdev->dev.links.suppliers));
+	if (IS_REACHABLE(CONFIG_MFD_MACSMC)) {
+		KUNIT_EXPECT_NULL(test, wr.smc);
+		KUNIT_EXPECT_EQ(test, kref_read(&smc_pdev->dev.kobj.kref),
+				smc_refs_after_win);
+	}
+
+	/*
+	 * Remove-path release: drops the winner's link and SMC ref. If the loser
+	 * had leaked its DL_FLAG_STATELESS kref, suppliers would still be non-empty.
+	 */
+	apple_pcie_t6050_warm_reset_release(pcie);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_warm.count, 0U);
+	KUNIT_EXPECT_NULL(test, pcie->t6050_warm.smc);
+	KUNIT_EXPECT_NULL(test, pcie->t6050_port);
+	KUNIT_EXPECT_TRUE(test, list_empty(&pcie_pdev->dev.links.suppliers));
+	KUNIT_EXPECT_TRUE(test, list_empty(&smc_pdev->dev.links.consumers));
+	if (IS_REACHABLE(CONFIG_MFD_MACSMC))
+		KUNIT_EXPECT_LE(test, kref_read(&smc_pdev->dev.kobj.kref),
+				smc_refs_after_win - 1);
+
+	/* Late caller after release must not repopulate or leak a link. */
+	memset(&wr, 0, sizeof(wr));
+	wr.smc = smc_pdev;
+	wr.count = 3;
+	if (IS_REACHABLE(CONFIG_MFD_MACSMC))
+		get_device(&smc_pdev->dev);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_install_warm_reset(pcie, &wr));
+	KUNIT_EXPECT_EQ(test, pcie->t6050_warm.count, 0U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&pcie_pdev->dev.links.suppliers));
+	KUNIT_EXPECT_TRUE(test, list_empty(&smc_pdev->dev.links.consumers));
+	if (IS_REACHABLE(CONFIG_MFD_MACSMC))
+		KUNIT_EXPECT_NULL(test, wr.smc);
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_managed_slot_set_test),
 	KUNIT_CASE(apple_pcie_managed_owner_test),
@@ -1931,6 +2061,8 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_msi_domain_alloc_short_fwspec_test),
 	KUNIT_CASE(apple_pcie_msi_domain_free_null_irq_data_test),
 	KUNIT_CASE(apple_pcie_msi_validate_config_test),
+	KUNIT_CASE(apple_pcie_t6050_ensure_warm_reset_test),
+	KUNIT_CASE(apple_pcie_t6050_warm_reset_lifecycle_test),
 	{}
 };
 

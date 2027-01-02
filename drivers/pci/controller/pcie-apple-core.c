@@ -7415,6 +7415,8 @@ static bool apple_pcie_t6050_ensure_dart(struct apple_pcie *pcie)
 	return ready;
 }
 
+static bool apple_pcie_t6050_ensure_warm_reset(struct apple_pcie *pcie);
+
 static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long action, void *unused)
 {
 	struct apple_pcie *pcie = container_of(nb, struct apple_pcie, t6050_pm_nb);
@@ -7441,6 +7443,7 @@ static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long a
 	 * PM lists in the middle of the suspend.
 	 */
 	apple_pcie_t6050_ensure_dart(pcie);
+	apple_pcie_t6050_ensure_warm_reset(pcie);
 	/* A "freeze" is a suspend-to-idle with deep as the default too: its check wants the link. */
 	if (!pm_suspend_default_s2idle() && !pm_suspend_no_platform()) {
 		bool lost;
@@ -7473,17 +7476,80 @@ static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long a
  * it: the link then trains a chip that was just reset. Given on a trained link, it takes the
  * link down and the link does not come back. Without both properties this host gives no reset.
  */
-static void apple_pcie_t6050_warm_reset_probe(struct platform_device *pdev, struct apple_pcie *pcie,
-					      struct apple_pcie_port *port)
+static bool apple_pcie_t6050_install_warm_reset(struct apple_pcie *pcie,
+						struct apple_smc_warm_reset *wr)
 {
-	if (!IS_REACHABLE(CONFIG_MFD_MACSMC) ||
-	    apple_smc_warm_reset_parse(port->np, &pcie->t6050_warm))
-		return;
+	bool ready;
+
 	/* The SMC's noirq resume comes before this host's: the reset is written from there */
-	if (!device_link_add(&pdev->dev, &pcie->t6050_warm.smc->dev, DL_FLAG_STATELESS)) {
-		dev_warn(&pdev->dev, "no warm reset after a sleep: no link to the SMC\n");
-		apple_smc_warm_reset_put(&pcie->t6050_warm);
+	if (!device_link_add(pcie->dev, &wr->smc->dev, DL_FLAG_STATELESS)) {
+		dev_warn(pcie->dev, "no warm reset after a sleep: no link to the SMC\n");
+		if (IS_REACHABLE(CONFIG_MFD_MACSMC))
+			apple_smc_warm_reset_put(wr);
+		return false;
 	}
+
+	mutex_lock(&pcie->lock);
+	if (pcie->t6050_port && !pcie->t6050_warm.count) {
+		pcie->t6050_warm = *wr;
+		memset(wr, 0, sizeof(*wr));
+	}
+	ready = !!pcie->t6050_warm.count;
+	mutex_unlock(&pcie->lock);
+
+	if (wr->smc) {
+		device_link_remove(pcie->dev, &wr->smc->dev);
+		if (IS_REACHABLE(CONFIG_MFD_MACSMC))
+			apple_smc_warm_reset_put(wr);
+	}
+	return ready;
+}
+
+static void apple_pcie_t6050_warm_reset_release(struct apple_pcie *pcie)
+{
+	struct apple_smc_warm_reset wr;
+
+	mutex_lock(&pcie->lock);
+	wr = pcie->t6050_warm;
+	memset(&pcie->t6050_warm, 0, sizeof(pcie->t6050_warm));
+	pcie->t6050_port = NULL;
+	mutex_unlock(&pcie->lock);
+
+	if (wr.smc) {
+		if (pcie->dev)
+			device_link_remove(pcie->dev, &wr.smc->dev);
+		if (IS_REACHABLE(CONFIG_MFD_MACSMC))
+			apple_smc_warm_reset_put(&wr);
+	}
+}
+
+static bool apple_pcie_t6050_ensure_warm_reset(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+	struct apple_smc_warm_reset wr;
+	bool ready;
+
+	mutex_lock(&pcie->lock);
+	port = pcie->t6050_port;
+	ready = !!pcie->t6050_warm.count;
+	mutex_unlock(&pcie->lock);
+	if (!port)
+		return false;
+	if (ready)
+		return true;
+
+	if (!IS_REACHABLE(CONFIG_MFD_MACSMC)) {
+		if (port->np &&
+		    of_property_present(port->np, "apple,function-warm-reset") &&
+		    of_property_present(port->np, "apple,warm-reset-writes"))
+			dev_warn_once(pcie->dev,
+				      "no warm reset after a sleep: CONFIG_MFD_MACSMC is not reachable\n");
+		return false;
+	}
+	if (apple_smc_warm_reset_parse(port->np, &wr))
+		return false;
+
+	return apple_pcie_t6050_install_warm_reset(pcie, &wr);
 }
 
 /*
@@ -7540,7 +7606,7 @@ static void apple_pcie_t6050_sleep_probe(struct platform_device *pdev, struct ap
 	pcie->t6050_pm_nb.notifier_call = apple_pcie_t6050_pm_notify;
 	if (register_pm_notifier(&pcie->t6050_pm_nb))
 		pcie->t6050_pm_nb.notifier_call = NULL;
-	apple_pcie_t6050_warm_reset_probe(pdev, pcie, port);
+	apple_pcie_t6050_ensure_warm_reset(pcie);
 	/* The host can probe before its DART: the notifier looks again when a sleep starts */
 	pcie->t6050_dart = apple_pcie_t6050_sleep_dart(port, !!pcie->t6050_pm_nb.notifier_call);
 }
@@ -7841,7 +7907,8 @@ bool apple_pcie_t6050_can_recycle(struct pci_dev *bridge)
 
 	if (!apple_pcie_t6050_is_radio_bridge(pcie, bridge))
 		return false;
-	if (!IS_REACHABLE(CONFIG_MFD_MACSMC) || !pcie->t6050_warm.count ||
+	if (!IS_REACHABLE(CONFIG_MFD_MACSMC) ||
+	    !apple_pcie_t6050_ensure_warm_reset(pcie) ||
 	    pcie->t6050_lost || READ_ONCE(pcie->t6050_down))
 		return false;
 	if (!apple_sleep_radio_port_ready())
@@ -7858,7 +7925,8 @@ bool apple_pcie_t6050_recycle_lock(struct pci_dev *bridge)
 
 	if (!apple_pcie_t6050_is_radio_bridge(pcie, bridge))
 		return false;
-	if (!IS_REACHABLE(CONFIG_MFD_MACSMC) || !pcie->t6050_warm.count ||
+	if (!IS_REACHABLE(CONFIG_MFD_MACSMC) ||
+	    !apple_pcie_t6050_ensure_warm_reset(pcie) ||
 	    pcie->t6050_lost || READ_ONCE(pcie->t6050_down))
 		return false;
 	if (!apple_sleep_radio_port_ready())
@@ -9138,6 +9206,7 @@ static void apple_pcie_remove(struct platform_device *pdev)
 		pci_stop_root_bus(bridge->bus);
 	pci_remove_root_bus(bridge->bus);
 	pci_unlock_rescan_remove();
+	apple_pcie_t6050_warm_reset_release(pcie);
 }
 
 /*
