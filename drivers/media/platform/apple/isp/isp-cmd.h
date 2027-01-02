@@ -58,10 +58,16 @@
 #define CISP_CMD_CH_AE_FRAME_RATE_MIN_SET		     0x020a
 #define CISP_CMD_CH_AE_GAIN_CAP_SET			     0x020c
 #define CISP_CMD_CH_AE_STABILITY_SET			     0x021a
+#define CISP_CMD_CH_AE_UPDATE_SUSPEND			     0x0226
+#define CISP_CMD_CH_AE_UPDATE_RESUME			     0x0227
 #define CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET		     0x0229
 #define CISP_CMD_CH_AE_INTEGRATION_TABLE_SET		     0x0240
 #define CISP_CMD_CH_AE_2WAYSPEED_SET			     0x0243
 #define CISP_CMD_CH_AE_CONTROL_BODY_DETECTION		     0x0249
+#define CISP_CMD_CH_AWB_CCT_GET				     0x0304
+#define CISP_CMD_CH_AWB_CCT_MANUAL			     0x0305
+#define CISP_CMD_CH_AWB_UPDATE_SUSPEND			     0x030f
+#define CISP_CMD_CH_AWB_UPDATE_RESUME			     0x0310
 #define CISP_CMD_CH_SENSOR_NVM_GET			     0x0501
 #define CISP_CMD_CH_SENSOR_PERMODULE_LSC_INFO_GET	     0x0507
 #define CISP_CMD_CH_SENSOR_PERMODULE_LSC_GRID_GET	     0x0511
@@ -982,6 +988,34 @@ struct cmd_ch_ae_bias_exposure_set {
 	u32 flags;
 } __packed;
 static_assert(sizeof(struct cmd_ch_ae_bias_exposure_set) == 0x14);
+
+struct cmd_ch_ctl {
+	u64 opcode;
+	u32 chan;
+} __packed;
+static_assert(sizeof(struct cmd_ch_ctl) == 0xc);
+
+struct cmd_ch_awb_cct_get {
+	u64 opcode;
+	u32 chan;
+	u32 cct;
+} __packed;
+static_assert(sizeof(struct cmd_ch_awb_cct_get) == 0x10);
+
+struct cmd_ch_awb_cct_manual {
+	u64 opcode;
+	u32 chan;
+	u32 cct;
+	u32 tag;
+} __packed;
+static_assert(sizeof(struct cmd_ch_awb_cct_manual) == 0x14);
+
+int isp_cmd_ch_ae_update_suspend(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_ae_update_resume(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_awb_cct_get(struct apple_isp *isp, u32 chan, u32 *cct);
+int isp_cmd_ch_awb_cct_manual(struct apple_isp *isp, u32 chan, u32 cct);
+int isp_cmd_ch_awb_update_suspend(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_awb_update_resume(struct apple_isp *isp, u32 chan);
 
 int isp_cmd_ch_semantic_video_enable(struct apple_isp *isp, u32 chan,
 				     u32 enable);

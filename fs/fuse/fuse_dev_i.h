@@ -7,6 +7,7 @@
 #define _FS_FUSE_DEV_I_H
 
 #include <linux/fuse.h>
+#include <linux/mm_subpage.h>
 #include <linux/types.h>
 #include <linux/refcount.h>
 #include <linux/wait.h>
@@ -326,6 +327,10 @@ struct fuse_copy_state {
 	struct pipe_inode_info *pipe;
 	unsigned long nr_segs;
 	struct page *pg;
+#ifdef CONFIG_MM_SUBPAGE
+	/* owns pg if the server's page size is not the kernel's */
+	struct user_page_fragment fragment;
+#endif
 	unsigned int len;
 	unsigned int offset;
 	bool write:1;

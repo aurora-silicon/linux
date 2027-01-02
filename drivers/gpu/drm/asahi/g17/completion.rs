@@ -509,7 +509,7 @@ impl ComputeTimestampCache {
     fn put(&self, page: ComputeTimestamps) {
         let rejected = {
             let mut pages = self.pages.lock();
-            if pages.len() < Self::RETAINED && pages.reserve(1, GFP_KERNEL).is_ok() {
+            if pages.len() < Self::RETAINED && pages.reserve(1, GFP_NOWAIT).is_ok() {
                 pages.push_within_capacity(page).err().map(|rejected| rejected.0)
             } else {
                 Some(page)

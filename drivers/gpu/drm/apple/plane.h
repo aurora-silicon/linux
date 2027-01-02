@@ -26,6 +26,7 @@ struct apple_plane {
 
 #define to_apple_plane(x) container_of(x, struct apple_plane, base)
 
+struct apple_dcp;
 struct dcp_fb_reference;
 struct drm_framebuffer;
 struct drm_format_info;
@@ -142,6 +143,10 @@ struct drm_plane *apple_plane_init_v26_6(struct drm_device *dev,
 
 #if IS_ENABLED(CONFIG_KUNIT)
 extern const struct drm_plane_helper_funcs apple_primary_plane_helper_funcs;
+bool apple_overlay_blocked(struct apple_dcp *dcp,
+			   const struct drm_atomic_commit *commit,
+			   const struct drm_plane_state *old,
+			   const struct drm_plane_state *new);
 const u32 *apple_plane_primary_formats(bool supports_l10r,
 				       bool supports_xrgb2101010,
 				       bool xrgb_is_alpha, bool xrgb_opaque_x,

@@ -1148,6 +1148,62 @@ int isp_cmd_ch_ae_bias_exposure_set(struct apple_isp *isp, u32 chan, u32 bias,
 	return CISP_SEND_INOUT(isp, args);
 }
 
+static int isp_cmd_ch_ctl_in(struct apple_isp *isp, u32 opcode, u32 chan)
+{
+	struct cmd_ch_ctl args = {
+		.opcode = CISP_OPCODE(opcode),
+		.chan = chan,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_ae_update_suspend(struct apple_isp *isp, u32 chan)
+{
+	return isp_cmd_ch_ctl_in(isp, CISP_CMD_CH_AE_UPDATE_SUSPEND, chan);
+}
+
+int isp_cmd_ch_ae_update_resume(struct apple_isp *isp, u32 chan)
+{
+	return isp_cmd_ch_ctl_in(isp, CISP_CMD_CH_AE_UPDATE_RESUME, chan);
+}
+
+int isp_cmd_ch_awb_cct_get(struct apple_isp *isp, u32 chan, u32 *cct)
+{
+	struct cmd_ch_awb_cct_get args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_AWB_CCT_GET),
+		.chan = chan,
+	};
+	int err;
+
+	if (!cct)
+		return -EINVAL;
+
+	err = CISP_SEND_OUT(isp, &args);
+	if (!err)
+		*cct = args.cct;
+	return err;
+}
+
+int isp_cmd_ch_awb_cct_manual(struct apple_isp *isp, u32 chan, u32 cct)
+{
+	struct cmd_ch_awb_cct_manual args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_AWB_CCT_MANUAL),
+		.chan = chan,
+		.cct = cct,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_awb_update_suspend(struct apple_isp *isp, u32 chan)
+{
+	return isp_cmd_ch_ctl_in(isp, CISP_CMD_CH_AWB_UPDATE_SUSPEND, chan);
+}
+
+int isp_cmd_ch_awb_update_resume(struct apple_isp *isp, u32 chan)
+{
+	return isp_cmd_ch_ctl_in(isp, CISP_CMD_CH_AWB_UPDATE_RESUME, chan);
+}
+
 int isp_cmd_ch_ae_2wayspeed_set(struct apple_isp *isp, u32 chan, u32 speed)
 {
 	return isp_cmd_ch_u32_param_inout(isp, CISP_CMD_CH_AE_2WAYSPEED_SET,

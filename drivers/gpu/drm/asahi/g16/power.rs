@@ -386,6 +386,16 @@ impl Power {
         self.utilization.top = top;
     }
 
+    /// The new firmware's Globals name S1 again, as at the first start.
+    pub(crate) fn hib_reset(&mut self) {
+        self.effective = 1;
+        self.last_sample_ns = None;
+        self.last_decision = None;
+        self.throttled = true;
+        self.utilization = policy::Governor::new();
+        self.utilization.top = self.top;
+    }
+
     fn apply_clpc_busy(&self, action: policy::ClpcBusyAction) {
         match action {
             policy::ClpcBusyAction::Set(permille) => self.clpc.set_busy(permille),
