@@ -10455,7 +10455,8 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 #endif
 	av_audiosrv_quiesce(dcp);
 	if (READ_ONCE(dcp->ext_dead) ||
-	    (dcp->sleep_host_stop && READ_ONCE(dcp->s2r_fw_down) &&
+	    ((dcp->sleep_host_stop || dcp_v27_early_held(dcp)) &&
+	     READ_ONCE(dcp->s2r_fw_down) &&
 	     system_state > SYSTEM_RUNNING))
 		return;
 
@@ -12505,7 +12506,8 @@ static void dcp_platform_remove(struct platform_device *pdev)
 		cancel_delayed_work_sync(&dcp->dpms_ext_wq);
 		dcp_hdmi_off_hold_stop(dcp);
 		dcp_hdmi_connect_retry_stop(dcp);
-		if (system_state == SYSTEM_RUNNING && dcp->sleep_host_stop &&
+		if (system_state == SYSTEM_RUNNING &&
+		    (dcp->sleep_host_stop || dcp_v27_early_dpms_capable(dcp)) &&
 		    dcp->dpms_powered_off)
 			dcp_dpms_power_on(dcp);
 		dcp_13_5_dpms_wake_for_unbind(dcp);
@@ -12672,7 +12674,7 @@ VISIBLE_IF_KUNIT void dcp_platform_shutdown(struct platform_device *pdev)
  * queued by the DRM and backlight suspend handlers must reach the firmware
  * before its mailbox interrupt is suspended.
  */
-static void dcp_drain_for_sleep_opts(struct apple_dcp *dcp, bool flush_bl)
+void dcp_drain_for_sleep_opts(struct apple_dcp *dcp, bool flush_bl)
 {
 	int pass;
 
@@ -16319,9 +16321,10 @@ static bool dcp_dpms_power_cycles(struct apple_dcp *dcp)
 {
 	if (pm_suspend_target_state == PM_SUSPEND_ON)
 		return dcp_s2r_capable(dcp) || dcp_t6041_dpms_capable(dcp) ||
-		       dcp_13_5_dpms_capable(dcp);
+		       dcp_13_5_dpms_capable(dcp) || dcp_v27_early_dpms_capable(dcp);
 
-	return (dcp_s2r_capable(dcp) || dcp_13_5_dpms_capable(dcp)) &&
+	return (dcp_s2r_capable(dcp) || dcp_13_5_dpms_capable(dcp) ||
+		dcp_v27_early_dpms_capable(dcp)) &&
 	       !dcp_t6041_dpms_capable(dcp) && !pm_suspend_via_firmware();
 }
 
@@ -16476,6 +16479,22 @@ static void __dcp_dpms_power_off(struct apple_dcp *dcp)
 		return;
 	}
 
+	if (dcp_v27_early_dpms_capable(dcp)) {
+		if (system_state != SYSTEM_RUNNING || READ_ONCE(dcp->crashed))
+			return;
+		ret = dcp_v27_early_dpms_off_locked(dcp);
+		if (ret) {
+			dev_warn(dcp->dev,
+				 "DPMS: V27 early display stop failed, backlight only: %d\n",
+				 ret);
+			return;
+		}
+		dcp->dpms_powered_off = true;
+		dev_dbg(dcp->dev, "DPMS: V27 early display powered off in %lld ms\n",
+			ktime_ms_delta(ktime_get(), start));
+		return;
+	}
+
 	if (dcp_13_5_dpms_capable(dcp)) {
 		if (system_state != SYSTEM_RUNNING || READ_ONCE(dcp->crashed))
 			return;
@@ -16605,6 +16624,21 @@ static bool dcp_dpms_power_on(struct apple_dcp *dcp)
 		}
 		dcp->dpms_powered_off = false;
 		dev_dbg(dcp->dev, "DPMS: T6041 display powered on in %lld ms\n",
+			ktime_ms_delta(ktime_get(), start));
+		return true;
+	}
+
+	if (dcp_v27_early_dpms_capable(dcp)) {
+		ret = dcp_v27_early_dpms_on_locked(dcp);
+		if (ret) {
+			WRITE_ONCE(dcp->crashed, true);
+			dev_err(dcp->dev,
+				"DPMS: V27 early display power-on failed, it stays off: %d\n",
+				ret);
+			return true;
+		}
+		dcp->dpms_powered_off = false;
+		dev_dbg(dcp->dev, "DPMS: V27 early display powered on in %lld ms\n",
 			ktime_ms_delta(ktime_get(), start));
 		return true;
 	}
@@ -17995,6 +18029,8 @@ static int dcp_platform_suspend(struct device *dev)
 		return dcp_v27_sleep_suspend(dcp);
 	if (pm_suspend_via_firmware() && dcp_v27_early_selected(dcp))
 		return dcp_v27_early_suspend(dcp);
+	if (!pm_suspend_via_firmware() && dcp_v27_early_held(dcp))
+		return 0;
 
 	if (READ_ONCE(dcp->sleep_cold_stopped))
 		return 0;
