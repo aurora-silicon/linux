@@ -4,8 +4,9 @@
 
 The harness extracts from drivers/gpu/drm/asahi/g15/pools.rs Firmware::answer_growth(),
 answer_request(), map_pb(), refill_backing(), note_idle(), reclaim_check(), free_backing() and
-reclaim_delay_ns(), Pools::soft_max(), map_heap(), free_chunks() and back_chunk(), PbChunk,
-chunk_gva(), CHUNK_BYTES and Pools::new's PB backing statements; from vm.rs VmState::map_one(),
+reclaim_delay_ns(), Pools::soft_max(), map_heap(), free_chunks(), back_chunk() and
+truncate_chunks(), PbChunk, backing_version(), chunk_gva(), CHUNK_BYTES and Pools::new's PB backing
+statements; from vm.rs VmState::map_one(),
 map_heap(), map_chunk() and unmap_heap_above(); pb_max_blocks() from params.rs, whose
 pb_blocks(), pb_reclaim(), pb_idle_ns() and pb_reclaim_blocks() must return the fixed hw.rs tuning
 values; the PB sizes, tuning and PB leaf word from hw.rs; Prot::from_pte() and
@@ -42,6 +43,11 @@ What it shows:
   chunk freed and backed again (an idle reclaim) is unmapped and mapped again at publication;
 - the one-VM rule: a catch-up with a flight of another VM is refused (EPROTO) before anything
   is mapped;
+- the backing version: a VM reconciled with an unchanged backing is caught up without walking
+  the chunks (no GEM reference taken), also with two VMs alternating; growth, a failed refill, an
+  idle reclaim, regrowth to the same length with new objects and the pools of a restarted GPU each
+  give a version never seen before; a partial catch-up and an unmap outside a catch-up leave the
+  VM unreconciled;
 - the idle reclaim, actual reclaim_check(), free_backing() and note_idle() over a clock: a heavy
   client that exits with nothing rendered after it is re-initialized after 50 ms with the backing
   kept, and the kept backing is freed after the long idle, its posted count kept until the InitBM;
@@ -178,7 +184,7 @@ MUTATIONS = {
     'no-wait-requeue': (POOLS, '                    if self.events.grow.insert_within_capacity(0, request).is_err() {\n'
                                '                        self.pools.stats.bad += 1;\n                    }\n', ''),
     # Keep a chunk that the running VM could not map.
-    'refill-failure-keeps-chunk': (POOLS, '                        self.pools.chunks.truncate(backed);\n', ''),
+    'refill-failure-keeps-chunk': (POOLS, '                        self.pools.truncate_chunks(backed);\n', ''),
     # Back chunks while a re-initialization is pending.
     'refill-during-reinit': (POOLS, '        if self.recovery.reinit && !render {\n            return;\n        }\n', ''),
     # Skip the refill on any pending re-initialization, also with a live render (a stall).
@@ -186,6 +192,21 @@ MUTATIONS = {
     # Refill for any live flight, also compute-only ones that cannot ask for growth.
     'refill-for-any-flight': (POOLS, 'if self.recovery.reinit && !render {',
                               'if self.recovery.reinit && self.engine.flights.is_empty() {'),
+    # Walk the backing at every catch-up, also unchanged.
+    'pb-version-never-skips': (VM, 'if self.heap.version.load(Ordering::Relaxed) == version {', 'if false {'),
+    # Keep the backing version when a chunk is backed.
+    'pb-version-kept-at-growth': (POOLS, '        self.chunks.push(chunk, GFP_KERNEL)?;\n        self.version = backing_version();\n',
+                                  '        self.chunks.push(chunk, GFP_KERNEL)?;\n'),
+    # Keep the backing version when chunks are freed.
+    'pb-version-kept-at-free': (POOLS, '        self.chunks.truncate(keep);\n        self.version = backing_version();\n',
+                                '        self.chunks.truncate(keep);\n'),
+    # Mark a VM reconciled before its catch-up has mapped everything.
+    'pb-version-published-on-failure': (VM, '        self.heap.version.store(0, Ordering::Relaxed);\n        let mut n = 0;',
+                                        '        self.heap.version.store(version, Ordering::Relaxed);\n        let mut n = 0;'),
+    # Keep a VM reconciled when its aliases are unmapped outside a catch-up.
+    'pb-unmap-keeps-version': (VM, '        let mut heap = self.heap.list.lock();\n        self.heap.version.store(0, Ordering::Relaxed);\n'
+                                   '        heap.truncate(keep);',
+                               '        let mut heap = self.heap.list.lock();\n        heap.truncate(keep);'),
     # Keep a VM's alias of a chunk that was freed and backed again.
     'map-without-identity': (VM, '                if core::ptr::eq(&*have.gem, &*gem) {', '                if true {'),
     # Stop the reclaim check on a reclaim's pending re-initialization (the kept backing stays).
@@ -301,6 +322,11 @@ INTENDED = {
     'refill-skip-with-live-render': ('pending_reinit_with_a_live_render_refills', 'growth request stranded'),
     'refill-for-any-flight': ('pending_reinit_with_compute_only_backs_nothing', 'backed for a compute-only flight'),
     'map-without-identity': ('freed_chunks_are_mapped_again', 'alias of another object'),
+    'pb-version-never-skips': ('unchanged_backing_is_not_walked', 'catch-up walked an unchanged backing'),
+    'pb-version-kept-at-growth': ('backing_version_tracks_every_change', 'backing version kept at growth'),
+    'pb-version-kept-at-free': ('backing_version_tracks_every_change', 'backing version kept at reclaim'),
+    'pb-version-published-on-failure': ('partial_catch_up_keeps_the_aliases_made', 'VM aliases differ from the chunks'),
+    'pb-unmap-keeps-version': ('unchanged_backing_is_not_walked', 'unmapped VM still reconciled'),
     'pending-reinit-stops-free': ('client_boundary_reinit_arms_the_long_idle', 'poll woke in a loop'),
     'old-reinit-guards': ('client_boundary_reinit_arms_the_long_idle', 'kept backing not freed'),
     'pending-reinit-arms-nothing': ('client_boundary_reinit_arms_the_long_idle', 'kept backing not freed'),
@@ -609,6 +635,7 @@ MODEL = r'''
         }
         pub struct HeapMappings {
             pub list: Mutex<KVec<HeapMapping>>,
+            pub version: AtomicU64,
         }
         pub struct VmState {
             pub id: u64,
@@ -623,7 +650,7 @@ MODEL = r'''
                     id: 0x10000 + u64::from(slot),
                     slot,
                     vm: mmu::Vm::new(slot),
-                    heap: Arc::new(HeapMappings { list: Mutex::new(KVec(Vec::new())) }),
+                    heap: Arc::new(HeapMappings { list: Mutex::new(KVec(Vec::new())), version: AtomicU64::new(0) }),
                 })
             }
         }
@@ -719,6 +746,7 @@ MODEL = r'''
             pub live: Live,
             pub drm: ARef<AsahiDevice>,
             pub chunks: KVec<PbChunk>,
+            pub version: u64,
             pub idle: growth::IdleClock,
             pub reclaim_pending: bool,
         }
@@ -728,6 +756,10 @@ MODEL = r'''
             }
             pub fn chunk_capacity(&self) -> usize {
                 self.chunks.capacity()
+            }
+            /// The backing objects, in heap order.
+            pub fn chunk_gems(&self) -> Vec<ARef<gem::Object>> {
+                self.chunks.iter().map(|c| c.backing.gem.clone()).collect()
             }
             /// The backing objects' ids, in heap order.
             pub fn chunk_ids(&self) -> Vec<u32> {
@@ -815,6 +847,7 @@ MODEL = r'''
                         stats: PbStats::default(),
                         drm,
                         chunks,
+                        version: backing_version(),
                         pb_blocks: FwObject {
                             gva: Some(super::hw::client::PB_BLOCK_LIST),
                             size: buffer::BLOCK_LIST_SIZE,
@@ -888,6 +921,7 @@ mod pb_growth_tests {
     use crate::g15::pools::{chunk_gva, CHUNK_BYTES};
     use crate::g15::pgtable::Prot;
     use crate::{EPROTO, FAIL_ALLOC, FAIL_MAP};
+    use core::sync::atomic::Ordering;
     use std::sync::Arc;
     use crate::g15::fw::buffer::{self, grow_reply, BLOCK_LIST_RECORDS, GROW_STEP};
     use crate::g15::fw::channels::devctl;
@@ -1976,6 +2010,95 @@ mod pb_growth_tests {
         assert_eq!(count(&take(), is_backing), 0);
     }
 
+    /// A VM caught up with an unchanged backing takes no GEM reference: the chunks are not
+    /// walked. An unmap outside a catch-up leaves the VM to be walked again.
+    #[test]
+    fn unchanged_backing_is_not_walked() {
+        let mut f = Firmware::new();
+        let a = f.engine.flights[0].job.vm.clone();
+        let chunks = f.pools.chunk_count();
+        assert_eq!(a.heap.version.load(Ordering::Relaxed), f.pools.version, "catch-up left the VM unreconciled");
+        let gems = f.pools.chunk_gems();
+        let pulls = std::cell::Cell::new(0);
+        for _ in 0..3 {
+            f.map_pb(&a).unwrap();
+            a.map_heap(f.pools.version, gems.iter().map(|g| {
+                pulls.set(pulls.get() + 1);
+                g.clone()
+            }))
+            .unwrap();
+        }
+        assert_eq!(pulls.get(), 0, "catch-up walked an unchanged backing");
+        assert!(take().is_empty());
+        a.unmap_heap_above(1);
+        f.map_pb(&a).unwrap();
+        assert_eq!(a.heap.list.lock().len(), chunks, "unmapped VM still reconciled");
+        assert_cursor(&f, &a, chunks);
+    }
+
+    /// Every change of the backing gives a version never seen before, and every VM catches up
+    /// with it at its next publication; two VMs alternating over an unchanged backing map nothing.
+    #[test]
+    fn backing_version_tracks_every_change() {
+        defaults();
+        let mut f = Firmware::new();
+        let a = f.engine.flights[0].job.vm.clone();
+        let mut seen = vec![f.pools.version];
+        let mut fresh = |f: &Firmware, what: &str| {
+            assert!(!seen.contains(&f.pools.version), "backing version kept at {what}");
+            seen.push(f.pools.version);
+        };
+        let run = |f: &mut Firmware, vm: &Arc<VmState>| {
+            f.engine.flights.clear();
+            f.engine.flights.push(Flight { job: Job { vm: vm.clone() } });
+            f.fw.ctx = vm.slot;
+            f.map_pb(vm).unwrap();
+            assert_eq!(vm.heap.version.load(Ordering::Relaxed), f.pools.version);
+            assert_cursor(f, vm, f.pools.chunk_count());
+        };
+        grow_to(&mut f, 1100);
+        let chunks = f.pools.chunk_count();
+        assert!(chunks > 3);
+        fresh(&f, "growth");
+        let b = VmState::new(6);
+        run(&mut f, &b);
+        take();
+        for _ in 0..3 {
+            run(&mut f, &a);
+            run(&mut f, &b);
+        }
+        assert_eq!(count(&take(), is_backing), 0, "alternating VMs remapped an unchanged backing");
+        // A refill whose map into the running VM fails backs and drops a chunk.
+        let backed = f.pools.ledger.backed;
+        f.pools.ledger.posted = backed - growth_reserve() + 1;
+        FAIL_MAP.with(|c| c.set(1));
+        f.pass();
+        assert_eq!(f.pools.chunk_count(), chunks);
+        fresh(&f, "failed refill");
+        run(&mut f, &a);
+        run(&mut f, &b);
+        // The idle reclaim frees the chunks above two; B, outside the registry, is not walked.
+        f.engine.flights.clear();
+        let t0 = now();
+        check_at(&mut f, t0);
+        check_at(&mut f, t0 + 1_000_000_000);
+        assert_eq!(f.pools.chunk_count(), 2);
+        fresh(&f, "reclaim");
+        // A renders again and regrows to the same length, from new objects.
+        publish(&mut f, &a, true);
+        grow_to(&mut f, 1100);
+        assert_eq!(f.pools.chunk_count(), chunks);
+        fresh(&f, "regrowth");
+        take();
+        run(&mut f, &b);
+        let log = take();
+        assert_eq!(count(&log, |e| matches!(e, Ev::Map(6, ..))), chunks - 2);
+        // The pools of a restarted GPU never reuse a version: A maps their objects.
+        let mut g = Firmware::without_flights();
+        fresh(&g, "restart");
+        run(&mut g, &a);
+    }
+
     #[test]
     fn constructor_is_the_old_one_capped() {
         let mut values: Vec<u32> = (0..=4200).collect();
@@ -2093,14 +2216,16 @@ def main():
         soft_max = item(pools, '    pub(crate) fn soft_max(&self) -> u32 {')
         pools_methods = (item(pools, '    fn map_heap(&self, vm: &VmState) -> Result {') + '\n' +
                          item(pools, '    fn free_chunks(&mut self, keep: usize) -> usize {') + '\n' +
-                         item(pools, '    fn back_chunk(&mut self) -> Result<ARef<gem::Object>> {'))
+                         item(pools, '    fn back_chunk(&mut self) -> Result<ARef<gem::Object>> {') + '\n' +
+                         item(pools, '    pub(crate) fn truncate_chunks(&mut self, len: usize) {'))
+        backing_version = item(pools, 'fn backing_version() -> u64 {')
         chunk = item(pools, 'struct PbChunk {') + '\n' + item(pools, 'impl PbChunk {')
         chunk_geometry = (re.search(r'^pub\(crate\) const CHUNK_BYTES: usize = [^;]+;', pools, re.M).group(0) + '\n' +
                           item(pools, 'pub(crate) const fn chunk_gva(i: usize) -> u64 {'))
         vm_src = src[VM]
         vm_methods = '\n'.join(item(vm_src, s) for s in (
             '    fn map_one(&self, heap: &mut KVec<HeapMapping>, i: usize, gem: ARef<gem::Object>) -> Result {',
-            '    pub(crate) fn map_heap(&self, gems: impl Iterator<Item = ARef<gem::Object>>) -> Result {',
+            '    pub(crate) fn map_heap(\n        &self,\n        version: u64,\n',
             '    pub(crate) fn map_chunk(&self, i: usize, gem: ARef<gem::Object>) -> Result {',
             '    pub(crate) fn unmap_heap_above(&self, keep: usize) {'))
         start = pools.index(POOLS_NEW_BACKING[0])
@@ -2166,7 +2291,7 @@ def main():
         control = consts(item(src[INITDATA], 'pub(crate) mod control {'), ['HALT_COUNT'])
         growth = src[GROWTH]
         clamp_fn = item(growth, 'const fn clamp(v: u32, lo: u32, hi: u32) -> u32 {')
-        tested = (''.join(bodies) + soft_max + pools_methods + chunk + chunk_geometry + vm_methods +
+        tested = (''.join(bodies) + soft_max + pools_methods + backing_version + chunk + chunk_geometry + vm_methods +
                   pools_new_backing + pb_max_blocks + growth +
                   src[BUFFER] + sizes + tuning + pte + prot)
         dir = out / (mutation or 'actual')
@@ -2223,9 +2348,10 @@ def main():
                 '        use super::object::{self, HeldPages};\n'
                 '        use crate::driver::AsahiDevice;\n'
                 '        use crate::{gem, mmu, ARef, Mutex};\n'
+                '        use core::sync::atomic::{AtomicU64, Ordering};\n'
                 '        use std::sync::Arc;\n' +
                 MODEL.replace('p.RESET', reset).replace('POOLS_NEW_BACKING', '') +
-                chunk + '\n'
+                chunk + '\n' + backing_version + '\n'
                 '        /// Pools::new\'s PB backing, verbatim.\n'
                 '        pub fn pools_new_backing(dev: &AsahiDevice) -> Result<(Ledger, KVec<PbChunk>)> {\n' +
                 pools_new_backing + '        Ok((ledger, chunks))\n        }\n'
