@@ -105,7 +105,7 @@ SUITES = [
     ('apple-atc', 'drivers/phy/apple/.kunitconfig.apple-atc', False, ['drivers/phy/apple/'], []),
     ('apple-phy', 'drivers/phy/apple/.kunitconfig.apple-phy', False,
      ['drivers/phy/apple/dptx*', 'drivers/phy/apple/t6040*', 'drivers/phy/apple/atc-t6050-dp*',
-      'drivers/phy/apple/.kunitconfig.apple-phy'], []),
+      'drivers/phy/apple/atcrt*', 'drivers/phy/apple/.kunitconfig.apple-phy'], []),
     ('apple-pmp', 'drivers/pmdomain/apple/.kunitconfig.apple-pmp', False, ['drivers/pmdomain/apple/pmp*'], []),
     ('apple-pmp-start', 'drivers/pmdomain/apple/.kunitconfig.apple-pmp-start', False,
      ['drivers/pmdomain/apple/pmp*'], []),

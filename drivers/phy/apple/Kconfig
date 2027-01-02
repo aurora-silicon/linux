@@ -114,3 +114,29 @@ config PHY_APPLE_T6050_DP_KUNIT_TEST
 	  cold restore state transitions without accessing real hardware.
 
 	  If unsure, say N.
+
+config PHY_APPLE_ATCRT
+	tristate "Apple Type-C retimer (atcrt) read-only I2C telemetry"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on I2C
+	select GENERIC_PHY
+	help
+	  Enable read-only I2C telemetry for Apple Type-C retimer control
+	  interfaces (apple,atcrt) found on Apple Silicon Macs. Exposes
+	  retimer presence, vendor/device IDs, running firmware and PHY
+	  version strings, panic status, and firmware digest in sysfs without
+	  taking over PHY, reset, or firmware ownership.
+
+	  If M is selected the module will be called 'phy-apple-atcrt'.
+
+config PHY_APPLE_ATCRT_KUNIT_TEST
+	bool "KUnit tests for Apple Type-C retimer (atcrt) telemetry" if !KUNIT_ALL_TESTS
+	depends on PHY_APPLE_ATCRT && KUNIT
+	depends on PHY_APPLE_ATCRT=m || KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests for the Apple Type-C retimer (atcrt) length-prefixed
+	  I2C protocol, version string parsing, panic flag decoding, and offline
+	  port handling without accessing real hardware.
+
+	  If unsure, say N.
