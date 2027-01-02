@@ -48,6 +48,9 @@ struct t8152_hdmi {
 	void __iomem *apb;
 	/* AP DisplayPort AUX controller aux1, for the EDID */
 	struct t8152_aux aux;
+	/* ATC PHY backing the HDMI converter (e.g. ATC2 on J804), if any */
+	struct t8152_atc_port *atc_port;
+	u32 dfp;
 	/* The cold start of the HDMI port taken from the shared ports: */
 	void __iomem *ps;	/* PMGR power state of the PHY */
 	void __iomem *psd;	/* PMGR PSD service of the PHY */
@@ -362,6 +365,8 @@ static void hdmi_port_sink_gone(struct t8152_display *disp)
 {
 	struct t8152_hdmi *hdmi = disp->phy_priv;
 
+	if (!hdmi->pcon || !hdmi->smc_np)
+		return;
 	if (!hdmi_pcon_write(disp, hdmi, 1, false))
 		msleep(HDMI_PCON_OFF_MS);
 	hdmi_pcon_write(disp, hdmi, 1, true);
@@ -474,6 +479,73 @@ static const struct t8152_phy_ops hdmi_port_ops = {
 	.max_link_rate = LINK_RATE_HBR3,
 };
 
+static int hdmi_atc_activate(struct t8152_display *disp)
+{
+	struct t8152_hdmi *hdmi = disp->phy_priv;
+
+	return t8152_atc_port_activate(disp, hdmi->atc_port);
+}
+
+static int hdmi_atc_deactivate(struct t8152_display *disp)
+{
+	struct t8152_hdmi *hdmi = disp->phy_priv;
+
+	return t8152_atc_port_deactivate(disp, hdmi->atc_port);
+}
+
+static int hdmi_atc_set_link_rate(struct t8152_display *disp, u32 rate)
+{
+	struct t8152_hdmi *hdmi = disp->phy_priv;
+
+	return t8152_atc_port_set_link_rate(disp, hdmi->atc_port, rate);
+}
+
+static int hdmi_atc_set_drive(struct t8152_display *disp,
+			      const struct t8152_drive_settings *settings,
+			      u32 count)
+{
+	struct t8152_hdmi *hdmi = disp->phy_priv;
+
+	return t8152_atc_port_set_drive(disp, hdmi->atc_port, settings, count);
+}
+
+static int hdmi_atc_set_route(struct t8152_display *disp, bool enable)
+{
+	struct t8152_hdmi *hdmi = disp->phy_priv;
+
+	return t8152_atc_port_set_route(disp, hdmi->atc_port, enable);
+}
+
+static int hdmi_atc_read_edid(struct t8152_display *disp, u8 *buf, size_t size)
+{
+	struct t8152_hdmi *hdmi = disp->phy_priv;
+
+	return t8152_atc_port_read_edid(disp, hdmi->atc_port, buf, size);
+}
+
+static const struct t8152_phy_ops hdmi_atc_port_ops = {
+	.activate = hdmi_atc_activate,
+	.sink_gone = hdmi_port_sink_gone,
+	.deactivate = hdmi_atc_deactivate,
+	.set_link_rate = hdmi_atc_set_link_rate,
+	.set_drive = hdmi_atc_set_drive,
+	.set_route = hdmi_atc_set_route,
+	.read_edid = hdmi_atc_read_edid,
+	.max_link_rate = LINK_RATE_HBR2,
+};
+
+static struct device_node *hdmi_atc_child(struct device_node *np)
+{
+	struct device_node *child;
+
+	for_each_available_child_of_node(np, child) {
+		if (of_property_present(child, "apple,dfp-endpoint") &&
+		    !of_property_present(child, "mode-switch"))
+			return child;
+	}
+	return NULL;
+}
+
 /* Registers shared with the other DCPs that may take the HDMI port. */
 static void __iomem *hdmi_ioremap(struct t8152_display *disp,
 				  struct device_node *np, const char *name)
@@ -567,6 +639,7 @@ static struct gpio_desc *hdmi_port_get(struct t8152_display *disp,
  */
 int t8152_hdmi_port_init(struct t8152_display *disp, struct device_node *np)
 {
+	struct device_node *atc_np __free(device_node) = hdmi_atc_child(np);
 	struct t8152_hdmi *hdmi;
 	int ret;
 
@@ -575,23 +648,32 @@ int t8152_hdmi_port_init(struct t8152_display *disp, struct device_node *np)
 	hdmi = devm_kzalloc(disp->dev, sizeof(*hdmi), GFP_KERNEL);
 	if (!hdmi)
 		return -ENOMEM;
-	hdmi->core = hdmi_ioremap(disp, np, "phy-core");
-	hdmi->apb = hdmi_ioremap(disp, np, "phy-apb");
-	hdmi->ps = hdmi_ioremap(disp, np, "phy-ps");
-	hdmi->psd = hdmi_ioremap(disp, np, "phy-psd");
-	hdmi->aux.regs = hdmi_ioremap(disp, np, "aux");
-	hdmi->aux.ps = hdmi_ioremap(disp, np, "aux-ps");
-	/* AUX output select 0x10: the lpdptx PHY */
-	hdmi->aux.sel = 0x10;
-	if (!hdmi->core || !hdmi->apb || !hdmi->ps || !hdmi->psd)
-		return -ENOMEM;
-	if (!hdmi->aux.ps)
-		hdmi->aux.regs = NULL;
+	if (atc_np) {
+		hdmi->atc_port = t8152_atc_hdmi_init(disp, np, atc_np, false);
+		if (IS_ERR(hdmi->atc_port))
+			return PTR_ERR(hdmi->atc_port);
+		hdmi->dfp = t8152_atc_port_dfp(hdmi->atc_port);
+	} else {
+		hdmi->core = hdmi_ioremap(disp, np, "phy-core");
+		hdmi->apb = hdmi_ioremap(disp, np, "phy-apb");
+		hdmi->ps = hdmi_ioremap(disp, np, "phy-ps");
+		hdmi->psd = hdmi_ioremap(disp, np, "phy-psd");
+		hdmi->aux.regs = hdmi_ioremap(disp, np, "aux");
+		hdmi->aux.ps = hdmi_ioremap(disp, np, "aux-ps");
+		/* AUX output select 0x10: the lpdptx PHY */
+		hdmi->aux.sel = 0x10;
+		if (!hdmi->core || !hdmi->apb || !hdmi->ps || !hdmi->psd)
+			return -ENOMEM;
+		if (!hdmi->aux.ps)
+			hdmi->aux.regs = NULL;
+		hdmi->tunable = of_get_property(np, "apple,tunable-phy",
+						&hdmi->tunable_len);
+		hdmi->tunable_len /= sizeof(__be32);
+		/* display crossbar DFP endpoint lpdptx */
+		hdmi->dfp = 4;
+	}
 	hdmi->pcon = of_get_property(np, "apple,pcon-power", &hdmi->pcon_len);
 	hdmi->pcon_len /= sizeof(__be32);
-	hdmi->tunable = of_get_property(np, "apple,tunable-phy",
-					&hdmi->tunable_len);
-	hdmi->tunable_len /= sizeof(__be32);
 	hdmi->smc_np = of_parse_phandle(np, "apple,smc", 0);
 	if (!hdmi->smc_np)
 		return -EINVAL;
@@ -609,8 +691,16 @@ int t8152_hdmi_port_init(struct t8152_display *disp, struct device_node *np)
 	if (IS_ERR(hdmi->hpd))
 		return PTR_ERR(hdmi->hpd);
 	disp->hdmi_port = hdmi;
-	dev_info(disp->dev, "HDMI: port shared, taken without a USB-C display\n");
+	dev_info(disp->dev, "HDMI: port shared (DFP %u), taken without a USB-C display\n",
+		 hdmi->dfp);
 	return 0;
+}
+
+static void hdmi_reset_state(struct t8152_hdmi *hdmi)
+{
+	hdmi->active = false;
+	if (hdmi->atc_port)
+		t8152_atc_port_reset(hdmi->atc_port);
 }
 
 /*
@@ -622,12 +712,11 @@ int t8152_hdmi_port_init(struct t8152_display *disp, struct device_node *np)
 void t8152_hdmi_port_reset(struct t8152_display *disp)
 {
 	if (disp->hdmi_port)
-		disp->hdmi_port->active = false;
-	if (disp->hdmi && disp->phy == &hdmi_port_ops && disp->phy_priv) {
-		struct t8152_hdmi *hdmi = disp->phy_priv;
-
-		hdmi->active = false;
-	}
+		hdmi_reset_state(disp->hdmi_port);
+	if (disp->hdmi &&
+	    (disp->phy == &hdmi_port_ops || disp->phy == &hdmi_atc_port_ops) &&
+	    disp->phy_priv)
+		hdmi_reset_state(disp->phy_priv);
 }
 
 /* The HPD line of the HDMI port this DCP has or may take, or NULL. */
@@ -671,10 +760,10 @@ int t8152_hdmi_port_poll(struct t8152_display *disp)
 	disp->usbc_phy = disp->phy;
 	disp->usbc_phy_priv = disp->phy_priv;
 	disp->usbc_output = disp->dcp_output;
-	disp->phy = &hdmi_port_ops;
+	disp->phy = hdmi->atc_port ? &hdmi_atc_port_ops : &hdmi_port_ops;
 	disp->phy_priv = hdmi;
-	/* display crossbar DFP endpoint lpdptx */
-	disp->dcp_output = 4;
+	/* display crossbar DFP endpoint (lpdptx = 4, or the ATC instance) */
+	disp->dcp_output = hdmi->atc_port ? hdmi->dfp : 4;
 	disp->hpd_gpio = hdmi->hpd;
 	disp->on_hdmi = true;
 	dev_info(disp->dev, "HDMI: sink plugged, taking the HDMI port\n");
@@ -726,11 +815,16 @@ static bool hdmi_power_active(struct device_node *np, const char *name)
  */
 int t8152_hdmi_source(struct device_node *np)
 {
-	int core = of_property_match_string(np, "reg-names", "phy-core");
-	int apb = of_property_match_string(np, "reg-names", "phy-apb");
+	struct device_node *atc_np __free(device_node) = hdmi_atc_child(np);
+	int core, apb;
 	void __iomem *core_regs, *apb_regs;
 	int ret = -ENODEV;
 
+	if (atc_np)
+		return t8152_atc_port_boot_source(atc_np);
+
+	core = of_property_match_string(np, "reg-names", "phy-core");
+	apb = of_property_match_string(np, "reg-names", "phy-apb");
 	/* The PHY aperture aborts while gated, including on a USB-C-only boot. */
 	if (core < 0 || apb < 0 || !hdmi_power_active(np, "phy-ps"))
 		return -ENODEV;
@@ -752,11 +846,38 @@ int t8152_hdmi_source(struct device_node *np)
 /* The PHY, its AUX controller and its HPD line come from np. */
 int t8152_hdmi_init(struct t8152_display *disp, struct device_node *np)
 {
+	struct device_node *atc_np __free(device_node) = hdmi_atc_child(np);
 	struct t8152_hdmi *hdmi;
 
 	hdmi = devm_kzalloc(disp->dev, sizeof(*hdmi), GFP_KERNEL);
 	if (!hdmi)
 		return -ENOMEM;
+	if (atc_np) {
+		hdmi->atc_port = t8152_atc_hdmi_init(disp, np, atc_np, true);
+		if (IS_ERR(hdmi->atc_port))
+			return PTR_ERR(hdmi->atc_port);
+		hdmi->dfp = t8152_atc_port_dfp(hdmi->atc_port);
+		if (of_property_present(np, "apple,pcon-power")) {
+			hdmi->pcon = of_get_property(np, "apple,pcon-power",
+						     &hdmi->pcon_len);
+			hdmi->pcon_len /= sizeof(__be32);
+			hdmi->smc_np = of_parse_phandle(np, "apple,smc", 0);
+			if (hdmi->pcon && hdmi->smc_np) {
+				int ret = devm_add_action_or_reset(disp->dev,
+								   hdmi_put_smc,
+								   hdmi->smc_np);
+				if (ret)
+					return ret;
+			} else {
+				of_node_put(hdmi->smc_np);
+				hdmi->smc_np = NULL;
+			}
+		}
+		disp->phy = &hdmi_atc_port_ops;
+		disp->phy_priv = hdmi;
+		disp->dcp_output = hdmi->dfp;
+		return 0;
+	}
 	hdmi->core = hdmi_map(disp->dev, np, "phy-core");
 	if (IS_ERR(hdmi->core))
 		return PTR_ERR(hdmi->core);
@@ -798,6 +919,7 @@ int t8152_hdmi_init(struct t8152_display *disp, struct device_node *np)
 	}
 	disp->phy_priv = hdmi;
 	/* display crossbar DFP endpoint lpdptx */
+	hdmi->dfp = 4;
 	disp->dcp_output = 4;
 	return 0;
 }
@@ -1114,11 +1236,88 @@ static void t8152_hdmi_inherited_reset_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, hdmi->active);
 }
 
+static void t8152_hdmi_atc_port_claim_test(struct kunit *test)
+{
+	struct t8152_hdmi_test_ctx *ctx = t8152_hdmi_test_init(test);
+	struct device_driver *drv = kunit_driver_create(test, "t8152-hdmi-atc");
+	struct device *dev0, *dev1;
+	struct t8152_display *disp0, *disp1;
+	struct t8152_hdmi *hdmi0, *hdmi1;
+	struct t8152_atc_port *fake_atc = (struct t8152_atc_port *)0x10;
+	const struct t8152_phy_ops *usbc_ops = &hdmi_ops;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drv);
+	disp0 = kunit_kzalloc(test, sizeof(*disp0), GFP_KERNEL);
+	disp1 = kunit_kzalloc(test, sizeof(*disp1), GFP_KERNEL);
+	hdmi0 = kunit_kzalloc(test, sizeof(*hdmi0), GFP_KERNEL);
+	hdmi1 = kunit_kzalloc(test, sizeof(*hdmi1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, disp0);
+	KUNIT_ASSERT_NOT_NULL(test, disp1);
+	KUNIT_ASSERT_NOT_NULL(test, hdmi0);
+	KUNIT_ASSERT_NOT_NULL(test, hdmi1);
+
+	dev0 = kunit_device_register_with_driver(test, "t8152-hdmi-atc0", drv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev0);
+	dev1 = kunit_device_register_with_driver(test, "t8152-hdmi-atc1", drv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev1);
+
+	disp0->dev = dev0;
+	disp0->phy = usbc_ops;
+	disp0->dcp_output = 0;
+	disp0->hdmi_port = hdmi0;
+	hdmi0->dev = dev0;
+	hdmi0->port = &ctx->port;
+	hdmi0->atc_port = fake_atc;
+	hdmi0->dfp = 2;
+
+	disp1->dev = dev1;
+	disp1->phy = usbc_ops;
+	disp1->dcp_output = 3;
+	disp1->hdmi_port = hdmi1;
+	hdmi1->dev = dev1;
+	hdmi1->port = &ctx->port;
+	hdmi1->atc_port = fake_atc;
+	hdmi1->dfp = 2;
+
+	hdmi0->hpd = hdmi_port_get(disp0, hdmi0, NULL);
+	KUNIT_ASSERT_PTR_EQ(test, hdmi0->hpd, ctx->fake_hpd);
+	hdmi1->hpd = hdmi_port_get(disp1, hdmi1, NULL);
+	KUNIT_ASSERT_PTR_EQ(test, hdmi1->hpd, ctx->fake_hpd);
+
+	/* Plug claims ATC-backed HDMI with its DFP endpoint (2) and ATC ops. */
+	ctx->hpd_level = 1;
+	KUNIT_EXPECT_EQ(test, t8152_hdmi_port_poll(disp0), 1);
+	KUNIT_EXPECT_TRUE(test, disp0->on_hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, disp0->phy, &hdmi_atc_port_ops);
+	KUNIT_EXPECT_EQ(test, disp0->dcp_output, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->port.owner, dev0);
+
+	/* Unplug restores USB-C PHY/DFP and releases ownership for disp1. */
+	ctx->hpd_level = 0;
+	KUNIT_EXPECT_EQ(test, t8152_hdmi_port_poll(disp0), 0);
+	KUNIT_EXPECT_FALSE(test, disp0->on_hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, disp0->phy, usbc_ops);
+	KUNIT_EXPECT_EQ(test, disp0->dcp_output, 0U);
+	KUNIT_EXPECT_NULL(test, ctx->port.owner);
+
+	/* Next plug can be taken by the second DCP on the same ATC DFP. */
+	ctx->hpd_level = 1;
+	KUNIT_EXPECT_EQ(test, t8152_hdmi_port_poll(disp1), 1);
+	KUNIT_EXPECT_TRUE(test, disp1->on_hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, disp1->phy, &hdmi_atc_port_ops);
+	KUNIT_EXPECT_EQ(test, disp1->dcp_output, 2U);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->port.owner, dev1);
+
+	kunit_device_unregister(test, dev1);
+	kunit_device_unregister(test, dev0);
+}
+
 static struct kunit_case t8152_hdmi_test_cases[] = {
 	KUNIT_CASE(t8152_hdmi_owner_unbind_releases_port_test),
 	KUNIT_CASE(t8152_hdmi_non_owner_unbind_keeps_owner_test),
 	KUNIT_CASE(t8152_hdmi_lane_count_bounds_test),
 	KUNIT_CASE(t8152_hdmi_inherited_reset_test),
+	KUNIT_CASE(t8152_hdmi_atc_port_claim_test),
 	{}
 };
 
