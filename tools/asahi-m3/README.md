@@ -5,7 +5,7 @@ These readers come from Eryk Wieliczko's `eryk_m3_gpu` branch at
 `retirement_progress.py` includes the continuous log-draining change from
 `45ac5bdec217e1da9df6c48de685fc2c66cb7bc8`.
 
-The curated kernel exposes `/sys/kernel/debug/asahi-m3/progress` with the
+The curated kernel exposes `/sys/kernel/debug/aurora-m3/progress` with the
 runtime generation, verified completed-batch count, last completion timestamp
 (CLOCK_MONOTONIC), and health state. Reading it does not touch GPU registers.
 This is a diagnostic interface, not a stable graphics userspace ABI.
