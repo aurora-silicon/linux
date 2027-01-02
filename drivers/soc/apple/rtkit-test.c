@@ -3526,6 +3526,8 @@ static void rtk_test_mbox_started(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtk_test_free_recv_irq, ctx), 0);
 	mbox->dev = ctx->rtk->dev;
 	pm_runtime_get_noresume(mbox->dev);
+	spin_lock_init(&mbox->tx_lock);
+	init_completion(&mbox->tx_empty);
 	mbox->active = true;
 	mbox->rx = apple_rtkit_rx;
 }

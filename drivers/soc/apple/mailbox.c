@@ -2001,16 +2001,6 @@ static int apple_mbox_probe(struct platform_device *pdev)
 	return apple_mbox_register_provider(priv);
 }
 
-static void apple_mbox_remove(struct platform_device *pdev)
-{
-	struct apple_mbox *mbox = platform_get_drvdata(pdev);
-
-	/* Block new phandle lookups before quiescing the provider. */
-	apple_mbox_unregister_provider(apple_mbox_to_priv(mbox));
-	platform_set_drvdata(pdev, NULL);
-	apple_mbox_quiesce(mbox);
-}
-
 static const struct apple_mbox_hw apple_mbox_t8015_hw = {
 	.control_full = APPLE_ASC_MBOX_CONTROL_FULL,
 	.control_empty = APPLE_ASC_MBOX_CONTROL_EMPTY,
@@ -2317,6 +2307,12 @@ static const struct dev_pm_ops apple_mbox_pm_ops = {
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_mbox_suspend_noirq, apple_mbox_resume_noirq)
 };
 
+/*
+ * On-SoC Apple mailboxes are permanent infrastructure providers; keeping the
+ * driver non-removable (suppress_bind_attrs, no .remove, no module_exit)
+ * prevents runtime supplier unbind from racing concurrent consumer
+ * apple_mbox_get_from_pdev() lookups during DL_DEV_UNBINDING.
+ */
 static struct platform_driver apple_mbox_driver = {
 	.driver = {
 		.name = "apple-mailbox",
@@ -2325,7 +2321,6 @@ static struct platform_driver apple_mbox_driver = {
 		.suppress_bind_attrs = true,
 	},
 	.probe = apple_mbox_probe,
-	.remove = apple_mbox_remove,
 };
 
 static int __init apple_mbox_driver_init(void)
@@ -2333,12 +2328,6 @@ static int __init apple_mbox_driver_init(void)
 	return platform_driver_register(&apple_mbox_driver);
 }
 fs_initcall(apple_mbox_driver_init);
-
-static void __exit apple_mbox_driver_exit(void)
-{
-	platform_driver_unregister(&apple_mbox_driver);
-}
-module_exit(apple_mbox_driver_exit);
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("Sven Peter <sven@svenpeter.dev>");

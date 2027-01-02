@@ -565,6 +565,7 @@ static void apple_mbox_devlink_supplier_state_test(struct kunit *test)
 	struct apple_mbox *got;
 
 	KUNIT_EXPECT_TRUE(test, apple_mbox_driver.driver.suppress_bind_attrs);
+	KUNIT_EXPECT_NULL(test, apple_mbox_driver.remove);
 
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
