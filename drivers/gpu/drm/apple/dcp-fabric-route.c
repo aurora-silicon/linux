@@ -1321,10 +1321,17 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 	 * and route teardown for DCP_TYPEC_OFF_UNPLUG_MS so a standby bounce
 	 * does not disconnect and immediately reconnect DPTX while the CRTC
 	 * stays off.
+	 *
+	 * Not for a display that DRM already shows as disconnected: the
+	 * firmware dropped it with HPD still high, and the CRTC went off
+	 * because of that. Nothing else connects it again, so its HPD pulse
+	 * has to unplug and connect it, however short.
 	 */
 	if (is_dp && port->owner && !port->owner->tunnel &&
 	    READ_ONCE(port->owner->dcp->typec_crtc_off) &&
-	    READ_ONCE(port->owner->dcp->typec_cable_connected)) {
+	    READ_ONCE(port->owner->dcp->typec_cable_connected) &&
+	    (!port->owner->dcp->typec_connector ||
+	     READ_ONCE(port->owner->dcp->typec_connector->connected))) {
 		if (!hpd) {
 			port->dp_wanted = true;
 			port->dp_hpd = false;
