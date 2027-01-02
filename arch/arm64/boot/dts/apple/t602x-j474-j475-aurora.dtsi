@@ -296,3 +296,12 @@
 	reset-gpios = <&pinctrl_nub 8 GPIO_ACTIVE_HIGH>;
 	interrupts-extended = <&pinctrl_ap 59 IRQ_TYPE_LEVEL_LOW>;
 };
+
+#include "t602x-atcrt.dtsi"
+
+&i2c6 {
+	retimer@1b {
+		compatible = "apple,t6020-atcrt", "apple,atcrt";
+		reg = <0x1b>;
+	};
+};

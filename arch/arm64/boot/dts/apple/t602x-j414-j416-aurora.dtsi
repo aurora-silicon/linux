@@ -559,3 +559,6 @@
 				  "trackpadkeyboard", "charger", "acattach", "acdetach",
 				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
 };
+
+#include "t602x-atcrt.dtsi"
+#include "t602x-pcon0.dtsi"
