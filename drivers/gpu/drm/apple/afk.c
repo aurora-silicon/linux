@@ -997,11 +997,9 @@ int afk_receive_message(struct apple_dcp_afkep *ep, u64 message)
 }
 EXPORT_SYMBOL_IF_KUNIT(afk_receive_message);
 
-/* Called after RX and the ordered endpoint worker have been joined. */
-bool afk_host_idle(struct apple_dcp_afkep *ep)
+static bool afk_rings_idle(struct apple_dcp_afkep *ep)
 {
 	unsigned long flags;
-	unsigned int i;
 	bool idle = true;
 
 	spin_lock_irqsave(&ep->lock, flags);
@@ -1010,6 +1008,16 @@ bool afk_host_idle(struct apple_dcp_afkep *ep)
 	if (ep->txbfr.ready)
 		idle &= READ_ONCE(*ep->txbfr.rptr) == READ_ONCE(*ep->txbfr.wptr);
 	spin_unlock_irqrestore(&ep->lock, flags);
+	return idle;
+}
+
+/* Called after RX and the ordered endpoint worker have been joined. */
+bool afk_host_idle(struct apple_dcp_afkep *ep)
+{
+	unsigned long flags;
+	unsigned int i;
+	bool idle = afk_rings_idle(ep);
+
 	for (i = 0; i < AFK_MAX_CHANNEL && idle; i++) {
 		struct apple_epic_service *service = &ep->services[i];
 
@@ -1017,6 +1025,19 @@ bool afk_host_idle(struct apple_dcp_afkep *ep)
 		idle = bitmap_empty(service->cmd_map, MAX_PENDING_CMDS);
 		spin_unlock_irqrestore(&service->lock, flags);
 	}
+	return idle;
+}
+
+/* Called as afk_host_idle(). @lost counts the commands that no longer hold the sleep. */
+bool afk_host_sleep_idle(struct apple_dcp_afkep *ep, unsigned int *lost)
+{
+	ktime_t now = ktime_get();
+	unsigned int i;
+	bool idle = afk_rings_idle(ep);
+
+	*lost = 0;
+	for (i = 0; i < AFK_MAX_CHANNEL && idle; i++)
+		idle = afk_service_sleep_idle(&ep->services[i], now, lost);
 	return idle;
 }
 
