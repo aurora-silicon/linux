@@ -46,9 +46,18 @@ mkdir -p "$O" "$D"
 rm -f "$O/.config"
 
 echo "::group::config"
-mk aurora_dist_defconfig asahi.config aurora-dist.config
-python3 "$S/.github/kernel-dist/check-config.py" "$O/.config" \
-	"$S/arch/arm64/configs/asahi.config" "$S/arch/arm64/configs/aurora-dist.config"
+# Older release trees may have their own driver list or predate it.
+configs="$S/arch/arm64/configs"
+fragments=(asahi.config aurora-dist.config)
+if [[ -f "$configs/aurora-hotplug.config" ]]; then
+	fragments+=(aurora-hotplug.config)
+fi
+mk aurora_dist_defconfig "${fragments[@]}"
+python3 "$S/.github/kernel-dist/check-config.py" "$O/.config" "${fragments[@]/#/$configs/}"
+if [[ -f "$configs/aurora-hotplug.config" ]]; then
+	python3 "$S/scripts/ci/check-hotplug-config.py" \
+		"$configs/aurora-hotplug.config" "$O/.config"
+fi
 echo "::endgroup::"
 
 # The private signing key exists only while this script runs.
