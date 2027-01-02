@@ -1900,6 +1900,7 @@ ASAHI_TESTS = {
                     out('--output') + ['--dtc', '{dtc}']),
     't6000-j316s-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-sleep-status', 'drop-pinctrl-skip', 'drop-hpm-ssps',
+                                   'drop-usbc-wake', 'add-magsafe-wake',
                                    'drop-edac-wake-latched', 'drop-edac-event-logs'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8112-j473-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
