@@ -2469,10 +2469,36 @@ static int apple_dart_isp_host_reset(struct apple_dart *dart)
 	return 0;
 }
 
+static int apple_dart_own_tunables_power_verify(struct apple_dart *dart)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_dart_own_tunables_power_verify, dart);
+	if (!dart->dev)
+		return -EINVAL;
+	return apple_pmgr_ps_verify_state(dart->dev, true);
+}
+
+static int apple_dart_check_tunables_power(struct apple_dart *dart)
+{
+	int ret = apple_dart_own_tunables_power_verify(dart);
+
+	/* Unmanaged, externally clocked or firmware-owned domain. */
+	if (ret == -EINVAL || ret == -EOPNOTSUPP || ret == -EPERM)
+		return 0;
+	return ret;
+}
+
 static int apple_dart_hw_reset(struct apple_dart *dart)
 {
 	struct apple_dart_stream_map stream_map;
 	int i;
+
+	/* Skipping the tunables alone would still access an unpowered DART. */
+	if (dart->tunables && (dart->cold_gen3 || !dart->tunneled)) {
+		int ret = apple_dart_check_tunables_power(dart);
+
+		if (ret)
+			return ret;
+	}
 
 	if (dart->cold_gen3) {
 		stream_map.dart = dart;

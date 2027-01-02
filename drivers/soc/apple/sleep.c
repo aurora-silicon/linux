@@ -9179,15 +9179,22 @@ static int apple_sleep_ave_complex_on(struct apple_sleep *s)
 	ret = readl_poll_timeout_atomic(s->cluster + CLUSTER_AVE, val, !(val & CLUSTER_PENDING),
 					1, CLUSTER_TIMEOUT_US);
 	if (ret) {
-		dev_err(s->dev, "AVE complex still busy: %#x\n", val);
+		if (s->dev)
+			dev_err(s->dev, "AVE complex still busy: %#x\n", val);
+		else
+			pr_err("apple-sleep: AVE complex still busy: %#x\n", val);
 		return ret;
 	}
 
 	writel(CLUSTER_ON, s->cluster + CLUSTER_AVE);
 	ret = readl_poll_timeout_atomic(s->cluster + CLUSTER_AVE, val, val & CLUSTER_UP_DONE, 1,
 					CLUSTER_TIMEOUT_US);
-	if (ret)
-		dev_err(s->dev, "AVE complex didn't come on: %#x\n", val);
+	if (ret) {
+		if (s->dev)
+			dev_err(s->dev, "AVE complex didn't come on: %#x\n", val);
+		else
+			pr_err("apple-sleep: AVE complex didn't come on: %#x\n", val);
+	}
 
 	return ret;
 }
@@ -9362,20 +9369,74 @@ static bool apple_sleep_ave_boot_cycle_needed(const struct apple_sleep *s)
 	return true;
 }
 
+static bool apple_sleep_ave_has_enabled_domain(const struct apple_sleep_soc *soc,
+					       phys_addr_t pmgr_start)
+{
+	struct device_node *pmgr, *np;
+	struct resource res;
+	bool found = false;
+	unsigned int i;
+	u32 val;
+
+	for_each_compatible_node(pmgr, NULL, "apple,t8103-pmgr") {
+		if (of_address_to_resource(pmgr, 0, &res) || res.start != pmgr_start)
+			continue;
+		for_each_available_child_of_node(pmgr, np) {
+			if (of_property_read_u32(np, "reg", &val))
+				continue;
+			for (i = 0; i < soc->nave_domains; i++) {
+				if (val == soc->ave_domains[i]) {
+					found = true;
+					of_node_put(np);
+					goto out;
+				}
+			}
+		}
+out:
+		of_node_put(pmgr);
+		return found;
+	}
+
+	return false;
+}
+
 /* Return 1 after a complete cycle, 0 if skipped, or a negative error. */
 static int apple_sleep_ave_boot_cycle(struct apple_sleep *s)
 {
 	u32 val;
 	int ret;
 
-	if (!apple_sleep_ave_boot_cycle_needed(s))
+	if (!apple_sleep_ave_boot_cycle_needed(s)) {
+		if (s->soc->has_ave && s->cluster && s->ps &&
+		    (readl(s->cluster + CLUSTER_AVE) & (CLUSTER_ON | CLUSTER_PENDING)) ==
+		    CLUSTER_ON) {
+			unsigned int i;
+
+			for (i = 0; i < s->soc->nave_domains; i++) {
+				u32 ps = readl(s->ps + s->soc->ave_domains[i]);
+
+				if (!(ps & (PS_BUSY | PS_ACTUAL)))
+					continue;
+				if (s->dev)
+					dev_warn(s->dev,
+						 "AVE boot cycle skipped: encoder domain %#x already active (%#x)\n",
+						 s->soc->ave_domains[i], ps);
+				else
+					pr_warn("apple-sleep: AVE boot cycle skipped: encoder domain %#x already active (%#x)\n",
+						s->soc->ave_domains[i], ps);
+			}
+		}
 		return 0;
+	}
 
 	writel(CLUSTER_UP_DONE, s->cluster + CLUSTER_AVE);
 	ret = readl_poll_timeout_atomic(s->cluster + CLUSTER_AVE, val, !val, 1,
 					CLUSTER_TIMEOUT_US);
 	if (ret) {
-		dev_warn(s->dev, "AVE complex didn't go off at boot: %#x\n", val);
+		if (s->dev)
+			dev_warn(s->dev, "AVE complex didn't go off at boot: %#x\n", val);
+		else
+			pr_warn("apple-sleep: AVE complex didn't go off at boot: %#x\n", val);
 		return ret;
 	}
 
@@ -18636,6 +18697,7 @@ static const struct apple_sleep_gate_coproc t8140_gate_coprocs[] = {
 static const struct apple_sleep_word t8140_gate_off[] = {
 	{ "ane_sys", 0x290 }, { "isp_sys", 0x268 }, { "prores", 0x250 },
 	{ "avd_sys", 0x270 }, { "jpg", 0x230 }, { "venc0_sys", 0x240 },
+	{ "venc1_sys", 0x248 },
 };
 
 /* VENC0_SYS, VENC1_SYS */
@@ -20575,6 +20637,66 @@ static struct platform_driver apple_sleep_driver = {
 	},
 	.probe = apple_sleep_probe,
 };
+
+/*
+ * Cycle the inherited boot AVE complex before apple_pmgr_ps_driver_init()
+ * (subsys_initcall_sync) can power an encoder SYS domain on under the
+ * uncycled boot state, regardless of PMGR node ordering in the DT.
+ */
+static int __init apple_sleep_ave_boot_cycle_init(void)
+{
+	const struct of_device_id *match;
+	struct device_node *np;
+
+	if (!is_kernel_in_hyp_mode() || apple_sleep_ave_boot_cycled)
+		return 0;
+
+	for_each_matching_node_and_match(np, apple_sleep_of_match, &match) {
+		const struct apple_sleep_soc *soc = match->data;
+		struct platform_device *pdev;
+		struct apple_sleep *s;
+		struct resource ps_res;
+		int cluster_idx, ps_idx, ret;
+
+		if (!of_device_is_available(np) || !soc || !soc->has_ave)
+			continue;
+
+		cluster_idx = of_property_match_string(np, "reg-names", "cluster");
+		ps_idx = of_property_match_string(np, "reg-names", "ps");
+		if (cluster_idx < 0 || ps_idx < 0 ||
+		    of_address_to_resource(np, ps_idx, &ps_res))
+			continue;
+
+		if (!apple_sleep_ave_has_enabled_domain(soc, ps_res.start))
+			continue;
+
+		s = kzalloc_obj(*s);
+		if (!s) {
+			of_node_put(np);
+			return -ENOMEM;
+		}
+		pdev = of_find_device_by_node(np);
+		s->dev = pdev ? &pdev->dev : NULL;
+		s->soc = soc;
+		s->cluster = of_iomap(np, cluster_idx);
+		s->ps = of_iomap(np, ps_idx);
+		if (s->cluster && s->ps) {
+			ret = apple_sleep_ave_boot_cycle(s);
+			if (ret > 0)
+				apple_sleep_ave_boot_cycled = true;
+		}
+		if (s->ps)
+			iounmap(s->ps);
+		if (s->cluster)
+			iounmap(s->cluster);
+		if (pdev)
+			put_device(&pdev->dev);
+		kfree(s);
+	}
+
+	return 0;
+}
+subsys_initcall(apple_sleep_ave_boot_cycle_init);
 
 static int __init apple_sleep_driver_init(void)
 {
