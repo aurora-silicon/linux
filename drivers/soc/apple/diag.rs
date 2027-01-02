@@ -86,6 +86,10 @@ pub(crate) enum Keybag {
     Present = 1,
     Missing = 2,
     Failed = 3,
+    /// Touch ID activation did not load it, but nothing says it is broken
+    /// (no usable reply, or a record the probe did not see): the load logged
+    /// what to do, and a reset still needs `--force`.
+    Unloaded = 4,
 }
 
 /// Where the OS identity the driver answers xART's GET_OS_UUID with came from,

@@ -432,7 +432,9 @@ impl SepData {
         // them is using.
         let _bag = self.key_bag_lock.lock();
         self.with_identity_keybag(|stored| {
-            let (handle, _uuid) = self.sks_recover(stored).ok_or(EIO)?;
+            let (handle, _uuid) = self
+                .sks_recover(stored, c"the machine ref-key")
+                .ok_or(EIO)?;
             self.sks_machine_refkey(handle, stored.secret());
             let _ = self.sks_send(self.sks_req_unload_keybag(handle));
             Ok(())
@@ -490,7 +492,9 @@ impl SepData {
         // See `ensure_machine_refkey`.
         let _bag = self.key_bag_lock.lock();
         self.with_identity_keybag(|stored| {
-            let (handle, _uuid) = self.sks_recover(stored).ok_or(EIO)?;
+            let (handle, _uuid) = self
+                .sks_recover(stored, c"a trusted-key unseal")
+                .ok_or(EIO)?;
             // The first unlock under a changed boot policy rewrites one session
             // record; see crate::xart_guard.
             let unlock = || {
@@ -593,7 +597,9 @@ impl SepData {
         let keybag::State::Present(stored) = keybag::read(keybag::Slot::Identity)? else {
             return Err(ENODEV);
         };
-        let (handle, _uuid) = self.sks_recover(&stored).ok_or(EIO)?;
+        let (handle, _uuid) = self
+            .sks_recover(&stored, c"an attestation signature")
+            .ok_or(EIO)?;
         crate::xart_guard::policy_window(|| {
             if let Some(healthy) = self.sks_health_check(c"ref-key attest") {
                 let _ = self.sks_send(self.sks_req_change_lock_state(
@@ -622,7 +628,9 @@ impl SepData {
         let keybag::State::Present(stored) = keybag::read(keybag::Slot::Identity)? else {
             return Err(ENODEV);
         };
-        let (handle, _uuid) = self.sks_recover(&stored).ok_or(EIO)?;
+        let (handle, _uuid) = self
+            .sks_recover(&stored, c"a /dev/sep-key request")
+            .ok_or(EIO)?;
         let unlocked = crate::xart_guard::policy_window(|| {
             if self.profile.key_store == profile::KeyStore::Variant5 {
                 if let Some(healthy) = self.sks_health_check(c"sep-key unlock") {
@@ -841,11 +849,9 @@ impl SepData {
         self.wait_for_trusted_ready()?;
         let _bag = self.key_bag_lock.lock();
         self.with_identity_keybag(|stored| {
-            let Some((handle, _)) = self.sks_recover(stored) else {
-                dev_warn_ratelimited!(
-                    self.dev,
-                    "sks: machine attest could not recover identity keybag\n"
-                );
+            // sks_recover has logged the failure and its advice.
+            let Some((handle, _)) = self.sks_recover(stored, c"a cached machine attestation")
+            else {
                 return Err(EIO);
             };
             let unlock = || match self.profile.key_store {

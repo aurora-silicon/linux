@@ -88,11 +88,13 @@ void *sep_store_open(const char *path);
 void *sep_store_open_host(const char *path, bool *created);
 void *sep_store_open_trunc(const char *path);
 void *sep_store_open_writable_existing(const char *path);
+void *sep_store_open_rw_existing(const char *path);
 void *sep_store_open_ro(const char *path);
 void *sep_store_open_block(const char *path, int writable);
 void *sep_store_open_internal_block(const char *label, int writable);
 void sep_store_close(void *handle);
 long long sep_store_size(void *handle);
+bool sep_store_on_initramfs(void *handle);
 long sep_store_read(void *handle, long long off, void *buf, size_t len);
 long sep_store_write(void *handle, long long off, const void *buf,
 			    size_t len);
@@ -205,6 +207,7 @@ int sep_sensor_irq_wait(unsigned int timeout_ms);
 #define SEP_DIAG_KEYBAG_PRESENT		1
 #define SEP_DIAG_KEYBAG_MISSING		2
 #define SEP_DIAG_KEYBAG_FAILED		3
+#define SEP_DIAG_KEYBAG_UNLOADED	4
 
 /* Mirrored by registration.rs (AttachState). */
 #define SEP_DIAG_SENSOR_ATTACH_UNKNOWN	0

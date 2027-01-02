@@ -19,6 +19,7 @@
 #include <linux/fs_struct.h>
 #include <linux/platform_device.h>
 #include <linux/sched.h>
+#include <linux/string.h>
 #include <linux/types.h>
 
 #include "shim.h"
@@ -80,12 +81,23 @@ void *sep_store_open_trunc(const char *path)
 	return open_as_kernel(path, O_RDWR | O_CREAT | O_TRUNC | O_LARGEFILE, 0600);
 }
 
-/* Admission check only: never create or truncate an existing record. */
+/*
+ * Opens an existing file for writing in place, returning an error pointer on
+ * failure: never creates or truncates a record.
+ */
 void *sep_store_open_writable_existing(const char *path)
 {
-	struct file *f = open_as_kernel(path, O_WRONLY | O_LARGEFILE, 0);
+	return open_as_kernel(path, O_WRONLY | O_LARGEFILE, 0);
+}
 
-	return IS_ERR(f) ? NULL : f;
+/*
+ * Opens an existing record to read, check and then write in place on one
+ * handle, returning an error pointer on failure: never creates, truncates or
+ * follows a symlink to a record.
+ */
+void *sep_store_open_rw_existing(const char *path)
+{
+	return open_as_kernel(path, O_RDWR | O_LARGEFILE | O_NOFOLLOW, 0);
 }
 
 /*
@@ -226,6 +238,21 @@ void sep_store_close(void *handle)
 {
 	if (handle)
 		filp_close((struct file *)handle, NULL);
+}
+
+/*
+ * Whether the file lives on the initramfs: rootfs, the mount the kernel puts
+ * over nullfs and unpacks the initramfs into (init_mount_tree(), with the
+ * file system type init/do_mounts.c names "rootfs"). Paths resolve from
+ * userspace init's root, so before switch_root a store path finds the
+ * initrd's file, and after it the real root's. rootfs_fs_type is not
+ * exported to modules, so its name is compared.
+ */
+bool sep_store_on_initramfs(void *handle)
+{
+	struct file *f = handle;
+
+	return !strcmp(file_inode(f)->i_sb->s_type->name, "rootfs");
 }
 
 long long sep_store_size(void *handle)

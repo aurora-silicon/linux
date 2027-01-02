@@ -23,7 +23,7 @@
 
 use crate::image;
 use crate::keybag::NoStoredKeyBag;
-use crate::profile::KeybagCreate;
+use crate::profile::{KeybagCreate, PlatformProfile};
 use crate::sks::{KeyBagHandle, SKS_CLIENT_ID, SKS_IDENTITY_UUID_LEN};
 use crate::SksOutcome;
 use kernel::prelude::*;
@@ -125,6 +125,16 @@ pub(crate) fn create(
     Some((&HOST_STORED, answer.out))
 }
 
+/// The key store to record with a bag that `profile` created: that profile's
+/// own, named by the first word of its CREATE_KEYBAG, whatever form the
+/// create that succeeded took. A 13.5 store whose enclave would not keep the
+/// bag creates it in the host-stored form (variant 5) and still loads it with
+/// the 13.5 protocol, so recording the answered form would move that bag to a
+/// variant-5 profile on T6020, or lock it out where there is none.
+pub(crate) fn recorded_key_store(profile: &PlatformProfile) -> u32 {
+    profile.keybag_create.variant
+}
+
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[::kernel::macros::kunit_tests(apple_sep_identity_create)]
 mod tests {
@@ -205,6 +215,27 @@ mod tests {
             assert!(!form.kept_by_enclave());
             assert!(enclave.sent == [Some(*first), Some(form), None]);
         }
+    }
+
+    /// A bag made by the fallback form records its profile's key store, and
+    /// that profile, and no other, still speaks to it.
+    #[test]
+    fn a_fallback_bag_records_the_profiles_key_store() {
+        for p in [&profile::T8103, &profile::T6000, &profile::T6020_SEPOS13] {
+            let mut enclave = Enclave::new(true);
+            let (form, status) = provision(&mut enclave, &p.keybag_create);
+            assert_eq!(status, 0);
+            assert!(form == HOST_STORED);
+            let recorded = recorded_key_store(p);
+            assert!(recorded != form.variant);
+            assert!(profile::speaks_key_store(p, Some(recorded)));
+            // Recording the answered form instead would lock the bag out.
+            assert!(!profile::speaks_key_store(p, Some(form.variant)));
+        }
+        // On T6020 the 13.5 bag stays on the 13.5 profile after an update.
+        let recorded = recorded_key_store(&profile::T6020_SEPOS13);
+        assert!(profile::for_key_store_variant(&profile::T6020, recorded)
+            .is_some_and(|p| p.name == profile::T6020_SEPOS13.name));
     }
 
     /// A refused host-stored create is the last one.

@@ -201,6 +201,8 @@ def status(live=True):
         r.add(PASS, "keybag", kb, "identity keybag present")
     elif kb == "missing":
         r.add(WARN, "keybag", kb, "no identity keybag: Touch ID is not provisioned on this install")
+    elif kb == "unloaded":
+        r.add(WARN, "keybag", kb, "the identity keybag did not load this boot, but nothing says it is broken: see the identity keybag advice in the kernel log")
     else:
         r.add(FAIL, "keybag", kb, "identity keybag failed or undecided")
 

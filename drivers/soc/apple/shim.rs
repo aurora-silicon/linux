@@ -10,11 +10,13 @@ extern "C" {
     fn sep_store_open_host(path: *const c_char, created: *mut bool) -> *mut c_void;
     fn sep_store_open_trunc(path: *const c_char) -> *mut c_void;
     fn sep_store_open_writable_existing(path: *const c_char) -> *mut c_void;
+    fn sep_store_open_rw_existing(path: *const c_char) -> *mut c_void;
     fn sep_store_open_ro(path: *const c_char) -> *mut c_void;
     fn sep_store_open_block(path: *const c_char, writable: c_int) -> *mut c_void;
     fn sep_store_open_internal_block(label: *const c_char, writable: c_int) -> *mut c_void;
     fn sep_store_close(handle: *mut c_void);
     fn sep_store_size(handle: *mut c_void) -> i64;
+    fn sep_store_on_initramfs(handle: *mut c_void) -> bool;
     fn sep_store_read(handle: *mut c_void, off: i64, buf: *mut c_void, len: usize) -> c_long;
     fn sep_store_write(handle: *mut c_void, off: i64, buf: *const c_void, len: usize) -> c_long;
     fn sep_store_sync(handle: *mut c_void) -> c_int;
@@ -80,11 +82,24 @@ impl StoreFile {
     }
 
     pub(crate) fn open_writable_existing(path: &CStr) -> Result<StoreFile> {
-        // SAFETY: `path` is NUL-terminated; this open cannot create or truncate.
-        let handle = unsafe { sep_store_open_writable_existing(path.as_char_ptr()) };
-        if handle.is_null() {
-            return Err(EROFS);
-        }
+        // SAFETY: `path` is NUL-terminated; this open cannot create or
+        // truncate. The shim returns a live file or an error pointer, as
+        // required by `from_err_ptr`.
+        let handle = unsafe {
+            kernel::error::from_err_ptr(sep_store_open_writable_existing(path.as_char_ptr()))?
+        };
+        Ok(StoreFile { handle })
+    }
+
+    /// Opens an existing file to read and write on one handle: never creates
+    /// or truncates it, and does not follow a symlink.
+    pub(crate) fn open_rw_existing(path: &CStr) -> Result<StoreFile> {
+        // SAFETY: `path` is NUL-terminated; this open cannot create or
+        // truncate. The shim returns a live file or an error pointer, as
+        // required by `from_err_ptr`.
+        let handle = unsafe {
+            kernel::error::from_err_ptr(sep_store_open_rw_existing(path.as_char_ptr()))?
+        };
         Ok(StoreFile { handle })
     }
 
@@ -115,6 +130,13 @@ impl StoreFile {
             return Err(ENODEV);
         }
         Ok(StoreFile { handle })
+    }
+
+    /// Whether the file is on the initramfs (an initrd's copy) rather than
+    /// the real root.
+    pub(crate) fn on_initramfs(&self) -> bool {
+        // SAFETY: `handle` is live per the type invariant.
+        unsafe { sep_store_on_initramfs(self.handle) }
     }
 
     pub(crate) fn size(&self) -> Result<u64> {

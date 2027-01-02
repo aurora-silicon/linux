@@ -83,7 +83,7 @@ class PolicyWindowTests(unittest.TestCase):
                         self.activate.index("sks_machine_refkey("))
 
     def test_touchid_designates_a_keybag_that_already_existed(self):
-        recovered = self.activate.index("sks_recover(&stored)")
+        recovered = self.activate.index("sks_recover_detailed(&stored)")
         self.assertLess(recovered, self.activate.index(DESIGNATE))
         self.assertNotIn("sks_provision_identity_keybag(", self.activate)
 
