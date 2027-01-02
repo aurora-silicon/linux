@@ -605,7 +605,12 @@ mod suite {
             }
         }
         /* M1 and M2 refuse `SPLIT_EMPTY_TILES`; M3 and later and A18 Pro take it on every firmware.
-         * `DRM_AURORA_FEAT_SPLIT_EMPTY_TILES` is reported exactly where it is taken. */
+         * `DRM_AURORA_FEAT_SPLIT_EMPTY_TILES` and `DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS` are
+         * reported exactly where it is taken. */
+        const SPLIT_TILES_FEAT: u64 =
+            uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SPLIT_EMPTY_TILES as u64;
+        const SPLIT_LAYERS_FEAT: u64 = uapi::DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS as u64;
+        eqs!(SPLIT_TILES_FEAT => 1u64 << 29, SPLIT_LAYERS_FEAT => 1u64 << 36);
         let refuse = [0x8103, 0x6000, 0x6001, 0x6002, 0x8112, 0x6020, 0x6021, 0x6022];
         let take = [
             0x8122, 0x6030, 0x6031, 0x6032, 0x6034, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050, 0x8142,
@@ -616,7 +621,12 @@ mod suite {
             checks!(takes != refuse.contains(&spec.chip_id));
             let lim = ring::RenderLimits::of(spec);
             eqs!(render(SPLIT, &lim) => if takes { Ok(()) } else { Err(EINVAL) },
-                lim.takes_split_empty_tiles() => takes);
+                lim.takes_split_empty_tiles() => takes,
+                file::split_empty_tiles_feat(&lim) => if takes {
+                    SPLIT_TILES_FEAT | SPLIT_LAYERS_FEAT
+                } else {
+                    0
+                });
         }
         /* M5 Ultra (J775D): firmware cross-queue waits and VISIBLE_COMPLETION are enabled,
          * while COMPUTE_PLACEMENT (COST_* hints and exact prior_compute > 1) stays off. */

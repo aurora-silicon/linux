@@ -1249,6 +1249,8 @@ mod suite {
         const EMPTY: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
         const SPLIT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
         const TILE_MODE_REG: u32 = 0x10039;
+        const LAYER_MODE_REG: u32 = 0x10169;
+        const LAYER_MODE_MASK_REG: u32 = 0x1c9e8;
         const VISIT: u64 = 1 << 16;
         const Z: u64 = 0x5a_ff00_0000;
         /* Mesa leaves it out if a multisampled render loads a colour. */
@@ -1307,11 +1309,37 @@ mod suite {
                     let mut modes = regs.iter().filter(|r| r.0 == TILE_MODE_REG).map(|r| r.1);
                     eqs!(modes.next() => Some(want), modes.next() => None);
                 }
-                /* The tiler's commands don't change with the new flag. */
-                match render_flags {
-                    0 => plain_ta = Some(ta),
-                    SPLIT => { checks!(plain_ta.take() == Some(ta)); }
-                    _ => (),
+                /* For single-layer passes the tiler's commands don't change; for multi-layer
+                 * passes either flag flips `layer_mode` (0x10169) from bit 12 to bit 13 while
+                 * leaving the masked copy (0x1c9e8) and everything else in TA unchanged. */
+                let ta_regs = desc_regs_at(&ta, 0x060, 0x768);
+                let want_layer_mode = (1u64 << 15)
+                    | u64::from(layers - 1)
+                    | if layers > 1 {
+                        (1 << 14) | if render_flags != 0 { 1 << 13 } else { 1 << 12 }
+                    } else {
+                        0
+                    };
+                eqs!(
+                    rt_reg(&ta_regs, LAYER_MODE_REG) => Some(want_layer_mode),
+                    rt_reg(&ta_regs, LAYER_MODE_MASK_REG) => Some(want_layer_mode & 0x47ff),
+                );
+                if render_flags == 0 {
+                    plain_ta = Some(ta);
+                } else {
+                    let base_ta = ok!(plain_ta.as_ref().ok_or(EINVAL));
+                    let reg = ok!(ta_regs.iter().position(|r| r.0 == LAYER_MODE_REG).ok_or(EINVAL));
+                    let mut want = KVec::new();
+                    if layers > 1 {
+                        ok!(want.push((0x060 + 12 * reg + 4 + 1, 0x30u8), GFP_KERNEL));
+                    }
+                    let mut diffs = KVec::new();
+                    for (at, (a, b)) in ta.iter().zip(base_ta.iter()).enumerate() {
+                        if a != b {
+                            ok!(diffs.push((at, a ^ b), GFP_KERNEL));
+                        }
+                    }
+                    checks!(diffs[..] == want[..]);
                 }
             }
         };

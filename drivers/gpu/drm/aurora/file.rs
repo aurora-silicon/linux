@@ -48,6 +48,18 @@ pub(crate) fn ordered_partial_renders_feat(spec: &ChipSpec) -> u64 {
     }
 }
 
+/// Return `DRM_AURORA_FEAT_SPLIT_EMPTY_TILES` and `DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS` when
+/// `render_limits` accepts `DRM_AURORA_RENDER_SPLIT_EMPTY_TILES`.
+#[inline]
+pub(crate) fn split_empty_tiles_feat(render_limits: &crate::ring::RenderLimits) -> u64 {
+    if render_limits.takes_split_empty_tiles() {
+        u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SPLIT_EMPTY_TILES)
+            | (uapi::DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS as u64)
+    } else {
+        0
+    }
+}
+
 /// Allocate a non-zero u32 ID from `counter`, skipping `0` on wrap-around.
 #[inline]
 pub(crate) fn alloc_nonzero_id(counter: &core::sync::atomic::AtomicU32) -> u32 {
@@ -1051,10 +1063,7 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
         }
-        if render_limits.takes_split_empty_tiles() {
-            args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SPLIT_EMPTY_TILES);
-        }
+        args.feat_compat |= split_empty_tiles_feat(&render_limits);
         /* Where kicks wait in firmware for other queues' compute, which then needs the flush. */
         if reg.spec.compute_visible_completion() {
             args.feat_compat |= u64::from(

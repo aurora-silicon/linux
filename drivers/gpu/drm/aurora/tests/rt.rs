@@ -678,12 +678,14 @@ mod suite {
 
     /// Which segments of a split pass visit tiles without geometry on M3 and M4, for each
     /// combination of the two empty-tile flags. Nothing else in the fragment work changes with
-    /// them, and `SPLIT_EMPTY_TILES` doesn't change the tiler's work.
+    /// them, and in the tiler's work `SPLIT_EMPTY_TILES` changes only `layer_mode` bit 12 to
+    /// bit 13 for multi-layer passes (`layers > 1`).
     #[test]
     fn test_classic_render_segment_empty_tiles() {
         const EMPTY: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
         const SPLIT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
         const TILE_MODE_REG: u32 = 0x10039;
+        const LAYER_MODE_REG: u32 = 0x10169;
         let (r, p) = (cmd::ClassicRenderRefs::default(), cmd::ClassicPassRefs::default());
         let none = rt::StageRay::default();
         let check = |g15s: bool, layers: u16, samples: u16| {
@@ -743,11 +745,30 @@ mod suite {
                 cmd::encode_classic_ta_v26(
                     &mut ta_w, &mut ta_q, g15s, &r, &p, &pkt, &geo, None, 5, 0x100, &none,
                 );
-                if flags & SPLIT == 0 {
+                let ta_v = desc_regs_at(&ta_w, 0x40, 0x748);
+                let want_layer_mode = if layers == 1 {
+                    0x8000
+                } else {
+                    0xc000 | (if first { 0x2000 } else { 0x1000 }) | u64::from(layers - 1)
+                };
+                eqs!(rt_reg(&ta_v, LAYER_MODE_REG) => Some(want_layer_mode));
+                if flags == 0 {
                     plain_ta_w.copy_from_slice(&ta_w);
                     plain_ta_q.copy_from_slice(&ta_q);
                 } else {
-                    checks!(ta_w[..] == plain_ta_w[..], ta_q[..] == plain_ta_q[..]);
+                    let ta_reg = ok!(ta_v.iter().position(|x| x.0 == LAYER_MODE_REG).ok_or(EINVAL));
+                    let mut ta_want = KVec::new();
+                    if layers > 1 {
+                        // Bit 12 (0x1000) -> bit 13 (0x2000) flips byte 1 by 0x30.
+                        ok!(ta_want.push((0x40 + 12 * ta_reg + 4 + 1, 0x30u8), GFP_KERNEL));
+                    }
+                    let mut ta_diffs = KVec::new();
+                    for (at, (a, b)) in ta_w.iter().zip(plain_ta_w.iter()).enumerate() {
+                        if a != b {
+                            ok!(ta_diffs.push((at, a ^ b), GFP_KERNEL));
+                        }
+                    }
+                    checks!(ta_diffs[..] == ta_want[..], ta_q[..] == plain_ta_q[..]);
                 }
             }
         };
