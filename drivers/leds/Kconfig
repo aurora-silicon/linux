@@ -729,6 +729,31 @@ config LEDS_ADP5520
 	  To compile this driver as a module, choose M here: the module will
 	  be called leds-adp5520.
 
+config LEDS_MACSMC
+	tristate "LED Support for the MagSafe connector of Apple silicon Macs"
+	depends on MFD_MACSMC
+	depends on LEDS_CLASS_MULTICOLOR
+	select LEDS_TRIGGERS
+	default MFD_MACSMC
+	help
+	  This option enables support for the LED in the MagSafe charging
+	  plug, which the Apple SMC controls. The firmware drives the LED
+	  until user space asks for a state. A hardware trigger gives it back
+	  to the firmware.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called leds-macsmc.
+
+config LEDS_MACSMC_KUNIT_TEST
+	bool "KUnit tests for the MagSafe LED driver" if !KUNIT_ALL_TESTS
+	depends on LEDS_MACSMC=y && KUNIT=y
+	depends on MFD_MACSMC_KUNIT_TEST
+	default KUNIT_ALL_TESTS
+	help
+	  Build tests for the MagSafe LED driver: which SMC value each colour
+	  gives, and when the LED is left to the firmware. A static stub
+	  replaces the SMC writes, so the tests need no Apple hardware.
+
 config LEDS_MAX5970
 	tristate "LED Support for Maxim 5970"
 	depends on LEDS_CLASS

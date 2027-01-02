@@ -26,6 +26,7 @@ LEDs
    leds-lp5562
    leds-lp55xx
    leds-lp5812
+   leds-macsmc
    leds-mlxcpld
    leds-mt6370-rgb
    leds-s2m-rgb
