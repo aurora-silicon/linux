@@ -512,8 +512,8 @@ static netdev_tx_t brcmf_netdev_start_xmit(struct sk_buff *skb,
 		}
 	}
 
-	/* validate length for ether packet */
-	if (skb->len < sizeof(*eh)) {
+	/* validate length for ether packet and linearize header */
+	if (!pskb_may_pull(skb, sizeof(*eh))) {
 		ret = -EINVAL;
 		dev_kfree_skb(skb);
 		goto done;
@@ -747,15 +747,17 @@ void brcmf_rx_event(struct device *dev, struct sk_buff *skb)
 void brcmf_txfinalize(struct brcmf_if *ifp, struct sk_buff *txp, bool success)
 {
 	struct ethhdr *eh;
-	u16 type;
+	u16 type = 0;
 
 	if (!ifp) {
 		brcmu_pkt_buf_free_skb(txp);
 		return;
 	}
 
-	eh = (struct ethhdr *)(txp->data);
-	type = ntohs(eh->h_proto);
+	if (skb_headlen(txp) >= sizeof(*eh)) {
+		eh = (struct ethhdr *)(txp->data);
+		type = ntohs(eh->h_proto);
+	}
 
 	if (type == ETH_P_PAE) {
 		atomic_dec(&ifp->pend_8021x_cnt);
@@ -765,7 +767,7 @@ void brcmf_txfinalize(struct brcmf_if *ifp, struct sk_buff *txp, bool success)
 			wake_up(&ifp->pend_8021x_wait);
 	}
 
-	if (!success)
+	if (!success && ifp->ndev)
 		ifp->ndev->stats.tx_errors++;
 
 	brcmu_pkt_buf_free_skb(txp);
@@ -3204,7 +3206,96 @@ static void brcmf_p2p_netdev_detach_no_uaf_test(struct kunit *test)
 	drvr->config = NULL;
 }
 
+static int brcmf_test_tx_queue_data_drop(struct brcmf_pub *drvr, int ifidx,
+					 struct sk_buff *skb)
+{
+	return -ENOSPC;
+}
+
+static void brcmf_tx_nonlinear_and_txfinalize_bounds_test(struct kunit *test)
+{
+	struct brcmf_bus *bus;
+	struct brcmf_proto *proto;
+	struct brcmf_pub *drvr;
+	struct brcmf_mp_device *settings;
+	struct net_device *ndev;
+	struct brcmf_if *ifp;
+	struct brcmf_if *bare_ifp;
+	struct sk_buff *short_skb, *nl_skb;
+	struct page *frag_page;
+	struct ethhdr eh = {
+		.h_dest = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 },
+		.h_source = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee },
+		.h_proto = htons(ETH_P_PAE),
+	};
+
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	settings = kunit_kzalloc(test, sizeof(*settings), GFP_KERNEL);
+	bare_ifp = kunit_kzalloc(test, sizeof(*bare_ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	KUNIT_ASSERT_NOT_NULL(test, proto);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, settings);
+	KUNIT_ASSERT_NOT_NULL(test, bare_ifp);
+
+	/* Short skb + NULL ifp->ndev in brcmf_txfinalize() must not OOB-read or fault. */
+	init_waitqueue_head(&bare_ifp->pend_8021x_wait);
+	atomic_set(&bare_ifp->pend_8021x_cnt, 1);
+	short_skb = alloc_skb(4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, short_skb);
+	skb_put_zero(short_skb, 4);
+	brcmf_txfinalize(bare_ifp, short_skb, false);
+	KUNIT_EXPECT_EQ(test, atomic_read(&bare_ifp->pend_8021x_cnt), 1);
+
+	/*
+	 * Non-linear SKB whose Ethernet header sits in a page fragment must be
+	 * linearized by pskb_may_pull() in brcmf_netdev_start_xmit() so ETH_P_PAE
+	 * accounting pairs cleanly with brcmf_txfinalize().
+	 */
+	bus->state = BRCMF_BUS_UP;
+	settings->iapp = true;
+	proto->tx_queue_data = brcmf_test_tx_queue_data_drop;
+	drvr->bus_if = bus;
+	drvr->proto = proto;
+	drvr->settings = settings;
+
+	ndev = alloc_netdev(sizeof(*ifp), "brcmftx%d", NET_NAME_UNKNOWN,
+			    ether_setup);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	ifp = netdev_priv(ndev);
+	ifp->drvr = drvr;
+	ifp->ndev = ndev;
+	ifp->bsscfgidx = 1;
+	init_waitqueue_head(&ifp->pend_8021x_wait);
+
+	nl_skb = alloc_skb(32, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nl_skb);
+	frag_page = alloc_page(GFP_KERNEL);
+	if (!frag_page) {
+		kfree_skb(nl_skb);
+		free_netdev(ndev);
+		KUNIT_FAIL(test, "failed to allocate fragment page");
+		return;
+	}
+	memcpy(page_address(frag_page), &eh, sizeof(eh));
+	skb_add_rx_frag(nl_skb, 0, frag_page, 0, sizeof(eh), PAGE_SIZE);
+	KUNIT_ASSERT_EQ(test, skb_headlen(nl_skb), 0U);
+	KUNIT_ASSERT_EQ(test, nl_skb->len, (unsigned int)sizeof(eh));
+
+	KUNIT_EXPECT_EQ(test, brcmf_netdev_start_xmit(nl_skb, ndev),
+			NETDEV_TX_OK);
+	/* Queue returned -ENOSPC -> brcmf_txfinalize() decremented pend_8021x_cnt back to 0. */
+	KUNIT_EXPECT_EQ(test, atomic_read(&ifp->pend_8021x_cnt), 0);
+	KUNIT_EXPECT_EQ(test, ndev->stats.tx_errors, 1UL);
+	KUNIT_EXPECT_EQ(test, ndev->stats.tx_dropped, 1UL);
+
+	free_netdev(ndev);
+}
+
 static struct kunit_case brcmf_mon_rx_attach_cases[] = {
+	KUNIT_CASE(brcmf_tx_nonlinear_and_txfinalize_bounds_test),
 	KUNIT_CASE(brcmf_mon_rx_hw_hdr_bounds_test),
 	KUNIT_CASE(brcmf_mon_rx_default_headroom_and_trim_test),
 	KUNIT_CASE(brcmf_net_attach_fail_clears_if2bss_test),
