@@ -812,10 +812,22 @@ static void apple_crtc_atomic_begin(struct drm_crtc *crtc,
 	}
 }
 
+static void apple_crtc_set_dcp(struct apple_crtc *crtc,
+			       struct platform_device *dcp)
+{
+	get_device(&dcp->dev);
+	crtc->dcp = dcp;
+}
+
 static void apple_crtc_cleanup(struct drm_crtc *crtc)
 {
+	struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
+	struct platform_device *dcp = apple_crtc->dcp;
+
 	drm_crtc_cleanup(crtc);
-	kfree(to_apple_crtc(crtc));
+	if (dcp)
+		put_device(&dcp->dev);
+	kfree(apple_crtc);
 }
 
 static int apple_crtc_parse_crc_source(const char *source, bool *enabled)
@@ -3342,7 +3354,7 @@ static int apple_probe_per_dcp(struct device *dev,
 			drm_mode_crtc_set_gamma_size(&crtc->base, gamma_size);
 	}
 
-	crtc->dcp = dcp;
+	apple_crtc_set_dcp(crtc, dcp);
 	*crtc_mask = drm_crtc_mask(&crtc->base);
 	connector_type = dcp_get_connector_type(dcp);
 
@@ -3850,7 +3862,14 @@ static int apple_drm_init_dcp(struct device *dev)
 			    !dcp_h17p_external_v27(np) &&
 			    !dcp_h17p_external_ready(np)) {
 				of_node_put(np);
-				return -ENODEV;
+				ret = -ENODEV;
+				goto out;
+			}
+
+			if (num_dcp >= MAX_COPROCESSORS) {
+				dev_warn(dev, "too many display processors (max %d), skipping %pOF\n",
+					 MAX_COPROCESSORS, np);
+				continue;
 			}
 
 			dcp[num_dcp] = of_find_device_by_node(np);
@@ -3874,7 +3893,7 @@ static int apple_drm_init_dcp(struct device *dev)
 				if (of_device_is_compatible(np, "apple,t8140-dcpext") &&
 				    !dcp_h17p_external_v27(np)) {
 					of_node_put(np);
-					return ret;
+					goto out;
 				}
 				continue;
 			}
@@ -3883,8 +3902,10 @@ static int apple_drm_init_dcp(struct device *dev)
 		}
 	}
 
-	if (num_dcp < 1)
-		return -ENODEV;
+	if (num_dcp < 1) {
+		ret = -ENODEV;
+		goto out;
+	}
 
 	/*
 	 * Build the Type-C port connectors before starting any pipeline: a
@@ -3893,7 +3914,7 @@ static int apple_drm_init_dcp(struct device *dev)
 	 */
 	ret = apple_probe_typec_ports(&apple->drm, dcp, crtc_mask, num_dcp);
 	if (ret)
-		return ret;
+		goto out;
 
 	/* The J713 external outputs; the panel goes on without them. */
 	ret = t8132_ext_drm_init(&apple->drm);
@@ -3953,7 +3974,7 @@ static int apple_drm_init_dcp(struct device *dev)
 		 * without it the boot framebuffer (simpledrm) stays.
 		 */
 		if (ret && iomfb_is_m4(platform_get_drvdata(dcp[i])))
-			return ret;
+			goto out;
 	}
 
 	/*
@@ -3964,7 +3985,8 @@ static int apple_drm_init_dcp(struct device *dev)
 	 */
 	if (!apple_boot_display_up(connector_type, ready, num_dcp)) {
 		dev_err(dev, "no display processor that can show the boot framebuffer came up; keeping the boot framebuffer\n");
-		return -ENODEV;
+		ret = -ENODEV;
+		goto out;
 	}
 
 	/*
@@ -3973,8 +3995,12 @@ static int apple_drm_init_dcp(struct device *dev)
 	 * modeset sees it. Later reports arrive as hotplug events.
 	 */
 	apple_drm_flush_start_reports(&apple->drm);
+	ret = 0;
 
-	return 0;
+out:
+	for (i = 0; i < num_dcp; i++)
+		put_device(&dcp[i]->dev);
+	return ret;
 }
 
 static int apple_drm_init(struct device *dev)
@@ -4012,8 +4038,10 @@ static int apple_drm_init(struct device *dev)
 	INIT_WORK(&apple->notch_console, apple_drm_notch_console);
 
 	ret = drmm_mode_config_init(&apple->drm);
-	if (ret)
+	if (ret) {
+		dev_set_drvdata(dev, NULL);
 		return ret;
+	}
 
 	/*
 	 * IOMFB::UPPipeDCP_H13P::verify_surfaces produces the error "plane
@@ -4043,8 +4071,10 @@ static int apple_drm_init(struct device *dev)
 	apple->drm.mode_config.prefer_shadow = true;
 
 	ret = component_bind_all(dev, apple);
-	if (ret)
+	if (ret) {
+		dev_set_drvdata(dev, NULL);
 		return ret;
+	}
 
 	ret = apple_drm_init_dcp(dev);
 	if (ret)
@@ -4133,9 +4163,7 @@ static int apple_drm_init(struct device *dev)
 			ret = dcp_activate(to_apple_crtc(crtc)->dcp);
 			if (ret) {
 				drm_modeset_unlock_all(&apple->drm);
-				t8132_ext_drm_fini(&apple->drm);
-				drm_dev_unregister(&apple->drm);
-				goto err_unbind;
+				goto err_unplug;
 			}
 		}
 	}
@@ -4154,17 +4182,27 @@ static int apple_drm_init(struct device *dev)
 
 	/* A subsequent successful platform probe retries deferred GPU probes. */
 	ret = apple_drm_display_publish(dev);
-	if (ret) {
-		t8132_ext_drm_fini(&apple->drm);
-		drm_dev_unregister(&apple->drm);
-		goto err_unbind;
-	}
+	if (ret)
+		goto err_unplug;
 
 	mutex_lock(&apple_drm_pm_lock);
 	list_add_tail(&apple->pm_node, &apple_drm_pm_list);
 	mutex_unlock(&apple_drm_pm_lock);
 
 	return 0;
+
+err_unplug:
+	t8132_ext_drm_fini(&apple->drm);
+	apple_drm_quiesce_connectors(&apple->drm);
+	drm_dev_unplug(&apple->drm);
+	apple_cursor_quiesce(&apple->drm);
+	drm_atomic_helper_shutdown(&apple->drm);
+	disable_work_sync(&apple->notch_hotplug);
+	disable_work_sync(&apple->notch_console);
+	component_unbind_all(dev, NULL);
+	dcp_unlink(&apple->drm);
+	dev_set_drvdata(dev, NULL);
+	return ret;
 
 err_unlock:
 	if (retained_modeset)
@@ -4178,6 +4216,7 @@ err_unbind:
 	apple_drm_quiesce_connectors(&apple->drm);
 	component_unbind_all(dev, NULL);
 	dcp_unlink(&apple->drm);
+	dev_set_drvdata(dev, NULL);
 	return ret;
 }
 

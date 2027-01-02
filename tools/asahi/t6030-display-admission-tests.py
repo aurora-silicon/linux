@@ -32,7 +32,8 @@ def main():
     uninit = extract.function(drv, 'static void apple_drm_uninit(')
     assert init.index('ret = drm_dev_register(') < init.index('drm_client_setup_with_fourcc(') < init.index('ret = apple_drm_display_publish(')
     assert uninit.index('apple_drm_display_withdraw(') < uninit.index('apple_drm_quiesce_connectors(') < uninit.index('drm_dev_unplug(')
-    assert 'drm_dev_unregister(&apple->drm);\n\t\tgoto err_unbind;' in init
+    assert 'if (ret)\n\t\tgoto err_unplug;' in init
+    assert init.index('err_unplug:') < init.index('drm_dev_unplug(&apple->drm);') < init.index('drm_atomic_helper_shutdown(&apple->drm);')
     code = '\n'.join([extract.function(drv, 'static int apple_drm_display_publish('),
                       extract.function(drv, 'static void apple_drm_display_withdraw('),
                       extract.function(drv, 'int apple_drm_link_device('),
