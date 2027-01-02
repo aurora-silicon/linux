@@ -13,6 +13,7 @@
 #include <linux/anon_inodes.h>
 #include <linux/coredump.h>
 #include <linux/cgroup.h>
+#include <linux/debug_locks.h>
 #include <linux/delay.h>
 #include <linux/binfmts.h>
 #include <linux/hugetlb.h>
@@ -48,6 +49,7 @@
 #include <linux/vmalloc.h>
 #include <linux/uio.h>
 #include <linux/syscalls.h>
+#include <linux/timer.h>
 
 #include <asm/cpufeature.h>
 #include <asm/daifflags.h>
@@ -65,9 +67,12 @@
 
 #include "../../../drivers/iommu/iommufd/iommufd_private.h"
 #include "../../../drivers/iommu/iommufd/io_pagetable.h"
+#include "../../../fs/fuse/dev.h"
+#include "../../../fs/fuse/fuse_dev_i.h"
 #include "../../../mm/internal.h"
 #include "../../../mm/vma.h"
 #include "../../../mm/swap.h"
+#include "../../../mm/user-subpage-pagecache.h"
 #ifdef CONFIG_FUTEX
 #include "../../../kernel/futex/futex.h"
 #endif
@@ -9220,6 +9225,114 @@ static void user4k_bio_trim_test(struct kunit *test)
 }
 #endif
 
+#if IS_BUILTIN(CONFIG_FUSE_FS)
+struct fuse_fragment_test {
+	struct fuse_copy_state cs;
+	struct user_page_fragment held[TEST_SLOTS];
+	unsigned int count;
+	int refs[TEST_SLOTS];
+	u8 sent[PAGE_SIZE - 200];
+	u8 received[PAGE_SIZE - 200];
+};
+
+static void fuse_fragment_test_free(void *arg)
+{
+	struct fuse_fragment_test *state = arg;
+
+	fuse_copy_finish(&state->cs);
+	release_user_fragments(state->held, state->count, false);
+}
+
+static u8 fuse_fragment_test_byte(struct fuse_fragment_test *state, unsigned int pos)
+{
+	struct user_page_fragment *f = &state->held[pos / SZ_4K];
+
+	return *((u8 *)folio_address(f->folio) + f->offset + pos % SZ_4K);
+}
+
+/* A FUSE server with 4K pages reads requests and writes replies through /dev/fuse. */
+static void user4k_fuse_copy_test(struct kunit *test)
+{
+	struct vm_area_struct *vma = test_fault_vma(test, TEST_VA, PAGE_SIZE);
+	struct fuse_fragment_test *state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
+	const unsigned int header = 40, len = PAGE_SIZE - 200;
+	struct iovec iov[3];
+	struct iov_iter iter;
+	unsigned int i, wrong = 0;
+	int ret, end;
+	long nr;
+	u8 extra;
+
+	if (!user4k_test_enabled && !IS_ENABLED(CONFIG_KASAN)) {
+		kunit_skip(test, "borrowed-mm fuse fixture requires hardware opt-in");
+		return;
+	}
+	KUNIT_ASSERT_NOT_NULL(test, vma);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, fuse_fragment_test_free, state), 0);
+	nr = get_user_fragments_remote(vma->vm_mm, TEST_VA, PAGE_SIZE, FOLL_WRITE,
+				       state->held, ARRAY_SIZE(state->held));
+	state->count = nr > 0 ? nr : 0;
+	KUNIT_ASSERT_EQ(test, nr, (long)TEST_SLOTS);
+	for (i = 0; i < TEST_SLOTS; i++) {
+		struct user_page_fragment *f = &state->held[i];
+
+		memset(folio_address(f->folio) + f->offset, 0xee, f->length);
+		state->refs[i] = folio_ref_count(f->folio);
+	}
+	for (i = 0; i < len; i++)
+		state->sent[i] = i % 251;
+
+	/* The server's read(): a header, then a payload across all four user pages. */
+	iov_iter_ubuf(&iter, ITER_DEST, (void __user *)(TEST_VA + 123), len);
+	fuse_copy_init(&state->cs, true, &iter);
+	kthread_use_mm(vma->vm_mm);
+	ret = fuse_copy_one(&state->cs, state->sent, header);
+	if (!ret)
+		ret = fuse_copy_one(&state->cs, state->sent + header, len - header);
+	end = ret ?: fuse_copy_one(&state->cs, state->sent, 1);
+	fuse_copy_finish(&state->cs);
+	kthread_unuse_mm(vma->vm_mm);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	/* The buffer is full: nothing may be written behind it. */
+	KUNIT_EXPECT_EQ(test, end, -EIO);
+	KUNIT_EXPECT_EQ(test, iov_iter_count(&iter), 0UL);
+	for (i = 0; i < PAGE_SIZE; i++) {
+		u8 want = i >= 123 && i < 123 + len ? state->sent[i - 123] : 0xee;
+
+		wrong += fuse_fragment_test_byte(state, i) != want;
+	}
+	KUNIT_EXPECT_EQ(test, wrong, 0U);
+
+	/* The server's writev(): the same bytes back, with an empty segment. */
+	iov[0] = (struct iovec) { (void __user *)(TEST_VA + 123), header };
+	iov[1] = (struct iovec) { NULL, 0 };
+	iov[2] = (struct iovec) { (void __user *)(TEST_VA + 123 + header), len - header };
+	iov_iter_init(&iter, ITER_SOURCE, iov, ARRAY_SIZE(iov), len);
+	fuse_copy_init(&state->cs, false, &iter);
+	kthread_use_mm(vma->vm_mm);
+	ret = fuse_copy_one(&state->cs, state->received, len);
+	end = ret ?: fuse_copy_one(&state->cs, &extra, 1);
+	fuse_copy_finish(&state->cs);
+	kthread_unuse_mm(vma->vm_mm);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, end, -EIO);
+	KUNIT_EXPECT_MEMEQ(test, state->received, state->sent, len);
+
+	/* A buffer that is not mapped is still a fault. */
+	iov_iter_ubuf(&iter, ITER_DEST, (void __user *)(TEST_VA + PAGE_SIZE), header);
+	fuse_copy_init(&state->cs, true, &iter);
+	kthread_use_mm(vma->vm_mm);
+	ret = fuse_copy_one(&state->cs, state->sent, header);
+	fuse_copy_finish(&state->cs);
+	kthread_unuse_mm(vma->vm_mm);
+	KUNIT_EXPECT_EQ(test, ret, -EFAULT);
+
+	for (i = 0; i < TEST_SLOTS; i++)
+		KUNIT_EXPECT_EQ(test, folio_ref_count(state->held[i].folio), state->refs[i]);
+}
+#endif
+
 static void user4k_fragment_longterm_test(struct kunit *test)
 {
 	struct vm_area_struct *vma = test_fault_vma(test, TEST_VA, PAGE_SIZE);
@@ -14703,6 +14816,56 @@ static void user4k_shmem_uffd_state_test(struct kunit *test)
 	folio_put(folio);
 }
 
+struct test_cache_lock_timer {
+	struct timer_list timer;
+	struct address_space *mapping;
+};
+
+static void test_cache_lock_in_softirq(struct timer_list *timer)
+{
+	struct test_cache_lock_timer *t = timer_container_of(t, timer, timer);
+	unsigned long flags;
+
+	xa_lock_irqsave(&t->mapping->i_pages, flags);
+	xa_unlock_irqrestore(&t->mapping->i_pages, flags);
+}
+
+/* Writeback completion takes i_pages in softirq, and uffd_missing nests inside. */
+static void user4k_shmem_uffd_swap_lock_test(struct kunit *test)
+{
+	struct test_cache_lock_timer t;
+	struct file *file;
+	struct folio *folio;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_PROVE_LOCKING) || !debug_locks) {
+		kunit_skip(test, "requires working lockdep");
+		return;
+	}
+	file = test_cache_file(test, PAGE_SIZE, false);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, file);
+
+	t.mapping = file->f_mapping;
+	timer_setup_on_stack(&t.timer, test_cache_lock_in_softirq, 0);
+	mod_timer(&t.timer, jiffies + 1);
+	while (timer_pending(&t.timer))
+		msleep(20);
+	timer_delete_sync(&t.timer);
+	timer_destroy_on_stack(&t.timer);
+
+	ret = shmem_get_folio(file_inode(file), 0, 0, &folio, SGP_CACHE);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = shmem_uffd_set_missing(folio, 0, BIT(1));
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, shmem_uffd_swap_prepare(folio), 0);
+	KUNIT_EXPECT_FALSE(test, xa_empty(&SHMEM_I(file_inode(file))->uffd_missing));
+	shmem_uffd_swap_abort(file->f_mapping, folio);
+	KUNIT_EXPECT_TRUE(test, xa_empty(&SHMEM_I(file_inode(file))->uffd_missing));
+	folio_unlock(folio);
+	folio_put(folio);
+	KUNIT_EXPECT_TRUE_MSG(test, debug_locks, "lockdep reported a lock order problem");
+}
+
 #ifdef CONFIG_MIGRATION
 static void user4k_shmem_uffd_migration_test(struct kunit *test)
 {
@@ -16038,6 +16201,7 @@ static struct kunit_case user4k_test_cases[] = {
 	KUNIT_CASE(user4k_shmem_replace_validity_test),
 	KUNIT_CASE(user4k_shmem_uffd_alias_test),
 	KUNIT_CASE(user4k_shmem_uffd_state_test),
+	KUNIT_CASE(user4k_shmem_uffd_swap_lock_test),
 #ifdef CONFIG_MIGRATION
 	KUNIT_CASE(user4k_shmem_uffd_migration_test),
 #endif
@@ -16133,6 +16297,9 @@ static struct kunit_case user4k_test_cases[] = {
 #ifdef CONFIG_BLOCK
 	KUNIT_CASE(user4k_bio_fragments_test),
 	KUNIT_CASE(user4k_bio_trim_test),
+#endif
+#if IS_BUILTIN(CONFIG_FUSE_FS)
+	KUNIT_CASE(user4k_fuse_copy_test),
 #endif
 	KUNIT_CASE(user4k_fragment_permissions_test),
 	KUNIT_CASE(user16k_fragment_offset_test),

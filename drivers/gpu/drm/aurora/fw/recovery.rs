@@ -117,12 +117,40 @@ pub(crate) fn apply_g17p_recovery_records<T>(
     (listed, cancelled)
 }
 
+/// Whether a Classic slot's oldest command already got a fresh deadline after the work ahead of it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ClassicWait {
+    published: u64,
+    restarted: bool,
+}
+
+/// When the deadline of a Classic slot's oldest command starts. `since` is the slot's own last
+/// progress, `behind` says an older command of the same address space still runs in another slot,
+/// and `peer_retired_at` is when such a slot last retired one.
+///
+/// The firmware holds a command at a barrier until the older ones ahead of it end, and a held
+/// command moves no stamp. The slot it waits for has a deadline of its own. Once nothing older is
+/// left, the command gets one full deadline from the last retirement.
+pub(crate) fn classic_wait_since(
+    wait: &mut ClassicWait, published: u64, since: u64, now: u64, behind: bool,
+    peer_retired_at: u64,
+) -> u64 {
+    if wait.published != published { *wait = ClassicWait { published, restarted: false }; }
+    if behind { return since.max(now); }
+    if !wait.restarted && peer_retired_at > since {
+        wait.restarted = true;
+        return peer_retired_at;
+    }
+    since
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct HeadWatch {
     pub(super) since: u64,
     pub(crate) next_expiry: u64,
     pub(crate) origin: u64,
     pub(crate) replayed: bool,
+    pub(crate) from_shared: bool,
     pub(crate) shared: u8,
     pub(crate) deferrals: u8,
     pub(crate) excused: u32,
@@ -166,46 +194,141 @@ pub(crate) enum Renewal {
     Waiting,
 }
 
-/// Whether a head command shares the GPU with the `(render, long)` heads of the `others` queues
-/// although nothing retired lately. Long work (ray traversal, acceleration structure builds) can
-/// hold the cores for seconds, so a short command beside it is slow, not hung, whichever engine
-/// the long work is on. A long command has its own execution renewals and shares only with long
-/// compute, so a hung ray-tracing render is not kept alive by another one.
-pub(crate) fn sksm_head_shares(long: bool, others: impl IntoIterator<Item = (bool, bool)>) -> bool {
-    others.into_iter().any(|(render, other_long)| other_long && !(long && render))
+/// Maximum sharing renewals two same-VM long compute heads may grant each other once both have
+/// exhausted their own execution budget (+8 s on top of the 10 s own budget, letting two ~8 s
+/// ray-tracing jobs splitting the cores finish while stopping 14/14 self-renewal loops).
+pub(crate) const SKSM_SAME_VM_SHARED: u8 = 4;
+
+/// Summary of another active SKSM queue head passed into `sksm_head_shares`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SksmPeerHead {
+    pub(crate) foreign: bool,
+    pub(crate) render: bool,
+    pub(crate) long: bool,
+    pub(crate) in_budget: bool,
+    pub(crate) bounded_share: bool,
+}
+
+/// Whether `head` (for a queue whose current head started at `since`) still has non-sharing
+/// watchdog budget left at `now`: an unpolled head, a pending replay, remaining allowance or
+/// execution renewals, or an unexpired poll window from a non-sharing renewal.
+pub(crate) fn sksm_head_in_own_budget(
+    head: &HeadWatch, since: u64, now: u64, allowance_ms: u32, long: bool,
+) -> bool {
+    if head.since != since || head.replayed {
+        return true;
+    }
+    if now.saturating_sub(head.origin) / 1_000_000 < u64::from(allowance_ms) {
+        return true;
+    }
+    if long && head.execution < SKSM_EXECUTION_RENEWALS {
+        return true;
+    }
+    !head.from_shared && now < head.next_expiry
+}
+
+/// Whether a same-VM long compute head is still eligible for or inside its bounded
+/// `SKSM_SAME_VM_SHARED` mutual-sharing window at `now`, independent of QID polling order.
+pub(crate) fn sksm_head_in_bounded_share(head: &HeadWatch, since: u64, now: u64) -> bool {
+    head.since != since
+        || head.shared < SKSM_SAME_VM_SHARED
+        || (head.shared == SKSM_SAME_VM_SHARED && now < head.next_expiry)
+}
+
+/// Whether a head command shares the GPU with the `others` queues although nothing retired lately.
+/// Long work (ray traversal, acceleration structure builds) can hold the cores for seconds, so a
+/// short command beside it is slow, not hung, whichever engine the long work is on. A foreign
+/// VM's long work always counts as sharing except a long head beside a long render, so one hung
+/// ray-tracing render cannot keep another alive. Same-VM long work keeps a sibling alive while
+/// inside its own non-sharing budget, gives two same-VM long compute heads at most
+/// `SKSM_SAME_VM_SHARED` mutual renewals past their own budget, and keeps a short same-VM sibling
+/// alive while at least two same-VM long compute heads remain inside that bounded window.
+pub(crate) fn sksm_head_shares(
+    long: bool, own_shared: u8, others: impl IntoIterator<Item = SksmPeerHead>,
+) -> bool {
+    let mut same_vm_long_comp_bounded = 0u32;
+    for p in others {
+        if !p.long || (long && p.render) {
+            continue;
+        }
+        if p.foreign || p.in_budget {
+            return true;
+        }
+        if long && own_shared < SKSM_SAME_VM_SHARED {
+            return true;
+        }
+        if !long && !p.render && p.bounded_share {
+            same_vm_long_comp_bounded += 1;
+            if same_vm_long_comp_bounded >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Collects the distinct compute contexts of `target_asid` that should receive an immediate
+/// watchdog `ContextKill` when `timed_out_ev` times out, even when a lower-QID render slot timed
+/// out ahead of the VM's hung compute slot. Only slots belonging to `target_asid` with in-flight
+/// work (or `timed_out_ev` itself) are included, deduplicated by `same_ctx`.
+pub(crate) fn collect_sksm_timeout_kills<T, const N: usize>(
+    target_asid: u32,
+    timed_out_ev: u32,
+    slots: impl IntoIterator<Item = (u32, u32, usize, Option<T>)>,
+    same_ctx: impl Fn(&T, &T) -> bool,
+    out: &mut [Option<(u32, T)>; N],
+) -> usize {
+    let mut len = 0usize;
+    for (ev, asid, in_flight, ctx) in slots {
+        if asid != target_asid || (in_flight == 0 && ev != timed_out_ev) {
+            continue;
+        }
+        let Some(ctx) = ctx else { continue };
+        if out[..len].iter().flatten().any(|(_, existing)| same_ctx(existing, &ctx)) {
+            continue;
+        }
+        if len < N {
+            out[len] = Some((ev, ctx));
+            len += 1;
+        }
+    }
+    len
 }
 
 pub(crate) fn sksm_renewal(
     head: &mut HeadWatch, at_head_ms: u64, allowance_ms: u32, long: bool, shared: bool,
     blocker: Option<bool>,
 ) -> Option<Renewal> {
-    if core::mem::take(&mut head.replayed) { return Some(Renewal::Replayed); }
-    if at_head_ms < u64::from(allowance_ms) {
+    let why = if core::mem::take(&mut head.replayed) {
+        Renewal::Replayed
+    } else if at_head_ms < u64::from(allowance_ms) {
         if allowance_ms > SKSM_DEFAULT_ALLOWANCE_MS {
             head.shared = (head.shared + 1).min(SKSM_SHARED_RENEWALS);
         }
-        return Some(Renewal::Allowance);
-    }
-    if long && head.execution < SKSM_EXECUTION_RENEWALS {
+        Renewal::Allowance
+    } else if long && head.execution < SKSM_EXECUTION_RENEWALS {
         head.execution += 1;
-        return Some(Renewal::Execution);
-    }
-    if shared && head.shared < SKSM_SHARED_RENEWALS {
+        Renewal::Execution
+    } else if shared && head.shared < SKSM_SHARED_RENEWALS {
         head.shared += 1;
-        return Some(Renewal::Shared);
-    }
-    match blocker {
-        None => None,
-        Some(true) if head.excused < SKSM_EXCUSE_LIMIT => {
-            head.excused += 1;
-            Some(Renewal::Excused)
+        Renewal::Shared
+    } else {
+        match blocker {
+            None => return None,
+            Some(true) if head.excused < SKSM_EXCUSE_LIMIT => {
+                head.excused += 1;
+                Renewal::Excused
+            }
+            Some(_) if head.deferrals < SKSM_MAX_RENEWALS => {
+                head.deferrals += 1;
+                Renewal::Deferred
+            }
+            Some(_) => Renewal::Waiting,
         }
-        Some(_) if head.deferrals < SKSM_MAX_RENEWALS => {
-            head.deferrals += 1;
-            Some(Renewal::Deferred)
-        }
-        Some(_) => Some(Renewal::Waiting),
-    }
+    };
+    head.from_shared =
+        matches!(why, Renewal::Shared | Renewal::Excused | Renewal::Deferred | Renewal::Waiting);
+    Some(why)
 }
 
 struct G17pVerdict {
@@ -368,7 +491,6 @@ struct SksmTimeout {
     asid: u32,
     ev: u32,
     render: bool,
-    kill_ctx: Option<Arc<crate::queue::SksmContext>>,
     at_head_ms: u64,
     allowance_ms: u32,
     shared: u8,
@@ -414,8 +536,8 @@ pub(crate) struct ProgressWatch {
 #[derive(Clone)]
 pub(crate) struct SksmWatch {
     pub(crate) render: bool,
-    pub(crate) ctx_va: u64,
-    pub(crate) kill_ctx: Option<Arc<crate::queue::SksmContext>>,
+    pub(crate) ctx: Arc<crate::queue::SksmContext>,
+    pub(crate) watchdog_kill: bool,
 }
 
 impl Firmware {
@@ -1165,6 +1287,25 @@ impl Firmware {
         }
     }
 
+    /// For the oldest command of slot `i`: whether an older one of its address space is still in
+    /// flight in another watched slot, and when any of those slots last retired one.
+    fn classic_same_vm_facts(
+        slots: &[Option<SlotEntry>; MAX_QIDS as usize], i: usize,
+    ) -> (bool, u64) {
+        let Some(e) = slots[i].as_ref() else { return (false, 0); };
+        let Some(own) = e.slot.head_published() else { return (false, 0); };
+        let mut behind = false;
+        let mut retired_at = 0;
+        for (j, o) in slots.iter().enumerate() {
+            let Some(o) = o.as_ref().filter(|o| {
+                j != i && o.asid == e.asid && o.watch.as_ref().is_some_and(|w| w.sksm.is_none())
+            }) else { continue; };
+            behind |= o.slot.head_published().is_some_and(|p| p < own);
+            retired_at = retired_at.max(o.slot.newest_retired().1);
+        }
+        (behind, retired_at)
+    }
+
     pub(super) fn sksm_recovery_phase(&self) -> u32 {
         let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
         if priv_cpu.is_null() || self.spec.is_classic_or_tier3() {
@@ -1197,6 +1338,9 @@ impl Firmware {
         }
         let mut stalled = None;
         let mut timed_out = None;
+        let mut timeout_kills: [Option<(u32, Arc<crate::queue::SksmContext>)>;
+            SKSM_COMP_GRAPH_SLOTS] = [const { None }; SKSM_COMP_GRAPH_SLOTS];
+        let mut timeout_kills_len = 0usize;
         let mut next: Option<u64> = None;
         let last_retire_ns;
         {
@@ -1232,6 +1376,7 @@ impl Firmware {
                     }
                     continue;
                 }
+                let (behind, peer_retired_at) = Self::classic_same_vm_facts(&slots, i);
                 let Some(e) = slots[i].as_mut() else { continue; };
                 let Some(mut w) = e.watch.clone() else { continue; };
                 if w.tiling_stamp_cpu != 0 {
@@ -1242,7 +1387,15 @@ impl Firmware {
                         e.slot.note_progress(now);
                     }
                 }
-                let Some(since) = e.slot.progress_since() else { continue; };
+                if e.slot.head_waiting_on_producer() {
+                    e.slot.note_progress(now);
+                }
+                let Some(own_since) = e.slot.progress_since() else { continue; };
+                let published = e.slot.head_published().unwrap_or(0);
+                let since = classic_wait_since(
+                    &mut e.classic_wait, published, own_since, now, behind, peer_retired_at,
+                );
+                if since != own_since { e.slot.note_progress(since); }
                 if let Some(ms) = e.slot.head_timeout_ms() { w.timeout_ms = ms; }
                 if e.slot.head_long() { w.timeout_ms = classic_long_deadline_ms(w.timeout_ms); }
                 let deadline = since.saturating_add(u64::from(w.timeout_ms) * 1_000_000);
@@ -1252,11 +1405,16 @@ impl Firmware {
                 }
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
-            if let Some(t) = timed_out.as_mut() { self.fail_sksm_vm(&slots, t); }
+            if let Some(t) = timed_out.as_mut() {
+                timeout_kills_len = self.fail_sksm_vm(&slots, t, &mut timeout_kills);
+            }
         }
-        self.post_held_kills(true);
+        if let Some(t) = timed_out.as_ref() {
+            self.promote_held_kills(t.asid);
+        }
+        self.post_held_kills(HeldKillMode::Runtime);
         if let Some(t) = timed_out {
-            self.report_sksm_timeout(&t);
+            self.report_sksm_timeout(&t, &timeout_kills[..timeout_kills_len]);
             let action = self.sksm_wedge.lock().note_timeout(
                 t.asid, now, last_retire_ns, self.reset_generation(),
             );
@@ -1335,10 +1493,33 @@ impl Firmware {
             } else {
                 live(facts.retired_at) || sksm_head_shares(
                     long,
+                    head.shared,
                     slots.iter().enumerate().filter(|&(j, _)| j != i).filter_map(|(_, o)| {
                         let o = o.as_ref()?;
                         let w = o.watch.as_ref()?.sksm.as_ref()?;
-                        Some((w.render, o.slot.head_long()))
+                        let other_long = o.slot.head_long();
+                        let foreign = o.asid != asid;
+                        let other_since = if !foreign && other_long {
+                            o.slot.progress_since()
+                        } else {
+                            None
+                        };
+                        let in_budget = foreign || other_since.is_some_and(|s| {
+                            sksm_head_in_own_budget(
+                                &o.head, s, now, sksm_allowance_ms(o.slot.allowance_ms()),
+                                other_long,
+                            )
+                        });
+                        let bounded_share = !foreign && !w.render && other_since.is_some_and(|s| {
+                            sksm_head_in_bounded_share(&o.head, s, now)
+                        });
+                        Some(SksmPeerHead {
+                            foreign,
+                            render: w.render,
+                            long: other_long,
+                            in_budget,
+                            bounded_share,
+                        })
                     }),
                 )
             };
@@ -1371,8 +1552,7 @@ impl Firmware {
             } else {
                 let w = e.watch.as_ref().and_then(|w| w.sksm.as_ref());
                 Some(SksmTimeout {
-                    asid, ev: i as u32, render: w.is_some_and(|w| w.render),
-                    kill_ctx: w.and_then(|w| w.kill_ctx.clone()), at_head_ms,
+                    asid, ev: i as u32, render: w.is_some_and(|w| w.render), at_head_ms,
                     allowance_ms: allowance, shared: head.shared, deferrals: head.deferrals,
                     excused: head.excused, failed_commands: 0, failed_render_mask: 0,
                 })
@@ -1385,12 +1565,33 @@ impl Firmware {
         }
     }
 
-    fn fail_sksm_vm(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize], t: &mut SksmTimeout) {
+    fn fail_sksm_vm(
+        &self,
+        slots: &[Option<SlotEntry>; MAX_QIDS as usize],
+        t: &mut SksmTimeout,
+        kills: &mut [Option<(u32, Arc<crate::queue::SksmContext>)>; SKSM_COMP_GRAPH_SLOTS],
+    ) -> usize {
+        let kill_count = collect_sksm_timeout_kills(
+            t.asid,
+            t.ev,
+            slots.iter().enumerate().filter_map(|(ev, o)| {
+                let o = o.as_ref()?;
+                if o.asid != t.asid { return None; }
+                let w = o.watch.as_ref()?.sksm.as_ref()?;
+                let in_flight = o.slot.in_flight();
+                let kill_ctx = (w.watchdog_kill && (in_flight != 0 || ev as u32 == t.ev))
+                    .then(|| w.ctx.clone());
+                Some((ev as u32, o.asid, in_flight, kill_ctx))
+            }),
+            Arc::ptr_eq,
+            kills,
+        );
         let mut marked = false;
         for (qid, o) in slots.iter().enumerate() {
             let Some(o) = o.as_ref() else { continue; };
             let Some(sksm) = o.watch.as_ref().and_then(|w| w.sksm.as_ref()) else { continue; };
             if o.asid != t.asid { continue; }
+            sksm.ctx.note_failed();
             if !marked {
                 o.slot.note_fault_errno_hardirq(
                     kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
@@ -1408,6 +1609,7 @@ impl Firmware {
             o.slot.time_out_all(ETIMEDOUT);
             o.slot.kick_worker();
         }
+        kill_count
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1436,7 +1638,9 @@ impl Firmware {
         );
     }
 
-    fn report_sksm_timeout(&self, t: &SksmTimeout) {
+    fn report_sksm_timeout(
+        &self, t: &SksmTimeout, kills: &[Option<(u32, Arc<crate::queue::SksmContext>)>],
+    ) {
         self.clear_j813_last_fragment_mask(t.failed_render_mask);
         let dev = self.dev();
         if let Some(dev) = dev {
@@ -1451,15 +1655,21 @@ impl Firmware {
                 t.asid, t.failed_commands,
             );
         }
-        let Some(ref ctx) = t.kill_ctx else { return };
-        let cookie = SKSM_WATCHDOG_KILL | (u64::from(t.ev) + 1) | (t.at_head_ms << 8);
-        let Some(killed) = ctx.watchdog_kill(cookie) else { return };
-        if let Some(dev) = dev {
-            let st = if killed { "posted" } else { "not consumed, left to the queue's teardown" };
-            dev_warn!(
-                dev, "ContextKill of the timed-out compute context of QID {} (cookie {:#x}): {}\n",
-                t.ev, cookie, st,
-            );
+        for (ev, ctx) in kills.iter().flatten() {
+            let cookie = SKSM_WATCHDOG_KILL | (u64::from(*ev) + 1) | (t.at_head_ms << 8);
+            let Some(killed) = ctx.watchdog_kill(cookie) else { continue };
+            if let Some(dev) = dev {
+                let st = if killed {
+                    "posted"
+                } else {
+                    "not consumed, left to the queue's teardown"
+                };
+                dev_warn!(
+                    dev,
+                    "ContextKill of the timed-out compute context of QID {} (cookie {:#x}): {}\n",
+                    ev, cookie, st,
+                );
+            }
         }
     }
 

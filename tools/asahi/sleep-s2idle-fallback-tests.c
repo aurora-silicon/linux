@@ -55,6 +55,7 @@ static inline int notifier_to_errno(int ret)
 static unsigned int pm_suspend_global_flags;
 static unsigned int pm_dark_wake_irq;
 static bool pm_dark_reentry;
+static bool pm_dark_resleep;
 static suspend_state_t mem_sleep_current = PM_SUSPEND_MEM;
 
 static const char * const __attribute__((unused)) mem_sleep_labels[] = {
@@ -371,6 +372,8 @@ static void record(char event)
 
 static int suspend_devices_and_enter(suspend_state_t state)
 {
+	/* enter_state() goes back to sleep after a dark wake, so it may allow one. */
+	assert(pm_dark_resleep);
 	entered_state = state;
 	entered_no_platform = pm_suspend_no_platform();
 	entered_count++;
@@ -398,6 +401,7 @@ static int blocking_notifier_call_chain(int *chain, unsigned long val, void *v)
 
 static void suspend_finish(void)
 {
+	assert(!pm_dark_resleep);
 	record('F');
 	for (unsigned int i = 0; i < pm_chain_len; i++)
 		pm_chain[i]->notifier_call(pm_chain[i], PM_POST_SUSPEND, NULL);

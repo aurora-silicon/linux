@@ -654,7 +654,7 @@ bool apple_isp_init_desk_view(struct apple_isp *isp)
 static bool fps60 = true;
 module_param(fps60, bool, 0644);
 MODULE_PARM_DESC(fps60,
-		 "T8132/T6041/T8142: offer 1920x1080, 1280x720 and 640x480 at 60 fps, from the sensor's 60 fps mode (default: on)");
+		 "T8132/T6041/T8142/T6050: offer 1920x1080, 1280x720 and 640x480 at 60 fps, from the sensor's 60 fps mode (default: on)");
 
 #define ISP_FRAME_RATE_FAST 60
 
@@ -917,7 +917,10 @@ int apple_isp_detect_camera(struct apple_isp *isp)
 	isp_cmd_ch_stop(isp, 0);
 	isp_cmd_ch_buffer_return(isp, isp->current_ch);
 
-	apple_isp_firmware_shutdown(isp);
+	if (err || !isp->hw->deferred_start)
+		apple_isp_firmware_halt(isp);
+	else
+		apple_isp_firmware_shutdown(isp);
 
 	if (!err)
 		isp->camera_detected = true;
@@ -1487,19 +1490,75 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 	return err;
 }
 
-static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch,
-				       u16 max_rate)
+/*
+ * Auto-exposure bias menu in 0.001 EV units (-2.0 .. +2.0 EV in 1/3 EV steps)
+ * and matching Q8.8 linear multipliers (round(2^EV * 256)) for
+ * CISP_CMD_CH_AE_BIAS_EXPOSURE_SET (0x0204).
+ */
+const s64 isp_ae_bias_qmenu[ISP_AE_BIAS_NUM] = {
+	-2000, -1667, -1333, -1000, -667, -333, 0,
+	333, 667, 1000, 1333, 1667, 2000,
+};
+
+static const u32 isp_ae_bias_q8[ISP_AE_BIAS_NUM] = {
+	0x0040, /* -2.000 EV (0.250x) */
+	0x0051, /* -1.667 EV (0.315x) */
+	0x0066, /* -1.333 EV (0.397x) */
+	0x0080, /* -1.000 EV (0.500x) */
+	0x00a1, /* -0.667 EV (0.630x) */
+	0x00cb, /* -0.333 EV (0.794x) */
+	0x0100, /*  0.000 EV (1.000x) */
+	0x0143, /* +0.333 EV (1.260x) */
+	0x0196, /* +0.667 EV (1.587x) */
+	0x0200, /* +1.000 EV (2.000x) */
+	0x0285, /* +1.333 EV (2.520x) */
+	0x032d, /* +1.667 EV (3.175x) */
+	0x0400, /* +2.000 EV (4.000x) */
+};
+
+static u32 isp_ae_bias_from_index(s32 menu_idx)
+{
+	if (menu_idx < 0 || menu_idx >= ARRAY_SIZE(isp_ae_bias_q8))
+		return isp_ae_bias_q8[ISP_AE_BIAS_DEFAULT];
+
+	return isp_ae_bias_q8[menu_idx];
+}
+
+static u32 isp_ae_bias(struct apple_isp *isp)
+{
+	return isp->ae_bias ?
+		isp_ae_bias_from_index(v4l2_ctrl_g_ctrl(isp->ae_bias)) :
+		isp_ae_bias_q8[ISP_AE_BIAS_DEFAULT];
+}
+
+static int isp_ch_set_exposure_priority(struct apple_isp *isp, u32 ch,
+					bool allow_variable)
 {
 	u32 rate = isp_get_stream_frame_rate(isp) * ISP_FRAME_RATE_SCALE;
 	u32 min_rate = rate;
-	int err;
 
 	/*
 	 * Auto exposure lengthens the frame time in low light only if it may
 	 * vary the frame rate; otherwise it holds the rate and raises the gain.
 	 */
-	if (v4l2_ctrl_g_ctrl(isp->exposure_priority))
-		min_rate = ISP_FRAME_RATE_MIN * ISP_FRAME_RATE_SCALE;
+	if (allow_variable)
+		min_rate = min_t(u32, ISP_FRAME_RATE_MIN * ISP_FRAME_RATE_SCALE,
+				 rate);
+
+	return isp_cmd_ch_ae_frame_rate_min_set(isp, ch, min_rate);
+}
+
+int apple_isp_set_exposure_priority(struct apple_isp *isp, bool allow_variable)
+{
+	return isp_ch_set_exposure_priority(isp, isp->current_ch,
+					    allow_variable);
+}
+
+static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch,
+				       u16 max_rate)
+{
+	u32 rate = isp_get_stream_frame_rate(isp) * ISP_FRAME_RATE_SCALE;
+	int err;
 
 	if (max_rate) {
 		err = isp_cmd_ch_max_frame_rate_allow_set(isp, ch, max_rate);
@@ -1511,28 +1570,46 @@ static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch,
 	if (err)
 		return err;
 
-	return isp_cmd_ch_ae_frame_rate_min_set(isp, ch, min_rate);
+	return isp_ch_set_exposure_priority(isp, ch,
+					    v4l2_ctrl_g_ctrl(isp->exposure_priority));
 }
 
 /*
  * Tell auto exposure the mains frequency, so that it picks exposure times
  * that do not beat with lights on that supply. The firmware takes it in Hz,
- * 16.16 fixed point. macOS sends it on the H17 interface for every camera.
+ * 16.16 fixed point. macOS sends it for every camera.
  */
-static int isp_ch_configure_power_line(struct apple_isp *isp, u32 ch)
+static int isp_ch_set_power_line(struct apple_isp *isp, u32 ch, s32 freq)
 {
-	u32 hz = 50;
-
-	if (isp->hw->fw_abi != ISP_FW_ABI_H17)
-		return 0;
-
-	if (isp->power_line_frequency &&
-	    v4l2_ctrl_g_ctrl(isp->power_line_frequency) ==
-		    V4L2_CID_POWER_LINE_FREQUENCY_60HZ)
-		hz = 60;
+	u32 hz = freq == V4L2_CID_POWER_LINE_FREQUENCY_60HZ ? 60 : 50;
 
 	return isp_cmd_apple_ch_ae_flicker_freq_update_current_set(isp, ch,
 								    hz << 16);
+}
+
+int apple_isp_set_power_line(struct apple_isp *isp, s32 freq)
+{
+	return isp_ch_set_power_line(isp, isp->current_ch, freq);
+}
+
+static int isp_ch_configure_power_line(struct apple_isp *isp, u32 ch)
+{
+	s32 freq = V4L2_CID_POWER_LINE_FREQUENCY_50HZ;
+
+	if (!apple_isp_has_power_line_freq(isp))
+		return 0;
+
+	if (isp->power_line_frequency)
+		freq = v4l2_ctrl_g_ctrl(isp->power_line_frequency);
+
+	return isp_ch_set_power_line(isp, ch, freq);
+}
+
+int apple_isp_set_ae_bias(struct apple_isp *isp, s32 menu_idx)
+{
+	return isp_cmd_ch_ae_bias_exposure_set(isp, isp->current_ch,
+					       isp_ae_bias_from_index(menu_idx),
+					       0);
 }
 
 /*
@@ -1851,8 +1928,7 @@ static int isp_ch_configure_h17_pipeline(struct apple_isp *isp, u32 ch,
 						    ISP_H17_AE_METERING_FACE_SCENE);
 	if (err)
 		return err;
-	err = isp_cmd_ch_ae_bias_exposure_set(isp, ch, ISP_H17_AE_BIAS_NEUTRAL,
-					      0);
+	err = isp_cmd_ch_ae_bias_exposure_set(isp, ch, isp_ae_bias(isp), 0);
 	if (err)
 		dev_warn(isp->dev, "H17 AE bias failed: %d\n", err);
 	err = isp_cmd_ch_ae_stability_set(isp, ch, ISP_H17_AE_STABILITY);
@@ -1873,6 +1949,153 @@ static int isp_ch_configure_h17_pipeline(struct apple_isp *isp, u32 ch,
 			 err);
 
 	return 0;
+}
+
+/*
+ * Apply user sharpening via knob manual control (0x0a13 / 0x0a09 / 0x0a14),
+ * mirroring the H17 pipeline sequence. Leave manual control disabled on any
+ * error so AE/ISP defaults stay intact.
+ */
+static int isp_ch_set_sharpness(struct apple_isp *isp, u32 ch, u32 strength)
+{
+	int err, dis_err;
+
+	err = isp_cmd_ch_knob_manual_control(isp, ch, true);
+	if (err)
+		return err;
+
+	err = isp_cmd_ch_sharpness_set(isp, ch, strength);
+	dis_err = isp_cmd_ch_knob_manual_control(isp, ch, false);
+	if (!err)
+		err = dis_err;
+
+	return err;
+}
+
+int apple_isp_set_sharpness(struct apple_isp *isp, u32 strength)
+{
+	return isp_ch_set_sharpness(isp, isp->current_ch, strength);
+}
+
+static int isp_ch_set_wb(struct apple_isp *isp, u32 ch, bool auto_wb,
+			 u32 temp_k, bool wb_locked)
+{
+	int err;
+
+	if (!auto_wb) {
+		u32 cct = clamp_t(u32, temp_k, ISP_WB_TEMP_MIN, ISP_WB_TEMP_MAX);
+
+		err = isp_cmd_ch_awb_update_suspend(isp, ch);
+		if (err)
+			return err;
+		return isp_cmd_ch_awb_cct_manual(isp, ch, cct);
+	}
+
+	if (wb_locked)
+		return isp_cmd_ch_awb_update_suspend(isp, ch);
+
+	return isp_cmd_ch_awb_update_resume(isp, ch);
+}
+
+int apple_isp_set_wb(struct apple_isp *isp, bool auto_wb, u32 temp_k,
+		     bool wb_locked)
+{
+	return isp_ch_set_wb(isp, isp->current_ch, auto_wb, temp_k, wb_locked);
+}
+
+int apple_isp_get_wb_temp(struct apple_isp *isp, u32 *temp_k)
+{
+	return isp_cmd_ch_awb_cct_get(isp, isp->current_ch, temp_k);
+}
+
+static int isp_ch_set_ae_lock(struct apple_isp *isp, u32 ch, bool ae_locked)
+{
+	if (ae_locked)
+		return isp_cmd_ch_ae_update_suspend(isp, ch);
+
+	return isp_cmd_ch_ae_update_resume(isp, ch);
+}
+
+static int isp_ch_set_3a_lock(struct apple_isp *isp, u32 ch, u32 locks,
+			      bool auto_wb)
+{
+	int err;
+
+	err = isp_ch_set_ae_lock(isp, ch, !!(locks & V4L2_LOCK_EXPOSURE));
+	if (err)
+		return err;
+
+	/*
+	 * Manual white balance already suspends AWB updates and holds the
+	 * chosen Kelvin temperature; only toggle AWB suspend in auto mode.
+	 */
+	if (!auto_wb)
+		return 0;
+
+	if (locks & V4L2_LOCK_WHITE_BALANCE)
+		return isp_cmd_ch_awb_update_suspend(isp, ch);
+
+	return isp_cmd_ch_awb_update_resume(isp, ch);
+}
+
+int apple_isp_set_3a_lock(struct apple_isp *isp, u32 locks, bool auto_wb)
+{
+	return isp_ch_set_3a_lock(isp, isp->current_ch, locks, auto_wb);
+}
+
+static void isp_ch_configure_post_start_3a(struct apple_isp *isp, u32 ch)
+{
+	bool auto_wb = true;
+	u32 temp_k = ISP_WB_TEMP_DEFAULT;
+	u32 locks = 0;
+
+	if (!apple_isp_has_wb(isp) && !apple_isp_has_lock_3a(isp))
+		return;
+
+	if (isp->auto_wb) {
+		v4l2_ctrl_lock(isp->auto_wb);
+		auto_wb = isp->auto_wb->cur.val;
+		if (isp->wb_temp)
+			temp_k = isp->wb_temp->cur.val;
+		v4l2_ctrl_unlock(isp->auto_wb);
+	}
+	if (isp->lock_3a)
+		locks = v4l2_ctrl_g_ctrl(isp->lock_3a);
+
+	if (apple_isp_has_lock_3a(isp)) {
+		int ret = isp_ch_set_ae_lock(isp, ch,
+					     !!(locks & V4L2_LOCK_EXPOSURE));
+
+		if (ret)
+			dev_warn(isp->dev, "post-start AE lock failed: %d\n",
+				 ret);
+	}
+
+	if (apple_isp_has_wb(isp) || apple_isp_has_lock_3a(isp)) {
+		int ret = isp_ch_set_wb(isp, ch, auto_wb, temp_k,
+					!!(locks & V4L2_LOCK_WHITE_BALANCE));
+
+		if (ret)
+			dev_warn(isp->dev, "post-start WB failed: %d\n", ret);
+	}
+}
+
+static void isp_ch_configure_legacy_sharpness(struct apple_isp *isp, u32 ch)
+{
+	int err;
+
+	err = isp_ch_set_sharpness(isp, ch, isp_sharpness(isp));
+	if (err)
+		dev_warn(isp->dev, "legacy sharpness failed: %d\n", err);
+}
+
+static void isp_ch_configure_legacy_ae_bias(struct apple_isp *isp, u32 ch)
+{
+	int err;
+
+	err = isp_cmd_ch_ae_bias_exposure_set(isp, ch, isp_ae_bias(isp), 0);
+	if (err)
+		dev_warn(isp->dev, "legacy AE bias failed: %d\n", err);
 }
 
 static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
@@ -1942,10 +2165,14 @@ select_config:
 	if (err)
 		return err;
 
-	if (h17 && !isp_is_p010(isp)) {
-		err = isp_ch_configure_h17_pipeline(isp, ch, &active);
-		if (err)
-			return err;
+	if (!isp_is_p010(isp)) {
+		if (h17) {
+			err = isp_ch_configure_h17_pipeline(isp, ch, &active);
+			if (err)
+				return err;
+		} else if (isp->hw->sharpness_ctrl) {
+			isp_ch_configure_legacy_sharpness(isp, ch);
+		}
 	}
 
 	err = isp_cmd_ch_crop_set(isp, ch, active.crop_offset.x,
@@ -2007,6 +2234,9 @@ select_config:
 		err = isp_cmd_apple_ch_ae_metering_mode_set(isp, ch, 3);
 		if (err)
 			return err;
+
+		if (isp->hw->ae_bias_ctrl)
+			isp_ch_configure_legacy_ae_bias(isp, ch);
 
 		err = isp_cmd_ch_ae_stability_set(isp, ch, 32);
 		if (err)
@@ -2315,6 +2545,8 @@ int apple_isp_start_capture(struct apple_isp *isp)
 			dev_warn(isp->dev,
 				 "H17 post-start AE metering failed: %d\n",
 				 ret);
+	} else if (!isp_is_p010(isp)) {
+		isp_ch_configure_post_start_3a(isp, isp->current_ch);
 	}
 
 	return 0;

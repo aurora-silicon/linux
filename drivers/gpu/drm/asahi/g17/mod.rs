@@ -1100,9 +1100,8 @@ impl Firmware {
         // Prefer the fast M5 status-config power target; fall back to Region C if absent.
         let cap = if self.apply_power_target(active_cap) { 0 } else { raw_cap };
         // Without the budget controller (not requested, or the SoC die zone or its passive trip
-        // gone) only the fan assistance and the cap run (FanBoost::apply). A budget the
-        // controller left below the calibrated maximum (or the cap) goes back, and a failed write
-        // is retried.
+        // gone) only the cap runs. A budget the controller left below the calibrated maximum (or
+        // the cap) goes back, and a failed write is retried.
         if !thermal::enabled() {
             let cap = if busy { cap } else { 0 };
             if let Ok(current) = self.init.m5_power_budget() {
@@ -1112,7 +1111,7 @@ impl Firmware {
                 self.publish_budget(budget);
             }
             let again = busy || fans || self.governor.pending() || self.power_target.pending();
-            return Some((again, thermal::CpuAdvice::Release, busy));
+            return Some((again, thermal::CpuAdvice::Release, false));
         }
         let Ok(current) = self.init.m5_power_budget() else {
             return Some((self.power_target.pending(), thermal::CpuAdvice::Release, false));
@@ -3619,6 +3618,14 @@ impl gpu::Gpu for Gpu {
     }
 
     fn supports_vm_status(&self) -> bool {
+        true
+    }
+
+    fn supports_gem_residency(&self) -> bool {
+        true
+    }
+
+    fn supports_bounded_reclaim(&self) -> bool {
         true
     }
 

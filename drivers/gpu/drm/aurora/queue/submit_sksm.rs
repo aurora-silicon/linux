@@ -7,7 +7,8 @@ use super::*;
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn commit_cmd_submit_meta(
-    slot: &StampSlot, stamp_val: u64, kick: u64, long: bool, traversal: bool, ticks: *const u64,
+    slot: &StampSlot, stamp_val: u64, src: Option<fence::EngineKick>, kick: u64,
+    long: bool, traversal: bool, ticks: *const u64,
     cmd: &DecodedCmd, has_replay: bool, head: &mut Option<KBox<Deferred>>,
     prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>,
 ) {
@@ -24,7 +25,8 @@ fn commit_cmd_submit_meta(
     } else {
         None
     };
-    if let Some(unattached) = slot.set_submit_meta(stamp_val, kick, long, traversal, ticks, ts) {
+    let unattached = slot.set_submit_meta(stamp_val, src, kick, long, traversal, ticks, ts);
+    if let Some(unattached) = unattached {
         if has_replay {
             if let Some(r) = head.as_deref_mut().and_then(|h| {
                 let next = h.next;
@@ -164,7 +166,8 @@ impl Queue {
         let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
         rollback.commit();
         let (wn_held, wn_kicks) = wn_turn.commit(
-            comp_slot, stamp_val, sc.ctx.cpu(), prep_rgen, cmd.has_timestamps, COMPUTE_WN_KICKS,
+            comp_slot, stamp_val, sc.ctx.cpu(), sc.ctx.va(), prep_rgen, cmd.has_timestamps,
+            COMPUTE_WN_KICKS,
         );
         let (wn_word, wn_idx) = (wn_held.word, wn_held.idx);
         compute_wn[comp_ch].open = Some(wn_held);
@@ -175,12 +178,31 @@ impl Queue {
         sc.needs_steady_cfg = cfg_update;
         let (prev_ts, kick_ts) = self.fw.qid_next_ts(comp_qid);
         let (ticks_cpu, ts_va) = sc.ticks(rslot);
+        let parent_ts = sc.kick_parent.take(prev_ts);
+        let mut comp_deps = [(0u32, 0u64, 0u64);
+            RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
+        let mut comp_deps_len = 0;
+        for dep in comp_prior_render.iter().flatten() {
+            comp_deps[comp_deps_len] = *dep;
+            comp_deps_len += 1;
+        }
+        comp_deps[comp_deps_len..comp_deps_len + chan_deps_len]
+            .copy_from_slice(&chan_deps[..chan_deps_len]);
+        comp_deps_len += chan_deps_len;
+        let own_qid = (!is_m5).then_some(comp_qid);
+        let fw_taken = fw_waits.take_for_qid(
+            true, comp_ch, own_qid, &mut comp_deps[comp_deps_len..],
+        );
+        comp_deps_len += fw_taken;
+        let src = is_m5.then(|| {
+            let parent = if parent_retired { 0 } else { parent_ts };
+            self.usage.wait_for(comp_qid, kick_ts, parent, &comp_deps[..comp_deps_len])
+        });
         commit_cmd_submit_meta(
-            comp_slot, stamp_val, kick_ts, long, !is_m5 && cmd.compute_ray.gen1.enabled(),
+            comp_slot, stamp_val, src, kick_ts, long, !is_m5 && cmd.compute_ray.gen1.enabled(),
             if !is_m5 { ticks_cpu.cast_const().cast() } else { core::ptr::null() },
             cmd, has_replay, head, prepared_ts,
         );
-        let parent_ts = sc.kick_parent.take(prev_ts);
         let parent_pipelined = parent_ts == 0 || parent_retired;
         sc.submitted = sc.submitted.wrapping_add(1);
         sc.pool_used = true;
@@ -298,21 +320,6 @@ impl Queue {
                 (mc, None)
             }
         };
-        let mut comp_deps = [(0u32, 0u64, 0u64);
-            RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
-        let mut comp_deps_len = 0;
-        for dep in comp_prior_render.iter().flatten() {
-            comp_deps[comp_deps_len] = *dep;
-            comp_deps_len += 1;
-        }
-        comp_deps[comp_deps_len..comp_deps_len + chan_deps_len]
-            .copy_from_slice(&chan_deps[..chan_deps_len]);
-        comp_deps_len += chan_deps_len;
-        let own_qid = (!is_m5).then_some(comp_qid);
-        let fw_taken = fw_waits.take_for_qid(
-            true, comp_ch, own_qid, &mut comp_deps[comp_deps_len..],
-        );
-        comp_deps_len += fw_taken;
         let ke_off = kick_entry_off(kick_ts);
         let j813 = is_m5 && crate::chip::m5_board().j813_forms;
         let g17p_regs = is_m5 && crate::chip::m5_board().g17p_regs;
@@ -729,7 +736,8 @@ impl Queue {
         sr.tvb_last_pub_ns = pub_now;
         self.arm_tvb_idle_work(TVB_SHRINK_IDLE_MS);
         let (wn_held, wn_kicks) = wn_turn.commit(
-            rend_slot, stamp_val, sr.ctx.cpu(), prep_rgen, cmd.has_timestamps, RENDER_WN_KICKS,
+            rend_slot, stamp_val, sr.ctx.cpu(), sr.ctx.va(), prep_rgen, cmd.has_timestamps,
+            RENDER_WN_KICKS,
         );
         let (wn_word, wn_idx) = (wn_held.word, wn_held.idx);
         render_wn[rend_pair].open = Some(wn_held);
@@ -739,7 +747,8 @@ impl Queue {
         let (prev_ts, kick_ts) = self.fw.qid_next_ts(sr.ta_qid);
         let _ = self.fw.qid_next_ts(sr.fs_qid);
         commit_cmd_submit_meta(
-            rend_slot, stamp_val, kick_ts, long, false, core::ptr::null(),
+            rend_slot, stamp_val, is_m5.then(|| fence::EngineKick::new(fs_qid)), kick_ts,
+            long, false, core::ptr::null(),
             cmd, has_replay, head, prepared_ts,
         );
         let ancestor = (ordinal > 0).then(|| prev_ts.wrapping_sub(1) & ((1u64 << 40) - 1));
@@ -1174,24 +1183,24 @@ impl Queue {
                 sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
                 &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
                 ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce,
-                cmd.render_ray[0].scratch.enabled(), last,
+                cmd.render_ray[0].scratch(), last,
             );
             encode_sksm_render_fs_kick(
                 sr, &fs_comp_deps[..fs_comp_n], is_m5, j813, g17d, prio, kick_ts, prev_ts,
                 m5_order.fs_parent_class, ke_off, fs_desc_fw_va, fs_desc_low_va, qos_slot, fs_rce,
-                ancestor, cmd.render_ray[1].scratch.enabled(),
+                ancestor, cmd.render_ray[1].scratch(),
             );
         } else {
             encode_sksm_render_fs_kick(
                 sr, &fs_comp_deps[..fs_comp_n], is_m5, j813, g17d, prio, kick_ts, prev_ts,
                 m5_order.fs_parent_class, ke_off, fs_desc_fw_va, fs_desc_low_va, qos_slot, fs_rce,
-                ancestor, cmd.render_ray[1].scratch.enabled(),
+                ancestor, cmd.render_ray[1].scratch(),
             );
             encode_sksm_render_ta_kick(
                 sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
                 &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
                 ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce,
-                cmd.render_ray[0].scratch.enabled(), last,
+                cmd.render_ray[0].scratch(), last,
             );
             publish_qos(sr);
             if sr.registered != Some(prio) {
@@ -1300,6 +1309,10 @@ impl Queue {
             let invalidate = m5_render_ksm_invalidate(sr.registered, prio);
             if m5_pair_busy && !configure && !g17d {
                 db.flush();
+                // `sksm_try_advance_m5_render_pair` pokes KSM hardware immediately even when
+                // `db` had no pending doorbells or falls back to the work ring; record a ring
+                // so `kick_core` closes all open `SharedWn`s after this submit.
+                db.note_hw_ring();
                 // SAFETY: `fs_support` & `ta_support` cover `SKSM_SUPPORT_STAMP_OFF`.
                 let (fs_sp, ta_sp) = unsafe {
                     (
@@ -1448,16 +1461,30 @@ impl Queue {
 
     #[inline(never)]
     pub(super) fn find_sksm_render_join(&self, g: &mut QueueInner, cmd: &DecodedCmd) -> Option<usize> {
-        if g.render_live.is_none() || cmd.attachments.count == 0 {
-            return None;
-        }
-        let after = cross_pair_prior(cmd, true)?;
-        let mut fp = g.render_scratch_fp.take()?;
-        fp.fill_in_vm(cmd, &self.vm);
-        let pair = self.render_overlap(g, &fp, None, after).map(|(pair, _, _)| pair);
-        g.render_scratch_fp = Some(fp);
-        g.render_scratch_fp_valid = true;
-        pair
+        let overlap = if g.render_live.is_some() && cmd.attachments.count != 0 {
+            if let Some(after) = cross_pair_prior(cmd, true) {
+                if let Some(mut fp) = g.render_scratch_fp.take() {
+                    fp.fill_in_vm(cmd, &self.vm);
+                    let pair = self.render_overlap(g, &fp, None, after).map(|(pair, _, _)| pair);
+                    g.render_scratch_fp = Some(fp);
+                    g.render_scratch_fp_valid = true;
+                    pair
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        m5_dep_render_join(
+            self.spec.is_m5_family(),
+            &g.render_log,
+            self.render_retired(g),
+            cmd,
+            overlap,
+        )
     }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]

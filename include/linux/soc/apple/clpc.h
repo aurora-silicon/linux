@@ -24,6 +24,7 @@ unsigned int apple_clpc_gpu_power_cap(struct apple_clpc_gpu *gpu);
 unsigned int apple_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
 					    unsigned int *max_level);
 enum platform_profile_option apple_clpc_gpu_profile(const struct apple_clpc_gpu *gpu);
+enum platform_profile_option apple_clpc_active_profile(void);
 void apple_clpc_gpu_put(struct apple_clpc_gpu *gpu);
 /* Optional, single-publisher input: success with NULL means no provider. */
 int apple_clpc_ane_get(struct device *dev, struct apple_clpc_ane **out);
@@ -69,6 +70,11 @@ static inline unsigned int apple_clpc_gpu_power_cap_level(struct apple_clpc_gpu 
 
 static inline enum platform_profile_option
 apple_clpc_gpu_profile(const struct apple_clpc_gpu *gpu)
+{
+	return PLATFORM_PROFILE_BALANCED;
+}
+
+static inline enum platform_profile_option apple_clpc_active_profile(void)
 {
 	return PLATFORM_PROFILE_BALANCED;
 }

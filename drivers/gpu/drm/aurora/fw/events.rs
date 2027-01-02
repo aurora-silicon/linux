@@ -241,7 +241,11 @@ pub(crate) struct FeedDetector {
     max_refill_ticks: u64,
     min_run_ticks: u64,
     turnaround_busy_sum_ticks: u64,
+    busy_window_ticks: u64,
     last_end: AtomicU64,
+    busy_win_start: AtomicU64,
+    busy_win_prev: AtomicU64,
+    busy_win_cur: AtomicU64,
     last_start: AtomicU64,
     exec_ticks: AtomicU64,
     unmeasured_pass: AtomicBool,
@@ -263,6 +267,9 @@ pub(crate) struct FeedDetector {
 impl FeedDetector {
     const MAX_REFILL_PER_SEC: u64 = 500;
     const FEED_MIN_RUN_PER_SEC: u64 = 125;
+    const BUSY_WINDOW_PER_SEC: u64 = 5;
+    const TURNAROUND_ENTER_BUSY_PERMILLE: u32 = 600;
+    const TURNAROUND_HOLD_BUSY_PERMILLE: u32 = 450;
     const EWMA_WINDOW: u64 = 8;
     const STREAK_ON: u32 = 8;
     const STREAK_MAX: u32 = 64;
@@ -279,7 +286,11 @@ impl FeedDetector {
             max_refill_ticks: counter_hz / Self::MAX_REFILL_PER_SEC, min_run_ticks,
             turnaround_busy_sum_ticks: (counter_hz / Self::TURNAROUND_MAX_PASS_PER_SEC)
                 * Self::EWMA_WINDOW,
+            busy_window_ticks: counter_hz / Self::BUSY_WINDOW_PER_SEC,
             last_end: AtomicU64::new(0),
+            busy_win_start: AtomicU64::new(0),
+            busy_win_prev: AtomicU64::new(0),
+            busy_win_cur: AtomicU64::new(0),
             last_start: AtomicU64::new(0),
             exec_ticks: AtomicU64::new(0),
             unmeasured_pass: AtomicBool::new(false),
@@ -312,6 +323,97 @@ impl FeedDetector {
         next
     }
 
+    fn busy_share_permille(prev: u64, cur: u64, offset: u64, w: u64) -> u32 {
+        if w == 0 {
+            return 0;
+        }
+        let prev = prev.min(w);
+        let cur = cur.min(w);
+        let prev_weight = w.saturating_sub(offset.min(w));
+        let prev_contrib = match prev.checked_mul(prev_weight) {
+            Some(prod) => prod / w,
+            None => (prev / 1000).saturating_mul(prev_weight) / (w / 1000).max(1),
+        };
+        crate::power::permille_of(cur.saturating_add(prev_contrib).min(w), w)
+    }
+
+    fn note_busy_window(&self, eff_start: u64, end: u64) -> u32 {
+        let w = self.busy_window_ticks;
+        if w == 0 || end <= eff_start {
+            return 0;
+        }
+        let global_busy = end - eff_start;
+        let mut win_start = self.busy_win_start.load(Ordering::Acquire);
+        if win_start == 0 {
+            win_start = match self.busy_win_start.compare_exchange(
+                0,
+                eff_start,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => eff_start,
+                Err(actual) => actual,
+            };
+        }
+        let elapsed = end.saturating_sub(win_start);
+        if elapsed < w {
+            let cur = self
+                .busy_win_cur
+                .fetch_add(global_busy, Ordering::AcqRel)
+                .saturating_add(global_busy);
+            let prev = self.busy_win_prev.load(Ordering::Acquire);
+            return Self::busy_share_permille(prev, cur, elapsed, w);
+        }
+        let steps = elapsed / w;
+        let (new_start, in_old, in_prev, in_new) = if steps == 1 {
+            let boundary = win_start.saturating_add(w);
+            let in_old = boundary.saturating_sub(eff_start.max(win_start));
+            let in_new = end.saturating_sub(eff_start.max(boundary));
+            (boundary, in_old, 0, in_new)
+        } else if eff_start >= win_start.saturating_add(w.saturating_mul(2)) {
+            let pass_span = end.saturating_sub(eff_start);
+            if pass_span >= w {
+                let rem = pass_span % w;
+                (end.saturating_sub(rem), 0, w, rem)
+            } else {
+                (eff_start, 0, 0, pass_span)
+            }
+        } else {
+            let boundary = win_start.saturating_add(steps.saturating_mul(w));
+            let prev_start = boundary.saturating_sub(w);
+            let in_prev = boundary.saturating_sub(eff_start.max(prev_start));
+            let in_new = end.saturating_sub(eff_start.max(boundary));
+            (boundary, 0, in_prev, in_new)
+        };
+        let new_cur = in_new.min(w);
+        if self
+            .busy_win_start
+            .compare_exchange(win_start, new_start, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let old_cur = self.busy_win_cur.swap(new_cur, Ordering::AcqRel);
+            let new_prev = if steps == 1 {
+                old_cur.saturating_add(in_old).min(w)
+            } else {
+                in_prev.min(w)
+            };
+            self.busy_win_prev.store(new_prev, Ordering::Release);
+            return Self::busy_share_permille(
+                new_prev,
+                new_cur,
+                end.saturating_sub(new_start),
+                w,
+            );
+        }
+        let cur = self
+            .busy_win_cur
+            .fetch_add(global_busy, Ordering::AcqRel)
+            .saturating_add(global_busy);
+        let cur_start = self.busy_win_start.load(Ordering::Acquire);
+        let prev = self.busy_win_prev.load(Ordering::Acquire);
+        Self::busy_share_permille(prev, cur, end.saturating_sub(cur_start), w)
+    }
+
     #[cfg(CONFIG_KUNIT)]
     pub(crate) fn note(&self, context: u32, start: u64, end: u64, now_ns: u64) {
         self.note_pass(context, start, end, now_ns, true);
@@ -332,12 +434,13 @@ impl FeedDetector {
             }
             return;
         }
+        let eff_start = if global_prev == 0 || start >= global_prev { start } else { global_prev };
+        let busy_permille = self.note_busy_window(eff_start, end);
         if measured {
             let prev_start = self.last_start.fetch_max(start, Ordering::AcqRel);
             if prev_start != 0 && start < prev_start {
                 self.unmeasured_pass.store(true, Ordering::Release);
             } else {
-                let eff_start = start.max(global_prev);
                 self.exec_ticks.fetch_add(end - eff_start, Ordering::Relaxed);
             }
         }
@@ -407,11 +510,16 @@ impl FeedDetector {
         };
         if streak < Self::STREAK_ON { return; }
         let refill_bound = idle_sum.saturating_mul(4) >= busy_sum;
-        let turnaround_div = if self.active.load(Ordering::Acquire) {
-            Self::TURNAROUND_HOLD_DIV
-        } else { Self::TURNAROUND_ENTER_DIV };
-        let turnaround_exposed = busy_sum <= self.turnaround_busy_sum_ticks
+        let hold = self.active.load(Ordering::Acquire)
+            && now_ns < self.until.load(Ordering::Acquire);
+        let (turnaround_div, turnaround_busy_min) = if hold {
+            (Self::TURNAROUND_HOLD_DIV, Self::TURNAROUND_HOLD_BUSY_PERMILLE)
+        } else {
+            (Self::TURNAROUND_ENTER_DIV, Self::TURNAROUND_ENTER_BUSY_PERMILLE)
+        };
+        let turnaround_candidate = busy_sum <= self.turnaround_busy_sum_ticks
             && idle_sum.saturating_mul(turnaround_div) >= busy_sum;
+        let turnaround_exposed = turnaround_candidate && busy_permille >= turnaround_busy_min;
         if refill_bound || turnaround_exposed {
             if ctx_sustained {
                 self.until.fetch_max(now_ns.saturating_add(Self::FEED_LINGER_NS), Ordering::AcqRel);
@@ -419,7 +527,7 @@ impl FeedDetector {
                     self.pending.store(true, Ordering::Release);
                 }
             }
-        } else {
+        } else if !turnaround_candidate {
             self.bound_until
                 .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
         }
@@ -466,10 +574,23 @@ const COMP_RECORD_BYTES: usize = 0x40;
 
 const COMP_TIME_MASK: u64 = 0x003f_ffff_ffff_ffff;
 
-pub(super) struct CompScan {
+pub(crate) fn decode_compute_record_control(control: u64) -> (usize, u64) {
+    let qid = ((control >> 9) & 0x7f) as usize;
+    let kick =
+        (((control >> 8) & 0x00ff_ffff_ff00) | ((control >> 48) & 0xff)) & 0xff_ffff_ffff;
+    (qid, kick)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct UnfinishedCompRecord {
+    pub(super) at: usize,
+    pub(super) first_start: u64,
+}
+
+pub(crate) struct CompScan {
     pub(super) next: usize,
     pub(super) seen: KVec<u64>,
-    pub(super) unfinished: [Option<usize>; COMP_UNFINISHED],
+    pub(super) unfinished: [Option<UnfinishedCompRecord>; COMP_UNFINISHED],
     pub(super) resynced_at: u64,
 }
 
@@ -480,10 +601,101 @@ impl CompScan {
         Self { next: 0, seen: KVec::new(), unfinished: [None; COMP_UNFINISHED], resynced_at: 0 }
     }
 
-    fn read_again(&mut self, at: usize) {
-        if self.unfinished.contains(&Some(at)) { return; }
-        self.unfinished.rotate_right(1);
-        self.unfinished[0] = Some(at);
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn new_for_test(slots: usize) -> Result<Self> {
+        let seen = KVec::from_elem(0u64, slots, GFP_KERNEL)?;
+        Ok(Self { seen, ..Self::empty() })
+    }
+
+    fn read_again(&mut self, at: usize, start: u64) {
+        if let Some(u) = self.unfinished.iter_mut().flatten().find(|u| u.at == at) {
+            u.first_start = crate::fence::merge_earliest_start(u.first_start, start);
+            return;
+        }
+        let drop_at = self.unfinished.iter().position(Option::is_none)
+            .unwrap_or(COMP_UNFINISHED - 1);
+        self.unfinished[..=drop_at].rotate_right(1);
+        self.unfinished[0] = Some(UnfinishedCompRecord { at, first_start: start });
+    }
+
+    fn take_unfinished(&mut self, at: usize) -> Option<UnfinishedCompRecord> {
+        for slot in &mut self.unfinished {
+            if slot.is_some_and(|u| u.at == at) {
+                return slot.take();
+            }
+        }
+        None
+    }
+
+    pub(crate) fn fold_step(
+        &mut self,
+        mut read_record: impl FnMut(usize) -> (u64, u64, u64),
+        mut on_complete: impl FnMut(u64, u64, u64),
+    ) {
+        let cap = self.seen.len();
+        if cap == 0 {
+            return;
+        }
+        for i in 0..COMP_UNFINISHED {
+            let Some(u) = self.unfinished[i] else { continue; };
+            let (control, start, end) = read_record(u.at);
+            if control != self.seen[u.at] {
+                self.unfinished[i] = None;
+            } else if start != 0 && end >= start {
+                self.unfinished[i] = None;
+                let earliest = crate::fence::merge_earliest_start(u.first_start, start);
+                on_complete(control, earliest, end);
+            } else if start != 0 {
+                self.unfinished[i] = Some(UnfinishedCompRecord {
+                    at: u.at,
+                    first_start: crate::fence::merge_earliest_start(u.first_start, start),
+                });
+            }
+        }
+        for _ in 0..cap {
+            let at = self.next;
+            let (control, start, end) = read_record(at);
+            if control == self.seen[at] { break; }
+            self.seen[at] = control;
+            self.next = (at + 1) % cap;
+            self.take_unfinished(at);
+            if control == 0 { continue; }
+            if start == 0 || end < start {
+                self.read_again(at, start);
+            } else {
+                on_complete(control, start, end);
+            }
+        }
+    }
+
+    pub(crate) fn resync(
+        &mut self,
+        mut read_record: impl FnMut(usize) -> (u64, u64, u64),
+        mut on_complete: impl FnMut(u64, u64, u64),
+    ) {
+        let cap = self.seen.len();
+        if cap == 0 {
+            return;
+        }
+        let mut newest: Option<(usize, u64)> = None;
+        for at in 0..cap {
+            let (control, start, end) = read_record(at);
+            let old_seen = self.seen[at];
+            self.seen[at] = control;
+            if control != old_seen {
+                self.take_unfinished(at);
+            }
+            if control == 0 { continue; }
+            if newest.is_none_or(|(_, latest)| end > latest) { newest = Some((at, end)); }
+            if start != 0 && end >= start {
+                let first_start = self.take_unfinished(at).map_or(0, |u| u.first_start);
+                let earliest = crate::fence::merge_earliest_start(first_start, start);
+                on_complete(control, earliest, end);
+            } else {
+                self.read_again(at, start);
+            }
+        }
+        self.next = newest.map_or(0, |(at, _)| (at + 1) % cap);
     }
 }
 
@@ -534,6 +746,40 @@ pub(crate) unsafe fn take_event(
     unsafe { core::ptr::write_volatile(consumer, cons.to_le()) };
     shim::dsb_sy();
     Some((tag, words))
+}
+
+#[inline]
+pub(crate) fn any_active_slot_in_flight_except(
+    active: &ActiveSlotMask, slots: &[Option<SlotEntry>], ignore_mask: u128,
+    mut clear_idle: impl FnMut(u32, &StampSlot),
+) -> bool {
+    const_assert!(MAX_QIDS <= u128::BITS);
+    for idx in active.snapshot().iter() {
+        let Some(ent) = slots.get(idx).and_then(Option::as_ref) else {
+            active.clear(idx as u32);
+            continue;
+        };
+        if ent.slot.in_flight() > 0 {
+            if (ignore_mask & (1u128 << idx)) == 0 {
+                return true;
+            }
+            continue;
+        }
+        clear_idle(idx as u32, &ent.slot);
+    }
+    false
+}
+
+#[inline]
+pub(crate) fn slots_work_left_except(
+    active: &ActiveSlotMask, slots: &[Option<SlotEntry>], ignore_mask: u128,
+) -> (usize, usize) {
+    const_assert!(MAX_QIDS <= u128::BITS);
+    active.snapshot().iter()
+        .filter(|&idx| (ignore_mask & (1u128 << idx)) == 0)
+        .filter_map(|idx| slots.get(idx).and_then(Option::as_ref))
+        .map(|ent| ent.slot.in_flight()).filter(|&n| n > 0)
+        .fold((0, 0), |(jobs, queues), n| (jobs + n, queues + 1))
 }
 
 impl Firmware {
@@ -618,18 +864,22 @@ impl Firmware {
     }
 
     #[inline]
-    pub(super) fn any_active_in_flight_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
-        for idx in self.active_slots.snapshot().iter() {
-            let Some(ent) = slots[idx].as_ref() else {
-                self.active_slots.clear(idx as u32);
-                continue;
-            };
-            if ent.slot.in_flight() > 0 {
-                return true;
-            }
-            self.clear_slot_if_idle(idx as u32, &ent.slot);
-        }
-        false
+    pub(super) fn any_active_in_flight_locked_except(
+        &self, slots: &[Option<SlotEntry>; MAX_QIDS as usize], ignore_mask: u128,
+    ) -> bool {
+        any_active_slot_in_flight_except(
+            &self.active_slots,
+            slots.as_slice(),
+            ignore_mask,
+            |ev, slot| self.clear_slot_if_idle(ev, slot),
+        )
+    }
+
+    #[inline]
+    pub(super) fn any_active_in_flight_locked(
+        &self, slots: &[Option<SlotEntry>; MAX_QIDS as usize],
+    ) -> bool {
+        self.any_active_in_flight_locked_except(slots, 0)
     }
 
     #[inline]
@@ -1170,26 +1420,10 @@ impl Firmware {
         if scan.seen.len() != COMP_RECORDS { return; }
         let slots = self.slots.lock();
         core::sync::atomic::fence(Ordering::Acquire);
-        for i in 0..COMP_UNFINISHED {
-            let Some(at) = scan.unfinished[i] else { continue; };
-            let (control, start, end) = Self::compute_record(ring, at);
-            if control != scan.seen[at] {
-                scan.unfinished[i] = None;
-            } else if start != 0 && end != 0 {
-                scan.unfinished[i] = None;
-                Self::hand_compute_record(&slots[..], control, start, end);
-            }
-        }
-        for _ in 0..COMP_RECORDS {
-            let at = scan.next;
-            let (control, start, end) = Self::compute_record(ring, at);
-            if control == scan.seen[at] { break; }
-            scan.seen[at] = control;
-            scan.next = (at + 1) % COMP_RECORDS;
-            if start == 0 || end == 0 {
-                scan.read_again(at);
-            } else { Self::hand_compute_record(&slots[..], control, start, end); }
-        }
+        scan.fold_step(
+            |at| Self::compute_record(ring, at),
+            |control, start, end| Self::hand_compute_record(&slots[..], control, start, end),
+        );
         let missing = events.iter().enumerate().any(|(w, &mask)| {
             (0..32).filter(|b| mask & (1 << b) != 0).any(|b| {
                 slots.get(w * 32 + b).and_then(Option::as_ref).is_some_and(|ent| {
@@ -1203,17 +1437,10 @@ impl Firmware {
         if !missing || now.wrapping_sub(scan.resynced_at) < shim::timer_freq() / 10 { return; }
         scan.resynced_at = now;
         core::sync::atomic::fence(Ordering::Acquire);
-        let mut newest: Option<(usize, u64)> = None;
-        for at in 0..COMP_RECORDS {
-            let (control, start, end) = Self::compute_record(ring, at);
-            scan.seen[at] = control;
-            if control == 0 { continue; }
-            if newest.is_none_or(|(_, latest)| end > latest) { newest = Some((at, end)); }
-            if start != 0 && end != 0 {
-                Self::hand_compute_record(&slots[..], control, start, end);
-            } else { scan.read_again(at); }
-        }
-        scan.next = newest.map_or(0, |(at, _)| (at + 1) % COMP_RECORDS);
+        scan.resync(
+            |at| Self::compute_record(ring, at),
+            |control, start, end| Self::hand_compute_record(&slots[..], control, start, end),
+        );
     }
 
     fn compute_record(ring: *mut u8, at: usize) -> (u64, u64, u64) {
@@ -1228,9 +1455,7 @@ impl Firmware {
     }
 
     fn hand_compute_record(slots: &[Option<SlotEntry>], control: u64, start: u64, end: u64) {
-        let qid = ((control >> 9) & 0x7f) as usize;
-        let kick =
-            (((control >> 8) & 0x00ff_ffff_ff00) | ((control >> 48) & 0xff)) & 0xff_ffff_ffff;
+        let (qid, kick) = decode_compute_record_control(control);
         if let Some(ent) = slots.get(qid).and_then(Option::as_ref) {
             ent.slot.note_compute_record(kick, start, end);
         }
@@ -1336,7 +1561,11 @@ impl Firmware {
     }
 
     pub(super) fn any_work_in_flight(&self) -> bool {
+        self.any_work_in_flight_except(0)
+    }
+
+    pub(super) fn any_work_in_flight_except(&self, ignore_mask: u128) -> bool {
         let slots = self.slots.lock();
-        self.any_active_in_flight_locked(&slots)
+        self.any_active_in_flight_locked_except(&slots, ignore_mask)
     }
 }

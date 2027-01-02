@@ -53,7 +53,7 @@ struct apple_atcphy {
     bool sleep_dead;
 
     const struct atcphy_hw *hw;
-    struct { unsigned char *core, *lpdptx, *lioa, *pipehandler, *usb2phy, *usb2evt; } regs;
+    struct { unsigned char *core, *lpdptx, *lioa, *pipehandler, *usb2phy, *usb2evt, *dp_clock; } regs;
     struct reset_controller_dev rcdev;
     void *dev;
     int lock, dp_link_rate;
@@ -74,6 +74,7 @@ struct apple_atcphy {
     bool idle_rpm, rpm_held;
     unsigned int tunnel_rate, tunnel_users;
     struct { bool aux, pll; unsigned int pairs, rate; } dp_t8122;
+    struct { unsigned int rate, lanes; } dp_t8152;
     enum atcphy_mode mode, typec_mode;
     enum atcphy_pipehandler_state pipe_state;
 };
@@ -186,6 +187,10 @@ static int __attribute__((unused)) atcphy_configure_pipehandler_usb3_host_t8152(
 { (void)p; assert(false); return -EOPNOTSUPP; }
 static void __attribute__((unused)) atcphy_lanes_down_t8152(struct apple_atcphy *p)
 { (void)p; assert(false); }
+static int __attribute__((unused)) atcphy_t8152_dp_start(struct apple_atcphy *p, enum atcphy_mode mode)
+{ (void)p; (void)mode; assert(false); return -EOPNOTSUPP; }
+static int __attribute__((unused)) atcphy_t8152_dp_stop(struct apple_atcphy *p)
+{ (void)p; assert(false); return -EOPNOTSUPP; }
 
 
 ''')
@@ -2444,8 +2449,9 @@ struct apple_atcphy {
     unsigned char tunnel_dpin_rate[2];
     unsigned int tunnel_rate, tunnel_users;
     struct { bool aux, pll; unsigned int pairs, rate; } dp_t8122;
+    struct { unsigned int rate, lanes; } dp_t8152;
     const struct atcphy_hw *hw;
-    struct { unsigned char *core, *lpdptx, *lioa, *pipehandler; } regs;
+    struct { unsigned char *core, *lpdptx, *lioa, *pipehandler, *dp_clock; } regs;
     void *dev;
     int lock, dp_link_rate;
     bool fixed_usb2, fixed_usb3, fixed_ss, cio_only, host_active, dwc3_running, swap_lanes, ss_tunables, usb3_tunables, dp_tunables;
@@ -2534,6 +2540,10 @@ static int __attribute__((unused)) atcphy_configure_pipehandler_usb3_host_t8132(
 { (void)p; assert(false); return -EOPNOTSUPP; }
 static void __attribute__((unused)) atcphy_lanes_down_t8152(struct apple_atcphy *p)
 { (void)p; assert(false); }
+static int __attribute__((unused)) atcphy_t8152_dp_start(struct apple_atcphy *p, enum atcphy_mode mode)
+{ (void)p; (void)mode; assert(false); return -EOPNOTSUPP; }
+static int __attribute__((unused)) atcphy_t8152_dp_stop(struct apple_atcphy *p)
+{ (void)p; assert(false); return -EOPNOTSUPP; }
 
 
 static int atcphy_park_pipehandler(struct apple_atcphy *p, bool keep_dp)

@@ -475,7 +475,10 @@ impl Queue {
             if is_compute {
                 computes = true;
                 let cost = cmd.compute.compute_flags & ring::COST_MASK;
-                if cost != 0 && cmd.compute.prior_compute == 0 && cmd.compute.compute_flags
+                if self.spec.compute_placement()
+                    && cost != 0
+                    && cmd.compute.prior_compute == 0
+                    && cmd.compute.compute_flags
                         & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION != 0
                     && compute_spread(cost, self.stamp_slot.sustained()) {
                     channels = COMPUTE_CHANNELS_MAX;
@@ -741,7 +744,9 @@ impl Queue {
             )?;
             if let Built::Returned(sc) = built {
                 let qid = sc.qid;
-                if self.release_sksm_compute(sc, &self.stamp_slot, &mut None, false) {
+                if self.release_sksm_compute(
+                    sc, &self.stamp_slot, &mut None, &mut SksmReleaseFailure::NONE,
+                ) {
                     let _ = self.qid.compare_exchange(
                         qid, NO_QID, Ordering::AcqRel, Ordering::Acquire,
                     );
@@ -789,7 +794,9 @@ impl Queue {
                 },
             )?;
             if let Built::Returned(sr) = built {
-                if self.release_sksm_render(sr, &self.render_stamp_slot, &mut None, false) {
+                if self.release_sksm_render(
+                    sr, &self.render_stamp_slot, &mut None, SksmReleaseFailure::NONE,
+                ) {
                     self.vm.note_quarantine();
                 }
             }
@@ -830,7 +837,9 @@ impl Queue {
                             shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
                         Some(sib)
                     };
-                    if let Some(sib) = rejected { self.unbuild_compute_sibling(sib); }
+                    if let Some(sib) = rejected {
+                        self.unbuild_compute_sibling(sib, SksmReleaseFailure::NONE);
+                    }
                 } else {
                     self.inner.lock().sibling_backoff_until =
                         shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
@@ -923,7 +932,9 @@ impl Queue {
                                 (Some(sib), true)
                             };
                             if let Some(mut sib) = rejected {
-                                self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim, false);
+                                self.release_sksm_render(
+                                    sib.graph, &sib.slot, &mut sib.claim, SksmReleaseFailure::NONE,
+                                );
                             }
                             if failed {
                                 self.unclaim_render_sibling_if_unclaimed();
@@ -2004,17 +2015,23 @@ impl Queue {
                 awaited = Some(G17pCompPoolClaim(waits));
             }
             if turn.is_none() { turn = self.fw.sksm_park_turn().try_lock(); }
-            let parked = match park_retry_step(full(), turn.is_some(), &mut not_full) {
+            let step = park_retry_step(
+                full(), turn.is_some(), self.fw.sleep_paused(), self.fw.is_classic_recovering(),
+                &mut not_full,
+            );
+            let parked = match step {
                 ParkStep::Retry => continue,
                 ParkStep::Fail => return Err(e),
                 ParkStep::Wait => false,
                 ParkStep::Park => {
-                    /* Parking releases a graph: a firmware request, never while it sleeps. */
-                    let Some(_gate) = self.fw.try_enter_kick_gate() else { return Err(e); };
-                    /* One second graph at a time: a GPU restart waits for the gate. */
-                    if siblings { self.reclaim_render_siblings(1); }
-                    (siblings && !full())
-                        || park_idle_queue(&self.fw, core::ptr::from_ref(self), park)
+                    /* Closed since the step was chosen: the next step looks again. */
+                    self.fw.try_enter_kick_gate().is_some_and(|_gate| {
+                        /* One second graph at a time: a GPU restart waits for the gate. It may be
+                         * enough, and a queue that holds one is not parked. */
+                        if siblings { self.reclaim_render_siblings(1); }
+                        (siblings && !full())
+                            || park_idle_queue(&self.fw, core::ptr::from_ref(self), park)
+                    })
                 }
             };
             if !parked {
@@ -2434,10 +2451,14 @@ impl Queue {
         };
         Ok(ComputeSibling { graph, slot, claim: Some(claim) })
     }
-    pub(super) fn unbuild_compute_sibling(&self, mut sib: ComputeSibling) {
+    /// Gives back a compute channel, `failure` being the state of its context. Returns whether its
+    /// graph went to the quarantine, which keeps the QID until the graph leaves it.
+    pub(super) fn unbuild_compute_sibling(
+        &self, mut sib: ComputeSibling, mut failure: SksmReleaseFailure,
+    ) -> bool {
         let qid = sib.graph.qid;
-        if !self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim, false) {
-            self.fw.free_qid(qid);
-        }
+        let kept = self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim, &mut failure);
+        if !kept { self.fw.free_qid(qid); }
+        kept
     }
 }

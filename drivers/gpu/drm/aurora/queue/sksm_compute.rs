@@ -226,6 +226,40 @@ impl CtxReturnMark {
     }
 }
 
+/// The QIDs whose queue records ever named a context's scheduler page, and those of them it gave
+/// back. An open queue gives a QID back when it is parked ([`park_idle_queue`]) or loses its second
+/// render pair; another context may run on that QID from then on.
+pub(crate) struct CtxQids {
+    named: [AtomicU64; 2],
+    returned: [AtomicU64; 2],
+}
+
+impl CtxQids {
+    pub(crate) fn new() -> Self {
+        Self {
+            named: [const { AtomicU64::new(0) }; 2], returned: [const { AtomicU64::new(0) }; 2],
+        }
+    }
+    pub(crate) fn note(&self, qid: u32) {
+        if qid < 128 {
+            let (word, bit) = ((qid / 64) as usize, 1u64 << (qid % 64));
+            self.returned[word].fetch_and(!bit, Ordering::Relaxed);
+            self.named[word].fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn give_back(&self, qid: u32) {
+        if qid < 128 {
+            self.returned[(qid / 64) as usize].fetch_or(1u64 << (qid % 64), Ordering::Relaxed);
+        }
+    }
+    fn mask(words: &[AtomicU64; 2]) -> u128 {
+        u128::from(words[0].load(Ordering::Relaxed))
+            | (u128::from(words[1].load(Ordering::Relaxed)) << 64)
+    }
+    pub(crate) fn named(&self) -> u128 { Self::mask(&self.named) }
+    pub(crate) fn held(&self) -> u128 { self.named() & !Self::mask(&self.returned) }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SksmSchedState {
     pub(crate) slot: u8,
@@ -269,8 +303,12 @@ pub(crate) struct SksmContext {
     pub(super) page: FwObj,
     pub(super) mark: CtxReturnMark,
     pub(super) poisoned: AtomicBool,
+    pub(super) failed: AtomicBool,
+    pub(super) traversal_spared: AtomicBool,
+    pub(super) qids_released: AtomicBool,
     pub(super) _charge: gem::MemReservation,
-    pub(super) qids: [core::sync::atomic::AtomicU64; 2],
+    pub(super) asid: core::sync::atomic::AtomicU32,
+    pub(super) qids: CtxQids,
     pub(super) qos_id: u8,
     #[pin]
     pub(super) kill_lock: Mutex<()>,
@@ -283,7 +321,7 @@ pub(crate) struct SksmContext {
 impl SksmContext {
     #[inline(never)]
     pub(super) fn new(
-        ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>, fw: &Arc<Firmware>, asid: u32,
     ) -> Result<Arc<Self>> {
         let mut page = fw.alloc_sksm_context_page_nosync()?;
         if fw.is_killed_sched_page(page.gpu_va) {
@@ -303,11 +341,13 @@ impl SksmContext {
                 page,
                 mark: CtxReturnMark::new(),
                 poisoned: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+                traversal_spared: AtomicBool::new(false),
+                qids_released: AtomicBool::new(false),
                 _charge: charge,
+                asid: core::sync::atomic::AtomicU32::new(asid),
                 qos_id,
-                qids: [
-                    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
-                ],
+                qids: CtxQids::new(),
                 kill_lock <- new_mutex!(()),
                 kill_cookie: core::sync::atomic::AtomicU64::new(0),
                 released: AtomicBool::new(false),
@@ -317,6 +357,17 @@ impl SksmContext {
             GFP_KERNEL,
         )
     }
+    pub(crate) fn asid(&self) -> u32 { self.asid.load(Ordering::Acquire) }
+    pub(crate) fn set_asid(&self, asid: u32) { self.asid.store(asid, Ordering::Release); }
+    pub(crate) fn note_failed(&self) { self.failed.store(true, Ordering::Release); }
+    pub(crate) fn is_failed(&self) -> bool { self.failed.load(Ordering::Acquire) }
+    pub(super) fn note_traversal_spared(&self) {
+        self.traversal_spared.store(true, Ordering::Release);
+    }
+    pub(super) fn traversal_spared(&self) -> bool {
+        self.traversal_spared.load(Ordering::Acquire)
+    }
+    pub(super) fn note_qids_released(&self) { self.qids_released.store(true, Ordering::Release); }
     pub(crate) fn scheduler_va(&self) -> u64 { self.page.gpu_va }
     pub(super) fn va(&self) -> u64 { self.page.gpu_va }
     pub(super) fn work_head_va(&self) -> u64 { self.page.gpu_va + 0x8100 }
@@ -325,13 +376,13 @@ impl SksmContext {
     pub(super) fn cpu(&self) -> *mut u8 { self.page.cpu }
     pub(super) fn note_qid(&self, qid: u32) {
         self.mark.expose();
-        if qid < 128 {
-            self.qids[(qid / 64) as usize].fetch_or(1u64 << (qid % 64), Ordering::Relaxed);
-        }
+        self.qids.note(qid);
     }
-    pub(crate) fn qid_mask(&self) -> u128 {
-        u128::from(self.qids[0].load(Ordering::Relaxed))
-            | (u128::from(self.qids[1].load(Ordering::Relaxed)) << 64)
+    pub(crate) fn qid_mask(&self) -> u128 { self.qids.named() }
+    /// The QIDs whose pending work is this context's own. Another thread may give one back at any
+    /// time, so compare it only with slots that are locked, or registered before it was read.
+    pub(crate) fn active_qid_mask(&self) -> u128 {
+        if self.qids_released.load(Ordering::Acquire) { 0 } else { self.qids.held() }
     }
     pub(crate) fn read_sched_state(&self) -> Option<SksmSchedState> {
         if self.page.cpu.is_null() || self.page.size < 0x38 {
@@ -348,16 +399,19 @@ impl SksmContext {
         Some(SksmSchedState::decode(&bytes))
     }
     pub(crate) fn kill(self: &Arc<Self>, cookie: u64, post: bool, failed: bool) -> u64 {
+        if failed { self.note_failed(); }
         let _guard = self.kill_lock.lock();
         if self.released.load(Ordering::Acquire) { return 0; }
         self.poison();
         let held = self.kill_cookie.load(Ordering::Acquire);
         if held != 0 || !post { return held; }
+        let failed = failed || self.is_failed();
         self.kill_cookie.store(cookie, Ordering::Release);
         self.fw.kill_or_hold(self, cookie, failed);
         cookie
     }
     pub(crate) fn watchdog_kill(&self, cookie: u64) -> Option<bool> {
+        self.note_failed();
         let _guard = self.kill_lock.lock();
         if self.kill_cookie.load(Ordering::Acquire) != 0 || self.released.load(Ordering::Acquire) {
             return None;
@@ -368,10 +422,14 @@ impl SksmContext {
             return Some(false);
         }
         let killed = self.fw.sksm_context_kill(self.scheduler_va(), cookie);
-        if killed { self.poison(); self.kill_cookie.store(cookie, Ordering::Release); }
+        if killed {
+            self.poison();
+            self.kill_cookie.store(cookie, Ordering::Release);
+        }
         Some(killed)
     }
-    pub(super) fn release_scheduler_state(self: &Arc<Self>, fallback_cookie: u64) {
+    pub(super) fn release_scheduler_state(self: &Arc<Self>, fallback_cookie: u64, failed: bool) {
+        if failed { self.note_failed(); }
         let _guard = self.kill_lock.lock();
         if self.kill_cookie.load(Ordering::Acquire) != 0 || self.released.load(Ordering::Acquire) {
             return;
@@ -381,13 +439,15 @@ impl SksmContext {
             self.mark.note_released(self.fw.sksm_control_witnessed());
         } else {
             self.poison();
+            let failed = failed || self.is_failed();
             self.kill_cookie.store(fallback_cookie, Ordering::Release);
-            self.fw.kill_or_hold(self, fallback_cookie, false);
+            self.fw.kill_or_hold(self, fallback_cookie, failed);
         }
     }
     pub(super) fn note_published(&self) { self.mark.expose(); self.published.store(true, Ordering::Relaxed); }
     pub(crate) fn poison(&self) { self.poisoned.store(true, Ordering::Release); }
     pub(super) fn poisoned(&self) -> bool { self.poisoned.load(Ordering::Acquire) }
+    pub(super) fn released(&self) -> bool { self.released.load(Ordering::Acquire) }
     pub(super) fn kill_cookie(&self) -> u64 { self.kill_cookie.load(Ordering::Acquire) }
     pub(super) fn killed(&self) -> bool { self.kill_cookie() != 0 }
 }
@@ -521,6 +581,29 @@ impl BulkScrubJob {
 }
 
 pub(crate) fn release_after_unmap<B>(unmap: impl FnOnce(), bulk: B) { unmap(); drop(bulk); }
+/// Brings a queue's `slot` and the idle graph it takes to one stamp: the graph's (`base`), or the
+/// queue's where that is ahead, as it is once a parked queue ([`park_idle_queue`]) takes another
+/// graph. The graph's stamp cells, in `supports`, then hold the stamp before the next command's, as
+/// they do after a queue close. Left behind, they read as a command still running and, from 2^23
+/// stamps on, as every later command done. Returns whether the cells moved.
+pub(crate) fn carry_stamp(slot: &StampSlot, base: u64, supports: &[&FwObj]) -> bool {
+    slot.set_base(base);
+    let stamp = slot.current_stamp();
+    if stamp == base { return false; }
+    for support in supports {
+        if support.cpu.is_null() || support.size < SKSM_SUPPORT_STAMP_OFF + 64 { continue; }
+        // SAFETY: the cell lies within the `support.size` bytes at `support.cpu`, and no command
+        // writes the cell of an idle graph.
+        unsafe {
+            core::ptr::write_volatile(
+                support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
+                (stamp as u32).wrapping_mul(0x100).to_le(),
+            );
+        }
+        support.clean_range(SKSM_SUPPORT_STAMP_OFF, 64);
+    }
+    true
+}
 pub(super) fn zero_fw_obj(obj: &FwObj) { zero_fw_obj_except(obj, 0, 0); }
 pub(super) fn zero_fw_obj_except(obj: &FwObj, keep_off: usize, keep_len: usize) {
     if obj.cpu.is_null() || obj.size == 0 { return; }
@@ -877,6 +960,10 @@ impl SksmComputeGraph {
         self.held_until_stop || self.observe_kill_ack(was_killed)
     }
 
+    pub(crate) fn kill_scheduled(&self) -> bool {
+        self.held_until_stop || self.kill_cookie != 0
+    }
+
     pub(super) fn v26_counters_settled(&self) -> bool {
         !self.pool_used || self.freelist_counters_settled()
     }
@@ -894,7 +981,7 @@ impl SksmComputeGraph {
     /// still undrained/unsettled after a recovery restart). If `ctx` already carries a kill
     /// cookie, attaches it immediately under the lock; otherwise reserves `seed` on
     /// `self.kill_cookie` so no concurrent sweep can recycle or re-pick the graph while
-    /// `ctx.kill(seed, true, false)` runs outside the quarantine lock.
+    /// `ctx.kill(seed, true, ctx.is_failed())` runs outside the quarantine lock.
     pub(crate) fn begin_v26b123_kill_escalation(
         &mut self, cur_rgen: u64,
     ) -> Option<(Arc<SksmContext>, u64)> {
@@ -1029,7 +1116,10 @@ impl SksmComputeGraph {
             sc.set_context(ctx);
             sc.binding_start = sc.submitted;
             sc.m5_cfg_published = false;
-            stamp_slot.set_base(sc.stamp_base);
+            if carry_stamp(stamp_slot, sc.stamp_base, &[&sc.support]) {
+                sc.last_target_stamp = None;
+            }
+            ctx.set_asid(vm.asid());
             fw.register_slot(
                 qid, stamp_slot.clone(), (sc.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
                 vm.asid(), u32::MAX, Some(sksm_compute_watch(qid, sc.is_m5, ctx)),
@@ -1221,6 +1311,8 @@ impl SksmComputeGraph {
         ctx.note_qid(qid);
         pool.install(&g.fw, fl_slot, &g.fl_ctrl, &g.fl_state);
         g.fw.sync_and_tlbi_fw();
+        carry_stamp(stamp_slot, g.stamp_base, &[&g.support]);
+        ctx.set_asid(vm.asid());
         g.fw.register_slot(
             qid, stamp_slot.clone(), (g.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF, vm.asid(),
             u32::MAX, Some(sksm_compute_watch(qid, g.is_m5, &g.ctx)),
@@ -1433,6 +1525,7 @@ impl SksmComputeGraph {
             QuarantineExit::Free => {
                 fw.finish_slot(qid);
                 g.unbind_pinned_vm();
+                g.ctx.qids.give_back(qid);
                 drop(g);
                 fw.free_qid(qid);
             }
@@ -1459,6 +1552,7 @@ impl SksmComputeGraph {
                 if published {
                     drop(g.ctx.consumed());
                 }
+                g.ctx.qids.give_back(qid);
                 fw.return_sksm_comp_graph(g);
                 if published {
                     fw.release_killed_sched_page(qid);

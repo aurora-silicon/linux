@@ -3403,6 +3403,13 @@ static bool sio_tags_live(struct sio_data *sio)
 	return live;
 }
 
+static __maybe_unused int sio_resume(struct device *dev);
+
+/*
+ * After an error other than -EBUSY or -EAGAIN, runtime PM refuses every later resume, and
+ * after any error the device stays active. So a firmware that did not stop returns -EBUSY,
+ * and one that is gone is restarted here, as no runtime resume follows to do it.
+ */
 static __maybe_unused int sio_suspend(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
@@ -3422,24 +3429,33 @@ static __maybe_unused int sio_suspend(struct device *dev)
 	if (sio_tags_live(sio))
 		return -EBUSY;
 
+	/* An earlier restart failed: there is no firmware to stop. */
+	if (READ_ONCE(sio->rtk_unavailable))
+		goto restart;
+
 	ret = apple_rtkit_sleep_stop(sio->rtk, sio->base + REG_CPU_CONTROL);
 	if (ret) {
 		dev_err(dev, "firmware did not stop for runtime suspend: %d\n", ret);
-		if (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL)) {
-			dev_err(dev, "firmware did not come back\n");
-			/*
-			 * Runtime PM returns dev to RPM_ACTIVE on suspend error:
-			 * keep admission closed until RTKit restarts cleanly.
-			 */
-			WRITE_ONCE(sio->rtk_unavailable, true);
-		}
-		return ret;
+		/* A crashed firmware takes no message, but still counts as on there. */
+		if (!apple_rtkit_is_crashed(sio->rtk) &&
+		    !apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL))
+			return -EBUSY;
+		dev_err(dev, "firmware did not come back\n");
+		/* Keep admission closed until RTKit restarts cleanly. */
+		WRITE_ONCE(sio->rtk_unavailable, true);
+		goto restart;
 	}
 	WRITE_ONCE(sio->rpm_stopped, true);
 	if (sio->commit_registered || sio->commit_stop_registered)
 		apple_sleep_coproc_set_quiesced(dev);
 
 	return 0;
+
+restart:
+	/* As after a clean stop: CPU halted, mailbox off, and no channel in use. */
+	sio_halt_cpu(sio);
+	sio_resume(dev);
+	return -EBUSY;
 }
 
 static __maybe_unused int sio_resume(struct device *dev)

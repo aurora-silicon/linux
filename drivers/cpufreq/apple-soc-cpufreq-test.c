@@ -21,6 +21,7 @@
 #include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/completion.h>
+#include <linux/cpu_cooling.h>
 #include <linux/delay.h>
 #include <linux/irqflags.h>
 #include <linux/kernfs.h>
@@ -1401,7 +1402,7 @@ static void cft_test_fast_die_interval(struct kunit *test)
 	/* Warned, but the PMP runs: back to the fast interval. */
 	fd->warned = true;
 	KUNIT_EXPECT_EQ(test, ktime_to_ms(apple_fast_die_interval(fd)), 5);
-	fd->waiting = true;
+	fd->error = -EAGAIN;
 	KUNIT_EXPECT_EQ(test, ktime_to_ms(apple_fast_die_interval(fd)), 1000);
 	fd->warned = false;
 	KUNIT_EXPECT_EQ(test, ktime_to_ms(apple_fast_die_interval(fd)), 100);
@@ -1450,7 +1451,7 @@ static void cft_test_fast_die_arm(struct kunit *test)
 	hrtimer_setup(&fd->poll, apple_fast_die_poll, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL_SOFT);
 	/* The slowest interval: the timer is cancelled long before it runs. */
-	fd->waiting = true;
+	fd->error = -EAGAIN;
 	fd->warned = true;
 
 	spin_lock_bh(&fd->lock);
@@ -1637,6 +1638,122 @@ static void cft_test_fast_die_init_none(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_fast_die_init(ctx->policy, np), 0);
 	KUNIT_EXPECT_NULL(test, ctx->priv->fast_die);
 	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), FREQ_QOS_MAX_DEFAULT_VALUE);
+}
+
+static bool cft_report_enabled;
+
+static bool cft_stub_fast_die_required(const struct apple_soc_cpufreq_info *info)
+{
+	return cft_report_enabled;
+}
+
+/* Only a board without any enabled PMP report can omit a T6050 lane. */
+static void cft_test_fast_die_partial(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_fast_die_setup(test, &soc_t6050_info);
+	struct device_node *np = cft_cluster_node(test, NULL, 0);
+
+	kunit_activate_static_stub(test, apple_fast_die_required, cft_stub_fast_die_required);
+	cft_report_enabled = false;
+	KUNIT_ASSERT_EQ(test, apple_fast_die_init(ctx->policy, np), 0);
+	KUNIT_EXPECT_NULL(test, ctx->priv->fast_die);
+
+	cft_report_enabled = true;
+	KUNIT_ASSERT_EQ(test, apple_fast_die_init(ctx->policy, np), 0);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->priv->fast_die);
+	KUNIT_EXPECT_EQ(test, ctx->priv->fast_die->error, -ENOENT);
+	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 600000);
+	KUNIT_EXPECT_EQ(test, ctx->priv->cap_freq, 600000);
+}
+
+static void cft_test_fast_die_local_lane(struct kunit *test)
+{
+	static const u64 report[] = { 0x284240000, 0x4284240000 };
+	static const u64 cpu[][3] = {
+		{ 0x40000, 0x40100, 0x10200 },
+		{ 0x41000, 0x41100, 0x11200 },
+	};
+	unsigned int die, lane;
+
+	for (die = 0; die < ARRAY_SIZE(report); die++) {
+		for (lane = 0; lane < ARRAY_SIZE(cpu[die]); lane++) {
+			/* A nonzero core number, even if the first core is absent. */
+			u64 mpidr = cpu[die][lane] + 3;
+
+			KUNIT_EXPECT_TRUE(test, apple_fast_die_matches(mpidr, report[die], lane));
+			KUNIT_EXPECT_FALSE(test, apple_fast_die_matches(mpidr, report[!die], lane));
+			KUNIT_EXPECT_FALSE(test, apple_fast_die_matches(mpidr, report[die],
+								       (lane + 1) % 3));
+		}
+	}
+}
+
+static int cft_effort;
+
+static int cft_stub_fast_die_read(struct apple_fast_die *fd, u8 *effort)
+{
+	if (cft_effort < 0)
+		return cft_effort;
+	*effort = cft_effort;
+	return 0;
+}
+
+static void cft_fast_die_sample(struct apple_fast_die *fd, int effort)
+{
+	cft_effort = effort;
+	spin_lock_bh(&fd->lock);
+	apple_fast_die_sample(fd);
+	spin_unlock_bh(&fd->lock);
+	flush_work(&fd->work);
+}
+
+/* A late report, feedback loss at peak effort and a restart after sleep. */
+static void cft_test_fast_die_recovery(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_fast_die_setup(test, &soc_t8140_info);
+	struct device_node *np = cft_cluster_node(test, NULL, 0);
+	struct apple_fast_die *fd;
+
+	KUNIT_ASSERT_EQ(test, apple_fast_die_init(ctx->policy, np), 0);
+	fd = ctx->priv->fast_die;
+	KUNIT_ASSERT_NOT_NULL(test, fd);
+	apple_fast_die_suspend(fd);
+	/* Drive the samples synchronously, without hrtimer callbacks. */
+	fd->stopping = true;
+	fd->report = of_node_get(of_root);
+	KUNIT_ASSERT_NOT_NULL(test, fd->report);
+	fd->fallback = 1200000;
+	kunit_activate_static_stub(test, apple_fast_die_read, cft_stub_fast_die_read);
+	cft_effort = -EPROBE_DEFER;
+	apple_fast_die_resume(fd);
+	flush_work(&fd->work);
+	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 1200000);
+	KUNIT_EXPECT_EQ(test, fd->effort, -1);
+
+	cft_fast_die_sample(fd, 255);
+	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 600000);
+	KUNIT_EXPECT_EQ(test, ctx->priv->cap_freq, 600000);
+
+	cft_fast_die_sample(fd, -EAGAIN);
+	KUNIT_EXPECT_EQ(test, fd->error, -EAGAIN);
+	KUNIT_EXPECT_EQ(test, fd->effort, 255);
+	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 600000);
+	KUNIT_EXPECT_EQ(test, ctx->priv->cap_freq, 600000);
+
+	cft_fast_die_sample(fd, 0);
+	cft_fast_die_sample(fd, 0);
+	KUNIT_EXPECT_EQ(test, fd->error, 0);
+	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 3000000);
+	KUNIT_EXPECT_EQ(test, ctx->priv->cap_freq, 3000000);
+
+	/* The first governor must see the new ceiling even without a worker. */
+	apple_fast_die_suspend(fd);
+	cft_effort = -EAGAIN;
+	disable_work_sync(&fd->work);
+	apple_soc_cpufreq_online(ctx->policy);
+	enable_work(&fd->work);
+	KUNIT_EXPECT_EQ(test, cft_qos_max(ctx), 1200000);
+	KUNIT_EXPECT_EQ(test, ctx->priv->cap_freq, 1200000);
 }
 
 /* A SoC that needs the limit is held at the fallback by an older devicetree. */
@@ -2363,6 +2480,21 @@ static bool cft_park_wake(struct cft_ctx *ctx)
 	return cft_thaw(ctx, flags);
 }
 
+/*
+ * The driver compares these times with the clock. Put them a minute ahead, so
+ * that a test which needs less than APPLE_PARK_MIN_IDLE_NS to have passed
+ * doesn't depend on how fast it runs.
+ */
+static void cft_just_parked(struct apple_cpu_priv *priv)
+{
+	priv->park_time = ktime_add_ns(ktime_get(), 60ULL * NSEC_PER_SEC);
+}
+
+static void cft_just_restored(struct apple_cpu_priv *priv)
+{
+	priv->unpark_time = ktime_add_ns(ktime_get(), 60ULL * NSEC_PER_SEC);
+}
+
 static void cft_unpin(void *data)
 {
 	set_cpus_allowed_ptr(current, cpu_possible_mask);
@@ -2877,7 +3009,9 @@ static void cft_test_park_min_floor(struct kunit *test)
 	priv->policy_min_freq = 1800000;
 	requested = priv->pending_pstate >= 0 ? priv->pending_pstate :
 						priv->expected_pstate;
+	cft_just_parked(priv);
 	apple_soc_cpufreq_lazy_reconcile(priv, requested);
+	cft_just_restored(priv);
 	priv->policy_min_freq = 600000;
 	apple_soc_cpufreq_lazy_reconcile(priv, priv->expected_pstate);
 	cft_thaw(ctx, flags);
@@ -3050,7 +3184,9 @@ static void cft_test_park_inline_verify(struct kunit *test)
 	priv->policy_min_freq = 1800000;
 	priv->policy_max_freq = 2400000;
 	priv->policy_bounds_valid = true;
+	cft_just_parked(priv);
 	apple_soc_cpufreq_lazy_reconcile(priv, priv->expected_pstate);
+	cft_just_restored(priv);
 	parked = priv->parked;
 	from_restore = priv->verify_from_restore;
 	priv->policy_min_freq = 600000;
@@ -3127,8 +3263,10 @@ static void cft_test_park_restore_dwell(struct kunit *test)
 	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
 	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
 	parked = priv->parked;
+	cft_just_parked(priv);
 	apple_soc_cpufreq_park_wake(priv);
 	apple_soc_cpufreq_park_wake(priv);
+	cft_just_restored(priv);
 	queued = hrtimer_is_queued(&priv->verify_timer);
 	from_restore = priv->verify_from_restore;
 	KUNIT_EXPECT_TRUE(test, parked);
@@ -3179,8 +3317,10 @@ static void cft_test_park_restore_dwell(struct kunit *test)
 	 * a new P-state (15): that clears verify_from_restore so the burst
 	 * inline-verifies and parks immediately on idle.
 	 */
+	cft_just_parked(priv);
 	apple_soc_cpufreq_park_wake(priv);
 	apple_soc_cpufreq_park_wake(priv);
+	cft_just_restored(priv);
 	KUNIT_EXPECT_FALSE(test, priv->parked);
 	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&priv->verify_timer));
 	KUNIT_EXPECT_TRUE(test, priv->verify_from_restore);
@@ -3203,8 +3343,10 @@ static void cft_test_park_restore_dwell(struct kunit *test)
 	 * Unpark once more, go idle within < 1 ms (blocked by restore dwell),
 	 * then let verify_timer fire: it clears verify_from_restore and parks.
 	 */
+	cft_just_parked(priv);
 	apple_soc_cpufreq_park_wake(priv);
 	apple_soc_cpufreq_park_wake(priv);
+	cft_just_restored(priv);
 	KUNIT_EXPECT_EQ(test, priv->restores, 3);
 	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
 	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
@@ -3270,6 +3412,7 @@ static void cft_test_park_isolated_wake(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->parks, 2);
 
 	/* Contrasting rapid wake (< 1 ms after park): dwell engages at 1 ms. */
+	cft_just_parked(priv);
 	apple_soc_cpufreq_park_wake(priv);
 	apple_soc_cpufreq_park_wake(priv);
 	from_restore = priv->verify_from_restore;
@@ -3417,7 +3560,7 @@ static void cft_test_park_inline_remote_timer(struct kunit *test)
 	 * park the cluster (CPU 0's renewed park_next must not stall later parks).
 	 */
 	local_irq_save(flags);
-	hrtimer_start(&priv->verify_timer, ms_to_ktime(2),
+	hrtimer_start(&priv->verify_timer, ms_to_ktime(200),
 		      HRTIMER_MODE_REL_PINNED_HARD);
 	expires = hrtimer_get_expires(&priv->verify_timer);
 	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
@@ -3432,7 +3575,7 @@ static void cft_test_park_inline_remote_timer(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->parks, 2);
 
 	/* Advance past the cancelled timer's old expiry while CPU 0 stays asleep. */
-	usleep_range(3000, 4000);
+	msleep(210);
 	KUNIT_EXPECT_GT(test, ktime_compare(ktime_get(), expires), 0);
 
 	/* Only CPU 1 wakes, settles restore, and idles again: cluster parks again. */
@@ -4182,6 +4325,9 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_fast_die_cap),
 	KUNIT_CASE(cft_test_fast_die_cap_unverified),
 	KUNIT_CASE(cft_test_fast_die_init_none),
+	KUNIT_CASE(cft_test_fast_die_partial),
+	KUNIT_CASE(cft_test_fast_die_local_lane),
+	KUNIT_CASE(cft_test_fast_die_recovery),
 	KUNIT_CASE(cft_test_fast_die_init_required),
 	KUNIT_CASE(cft_test_fast_die_init_described),
 	KUNIT_CASE(cft_test_fast_die_init_invalid),
@@ -4495,6 +4641,91 @@ static void cft_live_online(struct cpufreq_policy *policy, const struct cpumask 
 	apple_soc_cpufreq_online(policy);
 	cpufreq_start_governor(policy);
 	refresh_frequency_limits(policy);
+}
+
+/* The governor restarts on system resume without a new cpufreq_init_policy(). */
+static void cft_run_resume_qos(struct kunit *test, bool rolled_back)
+{
+	unsigned int cpu = cpumask_first(cpu_online_mask);
+	struct apple_fast_die fd = {
+		.report = of_root,
+		.limit = 3000000,
+		.fallback = 1200000,
+		.effort = -1,
+		.stopping = true, /* No polling during this test. */
+		.suspended = !rolled_back,
+	};
+	struct cpufreq_policy *policy __free(put_cpufreq_policy) = cpufreq_cpu_get(cpu);
+
+	KUNIT_ASSERT_NOT_NULL(test, policy);
+	KUNIT_ASSERT_NOT_NULL(test, fd.report);
+	fd.policy = policy;
+	spin_lock_init(&fd.lock);
+	kunit_activate_static_stub(test, apple_fast_die_read, cft_stub_fast_die_read);
+	cft_effort = -EAGAIN;
+	KUNIT_ASSERT_GE(test, freq_qos_add_request(&policy->constraints, &fd.req,
+						  FREQ_QOS_MAX, fd.limit), 0);
+	INIT_WORK_ONSTACK(&fd.work, apple_fast_die_work);
+	hrtimer_setup_on_stack(&fd.poll, apple_fast_die_poll, CLOCK_MONOTONIC,
+			       HRTIMER_MODE_REL_SOFT);
+	disable_work_sync(&policy->update);
+	cft_live_priv->fast_die = &fd;
+	policy->suspended = true;
+	KUNIT_EXPECT_EQ(test, policy->max, 3000000U);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_resume(policy), 0);
+	KUNIT_EXPECT_EQ(test, policy->max, fd.fallback);
+	policy->suspended = false;
+	cft_live_priv->fast_die = NULL;
+	cancel_work_sync(&fd.work);
+	destroy_work_on_stack(&fd.work);
+	destroy_hrtimer_on_stack(&fd.poll);
+	enable_work(&policy->update);
+	freq_qos_remove_request(&fd.req);
+	flush_work(&policy->update);
+	KUNIT_EXPECT_EQ(test, policy->max, 3000000U);
+}
+
+static void cft_test_resume_qos(struct kunit *test)
+{
+	cft_run_resume_qos(test, false);
+}
+
+static void cft_test_resume_after_rollback(struct kunit *test)
+{
+	/* Failed driver suspend already restarted the sampler before sleep. */
+	cft_run_resume_qos(test, true);
+}
+
+/* A cooling request made with no online CPUs must bind on return. */
+static void cft_test_cooling_offline(struct kunit *test)
+{
+	unsigned int cpu = cpumask_first(cpu_online_mask);
+	struct thermal_cooling_device *cdev;
+	struct cpufreq_policy *policy;
+	struct cpumask cpus;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_CPU_FREQ_THERMAL))
+		kunit_skip(test, "requires CPU frequency cooling");
+
+	policy = cpufreq_cpu_get(cpu);
+	KUNIT_ASSERT_NOT_NULL(test, policy);
+	cdev = cpufreq_cooling_register(policy);
+	KUNIT_EXPECT_NOT_ERR_OR_NULL(test, cdev);
+	if (IS_ERR_OR_NULL(cdev))
+		goto out;
+
+	cft_live_offline(policy, &cpus);
+	ret = cdev->ops->set_cur_state(cdev, 2);
+	cft_live_online(policy, &cpus);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, policy->max, cft_live_table[2].frequency);
+
+	cpufreq_cooling_unregister(cdev);
+	flush_work(&policy->update);
+	KUNIT_EXPECT_EQ(test, policy->max, policy->cpuinfo.max_freq);
+out:
+	cpufreq_cpu_put(policy);
 }
 
 /*
@@ -5833,6 +6064,9 @@ static struct kunit_case apple_soc_cpufreq_policy_test_cases[] = {
 	KUNIT_CASE(cft_test_get_parked),
 	KUNIT_CASE(cft_test_thermal_owner),
 	KUNIT_CASE(cft_test_thermal_owner_offline),
+	KUNIT_CASE(cft_test_cooling_offline),
+	KUNIT_CASE(cft_test_resume_qos),
+	KUNIT_CASE(cft_test_resume_after_rollback),
 	KUNIT_CASE(cft_test_verify_policy_ceiling_drop),
 	KUNIT_CASE(cft_test_verify_policy_cap_lift),
 	KUNIT_CASE(cft_test_fast_switch_reconcile_race),

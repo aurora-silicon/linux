@@ -441,7 +441,6 @@ struct G18UmaPoolMemory {
 }
 impl G18UmaPoolMemory {
     fn clear_scratch_for(&mut self, _: &mmu::Vm) -> Result { Ok(()) }
-    fn audit_render_mappings(&self, _: &mmu::Uat, _: &mmu::Vm) -> Result<usize> { Ok(0) }
 @@POOL_ALIASES@@
 }
 
@@ -569,7 +568,7 @@ fn main() {
     FORBID_TRANSLATE_IOVA.with(|f| f.set(true));
 
     job.prepare(&AsahiDrmDevice, &uat, &vm1, &render(64)).unwrap();
-    job.pool_aliases = pool.application_aliases(&uat, &vm1).unwrap();
+    job.pool_aliases = pool.application_aliases(&vm1).unwrap();
     assert_eq!(job.grow_parameter_buffer(&AsahiDrmDevice, 0, 3).unwrap(), 2);
     job.retired();
 
@@ -582,7 +581,7 @@ fn main() {
 
     // Cross-VM switch under FORBID_GFP_KERNEL must also use 0 GFP_KERNEL allocations.
     job.prepare(&AsahiDrmDevice, &uat, &vm2, &render(64)).unwrap();
-    job.pool_aliases = pool.application_aliases(&uat, &vm2).unwrap();
+    job.pool_aliases = pool.application_aliases(&vm2).unwrap();
     job.retired();
 
     // 4. GFP_NOWAIT ENOMEM refuses prepare() cleanly without publishing or advancing generation.

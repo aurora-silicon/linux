@@ -211,6 +211,9 @@ static void thermal_of_parameters_init(struct device_node *np,
 	of_property_read_u32(np, "integral-time-constant-ms",
 			     &tzp->integral_time_constant_ms);
 
+	of_property_read_u32(np, "overshoot-range-millicelsius",
+			     &tzp->overshoot_range_mc);
+
 	of_property_read_u32(np, "critical-samples", &tzp->critical_samples);
 
 	/*

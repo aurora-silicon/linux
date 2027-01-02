@@ -226,6 +226,9 @@ struct QueueInner {
     /// part is in it. It is allocated with the queue, as the worker must not reclaim. Only the
     /// worker takes it, and `close_backlog()` once the worker has ended.
     head_box: Option<KBox<MaybeUninit<Deferred>>>,
+    /// Preallocated batch buffer for deferred items completed during one backlog WorkNode-sharing
+    /// pass, so the backlog worker resolves them after releasing `inner` without allocating.
+    completed_backlog: KVec<CompletedBacklog>,
     worker: Option<shim::Backlog>,
     want_tvb_promote: bool,
     ring_vmap_ptr: *mut u8,
@@ -340,6 +343,13 @@ impl QueueInner {
             0 => self.sksm_compute.as_deref_mut().ok_or(ENODEV),
             _ => self.sksm_siblings.get_mut(ch - 1).map(|sib| &mut *sib.graph).ok_or(ENODEV),
         }
+    }
+    /// Forgets what compute channel `ch` ran on the QID it gives back: kick numbers count per QID.
+    fn forget_channel(&mut self, ch: usize) {
+        self.last_comp_kick[ch] = None;
+        self.comp_order[ch] = 0;
+        self.comp_visibility[ch] = ComputeVisibility::default();
+        self.comp_log.clear_channel(ch);
     }
     fn forget_live(&mut self, pair: usize, pairs: usize) {
         if let Some(live) = self.render_live.as_mut() { clear_live_render_pair(live, pair, pairs); }
@@ -647,6 +657,11 @@ enum ClassicComputeOutcome {
     Blocked(Fence),
 }
 
+enum ClassicRenderOutcome {
+    Submitted(Fence),
+    Blocked(Fence),
+}
+
 impl Queue {
     /// The compute QID this queue holds, [`NO_QID`] while it holds none.
     pub(crate) fn qid(&self) -> u32 { self.qid.load(Ordering::Acquire) }
@@ -671,13 +686,11 @@ impl Queue {
         usage: &Arc<EngineTime>, mem: &Arc<gem::FileMem>, req_ring_bytes: u32,
     ) -> Result<Arc<Self>> {
         let policy = SksmPolicy::of(priority, spec.is_m5_family())?;
+        if !ring::valid_usc_exec_base(spec, usc_exec_base) {
+            return Err(EINVAL);
+        }
         let owner_pid =
             u32::try_from(kernel::current!().group_leader().pid()).map_err(|_| EOVERFLOW)?;
-        let sksm_ctx = if spec.is_classic_or_tier3() {
-            None
-        } else {
-            Some(SksmContext::new(ddev, &fw)?)
-        };
         let ring_bytes = if req_ring_bytes == 0 { DEFAULT_RING_BYTES } else { req_ring_bytes };
         if !(MIN_RING_BYTES..=MAX_RING_BYTES).contains(&ring_bytes) || !ring_bytes.is_power_of_two()
         {
@@ -685,6 +698,11 @@ impl Queue {
         }
         let (witnessed, names) = fw.asid_pick_state();
         let attach = QueueAttach::new(vm.clone(), fw.clone(), witnessed, names)?;
+        let sksm_ctx = if spec.is_classic_or_tier3() {
+            None
+        } else {
+            Some(SksmContext::new(ddev, &fw, vm.asid())?)
+        };
         let budget = QueueBudget::new()?;
         let total_ring_bo_size = ring_bytes as usize;
         let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
@@ -694,6 +712,11 @@ impl Queue {
         let sksm_siblings = KVec::with_capacity(COMPUTE_CHANNELS_MAX, GFP_KERNEL)?;
         let backlog = [Fifo::with_capacity(FIFO_KEEP)?, Fifo::with_capacity(FIFO_KEEP)?];
         let head_box = KBox::<Deferred>::new_uninit(GFP_KERNEL)?;
+        let completed_backlog = if spec.is_classic_or_tier3() {
+            KVec::new()
+        } else {
+            KVec::with_capacity(BACKLOG_WN_BATCH_CAP, GFP_KERNEL)?
+        };
         let mut retained = [KVVec::new(), KVVec::new()];
         let mut replay_members = KVec::new();
         if !spec.is_classic() && !spec.is_m5_family() {
@@ -842,7 +865,8 @@ impl Queue {
                     replay_seen: [0; 2], drain_wait_since: [0; 2],
                     destroyed: false, closed: Closed::Open, cmds_scratch, retained,
                     replay_members, mesh_ticket: [None, None], backlog, lane_seq: [1; LANES],
-                    lane_done: [0; LANES], head_box: Some(head_box), worker: None,
+                    lane_done: [0; LANES], head_box: Some(head_box), completed_backlog,
+                    worker: None,
                     want_tvb_promote: false,
                     ring_vmap_ptr: ring_ptr, progress_vmap_ptr: prog_ptr,
                 }),
@@ -930,7 +954,14 @@ impl PinnedDrop for Queue {
         };
         let released = held.map(|held| self.release_held(held));
         let stray_quarantined = stray.is_some_and(|sr| {
-            self.release_sksm_render(sr, &self.render_stamp_slot, &mut None, false)
+            let failure = sksm_release_failure(
+                self.spec.is_m5_family(),
+                [],
+                [self.render_stamp_slot.timed_out()],
+                [self.stamp_slot.traversal_running()],
+                self.sksm_ctx.as_ref().is_some_and(|c| c.traversal_spared()),
+            );
+            self.release_sksm_render(sr, &self.render_stamp_slot, &mut None, failure)
         });
         self.progress_timeline.detach();
         self.stamp_slot.drain_retired_timestamps();

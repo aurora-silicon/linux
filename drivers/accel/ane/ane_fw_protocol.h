@@ -141,6 +141,18 @@ ane_fw_channels_host_init(void *ipc, const struct ane_fw_channel *channels)
 #define ANE_FW_CMD_SET_PMU_BASE 0x29
 #define ANE_FW_PMU_BASE_SIZE 0x10
 
+/*
+ * macOS stops the firmware before its power goes (ANE_deInit, 25G83): STOP,
+ * answered on the ring, then SCRATCH0 armed and POWER_DOWN, answered in
+ * SCRATCH0 and not on the ring.
+ */
+#define ANE_FW_CMD_STOP 0x1
+#define ANE_FW_STOP_SIZE 12
+#define ANE_FW_CMD_POWER_DOWN 0xb
+#define ANE_FW_POWER_DOWN_SIZE 8
+#define ANE_FW_STOP_ARM 0xf7fbdff9
+#define ANE_FW_STOP_DONE 0x08042006
+
 /* H14 preserves its reserved word; H16 requires bytes 0..3 to be zero. */
 /*
  * Commands that change engine mode or ownership: secure mode 0x27, 0x28 and

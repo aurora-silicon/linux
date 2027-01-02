@@ -7,6 +7,7 @@
  * Author: Marco Pagani <marpagan@redhat.com>
  */
 
+#include <linux/anon_inodes.h>
 #include <linux/blkdev.h>
 #include <linux/dma-buf.h>
 #include <linux/file.h>
@@ -14,8 +15,10 @@
 #include <linux/major.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
+#include <linux/mman.h>
 #include <linux/pagemap.h>
 #include <linux/sizes.h>
+#include <linux/uaccess.h>
 
 #include <kunit/test.h>
 
@@ -44,6 +47,9 @@ KUNIT_DEFINE_ACTION_WRAPPER(drm_gem_shmem_free_wrapper, drm_gem_shmem_free,
 
 KUNIT_DEFINE_ACTION_WRAPPER(drm_gem_shmem_unpin_wrapper, drm_gem_shmem_unpin,
 			    struct drm_gem_shmem_object *);
+
+KUNIT_DEFINE_ACTION_WRAPPER(drm_gem_object_put_wrapper, drm_gem_object_put,
+			    struct drm_gem_object *);
 
 /*
  * Test creating a shmem GEM object backed by shmem buffer. The test
@@ -614,6 +620,185 @@ static void drm_gem_shmem_test_bounded_reclaim_cache(struct kunit *test)
 	}
 }
 
+/* DRM_GEM_SHMEM_FAULT_AROUND: how many PTEs one CPU fault may fill */
+#define TEST_FAULT_AROUND	16
+
+static int drm_gem_shmem_test_file_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct drm_gem_shmem_object *shmem = file->private_data;
+	int ret;
+
+	drm_gem_object_get(&shmem->base);
+	vma->vm_private_data = &shmem->base;
+	vma->vm_ops = &drm_gem_shmem_vm_ops;
+	ret = drm_gem_shmem_mmap(shmem, vma);
+	if (ret)
+		drm_gem_object_put(&shmem->base);
+	return ret;
+}
+
+static const struct file_operations drm_gem_shmem_test_fops = {
+	.owner = THIS_MODULE,
+	.mmap = drm_gem_shmem_test_file_mmap,
+};
+
+/*
+ * Map @npages of a new object from page @first into the test's own mm. The
+ * caller must unmap them: the mm outlives the test's other resources.
+ */
+static struct drm_gem_shmem_object *
+drm_gem_shmem_test_mmap(struct kunit *test, bool reclaimable, pgoff_t first,
+			unsigned long npages, u32 __user **uptr)
+{
+	struct drm_device *drm_dev = test->priv;
+	struct drm_gem_shmem_object *shmem;
+	struct file *file;
+	unsigned long addr;
+	int ret;
+
+	shmem = drm_gem_shmem_create(drm_dev, (first + npages) << PAGE_SHIFT);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, shmem);
+	ret = kunit_add_action_or_reset(test, drm_gem_object_put_wrapper, &shmem->base);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	shmem->reclaimable_cpu_mappings = reclaimable;
+	KUNIT_ASSERT_EQ(test, drm_gem_create_mmap_offset(&shmem->base), 0);
+
+	file = anon_inode_getfile("[drm_gem_shmem_test]", &drm_gem_shmem_test_fops,
+				  shmem, O_RDWR);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, file);
+	ret = kunit_add_action_or_reset(test, drm_gem_shmem_test_fput, file);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	file->f_mapping = drm_dev->anon_inode->i_mapping;
+
+	addr = kunit_vm_mmap(test, file, 0, npages << PAGE_SHIFT, PROT_READ | PROT_WRITE,
+			     MAP_SHARED, drm_vma_node_offset_addr(&shmem->base.vma_node) +
+			     (first << PAGE_SHIFT));
+	KUNIT_ASSERT_NE(test, addr, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_VALUE(addr));
+	*uptr = (u32 __user *)addr;
+	return shmem;
+}
+
+static u32 __user *drm_gem_shmem_test_uaddr(u32 __user *base, unsigned long page)
+{
+	return base + page * (PAGE_SIZE / sizeof(*base));
+}
+
+/*
+ * Test filling a buffer through its CPU mapping. The test case succeeds if
+ * one fault maps a whole window of pages, every page is recorded dirty and
+ * each write reaches its own page.
+ */
+static void drm_gem_shmem_test_fault_around_write(struct kunit *test)
+{
+	const unsigned long npages = 4 * TEST_FAULT_AROUND;
+	struct drm_gem_shmem_object *shmem;
+	unsigned long i, faults;
+	struct iosys_map map;
+	u32 __user *uptr;
+	int ret;
+
+	shmem = drm_gem_shmem_test_mmap(test, false, 0, npages, &uptr);
+
+	faults = current->min_flt;
+	for (i = 0; i < npages; i++)
+		KUNIT_EXPECT_EQ(test, put_user((u32)i + 1,
+					       drm_gem_shmem_test_uaddr(uptr, i)), 0);
+	faults = current->min_flt - faults;
+	kunit_info(test, "%lu faults to write %lu pages\n", faults, npages);
+	/* One more if the mapping does not start on a window. */
+	KUNIT_EXPECT_LE(test, faults, npages / TEST_FAULT_AROUND + 1);
+
+	ret = drm_gem_shmem_vmap(shmem, &map);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	for (i = 0; !ret && i < npages; i++) {
+		KUNIT_EXPECT_EQ(test, iosys_map_rd(&map, i << PAGE_SHIFT, u32), (u32)i + 1);
+		KUNIT_EXPECT_TRUE(test, folio_test_dirty(page_folio(shmem->pages[i])));
+	}
+	if (!ret)
+		drm_gem_shmem_vunmap(shmem, &map);
+	vm_munmap((unsigned long)uptr, npages << PAGE_SHIFT);
+}
+
+/*
+ * Test reading a buffer through its CPU mapping. The test case succeeds if
+ * the pages mapped along with the first one are left clean and read-only, so
+ * that a later write is still recorded.
+ */
+static void drm_gem_shmem_test_fault_around_read(struct kunit *test)
+{
+	const unsigned long npages = 4 * TEST_FAULT_AROUND;
+	struct drm_gem_shmem_object *shmem;
+	unsigned long i, faults, dirty = 0;
+	u32 __user *uptr;
+	u32 val;
+
+	shmem = drm_gem_shmem_test_mmap(test, false, 0, npages, &uptr);
+
+	faults = current->min_flt;
+	for (i = 0; i < npages; i++) {
+		KUNIT_EXPECT_EQ(test, get_user(val, drm_gem_shmem_test_uaddr(uptr, i)), 0);
+		KUNIT_EXPECT_EQ(test, val, 0);
+	}
+	faults = current->min_flt - faults;
+	kunit_info(test, "%lu faults to read %lu pages\n", faults, npages);
+	KUNIT_EXPECT_LE(test, faults, npages / TEST_FAULT_AROUND + 1);
+	for (i = 0; i < npages; i++)
+		dirty += folio_test_dirty(page_folio(shmem->pages[i]));
+	KUNIT_EXPECT_EQ(test, dirty, 0);
+
+	KUNIT_EXPECT_EQ(test, put_user(1, drm_gem_shmem_test_uaddr(uptr, 1)), 0);
+	KUNIT_EXPECT_TRUE(test, folio_test_dirty(page_folio(shmem->pages[1])));
+	vm_munmap((unsigned long)uptr, npages << PAGE_SHIFT);
+}
+
+/*
+ * Test revocable mappings of part of an object. The test case succeeds if a
+ * fault allocates no page but its own, pages the device holds are mapped
+ * together, and releasing the idle pages revokes all of them without losing
+ * what was written.
+ */
+static void drm_gem_shmem_test_fault_around_revoke(struct kunit *test)
+{
+	const unsigned long first = 3, npages = TEST_FAULT_AROUND + 5;
+	struct drm_gem_shmem_object *shmem;
+	unsigned long i, faults;
+	u32 __user *uptr;
+	int ret;
+	u32 val;
+
+	shmem = drm_gem_shmem_test_mmap(test, true, first, npages, &uptr);
+
+	KUNIT_EXPECT_EQ(test, put_user(1, drm_gem_shmem_test_uaddr(uptr, 0)), 0);
+	KUNIT_EXPECT_EQ(test, shmem->cpu_pages_count, 1);
+	KUNIT_EXPECT_NULL(test, shmem->pages);
+
+	KUNIT_EXPECT_NOT_ERR_OR_NULL(test, drm_gem_shmem_get_pages_sgt(shmem));
+	faults = current->min_flt;
+	for (i = 1; i < npages; i++)
+		KUNIT_EXPECT_EQ(test, put_user((u32)i + 1,
+					       drm_gem_shmem_test_uaddr(uptr, i)), 0);
+	faults = current->min_flt - faults;
+	KUNIT_EXPECT_LE(test, faults, DIV_ROUND_UP(npages, TEST_FAULT_AROUND) + 1);
+	KUNIT_EXPECT_EQ(test, shmem->cpu_pages_count, 1);
+
+	dma_resv_lock(shmem->base.resv, NULL);
+	ret = drm_gem_shmem_release_idle_pages_locked(shmem);
+	dma_resv_unlock(shmem->base.resv);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_NULL(test, shmem->pages);
+
+	faults = current->min_flt;
+	for (i = 0; i < npages; i++) {
+		KUNIT_EXPECT_EQ(test, get_user(val, drm_gem_shmem_test_uaddr(uptr, i)), 0);
+		KUNIT_EXPECT_EQ(test, val, (u32)i + 1);
+	}
+	/* Nothing stayed mapped, and an absent page takes its own fault. */
+	KUNIT_EXPECT_EQ(test, current->min_flt - faults, npages);
+	KUNIT_EXPECT_EQ(test, shmem->cpu_pages_count, npages);
+	vm_munmap((unsigned long)uptr, npages << PAGE_SHIFT);
+}
+
 static int drm_gem_shmem_test_init(struct kunit *test)
 {
 	struct device *dev;
@@ -659,6 +844,9 @@ static struct kunit_case drm_gem_shmem_test_cases[] = {
 	KUNIT_CASE(drm_gem_shmem_test_madvise),
 	KUNIT_CASE(drm_gem_shmem_test_purge),
 	KUNIT_CASE(drm_gem_shmem_test_free_returns_pages),
+	KUNIT_CASE(drm_gem_shmem_test_fault_around_write),
+	KUNIT_CASE(drm_gem_shmem_test_fault_around_read),
+	KUNIT_CASE(drm_gem_shmem_test_fault_around_revoke),
 	{}
 };
 

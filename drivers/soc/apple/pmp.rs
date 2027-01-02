@@ -360,8 +360,9 @@ impl PmpData {
             // The PMP CPU was started and stays running on retained buffers, so
             // persist retirement in built-in pmp-report before releasing the
             // mailbox RX cookie (surviving modular apple-pmp unload/reload).
-            // SAFETY: built-in atomic retirement flag with release ordering.
-            unsafe { bindings::apple_pmp_report_mark_retired() };
+            // SAFETY: `self.dev` is live; the built-in record is an atomic store with release
+            // ordering.
+            unsafe { bindings::apple_pmp_report_mark_retired(self.dev.as_raw()) };
             rtk.retain_shared_buffers_on_drop();
             drop(rtk);
         }
@@ -1544,8 +1545,8 @@ impl platform::Driver for PmpDriver {
         if unsafe { bindings::pm_hibernate_resume_pending() } {
             return Err(EPROBE_DEFER);
         }
-        // SAFETY: read-only acquire load of built-in atomic retirement flag.
-        if unsafe { bindings::apple_pmp_report_is_retired() } {
+        // SAFETY: `pdev` is live; read-only acquire load of the built-in retirement record.
+        if unsafe { bindings::apple_pmp_report_is_retired(pdev.as_ref().as_raw()) } {
             dev_err!(
                 pdev.as_ref(),
                 "PMP firmware still running from earlier instance; reboot to reprobe\n"

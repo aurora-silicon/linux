@@ -595,7 +595,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='g17-output-fence-') as td:
         td = Path(td)
         (td / 'model.c').write_text(C_PRELUDE + scope_source(args.mutation) + C_EPILOGUE)
-        subprocess.run([cc, '-O2', '-g', '-Wall', '-Wextra', '-Werror', '-pthread', '-c',
+        subprocess.run([cc, '-O2', '-g', '-Wall', '-Wextra', '-Werror', '-fPIE', '-pthread', '-c',
                         '-o', str(td / 'model.o'), str(td / 'model.c')], check=True)
         subprocess.run(['ar', 'rcs', str(td / 'libmodel.a'), str(td / 'model.o')], check=True)
         (td / 'scenarios.rs').write_text(SCENARIOS)

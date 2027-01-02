@@ -5000,6 +5000,228 @@ static void apple_dart_test_iova_to_dva_hw_ias(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(&dd, U64_MAX, &dva), -ERANGE);
 }
 
+/*
+ * Unlocked 42-bit T8122 dcpext_dart keeps a 36-bit low allocator window on
+ * OS 14.7 while boot-loader firmware direct mappings live at 0x10040000000
+ * (1 TiB + 1 GiB). Without direct_max, the finalized 3-level domain rejects
+ * 0x10040000000 with -ERANGE; when direct_max covers the firmware segment,
+ * the domain widens to 41 bits (4-level) while keeping the low DMA aperture
+ * and rejecting unrelated bit-41 prefixes.
+ */
+static void apple_dart_test_t8122_dcpext_window(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_t8110(test, "apple-dart-t8122-dcpext");
+	struct apple_dart_master_cfg master = {};
+	struct apple_dart_domain *dd;
+	struct iommu_iotlb_gather gather;
+	const u64 fw_iova = 0x10040000000ULL;
+	const u64 dma_iova = 0x800000000ULL;
+	size_t mapped = 0;
+	u64 dva = 0;
+
+	dart->pgsize = SZ_16K;
+	dart->ias = 42;
+	dart->oas = 42;
+	dart->four_level = true;
+	dart->locked = false;
+	dart->num_streams = 32;
+	master.stream_maps[0].dart = dart;
+	__set_bit(5, master.stream_maps[0].sidmap);
+
+	/* Without high direct mappings, the low 36-bit window stays 3-level and rejects bit 40. */
+	master.dma_min = dma_iova;
+	master.dma_max = dma_iova + 0x7ffff0000ULL - 1;
+	dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dd);
+	mutex_init(&dd->init_lock);
+	dd->domain.type = IOMMU_DOMAIN_DMA;
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(dd, &master), 0);
+	KUNIT_EXPECT_EQ(test, dd->mask, DMA_BIT_MASK(36));
+	KUNIT_EXPECT_EQ(test, apple_dart_map_pages(&dd->domain, fw_iova, SZ_1M, SZ_16K, 1,
+						   IOMMU_READ | IOMMU_WRITE, GFP_KERNEL,
+						   &mapped), -ERANGE);
+	free_io_pgtable_ops(dd->pgtbl_ops);
+
+	/* High firmware direct mapping widens the table to 41 bits with low aperture. */
+	master.direct_max = fw_iova + SZ_16K - 1;
+	dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dd);
+	mutex_init(&dd->init_lock);
+	dd->domain.type = IOMMU_DOMAIN_DMA;
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(dd, &master), 0);
+	KUNIT_EXPECT_EQ(test, dd->mask, DMA_BIT_MASK(41));
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_start, dma_iova);
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_end, dma_iova + 0x7ffff0000ULL - 1);
+	mapped = 0;
+	KUNIT_EXPECT_EQ(test, apple_dart_map_pages(&dd->domain, fw_iova, SZ_1M, SZ_16K, 1,
+						   IOMMU_READ | IOMMU_WRITE, GFP_KERNEL,
+						   &mapped), 0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_phys(&dd->domain, fw_iova),
+			(phys_addr_t)SZ_1M);
+	mapped = 0;
+	KUNIT_EXPECT_EQ(test, apple_dart_map_pages(&dd->domain, dma_iova, SZ_2M, SZ_16K, 1,
+						   IOMMU_READ | IOMMU_WRITE, GFP_KERNEL,
+						   &mapped), 0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_phys(&dd->domain, dma_iova),
+			(phys_addr_t)SZ_2M);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_dva(dd, fw_iova ^ BIT_ULL(41), &dva),
+			-ERANGE);
+	iommu_iotlb_gather_init(&gather);
+	KUNIT_EXPECT_EQ(test, apple_dart_unmap_pages(&dd->domain, fw_iova, SZ_16K, 1,
+						     &gather), (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, apple_dart_unmap_pages(&dd->domain, dma_iova, SZ_16K, 1,
+						     &gather), (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, apple_dart_iova_to_phys(&dd->domain, fw_iova), 0);
+	free_io_pgtable_ops(dd->pgtbl_ops);
+	pm_runtime_disable(dart->dev);
+}
+
+/*
+ * IOMMU_RESV_TRANSLATED stores the physical address in region->start and the
+ * IOVA/DVA in region->dva. High-PA / low-DVA translated regions (such as
+ * J813/T8142 ISP firmware carveouts above 1 TiB DRAM mapped at low DVAs) must
+ * NOT widen an unlocked 4-level DART out of its 3-level window, while high-DVA
+ * translated regions (>1 TiB region->dva) and high IOMMU_RESV_DIRECT regions
+ * must widen it.
+ */
+static void apple_dart_test_direct_resv_max(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_t8110(test, "apple-dart-resv-max");
+	struct apple_dart_master_cfg master = {};
+	struct apple_dart_domain *dd;
+	struct iommu_resv_region isp_fw0 = {
+		.start = 0x10000ef0000ULL,
+		.dva = 0x0,
+		.length = 0xd68000,
+		.type = IOMMU_RESV_TRANSLATED,
+	};
+	struct iommu_resv_region isp_fw1 = {
+		.start = 0x100025dc000ULL,
+		.dva = 0xd68000,
+		.length = 0x984000,
+		.type = IOMMU_RESV_TRANSLATED,
+	};
+	struct iommu_resv_region isp_heap = {
+		.start = 0x103dc4e4000ULL,
+		.dva = 0x16ec000,
+		.length = 0x114000,
+		.type = IOMMU_RESV_TRANSLATED,
+	};
+	struct iommu_resv_region high_resv = {
+		.start = 0x20000000000ULL,
+		.length = SZ_16K,
+		.type = IOMMU_RESV_RESERVED,
+	};
+	struct iommu_resv_region zero_direct = {
+		.start = 0x20000000000ULL,
+		.length = 0,
+		.type = IOMMU_RESV_DIRECT,
+	};
+	struct iommu_resv_region wrap_tr = {
+		.start = 0x100000000ULL,
+		.dva = U64_MAX - SZ_16K + 1,
+		.length = SZ_32K,
+		.type = IOMMU_RESV_TRANSLATED,
+	};
+	struct iommu_resv_region high_tr = {
+		.start = 0x120000000ULL,
+		.dva = 0x10040000000ULL,
+		.length = SZ_16K,
+		.type = IOMMU_RESV_TRANSLATED,
+	};
+	struct iommu_resv_region high_direct = {
+		.start = 0x10080000000ULL,
+		.length = SZ_16K,
+		.type = IOMMU_RESV_DIRECT,
+	};
+	struct iommu_resv_region high_relax = {
+		.start = 0x100c0000000ULL,
+		.length = SZ_16K,
+		.type = IOMMU_RESV_DIRECT_RELAXABLE,
+	};
+	LIST_HEAD(regions);
+	u32 na, ns;
+
+	dart->pgsize = SZ_16K;
+	dart->ias = 42;
+	dart->oas = 42;
+	dart->four_level = true;
+	dart->locked = false;
+	dart->num_streams = 32;
+	master.stream_maps[0].dart = dart;
+	__set_bit(0, master.stream_maps[0].sidmap);
+
+	/* High-PA / low-DVA translated regions must keep a 35-bit DART 3-level. */
+	list_add_tail(&isp_fw0.list, &regions);
+	list_add_tail(&isp_fw1.list, &regions);
+	list_add_tail(&isp_heap.list, &regions);
+	list_add_tail(&high_resv.list, &regions);
+	list_add_tail(&zero_direct.list, &regions);
+	list_add_tail(&wrap_tr.list, &regions);
+
+	master.dma_min = 0;
+	master.dma_max = DMA_BIT_MASK(35);
+	master.direct_max = apple_dart_resv_regions_direct_max(&regions);
+	KUNIT_EXPECT_EQ(test, master.direct_max, (dma_addr_t)0x17fffffULL);
+
+	dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dd);
+	mutex_init(&dd->init_lock);
+	dd->domain.type = IOMMU_DOMAIN_DMA;
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(dd, &master), 0);
+	KUNIT_EXPECT_EQ(test, dd->mask, DMA_BIT_MASK(35));
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_start, 0);
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_end, DMA_BIT_MASK(35));
+	free_io_pgtable_ops(dd->pgtbl_ops);
+
+	/* High-DVA (>1 TiB) translated region widens an unlocked 4-level DART. */
+	INIT_LIST_HEAD(&regions);
+	list_add_tail(&high_tr.list, &regions);
+	master.dma_min = 0x800000000ULL;
+	master.dma_max = 0x800000000ULL + 0x7ffff0000ULL - 1;
+	master.direct_max = apple_dart_resv_regions_direct_max(&regions);
+	KUNIT_EXPECT_EQ(test, master.direct_max, (dma_addr_t)(0x10040000000ULL + SZ_16K - 1));
+
+	dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dd);
+	mutex_init(&dd->init_lock);
+	dd->domain.type = IOMMU_DOMAIN_DMA;
+	KUNIT_ASSERT_EQ(test, apple_dart_finalize_domain(dd, &master), 0);
+	KUNIT_EXPECT_EQ(test, dd->mask, DMA_BIT_MASK(41));
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_start, 0x800000000ULL);
+	KUNIT_EXPECT_EQ(test, dd->domain.geometry.aperture_end,
+			0x800000000ULL + 0x7ffff0000ULL - 1);
+	free_io_pgtable_ops(dd->pgtbl_ops);
+
+	/* Direct and direct-relaxable regions use region->start. */
+	list_add_tail(&high_direct.list, &regions);
+	KUNIT_EXPECT_EQ(test, apple_dart_resv_regions_direct_max(&regions),
+			(dma_addr_t)(0x10080000000ULL + SZ_16K - 1));
+	list_add_tail(&high_relax.list, &regions);
+	KUNIT_EXPECT_EQ(test, apple_dart_resv_regions_direct_max(&regions),
+			(dma_addr_t)(0x100c0000000ULL + SZ_16K - 1));
+
+	/* End-to-end OF path picks the translated DVA end rather than phys. */
+	if (!of_property_read_u32(of_root, "#address-cells", &na) && na == 2 &&
+	    !of_property_read_u32(of_root, "#size-cells", &ns) && ns == 2) {
+		struct device_node *np __free(device_node) = NULL;
+		struct device *dev;
+
+		KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, apple_dart_ave_text_test), 0);
+		np = of_find_node_by_path("/kunit-ave-bus/encoder");
+		KUNIT_ASSERT_NOT_NULL(test, np);
+		dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, dev);
+		dev->of_node = np;
+		KUNIT_EXPECT_EQ(test, apple_dart_direct_resv_max(dev),
+				(dma_addr_t)0x10000287fffULL);
+	}
+
+	pm_runtime_disable(dart->dev);
+}
+
 static void apple_dart_test_mtp_narrow_validation(struct kunit *test)
 {
 	struct apple_dart *dart = apple_dart_test_tunnel(test);
@@ -6211,8 +6433,331 @@ static void apple_dart_test_s2idle_and_single_die_pm_symmetry(struct kunit *test
 #endif
 }
 
+struct apple_dart_test_tunable_spec {
+	u32 offset;
+	u32 mask;
+	u32 value;
+};
+
+static struct apple_tunable *
+apple_dart_test_make_tunables(struct kunit *test,
+			      const struct apple_dart_test_tunable_spec *specs,
+			      size_t count)
+{
+	struct apple_tunable *t;
+	size_t i;
+
+	t = kunit_kzalloc(test, struct_size(t, values, count), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	t->sz = count;
+	for (i = 0; i < count; i++) {
+		t->values[i].offset = specs[i].offset;
+		t->values[i].mask = specs[i].mask;
+		t->values[i].value = specs[i].value;
+	}
+	return t;
+}
+
+static void apple_dart_test_parse_own_tunables(struct kunit *test)
+{
+	__be32 valid[] = {
+		cpu_to_be32(0x60), cpu_to_be32(0x80006100), cpu_to_be32(0x80006100),
+		cpu_to_be32(0x68), cpu_to_be32(0x000f0f0f), cpu_to_be32(0x000f0f0f),
+		cpu_to_be32(0x6c), cpu_to_be32(0x00ffffff), cpu_to_be32(0x00080808),
+	};
+	__be32 bad_len[] = { cpu_to_be32(0x60), cpu_to_be32(0x1) };
+	__be32 oob[] = { cpu_to_be32(0x4000), cpu_to_be32(0x1), cpu_to_be32(0x1) };
+	struct resource res = { .start = 0x26b800000ULL, .end = 0x26b803fffULL };
+	struct property prop = { .name = "apple,tunable" };
+	struct device_node np = {};
+	struct apple_dart *dart;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "apple-dart-parse-tunables-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = dev;
+	dev->of_node = &np;
+
+	/* Absent property is optional and leaves dart->tunables NULL. */
+	KUNIT_EXPECT_EQ(test, apple_dart_parse_own_tunables(dart, &res), 0);
+	KUNIT_EXPECT_NULL(test, dart->tunables);
+
+	/* Valid T8020 tunable tuples parse cleanly. */
+	prop.value = valid;
+	prop.length = sizeof(valid);
+	np.properties = &prop;
+	KUNIT_ASSERT_EQ(test, apple_dart_parse_own_tunables(dart, &res), 0);
+	KUNIT_ASSERT_NOT_NULL(test, dart->tunables);
+	KUNIT_EXPECT_EQ(test, dart->tunables->sz, (size_t)3);
+	KUNIT_EXPECT_EQ(test, dart->tunables->values[0].offset, 0x60U);
+	KUNIT_EXPECT_EQ(test, dart->tunables->values[0].mask, 0x80006100U);
+	KUNIT_EXPECT_EQ(test, dart->tunables->values[0].value, 0x80006100U);
+	KUNIT_EXPECT_EQ(test, dart->tunables->values[2].offset, 0x6cU);
+	KUNIT_EXPECT_EQ(test, dart->tunables->values[2].value, 0x00080808U);
+
+	/* Empty apple,tunable is accepted as a zero-entry sequence. */
+	dart->tunables = NULL;
+	prop.value = NULL;
+	prop.length = 0;
+	KUNIT_ASSERT_EQ(test, apple_dart_parse_own_tunables(dart, &res), 0);
+	KUNIT_ASSERT_NOT_NULL(test, dart->tunables);
+	KUNIT_EXPECT_EQ(test, dart->tunables->sz, (size_t)0);
+
+	/* Malformed tuple length and out-of-range offsets fail with -EINVAL. */
+	dart->tunables = NULL;
+	prop.value = bad_len;
+	prop.length = sizeof(bad_len);
+	KUNIT_EXPECT_EQ(test, apple_dart_parse_own_tunables(dart, &res), -EINVAL);
+
+	dart->tunables = NULL;
+	prop.value = oob;
+	prop.length = sizeof(oob);
+	KUNIT_EXPECT_EQ(test, apple_dart_parse_own_tunables(dart, &res), -EINVAL);
+
+	dev->of_node = NULL;
+}
+
+/*
+ * Non-tunneled T8020 DARTs (M1) apply apple,tunable at reset, across resume
+ * after power loss, and across display-domain power-on, preserving unmasked
+ * hardware reset bits and without skipping 0x800..0xfff via T8110's
+ * client_partitions flag.
+ */
+static void apple_dart_test_t8020_own_tunables_reset_and_resume(struct kunit *test)
+{
+	static const struct apple_dart_test_tunable_spec specs[] = {
+		{ 0x60,  0x80006100, 0x80006100 },
+		{ 0x68,  0x000f0f0f, 0x000f0f0f },
+		{ 0x6c,  0x00ffffff, 0x00080808 },
+		{ 0x70,  0x003f0000, 0x00000000 },
+		{ 0x180, 0x0fff0f00, 0x00000100 },
+		{ 0x800, 0x000000ff, 0x0000005a },
+	};
+	const u32 saved_tcr = DART_T8020_TCR_TRANSLATE_ENABLE;
+	const u32 saved_ttbr = DART_T8020_TTBR_VALID | 0x2400;
+	struct apple_dart_test_t8020_ctx *ctx;
+	struct apple_dart_hw hw = apple_dart_hw_t8103;
+	struct apple_dart *dart;
+	void *regs;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, "apple-dart-t8020-tunables-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	regs = vzalloc(APPLE_DART_TEST_REGS_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_test_vfree, regs), 0);
+
+	hw.invalidate_tlb = apple_dart_test_t8020_record_inv;
+	dart->regs = (__force void __iomem *)regs;
+	dart->hw = &hw;
+	dart->num_streams = 16;
+	dart->tunables = apple_dart_test_make_tunables(test, specs, ARRAY_SIZE(specs));
+	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
+	dev_set_drvdata(dart->dev, dart);
+	test->priv = ctx;
+
+	/* Seed hardware reset defaults before probe reset. */
+	writel(0x00010000, dart->regs + 0x60);
+	writel(0x00020202, dart->regs + 0x68);
+	writel(0x00000000, dart->regs + 0x6c);
+	writel(0x3f3f3f3f, dart->regs + 0x70);
+	writel(0x00000f0c, dart->regs + 0x180);
+	writel(0x00000000, dart->regs + 0x800);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_hw_reset(dart), 0);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x60), 0x80016100U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x68), 0x000f0f0fU);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x6c), 0x00080808U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x70), 0x3f003f3fU);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x180), 0x0000010cU);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x800), 0x0000005aU);
+
+	/* Suspend, simulate deep-sleep power wipe, then resume. */
+	writel(saved_tcr, dart->regs + DART_TCR(dart, 0));
+	writel(saved_ttbr, dart->regs + DART_TTBR(dart, 0, 0));
+	KUNIT_ASSERT_EQ(test, apple_dart_suspend(dart->dev), 0);
+
+	memset_io(dart->regs, 0, APPLE_DART_TEST_REGS_SIZE);
+	writel(0x00010000, dart->regs + 0x60);
+	writel(0x00020202, dart->regs + 0x68);
+	writel(0x3f3f3f3f, dart->regs + 0x70);
+	writel(0x00000f0c, dart->regs + 0x180);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_resume(dart->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x60), 0x80016100U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x68), 0x000f0f0fU);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x6c), 0x00080808U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x70), 0x3f003f3fU);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x180), 0x0000010cU);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x800), 0x0000005aU);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), saved_tcr);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 0, 0)), saved_ttbr);
+
+	/* Display-domain power-down/power-on also restores tunables on power loss. */
+	writel(BIT(0), dart->regs + dart->hw->enable_streams);
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, BIT(0), false, true), 0);
+	memset_io(dart->regs, 0, APPLE_DART_TEST_REGS_SIZE);
+	writel(0x00010000, dart->regs + 0x60);
+	writel(0x00020202, dart->regs + 0x68);
+	writel(0x3f3f3f3f, dart->regs + 0x70);
+	writel(0x00000f0c, dart->regs + 0x180);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, BIT(0), true, false), 0);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x60), 0x80016100U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x68), 0x000f0f0fU);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x6c), 0x00080808U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x70), 0x3f003f3fU);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x180), 0x0000010cU);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), saved_tcr);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 0, 0)), saved_ttbr);
+}
+
+/*
+ * apple_dart_apply_own_tunables() must never assert the hardware lock bit
+ * before stream programming, and on T8110 must keep gating client-partition
+ * offsets (0x800..0xfff) on PARAMS1.
+ */
+static void apple_dart_test_own_tunables_lock_and_t8110_partitions(struct kunit *test)
+{
+	static const struct apple_dart_test_tunable_spec t8020_specs[] = {
+		{ DART_T8020_CONFIG, 0x80006100 | DART_T8020_CONFIG_LOCK,
+		  0x80006100 | DART_T8020_CONFIG_LOCK },
+		{ DART_T8020_CONFIG, DART_T8020_CONFIG_LOCK, DART_T8020_CONFIG_LOCK },
+	};
+	static const struct apple_dart_test_tunable_spec t8110_specs[] = {
+		{ DART_T8110_PROTECT, DART_T8110_PROTECT_TTBR_TCR | BIT(2),
+		  DART_T8110_PROTECT_TTBR_TCR | BIT(2) },
+		{ DART_T8110_CLIENT_PARTITION_BASE, 0xff, 0x33 },
+	};
+	struct apple_dart *dart;
+	void *regs;
+
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	regs = vzalloc(APPLE_DART_TEST_REGS_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_test_vfree, regs), 0);
+	dart->regs = (__force void __iomem *)regs;
+
+	/* T8020: non-lock bits applied, DART_T8020_CONFIG_LOCK stripped. */
+	dart->hw = &apple_dart_hw_t8103;
+	dart->tunables = apple_dart_test_make_tunables(test, t8020_specs,
+						       ARRAY_SIZE(t8020_specs));
+	writel(0x00010000, dart->regs + DART_T8020_CONFIG);
+	apple_dart_apply_own_tunables(dart);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_T8020_CONFIG), 0x80016100U);
+
+	/* T8110 without client partitions: lock bit stripped, 0x800 skipped. */
+	dart->hw = &apple_dart_hw_t8110;
+	dart->client_partitions = false;
+	dart->tunables = apple_dart_test_make_tunables(test, t8110_specs,
+						       ARRAY_SIZE(t8110_specs));
+	writel(0, dart->regs + DART_T8110_PROTECT);
+	writel(0, dart->regs + DART_T8110_CLIENT_PARTITION_BASE);
+	apple_dart_apply_own_tunables(dart);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_T8110_PROTECT), (u32)BIT(2));
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_T8110_CLIENT_PARTITION_BASE), 0U);
+
+	/* T8110 with client partitions: 0x800 applied, lock bit still stripped. */
+	dart->client_partitions = true;
+	apple_dart_apply_own_tunables(dart);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_T8110_PROTECT), (u32)BIT(2));
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_T8110_CLIENT_PARTITION_BASE), 0x33U);
+}
+
+/*
+ * A locked T6000 DART whose deep sleep clears the lock restores its ADT
+ * tunables before rewriting TTBR/TCR/ENABLE_STREAMS and re-locking CONFIG.
+ */
+static void apple_dart_test_t6000_locked_sleep_restores_tunables(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	static const struct apple_dart_test_tunable_spec specs[] = {
+		{ DART_T8020_CONFIG, 0x80006100 | DART_T8020_CONFIG_LOCK,
+		  0x80006100 | DART_T8020_CONFIG_LOCK },
+		{ 0x64,  0x0fffffff, 0x0023d0d4 },
+		{ 0x68,  0x000f0f0f, 0x000f0f0f },
+		{ 0x6c,  0x00ffffff, 0x00080808 },
+		{ 0x180, 0x0fff0f00, 0x00020300 },
+	};
+	const u32 saved_lock = 0x80016100 | DART_T8020_CONFIG_LOCK;
+	const u32 saved_tcr = DART_T8020_TCR_TRANSLATE_ENABLE;
+	const u32 saved_ttbr = DART_T8020_TTBR_VALID | 0x3100;
+	struct apple_dart_test_t8020_ctx *ctx;
+	struct apple_dart_hw hw = apple_dart_hw_t6000;
+	struct apple_dart *dart;
+	void *regs;
+
+	apple_dart_test_pm_env_init(test, false, PM_SUSPEND_MEM);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, "apple-dart-t6000-locked-tunables-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	regs = vzalloc(APPLE_DART_TEST_REGS_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_test_vfree, regs), 0);
+
+	hw.invalidate_tlb = apple_dart_test_t8020_record_inv;
+	dart->regs = (__force void __iomem *)regs;
+	dart->hw = &hw;
+	dart->num_streams = 4;
+	dart->locked = true;
+	dart->sleep_clears_lock = hw.sleep_clears_lock;
+	dart->tunables = apple_dart_test_make_tunables(test, specs, ARRAY_SIZE(specs));
+	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
+	dev_set_drvdata(dart->dev, dart);
+	test->priv = ctx;
+
+	writel(saved_lock, dart->regs + DART_T8020_CONFIG);
+	writel(0x0023d0d4, dart->regs + 0x64);
+	writel(0x000f0f0f, dart->regs + 0x68);
+	writel(0x00080808, dart->regs + 0x6c);
+	writel(0x0002030c, dart->regs + 0x180);
+	writel(saved_tcr, dart->regs + DART_TCR(dart, 0));
+	writel(saved_ttbr, dart->regs + DART_TTBR(dart, 0, 0));
+	writel(BIT(0), dart->regs + dart->hw->enable_streams);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_suspend(dart->dev), 0);
+	KUNIT_EXPECT_TRUE(test, dart->locked_saved);
+
+	/* Simulate deep-sleep wipe clearing the lock and all tunables. */
+	memset_io(dart->regs, 0, APPLE_DART_TEST_REGS_SIZE);
+	writel(0x00010000, dart->regs + DART_T8020_CONFIG);
+	writel(0x0023cffc, dart->regs + 0x64);
+	writel(0x00020202, dart->regs + 0x68);
+	writel(0x00000f0c, dart->regs + 0x180);
+
+	pm_set_resume_via_firmware();
+	KUNIT_ASSERT_EQ(test, apple_dart_resume(dart->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->count, dart->num_streams);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_T8020_CONFIG), saved_lock);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x64), 0x0023d0d4U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x68), 0x000f0f0fU);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x6c), 0x00080808U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x180), 0x0002030cU);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), saved_tcr);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 0, 0)), saved_ttbr);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + dart->hw->enable_streams), (u32)BIT(0));
+#else
+	kunit_skip(test, "needs CONFIG_SUSPEND");
+#endif
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_v27_banks),
+	KUNIT_CASE(apple_dart_test_parse_own_tunables),
+	KUNIT_CASE(apple_dart_test_t8020_own_tunables_reset_and_resume),
+	KUNIT_CASE(apple_dart_test_own_tunables_lock_and_t8110_partitions),
+	KUNIT_CASE(apple_dart_test_t6000_locked_sleep_restores_tunables),
 	KUNIT_CASE(apple_dart_test_managed_pm_failed_restore),
 	KUNIT_CASE(apple_dart_test_managed_pm_display_sleep),
 	KUNIT_CASE(apple_dart_test_managed_pm_nondisplay_and_keep_live),
@@ -6297,6 +6842,8 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_retained_mtp_translated_ias),
 	KUNIT_CASE(apple_dart_test_piodma_window),
 	KUNIT_CASE(apple_dart_test_iova_to_dva_hw_ias),
+	KUNIT_CASE(apple_dart_test_t8122_dcpext_window),
+	KUNIT_CASE(apple_dart_test_direct_resv_max),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_validation),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_transition),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_dapf_range),
