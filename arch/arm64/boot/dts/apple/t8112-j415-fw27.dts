@@ -4,7 +4,7 @@
 #include "t8112-mtp-fw27.dtsi"
 #include "t8112-ane-fw27.dtsi"
 
-/* Sleep-identical to 27.2 J413: deep sleep by default on 27.2 J415. */
+/* Deep sleep has been the default on 27.2: it stays so. */
 &sleep {
-	apple,sleep-tested;
+	/delete-property/ apple,sleep-default-s2idle;
 };
