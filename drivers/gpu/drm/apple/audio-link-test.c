@@ -29,6 +29,10 @@ struct dcpaud_link_test {
 	/* A link call that fails, and that it does */
 	bool fail;
 	enum dcp_audio_link fail_op;
+	/* Another user of the service, while the mode set reads the elements */
+	struct snd_pcm_substream *opens;
+	struct dcp_audio *holds;
+	unsigned int closes;
 };
 
 static struct dcpaud_link_test *dcpaud_link_current;
@@ -789,6 +793,63 @@ static void dcpaud_link_test_pcm(struct kunit *test, struct dcp_audio *audio,
 	audio->card = card;
 }
 
+static int dcpaud_link_test_srv_open(struct device *dev)
+{
+	return 0;
+}
+
+static void dcpaud_link_test_srv_close(struct device *dev)
+{
+	dcpaud_link_current->closes++;
+}
+
+/* No elements, so no link is held; the other user comes in meanwhile. */
+static int dcpaud_link_test_no_elements(struct device *dev, void *elements, size_t maxsize)
+{
+	struct dcpaud_link_test *t = dcpaud_link_current;
+
+	if (t->opens)
+		t->opens->ref_count = 1;
+	if (t->holds)
+		t->holds->link_prepared = true;
+	return -EIO;
+}
+
+/*
+ * A mode set that holds no link closes the service it opened, but not under a
+ * PCM that opened it too, nor under a link that is held by now.
+ */
+static void dcpaud_modeset_keeps_used_service(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_open(test, audio);
+
+	dcpaud_link_test_pcm(test, audio, sub);
+	audio->connected = true;
+	kunit_activate_static_stub(test, dcp_audiosrv_open, dcpaud_link_test_srv_open);
+	kunit_activate_static_stub(test, dcp_audiosrv_close, dcpaud_link_test_srv_close);
+	kunit_activate_static_stub(test, dcp_audiosrv_get_elements,
+				   dcpaud_link_test_no_elements);
+
+	/* Nobody else: closed */
+	dcpaud_before_modeset(pdev);
+	KUNIT_EXPECT_EQ(test, dcpaud_link_current->closes, 1U);
+
+	/* A PCM opened meanwhile */
+	dcpaud_link_current->opens = sub;
+	dcpaud_before_modeset(pdev);
+	KUNIT_EXPECT_EQ(test, dcpaud_link_current->closes, 1U);
+	dcpaud_link_current->opens = NULL;
+	sub->ref_count = 0;
+
+	/* A link held meanwhile, its PCM closed again */
+	dcpaud_link_current->holds = audio;
+	dcpaud_before_modeset(pdev);
+	KUNIT_EXPECT_EQ(test, dcpaud_link_current->closes, 1U);
+	audio->link_prepared = false;
+}
+
 /* A running stream on its own link */
 static struct snd_pcm_substream *dcpaud_link_test_running(struct kunit *test,
 							   struct dcp_audio *audio)
@@ -1099,6 +1160,7 @@ static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_hold_link_did_start_fails),
 	KUNIT_CASE(dcpaud_hold_link_needs_channel),
 	KUNIT_CASE(dcpaud_hold_link_needs_power),
+	KUNIT_CASE(dcpaud_modeset_keeps_used_service),
 	KUNIT_CASE(dcpaud_sleep_suspends_running_stream),
 	KUNIT_CASE(dcpaud_sleep_releases_held_link),
 	KUNIT_CASE(dcpaud_sleep_ends_cleared_dma),
