@@ -406,6 +406,56 @@ static void trusted_shim_keyring_lockdep_roundtrip(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, tk_fake.exit_calls, 1);
 }
 
+/*
+ * Invoked from trusted.rs KUnit to exercise the real Rust callbacks through
+ * trusted_shim.c's indirect function pointers (and kCFI type checks under
+ * CONFIG_CFI). Returns 0 when every callback dispatches cleanly or when
+ * another trusted-key source already owns the slot.
+ */
+int sep_tk_kunit_exercise_callbacks(sep_tk_init_fn init,
+				    sep_tk_init_fn noop_init,
+				    sep_tk_seal_fn seal,
+				    sep_tk_unseal_fn unseal,
+				    sep_tk_random_fn random,
+				    sep_tk_exit_fn noop_exit)
+{
+	u8 buf[16];
+	int ret;
+
+	/* Exercise real tk_init() via rs_init; with no SepData it returns -ENODEV. */
+	ret = sep_tk_register(init, seal, unseal, random, noop_exit);
+	if (ret == -EBUSY)
+		return 0;
+	if (ret != -ENODEV)
+		return ret ? ret : -EIO;
+
+	/* Register with no-op init/exit so seal, unseal, random and exit run. */
+	ret = sep_tk_register(noop_init, seal, unseal, random, noop_exit);
+	if (ret == -EBUSY || ret == -ENODEV)
+		return 0;
+	if (ret)
+		return ret;
+
+	ret = tk_seal(NULL, NULL);
+	if (ret != -ENODEV)
+		goto out_unreg;
+
+	ret = tk_unseal(NULL, NULL);
+	if (ret != -ENODEV)
+		goto out_unreg;
+
+	ret = tk_get_random(buf, sizeof(buf));
+	if (ret != -ENODEV)
+		goto out_unreg;
+
+	sep_tk_unregister();
+	return 0;
+
+out_unreg:
+	sep_tk_unregister();
+	return ret ? ret : -EIO;
+}
+
 static struct kunit_case trusted_shim_test_cases[] = {
 	KUNIT_CASE(trusted_shim_registration_rules),
 	KUNIT_CASE(trusted_shim_options_and_unregistered),
