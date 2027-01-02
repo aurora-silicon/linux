@@ -128,8 +128,19 @@ EXPORT_SYMBOL_GPL(dcp_fabric_available);
 unsigned int dcp_fabric_score(const struct dcp_fabric_pipeline *pipeline,
 			      const struct dcp_fabric_policy *policy)
 {
-	if (!pipeline->bound)
+	if (!pipeline->bound) {
+		/*
+		 * Unbound pipelines (such as adopted T8132 external DCPs, whose
+		 * CRTCs live outside dcp->crtc) still rank behind every bound
+		 * pipeline, while ordering by dcp_index keeps lower-index pipes
+		 * (dispext0 before dispext1) preferred regardless of async probe
+		 * order or a port's previously preferred route.
+		 */
+		if (pipeline->dcp_index)
+			return (UINT_MAX - 17U) +
+			       (pipeline->dcp_index < 16U ? pipeline->dcp_index : 16U);
 		return UINT_MAX - 1;
+	}
 	/*
 	 * Without dual-stream docks a hybrid comes last, kept for an HDMI
 	 * display arriving later.  Not where routes follow their CRTC: a
@@ -207,7 +218,7 @@ dcp_fabric_free_route(const struct dcp_fabric_port *port,
 	}
 	if (!last || !dcp_fabric_direct_available(last, policy))
 		return best;
-	if (!policy->dual_stream && best &&
+	if ((!policy->dual_stream || !last->pipeline->bound) && best &&
 	    best_score < dcp_fabric_score(last->pipeline, policy))
 		return best;
 	return last;

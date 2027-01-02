@@ -45,6 +45,7 @@ struct dcp_fabric_presence {
 struct dcp_fabric_pipeline {
 	struct dcp_fabric_pipeline *next;
 	unsigned int crtc_index;
+	unsigned int dcp_index;
 	bool bound;
 	bool has_fixed;
 	bool fixed_busy;

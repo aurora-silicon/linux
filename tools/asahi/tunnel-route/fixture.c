@@ -35,6 +35,7 @@ struct apple_crtc {
 struct apple_dcp {
 	struct dcp_fabric_pipeline fabric;
 	struct apple_crtc *crtc;
+	unsigned int index;
 	bool tb_retiring, external, clamshell, clamshell_free;
 	void *fixed_phy, *active_typec_route;
 };
