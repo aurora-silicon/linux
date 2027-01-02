@@ -2226,6 +2226,29 @@ static void macsmc_status_inhibit_reasons_test(struct kunit *test)
 			POWER_SUPPLY_STATUS_CHARGING);
 }
 
+/*
+ * Charging is inhibited and the system draws more than the adapter supplies:
+ * the battery drains. A resting battery's few mA are not a drain.
+ */
+static void macsmc_status_inhibited_drain_test(struct kunit *test)
+{
+	struct macsmc_status_test *t = test->priv;
+
+	t->chnc = CHNC_NOCHG_CH0C;
+	t->b0ac = -1000;
+	KUNIT_EXPECT_EQ(test, macsmc_battery_get_status(&t->power),
+			POWER_SUPPLY_STATUS_DISCHARGING);
+	t->b0ac = -19;
+	KUNIT_EXPECT_EQ(test, macsmc_battery_get_status(&t->power),
+			POWER_SUPPLY_STATUS_NOT_CHARGING);
+
+	/* Without a signed B0AC its sign means nothing. */
+	t->power.status_from_current = false;
+	t->b0ac = -1000;
+	KUNIT_EXPECT_EQ(test, macsmc_battery_get_status(&t->power),
+			POWER_SUPPLY_STATUS_NOT_CHARGING);
+}
+
 static void macsmc_smc_quirk_test(struct kunit *test)
 {
 	struct device_node *node;
@@ -2272,6 +2295,7 @@ static void macsmc_smc_quirk_test(struct kunit *test)
 static struct kunit_case macsmc_status_test_cases[] = {
 	KUNIT_CASE(macsmc_status_no_charger_test),
 	KUNIT_CASE(macsmc_status_inhibit_reasons_test),
+	KUNIT_CASE(macsmc_status_inhibited_drain_test),
 	KUNIT_CASE(macsmc_smc_quirk_test),
 	{}
 };

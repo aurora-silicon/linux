@@ -302,6 +302,28 @@ static int macsmc_battery_charging_status(struct macsmc_power *power)
 	return POWER_SUPPLY_STATUS_CHARGING;
 }
 
+/*
+ * The status to report where the SMC does not charge the battery although an
+ * adapter is there: a charge limit, or charging inhibited by the user. The
+ * battery normally rests then, but it still drains when the system draws more
+ * than the adapter supplies. Userspace warns about a low battery only while it
+ * is discharging, so say so. A resting battery reads a few mA either way
+ * (-19 mA on J700), hence the margin.
+ */
+#define MACSMC_BATTERY_REST_MA	100
+
+static int macsmc_battery_inhibited_status(struct macsmc_power *power)
+{
+	s16 current_ma;
+
+	if (power->status_from_current &&
+	    !apple_smc_read_s16(power->smc, SMC_KEY(B0AC), &current_ma) &&
+	    current_ma < -MACSMC_BATTERY_REST_MA)
+		return POWER_SUPPLY_STATUS_DISCHARGING;
+
+	return POWER_SUPPLY_STATUS_NOT_CHARGING;
+}
+
 static int macsmc_battery_get_status(struct macsmc_power *power)
 {
 	u64 nocharge_flags;
@@ -391,7 +413,7 @@ static int macsmc_battery_get_status(struct macsmc_power *power)
 		else if (nocharge_flags == CHNC_BMS_BUSY && !limited)
 			return macsmc_battery_charging_status(power);
 		else if (nocharge_flags)
-			return POWER_SUPPLY_STATUS_NOT_CHARGING;
+			return macsmc_battery_inhibited_status(power);
 		else
 			return macsmc_battery_charging_status(power);
 	}
@@ -401,7 +423,7 @@ static int macsmc_battery_get_status(struct macsmc_power *power)
 	if (ret < 0)
 		return ret;
 	if (!flag)
-		return POWER_SUPPLY_STATUS_NOT_CHARGING;
+		return macsmc_battery_inhibited_status(power);
 
 	return macsmc_battery_charging_status(power);
 }
