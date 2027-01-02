@@ -3,6 +3,7 @@
 """Pull one member out of a remote ZIP, such as an Apple OS firmware asset."""
 import argparse
 import os
+import re
 import struct
 import sys
 import urllib.request
@@ -18,14 +19,29 @@ STORED, DEFLATED = 0, 8
 
 
 def fetch(url, start, length):
+    if start < 0 or length < 0:
+        raise SystemExit("invalid byte range")
+    if length >= sys.maxsize:
+        raise SystemExit("byte range is too large for this Python runtime")
+    if length == 0:
+        return b""
+    end = start + length - 1
     request = urllib.request.Request(url, headers={
         "User-Agent": USER_AGENT,
-        "Range": f"bytes={start}-{start + length - 1}",
+        "Range": f"bytes={start}-{end}",
     })
     with urllib.request.urlopen(request, timeout=120) as response:
         if response.status != 206:
             raise SystemExit("the server ignored the range request")
-        return response.read()
+        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)",
+                             response.headers.get("Content-Range", ""), re.IGNORECASE)
+        if (not match or int(match[1]) != start or int(match[2]) != end
+                or (match[3] != "*" and int(match[3]) <= end)):
+            raise SystemExit("the server returned a different byte range")
+        data = response.read(length + 1)
+        if len(data) != length:
+            raise SystemExit("the server returned an incomplete or oversized byte range")
+        return data
 
 
 def archive_size(url):
@@ -72,18 +88,18 @@ def members(central):
     at = 0
     while at < len(central) - 4 and central[at:at + 4] == CENTRAL_HEADER:
         (method,) = struct.unpack_from("<H", central, at + 10)
-        compressed, uncompressed = struct.unpack_from("<II", central, at + 20)
+        crc, compressed, uncompressed = struct.unpack_from("<III", central, at + 16)
         name_length, extra_length, comment_length = struct.unpack_from("<3H", central, at + 28)
         (header,) = struct.unpack_from("<I", central, at + 42)
         name = central[at + 46:at + 46 + name_length].decode("utf-8", "replace")
         extra = central[at + 46 + name_length:at + 46 + name_length + extra_length]
         uncompressed, compressed, header = zip64_extra(
             extra, uncompressed, compressed, header)
-        yield name, method, compressed, uncompressed, header
+        yield name, method, compressed, uncompressed, header, crc
         at += 46 + name_length + extra_length + comment_length
 
 
-def write_member(url, name, method, compressed, header, outdir):
+def write_member(url, name, method, compressed, uncompressed, header, crc, outdir):
     head = fetch(url, header, 30)
     if head[:4] != LOCAL_HEADER:
         raise SystemExit(f"{name}: bad local file header")
@@ -92,9 +108,19 @@ def write_member(url, name, method, compressed, header, outdir):
     if method == STORED:
         blob = data
     elif method == DEFLATED:
-        blob = zlib.decompressobj(-zlib.MAX_WBITS).decompress(data)
+        if uncompressed >= sys.maxsize:
+            raise SystemExit(f"{name}: uncompressed size is too large for this Python runtime")
+        decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+        try:
+            blob = decoder.decompress(data, uncompressed + 1)
+        except zlib.error as exc:
+            raise SystemExit(f"{name}: invalid deflate data: {exc}") from exc
+        if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+            raise SystemExit(f"{name}: incomplete or trailing deflate data")
     else:
         raise SystemExit(f"{name}: unsupported compression method {method}")
+    if len(blob) != uncompressed or zlib.crc32(blob) != crc:
+        raise SystemExit(f"{name}: uncompressed size or CRC mismatch")
     os.makedirs(outdir, exist_ok=True)
     path = os.path.join(outdir, os.path.basename(name))
     with open(path, "wb") as handle:
@@ -120,12 +146,12 @@ def main():
         if args.pattern.lower() in member[0].lower():
             matches.append(member)
     print(f"members {count}, matching {args.pattern!r} {len(matches)}", file=sys.stderr)
-    for name, method, compressed, uncompressed, _header in matches:
+    for name, method, compressed, uncompressed, _header, _crc in matches:
         print(f"  {name}  method {method} compressed {compressed} size {uncompressed}")
     if args.list or not matches:
         return 0
-    for name, method, compressed, _uncompressed, header in matches:
-        write_member(args.url, name, method, compressed, header, args.outdir)
+    for name, method, compressed, uncompressed, header, crc in matches:
+        write_member(args.url, name, method, compressed, uncompressed, header, crc, args.outdir)
     return 0
 
 
