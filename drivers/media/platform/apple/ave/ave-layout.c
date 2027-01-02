@@ -883,13 +883,10 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	    crc == AVE_FW_TEXT_CRC_T6021_6070 ||
 	    crc == AVE_FW_TEXT_CRC_T6022_6070)
 		return &ave_layout_6070_11_1;
-	/*
-	 * The macOS 27.0 build for the M5 Pro and Max, and the M5's build of the
-	 * same firmware version (9013.45.1): one macOS driver builds the
-	 * commands for both.
-	 */
+	/* Encoder 9013.45.1 uses shorter Process commands than T8152's 27.2 builds. */
 	if (crc == AVE_FW_TEXT_CRC_T6050_26A428 ||
-	    crc == AVE_FW_TEXT_CRC_T8142_26A428)
+	    crc == AVE_FW_TEXT_CRC_T8142_26A428 ||
+	    crc == AVE_FW_TEXT_CRC_T8152_26A428)
 		return &ave_layout_26a428;
 	/*
 	 * T6050 builds 26B123, 26B8125, and 26C5035 speak the same 26A428

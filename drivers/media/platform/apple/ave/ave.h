@@ -269,6 +269,11 @@ enum ave_opcode {
  */
 #define AVE_FW_TEXT_CRC_T8140_26B123 0xa945c267
 /*
+ * T8152, macOS 27.0 (26A428) and 27.0.1 (26A434): encoder 9013.45.1,
+ * with the loader's per-boot word at TEXT +0x4224 zeroed.
+ */
+#define AVE_FW_TEXT_CRC_T8152_26A428 0xdb9ebab1
+/*
  * The M6 (T8152) build of macOS 27.2 (26B123), as preloaded on the Mac mini
  * (J873g): TEXT 0x14c000, DATA 0x12c000, with the loader's per-boot word at
  * TEXT 0x4224 zeroed.
@@ -816,7 +821,7 @@ static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 
 extern const struct ave_variant ave_t6000, ave_t6020, ave_t6022, ave_t6030, ave_t6031,
 	ave_t6031_probe_only, ave_t6041, ave_t6050, ave_t8103, ave_t8112,
-	ave_t8122, ave_t8132, ave_t8140, ave_t8142, ave_m3;
+	ave_t8122, ave_t8132, ave_t8140, ave_t8142, ave_t8152, ave_m3;
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);
@@ -836,6 +841,8 @@ const struct ave_variant *ave_fw_guard_variant(const struct ave_variant *v,
 					       bool is_t6031_machine,
 					       bool is_t6034_machine);
 int ave_fw_probe(struct ave_dev *ave);
+const struct ave_fw_build *ave_fw_find_build(const struct ave_variant *v,
+					     size_t text, size_t data, u32 crc);
 bool ave_fw_sizes_match(const struct ave_variant *v, size_t text, size_t data);
 bool ave_fw_known_crc(u32 crc);
 const struct ave_variant *ave_fw_select_build(const struct ave_variant *v,

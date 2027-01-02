@@ -61,6 +61,7 @@ static const u32 ave_known_text_crc[] = {
 	AVE_FW_TEXT_CRC_T8132_26B123, /* encoder firmware macOS 27.2 26B123 / T8132 */
 	AVE_FW_TEXT_CRC_T8142_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T8142 */
 	AVE_FW_TEXT_CRC_T8140_26B123, /* encoder firmware macOS 27.2 26B123 / T8140 */
+	AVE_FW_TEXT_CRC_T8152_26A428, /* encoder firmware 9013.45.1, macOS 27.0 / T8152 */
 	AVE_FW_TEXT_CRC_T8152_26B123, /* encoder firmware macOS 27.2 26B123 / T8152 */
 	AVE_FW_TEXT_CRC_T8152_26B7124, /* encoder firmware macOS 27.2 26B7124 / T8152 J804 */
 	AVE_FW_TEXT_CRC_T8103_22G74, /* encoder firmware 6070.11.1 / T8103 */
@@ -395,8 +396,8 @@ static int ave_fw_text_id(struct ave_dev *ave, const struct ave_fw_build *build,
  * The variant's build with these segment sizes and, unless crc is 0, this
  * TEXT CRC, or NULL. Builds may share segment sizes; the CRC tells them apart.
  */
-static const struct ave_fw_build *ave_fw_find_build(const struct ave_variant *v,
-						    size_t text, size_t data, u32 crc)
+const struct ave_fw_build *ave_fw_find_build(const struct ave_variant *v,
+					     size_t text, size_t data, u32 crc)
 {
 	for (unsigned int i = 0; i < v->build_count; i++)
 		if (text == v->builds[i].text_size && data == v->builds[i].data_size &&

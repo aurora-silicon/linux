@@ -134,7 +134,8 @@ Rate control
 - ``V4L2_CID_MPEG_VIDEO_CONSTANT_QUALITY`` goes from 0 to 100, and 100 is best.
 - The bit rate can change while streaming, and
   ``V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME`` makes the next frame a key frame.
-  Neither works with some firmware builds of the M5 family, those for which
+  Neither works with some M5 and M6 firmware builds, including the M6
+  firmware from macOS 27.0 and 27.0.1. For these builds,
   ``ave_layout_for_crc()`` in ``ave-layout.c`` returns ``ave_layout_26a428``.
   There, a new bit rate ends the stream with an error, and the key frame control
   fails with ``EOPNOTSUPP``.

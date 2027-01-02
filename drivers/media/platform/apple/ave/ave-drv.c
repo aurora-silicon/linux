@@ -633,18 +633,17 @@ const struct ave_variant ave_t8142 = {
 };
 
 /*
- * The M6 (T8152) with the macOS 27.2 (26B123) stub, as on the Mac mini
- * (J873g): TEXT 0x14c000 (CRC 90325b61) and DATA 0x12c000. Uses device 30
- * (handshake type 30), the v40 coprocessor register layout, SVE mailbox idle
- * at +0x118, and the 26B123 command layout. The J804/J833ct 27.2 build
- * (26B7124, also 27.2.1 26B7131) is the same code under another CRC.
+ * T8152 uses device and handshake type 30, v40 registers and SVE mailbox
+ * idle at +0x118. The 27.0 and 27.2 builds have identical segment sizes
+ * and per-boot word offsets. The normalized TEXT CRC selects the layout.
  */
 static const struct ave_fw_build ave_t8152_builds[] = {
 	{ "26B123", 0x14c000, 0x12c000, AVE_FW_TEXT_CRC_T8152_26B123, 0x4224 },
 	{ "26B7124", 0x14c000, 0x12c000, AVE_FW_TEXT_CRC_T8152_26B7124, 0x4224 },
+	{ "26A428", 0x14c000, 0x12c000, AVE_FW_TEXT_CRC_T8152_26A428, 0x4224 },
 };
 
-static const struct ave_variant ave_t8152 = {
+const struct ave_variant ave_t8152 = {
 	.regs = &ave_coproc_v40,
 	.builds = ave_t8152_builds,
 	.build_count = ARRAY_SIZE(ave_t8152_builds),
