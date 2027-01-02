@@ -80,25 +80,34 @@ pub(crate) struct VolumeMap {
     refs: u32,
 }
 
+/// Matches `struct apple_sep_fv_key` in `<linux/apple-sep-fv.h>`. Keeping the C
+/// struct name here makes the `sep_fv_ops` callbacks emit the kCFI type hash
+/// that `fv_shim.c` checks.
+#[allow(non_camel_case_types)]
 #[repr(C)]
-struct KernelKey {
+struct apple_sep_fv_key {
     opaque: [u8; OPAQUE_KEY_LEN],
     iv: [u8; IV_KEY_LEN],
 }
 
+/// Matches `struct apple_sep_fv_new_file_key` in `<linux/apple-sep-fv.h>`.
+/// Keeping the C struct name here makes `kernel_new_file_key` emit the kCFI
+/// type hash that `fv_shim.c` checks.
+#[allow(non_camel_case_types)]
 #[repr(C)]
-struct KernelNewFileKey {
-    key: KernelKey,
+struct apple_sep_fv_new_file_key {
+    key: apple_sep_fv_key,
     wrapped_ekwk: [u8; FILE_KEY_MAX_LEN],
     wrapped_ek: [u8; FILE_KEY_MAX_LEN],
     wrapped_ekwk_len: usize,
     wrapped_ek_len: usize,
 }
 
+#[allow(non_camel_case_types)]
 #[repr(C)]
-struct KernelOps {
+struct sep_fv_ops {
     unwrap_media_key:
-        unsafe extern "C" fn(*mut c_void, *const u8, usize, u32, *mut KernelKey) -> c_int,
+        unsafe extern "C" fn(*mut c_void, *const u8, usize, u32, *mut apple_sep_fv_key) -> c_int,
     unwrap_volume_key: unsafe extern "C" fn(
         *mut c_void,
         *const u8,
@@ -107,7 +116,7 @@ struct KernelOps {
         usize,
         *const u8,
         usize,
-        *mut KernelKey,
+        *mut apple_sep_fv_key,
     ) -> c_int,
     load_class_keys: unsafe extern "C" fn(
         *mut c_void,
@@ -128,21 +137,27 @@ struct KernelOps {
         usize,
         *const u8,
         usize,
-        *mut KernelKey,
+        *mut apple_sep_fv_key,
     ) -> c_int,
-    new_file_key:
-        unsafe extern "C" fn(*mut c_void, *const u8, u32, u64, u16, *mut KernelNewFileKey) -> c_int,
+    new_file_key: unsafe extern "C" fn(
+        *mut c_void,
+        *const u8,
+        u32,
+        u64,
+        u16,
+        *mut apple_sep_fv_new_file_key,
+    ) -> c_int,
     new_volume_key: unsafe extern "C" fn(*mut c_void, *const u8, *mut u8, *mut usize) -> c_int,
     retire_volume_key: unsafe extern "C" fn(*mut c_void, *const u8, *const u8, usize) -> c_int,
     new_media_key: unsafe extern "C" fn(*mut c_void, *const u8, *mut u8) -> c_int,
 }
 
 extern "C" {
-    fn sep_fv_register_v2(context: *mut c_void, ops: *const KernelOps) -> c_int;
+    fn sep_fv_register_v2(context: *mut c_void, ops: *const sep_fv_ops) -> c_int;
     fn sep_fv_unregister_v2(context: *mut c_void);
 }
 
-static KERNEL_OPS: KernelOps = KernelOps {
+static KERNEL_OPS: sep_fv_ops = sep_fv_ops {
     unwrap_media_key: kernel_unwrap_media_key,
     unwrap_volume_key: kernel_unwrap_volume_key,
     load_class_keys: kernel_load_class_keys,
@@ -1783,14 +1798,15 @@ unsafe fn optional_input<'a>(ptr: *const u8, len: usize, max: usize) -> Result<&
 /// # Safety
 ///
 /// When `ptr` is non-null it must be aligned, point to a live and writable
-/// `KernelKey`, and grant exclusive access for the whole of `'a` (no other
-/// alias may touch it while the returned reference lives).
-unsafe fn output<'a>(ptr: *mut KernelKey) -> Result<&'a mut KernelKey> {
+/// `apple_sep_fv_key`, and grant exclusive access for the whole of `'a` (no
+/// other alias may touch it while the returned reference lives).
+unsafe fn output<'a>(ptr: *mut apple_sep_fv_key) -> Result<&'a mut apple_sep_fv_key> {
     if ptr.is_null() {
         return Err(EINVAL);
     }
     // SAFETY: `ptr` is non-null here, so by this function's contract it is an
-    // aligned, exclusively-owned, writable `KernelKey` that outlives `'a`.
+    // aligned, exclusively-owned, writable `apple_sep_fv_key` that outlives
+    // `'a`.
     Ok(unsafe { &mut *ptr })
 }
 
@@ -1799,14 +1815,17 @@ unsafe fn output<'a>(ptr: *mut KernelKey) -> Result<&'a mut KernelKey> {
 /// # Safety
 ///
 /// When `ptr` is non-null it must be aligned, point to a live and writable
-/// `KernelNewFileKey`, and grant exclusive access for the whole of `'a`.
-unsafe fn new_file_output<'a>(ptr: *mut KernelNewFileKey) -> Result<&'a mut KernelNewFileKey> {
+/// `apple_sep_fv_new_file_key`, and grant exclusive access for the whole of
+/// `'a`.
+unsafe fn new_file_output<'a>(
+    ptr: *mut apple_sep_fv_new_file_key,
+) -> Result<&'a mut apple_sep_fv_new_file_key> {
     if ptr.is_null() {
         return Err(EINVAL);
     }
     // SAFETY: `ptr` is non-null here, so by this function's contract it is an
-    // aligned, exclusively-owned, writable `KernelNewFileKey` that outlives
-    // `'a`.
+    // aligned, exclusively-owned, writable `apple_sep_fv_new_file_key` that
+    // outlives `'a`.
     Ok(unsafe { &mut *ptr })
 }
 
@@ -1833,13 +1852,13 @@ unsafe fn sep<'a>(context: *mut c_void) -> Result<&'a SepData> {
 /// registration lock): `context` is the pointer passed to `sep_fv_register_v2`
 /// and is still registered; `wrapped`/`wrapped_len` describe a buffer readable
 /// for the duration of the call (or are null/0); and `key` points to aligned,
-/// exclusively-owned, writable storage for one `KernelKey`.
+/// exclusively-owned, writable storage for one `apple_sep_fv_key`.
 unsafe extern "C" fn kernel_unwrap_media_key(
     context: *mut c_void,
     wrapped: *const u8,
     wrapped_len: usize,
     protection_class: u32,
-    key: *mut KernelKey,
+    key: *mut apple_sep_fv_key,
 ) -> c_int {
     let result: Result<()> = (|| {
         // SAFETY: per this function's contract `context` is the still-registered
@@ -1850,7 +1869,8 @@ unsafe extern "C" fn kernel_unwrap_media_key(
         let wrapped = unsafe { input(wrapped, wrapped_len, WRAPPED_KEY_LEN)? };
         let wrapped: &[u8; WRAPPED_KEY_LEN] = wrapped.try_into().map_err(|_| EINVAL)?;
         // SAFETY: per this function's contract `key` is exclusive writable
-        // storage for one `KernelKey`, valid for the duration of the call.
+        // storage for one `apple_sep_fv_key`, valid for the duration of the
+        // call.
         let key = unsafe { output(key)? };
         let unwrapped = this.unwrap_media_key_from_class(wrapped, protection_class)?;
         key.opaque.copy_from_slice(&unwrapped.opaque);
@@ -1867,7 +1887,7 @@ unsafe extern "C" fn kernel_unwrap_media_key(
 /// and is still registered; each `*const u8`/length pair describes a buffer
 /// readable for the duration of the call (the optional `secret`/`unlock_record`
 /// may be null with a zero length); and `key` points to aligned,
-/// exclusively-owned, writable storage for one `KernelKey`.
+/// exclusively-owned, writable storage for one `apple_sep_fv_key`.
 unsafe extern "C" fn kernel_unwrap_volume_key(
     context: *mut c_void,
     secret: *const u8,
@@ -1876,7 +1896,7 @@ unsafe extern "C" fn kernel_unwrap_volume_key(
     unlock_record_len: usize,
     volume_key: *const u8,
     volume_key_len: usize,
-    key: *mut KernelKey,
+    key: *mut apple_sep_fv_key,
 ) -> c_int {
     let result: Result<()> = (|| {
         // SAFETY: per this function's contract `context` is the still-registered
@@ -1893,7 +1913,8 @@ unsafe extern "C" fn kernel_unwrap_volume_key(
         // describe a buffer readable for the call.
         let volume_key = unsafe { input(volume_key, volume_key_len, RECORD_MAX_LEN)? };
         // SAFETY: per this function's contract `key` is exclusive writable
-        // storage for one `KernelKey`, valid for the duration of the call.
+        // storage for one `apple_sep_fv_key`, valid for the duration of the
+        // call.
         let key = unsafe { output(key)? };
         let unwrapped = this.unwrap_vek(secret, unlock_record, volume_key)?;
         key.opaque.copy_from_slice(&unwrapped.opaque);
@@ -1980,7 +2001,7 @@ unsafe extern "C" fn kernel_unload_class_keys(
 /// and is still registered; `volume_uuid` points to 16 readable bytes; each
 /// `wrapped_*`/length pair describes a buffer readable for the duration of the
 /// call; and `key` points to aligned, exclusively-owned, writable storage for
-/// one `KernelKey`.
+/// one `apple_sep_fv_key`.
 unsafe extern "C" fn kernel_unwrap_file_key(
     context: *mut c_void,
     volume_uuid: *const u8,
@@ -1989,7 +2010,7 @@ unsafe extern "C" fn kernel_unwrap_file_key(
     wrapped_ekwk_len: usize,
     wrapped_ek: *const u8,
     wrapped_ek_len: usize,
-    key: *mut KernelKey,
+    key: *mut apple_sep_fv_key,
 ) -> c_int {
     let result: Result<()> = (|| {
         // SAFETY: per this function's contract `context` is the still-registered
@@ -2006,7 +2027,8 @@ unsafe extern "C" fn kernel_unwrap_file_key(
         // describe a buffer readable for the call.
         let wrapped_ek = unsafe { input(wrapped_ek, wrapped_ek_len, FILE_KEY_MAX_LEN)? };
         // SAFETY: per this function's contract `key` is exclusive writable
-        // storage for one `KernelKey`, valid for the duration of the call.
+        // storage for one `apple_sep_fv_key`, valid for the duration of the
+        // call.
         let key = unsafe { output(key)? };
         let unwrapped =
             this.unwrap_file_key(volume_uuid, protection_class, wrapped_ekwk, wrapped_ek)?;
@@ -2023,14 +2045,14 @@ unsafe extern "C" fn kernel_unwrap_file_key(
 /// registration lock): `context` is the pointer passed to `sep_fv_register_v2`
 /// and is still registered; `volume_uuid` points to 16 readable bytes; and
 /// `key` points to aligned, exclusively-owned, writable storage for one
-/// `KernelNewFileKey`.
+/// `apple_sep_fv_new_file_key`.
 unsafe extern "C" fn kernel_new_file_key(
     context: *mut c_void,
     volume_uuid: *const u8,
     protection_class: u32,
     crypto_id: u64,
     key_revision: u16,
-    key: *mut KernelNewFileKey,
+    key: *mut apple_sep_fv_new_file_key,
 ) -> c_int {
     let result: Result<()> = (|| {
         // SAFETY: per this function's contract `context` is the still-registered
@@ -2041,7 +2063,8 @@ unsafe extern "C" fn kernel_new_file_key(
         let volume_uuid = unsafe { input(volume_uuid, 16, 16)? };
         let volume_uuid: &[u8; 16] = volume_uuid.try_into().map_err(|_| EINVAL)?;
         // SAFETY: per this function's contract `key` is exclusive writable
-        // storage for one `KernelNewFileKey`, valid for the duration of the call.
+        // storage for one `apple_sep_fv_new_file_key`, valid for the duration
+        // of the call.
         let key = unsafe { new_file_output(key)? };
         if crypto_id == 0 || key_revision == 0 {
             return Err(EINVAL);
@@ -2157,4 +2180,25 @@ unsafe extern "C" fn kernel_new_media_key(
         Ok(())
     })();
     result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_fv_shim)]
+mod shim_tests {
+    use super::*;
+
+    #[test]
+    fn callbacks_dispatch_through_c_shim() {
+        extern "C" {
+            fn sep_fv_kunit_exercise_callbacks(ops: *const sep_fv_ops) -> c_int;
+        }
+
+        // SAFETY: `KERNEL_OPS` is static and holds the real `sep_fv_ops`
+        // callbacks. The test-only helper in `fv_shim.c` dispatches every
+        // callback through the shim's indirect call sites with a null context
+        // so each returns `-ENODEV` after passing the kCFI type check without
+        // dereferencing `SepData`.
+        let rc = unsafe { sep_fv_kunit_exercise_callbacks(&KERNEL_OPS) };
+        assert_eq!(rc, 0);
+    }
 }
