@@ -3976,9 +3976,13 @@ brcmf_cfg80211_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
 	struct brcmf_if *ifp = netdev_priv(wdev->netdev);
 	struct brcmf_pub *drvr = cfg->pub;
+	u32 count;
 	s32 err;
 
 	brcmf_dbg(TRACE, "Enter, idx %d\n", idx);
+
+	if (idx < 0)
+		return -EINVAL;
 
 	if (idx == 0) {
 		cfg->assoclist.count = cpu_to_le32(BRCMF_MAX_ASSOCLIST);
@@ -3996,8 +4000,16 @@ brcmf_cfg80211_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 			cfg->assoclist.count = 0;
 			return -EOPNOTSUPP;
 		}
+		count = le32_to_cpu(cfg->assoclist.count);
+		if (count > BRCMF_MAX_ASSOCLIST) {
+			bphy_err(drvr, "Invalid assoclist count %u (max %u)\n",
+				 count, BRCMF_MAX_ASSOCLIST);
+			cfg->assoclist.count = cpu_to_le32(BRCMF_MAX_ASSOCLIST);
+		}
 	}
-	if (idx < le32_to_cpu(cfg->assoclist.count)) {
+	count = min_t(u32, le32_to_cpu(cfg->assoclist.count),
+		      BRCMF_MAX_ASSOCLIST);
+	if (idx < count) {
 		memcpy(mac, cfg->assoclist.mac[idx], ETH_ALEN);
 		return brcmf_cfg80211_get_station(wiphy, wdev,
 						  mac, sinfo);
@@ -4590,6 +4602,42 @@ static s32 brcmf_inform_bss(struct brcmf_cfg80211_info *cfg)
 	return err;
 }
 
+static struct ieee80211_channel *
+brcmf_chanspec_to_channel(struct wiphy *wiphy, const struct brcmu_chan *ch,
+			  __le16 raw_chspec, u32 *freq_out)
+{
+	struct ieee80211_supported_band *band;
+	int freq;
+
+	if (ch->band == BRCMU_CHAN_BAND_2G)
+		band = wiphy->bands[NL80211_BAND_2GHZ];
+	else if (ch->band == BRCMU_CHAN_BAND_5G)
+		band = wiphy->bands[NL80211_BAND_5GHZ];
+	else if (ch->band == BRCMU_CHAN_BAND_6G)
+		band = wiphy->bands[NL80211_BAND_6GHZ];
+	else
+		band = NULL;
+
+	if (!band) {
+		brcmf_err("Unsupported band %d for channel %d (chanspec %04x)\n",
+			  ch->band, ch->control_ch_num, le16_to_cpu(raw_chspec));
+		return NULL;
+	}
+
+	freq = ieee80211_channel_to_frequency(ch->control_ch_num, band->band);
+	if (freq == 0) {
+		brcmf_err("Invalid frequency %d returned for channel %d, band %d. chanspec was %04x\n",
+			  freq, ch->control_ch_num, ch->band,
+			  le16_to_cpu(raw_chspec));
+		return NULL;
+	}
+
+	if (freq_out)
+		*freq_out = freq;
+
+	return ieee80211_get_channel(wiphy, freq);
+}
+
 static s32 brcmf_inform_ibss(struct brcmf_cfg80211_info *cfg,
 			     struct net_device *ndev, const u8 *bssid)
 {
@@ -4597,7 +4645,6 @@ static s32 brcmf_inform_ibss(struct brcmf_cfg80211_info *cfg,
 	struct brcmf_pub *drvr = cfg->pub;
 	struct ieee80211_channel *notify_channel;
 	struct brcmf_bss_info_le *bi = NULL;
-	struct ieee80211_supported_band *band;
 	struct cfg80211_bss *bss;
 	struct brcmu_chan ch;
 	u8 *buf = NULL;
@@ -4635,22 +4682,14 @@ static s32 brcmf_inform_ibss(struct brcmf_cfg80211_info *cfg,
 	ch.chspec = le16_to_cpu(bi->chanspec);
 	cfg->d11inf.decchspec(&ch);
 
-	if (ch.band == BRCMU_CHAN_BAND_2G)
-		band = wiphy->bands[NL80211_BAND_2GHZ];
-	else if (ch.band == BRCMU_CHAN_BAND_5G)
-		band = wiphy->bands[NL80211_BAND_5GHZ];
-	else
-		band = wiphy->bands[NL80211_BAND_6GHZ];
-
-	freq = ieee80211_channel_to_frequency(ch.control_ch_num, band->band);
-	if (freq == 0) {
-		brcmf_err("Invalid frequency %d returned for channel %d, band %d. chanspec was %04x\n",
-			  freq, ch.control_ch_num, ch.band, bi->chanspec);
+	notify_channel = brcmf_chanspec_to_channel(wiphy, &ch, bi->chanspec,
+						   &freq);
+	if (!notify_channel) {
+		err = -EINVAL;
 		goto cleanup;
 	}
 
 	cfg->channel = freq;
-	notify_channel = ieee80211_get_channel(wiphy, freq);
 
 	notify_capability = le16_to_cpu(bi->capability);
 	notify_interval = le16_to_cpu(bi->beacon_period);
@@ -8815,12 +8854,10 @@ brcmf_bss_roaming_done(struct brcmf_cfg80211_info *cfg,
 	struct brcmf_cfg80211_connect_info *conn_info = cfg_to_conn(cfg);
 	struct wiphy *wiphy = cfg_to_wiphy(cfg);
 	struct ieee80211_channel *notify_channel = NULL;
-	struct ieee80211_supported_band *band;
 	struct brcmf_bss_info_le *bi;
 	struct brcmu_chan ch;
 	struct cfg80211_roam_info roam_info = {};
 	bool authorized = false;
-	u32 freq;
 	s32 err = 0;
 	u8 *buf;
 
@@ -8857,20 +8894,8 @@ brcmf_bss_roaming_done(struct brcmf_cfg80211_info *cfg,
 	ch.chspec = le16_to_cpu(bi->chanspec);
 	cfg->d11inf.decchspec(&ch);
 
-	if (ch.band == BRCMU_CHAN_BAND_2G)
-		band = wiphy->bands[NL80211_BAND_2GHZ];
-	else if (ch.band == BRCMU_CHAN_BAND_5G)
-		band = wiphy->bands[NL80211_BAND_5GHZ];
-	else
-		band = wiphy->bands[NL80211_BAND_6GHZ];
-
-	freq = ieee80211_channel_to_frequency(ch.control_ch_num, band->band);
-	if (freq == 0) {
-		brcmf_err("Invalid frequency %d returned for channel %d, band %d. chanspec was %04x\n",
-			  freq, ch.control_ch_num, ch.band, bi->chanspec);
-		goto done;
-	}
-	notify_channel = ieee80211_get_channel(wiphy, freq);
+	notify_channel = brcmf_chanspec_to_channel(wiphy, &ch, bi->chanspec,
+						   NULL);
 
 done:
 	kfree(buf);
@@ -11042,70 +11067,52 @@ static s32 brcmf_translate_country_code(struct brcmf_pub *drvr, char alpha2[2],
 	return 0;
 }
 
+static int brcmf_obss_parse_val(char **buf, const char *delim,
+				unsigned int skip, u32 *val)
+{
+	char *token = NULL;
+	unsigned int i;
+
+	for (i = 0; i < skip; i++) {
+		token = strsep(buf, delim);
+		if (!token)
+			return -EINVAL;
+	}
+	if (!token)
+		return -EINVAL;
+
+	return kstrtou32(token, 10, val);
+}
+
 static int
 brcmf_parse_dump_obss(char *buf, struct brcmf_dump_survey *survey)
 {
-	int i;
 	char *token;
-	char delim[] = "\n ";
-	unsigned long val;
+	static const char delim[] = "\n ";
 	int err = 0;
 
 	token = strsep(&buf, delim);
 	while (token) {
-		if (!strcmp(token, "OBSS")) {
-			for (i = 0; i < OBSS_TOKEN_IDX; i++)
-				token = strsep(&buf, delim);
-			err = kstrtoul(token, 10, &val);
-			if (err)
-				break;
-			survey->obss = val;
-		}
-
-		if (!strcmp(token, "IBSS")) {
-			for (i = 0; i < IBSS_TOKEN_IDX; i++)
-				token = strsep(&buf, delim);
-			err = kstrtoul(token, 10, &val);
-			if (err)
-				break;
-			survey->ibss = val;
-		}
-
-		if (!strcmp(token, "TXDur")) {
-			for (i = 0; i < TX_TOKEN_IDX; i++)
-				token = strsep(&buf, delim);
-			err = kstrtoul(token, 10, &val);
-			if (err)
-				break;
-			survey->tx = val;
-		}
-
-		if (!strcmp(token, "Category")) {
-			for (i = 0; i < CTG_TOKEN_IDX; i++)
-				token = strsep(&buf, delim);
-			err = kstrtoul(token, 10, &val);
-			if (err)
-				break;
-			survey->no_ctg = val;
-		}
-
-		if (!strcmp(token, "Packet")) {
-			for (i = 0; i < PKT_TOKEN_IDX; i++)
-				token = strsep(&buf, delim);
-			err = kstrtoul(token, 10, &val);
-			if (err)
-				break;
-			survey->no_pckt = val;
-		}
-
-		if (!strcmp(token, "Opp(time):")) {
-			for (i = 0; i < IDLE_TOKEN_IDX; i++)
-				token = strsep(&buf, delim);
-			err = kstrtoul(token, 10, &val);
-			if (err)
-				break;
-			survey->idle = val;
-		}
+		if (!strcmp(token, "OBSS"))
+			err = brcmf_obss_parse_val(&buf, delim, OBSS_TOKEN_IDX,
+						   &survey->obss);
+		else if (!strcmp(token, "IBSS"))
+			err = brcmf_obss_parse_val(&buf, delim, IBSS_TOKEN_IDX,
+						   &survey->ibss);
+		else if (!strcmp(token, "TXDur"))
+			err = brcmf_obss_parse_val(&buf, delim, TX_TOKEN_IDX,
+						   &survey->tx);
+		else if (!strcmp(token, "Category"))
+			err = brcmf_obss_parse_val(&buf, delim, CTG_TOKEN_IDX,
+						   &survey->no_ctg);
+		else if (!strcmp(token, "Packet"))
+			err = brcmf_obss_parse_val(&buf, delim, PKT_TOKEN_IDX,
+						   &survey->no_pckt);
+		else if (!strcmp(token, "Opp(time):"))
+			err = brcmf_obss_parse_val(&buf, delim, IDLE_TOKEN_IDX,
+						   &survey->idle);
+		if (err)
+			break;
 
 		token = strsep(&buf, delim);
 	}
@@ -11133,10 +11140,12 @@ brcmf_dump_obss(struct brcmf_if *ifp, struct cca_msrmnt_query req,
 		err = -EINVAL;
 		goto exit;
 	}
+	/* Firmware replies are not guaranteed to include a trailing NUL. */
+	buf[BRCMF_DCMD_MEDLEN - 1] = '\0';
 	results = (struct cca_stats_n_flags *)(buf);
 
 	if (req.msrmnt_query)
-		brcmf_parse_dump_obss(results->buf, survey);
+		err = brcmf_parse_dump_obss(results->buf, survey);
 
 exit:
 	kfree(buf);
@@ -12210,6 +12219,258 @@ static void brcmf_get_key_no_netdev_test(struct kunit *test)
 			-EOPNOTSUPP);
 }
 
+struct brcmf_fw_bounds_dcmd_ctx {
+	int mode;
+	u32 assoc_count;
+	int get_sta_calls;
+};
+
+static int brcmf_fw_bounds_query_dcmd(struct brcmf_pub *drvr, int ifidx,
+				      uint cmd, void *buf, uint len, int *fwerr)
+{
+	struct brcmf_fw_bounds_dcmd_ctx *dctx = drvr->proto->pd;
+
+	*fwerr = 0;
+	if (dctx->mode == 1) {
+		/* Non-NUL-terminated full buffer ending in truncated "OBSS". */
+		memset(buf, 'A', len);
+		if (len >= BRCMF_DCMD_MEDLEN)
+			memcpy((u8 *)buf + BRCMF_DCMD_MEDLEN - 8, " OBSS 12", 8);
+		return 0;
+	}
+	if (dctx->mode == 2 && cmd == BRCMF_C_GET_ASSOCLIST) {
+		struct brcmf_assoclist_le *list = buf;
+
+		list->count = cpu_to_le32(dctx->assoc_count);
+		return 0;
+	}
+	dctx->get_sta_calls++;
+	return -EIO;
+}
+
+static void brcmf_parse_dump_obss_bounds_test(struct kunit *test)
+{
+	static const char * const truncated[] = {
+		"OBSS",
+		"OBSS 1 2 3",
+		"IBSS 1 2",
+		"TXDur 1",
+		"Category 1 2 3",
+		"Packet",
+		"Opp(time): 1 2",
+		"OBSS 1 2 3 4 5 6 7 8 9 10 11 12 13 14 badnum",
+	};
+	static const char valid_obss[] =
+		"OBSS 1 2 3 4 5 6 7 8 9 10 11 12 13 14 101\n"
+		"IBSS 1 2 3 4 5 6 7 8 9 10 11 12 13 14 202\n"
+		"TXDur 1 2 3 4 5 6 7 8 9 10 11 12 13 303\n"
+		"Category 1 2 3 4 5 6 7 8 9 10 11 12 404\n"
+		"Packet 1 2 3 4 5 6 7 8 9 10 11 12 13 14 505\n"
+		"Opp(time): 1 2 3 4 5 6 7 8 9 10 11 606\n";
+	struct brcmf_dump_survey survey;
+	struct brcmf_fw_bounds_dcmd_ctx *dctx;
+	struct brcmf_proto *proto;
+	struct brcmf_bus *bus_if;
+	struct brcmf_pub *drvr;
+	struct brcmf_if *ifp;
+	struct cca_msrmnt_query req = { .msrmnt_query = 1, .time_req = 80 };
+	char *buf;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(truncated); i++) {
+		buf = kunit_kzalloc(test, strlen(truncated[i]) + 1, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, buf);
+		memcpy(buf, truncated[i], strlen(truncated[i]) + 1);
+		memset(&survey, 0, sizeof(survey));
+		KUNIT_EXPECT_EQ(test, brcmf_parse_dump_obss(buf, &survey), -EINVAL);
+	}
+
+	buf = kunit_kzalloc(test, sizeof(valid_obss), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	memcpy(buf, valid_obss, sizeof(valid_obss));
+	memset(&survey, 0, sizeof(survey));
+	KUNIT_EXPECT_EQ(test, brcmf_parse_dump_obss(buf, &survey), 0);
+	KUNIT_EXPECT_EQ(test, survey.obss, 101U);
+	KUNIT_EXPECT_EQ(test, survey.ibss, 202U);
+	KUNIT_EXPECT_EQ(test, survey.tx, 303U);
+	KUNIT_EXPECT_EQ(test, survey.no_ctg, 404U);
+	KUNIT_EXPECT_EQ(test, survey.no_pckt, 505U);
+	KUNIT_EXPECT_EQ(test, survey.idle, 606U);
+
+	/*
+	 * brcmf_dump_obss() must force NUL-termination of the full firmware
+	 * buffer and propagate parse errors rather than discarding them.
+	 */
+	dctx = kunit_kzalloc(test, sizeof(*dctx), GFP_KERNEL);
+	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	bus_if = kunit_kzalloc(test, sizeof(*bus_if), GFP_KERNEL);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dctx);
+	KUNIT_ASSERT_NOT_NULL(test, proto);
+	KUNIT_ASSERT_NOT_NULL(test, bus_if);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+
+	dctx->mode = 1;
+	bus_if->state = BRCMF_BUS_UP;
+	proto->query_dcmd = brcmf_fw_bounds_query_dcmd;
+	proto->pd = dctx;
+	mutex_init(&drvr->proto_block);
+	drvr->bus_if = bus_if;
+	drvr->proto = proto;
+	ifp->drvr = drvr;
+
+	memset(&survey, 0, sizeof(survey));
+	KUNIT_EXPECT_EQ(test, brcmf_dump_obss(ifp, req, &survey), -EINVAL);
+}
+
+static void brcmf_dump_station_assoclist_bounds_test(struct kunit *test)
+{
+	struct brcmf_fw_bounds_dcmd_ctx *dctx;
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_cfg80211_vif *vif;
+	struct brcmf_proto *proto;
+	struct brcmf_bus *bus_if;
+	struct wireless_dev *wdev;
+	struct net_device *ndev;
+	struct brcmf_pub *drvr;
+	struct brcmf_if *ifp;
+	struct wiphy *wiphy;
+	struct station_info sinfo = {};
+	u8 mac[ETH_ALEN] = {};
+
+	dctx = kunit_kzalloc(test, sizeof(*dctx), GFP_KERNEL);
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(*drvr), GFP_KERNEL);
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	vif = kunit_kzalloc(test, sizeof(*vif), GFP_KERNEL);
+	proto = kunit_kzalloc(test, sizeof(*proto), GFP_KERNEL);
+	bus_if = kunit_kzalloc(test, sizeof(*bus_if), GFP_KERNEL);
+	wdev = kunit_kzalloc(test, sizeof(*wdev), GFP_KERNEL);
+	ndev = kunit_kzalloc(test, ALIGN(sizeof(*ndev), NETDEV_ALIGN) + sizeof(*ifp),
+			     GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dctx);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, vif);
+	KUNIT_ASSERT_NOT_NULL(test, proto);
+	KUNIT_ASSERT_NOT_NULL(test, bus_if);
+	KUNIT_ASSERT_NOT_NULL(test, wdev);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+
+	dctx->mode = 2;
+	dctx->assoc_count = BRCMF_MAX_ASSOCLIST + 32;
+	bus_if->state = BRCMF_BUS_UP;
+	proto->query_dcmd = brcmf_fw_bounds_query_dcmd;
+	proto->pd = dctx;
+
+	drvr = wiphy_priv(wiphy);
+	mutex_init(&drvr->proto_block);
+	drvr->bus_if = bus_if;
+	drvr->proto = proto;
+	drvr->config = cfg;
+	drvr->wiphy = wiphy;
+	cfg->wiphy = wiphy;
+	cfg->pub = drvr;
+
+	ifp = netdev_priv(ndev);
+	ifp->drvr = drvr;
+	ifp->vif = vif;
+	ifp->ndev = ndev;
+	wdev->netdev = ndev;
+
+	/* Negative idx must be rejected before indexing assoclist.mac. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_dump_station(wiphy, wdev, -1, mac, &sinfo),
+			-EINVAL);
+
+	/* Oversized firmware assoclist.count must be clamped to BRCMF_MAX_ASSOCLIST. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_dump_station(wiphy, wdev, 0, mac, &sinfo),
+			-EIO);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cfg->assoclist.count),
+			(u32)BRCMF_MAX_ASSOCLIST);
+
+	/* Even if assoclist.count exceeds BRCMF_MAX_ASSOCLIST, idx >= max returns -ENOENT. */
+	cfg->assoclist.count = cpu_to_le32(BRCMF_MAX_ASSOCLIST + 16);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_dump_station(wiphy, wdev,
+						    BRCMF_MAX_ASSOCLIST,
+						    mac, &sinfo),
+			-ENOENT);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_cfg80211_dump_station(wiphy, wdev,
+						    BRCMF_MAX_ASSOCLIST + 5,
+						    mac, &sinfo),
+			-ENOENT);
+}
+
+static void brcmf_chanspec_to_channel_band_null_test(struct kunit *test)
+{
+	struct ieee80211_supported_band *band2g, *band5g;
+	struct ieee80211_channel *ch2g, *ch5g, *res;
+	struct wiphy *wiphy;
+	struct brcmu_chan ch = {};
+	u32 freq = 0;
+
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy), GFP_KERNEL);
+	band2g = kunit_kzalloc(test, sizeof(*band2g), GFP_KERNEL);
+	band5g = kunit_kzalloc(test, sizeof(*band5g), GFP_KERNEL);
+	ch2g = kunit_kzalloc(test, sizeof(*ch2g), GFP_KERNEL);
+	ch5g = kunit_kzalloc(test, sizeof(*ch5g), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, band2g);
+	KUNIT_ASSERT_NOT_NULL(test, band5g);
+	KUNIT_ASSERT_NOT_NULL(test, ch2g);
+	KUNIT_ASSERT_NOT_NULL(test, ch5g);
+
+	ch2g->band = NL80211_BAND_2GHZ;
+	ch2g->center_freq = 2412;
+	ch2g->hw_value = 1;
+	band2g->band = NL80211_BAND_2GHZ;
+	band2g->channels = ch2g;
+	band2g->n_channels = 1;
+
+	ch5g->band = NL80211_BAND_5GHZ;
+	ch5g->center_freq = 5180;
+	ch5g->hw_value = 36;
+	band5g->band = NL80211_BAND_5GHZ;
+	band5g->channels = ch5g;
+	band5g->n_channels = 1;
+
+	/* Dual-band 2.4/5 GHz wiphy (like BCM4378): 6 GHz band is NULL. */
+	wiphy->bands[NL80211_BAND_2GHZ] = band2g;
+	wiphy->bands[NL80211_BAND_5GHZ] = band5g;
+	wiphy->bands[NL80211_BAND_6GHZ] = NULL;
+
+	ch.band = BRCMU_CHAN_BAND_6G;
+	ch.control_ch_num = 1;
+	KUNIT_EXPECT_NULL(test,
+			  brcmf_chanspec_to_channel(wiphy, &ch,
+						    cpu_to_le16(0xe001), &freq));
+
+	/* Unknown firmware band value must return NULL instead of dereferencing 6 GHz. */
+	ch.band = 0xff;
+	ch.control_ch_num = 1;
+	KUNIT_EXPECT_NULL(test,
+			  brcmf_chanspec_to_channel(wiphy, &ch,
+						    cpu_to_le16(0xffff), &freq));
+
+	/* Valid 5 GHz channel resolves cleanly. */
+	ch.band = BRCMU_CHAN_BAND_5G;
+	ch.control_ch_num = 36;
+	res = brcmf_chanspec_to_channel(wiphy, &ch, cpu_to_le16(0xd024), &freq);
+	KUNIT_EXPECT_PTR_EQ(test, res, ch5g);
+	KUNIT_EXPECT_EQ(test, freq, 5180U);
+
+	/* Valid frequency absent from wiphy channel table returns NULL. */
+	ch.band = BRCMU_CHAN_BAND_2G;
+	ch.control_ch_num = 6;
+	KUNIT_EXPECT_NULL(test,
+			  brcmf_chanspec_to_channel(wiphy, &ch,
+						    cpu_to_le16(0x1006), &freq));
+}
+
 static struct kunit_case brcmf_ie_parse_cases[] = {
 	KUNIT_CASE(brcmf_rsn_mfp_pmkid_overflow_test),
 	KUNIT_CASE(brcmf_parse_vndr_ies_bounds_test),
@@ -12219,6 +12480,9 @@ static struct kunit_case brcmf_ie_parse_cases[] = {
 	KUNIT_CASE(brcmf_owe_akm_rejected_test),
 	KUNIT_CASE(brcmf_alloc_ie_with_ssid_test),
 	KUNIT_CASE(brcmf_get_key_no_netdev_test),
+	KUNIT_CASE(brcmf_parse_dump_obss_bounds_test),
+	KUNIT_CASE(brcmf_dump_station_assoclist_bounds_test),
+	KUNIT_CASE(brcmf_chanspec_to_channel_band_null_test),
 	{}
 };
 
