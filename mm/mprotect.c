@@ -84,6 +84,18 @@ static int subpage_exclusive_pte_batch(struct vm_area_struct *vma, pte_t *ptep,
 }
 #endif
 
+static __always_inline bool pte_pages_anon_exclusive(struct page *page,
+						     unsigned long native_pages)
+{
+	unsigned long i;
+
+	for (i = 0; i < native_pages; i++) {
+		if (!PageAnonExclusive(page + i))
+			return false;
+	}
+	return true;
+}
+
 static bool can_change_private_pte_writable(struct vm_area_struct *vma,
 					    unsigned long addr, pte_t pte)
 {
@@ -103,7 +115,8 @@ static bool can_change_private_pte_writable(struct vm_area_struct *vma,
 	if (mm_page_size(vma->vm_mm) < PAGE_SIZE)
 		return page && PageAnon(page) && subpage_pte_exclusive(vma, pte);
 #endif
-	return page && PageAnon(page) && PageAnonExclusive(page);
+	return page && PageAnon(page) &&
+	       pte_pages_anon_exclusive(page, mm_pte_native_pages(vma->vm_mm));
 }
 
 static bool can_change_shared_pte_writable(struct vm_area_struct *vma,
@@ -181,12 +194,15 @@ static __always_inline void prot_commit_flush_ptes(struct vm_area_struct *vma,
  * that the ptes point to consecutive pages of the same anon large folio.
  */
 static __always_inline int page_anon_exclusive_batch(int start_idx, int max_len,
-		struct page *first_page, bool expected_anon_exclusive)
+		struct page *first_page, unsigned long native_pages,
+		bool expected_anon_exclusive)
 {
 	int idx;
 
 	for (idx = start_idx + 1; idx < start_idx + max_len; ++idx) {
-		if (expected_anon_exclusive != PageAnonExclusive(first_page + idx))
+		if (expected_anon_exclusive !=
+		    pte_pages_anon_exclusive(first_page + idx * native_pages,
+					     native_pages))
 			break;
 	}
 	return idx - start_idx;
@@ -210,6 +226,7 @@ static __always_inline void commit_anon_folio_batch(struct vm_area_struct *vma,
 		struct folio *folio, struct page *first_page, unsigned long addr, pte_t *ptep,
 		pte_t oldpte, pte_t ptent, int nr_ptes, struct mmu_gather *tlb)
 {
+	unsigned long native_pages = mm_pte_native_pages(vma->vm_mm);
 	bool expected_anon_exclusive;
 	int batch_idx = 0;
 	int len;
@@ -234,9 +251,13 @@ static __always_inline void commit_anon_folio_batch(struct vm_area_struct *vma,
 #endif
 
 	while (nr_ptes) {
-		expected_anon_exclusive = PageAnonExclusive(first_page + batch_idx);
+		struct page *batch_page = first_page + batch_idx * native_pages;
+
+		expected_anon_exclusive = pte_pages_anon_exclusive(batch_page,
+								   native_pages);
 		len = page_anon_exclusive_batch(batch_idx, nr_ptes,
-					first_page, expected_anon_exclusive);
+					first_page, native_pages,
+					expected_anon_exclusive);
 		prot_commit_flush_ptes(vma, addr, ptep, oldpte, ptent, len,
 				       batch_idx, expected_anon_exclusive, tlb);
 		batch_idx += len;
@@ -1155,3 +1176,7 @@ SYSCALL_DEFINE1(pkey_free, int, pkey)
 }
 
 #endif /* CONFIG_ARCH_HAS_PKEYS */
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST)
+#include "user-subpage-mprotect-test.c"
+#endif
