@@ -80,7 +80,7 @@ struct work_struct {int id;};struct delayed_work {struct work_struct work;};
 struct list_head {int empty;};
 struct iomfb_transaction {
  struct dcp_backlight_present backlight;
- bool backlight_reserved,backlight_failed,brightness_only,presentation,completed,shown;
+ bool backlight_reserved,backlight_frame,backlight_failed,brightness_only,presentation,completed,shown;
  void (*release)(struct iomfb_transaction *);
 };
 struct apple_dcp {
