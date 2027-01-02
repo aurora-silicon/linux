@@ -95,14 +95,22 @@ pub(crate) struct Vacated {
 
 impl Drop for Vacated {
     fn drop(&mut self) {
+        if self.returns.is_some() {
+            self.return_backing();
+        }
+    }
+}
+
+impl Vacated {
+    /// Returns the pages and ring to their owner. Kept out of `drop()`: this takes 1.7 KiB of
+    /// stack, and most values dropped deep in a publication have nothing to return.
+    #[inline(never)]
+    fn return_backing(&mut self) {
         let Some(reserve) = self.returns.take() else { return };
         // The pages and ring map at the same client addresses again: their views go first.
         self.drop_aliases();
         reserve.give_back(self.pages.take(), self.ring.take());
     }
-}
-
-impl Vacated {
     /// Spare backing to free off the device mutex.
     pub(crate) fn spares(pages: Option<crate::g17::freelist::Pages>, ring: Option<DescriptorRing>,
         kit: Option<Kit>) -> Self {
@@ -2933,7 +2941,9 @@ impl Queue {
         self.release_sent_ns = None;
         self.needs_fresh_backing = false;
         let (old_ring, park) = self.park_if_owed(old_ring, owed);
-        let vacated = (old_ring.is_some() || park.is_some() || descriptors.is_some()).then_some(Vacated {
+        // A cleanly vacated queue leaves nothing: `then_some()` would build an empty `Vacated`
+        // for it all the same and drop it here, at the deepest point of a publication.
+        let vacated = (old_ring.is_some() || park.is_some() || descriptors.is_some()).then(|| Vacated {
             _alias: None,
             pages: None,
             _descriptors: descriptors,

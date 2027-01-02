@@ -260,7 +260,8 @@ def compiled(files):
     runtime = files['runtime.rs']
     reserve = files['queue/compute/reserve.rs']
     spares = reserve[reserve.index('const PAGES'):reserve.index('/// An owner\'s spares behind their own lock')]
-    vacated_drop = item(files['queue/compute.rs'], 'impl Drop for Vacated {')
+    vacated_drop = (item(files['queue/compute.rs'], 'impl Drop for Vacated {') + '\nimpl Vacated {\n'
+                    + item(files['queue/compute.rs'], '    fn return_backing(&mut self) {') + '\n}')
     owner = item(runtime, 'pub(super) struct OwnerReserve {') + '\n' + item(runtime, 'impl OwnerReserve {')
     methods = '\n'.join(item(runtime, sig) for sig in ['    fn owner_reserve(', '    pub(super) fn note_kit_unused(',
                                                         '    fn holds_queue(',

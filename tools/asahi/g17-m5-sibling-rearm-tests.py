@@ -26,7 +26,8 @@ vacated by the pool pass, re-armed), across clients that come and go; that a
 queue with an owner or work, an open client's idle channel, a queue another
 client is re-arming, one whose scheduler release is in flight and one whose
 pool release is in flight are never taken; that a fresh QID comes before
-another VM's pool is given back; and, structurally, that
+another VM's pool is given back; that re-arming a cleanly vacated queue drops no
+empty `Vacated`, whose destructor overflowed the kernel stack there; and, structurally, that
 `try_add_compute_sibling()` takes these sources through the primary's re-arm
 path, lets an owner waiting for its first channel go first and that the primary
 path gives back other VMs' queues through the same helper.
@@ -138,6 +139,9 @@ MUTATIONS = {
     # A re-armed sibling is bound as the owner's primary.
     'rearm-binds-primary': [('runtime', '        if channel_index == 0 {\n            queue.bind_owner(owner, context.clone())',
                              '        if true {\n            queue.bind_owner(owner, context.clone())')],
+    # A clean re-arm builds an empty `Vacated` and drops it.
+    'rearm-drops-empty': [('queue', '(old_ring.is_some() || park.is_some() || descriptors.is_some()).then(|| Vacated {',
+                           '(old_ring.is_some() || park.is_some() || descriptors.is_some()).then_some(Vacated {')],
     # Structural: try_add_compute_sibling() without the re-arm, the waiter rule, the shared give-back.
     'try-add-ignores-waiters': [('runtime', '                || self.shared.channels.has_waiters()\n', '')],
     'try-add-skips-rearm': [('runtime', '                    firmware.queues.reserve_rearm(qid, self.owner)?;\n                    Err(qid)\n',
@@ -295,6 +299,9 @@ pub struct PoolDescriptor(u32);
 pub struct InitData { control_cursor: std::cell::Cell<u32> }
 pub struct KernelMapping;
 pub struct Vacated { _alias: Option<KernelMapping>, pages: Option<Pages>, _descriptors: Option<KernelMapping>, ring: Option<DescriptorRing>, park: Option<ParkedRing>, _kit: Option<()>, owner: Option<u64>, returns: Option<()> }
+thread_local! { static DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+impl Drop for Vacated { fn drop(&mut self) { DROPPED.with(|n| n.set(n.get() + 1)); } }
+fn dropped() -> usize { DROPPED.with(|n| n.get()) }
 impl Vacated { fn take_park(&mut self) -> Option<ParkedRing> { self.park.take() } }
 pub struct ParkedRing { _ring: DescriptorRing, _owner: Option<FirmwarePages>, qid: u8, newest_kick: u64, work: Option<()> }
 const MAX_PARKED: usize = 2;
@@ -526,7 +533,9 @@ fn main() {
     assert!(reg.wants_compute_sibling(B, &b, 3, req));
     assert_eq!(reg.bind_reusable_sibling(B, &b, 3, req), Ok(Some(false)), "nothing warm to bind at once");
     assert_eq!(reg.sibling_source(B, &b, req), Some(SiblingSource::Vacant(11)));
+    let drops = dropped();
     assert_eq!(add_sibling(&mut reg, &init, B, &b), Ok(true));
+    assert_eq!(dropped(), drops, "a cleanly vacated queue leaves nothing to drop");
     {
         let q = reg.queue(11);
         assert_eq!((q.owner, q.channel_index, q.pool_phase), (Some(B), 1, PoolPhase::Populated));

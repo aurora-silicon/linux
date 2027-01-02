@@ -1220,6 +1220,102 @@ impl<B: Backend> RtInner<B> {
         (popped, hw_fence, arm)
     }
 
+    /// Publishes `packet` and the ready packets behind it (`extra`) under one loan. Returns the
+    /// next item to drain, or None if the backend took none of them: `packet` then goes alone.
+    ///
+    /// Never inlined: `drain()`'s frame stays below every blocking `publish()`, whose compute
+    /// path is some of the deepest in the driver, and these locals add 1 KiB to it.
+    #[inline(never)]
+    fn drain_batch(
+        &self,
+        sub: *mut core::ffi::c_void,
+        packet: &Arc<Packet>,
+        extra: &[Option<Arc<Packet>>],
+        doorbells: &mut InlineDoorbellGuard<'_, B>,
+        drain_started: &mut bool,
+        has_more_after_batch: bool,
+        reaped: &mut ReapedJobs<B>,
+    ) -> Option<DrainNext> {
+        let mut refs = [packet; MAX_LOAN_BATCH];
+        let mut batch_len = 1usize;
+        for pkt in extra.iter().map_while(Option::as_ref).take(MAX_LOAN_BATCH - 1) {
+            refs[batch_len] = pkt;
+            batch_len += 1;
+        }
+        if batch_len == 1 {
+            return None;
+        }
+        let outcome = self.backend.try_publish_queued_batch(
+            &refs[..batch_len],
+            doorbells.state_mut(),
+            *drain_started,
+            has_more_after_batch,
+        )?;
+        let handled = outcome.count.min(batch_len);
+        if handled == 0 {
+            return None;
+        }
+        let mut all_ok = true;
+        for i in 0..handled {
+            if i > 0 {
+                super::trace::schedule(refs[i], 3, 0);
+            }
+            super::trace::schedule(
+                refs[i],
+                4,
+                outcome.results[i]
+                    .as_ref()
+                    .err()
+                    .map_or(0, |error| error.to_errno()),
+            );
+            if outcome.results[i].is_err() {
+                all_ok = false;
+            }
+        }
+        if !all_ok {
+            doorbells.flush_now();
+        }
+        *drain_started = all_ok;
+        let (mut popped, untracked_fences, arm_wdog, next, live, changed) = {
+            let mut q = self.queue.lock();
+            let mut entries: [Option<RtEntry>; MAX_LOAN_BATCH] = [const { None }; MAX_LOAN_BATCH];
+            let mut dropped_fences: [Option<Fence>; MAX_LOAN_BATCH] =
+                [const { None }; MAX_LOAN_BATCH];
+            let mut arm_any = false;
+            for i in 0..handled {
+                let keep_wdog = outcome.results[i].is_ok() || refs[i].is_published();
+                let (p, dropped_fence, arm) = self.pop_published_locked(
+                    &mut q,
+                    keep_wdog.then(|| refs[i].completion.scheduler_fence()),
+                );
+                entries[i] = p;
+                dropped_fences[i] = dropped_fence;
+                arm_any |= arm;
+            }
+            let (n, live, changed) = q.peek_next(reaped, false);
+            (entries, dropped_fences, arm_any, n, live, changed)
+        };
+        drop(untracked_fences);
+        if !reaped.is_empty() {
+            reaped.clear();
+        }
+        if live == 0 {
+            self.update_wdog(sub, 0, changed);
+        } else if arm_wdog || changed {
+            // SAFETY: `sub` is live while `drain` executes.
+            unsafe { asahi_g17_rt_sub_arm_wdog(sub, TIMEOUT_MS, true) };
+        }
+        for i in 0..handled {
+            if let Some(entry) = popped[i].take() {
+                if let Err(err) = outcome.results[i] {
+                    entry.scheduled.set_error(err);
+                }
+                entry.scheduled.signal();
+            }
+        }
+        Some(next)
+    }
+
     fn drain(&self, nonblocking: bool) -> bool {
         let sub = self.sub.load(Ordering::Acquire);
         if sub.is_null() {
@@ -1293,100 +1389,17 @@ impl<B: Backend> RtInner<B> {
                 } => {
                     super::trace::schedule(&packet, 3, 0);
                     if extra_len > 0 {
-                        let mut refs = [&packet; MAX_LOAN_BATCH];
-                        let mut batch_len = 1usize;
-                        for extra_pkt in extra.iter().take(extra_len) {
-                            let Some(pkt) = extra_pkt.as_ref() else {
-                                break;
-                            };
-                            refs[batch_len] = pkt;
-                            batch_len += 1;
-                        }
-                        if batch_len > 1 {
-                            if let Some(outcome) = self.backend.try_publish_queued_batch(
-                                &refs[..batch_len],
-                                doorbells.state_mut(),
-                                drain_started,
-                                has_more_after_batch,
-                            ) {
-                                let handled = outcome.count.min(batch_len);
-                                if handled > 0 {
-                                    let mut all_ok = true;
-                                    for i in 0..handled {
-                                        if i > 0 {
-                                            super::trace::schedule(refs[i], 3, 0);
-                                        }
-                                        super::trace::schedule(
-                                            refs[i],
-                                            4,
-                                            outcome.results[i]
-                                                .as_ref()
-                                                .err()
-                                                .map_or(0, |error| error.to_errno()),
-                                        );
-                                        if outcome.results[i].is_err() {
-                                            all_ok = false;
-                                        }
-                                    }
-                                    if !all_ok {
-                                        doorbells.flush_now();
-                                        drain_started = false;
-                                    } else {
-                                        drain_started = true;
-                                    }
-                                    let (
-                                        mut popped,
-                                        untracked_fences,
-                                        arm_wdog,
-                                        next_item,
-                                        live,
-                                        changed,
-                                    ) = {
-                                        let mut q = self.queue.lock();
-                                        let mut entries: [Option<RtEntry>; MAX_LOAN_BATCH] =
-                                            [const { None }; MAX_LOAN_BATCH];
-                                        let mut dropped_fences: [Option<Fence>; MAX_LOAN_BATCH] =
-                                            [const { None }; MAX_LOAN_BATCH];
-                                        let mut arm_any = false;
-                                        for i in 0..handled {
-                                            let keep_wdog = outcome.results[i].is_ok()
-                                                || refs[i].is_published();
-                                            let (p, dropped_fence, arm) = self
-                                                .pop_published_locked(
-                                                    &mut q,
-                                                    keep_wdog.then(|| {
-                                                        refs[i].completion.scheduler_fence()
-                                                    }),
-                                                );
-                                            entries[i] = p;
-                                            dropped_fences[i] = dropped_fence;
-                                            arm_any |= arm;
-                                        }
-                                        let (n, live, changed) = q.peek_next(&mut reaped, false);
-                                        (entries, dropped_fences, arm_any, n, live, changed)
-                                    };
-                                    drop(untracked_fences);
-                                    if !reaped.is_empty() {
-                                        reaped.clear();
-                                    }
-                                    if live == 0 {
-                                        self.update_wdog(sub, 0, changed);
-                                    } else if arm_wdog || changed {
-                                        // SAFETY: `sub` is live while `drain` executes.
-                                        unsafe { asahi_g17_rt_sub_arm_wdog(sub, TIMEOUT_MS, true) };
-                                    }
-                                    for i in 0..handled {
-                                        if let Some(entry) = popped[i].take() {
-                                            if let Err(err) = outcome.results[i] {
-                                                entry.scheduled.set_error(err);
-                                            }
-                                            entry.scheduled.signal();
-                                        }
-                                    }
-                                    next = next_item;
-                                    continue;
-                                }
-                            }
+                        if let Some(n) = self.drain_batch(
+                            sub,
+                            &packet,
+                            &extra[..extra_len],
+                            &mut doorbells,
+                            &mut drain_started,
+                            has_more_after_batch,
+                            &mut reaped,
+                        ) {
+                            next = n;
+                            continue;
                         }
                     }
                     // First ready packet in a drain burst rings immediately to wake
