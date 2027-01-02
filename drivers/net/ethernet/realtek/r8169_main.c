@@ -103,14 +103,6 @@
 #define RTL_CFG_NO_GBIT	1
 #define RTL_CFG_MULTI_TX	2
 
-/* write/read MMIO register */
-#define RTL_W8(tp, reg, val8)	writeb((val8), tp->mmio_addr + (reg))
-#define RTL_W16(tp, reg, val16)	writew((val16), tp->mmio_addr + (reg))
-#define RTL_W32(tp, reg, val32)	writel((val32), tp->mmio_addr + (reg))
-#define RTL_R8(tp, reg)		readb(tp->mmio_addr + (reg))
-#define RTL_R16(tp, reg)		readw(tp->mmio_addr + (reg))
-#define RTL_R32(tp, reg)		readl(tp->mmio_addr + (reg))
-
 #define JUMBO_4K	(4 * SZ_1K - VLAN_ETH_HLEN - ETH_FCS_LEN)
 #define JUMBO_6K	(6 * SZ_1K - VLAN_ETH_HLEN - ETH_FCS_LEN)
 #define JUMBO_7K	(7 * SZ_1K - VLAN_ETH_HLEN - ETH_FCS_LEN)
@@ -916,6 +908,7 @@ struct rtl8169_private {
 	enum mac_version mac_version;
 	enum rtl_dash_type dash_type;
 	enum rtl_sfp_mode sfp_mode;
+	bool up;			/* between rtl8169_up() and rtl8169_down() */
 	struct rtl8169_tx_ring *tx_ring;
 	unsigned int num_tx_rings;
 	unsigned int tx_entries;
@@ -1004,6 +997,46 @@ static inline struct device *tp_to_dev(struct rtl8169_private *tp)
 	return &tp->pci_dev->dev;
 }
 
+/* Unplugged, or its link didn't come back after a sleep */
+static inline bool rtl_chip_is_gone(struct rtl8169_private *tp)
+{
+	return unlikely(pci_dev_is_disconnected(tp->pci_dev));
+}
+
+/* write/read MMIO register. A chip that is gone is left alone and reads as all ones. */
+static inline void RTL_W8(struct rtl8169_private *tp, int reg, u8 val)
+{
+	if (!rtl_chip_is_gone(tp))
+		writeb(val, tp->mmio_addr + reg);
+}
+
+static inline void RTL_W16(struct rtl8169_private *tp, int reg, u16 val)
+{
+	if (!rtl_chip_is_gone(tp))
+		writew(val, tp->mmio_addr + reg);
+}
+
+static inline void RTL_W32(struct rtl8169_private *tp, int reg, u32 val)
+{
+	if (!rtl_chip_is_gone(tp))
+		writel(val, tp->mmio_addr + reg);
+}
+
+static inline u8 RTL_R8(struct rtl8169_private *tp, int reg)
+{
+	return rtl_chip_is_gone(tp) ? U8_MAX : readb(tp->mmio_addr + reg);
+}
+
+static inline u16 RTL_R16(struct rtl8169_private *tp, int reg)
+{
+	return rtl_chip_is_gone(tp) ? U16_MAX : readw(tp->mmio_addr + reg);
+}
+
+static inline u32 RTL_R32(struct rtl8169_private *tp, int reg)
+{
+	return rtl_chip_is_gone(tp) ? U32_MAX : readl(tp->mmio_addr + reg);
+}
+
 static void rtl_lock_config_regs(struct rtl8169_private *tp)
 {
 	RTL_W8(tp, Cfg9346, Cfg9346_Lock);
@@ -1088,7 +1121,12 @@ static bool rtl_loop_wait(struct rtl8169_private *tp, const struct rtl_cond *c,
 	int i;
 
 	for (i = 0; i < n; i++) {
-		if (c->check(tp) == high)
+		bool met = c->check(tp) == high;
+
+		/* All ones from a chip that is gone are no answer */
+		if (rtl_chip_is_gone(tp))
+			return false;
+		if (met)
 			return true;
 		fsleep(usecs);
 	}
@@ -2223,6 +2261,9 @@ static void rtl8169_get_regs(struct net_device *dev, struct ethtool_regs *regs,
 	u32 __iomem *data = tp->mmio_addr;
 	u32 *dw = p;
 	int i;
+
+	if (rtl_chip_is_gone(tp))
+		return;
 
 	for (i = 0; i < R8169_REGS_SIZE; i += 4)
 		memcpy_fromio(dw++, data++, 4);
@@ -6393,6 +6434,11 @@ static int r8169_phy_connect(struct rtl8169_private *tp)
 
 static void rtl8169_down(struct rtl8169_private *tp)
 {
+	/* Nothing to do if the suspend has done it: NAPI can't be disabled twice */
+	if (!tp->up)
+		return;
+	tp->up = false;
+
 	disable_work_sync(&tp->wk.work);
 	/* Clear all task flags */
 	bitmap_zero(tp->wk.flags, RTL_FLAG_MAX);
@@ -6436,6 +6482,7 @@ static void rtl8169_up(struct rtl8169_private *tp)
 	if (tp->phydev)
 		rtl8169_init_phy(tp);
 
+	tp->up = true;
 	rtl8169_napi_enable(tp);
 	enable_work(&tp->wk.work);
 	rtl_reset_work(tp);
@@ -6487,7 +6534,9 @@ static int rtl_open(struct net_device *dev)
 	struct pci_dev *pdev = tp->pci_dev;
 	int retval;
 
-	pm_runtime_get_sync(&pdev->dev);
+	retval = pm_runtime_resume_and_get(&pdev->dev);
+	if (retval < 0)
+		return retval;
 
 	retval = rtl8169_alloc_desc(tp);
 	if (retval < 0)
@@ -6592,10 +6641,8 @@ static void rtl8169_net_suspend(struct rtl8169_private *tp)
 		rtl8169_down(tp);
 }
 
-static int rtl8169_runtime_resume(struct device *dev)
+static void rtl8169_net_resume(struct rtl8169_private *tp)
 {
-	struct rtl8169_private *tp = dev_get_drvdata(dev);
-
 	rtl_rar_set(tp, tp->dev->dev_addr);
 	__rtl8169_set_wol(tp, tp->saved_wolopts);
 
@@ -6603,6 +6650,17 @@ static int rtl8169_runtime_resume(struct device *dev)
 		rtl8169_up(tp);
 
 	netif_device_attach(tp->dev);
+}
+
+static int rtl8169_runtime_resume(struct device *dev)
+{
+	struct rtl8169_private *tp = dev_get_drvdata(dev);
+
+	/* A missing chip stays down and the netdev detached, as the suspend left them */
+	if (!pci_device_is_present(tp->pci_dev))
+		return -ENODEV;
+
+	rtl8169_net_resume(tp);
 
 	return 0;
 }
@@ -6627,13 +6685,23 @@ static int rtl8169_resume(struct device *device)
 	if (!device_may_wakeup(tp_to_dev(tp)))
 		clk_prepare_enable(tp->clk);
 
+	if (!pci_device_is_present(tp->pci_dev))
+		return -ENODEV;
+
+	/* A chip that was missing before the sleep is still suspended for runtime PM */
+	pm_runtime_disable(device);
+	pm_runtime_set_active(device);
+	pm_runtime_enable(device);
+
 	/* Some chip versions may truncate packets without this initialization */
 	rtl_init_rxcfg(tp);
 
 	if (rtl_is_8116af(tp))
 		rtl_lowpower_hidden_functions(tp->pci_dev);
 
-	return rtl8169_runtime_resume(device);
+	rtl8169_net_resume(tp);
+
+	return 0;
 }
 
 static int rtl8169_runtime_suspend(struct device *device)
