@@ -135,6 +135,69 @@ impl Stall {
     }
 }
 
+/// Where the oldest flight of a render pair or compute pipe stopped when the host deadline
+/// expired, from its native stage stamps. Diagnostic only: it names the stage for the fail-stop
+/// report and decides nothing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Stuck {
+    /// Tiling (vertex/TA) has not reached the flight's TA stamp.
+    Tiling,
+    /// Tiling finished; the fragment stage has not reached the flight's FS stamp.
+    Fragment,
+    /// The compute pipe has not reached the flight's compute stamp.
+    Compute,
+    /// Every stamp of the flight was reached: only the host receipt is missing.
+    Receipt,
+}
+
+impl Stuck {
+    /// A render flight: TA stamp `ta` against its own target `ta_own` and the pair's newest
+    /// published `ta_tail`, likewise FS.
+    pub(crate) const fn render(
+        ta: u32,
+        ta_own: u32,
+        ta_tail: u32,
+        fs: u32,
+        fs_own: u32,
+        fs_tail: u32,
+    ) -> Self {
+        if !stamp_reached(ta, ta_own, ta_tail) {
+            Self::Tiling
+        } else if !stamp_reached(fs, fs_own, fs_tail) {
+            Self::Fragment
+        } else {
+            Self::Receipt
+        }
+    }
+
+    /// A compute flight: the pipe's stamp `obs` against `own`, bounded by `tail`.
+    pub(crate) const fn compute(obs: u32, own: u32, tail: u32) -> Self {
+        if stamp_reached(obs, own, tail) {
+            Self::Receipt
+        } else {
+            Self::Compute
+        }
+    }
+
+    pub(crate) const fn describe(self) -> &'static str {
+        match self {
+            Self::Tiling => "tiling (vertex) unfinished",
+            Self::Fragment => "fragment unfinished, tiling done",
+            Self::Compute => "compute unfinished",
+            Self::Receipt => "all stages reached, receipt missing",
+        }
+    }
+}
+
+/// Milliseconds from `then` to `now`, or `u64::MAX` when `then` was never recorded (0).
+pub(crate) const fn ms_since(now: u64, then: u64) -> u64 {
+    if then == 0 {
+        u64::MAX
+    } else {
+        now.saturating_sub(then) / 1_000_000
+    }
+}
+
 /// One valid-prefix entry of the firmware's snapshot. Invalid entries terminate it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SnapshotEntry {
@@ -571,6 +634,44 @@ mod tests {
         assert!(!phantom_phase0(0, true, true, PHANTOM_PHASE0_WAIT_NS));
         assert!(!phantom_phase0(1, false, true, PHANTOM_PHASE0_WAIT_NS));
         assert!(!phantom_phase0(2, true, true, PHANTOM_PHASE0_WAIT_NS));
+    }
+
+    #[test]
+    fn stall_report_names_the_first_unfinished_stage() {
+        // TA short of its target: tiling, whatever the FS cell holds.
+        assert_eq!(
+            Stuck::render(0x100, 0x200, 0x300, 0x200, 0x200, 0x300),
+            Stuck::Tiling
+        );
+        // TA reached, FS short: fragment.
+        assert_eq!(
+            Stuck::render(0x200, 0x200, 0x300, 0x100, 0x200, 0x300),
+            Stuck::Fragment
+        );
+        // A later flight's stamp also reaches this one.
+        assert_eq!(
+            Stuck::render(0x300, 0x200, 0x300, 0x300, 0x200, 0x300),
+            Stuck::Receipt
+        );
+        // Wrapped stamps: 0 is a real stamp after 0xffff_ff00.
+        assert_eq!(
+            Stuck::render(0xffff_ff00, 0, 0x100, 0, 0, 0x100),
+            Stuck::Tiling
+        );
+        assert_eq!(
+            Stuck::render(0, 0, 0x100, 0xffff_ff00, 0, 0x100),
+            Stuck::Fragment
+        );
+        // A torn or garbage stamp (low byte set) never reads as reached.
+        assert_eq!(
+            Stuck::render(0x201, 0x200, 0x300, 0x200, 0x200, 0x300),
+            Stuck::Tiling
+        );
+        assert_eq!(Stuck::compute(0x100, 0x200, 0x200), Stuck::Compute);
+        assert_eq!(Stuck::compute(0x200, 0x200, 0x200), Stuck::Receipt);
+        assert_eq!(ms_since(5_000_000_000, 0), u64::MAX);
+        assert_eq!(ms_since(5_000_000_000, 1_000_000_000), 4000);
+        assert_eq!(ms_since(1, 2), 0);
     }
 
     #[test]
