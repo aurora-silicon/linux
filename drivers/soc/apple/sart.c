@@ -20,7 +20,9 @@
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/limits.h>
+#include <linux/list.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -88,6 +90,7 @@ struct apple_sart_ops {
 struct apple_sart {
 	struct device *dev;
 	void __iomem *regs;
+	struct list_head provider_node;
 
 	const struct apple_sart_ops *ops;
 
@@ -266,6 +269,30 @@ static void apple_sart_scan_protected_locked(struct apple_sart *sart)
 	}
 }
 
+static DEFINE_MUTEX(apple_sart_providers_lock);
+static LIST_HEAD(apple_sart_providers);
+
+static void apple_sart_unregister_provider(void *data)
+{
+	struct apple_sart *sart = data;
+
+	mutex_lock(&apple_sart_providers_lock);
+	list_del_init(&sart->provider_node);
+	mutex_unlock(&apple_sart_providers_lock);
+}
+
+static int apple_sart_register_provider(struct device *dev,
+					struct apple_sart *sart)
+{
+	INIT_LIST_HEAD(&sart->provider_node);
+	mutex_lock(&apple_sart_providers_lock);
+	list_add_tail(&sart->provider_node, &apple_sart_providers);
+	mutex_unlock(&apple_sart_providers_lock);
+
+	return devm_add_action_or_reset(dev, apple_sart_unregister_provider,
+					sart);
+}
+
 static int apple_sart_probe(struct platform_device *pdev)
 {
 	struct apple_sart *sart;
@@ -290,34 +317,32 @@ static int apple_sart_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, sart);
 	device_enable_async_suspend(dev);
-	return 0;
+
+	return apple_sart_register_provider(dev, sart);
 }
 
 static struct apple_sart *apple_sart_get_from_pdev(struct device *dev,
 						   struct platform_device *sart_pdev)
 {
 	struct device_link *link;
-	struct apple_sart *sart;
+	struct apple_sart *entry, *sart = NULL;
 
 	if (dev == &sart_pdev->dev)
 		return ERR_PTR(-EINVAL);
 
-	device_lock(&sart_pdev->dev);
-	if (!device_is_bound(&sart_pdev->dev) ||
-	    READ_ONCE(sart_pdev->dev.links.status) != DL_DEV_DRIVER_BOUND) {
-		device_unlock(&sart_pdev->dev);
-		return ERR_PTR(-EPROBE_DEFER);
+	mutex_lock(&apple_sart_providers_lock);
+	list_for_each_entry(entry, &apple_sart_providers, provider_node) {
+		if (entry->dev == &sart_pdev->dev) {
+			sart = entry;
+			break;
+		}
 	}
-
-	sart = dev_get_drvdata(&sart_pdev->dev);
-	if (!sart) {
-		device_unlock(&sart_pdev->dev);
+	mutex_unlock(&apple_sart_providers_lock);
+	if (!sart)
 		return ERR_PTR(-EPROBE_DEFER);
-	}
 
 	link = device_link_add(dev, &sart_pdev->dev,
 			       DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_CONSUMER);
-	device_unlock(&sart_pdev->dev);
 	if (!link)
 		return ERR_PTR(-ENODEV);
 
@@ -895,12 +920,6 @@ static int __init apple_sart_driver_init(void)
 	return platform_driver_register(&apple_sart_driver);
 }
 fs_initcall(apple_sart_driver_init);
-
-static void __exit apple_sart_driver_exit(void)
-{
-	platform_driver_unregister(&apple_sart_driver);
-}
-module_exit(apple_sart_driver_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Sven Peter <sven@svenpeter.dev>");
