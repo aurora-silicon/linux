@@ -379,6 +379,8 @@ struct apple_nhi {
 	const char **tx_irq_names;
 	const char **rx_irq_names;
 	size_t n_rings;
+	/* Data rings, by apple_cio_ring_index(), whose IRQ affinity a wake may restore. */
+	u32 affine_rings;
 
 	/* DP IN analog/AUX: poll adapter CS after the tunnel is up. */
 	struct delayed_work dp_aux_work;
