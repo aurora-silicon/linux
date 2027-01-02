@@ -76,6 +76,7 @@ on:
       - 'drivers/usb/dwc3/host.c'
       - 'net/bluetooth/.kunitconfig'
       - 'net/bluetooth/hci_sync*'
+      - 'net/bluetooth/l2cap_sock.c'
       - 'sound/soc/codecs/cs42l42*'
       - 'sound/soc/codecs/cs42l84*'
       - 'sound/soc/codecs/tas27*'
@@ -187,6 +188,7 @@ on:
       - '**/Makefile'
       - 'drivers/net/wireless/mediatek/mt7932/**'
       - 'drivers/pmdomain/apple/**'
+      - 'net/bluetooth/l2cap_sock.c'
       - 'net/wireless/**'
       - 'sound/core/control.c'
       - 'sound/soc/apple/**'
@@ -267,7 +269,7 @@ jobs:
                      HID_APPLE=m HID_MAGICMOUSE=m HID_APPLE_MTP_HAPTIC=m HID_APPLE_MTP_KIWI=m \
                      HID_DOCKCHANNEL=m TOUCHSCREEN_APPLE_Z2=m INPUT_MACSMC_INPUT=m \
                      SENSORS_MACSMC_HWMON=m SENSORS_APPLE_AON_PTD=m TYPEC_TPS6598X=m \
-                     BRCMFMAC=m PSI=y ENERGY_MODEL=y; do
+                     BRCMFMAC=m BT=m BT_BRCMEXT=y PSI=y ENERGY_MODEL=y; do
             grep -qx "CONFIG_$opt" .config || { echo "::error::CONFIG_$opt is not set"; exit 1; }
           done
       - name: Compile the Apple drivers
@@ -300,6 +302,7 @@ jobs:
             drivers/soc/apple/ \
             drivers/thunderbolt/ \
             drivers/usb/typec/tipd/ \
+            net/bluetooth/l2cap_sock.o \
             sound/soc/apple/ \
             kernel/sched/ \
             fs/splice.o kernel/sys.o mm/ksm.o mm/madvise.o mm/vma_exec.o
