@@ -140,6 +140,13 @@ struct dcp_audio {
 	bool standalone;
 };
 
+/* What a stream's last STOP or failed START left to do, see dcpaud_stop_begin() */
+enum dcpaud_stop {
+	DCPAUD_STOP_NONE,
+	DCPAUD_STOP_DUE,
+	DCPAUD_STOP_RUNS,
+};
+
 struct dcpaud_card {
 	struct dcp_audio *dcpaud;
 	struct device *dcp_dev;
@@ -171,6 +178,12 @@ struct dcpaud_card {
 	bool pm_held;
 	/* The service instance the stream's link started on; stream lock */
 	u64 start_gen;
+	/* One thread at a time finishes a stop. Take it before the stream lock. */
+	struct mutex stop_lock;
+	/* Stream lock */
+	enum dcpaud_stop stop;
+	/* The stream's DMA was issued, and no stop has waited for its end yet; stream lock */
+	bool dma_issued;
 };
 
 static void dcpaud_release(struct kref *kref)
@@ -209,6 +222,7 @@ static void dcpaud_card_free(struct snd_card *card)
 		kfree(cpriv->void_dmab);
 		cpriv->void_dmab = NULL;
 	}
+	mutex_destroy(&cpriv->stop_lock);
 	mutex_destroy(&cpriv->runtime_lock);
 	put_device(cpriv->dma_dev);
 	put_device(cpriv->dcp_dev);
@@ -589,6 +603,16 @@ static bool dcpaud_chan_is_sio(struct dma_chan *chan)
 }
 
 /*
+ * 0 once the firmware reads no buffer of an ended stream any more. -EBUSY if it
+ * may still do: bounded, or in a system sleep.
+ */
+static int dcpaud_drain(struct dma_chan *chan, bool bounded)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcpaud_drain, chan, bounded);
+	return bounded ? apple_sio_synchronize_bounded(chan) : apple_sio_synchronize(chan);
+}
+
+/*
  * A display ADMAC fills its FIFO as soon as it starts, and the position counts
  * what it fetched: a client that queued less underruns at once. BATCH tells
  * clients that the position runs ahead: they queue a period more, which has to
@@ -775,6 +799,91 @@ err_put_dma:
 	return ret;
 }
 
+/* The stream's runtime PM reference, if it holds one, is now the caller's to put */
+static bool dcpaud_take_pm(struct snd_pcm_substream *substream)
+{
+	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
+	bool held;
+
+	snd_pcm_stream_lock_irq(substream);
+	held = cpriv->pm_held;
+	cpriv->pm_held = false;
+	snd_pcm_stream_unlock_irq(substream);
+
+	return held;
+}
+
+/*
+ * Each stop is finished once, by the first thread to come: from sync_stop, or
+ * from prepare, hw_params and hw_free, which also wait here for a thread that is
+ * at it. A sync_stop that comes after the next START finds nothing to do: the
+ * DMA, the link and the PM reference are that START's.
+ */
+static bool dcpaud_stop_begin(struct snd_pcm_substream *substream)
+{
+	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
+	bool due;
+
+	lockdep_assert_held(&cpriv->stop_lock);
+	snd_pcm_stream_lock_irq(substream);
+	due = cpriv->stop == DCPAUD_STOP_DUE;
+	if (due)
+		cpriv->stop = DCPAUD_STOP_RUNS;
+	snd_pcm_stream_unlock_irq(substream);
+
+	return due;
+}
+
+static void dcpaud_stop_end(struct snd_pcm_substream *substream)
+{
+	snd_pcm_stream_lock_irq(substream);
+	dcpaud_substream_card(substream)->stop = DCPAUD_STOP_NONE;
+	dcpaud_substream_card(substream)->dma_issued = false;
+	snd_pcm_stream_unlock_irq(substream);
+}
+
+/* STOP, under the stream lock: false if one is due or runs, as after a refused START */
+static bool dcpaud_stop_due(struct dcpaud_card *cpriv)
+{
+	if (cpriv->stop != DCPAUD_STOP_NONE)
+		return false;
+	cpriv->stop = DCPAUD_STOP_DUE;
+	return true;
+}
+
+/*
+ * START, under the stream lock. An earlier START's DMA may still run, or its stop
+ * be in progress. As for an xrun, the PCM core then asks for a prepare, which
+ * waits for the end of both; on another error PipeWire only sends START again.
+ * A failed START that issued no DMA can be tried again at once.
+ */
+static int dcpaud_start_allowed(struct dcpaud_card *cpriv)
+{
+	if (cpriv->stop == DCPAUD_STOP_RUNS ||
+	    (cpriv->stop == DCPAUD_STOP_DUE && cpriv->dma_issued))
+		return -EPIPE;
+	cpriv->stop = DCPAUD_STOP_NONE;
+	return 0;
+}
+
+/*
+ * The DMA has not ended: the PCM core calls sync_stop again before it frees or
+ * replaces the buffer, and the stream's runtime PM reference goes then. The
+ * core cleared its flag before this sync_stop, so it is set again here.
+ */
+static void dcpaud_sync_stop_again(struct snd_pcm_substream *substream, bool held)
+{
+	struct dcp_audio *dcpaud = substream->pcm->private_data;
+
+	if (!held)
+		pm_runtime_get_noresume(dcpaud->dev);
+	snd_pcm_stream_lock_irq(substream);
+	dcpaud_substream_card(substream)->pm_held = true;
+	dcpaud_substream_card(substream)->stop = DCPAUD_STOP_DUE;
+	substream->runtime->stop_operating = true;
+	snd_pcm_stream_unlock_irq(substream);
+}
+
 static int dcp_pcm_close(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
@@ -795,6 +904,9 @@ static int dcp_pcm_close(struct snd_pcm_substream *substream)
 		return 0;
 
 	ret = snd_dmaengine_pcm_close(substream);
+	/* A START that fails in a group of linked streams gets no sync_stop. */
+	if (dcpaud_take_pm(substream))
+		pm_runtime_put_autosuspend(dcpaud->dev);
 	if (!dcpaud_native_link(dcpaud)) {
 		dcpaud_release_dma(dcpaud);
 		dcp_audio_dma_put(dcp_dev);
@@ -903,6 +1015,8 @@ static int dcpaud_alloc_void_buffer(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+static int dcp_pcm_sync_stop(struct snd_pcm_substream *substream);
+
 static int dcp_pcm_hw_params(struct snd_pcm_substream *substream,
 			     struct snd_pcm_hw_params *params)
 {
@@ -911,6 +1025,8 @@ static int dcp_pcm_hw_params(struct snd_pcm_substream *substream,
 	struct dma_slave_config slave_config;
 	struct dma_chan *chan;
 	int ret;
+
+	dcp_pcm_sync_stop(substream);
 
 	ret = dcpaud_take_kept(cpriv, NULL);
 	if (ret)
@@ -952,6 +1068,7 @@ static int dcp_pcm_hw_free(struct snd_pcm_substream *substream)
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
 	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
 
+	dcp_pcm_sync_stop(substream);
 	dcpaud_free_void_buffer(substream);
 
 	if (!dcpaud_connection_up(cpriv))
@@ -965,6 +1082,8 @@ static int dcp_pcm_prepare(struct snd_pcm_substream *substream)
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
 	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
 	int ret;
+
+	dcp_pcm_sync_stop(substream);
 
 	ret = dcpaud_take_kept(cpriv, substream->runtime);
 	if (ret)
@@ -1057,6 +1176,9 @@ static int dcp_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
+		ret = dcpaud_start_allowed(cpriv);
+		if (ret)
+			return ret;
 		if (cpriv->open_unplugged || !dcpaud_connection_up(cpriv))
 			return dcpaud_void_start(substream);
 
@@ -1073,6 +1195,8 @@ static int dcp_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
+		if (!dcpaud_stop_due(cpriv))
+			return 0;
 		if (cpriv->void_running) {
 			/* sync_stop waits for the work */
 			cpriv->void_running = false;
@@ -1093,6 +1217,7 @@ static int dcp_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
+		cpriv->dma_issued = true;
 		break;
 
 	case SNDRV_PCM_TRIGGER_STOP:
@@ -1116,26 +1241,32 @@ static int dcp_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
  * SIO still ran DMA towards it, and SIO crashed ("Shim DMA unavailable", the
  * TERMINATE timing out after it), taking DP audio down on every output until
  * a reboot. Wait for the terminate first.
+ *
+ * The PCM core may free the buffer on return, so outside a system sleep this
+ * waits for as long as the firmware runs and does not acknowledge the
+ * terminate, and its caller with it.
+ * A limit would need a buffer that outlives the stream.
  */
 static int dcp_pcm_sync_stop(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
 	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
-	bool held;
+
+	guard(mutex)(&cpriv->stop_lock);
+	if (!dcpaud_stop_begin(substream))
+		return 0;
 
 	cancel_delayed_work_sync(&cpriv->void_work);
-	if (substream->runtime->private_data)
-		snd_dmaengine_pcm_sync_stop(substream);
-
-	snd_pcm_stream_lock_irq(substream);
-	held = cpriv->pm_held;
-	cpriv->pm_held = false;
-	snd_pcm_stream_unlock_irq(substream);
-
-	if (held) {
-		pm_runtime_mark_last_busy(dcpaud->dev);
-		__pm_runtime_put_autosuspend(dcpaud->dev);
+	/* Only a system sleep does not wait for its end */
+	if (substream->runtime->private_data &&
+	    dcpaud_drain(snd_dmaengine_pcm_get_chan(substream), false)) {
+		dcpaud_sync_stop_again(substream, dcpaud_take_pm(substream));
+		return 0;
 	}
+
+	if (dcpaud_take_pm(substream))
+		pm_runtime_put_autosuspend(dcpaud->dev);
+	dcpaud_stop_end(substream);
 
 	return 0;
 }
@@ -1505,6 +1636,8 @@ static void dcpaud_link_teardown(struct dcp_audio *dcpaud)
 	dcpaud_link_teardown_dev(dcpaud, dcpaud->dcp_dev);
 }
 
+static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream);
+
 /*
  * New parameters select a new element: the link of the old one ends first.
  * A held link stays until a stream of another element starts (it may be
@@ -1517,6 +1650,8 @@ static int dcp_pcm_native_hw_params(struct snd_pcm_substream *substream,
 	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
 	bool up;
 	int ret;
+
+	dcp_pcm_native_sync_stop(substream);
 
 	ret = dcpaud_take_kept(cpriv, NULL);
 	if (ret)
@@ -1539,6 +1674,7 @@ static int dcp_pcm_native_hw_free(struct snd_pcm_substream *substream)
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
 	struct device *dcp_dev = dcpaud_substream_dcp_dev(substream);
 
+	dcp_pcm_native_sync_stop(substream);
 	dcpaud_free_void_buffer(substream);
 
 	guard(mutex)(&dcpaud->link_lock);
@@ -1579,6 +1715,7 @@ static int dcp_pcm_native_prepare(struct snd_pcm_substream *substream)
 	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
 	int ret;
 
+	dcp_pcm_native_sync_stop(substream);
 	if (cpriv->open_unplugged)
 		return 0;
 
@@ -1691,11 +1828,22 @@ static int dcp_pcm_native_start(struct snd_pcm_substream *substream, int cmd)
 	if (ret)
 		return ret;
 	WRITE_ONCE(dcpaud->stream_dma, true);
+	cpriv->dma_issued = true;
 
 	if (!link_first) {
 		ret = dcpaud_link_start(dcpaud);
-		if (ret)
+		if (ret) {
+			/*
+			 * In a group of linked streams the PCM core doesn't
+			 * undo the START that failed: no STOP, and no sync_stop
+			 * before the buffer is freed. End the DMA here, and have
+			 * sync_stop wait for its end, outside the stream locks.
+			 */
+			snd_dmaengine_pcm_trigger(substream, SNDRV_PCM_TRIGGER_STOP);
+			dcpaud_stop_due(cpriv);
+			substream->runtime->stop_operating = true;
 			return ret;
+		}
 	}
 	/* Firmware 27, as macOS: the link's state as the stream starts. */
 	ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_QUERY, &dcpaud->link_cookie);
@@ -1710,6 +1858,10 @@ static int dcp_pcm_native_trigger(struct snd_pcm_substream *substream, int cmd)
 	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
 	int ret;
 
+	if ((cmd == SNDRV_PCM_TRIGGER_STOP || cmd == SNDRV_PCM_TRIGGER_SUSPEND) &&
+	    !dcpaud_stop_due(cpriv))
+		return 0;
+
 	/* STOP or SUSPEND without a sink; sync_stop waits for the work */
 	if (cpriv->void_running) {
 		cpriv->void_running = false;
@@ -1719,15 +1871,23 @@ static int dcp_pcm_native_trigger(struct snd_pcm_substream *substream, int cmd)
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
+		ret = dcpaud_start_allowed(cpriv);
+		if (ret)
+			return ret;
 		if (cpriv->open_unplugged)
 			return dcpaud_void_start(substream);
 
 		/*
-		 * Balanced by STOP, which the PCM core also sends after a
-		 * failed start; sync_stop then drains the DMA and completes
-		 * the link.
+		 * Put in sync_stop, once the DMA is drained and the link
+		 * completed. The PCM core calls that after a failed START
+		 * too, except in a group of linked streams if it issued no
+		 * DMA: then in close.
+		 * A START can follow a failed one before either.
 		 */
-		WARN_ON(pm_runtime_get_sync(dcpaud->dev) < 0);
+		if (!cpriv->pm_held) {
+			WARN_ON(pm_runtime_get_sync(dcpaud->dev) < 0);
+			cpriv->pm_held = true;
+		}
 		return dcp_pcm_native_start(substream, cmd);
 
 	case SNDRV_PCM_TRIGGER_STOP:
@@ -1748,12 +1908,10 @@ static int dcp_pcm_native_trigger(struct snd_pcm_substream *substream, int cmd)
 		 * A START that issued no DMA leaves a held link's silence alone.
 		 * SUSPEND ends the DMA as STOP does (a paused channel stays busy
 		 * for the sleep); sync_stop then drains it and ends the link.
+		 * The DMA runs until then, so the PM reference stays too.
 		 */
-		ret = READ_ONCE(dcpaud->stream_dma) ?
-		      snd_dmaengine_pcm_trigger(substream, SNDRV_PCM_TRIGGER_STOP) : 0;
-		pm_runtime_mark_last_busy(dcpaud->dev);
-		__pm_runtime_put_autosuspend(dcpaud->dev);
-		return ret;
+		return READ_ONCE(dcpaud->stream_dma) ?
+		       snd_dmaengine_pcm_trigger(substream, SNDRV_PCM_TRIGGER_STOP) : 0;
 
 	default:
 		return -EINVAL;
@@ -1764,13 +1922,22 @@ static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
 	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
+	bool held;
 	int ret = 0;
+
+	guard(mutex)(&cpriv->stop_lock);
+	if (!dcpaud_stop_begin(substream))
+		return 0;
 
 	cancel_delayed_work_sync(&cpriv->void_work);
 	/* Such a stream has no DMA or link: one held now is a later sink's. */
-	if (cpriv->open_unplugged)
+	if (cpriv->open_unplugged) {
+		dcpaud_stop_end(substream);
 		return 0;
+	}
 
+	/* Before the link lock, which START takes under the stream lock. */
+	held = dcpaud_take_pm(substream);
 	WRITE_ONCE(dcpaud->stream_dma, false);
 	if (READ_ONCE(dcpaud->dma_cleared)) {
 		scoped_guard(mutex, &dcpaud->link_lock) {
@@ -1786,13 +1953,13 @@ static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 			    !dcp_audiosrv_link_live(dcpaud->dcp_dev) ||
 			    dcpaud_silence_start(dcpaud)) {
 				dmaengine_terminate_async(dcpaud->chan);
-				ret = apple_sio_synchronize_bounded(dcpaud->chan);
+				ret = dcpaud_drain(dcpaud->chan, true);
 				dcpaud_link_teardown(dcpaud);
-				pm_runtime_mark_last_busy(dcpaud->dev);
-				pm_runtime_put_autosuspend(dcpaud->dev);
 			} else {
+				/* The silence carries the stream's PM reference on. */
+				held = false;
 				dmaengine_terminate_async(dcpaud->chan);
-				ret = apple_sio_synchronize_bounded(dcpaud->chan);
+				ret = dcpaud_drain(dcpaud->chan, true);
 			}
 		}
 		/*
@@ -1800,18 +1967,27 @@ static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 		 * not stopped yet is waited for here, without the link lock.
 		 */
 		if (ret)
-			dmaengine_synchronize(dcpaud->chan);
-		return 0;
+			ret = dcpaud_drain(dcpaud->chan, false);
+	} else {
+		/* SIO TERMINATE acknowledged and the issued periods reported back. */
+		if (substream->runtime->private_data)
+			ret = dcpaud_drain(snd_dmaengine_pcm_get_chan(substream), false);
+
+		scoped_guard(mutex, &dcpaud->link_lock)
+			dcpaud_link_teardown(dcpaud);
 	}
 
-	/* SIO TERMINATE acknowledged and the issued periods reported back. */
-	if (substream->runtime->private_data)
-		ret = snd_dmaengine_pcm_sync_stop(substream);
+	/* Not ended: only in a system sleep, which does not wait for it. */
+	if (ret) {
+		WRITE_ONCE(dcpaud->stream_dma, true);
+		dcpaud_sync_stop_again(substream, held);
+		return 0;
+	}
+	if (held)
+		pm_runtime_put_autosuspend(dcpaud->dev);
+	dcpaud_stop_end(substream);
 
-	guard(mutex)(&dcpaud->link_lock);
-	dcpaud_link_teardown(dcpaud);
-
-	return ret;
+	return 0;
 }
 
 /*
@@ -2043,7 +2219,7 @@ void dcpaud_release_link(struct platform_device *pdev, const u64 *gen)
 	 * with the channel, and the stream's sync_stop waits for it.
 	 */
 	if (dcpaud->chan)
-		apple_sio_synchronize_bounded(dcpaud->chan);
+		dcpaud_drain(dcpaud->chan, true);
 	dcpaud_link_teardown(dcpaud);
 }
 
@@ -2385,6 +2561,7 @@ static int dcpaud_init_snd_card(struct dcp_audio *dcpaud)
 	cpriv->dcp_dev = get_device(dcpaud->dcp_dev);
 	cpriv->dma_dev = get_device(dcpaud->dma_dev);
 	mutex_init(&cpriv->runtime_lock);
+	mutex_init(&cpriv->stop_lock);
 	INIT_DELAYED_WORK(&cpriv->void_work, dcpaud_void_work);
 	card->private_free = dcpaud_card_free;
 
@@ -3071,7 +3248,8 @@ static __maybe_unused int dcpaud_resume(struct device *dev)
  * any device suspends: the display drops its sink in its own suspend, and
  * finds the stream suspended, which it keeps (dcpaud_take_kept()). The PCM
  * does not claim SNDRV_PCM_INFO_RESUME, so userspace prepares the stream
- * again after the wake.
+ * again after the wake. A DMA the firmware does not stop keeps its buffer, and
+ * sync_stop runs again after the wake (dcpaud_sync_stop_again()).
  */
 static void dcpaud_sleep_quiesce(struct dcp_audio *dcpaud)
 {

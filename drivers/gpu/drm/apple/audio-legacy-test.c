@@ -116,6 +116,7 @@ static struct dcpaud_card *dcpaud_legacy_attach_card(struct kunit *test,
 	cpriv->dcp_dev = dcpaud->dcp_dev;
 	cpriv->substream = sub;
 	mutex_init(&cpriv->runtime_lock);
+	mutex_init(&cpriv->stop_lock);
 	INIT_DELAYED_WORK(&cpriv->void_work, dcpaud_void_work);
 	sub->pcm->card = card;
 	dcpaud->card = card;
@@ -231,6 +232,71 @@ static void dcpaud_legacy_suspend_waits_for_dma(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 0);
 }
 
+static int dcpaud_legacy_stuck(struct dma_chan *chan, bool bounded)
+{
+	return -EBUSY;
+}
+
+/* A system sleep does not wait for a stuck channel: sync_stop is called again */
+static void dcpaud_legacy_sleep_keeps_undrained_stream(struct kunit *test)
+{
+	struct dcp_audio *audio;
+	struct snd_pcm_substream *sub = dcpaud_legacy_setup(test, &audio);
+
+	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_SUSPEND), 0);
+	kunit_activate_static_stub(test, dcpaud_drain, dcpaud_legacy_stuck);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_sync_stop(sub), 0);
+	KUNIT_EXPECT_TRUE(test, sub->runtime->stop_operating);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 1);
+
+	kunit_deactivate_static_stub(test, dcpaud_drain);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_sync_stop(sub), 0);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_current->usage_at_drain, 1);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 0);
+}
+
+/* Another thread prepared and STARTed the stream before a drop's sync_stop came */
+static void dcpaud_legacy_late_sync_stop_keeps_power(struct kunit *test)
+{
+	struct dcp_audio *audio;
+	struct snd_pcm_substream *sub = dcpaud_legacy_setup(test, &audio);
+
+	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_STOP), 0);
+	/* Without the service's part, which has no stub */
+	audio->connected = false;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_prepare(sub), 0);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 0);
+	audio->connected = true;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 1);
+
+	KUNIT_ASSERT_EQ(test, dcp_pcm_sync_stop(sub), 0);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 1);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_STOP), 0);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_sync_stop(sub), 0);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 0);
+}
+
+/*
+ * A group of linked streams failed to start, and the PCM core undid this one. The
+ * group's next START waits for a prepare, and the DMA's end is not forgotten.
+ */
+static void dcpaud_legacy_undone_start_drains(struct kunit *test)
+{
+	struct dcp_audio *audio;
+	struct snd_pcm_substream *sub = dcpaud_legacy_setup(test, &audio);
+
+	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_STOP), 0);
+	KUNIT_EXPECT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_START), -EPIPE);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_sync_stop(sub), 0);
+	KUNIT_EXPECT_STREQ(test, dcpaud_legacy_current->sequence, "TQXSD");
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_current->usage_at_drain, 1);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 0);
+}
+
 static void dcpaud_legacy_failed_start(struct kunit *test)
 {
 	struct dcp_audio *audio;
@@ -249,6 +315,24 @@ static void dcpaud_legacy_failed_start(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_STOP), 0);
 	KUNIT_ASSERT_EQ(test, dcp_pcm_sync_stop(sub), 0);
 	KUNIT_EXPECT_STREQ(test, dcpaud_legacy_current->sequence, "TXSTQXSD");
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 0);
+}
+
+/* In a group of linked streams nothing undoes a START that failed: close gives it back */
+static void dcpaud_legacy_close_after_failed_start(struct kunit *test)
+{
+	struct dcp_audio *audio;
+	struct snd_pcm_substream *sub = dcpaud_legacy_setup(test, &audio);
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	mutex_init(&audio->link_lock);
+#endif
+	dcpaud_legacy_current->startlink_err = -EIO;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_START), -EIO);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 1);
+
+	kunit_remove_action(test, dcpaud_legacy_close, sub);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_close(sub), 0);
 	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 0);
 }
 
@@ -441,6 +525,8 @@ static void dcpaud_legacy_unplugged_void_buffer(struct kunit *test)
 
 	mutex_init(&card->memory_mutex);
 	pcm->private_data = dcpaud;
+	pcm->nonatomic = true;
+	mutex_init(&sub->self_group.mutex);
 	sub->pcm = pcm;
 	sub->runtime = runtime;
 	sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
@@ -538,6 +624,8 @@ static void dcpaud_legacy_unplugged_hotplug_managed_buffer(struct kunit *test)
 
 	mutex_init(&card->memory_mutex);
 	pcm->private_data = dcpaud;
+	pcm->nonatomic = true;
+	mutex_init(&sub->self_group.mutex);
 	sub->pcm = pcm;
 	sub->runtime = runtime;
 	sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
@@ -727,6 +815,7 @@ static void dcpaud_legacy_plugged_close_unplug_reopen_vmalloc(struct kunit *test
 	mutex_init(&card->memory_mutex);
 	pcm->private_data = dcpaud;
 	pcm->nonatomic = true;
+	mutex_init(&sub->self_group.mutex);
 	sub->pcm = pcm;
 	sub->runtime = runtime;
 	sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
@@ -910,6 +999,7 @@ dcpaud_legacy_open_enodev_setup(struct kunit *test, struct dcpaud_legacy_test **
 	mutex_init(&card->memory_mutex);
 	pcm->private_data = dcpaud;
 	pcm->nonatomic = true;
+	mutex_init(&sub->self_group.mutex);
 	sub->pcm = pcm;
 	sub->runtime = runtime;
 	sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
@@ -1065,7 +1155,11 @@ static void dcpaud_legacy_refine_fmt_mask_zeroes_upper_bits(struct kunit *test)
 static struct kunit_case dcpaud_legacy_cases[] = {
 	KUNIT_CASE(dcpaud_legacy_stop_waits_for_dma),
 	KUNIT_CASE(dcpaud_legacy_suspend_waits_for_dma),
+	KUNIT_CASE(dcpaud_legacy_sleep_keeps_undrained_stream),
+	KUNIT_CASE(dcpaud_legacy_late_sync_stop_keeps_power),
+	KUNIT_CASE(dcpaud_legacy_undone_start_drains),
 	KUNIT_CASE(dcpaud_legacy_failed_start),
+	KUNIT_CASE(dcpaud_legacy_close_after_failed_start),
 	KUNIT_CASE(dcpaud_legacy_void_takes_no_reference),
 	KUNIT_CASE(dcpaud_legacy_elements_capacity),
 	KUNIT_CASE(dcpaud_legacy_refine_fmt_mask_zeroes_upper_bits),

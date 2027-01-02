@@ -26,6 +26,10 @@ ROOT = Path(__file__).resolve().parents[2]
 AUDIO = 'drivers/gpu/drm/apple/audio.c'
 
 MUTATIONS = {
+    # Close keeps the PM reference a failed START left.
+    'keep-failed-start-pm': ('\tif (dcpaud_take_pm(substream))\n\t\tpm_runtime_put_autosuspend(dcpaud->dev);\n'
+                             '\tif (!dcpaud_native_link(dcpaud)) {',
+                             '\tif (!dcpaud_native_link(dcpaud)) {'),
     # Fail the open when the instance is being replaced.
     'no-retry': ('\tif (ret == -EINVAL && dcp_audiosrv_replaced(dcp_dev, gen)) {',
                  '\tif (0 && gen) {'),
@@ -238,9 +242,12 @@ struct dcpaud_card {
 	unsigned int open_cookie;
 	bool open_unplugged;
 	bool kept;
+	bool pm_held;
 	struct snd_pcm_chmap_elem selected_chmap;
 	struct snd_dma_buffer *void_dmab;
 };
+/* hw_params and hw_free finish a stop first: no stream of these checks ever ran */
+static int dcp_pcm_sync_stop(struct snd_pcm_substream *substream) { return 0; }
 static const struct snd_pcm_hardware dcp_pcm_hw = { .formats = PLUGGED_FORMATS };
 static const struct snd_pcm_hardware dcp_pcm_hw_unplugged = { .formats = UNPLUGGED_FORMATS };
 static int init_error, info_errors[2], reads, rules, dma_opens, dma_releases, dma_inits, dma_pins;
@@ -298,8 +305,20 @@ static int snd_dmaengine_pcm_open(struct snd_pcm_substream *s, struct dma_chan *
 	s->runtime->private_data = (void *)0x1;
 	return 0;
 }
+static int pm_puts;
+static bool cur_dma_open;
+#define snd_pcm_stream_lock_irq(s) do { } while (0)
+#define snd_pcm_stream_unlock_irq(s) do { } while (0)
+static int pm_runtime_put_autosuspend(struct device *dev)
+{
+	/* Only once the stream's DMA has ended */
+	if (cur->chan && !cur_dma_open)
+		pm_puts++;
+	return 0;
+}
 static int snd_dmaengine_pcm_close(struct snd_pcm_substream *s)
 {
+	cur_dma_open = false;
 	s->runtime->private_data = NULL;
 	return 0;
 }
@@ -607,7 +626,13 @@ int main(void)
 		CHECK(rt.dma_area != NULL);
 		CHECK(snd_pcm_lib_free_pages(&s) == 0);
 		CHECK(!rt.dma_area && card.total_pcm_alloc_bytes == 1048576 && !lib_free_underflows && !dmab_live);
+		/* What a failed START of a linked stream left is put once, after the DMA */
+		cpriv.pm_held = true;
+		cur = &d;
+		cur_dma_open = true;
+		pm_puts = 0;
 		CHECK(dcp_pcm_close(&s) == 0);
+		CHECK(pm_puts == 1 && !cpriv.pm_held);
 		CHECK(!cpriv.runtime_live && !cpriv.runtime_lock.held);
 		CHECK(s.managed_buffer_alloc && !d.chan && !dma_pins);
 
@@ -726,6 +751,7 @@ def main():
             '\n' + define(source, 'DCPAUD_ADMAC_FIFO_BYTES') +
             function(source, 'dcpaud_refine_read_ahead') +
             function(source, 'dcp_pcm_open') +
+            function(source, 'dcpaud_take_pm') +
             function(source, 'dcp_pcm_close') +
             function(source, 'dcp_pcm_hw_params') +
             function(source, 'dcp_pcm_hw_free') + CHECKS)
