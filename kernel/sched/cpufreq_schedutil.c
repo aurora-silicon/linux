@@ -5,6 +5,7 @@
  * Copyright (C) 2016, Intel Corporation
  * Author: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
  */
+#include <linux/math64.h>
 #include <uapi/linux/sched/types.h>
 #include "sched.h"
 
@@ -429,6 +430,59 @@ static bool sugov_hold_freq(struct sugov_cpu *sg_cpu)
 	return ret;
 }
 
+/*
+ * Shape busy boost with a piecewise-linear efficiency knee so short desktop
+ * bursts settle in efficient mid-range OPPs instead of slamming peak turbo,
+ * while sustained compute still reaches max_cap at busy_boost_us:
+ *
+ *   [0, 1/16)   -> 0% (unboosted; brief wakeups stay at minimal OPP)
+ *   [1/16, 1/8) -> 25%..50% of peak perf (fast entry into efficiency band)
+ *   [1/8, 3/4)  -> 50%..75% of peak perf (gentle knee for 1..2.5 frame bursts)
+ *   [3/4, 1)    -> 75%..100% of peak perf (ramp into turbo for sustained load)
+ *   [1, inf)    -> max_cap (full peak frequency)
+ *
+ * Intermediate segments scale by 4/5 to compensate for the 5/4 DVFS headroom
+ * applied by map_util_perf(), so effective performance follows the knee
+ * smoothly without jumping to max_cap early.
+ */
+static unsigned long sugov_busy_boost_util(s64 elapsed_ns, s64 boost_ns,
+					   unsigned long max_cap)
+{
+	s64 t1, t2, t3, seg_start;
+	u64 seg_len, base;
+
+	if (boost_ns <= 0 || elapsed_ns <= 0 || !max_cap)
+		return 0;
+
+	if (elapsed_ns >= boost_ns)
+		return max_cap;
+
+	t1 = boost_ns >> 4;
+	t2 = boost_ns >> 3;
+	t3 = boost_ns - (boost_ns >> 2);
+
+	if (elapsed_ns < t1)
+		return 0;
+
+	if (elapsed_ns < t2) {
+		base = 1;
+		seg_start = t1;
+		seg_len = (u64)(t2 - t1);
+	} else if (elapsed_ns < t3) {
+		base = 2;
+		seg_start = t2;
+		seg_len = (u64)(t3 - t2);
+	} else {
+		base = 3;
+		seg_start = t3;
+		seg_len = (u64)(boost_ns - t3);
+	}
+
+	return mul_u64_u64_div_u64(max_cap,
+				   seg_len * base + (u64)(elapsed_ns - seg_start),
+				   seg_len * 5);
+}
+
 /**
  * sugov_busy_boost() - Boost a CPU that has stayed busy.
  * @sg_cpu: the sugov data for the CPU
@@ -437,11 +491,13 @@ static bool sugov_hold_freq(struct sugov_cpu *sg_cpu)
  * Frequency-invariant utilization grows in proportion to the frequency the
  * CPU runs at, so a task that starts running flat out on a CPU clocked down
  * by idle takes long to raise the frequency. A CPU that has not entered its
- * idle loop for busy_boost_us has more work than its utilization shows yet:
- * request its maximum capacity for it until it idles again. Work that idles
- * in between, however briefly, is not affected. 0 turns this off.
+ * idle loop for busy_boost_us / 16 has more work than its utilization shows
+ * yet: ramp its utilization floor along a piecewise-linear knee (25%..50%
+ * over 1/16..1/8, 50%..75% over 1/8..3/4, 75%..100% over 3/4..1) to @max_cap
+ * at busy_boost_us until it idles again. Work that idles in between, however
+ * briefly, is not affected. 0 turns this off.
  *
- * Return: @max_cap for a CPU busy for at least busy_boost_us, 0 otherwise
+ * Return: ramped utilization floor up to @max_cap, or 0 if not eligible
  */
 static unsigned long sugov_busy_boost(struct sugov_cpu *sg_cpu,
 				      unsigned long max_cap)
@@ -469,7 +525,8 @@ static unsigned long sugov_busy_boost(struct sugov_cpu *sg_cpu,
 		return 0;
 	}
 
-	return (s64)(now - sg_cpu->busy_since) >= boost_ns ? max_cap : 0;
+	return sugov_busy_boost_util((s64)(now - sg_cpu->busy_since),
+				     boost_ns, max_cap);
 }
 #else /* !CONFIG_NO_HZ_COMMON: */
 static inline bool sugov_hold_freq(struct sugov_cpu *sg_cpu) { return false; }
@@ -718,10 +775,14 @@ static struct governor_attr rate_limit_us = __ATTR_RW(rate_limit_us);
 /*
  * The slow ramp sugov_busy_boost() bounds comes from utilization that grows
  * with the frequency, so it only exists where utilization is
- * frequency-invariant. Bound it to about one tick there, if the frequency can
- * be switched from the scheduler context: short boosts are cheap only then.
+ * frequency-invariant. Enable a knee-shaped ramp ending at 56 ms when the
+ * frequency can be switched from scheduler context: the 3.5 ms onset stays
+ * clear of brief periodic wakeups, 3.5..7 ms enters the efficient mid-OPP
+ * band (25%..50%), 7..42 ms holds typical desktop UI/layout bursts in the
+ * efficient 50%..75% knee instead of saturating peak voltage, and sustained
+ * compute still reaches peak clock at 56 ms.
  */
-#define SUGOV_BUSY_BOOST_US	1000
+#define SUGOV_BUSY_BOOST_US	56000
 
 static void sugov_init_busy_boost(struct sugov_tunables *tunables,
 				  struct cpufreq_policy *policy)
@@ -1108,3 +1169,7 @@ bool sugov_is_governor(struct cpufreq_policy *policy)
 }
 
 cpufreq_governor_init(schedutil_gov);
+
+#if IS_ENABLED(CONFIG_CPU_FREQ_GOV_SCHEDUTIL_KUNIT_TEST)
+#include "cpufreq_schedutil_test.c"
+#endif

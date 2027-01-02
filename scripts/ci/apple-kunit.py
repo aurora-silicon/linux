@@ -67,6 +67,8 @@ SUITES = [
     ('io-pgtable-dart', 'drivers/iommu/io-pgtable-dart.kunitconfig', False, ['drivers/iommu/io-pgtable-dart*'], []),
     ('apple-soc-cpufreq', 'drivers/cpufreq/apple-soc-cpufreq.kunitconfig', False,
      ['drivers/cpufreq/apple-soc-cpufreq*'], ['--qemu_args=-smp 2']),
+    ('cpufreq-schedutil', 'kernel/sched/cpufreq_schedutil.kunitconfig', False,
+     ['kernel/sched/cpufreq_schedutil*'], ['cpufreq_schedutil*']),
     ('apple-soc-edac', 'drivers/edac/apple_soc_edac.kunitconfig', False, ['drivers/edac/apple_soc_edac*'], []),
     ('gpio-macsmc', 'drivers/gpio/gpio-macsmc.kunitconfig', False,
      ['drivers/gpio/gpio-macsmc*', 'drivers/mfd/macsmc*'], []),

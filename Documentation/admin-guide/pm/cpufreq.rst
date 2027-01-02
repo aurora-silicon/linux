@@ -448,14 +448,19 @@ This governor exposes two tunables (``busy_boost_us`` is present when
 ``busy_boost_us``
 	Time (in microseconds) a CPU has to run without entering its idle loop
 	before the governor requests the highest frequency for it, until it
-	idles again. 0 means never. The default is 1000 if the utilization is
-	frequency-invariant and the scaling driver supports fast frequency
-	switching, 0 otherwise.
+	idles again. Starting at ``busy_boost_us / 16``, the governor ramps
+	requested performance along a three-segment knee: 25% to 50% of peak
+	performance over ``1/16..1/8``, 50% to 75% over ``1/8..3/4``, and 75%
+	to 100% over ``3/4..1`` of ``busy_boost_us``. 0 means never. The
+	default is 56000 if the utilization is frequency-invariant and the
+	scaling driver supports fast frequency switching, 0 otherwise.
 
 	Frequency-invariant utilization of a task that starts running flat out
 	grows only as fast as the CPU it runs on is clocked, so from a low
 	frequency it can take on the order of 100 ms to reach the top.  This
-	tunable bounds that time for work that does not pause.
+	tunable bounds that time for work that does not pause while keeping
+	brief periodic wakeups unboosted and multi-millisecond interactive
+	desktop bursts in efficient intermediate OPPs.
 
 This governor generally is regarded as a replacement for the older `ondemand`_
 and `conservative`_ governors (described below), as it is simpler and more

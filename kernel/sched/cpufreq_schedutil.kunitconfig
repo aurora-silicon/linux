@@ -1,0 +1,7 @@
+# KUnit configuration for the schedutil busy-boost test suite.
+CONFIG_KUNIT=y
+CONFIG_SMP=y
+CONFIG_NO_HZ_IDLE=y
+CONFIG_CPU_FREQ=y
+CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y
+CONFIG_CPU_FREQ_GOV_SCHEDUTIL_KUNIT_TEST=y
