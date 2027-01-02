@@ -14,13 +14,15 @@ static atomic64_t apple_panel_notch_state = ATOMIC64_INIT(0);
 /**
  * apple_panel_notch_publish - record what the built-in panel scans out
  * @panel_rows: active rows of the whole panel; 0 withdraws the geometry
- * @top: panel rows above the picture, 0 for a picture on the whole panel
+ * @top: panel rows hidden above the picture
+ * @bottom: panel rows hidden below the picture
  *
- * A @top that leaves no picture withdraws the geometry.  Safe in any context.
+ * A @top and @bottom that leave no picture withdraws the geometry.  Safe in any context.
  */
-void apple_panel_notch_publish(u32 panel_rows, u32 top)
+void apple_panel_notch_publish(u32 panel_rows, u32 top, u32 bottom)
 {
-	atomic64_set(&apple_panel_notch_state, apple_panel_notch_pack(panel_rows, top));
+	atomic64_set(&apple_panel_notch_state,
+		     apple_panel_notch_pack(panel_rows, top, bottom));
 }
 EXPORT_SYMBOL_GPL(apple_panel_notch_publish);
 

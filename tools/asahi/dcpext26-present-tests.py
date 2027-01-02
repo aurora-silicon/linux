@@ -29,7 +29,7 @@ typedef uint32_t u32;typedef uint64_t u64;
 #define trace_iomfb_swap_submit(...) ((void)0)
 struct dcp_swap_submit_resp { u32 ret; };
 struct dcp_swap_start_resp { u32 swap_id,ret; };
-struct apple_dcp { bool native,crashed,ext26_blocked,ext26_early_complete;u32 ext26_early_id,started_swap_id,notch_swap_y;
+struct apple_dcp { bool native,crashed,ext26_blocked,ext26_early_complete;u32 ext26_early_id,started_swap_id,swap_hidden;
  u64 ext26_rx_ns,ext26_early_ns,swap_start,swap_submit_timestamp;void *dev,*crtc;
  struct { struct { struct {u32 swap_id;} swap; } h17p; } swap; };
 static int submit_result;static bool begin_allowed=true;
@@ -37,7 +37,7 @@ static unsigned failures,events,armed,watchdogs,completed,sent,published,aborts;
 static void dcp_indicator_swap_abort(struct apple_dcp *d) { (void)d;aborts++; }
 static bool dcp_indicator_scanout_held(struct apple_dcp *d) { (void)d; return false; }
 static unsigned int ind_started; static void dcp_indicator_swap_started(struct apple_dcp *d, u32 id) { (void)d; (void)id; ind_started++; }
-static void dcp_notch_scanned_out(struct apple_dcp *d,u32 rows) { (void)d;published++;published_rows=rows; }
+static void dcp_notch_scanned_out(struct apple_dcp *d,u32 hidden) { (void)d;published++;published_rows=hidden; }
 static bool dcp_is_ext26(struct apple_dcp *d) { return d->native; }
 static int dcp_present_submit(struct apple_dcp *d,u32 id,bool ok) { (void)d;(void)id;(void)ok;return submit_result; }
 static void dcp_present_failed(struct apple_dcp *d) { (void)d;failures++; }
@@ -74,11 +74,11 @@ int main(void) {
  dcp_swapped(&d,&ok,NULL);assert(completed==1&&completion_time==15&&d.ext26_rx_ns==20&&!d.ext26_early_complete&&!watchdogs&&!d.crashed&&!aborts);
  d=fresh(true);dcp_swapped(&d,&ok,NULL);assert(watchdogs==1&&!d.crashed&&!failures&&!aborts);
  /* The notch geometry follows only a swap the firmware took (panel-notch.h). */
- d=fresh(false);d.notch_swap_y=74;dcp_swapped(&d,&bad,NULL);assert(!published);
- d=fresh(false);d.notch_swap_y=74;dcp_swapped(&d,NULL,NULL);assert(!published);
- d=fresh(false);d.notch_swap_y=74;submit_result=-ECANCELED;dcp_swapped(&d,&ok,NULL);assert(!published);
- d=fresh(false);d.notch_swap_y=74;dcp_swapped(&d,&ok,NULL);assert(published==1&&published_rows==74);
- d=fresh(false);d.notch_swap_y=0;dcp_swapped(&d,&ok,NULL);assert(published==1&&published_rows==0);
+ d=fresh(false);d.swap_hidden=3;dcp_swapped(&d,&bad,NULL);assert(!published);
+ d=fresh(false);d.swap_hidden=3;dcp_swapped(&d,NULL,NULL);assert(!published);
+ d=fresh(false);d.swap_hidden=3;submit_result=-ECANCELED;dcp_swapped(&d,&ok,NULL);assert(!published);
+ d=fresh(false);d.swap_hidden=3;dcp_swapped(&d,&ok,NULL);assert(published==1&&published_rows==3);
+ d=fresh(false);d.swap_hidden=0;dcp_swapped(&d,&ok,NULL);assert(published==1&&published_rows==0);
  struct dcp_swap_start_resp start={8,1};d=fresh(true);dcp_swap_started(&d,&start,NULL);assert(d.crashed&&d.ext26_blocked&&!armed&&!sent);
  d=fresh(false);dcp_swap_started(&d,&start,NULL);assert(!d.crashed&&!sent);
  d=fresh(true);start=(struct dcp_swap_start_resp){0,0};dcp_swap_started(&d,&start,NULL);assert(d.crashed&&!sent);

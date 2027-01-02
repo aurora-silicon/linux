@@ -16,3 +16,20 @@ Description:
 		also what later compositors start from; a compositor's own
 		choice of the property ends with it. See
 		Documentation/gpu/apple-dcp-notch.rst.
+
+What:		/sys/class/drm/card<N>-eDP-<M>/bottom_corners
+Date:		December 2026
+KernelVersion:	7.4
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		(RW) Present on the built-in panel connector of an Apple
+		display controller (appledrm) when the panel's bottom corners
+		are rounded (apple,panel-corner-radius). Reads "shown" or
+		"hidden": whether the picture compositors are offered reaches
+		down into those corners, or ends in a straight line above them.
+		It is the connector's "bottom corners" property and takes the
+		same values as the notch file, by the same rules; the two are
+		independent, and with both hidden the picture is a rectangle.
+		The value starts as "shown". The text console always ends above
+		the corners. The number of rows hidden is bottom_corner_rows in
+		panel_geometry. See Documentation/gpu/apple-dcp-notch.rst.
