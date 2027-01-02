@@ -327,6 +327,25 @@ int dptxport_set_hpd(struct apple_epic_service *service, bool hpd)
 	return dptxport_set_hpd_timeout(service, hpd, ms ?: MSEC_PER_SEC);
 }
 
+/*
+ * dptxport_set_hpd() without waiting for the answer, for a firmware that takes
+ * the level only once the display's pipe is off. The levels stay in the order
+ * they were sent. Not for compact EPIC (afk_service_call_nowait()).
+ */
+int dptxport_set_hpd_nowait(struct apple_epic_service *service, bool hpd)
+{
+	struct dcpdptx_hotplug_cmd cmd = { .unk = cpu_to_le32(hpd) };
+
+	/* As dptxport_set_hpd_timeout() does before an HPD low. */
+	if (!hpd) {
+		dcpavserv_v14_close(service->ep->dcp);
+		dcp_cec_close_port(service->ep->dcp, service);
+	}
+	return afk_service_call_nowait(service, DCPDPTX_HOTPLUG_GROUP,
+				       DCPDPTX_HOTPLUG_CMD, &cmd, sizeof(cmd),
+				       12, sizeof(cmd) + 12);
+}
+
 /* The sink raised IRQ_HPD: the firmware services the request as a DP source. */
 int dptxport_sink_irq(struct apple_epic_service *service)
 {

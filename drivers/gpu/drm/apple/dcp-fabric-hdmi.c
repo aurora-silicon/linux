@@ -19,6 +19,7 @@
 #include "dcp-fabric-internal.h"
 #include "dcp-hdmi.h"
 #include "dcp-internal.h"
+#include "dptx-service.h"
 
 static void dcp_fabric_hybrid_policy_changed(void);
 static int dcp_fixed_output_select(struct apple_dcp *dcp);
@@ -498,6 +499,25 @@ static bool dcp_hdmi_converter_managed(struct apple_dcp *dcp)
 }
 
 /*
+ * Power the converter. If it had lost its power without this driver (in a sleep
+ * or hibernation) it boots from here, and the next connect is a cold one. The
+ * GPIO tells: it is read from the SMC. @lost: the caller knows that the power was
+ * gone, whatever the GPIO says.
+ */
+static void dcp_hdmi_converter_power_locked(struct apple_dcp *dcp, bool lost)
+{
+	lockdep_assert_held(&dcp->hdmi_converter_lock);
+	/* Only a 13.5 connect asks when the converter was powered up. */
+	if (dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+	    ((lost && dcp->hdmi_converter_on) ||
+	     !gpiod_get_value_cansleep(dcp->dp2hdmi_pwren))) {
+		dcp->hdmi_converter_on = false;
+		dcp->hdmi_converter_up = ktime_get();
+	}
+	gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
+}
+
+/*
  * True if the converter's power changed from what this driver last set. The
  * sleep paths switch the GPIO themselves (dcp_s2r_restart_done() for one),
  * so it is written every time rather than only on a change.
@@ -507,10 +527,211 @@ static bool dcp_hdmi_converter_set(struct apple_dcp *dcp, bool on)
 	bool changed;
 
 	guard(mutex)(&dcp->hdmi_converter_lock);
-	gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, on);
+	if (on)
+		dcp_hdmi_converter_power_locked(dcp, false);
+	else
+		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
 	changed = dcp->hdmi_converter_on != on;
 	dcp->hdmi_converter_on = on;
+	if (!on)
+		dcp->hdmi_converter_up = 0;
+	else if (changed && !dcp->hdmi_converter_up)
+		dcp->hdmi_converter_up = ktime_get();
 	return changed;
+}
+
+/*
+ * Power the converter on again after a sleep or hibernation, before HPD is
+ * sampled. One that did not happen leaves the power on, and the converter as it
+ * was.
+ */
+void dcp_fabric_hdmi_converter_restore(struct apple_dcp *dcp, bool lost)
+{
+	if (!dcp->dp2hdmi_pwren)
+		return;
+	guard(mutex)(&dcp->hdmi_converter_lock);
+	dcp_hdmi_converter_power_locked(dcp, lost);
+}
+
+/* The converter needs some 2.6 s from its power-up until it raises HPD. */
+#define DCP_HDMI_CONVERTER_BOOT_MS	3000
+
+/* For how many ms the converter still boots, whichever connect powered it up. */
+static unsigned int dcp_hdmi_converter_booting(struct apple_dcp *dcp)
+{
+	s64 up;
+
+	guard(mutex)(&dcp->hdmi_converter_lock);
+	if (!dcp->hdmi_converter_up)
+		return 0;
+	up = ktime_ms_delta(ktime_get(), dcp->hdmi_converter_up);
+	return up < DCP_HDMI_CONVERTER_BOOT_MS ? DCP_HDMI_CONVERTER_BOOT_MS - up : 0;
+}
+
+int dcp_hdmi_send_hpd(struct apple_epic_service *service, bool hpd)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_send_hpd, service, hpd);
+	return dptxport_set_hpd_nowait(service, hpd);
+}
+
+/*
+ * The driver lowered the HPD that the firmware sees on port 0, and owes it a high
+ * from here on. Noted whatever the call returned, as one that fails may have got
+ * through, and after it: a connect that runs meanwhile must not take a high that
+ * the firmware sees before the low for the one owed. Only for the outputs whose
+ * connect does not raise HPD by itself, the fixed HDMI ones on 13.5: behind a
+ * converter this driver powers, or in a running session taken over from a boot
+ * stage.
+ */
+void dcp_fabric_hdmi_note_low_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->hpd_mutex);
+	if (dcp_is_dp2hdmi_13_5(dcp) && (dcp->dp2hdmi_pwren || dcp->rtkit_adopted)) {
+		dcp->hdmi_fw_hpd_low = true;
+		dcp->hdmi_fw_hpd_low_at = ktime_get();
+	}
+}
+
+/* New firmware, or no converter to hold HPD: nothing is owed any more. */
+void dcp_fabric_hdmi_forget_hpd_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->hpd_mutex);
+	dcp->hdmi_fw_hpd_low = false;
+}
+
+/*
+ * Tell the 13.5 firmware that the HDMI display is there, after the driver
+ * lowered the HPD it sees. Not while the converter boots: the firmware would
+ * train a link that is not there yet and read a display without EDID. The high
+ * stays owed until the boot is over, see dcp_hdmi_hpd_high_work(). Nor with the
+ * display gone again: the connect for its next HPD does it.
+ */
+void dcp_fabric_hdmi_raise_hpd_locked(struct apple_dcp *dcp)
+{
+	unsigned int boot_ms;
+	int ret;
+
+	lockdep_assert_held(&dcp->hpd_mutex);
+	boot_ms = dcp_hdmi_converter_booting(dcp);
+	if (boot_ms) {
+		queue_delayed_work(system_freezable_wq, &dcp->hdmi_hpd_high_wq,
+				   msecs_to_jiffies(boot_ms));
+		return;
+	}
+	if (dcp_hdmi_hpd_value(dcp) <= 0 ||
+	    !dptx_service_available(&dcp->dptxport[0]))
+		return;
+	ret = dcp_hdmi_send_hpd(dcp->dptxport[0].service, true);
+	if (ret)
+		dev_warn(dcp->dev, "HDMI: HPD high not passed to the firmware: %d\n", ret);
+	else
+		dcp_fabric_hdmi_forget_hpd_locked(dcp);
+}
+
+/*
+ * A connect owes the firmware a high after its link wait. A retry of a failed
+ * connect (dcp_hdmi_connect_retry_work()) waits while the converter ends its boot:
+ * the converter raised HPD after the low then, and with the link up a high would
+ * disturb it. A low from after the boot is still the driver's to raise.
+ */
+void dcp_fabric_hdmi_waited_locked(struct apple_dcp *dcp)
+{
+	bool booted;
+
+	lockdep_assert_held(&dcp->hpd_mutex);
+	scoped_guard(mutex, &dcp->hdmi_converter_lock)
+		booted = dcp->hdmi_converter_up &&
+			 ktime_ms_delta(dcp->hdmi_fw_hpd_low_at, dcp->hdmi_converter_up) <
+			 DCP_HDMI_CONVERTER_BOOT_MS;
+	if (booted && READ_ONCE(dcp->dptxport[0].link_rate))
+		dcp_fabric_hdmi_forget_hpd_locked(dcp);
+	else
+		dcp_fabric_hdmi_raise_hpd_locked(dcp);
+}
+
+/*
+ * A connect found the converter booting and left the firmware at the driver's HPD
+ * low. A converter that did boot has raised HPD by itself since, and the firmware
+ * has the link up: nothing is owed then, and a high would disturb that link. With
+ * no link the converter may have kept its power over the sleep, which nothing
+ * tells for sure. It does not raise HPD again then, and without the high the
+ * display would stay dark.
+ */
+void dcp_hdmi_hpd_high_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
+					     hdmi_hpd_high_wq);
+
+	if (!dcp_fabric_pmp_assert(dcp, "HDMI HPD high")) {
+		guard(mutex)(&dcp->hpd_mutex);
+		if (dcp_is_dp2hdmi_13_5(dcp) && dcp->hdmi_fw_hpd_low &&
+		    dcp->dptxport[0].connected) {
+			if (READ_ONCE(dcp->dptxport[0].link_rate))
+				dcp_fabric_hdmi_forget_hpd_locked(dcp);
+			else
+				dcp_fabric_hdmi_raise_hpd_locked(dcp);
+		}
+	}
+	dcp_fabric_pmp_idle(dcp);
+}
+
+/*
+ * Fixed HDMI outputs behind a converter whose firmware is told when the
+ * display drops HPD: those whose connect leaves HPD to the converter, the
+ * 13.5 firmware line.
+ */
+bool dcp_hdmi_hpd_notified(struct apple_dcp *dcp)
+{
+	return dcp_is_dp2hdmi_13_5(dcp) && dcp->dp2hdmi_pwren &&
+	       !dcp->external_native && !READ_ONCE(dcp->active_typec_route);
+}
+
+/*
+ * The firmware finds out by itself that an HDMI display dropped HPD, but acts
+ * on it five seconds later, and for a pulse as for an unplug. A display that
+ * pulses HPD when it wakes from standby, a second or two after its first
+ * signal, so loses its link just as it shows the first picture, and stays dark
+ * for five more seconds. Told at once, the firmware drops the link at the
+ * pulse and has a new one up while the display is still waking.
+ *
+ * The firmware takes the low only once the display's pipe is off, which is up
+ * to whoever shows a picture: a compositor does that within some ten
+ * milliseconds of the hotplug event. Where none does, the firmware goes on
+ * five seconds later, as it does when it is not told at all. So nothing waits
+ * for its answer here.
+ *
+ * If HPD is back by the time this runs there is nothing to tell.
+ */
+static void dcp_hdmi_lower_hpd_locked(struct apple_dcp *dcp)
+{
+	int ret;
+
+	lockdep_assert_held(&dcp->hpd_mutex);
+	if (!dcp_hdmi_hpd_notified(dcp) || dcp->hdmi_fw_hpd_low ||
+	    !dcp->dptxport[0].connected ||
+	    !dptx_service_available(&dcp->dptxport[0]) ||
+	    dcp_hdmi_converter_booting(dcp) || dcp_hdmi_hpd_value(dcp) != 0)
+		return;
+	ret = dcp_hdmi_send_hpd(dcp->dptxport[0].service, false);
+	dcp_fabric_hdmi_note_low_locked(dcp);
+	if (ret)
+		dev_warn(dcp->dev, "HDMI: HPD low not passed to the firmware: %d\n", ret);
+}
+
+/*
+ * Runs right after the HPD interrupt, or after a connect that holds hpd_mutex:
+ * a display dropped during its connect is told then. dcp_pmp_work() may have
+ * withdrawn the PMP request by that time, and this is a call to the firmware.
+ */
+void dcp_hdmi_hpd_low_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, hdmi_hpd_low_wq);
+
+	if (!dcp_fabric_pmp_assert(dcp, "HDMI HPD low")) {
+		scoped_guard(mutex, &dcp->hpd_mutex)
+			dcp_hdmi_lower_hpd_locked(dcp);
+	}
+	dcp_fabric_pmp_idle(dcp);
 }
 
 /*
@@ -528,9 +749,9 @@ void dcp_fabric_hdmi_converter_sleep_off(struct apple_dcp *dcp)
 
 /*
  * An HDMI display is about to be connected: power its converter if it was
- * down, and return true if it was. It needs a little over two seconds to
- * boot, longer than the connect's wait for the link configuration, so that
- * connect does not wait. On this connector that is not an error: the port
+ * down, and return true if it was and still boots. It needs a little over two
+ * seconds to boot, longer than the connect's wait for the link configuration, so
+ * that connect does not wait. On this connector that is not an error: the port
  * stays connected, and the firmware raises HPD once the converter answers.
  */
 bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp)
@@ -539,7 +760,8 @@ bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp)
 
 	if (!dcp_hdmi_converter_managed(dcp))
 		return false;
-	cold = dcp_hdmi_converter_set(dcp, true);
+	/* A resume may have powered it up long ago, with no display there. */
+	cold = dcp_hdmi_converter_set(dcp, true) && dcp_hdmi_converter_booting(dcp);
 	if (cold)
 		dev_info(dcp->dev, "HDMI: display attached, converter powered up\n");
 	/* A connect with no display there does not keep it powered. */
@@ -581,6 +803,7 @@ static bool dcp_hdmi_converter_down(struct apple_dcp *dcp)
 	gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
 	changed = dcp->hdmi_converter_on;
 	dcp->hdmi_converter_on = false;
+	dcp->hdmi_converter_up = 0;
 	return changed;
 }
 
@@ -614,8 +837,11 @@ void dcp_hdmi_converter_off_work(struct work_struct *work)
 			return;
 		}
 	}
-	if (dcp_hdmi_converter_down(dcp))
+	if (dcp_hdmi_converter_down(dcp)) {
+		scoped_guard(mutex, &dcp->hpd_mutex)
+			dcp_fabric_hdmi_forget_hpd_locked(dcp);
 		dev_info(dcp->dev, "HDMI: no display, converter powered down\n");
+	}
 	dcp_ext_idle_kick(dcp);
 }
 
@@ -675,8 +901,7 @@ static void dcp_fixed_hdmi_reinit_locked(struct apple_dcp *dcp, const char *why)
 	dev_info(dcp->dev, "HDMI: setting up the output again (%s)\n", why);
 	if (dcp->hdmi_pwren)
 		gpiod_set_value_cansleep(dcp->hdmi_pwren, 1);
-	if (dcp->dp2hdmi_pwren)
-		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
+	dcp_fabric_hdmi_converter_restore(dcp, false);
 	if (dcp->typec_mux && dcp->fixed_phy_managed_by_typec) {
 		struct typec_altmode alt = { .svid = USB_TYPEC_DP_SID };
 		struct typec_mux_state state = { .mode = TYPEC_STATE_SAFE };
@@ -847,6 +1072,8 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 		WRITE_ONCE(dcp->hdmi_link_settled, false);
 		if (READ_ONCE(dcp->dptxport[0].connected))
 			WRITE_ONCE(dcp->hdmi_hpd_dropped, true);
+		if (dcp_hdmi_hpd_notified(dcp))
+			queue_work(system_freezable_wq, &dcp->hdmi_hpd_low_wq);
 	}
 	if (debounced)
 		dev_info(dcp->dev, "DP2HDMI HPD irq, 500ms debounce: connected:%d\n", high);

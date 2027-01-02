@@ -352,8 +352,8 @@ MUTATIONS = {
     # A connect with release_owed set runs the release_timed_out path too and sends a second release.
     'timed-out-release-ignores-owed-connect': ('dcp',
                                                '\t\tif (!dcp->dptxport[port].release_timed_out ||\n'
-                                               '\t\t    dcp->dptxport[port].release_owed)\n',
-                                               '\t\tif (!dcp->dptxport[port].release_timed_out)\n'),
+                                               '\t\t    dcp->dptxport[port].release_owed) {\n',
+                                               '\t\tif (!dcp->dptxport[port].release_timed_out) {\n'),
 }
 
 
@@ -523,6 +523,9 @@ static bool mod_delayed_work(void *wq, struct delayed_work *w, unsigned long del
 {
 	(void)wq; w->pending = true; w->queued++; w->delay = delay; return false;
 }
+/* Only for a high owed to a 13.5 HDMI output, which there is none of here. */
+static void queue_delayed_work(void *wq, struct delayed_work *w, unsigned long delay)
+{ (void)wq; (void)w; (void)delay; assert(!"no fixed HDMI output here"); }
 static bool cancel_delayed_work(struct delayed_work *w) { bool was = w->pending; w->pending = false; return was; }
 static bool cancel_delayed_work_sync(struct delayed_work *w) { return cancel_delayed_work(w); }
 
@@ -586,10 +589,13 @@ struct apple_dcp {
 	struct { bool stopped; } announce;
 	struct delayed_work typec_relink_wq, announce_wq, external_stop_retry_wq, hdmi_settle_wq,
 			    hdmi_recheck_wq, link_recovery_wq, hotplug_retrain_retry_wq, hybrid_wq,
-			    hdmi_converter_off_wq, peer_recall_wq;
+			    hdmi_converter_off_wq, hdmi_hpd_high_wq, peer_recall_wq;
 	struct work_struct external_stop_work, tb_event_work;
 	/* Takes a hybrid pipeline back for a fixed HDMI output (dcp_typec_hdmi_reclaim_work()) */
 	struct work_struct hdmi_reclaim_wq;
+	/* A 13.5 HDMI output only: never set here */
+	struct work_struct hdmi_hpd_low_wq;
+	bool hdmi_fw_hpd_low;
 	struct mutex tb_event_lock;
 	unsigned int tb_events;
 	void *tb_event_route;
@@ -880,6 +886,8 @@ static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return !fixed_ou
 static bool dcp_is_usb4_output(struct apple_dcp *d) { return d->dptx_tunnel; }
 static bool dcp_ext_dptx_607(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_dp2hdmi_link_optional(struct apple_dcp *d) { (void)d; return false; }
+static bool dcp_is_dp2hdmi_13_5(struct apple_dcp *d) { (void)d; return false; }
+static void dcp_fabric_hdmi_note_low_locked(struct apple_dcp *d) { (void)d; }
 static bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *d) { (void)d; return t6020_flow; }
 /* A Type-C output: dcp_assert_hpd_before_link_wait() never reads a fixed HDMI HPD here. */
 static int gpiod_get_value_cansleep(void *gpio) { (void)gpio; assert(!"fixed HDMI HPD on a Type-C output"); return 0; }
@@ -894,6 +902,10 @@ static int dcp_direct_crossbar_link(struct apple_dcp *d, bool up) { (void)d; (vo
 static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_hdmi_port_attached(struct apple_dcp *d) { (void)d; return false; }
 static void av_service_connect(struct apple_dcp *d) { (void)d; }
+static void dcp_fabric_hdmi_raise_hpd_locked(struct apple_dcp *d)
+{ (void)d; assert(!"no fixed HDMI output here"); }
+static void dcp_fabric_hdmi_waited_locked(struct apple_dcp *d)
+{ (void)d; assert(!"no fixed HDMI output here"); }
 static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
 static void dcp_relink_link_up(void *r, u64 g, unsigned long j) { (void)r; (void)g; (void)j; }
 static void dcp_relink_attach(void *r, u64 g) { (void)r; (void)g; }

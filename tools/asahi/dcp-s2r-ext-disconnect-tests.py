@@ -179,6 +179,7 @@ static void reset_mocks(struct apple_dcp *dcp)
 }
 
 static void reinit_completion(struct completion *c) { c->done = false; }
+static void dcp_fabric_hdmi_note_low_locked(struct apple_dcp *dcp) { assert(dcp->hpd_mutex); }
 static bool dcp_is_retained_external(struct apple_dcp *dcp) { return dcp->retained_external; }
 static bool dcp_is_typec_output(struct apple_dcp *dcp) { return dcp->typec_output; }
 static bool dcp_t8132_fw27(struct apple_dcp *dcp) { return dcp->t8132_fw27; }

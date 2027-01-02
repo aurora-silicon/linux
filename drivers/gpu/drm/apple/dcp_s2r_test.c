@@ -2216,6 +2216,7 @@ static void dcp_s2r_t8103_13_5_dpms_init_unbind_works(struct apple_dcp *dcp)
 	INIT_DELAYED_WORK(&dcp->external_stop_retry_wq, dcp_s2r_test_noop_work);
 	INIT_DELAYED_WORK(&dcp->peer_recall_wq, dcp_s2r_test_noop_work);
 	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, dcp_s2r_test_noop_work);
+	INIT_DELAYED_WORK(&dcp->hdmi_hpd_high_wq, dcp_s2r_test_noop_work);
 	INIT_DELAYED_WORK(&dcp->bl_fallback_wq, dcp_s2r_test_noop_work);
 	INIT_WORK(&dcp->bl_register_wq, dcp_s2r_test_noop_work);
 	INIT_WORK(&dcp->bl_update_wq, dcp_s2r_test_noop_work);
@@ -2231,6 +2232,7 @@ static void dcp_s2r_t8103_13_5_dpms_init_unbind_works(struct apple_dcp *dcp)
 	INIT_DELAYED_WORK(&dcp->hdmi_settle_wq, dcp_s2r_test_noop_work);
 	INIT_DELAYED_WORK(&dcp->hdmi_recheck_wq, dcp_s2r_test_noop_work);
 	INIT_WORK(&dcp->hdmi_reclaim_wq, dcp_s2r_test_noop_work);
+	INIT_WORK(&dcp->hdmi_hpd_low_wq, dcp_s2r_test_noop_work);
 	INIT_DELAYED_WORK(&dcp->link_recovery_wq, dcp_s2r_test_noop_work);
 	INIT_WORK(&dcp->tb_event_work, dcp_s2r_test_noop_work);
 	INIT_DELAYED_WORK(&dcp->hotplug_retrain_retry_wq, dcp_s2r_test_noop_work);

@@ -1267,7 +1267,269 @@ static void topology_dpms_off_dark_wake_parked_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_paused);
 }
 
+/* The HPD a 13.5 firmware is told of on the fixed HDMI output. */
+struct hdmi_hpd_test {
+	struct apple_dcp dcp;
+	struct apple_epic_service service;
+	int level, ret;
+	unsigned int lows, highs;
+};
+
+static int hdmi_hpd_test_level(struct apple_dcp *dcp)
+{
+	return container_of(dcp, struct hdmi_hpd_test, dcp)->level;
+}
+
+static int hdmi_hpd_test_send(struct apple_epic_service *service, bool hpd)
+{
+	struct hdmi_hpd_test *t = container_of(service, struct hdmi_hpd_test, service);
+
+	lockdep_assert_held(&t->dcp.hpd_mutex);
+	if (t->ret)
+		return t->ret;
+	if (hpd)
+		t->highs++;
+	else
+		t->lows++;
+	return 0;
+}
+
+static void hdmi_hpd_test_cancel(void *work)
+{
+	cancel_delayed_work_sync(work);
+}
+
+/* A connected display on a converter that has booted. */
+static struct hdmi_hpd_test *hdmi_hpd_test_init(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct hdmi_hpd_test *t;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	pdev = kunit_platform_device_alloc(test, "dcp-hdmi-hpd", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+	t->dcp.dev = &pdev->dev;
+	t->dcp.fw_compat = DCP_FIRMWARE_V_13_5;
+	/* Only compared with NULL: the level comes from the stub. */
+	t->dcp.hdmi_hpd = (struct gpio_desc *)t;
+	t->dcp.dp2hdmi_pwren = (struct gpio_desc *)t;
+	mutex_init(&t->dcp.hpd_mutex);
+	mutex_init(&t->dcp.hdmi_converter_lock);
+	INIT_DELAYED_WORK(&t->dcp.hdmi_hpd_high_wq, dcp_hdmi_hpd_high_work);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, hdmi_hpd_test_cancel,
+							&t->dcp.hdmi_hpd_high_wq), 0);
+	t->dcp.hdmi_converter_up = ktime_sub_ms(ktime_get(), 60 * MSEC_PER_SEC);
+	t->dcp.dptxport[0].service = &t->service;
+	t->dcp.dptxport[0].enabled = true;
+	t->dcp.dptxport[0].connected = true;
+	t->level = 1;
+	kunit_activate_static_stub(test, dcp_hdmi_hpd_value, hdmi_hpd_test_level);
+	kunit_activate_static_stub(test, dcp_hdmi_send_hpd, hdmi_hpd_test_send);
+	KUNIT_ASSERT_TRUE(test, dcp_hdmi_hpd_notified(&t->dcp));
+	return t;
+}
+
+static void hdmi_hpd_test_raise(struct hdmi_hpd_test *t)
+{
+	guard(mutex)(&t->dcp.hpd_mutex);
+	dcp_fabric_hdmi_raise_hpd_locked(&t->dcp);
+}
+
+/* A high that did not get through is still owed when HPD rises again. */
+static void hdmi_hpd_failed_high_test(struct kunit *test)
+{
+	struct hdmi_hpd_test *t = hdmi_hpd_test_init(test);
+
+	t->level = 0;
+	dcp_hdmi_hpd_low_work(&t->dcp.hdmi_hpd_low_wq);
+	KUNIT_EXPECT_EQ(test, t->lows, 1U);
+	KUNIT_EXPECT_TRUE(test, t->dcp.hdmi_fw_hpd_low);
+	/* Told once. */
+	dcp_hdmi_hpd_low_work(&t->dcp.hdmi_hpd_low_wq);
+	KUNIT_EXPECT_EQ(test, t->lows, 1U);
+
+	t->level = 1;
+	t->ret = -ETIMEDOUT;
+	hdmi_hpd_test_raise(t);
+	KUNIT_EXPECT_TRUE(test, t->dcp.hdmi_fw_hpd_low);
+	t->ret = 0;
+	hdmi_hpd_test_raise(t);
+	KUNIT_EXPECT_EQ(test, t->highs, 1U);
+	KUNIT_EXPECT_FALSE(test, t->dcp.hdmi_fw_hpd_low);
+}
+
+/* A display dropped during its connect is told once the connect has the port. */
+static void hdmi_hpd_drop_in_connect_test(struct kunit *test)
+{
+	struct hdmi_hpd_test *t = hdmi_hpd_test_init(test);
+
+	t->level = 0;
+	t->dcp.dptxport[0].connected = false;
+	dcp_hdmi_hpd_low_work(&t->dcp.hdmi_hpd_low_wq);
+	KUNIT_EXPECT_EQ(test, t->lows, 0U);
+	t->dcp.dptxport[0].connected = true;
+	dcp_hdmi_hpd_low_work(&t->dcp.hdmi_hpd_low_wq);
+	KUNIT_EXPECT_EQ(test, t->lows, 1U);
+}
+
+/* The boot of the converter is over, and the work it left runs. */
+static void hdmi_hpd_test_booted(struct kunit *test, struct hdmi_hpd_test *t)
+{
+	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(&t->dcp.hdmi_hpd_high_wq));
+	t->dcp.hdmi_converter_up = ktime_sub_ms(ktime_get(), 60 * MSEC_PER_SEC);
+	dcp_hdmi_hpd_high_work(&t->dcp.hdmi_hpd_high_wq.work);
+}
+
+/* A converter that boots raises HPD itself, whoever connects, and the link comes. */
+static void hdmi_hpd_converter_boot_test(struct kunit *test)
+{
+	struct hdmi_hpd_test *t = hdmi_hpd_test_init(test);
+
+	t->dcp.hdmi_converter_up = ktime_get();
+	t->dcp.hdmi_fw_hpd_low = true;
+	hdmi_hpd_test_raise(t);
+	hdmi_hpd_test_raise(t);
+	KUNIT_EXPECT_EQ(test, t->highs, 0U);
+	t->level = 0;
+	dcp_hdmi_hpd_low_work(&t->dcp.hdmi_hpd_low_wq);
+	KUNIT_EXPECT_EQ(test, t->lows, 0U);
+	t->level = 1;
+	t->dcp.dptxport[0].link_rate = LINK_RATE_HBR2;
+	hdmi_hpd_test_booted(test, t);
+	KUNIT_EXPECT_EQ(test, t->highs, 0U);
+	KUNIT_EXPECT_FALSE(test, t->dcp.hdmi_fw_hpd_low);
+}
+
+/*
+ * A converter taken for one that boots after a sleep, but that kept its power, does
+ * not raise HPD again: the high goes out late, but it does.
+ */
+static void hdmi_hpd_converter_kept_power_test(struct kunit *test)
+{
+	struct hdmi_hpd_test *t = hdmi_hpd_test_init(test);
+
+	t->dcp.rtkit_adopted = true;
+	scoped_guard(mutex, &t->dcp.hpd_mutex)
+		dcp_fabric_hdmi_note_low_locked(&t->dcp);
+	t->dcp.hdmi_converter_up = ktime_get();
+	hdmi_hpd_test_raise(t);
+	KUNIT_EXPECT_EQ(test, t->highs, 0U);
+	KUNIT_EXPECT_TRUE(test, t->dcp.hdmi_fw_hpd_low);
+	hdmi_hpd_test_booted(test, t);
+	KUNIT_EXPECT_EQ(test, t->highs, 1U);
+	KUNIT_EXPECT_FALSE(test, t->dcp.hdmi_fw_hpd_low);
+}
+
+/* A connect that failed is tried again, and waits while the converter ends its boot. */
+static void hdmi_hpd_retry_after_boot_test(struct kunit *test)
+{
+	struct hdmi_hpd_test *t = hdmi_hpd_test_init(test);
+	ktime_t now = ktime_get();
+
+	/* The low of a sleep, the resume's power-up, and the link in the retry's wait. */
+	t->dcp.hdmi_fw_hpd_low = true;
+	t->dcp.hdmi_fw_hpd_low_at = ktime_sub_ms(now, 60 * MSEC_PER_SEC);
+	t->dcp.hdmi_converter_up = ktime_sub_ms(now, 5 * MSEC_PER_SEC);
+	t->dcp.dptxport[0].link_rate = LINK_RATE_HBR2;
+	scoped_guard(mutex, &t->dcp.hpd_mutex)
+		dcp_fabric_hdmi_waited_locked(&t->dcp);
+	KUNIT_EXPECT_EQ(test, t->highs, 0U);
+	KUNIT_EXPECT_FALSE(test, t->dcp.hdmi_fw_hpd_low);
+
+	/* No link: the converter kept its power, and only the high brings one. */
+	t->dcp.hdmi_fw_hpd_low = true;
+	t->dcp.dptxport[0].link_rate = 0;
+	scoped_guard(mutex, &t->dcp.hpd_mutex)
+		dcp_fabric_hdmi_waited_locked(&t->dcp);
+	KUNIT_EXPECT_EQ(test, t->highs, 1U);
+
+	/* A low from after the boot: the converter raises nothing for it. */
+	t->dcp.dptxport[0].link_rate = LINK_RATE_HBR2;
+	scoped_guard(mutex, &t->dcp.hpd_mutex) {
+		dcp_fabric_hdmi_note_low_locked(&t->dcp);
+		dcp_fabric_hdmi_waited_locked(&t->dcp);
+	}
+	KUNIT_EXPECT_EQ(test, t->highs, 2U);
+	KUNIT_EXPECT_FALSE(test, t->dcp.hdmi_fw_hpd_low);
+}
+
+/* Power-on with the display gone leaves the high to the display's return. */
+static void hdmi_hpd_low_at_power_on_test(struct kunit *test)
+{
+	struct hdmi_hpd_test *t = hdmi_hpd_test_init(test);
+
+	t->level = 0;
+	dcp_hdmi_hpd_low_work(&t->dcp.hdmi_hpd_low_wq);
+	hdmi_hpd_test_raise(t);
+	KUNIT_EXPECT_EQ(test, t->highs, 0U);
+	KUNIT_EXPECT_TRUE(test, t->dcp.hdmi_fw_hpd_low);
+	t->level = 1;
+	hdmi_hpd_test_raise(t);
+	KUNIT_EXPECT_EQ(test, t->highs, 1U);
+	KUNIT_EXPECT_FALSE(test, t->dcp.hdmi_fw_hpd_low);
+}
+
+/*
+ * The release of an adopted session lowers HPD, also without a converter that
+ * this driver powers. The high is owed until a connect finds a display and gets
+ * it through.
+ */
+static void hdmi_hpd_adopted_test(struct kunit *test)
+{
+	struct hdmi_hpd_test *t = hdmi_hpd_test_init(test);
+
+	t->dcp.dp2hdmi_pwren = NULL;
+	scoped_guard(mutex, &t->dcp.hpd_mutex)
+		dcp_fabric_hdmi_note_low_locked(&t->dcp);
+	/* Not adopted: its connect never left HPD to anyone. */
+	KUNIT_EXPECT_FALSE(test, t->dcp.hdmi_fw_hpd_low);
+
+	t->dcp.rtkit_adopted = true;
+	scoped_guard(mutex, &t->dcp.hpd_mutex)
+		dcp_fabric_hdmi_note_low_locked(&t->dcp);
+	KUNIT_EXPECT_TRUE(test, t->dcp.hdmi_fw_hpd_low);
+	t->level = 0;
+	hdmi_hpd_test_raise(t);
+	KUNIT_EXPECT_TRUE(test, t->dcp.hdmi_fw_hpd_low);
+	t->level = 1;
+	t->ret = -ETIMEDOUT;
+	hdmi_hpd_test_raise(t);
+	KUNIT_EXPECT_TRUE(test, t->dcp.hdmi_fw_hpd_low);
+	KUNIT_EXPECT_EQ(test, t->highs, 0U);
+	t->ret = 0;
+	hdmi_hpd_test_raise(t);
+	KUNIT_EXPECT_EQ(test, t->highs, 1U);
+	KUNIT_EXPECT_FALSE(test, t->dcp.hdmi_fw_hpd_low);
+}
+
+/* A low that failed may have reached the firmware: the high is owed as well. */
+static void hdmi_hpd_failed_low_test(struct kunit *test)
+{
+	struct hdmi_hpd_test *t = hdmi_hpd_test_init(test);
+
+	t->level = 0;
+	t->ret = -ETIMEDOUT;
+	dcp_hdmi_hpd_low_work(&t->dcp.hdmi_hpd_low_wq);
+	KUNIT_EXPECT_EQ(test, t->lows, 0U);
+	KUNIT_EXPECT_TRUE(test, t->dcp.hdmi_fw_hpd_low);
+	t->level = 1;
+	t->ret = 0;
+	hdmi_hpd_test_raise(t);
+	KUNIT_EXPECT_EQ(test, t->highs, 1U);
+	KUNIT_EXPECT_FALSE(test, t->dcp.hdmi_fw_hpd_low);
+}
+
 static struct kunit_case dcp_topology_cases[] = {
+	KUNIT_CASE(hdmi_hpd_adopted_test),
+	KUNIT_CASE(hdmi_hpd_failed_low_test),
+	KUNIT_CASE(hdmi_hpd_failed_high_test),
+	KUNIT_CASE(hdmi_hpd_drop_in_connect_test),
+	KUNIT_CASE(hdmi_hpd_converter_boot_test),
+	KUNIT_CASE(hdmi_hpd_converter_kept_power_test),
+	KUNIT_CASE(hdmi_hpd_retry_after_boot_test),
+	KUNIT_CASE(hdmi_hpd_low_at_power_on_test),
 	KUNIT_CASE(topology_pipeline_identity_test),
 	KUNIT_CASE(topology_adopt_release_test),
 	KUNIT_CASE(topology_unbind_test),

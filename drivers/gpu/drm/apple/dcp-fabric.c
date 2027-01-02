@@ -895,14 +895,18 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	INIT_DELAYED_WORK(&dcp->hdmi_settle_wq, dcp_hdmi_settle_work);
 	INIT_DELAYED_WORK(&dcp->hdmi_recheck_wq, dcp_hdmi_recheck_work);
 	INIT_WORK(&dcp->hdmi_reclaim_wq, dcp_typec_hdmi_reclaim_work);
+	INIT_WORK(&dcp->hdmi_hpd_low_wq, dcp_hdmi_hpd_low_work);
 	mutex_init(&dcp->hdmi_converter_lock);
 	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, dcp_hdmi_converter_off_work);
+	INIT_DELAYED_WORK(&dcp->hdmi_hpd_high_wq, dcp_hdmi_hpd_high_work);
 	INIT_DELAYED_WORK(&dcp->hybrid_wq, dcp_hybrid_work);
 	INIT_DELAYED_WORK(&dcp->peer_recall_wq, dcp_peer_recall_work);
 	disable_delayed_work(&dcp->hdmi_settle_wq);
 	disable_delayed_work(&dcp->hdmi_recheck_wq);
 	disable_work(&dcp->hdmi_reclaim_wq);
+	disable_work(&dcp->hdmi_hpd_low_wq);
 	disable_delayed_work(&dcp->hdmi_converter_off_wq);
+	disable_delayed_work(&dcp->hdmi_hpd_high_wq);
 	disable_delayed_work(&dcp->hybrid_wq);
 	disable_delayed_work(&dcp->peer_recall_wq);
 }
@@ -1730,6 +1734,7 @@ void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp)
 				dcp->dptxport[i].release_owed = false;
 				dcp->dptxport[i].service = NULL;
 			}
+			dcp_fabric_hdmi_forget_hpd_locked(dcp);
 		}
 	}
 }
