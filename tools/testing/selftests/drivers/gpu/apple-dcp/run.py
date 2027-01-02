@@ -61,6 +61,7 @@ def main():
         ('audio', 'compact-audio-reply-bounds', audio.reply_bounds, ((),), ()),
         ('audio', 'cec-only-av-endpoint', audio.cec_only_endpoint, ((),), ()),
         ('audio', 'av-held-close', audio.held_close, ((),), ()),
+        ('audio', 'hdmi-audio-rates', audio.hdmi_audio_rates, ((),), ()),
         ('display', 'desktop-gamma', desktop.gamma, ((),), ()),
         ('display', 'hdr-static-metadata', display.hdr_metadata, ((),), ()),
         ('display', 'color-mode-selection', display.color_selection, ((),), ()),
@@ -81,6 +82,7 @@ def main():
         ('display', 'panel-brightness-takeover', display.takeover, ((),), ()),
         ('display', 'panel-mode-catalog', display.modes, ((),), ()),
         ('display', 'panel-notch-geometry', display.notch, ((),), ()),
+        ('display', 'panel-corner-radius', display.panel_corner_radius, ((),), ()),
         ('display', 'panel-notch-console', display.notch_console, ((),), ()),
         ('display', 'desktop-brightness-notifications', desktop.brightness_notifications, ((),), ()),
         ('display', 'j616s-panel-identity', lambda r: j616s.identity(r, output), ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
@@ -92,6 +94,7 @@ def main():
         ('display', 'desktop-brightness-keys-reports', desktop.keys_and_reports, ((),), ()),
         ('display', 'panel-refresh-range', display.refresh, ((),), ()),
         ('display', 'panel-adaptive-watchdog', display.watchdog, ((),), ()),
+        ('display', 'hdmi-bt2020-catalog', display.hdmi_colors, ((),), ()),
         ('m4', 'm4-wire-golden', lambda r: m4.golden_check(r, output), (), ()),
         ('m4', 'm4-protocol', m4.protocol, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('m4', 'm4-common-plane', m4.plane, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
@@ -101,6 +104,8 @@ def main():
         ('m4', 'm4-panel-ctm', m4.ctm, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('m4', 'm4-panel-adaptation', m4.adaptation, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('m4', 'm4-backlight-defer', m4.backlight_defer, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
+        ('m4', 'm4-backlight-cadence', m4.backlight_cadence, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
+        ('m4', 'm4-backlight-worker', m4.backlight_worker, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('m4', 'm4-no-swap-seq', m4.no_swap_seq, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-power-gate', m4.gate, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-ext-wake', m4.ext_wake, ((),), ('-Wno-unused-function',)),
@@ -119,6 +124,8 @@ def main():
         ('edid', 'service-rebind', edid.rebind, ((),), ()),
         ('edid', 'provider-admission', edid.admission, ((),), ()),
         ('edid', 'ordered-rx', edid.rx_progress, ((),), ('-pthread',)),
+        ('edid', 'hdmi-forum-edid', edid.hdmi_extensions, ((),), ()),
+        ('edid', 'missing-edid-hpd-retry', edid.missing_edid_hpd_retry, ((),), ()),
         ('rate', 'parser-policy', lambda r: rate.policy(r)['unit'], ((),), ()),
         ('rate', 'publication-hpd', rate.hotplug, ((),), ()),
         ('rate', 'panel-dimensions', rate.panel_dimensions, ((),), ()),
@@ -156,6 +163,7 @@ def main():
         ('lifecycle', 'vrr-rejection', lifecycle.vrr, ((),), ()),
         ('lifecycle', 'power-reply', lifecycle.power_reply, ((),), ()),
         ('lifecycle', 'dispatcher-scope', lifecycle.dispatcher, ((),), ()),
+        ('lifecycle', 'hdmi-converter-power', lifecycle.converter, ((),), ()),
     ]
     transaction_tests = transaction.controls(root) + accounting.controls(root)
     tests.extend(('lifecycle', name, lambda r, u=unit: u, cases, flags)
@@ -190,7 +198,7 @@ def main():
                                           'static inline bool dcp_fail_stop(')
                 if name == 'ordered-rx':
                     import re
-                    rtkit = (root / 'drivers/soc/apple/rtkit.c').read_text()
+                    rtkit = (root / 'drivers/soc/apple/rtkit-internal.h').read_text()
                     endpoint = re.search(r'APPLE_RTKIT_EP_COREANALYTICS\s*=\s*(\d+)', rtkit).group(1)
                     prefix += ('#define APPLE_RTKIT_EP_COREANALYTICS ' + endpoint + '\n'
                                '#define apple_rtkit_coreanalytics_rx(...) '

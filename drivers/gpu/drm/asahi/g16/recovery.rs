@@ -15,7 +15,7 @@ use kernel::{
     bindings, device,
     prelude::*,
     sync::Arc,
-    time::{ClockSource, Monotonic},
+    time::{ClockId, Monotonic},
 };
 
 use crate::g17::status::VmStatus;
@@ -31,7 +31,7 @@ const FLOOR_SELECTOR: u32 = 100;
 
 /// Monotonic time, ns.
 pub(crate) fn now_ns() -> u64 {
-    <Monotonic as ClockSource>::ktime_get() as u64
+    <Monotonic as ClockId>::ktime_get() as u64
 }
 
 fn poll_sleep() {
@@ -78,7 +78,7 @@ pub(crate) struct Recovery {
     pub(crate) hang_kills: u64,
     /// Affected job fences failed even though every normal owner receipt arrived.
     pub(crate) affected_full_receipts: u64,
-    /// Passed aborts whose backing and VM lease remain quarantined until reboot.
+    /// Passed aborts whose private storage was quarantined instead of retired.
     pub(crate) aborted_receipts: u64,
     window_ns: u64,
     window_count: u32,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Check the GPU firmware loaded-image sizes in drivers/gpu/drm/asahi against
-drivers/gpu/drm/asahi/gpu-fw-images.json.
+tools/aurora-fwabi/facts/asahi/gpu-fw-images.json.
 
 A GPU firmware image (one role of one GPU, per silicon revision member) is a
 list of segments: offset from the first segment and size. The driver's view
@@ -36,6 +36,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ASAHI = ROOT / 'drivers/gpu/drm/asahi'
+FACTS = ROOT / 'tools/aurora-fwabi/facts/asahi/gpu-fw-images.json'
 UPPER = 0xfffffc0000000000
 
 # (file under drivers/gpu/drm/asahi, block, build, ((image, role, member), ...)).
@@ -95,6 +96,7 @@ BINDINGS = [
     ('hw/t6041.rs', '"Apple GFX 25F84 for T6041 (normalized loaded image)"', '25F84', G16C_B),
     ('hw/t6041.rs', '"Apple GFX 25G83 for T6041 (normalized loaded image, 32-core J616C)"', '25G83', G16C_B),
     ('hw/t6041.rs', '"Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J614C)"', '25G83', G16C_B),
+    ('hw/t6041.rs', '"Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J616C)"', '25G83', G16C_B),
     ('hw/t6041.rs', '"Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J575C)"', '25G83', G16C_B),
     ('hw/t6041.rs', '"Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J614C, iBoot 27.2)"', '25G83',
      G16C_B),
@@ -116,7 +118,7 @@ BINDINGS = [
 # Blocks with a text_size that describe no firmware image (measurements, test fixtures).
 IGNORE = {
     ('fwid.rs', '"pinned"'),
-    ('g15/identity/lookup.rs', 'line 223'),
+    ('g15/identity/lookup.rs', 'line 248'),
 }
 
 
@@ -321,7 +323,7 @@ def sites(root):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--facts', default=ASAHI / 'gpu-fw-images.json')
+    ap.add_argument('--facts', default=FACTS)
     ap.add_argument('--check', metavar='DIR')
     ap.add_argument('--list', metavar='DIR')
     a = ap.parse_args()

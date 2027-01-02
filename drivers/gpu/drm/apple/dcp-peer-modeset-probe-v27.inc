@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
-/* Paired modeset bring-up, opt-in only. Scanout is a separate step. */
+/* Paired modeset. Scanout is a separate step. */
 /* The power-state step starts one asynchronous AP request per engine.
  * Submit both before waiting: either firmware may rendezvous with its peer.
  */
@@ -71,8 +71,13 @@ static void dcp_peer_sync_retired_v27(struct apple_dcp *dcp,
 static int dcp_peer_probe_quiesce(struct apple_dcp *dcp, struct apple_dcp *peer,
 				  bool invalidate_mode)
 {
+	/* For the holds of the stop, which must not fail once the engines stopped */
+	struct iomfb_scanout_h17p *spare __free(kfree) = kzalloc_obj(*spare);
 	__le32 manage = 0;
 	int ret;
+
+	if (!spare)
+		return -ENOMEM;
 
 	/* Setting the digital-out mode: pair API power0, 100ms,
 	 * then manage_elements(false), A362, on each engine before A365.
@@ -109,7 +114,14 @@ static int dcp_peer_probe_quiesce(struct apple_dcp *dcp, struct apple_dcp *peer,
 	 */
 	dcp_peer_sync_retired_v27(dcp, peer);
 	{
+		guard(mutex)(&dcp->iomfb.lock);
 		guard(mutex)(&dcp_peer_lock);
+		/*
+		 * No proof that the peer stopped reading what it was sent: keep
+		 * those framebuffers (iomfb_peer_stopped_h17p()).
+		 */
+		if (dcp->peer_frames.armed)
+			iomfb_peer_stopped_h17p(dcp, peer, &spare);
 		/* Pair with smp_load_acquire() in dcp_peer_stop_v27() so mode_state.valid == false is visible first. */
 		smp_wmb();
 		dcp->peer_frames = (struct dcp_peer_frames_v27){};
@@ -182,8 +194,7 @@ static int dcp_peer_probe_copy_dsc(struct apple_dcp *primary, struct apple_dcp *
 }
 
 static int dcp_peer_probe_modeset(struct apple_dcp *dcp, struct apple_dcp *peer,
-				 const struct dcp_peer_insert_video_req_v27 *video,
-				 bool firmware_requires_merge)
+				 const struct dcp_peer_insert_video_req_v27 *video)
 {
 	struct dcp_peer_video_wait *wait;
 	struct dcp_method_entry method = { .name = "peer_modeset_test" };
@@ -204,11 +215,7 @@ static int dcp_peer_probe_modeset(struct apple_dcp *dcp, struct apple_dcp *peer,
 		    !dcp->peer_tiling.display_id_valid || !peer->peer_tiling.display_id_valid)
 			return -ENODEV;
 		dcp->peer_tiling.member = peer->peer_tiling.member = true;
-		/* The original A364 result is preserved even when the host
-		 * allocation requires a pair for a lower-bandwidth timing.
-		 */
-		dcp->peer_tiling.mode_flag = peer->peer_tiling.mode_flag =
-			!firmware_requires_merge;
+		dcp->peer_tiling.mode_flag = peer->peer_tiling.mode_flag = false;
 	}
 	ret = dcp_peer_probe_power(dcp, peer, true);
 	if (ret)

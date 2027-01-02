@@ -54,6 +54,27 @@ static inline bool ane_fw_cold_pmgr_soc_valid(const struct ane_fw_cold_state *s,
 	return soc && soc->cpu_with_sys && (s->sys & 0xf0);
 }
 
+/*
+ * A quarantined engine that does not count as powered: is a child power word
+ * still on? Target and actual state must be clear in both. BUSY alone does not
+ * count: no power is on then, and refusing the sleep would not clear it. On
+ * T8140 the sleep driver does, right before the commit.
+ *
+ * Where the CPU has power together with ANE_SYS, the power-down leaves the
+ * CPU's target set. It counts there only while its actual state is on, and then
+ * only if ANE_SYS alone does not explain it: the two actual states differ, or
+ * the auto-enable bit is set, which the power-up sets and the power-down clears.
+ */
+static inline bool ane_fw_words_left_on(const struct ane_fw_cold_state *s,
+					const struct ane_fw_platform *soc)
+{
+	if (s->subblock & 0xff)
+		return true;
+	if (!soc->cpu_with_sys)
+		return s->cpu & 0xff;
+	return (s->cpu & 0xf0) && ((s->cpu & BIT(28)) || ((s->cpu ^ s->sys) & 0xf0));
+}
+
 static inline bool ane_fw_cold_gate_valid(const struct ane_fw_cold_state *s)
 {
 	return s->gate_request == 3 && !s->gate_ack;
@@ -382,6 +403,9 @@ static inline bool ane_fw_cold_handoff_valid(const struct ane_fw_handoff *h,
 	return ane_fw_cold_handoff_loader_ok(h, soc) && !h->crash_kernel && h->pmgr &&
 	       ane_fw_cold_pmgr_soc_valid(h->pmgr, soc, true);
 }
+
+/* The clean_stop module parameter, for the H16 and H17 backends. */
+extern bool ane_fw_stop_enabled;
 
 int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platform *soc);
 int ane_fw_staged_bind(struct platform_device *pdev);

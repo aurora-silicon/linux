@@ -385,6 +385,58 @@ static void update_pci_byte(struct pci_dev *pci, unsigned int reg,
 	pci_write_config_byte(pci, reg, data);
 }
 
+static bool azx_pci_range_overlaps(unsigned int reg, unsigned int len,
+				   unsigned int cap, unsigned int cap_len)
+{
+	return cap && reg < cap + cap_len && reg + len > cap;
+}
+
+/*
+ * Check whether [reg, reg + len) overlaps any of the PCI core's cached
+ * standard capability windows (PM, MSI, MSI-X, PCIe).
+ */
+static bool azx_pci_reg_in_std_cap(struct pci_dev *pci, unsigned int reg,
+				   unsigned int len)
+{
+	if (azx_pci_range_overlaps(reg, len, pci->pm_cap, PCI_PM_SIZEOF))
+		return true;
+	if (pci->msi_cap) {
+		u16 flags;
+		unsigned int msi_len = 24;
+
+		if (!pci_read_config_word(pci, pci->msi_cap + PCI_MSI_FLAGS,
+					  &flags)) {
+			msi_len = 12;
+			if (flags & PCI_MSI_FLAGS_64BIT)
+				msi_len += 4;
+			if (flags & PCI_MSI_FLAGS_MASKBIT)
+				msi_len += 8;
+		}
+		if (azx_pci_range_overlaps(reg, len, pci->msi_cap, msi_len))
+			return true;
+	}
+	if (azx_pci_range_overlaps(reg, len, pci->msix_cap,
+				   PCI_CAP_MSIX_SIZEOF))
+		return true;
+	if (pci->pcie_cap) {
+		bool v2 = (pcie_caps_reg(pci) & PCI_EXP_FLAGS_VERS) >= 2;
+		bool rc_end = pci_pcie_type(pci) == PCI_EXP_TYPE_RC_END;
+		unsigned int exp_len;
+
+		if (v2)
+			exp_len = rc_end ? PCI_CAP_EXP_RC_ENDPOINT_SIZEOF_V2 :
+					   PCI_CAP_EXP_ENDPOINT_SIZEOF_V2;
+		else
+			exp_len = rc_end ? PCI_CAP_EXP_RC_ENDPOINT_SIZEOF_V1 :
+					   PCI_CAP_EXP_ENDPOINT_SIZEOF_V1;
+
+		if (azx_pci_range_overlaps(reg, len, pci->pcie_cap, exp_len))
+			return true;
+	}
+
+	return false;
+}
+
 static void azx_init_pci(struct azx *chip)
 {
 	int snoop_type = azx_get_snoop_type(chip);
@@ -395,7 +447,8 @@ static void azx_init_pci(struct azx *chip)
 	 * codecs.
 	 * The PCI register TCSEL is defined in the Intel manuals.
 	 */
-	if (!(chip->driver_caps & AZX_DCAPS_NO_TCSEL)) {
+	if (!(chip->driver_caps & AZX_DCAPS_NO_TCSEL) &&
+	    !azx_pci_reg_in_std_cap(chip->pci, AZX_PCIREG_TCSEL, 1)) {
 		dev_dbg(chip->card->dev, "Clearing TCSEL\n");
 		update_pci_byte(chip->pci, AZX_PCIREG_TCSEL, 0x07, 0);
 	}
@@ -411,8 +464,15 @@ static void azx_init_pci(struct azx *chip)
 				azx_snoop(chip) ? ATI_SB450_HDAUDIO_ENABLE_SNOOP : 0);
 	}
 
-	/* For NVIDIA HDA, enable snoop */
-	if (snoop_type == AZX_SNOOP_TYPE_NVIDIA) {
+	/*
+	 * For legacy NVIDIA MCP HDA, enable snoop. Modern discrete NVIDIA
+	 * GPUs place standard PCI capabilities (notably MSI at 0x48, with
+	 * PCI_MSI_ADDRESS_LO at 0x4c..0x4f) across 0x4c..0x4e; writing the
+	 * legacy snoop bits there on resume corrupts the restored MSI address
+	 * (e.g. 0xfffff000 -> 0xfffff100).
+	 */
+	if (snoop_type == AZX_SNOOP_TYPE_NVIDIA &&
+	    !azx_pci_reg_in_std_cap(chip->pci, NVIDIA_HDA_OSTRM_COH, 3)) {
 		dev_dbg(chip->card->dev, "Setting Nvidia snoop: %d\n",
 			azx_snoop(chip));
 		update_pci_byte(chip->pci,
@@ -1198,7 +1258,7 @@ static const struct dev_pm_ops azx_pm = {
 };
 
 
-static int azx_probe_continue(struct azx *chip);
+static int azx_probe_continue(struct azx *chip, bool free_on_error);
 
 #ifdef SUPPORT_VGA_SWITCHEROO
 static struct pci_dev *get_bound_vga(struct pci_dev *pci);
@@ -1225,8 +1285,10 @@ static void azx_vs_set_state(struct pci_dev *pci,
 		if (!disabled) {
 			dev_info(chip->card->dev,
 				 "Start delayed initialization\n");
-			if (azx_probe_continue(chip) < 0)
+			if (azx_probe_continue(chip, false) < 0) {
+				hda->init_failed = 1;
 				dev_err(chip->card->dev, "initialization error\n");
+			}
 		}
 	} else {
 		dev_info(chip->card->dev, "%s via vga_switcheroo\n",
@@ -1265,8 +1327,6 @@ static bool azx_vs_can_switch(struct pci_dev *pci)
 	struct hda_intel *hda = container_of(chip, struct hda_intel, chip);
 
 	wait_for_completion(&hda->probe_wait);
-	if (hda->init_failed)
-		return false;
 	if (chip->disabled || !hda->probe_continued)
 		return true;
 	if (snd_hda_lock_devices(&chip->bus))
@@ -1394,7 +1454,6 @@ static void azx_free(struct azx *chip)
 			 * actually stop the chip) to allow GPU to suspend via
 			 * vga_switcheroo, and print a warning.
 			 */
-			dev_warn(&pci->dev, "GPU sound probed, but not operational: please add a quirk to driver_denylist\n");
 			pm_runtime_disable(&pci->dev);
 			pm_runtime_set_suspended(&pci->dev);
 			pm_runtime_enable(&pci->dev);
@@ -1683,6 +1742,7 @@ static const struct snd_pci_quirk msi_deny_list[] = {
 	SND_PCI_QUIRK(0x1179, 0xfb44, "Toshiba Satellite C870", 0), /* AMD Hudson */
 	SND_PCI_QUIRK(0x1849, 0x0888, "ASRock", 0), /* Athlon64 X2 + nvidia */
 	SND_PCI_QUIRK(0xa0a0, 0x0575, "Aopen MZ915-M", 0), /* ICH6 */
+	SND_PCI_QUIRK(0x1d94, 0xc950, "Hygon H34M51A", 1), /* INTx broken */
 	{}
 };
 
@@ -1752,7 +1812,12 @@ static void azx_check_snoop_available(struct azx *chip)
 static void azx_probe_work(struct work_struct *work)
 {
 	struct hda_intel *hda = container_of(work, struct hda_intel, probe_work.work);
-	azx_probe_continue(&hda->chip);
+
+	if (azx_probe_continue(&hda->chip, false) < 0) {
+		hda->init_failed = 1;
+		complete_all(&hda->probe_wait);
+		snd_card_disconnect(hda->chip.card);
+	}
 }
 
 static int default_bdl_pos_adj(struct azx *chip)
@@ -1810,7 +1875,7 @@ static int azx_create(struct snd_card *card, struct pci_dev *pci,
 	if (err < 0)
 		return err;
 
-	hda = devm_kzalloc(&pci->dev, sizeof(*hda), GFP_KERNEL);
+	hda = devm_kzalloc_obj(&pci->dev, *hda);
 	if (!hda)
 		return -ENOMEM;
 
@@ -2339,6 +2404,7 @@ static const struct snd_pci_quirk power_save_denylist[] = {
 	SND_PCI_QUIRK(0x17aa, 0x5079, "Lenovo Thinkpad E15", 0),
 	/* https://bugzilla.kernel.org/show_bug.cgi?id=220694 */
 	SND_PCI_QUIRK(0x103c, 0x8a6b, "HP 89E9", 0),
+	SND_PCI_QUIRK(0x103c, 0x89e9, "HP 89E9", 0),
 	{}
 };
 
@@ -2370,7 +2436,7 @@ static const unsigned int azx_max_codecs[AZX_NUM_DRIVERS] = {
 	[AZX_DRIVER_TERA] = 1,
 };
 
-static int azx_probe_continue(struct azx *chip)
+static int azx_probe_continue(struct azx *chip, bool free_on_error)
 {
 	struct hda_intel *hda = container_of(chip, struct hda_intel, chip);
 	struct hdac_bus *bus = azx_bus(chip);
@@ -2460,14 +2526,19 @@ static int azx_probe_continue(struct azx *chip)
 	}
 
 out_free:
+	if (!hda->need_i915_power)
+		display_power(chip, false);
+
 	if (err < 0) {
-		pci_set_drvdata(pci, NULL);
-		snd_card_free(chip->card);
+		if (hda->vga_switcheroo_registered)
+			dev_warn(&pci->dev, "GPU sound probed, but not operational: please add a quirk to driver_denylist\n");
+		if (free_on_error) {
+			pci_set_drvdata(pci, NULL);
+			snd_card_free(chip->card);
+		}
 		return err;
 	}
 
-	if (!hda->need_i915_power)
-		display_power(chip, false);
 	complete_all(&hda->probe_wait);
 	to_hda_bus(bus)->bus_probing = 0;
 	hda->probe_retry = 0;
@@ -2495,12 +2566,17 @@ static void azx_remove(struct pci_dev *pci)
 static void azx_shutdown(struct pci_dev *pci)
 {
 	struct snd_card *card = pci_get_drvdata(pci);
+	struct hda_intel *hda;
 	struct azx *chip;
 
 	if (!card)
 		return;
 	chip = card->private_data;
-	if (chip && chip->running)
+	if (!chip)
+		return;
+	hda = container_of(chip, struct hda_intel, chip);
+	cancel_delayed_work_sync(&hda->probe_work);
+	if (chip->running)
 		__azx_shutdown_chip(chip, true);
 }
 

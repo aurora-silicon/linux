@@ -2,6 +2,7 @@
 #ifndef AVD_QUEUE_H_
 #define AVD_QUEUE_H_
 
+#include <linux/dma-fence.h>
 #include <linux/interrupt.h>
 #include <linux/types.h>
 #include <media/videobuf2-v4l2.h>
@@ -20,6 +21,7 @@ enum avd_frame_state {
 	AVD_FRAME_RESERVED,	/* 1: codec is filling it on the CPU */
 	AVD_FRAME_SUBMITTED,	/* 3: owned by firmware */
 	AVD_FRAME_DONE,		/* completion seen, waiting for in-order retire */
+	AVD_FRAME_PREPARING,	/* attaching CAPTURE dma_resv fence outside queue_mutex */
 };
 
 /* Codec says what must finish before this frame may be submitted. */
@@ -36,10 +38,17 @@ struct avd_frame {
 	enum avd_frame_state state;
 	enum avd_frame_dep dep;
 	int status;			/* 0 or -EIO/-ETIMEDOUT from the backend */
+	/*
+	 * The backend failed this frame or never finished it. Not set when the
+	 * codec refused it, a drain cancelled it or another frame's reset cut
+	 * it off.
+	 */
+	bool hw_failed;
 
 	struct avd_ctx *ctx;
 	struct vb2_v4l2_buffer *src;	/* OUTPUT, held until retire */
 	struct vb2_v4l2_buffer *dst;	/* CAPTURE, held until retire */
+	struct dma_fence *dst_fence;	/* implicit write fence on CAPTURE DMABUF */
 	u32 frame_num;			/* SPEC 5.2 +0x0c */
 
 	/* open backend: instruction program, DMA-visible, built by the codec */
@@ -58,6 +67,8 @@ struct avd_frame {
 	/* Tagged VP event and CPU codec callback, independent of PP retirement. */
 	bool vp_done;
 	bool vp_retired;
+	/* Omit AVDQ_FLAG_VP_DONE when no other frame can overlap VP with PP. */
+	bool skip_vp_done;
 	/* VP to PP instruction FIFO for this frame (open backends). */
 	dma_addr_t fifo_iova;
 	/*

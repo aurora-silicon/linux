@@ -21,6 +21,7 @@ nvme-core-$(CONFIG_NVME_HWMON)		+= hwmon.o
 nvme-core-$(CONFIG_NVME_HOST_AUTH)	+= auth.o
 
 nvme-y					+= pci.o
+nvme-$(CONFIG_DMA_SHARED_BUFFER)	+= pci-dmabuf.o
 
 nvme-fabrics-y				+= fabrics.o
 
@@ -30,4 +31,4 @@ nvme-fc-y				+= fc.o
 
 nvme-tcp-y				+= tcp.o
 
-nvme-apple-y				+= apple.o
+nvme-apple-y				+= apple.o apple-m5-sleep.o

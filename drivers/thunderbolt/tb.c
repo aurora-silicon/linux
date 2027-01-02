@@ -11,18 +11,18 @@
 #include <linux/errno.h>
 #include <linux/delay.h>
 #include <linux/export.h>
-#include <linux/of.h>
 #include <linux/pm_runtime.h>
-#include <linux/platform_data/x86/apple.h>
+#include <linux/stringify.h>
 #include <linux/suspend.h>
 #include <linux/workqueue.h>
+#include <kunit/static_stub.h>
 #include <kunit/visibility.h>
 
 #include "tb.h"
+#include "tb-cm.h"
 #include "tb_regs.h"
 #include "tunnel.h"
 #include "nhi.h"
-#include "apple-router-sleep.h"
 
 #define TB_TIMEOUT		100	/* ms */
 #define TB_RELEASE_BW_TIMEOUT	10000	/* ms */
@@ -49,85 +49,11 @@
  */
 #define TB_ASYM_THRESHOLD	45000
 
-#define MAX_GROUPS		7	/* max Group_ID is 7 */
-
 static unsigned int asym_threshold = TB_ASYM_THRESHOLD;
 module_param_named(asym_threshold, asym_threshold, uint, 0444);
 MODULE_PARM_DESC(asym_threshold,
 		"threshold (Mb/s) when to Gen 4 switch link symmetry. 0 disables. (default: "
-		__MODULE_STRING(TB_ASYM_THRESHOLD) ")");
-
-/**
- * struct tb_cm - Simple Thunderbolt connection manager
- * @tunnel_list: List of active tunnels
- * @dp_resources: List of available DP resources for DP tunneling
- * @hotplug_active: tb_handle_hotplug will stop progressing plug
- *		    events and exit if this is not set (it needs to
- *		    acquire the lock one more time). Used to drain wq
- *		    after cfg has been paused.
- * @remove_work: Work used to remove any unplugged routers after
- *		 runtime resume
- * @dp_tunnel_work: Re-pair DP resources after retired DPRX work releases its paths
- * @dp_tunnel_pending: A pairing request not yet serviced, retained across sleep
- * @resume_cleanup_pending: Retire routes a native CIO wake found unplugged at complete
- * @dp_relink_work: Waits on the freezable queue until no system sleep
- *		    transition is in progress, then queues @dp_relink_run
- * @dp_relink_run: The host DP tunnel re-link work proper, on the domain
- *		   queue: after any DPRX or teardown work queued before it
- * @dp_relink_deferred: The pairing that needs a host DP tunnel's re-link
- *			waits for system sleep to end (@dp_tunnel_pending is
- *			set with it, for the resume and thaw replays)
- * @dp_relink_tries: Runtime resume failures of @dp_relink_run in a row
- * @dp_relink_due: When the host DP tunnel left alone may be re-linked at a
- *		   higher rate
- * @dp_relink_delay: The debounce before that (ms), longer while it flaps
- * @dp_relinked_at: When the last such re-link was made
- * @dp_host_hold_shared: The next host DP tunnels are set up at HBR2 at
- *			 most: one re-linked at a higher rate did not come up.
- *			 Kept until a pairing pass may set them up
- * @dp_relink_held: Pairing that needs a host DP tunnel's re-link waits for the
- *		    display of that tunnel to read its DPRX (TB_DP_RELINK_HOLD);
- *		    woken by tb_dp_relink_unhold(). Whether the re-link is
- *		    still wanted is decided from the tunnels and adapters
- *		    (tb_dp_relink_wanted()), not from this.
- * @dp_relink_up_held: As @dp_relink_held, for the re-link of the one left
- *		       alone at a higher rate
- * @dp_relink_pairing: Pairing sets up what a re-link made room for, or
- *		       what it tore down and did not set up again: it is
- *		       part of that re-link and runs admitted
- *		       (tb_dp_relink_enter())
- * @dp_relink_admitted: Nesting of tb_dp_relink_enter() holding the system
- *			sleep admission for a re-link (domain lock held)
- * @groups: Bandwidth groups used in this domain.
- */
-struct tb_cm {
-	struct list_head tunnel_list;
-	struct list_head dp_resources;
-	bool hotplug_active;
-	bool stopping;
-	bool resume_cleanup_pending;
-	bool cio_prepared, cio_ctl_stopped, cio_changed, cio_host_slept;
-	unsigned long cio_bw_pending;
-	struct apple_router_sleep cio_router;
-	u64 cio_host_uid;
-	bool cio_dp_released;
-	struct delayed_work remove_work;
-	struct work_struct dp_tunnel_work;
-	bool dp_tunnel_pending;
-	struct delayed_work dp_relink_work;
-	struct work_struct dp_relink_run;
-	bool dp_relink_deferred;
-	unsigned int dp_relink_tries;
-	unsigned long dp_relink_due;
-	unsigned int dp_relink_delay;
-	unsigned long dp_relinked_at;
-	bool dp_host_hold_shared;
-	bool dp_relink_held;
-	bool dp_relink_up_held;
-	bool dp_relink_pairing;
-	unsigned int dp_relink_admitted;
-	struct tb_bandwidth_group groups[MAX_GROUPS];
-};
+		__stringify(TB_ASYM_THRESHOLD) ")");
 
 static inline struct tb *tcm_to_tb(struct tb_cm *tcm)
 {
@@ -151,7 +77,7 @@ static void tb_queue_dp_bandwidth_request(struct tb *tb, u64 route, u8 port,
 					  int retry, unsigned long delay);
 static void tb_dp_tunnel_active(struct tb_tunnel *tunnel, void *data);
 static void tb_dp_tunnel_awaits(struct tb_tunnel *tunnel, void *data);
-static void tb_queue_dp_tunnels(struct tb *tb);
+static bool tb_dp_resource_listed(struct tb *tb, struct tb_port *port);
 static void tb_dp_relink_unhold(struct tb *tb);
 static void tb_dp_relink_pair_again(struct tb *tb);
 static bool tb_dp_relink_wanted(struct tb_tunnel *tunnel);
@@ -519,7 +445,7 @@ static int tb_port_configure_xdomain(struct tb_port *port, struct tb_xdomain *xd
 	return tb_lc_configure_xdomain(port);
 }
 
-static void tb_port_unconfigure_xdomain(struct tb_port *port)
+void tb_port_unconfigure_xdomain(struct tb_port *port)
 {
 	if (tb_switch_is_usb4(port->sw))
 		usb4_port_unconfigure_xdomain(port);
@@ -682,28 +608,10 @@ static int tb_consumed_usb3_pcie_bandwidth(struct tb *tb,
 	return 0;
 }
 
-/**
- * tb_consumed_dp_bandwidth() - Consumed DP bandwidth over a single link
- * @tb: Domain structure
- * @src_port: Source protocol adapter
- * @dst_port: Destination protocol adapter
- * @port: USB4 port the consumed bandwidth is calculated
- * @consumed_up: Consumed upstream bandwidth (Mb/s)
- * @consumed_down: Consumed downstream bandwidth (Mb/s)
- *
- * Calculates consumed DP bandwidth at @port between path from @src_port
- * to @dst_port. Does not take tunnel starting from @src_port and ending
- * from @src_port into account.
- *
- * If there is bandwidth reserved for any of the groups between
- * @src_port and @dst_port (but not yet used) that is also taken into
- * account in the returned consumed bandwidth.
- *
- * Return: %0 on success, negative errno otherwise.
- */
-VISIBLE_IF_KUNIT int tb_consumed_dp_bandwidth(struct tb *tb, struct tb_port *src_port,
-					      struct tb_port *dst_port, struct tb_port *port,
-					      int *consumed_up, int *consumed_down)
+static int __tb_consumed_dp_bandwidth(struct tb *tb, struct tb_port *src_port,
+				      struct tb_port *dst_port,
+				      struct tb_port *port, int *consumed_up,
+				      int *consumed_down, bool skip_self)
 {
 	int group_reserved[MAX_GROUPS + 1] = {};
 	struct tb_cm *tcm = tb_priv(tb);
@@ -740,11 +648,11 @@ VISIBLE_IF_KUNIT int tb_consumed_dp_bandwidth(struct tb *tb, struct tb_port *src
 			group_reserved[group->index] = group->reserved;
 
 		/*
-		 * Ignore the DP tunnel between src_port and dst_port
-		 * because it is the same tunnel and we may be
-		 * re-calculating estimated bandwidth.
+		 * When skip_self is set, ignore the DP tunnel between
+		 * src_port and dst_port because it is the same tunnel
+		 * and we may be re-calculating estimated bandwidth.
 		 */
-		if (tunnel->src_port == src_port &&
+		if (skip_self && tunnel->src_port == src_port &&
 		    tunnel->dst_port == dst_port)
 			continue;
 
@@ -766,6 +674,33 @@ VISIBLE_IF_KUNIT int tb_consumed_dp_bandwidth(struct tb *tb, struct tb_port *src
 	}
 
 	return 0;
+}
+
+/**
+ * tb_consumed_dp_bandwidth() - Consumed DP bandwidth over a single link
+ * @tb: Domain structure
+ * @src_port: Source protocol adapter
+ * @dst_port: Destination protocol adapter
+ * @port: USB4 port the consumed bandwidth is calculated
+ * @consumed_up: Consumed upstream bandwidth (Mb/s)
+ * @consumed_down: Consumed downstream bandwidth (Mb/s)
+ *
+ * Calculates consumed DP bandwidth at @port between path from @src_port
+ * to @dst_port. Does not take tunnel starting from @src_port and ending
+ * from @src_port into account.
+ *
+ * If there is bandwidth reserved for any of the groups between
+ * @src_port and @dst_port (but not yet used) that is also taken into
+ * account in the returned consumed bandwidth.
+ *
+ * Return: %0 on success, negative errno otherwise.
+ */
+VISIBLE_IF_KUNIT int tb_consumed_dp_bandwidth(struct tb *tb, struct tb_port *src_port,
+					      struct tb_port *dst_port, struct tb_port *port,
+					      int *consumed_up, int *consumed_down)
+{
+	return __tb_consumed_dp_bandwidth(tb, src_port, dst_port, port,
+					  consumed_up, consumed_down, true);
 }
 
 static bool tb_asym_supported(struct tb_port *src_port, struct tb_port *dst_port,
@@ -916,6 +851,10 @@ static int tb_available_bandwidth(struct tb *tb, struct tb_port *src_port,
 	struct tb_port *port;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(tb_available_bandwidth, tb, src_port,
+				   dst_port, available_up, available_down,
+				   include_asym);
+
 	/* Maximum possible bandwidth asymmetric Gen 4 link is 120 Gb/s */
 	*available_up = *available_down = 120000;
 
@@ -966,6 +905,9 @@ static int tb_release_unused_usb3_bandwidth(struct tb *tb,
 {
 	struct tb_tunnel *tunnel;
 
+	KUNIT_STATIC_STUB_REDIRECT(tb_release_unused_usb3_bandwidth, tb,
+				   src_port, dst_port);
+
 	tunnel = tb_find_first_usb3_tunnel(tb, src_port, dst_port);
 	return tunnel ? tb_tunnel_release_unused_bandwidth(tunnel) : 0;
 }
@@ -975,6 +917,9 @@ static void tb_reclaim_usb3_bandwidth(struct tb *tb, struct tb_port *src_port,
 {
 	int ret, available_up, available_down;
 	struct tb_tunnel *tunnel;
+
+	KUNIT_STATIC_STUB_REDIRECT(tb_reclaim_usb3_bandwidth, tb, src_port,
+				   dst_port);
 
 	tunnel = tb_find_first_usb3_tunnel(tb, src_port, dst_port);
 	if (!tunnel)
@@ -1142,6 +1087,9 @@ static int tb_configure_asym(struct tb *tb, struct tb_port *src_port,
 	struct tb_port *up;
 	int ret = 0;
 
+	KUNIT_STATIC_STUB_REDIRECT(tb_configure_asym, tb, src_port, dst_port,
+				   requested_up, requested_down);
+
 	if (!asym_threshold || (tb->nhi->quirks & QUIRK_NO_ASYM))
 		return 0;
 
@@ -1246,6 +1194,9 @@ static int tb_configure_sym(struct tb *tb, struct tb_port *src_port,
 {
 	bool clx = false, clx_disabled = false, downstream;
 	struct tb_switch *sw;
+
+	KUNIT_STATIC_STUB_REDIRECT(tb_configure_sym, tb, src_port, dst_port,
+				   keep_asym);
 	struct tb_port *up;
 	int ret = 0;
 
@@ -1269,8 +1220,14 @@ static int tb_configure_sym(struct tb *tb, struct tb_port *src_port,
 		if (up->sw->is_unplugged)
 			continue;
 
-		ret = tb_consumed_dp_bandwidth(tb, src_port, dst_port, up,
-					       &consumed_up, &consumed_down);
+		/*
+		 * Include the tunnel between @src_port and @dst_port if it is
+		 * still active on this link, since the link must still carry it
+		 * after transitioning back to symmetric.
+		 */
+		ret = __tb_consumed_dp_bandwidth(tb, src_port, dst_port, up,
+						 &consumed_up, &consumed_down,
+						 false);
 		if (ret)
 			break;
 
@@ -1367,7 +1324,7 @@ static void tb_configure_link(struct tb_port *down, struct tb_port *up,
 /*
  * tb_scan_switch() - scan for and initialize downstream switches
  */
-static void tb_scan_switch(struct tb_switch *sw)
+void tb_scan_switch(struct tb_switch *sw)
 {
 	struct tb_port *port;
 
@@ -1674,6 +1631,10 @@ static void tb_bandwidth_group_release_work(struct work_struct *work)
 	struct tb_cm *tcm = tb_priv(tb);
 
 	mutex_lock(&tb->lock);
+	if (tcm->stopping || !tb->root_switch) {
+		mutex_unlock(&tb->lock);
+		return;
+	}
 	if (tcm->cio_prepared) {
 		tcm->cio_bw_pending |= BIT(group->index - 1);
 		mutex_unlock(&tb->lock);
@@ -2060,12 +2021,20 @@ static bool tb_dp_out_cap_hbr3(struct tb_port *port, u32 *lanes)
 	return true;
 }
 
+/* The host's DP IN streams may share HBR3 (TB_HOST_DP_SHARED_HBR3). */
+static bool tb_dp_host_shares_hbr3(const struct tb *tb)
+{
+	const unsigned long both = TB_HOST_DP_SHARED_RATE | TB_HOST_DP_SHARED_HBR3;
+
+	return tb->nhi && (tb->nhi->host_dp_policy & both) == both;
+}
+
 static struct tb_port *tb_find_dp_out(struct tb *tb, struct tb_port *in)
 {
 	struct tb_port *host_port, *port, *fallback = NULL;
 	struct tb_cm *tcm = tb_priv(tb);
-	bool prefer_narrow = tb_port_is_apple_host_dpin(in) && tb->nhi &&
-			     (tb->nhi->host_dp_policy & TB_HOST_DP_SHARED_RATE);
+	bool prefer_narrow = tb_port_is_apple_host_dpin(in) &&
+			     tb_dp_host_shares_hbr3(tb);
 
 	host_port = tb_route(in->sw) ?
 		tb_port_at(tb_route(in->sw), tb->root_switch) : NULL;
@@ -2717,7 +2686,7 @@ static bool tb_dp_host_tunnel_wide_hbr3(struct tb_tunnel *tunnel, bool *ok,
 }
 
 /*
- * TB_HOST_DP_SHARED_RATE: when two or more DP tunnels share a host router
+ * TB_HOST_DP_SHARED_HBR3: when two or more DP tunnels share a host router
  * and at least one participating DP OUT adapter is capped at <= 2 lanes while
  * every participating DP OUT adapter supports HBR3 (8100 Mb/s), sharing HBR3
  * lets both streams run HBR3 x2 (12.96 Gb/s payload each) instead of starving
@@ -2725,6 +2694,7 @@ static bool tb_dp_host_tunnel_wide_hbr3(struct tb_tunnel *tunnel, bool *ok,
  * HBR3 tunnel holds > 2 lanes (for example a 4-lane sink that plugged in
  * before a 2-lane sink on a dock replug), set @need_relink so the caller tears
  * it down and re-pairs both displays at HBR3 with the <= 2-lane sink first.
+ * A host without it keeps HBR2 for more than one tunnel.
  */
 static bool tb_dp_host_shared_hbr3(struct tb *tb, unsigned int want,
 				   bool *need_relink)
@@ -2737,7 +2707,7 @@ static bool tb_dp_host_shared_hbr3(struct tb *tb, unsigned int want,
 
 	if (need_relink)
 		*need_relink = false;
-	if (want < 2)
+	if (want < 2 || !tb_dp_host_shares_hbr3(tb))
 		return false;
 
 	list_for_each_entry(tunnel, &tcm->tunnel_list, list) {
@@ -3398,7 +3368,7 @@ static void tb_exit_redrive(struct tb_port *port)
 	}
 }
 
-static void tb_switch_enter_redrive(struct tb_switch *sw)
+void tb_switch_enter_redrive(struct tb_switch *sw)
 {
 	struct tb_port *port;
 
@@ -3410,7 +3380,7 @@ static void tb_switch_enter_redrive(struct tb_switch *sw)
  * Called during system and runtime suspend to forcefully exit redrive
  * mode without querying whether the resource is available.
  */
-static void tb_switch_exit_redrive(struct tb_switch *sw)
+void tb_switch_exit_redrive(struct tb_switch *sw)
 {
 	struct tb_port *port;
 
@@ -3539,7 +3509,7 @@ unlock:
 	tb_domain_put(tb);
 }
 
-static void tb_queue_dp_tunnels(struct tb *tb)
+void tb_queue_dp_tunnels(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
 
@@ -3587,6 +3557,31 @@ static void tb_dp_resource_unavailable(struct tb *tb, struct tb_port *port,
 	tb_queue_dp_tunnels(tb);
 }
 
+/*
+ * TB_HOST_DP_SHARED_RATE: the other DP OUT adapters of @port's router that
+ * report a display by their HPD status and are neither paired nor listed.
+ * Their plug events have not been handled yet, or not been received: a
+ * router sends the next one only once this one is acknowledged. List them
+ * with @port, as tb_scan_port() and tb_restore_dp_resources() take the HPD
+ * status for a plug, so that the pairing pass counts every display of the
+ * router. Their own plug events find them listed or paired then.
+ */
+static void tb_dp_list_plugged_siblings(struct tb *tb, struct tb_port *port)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_port *p;
+
+	tb_switch_for_each_port(port->sw, p) {
+		if (p == port || !tb_port_is_dpout(p) ||
+		    tb_dp_resource_listed(tb, p))
+			continue;
+		if (tb_dp_port_hpd_is_active(p) != 1 || tb_dp_port_is_enabled(p))
+			continue;
+		tb_port_dbg(p, "DP OUT resource available: HPD set ahead of its plug event\n");
+		list_add_tail(&p->list, &tcm->dp_resources);
+	}
+}
+
 static void tb_dp_resource_available(struct tb *tb, struct tb_port *port)
 {
 	struct tb_cm *tcm = tb_priv(tb);
@@ -3605,11 +3600,26 @@ static void tb_dp_resource_available(struct tb *tb, struct tb_port *port)
 	list_add_tail(&port->list, &tcm->dp_resources);
 	tb_exit_redrive(port);
 
+	/*
+	 * TB_HOST_DP_SHARED_RATE: the rate of the host DP tunnels follows from
+	 * how many pairing can set up, and a router with several displays
+	 * sends one plug event for each of its DP OUT adapters. Pair from the
+	 * domain queue, behind the plug events it holds already, so that the
+	 * pass counts all of them: pairing here would set the first tunnel up
+	 * as the only one and re-link it when the next event is handled. An
+	 * event still to come shows in its adapter's HPD status.
+	 */
+	if (tb_port_is_dpout(port) && tb_dp_host_shares_rate(tb)) {
+		tb_dp_list_plugged_siblings(tb, port);
+		tb_queue_dp_tunnels(tb);
+		return;
+	}
+
 	/* Look for suitable DP IN <-> DP OUT pairs now */
 	tb_tunnel_dp(tb);
 }
 
-static void tb_disconnect_and_release_dp(struct tb *tb)
+void tb_disconnect_and_release_dp(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
 	struct tb_tunnel *tunnel, *n;
@@ -3756,9 +3766,9 @@ err_clx:
 	return ret;
 }
 
-static void __tb_disconnect_xdomain_paths(struct tb *tb, struct tb_xdomain *xd,
-					  int transmit_path, int transmit_ring,
-					  int receive_path, int receive_ring)
+void __tb_disconnect_xdomain_paths(struct tb *tb, struct tb_xdomain *xd,
+				   int transmit_path, int transmit_ring,
+				   int receive_path, int receive_ring)
 {
 	struct tb_cm *tcm = tb_priv(tb);
 	struct tb_port *nhi_port, *dst_port;
@@ -3792,13 +3802,12 @@ static int tb_disconnect_xdomain_paths(struct tb *tb, struct tb_xdomain *xd,
 				       int transmit_path, int transmit_ring,
 				       int receive_path, int receive_ring)
 {
-	if (!xd->is_unplugged) {
-		mutex_lock(&tb->lock);
+	mutex_lock(&tb->lock);
+	if (!xd->is_unplugged && tb->root_switch)
 		__tb_disconnect_xdomain_paths(tb, xd, transmit_path,
 					      transmit_ring, receive_path,
 					      receive_ring);
-		mutex_unlock(&tb->lock);
-	}
+	mutex_unlock(&tb->lock);
 	return 0;
 }
 
@@ -4020,10 +4029,21 @@ static int tb_alloc_dp_bandwidth(struct tb_tunnel *tunnel, int *requested_up,
 
 	downstream = tb_tunnel_direction_downstream(tunnel);
 	group = in->group;
+	if (!group) {
+		ret = -ENOBUFS;
+		goto fail;
+	}
 
 	if ((*requested_up >= 0 && requested_up_corrected <= allocated_up) ||
 	    (*requested_down >= 0 && requested_down_corrected <= allocated_down)) {
-		if (tunnel->bw_mode) {
+		bool was_bw_mode = tunnel->bw_mode;
+
+		ret = tb_tunnel_alloc_bandwidth(tunnel, requested_up,
+						requested_down);
+		if (ret)
+			goto fail;
+
+		if (was_bw_mode) {
 			int reserved;
 			/*
 			 * If requested bandwidth is less or equal than
@@ -4034,9 +4054,9 @@ static int tb_alloc_dp_bandwidth(struct tb_tunnel *tunnel, int *requested_up,
 			 * others to use.
 			 */
 			if (downstream)
-				reserved = allocated_down - *requested_down;
+				reserved = allocated_down - requested_down_corrected;
 			else
-				reserved = allocated_up - *requested_up;
+				reserved = allocated_up - requested_up_corrected;
 
 			if (reserved > 0) {
 				group->reserved += reserved;
@@ -4052,14 +4072,9 @@ static int tb_alloc_dp_bandwidth(struct tb_tunnel *tunnel, int *requested_up,
 				 * give the reserved back to others).
 				 */
 				mod_delayed_work(system_percpu_wq, &group->release_work,
-					msecs_to_jiffies(TB_RELEASE_BW_TIMEOUT));
+						 msecs_to_jiffies(TB_RELEASE_BW_TIMEOUT));
 			}
 		}
-
-		ret = tb_tunnel_alloc_bandwidth(tunnel, requested_up,
-						requested_down);
-		if (ret)
-			goto fail;
 
 		return 0;
 	}
@@ -4095,11 +4110,11 @@ static int tb_alloc_dp_bandwidth(struct tb_tunnel *tunnel, int *requested_up,
 		 * If bandwidth on a link is >= asym_threshold
 		 * transition the link to asymmetric.
 		 */
-		ret = tb_configure_asym(tb, in, out, *requested_up,
-					*requested_down);
+		ret = tb_configure_asym(tb, in, out, requested_up_corrected,
+					requested_down_corrected);
 		if (ret) {
 			tb_configure_sym(tb, in, out, true);
-			goto fail;
+			goto reclaim;
 		}
 
 		ret = tb_tunnel_alloc_bandwidth(tunnel, requested_up,
@@ -4107,16 +4122,18 @@ static int tb_alloc_dp_bandwidth(struct tb_tunnel *tunnel, int *requested_up,
 		if (ret) {
 			tb_tunnel_warn(tunnel, "failed to allocate bandwidth\n");
 			tb_configure_sym(tb, in, out, true);
+			goto reclaim;
 		}
 
 		if (downstream) {
-			if (*requested_down > available_down)
-				released = *requested_down - available_down;
+			if (requested_down_corrected > available_down)
+				released = requested_down_corrected - available_down;
 		} else {
-			if (*requested_up > available_up)
-				released = *requested_up - available_up;
+			if (requested_up_corrected > available_up)
+				released = requested_up_corrected - available_up;
 		}
-		if (released) {
+		released = min(released, group->reserved);
+		if (released > 0) {
 			group->reserved -= released;
 			tb_dbg(tb, "group %d released %d total %d Mb/s\n",
 			       group->index, released, group->reserved);
@@ -4156,7 +4173,7 @@ static void tb_handle_dp_bandwidth_request(struct work_struct *work)
 	pm_runtime_get_sync(&tb->dev);
 
 	mutex_lock(&tb->lock);
-	if (!tcm->hotplug_active)
+	if (!tcm->hotplug_active || tcm->stopping)
 		goto unlock;
 
 	sw = tb_switch_find_by_route(tb, ev->route);
@@ -4278,24 +4295,35 @@ unlock:
 	pm_runtime_mark_last_busy(&tb->dev);
 	pm_runtime_put_autosuspend(&tb->dev);
 
+	tb_domain_put(tb);
 	kfree(ev);
 }
 
 static void tb_queue_dp_bandwidth_request(struct tb *tb, u64 route, u8 port,
 					  int retry, unsigned long delay)
 {
+	struct workqueue_struct *wq = delay ? system_percpu_wq : tb->wq;
 	struct tb_hotplug_event *ev;
 
 	ev = kmalloc_obj(*ev);
 	if (!ev)
 		return;
 
-	ev->tb = tb;
+	ev->tb = tb_domain_get(tb);
 	ev->route = route;
 	ev->port = port;
 	ev->retry = retry;
 	INIT_DELAYED_WORK(&ev->work, tb_handle_dp_bandwidth_request);
-	queue_delayed_work(tb->wq, &ev->work, delay);
+	/*
+	 * Delayed retries are not flushed by flush_workqueue(tb->wq) during
+	 * teardown, so run them on system_percpu_wq while holding a domain
+	 * reference; dropping the last reference there cannot self-deadlock
+	 * destroy_workqueue(tb->wq).
+	 */
+	if (!queue_delayed_work(wq, &ev->work, delay)) {
+		tb_domain_put(tb);
+		kfree(ev);
+	}
 }
 
 static void tb_handle_notification(struct tb *tb, u64 route,
@@ -4356,6 +4384,7 @@ static void tb_handle_event(struct tb *tb, enum tb_cfg_pkg_type type,
 	tb_queue_hotplug(tb, route, pkg->port, pkg->unplug);
 }
 
+#if IS_ENABLED(CONFIG_USB4_APPLE_SOC)
 /* Called before the freezer. Close discovery and inspect in one transaction. */
 int tb_apple_sleep_quiesce(struct tb *tb)
 {
@@ -4379,14 +4408,16 @@ int tb_apple_sleep_quiesce(struct tb *tb)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(tb_apple_sleep_quiesce);
+#endif
 
 static void tb_stop(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
 	struct tb_nhi *nhi = tb->nhi;
+	struct tb_port *port, *tmp;
 	struct tb_tunnel *tunnel;
-	struct tb_port *port;
 	struct tb_tunnel *n;
+	int i;
 
 	/* Exclude hotplug, runtime PM and removal while the lock is dropped. */
 	tcm->stopping = true;
@@ -4429,8 +4460,15 @@ static void tb_stop(struct tb *tb)
 		/* and that of a USB3 tunnel, while the host router still runs */
 		else if (tb_tunnel_is_usb3(tunnel))
 			tb_usb3_tunnel_deactivate_host(tunnel);
+		if (tb_tunnel_is_dp(tunnel))
+			tb_detach_bandwidth_group(tunnel->src_port);
+		list_del_init(&tunnel->list);
 		tb_tunnel_put(tunnel);
 	}
+	for (i = 0; i < ARRAY_SIZE(tcm->groups); i++)
+		cancel_delayed_work(&tcm->groups[i].release_work);
+	list_for_each_entry_safe(port, tmp, &tcm->dp_resources, list)
+		list_del_init(&port->list);
 	/*
 	 * Signal disconnect to connected devices before the router tree is
 	 * removed below. A Thunderbolt 3 device directly connected to a USB4
@@ -4440,7 +4478,7 @@ static void tb_stop(struct tb *tb)
 	 * PORT_CS_19.DPR drives SBTX low (USB4 spec section 6.9) so the device
 	 * detects SBRX low and goes to Uninitialized Unplugged immediately.
 	 */
-	if (nhi->host_reset) {
+	if (nhi->host_reset && tb->root_switch) {
 		tb_switch_for_each_port(tb->root_switch, port) {
 			if (!tb_port_is_null(port) || !tb_port_has_remote(port))
 				continue;
@@ -4450,8 +4488,10 @@ static void tb_stop(struct tb *tb)
 				tb_port_dbg(port, "downstream port reset failed, continuing\n");
 		}
 	}
-	tb_switch_remove(tb->root_switch);
-	tb->root_switch = NULL;
+	if (tb->root_switch) {
+		tb_switch_remove(tb->root_switch);
+		tb->root_switch = NULL;
+	}
 	tcm->hotplug_active = false; /* signal tb_handle_hotplug to quit */
 	tcm->dp_tunnel_pending = false;
 }
@@ -4461,6 +4501,7 @@ static void tb_deinit(struct tb *tb)
 	struct tb_cm *tcm = tb_priv(tb);
 	int i;
 
+	cancel_delayed_work_sync(&tcm->remove_work);
 	/* Cancel all the release bandwidth workers */
 	for (i = 0; i < ARRAY_SIZE(tcm->groups); i++)
 		cancel_delayed_work_sync(&tcm->groups[i].release_work);
@@ -4499,9 +4540,12 @@ static int tb_start(struct tb *tb, bool reset)
 	int ret;
 
 	tb->root_switch = tb_switch_alloc(tb, &tb->dev, 0);
-	if (IS_ERR(tb->root_switch))
-		return dev_err_probe(tb->nhi->dev, PTR_ERR(tb->root_switch),
+	if (IS_ERR(tb->root_switch)) {
+		ret = PTR_ERR(tb->root_switch);
+		tb->root_switch = NULL;
+		return dev_err_probe(tb->nhi->dev, ret,
 				     "failed to allocate host router\n");
+	}
 
 	/*
 	 * ICM firmware upgrade needs running firmware and in native
@@ -4537,6 +4581,7 @@ static int tb_start(struct tb *tb, bool reset)
 	ret = tb_switch_configure(tb->root_switch);
 	if (ret) {
 		tb_switch_put(tb->root_switch);
+		tb->root_switch = NULL;
 		return dev_err_probe(tb->nhi->dev, ret, "failed to configure host router\n");
 	}
 
@@ -4544,6 +4589,7 @@ static int tb_start(struct tb *tb, bool reset)
 	ret = tb_switch_add(tb->root_switch);
 	if (ret) {
 		tb_switch_put(tb->root_switch);
+		tb->root_switch = NULL;
 		return dev_err_probe(tb->nhi->dev, ret, "failed to add host router\n");
 	}
 
@@ -4595,6 +4641,7 @@ static int tb_start(struct tb *tb, bool reset)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_USB4_APPLE_SOC)
 /*
  * Whether a DP tunnel from an Apple host router's DP IN adapter (an external
  * display through a dock) is up. Takes the domain lock.
@@ -4615,6 +4662,7 @@ bool tb_has_apple_host_dp_tunnel(struct tb *tb)
 	return found;
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_has_apple_host_dp_tunnel, "thunderbolt_apple");
+#endif
 
 static int tb_suspend_noirq(struct tb *tb)
 {
@@ -4635,7 +4683,7 @@ static int tb_suspend_noirq(struct tb *tb)
 	return 0;
 }
 
-static void tb_restore_children(struct tb_switch *sw)
+void tb_restore_children(struct tb_switch *sw)
 {
 	struct tb_port *port;
 
@@ -4689,11 +4737,113 @@ static void tb_free_unplugged_xdomains(struct tb_switch *sw)
 	}
 }
 
-static void tb_resume_cleanup(struct tb *tb)
+static void tb_retire_invalid_tunnels_sw(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *tunnel, *n;
+	int i;
+
+	list_for_each_entry_safe(tunnel, n, &tcm->tunnel_list, list) {
+		if (!tb_tunnel_is_invalid(tunnel))
+			continue;
+
+		if (tb_tunnel_is_dp(tunnel)) {
+			tb_dp_tunnel_cancel_dprx(tunnel);
+			tb_dp_tunnel_notify(tunnel, false);
+			tb_dp_tunnel_deactivate_host(tunnel);
+			tb_detach_bandwidth_group(tunnel->src_port);
+			pm_runtime_mark_last_busy(&tunnel->dst_port->sw->dev);
+			pm_runtime_put_autosuspend(&tunnel->dst_port->sw->dev);
+			pm_runtime_mark_last_busy(&tunnel->src_port->sw->dev);
+			pm_runtime_put_autosuspend(&tunnel->src_port->sw->dev);
+		} else if (tb_tunnel_is_usb3(tunnel)) {
+			tb_usb3_tunnel_deactivate_host(tunnel);
+		} else if (tb_tunnel_is_pci(tunnel)) {
+			tb_pci_tunnel_deactivate_host(tunnel);
+		}
+
+		for (i = 0; i < tunnel->npaths; i++) {
+			if (tunnel->paths[i])
+				tunnel->paths[i]->activated = false;
+		}
+		tb_tunnel_set_active(tunnel, false);
+		list_del(&tunnel->list);
+		tb_tunnel_put(tunnel);
+	}
+}
+
+static void tb_free_unplugged_children_sw(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	tb_switch_for_each_port(sw, port) {
+		if (!tb_port_has_remote(port))
+			continue;
+
+		if (port->remote->sw->is_unplugged) {
+			tb_retimer_remove_all(port);
+			tb_remove_dp_resources(port->remote->sw);
+			tb_switch_remove(port->remote->sw);
+			port->remote = NULL;
+			if (port->dual_link_port)
+				port->dual_link_port->remote = NULL;
+		} else {
+			tb_free_unplugged_children_sw(port->remote->sw);
+		}
+	}
+}
+
+static void tb_free_unplugged_xdomains_sw(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	tb_switch_for_each_port(sw, port) {
+		if (tb_is_upstream_port(port))
+			continue;
+		if (port->xdomain && port->xdomain->is_unplugged) {
+			tb_retimer_remove_all(port);
+			tb_xdomain_remove(port->xdomain);
+			port->xdomain = NULL;
+		} else if (port->remote) {
+			tb_free_unplugged_xdomains_sw(port->remote->sw);
+		}
+	}
+}
+
+static void tb_free_offline_retimers(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	if (!sw)
+		return;
+
+	tb_switch_for_each_port(sw, port) {
+		if (port->usb4)
+			usb4_port_device_remove_retimers(port->usb4);
+		if (tb_port_has_remote(port))
+			tb_free_offline_retimers(port->remote->sw);
+	}
+}
+
+/*
+ * After a failed CIO wake, the host router is unresponsive and queued for a
+ * full port restart. Retire tunnels and downstream routers in software only
+ * so dpm_complete() issues no config-space I/O against the dead router.
+ */
+static void tb_cio_abort_cleanup(struct tb *tb)
+{
+	tb_retire_invalid_tunnels_sw(tb);
+	tb_free_unplugged_children_sw(tb->root_switch);
+	tb_free_unplugged_xdomains_sw(tb->root_switch);
+	tb_free_offline_retimers(tb->root_switch);
+}
+
+void tb_resume_cleanup(struct tb *tb)
 {
 	tb_free_invalid_tunnels(tb);
 	tb_free_unplugged_children(tb->root_switch);
 	tb_free_unplugged_xdomains(tb->root_switch);
+	tb_free_offline_retimers(tb->root_switch);
 }
 
 static int tb_resume_noirq(struct tb *tb)
@@ -4702,6 +4852,9 @@ static int tb_resume_noirq(struct tb *tb)
 	struct tb_tunnel *tunnel, *n;
 	unsigned int usb3_delay = 0;
 	LIST_HEAD(tunnels);
+
+	if (tcm->cio_wake_aborted)
+		return 0;
 
 	tb_dbg(tb, "resuming...\n");
 
@@ -4768,8 +4921,6 @@ out:
 	return 0;
 }
 
-#include "tb-cio-sleep.c"
-
 static int tb_freeze_noirq(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
@@ -4781,6 +4932,9 @@ static int tb_freeze_noirq(struct tb *tb)
 static int tb_thaw_noirq(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
+
+	if (tcm->cio_wake_aborted)
+		return 0;
 
 	tcm->hotplug_active = true;
 	if (tcm->dp_tunnel_pending)
@@ -4800,7 +4954,7 @@ static bool tb_dp_resource_listed(struct tb *tb, struct tb_port *port)
 	return false;
 }
 
-static void tb_restore_dp_resources(struct tb_switch *sw)
+void tb_restore_dp_resources(struct tb_switch *sw)
 {
 	struct tb_cm *tcm = tb_priv(sw->tb);
 	struct tb_port *port;
@@ -4828,14 +4982,19 @@ static void tb_restore_dp_resources(struct tb_switch *sw)
 static void tb_complete(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
-	bool rescan = false;
+	bool rescan = false, aborted = false;
 
 	scoped_guard(mutex, &tb->lock) {
+		aborted = tcm->cio_wake_aborted;
 		if (tcm->resume_cleanup_pending) {
-			tb_resume_cleanup(tb);
+			if (aborted) {
+				tb_cio_abort_cleanup(tb);
+			} else {
+				tb_resume_cleanup(tb);
+				tcm->hotplug_active = true;
+				rescan = true;
+			}
 			tcm->resume_cleanup_pending = false;
-			tcm->hotplug_active = true;
-			rescan = true;
 		}
 	}
 
@@ -4845,9 +5004,14 @@ static void tb_complete(struct tb *tb)
 	 * need to run another rescan.
 	 */
 	if (tb_domain_unregister_unplugged_xdomains(tb) || rescan) {
-		scoped_guard(mutex, &tb->lock)
-			tb_scan_switch(tb->root_switch);
+		if (!aborted) {
+			scoped_guard(mutex, &tb->lock)
+				tb_scan_switch(tb->root_switch);
+		}
 	}
+
+	if (aborted)
+		return;
 
 	/*
 	 * Routers kept awake through system sleep send no plug events for
@@ -4897,6 +5061,7 @@ static void tb_remove_work(struct work_struct *work)
 	if (tb->root_switch && !tcm->stopping) {
 		tb_free_unplugged_children(tb->root_switch);
 		tb_free_unplugged_xdomains(tb->root_switch);
+		tb_free_offline_retimers(tb->root_switch);
 	}
 	mutex_unlock(&tb->lock);
 }
@@ -4921,18 +5086,19 @@ static int tb_runtime_resume(struct tb *tb)
 	if (tcm->dp_tunnel_pending)
 		tb_queue_dp_tunnels(tb);
 	tb_dp_relink_replay(tb);
-	mutex_unlock(&tb->lock);
-
 	/*
-	 * Schedule cleanup of any unplugged devices. Run this in a
-	 * separate thread to avoid possible deadlock if the device
+	 * Schedule cleanup of any unplugged devices while holding tb->lock
+	 * and !tcm->stopping so tb_stop()/tb_deinit() cannot miss it. Run
+	 * this in a separate thread to avoid possible deadlock if the device
 	 * removal runtime resumes the unplugged device.
 	 */
 	queue_delayed_work(tb->wq, &tcm->remove_work, msecs_to_jiffies(50));
+	mutex_unlock(&tb->lock);
+
 	return 0;
 }
 
-static const struct tb_cm_ops tb_cm_ops = {
+const struct tb_cm_ops tb_cm_ops = {
 	.start = tb_start,
 	.stop = tb_stop,
 	.deinit = tb_deinit,
@@ -4949,81 +5115,6 @@ static const struct tb_cm_ops tb_cm_ops = {
 	.approve_xdomain_paths = tb_approve_xdomain_paths,
 	.disconnect_xdomain_paths = tb_disconnect_xdomain_paths,
 };
-
-/*
- * During suspend the Thunderbolt controller is reset and all PCIe
- * tunnels are lost. The NHI driver will try to reestablish all tunnels
- * during resume. This adds device links between the tunneled PCIe
- * downstream ports and the NHI so that the device core will make sure
- * NHI is resumed first before the rest.
- */
-static bool tb_apple_add_links(struct tb_nhi *nhi)
-{
-	struct pci_dev *nhi_pdev = to_pci_dev(nhi->dev);
-	struct pci_dev *upstream, *pdev;
-	bool ret;
-
-	if (!x86_apple_machine)
-		return false;
-
-	switch (nhi_pdev->device) {
-	case PCI_DEVICE_ID_INTEL_LIGHT_RIDGE:
-	case PCI_DEVICE_ID_INTEL_CACTUS_RIDGE_4C:
-	case PCI_DEVICE_ID_INTEL_FALCON_RIDGE_2C_NHI:
-	case PCI_DEVICE_ID_INTEL_FALCON_RIDGE_4C_NHI:
-		break;
-	default:
-		return false;
-	}
-
-	upstream = pci_upstream_bridge(nhi_pdev);
-	while (upstream) {
-		if (!pci_is_pcie(upstream))
-			return false;
-		if (pci_pcie_type(upstream) == PCI_EXP_TYPE_UPSTREAM)
-			break;
-		upstream = pci_upstream_bridge(upstream);
-	}
-
-	if (!upstream)
-		return false;
-
-	/*
-	 * For each hotplug downstream port, create add device link
-	 * back to NHI so that PCIe tunnels can be re-established after
-	 * sleep.
-	 */
-	ret = false;
-	for_each_pci_bridge(pdev, upstream->subordinate) {
-		const struct device_link *link;
-
-		if (!pci_is_pcie(pdev))
-			continue;
-		if (pci_pcie_type(pdev) != PCI_EXP_TYPE_DOWNSTREAM ||
-		    !pdev->is_pciehp)
-			continue;
-
-		link = device_link_add(&pdev->dev, nhi->dev,
-				       DL_FLAG_AUTOREMOVE_SUPPLIER |
-				       DL_FLAG_PM_RUNTIME);
-		if (link) {
-			dev_dbg(nhi->dev, "created link from %s\n",
-				dev_name(&pdev->dev));
-			ret = true;
-		} else {
-			dev_warn(nhi->dev, "device link creation from %s failed\n",
-				 dev_name(&pdev->dev));
-		}
-	}
-
-	return ret;
-}
-
-/* Hosts without ACPI tables may order their tunneled native ports themselves. */
-static bool tb_nhi_add_links(struct tb_nhi *nhi)
-{
-	return nhi->ops && nhi->ops->add_links && nhi->ops->add_links(nhi);
-}
 
 static void tb_cm_init(struct tb_cm *tcm)
 {
@@ -5056,15 +5147,6 @@ struct tb *tb_probe(struct tb_nhi *nhi)
 	tb_cm_init(tb_priv(tb));
 
 	tb_dbg(tb, "using software connection manager\n");
-
-	/*
-	 * Device links are needed to make sure we establish tunnels
-	 * before the PCIe/USB stack is resumed so complain here if we
-	 * found them missing.
-	 */
-	if (!tb_nhi_add_links(nhi) && !tb_apple_add_links(nhi) &&
-	    !tb_acpi_add_links(nhi))
-		tb_warn(tb, "device links to tunneled native ports are missing!\n");
 
 	return tb;
 }
@@ -5163,6 +5245,12 @@ void tb_test_cm_stop(struct tb *tb)
 		tb_domain_put(tb);
 }
 
+/* Handle the plug of the DP adapter @port as its plug event's work does. */
+void tb_test_cm_dp_plug(struct tb *tb, struct tb_port *port)
+{
+	tb_dp_resource_available(tb, port);
+}
+
 /* Handle a DP bandwidth notification from @port of the router at @route, with no retry. */
 void tb_test_cm_dp_bandwidth_request(struct tb *tb, u64 route, u8 port)
 {
@@ -5174,11 +5262,767 @@ void tb_test_cm_dp_bandwidth_request(struct tb *tb, u64 route, u8 port)
 		return;
 
 	tcm->hotplug_active = true;
-	ev->tb = tb;
+	ev->tb = tb_domain_get(tb);
 	ev->route = route;
 	ev->port = port;
 	ev->retry = TB_BW_ALLOC_RETRIES;
 	INIT_DELAYED_WORK(&ev->work, tb_handle_dp_bandwidth_request);
 	tb_handle_dp_bandwidth_request(&ev->work.work);
 }
+
+#include <kunit/test.h>
+
+struct tb_cm_bw_test_ctx {
+	int alloc_up;
+	int alloc_down;
+	int max_up;
+	int max_down;
+	int avail_up;
+	int avail_down;
+	int asym_ret;
+	int alloc_ret;
+	int usb3_rel_ret;
+	unsigned int asym_calls;
+	int asym_req_up;
+	int asym_req_down;
+	unsigned int sym_calls;
+	unsigned int usb3_rel_calls;
+	unsigned int usb3_reclaim_calls;
+	unsigned int alloc_calls;
+};
+
+static void tb_cm_test_dev_release(struct device *dev)
+{
+}
+
+static struct tb *tb_cm_test_alloc_tb(struct kunit *test, struct tb_nhi *nhi)
+{
+	struct tb *tb;
+
+	tb = kunit_kzalloc(test, sizeof(*tb) + sizeof(struct tb_cm), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	tb->nhi = nhi;
+	device_initialize(&tb->dev);
+	tb->dev.release = tb_cm_test_dev_release;
+	mutex_init(&tb->lock);
+	tb->wq = alloc_ordered_workqueue("tb-cm-kunit", 0);
+	KUNIT_ASSERT_NOT_NULL(test, tb->wq);
+	tb_cm_init(tb_priv(tb));
+	return tb;
+}
+
+static void tb_cm_test_destroy_tb(struct tb *tb)
+{
+	tb_deinit(tb);
+	destroy_workqueue(tb->wq);
+}
+
+static int tb_cm_test_cfg_read(struct tb_ctl *ctl, void *buffer, u64 route,
+			       u32 port, enum tb_cfg_space space, u32 offset,
+			       u32 length)
+{
+	memset(buffer, 0, length * sizeof(u32));
+	return 0;
+}
+
+static int tb_cm_test_avail_bw(struct tb *tb, struct tb_port *src_port,
+			       struct tb_port *dst_port, int *available_up,
+			       int *available_down, bool include_asym)
+{
+	struct tb_cm_bw_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	*available_up = ctx->avail_up;
+	*available_down = ctx->avail_down;
+	return 0;
+}
+
+static int tb_cm_test_usb3_rel(struct tb *tb, struct tb_port *src_port,
+			       struct tb_port *dst_port)
+{
+	struct tb_cm_bw_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	ctx->usb3_rel_calls++;
+	return ctx->usb3_rel_ret;
+}
+
+static void tb_cm_test_usb3_reclaim(struct tb *tb, struct tb_port *src_port,
+				    struct tb_port *dst_port)
+{
+	struct tb_cm_bw_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	ctx->usb3_reclaim_calls++;
+}
+
+static int tb_cm_test_asym(struct tb *tb, struct tb_port *src_port,
+			   struct tb_port *dst_port, int requested_up,
+			   int requested_down)
+{
+	struct tb_cm_bw_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	ctx->asym_calls++;
+	ctx->asym_req_up = requested_up;
+	ctx->asym_req_down = requested_down;
+	return ctx->asym_ret;
+}
+
+static int tb_cm_test_sym(struct tb *tb, struct tb_port *src_port,
+			  struct tb_port *dst_port, bool keep_asym)
+{
+	struct tb_cm_bw_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	ctx->sym_calls++;
+	return 0;
+}
+
+static int tb_cm_test_tunnel_allocated_bw(struct tb_tunnel *tunnel,
+					  int *allocated_up,
+					  int *allocated_down)
+{
+	struct tb_cm_bw_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	*allocated_up = ctx->alloc_up;
+	*allocated_down = ctx->alloc_down;
+	return 0;
+}
+
+static int tb_cm_test_tunnel_max_bw(struct tb_tunnel *tunnel,
+				    int *max_up, int *max_down)
+{
+	struct tb_cm_bw_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	*max_up = ctx->max_up;
+	*max_down = ctx->max_down;
+	return 0;
+}
+
+static int tb_cm_test_tunnel_alloc_bw(struct tb_tunnel *tunnel,
+				      int *alloc_up, int *alloc_down)
+{
+	struct tb_cm_bw_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	ctx->alloc_calls++;
+	if (ctx->alloc_ret)
+		return ctx->alloc_ret;
+	tunnel->bw_mode = true;
+	return 0;
+}
+
+static void tb_cm_test_stop_cleans_tunnels_groups_and_dp_resources(struct kunit *test)
+{
+	struct tb_nhi nhi = {};
+	struct tb *tb = tb_cm_test_alloc_tb(test, &nhi);
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_switch *sw = kunit_kzalloc(test, sizeof(*sw), GFP_KERNEL);
+	struct tb_port *in = kunit_kzalloc(test, sizeof(*in), GFP_KERNEL);
+	struct tb_port *dp_res = kunit_kzalloc(test, sizeof(*dp_res), GFP_KERNEL);
+	struct tb_path *path = kunit_kzalloc(test, sizeof(*path), GFP_KERNEL);
+	struct tb_tunnel *tunnel = kunit_kzalloc(test, struct_size(tunnel, paths, 1),
+						 GFP_KERNEL);
+	struct tb_bandwidth_group *group = &tcm->groups[0];
+
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	KUNIT_ASSERT_NOT_NULL(test, dp_res);
+	KUNIT_ASSERT_NOT_NULL(test, path);
+	KUNIT_ASSERT_NOT_NULL(test, tunnel);
+
+	sw->tb = tb;
+	in->sw = sw;
+	in->port = 5;
+	dp_res->sw = sw;
+	dp_res->port = 6;
+	INIT_LIST_HEAD(&dp_res->list);
+	list_add_tail(&dp_res->list, &tcm->dp_resources);
+
+	path->activated = true;
+	tunnel->tb = tb;
+	tunnel->type = TB_TUNNEL_DP;
+	tunnel->state = TB_TUNNEL_ACTIVE;
+	tunnel->src_port = in;
+	tunnel->dst_port = dp_res;
+	tunnel->npaths = 1;
+	tunnel->paths[0] = path;
+	INIT_LIST_HEAD(&tunnel->list);
+	kref_init(&tunnel->kref);
+	kref_get(&tunnel->kref);
+	list_add_tail(&tunnel->list, &tcm->tunnel_list);
+
+	tb_bandwidth_group_attach_port(group, in);
+	group->reserved = 4000;
+	mod_delayed_work(system_percpu_wq, &group->release_work,
+			 msecs_to_jiffies(TB_RELEASE_BW_TIMEOUT));
+
+	mutex_lock(&tb->lock);
+	tb_stop(tb);
+	mutex_unlock(&tb->lock);
+
+	KUNIT_EXPECT_TRUE(test, tcm->stopping);
+	KUNIT_EXPECT_FALSE(test, tcm->hotplug_active);
+	KUNIT_EXPECT_TRUE(test, list_empty(&tcm->tunnel_list));
+	KUNIT_EXPECT_TRUE(test, list_empty(&tcm->dp_resources));
+	KUNIT_EXPECT_NULL(test, in->group);
+	KUNIT_EXPECT_TRUE(test, list_empty(&group->ports));
+	KUNIT_EXPECT_EQ(test, group->reserved, 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&group->release_work));
+	KUNIT_EXPECT_EQ(test, kref_read(&tunnel->kref), 1U);
+
+	/* release_work running while stopping / !root_switch must bail out safely. */
+	group->reserved = 1234;
+	tb_bandwidth_group_release_work(&group->release_work.work);
+	KUNIT_EXPECT_EQ(test, group->reserved, 1234);
+
+	tb_cm_test_destroy_tb(tb);
+}
+
+static void tb_cm_test_disconnect_xdomain_guards_null_root(struct kunit *test)
+{
+	struct tb_nhi nhi = {};
+	struct tb *tb = tb_cm_test_alloc_tb(test, &nhi);
+	struct tb_xdomain *xd = kunit_kzalloc(test, sizeof(*xd), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, xd);
+	tb->root_switch = NULL;
+	xd->is_unplugged = false;
+	KUNIT_EXPECT_EQ(test, tb_disconnect_xdomain_paths(tb, xd, 1, 1, 2, 2), 0);
+
+	xd->is_unplugged = true;
+	KUNIT_EXPECT_EQ(test, tb_disconnect_xdomain_paths(tb, xd, 1, 1, 2, 2), 0);
+
+	tb_cm_test_destroy_tb(tb);
+}
+
+static void tb_cm_test_dp_bandwidth_retry_refcounts_domain(struct kunit *test)
+{
+	struct tb_nhi nhi = {};
+	struct tb *tb = tb_cm_test_alloc_tb(test, &nhi);
+	struct tb_cm *tcm = tb_priv(tb);
+	unsigned int base_refs;
+
+	tcm->hotplug_active = false;
+	tcm->stopping = true;
+	base_refs = kref_read(&tb->dev.kobj.kref);
+
+	/* Immediate queue on tb->wq acquires and releases a domain reference. */
+	tb_queue_dp_bandwidth_request(tb, 0, 5, 0, 0);
+	flush_workqueue(tb->wq);
+	KUNIT_EXPECT_EQ(test, kref_read(&tb->dev.kobj.kref), base_refs);
+
+	/* Delayed retry on system_percpu_wq acquires and releases a domain reference. */
+	tb_queue_dp_bandwidth_request(tb, 0, 5, 1, msecs_to_jiffies(5));
+	KUNIT_EXPECT_GE(test, kref_read(&tb->dev.kobj.kref), base_refs);
+	for (int i = 0; i < 25 && kref_read(&tb->dev.kobj.kref) != base_refs; i++)
+		msleep(20);
+	KUNIT_EXPECT_EQ(test, kref_read(&tb->dev.kobj.kref), base_refs);
+
+	tb_cm_test_destroy_tb(tb);
+}
+
+static void tb_cm_test_alloc_dp_bandwidth_accounting_and_reclaim(struct kunit *test)
+{
+	struct tb_cm_bw_test_ctx *ctx;
+	struct tb_nhi nhi = {};
+	struct tb *tb = tb_cm_test_alloc_tb(test, &nhi);
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_switch *src_sw = kunit_kzalloc(test, sizeof(*src_sw), GFP_KERNEL);
+	struct tb_switch *dst_sw = kunit_kzalloc(test, sizeof(*dst_sw), GFP_KERNEL);
+	struct tb_port *in = kunit_kzalloc(test, sizeof(*in), GFP_KERNEL);
+	struct tb_port *out = kunit_kzalloc(test, sizeof(*out), GFP_KERNEL);
+	struct tb_path *path = kunit_kzalloc(test, sizeof(*path), GFP_KERNEL);
+	struct tb_tunnel *tunnel = kunit_kzalloc(test, struct_size(tunnel, paths, 1),
+						 GFP_KERNEL);
+	struct tb_bandwidth_group *group = &tcm->groups[0];
+	int req_up, req_down, ret;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, src_sw);
+	KUNIT_ASSERT_NOT_NULL(test, dst_sw);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_ASSERT_NOT_NULL(test, path);
+	KUNIT_ASSERT_NOT_NULL(test, tunnel);
+
+	test->priv = ctx;
+	kunit_activate_static_stub(test, tb_cfg_read, tb_cm_test_cfg_read);
+	kunit_activate_static_stub(test, tb_available_bandwidth, tb_cm_test_avail_bw);
+	kunit_activate_static_stub(test, tb_release_unused_usb3_bandwidth,
+				   tb_cm_test_usb3_rel);
+	kunit_activate_static_stub(test, tb_reclaim_usb3_bandwidth,
+				   tb_cm_test_usb3_reclaim);
+	kunit_activate_static_stub(test, tb_configure_asym, tb_cm_test_asym);
+	kunit_activate_static_stub(test, tb_configure_sym, tb_cm_test_sym);
+
+	src_sw->tb = tb;
+	src_sw->config.route_lo = 0;
+	src_sw->config.thunderbolt_version = FIELD_PREP(USB4_VERSION_MAJOR_MASK, 1);
+	dst_sw->tb = tb;
+	dst_sw->config.route_lo = 1;
+	dst_sw->config.depth = 1;
+	dst_sw->config.thunderbolt_version = FIELD_PREP(USB4_VERSION_MAJOR_MASK, 1);
+
+	in->sw = src_sw;
+	in->port = 5;
+	in->config.type = TB_TYPE_DP_HDMI_IN;
+	in->cap_adap = 0x10;
+	out->sw = dst_sw;
+	out->port = 13;
+	out->config.type = TB_TYPE_DP_HDMI_OUT;
+
+	path->activated = true;
+	tunnel->tb = tb;
+	tunnel->type = TB_TUNNEL_DP;
+	tunnel->state = TB_TUNNEL_ACTIVE;
+	tunnel->src_port = in;
+	tunnel->dst_port = out;
+	tunnel->npaths = 1;
+	tunnel->paths[0] = path;
+	tunnel->allocated_bandwidth = tb_cm_test_tunnel_allocated_bw;
+	tunnel->maximum_bandwidth = tb_cm_test_tunnel_max_bw;
+	tunnel->alloc_bandwidth = tb_cm_test_tunnel_alloc_bw;
+
+	ctx->max_up = 0;
+	ctx->max_down = 17280;
+	ctx->alloc_up = 0;
+	ctx->alloc_down = 10000;
+
+	/* 1. NULL in->group must fail cleanly without dereference. */
+	req_up = -1;
+	req_down = 8000;
+	ret = tb_alloc_dp_bandwidth(tunnel, &req_up, &req_down);
+	KUNIT_EXPECT_EQ(test, ret, -ENOBUFS);
+
+	tb_bandwidth_group_attach_port(group, in);
+
+	/* 2. Shrink failure must NOT mutate group->reserved or arm release_work. */
+	tunnel->bw_mode = true;
+	group->reserved = 500;
+	ctx->alloc_ret = -EIO;
+	req_up = -1;
+	req_down = 6000;
+	ret = tb_alloc_dp_bandwidth(tunnel, &req_up, &req_down);
+	KUNIT_EXPECT_EQ(test, ret, -EIO);
+	KUNIT_EXPECT_EQ(test, group->reserved, 500);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&group->release_work));
+
+	/* 3. Shrink success reserves released delta and arms release_work. */
+	ctx->alloc_ret = 0;
+	req_up = -1;
+	req_down = 6000;
+	ret = tb_alloc_dp_bandwidth(tunnel, &req_up, &req_down);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, group->reserved, 4500);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&group->release_work));
+	cancel_delayed_work_sync(&group->release_work);
+
+	/* 4. Growth asym failure must reclaim USB3 BW and receive corrected args (0, 17280). */
+	ctx->alloc_down = 10000;
+	ctx->avail_up = 0;
+	ctx->avail_down = 15000;
+	group->reserved = 2280;
+	ctx->asym_ret = -ENOBUFS;
+	ctx->alloc_ret = 0;
+	ctx->usb3_rel_calls = 0;
+	ctx->usb3_reclaim_calls = 0;
+	ctx->asym_calls = 0;
+	req_up = -1;
+	req_down = 17500; /* rounded up from 17280 at 250 Mb/s granularity */
+	ret = tb_alloc_dp_bandwidth(tunnel, &req_up, &req_down);
+	KUNIT_EXPECT_EQ(test, ret, -ENOBUFS);
+	KUNIT_EXPECT_EQ(test, ctx->usb3_rel_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->usb3_reclaim_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->asym_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->asym_req_up, 0);
+	KUNIT_EXPECT_EQ(test, ctx->asym_req_down, 17280);
+	KUNIT_EXPECT_EQ(test, group->reserved, 2280);
+
+	/* 5. Growth alloc failure must reclaim USB3 BW and NOT decrement group->reserved. */
+	ctx->asym_ret = 0;
+	ctx->alloc_ret = -EIO;
+	ctx->usb3_reclaim_calls = 0;
+	req_up = -1;
+	req_down = 17500;
+	ret = tb_alloc_dp_bandwidth(tunnel, &req_up, &req_down);
+	KUNIT_EXPECT_EQ(test, ret, -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->usb3_reclaim_calls, 1U);
+	KUNIT_EXPECT_EQ(test, group->reserved, 2280);
+
+	/* 6. Growth success at rounded 17500 (corrected 17280) must not underflow reserved. */
+	ctx->alloc_ret = 0;
+	ctx->usb3_reclaim_calls = 0;
+	req_up = -1;
+	req_down = 17500;
+	ret = tb_alloc_dp_bandwidth(tunnel, &req_up, &req_down);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, ctx->usb3_reclaim_calls, 1U);
+	KUNIT_EXPECT_EQ(test, group->reserved, 0);
+
+	tb_cm_test_destroy_tb(tb);
+}
+
+static void tb_cm_test_deinit_cancels_remove_work_and_resume_checks_stopping(struct kunit *test)
+{
+	struct tb_nhi nhi = {};
+	struct tb *tb = tb_cm_test_alloc_tb(test, &nhi);
+	struct tb_cm *tcm = tb_priv(tb);
+
+	/* Stopping domain refuses runtime_resume and does NOT queue remove_work. */
+	tcm->stopping = true;
+	KUNIT_EXPECT_EQ(test, tb_runtime_resume(tb), -ESHUTDOWN);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&tcm->remove_work));
+
+	/* Pending remove_work is synchronously cancelled by tb_deinit(). */
+	queue_delayed_work(tb->wq, &tcm->remove_work, msecs_to_jiffies(10000));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&tcm->remove_work));
+	tb_deinit(tb);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&tcm->remove_work));
+
+	destroy_workqueue(tb->wq);
+}
+
+struct tb_cm_sym_bw_ctx {
+	struct tb_tunnel *tunnel_a;
+	struct tb_tunnel *tunnel_b;
+	struct tb_tunnel *tunnel_invalid;
+	struct tb_tunnel *tunnel_offpath;
+	unsigned int calls_a;
+	unsigned int calls_b;
+	unsigned int calls_invalid;
+	unsigned int calls_offpath;
+};
+
+static int tb_cm_test_sym_consumed_bw(struct tb_tunnel *tunnel,
+				      int *consumed_up, int *consumed_down)
+{
+	struct tb_cm_sym_bw_ctx *ctx = kunit_get_current_test()->priv;
+
+	*consumed_up = 0;
+	if (tunnel == ctx->tunnel_a) {
+		ctx->calls_a++;
+		*consumed_down = 25000;
+	} else if (tunnel == ctx->tunnel_b) {
+		ctx->calls_b++;
+		*consumed_down = 25000;
+	} else if (tunnel == ctx->tunnel_invalid) {
+		ctx->calls_invalid++;
+		*consumed_down = 30000;
+	} else if (tunnel == ctx->tunnel_offpath) {
+		ctx->calls_offpath++;
+		*consumed_down = 30000;
+	} else {
+		*consumed_down = 0;
+	}
+
+	return 0;
+}
+
+static void tb_cm_test_sym_reset_calls(struct tb_cm_sym_bw_ctx *ctx)
+{
+	ctx->calls_a = 0;
+	ctx->calls_b = 0;
+	ctx->calls_invalid = 0;
+	ctx->calls_offpath = 0;
+}
+
+static struct tb_tunnel *tb_cm_test_alloc_dp_tunnel(struct kunit *test,
+						    struct tb *tb,
+						    struct tb_port *src,
+						    struct tb_port *dst,
+						    struct tb_port *hop_in,
+						    struct tb_port *hop_out)
+{
+	struct tb_path *path = kunit_kzalloc(test, struct_size(path, hops, 1),
+					     GFP_KERNEL);
+	struct tb_tunnel *tunnel = kunit_kzalloc(test, struct_size(tunnel, paths, 1),
+						 GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, path);
+	KUNIT_ASSERT_NOT_NULL(test, tunnel);
+
+	path->activated = true;
+	path->path_length = 1;
+	path->hops[0].in_port = hop_in;
+	path->hops[0].out_port = hop_out;
+
+	tunnel->tb = tb;
+	tunnel->type = TB_TUNNEL_DP;
+	tunnel->state = TB_TUNNEL_ACTIVE;
+	tunnel->src_port = src;
+	tunnel->dst_port = dst;
+	tunnel->npaths = 1;
+	tunnel->paths[0] = path;
+	tunnel->consumed_bandwidth = tb_cm_test_sym_consumed_bw;
+	INIT_LIST_HEAD(&tunnel->list);
+
+	return tunnel;
+}
+
+static void tb_cm_test_configure_sym_consumed_bandwidth(struct kunit *test)
+{
+	struct tb_cm_sym_bw_ctx *ctx;
+	struct tb_nhi nhi = {};
+	struct tb *tb = tb_cm_test_alloc_tb(test, &nhi);
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_switch *host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+	struct tb_switch *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	struct tb_switch *gone_sw = kunit_kzalloc(test, sizeof(*gone_sw), GFP_KERNEL);
+	struct tb_switch *other_sw = kunit_kzalloc(test, sizeof(*other_sw), GFP_KERNEL);
+	struct tb_port *host_ports = kunit_kcalloc(test, 7, sizeof(*host_ports), GFP_KERNEL);
+	struct tb_port *dev_ports = kunit_kcalloc(test, 15, sizeof(*dev_ports), GFP_KERNEL);
+	struct tb_port *gone_port = kunit_kzalloc(test, sizeof(*gone_port), GFP_KERNEL);
+	struct tb_port *other_port = kunit_kzalloc(test, sizeof(*other_port), GFP_KERNEL);
+	struct tb_port *in_a, *in_b, *out_a, *out_b, *up;
+	int up_bw, down_bw;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, gone_sw);
+	KUNIT_ASSERT_NOT_NULL(test, other_sw);
+	KUNIT_ASSERT_NOT_NULL(test, host_ports);
+	KUNIT_ASSERT_NOT_NULL(test, dev_ports);
+	KUNIT_ASSERT_NOT_NULL(test, gone_port);
+	KUNIT_ASSERT_NOT_NULL(test, other_port);
+
+	test->priv = ctx;
+
+	host->tb = tb;
+	host->ports = host_ports;
+	host->config.depth = 0;
+	host->config.max_port_number = 6;
+	host->config.upstream_port_number = 0;
+
+	dev->tb = tb;
+	dev->ports = dev_ports;
+	dev->config.route_lo = 1;
+	dev->config.depth = 1;
+	dev->config.max_port_number = 14;
+	dev->config.upstream_port_number = 1;
+
+	gone_sw->tb = tb;
+	gone_sw->is_unplugged = true;
+	other_sw->tb = tb;
+
+	host_ports[1].sw = host;
+	host_ports[1].port = 1;
+	host_ports[1].config.type = TB_TYPE_PORT;
+	host_ports[1].remote = &dev_ports[1];
+
+	dev_ports[1].sw = dev;
+	dev_ports[1].port = 1;
+	dev_ports[1].config.type = TB_TYPE_PORT;
+	dev_ports[1].remote = &host_ports[1];
+	up = &dev_ports[1];
+
+	in_a = &host_ports[5];
+	in_a->sw = host;
+	in_a->port = 5;
+	in_a->config.type = TB_TYPE_DP_HDMI_IN;
+
+	in_b = &host_ports[6];
+	in_b->sw = host;
+	in_b->port = 6;
+	in_b->config.type = TB_TYPE_DP_HDMI_IN;
+
+	out_a = &dev_ports[13];
+	out_a->sw = dev;
+	out_a->port = 13;
+	out_a->config.type = TB_TYPE_DP_HDMI_OUT;
+
+	out_b = &dev_ports[14];
+	out_b->sw = dev;
+	out_b->port = 14;
+	out_b->config.type = TB_TYPE_DP_HDMI_OUT;
+
+	gone_port->sw = gone_sw;
+	gone_port->port = 13;
+	gone_port->config.type = TB_TYPE_DP_HDMI_OUT;
+
+	other_port->sw = other_sw;
+	other_port->port = 1;
+	other_port->config.type = TB_TYPE_PORT;
+
+	ctx->tunnel_a = tb_cm_test_alloc_dp_tunnel(test, tb, in_a, out_a, up, out_a);
+	ctx->tunnel_b = tb_cm_test_alloc_dp_tunnel(test, tb, in_b, out_b, up, out_b);
+	ctx->tunnel_invalid = tb_cm_test_alloc_dp_tunnel(test, tb, in_a, gone_port,
+							 up, gone_port);
+	ctx->tunnel_offpath = tb_cm_test_alloc_dp_tunnel(test, tb, in_a, out_b,
+							 other_port, out_b);
+
+	/*
+	 * Insert invalid and off-path tunnels ahead of tunnel_a so
+	 * tb_configure_sym() also exercises filtering them out first.
+	 */
+	list_add_tail(&ctx->tunnel_invalid->list, &tcm->tunnel_list);
+	list_add_tail(&ctx->tunnel_offpath->list, &tcm->tunnel_list);
+	list_add_tail(&ctx->tunnel_a->list, &tcm->tunnel_list);
+	list_add_tail(&ctx->tunnel_b->list, &tcm->tunnel_list);
+
+	/* 1. Public wrapper skips the tunnel between src_port and dst_port. */
+	KUNIT_EXPECT_EQ(test, tb_consumed_dp_bandwidth(tb, in_a, out_a, up,
+						       &up_bw, &down_bw), 0);
+	KUNIT_EXPECT_EQ(test, up_bw, 0);
+	KUNIT_EXPECT_EQ(test, down_bw, 25000);
+	KUNIT_EXPECT_EQ(test, ctx->calls_a, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->calls_b, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->calls_invalid, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->calls_offpath, 0U);
+
+	/* 2. skip_self = false includes tunnel_a, ignores invalid and off-path. */
+	tb_cm_test_sym_reset_calls(ctx);
+	KUNIT_EXPECT_EQ(test, __tb_consumed_dp_bandwidth(tb, in_a, out_a, up,
+							 &up_bw, &down_bw, false), 0);
+	KUNIT_EXPECT_EQ(test, up_bw, 0);
+	KUNIT_EXPECT_EQ(test, down_bw, 50000);
+	KUNIT_EXPECT_EQ(test, ctx->calls_a, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->calls_b, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->calls_invalid, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->calls_offpath, 0U);
+
+	/* 3. Symmetric link skips bandwidth queries completely. */
+	tb_cm_test_sym_reset_calls(ctx);
+	dev->link_width = TB_LINK_WIDTH_DUAL;
+	dev->is_unplugged = false;
+	KUNIT_EXPECT_EQ(test, tb_configure_sym(tb, in_a, out_a, true), 0);
+	KUNIT_EXPECT_EQ(test, ctx->calls_a, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->calls_b, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->calls_invalid, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->calls_offpath, 0U);
+
+	/* 4. Unplugged router skips bandwidth queries completely. */
+	tb_cm_test_sym_reset_calls(ctx);
+	dev->link_width = TB_LINK_WIDTH_ASYM_RX;
+	dev->is_unplugged = true;
+	KUNIT_EXPECT_EQ(test, tb_configure_sym(tb, in_a, out_a, true), 0);
+	KUNIT_EXPECT_EQ(test, ctx->calls_a, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->calls_b, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->calls_invalid, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->calls_offpath, 0U);
+
+	/*
+	 * 5. Active asymmetric link counts both tunnels and stays asymmetric.
+	 * Guard against custom thunderbolt.asym_threshold values so a mock
+	 * switch cannot hit tb->ctl == NULL when switching back to symmetric.
+	 */
+	if (asym_threshold && asym_threshold <= 50000) {
+		tb_cm_test_sym_reset_calls(ctx);
+		dev->link_width = TB_LINK_WIDTH_ASYM_RX;
+		dev->is_unplugged = false;
+		dev->preferred_link_width = TB_LINK_WIDTH_DUAL;
+		KUNIT_EXPECT_EQ(test, tb_configure_sym(tb, in_a, out_a, true), 0);
+		KUNIT_EXPECT_EQ(test, ctx->calls_a, 1U);
+		KUNIT_EXPECT_EQ(test, ctx->calls_b, 1U);
+		KUNIT_EXPECT_EQ(test, ctx->calls_invalid, 0U);
+		KUNIT_EXPECT_EQ(test, ctx->calls_offpath, 0U);
+		KUNIT_EXPECT_EQ(test, dev->link_width, TB_LINK_WIDTH_ASYM_RX);
+	}
+
+	list_del(&ctx->tunnel_a->list);
+	list_del(&ctx->tunnel_b->list);
+	list_del(&ctx->tunnel_invalid->list);
+	list_del(&ctx->tunnel_offpath->list);
+
+	tb_cm_test_destroy_tb(tb);
+}
+
+static void tb_cm_test_deferred_offline_retimer_cleanup(struct kunit *test)
+{
+	struct tb_nhi nhi = {};
+	struct tb *tb = tb_cm_test_alloc_tb(test, &nhi);
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_switch *root, *child;
+	struct tb_port *rports, *cports;
+	struct usb4_port *rusb4, *cusb4;
+
+	root = kunit_kzalloc(test, sizeof(*root), GFP_KERNEL);
+	child = kunit_kzalloc(test, sizeof(*child), GFP_KERNEL);
+	rports = kunit_kcalloc(test, 3, sizeof(*rports), GFP_KERNEL);
+	cports = kunit_kcalloc(test, 3, sizeof(*cports), GFP_KERNEL);
+	rusb4 = kunit_kzalloc(test, sizeof(*rusb4), GFP_KERNEL);
+	cusb4 = kunit_kzalloc(test, sizeof(*cusb4), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, root);
+	KUNIT_ASSERT_NOT_NULL(test, child);
+	KUNIT_ASSERT_NOT_NULL(test, rports);
+	KUNIT_ASSERT_NOT_NULL(test, cports);
+	KUNIT_ASSERT_NOT_NULL(test, rusb4);
+	KUNIT_ASSERT_NOT_NULL(test, cusb4);
+
+	root->tb = tb;
+	root->config.max_port_number = 2;
+	root->ports = rports;
+	rports[1].sw = root;
+	rports[1].port = 1;
+	rports[1].usb4 = rusb4;
+	rports[2].sw = root;
+	rports[2].port = 2;
+	rports[2].remote = &cports[1];
+
+	child->tb = tb;
+	child->config.route_lo = 2;
+	child->config.max_port_number = 2;
+	child->config.upstream_port_number = 1;
+	child->ports = cports;
+	cports[1].sw = child;
+	cports[1].port = 1;
+	cports[1].remote = &rports[2];
+	cports[2].sw = child;
+	cports[2].port = 2;
+	cports[2].usb4 = cusb4;
+
+	device_initialize(&rusb4->dev);
+	rusb4->port = &rports[1];
+	device_initialize(&cusb4->dev);
+	cusb4->port = &cports[2];
+
+	tb->root_switch = root;
+
+	/* tb_remove_work() cleans up root and downstream ports when active. */
+	rusb4->remove_retimers = true;
+	cusb4->remove_retimers = true;
+	tb_remove_work(&tcm->remove_work.work);
+	KUNIT_EXPECT_FALSE(test, rusb4->remove_retimers);
+	KUNIT_EXPECT_FALSE(test, cusb4->remove_retimers);
+
+	/* tb_remove_work() skips cleanup once domain is stopping. */
+	rusb4->remove_retimers = true;
+	tcm->stopping = true;
+	tb_remove_work(&tcm->remove_work.work);
+	KUNIT_EXPECT_TRUE(test, rusb4->remove_retimers);
+	tcm->stopping = false;
+
+	/* System sleep resume cleanup cleans pending offline retimers. */
+	cusb4->remove_retimers = true;
+	mutex_lock(&tb->lock);
+	tb_resume_cleanup(tb);
+	mutex_unlock(&tb->lock);
+	KUNIT_EXPECT_FALSE(test, rusb4->remove_retimers);
+	KUNIT_EXPECT_FALSE(test, cusb4->remove_retimers);
+
+	/* Aborted CIO wake cleanup also clears pending offline retimers. */
+	rusb4->remove_retimers = true;
+	mutex_lock(&tb->lock);
+	tb_cio_abort_cleanup(tb);
+	mutex_unlock(&tb->lock);
+	KUNIT_EXPECT_FALSE(test, rusb4->remove_retimers);
+
+	tb_cm_test_destroy_tb(tb);
+}
+
+static struct kunit_case tb_cm_test_cases[] = {
+	KUNIT_CASE(tb_cm_test_stop_cleans_tunnels_groups_and_dp_resources),
+	KUNIT_CASE(tb_cm_test_disconnect_xdomain_guards_null_root),
+	KUNIT_CASE(tb_cm_test_dp_bandwidth_retry_refcounts_domain),
+	KUNIT_CASE(tb_cm_test_alloc_dp_bandwidth_accounting_and_reclaim),
+	KUNIT_CASE(tb_cm_test_configure_sym_consumed_bandwidth),
+	KUNIT_CASE(tb_cm_test_deinit_cancels_remove_work_and_resume_checks_stopping),
+	KUNIT_CASE(tb_cm_test_deferred_offline_retimer_cleanup),
+	{}
+};
+
+static struct kunit_suite tb_cm_test_suite = {
+	.name = "tb_cm",
+	.test_cases = tb_cm_test_cases,
+};
+
+kunit_test_suite(tb_cm_test_suite);
 #endif

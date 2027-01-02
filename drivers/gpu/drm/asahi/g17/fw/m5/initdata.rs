@@ -3034,7 +3034,7 @@ pub(crate) struct Board {
     /// The core type and firmware revision the HW data names.
     core_revision: (u32, u32),
     /// Performance states after the off state, the HW data's count.
-    perf_state_count: u32,
+    pub(crate) perf_state_count: u32,
     /// Main-domain performance states. A board with fewer than 13 repeats its top state.
     pub(crate) perf_states: &'static [M5PerfState; 14],
     /// Voltage tables in [`Board::perf_states`].
@@ -3387,7 +3387,7 @@ const J700_REGISTER_WINDOWS: [M5RegisterWindowSpec; 18] = {
         jw(40, &[G + 0xe0_0000], 0x4000, 0xe0_0000, 2),
         jw(44, &[G + 0xe0_8000], 0x8000, 0, 2),
         jw(45, &[G + 0xe1_c000], 0x4000, 0xe1_c000, 2),
-        jw(46, &[G + 0xe1_f800], 0x4000, 0, 0),
+        jw(46, &[G + 0xe1_f800], 0x4000, 0, 2),
     ]
 };
 
@@ -5557,6 +5557,9 @@ mod j700_26b123_tests {
         let slot44 = HW_REGISTER_MAP_OFFSET + 44 * HW_REGISTER_MAP_ENTRY_SIZE;
         let phys44 = u64::from_le_bytes(out[slot44..slot44 + 8].try_into().unwrap());
         assert_eq!(phys44, J700_GPU_BASE + 0xe0_8000);
+        // The last window moves from slot 41 to 46 and retains its access flag.
+        let slot46 = HW_REGISTER_MAP_OFFSET + 46 * HW_REGISTER_MAP_ENTRY_SIZE;
+        assert_eq!(word(slot46 + 0x20), 2);
         // G17P hardware-data overrides survive encode_m5_hw_data()'s non-inserted writes.
         assert_eq!(word(0x0ff4), 0x10);
         assert_eq!(word(0x1040), 4);

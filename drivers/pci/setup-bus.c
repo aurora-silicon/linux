@@ -1861,6 +1861,9 @@ static void adjust_bridge_window(struct pci_dev *bridge, struct resource *res,
 	if (resource_assigned(res))
 		return;
 
+	if (!res->flags || (res->flags & IORESOURCE_DISABLED))
+		return;
+
 	if (!new_size)
 		return;
 
@@ -1897,6 +1900,8 @@ static void adjust_bridge_window(struct pci_dev *bridge, struct resource *res,
 		}
 
 		dev_res = res_to_dev_res(add_list, res);
+		if (!dev_res)
+			return;
 		add_size = size - new_size;
 		if (add_size < dev_res->add_size) {
 			dev_res->add_size -= add_size;
@@ -1921,27 +1926,48 @@ static void adjust_bridge_window(struct pci_dev *bridge, struct resource *res,
 }
 
 static void remove_dev_resource(struct resource *avail, struct pci_dev *dev,
-				struct resource *res)
+				struct resource *res,
+				struct list_head *add_list)
 {
+	struct pci_dev_resource *dev_res = NULL;
 	resource_size_t size, align, tmp;
 
+	if (!res->flags || (res->flags & IORESOURCE_DISABLED))
+		return;
+
+	if (avail->start > avail->end)
+		return;
+
 	size = resource_size(res);
+	align = pci_resource_alignment(dev, res);
+	if (add_list && !resource_assigned(res)) {
+		dev_res = res_to_dev_res(add_list, res);
+		if (dev_res) {
+			size += dev_res->add_size;
+			if ((res->flags & IORESOURCE_STARTALIGN) &&
+			    dev_res->min_align > align)
+				align = dev_res->min_align;
+		}
+	}
 	if (!size)
 		return;
 
-	align = pci_resource_alignment(dev, res);
 	align = align ? ALIGN(avail->start, align) - avail->start : 0;
 	tmp = align + size;
 	avail->start = min(avail->start + tmp, avail->end + 1);
 }
 
 static void remove_dev_resources(struct pci_dev *dev,
-				 struct resource available[PCI_P2P_BRIDGE_RESOURCE_NUM])
+				 struct resource available[PCI_P2P_BRIDGE_RESOURCE_NUM],
+				 struct list_head *add_list,
+				 bool keep_bridge_add_size)
 {
 	struct resource *res, *b_win;
-	int idx;
+	int idx, resno;
 
 	pci_dev_for_each_resource(dev, res) {
+		struct list_head *res_add_list = add_list;
+
 		b_win = pbus_select_window(dev->bus, res);
 		if (!b_win)
 			continue;
@@ -1949,7 +1975,15 @@ static void remove_dev_resources(struct pci_dev *dev,
 		idx = pci_resource_num(dev->bus->self, b_win);
 		idx -= PCI_BRIDGE_RESOURCES;
 
-		remove_dev_resource(&available[idx], dev, res);
+		if (!available[idx].flags ||
+		    (available[idx].flags & IORESOURCE_DISABLED))
+			continue;
+
+		resno = pci_resource_num(dev, res);
+		if (!keep_bridge_add_size && pci_resource_is_bridge_win(resno))
+			res_add_list = NULL;
+
+		remove_dev_resource(&available[idx], dev, res, res_add_list);
 	}
 }
 
@@ -1970,7 +2004,7 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 	unsigned int normal_bridges = 0, hotplug_bridges = 0;
 	struct pci_dev *dev, *bridge = bus->self;
 	resource_size_t per_bridge[PCI_P2P_BRIDGE_RESOURCE_NUM];
-	resource_size_t align;
+	resource_size_t align, win_align, new_size;
 	int i;
 
 	for (i = 0; i < PCI_P2P_BRIDGE_RESOURCE_NUM; i++) {
@@ -1978,6 +2012,9 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 			pci_resource_n(bridge, PCI_BRIDGE_RESOURCES + i);
 
 		available[i] = available_in[i];
+		if (!available[i].flags ||
+		    (available[i].flags & IORESOURCE_DISABLED))
+			continue;
 
 		/*
 		 * The alignment of this bridge is yet to be considered,
@@ -1990,12 +2027,19 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 						 available[i].end + 1);
 
 		/*
-		 * Now that we have adjusted for alignment, update the
-		 * bridge window resources to fill as much remaining
-		 * resource space as possible.
+		 * Now that we have adjusted for alignment, round the size
+		 * down to hardware bridge-window granularity and update the
+		 * bridge window resource to fill as much remaining space as
+		 * possible.
 		 */
-		adjust_bridge_window(bridge, res, add_list,
-				     resource_size(&available[i]));
+		new_size = resource_size(&available[i]);
+		if (!resource_assigned(res) && res->flags &&
+		    !(res->flags & IORESOURCE_DISABLED)) {
+			win_align = pci_min_window_alignment(bus, res->flags);
+			new_size = ALIGN_DOWN_IF_NONZERO(new_size, win_align);
+			resource_set_size(&available[i], new_size);
+		}
+		adjust_bridge_window(bridge, res, add_list, new_size);
 	}
 
 	/*
@@ -2019,8 +2063,14 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 	 * BARs and windows on "bus".
 	 */
 	list_for_each_entry(dev, &bus->devices, bus_list) {
-		if (!dev->is_virtfn)
-			remove_dev_resources(dev, available);
+		if (!dev->is_virtfn) {
+			bool will_distribute =
+				pci_is_bridge(dev) && dev->subordinate &&
+				(!hotplug_bridges || dev->is_hotplug_bridge);
+
+			remove_dev_resources(dev, available, add_list,
+					     !will_distribute);
+		}
 	}
 
 	/*
@@ -2033,6 +2083,11 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 	 * hotplug bridges below them to get the extra space as well.
 	 */
 	for (i = 0; i < PCI_P2P_BRIDGE_RESOURCE_NUM; i++) {
+		if (!available[i].flags ||
+		    (available[i].flags & IORESOURCE_DISABLED)) {
+			per_bridge[i] = 0;
+			continue;
+		}
 		per_bridge[i] = div64_ul(resource_size(&available[i]),
 					 hotplug_bridges ?: normal_bridges);
 	}
@@ -2048,6 +2103,10 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 			continue;
 
 		for (i = 0; i < PCI_P2P_BRIDGE_RESOURCE_NUM; i++) {
+			if (!available[i].flags ||
+			    (available[i].flags & IORESOURCE_DISABLED))
+				continue;
+
 			res = pci_resource_n(dev, PCI_BRIDGE_RESOURCES + i);
 
 			/*
@@ -2056,6 +2115,11 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 			 * avoid going above what is available).
 			 */
 			align = pci_resource_alignment(dev, res);
+			if (!align) {
+				unsigned long flags = available[i].flags;
+
+				align = pci_min_window_alignment(b, flags);
+			}
 			resource_set_size(&available[i],
 					  ALIGN_DOWN_IF_NONZERO(per_bridge[i],
 								align));
@@ -2067,13 +2131,18 @@ static void pci_bus_distribute_available_resources(struct pci_bus *bus,
 			 * x.start down accordingly to cover the whole
 			 * space.
 			 */
-			available[i].start -= resource_size(res);
+			if (res->flags && !(res->flags & IORESOURCE_DISABLED))
+				available[i].start -= resource_size(res);
 		}
 
 		pci_bus_distribute_available_resources(b, add_list, available);
 
-		for (i = 0; i < PCI_P2P_BRIDGE_RESOURCE_NUM; i++)
-			available[i].start += available[i].end + 1;
+		for (i = 0; i < PCI_P2P_BRIDGE_RESOURCE_NUM; i++) {
+			if (!available[i].flags ||
+			    (available[i].flags & IORESOURCE_DISABLED))
+				continue;
+			available[i].start = available[i].end + 1;
+		}
 	}
 }
 
@@ -2109,15 +2178,223 @@ static bool pci_bridge_resources_not_assigned(struct pci_dev *dev)
 	 * do with the normal hotplug case.
 	 */
 	r = &dev->resource[PCI_BRIDGE_IO_WINDOW];
-	if (r->flags && !(r->flags & IORESOURCE_STARTALIGN))
+	if (r->flags && !(r->flags & (IORESOURCE_STARTALIGN | IORESOURCE_DISABLED)))
 		return false;
 	r = &dev->resource[PCI_BRIDGE_MEM_WINDOW];
-	if (r->flags && !(r->flags & IORESOURCE_STARTALIGN))
+	if (r->flags && !(r->flags & (IORESOURCE_STARTALIGN | IORESOURCE_DISABLED)))
 		return false;
 	r = &dev->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
-	if (r->flags && !(r->flags & IORESOURCE_STARTALIGN))
+	if (r->flags && !(r->flags & (IORESOURCE_STARTALIGN | IORESOURCE_DISABLED)))
 		return false;
 
+	return true;
+}
+
+static bool pci_bus_has_hotplug_bridge(struct pci_bus *bus)
+{
+	struct pci_dev *dev;
+
+	for_each_pci_bridge(dev, bus) {
+		if (dev->is_hotplug_bridge)
+			return true;
+		if (dev->subordinate &&
+		    pci_bus_has_hotplug_bridge(dev->subordinate))
+			return true;
+	}
+
+	return false;
+}
+
+static bool pci_root_bus_align_start(struct resource *cand,
+				     resource_size_t root_start,
+				     u64 region_start,
+				     resource_size_t align)
+{
+	u64 bus_start, bus_aligned, delta;
+	resource_size_t cpu_aligned;
+
+	if (!align)
+		return true;
+
+	bus_start = region_start + (u64)(cand->start - root_start);
+	bus_aligned = ALIGN(bus_start, (u64)align);
+	if (bus_aligned < bus_start)
+		return false;
+	delta = bus_aligned - bus_start;
+	if (delta > (u64)(cand->end - cand->start))
+		return false;
+	cand->start += delta;
+
+	cpu_aligned = ALIGN(cand->start, align);
+	if (cpu_aligned < cand->start || cpu_aligned > cand->end)
+		return false;
+	cand->start = cpu_aligned;
+
+	return true;
+}
+
+static bool pci_root_bus_remove_bridge_bars(struct resource *cand,
+					    struct pci_dev *bridge,
+					    const struct resource *root_res,
+					    u64 region_start)
+{
+	int idx;
+
+	for (idx = 0; idx < PCI_BRIDGE_RESOURCES; idx++) {
+		struct resource *res = pci_resource_n(bridge, idx);
+		resource_size_t align, size;
+
+		if (!res->flags || (res->flags & IORESOURCE_DISABLED) ||
+		    resource_assigned(res))
+			continue;
+		size = resource_size(res);
+		if (!size)
+			continue;
+		if ((res->flags & IORESOURCE_TYPE_BITS) !=
+		    (root_res->flags & IORESOURCE_TYPE_BITS))
+			continue;
+		if ((root_res->flags & IORESOURCE_PREFETCH) &&
+		    !(res->flags & IORESOURCE_PREFETCH))
+			continue;
+		if ((res->flags & IORESOURCE_MEM) &&
+		    !(res->flags & IORESOURCE_MEM_64) &&
+		    region_start > U32_MAX)
+			continue;
+
+		align = pci_resource_alignment(bridge, res);
+		if (!pci_root_bus_align_start(cand, root_res->start,
+					      region_start, align))
+			return false;
+		if (size > cand->end - cand->start)
+			return false;
+		cand->start += size;
+	}
+
+	return true;
+}
+
+static void
+pci_root_bus_select_available_resources(struct pci_bus *bus,
+					struct pci_dev *bridge,
+					struct resource available[PCI_P2P_BRIDGE_RESOURCE_NUM])
+{
+	int i;
+
+	memset(available, 0, sizeof(*available) * PCI_P2P_BRIDGE_RESOURCE_NUM);
+
+	for (i = PCI_P2P_BRIDGE_RESOURCE_NUM - 1; i >= 0; i--) {
+		struct resource *b_res =
+			pci_resource_n(bridge, PCI_BRIDGE_RESOURCES + i);
+		unsigned long type_mask = IORESOURCE_IO | IORESOURCE_MEM |
+					  IORESOURCE_PREFETCH;
+		unsigned long want = b_res->flags & type_mask;
+		bool want_64 = (i == 2) && (b_res->flags & IORESOURCE_MEM_64);
+		resource_size_t min_addr = (i == 0) ? PCIBIOS_MIN_IO : PCIBIOS_MIN_MEM;
+		resource_size_t b_align, win_align;
+		bool best_high = false;
+		struct resource *r;
+
+		if (!b_res->flags || !want ||
+		    (b_res->flags & IORESOURCE_DISABLED) ||
+		    resource_assigned(b_res))
+			continue;
+
+		/*
+		 * If the bridge has an active unassigned prefetchable window
+		 * with no dedicated prefetchable root aperture, Linux will
+		 * fall back to allocating it from the non-prefetchable root
+		 * MMIO window. Do not inflate the non-prefetchable window to
+		 * consume that shared aperture.
+		 */
+		if (i == 1 && !available[2].flags) {
+			struct resource *pref =
+				pci_resource_n(bridge,
+					       PCI_BRIDGE_PREF_MEM_WINDOW);
+
+			if (pref->flags && !(pref->flags & IORESOURCE_DISABLED) &&
+			    !resource_assigned(pref))
+				continue;
+		}
+
+		b_align = pci_resource_alignment(bridge, b_res);
+		win_align = pci_min_window_alignment(bridge->subordinate,
+						     b_res->flags);
+
+		pci_bus_for_each_resource(bus, r) {
+			struct pci_bus_region region;
+			resource_size_t cand_size, best_size;
+			struct resource cand;
+			bool cand_high;
+
+			if (!r || r == &ioport_resource || r == &iomem_resource ||
+			    r->child || (r->flags & (IORESOURCE_UNSET | IORESOURCE_DISABLED)))
+				continue;
+			if ((r->flags & type_mask) != want)
+				continue;
+
+			pcibios_resource_to_bus(bus, &region, r);
+			cand = *r;
+			if (i == 1 || (i == 2 && !want_64)) {
+				if ((u64)region.start > U32_MAX)
+					continue;
+				if ((u64)region.end > U32_MAX)
+					cand.end -= (u64)region.end - U32_MAX;
+			}
+			if (cand.start < min_addr) {
+				if (min_addr > cand.end)
+					continue;
+				cand.start = min_addr;
+			}
+
+			if (!pci_root_bus_remove_bridge_bars(&cand, bridge, r,
+							     (u64)region.start))
+				continue;
+
+			if (!pci_root_bus_align_start(&cand, r->start,
+						      (u64)region.start,
+						      b_align))
+				continue;
+
+			cand_size = resource_size(&cand);
+			if (win_align)
+				cand_size = ALIGN_DOWN(cand_size, win_align);
+			if (!cand_size || cand_size < resource_size(b_res))
+				continue;
+			resource_set_size(&cand, cand_size);
+
+			best_size = available[i].flags ?
+				    resource_size(&available[i]) : 0;
+			cand_high = want_64 && (u64)region.start >= SZ_4G;
+			if (!available[i].flags ||
+			    cand_size > best_size ||
+			    (cand_size == best_size && cand_high && !best_high)) {
+				available[i] = cand;
+				best_high = cand_high;
+			}
+		}
+	}
+}
+
+static bool pci_root_bus_distribute_sole_bridge(struct pci_bus *bus,
+						struct list_head *add_list)
+{
+	struct resource available[PCI_P2P_BRIDGE_RESOURCE_NUM];
+	struct pci_dev *sole;
+
+	if (bus->self || !list_is_singular(&bus->devices))
+		return false;
+
+	sole = list_first_entry(&bus->devices, struct pci_dev, bus_list);
+	if (sole->hdr_type != PCI_HEADER_TYPE_BRIDGE || !sole->subordinate ||
+	    !pci_bridge_resources_not_assigned(sole))
+		return false;
+	if (!sole->is_hotplug_bridge &&
+	    !pci_bus_has_hotplug_bridge(sole->subordinate))
+		return false;
+
+	pci_root_bus_select_available_resources(bus, sole, available);
+	pci_bus_distribute_available_resources(sole->subordinate, add_list,
+					       available);
 	return true;
 }
 
@@ -2213,7 +2490,10 @@ void pci_assign_unassigned_root_bus_resources(struct pci_bus *bus)
 		 */
 		__pci_bus_size_bridges(bus, add_list);
 
-		pci_root_bus_distribute_available_resources(bus, add_list);
+		if (tried_times ||
+		    !pci_root_bus_distribute_sole_bridge(bus, add_list))
+			pci_root_bus_distribute_available_resources(bus,
+								    add_list);
 
 		/* Depth last, allocate resources and update the hardware. */
 		__pci_bus_assign_resources(bus, add_list, &fail_head);
@@ -2300,9 +2580,9 @@ void pci_assign_unassigned_bridge_resources(struct pci_dev *bridge)
 }
 EXPORT_SYMBOL_GPL(pci_assign_unassigned_bridge_resources);
 
-static struct pci_dev *pbus_find_bridge_for_window(struct pci_bus *bus,
-						   struct resource *win,
-						   unsigned int *resno)
+static struct pci_dev *pbus_find_bridge_for_resource(struct pci_bus *bus,
+						     struct resource *res,
+						     unsigned int *resno)
 {
 	struct pci_dev *dev;
 	unsigned int i;
@@ -2310,8 +2590,8 @@ static struct pci_dev *pbus_find_bridge_for_window(struct pci_bus *bus,
 	list_for_each_entry(dev, &bus->devices, bus_list) {
 		if (!dev->subordinate)
 			continue;
-		for (i = PCI_BRIDGE_RESOURCES; i <= PCI_BRIDGE_RESOURCE_END; i++) {
-			if (&dev->resource[i] == win) {
+		for (i = 0; i <= PCI_BRIDGE_RESOURCE_END; i++) {
+			if (&dev->resource[i] == res) {
 				*resno = i;
 				return dev;
 			}
@@ -2321,13 +2601,184 @@ static struct pci_dev *pbus_find_bridge_for_window(struct pci_bus *bus,
 	return NULL;
 }
 
+struct pci_locked_dev {
+	struct list_head list;
+	struct pci_dev *dev;
+};
+
+static bool pci_dev_in_locked_list(struct list_head *locked,
+				   struct pci_dev *dev)
+{
+	struct pci_locked_dev *entry;
+
+	list_for_each_entry(entry, locked, list) {
+		if (entry->dev == dev)
+			return true;
+	}
+
+	return false;
+}
+
+static bool pci_trylock_dev_add(struct pci_dev *dev, struct list_head *held,
+				struct list_head *newly_locked)
+{
+	struct pci_locked_dev *entry;
+
+	if (pci_dev_in_locked_list(held, dev) ||
+	    pci_dev_in_locked_list(newly_locked, dev))
+		return true;
+
+	entry = kmalloc_obj(*entry);
+	if (!entry)
+		return false;
+
+	if (!device_trylock(&dev->dev)) {
+		kfree(entry);
+		return false;
+	}
+
+	entry->dev = dev;
+	list_add(&entry->list, newly_locked);
+	return true;
+}
+
+static void pci_unlock_dev_list(struct list_head *locked)
+{
+	struct pci_locked_dev *entry, *tmp;
+
+	list_for_each_entry_safe(entry, tmp, locked, list) {
+		device_unlock(&entry->dev->dev);
+		list_del(&entry->list);
+		kfree(entry);
+	}
+}
+
+/*
+ * Return true if any device under @bus (other than @resize_dev when its
+ * PCI_COMMAND_MEMORY is clear) may actively use MMIO or cannot be locked.
+ * Clearing PCI_COMMAND_MEMORY on an ancestor bridge while updating a 64-bit
+ * bridge BAR would interrupt downstream memory forwarding. Newly acquired
+ * device locks are recorded on @newly_locked so callers can hold them across
+ * the BAR update (and rollback) or release them if the check fails.
+ */
+static bool pbus_has_active_mem_devices(struct pci_bus *bus,
+					struct pci_dev *resize_dev,
+					struct list_head *held,
+					struct list_head *newly_locked)
+{
+	struct pci_dev *dev;
+
+	list_for_each_entry(dev, &bus->devices, bus_list) {
+		struct pci_driver *drv;
+		unsigned int i;
+
+		if (dev == resize_dev) {
+			u16 cmd;
+
+			if (pci_read_config_word(dev, PCI_COMMAND, &cmd) ||
+			    (cmd & PCI_COMMAND_MEMORY))
+				return true;
+			if (dev->subordinate &&
+			    pbus_has_active_mem_devices(dev->subordinate,
+							resize_dev, held,
+							newly_locked))
+				return true;
+			continue;
+		}
+
+		if (!pci_trylock_dev_add(dev, held, newly_locked))
+			return true;
+
+		if (dev->msix_enabled)
+			return true;
+
+		drv = dev->driver;
+		if (dev->subordinate) {
+			if (drv && strcmp(drv->name, "pcieport"))
+				return true;
+		} else if (drv) {
+			return true;
+		}
+
+		for (i = 0; i < PCI_BRIDGE_RESOURCES; i++) {
+			struct resource *r = &dev->resource[i];
+
+			if (!(r->flags & IORESOURCE_MEM))
+				continue;
+			if (r->child || (r->flags & IORESOURCE_BUSY))
+				return true;
+		}
+
+		if (dev->subordinate &&
+		    pbus_has_active_mem_devices(dev->subordinate, resize_dev,
+						held, newly_locked))
+			return true;
+	}
+
+	return false;
+}
+
+static bool pdev_bridge_bar_is_releasable(struct pci_dev *dev,
+					  struct resource *res,
+					  unsigned int idx,
+					  struct pci_dev *resize_dev,
+					  struct list_head *held,
+					  struct list_head *newly_locked)
+{
+	struct pci_driver *drv;
+
+	if (!dev->subordinate || dev->hdr_type != PCI_HEADER_TYPE_BRIDGE)
+		return false;
+
+	if (idx > PCI_STD_RESOURCE_END)
+		return false;
+
+	if (res->child ||
+	    (res->flags & (IORESOURCE_BUSY | IORESOURCE_PCI_FIXED)))
+		return false;
+
+	/*
+	 * Take device_trylock() so dev->driver and MSI-X state cannot change
+	 * concurrently and remain pinned across BAR relocation and rollback.
+	 */
+	if (!pci_trylock_dev_add(dev, held, newly_locked))
+		return false;
+
+	/*
+	 * MSI-X maps its table directly via ioremap() without setting
+	 * IORESOURCE_BUSY or attaching a child resource; relocating the BAR
+	 * would leave dev->msix_base pointing at stale MMIO space.
+	 */
+	if (dev->msix_enabled)
+		return false;
+
+	/*
+	 * Only relocate BARs on bridges with no driver or the generic
+	 * pcieport driver (which never maps bridge BARs outside MSI-X).
+	 */
+	drv = dev->driver;
+	if (drv && strcmp(drv->name, "pcieport"))
+		return false;
+
+	if ((res->flags & IORESOURCE_MEM_64) && !dev->mmio_always_on &&
+	    pbus_has_active_mem_devices(dev->subordinate, resize_dev,
+					held, newly_locked))
+		return false;
+
+	return true;
+}
+
 /*
  * Return true only if every assigned child inside @win belongs to a
- * downstream PCI bridge whose own window subtree contains no endpoint
- * resources and no fixed windows.
+ * downstream PCI bridge and is either an empty bridge window (recursively
+ * containing no fixed windows or non-releasable resources) or an unclaimed
+ * standard bridge BAR that is safe to relocate.
  */
-static bool pbus_window_has_only_empty_bridges(struct pci_bus *bus,
-					       struct resource *win)
+static bool pbus_window_children_releasable(struct pci_bus *bus,
+					    struct resource *win,
+					    struct pci_dev *resize_dev,
+					    struct list_head *held,
+					    struct list_head *newly_locked)
 {
 	struct resource *r;
 
@@ -2335,24 +2786,37 @@ static bool pbus_window_has_only_empty_bridges(struct pci_bus *bus,
 		struct pci_dev *dev;
 		unsigned int idx;
 
-		dev = pbus_find_bridge_for_window(bus, r, &idx);
-		if (!dev || (r->flags & IORESOURCE_PCI_FIXED))
+		dev = pbus_find_bridge_for_resource(bus, r, &idx);
+		if (!dev)
 			return false;
-		if (!pbus_window_has_only_empty_bridges(dev->subordinate, r))
+
+		if (pci_resource_is_bridge_win(idx)) {
+			if (r->flags & IORESOURCE_PCI_FIXED)
+				return false;
+			if (!pbus_window_children_releasable(dev->subordinate,
+							     r, resize_dev,
+							     held,
+							     newly_locked))
+				return false;
+		} else if (!pdev_bridge_bar_is_releasable(dev, r, idx,
+							  resize_dev, held,
+							  newly_locked)) {
 			return false;
+		}
 	}
 
 	return true;
 }
 
 /*
- * Release every empty downstream bridge window beneath @win bottom-up and
- * record it on @saved. Because pci_dev_res_add_to_list() prepends, releasing
- * children before parents keeps @saved in parent-first order for restore.
+ * Release every releasable downstream bridge window and unclaimed bridge BAR
+ * beneath @win bottom-up and record it on @saved. Because
+ * pci_dev_res_add_to_list() prepends, releasing children before parents keeps
+ * @saved in parent-first order for restore.
  */
-static int pbus_release_empty_child_bridges(struct pci_bus *bus,
-					    struct resource *win,
-					    struct list_head *saved)
+static int pbus_release_child_resources(struct pci_bus *bus,
+					struct resource *win,
+					struct list_head *saved)
 {
 	struct resource *r, *next;
 	int ret;
@@ -2362,13 +2826,16 @@ static int pbus_release_empty_child_bridges(struct pci_bus *bus,
 		unsigned int idx;
 
 		next = r->sibling;
-		dev = pbus_find_bridge_for_window(bus, r, &idx);
+		dev = pbus_find_bridge_for_resource(bus, r, &idx);
 		if (WARN_ON_ONCE(!dev))
 			return -EINVAL;
 
-		ret = pbus_release_empty_child_bridges(dev->subordinate, r, saved);
-		if (ret)
-			return ret;
+		if (pci_resource_is_bridge_win(idx)) {
+			ret = pbus_release_child_resources(dev->subordinate,
+							   r, saved);
+			if (ret)
+				return ret;
+		}
 
 		ret = pci_dev_res_add_to_list(saved, dev, r, 0, 0);
 		if (ret)
@@ -2383,13 +2850,17 @@ static int pbus_release_empty_child_bridges(struct pci_bus *bus,
 /*
  * Walk to the root bus, find the bridge window relevant for @res and
  * release it when possible. If the bridge window contains assigned
- * resources, it cannot be released unless every remaining child belongs
- * to an empty downstream bridge (such as an unoccupied Thunderbolt
- * hotplug downstream port).
+ * resources, it cannot be released unless every remaining child is either
+ * an empty downstream bridge window (such as an unoccupied Thunderbolt
+ * hotplug downstream port) or an unclaimed downstream bridge BAR that can
+ * be safely relocated (such as an integrated PCIe switch port BAR).
  */
-static int pbus_reassign_bridge_resources(struct pci_bus *bus, struct resource *res,
-					  struct list_head *saved)
+static int pbus_reassign_bridge_resources(struct pci_dev *pdev,
+					  struct resource *res,
+					  struct list_head *saved,
+					  struct list_head *locked)
 {
+	struct pci_bus *bus = pdev->bus;
 	unsigned long type = res->flags;
 	struct pci_dev_resource *dev_res;
 	struct pci_dev *bridge = NULL;
@@ -2406,10 +2877,20 @@ static int pbus_reassign_bridge_resources(struct pci_bus *bus, struct resource *
 
 		i = pci_resource_num(bridge, res);
 
-		if (res->child && pbus_window_has_only_empty_bridges(bus, res)) {
-			ret = pbus_release_empty_child_bridges(bus, res, saved);
-			if (ret)
-				return ret;
+		if (res->child) {
+			LIST_HEAD(level_locked);
+
+			if (pbus_window_children_releasable(bus, res, pdev,
+							    locked,
+							    &level_locked)) {
+				list_splice(&level_locked, locked);
+				ret = pbus_release_child_resources(bus, res,
+								   saved);
+				if (ret)
+					return ret;
+			} else {
+				pci_unlock_dev_list(&level_locked);
+			}
 		}
 
 		/* Ignore BARs which are still in use */
@@ -2446,14 +2927,34 @@ static int pbus_reassign_bridge_resources(struct pci_bus *bus, struct resource *
 		/* Only resources with unrelated types failed (again) */
 	}
 
+	/*
+	 * Verify every non-optional released resource was reassigned, even
+	 * when its PCI_RES_TYPE_MASK flags differ from the resized BAR and
+	 * pci_required_resource_failed() therefore skipped it.
+	 */
+	list_for_each_entry(dev_res, saved, list) {
+		unsigned int idx = pci_resource_num(dev_res->dev, dev_res->res);
+
+		if (resource_assigned(dev_res->res) ||
+		    pci_resource_is_optional(dev_res->dev, idx))
+			continue;
+
+		if (pci_resource_is_bridge_win(idx) &&
+		    (dev_res->res->flags & IORESOURCE_DISABLED))
+			continue;
+
+		return -ENOSPC;
+	}
+
 	list_for_each_entry(dev_res, saved, list) {
 		struct pci_dev *dev = dev_res->dev;
+		unsigned int idx = pci_resource_num(dev, dev_res->res);
 
 		/* Skip the bridge we just assigned resources for */
 		if (bridge == dev)
 			continue;
 
-		if (!dev->subordinate)
+		if (!dev->subordinate || !pci_resource_is_bridge_win(idx))
 			continue;
 
 		pci_setup_bridge(dev->subordinate);
@@ -2471,6 +2972,7 @@ int pci_do_resource_release_and_resize(struct pci_dev *pdev, int resno, int size
 	struct pci_dev *bridge = pci_upstream_bridge(pdev);
 	struct resource *b_win, *r;
 	LIST_HEAD(saved);
+	LIST_HEAD(locked);
 	unsigned int i;
 	int old, ret;
 
@@ -2507,7 +3009,8 @@ int pci_do_resource_release_and_resize(struct pci_dev *pdev, int resno, int size
 	pci_resize_resource_set_size(pdev, resno, size);
 
 	if (bridge) {
-		ret = pbus_reassign_bridge_resources(bus, res, &saved);
+		ret = pbus_reassign_bridge_resources(pdev, res, &saved,
+						     &locked);
 		if (ret)
 			goto restore;
 	} else {
@@ -2523,6 +3026,7 @@ int pci_do_resource_release_and_resize(struct pci_dev *pdev, int resno, int size
 	}
 
 out:
+	pci_unlock_dev_list(&locked);
 	up_read(&pci_bus_sem);
 	pci_dev_res_free_list(&saved);
 	return ret;
@@ -2559,9 +3063,9 @@ restore:
 			pci_update_resource(dev, i);
 			pci_info(dev, "%s %pR: old value restored\n",
 				 res_name, res);
-		}
-		if (dev->subordinate)
+		} else if (dev->subordinate && pci_resource_is_bridge_win(i)) {
 			pci_setup_bridge(dev->subordinate);
+		}
 	}
 	goto out;
 }

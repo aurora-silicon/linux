@@ -66,17 +66,17 @@ use crate::{
 /// The thermal zones read, each the hottest of a set of SoC die sensors: the SMC's die sensors
 /// (registered by the SMC hwmon driver) and the PMP's CPU cluster sensors (registered by the
 /// PMP report driver once the PMP runs). Zones that do not exist are skipped; a zone that
-/// exists but cannot be read fails the reading. The M3 Pro boards (J514S and J516S) need
-/// both zones: on a J516S the SMC die sensors alone stayed below 67 C while the PMP hotspot
-/// exceeded 85 C and the cap stepped down. Without the PMP running, the cap stays safe.
+/// exists but cannot be read fails the reading. Every T6030 board needs both zones: on M3 Pro
+/// the SMC die sensors alone stayed below 67 C while the PMP hotspot exceeded 85 C and the cap
+/// stepped down. Without the PMP running, the cap stays safe.
 /// Every T8122 board requires the SMC die zone; T8122 has no PMP hotspot zone.
 const ZONES: [&CStr; 2] = [c_str!("macsmc_soc_die"), c_str!("apple_pmp_hotspot")];
 // Do not raise its cap on a partial reconstruction of that sensor set.
-const J516_REQUIRED_ZONES: u32 = 3;
+const ALL_REQUIRED_ZONES: u32 = 3;
 fn required_zones() -> u32 {
-    let Some(root) = kernel::of::root() else { return J516_REQUIRED_ZONES; };
+    let Some(root) = kernel::of::root() else { return ALL_REQUIRED_ZONES; };
     let Ok(compatible) = root.get_property::<KVec<u8>>(c_str!("compatible")) else {
-        return J516_REQUIRED_ZONES;
+        return ALL_REQUIRED_ZONES;
     };
     crate::m3::m3_thermal_policy::required_zones(&compatible)
 }

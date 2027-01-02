@@ -9,14 +9,8 @@
  * floor (pmc_soc_max) as its "perf" power domain, held while it works.
  *
  * Not enabled here:
- * - ave1, the second encoder. The encoder runs firmware that iBoot
- *   preloads; the boot loader hands only the first T6050 encoder's preload
- *   (ADT ave0) to the DT, and the driver refuses an encoder without its two
- *   preloaded segments.
- * - apr1, the M5 Max's second ProRes engine. The driver's T6050 variant
- *   needs the first engine's named core, wrapper, aux and ctrl windows and
- *   its SCODEC rows; the second engine sits in the PRORES power state with a
- *   different window layout, which the driver does not describe.
+ * - ave1, the second encoder, which only the M5 Max has: t6050-max-media.dtsi.
+ * - apr1, the second ProRes engine, also only in the M5 Max and in the same file.
  */
 
 #ifndef T6050_J775D

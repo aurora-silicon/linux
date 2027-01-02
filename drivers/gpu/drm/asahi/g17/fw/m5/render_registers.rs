@@ -199,6 +199,24 @@ pub(crate) fn build_ta_registers_into(
     Ok(())
 }
 
+/// The register layout selects the SCS size, tail and driver section for
+/// both stages. Gen1 has a fixed tail and no separate driver register.
+fn scs_registers(
+    scs: crate::g17::render_resources::StageScratch,
+    gen1: bool,
+) -> Result<(u64, u64, u64)> {
+    if gen1 {
+        let scratch = scs.scratch.gen1(scs.auxiliary_allocation)?;
+        Ok((scratch.size_word(), scratch.tail_word(), 0))
+    } else {
+        Ok((
+            scs.scratch.size_word(),
+            u64::from(scs.auxiliary_allocation),
+            scs.scratch.driver_word(),
+        ))
+    }
+}
+
 fn build_ta_registers_len_into(
     p: &RenderPass,
     controls: &M5RenderControls,
@@ -212,6 +230,9 @@ fn build_ta_registers_len_into(
 
     tile_state(p, controls.fragment_tile_flags)?;
     let g17p = controls.board.g17p_regs();
+    let scs = controls.ta.scs;
+    let intersection = scs.intersection.register_words(g17p)?;
+    let (size, tail, driver) = scs_registers(scs, g17p)?;
     let expected = if g17p { 76 } else { 82 };
     let mut out = RegisterWriter { values: &mut out[..expected], count: 0 };
     for mut register in common.iter().copied() {
@@ -249,19 +270,19 @@ fn build_ta_registers_len_into(
                     register.value |= controls.ta_dispatch_control;
                 }
             }
-            0x101c9 => register.value = controls.ta.scs.scratch.size_word(),
-            0xd471 => register.value = u64::from(controls.ta.scs.auxiliary_allocation),
+            0x101c9 => register.value = size,
+            0xd471 => register.value = tail,
             0x1a0f1 => register.value = controls.ta.scs.scratch.stack_word(),
-            0x1a099 => register.value = controls.ta.scs.intersection.words()[0],
-            0x1a0a1 => register.value = controls.ta.scs.intersection.words()[1],
-            0x1a069 => register.value = controls.ta.scs.intersection.words()[2],
-            0x1a071 => register.value = controls.ta.scs.intersection.words()[3],
-            0x1a0c9 => register.value = controls.ta.scs.intersection.words()[4],
-            0x1a0d1 => register.value = controls.ta.scs.intersection.words()[5],
+            0x1a099 => register.value = intersection[0],
+            0x1a0a1 => register.value = intersection[1],
+            0x1a069 => register.value = intersection[2],
+            0x1a071 => register.value = intersection[3],
+            0x1a0c9 => register.value = intersection[4],
+            0x1a0d1 => register.value = intersection[5],
             0x10799 => {
                 register.value = controls.ta.scs.scratch.window_word()
                     | (register.value & (1 << 25));
-                out.push(0x1a149, controls.ta.scs.scratch.driver_word())?;
+                out.push(0x1a149, driver)?;
             },
             0x10209 => {
                 out.push(0x0a739, 0)?;
@@ -288,6 +309,9 @@ pub(crate) fn build_fragment_registers_into(
     common: &[RegisterWrite; 89],
 ) -> Result {
     let g17p = controls.board.g17p_regs();
+    let scs = controls.fragment.scs;
+    let intersection = scs.intersection.register_words(g17p)?;
+    let (size, tail, driver) = scs_registers(scs, g17p)?;
     let geometry = tile_state(p, controls.fragment_tile_flags)?;
     let mut out = RegisterWriter { values: out, count: 0 };
     let mut dispatch_writes = 0;
@@ -304,6 +328,10 @@ pub(crate) fn build_fragment_registers_into(
                 }
                 register.value = super::compute::dispatch_control(controls.board, register.value);
             }
+            0x10791 if g17p && scs.scratch.enabled() => {
+                // common was built without SCS. Preserve its raster state.
+                register.value = (register.value & !(0x1ff << 16)) | scs.scratch.window_word();
+            }
             0x10791 if !g17p => {
                 let scratch = controls.fragment.scs.scratch;
                 register.value = if scratch.enabled() {
@@ -312,15 +340,15 @@ pub(crate) fn build_fragment_registers_into(
                         | (controls.fragment_raster_control & (1 << 25))
                 } else { controls.fragment_raster_control };
             },
-            0x101c1 => register.value = controls.fragment.scs.scratch.size_word(),
-            0xd469 => register.value = u64::from(controls.fragment.scs.auxiliary_allocation),
+            0x101c1 => register.value = size,
+            0xd469 => register.value = tail,
             0x1a0f9 => register.value = controls.fragment.scs.scratch.stack_word(),
-            0x1a0a9 => register.value = controls.fragment.scs.intersection.words()[0],
-            0x1a0b1 => register.value = controls.fragment.scs.intersection.words()[1],
-            0x1a079 => register.value = controls.fragment.scs.intersection.words()[2],
-            0x1a081 => register.value = controls.fragment.scs.intersection.words()[3],
-            0x1a0d9 => register.value = controls.fragment.scs.intersection.words()[4],
-            0x1a0e1 => register.value = controls.fragment.scs.intersection.words()[5],
+            0x1a0a9 => register.value = intersection[0],
+            0x1a0b1 => register.value = intersection[1],
+            0x1a079 => register.value = intersection[2],
+            0x1a081 => register.value = intersection[3],
+            0x1a0d9 => register.value = intersection[4],
+            0x1a0e1 => register.value = intersection[5],
             0x15321 => {
                 out.push(0x0d491, controls.fragment.resource_flags)?;
                 out.push(0x0d429, controls.fragment.resource_control)?;
@@ -343,7 +371,7 @@ pub(crate) fn build_fragment_registers_into(
                     continue;
                 }
             }
-            0x160e0 => out.push(0x1a151, controls.fragment.scs.scratch.driver_word())?,
+            0x160e0 => out.push(0x1a151, driver)?,
             0x10211 => {
                 out.push(0x0a741, controls.fragment_event_control)?;
                 register.value = controls.fragment.work_key;

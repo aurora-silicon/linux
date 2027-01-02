@@ -1,21 +1,63 @@
 // SPDX-License-Identifier: GPL-2.0-only
-#include "mt7932.h"
+#include <linux/suspend.h>
 
-static bool mt_bss_tx_allowed(struct mt7932 *m);
-static void mt_bss_tx_account(struct mt7932 *m);
+#include "mt7932.h"
 
 /* data_lock held: quota is packets admitted while absent, not TX-free credits.
  * A stopped netdev leaves unsubmitted packets in the ordinary bounded qdisc.
  */
 static bool mt_bss_tx_allowed(struct mt7932 *m)
 {
-	return !m->bss_absent || m->bss_quota;
+	return !m->idle.filtering && (!m->bss_absent || m->bss_quota);
 }
 
 static void mt_bss_tx_account(struct mt7932 *m)
 {
 	if (m->bss_absent)
 		m->bss_quota--;
+}
+
+bool mt_data_room_locked(struct mt7932 *m)
+{
+	struct mt7932_ring *q = &m->tx[0];
+
+	lockdep_assert_held(&m->data_lock);
+	return !m->data_live[q->head] && q->queued < q->count - 1 &&
+	       m->tx_tokens_pending < MT7932_TX_TOKEN_LIMIT;
+}
+
+static void mt_data_wake_locked(struct mt7932 *m)
+{
+	if (!mt_data_room_locked(m))
+		return;
+	if (READ_ONCE(m->connected) && !READ_ONCE(m->disconnecting) &&
+	    mt_rf_allowed(m) && mt_bss_tx_allowed(m))
+		netif_wake_queue(m->netdev);
+#if IS_ENABLED(CONFIG_MT7932_AWDL)
+	if (READ_ONCE(m->awdl.active) && READ_ONCE(m->awdl.sync_enabled) &&
+	    !READ_ONCE(m->hif_suspended) && !READ_ONCE(m->stopping) &&
+	    READ_ONCE(m->awdl.slot_open))
+		netif_wake_queue(m->awdl.netdev);
+#endif
+}
+
+/* Either producer can exhaust the shared TX0 resource. Driver stops are
+ * independent of each BSS's availability.
+ */
+void mt_data_stop_full_locked(struct mt7932 *m)
+{
+	if (mt_data_room_locked(m))
+		return;
+	/* The other producer may already be stopped for an unrelated gate.
+	 * Its netdev timestamp can predate this shared resource stall.
+	 */
+	m->tx_progress = jiffies;
+	if (READ_ONCE(m->connected))
+		netif_stop_queue(m->netdev);
+#if IS_ENABLED(CONFIG_MT7932_AWDL)
+	if (READ_ONCE(m->awdl.active))
+		netif_stop_queue(m->awdl.netdev);
+#endif
 }
 
 void mt_data_clean_locked(struct mt7932 *m)
@@ -30,15 +72,7 @@ void mt_data_clean_locked(struct mt7932 *m)
 		q->tail = (q->tail + 1) % q->count;
 		q->queued--;
 	}
-	if (READ_ONCE(m->connected) && mt_rf_allowed(m) && mt_bss_tx_allowed(m) &&
-	    !m->data_live[q->head] && q->queued < q->count - 1)
-		netif_wake_queue(m->netdev);
-#if IS_ENABLED(CONFIG_MT7932_AWDL)
-	if (READ_ONCE(m->awdl.active) && READ_ONCE(m->awdl.sync_enabled) &&
-	    READ_ONCE(m->awdl.slot_open) && !m->data_live[q->head] &&
-	    q->queued < q->count - 1)
-		netif_wake_queue(m->awdl.netdev);
-#endif
+	mt_data_wake_locked(m);
 }
 
 /*
@@ -95,6 +129,12 @@ void mt_bss_presence(struct mt7932 *m, const struct mt7932_event *event)
 		m->bss_absent_ms += jiffies_to_msecs(jiffies - m->bss_absent_since);
 	}
 	spin_lock_irqsave(&m->data_lock, flags);
+	/* With the window full, the time away doesn't count as time without progress. */
+	if (m->bss_absent && !body[1] && !mt_data_room_locked(m)) {
+		m->tx_progress += jiffies - m->bss_absent_since;
+		if (time_after(m->tx_progress, jiffies))
+			m->tx_progress = jiffies;
+	}
 	m->bss_absent = !!body[1];
 	m->bss_quota = body[2];
 	if (!mt_bss_tx_allowed(m)) {
@@ -106,6 +146,59 @@ void mt_bss_presence(struct mt7932 *m, const struct mt7932_event *event)
 	spin_unlock_irqrestore(&m->data_lock, flags);
 	dev_dbg_ratelimited(&m->pdev->dev, "BSS_PRESENCE: absent=%u quota=%u\n",
 			    !!body[1], body[2]);
+}
+
+void mt_data_charge_locked(struct mt7932 *m, unsigned int slot)
+{
+	lockdep_assert_held(&m->data_lock);
+	m->data_live[slot] = true;
+	m->data_token[slot] = true;
+	m->data_retired[slot] = false;
+	m->tx_tokens_pending++;
+}
+
+/* Only after mt_stop_host() joined both producers and the interrupt thread
+ * and a successful function reset revoked DMA. No reuse on this binding.
+ */
+void mt_data_reset(struct mt7932 *m)
+{
+	unsigned long flags;
+
+	/* Pairs with mt_data_prepare() publishing initialized TX state. */
+	if (!smp_load_acquire(&m->data_ready))
+		return;
+	spin_lock_irqsave(&m->data_lock, flags);
+	WRITE_ONCE(m->data_ready, false);
+	memset(m->data_token, 0, sizeof(m->data_token));
+	memset(m->data_live, 0, sizeof(m->data_live));
+	m->tx_tokens_pending = 0;
+	spin_unlock_irqrestore(&m->data_lock, flags);
+}
+
+/* A lost TX_FREE can block TX0 with an empty DMA ring. Never manufacture
+ * a completion on timeout. Use the driver's existing fenced reset path.
+ */
+void mt_data_timeout(struct net_device *netdev, unsigned int queue)
+{
+	struct mt7932 *m = *(struct mt7932 **)netdev_priv(netdev);
+	unsigned long flags;
+	bool stalled;
+
+	spin_lock_irqsave(&m->data_lock, flags);
+	stalled = mt_rf_allowed(m) && !m->idle.filtering &&
+		  !mt_data_room_locked(m) && netif_queue_stopped(netdev) &&
+		  time_after_eq(jiffies, m->tx_progress + netdev->watchdog_timeo);
+	if (netdev == m->netdev)
+		stalled &= READ_ONCE(m->connected) && !READ_ONCE(m->disconnecting) &&
+			   mt_bss_tx_allowed(m);
+#if IS_ENABLED(CONFIG_MT7932_AWDL)
+	else
+		stalled &= READ_ONCE(m->awdl.active) && READ_ONCE(m->awdl.sync_enabled) &&
+			   READ_ONCE(m->awdl.slot_open);
+#endif
+	spin_unlock_irqrestore(&m->data_lock, flags);
+	if (stalled)
+		mt_request_recovery(m, "transmit credits stalled");
 }
 
 void mt_data_complete(struct mt7932 *m, const u8 *packet, size_t length)
@@ -130,6 +223,8 @@ void mt_data_complete(struct mt7932 *m, const u8 *packet, size_t length)
 		if (token >= ARRAY_SIZE(m->data_live) || !m->data_live[token] || !m->data_token[token])
 			continue;
 		m->data_token[token] = false;
+		m->tx_tokens_pending--;
+		m->tx_progress = jiffies;
 		m->tx_released++;
 		if (m->data_retired[token])
 			m->data_live[token] = false;
@@ -161,7 +256,7 @@ netdev_tx_t mt_net_xmit(struct sk_buff *skb, struct net_device *netdev)
 	}
 	mt_data_clean_locked(m);
 	slot = q->head;
-	if (!mt_bss_tx_allowed(m) || m->data_live[slot] || q->queued >= q->count - 1) {
+	if (!mt_bss_tx_allowed(m) || !mt_data_room_locked(m)) {
 		netif_stop_queue(netdev);
 		mt_data_kick_locked(m);
 		spin_unlock_irqrestore(&m->data_lock, flags);
@@ -182,8 +277,7 @@ netdev_tx_t mt_net_xmit(struct sk_buff *skb, struct net_device *netdev)
 	desc->address = cpu_to_le32(lower_32_bits(dma));
 	desc->second = 0;
 	desc->info = cpu_to_le32(upper_32_bits(dma));
-	m->data_live[slot] = m->data_token[slot] = true;
-	m->data_retired[slot] = false;
+	mt_data_charge_locked(m, slot);
 	dma_wmb();
 	desc->control = cpu_to_le32((64 << 16) | BIT(30));
 	q->head = (slot + 1) % q->count;
@@ -193,7 +287,8 @@ netdev_tx_t mt_net_xmit(struct sk_buff *skb, struct net_device *netdev)
 	mt_bss_tx_account(m);
 	m->station_tx_packets++;
 	m->station_tx_bytes += skb->len;
-	if (!mt_bss_tx_allowed(m) || m->data_live[q->head] || q->queued >= q->count - 1)
+	mt_data_stop_full_locked(m);
+	if (!mt_bss_tx_allowed(m))
 		netif_stop_queue(netdev);
 	if (!netdev_xmit_more() || netif_queue_stopped(netdev) ||
 	    m->data_unkicked >= MT7932_TX_BATCH)
@@ -263,6 +358,11 @@ void mt_data_receive(struct mt7932 *m, const struct mt7932_rx_frame *frame)
 		m->netdev->stats.rx_dropped++;
 		goto unlock;
 	}
+	if (verdict == MT7932_RX_AMSDU_REFUSED) {
+		m->rx_amsdu_refused++;
+		m->netdev->stats.rx_dropped++;
+		goto unlock;
+	}
 	if (verdict == MT7932_RX_UNPROTECTED) {
 		m->rx_unprotected++;
 		m->netdev->stats.rx_dropped++;
@@ -270,6 +370,34 @@ void mt_data_receive(struct mt7932 *m, const struct mt7932_rx_frame *frame)
 				    "RX_UNPROTECTED_DROPPED: cipher=%u mismatch=%u\n",
 				    frame->sec_mode, frame->cipher_mismatch);
 		goto unlock;
+	}
+	if (m->idle.filtering) {
+		bool wake = false;
+
+		/* Still evidence of a live AP for the beacon timeout handler. */
+		spin_lock(&m->data_lock);
+		m->station_rx_packets++;
+		m->station_rx_time = jiffies;
+		spin_unlock(&m->data_lock);
+		m->idle.rx_validated++;
+		if (m->idle.match_enabled && !m->idle.matched && mt_rf_allowed(m) &&
+		    mt7932_magic_packet(frame->data, frame->length, m->mac))
+			wake = mt7932_s2idle_latch(&m->idle);
+		dev_dbg(&m->pdev->dev, "s2idle validated RX %u first match %d\n",
+			m->idle.rx_validated, wake);
+		spin_unlock_irqrestore(&m->response_lock, flags);
+		if (wake) {
+#if IS_ENABLED(CONFIG_MT7932_KUNIT_TEST)
+			if (m->idle_test_wake)
+				m->idle_test_wake(m);
+			else
+#endif
+				pm_system_wakeup();
+			spin_lock_irqsave(&m->response_lock, flags);
+			m->idle.pm_wakeup_calls++;
+			spin_unlock_irqrestore(&m->response_lock, flags);
+		}
+		return;
 	}
 	skb = netdev_alloc_skb_ip_align(m->netdev, frame->length);
 	if (!skb) {
@@ -293,7 +421,8 @@ void mt_data_receive(struct mt7932 *m, const struct mt7932_rx_frame *frame)
 	if (frame->signal_valid && signal > -128) {
 		m->station_signal = signal;
 		m->station_signal_valid = true;
-		mt_cqm_signal(m, signal);
+		if (!m->idle.requested)
+			mt_cqm_signal(m, signal);
 	}
 	if (frame->unicast && frame->rate_valid) {
 		struct rate_info *rate = &m->station_rx_rate;

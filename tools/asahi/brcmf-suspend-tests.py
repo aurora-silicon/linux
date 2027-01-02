@@ -77,16 +77,16 @@ struct brcmf_cfg80211_vif { unsigned long sme_state; struct wireless_dev wdev; s
 struct brcmf_if { struct brcmf_cfg80211_vif *vif; struct brcmf_pub *drvr; struct net_device *ndev;
  unsigned netif_stop; int netif_stop_lock, bsscfgidx; };
 struct device { void *data; };
-struct pci_dev { struct device dev; int irq; bool state_saved; unsigned short device; };
+struct pci_dev { struct device dev; int irq; bool state_saved, no_master; unsigned short device; };
 struct work_struct { bool queued, on_freezable_wq; };
-struct brcmf_pciedev_info { bool mbdata_completed, irq_ready, ready, timer, sleep_reset_blocked, setup_complete;
+struct brcmf_pciedev_info { bool mbdata_completed, d3_unacked, irq_ready, ready, timer, sleep_reset_blocked, setup_complete;
  bool setup_failed, reset_wanted, in_irq;
  bool wowl_irq, wowl_enabled, irq_wake_enabled, wowl_sleeping, fwseed, s2idle_d0;
  struct mutex l1_hold_lock;
  struct work_struct l1_hold_work;
  u8 l1_hold_mask;
  bool link_active;
- bool irq_allocated, unmasked, d3_suspended, have_msi, wowl_deep, wowl_deep_hot;
+ bool irq_allocated, unmasked, d3_suspended, resume_failed, have_msi, wowl_deep, wowl_deep_hot;
  int state, setup_wait, mbdata_resp_wait; struct { u32 ramsize; } *ci; struct pci_dev *pdev;
  struct { u32 tcm_base_address; } shared;
  struct { int intmask, mailboxmask, mailboxint, int_d2h_db, int_fn0; } *reginfo; };
@@ -272,6 +272,8 @@ static int last_resumed_err;
 static u32 tcm_shared;
 /* The SMC relays the radio's wake in this (firmware) sleep. */
 static bool apple_sleep_radio_wake_relayed(void) {return relayed;}
+#define APPLE_SLEEP_RADIO_WAKE_WIFI (1U << 0)
+static void apple_sleep_radio_wake_set(unsigned int mask, bool armed) {(void)mask; (void)armed;}
 /* The last word of the dongle's RAM: the shared area's address, if the firmware kept it. */
 static u32 brcmf_pcie_read_ram32(struct brcmf_pciedev_info *d,u32 off) {
  assert(device_present && off==d->ci->ramsize-4);return tcm_shared;}
@@ -317,6 +319,15 @@ static void brcmf_pcie_write_pcie32(struct brcmf_pciedev_info *d,int r,u32 v) {
 static void brcmf_pcie_select_core(struct brcmf_pciedev_info *d,int c) {(void)d;(void)c;}
 static void brcmf_pcie_hostready(struct brcmf_pciedev_info *d) {assert(d->irq_ready);d->ready=true;}
 static void brcmf_chip_detach(void *c) {(void)c;}
+static unsigned chip_resets;
+static void pci_clear_master(struct pci_dev *p) {p->no_master=true;}
+static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *d) {d->irq_allocated=d->have_msi=false;}
+/* Only a chip that is still there may be reset, before its rings are freed, and
+ * with MSI off: on BCM4388 the reset can take the host down otherwise. */
+static void brcmf_pcie_reset_device(struct brcmf_pciedev_info *d) {
+ assert(device_present && d->ci && d->pdev->no_master && !removes);
+ assert(!d->irq_allocated && !d->have_msi);chip_resets++;
+}
 static void brcmf_pcie_remove(struct pci_dev *p) {(void)p;removes++;}
 static int brcmf_pcie_probe(struct pci_dev *p,void *id) {(void)p;(void)id;probes++;return probe_error;}
 /* Not a J713 sleep unless explicitly enabled: the radio sleep hooks do nothing. */
@@ -446,6 +457,7 @@ static void brcmf_keepalive_start(struct brcmf_if *i,int n) {(void)i;(void)n;can
 #define cancel_delayed_work_sync(w) ((void)(w))
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
+static void brcmf_ps_nap_pause(struct brcmf_cfg80211_info *c) {(void)c;}
 static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *c,struct brcmf_if *i) {(void)c;(void)i;}
 '''
 
@@ -469,6 +481,7 @@ static void reset(void) {
  devinfo.shared.tcm_base_address=0x800;tcm_shared=0;relayed=false;
  country_gets=sets=bands=txflows=creates=cancels=removes=probes=0;
  failure=translation=d0_error=probe_error=wake_error=save_error=aspm_disable_error=0;
+ pdev.no_master=false;chip_resets=0;
  ack=true;retain=1;d3_informs=d0_informs=aspm_disables=aspm_restores=0;aspm_suppressed_mask=0;aspm_at_pci_save=0;
  wq_frozen=false;l1_hold_cancels=0;
  pm_suspend_target_state=PM_SUSPEND_TO_IDLE;feats=0;wakeup_enabled=true;
@@ -716,8 +729,27 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
  reset();devinfo.fwseed=true;pm_suspend_target_state=PM_SUSPEND_ON;
  assert(!brcmf_pcie_pm_enter_D3(&device) && d3_informs==1 && !devinfo.s2idle_d0);
  assert(devinfo.state==BRCMFMAC_PCIE_STATE_DOWN && !pdev.state_saved);cases++;
- reset();ack=false;assert(brcmf_pcie_pm_enter_D3(&device)==-EIO);
- assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer && !ndev[0].stopped);cases++;
+ /* A firmware that doesn't answer the D3 message stops the sleep only where
+  * the sleep needs it: WoWLAN, or a radio the platform keeps alive. */
+ for(int owned=0;owned<2;owned++) {
+  reset();ack=false;sleep_owned=owned;devinfo.wowl_enabled=!owned;
+  assert(brcmf_pcie_pm_enter_D3(&device)==-EIO);
+  assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer && !ndev[0].stopped);
+  assert(!devinfo.d3_unacked && !pdev.no_master && !devinfo.d3_suspended);cases++;
+ }
+ /* Otherwise the sleep goes on without DMA. The resume never continues with that
+  * firmware, even if the chip kept its power: reset it if it did, then reprobe. */
+ for(int kept=0;kept<3;kept++)for(int fail=0;fail<2;fail++) {
+  reset();ack=false;assert(!brcmf_pcie_pm_enter_D3(&device));
+  assert(devinfo.d3_unacked && pdev.no_master && devinfo.d3_suspended && !devinfo.irq_ready);
+  assert(devinfo.state==BRCMFMAC_PCIE_STATE_DOWN && ndev[0].stopped && msgbuf.tx_suspended);
+  retain=kept==2?0xffffffffU:kept;probe_error=fail?-EIO:0;
+  assert(brcmf_pcie_pm_leave_D3(&device)==probe_error);
+  assert(removes==1 && probes==1 && !d0_informs && chip_resets==(kept==1));cases++;
+ }
+ /* An answered D3 keeps the hot resume and bus mastering. */
+ reset();assert(!brcmf_pcie_pm_enter_D3(&device) && !devinfo.d3_unacked && !pdev.no_master);
+ assert(!brcmf_pcie_pm_leave_D3(&device) && d0_informs==1 && !removes && !chip_resets);cases++;
  for(int cold=0;cold<2;cold++)for(int fail=0;fail<2;fail++) {
   reset();assert(!brcmf_pcie_pm_enter_D3(&device));retain=!cold;d0_error=cold?0:-EIO;
   probe_error=fail?-EIO:0;assert(brcmf_pcie_pm_leave_D3(&device)==probe_error);
@@ -903,29 +935,48 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
  assert(reset_allows==2 && kicks==2);
  assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_WAKE_THREAD);cases++;
  /* Losing a D0 endpoint leaves the same binding in place. Clear WoWLAN
-  * as wiphy resume does, then try plain s2idle with or without the link.
-  * A plausible mask cannot validate the old rings or restart TX. */
+  * as wiphy resume does, then run another sleep cycle with or without the
+  * link back: system suspend must succeed, cfg80211 must refuse WoWLAN
+  * without issuing firmware commands, and the dead binding must never touch
+  * BARs, validate stale rings, restart TX, or drop the reset block. */
  for(int present=0;present<2;present++)for(int wowl=1;wowl>=0;wowl--) {
-  reset();devinfo.fwseed=true;devinfo.wowl_irq=true;devinfo.wowl_enabled=wowl;
+  static struct cfg80211_wowlan magic={.magic_pkt=true};
+  reset();devinfo.fwseed=true;pdev.device=BRCM_PCIE_4378_DEVICE_ID;
+  devinfo.wowl_irq=true;devinfo.wowl_deep_hot=true;devinfo.wowl_enabled=wowl;
   assert(!brcmf_pcie_pm_prepare(&device));
   assert(!brcmf_pcie_pm_enter_D3(&device));
   assert(!brcmf_pcie_pm_suspend_noirq(&device));
   device_present=false;
   assert(brcmf_pcie_pm_leave_D3(&device)==-ENODEV);
+  assert(devinfo.resume_failed);
   devinfo.wowl_enabled=false;
   devinfo.reset_wanted=true;
   unsigned writes=bar_writes;
+  unsigned disables=aspm_disables;
   brcmf_pcie_pm_complete(&device);
-  device_present=present;retain=1;
-  assert(brcmf_pcie_pm_prepare(&device)==-ENODEV);
+  device_present=present;retain=1;relayed=true;pm_suspend_target_state=PM_SUSPEND_ON;
+  bus.wowl_deep_relay=true;wowl_offs=wowl_configs=0;feats=BIT(BRCMF_FEAT_WOWL);
+  assert(!brcmf_pcie_pm_prepare(&device));
+  assert(!bus.wowl_deep_relay && aspm_disables==disables);
+  assert(brcmf_cfg80211_suspend(&wiphy,&magic)==1 && !cfg.suspended && wowl_offs==1 && !wowl_configs);
+  assert(!brcmf_cfg80211_suspend(&wiphy,NULL) && cfg.suspended && wowl_offs==2 && !wowl_configs);
+  assert(!brcmf_pcie_pm_enter_D3(&device));
+  assert(!brcmf_pcie_pm_suspend_noirq(&device));
+  assert(!brcmf_pcie_pm_leave_D3(&device));
+  brcmf_pcie_pm_complete(&device);
   assert(bus.state==BRCMF_BUS_DOWN && msgbuf.tx_suspended && ndev[0].stopped);
   assert(!ndev[0].wakes && !devinfo.timer && !kicks);
   assert(ndev[1].stopped && !ndev[1].wakes && !d0_informs && !d3_informs);
-  assert(devinfo.state==BRCMFMAC_PCIE_STATE_DOWN && devinfo.d3_suspended);
+  assert(devinfo.state==BRCMFMAC_PCIE_STATE_DOWN && devinfo.d3_suspended && devinfo.resume_failed);
   assert(!devinfo.irq_ready && !devinfo.irq_wake_enabled && !irq_depth);
   assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_NONE);
   assert(!bar_reads && bar_writes==writes && !removes && !probes);
-  assert(devinfo.sleep_reset_blocked && !reset_allows && !reset_requests);cases++;
+  assert(devinfo.sleep_reset_blocked && !reset_allows && !reset_requests);
+  /* Managed radio-retention still rejects a dead endpoint on enter/leave. */
+  sleep_owned=true;resumed_calls=0;last_resumed_err=0;
+  assert(brcmf_pcie_pm_enter_D3(&device)==-ENODEV);
+  assert(brcmf_pcie_pm_leave_D3(&device)==-ENODEV && resumed_calls==1 && last_resumed_err==-ENODEV);
+  assert(!bar_reads && bar_writes==writes);cases++;
  }
  /* If the radio rail was cut during s2idle (intmask reads 0 or 0xffffffff
   * after pci_restore_state), s2idle_d0 resume falls through to cold reprobe
@@ -1089,12 +1140,17 @@ def main():
                                               's2idle-l1-prepare', 's2idle-l1-complete',
                                               'unassoc-l1-hold', 'unassoc-l1-release',
                                               'unassoc-l1-suspend-freeze', 'unassoc-l1-d3-sync',
-                                              'lost-link-prepare', 'lost-link-reset',
+                                              'lost-link-prepare', 'lost-link-enter',
+                                              'lost-link-leave', 'lost-link-reset',
+                                              'bus-down-suspend',
                                               'd0-early-wowl', 'd0-early-plain',
                                               'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
                                               's2idle-d0-absent-bar0', 's2idle-d0-cold-reprobe',
                                               's2idle-d0-allones-reprobe', 'wowl-deep-relay',
-                                              'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm'])
+                                              'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm',
+                                              'd3-timeout-refuse', 'd3-timeout-wowl', 'd3-timeout-dma',
+                                              'd3-timeout-hot', 'd3-timeout-reset',
+                                              'd3-timeout-irq'])
     args = parser.parse_args()
     sources = {name: (DRIVER / (name + '.c')).read_text()
                for name in ('cfg80211', 'core', 'pcie', 'msgbuf')}
@@ -1186,9 +1242,22 @@ def main():
                             '\tbrcmf_pcie_l1_hold_sync(devinfo);\n', '')
     elif args.mutation == 'tx-drain':
         body = body.replace('netif_tx_disable(ifp->ndev);', '(void)ifp;')
-    elif args.mutation in ('lost-link-prepare', 'lost-link-reset'):
-        result = 'return -ENODEV;' if args.mutation == 'lost-link-prepare' else 'return;'
-        body = body.replace('if (READ_ONCE(devinfo->d3_suspended))\n\t\t' + result, '')
+    elif args.mutation == 'lost-link-prepare':
+        body = body.replace(
+            'if (READ_ONCE(devinfo->d3_suspended)) {\n'
+            '\t\tbus->wowl_deep_relay = false;\n'
+            '\t\treturn 0;\n'
+            '\t}', '')
+    elif args.mutation == 'lost-link-enter':
+        body = body.replace(
+            'if (READ_ONCE(devinfo->d3_suspended))\n'
+            '\t\treturn apple_radio_sleep_owned(dev) ? -ENODEV : 0;', '')
+    elif args.mutation == 'lost-link-leave':
+        body = body.replace('if (devinfo->resume_failed) {', 'if (false) {')
+    elif args.mutation == 'lost-link-reset':
+        body = body.replace('if (READ_ONCE(devinfo->d3_suspended))\n\t\treturn;', '')
+    elif args.mutation == 'bus-down-suspend':
+        body = body.replace('if (cfg->pub->bus_if->state != BRCMF_BUS_UP) {', 'if (false) {')
     elif args.mutation in ('d0-early-wowl', 'd0-early-plain'):
         keep = 's2idle_d0' if args.mutation == 'd0-early-wowl' else 'wowl_sleeping'
         body = body.replace('if (devinfo->wowl_sleeping || devinfo->s2idle_d0)',
@@ -1218,6 +1287,19 @@ def main():
         body = body.replace('if (!intmask || intmask == 0xffffffff)', 'if (false)')
     elif args.mutation == 's2idle-d0-allones-reprobe':
         body = body.replace('if (!intmask || intmask == 0xffffffff)', 'if (!intmask)')
+    elif args.mutation == 'd3-timeout-refuse':
+        body = body.replace('if (devinfo->wowl_enabled || apple_radio_sleep_owned(dev)) {', 'if (true) {')
+    elif args.mutation == 'd3-timeout-wowl':
+        body = body.replace('if (devinfo->wowl_enabled || apple_radio_sleep_owned(dev)) {',
+                            'if (apple_radio_sleep_owned(dev)) {')
+    elif args.mutation == 'd3-timeout-dma':
+        body = body.replace('\t\tpci_clear_master(devinfo->pdev);\n', '')
+    elif args.mutation == 'd3-timeout-hot':
+        body = body.replace('if (devinfo->d3_unacked) {', 'if (false) {')
+    elif args.mutation == 'd3-timeout-reset':
+        body = body.replace('\t\t\tbrcmf_pcie_reset_device(devinfo);\n', '\t\t\t;\n')
+    elif args.mutation == 'd3-timeout-irq':
+        body = body.replace('\t\t\tbrcmf_pcie_release_irq(devinfo);\n', '')
     code = PREFIX.replace('/* STOP_REASONS */', reasons) + CALLBACK_STUBS + body + MAIN
 
     def run(out):
