@@ -246,6 +246,8 @@ struct dcpaud_card {
 	struct snd_pcm_chmap_elem selected_chmap;
 	struct snd_dma_buffer *void_dmab;
 };
+/* hw_params and hw_free finish a stop first: no stream of these checks ever ran */
+static int dcp_pcm_sync_stop(struct snd_pcm_substream *substream) { return 0; }
 static const struct snd_pcm_hardware dcp_pcm_hw = { .formats = PLUGGED_FORMATS };
 static const struct snd_pcm_hardware dcp_pcm_hw_unplugged = { .formats = UNPLUGGED_FORMATS };
 static int init_error, info_errors[2], reads, rules, dma_opens, dma_releases, dma_inits, dma_pins;

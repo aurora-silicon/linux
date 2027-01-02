@@ -10,6 +10,7 @@
 #include <kunit/platform_device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/kthread.h>
 
 struct dcpaud_link_test {
 	bool link_on;
@@ -24,7 +25,7 @@ struct dcpaud_link_test {
 	struct dma_device dma;
 	struct dma_chan channel;
 	struct dma_async_tx_descriptor desc;
-	char sequence[24];
+	char sequence[32];
 	unsigned int nsequence;
 	struct device *dev;
 	/* The runtime PM usage count when the DMA's end was waited for */
@@ -32,9 +33,14 @@ struct dcpaud_link_test {
 	/* Only a bounded wait for the DMA's end fails, or every one does */
 	bool slow;
 	bool stuck;
-	/* A stream another thread STARTs during that wait, and its result */
-	struct snd_pcm_substream *start_in_drain;
-	int start_ret;
+	/* What another thread does with the stream during that wait, and its result */
+	int (*in_drain)(struct snd_pcm_substream *sub);
+	struct snd_pcm_substream *sub;
+	struct task_struct *thread;
+	struct completion thread_done;
+	/* How long the wait lasts at most, if the other thread does not end before */
+	unsigned int in_drain_ms;
+	int thread_ret;
 	/* A link call that fails, and that it does */
 	bool fail;
 	enum dcp_audio_link fail_op;
@@ -164,6 +170,8 @@ static struct dcp_audio *dcpaud_link_setup(struct kunit *test, struct platform_d
 	t->dev = dcpaud->dev;
 	t->usage_at_drain = -1;
 	t->link_live = true;
+	/* Long enough for a thread that nothing holds back */
+	t->in_drain_ms = 200;
 	t->sio = true;
 	t->channel.device = &t->dma;
 	t->dma.device_terminate_all = dcpaud_link_test_terminate;
@@ -235,6 +243,7 @@ static struct snd_pcm_substream *dcpaud_link_test_open(struct kunit *test,
 	cpriv->dcp_dev = dcpaud->dcp_dev;
 	cpriv->substream = sub;
 	mutex_init(&cpriv->runtime_lock);
+	mutex_init(&cpriv->stop_lock);
 	INIT_DELAYED_WORK(&cpriv->void_work, dcpaud_void_work);
 	pcm->card = card;
 	pcm->private_data = dcpaud;
@@ -257,6 +266,7 @@ static void dcpaud_disconnect_sync_completes_live_owner(struct kunit *test)
 	audio->connected = false;
 	audio->link_prepared = true;
 	audio->link_started = true;
+	dcpaud_substream_card(sub)->stop = DCPAUD_STOP_DUE;
 	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
 	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "DwSC");
 	KUNIT_EXPECT_FALSE(test, audio->link_prepared);
@@ -275,6 +285,7 @@ static void dcpaud_gone_service_drops_link(struct kunit *test)
 	audio->link_prepared = true;
 	audio->link_started = true;
 	dcpaud_link_current->link_live = false;
+	dcpaud_substream_card(sub)->stop = DCPAUD_STOP_DUE;
 	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
 	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "D");
 	KUNIT_EXPECT_FALSE(test, audio->link_prepared);
@@ -291,6 +302,7 @@ static void dcpaud_link_test_held_stop(struct kunit *test, struct dcp_audio *aud
 	audio->link_prepared = true;
 	audio->link_started = true;
 	audio->dma_cleared = true;
+	dcpaud_substream_card(sub)->stop = DCPAUD_STOP_DUE;
 	/* The stream's PM reference, carried by the cleared DMA */
 	pm_runtime_get_noresume(audio->dev);
 	dcpaud_substream_card(sub)->pm_held = true;
@@ -623,6 +635,7 @@ static void dcpaud_close_keeps_held_silence(struct kunit *test)
 	cpriv->dcp_dev = audio->dcp_dev;
 	cpriv->substream = sub;
 	mutex_init(&cpriv->runtime_lock);
+	mutex_init(&cpriv->stop_lock);
 	cpriv->runtime_live = true;
 	INIT_DELAYED_WORK(&cpriv->void_work, dcpaud_void_work);
 	pcm->card = card;
@@ -794,6 +807,7 @@ static void dcpaud_link_test_pcm(struct kunit *test, struct dcp_audio *audio,
 		cpriv->dcpaud = audio;
 		cpriv->dcp_dev = audio->dcp_dev;
 		mutex_init(&cpriv->runtime_lock);
+		mutex_init(&cpriv->stop_lock);
 		INIT_DELAYED_WORK(&cpriv->void_work, dcpaud_void_work);
 		sub->pcm->card = card;
 	} else {
@@ -1185,21 +1199,43 @@ static void dcpaud_start_again_takes_power_once(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(usage), 0);
 }
 
+static int dcpaud_link_test_thread(void *data)
+{
+	struct dcpaud_link_test *t = dcpaud_link_current;
+
+	/* The stubs are the test's */
+	current->kunit_test = data;
+	t->thread_ret = t->in_drain(t->sub);
+	current->kunit_test = NULL;
+	complete_all(&t->thread_done);
+	return 0;
+}
+
 /* The DMA's end waited for: b bounded, u until it ended */
 static int dcpaud_link_test_drain_result(struct dma_chan *chan, bool bounded)
 {
 	struct dcpaud_link_test *t = dcpaud_link_current;
 
 	dcpaud_link_record(bounded ? 'b' : 'u');
-	if (t->start_in_drain) {
-		struct snd_pcm_substream *sub = t->start_in_drain;
-
-		t->start_in_drain = NULL;
-		snd_pcm_stream_lock_irq(sub);
-		t->start_ret = dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_START);
-		snd_pcm_stream_unlock_irq(sub);
+	if (t->in_drain && !t->thread) {
+		init_completion(&t->thread_done);
+		t->thread = kthread_run(dcpaud_link_test_thread, current->kunit_test,
+					"dcpaud-test");
+		if (IS_ERR(t->thread))
+			return 0;
+		wait_for_completion_timeout(&t->thread_done, msecs_to_jiffies(t->in_drain_ms));
+		dcpaud_link_record('e');
 	}
 	return t->stuck || (bounded && t->slow) ? -EBUSY : 0;
+}
+
+/* Until the other thread has ended: it uses the test's stream and stubs */
+static void dcpaud_link_test_join(struct kunit *test)
+{
+	struct dcpaud_link_test *t = dcpaud_link_current;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->thread);
+	wait_for_completion(&t->thread_done);
 }
 
 /*
@@ -1229,41 +1265,177 @@ static void dcpaud_failed_start_ends_dma(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(usage), 0);
 }
 
-/* A drop waits while another thread prepares and STARTs: that DMA is ended by its own STOP */
+static int dcpaud_link_test_start(struct snd_pcm_substream *sub)
+{
+	int ret;
+
+	snd_pcm_stream_lock_irq(sub);
+	ret = dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_START);
+	snd_pcm_stream_unlock_irq(sub);
+	return ret;
+}
+
+static int dcpaud_link_test_prepare_start(struct snd_pcm_substream *sub)
+{
+	int ret = dcp_pcm_native_prepare(sub);
+
+	return ret ? ret : dcpaud_link_test_start(sub);
+}
+
+/* F: the PCM core frees the buffer next */
+static int dcpaud_link_test_pcm_hw_free(struct snd_pcm_substream *sub)
+{
+	int ret = dcp_pcm_native_hw_free(sub);
+
+	dcpaud_link_record('F');
+	return ret;
+}
+
+/* The stream of the last START runs on its link, with its power */
+static void dcpaud_link_test_plays(struct kunit *test, struct dcp_audio *audio)
+{
+	KUNIT_EXPECT_TRUE(test, audio->stream_dma);
+	KUNIT_EXPECT_FALSE(test, audio->dma_cleared);
+	KUNIT_EXPECT_FALSE(test, audio->silence_running);
+	KUNIT_EXPECT_TRUE(test, audio->link_prepared);
+	KUNIT_EXPECT_TRUE(test, audio->link_started);
+	KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 1);
+}
+
+static struct snd_pcm_substream *dcpaud_link_test_stopped(struct kunit *test,
+							  struct dcp_audio *audio,
+							  unsigned int channels)
+{
+	struct snd_pcm_substream *sub = dcpaud_link_test_idle(test, audio, channels);
+
+	sub->runtime->dma_area = kunit_kzalloc(test, 64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sub->runtime->dma_area);
+	sub->runtime->dma_bytes = 64;
+	audio->silence = kunit_kzalloc(test, DCPAUD_SILENCE_BYTES, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, audio->silence);
+	kunit_activate_static_stub(test, dcpaud_drain, dcpaud_link_test_drain_result);
+	dcpaud_link_current->sub = sub;
+	KUNIT_ASSERT_EQ(test, dcpaud_link_test_prepare_start(sub), 0);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_STOP), 0);
+	dcpaud_link_current->nsequence = 0;
+	memset(dcpaud_link_current->sequence, 0, sizeof(dcpaud_link_current->sequence));
+	return sub;
+}
+
+/* A drop waits for the DMA's end while another thread prepares and STARTs the stream */
 static void dcpaud_start_during_sync_stop(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_stopped(test, audio, 6);
+	struct dcpaud_link_test *t = dcpaud_link_current;
+
+	t->in_drain = dcpaud_link_test_prepare_start;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
+	dcpaud_link_test_join(test);
+	KUNIT_EXPECT_EQ(test, t->thread_ret, 0);
+	/* The old link ended whole, then the new one came up */
+	KUNIT_EXPECT_STREQ(test, t->sequence, "uewSCGPQTd");
+	dcpaud_link_test_plays(test, audio);
+
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_STOP), 0);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
+	KUNIT_EXPECT_FALSE(test, audio->stream_dma);
+	KUNIT_EXPECT_FALSE(test, audio->link_prepared);
+	KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 0);
+}
+
+/* The same for a stopped stereo stream, which the held link's silence follows */
+static void dcpaud_start_during_held_sync_stop(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_stopped(test, audio, 2);
+	struct dcpaud_link_test *t = dcpaud_link_current;
+
+	/* Slow: the wait outside the link lock, in the drain after the bounded one */
+	t->slow = true;
+	t->in_drain = dcpaud_link_test_prepare_start;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
+	dcpaud_link_test_join(test);
+	KUNIT_EXPECT_EQ(test, t->thread_ret, 0);
+	KUNIT_EXPECT_STREQ(test, t->sequence, "IXbeuQ");
+	dcpaud_link_test_plays(test, audio);
+}
+
+/* A sync_stop that comes after the next START leaves it alone */
+static void dcpaud_link_test_late_sync_stop(struct kunit *test, unsigned int channels)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_stopped(test, audio, channels);
+	struct dcpaud_link_test *t = dcpaud_link_current;
+
+	KUNIT_ASSERT_EQ(test, dcpaud_link_test_prepare_start(sub), 0);
+	t->nsequence = 0;
+	memset(t->sequence, 0, sizeof(t->sequence));
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
+	KUNIT_EXPECT_STREQ(test, t->sequence, "");
+	dcpaud_link_test_plays(test, audio);
+}
+
+static void dcpaud_late_sync_stop_keeps_surround(struct kunit *test)
+{
+	dcpaud_link_test_late_sync_stop(test, 6);
+}
+
+static void dcpaud_late_sync_stop_keeps_stereo(struct kunit *test)
+{
+	dcpaud_link_test_late_sync_stop(test, 2);
+}
+
+/* A START without a prepare is refused as long as an earlier stop is in progress */
+static void dcpaud_start_refused_during_sync_stop(struct kunit *test)
 {
 	struct platform_device *pdev;
 	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
 	struct snd_pcm_substream *sub = dcpaud_link_test_idle(test, audio, 6);
 	struct dcpaud_link_test *t = dcpaud_link_current;
-	atomic_t *usage = &audio->dev->power.usage_count;
 
 	kunit_activate_static_stub(test, dcpaud_drain, dcpaud_link_test_drain_result);
-	KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_START), 0);
-	KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_STOP), 0);
-	t->start_in_drain = sub;
-	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
-	KUNIT_EXPECT_EQ(test, t->start_ret, 0);
-	KUNIT_EXPECT_TRUE(test, audio->stream_dma);
-	KUNIT_EXPECT_EQ(test, atomic_read(usage), 1);
-
-	t->nsequence = 0;
-	memset(t->sequence, 0, sizeof(t->sequence));
-	KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_STOP), 0);
-	KUNIT_EXPECT_STREQ(test, t->sequence, "X");
-	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
-	KUNIT_EXPECT_EQ(test, atomic_read(usage), 0);
-
-	/* A failed START is not tried again before its own DMA has ended */
+	t->sub = sub;
 	t->fail = true;
 	t->fail_op = DCP_AUDIO_LINK_DID_START;
 	KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_START), -EIO);
 	t->fail = false;
-	t->start_in_drain = sub;
+	/* Nothing holds it back: as long as a slow machine takes */
+	t->in_drain_ms = 60 * MSEC_PER_SEC;
+	t->in_drain = dcpaud_link_test_start;
 	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
-	KUNIT_EXPECT_EQ(test, t->start_ret, -EPIPE);
+	dcpaud_link_test_join(test);
+	KUNIT_EXPECT_EQ(test, t->thread_ret, -EPIPE);
 	KUNIT_EXPECT_FALSE(test, audio->stream_dma);
-	KUNIT_EXPECT_EQ(test, atomic_read(usage), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 0);
+}
+
+static int dcpaud_link_test_hw_params(struct snd_pcm_substream *sub)
+{
+	static struct snd_pcm_hw_params params;
+
+	return dcp_pcm_native_hw_params(sub, &params);
+}
+
+/* New parameters end the old link only once its stop is finished */
+static void dcpaud_hw_params_waits_for_sync_stop(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *audio = dcpaud_link_setup(test, &pdev);
+	struct snd_pcm_substream *sub = dcpaud_link_test_stopped(test, audio, 6);
+	struct dcpaud_link_test *t = dcpaud_link_current;
+
+	/* The sink went: no element to select */
+	audio->connected = false;
+	t->in_drain = dcpaud_link_test_hw_params;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_sync_stop(sub), 0);
+	dcpaud_link_test_join(test);
+	KUNIT_EXPECT_EQ(test, t->thread_ret, 0);
+	KUNIT_EXPECT_STREQ(test, t->sequence, "uewSC");
+	KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 0);
 }
 
 static int dcpaud_link_test_pcm_open(struct snd_pcm_substream *sub)
@@ -1294,13 +1466,6 @@ static int dcpaud_link_test_pcm_hw_params(struct snd_pcm_substream *sub,
 					  struct snd_pcm_hw_params *params)
 {
 	return 0;
-}
-
-/* F: the PCM core frees the buffer next */
-static int dcpaud_link_test_pcm_hw_free(struct snd_pcm_substream *sub)
-{
-	dcpaud_link_record('F');
-	return dcp_pcm_native_hw_free(sub);
 }
 
 static const struct snd_pcm_ops dcpaud_link_test_pcm_ops = {
@@ -1346,6 +1511,7 @@ static void dcpaud_failed_start_drains_before_free(struct kunit *test)
 	cpriv->dcpaud = audio;
 	cpriv->dcp_dev = audio->dcp_dev;
 	mutex_init(&cpriv->runtime_lock);
+	mutex_init(&cpriv->stop_lock);
 	INIT_DELAYED_WORK(&cpriv->void_work, dcpaud_void_work);
 	audio->connected = true;
 	audio->chan = &dcpaud_link_current->channel;
@@ -1481,6 +1647,11 @@ static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_start_again_takes_power_once),
 	KUNIT_CASE(dcpaud_failed_start_ends_dma),
 	KUNIT_CASE(dcpaud_start_during_sync_stop),
+	KUNIT_CASE(dcpaud_start_during_held_sync_stop),
+	KUNIT_CASE(dcpaud_late_sync_stop_keeps_surround),
+	KUNIT_CASE(dcpaud_late_sync_stop_keeps_stereo),
+	KUNIT_CASE(dcpaud_start_refused_during_sync_stop),
+	KUNIT_CASE(dcpaud_hw_params_waits_for_sync_stop),
 	KUNIT_CASE(dcpaud_failed_start_drains_before_free),
 	KUNIT_CASE(dcpaud_sleep_keeps_undrained_stream),
 	KUNIT_CASE(dcpaud_sleep_keeps_undrained_cleared_dma),
