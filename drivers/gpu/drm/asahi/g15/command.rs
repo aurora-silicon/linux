@@ -33,7 +33,7 @@ use kernel::{prelude::*, sync::Arc, xarray};
 
 use super::wire as uapi;
 
-use super::{gate, hw};
+use super::{gate, hw, proof::cover, proof::ProofCache};
 use crate::{file, mmu, timestamp, util::AnyBitPattern, util::Reader};
 
 /// Largest command buffer.
@@ -151,6 +151,7 @@ pub(crate) struct Context<'a> {
 
 struct CheckedContext<'a, 'b> {
     vm: &'a mut mmu::VmReadGuard<'b>,
+    proofs: &'a mut ProofCache,
     usc_base: u64,
 }
 
@@ -387,47 +388,10 @@ impl Timestamps<'_> {
     }
 }
 
-/// Checks that `[start, end)` (rounded out to pages) is user memory mapped with the requested
-/// GPU access: a driver range ENOENT, outside the user range EINVAL, an unmapped page ENOENT, a
-/// page without the access EACCES.
-pub(crate) fn cover(
-    vm: &mut mmu::VmReadGuard<'_>,
-    start: u64,
-    end: u64,
-    read: bool,
-    write: bool,
-) -> Result {
-    let mask = mmu::UAT_PGMSK as u64;
-    if end <= start {
-        return Err(EINVAL);
-    }
-    let first = start & !mask;
-    let last = end.checked_add(mask).ok_or(EINVAL)? & !mask;
-    // Every G15 driver mapping of a user VM is a client alias inside the fixed reserved ranges
-    // (`vm::ClientAlias::check`), so testing those three ranges finds every driver range without
-    // walking the alias mappings under the VM's lifetime lock on each span.
-    if super::vm::reserved_ranges()
-        .iter()
-        .any(|reserved| first < reserved.end && reserved.start < last)
-    {
-        return Err(ENOENT);
-    }
-    let range = hw::USER_RANGE;
-    if first < range.start || last > range.end {
-        return Err(EINVAL);
-    }
-    if vm.covers_range(first, last - first, read, write) {
-        Ok(())
-    } else if vm.covers_range(first, last - first, false, false) {
-        Err(EACCES)
-    } else {
-        Err(ENOENT)
-    }
-}
-
 /// Attachment spans, 128-byte granular, actually mapped with `write` or read access.
 fn check_attachments(
     vm: &mut mmu::VmReadGuard<'_>,
+    proofs: &mut ProofCache,
     list: &[uapi::drm_asahi_attachment],
     write: bool,
 ) -> Result {
@@ -444,7 +408,7 @@ fn check_attachments(
         if (last - first) / 128 > u64::from(u32::MAX) {
             return Err(EINVAL);
         }
-        cover(vm, first, last, !write, write)?;
+        cover(vm, proofs, first, last, !write, write)?;
     }
     Ok(())
 }
@@ -496,6 +460,7 @@ fn check_render(
     allowed: u32,
 ) -> Result<bool> {
     let vm = &mut *context.vm;
+    let proofs = &mut *context.proofs;
     let tile_buffer = u32::from(cmd.sample_size_B)
         * u32::from(cmd.utile_width_px)
         * u32::from(cmd.utile_height_px)
@@ -534,16 +499,16 @@ fn check_render(
     if vdm & 3 != 0 || !compact(vdm) || scissor == 0 || scissor & 7 != 0 {
         return Err(EINVAL);
     }
-    cover(vm, vdm, vdm + 4, true, false)?;
+    cover(vm, proofs, vdm, vdm + 4, true, false)?;
     gate::vdm(vm, vdm)?;
-    cover(vm, scissor, scissor.checked_add(8).ok_or(EINVAL)?, true, false)?;
+    cover(vm, proofs, scissor, scissor.checked_add(8).ok_or(EINVAL)?, true, false)?;
     if cmd.isp_dbias_base != 0 {
         let base = cmd.isp_dbias_base;
-        cover(vm, base, base.checked_add(8).ok_or(EINVAL)?, true, false)?;
+        cover(vm, proofs, base, base.checked_add(8).ok_or(EINVAL)?, true, false)?;
     }
     if cmd.isp_oclqry_base != 0 {
         let base = cmd.isp_oclqry_base & !15;
-        cover(vm, base, base.checked_add(8).ok_or(EINVAL)?, false, true)?;
+        cover(vm, proofs, base, base.checked_add(8).ok_or(EINVAL)?, false, true)?;
     }
     for program in [&cmd.bg, &cmd.eot, &cmd.partial_bg, &cmd.partial_eot] {
         if program.usc == 0 {
@@ -555,6 +520,7 @@ fn check_render(
             .ok_or(EINVAL)?;
         cover(
             vm,
+            proofs,
             address,
             address.checked_add(64).ok_or(EINVAL)?,
             true,
@@ -575,6 +541,7 @@ fn check_compute(
     attachments: &[uapi::drm_asahi_attachment],
 ) -> Result {
     let vm = &mut *context.vm;
+    let proofs = &mut *context.proofs;
     let (base, end) = (cmd.cdm_ctrl_stream_base, cmd.cdm_ctrl_stream_end);
     if cmd.flags != 0
         || cmd.sampler_count != 0
@@ -586,9 +553,9 @@ fn check_compute(
     {
         return Err(EINVAL);
     }
-    cover(vm, base, end, true, false)?;
-    gate::cdm(vm, context.usc_base, base)?;
-    check_attachments(vm, attachments, true)
+    cover(vm, proofs, base, end, true, false)?;
+    gate::cdm(vm, proofs, context.usc_base, base)?;
+    check_attachments(vm, proofs, attachments, true)
 }
 
 /// Resolves the timestamps and EXACT_PRIOR ordinals of a structurally valid stream
@@ -660,8 +627,14 @@ pub(crate) fn prepare<'a>(
 
 impl Prepared<'_> {
     /// Checks each command's spans, programs and stream gates, with a job reference on the VM
-    /// already held so that the checked mappings are retained until the job retires.
-    pub(crate) fn validate(self, context: &Context<'_>, render_flags: u32) -> Result<Submission> {
+    /// already held so that the checked mappings are retained until the job retires. `proofs`
+    /// is the queue's cache of spans validated in earlier SUBMITs.
+    pub(crate) fn validate(
+        self,
+        context: &Context<'_>,
+        render_flags: u32,
+        proofs: &mut ProofCache,
+    ) -> Result<Submission> {
         let Prepared {
             bytes,
             resolved,
@@ -672,6 +645,7 @@ impl Prepared<'_> {
         let mut access = context.vm.read_lock()?;
         let mut context = CheckedContext {
             vm: &mut access,
+            proofs,
             usc_base: context.usc_base,
         };
         let mut commands = KVec::with_capacity(resolved.len(), GFP_KERNEL)?;
@@ -682,7 +656,12 @@ impl Prepared<'_> {
             match entry.kind {
                 SET_VERTEX_ATTACHMENTS | SET_FRAGMENT_ATTACHMENTS => {
                     // Validated readable, never serialized on G15.
-                    check_attachments(&mut *context.vm, &attachment_list(entry.payload)?, false)?;
+                    check_attachments(
+                        &mut *context.vm,
+                        &mut *context.proofs,
+                        &attachment_list(entry.payload)?,
+                        false,
+                    )?;
                 }
                 SET_COMPUTE_ATTACHMENTS => compute = attachment_list(entry.payload)?,
                 CMD_RENDER => {
