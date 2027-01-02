@@ -9878,6 +9878,8 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 		}
 
 		dcp_panel_read_dimensions(dcp, panel_np);
+		/* Read target metadata before panel-identity checks (e.g. J313). */
+		dcp_panel_read_adt(dcp);
 		if (dcp_panel_is_j313(dcp, panel_np)) {
 			dcp->panel_cold_poweron =
 				dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
@@ -9889,8 +9891,6 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 				dcp_panel_handed_over(panel_np);
 		}
 		of_node_put(panel_np);
-		/* Read target metadata for H17P and desktop firmware alike. */
-		dcp_panel_read_adt(dcp);
 		dcp_v27_load_prc_cal(dcp);
 		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
 		dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
