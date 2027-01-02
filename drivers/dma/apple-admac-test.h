@@ -5,6 +5,7 @@
  */
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/irq.h>
 #include <linux/workqueue.h>
 
 /* 512 frames of 6 channels of S24 in 32 bits, a 64-period buffer */
@@ -1363,7 +1364,8 @@ static void admac_park_in_flight_sync_aba_and_lost_mmio(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, txstate.residue, (u32)ADMAC_TEST_BUFFER);
 	KUNIT_EXPECT_EQ(test, adchan->current_tx->reported_pos, (size_t)0);
 
-	admac_handle_status_desc_done(ad, 1);
+	scoped_guard(spinlock_irqsave, &adchan->lock)
+		admac_handle_status_desc_done_locked(ad, 1);
 	KUNIT_EXPECT_FALSE(test, adchan->current_tx->error);
 	KUNIT_EXPECT_EQ(test, adchan->current_tx->reported_pos, (size_t)0);
 
@@ -1659,6 +1661,303 @@ static void admac_park_drains_concurrent_terminate_and_pause(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(dev));
 }
 
+static irqreturn_t admac_test_dummy_irq_handler(int irq, void *dev_id)
+{
+	return IRQ_NONE;
+}
+
+struct admac_test_dummy_irq {
+	int irq;
+};
+
+struct admac_test_sync_irq_log {
+	unsigned int calls;
+	int last_irq;
+};
+
+static struct admac_test_sync_irq_log *admac_test_sync_log;
+
+static void admac_test_sync_irq_stub(int irq)
+{
+	if (admac_test_sync_log) {
+		admac_test_sync_log->calls++;
+		admac_test_sync_log->last_irq = irq;
+	}
+	synchronize_irq(irq);
+}
+
+static void admac_test_noop_tasklet_cb(struct tasklet_struct *t)
+{
+}
+
+static void admac_test_clear_sync_log_action(void *data)
+{
+	admac_test_sync_log = NULL;
+}
+
+static void admac_test_clear_active_log_action(void *data)
+{
+	admac_test_active_log = NULL;
+}
+
+static void admac_test_free_irq_action(void *data)
+{
+	struct admac_test_dummy_irq *di = data;
+
+	free_irq(di->irq, di);
+}
+
+static void admac_test_free_desc_action(void *data)
+{
+	struct admac_test_dummy_irq *di = data;
+
+	irq_free_desc(di->irq);
+}
+
+/*
+ * admac_terminate_all() must mask REG_CHAN_INTMASK (including on display ADMAC
+ * where admac_display_reset_rings() re-arms the mask), clear latched status
+ * and pending nperiod_acks, and admac_synchronize() must drain any in-flight
+ * IRQ handler via synchronize_irq() before killing the tasklet.
+ */
+static void admac_terminate_masks_irq_and_synchronizes(struct kunit *test)
+{
+	struct admac_test_sync_irq_log *sync_log;
+	struct admac_test_dummy_irq *di;
+	struct admac_data *ad;
+	struct admac_chan *adchan;
+	struct dma_async_tx_descriptor *desc;
+	struct device *dev;
+	int i;
+
+	sync_log = kunit_kzalloc(test, sizeof(*sync_log), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sync_log);
+
+	di = kunit_kzalloc(test, sizeof(*di), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, di);
+	di->irq = irq_alloc_desc(0);
+	KUNIT_ASSERT_GE(test, di->irq, 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, admac_test_free_desc_action, di), 0);
+	irq_set_chip_and_handler(di->irq, &dummy_irq_chip, handle_simple_irq);
+	KUNIT_ASSERT_EQ(test,
+			request_irq(di->irq, admac_test_dummy_irq_handler, 0,
+				    "admac-kunit", di), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, admac_test_free_irq_action, di), 0);
+
+	admac_test_sync_log = sync_log;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, admac_test_clear_sync_log_action, NULL),
+			0);
+	kunit_activate_static_stub(test, admac_sync_irq, admac_test_sync_irq_stub);
+
+	/* 1. Non-display ADMAC: mask + clear status, clear nperiod_acks, sync IRQ. */
+	dev = kunit_device_register(test, "admac-term-irq-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	ad = admac_test_sleep_alloc(test, dev);
+	ad->irq = di->irq;
+	adchan = &ad->channels[0];
+	tasklet_setup(&adchan->tasklet, admac_test_noop_tasklet_cb);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, admac_test_kill_tasklets_action, ad),
+			0);
+
+	desc = admac_prep_dma_cyclic(&adchan->chan, 0x100000, ADMAC_TEST_BUFFER,
+				     ADMAC_TEST_PERIOD, DMA_MEM_TO_DEV, 0);
+	KUNIT_ASSERT_NOT_NULL(test, desc);
+	admac_tx_submit(desc);
+	admac_issue_pending(&adchan->chan);
+	adchan->nperiod_acks = 2;
+	writel_relaxed(STATUS_DESC_DONE | STATUS_ERR,
+		       ad->base + REG_CHAN_INTMASK(ad, 0, ad->irq_index));
+	writel_relaxed(0, ad->base + REG_CHAN_INTSTATUS(ad, 0, ad->irq_index));
+
+	KUNIT_EXPECT_EQ(test, admac_terminate_all(&adchan->chan), 0);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_CHAN_INTMASK(ad, 0, ad->irq_index)), 0U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_CHAN_INTSTATUS(ad, 0, ad->irq_index)),
+			(u32)(STATUS_DESC_DONE | STATUS_ERR));
+	KUNIT_EXPECT_EQ(test, adchan->nperiod_acks, 0);
+	KUNIT_EXPECT_NULL(test, adchan->current_tx);
+
+	/* Late channel interrupt sees masked status and leaves state untouched. */
+	admac_handle_chan_int(ad, 0);
+	KUNIT_EXPECT_EQ(test, adchan->nperiod_acks, 0);
+
+	writel_relaxed(0, ad->base + REG_TX_START);
+	admac_synchronize(&adchan->chan);
+	KUNIT_EXPECT_EQ(test, sync_log->calls, 1U);
+	KUNIT_EXPECT_EQ(test, sync_log->last_irq, di->irq);
+	KUNIT_EXPECT_TRUE(test, list_empty(&adchan->to_free));
+
+	/* 2. Display ADMAC: terminate overrides admac_display_reset_rings() unmask. */
+	ad->display = true;
+	desc = admac_prep_dma_cyclic(&adchan->chan, 0x200000, ADMAC_TEST_BUFFER,
+				     ADMAC_TEST_PERIOD, DMA_MEM_TO_DEV, 0);
+	KUNIT_ASSERT_NOT_NULL(test, desc);
+	admac_tx_submit(desc);
+	admac_issue_pending(&adchan->chan);
+	KUNIT_EXPECT_NE(test, readl_relaxed(ad->base + REG_CHAN_INTMASK(ad, 0, ad->irq_index)), 0U);
+
+	KUNIT_EXPECT_EQ(test, admac_terminate_all(&adchan->chan), 0);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_CHAN_INTMASK(ad, 0, ad->irq_index)), 0U);
+	for (i = 0; i < IRQ_NOUTPUTS; i++)
+		KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_CHAN_INTSTATUS(ad, 0, i)), ~0U);
+
+	writel_relaxed(0, ad->base + REG_TX_START);
+	admac_synchronize(&adchan->chan);
+	KUNIT_EXPECT_EQ(test, sync_log->calls, 2U);
+	KUNIT_EXPECT_EQ(test, sync_log->last_irq, di->irq);
+	KUNIT_EXPECT_TRUE(test, list_empty(&adchan->to_free));
+}
+
+/*
+ * Verify admac_cyclic_realign() handles REG_RESIDUE == 0 without double-counting
+ * an already-reported period, advances unreported boundary periods, skips
+ * advancement when paused before the first descriptor fetch, aligns mid-period
+ * captures, and keeps tx->reported_pos monotonically in sync.
+ */
+static void admac_cyclic_realign_boundary_and_reported_pos(struct kunit *test)
+{
+	struct admac_test_desc_log *log;
+	struct device *dev;
+	struct admac_data *ad;
+	struct admac_chan *adchan;
+	struct admac_tx tx;
+
+	log = kunit_kzalloc(test, sizeof(*log), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, log);
+	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+
+	ad = admac_test_sleep_alloc(test, dev);
+	adchan = &ad->channels[1];
+	adchan->realign_bytes = 16;
+	tasklet_setup(&adchan->tasklet, admac_test_noop_tasklet_cb);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, admac_test_kill_tasklets_action, ad),
+			0);
+
+	admac_test_active_log = log;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, admac_test_clear_active_log_action, NULL),
+			0);
+	kunit_activate_static_stub(test, admac_write_hw_desc,
+				   admac_test_write_hw_desc_stub);
+
+	/*
+	 * 1. Report already posted + REG_RESIDUE == 0 before next descriptor load:
+	 *    4 reports drained leave 1 outstanding == 1 unfetched -> no double count.
+	 */
+	tx = admac_test_tx(0, 3 * ADMAC_TEST_PERIOD + 64);
+	tx.buf_addr = 0x30000000;
+	tx.buf_end = tx.buf_addr + tx.buf_len;
+	tx.nperiods_outstanding = 5;
+	adchan->current_tx = &tx;
+	adchan->nperiod_acks = 0;
+	writel_relaxed(admac_test_ring(0, 4), ad->base + REG_REPORT_RING(ad, 1));
+	writel_relaxed(admac_test_ring(0, 1), ad->base + REG_DESC_RING(ad, 1));
+	writel_relaxed(0, ad->base + REG_RESIDUE(ad, 1));
+
+	KUNIT_ASSERT_EQ(test, admac_resume(&adchan->chan), 0);
+	KUNIT_EXPECT_EQ(test, adchan->nperiod_acks, 4);
+	KUNIT_EXPECT_EQ(test, tx.reclaimed_pos, 4 * ADMAC_TEST_PERIOD);
+	KUNIT_EXPECT_EQ(test, tx.reported_pos, 4 * ADMAC_TEST_PERIOD);
+	KUNIT_ASSERT_GE(test, log->count, 1U);
+	KUNIT_EXPECT_EQ(test, log->entries[0].addr, tx.buf_addr + 4 * ADMAC_TEST_PERIOD);
+	KUNIT_EXPECT_EQ(test, log->entries[0].len, ADMAC_TEST_PERIOD);
+
+	/*
+	 * 2. REG_RESIDUE == 0 before report posted: 0 drained, 4 outstanding > 3
+	 *    unfetched -> active descriptor finished its period, advance by 1.
+	 */
+	memset(log, 0, sizeof(*log));
+	tx = admac_test_tx(0, ADMAC_TEST_PERIOD - 64);
+	tx.buf_addr = 0x30000000;
+	tx.buf_end = tx.buf_addr + tx.buf_len;
+	tx.nperiods_outstanding = 4;
+	adchan->current_tx = &tx;
+	adchan->nperiod_acks = 0;
+	writel_relaxed(admac_test_ring(0, 0), ad->base + REG_REPORT_RING(ad, 1));
+	writel_relaxed(admac_test_ring(0, 3), ad->base + REG_DESC_RING(ad, 1));
+	writel_relaxed(0, ad->base + REG_RESIDUE(ad, 1));
+
+	KUNIT_ASSERT_EQ(test, admac_resume(&adchan->chan), 0);
+	KUNIT_EXPECT_EQ(test, adchan->nperiod_acks, 1);
+	KUNIT_EXPECT_EQ(test, tx.reclaimed_pos, ADMAC_TEST_PERIOD);
+	KUNIT_EXPECT_EQ(test, tx.reported_pos, ADMAC_TEST_PERIOD);
+	KUNIT_ASSERT_GE(test, log->count, 1U);
+	KUNIT_EXPECT_EQ(test, log->entries[0].addr, tx.buf_addr + ADMAC_TEST_PERIOD);
+	KUNIT_EXPECT_EQ(test, log->entries[0].len, ADMAC_TEST_PERIOD);
+
+	/*
+	 * 3. Paused before first descriptor fetch: 0 drained, 4 outstanding == 4
+	 *    unfetched (RING_FULL), REG_RESIDUE == 0 -> no phantom period advance.
+	 */
+	memset(log, 0, sizeof(*log));
+	tx = admac_test_tx(0, 0);
+	tx.buf_addr = 0x30000000;
+	tx.buf_end = tx.buf_addr + tx.buf_len;
+	tx.nperiods_outstanding = 4;
+	adchan->current_tx = &tx;
+	adchan->nperiod_acks = 0;
+	writel_relaxed(admac_test_ring(0, 0), ad->base + REG_REPORT_RING(ad, 1));
+	writel_relaxed(admac_test_ring(0, 4), ad->base + REG_DESC_RING(ad, 1));
+	writel_relaxed(0, ad->base + REG_RESIDUE(ad, 1));
+
+	KUNIT_ASSERT_EQ(test, admac_resume(&adchan->chan), 0);
+	KUNIT_EXPECT_EQ(test, adchan->nperiod_acks, 0);
+	KUNIT_EXPECT_EQ(test, tx.reclaimed_pos, 0U);
+	KUNIT_EXPECT_EQ(test, tx.reported_pos, 0U);
+	KUNIT_ASSERT_GE(test, log->count, 1U);
+	KUNIT_EXPECT_EQ(test, log->entries[0].addr, tx.buf_addr);
+	KUNIT_EXPECT_EQ(test, log->entries[0].len, ADMAC_TEST_PERIOD);
+
+	/*
+	 * 4. Mid-period unaligned capture rounds up to realign_bytes and syncs
+	 *    tx->reported_pos forward without stepping back.
+	 */
+	memset(log, 0, sizeof(*log));
+	tx = admac_test_tx(0, 20);
+	tx.buf_addr = 0x30000000;
+	tx.buf_end = tx.buf_addr + tx.buf_len;
+	tx.nperiods_outstanding = 4;
+	adchan->current_tx = &tx;
+	adchan->nperiod_acks = 0;
+	writel_relaxed(admac_test_ring(0, 0), ad->base + REG_REPORT_RING(ad, 1));
+	writel_relaxed(admac_test_ring(0, 3), ad->base + REG_DESC_RING(ad, 1));
+	writel_relaxed(ADMAC_TEST_PERIOD - 20, ad->base + REG_RESIDUE(ad, 1));
+
+	KUNIT_ASSERT_EQ(test, admac_resume(&adchan->chan), 0);
+	KUNIT_EXPECT_EQ(test, adchan->nperiod_acks, 0);
+	KUNIT_EXPECT_EQ(test, tx.reclaimed_pos, 0U);
+	KUNIT_EXPECT_EQ(test, tx.reported_pos, 32U);
+	KUNIT_ASSERT_GE(test, log->count, 1U);
+	KUNIT_EXPECT_EQ(test, log->entries[0].addr, tx.buf_addr + 32);
+	KUNIT_EXPECT_EQ(test, log->entries[0].len, ADMAC_TEST_PERIOD - 32);
+
+	/*
+	 * 5. Wrap across 2 * buf_len when realign rounds to end of last period.
+	 */
+	memset(log, 0, sizeof(*log));
+	tx = admac_test_tx(2 * ADMAC_TEST_BUFFER - ADMAC_TEST_PERIOD,
+			   2 * ADMAC_TEST_BUFFER - 12);
+	tx.buf_addr = 0x30000000;
+	tx.buf_end = tx.buf_addr + tx.buf_len;
+	tx.nperiods_outstanding = 4;
+	adchan->current_tx = &tx;
+	adchan->nperiod_acks = 0;
+	writel_relaxed(admac_test_ring(0, 0), ad->base + REG_REPORT_RING(ad, 1));
+	writel_relaxed(admac_test_ring(0, 3), ad->base + REG_DESC_RING(ad, 1));
+	writel_relaxed(12, ad->base + REG_RESIDUE(ad, 1));
+
+	KUNIT_ASSERT_EQ(test, admac_resume(&adchan->chan), 0);
+	KUNIT_EXPECT_EQ(test, adchan->nperiod_acks, 1);
+	KUNIT_EXPECT_EQ(test, tx.reclaimed_pos, 0U);
+	KUNIT_EXPECT_EQ(test, tx.reported_pos, 0U);
+	KUNIT_ASSERT_GE(test, log->count, 1U);
+	KUNIT_EXPECT_EQ(test, log->entries[0].addr, tx.buf_addr);
+	KUNIT_EXPECT_EQ(test, log->entries[0].len, ADMAC_TEST_PERIOD);
+}
+
 static struct kunit_case admac_sleep_cases[] = {
 	KUNIT_CASE(admac_release_suspends_firmware_powered),
 	KUNIT_CASE(admac_resume_early_marks_lost_with_pm_domain),
@@ -1676,6 +1975,8 @@ static struct kunit_case admac_sleep_cases[] = {
 	KUNIT_CASE(admac_park_in_flight_sync_aba_and_lost_mmio),
 	KUNIT_CASE(admac_park_paused_tx_stays_stopped_until_resume),
 	KUNIT_CASE(admac_park_drains_concurrent_terminate_and_pause),
+	KUNIT_CASE(admac_terminate_masks_irq_and_synchronizes),
+	KUNIT_CASE(admac_cyclic_realign_boundary_and_reported_pos),
 	{}
 };
 
