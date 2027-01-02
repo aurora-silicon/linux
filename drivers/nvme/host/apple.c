@@ -90,6 +90,10 @@
 #define APPLE_ANS_SECURE_QREG_SHIFT	 0x4000
 #define APPLE_ANS_SECURE_LINEAR_SQ_CTRL	 0x2813c
 
+#define APPLE_NVME_AXI2AF_EN0		0x04
+#define APPLE_NVME_AXI2AF_EN1		0x08
+#define   APPLE_NVME_AXI2AF_EN_BIT	BIT(0)
+#define APPLE_NVME_AXI2AF_MIN_SIZE	(APPLE_NVME_AXI2AF_EN1 + sizeof(u32))
 /*
  * This controller is a bit weird in the way command tags works: Both the
  * admin and the IO queue share the same tag space. Additionally, tags
@@ -3629,10 +3633,31 @@ static struct resource *apple_nvme_nvmmu_resource(struct platform_device *pdev,
 	return nvmmu ?: ERR_PTR(-EINVAL);
 }
 
+static bool apple_nvme_arm_axi2af_gating(void __iomem *axi2af,
+					 resource_size_t size)
+{
+	u32 v0, v1;
+
+	if (!axi2af || size < APPLE_NVME_AXI2AF_MIN_SIZE)
+		return false;
+
+	v0 = readl(axi2af + APPLE_NVME_AXI2AF_EN0);
+	if (!(v0 & APPLE_NVME_AXI2AF_EN_BIT))
+		writel(v0 | APPLE_NVME_AXI2AF_EN_BIT,
+		       axi2af + APPLE_NVME_AXI2AF_EN0);
+
+	v1 = readl(axi2af + APPLE_NVME_AXI2AF_EN1);
+	if (!(v1 & APPLE_NVME_AXI2AF_EN_BIT))
+		writel(v1 | APPLE_NVME_AXI2AF_EN_BIT,
+		       axi2af + APPLE_NVME_AXI2AF_EN1);
+
+	return true;
+}
+
 static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct resource *resource, *nvmmu;
+	struct resource *resource, *nvmmu, *axi_res;
 	struct apple_nvme *anv, *held;
 	bool inherited_rtkit;
 	int ret;
@@ -3864,6 +3889,30 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 	if (ret)
 		goto out_detach_genpd;
 
+	axi_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "axi2af");
+	if (axi_res) {
+		resource_size_t axi_size = resource_size(axi_res);
+
+		if (axi_size < APPLE_NVME_AXI2AF_MIN_SIZE) {
+			dev_warn(dev,
+				 "axi2af resource too small (%pa < %#zx), skipping idle gating\n",
+				 &axi_size, APPLE_NVME_AXI2AF_MIN_SIZE);
+		} else {
+			/*
+			 * Shared with t6041-sleep ("axi2af-ans" at
+			 * 0x4_0b000100); use non-claiming devm_ioremap()
+			 * to avoid probe-order -EBUSY conflicts.
+			 */
+			anv->mmio_axi2af = devm_ioremap(dev, axi_res->start,
+							axi_size);
+			if (!anv->mmio_axi2af) {
+				ret = -ENOMEM;
+				goto out_detach_genpd;
+			}
+			anv->mmio_axi2af_size = axi_size;
+		}
+	}
+
 	if (anv->hw->has_lsq_nvmmu) {
 		ret = devm_blk_crypto_profile_init(dev, &anv->crypto_profile, 0);
 		if (ret)
@@ -4055,6 +4104,13 @@ static int apple_nvme_probe(struct platform_device *pdev)
 		}
 		apple_rtkit_set_warm_epmap_mask(anv->rtk, anv->hw->sleep_epmap_last_mask);
 	}
+
+	if (anv->mmio_axi2af &&
+	    !apple_nvme_arm_axi2af_gating(anv->mmio_axi2af,
+					  anv->mmio_axi2af_size))
+		dev_warn(anv->dev,
+			 "failed to arm axi2af idle gating (size %pa)\n",
+			 &anv->mmio_axi2af_size);
 
 	apple_nvme_set_reset_ready(anv, true);
 	nvme_reset_ctrl(&anv->ctrl);

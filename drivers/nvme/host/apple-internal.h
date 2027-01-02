@@ -222,6 +222,8 @@ struct apple_nvme {
 	void __iomem *mmio_coproc;
 	void __iomem *mmio_nvme;
 	void __iomem *mmio_nvmmu;
+	void __iomem *mmio_axi2af;
+	resource_size_t mmio_axi2af_size;
 	const struct apple_nvme_hw *hw;
 
 	struct device **pd_dev;

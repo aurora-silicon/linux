@@ -44,11 +44,13 @@ properties:
 
   reg:
     minItems: 2
-    maxItems: 3
+    maxItems: 4
     description: |
       The NVMe controller includes the NVMMU on T8132. Some boot loaders
       also describe a separate alias for the NVMMU before or after the
-      ANS co-processor registers. Use reg-names to identify each range.
+      ANS co-processor registers. T6041 may also provide an optional
+      fourth range ("axi2af") for AXI2AF idle fabric gating registers.
+      Use reg-names to identify each range.
 
   reg-names:
     oneOf:
@@ -57,6 +59,7 @@ properties:
           - const: nvme
           - const: ans
           - const: nvmmu
+          - const: axi2af
       - items:
           - const: nvme
           - const: nvmmu
@@ -205,6 +208,21 @@ allOf:
         properties:
           reg-names:
             maxItems: 2
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - apple,t6050-nvme-ans2
+              - apple,t8132-nvme-ans2
+              - apple,t8140-nvme-ans2
+    then:
+      properties:
+        reg:
+          maxItems: 3
+        reg-names:
+          maxItems: 3
 
   - if:
       properties:
