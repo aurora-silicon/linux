@@ -8058,6 +8058,34 @@ static void apple_sleep_test_t6000_auto_gated_save(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, t6000_domains[i].saved, regs[i]);
 }
 
+static void apple_sleep_test_usb_asleep_ports(struct kunit *test)
+{
+	apple_sleep_usb_port_set_asleep(0, false);
+	apple_sleep_usb_port_set_asleep(2, false);
+
+	KUNIT_EXPECT_FALSE(test, apple_sleep_usb_port_asleep(0));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_usb_port_asleep(2));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_usb_port_asleep(BITS_PER_LONG));
+
+	apple_sleep_usb_port_set_asleep(BITS_PER_LONG, true);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_usb_port_asleep(BITS_PER_LONG));
+
+	apple_sleep_usb_port_set_asleep(2, true);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_usb_port_asleep(0));
+	KUNIT_EXPECT_TRUE(test, apple_sleep_usb_port_asleep(2));
+
+	apple_sleep_usb_port_set_asleep(0, true);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_usb_port_asleep(0));
+	KUNIT_EXPECT_TRUE(test, apple_sleep_usb_port_asleep(2));
+
+	apple_sleep_usb_port_set_asleep(2, false);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_usb_port_asleep(0));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_usb_port_asleep(2));
+
+	apple_sleep_usb_port_set_asleep(0, false);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_usb_port_asleep(0));
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_state),
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
@@ -8203,6 +8231,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t8103_event_alarm),
 	KUNIT_CASE(apple_sleep_test_t8142_radio_cg),
 	KUNIT_CASE(apple_sleep_test_t6000_auto_gated_save),
+	KUNIT_CASE(apple_sleep_test_usb_asleep_ports),
 	{}
 };
 

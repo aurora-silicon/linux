@@ -15,6 +15,7 @@
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/spmi.h>
@@ -54,9 +55,13 @@ struct sn201202x_test {
 	__le32 status;
 	/* The controller refuses every command */
 	bool cmd_refused;
+	/* The USBw commands taken, and the last one's mode */
+	unsigned int usbws;
+	u8 data1, usbw_mode;
 };
 
 #define SN201202X_TEST_CMD1		0x08
+#define SN201202X_TEST_DATA1		0x09
 #define SN201202X_TEST_INT_EVENT1	0x14
 #define SN201202X_TEST_INT_MASK1	0x16
 #define SN201202X_TEST_INT_CLEAR1	0x18
@@ -134,6 +139,15 @@ static int sn201202x_test_write_cmd(struct spmi_controller *ctrl, u8 opcode, u8 
 
 	if (opcode == SPMI_CMD_ZERO_WRITE && !t->asleep)
 		t->selected = buf[0];
+	if (opcode == SPMI_CMD_EXT_WRITE && addr == 0xa0 && !t->asleep) {
+		if (t->selected == SN201202X_TEST_DATA1) {
+			t->data1 = buf[0];
+		} else if (t->selected == SN201202X_TEST_CMD1 && len == 4 &&
+			   !memcmp(buf, "USBw", 4)) {
+			t->usbws++;
+			t->usbw_mode = t->data1;
+		}
+	}
 	if (opcode == SPMI_CMD_EXT_WRITE && addr == 0xa0 && t->events && !t->asleep &&
 	    len == sizeof(u64)) {
 		if (t->selected == SN201202X_TEST_INT_MASK1)
@@ -2410,6 +2424,268 @@ static void sn201202x_select_irq_test(struct kunit *test)
 #endif
 }
 
+static struct sn201202x_test *sn201202x_test_usbw_port(struct kunit *test)
+{
+	struct sn201202x_test *t = __sn201202x_test_port(test, false);
+
+	t->sn.macos_sleep = true;
+	t->sn.usbw_port = true;
+	t->sn.entry_asleep = true;
+	t->asleep = true;
+	/* Only checked for presence by sn201202x_usbw_notify() */
+	t->sn.cd.tps.partner = (struct typec_partner *)t;
+	return t;
+}
+
+/*
+ * Per-port T6050 asleep state arms USBw 0x09 only on the port whose USB host
+ * sleeps in place, leaving sibling ports with torn-down hosts untouched.
+ */
+static void sn201202x_usbw_per_port_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_usbw_port(test);
+
+	t->sn.usbw_phy_port_valid = true;
+	apple_sleep_usb_port_set_asleep(0, false);
+	apple_sleep_usb_port_set_asleep(2, true);
+
+	/* Sibling port 0 (torn-down host) gets no USBw while port 2 is asleep. */
+	t->sn.usbw_phy_port = 0;
+	sn201202x_usbw_notify(&t->sn.usbw_nb, 0, NULL);
+	KUNIT_EXPECT_EQ(test, t->usbws, 0U);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 0U);
+	KUNIT_EXPECT_FALSE(test, t->sn.usbw_macos);
+
+	/* Global usb_asleep must not override a valid port whose own bit is clear. */
+	sn201202x_usbw_notify(&t->sn.usbw_nb, 1, NULL);
+	KUNIT_EXPECT_EQ(test, t->usbws, 0U);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 0U);
+	KUNIT_EXPECT_FALSE(test, t->sn.usbw_macos);
+
+	/* Port 2 (kept host) arms USBw 0x09 and returns the controller to sleep. */
+	t->sn.usbw_phy_port = 2;
+	sn201202x_usbw_notify(&t->sn.usbw_nb, 0, NULL);
+	KUNIT_EXPECT_EQ(test, t->usbws, 1U);
+	KUNIT_EXPECT_EQ(test, t->usbw_mode, (u8)TIPD_USBW_HIGH_SPEED);
+	KUNIT_EXPECT_TRUE(test, t->sn.usbw_macos);
+	KUNIT_EXPECT_TRUE(test, t->asleep);
+
+	/* Empty port never arms USBw even if its PHY port bit is set. */
+	t->sn.cd.tps.partner = NULL;
+	sn201202x_usbw_notify(&t->sn.usbw_nb, 0, NULL);
+	KUNIT_EXPECT_EQ(test, t->usbws, 1U);
+	KUNIT_EXPECT_FALSE(test, t->sn.usbw_macos);
+
+	/* Clearing the port bit stops USBw on port 2 too. */
+	t->sn.cd.tps.partner = (struct typec_partner *)t;
+	apple_sleep_usb_port_set_asleep(2, false);
+	sn201202x_usbw_notify(&t->sn.usbw_nb, 0, NULL);
+	KUNIT_EXPECT_EQ(test, t->usbws, 1U);
+	KUNIT_EXPECT_FALSE(test, t->sn.usbw_macos);
+}
+
+/* Without a T6050 PHY port index, USBw follows the global usb_asleep flag. */
+static void sn201202x_usbw_global_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_usbw_port(test);
+
+	apple_sleep_usb_port_set_asleep(0, true);
+	sn201202x_usbw_notify(&t->sn.usbw_nb, 0, NULL);
+	KUNIT_EXPECT_EQ(test, t->usbws, 0U);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 0U);
+	KUNIT_EXPECT_FALSE(test, t->sn.usbw_macos);
+	apple_sleep_usb_port_set_asleep(0, false);
+
+	sn201202x_usbw_notify(&t->sn.usbw_nb, 1, NULL);
+	KUNIT_EXPECT_EQ(test, t->usbws, 1U);
+	KUNIT_EXPECT_EQ(test, t->usbw_mode, (u8)TIPD_USBW_HIGH_SPEED);
+	KUNIT_EXPECT_TRUE(test, t->sn.usbw_macos);
+	KUNIT_EXPECT_TRUE(test, t->asleep);
+}
+
+static const struct software_node sn201202x_test_phy_ok_ep;
+static const struct software_node sn201202x_test_phy_none_ep;
+static const struct software_node sn201202x_test_phy_oob_ep;
+
+static const struct property_entry sn201202x_test_phy_ok_props[] = {
+	PROPERTY_ENTRY_U32("apple,port-index", 2),
+	{ }
+};
+
+static const struct property_entry sn201202x_test_phy_oob_props[] = {
+	PROPERTY_ENTRY_U32("apple,port-index", BITS_PER_LONG),
+	{ }
+};
+
+static const struct software_node sn201202x_test_phy_ok = {
+	.name = "sn201202x-test-phy-ok",
+	.properties = sn201202x_test_phy_ok_props,
+};
+
+static const struct software_node sn201202x_test_phy_ok_port = {
+	.name = "port",
+	.parent = &sn201202x_test_phy_ok,
+};
+
+static const struct software_node sn201202x_test_phy_ok_ep = {
+	.name = "endpoint",
+	.parent = &sn201202x_test_phy_ok_port,
+};
+
+static const struct software_node sn201202x_test_phy_none = {
+	.name = "sn201202x-test-phy-none",
+};
+
+static const struct software_node sn201202x_test_phy_none_port = {
+	.name = "port",
+	.parent = &sn201202x_test_phy_none,
+};
+
+static const struct software_node sn201202x_test_phy_none_ep = {
+	.name = "endpoint",
+	.parent = &sn201202x_test_phy_none_port,
+};
+
+static const struct software_node sn201202x_test_phy_oob = {
+	.name = "sn201202x-test-phy-oob",
+	.properties = sn201202x_test_phy_oob_props,
+};
+
+static const struct software_node sn201202x_test_phy_oob_port = {
+	.name = "port",
+	.parent = &sn201202x_test_phy_oob,
+};
+
+static const struct software_node sn201202x_test_phy_oob_ep = {
+	.name = "endpoint",
+	.parent = &sn201202x_test_phy_oob_port,
+};
+
+static const struct software_node sn201202x_test_con_ok = {
+	.name = "sn201202x-test-con-ok",
+};
+
+static const struct software_node sn201202x_test_con_ok_port1 = {
+	.name = "port@1",
+	.parent = &sn201202x_test_con_ok,
+};
+
+static const struct software_node_ref_args sn201202x_test_con_ok_refs[] = {
+	SOFTWARE_NODE_REFERENCE(&sn201202x_test_phy_ok_ep),
+};
+
+static const struct property_entry sn201202x_test_con_ok_ep_props[] = {
+	PROPERTY_ENTRY_REF_ARRAY("remote-endpoint", sn201202x_test_con_ok_refs),
+	{ }
+};
+
+static const struct software_node sn201202x_test_con_ok_ep = {
+	.name = "endpoint",
+	.parent = &sn201202x_test_con_ok_port1,
+	.properties = sn201202x_test_con_ok_ep_props,
+};
+
+static const struct software_node sn201202x_test_con_none = {
+	.name = "sn201202x-test-con-none",
+};
+
+static const struct software_node sn201202x_test_con_none_port1 = {
+	.name = "port@1",
+	.parent = &sn201202x_test_con_none,
+};
+
+static const struct software_node_ref_args sn201202x_test_con_none_refs[] = {
+	SOFTWARE_NODE_REFERENCE(&sn201202x_test_phy_none_ep),
+};
+
+static const struct property_entry sn201202x_test_con_none_ep_props[] = {
+	PROPERTY_ENTRY_REF_ARRAY("remote-endpoint", sn201202x_test_con_none_refs),
+	{ }
+};
+
+static const struct software_node sn201202x_test_con_none_ep = {
+	.name = "endpoint",
+	.parent = &sn201202x_test_con_none_port1,
+	.properties = sn201202x_test_con_none_ep_props,
+};
+
+static const struct software_node sn201202x_test_con_oob = {
+	.name = "sn201202x-test-con-oob",
+};
+
+static const struct software_node sn201202x_test_con_oob_port1 = {
+	.name = "port@1",
+	.parent = &sn201202x_test_con_oob,
+};
+
+static const struct software_node_ref_args sn201202x_test_con_oob_refs[] = {
+	SOFTWARE_NODE_REFERENCE(&sn201202x_test_phy_oob_ep),
+};
+
+static const struct property_entry sn201202x_test_con_oob_ep_props[] = {
+	PROPERTY_ENTRY_REF_ARRAY("remote-endpoint", sn201202x_test_con_oob_refs),
+	{ }
+};
+
+static const struct software_node sn201202x_test_con_oob_ep = {
+	.name = "endpoint",
+	.parent = &sn201202x_test_con_oob_port1,
+	.properties = sn201202x_test_con_oob_ep_props,
+};
+
+static const struct software_node * const sn201202x_test_phy_nodes[] = {
+	&sn201202x_test_phy_ok,
+	&sn201202x_test_phy_ok_port,
+	&sn201202x_test_phy_ok_ep,
+	&sn201202x_test_phy_none,
+	&sn201202x_test_phy_none_port,
+	&sn201202x_test_phy_none_ep,
+	&sn201202x_test_phy_oob,
+	&sn201202x_test_phy_oob_port,
+	&sn201202x_test_phy_oob_ep,
+	&sn201202x_test_con_ok,
+	&sn201202x_test_con_ok_port1,
+	&sn201202x_test_con_ok_ep,
+	&sn201202x_test_con_none,
+	&sn201202x_test_con_none_port1,
+	&sn201202x_test_con_none_ep,
+	&sn201202x_test_con_oob,
+	&sn201202x_test_con_oob_port1,
+	&sn201202x_test_con_oob_ep,
+	NULL
+};
+
+static void sn201202x_test_swnodes_unregister(void *data)
+{
+	software_node_unregister_node_group(data);
+}
+
+/* Resolve apple,port-index on the SuperSpeed PHY linked from connector port@1. */
+static void sn201202x_phy_port_index_test(struct kunit *test)
+{
+	struct fwnode_handle *con;
+	unsigned int port;
+
+	KUNIT_ASSERT_EQ(test, software_node_register_node_group(sn201202x_test_phy_nodes), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sn201202x_test_swnodes_unregister,
+							(void *)sn201202x_test_phy_nodes), 0);
+
+	port = 99;
+	con = software_node_fwnode(&sn201202x_test_con_ok);
+	KUNIT_EXPECT_TRUE(test, sn201202x_phy_port_index(con, &port));
+	KUNIT_EXPECT_EQ(test, port, 2U);
+
+	port = 99;
+	con = software_node_fwnode(&sn201202x_test_con_none);
+	KUNIT_EXPECT_FALSE(test, sn201202x_phy_port_index(con, &port));
+	KUNIT_EXPECT_EQ(test, port, 99U);
+
+	port = 99;
+	con = software_node_fwnode(&sn201202x_test_con_oob);
+	KUNIT_EXPECT_FALSE(test, sn201202x_phy_port_index(con, &port));
+	KUNIT_EXPECT_EQ(test, port, 99U);
+}
+
 static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_cycle_test),
 	KUNIT_CASE(sn201202x_failed_wakeup_test),
@@ -2479,6 +2755,9 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_mask_failure_test),
 	KUNIT_CASE(sn201202x_sleep_mask_not_armed_test),
 	KUNIT_CASE(sn201202x_select_irq_test),
+	KUNIT_CASE(sn201202x_usbw_per_port_test),
+	KUNIT_CASE(sn201202x_usbw_global_test),
+	KUNIT_CASE(sn201202x_phy_port_index_test),
 	{}
 };
 

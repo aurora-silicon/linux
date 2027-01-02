@@ -657,6 +657,9 @@ struct sn201202x {
 	struct notifier_block usbw_nb;
 	/* ... for a controller with a connector (not MagSafe's) */
 	bool usbw_port;
+	/* ... and its combo PHY apple,port-index on T6050, if present */
+	bool usbw_phy_port_valid;
+	unsigned int usbw_phy_port;
 	/* ... and sent in this sleep, not yet handed back */
 	bool usbw_macos;
 };
@@ -767,6 +770,10 @@ struct typec_thunderbolt_switch *
 cd321x_tbt_switch_get(struct device *dev, struct fwnode_handle *fwnode,
 		      bool *late);
 int cd321x_tbt_watch_late(struct cd321x *cd321x, struct fwnode_handle *fwnode);
+struct fwnode_handle;
+bool sn201202x_phy_port_index(struct fwnode_handle *con, unsigned int *port);
+int sn201202x_usbw_notify(struct notifier_block *nb, unsigned long usb_asleep,
+			  void *unused);
 int sn201202x_suspend(struct device *dev);
 int sn201202x_resume(struct device *dev);
 int sn201202x_runtime_suspend(struct device *dev);
