@@ -205,7 +205,8 @@ pub(crate) struct EngineState {
     pub(crate) busy: u64,
     /// `+0xd8c0` under fault-bank selectors 0 and 1.
     pub(crate) status: [u64; 2],
-    /// `+0xd8c8 << 6` under fault-bank selectors 0 and 1.
+    /// `+0xd8c8 << 6` under fault-bank selectors 0 and 1; read only when that bank's status is
+    /// non-zero, else 0.
     pub(crate) address: [u64; 2],
 }
 
@@ -306,7 +307,10 @@ impl Regs {
         for bank in 0..2 {
             r.try_write64(bank as u64, 0x1800)?;
             state.status[bank] = r.try_read64(0x18c0)?;
-            state.address[bank] = r.try_read64(0x18c8)? << 6;
+            // The address is only reported for a faulting bank: a clean retire skips the read.
+            if state.status[bank] != 0 {
+                state.address[bank] = r.try_read64(0x18c8)? << 6;
+            }
         }
         r.try_write64(sel, 0x1800)?;
         Ok(state)

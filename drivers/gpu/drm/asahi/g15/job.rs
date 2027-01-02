@@ -11,9 +11,10 @@
 //!   progress-based deadlines own failure.
 //! - A failed input refuses unpublished work and reports the error before its fence signals.
 //!   A foreign device-loss error does not become this VM's sticky hardware-admission failure.
-//! - `run` hands the job to the engine ([`super::Firmware::enqueue`], then
-//!   [`super::Firmware::publish`]) under the device lock and returns the job's fence; FINISHED
-//!   fences stay in queue order ([`super::fence::Timeline`]).
+//! - `run`, or the SUBMIT ioctl when nothing waits ([`Scheduler::push`]), hands the job to the
+//!   engine ([`super::Firmware::enqueue`], then [`super::Firmware::publish`]) under the device
+//!   lock and returns the job's fence; FINISHED fences stay in queue order
+//!   ([`super::fence::Timeline`]).
 //! - A failed job latches its VM error before its fence signals ([`Job::complete`]).
 //!
 //! # For the engine
@@ -33,6 +34,7 @@ use kernel::{
     new_mutex,
     prelude::*,
     sync::{Arc, Mutex},
+    workqueue,
 };
 
 use super::{command::Command, fence::JobFence, hw, queue::QueueState, vm::VmState, Shared};
@@ -299,7 +301,10 @@ impl sched::JobImpl for SchedJob {
 
     fn run(job: &mut Self) -> Result<Option<Fence>> {
         let fence = job.job.fence.fence();
-        job.job.start(&job.shared, &job.inputs);
+        // Already started from the SUBMIT ioctl ([`Scheduler::push`]).
+        if !job.job.started.load(Ordering::Acquire) {
+            job.job.start(&job.shared, &job.inputs);
+        }
         Ok(Some(fence))
     }
 
@@ -326,38 +331,50 @@ pub(crate) struct Scheduler {
     // drains), and only then the scheduler is finalized.
     entity: sched::Entity<SchedJob>,
     _scheduler: sched::Scheduler<SchedJob>,
+    /// The fence of the last pushed job: once it signalled, every earlier job is complete.
+    last: Option<Fence>,
+}
+
+/// `fence` signalled, with or without an error.
+fn signaled(fence: &Fence) -> bool {
+    // SAFETY: `fence` owns its pointer for this read.
+    unsafe { bindings::dma_fence_get_status(fence.raw()) != 0 }
 }
 
 impl Scheduler {
     pub(crate) fn new(dev: &device::Device) -> Result<Self> {
-        let scheduler = sched::Scheduler::new(
+        // The run worker at WQ_HIGHPRI, still ordered and reclaim-safe like drm_sched's own.
+        let queue = workqueue::OwnedQueue::new_ordered_highpri_reclaim(c_str!("aurora_g15"))?;
+        let scheduler = sched::Scheduler::new_with_queues(
             dev,
             1,
             hw::sizes::HORIZON_JOBS,
             0,
             hw::tuning::SCHED_TIMEOUT_MS,
             c_str!("aurora_g15"),
+            Some(Arc::new(queue, GFP_KERNEL)?),
+            None,
         )?;
         // With one run queue, only the kernel priority is valid.
         let entity = sched::Entity::new(&scheduler, sched::Priority::Kernel)?;
         Ok(Self {
             entity,
             _scheduler: scheduler,
+            last: None,
         })
     }
 
     /// Pushes a job that waits for `inputs`. On failure the job is cancelled (not counted as
     /// submitted work of its VM) and the error is returned.
+    ///
+    /// With every earlier job of the queue complete and every input signalled, the job is
+    /// handed to the engine from here, without the scheduler's worker hop; `run` then skips it.
     pub(crate) fn push(
         &mut self,
         job: Arc<Job>,
         shared: Arc<Shared>,
         inputs: KVec<Fence>,
     ) -> Result {
-        let mut dependencies = KVec::with_capacity(inputs.len(), GFP_KERNEL)?;
-        for fence in inputs.iter() {
-            dependencies.push(fence.clone(), GFP_KERNEL)?;
-        }
         let handle = job.clone();
         let mut pending = self.entity.new_job(
             1,
@@ -367,12 +384,19 @@ impl Scheduler {
                 inputs,
             },
         )?;
-        for fence in dependencies {
+        for i in 0..pending.inputs.len() {
+            let fence = pending.inputs[i].clone();
             pending.add_dependency(fence)?;
         }
+        let inline = self.last.as_ref().is_none_or(signaled) && pending.inputs.iter().all(signaled);
         let armed = pending.arm();
         handle.accepted.store(true, Ordering::Release);
+        // All fallible scheduler setup precedes the inline start (G17's `try_early` rule).
+        if inline {
+            handle.start(&armed.shared, &armed.inputs);
+        }
         armed.push();
+        self.last = Some(handle.fence.fence());
         Ok(())
     }
 }
