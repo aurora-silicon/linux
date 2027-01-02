@@ -2016,6 +2016,13 @@ static inline unsigned int folio_unmap_pte_batch(struct folio *folio,
 	 * writable, and to avoid losing the soft-dirty bit, use the
 	 * appropriate FPB flags.
 	 */
+#ifdef CONFIG_MM_SUBPAGE
+	if (mm_page_size(vma->vm_mm) > PAGE_SIZE)
+		return folio_subpage_pte_batch_flags(vma, folio, pvmw->pte, &pte,
+						     max_nr,
+						     FPB_RESPECT_WRITE |
+						     FPB_RESPECT_SOFT_DIRTY);
+#endif
 	return folio_pte_batch_flags(folio, vma, pvmw->pte, &pte, max_nr,
 				     FPB_RESPECT_WRITE | FPB_RESPECT_SOFT_DIRTY);
 }
@@ -2179,14 +2186,84 @@ static pte_t swp_pte_prepare(swp_entry_t entry, pte_t old_pte,
 	return swp_pte;
 }
 
+static void rmap_pte_anon_exclusive(struct folio *folio, struct page *page,
+				    struct mm_struct *mm, bool *all_exclusive,
+				    bool *any_exclusive)
+{
+	unsigned int i, nr;
+	bool all = true, any = false;
+
+	if (!folio_test_anon(folio)) {
+		*all_exclusive = false;
+		*any_exclusive = false;
+		return;
+	}
+
+	nr = mm_pte_native_pages(mm);
+	for (i = 0; i < nr; i++) {
+		if (PageAnonExclusive(page + i))
+			any = true;
+		else
+			all = false;
+	}
+	*all_exclusive = all;
+	*any_exclusive = any;
+}
+
+static int rmap_try_share_anon_pte(struct folio *folio, struct page *page,
+				   struct vm_area_struct *vma,
+				   bool all_exclusive, bool any_exclusive)
+{
+	unsigned int i, nr;
+
+	if (!any_exclusive)
+		return 0;
+	if (all_exclusive)
+		return folio_try_share_anon_rmap_pte(folio, page, vma);
+
+	/*
+	 * Mixed exclusivity within a coarse user leaf: check pin count before
+	 * clearing any PageAnonExclusive bit so a pinned backoff leaves every
+	 * bit intact, mirroring __folio_try_share_anon_rmap().
+	 */
+	nr = mm_pte_native_pages(vma->vm_mm);
+	if (unlikely(folio_is_device_private(folio))) {
+		for (i = 0; i < nr; i++) {
+			if (PageAnonExclusive(page + i))
+				ClearPageAnonExclusive(page + i);
+		}
+		return 0;
+	}
+
+	if (IS_ENABLED(CONFIG_HAVE_GUP_FAST)) {
+		/* Paired with the memory barrier in try_grab_folio(). */
+		smp_mb();
+	}
+
+	if (unlikely(folio_maybe_dma_pinned(folio)))
+		return -EBUSY;
+
+	for (i = 0; i < nr; i++) {
+		if (PageAnonExclusive(page + i))
+			ClearPageAnonExclusive(page + i);
+	}
+	if (IS_ENABLED(CONFIG_HAVE_GUP_FAST)) {
+		/* Pairs with gup_must_unshare() / GUP-fast smp_rmb(). */
+		smp_mb__after_atomic();
+	}
+	return 0;
+}
+
 static bool ttu_anon_swapbacked_folio(struct vm_area_struct *vma,
 		struct folio *folio, struct page *page, unsigned long address,
 		pte_t *ptep, pte_t pteval)
 {
-	const bool anon_exclusive = folio_test_anon(folio) &&
-				    PageAnonExclusive(page);
 	swp_entry_t entry = folio_page_swap_entry(folio, page);
 	struct mm_struct *mm = vma->vm_mm;
+	bool anon_exclusive, any_exclusive;
+
+	rmap_pte_anon_exclusive(folio, page, mm, &anon_exclusive,
+				&any_exclusive);
 
 	if (folio_dup_swap_range(folio, page, mm_pte_native_pages(mm)) < 0)
 		return false;
@@ -2202,7 +2279,8 @@ static bool ttu_anon_swapbacked_folio(struct vm_area_struct *vma,
 	}
 
 	/* See folio_try_share_anon_rmap(): clear PTE first. */
-	if (anon_exclusive && folio_try_share_anon_rmap_pte(folio, page, vma)) {
+	if (rmap_try_share_anon_pte(folio, page, vma, anon_exclusive,
+				    any_exclusive)) {
 		folio_put_swap_range(folio, page, mm_pte_native_pages(mm));
 		return false;
 	}
@@ -2498,6 +2576,23 @@ void try_to_unmap(struct folio *folio, enum ttu_flags flags)
 		rmap_walk(folio, &rwc);
 }
 
+static struct page *rmap_find_hwpoison_page(struct folio *folio,
+					    struct page *subpage,
+					    struct mm_struct *mm)
+{
+	unsigned int i, nr;
+
+	if (folio_test_hugetlb(folio))
+		return PageHWPoison(subpage) ? subpage : NULL;
+
+	nr = mm_pte_native_pages(mm);
+	for (i = 0; i < nr; i++) {
+		if (PageHWPoison(subpage + i))
+			return subpage + i;
+	}
+	return NULL;
+}
+
 /*
  * @arg: enum ttu_flags will be passed to this argument.
  *
@@ -2510,9 +2605,9 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 	unsigned long address = rmap.address;
 	struct mm_struct *mm = vma->vm_mm;
 	DEFINE_FOLIO_RMAP_WALK(pvmw, folio, vma, rmap, 0);
-	bool anon_exclusive, writable, ret = true;
+	bool anon_exclusive, any_exclusive, writable, ret = true;
 	pte_t pteval;
-	struct page *subpage;
+	struct page *subpage, *poison_page;
 	struct mmu_notifier_range range;
 	enum ttu_flags flags = (enum ttu_flags)(long)arg;
 	unsigned long pfn;
@@ -2627,8 +2722,15 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 		}
 
 		subpage = folio_page(folio, pfn - folio_pfn(folio));
-		anon_exclusive = folio_test_anon(folio) &&
-				 PageAnonExclusive(subpage);
+		if (folio_test_hugetlb(folio)) {
+			anon_exclusive = folio_test_anon(folio) &&
+					 PageAnonExclusive(subpage);
+			any_exclusive = anon_exclusive;
+		} else {
+			rmap_pte_anon_exclusive(folio, subpage, mm,
+						&anon_exclusive,
+						&any_exclusive);
+		}
 
 		if (folio_test_hugetlb(folio)) {
 			bool anon = folio_test_anon(folio);
@@ -2717,10 +2819,11 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 		/* Update high watermark before we lower rss */
 		update_hiwater_rss(mm);
 
-		if (PageHWPoison(subpage)) {
+		poison_page = rmap_find_hwpoison_page(folio, subpage, mm);
+		if (poison_page) {
 			VM_WARN_ON_FOLIO(folio_is_device_private(folio), folio);
 
-			pteval = swp_entry_to_pte(make_hwpoison_entry(subpage));
+			pteval = swp_entry_to_pte(make_hwpoison_entry(poison_page));
 			if (folio_test_hugetlb(folio)) {
 				hugetlb_count_sub(folio_nr_pages(folio), mm);
 				set_huge_pte_at(mm, address, pvmw.pte, pteval,
@@ -2772,8 +2875,9 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 					page_vma_mapped_walk_done(&pvmw);
 					break;
 				}
-			} else if (anon_exclusive &&
-				   folio_try_share_anon_rmap_pte(folio, subpage, vma)) {
+			} else if (rmap_try_share_anon_pte(folio, subpage, vma,
+							   anon_exclusive,
+							   any_exclusive)) {
 				set_pte_at(mm, address, pvmw.pte, pteval);
 				ret = false;
 				page_vma_mapped_walk_done(&pvmw);
@@ -3298,3 +3402,7 @@ void rmap_defer_or_flush_tlb(struct vm_area_struct *vma, unsigned long address,
 		flush_tlb_range(vma, address, end);
 }
 #endif /* CONFIG_MM_SUBPAGE */
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST)
+#include "user-subpage-rmap-batch-test.c"
+#endif
