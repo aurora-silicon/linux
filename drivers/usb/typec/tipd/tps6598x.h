@@ -667,6 +667,7 @@ struct sn201202x {
 extern const struct tipd_data *tipd_hw_variants[];
 extern const struct regmap_config tps6598x_regmap_config;
 
+int tipd_suppliers_ready(struct device *dev);
 int tipd_init(struct tps6598x *tps);
 void tipd_remove(struct tps6598x *tps);
 bool tipd_replug_supported(struct tps6598x *tps);
