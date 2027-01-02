@@ -7520,7 +7520,8 @@ static void apple_sleep_match(struct apple_sleep *s)
 		u32 offset = soc->ps_macos_off.offset[i];
 
 		s->ps_off_saved[i] = readl(sleep_power_reg(s, offset));
-		if (!sleep_ps_on(s, offset))
+		/* Decide from the same ACTUAL sample as apple_sleep_match_undo(). */
+		if (!FIELD_GET(PS_ACTUAL, s->ps_off_saved[i]))
 			continue;
 		if (sleep_ps_kept(s, offset, false)) {
 			kept++;
