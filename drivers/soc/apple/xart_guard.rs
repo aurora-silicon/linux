@@ -77,13 +77,13 @@
 //! SEP-xART lockers (kind 4) that the enclave reads at every attach. On a
 //! MacBook Air M1 (J313), the first Touch ID setup rewrites three (two at
 //! `COPY_KEYBAG` after the create and one during the first activation, after
-//! its `LOAD_KEYBAG`); on a 14" or 16" M1 Pro/Max (J314s/J316s/J314c/J316c),
-//! provisioning rewrites one. Without persistent pins those lockers would be
-//! refused on later boots, which is why the M1 profiles default to no guard.
+//! its `LOAD_KEYBAG`); on a 13" M1 MBP or 14"/16" M1 Pro/Max
+//! (J293/J314s/J316s/J314c/J316c), provisioning rewrites one. Without
+//! persistent pins those lockers would be refused on later boots, which is why
+//! the M1 profiles default to no guard.
 //! With `xart_guard=1 xart_guard_pins=1` the owner accepts only the measured
-//! board-bounded allowance instead ([`Setup::PinOne`], [`Setup::PinJ313`], or
-//! [`Setup::ExistingPins`] for J293; unqualified cold-boot boards stay
-//! [`Setup::Refuse`]). A board with a nonzero provisioning allowance gets one
+//! board-bounded allowance instead ([`Setup::PinOne`] or [`Setup::PinJ313`];
+//! unqualified cold-boot boards stay [`Setup::Refuse`]). A board with a nonzero provisioning allowance gets one
 //! first-setup window, recorded in the list as spent (`cold setup spent`)
 //! before it opens, closed as soon as `COPY_KEYBAG` returns (or on any failed
 //! step / absent sensor), and followed on J313 only by a single-pin activation
@@ -371,20 +371,17 @@ pub(crate) enum Setup {
     Windows,
     /// Cold-boot Mac without an opt-in board policy: no pin allowance.
     Refuse,
-    /// J314s, J316s, J314c and J316c: one observed provisioning locker.
+    /// J293, J314s, J316s, J314c and J316c: one observed provisioning locker.
     PinOne,
     /// J313: two observed provisioning lockers and one in the first activation.
     PinJ313,
-    /// J293 has a successful run but no measured count. Preserve existing
-    /// pins under opt-in without enrolling any more.
-    ExistingPins,
 }
 
 impl Setup {
     fn pin_limit(self) -> usize {
         match self {
             Self::PinOne => 1,
-            Self::PinJ313 | Self::ExistingPins => MAX_PINS,
+            Self::PinJ313 => MAX_PINS,
             Self::Windows | Self::Refuse => 0,
         }
     }
@@ -407,14 +404,13 @@ pub(crate) fn setup(cold: bool, pin: u8, machine_has: impl Fn(&[u8]) -> bool) ->
         Setup::Refuse
     } else if machine_has(b"apple,j313") {
         Setup::PinJ313
-    } else if machine_has(b"apple,j314s")
+    } else if machine_has(b"apple,j293")
+        || machine_has(b"apple,j314s")
         || machine_has(b"apple,j316s")
         || machine_has(b"apple,j314c")
         || machine_has(b"apple,j316c")
     {
         Setup::PinOne
-    } else if machine_has(b"apple,j293") {
-        Setup::ExistingPins
     } else {
         Setup::Refuse
     }
@@ -1097,13 +1093,11 @@ impl<F: ListFile> Guard<F> {
         }
     }
 
-    /// What a loader can rely on from the running guard. On J293 the opt-in
-    /// only preserves a previously populated pin list.
+    /// What a loader can rely on from the running guard.
     pub(crate) fn pins_enabled(&self) -> bool {
         self.level == 1
             && self.file.is_some()
             && self.setup.pin_limit() != 0
-            && (self.setup != Setup::ExistingPins || self.pinned[0].is_some())
             && self.pin_count() <= self.setup.pin_limit()
     }
 
@@ -2414,10 +2408,15 @@ mod tests {
         assert_eq!(select(true, 0, b"apple,j313"), Setup::Refuse);
         assert_eq!(select(true, 2, b"apple,j313"), Setup::Refuse);
         assert_eq!(select(true, 1, b"apple,j313"), Setup::PinJ313);
-        for board in [b"apple,j314s", b"apple,j316s", b"apple,j314c", b"apple,j316c"] {
+        for board in [
+            b"apple,j293",
+            b"apple,j314s",
+            b"apple,j316s",
+            b"apple,j314c",
+            b"apple,j316c",
+        ] {
             assert_eq!(select(true, 1, board), Setup::PinOne);
         }
-        assert_eq!(select(true, 1, b"apple,j293"), Setup::ExistingPins);
         assert_eq!(select(true, 1, b"apple,t6001"), Setup::Refuse);
     }
 
@@ -2834,18 +2833,30 @@ mod tests {
     }
 
     #[test]
-    fn legacy_j293_pins_survive_without_a_new_admission_window() -> Result<()> {
-        let empty = RefCell::new(KVec::new());
-        let mut fresh = pinning(1, &[], &empty, Setup::ExistingPins)?;
-        assert_eq!(fresh.open_first_setup(), Ok(false));
-        assert!(!fresh.pins_enabled());
+    fn j293_fresh_setup_pins_one_and_legacy_pin_survives() -> Result<()> {
+        let j293 = setup(true, 1, |compatible| compatible == b"apple,j293");
+        assert_eq!(j293, Setup::PinOne);
         let pinned = session(1);
         let other = session(2);
+        let empty = RefCell::new(KVec::new());
+        let mut fresh = pinning(1, &[pinned, other], &empty, j293)?;
+        assert!(fresh.pins_enabled());
+        fresh.note_read(&pinned);
+        fresh.note_read(&other);
+        assert_eq!(fresh.open_first_setup(), Ok(true));
+        assert_eq!(write(&mut fresh, &pinned), Ok(()));
+        assert_eq!(write(&mut fresh, &other), Err(EPERM));
+        fresh.end_copy();
+        assert_eq!(fresh.commit_keybag(&BAG, true), Ok(true));
+        fresh.close_first_setup();
+        assert_eq!(fresh.keybag_evidence(&BAG), KeybagEvidence::Committed);
+        drop(fresh);
+
         let mut list = KVec::new();
         list.extend_from_slice(&setup_consumed(), GFP_KERNEL)?;
         list.extend_from_slice(&encode_pin(&pinned), GFP_KERNEL)?;
         let bytes = RefCell::new(list);
-        let mut guard = pinning(1, &[pinned, other], &bytes, Setup::ExistingPins)?;
+        let mut guard = pinning(1, &[pinned, other], &bytes, j293)?;
         assert!(guard.pins_enabled());
         assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Legacy);
         assert_eq!(

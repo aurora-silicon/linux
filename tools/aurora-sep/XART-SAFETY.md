@@ -95,7 +95,7 @@ another finger into an existing keybag does not create one.
 
 | Platform | Bootstrap | Keybag creation under level 1 |
 | --- | --- | --- |
-| M1 (T8103), M1 Pro/Max (T6000/T6001) | cold boot | Guard off by default. Rewrites pre-Linux session records on first setup (`J313`: two at `COPY_KEYBAG`, one at first activation; `J314s`/`J316s`/`J314c`/`J316c`: one during provisioning). `xart_guard=1 xart_guard_pins=1` pins each qualified board's measured allowance (`J293` reuses existing pins only). |
+| M1 (T8103), M1 Pro/Max (T6000/T6001) | cold boot | Guard off by default. Rewrites pre-Linux session records on first setup (`J313`: two at `COPY_KEYBAG`, one at first activation; `J293`/`J314s`/`J316s`/`J314c`/`J316c`: one during provisioning). `xart_guard=1 xart_guard_pins=1` pins each qualified board's measured allowance. |
 | M2 (T8112) | warm attach | No xART writes (J413), so the guard does not affect it. |
 | M2 Pro/Max (T6020/T6021) | warm attach | Rewrites one existing kind-4 record (J414s, 2026-11-02); the keybag creation window lets it through. |
 | M3 (T8122) | warm attach | Untested. |
@@ -418,18 +418,20 @@ profiles default to no guard, so `xart_guard=1` has to be set as well; the
 parameter does nothing at level 0 or 2, on a warm-attach Mac, or for any
 value other than `1`.
 
-On-disk loaders check `modinfo -F xart_guard_pins_abi apple_sep` (`1`) and,
+On-disk loaders check `modinfo -F xart_guard_pins_abi apple_sep` (`1`),
 on 14-inch M1 Max (`J314c`), `modinfo -F xart_guard_pins_j314c apple_sep`
-(`1`). At runtime, `diag/xart_guard_pins` reports `1` when the guard is at
+(`1`), and on 13-inch M1 MacBook Pro (`J293`),
+`modinfo -F xart_guard_pins_j293 apple_sep` (`1`). At runtime,
+`diag/xart_guard_pins` reports `1` when the guard is at
 level 1, the list loaded within the board's pin limit, and `xart_guard_pins=1`
 enables pins on this board.
 
 | Board | SoC | Provisioning pins | First-activation pins | Notes |
 | --- | --- | ---: | ---: | --- |
 | `apple,j313` (M1 Air) | T8103 | 2 | 1 | Two at `COPY_KEYBAG`, one during first activation after `LOAD_KEYBAG` |
+| `apple,j293` (13" M1 MBP) | T8103 | 1 | 0 | One during provisioning; confirmed on 13" M1 MBP (`J293`, OS firmware 27.2) with enrollment and match |
 | `apple,j314s` / `apple,j316s` (14"/16" M1 Pro) | T6000 | 1 | 0 | One during provisioning |
 | `apple,j314c` / `apple,j316c` (14"/16" M1 Max) | T6001 | 1 | 0 | One during provisioning; confirmed on 14" (`J314c`) and 16" (`J316c`) with cold reboot and suspend/resume |
-| `apple,j293` (13" M1 MBP) | T8103 | 0 | 0 | Reuses previously recorded pins (up to 3); admits no new pins |
 | Any other cold-boot board | — | 0 | 0 | Refused (`Setup::Refuse`) |
 
 ### MacBook Air M1 (J313), 2026-11-19
