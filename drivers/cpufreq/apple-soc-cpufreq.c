@@ -3173,7 +3173,8 @@ static int apple_soc_cpufreq_online(struct cpufreq_policy *policy)
 					  apple_soc_cpufreq_timeout(priv->info));
 		apple_soc_cpufreq_adopt_state(priv);
 	}
-	apple_fast_die_resume(priv->fast_die);
+	if (!policy->suspended)
+		apple_fast_die_resume(priv->fast_die);
 	return 0;
 }
 
