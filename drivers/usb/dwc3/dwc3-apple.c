@@ -899,6 +899,52 @@ static bool dwc3_apple_host_before_core_init(struct dwc3_apple *appledwc,
 	return state == DWC3_APPLE_HOST && appledwc->hw->host_first;
 }
 
+static int dwc3_apple_reset_deassert(struct dwc3_apple *appledwc)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dwc3_apple_reset_deassert, appledwc);
+	return reset_control_deassert(appledwc->reset);
+}
+
+static int dwc3_apple_reset_assert(struct dwc3_apple *appledwc)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dwc3_apple_reset_assert, appledwc);
+	return reset_control_assert(appledwc->reset);
+}
+
+static int dwc3_apple_run_core_probe(struct dwc3_probe_data *probe_data)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dwc3_apple_run_core_probe, probe_data);
+	return dwc3_core_probe(probe_data);
+}
+
+static void dwc3_apple_restore_pre_core_rpm(struct dwc3_apple *appledwc)
+{
+	struct device *dev = appledwc->dev;
+	int ret;
+
+	lockdep_assert_held(&appledwc->lock);
+
+	if (!appledwc->idle_rpm || appledwc->fixed_hub ||
+	    appledwc->state != DWC3_APPLE_PROBE_PENDING ||
+	    appledwc->pre_core_rpm)
+		return;
+
+	/*
+	 * dwc3_core_probe()'s err_allow_rpm unwind marks the device
+	 * RPM_SUSPENDED without invoking genpd_runtime_suspend(). Restore
+	 * RPM_ACTIVE first so pm_runtime_idle() suspends the power domain
+	 * cleanly instead of leaving it powered while idle.
+	 */
+	if (pm_runtime_status_suspended(dev)) {
+		ret = pm_runtime_set_active(dev);
+		if (ret)
+			dev_warn(dev, "Failed to restore active runtime PM state: %d\n", ret);
+	}
+	pm_runtime_enable(dev);
+	appledwc->pre_core_rpm = true;
+	pm_runtime_idle(dev);
+}
+
 static int dwc3_apple_core_probe(struct dwc3_apple *appledwc, enum dwc3_apple_state state)
 {
 	struct dwc3_probe_data probe_data = {};
@@ -939,7 +985,7 @@ static int dwc3_apple_core_probe(struct dwc3_apple *appledwc, enum dwc3_apple_st
 	if (!group)
 		return -ENOMEM;
 
-	ret = dwc3_core_probe(&probe_data);
+	ret = dwc3_apple_run_core_probe(&probe_data);
 	/* The glue remains bound even when a first core attempt unwinds. */
 	dev_set_drvdata(appledwc->dev, &appledwc->dwc);
 	if (ret) {
@@ -947,9 +993,10 @@ static int dwc3_apple_core_probe(struct dwc3_apple *appledwc, enum dwc3_apple_st
 		/*
 		 * dwc3_core_probe() initialised the locks, work items and lists of
 		 * the embedded struct dwc3. The retry expects a zeroed struct, as
-		 * on the first attempt.
+		 * on the first attempt, while keeping dwc.dev published for the glue.
 		 */
 		memset(&appledwc->dwc, 0, sizeof(appledwc->dwc));
+		appledwc->dwc.dev = appledwc->dev;
 		return ret;
 	}
 	devres_remove_group(appledwc->dev, group);
@@ -1041,7 +1088,7 @@ static int dwc3_apple_core_stop(struct dwc3_apple *appledwc)
 		appledwc->core_exit_pending = false;
 	}
 	if (appledwc->reset_pending) {
-		ret = reset_control_assert(appledwc->reset);
+		ret = dwc3_apple_reset_assert(appledwc);
 		if (ret)
 			return ret;
 		appledwc->reset_pending = false;
@@ -1052,6 +1099,7 @@ static int dwc3_apple_core_stop(struct dwc3_apple *appledwc)
 		pm_runtime_mark_last_busy(appledwc->dev);
 		pm_runtime_put_autosuspend(appledwc->dev);
 	}
+	dwc3_apple_restore_pre_core_rpm(appledwc);
 
 	return 0;
 }
@@ -1129,7 +1177,7 @@ static int dwc3_apple_core_start(struct dwc3_apple *appledwc, enum dwc3_apple_st
 		appledwc->rpm_held = true;
 	}
 
-	ret = reset_control_deassert(appledwc->reset);
+	ret = dwc3_apple_reset_deassert(appledwc);
 	if (ret) {
 		if (ret == -ENOLINK && appledwc->sleep_phy_wait)
 			dev_dbg(appledwc->dev, "PHY not started yet, reset kept\n");
@@ -3319,6 +3367,7 @@ MODULE_SOFTDEP("pre: xhci_plat_hcd");
 #include <kunit/device.h>
 #include <kunit/platform_device.h>
 #include <kunit/test.h>
+#include <linux/pm_domain.h>
 
 struct dwc3_apple_pm_test_ctx {
 	struct dwc3_apple appledwc;
@@ -3783,11 +3832,234 @@ static void dwc3_apple_managed_sleep_phy_wait_test(struct kunit *test)
 	cancel_work_sync(&appledwc->sleep_stop_work);
 }
 
+#ifdef CONFIG_PM
+struct dwc3_apple_pre_core_rpm_test_ctx {
+	struct dev_pm_domain pd;
+	int deassert_ret;
+	int assert_ret;
+	int probe_ret;
+	bool simulate_err_allow_rpm;
+	unsigned int resumes;
+	unsigned int suspends;
+	unsigned int probe_calls;
+	bool probe_saw_active;
+	bool probe_saw_rpm_disabled;
+	bool probe_saw_dwc_dev;
+};
+
+static int dwc3_apple_test_pd_runtime_suspend(struct device *dev)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dwc3_apple_pre_core_rpm_test_ctx *ctx = test->priv;
+
+	ctx->suspends++;
+	return 0;
+}
+
+static int dwc3_apple_test_pd_runtime_resume(struct device *dev)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dwc3_apple_pre_core_rpm_test_ctx *ctx = test->priv;
+
+	ctx->resumes++;
+	return 0;
+}
+
+static int dwc3_apple_test_reset_deassert(struct dwc3_apple *appledwc)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dwc3_apple_pre_core_rpm_test_ctx *ctx = test->priv;
+
+	return ctx->deassert_ret;
+}
+
+static int dwc3_apple_test_reset_assert(struct dwc3_apple *appledwc)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dwc3_apple_pre_core_rpm_test_ctx *ctx = test->priv;
+
+	return ctx->assert_ret;
+}
+
+static int dwc3_apple_test_run_core_probe(struct dwc3_probe_data *probe_data)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dwc3_apple_pre_core_rpm_test_ctx *ctx = test->priv;
+	struct device *dev = probe_data->dwc->dev;
+
+	ctx->probe_calls++;
+	ctx->probe_saw_active = !pm_runtime_status_suspended(dev);
+	ctx->probe_saw_rpm_disabled = !pm_runtime_enabled(dev);
+	ctx->probe_saw_dwc_dev = !!probe_data->dwc->dev;
+
+	if (ctx->simulate_err_allow_rpm) {
+		/* Mirror dwc3_core_probe()'s runtime PM setup and err_allow_rpm unwind. */
+		pm_runtime_get_noresume(dev);
+		pm_runtime_set_active(dev);
+		pm_runtime_use_autosuspend(dev);
+		pm_runtime_enable(dev);
+		pm_runtime_forbid(dev);
+
+		pm_runtime_allow(dev);
+		pm_runtime_disable(dev);
+		pm_runtime_dont_use_autosuspend(dev);
+		pm_runtime_set_suspended(dev);
+		pm_runtime_put_noidle(dev);
+	}
+
+	return ctx->probe_ret;
+}
+
+static void dwc3_apple_pre_core_rpm_cleanup(void *data)
+{
+	struct dwc3_apple *appledwc = data;
+
+	if (appledwc->pre_core_rpm) {
+		pm_runtime_disable(appledwc->dev);
+		appledwc->pre_core_rpm = false;
+	}
+	dev_pm_domain_set(appledwc->dev, NULL);
+}
+
+/*
+ * Failing before the first dwc3_core_probe() succeeds must keep dwc.dev intact
+ * and restore pre_core_rpm so the idle power domain suspends again and the next
+ * cable attempt resumes cleanly.
+ */
+static void dwc3_apple_pre_core_rpm_rollback_test(struct kunit *test)
+{
+	struct dwc3_apple *appledwc;
+	struct platform_device *pdev;
+	struct device *dev;
+	struct dwc3_apple_pre_core_rpm_test_ctx ctx = {
+		.pd = {
+			.ops = {
+				.runtime_suspend = dwc3_apple_test_pd_runtime_suspend,
+				.runtime_resume = dwc3_apple_test_pd_runtime_resume,
+			},
+		},
+	};
+
+	appledwc = kunit_kzalloc(test, sizeof(*appledwc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, appledwc);
+	pdev = kunit_platform_device_alloc(test, "dwc3-apple-rpm-test",
+					   PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+	dev = &pdev->dev;
+
+	appledwc->dev = dev;
+	appledwc->hw = &dwc3_apple_t8103_hw;
+	appledwc->dwc.dev = dev;
+	appledwc->state = DWC3_APPLE_PROBE_PENDING;
+	appledwc->idle_rpm = true;
+	mutex_init(&appledwc->lock);
+	spin_lock_init(&appledwc->sleep_pm_lock);
+	dev_set_drvdata(dev, &appledwc->dwc);
+
+	test->priv = &ctx;
+	dev_pm_domain_set(dev, &ctx.pd);
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
+	appledwc->pre_core_rpm = true;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dwc3_apple_pre_core_rpm_cleanup,
+						  appledwc),
+			0);
+	pm_runtime_idle(dev);
+	KUNIT_ASSERT_TRUE(test, pm_runtime_suspended(dev));
+	KUNIT_ASSERT_EQ(test, ctx.suspends, 1U);
+	KUNIT_ASSERT_EQ(test, ctx.resumes, 0U);
+
+	kunit_activate_static_stub(test, dwc3_apple_reset_deassert,
+				   dwc3_apple_test_reset_deassert);
+	kunit_activate_static_stub(test, dwc3_apple_reset_assert,
+				   dwc3_apple_test_reset_assert);
+	kunit_activate_static_stub(test, dwc3_apple_run_core_probe,
+				   dwc3_apple_test_run_core_probe);
+
+	/* 1. reset_control_deassert() failure restores pre_core_rpm and suspends domain. */
+	ctx.deassert_ret = -ENOLINK;
+	scoped_guard(mutex, &appledwc->lock)
+		KUNIT_EXPECT_EQ(test, dwc3_apple_core_start(appledwc, DWC3_APPLE_HOST), -ENOLINK);
+	KUNIT_EXPECT_TRUE(test, appledwc->pre_core_rpm);
+	KUNIT_EXPECT_EQ(test, appledwc->state, DWC3_APPLE_PROBE_PENDING);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_enabled(dev));
+	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(dev));
+	KUNIT_EXPECT_EQ(test, ctx.resumes, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.suspends, 2U);
+
+	/* 2. Early dwc3_core_probe() failure restores pre_core_rpm and keeps dwc.dev. */
+	ctx.deassert_ret = 0;
+	ctx.assert_ret = 0;
+	ctx.probe_ret = -ENODEV;
+	ctx.simulate_err_allow_rpm = false;
+	scoped_guard(mutex, &appledwc->lock)
+		KUNIT_EXPECT_EQ(test, dwc3_apple_core_start(appledwc, DWC3_APPLE_HOST), -ENODEV);
+	KUNIT_EXPECT_EQ(test, ctx.probe_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx.probe_saw_active);
+	KUNIT_EXPECT_TRUE(test, ctx.probe_saw_rpm_disabled);
+	KUNIT_EXPECT_TRUE(test, ctx.probe_saw_dwc_dev);
+	KUNIT_EXPECT_PTR_EQ(test, appledwc->dwc.dev, dev);
+	KUNIT_EXPECT_TRUE(test, appledwc->pre_core_rpm);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_enabled(dev));
+	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(dev));
+	KUNIT_EXPECT_EQ(test, ctx.resumes, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.suspends, 3U);
+
+	/*
+	 * 3. Late dwc3_core_probe() failure through err_allow_rpm sets RPM_SUSPENDED
+	 * without running genpd_runtime_suspend(); rollback must still suspend the domain.
+	 */
+	ctx.probe_ret = -EIO;
+	ctx.simulate_err_allow_rpm = true;
+	scoped_guard(mutex, &appledwc->lock)
+		KUNIT_EXPECT_EQ(test, dwc3_apple_core_start(appledwc, DWC3_APPLE_HOST), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx.probe_calls, 2U);
+	KUNIT_EXPECT_TRUE(test, ctx.probe_saw_active);
+	KUNIT_EXPECT_TRUE(test, ctx.probe_saw_rpm_disabled);
+	KUNIT_EXPECT_PTR_EQ(test, appledwc->dwc.dev, dev);
+	KUNIT_EXPECT_TRUE(test, appledwc->pre_core_rpm);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_enabled(dev));
+	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(dev));
+	KUNIT_EXPECT_EQ(test, ctx.resumes, 3U);
+	KUNIT_EXPECT_EQ(test, ctx.suspends, 4U);
+
+	/*
+	 * 4. A retry after err_allow_rpm failure resumes the domain before core probe,
+	 * and a failed reset_control_assert() defers pre_core_rpm restore until stop succeeds.
+	 */
+	ctx.assert_ret = -EBUSY;
+	scoped_guard(mutex, &appledwc->lock)
+		KUNIT_EXPECT_EQ(test, dwc3_apple_core_start(appledwc, DWC3_APPLE_HOST), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx.probe_calls, 3U);
+	KUNIT_EXPECT_TRUE(test, ctx.probe_saw_active);
+	KUNIT_EXPECT_TRUE(test, ctx.probe_saw_rpm_disabled);
+	KUNIT_EXPECT_TRUE(test, appledwc->reset_pending);
+	KUNIT_EXPECT_FALSE(test, appledwc->pre_core_rpm);
+	KUNIT_EXPECT_EQ(test, ctx.resumes, 4U);
+	KUNIT_EXPECT_EQ(test, ctx.suspends, 4U);
+
+	ctx.assert_ret = 0;
+	scoped_guard(mutex, &appledwc->lock)
+		KUNIT_EXPECT_EQ(test, dwc3_apple_core_stop(appledwc), 0);
+	KUNIT_EXPECT_FALSE(test, appledwc->reset_pending);
+	KUNIT_EXPECT_TRUE(test, appledwc->pre_core_rpm);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_enabled(dev));
+	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(dev));
+	KUNIT_EXPECT_EQ(test, ctx.resumes, 4U);
+	KUNIT_EXPECT_EQ(test, ctx.suspends, 5U);
+}
+#endif
+
 static struct kunit_case dwc3_apple_pm_test_cases[] = {
 	KUNIT_CASE(dwc3_apple_pm_restore_prepare_and_post_test),
 	KUNIT_CASE(dwc3_apple_pm_restore_cancels_pending_start_test),
 	KUNIT_CASE(dwc3_apple_stale_sleep_stopped_role_test),
 	KUNIT_CASE(dwc3_apple_managed_sleep_phy_wait_test),
+#ifdef CONFIG_PM
+	KUNIT_CASE(dwc3_apple_pre_core_rpm_rollback_test),
+#endif
 #ifdef CONFIG_BLOCK
 	KUNIT_CASE(dwc3_apple_disk_write_protected_test),
 	KUNIT_CASE(dwc3_apple_disk_in_use_veto_test),
