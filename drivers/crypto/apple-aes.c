@@ -17,6 +17,7 @@
 #include <crypto/aes.h>
 #include <crypto/internal/engine.h>
 #include <crypto/internal/skcipher.h>
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
 #include <linux/build_bug.h>
 #include <linux/completion.h>
@@ -34,6 +35,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/scatterlist.h>
+#include <linux/sched.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -128,6 +130,7 @@ struct apple_sio_aes {
 	struct completion done;
 	u32 irq_status;
 	bool running;
+	bool removing;
 
 	const struct apple_sio_aes_data *data;
 	void *bounce;
@@ -355,6 +358,11 @@ static int apple_sio_aes_do_one(struct crypto_engine *engine, void *areq)
 	u8 iv[AES_BLOCK_SIZE] = { }, next[AES_BLOCK_SIZE];
 	int ret;
 
+	if (READ_ONCE(aes->removing)) {
+		ret = -ENODEV;
+		goto out;
+	}
+
 	if (aes_check_keylen(ctx->keylen)) {
 		ret = -EINVAL;
 		goto out;
@@ -385,6 +393,10 @@ static int apple_sio_aes_do_one(struct crypto_engine *engine, void *areq)
 		goto out;
 
 	while (off < total) {
+		if (READ_ONCE(aes->removing)) {
+			ret = -ENODEV;
+			break;
+		}
 		n = min(total - off, (unsigned int)AES_BOUNCE_SIZE);
 		if (rctx->mode == AES_MODE_CTR) {
 			/* Never let the low counter word wrap inside one command. */
@@ -420,7 +432,8 @@ static int apple_sio_aes_do_one(struct crypto_engine *engine, void *areq)
 		aes->bytes += n;
 	}
 
-	memzero_explicit(aes->bounce, wipe);
+	if (wipe)
+		memzero_explicit(aes->bounce, wipe);
 	pm_runtime_put_autosuspend(aes->dev);
 
 	if (!ret && rctx->mode != AES_MODE_ECB)
@@ -478,7 +491,7 @@ static int apple_sio_aes_queue_on(struct apple_sio_aes *aes,
 		return -EINVAL;
 	if (mode != AES_MODE_ECB && !req->iv)
 		return -EINVAL;
-	if (!aes)
+	if (!aes || READ_ONCE(aes->removing))
 		return -ENODEV;
 
 	rctx->mode = mode;
@@ -692,6 +705,26 @@ static int apple_sio_aes_addr_hi(const struct apple_sio_aes_data *data,
 	return 0;
 }
 
+static int apple_sio_aes_stop_engine(struct crypto_engine *engine)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_sio_aes_stop_engine, engine);
+	return crypto_engine_stop(engine);
+}
+
+static void apple_sio_aes_exit_engine(struct apple_sio_aes *aes)
+{
+	WRITE_ONCE(aes->removing, true);
+	/*
+	 * crypto_engine_exit() returns early without destroying the kworker if
+	 * crypto_engine_stop() times out with -EBUSY, which would UAF devm
+	 * resources after remove or probe failure returns. Keep draining until
+	 * the engine is idle and stopped.
+	 */
+	while (apple_sio_aes_stop_engine(aes->engine) == -EBUSY)
+		cond_resched();
+	crypto_engine_exit(aes->engine);
+}
+
 static int apple_sio_aes_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -797,7 +830,7 @@ static int apple_sio_aes_probe(struct platform_device *pdev)
 	return 0;
 
 err_engine:
-	crypto_engine_exit(aes->engine);
+	apple_sio_aes_exit_engine(aes);
 	return ret;
 }
 
@@ -810,7 +843,7 @@ static void apple_sio_aes_remove(struct platform_device *pdev)
 	apple_sio_aes_clear_dev(aes);
 	apple_sio_aes_unregister_algs(aes);
 	mutex_unlock(&apple_sio_aes_lock);
-	crypto_engine_exit(aes->engine);
+	apple_sio_aes_exit_engine(aes);
 }
 
 static int apple_sio_aes_suspend(struct device *dev)
