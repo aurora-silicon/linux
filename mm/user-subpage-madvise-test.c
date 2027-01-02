@@ -124,12 +124,24 @@ static struct folio *madvise_test_get_folio(struct vm_area_struct *vma,
 {
 	struct mm_struct *mm = vma->vm_mm;
 	struct folio *folio = NULL;
-	pte_t pte;
+	spinlock_t *ptl; /* PTE lock */
+	pmd_t *pmd;
+	pte_t *ptep, pte;
 
-	if (!madvise_test_read_pte(mm, addr, &pte) || !pte_present(pte))
-		return NULL;
-	folio = page_folio(pfn_to_page(PHYS_PFN(pte_phys_mm(mm, pte))));
-	folio_get(folio);
+	mmap_read_lock(mm);
+	pmd = mm_find_pmd(mm, addr);
+	if (pmd && !pmd_none(*pmd) && !pmd_trans_huge(*pmd)) {
+		ptep = pte_offset_map_lock(mm, pmd, addr, &ptl);
+		if (ptep) {
+			pte = ptep_get(ptep);
+			if (pte_present(pte)) {
+				folio = page_folio(pfn_to_page(PHYS_PFN(pte_phys_mm(mm, pte))));
+				folio_get(folio);
+			}
+			pte_unmap_unlock(ptep, ptl);
+		}
+	}
+	mmap_read_unlock(mm);
 	return folio;
 }
 
@@ -174,11 +186,11 @@ static void madvise_coarse_free_present(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, madvise_test_fault(vma, MADVISE_TEST_VA + SZ_64K));
 
 	f0 = madvise_test_get_folio(vma, MADVISE_TEST_VA);
-	f1 = madvise_test_get_folio(vma, MADVISE_TEST_VA + SZ_64K);
 	KUNIT_ASSERT_NOT_NULL(test, f0);
-	KUNIT_ASSERT_NOT_NULL(test, f1);
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test, madvise_test_folio_put, f0), 0);
+	f1 = madvise_test_get_folio(vma, MADVISE_TEST_VA + SZ_64K);
+	KUNIT_ASSERT_NOT_NULL(test, f1);
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test, madvise_test_folio_put, f1), 0);
 	KUNIT_ASSERT_EQ(test, folio_size(f0), (size_t)SZ_64K);
@@ -227,11 +239,11 @@ static void madvise_coarse_cold_and_pageout(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, madvise_test_fault(vma, MADVISE_TEST_VA + SZ_64K));
 
 	f0 = madvise_test_get_folio(vma, MADVISE_TEST_VA);
-	f1 = madvise_test_get_folio(vma, MADVISE_TEST_VA + SZ_64K);
 	KUNIT_ASSERT_NOT_NULL(test, f0);
-	KUNIT_ASSERT_NOT_NULL(test, f1);
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test, madvise_test_folio_put, f0), 0);
+	f1 = madvise_test_get_folio(vma, MADVISE_TEST_VA + SZ_64K);
+	KUNIT_ASSERT_NOT_NULL(test, f1);
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test, madvise_test_folio_put, f1), 0);
 	folio_set_referenced(f0);
@@ -501,10 +513,14 @@ static void madvise_coarse_free_swap(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, madvise_test_fault(vma, MADVISE_TEST_VA + 2 * SZ_64K));
 	folio = madvise_test_get_folio(vma, MADVISE_TEST_VA + 2 * SZ_64K);
 	KUNIT_ASSERT_NOT_NULL(test, folio);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, madvise_test_folio_put, folio),
+			0);
 	KUNIT_EXPECT_EQ(test, folio_size(folio), (size_t)SZ_64K);
-	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(folio_address(folio), 0xa2, SZ_64K),
-			    NULL);
-	folio_put(folio);
+	if (folio_size(folio) == SZ_64K)
+		KUNIT_EXPECT_PTR_EQ(test,
+				    memchr_inv(folio_address(folio), 0xa2, SZ_64K),
+				    NULL);
 }
 #endif /* CONFIG_SWAP */
 
