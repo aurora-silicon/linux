@@ -104,7 +104,7 @@ impl Fence {
         self.signals.lock().unwrap().push((result,status));
     }
 }
-mod command { pub(crate) use super::{Order, COMPUTE}; }
+mod command { pub(crate) use super::{Order, COMPUTE, RENDER}; }
 struct QueueState { completed:[AtomicU64;2],published:[AtomicU64;2],cancelled_at:[AtomicU64;2],compute_ooo:AtomicU64 }
 impl QueueState { QUEUE_METHODS }
 struct FenceOrigin { queue:Arc<QueueState>, last_ordinal:[Option<u64>;2], failed:AtomicBool }
@@ -706,6 +706,134 @@ fn fw_wait_cancels_when_producer_queue_cancels_ordinal() {
     assert_eq!(cons.check_command_dependencies(0),Ok(()));
     q1.cancel(&p_orders,0);
     assert_eq!(cons.check_command_dependencies(0),Err(ECANCELED));
+}
+#[test]
+fn fw_wait_compute_waits_for_cross_queue_render_retirement() {
+    let mk_q=||Arc::new(QueueState{completed:[const{AtomicU64::new(0)};2],published:[const{AtomicU64::new(0)};2],cancelled_at:[const{AtomicU64::new(0)};2],compute_ooo:AtomicU64::new(0)});
+    let q1=mk_q(); let q2=mk_q(); let q3=mk_q(); let q4=mk_q();
+    let status=Arc::new(Status::new());
+    let prod=Arc::new(Job{
+        id:1,vm:Vm{status:status.clone()},_guard:Guard(AtomicBool::new(false)),
+        progress:Progress{signaled:AtomicBool::new(false),sent:AtomicU32::new(0),next:AtomicU32::new(0),pending:AtomicBool::new(false)},
+        started:AtomicBool::new(false),accepted:AtomicBool::new(true),
+        fence:Fence{vm:status.clone(),signals:Mutex::new(vec![])},commands:vec![()],inputs:vec![],
+        origin:FenceOrigin::new(q1.clone(),[Some(1),None]),
+        fw_waits:vec![],orders:vec![Order::new([0,0],[0,0],[NONE;2],[0;2],RENDER).unwrap()],queue:q1.clone(),
+        passed:AtomicU64::new(0),had_abort:AtomicBool::new(false),terminal_retired:AtomicBool::new(false),
+    });
+    let mk_cons=|id:u64,queue:Arc<QueueState>,engine:usize,fw_waits:Vec<Arc<FenceOrigin>>|Arc::new(Job{
+        id,vm:Vm{status:status.clone()},_guard:Guard(AtomicBool::new(false)),
+        progress:Progress{signaled:AtomicBool::new(false),sent:AtomicU32::new(0),next:AtomicU32::new(0),pending:AtomicBool::new(false)},
+        started:AtomicBool::new(false),accepted:AtomicBool::new(true),
+        fence:Fence{vm:status.clone(),signals:Mutex::new(vec![])},commands:vec![()],inputs:vec![],
+        origin:FenceOrigin::new(queue.clone(),if engine==RENDER{[Some(1),None]}else{[None,Some(1)]}),
+        fw_waits,orders:vec![Order::new([0,0],[0,0],[NONE;2],[0;2],engine).unwrap()],queue,
+        passed:AtomicU64::new(0),had_abort:AtomicBool::new(false),terminal_retired:AtomicBool::new(false),
+    });
+    let dep_compute=mk_cons(2,q2,COMPUTE,vec![prod.origin.clone()]);
+    let indep_compute=mk_cons(3,q3,COMPUTE,vec![]);
+    let dep_render=mk_cons(4,q4,RENDER,vec![prod.origin.clone()]);
+    // Before publication: dependent compute and render defer; independent compute is ready.
+    assert_eq!(dep_compute.check_command_dependencies(0),Err(EAGAIN));
+    assert_eq!(dep_render.check_command_dependencies(0),Err(EAGAIN));
+    assert_eq!(indep_compute.check_command_dependencies(0),Ok(()));
+    // Published render (not yet retired): cross-queue render-after-render and independent
+    // compute are ready, while dependent compute still waits for render retirement.
+    q1.published[RENDER].store(1,Ordering::Release);
+    assert_eq!(dep_compute.check_command_dependencies(0),Err(EAGAIN));
+    assert_eq!(dep_render.check_command_dependencies(0),Ok(()));
+    assert_eq!(indep_compute.check_command_dependencies(0),Ok(()));
+    // Producer render retirement advances completed[RENDER] and wakes dependent compute.
+    prod.command_retired(0).unwrap();
+    assert_eq!(q1.completed[RENDER].load(Ordering::Acquire),1);
+    assert_eq!(dep_compute.check_command_dependencies(0),Ok(()));
+}
+#[test]
+fn fw_wait_mixed_ordinals_and_multi_command_consumer_keep_compute_pipelining() {
+    let mk_q=||Arc::new(QueueState{completed:[const{AtomicU64::new(0)};2],published:[const{AtomicU64::new(0)};2],cancelled_at:[const{AtomicU64::new(0)};2],compute_ooo:AtomicU64::new(0)});
+    let q1=mk_q(); let q2=mk_q();
+    let status=Arc::new(Status::new());
+    let origin=FenceOrigin::new(q1.clone(),[Some(1),Some(1)]);
+    // Queue 2 submits [Render, Compute] waiting on queue 1's cumulative [render 1, compute 1].
+    let orders=vec![
+        Order::new([0,0],[0,0],[NONE;2],[0;2],RENDER).unwrap(),
+        Order::new([0,0],[1,0],[NONE;2],[0;2],COMPUTE).unwrap(),
+    ];
+    let cons=Arc::new(Job{
+        id:2,vm:Vm{status:status.clone()},_guard:Guard(AtomicBool::new(false)),
+        progress:Progress{signaled:AtomicBool::new(false),sent:AtomicU32::new(0),next:AtomicU32::new(0),pending:AtomicBool::new(false)},
+        started:AtomicBool::new(false),accepted:AtomicBool::new(true),
+        fence:Fence{vm:status,signals:Mutex::new(vec![])},commands:vec![(),()],inputs:vec![],
+        origin:FenceOrigin::new(q2.clone(),[Some(1),Some(1)]),
+        fw_waits:vec![origin],orders,queue:q2.clone(),
+        passed:AtomicU64::new(0),had_abort:AtomicBool::new(false),terminal_retired:AtomicBool::new(false),
+    });
+    // Both producer render and compute are published, neither retired yet.
+    q1.published[RENDER].store(1,Ordering::Release);
+    q1.published[COMPUTE].store(1,Ordering::Release);
+    // Consumer cmd 0 (Render) pipelines behind published render and published compute.
+    assert_eq!(cons.check_command_dependencies(0),Ok(()));
+    q2.published[RENDER].store(1,Ordering::Release);
+    // Consumer cmd 1 (Compute) waits until q1's render retires, even though q1.published == [1, 1].
+    assert_eq!(cons.check_command_dependencies(1),Err(EAGAIN));
+    // Once q1's render retires, compute still pipelines behind q1's published-only compute 1.
+    q1.completed[RENDER].store(1,Ordering::Release);
+    assert_eq!(cons.check_command_dependencies(1),Ok(()));
+}
+#[test]
+fn fw_wait_compute_unblocks_on_cross_queue_render_fault_and_cancel() {
+    let mk_q=||Arc::new(QueueState{completed:[const{AtomicU64::new(0)};2],published:[const{AtomicU64::new(0)};2],cancelled_at:[const{AtomicU64::new(0)};2],compute_ooo:AtomicU64::new(0)});
+    // Case 1: In-flight producer render faults (never retires -> completed[RENDER] stays 0).
+    let q1=mk_q(); let q2=mk_q();
+    let status=Arc::new(Status::new());
+    let prod=Arc::new(Job{
+        id:1,vm:Vm{status:status.clone()},_guard:Guard(AtomicBool::new(false)),
+        progress:Progress{signaled:AtomicBool::new(false),sent:AtomicU32::new(0),next:AtomicU32::new(0),pending:AtomicBool::new(false)},
+        started:AtomicBool::new(false),accepted:AtomicBool::new(true),
+        fence:Fence{vm:status.clone(),signals:Mutex::new(vec![])},commands:vec![()],inputs:vec![],
+        origin:FenceOrigin::new(q1.clone(),[Some(1),None]),
+        fw_waits:vec![],orders:vec![Order::new([0,0],[0,0],[NONE;2],[0;2],RENDER).unwrap()],queue:q1.clone(),
+        passed:AtomicU64::new(0),had_abort:AtomicBool::new(false),terminal_retired:AtomicBool::new(false),
+    });
+    let cons=Arc::new(Job{
+        id:2,vm:Vm{status:status.clone()},_guard:Guard(AtomicBool::new(false)),
+        progress:Progress{signaled:AtomicBool::new(false),sent:AtomicU32::new(0),next:AtomicU32::new(0),pending:AtomicBool::new(false)},
+        started:AtomicBool::new(false),accepted:AtomicBool::new(true),
+        fence:Fence{vm:status,signals:Mutex::new(vec![])},commands:vec![()],inputs:vec![],
+        origin:FenceOrigin::new(q2.clone(),[None,Some(1)]),
+        fw_waits:vec![prod.origin.clone()],
+        orders:vec![Order::new([0,0],[0,0],[NONE;2],[0;2],COMPUTE).unwrap()],queue:q2,
+        passed:AtomicU64::new(0),had_abort:AtomicBool::new(false),terminal_retired:AtomicBool::new(false),
+    });
+    q1.published[RENDER].store(1,Ordering::Release);
+    assert_eq!(cons.check_command_dependencies(0),Err(EAGAIN));
+    prod.latch_failure(EIO);
+    assert_eq!(q1.completed[RENDER].load(Ordering::Acquire),0);
+    assert!(prod.origin.is_failed());
+    assert_eq!(cons.check_command_dependencies(0),Err(EIO));
+
+    // Case 2: Producer render is cancelled on a healthy VM while the consumer holds a
+    // coalesced later origin from the same producer queue whose own `is_failed()` is false.
+    let q3=mk_q(); let q4=mk_q();
+    let ok_status=Arc::new(Status::new());
+    let render_orders=vec![Order::new([0,0],[0,0],[NONE;2],[0;2],RENDER).unwrap()];
+    let coalesced_origin=FenceOrigin::new(q3.clone(),[Some(1),Some(1)]);
+    let cons_cancel=Arc::new(Job{
+        id:3,vm:Vm{status:ok_status.clone()},_guard:Guard(AtomicBool::new(false)),
+        progress:Progress{signaled:AtomicBool::new(false),sent:AtomicU32::new(0),next:AtomicU32::new(0),pending:AtomicBool::new(false)},
+        started:AtomicBool::new(false),accepted:AtomicBool::new(true),
+        fence:Fence{vm:ok_status,signals:Mutex::new(vec![])},commands:vec![()],inputs:vec![],
+        origin:FenceOrigin::new(q4.clone(),[None,Some(1)]),
+        fw_waits:vec![coalesced_origin.clone()],
+        orders:vec![Order::new([0,0],[0,0],[NONE;2],[0;2],COMPUTE).unwrap()],queue:q4,
+        passed:AtomicU64::new(0),had_abort:AtomicBool::new(false),terminal_retired:AtomicBool::new(false),
+    });
+    q3.published[RENDER].store(1,Ordering::Release);
+    q3.published[COMPUTE].store(1,Ordering::Release);
+    assert_eq!(cons_cancel.check_command_dependencies(0),Err(EAGAIN));
+    q3.cancel(&render_orders,0);
+    assert!(!coalesced_origin.is_failed());
+    assert_eq!(cons_cancel.check_command_dependencies(0),Err(ECANCELED));
 }
 mod scheduler_new_check {
     use core::sync::atomic::{AtomicUsize, Ordering};

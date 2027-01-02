@@ -160,12 +160,17 @@ impl Order {
     /// A same-engine command cannot jump a hole in its queue's published frontier, nor can a
     /// compute command outrun `completed[COMPUTE]` beyond `QueueState::compute_ooo`'s 64-bit
     /// out-of-order retirement window (`COMPUTE_OOO_MAX_SPAN`).
-    /// Cross-engine dependencies may also follow published predecessors via hardware
-    /// ring barriers (FS -> CDM and CDM -> TA) while same-VM work pipelines; cross-VM
-    /// switches, InitBM and timestamp query accesses still drain to completion.
+    /// A compute command with a render dependency waits for host-observed render
+    /// retirement. An FS -> CDM ring barrier can release a dependent copy before
+    /// it sees the render output. Render commands may still follow published
+    /// compute predecessors via CDM -> TA barriers while same-VM work pipelines.
     pub(crate) fn ready(&self, completed: [u64; 2], published: [u64; 2]) -> bool {
         let frontier = [
-            published[RENDER].max(completed[RENDER]),
+            if self.engine == COMPUTE {
+                completed[RENDER]
+            } else {
+                published[RENDER].max(completed[RENDER])
+            },
             published[COMPUTE].max(completed[COMPUTE]),
         ];
         frontier[self.engine].checked_add(1) == Some(self.sequence)
