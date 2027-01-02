@@ -75,6 +75,7 @@ struct dcp_fabric_route {
 
 struct dcp_fabric_plan {
 	struct dcp_fabric_route *target[2];
+	/* left out of the plan: its planned pipeline is held by a tunnel */
 	bool dark;
 	/* the second stream left the first's pipeline (dcp_fabric_second_yields()) */
 	bool second_yielded;

@@ -1367,7 +1367,6 @@ static int dptxport_native26_call(struct apple_epic_service *service, u16 group,
 		ret = phy_validate(port->atcphy, PHY_MODE_DP, 0, &capacity);
 		if (ret || capacity.dp.lanes < 2 || capacity.dp.lanes > 4)
 			return ret ?: -EINVAL;
-		port->native26_max_lanes = capacity.dp.lanes;
 		memset(reply, 0, room);
 		put_unaligned_le64(capacity.dp.lanes, reply + 16);
 		return 0;
@@ -1894,10 +1893,8 @@ static void dpav_ctrl_bind(struct apple_epic_service *service, const char *name,
 	dev_info(dcp->dev,
 		 "DPAV service %s class %s unit %lld channel %u\n",
 		 name ? name : "", class ? class : "", unit, service->channel);
-	if (name && !strcmp(name, "dcpav-controller-epic")) {
-		dcp->dpav_ctrl = service;
+	if (name && !strcmp(name, "dcpav-controller-epic"))
 		complete_all(&dcp->dpav_ctrl_ready);
-	}
 }
 
 static const struct apple_epic_service_ops dpav_ctrl_ops[] = {

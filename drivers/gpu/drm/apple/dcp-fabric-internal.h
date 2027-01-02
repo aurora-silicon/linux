@@ -80,8 +80,6 @@ struct apple_dcp_typec_port {
 	/* dcp_typec_rebalance_locked()'s plan for the port's two streams */
 	struct apple_dcp_typec_route *target;
 	struct apple_dcp_typec_route *secondary_target;
-	/* left out of the plan: its planned pipeline is held by a tunnel */
-	bool plan_dark;
 	/*
 	 * HDMI display first (typec_hybrid_first): the display on this port
 	 * has given both pipes to an HDMI display wider than one pipe and

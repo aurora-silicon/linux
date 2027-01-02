@@ -297,7 +297,6 @@ static void dcp_typec_plan(struct drm_device *drm,
 		port->target = dcp_fabric_real_route(port->plan.target[0]);
 		port->secondary_target =
 			dcp_fabric_real_route(port->plan.target[1]);
-		port->plan_dark = port->plan.dark;
 	}
 }
 
