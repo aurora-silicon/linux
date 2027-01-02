@@ -5,13 +5,13 @@
 For the test branch test/m3-usb-sleep-variants-7.4 only. Plug one USB 3 device (no disk in use)
 straight into a USB-C port, save your work, then:
 
-  sudo python3 usb3-sleep-variants.py              10 rounds of 3 deep sleeps, about 20 minutes
+  sudo python3 usb3-sleep-variants.py              10 rounds of 2 deep sleeps, about 15 minutes
   sudo python3 usb3-sleep-variants.py --rounds 1   a short try
 
 The Mac goes to sleep and wakes by itself. Each round has one sleep per variant, in turning order.
-If the device comes back at USB 2 speed, the script switches its port off and on. It stops when
-that doesn't bring USB 3 back. It opens no disk, prints no serial numbers, sends nothing, and puts
-its settings back at the end.
+If USB 3 is lost, the script asks you to unplug the device and plug it in again, and goes on. The
+USB drivers' messages of every wake go into a file, so that good and bad wakes can be compared. It
+opens no disk, keeps no serial numbers, sends nothing, and puts its settings back at the end.
 """
 import argparse, glob, os, re, subprocess, sys, time
 
@@ -24,6 +24,16 @@ VARIANTS = {
     'start-late': {'test_start_ms': '1500'},
     'no-p3': {'test_no_p3': 'Y'},
 }
+DEBUG = ('drivers/phy/apple/atc.c', 'drivers/usb/dwc3/dwc3-apple.c', 'drivers/usb/typec/tipd/core.c')
+DYN = '/proc/dynamic_debug/control'
+KEEP = re.compile(r'phy-apple-atc|dwc3-apple|tps6598x|cd321x|tipd|typec|xhci|usb \S+: |hub \S+: |PM: suspend|TEST:')
+DROP = re.compile(r'SerialNumber|Manufacturer:|Product:')
+
+def wake_log(text):
+    """The USB lines since the last sleep began, without names and serial numbers."""
+    lines = text.splitlines()
+    start = max([i for i, l in enumerate(lines) if 'PM: suspend entry' in l] or [0])
+    return [l for l in lines[start:] if KEEP.search(l) and not DROP.search(l)]
 
 def rd(p, d=''):
     try:
@@ -82,7 +92,7 @@ class Mac:
         return False
 
     def portsc(self):
-        for x in glob.glob(f'/sys/devices/platform/**/{self.ctl}/xhci-hcd.*.auto', recursive=True):
+        for x in glob.glob(f'/sys/bus/platform/devices/{self.ctl}/xhci-hcd.*.auto'):
             p = sorted(glob.glob(f'/sys/kernel/debug/usb/xhci/{os.path.basename(x)}/ports/port*/portsc'))
             if p:
                 return rd(p[-1])
@@ -100,22 +110,29 @@ class Mac:
         deep = re.findall(r'suspend entry \((\w+)\)', klog())[-1:] == ['deep']
         return deep and int(rd(ok, '0')) == before + 1
 
+    @staticmethod
+    def debug(on):
+        for f in DEBUG:
+            try:
+                wr(DYN, f'file {f} {"+" if on else "-"}p')
+            except OSError as e:
+                print(f'no driver messages from {f}: {e}')
+
+    @staticmethod
+    def plug():
+        """Which way round each connected USB-C plug is."""
+        seen = [(os.path.basename(p), rd(p + '/orientation')) for p in sorted(glob.glob('/sys/class/typec/port[0-9]'))]
+        return ' '.join(f'{p}={o}' for p, o in seen if o in ('normal', 'reverse')) or 'no plug seen'
+
+    def note(self, title):
+        """Add the driver messages of the last wake to the file."""
+        with open(self.log, 'a') as f:
+            f.write(f'\n===== {title}\n' + '\n'.join(wake_log(klog())) + '\n')
+
     def replug(self):
-        """Both halves of the port off and on."""
-        ports = set()
-        for root in glob.glob(USB + 'usb*'):
-            if f'/{self.ctl}/' in os.path.realpath(root) + '/':
-                b = os.path.basename(root)[3:]
-                ports.update(glob.glob(f'{root}/{b}-0:1.0/usb{b}-port1/disable'))
-        if len(ports) != 2:
-            raise Stop('cannot switch the port off')
-        try:
-            for p in ports:
-                wr(p, '1')
-            time.sleep(2)
-        finally:
-            for p in ports:
-                wr(p, '0')
+        """Have the device plugged in again by hand."""
+        print('  PLEASE unplug the device, wait 3 seconds, plug it in again the same way round (5 minutes time)')
+        return self.settle(300) is not None
 
     def settle(self, secs=15):
         """Seconds until USB 3 is back, None if it isn't; the speed must hold for 3 s."""
@@ -124,7 +141,8 @@ class Mac:
             if self.speed() >= 5000:
                 took = time.time() - t
                 time.sleep(3)
-                return took if self.speed() >= 5000 else None
+                if self.speed() >= 5000:
+                    return took
             time.sleep(.2)
         return None
 
@@ -135,41 +153,42 @@ def order(names, r):
 def run(mac, names, rounds, out=print):
     good = dict.fromkeys(names, 0)
     done = dict.fromkeys(names, 0)
-    replugs = [0, 0]
     for r in range(rounds):
         for n in order(names, r):
             if mac.disk_mounted():
-                raise Stop('a USB disk is mounted, please eject it')
+                out('stopping: a USB disk is mounted, please eject it')
+                return good, done
             mac.set(VARIANTS[n])
+            before = mac.plug()
             if not mac.sleep():
                 out(f'round {r+1} {n}: NO DEEP SLEEP, does not count')
                 # the next row must still start with a device at USB 3
-                if mac.settle() is None:
-                    mac.replug()
-                    if mac.settle() is None:
-                        out('stopping: USB 3 is not back after a refused sleep')
-                        return good, done, replugs
+                if mac.settle() is None and not mac.replug():
+                    out('stopping: USB 3 is not back after a refused sleep')
+                    return good, done
                 continue
             took = mac.settle()
             done[n] += 1
+            plug = mac.plug()
+            plug = plug if plug == before else f'{before} -> {plug}'
             if took is not None:
                 good[n] += 1
-                out(f'round {r+1} {n}: USB 3 back after {took:.1f} s')
+                out(f'round {r+1} {n}: USB 3 back after {took:.1f} s, plug {plug}')
+                mac.note(f'round {r+1} {n}: GOOD, plug {plug}')
                 continue
-            out(f'round {r+1} {n}: LOST, speed {mac.speed():.0f}, USB 3 port: {mac.portsc()}')
-            replugs[1] += 1
-            mac.replug()
-            if mac.settle() is None:
-                out('stopping: switching the port off and on did not bring USB 3 back')
-                return good, done, replugs
-            replugs[0] += 1
-            out('  back at USB 3 after switching the port off and on')
-    return good, done, replugs
+            out(f'round {r+1} {n}: LOST, speed {mac.speed():.0f}, plug {plug}, USB 3 port: {mac.portsc()}')
+            mac.note(f'round {r+1} {n}: LOST, plug {plug}')
+            if not mac.replug():
+                out('stopping: no USB 3 device after 5 minutes')
+                return good, done
+            out(f'  back at USB 3 after the replug, plug {mac.plug()}')
+            mac.note(f'round {r+1} {n}: the same sleep with the replug after it')
+    return good, done
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--rounds', type=int, default=10)
-    ap.add_argument('--variants', default='as-is,pipe-reset,start-late', help='of: ' + ', '.join(VARIANTS))
+    ap.add_argument('--variants', default='as-is,start-late', help='of: ' + ', '.join(VARIANTS))
     a = ap.parse_args()
     names = a.variants.split(',')
     if os.geteuid():
@@ -186,17 +205,20 @@ def main():
     print(rd('/proc/device-tree/model'), '|', os.uname().release, '|', mac.id, 'on', mac.ctl)
     gctl = re.search(r'GCTL\s*=\s*(\S+)', rd(f'/sys/kernel/debug/usb/{mac.ctl}/regdump'))
     print('GCTL', gctl.group(1) if gctl else '?')
+    mac.log = os.path.abspath(f'usb3-wakes-{time.strftime("%H%M%S")}.txt')
     old = re.sub(r'.*\[(.*)\].*', r'\1', rd('/sys/power/mem_sleep'))
     try:
         wr('/sys/power/mem_sleep', 'deep')
-        good, done, rep = run(mac, names, a.rounds)
+        mac.debug(True)
+        good, done = run(mac, names, a.rounds)
     finally:
+        mac.debug(False)
         mac.set({})
         wr('/sys/power/mem_sleep', old)
     print('\nRESULT, USB 3 kept after the sleep:')
     for n in names:
         print(f'  {n:<11} {good[n]} of {done[n]}')
-    print(f'Port switched off and on after a loss: USB 3 back {rep[0]} of {rep[1]} times')
+    print('Driver messages of every wake:', mac.log)
 
 if __name__ == '__main__':
     try:
