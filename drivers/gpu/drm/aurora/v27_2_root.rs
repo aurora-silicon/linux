@@ -82,6 +82,8 @@ pub(crate) const HW_PERF_INDEX_MAP_OFF: usize = 0x1ae4;
 pub(crate) const HW_PERF_ROWS: usize = 16;
 pub(crate) const HW_PERF_ROW_STRIDE: usize = 0x40;
 pub(crate) const HW_PERF_LANES: usize = 16;
+pub(crate) const V27_2_MAX_VOLT_RAILS: usize = 8;
+const _: () = assert!(V27_2_MAX_VOLT_RAILS <= HW_PERF_LANES);
 
 /// Hardware block header offsets.
 pub(crate) const HW_CHIP_ID_OFF: usize = 0xfb0;
@@ -489,7 +491,20 @@ impl V27_2SocParams {
     pub(crate) const fn single_compute_queue(&self) -> bool {
         self.gpu_core_id == GPU_CORE_G13S
     }
+
+    /// How long the firmware waits for compute to make way for other work before it kills it, as
+    /// `populate_v27_2_globals()` sets it. This does not limit a command that nothing waits for.
+    pub(crate) const fn compute_kill_ms(&self) -> u32 {
+        if self.is_g13 {
+            G13_COMPUTE_KILL_MS
+        } else {
+            v27_2_abi::COMPUTE_KILL_TICKS * v27_2_abi::COMPUTE_WATCHDOG_TICK_MS
+        }
+    }
 }
+
+/// G13 firmware counts its compute timeouts in 1 ms ticks.
+const G13_COMPUTE_KILL_MS: u32 = 3000;
 
 pub(crate) static V27_2_SOC_PARAMS: [V27_2SocParams; 8] = [
     V27_2SocParams {
@@ -928,14 +943,14 @@ pub(crate) fn put_v27_2_queue_header(
 pub(crate) struct V27_2PState {
     pub(crate) freq_hz: u32,
     pub(crate) pwr_mw: u32,
-    pub(crate) volt_mv: [u32; 4],
+    pub(crate) volt_mv: [u32; V27_2_MAX_VOLT_RAILS],
     pub(crate) volt_count: usize,
-    pub(crate) sram_mv: [u32; 4],
+    pub(crate) sram_mv: [u32; V27_2_MAX_VOLT_RAILS],
 }
 
 impl V27_2PState {
     pub(crate) fn max_volt_mv(&self) -> u32 {
-        let n = self.volt_count.min(4);
+        let n = self.volt_count.min(V27_2_MAX_VOLT_RAILS);
         let mut max_v = 0u32;
         for &v in &self.volt_mv[..n] {
             if v > max_v {
@@ -1195,6 +1210,9 @@ fn put_aux_pstates(
     put_u32(hw, at + v27_2_abi::AUX_PSTATE_TOP, top);
     put_u32(hw, at + v27_2_abi::AUX_PSTATE_CAP, top);
     for (row, st) in states.iter().enumerate() {
+        if st.volt_count == 0 || st.volt_count > V27_2_MAX_VOLT_RAILS {
+            return Err(EINVAL);
+        }
         let lanes = st.volt_count.min(v27_2_abi::AUX_PSTATE_LANES);
         put_u32(
             hw,
@@ -1442,10 +1460,10 @@ pub(crate) fn populate_v27_2_hwdata(
         HW_PERF_LANES
     };
     for (i, st) in states.iter().enumerate() {
-        let rails = st.volt_count.min(4);
-        if rails == 0 {
+        if st.volt_count == 0 || st.volt_count > V27_2_MAX_VOLT_RAILS {
             return Err(EINVAL);
         }
+        let rails = st.volt_count;
         put_u32(hw, HW_PERF_FREQUENCY_OFF + i * 4, st.freq_hz / 1_000_000);
         put_u32(hw, HW_PERF_SCALE_OFF + i * 4, soc.sram_k.to_bits());
         for lane in 0..HW_PERF_LANES {
@@ -1883,7 +1901,7 @@ pub(crate) fn populate_v27_2_globals(board: &V27_2BoardInput<'_>, data: &mut [u8
      * (cl_kill_timeout_ms) count in 1 ms ticks rather than 4 ms ticks, so 750 kills
      * legitimate 1.5 s compute dispatches under contention (`compute.starve` / `mix.wedge`). */
     if soc.is_g13 {
-        for (off, val) in [(0x9c8usize, 2500u32), (0x9cc, 3000)] {
+        for (off, val) in [(0x9c8usize, 2500u32), (0x9cc, G13_COMPUTE_KILL_MS)] {
             if let Some(target) = layout.globals_at(off) {
                 put_u32(data, target, val);
             }

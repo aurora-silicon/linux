@@ -509,6 +509,50 @@ impl Graphs {
         })
     }
 }
+impl Graphs {
+    /// Zeroes every record of the graphs, as allocated. No firmware may run.
+    pub(crate) fn hib_clear(&self) -> Result {
+        let zero = |o: &Arc<FwObject>| o.fill(0, 0, o.size);
+        for c in self.compute.iter() {
+            for o in [
+                &c.sched_ctx,
+                &c.notifier,
+                &c.threshold,
+                &c.job_list,
+                &c.qinfo,
+                &c.qstate,
+                &c.ring,
+                &c.user_stamp,
+                &c.fw_stamp,
+            ] {
+                zero(o)?;
+            }
+        }
+        for r in self.render.iter() {
+            for pair in [
+                &r.qinfo,
+                &r.qstate,
+                &r.ring,
+                &r.user_stamp,
+                &r.fw_stamp,
+                &r.job_list,
+            ] {
+                zero(&pair[0])?;
+                zero(&pair[1])?;
+            }
+            for o in [
+                &r.notifier,
+                &r.fs_notifier,
+                &r.threshold,
+                &r.legacy_empty,
+                &r.registration_barrier,
+            ] {
+                zero(o)?;
+            }
+        }
+        Ok(())
+    }
+}
 impl Firmware {
     #[inline(never)]
     pub(crate) fn init_graphs(&mut self) -> Result {

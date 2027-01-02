@@ -464,7 +464,6 @@ struct apple_dart {
 	/* Resume restored the translations, but the last steps of its reset failed. */
 	bool reset_incomplete;
 	struct apple_tunable *tunables;
-	bool tunables_power_warned;
 	/* The bootloader sets these; written back where a power-off lost them. */
 	struct apple_tunable *resume_tunables;
 	u16 version;
@@ -717,6 +716,7 @@ struct apple_dart_master_cfg {
 	 */
 	dma_addr_t dma_min;
 	dma_addr_t dma_max;
+	dma_addr_t direct_max;
 
 	struct apple_dart_stream_map stream_maps[MAX_DARTS_PER_DEVICE];
 };

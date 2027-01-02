@@ -361,13 +361,19 @@ static const struct aic_info aic3_info __initconst = {
  * another T6050 board is as one without them.
  */
 
+static bool __init aic3_t6050_firmware_sleep(void)
+{
+	return apple_t6050_sleep_described() ||
+	       apple_sleep_property("apple,t6050-ultra-sleep", NULL);
+}
+
 static const struct aic_info aic3_t6050_info __initconst = {
 	.version = 3,
 	.irq_cfg = AIC3_IRQ_CFG,
 	.fast_ipi = true,
 	.local_fast_ipi = true,
 	.fw_suspend = true,
-	.fw_suspend_described = apple_t6050_sleep_described,
+	.fw_suspend_described = aic3_t6050_firmware_sleep,
 };
 
 static const struct aic_info aic3_t8140_info __initconst = {
@@ -638,6 +644,42 @@ static void __aic_sleep_restore(struct aic_irq_chip *ic, bool fw_suspend)
 		aic_resume_boot_cpu();
 }
 
+static bool aic_check_lines(struct aic_irq_chip *ic, bool masked)
+{
+	u32 words = BITS_TO_U32(ic->nr_irq), die, i, off = 0;
+
+	if (!words || !ic->nr_die || !ic->sleep_masks)
+		return false;
+	for (die = 0; die < ic->nr_die; die++, off += ic->info.die_stride) {
+		for (i = 0; i < words; i++) {
+			u32 valid = i + 1 == words ? GENMASK((ic->nr_irq - 1) % 32, 0) : U32_MAX;
+			u32 expected = masked ? U32_MAX : ic->sleep_masks[die * words + i];
+			u32 value = aic_ic_read(ic, ic->info.mask_set + off + i * 4);
+
+			if ((value ^ expected) & valid)
+				return false;
+		}
+	}
+	return true;
+}
+
+/* For a stop_machine interval with the boot CPU still executing.
+ * Pair with aic_sleep_mask_all() under the system sleep lock.
+ */
+bool aic_sleep_lines_masked(void)
+{
+	dsb(sy);
+	return aic_check_lines(aic_irqc, true);
+}
+
+bool aic_sleep_restore_lines(void)
+{
+	/* Skip boot CPU initialization: its timer and PMU state is live. */
+	__aic_sleep_restore(aic_irqc, true);
+	dsb(sy);
+	return aic_check_lines(aic_irqc, false);
+}
+
 void aic_sleep_restore(void)
 {
 	__aic_sleep_restore(aic_irqc, aic_sleep_fw_suspend());
@@ -652,6 +694,27 @@ u32 aic_sleep_ack(void)
 /*
  * IRQ irqchip
  */
+
+/* Sample the physical line even while the AP masks every IRQ.
+ * The event register would consume a pending interrupt.
+ */
+int aic_sleep_irq_level(int virq)
+{
+	struct aic_irq_chip *ic = aic_irqc;
+	struct irq_data *d = virq > 0 ? irq_get_irq_data(virq) : NULL;
+	u32 irq, die, raw;
+
+	if (!ic || !d || irq_data_get_irq_chip_data(d) != ic || ic->info.version != 3)
+		return -ENODEV;
+	die = AIC_HWIRQ_DIE(d->hwirq);
+	irq = AIC_HWIRQ_IRQ(d->hwirq);
+	if (die >= ic->nr_die || irq >= ic->nr_irq)
+		return -EINVAL;
+	raw = ic->info.mask_clr + 4 * (ic->max_irq >> 5) + die * ic->info.die_stride;
+	return !!(aic_ic_read(ic, raw + MASK_REG(irq)) & MASK_BIT(irq));
+}
+EXPORT_SYMBOL_GPL(aic_sleep_irq_level);
+
 
 static void aic_irq_mask(struct irq_data *d)
 {
@@ -1986,7 +2049,36 @@ static void aic_sleep_restore_boot_cpu_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 2U);
 }
 
+static void aic_sleep_check_lines_test(struct kunit *test)
+{
+	struct aic_irq_chip *ic = kunit_kzalloc(test, sizeof(*ic), GFP_KERNEL);
+	u32 masks[] = { 0x123, 1, 0x4001, 0 };
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, ic);
+	ic->base = (void __iomem *)kunit_kzalloc(test, 0x200, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic->base);
+	ic->info.mask_set = 0x40;
+	ic->info.mask_clr = 0x80;
+	ic->info.die_stride = 0x100;
+	ic->nr_die = 2;
+	ic->nr_irq = 33;
+	ic->sleep_masks = masks;
+	for (i = 0; i < 2; i++) {
+		aic_ic_write(ic, 0x40 + i * 0x100, U32_MAX);
+		aic_ic_write(ic, 0x44 + i * 0x100, 1);
+	}
+	KUNIT_EXPECT_TRUE(test, aic_check_lines(ic, true));
+	aic_ic_write(ic, 0x144, 0);
+	KUNIT_EXPECT_FALSE(test, aic_check_lines(ic, true));
+	__aic_sleep_restore(ic, true);
+	KUNIT_EXPECT_TRUE(test, aic_check_lines(ic, false));
+	aic_ic_write(ic, 0x40, 0);
+	KUNIT_EXPECT_FALSE(test, aic_check_lines(ic, false));
+}
+
 static struct kunit_case apple_aic_sleep_test_cases[] = {
+	KUNIT_CASE(aic_sleep_check_lines_test),
 	KUNIT_CASE(aic_syscore_cold_restore_scope_test),
 	KUNIT_CASE(aic_v1_syscore_hibernation_test),
 	KUNIT_CASE(aic_sleep_restore_boot_cpu_test),

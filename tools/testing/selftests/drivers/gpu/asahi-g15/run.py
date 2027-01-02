@@ -303,9 +303,12 @@ def main():
         subprocess.run([str(output)], check=True)
 
         owner = (ROOT / "drivers/soc/apple/pmp-export.c").read_text()
+        start = owner.index("static struct apple_pmp_bridge *apple_pmp_only_bridge(")
+        end = owner.index("\n}", start) + 2
+        vote = owner[start:end] + "\n"
         start = owner.index("int apple_pmp_set_device_power(")
         end = owner.index("\n}", start) + 2
-        vote = owner[start:end]
+        vote += owner[start:end]
         start = owner.index("int apple_pmp_t6030_gpu_ready(")
         end = owner.index("\n}", start) + 2
         (temp / "pmp-vote-production.h").write_text(vote + "\n" + owner[start:end])
