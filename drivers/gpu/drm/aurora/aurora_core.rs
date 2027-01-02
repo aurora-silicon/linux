@@ -65,7 +65,7 @@ kernel::module_platform_driver! {
         },
         g13_g14_support: i32 {
             default: -1,
-            description: "M1/M2 (G13/G14) binding (-1=auto: off with DRM_ASAHI, 0=off, 1=on)",
+            description: "M1/M2 (G13/G14) binding (-1=auto: on with firmware 27.2, 0=off, 1=on)",
         },
         g15_plus_support: i32 {
             default: -1,
