@@ -23,7 +23,7 @@ macaudio_sense_period_fixture_alloc(struct kunit *test, unsigned int link_id)
 {
 	struct macaudio_sense_period_fixture *f;
 	struct snd_pcm_hw_constraints *constrs;
-	int k;
+	int k, stream;
 
 	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, f);
@@ -36,6 +36,11 @@ macaudio_sense_period_fixture_alloc(struct kunit *test, unsigned int link_id)
 	f->dai_link.id = link_id;
 	f->rtd.card = &f->ma.card;
 	f->rtd.dai_link = &f->dai_link;
+	INIT_LIST_HEAD(&f->rtd.list);
+	for_each_pcm_streams(stream) {
+		INIT_LIST_HEAD(&f->rtd.dpcm[stream].be_clients);
+		INIT_LIST_HEAD(&f->rtd.dpcm[stream].fe_clients);
+	}
 
 	f->pcm.card = &f->snd_card;
 	f->substream.pcm = &f->pcm;
