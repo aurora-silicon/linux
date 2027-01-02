@@ -240,15 +240,15 @@ static int __dma_mmap_from_coherent(struct dma_coherent_mem *mem,
 		const pgoff_t pgoff_start = vma_start_pgoff(vma);
 		const pgoff_t pgoff_end = vma_end_pgoff(vma);
 		int start = (vaddr - mem->virt_base) >> PAGE_SHIFT;
-		unsigned long user_count = vma_pages(vma);
 		int count = PAGE_ALIGN(size) >> PAGE_SHIFT;
 
 		*ret = -ENXIO;
 		if (pgoff_start < count && pgoff_end <= count) {
 			unsigned long pfn = mem->pfn_base + start + pgoff_start;
-			*ret = remap_pfn_range(vma, vma->vm_start, pfn,
-					       user_count << PAGE_SHIFT,
-					       vma->vm_page_prot);
+			*ret = remap_pfn_range_offset(vma, vma->vm_start, pfn,
+					vma_subpage_offset(vma),
+					vma->vm_end - vma->vm_start,
+					vma->vm_page_prot);
 		}
 		return 1;
 	}
