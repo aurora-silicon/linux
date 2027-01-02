@@ -1073,6 +1073,15 @@ pub(crate) fn filter_tier3_hw_waits(
     (out, n)
 }
 
+/// Whether compute of a VM other than `vm_uid` is unfinished. `flights` holds the VM, the stamp
+/// and the last retired stamp of its queue for each occupied compute slot.
+pub(crate) fn tier3_foreign_compute(
+    vm_uid: u64,
+    mut flights: impl Iterator<Item = (u64, u64, u64)>,
+) -> bool {
+    flights.any(|(uid, stamp, retired)| uid != vm_uid && (stamp == 0 || retired < stamp))
+}
+
 /// Advances a DM queue ring cursor by `count` command pointers and returns
 /// `(next_head, last_ordinal)` where `last_ordinal` identifies the final command.
 pub(crate) fn tier3_push_advance(
@@ -3737,11 +3746,22 @@ impl Tier3Runtime {
         ])
     }
 
-    /// Whether a render that waits for compute is held back on the CPU instead of being published
-    /// with a hardware wait. With one compute queue that wait can cover other programs' long jobs,
-    /// and a published render keeps their renders out (`tier3_vm_switch_blocked`).
-    pub(crate) const fn render_waits_on_cpu(&self) -> bool {
-        self.soc.single_compute_queue()
+    /// Whether a render of `vm_uid` that waits for compute is held back on the CPU instead of being
+    /// published with a hardware wait. With one compute queue that wait can cover other programs'
+    /// long jobs, and a published render keeps their renders out (`tier3_vm_switch_blocked`).
+    ///
+    /// The compute it waits for is published already and the queue runs in order. Another
+    /// program's later job therefore lands behind it, and the answer stays right after the unlock.
+    pub(crate) fn render_waits_on_cpu(&self, vm_uid: u64) -> bool {
+        if !self.soc.single_compute_queue() {
+            return false;
+        }
+        let s = self.submit.lock();
+        let flights = s.comp_slot_vm.iter().enumerate().filter_map(|(slot, vm)| {
+            let retired = self.comp_slots[s.comp_slot_qi[slot] as usize].retired_lockless();
+            vm.as_ref().map(|vm| (vm.uid(), s.comp_slot_stamp[slot], retired))
+        });
+        tier3_foreign_compute(vm_uid, flights)
     }
 
     #[inline]

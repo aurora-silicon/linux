@@ -76,8 +76,10 @@ impl Firmware {
     }
 
     /// See `Tier3Runtime::render_waits_on_cpu`.
-    pub(crate) fn tier3_render_waits_on_cpu(&self) -> bool {
-        self.tier3.lock().as_ref().is_some_and(|rt| rt.render_waits_on_cpu())
+    pub(crate) fn tier3_render_waits_on_cpu(&self, vm_uid: u64) -> bool {
+        // `render_waits_on_cpu` takes the submit mutex, so don't hold the `tier3` lock over it.
+        let rt = self.tier3.lock().clone();
+        rt.is_some_and(|rt| rt.render_waits_on_cpu(vm_uid))
     }
 
     pub(crate) fn submit_tier3_compute(
