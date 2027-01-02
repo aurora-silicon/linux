@@ -327,6 +327,14 @@ void apple_sleep_note_sub(u8 step);
 void apple_sleep_usb_set_asleep(bool asleep);
 
 /*
+ * Per-port counterpart for multi-port PHYs (T6050): bit @port is set while that
+ * port's USB host is suspended in place so only that port's Type-C controller
+ * arms USBw 0x09 after the PHYs stop.
+ */
+void apple_sleep_usb_port_set_asleep(unsigned int port, bool asleep);
+bool apple_sleep_usb_port_asleep(unsigned int port);
+
+/*
  * J714s: called at T6050's .prepare_late (no other SoC calls it), after every device's noirq suspend (the USB PHYs'
  * stops) and before the SMC's scope, with whether a USB host sleeps in place: macOS arms a
  * USB-C port controller's USB wake right after its PHY has stopped.
@@ -737,6 +745,15 @@ static inline bool apple_sleep_display_no_restart(struct device *dev)
 
 static inline void apple_sleep_usb_set_asleep(bool asleep)
 {
+}
+
+static inline void apple_sleep_usb_port_set_asleep(unsigned int port, bool asleep)
+{
+}
+
+static inline bool apple_sleep_usb_port_asleep(unsigned int port)
+{
+	return false;
 }
 
 struct notifier_block;

@@ -1210,7 +1210,74 @@ static int sn201202x_init(struct sn201202x *sn)
 	return ret == -EBUSY ? -EPROBE_DEFER : ret;
 }
 
-static int sn201202x_usbw_notify(struct notifier_block *nb, unsigned long usb_asleep, void *unused);
+VISIBLE_IF_KUNIT bool sn201202x_phy_port_index(struct fwnode_handle *con,
+					       unsigned int *port)
+{
+	struct fwnode_handle *ep __free(fwnode_handle) =
+		fwnode_graph_get_endpoint_by_id(con, 1, 0, 0);
+	struct fwnode_handle *phy __free(fwnode_handle) =
+		fwnode_graph_get_remote_port_parent(ep);
+	u32 index;
+
+	if (!phy || fwnode_property_read_u32(phy, "apple,port-index", &index) ||
+	    index >= BITS_PER_LONG)
+		return false;
+	*port = index;
+	return true;
+}
+EXPORT_SYMBOL_IF_KUNIT(sn201202x_phy_port_index);
+
+/*
+ * J714s (macOS's sleeps traced with and without a partner): macOS arms USB wake on every USB-C
+ * port controller with a partner, never on MagSafe's, in a window of its own 0.5 ms after
+ * the port's PHY has stopped and 54-73 ms after its SSPS 0x03: (WAKEUP) CMD1 idle read, DATA1 =
+ * 0x09, USBw, its end read, DATA1 read, SLEEP; no SYS_PWR_STATE read and nothing else. At the
+ * wake, in the same window as its SSPS 0x00: USBw 0x80, then USBw 0x00. Linux armed none (no
+ * apple,usb-remote-wake). With the macOS entry, apple-sleep's .prepare_late (after every noirq
+ * suspend) calls sn201202x_usbw_notify().
+ */
+VISIBLE_IF_KUNIT int sn201202x_usbw_notify(struct notifier_block *nb,
+					   unsigned long usb_asleep, void *unused)
+{
+	struct sn201202x *sn = container_of(nb, struct sn201202x, usbw_nb);
+	struct tps6598x *tps = &sn->cd.tps;
+	bool host_asleep;
+	ktime_t start;
+	int ret;
+
+	if (!sn->macos_sleep || !sn->usbw_port)
+		return NOTIFY_DONE;
+	guard(mutex)(&tps->lock);
+	sn->usbw_macos = false;
+	host_asleep = sn->usbw_phy_port_valid ?
+		apple_sleep_usb_port_asleep(sn->usbw_phy_port) : usb_asleep;
+	/*
+	 * Only arm USB2 remote wake when a USB host is suspended in place to
+	 * hold the bus quiet. When Linux tears xHCI down before sleep, a
+	 * bus-powered USB2 device still sees VBUS and drives D+ active, which
+	 * causes USBw 0x09 to fire an immediate USB2_wake or SMC -ECANCELED.
+	 */
+	if (!host_asleep || !tps->partner)
+		return NOTIFY_DONE;
+	start = ktime_get();
+	WRITE_ONCE(sn->atomic, true);
+	ret = sn201202x_wake_poll(sn, true);
+	if (!ret) {
+		ret = tipd_usbw_locked(tps, TIPD_USBW_HIGH_SPEED);
+		/*
+		 * Even a USBw whose end wasn't seen can have taken the USB2 lines (seen with plain
+		 * CMD1 reads: every USB device on both USB-C ports gone after the wake, the dock's
+		 * until a reboot): the wake hands them back whenever it went out.
+		 */
+		sn->usbw_macos = true;
+	}
+	spmi_command_sleep(sn->sdev);
+	WRITE_ONCE(sn->atomic, false);
+	dev_info(tps->dev, "sleep entry: USBw %#x after the PHYs' stop (a USB host asleep in place: %u): %d, %lld us\n",
+		 TIPD_USBW_HIGH_SPEED, host_asleep, ret, ktime_us_delta(ktime_get(), start));
+	return NOTIFY_DONE;
+}
+EXPORT_SYMBOL_IF_KUNIT(sn201202x_usbw_notify);
 
 VISIBLE_IF_KUNIT int sn201202x_select_irq_get(struct device_node *np,
 					      bool *select_polled)
@@ -1374,6 +1441,8 @@ static int sn201202x_probe(struct spmi_device *device)
 
 		/* MagSafe's controller has no connector and never gets macOS's USBw */
 		sn->usbw_port = !!con;
+		sn->usbw_phy_port_valid = con &&
+			sn201202x_phy_port_index(con, &sn->usbw_phy_port);
 		fwnode_handle_put(con);
 		sn->usbw_nb.notifier_call = sn201202x_usbw_notify;
 		ret = apple_sleep_usb_asleep_notifier_register(&sn->usbw_nb);
@@ -1604,53 +1673,6 @@ out_put:
 	return err;
 }
 EXPORT_SYMBOL_IF_KUNIT(sn201202x_suspend);
-
-/*
- * J714s (macOS's sleeps traced with and without a partner): macOS arms USB wake on every USB-C
- * port controller with a partner, never on MagSafe's, in a window of its own 0.5 ms after
- * the port's PHY has stopped and 54-73 ms after its SSPS 0x03: (WAKEUP) CMD1 idle read, DATA1 =
- * 0x09, USBw, its end read, DATA1 read, SLEEP; no SYS_PWR_STATE read and nothing else. At the
- * wake, in the same window as its SSPS 0x00: USBw 0x80, then USBw 0x00. Linux armed none (no
- * apple,usb-remote-wake). With the macOS entry, apple-sleep's .prepare_late (after every noirq
- * suspend) calls sn201202x_usbw_notify().
- */
-static int sn201202x_usbw_notify(struct notifier_block *nb, unsigned long usb_asleep, void *unused)
-{
-	struct sn201202x *sn = container_of(nb, struct sn201202x, usbw_nb);
-	struct tps6598x *tps = &sn->cd.tps;
-	ktime_t start;
-	int ret;
-
-	if (!sn->macos_sleep || !sn->usbw_port)
-		return NOTIFY_DONE;
-	guard(mutex)(&tps->lock);
-	sn->usbw_macos = false;
-	/*
-	 * Only arm USB2 remote wake when a USB host is suspended in place to
-	 * hold the bus quiet. When Linux tears xHCI down before sleep, a
-	 * bus-powered USB2 device still sees VBUS and drives D+ active, which
-	 * causes USBw 0x09 to fire an immediate USB2_wake or SMC -ECANCELED.
-	 */
-	if (!usb_asleep || !tps->partner)
-		return NOTIFY_DONE;
-	start = ktime_get();
-	WRITE_ONCE(sn->atomic, true);
-	ret = sn201202x_wake_poll(sn, true);
-	if (!ret) {
-		ret = tipd_usbw_locked(tps, TIPD_USBW_HIGH_SPEED);
-		/*
-		 * Even a USBw whose end wasn't seen can have taken the USB2 lines (seen with plain
-		 * CMD1 reads: every USB device on both USB-C ports gone after the wake, the dock's
-		 * until a reboot): the wake hands them back whenever it went out.
-		 */
-		sn->usbw_macos = true;
-	}
-	spmi_command_sleep(sn->sdev);
-	WRITE_ONCE(sn->atomic, false);
-	dev_info(tps->dev, "sleep entry: USBw %#x after the PHYs' stop (a USB host asleep in place: %lu): %d, %lld us\n",
-		 TIPD_USBW_HIGH_SPEED, usb_asleep, ret, ktime_us_delta(ktime_get(), start));
-	return NOTIFY_DONE;
-}
 
 /*
  * J714s: enter the sleep as macOS does (its sleeps traced on the J714s). There, each

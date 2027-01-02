@@ -535,6 +535,7 @@ static int combo_pm_notify(struct notifier_block *nb, unsigned long action, void
 		break;
 	case PM_POST_SUSPEND:
 		apple_sleep_usb_aon_keep(dp->port, false);
+		apple_sleep_usb_port_set_asleep(dp->port, false);
 		if (dp->aon_syscore) {
 			dev_pm_syscore_device(dp->domain[0].dev, false);
 			dp->aon_syscore = false;

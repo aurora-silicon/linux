@@ -1344,6 +1344,8 @@ static void t6050_dp_shutdown(struct platform_device *pdev)
 	struct t6050_dp *dp = platform_get_drvdata(pdev);
 
 	guard(mutex)(&dp->lock);
+	if (dp->combo)
+		apple_sleep_usb_port_set_asleep(dp->port, false);
 	if (dp->combo ? combo_stop(dp, false) : atc_stop(dp))
 		dev_warn(dp->dev, "PHY shutdown incomplete after an earlier error\n");
 }
@@ -1672,6 +1674,7 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step)
 		return 0;
 	case APPLE_T6050_CIO_USB_KEEP:
 		dp->cio_usb_kept = dp->cio_usb_parked = false;
+		apple_sleep_usb_port_set_asleep(dp->port, false);
 		if (!apple_t6050_sleep_described() ||
 		    !dp->cio_usb_host || dp->faulted ||
 		    dp->combo_mode != COMBO_CIO || !dp->cio_prepared || !dp->controller_active ||
@@ -1695,6 +1698,7 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step)
 			dp->pipe_active = dp->pipe_tunnel = false;
 		}
 		dp->cio_usb_parked = true;
+		apple_sleep_usb_port_set_asleep(dp->port, true);
 		dev_info(dp->dev, "T6050 sleep: USB3 PIPE parked on its dummy producer, the USB host suspended in place, its controller out of reset\n");
 		dev_info(dp->dev, "TEST sv6t11: PIPE handler at the park: mux %#x (%#x) and lock %#x before, mux %#x (%#x) and lock %#x after (0x42 under 0x73: its dummy producer)\n",
 			 mux, mux & 0x73, lock, readl(dp->banks[44] + 0xc),
@@ -1705,6 +1709,7 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step)
 			return -ENOENT;
 		parked = dp->cio_usb_parked;
 		dp->cio_usb_kept = dp->cio_usb_parked = false;
+		apple_sleep_usb_port_set_asleep(dp->port, false);
 		/* A PIPE that did not park: its state is not known, the port needs its cable again. */
 		if (dp->faulted)
 			return -EIO;
@@ -1744,11 +1749,13 @@ static int t6050_usb_sleep_enter(struct t6050_dp *dp)
 			dp->usb_sleep_reset_tried = true;
 		ret = combo_reset_assert(&dp->reset, 0);
 	}
-	if (ret)
+	if (ret) {
 		dev_err(dp->dev, "T6050 sleep: USB host not taken down for the sleep (%d)\n", ret);
-	else
+	} else {
+		apple_sleep_usb_port_set_asleep(dp->port, true);
 		dev_info(dp->dev,
 			 "T6050 sleep: USB host suspended in place, its controller held in reset\n");
+	}
 	return ret;
 }
 
@@ -1802,6 +1809,7 @@ static int t6050_usb_sleep_result(struct t6050_dp *dp)
 			return -EINVAL;
 		if (!dp->usb_sleep_down)
 			return 0;
+		apple_sleep_usb_port_set_asleep(dp->port, false);
 		/*
 		 * Partial reset assertion: combo_reset_assert() drives RESET_N low before its
 		 * fallible cold-dummy check, so hardware may be in reset even if controller_active
@@ -1909,6 +1917,7 @@ int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep ste
 	case APPLE_T6050_USB_SLEEP_FINISH: {
 		guard(mutex)(&dp->lock);
 		dp->usb_sleep = false;
+		apple_sleep_usb_port_set_asleep(dp->port, false);
 		return 0;
 	}
 	}
@@ -2475,11 +2484,58 @@ static void t6050_dp_managed_combo_safe_release_test(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, dp->domain[i].active);
 }
 
+/*
+ * Parking a kept USB4-tunnel USB host marks only that port asleep for USBw;
+ * RESULT and PM_POST_SUSPEND clear the port bit, and a faulted PARK never sets it.
+ */
+static void t6050_dp_cio_usb_asleep_test(struct kunit *test)
+{
+	struct t6050_dp *dp = t6050_dp_test_alloc(test, "apple-t6050-dp-phy", true, true);
+	u32 *bank44;
+
+	bank44 = kunit_kzalloc(test, 0x20, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bank44);
+	dp->banks[44] = (__force void __iomem *)bank44;
+	dp->port = 2;
+
+	apple_sleep_usb_port_set_asleep(0, false);
+	apple_sleep_usb_port_set_asleep(2, false);
+
+	/* PARK marks port 2 asleep; port 0 stays clear. */
+	dp->cio_usb_kept = true;
+	dp->controller_active = true;
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_cio_usb(dp->dev, APPLE_T6050_CIO_USB_PARK), 0);
+	KUNIT_EXPECT_TRUE(test, dp->cio_usb_parked);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_usb_port_asleep(2));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_usb_port_asleep(0));
+
+	/* RESULT clears port 2. */
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_cio_usb(dp->dev, APPLE_T6050_CIO_USB_RESULT),
+			APPLE_T6050_CIO_USB_PARKED);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_usb_port_asleep(2));
+
+	/* PM_POST_SUSPEND clears port 2 even if RESULT did not run. */
+	dp->cio_usb_kept = true;
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_cio_usb(dp->dev, APPLE_T6050_CIO_USB_PARK), 0);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_usb_port_asleep(2));
+	combo_pm_notify(&dp->pm_nb, PM_POST_SUSPEND, NULL);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_usb_port_asleep(2));
+	dp->cio_usb_kept = false;
+	dp->cio_usb_parked = false;
+
+	/* Faulted PARK fails and does not mark the port asleep. */
+	dp->cio_usb_kept = true;
+	dp->faulted = true;
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_cio_usb(dp->dev, APPLE_T6050_CIO_USB_PARK), -EIO);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_usb_port_asleep(2));
+}
+
 static struct kunit_case t6050_dp_pm_test_cases[] = {
 	KUNIT_CASE(t6050_dp_hibernation_pm_test),
 	KUNIT_CASE(t6050_dp_usb_sleep_prepare_test),
 	KUNIT_CASE(t6050_dp_managed_firmware_idle_test),
 	KUNIT_CASE(t6050_dp_managed_combo_safe_release_test),
+	KUNIT_CASE(t6050_dp_cio_usb_asleep_test),
 	{}
 };
 

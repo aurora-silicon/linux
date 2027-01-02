@@ -1496,6 +1496,25 @@ void apple_sleep_usb_set_asleep(bool asleep)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_usb_set_asleep);
 
+static unsigned long sleep_usb_asleep_ports;
+
+void apple_sleep_usb_port_set_asleep(unsigned int port, bool asleep)
+{
+	if (port >= BITS_PER_LONG)
+		return;
+	if (asleep)
+		set_bit(port, &sleep_usb_asleep_ports);
+	else
+		clear_bit(port, &sleep_usb_asleep_ports);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_usb_port_set_asleep);
+
+bool apple_sleep_usb_port_asleep(unsigned int port)
+{
+	return port < BITS_PER_LONG && test_bit(port, &sleep_usb_asleep_ports);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_usb_port_asleep);
+
 /* J714s: see apple_sleep_late_scope_begin() */
 static BLOCKING_NOTIFIER_HEAD(sleep_usb_asleep_chain);
 
