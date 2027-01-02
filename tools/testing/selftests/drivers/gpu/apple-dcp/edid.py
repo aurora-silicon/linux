@@ -83,7 +83,7 @@ static bool __attribute__((unused)) cancel_work_sync(struct work_struct *w) { bo
 struct apple_dcp;struct apple_dcp_afkep;struct apple_epic_service;
 void afk_service_retry(struct apple_dcp_afkep *ep);
 /* open_later: a firmware 27 panel service that sends its own OPEN; none is here. */
-struct apple_epic_service_ops { char name[32];bool reusable,optional,open_later,singleton,announce_only;bool (*held)(struct apple_epic_service *);void (*init)(struct apple_epic_service *,const char *,const char *,s64);int (*prepare)(struct apple_epic_service *,const char *,const char *,s64);int (*revalidate)(struct apple_epic_service *,const char *,const char *,s64);void (*init_props)(struct apple_epic_service *,s64,const void *,size_t);void (*teardown)(struct apple_epic_service *); };
+struct apple_epic_service_ops { char name[32];bool reusable,optional,open_later,singleton,announce_only;bool (*held)(struct apple_epic_service *);void (*init)(struct apple_epic_service *,const char *,const char *,s64);int (*prepare)(struct apple_epic_service *,const char *,const char *,s64);int (*revalidate)(struct apple_epic_service *,const char *,const char *,s64);void (*init_props)(struct apple_epic_service *,s64,const void *,size_t);void (*teardown)(struct apple_epic_service *);int (*report)(struct apple_epic_service *,unsigned int,const void *,size_t);};
 /* AFK_TICKET */
 struct epic_cmd_info { u16 tag;u8 type;size_t reply_length,reply_len;bool reply_len_valid;void *rxbuf,*txbuf;dma_addr_t rxbuf_dma,txbuf_dma;size_t rxlen,txlen;u64 tx_end;u32 retcode;bool done,free_on_ack,keep_on_abort;int *completion;bool *aborted;struct afk_ticket *ticket;u32 ticket_seq;bool service_call,require_full_reply;u16 service_group;u32 service_command; };
 struct apple_epic_service {
@@ -198,6 +198,9 @@ static int skip(struct dcp_parse_ctx *h) { assert(!h->key);h->index++;h->key=tru
     # A firmware 27 panel's AV service closes as the H17P one does.
     if 'static bool afk_is_panelav(' in (base/'afk.c').read_text():
         parts.append(function('afk.c','static bool afk_is_panelav('))
+    # Its reports go to the service's handler.
+    if 'static void afk_v2_report(' in (base/'afk.c').read_text():
+        parts.append(function('afk.c','static void afk_v2_report('))
     parts.append(function('afk.c','static void afk_v2_receive('))
     suffix=r'''
 static struct apple_dcp d;
