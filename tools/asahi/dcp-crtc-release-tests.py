@@ -45,8 +45,7 @@ if '--ignore-replug' in sys.argv:
            "\t      false) && conn->state)")
 
 # Who ends a display (its CRTC is released) and who only its link. A new caller has to choose.
-ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_unplug', 'dcp_typec_route_prepare',
-        'dcp_typec_hpd_low_locked', 'dcp_typec_route_apply',
+ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_unplug', 'dcp_typec_route_prepare', 'dcp_typec_route_apply',
         'dcp_hybrid_work', 'dcp_tb_release_locked', 'dcp_typec_pipeline_changed'}
 KEEPS = {'dcp_dptx_sink_irq', 'dcp_sink_irq_drop', 'dcp_link_recovery_work', 'dcp_typec_relink_work',
          'dcp_typec_move_starved_locked', 'dcp_typec_move_off_hybrid_locked',

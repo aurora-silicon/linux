@@ -211,7 +211,6 @@ HARNESS = r'''
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
-#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))

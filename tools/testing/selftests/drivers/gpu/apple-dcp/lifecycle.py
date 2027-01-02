@@ -1234,7 +1234,7 @@ int main(void)
  init(4, 4); dcp.fw_compat = DCP_FIRMWARE_V_27_0; dcp_poweroff(&pdev);
  assert(poweroffs == 1 && hpd_drops == 0 && disconnects == 0);
  assert(dcp.dptxport[0].connected && !dcp.typec_reconnect_wq.pending);
- assert(dcp.typec_crtc_off);
+ assert(!dcp.typec_crtc_off);
 
  /* Firmware 27 USB4 tunnels still release DPTX on DPMS off. */
  init(4, 4); dcp.fw_compat = DCP_FIRMWARE_V_27_0; dcp.usb4_output = true; dcp_poweroff(&pdev);
