@@ -1040,28 +1040,6 @@ VISIBLE_IF_KUNIT void sn201202x_idle_sleep_stop(struct tps6598x *tps)
 EXPORT_SYMBOL_IF_KUNIT(sn201202x_idle_sleep_stop);
 
 /*
- * The links that wake the system when they appear in system sleep. A port
- * attaches as a USB device before any data role swap, as it does to a
- * charger, and a charger may still show a USB link for a moment after one:
- * a USB link counts only with this port as the host, and from a power source
- * only if the source is capable of USB communication.
- */
-VISIBLE_IF_KUNIT u32 sn201202x_sleep_links(const struct cd321x_sleep_state *st)
-{
-	u32 links = st->data_status & (TPS_DATA_STATUS_DP_CONNECTION |
-				       TPS_DATA_STATUS_TBT_CONNECTION |
-				       CD321X_DATA_STATUS_USB4_CONNECTION);
-
-	if (st->data_status & TPS_DATA_STATUS_USB_DATA_ROLE)
-		return links;
-	if (!(st->status & TPS_STATUS_PORTROLE) && !st->usb_comm)
-		return links;
-	return links | (st->data_status & (TPS_DATA_STATUS_USB2_CONNECTION |
-					   TPS_DATA_STATUS_USB3_CONNECTION));
-}
-EXPORT_SYMBOL_IF_KUNIT(sn201202x_sleep_links);
-
-/*
  * The event interrupt stays live in system sleep (IRQF_NO_SUSPEND). Wake the
  * controller to acknowledge the event, and wake the system only for a new
  * data connection, or if the controller cannot be read. It goes back to sleep
@@ -1085,7 +1063,7 @@ static bool sn201202x_sleep_event(struct tps6598x *tps)
 	if (!ret)
 		ret = cd321x_sleep_events(tps, &st);
 	if (!ret)
-		links = sn201202x_sleep_links(&st);
+		links = cd321x_sleep_links(&st);
 	if (!ret && st.contaminant_event) {
 		enum typec_contaminant last = tps->contaminant;
 
@@ -1553,7 +1531,7 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_suspend(struct device *dev)
 		/* Without a baseline, a plug-in in sleep cannot be told from a charger */
 		watch = !cd321x_sleep_events(tps, &st);
 		if (watch)
-			sn->sleep_links = sn201202x_sleep_links(&st);
+			sn->sleep_links = cd321x_sleep_links(&st);
 		else
 			dev_warn(dev, "port state unreadable, no wakeup for an attach\n");
 	}

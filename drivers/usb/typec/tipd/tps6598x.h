@@ -246,6 +246,15 @@
 #define CD321X_DATA_STATUS_HPD_LEVEL	     BIT(15)
 #define CD321X_DATA_STATUS_ACTIVE_CABLE	     BIT(22)
 #define CD321X_DATA_STATUS_USB4_CONNECTION   BIT(23)
+/*
+ * A power-only charger ends up with none of these, but can show USB3 for a moment after the
+ * plug, see cd321x_sleep_links(). It can still set DATA_CONNECTION.
+ */
+#define CD321X_DATA_LINKS	(TPS_DATA_STATUS_USB2_CONNECTION | \
+				 TPS_DATA_STATUS_USB3_CONNECTION | \
+				 TPS_DATA_STATUS_DP_CONNECTION | \
+				 TPS_DATA_STATUS_TBT_CONNECTION | \
+				 CD321X_DATA_STATUS_USB4_CONNECTION)
 
 #define TPS_DATA_STATUS_DP_PIN_ASSIGNMENT_MASK GENMASK(11, 10)
 #define TPS_DATA_STATUS_DP_PIN_ASSIGNMENT(x) \
@@ -594,6 +603,8 @@ struct cd321x {
 	bool wake_apply;
 	/* cd321x_wake_events() took a plug event, for cd321x_resumed() */
 	bool plug_moved;
+	/* The port had a data or display link when the sleep began, see cd321x_dark_wake_link() */
+	bool sleep_link;
 	/* J714s: macOS's USBw 0x00 after an attach is due at the next update */
 	bool macos_usbw_due;
 	/* ... and the controller is in macOS's no-partner state 0x02 since a detach */
@@ -702,6 +713,7 @@ struct cd321x_sleep_state {
 };
 
 int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st);
+u32 cd321x_sleep_links(const struct cd321x_sleep_state *st);
 bool cd321x_sleep_mask(struct tps6598x *tps);
 void cd321x_sleep_unmask(struct tps6598x *tps, bool awake);
 /* INT_EVENT1 and INT_CLEAR1 as macOS reads and clears them at the wake: 13 bytes */
@@ -752,6 +764,7 @@ int devm_tps6598_psy_register(struct tps6598x *tps);
 int sn201202x_select_irq_get(struct device_node *np, bool *select_polled);
 void cd321x_mux_failed(struct cd321x *cd321x, const char *what, int ret, bool held);
 void cd321x_mux_gave_up(struct cd321x *cd321x, unsigned int retries, unsigned int held_ms);
+void cd321x_link_wake(struct cd321x *cd321x);
 void cd321x_init_work(struct cd321x *cd321x);
 int cd321x_init_mux(struct cd321x *cd321x);
 void cd321x_stop_work(struct cd321x *cd321x);
@@ -775,7 +788,6 @@ void sn201202x_idle_sleep_start(struct tps6598x *tps);
 void sn201202x_idle_sleep_stop(struct tps6598x *tps);
 extern const struct regmap_bus regmap_sn201202x;
 extern const struct tipd_contaminant_ops sn201202x_contaminant_ops;
-u32 sn201202x_sleep_links(const struct cd321x_sleep_state *st);
 enum typec_contaminant
 sn201202x_ldcm_decode(const u8 status[SN201202X_LDCM_STATUS_LEN]);
 int sn201202x_ldcm_update_state(void *ctx,

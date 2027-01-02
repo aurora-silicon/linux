@@ -4,10 +4,15 @@
  */
 
 #include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/module.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/soc/apple/sleep.h>
+#include <linux/suspend.h>
+#include <linux/unaligned.h>
+#include <linux/usb/pd.h>
 
 #include "tps6598x.h"
 
@@ -18,6 +23,7 @@
 #define TEST_REG_INT_CLEAR1	0x18
 #define TEST_REG_STATUS		0x1a
 #define TEST_REG_SYSTEM_POWER_STATE 0x20
+#define TEST_REG_RX_SOURCE_CAPS	0x30
 #define TEST_REG_POWER_STATUS	0x3f
 #define TEST_REG_RX_IDENTITY_SOP 0x48
 #define TEST_REG_DATA_STATUS	0x5f
@@ -34,11 +40,14 @@ struct cd321x_test_ctrl {
 	unsigned int failing_clear_writes;
 	unsigned int failing_mask_reads;
 	unsigned int failing_status_reads;
+	unsigned int failing_data_status_reads;
 	unsigned int failing_identity_reads;
 	u32 status;
 	u32 data_status;
 	unsigned int data_reads;
 	u16 pwr_status;
+	/* The only PDO of the source the port sinks from, or 0 */
+	u32 source_pdo;
 	struct usb_pd_identity identity;
 	/* A reset puts these at their defaults */
 	u8 power_state;
@@ -83,10 +92,6 @@ static int cd321x_test_read(void *context, const void *reg, size_t reg_size,
 		}
 		memcpy(val, &ctrl->latched, min(val_size, sizeof(ctrl->latched)));
 		break;
-	case TEST_REG_DATA_STATUS:
-		ctrl->data_reads++;
-		memcpy(val, &ctrl->data_status, min(val_size, sizeof(ctrl->data_status)));
-		break;
 	case TEST_REG_STATUS:
 		if (ctrl->failing_status_reads) {
 			ctrl->failing_status_reads--;
@@ -117,6 +122,20 @@ static int cd321x_test_read(void *context, const void *reg, size_t reg_size,
 		break;
 	case TEST_REG_POWER_STATUS:
 		memcpy(val, &ctrl->pwr_status, min(val_size, sizeof(ctrl->pwr_status)));
+		break;
+	case TEST_REG_RX_SOURCE_CAPS:
+		if (ctrl->source_pdo && val_size >= 1 + sizeof(u32)) {
+			*(u8 *)val = 1;
+			put_unaligned_le32(ctrl->source_pdo, val + 1);
+		}
+		break;
+	case TEST_REG_DATA_STATUS:
+		if (ctrl->failing_data_status_reads) {
+			ctrl->failing_data_status_reads--;
+			return -ETIMEDOUT;
+		}
+		ctrl->data_reads++;
+		memcpy(val, &ctrl->data_status, min(val_size, sizeof(ctrl->data_status)));
 		break;
 	case TEST_REG_RX_IDENTITY_SOP:
 		if (ctrl->failing_identity_reads) {
@@ -868,6 +887,255 @@ static void cd321x_cold_reset_refused_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->cd.resume_work));
 }
 
+/* A partner that this port powers, and one that powers this port */
+#define TEST_STATUS_SOURCE	(TPS_STATUS_PLUG_PRESENT | TPS_STATUS_PORTROLE)
+#define TEST_STATUS_SINK	TPS_STATUS_PLUG_PRESENT
+
+static unsigned int cd321x_test_link_wakes;
+
+static void cd321x_test_link_wake(struct cd321x *cd321x)
+{
+	cd321x_test_link_wakes++;
+}
+
+static void cd321x_test_clear_dark_wake(void *unused)
+{
+	pm_suspend_clear_flags();
+}
+
+static struct cd321x_test *cd321x_test_dark_wake_port(struct kunit *test)
+{
+	struct cd321x_test *t;
+
+	if (!IS_ENABLED(CONFIG_SUSPEND))
+		kunit_skip(test, "CONFIG_SUSPEND disabled");
+
+	t = cd321x_test_port(test);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, cd321x_test_clear_dark_wake,
+							NULL), 0);
+	kunit_activate_static_stub(test, cd321x_link_wake, cd321x_test_link_wake);
+	return t;
+}
+
+/*
+ * A sleep that begins with @before as the port's data status, or no plug if that is 0, up to the
+ * dark wake that finds @status and @now. Returns how often that wake was made a full one.
+ */
+static unsigned int cd321x_test_dark_wake(struct kunit *test, struct cd321x_test *t, u32 before,
+					  u32 status, u32 now)
+{
+	struct tps6598x *tps = &t->cd.tps;
+
+	pm_suspend_clear_flags();
+	cd321x_test_link_wakes = 0;
+	tps->status = before ? TPS_STATUS_PLUG_PRESENT : 0;
+	tps->data_status = before;
+	KUNIT_ASSERT_EQ(test, tps->data->prepare(tps), 0);
+	t->ctrl.latched = APPLE_CD_REG_INT_PLUG_EVENT;
+	t->ctrl.status = status;
+	t->ctrl.data_status = now;
+	pm_set_dark_wake();
+	tps->data->resumed(tps);
+	return cd321x_test_link_wakes;
+}
+
+/* A dock or a display that came during the sleep ends its dark wake. A charger doesn't. */
+static void cd321x_dark_wake_link_test(struct kunit *test)
+{
+	static const u32 charger = TPS_DATA_STATUS_DATA_CONNECTION;
+	static const u32 links[] = {
+		TPS_DATA_STATUS_USB2_CONNECTION, TPS_DATA_STATUS_USB3_CONNECTION,
+		TPS_DATA_STATUS_DP_CONNECTION, TPS_DATA_STATUS_TBT_CONNECTION,
+		CD321X_DATA_STATUS_USB4_CONNECTION,
+	};
+	struct cd321x_test *t = cd321x_test_dark_wake_port(test);
+	int i;
+
+	KUNIT_EXPECT_EQ(test, cd321x_test_dark_wake(test, t, 0, TEST_STATUS_SINK,
+						    charger), 0);
+	for (i = 0; i < ARRAY_SIZE(links); i++) {
+		u32 dock = charger | links[i];
+
+		KUNIT_EXPECT_EQ_MSG(test, cd321x_test_dark_wake(test, t, 0, TEST_STATUS_SOURCE,
+								dock), 1, "link %d", i);
+		/* It was there before the sleep: only its charger came or went. */
+		KUNIT_EXPECT_EQ_MSG(test, cd321x_test_dark_wake(test, t, dock, TEST_STATUS_SOURCE,
+								dock), 0, "link %d", i);
+	}
+
+	/* Pulled in one dark wake, and plugged in again by the next one of the same sleep */
+	KUNIT_EXPECT_EQ(test, cd321x_test_dark_wake(test, t, charger | links[0], 0, 0), 0);
+	KUNIT_ASSERT_EQ(test, t->cd.tps.data->prepare(&t->cd.tps), 0);
+	t->ctrl.status = TEST_STATUS_SOURCE;
+	t->ctrl.data_status = charger | links[0];
+	t->cd.tps.data->resumed(&t->cd.tps);
+	KUNIT_EXPECT_EQ(test, cd321x_test_link_wakes, 1);
+
+	/* No dark wake: nothing to end */
+	KUNIT_EXPECT_EQ(test, cd321x_test_dark_wake(test, t, 0, TEST_STATUS_SOURCE,
+						    charger), 0);
+	pm_suspend_clear_flags();
+	t->ctrl.data_status = charger | links[0];
+	t->cd.tps.data->resumed(&t->cd.tps);
+	KUNIT_EXPECT_EQ(test, cd321x_test_link_wakes, 0);
+}
+
+/* The link can come after the resume, on the way back to sleep. It counts once. */
+static void cd321x_dark_wake_late_link_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_dark_wake_port(test);
+
+	KUNIT_EXPECT_EQ(test, cd321x_test_dark_wake(test, t, 0, TEST_STATUS_SOURCE,
+						    TPS_DATA_STATUS_DATA_CONNECTION), 0);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, cd321x_test_link_wakes, 0);
+
+	t->ctrl.data_status |= TPS_DATA_STATUS_USB3_CONNECTION;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, cd321x_test_link_wakes, 1);
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, cd321x_test_link_wakes, 1);
+}
+
+/* The port's data status changes after the wake's first read. Returns the full wakes so far. */
+static unsigned int cd321x_test_data_event(struct kunit *test, struct cd321x_test *t, u32 now)
+{
+	t->ctrl.data_status = now;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	return cd321x_test_link_wakes;
+}
+
+/* A charger shows a USB3 link for a moment after the plug. That is no dock. */
+static void cd321x_dark_wake_charger_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_dark_wake_port(test);
+
+	/* As read on a J314s, at the plug and 156 ms later: this port stays the USB device */
+	KUNIT_EXPECT_EQ(test, cd321x_test_dark_wake(test, t, 0, TEST_STATUS_SINK, 0xe3), 0);
+	KUNIT_EXPECT_EQ(test, cd321x_test_data_event(test, t, 0x83), 0);
+
+	/* As read on a J713, whose charger takes a data role swap */
+	KUNIT_EXPECT_EQ(test, cd321x_test_dark_wake(test, t, 0, TEST_STATUS_SINK, 0x800000e1), 0);
+	KUNIT_EXPECT_EQ(test, cd321x_test_data_event(test, t, 0x80000061), 0);
+	KUNIT_EXPECT_EQ(test, cd321x_test_data_event(test, t, 0x80000001), 0);
+
+	/* As read on a J314s: a USB-C to DisplayPort cable, powered by this port */
+	KUNIT_EXPECT_EQ(test, cd321x_test_dark_wake(test, t, 0, TEST_STATUS_SOURCE, 0x71), 1);
+	KUNIT_EXPECT_EQ(test, cd321x_test_data_event(test, t, 0x31), 1);
+	KUNIT_EXPECT_EQ(test, cd321x_test_data_event(test, t, 0x431), 1);
+
+	/* Not measured: a dock that powers this port attaches as a charger, then the roles swap */
+	t->ctrl.source_pdo = PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM);
+	KUNIT_EXPECT_EQ(test, cd321x_test_dark_wake(test, t, 0, TEST_STATUS_SINK, 0xe3), 0);
+	KUNIT_EXPECT_EQ(test, cd321x_test_data_event(test, t, 0x73), 1);
+
+	/* Not measured either: a display that powers this port and has no USB */
+	t->ctrl.source_pdo = PDO_FIXED(5000, 3000, 0);
+	KUNIT_EXPECT_EQ(test, cd321x_test_dark_wake(test, t, 0, TEST_STATUS_SINK, 0xe3), 0);
+	KUNIT_EXPECT_EQ(test, cd321x_test_data_event(test, t, TPS_DATA_STATUS_DATA_CONNECTION |
+						     TPS_DATA_STATUS_DP_CONNECTION), 1);
+}
+
+/* An event that doesn't make the interrupt read the data status. Returns the full wakes so far. */
+static unsigned int cd321x_test_power_event(struct kunit *test, struct cd321x_test *t, u32 status,
+					    u32 now)
+{
+	t->ctrl.status = status;
+	t->ctrl.data_status = now;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_POWER_STATUS_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	return cd321x_test_link_wakes;
+}
+
+/* What counts is the link the port has now, not the one that the driver read last. */
+static void cd321x_dark_wake_stale_link_test(struct kunit *test)
+{
+	static const u32 charger = TPS_DATA_STATUS_DATA_CONNECTION;
+	static const u32 display = charger | TPS_DATA_STATUS_DP_CONNECTION;
+	struct cd321x_test *t = cd321x_test_dark_wake_port(test);
+	struct tps6598x *tps = &t->cd.tps;
+
+	/* A display is pulled in one dark wake, and a charger is in at the next one. */
+	KUNIT_EXPECT_EQ(test, cd321x_test_dark_wake(test, t, display, 0, 0), 0);
+	KUNIT_ASSERT_EQ(test, tps->data->prepare(tps), 0);
+	/* The wake took the plug event, as cd321x_wake_events() does. */
+	t->ctrl.latched = 0;
+	t->ctrl.status = TEST_STATUS_SINK;
+	t->ctrl.data_status = charger;
+	tps->data->resumed(tps);
+	KUNIT_EXPECT_EQ(test, cd321x_test_link_wakes, 0);
+	KUNIT_EXPECT_EQ(test, cd321x_test_power_event(test, t, TEST_STATUS_SINK, charger), 0);
+
+	/* One that can't be read stays dark until the next event, then a display counts. */
+	t->ctrl.failing_data_status_reads = 1;
+	KUNIT_EXPECT_EQ(test, cd321x_test_power_event(test, t, TEST_STATUS_SINK, display), 0);
+	KUNIT_EXPECT_EQ(test, t->ctrl.failing_data_status_reads, 0);
+	KUNIT_EXPECT_EQ(test, cd321x_test_power_event(test, t, TEST_STATUS_SINK, display), 1);
+
+	/* A power bank showed USB3 as the source, and is the sink by the time that is gone. */
+	KUNIT_EXPECT_EQ(test, cd321x_test_dark_wake(test, t, 0, TEST_STATUS_SINK, 0xe1), 0);
+	KUNIT_EXPECT_EQ(test, cd321x_test_data_event(test, t, 0x61), 0);
+	KUNIT_EXPECT_EQ(test, cd321x_test_power_event(test, t, TEST_STATUS_SOURCE, charger), 0);
+}
+
+/* The mark of a sleep that cut the debug link */
+static bool cd321x_test_cut;
+
+static bool cd321x_test_cut_peek(struct device *dev)
+{
+	return cd321x_test_cut;
+}
+
+static bool cd321x_test_was_cut(struct device *dev)
+{
+	return xchg(&cd321x_test_cut, false);
+}
+
+/* The debug link that comes back after its cut is no dock, however many dark wakes follow. */
+static void cd321x_dark_wake_debug_link_cut_test(struct kunit *test)
+{
+	static const u32 link = TPS_DATA_STATUS_DATA_CONNECTION | TPS_DATA_STATUS_USB2_CONNECTION;
+	struct cd321x_test *t;
+	struct tps6598x *tps;
+
+	if (!IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		kunit_skip(test, "CONFIG_APPLE_SOC_SLEEP disabled");
+
+	t = cd321x_test_dark_wake_port(test);
+	tps = &t->cd.tps;
+	/* Frozen in a dark wake */
+	INIT_DELAYED_WORK(&t->cd.resume_work, cd321x_test_no_replug);
+	kunit_activate_static_stub(test, apple_sleep_debug_link_cut_peek, cd321x_test_cut_peek);
+	kunit_activate_static_stub(test, apple_sleep_debug_link_was_cut, cd321x_test_was_cut);
+
+	cd321x_test_cut = true;
+	KUNIT_EXPECT_EQ(test, cd321x_test_dark_wake(test, t, link, TEST_STATUS_SOURCE, link), 0);
+	tps->data->complete(tps);
+	KUNIT_EXPECT_FALSE(test, cd321x_test_cut);
+
+	/* The reset's own events come after that: the cable seems to go, and is back. */
+	t->ctrl.status = 0;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	t->ctrl.status = TEST_STATUS_SOURCE;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, cd321x_test_link_wakes, 0);
+
+	/* The next dark wake of the same sleep */
+	KUNIT_ASSERT_EQ(test, tps->data->prepare(tps), 0);
+	tps->data->resumed(tps);
+	KUNIT_EXPECT_EQ(test, cd321x_test_link_wakes, 0);
+
+	/* A full wake ends it: in the next sleep a dock counts again. */
+	pm_suspend_clear_flags();
+	tps->data->complete(tps);
+	KUNIT_EXPECT_EQ(test, cd321x_test_dark_wake(test, t, 0, TEST_STATUS_SOURCE, link), 1);
+}
+
 static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE(cd321x_irq_acknowledges_events_test),
 	KUNIT_CASE(cd321x_irq_data_role_change_test),
@@ -885,6 +1153,11 @@ static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE(cd321x_resume_acknowledges_events_test),
 	KUNIT_CASE(cd321x_resume_restores_wiped_int_mask_test),
 	KUNIT_CASE(cd321x_resume_mask_read_error_recovers_test),
+	KUNIT_CASE(cd321x_dark_wake_link_test),
+	KUNIT_CASE(cd321x_dark_wake_late_link_test),
+	KUNIT_CASE(cd321x_dark_wake_charger_test),
+	KUNIT_CASE(cd321x_dark_wake_stale_link_test),
+	KUNIT_CASE(cd321x_dark_wake_debug_link_cut_test),
 	KUNIT_CASE(cd321x_poll_finds_lost_plug_test),
 	KUNIT_CASE(cd321x_poll_finds_lost_unplug_test),
 	KUNIT_CASE(cd321x_poll_same_plug_test),
