@@ -991,6 +991,8 @@ ASAHI_TESTS = {
                                    'd3-timeout-refuse', 'd3-timeout-wowl',
                                    'd3-timeout-dma', 'd3-timeout-hot',
                                    'd3-timeout-reset', 'd3-timeout-irq',
+                                   'd0-fail-dma', 'leave-d3-passive',
+                                   'leave-d3-srpwr-release',
                                    'lost-link-prepare', 'lost-link-enter',
                                    'lost-link-leave', 'lost-link-reset',
                                    'bus-down-suspend'), out()),
