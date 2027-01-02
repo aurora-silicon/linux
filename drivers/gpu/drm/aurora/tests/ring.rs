@@ -263,14 +263,16 @@ mod suite {
             let one = ring::RenderLimits::for_queue(ok!(chip::lookup_by_id(id)), 1);
             checks!(dr(&older, &one).is_ok());
         }
-        /* The M5 command set takes exact counts only on two render pairs. */
+        /* Single-pair HAL300/HAL400 queues also accept exact render counts. */
         let a18 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [27, 2, 0]);
         let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
-        for spec in [ok!(chip::lookup_by_id(0x8142)), m5_pro, a18] {
+        for spec in [
+            ok!(chip::lookup_by_id(0x8142)), m5_pro, a18, ok!(chip::lookup_by_id(0x8152)),
+        ] {
             eqs!(spec.render_pairs() => 1);
             let one = ring::RenderLimits::for_queue(spec, 1);
-            checks!(spec.m5.is_some(), dr(&prior, &one).is_ok());
-            eqs!(dr(&older, &one).err() => Some(EINVAL));
+            checks!(spec.m5.is_some(), one.render_prior, dr(&prior, &one).is_ok(),
+                dr(&older, &one).is_ok());
         }
         for bad in [
             Pkt { ta_prior_render: 1 << 32, ..good }, Pkt { ta_prior_compute: 1 << 32, ..good },
