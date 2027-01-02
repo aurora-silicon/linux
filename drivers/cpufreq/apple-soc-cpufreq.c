@@ -372,8 +372,15 @@ static const struct apple_soc_cpufreq_info soc_s5l8960x_info = {
 	.ps1_shift = APPLE_DVFS_CMD_PS1_S5L8960X_SHIFT,
 };
 
+/*
+ * T8103/T600x (M1 family) use 4-bit PS1/PS2 state IDs with lazy fast-switch
+ * verification (enabling cluster idle parking from cpuidle-apple's long-sleep
+ * CPU PD state) and T8103-layout status readback when unparked.
+ */
 static const struct apple_soc_cpufreq_info soc_t8103_info = {
 	.has_ps2 = true,
+	.verify_transition = true,
+	.transition_timeout_us = 2000,
 	.max_pstate = 15,
 	.cur_pstate_mask = APPLE_DVFS_STATUS_CUR_PS_T8103,
 	.cur_pstate_shift = APPLE_DVFS_STATUS_CUR_PS_SHIFT_T8103,
@@ -479,8 +486,8 @@ static const struct apple_soc_cpufreq_info soc_t8132_info = {
 /*
  * T6030 and T8122 (M3 family) and T6040/T6041 (M4 Pro/Max) use 5-bit PS1
  * state IDs starting at 1 with lazy fast-switch verification and T8112-layout
- * status readback. M3 uses CYC_OVRD CPU PD in cpuidle-apple, so cluster idle
- * parking stays inert there; on T604x the same lazy verification enables it.
+ * status readback. Lazy verification enables cluster idle parking, on M3 from
+ * cpuidle-apple's long-sleep CPU PD state and on T604x from WFI.
  */
 static const struct apple_soc_cpufreq_info soc_t6030_info = {
 	.verify_transition = true,

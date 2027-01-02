@@ -479,18 +479,18 @@ static void cft_test_set_pstate_verified_busy(struct kunit *test)
 /* ->fast_switch() of a SoC that does not verify: lowest state at or above. */
 static void cft_test_fast_switch(struct kunit *test)
 {
-	struct cft_ctx *ctx = cft_setup(test, &soc_t8103_info, 4);
+	struct cft_ctx *ctx = cft_setup(test, &soc_t8112_info, 4);
 
 	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_fast_switch(ctx->policy, 1300000),
 			1800000);
-	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), BIT(25) | (7 << 12) | 7);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), BIT(25) | 7);
 	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_fast_switch(ctx->policy, 600000),
 			600000);
-	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), BIT(25) | (1 << 12) | 1);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), BIT(25) | 1);
 	/* The policy limits clamp the target. */
 	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_fast_switch(ctx->policy, UINT_MAX),
 			3000000);
-	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), BIT(25) | (15 << 12) | 15);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), BIT(25) | 15);
 	ctx->policy->max = 2400000;
 	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_fast_switch(ctx->policy, 3000000),
 			2400000);
@@ -2139,6 +2139,35 @@ static void cft_test_lazy_policy_limits_and_handoff(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1800000U);
 }
 
+static void cft_test_t8103_lazy_fast_switch(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t8103_info, 1);
+	unsigned int freq;
+
+	KUNIT_EXPECT_PTR_EQ(test, cft_match("apple,t8103-cluster-cpufreq"),
+			    &soc_t8103_info);
+	KUNIT_EXPECT_TRUE(test, soc_t8103_info.verify_transition);
+	KUNIT_EXPECT_TRUE(test, soc_t8103_info.has_ps2);
+	KUNIT_EXPECT_EQ(test, soc_t8103_info.transition_timeout_us, 2000U);
+
+	cft_set_cmd(ctx->regs, 1);
+	KUNIT_EXPECT_TRUE(test, cft_lazy_request(ctx, 4, &freq));
+	KUNIT_EXPECT_EQ(test, freq, 3000000U);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs),
+			APPLE_DVFS_CMD_SET | (15ULL << 12) | 15ULL);
+	KUNIT_EXPECT_EQ(test, ctx->priv->expected_pstate, 15U);
+
+	/* Suspend drains pending lazy state and writes both PS1 and PS2. */
+	ctx->policy->suspend_freq = 0;
+	ctx->priv->pending_pstate = 1;
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_suspend(ctx->policy), 0);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs),
+			APPLE_DVFS_CMD_SET | (1ULL << 12) | 1ULL);
+	KUNIT_EXPECT_EQ(test, ctx->priv->expected_pstate, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->priv->pending_pstate, -1);
+	KUNIT_EXPECT_TRUE(test, ctx->priv->waited);
+}
+
 static void cft_test_t6030_lazy_fast_switch(struct kunit *test)
 {
 	struct cft_ctx *ctx = cft_setup(test, &soc_t6030_info, 1);
@@ -2535,6 +2564,16 @@ static void cft_cpu1_join(struct kunit *test, struct cft_cpu1 *t)
 	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&t->done, 10 * HZ), 0);
 }
 
+static u64 cft_cmd_for(const struct apple_soc_cpufreq_info *info,
+		       unsigned int pstate)
+{
+	u64 cmd = APPLE_DVFS_CMD_SET | ((u64)pstate << info->ps1_shift);
+
+	if (info->has_ps2)
+		FIELD_MODIFY(APPLE_DVFS_CMD_PS2, &cmd, pstate);
+	return cmd;
+}
+
 /* The last CPU to idle parks; the first to wake restores cpufreq's request. */
 static void cft_check_park_restore(struct kunit *test,
 				   const struct apple_soc_cpufreq_info *info)
@@ -2555,7 +2594,7 @@ static void cft_check_park_restore(struct kunit *test,
 
 	KUNIT_EXPECT_TRUE(test, cft_park_enter(ctx, 1, KTIME_MAX, S64_MAX));
 	KUNIT_EXPECT_TRUE(test, cft_parked(ctx));
-	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), CFT_PARK_CMD);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), cft_cmd_for(info, 1));
 	KUNIT_EXPECT_EQ(test, priv->parks, 1);
 	/* cpufreq does not see it. */
 	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 10);
@@ -2565,7 +2604,7 @@ static void cft_check_park_restore(struct kunit *test,
 	/* The first CPU to wake writes the request again, to be verified. */
 	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
 	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
-	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_SET | 10);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), cft_cmd_for(info, 10));
 	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 10);
 	KUNIT_EXPECT_EQ(test, priv->restores, 1);
 	KUNIT_EXPECT_EQ(test, ktime_us_delta(priv->verify_deadline, priv->write_time),
@@ -2587,6 +2626,7 @@ static void cft_check_park_restore(struct kunit *test,
 static void cft_test_park_restore(struct kunit *test)
 {
 	static const struct apple_soc_cpufreq_info *const park_socs[] = {
+		&soc_t8103_info,
 		&soc_t6050_info,
 		&soc_t8140_info,
 		&soc_t8142_info,
@@ -4256,6 +4296,7 @@ static void cft_test_exit_opp_cpus(struct kunit *test)
 static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_lazy_policy_limits_and_handoff),
 	KUNIT_CASE(cft_test_clamp_fast_path_equivalence),
+	KUNIT_CASE(cft_test_t8103_lazy_fast_switch),
 	KUNIT_CASE(cft_test_t6030_lazy_fast_switch),
 	KUNIT_CASE(cft_test_t6031_inherited_pstate_alias),
 	KUNIT_CASE(cft_test_t6031_busy_cap),
@@ -4543,6 +4584,7 @@ static void cft_test_t6020_pstate1(struct kunit *test)
 static void cft_test_get_parked(struct kunit *test)
 {
 	static const struct apple_soc_cpufreq_info *const park_socs[] = {
+		&soc_t8103_info,
 		&soc_t6050_info,
 		&soc_t8132_info,
 		&soc_t8142_info,
@@ -4561,6 +4603,7 @@ static void cft_test_get_parked(struct kunit *test)
 
 	cft_live_priv->expected_pstate = 10;
 	cft_set_cmd(cft_live_regs, 1);
+	cft_set_status(cft_live_regs, 1 << APPLE_DVFS_STATUS_CUR_PS_SHIFT_T8103);
 	for (i = 0; i < ARRAY_SIZE(park_socs); i++) {
 		cft_live_priv->info = park_socs[i];
 		cft_live_priv->parked = true;
