@@ -1760,6 +1760,12 @@ struct AopData {
     /// so stale-reply suppression applies only to the pre-hibernation session,
     /// not to a freshly reprobed `AopData` after restore.
     hib_frozen: Atomic<bool>,
+    /// Set when an earlier hibernation restore quiesce failed to confirm
+    /// RTKit shutdown, so `remove()` must retain all DMA buffers.
+    dma_retained: Atomic<bool>,
+    /// Set once `quiesce_for_image()` confirmed RTKit shutdown so a later
+    /// `remove()` does not retry shutdown against an already-stopped firmware.
+    shutdown_done: Atomic<bool>,
     /// The co-processor was started; only then is there anything to shut
     /// down and to retain.
     cpu_started: Atomic<bool>,
@@ -2017,6 +2023,8 @@ impl AopData {
                     removing: Atomic::new(false),
                     transport_closing: Atomic::new(false),
                     hib_frozen: Atomic::new(false),
+                    dma_retained: Atomic::new(false),
+                    shutdown_done: Atomic::new(false),
                     cpu_started: Atomic::new(false),
                     quiesce_on_unbind: cfg.quiesce_on_unbind,
                     required_endpoints: cfg.required_endpoints,
@@ -2219,9 +2227,7 @@ impl AopData {
         }
         self.transport_closing.store(true, Release);
         // Any call in progress finishes first; new ones see the flag.
-        for turn in &self.call_turn {
-            drop(turn.lock());
-        }
+        self.drain_call_turns();
         if let Err(e) = self.stop() {
             dev_warn!(self.dev, "endpoints not stopped before the image ({:?})\n", e);
         }
@@ -2229,12 +2235,19 @@ impl AopData {
         let rtkit = self.rtkit.lock().take();
         if let Some(mut rtkit) = rtkit {
             match Pin::new(&mut rtkit).shutdown() {
-                Ok(()) => dev_info!(self.dev, "firmware shut down before the image is restored\n"),
-                Err(e) => dev_warn!(
-                    self.dev,
-                    "firmware shutdown before the image unconfirmed ({:?})\n",
-                    e
-                ),
+                Ok(()) => {
+                    self.shutdown_done.store(true, Release);
+                    dev_info!(self.dev, "firmware shut down before the image is restored\n");
+                }
+                Err(e) => {
+                    dev_warn!(
+                        self.dev,
+                        "firmware shutdown before the image unconfirmed ({:?})\n",
+                        e
+                    );
+                    rtkit.retain_shared_buffers_on_drop();
+                    self.dma_retained.store(true, Release);
+                }
             }
             self.rtkit.lock().as_mut().set(Some(rtkit));
         }
@@ -2397,9 +2410,7 @@ impl AopData {
         }
         self.sleeping.store(true, Release);
         // Any call in progress finishes first; new ones see `sleeping`.
-        for turn in &self.call_turn {
-            drop(turn.lock());
-        }
+        self.drain_call_turns();
 
         let mut result = Ok(());
         let notice = self.s2r_notice;
@@ -3061,6 +3072,51 @@ impl AopData {
 }
 
 impl AopData {
+    /// Decides whether a new EPIC call may proceed given the current
+    /// transport-closing and sleep flags. Closing takes precedence over sleep.
+    fn call_gate_result(transport_closing: bool, sleeping: bool) -> Result {
+        if transport_closing {
+            return Err(ENODEV);
+        }
+        if sleeping {
+            return Err(EAGAIN);
+        }
+        Ok(())
+    }
+
+    fn check_call_gate(&self) -> Result {
+        Self::call_gate_result(
+            self.transport_closing.load(Acquire),
+            self.sleeping.load(Acquire),
+        )
+    }
+
+    /// Waits for every in-flight EPIC call on every endpoint to finish.
+    fn drain_call_turns(&self) {
+        for turn in &self.call_turn {
+            drop(turn.lock());
+        }
+    }
+
+    /// Decides whether `remove()` must leak DMA buffers and retire children
+    /// because the co-processor was not confirmed to have stopped touching
+    /// shared memory.
+    fn should_retain_dma_on_remove(
+        cpu_started: bool,
+        already_quiesced: bool,
+        quiesce_on_unbind: bool,
+        rtkit_shutdown_ok: bool,
+        prev_unquiesced: bool,
+    ) -> bool {
+        if prev_unquiesced {
+            return true;
+        }
+        if !cpu_started || already_quiesced || !quiesce_on_unbind {
+            return false;
+        }
+        !rtkit_shutdown_ok
+    }
+
     /// Takes the endpoint's turn: the guard is held until the reply or the
     /// timeout, serializing calls on the endpoint and letting `sleep_enter()`
     /// drain in-flight calls on all firmware versions.
@@ -3102,28 +3158,16 @@ impl AopData {
 
 impl AOP for AopData {
     fn calibrate_motion(&self, svc: &EPICService, write: &mut dyn FnMut() -> Result) -> Result {
-        if self.transport_closing.load(Acquire) {
-            return Err(ENODEV);
-        }
-        if self.sleeping.load(Acquire) {
-            return Err(EAGAIN);
-        }
+        self.check_call_gate()?;
         self.motion.lock().calibrate(self, svc, write)
     }
 
     fn epic_call(&self, svc: &EPICService, subtype: u16, msg_bytes: &[u8]) -> Result<u32> {
-        if self.transport_closing.load(Acquire) {
-            return Err(ENODEV);
-        }
-        if self.sleeping.load(Acquire) {
-            return Err(EAGAIN);
-        }
+        self.check_call_gate()?;
         let ep_idx = afk_endpoint_index(svc.endpoint).ok_or(EINVAL)?;
         let _turn = self.take_call_turn(ep_idx);
-        // The sleep's drain may have passed this endpoint since the check above.
-        if self.sleeping.load(Acquire) {
-            return Err(EAGAIN);
-        }
+        // Sleep or teardown drain may have passed this endpoint since the check above.
+        self.check_call_gate()?;
         let call = {
             let mut rtk_guard = self.rtkit.lock();
             let mut rtk = rtk_guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
@@ -3139,18 +3183,11 @@ impl AOP for AopData {
         msg_bytes: &[u8],
         ret_len: usize,
     ) -> Result<(u32, KVec<u8>)> {
-        if self.transport_closing.load(Acquire) {
-            return Err(ENODEV);
-        }
-        if self.sleeping.load(Acquire) {
-            return Err(EAGAIN);
-        }
+        self.check_call_gate()?;
         let ep_idx = afk_endpoint_index(svc.endpoint).ok_or(EINVAL)?;
         let _turn = self.take_call_turn(ep_idx);
-        // The sleep's drain may have passed this endpoint since the check above.
-        if self.sleeping.load(Acquire) {
-            return Err(EAGAIN);
-        }
+        // Sleep or teardown drain may have passed this endpoint since the check above.
+        self.check_call_gate()?;
         let call = {
             let mut rtk_guard = self.rtkit.lock();
             let mut rtk = rtk_guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
@@ -3282,18 +3319,11 @@ impl AOP for AopData {
         inline_len: u32,
         ret_len: usize,
     ) -> Result<(u32, KVec<u8>)> {
-        if self.transport_closing.load(Acquire) {
-            return Err(ENODEV);
-        }
-        if self.sleeping.load(Acquire) {
-            return Err(EAGAIN);
-        }
+        self.check_call_gate()?;
         let ep_idx = afk_endpoint_index(svc.endpoint).ok_or(EINVAL)?;
         let _turn = self.take_call_turn(ep_idx);
-        // The sleep's drain may have passed this endpoint since the check above.
-        if self.sleeping.load(Acquire) {
-            return Err(EAGAIN);
-        }
+        // Sleep or teardown drain may have passed this endpoint since the check above.
+        self.check_call_gate()?;
         let call = {
             let mut rtk_guard = self.rtkit.lock();
             let mut rtk = rtk_guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
@@ -3382,18 +3412,24 @@ impl AOP for AopData {
         self.report_listeners.lock().clear();
         self.sleep_wake.lock().take();
         self.transport_closing.store(true, Release);
-        if !halted {
+        // Wait for any in-flight EPIC call that passed the pre-lock check
+        // before `transport_closing` became visible so `stop()` does not race it.
+        self.drain_call_turns();
+        let already_quiesced = halted || self.shutdown_done.load(Acquire);
+        if !already_quiesced {
             if let Err(e) = self.stop() {
                 dev_err!(self.dev, "Failed to stop AOP {:?}", e);
             }
         }
+        let cpu_started = self.cpu_started.load(Acquire);
+        let prev_unquiesced = self.dma_retained.load(Acquire);
         // Take the handle out of the shared state before dropping it: the
         // drop waits for the RTKit receive worker, which takes the same lock.
         // After it, no callback runs and the device may be unbound.
         let rtkit = self.rtkit.lock().take();
-        let mut quiesced = true;
-        if let Some(mut rtkit) = rtkit {
-            if self.quiesce_on_unbind && self.cpu_started.load(Acquire) && !halted {
+        let retain_dma = if let Some(mut rtkit) = rtkit {
+            let mut rtkit_shutdown_ok = true;
+            if self.quiesce_on_unbind && cpu_started && !already_quiesced {
                 // The co-processor DMAs into the shared buffers until it has
                 // acknowledged the shutdown. If it does not, nothing it may
                 // still write to can be freed.
@@ -3403,12 +3439,30 @@ impl AOP for AopData {
                         "AOP shutdown unconfirmed ({:?}); retaining its buffers until reboot",
                         e
                     );
-                    rtkit.retain_shared_buffers_on_drop();
-                    quiesced = false;
+                    rtkit_shutdown_ok = false;
                 }
             }
+            let retain = Self::should_retain_dma_on_remove(
+                cpu_started,
+                already_quiesced,
+                self.quiesce_on_unbind,
+                rtkit_shutdown_ok,
+                prev_unquiesced,
+            );
+            if retain {
+                rtkit.retain_shared_buffers_on_drop();
+            }
             drop(rtkit);
-        }
+            retain
+        } else {
+            Self::should_retain_dma_on_remove(
+                cpu_started,
+                already_quiesced,
+                self.quiesce_on_unbind,
+                false,
+                prev_unquiesced,
+            )
+        };
         // Close the setup port: dropping the mailbox stops its interrupt, and
         // draining the queue finishes the messages that were already taken.
         // Neither may happen under the setup lock, which the queue's work
@@ -3418,7 +3472,7 @@ impl AOP for AopData {
         if let Some(queue) = self.setup_queue.as_ref() {
             queue.drain();
         }
-        if !quiesced {
+        if retain_dma {
             // The children stay registered: their IOMMU domains hold the
             // mappings the firmware may still use. Keep them from binding
             // again, and this device from probing again, until a reboot.
@@ -3433,6 +3487,12 @@ impl AOP for AopData {
                 children.len()
             );
             return;
+        }
+        // Drop endpoint ring buffers while `self.dev` is still bound (as
+        // `AFKEndpoint::recv_get_buf()` requires) even if another `Arc` clone
+        // outlives `unbind()`.
+        for endpoint in &self.endpoints {
+            drop(endpoint.lock().iomem.take());
         }
         let arena = self.setup.lock().arena.take();
         drop(arena);
@@ -4930,5 +4990,50 @@ mod tests {
         assert!(!table.abandon_call(&fut));
         let recovered = fut.try_take().unwrap();
         assert_eq!(recovered.retcode, 0x1234);
+    }
+
+    #[test]
+    fn test_call_gate_result() {
+        assert_eq!(AopData::call_gate_result(false, false), Ok(()));
+        assert_eq!(AopData::call_gate_result(true, false), Err(ENODEV));
+        assert_eq!(AopData::call_gate_result(false, true), Err(EAGAIN));
+        // Closing takes precedence over sleeping after acquiring call_turn.
+        assert_eq!(AopData::call_gate_result(true, true), Err(ENODEV));
+    }
+
+    #[test]
+    fn test_should_retain_dma_on_remove() {
+        // Unstarted or already quiesced co-processor can always free buffers
+        // unless a prior quiesce_for_image() failed to shut down RTKit.
+        assert!(!AopData::should_retain_dma_on_remove(
+            false, false, false, false, false
+        ));
+        assert!(!AopData::should_retain_dma_on_remove(
+            true, true, false, false, false
+        ));
+        assert!(!AopData::should_retain_dma_on_remove(
+            true, true, true, false, false
+        ));
+        assert!(AopData::should_retain_dma_on_remove(
+            true, true, true, true, true
+        ));
+
+        // On !quiesce_on_unbind SoCs (T8103/T8112/T6000/T6020), remove() keeps
+        // normal teardown unless a prior quiesce_for_image() failed RTKit shutdown.
+        assert!(!AopData::should_retain_dma_on_remove(
+            true, false, false, true, false
+        ));
+        assert!(AopData::should_retain_dma_on_remove(
+            true, false, false, true, true
+        ));
+
+        // On quiesce_on_unbind SoCs (T6040/T8140/T8142/T8152), RTKit shutdown
+        // confirmation decides whether DMA buffers can be freed.
+        assert!(!AopData::should_retain_dma_on_remove(
+            true, false, true, true, false
+        ));
+        assert!(AopData::should_retain_dma_on_remove(
+            true, false, true, false, false
+        ));
     }
 }
