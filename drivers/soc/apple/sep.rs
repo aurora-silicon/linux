@@ -107,10 +107,10 @@ pub(crate) use sep_bio::{
 pub(crate) use sep_ool::{
     lock_until, OolPair, OOL_POISON_OUTBOUND, OOL_WRITE_POLL_ATTEMPTS, OOL_WRITE_POLL_MS,
 };
-pub(crate) use sep_scrd::{ScrdProbe, SCRD_TIMEOUT_MS};
+pub(crate) use sep_scrd::{ColdMatchContexts, ScrdProbe, SCRD_TIMEOUT_MS};
 pub(crate) use sep_work::{
     cancel_arc_delayed_work, cancel_arc_work, publish_slot, ENROL_WORK_ID, LATE_ATTACH_WORK_ID,
-    PNON_WORK_ID, SETTLE_WORK_ID, STAC_WORK_ID, VERIFY_WORK_ID,
+    PNON_WORK_ID, SCRD_CLEANUP_WORK_ID, SETTLE_WORK_ID, STAC_WORK_ID, VERIFY_WORK_ID,
 };
 use sep_xarm::XarmState;
 
@@ -502,7 +502,7 @@ struct SepData {
     // only a restart of the enclave dropped them. A re-arm now retires them
     // all before it sets up the new one, as a restart does.
     #[pin]
-    cold_match_contexts: Mutex<KVec<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
+    cold_match_contexts: Mutex<ColdMatchContexts>,
 
     // Per-user bags the 13.5 key store keeps loaded between import and
     // logout (see `userbag::LoadedBags`).
@@ -893,6 +893,9 @@ struct SepData {
 
     #[pin]
     pnon_work: Work<SepData, PNON_WORK_ID>,
+
+    #[pin]
+    scrd_cleanup_work: Work<SepData, SCRD_CLEANUP_WORK_ID>,
 }
 
 impl_has_work! {
@@ -901,6 +904,7 @@ impl_has_work! {
     impl HasWork<Self, VERIFY_WORK_ID> for SepData { self.verify_work }
     impl HasWork<Self, STAC_WORK_ID> for SepData { self.stac_work }
     impl HasWork<Self, PNON_WORK_ID> for SepData { self.pnon_work }
+    impl HasWork<Self, SCRD_CLEANUP_WORK_ID> for SepData { self.scrd_cleanup_work }
 }
 
 impl_has_delayed_work! {
@@ -1126,7 +1130,7 @@ impl SepData {
                 match_context <- new_mutex!(None),
                 match_scope_subject <- new_mutex!(None),
                 match_context_generation: Atomic::new(0),
-                cold_match_contexts <- new_mutex!(KVec::new()),
+                cold_match_contexts <- new_mutex!(ColdMatchContexts::new()),
                 user_bags <- new_mutex!(userbag::LoadedBags::new()),
                 account_gates <- new_mutex!(userbag::AccountGates::new()),
                 bio_subject <- new_mutex!(None),
@@ -1274,6 +1278,7 @@ impl SepData {
                 late_attach_work <- new_delayed_work!("SepData::late_attach_work"),
                 stac_work <- new_work!("SepData::stac_work"),
                 pnon_work <- new_work!("SepData::pnon_work"),
+                scrd_cleanup_work <- new_work!("SepData::scrd_cleanup_work"),
             }),
             GFP_KERNEL,
         )
@@ -1605,7 +1610,7 @@ impl SepData {
         mbox.send(msg, false)
     }
 
-    fn drain(&self) -> u32 {
+    fn drain(self: &Arc<Self>) -> u32 {
         let mut n: u32 = 0;
         while let Some(msg) = self.rx.pop() {
             // Stamp before dispatch so a settle tick that observes an endpoint
@@ -1630,7 +1635,7 @@ impl SepData {
         self.endpoints.lock().eps.len()
     }
 
-    fn dispatch(&self, msg: Message) {
+    fn dispatch(self: &Arc<Self>, msg: Message) {
         let f = proto::decode(&msg);
 
         match f.ep {
@@ -1782,9 +1787,10 @@ impl SepData {
         // running work can re-queue a downstream item or publish a chardev /
         // hwrng after teardown:
         //   mbox (dropped above) -> rx_work -> settle_work -> stac_work, pnon_work
+        //   mbox (dropped above) -> rx_work -> scrd_cleanup_work
         //   bio_dev (dropped above) -> enrol_work, verify_work, late_attach_work
-        //   pm (unregistered above) -> stac_work
-        // SAFETY: all seven pointers refer to pinned work fields inside `self`
+        //   pm (unregistered above) -> stac_work, scrd_cleanup_work
+        // SAFETY: all eight pointers refer to pinned work fields inside `self`
         // that are only enqueued with `Arc<SepData>`; the caller holds a live
         // `Arc<SepData>` across `remove()`.
         let owner = core::ptr::from_ref(self);
@@ -1817,7 +1823,13 @@ impl SepData {
                 owner,
                 DelayedWork::raw_as_work(core::ptr::addr_of!(self.late_attach_work)).cast(),
             );
+            cancel_arc_work(
+                owner,
+                Work::raw_get(core::ptr::addr_of!(self.scrd_cleanup_work)).cast(),
+            );
         }
+        self.scrd_probe.lock().wipe_pending_deletes();
+        self.cold_match_contexts.lock().wipe_and_clear();
 
         // Unregister hwrng and any chardev that `settle_work` could have
         // published before `shutting_down` was observed; no producer can run
