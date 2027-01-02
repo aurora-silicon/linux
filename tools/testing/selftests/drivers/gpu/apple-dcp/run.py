@@ -3,7 +3,7 @@
 # Copyright 2026 Ryan Murray
 """Host regressions for Apple external display ownership and recovery.
 
-Only public synthetic fixtures and extracted production functions are used.
+Uses synthetic fixtures, recorded RPC headers and extracted production functions.
 The transport, MMIO, locks and work queues are mocks, not hardware validation.
 """
 import argparse
@@ -119,6 +119,7 @@ def main():
         ('boot', 't6041-v27-admission', boot.t6041_v27_admission, ((),), ()),
         ('boot', 't8122-dcpext-v27-admission', boot.t8122_dcpext_v27_admission, ((),), ()),
         ('boot', 't6031-dcpext-v27-admission', boot.t6031_dcpext_v27_admission, ((),), ()),
+        ('boot', 'v27-recorded-traffic', boot.v27_recorded_traffic, ((),), ()),
         ('boot', 'v27-tag-translation', boot.v27_tag_translation, ((),), ()),
         ('edid', 'dpavserv-start', edid.startup, ((),), ()),
         ('edid', 'service-rebind', edid.rebind, ((),), ()),
