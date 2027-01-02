@@ -1960,67 +1960,76 @@ mod tests {
     #[test]
     fn purge_commit_allows_active_jobs_and_excludes_lifetime_barriers() {
         let lifetime = VmLifetime::new().unwrap();
-        assert!(lifetime.can_purge());
+        let initial_can_purge = lifetime.can_purge();
 
         // Active healthy jobs do not block advised-page purge.
-        let epoch = {
+        let accepted = {
             let mut state = lifetime.state.lock();
-            let epoch = state.accept(1, None).unwrap();
-            lifetime.has_active.store(true, Ordering::Release);
-            epoch
+            let res = state.accept(1, None);
+            if res.is_ok() {
+                lifetime.has_active.store(true, Ordering::Release);
+            }
+            res
         };
+        let epoch = accepted.unwrap();
         let guard = VmJobGuard {
             lifetime: lifetime.clone(),
             epoch,
         };
-        assert!(!lifetime.can_reclaim());
-        assert!(lifetime.can_purge());
+        let active_checks = (!lifetime.can_reclaim(), lifetime.can_purge());
 
         // Holding a purge commit blocks a second concurrent commit and marks purge_in_flight.
-        let commit = lifetime.try_purge_commit().unwrap();
-        assert!(!lifetime.can_purge());
-        assert!(!lifetime.can_reclaim());
-        assert!(lifetime.try_purge_commit().is_none());
-        assert!(lifetime.purge_in_flight());
-        assert_eq!(lifetime.state.lock().commits, 0);
+        let commit = lifetime.try_purge_commit();
+        let held_checks = (
+            commit.is_some(),
+            !lifetime.can_purge(),
+            !lifetime.can_reclaim(),
+            lifetime.try_purge_commit().is_none(),
+            lifetime.purge_in_flight(),
+        );
+        let mapping_commits = lifetime.state.lock().commits;
         drop(commit);
-        assert!(!lifetime.purge_in_flight());
-        assert!(lifetime.can_purge());
+        let released_checks = (!lifetime.purge_in_flight(), lifetime.can_purge());
 
         // Quarantine, draining, closed, cleanup_failed, and disable_reclaim all block purge.
-        {
-            let mut state = lifetime.state.lock();
-            state.blocked = true;
-            assert!(!lifetime.can_purge());
-            assert!(lifetime.try_purge_commit().is_none());
-            state.blocked = false;
+        // Drop `lifetime.state` before querying `can_purge()`/`try_purge_commit()` so each
+        // policy flag is actually exercised rather than hitting `try_lock()` contention.
+        let check_barrier = |set_flag: fn(&mut State, bool)| -> bool {
+            set_flag(&mut lifetime.state.lock(), true);
+            let can_purge = lifetime.can_purge();
+            let commit = lifetime.try_purge_commit();
+            let got_commit = commit.is_some();
+            drop(commit);
+            set_flag(&mut lifetime.state.lock(), false);
+            !can_purge && !got_commit
+        };
+        let blocked_excludes = check_barrier(|s, v| s.blocked = v);
+        let quarantined_excludes = check_barrier(|s, v| s.quarantined = v);
+        let draining_excludes = check_barrier(|s, v| s.draining = v);
+        let closed_excludes = check_barrier(|s, v| s.closed = v);
+        let cleanup_failed_excludes = check_barrier(|s, v| s.cleanup_failed = v);
 
-            state.quarantined = true;
-            assert!(!lifetime.can_purge());
-            assert!(lifetime.try_purge_commit().is_none());
-            state.quarantined = false;
-
-            state.draining = true;
-            assert!(!lifetime.can_purge());
-            assert!(lifetime.try_purge_commit().is_none());
-            state.draining = false;
-
-            state.closed = true;
-            assert!(!lifetime.can_purge());
-            assert!(lifetime.try_purge_commit().is_none());
-            state.closed = false;
-
-            state.cleanup_failed = true;
-            assert!(!lifetime.can_purge());
-            assert!(lifetime.try_purge_commit().is_none());
-            state.cleanup_failed = false;
-        }
-        assert!(lifetime.can_purge());
+        let healthy_again = lifetime.can_purge();
 
         guard.disable_reclaim();
-        assert!(!lifetime.can_purge());
-        assert!(lifetime.try_purge_commit().is_none());
+        let disabled_can_purge = lifetime.can_purge();
+        let disabled_commit = lifetime.try_purge_commit();
+        let disabled = !disabled_can_purge && disabled_commit.is_none();
+        drop(disabled_commit);
         drop(guard);
+
+        assert!(initial_can_purge);
+        assert_eq!(active_checks, (true, true));
+        assert_eq!(held_checks, (true, true, true, true, true));
+        assert_eq!(mapping_commits, 0);
+        assert_eq!(released_checks, (true, true));
+        assert!(blocked_excludes);
+        assert!(quarantined_excludes);
+        assert!(draining_excludes);
+        assert!(closed_excludes);
+        assert!(cleanup_failed_excludes);
+        assert!(healthy_again);
+        assert!(disabled);
     }
 
     #[test]
@@ -2056,12 +2065,15 @@ mod tests {
         }
 
         let lifetime = VmLifetime::new().unwrap();
-        let epoch = {
+        let accepted = {
             let mut state = lifetime.state.lock();
-            let epoch = state.accept(1, None).unwrap();
-            lifetime.has_active.store(true, Ordering::Release);
-            epoch
+            let res = state.accept(1, None);
+            if res.is_ok() {
+                lifetime.has_active.store(true, Ordering::Release);
+            }
+            res
         };
+        let epoch = accepted.unwrap();
         let guard = VmJobGuard {
             lifetime: lifetime.clone(),
             epoch,
@@ -2080,15 +2092,25 @@ mod tests {
             GFP_KERNEL,
         )
         .unwrap();
-        assert!(workqueue::system_dfl().enqueue(worker).is_ok());
-
-        guard.quarantine();
-        assert!(released.load(Ordering::Acquire));
-        assert!(lifetime.state.lock().quarantined);
-        assert!(!lifetime.purge_in_flight());
-        assert!(!lifetime.can_purge());
-        assert!(lifetime.try_purge_commit().is_none());
+        let enqueued = workqueue::system_dfl().enqueue(worker).is_ok();
+        if enqueued {
+            guard.quarantine();
+        }
+        let released_ok = released.load(Ordering::Acquire);
+        let quarantined = lifetime.state.lock().quarantined;
+        let in_flight = lifetime.purge_in_flight();
+        let can_purge = lifetime.can_purge();
+        let post_commit = lifetime.try_purge_commit();
+        let got_post_commit = post_commit.is_some();
+        drop(post_commit);
         drop(guard);
+
+        assert!(enqueued);
+        assert!(released_ok);
+        assert!(quarantined);
+        assert!(!in_flight);
+        assert!(!can_purge);
+        assert!(!got_post_commit);
     }
 
     #[test]
@@ -2147,90 +2169,46 @@ mod tests {
             lifetime.closed.store(true, Ordering::Release);
             lifetime.wait_and_claim_close_drain(state, 0..0x4000, 0..0)
         };
-        assert!(claimed.is_some());
+        let claimed_some = claimed.is_some();
         drop(claimed);
-        assert!(released.load(Ordering::Acquire));
-        assert!(!lifetime.purge_in_flight());
+        let released_ok = released.load(Ordering::Acquire);
+        let in_flight = lifetime.purge_in_flight();
         lifetime.finish_unmap_user_ranges(true);
+
+        assert!(claimed_some);
+        assert!(released_ok);
+        assert!(!in_flight);
     }
 
     #[test]
     fn purge_commit_drop_under_fs_reclaim_has_no_lock_inversion() {
-        struct ShrinkerCtx {
-            lifetime: Arc<VmLifetime>,
-            scanned: AtomicBool,
-        }
-
-        unsafe extern "C" fn count_objects(
-            raw: *mut kernel::bindings::shrinker,
-            _sc: *mut kernel::bindings::shrink_control,
-        ) -> kernel::ffi::c_ulong {
-            // SAFETY: `raw` points to the live shrinker registered below until `shrinker_free`.
-            let ctx = unsafe { &*((*raw).private_data as *const ShrinkerCtx) };
-            usize::from(!ctx.scanned.load(Ordering::Acquire))
-        }
-
-        unsafe extern "C" fn scan_objects(
-            raw: *mut kernel::bindings::shrinker,
-            _sc: *mut kernel::bindings::shrink_control,
-        ) -> kernel::ffi::c_ulong {
-            // SAFETY: `raw` points to the live shrinker registered below until `shrinker_free`.
-            let ctx = unsafe { &*((*raw).private_data as *const ShrinkerCtx) };
-            if ctx.scanned.swap(true, Ordering::AcqRel) {
-                return 0;
-            }
-            // `drop_slab()` skips `fs_reclaim_acquire()`, unlike kswapd and
-            // direct/proactive reclaim; acquire `fs_reclaim` explicitly under
-            // lockdep so any blocking lock of `state` in `Drop` is caught.
-            #[cfg(CONFIG_LOCKDEP)]
-            // SAFETY: Pairs with `fs_reclaim_release` immediately below.
-            unsafe {
-                kernel::bindings::fs_reclaim_acquire(kernel::bindings::GFP_KERNEL)
-            };
-            let commit = ctx.lifetime.try_purge_commit();
-            assert!(commit.is_some());
-            drop(commit);
-            #[cfg(CONFIG_LOCKDEP)]
-            // SAFETY: Matches `fs_reclaim_acquire` above.
-            unsafe {
-                kernel::bindings::fs_reclaim_release(kernel::bindings::GFP_KERNEL)
-            };
-            1
-        }
-
         let lifetime = VmLifetime::new().unwrap();
         // Record `VM job lifetime -> fs_reclaim` under lockdep, matching
         // `reserve_deferred_user_unmaps()`, `hold()`, and `drop_mappings()`.
-        {
+        let reserve = {
             let mut state = lifetime.state.lock();
-            state.unmaps.reserve(1, GFP_KERNEL).unwrap();
-        }
-
-        let ctx = KBox::new(
-            ShrinkerCtx {
-                lifetime: lifetime.clone(),
-                scanned: AtomicBool::new(false),
-            },
-            GFP_KERNEL,
-        )
-        .unwrap();
-
-        // SAFETY: Static format string with no arguments; shrinker is freed below before `ctx`.
-        let raw = unsafe {
-            kernel::bindings::shrinker_alloc(0, c_str!("asahi-lifetime-lockdep-test").as_char_ptr())
+            state.unmaps.reserve(1, GFP_KERNEL)
         };
-        assert!(!raw.is_null());
-        // SAFETY: Exclusively owned unregistered shrinker; `shrinker_free` drains callbacks.
+        reserve.unwrap();
+
+        // Exercise `fs_reclaim -> PurgeCommit::drop()` directly on the KUnit
+        // thread without publishing a global shrinker, and defer assertions
+        // until after `fs_reclaim_release()`.
+        #[cfg(CONFIG_LOCKDEP)]
+        // SAFETY: Pairs with `fs_reclaim_release` below before any assertion.
         unsafe {
-            (*raw).count_objects = Some(count_objects);
-            (*raw).scan_objects = Some(scan_objects);
-            (*raw).private_data = core::ptr::from_ref(&*ctx).cast_mut().cast();
-            (*raw).seeks = 2;
-            kernel::bindings::shrinker_register(raw);
-            kernel::bindings::drop_slab();
-            kernel::bindings::shrinker_free(raw);
-        }
-        assert!(ctx.scanned.load(Ordering::Acquire));
+            kernel::bindings::fs_reclaim_acquire(kernel::bindings::GFP_KERNEL)
+        };
+        let commit = lifetime.try_purge_commit();
+        let acquired = commit.is_some();
+        drop(commit);
+        #[cfg(CONFIG_LOCKDEP)]
+        // SAFETY: Matches `fs_reclaim_acquire` above.
+        unsafe {
+            kernel::bindings::fs_reclaim_release(kernel::bindings::GFP_KERNEL)
+        };
+
+        assert!(acquired);
         assert!(!lifetime.purge_in_flight());
     }
 }
