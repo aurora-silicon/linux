@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * The colour matrix calls, included at the end of iomfb_v14_7.c so that the
- * production dcp_v14_ctm_locked() runs against a stubbed RPC stream.
+ * The colour matrix and colour curve calls, included at the end of iomfb_v14_7.c so that the
+ * production functions run against a stubbed RPC stream.
  */
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
@@ -150,3 +150,125 @@ static struct kunit_suite v14_ctm_suite = {
 };
 
 kunit_test_suite(v14_ctm_suite);
+
+struct v14_curve {
+	struct apple_dcp_v14 v14;
+	u32 version, type;
+	u32 get_status, set_status;
+	unsigned int gets, sets;
+	u64 masks[4];
+	bool bad_request;
+};
+
+static struct v14_curve *v14_curve_current;
+
+static int v14_curve_call(struct apple_dcp_v14 *v14, u32 tag, const void *in, u32 in_size,
+			  void *out, u32 out_size, u32 completion, dcp_v14_admit_fn admit,
+			  void *admit_cookie)
+{
+	struct v14_curve *s = v14_curve_current;
+	const struct dcp_iomfb_block_args *args = in;
+	u64 mask = le64_to_cpu(args->params[2]);
+
+	memset(out, 0, out_size);
+	s->bad_request |= le32_to_cpu(args->block_type) != 0x34 ||
+			  le32_to_cpu(args->param_count) != 4;
+	if (tag == DCP_V14_BLOCK_GET) {
+		s->gets++;
+		s->bad_request |= in_size != 92 || out_size != 4100 || mask != 7 ||
+				  get_unaligned_le64((const u8 *)in + 84) != 0x290;
+		put_unaligned_le32(s->version, out);
+		put_unaligned_le32(s->type, (u8 *)out + 8);
+		put_unaligned_le32(s->get_status, (u8 *)out + 4096);
+		return 0;
+	}
+	s->bad_request |= tag != DCP_V14_BLOCK_SET || in_size != 4204 || out_size != 4 ||
+			  get_unaligned_le32((const u8 *)in + 84) != 1 ||
+			  get_unaligned_le32((const u8 *)in + 92) != 0;
+	if (s->sets < ARRAY_SIZE(s->masks))
+		s->masks[s->sets] = mask;
+	s->sets++;
+	put_unaligned_le32(s->set_status, out);
+	return 0;
+}
+
+static struct v14_curve *v14_curve_setup(struct kunit *test, u32 version, u32 type)
+{
+	struct v14_curve *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct device *dev = kunit_device_register(test, "dcp-v14-curve");
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	s->v14.dev = dev;
+	mutex_init(&s->v14.lock);
+	s->version = version;
+	s->type = type;
+	v14_curve_current = s;
+	kunit_activate_static_stub(test, dcp_v14_call_guarded, v14_curve_call);
+	return s;
+}
+
+static int v14_curve_clear(struct v14_curve *s)
+{
+	guard(mutex)(&s->v14.lock);
+	return dcp_v14_clear_curve_locked(&s->v14);
+}
+
+/* A leftover curve goes: all channels, then the first alone, once a session. */
+static void v14_curve_active(struct kunit *test)
+{
+	struct v14_curve *s = v14_curve_setup(test, 1, 4);
+
+	KUNIT_EXPECT_EQ(test, v14_curve_clear(s), 0);
+	KUNIT_EXPECT_EQ(test, v14_curve_clear(s), 0);
+	KUNIT_EXPECT_EQ(test, s->gets, 1U);
+	KUNIT_ASSERT_EQ(test, s->sets, 2U);
+	KUNIT_EXPECT_EQ(test, s->masks[0], 7ULL);
+	KUNIT_EXPECT_EQ(test, s->masks[1], 1ULL);
+	KUNIT_EXPECT_FALSE(test, s->bad_request);
+}
+
+/* No curve, or a layout this driver doesn't know: only read. */
+static void v14_curve_absent(struct kunit *test)
+{
+	struct v14_curve *s = v14_curve_setup(test, 1, 0);
+
+	KUNIT_EXPECT_EQ(test, v14_curve_clear(s), 0);
+	s->v14.curve_checked = false;
+	s->version = 2;
+	s->type = 4;
+	KUNIT_EXPECT_EQ(test, v14_curve_clear(s), 0);
+	KUNIT_EXPECT_EQ(test, s->gets, 2U);
+	KUNIT_EXPECT_EQ(test, s->sets, 0U);
+	KUNIT_EXPECT_FALSE(test, s->bad_request);
+}
+
+/* A refusal is not repeated on every frame. */
+static void v14_curve_refused(struct kunit *test)
+{
+	struct v14_curve *s = v14_curve_setup(test, 1, 4);
+
+	s->set_status = 1;
+	KUNIT_EXPECT_EQ(test, v14_curve_clear(s), -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, v14_curve_clear(s), 0);
+	KUNIT_EXPECT_EQ(test, s->sets, 1U);
+	s->v14.curve_checked = false;
+	s->get_status = 1;
+	KUNIT_EXPECT_EQ(test, v14_curve_clear(s), -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, s->gets, 2U);
+	KUNIT_EXPECT_EQ(test, s->sets, 1U);
+}
+
+static struct kunit_case v14_curve_cases[] = {
+	KUNIT_CASE(v14_curve_active),
+	KUNIT_CASE(v14_curve_absent),
+	KUNIT_CASE(v14_curve_refused),
+	{}
+};
+
+static struct kunit_suite v14_curve_suite = {
+	.name = "dcp_v14_curve",
+	.test_cases = v14_curve_cases,
+};
+
+kunit_test_suite(v14_curve_suite);
