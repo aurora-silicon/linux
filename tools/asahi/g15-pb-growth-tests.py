@@ -623,7 +623,7 @@ MODEL = r'''
                     id: 0x10000 + u64::from(slot),
                     slot,
                     vm: mmu::Vm::new(slot),
-                    heap: Arc::new(HeapMappings { list: Mutex::new(KVec(Vec::new())) }),
+                    heap: Arc::new(HeapMappings { list: Mutex::new(KVec(Vec::with_capacity(super::pools::growth::MAX_CHUNKS as usize))) }),
                 })
             }
         }

@@ -97,20 +97,9 @@ fn errno(result: &Result) -> i32 {
     }
 }
 
-/// Queues `job`'s completion once. Without memory for the deferred completion list, completes
-/// `job` in place under the caller's device lock so signalling is never lost.
+/// Queues `job`'s completion once onto the preallocated intrusive FIFO.
 pub(crate) fn push_completion(done: &mut Completions, job: &Arc<Job>, result: Result) {
-    if done.iter().any(|(queued, _)| Arc::ptr_eq(queued, job)) {
-        return;
-    }
-    if done.push((job.clone(), result), GFP_KERNEL).is_err() {
-        // Signalling must not be lost: complete in place, under the caller's device lock.
-        pr_err!(
-            "G15: no memory to queue completion for job {}; completing in place\n",
-            job.id
-        );
-        job.complete(result);
-    }
+    done.push(job, result);
 }
 
 /// Hang and recovery state.
@@ -507,7 +496,7 @@ impl Firmware {
         {
             return;
         }
-        if self.engine.retained.push(job.clone(), GFP_KERNEL).is_err() {
+        if self.engine.retained.push(job.clone(), GFP_NOWAIT).is_err() {
             core::mem::forget(job.clone());
         }
     }

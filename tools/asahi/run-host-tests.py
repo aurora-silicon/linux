@@ -1328,6 +1328,9 @@ ASAHI_TESTS = {
                                    'failed-unnoted', 'succeeded-noted', 'signalled-kept',
                                    'owner-keeps-failures'), []),
     'g17-compute-deadline-tests.py': [([], PASS)],
+    'g15-post-pub-alloc-tests.py': [([], PASS)]
+        + mutations('--mutation', ('enqueue-uses-gfp-kernel', 'duplicate-push-overwrites-error',
+                                   'pop-drops-tail-chain'), []),
     'g17-post-pub-alloc-tests.py': [([], PASS)]
         + mutations('--mutation', ('vacate-uses-gfp-kernel', 'clear-drops-capacity',
                                    'published-sources-grows-out'), []),

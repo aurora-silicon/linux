@@ -353,8 +353,6 @@ mod completion_fallback {
     use crate::prelude::{Error, Result};
     const EIO: Error = -5;
     const ETIMEDOUT: Error = -110;
-    const ENOMEM: Error = -12;
-    const GFP_KERNEL: u32 = 0;
 
     struct Timeline {
         pending: Mutex<Vec<(u64, Option<Result>)>>,
@@ -376,6 +374,11 @@ mod completion_fallback {
                 timeline: self.clone(),
                 signaled: AtomicBool::new(false),
                 completions: AtomicU32::new(0),
+                completion: Mutex::new(CompletionLink {
+                    queued: false,
+                    result: Ok(()),
+                    next: None,
+                }),
             })
         }
 
@@ -401,11 +404,18 @@ mod completion_fallback {
         }
     }
 
+    struct CompletionLink {
+        queued: bool,
+        result: Result,
+        next: Option<Arc<Job>>,
+    }
+
     pub(crate) struct Job {
         pub(crate) id: u64,
         timeline: Arc<Timeline>,
         signaled: AtomicBool,
         completions: AtomicU32,
+        completion: Mutex<CompletionLink>,
     }
 
     impl Job {
@@ -419,32 +429,53 @@ mod completion_fallback {
     }
 
     pub(crate) struct Completions {
-        entries: Vec<(Arc<Job>, Result)>,
-        fail_push: bool,
+        head: Option<Arc<Job>>,
+        tail: Option<Arc<Job>>,
+        count: usize,
     }
 
     impl Completions {
-        fn new(fail_push: bool) -> Self {
+        fn new() -> Self {
             Self {
-                entries: Vec::new(),
-                fail_push,
+                head: None,
+                tail: None,
+                count: 0,
             }
         }
 
-        fn iter(&self) -> std::slice::Iter<'_, (Arc<Job>, Result)> {
-            self.entries.iter()
-        }
-
-        fn push(&mut self, entry: (Arc<Job>, Result), _flags: u32) -> Result {
-            if self.fail_push {
-                return Err(ENOMEM);
+        fn push(&mut self, job: &Arc<Job>, result: Result) {
+            {
+                let mut link = job.completion.lock().unwrap();
+                if link.queued {
+                    return;
+                }
+                link.queued = true;
+                link.result = result;
             }
-            self.entries.push(entry);
-            Ok(())
+            if let Some(tail) = self.tail.take() {
+                tail.completion.lock().unwrap().next = Some(job.clone());
+            } else {
+                self.head = Some(job.clone());
+            }
+            self.tail = Some(job.clone());
+            self.count += 1;
         }
 
-        fn complete_all(self) {
-            for (job, result) in self.entries {
+        fn pop(&mut self) -> Option<(Arc<Job>, Result)> {
+            let job = self.head.take()?;
+            let (next, result) = {
+                let mut link = job.completion.lock().unwrap();
+                (link.next.take(), link.result)
+            };
+            self.head = next;
+            if self.head.is_none() {
+                self.tail = None;
+            }
+            Some((job, result))
+        }
+
+        fn complete_all(mut self) {
+            while let Some((job, result)) = self.pop() {
                 job.complete(result);
             }
         }
@@ -453,31 +484,22 @@ mod completion_fallback {
 ''' + push_completion_fn + '''
 
     #[test]
-    fn oom_push_completion_signals_in_place_without_leak() {
+    fn intrusive_push_completion_deduplicates_and_signals_in_order() {
         let timeline = Timeline::new();
         let first = timeline.next(1);
         let second = timeline.next(2);
-        let mut done = Completions::new(false);
+        let mut done = Completions::new();
 
-        // Normal push queues once and deduplicates repeated pushes.
+        // Pushing the same job repeatedly queues once and preserves the first error.
         push_completion(&mut done, &first, Err(ETIMEDOUT));
         push_completion(&mut done, &first, Err(EIO));
-        assert_eq!(done.entries.len(), 1);
-        assert_eq!(first.completions.load(Ordering::SeqCst), 0);
-
-        // Simulate OOM when pushing the second job: it must complete in place rather than leak.
-        done.fail_push = true;
         push_completion(&mut done, &second, Err(EIO));
-        assert_eq!(second.completions.load(Ordering::SeqCst), 1);
-        assert_eq!(Arc::strong_count(&second), 1, "OOM fallback must not leak job");
-
-        // Second fence waits for the first in timeline order; once deferred completions drain,
-        // both fences signal cleanly in queue order.
+        push_completion(&mut done, &second, Err(ETIMEDOUT));
+        assert_eq!(done.count, 2);
+        assert_eq!(first.completions.load(Ordering::SeqCst), 0);
+        assert_eq!(second.completions.load(Ordering::SeqCst), 0);
         assert!(timeline.signalled.lock().unwrap().is_empty());
 
-        // Repeat push after OOM fallback remains idempotent even if memory recovers.
-        done.fail_push = false;
-        push_completion(&mut done, &second, Err(ETIMEDOUT));
         done.complete_all();
 
         assert_eq!(first.completions.load(Ordering::SeqCst), 1);

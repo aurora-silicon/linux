@@ -184,6 +184,8 @@ impl Queue {
         if self.vm.status.get() != 0 || self.vm.status.recovery_guilty() {
             return Err(EIO);
         }
+        // Map any PB heap chunks backed so far before the job fence is created or published.
+        self.shared.prepare_vm_pb(&self.vm)?;
         let prepared = command::prepare(bytes, self.accepted, objects)?;
         // The job reference first, so that the mappings checked below stay retained.
         let guard = self.vm.vm.retain_first_job()?;

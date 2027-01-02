@@ -408,6 +408,7 @@ impl Firmware {
     /// Initializes both graphs, the slots and the render allocators, then turns the compute
     /// monitor off before the queues are first exposed.
     pub(crate) fn init_graphs(&mut self) -> Result {
+        self.engine.prepare()?;
         // TA/FS/compute channels must start empty.
         for ch in [Channel::Ta, Channel::Fs, Channel::Compute] {
             if self.channels.read(ch)? != 0 || self.channels.write_cell(ch)? != 0 {
