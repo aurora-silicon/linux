@@ -64,13 +64,15 @@ static struct vm_area_struct *mprotect_test_anon_vma(struct mm_struct *mm,
 	vma->vm_page_prot = vm_get_page_prot(flags);
 	mmap_write_lock(mm);
 	ret = insert_vm_struct(mm, vma);
-	if (!ret)
-		ret = anon_vma_prepare(vma);
-	mmap_write_unlock(mm);
 	if (ret) {
+		mmap_write_unlock(mm);
 		vm_area_free(vma);
 		return NULL;
 	}
+	ret = anon_vma_prepare(vma);
+	mmap_write_unlock(mm);
+	if (ret)
+		return NULL;
 	return vma;
 }
 
@@ -101,6 +103,8 @@ static struct vm_area_struct *mprotect_test_fork_vma(struct mm_struct *dst_mm,
 		ret = vma_iter_store_gfp(&vmi, dst, GFP_KERNEL);
 		if (!ret)
 			dst_mm->map_count++;
+		else
+			unlink_anon_vmas(dst);
 	}
 	mmap_write_unlock(dst_mm);
 	mmap_write_unlock(src->vm_mm);
