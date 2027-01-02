@@ -145,12 +145,11 @@ impl VmState {
     }
 
     /// Maps PB heap chunk `i`, the next one this VM lacks, at its GVA. The alias is held only
-    /// once it is in the list.
+    /// once it is in the list (capacity [`super::pools::MAX_CHUNKS`] reserved at VM creation).
     fn map_one(&self, heap: &mut KVec<HeapMapping>, i: usize, gem: ARef<gem::Object>) -> Result {
-        if i != heap.len() {
+        if i != heap.len() || heap.len() >= heap.capacity() {
             return Err(EINVAL);
         }
-        heap.reserve(1, GFP_KERNEL)?;
         let mapping = self.vm.map_at(
             super::pools::chunk_gva(i),
             super::pools::CHUNK_BYTES,
@@ -322,10 +321,11 @@ pub(crate) fn new_vm(gpu: &Gpu, kernel_range: Range<u64>) -> Result<mmu::Vm> {
     let status = vm.status().ok_or(EINVAL)?.clone();
     let (mappings, reserved) = Registry::driver_mappings(&vm, aliases)?;
     vm.install_driver_mappings(mappings, reserved)?;
-    // No PB chunk yet: they are mapped before the VM's first prefix (`Firmware::map_pb`).
+    // Reserve capacity for all possible PB heap chunks up front so mapping never allocates.
+    let heap_list = KVec::with_capacity(super::pools::MAX_CHUNKS, GFP_KERNEL)?;
     let heap = Arc::pin_init(
         pin_init!(HeapMappings {
-            list <- new_mutex!(KVec::new(), "g15::HeapMappings::list"),
+            list <- new_mutex!(heap_list, "g15::HeapMappings::list"),
         }),
         GFP_KERNEL,
     )?;
@@ -341,6 +341,8 @@ pub(crate) fn new_vm(gpu: &Gpu, kernel_range: Range<u64>) -> Result<mmu::Vm> {
         },
         GFP_KERNEL,
     )?;
+    // Map currently backed PB chunks now, outside Shared::state and before any fence exists.
+    gpu.shared.prepare_vm_pb(&state)?;
     registry.vms.lock().push(state, GFP_KERNEL)?;
     mod_pr_debug!("G15: VM {} created\n", id);
     Ok(vm)

@@ -507,6 +507,17 @@ impl Engine {
         }
     }
 
+    /// Pre-allocates engine buffers and queue storage during probe before any job is accepted.
+    pub(crate) fn prepare(&mut self) -> Result {
+        self.flights.reserve(sizes::FLIGHTS, GFP_KERNEL)?;
+        self.pending
+            .reserve(sizes::HORIZON_JOBS as usize * 4, GFP_KERNEL)?;
+        if self.scratch.is_none() {
+            self.scratch = Some(KBox::new(Scratch::new()?, GFP_KERNEL)?);
+        }
+        Ok(())
+    }
+
     /// The oldest published prefix.
     pub(crate) fn oldest(&self) -> Option<&Flight> {
         self.flights.first()
@@ -670,15 +681,48 @@ pub(crate) fn ticks_ns(ticks: u64) -> u64 {
     ticks.saturating_mul(125) / 3
 }
 
-/// Pushes a job's completion; [`Job::complete`] only acts the first time.
+/// Pushes a job's completion; [`Completions::push`] claims the preallocated link once.
 pub(crate) fn complete(done: &mut Completions, job: &Arc<Job>, result: Result) {
-    if done.push((job.clone(), result), GFP_KERNEL).is_err() {
-        // Signalling must not be lost: complete in place, under the caller's device lock.
-        job.complete(result);
-    }
+    done.push(job, result);
 }
 
 impl Firmware {
+    /// Marks a due PB re-initialization when a job arrives at an idle engine without freeing
+    /// backing chunks (which allocates and takes VM reservations; idle poll handles freeing).
+    fn reclaim_check_enqueue(&mut self) {
+        let level = super::params::pb_reclaim();
+        if level == 0
+            || !self.engine.flights.is_empty()
+            || !self.engine.pending.is_empty()
+            || self.recovery.reinit
+            || self.recovery.armed.is_some()
+            || self.engine.frozen
+            || self.recovery.failed().is_some()
+        {
+            return;
+        }
+        let idle_ns = self.pools.idle.idle_ns(now_ns());
+        let floor = super::params::pb_reclaim_blocks();
+        let min_idle = super::params::pb_idle_ns();
+        let ledger = &self.pools.ledger;
+        let idle = ledger.reclaim_due(floor, idle_ns, min_idle)
+            || (level >= 2 && ledger.free_due(idle_ns, min_idle));
+        if !idle && !ledger.drain_reinit_due(idle_ns) {
+            return;
+        }
+        self.recovery.reinit = true;
+        self.pools.reclaim_pending = true;
+        self.pools.stats.reclaims += 1;
+        dev_info!(
+            self.graph.dev.as_ref(),
+            "PB heap: idle {} ms with {} blocks posted: re-initialization to {} at the next render, 0 chunks freed, {} backed\n",
+            idle_ns / 1_000_000,
+            self.pools.ledger.posted,
+            self.pools.ledger.initial,
+            self.pools.chunk_count()
+        );
+    }
+
     /// Accepts a job from the scheduler; it is published by [`Self::publish`]. Records how many
     /// jobs the queue owns at this arrival for the compute horizon.
     pub(crate) fn enqueue(&mut self, job: Arc<Job>) -> Result {
@@ -688,13 +732,10 @@ impl Firmware {
         if job.progress.count() == 0 || job.commands.is_empty() {
             return Err(EINVAL);
         }
-        if self.engine.flights.capacity() < sizes::FLIGHTS {
-            self.engine.flights.reserve(sizes::FLIGHTS, GFP_KERNEL)?;
-        }
-        // A job arriving at an idle engine: the PB reclaim, if due, happens before its
-        // publication (idle polls are not re-armed, so this is where a long idle ends).
-        self.reclaim_check();
-        self.engine.pending.push(job.clone(), GFP_KERNEL)?;
+        // A job arriving at an idle engine: mark a due PB re-initialization without
+        // allocating or taking VM reservations post-publication (idle poll frees chunks).
+        self.reclaim_check_enqueue();
+        self.engine.pending.push(job.clone(), GFP_NOWAIT)?;
         job.progress.set_pending(true);
         self.note_idle();
         let q = &job.queue;
@@ -1221,9 +1262,6 @@ impl Firmware {
                 );
             }
         }
-        if self.engine.scratch.is_none() {
-            self.engine.scratch = Some(KBox::new(Scratch::new()?, GFP_KERNEL)?);
-        }
         if overlap {
             pf.prev = self.engine.tail_prev;
             pf.last_ct = self.engine.tail_ct;
@@ -1292,7 +1330,7 @@ impl Firmware {
                 // is published already, and nothing of `j2` has been touched or sent, so a
                 // transient allocation failure must not fail the prefix (which, after a queue
                 // WRITE, would be taken for an uncertain post-WRITE state and stop the engine).
-                if f.group.reserve(1, GFP_KERNEL).is_err() {
+                if f.group.reserve(1, GFP_NOWAIT).is_err() {
                     hz_stop = Some(1);
                     break;
                 }
@@ -1320,7 +1358,7 @@ impl Firmware {
                 j2.progress.set_pending(false);
                 let _ = self.engine.pending.remove(idx);
                 // Reserved above.
-                let _ = f.group.push(j2, GFP_KERNEL);
+                let _ = f.group.push_within_capacity(j2);
                 self.engine.stats.grouped += 1;
             }
         }
@@ -1465,10 +1503,10 @@ impl Firmware {
             lap.lap(&mut self.engine.prof.post_ns);
             self.engine.prof.prefixes += 1;
         }
-        // The flight is published: move it into the engine (capacity reserved in `enqueue`).
+        // The flight is published: move it into the engine (capacity reserved in `prepare`).
         let mut flight = Flight::new(job.clone());
         core::mem::swap(&mut flight, f);
-        let _ = self.engine.flights.push(flight, GFP_KERNEL);
+        let _ = self.engine.flights.push_within_capacity(flight);
         crate::cls_dev_dbg!(
             Queue,
             self.graph.dev,

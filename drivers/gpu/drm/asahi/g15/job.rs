@@ -79,6 +79,24 @@ impl kernel::fmt::Display for OwnerOf {
     }
 }
 
+/// A completion link allocated with its job, before scheduler acceptance.
+struct CompletionLink {
+    /// Claimed once for the lifetime of this job, including after it is drained.
+    queued: bool,
+    result: Result,
+    next: Option<Arc<Job>>,
+}
+
+impl CompletionLink {
+    const fn new() -> Self {
+        Self {
+            queued: false,
+            result: Ok(()),
+            next: None,
+        }
+    }
+}
+
 /// A job as the engine sees it.
 #[pin_data]
 pub(crate) struct Job {
@@ -103,8 +121,8 @@ pub(crate) struct Job {
     /// The timestamp buffers the commands name (their arena VAs stay mapped while the job lives).
     _timestamps: KVec<Arc<timestamp::Bound>>,
     /// Retains the VM's mappings (deferred unmaps, deferred VM close) while the firmware may
-    /// access them.
-    _guard: mmu::VmJobGuard,
+    /// access them. Preallocated cleanup defers reservation-taking teardown off fence paths.
+    _guard: crate::cleanup::Deferred<mmu::VmJobGuard>,
     /// Pushed to the scheduler: from now on the job counts as submitted work of its VM.
     accepted: AtomicBool,
     /// Failed as collateral of another client's hang: the failure is reported but does not
@@ -112,6 +130,9 @@ pub(crate) struct Job {
     collateral: AtomicBool,
     /// Handed to the engine (or refused at `run`): the scheduler no longer cancels it.
     started: AtomicBool,
+    /// Only the completion queue touches this lock; never held across GPU, VM or fence calls.
+    #[pin]
+    completion: Mutex<CompletionLink>,
 }
 
 impl Job {
@@ -126,7 +147,7 @@ impl Job {
     ) -> Result<Arc<Self>> {
         let progress = super::engine::Progress::new(commands.len());
         Arc::pin_init(
-            pin_init!(Self {
+            try_pin_init!(Self {
                 id,
                 owner: Owner::current(),
                 queue,
@@ -137,10 +158,11 @@ impl Job {
                 fence,
                 progress,
                 _timestamps: timestamps,
-                _guard: guard,
+                _guard: crate::cleanup::Deferred::new(guard)?,
                 accepted: AtomicBool::new(false),
                 collateral: AtomicBool::new(false),
                 started: AtomicBool::new(false),
+                completion <- new_mutex!(CompletionLink::new(), "g15::Job::completion"),
             }),
             GFP_KERNEL,
         )
@@ -270,13 +292,63 @@ impl Job {
     }
 }
 
-/// Jobs retired or failed under the device lock, completed after it is dropped.
-pub(crate) type Completions = KVec<(Arc<Job>, Result)>;
+/// Allocation-free FIFO of jobs retired or failed under the device lock.
+///
+/// Each link belongs to its [`Job`] and was allocated before scheduler acceptance. Claiming the
+/// link once prevents a job from belonging to two lists and avoids any OOM path during retirement
+/// or fail-stop. Private link locks are never nested and are released before VM status, GPU locks
+/// or fence callbacks. Callers drain after dropping the device lock via [`complete_all`].
+pub(crate) struct Completions {
+    head: Option<Arc<Job>>,
+    tail: Option<Arc<Job>>,
+}
 
-/// Completes jobs in order.
+impl Completions {
+    pub(crate) const fn new() -> Self {
+        Self {
+            head: None,
+            tail: None,
+        }
+    }
+
+    /// Queues the first completion of `job`; subsequent attempts have no effect.
+    pub(crate) fn push(&mut self, job: &Arc<Job>, result: Result) {
+        {
+            let mut link = job.completion.lock();
+            if link.queued {
+                return;
+            }
+            link.queued = true;
+            link.result = result;
+        }
+        // The new job's lock is released before the old tail is locked. Every completion
+        // mutex shares one lock class; no double locking is needed.
+        if let Some(tail) = self.tail.take() {
+            tail.completion.lock().next = Some(job.clone());
+        } else {
+            self.head = Some(job.clone());
+        }
+        self.tail = Some(job.clone());
+    }
+
+    fn pop(&mut self) -> Option<(Arc<Job>, Result)> {
+        let job = self.head.take()?;
+        let (next, result) = {
+            let mut link = job.completion.lock();
+            (link.next.take(), link.result)
+        };
+        self.head = next;
+        if self.head.is_none() {
+            self.tail = None;
+        }
+        Some((job, result))
+    }
+}
+
+/// Completes jobs in FIFO order, without holding a completion or device lock.
 #[track_caller]
-pub(crate) fn complete_all(done: Completions) {
-    for (job, result) in done {
+pub(crate) fn complete_all(mut done: Completions) {
+    while let Some((job, result)) = done.pop() {
         job.complete(result);
     }
 }

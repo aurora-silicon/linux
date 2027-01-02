@@ -103,6 +103,18 @@ impl Shared {
         job::complete_all(done);
     }
 
+    /// Maps every currently backed PB heap chunk into `vm` outside [`Shared::state`] and before
+    /// fence publication so steady-state publication takes no VM reservation.
+    pub(crate) fn prepare_vm_pb(self: &Arc<Self>, vm: &super::vm::VmState) -> Result {
+        let mut gems = KVec::with_capacity(super::pools::MAX_CHUNKS, GFP_KERNEL)?;
+        {
+            let state = self.state.lock();
+            let firmware = state.as_deref().ok_or(ENODEV)?;
+            firmware.pools.snapshot_chunks(&mut gems)?;
+        }
+        vm.map_heap(gems.into_iter())
+    }
+
     /// Hands a job to the engine and publishes what can be published. Err: the job was not
     /// accepted (the engine failed: EIO) and the caller fails it; once accepted, its fence is
     /// signalled by the engine, also on failure.

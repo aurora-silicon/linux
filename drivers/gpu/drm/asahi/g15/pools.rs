@@ -95,6 +95,9 @@ static_assert!(buffer::MIN_BLOCKS <= tuning::PB_MAX_BLOCKS);
 static_assert!(!mmu::Prot::from_pte(pte::LEAF_CACHED).is_cached_noncoherent());
 static_assert!(growth::MAX_CHUNKS * growth::CHUNK_BLOCKS == buffer::MAX_BLOCKS);
 
+/// Maximum number of backing chunks in the PB heap.
+pub(crate) const MAX_CHUNKS: usize = growth::MAX_CHUNKS as usize;
+
 /// Bytes of one backing chunk.
 pub(crate) const CHUNK_BYTES: usize = growth::CHUNK_BLOCKS as usize * buffer::BLOCK_BYTES as usize;
 
@@ -211,10 +214,10 @@ pub(crate) struct Pools {
     /// The unanswered-at-the-maximum warning was given since the last initialization.
     exhausted_logged: bool,
     /// The engine's idle clock (nothing published, nothing pending), for the reclaim.
-    idle: IdleClock,
+    pub(crate) idle: IdleClock,
     /// The pending re-initialization was set by a reclaim ([`Firmware::reclaim_check`]), not by
     /// a recovery; cleared by [`Self::init`].
-    reclaim_pending: bool,
+    pub(crate) reclaim_pending: bool,
     pub(crate) stats: PbStats,
 }
 
@@ -596,6 +599,16 @@ impl Pools {
         super::params::pb_max_blocks().clamp(self.ledger.initial, self.ledger.max)
     }
 
+    /// Snapshots the currently backed PB chunk objects into `out` (whose capacity must cover
+    /// [`MAX_CHUNKS`]) without allocating.
+    pub(crate) fn snapshot_chunks(&self, out: &mut KVec<ARef<gem::Object>>) -> Result {
+        out.clear();
+        for chunk in self.chunks.iter() {
+            out.push_within_capacity(chunk.gem()).map_err(|_| ENOSPC)?;
+        }
+        Ok(())
+    }
+
     /// Maps the backed chunks `vm` does not hold yet ([`VmState::map_heap`]).
     fn map_heap(&self, vm: &VmState) -> Result {
         vm.map_heap(self.chunks.iter().map(PbChunk::gem))
@@ -617,7 +630,8 @@ impl Pools {
         }
         let chunk = PbChunk::new(&self.drm)?;
         let gem = chunk.gem();
-        self.chunks.push(chunk, GFP_KERNEL)?;
+        // Capacity `growth::MAX_CHUNKS` was reserved in `Pools::new`.
+        self.chunks.push_within_capacity(chunk).map_err(|_| ENOSPC)?;
         Ok(gem)
     }
 
