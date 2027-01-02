@@ -76,6 +76,29 @@
 	power-domains = <&DIE_NODE(ps_atc3_phymxwrap)>;
 };
 
+/*
+ * Keep ATCn_USB_AON always on, matching the J575d ADT (ATCn-USB-AON-V
+ * holds ATCn_USB_AON active) and T604x/T6050: T6032 inherits
+ * t6031-pmgr.dtsi where these domains are not always-on, and gating
+ * them drops the T6040-type PHY AON state so USB 3 / CIO bring-up
+ * times out on SLEEP_B_SML.
+ */
+&DIE_NODE(ps_atc0_usb_aon) {
+	apple,always-on;
+};
+
+&DIE_NODE(ps_atc1_usb_aon) {
+	apple,always-on;
+};
+
+&DIE_NODE(ps_atc2_usb_aon) {
+	apple,always-on;
+};
+
+&DIE_NODE(ps_atc3_usb_aon) {
+	apple,always-on;
+};
+
 /* Replace the T8122-layout PHY nodes of t6031-dieX.dtsi */
 /delete-node/ &DIE_NODE(atcphy0);
 /delete-node/ &DIE_NODE(atcphy1);
