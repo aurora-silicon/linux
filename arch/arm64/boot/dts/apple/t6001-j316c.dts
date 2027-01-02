@@ -130,6 +130,17 @@
 	brcm,board-type = "apple,madagascar";
 };
 
+/*
+ * Keep the SD card reader's link out of ASPM L1 (and L1 substates). On this
+ * T6001 GL9755 link, L1 causes link errors on J314c and an asynchronous
+ * SError in sdhci_gl9755_set_clock() during boot mmc_rescan on J316c.
+ * The boot loader leaves L1 off here; the kernel's devicetree default
+ * turns it on.
+ */
+&sdhci0 {
+	aspm-no-l1;
+};
+
 &panel {
 	compatible = "apple,panel-j316", "apple,panel-mini-led", "apple,panel";
 	width-mm = <346>;
