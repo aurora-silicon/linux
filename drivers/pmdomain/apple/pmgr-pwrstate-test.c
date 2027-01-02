@@ -3113,7 +3113,131 @@ static void pmgr_ps_reapply_idle_bridge_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CTL / sizeof(u32)], 0x40a10001U);
 	KUNIT_EXPECT_NE(test, r->val & APPLE_PMGR_AUTO_ENABLE, 0U);
 }
+
+static void pmgr_ps_t8112_idle_bridge_desc_test(struct kunit *test)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	struct device_node *box, *pmgr, *aon, *n_disp0, *n_dispext, *n_other, *n_aon;
+	const struct apple_pmgr_idle_bridge *cfg;
+	struct pmgr_ps_test_cs *tree;
+	struct of_changeset *cs;
+	u32 pmgr_reg[4] = { 0x2, 0x3b700000, 0x0, 0x14000 };
+	u32 aon_reg[4] = { 0x2, 0x3d280000, 0x0, 0x4000 };
+	char name[48];
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, pmgr_ps_test_clear_machine, NULL), 0);
+	kunit_activate_static_stub(test, apple_pmgr_machine_is, pmgr_ps_test_machine_is);
+
+	cs = pmgr_ps_test_cs(test, &tree);
+	snprintf(name, sizeof(name), "kunit-t8112-bridge-%d", atomic_inc_return(&instance));
+	box = pmgr_ps_test_node(test, cs, of_root, name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, box, "status", "disabled"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, box, "#address-cells", 2), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, box, "#size-cells", 2), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, box, "ranges", NULL, 0), 0);
+
+	pmgr = pmgr_ps_test_node(test, cs, box, "power-management@23b700000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, pmgr, "reg", pmgr_reg,
+							      ARRAY_SIZE(pmgr_reg)), 0);
+	n_disp0 = pmgr_ps_test_node(test, cs, pmgr, "disp0");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_disp0, "compatible",
+							   "apple,t8112-pmgr-pwrstate"), 0);
+	n_dispext = pmgr_ps_test_node(test, cs, pmgr, "dispext");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_dispext, "compatible",
+							   "apple,t8112-pmgr-pwrstate"), 0);
+	n_other = pmgr_ps_test_node(test, cs, pmgr, "other");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_other, "compatible",
+							   "apple,t8103-pmgr-pwrstate"), 0);
+
+	aon = pmgr_ps_test_node(test, cs, box, "power-management@23d280000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, aon, "reg", aon_reg,
+							      ARRAY_SIZE(aon_reg)), 0);
+	n_aon = pmgr_ps_test_node(test, cs, aon, "aon-disp0");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, n_aon, "compatible",
+							   "apple,t8112-pmgr-pwrstate"), 0);
+	pmgr_ps_test_cs_apply(test, tree);
+
+	pmgr_ps_test_machine = "apple,t8103";
+	KUNIT_EXPECT_PTR_EQ(test,
+			    apple_pmgr_find_idle_bridge(n_disp0, APPLE_PMGR_T8112_DISP0_FE,
+							"disp0_fe"), NULL);
+
+	pmgr_ps_test_machine = "apple,t8112";
+	cfg = apple_pmgr_find_idle_bridge(n_disp0, APPLE_PMGR_T8112_DISP0_FE, "disp0_fe");
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_EXPECT_EQ(test, cfg->bridge, (phys_addr_t)APPLE_PMGR_T8103_DISP0_BRIDGE);
+	KUNIT_EXPECT_EQ(test, cfg->ctl_mask, APPLE_PMGR_T8112_BRIDGE_CTL_MASK);
+	KUNIT_EXPECT_EQ(test, cfg->ctl_val, APPLE_PMGR_T8112_DISP0_CTL_VAL);
+	KUNIT_EXPECT_FALSE(test, cfg->ctl_only);
+	KUNIT_EXPECT_FALSE(test, cfg->auto_gate);
+
+	cfg = apple_pmgr_find_idle_bridge(n_dispext, APPLE_PMGR_T8112_DISPEXT_FE,
+					  "dispext_fe");
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_EXPECT_EQ(test, cfg->bridge, (phys_addr_t)APPLE_PMGR_T8103_DISPEXT_BRIDGE);
+	KUNIT_EXPECT_EQ(test, cfg->ctl_mask, APPLE_PMGR_T8112_BRIDGE_CTL_MASK);
+	KUNIT_EXPECT_EQ(test, cfg->ctl_val, APPLE_PMGR_T8112_DISPEXT_CTL_VAL);
+	KUNIT_EXPECT_FALSE(test, cfg->ctl_only);
+	KUNIT_EXPECT_FALSE(test, cfg->auto_gate);
+
+	/* Mismatched label, offset, compatible, or PMGR bank must return NULL. */
+	KUNIT_EXPECT_PTR_EQ(test,
+			    apple_pmgr_find_idle_bridge(n_disp0, APPLE_PMGR_T8112_DISP0_FE,
+							"dispext_fe"), NULL);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    apple_pmgr_find_idle_bridge(n_disp0, APPLE_PMGR_T8112_DISPEXT_FE,
+							"disp0_fe"), NULL);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    apple_pmgr_find_idle_bridge(n_other, APPLE_PMGR_T8112_DISP0_FE,
+							"disp0_fe"), NULL);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    apple_pmgr_find_idle_bridge(n_aon, APPLE_PMGR_T8112_DISP0_FE,
+							"disp0_fe"), NULL);
+}
 #endif
+
+static void pmgr_ps_t8112_idle_bridge_tune_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	u32 *bridge;
+
+	ps = pmgr_ps_test_named_domain(test, "apple-pmgr-ps-t8112-bridge",
+				       APPLE_PMGR_PS_PWRGATE, false, &r);
+	bridge = kunit_kzalloc(test, APPLE_PMGR_BRIDGE_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	ps->idle_bridge = (void __iomem __force *)bridge;
+	ps->idle_bridge_ctl_mask = APPLE_PMGR_T8112_BRIDGE_CTL_MASK;
+	r->val = APPLE_PMGR_PS_ALL_ON;
+
+	ps->idle_bridge_ctl_val = APPLE_PMGR_T8112_DISP0_CTL_VAL;
+	bridge[APPLE_PMGR_BRIDGE_CTL / 4] = 0x00100004U;
+	bridge[APPLE_PMGR_BRIDGE_IDLE_EN / 4] = 0x00000000U;
+	bridge[APPLE_PMGR_BRIDGE_CH_IDLE / 4] = 0x00000001U;
+
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_tune_idle_bridge(ps), 0);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CTL / 4], 0xc0110001U);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_IDLE_EN / 4],
+			APPLE_PMGR_BRIDGE_IDLE_EN_MASK);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CH_IDLE / 4],
+			0x1U | APPLE_PMGR_BRIDGE_CH_IDLE_EN);
+
+	ps->idle_bridge_ctl_val = APPLE_PMGR_T8112_DISPEXT_CTL_VAL;
+	bridge[APPLE_PMGR_BRIDGE_CTL / 4] = 0x00200004U;
+	bridge[APPLE_PMGR_BRIDGE_IDLE_EN / 4] = 0x00000000U;
+	bridge[APPLE_PMGR_BRIDGE_CH_IDLE / 4] = 0x00000001U;
+
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_tune_idle_bridge(ps), 0);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CTL / 4], 0xc0210020U);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_IDLE_EN / 4],
+			APPLE_PMGR_BRIDGE_IDLE_EN_MASK);
+	KUNIT_EXPECT_EQ(test, bridge[APPLE_PMGR_BRIDGE_CH_IDLE / 4],
+			0x1U | APPLE_PMGR_BRIDGE_CH_IDLE_EN);
+}
 
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
@@ -3174,9 +3298,11 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 #if IS_ENABLED(CONFIG_SUSPEND)
 	KUNIT_CASE(pmgr_ps_t6000_idle_bridge_resume_test),
 #endif
+	KUNIT_CASE(pmgr_ps_t8112_idle_bridge_tune_test),
 #if IS_ENABLED(CONFIG_OF_DYNAMIC)
 	KUNIT_CASE(pmgr_ps_idle_bridge_addr_test),
 	KUNIT_CASE(pmgr_ps_reapply_idle_bridge_test),
+	KUNIT_CASE(pmgr_ps_t8112_idle_bridge_desc_test),
 #endif
 	{}
 };

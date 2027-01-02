@@ -71,6 +71,8 @@
 #define APPLE_PMGR_T8103_PMGR_BASE 0x23b700000ULL
 #define APPLE_PMGR_T8103_DISP0_FE 0x360
 #define APPLE_PMGR_T8103_DISPEXT_FE 0x368
+#define APPLE_PMGR_T8112_DISP0_FE 0x378
+#define APPLE_PMGR_T8112_DISPEXT_FE 0x388
 #define APPLE_PMGR_T8103_DISP0_BRIDGE 0x232000000ULL
 #define APPLE_PMGR_T8103_DISPEXT_BRIDGE 0x272000000ULL
 #define APPLE_PMGR_T6000_PMGR_BASE 0x28e080000ULL
@@ -88,6 +90,9 @@
 #define APPLE_PMGR_BRIDGE_CTL 0x400
 #define APPLE_PMGR_BRIDGE_CTL_MASK 0x400103ffU
 #define APPLE_PMGR_BRIDGE_CTL_VAL 0x40010001U
+#define APPLE_PMGR_T8112_BRIDGE_CTL_MASK 0xc00103ffU
+#define APPLE_PMGR_T8112_DISP0_CTL_VAL 0xc0010001U
+#define APPLE_PMGR_T8112_DISPEXT_CTL_VAL 0xc0010020U
 #define APPLE_PMGR_BRIDGE_IDLE_EN 0x600
 #define APPLE_PMGR_BRIDGE_IDLE_EN_MASK 0x01ffffffU
 #define APPLE_PMGR_BRIDGE_CH_IDLE 0x900
@@ -150,6 +155,9 @@ struct apple_pmgr_ps {
 	void __iomem *bridge;
 	/* AFC/AIU fabric bridge block programmed whenever this domain is active. */
 	void __iomem *idle_bridge;
+	/* Per-SoC +0x400 mask/value override (0 uses APPLE_PMGR_BRIDGE_CTL_*). */
+	u32 idle_bridge_ctl_mask;
+	u32 idle_bridge_ctl_val;
 	/* Only +0x400 differs from boot-configured bridges (T6000); leave +0x600/+0x900 alone. */
 	bool idle_bridge_ctl_only;
 	/* Bridge-gated domain can auto-gate under AUTO_ENABLE (two-step lower, wake on tune). */
@@ -185,6 +193,8 @@ struct apple_pmgr_idle_bridge {
 	u32 offset;
 	const char *name;
 	phys_addr_t bridge;
+	u32 ctl_mask;
+	u32 ctl_val;
 	bool ctl_only;
 	bool auto_gate;
 };
@@ -212,6 +222,14 @@ apple_pmgr_find_idle_bridge(struct device_node *node, u32 offset, const char *na
 		  APPLE_PMGR_T8103_DISP0_FE, "disp0_fe", APPLE_PMGR_T8103_DISP0_BRIDGE },
 		{ "apple,t8103", "apple,t8103-pmgr-pwrstate", APPLE_PMGR_T8103_PMGR_BASE,
 		  APPLE_PMGR_T8103_DISPEXT_FE, "dispext_fe", APPLE_PMGR_T8103_DISPEXT_BRIDGE },
+		{ "apple,t8112", "apple,t8112-pmgr-pwrstate", APPLE_PMGR_T8103_PMGR_BASE,
+		  APPLE_PMGR_T8112_DISP0_FE, "disp0_fe", APPLE_PMGR_T8103_DISP0_BRIDGE,
+		  .ctl_mask = APPLE_PMGR_T8112_BRIDGE_CTL_MASK,
+		  .ctl_val = APPLE_PMGR_T8112_DISP0_CTL_VAL },
+		{ "apple,t8112", "apple,t8112-pmgr-pwrstate", APPLE_PMGR_T8103_PMGR_BASE,
+		  APPLE_PMGR_T8112_DISPEXT_FE, "dispext_fe", APPLE_PMGR_T8103_DISPEXT_BRIDGE,
+		  .ctl_mask = APPLE_PMGR_T8112_BRIDGE_CTL_MASK,
+		  .ctl_val = APPLE_PMGR_T8112_DISPEXT_CTL_VAL },
 		{ "apple,t6000", "apple,t6000-pmgr-pwrstate", APPLE_PMGR_T6000_PMGR_EAST_BASE,
 		  APPLE_PMGR_T6000_SIO, "sio", APPLE_PMGR_T6000_SIO_BRIDGE,
 		  .ctl_only = true, .auto_gate = true },
@@ -279,6 +297,8 @@ static void apple_pmgr_ps_init_idle_bridge(struct device *dev,
 		dev_warn(dev, "PS %s: failed to map idle bridge %pa\n", name, &cfg->bridge);
 		return;
 	}
+	ps->idle_bridge_ctl_mask = cfg->ctl_mask;
+	ps->idle_bridge_ctl_val = cfg->ctl_val;
 	ps->idle_bridge_ctl_only = cfg->ctl_only;
 	ps->idle_bridge_auto_gate = cfg->auto_gate;
 }
@@ -301,7 +321,7 @@ static int apple_pmgr_ps_tune_idle_bridge(struct apple_pmgr_ps *ps)
 	bool restore_auto = false;
 	bool wrote = false;
 	bool auto_wake;
-	u32 reg, cur;
+	u32 reg, cur, ctl_mask, ctl_val;
 	int ret;
 
 	if (!ps->idle_bridge)
@@ -349,9 +369,11 @@ static int apple_pmgr_ps_tune_idle_bridge(struct apple_pmgr_ps *ps)
 						  APPLE_PMGR_BRIDGE_CH_IDLE_EN,
 						  APPLE_PMGR_BRIDGE_CH_IDLE_EN);
 	}
+	ctl_mask = ps->idle_bridge_ctl_mask ?: APPLE_PMGR_BRIDGE_CTL_MASK;
+	ctl_val = ps->idle_bridge_ctl_mask ? ps->idle_bridge_ctl_val :
+					     APPLE_PMGR_BRIDGE_CTL_VAL;
 	wrote |= apple_pmgr_ps_bridge_rmw(ps->idle_bridge + APPLE_PMGR_BRIDGE_CTL,
-					  APPLE_PMGR_BRIDGE_CTL_MASK,
-					  APPLE_PMGR_BRIDGE_CTL_VAL);
+					  ctl_mask, ctl_val);
 
 	/*
 	 * Complete bridge MMIO writes at the bridge endpoint before either
