@@ -656,6 +656,10 @@ static void apple_pcie_quiesce_sleep(struct apple_pcie *pcie, bool unregister_pm
 
 static void cancel_work_sync(int *work) { }
 static void apple_pcie_hib_free_l1ss(struct apple_pcie *pcie) { CHECK(rescan_lock.m.held); }
+static void apple_pcie_t6050_warm_reset_release(struct apple_pcie *pcie)
+{
+	CHECK(!rescan_lock.m.held);
+}
 
 static void stop_subtree(struct pci_dev *pdev)
 {
