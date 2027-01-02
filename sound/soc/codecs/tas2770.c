@@ -7,6 +7,7 @@
 //	Author: Tracy Yi <tracy-yi@ti.com>
 //	Frank Shi <shifu0704@thundersoft.com>
 
+#include <kunit/static_stub.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/err.h>
@@ -48,13 +49,49 @@ static void tas2770_reset(struct tas2770_priv *tas2770)
 	tas2770->idle_tx_mode = SND_SOC_DAI_TDM_IDLE_NONE;
 }
 
-static int tas2770_update_pwr_ctrl(struct tas2770_priv *tas2770)
+static int tas2770_regulator_enable(struct regulator *reg)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tas2770_regulator_enable, reg);
+	return regulator_enable(reg);
+}
+
+static void tas2770_regulator_disable(struct regulator *reg)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tas2770_regulator_disable, reg);
+	regulator_disable(reg);
+}
+
+static int tas2770_sdz_reg_enable(struct tas2770_priv *tas2770)
+{
+	int ret;
+
+	if (!tas2770->sdz_reg || tas2770->sdz_reg_enabled)
+		return 0;
+
+	ret = tas2770_regulator_enable(tas2770->sdz_reg);
+	if (!ret)
+		tas2770->sdz_reg_enabled = true;
+
+	return ret;
+}
+
+static void tas2770_sdz_reg_disable(struct tas2770_priv *tas2770)
+{
+	if (!tas2770->sdz_reg || !tas2770->sdz_reg_enabled)
+		return;
+
+	tas2770_regulator_disable(tas2770->sdz_reg);
+	tas2770->sdz_reg_enabled = false;
+}
+
+static int tas2770_apply_pwr_ctrl(struct tas2770_priv *tas2770,
+				  bool force_shutdown)
 {
 	struct snd_soc_component *component = tas2770->component;
 	unsigned int val;
 	int ret;
 
-	if (tas2770->dac_powered)
+	if (tas2770->dac_powered && !force_shutdown)
 		val = tas2770->unmuted ?
 			TAS2770_PWR_CTRL_ACTIVE : TAS2770_PWR_CTRL_MUTE;
 	else
@@ -66,6 +103,12 @@ static int tas2770_update_pwr_ctrl(struct tas2770_priv *tas2770)
 		return ret;
 
 	return 0;
+}
+
+static int tas2770_update_pwr_ctrl(struct tas2770_priv *tas2770)
+{
+	return tas2770_apply_pwr_ctrl(tas2770,
+				      READ_ONCE(tas2770->restore_failed));
 }
 
 #ifdef CONFIG_PM
@@ -89,8 +132,7 @@ static int tas2770_codec_suspend(struct snd_soc_component *component)
 	if (tas2770->sdz_gpio)
 		gpiod_set_value_cansleep(tas2770->sdz_gpio, 0);
 
-	if (tas2770->sdz_reg)
-		regulator_disable(tas2770->sdz_reg);
+	tas2770_sdz_reg_disable(tas2770);
 
 	regcache_cache_only(tas2770->regmap, true);
 	regcache_mark_dirty(tas2770->regmap);
@@ -105,8 +147,7 @@ static int tas2770_codec_resume(struct snd_soc_component *component)
 	struct tas2770_priv *tas2770 = snd_soc_component_get_drvdata(component);
 	int ret;
 
-	ret = tas2770->sdz_reg ? regulator_enable(tas2770->sdz_reg) : 0;
-
+	ret = tas2770_sdz_reg_enable(tas2770);
 	if (ret) {
 		dev_err(tas2770->dev, "Failed to enable regulator\n");
 		WRITE_ONCE(tas2770->restore_failed, true);
@@ -123,7 +164,7 @@ static int tas2770_codec_resume(struct snd_soc_component *component)
 
 	ret = regcache_sync(tas2770->regmap);
 	if (ret >= 0)
-		ret = tas2770_update_pwr_ctrl(tas2770);
+		ret = tas2770_apply_pwr_ctrl(tas2770, false);
 	WRITE_ONCE(tas2770->restore_failed, ret < 0);
 	if (ret < 0) {
 		/*
@@ -134,6 +175,7 @@ static int tas2770_codec_resume(struct snd_soc_component *component)
 		dev_err(tas2770->dev, "restore after a sleep failed: %d\n", ret);
 		if (tas2770->sdz_gpio)
 			gpiod_set_value_cansleep(tas2770->sdz_gpio, 0);
+		tas2770_sdz_reg_disable(tas2770);
 		regcache_cache_only(tas2770->regmap, true);
 		regcache_mark_dirty(tas2770->regmap);
 	}
@@ -257,6 +299,9 @@ static int tas2770_mute(struct snd_soc_dai *dai, int mute, int direction)
 	struct snd_soc_component *component = dai->component;
 	struct tas2770_priv *tas2770 =
 			snd_soc_component_get_drvdata(component);
+
+	if (!mute && READ_ONCE(tas2770->restore_failed))
+		return -EIO;
 
 	tas2770->unmuted = !mute;
 	return tas2770_update_pwr_ctrl(tas2770);
@@ -822,7 +867,7 @@ static int tas2770_codec_probe(struct snd_soc_component *component)
 
 	tas2770->component = component;
 
-	ret = tas2770->sdz_reg ? regulator_enable(tas2770->sdz_reg) : 0;
+	ret = tas2770_sdz_reg_enable(tas2770);
 	if (ret != 0) {
 		dev_err(tas2770->dev, "Failed to enable regulator: %d\n", ret);
 		return ret;
@@ -858,8 +903,7 @@ err_disable_reg:
 	/* Undo the power-up: ASoC does not call remove after a failed probe */
 	if (tas2770->sdz_gpio)
 		gpiod_set_value_cansleep(tas2770->sdz_gpio, 0);
-	if (tas2770->sdz_reg)
-		regulator_disable(tas2770->sdz_reg);
+	tas2770_sdz_reg_disable(tas2770);
 
 	return ret;
 }
@@ -870,8 +914,7 @@ static void tas2770_codec_remove(struct snd_soc_component *component)
 
 	if (tas2770->sdz_gpio)
 		gpiod_set_value_cansleep(tas2770->sdz_gpio, 0);
-	if (tas2770->sdz_reg)
-		regulator_disable(tas2770->sdz_reg);
+	tas2770_sdz_reg_disable(tas2770);
 }
 
 static DECLARE_TLV_DB_SCALE(tas2770_digital_tlv, 1100, 50, 0);
