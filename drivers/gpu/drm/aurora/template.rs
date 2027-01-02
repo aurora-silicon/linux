@@ -5,6 +5,7 @@
 use kernel::prelude::*;
 use kernel::uapi;
 
+use crate::abi::{put_u32 as put32, put_u64 as put64};
 use crate::cmd::{self, KickSlots, SksmRenderArgs};
 
 pub(crate) const TA_BYTES: usize = 0x9a0;
@@ -95,7 +96,7 @@ impl Key {
             ta_kick_ts: _, fs_kick_ts: _, pass_seq: _, stamp_val: _, sgx_2104, sgx_210c,
             num_clusters, fragment_busy: _, fs_aux_control: _, ta_notify: _, work_state_word: _,
             ta_ids: _, fs_ids: _, stages, g17d, j813, g17p_regs, mesh_class, mesh_storage, ray,
-            g18_has_resources: _,
+            g18_has_resources: _, g18_usc_required: _,
         } = *a;
         let gtp_va = if variant.is_v25g83() {
             [gtp_va[0], gtp_va[1], gtp_va[2], gtp_va[3], 0, 0, 0, 0]
@@ -305,16 +306,6 @@ impl FragOffsets {
 }
 
 #[inline(always)]
-fn put32(out: &mut [u8], at: usize, value: u32) {
-    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-#[inline(always)]
-fn put64(out: &mut [u8], at: usize, value: u64) {
-    out[at..at + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-#[inline(always)]
 fn put64_all(out: &mut [u8], offs: &[u16], value: u64) {
     for &o in offs {
         put64(out, usize::from(o), value);
@@ -486,6 +477,26 @@ fn patch_pair(
     }
 }
 
+#[repr(align(8))]
+#[derive(PartialEq, Eq)]
+struct AlignedBytes<const N: usize>([u8; N]);
+
+impl<const N: usize> core::ops::Deref for AlignedBytes<N> {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl<const N: usize> core::ops::DerefMut for AlignedBytes<N> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
 struct TemplateEntry {
     state: State,
     generation: u64,
@@ -494,8 +505,8 @@ struct TemplateEntry {
     ta_off: TaOffsets,
     fs_off: FragOffsets,
     slots: (KickSlots, KickSlots),
-    ta: [u8; TA_MAX_BYTES],
-    fs: [u8; FRAGMENT_BYTES],
+    ta: AlignedBytes<TA_MAX_BYTES>,
+    fs: AlignedBytes<FRAGMENT_BYTES>,
 }
 
 pub(crate) struct TemplateSlot {
@@ -506,12 +517,21 @@ pub(crate) struct TemplateSlot {
     tags: [u64; TEMPLATE_CACHE_ENTRIES],
     occupied: u128,
     slot_gen: [u64; RING_SLOTS_MAX],
-    work_ta: [u8; TA_MAX_BYTES],
-    work_fs: [u8; FRAGMENT_BYTES],
-    verify_ta: [u8; TA_MAX_BYTES],
-    verify_fs: [u8; FRAGMENT_BYTES],
+    work_ta: AlignedBytes<TA_MAX_BYTES>,
+    work_fs: AlignedBytes<FRAGMENT_BYTES>,
+    verify_ta: AlignedBytes<TA_MAX_BYTES>,
+    verify_fs: AlignedBytes<FRAGMENT_BYTES>,
     entries: [Option<KVBox<TemplateEntry>>; TEMPLATE_CACHE_ENTRIES],
 }
+
+const _: () = {
+    assert!(core::mem::offset_of!(TemplateEntry, ta) % 8 == 0);
+    assert!(core::mem::offset_of!(TemplateEntry, fs) % 8 == 0);
+    assert!(core::mem::offset_of!(TemplateSlot, work_ta) % 8 == 0);
+    assert!(core::mem::offset_of!(TemplateSlot, work_fs) % 8 == 0);
+    assert!(core::mem::offset_of!(TemplateSlot, verify_ta) % 8 == 0);
+    assert!(core::mem::offset_of!(TemplateSlot, verify_fs) % 8 == 0);
+};
 
 impl TemplateSlot {
     #[cfg(CONFIG_KUNIT = "y")]
@@ -560,7 +580,9 @@ impl TemplateSlot {
     fn victim(&mut self) -> Option<usize> {
         if let Some(i) = (0..TEMPLATE_CACHE_ENTRIES).find(|&i| self.occupied & (1u128 << i) == 0) {
             if self.entries[i].is_none() {
-                let e = KVBox::<TemplateEntry>::new_uninit(GFP_KERNEL).ok()?;
+                // The backlog worker encodes too, so this must not reclaim. Without an entry the
+                // command is only encoded in full.
+                let e = KVBox::<TemplateEntry>::new_uninit(GFP_NOWAIT).ok()?;
                 let p = e.as_ptr().cast_mut();
                 // SAFETY: all fields except `state`/`slots` are valid zeroed; both written next.
                 let e = unsafe {
@@ -691,7 +713,7 @@ fn encode_slice(
             (e.slots, Path::Patched)
         }
         State::Admitted => {
-            patch_pair(variant, &e.ta_off, &e.fs_off, &mut e.ta[..ta_len], &mut e.fs, a);
+            patch_pair(variant, &e.ta_off, &e.fs_off, &mut e.ta[..ta_len], &mut e.fs.0, a);
             ta[..ta_len].copy_from_slice(&e.ta[..ta_len]);
             fs.copy_from_slice(&e.fs);
             tpl.slot_gen[slot] = e.generation;
@@ -702,7 +724,7 @@ fn encode_slice(
             tpl.verify_fs.copy_from_slice(&e.fs);
             let (ta_off, fs_off, generation, seen) = (e.ta_off, e.fs_off, e.generation, e.slots);
             patch_pair(
-                variant, &ta_off, &fs_off, &mut tpl.verify_ta[..ta_len], &mut tpl.verify_fs, a,
+                variant, &ta_off, &fs_off, &mut tpl.verify_ta[..ta_len], &mut tpl.verify_fs.0, a,
             );
             let out = tpl.encode_full(a);
             ta[..ta_len].copy_from_slice(&tpl.work_ta[..ta_len]);
@@ -1198,6 +1220,7 @@ impl ClassicRenderTemplate {
         put64(fs_w, 0x7c0, pkt.isp_oclqry_base);
         put64(fs_w, 0xa28, (bgobjvals << 32) | u64::from(pkt.depth_clear_value));
         fs_w[0xa58..0xbc0].fill(0);
+        cmd::classic_put_segment_empty_tiles(fs_w, pkt);
         put32(fs_w, 0xbc0 + 0x10, target);
         put32(fs_w, 0xbc0 + 0x20, r.uuid);
         fs_w[0xbf0..0xc10].fill(0);
@@ -1523,6 +1546,7 @@ mod tests {
             mesh_storage: 0,
             ray: [StageRay::default(); 2],
             g18_has_resources: false,
+            g18_usc_required: crate::hal400::RENDER_USC_REQUIRED,
         }
     }
 
@@ -1912,7 +1936,16 @@ mod tests {
             (0xc67, 0xc8b),
             (0xc8c, 0xca0),
         ];
-        for is_g15s in [false, true] {
+        const EMPTY: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
+        const SPLIT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
+        // The words for the first and the last segment of a split pass.
+        let segments = |flags: u32| {
+            [flags & (EMPTY | SPLIT) != 0, flags & EMPTY != 0].map(|on| u32::from(on).to_ne_bytes())
+        };
+        for (is_g15s, render_flags) in [
+            (false, 0), (false, SPLIT), (false, EMPTY), (false, EMPTY | SPLIT),
+            (true, 0), (true, SPLIT), (true, EMPTY), (true, EMPTY | SPLIT),
+        ] {
             let mut tpl = ClassicRenderTemplate::new()?;
             let mut sc = KVBox::new([0u8; CL_R_SCENE_BYTES], GFP_KERNEL)?;
             let mut ta_w = KVBox::new([0u8; CL_R_TA_WORK_BYTES], GFP_KERNEL)?;
@@ -1979,6 +2012,7 @@ mod tests {
                 layers: 1,
                 samples: 1,
                 sample_size_bytes: 16,
+                render_flags,
                 utile_width_px: 32,
                 utile_height_px: 32,
                 ..uapi::drm_aurora_pkt_render::default()
@@ -2060,12 +2094,35 @@ mod tests {
             assert_eq!(ta_w.as_slice(), ref_ta_w.as_slice());
             assert_eq!(ta_s.as_slice(), ref_ta_s.as_slice());
             assert_eq!(fs_w.as_slice(), ref_fs_w.as_slice());
+            // The scrubbed span holds the empty-tile words of a split pass: they must be back.
+            let [first, last] = segments(render_flags);
+            assert_eq!(&fs_w[0xba8..0xbac], &first[..]);
+            assert_eq!(&fs_w[0xbac..0xbb0], &last[..]);
             assert_eq!(fs_s.as_slice(), ref_fs_s.as_slice());
             for &(a, b) in &TA_DIRTY {
                 assert!(ranges_cover(&ta_cleans, a, b));
             }
             for &(a, b) in &FS_DIRTY {
                 assert!(ranges_cover(&fs_cleans, a, b));
+            }
+
+            // Other flags in the same slot are another template, not a patch of this one.
+            for (uuid, change) in [(103, SPLIT), (104, EMPTY), (105, EMPTY | SPLIT)] {
+                let render_flags = render_flags ^ change;
+                let pkt3 = uapi::drm_aurora_pkt_render { render_flags, ..pkt2 };
+                let geo3 = cmd::ClassicGeometry::new(&pkt3, prefs.heap_gva, 1, 16);
+                let r3 = cmd::ClassicRenderRefs { uuid, ..r2 };
+                assert_eq!(
+                    tpl.encode(
+                        0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                        is_g15s, fs_uma_ptc, &r3, &prefs, &pkt3, &geo3, None, 5, 0x400, false,
+                        &ray, atts, |_, _| {}, |_, _| {}, |_, _| {}, |_, _| {},
+                    ),
+                    Path::Full
+                );
+                let [first, last] = segments(render_flags);
+                assert_eq!(&fs_w[0xba8..0xbac], &first[..]);
+                assert_eq!(&fs_w[0xbac..0xbb0], &last[..]);
             }
         }
         Ok(())

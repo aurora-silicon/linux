@@ -1153,6 +1153,7 @@ struct dwc3_glue_ops {
  *			initialization during system pm
  * @xhci_run_in_s2idle: set to keep xHCI running in suspend-to-idle when it may
  *			wake the system
+ * @usb3_hub_no_u1: set to use U2 without U1 on links to USB3 hubs
  * @host_core_exited: set when dwc3_suspend_common() called dwc3_core_exit()
  *			for host mode so dwc3_resume_common() reinitializes it
  * @disable_scramble_quirk: set if we enable the disable scramble quirk
@@ -1215,6 +1216,7 @@ struct dwc3_glue_ops {
  * @gsbuscfg0_reqinfo: store GSBUSCFG0.DATRDREQINFO, DESRDREQINFO,
  *		       DATWRREQINFO, and DESWRREQINFO value passed from
  *		       glue driver.
+ * @susp_clk_rate: suspend clock rate passed from glue driver, used without @susp_clk
  * @wakeup_pending_funcs: Indicates whether any interface has requested for
  *			 function wakeup in bitmap format where bit position
  *			 represents interface_id.
@@ -1427,6 +1429,7 @@ struct dwc3 {
 	unsigned		int_ep_as_bulk_quirk:1;
 	unsigned		needs_full_reinit:1;
 	unsigned		xhci_run_in_s2idle:1;
+	unsigned		usb3_hub_no_u1:1;
 	unsigned		host_core_exited:1;
 
 	unsigned		disable_scramble_quirk:1;
@@ -1472,6 +1475,7 @@ struct dwc3 {
 	int			num_ep_resized;
 	struct dentry		*debug_root;
 	u32			gsbuscfg0_reqinfo;
+	u32			susp_clk_rate;
 	u32			wakeup_pending_funcs;
 };
 
@@ -1703,7 +1707,7 @@ static inline void dwc3_pre_run_stop(struct dwc3 *dwc, bool is_on)
 int dwc3_host_init(struct dwc3 *dwc);
 void dwc3_host_exit(struct dwc3 *dwc);
 /* Most properties dwc3_host_xhci_properties() fills in, not counting the empty entry */
-#define DWC3_XHCI_MAX_PROPERTIES	7
+#define DWC3_XHCI_MAX_PROPERTIES	8
 #if IS_ENABLED(CONFIG_KUNIT)
 struct property_entry;
 unsigned int dwc3_host_xhci_properties(const struct dwc3 *dwc, struct property_entry *props);

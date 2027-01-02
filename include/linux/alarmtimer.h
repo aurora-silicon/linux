@@ -60,6 +60,7 @@ ktime_t alarm_expires_remaining(const struct alarm *alarm);
 #ifdef CONFIG_RTC_CLASS
 /* Provide way to access the rtc device being used by alarmtimers */
 struct rtc_device *alarmtimer_get_rtcdev(void);
+bool alarmtimer_pending(void);
 #else
 static inline struct rtc_device *alarmtimer_get_rtcdev(void) { return NULL; }
 #endif

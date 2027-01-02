@@ -334,6 +334,29 @@ pub(crate) struct RenderPlan {
     /// The render's mesh class (stock `Programs::mesh_class`): [`MESH_CLASS_NONE`],
     /// [`MESH_CLASS_MESH`] or [`MESH_CLASS_TASK`].
     pub(crate) mesh_class: u8,
+    pub(crate) g18: crate::hal400::RenderPlanFields,
+}
+
+impl RenderPlan {
+    /// Per-stage `[TA, 3D]` USC required byte budgets for HAL400 render descriptors,
+    /// floored at `hal400::RENDER_USC_REQUIRED`.
+    pub(crate) const fn g18_usc_required(&self) -> [u64; 2] {
+        let blk = crate::hal400::UMA_BLOCK_BYTES as u64;
+        let ta = (self.g18.usc_required_blocks[0] as u64) * blk;
+        let fs = (self.g18.usc_required_blocks[1] as u64) * blk;
+        [
+            if ta > crate::hal400::RENDER_USC_REQUIRED[0] {
+                ta
+            } else {
+                crate::hal400::RENDER_USC_REQUIRED[0]
+            },
+            if fs > crate::hal400::RENDER_USC_REQUIRED[1] {
+                fs
+            } else {
+                crate::hal400::RENDER_USC_REQUIRED[1]
+            },
+        ]
+    }
 }
 
 /// A render without a mesh stage.
@@ -775,6 +798,8 @@ pub(crate) struct PoolGeometry {
     pub(crate) pages: u32,
     pub(crate) directory_bytes: usize,
     pub(crate) freelist_bytes: usize,
+    /// Required HAL400 render per-USC chunk counter (`PoolCtrl.chunks[1]`); `0` for non-HAL400.
+    pub(crate) g18_chunks: u32,
 }
 
 impl PoolGeometry {
@@ -804,6 +829,7 @@ impl PoolGeometry {
             pages,
             directory_bytes,
             freelist_bytes,
+            g18_chunks: 0,
         })
     }
 
@@ -826,7 +852,22 @@ impl PoolGeometry {
             pages,
             directory_bytes: plan.block_list_off,
             freelist_bytes: plan.table_bytes.checked_sub(plan.block_list_off).ok_or(EINVAL)?,
+            g18_chunks: 0,
         })
+    }
+
+    /// HAL400 (G18G) render UMA block-pool geometry carrying the required
+    /// per-USC chunk counter (`PoolCtrl.chunks[1]`), floored at
+    /// `hal400::RENDER_CHUNK_COUNTERS[1]`.
+    pub(crate) fn g18_render(
+        blocks: usize,
+        chunks: u32,
+        uscs: u32,
+        dir_lanes: u32,
+    ) -> Result<Self> {
+        let mut geom = Self::g18(blocks, uscs, dir_lanes)?;
+        geom.g18_chunks = chunks.max(crate::hal400::RENDER_CHUNK_COUNTERS[1]);
+        Ok(geom)
     }
 
     /// Bytes of one backing holding the directory, the block list and every block.
@@ -957,6 +998,7 @@ impl M5Policy {
             ideal_bytes,
             stages,
             mesh_class: MESH_CLASS_NONE,
+            g18: crate::hal400::RenderPlanFields::default(),
         })
     }
 

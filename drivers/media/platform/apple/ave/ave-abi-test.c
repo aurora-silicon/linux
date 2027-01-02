@@ -60,8 +60,9 @@ static void ave_test_session(struct ave_session *sess, enum ave_codec codec,
 		ave_test_buf(&sess->ref_a[i], &index);
 		ave_test_buf(&sess->ref_b[i], &index);
 		ave_test_buf(&sess->ref_c[i], &index);
-		ave_test_buf(&sess->ref_d[i], &index);
 	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(sess->ref_d); i++)
+		ave_test_buf(&sess->ref_d[i], &index);
 	ave_test_buf(&sess->mb, &index);
 	for (unsigned int set = 0; set < AVE_NEIGHBOUR_SETS; set++) {
 		ave_test_buf(&sess->row_a[set], &index);
@@ -639,12 +640,17 @@ static void ave_6070_start_process_fields(struct kunit *test)
 			KUNIT_EXPECT_EQ(test,
 					get_unaligned_le32(start + sl->param_sets.size),
 					sess->param_sets.size);
-			for (unsigned int i = 0; i < AVE_6070_LOWRES_RESULTS; i++)
-				KUNIT_EXPECT_EQ(test,
-						get_unaligned_le64(start +
-								     sl->lfs_result.address +
-								     8 * i),
-						sess->ref_d[i].dma);
+			KUNIT_EXPECT_EQ(test, sl->lfs_result.entries,
+					AVE_6070_LOWRES_RESULTS);
+			for (unsigned int bank = 0; bank < sl->lfs_result.banks; bank++) {
+				u32 off = sl->lfs_result.address +
+					  bank * sl->lfs_result.bank_stride;
+
+				for (unsigned int i = 0; i < AVE_6070_LOWRES_RESULTS; i++)
+					KUNIT_EXPECT_EQ(test,
+							get_unaligned_le64(start + off + 8 * i),
+							sess->ref_d[i].dma);
+			}
 			KUNIT_EXPECT_EQ(test,
 					get_unaligned_le32(start + sl->fps.denominator), 1U);
 			KUNIT_EXPECT_EQ(test,
@@ -835,6 +841,11 @@ static void ave_6070_start_process_fields(struct kunit *test)
 			KUNIT_EXPECT_EQ(test, get_unaligned_le32(process + pl->force_key),
 					1U);
 			KUNIT_EXPECT_EQ(test, process[pl->first_process], 0U);
+			for (unsigned int i = 0; i < AVE_6070_LOWRES_RESULTS; i++)
+				KUNIT_EXPECT_EQ(test,
+						get_unaligned_le64(process +
+								   pl->lowres_results + 8 * i),
+						sess->ref_d[i].dma);
 			if (codec == AVE_CODEC_H264) {
 				KUNIT_EXPECT_EQ(test,
 						get_unaligned_le32(process + pl->avg_variance),
@@ -1482,6 +1493,8 @@ static void ave_6070_variants(struct kunit *test)
 	KUNIT_EXPECT_LE(
 		test, t->process_offset + AVE_IPC_PROC_BUFS * t->process_bytes,
 		t->smalloc_offset);
+	KUNIT_EXPECT_EQ(test, ave_layout_6070_11_1.max_sessions,
+			(u8)AVE_MAX_SESSIONS);
 	KUNIT_EXPECT_LE(test, t->smalloc_offset + t->smalloc_bytes,
 			t->ipc_bytes);
 	KUNIT_EXPECT_LE(test, t->smalloc_bytes,
@@ -1655,6 +1668,48 @@ static void ave_26b123_process_dyn_rc(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + pl->force_type + 4),
 				0xffffffffU);
 	}
+}
+
+static void ave_t6020_26b123_build(struct kunit *test)
+{
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	const struct ave_variant *n = ave_t6020.next_build;
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6020, 0xf0000, 0x134000),
+			    &ave_t6020);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6020, 0x13c000, 0x134000), n);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6020, 0x13c000, 0x128000),
+			    &ave_t6020);
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(n, 0x13c000, 0x128000));
+	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(n, 0x13c000, 0x134000));
+	KUNIT_EXPECT_NULL(test, n->next_build);
+	KUNIT_EXPECT_TRUE(test, n->boot_qualified);
+	KUNIT_EXPECT_PTR_EQ(test, n->regs, ave_t6020.regs);
+	KUNIT_EXPECT_EQ(test, n->boot_device_id, 13U);
+	KUNIT_EXPECT_EQ(test, n->device_type, 13U);
+	KUNIT_EXPECT_EQ(test, n->boot_arg_value, 0x10000U);
+	KUNIT_EXPECT_EQ(test, n->timebase_multiplier, 1U);
+	KUNIT_EXPECT_EQ(test, n->mbox_idle, 0x38U);
+	KUNIT_EXPECT_TRUE(test, n->restore_data_first);
+	KUNIT_EXPECT_EQ(test, n->text_link_cell, 0U);
+	KUNIT_EXPECT_EQ(test, n->lfs_ref_scale, 2U);
+	KUNIT_EXPECT_FALSE(test, n->map_power_control);
+	KUNIT_EXPECT_FALSE(test, n->config_shared);
+	KUNIT_EXPECT_EQ(test, n->vcbar_flags, (u64)AVE_COPROC_VCBAR_VALID);
+	KUNIT_ASSERT_EQ(test, n->build_count, 1U);
+	KUNIT_EXPECT_EQ(test, n->builds[0].text_boot_word, 0U);
+	KUNIT_EXPECT_EQ(test, n->builds[0].text_crc, AVE_FW_TEXT_CRC_T6020_26B123);
+	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6020_26B123));
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6020_26B123),
+			    &ave_layout_26b123);
+
+	ave->variant = n;
+	ave->text_crc = AVE_FW_TEXT_CRC_T6020_26B123;
+	ave->layout = ave_layout_for_crc(ave->text_crc);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), 0);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_build(ave), 0);
 }
 
 /*
@@ -2364,7 +2419,8 @@ static void ave_t6041_text_boot_word(struct kunit *test)
 	/*
 	 * T6050 26A428 and 26B123 set the per-boot TEXT word; 26C5035 and
 	 * 26B8125 have none set, share the larger TEXT segment, and speak
-	 * the 26A428 command layout (26B123 with per-frame rate control).
+	 * the 26A428 command layout (26B123 and 26B8125 with per-frame rate
+	 * control).
 	 */
 	KUNIT_ASSERT_EQ(test, ave_t6050.build_count, 4U);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[0].text_boot_word, off);
@@ -2385,6 +2441,8 @@ static void ave_t6041_text_boot_word(struct kunit *test)
 			    &ave_layout_26a428);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[3].text_boot_word, 0U);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[3].text_crc, AVE_FW_TEXT_CRC_T6050_26B8125);
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B8125),
+			    &ave_layout_t6050_26b123);
 	KUNIT_EXPECT_EQ(test, ave_t6050.text_link_cell, 0U);
 	for (u32 i = 0; i < size; i++)
 		text[i] = i * 7 + 3;
@@ -3263,6 +3321,212 @@ static void ave_hevc_vui_colorimetry(struct kunit *test)
 	}
 }
 
+static void ave_6070_h264_vui_colorimetry(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		enum v4l2_colorspace cs;
+		enum v4l2_xfer_func xf;
+		enum v4l2_ycbcr_encoding yc;
+		enum v4l2_quantization quant;
+		bool bframes;
+		u32 full_range;
+		u32 primaries;
+		u32 transfer;
+		u32 matrix;
+	} profiles[] = {
+		{
+			.name = "bt709-limited-b0",
+			.cs = V4L2_COLORSPACE_REC709,
+			.xf = V4L2_XFER_FUNC_DEFAULT,
+			.yc = V4L2_YCBCR_ENC_DEFAULT,
+			.quant = V4L2_QUANTIZATION_LIM_RANGE,
+			.bframes = false,
+			.full_range = 0,
+			.primaries = 1,
+			.transfer = 1,
+			.matrix = 1,
+		},
+		{
+			.name = "srgb-full-b0",
+			.cs = V4L2_COLORSPACE_SRGB,
+			.xf = V4L2_XFER_FUNC_SRGB,
+			.yc = V4L2_YCBCR_ENC_709,
+			.quant = V4L2_QUANTIZATION_FULL_RANGE,
+			.bframes = false,
+			.full_range = 1,
+			.primaries = 1,
+			.transfer = 13,
+			.matrix = 1,
+		},
+		{
+			.name = "jpeg-default-full-b0",
+			.cs = V4L2_COLORSPACE_JPEG,
+			.xf = V4L2_XFER_FUNC_DEFAULT,
+			.yc = V4L2_YCBCR_ENC_DEFAULT,
+			.quant = V4L2_QUANTIZATION_DEFAULT,
+			.bframes = false,
+			.full_range = 1,
+			.primaries = 1,
+			.transfer = 13,
+			.matrix = 6,
+		},
+		{
+			.name = "smpte170m-bt601-b1",
+			.cs = V4L2_COLORSPACE_SMPTE170M,
+			.xf = V4L2_XFER_FUNC_DEFAULT,
+			.yc = V4L2_YCBCR_ENC_DEFAULT,
+			.quant = V4L2_QUANTIZATION_DEFAULT,
+			.bframes = true,
+			.full_range = 0,
+			.primaries = 6,
+			.transfer = 1,
+			.matrix = 6,
+		},
+		{
+			.name = "bt709-limited-b1",
+			.cs = V4L2_COLORSPACE_REC709,
+			.xf = V4L2_XFER_FUNC_709,
+			.yc = V4L2_YCBCR_ENC_709,
+			.quant = V4L2_QUANTIZATION_LIM_RANGE,
+			.bframes = true,
+			.full_range = 0,
+			.primaries = 1,
+			.transfer = 1,
+			.matrix = 1,
+		},
+	};
+	const struct ave_fw_layout *fw = &ave_layout_6070_11_1;
+	const u32 vui = fw->start[0].h264_vui;
+	size_t len = fw->bytes[0][AVE_IMAGE_START];
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct ave_session *sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	u8 *cmd = kunit_kzalloc(test, len, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+	KUNIT_ASSERT_NOT_NULL(test, cmd);
+	KUNIT_ASSERT_EQ(test, vui, 0x109f4U);
+
+	ave_test_6070_session(test, ave, ctx, sess, AVE_CODEC_H264, 1920, 1080);
+
+	/* Default unset colorimetry leaves VUI signal-type untouched for B=0 and B=1. */
+	for (unsigned int b = 0; b < 2; b++) {
+		sess->p.bframes = b;
+		sess->p.reorder_off = !b;
+		ctx->src_fmt.colorspace = V4L2_COLORSPACE_REC709;
+		ctx->src_fmt.xfer_func = V4L2_XFER_FUNC_DEFAULT;
+		ctx->src_fmt.ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+		ctx->src_fmt.quantization = V4L2_QUANTIZATION_LIM_RANGE;
+		ctx->colorimetry_set = false;
+		ave_sess_fill_vui(ctx, &sess->p);
+		KUNIT_EXPECT_FALSE_MSG(test, sess->p.vui_color, "default b=%u", b);
+		KUNIT_ASSERT_EQ(test, ave_build_start(ctx, cmd, len), 0);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[vui], b, "default b=%u", b);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[vui + 0x03], 0U, "default b=%u", b);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le32(cmd + vui + 0x04), 0U,
+				    "default b=%u", b);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[vui + 0x0c], 0U, "default b=%u", b);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[0x10a20], b, "default b=%u", b);
+	}
+
+	/* Explicit V4L2_COLORSPACE_DEFAULT emits no VUI signal-type either. */
+	sess->p.bframes = false;
+	sess->p.reorder_off = true;
+	ctx->src_fmt.colorspace = V4L2_COLORSPACE_DEFAULT;
+	ctx->colorimetry_set = true;
+	ave_sess_fill_vui(ctx, &sess->p);
+	KUNIT_EXPECT_FALSE(test, sess->p.vui_color);
+	KUNIT_ASSERT_EQ(test, ave_build_start(ctx, cmd, len), 0);
+	KUNIT_EXPECT_EQ(test, cmd[vui], 0U);
+
+	/* Explicit colorimetry emits 6070 H.264 VUI fields and preserves restriction. */
+	for (unsigned int i = 0; i < ARRAY_SIZE(profiles); i++) {
+		u32 expect_reorder = profiles[i].bframes ? 1U : 0U;
+		u32 expect_dpb = profiles[i].bframes ? 2U : 0U;
+
+		sess->p.bframes = profiles[i].bframes;
+		sess->p.reorder_off = !profiles[i].bframes;
+		ctx->src_fmt.colorspace = profiles[i].cs;
+		ctx->src_fmt.xfer_func = profiles[i].xf;
+		ctx->src_fmt.ycbcr_enc = profiles[i].yc;
+		ctx->src_fmt.quantization = profiles[i].quant;
+		ctx->colorimetry_set = true;
+		ave_sess_fill_vui(ctx, &sess->p);
+		KUNIT_EXPECT_TRUE_MSG(test, sess->p.vui_color, "%s", profiles[i].name);
+
+		KUNIT_ASSERT_EQ(test, ave_build_start(ctx, cmd, len), 0);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[vui], 1U, "%s", profiles[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[vui + 0x01], 0U, "%s", profiles[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[vui + 0x02], 0U, "%s", profiles[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[vui + 0x03], 1U, "%s", profiles[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le32(cmd + vui + 0x04),
+				    5U, "%s", profiles[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le32(cmd + vui + 0x08),
+				    profiles[i].full_range, "%s", profiles[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[vui + 0x0c], 1U, "%s", profiles[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le32(cmd + vui + 0x10),
+				    profiles[i].primaries, "%s", profiles[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le32(cmd + vui + 0x14),
+				    profiles[i].transfer, "%s", profiles[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le32(cmd + vui + 0x18),
+				    profiles[i].matrix, "%s", profiles[i].name);
+		/* chroma_loc_info_present_flag stays zero; restriction follows bframes. */
+		KUNIT_EXPECT_EQ_MSG(test, cmd[vui + 0x1c], 0U, "%s", profiles[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[0x10a20], (u8)profiles[i].bframes,
+				    "%s", profiles[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le32(cmd + 0x10a38),
+				    expect_reorder, "%s", profiles[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le32(cmd + 0x10a3c),
+				    expect_dpb, "%s", profiles[i].name);
+	}
+
+	/* Layouts without a verified h264_vui offset stay byte-identical. */
+	{
+		static const struct ave_fw_layout * const other[] = {
+			&ave_layout_9003_78_0,
+			&ave_layout_26a428,
+			&ave_layout_26b123,
+		};
+
+		for (unsigned int i = 0; i < ARRAY_SIZE(other); i++) {
+			size_t olen = other[i]->bytes[0][AVE_IMAGE_START];
+			u8 *base = kunit_kzalloc(test, olen, GFP_KERNEL);
+			u8 *colored = kunit_kzalloc(test, olen, GFP_KERNEL);
+			struct ave_dev *oave = kunit_kzalloc(test, sizeof(*oave), GFP_KERNEL);
+			struct ave_ctx *octx = kunit_kzalloc(test, sizeof(*octx), GFP_KERNEL);
+			struct ave_session *osess = kunit_kzalloc(test, sizeof(*osess), GFP_KERNEL);
+
+			KUNIT_ASSERT_NOT_NULL(test, base);
+			KUNIT_ASSERT_NOT_NULL(test, colored);
+			KUNIT_ASSERT_NOT_NULL(test, oave);
+			KUNIT_ASSERT_NOT_NULL(test, octx);
+			KUNIT_ASSERT_NOT_NULL(test, osess);
+
+			oave->layout = other[i];
+			octx->ave = oave;
+			octx->sess = osess;
+			ave_test_session(osess, AVE_CODEC_H264, 1920, 1080, true);
+
+			octx->colorimetry_set = false;
+			ave_sess_fill_vui(octx, &osess->p);
+			osess->token = 0;
+			KUNIT_ASSERT_EQ(test, ave_build_start(octx, base, olen), 0);
+
+			octx->src_fmt.colorspace = V4L2_COLORSPACE_REC709;
+			octx->src_fmt.quantization = V4L2_QUANTIZATION_LIM_RANGE;
+			octx->colorimetry_set = true;
+			ave_sess_fill_vui(octx, &osess->p);
+			KUNIT_EXPECT_TRUE_MSG(test, osess->p.vui_color, "other %u", i);
+			osess->token = 0;
+			KUNIT_ASSERT_EQ(test, ave_build_start(octx, colored, olen), 0);
+			KUNIT_EXPECT_MEMEQ_MSG(test, colored, base, olen, "other %u", i);
+		}
+	}
+}
+
 /*
  * Gen 19 (T8152 / M6) widens the HEVC CTB from 32x32 to 64x64: verify Start
  * updates both SPS log2_diff_max_min_luma_coding_block_size (+0x6744) and PPS
@@ -3425,6 +3689,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_9003_byte_equality), KUNIT_CASE(ave_9003_hevc_main10),
 	KUNIT_CASE(ave_26a428_hevc_main10), KUNIT_CASE(ave_6070_hevc_main10),
 	KUNIT_CASE(ave_hevc_vui_colorimetry),
+	KUNIT_CASE(ave_6070_h264_vui_colorimetry),
 	KUNIT_CASE(ave_9003_speed),	    KUNIT_CASE(ave_cq_table),
 	KUNIT_CASE(ave_6070_images),
 	KUNIT_CASE(ave_6070_replies),	    KUNIT_CASE(ave_6070_frame_result),
@@ -3447,6 +3712,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t6031_rejects_and_guards),
 	KUNIT_CASE(ave_26b123_layout),
 	KUNIT_CASE(ave_26b123_process_dyn_rc),
+	KUNIT_CASE(ave_t6020_26b123_build),
 	KUNIT_CASE(ave_t8112_26b123_build),
 	KUNIT_CASE(ave_t8122_25g83_build),
 	KUNIT_CASE(ave_t8132_25g83_build),

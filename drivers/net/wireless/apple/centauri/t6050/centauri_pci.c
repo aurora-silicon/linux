@@ -20,7 +20,9 @@
 #include <linux/pm_runtime.h>
 #include <linux/reboot.h>
 #include <linux/sizes.h>
+#include <linux/sched/signal.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/sleep-ans.h>
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
 
@@ -67,6 +69,7 @@ static DEFINE_MUTEX(cen_recovery_lock);
 static DEFINE_MUTEX(cen_active_lock);
 static struct workqueue_struct *cen_rewake_wq;
 static bool cen_exiting;
+static struct task_struct *cen_managed_owner;
 static void centauri_t6050_rewake_worker(struct work_struct *work);
 static void centauri_t6050_fault_worker(struct work_struct *work);
 static int centauri_t6050_quiesce(struct centauri_t6050 *c);
@@ -1111,26 +1114,31 @@ out:
  * device exists below the bridge meanwhile, so nothing reads one while a link is down (a read
  * then latches pcie-apple's link_failed).
  */
-static void centauri_t6050_rewake_worker(struct work_struct *work)
+static int centauri_t6050_run_rewake(struct centauri_t6050_rewake *rw, int (*enter)(void))
 {
-	struct centauri_t6050_rewake *rw = container_of(work, struct centauri_t6050_rewake, work);
+	int result = -EBUSY;
 	struct pci_dev *bridge = rw->bridge, *fn;
+	struct apple_pcie_radio_managed *managed = NULL;
 	struct pci_bus *bus;
 	s64 down_ms = -1, up_ms = -1, wait_ms;
 	ktime_t begin, start, up_at;
-	unsigned int sleep_flags;
+	unsigned int sleep_flags = 0;
 	u16 lnksta = 0, first = 0;
 	bool force_recycle, reset_used, need_recycle, smc_locked = false, exiting;
 	int i, ret;
 
-	sleep_flags = lock_system_sleep();
+	if (enter)
+		lockdep_assert_held(&system_transition_mutex);
+	else
+		sleep_flags = lock_system_sleep();
 	mutex_lock(&cen_active_lock);
 	mutex_lock(&cen_recovery_lock);
 	exiting = cen_exiting;
 	mutex_unlock(&cen_recovery_lock);
 	if (exiting) {
 		mutex_unlock(&cen_active_lock);
-		unlock_system_sleep(sleep_flags);
+		if (!enter)
+			unlock_system_sleep(sleep_flags);
 		goto out;
 	}
 	/*
@@ -1144,6 +1152,7 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 	if (!bus)
 		goto unlock;
 	mutex_lock(&cen_recovery_lock);
+
 	force_recycle = rw->force_recycle;
 	reset_used = rw->host_reset_used;
 	mutex_unlock(&cen_recovery_lock);
@@ -1153,7 +1162,15 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 	 */
 	need_recycle = force_recycle || reset_used ||
 		       !apple_pcie_t6050_warm_reset_done(bridge);
-	if (need_recycle) {
+	if (enter) {
+		managed = apple_pcie_radio_managed_get(bridge);
+		if (!managed)
+			goto unlock;
+		result = apple_pcie_radio_managed_detach(managed);
+		if (result)
+			goto unlock;
+		result = -EBUSY;
+	} else if (need_recycle) {
 		smc_locked = apple_pcie_t6050_recycle_lock(bridge);
 		if (!smc_locked) {
 			pci_warn(bridge, "N1 recovery skipped: host cannot recycle port\n");
@@ -1161,6 +1178,8 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 		}
 	}
 	ret = centauri_t6050_rewake_teardown(rw);
+	if (ret && managed && apple_pcie_radio_managed_return(managed) != -ECANCELED)
+		result = -EREMOTEIO;
 	if (ret == -ECANCELED)
 		goto unlock;
 	if (ret) {
@@ -1186,7 +1205,41 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 	 * here, on a trained link, would take the link down for good: after a suspend that kept the
 	 * link the host takes the port down and up around the reset instead.
 	 */
-	if (!need_recycle) {
+	if (managed) {
+		ret = apple_pcie_radio_managed_cycle(managed);
+		if (ret == 1 && enter) {
+			int idle;
+
+			/* Keep the bridge PM pins and the system transition lock.
+			 * Device PM and enumeration need the driver locks released.
+			 */
+			WRITE_ONCE(cen_managed_owner, current);
+			pci_unlock_rescan_remove();
+			mutex_unlock(&cen_active_lock);
+			idle = enter();
+			mutex_lock(&cen_active_lock);
+			pci_lock_rescan_remove();
+			WRITE_ONCE(cen_managed_owner, NULL);
+			ret = apple_pcie_radio_managed_return(managed);
+			result = ret ?: idle;
+		}
+		/* A trained link alone says nothing about the quiesced firmware. */
+		if (!apple_pcie_radio_managed_put(managed)) {
+			managed = NULL;
+			result = -EREMOTEIO;
+			pci_err(bridge, "N1 reset unconfirmed, refusing rescan\n");
+			goto unlock;
+		}
+		managed = NULL;
+		if (ret) {
+			result = ret;
+			/* A refused transition can still leave a trained link.
+			 * Observe the full settle interval before rescanning.
+			 */
+			if (enter && ret != -ENOLINK && centauri_t6050_link_active(bridge))
+				ret = 0;
+		}
+	} else if (!need_recycle) {
 		pci_dbg(bridge, "N1 after the sleep: reset by the host before its port came up\n");
 		ret = 0;
 	} else {
@@ -1199,7 +1252,7 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 		smc_locked = false;
 	}
 	if (ret) {
-		if (ret != -ENOLINK && centauri_t6050_link_active(bridge)) {
+		if (!enter && ret != -ENOLINK && centauri_t6050_link_active(bridge)) {
 			pci_err(bridge, "N1 warm reset failed (%d); rescanning active link\n", ret);
 			pci_rescan_bus(bus);
 		} else {
@@ -1238,6 +1291,8 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 				pcie_capability_read_word(bridge, PCI_EXP_LNKSTA, &lnksta);
 				pci_err(bridge, "N1 after the warm reset: LNKSTA %#x then down at %lld ms, not back in 10 s (LNKSTA %#x)\n",
 					first, down_ms, lnksta);
+				if (enter)
+					result = -ENOLINK;
 				goto unlock;
 			}
 			usleep_range(5000, 6000);
@@ -1250,6 +1305,11 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 	if (wait_ms > 0)
 		msleep(wait_ms);
 	pcie_capability_read_word(bridge, PCI_EXP_LNKSTA, &lnksta);
+	if (enter) {
+		if (apple_sleep_defer_rescan(bridge, BIT(0) | BIT(2)))
+			result = -EREMOTEIO;
+		goto unlock;
+	}
 	pci_rescan_bus(bus);
 	fn = pci_get_slot(bus, PCI_DEVFN(rw->slot, 0));
 	if (fn)
@@ -1260,6 +1320,7 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 			lnksta);
 	pci_dev_put(fn);
 unlock:
+	apple_pcie_radio_managed_put(managed);
 	if (smc_locked)
 		apple_pcie_t6050_recycle_unlock(bridge);
 	mutex_lock(&cen_recovery_lock);
@@ -1268,16 +1329,18 @@ unlock:
 	pci_unlock_rescan_remove();
 	pm_runtime_put(&bridge->dev);
 	mutex_unlock(&cen_active_lock);
-	unlock_system_sleep(sleep_flags);
+	if (!enter)
+		unlock_system_sleep(sleep_flags);
 out:
 	mutex_lock(&cen_recovery_lock);
+
 	if (rw->rerun && !cen_exiting) {
 		rw->rerun = false;
 		rw->work_generation = rw->generation;
 		/* Requeue transfers this work reference to the next generation. */
 		queue_work(cen_rewake_wq, &rw->work);
 		mutex_unlock(&cen_recovery_lock);
-		return;
+		return result;
 	}
 	rw->teardown_active = false;
 	rw->force_recycle = false;
@@ -1295,6 +1358,70 @@ out:
 	}
 	mutex_unlock(&cen_recovery_lock);
 	kref_put(&rw->ref, centauri_t6050_owner_free);
+	return result;
+}
+
+static void centauri_t6050_rewake_worker(struct work_struct *work)
+{
+	struct centauri_t6050_rewake *rw = container_of(work, struct centauri_t6050_rewake, work);
+
+	centauri_t6050_run_rewake(rw, NULL);
+}
+
+static struct centauri_t6050_rewake *centauri_t6050_sleep_owner(void)
+{
+	struct centauri_t6050_rewake *rw;
+
+	lockdep_assert_held(&cen_recovery_lock);
+	if (cen_exiting || !list_is_singular(&cen_recovery_owners))
+		return ERR_PTR(-ENODEV);
+	rw = list_first_entry(&cen_recovery_owners, struct centauri_t6050_rewake, node);
+	if (!rw->control || rw->active || rw->error || !rw->beta || !rw->ops ||
+	    rw->beta_fault || rw->fault_gave_up || work_busy(&rw->fault_work.work) ||
+	    delayed_work_pending(&rw->fault_work) || work_busy(&rw->work))
+		return ERR_PTR(-EBUSY);
+
+	return rw;
+}
+
+static bool centauri_t6050_links_ready(void)
+{
+	struct centauri_t6050_rewake *rw;
+	struct pci_dev *bridge = NULL;
+	bool ready;
+
+	if (!pci_trylock_rescan_remove())
+		return false;
+	scoped_guard(mutex, &cen_recovery_lock) {
+		rw = centauri_t6050_sleep_owner();
+		if (!IS_ERR(rw))
+			bridge = pci_dev_get(rw->bridge);
+	}
+	ready = apple_pcie_radio_peers_ready(bridge);
+	pci_dev_put(bridge);
+	pci_unlock_rescan_remove();
+	return ready;
+}
+
+/* Keep the existing detached-link owner, PM references and recovery path.
+ * The suspend task holds the system transition lock. Do not hand the
+ * operation to a worker or carry device locks through its callback.
+ */
+static int centauri_t6050_suspend_links(int (*enter)(void))
+{
+	struct centauri_t6050_rewake *rw;
+
+	if (!apple_sleep_managed_owner() || !enter)
+		return -EPERM;
+	scoped_guard(mutex, &cen_recovery_lock) {
+		rw = centauri_t6050_sleep_owner();
+		if (IS_ERR(rw))
+			return PTR_ERR(rw);
+		rw->active = true;
+		rw->work_generation = rw->generation;
+		kref_get(&rw->ref);
+	}
+	return centauri_t6050_run_rewake(rw, enter);
 }
 
 static void centauri_t6050_queue_rewake(struct pci_dev *fn)
@@ -1620,15 +1747,19 @@ static void centauri_t6050_s2idle_wake(struct centauri_t6050 *c)
 
 /*
  * Every Alpha MSI ends a WoWLAN-armed s2idle, so the firmware must first know that the host
- * sleeps: for an awake host it also signals routine events and data.
+ * sleeps: for an awake host it also signals routine events and data. If it can't be told,
+ * sleep with the MSIs unarmed: that costs the wake, not the sleep.
  */
 static int centauri_t6050_s2idle_sleep(struct centauri_t6050 *c)
 {
 	int ret;
 
 	ret = centauri_t6050_wifi_suspend(c);
-	if (ret)
-		return ret;
+	if (ret) {
+		dev_warn(&c->pdev->dev, "Alpha host sleep failed (%d); s2idle without WoWLAN\n",
+			 ret);
+		return 0;
+	}
 	ret = centauri_t6050_alpha_set_irq_wake(c, true);
 	/* Set the wake flag before reading the rings: an earlier event raised no wake. */
 	smp_mb();
@@ -1656,7 +1787,8 @@ static int centauri_t6050_suspend(struct device *dev)
 				ret = centauri_t6050_s2idle_sleep(c);
 				if (ret)
 					return ret;
-				device_set_awake_path(dev);
+				if (c->alpha_irq_wake)
+					device_set_awake_path(dev);
 			}
 			ret = pci_save_state(pdev);
 			if (ret && c->alpha_irq_wake)
@@ -1962,6 +2094,14 @@ static int centauri_t6050_pm_notify(struct notifier_block *nb,
 
 	if (action != PM_SUSPEND_PREPARE)
 		return NOTIFY_DONE;
+	if (READ_ONCE(cen_managed_owner) && READ_ONCE(cen_managed_owner) != current)
+		return notifier_from_errno(-EBUSY);
+	if (apple_sleep_managed_owner()) {
+		int ret = apple_sleep_register_links(THIS_MODULE, centauri_t6050_suspend_links);
+
+		if (ret)
+			return notifier_from_errno(ret);
+	}
 	guard(mutex)(&cen_recovery_lock);
 	list_for_each_entry(rw, &cen_recovery_owners, node)
 		rw->host_reset_used = false;
@@ -2026,6 +2166,8 @@ static int __init centauri_t6050_init(void)
 		unregister_pm_notifier(&cen_pm_nb);
 		unregister_reboot_notifier(&cen_reboot_nb);
 		destroy_workqueue(cen_rewake_wq);
+	} else {
+		apple_sleep_set_links_ready(centauri_t6050_links_ready);
 	}
 	return ret;
 }
@@ -2035,6 +2177,7 @@ static void __exit centauri_t6050_exit(void)
 {
 	struct centauri_t6050_rewake *rw, *next;
 
+	apple_sleep_set_links_ready(NULL);
 	unregister_pm_notifier(&cen_pm_nb);
 	unregister_reboot_notifier(&cen_reboot_nb);
 	/* Drain before unregister: no worker can race callback data destruction. */

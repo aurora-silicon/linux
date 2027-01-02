@@ -304,7 +304,7 @@ impl Shared {
         self.notify_wedged();
     }
 
-    fn submit_locked(
+    pub(super) fn submit_locked(
         self: &Arc<Self>,
         firmware: &mut Firmware,
         job: Arc<Job>,
@@ -427,7 +427,13 @@ impl Shared {
         let mut done = Completions::new();
         let (accepted, scrubs) = {
             let mut state = self.state.lock();
-            let firmware = state.as_deref_mut().ok_or(ENODEV)?;
+            let Some(firmware) = state.as_deref_mut() else {
+                // The firmware starts after a hibernation: `hib_start` hands the job over.
+                return match &mut *self.hib_jobs.lock() {
+                    Some(waiting) => Ok(waiting.push((job, Ok(())), GFP_NOWAIT)?),
+                    None => Err(ENODEV),
+                };
+            };
             let res = self.submit_locked(firmware, job, &mut done);
             let allow_stage = firmware.recovery.failed().is_none()
                 && !firmware.engine.frozen
@@ -518,7 +524,7 @@ impl Shared {
     }
 
     /// Deliver userspace notification outside the device mutex and fence completion path.
-    fn notify_wedged(&self) {
+    pub(super) fn notify_wedged(&self) {
         if self.wedged.load(Ordering::Acquire) && !self.wedged_notified.swap(true, Ordering::AcqRel)
         {
             if let Err(error) = self.drm.report_wedged() {
@@ -1277,10 +1283,6 @@ impl Firmware {
     /// (`compute_interval()`). An aborted
     /// receipt omits only the writes firmware does not make for an aborted command,
     /// after the recovery grace period and its queue/pipe/stage passed proof.
-    pub(crate) fn retired(&mut self) -> Result<Retirement> {
-        self.retired_at(0)
-    }
-
     fn retired_at(&mut self, index: usize) -> Result<Retirement> {
         match self.retired_snapshot_at(index) {
             // A changing packed receipt is not an authenticated firmware failure.
@@ -1289,8 +1291,14 @@ impl Firmware {
         }
     }
 
-    /// Inspects the oldest compute flight per pipe and oldest render flight independently so any
-    /// pipe/class can retire as soon as its hardware receipt settles without waiting on another.
+    /// [`Self::retired_at`] for the oldest flight, for the host tests.
+    #[cfg(test)]
+    pub(crate) fn retired(&mut self) -> Result<Retirement> {
+        self.retired_at(0)
+    }
+
+    /// [`Self::retired_flight_classes`] over every pipe and class, for the host tests.
+    #[cfg(test)]
     pub(crate) fn retired_flight(&mut self) -> Result<Option<(usize, Retirement)>> {
         let (mut check_compute, mut check_render) = (
             [true; super::hw::sizes::COMPUTE_PIPES],
@@ -1299,8 +1307,10 @@ impl Firmware {
         self.retired_flight_classes(&mut check_compute, &mut check_render)
     }
 
-    /// Like [`Self::retired_flight`], skipping pipes/classes that are inactive or already known
-    /// pending in the current [`Self::retire_once`] pass and never polling a mixed flight twice.
+    /// Inspects the oldest compute flight per pipe and oldest render flight independently so any
+    /// pipe/class can retire as soon as its hardware receipt settles without waiting on another.
+    /// Skips pipes/classes that are inactive or already known pending in the current
+    /// [`Self::retire_once`] pass and never polls a mixed flight twice.
     fn retired_flight_classes(
         &mut self,
         check_compute: &mut [bool; super::hw::sizes::COMPUTE_PIPES],
@@ -1361,10 +1371,6 @@ impl Firmware {
             }
         }
         Ok(None)
-    }
-
-    fn retired_snapshot(&mut self) -> Result<Retirement> {
-        self.retired_snapshot_at(0)
     }
 
     fn retired_snapshot_at(&mut self, index: usize) -> Result<Retirement> {

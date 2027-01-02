@@ -27,10 +27,6 @@ static int spihid_apple_of_power_on(struct spihid_apple_ops *ops)
 	int err;
 
 	/* Reset the controller before turning it on. */
-	err = gpiod_direction_output(sh_of->enable_gpio, 1);
-	if (err)
-		return err;
-	msleep(5);
 	err = gpiod_direction_output(sh_of->enable_gpio, 0);
 	if (err)
 		return err;

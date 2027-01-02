@@ -15,7 +15,7 @@
 #include "t6050-sleep.dtsi"
 
 &sleep {
-	compatible = "apple,t6050-j716c-sleep", "apple,t6050-sleep";
+	compatible = "apple,t6050-max-sleep", "apple,t6050-j716c-sleep", "apple,t6050-sleep";
 	status = "disabled";
 	/* The encoders' system domains: lowered at the entry when left on with no user */
 	apple,entry-off-domains = <&ps_venc0_sys>, <&ps_venc1_sys>;

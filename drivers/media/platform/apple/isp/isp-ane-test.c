@@ -169,8 +169,28 @@ static void isp_test_ane_surface_put_underflow_guard(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&surfs[1]->refcount), 1);
 }
 
+/* Only an unanswered endpoint command keeps later boots from asking again. */
+static void isp_test_ane_set_unanswered(struct kunit *test)
+{
+	struct apple_isp *isp;
+
+	isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->dev = kunit_device_register(test, "apple-isp-ane-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
+
+	isp_ane_set_failed(isp, -EIO);
+	KUNIT_EXPECT_FALSE(test, isp->ane_failed);
+	isp_ane_set_failed(isp, -ESHUTDOWN);
+	KUNIT_EXPECT_FALSE(test, isp->ane_failed);
+
+	isp_ane_set_failed(isp, -ETIME);
+	KUNIT_EXPECT_TRUE(test, isp->ane_failed);
+}
+
 static struct kunit_case isp_ane_test_cases[] = {
 	KUNIT_CASE(isp_test_ane_fallback),
+	KUNIT_CASE(isp_test_ane_set_unanswered),
 	KUNIT_CASE(isp_test_ane_surface_by_id),
 	KUNIT_CASE(isp_test_ane_surface_released),
 	KUNIT_CASE(isp_test_ane_surface_unassigned_id_zero),

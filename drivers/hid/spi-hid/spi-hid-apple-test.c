@@ -3,6 +3,10 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/kthread.h>
+#include <linux/ktime.h>
+#include <linux/sched/task.h>
 
 static const u8 spihid_test_dimensions[] = {
 	0xd9, 0x10, 0x27, 0, 0, 0x70, 0x17, 0, 0,
@@ -1524,6 +1528,279 @@ static void spihid_test_aux_hid_suspend_resume(struct kunit *test)
 }
 #endif
 
+struct spihid_pub_ctx {
+	struct spihid_apple *spihid;
+	struct task_struct *worker;
+	struct completion start;
+	struct completion done;
+	u8 payload[128];
+	size_t payload_len;
+	u8 mode;
+	bool stop;
+};
+
+static int spihid_pub_writer_fn(void *data)
+{
+	struct spihid_pub_ctx *p = data;
+	struct spihid_apple *spihid = p->spihid;
+
+	for (;;) {
+		wait_for_completion(&p->start);
+		if (READ_ONCE(p->stop))
+			break;
+		if (p->mode == 0) {
+			spihid_process_device_info(spihid, SPIHID_DEVICE_ID_INFO,
+						   p->payload, p->payload_len);
+		} else if (p->mode == 1) {
+			spihid_process_iface_info(spihid, SPIHID_DEVICE_ID_TP,
+						  p->payload, p->payload_len);
+		} else {
+			spihid_test_send_pkt(spihid, SPIHID_READ_PACKET,
+					     SPIHID_DEVICE_ID_MNGT, 0, 0,
+					     spi_hid_apple_booted,
+					     sizeof(spi_hid_apple_booted));
+		}
+		complete(&p->done);
+	}
+	return 0;
+}
+
+static void spihid_pub_cleanup(void *data)
+{
+	struct spihid_pub_ctx *p = data;
+
+	if (p->worker) {
+		WRITE_ONCE(p->stop, true);
+		complete(&p->start);
+		kthread_stop_put(p->worker);
+		p->worker = NULL;
+	}
+}
+
+static void spihid_pub_start_worker(struct kunit *test,
+				    struct spihid_pub_ctx *p, const char *name)
+{
+	struct task_struct *task;
+
+	task = kthread_create(spihid_pub_writer_fn, p, "%s", name);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	get_task_struct(task);
+	p->worker = task;
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, spihid_pub_cleanup, p));
+	wake_up_process(task);
+}
+
+/*
+ * spihid_process_device_info() must reject zero vendor_id without mutating
+ * fields, and publish vendor_id with release semantics only after all
+ * dependent device metadata and strings are written.
+ */
+static void spihid_test_device_info_publish_order(struct kunit *test)
+{
+	static const char vendor[] = "Apple Inc.";
+	static const char product[] = "Apple Internal Keyboard / Trackpad";
+	static const char serial[] = "FM7123456789ABC";
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spihid_pub_ctx *p;
+	struct spihid_device_info *info;
+	u16 off = sizeof(*info);
+	size_t vlen = strlen(vendor);
+	size_t plen = strlen(product);
+	size_t slen = strlen(serial);
+	unsigned int i;
+
+	p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	p->spihid = spihid;
+	p->mode = 0;
+	init_completion(&p->start);
+	init_completion(&p->done);
+
+	info = (struct spihid_device_info *)p->payload;
+	info->num_devices = cpu_to_le16(4);
+	info->vendor_id = cpu_to_le16(0);
+	info->product_id = cpu_to_le16(0x0281);
+	info->version_number = cpu_to_le16(0x0100);
+	info->vendor_str[0] = cpu_to_le16(off);
+	info->vendor_str[1] = cpu_to_le16(vlen);
+	memcpy(p->payload + off, vendor, vlen);
+	off += vlen;
+	info->product_str[0] = cpu_to_le16(off);
+	info->product_str[1] = cpu_to_le16(plen);
+	memcpy(p->payload + off, product, plen);
+	off += plen;
+	info->serial_str[0] = cpu_to_le16(off);
+	info->serial_str[1] = cpu_to_le16(slen);
+	memcpy(p->payload + off, serial, slen);
+	off += slen;
+	p->payload_len = off;
+
+	/* Zero vendor_id is rejected before touching any device fields. */
+	KUNIT_EXPECT_FALSE(test, spihid_process_device_info(spihid,
+							    SPIHID_DEVICE_ID_INFO,
+							    p->payload, off));
+	KUNIT_EXPECT_EQ(test, spihid->num_devices, 0U);
+	KUNIT_EXPECT_EQ(test, spihid_vendor_id(spihid), 0U);
+	KUNIT_EXPECT_EQ(test, spihid->product_id, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->vendor[0], 0);
+
+	info->vendor_id = cpu_to_le16(0x05ac);
+	spihid_pub_start_worker(test, p, "spihid-devinfo-pub");
+
+	for (i = 0; i < 32; i++) {
+		ktime_t deadline;
+
+		spihid->num_devices = 0;
+		spihid->product_id = 0;
+		spihid->version_number = 0;
+		memset(spihid->vendor, 0, sizeof(spihid->vendor));
+		memset(spihid->product, 0, sizeof(spihid->product));
+		memset(spihid->serial, 0, sizeof(spihid->serial));
+		WRITE_ONCE(spihid->vendor_id, 0);
+
+		complete(&p->start);
+		deadline = ktime_add_ms(ktime_get(), 1000);
+		while (!spihid_vendor_id(spihid) &&
+		       ktime_before(ktime_get(), deadline))
+			cond_resched();
+
+		KUNIT_ASSERT_EQ(test, spihid_vendor_id(spihid), 0x05acU);
+		KUNIT_EXPECT_EQ(test, spihid->num_devices, 4U);
+		KUNIT_EXPECT_EQ(test, spihid->product_id, 0x0281U);
+		KUNIT_EXPECT_EQ(test, spihid->version_number, 0x0100U);
+		KUNIT_EXPECT_STREQ(test, (const char *)spihid->vendor, vendor);
+		KUNIT_EXPECT_STREQ(test, (const char *)spihid->product, product);
+		KUNIT_EXPECT_STREQ(test, (const char *)spihid->serial, serial);
+
+		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&p->done,
+								  msecs_to_jiffies(1000)),
+				0UL);
+	}
+}
+
+/*
+ * spihid_process_iface_info() must reject zero max_input_report_len without
+ * mutating fields, and publish max_input_report_len with release semantics
+ * after all dependent interface fields are written.
+ */
+static void spihid_test_iface_info_publish_order(struct kunit *test)
+{
+	static const char name[] = "Trackpad / Boot";
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spihid_interface *iface = &spihid->tp;
+	struct spihid_pub_ctx *p;
+	struct spihid_iface_info *info;
+	size_t nlen = strlen(name);
+	u16 off = sizeof(*info);
+	unsigned int i;
+
+	p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	p->spihid = spihid;
+	p->mode = 1;
+	init_completion(&p->start);
+	init_completion(&p->done);
+
+	info = (struct spihid_iface_info *)p->payload;
+	info->interface_num = SPIHID_DEVICE_ID_TP;
+	info->country_code = 0x21;
+	info->max_input_report_len = cpu_to_le16(0);
+	info->max_output_report_len = cpu_to_le16(64);
+	info->max_control_report_len = cpu_to_le16(512);
+	info->name_offset = cpu_to_le16(off);
+	info->name_length = cpu_to_le16(nlen);
+	memcpy(p->payload + off, name, nlen);
+	p->payload_len = off + nlen;
+
+	KUNIT_EXPECT_FALSE(test, spihid_process_iface_info(spihid,
+							   SPIHID_DEVICE_ID_TP,
+							   p->payload,
+							   p->payload_len));
+	KUNIT_EXPECT_EQ(test, spihid_iface_max_input_len(iface), 0U);
+	KUNIT_EXPECT_EQ(test, iface->max_output_report_len, 0U);
+	KUNIT_EXPECT_EQ(test, iface->country, 0U);
+	KUNIT_EXPECT_EQ(test, iface->name[0], 0);
+
+	info->max_input_report_len = cpu_to_le16(1024);
+	spihid_pub_start_worker(test, p, "spihid-iface-pub");
+
+	for (i = 0; i < 32; i++) {
+		ktime_t deadline;
+
+		iface->max_output_report_len = 0;
+		iface->max_control_report_len = 0;
+		iface->country = 0;
+		memset(iface->name, 0, sizeof(iface->name));
+		WRITE_ONCE(iface->max_input_report_len, 0);
+
+		complete(&p->start);
+		deadline = ktime_add_ms(ktime_get(), 1000);
+		while (!spihid_iface_max_input_len(iface) &&
+		       ktime_before(ktime_get(), deadline))
+			cond_resched();
+
+		KUNIT_ASSERT_EQ(test, spihid_iface_max_input_len(iface), 1024U);
+		KUNIT_EXPECT_EQ(test, iface->max_output_report_len, 64U);
+		KUNIT_EXPECT_EQ(test, iface->max_control_report_len, 512U);
+		KUNIT_EXPECT_EQ(test, iface->country, 0x21U);
+		KUNIT_EXPECT_STREQ(test, (const char *)iface->name, name);
+
+		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&p->done,
+								  msecs_to_jiffies(1000)),
+				0UL);
+	}
+}
+
+/*
+ * status_booted must be published with release semantics after resetting any
+ * partial report state and observed via acquire semantics by waitqueues.
+ */
+static void spihid_test_status_booted_release_acquire(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spihid_pub_ctx *p;
+	unsigned int i;
+
+	p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	p->spihid = spihid;
+	p->mode = 2;
+	init_completion(&p->start);
+	init_completion(&p->done);
+
+	spihid_pub_start_worker(test, p, "spihid-boot-pub");
+
+	for (i = 0; i < 32; i++) {
+		ktime_t deadline;
+
+		spihid->report.offset = 64;
+		spihid->report.length = 128;
+		spihid->report.device = SPIHID_DEVICE_ID_TP;
+		spihid->report.flags = SPIHID_WRITE_PACKET;
+		WRITE_ONCE(spihid->status_booted, false);
+
+		complete(&p->start);
+		deadline = ktime_add_ms(ktime_get(), 1000);
+		while (!spihid_status_booted(spihid) &&
+		       ktime_before(ktime_get(), deadline))
+			cond_resched();
+
+		KUNIT_ASSERT_TRUE(test, spihid_status_booted(spihid));
+		KUNIT_EXPECT_EQ(test, spihid->report.offset, 0U);
+		KUNIT_EXPECT_EQ(test, spihid->report.length, 0U);
+		KUNIT_EXPECT_EQ(test, spihid->report.device, 0U);
+		KUNIT_EXPECT_EQ(test, spihid->report.flags, 0U);
+
+		KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&p->done,
+								  msecs_to_jiffies(1000)),
+				0UL);
+	}
+}
+
 static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_bad_status),
 	KUNIT_CASE(spihid_test_later_get_bad_status),
@@ -1559,6 +1836,9 @@ static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_oversized_clears_partial_report),
 	KUNIT_CASE(spihid_test_new_report_replaces_incomplete),
 	KUNIT_CASE(spihid_test_boot_packet_resets_partial_report),
+	KUNIT_CASE(spihid_test_device_info_publish_order),
+	KUNIT_CASE(spihid_test_iface_info_publish_order),
+	KUNIT_CASE(spihid_test_status_booted_release_acquire),
 #ifdef CONFIG_PM_SLEEP
 	KUNIT_CASE(spihid_test_poweroff_resets_partial_report),
 	KUNIT_CASE(spihid_test_aux_hid_suspend_resume),

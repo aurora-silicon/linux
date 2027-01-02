@@ -5,7 +5,7 @@
 Builds the production owner_kcalloc(), mm_subpage_bind_rmap(),
 mm_subpage_prepare_anon_rmap(), mm_subpage_move_prepare() from
 mm/user-subpage.c and __mm_subpage_add_anon_rmap()/mm_subpage_add_anon_rmap()
-from mm/rmap.c and checks that:
+from mm/user-subpage-rmap.c and checks that:
 
 - mm_subpage_prepare_anon_rmap() (called before taking any PTL) passes
   blocking GFP_KERNEL | __GFP_ACCOUNT so memcg at memory.max runs reclaim
@@ -53,7 +53,7 @@ args = parser.parse_args()
 
 root = Path(__file__).resolve().parents[2]
 subpage_c = (root / 'mm/user-subpage.c').read_text()
-rmap_c = (root / 'mm/rmap.c').read_text()
+rmap_c = (root / 'mm/user-subpage-rmap.c').read_text()
 
 
 def extract_function(source, marker):
@@ -70,6 +70,7 @@ fns_subpage = '\n\n'.join([
     extract_function(subpage_c, 'static struct mm_subpage_rmap slot_rmap('),
     extract_function(subpage_c, 'static bool rmap_matches('),
     extract_function(subpage_c, 'static void *owner_kcalloc('),
+    extract_function(subpage_c, 'static bool try_put_anon_vma_nonfinal('),
     'struct subpage_retired_root {\n\tstruct work_struct work;\n\tstruct anon_vma *root;\n};',
     extract_function(subpage_c, 'static void subpage_put_retired_root('),
     extract_function(subpage_c, 'int mm_subpage_bind_rmap('),
@@ -129,6 +130,13 @@ typedef uint32_t gfp_t;
 typedef struct { int v; } atomic_t;
 static inline int atomic_read(const atomic_t *a) { return a->v; }
 static inline void atomic_inc(atomic_t *a) { a->v++; }
+static inline bool atomic_add_unless(atomic_t *a, int add, int unless)
+{
+	if (a->v == unless)
+		return false;
+	a->v += add;
+	return true;
+}
 
 typedef struct { int locked; } spinlock_t;
 #define spin_lock_irqsave(l, f) do { (void)(f); assert(!(l)->locked); (l)->locked = 1; } while (0)
@@ -197,10 +205,10 @@ static void kfree(void *p) { free(p); }
 
 struct anon_vma {
 	struct anon_vma *root;
-	int refs;
+	atomic_t refcount;
 };
-static void get_anon_vma(struct anon_vma *av) { av->refs++; }
-static void put_anon_vma(struct anon_vma *av) { assert(av->refs > 0); av->refs--; }
+static void get_anon_vma(struct anon_vma *av) { av->refcount.v++; }
+static void put_anon_vma(struct anon_vma *av) { assert(av->refcount.v > 0); av->refcount.v--; }
 
 struct page { int dummy; };
 struct folio {
@@ -336,17 +344,17 @@ static void mm_subpage_hold_anon_root(struct mm_subpage *s, struct anon_vma *r, 
 	s->owner->anon_root = r;
 	s->owner->droppable = d;
 }
-static void __folio_set_anon(struct folio *f, struct vm_area_struct *vma,
-			     unsigned long addr, bool excl)
+static void rmap_set_anon(struct folio *f, struct vm_area_struct *vma,
+			  unsigned long addr, bool excl)
 {
 	(void)excl;
 	f->anon = true;
 	f->index = vma_page_offset_at(vma, addr).index;
 }
-static void __folio_add_rmap(struct folio *f, struct page *p, int nr,
-			     struct vm_area_struct *vma, int level)
+static void rmap_add_subpage_pte(struct folio *f, struct page *p,
+				 struct vm_area_struct *vma)
 {
-	(void)p; (void)nr; (void)vma; (void)level;
+	(void)p; (void)vma;
 	f->mapped = true;
 }
 static void mlock_vma_folio(struct folio *f, struct vm_area_struct *vma)
@@ -390,8 +398,8 @@ int main(void)
 	struct folio folio;
 	struct mm_subpage_owner owner;
 	struct mm_struct mm = { .page_shift = SUBPAGE_SHIFT };
-	struct anon_vma root_a = { .root = &root_a, .refs = 1 };
-	struct anon_vma root_b = { .root = &root_b, .refs = 1 };
+	struct anon_vma root_a = { .root = &root_a, .refcount = { 1 } };
+	struct anon_vma root_b = { .root = &root_b, .refcount = { 1 } };
 	struct vm_area_struct vma_a = {
 		.vm_mm = &mm, .anon_vma = &root_a,
 		.vm_start = 0x100000, .vm_end = 0x200000,
@@ -415,17 +423,32 @@ int main(void)
 	assert(owner.rmap != NULL);
 	assert(owner.slots[1].rmap_bound);
 
-	/* 2. Replacing a prior map->root in mm_subpage_prepare_anon_rmap() also
-	 * allocates retired work with blocking GFP_KERNEL. */
+	/* 2a. Replacing a non-final map->root in mm_subpage_prepare_anon_rmap()
+	 * drops the reference inline without allocating retired work. */
 	owner.slots[1].rmap_bound = false;
 	memcg_oom_calls = 0;
 	kcalloc_calls = 0;
 	last_kcalloc_gfp = 0;
 	assert(mm_subpage_prepare_anon_rmap(&owner.slots[1], &vma_b, 0x301000) == 0);
+	assert(kcalloc_calls == 0);
+	assert(queued_works == 0);
+	assert(atomic_read(&root_a.refcount) == 1);
+
+	/* 2b. Replacing a final map->root (refcount == 1) allocates retired
+	 * work with blocking GFP_KERNEL and defers the final put_anon_vma(). */
+	put_anon_vma(&root_b);
+	assert(atomic_read(&root_b.refcount) == 1);
+	owner.slots[1].rmap_bound = false;
+	memcg_oom_calls = 0;
+	kcalloc_calls = 0;
+	last_kcalloc_gfp = 0;
+	assert(mm_subpage_prepare_anon_rmap(&owner.slots[1], &vma_a, 0x101000) == 0);
 	assert(kcalloc_calls == 1);
 	assert((last_kcalloc_gfp & __GFP_DIRECT_RECLAIM) != 0);
 	assert(memcg_oom_calls == 1);
 	assert(queued_works == 1);
+	assert(atomic_read(&root_b.refcount) == 0);
+	root_b.refcount.v = 1;
 	free_owner_rmap(&owner);
 
 	/* 3. mm_subpage_add_anon_rmap() runs under PTL: must stay GFP_NOWAIT. */

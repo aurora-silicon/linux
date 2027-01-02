@@ -222,6 +222,7 @@ def main():
              'msgbuf.c': ['brcmf_msgbuf_query_dcmd_len', 'brcmf_msgbuf_query_dcmd'],
              'bcdc.c': ['brcmf_proto_bcdc_cmplt', 'brcmf_proto_bcdc_query_dcmd_len', 'brcmf_proto_bcdc_query_dcmd'],
              'fwil.c': ['brcmf_fil_cmd_data', 'brcmf_create_iovar',
+                        'brcmf_fil_iovar_data_get_fwerr',
                         'brcmf_fil_iovar_data_get', 'brcmf_fil_iovar_data_get_len'],
              'cfg80211.c': ['brcmf_clear_assoc_ies', 'brcmf_get_assoc_ies']}
     bodies = {}

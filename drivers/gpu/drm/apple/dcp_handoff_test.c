@@ -477,7 +477,147 @@ static void dcp_handoff_headless_typec_and_panel_retire(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
 }
 
+static bool dcp_handoff_up_in_release;
+static unsigned int dcp_handoff_releases;
+
+static int dcp_handoff_release_stub(struct apple_dcp *dcp)
+{
+	dcp_handoff_up_in_release = READ_ONCE(dcp->adopted_dptx_up);
+	dcp_handoff_releases++;
+	return 0;
+}
+
+/*
+ * The loader's display counts as up through its whole release, so that nothing
+ * is sent to its services meanwhile, and no longer once a display is connected.
+ */
+static void dcp_handoff_adopted_up_until_released(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_epic_service *svc = kunit_kzalloc(test, sizeof(*svc), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, svc);
+	svc->enabled = true;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->dptxport[0].enabled = true;
+	dcp->dptxport[0].service = svc;
+	dcp->adopted_dptx_up = true;
+	dcp->adopted_dptx_release_pending = true;
+	dcp_handoff_up_in_release = false;
+	dcp_handoff_releases = 0;
+	kunit_activate_static_stub(test, dcp_release_adopted_dptx, dcp_handoff_release_stub);
+
+	KUNIT_EXPECT_EQ(test, dcp_enable_dp2hdmi_hpd(dcp), 0);
+	KUNIT_EXPECT_EQ(test, dcp_handoff_releases, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp_handoff_up_in_release);
+	KUNIT_EXPECT_FALSE(test, dcp->adopted_dptx_up);
+
+	/* A port whose service is gone is not released, and holds nothing back. */
+	dcp->adopted_dptx_up = true;
+	dcp->adopted_dptx_release_pending = true;
+	dcp->dptxport[0].enabled = false;
+	KUNIT_EXPECT_EQ(test, dcp_enable_dp2hdmi_hpd(dcp), 0);
+	KUNIT_EXPECT_EQ(test, dcp_handoff_releases, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->adopted_dptx_up);
+}
+
+/* What a loader states about a T8152 processor, for dcp_rtkit_left_running(). */
+struct dcp_handoff_statement {
+	const char *name;
+	bool main_dcp;
+	bool node_running;	/* apple,rtkit-running in its node */
+	bool no_chosen;
+	int chosen_running;	/* apple,dcp-rtkit-running, -1: absent */
+	u32 width, height;	/* the boot framebuffer, 0: none */
+	const char *status;	/* and its status, NULL: absent */
+	bool running;		/* the answer */
+};
+
+static bool dcp_handoff_left_running(const struct dcp_handoff_statement *st)
+{
+	static const char main_dcp[] = "apple,t8152-dcp\0apple,dcp";
+	static const char dcpext[] = "apple,t8152-dcpext\0apple,dcpext";
+	__be32 state = cpu_to_be32(st->chosen_running);
+	__be32 width = cpu_to_be32(st->width), height = cpu_to_be32(st->height);
+	struct property running = { .name = "apple,rtkit-running" };
+	struct property compatible = {
+		.name = "compatible",
+		.length = st->main_dcp ? sizeof(main_dcp) : sizeof(dcpext),
+		.value = (void *)(st->main_dcp ? main_dcp : dcpext),
+		.next = st->node_running ? &running : NULL,
+	};
+	struct device_node node = {
+		.name = "dcp", .full_name = "dcp", .properties = &compatible,
+	};
+	struct property fb_props[] = {
+		{ .name = "compatible", .length = sizeof("simple-framebuffer"),
+		  .value = "simple-framebuffer", .next = &fb_props[1] },
+		{ .name = "width", .length = sizeof(width), .value = &width,
+		  .next = &fb_props[2] },
+		{ .name = "height", .length = sizeof(height), .value = &height,
+		  .next = st->status ? &fb_props[3] : NULL },
+		{ .name = "status", .length = st->status ? strlen(st->status) + 1 : 0,
+		  .value = (void *)st->status },
+	};
+	struct device_node fb = {
+		.name = "framebuffer", .full_name = "framebuffer", .properties = fb_props,
+	};
+	struct property chosen_state = {
+		.name = "apple,dcp-rtkit-running", .length = sizeof(state), .value = &state,
+	};
+	struct device_node chosen = {
+		.name = "chosen", .full_name = "chosen",
+		.properties = st->chosen_running >= 0 ? &chosen_state : NULL,
+		.child = st->width ? &fb : NULL,
+	};
+
+	of_node_init(&node);
+	of_node_init(&fb);
+	of_node_init(&chosen);
+	return dcp_rtkit_left_running(&node, st->no_chosen ? NULL : &chosen);
+}
+
+static void dcp_handoff_rtkit_left_running(struct kunit *test)
+{
+	static const struct dcp_handoff_statement rows[] = {
+		/* The main processor, by the loader's word. */
+		{ .name = "main lit", .main_dcp = true, .chosen_running = 1,
+		  .width = 3840, .height = 2160, .running = true },
+		{ .name = "main never started", .main_dcp = true, .chosen_running = 0,
+		  .width = 640, .height = 1136 },
+		{ .name = "main asleep, another lit", .main_dcp = true, .chosen_running = 0,
+		  .width = 3840, .height = 2160 },
+		/* An older loader says nothing: asleep, unless an earlier stage lit a display. */
+		{ .name = "main, nothing lit", .main_dcp = true, .chosen_running = -1,
+		  .width = 640, .height = 1136 },
+		{ .name = "main, no framebuffer", .main_dcp = true, .chosen_running = -1 },
+		{ .name = "main, no /chosen", .main_dcp = true, .no_chosen = true },
+		{ .name = "main, framebuffer off", .main_dcp = true, .chosen_running = -1,
+		  .width = 3840, .height = 2160, .status = "disabled" },
+		{ .name = "main lit earlier", .main_dcp = true, .chosen_running = -1,
+		  .width = 3840, .height = 2160, .running = true },
+		{ .name = "main lit earlier at 640x480", .main_dcp = true, .chosen_running = -1,
+		  .width = 640, .height = 480, .status = "okay", .running = true },
+		/* An external one, by its own node alone. */
+		{ .name = "external lit", .node_running = true, .chosen_running = -1,
+		  .width = 3840, .height = 2160, .running = true },
+		{ .name = "external, nothing lit", .chosen_running = -1,
+		  .width = 640, .height = 1136 },
+		{ .name = "external, main lit", .chosen_running = 1,
+		  .width = 3840, .height = 2160 },
+		{ .name = "external, main lit earlier", .chosen_running = -1,
+		  .width = 3840, .height = 2160 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(rows); i++)
+		KUNIT_EXPECT_EQ_MSG(test, dcp_handoff_left_running(&rows[i]), rows[i].running,
+				    "%s", rows[i].name);
+}
+
 static struct kunit_case dcp_handoff_cases[] = {
+	KUNIT_CASE(dcp_handoff_rtkit_left_running),
 	KUNIT_CASE(dcp_handoff_external_idle),
 	KUNIT_CASE(dcp_handoff_boot_notch),
 	KUNIT_CASE(dcp_handoff_boot_notch_names),
@@ -485,6 +625,7 @@ static struct kunit_case dcp_handoff_cases[] = {
 	KUNIT_CASE(dcp_handoff_adopted_release_order),
 	KUNIT_CASE(dcp_handoff_headless_fixed_hdmi_retire),
 	KUNIT_CASE(dcp_handoff_headless_typec_and_panel_retire),
+	KUNIT_CASE(dcp_handoff_adopted_up_until_released),
 	{}
 };
 

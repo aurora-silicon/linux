@@ -58,7 +58,6 @@
 #include "cred.c"
 #include "device.c"
 #include "dma.c"
-#include "dma-fence.c"
 #ifdef CONFIG_DMA_SHARED_BUFFER
 #include "dma_fence.c"
 #include "dma-resv.c"
@@ -76,6 +75,7 @@
 #include "io.c"
 #include "irq.c"
 #include "jump_label.c"
+#include "kthread.c"
 #include "kunit.c"
 #include "list.c"
 #include "maple_tree.c"

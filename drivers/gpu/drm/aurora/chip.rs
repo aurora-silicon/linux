@@ -45,11 +45,20 @@ pub(crate) const MAX_OPPS: usize = 32;
 /// `MAX_VM_COMPUTE_PIPES` (g16/hw.rs); a chip may allow fewer (`ChipSpec::vm_compute_pipes`).
 pub(crate) const CLASSIC_VM_COMPUTE_PIPES: usize = 2;
 
-const VM_START_DEFAULT: u64 = 0x0000_0000_0000_4000;
-const VM_END_42BIT: u64 = 0x0000_02ff_fff8_0000;
+pub(crate) const VM_START_DEFAULT: u64 = 0x0000_0000_0000_4000;
+pub(crate) const VM_END_42BIT: u64 = 0x0000_02ff_fff8_0000;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) const VM_END_39BIT: u64 = 0x0000_006f_ffff_8000;
+#[cfg(not(CONFIG_KUNIT = "y"))]
 const VM_END_39BIT: u64 = 0x0000_006f_ffff_8000;
 const VM_KERNEL_MIN_DEFAULT: u64 = 0x0000_0002_0000_0000;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) const TTB1_BASE_42BIT: u64 = 0xffff_fc00_0000_0000;
+#[cfg(not(CONFIG_KUNIT = "y"))]
 const TTB1_BASE_42BIT: u64 = 0xffff_fc00_0000_0000;
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) const TTB1_BASE_39BIT: u64 = 0xffff_ff80_0000_0000;
+#[cfg(not(CONFIG_KUNIT = "y"))]
 const TTB1_BASE_39BIT: u64 = 0xffff_ff80_0000_0000;
 const HOST_VA_42BIT: u64 = 0xffff_fc20_0000_0000;
 const HOST_VA_39BIT: u64 = 0xffff_ffa0_0000_0000;
@@ -113,7 +122,7 @@ pub(crate) const CHIP_F_ADT_OPPS: u32 = 1 << 26;
 pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
 /// Allow depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
 pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
-/// Renders participate in cross-queue firmware waits (`T6041` and M5).
+/// Renders participate in cross-queue firmware waits (`T6040`, `T6041`, and M5).
 pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
 /// Power GPU blocks via PMGR2 PSD MMIO services (`psd-sgx`, `psd-gfx1-asc`, `psd-gfx-asc`).
 pub(crate) const CHIP_F_PSD_POWER: u32 = 1 << 30;
@@ -191,7 +200,8 @@ impl SleepSram {
 pub(crate) enum SleepStop {
     /// Stop firmware atomically at sleep commit (G16G / G17P).
     Commit,
-    /// Stop firmware during `.prepare()` before display sleep (G15S / T6030).
+    /// Stop firmware during `.prepare()` before display sleep (G15S / T6030). A sleep refused
+    /// after that leaves the firmware stopped: only a real wake restarts it.
     Prepare,
 }
 
@@ -258,6 +268,15 @@ pub(crate) struct ClassicHandoff {
     pub(crate) seg_flags: [u32; 3],
 }
 
+/// Classic GPU temperature telemetry configuration.  The masks are per-die sensor
+/// bitmaps validated against the single-die 64-entry Classic sensor table with
+/// `v27_2_abi::sensor_masks_valid()` before they are programmed.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ClassicGpuTelemetry {
+    /// Metrology-chain sensor inventory masks per die (legacy 0x3b58).
+    pub(crate) inventory: [u64; 2],
+}
+
 /// Data-driven Classic 27.2 (`26B123`) InitData and command-stream layout parameters.
 /// Every per-part difference (root version word, cluster voltage lanes, CS/AFR tables,
 /// GLOBALS/POWER_PERFORMANCE sensor-table growth, and compute/FS scaling words) lives here.
@@ -295,6 +314,9 @@ pub(crate) struct ClassicLayout {
     pub(crate) power_temp_shift: usize,
     /// Page-aligned allocation size for POWER_PERFORMANCE (`hwdata_b`).
     pub(crate) power_alloc_bytes: usize,
+    /// GPU temperature telemetry configuration, if this Classic layout programs one.
+    /// Other Classic parts keep `None` and their existing firmware defaults.
+    pub(crate) gpu_telemetry: Option<&'static ClassicGpuTelemetry>,
     /// Skip the `0x279e` ceiling slot that lies inside G15C's wider sensor tables.
     pub(crate) power_skip_tail_ceiling: bool,
     /// Require machine ADT power-sampling parameters (`gpu-pwr-sample-period-aic-clks` and
@@ -333,6 +355,14 @@ const G16_HANDOFF: ClassicHandoff = ClassicHandoff {
     seg_flags: [0x1, 0x10, 0x0],
 };
 
+/// T8132 G16G 27.2 GPU temperature telemetry: metrology-chain inventory mask 0x6b79
+/// (bits 0, 3, 4, 5, 6, 8, 9, 11, 13, 14, matching the macOS `mtr-polynom-fuse-agx`
+/// sensor indices).  T8132 is single-die, so the die-1 mask is zero.  The fast-die sensor
+/// selection masks and the fast-die limiter stay at their firmware defaults.
+static CLASSIC_G16G_GPU_TELEMETRY: ClassicGpuTelemetry = ClassicGpuTelemetry {
+    inventory: [0x0000_6b79, 0],
+};
+
 pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G16G_27_2,
     // Aura's M4 loader publishes the segment layout without apple,firmware-compat.
@@ -353,6 +383,7 @@ pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
     power_ctrl_shift: 0,
     power_temp_shift: 0,
     power_alloc_bytes: 0x8000,
+    gpu_telemetry: Some(&CLASSIC_G16G_GPU_TELEMETRY),
     power_skip_tail_ceiling: false,
     require_power_sampling: false,
     max_mesh_workgroups: 1024,
@@ -394,6 +425,7 @@ pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
     power_ctrl_shift: 0,
     power_temp_shift: 0,
     power_alloc_bytes: 0x8000,
+    gpu_telemetry: None,
     power_skip_tail_ceiling: false,
     require_power_sampling: false,
     max_mesh_workgroups: 128,
@@ -426,6 +458,7 @@ pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
     power_ctrl_shift: 0,
     power_temp_shift: 0,
     power_alloc_bytes: 0x8000,
+    gpu_telemetry: None,
     power_skip_tail_ceiling: false,
     require_power_sampling: false,
     max_mesh_workgroups: 1024,
@@ -462,6 +495,7 @@ pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
     power_ctrl_shift: 0x408,
     power_temp_shift: 0x1018,
     power_alloc_bytes: 0xc000,
+    gpu_telemetry: None,
     power_skip_tail_ceiling: true,
     require_power_sampling: true,
     max_mesh_workgroups: 0,
@@ -692,9 +726,7 @@ pub(crate) struct M5Board {
     /// state its performance controllers run the GPU at (stock `Board::relative_frequency`).
     pub(crate) rel_freq: [u32; 16],
     /// Whether a kick waits in firmware for other queues' kicks of its VM (`FwWaits`) rather
-    /// than on the host, for compute ones only where they declare a visible completion (stock
-    /// `Board::firmware_cross_waits`, g17/fw/m5/initdata.rs:3970-3982: J714, J716C and J813,
-    /// not J775D).
+    /// than on the host, for compute ones only where they declare a visible completion.
     pub(crate) firmware_cross_waits: bool,
     /// Whether the host encodings are the G17D ones measured on the M5 Ultra where they differ
     /// from J714's (stock `Board::g17d_forms`, g17/fw/m5/initdata.rs:3941).
@@ -1125,9 +1157,8 @@ pub(crate) static M5_J775D: M5Board = M5Board {
     ],
     /* `relative_frequency(&J775D_GPU_PERF_STATES, J775D_PERF_FLOOR)` (initdata.rs:3056). */
     rel_freq: relative_frequency(&M5_STATE_MHZ, J775D_PERF_FLOOR),
-    /* Stock leaves the M5 Ultra's cross-queue waits on the host (`Board::firmware_cross_waits`
-     * is false for J775D, g17/fw/m5/initdata.rs:3970-3982). */
-    firmware_cross_waits: false,
+    /* Firmware cross-queue waits and compute visible completion are enabled on J775D. */
+    firmware_cross_waits: true,
     g17d_forms: true,
     j813_forms: false,
     hw_data_insert: true,
@@ -1446,12 +1477,12 @@ static J873_POLICY_WORDS: &[(usize, u32)] = &[
     (0x6520, 1), (0x6c6c, 0x4336_6667), (0x6cac, 0x44e5_c000), (0x6cec, 0x42f0_0000),
 ];
 
-/// J873 G18G Common26 Region-C overrides: idle policy 0 (managed via DevCtl), ADT tunables,
-/// detailed TA/CL progress sampler (0x232 at +0x9ac), and raised compute progress limit
+/// J873 G18G Common26 Region-C overrides: ADT power/standby tunables (keeping the Common26
+/// idle power-off default 1 at +0x30 so firmware does not re-disable idle power-off on cold
+/// wakes), detailed TA/CL progress sampler (0x232 at +0x9ac), and raised compute progress limit
 /// (1000 at +0x9a4, ~3.0 s vs default 250 / ~758 ms) so legitimate long compute dispatches
 /// complete while real hangs still trip the host 2 s watchdog and firmware mode-2 recovery.
-static J873_REGION_C_WORDS: [(usize, u32); 9] = [
-    (0x0030, 0),
+static J873_REGION_C_WORDS: [(usize, u32); 8] = [
     (0x0088, 0x8f16),
     (0x008c, 1300),
     (0x0090, 1300),
@@ -1547,9 +1578,12 @@ const _: () = {
     /* The M5 Pro's pools: 4 MiB blocks over a 4 GiB inventory (an 8 MiB directory). */
     assert!(M5_J714.block_bytes() == 0x40_0000 && M5_J714.dir_entries() == 0x10_0000);
     assert!(M5_J716C.block_bytes() == 0x80_0000 && M5_J716C.dir_entries() == 0x20_0000);
-    /* Both take other queues' waits in firmware (stock initdata.rs:3970-3982). */
-    assert!(M5_J714.firmware_cross_waits && M5_J716C.firmware_cross_waits);
-    assert!(!M5_J775D.firmware_cross_waits);
+    /* All T6050 boards take other queues' waits in firmware. */
+    assert!(
+        M5_J714.firmware_cross_waits
+            && M5_J716C.firmware_cross_waits
+            && M5_J775D.firmware_cross_waits
+    );
     /* At most `COMPUTE_CHANNELS_MAX` (stock g17/pairs.rs:37). */
     assert!(
         M5_J714.compute_channels == 3
@@ -1643,6 +1677,11 @@ impl ChipSpec {
         self
     }
 
+    pub(crate) const fn with_sleep_sram(mut self, sram: SleepSram) -> Self {
+        self.sleep_sram = Some(sram);
+        self
+    }
+
     /// Number of ASIDs (one per VM) available to clients.
     #[inline]
     pub(crate) const fn user_asid_count(&self) -> usize {
@@ -1684,6 +1723,15 @@ impl ChipSpec {
         matches!(self.classic_abi, ClassicWireAbi::G15 | ClassicWireAbi::G16)
     }
 
+    /// Whether the queues of a VM share one Classic compute pipe. Where the firmware runs one
+    /// compute pipe per VM (`vm_compute_pipes`), work on a second pipe has to wait on the host
+    /// until the first is empty; on one pipe the ring orders it (stock `choose_compute_pipe`,
+    /// g16/engine.rs).
+    #[inline]
+    pub(crate) const fn shares_vm_compute_pipe(&self) -> bool {
+        self.is_classic() && self.vm_compute_pipes == 1
+    }
+
     #[inline]
     pub(crate) const fn is_tier3(&self) -> bool {
         matches!(self.classic_abi, ClassicWireAbi::Tier3)
@@ -1709,6 +1757,23 @@ impl ChipSpec {
     #[inline]
     pub(crate) const fn is_classic_or_tier3(&self) -> bool {
         self.is_classic() || self.is_tier3()
+    }
+
+    /// Whether every fragment pass of a render command (including tiler-heap OOM partial
+    /// renders) stays ordered behind its fragment priors
+    /// (`DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS`): Classic (`submit_classic_render` with
+    /// `classic_fs_prior_wait` on `CL_R_FS_RING_OFF`, where Classic firmware serializes OOM
+    /// partial renders behind active prior GPU work), HAL300/HAL400 SKSM firmware, and HAL200
+    /// firmware that honors the TA `fragment_busy` interlock (`!is_sksm_v26b123()`).
+    /// `V26B123` HAL200 firmware (where `ta[0x7a4]` must remain 0) and Tier 3 do not advertise
+    /// this guarantee.
+    #[inline]
+    pub(crate) const fn ordered_partial_renders(&self) -> bool {
+        match self.cmd_abi {
+            CmdAbi::Classic => self.is_classic(),
+            CmdAbi::SksmHal200 => !self.is_sksm_v26b123(),
+            CmdAbi::SksmHal300 | CmdAbi::SksmHal400 => true,
+        }
     }
 
     /// Idle reclaim needs a drain check for every engine using the VM.
@@ -1827,6 +1892,26 @@ impl ChipSpec {
         self.sched_tier == TIER_HAL300
     }
 
+    /// Whether the driver lowers the firmware's performance effort for work nobody waits for.
+    /// Not on G17P: at effort 0 its firmware takes loaded work down to the base state, where
+    /// concurrent geometry and tessellation work stalled until the firmware restarted the GPU.
+    #[inline]
+    pub(crate) const fn has_demand_effort(&self) -> bool {
+        self.is_m5_family() && !self.is_g17p_silicon()
+    }
+
+    /// Whether the driver may clear Region C performance effort to 0 after a 2 ms drain on
+    /// light paced workloads instead of holding it for the full 50 ms idle window.
+    /// Excluded on classic/Tier-3 chips and on G17P / A18 Pro silicon (both 26.6.2 and
+    /// 27.2+ specs), matching [`Self::has_demand_effort`]: at effort 0 its firmware stalled
+    /// concurrent geometry and tessellation work until the GPU restarted.
+    #[inline]
+    pub(crate) const fn has_split_effort_hold(&self) -> bool {
+        !self.is_classic_or_tier3()
+            && !self.is_g17p_silicon()
+            && !(self.gpu_gen == 17 && self.gpu_variant == 'P' as u32)
+    }
+
     /// Whether the GPU runs on G17P (HAL200) silicon under the common 26B123 firmware protocol.
     #[inline]
     pub(crate) const fn is_g17p_silicon(&self) -> bool {
@@ -1894,6 +1979,15 @@ impl ChipSpec {
     /// (the M5 boards that take firmware cross-queue waits; g17/runtime/backend.rs:184-186).
     pub(crate) fn compute_visible_completion(&self) -> bool {
         self.m5.is_some_and(|board| board.firmware_cross_waits)
+    }
+
+    /// Whether compute packets accept `DRM_AURORA_COMPUTE_COST_*` placement hints
+    /// (`DRM_AURORA_FEAT_COMPUTE_PLACEMENT`). Kept off on two-die G17D where compute stays on
+    /// the primary channel.
+    pub(crate) fn compute_placement(&self) -> bool {
+        !self.is_classic()
+            && self.compute_visible_completion()
+            && !self.m5.is_some_and(|b| b.g17d_forms)
     }
 
     /// Whether renders participate in cross-queue firmware waits (both exporting fragment
@@ -2571,6 +2665,7 @@ const fn classic_42(
             | CHIP_F_CLASSIC_PM
             | CHIP_F_ADT_OPPS
             | CHIP_F_ZLS_DEPTH_ONLY
+            | CHIP_F_RENDER_CROSS_WAITS
             | extra_flags,
         feed_floor_pct: 100,
         gpu_bound_rx_util_min: None,
@@ -2700,6 +2795,7 @@ const fn tier3_39(
     variant: char,
     uat_oas_bits: u32,
     default_sgx_phys: u64,
+    extra_flags: u32,
 ) -> ChipSpec {
     ChipSpec {
         name,
@@ -2721,7 +2817,8 @@ const fn tier3_39(
             | CHIP_F_NO_VERTEX_CLUSTERING
             | CHIP_F_PPL_MAGIC_V3
             | CHIP_F_CLASSIC_PM
-            | CHIP_F_ADT_OPPS,
+            | CHIP_F_ADT_OPPS
+            | extra_flags,
         feed_floor_pct: 100,
         gpu_bound_rx_util_min: None,
         klpt_prealloc_l2: &[],
@@ -2769,14 +2866,22 @@ const CHIP_F_M5_COMMON: u32 = CHIP_F_DUAL_ASC
     | CHIP_F_NONZERO_ASID_GEN;
 
 pub(crate) static CHIPS: [ChipSpec; 24] = [
-    tier3_39("Apple G13G (M1)", 0x8103, 13, 'G', 40, 0x02_0400_0000),
-    tier3_39("Apple G13S (M1 Pro)", 0x6000, 13, 'S', 42, 0x04_0400_0000),
-    tier3_39("Apple G13C (M1 Max)", 0x6001, 13, 'C', 42, 0x04_0400_0000),
-    tier3_39("Apple G13D (M1 Ultra)", 0x6002, 13, 'D', 42, 0x04_0400_0000),
-    tier3_39("Apple G14G (M2)", 0x8112, 14, 'G', 40, 0x02_0400_0000),
-    tier3_39("Apple G14S (M2 Pro)", 0x6020, 14, 'S', 42, 0x04_0400_0000),
-    tier3_39("Apple G14C (M2 Max)", 0x6021, 14, 'C', 42, 0x04_0400_0000),
-    tier3_39("Apple G14D (M2 Ultra)", 0x6022, 14, 'D', 42, 0x04_0400_0000),
+    tier3_39("Apple G13G (M1)", 0x8103, 13, 'G', 40, 0x02_0400_0000, 0),
+    tier3_39("Apple G13S (M1 Pro)", 0x6000, 13, 'S', 42, 0x04_0400_0000, 0),
+    tier3_39("Apple G13C (M1 Max)", 0x6001, 13, 'C', 42, 0x04_0400_0000, 0),
+    tier3_39("Apple G13D (M1 Ultra)", 0x6002, 13, 'D', 42, 0x04_0400_0000, 0),
+    tier3_39(
+        "Apple G14G (M2)",
+        0x8112,
+        14,
+        'G',
+        40,
+        0x02_0400_0000,
+        CHIP_F_SOFT_FAULTS_DEFAULT,
+    ),
+    tier3_39("Apple G14S (M2 Pro)", 0x6020, 14, 'S', 42, 0x04_0400_0000, 0),
+    tier3_39("Apple G14C (M2 Max)", 0x6021, 14, 'C', 42, 0x04_0400_0000, 0),
+    tier3_39("Apple G14D (M2 Ultra)", 0x6022, 14, 'D', 42, 0x04_0400_0000, 0),
     classic_42(
         "Apple G15G (M3)",
         0x8122,
@@ -2803,7 +2908,10 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_DEFAULT_VERTEX_CLUSTERING,
+        CHIP_F_NO_VERTEX_CLUSTERING
+            | CHIP_F_SOFT_FAULTS_DEFAULT
+            | CHIP_F_DEFAULT_VERTEX_CLUSTERING
+            | CHIP_F_IDLE_POWER_OFF,
         1,
         2,
         0x02_9000_0000,
@@ -2833,6 +2941,11 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &MMIO_PROFILE_G15C,
         &CLASSIC_LAYOUT_G15C,
     )
+    .with_sleep_sram(SleepSram {
+        offset: 0xd6_0000,
+        save_len: 0x2_0000,
+        restore_len: 0x1_4000,
+    })
     .with_render_beside_long_compute(),
     classic_42(
         "Apple G15D (M3 Ultra)",
@@ -2904,7 +3017,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
             | CHIP_F_NATIVE_GPU_PERMS
             | CHIP_F_SKSM_V26B123
             | CHIP_F_UAT_MERGED_ROOTS
-            | CHIP_F_T6040_CAL,
+            | CHIP_F_T6040_CAL
+            | CHIP_F_RENDER_CROSS_WAITS,
         100,
         None,
         &KLPT_PREALLOC_MERGED,
@@ -3637,11 +3751,7 @@ impl T6040Calibration {
             }
             _ => return Err(EINVAL),
         };
-        for (c, &cm) in topo.core_masks.iter().enumerate().take(clusters) {
-            if cm != ((core_mask >> (c * 10)) & 0x3ff) {
-                return Err(EINVAL);
-            }
-        }
+        v::v26b123_check_cores(core_mask, &topo.core_masks[..clusters])?;
         let [max_power_mw] = read(dev, c"apple,max-power-mw")?;
         if !(1..=max_power_ceiling).contains(&max_power_mw)
             || read(dev, c"apple,perf-base-pstate")? != [1]
@@ -3733,31 +3843,10 @@ impl T6040Calibration {
                 cal.opp_volt_mv[i][lane] = main.core_uv[i][lane] / 1000;
             }
         }
-        for sel in [&cal.states_a, &cal.states_b] {
-            let mut prev = 0u64;
-            for &idx in &sel[1..] {
-                let i = usize::from(idx);
-                let mhz = main.hz[i] / 1_000_000;
-                if mhz <= prev
-                    || main.core_uv[i][..clusters]
-                        .iter()
-                        .any(|uv| !(400_000..=1_300_000).contains(uv))
-                {
-                    return Err(EINVAL);
-                }
-                prev = mhz;
-            }
+        for map in [&cal.states_a, &cal.states_b] {
+            v::v26b123_check_states(map, &main.hz, &main.core_uv, clusters)?;
         }
-        let freq = |idx: u8| u64::from(cal.opp_freq_mhz[usize::from(idx)]);
-        let (base, top) = (freq(cal.states_a[1]), freq(cal.states_a[10]));
-        if top <= base {
-            return Err(EINVAL);
-        }
-        for (&idx, &relative) in cal.states_a[1..].iter().zip(&cal.relative_b[1..]) {
-            if u64::from(relative) != 100 * (freq(idx) - base) / (top - base) {
-                return Err(EINVAL);
-            }
-        }
+        v::v26b123_check_relative(&cal.states_a, &cal.relative_b, &cal.opp_freq_mhz)?;
 
         let (cs_count, cs_freq_mhz, cs_volt_mv) = Self::read_aux_domain(dev, c"apple,cs-opp")?;
         let (afr_count, afr_freq_mhz, afr_volt_mv) = Self::read_aux_domain(dev, c"apple,afr-opp")?;
@@ -3873,7 +3962,8 @@ pub(crate) struct M5PerfRows {
 }
 
 impl M5PerfRows {
-    /// Heap-allocated variant of [`Self::with_loader_voltages`] that populates the table in place.
+    /// The board's own rows on the heap, for [`Self::apply_loader_voltages`]. `why` stands as the
+    /// outcome until that takes the loader's voltages.
     #[inline(never)]
     pub(crate) fn boxed_board_rows(
         board: &M5Board,
@@ -3897,6 +3987,10 @@ impl M5PerfRows {
         Some(out)
     }
 
+    /// Stock `M5PerfRows::with_loader_voltages` over the loader's main table `main` (one row of
+    /// [`M5_PERF_TABLES`] cells per state) and its CS/AFR table and SRAM floor (µV) `aux`.
+    /// Every frequency must be the board's: only voltages are per part. Any mismatch keeps the
+    /// board's tables whole, both domains'.
     #[inline(never)]
     pub(crate) fn apply_loader_voltages(
         &mut self,
@@ -4042,154 +4136,21 @@ impl M5PerfRows {
         Ok(())
     }
 
-    /// Stock `M5PerfRows::with_loader_voltages` over the loader's main table `main` (one row of
-    /// [`M5_PERF_TABLES`] cells per state) and its CS/AFR table and SRAM floor (µV) `aux`.
-    /// Every frequency must be the board's: only voltages are per part. Any mismatch keeps the
-    /// board's tables whole, both domains'.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// [`Self::apply_loader_voltages`] on fresh board rows, for the KUnit cases.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn with_loader_voltages(
         board: &M5Board,
         table: &'static [M5PerfState; 14],
         main: LoaderOpps<'_>,
         aux: Option<(LoaderOpps<'_>, u32)>,
     ) -> Self {
-        let loader = if main.unfilled() {
-            Err(LoaderOppError::NotFilled)
-        } else {
-            Self::take(board, table, main, aux)
+        let mut rows = Self {
+            states: *table,
+            aux: board.aux_perf_states.copied(),
+            loader: Err(LoaderOppError::NotFilled),
         };
-        match loader {
-            Ok(rows) => rows,
-            Err(why) => Self {
-                states: *table,
-                aux: board.aux_perf_states.copied(),
-                loader: Err(why),
-            },
-        }
-    }
-
-    fn take(
-        board: &M5Board,
-        table: &[M5PerfState; 14],
-        main: LoaderOpps<'_>,
-        aux: Option<(LoaderOpps<'_>, u32)>,
-    ) -> Result<Self, LoaderOppError> {
-        let mut rows = *table;
-        let main_n = main.states()?;
-        let used = (board.perf_state_count as usize + 1).min(rows.len());
-        let slack = if board.loader_required {
-            LOADER_REQUIRED_SLACK_MV
-        } else {
-            LOADER_VOLTAGE_SLACK_MV
-        };
-        if let Some(pick) = board.loader_rows {
-            if pick.is_empty() || pick.len() > rows.len() {
-                return Err(LoaderOppError::Shape);
-            }
-            for (state, &src) in pick.iter().enumerate() {
-                if src >= main_n {
-                    return Err(LoaderOppError::Shape);
-                }
-                let row = &mut rows[state];
-                /* One core and one SRAM cell a voltage table: the loader fills both from this
-                 * machine's ADT, and an SRAM cell it left at zero fails as a voltage. */
-                if main.cells[src] as usize != board.perf_tables
-                    || main.sram_cells[src] as usize != board.perf_tables
-                {
-                    return Err(LoaderOppError::Shape);
-                }
-                if main.hz[src] != u64::from(row.0) * 1_000_000 {
-                    return Err(LoaderOppError::State(state));
-                }
-                for t in 0..board.perf_tables {
-                    let core = loader_mv(main.core_uv[src][t], row.1[t], slack)
-                        .ok_or(LoaderOppError::Voltage(state))?;
-                    let sram = loader_mv(main.sram_uv[src][t], row.2[t], slack)
-                        .ok_or(LoaderOppError::Voltage(state))?;
-                    row.1[t] = core;
-                    row.2[t] = sram;
-                }
-            }
-            /*
-             * Pad rows past the active table with the top active state
-             * (stock J700_GPU_PERF_STATES).
-             */
-            let top = rows[pick.len() - 1];
-            for row in rows.iter_mut().skip(pick.len()) {
-                *row = top;
-            }
-        } else {
-            if main_n != used {
-                return Err(LoaderOppError::Shape);
-            }
-            for (state, row) in rows.iter_mut().enumerate().take(used) {
-                if main.cells[state] as usize != board.perf_tables
-                    || main.sram_cells[state] as usize != board.perf_tables
-                {
-                    return Err(LoaderOppError::Shape);
-                }
-                if main.hz[state] != u64::from(row.0) * 1_000_000 {
-                    return Err(LoaderOppError::State(state));
-                }
-                for t in 0..board.perf_tables {
-                    row.1[t] = loader_mv(main.core_uv[state][t], row.1[t], slack)
-                        .ok_or(LoaderOppError::Voltage(state))?;
-                    row.2[t] = loader_mv(main.sram_uv[state][t], row.2[t], slack)
-                        .ok_or(LoaderOppError::Voltage(state))?;
-                }
-            }
-        }
-        let mut changed = rows[..used]
-            .iter()
-            .zip(&table[..used])
-            .filter(|(a, b)| a != b)
-            .count();
-
-        let Some(board_aux) = board.aux_perf_states else {
-            return Ok(Self {
-                states: rows,
-                aux: None,
-                loader: Ok(changed),
-            });
-        };
-        let (opps, floor_uv) = aux.ok_or(LoaderOppError::Shape)?;
-        let mut aux_rows = *board_aux;
-        if opps.states()? != aux_rows.len() || floor_uv % 1000 != 0 {
-            return Err(LoaderOppError::Shape);
-        }
-        let floor = floor_uv / 1000;
-        /* One core cell a voltage lane, as many as the board's table has. */
-        let lanes = aux_lanes(board_aux);
-        for (state, row) in aux_rows.iter_mut().enumerate() {
-            if opps.cells[state] as usize != lanes {
-                return Err(LoaderOppError::Shape);
-            }
-            if opps.hz[state] != u64::from(row.0) * 1_000_000 {
-                return Err(LoaderOppError::State(state));
-            }
-            for lane in 0..lanes {
-                let core = loader_mv(opps.core_uv[state][lane], row.1[lane], slack)
-                    .ok_or(LoaderOppError::Voltage(state))?;
-                /* The SRAM rule the board tables follow: the floor, or the core voltage above
-                 * it. A floor far from the board's (zero, or misread) shows in the result. */
-                let sram = core.max(floor);
-                if sram.abs_diff(row.2[lane]) > slack {
-                    return Err(LoaderOppError::Voltage(state));
-                }
-                row.1[lane] = core;
-                row.2[lane] = sram;
-            }
-        }
-        changed += aux_rows
-            .iter()
-            .zip(board_aux.iter())
-            .filter(|(a, b)| a != b)
-            .count();
-        Ok(Self {
-            states: rows,
-            aux: Some(aux_rows),
-            loader: Ok(changed),
-        })
+        rows.apply_loader_voltages(board, table, main, aux);
+        rows
     }
 }
 
@@ -4414,30 +4375,12 @@ impl OppTable {
         self.from_live_dt = true;
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn load_for_spec(
-        dev: *mut bindings::device,
-        spec: &ChipSpec,
-        sram_floor_mv: u32,
-    ) -> Self {
-        let required_lanes = spec
-            .m5
-            .filter(|board| board.perf_states.is_none())
-            .map(|board| board.perf_tables);
-        Self::load_with_lanes(
-            dev,
-            spec.has_flag(CHIP_F_ADT_OPPS),
-            sram_floor_mv,
-            required_lanes,
-        )
-    }
-
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn load(dev: *mut bindings::device, is_classic: bool, sram_floor_mv: u32) -> Self {
         Self::load_with_lanes(dev, is_classic, sram_floor_mv, None)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(CONFIG_KUNIT = "y")]
     fn load_with_lanes(
         dev: *mut bindings::device,
         is_classic: bool,
