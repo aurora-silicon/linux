@@ -174,6 +174,7 @@ sep_sensor_test_bind_fake(struct kunit *test, struct spi_device *spi)
 	sensor = kzalloc_obj(*sensor);
 	KUNIT_ASSERT_NOT_NULL(test, sensor);
 	mutex_init(&sensor->lock);
+	init_completion(&sensor->drdy_done);
 	refcount_set(&sensor->refs, 1);
 
 	mutex_lock(&sep_sensor_registry_lock);
@@ -293,6 +294,298 @@ static void sep_sensor_probe_busy_drops_rejected_lifetime(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, sep_lock_sensor());
 }
 
+static void sep_sensor_test_remove_cleanup(void *data)
+{
+	struct spi_device *spi = data;
+
+	if (spi_get_drvdata(spi))
+		sep_sensor_remove(spi);
+}
+
+struct sep_sensor_test_wait {
+	struct spi_device *spi;
+	unsigned int timeout_ms;
+	int rc;
+	bool kthread_started;
+	struct completion started;
+	struct completion done;
+};
+
+static int sep_sensor_test_irq_wait_fn(void *data)
+{
+	struct sep_sensor_test_wait *w = data;
+	struct sep_sensor_lifetime *sensor;
+
+	complete(&w->started);
+	sensor = sep_lock_sensor();
+	if (!sensor) {
+		w->rc = -ENODEV;
+	} else {
+		w->rc = sep_sensor_irq_wait_sensor(sensor, true, w->timeout_ms);
+		sep_unlock_sensor(sensor);
+	}
+	complete_all(&w->done);
+	return 0;
+}
+
+static void sep_sensor_test_wait_cleanup(void *data)
+{
+	struct sep_sensor_test_wait *w = data;
+
+	if (w->spi && spi_get_drvdata(w->spi))
+		sep_sensor_remove(w->spi);
+	if (w->kthread_started)
+		wait_for_completion(&w->done);
+}
+
+static bool sep_sensor_test_wait_for_waiter(struct sep_sensor_lifetime *sensor)
+{
+	int i;
+
+	for (i = 0; i < 200; i++) {
+		unsigned int waiters;
+
+		mutex_lock(&sensor->lock);
+		waiters = sensor->irq_waiters;
+		mutex_unlock(&sensor->lock);
+		if (waiters > 0)
+			return true;
+		usleep_range(1000, 2000);
+	}
+	return false;
+}
+
+/* Draining stale DRDY completions must clear all queued edges without reinit. */
+static void sep_sensor_drdy_drain_clears_queued_signals(struct kunit *test)
+{
+	struct sep_sensor_lifetime sensor = {};
+
+	init_completion(&sensor.drdy_done);
+	complete(&sensor.drdy_done);
+	complete(&sensor.drdy_done);
+	complete(&sensor.drdy_done);
+
+	sep_sensor_drdy_drain_locked(&sensor);
+	KUNIT_EXPECT_FALSE(test, try_wait_for_completion(&sensor.drdy_done));
+}
+
+/* IRQ setup, arm, and wait must refuse or skip operations while asleep. */
+static void sep_sensor_irq_ops_refuse_asleep_sensor(struct kunit *test)
+{
+	struct spi_device *spi = kunit_kzalloc(test, sizeof(*spi), GFP_KERNEL);
+	struct sep_sensor_lifetime *sensor;
+
+	KUNIT_ASSERT_NOT_NULL(test, spi);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  sep_sensor_test_remove_cleanup,
+						  spi),
+			0);
+	sensor = sep_sensor_test_bind_fake(test, spi);
+	KUNIT_ASSERT_NOT_NULL(test, sensor);
+
+	KUNIT_EXPECT_EQ(test, sep_sensor_suspend(&spi->dev), 0);
+	KUNIT_EXPECT_EQ(test, sep_sensor_irq_setup(), -ESHUTDOWN);
+	KUNIT_EXPECT_EQ(test, sep_sensor_irq_wait(10), -ESHUTDOWN);
+	complete(&sensor->drdy_done);
+	mutex_lock(&sensor->lock);
+	sep_sensor_irq_arm_sensor(sensor, true);
+	mutex_unlock(&sensor->lock);
+	KUNIT_EXPECT_TRUE(test, try_wait_for_completion(&sensor->drdy_done));
+
+	KUNIT_EXPECT_EQ(test, sep_sensor_resume(&spi->dev), 0);
+	complete(&sensor->drdy_done);
+	mutex_lock(&sensor->lock);
+	sep_sensor_irq_arm_sensor(sensor, true);
+	mutex_unlock(&sensor->lock);
+	KUNIT_EXPECT_FALSE(test, try_wait_for_completion(&sensor->drdy_done));
+	KUNIT_EXPECT_EQ(test, sep_sensor_irq_setup(), -ENODEV);
+	KUNIT_EXPECT_EQ(test, sep_sensor_irq_wait(10), -ENODEV);
+}
+
+/*
+ * Waiting on DRDY must drop sensor->lock so suspend proceeds immediately, wakes
+ * the waiter, and reports -ESHUTDOWN even if resume races before re-lock.
+ */
+static void sep_sensor_irq_wait_wakes_on_suspend_without_stalling(struct kunit *test)
+{
+	struct spi_device *spi = kunit_kzalloc(test, sizeof(*spi), GFP_KERNEL);
+	struct sep_sensor_test_wait *w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	struct sep_sensor_lifetime *sensor;
+	struct task_struct *task;
+
+	KUNIT_ASSERT_NOT_NULL(test, spi);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	w->spi = spi;
+	w->timeout_ms = 5000;
+	init_completion(&w->started);
+	init_completion(&w->done);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  sep_sensor_test_wait_cleanup,
+						  w),
+			0);
+	sensor = sep_sensor_test_bind_fake(test, spi);
+
+	task = kthread_run(sep_sensor_test_irq_wait_fn, w, "sep-drdy-susp");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	w->kthread_started = true;
+	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&w->started, 2 * HZ));
+	KUNIT_ASSERT_TRUE(test, sep_sensor_test_wait_for_waiter(sensor));
+
+	KUNIT_EXPECT_EQ(test, sep_sensor_suspend(&spi->dev), 0);
+	KUNIT_EXPECT_EQ(test, sep_sensor_resume(&spi->dev), 0);
+	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&w->done, 2 * HZ));
+	KUNIT_EXPECT_EQ(test, w->rc, -ESHUTDOWN);
+	KUNIT_EXPECT_EQ(test, sensor->irq_waiters, 0U);
+}
+
+/*
+ * Remove must not stall on a thread waiting in DRDY and must wake it to return
+ * -ENODEV while refcounting keeps @sensor alive until the waiter unlocks.
+ */
+static void sep_sensor_irq_wait_wakes_on_remove_without_stalling(struct kunit *test)
+{
+	struct spi_device *spi = kunit_kzalloc(test, sizeof(*spi), GFP_KERNEL);
+	struct sep_sensor_test_wait *w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	struct sep_sensor_lifetime *sensor;
+	struct task_struct *task;
+
+	KUNIT_ASSERT_NOT_NULL(test, spi);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	w->spi = spi;
+	w->timeout_ms = 5000;
+	init_completion(&w->started);
+	init_completion(&w->done);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  sep_sensor_test_wait_cleanup,
+						  w),
+			0);
+	sensor = sep_sensor_test_bind_fake(test, spi);
+
+	task = kthread_run(sep_sensor_test_irq_wait_fn, w, "sep-drdy-rm");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	w->kthread_started = true;
+	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&w->started, 2 * HZ));
+	KUNIT_ASSERT_TRUE(test, sep_sensor_test_wait_for_waiter(sensor));
+
+	sep_sensor_remove(spi);
+	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&w->done, 2 * HZ));
+	KUNIT_EXPECT_EQ(test, w->rc, -ENODEV);
+	KUNIT_EXPECT_NULL(test, sep_lock_sensor());
+}
+
+struct sep_sensor_test_lock_wait {
+	struct spi_device *spi;
+	struct sep_sensor_lifetime *held_sensor;
+	bool kthread_started;
+	struct completion started;
+	struct completion done;
+	struct sep_sensor_lifetime *got;
+};
+
+static int sep_sensor_test_lock_fn(void *data)
+{
+	struct sep_sensor_test_lock_wait *lw = data;
+
+	complete(&lw->started);
+	lw->got = sep_lock_sensor();
+	if (lw->got)
+		sep_unlock_sensor(lw->got);
+	complete_all(&lw->done);
+	return 0;
+}
+
+static void sep_sensor_test_lock_wait_cleanup(void *data)
+{
+	struct sep_sensor_test_lock_wait *lw = data;
+
+	if (lw->held_sensor) {
+		struct sep_sensor_lifetime *held = lw->held_sensor;
+
+		lw->held_sensor = NULL;
+		sep_unlock_sensor(held);
+	}
+	if (lw->kthread_started)
+		wait_for_completion(&lw->done);
+	if (lw->spi && spi_get_drvdata(lw->spi))
+		sep_sensor_remove(lw->spi);
+}
+
+/*
+ * A caller waiting for sensor->lock inside sep_lock_sensor() must not hold
+ * sep_sensor_registry_lock across the wait.
+ */
+static void sep_sensor_lock_releases_registry_before_sensor_lock(struct kunit *test)
+{
+	struct spi_device *spi = kunit_kzalloc(test, sizeof(*spi), GFP_KERNEL);
+	struct spi_device *other = kunit_kzalloc(test, sizeof(*other), GFP_KERNEL);
+	struct sep_sensor_test_lock_wait *lw = kunit_kzalloc(test, sizeof(*lw), GFP_KERNEL);
+	struct sep_sensor_lifetime *sensor, *locked;
+	struct task_struct *task;
+
+	KUNIT_ASSERT_NOT_NULL(test, spi);
+	KUNIT_ASSERT_NOT_NULL(test, other);
+	KUNIT_ASSERT_NOT_NULL(test, lw);
+	lw->spi = spi;
+	init_completion(&lw->started);
+	init_completion(&lw->done);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  sep_sensor_test_lock_wait_cleanup,
+						  lw),
+			0);
+	sensor = sep_sensor_test_bind_fake(test, spi);
+	locked = sep_lock_sensor();
+	lw->held_sensor = locked;
+	KUNIT_ASSERT_PTR_EQ(test, locked, sensor);
+
+	task = kthread_run(sep_sensor_test_lock_fn, lw, "sep-lock-wait");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	lw->kthread_started = true;
+	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&lw->started, 2 * HZ));
+	usleep_range(5000, 10000);
+
+	/* sep_sensor_probe() takes sep_sensor_registry_lock and must not stall. */
+	KUNIT_EXPECT_EQ(test, sep_sensor_probe(other), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, completion_done(&lw->done));
+
+	lw->held_sensor = NULL;
+	sep_unlock_sensor(sensor);
+	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&lw->done, 2 * HZ));
+	KUNIT_EXPECT_PTR_EQ(test, lw->got, sensor);
+}
+
+/* Transfer helpers must reject zero lengths and lengths exceeding U32_MAX. */
+static void sep_sensor_xfer_rejects_zero_and_over_u32_len(struct kunit *test)
+{
+	struct spi_device *fake_spi = kunit_kzalloc(test, sizeof(*fake_spi), GFP_KERNEL);
+	struct spi_device *saved_spi;
+	size_t over_u32 = (size_t)U32_MAX + 1;
+	u8 buf[4] = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, fake_spi);
+	mutex_lock(&sep_sensor_registry_lock);
+	saved_spi = sep_spi;
+	sep_spi = fake_spi;
+
+	KUNIT_EXPECT_EQ(test, sep_sensor_xfer_locked(buf, buf, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, sep_sensor_xfer_tx_locked(buf, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, sep_sensor_xfer2_locked(buf, 0, buf, 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, sep_sensor_xfer2_locked(buf, 1, buf, 0), -EINVAL);
+
+	if (sizeof(size_t) > sizeof(u32)) {
+		KUNIT_EXPECT_EQ(test, sep_sensor_xfer_locked(buf, buf, over_u32), -EINVAL);
+		KUNIT_EXPECT_EQ(test, sep_sensor_xfer_tx_locked(buf, over_u32), -EINVAL);
+		KUNIT_EXPECT_EQ(test, sep_sensor_xfer2_locked(buf, over_u32, buf, 1), -EINVAL);
+		KUNIT_EXPECT_EQ(test, sep_sensor_xfer2_locked(buf, 1, buf, over_u32), -EINVAL);
+	}
+
+	sep_spi = saved_spi;
+	mutex_unlock(&sep_sensor_registry_lock);
+}
+
 static struct kunit_case sep_sensor_sleep_cases[] = {
 	KUNIT_CASE(sep_sensor_sleep_sends_the_command_then_cuts_power),
 	KUNIT_CASE(sep_sensor_sleep_leaves_an_unpowered_sensor_alone),
@@ -304,6 +597,12 @@ static struct kunit_case sep_sensor_sleep_cases[] = {
 	KUNIT_CASE(sep_sensor_remove_keeps_lifetime_until_unlock),
 	KUNIT_CASE(sep_sensor_unlock_remove_race_stress),
 	KUNIT_CASE(sep_sensor_probe_busy_drops_rejected_lifetime),
+	KUNIT_CASE(sep_sensor_drdy_drain_clears_queued_signals),
+	KUNIT_CASE(sep_sensor_irq_ops_refuse_asleep_sensor),
+	KUNIT_CASE(sep_sensor_irq_wait_wakes_on_suspend_without_stalling),
+	KUNIT_CASE(sep_sensor_irq_wait_wakes_on_remove_without_stalling),
+	KUNIT_CASE(sep_sensor_lock_releases_registry_before_sensor_lock),
+	KUNIT_CASE(sep_sensor_xfer_rejects_zero_and_over_u32_len),
 	{}
 };
 
