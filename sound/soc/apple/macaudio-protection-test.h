@@ -1541,6 +1541,7 @@ struct macaudio_test_pm_race {
 	struct macaudio_snd_data *ma;
 	struct completion ready;
 	struct completion done;
+	bool running;
 };
 
 static int macaudio_test_pm_suspend_fn(void *data)
@@ -1553,6 +1554,17 @@ static int macaudio_test_pm_suspend_fn(void *data)
 	return 0;
 }
 
+static void macaudio_test_pm_race_cleanup(void *data)
+{
+	struct macaudio_test_pm_race *r = data;
+
+	if (!r->running)
+		return;
+	complete(&r->ready);
+	wait_for_completion(&r->done);
+	r->running = false;
+}
+
 /*
  * Concurrent PM_SUSPEND_PREPARE during active lease renewals must leave the
  * timer stopped and the speakers floored, never returning a spurious renewal
@@ -1560,27 +1572,38 @@ static int macaudio_test_pm_suspend_fn(void *data)
  */
 static void macaudio_spk_renewal_racing_sleep(struct kunit *test)
 {
+	struct macaudio_test_pm_race *r;
 	struct macaudio_test_spk t;
 	unsigned int i;
 
 	macaudio_test_spk_card(test, &t, &macaudio_j316_cfg, SN012776_0DB);
 	macaudio_test_take(test, &t);
 
+	r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	r->ma = t.ma;
+	init_completion(&r->ready);
+	init_completion(&r->done);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, macaudio_test_pm_race_cleanup, r),
+			0);
+
 	for (i = 0; i < 10; i++) {
-		struct macaudio_test_pm_race r = { .ma = t.ma };
 		struct task_struct *task;
 		int ret;
 
-		init_completion(&r.ready);
-		init_completion(&r.done);
+		reinit_completion(&r->ready);
+		reinit_completion(&r->done);
 		KUNIT_ASSERT_EQ(test, macaudio_test_write(test, &t, SPEAKER_LEASE_MAX_MS), 0);
 
-		task = kthread_run(macaudio_test_pm_suspend_fn, &r, "spk-pm-race");
+		task = kthread_run(macaudio_test_pm_suspend_fn, r, "spk-pm-race");
 		KUNIT_ASSERT_FALSE(test, IS_ERR(task));
-		complete(&r.ready);
+		r->running = true;
+		complete(&r->ready);
 
 		ret = macaudio_test_write(test, &t, SPEAKER_LEASE_MAX_MS);
-		wait_for_completion(&r.done);
+		wait_for_completion(&r->done);
+		r->running = false;
 
 		KUNIT_EXPECT_TRUE(test, ret == 0 || ret == -EBUSY);
 		KUNIT_EXPECT_FALSE(test, hrtimer_active(&t.ma->spk_lease_timer));

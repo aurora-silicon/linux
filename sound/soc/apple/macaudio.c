@@ -1941,6 +1941,13 @@ static int macaudio_pm_notify(struct notifier_block *nb, unsigned long action,
 		 * and no start from here on, and the running streams stop.
 		 */
 		WRITE_ONCE(ma->pm_quiesced, true);
+		/*
+		 * Order pm_quiesced before spk_granted = false in
+		 * macaudio_spk_close_gate(); pairs with smp_load_acquire() in
+		 * macaudio_spk_admitted() so macaudio_spk_put() sees
+		 * pm_quiesced and returns -EBUSY instead of -ETIMEDOUT.
+		 */
+		smp_wmb();
 		macaudio_spk_close_gate(ma, "system sleep");
 		t0 = ktime_get();
 		mutex_lock(&ma->spk_mutex);
@@ -2387,8 +2394,17 @@ static int macaudio_spk_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_v
 		goto out;
 	}
 	if (!macaudio_spk_admitted(ma)) {
-		macaudio_spk_floor(ma, "lease expired");
-		ret = -ETIMEDOUT;
+		/*
+		 * Pairs with smp_wmb() in macaudio_pm_notify() via
+		 * smp_load_acquire(&ma->spk_granted) above.
+		 */
+		if (READ_ONCE(ma->pm_quiesced)) {
+			macaudio_spk_floor(ma, "system sleep");
+			ret = -EBUSY;
+		} else {
+			macaudio_spk_floor(ma, "lease expired");
+			ret = -ETIMEDOUT;
+		}
 		goto out;
 	}
 	WRITE_ONCE(ma->spk_lease_end, ktime_add_ms(ktime_get(), ms));
