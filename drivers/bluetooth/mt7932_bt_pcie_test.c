@@ -50,6 +50,55 @@ static void bt7932_hci_length_data_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, bt7932_hci_length(HCI_ISODATA_PKT, iso, 4));
 }
 
+static bool bt7932_test_wifi_up;
+
+static bool bt7932_test_ready(struct pci_dev *wifi)
+{
+	return bt7932_test_wifi_up;
+}
+
+static void bt7932_wifi_state_test(struct kunit *test)
+{
+	static struct mt7932_softmac_driver softmac = {
+		.driver.driver.name = MT7932_SOFTMAC_NAME,
+		.ready = bt7932_test_ready,
+	};
+	static struct device_driver other = { .name = "vfio-pci" };
+	struct pci_dev *wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	bt7932_test_wifi_up = true;
+	/* No driver, one that has just gone, or a foreign one: try again later. */
+	KUNIT_EXPECT_EQ(test, bt7932_wifi_state(wifi, false), -EPROBE_DEFER);
+	KUNIT_EXPECT_EQ(test, bt7932_wifi_state(wifi, true), -EPROBE_DEFER);
+	wifi->dev.driver = &softmac.driver.driver;
+	KUNIT_EXPECT_EQ(test, bt7932_wifi_state(wifi, false), -EPROBE_DEFER);
+	wifi->dev.driver = &other;
+	KUNIT_EXPECT_EQ(test, bt7932_wifi_state(wifi, true), -EPROBE_DEFER);
+	/* The optional driver, running and with a failed start. */
+	wifi->dev.driver = &softmac.driver.driver;
+	KUNIT_EXPECT_EQ(test, bt7932_wifi_state(wifi, true), 0);
+	bt7932_test_wifi_up = false;
+	KUNIT_EXPECT_EQ(test, bt7932_wifi_state(wifi, true), -ENODEV);
+}
+
+static void bt7932_trylock_wifi_test(struct kunit *test)
+{
+	struct pci_dev *wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+	unsigned long start;
+
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	mutex_init(&wifi->dev.mutex);
+	/* Held as by a removal: give up before mt_function_reset() does. */
+	device_lock(&wifi->dev);
+	start = jiffies;
+	KUNIT_EXPECT_FALSE(test, bt7932_trylock_wifi(wifi));
+	KUNIT_EXPECT_LT(test, jiffies_to_msecs(jiffies - start), 450U);
+	device_unlock(&wifi->dev);
+	KUNIT_EXPECT_TRUE(test, bt7932_trylock_wifi(wifi));
+	device_unlock(&wifi->dev);
+}
+
 static void bt7932_hci_length_type_test(struct kunit *test)
 {
 	static const u8 packet[] = { 0x00, 0x00, 0x00, 0x00 };
@@ -176,6 +225,8 @@ static struct kunit_case bt7932_test_cases[] = {
 	KUNIT_CASE(bt7932_hci_length_event_test),
 	KUNIT_CASE(bt7932_hci_length_data_test),
 	KUNIT_CASE(bt7932_hci_length_type_test),
+	KUNIT_CASE(bt7932_wifi_state_test),
+	KUNIT_CASE(bt7932_trylock_wifi_test),
 	KUNIT_CASE(bt7932_validate_ptx_test),
 	KUNIT_CASE(bt7932_boot_state_test),
 	KUNIT_CASE(bt7932_flr_scope_test),

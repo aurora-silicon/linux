@@ -63,12 +63,14 @@ void mt_data_stop_full_locked(struct mt7932 *m)
 void mt_data_clean_locked(struct mt7932 *m)
 {
 	struct mt7932_ring *q = &m->tx[0];
+	u16 token;
 
 	while (q->queued && (le32_to_cpu(READ_ONCE(q->desc[q->tail].control)) & DONE)) {
 		dma_rmb();
-		m->data_retired[q->tail] = true;
-		if (!m->data_token[q->tail])
-			m->data_live[q->tail] = false;
+		token = mt_slot_token(m, q->tail);
+		m->data_retired[token] = true;
+		if (!m->data_token[token])
+			m->data_live[token] = false;
 		q->tail = (q->tail + 1) % q->count;
 		q->queued--;
 	}
@@ -94,6 +96,30 @@ void mt_data_kick_locked(struct mt7932 *m)
 	mt_write(m, q->reg + 8, q->head);
 }
 
+#ifdef MT7932_SOFTMAC
+/* data_lock held: take back every frame that the device hasn't been told of. */
+void mt_data_unsend_locked(struct mt7932 *m)
+{
+	struct mt7932_ring *q = &m->tx[0];
+	unsigned int token;
+
+	lockdep_assert_held(&m->data_lock);
+	/* One that the device has marked as done all the same is off the queue already. */
+	for (; m->data_unkicked && q->queued; m->data_unkicked--) {
+		q->head = (q->head + q->count - 1) % q->count;
+		q->queued--;
+		q->desc[q->head].control = cpu_to_le32(DONE);
+		token = mt_slot_token(m, q->head);
+		m->data_live[token] = false;
+		if (m->data_token[token])
+			m->tx_tokens_pending--;
+		m->data_token[token] = false;
+		m->tx_released++;
+	}
+	m->data_unkicked = 0;
+}
+#endif
+
 void mt_data_clean(struct mt7932 *m)
 {
 	unsigned long flags;
@@ -102,9 +128,11 @@ void mt_data_clean(struct mt7932 *m)
 		return;
 	spin_lock_irqsave(&m->data_lock, flags);
 	/* The queue can be stopped from outside ndo_start_xmit() in the middle
-	 * of a burst; no descriptor waits longer than the next interrupt.
+	 * of a burst; no descriptor waits longer than the next interrupt. The
+	 * mac80211 station ends its bursts itself, after its own last check.
 	 */
-	mt_data_kick_locked(m);
+	if (!mt_sta_enabled(m))
+		mt_data_kick_locked(m);
 	mt_data_clean_locked(m);
 	spin_unlock_irqrestore(&m->data_lock, flags);
 }
@@ -203,19 +231,24 @@ void mt_data_timeout(struct net_device *netdev, unsigned int queue)
 
 void mt_data_complete(struct mt7932 *m, const u8 *packet, size_t length)
 {
-	u16 tokens[512];
+	u16 tokens[512], *tries = mt_sta_enabled(m) ? m->data_tries : NULL;
+	struct sk_buff_head done;
+	u64 before;
 	unsigned long flags;
 	int count, i;
 
 	if (!READ_ONCE(m->data_ready))
 		return;
-	count = mt7932_tx_free(packet, length, tokens, ARRAY_SIZE(tokens));
+	count = mt7932_tx_free(packet, length, tokens, tries, ARRAY_SIZE(tokens));
 	if (count < 0) {
 		dev_warn_ratelimited(&m->pdev->dev, "TX_FREE_INVALID: %d length=%zu\n", count, length);
 		return;
 	}
+	if (mt_sta_enabled(m))
+		__skb_queue_head_init(&done);
 	spin_lock_irqsave(&m->data_lock, flags);
 	m->tx_free_events++;
+	before = m->tx_released;
 	mt_data_clean_locked(m);
 	for (i = 0; i < count; i++) {
 		unsigned int token = tokens[i];
@@ -226,11 +259,17 @@ void mt_data_complete(struct mt7932 *m, const u8 *packet, size_t length)
 		m->tx_tokens_pending--;
 		m->tx_progress = jiffies;
 		m->tx_released++;
+		if (mt_sta_enabled(m))
+			mt_sta_tx_token(m, token, tries[i], &done);
 		if (m->data_retired[token])
 			m->data_live[token] = false;
 	}
+	if (mt_sta_enabled(m))
+		mt_sta_tx_back(m, m->tx_released - before);
 	mt_data_clean_locked(m);
 	spin_unlock_irqrestore(&m->data_lock, flags);
+	if (mt_sta_enabled(m))
+		mt_sta_tx_sent(m, &done);
 	dev_dbg_ratelimited(&m->pdev->dev, "TX_FREE: count=%d total=%llu\n", count, m->tx_released);
 }
 
@@ -458,7 +497,13 @@ int mt_data_prepare(struct mt7932 *m)
 		return -ENOMEM;
 	/* Source-defined fresh MAC init; preserve all unrelated register bits. */
 	mt_rmw(m, 0xf004, 0xfff8, 0x3000);
-	mt_rmw(m, 0xf000, 0, 0x88000);
+	/* mac80211 takes 802.11 frames: no header translation (bit 19) and no
+	 * A-MSDU splitting (bit 15) for it.
+	 */
+	if (mt_sta_enabled(m))
+		mt_rmw(m, 0xf000, 0x88000, 0);
+	else
+		mt_rmw(m, 0xf000, 0, 0x88000);
 	for (i = 0; i < 20; i++) {
 		mt_rmw(m, 0x34230, 0x3ff, i | BIT(12));
 		if (mt_poll(m, 0x34230, BIT(31), 0, 5000))

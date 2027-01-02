@@ -509,6 +509,10 @@ struct mt7932_policy_choice {
 	bool class_valid;
 	/* 6 GHz primaries left in the firmware domain. */
 	u8 six_primaries;
+	/* Passive 2 GHz primaries, indexed by channel minus one. */
+	u16 listen_mask;
+	/* Passive 5 GHz primaries, indexed by mt7932_channel_5g() slot 0..24. */
+	u32 listen_mask5;
 	/* Why the country's own packages were not used: -ENOENT, -EINVAL, or
 	 * -EOPNOTSUPP for a numeric cfg80211 code.
 	 */

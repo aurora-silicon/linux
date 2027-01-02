@@ -13,7 +13,8 @@ struct mt7932_rx_frame {
 	size_t length;
 	u32 timestamp, rcpi, rxv;
 	u16 frame_control, sequence_control, qos_control, wtbl;
-	u8 channel, amsdu, sec_mode, bss;
+	u8 channel, amsdu, sec_mode, bss, key_id;
+	const u8 *pn;	/* of a frame the hardware decrypted, last byte first */
 	enum nl80211_band band;
 	bool translated, group4, signal_valid, rate_valid, unicast;
 	bool cipher_mismatch, amsdu_forged;
@@ -31,7 +32,8 @@ struct mt7932_rx_frame {
 /* Strict non-monitor subset of the RX descriptor; its groups are ordered
  * 4, 1, 2, 3, 5, not by numerical group identifier.
  */
-static inline int mt7932_rx_frame(const u8 *packet, size_t size, struct mt7932_rx_frame *out)
+static inline int mt7932_rx_frame_parts(const u8 *packet, size_t size,
+					struct mt7932_rx_frame *out, bool parts)
 {
 	u32 w0, w1, w2, w3, w4, kind;
 	size_t length, offset = 24, padding;
@@ -70,11 +72,12 @@ static inline int mt7932_rx_frame(const u8 *packet, size_t size, struct mt7932_r
 	out->unicast = ((w3 >> 16) & 3) == 1;
 	out->amsdu = w4 & 3;
 	out->sec_mode = (w1 >> MT7932_RXD1_SEC_MODE_SHIFT) & MT7932_RXD1_SEC_MODE_MASK;
+	out->key_id = (w1 >> 21) & 3;
 	out->cipher_mismatch = w1 & (MT7932_RXD1_CIPHER_MISMATCH |
 				     MT7932_RXD1_CIPHER_LEN_MISMATCH);
 	if (!mt7932_channel_from_rx(out->channel, &out->band, &out->channel))
 		return -EOPNOTSUPP;
-	if ((out->translated && (w2 & (1U << 27))) || (!out->translated && out->amsdu))
+	if ((out->translated && (w2 & (1U << 27))) || (!out->translated && out->amsdu && !parts))
 		return -EOPNOTSUPP;
 	for (i = 0; i < 5; i++) {
 		unsigned int group = groups[i];
@@ -88,6 +91,8 @@ static inline int mt7932_rx_frame(const u8 *packet, size_t size, struct mt7932_r
 			out->sequence_control = get_unaligned_le16(packet + offset + 8);
 			out->qos_control = get_unaligned_le16(packet + offset + 10);
 			out->group4 = true;
+		} else if (group == 1) {
+			out->pn = packet + offset;
 		} else if (group == 2) {
 			out->timestamp = get_unaligned_le32(packet + offset);
 		} else if (group == 3 || group == 5) {
@@ -125,6 +130,12 @@ static inline int mt7932_rx_frame(const u8 *packet, size_t size, struct mt7932_r
 		out->sequence_control = get_unaligned_le16(out->data + 22);
 	}
 	return 0;
+}
+
+/* Without the pieces of an A-MSDU in their 802.11 form, see mt7932_sta_unite(). */
+static inline int mt7932_rx_frame(const u8 *packet, size_t size, struct mt7932_rx_frame *out)
+{
+	return mt7932_rx_frame_parts(packet, size, out, false);
 }
 
 /*
@@ -297,8 +308,11 @@ mt7932_rx_filter(struct mt7932_duplicate cache[17],
 }
 
 /* Validate the complete variable walk before returning any completion IDs. */
+/* @tries: how often each frame went out, with bit 15 when the device gave up on it.
+ * Only version 3 tells, as MT_TX_FREE_COUNT and MT_TX_FREE_STATUS do for mt76.
+ */
 static inline int mt7932_tx_free(const u8 *packet, size_t size, u16 *tokens,
-				 unsigned int capacity)
+				 u16 *tries, unsigned int capacity)
 {
 	size_t length, offset = 8;
 	unsigned int version, count, i = 0;
@@ -323,6 +337,8 @@ static inline int mt7932_tx_free(const u8 *packet, size_t size, u16 *tokens,
 		offset += version ? 4 : 2;
 		if (version == 3 && (word & (1U << 31)))
 			continue;
+		if (tries)
+			tries[i] = version == 3 ? (word & 0x1fff) | (word & 0x6000 ? BIT(15) : 0) : 0;
 		tokens[i++] = version == 3 ? (word >> 16) & 0x7fff : word & (version == 2 ? 0x7fff : 0xffff);
 	}
 	return count;

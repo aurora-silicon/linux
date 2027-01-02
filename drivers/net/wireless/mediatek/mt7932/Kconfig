@@ -88,3 +88,49 @@ config MT7932_S2IDLE_KUNIT_TEST
 	  without the ARM64 driver, a wireless stack or any radio hardware.
 	  Cover raw and UDP frames, truncation, fragmentation and padding.
 	  These tests also run on a host under User Mode Linux.
+
+config MT7932_SOFTMAC
+	tristate "Experimental mac80211 driver for the MT7932"
+	depends on MT7932_FULLMAC && MAC80211 && m
+	help
+	  A second driver for the same radio, for experiments. mac80211 runs
+	  the connection instead of the firmware. It lacks power saving and
+	  much else that the normal driver has.
+
+	  The module, mt7932-softmac, has no device table. It is never loaded
+	  by itself and only binds to a radio whose driver_override names it.
+	  Loaded with take=1 it takes the radio from the normal driver, until
+	  the next restart or until the chip fails. Building it changes
+	  nothing for the normal driver.
+
+	  If unsure, say N.
+
+config MT7932_SOFTMAC_DEBUG
+	bool "Tuning parameters and a trace for the mac80211 driver"
+	depends on MT7932_SOFTMAC
+	help
+	  For work on the driver itself. It adds module parameters for queues,
+	  retries and listening, and a trace in sysfs of the commands, events
+	  and frame headers, with the known addresses replaced. The trace can
+	  hold addresses of other devices, so look at it before you share it.
+
+	  The country, the power limits and the list of commands stay as they
+	  are. Distributions should say N.
+
+config MT7932_STA_KUNIT_TEST
+	bool "KUnit tests for the MT7932 mac80211 station" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Check the records and descriptors that the mac80211 station sends
+	  to the firmware, and which frames it may send, without a device.
+	  These tests also run on a host under User Mode Linux.
+
+config MT7932_STA_RATE_KUNIT_TEST
+	bool "KUnit tests for the rates of the MT7932 mac80211 station" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && MAC80211=y
+	default KUNIT_ALL_TESTS
+	help
+	  Exercise the rates, records and descriptors of the mac80211 station
+	  with synthetic input, without the ARM64 driver or a radio. These
+	  tests also run on a host under User Mode Linux.

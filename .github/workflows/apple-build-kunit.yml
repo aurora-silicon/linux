@@ -66,6 +66,7 @@ on:
       - 'drivers/mux/apple-display-crossbar*'
       - 'drivers/net/wireless/broadcom/brcm80211/brcmfmac/**'
       - 'drivers/net/wireless/mediatek/mt7932-s2idle*'
+      - 'drivers/net/wireless/mediatek/mt7932-sta-*'
       - 'drivers/nfc/.kunitconfig'
       - 'drivers/perf/apple_mcc_pmu*'
       - 'drivers/pwm/pwm-apple*'

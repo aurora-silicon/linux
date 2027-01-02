@@ -6,6 +6,9 @@
 #include <linux/seq_file.h>
 
 #include "mt7932.h"
+#include "sta-command.h"
+#include "sta-wire.h"
+#include "sta-peer.h"
 
 static int mt_stock_config(struct mt7932 *m);
 static noinline_for_stack int mt_publish_policy(struct mt7932 *m,
@@ -104,7 +107,7 @@ static int mt_stock_config(struct mt7932 *m)
 			goto free;
 		}
 		memset(records[j].value, 0, sizeof(records[j].value));
-		records[j].value[0] = '0' + MT7932_MAX_5G_BW;
+		records[j].value[0] = '0' + (mt_sta_enabled(m) ? 0 : MT7932_MAX_5G_BW);
 		records[j].value_len = 1;
 		for (j = 0; j < count; j++)
 			if (!strcmp(records[j].key, "DisRoaming"))
@@ -118,6 +121,12 @@ static int mt_stock_config(struct mt7932 *m)
 		records[j].value_len = 1;
 	}
 	phase = "native SET submission";
+	BUILD_BUG_ON(sizeof(*records) != MT7932_STA_CONFIG_RECORD ||
+		     sizeof(body) != MT7932_STA_CONFIG_SIZE);
+	if (mt_sta_enabled(m)) {
+		m->sta_config_count = count;
+		m->sta_config = (const u8 *)records;
+	}
 	for (i = 0; i < count; i += batch) {
 		batch = min(4U, count - i);
 		memset(body, 0, sizeof(body));
@@ -131,6 +140,8 @@ static int mt_stock_config(struct mt7932 *m)
 	}
 	dev_dbg(&m->pdev->dev, "STOCK_CONFIG_SUBMITTED: %u original/PHY-derived entries\n", count);
 free:
+	if (mt_sta_enabled(m))
+		m->sta_config = NULL;
 	kfree(records);
 out:
 	if (ret) {
@@ -175,12 +186,33 @@ static noinline_for_stack int mt_publish_policy(struct mt7932 *m,
 	ret = mt_request(m, 0x0f, true, true, false, body, reg->length);
 	if (ret)
 		return ret;
+	if (mt_sta_enabled(m))
+		m->sta_pages = m->sta_lowered = 0;
 	for (i = 0; i < MT7932_POLICY_TABLES; i++) {
-		ret = mt_request(m, 0x5d, true, true, false, policy->table[i], policy->length[i]);
+		const u8 *table = policy->table[i];
+
+		/* Tables 1 to 9 hold the limit of every rate on every channel. */
+		if (mt_sta_enabled(m) && i >= 1 && i <= 9) {
+			if (policy->length[i] > sizeof(body))
+				return -EINVAL;
+			memcpy(body, table, policy->length[i]);
+			ret = mt7932_sta_cap_page(body, policy->length[i]);
+			if (ret < 0)
+				return ret;
+			m->sta_lowered += ret;
+			mt7932_sta_quieter_page(body, mt_sta_quieter());
+			table = body;
+		}
+		ret = mt_request(m, 0x5d, true, true, false, table, policy->length[i]);
 		if (ret)
 			return ret;
+		if (mt_sta_enabled(m) && i >= 1 && i <= 9)
+			m->sta_pages++;
 	}
 	m->six_power_valid = false;
+	/* The mac80211 station has no 6 GHz, so it needs no limits for it. */
+	if (mt_sta_enabled(m))
+		return 0;
 	m->six_legacy_channels = policy->legacy_channels;
 	for (i = 0; i < policy->six_pages; i++) {
 		memcpy(body, policy->six_page[i], policy->six_length[i]);
@@ -318,7 +350,8 @@ static void mt_policy_disable(struct mt7932 *m, const struct mt7932_policy *poli
 		struct ieee80211_channel *channel = mt_channel(m, i);
 		bool forbidden = !mt7932_policy_permits(policy, channel->band, channel->hw_value);
 
-		if (!forbidden && channel->band == NL80211_BAND_6GHZ) {
+		if (!forbidden && !mt_sta_enabled(m) &&
+		    channel->band == NL80211_BAND_6GHZ) {
 			const struct ieee80211_reg_rule *rule;
 
 			/* The rule may be in cfg80211's own domain. */
@@ -537,6 +570,173 @@ static void mt_policy_report(struct mt7932 *m, const struct mt7932_policy_choice
 		 mt7932_policy_fallback_reason(choice->fallback));
 }
 
+/* Called only after mt7932_policy_select() validated all lengths, versions,
+ * counts, band tags and country fields. Check the rest of the published
+ * J7RP legacy layout before any SET. The 5 GHz rows include bonded centers.
+ */
+static bool mt_sta_legacy_tables(const struct mt7932_policy *policy)
+{
+	static const u8 five[] = {
+		36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64,
+		100, 102, 104, 106, 108, 110, 112, 114, 116, 118, 120, 122,
+		124, 126, 128, 132, 134, 136, 138, 140, 142, 144, 149, 151,
+		153, 155, 157, 159, 161, 163, 165, 167, 169, 171, 173, 175,
+		177, 181,
+	};
+	static const u8 fixed[][4] = {
+		{ 4, 2, 0, 5 }, { 20, 1, 1, 1 }, { 13, 1, 1, 4 }, { 17, 1, 1, 2 },
+	};
+	unsigned int i, j;
+
+	for (i = 0; i < policy->modes; i++) {
+		const u8 *p = policy->mode[i];
+		unsigned int n = get_unaligned_le32(p + 4);
+
+		for (j = 0; j < n; j++)
+			if (!p[8 + j] || p[8 + j] > 0x7f)
+				return false;
+		if (memchr_inv(p + 8 + n, 0, 320 - n))
+			return false;
+	}
+	for (i = 1; i <= 9; i++) {
+		const u8 *page = policy->table[i];
+
+		for (j = 0; j < page[4]; j++) {
+			u8 ch = i <= 2 ? (i - 1) * 8 + j + 1 : five[(i - 3) * 8 + j];
+
+			if (page[44 + j * 122] != ch)
+				return false;
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(fixed); i++) {
+		const u8 *p = policy->table[i ? i + 9 : 0];
+		unsigned int start = i == 1 ? 10 : 8;
+
+		if (memcmp(p + 4, fixed[i], 4) || memchr_inv(p + start, 0, 44 - start))
+			return false;
+	}
+	for (i = 0; i < 20; i++)
+		if (policy->table[10][44 + 5 * i] != i)
+			return false;
+	for (i = 0; i < 17; i++)
+		if (policy->table[12][44 + 13 * i] != i)
+			return false;
+	return !memchr_inv(policy->table[0] + 404, 0, 128) && !policy->table[11][57];
+}
+
+/* Locate an exact 5 GHz primary row in the ordered 53-row band-2 tables. */
+static const u8 *mt_sta_5g_row(const struct mt7932_policy *policy,
+				unsigned int primary)
+{
+	unsigned int i, j;
+
+	for (i = 3; i <= 9; i++) {
+		const u8 *page = policy->table[i];
+
+		for (j = 0; j < page[4]; j++) {
+			const u8 *row = page + 44 + 122 * j;
+
+			if (row[0] == primary)
+				return row;
+		}
+	}
+	return NULL;
+}
+
+/* The full policy file of the country, with every channel of the station in it. */
+static bool mt_sta_policy(const struct mt7932 *m, const struct mt7932_policy_choice *c)
+{
+	return !c->error && !c->fallback;
+}
+
+/* The requested snapshot is unfiltered and the package is released after
+ * startup. Keep only the checked intersections in the generation's receipt.
+ * Neither a populated cell nor successful submission authorizes TX.
+ */
+static int mt_sta_check_policy(const struct mt7932 *m, const struct mt7932_reg_snapshot *reg,
+				const struct mt7932_policy *policy,
+				struct mt7932_policy_choice *choice)
+{
+	const u8 *d = reg->domain;
+	unsigned int i, j, prev = 0;
+	u16 mask = 0;
+	u32 mask5 = 0;
+
+	choice->listen_mask = 0;
+	choice->listen_mask5 = 0;
+	if (reg->error || choice->error || choice->fallback ||
+	    memcmp(choice->alpha2, reg->alpha2, 2) || memcmp(choice->domain, d, 2))
+		return -EACCES;
+	if (!memcmp(reg->alpha2, "00", 2)) {
+		if (choice->source != MT7932_POLICY_WORLD || choice->version != 1 ||
+		    memcmp(d, "XZ", 2))
+			return -EACCES;
+	} else if (!mt7932_policy_country(reg->alpha2) || !memcmp(d, "XZ", 2) ||
+		   memcmp(reg->alpha2, d, 2) ||
+		   !((choice->source == MT7932_POLICY_V1 && choice->version == 1) ||
+		     (choice->source == MT7932_POLICY_V2 && choice->version == 2) ||
+		     (choice->source == MT7932_POLICY_V4 && choice->version == 4))) {
+		return -EACCES;
+	}
+	if ((!d[8] && !d[9]) || d[8] > MT7932_CHANNELS_2G ||
+	    d[9] > MT7932_CHANNELS_5G || d[10] || d[4] != 1 ||
+	    d[5] != mt_sta_5g_bw(m) ||
+	    reg->length != 12 + 8 * (d[8] + d[9] + d[10]) ||
+	    !mt_sta_legacy_tables(policy))
+		return -EINVAL;
+
+	for (i = 0; i < d[8]; i++) {
+		const u8 *entry = d + 12 + 8 * i, *row;
+		unsigned int ch = get_unaligned_le16(entry);
+
+		if (ch <= prev || ch > MT7932_CHANNELS_2G ||
+		    get_unaligned_le16(entry + 2) || reg->power[ch - 1] != 20 ||
+		    !mt7932_sta_may_listen(get_unaligned_le32(entry + 4)))
+			return -EACCES;
+		prev = ch;
+		row = policy->table[1 + (ch - 1) / 8] + 44 + 122 * ((ch - 1) % 8);
+		/* At least one populated CCK or OFDM cell on this primary. */
+		for (j = 1; j <= 4; j++)
+			if (row[j] != MT7932_POLICY_NOT_PERMITTED && row[j] != 0x7f)
+				break;
+		if (j > 4) {
+			/* The station leaves out what the table doesn't limit. */
+			if (mt_sta_enabled(m))
+				continue;
+			return -EACCES;
+		}
+		mask |= BIT(ch - 1);
+	}
+	prev = 0;
+	for (i = 0; i < d[9]; i++) {
+		const u8 *entry = d + 12 + 8 * (d[8] + i), *row;
+		unsigned int ch = get_unaligned_le16(entry);
+		int slot = mt7932_channel_5g_index(ch);
+
+		if (ch <= prev || slot < 0 || get_unaligned_le16(entry + 2) ||
+		    reg->power[MT7932_CHANNELS_2G + slot] != 20 ||
+		    !mt7932_sta_may_listen(get_unaligned_le32(entry + 4)))
+			return -EACCES;
+		prev = ch;
+		row = mt_sta_5g_row(policy, ch);
+		if (!row)
+			return -EACCES;
+		/* Rate projection puts CCK at index 1 and OFDM at indices 2..4. */
+		for (j = 2; j <= 4; j++)
+			if (row[j] != MT7932_POLICY_NOT_PERMITTED && row[j] != 0x7f)
+				break;
+		if (j > 4) {
+			if (mt_sta_enabled(m))
+				continue;
+			return -EACCES;
+		}
+		mask5 |= BIT(slot);
+	}
+	choice->listen_mask = mask;
+	choice->listen_mask5 = mask5;
+	return 0;
+}
+
 static void mt_startup_work(struct work_struct *work)
 {
 	struct mt7932 *m = container_of(work, struct mt7932, startup_work);
@@ -592,7 +792,15 @@ static void mt_startup_work(struct work_struct *work)
 			flush_work(&m->scan_finish_work);
 			flush_work(&m->cal_work);
 		}
+		if (mt_sta_enabled(m)) {
+			/* reg_pending closes new submissions. Join a racing queue_work(). */
+			mutex_lock(&m->command_mutex);
+			mutex_unlock(&m->command_mutex);
+			flush_work(&m->cal_work);
+		}
 		ret = reg->error;
+		if (mt_sta_enabled(m) && !mt_sta_leave_for_country(m))
+			ret = -EBUSY;
 		if (READ_ONCE(m->retired_scan_seq))
 			ret = -EBUSY;
 		memset(&file, 0, sizeof(file));
@@ -609,6 +817,10 @@ static void mt_startup_work(struct work_struct *work)
 				      mt7932_policy_select(&loader, reg, policy,
 							   &file, &choice) :
 				      -ENOMEM;
+			if (!ret && mt_sta_enabled(m))
+				ret = mt_sta_check_policy(m, reg, policy, &choice);
+			if (!ret && mt_sta_enabled(m) && !mt_sta_policy(m, &choice))
+				ret = -EACCES;
 			mt_policy_report(m, &choice, ret);
 			if (!ret)
 				mt_policy_disable(m, policy, generation);
@@ -618,7 +830,11 @@ static void mt_startup_work(struct work_struct *work)
 			goto next;
 		if (!ret) {
 			submitted = true;
+			if (mt_sta_enabled(m))
+				m->sta_policy = policy;
 			ret = mt_publish_policy(m, reg, policy);
+			if (mt_sta_enabled(m))
+				m->sta_policy = NULL;
 			if (!ret && !m->startup_started)
 				ret = mt_startup_once(m);
 			/* A partial SET sequence is not a rollback. Only missing or
@@ -628,8 +844,16 @@ static void mt_startup_work(struct work_struct *work)
 		spin_lock_irqsave(&m->response_lock, flags);
 		if (!ret && (m->stopping || m->link_failed || m->cal_state.error))
 			ret = m->cal_state.error ?: -EIO;
-		if (ret && submitted) {
+		if (!ret && mt_sta_enabled(m) && generation != m->reg_generation)
+			ret = -ESTALE;
+		/* For our station a pass that a newer country has overtaken hasn't failed. That
+		 * one's pass follows and loads everything, until then nothing goes out.
+		 */
+		if (ret && submitted && !(mt_sta_enabled(m) && generation != m->reg_generation)) {
 			WRITE_ONCE(m->policy_failed, true);
+			/* The station gives the radio away, once, so also in the first pass. */
+			if (mt_sta_enabled(m))
+				mt_sta_broken_locked(m, "a country was only partly loaded", ret);
 			/* The firmware holds half a country. Not when the first
 			 * pass of a load fails, which would restart it forever.
 			 */
@@ -660,6 +884,7 @@ static void mt_startup_work(struct work_struct *work)
 		spin_unlock_irqrestore(&m->response_lock, flags);
 next:
 		mt_rf_settled(m);
+		mt_sta_settled(m);
 		mutex_unlock(&m->command_mutex);
 		if (file.handle)
 			mt_policy_put(m, &file);
@@ -667,9 +892,44 @@ next:
 	}
 }
 
+#ifdef MT7932_SOFTMAC
+/* After a deep sleep: send the country and all power pages once more, and wait.
+ * Until every page has gone out again nothing may transmit. A country that came while the
+ * Mac fell asleep is still pending, this pass loads it.
+ */
+int mt_policy_again(struct mt7932 *m)
+{
+	unsigned long flags;
+	bool ok;
+
+	spin_lock_irqsave(&m->response_lock, flags);
+	ok = m->startup_started && !m->policy_failed && !m->link_failed;
+	if (ok) {
+		m->sta_pages = 0;
+		m->reg_generation++;
+		WRITE_ONCE(m->reg_pending, true);
+	}
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	if (!ok)
+		return -EIO;
+	schedule_work(&m->startup_work);
+	flush_work(&m->startup_work);
+	spin_lock_irqsave(&m->response_lock, flags);
+	/* Yet another one since then has its own pass, and sending waits for that. */
+	ok = mt_rf_allowed(m) || (!m->policy_failed && !m->link_failed && m->reg_pending &&
+				  m->reg_attempted != m->reg_generation);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	return ok ? 0 : -EIO;
+}
+#endif
+
 static void mt_regulatory_notify(struct wiphy *wiphy, struct regulatory_request *request)
 {
-	struct mt7932 *m = mt_from_wiphy(wiphy);
+	mt_regulatory_update(mt_from_wiphy(wiphy), request);
+}
+
+void mt_regulatory_update(struct mt7932 *m, struct regulatory_request *request)
+{
 	struct mt7932_reg_snapshot reg = {};
 	unsigned long irqflags;
 	unsigned int i, count = 0;
@@ -698,7 +958,7 @@ static void mt_regulatory_notify(struct wiphy *wiphy, struct regulatory_request 
 	if (!memcmp(reg.alpha2, "00", 2))
 		memcpy(reg.domain, "XZ", 2);
 	reg.domain[4] = 1; /* 2 GHz remains 20 MHz. */
-	reg.domain[5] = mt7932_domain_5g_bw();
+	reg.domain[5] = mt_sta_enabled(m) ? mt_sta_5g_bw(m) : mt7932_domain_5g_bw();
 	reg.domain[6] = 2;
 	for (i = 0; i < MT7932_CHANNELS; i++) {
 		struct ieee80211_channel *channel = mt_channel(m, i);
@@ -708,7 +968,8 @@ static void mt_regulatory_notify(struct wiphy *wiphy, struct regulatory_request 
 			const struct ieee80211_reg_rule *rule;
 
 			rule = freq_reg_info(m->wiphy, MHZ_TO_KHZ(channel->center_freq));
-			if (!IS_ERR(rule) && !(rule->flags & NL80211_RRF_NO_IR))
+			if (!IS_ERR(rule) && !(rule->flags & NL80211_RRF_NO_IR) &&
+			    !mt_sta_enabled(m))
 				flags &= ~IEEE80211_CHAN_NO_IR;
 		}
 
@@ -722,6 +983,26 @@ static void mt_regulatory_notify(struct wiphy *wiphy, struct regulatory_request 
 		 * A channel with a restriction the driver cannot honour is left
 		 * out of the firmware domain and disabled for cfg80211 instead.
 		 */
+		if (mt_sta_enabled(m)) {
+			bool ok = false;
+
+			if (i < MT7932_CHANNELS_2G) {
+				ok = channel->band == NL80211_BAND_2GHZ &&
+				     channel->hw_value == i + 1 &&
+				     channel->center_freq == 2412 + 5 * i;
+			} else if (i < MT7932_CHANNELS_2G + MT7932_CHANNELS_5G) {
+				unsigned int primary = mt7932_channel_5g(i - MT7932_CHANNELS_2G);
+
+				ok = channel->band == NL80211_BAND_5GHZ &&
+				     channel->hw_value == primary &&
+				     channel->center_freq == 5000 + 5 * primary;
+			}
+			if (!ok || channel->freq_offset || channel->max_reg_power < 20 ||
+			    channel->max_power != 20 || !mt7932_sta_may_listen(flags)) {
+				channel->flags |= IEEE80211_CHAN_DISABLED;
+				continue;
+			}
+		}
 		if (flags & (IEEE80211_CHAN_NO_OFDM | IEEE80211_CHAN_NO_20MHZ |
 			     IEEE80211_CHAN_IR_CONCURRENT) ||
 		    (channel->band != NL80211_BAND_6GHZ &&
@@ -805,7 +1086,9 @@ static void mt_regulatory_notify(struct wiphy *wiphy, struct regulatory_request 
 			complete(&m->discovery_done);
 		}
 	}
-	if (!m->idle.requested && READ_ONCE(m->interface_registered))
+	if (!m->idle.requested &&
+	    (READ_ONCE(m->interface_registered) ||
+	     (mt_sta_enabled(m) && READ_ONCE(m->wiphy_registered))))
 		schedule_work(&m->startup_work);
 	spin_unlock_irqrestore(&m->response_lock, irqflags);
 	dev_dbg(&m->pdev->dev, "REGULATORY_REQUEST: %c%c initiator=%u generation=%u\n",
@@ -850,6 +1133,9 @@ int mt_register_regulatory_gate(struct mt7932 *m)
 
 	INIT_WORK(&m->startup_work, mt_startup_work);
 	m->reg_pending = true;
+	if (mt_sta_enabled(m))
+		return mt_sta_register(m);
+
 	m->wiphy = wiphy_new(&mt_cfg_ops, sizeof(m));
 	if (!m->wiphy)
 		return -ENOMEM;

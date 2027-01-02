@@ -23,6 +23,7 @@
 #include <linux/mutex.h>
 #include <net/cfg80211.h>
 #include "firmware.h"
+#include "softmac-start.h"
 #include "calibration.h"
 #include "packet.h"
 #include "awdl.h"
@@ -65,10 +66,23 @@ struct mt7932_ring {
 	u32 reg;
 	u16 count, head, tail, queued;
 	u16 slots, used;
+	u16 sleep_cpu, sleep_dma;
+	bool rx_failed;
 	bool partial;
 };
 
 struct mt7932 {
+	/* Only used by the mac80211 station. */
+	struct mt7932_sta *sta;
+	struct mt7932_soft_boot boot;
+	bool cal_5g_verified;
+	/* While they are being sent: what the text of CID 70 and ca may be. */
+	const u8 *sta_config;
+	unsigned int sta_config_count;
+	const struct mt7932_policy *sta_policy;
+	/* Rate pages sent with the station's cap, and cells it lowered. */
+	unsigned int sta_pages, sta_lowered;
+	atomic64_t sta_refused;	/* commands that the station has no use for */
 	struct pci_dev *pdev;
 	void __iomem *bar;
 	struct mt7932_ring tx[19], rx[9];
@@ -108,8 +122,10 @@ struct mt7932 {
 	struct completion hif_done;
 	int hif_result;
 	u32 hif_glo;
+	u32 sched[24];		/* the queue map before a deep sleep */
 	/* hif_suspended stops new work; hif_gate then closes the BAR to all but the control. */
 	bool hif_waiting, hif_suspending, hif_suspended, hif_gate;
+	int hif_error;		/* the first thing that failed on the way into the last sleep */
 	bool ram_config;
 	bool runtime_epoch;
 	bool runtime_cal_valid;
@@ -255,6 +271,8 @@ struct mt7932 {
 	u8 *data_headers, *data_payloads;
 	dma_addr_t data_headers_dma, data_payloads_dma;
 	bool data_live[512], data_token[512], data_retired[512];
+	u16 data_tries[512];	/* only while a list of returned buffers is read */
+	u16 data_slot[512];	/* the buffer, which is the token, of each ring slot */
 	/* Both TX0 producers, under data_lock. DMA DONE is independent. */
 	unsigned int tx_tokens_pending;
 	unsigned long tx_progress;
@@ -343,6 +361,11 @@ static inline unsigned int mt7932_beacon_loss_ms(u16 beacon_tu)
 	return DIV_ROUND_UP(beacon_tu * 1024U * MT7932_BEACON_LOSS_COUNT, 1000);
 }
 
+/* CID f6, the firmware's side of the link. Two bytes say stop (1) or start (0). */
+#define MT7932_HIF_PCIE		2
+#define MT7932_HIF_IDLE		2
+#define MT7932_HIF_LENGTH	36
+
 bool mt_rf_allowed(struct mt7932 *m);
 bool mt_rf_settling(struct mt7932 *m);
 void mt_rf_settled(struct mt7932 *m);
@@ -350,6 +373,104 @@ void mt_retry_missing_policy(struct mt7932 *m);
 int mt_6g_connect_policy(struct mt7932 *m, const struct mt7932_6g_ap *ap);
 void mt_reg_apply_deferred_locked(struct mt7932 *m);
 void mt_policy_debugfs_init(struct mt7932 *m);
+/*
+ * Two modules are built from these files: the shipped station, whose firmware makes the
+ * connection, and the optional one, where mac80211 does. Known when compiling, so
+ * neither carries the other's code.
+ */
+#ifdef MT7932_SOFTMAC
+static inline bool mt_sta_enabled(const struct mt7932 *m)
+{
+	return true;
+}
+
+int mt_sta_register(struct mt7932 *m);
+void mt_sta_broken_locked(struct mt7932 *m, const char *reason, int error);
+void mt_sta_stop_host(struct mt7932 *m);
+void mt_sta_free(struct mt7932 *m);
+void mt_sta_start_failed(struct mt7932 *m);
+void mt_sta_close(struct mt7932 *m);
+void mt_sta_fault_locked(struct mt7932 *m);
+void mt_sta_lost(struct mt7932 *m);
+bool mt_sta_policy_ok_locked(struct mt7932 *m);
+u8 mt_sta_5g_bw(const struct mt7932 *m);
+bool mt_sta_leave_for_country(struct mt7932 *m);
+void mt_sta_settled(struct mt7932 *m);
+u32 mt_sta_quieter(void);
+bool mt_sta_tx_ok_locked(struct mt7932 *m);
+bool mt_sta_command_ok(struct mt7932 *m, u8 cid, u8 ext, bool runtime, bool set);
+bool mt_sta_admit(struct mt7932 *m, u8 cid, const u8 *wire, size_t length);
+bool mt_sta_event(struct mt7932 *m, const struct mt7932_event *event);
+void mt_sta_rx(struct mt7932 *m, const u8 *packet, size_t length);
+bool mt_sta_rx_piece(struct mt7932 *m, unsigned int ring, const u8 *packet, size_t length,
+		     bool last);
+void mt_sta_tx_done(struct mt7932 *m, const u8 *packet, size_t length);
+void mt_sta_tx_free(struct mt7932 *m, const u8 *packet, size_t length);
+void mt_sta_tx_token(struct mt7932 *m, unsigned int token, u16 tries,
+		     struct sk_buff_head *done);
+void mt_sta_tx_back(struct mt7932 *m, unsigned int returned);
+void mt_sta_tx_sent(struct mt7932 *m, struct sk_buff_head *done);
+void mt_sta_rx_end(struct mt7932 *m);
+#else
+static inline u8 mt_sta_5g_bw(const struct mt7932 *m)
+{
+	return 1;
+}
+
+static inline bool mt_sta_enabled(const struct mt7932 *m)
+{
+	return false;
+}
+
+static inline bool mt_sta_tx_ok_locked(struct mt7932 *m)
+{
+	return false;
+}
+
+static inline bool mt_sta_rx_piece(struct mt7932 *m, unsigned int ring, const u8 *packet,
+				   size_t length, bool last)
+{
+	return false;
+}
+
+static inline u32 mt_sta_quieter(void) { return 0; }
+static inline int mt_sta_register(struct mt7932 *m) { return -EOPNOTSUPP; }
+static inline void mt_sta_stop_host(struct mt7932 *m) {}
+static inline void mt_sta_free(struct mt7932 *m) {}
+static inline void mt_sta_start_failed(struct mt7932 *m) {}
+static inline bool mt_sta_leave_for_country(struct mt7932 *m) { return true; }
+static inline void mt_sta_settled(struct mt7932 *m) {}
+
+static inline bool mt_sta_command_ok(struct mt7932 *m, u8 cid, u8 ext, bool runtime, bool set)
+{
+	return true;
+}
+
+static inline bool mt_sta_admit(struct mt7932 *m, u8 cid, const u8 *wire, size_t length)
+{
+	return true;
+}
+
+static inline bool mt_sta_event(struct mt7932 *m, const struct mt7932_event *event)
+{
+	return false;
+}
+
+static inline void mt_sta_rx(struct mt7932 *m, const u8 *packet, size_t length) {}
+static inline void mt_sta_rx_end(struct mt7932 *m) {}
+static inline void mt_sta_broken_locked(struct mt7932 *m, const char *reason, int error) {}
+static inline void mt_sta_fault_locked(struct mt7932 *m) {}
+static inline void mt_sta_lost(struct mt7932 *m) {}
+static inline void mt_sta_tx_done(struct mt7932 *m, const u8 *packet, size_t length) {}
+static inline void mt_sta_tx_free(struct mt7932 *m, const u8 *packet, size_t length) {}
+static inline void mt_sta_tx_token(struct mt7932 *m, unsigned int token, u16 tries,
+				   struct sk_buff_head *done) {}
+static inline void mt_sta_tx_back(struct mt7932 *m, unsigned int returned) {}
+static inline void mt_sta_tx_sent(struct mt7932 *m, struct sk_buff_head *done) {}
+#endif
+int mt_submit_frame(struct mt7932 *m, const u8 *frame, size_t length);
+void mt_regulatory_update(struct mt7932 *m, struct regulatory_request *request);
+void mt_cal_work(struct work_struct *work);
 int mt_net_open(struct net_device *netdev);
 int mt_request_input(struct mt7932 *m, const struct firmware **fw, const char *name);
 /* response_lock held; closes RF admission and reports terminal host state. */
@@ -371,6 +492,11 @@ void *mt_alloc(struct mt7932 *m, size_t size, dma_addr_t *dma);
 void mt_tx_clean(struct mt7932_ring *q);
 /* Far longer than the firmware needs to read a command, unless it has stopped. */
 #define MT7932_TX_WAIT_MS 2000
+/* Live station only: for the chip to fetch a command, and to answer one. With
+ * two looks at the events before the question that stays below two seconds.
+ */
+#define MT7932_STA_WAIT_MS 400
+#define MT7932_STA_REPLY_MS 1000
 int mt_tx_wait(struct mt7932 *m, struct mt7932_ring *q, unsigned int queued,
 	       unsigned int timeout_ms);
 int mt_request_ext(struct mt7932 *m, u8 cid, u8 ext, bool runtime, bool set, bool wait,
@@ -378,6 +504,7 @@ int mt_request_ext(struct mt7932 *m, u8 cid, u8 ext, bool runtime, bool set, boo
 int mt_request(struct mt7932 *m, u8 cid, bool runtime, bool set, bool wait,
 		      const void *payload, size_t length);
 void mt_transport_snapshot(struct mt7932 *m);
+bool mt_runtime_rx_pending(struct mt7932 *m);
 int mt_recovery_gate(struct mt7932 *m);
 int mt_cal_procedure(struct mt7932 *m, struct mt7932_cal_piece *pieces,
 				    unsigned int count, unsigned int logical, u8 context_version);
@@ -391,6 +518,7 @@ void mt_data_reset(struct mt7932 *m);
 void mt_data_timeout(struct net_device *netdev, unsigned int queue);
 void mt_data_clean_locked(struct mt7932 *m);
 void mt_data_kick_locked(struct mt7932 *m);
+void mt_data_unsend_locked(struct mt7932 *m);
 void mt_data_clean(struct mt7932 *m);
 void mt_bss_presence(struct mt7932 *m, const struct mt7932_event *event);
 void mt_data_complete(struct mt7932 *m, const u8 *packet, size_t length);
@@ -441,6 +569,7 @@ void mt_cqm_signal(struct mt7932 *m, int signal);
 int mt_set_power_mgmt(struct wiphy *wiphy, struct net_device *netdev,
 		      bool enabled, int timeout);
 void mt_power_work(struct work_struct *work);
+int mt_policy_again(struct mt7932 *m);
 int mt_power_init(struct mt7932 *m);
 int mt_power_submit(struct mt7932 *m, u8 mode);
 #ifdef CONFIG_PM
@@ -452,5 +581,24 @@ void mt_wow_arm(struct mt7932 *m);
 int mt_wow_disarm(struct mt7932 *m);
 void mt_wow_reason_event(struct mt7932 *m, const struct mt7932_event *event);
 void mt_wow_work(struct work_struct *work);
+
+/* Which quota group the hardware queues 0 to 7 give their buffers back to, for every
+ * place that writes or checks the map. The station sends the queues of all four
+ * traffic classes through ring 0, and that one takes from group 0. With a group of
+ * their own nothing came back to it, and the ring stopped after its 512.
+ */
+#ifdef MT7932_SOFTMAC
+#define MT7932_QUEUE_GROUPS	0x76540000
+#else
+#define MT7932_QUEUE_GROUPS	0x76543210
+#endif
+
+/* The buffer, which is the token, of a ring slot. Only mac80211's frames come back in
+ * another order than they went out.
+ */
+static inline u16 mt_slot_token(const struct mt7932 *m, unsigned int slot)
+{
+	return mt_sta_enabled(m) ? m->data_slot[slot] : slot;
+}
 
 #endif

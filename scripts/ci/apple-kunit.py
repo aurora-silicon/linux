@@ -175,6 +175,8 @@ SUITES = [
      ['--kernel_args=panic_on_warn=1']),
     ('mt7932-awdl', 'drivers/net/wireless/mediatek/mt7932/awdl-kunit.config', False,
      ['drivers/net/wireless/mediatek/mt7932/'], []),
+    ('mt7932-softmac', 'drivers/net/wireless/mediatek/mt7932/sta-rate.kunitconfig', False,
+     ['drivers/net/wireless/mediatek/mt7932/', 'drivers/net/wireless/mediatek/mt7932-sta-*'], []),
     ('mt7932-bt-pcie', 'drivers/bluetooth/mt7932_bt_pcie.kunitconfig', False,
      ['drivers/bluetooth/mt7932_bt_pcie*', 'include/linux/mt7932.h'], []),
     ('asahi', 'drivers/gpu/drm/asahi/.kunitconfig', True, ['drivers/gpu/drm/asahi/', 'include/uapi/drm/asahi_drm.h', 'rust/'], []),
