@@ -170,6 +170,7 @@ struct apple_dcp {
 	struct apple_connector *connector, *typec_connector;
 	struct dptx_port dptxport[2];
 	struct mutex hpd_mutex, tb_lock;
+	struct { struct mutex lock; } dcpavserv;
 	int relink_lock;
 	struct dcp_relink_state relink;
 	bool typec_cable_connected, typec_crtc_off, external_native, main_display;
@@ -246,6 +247,7 @@ static void dcp_desktop_metadata_new_sink(struct apple_dcp *d) { (void)d; }
 static void dcp_mode_invalidate(void *s) { (void)s; }
 static void dcp_firmware_metadata_connection(struct apple_dcp *d, u64 g, bool on)
 { (void)d; (void)g; (void)on; }
+static void dcpavserv_edid_unplug(struct apple_dcp *d) { (void)d; }
 static void iomfb_m4_ext_relink_lost(struct apple_dcp *d) { (void)d; }
 static void dcp_t8132_hpd_low(struct apple_dcp *d, u32 p) { (void)d; (void)p; }
 static void complete(int *done) { (*done)++; }

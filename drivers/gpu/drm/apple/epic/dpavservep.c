@@ -686,15 +686,20 @@ static void dcpavserv_edid_retry_work(struct work_struct *work)
 	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
 					     dcpavserv.edid_retry_wq);
 	struct apple_connector *con;
-	bool current_instance;
 
 	guard(mutex)(&dcp->hpd_mutex);
-	scoped_guard(mutex, &dcp->dcpavserv.lock)
-		current_instance = dcpavserv_edid_service_current(dcp,
-							  dcp->dcpavserv.edid_retry_epoch);
+	guard(mutex)(&dcp->dcpavserv.lock);
+	/*
+	 * Unplug can reset the retry budget without retiring the service.
+	 * If a new read has already rearmed the timer while this callback
+	 * waited for the locks, let that timer issue the next hotplug.
+	 */
+	if (!dcp->dcpavserv.edid_retries || delayed_work_pending(&dcp->dcpavserv.edid_retry_wq) ||
+	    !dcpavserv_edid_service_current(dcp, dcp->dcpavserv.edid_retry_epoch))
+		return;
+
 	con = dcp->connector;
-	/* A new instance or a new sink is probed by its own hotplug. */
-	if (current_instance && !READ_ONCE(dcp->quiescing) && con &&
+	if (!READ_ONCE(dcp->quiescing) && con &&
 	    READ_ONCE(con->dcp) == to_platform_device(dcp->dev))
 		schedule_work(&con->hotplug_wq);
 }
@@ -737,6 +742,13 @@ void dcpavserv_edid_retry_reset(struct apple_dcp *dcp)
 	lockdep_assert_held(&dcp->dcpavserv.lock);
 	dcp->dcpavserv.edid_retries = 0;
 	dcp->dcpavserv.edid_failures = 0;
+}
+
+void dcpavserv_edid_unplug(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->dcpavserv.lock);
+	dcp->dcpavserv.edid_unplugs++;
+	dcpavserv_edid_retry_reset(dcp);
 }
 
 bool dcpavserv_edid_failed(struct apple_dcp *dcp, u64 epoch)
