@@ -297,6 +297,20 @@ enum drm_aurora_feat_compat_flags {
  */
 #define DRM_AURORA_FEAT_G18_CONSTANT_SCRATCH		(1ULL << 33)
 
+/* Bit 34 is reserved for DRM_AURORA_FEAT_COMPUTE_EXACT_PRIOR. */
+
+/*
+ * DRM_AURORA_FEAT_END_TIMESTAMP_COPIES (advertised in feat_compat):
+ * DRM_AURORA_PKT_RENDER and DRM_AURORA_PKT_COMPUTE packets accept one
+ * DRM_AURORA_SUB_END_TIMESTAMP_COPIES sub-block carrying up to
+ * DRM_AURORA_MAX_TIMESTAMP_COPIES 8-byte-aligned GPU VAs written at command
+ * completion with the fragment-end or compute-end timestamp.
+ *
+ * Kept outside enum drm_aurora_feat_compat_flags so bits 0..31 retain
+ * their 32-bit enum type.
+ */
+#define DRM_AURORA_FEAT_END_TIMESTAMP_COPIES		(1ULL << 35)
+
 enum drm_aurora_sched_tier {
 	DRM_AURORA_TIER_CLASSIC		= 1, /* M3 Pro, M4 (firmware 27.2) */
 	DRM_AURORA_TIER_SKSM_HAL200	= 2, /* A18 Pro */
@@ -640,6 +654,7 @@ enum drm_aurora_sub_type {
 	DRM_AURORA_SUB_SCRATCH_HELPERS	= 6, /* Tier 3 shader spill helpers */
 	DRM_AURORA_SUB_G18_COMPUTE_RESOURCES = 7, /* HAL400 compute dispatch resources */
 	DRM_AURORA_SUB_G18_RENDER_RESOURCES = 8, /* HAL400 render scratch resources */
+	DRM_AURORA_SUB_END_TIMESTAMP_COPIES = 9, /* Additional end-timestamp GPU VAs */
 };
 
 /*
@@ -848,6 +863,19 @@ struct drm_aurora_sub_timestamps {
 	__u64 compute_start_va;
 	__u64 compute_end_va;
 };
+
+#define DRM_AURORA_MAX_TIMESTAMP_COPIES	8
+
+/*
+ * DRM_AURORA_SUB_END_TIMESTAMP_COPIES payload: an array the sub-block header's
+ * count long (at least 1 and at most DRM_AURORA_MAX_TIMESTAMP_COPIES) of __u64
+ * 8-byte-aligned GPU VAs, written at command completion with frag_end (for
+ * DRM_AURORA_PKT_RENDER) or compute_end (for DRM_AURORA_PKT_COMPUTE).
+ * At most one sub-block per packet; duplicate VAs within a packet are permitted
+ * and each is written on completion. Invalid counts, misaligned VAs, zero VAs,
+ * or wrapping ranges fail decode with EINVAL, and unmapped, read-only, or
+ * userptr VAs fail KICK with EINVAL.
+ */
 
 /*
  * DRM_AURORA_SUB_RESOURCES payload: an array the sub-block header's count long

@@ -972,6 +972,7 @@ impl AuroraFile {
         }
         reg.topo
             .fill_device_info(reg.spec, reg.fw.fw_version(), args);
+        args.feat_compat |= uapi::DRM_AURORA_FEAT_END_TIMESTAMP_COPIES as u64;
         if reg.ledger.capacity != 0 {
             (args.memory_limit, args.client_memory_limit) = reg.ledger.commitment_limits();
         }
