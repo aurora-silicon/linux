@@ -539,6 +539,8 @@ static int dcp_typec_route_take(struct apple_dcp_typec_route *route,
 		iomfb_m4_ext_idle_release(dcp);
 		return ret;
 	}
+	/* Before anything below reaches the Type-C display. */
+	dcp_hdmi_leave_pipeline(dcp);
 
 	if (dcp->fixed_route_selected) {
 		ret = mux_control_deselect(dcp->fixed_xbar);
@@ -625,8 +627,6 @@ static int dcp_typec_route_take(struct apple_dcp_typec_route *route,
 		return ret;
 	}
 
-	/* Nothing held for the HDMI display may reach the Type-C sink. */
-	dcp_hdmi_drop_hold(dcp, "a Type-C display takes the pipeline");
 	dcp_modes_begin_attachment(dcp);
 	apple_connector_edid_set_live(dcp->connector, false);
 	dcp->phy = route->phy;
@@ -669,17 +669,30 @@ static int dcp_typec_route_take(struct apple_dcp_typec_route *route,
 	return 0;
 }
 
-/* -EBUSY while the pipeline helps another display and is still in use there. */
+/*
+ * -EBUSY while the pipeline helps another display and is still in use there.
+ *
+ * Nobody connects a display on the pipeline while it changes hands, or releases one. The
+ * fabric lock does not see to that: dcp_poweron() connects the HDMI display without it, and
+ * dcp_crtc_poweroff() releases it. Both ask for the flag under hpd_mutex. Once it is down
+ * again, the route tells.
+ */
 int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 				    struct mux_control *xbar)
 {
+	struct apple_dcp *dcp = route->dcp;
+	bool retiring = READ_ONCE(dcp->typec_follow_retiring);
 	int ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcp_typec_route_activate, route, xbar);
-	if (!dcp_peer_claim_v27(route->dcp))
+	if (!dcp_peer_claim_v27(dcp))
 		return -EBUSY;
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		WRITE_ONCE(dcp->typec_follow_retiring, true);
 	ret = dcp_typec_route_take(route, xbar);
-	dcp_peer_claim_done_v27(route->dcp);
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		WRITE_ONCE(dcp->typec_follow_retiring, retiring);
+	dcp_peer_claim_done_v27(dcp);
 	return ret;
 }
 

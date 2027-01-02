@@ -216,8 +216,8 @@ struct apple_dcp {
 	bool ext26_pm_preparing, external_stopped, external_stop_deferred;
 	struct work_struct ext26_blank_work;
 	u64 external_crtc_generation;
-	struct mutex hpd_mutex, hdmi_off_lock;
-	bool hdmi_off_ready, hdmi_crtc_off;
+	struct mutex hpd_mutex;
+	bool hdmi_crtc_off;
 	struct { struct mutex lock; struct iomfb_scanout_h17p *next_scanout; int dropped; bool stopped; } iomfb;
 	struct dcp_present_state_h17p present_state_h17p;
 	struct apple_connector *connector;
@@ -248,6 +248,7 @@ static void dcp_indicator_swap_abort(struct apple_dcp *d) { (void)d; indicator_a
 static void dcp_drm_crtc_vblank(struct apple_crtc *c) { (void)c; vblanks++; }
 static void dcp_queue_hotplug(struct apple_connector *c) { hotplugs++; hotplugged = c; }
 static void dcp_mode_invalidate(void *m) { (void)m; invalidates++; }
+static void dcp_hdmi_set_crtc(struct apple_dcp *d, bool on) { d->hdmi_crtc_off = !on && d->hdmi_hpd; }
 static void dcp_takeover_adopt_proven(struct apple_dcp *d) { (void)d; }
 static void dcp_unarm_retained_framebuffers(struct apple_dcp *d, u32 id) { (void)d; (void)id; unarmed++; }
 static void dcp_backlight_desktop_finish(struct apple_dcp *d, u32 id, bool a, bool b)
@@ -296,7 +297,7 @@ static int dcp_external_stop_locked(struct apple_dcp *d, u64 g) { (void)d; (void
 static void dcp_external_crtc_released(struct apple_dcp *d) { (void)d; abort(); }
 static bool hdmi_present;
 static int gpiod_get_value_cansleep(void *g) { (void)g; return hdmi_present; }
-static void disconnected_hpd_event(struct apple_connector *c) { (void)c; }
+static void dcp_fixed_display_gone(struct apple_dcp *d) { (void)d; }
 static void dcp_typec_crtc_turned_off(struct apple_dcp *d)
 {
 	scoped_guard(mutex, &d->hpd_mutex) {
@@ -533,10 +534,8 @@ static void live_outputs(void)
 	for (unsigned int i = 0; i < 3; i++) {
 		d = pipe(types[i]);
 		hdmi_present = true;
-		if (types[i] == DRM_MODE_CONNECTOR_HDMIA) {
-			d->hdmi_off_ready = true;
+		if (types[i] == DRM_MODE_CONNECTOR_HDMIA)
 			d->hdmi_hpd = &hdmi_present;
-		}
 		accept();
 		d->swap_watchdog_wq.pending = true;
 		dcp_poweroff(&pdev);

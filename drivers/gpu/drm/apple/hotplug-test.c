@@ -34,6 +34,9 @@ struct hotplug_fixture {
 	unsigned int detects;
 	unsigned int mode_probes;
 	bool notification_locked;
+	/* Enabling the CRTC sets its mode, on a firmware that takes every mode. */
+	bool sets_mode;
+	int modeset_ret;
 };
 
 static enum drm_connector_status hotplug_detect(struct drm_connector *connector, bool force)
@@ -95,7 +98,25 @@ static const struct drm_crtc_funcs hotplug_crtc_funcs = {
 	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
 };
 
+static void hotplug_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
+{
+	struct hotplug_fixture *fixture = container_of(to_apple_crtc(crtc)->dcp,
+						       struct hotplug_fixture, pipeline);
+	struct dcp_mode_state *state = &fixture->dcp.mode_state;
+
+	if (!fixture->sets_mode)
+		return;
+	if (state->unplug_held) {
+		fixture->modeset_ret = dcp_crtc_atomic_modeset(crtc, commit);
+		return;
+	}
+	dcp_mode_begin(state);
+	dcp_mode_finish(state, true, &fixture->connector.connected);
+	fixture->modeset_ret = 0;
+}
+
 static const struct drm_crtc_helper_funcs hotplug_crtc_helper_funcs = {
+	.atomic_enable = hotplug_crtc_enable,
 };
 
 static void hotplug_assign_crtc(struct kunit *test, struct hotplug_fixture *fixture,
@@ -355,6 +376,42 @@ static void hotplug_hdmi_before_modeset(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fixture->notifications, 2U);
 	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_BAD);
 	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 0U);
+}
+
+/*
+ * The CRTC of an HDMI display comes on while its unplug is held: the mode set and
+ * the hotplug work of anything else wait for the plug, which sets the mode.
+ */
+static void hotplug_hdmi_held_unplug(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	struct apple_connector *connector = &fixture->connector;
+	struct apple_dcp *dcp = &fixture->dcp;
+
+	dcp->fixed_connector = connector;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->hdmi_hpd = (struct gpio_desc *)1;
+	mutex_init(&dcp->external_lock);
+	connector->base.status = connector_status_connected;
+	connector->connected = true;
+	fixture->sets_mode = true;
+
+	KUNIT_ASSERT_TRUE(test, dcp_mode_hold_unplug(&dcp->mode_state, &connector->connected));
+	dcp_mode_set_crtc(&dcp->mode_state, true);
+	hotplug_assign_crtc(test, fixture, true);
+	KUNIT_EXPECT_EQ(test, fixture->modeset_ret, -EAGAIN);
+
+	dcp_hotplug(&connector->hotplug_wq);
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_GOOD);
+	KUNIT_EXPECT_EQ(test, dcp->hotplug_retrains, 0U);
+
+	KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&dcp->mode_state, true, &connector->connected),
+			(unsigned int)DCP_HOTPLUG_NOTIFY);
+	dcp_hotplug(&connector->hotplug_wq);
+	KUNIT_EXPECT_EQ(test, fixture->modeset_ret, 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->mode_state.valid));
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_GOOD);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(connector->connected));
 }
 
 static void hotplug_retrain_typec_crtc_off(struct kunit *test)
@@ -750,6 +807,7 @@ static struct kunit_case hotplug_test_cases[] = {
 	KUNIT_CASE(hotplug_dp_before_modeset),
 	KUNIT_CASE(hotplug_inactive_crtc),
 	KUNIT_CASE(hotplug_hdmi_before_modeset),
+	KUNIT_CASE(hotplug_hdmi_held_unplug),
 	KUNIT_CASE(hotplug_retrain_typec_crtc_off),
 	KUNIT_CASE(hotplug_unrouted),
 	KUNIT_CASE(hotplug_forced_on),

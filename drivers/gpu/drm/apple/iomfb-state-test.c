@@ -149,6 +149,179 @@ static void dcp_mode_withdraw_modeset_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, state.valid);
 }
 
+/* The driver finds the display gone during a mode set: no plug from before brings it back. */
+static void dcp_mode_disconnect_test(struct kunit *test)
+{
+	struct dcp_mode_state state = { .valid = true };
+	bool connected = true;
+
+	spin_lock_init(&state.lock);
+	dcp_mode_begin(&state);
+	KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&state, false, &connected), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&state, true, &connected), 0U);
+	dcp_mode_disconnect(&state, &connected);
+	KUNIT_EXPECT_FALSE(test, connected);
+	KUNIT_EXPECT_EQ(test, dcp_mode_finish(&state, true, &connected),
+			(unsigned int)DCP_HOTPLUG_VBLANK);
+	KUNIT_EXPECT_FALSE(test, connected);
+	KUNIT_EXPECT_FALSE(test, state.valid);
+
+	/* One that comes after that does. */
+	dcp_mode_begin(&state);
+	dcp_mode_disconnect(&state, &connected);
+	KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&state, true, &connected), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_mode_finish(&state, false, &connected),
+			(unsigned int)DCP_HOTPLUG_NOTIFY);
+	KUNIT_EXPECT_TRUE(test, connected);
+}
+
+/* An unplug is held only for a display that its connector shows. */
+static void dcp_mode_hold_test(struct kunit *test)
+{
+	struct dcp_mode_state state = { .valid = true };
+	bool connected = true;
+
+	spin_lock_init(&state.lock);
+	KUNIT_EXPECT_TRUE(test, dcp_mode_set_crtc(&state, true));
+	KUNIT_EXPECT_FALSE(test, dcp_mode_set_crtc(&state, true));
+	KUNIT_EXPECT_TRUE(test, dcp_mode_hold_unplug(&state, &connected));
+	KUNIT_EXPECT_TRUE(test, connected);
+	KUNIT_EXPECT_FALSE(test, state.valid);
+	/* With the CRTC on, the plug asks for the mode that is lost, once. */
+	KUNIT_EXPECT_TRUE(test, dcp_mode_end_hold(&state));
+	KUNIT_EXPECT_FALSE(test, dcp_mode_end_hold(&state));
+	KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&state, true, &connected),
+			(unsigned int)DCP_HOTPLUG_NOTIFY);
+	KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&state, true, &connected), 0U);
+
+	/* With the CRTC off it does not: the mode is set as the CRTC comes on. */
+	KUNIT_EXPECT_TRUE(test, dcp_mode_set_crtc(&state, false));
+	KUNIT_EXPECT_TRUE(test, dcp_mode_hold_unplug(&state, &connected));
+	KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&state, true, &connected), 0U);
+	KUNIT_EXPECT_FALSE(test, state.unplug_held);
+	KUNIT_EXPECT_TRUE(test, dcp_mode_set_crtc(&state, true));
+
+	connected = false;
+	KUNIT_EXPECT_FALSE(test, dcp_mode_hold_unplug(&state, &connected));
+	connected = true;
+	/* An unplug on its way to the connector is not held again, whatever comes after it. */
+	dcp_mode_begin(&state);
+	dcp_mode_hotplug(&state, false, &connected);
+	KUNIT_EXPECT_FALSE(test, dcp_mode_hold_unplug(&state, &connected));
+	KUNIT_EXPECT_EQ(test, dcp_mode_finish(&state, true, &connected),
+			(unsigned int)(DCP_HOTPLUG_VBLANK | DCP_HOTPLUG_NOTIFY));
+	KUNIT_EXPECT_FALSE(test, connected);
+	KUNIT_EXPECT_FALSE(test, state.unplug_held);
+}
+
+/* Unplug, plug and unplug within one mode set: the last one is held. */
+static void dcp_mode_hold_again_test(struct kunit *test)
+{
+	struct dcp_mode_state state = { .crtc_on = true };
+	bool connected = true;
+
+	spin_lock_init(&state.lock);
+	dcp_mode_begin(&state);
+	KUNIT_EXPECT_TRUE(test, dcp_mode_hold_unplug(&state, &connected));
+	KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&state, true, &connected), 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_mode_hold_unplug(&state, &connected));
+	KUNIT_EXPECT_EQ(test, dcp_mode_finish(&state, true, &connected),
+			(unsigned int)DCP_HOTPLUG_NOTIFY);
+	KUNIT_EXPECT_FALSE(test, state.valid);
+	KUNIT_EXPECT_TRUE(test, state.unplug_held);
+	KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&state, true, &connected),
+			(unsigned int)DCP_HOTPLUG_NOTIFY);
+}
+
+/* Everything else that ends a hold leaves nothing for the next plug to do. */
+static void dcp_mode_hold_over_test(struct kunit *test)
+{
+	struct dcp_mode_state state = { .valid = true, .crtc_on = true };
+	bool connected = true;
+
+	spin_lock_init(&state.lock);
+	/* It is reported after all. */
+	dcp_mode_hold_unplug(&state, &connected);
+	KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&state, false, &connected),
+			(unsigned int)(DCP_HOTPLUG_VBLANK | DCP_HOTPLUG_NOTIFY));
+	KUNIT_EXPECT_FALSE(test, connected);
+	KUNIT_EXPECT_FALSE(test, state.unplug_held);
+	KUNIT_EXPECT_FALSE(test, state.awaits_plug);
+
+	/* The driver finds the display gone. */
+	connected = true;
+	dcp_mode_hold_unplug(&state, &connected);
+	dcp_mode_disconnect(&state, &connected);
+	KUNIT_EXPECT_FALSE(test, connected);
+	KUNIT_EXPECT_FALSE(test, state.unplug_held);
+	KUNIT_EXPECT_FALSE(test, state.awaits_plug);
+
+	/* The connector goes. */
+	connected = true;
+	dcp_mode_hold_unplug(&state, &connected);
+	KUNIT_EXPECT_TRUE(test, dcp_mode_drop_hold(&state));
+	KUNIT_EXPECT_FALSE(test, dcp_mode_drop_hold(&state));
+	KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&state, true, &connected), 0U);
+}
+
+/* The mode set of a CRTC that comes on over a held unplug waits for the plug. */
+static void dcp_mode_await_plug_test(struct kunit *test)
+{
+	struct dcp_mode_state state = { .valid = true };
+	bool connected = true;
+
+	spin_lock_init(&state.lock);
+	KUNIT_EXPECT_FALSE(test, dcp_mode_await_plug(&state, &connected));
+	dcp_mode_hold_unplug(&state, &connected);
+	dcp_mode_set_crtc(&state, true);
+	KUNIT_EXPECT_TRUE(test, dcp_mode_await_plug(&state, &connected));
+	/* Also if its pipe is powered on once more. */
+	KUNIT_EXPECT_FALSE(test, dcp_mode_set_crtc(&state, true));
+	KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&state, true, &connected),
+			(unsigned int)DCP_HOTPLUG_NOTIFY);
+	KUNIT_EXPECT_FALSE(test, dcp_mode_await_plug(&state, &connected));
+	dcp_mode_begin(&state);
+	KUNIT_EXPECT_EQ(test, dcp_mode_finish(&state, true, &connected), 0U);
+	KUNIT_EXPECT_TRUE(test, state.valid);
+
+	/* Not if the CRTC goes off again meanwhile. */
+	dcp_mode_hold_unplug(&state, &connected);
+	KUNIT_EXPECT_TRUE(test, dcp_mode_await_plug(&state, &connected));
+	dcp_mode_set_crtc(&state, false);
+	KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&state, true, &connected), 0U);
+
+	/* A display that is gone has no mode set either. */
+	dcp_mode_disconnect(&state, &connected);
+	KUNIT_EXPECT_TRUE(test, dcp_mode_await_plug(&state, &connected));
+	KUNIT_EXPECT_FALSE(test, state.awaits_plug);
+}
+
+/*
+ * The unplug comes just before a mode set begins, after that looked for one. Not
+ * every firmware's refusal is known as such, so the mode set may seem to succeed.
+ */
+static void dcp_mode_hold_before_begin_test(struct kunit *test)
+{
+	struct dcp_mode_state state = { .valid = true, .crtc_on = true };
+	bool connected = true;
+
+	spin_lock_init(&state.lock);
+	for (int completed = 0; completed < 2; completed++) {
+		KUNIT_ASSERT_FALSE(test, dcp_mode_await_plug(&state, &connected));
+		dcp_mode_hold_unplug(&state, &connected);
+		dcp_mode_begin(&state);
+		KUNIT_EXPECT_EQ(test, dcp_mode_finish(&state, completed, &connected),
+				(unsigned int)DCP_HOTPLUG_NOTIFY);
+		KUNIT_EXPECT_FALSE(test, state.valid);
+		KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&state, true, &connected),
+				(unsigned int)DCP_HOTPLUG_NOTIFY);
+		/* The mode set that the plug asks for stands. */
+		dcp_mode_begin(&state);
+		KUNIT_EXPECT_EQ(test, dcp_mode_finish(&state, true, &connected), 0U);
+		KUNIT_EXPECT_TRUE(test, state.valid);
+	}
+}
+
 /*
  * J473 (T8112) external pipe: 360 MHz provider clock. 2560x1440 at 165 Hz
  * (666.46 MHz pixel clock) fits; 180 Hz (727.05 MHz) and 240 Hz (969.4 MHz)
@@ -256,6 +429,12 @@ static struct kunit_case dcp_mode_cases[] = {
 	KUNIT_CASE(dcp_mode_disconnected_test),
 	KUNIT_CASE(dcp_mode_withdraw_idle_test),
 	KUNIT_CASE(dcp_mode_withdraw_modeset_test),
+	KUNIT_CASE(dcp_mode_disconnect_test),
+	KUNIT_CASE(dcp_mode_hold_test),
+	KUNIT_CASE(dcp_mode_hold_again_test),
+	KUNIT_CASE(dcp_mode_hold_over_test),
+	KUNIT_CASE(dcp_mode_await_plug_test),
+	KUNIT_CASE(dcp_mode_hold_before_begin_test),
 	{ }
 };
 

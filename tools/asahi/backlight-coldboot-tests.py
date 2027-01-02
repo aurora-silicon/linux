@@ -139,8 +139,8 @@ POWER_STUB(iomfb_v26_6_poweron)
 POWER_STUB(iomfb_v14_7_poweron)
 POWER_STUB(av_service_connect)
 POWER_STUB(av_service_disconnect)
-/* The fixed-HDMI standby hold (dcp.c) has its own apple-dcp fixtures. */
-POWER_STUB(dcp_hdmi_off_hold_end)
+/* The unplugs held for an HDMI display: dcp-hdmi-held-unplug-tests.py. */
+static void dcp_hdmi_set_crtc(struct apple_dcp *p, bool on) { (void)p; assert(on); }
 /* The T8142 external-display hold (dcp.c) is tested on hardware. */
 POWER_STUB(dcp_ext_hold)
 static void cancel_delayed_work_sync(struct delayed_work *p) { (void)p; }
@@ -155,6 +155,7 @@ static int dcp_dptx_connect(struct apple_dcp *p,int n) { (void)p;(void)n;return 
 static void dcp_typec_claim(struct apple_dcp *p) { (void)p; }
 static int dcp_ext_idle_wake(struct apple_dcp *p) { (void)p;return 0; }
 static void dcp_hdmi_powered_on(struct apple_dcp *p) { (void)p; }
+static void dcp_hdmi_connect_retry_schedule(struct apple_dcp *p) { (void)p; }
 static void dcp_queue_typec_reconnect(struct apple_dcp *p,int n) { (void)p;(void)n; }
 static void dcp_hdcp_link_changed(struct apple_dcp *p) { (void)p; }
 static unsigned long wait_for_completion_timeout(int *p,unsigned long n) { (void)p;return n; }
