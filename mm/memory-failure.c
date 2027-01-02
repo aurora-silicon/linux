@@ -380,6 +380,7 @@ static void shake_page(struct page *page)
 static unsigned long dev_pagemap_mapping_shift(struct vm_area_struct *vma,
 		unsigned long address)
 {
+	struct mm_struct *mm = vma->vm_mm;
 	unsigned long ret = 0;
 	pgd_t *pgd;
 	p4d_t *p4d;
@@ -389,28 +390,28 @@ static unsigned long dev_pagemap_mapping_shift(struct vm_area_struct *vma,
 	pte_t ptent;
 
 	VM_BUG_ON_VMA(address == -EFAULT, vma);
-	pgd = pgd_offset(vma->vm_mm, address);
+	pgd = pgd_offset(mm, address);
 	if (!pgd_present(*pgd))
 		return 0;
-	p4d = p4d_offset(pgd, address);
-	if (!p4d_present(*p4d))
+	p4d = p4d_offset_mm(mm, pgd, address);
+	if (!p4d_present_mm(mm, *p4d))
 		return 0;
-	pud = pud_offset(p4d, address);
+	pud = pud_offset_mm(mm, p4d, address);
 	if (!pud_present(*pud))
 		return 0;
 	if (pud_trans_huge(*pud))
-		return PUD_SHIFT;
-	pmd = pmd_offset(pud, address);
+		return pud_shift_mm(mm);
+	pmd = pmd_offset_mm(mm, pud, address);
 	if (!pmd_present(*pmd))
 		return 0;
 	if (pmd_trans_huge(*pmd))
-		return PMD_SHIFT;
-	pte = pte_offset_map(pmd, address);
+		return pmd_shift_mm(mm);
+	pte = pte_offset_map_mm(mm, pmd, address);
 	if (!pte)
 		return 0;
 	ptent = ptep_get(pte);
 	if (pte_present(ptent))
-		ret = PAGE_SHIFT;
+		ret = mm_page_shift(mm);
 	pte_unmap(pte);
 	return ret;
 }
@@ -776,9 +777,9 @@ static int check_hwpoisoned_entry(pte_t pte, unsigned long addr, short shift,
 {
 	unsigned long pfn = 0;
 	unsigned long hwpoison_vaddr;
-	unsigned long mask;
+	bool present = pte_present(pte);
 
-	if (pte_present(pte)) {
+	if (present) {
 		pfn = pte_pfn(pte);
 	} else {
 		const softleaf_t entry = softleaf_from_pte(pte);
@@ -787,11 +788,29 @@ static int check_hwpoisoned_entry(pte_t pte, unsigned long addr, short shift,
 			pfn = softleaf_to_pfn(entry);
 	}
 
-	mask = ~((1UL << (shift - PAGE_SHIFT)) - 1);
-	if (!pfn || pfn != (poisoned_pfn & mask))
+	if (!pfn)
 		return 0;
 
-	hwpoison_vaddr = addr + ((poisoned_pfn - pfn) << PAGE_SHIFT);
+	if (shift <= PAGE_SHIFT) {
+		if (pfn != poisoned_pfn)
+			return 0;
+		hwpoison_vaddr = addr;
+	} else {
+		unsigned long nr_pages = 1UL << (shift - PAGE_SHIFT);
+		unsigned long mask = ~(nr_pages - 1);
+
+		if (present) {
+			if (poisoned_pfn < pfn ||
+			    poisoned_pfn - pfn >= nr_pages)
+				return 0;
+			hwpoison_vaddr = addr + ((poisoned_pfn - pfn) << PAGE_SHIFT);
+		} else {
+			if ((pfn & mask) != (poisoned_pfn & mask))
+				return 0;
+			hwpoison_vaddr = addr + ((poisoned_pfn & ~mask) << PAGE_SHIFT);
+		}
+	}
+
 	set_to_kill(tk, hwpoison_vaddr, shift);
 	return 1;
 }
@@ -826,6 +845,9 @@ static int hwpoison_pte_range(pmd_t *pmdp, unsigned long addr,
 			      unsigned long end, struct mm_walk *walk)
 {
 	struct hwpoison_walk *hwp = walk->private;
+	struct mm_struct *mm = walk->vma->vm_mm;
+	unsigned int page_shift = mm_page_shift(mm);
+	unsigned long page_size = 1UL << page_shift;
 	int ret = 0;
 	pte_t *ptep, *mapped_pte;
 	spinlock_t *ptl;
@@ -837,13 +859,14 @@ static int hwpoison_pte_range(pmd_t *pmdp, unsigned long addr,
 		goto out;
 	}
 
-	mapped_pte = ptep = pte_offset_map_lock(walk->vma->vm_mm, pmdp,
-						addr, &ptl);
-	if (!ptep)
+	addr = ALIGN_DOWN(addr, page_size);
+	mapped_pte = pte_offset_map_lock(mm, pmdp, addr, &ptl);
+	if (!mapped_pte)
 		goto out;
+	ptep = mapped_pte;
 
-	for (; addr != end; ptep++, addr += PAGE_SIZE) {
-		ret = check_hwpoisoned_entry(ptep_get(ptep), addr, PAGE_SHIFT,
+	for (; addr < end; ptep++, addr += page_size) {
+		ret = check_hwpoisoned_entry(ptep_get(ptep), addr, page_shift,
 					     hwp->pfn, &hwp->tk);
 		if (ret == 1)
 			break;
@@ -3090,3 +3113,7 @@ retry:
 
 	return ret;
 }
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST)
+#include "user-subpage-memory-failure-test.c"
+#endif
