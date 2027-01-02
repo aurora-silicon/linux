@@ -185,7 +185,7 @@ struct apple_dcp {
     struct audiosrv_data *audiosrv;
     struct {bool connected;} dptxport[1];
     bool external_link_ready, typec_cable_connected, hdmi_hpd, active_typec_route;
-    bool adopted_dptx_up;
+    bool adopted_dptx_up, hdmi_hpd_dropped, crashed;
 };
 static bool native, v27, reported_plugged;
 static int call_ret, hook;
@@ -261,12 +261,17 @@ int main(void)
     av_service_disconnect(&dcp);
     assert(!asrv.is_open && calls == 2 && last_cmd == 5 && disconnects == 1 && !retires);
 
-    /* An audio owner, firmware 27 native link: one start per instance. */
+    /* An audio owner, firmware 27 native link: one start per instance once link ready. */
     native = v27 = true;
     dcp.hdmi_hpd = dcp.dptxport[0].connected = true;
     av_service_connect(&dcp);
-    assert(!reported_plugged); /* Provisional display request. */
+    assert(!reported_plugged && v27_starts == 0 && asrv.v27_boot_gen == 0);
     dcp.external_link_ready = true;
+    dcp.hdmi_hpd_dropped = true;
+    assert(!av_native_sink_present(&dcp));
+    av_service_connect(&dcp);
+    assert(v27_starts == 0 && asrv.v27_boot_gen == 0 && connects == 2);
+    dcp.hdmi_hpd_dropped = false;
     av_service_connect(&dcp);
     assert(reported_plugged);
     assert(v27_starts == 1 && asrv.v27_boot_gen == 1 && connects == 3);
@@ -276,10 +281,26 @@ int main(void)
     assert(!av_native_sink_present(&dcp));
     dcp.typec_cable_connected = true;
     assert(av_native_sink_present(&dcp));
+    dcp.hdmi_hpd_dropped = true;
+    assert(av_native_sink_present(&dcp));
+    dcp.hdmi_hpd_dropped = false;
+    dcp.active_typec_route = false;
+    dcp.typec_cable_connected = false;
     dcp.dptxport[0].connected = false;
     assert(!av_native_sink_present(&dcp));
     av_service_disconnect(&dcp);
     assert(disconnects == 2 && releases == 1 && closes == 1 && calls == 2);
+
+    /* Classic link: fixed-HDMI HPD drop and crashed DCP suppress Open. */
+    native = v27 = false;
+    dcp.hdmi_hpd_dropped = true;
+    av_service_connect(&dcp);
+    assert(calls == 2 && !asrv.is_open && connects == 3);
+    dcp.hdmi_hpd_dropped = false;
+    dcp.crashed = true;
+    av_service_connect(&dcp);
+    assert(calls == 2 && !asrv.is_open && connects == 3);
+    dcp.crashed = false;
 
     /* No published audio service yet: nothing to call. */
     asrv.srv = NULL;

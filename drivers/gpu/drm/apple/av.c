@@ -1174,6 +1174,8 @@ static void av_v27_start(struct apple_dcp *dcp, struct apple_epic_service *srv)
 		struct apple_epic_service *to = c->video ? video : srv;
 		u8 body[0x40] = {}, reply[0x40];
 
+		if (READ_ONCE(dcp->crashed))
+			break;
 		if (!to) {
 			dev_warn(dcp->dev, "audiosrv: no video interface for its calls\n");
 			continue;
@@ -1186,8 +1188,11 @@ static void av_v27_start(struct apple_dcp *dcp, struct apple_epic_service *srv)
 				put_unaligned_le32(c->arg[j], body + 0x20 + 4 * j);
 			ret = av_audiosrv_call(to, c->command, body, c->len, 0, reply, c->len);
 		}
-		if (ret)
+		if (ret) {
 			dev_warn(dcp->dev, "audiosrv: start call %u failed: %d\n", c->command, ret);
+			if (ret == -ETIMEDOUT || ret == -ENODEV || ret == -ESHUTDOWN)
+				break;
+		}
 	}
 	if (video)
 		afk_service_put(video);
@@ -1393,7 +1398,8 @@ static bool av_native_sink_present(struct apple_dcp *dcp)
 		return false;
 
 	return READ_ONCE(dcp->typec_cable_connected) ||
-	       (dcp->hdmi_hpd && !READ_ONCE(dcp->active_typec_route));
+	       (dcp->hdmi_hpd && !READ_ONCE(dcp->active_typec_route) &&
+		!READ_ONCE(dcp->hdmi_hpd_dropped));
 }
 #endif
 
@@ -1411,6 +1417,15 @@ void av_service_connect(struct apple_dcp *dcp)
 	 * (dcp_cec_init_avep()), with no audio owner.
 	 */
 	if (!asrv)
+		return;
+	/*
+	 * Do not open or start an audio interface on a crashed DCP or while a
+	 * fixed HDMI sink's HPD is down: sending Open or catalog queries into
+	 * a tearing-down video interface can assert the firmware.
+	 */
+	if (READ_ONCE(dcp->crashed) ||
+	    (!READ_ONCE(dcp->active_typec_route) &&
+	     READ_ONCE(dcp->hdmi_hpd_dropped)))
 		return;
 
 	scoped_guard(rwsem_write, &asrv->srv_rwsem) {
@@ -1442,9 +1457,13 @@ void av_service_connect(struct apple_dcp *dcp)
 	 * mode is set, and the modeset connects again once the display is on.
 	 */
 	if (dcp_audiosrv_native_link(dcp->dev)) {
+		bool sink_present;
+
 		if (dcp_is_v14_7_external(dcp) && !iomfb_v14_7_external_powered(dcp))
 			goto out;
-		if (dcp_is_v27_external(dcp) || dcp_is_iboot_audio(dcp)) {
+		sink_present = av_native_sink_present(dcp);
+		if (sink_present &&
+		    (dcp_is_v27_external(dcp) || dcp_is_iboot_audio(dcp))) {
 			u64 gen;
 
 			scoped_guard(rwsem_read, &asrv->srv_rwsem)
@@ -1457,7 +1476,7 @@ void av_service_connect(struct apple_dcp *dcp)
 		scoped_guard(mutex, &asrv->plug_lock) {
 			if (asrv->audio_dev)
 				dcpaud_connect(asrv->audio_dev,
-					       asrv->plugged && av_native_sink_present(dcp));
+					       asrv->plugged && sink_present);
 		}
 		goto out;
 	}

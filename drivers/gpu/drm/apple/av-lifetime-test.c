@@ -1057,6 +1057,15 @@ static void av_lifetime_v27_sink_needs_link(struct kunit *test)
 
 	dcp->hdmi_hpd = (struct gpio_desc *)test;
 	KUNIT_EXPECT_TRUE(test, av_native_sink_present(dcp));
+	dcp->hdmi_hpd_dropped = true;
+	KUNIT_EXPECT_FALSE(test, av_native_sink_present(dcp));
+	dcp->active_typec_route = (struct apple_dcp_typec_route *)test;
+	dcp->typec_cable_connected = true;
+	KUNIT_EXPECT_TRUE(test, av_native_sink_present(dcp));
+	dcp->active_typec_route = NULL;
+	dcp->typec_cable_connected = false;
+	dcp->hdmi_hpd_dropped = false;
+	KUNIT_EXPECT_TRUE(test, av_native_sink_present(dcp));
 	dcp->external_link_ready = false;
 	KUNIT_EXPECT_FALSE(test, av_native_sink_present(dcp));
 }
@@ -1305,6 +1314,189 @@ static void av_lifetime_adopted_display_left_alone_test(struct kunit *test)
 	av_life_classic_cur = NULL;
 }
 
+/*
+ * Classic av_service_connect() must not send Open while fixed-HDMI HPD has
+ * dropped or after DCP crash, must not let a stale HDMI drop block a Type-C
+ * route on a hybrid pipeline, and must open once HDMI HPD returns.
+ */
+static void av_lifetime_connect_guards_hdmi_drop_and_crash_test(struct kunit *test)
+{
+	struct av_life_test *t = av_life_setup(test, av_life_owner_fn);
+	struct av_life_classic_ctx *c;
+	struct apple_epic_service *srv;
+
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, srv);
+
+	t->ep->dcp = t->dcp;
+	t->dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	t->asrv->cmds = dcp_av_audio_cmds_v13_5;
+	t->asrv->reports_stopped = true;
+	spin_lock_init(&srv->lock);
+	srv->ep = t->ep;
+	srv->channel = 5;
+	srv->enabled = true;
+	srv->users = 1;
+
+	c->dcp = t->dcp;
+	av_life_classic_cur = c;
+	kunit_activate_static_stub(test, av_audiosrv_classic_call,
+				   av_life_classic_call_stub);
+
+	av_audiosrv_init(srv, "DCPAVAudioInterface", "audio", 0);
+	KUNIT_ASSERT_PTR_EQ(test, t->asrv->srv, srv);
+
+	/* Fixed-HDMI HPD dropped: skip Open until HPD returns. */
+	t->dcp->hdmi_hpd = (struct gpio_desc *)test;
+	t->dcp->hdmi_hpd_dropped = true;
+	av_service_connect(t->dcp);
+	KUNIT_EXPECT_EQ(test, atomic_read(&c->open_calls), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->asrv->is_open));
+
+	/* Crashed DCP: skip Open even after HPD clears. */
+	t->dcp->hdmi_hpd_dropped = false;
+	t->dcp->crashed = true;
+	av_service_connect(t->dcp);
+	KUNIT_EXPECT_EQ(test, atomic_read(&c->open_calls), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->asrv->is_open));
+
+	/* Hybrid pipeline with an active Type-C route ignores stale HDMI HPD drop. */
+	t->dcp->crashed = false;
+	t->dcp->hdmi_hpd_dropped = true;
+	t->dcp->active_typec_route = (struct apple_dcp_typec_route *)test;
+	av_service_connect(t->dcp);
+	KUNIT_EXPECT_EQ(test, atomic_read(&c->open_calls), 1);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(t->asrv->is_open));
+
+	/* Reset and verify normal fixed-HDMI recovery once hdmi_hpd_dropped clears. */
+	WRITE_ONCE(t->asrv->is_open, false);
+	t->dcp->active_typec_route = NULL;
+	t->dcp->hdmi_hpd_dropped = false;
+	av_service_connect(t->dcp);
+	KUNIT_EXPECT_EQ(test, atomic_read(&c->open_calls), 2);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(t->asrv->is_open));
+
+	t->asrv->srv = NULL;
+	afk_service_put(srv);
+	av_life_classic_cur = NULL;
+}
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+struct av_life_v27_start_ctx {
+	unsigned int osobject_calls;
+	unsigned int method_calls;
+	int fail_ret;
+};
+
+static struct av_life_v27_start_ctx *av_life_v27_cur;
+
+static int av_life_v27_osobject_stub(struct apple_epic_service *srv, u16 group,
+				     u32 command, void *output,
+				     size_t output_maxsize, size_t *output_size)
+{
+	av_life_v27_cur->osobject_calls++;
+	return av_life_v27_cur->fail_ret;
+}
+
+static int av_life_v27_call_stub(struct apple_epic_service *srv, u32 command,
+				 const void *body, size_t body_len,
+				 size_t body_pad, void *reply, size_t reply_len)
+{
+	av_life_v27_cur->method_calls++;
+	return av_life_v27_cur->fail_ret;
+}
+
+/*
+ * Firmware 27 native audio must defer av_v27_start() (and its v27_boot_gen
+ * latch) until the sink handshake is ready and HDMI HPD is not dropped, and
+ * av_v27_start() must abort early on fatal transport errors or DCP crash.
+ */
+static void av_lifetime_v27_start_waits_for_sink_and_aborts_fatal_test(struct kunit *test)
+{
+	struct av_life_test *t = av_life_setup(test, av_life_owner_fn);
+	struct av_life_v27_start_ctx *v;
+	struct apple_epic_service *srv, *video;
+
+	v = kunit_kzalloc(test, sizeof(*v), GFP_KERNEL);
+	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
+	video = kunit_kzalloc(test, sizeof(*video), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, v);
+	KUNIT_ASSERT_NOT_NULL(test, srv);
+	KUNIT_ASSERT_NOT_NULL(test, video);
+
+	t->ep->dcp = t->dcp;
+	t->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	t->dcp->hw.num_dptx_ports = 1;
+	t->dcp->hw.dptx_endpoint = DPTX_ENDPOINT_V2;
+	t->dcp->hdmi_hpd = (struct gpio_desc *)test;
+	t->dcp->dptxport[0].connected = true;
+	t->asrv->reports_stopped = true;
+	spin_lock_init(&srv->lock);
+	spin_lock_init(&video->lock);
+	srv->ep = t->ep;
+	srv->enabled = true;
+	srv->users = 1;
+	video->ep = t->ep;
+	video->enabled = true;
+	video->users = 1;
+	t->asrv->video_srv = video;
+
+	av_life_v27_cur = v;
+	kunit_activate_static_stub(test, dcp_audiosrv_osobject_call,
+				   av_life_v27_osobject_stub);
+	kunit_activate_static_stub(test, av_audiosrv_call,
+				   av_life_v27_call_stub);
+
+	av_audiosrv_init(srv, "dcpav-audio-interface-epic", "audio", 0);
+	KUNIT_ASSERT_EQ(test, t->asrv->gen, 1ULL);
+
+	/* Provisional announcement before external_link_ready: do not start or latch. */
+	av_service_connect(t->dcp);
+	KUNIT_EXPECT_EQ(test, v->osobject_calls, 0U);
+	KUNIT_EXPECT_EQ(test, v->method_calls, 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(t->asrv->v27_boot_gen), 0ULL);
+
+	/* Ready link with HDMI HPD dropped: still do not start or latch. */
+	t->dcp->external_link_ready = true;
+	t->dcp->hdmi_hpd_dropped = true;
+	av_service_connect(t->dcp);
+	KUNIT_EXPECT_EQ(test, v->osobject_calls, 0U);
+	KUNIT_EXPECT_EQ(test, v->method_calls, 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(t->asrv->v27_boot_gen), 0ULL);
+
+	/* Once HPD is back and link is ready: start runs once and latches gen. */
+	t->dcp->hdmi_hpd_dropped = false;
+	av_service_connect(t->dcp);
+	KUNIT_EXPECT_EQ(test, v->osobject_calls, 4U);
+	KUNIT_EXPECT_EQ(test, v->method_calls, 5U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(t->asrv->v27_boot_gen), 1ULL);
+
+	/* Fatal transport timeout aborts av_v27_start() on the first call. */
+	v->osobject_calls = 0;
+	v->method_calls = 0;
+	v->fail_ret = -ETIMEDOUT;
+	av_v27_start(t->dcp, srv);
+	KUNIT_EXPECT_EQ(test, v->osobject_calls, 1U);
+	KUNIT_EXPECT_EQ(test, v->method_calls, 0U);
+
+	/* Crashed DCP stops av_v27_start() before issuing any calls. */
+	v->osobject_calls = 0;
+	v->fail_ret = 0;
+	t->dcp->crashed = true;
+	av_v27_start(t->dcp, srv);
+	KUNIT_EXPECT_EQ(test, v->osobject_calls, 0U);
+	KUNIT_EXPECT_EQ(test, v->method_calls, 0U);
+
+	t->asrv->srv = NULL;
+	t->asrv->video_srv = NULL;
+	afk_service_put(srv);
+	afk_service_put(video);
+	av_life_v27_cur = NULL;
+}
+#endif
+
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 static void av_life_replace_wait_fn(struct work_struct *work)
 {
@@ -1441,8 +1633,10 @@ static struct kunit_case av_lifetime_cases[] = {
 	KUNIT_CASE(av_lifetime_unbind_null_drvdata_test),
 	KUNIT_CASE(av_lifetime_concurrent_disconnect_single_close_test),
 	KUNIT_CASE(av_lifetime_adopted_display_left_alone_test),
+	KUNIT_CASE(av_lifetime_connect_guards_hdmi_drop_and_crash_test),
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	KUNIT_CASE(av_lifetime_classic_replaced_waits_for_open_test),
+	KUNIT_CASE(av_lifetime_v27_start_waits_for_sink_and_aborts_fatal_test),
 #endif
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO) && IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
 	KUNIT_CASE(av_lifetime_iboot_reannounced),
