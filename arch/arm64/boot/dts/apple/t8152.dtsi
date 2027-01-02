@@ -87,7 +87,7 @@
 			interrupts = <AIC_IRQ 662 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
-		m6_e_cpufreq: performance-controller@210e20000 {
+		m6_e_cpufreq: cpufreq@210e20000 {
 			compatible = "apple,t8152-cluster-cpufreq";
 			reg = <2 0x10e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
@@ -96,7 +96,7 @@
 			status = "okay";
 		};
 
-		m6_pm_cpufreq: performance-controller@211e20000 {
+		m6_pm_cpufreq: cpufreq@211e20000 {
 			compatible = "apple,t8152-cluster-cpufreq";
 			reg = <2 0x11e20000 0 0x1000>;
 			#performance-domain-cells = <0>;

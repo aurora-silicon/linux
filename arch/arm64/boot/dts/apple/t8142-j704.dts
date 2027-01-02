@@ -199,7 +199,7 @@
 };
 
 &{/soc} {
-	cpufreq_e: performance-controller@210e20000 {
+	cpufreq_e: cpufreq@210e20000 {
 		compatible = "apple,t8142-cluster-cpufreq";
 		reg = <0x2 0x10e20000 0 0x1000>;
 		#performance-domain-cells = <0>;
@@ -207,7 +207,7 @@
 		apple,fast-die-effort = <&pmp_report 0>;
 	};
 
-	cpufreq_p: performance-controller@211e20000 {
+	cpufreq_p: cpufreq@211e20000 {
 		compatible = "apple,t8142-cluster-cpufreq";
 		reg = <0x2 0x11e20000 0 0x1000>;
 		#performance-domain-cells = <0>;
