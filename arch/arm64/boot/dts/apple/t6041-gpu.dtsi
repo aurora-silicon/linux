@@ -41,87 +41,93 @@
 		};
 	};
 
+	/*
+	 * GPU performance states, one opp-microvolt cell per cluster. The voltages
+	 * are binned per device: the loader replaces these zeros, in this table and
+	 * in the CS and AFR tables below, or disables the GPU node. Entries keep
+	 * the order of the GPU performance states, which is not sorted by frequency.
+	 */
 	gpu_opp: opp-table-gpu {
 		compatible = "operating-points-v2";
 
 		opp00 {
 			opp-hz = /bits/ 64 <0>;
-			opp-microvolt = <125000 125000 125000 125000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 
 		opp01 {
 			opp-hz = /bits/ 64 <338000000>;
-			opp-microvolt = <600000 600000 600000 600000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 
 		opp02 {
 			opp-hz = /bits/ 64 <618000000>;
-			opp-microvolt = <665000 665000 660000 660000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 
 		opp03 {
 			opp-hz = /bits/ 64 <796000000>;
-			opp-microvolt = <705000 705000 700000 705000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 
 		opp04 {
 			opp-hz = /bits/ 64 <924000000>;
-			opp-microvolt = <725000 725000 715000 730000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 
 		opp05 {
 			opp-hz = /bits/ 64 <952000000>;
-			opp-microvolt = <770000 770000 770000 780000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 
 		opp06 {
 			opp-hz = /bits/ 64 <1056000000>;
-			opp-microvolt = <770000 770000 770000 780000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 
 		opp07 {
 			opp-hz = /bits/ 64 <1062000000>;
-			opp-microvolt = <810000 810000 805000 810000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 
 		opp08 {
 			opp-hz = /bits/ 64 <1182000000>;
-			opp-microvolt = <810000 810000 805000 810000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 
 		opp09 {
 			opp-hz = /bits/ 64 <1182000000>;
-			opp-microvolt = <860000 860000 860000 860000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 
 		opp10 {
 			opp-hz = /bits/ 64 <1312000000>;
-			opp-microvolt = <860000 860000 860000 860000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 
 		opp11 {
 			opp-hz = /bits/ 64 <1242000000>;
-			opp-microvolt = <900000 895000 900000 900000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 
 		opp12 {
 			opp-hz = /bits/ 64 <1380000000>;
-			opp-microvolt = <900000 895000 900000 900000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 
 		opp13 {
 			opp-hz = /bits/ 64 <1326000000>;
-			opp-microvolt = <940000 925000 940000 940000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 
 		opp14 {
 			opp-hz = /bits/ 64 <1470000000>;
-			opp-microvolt = <940000 925000 940000 940000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 
 		opp15 {
 			opp-hz = /bits/ 64 <1578000000>;
-			opp-microvolt = <1020000 1020000 1020000 1020000>;
+			opp-microvolt = <0 0 0 0>;
 		};
 	};
 
@@ -130,42 +136,42 @@
 
 		opp00 {
 			opp-hz = /bits/ 64 <24000000>;
-			opp-microvolt = <585000>;
+			opp-microvolt = <0>;
 		};
 
 		opp01 {
 			opp-hz = /bits/ 64 <338000000>;
-			opp-microvolt = <585000>;
+			opp-microvolt = <0>;
 		};
 
 		opp02 {
 			opp-hz = /bits/ 64 <618000000>;
-			opp-microvolt = <635000>;
+			opp-microvolt = <0>;
 		};
 
 		opp03 {
 			opp-hz = /bits/ 64 <796000000>;
-			opp-microvolt = <685000>;
+			opp-microvolt = <0>;
 		};
 
 		opp04 {
 			opp-hz = /bits/ 64 <992000000>;
-			opp-microvolt = <720000>;
+			opp-microvolt = <0>;
 		};
 
 		opp05 {
 			opp-hz = /bits/ 64 <1188000000>;
-			opp-microvolt = <770000>;
+			opp-microvolt = <0>;
 		};
 
 		opp06 {
 			opp-hz = /bits/ 64 <1380000000>;
-			opp-microvolt = <855000>;
+			opp-microvolt = <0>;
 		};
 
 		opp07 {
 			opp-hz = /bits/ 64 <1470000000>;
-			opp-microvolt = <885000>;
+			opp-microvolt = <0>;
 		};
 	};
 
@@ -174,42 +180,42 @@
 
 		opp00 {
 			opp-hz = /bits/ 64 <24000000>;
-			opp-microvolt = <585000>;
+			opp-microvolt = <0>;
 		};
 
 		opp01 {
 			opp-hz = /bits/ 64 <338000000>;
-			opp-microvolt = <585000>;
+			opp-microvolt = <0>;
 		};
 
 		opp02 {
 			opp-hz = /bits/ 64 <618000000>;
-			opp-microvolt = <635000>;
+			opp-microvolt = <0>;
 		};
 
 		opp03 {
 			opp-hz = /bits/ 64 <796000000>;
-			opp-microvolt = <685000>;
+			opp-microvolt = <0>;
 		};
 
 		opp04 {
 			opp-hz = /bits/ 64 <992000000>;
-			opp-microvolt = <720000>;
+			opp-microvolt = <0>;
 		};
 
 		opp05 {
 			opp-hz = /bits/ 64 <1188000000>;
-			opp-microvolt = <770000>;
+			opp-microvolt = <0>;
 		};
 
 		opp06 {
 			opp-hz = /bits/ 64 <1380000000>;
-			opp-microvolt = <855000>;
+			opp-microvolt = <0>;
 		};
 
 		opp07 {
 			opp-hz = /bits/ 64 <1470000000>;
-			opp-microvolt = <885000>;
+			opp-microvolt = <0>;
 		};
 	};
 };
