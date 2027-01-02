@@ -199,6 +199,20 @@ struct apple_cio {
 	u64 link_lost_cycle_activity; /* remote activity of this domain at the last cycle */
 	bool link_lost_restart; /* protected by lock: cycle requested */
 	bool link_lost_recheck; /* protected by lock: re-check after a restart */
+	/*
+	 * The port's USB controller, at the connector's USB 2.0 port, and the
+	 * cable partner's own USB devices on it, which hold a link-lost restart
+	 * back (apple-link-lost.h). usb_lock nests inside lock. The USB
+	 * notifier takes only usb_lock, including when it queues a check.
+	 */
+	struct device_node *usb_np;
+	struct notifier_block usb_nb;
+	spinlock_t usb_lock; /* protects USB presence, hold and PM pause below */
+	unsigned long usb_ports[2]; /* root port bits on the USB 2 and USB 3 buses */
+	bool usb_paused; /* PM prepare through complete */
+	bool link_lost_usb_held; /* waiting for disconnect or its settle time */
+	bool usb_left;
+	unsigned long usb_left_at;
 	struct notifier_block pm_notifier;
 	struct notifier_block pm_notifier_check;
 	/* T8132: plans the CIO sleep for a suspend-to-idle (apple_cio_s2idle_pm_notify()) */
