@@ -7,8 +7,9 @@
 //! `INDEPENDENT_QUEUES` from `queue_limits`), G16 advertises per-command input readiness/errors,
 //! exact queue-local historical prefixes, ordered fragment-only and staged render barriers
 //! (`RENDER_STAGE_PREFIXES_V2`), independent logical queues, `SPARSE_TILES`, `FEW_PRIMITIVES`,
-//! `COMPUTE_NO_QUERY_ACCESS`, render ray queries (`RENDER_RAY_QUERY`) and bounded AS builds
-//! (`BOUNDED_AS_BUILD`).
+//! `COMPUTE_NO_QUERY_ACCESS`, render ray queries (`RENDER_RAY_QUERY`), bounded AS builds
+//! (`BOUNDED_AS_BUILD`) and end timestamp copies (`RENDER_TIMESTAMP_COPIES`,
+//! `COMPUTE_TIMESTAMP_COPIES`).
 
 use kernel::{prelude::*, uapi};
 
@@ -102,6 +103,9 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)
         | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
         | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
+        // The host writes every user timestamp at retirement (timestamp.rs), copies included.
+        | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES)
+        | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES)
         | if gpu.cfg.supports_zls_depth_only() {
             uapi::DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY as u64
         } else {
