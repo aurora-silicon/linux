@@ -69,7 +69,7 @@ pub(crate) const fn classic_pb_ext_index(blocks: u32) -> Option<usize> {
 
 /// Shared per-pool 64-segment clustered tilemap buffer for multi-cluster Classic G15 GPUs
 /// (`0x70_8000_0000..0x70_8100_0000`, between SCS compute pools and SCS compute records).
-const CLASSIC_CT_GVA: u64 = 0x70_8000_0000;
+pub(super) const CLASSIC_CT_GVA: u64 = 0x70_8000_0000;
 
 pub(crate) const CLASSIC_CT_BYTES: usize = 0x0100_0000;
 

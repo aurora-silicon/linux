@@ -2473,18 +2473,22 @@ impl Firmware {
     }
 
     pub(crate) fn classic_base_bind(
-        &self, page: &Arc<crate::vm::ClassicScsFw>, fence: &Fence,
+        &self, slot: usize, page: &Arc<crate::vm::ClassicScsFw>, fence: &Fence,
     ) -> Option<Arc<crate::vm::ClassicScsFw>> {
+        if slot >= crate::chip::CLASSIC_VM_COMPUTE_PIPES {
+            return None;
+        }
         let ptr = Arc::as_ptr(page) as usize as u64;
-        if self.classic_base_bound_ptr.load(Ordering::Acquire) == ptr
-            && !self.classic_base_has_replaced.load(Ordering::Acquire)
+        if self.classic_base_bound_ptr[slot].load(Ordering::Acquire) == ptr
+            && !self.classic_base_has_replaced[slot].load(Ordering::Acquire)
         {
             return None;
         }
         let mut guard = self.classic_base_bound.lock();
-        let freed = guard.bind(page, fence);
-        self.classic_base_bound_ptr.store(guard.bound_ptr(), Ordering::Release);
-        self.classic_base_has_replaced.store(guard.has_replaced(), Ordering::Release);
+        let binding = guard.get_mut(slot)?;
+        let freed = binding.bind(page, fence);
+        self.classic_base_bound_ptr[slot].store(binding.bound_ptr(), Ordering::Release);
+        self.classic_base_has_replaced[slot].store(binding.has_replaced(), Ordering::Release);
         freed
     }
 
