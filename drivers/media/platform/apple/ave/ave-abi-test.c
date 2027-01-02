@@ -2012,7 +2012,7 @@ static void ave_t6000_26b123_build(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, n->mbox_idle, 0x38U);
 	KUNIT_EXPECT_TRUE(test, n->restore_data_first);
 	KUNIT_EXPECT_TRUE(test, n->boot_qualified);
-	KUNIT_ASSERT_EQ(test, n->build_count, 2U);
+	KUNIT_ASSERT_EQ(test, n->build_count, 3U);
 	KUNIT_EXPECT_EQ(test, n->builds[0].text_size, 0x11c000U);
 	KUNIT_EXPECT_EQ(test, n->builds[0].data_size, 0x128000U);
 	KUNIT_EXPECT_EQ(test, n->builds[0].text_crc, AVE_FW_TEXT_CRC_T6000_26B123);
@@ -2026,6 +2026,13 @@ static void ave_t6000_26b123_build(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, n->builds[1].text_boot_word, 0x4224U);
 	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6001_26B123));
 	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6001_26B123),
+			    &ave_layout_26b123);
+	KUNIT_EXPECT_EQ(test, n->builds[2].text_size, 0x13c000U);
+	KUNIT_EXPECT_EQ(test, n->builds[2].data_size, 0x134000U);
+	KUNIT_EXPECT_EQ(test, n->builds[2].text_crc, AVE_FW_TEXT_CRC_T6001_26C62);
+	KUNIT_EXPECT_EQ(test, n->builds[2].text_boot_word, 0x4224U);
+	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6001_26C62));
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6001_26C62),
 			    &ave_layout_26b123);
 }
 

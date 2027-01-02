@@ -23,6 +23,13 @@
    "text_crc": "0x24812842"
   },
   {
+   "soc": "t6001",
+   "build": "26C62",
+   "text_size": "0x13c000",
+   "data_size": "0x134000",
+   "text_crc": "0x397a12b0"
+  },
+  {
    "soc": "t6030",
    "build": "26B123",
    "also": [

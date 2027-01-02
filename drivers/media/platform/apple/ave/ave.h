@@ -227,6 +227,8 @@ enum ave_opcode {
  * zeroed.
  */
 #define AVE_FW_TEXT_CRC_T6001_26B123 0x24812842
+/* T6001 26C62 shares the 26B123 segment sizes and DATA link cell. */
+#define AVE_FW_TEXT_CRC_T6001_26C62 0x397a12b0
 /*
  * The M4 (T8132) build of encoder firmware 9003.78.0, preloaded by the
  * 26.6.2 (25G83) stub, with the per-boot word at TEXT 0x4224 zeroed.

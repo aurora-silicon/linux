@@ -79,6 +79,8 @@ static const struct ave_fw_build ave_t6000_26b123_builds[] = {
 	{ "26B123", 0x11c000, 0x128000, AVE_FW_TEXT_CRC_T6000_26B123, 0x4224 },
 	/* The M1 Max's build */
 	{ "26B123", 0x13c000, 0x134000, AVE_FW_TEXT_CRC_T6001_26B123, 0x4224 },
+	/* The two M1 Max builds share sizes. The TEXT CRC selects the build. */
+	{ "26C62", 0x13c000, 0x134000, AVE_FW_TEXT_CRC_T6001_26C62, 0x4224 },
 };
 
 static const struct ave_variant ave_t6000_26b123 = {
