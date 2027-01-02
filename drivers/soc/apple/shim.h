@@ -161,6 +161,7 @@ struct sep_fv_ops {
 
 int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops);
 void sep_fv_unregister_v2(void *context);
+int sep_fv_kunit_exercise_callbacks(const struct sep_fv_ops *ops);
 
 /* -- p256_shim.c ------------------------------------------------------- */
 

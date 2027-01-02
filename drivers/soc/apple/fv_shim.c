@@ -448,3 +448,103 @@ int apple_sep_fv_new_media_key(const u8 container_uuid[16], u8 *wrapped)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sep_fv_new_media_key);
+
+#if IS_ENABLED(CONFIG_APPLE_SEP_KUNIT_TEST)
+/*
+ * Invoked from fv.rs KUnit to dispatch the real Rust sep_fv_ops callbacks
+ * through fv_shim.c's indirect function pointers (and kCFI type checks under
+ * CONFIG_CFI). Returns 0 when every callback dispatches cleanly with a NULL
+ * context (returning -ENODEV) or when a real SEP instance is already bound.
+ */
+int sep_fv_kunit_exercise_callbacks(const struct sep_fv_ops *ops)
+{
+	static const u8 uuid[16] = { 1 };
+	static const u8 buf[APPLE_SEP_FV_MEDIA_KEY_SIZE] = { 1 };
+	static struct apple_sep_fv_key key;
+	static struct apple_sep_fv_new_file_key new_key;
+	static u8 out_record[APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE];
+	static u8 out_wrapped[APPLE_SEP_FV_MEDIA_KEY_SIZE];
+	size_t record_len = sizeof(out_record);
+	struct media_key_call media_call = {
+		.wrapped = buf,
+		.wrapped_len = sizeof(buf),
+		.protection_class = APPLE_SEP_FV_MEDIA_KEY_CLASS,
+		.key = &key,
+	};
+	struct volume_key_call volume_call = {
+		.volume_uuid = uuid,
+		.secret = buf,
+		.secret_len = sizeof(buf),
+		.unlock_record = buf,
+		.unlock_record_len = sizeof(buf),
+		.volume_key = buf,
+		.volume_key_len = sizeof(buf),
+		.key = &key,
+	};
+	struct unload_class_keys_call unload_call = {
+		.volume_uuid = uuid,
+		.volume_key = buf,
+		.volume_key_len = sizeof(buf),
+	};
+	struct file_key_call file_call = {
+		.volume_uuid = uuid,
+		.protection_class = 1,
+		.wrapped_ekwk = buf,
+		.wrapped_ekwk_len = sizeof(buf),
+		.wrapped_ek = buf,
+		.wrapped_ek_len = sizeof(buf),
+		.key = &key,
+	};
+	struct new_file_key_call new_file_call = {
+		.volume_uuid = uuid,
+		.protection_class = 1,
+		.crypto_id = 1,
+		.key_revision = 1,
+		.key = &new_key,
+	};
+	struct new_volume_key_call new_volume_call = {
+		.volume_uuid = uuid,
+		.record = out_record,
+		.record_len = &record_len,
+	};
+	struct retire_volume_key_call retire_volume_call = {
+		.volume_uuid = uuid,
+		.record = buf,
+		.record_len = sizeof(buf),
+	};
+	struct new_media_key_call new_media_call = {
+		.container_uuid = uuid,
+		.wrapped = out_wrapped,
+	};
+	int ret = 0;
+
+	if (!ops || !ops->unwrap_media_key || !ops->unwrap_volume_key ||
+	    !ops->load_class_keys || !ops->unload_class_keys ||
+	    !ops->unwrap_file_key || !ops->new_file_key ||
+	    !ops->new_volume_key || !ops->retire_volume_key ||
+	    !ops->new_media_key)
+		return -EINVAL;
+
+	down_read(&apple_sep_fv_registration_lock);
+	if (apple_sep_fv_context)
+		goto out_unlock_reg;
+	mutex_lock(&apple_sep_fv_call_lock);
+
+	if (call_unwrap_media_key(ops, &media_call) != -ENODEV ||
+	    call_unwrap_volume_key(ops, &volume_call) != -ENODEV ||
+	    call_load_class_keys(ops, &volume_call) != -ENODEV ||
+	    call_unload_class_keys(ops, &unload_call) != -ENODEV ||
+	    call_unwrap_file_key(ops, &file_call) != -ENODEV ||
+	    call_new_file_key(ops, &new_file_call) != -ENODEV ||
+	    call_new_volume_key(ops, &new_volume_call) != -ENODEV ||
+	    call_retire_volume_key(ops, &retire_volume_call) != -ENODEV ||
+	    call_new_media_key(ops, &new_media_call) != -ENODEV)
+		ret = -EIO;
+
+	mutex_unlock(&apple_sep_fv_call_lock);
+out_unlock_reg:
+	up_read(&apple_sep_fv_registration_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(sep_fv_kunit_exercise_callbacks);
+#endif
