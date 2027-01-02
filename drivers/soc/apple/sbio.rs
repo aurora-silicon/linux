@@ -2779,6 +2779,14 @@ impl SepData {
                 e
             );
         }
+        if let Err(e) = self.register_attest_probe() {
+            dev_err_ratelimited!(
+                self.dev,
+                "bringup: could not publish /dev/{}: {:?}\n",
+                crate::attest_probe::DEVICE_NAME,
+                e
+            );
+        }
         if let Err(e) = self.register_key() {
             dev_err_ratelimited!(
                 self.dev,
