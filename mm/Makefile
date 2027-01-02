@@ -149,6 +149,7 @@ obj-$(CONFIG_EXECMEM) += execmem.o
 obj-$(CONFIG_EXECMEM_CONFINE) += execmem_confine.o
 obj-$(CONFIG_TMPFS_QUOTA) += shmem_quota.o
 obj-$(CONFIG_LAZY_MMU_MODE_KUNIT_TEST) += tests/lazy_mmu_mode_kunit.o
+obj-$(CONFIG_ZSWAP_MGLRU_KUNIT_TEST) += tests/zswap_mglru_kunit.o
 obj-$(CONFIG_MEM_ALLOC_PROFILING) += alloc_tag.o
 ifdef CONFIG_MM_SUBPAGE
 obj-y += user-subpage.o user-subpage-memory.o user-subpage-rmap.o

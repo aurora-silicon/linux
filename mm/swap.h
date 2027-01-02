@@ -263,7 +263,7 @@ extern void __swap_cluster_free_entries(struct swap_info_struct *si,
 /* linux/mm/page_io.c */
 int sio_pool_init(void);
 int swap_extent_io_init(void);
-void swap_read_folio(struct swap_io_ctx *ctx, struct folio *folio);
+void swap_read_folio(struct swap_io_ctx *ctx, struct folio *folio, void *shadow);
 void swap_read_submit(struct swap_io_ctx *ctx);
 void swap_write_submit(struct swap_io_ctx *ctx);
 int swap_writeout(struct swap_io_ctx *ctx, struct folio *folio);
@@ -323,7 +323,8 @@ void *swap_cache_get_shadow(swp_entry_t entry);
 void swap_cache_del_folio(struct folio *folio);
 struct folio *__swap_cache_alloc_folio(swp_entry_t target_entry, gfp_t gfp_mask,
 				       unsigned long orders, struct vm_fault *vmf,
-				       struct mempolicy *mpol, pgoff_t ilx);
+				       struct mempolicy *mpol, pgoff_t ilx,
+				       void **shadowp);
 /* Below helpers require the caller to lock and pass in the swap cluster. */
 void __swap_cache_add_folio(struct swap_cluster_info *ci,
 			    struct folio *folio, swp_entry_t entry);
@@ -397,7 +398,8 @@ static inline void folio_put_swap_range(struct folio *folio, struct page *page,
 {
 }
 
-static inline void swap_read_folio(struct swap_io_ctx *ctx, struct folio *folio)
+static inline void swap_read_folio(struct swap_io_ctx *ctx, struct folio *folio,
+				   void *shadow)
 {
 }
 
