@@ -563,9 +563,16 @@
 				     <AIC_IRQ 685 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 688 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 687 IRQ_TYPE_LEVEL_HIGH>;
+#ifdef APPLE_USE_PMP
+			power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
+					<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>,
+					<&pmp_report_venc_sys>;
+			power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
+#else
 			power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
 					<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>;
 			power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
+#endif
 			iommus = <&ave_dart0 0>, <&ave_dart1 0>;
 			status = "okay";
 		};
@@ -1269,12 +1276,18 @@
 			};
 
 			pmp_report_venc_sys: report@b {
+				/*
+				 * AVE, soc-device record 11 (id 10, flags 0x1);
+				 * SOC-DEV-DVFS 0xa8 + 7, VENC-AVE-VMAX level 2.
+				 */
 				compatible = "apple,t8112-pmp-v2-report-entry",
 					"apple,t6000-pmp-v2-report-entry";
 				reg = <0xb>;
 				label = "pmp-venc-sys";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_venc_sys>;
+				apple,dvfs = <0xaf 2>;
+				apple,no-ack;
 			};
 
 			pmp_report_avd_sys: report@c {
