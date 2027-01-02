@@ -1719,18 +1719,108 @@ static void apple_pmc_test_cluster_timeout_rollback(struct kunit *test)
 	regs[1] = BIT(1);
 	KUNIT_EXPECT_EQ(test, apple_pmc_cluster_set(pmc, &dom, true), -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, regs[0], BIT(1));
+	KUNIT_EXPECT_FALSE(test, dom.on);
 
 	/* Turning bit 3 off times out -> control restores bit 3 on, preserving bit 5. */
+	dom.on = true;
 	regs[0] = BIT(3) | BIT(5);
 	regs[1] = BIT(3) | BIT(5);
 	KUNIT_EXPECT_EQ(test, apple_pmc_cluster_set(pmc, &dom, false), -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, regs[0], BIT(3) | BIT(5));
+	KUNIT_EXPECT_TRUE(test, dom.on);
 
 	/* Rollback status also stuck -> control still restored, returns -ETIMEDOUT. */
 	regs[0] = BIT(1);
 	regs[1] = BIT(1) | BIT(3);
 	KUNIT_EXPECT_EQ(test, apple_pmc_cluster_set(pmc, &dom, false), -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, regs[0], BIT(1));
+	KUNIT_EXPECT_TRUE(test, dom.on);
+}
+
+/* Powered cluster domains are restored after sleep/hibernation; off ones stay off. */
+static void apple_pmc_test_cluster_restore(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	struct apple_pmc_domain *dom_on, *dom_off;
+	u32 *regs;
+
+	INIT_LIST_HEAD(&pmc->domains);
+	regs = kunit_kcalloc(test, 2, sizeof(*regs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	pmc->clusters = (__force void __iomem *)regs;
+	dev_set_drvdata(pmc->dev, pmc);
+
+	dom_on = kunit_kzalloc(test, sizeof(*dom_on), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dom_on);
+	dom_on->genpd.name = "pmc-cluster-on";
+	dom_on->cluster = true;
+	dom_on->bit = 3;
+	list_add_tail(&dom_on->list, &pmc->domains);
+
+	dom_off = kunit_kzalloc(test, sizeof(*dom_off), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dom_off);
+	dom_off->genpd.name = "pmc-cluster-off";
+	dom_off->cluster = true;
+	dom_off->bit = 5;
+	list_add_tail(&dom_off->list, &pmc->domains);
+
+	regs[1] = BIT(3);
+	KUNIT_ASSERT_EQ(test, apple_pmc_cluster_set(pmc, dom_on, true), 0);
+	KUNIT_EXPECT_TRUE(test, dom_on->on);
+	KUNIT_EXPECT_FALSE(test, dom_off->on);
+
+	/* Deep sleep / cold boot clears cluster control; restore writes bit 3 back. */
+	regs[0] = 0;
+	regs[1] = BIT(3);
+	KUNIT_ASSERT_EQ(test, apple_pmc_restore_state(pmc->dev), 0);
+	KUNIT_EXPECT_EQ(test, regs[0], BIT(3));
+	KUNIT_EXPECT_TRUE(test, dom_on->on);
+	KUNIT_EXPECT_FALSE(test, dom_off->on);
+
+	/* Turning the domain off stops restore from re-enabling it. */
+	regs[1] = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmc_cluster_set(pmc, dom_on, false), 0);
+	KUNIT_EXPECT_FALSE(test, dom_on->on);
+	regs[0] = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmc_restore_state(pmc->dev), 0);
+	KUNIT_EXPECT_EQ(test, regs[0], 0U);
+}
+
+/* A timeout restoring one cluster must not skip restoring subsequent clusters. */
+static void apple_pmc_test_cluster_restore_timeout(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	struct apple_pmc_domain *dom0, *dom1;
+	u32 *regs;
+
+	INIT_LIST_HEAD(&pmc->domains);
+	regs = kunit_kcalloc(test, 2, sizeof(*regs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	pmc->clusters = (__force void __iomem *)regs;
+
+	dom0 = kunit_kzalloc(test, sizeof(*dom0), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dom0);
+	dom0->genpd.name = "pmc-cluster-0";
+	dom0->cluster = true;
+	dom0->bit = 3;
+	dom0->on = true;
+	list_add_tail(&dom0->list, &pmc->domains);
+
+	dom1 = kunit_kzalloc(test, sizeof(*dom1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dom1);
+	dom1->genpd.name = "pmc-cluster-1";
+	dom1->cluster = true;
+	dom1->bit = 5;
+	dom1->on = true;
+	list_add_tail(&dom1->list, &pmc->domains);
+
+	/* Bit 3 never acknowledges, while bit 5 does. */
+	regs[0] = 0;
+	regs[1] = BIT(5);
+	KUNIT_EXPECT_EQ(test, apple_pmc_clusters_restore(pmc), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, regs[0], BIT(5));
+	KUNIT_EXPECT_TRUE(test, dom0->on);
+	KUNIT_EXPECT_TRUE(test, dom1->on);
 }
 
 static struct kunit_case apple_pmc_test_cases[] = {
@@ -1772,6 +1862,8 @@ static struct kunit_case apple_pmc_test_cases[] = {
 	KUNIT_CASE(apple_pmc_test_retained_domain_quiesced),
 	KUNIT_CASE(apple_pmc_test_interface_rcu_unpublish),
 	KUNIT_CASE(apple_pmc_test_cluster_timeout_rollback),
+	KUNIT_CASE(apple_pmc_test_cluster_restore),
+	KUNIT_CASE(apple_pmc_test_cluster_restore_timeout),
 	{}
 };
 

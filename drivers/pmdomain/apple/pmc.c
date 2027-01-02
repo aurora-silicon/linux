@@ -202,8 +202,8 @@ struct apple_pmc {
  * @floor: the domain is a rail floor held through the AP's agent
  * @rail: with @floor, the rail
  * @level: with @floor, the performance state held while powered
- * @on: with @floor or @interface, whether the domain is powered; protected by
- *	pmc->lock
+ * @on: with @floor, @cluster or @interface, whether the domain is powered;
+ *	protected by pmc->lock
  * @cluster: the domain is a cluster enable bit in the "clusters" region
  * @bit: with @cluster, the bit in the control and status words
  * @interface: the domain is a display pipe's BWR and boost interface enables
@@ -931,7 +931,43 @@ static int apple_pmc_cluster_set(struct apple_pmc *pmc,
 			dev_err(pmc->dev,
 				"%s: cluster bit %u rollback to %s failed (status %#x)\n",
 				dom->genpd.name, dom->bit, str_on_off(prev_on), rb_val);
+	} else {
+		raw_spin_lock_irqsave(&pmc->lock, flags);
+		dom->on = on;
+		raw_spin_unlock_irqrestore(&pmc->lock, flags);
 	}
+	return ret;
+}
+
+/*
+ * Restore the cluster enable bits of powered genpd cluster domains after deep
+ * sleep or hibernation, which clears them while genpd still tracks the domains
+ * as on.
+ */
+static int apple_pmc_clusters_restore(struct apple_pmc *pmc)
+{
+	struct apple_pmc_domain *dom;
+	int ret = 0;
+
+	if (!pmc->clusters)
+		return 0;
+
+	list_for_each_entry(dom, &pmc->domains, list) {
+		unsigned long flags;
+		bool on;
+		int err;
+
+		if (!dom->cluster)
+			continue;
+		raw_spin_lock_irqsave(&pmc->lock, flags);
+		on = dom->on;
+		raw_spin_unlock_irqrestore(&pmc->lock, flags);
+		if (!on)
+			continue;
+		err = apple_pmc_cluster_set(pmc, dom, true);
+		ret = ret ?: err;
+	}
+
 	return ret;
 }
 
@@ -1742,6 +1778,7 @@ static int apple_pmc_cluster_add(struct apple_pmc *pmc, struct device_node *np)
 	struct device *dev = pmc->dev;
 	struct apple_pmc_domain *dom;
 	u32 bit;
+	bool on;
 
 	if (!pmc->clusters)
 		return dev_err_probe(dev, -EINVAL, "%pOF: no clusters region\n", np);
@@ -1754,11 +1791,10 @@ static int apple_pmc_cluster_add(struct apple_pmc *pmc, struct device_node *np)
 
 	dom->cluster = true;
 	dom->bit = bit;
+	on = !!(readl(pmc->clusters + APPLE_PMC_CLUSTER_STATUS) & BIT(bit));
+	dom->on = on;
 
-	return apple_pmc_domain_register(pmc, dom,
-					 !(readl(pmc->clusters + APPLE_PMC_CLUSTER_STATUS) &
-					   BIT(bit)),
-					 true);
+	return apple_pmc_domain_register(pmc, dom, !on, true);
 }
 
 /*
@@ -2401,6 +2437,8 @@ static int apple_pmc_restore_state(struct device *dev)
 	err = apple_pmc_dvmr_resume_locked(pmc);
 	ret = ret ?: err;
 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+	err = apple_pmc_clusters_restore(pmc);
+	ret = ret ?: err;
 	if (ret)
 		dev_err(dev, "state not restored after sleep: %d\n", ret);
 
@@ -2423,7 +2461,8 @@ static int apple_pmc_resume_early(struct device *dev)
 /*
  * A kernel restored from a hibernation image runs after a boot that started
  * from a reset PMC with every agent disabled on every rail. Always write the
- * image's voter enables, floors, DCS vote, and interfaces back.
+ * image's voter enables, floors, DCS vote, interfaces, and cluster enables
+ * back.
  */
 static int apple_pmc_restore_early(struct device *dev)
 {
