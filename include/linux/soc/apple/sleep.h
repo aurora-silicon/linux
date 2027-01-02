@@ -217,6 +217,8 @@ void apple_sleep_reset_wake_state(void);
 int apple_sleep_coprocs_check_all(void);
 int apple_sleep_enclave_stop_all(void);
 bool apple_sleep_enclave_registered(void);
+/* apple_sep's PM is registered now, before any sleep asks it: for a pre-freeze veto. */
+bool apple_sleep_enclave_is_bound(void);
 bool apple_sleep_enclave_managed(void);
 int apple_sleep_register_ans_ops(void *data, int (*check)(void *),
 			int (*halt)(void *, u32 *, u32 *, u32 *),
@@ -699,6 +701,11 @@ static inline bool apple_sleep_enclave_managed(void)
 }
 
 static inline bool apple_sleep_enclave_registered(void)
+{
+	return false;
+}
+
+static inline bool apple_sleep_enclave_is_bound(void)
 {
 	return false;
 }
