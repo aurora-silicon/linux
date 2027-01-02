@@ -2134,6 +2134,10 @@ struct macsmc_status_test {
 	struct apple_smc smc;
 	struct macsmc_power power;
 	u64 chnc;
+	u16 chls;
+	u8 buic;
+	int limit_reads;
+	int capacity_reads;
 	u8 bsfc;
 	s16 b0ac;
 };
@@ -2159,6 +2163,21 @@ static int status_test_read(struct apple_smc *smc, smc_key key, void *buf, size_
 	}
 	if (key == SMC_KEY(BSFC) && size == sizeof(t->bsfc)) {
 		memcpy(buf, &t->bsfc, size);
+		return size;
+	}
+	if (key == SMC_KEY(CHLS) && size == sizeof(t->chls)) {
+		t->limit_reads++;
+		memcpy(buf, &t->chls, size);
+		return size;
+	}
+	if (key == SMC_KEY(CHWA) && size == sizeof(one)) {
+		t->limit_reads++;
+		memcpy(buf, &one, size);
+		return size;
+	}
+	if (key == SMC_KEY(BUIC) && size == sizeof(t->buic)) {
+		t->capacity_reads++;
+		memcpy(buf, &t->buic, size);
 		return size;
 	}
 	if (key == SMC_KEY(CHNC) && size == sizeof(t->chnc)) {
@@ -2226,6 +2245,36 @@ static void macsmc_status_inhibit_reasons_test(struct kunit *test)
 			POWER_SUPPLY_STATUS_CHARGING);
 }
 
+static void macsmc_status_limit_reads_test(struct kunit *test)
+{
+	struct macsmc_status_test *t = test->priv;
+
+	t->power.has_chls = true;
+	t->chls = 80;
+	t->buic = 75;
+	KUNIT_EXPECT_EQ(test, macsmc_battery_get_status(&t->power),
+			POWER_SUPPLY_STATUS_CHARGING);
+	t->chnc = CHNC_NOCHG_CH0C | CHNC_BMS_BUSY;
+	KUNIT_EXPECT_EQ(test, macsmc_battery_get_status(&t->power),
+			POWER_SUPPLY_STATUS_NOT_CHARGING);
+	KUNIT_EXPECT_EQ(test, t->limit_reads, 0);
+	KUNIT_EXPECT_EQ(test, t->capacity_reads, 0);
+
+	t->chnc = CHNC_BMS_BUSY;
+	KUNIT_EXPECT_EQ(test, macsmc_battery_get_status(&t->power),
+			POWER_SUPPLY_STATUS_NOT_CHARGING);
+	t->buic--;
+	KUNIT_EXPECT_EQ(test, macsmc_battery_get_status(&t->power),
+			POWER_SUPPLY_STATUS_CHARGING);
+	t->power.has_chls = false;
+	t->power.has_chwa = true;
+	t->buic++;
+	KUNIT_EXPECT_EQ(test, macsmc_battery_get_status(&t->power),
+			POWER_SUPPLY_STATUS_NOT_CHARGING);
+	KUNIT_EXPECT_EQ(test, t->limit_reads, 3);
+	KUNIT_EXPECT_EQ(test, t->capacity_reads, 3);
+}
+
 static void macsmc_smc_quirk_test(struct kunit *test)
 {
 	struct device_node *node;
@@ -2272,6 +2321,7 @@ static void macsmc_smc_quirk_test(struct kunit *test)
 static struct kunit_case macsmc_status_test_cases[] = {
 	KUNIT_CASE(macsmc_status_no_charger_test),
 	KUNIT_CASE(macsmc_status_inhibit_reasons_test),
+	KUNIT_CASE(macsmc_status_limit_reads_test),
 	KUNIT_CASE(macsmc_smc_quirk_test),
 	{}
 };
