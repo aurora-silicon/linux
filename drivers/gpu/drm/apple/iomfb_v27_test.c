@@ -3507,7 +3507,7 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
 
-	/* Multi-plane state (primary_only == false) disarms both idle cache and BLM settle. */
+	/* Multi-plane state (primary_or_cursor_only == false) disarms both. */
 	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, false,
 				 false, false, 0, 0, fb, req);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
@@ -3534,6 +3534,542 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, dcp->v27_blm_pending_fb);
 	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_valid);
 	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+
+	/* Without cursor_has_surf, a non-null slot 1 still disarms both. */
+	req->surf_null[2] = 1;
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true,
+				 false, false, 0, 0, fb, req);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
+
+	req->surf_null[1] = 0;
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true,
+				 false, false, 0, 0, fb, req);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_pending_fb);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+}
+
+static void v27_cursor_idle_blm_allowed_test(struct kunit *test)
+{
+	struct v27_idle_test *t;
+	struct apple_dcp *dcp;
+	struct dcp_swap_submit_req_h17p *req;
+	struct drm_crtc_state *cs;
+	struct drm_framebuffer *fb;
+
+	fb = kunit_kzalloc(test, sizeof(*fb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fb);
+
+	t = v27_idle_test_init(test, false);
+	dcp = &t->dcp;
+	req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	cs = kunit_kzalloc(test, sizeof(*cs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	KUNIT_ASSERT_NOT_NULL(test, cs);
+
+	fb->funcs = &v27_multi_surface_fb_funcs;
+	kref_init(&fb->base.refcount);
+	dcp->panel.has_mini_led = true;
+	dcp->prc_cal_uploaded = true;
+	dcp->cursor_has_surf = true;
+	dcp->cursor_surf = 1;
+
+	cs->mode.hdisplay = 2560;
+	cs->mode.vdisplay = 1664;
+	cs->mode.htotal = 2560;
+	cs->mode.vtotal = 1664;
+	cs->mode.clock = 255590;
+	cs->adjusted_mode = cs->mode;
+
+	req->surf[0].base.width = 2560;
+	req->surf[0].base.height = 1664;
+	req->surf[0].base.format = DCP_FORMAT_BGRA;
+	req->surf[0].base.pix_size = 4;
+	req->surf[0].base.pel_w = 1;
+	req->surf[0].base.pel_h = 1;
+	req->surf[0].base.stride = 2560 * 4;
+	req->surf[0].base.buf_size = 2560 * 1664 * 4;
+	req->surf[0].base.plane_cnt = 1;
+	req->surf[0].base.plane_cnt2 = 1;
+	req->surf[0].base.has_planes = true;
+	req->surf[0].base.planes[0].width = 2560;
+	req->surf[0].base.planes[0].height = 1664;
+	req->surf[0].base.planes[0].stride = 2560 * 4;
+	req->surf[0].base.planes[0].size = 2560 * 1664 * 4;
+	req->swap.src_rect[0].w = 2560;
+	req->swap.src_rect[0].h = 1664;
+	req->swap.dst_rect[0].w = 2560;
+	req->swap.dst_rect[0].h = 1664;
+	req->surf_iova[0] = 0x100000;
+	memset(req->surf_null, 1, sizeof(req->surf_null));
+
+	/* Primary + hardware cursor commit arms both idle cache and BLM settle. */
+	req->swap.swap_enabled = BIT(0) | BIT(1);
+	req->surf_null[0] = 0;
+	req->surf_null[1] = 0;
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true,
+				 false, false, 0, 0, fb, req);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_pending_valid);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_pending_valid);
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	iomfb_v27_blm_on_displayed(dcp);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
+	KUNIT_ASSERT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+
+	/* Cursor-only move kicks both without disarming and resets BLM count. */
+	dcp->v27_blm_rem = 3;
+	req->swap.swap_enabled = BIT(1);
+	req->surf_null[0] = 1;
+	req->surf_null[1] = 0;
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true,
+				 false, false, 0, 0, NULL, req);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_blm_fb, fb);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+
+	/* Cursor-only hide also keeps both armed. */
+	dcp->v27_blm_rem = 2;
+	req->surf_null[1] = 1;
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true,
+				 false, false, 0, 0, NULL, req);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+
+	/* Capture indicator on slot 2 alongside cursor still disarms both. */
+	req->surf_null[1] = 0;
+	req->surf_null[2] = 0;
+	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true,
+				 false, false, 0, 0, NULL, req);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_valid);
+	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+}
+
+static void v27_cursor_idle_exit_test(struct kunit *test)
+{
+	struct v27_idle_test *t;
+	struct apple_dcp *dcp;
+	struct iomfb_scanout_h17p *retained;
+	struct drm_framebuffer *fb;
+
+	fb = kunit_kzalloc(test, sizeof(*fb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fb);
+	fb->funcs = &v27_multi_surface_fb_funcs;
+	kref_init(&fb->base.refcount);
+
+	t = v27_idle_test_init(test, false);
+	dcp = &t->dcp;
+	retained = kunit_kzalloc(test, sizeof(*retained), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, retained);
+
+	retained->fb[0] = fb;
+	retained->request.surf_null[0] = false;
+	retained->request.surf_iova[0] = 0xdeadbeef000ULL;
+	retained->request.surf[0].base.width = 2560;
+	retained->request.surf[0].base.height = 1664;
+	retained->request.swap.src_rect[0].w = 2560;
+	retained->request.swap.src_rect[0].h = 1664;
+	retained->request.swap.dst_rect[0].w = 2560;
+	retained->request.swap.dst_rect[0].h = 1664;
+	retained->request.swap.surf_ids[0] = 7;
+	retained->request.swap.surf_flags[0] = 3;
+
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->iomfb.scanout = retained;
+
+	/* Clean slot 0: cursor-only swap stays slot-1 only. */
+	memset(&dcp->swap.h17p, 0, sizeof(dcp->swap.h17p));
+	memset(dcp->swap.h17p.surf_null, 1, sizeof(dcp->swap.h17p.surf_null));
+	dcp->swap.h17p.surf_null[1] = false;
+	dcp->swap.h17p.swap.swap_enabled = BIT(1);
+	dcp->swap.h17p.swap.swap_completed = BIT(1);
+	dcp->v27_idle_slot0_dirty = false;
+	iomfb_prepare_idle_exit_v27(dcp);
+	KUNIT_EXPECT_EQ(test, dcp->swap.h17p.swap.swap_enabled, (u32)BIT(1));
+	KUNIT_EXPECT_TRUE(test, dcp->swap.h17p.surf_null[0]);
+
+	/* Dirty slot 0: cursor-only swap re-attaches retained primary on slot 0. */
+	dcp->use_timestamps = true;
+	dcp->swap_submit_timestamp = 0;
+	dcp->v27_idle_slot0_dirty = true;
+	iomfb_prepare_idle_exit_v27(dcp);
+	KUNIT_EXPECT_EQ(test, dcp->swap.h17p.swap.swap_enabled, (u32)(BIT(0) | BIT(1)));
+	KUNIT_EXPECT_EQ(test, dcp->swap.h17p.swap.swap_completed, (u32)(BIT(0) | BIT(1)));
+	KUNIT_EXPECT_FALSE(test, dcp->swap.h17p.surf_null[0]);
+	KUNIT_EXPECT_EQ(test, dcp->swap.h17p.surf_iova[0], 0xdeadbeef000ULL);
+	KUNIT_EXPECT_EQ(test, dcp->swap.h17p.swap.surf_ids[0], 7U);
+	KUNIT_EXPECT_EQ(test, dcp->swap.h17p.swap.surf_flags[0], 3U);
+	KUNIT_EXPECT_NE(test, dcp->swap.h17p.swap.timestamp[0], 0ULL);
+	KUNIT_EXPECT_EQ(test, dcp->swap.h17p.swap.timestamp[1],
+			dcp->swap.h17p.swap.timestamp[0]);
+	KUNIT_EXPECT_EQ(test, dcp->swap.h17p.swap.timestamp[6],
+			dcp->swap.h17p.swap.timestamp[0]);
+
+	/* VRR-only timestamp path with a recent prior submit timestamp. */
+	{
+		u64 prev_ts = dcp->swap.h17p.swap.timestamp[0] - 1000ULL;
+
+		dcp->use_timestamps = false;
+		dcp->vrr_enabled = true;
+		dcp->swap_submit_timestamp = prev_ts;
+		memset(&dcp->swap.h17p, 0, sizeof(dcp->swap.h17p));
+		memset(dcp->swap.h17p.surf_null, 1, sizeof(dcp->swap.h17p.surf_null));
+		dcp->swap.h17p.surf_null[1] = false;
+		dcp->swap.h17p.swap.swap_enabled = BIT(1);
+		dcp->swap.h17p.swap.swap_completed = BIT(1);
+		iomfb_prepare_idle_exit_v27(dcp);
+		KUNIT_EXPECT_EQ(test, dcp->swap.h17p.swap.swap_enabled,
+				(u32)(BIT(0) | BIT(1)));
+		KUNIT_EXPECT_NE(test, dcp->swap.h17p.swap.timestamp[0], 0ULL);
+		KUNIT_EXPECT_EQ(test, dcp->swap.h17p.swap.timestamp[1], prev_ts);
+		KUNIT_EXPECT_LT(test, dcp->swap.h17p.swap.timestamp[1],
+				dcp->swap.h17p.swap.timestamp[0]);
+		KUNIT_EXPECT_EQ(test, dcp->swap.h17p.swap.timestamp[6],
+				dcp->swap.h17p.swap.timestamp[0]);
+		dcp->vrr_enabled = false;
+	}
+
+	/* Dropped swap (shown == false) keeps slot 0 dirty for retry. */
+	dcp->swap.h17p.swap.swap_id = 42;
+	iomfb_present_sent_h17p(dcp, &dcp->swap.h17p, NULL);
+	iomfb_present_complete_h17p(dcp, 42, false);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_slot0_dirty);
+
+	/* Displayed swap carrying slot 0 clears v27_idle_slot0_dirty. */
+	iomfb_present_complete_h17p(dcp, 42, true);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_slot0_dirty);
+
+	/* Uncertain slot 0 (lost primary flip on dropped list) skips re-attach. */
+	{
+		struct iomfb_scanout_h17p *dropped;
+		struct drm_framebuffer *lost_fb;
+
+		dropped = kunit_kzalloc(test, sizeof(*dropped), GFP_KERNEL);
+		lost_fb = kunit_kzalloc(test, sizeof(*lost_fb), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, dropped);
+		KUNIT_ASSERT_NOT_NULL(test, lost_fb);
+		dropped->fb[0] = lost_fb;
+		list_add_tail(&dropped->link, &dcp->iomfb.dropped);
+
+		dcp->v27_idle_slot0_dirty = true;
+		memset(&dcp->swap.h17p, 0, sizeof(dcp->swap.h17p));
+		memset(dcp->swap.h17p.surf_null, 1, sizeof(dcp->swap.h17p.surf_null));
+		dcp->swap.h17p.swap.swap_enabled = BIT(1);
+		iomfb_prepare_idle_exit_v27(dcp);
+		KUNIT_EXPECT_EQ(test, dcp->swap.h17p.swap.swap_enabled, (u32)BIT(1));
+		KUNIT_EXPECT_TRUE(test, dcp->swap.h17p.surf_null[0]);
+
+		list_del(&dropped->link);
+	}
+
+	/* Explicit clear or s2r_scanout_hold must never re-attach slot 0. */
+	dcp->v27_idle_slot0_dirty = true;
+	memset(&dcp->swap.h17p, 0, sizeof(dcp->swap.h17p));
+	memset(dcp->swap.h17p.surf_null, 1, sizeof(dcp->swap.h17p.surf_null));
+	dcp->swap.h17p.clear = 1;
+	iomfb_prepare_idle_exit_v27(dcp);
+	KUNIT_EXPECT_EQ(test, dcp->swap.h17p.swap.swap_enabled, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->swap.h17p.surf_null[0]);
+
+	dcp->swap.h17p.clear = 0;
+	dcp->swap.h17p.swap.swap_enabled = BIT(1);
+	dcp->s2r_scanout_hold = true;
+	iomfb_prepare_idle_exit_v27(dcp);
+	KUNIT_EXPECT_EQ(test, dcp->swap.h17p.swap.swap_enabled, (u32)BIT(1));
+	KUNIT_EXPECT_TRUE(test, dcp->swap.h17p.surf_null[0]);
+	dcp->s2r_scanout_hold = false;
+
+	dcp->iomfb.scanout = NULL;
+	mutex_unlock(&dcp->iomfb.lock);
+
+	/* Firmware reset clears v27_idle_slot0_dirty. */
+	iomfb_v27_idle_cache_reset(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_slot0_dirty);
+}
+
+static void v27_atomic_input_idle_planes_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_idle_test_init(test, false);
+	struct drm_device *drm = &t->drm;
+	struct drm_crtc *crtc = &t->crtc.base;
+	struct drm_plane *primary, *cursor, *overlay;
+	struct drm_atomic_commit *state;
+	struct drm_crtc_state *cs;
+	struct iomfb_atomic_input *in;
+
+	primary = kunit_kzalloc(test, sizeof(*primary), GFP_KERNEL);
+	cursor = kunit_kzalloc(test, sizeof(*cursor), GFP_KERNEL);
+	overlay = kunit_kzalloc(test, sizeof(*overlay), GFP_KERNEL);
+	state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
+	cs = kunit_kzalloc(test, sizeof(*cs), GFP_KERNEL);
+	in = kunit_kzalloc(test, sizeof(*in), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, primary);
+	KUNIT_ASSERT_NOT_NULL(test, cursor);
+	KUNIT_ASSERT_NOT_NULL(test, overlay);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	KUNIT_ASSERT_NOT_NULL(test, cs);
+	KUNIT_ASSERT_NOT_NULL(test, in);
+
+	INIT_LIST_HEAD(&drm->mode_config.plane_list);
+	primary->index = 0;
+	primary->type = DRM_PLANE_TYPE_PRIMARY;
+	cursor->index = 1;
+	cursor->type = DRM_PLANE_TYPE_CURSOR;
+	overlay->index = 2;
+	overlay->type = DRM_PLANE_TYPE_OVERLAY;
+	list_add_tail(&primary->head, &drm->mode_config.plane_list);
+	list_add_tail(&cursor->head, &drm->mode_config.plane_list);
+	list_add_tail(&overlay->head, &drm->mode_config.plane_list);
+
+	/* Mirror apple_probe_per_dcp(): cursor plane is atomic-only (crtc->cursor == NULL). */
+	crtc->index = 0;
+	crtc->primary = primary;
+	crtc->cursor = NULL;
+	drm->mode_config.num_crtc = 1;
+	drm->mode_config.num_total_plane = 3;
+	state->dev = drm;
+	state->crtcs = kunit_kzalloc(test, sizeof(*state->crtcs), GFP_KERNEL);
+	state->planes = kunit_kcalloc(test, 3, sizeof(*state->planes), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, state->crtcs);
+	KUNIT_ASSERT_NOT_NULL(test, state->planes);
+	state->crtcs[0].ptr = crtc;
+	state->crtcs[0].new_state = cs;
+	cs->crtc = crtc;
+
+	cs->plane_mask = 0;
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&t->dcp, in, crtc, state), 0);
+	KUNIT_EXPECT_FALSE(test, in->primary_or_cursor_only);
+	iomfb_atomic_input_put(in);
+
+	cs->plane_mask = drm_plane_mask(cursor);
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&t->dcp, in, crtc, state), 0);
+	KUNIT_EXPECT_FALSE(test, in->primary_or_cursor_only);
+	iomfb_atomic_input_put(in);
+
+	cs->plane_mask = drm_plane_mask(primary);
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&t->dcp, in, crtc, state), 0);
+	KUNIT_EXPECT_TRUE(test, in->primary_or_cursor_only);
+	iomfb_atomic_input_put(in);
+
+	cs->plane_mask = drm_plane_mask(primary) | drm_plane_mask(cursor);
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&t->dcp, in, crtc, state), 0);
+	KUNIT_EXPECT_TRUE(test, in->primary_or_cursor_only);
+	iomfb_atomic_input_put(in);
+
+	cs->plane_mask = drm_plane_mask(primary) | drm_plane_mask(overlay);
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&t->dcp, in, crtc, state), 0);
+	KUNIT_EXPECT_FALSE(test, in->primary_or_cursor_only);
+	iomfb_atomic_input_put(in);
+
+	cs->plane_mask = drm_plane_mask(primary) | drm_plane_mask(cursor) |
+			 drm_plane_mask(overlay);
+	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(&t->dcp, in, crtc, state), 0);
+	KUNIT_EXPECT_FALSE(test, in->primary_or_cursor_only);
+	iomfb_atomic_input_put(in);
+
+	drm->mode_config.num_crtc = 0;
+	drm->mode_config.num_total_plane = 0;
+	INIT_LIST_HEAD(&drm->mode_config.plane_list);
+}
+
+static void v27_idle_cache_edr_and_cursor_resync_gate_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_idle_test_init(test, false);
+	struct apple_dcp *dcp = &t->dcp;
+
+	dcp->cursor_has_surf = true;
+	dcp->cursor_surf = 1;
+	dcp->v27_idle_method_set = true;
+	v27_idle_test_present_static(t);
+
+	/* EDR/HDR active blocks idle-cache work submission. */
+	dcp->output_edr = true;
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	KUNIT_EXPECT_FALSE(test, t->saw_swap_start);
+	dcp->output_edr = false;
+
+	dcp->edr_hm = 16000;
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	KUNIT_EXPECT_FALSE(test, t->saw_swap_start);
+	dcp->edr_hm = 0;
+
+	dcp->edr_ramping = true;
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	KUNIT_EXPECT_FALSE(test, t->saw_swap_start);
+	dcp->edr_ramping = false;
+
+	dcp->v27_blm_edr = true;
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	KUNIT_EXPECT_FALSE(test, t->saw_swap_start);
+	dcp->v27_blm_edr = false;
+
+	/* Pending cursor resync blocks idle-cache work submission. */
+	dcp->cursor_resync = true;
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	KUNIT_EXPECT_FALSE(test, t->saw_swap_start);
+	dcp->cursor_resync = false;
+
+	/* Slot-0 SDR present clears v27_blm_edr even without mini-LED BLM settle. */
+	{
+		struct dcp_swap_submit_req_h17p *req;
+		struct drm_display_mode mode = {
+			.hdisplay = 2560,
+			.vdisplay = 1664,
+			.clock = 255590,
+			.htotal = 2640,
+			.vtotal = 1694,
+		};
+
+		req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, req);
+		memset(req->surf_null, 1, sizeof(req->surf_null));
+		req->surf_null[0] = 0;
+		req->surf[0].base = v27_test_surf;
+		req->swap.swap_enabled = BIT(0);
+		req->swap.src_rect[0] = v27_test_rect;
+		req->swap.dst_rect[0] = v27_test_rect;
+
+		dcp->panel.has_mini_led = false;
+		dcp->v27_blm_edr = true;
+		iomfb_v27_flush_idle_blm(dcp, &mode, &mode, true,
+					 false, false, 0, 0, NULL, req);
+		KUNIT_EXPECT_FALSE(test, dcp->v27_blm_edr);
+		v27_idle_test_present_static(t);
+	}
+
+	/*
+	 * tx_start gates: EDR, cursor_resync, and uncertain slot 0 / cursor
+	 * slot turning active after the worker queued the transaction.
+	 */
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->present_state_h17p.pending = true;
+	mutex_unlock(&dcp->iomfb.lock);
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_in_flight);
+	KUNIT_EXPECT_EQ(test, dcp->iomfb.queued, 1U);
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->output_edr = true;
+	dcp->present_state_h17p.pending = false;
+	mutex_unlock(&dcp->iomfb.lock);
+	schedule_work(&dcp->iomfb.work);
+	flush_work(&dcp->iomfb.work);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_in_flight);
+	KUNIT_EXPECT_FALSE(test, t->saw_swap_start);
+	dcp->output_edr = false;
+
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->present_state_h17p.pending = true;
+	mutex_unlock(&dcp->iomfb.lock);
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_in_flight);
+	KUNIT_EXPECT_EQ(test, dcp->iomfb.queued, 1U);
+	mutex_lock(&dcp->iomfb.lock);
+	dcp->cursor_resync = true;
+	dcp->present_state_h17p.pending = false;
+	mutex_unlock(&dcp->iomfb.lock);
+	schedule_work(&dcp->iomfb.work);
+	flush_work(&dcp->iomfb.work);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_in_flight);
+	KUNIT_EXPECT_FALSE(test, t->saw_swap_start);
+	dcp->cursor_resync = false;
+
+	{
+		struct iomfb_scanout_h17p *dropped;
+		struct drm_framebuffer *lost_fb;
+
+		dropped = kunit_kzalloc(test, sizeof(*dropped), GFP_KERNEL);
+		lost_fb = kunit_kzalloc(test, sizeof(*lost_fb), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, dropped);
+		KUNIT_ASSERT_NOT_NULL(test, lost_fb);
+
+		mutex_lock(&dcp->iomfb.lock);
+		dropped->fb[0] = lost_fb;
+		list_add_tail(&dropped->link, &dcp->iomfb.dropped);
+		mutex_unlock(&dcp->iomfb.lock);
+		v27_idle_test_trigger_worker(dcp);
+		flush_work(&dcp->iomfb.work);
+		KUNIT_EXPECT_FALSE(test, t->saw_swap_start);
+
+		mutex_lock(&dcp->iomfb.lock);
+		dropped->fb[0] = NULL;
+		dropped->fb[1] = lost_fb;
+		mutex_unlock(&dcp->iomfb.lock);
+		v27_idle_test_trigger_worker(dcp);
+		flush_work(&dcp->iomfb.work);
+		KUNIT_EXPECT_FALSE(test, t->saw_swap_start);
+
+		mutex_lock(&dcp->iomfb.lock);
+		list_del(&dropped->link);
+		mutex_unlock(&dcp->iomfb.lock);
+	}
+
+	/* Explicit FW rejection unwinds v27_idle_slot0_dirty when previously clean. */
+	t->reject_submit_ret = 1;
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_slot0_dirty);
+
+	/* Ambiguous unwritten reply keeps v27_idle_slot0_dirty conservatively true. */
+	t->reject_submit_ret = 0;
+	t->unwritten_submit_resp = true;
+	t->saw_swap_start = false;
+	t->saw_swap_submit = false;
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_slot0_dirty);
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
+
+	/* Explicit reject with had_slot0_dirty == true preserves dirty flag. */
+	t->unwritten_submit_resp = false;
+	t->reject_submit_ret = 1;
+	t->saw_swap_submit = false;
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_slot0_dirty);
+
+	/* Clean acceptance sets v27_idle_slot0_dirty. */
+	dcp->v27_idle_slot0_dirty = false;
+	t->reject_submit_ret = 0;
+	t->saw_swap_submit = false;
+	v27_idle_test_trigger_worker(dcp);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	flush_work(&dcp->iomfb.work);
+	flush_work(&t->ack_work);
+	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
+	KUNIT_EXPECT_TRUE(test, t->saw_swap_submit);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_slot0_dirty);
 }
 
 static void v27_blm_subzone_fb2_free(struct kref *ref)
@@ -5268,8 +5804,13 @@ static void v27_primary_only_and_clear_flush_test(struct kunit *test)
 
 	crtc->index = 0;
 	crtc->dev = &t->drm;
+	INIT_LIST_HEAD(&t->drm.mode_config.plane_list);
 	primary->index = 0;
+	primary->type = DRM_PLANE_TYPE_PRIMARY;
 	overlay->index = 1;
+	overlay->type = DRM_PLANE_TYPE_OVERLAY;
+	list_add_tail(&primary->head, &t->drm.mode_config.plane_list);
+	list_add_tail(&overlay->head, &t->drm.mode_config.plane_list);
 	crtc->primary = primary;
 	t->drm.mode_config.num_crtc = 1;
 	t->drm.mode_config.num_total_plane = 2;
@@ -5279,31 +5820,33 @@ static void v27_primary_only_and_clear_flush_test(struct kunit *test)
 	crtcs[0].ptr = crtc;
 	crtcs[0].new_state = cs;
 
-	/* plane_mask == 0 must evaluate primary_only == false. */
+	/* plane_mask == 0 must evaluate primary_or_cursor_only == false. */
 	cs->plane_mask = 0;
 	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(dcp, in, crtc, commit), 0);
-	KUNIT_EXPECT_FALSE(test, in->primary_only);
+	KUNIT_EXPECT_FALSE(test, in->primary_or_cursor_only);
 	iomfb_atomic_input_put(in);
 
-	/* Primary plane alone sets primary_only == true and snapshots dirty_gen. */
+	/* Primary plane alone sets primary_or_cursor_only == true and snapshots dirty_gen. */
 	cs->plane_mask = drm_plane_mask(primary);
 	iomfb_v27_blm_mark_dirty(dcp);
 	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(dcp, in, crtc, commit), 0);
-	KUNIT_EXPECT_TRUE(test, in->primary_only);
+	KUNIT_EXPECT_TRUE(test, in->primary_or_cursor_only);
 	KUNIT_EXPECT_EQ(test, in->v27_blm_dirty_gen, iomfb_v27_blm_dirty_gen(dcp));
 	KUNIT_EXPECT_EQ(test, in->v27_blm_dirty_gen, 1ULL);
 	iomfb_atomic_input_put(in);
 
-	/* Primary + overlay and overlay-only both set primary_only == false. */
+	/* Primary + overlay and overlay-only both set primary_or_cursor_only == false. */
 	cs->plane_mask = drm_plane_mask(primary) | drm_plane_mask(overlay);
 	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(dcp, in, crtc, commit), 0);
-	KUNIT_EXPECT_FALSE(test, in->primary_only);
+	KUNIT_EXPECT_FALSE(test, in->primary_or_cursor_only);
 	iomfb_atomic_input_put(in);
 
 	cs->plane_mask = drm_plane_mask(overlay);
 	KUNIT_ASSERT_EQ(test, iomfb_atomic_input_get(dcp, in, crtc, commit), 0);
-	KUNIT_EXPECT_FALSE(test, in->primary_only);
+	KUNIT_EXPECT_FALSE(test, in->primary_or_cursor_only);
 	iomfb_atomic_input_put(in);
+
+	INIT_LIST_HEAD(&t->drm.mode_config.plane_list);
 
 	/* Background clear without BIT(0) invalidates both idle cache and BLM. */
 	v27_clear_start_arm_both(test, t);
@@ -6442,6 +6985,10 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_apply_backlight_test),
 	KUNIT_CASE(v27_multi_surface_idle_blm_disarm_test),
 	KUNIT_CASE(v27_blm_subzone_damage_skip_test),
+	KUNIT_CASE(v27_cursor_idle_blm_allowed_test),
+	KUNIT_CASE(v27_cursor_idle_exit_test),
+	KUNIT_CASE(v27_atomic_input_idle_planes_test),
+	KUNIT_CASE(v27_idle_cache_edr_and_cursor_resync_gate_test),
 	KUNIT_CASE(v27_idle_cache_disable_prc_gating_test),
 	KUNIT_CASE(v27_prc_cal_parse_test),
 	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),

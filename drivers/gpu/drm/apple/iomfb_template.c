@@ -4356,6 +4356,7 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 	iomfb_prepare_cursor_h17p(dcp);
 #endif
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	iomfb_prepare_idle_exit_v27(dcp);
 	if (dcp_peer_start_second(dcp, resp))
 		return;
 #endif
@@ -5970,7 +5971,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	req->swap.swap_completed = req->swap.swap_enabled;
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	iomfb_v27_flush_idle_blm(dcp, &in->mode, phys_mode, in->primary_only,
+	iomfb_v27_flush_idle_blm(dcp, &in->mode, phys_mode,
+				 in->primary_or_cursor_only,
 				 color_mgmt_changed, in->primary_subzone_damage,
 				 in->primary_damage_px, in->v27_blm_dirty_gen,
 				 primary_fb, req);
