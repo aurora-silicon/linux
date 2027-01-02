@@ -1292,6 +1292,47 @@ static void cpu_map_race_fn(struct work_struct *work)
 	complete(&w->done);
 }
 
+struct cpu_map_policy_lock_fixture {
+	struct device_node bound_np;
+	struct device_node unbound_np;
+	struct device_node active_np;
+	struct cpu_map_test_ctx ctx;
+	struct thermal_trip trips[3];
+	struct cpufreq_policy policy;
+	struct cpu_map_race_work race;
+	struct thermal_cooling_device *cdev;
+	struct thermal_zone_device *tz;
+	bool rwsem_held;
+	bool work_queued;
+};
+
+static void cpu_map_policy_lock_cleanup(void *arg)
+{
+	struct cpu_map_policy_lock_fixture *f = arg;
+
+	if (f->rwsem_held) {
+		if (f->cdev) {
+			thermal_cooling_device_unregister(f->cdev);
+			f->cdev = NULL;
+		}
+		WRITE_ONCE(f->policy.cdev, NULL);
+		up_write(&f->policy.rwsem);
+		f->rwsem_held = false;
+	}
+	if (f->work_queued) {
+		flush_work(&f->race.work);
+		f->work_queued = false;
+	}
+	if (f->tz) {
+		thermal_zone_device_unregister(f->tz);
+		f->tz = NULL;
+	}
+	if (f->cdev) {
+		thermal_cooling_device_unregister(f->cdev);
+		f->cdev = NULL;
+	}
+}
+
 /*
  * macsmc_hwmon_check_cpu_map() must hold policy->rwsem across policy->cdev
  * reads and thermal binding checks so concurrent cpufreq_remove_dev() cooling
@@ -1303,105 +1344,128 @@ static void macsmc_hwmon_test_cpu_map_policy_lock(struct kunit *test)
 		.governor_name = "step_wise",
 		.no_hwmon = true,
 	};
-	struct device_node bound_np = {};
-	struct device_node unbound_np = {};
-	struct device_node active_np = {};
-	struct cpu_map_test_ctx ctx = { .bound_trip_np = &bound_np };
-	struct thermal_trip trips[] = {
-		{
-			.type = THERMAL_TRIP_PASSIVE,
-			.temperature = 90000,
-			.hysteresis = 2000,
-			.priv = &bound_np,
-		},
-		{
-			.type = THERMAL_TRIP_PASSIVE,
-			.temperature = 95000,
-			.hysteresis = 2000,
-			.priv = &unbound_np,
-		},
-		{
-			.type = THERMAL_TRIP_ACTIVE,
-			.temperature = 80000,
-			.hysteresis = 2000,
-			.priv = &active_np,
-		},
-	};
+	struct cpu_map_policy_lock_fixture *f;
 	struct thermal_cooling_device *cdev;
 	struct thermal_zone_device *tz;
-	struct cpufreq_policy policy = { .cpu = 4 };
-	struct cpu_map_race_work race;
+	unsigned long entered, done;
 	unsigned int leader = 99;
 
-	init_rwsem(&policy.rwsem);
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  cpu_map_policy_lock_cleanup,
+						  f),
+			0);
 
-	cdev = thermal_cooling_device_register("macsmc-cpu-map-test", &ctx,
+	f->ctx.bound_trip_np = &f->bound_np;
+	f->trips[0].type = THERMAL_TRIP_PASSIVE;
+	f->trips[0].temperature = 90000;
+	f->trips[0].hysteresis = 2000;
+	f->trips[0].priv = &f->bound_np;
+	f->trips[1].type = THERMAL_TRIP_PASSIVE;
+	f->trips[1].temperature = 95000;
+	f->trips[1].hysteresis = 2000;
+	f->trips[1].priv = &f->unbound_np;
+	f->trips[2].type = THERMAL_TRIP_ACTIVE;
+	f->trips[2].temperature = 80000;
+	f->trips[2].hysteresis = 2000;
+	f->trips[2].priv = &f->active_np;
+	f->policy.cpu = 4;
+	init_rwsem(&f->policy.rwsem);
+
+	cdev = thermal_cooling_device_register("macsmc-cpu-map-test", &f->ctx,
 					       &cpu_map_test_cdev_ops);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, cdev);
+	f->cdev = cdev;
 
-	tz = thermal_zone_device_register_with_trips("macsmc_cpu_map_test", trips,
-						     ARRAY_SIZE(trips), &ctx,
+	tz = thermal_zone_device_register_with_trips("macsmc_cpu_map_test",
+						     f->trips,
+						     ARRAY_SIZE(f->trips),
+						     &f->ctx,
 						     &cpu_map_test_zone_ops,
 						     &params, 0, 0);
-	if (IS_ERR(tz)) {
-		thermal_cooling_device_unregister(cdev);
-		KUNIT_FAIL(test, "thermal_zone_device_register_with_trips failed: %ld",
-			   PTR_ERR(tz));
-		return;
-	}
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tz);
+	f->tz = tz;
 
 	/* NULL or error cdev defers without dereferencing policy->cdev. */
-	policy.cdev = NULL;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_check_cpu_map(tz, &bound_np, &policy, &leader),
+	f->policy.cdev = NULL;
+	KUNIT_EXPECT_EQ(test,
+			macsmc_hwmon_check_cpu_map(tz, &f->bound_np, &f->policy,
+						   &leader),
 			-EPROBE_DEFER);
 	KUNIT_EXPECT_EQ(test, leader, 4U);
 
-	policy.cdev = ERR_PTR(-ENOMEM);
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_check_cpu_map(tz, &bound_np, &policy, &leader),
+	f->policy.cdev = ERR_PTR(-ENOMEM);
+	KUNIT_EXPECT_EQ(test,
+			macsmc_hwmon_check_cpu_map(tz, &f->bound_np, &f->policy,
+						   &leader),
 			-EPROBE_DEFER);
 
 	/* Live cdev validates bound passive, unbound passive, active, and missing tz/trip. */
-	policy.cdev = cdev;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_check_cpu_map(tz, &bound_np, &policy, &leader), 0);
+	f->policy.cdev = cdev;
+	KUNIT_EXPECT_EQ(test,
+			macsmc_hwmon_check_cpu_map(tz, &f->bound_np, &f->policy,
+						   &leader),
+			0);
 	KUNIT_EXPECT_EQ(test, leader, 4U);
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_check_cpu_map(tz, &unbound_np, &policy, &leader),
+	KUNIT_EXPECT_EQ(test,
+			macsmc_hwmon_check_cpu_map(tz, &f->unbound_np,
+						   &f->policy, &leader),
 			-ENOLINK);
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_check_cpu_map(tz, &active_np, &policy, &leader),
+	KUNIT_EXPECT_EQ(test,
+			macsmc_hwmon_check_cpu_map(tz, &f->active_np,
+						   &f->policy, &leader),
 			-EINVAL);
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_check_cpu_map(ERR_PTR(-ENODEV), &bound_np,
-							 &policy, &leader), -ENOENT);
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_check_cpu_map(tz, NULL, &policy, &leader), -ENOENT);
+	KUNIT_EXPECT_EQ(test,
+			macsmc_hwmon_check_cpu_map(ERR_PTR(-ENODEV),
+						   &f->bound_np, &f->policy,
+						   &leader),
+			-ENOENT);
+	KUNIT_EXPECT_EQ(test,
+			macsmc_hwmon_check_cpu_map(tz, NULL, &f->policy,
+						   &leader),
+			-ENOENT);
 
 	/*
 	 * Simulate cpufreq_remove_dev() holding policy->rwsem for write across
 	 * cooling teardown: macsmc_hwmon_check_cpu_map() must block until cdev
 	 * is cleared and then observe -EPROBE_DEFER without touching freed cdev.
 	 */
-	INIT_WORK(&race.work, cpu_map_race_fn);
-	init_completion(&race.entered);
-	init_completion(&race.done);
-	race.tz = tz;
-	race.trip_np = &bound_np;
-	race.policy = &policy;
-	race.leader_cpu = 99;
-	race.ret = 0;
+	INIT_WORK(&f->race.work, cpu_map_race_fn);
+	init_completion(&f->race.entered);
+	init_completion(&f->race.done);
+	f->race.tz = tz;
+	f->race.trip_np = &f->bound_np;
+	f->race.policy = &f->policy;
+	f->race.leader_cpu = 99;
+	f->race.ret = 0;
 
-	down_write(&policy.rwsem);
-	queue_work(system_unbound_wq, &race.work);
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&race.entered, HZ), 0UL);
-	msleep(20);
-	KUNIT_EXPECT_FALSE(test, try_wait_for_completion(&race.done));
+	down_write(&f->policy.rwsem);
+	f->rwsem_held = true;
+	f->work_queued = true;
+	queue_work(system_unbound_wq, &f->race.work);
+	entered = wait_for_completion_timeout(&f->race.entered, HZ);
+	KUNIT_EXPECT_NE(test, entered, 0UL);
+	if (entered) {
+		msleep(20);
+		KUNIT_EXPECT_FALSE(test, try_wait_for_completion(&f->race.done));
+	}
 
-	thermal_cooling_device_unregister(cdev);
-	WRITE_ONCE(policy.cdev, NULL);
-	up_write(&policy.rwsem);
+	thermal_cooling_device_unregister(f->cdev);
+	f->cdev = NULL;
+	WRITE_ONCE(f->policy.cdev, NULL);
+	up_write(&f->policy.rwsem);
+	f->rwsem_held = false;
 
-	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&race.done, HZ), 0UL);
-	flush_work(&race.work);
-	KUNIT_EXPECT_EQ(test, race.ret, -EPROBE_DEFER);
-	KUNIT_EXPECT_EQ(test, race.leader_cpu, 4U);
-
-	thermal_zone_device_unregister(tz);
+	done = wait_for_completion_timeout(&f->race.done, HZ);
+	KUNIT_EXPECT_NE(test, done, 0UL);
+	flush_work(&f->race.work);
+	f->work_queued = false;
+	if (done) {
+		KUNIT_EXPECT_EQ(test, f->race.ret, -EPROBE_DEFER);
+		KUNIT_EXPECT_EQ(test, f->race.leader_cpu, 4U);
+	}
 }
 #endif
 
