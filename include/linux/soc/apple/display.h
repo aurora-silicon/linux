@@ -156,33 +156,40 @@ static inline bool apple_t6031_dcp_v27_2(const struct device_node *np)
 }
 
 /*
- * A T6031 external display processor on a firmware-27.2 image. It shares the
- * internal processor's image (__TEXT); it qualifies when its own firmware
- * version is 27.2+, its compatibility is 27.2.0, and the internal DCP was
- * handed over on firmware 27.2.
+ * An internal DCP supplies the shared image even when its handoff is
+ * incomplete. Without one, the loader reserves each external image
+ * separately. Require the same readiness values as the display gate.
  */
 static inline bool
 apple_t6031_dcpext_v27_2_for_internal(const struct device_node *np,
 				      const struct device_node *internal_dcp)
 {
+	const char *prop = "apple,t6031-dcpext-firmware-ready";
+	u32 ready;
+
 	if (!apple_dcp_image_v27_2(np, "apple,t6031-dcpext"))
 		return false;
 
-	return apple_t6031_dcp_v27_2(internal_dcp);
+	if (internal_dcp)
+		return apple_t6031_dcp_v27_2(internal_dcp);
+
+	return of_property_count_u32_elems(np, prop) == 1 &&
+	       !of_property_read_u32(np, prop, &ready) &&
+	       (ready == 1 || ready == 2);
 }
 
 static inline bool apple_t6031_dcpext_v27_2(const struct device_node *np)
 {
 	struct device_node *dcp;
-	bool internal;
+	bool valid;
 
 	if (!np || !of_device_is_compatible(np, "apple,t6031-dcpext"))
 		return false;
 
 	dcp = of_find_compatible_node(NULL, NULL, "apple,t6031-dcp");
-	internal = apple_t6031_dcpext_v27_2_for_internal(np, dcp);
+	valid = apple_t6031_dcpext_v27_2_for_internal(np, dcp);
 	of_node_put(dcp);
-	return internal;
+	return valid;
 }
 
 /* T6030 DCP image shipped with macOS 27.2 (26B123). */

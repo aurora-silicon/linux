@@ -1871,6 +1871,9 @@ ASAHI_TESTS = {
     't6030-wiring-tests.py': [(out(), PASS), (out() + ['--old-classifier', 'tb'], PASS),
                               (out() + ['--old-classifier', 'dcp'], PASS)],
     't6031-pmp-agx-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    't6032-dcpext-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('add-internal', 'drop-internal'),
+                    out('--output') + ['--dtc', '{dtc}']),
     't6040-calibration-tests.py': [([], PASS)],
     't6040-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-dpin-irqs', 'swap-dpin-irqs'),

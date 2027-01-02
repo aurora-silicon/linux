@@ -305,6 +305,7 @@ struct device_node {
     u32 dcp_ready;
     bool has_dcpext_ready;
     u32 dcpext_ready;
+    int dcpext_ready_cells;
 };
 struct device {
     struct device_node *of_node;
@@ -357,6 +358,9 @@ static int of_property_count_u32_elems(const struct device_node *np, const char 
         return np->fw_cells;
     if (!strcmp(name, "apple,firmware-compat"))
         return np->compat_cells;
+    if (!strcmp(name, "apple,t6031-dcpext-firmware-ready"))
+        return np->dcpext_ready_cells ? np->dcpext_ready_cells
+                                      : (np->has_dcpext_ready ? 1 : -ENOENT);
     return -1;
 }
 static int of_property_read_variable_u32_array(const struct device_node *np, const char *name,
@@ -417,6 +421,11 @@ static bool apple_t8122_25g83_firmware(struct device_node *np, const char *compa
 }
 static int of_property_read_u32(const struct device_node *np, const char *name, u32 *out)
 {
+    if (np && !strcmp(name, "apple,t6031-dcpext-firmware-ready") &&
+        (np->dcpext_ready_cells > 0 || np->has_dcpext_ready)) {
+        *out = np->dcpext_ready;
+        return 0;
+    }
     if (np && !strcmp(name, "apple,t8132-dcp-firmware-ready") && np->has_dcp_ready) {
         *out = np->dcp_ready;
         return 0;
@@ -820,6 +829,71 @@ int main(void)
 '''
 
 
+def t6031_dcpext_v27_standalone_admission(root):
+    return _v27_prelude(root) + r'''
+static struct device_node ext;
+static const struct apple_dcp_hw_data hw;
+static struct device dev = { .of_node = &ext, .hw = &hw };
+
+static void expect(bool admitted)
+{
+    assert(apple_t6031_dcpext_v27_2(&ext) == admitted);
+    assert(dcp_check_firmware_version(&dev) ==
+           (admitted ? DCP_FIRMWARE_V_27_0 : DCP_FIRMWARE_UNKNOWN));
+    assert(!of_node_refs);
+}
+
+int main(void)
+{
+    struct device_node internal = {
+        .compatible = "apple,t6031-dcp", .uuid = APPLE_T6031_DCP_26B123_UUID,
+        .uuid_count = 1, .fw = { 27, 2, 0 }, .fw_cells = 3,
+        .compat = { 27, 2, 0 }, .compat_cells = 3,
+    };
+
+    ext = internal;
+    ext.compatible = "apple,t6031-dcpext";
+    of_nodes[0] = &ext;
+    /* The UUID can survive withdrawal of the reservation. */
+    expect(false);
+    ext.dcpext_ready_cells = 1;
+    ext.dcpext_ready = 1;
+    expect(true);
+    ext.uuid = APPLE_T6031_DCP_26B131_UUID;
+    expect(true);
+    ext.dcpext_ready = 2;
+    expect(true);
+    ext.dcpext_ready = 0; expect(false);
+    ext.dcpext_ready = 3; expect(false);
+    ext.dcpext_ready = 1;
+    ext.dcpext_ready_cells = 2; expect(false);
+    ext.dcpext_ready_cells = 1;
+    ext.uuid_count = 0; expect(true);
+    ext.fw_cells = 2; expect(false);
+    ext.fw_cells = 3;
+    ext.uuid_count = 1;
+    ext.fw[2] = 1; expect(true);
+    ext.uuid = APPLE_T6031_DCP_26B123_UUID;
+    ext.fw[1] = 0; expect(false);
+    ext.fw[1] = 2;
+    ext.compat[2] = 1; expect(false);
+    ext.compat[2] = 0;
+    expect(true);
+
+    /* An internal DCP takes precedence even if its handoff is incomplete. */
+    of_nodes[1] = &internal;
+    internal.compat_cells = 0; expect(false);
+    internal.compat_cells = 3;
+    ext.uuid_count = 0;
+    ext.dcpext_ready_cells = 0;
+    expect(true);
+    ext.fw_cells = 2; expect(false);
+    puts("PASS T6031 external image selection with and without an internal DCP");
+    return 0;
+}
+'''
+
+
 def t8122_dcpext_v27_admission(root):
     return _v27_prelude(root) + r'''
 static struct device_node dcp, dcpext;
@@ -1114,12 +1188,6 @@ struct device_node {
     if (!strcmp(name, "memory-region"))
         return np->reserved;
     if (!strcmp(name, "apple,clock-ids"))''', 1)
-    prelude = prelude.replace('    if (np && !strcmp(name, "apple,t8132-dcp-firmware-ready")',
-                              '''    if (!strcmp(name, "apple,t6031-dcpext-firmware-ready")) {
-        *out = np->dcpext_ready;
-        return np->has_dcpext_ready ? 0 : -ENOENT;
-    }
-    if (np && !strcmp(name, "apple,t8132-dcp-firmware-ready")''', 1)
     funcs = '\n'.join(block(gate, marker) for marker in (
         'static bool __init gate_disabled(', 'static struct device_node *__init gate_target(',
         'static bool __init gate_ps_is(', 'static bool __init gate_node_in(',
@@ -1257,7 +1325,9 @@ int main(void)
     reset(); panel.uuid = APPLE_T6031_DCP_26B131_UUID; expect(true, true);
     reset(); panel.uuid = "11111111-2222-3333-4444-555555555555"; expect(true, true);
     reset(); panel.uuid_count = 0; expect(true, true);
-    reset(); of_nodes[0] = NULL; expect(false, false);
+    /* The standalone image qualifies, but the shared gate still needs a panel. */
+    reset(); of_nodes[0] = NULL; expect(true, false);
+    reset(); of_nodes[0] = NULL; ext.has_dcpext_ready = false; expect(false, false);
     reset(); panel.compat[2] = 1; expect(false, false);
     for (unsigned n = 0; n <= 4; n++) {
         if (n == 3) continue;
