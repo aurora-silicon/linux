@@ -1061,11 +1061,9 @@ mod suite {
             let mut glob: KVec<u8> = ok!(KVec::with_capacity(layout.globals_bytes, GFP_KERNEL));
             ok!(glob.resize(layout.globals_bytes, 0, GFP_KERNEL));
             assert!(populate_v27_2_globals(&board, &mut glob).is_ok());
-            /* Compute watchdog words: G13 counts 1 ms ticks (2500/3000 ms), G14 uses 750/800. */
-            let (exp_soft, exp_kill) = if soc.is_g13 { (2500, 3000) } else { (750, 800) };
-            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9c8))), exp_soft);
-            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9cc))), exp_kill);
-            assert_eq!(soc.compute_kill_ms(), if soc.is_g13 { exp_kill } else { 4 * exp_kill });
+            /* The compute limits are in ms on every chip. */
+            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9c8))), 2500);
+            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9cc))), v27_2_abi::COMPUTE_KILL_MS);
 
             let mut power_buf: KVec<u8> =
                 ok!(KVec::with_capacity(V27_2_POWER_BYTES, GFP_KERNEL));
@@ -2231,47 +2229,45 @@ mod suite {
         };
         let idle = at(start);
 
-        for soc in &v27_2_root::V27_2_SOC_PARAMS {
-            let kill = soc.compute_kill_ms();
-            let kill_ms = i64::from(kill);
+        let kill = v27_2_abi::COMPUTE_KILL_MS;
+        let kill_ms = i64::from(kill);
 
-            // A long command that nothing was blamed on is not stuck, on any queue.
-            let mut w = Watch::new(kill, start);
-            w.begin_drain(0);
-            for t in (0..59_000).step_by(1000) {
-                eqs!(w.step(t, &idle) => None);
-            }
-            eqs!(w.step(59_000, &Sample { drained: true, ..idle }) => Some(Drain::Drained));
-
-            // It is not aborted for running long after the stopped command left either.
-            let mut w = Watch::new(kill, start);
-            w.blame(0, TIER3_DM_TA, start[TIER3_DM_TA]);
-            w.begin_drain(100);
-            eqs!(
-                w.step(kill_ms, &idle) => None,
-                w.step(kill_ms + 1, &at(moved(TIER3_DM_TA, 1))) => None,
-                w.step(10 * kill_ms, &at(moved(TIER3_DM_TA, 1))) => None
-            );
-
-            // A stopped command that does not leave is stuck, whatever the other queues do.
-            let mut w = Watch::new(kill, start);
-            w.blame(0, 1, start[1]);
-            w.begin_drain(2000);
-            eqs!(
-                w.step(2000 + kill_ms, &at(moved(0, 1))) => None,
-                w.step(2000 + 2 * kill_ms, &at(moved(0, 2))) => Some(Drain::TimedOutUnhealthy)
-            );
-
-            // So is one that a ChannelError stopped during the drain, from then on.
-            let mut w = Watch::new(kill, start);
-            w.begin_drain(0);
-            eqs!(w.step(3 * kill_ms, &idle) => None);
-            w.blame(3 * kill_ms, 2, start[2]);
-            eqs!(
-                w.step(4 * kill_ms, &idle) => None,
-                w.step(5 * kill_ms, &idle) => Some(Drain::TimedOutUnhealthy)
-            );
+        // A long command that nothing was blamed on is not stuck, on any queue.
+        let mut w = Watch::new(kill, start);
+        w.begin_drain(0);
+        for t in (0..59_000).step_by(1000) {
+            eqs!(w.step(t, &idle) => None);
         }
+        eqs!(w.step(59_000, &Sample { drained: true, ..idle }) => Some(Drain::Drained));
+
+        // It is not aborted for running long after the stopped command left either.
+        let mut w = Watch::new(kill, start);
+        w.blame(0, TIER3_DM_TA, start[TIER3_DM_TA]);
+        w.begin_drain(100);
+        eqs!(
+            w.step(kill_ms, &idle) => None,
+            w.step(kill_ms + 1, &at(moved(TIER3_DM_TA, 1))) => None,
+            w.step(10 * kill_ms, &at(moved(TIER3_DM_TA, 1))) => None
+        );
+
+        // A stopped command that does not leave is stuck, whatever the other queues do.
+        let mut w = Watch::new(kill, start);
+        w.blame(0, 1, start[1]);
+        w.begin_drain(2000);
+        eqs!(
+            w.step(2000 + kill_ms, &at(moved(0, 1))) => None,
+            w.step(2000 + 2 * kill_ms, &at(moved(0, 2))) => Some(Drain::TimedOutUnhealthy)
+        );
+
+        // So is one that a ChannelError stopped during the drain, from then on.
+        let mut w = Watch::new(kill, start);
+        w.begin_drain(0);
+        eqs!(w.step(3 * kill_ms, &idle) => None);
+        w.blame(3 * kill_ms, 2, start[2]);
+        eqs!(
+            w.step(4 * kill_ms, &idle) => None,
+            w.step(5 * kill_ms, &idle) => Some(Drain::TimedOutUnhealthy)
+        );
 
         // Work that goes on moving is never cut off. Silence is, and a new round does not
         // restart that clock.
