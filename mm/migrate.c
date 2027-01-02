@@ -1432,8 +1432,10 @@ out:
 
 	migrate_folio_undo_src(src, old_folio_state & FOLIO_WAS_MAPPED,
 			       anon_vma, locked, ret);
-	if (dst_locked)
+	if (dst_locked) {
+		mm_subpage_migrate_finish(dst);
 		folio_unlock(dst);
+	}
 
 	return rc;
 }

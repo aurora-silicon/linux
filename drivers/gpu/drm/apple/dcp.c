@@ -5156,6 +5156,7 @@ int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_disconnect, dcp, port);
 	if (dcp_is_retained_external(dcp)) {
 		ret = dcp_external_disconnect(dcp, false);
 		dcp_fabric_pmp_idle(dcp);
@@ -7120,11 +7121,23 @@ static bool _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 	return stop_confirmed;
 }
 
+static void dcp_hdmi_irq_disable_raw(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_irq_disable_raw, dcp);
+	disable_irq(dcp->hdmi_hpd_irq);
+}
+
+static void dcp_hdmi_irq_enable_raw(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_irq_enable_raw, dcp);
+	enable_irq(dcp->hdmi_hpd_irq);
+}
+
 static void dcp_resume_enable_irq(void *ctx)
 {
 	struct apple_dcp *dcp = ctx;
 
-	enable_irq(dcp->hdmi_hpd_irq);
+	dcp_hdmi_irq_enable_raw(dcp);
 }
 
 static void dcp_resume_sample(void *ctx)
@@ -10711,24 +10724,32 @@ static bool dcp_fixed_phy_disabled(struct device *dev)
 	return disabled;
 }
 
+/* A processor that also has Type-C routes can go on without its fixed output. */
+static bool dcp_fixed_output_optional(struct apple_dcp *dcp)
+{
+	return dcp->external_native || dcp_has_available_typec_routes(dcp->dev->of_node);
+}
+
 /*
  * A T6030 external processor's fixed (HDMI) output is optional. Its Type-C
  * routes must register whatever happens to that output: every USB-C port
  * lists them and waits for them, as the panel's DRM device waits for this
  * processor. Keep deferring while the HDMI parts may still appear, then go
- * on as a Type-C-only pipe. Elsewhere the error ends the probe, as before.
+ * on as a Type-C-only pipe. Elsewhere the error ends the probe, as before,
+ * unless the fixed output's PHY is disabled (dcp_fixed_phy_get()).
  */
 static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *what)
 {
-	if (!dcp->external_native)
+	if (!dcp_fixed_output_optional(dcp))
 		return err;
 	if (err == -EPROBE_DEFER) {
 		err = driver_deferred_probe_check_state(dcp->dev);
 		if (err == -EPROBE_DEFER)
 			return err;
 	}
-	dev_err(dcp->dev, "HDMI output unusable (%s: %d); USB-C displays are not affected\n",
-		what, err);
+	/* -ENODEV: the boot loader left the output off, which is no fault. */
+	dev_printk(err == -ENODEV ? KERN_INFO : KERN_ERR, dcp->dev,
+		   "HDMI output unusable (%s: %d); USB-C displays are not affected\n", what, err);
 	if (dcp->fixed_route_selected)
 		mux_control_deselect(dcp->fixed_xbar);
 	dcp->fixed_route_selected = false;
@@ -10747,6 +10768,26 @@ static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *wh
 	dcp->fixed_phy = NULL;
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
 	dcp->connector_type = DRM_MODE_CONNECTOR_USB;
+	return 0;
+}
+
+static int dcp_fixed_phy_get(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (dcp_fixed_output_optional(dcp) && dcp_fixed_phy_disabled(dcp->dev))
+		return dcp_fixed_output_error(dcp, -ENODEV, "dp-phy");
+
+	dcp->phy = devm_phy_optional_get(dcp->dev, "dp-phy");
+	if (IS_ERR(dcp->phy) && dcp->external_native) {
+		ret = dcp_fixed_output_error(dcp, PTR_ERR(dcp->phy), "dp-phy");
+		if (ret)
+			return ret;
+	}
+	if (IS_ERR(dcp->phy)) {
+		dev_err(dcp->dev, "Failed to get dp-phy: %ld\n", PTR_ERR(dcp->phy));
+		return PTR_ERR(dcp->phy);
+	}
 	return 0;
 }
 
@@ -11910,19 +11951,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (dcp->external && fw_compat == DCP_FIRMWARE_V_27_0)
 		return dcp_ext272_probe(dcp);
 
-	if (dcp->external_native && dcp_fixed_phy_disabled(dev))
-		dcp->phy = ERR_PTR(-ENODEV);
-	else
-		dcp->phy = devm_phy_optional_get(dev, "dp-phy");
-	if (IS_ERR(dcp->phy) && dcp->external_native) {
-		ret = dcp_fixed_output_error(dcp, PTR_ERR(dcp->phy), "dp-phy");
-		if (ret)
-			return ret;
-	}
-	if (IS_ERR(dcp->phy)) {
-		dev_err(dev, "Failed to get dp-phy: %ld\n", PTR_ERR(dcp->phy));
-		return PTR_ERR(dcp->phy);
-	}
+	ret = dcp_fixed_phy_get(dcp);
+	if (ret)
+		return ret;
 	dcp->fixed_phy = dcp->phy;
 
 	if (fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
@@ -13832,7 +13863,7 @@ static int dcp_s2r_stop_crashed(struct apple_dcp *dcp)
 void dcp_s2r_hdmi_irq_disable(struct apple_dcp *dcp)
 {
 	if (dcp->hdmi_hpd_irq && !dcp->s2r_hdmi_irq_disabled) {
-		disable_irq(dcp->hdmi_hpd_irq);
+		dcp_hdmi_irq_disable_raw(dcp);
 		dcp->s2r_hdmi_irq_disabled = true;
 	}
 }
@@ -17991,6 +18022,16 @@ static int dcp_platform_suspend(struct device *dev)
 		return ret;
 	}
 
+	/*
+	 * A refused deep sleep left the T8152 firmware stopped with its Type-C work
+	 * and HDMI HPD IRQ already disabled. A light sleep must leave it alone
+	 * rather than falling through to the running suspend path and nesting
+	 * another disable, release, or register access. Keep the deep-sleep branch
+	 * above so the HDMI converter is still switched off before a real deep sleep.
+	 */
+	if (dcp->t8152_s2r_stopped)
+		return 0;
+
 	if ((pm_suspend_via_firmware() || apple_sleep_v27_managed(dev)) && dcp_v27_sleep_selected(dcp))
 		return dcp_v27_sleep_suspend(dcp);
 	if (pm_suspend_via_firmware() && dcp_v27_early_selected(dcp))
@@ -18223,7 +18264,7 @@ err_retained_suspend:
 		av_service_disconnect(dcp);
 
 	if (dcp->hdmi_hpd_irq) {
-		disable_irq(dcp->hdmi_hpd_irq);
+		dcp_hdmi_irq_disable_raw(dcp);
 		/*
 		 * The firmware runs through this sleep, so the HDMI output
 		 * keeps its link as through DPMS off (see dcp_poweroff()), and
@@ -20296,6 +20337,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6050_dcpext = {
  */
 static const struct apple_dcp_hw_data apple_dcp_hw_t8142_dcpext = {
 	.external_processor = true,
+	.pinned_dual_stream = true,
 	.num_dptx_ports = 2,
 	.adopt_live_session = true,
 	.firmware_compat = DCP_FIRMWARE_V_27_0,

@@ -409,13 +409,17 @@ void apple_rtkit_mailbox_off(struct apple_rtkit *rtk);
  * back from idle without losing power, so that its idle has to follow every refusal.
  * @us is about how long the two acknowledgements took. Only
  * apple_rtkit_warm_restart() follows this, once the sleep has reached the hardware.
+ * On an error the run bit is off already if the mailbox is a counted FIFO, so that
+ * apple_rtkit_mailbox_recv_off() reads all there will be.
  */
 int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_control,
 				  unsigned int *us);
 
 /*
  * Only the mailbox's receive bit, for the moment before that co-processor's run bit
- * goes. Safe with interrupts off, and apple_rtkit_warm_restart() sets it again.
+ * goes. Safe with interrupts off, and apple_rtkit_warm_restart() sets it again. A
+ * counted FIFO has no such bit and is read empty instead. It stays empty only if the
+ * CPU has stopped before, by itself or by its run bit.
  */
 void apple_rtkit_mailbox_recv_off(struct apple_rtkit *rtk);
 u32 apple_rtkit_mailbox_status(struct apple_rtkit *rtk);

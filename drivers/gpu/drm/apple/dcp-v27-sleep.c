@@ -3558,23 +3558,31 @@ static void dcp_v27_early_endpoints_flush(struct apple_dcp *dcp)
 
 /*
  * Every command of those endpoints answered within @ms, each checked once RTKit's receive
- * work and the endpoint's own have been joined, as afk_host_idle() wants them: else the
- * endpoint still waiting, or 0.
+ * work and the endpoint's own have been joined, as afk_host_sleep_idle() wants them: else
+ * the endpoint still waiting, or 0. A command lost with an interface the firmware closed
+ * is not waited for.
  */
 static unsigned int dcp_v27_early_endpoints_busy(struct apple_dcp *dcp, unsigned int ms)
 {
 	ktime_t deadline = ktime_add_ms(ktime_get(), ms);
 	struct apple_dcp_afkep *eps[0x28];
 	unsigned int n = dcp_v27_early_endpoints(dcp, eps, ARRAY_SIZE(eps)), i;
+	unsigned int lost[0x28];
 
 	for (;;) {
 		apple_rtkit_flush_rx(dcp->rtk);
 		dcp_v27_early_endpoints_flush(dcp);
 		apple_rtkit_flush_rx(dcp->rtk);
-		for (i = 0; i < n && afk_host_idle(eps[i]); i++)
+		for (i = 0; i < n && afk_host_sleep_idle(eps[i], &lost[i]); i++)
 			;
-		if (i == n)
+		if (i == n) {
+			for (i = 0; i < n; i++)
+				if (lost[i])
+					dev_info(dcp->dev,
+						 "V27 sleep: endpoint %#x: %u commands lost with closed interfaces, not waited for\n",
+						 eps[i]->endpoint, lost[i]);
 			return 0;
+		}
 		if (ktime_after(ktime_get(), deadline))
 			return eps[i]->endpoint;
 		usleep_range(1000, 2000);

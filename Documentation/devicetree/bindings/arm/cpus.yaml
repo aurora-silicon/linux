@@ -78,6 +78,15 @@ properties:
 
       All other bits in the reg cells must be set to 0.
 
+  die-id:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 2147483647
+    description: |
+      Physical die identifier within the CPU's socket. If present, specify
+      it on every CPU described by cpu-map. All CPUs in a leaf cluster must
+      belong to the same die. Identifiers need not be consecutive. This
+      describes neither cache sharing nor memory proximity.
+
   compatible:
     oneOf:
       - enum:

@@ -30,7 +30,7 @@ CASES = ['dual-start', 'reverse-start', 'stop-second', 'same-rate',
          'stale-ack', 'unflagged-ack']
 CASES += ['retry-stop-0', 'retry-stop-1', 'retry-stop-timeout']
 CASES += ['fail-start-' + str(i) for i in range(4)]
-CASES += ['t6050-dpin-clocks', 't6040-tunnel-clock']
+CASES += ['t6050-dpin-clocks', 't6040-tunnel-clock', 't8142-pair-0', 't8142-pair-1']
 
 def function(source, name):
     match = re.search(r'^(?:static\s+)?(?:inline\s+)?(?:unsigned\s+)?(?:int|void|bool)\s+' + name +

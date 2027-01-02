@@ -80,6 +80,12 @@
 
 &wifi0 {
 	brcm,board-type = "apple,jura";
+	/*
+	 * The BCM4388 radio keeps its firmware running in deep sleep and
+	 * resumes hot over PCIe, so WoWLAN may stay armed. The SMC relays
+	 * the wake.
+	 */
+	apple,wowl-deep-hot-resume;
 };
 
 &bluetooth0 {

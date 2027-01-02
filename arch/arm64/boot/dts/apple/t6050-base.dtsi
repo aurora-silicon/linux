@@ -51,6 +51,7 @@
 		compatible = type;				\
 		device_type = "cpu";				\
 		reg = <0x0 0x ## mpidr>;			\
+		die-id = <((0x ## mpidr >> 12) & 0xf)>;		\
 		enable-method = "spin-table";			\
 		operating-points-v2 = <&opp>;			\
 		performance-domains = <&cluster>;		\

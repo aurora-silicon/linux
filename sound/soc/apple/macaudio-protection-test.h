@@ -1218,6 +1218,74 @@ static void macaudio_test_fe_setup(struct kunit *test, struct macaudio_test_spk 
 	f->be_play.private_data = f->be;
 }
 
+/* The same PCM can feed the speakers or headphones. */
+static void macaudio_spk_rate_follows_route(struct kunit *test)
+{
+	struct macaudio_test_fe *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct snd_pcm_runtime *runtime;
+	struct macaudio_test_spk t;
+	struct snd_interval *rate;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	macaudio_test_spk_card(test, &t, &macaudio_j316_cfg, SN012776_0DB);
+	macaudio_test_fe_setup(test, &t, f);
+	runtime = kunit_kzalloc(test, sizeof(*runtime), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, runtime);
+	f->play.runtime = runtime;
+	f->props[0].bclk_ratio = 64;
+	t.ma->max_channels = 2;
+	snd_interval_any(constrs_interval(&runtime->hw_constraints, SNDRV_PCM_HW_PARAM_CHANNELS));
+	rate = constrs_interval(&runtime->hw_constraints, SNDRV_PCM_HW_PARAM_RATE);
+	snd_interval_any(rate);
+
+	KUNIT_ASSERT_EQ(test, macaudio_fe_startup(&f->play), 0);
+	KUNIT_EXPECT_EQ(test, rate->min, 48000U);
+	KUNIT_EXPECT_EQ(test, rate->max, 48000U);
+
+	f->props[1].is_speakers = false;
+	f->props[1].is_headphones = true;
+	snd_interval_any(rate);
+	KUNIT_ASSERT_EQ(test, macaudio_fe_startup(&f->play), 0);
+	KUNIT_EXPECT_TRUE(test, snd_interval_test(rate, 44100));
+	KUNIT_EXPECT_TRUE(test, snd_interval_test(rate, 48000));
+	KUNIT_EXPECT_TRUE(test, snd_interval_test(rate, 88200));
+	KUNIT_EXPECT_TRUE(test, snd_interval_test(rate, 96000));
+	KUNIT_EXPECT_TRUE(test, snd_interval_test(rate, 176400));
+	KUNIT_EXPECT_TRUE(test, snd_interval_test(rate, 192000));
+}
+
+/* A speaker route added after open must refuse the jack's other rates. */
+static void macaudio_spk_rate_late_route(struct kunit *test)
+{
+	struct macaudio_test_fe *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct snd_pcm_hw_params params = {};
+	struct snd_soc_dai *cpu = NULL;
+	struct macaudio_test_spk t;
+	struct snd_interval *rate;
+	static const unsigned int rates[] = { 0, 44100, 88200, 96000, 176400, 192000 };
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	macaudio_test_spk_card(test, &t, &macaudio_j316_cfg, SN012776_0DB);
+	macaudio_test_fe_setup(test, &t, f);
+	f->be_link.no_pcm = 1;
+	INIT_LIST_HEAD(&f->be->dpcm[SNDRV_PCM_STREAM_PLAYBACK].fe_clients);
+	list_add(&f->dpcm.list_fe, &f->be->dpcm[SNDRV_PCM_STREAM_PLAYBACK].fe_clients);
+	f->be->dais = &cpu;
+	t.ma->speaker_sample_rate_kctl = t.spk;
+	rate = hw_param_interval(&params, SNDRV_PCM_HW_PARAM_RATE);
+	for (i = 0; i < ARRAY_SIZE(rates); i++) {
+		rate->min = rates[i];
+		rate->max = rates[i];
+		KUNIT_EXPECT_EQ(test, macaudio_dpcm_hw_params(&f->be_play, &params), -EINVAL);
+		KUNIT_EXPECT_EQ(test, t.ma->speaker_sample_rate, 0);
+	}
+	rate->min = 48000;
+	rate->max = 48000;
+	KUNIT_EXPECT_EQ(test, macaudio_dpcm_hw_params(&f->be_play, &params), 0);
+	KUNIT_EXPECT_EQ(test, t.ma->speaker_sample_rate, 48000);
+}
+
 /* Refused starts: -EPERM as before, each one counted, reported at the next grant */
 static void macaudio_spk_refused_starts_are_counted(struct kunit *test)
 {
@@ -1494,6 +1562,8 @@ static struct kunit_case macaudio_protection_cases[] = {
 	KUNIT_CASE(macaudio_spk_restore_prepare_floors),
 	KUNIT_CASE(macaudio_spk_sleep_notifier_is_first),
 	KUNIT_CASE(macaudio_spk_sleep_skips_a_card_without_speakers),
+	KUNIT_CASE(macaudio_spk_rate_follows_route),
+	KUNIT_CASE(macaudio_spk_rate_late_route),
 	KUNIT_CASE(macaudio_spk_refused_starts_are_counted),
 	KUNIT_CASE(macaudio_spk_be_follows_its_fe_start),
 	KUNIT_CASE(macaudio_spk_refusals_are_quiet),

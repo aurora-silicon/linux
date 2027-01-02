@@ -50,6 +50,7 @@ struct dcp_s2r_test_ctx {
 	unsigned int nops;
 	unsigned int idle_calls;
 	unsigned int undo_calls;
+	unsigned int find_darts_calls;
 	unsigned int put_darts_calls;
 	unsigned int a500_calls;
 	int idle_ret;
@@ -74,6 +75,12 @@ struct dcp_s2r_test_ctx {
 	int hdmi_lines[DCP_S2R_TEST_HDMI_LINES];
 	unsigned int hdmi_connects;
 	unsigned int hdmi_cold_connects;
+	unsigned int dptx_disconnects;
+	unsigned int hdmi_irq_disable_calls;
+	unsigned int hdmi_irq_enable_calls;
+	int hdmi_irq_depth;
+	unsigned int hdmi_hpd_reads;
+	unsigned int hdmi_line_writes;
 	int stop_ret;
 };
 
@@ -177,7 +184,7 @@ static int dcp_s2r_test_ext_rtkit_wake(struct apple_dcp *dcp, void __iomem *cont
 	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
 	dcp_s2r_test_push(ctx, cycled ? DCP_S2R_TEST_EXT_RTKIT_CYCLED :
 					DCP_S2R_TEST_EXT_RTKIT_SLEEP);
-	return 0;
+	return ctx->rtkit_wake_ret;
 }
 
 static int dcp_s2r_test_warm_rtkit_boot(struct apple_dcp *dcp)
@@ -2456,6 +2463,8 @@ static int dcp_s2r_test_line_get(struct gpio_chip *gc, unsigned int line)
 {
 	struct dcp_s2r_test_ctx *ctx = gpiochip_get_data(gc);
 
+	if (line == DCP_S2R_TEST_HDMI_HPD)
+		ctx->hdmi_hpd_reads++;
 	return ctx->hdmi_lines[line];
 }
 
@@ -2463,6 +2472,7 @@ static int dcp_s2r_test_line_set(struct gpio_chip *gc, unsigned int line, int va
 {
 	struct dcp_s2r_test_ctx *ctx = gpiochip_get_data(gc);
 
+	ctx->hdmi_line_writes++;
 	ctx->hdmi_lines[line] = value;
 	return 0;
 }
@@ -2484,8 +2494,45 @@ static struct gpio_desc *dcp_s2r_test_line(struct kunit *test, struct gpio_chip 
 	return desc;
 }
 
-static void dcp_s2r_test_no_darts(struct apple_dcp *dcp)
+static void dcp_s2r_test_no_darts_find(struct apple_dcp *dcp)
 {
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	ctx->find_darts_calls++;
+	dcp->s2r_dcp_dart = NULL;
+	dcp->s2r_disp_dart = NULL;
+}
+
+static void dcp_s2r_test_hdmi_irq_disable(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	ctx->hdmi_irq_disable_calls++;
+	ctx->hdmi_irq_depth++;
+}
+
+static void dcp_s2r_test_hdmi_irq_enable(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	ctx->hdmi_irq_enable_calls++;
+	ctx->hdmi_irq_depth--;
+}
+
+static int dcp_s2r_test_dptx_disconnect(struct apple_dcp *dcp, u32 port)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	ctx->dptx_disconnects++;
+	return 0;
 }
 
 /* The stop finds the converter still powered. If it fails, the firmware runs on. */
@@ -2496,10 +2543,12 @@ static int dcp_s2r_test_t8152_stop(struct apple_dcp *dcp)
 
 	if (dcp->t8152_s2r_stopped)
 		return 0;
-	KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 1);
+	if (dcp->dp2hdmi_pwren)
+		KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 1);
 	if (ctx->stop_ret)
 		return ctx->stop_ret;
 	dcp_disable_typec_work(dcp, false);
+	dcp_s2r_hdmi_irq_disable(dcp);
 	dcp->t8152_s2r_stopped = true;
 	return 0;
 }
@@ -2544,7 +2593,6 @@ static struct dcp_s2r_test_ctx *dcp_s2r_t8152_hdmi_setup(struct kunit *test)
 	dcp->dp2hdmi_pwren = dcp_s2r_test_line(test, gc, DCP_S2R_TEST_HDMI_CONVERTER,
 					       GPIOD_OUT_HIGH);
 	dcp->hdmi_converter_on = true;
-	/* Never enabled or disabled here: s2r_hdmi_irq_disabled stays clear. */
 	dcp->hdmi_hpd_irq = 1;
 	dcp->fixed_phy = (struct phy *)1;
 
@@ -2558,6 +2606,11 @@ static struct dcp_s2r_test_ctx *dcp_s2r_t8152_hdmi_setup(struct kunit *test)
 	dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
 
 	dcp_s2r_t8103_13_5_dpms_init_unbind_works(dcp);
+	dcp->typec_work_enabled = true;
+	INIT_LIST_HEAD(&dcp->iomfb.pending);
+	INIT_DELAYED_WORK(&dcp->iomfb.backlight_retry, dcp_s2r_test_noop_work);
+	INIT_DELAYED_WORK(&dcp->iomfb.edr_tick, dcp_s2r_test_noop_work);
+	raw_spin_lock_init(&dcp->hdmi_presence_lock);
 	spin_lock_init(&dcp->hdr.lock);
 	spin_lock_init(&dcp->v27_idle_lock);
 	mutex_init(&dcp->hdmi_converter_lock);
@@ -2566,13 +2619,74 @@ static struct dcp_s2r_test_ctx *dcp_s2r_t8152_hdmi_setup(struct kunit *test)
 	INIT_DELAYED_WORK(&dcp->v27_idle_cache_work, dcp_s2r_test_noop_work);
 	dev_set_drvdata(dcp->dev, dcp);
 
-	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_s2r_test_no_darts);
-	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_s2r_test_no_darts);
+	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_s2r_test_no_darts_find);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_s2r_test_put_darts);
 	kunit_activate_static_stub(test, dcp_t8152_s2r_suspend, dcp_s2r_test_t8152_stop);
 	kunit_activate_static_stub(test, dcp_dptx_connect, dcp_s2r_test_hdmi_connect);
+	kunit_activate_static_stub(test, dcp_dptx_disconnect, dcp_s2r_test_dptx_disconnect);
+	kunit_activate_static_stub(test, dcp_hdmi_irq_disable_raw, dcp_s2r_test_hdmi_irq_disable);
+	kunit_activate_static_stub(test, dcp_hdmi_irq_enable_raw, dcp_s2r_test_hdmi_irq_enable);
 	dcp->s2r_dcp_dart = NULL;
 	dcp->s2r_disp_dart = NULL;
 	return ctx;
+}
+
+/* T8152's external USB-C display processor (dcpext0/1) as probe leaves it */
+static struct dcp_s2r_test_ctx *dcp_s2r_t8152_ext_setup(struct kunit *test)
+{
+	static const char compatible[] = "apple,t8152-dcpext";
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8152_dcpext);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	ctx->compatible.name = "compatible";
+	ctx->compatible.value = (void *)compatible;
+	ctx->compatible.length = sizeof(compatible);
+	ctx->node.properties = &ctx->compatible;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+
+	dcp_s2r_t8103_13_5_dpms_init_unbind_works(dcp);
+	dcp->typec_work_enabled = true;
+	INIT_LIST_HEAD(&dcp->iomfb.pending);
+	INIT_DELAYED_WORK(&dcp->iomfb.backlight_retry, dcp_s2r_test_noop_work);
+	INIT_DELAYED_WORK(&dcp->iomfb.edr_tick, dcp_s2r_test_noop_work);
+	spin_lock_init(&dcp->hdr.lock);
+	spin_lock_init(&dcp->v27_idle_lock);
+	INIT_WORK(&dcp->s2r_prewarm_work, dcp_s2r_test_noop_work);
+	INIT_DELAYED_WORK(&dcp->s2r_prewarm_off_wq, dcp_s2r_test_noop_work);
+	INIT_DELAYED_WORK(&dcp->v27_idle_cache_work, dcp_s2r_test_noop_work);
+	dev_set_drvdata(dcp->dev, dcp);
+
+	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_s2r_test_no_darts_find);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_s2r_test_put_darts);
+	kunit_activate_static_stub(test, dcp_t8152_s2r_suspend, dcp_s2r_test_t8152_stop);
+	kunit_activate_static_stub(test, dcp_dptx_disconnect, dcp_s2r_test_dptx_disconnect);
+	dcp->s2r_dcp_dart = NULL;
+	dcp->s2r_disp_dart = NULL;
+	return ctx;
+}
+
+static int dcp_s2r_test_light_suspend(struct apple_dcp *dcp)
+{
+	pm_suspend_clear_flags();
+	return dcp_platform_suspend(dcp->dev);
+}
+
+static int dcp_s2r_test_light_resume(struct apple_dcp *dcp)
+{
+	pm_suspend_clear_flags();
+	return dcp_platform_resume(dcp->dev);
+}
+
+/* Probes the real workqueue disable depth: returns true only when depth is 0. */
+static bool dcp_s2r_test_typec_work_enabled(struct apple_dcp *dcp)
+{
+	if (!queue_delayed_work(system_dfl_wq, &dcp->typec_relink_wq, HZ))
+		return false;
+	cancel_delayed_work_sync(&dcp->typec_relink_wq);
+	return true;
 }
 
 static int dcp_s2r_test_deep_suspend(struct apple_dcp *dcp)
@@ -2659,6 +2773,251 @@ static void dcp_s2r_t8152_converter_refused_sleep(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->hdmi_cold_connects, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 1);
 }
+
+/*
+ * T8152 HDMI: normal light sleep stays balanced; after an aborted deep sleep
+ * leaves the firmware stopped, 1 and 2 subsequent light sleeps must not nest
+ * extra Type-C or HDMI IRQ disables, release ports, touch GPIOs/registers, or
+ * clear t8152_s2r_stopped; the next real deep wake unwinds exactly once; and a
+ * failed restart stays closed across subsequent light sleeps.
+ */
+static void dcp_s2r_t8152_hdmi_light_sleep_while_stopped(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_hdmi_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+	void __iomem *saved_reg = dcp->coproc_reg;
+	unsigned int sleep, gen, irq_dis, irq_en, disc, hpd_reads, line_writes;
+	unsigned int nops, find_darts, put_darts;
+
+	/* 1. Normal light sleep (display attached) runs and unwinds once. */
+	WRITE_ONCE(dcp->dptxport[0].connected, true);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_light_suspend(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->t8152_s2r_stopped);
+	KUNIT_EXPECT_TRUE(test, dcp->sleep_fw_runs);
+	KUNIT_EXPECT_TRUE(test, dcp->dev->power.wakeup_path);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_disable_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_depth, 1);
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_test_typec_work_enabled(dcp));
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 1);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_light_resume(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->t8152_s2r_stopped);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_enable_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_depth, 0);
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_test_typec_work_enabled(dcp));
+	KUNIT_EXPECT_EQ(test, ctx->dptx_disconnects, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 1);
+
+	/* 2. Deep sleep + aborted resume leaves firmware stopped with depth 1. */
+	dcp->dev->power.wakeup_path = false;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, false), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->t8152_s2r_stopped);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_hdmi_irq_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_disable_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_enable_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_depth, 1);
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_test_typec_work_enabled(dcp));
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 0);
+
+	/*
+	 * 3. 1st and 2nd light sleeps while stopped: no extra disable, release,
+	 * GPIO or register access, and t8152_s2r_stopped stays set.
+	 */
+	ctx->hdmi_lines[DCP_S2R_TEST_HDMI_HPD] = 0;
+	WRITE_ONCE(dcp->dptxport[0].connected, true);
+	gen = dcp->typec_generation;
+	irq_dis = ctx->hdmi_irq_disable_calls;
+	irq_en = ctx->hdmi_irq_enable_calls;
+	disc = ctx->dptx_disconnects;
+	hpd_reads = ctx->hdmi_hpd_reads;
+	line_writes = ctx->hdmi_line_writes;
+	nops = ctx->nops;
+	find_darts = ctx->find_darts_calls;
+	put_darts = ctx->put_darts_calls;
+
+	for (sleep = 1; sleep <= 2; sleep++) {
+		dcp->dev->power.wakeup_path = false;
+		dcp->coproc_reg = NULL;
+		KUNIT_ASSERT_EQ(test, dcp_s2r_test_light_suspend(dcp), 0);
+		dcp->coproc_reg = saved_reg;
+		KUNIT_EXPECT_TRUE(test, dcp->t8152_s2r_stopped);
+		KUNIT_EXPECT_FALSE(test, dcp->sleep_fw_runs);
+		KUNIT_EXPECT_FALSE(test, dcp->dev->power.wakeup_path);
+
+		KUNIT_ASSERT_EQ(test, dcp_s2r_test_light_resume(dcp), 0);
+		KUNIT_EXPECT_TRUE(test, dcp->t8152_s2r_stopped);
+		KUNIT_EXPECT_TRUE(test, dcp->s2r_hdmi_irq_disabled);
+		KUNIT_EXPECT_EQ(test, dcp->typec_generation, gen);
+		KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_disable_calls, irq_dis);
+		KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_enable_calls, irq_en);
+		KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_depth, 1);
+		KUNIT_EXPECT_EQ(test, ctx->dptx_disconnects, disc);
+		KUNIT_EXPECT_EQ(test, ctx->hdmi_hpd_reads, hpd_reads);
+		KUNIT_EXPECT_EQ(test, ctx->hdmi_line_writes, line_writes);
+		KUNIT_EXPECT_EQ(test, ctx->nops, nops);
+		KUNIT_EXPECT_EQ(test, ctx->find_darts_calls, find_darts);
+		KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, put_darts);
+		KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 0);
+	}
+
+	/* 4. Next real deep sleep + wake unwinds Type-C work and HDMI IRQ once. */
+	ctx->hdmi_lines[DCP_S2R_TEST_HDMI_HPD] = 1;
+	WRITE_ONCE(dcp->dptxport[0].connected, false);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_depth, 1);
+	KUNIT_EXPECT_EQ(test, dcp->typec_generation, gen);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 0);
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->t8152_s2r_stopped);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_disable_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_enable_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_depth, 0);
+	KUNIT_EXPECT_TRUE(test, dcp->typec_work_enabled);
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_test_typec_work_enabled(dcp));
+	KUNIT_EXPECT_EQ(test, ctx->nops, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_EXT_RTKIT_SLEEP);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_cold_connects, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 1);
+
+	/* 5. Failed deep wake stays closed, including across another light sleep. */
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	ctx->rtkit_wake_ret = -ETIMEDOUT;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->t8152_s2r_stopped);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_hdmi_irq_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_depth, 1);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_enable_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, dcp->typec_work_enabled);
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_test_typec_work_enabled(dcp));
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 0);
+
+	gen = dcp->typec_generation;
+	irq_dis = ctx->hdmi_irq_disable_calls;
+	hpd_reads = ctx->hdmi_hpd_reads;
+	line_writes = ctx->hdmi_line_writes;
+	nops = ctx->nops;
+	dcp->coproc_reg = NULL;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_light_suspend(dcp), 0);
+	dcp->coproc_reg = saved_reg;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_light_resume(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->t8152_s2r_stopped);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_EQ(test, dcp->typec_generation, gen);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_disable_calls, irq_dis);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_depth, 1);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_hpd_reads, hpd_reads);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_line_writes, line_writes);
+	KUNIT_EXPECT_EQ(test, ctx->nops, nops);
+
+	/* 6. A later successful deep wake still unwinds cleanly once. */
+	ctx->rtkit_wake_ret = 0;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->t8152_s2r_stopped);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_irq_depth, 0);
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_test_typec_work_enabled(dcp));
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 1);
+}
+
+/*
+ * T8152 USB-C (dcpext): same light-sleep-while-stopped invariants without an
+ * HDMI port or converter.
+ */
+static void dcp_s2r_t8152_ext_light_sleep_while_stopped(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_ext_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+	void __iomem *saved_reg = dcp->coproc_reg;
+	unsigned int sleep, gen, nops, find_darts, put_darts;
+
+	/* 1. Normal light sleep runs and unwinds Type-C work once. */
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_light_suspend(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->t8152_s2r_stopped);
+	KUNIT_EXPECT_TRUE(test, dcp->sleep_fw_runs);
+	KUNIT_EXPECT_TRUE(test, dcp->dev->power.wakeup_path);
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_test_typec_work_enabled(dcp));
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_light_resume(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->t8152_s2r_stopped);
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_test_typec_work_enabled(dcp));
+
+	/* 2. Deep sleep + aborted resume leaves firmware stopped with depth 1. */
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, false), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->t8152_s2r_stopped);
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_test_typec_work_enabled(dcp));
+
+	/* 3. 1st and 2nd light sleeps while stopped do no extra disable or access. */
+	gen = dcp->typec_generation;
+	nops = ctx->nops;
+	find_darts = ctx->find_darts_calls;
+	put_darts = ctx->put_darts_calls;
+
+	for (sleep = 1; sleep <= 2; sleep++) {
+		dcp->dev->power.wakeup_path = false;
+		dcp->coproc_reg = NULL;
+		KUNIT_ASSERT_EQ(test, dcp_s2r_test_light_suspend(dcp), 0);
+		dcp->coproc_reg = saved_reg;
+		KUNIT_EXPECT_TRUE(test, dcp->t8152_s2r_stopped);
+		KUNIT_EXPECT_FALSE(test, dcp->sleep_fw_runs);
+		KUNIT_EXPECT_FALSE(test, dcp->dev->power.wakeup_path);
+
+		KUNIT_ASSERT_EQ(test, dcp_s2r_test_light_resume(dcp), 0);
+		KUNIT_EXPECT_TRUE(test, dcp->t8152_s2r_stopped);
+		KUNIT_EXPECT_EQ(test, dcp->typec_generation, gen);
+		KUNIT_EXPECT_EQ(test, ctx->dptx_disconnects, 0U);
+		KUNIT_EXPECT_EQ(test, ctx->nops, nops);
+		KUNIT_EXPECT_EQ(test, ctx->find_darts_calls, find_darts);
+		KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, put_darts);
+	}
+
+	/* 4. Next real deep sleep + wake unwinds Type-C work once. */
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	KUNIT_EXPECT_EQ(test, dcp->typec_generation, gen);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->t8152_s2r_stopped);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_TRUE(test, dcp->typec_work_enabled);
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_test_typec_work_enabled(dcp));
+	KUNIT_EXPECT_EQ(test, ctx->nops, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_EXT_RTKIT_SLEEP);
+
+	/* 5. Failed deep wake stays closed, including across another light sleep. */
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	ctx->rtkit_wake_ret = -ETIMEDOUT;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->t8152_s2r_stopped);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_FALSE(test, dcp->typec_work_enabled);
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_test_typec_work_enabled(dcp));
+
+	gen = dcp->typec_generation;
+	nops = ctx->nops;
+	dcp->coproc_reg = NULL;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_light_suspend(dcp), 0);
+	dcp->coproc_reg = saved_reg;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_light_resume(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->t8152_s2r_stopped);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_EQ(test, dcp->typec_generation, gen);
+	KUNIT_EXPECT_EQ(test, ctx->nops, nops);
+
+	/* 6. Next successful deep wake unwinds cleanly once. */
+	ctx->rtkit_wake_ret = 0;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->t8152_s2r_stopped);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_test_typec_work_enabled(dcp));
+}
 #endif
 
 static struct kunit_case dcp_s2r_cases[] = {
@@ -2690,6 +3049,8 @@ static struct kunit_case dcp_s2r_cases[] = {
 #if IS_ENABLED(CONFIG_GPIOLIB) && defined(CONFIG_SUSPEND)
 	KUNIT_CASE(dcp_s2r_t8152_converter_off_in_sleep),
 	KUNIT_CASE(dcp_s2r_t8152_converter_refused_sleep),
+	KUNIT_CASE(dcp_s2r_t8152_hdmi_light_sleep_while_stopped),
+	KUNIT_CASE(dcp_s2r_t8152_ext_light_sleep_while_stopped),
 #endif
 	KUNIT_CASE(dcp_s2r_t8140_retained_ext_stop_unchanged),
 	KUNIT_CASE(dcp_s2r_quiesce_refused_idle_no_retry),

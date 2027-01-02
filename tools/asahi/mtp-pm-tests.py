@@ -103,7 +103,7 @@ static enum magicmouse_click_event magicmouse_haptic_force_step(
     return MAGICMOUSE_CLICK_NONE;
 }
 struct magicmouse_haptic_motion { u32 press_boost_permille; u32 stationary_pressure; };
-struct magicmouse_sc { struct hid_haptic_device *haptics; bool haptic_button_down, haptic_deep_down, haptic_suspended;
+struct magicmouse_sc { struct hid_haptic_device *haptics; bool haptic_button_down, haptic_deep_down, haptic_suspended, haptic_removing;
     struct magicmouse_force_state haptic_force;
     int haptic_lock;
     struct magicmouse_haptic_motion haptic_motion;

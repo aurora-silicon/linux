@@ -351,10 +351,9 @@ static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6030_26B123, 0, true),
 	/*
 	 * M3 Max (T6031), macOS 27.2 (26B123): runs on DART stream 0 (attaching
-	 * stream 15 faults on M3-family DARTs). Kept unqualified until a 27.2
-	 * hardware capture passes on J516c.
+	 * stream 15 faults on M3-family DARTs).
 	 */
-	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6031_26B123, 0, false),
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6031_26B123, 0, true),
 	/* M4 Max (T6041), macOS 27.2 (26B123/26B131): captured at 1080p, stream 12 */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6041_26B123, 12, true),
 	/*

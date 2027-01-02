@@ -86,6 +86,7 @@ struct avd_hevc_run {
 
 struct avd_hevc_bank {
 	bool busy;
+	bool monochrome;
 	struct avd_h264_bufs {
 		/* VP to PP instruction FIFO for pictures of this bank */
 		struct avd_buf inst;
@@ -1388,13 +1389,33 @@ static void avd_hevc_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 {
 	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
 	struct avd_decoded_buffer *buf;
+	bool monochrome = false;
 
 	if (!dst_buf || !hevc_ctx)
 		return;
 	buf = vb2_to_avd_decoded_buf(&dst_buf->vb2_buf);
-	if (buf->bank && buf->bank <= hevc_ctx->nbanks)
-		hevc_ctx->bank[buf->bank - 1].busy = false;
+	if (buf->bank && buf->bank <= hevc_ctx->nbanks) {
+		struct avd_hevc_bank *bank = &hevc_ctx->bank[buf->bank - 1];
+
+		monochrome = bank->monochrome;
+		bank->monochrome = false;
+		bank->busy = false;
+	}
 	buf->bank = 0;
+	buf->grey_chroma_offset = 0;
+	buf->grey_chroma_10bit = false;
+
+	/* 4:0:0 has no chroma to decode; the picture is grey. */
+	if (monochrome && result == VB2_BUF_STATE_DONE) {
+		const struct v4l2_pix_format_mplane *pix =
+			&ctx->decoded_fmt.fmt.pix_mp;
+
+		/* vb2 must return cache ownership before the CPU writes. */
+		buf->grey_chroma_offset =
+			(size_t)pix->plane_fmt[0].bytesperline * pix->height;
+		buf->grey_chroma_10bit =
+			ctx->image_fmt == AVD_IMG_FMT_420_10BIT;
+	}
 }
 
 static int avd_hevc_alloc_work_buf(struct avd_dev *avd, struct avd_buf *buf,
@@ -1662,6 +1683,52 @@ int avd_hevc_kunit_compute_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 	return ret;
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_hevc_kunit_compute_tiles);
+
+int avd_hevc_kunit_monochrome_done(bool monochrome,
+				   enum avd_image_fmt image_fmt,
+				   u32 bytesperline, u32 height,
+				   enum vb2_buffer_state result,
+				   size_t *grey_offset, bool *grey_10bit,
+				   bool *bank_busy, bool *bank_monochrome)
+{
+	struct avd_hevc_ctx *hevc_ctx;
+	struct avd_decoded_buffer *dst;
+	struct avd_ctx *ctx;
+
+	ctx = kzalloc_obj(*ctx);
+	hevc_ctx = kzalloc_obj(*hevc_ctx);
+	dst = kzalloc_obj(*dst);
+	if (!ctx || !hevc_ctx || !dst) {
+		kfree(dst);
+		kfree(hevc_ctx);
+		kfree(ctx);
+		return -ENOMEM;
+	}
+
+	ctx->priv = hevc_ctx;
+	ctx->image_fmt = image_fmt;
+	ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = bytesperline;
+	ctx->decoded_fmt.fmt.pix_mp.height = height;
+	hevc_ctx->nbanks = 2;
+	hevc_ctx->bank[1].busy = true;
+	hevc_ctx->bank[1].monochrome = monochrome;
+	dst->bank = 2;
+	dst->grey_chroma_offset = *grey_offset;
+	dst->grey_chroma_10bit = *grey_10bit;
+
+	avd_hevc_done(ctx, NULL, &dst->base.vb, result);
+
+	*grey_offset = dst->grey_chroma_offset;
+	*grey_10bit = dst->grey_chroma_10bit;
+	*bank_busy = hevc_ctx->bank[1].busy;
+	*bank_monochrome = hevc_ctx->bank[1].monochrome;
+
+	kfree(dst);
+	kfree(hevc_ctx);
+	kfree(ctx);
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_kunit_monochrome_done);
 #endif
 
 /*
@@ -1857,6 +1924,7 @@ static int avd_hevc_run(struct avd_ctx *ctx)
 	ret = avd_hevc_pick_bank(ctx, dst);
 	if (ret)
 		goto complete;
+	hevc_ctx->b->monochrome = run.sps->chroma_format_idc == 0;
 
 	ret = avd_hevc_compute_tiles(ctx, &run);
 	if (ret)
@@ -2245,6 +2313,7 @@ static int avd_hevc_frame_prepare(struct avd_ctx *ctx, struct avd_frame *f)
 	ret = avd_hevc_pick_bank(ctx, dst);
 	if (ret)
 		return ret;
+	hevc_ctx->b->monochrome = run.sps->chroma_format_idc == 0;
 
 	ret = avd_hevc_compute_tiles(ctx, &run);
 	if (ret)

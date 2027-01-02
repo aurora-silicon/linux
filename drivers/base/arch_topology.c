@@ -481,6 +481,7 @@ static unsigned int max_smt_thread_num = 1;
 static int __init get_cpu_for_node(struct device_node *node)
 {
 	int cpu;
+	u32 die;
 	struct device_node *cpu_node __free(device_node) =
 		of_parse_phandle(node, "cpu", 0);
 
@@ -488,11 +489,15 @@ static int __init get_cpu_for_node(struct device_node *node)
 		return -1;
 
 	cpu = of_cpu_node_to_id(cpu_node);
-	if (cpu >= 0)
+	if (cpu >= 0) {
 		topology_parse_cpu_capacity(cpu_node, cpu);
-	else
+		if (of_property_count_u32_elems(cpu_node, "die-id") == 1 &&
+		    !of_property_read_u32(cpu_node, "die-id", &die) && die <= INT_MAX)
+			cpu_topology[cpu].die_id = die;
+	} else {
 		pr_info("CPU node for %pOF exist but the possible cpu range is :%*pbl\n",
 			cpu_node, cpumask_pr_args(cpu_possible_mask));
+	}
 
 	return cpu;
 }
@@ -655,6 +660,45 @@ static int __init parse_socket(struct device_node *socket)
 	return ret;
 }
 
+/* Ignore incomplete die information without losing the rest of cpu-map. */
+static void __init validate_cpu_dies(void)
+{
+	int cpu, other;
+	bool missing = false, present = false;
+
+	for_each_possible_cpu(cpu) {
+		if (topology_die_id(cpu) < 0)
+			missing = true;
+		else
+			present = true;
+	}
+
+	if (!present)
+		return;
+	if (missing)
+		goto invalid;
+
+	/* Cluster IDs in a flat cpu-map are already package relative. */
+	for_each_possible_cpu(cpu) {
+		for_each_possible_cpu(other) {
+			if (other >= cpu)
+				break;
+			if (topology_physical_package_id(cpu) !=
+			    topology_physical_package_id(other))
+				continue;
+			if (topology_cluster_id(cpu) == topology_cluster_id(other) &&
+			    topology_die_id(cpu) != topology_die_id(other))
+				goto invalid;
+		}
+	}
+	return;
+
+invalid:
+	pr_warn("Ignoring inconsistent CPU die IDs\n");
+	for_each_possible_cpu(cpu)
+		cpu_topology[cpu].die_id = -1;
+}
+
 static int __init parse_dt_topology(void)
 {
 	int ret = 0;
@@ -692,6 +736,7 @@ static int __init parse_dt_topology(void)
 			return -EINVAL;
 		}
 
+	validate_cpu_dies();
 	return ret;
 }
 #endif
@@ -766,6 +811,11 @@ void update_siblings_masks(unsigned int cpuid)
 		cpumask_set_cpu(cpuid, &cpu_topo->core_sibling);
 		cpumask_set_cpu(cpu, &cpuid_topo->core_sibling);
 
+		if (cpuid_topo->die_id >= 0 && cpuid_topo->die_id == cpu_topo->die_id) {
+			cpumask_set_cpu(cpu, &cpuid_topo->die_sibling);
+			cpumask_set_cpu(cpuid, &cpu_topo->die_sibling);
+		}
+
 		if (cpuid_topo->cluster_id != cpu_topo->cluster_id)
 			continue;
 
@@ -789,6 +839,9 @@ static void clear_cpu_topology(int cpu)
 	cpumask_clear(&cpu_topo->llc_sibling);
 	cpumask_set_cpu(cpu, &cpu_topo->llc_sibling);
 
+	cpumask_clear(&cpu_topo->die_sibling);
+	cpumask_set_cpu(cpu, &cpu_topo->die_sibling);
+
 	cpumask_clear(&cpu_topo->cluster_sibling);
 	cpumask_set_cpu(cpu, &cpu_topo->cluster_sibling);
 
@@ -807,6 +860,7 @@ void __init reset_cpu_topology(void)
 
 		cpu_topo->thread_id = -1;
 		cpu_topo->core_id = -1;
+		cpu_topo->die_id = -1;
 		cpu_topo->cluster_id = -1;
 		cpu_topo->package_id = -1;
 
@@ -822,6 +876,8 @@ void remove_cpu_topology(unsigned int cpu)
 		cpumask_clear_cpu(cpu, topology_core_cpumask(sibling));
 	for_each_cpu(sibling, topology_sibling_cpumask(cpu))
 		cpumask_clear_cpu(cpu, topology_sibling_cpumask(sibling));
+	for_each_cpu(sibling, topology_die_cpumask(cpu))
+		cpumask_clear_cpu(cpu, topology_die_cpumask(sibling));
 	for_each_cpu(sibling, topology_cluster_cpumask(cpu))
 		cpumask_clear_cpu(cpu, topology_cluster_cpumask(sibling));
 	for_each_cpu(sibling, topology_llc_cpumask(cpu))

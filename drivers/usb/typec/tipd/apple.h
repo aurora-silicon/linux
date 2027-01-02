@@ -8,6 +8,7 @@
 #define __TIPD_APPLE_H__
 
 #include <linux/types.h>
+#include <linux/units.h>
 
 #include "tps6598x.h"
 
@@ -55,6 +56,18 @@ extern const char *const tps6598x_modes[TPS_MODE_COUNT];
 
 /* Unrecognized commands will be replaced with "!CMD" */
 #define INVALID_CMD(_cmd_)		(_cmd_ == 0x444d4321)
+
+/*
+ * After a PR_Swap is accepted, the initial sink waits up to tPSSourceOff
+ * (920 ms) for the initial source's PS_RDY, and the initial source then
+ * waits up to tPSSourceOn (480 ms) for the new source's PS_RDY (USB Power
+ * Delivery, PR_Swap timers). Give the swap command enough time to cover the
+ * full transition, and if it still times out, keep polling STATUS for the
+ * requested role before reporting -ETIMEDOUT.
+ */
+#define TPS_PR_SWAP_CMD_TIMEOUT_MS	2000
+#define TPS_PR_SWAP_TIMEOUT_US		(1400 * USEC_PER_MSEC)
+#define TPS_PR_SWAP_POLL_US		(10 * USEC_PER_MSEC)
 
 /* core.c: register access and commands */
 int tps6598x_block_write(struct tps6598x *tps, u8 reg, const void *val, size_t len);
@@ -111,6 +124,10 @@ bool tps6598x_read_power_status(struct tps6598x *tps);
 int tps6598x_read_partner_identity(struct tps6598x *tps);
 bool tps6598x_safe_after_role(struct tps6598x *tps);
 int tps6598x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode);
+int tps6598x_dr_swap_cmd_locked(struct tps6598x *tps, enum typec_data_role role);
+int tps6598x_pr_swap_locked(struct tps6598x *tps, enum typec_role role,
+			    u32 cmd_timeout_ms, u32 settle_timeout_us,
+			    u32 poll_us);
 
 /*
  * apple.c: called for every variant. Each goes by the controller's compatible,

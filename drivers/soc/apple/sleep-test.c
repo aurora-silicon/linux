@@ -4554,6 +4554,96 @@ static void apple_sleep_test_t8103_commit_restore(struct kunit *test)
 			t8103_commit_off[ARRAY_SIZE(t8103_commit_off) - 1]);
 }
 
+struct t8103_ps_restore_log {
+	void __iomem *regs[16];
+	u32 saved[16];
+	unsigned int count;
+};
+
+static int t8103_test_record_ps_restore(void __iomem *reg, u32 saved)
+{
+	struct t8103_ps_restore_log *log = kunit_get_current_test()->priv;
+
+	if (log->count < ARRAY_SIZE(log->regs)) {
+		log->regs[log->count] = reg;
+		log->saved[log->count] = saved;
+	}
+	log->count++;
+	return 0;
+}
+
+static void apple_sleep_test_t8103_atc_restore(struct kunit *test)
+{
+	struct t8103_ps_restore_log log = {};
+	struct apple_sleep *s;
+	struct t8103_sleep *t;
+	u32 *fake_ps, *fake_aon;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	fake_ps = kunit_kcalloc(test, 0x500 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ps);
+	fake_aon = kunit_kcalloc(test, 0x100 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_aon);
+
+	s->ps = (void __iomem *)fake_ps;
+	s->ps_aon = (void __iomem *)fake_aon;
+	test->priv = &log;
+	kunit_activate_static_stub(test, t8103_ps_restore,
+				   t8103_test_record_ps_restore);
+
+	/*
+	 * Verify that lowered ATC common/PCIe domains are restored parents-first
+	 * (atc0_common -> atc0_pcie -> atc1_common -> atc1_pcie) before
+	 * t8103_restore_aon() brings up their child ps_atc0_usb / ps_atc1_usb
+	 * domains, while unlowered or PS_TARGET == 0 entries are skipped.
+	 */
+	KUNIT_EXPECT_EQ(test, t8103_commit_off[T8103_COMMIT_OFF_ATC1_PCIE], 0x450U);
+	KUNIT_EXPECT_EQ(test, t8103_commit_off[T8103_COMMIT_OFF_ATC1_COMMON], 0x448U);
+	KUNIT_EXPECT_EQ(test, t8103_commit_off[T8103_COMMIT_OFF_ATC0_PCIE], 0x428U);
+	KUNIT_EXPECT_EQ(test, t8103_commit_off[T8103_COMMIT_OFF_ATC0_COMMON], 0x420U);
+
+	t->commit_saved[T8103_COMMIT_OFF_ATC0_COMMON] = 0x100002ff;
+	t->commit_saved[T8103_COMMIT_OFF_ATC0_PCIE] = 0x000002ff;
+	t->commit_saved[T8103_COMMIT_OFF_ATC1_COMMON] = 0x000002ff;
+	t->commit_saved[T8103_COMMIT_OFF_ATC1_PCIE] = 0x00000300;
+	t->commit_lowered = BIT(T8103_COMMIT_OFF_ATC0_COMMON) |
+			    BIT(T8103_COMMIT_OFF_ATC0_PCIE) |
+			    BIT(T8103_COMMIT_OFF_ATC1_COMMON) |
+			    BIT(T8103_COMMIT_OFF_ATC1_PCIE) |
+			    BIT(T8103_COMMIT_OFF_GFX);
+
+	t->aon_saved[0] = 0x000002ff;	/* atc0_usb */
+	t->aon_saved[1] = 0x000002ff;	/* atc1_usb */
+	t->aon_saved[2] = 0x000002ff;	/* atc0_usb_aon */
+	t->aon_saved[3] = 0x000002ff;	/* atc1_usb_aon */
+	t->aon_lowered = BIT(0) | BIT(1) | BIT(2) | BIT(3);
+
+	t8103_restore_atc_aon(s, t);
+
+	KUNIT_ASSERT_EQ(test, log.count, 7U);
+	KUNIT_EXPECT_PTR_EQ(test, log.regs[0], s->ps + 0x420);
+	KUNIT_EXPECT_EQ(test, log.saved[0], 0x100002ffU);
+	KUNIT_EXPECT_PTR_EQ(test, log.regs[1], s->ps + 0x428);
+	KUNIT_EXPECT_EQ(test, log.saved[1], 0x000002ffU);
+	KUNIT_EXPECT_PTR_EQ(test, log.regs[2], s->ps + 0x448);
+	KUNIT_EXPECT_EQ(test, log.saved[2], 0x000002ffU);
+	KUNIT_EXPECT_PTR_EQ(test, log.regs[3], s->ps_aon + 0x90);
+	KUNIT_EXPECT_PTR_EQ(test, log.regs[4], s->ps_aon + 0x88);
+	KUNIT_EXPECT_PTR_EQ(test, log.regs[5], s->ps_aon + 0xa0);
+	KUNIT_EXPECT_PTR_EQ(test, log.regs[6], s->ps_aon + 0x98);
+
+	/* Only ATC bits in commit_lowered and all aon_lowered bits are cleared. */
+	KUNIT_EXPECT_EQ(test, t->commit_lowered, (u16)BIT(T8103_COMMIT_OFF_GFX));
+	KUNIT_EXPECT_EQ(test, t->aon_lowered, (u8)0);
+
+	/* A second call is a no-op. */
+	t8103_restore_atc_aon(s, t);
+	KUNIT_EXPECT_EQ(test, log.count, 7U);
+}
+
 struct t8103_ans_ps_test_ctx {
 	unsigned int calls;
 	u32 saved[2];
@@ -8090,6 +8180,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_panel_late_handoff),
 #endif
 	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
+	KUNIT_CASE(apple_sleep_test_t8103_atc_restore),
 	KUNIT_CASE(apple_sleep_test_t8112_acc_restore),
 	KUNIT_CASE(apple_sleep_test_t8103_acc_boot_restore),
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),

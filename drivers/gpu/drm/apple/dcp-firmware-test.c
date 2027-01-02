@@ -858,6 +858,51 @@ static void dcp_typec_routes_available_children(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_has_available_typec_routes(&parent));
 }
 
+static struct apple_dcp *dcp_fixed_phy_dcp(struct kunit *test, const char *name, const char *path)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct device_node *np = of_find_node_by_path(path);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	of_node_put_kunit(test, np);
+	dcp->dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp->dev);
+	dcp->dev->of_node = np;
+	dcp->fixed_connector_type = dcp_connector_type_from_dt(np);
+	dcp->connector_type = dcp->fixed_connector_type;
+	KUNIT_ASSERT_EQ(test, dcp->fixed_connector_type, DRM_MODE_CONNECTOR_HDMIA);
+	return dcp;
+}
+
+/*
+ * A boot loader that does not hand the HDMI output over leaves its PHY
+ * disabled. A processor that also has Type-C routes goes on without that
+ * output instead of deferring its probe; one with nothing else still waits.
+ * An enabled PHY whose driver is late is waited for, or a slow boot would
+ * lose HDMI.
+ */
+static void dcp_fixed_phy_disabled_probe(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+
+	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, dcp_fixed_phy_test), 0);
+
+	dcp = dcp_fixed_phy_dcp(test, "dcp-hybrid", "/dcp-fixed-phy-test/hybrid");
+	KUNIT_EXPECT_EQ(test, dcp_fixed_phy_get(dcp), 0);
+	KUNIT_EXPECT_NULL(test, dcp->phy);
+	KUNIT_EXPECT_EQ(test, dcp->fixed_connector_type, DRM_MODE_CONNECTOR_USB);
+	KUNIT_EXPECT_EQ(test, dcp->connector_type, DRM_MODE_CONNECTOR_USB);
+
+	dcp = dcp_fixed_phy_dcp(test, "dcp-fixed", "/dcp-fixed-phy-test/fixed-only");
+	KUNIT_EXPECT_EQ(test, dcp_fixed_phy_get(dcp), -EPROBE_DEFER);
+	KUNIT_EXPECT_EQ(test, dcp->fixed_connector_type, DRM_MODE_CONNECTOR_HDMIA);
+
+	dcp = dcp_fixed_phy_dcp(test, "dcp-late", "/dcp-fixed-phy-test/hybrid-late");
+	KUNIT_EXPECT_EQ(test, dcp_fixed_phy_get(dcp), -EPROBE_DEFER);
+	KUNIT_EXPECT_EQ(test, dcp->fixed_connector_type, DRM_MODE_CONNECTOR_HDMIA);
+}
+
 static void dcp_test_ext_idle_cleanup(void *data)
 {
 	struct apple_dcp *dcp = data;
@@ -2146,6 +2191,40 @@ static void dcp_ext272_dark_wake_keeps_stopped(struct kunit *test)
 	dcp_ext272_unbind_native(dcp);
 	KUNIT_EXPECT_FALSE(test, x->dark_held);
 }
+
+/*
+ * Through suspend-to-idle the firmware keeps running and keeps driving the PHY
+ * of its output, so the PHY's device goes on the wakeup path with the DCP's.
+ */
+static void dcp_ext272_s2idle_holds_phy(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_ext272 *x = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+	struct device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	struct device *provider = kunit_kzalloc(test, sizeof(*provider), GFP_KERNEL);
+	struct phy *phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+	unsigned long dummy_rtk = 1;
+	u32 dummy_reg = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, provider);
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	phy->dev.parent = provider;
+	dcp->dev = dev;
+	dcp->phy = phy;
+	dcp->ext272 = x;
+	dcp->rtk = (struct apple_rtkit *)&dummy_rtk;
+	dcp->coproc_reg = (void __iomem *)&dummy_reg;
+	x->running = true;
+
+	pm_suspend_clear_flags();
+	KUNIT_EXPECT_EQ(test, dcp_ext272_suspend(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, x->stopped);
+	KUNIT_EXPECT_TRUE(test, dev->power.wakeup_path);
+	KUNIT_EXPECT_TRUE(test, provider->power.wakeup_path);
+}
 #endif
 
 /*
@@ -2539,6 +2618,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_t6034_ext_admission),
 	KUNIT_CASE(dcp_main_processor_without_panel),
 	KUNIT_CASE(dcp_typec_routes_available_children),
+	KUNIT_CASE(dcp_fixed_phy_disabled_probe),
 	KUNIT_CASE(dcp_h17p_external_refusal_disables_routes),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
 	KUNIT_CASE(dcp_ext_idle_hdmi_busy_guards),
@@ -2553,6 +2633,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
 	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),
+	KUNIT_CASE(dcp_ext272_s2idle_holds_phy),
 #endif
 	{}
 };

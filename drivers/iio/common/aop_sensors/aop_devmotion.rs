@@ -40,6 +40,7 @@ const SUBTYPE_GET_PROPERTY: u16 = 10;
 const SUBTYPE_SET_PROPERTY: u16 = 4;
 const SUBTYPE_CLIENT_OPEN: u16 = 25;
 const SUBTYPE_CLIENT_CLOSE: u16 = 26;
+const SUBTYPE_COMMAND: u16 = 0x20;
 const PROP_INTERVAL: u32 = 0;
 /// Selects the firmware's built-in calibration. devmotion6 has no
 /// service-specific calibration packets; this generic write is harmless.
@@ -50,6 +51,14 @@ const CALIBRATION_DEFAULT: u32 = 1;
 /// opening the report client is the operation that arms it.
 const STATUS_UNSUPPORTED: u32 = 0xe000_02c7;
 const PROP_FASTPATH_PAYLOAD_SIZE: u32 = 81;
+/// The service that takes the commands for the motion services.
+const COMMAND_SERVICE: &[u8] = b"cma";
+/// The command that sets the line the gyroscope's bias follows over the
+/// temperature: the command byte, the age of the line in hours, two bytes of
+/// padding, then the slope (degrees per second per degree Celsius) and the
+/// intercept (degrees per second), each X, Y and Z as an IEEE-754 single.
+const COMMAND_BIAS_LINE: u8 = 0x0a;
+const BIAS_LINE_LEN: usize = 28;
 /// The default sample rate. The fusion engine refreshes the shared buffer at
 /// its own fixed rate (200 Hz on the M4 Pro) whatever interval property 0
 /// holds, so the host paces itself: it polls at the requested rate and keeps
@@ -252,10 +261,19 @@ impl<T> Stream<T> {
     }
 }
 
+/// The request that sets a bias line of zero. EPIC reserves the first word.
+const fn bias_line_message() -> [u8; 4 + BIAS_LINE_LEN] {
+    let mut msg = [0; 4 + BIAS_LINE_LEN];
+    msg[4] = COMMAND_BIAS_LINE;
+    msg
+}
+
 struct Control {
     dev: ARef<device::Device>,
     aop: Arc<dyn AOP>,
     service: EPICService,
+    /// The missing bias line was logged; starts are too frequent to repeat it.
+    bias_line_warned: Atomic<bool>,
 }
 
 impl Control {
@@ -310,6 +328,34 @@ impl Control {
             CALIBRATION_DEFAULT,
             STATUS_UNSUPPORTED,
         )
+    }
+
+    /// Gives the firmware the line the gyroscope's bias follows.
+    ///
+    /// The fusion engine leaves the gyroscope out until the firmware has an
+    /// estimate of its bias, and the estimator waits for this line. Without it
+    /// the reports keep coming with an angular rate of zero and an orientation
+    /// that stands still however the machine is turned. A line of zero is
+    /// enough: the estimator finds the remaining bias while the machine rests.
+    ///
+    /// The firmware keeps the line until the AOP restarts, and sending the same
+    /// one again changes nothing, so every start sends it. The service may be
+    /// announced after this driver has bound, so it is looked up here. A
+    /// failure leaves the orientation as it is without the line.
+    fn send_bias_line(&self) {
+        let ret = match self.aop.service(COMMAND_SERVICE) {
+            Some(service) => self
+                .aop
+                .epic_call(&service, SUBTYPE_COMMAND, &bias_line_message()),
+            None => Err(ENODEV),
+        };
+        if !matches!(ret, Ok(0)) && !self.bias_line_warned.xchg(true, Relaxed) {
+            dev_warn!(
+                self.dev,
+                "gyroscope bias line not set ({:x?}), the orientation may stand still\n",
+                ret
+            );
+        }
     }
 
     /// Writes the consumer's interval. The firmware records it, but the
@@ -454,6 +500,7 @@ impl State {
     }
 
     fn start(self: &Arc<Self>) -> Result {
+        self.control.send_bias_line();
         self.open_fastpath()?;
         let interval_us = 1_000_000 / self.hz.load(Relaxed);
         if let Err(e) = self.control.enable(interval_us) {
@@ -1180,6 +1227,7 @@ impl platform::Driver for IIOAopDevMotionDriver {
                 dev: dev.into(),
                 aop: aop.clone(),
                 service,
+                bias_line_warned: Atomic::new(false),
             },
             GFP_KERNEL,
         )?;
@@ -1255,6 +1303,15 @@ mod tests {
             largest = largest.max(len);
         }
         bytes.next_multiple_of(largest)
+    }
+
+    #[test]
+    fn bias_line_is_one_command_of_zeroes() {
+        let msg = bias_line_message();
+        assert_eq!(msg.len(), 32);
+        for (at, &byte) in msg.iter().enumerate() {
+            assert_eq!(byte, if at == 4 { 0x0a } else { 0 });
+        }
     }
 
     #[test]

@@ -3901,12 +3901,85 @@ void tipd_usb_wake(struct tps6598x *tps, bool asleep)
 }
 EXPORT_SYMBOL_GPL(tipd_usb_wake);
 
+static int cd321x_role_swap_allowed(const struct cd321x *cd321x)
+{
+	lockdep_assert_held(&cd321x->tps.lock);
+
+	if (cd321x->tps.removing || cd321x->pm.phase == CD321X_PM_REMOVED)
+		return -ENODEV;
+	if (cd321x->pm.phase == CD321X_PM_INITIALIZING ||
+	    cd321x->pm.phase == CD321X_PM_PREPARED ||
+	    cd321x->pm.setup_pending ||
+	    cd321x->session_closed)
+		return -EBUSY;
+
+	return 0;
+}
+
+/*
+ * Apple CD321x/SN201202x ports coordinate ACIO, the Type-C mux, and the USB
+ * role switch inside cd321x_update_work() based on DATA_STATUS (leaving
+ * role_sw at USB_ROLE_NONE for chargers and DP-only sinks). Keep sysfs
+ * data-role swaps out of sleep/teardown and hand the USB role transition to
+ * cd321x_revalidate() instead of calling usb_role_switch_set_role() directly.
+ */
+VISIBLE_IF_KUNIT int cd321x_dr_set(struct typec_port *port, enum typec_data_role role)
+{
+	struct tps6598x *tps = typec_get_drvdata(port);
+	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	int ret;
+
+	/*
+	 * On some controllers (the J613's) SWDF/SWUF can stay busy forever.
+	 * Keep the negotiated data role rather than wedge the command mailbox.
+	 */
+	if (device_property_read_bool(tps->dev, "apple,no-data-role-swap"))
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&tps->lock);
+	ret = cd321x_role_swap_allowed(cd321x);
+	if (ret)
+		return ret;
+
+	ret = tps6598x_dr_swap_cmd_locked(tps, role);
+	if (ret)
+		return ret;
+
+	typec_set_data_role(port, role);
+	cd321x_revalidate(tps);
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(cd321x_dr_set);
+
+VISIBLE_IF_KUNIT int cd321x_pr_set(struct typec_port *port, enum typec_role role)
+{
+	struct tps6598x *tps = typec_get_drvdata(port);
+	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	int ret;
+
+	guard(mutex)(&tps->lock);
+	ret = cd321x_role_swap_allowed(cd321x);
+	if (ret)
+		return ret;
+
+	return tps6598x_pr_swap_locked(tps, role, TPS_PR_SWAP_CMD_TIMEOUT_MS,
+				       TPS_PR_SWAP_TIMEOUT_US,
+				       TPS_PR_SWAP_POLL_US);
+}
+EXPORT_SYMBOL_IF_KUNIT(cd321x_pr_set);
+
+static const struct typec_operations cd321x_typec_ops = {
+	.dr_set = cd321x_dr_set,
+	.pr_set = cd321x_pr_set,
+};
+
 const struct tipd_data tipd_apple_cd321x_data = {
 	.irq_handler = cd321x_interrupt,
 	.irq_mask1 = APPLE_CD_REG_INT_POWER_STATUS_UPDATE |
 		     APPLE_CD_REG_INT_DATA_STATUS_UPDATE |
 		     APPLE_CD_REG_INT_PLUG_EVENT,
 	.tps_struct_size = sizeof(struct cd321x),
+	.port_ops = &cd321x_typec_ops,
 	.apple_pd_contract = true,
 	.no_mode_control = true,
 	.remove = cd321x_remove,
@@ -3936,6 +4009,7 @@ const struct tipd_data tipd_apple_sn201202x_data = {
 		     SN201202X_INT_DP_SID_UPDATE |
 		     SN201202X_INT_LDCM_UPDATE,
 	.tps_struct_size = sizeof(struct sn201202x),
+	.port_ops = &cd321x_typec_ops,
 	.apple_pd_contract = true,
 	.no_mode_control = true,
 	.remove = cd321x_remove,
@@ -3962,19 +4036,25 @@ const struct tipd_data tipd_apple_sn201202x_data = {
 #include <kunit/test.h>
 #include <linux/property.h>
 
+#include "../class.h"
+
 struct tipd_apple_test_ctrl {
 	struct cd321x cd;
 	struct tipd_debugfs debugfs;
 	struct tipd_data data;
 	u8 last_data1[4];
+	char last_cmd[4];
+	unsigned int cmd1_writes;
 	unsigned int unlock_cmds;
 	unsigned int disc_cmds;
 	unsigned int relock_cmds;
 	unsigned int read_ops;
+	unsigned int role_sw_calls;
 	int lock_cmd_write_err;
 	u8 unlock_result;
 	int ssps_s0_ret;
 	unsigned int ssps_s0_calls;
+	u32 status;
 	u64 int_mask;
 	bool set_dbma_on_mode_read;
 	bool set_pm_prepared_on_mode_read;
@@ -4003,6 +4083,9 @@ static int tipd_apple_test_reg_read(void *context, const void *reg, size_t reg_s
 			WRITE_ONCE(tc->cd.pm.phase, CD321X_PM_PREPARED);
 		memcpy(val, tps6598x_modes[TPS_MODE_APP], min_t(size_t, val_size, 4));
 		return 0;
+	case TPS_REG_STATUS:
+		memcpy(val, &tc->status, min(val_size, sizeof(tc->status)));
+		return 0;
 	case TPS_REG_INT_MASK1:
 		memcpy(val, &tc->int_mask, min(val_size, sizeof(tc->int_mask)));
 		return 0;
@@ -4029,6 +4112,8 @@ static int tipd_apple_test_reg_write(void *context, const void *data, size_t cou
 	case TPS_REG_CMD1:
 		if (count < 5)
 			return -EINVAL;
+		tc->cmd1_writes++;
+		memcpy(tc->last_cmd, buf + 1, 4);
 		if (!memcmp(buf + 1, "LOCK", 4)) {
 			static const u8 zeros[4];
 
@@ -4335,12 +4420,163 @@ static void cd321x_complete_preserves_ssps_s0_failure_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, tc->cd.pm.setup_pending);
 }
 
+static int tipd_apple_test_role_set(struct usb_role_switch *sw, enum usb_role role)
+{
+	struct tipd_apple_test_ctrl *tc = usb_role_switch_get_drvdata(sw);
+
+	tc->role_sw_calls++;
+	return 0;
+}
+
+static void tipd_apple_test_unreg_role_sw(void *data)
+{
+	usb_role_switch_unregister(data);
+}
+
+static void tipd_apple_test_unreg_typec_port(void *data)
+{
+	typec_unregister_port(data);
+}
+
+static void cd321x_role_swap_revalidates_and_guards_state_test(struct kunit *test)
+{
+	struct typec_capability cap = {
+		.type = TYPEC_PORT_DRP,
+		.data = TYPEC_PORT_DRD,
+		.prefer_role = TYPEC_NO_PREFERRED_ROLE,
+		.ops = &cd321x_typec_ops,
+	};
+	struct usb_role_switch_desc sw_desc = {
+		.set = tipd_apple_test_role_set,
+		.allow_userspace_control = false,
+	};
+	struct tipd_apple_test_ctrl *tc = tipd_apple_test_setup_replug(test);
+	struct device *dev = tc->cd.tps.dev;
+	struct typec_port *port;
+
+	sw_desc.driver_data = tc;
+	tc->cd.tps.role_sw = usb_role_switch_register(dev, &sw_desc);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tc->cd.tps.role_sw);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, tipd_apple_test_unreg_role_sw,
+						  tc->cd.tps.role_sw),
+			0);
+
+	cap.driver_data = &tc->cd.tps;
+	port = typec_register_port(dev, &cap);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, port);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, tipd_apple_test_unreg_typec_port,
+						  port),
+			0);
+	tc->cd.tps.port = port;
+	typec_set_data_role(port, TYPEC_HOST);
+	typec_set_pwr_role(port, TYPEC_SOURCE);
+
+	/*
+	 * Data-role swap must NOT call usb_role_switch_set_role() directly;
+	 * instead it publishes the new Type-C data role and triggers
+	 * cd321x_revalidate() so cd321x_update_work() coordinates ACIO/mux/USB.
+	 */
+	tc->status = TPS_STATUS_PLUG_PRESENT;
+	KUNIT_ASSERT_EQ(test, cd321x_dr_set(port, TYPEC_DEVICE), 0);
+	KUNIT_EXPECT_MEMEQ(test, tc->last_cmd, "SWUF", 4);
+	KUNIT_EXPECT_EQ(test, port->data_role, TYPEC_DEVICE);
+	KUNIT_EXPECT_EQ(test, tc->role_sw_calls, 0U);
+	KUNIT_EXPECT_EQ(test, tc->cd.pm.phase, CD321X_PM_REVALIDATE);
+	KUNIT_EXPECT_GT(test, tc->cd.pm.attempts_left, 0U);
+	cancel_delayed_work_sync(&tc->cd.resume_work);
+
+	/* Power-role swap updates pwr_role while running. */
+	tc->cd.pm.phase = CD321X_PM_RUNNING;
+	tc->status = TPS_STATUS_PLUG_PRESENT;
+	KUNIT_ASSERT_EQ(test, cd321x_pr_set(port, TYPEC_SINK), 0);
+	KUNIT_EXPECT_MEMEQ(test, tc->last_cmd, "SWSk", 4);
+	KUNIT_EXPECT_EQ(test, port->pwr_role, TYPEC_SINK);
+
+	/* Initializing, prepared, setup_pending, and closed sessions return -EBUSY. */
+	tc->cmd1_writes = 0;
+	tc->cd.pm.phase = CD321X_PM_INITIALIZING;
+	KUNIT_EXPECT_EQ(test, cd321x_dr_set(port, TYPEC_HOST), -EBUSY);
+	KUNIT_EXPECT_EQ(test, cd321x_pr_set(port, TYPEC_SOURCE), -EBUSY);
+
+	tc->cd.pm.phase = CD321X_PM_PREPARED;
+	KUNIT_EXPECT_EQ(test, cd321x_dr_set(port, TYPEC_HOST), -EBUSY);
+	KUNIT_EXPECT_EQ(test, cd321x_pr_set(port, TYPEC_SOURCE), -EBUSY);
+
+	tc->cd.pm.phase = CD321X_PM_RUNNING;
+	tc->cd.pm.setup_pending = true;
+	KUNIT_EXPECT_EQ(test, cd321x_dr_set(port, TYPEC_HOST), -EBUSY);
+	KUNIT_EXPECT_EQ(test, cd321x_pr_set(port, TYPEC_SOURCE), -EBUSY);
+	tc->cd.pm.setup_pending = false;
+
+	tc->cd.session_closed = true;
+	KUNIT_EXPECT_EQ(test, cd321x_dr_set(port, TYPEC_HOST), -EBUSY);
+	KUNIT_EXPECT_EQ(test, cd321x_pr_set(port, TYPEC_SOURCE), -EBUSY);
+	tc->cd.session_closed = false;
+
+	/* Removed phase and removing flag return -ENODEV without controller I/O. */
+	tc->cd.pm.phase = CD321X_PM_REMOVED;
+	KUNIT_EXPECT_EQ(test, cd321x_dr_set(port, TYPEC_HOST), -ENODEV);
+	KUNIT_EXPECT_EQ(test, cd321x_pr_set(port, TYPEC_SOURCE), -ENODEV);
+
+	tc->cd.pm.phase = CD321X_PM_RUNNING;
+	tc->cd.tps.removing = true;
+	KUNIT_EXPECT_EQ(test, cd321x_dr_set(port, TYPEC_HOST), -ENODEV);
+	KUNIT_EXPECT_EQ(test, cd321x_pr_set(port, TYPEC_SOURCE), -ENODEV);
+	KUNIT_EXPECT_EQ(test, tc->cmd1_writes, 0U);
+	KUNIT_EXPECT_EQ(test, tc->role_sw_calls, 0U);
+}
+
+static void cd321x_dr_set_no_data_role_swap_prop_test(struct kunit *test)
+{
+	static const struct property_entry no_dr_swap_props[] = {
+		PROPERTY_ENTRY_BOOL("apple,no-data-role-swap"),
+		{ }
+	};
+	struct typec_capability cap = {
+		.type = TYPEC_PORT_DRP,
+		.data = TYPEC_PORT_DRD,
+		.prefer_role = TYPEC_NO_PREFERRED_ROLE,
+		.ops = &cd321x_typec_ops,
+	};
+	struct tipd_apple_test_ctrl *tc;
+	struct typec_port *port;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "tipd-apple-no-dr-swap-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test,
+			device_create_managed_software_node(dev, no_dr_swap_props, NULL), 0);
+
+	tc = kunit_kzalloc(test, sizeof(*tc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tc);
+	tc->cd.tps.dev = dev;
+	tc->cd.tps.data = &tipd_apple_cd321x_data;
+	tc->cd.pm.phase = CD321X_PM_RUNNING;
+	mutex_init(&tc->cd.tps.lock);
+
+	cap.driver_data = &tc->cd.tps;
+	port = typec_register_port(dev, &cap);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, port);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, tipd_apple_test_unreg_typec_port,
+						  port),
+			0);
+
+	KUNIT_EXPECT_EQ(test, cd321x_dr_set(port, TYPEC_DEVICE), -EOPNOTSUPP);
+	KUNIT_EXPECT_PTR_EQ(test, tipd_apple_cd321x_data.port_ops, &cd321x_typec_ops);
+	KUNIT_EXPECT_PTR_EQ(test, tipd_apple_sn201202x_data.port_ops, &cd321x_typec_ops);
+}
+
 static struct kunit_case tipd_apple_kunit_cases[] = {
 	KUNIT_CASE(cd321x_usb_role_uses_snapshot_test),
 	KUNIT_CASE(tipd_replug_guards_dbma_and_pm_test),
 	KUNIT_CASE(tipd_replug_work_skips_relock_on_failed_unlock_test),
 	KUNIT_CASE(tipd_replug_work_respects_dbma_and_pm_test),
 	KUNIT_CASE(cd321x_complete_preserves_ssps_s0_failure_test),
+	KUNIT_CASE(cd321x_role_swap_revalidates_and_guards_state_test),
+	KUNIT_CASE(cd321x_dr_set_no_data_role_swap_prop_test),
 	{}
 };
 

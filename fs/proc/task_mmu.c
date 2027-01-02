@@ -831,19 +831,31 @@ static unsigned int proc_leaf_mapcount(struct vm_area_struct *vma, pte_t pte,
 {
 	struct folio *folio = page_folio(page);
 	struct mm_subpage_mapcounts counts;
+	unsigned long page_size = mm_page_size(vma->vm_mm);
+	unsigned long native_pages = min(mm_pte_native_pages(vma->vm_mm),
+					 folio_nr_pages(folio) - folio_page_idx(folio, page));
+	unsigned long p;
 	unsigned int i, count = 0;
 
 	if (!folio_test_anon(folio)) {
-		unsigned int first = mm_page_size(vma->vm_mm) < PAGE_SIZE ?
-			offset_in_page(pte_phys_mm(vma->vm_mm, pte)) / SZ_4K : 0;
-		unsigned int nr = mm_page_size(vma->vm_mm) / SZ_4K;
+		if (page_size < PAGE_SIZE) {
+			unsigned int first =
+				offset_in_page(pte_phys_mm(vma->vm_mm, pte)) / SZ_4K;
+			unsigned int nr = page_size / SZ_4K;
 
-		file_quarter_mapcounts(page, &counts);
-		for (i = first; i < first + nr; i++)
-			count = max(count, counts.slots[i]);
+			file_quarter_mapcounts(page, &counts);
+			for (i = first; i < first + nr; i++)
+				count = max(count, counts.slots[i]);
+			return count;
+		}
+		for (p = 0; p < native_pages; p++) {
+			file_quarter_mapcounts(page + p, &counts);
+			for (i = 0; i < MM_SUBPAGES_PER_PAGE; i++)
+				count = max(count, counts.slots[i]);
+		}
 		return count;
 	}
-	if (mm_page_size(vma->vm_mm) < PAGE_SIZE) {
+	if (page_size < PAGE_SIZE) {
 		struct mm_subpage *slot = mm_subpage_get_from_phys(pte_phys_mm(vma->vm_mm, pte));
 
 		if (slot) {
@@ -852,7 +864,13 @@ static unsigned int proc_leaf_mapcount(struct vm_area_struct *vma, pte_t pte,
 		}
 		return count;
 	}
-	return folio_precise_page_mapcount(folio, page);
+	for (p = 0; p < native_pages; p++) {
+		int mapcount = folio_precise_page_mapcount(folio, page + p);
+
+		if (mapcount > 0)
+			count = max_t(unsigned int, count, mapcount);
+	}
+	return count;
 }
 
 #endif
@@ -981,14 +999,17 @@ static bool smaps_account_file_quarters(struct mem_size_stats *mss, struct page 
 #endif
 
 static void smaps_account(struct mem_size_stats *mss, struct page *page,
-		bool compound, bool young, bool dirty, bool locked,
+		unsigned long nr, bool young, bool dirty, bool locked,
 		bool present)
 {
 	struct folio *folio = page_folio(page);
-	int i, nr = compound ? compound_nr(page) : 1;
-	unsigned long size = nr * PAGE_SIZE;
+	unsigned long i, size;
 	bool exclusive;
 	int mapcount;
+
+	nr = min_t(unsigned long, nr,
+		   folio_nr_pages(folio) - folio_page_idx(folio, page));
+	size = nr * PAGE_SIZE;
 
 	/*
 	 * First accumulate quantities that depend only on |size| and the type
@@ -1149,7 +1170,8 @@ static void smaps_pte_entry(pte_t *pte, unsigned long addr,
 		return;
 	}
 #endif
-	smaps_account(mss, page, false, young, dirty, locked, present);
+	smaps_account(mss, page, mm_pte_native_pages(vma->vm_mm),
+		      young, dirty, locked, present);
 }
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
@@ -1186,8 +1208,8 @@ static void smaps_pmd_entry(pmd_t *pmd, unsigned long addr,
 	else
 		mss->file_thp += HPAGE_PMD_SIZE;
 
-	smaps_account(mss, page, true, pmd_young(*pmd), pmd_dirty(*pmd),
-		      locked, present);
+	smaps_account(mss, page, compound_nr(page), pmd_young(*pmd),
+		      pmd_dirty(*pmd), locked, present);
 }
 #else
 static void smaps_pmd_entry(pmd_t *pmd, unsigned long addr,
@@ -3725,3 +3747,8 @@ const struct file_operations proc_pid_numa_maps_operations = {
 };
 
 #endif /* CONFIG_NUMA */
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST) && \
+	IS_ENABLED(CONFIG_PROC_PAGE_MONITOR) && IS_ENABLED(CONFIG_MM_SUBPAGE)
+#include "../../mm/user-subpage-task-mmu-test.c"
+#endif

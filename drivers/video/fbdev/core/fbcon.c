@@ -303,12 +303,24 @@ static bool fbcon_skip_panic(struct fb_info *info)
 	return (info->skip_panic && unlikely(panic_in_progress()));
 }
 
+/* A failed resize can leave the console larger than the screen. */
+static inline bool fbcon_fits_screen(struct vc_data *vc, struct fb_info *info)
+{
+	struct fbcon_par *par = info->fbcon_par;
+
+	return vc->vc_cols * vc->vc_font.width <=
+		FBCON_SWAP(par->rotate, info->var.xres, info->var.yres) &&
+		vc->vc_rows * vc->vc_font.height <=
+		FBCON_SWAP(par->rotate, info->var.yres, info->var.xres);
+}
+
 static inline bool fbcon_is_active(struct vc_data *vc, struct fb_info *info)
 {
 	struct fbcon_par *par = info->fbcon_par;
 
 	return info->state == FBINFO_STATE_RUNNING &&
-		vc->vc_mode == KD_TEXT && !par->graphics && !fbcon_skip_panic(info);
+		vc->vc_mode == KD_TEXT && !par->graphics && !fbcon_skip_panic(info) &&
+		fbcon_fits_screen(vc, info);
 }
 
 static int get_color(struct vc_data *vc, struct fb_info *info,
@@ -413,7 +425,7 @@ static void fb_flashcursor(struct work_struct *work)
 	if (!par->cursor_blink_on ||
 	    !vc || !con_is_visible(vc) ||
 	    fbcon_info_from_console(vc->vc_num) != info ||
-	    vc->vc_deccm != 1) {
+	    !fbcon_is_active(vc, info) || vc->vc_deccm != 1) {
 		console_unlock();
 		return;
 	}
@@ -1104,7 +1116,7 @@ static void fbcon_init(struct vc_data *vc, bool init)
 	struct vc_data **default_mode = vc->vc_display_fg;
 	struct vc_data *svc = *default_mode;
 	struct fbcon_display *t, *p = &fb_display[vc->vc_num];
-	int logo = 1, new_rows, new_cols, rows, cols;
+	int logo = 1, new_rows, new_cols, rows;
 	int ret;
 
 	if (WARN_ON(info_idx == -1))
@@ -1187,7 +1199,6 @@ static void fbcon_init(struct vc_data *vc, bool init)
 
 	set_blitting_type(vc, info);
 
-	cols = vc->vc_cols;
 	rows = vc->vc_rows;
 	new_cols = FBCON_SWAP(par->rotate, info->var.xres, info->var.yres);
 	new_rows = FBCON_SWAP(par->rotate, info->var.yres, info->var.xres);
@@ -1235,8 +1246,11 @@ static void fbcon_init(struct vc_data *vc, bool init)
 	} else
 		vc_resize(vc, new_cols, new_rows);
 
+	/* A failed resize leaves the buffer at another size than the framebuffer. */
 	if (logo)
-		fbcon_prepare_logo(vc, info, cols, rows, new_cols, new_rows);
+		fbcon_prepare_logo(vc, info, vc->vc_cols,
+				   min_t(int, rows, vc->vc_rows),
+				   vc->vc_cols, vc->vc_rows);
 
 	if (par->bitops->rotate_font && par->bitops->rotate_font(info, vc)) {
 		par->rotate = FB_ROTATE_UR;
@@ -1275,6 +1289,16 @@ static void fbcon_release_all(void)
 		if (mapped)
 			fbcon_release(info);
 	}
+}
+
+/* Give the lines kept free for the boot logo back to its console. */
+static void fbcon_release_logo(void)
+{
+	struct vc_data *vc = vc_cons[logo_shown].d;
+
+	if (vc->vc_top == logo_lines && vc->vc_bottom == vc->vc_rows)
+		vc->vc_top = 0;
+	logo_shown = FBCON_LOGO_CANSHOW;
 }
 
 static void fbcon_deinit(struct vc_data *vc)
@@ -1317,7 +1341,7 @@ finished:
 		fbcon_release_all();
 
 	if (vc->vc_num == logo_shown)
-		logo_shown = FBCON_LOGO_CANSHOW;
+		fbcon_release_logo();
 
 	return;
 }
@@ -2163,14 +2187,8 @@ static bool fbcon_switch(struct vc_data *vc)
 	info = fbcon_info_from_console(vc->vc_num);
 	par = info->fbcon_par;
 
-	if (logo_shown >= 0) {
-		struct vc_data *conp2 = vc_cons[logo_shown].d;
-
-		if (conp2->vc_top == logo_lines
-		    && conp2->vc_bottom == conp2->vc_rows)
-			conp2->vc_top = 0;
-		logo_shown = FBCON_LOGO_CANSHOW;
-	}
+	if (logo_shown >= 0)
+		fbcon_release_logo();
 
 	prev_console = par->currcon;
 	if (prev_console != -1)

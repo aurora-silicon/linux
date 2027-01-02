@@ -115,6 +115,7 @@ struct ntfs_mount_options {
 	unsigned delalloc : 1; /* delay allocation. */
 	unsigned ads : 1; /* ads support. */
 	unsigned ugm : 1; /* store user/group/mode in xattr. */
+	unsigned permissions : 1; /* Trust on-disk WSL uid, mode, devices. */
 };
 
 /* Special value to unpack and deallocate. */

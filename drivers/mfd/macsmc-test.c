@@ -2454,6 +2454,182 @@ static void macsmc_sleep_during_stuck_command_test(struct kunit *test)
 	pm_suspend_clear_flags();
 }
 
+struct macsmc_release_test_ctx {
+	struct work_struct replay_work;
+	struct completion replay_started;
+	struct kunit *test;
+	struct apple_smc *smc;
+	struct macsmc_test_slow_smc *slow;
+	unsigned int close_calls;
+	bool mutex_held_in_close;
+	bool blocked_in_close;
+	bool queue_replay_in_close;
+	bool replay_started_in_close;
+	bool replay_finished_in_close;
+	bool replay_finished;
+	unsigned int in_at_close_end;
+	int replay_ret;
+	u16 replay_val;
+	bool unresolved;
+};
+
+static struct macsmc_release_test_ctx *macsmc_release_ctx;
+
+static void macsmc_release_replay_work(struct work_struct *work)
+{
+	struct macsmc_release_test_ctx *ctx =
+		container_of(work, struct macsmc_release_test_ctx, replay_work);
+
+	current->kunit_test = ctx->test;
+	complete(&ctx->replay_started);
+	ctx->replay_ret = apple_smc_read_u16(ctx->smc, 0x1111, &ctx->replay_val);
+	WRITE_ONCE(ctx->replay_finished, true);
+	current->kunit_test = NULL;
+}
+
+static void macsmc_release_test_cleanup(void *data)
+{
+	struct macsmc_release_test_ctx *ctx = data;
+
+	flush_work(&ctx->replay_work);
+	macsmc_release_ctx = NULL;
+	pm_suspend_clear_flags();
+}
+
+static void macsmc_release_reset_case(struct macsmc_release_test_ctx *ctx)
+{
+	ctx->close_calls = 0;
+	ctx->mutex_held_in_close = false;
+	ctx->blocked_in_close = false;
+	ctx->queue_replay_in_close = false;
+	ctx->replay_started_in_close = false;
+	ctx->replay_finished_in_close = false;
+	ctx->replay_finished = false;
+	ctx->in_at_close_end = 0;
+	ctx->replay_ret = 0;
+	ctx->replay_val = 0;
+	ctx->unresolved = false;
+}
+
+static void macsmc_test_saved_close(struct apple_smc *smc)
+{
+	struct macsmc_release_test_ctx *ctx = macsmc_release_ctx;
+
+	ctx->close_calls++;
+	ctx->mutex_held_in_close = mutex_is_locked(&smc->mutex);
+	ctx->blocked_in_close = smc->saved_blocked;
+	if (ctx->queue_replay_in_close) {
+		reinit_completion(&ctx->replay_started);
+		WRITE_ONCE(ctx->replay_finished, false);
+		queue_work(system_dfl_wq, &ctx->replay_work);
+		ctx->replay_started_in_close =
+			wait_for_completion_timeout(&ctx->replay_started,
+						    msecs_to_jiffies(1000)) > 0;
+		usleep_range(10000, 15000);
+		ctx->replay_finished_in_close = READ_ONCE(ctx->replay_finished);
+		ctx->in_at_close_end = READ_ONCE(ctx->slow->in);
+	}
+}
+
+static bool macsmc_test_saved_unresolved(struct apple_smc *smc)
+{
+	return macsmc_release_ctx->unresolved;
+}
+
+/*
+ * apple_smc_sleep_saved_release() and apple_smc_sleep_saved_begin()'s drain
+ * rollback must call apple_smc_saved_close() while holding smc->mutex and
+ * before clearing saved_blocked so replayed notifications wait for the mutex
+ * rather than racing into saved_blocked == true and getting a spurious -EBUSY,
+ * while unresolved RTKit state still quarantines the lane before unlock.
+ */
+static void macsmc_saved_release_unblock_order_test(struct kunit *test)
+{
+	struct macsmc_test_slow_smc *slow = macsmc_test_slow_sleep(test);
+	struct apple_smc *smc = slow->smc;
+	struct macsmc_test_context *base = container_of(smc, struct macsmc_test_context, smc);
+	struct macsmc_release_test_ctx *ctx;
+	u16 value = 0;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->test = test;
+	ctx->smc = smc;
+	ctx->slow = slow;
+	INIT_WORK(&ctx->replay_work, macsmc_release_replay_work);
+	init_completion(&ctx->replay_started);
+	macsmc_release_ctx = ctx;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, macsmc_release_test_cleanup, ctx), 0);
+
+	slow->first_ms = 0;
+	kunit_activate_static_stub(test, apple_smc_saved_close, macsmc_test_saved_close);
+	kunit_activate_static_stub(test, apple_smc_saved_unresolved,
+				   macsmc_test_saved_unresolved);
+
+	/* 1. Normal release closes RTKit under smc->mutex; replay succeeds after unlock. */
+	KUNIT_ASSERT_EQ(test, apple_smc_sleep_saved_begin(smc), 0);
+	KUNIT_ASSERT_TRUE(test, smc->saved_scope);
+	KUNIT_ASSERT_TRUE(test, smc->saved_blocked);
+	ctx->queue_replay_in_close = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_j813_saved_end(smc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->close_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->mutex_held_in_close);
+	KUNIT_EXPECT_TRUE(test, ctx->blocked_in_close);
+	KUNIT_EXPECT_TRUE(test, ctx->replay_started_in_close);
+	KUNIT_EXPECT_FALSE(test, ctx->replay_finished_in_close);
+	KUNIT_EXPECT_EQ(test, ctx->in_at_close_end, 0U);
+	flush_work(&ctx->replay_work);
+	KUNIT_EXPECT_EQ(test, ctx->replay_ret, 0);
+	KUNIT_EXPECT_EQ(test, ctx->replay_val, 0x1111);
+	KUNIT_EXPECT_EQ(test, slow->in, 1U);
+	KUNIT_EXPECT_FALSE(test, smc->saved_blocked);
+	KUNIT_EXPECT_FALSE(test, smc->saved_scope);
+	KUNIT_EXPECT_FALSE(test, smc->saved_recovery);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&smc->mutex));
+
+	/* 2. Drain-cancel rollback in begin() also holds smc->mutex across saved_close(). */
+	macsmc_release_reset_case(ctx);
+	base->event = true;
+	ctx->queue_replay_in_close = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_sleep_saved_begin(smc), -ECANCELED);
+	base->event = false;
+	KUNIT_EXPECT_EQ(test, ctx->close_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->mutex_held_in_close);
+	KUNIT_EXPECT_TRUE(test, ctx->blocked_in_close);
+	KUNIT_EXPECT_TRUE(test, ctx->replay_started_in_close);
+	KUNIT_EXPECT_FALSE(test, ctx->replay_finished_in_close);
+	KUNIT_EXPECT_EQ(test, ctx->in_at_close_end, 1U);
+	flush_work(&ctx->replay_work);
+	KUNIT_EXPECT_EQ(test, ctx->replay_ret, 0);
+	KUNIT_EXPECT_EQ(test, ctx->replay_val, 0x1111);
+	KUNIT_EXPECT_EQ(test, slow->in, 2U);
+	KUNIT_EXPECT_FALSE(test, smc->saved_blocked);
+	KUNIT_EXPECT_FALSE(test, smc->saved_scope);
+	KUNIT_EXPECT_FALSE(test, smc->saved_recovery);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&smc->mutex));
+
+	/* 3. Unresolved RTKit saved state quarantines the lane before unlocking. */
+	macsmc_release_reset_case(ctx);
+	KUNIT_ASSERT_EQ(test, apple_smc_sleep_saved_begin(smc), 0);
+	ctx->unresolved = true;
+	ctx->queue_replay_in_close = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_j813_saved_end(smc), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->close_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->mutex_held_in_close);
+	KUNIT_EXPECT_TRUE(test, ctx->blocked_in_close);
+	KUNIT_EXPECT_TRUE(test, ctx->replay_started_in_close);
+	KUNIT_EXPECT_FALSE(test, ctx->replay_finished_in_close);
+	KUNIT_EXPECT_EQ(test, ctx->in_at_close_end, 2U);
+	flush_work(&ctx->replay_work);
+	KUNIT_EXPECT_EQ(test, ctx->replay_ret, -EBUSY);
+	KUNIT_EXPECT_FALSE(test, smc->saved_blocked);
+	KUNIT_EXPECT_TRUE(test, smc->saved_recovery);
+	KUNIT_EXPECT_EQ(test, smc->saved_restore_error, -EIO);
+	KUNIT_EXPECT_EQ(test, apple_smc_read_u16(smc, 0x1111, &value), -EBUSY);
+	KUNIT_EXPECT_EQ(test, slow->in, 2U);
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_radio_wake_relay_test),
 	KUNIT_CASE(macsmc_key_info_lock_test),
@@ -2512,6 +2688,7 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE_PARAM(macsmc_sleep_during_command_test, macsmc_sleep_gen_params),
 	KUNIT_CASE_PARAM(macsmc_sleep_during_late_command_test, macsmc_sleep_gen_params),
 	KUNIT_CASE_PARAM(macsmc_sleep_during_stuck_command_test, macsmc_sleep_gen_params),
+	KUNIT_CASE(macsmc_saved_release_unblock_order_test),
 	{}
 };
 
