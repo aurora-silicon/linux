@@ -407,6 +407,7 @@ static struct relink_test *relink_test_init(struct kunit *test)
 	mutex_init(&dcp->external_lock);
 	mutex_init(&dcp->hpd_mutex);
 	mutex_init(&dcp->dcpavserv.lock);
+	init_rwsem(&dcp->dcpavserv.i2c_rwsem);
 	dcp_modes_init(dcp);
 	spin_lock_init(&dcp->metadata.lock);
 	spin_lock_init(&dcp->hdr.lock);

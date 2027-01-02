@@ -8430,52 +8430,55 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
 		iomfb_edr_wind_down_v27(dcp);
 	iomfb_v27_idle_cache_invalidate(dcp);
-	dcp_mode_begin(&dcp->mode_state);
-	switch (dcp->fw_compat) {
-	case DCP_FIRMWARE_V_12_3:
-		ret = iomfb_modeset_v12_3(dcp, crtc_state);
-		break;
-	case DCP_FIRMWARE_V_13_5:
-		ret = iomfb_modeset_v13_3(dcp, crtc_state);
-		if (!ret)
-			dcp_v13_color_retry(dcp);
-		break;
-	case DCP_FIRMWARE_V_14_7_TEMPLATE:
-		ret = iomfb_modeset_v14_7_0(dcp, crtc_state);
-		break;
-	case DCP_FIRMWARE_V_26_6_DESKTOP:
-		ret = dcp_desktop_modeset(dcp, crtc_state);
-		break;
-	case DCP_FIRMWARE_V_26_6:
-		ret = iomfb_v26_6_modeset(dcp, crtc_state);
-		break;
-	case DCP_FIRMWARE_V_14_7:
-		ret = iomfb_v14_7_modeset(dcp, crtc_state);
-		break;
-	case DCP_FIRMWARE_H17P:
-		ret = iomfb_modeset_h17p(dcp, crtc_state,
-			drm_atomic_get_new_plane_state(commit, crtc->primary));
-		break;
-	case DCP_FIRMWARE_V_27_0:
-		if (dcp_hdmi_pq_from_sdr(dcp, mode_lost))
-			dcp_hdmi_sdr_before_pq(dcp, crtc_state);
-		ret = iomfb_modeset_v27(dcp, crtc_state);
-		break;
-	default:
-		WARN_ONCE(true, "Unexpected firmware version: %u\n",
-			  dcp->fw_compat);
-		break;
-	}
-	if (!ret) {
-		WRITE_ONCE(dcp->hdmi_link_settled, true);
-		WRITE_ONCE(dcp->hdmi_hpd_dropped, false);
-		WRITE_ONCE(dcp->hdmi_hpd_retrain, false);
-		if (dcp->output_edr)
-			dcp_panel_clear_layer0_curve(dcp);
-	}
+	scoped_guard(rwsem_write, &dcp->dcpavserv.i2c_rwsem) {
+		dcp_mode_begin(&dcp->mode_state);
+		switch (dcp->fw_compat) {
+		case DCP_FIRMWARE_V_12_3:
+			ret = iomfb_modeset_v12_3(dcp, crtc_state);
+			break;
+		case DCP_FIRMWARE_V_13_5:
+			ret = iomfb_modeset_v13_3(dcp, crtc_state);
+			if (!ret)
+				dcp_v13_color_retry(dcp);
+			break;
+		case DCP_FIRMWARE_V_14_7_TEMPLATE:
+			ret = iomfb_modeset_v14_7_0(dcp, crtc_state);
+			break;
+		case DCP_FIRMWARE_V_26_6_DESKTOP:
+			ret = dcp_desktop_modeset(dcp, crtc_state);
+			break;
+		case DCP_FIRMWARE_V_26_6:
+			ret = iomfb_v26_6_modeset(dcp, crtc_state);
+			break;
+		case DCP_FIRMWARE_V_14_7:
+			ret = iomfb_v14_7_modeset(dcp, crtc_state);
+			break;
+		case DCP_FIRMWARE_H17P:
+			ret = iomfb_modeset_h17p(dcp, crtc_state,
+						 drm_atomic_get_new_plane_state(commit,
+										crtc->primary));
+			break;
+		case DCP_FIRMWARE_V_27_0:
+			if (dcp_hdmi_pq_from_sdr(dcp, mode_lost))
+				dcp_hdmi_sdr_before_pq(dcp, crtc_state);
+			ret = iomfb_modeset_v27(dcp, crtc_state);
+			break;
+		default:
+			WARN_ONCE(true, "Unexpected firmware version: %u\n",
+				  dcp->fw_compat);
+			break;
+		}
+		if (!ret) {
+			WRITE_ONCE(dcp->hdmi_link_settled, true);
+			WRITE_ONCE(dcp->hdmi_hpd_dropped, false);
+			WRITE_ONCE(dcp->hdmi_hpd_retrain, false);
+			if (dcp->output_edr)
+				dcp_panel_clear_layer0_curve(dcp);
+		}
 
-	action = dcp_mode_finish(&dcp->mode_state, !ret, dcp->connector ?
-				&dcp->connector->connected : NULL);
+		action = dcp_mode_finish(&dcp->mode_state, !ret, dcp->connector ?
+					&dcp->connector->connected : NULL);
+	}
 	/* A successful mode set makes the CRTC owner of this Type-C session. */
 	if (!ret && dcp_is_typec_output(dcp))
 		dcp_typec_claim(dcp);

@@ -852,6 +852,13 @@ const struct drm_edid *dcpavserv_copy_edid(struct apple_dcp *dcp, u64 generation
  * One I2C transfer on the sink's DDC bus (dpavserv-ddc.h).  Only through an
  * instance that is live and, on the 14.7 external processor, already opened
  * by the EDID read: a DDC transfer never opens one itself.
+ *
+ * DDC/CI probes (0x37) require an active display mode so a hotplug probe to
+ * a sink or hub that ignores DDC/CI cannot occupy DCP firmware in its ~6 s
+ * I2C-over-AUX retry loop ahead of the initial mode set.  All DDC transfers
+ * hold i2c_rwsem for reading so mode sets (write side) drain any in-flight
+ * transfer before issuing set_digital_out_mode and block further probes until
+ * the mode set finishes.
  */
 int dcpavserv_i2c(struct apple_dcp *dcp, bool read, u8 chip, u8 offset,
 		  u8 *data, size_t len)
@@ -872,21 +879,38 @@ int dcpavserv_i2c(struct apple_dcp *dcp, bool read, u8 chip, u8 offset,
 	size = dcpav_i2c_message(msg, read, chip, offset, data, len);
 	if (size < 0)
 		return size;
-	if (READ_ONCE(dcp->crashed))
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing))
 		return -ENODEV;
 
+	if (down_read_interruptible(&dcp->dcpavserv.i2c_rwsem))
+		return -ERESTARTSYS;
+
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing)) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+
+	ret = 0;
 	scoped_guard(mutex, &dcp->dcpavserv.lock) {
 		epoch = dcp->dcpavserv.epoch;
 		if (!dcpavserv_edid_service_current(dcp, epoch))
-			return -ENODEV;
-		if (dcp_is_v14_7_external(dcp) &&
-		    (dcp->dcpavserv.terminated_epoch == epoch ||
-		     dcp->dcpavserv.opened_epoch != epoch))
-			return -EAGAIN;
-		service = afk_service_get(dcp->dcpavserv.service);
+			ret = -ENODEV;
+		else if (dcp_is_v14_7_external(dcp) &&
+			 (dcp->dcpavserv.terminated_epoch == epoch ||
+			  dcp->dcpavserv.opened_epoch != epoch))
+			ret = -EAGAIN;
+		else if (chip == DCPAV_I2C_DDC_CI_ADDR &&
+			 !READ_ONCE(dcp->mode_state.valid))
+			ret = -EAGAIN;
+		else
+			service = afk_service_get(dcp->dcpavserv.service);
 	}
-	if (!service)
-		return -ENODEV;
+	if (ret)
+		goto out_unlock;
+	if (!service) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
 
 	timeout_ms = max(afk_service_timeout_ms(service), DCPAV_I2C_TIMEOUT_MS);
 	if (service->ep->wire_v2)
@@ -910,6 +934,8 @@ int dcpavserv_i2c(struct apple_dcp *dcp, bool read, u8 chip, u8 offset,
 			ret = -ENODEV;
 	}
 	afk_service_put(service);
+out_unlock:
+	up_read(&dcp->dcpavserv.i2c_rwsem);
 	return ret;
 }
 

@@ -6,6 +6,7 @@
 
 #include <linux/completion.h>
 #include <linux/mutex.h>
+#include <linux/rwsem.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
@@ -15,9 +16,17 @@ struct apple_dcp;
 
 struct dcpavserv {
 	/* Process context only: serializes retirement and EDID publication.
-	 * Nest below mode_config.mutex and hpd_mutex; never wait for firmware.
+	 * Nest below mode_config.mutex, hpd_mutex and i2c_rwsem; never wait for firmware.
 	 */
 	struct mutex lock;
+	/*
+	 * Serializes userspace DDC I2C transfers (read side) against display
+	 * mode sets (write side) so an unanswered DDC/CI retry in firmware
+	 * cannot overlap or starve set_digital_out_mode.
+	 * Nest below DRM modeset locks and external_lock; above dcpavserv.lock,
+	 * modes_lock, hpd_mutex, iomfb.lock, and mode_state.lock.
+	 */
+	struct rw_semaphore i2c_rwsem;
 	u64 epoch; /* Changes even when the same service slot is reused. */
 	bool enabled;
 	struct completion enable_completion;

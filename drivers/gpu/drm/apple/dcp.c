@@ -11639,6 +11639,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	spin_lock_init(&dcp->afk_tx_lock);
 	dcp->active_color.score = -1;
 	mutex_init(&dcp->dcpavserv.lock);
+	init_rwsem(&dcp->dcpavserv.i2c_rwsem);
 	INIT_WORK(&dcp->dcpavserv.close_wq, dcpavserv_close_work);
 	ret = dcpavserv_edid_retry_init(dcp);
 	if (ret)

@@ -27,6 +27,8 @@
 
 #define DCPAV_I2C_SELECTOR_READ		0x09
 #define DCPAV_I2C_SELECTOR_WRITE	0x0a
+#define DCPAV_I2C_DDC_CI_ADDR		0x37
+#define DCPAV_I2C_EDID_ADDR		0x50
 #define DCPAV_I2C_IPC_MAGIC		0x69706378	/* "xcpi" */
 #define DCPAV_I2C_HEADER		0x80
 /* DDC/CI messages are at most 39 bytes; an EDID block is 128. */
