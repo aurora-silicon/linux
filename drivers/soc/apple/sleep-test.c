@@ -5856,6 +5856,8 @@ static void apple_sleep_test_t6040_require_enclave(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t6040_sleep_soc.require_enclave);
 	KUNIT_EXPECT_TRUE(test, sleep_enclave_missing_for(&t6040_sleep_soc, false));
 	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&t6040_sleep_soc, true));
+	KUNIT_EXPECT_TRUE(test, sleep_enclave_missing_for(&t8142_sleep_soc, false));
+	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&t8142_sleep_soc, true));
 	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&optional_enclave, false));
 	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&optional_enclave, true));
 }
