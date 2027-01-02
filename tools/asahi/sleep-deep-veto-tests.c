@@ -175,8 +175,56 @@ static const struct platform_suspend_ops *suspend_ops __maybe_unused;
 static suspend_state_t entered = PM_SUSPEND_ON;
 static int enter_error, saved_errno = 1;
 
-static int enter_state(suspend_state_t state)
+struct platform_s2idle_ops {
+	int (*suspend_mem)(int (*enter)(void), bool *use_s2idle);
+	int (*enter_mem)(int (*suspend_devices)(void));
+};
+
+static const struct platform_s2idle_ops *s2idle_ops, *managed_owner;
+static DEFINE_MUTEX(system_transition_mutex);
+static int (*managed_select)(void);
+static const char *mem_sleep_states[PM_SUSPEND_MAX];
+static suspend_state_t mem_sleep_current, mem_sleep_default;
+static enum { SYSTEM_SCHEDULING, SYSTEM_RUNNING } system_state;
+#define smp_load_acquire(ptr) (*(ptr))
+/* Single-threaded fixture for managed owner and label publication. */
+#define smp_store_release(ptr, value) (*(ptr) = (value))
+#define TEST_NONE 0
+static int pm_test_level;
+static bool cxl_active;
+
+static bool cxl_mem_active(void) { return cxl_active; }
+
+static bool mutex_trylock(struct mutex *lock)
 {
+	if (lock->held)
+		return false;
+	mutex_guard_take(lock);
+	return true;
+}
+
+static void mutex_unlock(struct mutex *lock) { mutex_guard_release(&lock); }
+
+static unsigned int lock_system_sleep(void)
+{
+	mutex_guard_take(&system_transition_mutex);
+	return 0;
+}
+
+static void unlock_system_sleep(unsigned int flags)
+{
+	assert(!flags);
+	mutex_unlock(&system_transition_mutex);
+}
+
+static unsigned int entries;
+static bool entered_managed;
+
+static int enter_state(suspend_state_t state, bool managed)
+{
+	entries++;
+	entered_managed = managed;
+	assert(system_transition_mutex.held == managed);
 	entered = state;
 	return enter_error;
 }
@@ -189,19 +237,51 @@ static void dpm_save_errno(int error)
 /* The sleep driver. */
 struct apple_sleep_soc {
 	bool apcie_ports_host;
+	bool require_enclave;
 };
 
 struct apple_sleep {
 	const struct apple_sleep_soc *soc;
 	struct device *dev;
 	bool apcie_ports_unowned;
+	bool mbox_lost;
+	bool untested;
 };
 
 static struct apple_sleep *apple_sleep;
 static LIST_HEAD(sleep_deep_vetoes);
 static DEFINE_MUTEX(sleep_deep_veto_lock);
 static bool apcie_ports_host_owned;
+static bool enclave_bound;
 static unsigned int asked;
+static bool panel_dark;
+static const char *unbound_running;
+
+/* The device tree's part is in the driver's KUnit tests. */
+static bool __maybe_unused apple_sleep_panel_not_handed_over(void)
+{
+	return panel_dark;
+}
+
+static __maybe_unused const char *sleep_gate_unbound_running(struct apple_sleep *s)
+{
+	(void)s;
+	return unbound_running;
+}
+
+struct apple_rtkit {
+	bool running;
+};
+
+struct t8103_pmp {
+	struct apple_rtkit *rtk;
+	int error;
+};
+
+static bool apple_rtkit_is_running(struct apple_rtkit *rtk)
+{
+	return rtk->running;
+}
 
 /* A USB4 port. */
 struct apple_cio {
@@ -232,11 +312,101 @@ static void put_device(struct device *dev)
 	tunnel_refs--;
 }
 
-static int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_too)
+static int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_too,
+						bool trylock)
 {
-	assert(dev == &tunnel_host.dev && !in_use_too);
+	assert(dev == &tunnel_host.dev && !in_use_too && !trylock);
 	assert(tunnel_acio && tunnel_acio->lock.held && tunnel_acio->pcie_tunnel_lock.held);
 	return tunnel_removable;
+}
+
+/* The SEP PM shim around sep_pm_register(), sep_pm_unregister() and sep_pm_notify(). */
+#define NOTIFY_DONE 0x0000
+#define NOTIFY_OK 0x0001
+#define PM_HIBERNATION_PREPARE 0x0001
+#define PM_POST_HIBERNATION 0x0002
+#define PM_SUSPEND_PREPARE 0x0003
+#define PM_POST_SUSPEND 0x0004
+#define PM_RESTORE_PREPARE 0x0005
+#define PM_POST_RESTORE 0x0006
+
+struct notifier_block {
+	int (*notifier_call)(struct notifier_block *nb, unsigned long action, void *data);
+};
+
+static void (*sep_pm_event)(bool entering);
+static void (*sep_pm_hib)(int phase);
+static int (*sep_pm_sleep)(void);
+static void (*sep_pm_wake)(void);
+static bool (*sep_pm_told)(void);
+static void (*sep_pm_shutdown)(void);
+static bool (*sep_pm_silent)(void);
+static DEFINE_MUTEX(sep_pm_silent_lock);
+static bool enclave_silent;
+
+/* The driver's answer is in its KUnit tests. An unbind waits for it on the lock. */
+static bool test_sep_silent(void)
+{
+	assert(sep_pm_silent_lock.held);
+	return enclave_silent;
+}
+
+static struct notifier_block sep_pm_nb, sep_reboot_nb;
+static int pm_notifier_err, reboot_notifier_err;
+static bool pm_notifier_registered, reboot_notifier_registered;
+static bool hibernate_restored_cold, sep_diag_sleeping, last_sep_event;
+static int last_hib_phase = -1;
+
+static int register_pm_notifier(struct notifier_block *nb)
+{
+	assert(nb == &sep_pm_nb && !pm_notifier_registered);
+	if (pm_notifier_err)
+		return pm_notifier_err;
+	pm_notifier_registered = true;
+	return 0;
+}
+
+static int unregister_pm_notifier(struct notifier_block *nb)
+{
+	assert(nb == &sep_pm_nb && pm_notifier_registered);
+	pm_notifier_registered = false;
+	return 0;
+}
+
+static int register_reboot_notifier(struct notifier_block *nb)
+{
+	assert(nb == &sep_reboot_nb && !reboot_notifier_registered);
+	if (reboot_notifier_err)
+		return reboot_notifier_err;
+	reboot_notifier_registered = true;
+	return 0;
+}
+
+static int unregister_reboot_notifier(struct notifier_block *nb)
+{
+	assert(nb == &sep_reboot_nb && reboot_notifier_registered);
+	reboot_notifier_registered = false;
+	return 0;
+}
+
+static bool pm_hibernate_restored_cold(void)
+{
+	return hibernate_restored_cold;
+}
+
+static void sep_diag_sleep(bool sleeping)
+{
+	sep_diag_sleeping = sleeping;
+}
+
+static void test_sep_event(bool entering)
+{
+	last_sep_event = entering;
+}
+
+static void test_sep_hib(int phase)
+{
+	last_hib_phase = phase;
 }
 
 /* ACTUAL_FUNCTIONS */
@@ -270,15 +440,113 @@ static void sleep_as_at(suspend_state_t state, suspend_state_t expect, const cha
 	printf("ok - %s\n", why);
 }
 
+static int managed_suspend(int (*enter)(void))
+{
+	assert(system_transition_mutex.held);
+	return enter();
+}
+
+static bool veto_managed;
+
+static int managed_request(int (*enter)(void), bool *use_s2idle)
+{
+	assert(system_transition_mutex.held);
+	if (veto_managed) {
+		*use_s2idle = true;
+		return 0;
+	}
+	return enter();
+}
+
+static int managed_select_test(void) { return 0; }
+
+static void check_managed_suspend(void)
+{
+	static const struct platform_s2idle_ops ops = {
+		.suspend_mem = managed_request,
+		.enter_mem = managed_suspend,
+	};
+
+	/* Only successful registration during boot may choose the default. */
+	mem_sleep_default = PM_SUSPEND_MAX;
+	mem_sleep_current = PM_SUSPEND_TO_IDLE;
+	assert(suspend_set_managed_mem(&ops, managed_select_test) == -EBUSY);
+	assert(mem_sleep_current == PM_SUSPEND_TO_IDLE);
+	s2idle_ops = &ops;
+	assert(!suspend_set_managed_mem(&ops, managed_select_test));
+	assert(mem_sleep_current == PM_SUSPEND_MEM);
+	/* An early veto uses ordinary s2idle outside the managed lock. */
+	veto_managed = true;
+	assert(pm_suspend(mem_sleep_current) == 0);
+	assert(!entered_managed && entered == PM_SUSPEND_TO_IDLE);
+	assert(mem_sleep_current == PM_SUSPEND_MEM);
+	veto_managed = false;
+	/* An error after starting a transition must never retry. */
+	enter_error = -EBUSY;
+	assert(pm_suspend(mem_sleep_current) == -EBUSY);
+	assert(entered_managed && entries == 2);
+	enter_error = 0;
+	managed_owner = NULL;
+	mem_sleep_states[PM_SUSPEND_MEM] = NULL;
+
+	/* Keep mem_sleep_default=s2idle, and leave a late user choice alone. */
+	mem_sleep_default = PM_SUSPEND_TO_IDLE;
+	mem_sleep_current = PM_SUSPEND_TO_IDLE;
+	assert(!suspend_set_managed_mem(&ops, managed_select_test));
+	assert(mem_sleep_current == PM_SUSPEND_TO_IDLE);
+	assert(mem_sleep_states[PM_SUSPEND_MEM] == mem_sleep_labels[PM_SUSPEND_MEM]);
+	managed_owner = NULL;
+	mem_sleep_states[PM_SUSPEND_MEM] = NULL;
+	mem_sleep_default = PM_SUSPEND_MAX;
+	system_state = SYSTEM_RUNNING;
+	assert(!suspend_set_managed_mem(&ops, managed_select_test));
+	assert(mem_sleep_current == PM_SUSPEND_TO_IDLE);
+	managed_owner = NULL;
+	mem_sleep_states[PM_SUSPEND_MEM] = NULL;
+	system_state = SYSTEM_SCHEDULING;
+
+	mem_sleep_current = PM_SUSPEND_MEM;
+	assert(suspend_set_managed_mem(&ops, managed_select_test) == -EBUSY);
+	assert(!managed_owner && !mem_sleep_states[PM_SUSPEND_MEM]);
+
+	/* mem_sleep_default=deep already selected deep before driver probe. */
+	mem_sleep_default = PM_SUSPEND_MEM;
+	assert(!suspend_set_managed_mem(&ops, managed_select_test));
+	assert(managed_owner == &ops && managed_select == managed_select_test);
+	assert(mem_sleep_current == PM_SUSPEND_MEM);
+	assert(mem_sleep_states[PM_SUSPEND_MEM] == mem_sleep_labels[PM_SUSPEND_MEM]);
+	s2idle_ops = NULL;
+	entered = PM_SUSPEND_ON;
+	assert(pm_suspend(PM_SUSPEND_MEM) == -EBUSY);
+	s2idle_ops = &ops;
+	cxl_active = true;
+	assert(pm_suspend(PM_SUSPEND_MEM) == -EBUSY);
+	cxl_active = false;
+	pm_test_level = 1;
+	assert(pm_suspend(PM_SUSPEND_MEM) == -EBUSY);
+	pm_test_level = TEST_NONE;
+	assert(entered == PM_SUSPEND_ON && !system_transition_mutex.held);
+	assert(pm_suspend(PM_SUSPEND_MEM) == 0);
+	assert(entered == PM_SUSPEND_TO_IDLE && !system_transition_mutex.held);
+	s2idle_ops = managed_owner = NULL;
+}
+
 int main(void)
 {
 	static const struct apple_sleep_soc t8132 = { .apcie_ports_host = true };
+	static const struct apple_sleep_soc requires_sep = { .require_enclave = true };
 	static const struct apple_sleep_soc other = { 0 };
 	struct device sleep_dev = { .name = "23d2b0000.sleep" };
 	struct device pmp = { .name = "2a0000000.pmp" };
+	struct apple_rtkit rtk = { .running = true };
+	struct t8103_pmp m1 = { .rtk = &rtk };
+	struct device pmp_dev = { .name = "23bc00000.coprocessor", .drvdata = &m1 };
+	struct device sep = { .name = "242400000.sep" };
 	struct device port = { .name = "501ac0000.cio" };
 	struct apple_cio acio = { .current_cable_info = 0x1 };
 	struct apple_sleep s = { .soc = &other, .dev = &sleep_dev };
+
+	check_managed_suspend();
 
 	/* A platform without the callback: deep stays deep. */
 	suspend_ops = &other_ops;
@@ -307,6 +575,35 @@ int main(void)
 	assert(list_empty(&sleep_deep_vetoes));
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "veto gone: deep again");
 
+	assert(devm_apple_sleep_deep_veto(&pmp_dev, t8103_pmp_deep_vetoed) == 0);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "healthy T8103 PMP: deep");
+	rtk.running = false;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "T8103 PMP stopped: s2idle");
+	rtk.running = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "T8103 PMP running again: deep");
+	m1.error = -ETIMEDOUT;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "T8103 PMP wake failed: s2idle");
+	assert(strstr(logged, "deep sleep vetoed by 23bc00000.coprocessor"));
+	unbind(&pmp_dev);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "T8103 PMP veto removed: deep");
+
+	/* Cold hibernate restore without a usable S2R mailbox: fall back to s2idle. */
+	s.mbox_lost = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "lost S2R mailbox: s2idle");
+	assert(strstr(logged, "deep sleep vetoed: no S2R mailbox of this boot"));
+	s.mbox_lost = false;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "S2R mailbox restored: deep");
+
+	/* A laptop whose display was not handed over at boot, then one handed over late. */
+	panel_dark = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "panel not handed over: s2idle");
+	assert(strstr(logged, "deep sleep vetoed: the internal panel was not handed over"));
+	s.untested = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "the same on an untested node's opt-in: deep");
+	s.untested = false;
+	panel_dark = false;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "panel handed over: deep");
+
 	/* T8132 with no host that sets its PCIe ports up again after a deep sleep. */
 	s.soc = &t8132;
 	s.apcie_ports_unowned = true;
@@ -314,6 +611,73 @@ int main(void)
 	apple_sleep_apcie_ports_owned(true);
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "host owns the ports: deep");
 	s.soc = &other;
+
+	/* T6040/T6000/T8103 require apple_sep: use s2idle while PM is unregistered. */
+	s.soc = &requires_sep;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "unbound enclave: s2idle");
+	assert(strstr(logged, "deep sleep vetoed: apple_sep PM is not registered"));
+
+	pm_notifier_err = -ENOMEM;
+	assert(sep_pm_register(NULL, test_sep_event, test_sep_hib, NULL, NULL, NULL, NULL) ==
+	       -ENOMEM);
+	assert(!pm_notifier_registered && !reboot_notifier_registered && !sep_pm_event);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "pm notifier register fail: s2idle");
+	pm_notifier_err = 0;
+
+	reboot_notifier_err = -ENOMEM;
+	assert(sep_pm_register(NULL, test_sep_event, test_sep_hib, NULL, NULL, NULL, NULL) ==
+	       -ENOMEM);
+	assert(!pm_notifier_registered && !reboot_notifier_registered && !sep_pm_event);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "reboot notifier register fail: s2idle");
+	reboot_notifier_err = 0;
+
+	assert(sep_pm_register(NULL, test_sep_event, test_sep_hib, NULL, NULL, NULL, NULL) == 0);
+	assert(pm_notifier_registered && reboot_notifier_registered);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "registered enclave: deep");
+
+	hibernate_restored_cold = false;
+	last_hib_phase = -1;
+	assert(sep_pm_notify(&sep_pm_nb, PM_POST_HIBERNATION, NULL) == NOTIFY_OK);
+	assert(last_hib_phase == 1 && !last_sep_event && !sep_diag_sleeping);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "in-place hibernate resume keeps enclave: deep");
+
+	hibernate_restored_cold = true;
+	last_hib_phase = -1;
+	assert(sep_pm_notify(&sep_pm_nb, PM_POST_HIBERNATION, NULL) == NOTIFY_OK);
+	assert(last_hib_phase == 2 && !last_sep_event && !sep_diag_sleeping);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "cold hibernate restore vetoes: s2idle");
+	hibernate_restored_cold = false;
+
+	sep_pm_unregister();
+	assert(!pm_notifier_registered && !reboot_notifier_registered && !sep_pm_event);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "unregistered after cold restore: s2idle");
+
+	assert(sep_pm_register(NULL, test_sep_event, test_sep_hib, NULL, NULL, NULL, NULL) == 0);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "rebound enclave: deep");
+	sep_pm_unregister();
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "enclave unregistered again: s2idle");
+	s.soc = &other;
+
+	/* An enclave that stopped answering would panic at the sleep request. */
+	assert(sep_pm_veto_register(&sep, test_sep_silent) == 0);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "enclave answers: deep");
+	enclave_silent = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "silent enclave: s2idle");
+	assert(strstr(logged, "deep sleep vetoed by 242400000.sep"));
+	enclave_silent = false;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "enclave answers again: deep");
+	enclave_silent = true;
+	sep_pm_veto_unregister();
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "driver leaving, enclave not asked: deep");
+	unbind(&sep);
+	assert(list_empty(&sleep_deep_vetoes) && !sep_pm_silent_lock.held);
+
+	/* An unbound running must_stop coprocessor vetoes deep sleep up front. */
+	unbound_running = "dcp";
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "unbound running coproc: s2idle");
+	assert(strstr(logged, "deep sleep vetoed: dcp runs unbound"));
+	unbound_running = NULL;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "unbound coproc stopped: deep");
 
 	/* A USB4 port asks its PCIe tunnel each time. */
 	port.drvdata = &acio;

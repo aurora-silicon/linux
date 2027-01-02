@@ -387,12 +387,12 @@ impl Shared {
     /// With the sleeping flag set, joins whatever may be reading firmware state. The growth work
     /// isn't joined: it may be waiting on the closed gate, and can't publish while it is closed.
     fn join_event_workers(self: &Arc<Self>) {
+        self.flush_rt_events();
         self.cancel_rescan();
         self.cancel_timer(&self.poll);
         self.cancel_timer(&self.idle);
         self.cancel_timer(&self.housekeeping_timer);
-        // SAFETY: An initialized, pinned work field of this Shared.
-        unsafe { bindings::flush_work(Work::raw_get(&self.work)) };
+        self.flush_event_workers();
     }
 
     /// Waits for what's been published to retire. The event worker keeps running meanwhile, and
@@ -601,8 +601,7 @@ impl Shared {
                 // domain only has to be off for the sleep.
                 self.sleeping.store(false, Ordering::Release);
                 self.queue_events();
-                // SAFETY: An initialized, pinned work field of this Shared.
-                unsafe { bindings::flush_work(Work::raw_get(&self.work)) };
+                self.flush_event_workers();
                 self.sleeping.store(true, Ordering::Release);
                 self.join_event_workers();
                 self.pmp_request(false);
@@ -792,6 +791,7 @@ impl Firmware {
         // VAs would be written into table[qid]+8 by QueueConfig (command 0xf).
         // Vacate slots and free QIDs so post-restore clients allocate them fresh.
         self.queues.retire_for_cold_boot();
+        shared.clear_all_render_missed_events();
         // Dropping the retired pairs only returns their rings to the stock, where
         // written rings stay mapped in the kernel-lower window. Release that
         // storage locally (no firmware teardown command) so a new Queue::render

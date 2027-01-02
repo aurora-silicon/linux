@@ -11,20 +11,8 @@
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
 #include "centauri.h"
-
-struct cen_buffer {
-	struct list_head list;
-	struct device *dev;
-	void *cpu;
-	dma_addr_t dma;
-	size_t size;
-};
-
-struct cen_context {
-	struct cen_buffer *buffer, *messages;
-	u32 index[4], mtr, mcr;
-	u16 tr_count, cr_count, message_head;
-};
+#include "centauri_ftab.h"
+#include "centauri_ipc.h"
 
 struct centauri_ipc {
 	struct list_head buffers;
@@ -73,33 +61,6 @@ static struct cen_buffer *buffer_alloc(struct centauri *c, unsigned int function
 	return buffer;
 }
 
-static int ftab_entry(const void *image, size_t size, const char tag[4],
-		     u32 *offset, u32 *length, bool sparse)
-{
-	u32 count, i, off, len;
-	const u8 *table = image;
-
-	if (size < 0x30 || memcmp(table + 0x24, "ftab", 4))
-		return -EINVAL;
-	count = get_unaligned_le32(table + 0x28);
-	if (!count || count > 256 || 0x30 + count * 16 > size)
-		return -EINVAL;
-	for (i = 0; i < count; i++) {
-		const u8 *entry = table + 0x30 + 16 * i;
-
-		if (memcmp(entry, tag, 4))
-			continue;
-		off = get_unaligned_le32(entry + 4);
-		len = get_unaligned_le32(entry + 8);
-		if (off < 0x30 + count * 16 || !len || (u64)off + len > (sparse ? SZ_64M : size))
-			return -EINVAL;
-		*offset = off;
-		*length = len;
-		return 0;
-	}
-	return -ENOENT;
-}
-
 /* The native secondary FTAB reserves a bounded "cras" region. Capture it
  * after a firmware abort; these private diagnostics may contain device data.
  */
@@ -117,7 +78,7 @@ static ssize_t firmware_crash_read(struct file *file, char __user *buffer,
 		goto unlock;
 	}
 	secondary = c->ipc->secondary;
-	ret = ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false);
+	ret = centauri_ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false);
 	if (ret)
 		goto unlock;
 	dma_rmb();
@@ -152,8 +113,8 @@ static bool centauri_keep(void **saved, u32 *saved_len, const void *src, u32 len
 /*
  * A restart frees the secondary memory and the Alpha DRAM log, and with them
  * the crash region and the log of the firmware that stopped. Keep copies,
- * read through "firmware_crash_saved" and "firmware_log_saved". Called with
- * boot_lock held, before the restart frees anything.
+ * read through "firmware_crash_saved" and "firmware_log_saved" in debugfs.
+ * Called with boot_lock held, before the restart frees anything.
  */
 void centauri_save_crash(struct centauri *c)
 {
@@ -161,11 +122,12 @@ void centauri_save_crash(struct centauri *c)
 	u32 offset, length;
 
 	lockdep_assert_held(&c->boot_lock);
-	if (!c->ipc)
+	/* Nothing can read the copies without debugfs. */
+	if (!IS_ENABLED(CONFIG_DEBUG_FS) || !c->ipc)
 		return;
 	secondary = c->ipc->secondary;
 	if (secondary &&
-	    !ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false) &&
+	    !centauri_ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false) &&
 	    centauri_keep(&c->crash_saved, &c->crash_saved_len, secondary->cpu + offset, length))
 		dev_info(&c->pdev->dev, "recovery: kept the firmware crash region (%u bytes%s)\n",
 			 length, memchr_inv(c->crash_saved, 0, length) ? "" : ", all zero");
@@ -227,7 +189,7 @@ static int secondary_init(struct centauri *c)
 	const u8 *seed;
 	int ret;
 
-	ret = ftab_entry(c->firmware, c->firmware_size, "2ftb", &offset, &length, false);
+	ret = centauri_ftab_entry(c->firmware, c->firmware_size, "2ftb", &offset, &length, false);
 	if (ret)
 		return ret;
 	seed = c->firmware + offset;
@@ -275,38 +237,11 @@ static int secondary_init(struct centauri *c)
 static int context_init(struct centauri *c, unsigned int function, struct cen_context *ctx,
 			u16 tr, u16 cr, dma_addr_t scratch, size_t scratch_size)
 {
-	u8 *header;
-	dma_addr_t dma;
-	int i;
-
 	ctx->buffer = buffer_alloc(c, function, SZ_32K);
 	ctx->messages = buffer_alloc(c, function, SZ_16K);
 	if (!ctx->buffer || !ctx->messages)
 		return -ENOMEM;
-	ctx->tr_count = tr;
-	ctx->cr_count = cr;
-	ctx->index[0] = 0x78;
-	ctx->index[1] = ctx->index[0] + cr * 2;
-	ctx->index[2] = ctx->index[1] + tr * 2;
-	ctx->index[3] = ctx->index[2] + cr * 2;
-	ctx->mtr = ALIGN(ctx->index[3] + tr * 2, tr == 192 ? 16 : 2);
-	ctx->mcr = ALIGN(ctx->mtr + 256, 4);
-	header = ctx->buffer->cpu;
-	dma = ctx->buffer->dma;
-	put_unaligned_le16(768, header);
-	put_unaligned_le16(0x68, header + 2);
-	put_unaligned_le64(dma + 0x68, header + 8);
-	for (i = 0; i < 4; i++)
-		put_unaligned_le64(dma + ctx->index[i], header + 0x10 + 8 * i);
-	put_unaligned_le16(cr, header + 0x30);
-	put_unaligned_le16(tr, header + 0x32);
-	put_unaligned_le64(dma + ctx->mcr, header + 0x34);
-	put_unaligned_le64(dma + ctx->mtr, header + 0x3c);
-	put_unaligned_le16(16, header + 0x44);
-	put_unaligned_le16(16, header + 0x46);
-	put_unaligned_le64(scratch ?: dma + ALIGN(ctx->mcr + 256, 8), header + 0x58);
-	put_unaligned_le64(scratch_size, header + 0x60);
-	dma_wmb();
+	cen_context_format(ctx, tr, cr, scratch, scratch_size);
 	return 0;
 }
 
@@ -327,46 +262,13 @@ static int handshake(void __iomem *bar, struct cen_context *ctx,
 	return readl_poll_timeout(bar + status, value, value == 2, 100, 2000000);
 }
 
-static int message(struct cen_context *ctx, void __iomem *doorbell,
-		   const void *payload, size_t length)
-{
-	u16 head = ctx->message_head;
-	u8 *descriptor;
-	__le16 tail;
-	int ret;
-
-	if (head >= 15 || !length || length > 512)
-		return -ENOSPC;
-	memcpy(ctx->messages->cpu + 512 * (head + 1), payload, length);
-	descriptor = ctx->buffer->cpu + ctx->mtr + head * 16;
-	put_unaligned_le32(1 | (length << 8), descriptor);
-	put_unaligned_le64(ctx->messages->dma + 512 * (head + 1), descriptor + 4);
-	put_unaligned_le32(head + 1, descriptor + 12);
-	dma_wmb();
-	writel(head + 1, doorbell);
-	ret = read_poll_timeout(READ_ONCE, tail, le16_to_cpu(tail) == head + 1,
-		100, 1200000, false, *(__le16 *)(ctx->buffer->cpu + ctx->index[1]));
-	dma_rmb();
-	ctx->message_head++;
-	return ret;
-}
-
 static int open_transfer(struct centauri *c, u16 id, struct cen_buffer *buffer,
 			 u16 footer)
 {
-	u8 msg[0x34] = { 1 };
-	u32 words = footer >> 2, shift = min_t(u32, __ffs(words), 4);
+	u8 msg[0x34];
 
-	msg[2] = words >> shift;
-	msg[3] = shift << 4;
-	put_unaligned_le16(id, msg + 4);
-	put_unaligned_le64(buffer->dma, msg + 8);
-	put_unaligned_le64(~0ULL, msg + 0x10);
-	put_unaligned_le16(16, msg + 0x18);
-	put_unaligned_le16(0xffff, msg + 0x1a);
-	put_unaligned_le16(id, msg + 0x1c);
-	put_unaligned_le16(0x40, msg + 0x1e);
-	return message(&c->ipc->control, c->bar + 0x9000, msg, sizeof(msg));
+	cen_ipc_open_transfer_msg(msg, id, buffer->dma, footer);
+	return cen_ipc_message(&c->ipc->control, c->bar + 0x9000, msg, sizeof(msg));
 }
 
 static int cchi_init(struct centauri *c)
@@ -381,7 +283,7 @@ static int cchi_init(struct centauri *c)
 	ipc->debug_rx = buffer_alloc(c, 0, SZ_16K);
 	if (!ipc->cchi_rx || !ipc->cchi_tx || !ipc->debug_rx)
 		return -ENOMEM;
-	ret = message(&ipc->control, c->bar + 0x9000, config, sizeof(config));
+	ret = cen_ipc_message(&ipc->control, c->bar + 0x9000, config, sizeof(config));
 	if (ret)
 		return ret;
 	ret = open_transfer(c, 4, ipc->cchi_rx, 1024);
@@ -428,7 +330,7 @@ static int memswap_handoff(struct centauri *c, unsigned int function, const char
 	u32 offset, size;
 	int ret;
 
-	ret = ftab_entry(secondary->cpu, secondary->size, tag, &offset, &size, false);
+	ret = centauri_ftab_entry(secondary->cpu, secondary->size, tag, &offset, &size, false);
 	if (ret)
 		return ret;
 	working = buffer_alloc(c, function, size);
@@ -643,7 +545,7 @@ int centauri_start_ipc(struct centauri *c)
 		ret = ret ?: -EIO;
 		goto failed;
 	}
-	ipc->window = buffer_alloc(c, 1, SZ_16M);
+	ipc->window = buffer_alloc(c, 1, CEN_ALPHA_WINDOW_SIZE);
 	if (!ipc->window) {
 		ret = -ENOMEM;
 		goto failed;
@@ -655,12 +557,12 @@ int centauri_start_ipc(struct centauri *c)
 		goto failed;
 	writel(lower_32_bits(ipc->window->dma), ipc->bar[1] + 0x18);
 	writel(upper_32_bits(ipc->window->dma), ipc->bar[1] + 0x1c);
-	writel(SZ_16M, ipc->bar[1] + 0x20);
+	writel(CEN_ALPHA_WINDOW_SIZE, ipc->bar[1] + 0x20);
 	ret = handshake(ipc->bar[1], &ipc->alpha, 0xc, 0x10, 0x1028);
 	if (ret)
 		goto failed;
 	dev_info(&c->pdev->dev, "Alpha Wi-Fi firmware running; IPC handshake complete\n");
-	return centauri_wifi_register(c);
+	return centauri_wifi_register(c, c->board ? c->board->proto : NULL);
 failed:
 	dev_err(&c->pdev->dev, "IPC bootstrap failed: %d (Control stage=%#x)\n",
 		ret, readl(c->bar + 0x8000));
@@ -668,17 +570,20 @@ failed:
 	return ret;
 }
 
-/*
- * Whether Beta's (Bluetooth's) firmware runs with its IPC still unowned: the state
- * btcentauri needs to take function 2. Called with the boot lock held.
- */
+/* Whether Beta's (Bluetooth's) firmware runs. Called with the boot lock held. */
 bool centauri_beta_running(struct centauri *c)
 {
 	struct centauri_ipc *ipc = c->ipc;
 
 	if (!ipc || !ipc->enabled[2] || !ipc->bar[2])
 		return false;
-	return readl(ipc->bar[2] + 0x18) == 2 && !readl(ipc->bar[2]);
+	return readl(ipc->bar[2] + 0x18) == 2;
+}
+
+/* The same with its IPC still unowned: the state btcentauri needs to take function 2. */
+bool centauri_beta_unowned(struct centauri *c)
+{
+	return centauri_beta_running(c) && !readl(c->ipc->bar[2]);
 }
 
 /*
@@ -826,6 +731,46 @@ int centauri_alpha_set_irq_wake(struct centauri *c, bool enable)
 	return 0;
 }
 
+static u32 control_sleep_status(struct centauri *c)
+{
+	return le32_to_cpu(READ_ONCE(*(__le32 *)(c->ipc->control.buffer->cpu + 0x70)));
+}
+
+bool centauri_control_running(struct centauri *c)
+{
+	return c->ipc && c->ipc->control.buffer && c->bar &&
+	       readl(c->bar + 0x8000) == 2 && readl(c->bar + 0x8050) == 2;
+}
+
+int centauri_control_sleep(struct centauri *c, bool asleep)
+{
+	u32 status;
+	int ret;
+
+	if (!centauri_control_running(c))
+		return -EIO;
+	dma_wmb();
+	writel(asleep ? 3 : 0, c->bar + 0x9078);
+	ret = read_poll_timeout(control_sleep_status, status,
+				(asleep ? status == 3 : status <= 1) ||
+				readl(c->bar + 0x8000) != 2,
+				100, 2000000, false, c);
+	dma_rmb();
+	if (readl(c->bar + 0x8000) != 2)
+		ret = -EIO;
+	if (ret)
+		dev_err(&c->pdev->dev,
+			"Control ACIPC host %s failed: ret=%d status=%u exec=%u ipc=%u\n",
+			asleep ? "sleep" : "wake", ret, status,
+			readl(c->bar + 0x8000), readl(c->bar + 0x8050));
+	else
+		dev_dbg(&c->pdev->dev,
+			"Control ACIPC host %s: status=%u exec=%u ipc=%u\n",
+			asleep ? "sleep" : "wake", status,
+			readl(c->bar + 0x8000), readl(c->bar + 0x8050));
+	return ret;
+}
+
 int centauri_alpha_resources(struct centauri *c, struct cen_alpha_resources *resources)
 {
 	struct centauri_ipc *ipc = c->ipc;
@@ -863,3 +808,103 @@ int centauri_alpha_log_buffer(struct centauri *c, void **cpu, dma_addr_t *dma, s
 	*size = ipc->alpha_log->size;
 	return 0;
 }
+
+#if IS_ENABLED(CONFIG_APPLE_CENTAURI_KUNIT_TEST)
+#include "centauri_ipc_test.h"
+
+static void centauri_control_running_test(struct kunit *test)
+{
+	struct centauri *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	struct centauri_ipc *ipc = kunit_kzalloc(test, sizeof(*ipc), GFP_KERNEL);
+	struct cen_buffer *buf = kunit_kzalloc(test, sizeof(*buf), GFP_KERNEL);
+	void *bar = kunit_kzalloc(test, 0x8054, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	KUNIT_ASSERT_NOT_NULL(test, ipc);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, bar);
+
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+
+	c->ipc = ipc;
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+
+	ipc->control.buffer = buf;
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+
+	c->bar = (void __iomem *)bar;
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+
+	writel(2, c->bar + 0x8000);
+	writel(2, c->bar + 0x8050);
+	KUNIT_EXPECT_TRUE(test, centauri_control_running(c));
+
+	/* Firmware halted with IPC kept (e.g. after 3 restarts or stuck DMA). */
+	writel(3, c->bar + 0x8000);
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+	KUNIT_EXPECT_EQ(test, centauri_control_sleep(c, true), -EIO);
+
+	/* IPC stage not ready while exec stage is 2. */
+	writel(2, c->bar + 0x8000);
+	writel(0, c->bar + 0x8050);
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+}
+
+/* For the tests of centauri_pci.c, which don't see the structure: an IPC with Beta at @beta_bar. */
+struct centauri_ipc *centauri_test_ipc(struct kunit *test, void __iomem *beta_bar)
+{
+	struct centauri_ipc *ipc = kunit_kzalloc(test, sizeof(*ipc), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ipc);
+	ipc->enabled[2] = true;
+	ipc->bar[2] = beta_bar;
+	return ipc;
+}
+
+static void centauri_beta_running_test(struct kunit *test)
+{
+	struct centauri *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	void *regs = kunit_kzalloc(test, 0x1c, GFP_KERNEL);
+	void __iomem *bar = (__force void __iomem *)regs;
+
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_EXPECT_FALSE(test, centauri_beta_running(c));
+	KUNIT_EXPECT_FALSE(test, centauri_beta_unowned(c));
+
+	/* The IPC start has enabled the function, its firmware isn't up yet. */
+	c->ipc = centauri_test_ipc(test, bar);
+	KUNIT_EXPECT_FALSE(test, centauri_beta_running(c));
+	KUNIT_EXPECT_FALSE(test, centauri_beta_unowned(c));
+
+	writel(2, bar + 0x18);
+	KUNIT_EXPECT_TRUE(test, centauri_beta_running(c));
+	KUNIT_EXPECT_TRUE(test, centauri_beta_unowned(c));
+
+	/* btcentauri has taken the IPC: the firmware runs on. */
+	writel(2, bar);
+	KUNIT_EXPECT_TRUE(test, centauri_beta_running(c));
+	KUNIT_EXPECT_FALSE(test, centauri_beta_unowned(c));
+
+	/* It has stopped, and its IPC is still taken. */
+	writel(3, bar + 0x18);
+	KUNIT_EXPECT_FALSE(test, centauri_beta_running(c));
+	KUNIT_EXPECT_FALSE(test, centauri_beta_unowned(c));
+}
+
+static struct kunit_case centauri_ipc_cases[] = {
+	KUNIT_CASE(centauri_control_running_test),
+	KUNIT_CASE(centauri_beta_running_test),
+	KUNIT_CASE(centauri_ipc_context_format_test),
+	KUNIT_CASE(centauri_ipc_open_transfer_msg_test),
+	KUNIT_CASE(centauri_ipc_message_bounds_test),
+	{}
+};
+
+static struct kunit_suite centauri_ipc_suite = {
+	.name = "apple-centauri-ipc",
+	.test_cases = centauri_ipc_cases,
+};
+
+kunit_test_suite(centauri_ipc_suite);
+#endif

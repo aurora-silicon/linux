@@ -27,6 +27,7 @@
 #include <linux/uuid.h>
 #include <linux/workqueue.h>
 
+#include <net/busy_poll.h>
 #include <net/gro.h>
 #include <net/ip6_checksum.h>
 #include <net/page_pool/helpers.h>
@@ -580,7 +581,7 @@ static unsigned int tbnet_available_buffers(const struct tbnet_ring *ring)
 static int tbnet_alloc_rx_buffers(struct tbnet *net, unsigned int nbuffers)
 {
 	struct tbnet_ring *ring = &net->rx_ring;
-	int ret;
+	int ret = 0;
 
 	while (nbuffers--) {
 		unsigned int index = ring->prod & (TBNET_RING_SIZE - 1);
@@ -596,8 +597,10 @@ static int tbnet_alloc_rx_buffers(struct tbnet *net, unsigned int nbuffers)
 		 * the DMA mapping alive across recycles.
 		 */
 		page = page_pool_dev_alloc_pages(ring->pool);
-		if (!page)
-			return -ENOMEM;
+		if (!page) {
+			ret = -ENOMEM;
+			break;
+		}
 
 		tf->page = page;
 		tf->frame.buffer_phy = page_pool_get_dma_addr(page);
@@ -607,17 +610,19 @@ static int tbnet_alloc_rx_buffers(struct tbnet *net, unsigned int nbuffers)
 					   tf->frame.buffer_phy,
 					   DMA_FROM_DEVICE);
 
-		ret = tb_ring_rx(ring->ring, &tf->frame);
+		ret = tb_ring_rx_more(ring->ring, &tf->frame);
 		if (ret) {
 			page_pool_put_full_page(ring->pool, tf->page, false);
 			tf->page = NULL;
-			return ret;
+			break;
 		}
 
 		ring->prod++;
 	}
 
-	return 0;
+	/* Also after a failure: the frames queued before it are usable. */
+	tb_ring_notify(ring->ring);
+	return ret;
 }
 
 static struct tbnet_frame *tbnet_get_tx_buffer(struct tbnet *net)
@@ -1035,6 +1040,7 @@ static void tbnet_rx_deliver(struct tbnet *net, struct sk_buff *skb)
 			INIT_LIST_HEAD(&net->napi.gro.rx_list);
 			net->napi.gro.rx_count = 0;
 		}
+		skb_mark_napi_id(skb, &net->napi);
 		netif_receive_skb(skb);
 		return;
 	}
@@ -1510,7 +1516,8 @@ static netdev_tx_t tbnet_start_xmit(struct sk_buff *skb,
 		goto err_drop;
 
 	for (i = 0; i < frame_index + 1; i++)
-		tb_ring_tx(net->tx_ring.ring, &frames[i]->frame);
+		tb_ring_tx_more(net->tx_ring.ring, &frames[i]->frame);
+	tb_ring_notify(net->tx_ring.ring);
 
 	if (net->svc->prtcstns & TBNET_MATCH_FRAGS_ID)
 		atomic_inc(&net->frame_id);

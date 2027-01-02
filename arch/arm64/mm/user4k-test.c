@@ -13,6 +13,7 @@
 #include <linux/anon_inodes.h>
 #include <linux/coredump.h>
 #include <linux/cgroup.h>
+#include <linux/debug_locks.h>
 #include <linux/delay.h>
 #include <linux/binfmts.h>
 #include <linux/hugetlb.h>
@@ -45,8 +46,10 @@
 #include <vdso/datapage.h>
 #include <linux/umh.h>
 #include <linux/userfaultfd_k.h>
+#include <linux/vmalloc.h>
 #include <linux/uio.h>
 #include <linux/syscalls.h>
+#include <linux/timer.h>
 
 #include <asm/cpufeature.h>
 #include <asm/daifflags.h>
@@ -64,9 +67,12 @@
 
 #include "../../../drivers/iommu/iommufd/iommufd_private.h"
 #include "../../../drivers/iommu/iommufd/io_pagetable.h"
+#include "../../../fs/fuse/dev.h"
+#include "../../../fs/fuse/fuse_dev_i.h"
 #include "../../../mm/internal.h"
 #include "../../../mm/vma.h"
 #include "../../../mm/swap.h"
+#include "../../../mm/user-subpage-pagecache.h"
 #ifdef CONFIG_FUTEX
 #include "../../../kernel/futex/futex.h"
 #endif
@@ -1671,6 +1677,25 @@ static void user4k_vma_mm_free(void *arg)
 }
 
 /* These private mms have no concurrent VMA writers after dropping the lock. */
+/*
+ * As dup_mm(): copy the VM counters under the lock of @oldmm, which dup_mmap()
+ * expects held for writing and drops.
+ */
+static int test_dup_mmap(struct mm_struct *mm, struct mm_struct *oldmm)
+{
+	int ret;
+
+	uprobe_start_dup_mmap();
+	mmap_write_lock(oldmm);
+	mm->total_vm = oldmm->total_vm;
+	mm->data_vm = oldmm->data_vm;
+	mm->exec_vm = oldmm->exec_vm;
+	mm->stack_vm = oldmm->stack_vm;
+	ret = dup_mmap(mm, oldmm);
+	uprobe_end_dup_mmap();
+	return ret;
+}
+
 static struct vm_area_struct *test_vma_lookup(struct mm_struct *mm, unsigned long addr)
 {
 	struct vm_area_struct *vma;
@@ -1891,6 +1916,7 @@ static void user4k_vma_copy_shrink_test(struct kunit *test)
 		pgoff_t anon_pgoff = __linear_anon_page_index(source,
 					start + (i == 2 ? 0 : (i + 1) * SZ_4K));
 
+		vma_start_write(source);
 		dest = copy_vma(&source, addr, SZ_4K, pos, anon_pgoff, &need_locks, false);
 		mmap_write_unlock(mm);
 		KUNIT_ASSERT_NOT_NULL(test, dest);
@@ -2289,6 +2315,76 @@ static void user4k_nonlinear_rmap_reuse_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mm_subpage_mapcount(c->slots[2]), 1);
 }
 
+static void user4k_nonlinear_referenced_single_vma_test(struct kunit *test)
+{
+	struct anon_slot_fixture *a = anon_slot_fixture_create(test);
+	struct anon_slot_fixture *b;
+	static const unsigned int phys_order[4] = { 0, 3, 1, 2 };
+	struct mm_subpage *slot;
+	struct folio *folio = NULL;
+	vma_flags_t flags;
+	unsigned int i;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, a);
+	b = anon_slot_fixture_create_from(test, a);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	for (i = 0; i < 4; i++) {
+		slot = mm_subpage_alloc_at(a->pool, phys_order[i] * SZ_4K);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, slot);
+		if (!folio)
+			folio = mm_subpage_folio(slot);
+		KUNIT_EXPECT_PTR_EQ(test, mm_subpage_folio(slot), folio);
+		KUNIT_ASSERT_EQ(test, anon_slot_fixture_map(a, i, slot), 0);
+	}
+	KUNIT_EXPECT_EQ(test, folio_mapcount(folio), 4);
+
+	/*
+	 * Multiple non-linear subpage slots mapped by the same VMA must count
+	 * as one referencing VMA so reclaim does not immediately activate
+	 * private COW-pooled folios on their first scan.
+	 */
+	folio_lock(folio);
+	ret = folio_referenced(folio, 1, NULL, &flags);
+	folio_unlock(folio);
+	KUNIT_EXPECT_EQ(test, ret, 1);
+
+	/* All four slots must still have their PTE young bits cleared. */
+	for (i = 0; i < 4; i++) {
+		spinlock_t *ptl;
+		pte_t *pte = test_mm_lookup(a->mm, TEST_VA + i * SZ_4K, &ptl);
+		bool young;
+
+		KUNIT_ASSERT_NOT_NULL(test, pte);
+		young = pte_young(ptep_get(pte));
+		pte_unmap_unlock(pte, ptl);
+		KUNIT_EXPECT_FALSE(test, young);
+	}
+
+	folio_lock(folio);
+	ret = folio_referenced(folio, 1, NULL, &flags);
+	folio_unlock(folio);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+
+	/* A second distinct VMA referencing the folio must still count >= 2. */
+	for (i = 0; i < 2; i++) {
+		unsigned long addr = TEST_VA + i * SZ_4K;
+		spinlock_t *ptl;
+		pte_t *pte = test_mm_lookup(a->mm, addr, &ptl);
+
+		KUNIT_ASSERT_NOT_NULL(test, pte);
+		set_pte_at(a->mm, addr, pte, pte_mkyoung(ptep_get(pte)));
+		pte_unmap_unlock(pte, ptl);
+	}
+	mm_subpage_get(a->slots[0]);
+	KUNIT_ASSERT_EQ(test, anon_slot_fixture_map(b, 0, a->slots[0]), 0);
+
+	folio_lock(folio);
+	ret = folio_referenced(folio, 1, NULL, &flags);
+	folio_unlock(folio);
+	KUNIT_EXPECT_EQ(test, ret, 2);
+}
+
 static void user4k_dup_mmap_test(struct kunit *test)
 {
 	struct anon_slot_fixture *parent = anon_slot_fixture_create(test);
@@ -2332,9 +2428,7 @@ static void user4k_dup_mmap_test(struct kunit *test)
 	mmap_write_unlock(parent->mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_ASSERT_EQ(test, parent->mm->map_count, 5);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, parent->mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, parent->mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, child->map_count, 5);
 	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(child, MM_ANONPAGES), 4UL);
@@ -4971,9 +5065,7 @@ static void user4k_mremap_cow_test(struct kunit *test)
 	kthread_unuse_mm(parent);
 	KUNIT_ASSERT_EQ(test, mapped, old);
 	KUNIT_ASSERT_EQ(test, access_remote_vm(parent, old + SZ_4K, &value, 1, FOLL_WRITE), 1);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, parent);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, parent);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	kthread_use_mm(child);
 	/* Move only the middle quarter, leaving both neighbors mapped. */
@@ -5097,9 +5189,7 @@ static void user4k_cold_batch_test(struct kunit *test)
 	kthread_unuse_mm(mm);
 	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_TRUE(test, pte_young(test_fault_entry(test, mm, start + 3 * SZ_4K)));
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	kthread_use_mm(mm);
 	ret = do_madvise(mm, start, PAGE_SIZE, MADV_COLD);
@@ -5805,6 +5895,68 @@ static void user4k_insert_range_test(struct kunit *test)
 	}
 }
 
+KUNIT_DEFINE_ACTION_WRAPPER(user4k_vfree, vfree, const void *);
+
+/*
+ * vmalloc memory mapped the way videobuf2 does it for webcams: every user page
+ * has to be there, also when start and length are only 4K aligned.
+ */
+static void user4k_remap_vmalloc_test(struct kunit *test)
+{
+	unsigned int native;
+
+	for (native = 0; native < 2; native++) {
+		struct mm_struct *mm = native ? mm_alloc() : test_vma_mm(test);
+		void *data = vmalloc_user(2 * PAGE_SIZE);
+		unsigned long size, start, length, i;
+		struct vm_area_struct *vma;
+		int ret, too_long, offset;
+
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, user4k_vfree, data), 0);
+		KUNIT_ASSERT_NOT_NULL(test, mm);
+		if (native)
+			KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, user4k_vma_mm_free, mm), 0);
+		size = mm_page_size(mm);
+		start = pmd_size_mm(mm) - size;
+		length = 2 * PAGE_SIZE - (native ? 0 : size);
+		vma = test_vma_add(mm, start, length, (struct vm_page_offset) {},
+				   VM_READ | VM_MAYREAD | VM_SHARED);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, vma);
+		vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+		mmap_write_lock(mm);
+		ret = remap_vmalloc_range(vma, data, 0);
+		mmap_write_unlock(mm);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		for (i = 0; i < length; i += size)
+			KUNIT_EXPECT_EQ(test, pte_phys_mm(mm, test_fault_entry(test, mm, start + i)),
+					page_to_phys(vmalloc_to_page(data + i)) + offset_in_page(i));
+		KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_FILEPAGES), length / size);
+
+		/* One user page too many, and an offset @pgoff cannot express. */
+		start += 4 * PAGE_SIZE;
+		vma = test_vma_add(mm, start, 2 * PAGE_SIZE + size, (struct vm_page_offset) {},
+				   VM_READ | VM_MAYREAD | VM_SHARED);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, vma);
+		mmap_write_lock(mm);
+		too_long = remap_vmalloc_range(vma, data, 0);
+		mmap_write_unlock(mm);
+		KUNIT_EXPECT_EQ(test, too_long, -EINVAL);
+		if (!native) {
+			start += 4 * PAGE_SIZE;
+			vma = test_vma_add(mm, start, size,
+					   (struct vm_page_offset) { .offset = size },
+					   VM_READ | VM_MAYREAD | VM_SHARED);
+			KUNIT_ASSERT_NOT_ERR_OR_NULL(test, vma);
+			mmap_write_lock(mm);
+			offset = remap_vmalloc_range(vma, data, 0);
+			mmap_write_unlock(mm);
+			KUNIT_EXPECT_EQ(test, offset, -EINVAL);
+		}
+		kunit_release_action(test, user4k_vma_mm_free, mm);
+	}
+}
+
 static void user4k_remap_pfn_range_test(struct kunit *test)
 {
 	struct folio *folio = folio_alloc(GFP_KERNEL | __GFP_ZERO, 1);
@@ -6217,9 +6369,7 @@ static void user4k_remote_access_test(struct kunit *test)
 	memset(buf, 0x5a, 3 * SZ_4K);
 	KUNIT_ASSERT_EQ(test, access_remote_vm(vma->vm_mm, start, buf, 3 * SZ_4K, FOLL_WRITE),
 			3 * (int)SZ_4K);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, vma->vm_mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, vma->vm_mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	/* Deliberately straddle quarters whose physical/virtual offsets differ. */
 	memset(buf, 0x96, SZ_4K + 34);
@@ -6326,9 +6476,7 @@ static void user4k_process_vm_test(struct kunit *test)
 	ret = process_vm_rw_fragments(vma->vm_mm, start, len, &iter, true);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_ASSERT_EQ(test, iov_iter_count(&iter), 0UL);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, vma->vm_mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, vma->vm_mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	memset(buf, 0xc7, len);
 	iov_iter_kvec(&iter, ITER_SOURCE, &vec, 1, len - 34);
@@ -6578,9 +6726,7 @@ static void user4k_file_mapcounts_test(struct kunit *test)
 	test_file_mapcounts(test, folio, (unsigned int[TEST_SLOTS]){ 0, 2, 2, 1 }, 1);
 	child = test_vma_mm(test);
 	KUNIT_ASSERT_NOT_NULL(test, child);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, private->vm_mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, private->vm_mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	cvma = test_vma_lookup(child, TEST_VA);
 	KUNIT_ASSERT_NOT_NULL(test, cvma);
@@ -7040,9 +7186,7 @@ static void user64k_file_leaf_test(struct kunit *test)
 
 	child = test_vma_mm_granule(test, 16);
 	KUNIT_ASSERT_NOT_NULL(test, child);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, coarse_mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, coarse_mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	/* Ordinary file VMAs are lazily populated in the child after fork. */
 	mmap_read_lock(child);
@@ -7420,9 +7564,7 @@ static void user4k_file_fork_hole_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, test_file_fault(private, TEST_VA, false) & VM_FAULT_ERROR, 0U);
 	child = test_vma_mm(test);
 	KUNIT_ASSERT_NOT_NULL(test, child);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, private->vm_mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, private->vm_mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	mmap_read_lock(child);
 	cvma = find_vma(child, TEST_VA);
@@ -7551,9 +7693,7 @@ static void test_cow_reuse_granule(struct kunit *test, unsigned int shift)
 		}
 		child = test_vma_mm_granule(test, shift);
 		KUNIT_ASSERT_NOT_NULL(test, child);
-		uprobe_start_dup_mmap();
-		ret = dup_mmap(child, vma->vm_mm);
-		uprobe_end_dup_mmap();
+		ret = test_dup_mmap(child, vma->vm_mm);
 		KUNIT_ASSERT_EQ(test, ret, 0);
 		kunit_release_action(test, user4k_vma_mm_free, child);
 		for (i = 0; i < 4; i++) {
@@ -7616,9 +7756,7 @@ static void test_fork_cow_granule(struct kunit *test, unsigned int shift)
 		memset(folio_address(mm_subpage_folio(held[i])) + mm_subpage_offset(held[i]),
 		       0x31 + i, size);
 	}
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, parent->vm_mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, parent->vm_mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	cvma = test_vma_lookup(child, TEST_VA);
 	KUNIT_ASSERT_NOT_NULL(test, cvma);
@@ -7850,6 +7988,88 @@ static void user16k_fragment_offset_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, buf[32], (u8)0);
 		KUNIT_EXPECT_PTR_EQ(test, memchr_inv(buf + 1, 0x9c, 31), NULL);
 	}
+}
+
+static void user4k_owner_free_inline_and_final(struct kunit *test)
+{
+	struct vm_area_struct *vma = test_fault_vma(test, TEST_VA, SZ_64K);
+	struct anon_slot_fixture *f;
+	struct mm_subpage *held, *probe;
+	struct anon_vma *root;
+	struct folio *folio;
+	struct mm_struct *mm;
+	phys_addr_t phys;
+	vm_fault_t fault;
+	unsigned int i;
+	int base_refs, after_fault;
+	int err;
+
+	KUNIT_ASSERT_NOT_NULL(test, vma);
+	mm = vma->vm_mm;
+	mmap_write_lock(mm);
+	err = anon_vma_prepare(vma);
+	mmap_write_unlock(mm);
+	KUNIT_ASSERT_EQ(test, err, 0);
+	KUNIT_ASSERT_NOT_NULL(test, vma->anon_vma);
+	root = vma->anon_vma->root;
+	base_refs = atomic_read(&root->refcount);
+	KUNIT_ASSERT_GE(test, base_refs, 1);
+
+	mmap_read_lock(mm);
+	fault = handle_mm_fault(vma, TEST_VA,
+				FAULT_FLAG_WRITE | FAULT_FLAG_REMOTE, NULL);
+	mmap_read_unlock(mm);
+	KUNIT_ASSERT_EQ(test, fault & (VM_FAULT_ERROR | VM_FAULT_RETRY),
+			(vm_fault_t)0);
+	after_fault = atomic_read(&root->refcount);
+	KUNIT_ASSERT_GT(test, after_fault, base_refs);
+
+	/*
+	 * While the VMA pins anon_vma->root, zapping the mapped subpages must
+	 * release every owner's non-final anon_vma reference inline without
+	 * waiting for system_dfl_wq.
+	 */
+	mmap_read_lock(mm);
+	zap_vma_range(vma, TEST_VA, SZ_64K);
+	mmap_read_unlock(mm);
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 0L);
+	KUNIT_EXPECT_EQ(test, atomic_read(&root->refcount), base_refs);
+
+	/*
+	 * Final 1 -> 0 release: tear down an isolated mm while holding a single
+	 * subpage reference so the owner holds the last anon_vma reference,
+	 * then drop that slot to verify owner unbind, folio release, and
+	 * deferred sleeping teardown complete cleanly under KASAN and lockdep.
+	 */
+	f = anon_slot_fixture_create(test);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	for (i = 0; i < 4; i++) {
+		struct mm_subpage *slot = mm_subpage_alloc_at(f->pool, i * SZ_4K);
+
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, slot);
+		KUNIT_ASSERT_EQ(test, anon_slot_fixture_map(f, i, slot), 0);
+	}
+	held = f->slots[0];
+	folio = mm_subpage_folio(held);
+	phys = mm_subpage_phys(held);
+	root = f->vma->anon_vma->root;
+	folio_get(folio);
+	mm_subpage_get(held);
+	mm_subpage_pool_close(f->pool);
+	mm_subpage_pool_put(f->pool);
+	mm = f->mm;
+	memset(f, 0, sizeof(*f));
+	mmput(mm);
+	KUNIT_ASSERT_EQ(test, atomic_read(&root->refcount), 1);
+	mm_subpage_put(held);
+	KUNIT_EXPECT_EQ(test, folio_ref_count(folio), 1);
+	probe = mm_subpage_get_from_phys(phys);
+	KUNIT_EXPECT_PTR_EQ(test, probe, NULL);
+	if (probe)
+		mm_subpage_put(probe);
+	folio_put(folio);
+	msleep(20);
+	rcu_barrier();
 }
 
 static void user4k_anon_exit_test(struct kunit *test)
@@ -8304,9 +8524,7 @@ static void user4k_fault_uaccess_test(struct kunit *test)
 
 		memset(phys_to_virt(pte_phys_mm(parent->vm_mm, entry)), 0x41 + i, SZ_4K);
 	}
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, parent->vm_mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, parent->vm_mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	child_vma = test_vma_lookup(child, TEST_VA);
 	KUNIT_ASSERT_NOT_NULL(test, child_vma);
@@ -8834,9 +9052,7 @@ static void user4k_fragment_pin_test(struct kunit *test)
 		KUNIT_ASSERT_NOT_NULL(test, child);
 		if (native)
 			KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, user4k_vma_mm_free, child), 0);
-		uprobe_start_dup_mmap();
-		ret = dup_mmap(child, mm);
-		uprobe_end_dup_mmap();
+		ret = test_dup_mmap(child, mm);
 		KUNIT_ASSERT_EQ(test, ret, 0L);
 		/* Ordinary references retain shared COW backing, as native FOLL_GET does. */
 		ret = get_user_fragments_remote(child, TEST_VA + 123, PAGE_SIZE - 200,
@@ -8945,7 +9161,7 @@ static void user4k_bio_fragments_test(struct kunit *test)
 	kthread_unuse_mm(vma->vm_mm);
 	KUNIT_EXPECT_EQ(test, ret, (int)TEST_SLOTS);
 	kthread_use_mm(vma->vm_mm);
-	ret = bio_iov_iter_get_pages(state->bio, &iter, 0, 511);
+	ret = bio_iov_iter_get_pages(state->bio, &iter, BIO_MAX_SIZE, 0, 511);
 	kthread_unuse_mm(vma->vm_mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, state->bio->bi_iter.bi_size, bytes);
@@ -8996,7 +9212,7 @@ static void user4k_bio_trim_test(struct kunit *test)
 	for (i = 0; i < 1024; i++) {
 		iov_iter_ubuf(&iter, ITER_DEST, (void __user *)(TEST_VA + SZ_4K - 256), 512);
 		kthread_use_mm(vma->vm_mm);
-		ret = bio_iov_iter_get_pages(state->bio, &iter, 0, 511);
+		ret = bio_iov_iter_get_pages(state->bio, &iter, BIO_MAX_SIZE, 0, 511);
 		kthread_unuse_mm(vma->vm_mm);
 		KUNIT_ASSERT_EQ(test, ret, -EFAULT);
 		KUNIT_EXPECT_EQ(test, iov_iter_count(&iter), 512UL);
@@ -9006,6 +9222,114 @@ static void user4k_bio_trim_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, folio_ref_count(state->held[0].folio), refs);
 		bio_reset(state->bio, NULL, REQ_OP_READ);
 	}
+}
+#endif
+
+#if IS_BUILTIN(CONFIG_FUSE_FS)
+struct fuse_fragment_test {
+	struct fuse_copy_state cs;
+	struct user_page_fragment held[TEST_SLOTS];
+	unsigned int count;
+	int refs[TEST_SLOTS];
+	u8 sent[PAGE_SIZE - 200];
+	u8 received[PAGE_SIZE - 200];
+};
+
+static void fuse_fragment_test_free(void *arg)
+{
+	struct fuse_fragment_test *state = arg;
+
+	fuse_copy_finish(&state->cs);
+	release_user_fragments(state->held, state->count, false);
+}
+
+static u8 fuse_fragment_test_byte(struct fuse_fragment_test *state, unsigned int pos)
+{
+	struct user_page_fragment *f = &state->held[pos / SZ_4K];
+
+	return *((u8 *)folio_address(f->folio) + f->offset + pos % SZ_4K);
+}
+
+/* A FUSE server with 4K pages reads requests and writes replies through /dev/fuse. */
+static void user4k_fuse_copy_test(struct kunit *test)
+{
+	struct vm_area_struct *vma = test_fault_vma(test, TEST_VA, PAGE_SIZE);
+	struct fuse_fragment_test *state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
+	const unsigned int header = 40, len = PAGE_SIZE - 200;
+	struct iovec iov[3];
+	struct iov_iter iter;
+	unsigned int i, wrong = 0;
+	int ret, end;
+	long nr;
+	u8 extra;
+
+	if (!user4k_test_enabled && !IS_ENABLED(CONFIG_KASAN)) {
+		kunit_skip(test, "borrowed-mm fuse fixture requires hardware opt-in");
+		return;
+	}
+	KUNIT_ASSERT_NOT_NULL(test, vma);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, fuse_fragment_test_free, state), 0);
+	nr = get_user_fragments_remote(vma->vm_mm, TEST_VA, PAGE_SIZE, FOLL_WRITE,
+				       state->held, ARRAY_SIZE(state->held));
+	state->count = nr > 0 ? nr : 0;
+	KUNIT_ASSERT_EQ(test, nr, (long)TEST_SLOTS);
+	for (i = 0; i < TEST_SLOTS; i++) {
+		struct user_page_fragment *f = &state->held[i];
+
+		memset(folio_address(f->folio) + f->offset, 0xee, f->length);
+		state->refs[i] = folio_ref_count(f->folio);
+	}
+	for (i = 0; i < len; i++)
+		state->sent[i] = i % 251;
+
+	/* The server's read(): a header, then a payload across all four user pages. */
+	iov_iter_ubuf(&iter, ITER_DEST, (void __user *)(TEST_VA + 123), len);
+	fuse_copy_init(&state->cs, true, &iter);
+	kthread_use_mm(vma->vm_mm);
+	ret = fuse_copy_one(&state->cs, state->sent, header);
+	if (!ret)
+		ret = fuse_copy_one(&state->cs, state->sent + header, len - header);
+	end = ret ?: fuse_copy_one(&state->cs, state->sent, 1);
+	fuse_copy_finish(&state->cs);
+	kthread_unuse_mm(vma->vm_mm);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	/* The buffer is full: nothing may be written behind it. */
+	KUNIT_EXPECT_EQ(test, end, -EIO);
+	KUNIT_EXPECT_EQ(test, iov_iter_count(&iter), 0UL);
+	for (i = 0; i < PAGE_SIZE; i++) {
+		u8 want = i >= 123 && i < 123 + len ? state->sent[i - 123] : 0xee;
+
+		wrong += fuse_fragment_test_byte(state, i) != want;
+	}
+	KUNIT_EXPECT_EQ(test, wrong, 0U);
+
+	/* The server's writev(): the same bytes back, with an empty segment. */
+	iov[0] = (struct iovec) { (void __user *)(TEST_VA + 123), header };
+	iov[1] = (struct iovec) { NULL, 0 };
+	iov[2] = (struct iovec) { (void __user *)(TEST_VA + 123 + header), len - header };
+	iov_iter_init(&iter, ITER_SOURCE, iov, ARRAY_SIZE(iov), len);
+	fuse_copy_init(&state->cs, false, &iter);
+	kthread_use_mm(vma->vm_mm);
+	ret = fuse_copy_one(&state->cs, state->received, len);
+	end = ret ?: fuse_copy_one(&state->cs, &extra, 1);
+	fuse_copy_finish(&state->cs);
+	kthread_unuse_mm(vma->vm_mm);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, end, -EIO);
+	KUNIT_EXPECT_MEMEQ(test, state->received, state->sent, len);
+
+	/* A buffer that is not mapped is still a fault. */
+	iov_iter_ubuf(&iter, ITER_DEST, (void __user *)(TEST_VA + PAGE_SIZE), header);
+	fuse_copy_init(&state->cs, true, &iter);
+	kthread_use_mm(vma->vm_mm);
+	ret = fuse_copy_one(&state->cs, state->sent, header);
+	fuse_copy_finish(&state->cs);
+	kthread_unuse_mm(vma->vm_mm);
+	KUNIT_EXPECT_EQ(test, ret, -EFAULT);
+
+	for (i = 0; i < TEST_SLOTS; i++)
+		KUNIT_EXPECT_EQ(test, folio_ref_count(state->held[i].folio), state->refs[i]);
 }
 #endif
 
@@ -9240,9 +9564,7 @@ static void user_subpage_numa_cow_batch_test(struct kunit *test)
 			KUNIT_ASSERT_EQ(test, test_file_fault(vma, start + i * size, true),
 					(vm_fault_t)0);
 		before = pte_phys_mm(mm, test_fault_entry(test, mm, start + size));
-		uprobe_start_dup_mmap();
-		ret = dup_mmap(child, mm);
-		uprobe_end_dup_mmap();
+		ret = test_dup_mmap(child, mm);
 		KUNIT_ASSERT_EQ(test, ret, 0L);
 		kthread_use_mm(child);
 		ret = vm_munmap(start + size, size);
@@ -9310,9 +9632,7 @@ static void user4k_mprotect_cow_batch_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, fragment_test_pin(pins, mm, TEST_VA + SZ_4K, SZ_4K, FOLL_WRITE, 8), 1L);
 	for (i = 0; i < 4; i++)
 		before[i] = pte_phys_mm(mm, test_fault_entry(test, mm, TEST_VA + i * SZ_4K));
-	uprobe_start_dup_mmap();
-	copied = dup_mmap(child, mm);
-	uprobe_end_dup_mmap();
+	copied = test_dup_mmap(child, mm);
 	KUNIT_ASSERT_EQ(test, copied, 0);
 	kthread_use_mm(mm);
 	ret[0] = test_mprotect(TEST_VA, PAGE_SIZE, PROT_READ);
@@ -9513,9 +9833,7 @@ static void user4k_slot_pin_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ret, -EBUSY);
 	child = test_vma_mm(test);
 	KUNIT_ASSERT_NOT_NULL(test, child);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, vma->vm_mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, vma->vm_mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	for (i = 0; i < 4; i++) {
 		struct mm_subpage *copy;
@@ -10009,9 +10327,7 @@ static void user4k_nonlinear_rmap_test(struct kunit *test)
 	ret = folio_referenced(folio, 1, NULL, &flags);
 	folio_unlock(folio);
 	KUNIT_EXPECT_EQ(test, ret, 2);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, b->mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, b->mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, mm_subpage_mapcount(slot), 2);
 	KUNIT_EXPECT_EQ(test, pte_phys_mm(child,
@@ -10134,9 +10450,7 @@ static void user4k_migration_entries_test(struct kunit *test)
 			}
 			exact &= count == 1;
 		}
-		uprobe_start_dup_mmap();
-		fork_ret = dup_mmap(child, vma->vm_mm);
-		uprobe_end_dup_mmap();
+		fork_ret = test_dup_mmap(child, vma->vm_mm);
 		if (!fork_ret) {
 			for (side = 0; side < 2; side++) {
 				struct mm_struct *mm = side ? child : vma->vm_mm;
@@ -10352,9 +10666,7 @@ static void user64k_anon_migration_test(struct kunit *test)
 		if (forked) {
 			child = test_vma_mm_granule(test, 16);
 			KUNIT_ASSERT_NOT_NULL(test, child);
-			uprobe_start_dup_mmap();
-			ret = dup_mmap(child, vma->vm_mm);
-			uprobe_end_dup_mmap();
+			ret = test_dup_mmap(child, vma->vm_mm);
 			KUNIT_ASSERT_EQ(test, ret, 0);
 			cvma = test_vma_lookup(child, TEST_VA);
 			KUNIT_ASSERT_NOT_NULL(test, cvma);
@@ -10550,9 +10862,7 @@ static void user4k_migration_test(struct kunit *test)
 		if (forked) {
 			child = test_vma_mm(test);
 			KUNIT_ASSERT_NOT_NULL(test, child);
-			uprobe_start_dup_mmap();
-			ret = dup_mmap(child, vma->vm_mm);
-			uprobe_end_dup_mmap();
+			ret = test_dup_mmap(child, vma->vm_mm);
 			KUNIT_ASSERT_EQ(test, ret, 0);
 		}
 		lru_add_drain_all();
@@ -10704,9 +11014,7 @@ static void user4k_fragment_pin_race_test(struct kunit *test)
 		LIST_HEAD(folios);
 
 		KUNIT_ASSERT_NOT_NULL(test, child);
-		uprobe_start_dup_mmap();
-		ret = dup_mmap(child, vma->vm_mm);
-		uprobe_end_dup_mmap();
+		ret = test_dup_mmap(child, vma->vm_mm);
 		KUNIT_ASSERT_EQ(test, ret, 0L);
 		cvma = test_vma_lookup(child, addr);
 		KUNIT_ASSERT_NOT_NULL(test, cvma);
@@ -10824,9 +11132,7 @@ static void test_user4k_swap_exclusive(struct kunit *test, unsigned int mode)
 		struct mm_struct *child = test_vma_mm(test);
 
 		KUNIT_ASSERT_NOT_NULL(test, child);
-		uprobe_start_dup_mmap();
-		ret = dup_mmap(child, vma->vm_mm);
-		uprobe_end_dup_mmap();
+		ret = test_dup_mmap(child, vma->vm_mm);
 		KUNIT_ASSERT_EQ(test, ret, 0);
 		kunit_release_action(test, user4k_vma_mm_free, child);
 		for (i = 0; i < TEST_SLOTS; i++) {
@@ -11005,9 +11311,7 @@ static void test_user4k_swap_roundtrip(struct kunit *test, unsigned int mode, u8
 	/* Fork while all slots are nonpresent, preserving each byte offset. */
 	child = test_vma_mm(test);
 	KUNIT_ASSERT_NOT_NULL(test, child);
-	uprobe_start_dup_mmap();
-	err = dup_mmap(child, parent->vm_mm);
-	uprobe_end_dup_mmap();
+	err = test_dup_mmap(child, parent->vm_mm);
 	KUNIT_ASSERT_EQ(test, err, 0);
 	cvma = test_vma_lookup(child, TEST_VA);
 	KUNIT_ASSERT_NOT_NULL(test, cvma);
@@ -11273,9 +11577,7 @@ static void user4k_swap_migration_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	child = test_vma_mm(test);
 	KUNIT_ASSERT_NOT_NULL(test, child);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, vma->vm_mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, vma->vm_mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	cvma = test_vma_lookup(child, TEST_VA);
 	KUNIT_ASSERT_NOT_NULL(test, cvma);
@@ -11393,9 +11695,7 @@ static void user4k_swapoff_test(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, test_reclaim_swapcache(entry));
 	child = test_vma_mm(test);
 	KUNIT_ASSERT_NOT_NULL(test, child);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, parent->vm_mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, parent->vm_mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(parent->vm_mm, MM_SWAPENTS), (unsigned long)TEST_SLOTS);
 	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(child, MM_SWAPENTS), (unsigned long)TEST_SLOTS);
@@ -11493,9 +11793,7 @@ static void user4k_swapoff_boundaries_test(struct kunit *test)
 		}
 		child = test_vma_mm(test);
 		KUNIT_ASSERT_NOT_NULL(test, child);
-		uprobe_start_dup_mmap();
-		ret = dup_mmap(child, parent->vm_mm);
-		uprobe_end_dup_mmap();
+		ret = test_dup_mmap(child, parent->vm_mm);
 		KUNIT_ASSERT_EQ(test, ret, 0);
 		ret = test_swap_control("--swapoff-helper");
 		*disabled = !total_swap_pages;
@@ -11628,9 +11926,7 @@ static void test_live_fault_roundtrip(struct kunit *test, unsigned int mode)
 	folio_put(folio);
 	child = test_vma_mm(test);
 	KUNIT_ASSERT_NOT_NULL(test, child);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, parent->vm_mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, parent->vm_mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	readers = kunit_kcalloc(test, 2, sizeof(*readers), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, readers);
@@ -11862,9 +12158,7 @@ static void test_nonlinear_swap(struct kunit *test, bool evict)
 		/* Preserve physical offsets when a nonpresent nonlinear slot is forked. */
 		child = test_vma_mm(test);
 		KUNIT_ASSERT_NOT_NULL(test, child);
-		uprobe_start_dup_mmap();
-		err = dup_mmap(child, vmas[1]->vm_mm);
-		uprobe_end_dup_mmap();
+		err = test_dup_mmap(child, vmas[1]->vm_mm);
 		KUNIT_ASSERT_EQ(test, err, 0);
 		for (side = 0; side < 2; side++) {
 			unsigned int which = side ^ first, physical = which ? 3 : 0;
@@ -12174,9 +12468,7 @@ static void user4k_move_swap_get_test(struct kunit *test)
 			struct mm_struct *child = test_vma_mm_granule(test, shift);
 
 			KUNIT_ASSERT_NOT_NULL(test, child);
-			uprobe_start_dup_mmap();
-			err = dup_mmap(child, mm);
-			uprobe_end_dup_mmap();
+			err = test_dup_mmap(child, mm);
 			KUNIT_ASSERT_EQ(test, err, 0);
 			KUNIT_EXPECT_EQ(test, test_uffd_move(dst, dst_addr, src_addr, size),
 					(ssize_t)-EBUSY);
@@ -12671,7 +12963,7 @@ static void user64k_shmem_cold_promoted_test(struct kunit *test)
 	test_coarse_cold_shmem(test, true);
 }
 
-#if defined(CONFIG_FAILSLAB) && defined(CONFIG_FAIL_PAGE_ALLOC) && defined(CONFIG_MEMCG)
+#if defined(CONFIG_FAIL_PAGE_ALLOC) && defined(CONFIG_MEMCG)
 static void test_coarse_injection_off(void *unused)
 {
 	test_swap_control("--coarse-injection-off");
@@ -12681,20 +12973,24 @@ static void test_coarse_injection_off(void *unused)
 
 static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 {
-#if defined(CONFIG_FAILSLAB) && defined(CONFIG_FAIL_PAGE_ALLOC) && defined(CONFIG_MEMCG)
+#if defined(CONFIG_FAIL_PAGE_ALLOC) && defined(CONFIG_MEMCG)
 	unsigned int mode;
 
 	if (!test_coarse_swap_enabled(test))
 		return;
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, test_coarse_injection_off, NULL), 0);
-	for (mode = 0; mode < 3; mode++) {
+	/*
+	 * Sub-PMD shmem promotion no longer slab-allocates a collapse_control;
+	 * cover page-allocation failure (mode 0) and memcg charge failure (mode 1).
+	 */
+	for (mode = 0; mode < 2; mode++) {
 		struct file *file = test_cache_file(test, SZ_64K, false);
 		struct vm_area_struct *vma;
 		struct folio *folio;
 		phys_addr_t original[SZ_64K / PAGE_SIZE];
 		unsigned char *buffer;
 		loff_t pos = 0;
-		unsigned int i, pending = 0;
+		unsigned int i;
 		vm_fault_t result;
 		bool prior_fail;
 		char operation[80];
@@ -12702,7 +12998,7 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 
 		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, file);
 		/* Make the zero-limit charge case nonblocking and avoid an OOM kill. */
-		if (mode == 2)
+		if (mode == 1)
 			mapping_set_gfp_mask(file->f_mapping,
 				mapping_gfp_mask(file->f_mapping) & ~__GFP_DIRECT_RECLAIM);
 		buffer = kunit_kmalloc(test, SZ_64K, GFP_KERNEL);
@@ -12718,9 +13014,8 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 			original[i] = page_to_phys(&folio->page);
 			folio_put(folio);
 		}
-		if (mode < 2) {
-			KUNIT_ASSERT_EQ(test, test_swap_control(mode ? "--coarse-page-on" :
-								"--coarse-slab-on"), 0);
+		if (mode == 0) {
+			KUNIT_ASSERT_EQ(test, test_swap_control("--coarse-page-on"), 0);
 		} else {
 			snprintf(operation, sizeof(operation), "--coarse-memcg-enter=%d",
 				 task_pid_nr(current));
@@ -12733,13 +13028,9 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 
 			mmap_read_lock(vma->vm_mm);
 			prior_fail = current->make_it_fail;
-			if (!mode)
-				WRITE_ONCE(current->fail_nth, 1);
-			else if (mode == 1)
+			if (mode == 0)
 				current->make_it_fail = true;
 			result = vma->vm_ops->fault(&vmf);
-			pending = READ_ONCE(current->fail_nth);
-			WRITE_ONCE(current->fail_nth, 0);
 			current->make_it_fail = prior_fail;
 			mmap_read_unlock(vma->vm_mm);
 			/* Keep unexpected success safe for test cleanup. */
@@ -12751,7 +13042,7 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 		} else {
 			result = 0;
 		}
-		if (mode == 2) {
+		if (mode == 1) {
 			snprintf(operation, sizeof(operation), "--coarse-memcg-leave=%d",
 				 task_pid_nr(current));
 			leave = test_swap_control(operation);
@@ -12760,7 +13051,6 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 		}
 		KUNIT_ASSERT_EQ(test, enter, 0);
 		KUNIT_ASSERT_EQ(test, leave, 0);
-		KUNIT_EXPECT_EQ(test, pending, 0U);
 		KUNIT_ASSERT_TRUE(test, result & VM_FAULT_OOM);
 		for (i = 0; i < SZ_64K / PAGE_SIZE; i++) {
 			folio = filemap_get_folio(file->f_mapping, i);
@@ -12783,7 +13073,7 @@ static void user64k_shmem_fault_alloc_fail_test(struct kunit *test)
 		kunit_info(test, "coarse allocation failure mode %u preserved data and recovered", mode);
 	}
 #else
-	kunit_skip(test, "requires slab/page fault injection and memcg");
+	kunit_skip(test, "requires page fault injection and memcg");
 #endif
 }
 
@@ -12815,9 +13105,7 @@ static void user64k_anon_swap_test(struct kunit *test)
 		if (mode == 2 || mode == 6) {
 			child = test_vma_mm_granule(test, 16);
 			KUNIT_ASSERT_NOT_NULL(test, child);
-			uprobe_start_dup_mmap();
-			err = dup_mmap(child, vma->vm_mm);
-			uprobe_end_dup_mmap();
+			err = test_dup_mmap(child, vma->vm_mm);
 			KUNIT_ASSERT_EQ(test, err, 0);
 			cvma = test_vma_lookup(child, TEST_VA);
 			KUNIT_ASSERT_NOT_NULL(test, cvma);
@@ -12869,9 +13157,7 @@ static void user64k_anon_swap_test(struct kunit *test)
 		if (mode == 3) {
 			child = test_vma_mm_granule(test, 16);
 			KUNIT_ASSERT_NOT_NULL(test, child);
-			uprobe_start_dup_mmap();
-			err = dup_mmap(child, vma->vm_mm);
-			uprobe_end_dup_mmap();
+			err = test_dup_mmap(child, vma->vm_mm);
 			KUNIT_ASSERT_EQ(test, err, 0);
 		}
 		for (i = 0; i < nr; i++) {
@@ -12972,7 +13258,7 @@ static void user64k_anon_swap_test(struct kunit *test)
 			part = entry;
 			part.val += i;
 			si = get_swap_device(part);
-			if (si) {
+			if (!IS_ERR_OR_NULL(si)) {
 				KUNIT_EXPECT_FALSE(test, swap_entry_swapped(si, part));
 				put_swap_device(si);
 			} else {
@@ -13217,9 +13503,7 @@ static void user64k_anon_swap_race_test(struct kunit *test)
 			memset(folio_address(folio) + i * SZ_4K, 0x31 + i, SZ_4K);
 		child = test_vma_mm_granule(test, 16);
 		KUNIT_ASSERT_NOT_NULL(test, child);
-		uprobe_start_dup_mmap();
-		ret = dup_mmap(child, vma->vm_mm);
-		uprobe_end_dup_mmap();
+		ret = test_dup_mmap(child, vma->vm_mm);
 		if (!ret) {
 			folio_lock(folio);
 			ret = folio_alloc_swap(folio);
@@ -13289,7 +13573,7 @@ static void user64k_anon_swap_race_test(struct kunit *test)
 			started &= !!wait_for_completion_timeout(&workers[i].entered, HZ);
 		for (tries = 0; tries < 3 * HZ; tries++) {
 			si = get_swap_device(entry);
-			if (si) {
+			if (!IS_ERR_OR_NULL(si)) {
 				off_started = !(READ_ONCE(si->flags) & SWP_WRITEOK);
 				put_swap_device(si);
 			}
@@ -13607,7 +13891,7 @@ static void user64k_anon_swap_extent_test(struct kunit *test)
 		{
 			struct swap_io_ctx ctx = {};
 
-			__swap_writepage(&ctx, folio);
+			__swap_writeout(&ctx, folio);
 			swap_write_submit(&ctx);
 		}
 		folio_wait_writeback(folio);
@@ -13725,13 +14009,15 @@ static void user4k_thp_eligibility_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, vma_thp_disabled(vma, flags, true));
 	KUNIT_EXPECT_FALSE(test, vma_thp_disabled(normal, flags, false));
 	KUNIT_EXPECT_FALSE(test, vma_thp_disabled(normal, flags, true));
+	mmap_read_lock(small);
 	for (unsigned int i = 0; i < ARRAY_SIZE(types); i++)
 		KUNIT_EXPECT_EQ(test, __thp_vma_allowable_orders(vma, flags,
 				types[i], THP_ORDERS_ALL_ANON), 0UL);
-	/* Only fault/smaps may admit the optional block order. */
+	/* Fault/smaps may admit the optional block order. */
 	if (IS_ENABLED(CONFIG_MM_SUBPAGE_PMD))
 		expected_cont |= BIT(get_order(SZ_2M));
 	vma_set_anonymous(vma);
+	/* This VMA has no anon rmap, so there is nothing to collapse yet. */
 	for (unsigned int i = 0; i < ARRAY_SIZE(types); i++) {
 		unsigned long expected = (types[i] == TVA_PAGEFAULT || types[i] == TVA_SMAPS) ?
 					 expected_cont : 0UL;
@@ -13739,9 +14025,11 @@ static void user4k_thp_eligibility_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, __thp_vma_allowable_orders(vma, flags,
 				types[i], THP_ORDERS_ALL_ANON), expected);
 	}
-	KUNIT_EXPECT_EQ(test, __thp_vma_allowable_orders(vma,
-			(flags & ~VM_HUGEPAGE) | VM_NOHUGEPAGE,
-			TVA_PAGEFAULT, THP_ORDERS_ALL_ANON), 0UL);
+	for (unsigned int i = 0; i < ARRAY_SIZE(types); i++)
+		KUNIT_EXPECT_EQ(test, __thp_vma_allowable_orders(vma,
+				(flags & ~VM_HUGEPAGE) | VM_NOHUGEPAGE,
+				types[i], THP_ORDERS_ALL_ANON), 0UL);
+	mmap_read_unlock(small);
 #else
 	kunit_skip(test, "requires transparent hugepage support");
 #endif
@@ -14076,9 +14364,7 @@ static void user64k_fragment_ownership_test(struct kunit *test)
 
 	child = test_vma_mm_granule(test, 16);
 	KUNIT_ASSERT_NOT_NULL(test, child);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, parent);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, parent);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	cvma = test_vma_lookup(child, TEST_VA);
 	KUNIT_ASSERT_NOT_NULL(test, cvma);
@@ -14152,9 +14438,7 @@ static void user64k_anon_fault_cow_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(parent, MM_ANONPAGES), 2L);
 	child = test_vma_mm_granule(test, 16);
 	KUNIT_ASSERT_NOT_NULL(test, child);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, parent);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, parent);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	cvma = test_vma_lookup(child, TEST_VA);
 	KUNIT_ASSERT_NOT_NULL(test, cvma);
@@ -14267,9 +14551,7 @@ static void user64k_pinned_fork_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	child = test_vma_mm_granule(test, 16);
 	KUNIT_ASSERT_NOT_NULL(test, child);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, parent);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, parent);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	copied = test_fault_entry(test, child, TEST_VA);
 	KUNIT_EXPECT_NE(test, pte_phys_mm(child, copied), pte_phys_mm(parent, original));
@@ -14534,6 +14816,56 @@ static void user4k_shmem_uffd_state_test(struct kunit *test)
 	folio_put(folio);
 }
 
+struct test_cache_lock_timer {
+	struct timer_list timer;
+	struct address_space *mapping;
+};
+
+static void test_cache_lock_in_softirq(struct timer_list *timer)
+{
+	struct test_cache_lock_timer *t = timer_container_of(t, timer, timer);
+	unsigned long flags;
+
+	xa_lock_irqsave(&t->mapping->i_pages, flags);
+	xa_unlock_irqrestore(&t->mapping->i_pages, flags);
+}
+
+/* Writeback completion takes i_pages in softirq, and uffd_missing nests inside. */
+static void user4k_shmem_uffd_swap_lock_test(struct kunit *test)
+{
+	struct test_cache_lock_timer t;
+	struct file *file;
+	struct folio *folio;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_PROVE_LOCKING) || !debug_locks) {
+		kunit_skip(test, "requires working lockdep");
+		return;
+	}
+	file = test_cache_file(test, PAGE_SIZE, false);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, file);
+
+	t.mapping = file->f_mapping;
+	timer_setup_on_stack(&t.timer, test_cache_lock_in_softirq, 0);
+	mod_timer(&t.timer, jiffies + 1);
+	while (timer_pending(&t.timer))
+		msleep(20);
+	timer_delete_sync(&t.timer);
+	timer_destroy_on_stack(&t.timer);
+
+	ret = shmem_get_folio(file_inode(file), 0, 0, &folio, SGP_CACHE);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = shmem_uffd_set_missing(folio, 0, BIT(1));
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, shmem_uffd_swap_prepare(folio), 0);
+	KUNIT_EXPECT_FALSE(test, xa_empty(&SHMEM_I(file_inode(file))->uffd_missing));
+	shmem_uffd_swap_abort(file->f_mapping, folio);
+	KUNIT_EXPECT_TRUE(test, xa_empty(&SHMEM_I(file_inode(file))->uffd_missing));
+	folio_unlock(folio);
+	folio_put(folio);
+	KUNIT_EXPECT_TRUE_MSG(test, debug_locks, "lockdep reported a lock order problem");
+}
+
 #ifdef CONFIG_MIGRATION
 static void user4k_shmem_uffd_migration_test(struct kunit *test)
 {
@@ -14753,8 +15085,10 @@ static void user4k_block_policy(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, vma);
 	mm = vma->vm_mm;
 	KUNIT_ASSERT_TRUE(test, contpte_anon_set_orders(test, 0, order));
+	mmap_read_lock(mm);
 	KUNIT_EXPECT_EQ(test, thp_vma_allowable_orders(vma, vma->vm_flags,
 						      TVA_PAGEFAULT, order), 0UL);
+	mmap_read_unlock(mm);
 	mmap_write_lock(mm);
 	vm_flags_set(vma, VM_HUGEPAGE);
 	mmap_write_unlock(mm);
@@ -14767,7 +15101,8 @@ static void user4k_block_policy(struct kunit *test)
 				 FAULT_FLAG_WRITE | FAULT_FLAG_REMOTE, NULL);
 	mmap_read_unlock(mm);
 	KUNIT_ASSERT_EQ(test, fault, (vm_fault_t)0);
-	KUNIT_EXPECT_TRUE(test, pmd_table(*mm_find_pmd(mm, TEST_VA + SZ_2M)));
+	/* A read may come first. A VMA that ends inside the block still may not. */
+	KUNIT_EXPECT_TRUE(test, pmd_trans_huge(*mm_find_pmd(mm, TEST_VA + SZ_2M)));
 	KUNIT_EXPECT_TRUE(test, pmd_table(*mm_find_pmd(mm, TEST_VA + 2 * SZ_2M)));
 	/* A full zap must retire the deposited fragment too. */
 	mmap_read_lock(mm);
@@ -14818,9 +15153,7 @@ static void user4k_block_fork(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, vma);
 	KUNIT_ASSERT_TRUE(test, contpte_anon_set_orders(test, BIT(get_order(SZ_2M)), 0));
 	block_fault(test, vma, tail);
-	uprobe_start_dup_mmap();
-	err = dup_mmap(child, vma->vm_mm);
-	uprobe_end_dup_mmap();
+	err = test_dup_mmap(child, vma->vm_mm);
 	KUNIT_ASSERT_EQ(test, err, 0);
 	cvma = test_vma_lookup(child, tail);
 	KUNIT_ASSERT_NOT_NULL(test, cvma);
@@ -14873,6 +15206,311 @@ static void user4k_block_reclaim(struct kunit *test)
 	mmap_read_unlock(mm);
 	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 1023L);
 }
+
+/* Give each selected 4K page its own contents and leave the others absent. */
+static bool block_test_present(unsigned int i)
+{
+	return !i || i == 5 || (i >= 16 && i < 48) || i == 511;
+}
+
+/* A fault also maps the rest of its native page, so return what is mapped. */
+static long block_fill(struct kunit *test, struct vm_area_struct *vma,
+		       unsigned long base)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	unsigned int i;
+	long nr;
+
+	for (i = 0; i < 512; i++) {
+		vm_fault_t fault;
+		pte_t pte;
+
+		if (!block_test_present(i))
+			continue;
+		mmap_read_lock(mm);
+		fault = handle_mm_fault(vma, base + i * SZ_4K,
+					FAULT_FLAG_WRITE | FAULT_FLAG_REMOTE, NULL);
+		mmap_read_unlock(mm);
+		KUNIT_ASSERT_EQ(test, fault & VM_FAULT_ERROR, (vm_fault_t)0);
+		pte = test_fault_entry(test, mm, base + i * SZ_4K);
+		KUNIT_ASSERT_TRUE(test, pte_present(pte));
+		memset(phys_to_virt(pte_phys_mm(mm, pte)), 1 + i % 251, SZ_4K);
+	}
+	nr = get_mm_counter_sum(mm, MM_ANONPAGES);
+	KUNIT_EXPECT_GE(test, nr, 35L);
+	KUNIT_EXPECT_LT(test, nr, 512L);
+	return nr;
+}
+
+static void block_check(struct kunit *test, struct mm_struct *mm, unsigned long base)
+{
+	pmd_t *pmd = mm_find_pmd(mm, base);
+	unsigned int i;
+	void *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, pmd);
+	KUNIT_ASSERT_TRUE(test, pmd_trans_huge(*pmd));
+	KUNIT_EXPECT_TRUE(test, pmd_write(*pmd));
+	KUNIT_EXPECT_TRUE(test, pmd_dirty(*pmd));
+	KUNIT_EXPECT_EQ(test, folio_order(pmd_folio(*pmd)), get_order(SZ_2M));
+	KUNIT_EXPECT_EQ(test, folio_mapcount(pmd_folio(*pmd)), 512);
+	KUNIT_EXPECT_EQ(test, page_to_phys(pmd_page(*pmd)) % SZ_2M, 0ULL);
+	data = page_address(pmd_page(*pmd));
+	for (i = 0; i < 512; i++)
+		KUNIT_EXPECT_NULL(test, memchr_inv(data + i * SZ_4K,
+				block_test_present(i) ? 1 + i % 251 : 0, SZ_4K));
+}
+
+static int block_collapse(struct vm_area_struct *vma, unsigned long base)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	bool lock_dropped = false;
+	int ret;
+
+	mmap_read_lock(mm);
+	ret = madvise_collapse(vma, base, base + SZ_2M, &lock_dropped);
+	mmap_read_unlock(mm);
+	return ret;
+}
+
+static void user4k_block_collapse(struct kunit *test)
+{
+	struct vm_area_struct *vma = test_fault_vma(test, TEST_VA, 2 * SZ_2M);
+	unsigned long tables;
+	struct mm_struct *mm;
+	phys_addr_t phys;
+
+	KUNIT_ASSERT_NOT_NULL(test, vma);
+	mm = vma->vm_mm;
+	KUNIT_ASSERT_TRUE(test, contpte_anon_set_orders(test, 0, 0));
+	block_fill(test, vma, TEST_VA);
+	tables = mm_pgtables_bytes(mm);
+
+	KUNIT_ASSERT_EQ(test, block_collapse(vma, TEST_VA), 0);
+	block_check(test, mm, TEST_VA);
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 512L);
+	KUNIT_EXPECT_EQ(test, mm_pgtables_bytes(mm), tables);
+	/* A block is already collapsed. An empty table has nothing to collapse. */
+	KUNIT_EXPECT_EQ(test, block_collapse(vma, TEST_VA), 0);
+	KUNIT_EXPECT_NE(test, block_collapse(vma, TEST_VA + SZ_2M), 0);
+
+	/* The deposited table must describe the copy, and can be collapsed again. */
+	phys = page_to_phys(pmd_page(*mm_find_pmd(mm, TEST_VA)));
+	mmap_read_lock(mm);
+	split_huge_pmd_address(vma, TEST_VA + SZ_1M, false);
+	mmap_read_unlock(mm);
+	contpte_anon_check_ptes(test, mm, TEST_VA, phys, 512, true, true);
+	KUNIT_ASSERT_EQ(test, block_collapse(vma, TEST_VA), 0);
+	block_check(test, mm, TEST_VA);
+	KUNIT_EXPECT_NE(test, page_to_phys(pmd_page(*mm_find_pmd(mm, TEST_VA))), phys);
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 512L);
+	KUNIT_EXPECT_EQ(test, mm_pgtables_bytes(mm), tables);
+
+	mmap_read_lock(mm);
+	zap_vma_range(vma, TEST_VA, 2 * SZ_2M);
+	mmap_read_unlock(mm);
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 0L);
+}
+
+/* A refused collapse must leave every mapping, count and byte alone. */
+static void user4k_block_collapse_refuse(struct kunit *test)
+{
+	struct vm_area_struct *vma = test_fault_vma(test, TEST_VA, SZ_2M);
+	struct mm_struct *child = test_vma_mm(test);
+	struct user_page_fragment frag = {};
+	unsigned long tail = TEST_VA + SZ_2M - SZ_4K;
+	struct vm_area_struct *cvma;
+	struct mm_struct *mm;
+	pte_t before;
+	long nr;
+
+	KUNIT_ASSERT_NOT_NULL(test, vma);
+	KUNIT_ASSERT_NOT_NULL(test, child);
+	mm = vma->vm_mm;
+	KUNIT_ASSERT_TRUE(test, contpte_anon_set_orders(test, 0, 0));
+	nr = block_fill(test, vma, TEST_VA);
+	before = test_fault_entry(test, mm, tail);
+
+	/* The last page is pinned, so every earlier check has already passed. */
+	KUNIT_ASSERT_EQ(test, get_user_fragments_remote(mm, tail, SZ_4K, 0, &frag, 1), 1L);
+	KUNIT_EXPECT_NE(test, block_collapse(vma, TEST_VA), 0);
+	KUNIT_EXPECT_TRUE(test, pmd_table(*mm_find_pmd(mm, TEST_VA)));
+	KUNIT_EXPECT_EQ(test, pte_phys_mm(mm, test_fault_entry(test, mm, tail)),
+			pte_phys_mm(mm, before));
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), nr);
+	release_user_fragments(&frag, 1, false);
+
+	mmap_write_lock(mm);
+	vm_flags_mod(vma, VM_NOHUGEPAGE, 0);
+	mmap_write_unlock(mm);
+	KUNIT_EXPECT_EQ(test, block_collapse(vma, TEST_VA), -EINVAL);
+	mmap_write_lock(mm);
+	vm_flags_mod(vma, 0, VM_NOHUGEPAGE | VM_WRITE);
+	mmap_write_unlock(mm);
+	KUNIT_EXPECT_NE(test, block_collapse(vma, TEST_VA), 0);
+	mmap_write_lock(mm);
+	vm_flags_mod(vma, VM_WRITE, 0);
+	mmap_write_unlock(mm);
+	KUNIT_EXPECT_TRUE(test, pmd_table(*mm_find_pmd(mm, TEST_VA)));
+
+	/* Shared with a child: refuse. Private again once the child lets go. */
+	KUNIT_ASSERT_EQ(test, test_dup_mmap(child, mm), 0);
+	cvma = test_vma_lookup(child, TEST_VA);
+	KUNIT_ASSERT_NOT_NULL(test, cvma);
+	KUNIT_EXPECT_NE(test, block_collapse(vma, TEST_VA), 0);
+	KUNIT_EXPECT_NE(test, block_collapse(cvma, TEST_VA), 0);
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(child, MM_ANONPAGES), nr);
+	KUNIT_EXPECT_FALSE(test, pte_write(test_fault_entry(test, mm, tail)));
+	mmap_read_lock(child);
+	zap_vma_range(cvma, TEST_VA, SZ_2M);
+	mmap_read_unlock(child);
+	KUNIT_ASSERT_EQ(test, block_collapse(vma, TEST_VA), 0);
+	block_check(test, mm, TEST_VA);
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 512L);
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(child, MM_ANONPAGES), 0L);
+}
+
+/* Commit a reservation in steps, as a Windows heap does. */
+static void user4k_block_collapse_commit(struct kunit *test)
+{
+	struct mm_struct *mm = test_vma_mm(test);
+	struct vm_area_struct *vma;
+	unsigned long mapped;
+	long ret;
+
+	if (!user4k_test_enabled && !IS_ENABLED(CONFIG_KASAN)) {
+		kunit_skip(test, "borrowed-mm mprotect requires hardware opt-in");
+		return;
+	}
+	KUNIT_ASSERT_NOT_NULL(test, mm);
+	KUNIT_ASSERT_TRUE(test, contpte_anon_set_orders(test, BIT(get_order(SZ_2M)), 0));
+	kthread_use_mm(mm);
+	mapped = vm_mmap(NULL, TEST_VA, SZ_2M, PROT_NONE,
+			 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, 0);
+	ret = test_mprotect(TEST_VA, SZ_64K, PROT_READ | PROT_WRITE);
+	kthread_unuse_mm(mm);
+	KUNIT_ASSERT_EQ(test, mapped, TEST_VA);
+	KUNIT_ASSERT_EQ(test, ret, 0L);
+	vma = test_vma_lookup(mm, TEST_VA);
+	KUNIT_ASSERT_NOT_NULL(test, vma);
+	mmap_read_lock(mm);
+	KUNIT_EXPECT_EQ(test, handle_mm_fault(vma, TEST_VA,
+			FAULT_FLAG_WRITE | FAULT_FLAG_REMOTE, NULL), (vm_fault_t)0);
+	mmap_read_unlock(mm);
+
+	kthread_use_mm(mm);
+	ret = test_mprotect(TEST_VA + SZ_64K, SZ_2M - SZ_64K, PROT_READ | PROT_WRITE);
+	kthread_unuse_mm(mm);
+	KUNIT_ASSERT_EQ(test, ret, 0L);
+	vma = test_vma_lookup(mm, TEST_VA);
+	KUNIT_ASSERT_NOT_NULL(test, vma);
+	KUNIT_ASSERT_EQ(test, vma->vm_end - vma->vm_start, (unsigned long)SZ_2M);
+	/* The first fault left a table, so no later fault can form a block. */
+	block_fill(test, vma, TEST_VA);
+	KUNIT_ASSERT_TRUE(test, pmd_table(*mm_find_pmd(mm, TEST_VA)));
+	/* Growing the VMA registered the mm for background collapse. */
+	KUNIT_EXPECT_TRUE(test, mm_flags_test(MMF_VM_HUGEPAGE, mm));
+	KUNIT_ASSERT_EQ(test, block_collapse(vma, TEST_VA), 0);
+	block_check(test, mm, TEST_VA);
+}
+
+/* Let the real khugepaged find a sparse table without any request. */
+static void user4k_block_khugepaged(struct kunit *test)
+{
+	struct vm_area_struct *vma = test_fault_vma(test, TEST_VA, SZ_2M);
+	unsigned long timeout = jiffies + 45 * HZ;
+	struct mm_struct *mm;
+	pmd_t *pmd;
+
+	KUNIT_ASSERT_NOT_NULL(test, vma);
+	mm = vma->vm_mm;
+	KUNIT_ASSERT_TRUE(test, contpte_anon_set_orders(test, 0, 0));
+	block_fill(test, vma, TEST_VA);
+	pmd = mm_find_pmd(mm, TEST_VA);
+	KUNIT_ASSERT_TRUE(test, pmd_table(*pmd));
+	WRITE_ONCE(huge_anon_orders_always, BIT(get_order(SZ_2M)));
+	mmap_read_lock(mm);
+	khugepaged_enter_vma(vma, vma->vm_flags);
+	mmap_read_unlock(mm);
+	KUNIT_ASSERT_TRUE(test, mm_flags_test(MMF_VM_HUGEPAGE, mm));
+	while (!pmd_trans_huge(READ_ONCE(*pmd)) && time_before(jiffies, timeout))
+		msleep(100);
+	/* Wait for the collapse to drop the lock before looking inside. */
+	mmap_write_lock(mm);
+	mmap_write_unlock(mm);
+	if (!pmd_trans_huge(READ_ONCE(*pmd))) {
+		kunit_skip(test, "khugepaged is not running");
+		return;
+	}
+	block_check(test, mm, TEST_VA);
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 512L);
+}
+
+static void user4k_block_reclaim_empty_pte(struct kunit *test)
+{
+	struct vm_area_struct *vma = test_fault_vma(test, TEST_VA, SZ_2M);
+	struct mm_struct *mm;
+	unsigned long pgtables_before;
+	unsigned long tail = TEST_VA + SZ_2M - SZ_4K;
+	phys_addr_t tail_pa;
+	vm_fault_t fault;
+	pmd_t *pmd;
+
+	KUNIT_ASSERT_NOT_NULL(test, vma);
+	mm = vma->vm_mm;
+	KUNIT_ASSERT_TRUE(test, contpte_anon_set_orders(test, BIT(get_order(SZ_2M)), 0));
+
+	/*
+	 * Establish a 2 MiB block, then demote and clear it in two 1 MiB halves
+	 * so an all-pte_none PTE table stays installed at the PMD even when
+	 * CONFIG_PT_RECLAIM is enabled.
+	 */
+	block_fault(test, vma, TEST_VA);
+	pgtables_before = mm_pgtables_bytes(mm);
+	mmap_read_lock(mm);
+	zap_vma_range(vma, TEST_VA, SZ_1M);
+	zap_vma_range(vma, TEST_VA + SZ_1M, SZ_1M);
+	mmap_read_unlock(mm);
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 0L);
+	pmd = mm_find_pmd(mm, TEST_VA);
+	KUNIT_ASSERT_NOT_NULL(test, pmd);
+	KUNIT_ASSERT_TRUE(test, pmd_table(*pmd));
+
+	/* Write-refaulting must reclaim the empty table and restore a 2 MiB block. */
+	block_fault(test, vma, TEST_VA + SZ_512K);
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 512L);
+	KUNIT_EXPECT_EQ(test, mm_pgtables_bytes(mm), pgtables_before);
+
+	/*
+	 * Contrasting case: keep a single populated PTE at slot 511 and write-fault
+	 * slot 0. The PMD must remain a table and leave slot 511 intact.
+	 */
+	mmap_read_lock(mm);
+	zap_vma_range(vma, TEST_VA, SZ_2M - SZ_4K);
+	mmap_read_unlock(mm);
+	KUNIT_ASSERT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 1L);
+	pmd = mm_find_pmd(mm, TEST_VA);
+	KUNIT_ASSERT_NOT_NULL(test, pmd);
+	KUNIT_ASSERT_TRUE(test, pmd_table(*pmd));
+	tail_pa = pte_phys_mm(mm, test_fault_entry(test, mm, tail));
+
+	mmap_read_lock(mm);
+	fault = handle_mm_fault(vma, TEST_VA,
+				FAULT_FLAG_WRITE | FAULT_FLAG_REMOTE, NULL);
+	mmap_read_unlock(mm);
+	KUNIT_ASSERT_EQ(test, fault & (VM_FAULT_ERROR | VM_FAULT_RETRY),
+			(vm_fault_t)0);
+	KUNIT_EXPECT_TRUE(test, pmd_table(*mm_find_pmd(mm, TEST_VA)));
+	KUNIT_EXPECT_EQ(test, pte_phys_mm(mm, test_fault_entry(test, mm, tail)),
+			tail_pa);
+	KUNIT_EXPECT_GT(test, get_mm_counter_sum(mm, MM_ANONPAGES), 1L);
+
+	mmap_read_lock(mm);
+	zap_vma_range(vma, TEST_VA, SZ_2M);
+	mmap_read_unlock(mm);
+	rcu_barrier();
+	KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_ANONPAGES), 0L);
+}
 #endif
 
 static void user4k_contpte_anon_fault_basic(struct kunit *test)
@@ -14892,10 +15530,10 @@ static void user4k_contpte_anon_fault_basic(struct kunit *test)
 		return;
 	}
 	KUNIT_ASSERT_TRUE(test, contpte_anon_set_orders(test, BIT(order), 0));
+	mmap_read_lock(mm);
 	KUNIT_EXPECT_EQ(test, thp_vma_allowable_orders(vma, vma->vm_flags,
 			TVA_SMAPS, THP_ORDERS_ALL), BIT(order));
 
-	mmap_read_lock(mm);
 	fault = handle_mm_fault(vma, TEST_VA + 5 * SZ_4K,
 				FAULT_FLAG_WRITE | FAULT_FLAG_REMOTE, NULL);
 	mmap_read_unlock(mm);
@@ -14964,6 +15602,7 @@ static void user4k_contpte_anon_madvise_policy(struct kunit *test)
 	vm_flags_set(vma_nohuge, VM_NOHUGEPAGE);
 	mmap_write_unlock(mm);
 
+	mmap_read_lock(mm);
 	KUNIT_EXPECT_EQ(test, thp_vma_allowable_orders(vma_plain, vma_plain->vm_flags,
 			TVA_SMAPS, THP_ORDERS_ALL), 0UL);
 	KUNIT_EXPECT_EQ(test, thp_vma_allowable_orders(vma_huge, vma_huge->vm_flags,
@@ -14971,7 +15610,6 @@ static void user4k_contpte_anon_madvise_policy(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, thp_vma_allowable_orders(vma_nohuge, vma_nohuge->vm_flags,
 			TVA_SMAPS, THP_ORDERS_ALL), 0UL);
 
-	mmap_read_lock(mm);
 	fault = handle_mm_fault(vma_plain, TEST_VA, FAULT_FLAG_WRITE | FAULT_FLAG_REMOTE, NULL);
 	mmap_read_unlock(mm);
 	KUNIT_ASSERT_EQ(test, fault & VM_FAULT_ERROR, (vm_fault_t)0);
@@ -15004,7 +15642,9 @@ static void user4k_contpte_anon_madvise_policy(struct kunit *test)
 		kthread_unuse_mm(mm);
 		KUNIT_ASSERT_EQ(test, mapped, addr);
 		KUNIT_EXPECT_EQ(test, ret_huge, 0L);
-		KUNIT_EXPECT_EQ(test, ret_collapse, (long)-EOPNOTSUPP);
+		/* Only blocks can be collapsed, and this range has no room for one. */
+		KUNIT_EXPECT_EQ(test, ret_collapse, IS_ENABLED(CONFIG_MM_SUBPAGE_PMD) ?
+				(long)-EINVAL : (long)-EOPNOTSUPP);
 		KUNIT_EXPECT_EQ(test, ret_nohuge, 0L);
 	}
 }
@@ -15237,9 +15877,7 @@ static void user4k_contpte_anon_fork_cow_pinned(struct kunit *test)
 
 	child = test_vma_mm(test);
 	KUNIT_ASSERT_NOT_NULL(test, child);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 
 	KUNIT_EXPECT_EQ(test, folio_mapcount(folio), (int)(2 * nr_ptes));
@@ -15307,9 +15945,7 @@ static void user4k_contpte_anon_fork_cow_pinned(struct kunit *test)
 
 	child = test_vma_mm(test);
 	KUNIT_ASSERT_NOT_NULL(test, child);
-	uprobe_start_dup_mmap();
-	ret = dup_mmap(child, mm);
-	uprobe_end_dup_mmap();
+	ret = test_dup_mmap(child, mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 
 	{
@@ -15538,6 +16174,7 @@ static struct kunit_case user4k_test_cases[] = {
 	KUNIT_CASE(user4k_anon_rmap_test),
 	KUNIT_CASE(user4k_anon_fork_rmap_test),
 	KUNIT_CASE(user4k_nonlinear_rmap_reuse_test),
+	KUNIT_CASE(user4k_nonlinear_referenced_single_vma_test),
 	KUNIT_CASE(user4k_dup_mmap_test),
 	KUNIT_CASE(user4k_anon_root_lifetime_test),
 	KUNIT_CASE(user4k_data_tlb_batch_test),
@@ -15564,6 +16201,7 @@ static struct kunit_case user4k_test_cases[] = {
 	KUNIT_CASE(user4k_shmem_replace_validity_test),
 	KUNIT_CASE(user4k_shmem_uffd_alias_test),
 	KUNIT_CASE(user4k_shmem_uffd_state_test),
+	KUNIT_CASE(user4k_shmem_uffd_swap_lock_test),
 #ifdef CONFIG_MIGRATION
 	KUNIT_CASE(user4k_shmem_uffd_migration_test),
 #endif
@@ -15600,6 +16238,7 @@ static struct kunit_case user4k_test_cases[] = {
 	KUNIT_CASE(user4k_insert_fragment_test),
 	KUNIT_CASE(user16k_insert_shared_test),
 	KUNIT_CASE(user4k_insert_range_test),
+	KUNIT_CASE(user4k_remap_vmalloc_test),
 	KUNIT_CASE(user4k_pfn_offset_test),
 	KUNIT_CASE(user4k_remap_pfn_range_test),
 	KUNIT_CASE(user4k_iomem_access_test),
@@ -15659,6 +16298,9 @@ static struct kunit_case user4k_test_cases[] = {
 	KUNIT_CASE(user4k_bio_fragments_test),
 	KUNIT_CASE(user4k_bio_trim_test),
 #endif
+#if IS_BUILTIN(CONFIG_FUSE_FS)
+	KUNIT_CASE(user4k_fuse_copy_test),
+#endif
 	KUNIT_CASE(user4k_fragment_permissions_test),
 	KUNIT_CASE(user16k_fragment_offset_test),
 #ifdef CONFIG_MIGRATION
@@ -15673,6 +16315,7 @@ static struct kunit_case user4k_test_cases[] = {
 	KUNIT_CASE(user4k_live_migration_test),
 	KUNIT_CASE(user4k_migration_wait_test),
 #endif
+	KUNIT_CASE(user4k_owner_free_inline_and_final),
 	KUNIT_CASE(user4k_anon_exit_test),
 	KUNIT_CASE(user4k_anon_remote_zap_test),
 #ifdef CONFIG_ARM64_CONTPTE
@@ -15687,6 +16330,11 @@ static struct kunit_case user4k_test_cases[] = {
 	KUNIT_CASE(user4k_block_prefault),
 	KUNIT_CASE(user4k_block_fork),
 	KUNIT_CASE(user4k_block_reclaim),
+	KUNIT_CASE(user4k_block_collapse),
+	KUNIT_CASE(user4k_block_collapse_refuse),
+	KUNIT_CASE(user4k_block_collapse_commit),
+	KUNIT_CASE_SLOW(user4k_block_khugepaged),
+	KUNIT_CASE(user4k_block_reclaim_empty_pte),
 #endif
 	KUNIT_CASE(user4k_contpte_anon_fault_basic),
 	KUNIT_CASE(user4k_contpte_anon_madvise_policy),

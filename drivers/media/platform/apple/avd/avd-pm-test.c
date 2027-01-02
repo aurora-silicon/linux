@@ -233,7 +233,7 @@ static void avd_pm_disable_forbidden_test(struct kunit *test)
 	pm_runtime_forbid(avd->dev);
 	KUNIT_EXPECT_TRUE(test, fixture->unmapped_active);
 	KUNIT_EXPECT_TRUE(test, avd->pm.dart_active);
-	avd_pm_perf_frame_start(avd, fixture, 5120, 2880, 1, 1);
+	avd_pm_perf_frame_start(avd, 5120, 2880, 1);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 0U);
 
@@ -559,11 +559,10 @@ static void avd_pm_perf_low_demand_test(struct kunit *test)
 {
 	struct avd_pm_test *fixture = test->priv;
 	struct avd_dev *avd = &fixture->avd;
-	int stream_a = 0;
 	unsigned int i;
 
 	/* Without a "perf" domain every call is a no-op. */
-	avd_pm_perf_frame_start(avd, &stream_a, 3840, 2160, 1, 1);
+	avd_pm_perf_frame_start(avd, 3840, 2160, 1);
 	avd_pm_perf_idle(avd);
 	avd_pm_perf_suspend(avd);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
@@ -574,21 +573,21 @@ static void avd_pm_perf_low_demand_test(struct kunit *test)
 
 	/* Steady 1080p60 (~125 Mpx/s), 1440p30 (~111 Mpx/s), and 4K30 (~249 Mpx/s) stay off. */
 	for (i = 0; i < 60; i++) {
-		avd_pm_perf_frame_start(avd, &stream_a, 1920, 1088, 1, 1);
+		avd_pm_perf_frame_start(avd, 1920, 1088, 1);
 		KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
 		avd_pm_perf_idle(avd);
 		avd_pm_test_now_ns += 16666667ULL;
 	}
 	avd_pm_test_now_ns += 1000ULL * NSEC_PER_MSEC;
 	for (i = 0; i < 30; i++) {
-		avd_pm_perf_frame_start(avd, &stream_a, 2560, 1440, 1, 1);
+		avd_pm_perf_frame_start(avd, 2560, 1440, 1);
 		KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
 		avd_pm_perf_idle(avd);
 		avd_pm_test_now_ns += 33333333ULL;
 	}
 	avd_pm_test_now_ns += 1000ULL * NSEC_PER_MSEC;
 	for (i = 0; i < 30; i++) {
-		avd_pm_perf_frame_start(avd, &stream_a, 3840, 2160, 1, 1);
+		avd_pm_perf_frame_start(avd, 3840, 2160, 1);
 		KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
 		avd_pm_perf_idle(avd);
 		avd_pm_test_now_ns += 33333333ULL;
@@ -601,17 +600,16 @@ static void avd_pm_perf_large_frame_test(struct kunit *test)
 {
 	struct avd_pm_test *fixture = test->priv;
 	struct avd_dev *avd = &fixture->avd;
-	int stream_a = 0;
 
 	avd_pm_test_enable_perf(avd);
 
 	/* Above-4K (5K) engages on the first frame and does not double-acquire while held. */
-	avd_pm_perf_frame_start(avd, &stream_a, 5120, 2880, 1, 1);
+	avd_pm_perf_frame_start(avd, 5120, 2880, 1);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 1U);
 
 	avd_pm_test_now_ns += 5ULL * NSEC_PER_MSEC;
-	avd_pm_perf_frame_start(avd, &stream_a, 5120, 2880, 2, 1);
+	avd_pm_perf_frame_start(avd, 5120, 2880, 2);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 1U);
 
@@ -636,7 +634,7 @@ static void avd_pm_perf_large_frame_test(struct kunit *test)
 
 	/* 8K also engages immediately; parking drops it synchronously. */
 	avd->pm.dart_active = true;
-	avd_pm_perf_frame_start(avd, &stream_a, 7680, 4320, 1, 1);
+	avd_pm_perf_frame_start(avd, 7680, 4320, 1);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 2U);
 	KUNIT_ASSERT_EQ(test, avd_pm_park(avd), 0);
@@ -650,14 +648,13 @@ static void avd_pm_perf_rate_hysteresis_test(struct kunit *test)
 {
 	struct avd_pm_test *fixture = test->priv;
 	struct avd_dev *avd = &fixture->avd;
-	int stream_a = 0;
 	unsigned int i;
 
 	avd_pm_test_enable_perf(avd);
 
 	/* Unthrottled 4K burst (>450 Mpx/s, >=112.5M px/window) engages perf mid-window. */
 	for (i = 0; i < 15; i++) {
-		avd_pm_perf_frame_start(avd, &stream_a, 3840, 2160, 1, 1);
+		avd_pm_perf_frame_start(avd, 3840, 2160, 1);
 		avd_pm_test_now_ns += 3ULL * NSEC_PER_MSEC;
 	}
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_rate_high);
@@ -666,20 +663,20 @@ static void avd_pm_perf_rate_hysteresis_test(struct kunit *test)
 
 	/* Roll over into a ~398 Mpx/s window (inside 350..450 Mpx/s hysteresis band). */
 	avd_pm_test_now_ns += AVD_PERF_WINDOW_MS * NSEC_PER_MSEC;
-	avd_pm_perf_frame_start(avd, &stream_a, 3840, 2160, 1, 1);
+	avd_pm_perf_frame_start(avd, 3840, 2160, 1);
 	for (i = 0; i < 11; i++) {
 		avd_pm_test_now_ns += 20ULL * NSEC_PER_MSEC;
-		avd_pm_perf_frame_start(avd, &stream_a, 3840, 2160, 1, 1);
+		avd_pm_perf_frame_start(avd, 3840, 2160, 1);
 	}
 	avd_pm_test_now_ns += 30ULL * NSEC_PER_MSEC;
-	avd_pm_perf_frame_start(avd, &stream_a, 3840, 2160, 1, 1);
+	avd_pm_perf_frame_start(avd, 3840, 2160, 1);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_rate_high);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 
 	/* Drop to 1080p30 (~63 Mpx/s): stays held through hold-down, then releases. */
 	for (i = 0; i < 30; i++) {
 		avd_pm_test_now_ns += 33333333ULL;
-		avd_pm_perf_frame_start(avd, &stream_a, 1920, 1088, 1, 1);
+		avd_pm_perf_frame_start(avd, 1920, 1088, 1);
 	}
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_rate_high);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
@@ -690,44 +687,73 @@ static void avd_pm_perf_concurrency_and_backlog_test(struct kunit *test)
 {
 	struct avd_pm_test *fixture = test->priv;
 	struct avd_dev *avd = &fixture->avd;
-	int stream_a = 0, stream_b = 0;
+	unsigned int i;
 
 	avd_pm_test_enable_perf(avd);
 
-	/* Simultaneous multi-stream frames engage immediately. */
-	avd_pm_perf_frame_start(avd, &stream_a, 1280, 720, 2, 2);
-	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	/*
+	 * Two light concurrent 1080p30 streams (~125 Mpx/s total, far below
+	 * the 450 Mpx/s threshold) must NOT raise the perf floor.
+	 */
+	for (i = 0; i < 30; i++) {
+		avd_pm_perf_frame_start(avd, 1920, 1088, 2);
+		KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
+		avd_pm_test_now_ns += 16666667ULL;
+		avd_pm_perf_frame_start(avd, 1920, 1088, 2);
+		KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
+		avd_pm_test_now_ns += 16666667ULL;
+	}
+	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 0U);
+	avd_pm_perf_suspend(avd);
+
+	/*
+	 * Two concurrent 4K24 streams (~398 Mpx/s total, matching single 4K50
+	 * below the 450 Mpx/s threshold) stay off by pixel rate.
+	 */
+	avd_pm_test_now_ns += 1000ULL * NSEC_PER_MSEC;
+	for (i = 0; i < 48; i++) {
+		avd_pm_perf_frame_start(avd, 3840, 2160, 2);
+		KUNIT_EXPECT_FALSE(test, avd->pm.perf_rate_high);
+		KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
+		avd_pm_test_now_ns += 20833334ULL;
+	}
+	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 0U);
+	avd_pm_perf_suspend(avd);
+
+	/*
+	 * Heavy multi-stream (2x 4K30 = ~498 Mpx/s > 450 Mpx/s) crosses the
+	 * 112.5 Mpx window threshold on the 14th frame (~217 ms from cold start).
+	 */
+	avd_pm_test_now_ns += 1000ULL * NSEC_PER_MSEC;
+	for (i = 0; i < 14; i++) {
+		avd_pm_perf_frame_start(avd, 3840, 2160, 2);
+		if (i < 13) {
+			KUNIT_EXPECT_FALSE(test, avd->pm.perf_rate_high);
+			KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
+		} else {
+			KUNIT_EXPECT_TRUE(test, avd->pm.perf_rate_high);
+			KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+		}
+		avd_pm_test_now_ns += 16666667ULL;
+	}
 	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 1U);
 	avd_pm_perf_suspend(avd);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_sync_puts, 1U);
 
-	/* Alternating streams on a 1-slot backend also trigger within a window. */
-	avd_pm_test_now_ns += 1000ULL * NSEC_PER_MSEC;
-	avd_pm_perf_frame_start(avd, &stream_a, 1280, 720, 1, 1);
-	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
-	avd_pm_test_now_ns += 16ULL * NSEC_PER_MSEC;
-	avd_pm_perf_frame_start(avd, &stream_b, 1280, 720, 1, 1);
-	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
-	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 2U);
-	avd_pm_perf_suspend(avd);
-
 	/* Queue backlog (>= AVD_PERF_INFLIGHT_HIGH) engages immediately. */
 	avd_pm_test_now_ns += 1000ULL * NSEC_PER_MSEC;
-	avd_pm_perf_frame_start(avd, &stream_a, 1920, 1088,
-				AVD_PERF_INFLIGHT_HIGH - 1, 1);
+	avd_pm_perf_frame_start(avd, 1920, 1088, AVD_PERF_INFLIGHT_HIGH - 1);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
-	avd_pm_perf_frame_start(avd, &stream_a, 1920, 1088,
-				AVD_PERF_INFLIGHT_HIGH, 1);
+	avd_pm_perf_frame_start(avd, 1920, 1088, AVD_PERF_INFLIGHT_HIGH);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
-	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 3U);
+	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 2U);
 	avd_pm_perf_idle(avd);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&avd->pm.perf_release_work));
 	/* New frame cancels pending delayed release and keeps the floor held. */
 	avd_pm_test_now_ns += 10ULL * NSEC_PER_MSEC;
-	avd_pm_perf_frame_start(avd, &stream_a, 1920, 1088,
-				AVD_PERF_INFLIGHT_HIGH, 1);
+	avd_pm_perf_frame_start(avd, 1920, 1088, AVD_PERF_INFLIGHT_HIGH);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&avd->pm.perf_release_work));
 	avd_pm_perf_idle(avd);
@@ -737,15 +763,14 @@ static void avd_pm_perf_concurrency_and_backlog_test(struct kunit *test)
 	flush_delayed_work(&avd->pm.perf_release_work);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&avd->pm.perf_release_work));
-	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 3U);
-	KUNIT_EXPECT_EQ(test, fixture->perf_sync_puts, 2U);
+	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 2U);
+	KUNIT_EXPECT_EQ(test, fixture->perf_sync_puts, 1U);
 }
 
 static void avd_pm_perf_idle_hold_release_test(struct kunit *test)
 {
 	struct avd_pm_test *fixture = test->priv;
 	struct avd_dev *avd = &fixture->avd;
-	int stream_a = 0;
 
 	avd_pm_test_enable_perf(avd);
 
@@ -755,7 +780,7 @@ static void avd_pm_perf_idle_hold_release_test(struct kunit *test)
 	 * ever runs. The delayed release must drop the perf reference once the
 	 * hold window expires.
 	 */
-	avd_pm_perf_frame_start(avd, &stream_a, 5120, 2880, 1, 1);
+	avd_pm_perf_frame_start(avd, 5120, 2880, 1);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 1U);
 
@@ -786,45 +811,38 @@ static void avd_pm_perf_clock_and_gap_reset_test(struct kunit *test)
 {
 	struct avd_pm_test *fixture = test->priv;
 	struct avd_dev *avd = &fixture->avd;
-	int stream_a = 0, stream_b = 0;
 	unsigned int i;
 
 	avd_pm_test_enable_perf(avd);
 
-	/* Engage high-rate and multi-stream demand inside one window. */
+	/* Engage high-rate demand inside one window. */
 	for (i = 0; i < 16; i++) {
-		avd_pm_perf_frame_start(avd, (i & 1) ? &stream_b : &stream_a,
-					3840, 2160, 1, 1);
+		avd_pm_perf_frame_start(avd, 3840, 2160, 1);
 		avd_pm_test_now_ns += 3ULL * NSEC_PER_MSEC;
 	}
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_rate_high);
-	KUNIT_EXPECT_TRUE(test, avd->pm.perf_window_multi);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 1U);
 
-	/* A gap >= 2 * window resets rate/multi state and releases on low load. */
+	/* A gap >= 2 * window resets rate state and releases on low load. */
 	avd_pm_test_now_ns += 2ULL * AVD_PERF_WINDOW_MS * NSEC_PER_MSEC;
-	avd_pm_perf_frame_start(avd, &stream_a, 1920, 1088, 1, 1);
+	avd_pm_perf_frame_start(avd, 1920, 1088, 1);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_rate_high);
-	KUNIT_EXPECT_FALSE(test, avd->pm.perf_window_multi);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 1U);
 
 	/* Re-engage high demand, then jump the clock backwards mid-window. */
 	for (i = 0; i < 16; i++) {
-		avd_pm_perf_frame_start(avd, (i & 1) ? &stream_b : &stream_a,
-					3840, 2160, 1, 1);
+		avd_pm_perf_frame_start(avd, 3840, 2160, 1);
 		avd_pm_test_now_ns += 3ULL * NSEC_PER_MSEC;
 	}
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_rate_high);
-	KUNIT_EXPECT_TRUE(test, avd->pm.perf_window_multi);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 2U);
 
 	avd_pm_test_now_ns = avd->pm.perf_window_start_ns - 50ULL * NSEC_PER_MSEC;
-	avd_pm_perf_frame_start(avd, &stream_a, 1920, 1088, 1, 1);
+	avd_pm_perf_frame_start(avd, 1920, 1088, 1);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_rate_high);
-	KUNIT_EXPECT_FALSE(test, avd->pm.perf_window_multi);
 	KUNIT_EXPECT_EQ(test, avd->pm.perf_hold_until_ns, 0ULL);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 2U);
@@ -835,12 +853,11 @@ static void avd_pm_perf_failed_park_and_recover_test(struct kunit *test)
 	struct avd_pm_test *fixture = test->priv;
 	struct avd_dev *avd = &fixture->avd;
 	struct iommu_domain domain = {};
-	int stream_a = 0;
 
 	avd_pm_test_enable_perf(avd);
 
 	/* Early -EHOSTDOWN return from avd_pm_park() still drops perf_held. */
-	avd_pm_perf_frame_start(avd, &stream_a, 5120, 2880, 1, 1);
+	avd_pm_perf_frame_start(avd, 5120, 2880, 1);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, avd_pm_park(avd), -EHOSTDOWN);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
@@ -850,7 +867,7 @@ static void avd_pm_perf_failed_park_and_recover_test(struct kunit *test)
 	/* Failed DART parking (-ENODEV) shuts down first, then drops perf_held. */
 	avd->pm.dart_active = true;
 	avd->domain = &domain;
-	avd_pm_perf_frame_start(avd, &stream_a, 5120, 2880, 1, 1);
+	avd_pm_perf_frame_start(avd, 5120, 2880, 1);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, avd_pm_recover(avd), -ENODEV);
 	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 1U);
@@ -862,7 +879,7 @@ static void avd_pm_perf_failed_park_and_recover_test(struct kunit *test)
 	/* Failed recovery reboot re-parks without double-putting perf_held. */
 	avd->domain = NULL;
 	fixture->boot_error = -ETIMEDOUT;
-	avd_pm_perf_frame_start(avd, &stream_a, 5120, 2880, 1, 1);
+	avd_pm_perf_frame_start(avd, 5120, 2880, 1);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, avd_pm_recover(avd), -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 3U);
@@ -876,13 +893,12 @@ static void avd_pm_perf_error_handling_test(struct kunit *test)
 {
 	struct avd_pm_test *fixture = test->priv;
 	struct avd_dev *avd = &fixture->avd;
-	int stream_a = 0;
 
 	avd_pm_test_enable_perf(avd);
 
 	/* Failed floor acquisition never sets perf_held or causes an unmatched put. */
 	fixture->perf_get_error = -EIO;
-	avd_pm_perf_frame_start(avd, &stream_a, 5120, 2880, 1, 1);
+	avd_pm_perf_frame_start(avd, 5120, 2880, 1);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 0U);
 	avd_pm_perf_idle(avd);
@@ -890,7 +906,7 @@ static void avd_pm_perf_error_handling_test(struct kunit *test)
 
 	/* Recovery once floor acquisition succeeds again. */
 	fixture->perf_get_error = 0;
-	avd_pm_perf_frame_start(avd, &stream_a, 5120, 2880, 1, 1);
+	avd_pm_perf_frame_start(avd, 5120, 2880, 1);
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 1U);
 	avd_pm_perf_suspend(avd);

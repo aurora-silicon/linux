@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Host tests for GP102/GP104/GP106/GP107 VBIOS MCLK, FBPA, PATRAM, and slave clock logic."""
+"""Host tests for GP102/GP104/GP106/GP107 VBIOS MCLK, FBPA, PATRAM, and PLL logic."""
 
 import argparse
 from pathlib import Path
@@ -45,6 +45,10 @@ def mutate(code, name):
         new = "\t\t/* mutated: fbp disable ignored */"
         assert old in code, "fbpa fuse mask target missing"
         return code.replace(old, new, 1)
+    if name == "truncate-pll-opp":
+        old = "best_khz++;"
+        assert old in code
+        return code.replace(old, "(void)0;", 1)
     if name == "drop-qdr-mr8-bits":
         old = "\t\tcfg->mr8 = (cur_mr8 & ~0x00000223U) |\n\t\t\t   ((wr & 0x10) >> 3) | ((cl & 0x10) >> 4) |\n\t\t\t   0x00000220U;"
         new = "\t\tcfg->mr8 = (cur_mr8 & ~0x00000003U) |\n\t\t\t   ((wr & 0x10) >> 3) | ((cl & 0x10) >> 4);"
@@ -77,6 +81,7 @@ typedef int64_t  s64;
 #define BIT(n) (1U << (n))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define U32_MAX ((u32)~0U)
+#define max_t(type, x, y) ({ type _x = (x); type _y = (y); _x > _y ? _x : _y; })
 #define min_t(type, x, y) ({ type _x = (x); type _y = (y); _x < _y ? _x : _y; })
 #define DIV_ROUND_CLOSEST_ULL(x, d) (((x) + ((d) / 2ULL)) / (d))
 static inline u64 div_u64(u64 a, u32 b) { return a / b; }
@@ -498,6 +503,8 @@ static ktime_t now_ms;
 #define usleep_range(a, b) ((void)0)
 #define udelay(us) ((void)0)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define gp100_clk_refresh_temp(c, p, uv, d) ((void)(c), (void)(p), (void)(uv), (void)(d), true)
+#define gp100_clk_device_lost(b) ((void)(b), false)
 """
 
 HARNESS_TESTS = r"""
@@ -1062,6 +1069,40 @@ static void test_gp107_gddr5_and_fbvddq_guard(void)
 	assert(target == 810);
 }
 
+static void test_pll_opp_roundtrip(void)
+{
+	const struct nvbios_pll pll = {
+		.refclk = 25000, .min_p = 1, .max_p = 2,
+		.vco1 = {
+			.min_freq = 900000, .max_freq = 1100000,
+			.min_inputfreq = 8000, .max_inputfreq = 9000,
+			.min_m = 3, .max_m = 3, .min_n = 108, .max_n = 132,
+		},
+	};
+	const u32 targets[] = { 1010000, 1000000, 505000, 500000, 1100000, 1200000 };
+
+	assert(!gp100_pll_calc_mnp(&pll, 449999, NULL, NULL, NULL));
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(targets); i++) {
+		u8 m, n, p, m2, n2, p2;
+		u32 opp, rate;
+		u64 numerator;
+
+		rate = gp100_pll_calc_mnp(&pll, targets[i], &m, &n, &p);
+		opp = gp100_pll_calc_mnp(&pll, targets[i], NULL, NULL, NULL);
+		assert(opp && opp == rate && opp <= targets[i]);
+		assert(gp100_pll_calc_mnp(&pll, opp, &m2, &n2, &p2) == rate);
+		assert(m == m2 && n == n2 && p == p2);
+		numerator = (u64)pll.refclk * n;
+		assert((u64)(opp - 1) * m * p < numerator);
+		assert((u64)opp * m * p >= numerator);
+	}
+
+	/* N = 121 needs the first whole kHz above 1008333 1/3. */
+	assert(gp100_pll_calc_mnp(&pll, 1008334, NULL, NULL, NULL) == 1008334);
+	assert(gp100_pll_calc_mnp(&pll, 1008333, NULL, NULL, NULL) == 1000000);
+}
+
 static void test_slave_clocks_and_bounds(void)
 {
 	u8 rom[0x400];
@@ -1099,7 +1140,7 @@ static void test_clock_read_errors(void)
 	struct gp100_clk_plan plan = { .m = 1, .n = 100, .p = 1, .khz = 2700000 };
 
 	/* An unreadable boot mux must not authorize PLL powerdown. */
-	assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+	assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000));
 	d.fail_reg = GPC_MUX;
 	d.fail_at = 1;
 	d.gpc_cfg_writes = 0;
@@ -1110,7 +1151,7 @@ static void test_clock_read_errors(void)
 	/* Keep cleanup pending through either failed configuration flush. */
 	for (u32 i = 1; i <= 2; i++) {
 		d.fail_at = 0;
-		assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+		assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000));
 		d.fail_reg = GPC_CFG;
 		d.fail_at = i;
 		d.reads = 0;
@@ -1123,7 +1164,7 @@ static void test_clock_read_errors(void)
 	d.fail_reg = GPC_SEL;
 	d.fail_at = 3;
 	d.reads = 0;
-	assert(gp100_clk_apply_gpcpll_locked(&clk, &plan) == -EIO);
+	assert(gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000) == -EIO);
 	assert(clk.cur_src == GP100_SRC_UNKNOWN && clk.gpcpll_dirty);
 	assert(d.clk_regs[GPC_CFG] & GP100_PLL_CFG_ENABLE);
 	assert(!gp100_clk_restore_boot_locked(&clk));
@@ -1152,7 +1193,7 @@ static void test_parked_pll_cleanup(void)
 	struct gp100_clk_plan plan = { .m = 1, .n = 100, .p = 1, .khz = 2700000 };
 
 	for (int i = 0; i < 3; i++) {
-		assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+		assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000));
 		d.gpc_cfg_writes = 0;
 		gp100_gpcpll_recover_locked(&clk);
 		assert(!d.gpc_cfg_writes && clk.gpcpll_dirty);
@@ -1207,7 +1248,7 @@ static void test_unverified_boost(void)
 
 	/* Hardware selected the PLL, but the last verified rate was idle. */
 	d.clk_regs[GPC_SEL] = clk.boot_nafll_sel;
-	assert(gp100_clk_apply_gpcpll_locked(&clk, &plan) == -EIO);
+	assert(gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000) == -EIO);
 	assert(d.clk_regs[GPC_SEL] & GP100_TRIM_GPC_NAFLL_SEL_EN);
 	assert(clk.cur_src == GP100_SRC_UNKNOWN && clk.cur_khz <= clk.sppll0_khz);
 	now_ms = 1001;
@@ -1248,7 +1289,7 @@ static void test_gpc_reselect(void)
 	};
 	struct gp100_clk_plan plan = { .m = 1, .n = 100, .p = 1, .khz = 2700000 };
 
-	assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+	assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000));
 
 	/* The select write succeeds but its readback still shows main. */
 	d.stale_main = true;
@@ -1257,7 +1298,7 @@ static void test_gpc_reselect(void)
 
 	/* The original coefficients alone cannot prove the PLL is selected. */
 	d.stale_main = false;
-	assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+	assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000));
 	assert(d.clk_regs[GPC_SEL] & GP100_TRIM_GPC_NAFLL_SEL_EN);
 	assert(d.clk_regs[GPC_CFG] & GP100_PLL_CFG_ENABLE);
 
@@ -1305,9 +1346,9 @@ static void test_gpc_restore(bool reject_main)
 
 	if (reject_main) {
 		/* The PLL locks but selecting it and rolling back both fail. */
-		assert(gp100_clk_apply_gpcpll_locked(&clk, &plan) == -EIO);
+		assert(gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000) == -EIO);
 	} else {
-		assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+		assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000));
 		d.reject_boot_mux = true;
 		assert(gp100_clk_restore_boot_locked(&clk) == -EIO);
 	}
@@ -1420,6 +1461,7 @@ int main(void)
 	test_gp104_inherited_nonqdr_stepdown();
 	test_gp106_gddr5_fixed_fbvddq();
 	test_gp107_gddr5_and_fbvddq_guard();
+	test_pll_opp_roundtrip();
 	test_slave_clocks_and_bounds();
 	puts("PASS: all nouveau GP102/GP104/GP106/GP107 host tests");
 	return 0;
@@ -1433,6 +1475,7 @@ def main():
     parser.add_argument("--mutation", choices=("drop-fbvddq-match-guard",
                                                "drop-gddr5-type04-req",
                                                "drop-fbpa-fuse-mask",
+                                               "truncate-pll-opp",
                                                "drop-qdr-mr8-bits",
                                                "drop-nonqdr-stepdown-r200"))
     args = parser.parse_args()

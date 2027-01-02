@@ -124,6 +124,16 @@
 			power-domains = <&ps_t8132_usb>;
 		};
 
+		atcphy0-t8142 {
+			compatible = "apple,t8142-atcphy";
+			power-domains = <&ps_t8132_usb>;
+		};
+
+		atcphy0-t8142-aon {
+			compatible = "apple,t8142-atcphy";
+			power-domains = <&ps_atc0_usb_aon_only>;
+		};
+
 		atcphy3-t6030-dp {
 			compatible = "apple,t6030-atcphy";
 			apple,idle-power-off;

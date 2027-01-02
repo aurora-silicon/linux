@@ -867,6 +867,18 @@ static struct dcp_cec *dcp_cec_ensure_state(struct apple_dcp *dcp)
 	return cec;
 }
 
+/*
+ * The DCP firmware offers its CEC interface on every HDMI processor, also on
+ * Macs whose built-in HDMI port has no CEC (Apple lists the Macs that have it
+ * at support.apple.com/108928; no M1 or M2 Mac does). The DT marks the ports
+ * that have it; on any other port the driver starts no CEC service and
+ * registers no adapter.
+ */
+static bool dcp_cec_hw_wired(const struct apple_dcp *dcp)
+{
+	return dcp && dcp->hdmi_cec;
+}
+
 static bool dcp_cec_classic_capable(struct apple_dcp *dcp)
 {
 	if (!dcp)
@@ -897,6 +909,8 @@ static bool dcp_cec_endpoint_supported(struct apple_dcp *dcp, u32 endpoint)
  */
 static bool dcp_cec_has_endpoint(struct apple_dcp *dcp)
 {
+	if (!dcp_cec_hw_wired(dcp))
+		return false;
 	if (!IS_ERR_OR_NULL(dcp->avep) &&
 	    dcp_cec_endpoint_supported(dcp, dcp->avep->endpoint))
 		return true;
@@ -1125,15 +1139,71 @@ void dcp_cec_pm_sleep(struct apple_dcp *dcp, bool sleep)
 			return;
 		cec->sleeping = false;
 		if (!cec->stopping && cec->adap) {
-			if (cec->srv && !cec->hpd_event_pending &&
+			bool fw_down = READ_ONCE(dcp->s2r_fw_down);
+
+			if (!fw_down && cec->srv && !cec->hpd_event_pending &&
 			    !cec->pa_event_pending)
 				cec->pa_reconcile_pending = true;
-			if (cec->srv || cec->pa_invalidate_pending ||
+			if ((!fw_down && cec->srv) ||
+			    cec->pa_invalidate_pending ||
 			    cec->hpd_event_pending || cec->pa_event_pending ||
 			    cec->la_sync_pending)
 				queue_work(system_dfl_wq, &cec->lifecycle_work);
 		}
 	}
+}
+
+/*
+ * Cold hibernation session drop: the old firmware's AFK endpoint was quiesced
+ * without running service teardown callbacks. Drop any stale CEC service pin
+ * synchronously without sending Close on the dead endpoint so post-hibernation
+ * wake waits cleanly for the restarted firmware's CEC announcement.
+ */
+void dcp_cec_hib_reset(struct apple_dcp *dcp)
+{
+	struct apple_epic_service *old = NULL;
+	struct apple_dcp_afkep *ep;
+	struct dcp_cec *cec;
+
+	if (!dcp || !dcp->cec)
+		return;
+
+	cec = dcp->cec;
+	scoped_guard(spinlock_irqsave, &cec->lock) {
+		old = cec->srv;
+		cec->srv = NULL;
+		cec->opened_gen = 0;
+		cec->open_attempted_gen = 0;
+		cec->close_gen++;
+		cec->tx_seq++;
+		cec->tx_pending = false;
+		cec->terminate_pending = false;
+		cec->hpd_event_pending = false;
+		cec->pa_event_pending = false;
+		cec->poll_pa_pending = false;
+		cec->pa_reconcile_pending = false;
+		cec->la_sync_pending = false;
+		cec->gen++;
+		if (!cec->stopping)
+			cec->pa_invalidate_pending = true;
+	}
+
+	scoped_guard(spinlock_irqsave, &cec->rx_lock) {
+		cec->rx_head = 0;
+		cec->rx_tail = 0;
+		cec->rx_count = 0;
+	}
+
+	cancel_work_sync(&cec->tx_work);
+	cancel_work_sync(&cec->lifecycle_work);
+	cancel_work_sync(&cec->rx_work);
+
+	if (old)
+		afk_service_put(old);
+
+	ep = xchg(&cec->owned_avep, NULL);
+	if (ep)
+		afk_quiesce(ep);
 }
 
 void dcp_cec_service_init(struct apple_epic_service *service, const char *name,
@@ -1143,7 +1213,8 @@ void dcp_cec_service_init(struct apple_epic_service *service, const char *name,
 	struct apple_epic_service *old = NULL;
 	struct dcp_cec *cec;
 
-	if (!dcp || dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA ||
+	if (!dcp_cec_hw_wired(dcp) ||
+	    dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA ||
 	    READ_ONCE(dcp->active_typec_route) ||
 	    !dcp_cec_endpoint_supported(dcp, service->ep->endpoint))
 		return;
@@ -1496,7 +1567,8 @@ int dcp_cec_init_avep(struct apple_dcp *dcp)
 	u32 endpoint;
 	int ret;
 
-	if (!dcp || dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA ||
+	if (!dcp_cec_hw_wired(dcp) ||
+	    dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA ||
 	    !IS_ERR_OR_NULL(dcp->avep))
 		return 0;
 

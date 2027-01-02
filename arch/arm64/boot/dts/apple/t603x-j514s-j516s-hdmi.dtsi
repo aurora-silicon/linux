@@ -35,6 +35,7 @@
 
 &dcpext {
 	apple,connector-type = "HDMI-A";
+	apple,hdmi-cec;
 
 	/* HDMI HPD, also used as the hotplug interrupt */
 	hdmi-hpd-gpios = <&pinctrl_aop 47 GPIO_ACTIVE_HIGH>;

@@ -11,3 +11,4 @@
 #define EOVERFLOW 75
 #define EOPNOTSUPP 95
 #define ENODATA 61
+#define EBADMSG 74

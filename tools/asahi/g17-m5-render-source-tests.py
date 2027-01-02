@@ -104,7 +104,7 @@ def structural(mutation):
         // Publish a single-render firmware-source snapshot only after `announce_publication`
         // has exposed the retained pair and rung the doorbell (matching compute publication),
         // so a direct consumer never observes a kick before outer exposure or after an error.
-        if m5 && !packet.cancel_requested() {
+        if (m5 || self.firmware_render_sources) && !packet.cancel_requested() {
             if let Some(fragment) = fragment {
                 packet.completion.note_source_published(crate::g17::fence::PublishedSource {
                     epoch,
@@ -119,7 +119,7 @@ def structural(mutation):
                     packet.completion.clear_source_published();
                 }
             }
-        }''', '''        if m5 && !packet.cancel_requested() {
+        }''', '''        if (m5 || self.firmware_render_sources) && !packet.cancel_requested() {
             if let Some(fragment) = fragment {
                 packet.completion.note_source_published(crate::g17::fence::PublishedSource {
                     epoch,
@@ -147,7 +147,7 @@ def structural(mutation):
             '.push(Active {', 'epoch,', 'fragment_kick.commit();',
             'packet.completion.note_render_publication(fragment);',
             'self.announce_publication(',
-            'if m5 && !packet.cancel_requested() {', 'note_source_published(',
+            'if (m5 || self.firmware_render_sources) && !packet.cancel_requested() {', 'note_source_published(',
             'readers: self.source_readers.clone(),', 'render: true,',
             'if packet.cancel_requested() {\n                    packet.completion.clear_source_published();')
 
@@ -236,7 +236,7 @@ def structural(mutation):
             'self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())',
             '&& self.context.execution_share_id() != 0')
 
-    direct_resolve = item(runtime, 'fn resolve_direct_sources(')
+    direct_resolve = item(runtime, "fn resolve_direct_sources<'a>(")
     direct_resolve = mutate(direct_resolve, '''                if published.render && !same_execution {
                     return None;
                 }''', '', mutation, 'direct-render-ignores-exec-share')
@@ -264,21 +264,21 @@ def structural(mutation):
     consumer = item(runtime, 'fn publish_compute_inputs(')
     consumer = mutate(consumer, '                    source.submission.note_firmware_consumer();\n', '',
                       mutation, 'consumer-unmarked')
-    consumer = mutate(consumer, '''            if found_members < needed {
-                return Err(EAGAIN);
-            }''', '', mutation, 'multi-skips-member-count-check')
+    consumer = mutate(consumer, '''                if found_members < needed {
+                    return Err(EAGAIN);
+                }''', '', mutation, 'multi-skips-member-count-check')
     consumer = mutate(consumer, 'merged.insert_kick_order(dependency)?;',
                       'merged.insert(sequence, dependency)?;',
                       mutation, 'publish-inputs-zero-seq')
-    consumer = mutate(consumer, '''                if render_sources & (1u64 << index) != 0 && !same_execution {
-                    return Err(EINVAL);
-                }''', '', mutation, 'publish-render-ignores-exec-share')
+    consumer = mutate(consumer, '''                    if render_sources & (1u64 << index) != 0 && !same_execution {
+                        return Err(EINVAL);
+                    }''', '', mutation, 'publish-render-ignores-exec-share')
     ordered('runtime.rs', consumer,
             'merged.insert_kick_order(*dependency)?;',
             'queue.source_dependency_counted(', 'render_source_dependencies(',
             'render_snapshot_dependency(source, generation, &packet.context)?',
             'if source.submission.source_status()? {',
-            'if found_members < needed {\n                return Err(EAGAIN);',
+            'if found_members < needed {\n                    return Err(EAGAIN);',
             'if render_sources & (1u64 << index) != 0 && !same_execution {',
             'merged.insert_kick_order(dependency)?;',
             'self.publish_compute_raw(', 'if packet.is_published() {',
@@ -374,10 +374,10 @@ def build_rust_harness(mutation):
                          'if !active.packet.completion.is_input_source(&source.submission) {',
                          mutation, 'render-dep-includes-stamps-owed')
     dep_counted = mutate(dep_counted, '''            if !Arc::ptr_eq(active.packet.completion.status(), status)
-                || !m5
+                || !allow_render
                 || !active.packet.context.shares_execution(consumer)
             {''',
-                         '''            if !m5
+                         '''            if !allow_render
                 || !active.packet.context.shares_execution(consumer)
             {''', mutation, 'skip-vm-check')
     dep_counted = mutate(dep_counted, '''                || !active.packet.context.shares_execution(consumer)
@@ -633,8 +633,8 @@ impl Submission {{
     }}
     {host(sub_ready_fences)}
     {host(sub_set_published)}
-    {host(sub_set_published_multi).replace("else if state.published_multi.push(source, GFP_KERNEL).is_err() {\n            self.published_epoch.store(0, Ordering::Release);\n            return;\n        }", "else { state.published_multi.push(source); }")}
-    {host(sub_published_sources).replace("KVec<PublishedSource>", "Vec<PublishedSource>").replace("return out.push(source.clone(), GFP_KERNEL).is_ok();", "out.push(source.clone()); return true;").replace("if out.reserve(state.published_multi.len(), GFP_KERNEL).is_err() {\n            return false;\n        }", "out.reserve(state.published_multi.len());").replace("if out.push_within_capacity(source.clone()).is_err() {\n                out.clear();\n                return false;\n            }", "out.push(source.clone());")}
+    {host(sub_set_published_multi).replace("else if state.published_multi.push_within_capacity(source).is_err() {\n            self.published_epoch.store(0, Ordering::Release);\n            return;\n        }", "else { state.published_multi.push(source); }")}
+    {host(sub_published_sources).replace("KVec<PublishedSource>", "Vec<PublishedSource>").replace("return out.push_within_capacity(source.clone()).is_ok();", "if out.len() == out.capacity() { return false; } out.push(source.clone()); return true;").replace("if out.push_within_capacity(source.clone()).is_err() {\n                out.clear();\n                return false;\n            }", "out.push(source.clone());")}
     {host(sub_set_ready)}
 }}
 struct FakeAggregate(Arc<Submission>);
@@ -677,7 +677,7 @@ struct Pair {{
     active: Tracker<Active>, replay: Tracker<()>, quarantined: bool, memory: Memory, pair_qids: [u8; 2],
     source_readers: Arc<AtomicU32>, source_hint: ReaderHint, channel_error: bool,
     displaced: Option<()>, previous: Option<Previous>, context_update: bool, idle: bool,
-    owner: Option<u64>, ctx: Arc<Context>,
+    owner: Option<u64>, ctx: Arc<Context>, firmware_render_sources: bool,
 }}
 impl Pair {{
     fn qids(&self) -> [u8; 2] {{ self.pair_qids }}
@@ -734,7 +734,7 @@ fn pair(source: &Arc<Submission>, status: &Arc<VmStatus>, epoch: u64) -> Pair {{
         replay: Tracker(Vec::new()), quarantined: false, memory: Memory {{ graph: Graph {{ m5: true }} }},
         pair_qids: [12, 13], source_readers: Arc::new(AtomicU32::new(0)), source_hint: ReaderHint {{ possible: false }},
         channel_error: false, displaced: None, previous: None, context_update: false, idle: true,
-        owner: None, ctx: Arc::new(Context {{ share: 9 }}),
+        owner: None, ctx: Arc::new(Context {{ share: 9 }}), firmware_render_sources: false,
     }}
 }}
 
@@ -894,9 +894,16 @@ fn main() {{
     source.submission.failed.store(false, Ordering::Release);
     assert_eq!(readers(&p), 0);
 
-    // 2e. Not an M5 graph: never a render source. A source on no active group: not here.
+    // 2e. Non-M5 without firmware_render_sources: refused; T6041 (firmware_render_sources=true) allowed.
     p.memory.graph.m5 = false;
     assert_eq!(p.source_dependency(&source, &vm, 7, &consumer).err(), Some(EINVAL));
+    p.firmware_render_sources = true;
+    {{
+        let (_, dependency, _, _, hold, shared) = p.source_dependency(&source, &vm, 7, &consumer).unwrap().unwrap();
+        assert_eq!((dependency, shared), (KickDependency {{ qid: 13, kick: 71 }}, true));
+        drop(hold);
+    }}
+    p.firmware_render_sources = false;
     p.memory.graph.m5 = true;
     let elsewhere = Source {{ submission: Submission::new() }};
     assert!(p.source_dependency(&elsewhere, &vm, 7, &consumer).unwrap().is_none());
@@ -1000,7 +1007,7 @@ fn main() {{
     }});
     assert!(sub2.published_source(7).is_none(), "multi-member source must not publish a single-kick snapshot");
     assert!(!sub2.has_published_epoch(7), "partial multi-member source must not expose published_epoch before all members publish");
-    let mut multi_out = Vec::new();
+    let mut multi_out = Vec::with_capacity(2);
     assert!(!sub2.published_sources(7, &mut multi_out));
     sub2.set_published(PublishedSource {{
         epoch: 7, published: 100, dependency: KickDependency {{ qid: 6, kick: 100 }}, stamp_va: 0,

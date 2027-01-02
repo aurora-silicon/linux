@@ -92,8 +92,10 @@ pub(crate) struct BoardV27_2 {
     pub(crate) chip: &'static hw::HwConfigV27_2,
     /// The family's record layout.
     pub(crate) layout: &'static g14_v27_2_abi::Layout,
-    /// ID register +0x18 (G14X engine counts).
+    /// ID register +0x18 (G14X engine counts, G13 engine base nibbles).
     pub(crate) id_unk18: u32,
+    /// ID register +0x1c (G13 engine multiplier nibbles).
+    pub(crate) id_clusters: u32,
 }
 
 /// Firmware-visible facts of the root's queue that every compute command names.
@@ -609,6 +611,21 @@ impl CommandPool {
         Ok(true)
     }
 
+    /// When the firmware started and ended slot `i`'s retired command, in ticks of the base
+    /// clock, from the kernel timestamp pair its Timestamp operations write. Zero for a stamp
+    /// it did not write: the pair is cleared for each use.
+    pub(crate) fn stage_times(&self, i: usize) -> Result<[u64; 2]> {
+        if i >= POOL_SLOTS { return Err(EINVAL); }
+        let p = g14_v27_2_abi::pool_command(i, g14_v27_2_abi::published_buffer(self.published, i));
+        let pair = &self.stamps.as_slice()[p * 0x80..][..16];
+        crate::pgtable::clean_invalidate_poc(pair.as_ptr(), pair.len());
+        crate::pgtable::poc_barrier();
+        let word = |at: usize| -> Result<u64> {
+            Ok(u64::from(self.stamps.shared_index(p * 0x80 + at)?.load(Ordering::Relaxed)))
+        };
+        Ok([word(0)? | word(4)? << 32, word(8)? | word(12)? << 32])
+    }
+
     /// Slot `i`'s record count (+0xc), its retirement cursor and whether the firmware still
     /// holds it in the queue's tracking list (+0x94), for a stall report.
     pub(crate) fn describe(&self, i: usize) -> Result<(u32, u32, u32)> {
@@ -640,7 +657,7 @@ pub(crate) enum FirmwareEvent {
     /// attributed the stop to, -1 for none.
     Timeout { slot: i32 },
     Grow(GrowRequest),
-    ChannelError,
+    ChannelError([u32; 4]),
     Notification,
 }
 
@@ -651,8 +668,7 @@ pub(crate) struct ControlReply<'a> {
 }
 
 impl ControlReply<'_> {
-    pub(crate) fn grow(self, request: GrowRequest, granted: bool) -> Result {
-        let record = request.reply(granted);
+    pub(crate) fn send(self, record: [u32; 16]) -> Result {
         let at = self.cursor as usize * core::mem::size_of_val(&record);
         for (index, word) in record.into_iter().enumerate() {
             self.ring.shared_index(at + index * 4)?.store(word, Ordering::Relaxed);
@@ -896,23 +912,67 @@ impl RootV27_2 {
     /// result says it may mix two ticks (`false`).
     fn perf_snapshot(&self)
         -> Result<([u32; g14_v27_2_abi::PERF_WORDS.len()], [u32; 3], bool)> {
-        use g14_v27_2_abi::{PERF_WORDS, POWER_AVERAGE_MW, POWER_LIMIT_LOSS, POWER_SEQUENCE};
-        const TRIES: usize = 4;
+        use g14_v27_2_abi::{PERF_WORDS, POWER_AVERAGE_MW, POWER_LIMIT_LOSS};
         let mut words = [0; PERF_WORDS.len()];
         let mut power = [0; 3];
-        for _ in 0..TRIES {
-            let before = Self::fresh_word(&self.power, POWER_SEQUENCE)?;
-            for (word, value) in PERF_WORDS.iter().zip(words.iter_mut()) {
-                let at = self.layout.controller_at(word.offset).ok_or(EINVAL)?;
-                *value = Self::fresh_word(&self.controller, at)?;
+        let (sequence, settled) = self.read_tick(|| {
+            for (index, value) in words.iter_mut().enumerate() {
+                *value = self.perf_word(index)?;
             }
-            power = [before, Self::fresh_word(&self.power, POWER_LIMIT_LOSS)?,
-                     Self::fresh_word(&self.power, POWER_AVERAGE_MW)?];
-            if before & 1 == 0 && Self::fresh_word(&self.power, POWER_SEQUENCE)? == before {
-                return Ok((words, power, true));
+            power[1] = Self::fresh_word(&self.power, POWER_LIMIT_LOSS)?;
+            power[2] = Self::fresh_word(&self.power, POWER_AVERAGE_MW)?;
+            Ok(())
+        })?;
+        power[0] = sequence;
+        Ok((words, power, settled))
+    }
+
+    /// The power tick's sequence count: odd while a tick updates the controller.
+    pub(crate) fn tick_sequence(&self) -> Result<u32> {
+        Self::fresh_word(&self.power, g14_v27_2_abi::POWER_SEQUENCE)
+    }
+
+    /// Word `index` of `g14_v27_2_abi::PERF_WORDS`.
+    fn perf_word(&self, index: usize) -> Result<u32> {
+        let word = g14_v27_2_abi::PERF_WORDS.get(index).ok_or(EINVAL)?;
+        Self::fresh_word(&self.controller, self.layout.controller_at(word.offset).ok_or(EINVAL)?)
+    }
+
+    /// Runs `read` until no power tick ran during it. Returns the tick's sequence count and
+    /// whether that worked: after the last try `read` may have mixed two ticks.
+    fn read_tick(&self, mut read: impl FnMut() -> Result) -> Result<(u32, bool)> {
+        const TRIES: usize = 4;
+        let mut before = 0;
+        for _ in 0..TRIES {
+            before = self.tick_sequence()?;
+            read()?;
+            if before & 1 == 0 && self.tick_sequence()? == before {
+                return Ok((before, true));
             }
         }
-        Ok((words, power, false))
+        Ok((before, false))
+    }
+
+    /// The sequence count and the words of the last power tick that `g14_v27_2_abi::Usage` is
+    /// made from, from memory only. `None` when every try met a tick in progress.
+    pub(crate) fn usage_words(&self) -> Result<Option<(u32, [u32; 4])>> {
+        const WORDS: [usize; 4] = [
+            g14_v27_2_abi::perf_index("busy_pct"), g14_v27_2_abi::perf_index("state"),
+            g14_v27_2_abi::perf_index("target"), g14_v27_2_abi::perf_index("power_mw"),
+        ];
+        let mut words = [0; WORDS.len()];
+        let (sequence, settled) = self.read_tick(|| {
+            for (index, value) in WORDS.iter().zip(words.iter_mut()) {
+                *value = self.perf_word(*index)?;
+            }
+            Ok(())
+        })?;
+        Ok(settled.then_some((sequence, words)))
+    }
+
+    /// The frequency of a performance state, in Hz; zero where the table has none.
+    pub(crate) fn pstate_hz(&self, state: u32) -> u64 {
+        self.graph.dyncfg.pwr.perf_states.get(state as usize).map_or(0, |s| u64::from(s.freq_hz))
     }
 
     /// Logs the firmware's last operating-point decision (`perf_snapshot`), from memory only.
@@ -1203,7 +1263,9 @@ impl RootV27_2 {
             EventKind::Timeout => FirmwareEvent::Timeout {
                 slot: word(g14_v27_2_abi::TIMEOUT_SLOT_OFFSET)? as i32,
             },
-            EventKind::ChannelError => FirmwareEvent::ChannelError,
+            EventKind::ChannelError => FirmwareEvent::ChannelError([
+                word(4)?, word(8)?, word(0x0c)?, word(0x10)?,
+            ]),
             EventKind::Notification => FirmwareEvent::Notification,
         };
         Ok(Some((read, kind, event)))
@@ -1513,13 +1575,15 @@ impl RootV27_2 {
             return Err(EINVAL);
         }
         // Alarm sensors: the chip's fast-die selection per die, inside its sensor inventory (the
-        // 13.5 fast_sensor_mask_alt; a selection outside it is refused). The
-        // G13G/G14G layout holds one die of at most 32 sensors.
+        // 13.5 fast_sensor_mask_alt; a selection outside it is refused).
         let sensors = cfg.fast_sensor_mask;
         let inventory = cfg.fast_sensor_mask_alt;
-        if sensors[0] == 0 || (0..2).any(|die| (sensors[die] & !inventory[die]) != 0)
-            || (layout.die1_words.is_none()
-                && ((sensors[1] | inventory[1]) != 0 || ((sensors[0] | inventory[0]) >> 32) != 0)) {
+        if !g14_v27_2_abi::sensor_masks_valid(
+            sensors,
+            inventory,
+            layout.sensor_entries,
+            layout.die1_words.is_some(),
+        ) {
             return Err(EINVAL);
         }
         // The SRAM voltage of each operating point and voltage lane: published by the loader
@@ -1593,29 +1657,58 @@ impl RootV27_2 {
                 RegisterBaseV27_2::Sgx(offset) => board.sgx + offset,
             };
             let Some(va_offset) = reg.install else { continue; };
-            let subpage = physical as usize & mmu::UAT_PGMSK;
-            let span = (subpage + reg.size as usize + mmu::UAT_PGMSK) & !mmu::UAT_PGMSK;
+            let win = g14_v27_2_abi::register_window_layout(
+                physical,
+                reg.size,
+                reg.die_stride,
+                mmu::UAT_PGMSK,
+            )
+            .ok_or(EINVAL)?;
             let writable = mode(reg.slot) == 2;
-            let page_start = physical - subpage as u64;
+            let prot = if writable { mmu::PROT_FW_MMIO_RW } else { mmu::PROT_FW_MMIO_RO };
+            let page_start = physical - win.subpage as u64;
             let va = match va_offset {
                 0 => io_va,
                 offset => IOVA_KERN_MMIO_RANGE.start + offset,
             };
             let page = graph.uat.kernel_vm().map_io(
-                graph.dev.as_ref().as_ref(), va, page_start as usize, span,
-                if writable { mmu::PROT_FW_MMIO_RW } else { mmu::PROT_FW_MMIO_RO },
+                graph.dev.as_ref().as_ref(), va, page_start as usize, win.range_span, prot,
             )?;
-            if page.translate_offset(subpage)? != physical
-                || page.translate_offset(subpage + reg.size as usize - 1)? != physical + u64::from(reg.size) - 1 {
+            if page.translate_offset(win.subpage)? != physical
+                || page.translate_offset(win.subpage + reg.size as usize - 1)?
+                    != physical + u64::from(reg.size) - 1
+            {
                 return Err(EINVAL);
             }
-            write_record(&mut hw[TABLE_OFFSET + RECORD_BYTES * reg.slot..], physical,
-                page.iova() + subpage as u64, reg.size, reg.size, reg.relative, mode(reg.slot))
-                .map_err(|_| EINVAL)?;
-            if va_offset == 0 {
-                io_va = io_va.checked_add(span as u64).ok_or(EOVERFLOW)?;
-            }
+            let first_iova = page.iova() + win.subpage as u64;
             register_mappings.push(page, GFP_KERNEL)?;
+            if let Some(physical2) = win.second_physical {
+                let va2 = va.checked_add(win.range_span as u64).ok_or(EOVERFLOW)?;
+                let page2 = graph.uat.kernel_vm().map_io(
+                    graph.dev.as_ref().as_ref(), va2, physical2 as usize, win.range_span, prot,
+                )?;
+                if page2.iova() != va2
+                    || page2.translate_offset(0)? != physical2
+                    || page2.translate_offset(reg.size as usize - 1)?
+                        != physical2 + u64::from(reg.size) - 1
+                {
+                    return Err(EINVAL);
+                }
+                register_mappings.push(page2, GFP_KERNEL)?;
+            }
+            write_record(
+                &mut hw[TABLE_OFFSET + RECORD_BYTES * reg.slot..],
+                physical,
+                first_iova,
+                win.total_size,
+                win.range_size,
+                reg.relative,
+                mode(reg.slot),
+            )
+            .map_err(|_| EINVAL)?;
+            if va_offset == 0 {
+                io_va = io_va.checked_add(win.total_span as u64).ok_or(EOVERFLOW)?;
+            }
         }
         // The Fender SRAM the hardware block names (sgx_sram_ptr), in a mapping of its own,
         // apart from its register-table slot.
@@ -1690,13 +1783,19 @@ impl RootV27_2 {
         if g13 {
             // Inline words for G13 (T8103/T600x) firmware 27.2: derived from the 13.5
             // configuration and the chip's register capabilities (no CRE on G13).
+            let g13_masks = g14_v27_2_abi::g13_kick_masks(board.id_unk18, board.id_clusters);
+            let [ta_mask, frag_mask, comp_mask] = if g13_masks.contains(&0) {
+                [3, 7, 7]
+            } else {
+                g13_masks
+            };
             for (at, v) in [
                 // Sleep/wake handler and RTKit power callback enables matching G14.
                 (0xfc0, 1u32), (0xfc4, 1), (0xfd8, 1), (0xfdc, 1), (0xfe4, 1), (0xfec, 24000),
                 (0xff0, 1), (0xff4, pwr.power_sample_period), (0xffc, 1), (0x1000, 1), (0x1004, 1),
                 (0x1020, 0x1f), (0x1050, 1), (0x1054, 1), (0x1068, 0x31), (0x1088, 1),
                 (0x10a4, id.num_frags * id.num_clusters),
-                (0x2664, cfg.max_num_gps), (0x2668, 3), (0x266c, 7), (0x2670, 7),
+                (0x2664, cfg.max_num_gps), (0x2668, ta_mask), (0x266c, frag_mask), (0x2670, comp_mask),
                 (0x2684, id.total_active_cores),
                 (0x268c, 1), (0x26a8, 0xe_0000),
                 (0x26b0, 1), (0x26b4, 1), (0x26b8, 0), (0x26c0, 1), (0x26c4, 1),
@@ -1987,6 +2086,14 @@ impl RootV27_2 {
             // Shared across G13 and G14 so G13 keeps the same 100-poll TA interval (0x99c).
             // A word without a known place in the family's Globals stays zero.
             for (offset, value) in g14_v27_2_abi::GLOBALS_PROGRESS {
+                if let Some(offset) = layout.globals_at(offset) {
+                    put32(data, offset, value);
+                }
+            }
+            let (soft, kill) = g14_v27_2_abi::compute_watchdog_limits(
+                crate::g14_v27_2::allow_render_compute_overlap(cfg),
+            );
+            for (offset, value) in [(0x9c8usize, soft), (0x9cc, kill)] {
                 if let Some(offset) = layout.globals_at(offset) {
                     put32(data, offset, value);
                 }

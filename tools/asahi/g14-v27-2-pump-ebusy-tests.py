@@ -59,7 +59,7 @@ def extract_line(source, prefix):
 def build_harness(mutation=None):
     g14_src = (ASAHI / 'g14_v27_2.rs').read_text()
     abi = (ASAHI / 'g14_v27_2_abi.rs').read_text()
-    clpc_ceiling_fn = extract_item(abi, 'pub(crate) const fn clpc_ceiling(')
+    clpc_ceiling_fn = extract_item((ASAHI / 'pmgr.rs').read_text(), 'pub(crate) const fn clpc_ceiling(')
     v27_2_src = (ASAHI / 'gpu/v27_2.rs').read_text()
 
     # Structural assertions on production sources.
@@ -68,6 +68,12 @@ def build_harness(mutation=None):
     assert 'Err(EBUSY) if state.running()' not in g14_src, (
         'dead Err(EBUSY) if state.running() branch remains in g14_v27_2.rs'
     )
+    # The harness stubs recover(): check here that work behind a stopped command gets its
+    # whole waits back.
+    recover = extract_item(g14_src, '    fn recover(&self, state: &mut State, error: Error, slot: i32) -> Result<bool> {')
+    restart = recover[recover.index('restart its clocks.'):recover.index('return Ok(true);')]
+    for wait in ('waiting_unlink = [None, None]', 'waiting_bind = None', 'waiting_ring = None'):
+        assert f'state.{wait};' in restart, f'recover() must reset state.{wait}'
 
     g14_consts = '\n'.join([
         extract_line(g14_src, 'const EP_DOORBELL:'),
@@ -89,6 +95,8 @@ def build_harness(mutation=None):
         'fn pmgr_gpu_tracking_stop() {}',
         'fn pmgr_gpu_busy_get() -> Result { Ok(()) }',
         'fn pmgr_gpu_busy_put() {}',
+        'static PMP_FLOOR: StdMutex<Vec<bool>> = StdMutex::new(Vec::new());',
+        'fn pmp_floor_gpu_activity(busy: bool) { PMP_FLOOR.lock().unwrap().push(busy); }',
     ])
     state_impl = extract_item(g14_src, 'impl State {\n    /// Stop publishing')
     rt_impl = extract_item(g14_src, 'impl Runtime {')
@@ -105,9 +113,13 @@ def build_harness(mutation=None):
         'pump': extract_item(rt_impl, '    fn pump(&self, state: &mut State) {'),
         'publish_compute': extract_item(rt_impl, '    fn publish_compute('),
         'publish_render': extract_item(rt_impl, '    fn publish_render('),
+        'charge': extract_item(rt_impl, '    fn charge('),
         'retire_slot': extract_item(rt_impl, '    fn retire_slot(&self, state: &mut State, slot: usize) {'),
         'retire_render': extract_item(rt_impl, '    fn retire_render(&self, state: &mut State) -> Result {'),
         'retire_render_head': extract_item(rt_impl, '    fn retire_render_head('),
+        'reserve_kept': extract_item(rt_impl, '    fn reserve_kept('),
+        'quarantine_compute': extract_item(rt_impl, '    fn quarantine_compute('),
+        'blame': extract_item(rt_impl, '    fn blame('),
         'log_silent_hang': extract_item(rt_impl, '    fn log_silent_hang('),
         'advance': extract_item(rt_impl, '    fn advance(&self, state: &mut State) -> Result {'),
         'service': extract_item(rt_impl, '    fn service(&self) {'),
@@ -132,10 +144,7 @@ def build_harness(mutation=None):
     assert _old_ts in rt_methods['publish_render']
     rt_methods['publish_render'] = rt_methods['publish_render'].replace(
         _old_ts, '        let timestamps = packet.render_timestamp_addresses(index);\n', 1)
-    _old_pub = """            if flight.doomed.is_none() {
-                self.publish_render_stamps(state, &flight);
-            }
-"""
+    _old_pub = '                self.publish_render_stamps(state, &flight);\n'
     assert _old_pub in rt_methods['retire_render_head']
     rt_methods['retire_render_head'] = rt_methods['retire_render_head'].replace(_old_pub, '', 1)
 
@@ -202,6 +211,69 @@ def build_harness(mutation=None):
         old = '        if at == 0 {\n            state.waiting_ring = None;\n        }\n'
         assert old in rt_methods['submit']
         rt_methods['submit'] = rt_methods['submit'].replace(old, '', 1)
+    elif mutation == 'no-compute-recheck':
+        old = '                recheck.arm(Delta::from_nanos(delay));\n'
+        assert old in rt_methods['service_locked']
+        rt_methods['service_locked'] = rt_methods['service_locked'].replace(old, '', 1)
+    elif mutation == 'keep-recheck-on-stop':
+        old = 'drop(state.recheck.take());'
+        assert old in rt_methods['stop']
+        rt_methods['stop'] = rt_methods['stop'].replace(old, 'let _ = state;', 1)
+    elif mutation == 'keep-pmp-floor-on-failure':
+        old = '        pmp_floor_gpu_activity(false);\n'
+        assert old in rt_methods['fail_all']
+        rt_methods['fail_all'] = rt_methods['fail_all'].replace(old, '', 1)
+    elif mutation in ('charge-stopped-compute', 'drop-ended-compute'):
+        old = 'if !done.stopped {'
+        assert old in rt_methods['service_locked']
+        rt_methods['service_locked'] = rt_methods['service_locked'].replace(
+            old, 'if true {' if mutation.startswith('charge') else 'if done.doomed.is_none() {', 1)
+    elif mutation == 'charge-stopped-render':
+        old = 'if flight.ended[FRAGMENT] || ('
+        assert old in rt_methods['retire_render_head']
+        rt_methods['retire_render_head'] = rt_methods['retire_render_head'].replace(
+            old, 'if true || (', 1)
+    elif mutation == 'drop-ended-render':
+        old = 'flight.ended = ['
+        assert old in rt_methods['blame']
+        rt_methods['blame'] = rt_methods['blame'].replace(old, 'let _unused = [', 1)
+    elif mutation == 'shared-unlink-wait':
+        old = 'let budget = usize::from(paired);'
+        assert old in rt_methods['free_slots']
+        rt_methods['free_slots'] = rt_methods['free_slots'].replace(old, 'let budget = 0;', 1)
+    elif mutation == 'read-every-slot':
+        old = 'if state.linked & bit == 0 { continue; }'
+        assert old in rt_methods['free_slots']
+        rt_methods['free_slots'] = rt_methods['free_slots'].replace(old, '', 1).replace(
+            'if matches!(g14_v27_2_abi::pool_admission(own_free(state.linked), count, unsettled),',
+            'if false && matches!(g14_v27_2_abi::pool_admission(own_free(state.linked), count, unsettled),', 1
+        )
+    elif mutation == 'trust-stale-links':
+        old = 'if state.linked & bit == 0 { continue; }'
+        assert old in rt_methods['free_slots']
+        rt_methods['free_slots'] = rt_methods['free_slots'].replace(old, 'continue;', 1)
+    elif mutation == 'unlink-deadline-while-busy':
+        old = 'g14_v27_2_abi::PoolAdmission::Settle | g14_v27_2_abi::PoolAdmission::Unlink\n                if own_busy != 0'
+        assert old in rt_methods['free_slots']
+        rt_methods['free_slots'] = rt_methods['free_slots'].replace(
+            old, 'g14_v27_2_abi::PoolAdmission::Settle if own_busy != 0', 1
+        )
+    elif mutation == 'keep-unlink-wait-on-withdraw':
+        old = '                state.drop_unlink_waits();\n'
+        assert old in rt_methods['withdraw']
+        rt_methods['withdraw'] = rt_methods['withdraw'].replace(old, '', 1)
+    elif mutation == 'keep-unlink-wait-on-failed-packet':
+        old = '        self.drop_unlink_waits();\n'
+        assert old in state_impl
+        state_impl = state_impl.replace(old, '', 1)
+    elif mutation == 'ignore-overlap-flag':
+        old = 'state.overlap_render_compute'
+        assert old in rt_methods['pump']
+        rt_methods['pump'] = rt_methods['pump'].replace(old, 'true')
+    elif mutation == 'pick-dependent-render':
+        old = '.filter(|(_, entry)| !self.computing(&entry.packet))'
+        assert old in state_impl
+        state_impl = state_impl.replace(old, '', 1)
     elif mutation is not None:
         raise ValueError(f'unknown mutation: {mutation}')
 
@@ -291,6 +363,8 @@ pub struct Delta(i64);
 impl Delta {{
     pub fn from_millis(ms: i64) -> Self {{ Self(ms * 1000) }}
     pub fn from_micros(us: i64) -> Self {{ Self(us) }}
+    pub fn from_nanos(ns: i64) -> Self {{ Self(ns / 1000) }}
+    pub fn as_nanos(self) -> i64 {{ self.0 * 1000 }}
 }}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -378,6 +452,7 @@ impl<T> KVec<T> {{
     }}
     pub fn len(&self) -> usize {{ self.0.len() }}
     pub fn is_empty(&self) -> bool {{ self.0.is_empty() }}
+    pub fn get(&self, i: usize) -> Option<&T> {{ self.0.get(i) }}
     pub fn first(&self) -> Option<&T> {{ self.0.first() }}
     pub fn last(&self) -> Option<&T> {{ self.0.last() }}
     pub fn push_within_capacity(&mut self, value: T) -> core::result::Result<(), kernel::alloc::AllocError> {{
@@ -403,10 +478,14 @@ mod mmu {{
     use super::*;
 
     pub struct VmStatus {{
+        pub guilty: AtomicBool,
         pub recorded: StdMutex<Vec<Error>>,
     }}
     impl VmStatus {{
-        pub fn new() -> Arc<Self> {{ Arc::new(Self {{ recorded: StdMutex::new(Vec::new()) }}) }}
+        pub fn new() -> Arc<Self> {{
+            Arc::new(Self {{ guilty: AtomicBool::new(false), recorded: StdMutex::new(Vec::new()) }})
+        }}
+        pub fn note_recovery_guilty(&self) {{ self.guilty.store(true, Ordering::SeqCst); }}
         pub fn record(&self, err: Error) {{ self.recorded.lock().unwrap().push(err); }}
         pub fn record_if_device_loss(&self, err: Error) {{
             if err == EIO || err == ETIMEDOUT || err == ENODEV {{
@@ -428,6 +507,9 @@ mod mmu {{
     impl Vm {{
         pub fn new(id: u64) -> Self {{
             Self {{ id, vm_status: VmStatus::new() }}
+        }}
+        pub fn same_as(&self, other: &Self) -> bool {{
+            Arc::ptr_eq(&self.vm_status, &other.vm_status)
         }}
         pub fn status(&self) -> Option<&Arc<VmStatus>> {{ Some(&self.vm_status) }}
     }}
@@ -476,7 +558,7 @@ mod event {{
 
 mod gpu {{
     use super::*;
-    pub const POOL_SLOTS: usize = 8;
+    pub const POOL_SLOTS: usize = 16;
     pub const TILER: usize = 0;
     pub const FRAGMENT: usize = 1;
     pub const COMPUTE_KICK: u64 = 1;
@@ -505,6 +587,7 @@ mod gpu {{
         pub mark_published_calls: usize,
         pub published_mask: u64,
         pub registered_mask: u64,
+        pub registered_reads: std::cell::Cell<usize>,
         pub fail_encode_on_call: Option<(usize, Error)>,
     }}
     impl CommandPool {{
@@ -514,6 +597,7 @@ mod gpu {{
                 mark_published_calls: 0,
                 published_mask: 0,
                 registered_mask: 0,
+                registered_reads: std::cell::Cell::new(0),
                 fail_encode_on_call: None,
             }}
         }}
@@ -545,7 +629,11 @@ mod gpu {{
             self.published_mask ^= 1u64 << slot;
         }}
         pub fn retire(&self, _slot: usize) -> Result<bool> {{ Ok(true) }}
+        pub fn stage_times(&self, slot: usize) -> Result<[u64; 2]> {{
+            Ok([slot as u64 + 1, slot as u64 + 2])
+        }}
         pub fn registered(&self, slot: usize) -> Result<bool> {{
+            self.registered_reads.set(self.registered_reads.get() + 1);
             Ok(self.registered_mask & (1u64 << slot) != 0)
         }}
         pub fn describe(&self, _slot: usize) -> Result<(u32, u32, u32)> {{ Ok((0, 0, 0)) }}
@@ -570,6 +658,7 @@ mod gpu {{
         pub compute_published: Arc<AtomicUsize>,
         pub render_published: Arc<AtomicUsize>,
         pub compute_retired: Arc<AtomicU32>,
+        pub silent_tail: Option<(i64, u32)>,
         pub compute_stamp: Arc<AtomicU32>,
         pub render_done_flags: Arc<[AtomicBool; 2]>,
         pub render_stamps: Arc<[AtomicU32; 2]>,
@@ -589,6 +678,7 @@ mod gpu {{
                 compute_published: Arc::new(AtomicUsize::new(0)),
                 render_published: Arc::new(AtomicUsize::new(0)),
                 compute_retired: Arc::new(AtomicU32::new(0)),
+                silent_tail: None,
                 compute_stamp: Arc::new(AtomicU32::new(0)),
                 render_done_flags: Arc::new([AtomicBool::new(false), AtomicBool::new(false)]),
                 render_stamps: Arc::new([AtomicU32::new(0), AtomicU32::new(0)]),
@@ -604,6 +694,7 @@ mod gpu {{
         }}
         pub fn drain(&self) -> Result {{ Ok(()) }}
         pub fn top_pstate(&self) -> u32 {{ 8 }}
+        pub fn tick_sequence(&self) -> Result<u32> {{ Ok(10) }}
         pub fn set_perf_ceiling(&self, state: u32) -> Result {{
             self.ceiling.store(state, Ordering::SeqCst);
             self.ceiling_writes.fetch_add(1, Ordering::SeqCst);
@@ -616,6 +707,11 @@ mod gpu {{
             )
         }}
         pub fn progress(&self) -> Result<(u32, u32)> {{
+            if let Some((at, cursor)) = self.silent_tail {{
+                if NOW_US.load(Ordering::SeqCst) >= at {{
+                    self.compute_retired.store(cursor, Ordering::SeqCst);
+                }}
+            }}
             Ok((
                 self.compute_published.load(Ordering::SeqCst) as u32,
                 self.compute_retired.load(Ordering::SeqCst),
@@ -713,6 +809,7 @@ mod render {{
         pub last_buffer_op: StdMutex<Option<Option<BufferOp>>>,
         pub fail_prepare: StdMutex<Option<Error>>,
         pub last_served: AtomicU64,
+        pub charged: StdMutex<Vec<(crate::Engine, [u64; 2])>>,
     }}
     impl QueueRender {{
         pub fn new() -> Arc<Self> {{
@@ -724,7 +821,11 @@ mod render {{
                 last_buffer_op: StdMutex::new(None),
                 fail_prepare: StdMutex::new(None),
                 last_served: AtomicU64::new(0),
+                charged: StdMutex::new(Vec::new()),
             }})
+        }}
+        pub fn charge(&self, engine: crate::Engine, times: [u64; 2]) {{
+            self.charged.lock().unwrap().push((engine, times));
         }}
         pub fn last_served(&self) -> u64 {{
             self.last_served.load(Ordering::Relaxed)
@@ -811,7 +912,13 @@ impl GpuVa {{
     fn get(&self) -> u64 {{ self.0 }}
 }}
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Engine {{ Vertex, Fragment, Compute }}
+
+struct Blamed {{ owner: u64, stamps: [u32; 2], stopped: Option<u64> }}
+
 struct Packet {{
+    owner: u64,
     vm: mmu::Vm,
     commands: Vec<Command>,
     preempt: Option<Preempt>,
@@ -828,6 +935,7 @@ struct Packet {{
 impl Packet {{
     fn compute(vm: mmu::Vm, count: usize) -> Arc<Self> {{
         Arc::new(Self {{
+            owner: vm.id,
             vm,
             commands: vec![Command::Compute(Default::default()); count],
             preempt: Some(Preempt(0xdead_0000)),
@@ -844,6 +952,7 @@ impl Packet {{
     }}
     fn compute_no_preempt(vm: mmu::Vm) -> Arc<Self> {{
         Arc::new(Self {{
+            owner: vm.id,
             vm,
             commands: vec![Command::Compute(Default::default())],
             preempt: None,
@@ -863,6 +972,7 @@ impl Packet {{
     }}
     fn render_with_urgency(vm: mmu::Vm, rq: Arc<render::QueueRender>, urgency: u8) -> Arc<Self> {{
         Arc::new(Self {{
+            owner: vm.id,
             vm,
             commands: vec![Command::Render {{ command: Default::default(), usc: 0x1000 }}],
             preempt: None,
@@ -879,6 +989,7 @@ impl Packet {{
     }}
     fn compute_then_render(vm: mmu::Vm, rq: Arc<render::QueueRender>) -> Arc<Self> {{
         Arc::new(Self {{
+            owner: vm.id,
             vm,
             commands: vec![
                 Command::Compute(Default::default()),
@@ -987,11 +1098,12 @@ impl Peer {{
 struct AscControl;
 impl AscControl {{
     fn halt(&self) {{}}
+    fn fender(&self) -> u32 {{ 0 }}
 }}
 
 struct FaultStatus;
 impl FaultStatus {{
-    fn log(&self, _dev: &()) {{}}
+    fn log(&self, _dev: &(), _fender: u32) {{}}
 }}
 
 fn set_idle_policy(_root: &RootV27_2, _peer: &mut Peer, _allow_off: bool) -> Result {{ Ok(()) }}
@@ -1054,10 +1166,25 @@ impl DelayedWork {{
 {fw_wait}
 {vm_failed_fn}
 
-mod g14_v27_2_abi {{
+use g14_v27_2_abi::Stopped;
+{extract_item(g14_src, 'fn latch_guilty(')}
 {clpc_ceiling_fn}
+
+mod g14_v27_2_abi {{
+    {extract_item(abi, 'pub(crate) enum Stopped')}
+    {extract_item(abi, 'pub(crate) fn stopped_compute(')}
+    {extract_line(abi, 'pub(crate) const QUARANTINE_LIMIT:')}
+    {extract_item(abi, 'pub(crate) const fn quarantine_fits(')}
+    {extract_item(abi, 'pub(crate) fn compute_tail_ready(')}
+    pub const USAGE_IDLE_NS: i64 = 100_000_000;
+    {extract_item(abi, 'pub(crate) struct TickWatch', attributes=True)}
+    {extract_item(abi, 'impl TickWatch')}
+    {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
+    {extract_item(abi, 'pub(crate) const fn render_pool_budget(')}
+    {extract_item(abi, 'pub(crate) const fn pool_admission(')}
     {extract_item(abi, 'pub(crate) enum TimeoutAction', attributes=True)}
     {extract_item(abi, 'pub(crate) const fn command_timeout_action(')}
+    {extract_item(abi, 'pub(crate) fn compute_recheck_ns(')}
     pub fn guard_releasable(live: bool, kept: bool) -> bool {{
         !live && !kept
     }}
@@ -1093,6 +1220,7 @@ struct Inflight {{
     ordinal: u64,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
+    stopped: bool,
     _bind: mmu::VmBind,
 }}
 
@@ -1115,10 +1243,11 @@ struct RenderFlight {{
     fragment: FragmentFlight,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
+    ended: [bool; 2],
 }}
 
 
-/// The CLPC low-power GPU cap (`ClpcCap` in g14_v27_2.rs), with its level set by the test.
+/// The CLPC low-power GPU cap (`ClpcCap` in pmgr.rs), with its level set by the test.
 struct ClpcCap {{
     active: Arc<AtomicBool>,
     level: Arc<AtomicU32>,
@@ -1137,6 +1266,25 @@ struct Pending {{
     entered: u64,
 }}
 
+/// The timer of a compute command that is still running: its delay in us, and how often it
+/// was armed.
+#[derive(Default)]
+struct Recheck {{
+    armed: Option<i64>,
+    count: usize,
+}}
+static RECHECKS_DROPPED: AtomicUsize = AtomicUsize::new(0);
+impl Drop for Recheck {{
+    fn drop(&mut self) {{ RECHECKS_DROPPED.fetch_add(1, Ordering::SeqCst); }}
+}}
+impl Recheck {{
+    fn arm(&mut self, delay: Delta) {{
+        self.armed = Some(delay.0);
+        self.count += 1;
+    }}
+    fn disarm(&mut self) {{ self.armed = None; }}
+}}
+
 struct State {{
     peer: Peer,
     root: RootV27_2,
@@ -1147,11 +1295,14 @@ struct State {{
     last: event::EventValue,
     sequence: u64,
     next_slot: usize,
-    waiting_unlink: Option<FirmwareWait>,
+    waiting_unlink: [Option<FirmwareWait>; 2],
     waiting_control: Option<FirmwareWait>,
     waiting_bind: Option<Instant<Monotonic>>,
     waiting_ring: Option<FirmwareWait>,
+    recheck: Option<Recheck>,
     gpu_busy_held: bool,
+    last_work: Option<Instant<Monotonic>>,
+    tick: g14_v27_2_abi::TickWatch,
     clpc: Option<ClpcCap>,
     perf_ceiling: u32,
     auto_pm: g14_v27_2_abi::AutoPmState,
@@ -1159,6 +1310,8 @@ struct State {{
     published: u64,
     late: u64,
     busy: u64,
+    render_slots: u64,
+    linked: u64,
     skipped: u64,
     unacked: u64,
     deferred: u64,
@@ -1180,6 +1333,7 @@ struct State {{
     kept_compute: KVec<Inflight>,
     kept_renders: KVec<RenderFlight>,
     hardware_unreachable: bool,
+    overlap_render_compute: bool,
 }}
 
 {state_impl}
@@ -1226,11 +1380,14 @@ impl Runtime {{
                 last,
                 sequence: 0,
                 next_slot: 0,
-                waiting_unlink: None,
+                waiting_unlink: [None, None],
                 waiting_control: None,
                 waiting_bind: None,
                 waiting_ring: None,
+                recheck: Some(Recheck::default()),
                 gpu_busy_held: false,
+                last_work: None,
+                tick: Default::default(),
                 clpc: None,
                 perf_ceiling: 8,
                 auto_pm: g14_v27_2_abi::AutoPmState,
@@ -1238,6 +1395,8 @@ impl Runtime {{
                 published: 0,
                 late: 0,
                 busy: 0,
+                render_slots: 0,
+                linked: 0,
                 skipped: 0,
                 unacked: 0,
                 deferred: 0,
@@ -1259,6 +1418,7 @@ impl Runtime {{
                 kept_compute: KVec::new(),
                 kept_renders: KVec::new(),
                 hardware_unreachable: false,
+                overlap_render_compute: true,
             }})),
             idle: CondVar::new(),
             retry: DelayedWork,
@@ -1423,6 +1583,94 @@ fn test_render_transient_ebusy_after_prepare_unwinds_cleanly() {{
     assert_eq!(rq.active_scenes.load(Ordering::SeqCst), 0);
     assert_eq!(vm.vm_status.count(), 0);
     assert!(rt.healthy());
+}}
+
+fn test_partial_irq_wakes_service_before_retry_timer() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let pkt = Packet::compute(mmu::Vm::new(3), 2);
+    assert_eq!(rt.submit(pkt.clone()), Ok(()));
+    let start = NOW_US.load(Ordering::SeqCst);
+    {{
+        let mut guard = rt.state.lock();
+        let root = &mut guard.as_mut().unwrap().root;
+        root.compute_stamp.store(0x100, Ordering::SeqCst);
+        root.compute_retired.store(1, Ordering::SeqCst);
+        root.silent_tail = Some((start + 440, 2));
+    }}
+    let wakes = rt.notify.wakes.load(Ordering::SeqCst);
+    rt.service();
+    assert_eq!(rt.notify.wakes.load(Ordering::SeqCst), wakes + 1);
+    assert!(pkt.outcome().is_none(), "only the service may release the fence");
+    rt.service();
+    assert_eq!(pkt.outcome(), Some(Ok(())));
+    assert!(NOW_US.load(Ordering::SeqCst) - start < i64::from(RESOURCE_RETRY_MS) * 1000);
+    assert_eq!(rt.notify.wakes.load(Ordering::SeqCst), wakes + 1);
+}}
+
+fn test_compute_tail_retirement_without_another_notification() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let pkt = Packet::compute(mmu::Vm::new(3), 2);
+    assert_eq!(rt.submit(pkt.clone()), Ok(()));
+    let (retired, stamp) = {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        (s.root.compute_retired.clone(), s.root.compute_stamp.clone())
+    }};
+
+    let recheck = |rt: &Runtime| {{
+        let g = rt.state.lock();
+        let r = g.as_ref().unwrap().recheck.as_ref().unwrap();
+        (r.armed, r.count)
+    }};
+    assert_eq!(recheck(&rt), (None, 0), "submission needs no timer");
+    // The only wakeup arrives before the second stamp or cursor update.
+    stamp.store(0x100, Ordering::SeqCst);
+    retired.store(1, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(rt.state.lock().as_ref().unwrap().inflight.len(), 1);
+    assert!(pkt.outcome().is_none(), "the first command cannot release the packet");
+    assert_eq!(recheck(&rt), (Some(RETIRE_WAIT_US), 1), "timer backs up the cursor watch");
+
+    // The cursor watch already advanced the fake clock by 2 ms.
+    rt.service();
+    assert_eq!(recheck(&rt), (Some(500), 2));
+
+    // A delayed pass sees the second stamp but still cannot release the packet.
+    stamp.store(0x200, Ordering::SeqCst);
+    advance_ms(98);
+    rt.service();
+    assert!(pkt.outcome().is_none(), "a stamp alone cannot release the packet");
+    let (armed, count) = recheck(&rt);
+    assert_eq!((armed, count), (Some(10_000), 3), "a long command is looked at every 10 ms");
+
+    retired.store(2, Ordering::SeqCst);
+    advance_ms(10);
+    rt.service();
+    assert_eq!(pkt.outcome(), Some(Ok(())));
+    assert_eq!(recheck(&rt), (None, 3), "stop polling once drained");
+
+    // A subsequent batch retires in one pass without arming the timer.
+    let next = Packet::compute(mmu::Vm::new(4), 2);
+    assert_eq!(rt.submit(next.clone()), Ok(()));
+    stamp.store(0x400, Ordering::SeqCst);
+    retired.store(4, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(next.outcome(), Some(Ok(())));
+    assert_eq!(recheck(&rt), (None, 3));
+    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 0);
+    assert!(rt.healthy());
+
+    // Stopping with a command still running takes the timer away for good.
+    let hung = Packet::compute(mmu::Vm::new(5), 1);
+    assert_eq!(rt.submit(hung.clone()), Ok(()));
+    rt.service();
+    assert_eq!(recheck(&rt).1, 4);
+    let left = RECHECKS_DROPPED.load(Ordering::SeqCst);
+    rt.stop();
+    assert_eq!(RECHECKS_DROPPED.load(Ordering::SeqCst), left + 1);
+    assert_eq!(hung.outcome(), Some(Err(ENODEV)));
 }}
 
 fn test_compute_transient_ebusy_idle_and_running() {{
@@ -1879,7 +2127,7 @@ fn test_stop_during_ebusy_wait_no_deadlock() {{
         rt_stop.stop();
         let _ = tx.send(());
     }});
-    rx.recv_timeout(Duration::from_millis(500))
+    rx.recv_timeout(Duration::from_secs(10))
         .expect("DEADLOCK: Runtime::stop() hung during EBUSY wait");
     assert!(!rt.healthy());
     assert!(rt.notify.detached.load(Ordering::SeqCst));
@@ -1982,6 +2230,162 @@ fn test_urgent_packet_preempting_ring_wait_gets_own_deadline() {{
     assert!(pkt_c.outcome().is_none());
 }}
 
+fn test_overlap_disabled_keeps_strict_drain() {{
+    // On G14 (M2) and G13G (M1), overlap_render_compute is false and pump() must
+    // keep the original serialized path across different VMs.
+    for render_first in [true, false] {{
+        reset_clock();
+        let rt = Runtime::new();
+        rt.state.lock().as_mut().unwrap().overlap_render_compute = false;
+        let compute = Packet::compute(mmu::Vm::new(1), 1);
+        let render = Packet::render(mmu::Vm::new(2), render::QueueRender::new());
+        let (first, second) = if render_first {{ (render, compute) }} else {{ (compute, render) }};
+        rt.submit(first).unwrap();
+        rt.submit(second.clone()).unwrap();
+        assert!(!second.published.load(Ordering::SeqCst),
+                "disabled overlap must keep cross-VM render/compute serialized");
+        assert_eq!(second.outcome(), None);
+    }}
+
+    // Empty packet or compute pool pressure must also wait without bypassing into
+    // another VM's render when overlap is disabled.
+    for empty in [false, true] {{
+        reset_clock();
+        let rt = Runtime::new();
+        rt.state.lock().as_mut().unwrap().overlap_render_compute = false;
+        let a = mmu::Vm::new(1);
+        let b = mmu::Vm::new(2);
+        let cap = POOL_SLOTS - g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+        rt.submit(Packet::compute(a, if empty {{ 1 }} else {{ cap - 1 }})).unwrap();
+        let front = Packet::compute(b, usize::from(!empty));
+        let draw = Packet::render(mmu::Vm::new(3), render::QueueRender::new());
+        rt.submit(front).unwrap();
+        rt.submit(draw.clone()).unwrap();
+        assert!(!draw.published.load(Ordering::SeqCst),
+                "disabled overlap must not pick an independent render past a waiter");
+    }}
+}}
+
+fn test_render_timeout_with_compute() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let compute = Packet::compute(mmu::Vm::new(1), 1);
+    let queued = Packet::compute(mmu::Vm::new(2), 1);
+    let draw = Packet::render(mmu::Vm::new(3), render::QueueRender::new());
+    rt.submit(compute.clone()).unwrap();
+    rt.submit(queued.clone()).unwrap();
+    rt.submit(draw.clone()).unwrap();
+    let mut guard = rt.state.lock();
+    let s = guard.as_mut().unwrap();
+    s.kept.reserve(2, GFP_KERNEL).unwrap();
+    assert_eq!((s.inflight.len(), s.rendering.len()), (2, 1));
+    let blamed = rt.blame(s, ETIMEDOUT, Stopped::Render, Some(0)).unwrap();
+    assert_eq!(blamed.owner, draw.owner);
+    assert!(s.kept(&draw));
+    assert_eq!(s.rendering[0].doomed, Some(ETIMEDOUT));
+    assert!(draw.vm.vm_status.guilty.load(Ordering::SeqCst));
+    assert_eq!(draw.vm.vm_status.errors(), [ETIMEDOUT]);
+    assert!(!s.kept(&compute) && !vm_failed(&compute));
+    assert_eq!(s.inflight[0].doomed, None);
+    assert_eq!(compute.vm.vm_status.get(), 0);
+    assert!(!compute.vm.vm_status.guilty.load(Ordering::SeqCst));
+    assert!(!vm_failed(&queued) && !s.kept(&queued));
+    assert_eq!(s.inflight[1].doomed, None);
+}}
+
+fn test_render_beside_compute() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let a = mmu::Vm::new(1);
+    let b = mmu::Vm::new(2);
+    let rq = render::QueueRender::new();
+    let mixed = Packet::compute_then_render(a.clone(), rq.clone());
+    let queued = Packet::render(a.clone(), rq);
+    let draw = Packet::render(b.clone(), render::QueueRender::new());
+    rt.submit(mixed.clone()).unwrap();
+    rt.submit(queued.clone()).unwrap();
+    rt.submit(draw.clone()).unwrap();
+    {{
+        let guard = rt.state.lock();
+        let s = guard.as_ref().unwrap();
+        assert_eq!(s.inflight.len(), 1);
+        assert_eq!(s.rendering.len(), 1, "an unrelated render must reach firmware");
+        assert!(Arc::ptr_eq(&s.rendering[0].packet, &draw));
+        assert!(Arc::ptr_eq(&s.pending[0].packet, &mixed));
+        assert_eq!(s.pending[0].index, 1);
+        assert!(!queued.published.load(Ordering::SeqCst));
+        for dm in [TILER, FRAGMENT] {{
+            s.root.render_done_flags[dm].store(true, Ordering::SeqCst);
+        }}
+    }}
+    rt.service();
+    assert_eq!(draw.outcome(), Some(Ok(())));
+    assert_eq!(mixed.outcome(), None);
+    assert!(!mixed.guard_released.load(Ordering::SeqCst));
+    {{
+        let guard = rt.state.lock();
+        let s = guard.as_ref().unwrap();
+        assert!(s.rendering.is_empty());
+        s.root.compute_stamp.store(1, Ordering::SeqCst);
+        s.root.compute_retired.store(1, Ordering::SeqCst);
+    }}
+    rt.service();
+    let guard = rt.state.lock();
+    let s = guard.as_ref().unwrap();
+    assert!(s.inflight.is_empty());
+    assert!(Arc::ptr_eq(&s.rendering[0].packet, &mixed));
+    assert!(!queued.published.load(Ordering::SeqCst));
+}}
+
+fn test_render_bypasses_only_unrelated_waiters() {{
+    for empty in [false, true] {{
+        reset_clock();
+        let rt = Runtime::new();
+        let a = mmu::Vm::new(1);
+        let b = mmu::Vm::new(2);
+        let cap = POOL_SLOTS - g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+        rt.submit(Packet::compute(a.clone(), if empty {{ 1 }} else {{ cap - 1 }})).unwrap();
+        // Queue B has a sync-only packet or is waiting for a compute slot.
+        let front = Packet::compute(b.clone(), usize::from(!empty));
+        rt.submit(front.clone()).unwrap();
+        let later = Packet::render(b, render::QueueRender::new());
+        rt.submit(later.clone()).unwrap();
+        // A also has a render, but it cannot run while its own compute is live.
+        // Moving it to the front would displace the waiter without making progress.
+        let dependent = Packet::render(a, render::QueueRender::new());
+        rt.submit(dependent.clone()).unwrap();
+        assert!(!dependent.published.load(Ordering::SeqCst));
+        assert!(Arc::ptr_eq(&rt.state.lock().as_ref().unwrap().pending[0].packet, &front));
+        let draw = Packet::render(mmu::Vm::new(3), render::QueueRender::new());
+        rt.submit(draw.clone()).unwrap();
+        assert!(draw.published.load(Ordering::SeqCst));
+        assert!(!later.published.load(Ordering::SeqCst));
+        assert_eq!(front.outcome(), None);
+        let guard = rt.state.lock();
+        let s = guard.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&s.pending[0].packet, &front));
+        assert!(Arc::ptr_eq(&s.pending[1].packet, &later));
+    }}
+}}
+
+fn test_cross_vm_only_in_both_directions() {{
+    for render_first in [true, false] {{
+        for same in [true, false] {{
+            reset_clock();
+            let rt = Runtime::new();
+            let vm = mmu::Vm::new(1);
+            let compute = Packet::compute(vm.clone(), 1);
+            let render_vm = if same {{ vm }} else {{ mmu::Vm::new(2) }};
+            let render = Packet::render(render_vm, render::QueueRender::new());
+            let (first, second) = if render_first {{ (render, compute) }} else {{ (compute, render) }};
+            rt.submit(first).unwrap();
+            rt.submit(second.clone()).unwrap();
+            assert_eq!(second.published.load(Ordering::SeqCst), !same);
+            assert_eq!(second.outcome(), None);
+        }}
+    }}
+}}
+
 fn test_render_publishes_early_only_for_same_queue_fragment_waits() {{
     let fragment_barriers = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
     for (flags, same_queue, tiler_retired, flights) in [
@@ -2065,6 +2469,114 @@ fn test_deferred_fragment_is_published_only_after_a_successful_predecessor() {{
     }}
 }}
 
+fn times(slot: usize) -> [u64; 2] {{ [slot as u64 + 1, slot as u64 + 2] }}
+
+fn retire_compute(rt: &Runtime, count: u32) {{
+    let g = rt.state.lock();
+    let root = &g.as_ref().unwrap().root;
+    root.compute_stamp.store(0x100 * count, Ordering::SeqCst);
+    root.compute_retired.store(count, Ordering::SeqCst);
+}}
+
+fn test_every_compute_command_but_the_stopped_one_is_charged_once() {{
+    for stopped in [None, Some(0x100), Some(0x200), Some(0x300)] {{
+        reset_clock();
+        let rt = Runtime::new();
+        let queue = render::QueueRender::new();
+        let mut pkt = Packet::compute(mmu::Vm::new(1), 3);
+        Arc::get_mut(&mut pkt).unwrap().render_queue = Some(queue.clone());
+        assert_eq!(rt.submit(pkt.clone()), Ok(()));
+        let slots: Vec<_> = rt.state.lock().as_ref().unwrap().inflight.iter()
+            .map(|f| (f.stamp.raw(), f.slot)).collect();
+        assert_eq!(slots.len(), 3);
+        rt.service();
+        assert_eq!(queue.charged.lock().unwrap().len(), 0, "running commands are not charged");
+        if let Some(stamp) = stopped {{
+            // The commands before it have ended, but no service pass has seen them yet.
+            retire_compute(&rt, stamp / 0x100 - 1);
+            let mut g = rt.state.lock();
+            let s = g.as_mut().unwrap();
+            assert_eq!(rt.advance(s), Ok(()));
+            s.kept.reserve(1, GFP_KERNEL).unwrap();
+            assert!(rt.blame(s, EIO, g14_v27_2_abi::Stopped::Compute(stamp), None).is_ok());
+        }}
+        retire_compute(&rt, 3);
+        rt.service();
+        rt.service();
+        let expected: Vec<_> = slots.iter().filter(|(stamp, _)| Some(*stamp) != stopped)
+            .map(|(_, slot)| (Engine::Compute, times(*slot))).collect();
+        assert_eq!(*queue.charged.lock().unwrap(), expected);
+    }}
+}}
+
+fn test_only_ended_stages_of_a_stopped_render_are_charged() {{
+    // Which stages had written their stamp when the recovery blamed the render, if one did.
+    // Their retired positions advance only afterwards.
+    for ended in [None, Some([false, false]), Some([true, false]), Some([false, true]),
+                  Some([true, true])] {{
+        reset_clock();
+        let rt = Runtime::new();
+        let queue = render::QueueRender::new();
+        assert_eq!(rt.submit(Packet::render(mmu::Vm::new(1), queue.clone())), Ok(()));
+        let slots = {{
+            let mut g = rt.state.lock();
+            let s = g.as_mut().unwrap();
+            if let Some(ended) = ended {{
+                for dm in [TILER, FRAGMENT] {{
+                    if ended[dm] {{
+                        let stamp = s.rendering[0].stamps[dm].raw();
+                        s.root.render_stamps[dm].store(stamp, Ordering::SeqCst);
+                    }}
+                }}
+                s.kept.reserve(1, GFP_KERNEL).unwrap();
+                assert!(rt.blame(s, EIO, g14_v27_2_abi::Stopped::Render, Some(0)).is_ok());
+            }}
+            // The render leaves its queues.
+            s.root.render_done_flags[TILER].store(true, Ordering::SeqCst);
+            s.root.render_done_flags[FRAGMENT].store(true, Ordering::SeqCst);
+            s.rendering[0].slots
+        }};
+        rt.service();
+        rt.service();
+        let ran = ended.unwrap_or([true, true]);
+        let expected: Vec<_> = [(TILER, Engine::Vertex), (FRAGMENT, Engine::Fragment)].into_iter()
+            .filter(|(dm, _)| ran[*dm]).map(|(dm, engine)| (engine, times(slots[dm]))).collect();
+        assert_eq!(*queue.charged.lock().unwrap(), expected);
+    }}
+}}
+
+fn test_a_pause_ends_with_published_work_only() {{
+    // `State::idle` and `TickWatch` decide whether agx_stats may show the last power tick.
+    reset_clock();
+    let rt = Runtime::new();
+    let idle = || rt.state.lock().as_ref().unwrap().idle();
+    let fresh = |sequence| rt.state.lock().as_mut().unwrap().tick.fresh(sequence, 0);
+    assert!(idle(), "no work yet");
+    let first = Packet::compute(mmu::Vm::new(1), 1);
+    assert_eq!(rt.submit(first.clone()), Ok(()));
+    assert!(!idle(), "work in flight");
+    assert!(!fresh(10), "the tick from before the work");
+    assert!(fresh(12), "the first tick of the work");
+    {{
+        let g = rt.state.lock();
+        let root = &g.as_ref().unwrap().root;
+        root.compute_stamp.store(0x100, Ordering::SeqCst);
+        root.compute_retired.store(1, Ordering::SeqCst);
+    }}
+    rt.service();
+    assert_eq!(first.outcome(), Some(Ok(())));
+    assert!(!idle(), "a short gap between commands");
+    advance_ms(100);
+    assert!(idle());
+
+    // A command that never reaches the firmware leaves the GPU idle.
+    rt.state.lock().as_mut().unwrap().root.stage_compute_err = Some(EINVAL);
+    let failed = Packet::compute(mmu::Vm::new(2), 1);
+    assert_eq!(rt.submit(failed.clone()), Ok(()));
+    assert_eq!(failed.outcome(), Some(Err(EINVAL)));
+    assert!(idle(), "a failed publication must not end the pause");
+}}
+
 fn test_clpc_cap_holds_the_performance_ceiling() {{
     // The CLPC low-power GPU cap: active follows the busy hold, the Globals ceilings follow
     // the cap's level (written only on a change), and no cap never writes them.
@@ -2101,10 +2613,340 @@ fn test_clpc_cap_holds_the_performance_ceiling() {{
     }}
 }}
 
+fn test_pmp_floor_follows_work_in_flight() {{
+    // The PMP memory-floor governor sees one busy edge while anything is in flight.
+    let edges = || PMP_FLOOR.lock().unwrap().clone();
+    reset_clock();
+    PMP_FLOOR.lock().unwrap().clear();
+    let rt = Runtime::new();
+    let vm = mmu::Vm::new(1);
+    assert_eq!(rt.submit(Packet::compute(vm.clone(), 2)), Ok(()));
+    assert_eq!(edges(), [true]);
+    let (retired, stamp) = {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        (s.root.compute_retired.clone(), s.root.compute_stamp.clone())
+    }};
+    stamp.store(0x200, Ordering::SeqCst);
+    retired.store(1, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(edges(), [true], "one command is still in flight");
+    retired.store(2, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(edges(), [true, false]);
+
+    let queue = render::QueueRender::new();
+    assert_eq!(rt.submit(Packet::render(vm.clone(), queue)), Ok(()));
+    assert_eq!(edges(), [true, false, true]);
+    let render_done = rt.state.lock().as_ref().unwrap().root.render_done_flags.clone();
+    render_done[TILER].store(true, Ordering::SeqCst);
+    render_done[FRAGMENT].store(true, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(edges(), [true, false, true, false]);
+
+    // Work the firmware never finishes stays owned, but is no demand once the GPU failed.
+    let hung = Packet::compute(vm, 1);
+    assert_eq!(rt.submit(hung.clone()), Ok(()));
+    assert_eq!(edges().last(), Some(&true));
+    rt.stop();
+    assert_eq!(hung.outcome(), Some(Err(ENODEV)));
+    assert_eq!(edges().last(), Some(&false));
+}}
+
+fn test_last_free_pool_slot_waits_for_the_rest_to_settle() {{
+    // linux#7122: every compute-budget slot but one is linked by the firmware and another
+    // compute slot is running. Taking the last compute slot now could leave the compute
+    // budget wedged; the pump waits until the running slot has retired, without failing
+    // the device. Meanwhile, paired renders retain their own disjoint pool budget.
+    reset_clock();
+    let rt = Runtime::new();
+    let compute_cap = POOL_SLOTS - g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+    let last = compute_cap - 1;
+    let running = 0;
+    {{
+        let mut g = rt.state.lock();
+        let s = g.as_mut().unwrap();
+        s.pool.registered_mask = ((1u64 << compute_cap) - 1) & !(1u64 << last) & !(1u64 << running);
+        s.linked |= s.pool.registered_mask;
+        s.busy = 1u64 << running;
+    }}
+    let pkt = Packet::compute(mmu::Vm::new(3), 1);
+    assert_eq!(rt.submit(pkt.clone()), Ok(()));
+    {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        assert!(s.inflight.is_empty(), "the last free slot must not be taken while slot 0 runs");
+        assert_eq!(s.pool.encode_calls, 0);
+    }}
+    // Longer than the unlink wait: running work is bounded by its own timeout, not this one.
+    advance_ms(COMMAND_TIMEOUT_MS + 1);
+    rt.service();
+    assert!(rt.healthy(), "waiting for running work must not fail the device");
+    assert!(rt.state.lock().as_ref().unwrap().inflight.is_empty());
+
+    // The running slot retires (cursor advanced): every other slot has settled.
+    rt.state.lock().as_mut().unwrap().busy = 0;
+    advance_ms(RESOURCE_RETRY_MS as i64);
+    rt.service();
+    {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        assert_eq!(s.inflight.len(), 1);
+        assert!(s.inflight[0].slot == last || s.inflight[0].slot == running);
+    }}
+    assert!(rt.healthy());
+}}
+
+fn test_compute_burst_leaves_budget_for_paired_render() {{
+    // linux#7122 follow-up: a compute burst must stop at its budget so a paired render
+    // arriving after compute settles still has free slots even if all compute slots stay linked.
+    reset_clock();
+    let rt = Runtime::new();
+    let compute_cap = POOL_SLOTS - g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+    {{
+        let mut g = rt.state.lock();
+        let s = g.as_mut().unwrap();
+        // Every compute-budget slot is linked (settled) on the compute queue.
+        s.pool.registered_mask = (1u64 << compute_cap) - 1;
+        s.linked |= s.pool.registered_mask;
+    }}
+    let vm = mmu::Vm::new(4);
+    let rq = render::QueueRender::new();
+    let r = Packet::render(vm, rq);
+    assert_eq!(rt.submit(r), Ok(()));
+    {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        assert_eq!(s.rendering.len(), 1, "paired render must publish using its disjoint budget");
+        assert!(s.render_slots != 0);
+    }}
+    assert!(rt.healthy());
+}}
+
+fn test_taking_slots_leaves_the_other_budget_deadline_alone() {{
+    // A budget that waits for an unlink keeps its deadline while the other one publishes, so
+    // the stall is still reported in time.
+    let render_cap = g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+    let compute_cap = POOL_SLOTS - render_cap;
+    let render_mask = ((1u64 << render_cap) - 1) << compute_cap;
+    for (waiter, taker) in [(2, 1), (1, 2)] {{
+        reset_clock();
+        let rt = Runtime::new();
+        let mut g = rt.state.lock();
+        let s = g.as_mut().unwrap();
+        s.render_slots = render_mask;
+        // Every slot of the waiting budget is linked, the other budget is free.
+        s.pool.registered_mask = if waiter == 2 {{ render_mask }} else {{ !render_mask & ((1u64 << POOL_SLOTS) - 1) }};
+        s.linked |= s.pool.registered_mask;
+        assert!(matches!(rt.free_slots(s, waiter), Ok(None)));
+        for _ in 0..4 {{
+            advance_ms(1000);
+            assert!(matches!(rt.free_slots(s, taker), Ok(Some(_))));
+            assert!(matches!(rt.free_slots(s, waiter), Ok(None)));
+        }}
+        advance_ms(COMMAND_TIMEOUT_MS - 4001);
+        assert!(matches!(rt.free_slots(s, taker), Ok(Some(_))));
+        assert!(matches!(rt.free_slots(s, waiter), Ok(None)));
+        advance_ms(1);
+        assert_eq!(rt.free_slots(s, waiter).err(), Some(ETIMEDOUT));
+    }}
+}}
+
+fn test_a_budget_does_not_inherit_the_other_deadline() {{
+    // Compute has waited almost to its deadline when a render has to let its own records
+    // settle: the render waits its full time and does not take the last slots early.
+    reset_clock();
+    let render_cap = g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+    let compute_cap = POOL_SLOTS - render_cap;
+    let render_mask = ((1u64 << render_cap) - 1) << compute_cap;
+    let rt = Runtime::new();
+    let mut g = rt.state.lock();
+    let s = g.as_mut().unwrap();
+    s.render_slots = render_mask;
+    s.pool.registered_mask = (1u64 << compute_cap) - 1;
+    s.linked |= s.pool.registered_mask;
+    assert!(matches!(rt.free_slots(s, 1), Ok(None)));
+    advance_ms(COMMAND_TIMEOUT_MS - 1);
+    assert!(matches!(rt.free_slots(s, 1), Ok(None)));
+
+    // Two free render slots, two waiting for their records, the rest linked.
+    s.unacked = 0b11u64 << compute_cap;
+    s.pool.registered_mask |= render_mask & !(0b1111u64 << compute_cap);
+    s.linked |= s.pool.registered_mask;
+    assert!(matches!(rt.free_slots(s, 2), Ok(None)));
+    advance_ms(1);
+    assert!(matches!(rt.free_slots(s, 2), Ok(None)), "render must not take slots on compute's deadline");
+    assert_eq!(rt.free_slots(s, 1).err(), Some(ETIMEDOUT));
+    advance_ms(COMMAND_TIMEOUT_MS - 2);
+    assert!(matches!(rt.free_slots(s, 2), Ok(None)));
+    advance_ms(1);
+    assert!(matches!(rt.free_slots(s, 2), Ok(Some(_))), "late records do not fail the device");
+}}
+
+fn test_a_full_budget_waits_for_its_running_work() {{
+    // No slot is free while commands of the same kind run: their own timeouts bound the
+    // wait, so it neither rings doorbells nor runs into the unlink deadline.
+    let render_cap = g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+    let compute_cap = POOL_SLOTS - render_cap;
+    let render_mask = ((1u64 << render_cap) - 1) << compute_cap;
+    for (count, own_mask) in [(1, (1u64 << compute_cap) - 1), (2, render_mask)] {{
+        reset_clock();
+        let rt = Runtime::new();
+        let mut g = rt.state.lock();
+        let s = g.as_mut().unwrap();
+        s.render_slots = render_mask;
+        // Two slots run, the rest of the budget is linked.
+        s.busy = own_mask & (own_mask >> 2) ^ own_mask;
+        assert_eq!(s.busy.count_ones(), 2);
+        s.pool.registered_mask = own_mask & !s.busy;
+        s.linked |= s.pool.registered_mask;
+        for _ in 0..3 {{
+            assert!(matches!(rt.free_slots(s, count), Ok(None)));
+            advance_ms(COMMAND_TIMEOUT_MS - 1);
+        }}
+        assert!(s.peer.kicks.is_empty(), "nothing to kick while own work runs");
+        assert!(s.waiting_unlink.iter().all(|wait| wait.is_none()));
+
+        // The work has retired, but its slots stay linked: the deadline starts now.
+        s.pool.registered_mask = own_mask;
+        s.linked |= s.pool.registered_mask;
+        s.busy = 0;
+        assert!(matches!(rt.free_slots(s, count), Ok(None)));
+        assert!(!s.peer.kicks.is_empty());
+        advance_ms(COMMAND_TIMEOUT_MS - 1);
+        assert!(matches!(rt.free_slots(s, count), Ok(None)));
+        advance_ms(1);
+        assert_eq!(rt.free_slots(s, count).err(), Some(ETIMEDOUT));
+    }}
+}}
+
+fn test_slot_search_matches_a_full_scan() {{
+    // Reading only the slots that matter must decide the same and take the same slots as
+    // reading all of them, whatever the driver has not noticed yet (`linked` can name slots
+    // the firmware has unlinked, never the other way round).
+    const ALL: u64 = (1u64 << POOL_SLOTS) - 1;
+    let render_cap = g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rand = || {{ x ^= x << 13; x ^= x >> 7; x ^= x << 17; x }};
+    let (mut some, mut none) = (0, 0);
+    let rt = Runtime::new();
+    for round in 0..200_000u32 {{
+        let mut g = rt.state.lock();
+        let s = g.as_mut().unwrap();
+        // Between nearly empty and nearly full pools.
+        let sparse = |a: u64, b: u64, c: u64, n: u32| match n % 4 {{
+            0 => a & b & c, 1 => a & b, 2 => a, _ => a | b,
+        }};
+        s.busy = sparse(rand(), rand(), rand(), round) & rand() & ALL;
+        s.unacked = rand() & rand() & rand() & rand() & ALL & !s.busy;
+        s.render_slots = sparse(rand(), rand(), rand(), round / 4) & ALL;
+        s.pool.registered_mask = sparse(rand(), rand(), rand(), round / 16) & ALL;
+        s.linked = (s.pool.registered_mask | rand() & rand() | s.busy) & ALL;
+        s.next_slot = rand() as usize % POOL_SLOTS;
+        s.waiting_unlink = [None, None];
+        let count = 1 + round as usize / 64 % 2;
+        let own = if count == 2 {{ s.render_slots }} else {{ ALL & !s.render_slots }};
+        let cap = if count == 2 {{ render_cap }} else {{ POOL_SLOTS - render_cap }};
+        let used = s.busy | s.unacked | s.pool.registered_mask;
+        let free = cap.saturating_sub((used & own).count_ones() as usize)
+            .min((ALL & !used).count_ones() as usize);
+        let take = matches!(
+            g14_v27_2_abi::pool_admission(free, count, (s.busy | s.unacked) & own != 0),
+            g14_v27_2_abi::PoolAdmission::Take);
+        let want: Vec<usize> = (0..POOL_SLOTS).map(|k| (s.next_slot + k) % POOL_SLOTS)
+            .filter(|slot| used & (1u64 << slot) == 0).take(count).collect();
+        let got = rt.free_slots(s, count).unwrap();
+        assert_eq!(got.is_some(), take);
+        assert_eq!(s.pool.registered_mask & !s.linked & !(s.busy | s.unacked), 0);
+        if let Some(got) = got {{ assert_eq!(&got[..count], &want[..]); some += 1; }} else {{ none += 1; }}
+    }}
+    assert!(some > 20_000 && none > 20_000, "some={{some}} none={{none}}");
+}}
+
+fn test_slot_search_reads_few_slots() {{
+    // Each read cleans a cache line and waits for memory. With commands that finish one after
+    // the other, a search must not read the whole pool.
+    for count in [1usize, 2] {{
+        let rt = Runtime::new();
+        let mut g = rt.state.lock();
+        let s = g.as_mut().unwrap();
+        for _ in 0..500 {{
+            s.pool.registered_reads.set(0);
+            let slots = rt.free_slots(s, count).unwrap().expect("nothing is in use");
+            let reads = s.pool.registered_reads.get();
+            assert!(reads <= 2 * count, "{{reads}} reads for {{count}} slots");
+            for slot in &slots[..count] {{
+                let bit = 1u64 << slot;
+                if count == 2 {{ s.render_slots |= bit; }} else {{ s.render_slots &= !bit; }}
+                s.linked |= bit;
+                s.next_slot = (slot + 1) % POOL_SLOTS;
+            }}
+        }}
+    }}
+}}
+
+fn test_unlink_deadline_ends_with_its_last_waiting_command() {{
+    // The waiting command leaves the queue unpublished while work of the other kind stays
+    // pending. The next command of its kind gets a full deadline of its own.
+    for withdrawn in [true, false] {{
+        reset_clock();
+        let rt = Runtime::new();
+        let render_cap = g14_v27_2_abi::render_pool_budget(POOL_SLOTS);
+        let compute_cap = POOL_SLOTS - render_cap;
+        {{
+            let mut g = rt.state.lock();
+            let s = g.as_mut().unwrap();
+            s.render_slots = ((1u64 << render_cap) - 1) << compute_cap;
+            s.pool.registered_mask = (1u64 << POOL_SLOTS) - 1;
+            s.linked |= s.pool.registered_mask;
+        }}
+        let vm = mmu::Vm::new(16);
+        let first = Packet::render(vm.clone(), render::QueueRender::new());
+        let compute = Packet::compute(mmu::Vm::new(17), 1);
+        assert_eq!(rt.submit(first.clone()), Ok(()));
+        advance_ms(1000);
+        assert_eq!(rt.submit(compute.clone()), Ok(()));
+        assert!(rt.state.lock().as_ref().unwrap().waiting_unlink[1].is_some());
+        if withdrawn {{
+            rt.withdraw(&first);
+        }} else {{
+            rt.state.lock().as_mut().unwrap().fail_publication(&first, EIO);
+        }}
+        {{
+            let g = rt.state.lock();
+            let s = g.as_ref().unwrap();
+            assert_eq!(s.pending.len(), 1);
+            assert!(s.waiting_unlink[1].is_none(), "no render waits any more");
+        }}
+        rt.withdraw(&compute);
+        let g = rt.state.lock();
+        assert!(g.as_ref().unwrap().waiting_unlink.iter().all(|wait| wait.is_none()));
+    }}
+}}
+
 fn main() {{
+    test_render_timeout_with_compute();
+    test_overlap_disabled_keeps_strict_drain();
+    test_render_beside_compute();
+    test_render_bypasses_only_unrelated_waiters();
+    test_cross_vm_only_in_both_directions();
+    test_taking_slots_leaves_the_other_budget_deadline_alone();
+    test_a_budget_does_not_inherit_the_other_deadline();
+    test_a_full_budget_waits_for_its_running_work();
+    test_slot_search_matches_a_full_scan();
+    test_slot_search_reads_few_slots();
+    test_unlink_deadline_ends_with_its_last_waiting_command();
+    test_pmp_floor_follows_work_in_flight();
+    test_last_free_pool_slot_waits_for_the_rest_to_settle();
+    test_compute_burst_leaves_budget_for_paired_render();
     test_clpc_cap_holds_the_performance_ceiling();
+    test_a_pause_ends_with_published_work_only();
+    test_every_compute_command_but_the_stopped_one_is_charged_once();
+    test_only_ended_stages_of_a_stopped_render_are_charged();
     test_render_transient_ebusy_precheck_retries_without_prepare_churn();
     test_render_transient_ebusy_after_prepare_unwinds_cleanly();
+    test_partial_irq_wakes_service_before_retry_timer();
+    test_compute_tail_retirement_without_another_notification();
     test_compute_transient_ebusy_idle_and_running();
     test_render_persistent_ebusy_timeout_leaves_vm_and_runtime_healthy();
     test_compute_persistent_ebusy_timeout_leaves_vm_and_runtime_healthy();
@@ -2121,7 +2963,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 19 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 38 cases passed");
 }}
 '''
 

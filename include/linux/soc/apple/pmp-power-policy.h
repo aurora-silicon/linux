@@ -12,14 +12,22 @@
 #define APPLE_PMP_BURST_MJ 600000LL
 #define APPLE_PMP_BURST_MW 20000
 #define APPLE_PMP_POWER_STALE_NS 3000000000ULL
+#define APPLE_PMP_SUSTAINABLE_MIN_MW 4000
+/*
+ * Hold all active CPU/GPU domains at full power cut for 30 s after the last
+ * SMC thermal-pressure sleep demand so chassis/skin heat can fall before
+ * gradual release resumes.
+ */
+#define APPLE_PMP_SMC_PRESSURE_HOLD_NS 30000000000ULL
 
 struct apple_pmp_power_policy {
 	/* zero_ns: the last zero CPU rail read since the last real sample, or 0. */
 	unsigned long long last_ns, change_ns, tune_ns, zero_ns;
+	unsigned long long smc_pressure_until_ns;
 	long long credit_mj;
 	int sustainable_mw, allowed_mw, total_mw, filtered_mc;
 	unsigned int level[3], next_release, good;
-	unsigned int active;
+	unsigned int active, smc_pressure_events;
 	bool initialized, fault, unbudgeted;
 };
 
@@ -91,6 +99,33 @@ static inline void apple_pmp_power_fail(struct apple_pmp_power_policy *s)
 	s->good = 0;
 }
 
+/*
+ * SMC firmware signalled thermal-pressure sleep: slash every active CPU/GPU
+ * domain to minimum power immediately, drain burst credit, drop the sustained
+ * budget to its floor, and hold until APPLE_PMP_SMC_PRESSURE_HOLD_NS elapses
+ * after the latest SMC demand.
+ */
+static inline void apple_pmp_power_smc_pressure(struct apple_pmp_power_policy *s,
+						unsigned long long now)
+{
+	for (unsigned int i = 0; i < 3; i++)
+		s->level[i] = s->active & (1U << i) ? 8 : 0;
+	s->credit_mj = 0;
+	if (!s->unbudgeted) {
+		s->sustainable_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
+		s->allowed_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
+	}
+	s->smc_pressure_until_ns = now + APPLE_PMP_SMC_PRESSURE_HOLD_NS;
+	s->smc_pressure_events++;
+	s->change_ns = now;
+}
+
+static inline bool apple_pmp_power_smc_pressure_active(const struct apple_pmp_power_policy *s,
+						       unsigned long long now)
+{
+	return s->smc_pressure_until_ns && now < s->smc_pressure_until_ns;
+}
+
 /* Shift policy timestamps forward by the paused span across system sleep or an
  * aborted suspend so paused time neither counts as a telemetry gap nor refills
  * the energy bucket, while preserving the pre-suspend sample age and any
@@ -113,6 +148,8 @@ static inline void apple_pmp_power_resume(struct apple_pmp_power_policy *s,
 		s->change_ns += paused;
 	if (s->tune_ns && s->tune_ns <= pause_ns)
 		s->tune_ns += paused;
+	if (s->smc_pressure_until_ns && s->smc_pressure_until_ns > pause_ns)
+		s->smc_pressure_until_ns += paused;
 }
 
 /* Release the largest weighted restriction, round-robin on ties. */
@@ -246,6 +283,18 @@ static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 		return;
 	s->fault = false;
 	s->filtered_mc += (mc - s->filtered_mc) * (long long)ms / (long long)(5000 + ms);
+	if (apple_pmp_power_smc_pressure_active(s, now)) {
+		for (i = 0; i < 3; i++)
+			s->level[i] = s->active & (1U << i) ? 8 : 0;
+		s->credit_mj = 0;
+		if (!s->unbudgeted) {
+			s->sustainable_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
+			s->allowed_mw = APPLE_PMP_SUSTAINABLE_MIN_MW;
+		}
+		s->change_ns = now;
+		return;
+	}
+	s->smc_pressure_until_ns = 0;
 	if (s->unbudgeted) {
 		/* Release one step per second; nothing restricts again. */
 		if (now - s->change_ns >= 1000000000ULL)

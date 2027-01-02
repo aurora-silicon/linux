@@ -59,6 +59,7 @@ static const struct of_device_id *of_match_device(
 }
 static void *devm_kzalloc(struct device *dev, size_t size, int flags)
 { (void)dev; (void)size; (void)flags; effects++; return NULL; }
+#define devm_kzalloc_obj(dev, obj) devm_kzalloc(dev, sizeof(obj), 0)
 static int devm_clk_bulk_get_all(struct device *dev, struct clk_bulk_data **clks)
 { (void)dev; (void)clks; effects++; return 0; }
 static void dev_set_drvdata(struct device *dev, void *data)
@@ -85,6 +86,9 @@ int main(void)
     struct device_node t6041 = {
         { "apple,t6041-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd" }
     };
+    struct device_node t6050 = {
+        { "apple,t6050-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd" }
+    };
     struct device_node t8122 = {
         { "apple,t8122-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd" }
     };
@@ -93,6 +97,12 @@ int main(void)
     };
     struct device_node t8140 = {
         { "apple,t8140-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd" }
+    };
+    struct device_node t8142 = {
+        { "apple,t8142-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd" }
+    };
+    struct device_node t8152 = {
+        { "apple,t8152-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd" }
     };
     struct device_node t8103 = {
         { "apple,t8103-pmgr", "apple,pmgr", "syscon", "simple-mfd" }
@@ -103,9 +113,12 @@ int main(void)
         { "apple,future-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd" }
     };
     check(&t6041, 0, false);
+    check(&t6050, 0, false);
     check(&t8122, 0, false);
     check(&t6030, 0, false);
     check(&t8140, 0, false);
+    check(&t8142, 0, false);
+    check(&t8152, 0, false);
     check(&t8103, 0, false);
     check(&bus, 0, false);
     check(&dedicated, -ENODEV, false);
@@ -127,8 +140,10 @@ def main():
                    source.index('MODULE_DEVICE_TABLE(of, simple_pm_bus_of_match)')]
     with tempfile.TemporaryDirectory(prefix='pmgr-bus-') as tmp:
         tmp = Path(tmp)
-        for removed in (None, 'apple,t6041-pmgr', 'apple,t8122-pmgr',
-                        'apple,t6030-pmgr', 'apple,t8140-pmgr'):
+        for removed in (None, 'apple,t6041-pmgr', 'apple,t6050-pmgr',
+                        'apple,t8122-pmgr', 'apple,t6030-pmgr',
+                        'apple,t8140-pmgr', 'apple,t8142-pmgr',
+                        'apple,t8152-pmgr'):
             selected = table
             if removed:
                 selected = re.sub(

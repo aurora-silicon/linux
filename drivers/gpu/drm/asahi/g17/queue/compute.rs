@@ -199,7 +199,7 @@ pub(crate) struct ParkedRing {
     _owner: Option<crate::g17::context::FirmwarePages>,
     qid: u8,
     newest_kick: u64,
-    work: Option<Arc<WorkStateLease>>,
+    work: Option<WorkStateRef>,
 }
 
 impl ParkedRing {
@@ -314,6 +314,9 @@ struct Graph {
     program: ComputeProgram,
     /// The firmware takes MCache tables in compute kick entries.
     mcache: bool,
+    /// Number of MCache ranges written into each non-M5 descriptor slot by its
+    /// previous publication, so `write_in_place` clears only shrinking tails.
+    mcache_slots: [u8; DESCRIPTORS],
 }
 
 /// The firmware-shared objects of one compute QID but its descriptor ring, allocated before a
@@ -457,6 +460,7 @@ impl Graph {
             board,
             program,
             mcache,
+            mcache_slots: [0; DESCRIPTORS],
         }
     }
 
@@ -580,9 +584,11 @@ impl Graph {
         fence(Ordering::SeqCst);
     }
     fn vacate_ring(&mut self) -> Option<DescriptorRing> {
+        self.mcache_slots = [0; DESCRIPTORS];
         self.ring.take()
     }
     fn rearm_ring(&mut self, ring: DescriptorRing) -> Option<DescriptorRing> {
+        self.mcache_slots = [0; DESCRIPTORS];
         self.ring.replace(ring)
     }
     /// `cursors`: this publication's snapshot (M5), else a fresh read.
@@ -642,7 +648,7 @@ impl Graph {
 }
 
 use crate::g17::{
-    completion::Deferred, context::WorkStateLease,
+    completion::Deferred, fence::WorkStateRef,
     freelist::{ComputeCapacity, ComputePool, PoolDescriptor}, job::Packet, kick, qos,
     recovery, status::VmStatus,
 };
@@ -740,7 +746,7 @@ impl<T> Fifo<T> {
 struct Active {
     packet: Arc<Packet>,
     published: u64,
-    work: Arc<WorkStateLease>,
+    work: WorkStateRef,
     ticket: Option<Ticket>,
     observed: Option<Observation>,
     /// Host time the completion record was first observed.
@@ -901,7 +907,7 @@ pub(crate) struct Queue {
     /// node: until both are settled the firmware may still store through the ring (`ring_owed`).
     /// The lease goes at the first retirement pass that finds its stamps due.
     newest_kick: Option<u64>,
-    newest_work: Option<Arc<WorkStateLease>>,
+    newest_work: Option<WorkStateRef>,
     replay_prepared: bool,
     /// Since when the replay front waits for its render consumers (see compute_replay).
     consumer_wait_since: Option<u64>,
@@ -1219,6 +1225,9 @@ impl Queue {
     }
     pub(crate) fn in_flight(&self) -> bool {
         (self.active.len != 0 || self.configuration.is_some()) && !self.quarantined
+    }
+    pub(crate) fn quarantined(&self) -> bool {
+        self.quarantined
     }
     /// Per-queue consumer wait (see compute_replay).
     pub(crate) fn consumer_wait(&mut self, now: u64) -> u64 {
@@ -2628,6 +2637,25 @@ impl Queue {
             && !self.source_hint.has_readers(&self.source_readers)
             && !self.kill_unfinished()
     }
+    /// An open client's idle compute queue whose USC backing may be given back
+    /// under lower-VA pressure or after prolonged idleness.
+    ///
+    /// Enforces the same kill-in-flight and channel-error/configuration guards
+    /// as [`Self::reusable`] / [`Self::vacate_candidate`] so `share_idle()`
+    /// never strips a queue whose channel-error acknowledgment or
+    /// configuration is still in flight, and requires the owning context to
+    /// have no compute commands queued (`!compute_claimed()`), so a submitting
+    /// owner never loses its pool before publication and the released backing
+    /// is freed rather than stashed in spares.
+    pub(crate) fn shareable_vacate_candidate(&self) -> bool {
+        self.shareable()
+            && self.pool.populated()
+            && !self.channel_error
+            && self.configuration.is_none()
+            && !self.needs_fresh_backing
+            && !self.kill_unfinished()
+            && !self.context().is_some_and(|context| context.compute_claimed())
+    }
     /// A recycled killed queue still holding the backing its killed work used.
     pub(crate) fn recycled_pending(&self) -> bool {
         self.needs_fresh_backing
@@ -3256,6 +3284,21 @@ impl Graph {
         self.record_ref(slot, offset, window, &value)
     }
 
+    fn record_va(&self, slot: Option<usize>, offset: usize, window: usize) -> Result<u64> {
+        let (object, start) = if let Some(slot) = slot {
+            let (object, stride): (&KernelObject, usize) = if offset == ANNOUNCE {
+                (&self.records, RECORD_STRIDE)
+            } else {
+                (&self.cached_records, CACHED_RECORD_STRIDE)
+            };
+            (object, record_start(slot, offset, window, stride)?)
+        } else {
+            let start = record_start(0, offset, window, GRAPH_SIZE - 0x6800)?;
+            (&self.graph, 0x6800 + start)
+        };
+        Ok(object.gpu_va() + start as u64)
+    }
+
     fn record_ref<T: Copy>(
         &mut self,
         slot: Option<usize>,
@@ -3705,17 +3748,19 @@ impl Queue {
         let result = (|| -> Result {
             work.add_submitted_kicks(1)?;
             accounted = true;
+            let slot = kick_timestamp.slot() % DESCRIPTORS;
             let object = &mut self.graph.ring.as_mut().ok_or(EAGAIN)?.object;
-            let offset = kick_timestamp.slot() % DESCRIPTORS * COMPUTE_DESCRIPTOR_SIZE;
+            let offset = slot * COMPUTE_DESCRIPTOR_SIZE;
             if let Some(m5_args) = &m5_args {
                 object.edit::<crate::g17::fw::m5::compute::Descriptor>(offset,
                     |descriptor| descriptor.write_in_place(m5_args))?;
             } else {
                 let args = legacy_args.as_ref().ok_or(EIO)?;
-                object.initialize::<ComputeDescriptor>(offset, |descriptor| {
-                    descriptor.write_zeroed(args)?;
-                    descriptor.write_mcache(mcache_writes, mcache_context)
+                let prev_mcache = usize::from(self.graph.mcache_slots[slot]);
+                object.edit::<ComputeDescriptor>(offset, |descriptor| {
+                    descriptor.write_in_place(args, mcache_writes, mcache_context, prev_mcache)
                 })?;
+                self.graph.mcache_slots[slot] = mcache_writes.len() as u8;
             }
             // From here the firmware may store through this descriptor (`ring_owed`).
             self.newest_kick = Some(kick_timestamp.get());
@@ -3742,19 +3787,17 @@ impl Queue {
                 None
             };
             let cursors = match snapshot { Some(cursors) => cursors, None => self.graph.cursors()? };
-            let mut wait_vas = KVec::with_capacity(native.len(), GFP_KERNEL)?;
             for (index, wait) in native.iter().enumerate() {
                 let record = wait.bytes(
                     crate::g17::fw::stamp_value(kick_timestamp.get() as u32),
                     packet.order.sequence,
                 );
-                let address = self.graph.record(
+                self.graph.record(
                     record_slot,
                     NATIVE_WAIT_OFFSET + index * NATIVE_WAIT_STRIDE,
                     NATIVE_WAIT_STRIDE,
                     record,
                 )?;
-                wait_vas.push(address, GFP_KERNEL)?;
             }
             let kick_ring_va = self.kick.low_va();
             let prepared_kick = self.kick.prepare_entry(&kick_args)?;
@@ -3825,7 +3868,12 @@ impl Queue {
                 let target = self.pool.reserve_submission()?;
                 producer = (|| -> Result<u32> {
                     let mut before_descriptor = cursors.producer;
-                    for &wait in &wait_vas {
+                    for index in 0..native.len() {
+                        let wait = self.graph.record_va(
+                            record_slot,
+                            NATIVE_WAIT_OFFSET + index * NATIVE_WAIT_STRIDE,
+                            NATIVE_WAIT_STRIDE,
+                        )?;
                         before_descriptor = self.graph.append(before_descriptor, wait, || {
                             packet.mark_published();
                             visible = true;

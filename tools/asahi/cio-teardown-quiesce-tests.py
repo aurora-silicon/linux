@@ -123,6 +123,7 @@ struct apple_cio {
 	struct notifier_block pm_notifier_check;
 	struct notifier_block pm_notifier_s2idle;
 	struct notifier_block pm_notifier_dp;
+	struct work_struct pm_post_work;
 	struct work_struct sleep_dp_undo_work;
 	struct delayed_work sleep_restart_work;
 	struct delayed_work resume_link_work;
@@ -265,6 +266,7 @@ static int apple_cio_stop(struct apple_cio *acio, enum apple_cio_awake awake)
 	g_stop_awake = awake;
 	g_stop_target_cable_info = acio->target_cable_info;
 	g_stop_saw_all_disabled =
+		acio->pm_post_work.disabled > 0 &&
 		acio->sleep_dp_undo_work.disabled > 0 &&
 		acio->sleep_restart_work.work.disabled > 0 &&
 		acio->resume_link_work.work.disabled > 0 &&

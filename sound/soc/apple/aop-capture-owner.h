@@ -17,9 +17,11 @@
 #include <linux/mutex.h>
 #include <linux/capture_privacy.h>
 #include <linux/of.h>
+#include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
+#include <sound/core.h>
 #include <sound/pcm.h>
 
 static DEFINE_MUTEX(aop_capture_owner_lock);
@@ -38,6 +40,8 @@ struct aop_capture_activity {
 	bool no_indicator_route;
 	/* Admitted while the internal panel was off: the desktop's to show. */
 	bool desktop;
+	/* cover_changed fired since acquire started; keep its value over a stale snapshot. */
+	bool cover_updated;
 	/* The display the route names (a reference held), NULL without a route. */
 	struct device_node *display;
 };
@@ -96,10 +100,14 @@ static DEVICE_ATTR_RO(capture_active);
 static void aop_capture_activity_drop(void *data)
 {
 	struct aop_capture_activity *slot = data;
+	struct device *pcm;
 
-	guard(mutex)(&aop_capture_owner_lock);
-	of_node_put(slot->display);
-	*slot = (struct aop_capture_activity){};
+	scoped_guard(mutex, &aop_capture_owner_lock) {
+		of_node_put(slot->display);
+		pcm = slot->pcm;
+		*slot = (struct aop_capture_activity){};
+	}
+	put_device(pcm);
 }
 
 /* Record an admission or a release and wake pollers of what changed. */
@@ -116,11 +124,15 @@ static void aop_capture_activity_set(struct device *mic, const char *prop, bool 
 
 			if (slot->mic != mic || strcmp(slot->prop, prop))
 				continue;
+			if (active && slot->cover_updated)
+				desktop = slot->desktop;
 			active_changed = slot->active != active;
 			owner_changed = !slot->no_indicator_route &&
 				((slot->active && slot->desktop) != (active && desktop));
 			slot->active = active;
 			slot->desktop = desktop;
+			if (!active)
+				slot->cover_updated = false;
 			if (active_changed || owner_changed)
 				pcm = get_device(slot->pcm);
 			break;
@@ -149,19 +161,28 @@ struct aop_capture_gate_slot {
 	struct work_struct revoke;
 	/* The admission in h was revoked; cleared when it ends. */
 	bool revoked;
+	/* Unbind teardown started; refuse new acquisitions while draining revoke work. */
+	bool closing;
 };
 
 #define AOP_CAPTURE_GATE_SLOTS 2
 static struct aop_capture_gate_slot aop_capture_gates[AOP_CAPTURE_GATE_SLOTS];
 static DEFINE_MUTEX(aop_capture_gate_lock);
+/*
+ * Serializes aop_capture_revoke_work() PCM access against ALSA card teardown.
+ * Lock order: aop_capture_revoke_lock -> pcm->open_mutex -> aop_capture_gate_lock.
+ */
+static DEFINE_MUTEX(aop_capture_revoke_lock);
 
 static void aop_capture_revoke_work(struct work_struct *work)
 {
 	struct aop_capture_gate_slot *slot =
 		container_of(work, struct aop_capture_gate_slot, revoke);
 	struct snd_pcm_substream *ss;
-	struct snd_pcm *pcm = READ_ONCE(slot->pcm);
+	struct snd_pcm *pcm;
 
+	guard(mutex)(&aop_capture_revoke_lock);
+	pcm = READ_ONCE(slot->pcm);
 	if (!pcm)
 		return;
 	guard(mutex)(&pcm->open_mutex);
@@ -184,15 +205,38 @@ static void aop_capture_privacy_revoke(void *data)
 	schedule_work(&slot->revoke);
 }
 
-static void aop_capture_activity_set(struct device *mic, const char *prop, bool active,
-				     bool desktop);
-
+/*
+ * Record a cover_changed callback without forcing active = true: an acquire
+ * still in flight (or subsequently revoked) must not flip capture_active on
+ * before admission succeeds.
+ */
 static void aop_capture_privacy_cover(void *data, enum capture_privacy_cover cover)
 {
 	struct aop_capture_gate_slot *slot = data;
+	bool desktop = cover != CAPTURE_PRIVACY_COVER_KERNEL;
+	bool owner_changed = false;
+	struct device *pcm = NULL;
+	unsigned int i;
 
-	aop_capture_activity_set(slot->mic, slot->prop, true,
-				 cover != CAPTURE_PRIVACY_COVER_KERNEL);
+	scoped_guard(mutex, &aop_capture_owner_lock) {
+		for (i = 0; i < AOP_CAPTURE_ACTIVITY_SLOTS; i++) {
+			struct aop_capture_activity *act = &aop_capture_activity[i];
+
+			if (act->mic != slot->mic || strcmp(act->prop, slot->prop))
+				continue;
+			owner_changed = !act->no_indicator_route &&
+				act->active && act->desktop != desktop;
+			act->desktop = desktop;
+			act->cover_updated = true;
+			if (owner_changed)
+				pcm = get_device(act->pcm);
+			break;
+		}
+	}
+	if (!pcm)
+		return;
+	sysfs_notify(&pcm->kobj, NULL, "capture_privacy_indicator");
+	put_device(pcm);
 }
 
 static const struct capture_privacy_consumer_ops aop_capture_privacy_ops = {
@@ -235,7 +279,8 @@ static int aop_capture_gate(struct device *mic, const char *prop,
 	struct capture_privacy_handle *h;
 	struct aop_capture_gate_slot *slot;
 	struct device_node *np;
-	bool desktop;
+	bool desktop = false;
+	unsigned int i;
 
 	/* No indicator route: hold the capture activity until the firmware stops. */
 	if (!of_property_present(mic->of_node, prop)) {
@@ -254,44 +299,119 @@ static int aop_capture_gate(struct device *mic, const char *prop,
 			slot->h = NULL;
 			/* No revoke of it can come any more; drop one still queued. */
 			WRITE_ONCE(slot->revoked, false);
-			break;
+			aop_capture_activity_set(mic, prop, false, false);
+			return 0;
 		}
+		if (slot->closing)
+			return -ENODEV;
 		if (slot->h)
 			return -EBUSY;
 		np = of_parse_phandle(mic->of_node, prop, 0);
 		if (!np)
 			return -ENODEV;
+		/*
+		 * Clear revoked and cover_updated before acquiring so callbacks
+		 * arriving once capture_privacy_acquire() unlocks panel->ctl
+		 * are never missed or clobbered by a stale cover snapshot.
+		 */
+		WRITE_ONCE(slot->revoked, false);
+		scoped_guard(mutex, &aop_capture_owner_lock) {
+			for (i = 0; i < AOP_CAPTURE_ACTIVITY_SLOTS; i++) {
+				struct aop_capture_activity *act = &aop_capture_activity[i];
+
+				if (act->mic != mic || strcmp(act->prop, prop))
+					continue;
+				act->cover_updated = false;
+				break;
+			}
+		}
 		h = capture_privacy_acquire(mic, of_fwnode_handle(np), kind,
 					    &aop_capture_privacy_ops, slot);
 		of_node_put(np);
 		/* The drivers know -ENODEV (no indicator) and -ETIMEDOUT. */
 		if (IS_ERR(h))
 			return PTR_ERR(h) == -ETIMEDOUT ? -ETIMEDOUT : -ENODEV;
+		if (!READ_ONCE(slot->revoked))
+			desktop = capture_privacy_cover(h) != CAPTURE_PRIVACY_COVER_KERNEL;
+		if (READ_ONCE(slot->revoked)) {
+			capture_privacy_release(h);
+			WRITE_ONCE(slot->revoked, false);
+			return -ENODEV;
+		}
 		slot->h = h;
-		desktop = capture_privacy_cover(h) != CAPTURE_PRIVACY_COVER_KERNEL;
+		aop_capture_activity_set(mic, prop, true, desktop);
 	}
-	aop_capture_activity_set(mic, prop, on, on && desktop);
 	return 0;
 }
 
-/* The microphone's capture PCM, for a revoke to stop. */
-static void aop_capture_gate_pcm(struct device *mic, const char *prop, struct snd_pcm *pcm)
-{
+struct aop_capture_gate_dev {
 	struct aop_capture_gate_slot *slot;
+	struct device *mic;
+	const char *prop;
+	struct snd_pcm *pcm;
+};
 
-	guard(mutex)(&aop_capture_gate_lock);
-	slot = aop_capture_gate_slot(mic, prop);
-	if (slot)
-		WRITE_ONCE(slot->pcm, pcm);
+static void aop_capture_gate_detach_binding(struct aop_capture_gate_dev *gdev)
+{
+	struct aop_capture_gate_slot *slot = gdev->slot;
+
+	scoped_guard(mutex, &aop_capture_gate_lock) {
+		if (slot->mic == gdev->mic && slot->prop &&
+		    !strcmp(slot->prop, gdev->prop) &&
+		    slot->pcm == gdev->pcm)
+			WRITE_ONCE(slot->pcm, NULL);
+	}
+	/*
+	 * Drain any revoke worker that loaded gdev->pcm before clearing
+	 * slot->pcm or before concurrent unbind teardown did. The devm
+	 * drop callback remains the sole owner of cancel_work_sync()
+	 * before zeroing *slot.
+	 */
+	guard(mutex)(&aop_capture_revoke_lock);
 }
+
+static int aop_capture_gate_pcm_disconnect(struct snd_device *device)
+{
+	aop_capture_gate_detach_binding(device->device_data);
+	return 0;
+}
+
+static int aop_capture_gate_pcm_free(struct snd_device *device)
+{
+	struct aop_capture_gate_dev *gdev = device->device_data;
+
+	aop_capture_gate_detach_binding(gdev);
+	kfree(gdev);
+	return 0;
+}
+
+static const struct snd_device_ops aop_capture_gate_dev_ops = {
+	.dev_disconnect = aop_capture_gate_pcm_disconnect,
+	.dev_free = aop_capture_gate_pcm_free,
+};
 
 static void aop_capture_gate_drop(void *data)
 {
 	struct aop_capture_gate_slot *slot = data;
 
+	/*
+	 * Release the handle and block new acquisitions before cancelling the
+	 * revoke work: once capture_privacy_release() removes @slot->h under
+	 * panel->ctl, no further revoke or cover_changed callback can reach
+	 * @slot. Cancel outside aop_capture_gate_lock so revoke work taking
+	 * pcm->open_mutex cannot deadlock with PCM open/close.
+	 */
+	scoped_guard(mutex, &aop_capture_gate_lock) {
+		slot->closing = true;
+		WRITE_ONCE(slot->pcm, NULL);
+		if (slot->h) {
+			capture_privacy_release(slot->h);
+			slot->h = NULL;
+		}
+		WRITE_ONCE(slot->revoked, false);
+	}
 	cancel_work_sync(&slot->revoke);
 	guard(mutex)(&aop_capture_gate_lock);
-	capture_privacy_release(slot->h);
 	*slot = (struct aop_capture_gate_slot){};
 }
 
@@ -313,7 +433,7 @@ static const struct attribute_group aop_capture_owner_group = {
 #define AOP_CAPTURE_OWNER_CORE_GROUPS 3
 static const struct attribute_group *aop_capture_owner_groups[AOP_CAPTURE_OWNER_CORE_GROUPS + 2];
 
-static int aop_capture_owner_groups_for(const struct attribute_group *const *core)
+static int aop_capture_owner_groups_check(const struct attribute_group *const *core)
 {
 	unsigned int n;
 
@@ -325,10 +445,16 @@ static int aop_capture_owner_groups_for(const struct attribute_group *const *cor
 	}
 	if (aop_capture_owner_groups[n] && aop_capture_owner_groups[n] != &aop_capture_owner_group)
 		return -EINVAL;
+	return 0;
+}
+
+static void aop_capture_owner_groups_install(const struct attribute_group *const *core)
+{
+	unsigned int n;
+
 	for (n = 0; core && core[n]; n++)
 		aop_capture_owner_groups[n] = core[n];
 	aop_capture_owner_groups[n] = &aop_capture_owner_group;
-	return 0;
 }
 
 /*
@@ -338,52 +464,115 @@ static int aop_capture_owner_groups_for(const struct attribute_group *const *cor
 static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 				      const char *prop)
 {
-	struct aop_capture_gate_slot *gate;
-	struct aop_capture_activity *slot;
+	struct aop_capture_gate_slot *gate = NULL;
+	struct aop_capture_gate_dev *gdev = NULL;
+	struct aop_capture_activity *slot = NULL;
 	struct device *kdev;
 	bool no_indicator_route;
+	unsigned int i;
 	int ret;
 
 	if (!dev || !pcm)
 		return 0;
 	no_indicator_route = !of_property_present(dev->of_node, prop);
-	if (!no_indicator_route) {
-		/* Known to a revoke whatever the mode: it can be raised at runtime. */
-		aop_capture_gate_pcm(dev, prop, pcm);
-		scoped_guard(mutex, &aop_capture_gate_lock)
-			gate = aop_capture_gate_slot(dev, prop);
-		if (gate) {
-			ret = devm_add_action_or_reset(dev, aop_capture_gate_drop, gate);
-			if (ret)
-				return ret;
-		}
-	}
 	kdev = pcm->streams[SNDRV_PCM_STREAM_CAPTURE].dev;
-	if (!kdev)
-		return 0;
-	if (device_is_registered(kdev))
+	if (kdev && device_is_registered(kdev))
 		return -EBUSY;
 
+	if (!no_indicator_route) {
+		bool gate_already_bound = false;
+
+		if (pcm->card) {
+			gdev = kzalloc_obj(*gdev, GFP_KERNEL);
+			if (!gdev)
+				return -ENOMEM;
+		}
+		/* Known to a revoke whatever the mode: it can be raised at runtime. */
+		scoped_guard(mutex, &aop_capture_gate_lock) {
+			gate = aop_capture_gate_slot(dev, prop);
+			if (!gate) {
+				kfree(gdev);
+				return -ENOSPC;
+			}
+			if (gate->closing) {
+				kfree(gdev);
+				return -ENODEV;
+			}
+			if (gate->pcm == pcm) {
+				kfree(gdev);
+				gdev = NULL;
+				gate_already_bound = true;
+			} else {
+				if (gate->pcm) {
+					kfree(gdev);
+					return -EBUSY;
+				}
+				WRITE_ONCE(gate->pcm, pcm);
+			}
+		}
+		if (!gate_already_bound) {
+			ret = devm_add_action_or_reset(dev, aop_capture_gate_drop, gate);
+			if (ret) {
+				kfree(gdev);
+				return ret;
+			}
+			if (gdev) {
+				gdev->slot = gate;
+				gdev->mic = dev;
+				gdev->prop = prop;
+				gdev->pcm = pcm;
+				/*
+				 * Use SNDRV_DEV_JACK (> SNDRV_DEV_PCM, < SNDRV_DEV_CONTROL)
+				 * so both snd_device_disconnect_all() and Pass 1 of
+				 * snd_device_free_all() detach and drain revoke work before
+				 * snd_pcm_dev_disconnect() and snd_pcm_dev_free().
+				 */
+				ret = snd_device_new(pcm->card, SNDRV_DEV_JACK, gdev,
+						     &aop_capture_gate_dev_ops);
+				if (ret) {
+					kfree(gdev);
+					devm_release_action(dev, aop_capture_gate_drop, gate);
+					return ret;
+				}
+			}
+		}
+	}
+
+	if (!kdev)
+		return 0;
+
+	/*
+	 * Keep the gate binding above even if advertising sysfs ownership fails:
+	 * callers only warn and keep operating the microphone, so privacy revoke
+	 * must still see gate->pcm to stop capture.
+	 */
 	guard(mutex)(&aop_capture_owner_lock);
 	if (kdev->groups == aop_capture_owner_groups)
 		return 0;
-	for (slot = aop_capture_activity; slot->mic; slot++)
-		if (slot == &aop_capture_activity[AOP_CAPTURE_ACTIVITY_SLOTS - 1])
-			return -ENOSPC;
-	ret = aop_capture_owner_groups_for(kdev->groups);
+	for (i = 0; i < AOP_CAPTURE_ACTIVITY_SLOTS; i++) {
+		if (!aop_capture_activity[i].mic) {
+			slot = &aop_capture_activity[i];
+			break;
+		}
+	}
+	if (!slot)
+		return -ENOSPC;
+	ret = aop_capture_owner_groups_check(kdev->groups);
 	if (ret)
 		return ret;
 	/* Cleared when the microphone device unbinds. */
 	ret = devm_add_action(dev, aop_capture_activity_drop, slot);
 	if (ret)
 		return ret;
+	aop_capture_owner_groups_install(kdev->groups);
 	*slot = (struct aop_capture_activity){
 		.mic = dev,
 		.prop = prop,
-		.pcm = kdev,
+		.pcm = get_device(kdev),
 		.no_indicator_route = no_indicator_route,
 		/* Put when the slot is dropped. */
-		.display = no_indicator_route ? NULL : of_parse_phandle(dev->of_node, prop, 0),
+		.display = no_indicator_route ? NULL :
+			   of_parse_phandle(dev->of_node, prop, 0),
 	};
 	kdev->groups = aop_capture_owner_groups;
 	return 0;

@@ -65,6 +65,19 @@ dcp_fabric_run_resume_sample(bool enabled,
 	ops->sample(ctx, generation, level);
 }
 
+struct phy;
+
+/*
+ * Type-C owns the route PHYs. A fixed output on the same pipe may have
+ * its own Type-C mux, or a dedicated PHY that DPTX must switch itself.
+ * Use the port's PHY from connect, even if the fabric has moved on.
+ */
+static inline struct phy *dcp_fabric_dptx_phy(struct phy *link, struct phy *fixed,
+					      bool fixed_managed_by_typec)
+{
+	return link == fixed && !fixed_managed_by_typec ? link : NULL;
+}
+
 struct dcp_fabric_fixed_ops {
 	void (*restore_phy)(void *ctx);
 	int (*select_mux)(void *ctx);
@@ -96,7 +109,6 @@ static inline int dcp_fabric_run_fixed(bool has_fixed, bool owned, bool needs_mu
 struct dcp_fabric_hdmi_ops {
 	bool (*borrowed)(void *ctx);
 	bool (*keep_order)(void *ctx);
-	bool (*dual_stream)(void *ctx);
 	int (*read_hpd)(void *ctx);
 	void (*wait)(void *ctx, unsigned int ms);
 	void (*rebalance)(void *ctx);
@@ -112,11 +124,13 @@ static inline int dcp_fabric_run_hdmi(const struct dcp_fabric_hdmi_ops *ops,
 	int connected;
 
 	if (ops->borrowed(ctx)) {
-		if (ops->keep_order(ctx) && ops->read_hpd(ctx) > 0) {
+		if (ops->read_hpd(ctx) <= 0)
+			return -1;
+		if (ops->keep_order(ctx)) {
 			ops->wait(ctx, DCP_HDMI_HPD_DEBOUNCE_MS);
 			if (ops->read_hpd(ctx) > 0)
 				ops->rebalance(ctx);
-		} else if (!ops->dual_stream(ctx) && ops->read_hpd(ctx) > 0) {
+		} else {
 			ops->waiting(ctx);
 		}
 		return -1;

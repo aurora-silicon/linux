@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use kernel::error::to_result;
 use kernel::prelude::*;
+use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::Arc;
 use kernel::types::ForeignOwnable;
 
@@ -26,6 +27,21 @@ use crate::SepData;
 /// global, as in `trusted.rs`. Holds the [`ForeignOwnable::into_foreign`]
 /// pointer while registered; `null` otherwise.
 static SEP: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+
+// The restored device tree still describes the enclave from the saved
+// image. Invalidate it before rebind, including for deferred probe retries.
+// An aborted hibernation or an in-place test_resume keeps the same enclave.
+static HANDOFF_INVALIDATED_BY_HIBERNATION: Atomic<bool> = Atomic::new(false);
+
+fn note_hibernation_phase(invalidated: &Atomic<bool>, phase: c_int) {
+    if phase == 2 {
+        invalidated.store(true, Release);
+    }
+}
+
+pub(crate) fn handoff_invalidated() -> bool {
+    HANDOFF_INVALIDATED_BY_HIBERNATION.load(Acquire)
+}
 
 extern "C" {
     fn sep_pm_register(
@@ -38,6 +54,8 @@ extern "C" {
         shutdown: unsafe extern "C" fn(),
     ) -> c_int;
     fn sep_pm_unregister();
+    fn sep_pm_veto_register(dev: *mut c_void, silent: unsafe extern "C" fn() -> bool) -> c_int;
+    fn sep_pm_veto_unregister();
     fn sep_pm_keep_domains(dev: *mut c_void) -> c_int;
     fn sep_pm_clear_dev_disable(dev: *mut c_void) -> c_int;
     fn sep_pm_dart_restore(dev: *mut c_void);
@@ -188,6 +206,40 @@ pub(crate) fn keep_domains(dev: &kernel::device::Device) -> Result<()> {
     Ok(())
 }
 
+/// Whether a request ended without the answer it waited for. One that was held back for a
+/// sleep or ended by an unbind says nothing about the enclave.
+pub(crate) fn unanswered<T>(result: &Result<Option<T>>) -> bool {
+    match result {
+        Ok(reply) => reply.is_none(),
+        Err(e) => *e != EAGAIN && *e != ENODEV,
+    }
+}
+
+/// A control NOP only tests the control endpoint. A stuck boot-policy or key-store
+/// request can also prevent SLEEP from completing, even when the NOP succeeds.
+/// Skip every check on a healthy boot. Only rely on a NOP this firmware answered.
+pub(crate) fn silent_service(
+    suspect: bool,
+    answered_before: bool,
+    gate: SleepGate,
+    nop: impl FnOnce() -> bool,
+    pnon_silent: impl FnOnce() -> bool,
+    sks_silent: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    if !suspect || !gate.may_request() {
+        return None;
+    }
+    if answered_before && !nop() {
+        Some("control")
+    } else if pnon_silent() {
+        Some("pnon")
+    } else if sks_silent() {
+        Some("key store")
+    } else {
+        None
+    }
+}
+
 /// The holds a sleep event takes and releases, on [`SepData`].
 trait SleepHolds {
     /// Holds entropy requests, once any in flight is answered.
@@ -277,6 +329,13 @@ unsafe extern "C" fn pm_wake() {
 }
 
 /// # Safety
+/// Called by `pm_shim.c` before a deep sleep starts, in process context, under the lock that
+/// `sep_pm_veto_unregister` takes.
+unsafe extern "C" fn pm_silent() -> bool {
+    with_sep(false, SepData::silent_before_sleep)
+}
+
+/// # Safety
 /// Called by `pm_shim.c`, whether or not the device suspended.
 unsafe extern "C" fn pm_told() -> bool {
     with_sep(false, |sep| sep.sleep_gate() == SleepGate::Told)
@@ -293,6 +352,7 @@ unsafe extern "C" fn pm_shutdown() {
 /// `phase`: 0 entering hibernation, 1 leaving it, 2 leaving it on a resume
 /// from a saved image (the enclave was re-booted by the boot loader).
 unsafe extern "C" fn pm_hibernation(phase: c_int) {
+    note_hibernation_phase(&HANDOFF_INVALIDATED_BY_HIBERNATION, phase);
     let ptr = SEP.load(Ordering::Acquire);
     if ptr.is_null() {
         return;
@@ -335,20 +395,26 @@ pub(crate) fn register(sep: Arc<SepData>) -> Result<()> {
         return Err(EBUSY);
     }
 
-    // SAFETY: the shim stores the callbacks and registers notifier blocks
-    // that live for the module's lifetime.
-    let rc = unsafe {
-        sep_pm_register(
-            dev,
-            pm_event,
-            pm_hibernation,
-            pm_sleep,
-            pm_wake,
-            pm_told,
-            pm_shutdown,
-        )
-    };
+    // SAFETY: `dev` is the device being bound; `unregister` takes the callback back.
+    let mut rc = unsafe { sep_pm_veto_register(dev, pm_silent) };
+    if rc == 0 {
+        // SAFETY: the shim stores the callbacks and registers notifier blocks
+        // that live for the module's lifetime.
+        rc = unsafe {
+            sep_pm_register(
+                dev,
+                pm_event,
+                pm_hibernation,
+                pm_sleep,
+                pm_wake,
+                pm_told,
+                pm_shutdown,
+            )
+        };
+    }
     if rc != 0 {
+        // SAFETY: no preconditions; the callback must not outlive the pointer below.
+        unsafe { sep_pm_veto_unregister() };
         let raw = SEP.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !raw.is_null() {
             // SAFETY: `raw` is the pointer we published; no notifier is wired.
@@ -367,6 +433,8 @@ pub(crate) fn unregister() {
     }
     // SAFETY: no preconditions; matched with `sep_pm_register` above.
     unsafe { sep_pm_unregister() };
+    // SAFETY: no preconditions; matched with `sep_pm_veto_register` above.
+    unsafe { sep_pm_veto_unregister() };
 
     let ptr = SEP.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !ptr.is_null() {
@@ -424,6 +492,19 @@ mod tests {
     }
 
     #[test]
+    fn only_cold_restore_invalidates_handoff_and_it_stays_invalid() {
+        let invalidated = Atomic::new(false);
+        for phase in [0, 1, 0] {
+            note_hibernation_phase(&invalidated, phase);
+            assert!(!invalidated.load(Acquire));
+        }
+        for phase in [2, 0, 1, 2] {
+            note_hibernation_phase(&invalidated, phase);
+            assert!(invalidated.load(Acquire));
+        }
+    }
+
+    #[test]
     fn the_gate_lets_replies_out_until_the_enclave_is_told() {
         assert!(SleepGate::Open.may_request());
         assert!(SleepGate::Open.may_reply());
@@ -441,6 +522,62 @@ mod tests {
         assert!(!SleepGate::Draining.needs_wake());
         assert!(SleepGate::Told.needs_wake());
         assert!(SleepGate::Lost.needs_wake());
+    }
+
+    #[test]
+    fn a_silent_control_endpoint_vetoes_without_more_requests() {
+        let open = SleepGate::Open;
+        let checked = Cell::new(false);
+        let other = || {
+            checked.set(true);
+            false
+        };
+        assert_eq!(silent_service(true, true, open, || false, other, other), Some("control"));
+        assert!(!checked.get());
+    }
+
+    #[test]
+    fn a_healthy_enclave_is_not_even_asked() {
+        let asked = Cell::new(false);
+        let ask = || {
+            asked.set(true);
+            false
+        };
+        assert_eq!(silent_service(false, true, SleepGate::Open, ask, ask, ask), None);
+        for gate in [SleepGate::Draining, SleepGate::Told, SleepGate::Lost] {
+            assert_eq!(silent_service(true, true, gate, ask, ask, ask), None);
+        }
+        // This firmware did not answer the NOP at bring-up.
+        assert_eq!(silent_service(true, false, SleepGate::Open, ask, || false, || false), None);
+        assert!(!asked.get());
+    }
+
+    #[test]
+    fn a_nop_does_not_clear_a_silent_pnon() {
+        let open = SleepGate::Open;
+        assert_eq!(silent_service(true, true, open, || true, || true, || false), Some("pnon"));
+        assert_eq!(silent_service(true, false, open, || true, || true, || false), Some("pnon"));
+    }
+
+    #[test]
+    fn a_late_key_store_answer_allows_the_next_deep_sleep() {
+        let wedged = Cell::new(true);
+        let open = SleepGate::Open;
+        let check = || silent_service(true, true, open, || true, || false, || wedged.get());
+        assert_eq!(check(), Some("key store"));
+        wedged.set(false);
+        assert_eq!(check(), None);
+    }
+
+    #[test]
+    fn a_held_or_ended_request_is_not_unanswered() {
+        assert!(!unanswered(&Ok(Some(()))));
+        assert!(!unanswered::<()>(&Err(EAGAIN)));
+        assert!(!unanswered::<()>(&Err(ENODEV)));
+        assert!(unanswered::<()>(&Ok(None)));
+        // No room in its mailbox, or every tag lost to requests it never answered.
+        assert!(unanswered::<()>(&Err(ETIMEDOUT)));
+        assert!(unanswered::<()>(&Err(EBUSY)));
     }
 
     #[test]

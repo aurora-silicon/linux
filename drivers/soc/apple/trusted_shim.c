@@ -16,6 +16,8 @@
  */
 
 #include <linux/errno.h>
+#include <linux/mutex.h>
+#include <linux/rwsem.h>
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/key-type.h>
@@ -31,7 +33,24 @@
  * trusted.source=, returns -EBUSY if another source is active, calls
  * src->ops->init(), then wires the static calls; unregister resets those static
  * calls, runs src->ops->exit(), and clears the active source.
+ *
+ * Lock ordering:
+ *   sep_tk_lifecycle_lock -> trusted_key_source_lock -> key_types_sem ->
+ *   sep_tk_registration_lock
+ *   key_construction_mutex -> sep_tk_registration_lock
+ *
+ * sep_tk_lifecycle_lock serialises sep_tk_register() and sep_tk_unregister().
+ * sep_tk_registration_lock is held for read across rs_seal/rs_unseal/rs_random
+ * (which trusted_instantiate() invokes under key_construction_mutex) and
+ * acquired for write after unregister_trusted_key_source() returns, draining
+ * any in-flight data-path callback before the Rust side reclaims its SepData
+ * Arc. tk_init() and tk_exit() snapshot their callback under the read lock and
+ * invoke it outside sep_tk_registration_lock so they never hold the rwsem
+ * across register_key_type() / unregister_key_type() (key_types_sem).
  */
+static DEFINE_MUTEX(sep_tk_lifecycle_lock);
+static DECLARE_RWSEM(sep_tk_registration_lock);
+static bool sep_tk_registered;
 
 /* Rust callbacks (trusted.rs); the sep_tk_*_fn types are declared in shim.h. */
 static sep_tk_init_fn   rs_init;
@@ -47,7 +66,12 @@ static sep_tk_exit_fn   rs_exit;
  */
 static int tk_init(void)
 {
-	return rs_init ? rs_init() : -ENODEV;
+	sep_tk_init_fn init;
+
+	down_read(&sep_tk_registration_lock);
+	init = rs_init;
+	up_read(&sep_tk_registration_lock);
+	return init ? init() : -ENODEV;
 }
 
 /*
@@ -63,27 +87,49 @@ static bool tk_has_options(const char *datablob)
 
 static int tk_seal(struct trusted_key_payload *p, char *datablob)
 {
+	int ret;
+
 	if (tk_has_options(datablob))
 		return -EINVAL;
-	return rs_seal ? rs_seal(p, datablob) : -ENODEV;
+
+	down_read(&sep_tk_registration_lock);
+	ret = rs_seal ? rs_seal(p, datablob) : -ENODEV;
+	up_read(&sep_tk_registration_lock);
+	return ret;
 }
 
 static int tk_unseal(struct trusted_key_payload *p, char *datablob)
 {
+	int ret;
+
 	if (tk_has_options(datablob))
 		return -EINVAL;
-	return rs_unseal ? rs_unseal(p, datablob) : -ENODEV;
+
+	down_read(&sep_tk_registration_lock);
+	ret = rs_unseal ? rs_unseal(p, datablob) : -ENODEV;
+	up_read(&sep_tk_registration_lock);
+	return ret;
 }
 
 static int tk_get_random(unsigned char *key, size_t key_len)
 {
-	return rs_random ? rs_random(key, key_len) : -ENODEV;
+	int ret;
+
+	down_read(&sep_tk_registration_lock);
+	ret = rs_random ? rs_random(key, key_len) : -ENODEV;
+	up_read(&sep_tk_registration_lock);
+	return ret;
 }
 
 static void tk_exit(void)
 {
-	if (rs_exit)
-		rs_exit();
+	sep_tk_exit_fn exit_fn;
+
+	down_read(&sep_tk_registration_lock);
+	exit_fn = rs_exit;
+	up_read(&sep_tk_registration_lock);
+	if (exit_fn)
+		exit_fn();
 }
 
 /*
@@ -110,28 +156,75 @@ static struct trusted_key_source sep_tk_source = {
 
 /*
  * Store the callbacks, then register. They must be in place first because
- * register_trusted_key_source() calls init() synchronously.
+ * register_trusted_key_source() calls init() synchronously. On failure, drain
+ * and clear the callbacks before returning so no stale pointer survives.
  */
 int sep_tk_register(sep_tk_init_fn init, sep_tk_seal_fn seal,
-		       sep_tk_unseal_fn unseal, sep_tk_random_fn random,
-		       sep_tk_exit_fn exit)
+		    sep_tk_unseal_fn unseal, sep_tk_random_fn random,
+		    sep_tk_exit_fn exit)
 {
+	int ret;
+
+	if (!init || !seal || !unseal)
+		return -EINVAL;
+
+	mutex_lock(&sep_tk_lifecycle_lock);
+	if (sep_tk_registered) {
+		mutex_unlock(&sep_tk_lifecycle_lock);
+		return -EBUSY;
+	}
+
+	down_write(&sep_tk_registration_lock);
 	rs_init   = init;
 	rs_seal   = seal;
 	rs_unseal = unseal;
 	rs_random = random;
 	rs_exit   = exit;
-	return register_trusted_key_source(&sep_tk_source);
+	up_write(&sep_tk_registration_lock);
+
+	ret = register_trusted_key_source(&sep_tk_source);
+	if (ret) {
+		down_write(&sep_tk_registration_lock);
+		rs_init   = NULL;
+		rs_seal   = NULL;
+		rs_unseal = NULL;
+		rs_random = NULL;
+		rs_exit   = NULL;
+		up_write(&sep_tk_registration_lock);
+	} else {
+		sep_tk_registered = true;
+	}
+
+	mutex_unlock(&sep_tk_lifecycle_lock);
+	return ret;
 }
 
 void sep_tk_unregister(void)
 {
+	mutex_lock(&sep_tk_lifecycle_lock);
+	if (!sep_tk_registered) {
+		mutex_unlock(&sep_tk_lifecycle_lock);
+		return;
+	}
+
 	unregister_trusted_key_source(&sep_tk_source);
+
+	/*
+	 * Static calls now point to the absent stubs so no new dispatch enters
+	 * tk_seal/tk_unseal/tk_get_random. Acquiring the write lock drains any
+	 * call already inside the trampolines before clearing the pointers and
+	 * returning to Rust to drop SepData.
+	 */
+	down_write(&sep_tk_registration_lock);
 	rs_init   = NULL;
 	rs_seal   = NULL;
 	rs_unseal = NULL;
 	rs_random = NULL;
 	rs_exit   = NULL;
+	sep_tk_registered = false;
+	up_write(&sep_tk_registration_lock);
+
+	mutex_unlock(&sep_tk_lifecycle_lock);
 }
 
 /*
@@ -192,3 +285,7 @@ void sep_tk_set_blob_len(struct trusted_key_payload *p, unsigned int n)
 {
 	p->blob_len = n;
 }
+
+#if IS_REACHABLE(CONFIG_KUNIT) && IS_ENABLED(CONFIG_APPLE_SEP_KUNIT_TEST)
+#include "trusted_shim_test.c"
+#endif

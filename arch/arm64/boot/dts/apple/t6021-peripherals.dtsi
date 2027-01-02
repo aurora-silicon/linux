@@ -817,6 +817,7 @@
 			<AIC_IRQ 0 1105 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_ave0_0 0>, <&m2_dart_ave0_1 0>;
 		power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>, <&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>, <&ps_afr>;
+		apple,pmp-perf-domain = <&pmp_report_venc_sys>;
 		status = "okay";
 	};
 
@@ -897,6 +898,8 @@
 			<AIC_IRQ 0 1117 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_ave1_0 0>, <&m2_dart_ave1_1 0>;
 		power-domains = <&ps_venc1_dma>, <&ps_venc1_pipe4>, <&ps_venc1_pipe5>, <&ps_venc1_me0>, <&ps_venc1_me1>, <&ps_afr>;
+		/* Shared with AVE0: its own PMP request bit lies past the soc-device table. */
+		apple,pmp-perf-domain = <&pmp_report_venc_sys>;
 		status = "okay";
 	};
 
