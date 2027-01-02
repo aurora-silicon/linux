@@ -32,17 +32,17 @@ impl ApplicationOwner {
         Err(EIO)
     }
 
-    /// Run one task on the session worker. The outcome crosses back as one
+    /// Boot the session on a shallow worker stack. The outcome crosses back as one
     /// word: [`TICKET_RUNNING`], 0, a negative errno for a fatal failure, or
     /// a positive [`JobOutcome`] code for a job that failed alone.
-    fn work<F>(&self, task: F) -> core::result::Result<(),Failure>
+    fn boot<F>(&self, init: Arc<Mutex<Retained>>, task: F) -> core::result::Result<(),Failure>
         where F: FnOnce(&mut G18Session)->core::result::Result<(),Failure> + Send + 'static {
         if self.failed.load(Ordering::Acquire) {return Err(Failure::Fatal(EIO));}
-        let session=self.session.clone();let failed=self.failed.clone();
+        let failed=self.failed.clone();
         let quarantined=self.quarantined.clone();let sleeping=self.sleeping.clone();
         let ticket=Arc::new(AtomicI32::new(TICKET_RUNNING),GFP_KERNEL)?;let done=ticket.clone();
         kernel::workqueue::system_long().try_spawn(GFP_KERNEL,move || {
-            done.store(Self::outcome(&session,&failed,&quarantined,&sleeping,task),Ordering::Release);
+            done.store(Self::outcome(&init,&failed,&quarantined,&sleeping,task),Ordering::Release);
         })?;
         let waited=Instant::<Monotonic>::now();
         loop {
@@ -57,7 +57,7 @@ impl ApplicationOwner {
     }
 
     /// Run one job task on the calling thread, with the same outcome as
-    /// [`Self::work`]. Only the DRM adapter's job worker calls this: it
+    /// [`Self::boot`]. Only the DRM adapter's job worker calls this: it
     /// starts on a shallow stack, as the session worker does. The submit
     /// latency histogram then counts the time from taking the session to
     /// retirement.
@@ -259,12 +259,18 @@ pub(crate) fn start_drm(pdev:&platform::Device<Core<'_>>,probe:T8152Probe)
     if probe.stage!=STAGE_DRM {return Err(EINVAL);}
     let retained=prepare_firmware_session(pdev,probe)?;
     let stats=retained.0.as_ref().ok_or(EIO)?.stats.clone();
-    let session=Arc::pin_init(kernel::new_mutex!(retained,"G18 application session"),GFP_KERNEL)?;
+    // Boot allocates with GFP_KERNEL. Reclaim may wait for a fence whose
+    // worker needs the job mutex. Give boot its own lock class and move
+    // the session across only once the worker has finished.
+    let init = Arc::pin_init(kernel::new_mutex!(retained, "G18 boot session"), GFP_KERNEL)?;
+    let session = Arc::pin_init(
+        kernel::new_mutex!(Retained(None), "G18 application session"), GFP_KERNEL,
+    )?;
     let owner=Arc::new(ApplicationOwner {session,stats,failed:Arc::new(AtomicBool::new(false),GFP_KERNEL)?,
         quarantined:Arc::new(AtomicU32::new(0),GFP_KERNEL)?,
         sleeping:Arc::new(AtomicBool::new(false),GFP_KERNEL)?,
         sleep_commit:AtomicPtr::new(ptr::null_mut())},GFP_KERNEL)?;
-    owner.work(|session| {
+    owner.boot(init.clone(), |session| {
         session.run()?;
         session.init_application_job()?;
         session.set_idle_power_off(true)?;
@@ -273,6 +279,8 @@ pub(crate) fn start_drm(pdev:&platform::Device<Core<'_>>,probe:T8152Probe)
         Failure::Fatal(error) => error,
         Failure::Job(_) => EIO,
     })?;
+    let initialized = init.lock().0.take().ok_or(EIO)?;
+    owner.session.lock().0 = Some(initialized);
     dev_info!(pdev.as_ref(),"G18_DRM_READY firmware=live graphics=on-first-submit timestamps=K8\n");
     crate::g18::debug::g18_mark_drm_live();
     Ok((owner.clone(),owner))
