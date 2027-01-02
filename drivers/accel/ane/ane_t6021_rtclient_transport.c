@@ -74,31 +74,6 @@ void ane_rtclient_validate_chman(struct ane_rtclient *ane)
 			 "chman: no host IPC surface — table not validated\n");
 		return;
 	}
-	if (ane->soc->platform) {
-		int ret;
-
-		if (!ane_fw_contains(a->boot_ipc_iova, a->boot_ipc_size,
-				     a->boot_scratch_result, ANE_FW_TABLE_SIZE)) {
-			dev_err(ane->dev, "27.x channel table outside IPC\n");
-			return;
-		}
-		ane->channel_table_offset = a->boot_scratch_result - a->boot_ipc_iova;
-		dma_rmb();
-		memcpy(ane->channel_snapshot,
-		       a->boot_ipc + ane->channel_table_offset, ANE_FW_TABLE_SIZE);
-		ret = ane_fw_channels_parse(ane->channel_snapshot, a->boot_ipc_iova,
-					    a->boot_ipc_size, a->boot_scratch_result,
-					    ane->channels);
-		dma_rmb();
-		if (ret || memcmp(ane->channel_snapshot,
-				  a->boot_ipc + ane->channel_table_offset,
-				  ANE_FW_TABLE_SIZE)) {
-			dev_err(ane->dev, "27.x channel table rejected or changed\n");
-			return;
-		}
-		ane->chman_ok = true;
-		return;
-	}
 	if (a->boot_ipc_size < ANE_T6021_CHMAN_TOTAL) {
 		dev_warn(ane->dev,
 			 "chman: IPC surface %#llx bytes < fw layout %#x — table not validated\n",
@@ -142,17 +117,12 @@ static bool ane_rtclient_channels_unchanged(struct ane_rtclient *ane)
 	if (!a || !ane->chman_ok)
 		return false;
 	dma_rmb();
-	if (ane->soc->platform)
-		return !memcmp(ane->channel_snapshot,
-			       a->boot_ipc + ane->channel_table_offset,
-			       ANE_FW_TABLE_SIZE);
 	return !ane_t6021_chman_check(a->boot_ipc, a->boot_ipc_iova);
 }
 
 static void __iomem *ane_rtclient_doorbell(struct ane_rtclient *ane)
 {
-	return ane->engine + (ane->soc->platform ?
-		ane->soc->platform->doorbell : ANE_IPI_OFF);
+	return ane->engine + ANE_IPI_OFF;
 }
 
 /*
@@ -173,11 +143,6 @@ static int ane_rtclient_malloc_service(struct ane_rtclient *ane,
 
 	if (hdr & 1)
 		return 0;
-	/* H16 needs its own validated allocation/reply provider. Never answer
-	 * it with the legacy H14 allocation index.
-	 */
-	if (ane->soc->platform)
-		return -EOPNOTSUPP;
 	dma_rmb();
 	size = READ_ONCE(slot[1]);
 	mode = READ_ONCE(slot[2]);
@@ -346,22 +311,11 @@ int ane_rtclient_legacy_exchange(struct ane_rtclient *ane,
 	/* A FREE posted since the last command (an idle pool shrink) is
 	 * answered before this command goes out.
 	 */
-	if (!ane->soc->platform) {
-		result = ane_rtclient_malloc_drain(ane);
-		if (result)
-			goto out;
-		result = -ETIMEDOUT;
-	}
-	if (ane->soc->platform) {
-		result = ane_h16_command_prepare(command->cpu, length, opcode,
-						 ane->channels[channel].index);
-		if (result)
-			goto out;
-	} else {
-		ane_fw_command_header(command->cpu, opcode, false);
-	}
-	if (ane->soc->platform)
-		memset((u8 *)command->cpu + length, 0xa5, command->size - length);
+	result = ane_rtclient_malloc_drain(ane);
+	if (result)
+		goto out;
+	result = -ETIMEDOUT;
+	ane_fw_command_header(command->cpu, opcode, false);
 	WRITE_ONCE(io[1], length);
 	WRITE_ONCE(io[2], length);
 	dma_wmb();
@@ -378,13 +332,6 @@ int ane_rtclient_legacy_exchange(struct ane_rtclient *ane,
 		if (!ane_rtclient_channels_unchanged(ane)) {
 			result = -EPROTO;
 			goto out;
-		}
-		if (ane->soc->platform && opcode == ANE_H16_EXECUTE) {
-			ane_rtclient_drain_t2h(ane, 6);
-			if (ane->pending.quarantined) {
-				result = ane->pending.error ?: -EIO;
-				goto out;
-			}
 		}
 		pending = readl(ipi + 0x8000);
 
@@ -417,14 +364,11 @@ int ane_rtclient_legacy_exchange(struct ane_rtclient *ane,
 			result = ane_fw_reply_status(header, READ_ONCE(io[1]),
 						     READ_ONCE(io[2]), command->dma,
 						     length, opcode, command->cpu,
-						     !!ane->soc->platform);
+						     false);
 			/* Corruption does not retire the unknown slot. A refusal
 			 * retires ownership but remains a nonzero result.
 			 */
-			if (!ane_rtclient_channels_unchanged(ane) ||
-			    (ane->soc->platform &&
-			     memchr_inv((u8 *)command->cpu + length, 0xa5,
-					command->size - length)))
+			if (!ane_rtclient_channels_unchanged(ane))
 				result = -EPROTO;
 			if (result == -EREMOTEIO)
 				dev_info(ane->dev, "firmware refused op=%#x ack=%#x; no retry\n",
@@ -462,8 +406,7 @@ int ane_rtclient_legacy_post(struct ane_rtclient *ane,
 	u64 *io;
 	int ret;
 
-	if (!ane->held || !ane_rtclient_channels_unchanged(ane) ||
-	    ane->soc->platform)
+	if (!ane->held || !ane_rtclient_channels_unchanged(ane))
 		return -EPROTO;
 	if (length < 8 || length > command->size)
 		return -EINVAL;
@@ -662,24 +605,18 @@ void ane_t6021_trace_free(void)
 static const void *ane_rtclient_fw_cpu(struct ane_rtclient *ane, u64 iova,
 				       size_t len)
 {
-	const void *found = NULL;
 	u32 i;
 
 	for (i = 0; i < ane->legacy_allocated; i++) {
 		const struct ane_legacy_buffer *b = &ane->legacy_buffers[i];
 
-		if (ane_fw_contains(b->dma, b->size, iova, len)) {
-			if (!ane->soc->platform)
-				return b->cpu + (iova - b->dma);
-			if (found)
-				return NULL;
-			found = b->cpu + (iova - b->dma);
-		}
+		if (ane_fw_contains(b->dma, b->size, iova, len))
+			return b->cpu + (iova - b->dma);
 	}
 	if (ane_fw_contains(ane->fw->boot_ipc_iova, ane->fw->boot_ipc_size,
 			    iova, len))
-		return found ? NULL : ane->fw->boot_ipc + (iova - ane->fw->boot_ipc_iova);
-	return found;
+		return ane->fw->boot_ipc + (iova - ane->fw->boot_ipc_iova);
+	return NULL;
 }
 
 /* Return every firmware-owned slot on a target-to-host ring to the fw:
@@ -699,10 +636,6 @@ static bool ane_rtclient_drain_t2h(struct ane_rtclient *ane,
 
 	if (!ane_rtclient_channels_unchanged(ane)) {
 		atomic_set(&ane_t6021_quarantined, 1);
-		if (ane->soc->platform) {
-			ane->pending.error = -EPROTO;
-			ane->pending.quarantined = true;
-		}
 		return false;
 	}
 	if (c->type != 1)
@@ -717,37 +650,7 @@ static bool ane_rtclient_drain_t2h(struct ane_rtclient *ane,
 		len = READ_ONCE(slot[1]);
 		dev_dbg(ane->dev, "T2H ch=%u slot=%u len=%#llx\n",
 			channel, slot_i, len);
-		if (ane->soc->platform) {
-			u8 snapshot[0x60];
-			const void *ev;
-			int status;
-
-			/* Other channels have different message types; never apply
-			 * the event predicate to logs or allocation traffic.
-			 */
-			if (c->index != 6 || (len != sizeof(snapshot) && len != 0xc)) {
-				atomic_set(&ane_t6021_quarantined, 1);
-				ane->pending.error = -EPROTO;
-				ane->pending.quarantined = true;
-				return false;
-			}
-			ev = ane_rtclient_fw_cpu(ane, hdr, len);
-			if (!ev) {
-				atomic_set(&ane_t6021_quarantined, 1);
-				ane->pending.error = -EPROTO;
-				ane->pending.quarantined = true;
-				return false;
-			}
-			memcpy(snapshot, ev, len);
-			status = ane_h16_pending_dispatch(&ane->pending, snapshot,
-							  len, c->index, jiffies);
-			if (ane->pending.quarantined) {
-				atomic_set(&ane_t6021_quarantined, 1);
-				return false;
-			}
-			if (status == ANE_H16_EVENT_COMPLETE)
-				finished = true;
-		} else if (channel == 6 && len >= ANE_T2H_CALL_STATE_OFF + 4) {
+		if (channel == 6 && len >= ANE_T2H_CALL_STATE_OFF + 4) {
 			const u8 *ev = ane_rtclient_fw_cpu(ane, hdr,
 							   ANE_T2H_CALL_STATE_OFF + 4);
 
@@ -840,13 +743,7 @@ static int ane_rtclient_call_wait(struct ane_rtclient *ane,
 	do {
 		if (atomic_read(&ane_t6021_quarantined))
 			return -EIO;
-		if (ane->soc->platform) {
-			ane_rtclient_drain_t2h(ane, 6);
-			if (atomic_read(&ane_t6021_quarantined))
-				return ane->pending.error ?: -EIO;
-			if (ane->waiting && ane->waiting->terminal)
-				return ane->waiting->status;
-		} else if (ane_rtclient_drain_t2h(ane, 6)) {
+		if (ane_rtclient_drain_t2h(ane, 6)) {
 			return 0;
 		} else if (ane_rtclient_malloc_drain(ane)) {
 			/* A program waiting on an unanswered request never
@@ -861,8 +758,6 @@ static int ane_rtclient_call_wait(struct ane_rtclient *ane,
 	} while (time_before(jiffies, deadline));
 	if (atomic_read(&ane_t6021_quarantined))
 		return -EIO;
-	if (ane->soc->platform)
-		return -ETIMEDOUT;
 	return ane_rtclient_drain_t2h(ane, 6) ? 0 : -ETIMEDOUT;
 }
 
@@ -876,8 +771,7 @@ int ane_rtclient_command(struct ane_rtclient *ane,
 	int ret;
 	u64 stats_ticket = 0;
 	u64 stats_submit_ns = 0;
-	bool execute = ane->soc->platform ? opcode == ANE_H16_EXECUTE :
-					   opcode == CSNE_CMD_PROCEDURE_CALL;
+	bool execute = opcode == CSNE_CMD_PROCEDURE_CALL;
 
 	ane_t6021_tracing = opcode == CSNE_CMD_PROCEDURE_CALL && trace_td &&
 			    ane->soc->trace_td_off;
@@ -902,14 +796,9 @@ int ane_rtclient_command(struct ane_rtclient *ane,
 	 */
 	bool stats_call = ane->stats_slots && execute;
 
-	if (ane->soc->platform && execute &&
-	    (!ane->waiting || !ane->waiting->active || ane->pending.quarantined))
-		return -EIO;
-
 	/* One bounded budget covers both ACK and finish, including H14. */
 	timeout_ms = min(timeout_ms, 5000U);
-	deadline = ane->soc->platform && ane->waiting ?
-		ane->waiting->deadline : jiffies + msecs_to_jiffies(timeout_ms);
+	deadline = jiffies + msecs_to_jiffies(timeout_ms);
 
 	if (stats_call) {
 		stats_submit_ns = ktime_get_ns();
@@ -964,8 +853,7 @@ int ane_rtclient_command(struct ane_rtclient *ane,
 	 * hand those slots back so the rings never fill (channels 4
 	 * and 6).
 	 */
-	if (!ane->soc->platform)
-		ane_rtclient_drain_t2h(ane, 4);
+	ane_rtclient_drain_t2h(ane, 4);
 	ane_rtclient_drain_t2h(ane, 6);
 	if (atomic_read(&ane_t6021_quarantined))
 		return -EIO;
