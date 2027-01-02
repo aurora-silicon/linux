@@ -21,7 +21,8 @@ int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops)
 	    !ops->unwrap_volume_key || !ops->load_class_keys ||
 	    !ops->unload_class_keys || !ops->unwrap_file_key ||
 	    !ops->new_file_key || !ops->new_volume_key ||
-	    !ops->retire_volume_key || !ops->new_media_key)
+	    !ops->retire_volume_key || !ops->new_media_key ||
+	    !ops->new_sealed_volume_key)
 		return -EINVAL;
 
 	down_write(&apple_sep_fv_registration_lock);
@@ -448,3 +449,88 @@ int apple_sep_fv_new_media_key(const u8 container_uuid[16], u8 *wrapped)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sep_fv_new_media_key);
+
+struct new_sealed_volume_key_call {
+	const u8 *binding;
+	const u8 *secret;
+	size_t secret_len;
+	u8 *unlock_record;
+	size_t *unlock_record_len;
+	u8 *volume_key;
+	size_t *volume_key_len;
+};
+
+static int call_new_sealed_volume_key(const struct sep_fv_ops *ops,
+				      void *argument)
+{
+	struct new_sealed_volume_key_call *call = argument;
+
+	return ops->new_sealed_volume_key(apple_sep_fv_context, call->binding,
+			call->secret, call->secret_len, call->unlock_record,
+			call->unlock_record_len, call->volume_key,
+			call->volume_key_len);
+}
+
+/**
+ * apple_sep_fv_new_sealed_volume_key() - make a volume key only a secret opens
+ * @binding: what the key is for; chosen by the caller and unique to the volume
+ * @secret: the secret that opens it
+ * @secret_len: its length, at most 1024
+ * @unlock_record: buffer for the wrapped key encryption key
+ * @unlock_record_len: in: size of @unlock_record, at least
+ *                     %APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE; out: its length
+ * @volume_key: buffer for the wrapped volume key
+ * @volume_key_len: as @unlock_record_len, for @volume_key
+ *
+ * The two records go to apple_sep_fv_unwrap_volume_key() with the same secret.
+ * They hold nothing usable without the secret and this Mac's Secure Enclave,
+ * and the key itself never leaves the enclave.
+ *
+ * The enclave writes records of its own for a key, into the xART storage it
+ * shares with macOS, and nothing is known to remove them. So call this last,
+ * when nothing else can fail any more.
+ *
+ * Return: 0, or a negative errno with both records zeroed. Before the enclave
+ * starts: -EROFS while its storage is read-only and always in the initramfs,
+ * -EPERM when an active xart_guard blocks creation (level 2, unloaded list, or
+ * a prior refusal), -ENOSPC when the storage is nearly full. -ECANCELED if an
+ * active xart_guard refused one of the enclave's writes meanwhile; what it
+ * wrote before that stays. -EACCES if the enclave itself refuses.
+ */
+int apple_sep_fv_new_sealed_volume_key(const u8 binding[16], const u8 *secret,
+				       size_t secret_len, u8 *unlock_record,
+				       size_t *unlock_record_len,
+				       u8 *volume_key, size_t *volume_key_len)
+{
+	struct new_sealed_volume_key_call call = {
+		.binding = binding,
+		.secret = secret,
+		.secret_len = secret_len,
+		.unlock_record = unlock_record,
+		.unlock_record_len = unlock_record_len,
+		.volume_key = volume_key,
+		.volume_key_len = volume_key_len,
+	};
+	size_t unlock_size, volume_size;
+	int ret;
+
+	if (!binding || !secret || !secret_len || !unlock_record ||
+	    !unlock_record_len || !volume_key || !volume_key_len ||
+	    *unlock_record_len < APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE ||
+	    *volume_key_len < APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE)
+		return -EINVAL;
+	unlock_size = *unlock_record_len;
+	volume_size = *volume_key_len;
+	/* The callee borrows both buffers, so they must be initialised. */
+	memset(unlock_record, 0, unlock_size);
+	memset(volume_key, 0, volume_size);
+	ret = apple_sep_fv_call(call_new_sealed_volume_key, &call);
+	if (ret) {
+		memzero_explicit(unlock_record, unlock_size);
+		memzero_explicit(volume_key, volume_size);
+		*unlock_record_len = 0;
+		*volume_key_len = 0;
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sep_fv_new_sealed_volume_key);
