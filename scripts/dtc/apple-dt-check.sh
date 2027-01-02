@@ -181,7 +181,9 @@ prepare() { # rev tag: check REV out and compile every Apple DTB without schema 
 	(cd "$t/arch/arm64/boot/dts" && ls apple/*.dts | sed 's/dts$/dtb/') > "$W/$2.dtbs"
 	make -k -C "$t" O="$o" -j"$(nproc)" -Otarget $(cat "$W/$2.dtbs") > "$W/$2.build.log" 2>&1
 	local rc=$?
-	(cd "$o/arch/arm64/boot/dts" && while read -r d; do [ -f "$d" ] && sha256sum "$d"; done < "$W/$2.dtbs") > "$W/$2.sums"
+	(cd "$o/arch/arm64/boot/dts" &&
+		while read -r d; do [ -f "$d" ] && printf '%s\0' "$d"; done < "$W/$2.dtbs" |
+		xargs -0 -r sha256sum --) > "$W/$2.sums"
 	[ "$rc" -eq 0 ] || rc=1
 	return $rc
 }
@@ -210,6 +212,8 @@ warnings() { # tag dtb...: CHECK_DTBS on the given DTBs of an already prepared t
 }
 cleanup() {
 	git worktree remove --force "$W/src-base" 2>/dev/null || true
+	git worktree remove --force "$W/src-head" 2>/dev/null || true
+	git worktree prune 2>/dev/null || true
 }
 trap cleanup EXIT
 fail=0
@@ -296,7 +300,7 @@ comm -23 "$W/base.warn" "$W/head.warn" > "$W/gone.warn"
 echo "new warnings: $(wc -l < "$W/new.warn"), removed: $(wc -l < "$W/gone.warn")"
 [ $hrc = 0 ] || { echo "HEAD device trees do not build"; fail=1; }
 if [ -s "$W/new.warn" ]; then echo "--- new CHECK_DTBS warnings"; cat "$W/new.warn"; fail=1; fi
-b=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" -- 'Documentation/devicetree/bindings/*.yaml')
+b=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" -- ':(glob)Documentation/devicetree/bindings/**/*.yaml')
 for f in $b; do
 	if make -s -C "$W/src-head" O="$W/out-head" dt_binding_check DT_SCHEMA_FILES="${f#Documentation/devicetree/bindings/}" > "$W/binding.log" 2>&1 &&
 	   ! grep -qE 'warning|error' "$W/binding.log"; then
