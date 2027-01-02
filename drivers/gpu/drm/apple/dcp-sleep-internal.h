@@ -42,6 +42,11 @@ struct dcp_v27_sleep {
 	/* External: cleanly powered off by runtime V27 idle gating; stays dark across sleep. */
 	bool ext_idle_dark;
 	/*
+	 * External: cold-stopped from a crash; wake restarts non-strictly and
+	 * opens any missing sleep endpoints.
+	 */
+	bool ext_crashed_cold;
+	/*
 	 * External: a dark wake skipped the wake's replug; the next resume, or the
 	 * sleep's end, owes it.
 	 */
@@ -118,6 +123,13 @@ unsigned long dcp_v27_ext_round(struct apple_dcp *dcp, enum dcp_v27_ext_wake_mod
 				int *err_out);
 bool dcp_v27_rtkit_live(struct apple_dcp *dcp);
 int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, enum dcp_v27_ext_wake_mode mode);
+int dcp_v27_warm_restart(struct apple_dcp *dcp, bool strict);
+int dcp_v27_boot(struct apple_dcp *dcp);
+int dcp_v27_sleep_endpoints_open(struct apple_dcp *dcp);
+void dcp_v27_ext_idle_mailbox_stop(struct apple_dcp *dcp);
+int dcp_v27_ext_idle_power_down(struct apple_dcp *dcp);
+int dcp_v27_ext_idle_power_on_darts(struct apple_dcp *dcp);
+int dcp_v27_ext_idle_reopen_sessions(struct apple_dcp *dcp);
 int dcp_v27_late_arm(void *data);
 int dcp_v27_late_check(void *data, bool committed);
 int dcp_v27_late_stop(void *data);

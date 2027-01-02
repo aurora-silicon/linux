@@ -2521,6 +2521,299 @@ static void dcp_ext_idle_fixed_phy_balance(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
 }
 
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+struct dcp_test_v27_crash_ctx {
+	struct apple_dcp dcp;
+	struct device dcp_dart;
+	struct device disp_dart;
+	unsigned int mailbox_stops;
+	unsigned int power_downs;
+	unsigned int power_ons;
+	unsigned int warm_restarts;
+	bool last_warm_strict;
+	bool crashed_at_warm_restart;
+	unsigned int boots;
+	unsigned int reopens;
+	unsigned int endpoints_opens;
+	unsigned int wake_calls;
+	int power_down_ret;
+	int boot_ret;
+	int reopen_ret;
+	int endpoints_open_ret;
+	int wake_calls_ret;
+};
+
+static struct dcp_test_v27_crash_ctx *dcp_test_v27_crash_cur;
+
+static void dcp_test_v27_noop_work(struct work_struct *work)
+{
+}
+
+static bool dcp_test_v27_ext_idle_capable_true(struct apple_dcp *dcp)
+{
+	return true;
+}
+
+static bool dcp_test_v27_ext_idle_capable_false(struct apple_dcp *dcp)
+{
+	return false;
+}
+
+static void dcp_test_v27_mailbox_stop_stub(struct apple_dcp *dcp)
+{
+	dcp_test_v27_crash_cur->mailbox_stops++;
+}
+
+static int dcp_test_v27_power_down_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_v27_crash_ctx *ctx = dcp_test_v27_crash_cur;
+
+	ctx->power_downs++;
+	if (!ctx->power_down_ret) {
+		dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+		dcp->ext_idle_domains_off = true;
+	}
+	return ctx->power_down_ret;
+}
+
+static int dcp_test_v27_power_on_darts_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_v27_crash_ctx *ctx = dcp_test_v27_crash_cur;
+
+	ctx->power_ons++;
+	dcp->ext_idle_power = DCP_EXT_POWER_ON;
+	dcp->ext_idle_domains_off = false;
+	return 0;
+}
+
+static int dcp_test_v27_warm_restart_stub(struct apple_dcp *dcp, bool strict)
+{
+	struct dcp_test_v27_crash_ctx *ctx = dcp_test_v27_crash_cur;
+
+	ctx->warm_restarts++;
+	ctx->last_warm_strict = strict;
+	ctx->crashed_at_warm_restart = READ_ONCE(dcp->crashed);
+	return 0;
+}
+
+static int dcp_test_v27_boot_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_v27_crash_ctx *ctx = dcp_test_v27_crash_cur;
+
+	ctx->boots++;
+	return ctx->boot_ret;
+}
+
+static int dcp_test_v27_reopen_sessions_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_v27_crash_ctx *ctx = dcp_test_v27_crash_cur;
+
+	ctx->reopens++;
+	if (!ctx->reopen_ret && dcp->sleep_v27)
+		dcp->sleep_v27->closed = 0;
+	return ctx->reopen_ret;
+}
+
+static int dcp_test_v27_endpoints_open_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_v27_crash_ctx *ctx = dcp_test_v27_crash_cur;
+
+	ctx->endpoints_opens++;
+	return ctx->endpoints_open_ret;
+}
+
+static int dcp_test_v27_wake_calls_stub(struct dcp_v27_sleep *s,
+					enum dcp_v27_ext_wake_mode mode)
+{
+	struct dcp_test_v27_crash_ctx *ctx = dcp_test_v27_crash_cur;
+
+	ctx->wake_calls++;
+	return ctx->wake_calls_ret;
+}
+#endif
+
+/*
+ * A crashed V27 external DCP can cold-stop once unplugged, stay dark across
+ * deep sleep without refusing it, and restart cleanly on the next attach.
+ * Non-V27 crashed external DCPs remain ineligible for runtime idle.
+ */
+static void dcp_ext_idle_crashed_v27_recovery(struct kunit *test)
+{
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+	static const char compat[] = "apple,t6050-dcpext";
+	struct property props[] = {
+		{ .name = "compatible", .length = sizeof(compat),
+		  .value = (void *)compat },
+	};
+	struct device_node node = {
+		.name = "dcpext",
+		.full_name = "dcpext",
+		.properties = props,
+	};
+	struct device *dev = kunit_device_register(test, "dcp-v27-crash-recovery-test");
+	struct dcp_test_v27_crash_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct apple_dcp_afkep *ep = kunit_kzalloc(test, sizeof(*ep), GFP_KERNEL);
+	void __iomem *coproc_reg = (void __iomem *)kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	struct apple_dcp *dcp;
+	__le32 tx_rptr = cpu_to_le32(64), tx_wptr = cpu_to_le32(192);
+	__le32 rx_rptr = cpu_to_le32(0), rx_wptr = cpu_to_le32(128);
+	u8 ring_buf[512];
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, ep);
+	KUNIT_ASSERT_NOT_NULL(test, coproc_reg);
+	dev->of_node = &node;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_test_clear_of_node, dev), 0);
+
+	dcp_test_v27_crash_cur = ctx;
+	dcp = &ctx->dcp;
+	dcp->dev = dev;
+	dcp->hw.external_processor = true;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->rtk = (void *)1;
+	dcp->coproc_reg = coproc_reg;
+	dcp->s2r_dcp_dart = &ctx->dcp_dart;
+	dcp->s2r_disp_dart = &ctx->disp_dart;
+	dcp->v27_sleep_transport = true;
+	iomfb_queue_init(dcp);
+	spin_lock_init(&dcp->mode_state.lock);
+	spin_lock_init(&dcp->afk_tx_lock);
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->ext_idle_lock);
+	INIT_DELAYED_WORK(&dcp->ext_idle_wq, dcp_ext_idle_off_work);
+	dcp->ext_idle_initialized = true;
+	dcp->ext_idle_state = DCP_EXT_IDLE_ON;
+	dcp->ext_idle_power = DCP_EXT_POWER_ON;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_test_ext_idle_cleanup, dcp), 0);
+
+	/* Eligibility: crashed non-V27 stays blocked, crashed V27 is allowed. */
+	dcp->crashed = true;
+	dcp->t6041_ext_idle = true;
+	dcp->active = true;
+	kunit_activate_static_stub(test, dcp_v27_ext_idle_capable,
+				   dcp_test_v27_ext_idle_capable_false);
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(dcp));
+
+	dcp->t6041_ext_idle = false;
+	kunit_activate_static_stub(test, dcp_v27_ext_idle_capable,
+				   dcp_test_v27_ext_idle_capable_true);
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_eligible(dcp));
+
+	/* Crashed and still powered on: PM prepare refuses deep sleep. */
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_crashed_refuses_sleep(dcp));
+
+	/* Tracked endpoint 0x20 with dirty rings and poisoned sleep state. */
+	ep->dcp = dcp;
+	ep->endpoint = 0x20;
+	ep->wire_v2 = true;
+	INIT_WORK(&ep->service_work, dcp_test_v27_noop_work);
+	afk_ep_init_state(ep);
+	ep->txbfr.ready = true;
+	ep->txbfr.rptr = &tx_rptr;
+	ep->txbfr.wptr = &tx_wptr;
+	ep->txbfr.buf = ring_buf;
+	ep->txbfr.bufsz = sizeof(ring_buf);
+	ep->txbfr.stride = 64;
+	ep->rxbfr.ready = true;
+	ep->rxbfr.rptr = &rx_rptr;
+	ep->rxbfr.wptr = &rx_wptr;
+	ep->rxbfr.buf = ring_buf;
+	ep->rxbfr.bufsz = sizeof(ring_buf);
+	ep->rxbfr.stride = 64;
+	ep->sleep_poisoned = true;
+	ep->compact_tx_desync = true;
+	dcp->sleep_v27_ep[0] = ep;
+	dcp->mode_state.valid = true;
+	dcp->pipe_enabled_h17p = true;
+	dcp->sleep_v27_unhandled = true;
+	dcp->afk_rx_failed = true;
+	writel(APPLE_DCP_COPROC_CPU_CONTROL_RUN, coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+
+	kunit_activate_static_stub(test, dcp_v27_ext_idle_mailbox_stop,
+				   dcp_test_v27_mailbox_stop_stub);
+	kunit_activate_static_stub(test, dcp_v27_ext_idle_power_down,
+				   dcp_test_v27_power_down_stub);
+	kunit_activate_static_stub(test, dcp_v27_ext_idle_power_on_darts,
+				   dcp_test_v27_power_on_darts_stub);
+	kunit_activate_static_stub(test, dcp_v27_warm_restart,
+				   dcp_test_v27_warm_restart_stub);
+	kunit_activate_static_stub(test, dcp_v27_boot, dcp_test_v27_boot_stub);
+	kunit_activate_static_stub(test, dcp_v27_ext_idle_reopen_sessions,
+				   dcp_test_v27_reopen_sessions_stub);
+	kunit_activate_static_stub(test, dcp_v27_sleep_endpoints_open,
+				   dcp_test_v27_endpoints_open_stub);
+	kunit_activate_static_stub(test, dcp_v27_ext_wake_calls,
+				   dcp_test_v27_wake_calls_stub);
+	kunit_activate_static_stub(test, dcp_v27_sleep_register,
+				   dcp_test_v27_sleep_register_stub);
+
+	/* Prepare while crashed allocates sleep_v27 without opening endpoints yet. */
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_idle_prepare(dcp), 0);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->sleep_v27);
+	KUNIT_EXPECT_EQ(test, ctx->endpoints_opens, 0U);
+
+	/* Cold idle-off stops CPU, resets AFK rings/flags, and powers down domains. */
+	dcp->ext_idle_v27 = true;
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_idle_off(dcp), 0);
+	dcp->ext_idle_state = DCP_EXT_IDLE_OFF;
+	KUNIT_EXPECT_EQ(test, ctx->mailbox_stops, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->power_downs, 1U);
+	KUNIT_EXPECT_EQ(test, readl(coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL), 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_fw_down);
+	KUNIT_EXPECT_FALSE(test, dcp->mode_state.valid);
+	KUNIT_EXPECT_FALSE(test, dcp->pipe_enabled_h17p);
+	KUNIT_EXPECT_FALSE(test, dcp->sleep_v27_unhandled);
+	KUNIT_EXPECT_FALSE(test, dcp->afk_rx_failed);
+	KUNIT_EXPECT_EQ(test, afk_v27_sleep_check(ep), 0);
+	KUNIT_EXPECT_EQ(test, dcp->sleep_v27->closed, BIT(0));
+	KUNIT_EXPECT_TRUE(test, dcp->sleep_v27->ext_crashed_cold);
+	KUNIT_EXPECT_TRUE(test, dcp_v27_ext_idle_dark(dcp));
+
+	/* Once cold-stopped dark, deep sleep is allowed and preserves recovery state. */
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_crashed_refuses_sleep(dcp));
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->sleep_v27->ext_idle_dark);
+	KUNIT_EXPECT_EQ(test, dcp_v27_late_arm(dcp->sleep_v27), 0);
+	KUNIT_EXPECT_EQ(test, dcp_v27_late_check(dcp->sleep_v27, true), 0);
+	KUNIT_EXPECT_EQ(test, dcp_v27_late_stop(dcp->sleep_v27), 0);
+	KUNIT_EXPECT_EQ(test, dcp_v27_late_disarm(dcp->sleep_v27, true), 0);
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(dcp), 0);
+	KUNIT_EXPECT_EQ(test, (int)dcp->ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+	KUNIT_EXPECT_EQ(test, dcp->sleep_v27->closed, BIT(0));
+	KUNIT_EXPECT_TRUE(test, dcp->sleep_v27->ext_crashed_cold);
+
+	/* Wake forgets crash before non-strict warm restart and opens missing endpoints. */
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_idle_wake(dcp), 0);
+	KUNIT_EXPECT_EQ(test, ctx->power_ons, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->warm_restarts, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx->last_warm_strict);
+	KUNIT_EXPECT_FALSE(test, ctx->crashed_at_warm_restart);
+	KUNIT_EXPECT_EQ(test, ctx->boots, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->reopens, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->endpoints_opens, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->wake_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->crashed);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_fw_down);
+	KUNIT_EXPECT_FALSE(test, dcp->sleep_v27->ext_crashed_cold);
+	KUNIT_EXPECT_EQ(test, (int)dcp->sleep_v27_closed, (int)DCP_V27_TX_LIVE);
+	KUNIT_EXPECT_NE(test, readl(coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) &
+			APPLE_DCP_COPROC_CPU_CONTROL_RUN, 0U);
+
+	/* Wake failure after cold stop restores crashed state cleanly. */
+	dcp->crashed = true;
+	dcp->sleep_v27->ext_crashed_cold = true;
+	dcp->sleep_v27->closed = BIT(0);
+	dcp->s2r_fw_down = true;
+	ctx->wake_calls_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_idle_wake(dcp), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_fw_down);
+#else
+	kunit_skip(test, "CONFIG_APPLE_SOC_SLEEP disabled");
+#endif
+}
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
 	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
@@ -2550,6 +2843,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_ext_idle_legacy_wake_failures),
 	KUNIT_CASE(dcp_ext_idle_legacy_domains_off),
 	KUNIT_CASE(dcp_ext_idle_fixed_phy_balance),
+	KUNIT_CASE(dcp_ext_idle_crashed_v27_recovery),
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
 	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),
