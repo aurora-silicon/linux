@@ -197,7 +197,7 @@ int main(int argc,char **argv) {
 		assert(b.needs_reset && !b.rom_ready && b.irq_blocked && !flr_count);
 		assert(b.power_lost_work.queued && !hci_resumes);
 		run_power_lost_work(&b);
-		assert(!b.needs_reset && !b.irq_blocked && !b.own_reset);
+		assert(!b.needs_reset && !b.irq_blocked && !b.own_reset_task);
 		assert(hci_resumes == 1 && flr_count == 1);
 		assert(rom_reads == 4 && rom_cfg_calls == 2 && !rom_stage && !rom_rti);
 		assert(irq_disable_count == 1 && irq_enable_count == 1);
@@ -211,7 +211,7 @@ int main(int argc,char **argv) {
 		assert(!bcm4377_resume(&dev));
 		assert(b.power_lost_work.queued && b.irq_blocked && !flr_count);
 		run_power_lost_work(&b);
-		assert(b.needs_reset && !b.rom_ready && b.irq_blocked && !b.own_reset);
+		assert(b.needs_reset && !b.rom_ready && b.irq_blocked && !b.own_reset_task);
 		assert(!hci_resumes && flr_count == 1 && rebind_count == 1);
 		assert(rom_reads == 2 && irq_disable_count == 1 && irq_enable_count == 1);
 		break;
