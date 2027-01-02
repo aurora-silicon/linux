@@ -544,7 +544,7 @@ restart:
 		 */
 		if (!folio_test_lru(folio) ||
 		    folio_mapcount(folio) !=
-		    (mm_page_size(mm) != PAGE_SIZE ? nr : folio_nr_pages(folio)))
+		    (mm_page_size(mm) < PAGE_SIZE ? nr : folio_nr_pages(folio)))
 			continue;
 
 		if (pageout_anon_only_filter && !folio_test_anon(folio))
@@ -684,10 +684,12 @@ static int madvise_free_subpage_range(pmd_t *pmd, unsigned long addr,
 	pte_t *base, *ptep;
 	long swapped = 0;
 
+	tlb_change_page_size(tlb, mm_page_size(mm));
 	base = ptep = pte_offset_map_lock(mm, pmd, addr, &ptl);
 	if (!base)
 		return 0;
 	flush_tlb_batched_pending(mm);
+	lazy_mmu_mode_enable();
 	for (; addr < end; addr += mm_page_size(mm), ptep++) {
 		pte_t pte = ptep_get(ptep);
 		struct mm_subpage *slot;
@@ -736,6 +738,7 @@ unlock:
 	}
 	if (swapped)
 		add_mm_counter(mm, MM_SWAPENTS, swapped);
+	lazy_mmu_mode_disable();
 	pte_unmap_unlock(base, ptl);
 	cond_resched();
 	return 0;
@@ -789,22 +792,22 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
 	unsigned long next;
 	int nr, max_nr;
 
-	#ifdef CONFIG_MM_SUBPAGE
-	if (mm_page_size(mm) != PAGE_SIZE)
+#ifdef CONFIG_MM_SUBPAGE
+	if (mm_page_size(mm) < PAGE_SIZE)
 		return madvise_free_subpage_range(pmd, addr, end, walk);
 #endif
-	next = pmd_addr_end(addr, end);
+	next = pmd_addr_end_mm(mm, addr, end);
 	if (pmd_trans_huge(*pmd))
 		if (madvise_free_huge_pmd(tlb, vma, pmd, addr, next))
 			return 0;
 
-	tlb_change_page_size(tlb, PAGE_SIZE);
+	tlb_change_page_size(tlb, mm_page_size(mm));
 	start_pte = pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
 	if (!start_pte)
 		return 0;
 	flush_tlb_batched_pending(mm);
 	lazy_mmu_mode_enable();
-	for (; addr != end; pte += nr, addr += PAGE_SIZE * nr) {
+	for (; addr != end; pte += nr, addr += mm_page_size(mm) * nr) {
 		nr = 1;
 		ptent = ptep_get(pte);
 
@@ -819,10 +822,14 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
 			softleaf_t entry = softleaf_from_pte(ptent);
 
 			if (softleaf_is_swap(entry)) {
-				max_nr = (end - addr) / PAGE_SIZE;
-				nr = swap_pte_batch(pte, max_nr, ptent);
+				unsigned int span = mm_pte_native_pages(mm);
+
+				if (span == 1) {
+					max_nr = (end - addr) >> mm_page_shift(mm);
+					nr = swap_pte_batch(pte, max_nr, ptent);
+				}
 				nr_swap -= nr;
-				swap_put_entries_direct(entry, nr);
+				swap_put_entries_direct(entry, nr * span);
 				clear_nonpresent_ptes(mm, addr, pte, nr);
 			} else if (softleaf_is_hwpoison(entry) ||
 				   softleaf_is_poison_marker(entry)) {
@@ -844,7 +851,7 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
 		 */
 		if (folio_test_large(folio)) {
 			nr = madvise_folio_pte_batch(vma, addr, end, folio, pte, &ptent);
-			if (nr < folio_nr_pages(folio)) {
+			if (nr < (folio_size(folio) >> mm_page_shift(mm))) {
 				int err;
 
 				if (folio_maybe_mapped_shared(folio))
@@ -2383,4 +2390,8 @@ int set_anon_vma_name(unsigned long addr, unsigned long size,
 
 	return error;
 }
+#endif
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST)
+#include "user-subpage-madvise-test.c"
 #endif
