@@ -939,46 +939,43 @@ static int apple_spmi_resume_noirq(struct device *dev)
 {
 	struct apple_spmi *spmi = dev_get_drvdata(dev);
 	u32 words[SPMI_MAX_PERIPHERAL_IRQS / 32];
-	bool fw_resume;
+	bool fw_resume = apple_spmi_resume_via_firmware();
 	unsigned long flags;
 	size_t i;
 
-	if (!spmi->notify_parked) {
-		/* Gen 4 never parks the notification, but a firmware sleep entry writes the mask bank itself. */
-		if (spmi->hw->legacy_irqs || !spmi->irqd || !apple_spmi_resume_via_firmware())
-			return 0;
-		raw_spin_lock_irqsave(&spmi->irq_mask_lock, flags);
-		bitmap_to_arr32(words, spmi->irq_mask_cache, spmi->num_irqs);
-		for (i = 0; i < spmi->num_irqs / 32; i++)
-			writel(words[i], spmi->regs + spmi->hw->irq_mask + i * 4);
-		readl(spmi->regs + spmi->hw->irq_mask);
-		raw_spin_unlock_irqrestore(&spmi->irq_mask_lock, flags);
+	if (!spmi->notify_parked && !fw_resume)
 		return 0;
-	}
 
 	guard(mutex)(&spmi->fifo_lock);
-	fw_resume = apple_spmi_resume_via_firmware();
 	/*
 	 * Firmware and the platform's sleep code use this queue while Linux is
 	 * away. Every command of ours was answered before the suspend, so any
 	 * reply waiting now is someone else's, and would be read as the reply
-	 * to our next command.
+	 * to our next command. Drain stale replies on Gen 4 and IRQ-less buses
+	 * too, not only when legacy notify_irq was parked.
 	 */
 	if (fw_resume)
 		apple_spmi_drain_stale_rx(dev, spmi, "wake");
+	if (!spmi->irqd && !spmi->notify_parked)
+		return 0;
+
 	raw_spin_lock_irqsave(&spmi->irq_mask_lock, flags);
 	/* Whether the enables survive a real sleep has not been measured. */
-	if (fw_resume) {
+	if (fw_resume && spmi->irqd) {
 		bitmap_to_arr32(words, spmi->irq_mask_cache, spmi->num_irqs);
 		for (i = 0; i < spmi->num_irqs / 32; i++)
 			writel(words[i], spmi->regs + spmi->hw->irq_mask + i * 4);
+		if (!spmi->notify_parked)
+			readl(spmi->regs + spmi->hw->irq_mask);
 	}
-	apple_spmi_irq_ack_raw(spmi, spmi->num_irqs);
-	spmi->notify_parked = false;
-	WRITE_ONCE(spmi->notify_irq, true);
-	writel(BIT(spmi->num_irqs % 32),
-	       spmi->regs + spmi->hw->irq_mask + (spmi->num_irqs / 32) * 4);
-	readl(spmi->regs + spmi->hw->irq_mask + (spmi->num_irqs / 32) * 4);
+	if (spmi->notify_parked) {
+		apple_spmi_irq_ack_raw(spmi, spmi->num_irqs);
+		spmi->notify_parked = false;
+		WRITE_ONCE(spmi->notify_irq, true);
+		writel(BIT(spmi->num_irqs % 32),
+		       spmi->regs + spmi->hw->irq_mask + (spmi->num_irqs / 32) * 4);
+		readl(spmi->regs + spmi->hw->irq_mask + (spmi->num_irqs / 32) * 4);
+	}
 	raw_spin_unlock_irqrestore(&spmi->irq_mask_lock, flags);
 
 	return 0;
@@ -1173,7 +1170,7 @@ bool apple_spmi_irq_wake_armed(struct device *dev, unsigned int hwirq)
 	if (!dev || dev->driver != &apple_spmi_driver.driver)
 		return false;
 	spmi = dev_get_drvdata(dev);
-	if (!spmi->irqd || hwirq >= spmi->num_irqs ||
+	if (!spmi || !spmi->irqd || hwirq >= spmi->num_irqs ||
 	    !test_bit(hwirq, spmi->irq_mask_cache))
 		return false;
 
@@ -2228,6 +2225,11 @@ static bool apple_spmi_test_fw_pm_true(void)
 	return true;
 }
 
+static bool apple_spmi_test_fw_pm_false(void)
+{
+	return false;
+}
+
 static bool apple_spmi_test_fw_resume_checked(void)
 {
 	struct kunit *test = kunit_get_current_test();
@@ -2301,17 +2303,98 @@ static void apple_spmi_restore_noirq_unparks_and_drains_test(struct kunit *test)
 	spmi->irqd = NULL;
 }
 
+static void apple_spmi_gen4_resume_noirq_drains_and_restores_test(struct kunit *test)
+{
+	struct apple_spmi_fw_pm_ctx *fw_ctx;
+	struct spmi_controller *ctrl;
+	struct apple_spmi *spmi;
+	u32 *regs;
+
+	fw_ctx = kunit_kzalloc(test, sizeof(*fw_ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fw_ctx);
+	ctrl = apple_spmi_test_alloc_ctrl(test, &regs);
+	spmi = spmi_controller_get_drvdata(ctrl);
+	spmi->hw = &apple_spmi_gen4;
+	spmi->num_irqs = 256;
+	raw_spin_lock_init(&spmi->irq_mask_lock);
+	dev_set_drvdata(spmi->dev, spmi);
+	spmi->irqd = (struct irq_domain *)0x1;
+	set_bit(5, spmi->irq_mask_cache);
+	test->priv = fw_ctx;
+
+	/* Non-firmware resume (s2idle / aborted sleep) is a no-op on Gen 4. */
+	regs[apple_spmi_gen4.status / 4] = 0;
+	regs[apple_spmi_gen4.irq_mask / 4] = 0;
+	kunit_activate_static_stub(test, apple_spmi_resume_via_firmware,
+				   apple_spmi_test_fw_pm_false);
+	KUNIT_ASSERT_EQ(test, apple_spmi_resume_noirq(spmi->dev), 0);
+	KUNIT_EXPECT_FALSE(test, spmi->prev_fail);
+	KUNIT_EXPECT_EQ(test, regs[apple_spmi_gen4.irq_mask / 4], 0U);
+
+	/*
+	 * Firmware sleep wake on Gen 4 must drain stale RX replies (flagging
+	 * prev_fail if non-empty, without touching legacy SPMI_ACT_REG) and
+	 * restore the cached IRQ mask bank.
+	 */
+	regs[SPMI_ACT_REG / 4] = 0;
+	kunit_activate_static_stub(test, apple_spmi_resume_via_firmware,
+				   apple_spmi_test_fw_resume_checked);
+	KUNIT_ASSERT_EQ(test, apple_spmi_resume_noirq(spmi->dev), 0);
+	KUNIT_EXPECT_EQ(test, fw_ctx->resume_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, fw_ctx->saw_irqs_disabled);
+	KUNIT_EXPECT_TRUE(test, spmi->prev_fail);
+	KUNIT_EXPECT_EQ(test, regs[SPMI_ACT_REG / 4], 0U);
+	KUNIT_EXPECT_EQ(test, regs[apple_spmi_gen4.irq_mask / 4], BIT(5));
+
+	spmi->irqd = NULL;
+}
+
+static void apple_spmi_polled_resume_noirq_drains_test(struct kunit *test)
+{
+	struct spmi_controller *ctrl;
+	struct apple_spmi *spmi;
+	u32 *regs;
+
+	ctrl = apple_spmi_test_alloc_ctrl(test, &regs);
+	spmi = spmi_controller_get_drvdata(ctrl);
+	raw_spin_lock_init(&spmi->irq_mask_lock);
+	dev_set_drvdata(spmi->dev, spmi);
+	spmi->irqd = NULL;
+	set_bit(2, spmi->irq_mask_cache);
+
+	regs[apple_spmi_gen1.status / 4] = 0;
+	regs[apple_spmi_gen1.irq_mask / 4] = 0;
+	regs[SPMI_ACT_REG / 4] = 0;
+	kunit_activate_static_stub(test, apple_spmi_resume_via_firmware,
+				   apple_spmi_test_fw_pm_true);
+
+	/* IRQ-less controller must still drain stale RX replies on firmware wake. */
+	KUNIT_ASSERT_EQ(test, apple_spmi_resume_noirq(spmi->dev), 0);
+	KUNIT_EXPECT_TRUE(test, spmi->prev_fail);
+	KUNIT_EXPECT_EQ(test, regs[SPMI_ACT_REG / 4], SPMI_ACT_FIFO_FLUSH);
+	KUNIT_EXPECT_EQ(test, regs[apple_spmi_gen1.irq_mask / 4], 0U);
+}
+
 static void apple_spmi_fifo_lock_guards_test(struct kunit *test)
 {
+	struct device_driver *orig_driver;
 	struct device *dev;
 
 	KUNIT_EXPECT_EQ(test, apple_spmi_fifo_trylock(NULL), -ENODEV);
 	apple_spmi_fifo_unlock(NULL);
+	KUNIT_EXPECT_FALSE(test, apple_spmi_irq_wake_armed(NULL, 0));
 
 	dev = kunit_device_register(test, "apple-spmi-wrong-drv");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	KUNIT_EXPECT_EQ(test, apple_spmi_fifo_trylock(dev), -ENODEV);
 	apple_spmi_fifo_unlock(dev);
+	KUNIT_EXPECT_FALSE(test, apple_spmi_irq_wake_armed(dev, 0));
+
+	orig_driver = dev->driver;
+	dev->driver = &apple_spmi_driver.driver;
+	dev_set_drvdata(dev, NULL);
+	KUNIT_EXPECT_FALSE(test, apple_spmi_irq_wake_armed(dev, 0));
+	dev->driver = orig_driver;
 }
 
 static struct kunit_case apple_spmi_test_cases[] = {
@@ -2329,6 +2412,8 @@ static struct kunit_case apple_spmi_test_cases[] = {
 	KUNIT_CASE(apple_spmi_gen1_prev_fail_flush_sync_test),
 	KUNIT_CASE(apple_spmi_gen1_prev_fail_drains_inflight_rcu_test),
 	KUNIT_CASE(apple_spmi_restore_noirq_unparks_and_drains_test),
+	KUNIT_CASE(apple_spmi_gen4_resume_noirq_drains_and_restores_test),
+	KUNIT_CASE(apple_spmi_polled_resume_noirq_drains_test),
 	KUNIT_CASE(apple_spmi_fifo_lock_guards_test),
 	{}
 };
