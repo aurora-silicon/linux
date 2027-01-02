@@ -1854,7 +1854,10 @@ static void apple_nvme_test_suspend_waits_for_reset(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	s->anv.hw = &apple_nvme_t8103_hw;
 	s->anv.dev = dev;
+	spin_lock_init(&s->anv.ctrl.lock);
+	init_waitqueue_head(&s->anv.ctrl.state_wq);
 	dev_set_drvdata(dev, &s->anv);
+	INIT_WORK(&s->anv.recovery_work, apple_nvme_test_no_scan);
 	INIT_WORK(&s->anv.ctrl.reset_work, apple_nvme_test_slow_reset);
 	INIT_WORK(&s->anv.ctrl.scan_work, apple_nvme_test_no_scan);
 	kunit_activate_static_stub(test, apple_nvme_disable, apple_nvme_test_sleep_disable);
@@ -1865,6 +1868,8 @@ static void apple_nvme_test_suspend_waits_for_reset(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_nvme_suspend(dev), -EIO);
 	KUNIT_EXPECT_TRUE(test, s->stopped);
 	KUNIT_EXPECT_FALSE(test, s->stopped_early);
+	KUNIT_EXPECT_EQ(test, nvme_ctrl_state(&s->anv.ctrl), NVME_CTRL_RESETTING);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(s->anv.suspended));
 	flush_work(&s->anv.ctrl.reset_work);
 
 	s->stopped = false;
@@ -2006,6 +2011,7 @@ static void apple_nvme_test_refused_sleep_restarts(struct kunit *test)
 	spin_lock_init(&s->anv.ctrl.lock);
 	init_waitqueue_head(&s->anv.ctrl.state_wq);
 	dev_set_drvdata(dev, &s->anv);
+	INIT_WORK(&s->anv.recovery_work, apple_nvme_test_no_scan);
 	INIT_WORK(&s->anv.ctrl.reset_work, apple_nvme_test_slow_reset);
 	INIT_WORK(&s->anv.ctrl.scan_work, apple_nvme_test_no_scan);
 	WRITE_ONCE(s->anv.ctrl.state, NVME_CTRL_LIVE);
@@ -2404,6 +2410,285 @@ static void apple_nvme_test_m5_check_media_drops_srcu(struct kunit *test)
 	cleanup_srcu_struct(&anv->ctrl.srcu);
 }
 
+struct apple_nvme_test_quarantine_state {
+	unsigned int calls;
+	int last_error;
+	bool lock_held;
+};
+
+static struct apple_nvme_test_quarantine_state *apple_nvme_test_qstate;
+
+static void apple_nvme_test_quarantine_stub(struct apple_nvme *anv, int error)
+{
+	struct apple_nvme_test_quarantine_state *qs = apple_nvme_test_qstate;
+
+	if (qs) {
+		qs->calls++;
+		qs->last_error = error;
+		qs->lock_held = mutex_is_locked(&anv->disable_lock);
+	}
+	WRITE_ONCE(anv->quarantined, true);
+}
+
+static bool apple_nvme_test_not_crashed(struct apple_nvme *anv)
+{
+	return false;
+}
+
+static int apple_nvme_test_clear_rdy_write32(struct nvme_ctrl *ctrl, u32 off,
+					     u32 val)
+{
+	struct apple_nvme *anv = ctrl_to_apple_nvme(ctrl);
+
+	writel(val, anv->mmio_nvme + off);
+	if (off == NVME_REG_CC && !(val & NVME_CC_ENABLE))
+		writel(0, anv->mmio_nvme + NVME_REG_CSTS);
+	return 0;
+}
+
+static const struct nvme_ctrl_ops apple_nvme_test_stopping_ops = {
+	.name = "apple-nvme-test",
+	.reg_read32 = apple_nvme_reg_read32,
+	.reg_write32 = apple_nvme_test_clear_rdy_write32,
+	.reg_read64 = apple_nvme_reg_read64,
+};
+
+/*
+ * Pre-M4 non-LIVE timeouts must fence DMA by clearing CC.EN and waiting for
+ * CSTS.RDY == 0 before completing a request; if the controller refuses to
+ * stop, DMA-bearing requests stay in flight and CONNECTING/DELETING
+ * controllers are quarantined. RESETTING I/O timeouts defer to the owning
+ * disable, while dataless admin commands can still unblock remove_ioq().
+ */
+static void apple_nvme_test_pre_m4_timeout_fences_dma(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8103_hw);
+	struct device *dev = kunit_device_register(test, "nvme-pre-m4-to");
+	struct apple_nvme_test_quarantine_state qs = {};
+	struct apple_nvme *anv = ctx->anv;
+	struct request *req, *io_req, *adm_dma, *adm_nodma;
+	struct apple_nvme_iod *iod;
+	unsigned int stops;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, init_srcu_struct(&anv->ctrl.srcu), 0);
+	INIT_LIST_HEAD(&anv->ctrl.namespaces);
+	anv->dev = dev;
+	anv->mmio_nvme = anv->mmio_nvmmu;
+	anv->ctrl.ops = &nvme_ctrl_ops;
+	anv->ctrl.admin_q = ctx->admin_q;
+	anv->ctrl.cap = 0;
+	anv->ctrl.ctrl_config = NVME_CC_ENABLE;
+	mutex_init(&anv->disable_lock);
+	spin_lock_init(&anv->ctrl.lock);
+	init_waitqueue_head(&anv->ctrl.state_wq);
+	WRITE_ONCE(anv->quarantined, false);
+
+	apple_nvme_test_qstate = &qs;
+	kunit_activate_static_stub(test, apple_nvme_shn_crashed,
+				   apple_nvme_test_not_crashed);
+	kunit_activate_static_stub(test, apple_nvme_quarantine,
+				   apple_nvme_test_quarantine_stub);
+
+	/*
+	 * 1. CONNECTING timeout when CSTS.RDY stays set: stop fails, request
+	 *    stays in flight with tcb_stale set, and controller is quarantined.
+	 */
+	apple_nvme_test_set_reg(anv, NVME_REG_CC, NVME_CC_ENABLE);
+	apple_nvme_test_set_reg(anv, NVME_REG_CSTS, NVME_CSTS_RDY);
+	WRITE_ONCE(anv->ctrl.state, NVME_CTRL_CONNECTING);
+	req = apple_nvme_test_start_admin(test, ctx);
+	iod = blk_mq_rq_to_pdu(req);
+	iod->cmd.common.dptr.prp1 = cpu_to_le64(0x1000);
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_timeout(req), BLK_EH_RESET_TIMER);
+	KUNIT_EXPECT_TRUE(test, iod->tcb_stale);
+	KUNIT_EXPECT_EQ(test, blk_mq_rq_state(req), MQ_RQ_IN_FLIGHT);
+	KUNIT_EXPECT_EQ(test, ctx->admin_ended, 0UL);
+	KUNIT_EXPECT_EQ(test, qs.calls, 1U);
+	KUNIT_EXPECT_TRUE(test, qs.lock_held);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(anv->quarantined));
+
+	/*
+	 * 2. DELETING timeout when controller clears CSTS.RDY cleanly: stop
+	 *    succeeds, stops counter advances, and request completes cleanly.
+	 */
+	WRITE_ONCE(anv->quarantined, false);
+	anv->ctrl.ops = &apple_nvme_test_stopping_ops;
+	anv->ctrl.ctrl_config = NVME_CC_ENABLE;
+	apple_nvme_test_set_reg(anv, NVME_REG_CC, NVME_CC_ENABLE);
+	apple_nvme_test_set_reg(anv, NVME_REG_CSTS, NVME_CSTS_RDY);
+	WRITE_ONCE(anv->ctrl.state, NVME_CTRL_DELETING);
+	stops = atomic_read(&anv->stops);
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_timeout(req), BLK_EH_DONE);
+	blk_mq_tagset_wait_completed_request(&anv->admin_tagset);
+	KUNIT_EXPECT_EQ(test, (unsigned int)atomic_read(&anv->stops), stops + 1);
+	KUNIT_EXPECT_EQ(test, apple_nvme_test_reg(anv, NVME_REG_CC), 0U);
+	KUNIT_EXPECT_EQ(test, ctx->admin_ended, BIT(req->tag));
+
+	/*
+	 * 3. RESETTING I/O timeout defers to owning disable without touching
+	 *    CC or completing the request.
+	 */
+	anv->ctrl.ops = &nvme_ctrl_ops;
+	anv->ctrl.ctrl_config = NVME_CC_ENABLE;
+	apple_nvme_test_set_reg(anv, NVME_REG_CC, NVME_CC_ENABLE);
+	apple_nvme_test_set_reg(anv, NVME_REG_CSTS, NVME_CSTS_RDY);
+	WRITE_ONCE(anv->ctrl.state, NVME_CTRL_RESETTING);
+	io_req = apple_nvme_test_start(test, ctx);
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_timeout(io_req), BLK_EH_RESET_TIMER);
+	KUNIT_EXPECT_EQ(test, apple_nvme_test_reg(anv, NVME_REG_CC), NVME_CC_ENABLE);
+	KUNIT_EXPECT_EQ(test, blk_mq_rq_state(io_req), MQ_RQ_IN_FLIGHT);
+	KUNIT_EXPECT_EQ(test, ctx->ended, 0UL);
+
+	/*
+	 * 4. RESETTING admin timeout while disable_lock is already held by
+	 *    disable_legacy_locked(): DMA-bearing command stays pinned without
+	 *    blocking on disable_lock, while dataless Delete SQ/CQ completes.
+	 */
+	ctx->admin_ended = 0;
+	adm_dma = apple_nvme_test_start_admin(test, ctx);
+	iod = blk_mq_rq_to_pdu(adm_dma);
+	iod->cmd.common.dptr.prp1 = cpu_to_le64(0x2000);
+	adm_nodma = apple_nvme_test_start_admin(test, ctx);
+
+	mutex_lock(&anv->disable_lock);
+	KUNIT_EXPECT_EQ(test, apple_nvme_timeout(adm_dma), BLK_EH_RESET_TIMER);
+	KUNIT_EXPECT_TRUE(test, iod->tcb_stale);
+	KUNIT_EXPECT_EQ(test, blk_mq_rq_state(adm_dma), MQ_RQ_IN_FLIGHT);
+	KUNIT_EXPECT_EQ(test, qs.calls, 1U);
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_timeout(adm_nodma), BLK_EH_DONE);
+	mutex_unlock(&anv->disable_lock);
+	blk_mq_tagset_wait_completed_request(&anv->admin_tagset);
+	KUNIT_EXPECT_EQ(test, ctx->admin_ended, BIT(adm_nodma->tag));
+
+	apple_nvme_test_qstate = NULL;
+	WRITE_ONCE(anv->quarantined, true);
+	nvme_unquiesce_io_queues(&anv->ctrl);
+	nvme_unquiesce_admin_queue(&anv->ctrl);
+	cleanup_srcu_struct(&anv->ctrl.srcu);
+}
+
+struct apple_nvme_test_recovery_count {
+	atomic_t runs;
+};
+
+static struct apple_nvme_test_recovery_count *apple_nvme_test_rcount;
+
+static void apple_nvme_test_recovery_stub(struct work_struct *work)
+{
+	if (apple_nvme_test_rcount)
+		atomic_inc(&apple_nvme_test_rcount->runs);
+}
+
+/*
+ * Pre-M4 LIVE timeouts must transition LIVE -> RESETTING and schedule
+ * recovery_work once, returning BLK_EH_RESET_TIMER so concurrent timeouts
+ * cannot race apple_nvme_disable_legacy_locked().
+ */
+static void apple_nvme_test_pre_m4_live_timeout_uses_recovery(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8103_hw);
+	struct device *dev = kunit_device_register(test, "nvme-pre-m4-live");
+	struct apple_nvme_test_recovery_count rc = { .runs = ATOMIC_INIT(0) };
+	struct apple_nvme *anv = ctx->anv;
+	struct request *a, *b;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	anv->dev = dev;
+	anv->mmio_nvme = anv->mmio_nvmmu;
+	spin_lock_init(&anv->ctrl.lock);
+	init_waitqueue_head(&anv->ctrl.state_wq);
+	INIT_WORK(&anv->recovery_work, apple_nvme_test_recovery_stub);
+	WRITE_ONCE(anv->quarantined, false);
+	apple_nvme_test_set_reg(anv, NVME_REG_CC, NVME_CC_ENABLE);
+	apple_nvme_test_set_reg(anv, NVME_REG_CSTS, NVME_CSTS_RDY);
+	WRITE_ONCE(anv->ctrl.state, NVME_CTRL_LIVE);
+
+	apple_nvme_test_rcount = &rc;
+	kunit_activate_static_stub(test, apple_nvme_shn_crashed,
+				   apple_nvme_test_not_crashed);
+
+	a = apple_nvme_test_start(test, ctx);
+	b = apple_nvme_test_start(test, ctx);
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_timeout(a), BLK_EH_RESET_TIMER);
+	KUNIT_EXPECT_EQ(test, nvme_ctrl_state(&anv->ctrl), NVME_CTRL_RESETTING);
+	KUNIT_EXPECT_TRUE(test, anv->recover_to_live);
+	KUNIT_EXPECT_TRUE(test, test_bit(APPLE_NVME_RECOVERY_PENDING,
+					 &anv->recovery_flags));
+
+	/* Second timeout sees RESETTING and does not queue another disable. */
+	KUNIT_EXPECT_EQ(test, apple_nvme_timeout(b), BLK_EH_RESET_TIMER);
+	flush_work(&anv->recovery_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rc.runs), 1);
+
+	apple_nvme_test_rcount = NULL;
+	WRITE_ONCE(anv->quarantined, true);
+}
+
+/*
+ * Pre-M4 shutdown disable (remove/shutdown/suspend) must take disable_lock
+ * and quarantine returning -EIO if the controller refuses to stop while a
+ * stale TCB request remains in flight.
+ */
+static void apple_nvme_test_pre_m4_disable_shutdown_quarantines_stale(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8103_hw);
+	struct device *dev = kunit_device_register(test, "nvme-pre-m4-dis");
+	struct apple_nvme_test_quarantine_state qs = {};
+	struct apple_nvme *anv = ctx->anv;
+	struct request *a;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, init_srcu_struct(&anv->ctrl.srcu), 0);
+	INIT_LIST_HEAD(&anv->ctrl.namespaces);
+	anv->dev = dev;
+	anv->mmio_nvme = anv->mmio_nvmmu;
+	anv->ctrl.ops = &nvme_ctrl_ops;
+	anv->ctrl.admin_q = ctx->admin_q;
+	anv->ctrl.cap = 0;
+	anv->ctrl.ctrl_config = NVME_CC_ENABLE;
+	mutex_init(&anv->disable_lock);
+	spin_lock_init(&anv->ctrl.lock);
+	init_waitqueue_head(&anv->ctrl.state_wq);
+	WRITE_ONCE(anv->quarantined, false);
+	WRITE_ONCE(anv->ctrl.state, NVME_CTRL_DELETING);
+
+	/* CFS + RDY stays stuck; CQE TCB invalidation fails on final reap. */
+	apple_nvme_test_set_reg(anv, NVME_REG_CC, NVME_CC_ENABLE);
+	apple_nvme_test_set_reg(anv, NVME_REG_CSTS, NVME_CSTS_RDY | NVME_CSTS_CFS);
+	apple_nvme_test_set_reg(anv, APPLE_NVMMU_TCB_STAT, 1);
+
+	a = apple_nvme_test_start(test, ctx);
+	apple_nvme_test_post(&anv->ioq, a);
+
+	apple_nvme_test_qstate = &qs;
+	kunit_activate_static_stub(test, apple_nvme_shn_crashed,
+				   apple_nvme_test_not_crashed);
+	kunit_activate_static_stub(test, apple_nvme_quarantine,
+				   apple_nvme_test_quarantine_stub);
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_disable(anv, true), -EIO);
+	KUNIT_EXPECT_EQ(test, qs.calls, 1U);
+	KUNIT_EXPECT_TRUE(test, qs.lock_held);
+	KUNIT_EXPECT_EQ(test, qs.last_error, -EIO);
+	KUNIT_EXPECT_TRUE(test, apple_nvme_test_stale(a));
+	KUNIT_EXPECT_EQ(test, blk_mq_rq_state(a), MQ_RQ_IN_FLIGHT);
+	KUNIT_EXPECT_EQ(test, ctx->ended, 0UL);
+
+	apple_nvme_test_qstate = NULL;
+	nvme_unquiesce_io_queues(&anv->ctrl);
+	nvme_unquiesce_admin_queue(&anv->ctrl);
+	cleanup_srcu_struct(&anv->ctrl.srcu);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_shutdown_timeout),
 	KUNIT_CASE(apple_nvme_test_shn_skip),
@@ -2439,6 +2724,9 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_m5_admin_freeze_non_owner),
 	KUNIT_CASE(apple_nvme_test_m5_prepare_checks_before_media),
 	KUNIT_CASE(apple_nvme_test_m5_check_media_drops_srcu),
+	KUNIT_CASE(apple_nvme_test_pre_m4_timeout_fences_dma),
+	KUNIT_CASE(apple_nvme_test_pre_m4_live_timeout_uses_recovery),
+	KUNIT_CASE(apple_nvme_test_pre_m4_disable_shutdown_quarantines_stale),
 	{}
 };
 
