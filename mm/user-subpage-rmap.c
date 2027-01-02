@@ -215,6 +215,7 @@ bool try_to_unmap_subpage(struct folio *folio, struct vm_area_struct *vma,
 	struct mm_struct *mm = vma->vm_mm;
 	unsigned long address = pvmw->address, end = address + mm_page_size(mm);
 	struct mm_subpage *slot;
+	struct page *page;
 	pte_t pte = ptep_get(pvmw->pte), swapped;
 	swp_entry_t entry;
 	bool exclusive, ret = false;
@@ -224,6 +225,7 @@ bool try_to_unmap_subpage(struct folio *folio, struct vm_area_struct *vma,
 	slot = mm_subpage_get_from_phys(pte_phys_mm(mm, pte));
 	if (WARN_ON_ONCE(!slot))
 		return false;
+	page = mm_subpage_page(slot);
 	if (folio_test_hwpoison(folio) && (flags & TTU_HWPOISON)) {
 		flush_cache_range(vma, address, end);
 		pte = ptep_get_and_clear(mm, address, pvmw->pte);
@@ -234,7 +236,7 @@ bool try_to_unmap_subpage(struct folio *folio, struct vm_area_struct *vma,
 		update_hiwater_rss(mm);
 		dec_mm_counter(mm, MM_ANONPAGES);
 		set_pte_at(mm, address, pvmw->pte,
-			   swp_entry_to_pte(make_hwpoison_entry(&folio->page)));
+			   swp_entry_to_pte(make_hwpoison_entry(page)));
 		mm_subpage_remove_anon_rmap(slot, vma);
 		mm_subpage_put(slot); /* Removed PTE reference, after invalidation. */
 		ret = true;
@@ -322,8 +324,7 @@ bool try_to_migrate_subpage(struct folio *folio, struct vm_area_struct *vma,
 	bool ret = false;
 
 	/* Other migration drivers must prepare ownership before removing PTEs. */
-	if (!pte_present(pte) || folio_test_hwpoison(folio) ||
-	    folio_is_zone_device(folio))
+	if (!pte_present(pte) || folio_is_zone_device(folio))
 		return false;
 	slot = mm_subpage_get_from_phys(pte_phys_mm(mm, pte));
 	if (WARN_ON_ONCE(!slot))
@@ -333,6 +334,22 @@ bool try_to_migrate_subpage(struct folio *folio, struct vm_area_struct *vma,
 		goto out;
 	flush_cache_range(vma, address, end);
 	pte = ptep_get_and_clear(mm, address, pvmw->pte);
+	if (PageHWPoison(page)) {
+		/* Retained references keep their slot, but no CPU may keep its PTE. */
+		flush_tlb_range(vma, address, end);
+		if (pte_dirty(pte))
+			folio_mark_dirty(folio);
+		update_hiwater_rss(mm);
+		dec_mm_counter(mm, MM_ANONPAGES);
+		set_pte_at(mm, address, pvmw->pte,
+			   swp_entry_to_pte(make_hwpoison_entry(page)));
+		mm_subpage_remove_anon_rmap(slot, vma);
+		if (vma->vm_flags & VM_LOCKED)
+			mlock_drain_local();
+		mm_subpage_put(slot); /* Removed PTE reference, after invalidation. */
+		ret = true;
+		goto out;
+	}
 	rmap_defer_or_flush_tlb(vma, address, end, pte, flags);
 	if (pte_dirty(pte))
 		folio_mark_dirty(folio);
@@ -422,3 +439,9 @@ noinline bool rmap_walk_subpages(struct folio *folio,
 		put_anon_vma(maps[i].root);
 	return true;
 }
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST) && \
+	IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE) && \
+	IS_ENABLED(CONFIG_MEMORY_FAILURE)
+#include "user-subpage-rmap-test.c"
+#endif
