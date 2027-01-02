@@ -222,7 +222,8 @@ impl Queue {
         let seq_fw_va = cwork.gpu_va + cs_off as u64;
         let stamp_va = scratch.gpu_va + CL_USER_STAMP_OFF as u64;
         let qinfo_va = cached.gpu_va + CL_QINFO_OFF as u64;
-        let notifier_va = cached.gpu_va + (CL_NOTIFIER_OFF + 0x400) as u64;
+        let notifier_va = (if is_g15_abi { scratch.gpu_va } else { cached.gpu_va })
+            + (CL_NOTIFIER_OFF + 0x400) as u64;
         let fw_stamp_va = cached.gpu_va + CL_FW_STAMP_OFF as u64;
         let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
         let comp_idx = self.fw.classic_next_compute_index();

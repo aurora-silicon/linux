@@ -21,11 +21,15 @@ pub(crate) const CL_JOB_LIST_OFF: usize = 0x0100;
 
 pub(crate) const CL_RING_OFF: usize = 0x0200;
 
+/* G15 places compute notifiers in uncached WC scratch (matching asahi/g15 NOTIFIER_CACHED = 2);
+ * G16 keeps them in ASC-cached fw_cached at the same offset. */
 pub(crate) const CL_NOTIFIER_OFF: usize = 0x1000;
 
 pub(crate) const CL_QINFO_OFF: usize = 0x2000;
 
-const _: () = assert!(CL_QSTATE_OFF + 0x80 <= CL_PIPE_SCRATCH_BYTES);
+const _: () = assert!(CL_QSTATE_OFF + 0x80 <= CL_NOTIFIER_OFF);
+
+const _: () = assert!(CL_NOTIFIER_OFF + 0x600 <= CL_PIPE_SCRATCH_BYTES);
 
 const _: () = assert!(CL_RING_OFF + 256 * 8 <= CL_NOTIFIER_OFF);
 
@@ -2559,13 +2563,14 @@ impl Firmware {
             put_u32(s, CL_QSTATE_OFF + 0x50, 256); /* CAP */
             let c = core::slice::from_raw_parts_mut(fw_cached.cpu, CL_PIPE_CACHED_BYTES);
             put_u64(c, CL_JOB_LIST_OFF + 0x08, job_list_va);
+            let notifier_buf: &mut [u8] = if is_g15_abi { s } else { c };
             for eng in 0..3usize {
                 let off = CL_NOTIFIER_OFF + eng * 0x200;
                 crate::cmd::encode_classic_notifier(
-                    &mut c[off..off + 0x118], threshold_va + (eng as u64) * 8, 1,
+                    &mut notifier_buf[off..off + 0x118], threshold_va + (eng as u64) * 8, 1,
                 );
             }
-            put_u64(c, CL_NOTIFIER_OFF + 0x400, threshold_va);
+            put_u64(notifier_buf, CL_NOTIFIER_OFF + 0x400, threshold_va);
             crate::cmd::encode_classic_qinfo(
                 &mut c[CL_QINFO_OFF..CL_QINFO_OFF + 0x24c0], is_g15_abi, qstate_va, ring_va,
                 job_list_va, qinfo_va, sched_ctx_va,
