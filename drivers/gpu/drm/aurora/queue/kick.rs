@@ -1782,7 +1782,6 @@ impl Queue {
                         }
                         continue 'retry;
                     }
-                    if !self.fw.is_healthy() { return Err(EIO); }
                     if self.vm.is_faulted() { return Err(EIO); }
                     /*
                      * A restart after a system sleep advances only the sleep epoch. A submission

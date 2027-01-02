@@ -140,6 +140,10 @@ struct apple_rtkit_inherited_buffer {
  *                 Strings are borrowed until return.
  * @protocol_version: Optional exact protocol version required by the client.
  *                 Zero retains normal highest-supported-version negotiation.
+ * @crash_detected: Optional process-context notification on the first confirmed
+ *                 crash, before collecting the log. Stop client work here if
+ *                 it cannot wait for @crashed. Keep the RTKit instance and
+ *                 its buffers live for the subsequent log collection.
  */
 struct apple_rtkit_ops {
 	unsigned int flags;
@@ -154,6 +158,7 @@ struct apple_rtkit_ops {
 	bool (*syslog_is_debug)(void *cookie, const char *context, const char *message);
 	void (*syslog_rx)(void *cookie, const char *context, const char *message);
 	u16 protocol_version;
+	void (*crash_detected)(void *cookie);
 };
 
 struct apple_rtkit;

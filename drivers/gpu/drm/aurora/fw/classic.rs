@@ -2074,7 +2074,7 @@ impl Firmware {
                 KickGateStep::Refuse => return Err(EIO),
                 KickGateStep::Keep => return Ok(None),
                 KickGateStep::Wait => {
-                    if !self.healthy.load(Ordering::Acquire) { return Err(EIO); }
+                    if !self.is_healthy() { return Err(EIO); }
                     if shim::cond_resched_or_fatal() { return Err(EINTR); }
                     fsleep(Delta::from_millis(5));
                     continue;
@@ -2086,7 +2086,7 @@ impl Firmware {
                 KickGateStep::Refuse => return Err(EIO),
                 KickGateStep::Keep => return Ok(None),
                 KickGateStep::Wait => {
-                    if !self.healthy.load(Ordering::Acquire) { return Err(EIO); }
+                    if !self.is_healthy() { return Err(EIO); }
                     if waited_ms >= 12_000 { return Err(ETIMEDOUT); }
                     if shim::cond_resched_or_fatal() { return Err(EINTR); }
                     fsleep(Delta::from_millis(1));
@@ -2100,7 +2100,10 @@ impl Firmware {
             core::sync::atomic::fence(Ordering::SeqCst);
             if !self.classic_recovery_active.load(Ordering::Acquire)
                 && self.sleep_step(at_sleep) == KickGateStep::Enter {
-                return Ok(Some(KickGateGuard { fw: self }));
+                /* A failed recovery also drops recovery_active to release waiters. */
+                let guard = KickGateGuard { fw: self };
+                if !self.is_healthy() { return Err(self.stopped_error()); }
+                return Ok(Some(guard));
             }
             self.kick_in_flight.fetch_sub(1, Ordering::Release);
         }
