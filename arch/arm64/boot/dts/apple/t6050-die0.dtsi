@@ -457,6 +457,7 @@
 		resets = <&atc2_phy 0>;
 		phys = <&atc2_phy PHY_TYPE_USB2>, <&atc2_phy PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";
+		snps,usb3_lpm_capable;
 		apple,tunable-gbl-default = <0x64 0x2 0x0>, <0x10 0xfff80000 0x00680000>;
 		apple,tunable-gbl-host = <0x4 0x0001ef00 0x00002f00>, <0x1c 0x00000100 0x0>,
 			<0x2c 0x000a07ff 0x000800c8>, <0x100 0x02000100 0x02000100>,
@@ -555,6 +556,7 @@
 		resets = <&atc3_phy 0>;
 		phys = <&atc3_phy PHY_TYPE_USB2>, <&atc3_phy PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";
+		snps,usb3_lpm_capable;
 		apple,tunable-gbl-default = <0x64 0x2 0x0>, <0x10 0xfff80000 0x00680000>;
 		apple,tunable-gbl-host = <0x4 0x0001ef00 0x00002f00>, <0x1c 0x00000100 0x0>,
 			<0x2c 0x000a07ff 0x000800c8>, <0x100 0x02000100 0x02000100>,
