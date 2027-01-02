@@ -68,6 +68,7 @@ sound/core/.kunitconfig
 
 # Ours, for running one test by hand. The suite named here sets every option of it.
 IN_SUITE = {
+    'drivers/mmc/host/sdhci-pci-gli-tune.kunitconfig': 'core',
     'drivers/thermal/.kunitconfig.power_allocator': 'core',
     'kernel/dma/.kunitconfig': 'core',
 }
