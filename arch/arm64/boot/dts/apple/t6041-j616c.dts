@@ -57,4 +57,40 @@
 	firmware-name = "apple/mesacal-j616c.bin", "apple/msrk-j616c.bin";
 };
 
+/*
+ * Audited unused leaf domains left in CLKGATE by iBoot on J616c that can be
+ * safely lowered to PWRGATE at late_initcall_sync() when no consumer attaches.
+ */
+&ps_fpwm1 {
+	apple,boot-clkgate-lower;
+};
+
+&ps_fpwm2 {
+	apple,boot-clkgate-lower;
+};
+
+&ps_i2c5 {
+	apple,boot-clkgate-lower;
+};
+
+&ps_i2c7 {
+	apple,boot-clkgate-lower;
+};
+
+&ps_dpa0 {
+	apple,boot-clkgate-lower;
+};
+
+&ps_dpa4 {
+	apple,boot-clkgate-lower;
+};
+
+&ps_nub_spi0 {
+	apple,boot-clkgate-lower;
+};
+
+&ps_nub_ocla {
+	apple,boot-clkgate-lower;
+};
+
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"
