@@ -700,6 +700,7 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 				cb(dcp, NULL, cookie);
 			return;
 		}
+		iomfb_present_sent_h17p(dcp, request, NULL);
 		data = &dcp->present_h17p;
 #endif
 	}
