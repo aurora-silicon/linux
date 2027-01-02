@@ -6,6 +6,7 @@
  */
 #include <kunit/test.h>
 #include <linux/delay.h>
+#include <linux/irq.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
 #include <linux/sched/signal.h>
@@ -886,7 +887,7 @@ static void bcm4377_open_reset_lock_contention_test(struct kunit *test)
 	KUNIT_EXPECT_NE(test, done, 0UL);
 	KUNIT_EXPECT_EQ(test, ret, -EAGAIN);
 	KUNIT_EXPECT_TRUE(test, bcm4377->needs_reset);
-	KUNIT_EXPECT_FALSE(test, bcm4377->own_reset);
+	KUNIT_EXPECT_NULL(test, bcm4377->own_reset_task);
 }
 
 static void bcm4377_open_reset_removing_test(struct kunit *test)
@@ -905,7 +906,160 @@ static void bcm4377_open_reset_removing_test(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
 	KUNIT_EXPECT_TRUE(test, bcm4377->needs_reset);
-	KUNIT_EXPECT_FALSE(test, bcm4377->own_reset);
+	KUNIT_EXPECT_NULL(test, bcm4377->own_reset_task);
+}
+
+static irqreturn_t bcm4377_kunit_dummy_irq_handler(int irq, void *data)
+{
+	return IRQ_NONE;
+}
+
+struct bcm4377_kunit_irq {
+	int irq;
+	void *dev_id;
+};
+
+static void bcm4377_kunit_free_irq(void *data)
+{
+	struct bcm4377_kunit_irq *ki = data;
+
+	free_irq(ki->irq, ki->dev_id);
+}
+
+static void bcm4377_kunit_free_irq_desc(void *data)
+{
+	irq_free_desc((unsigned long)data);
+}
+
+static int bcm4377_test_alloc_dummy_irq(struct kunit *test, void *dev_id)
+{
+	struct bcm4377_kunit_irq *ki;
+	int irq = irq_alloc_desc(0);
+
+	KUNIT_ASSERT_GT(test, irq, 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bcm4377_kunit_free_irq_desc,
+						  (void *)(unsigned long)irq),
+			0);
+	irq_set_chip_and_handler(irq, &dummy_irq_chip, handle_simple_irq);
+
+	ki = kunit_kzalloc(test, sizeof(*ki), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ki);
+	ki->irq = irq;
+	ki->dev_id = dev_id;
+	KUNIT_ASSERT_EQ(test,
+			request_irq(irq, bcm4377_kunit_dummy_irq_handler, 0,
+				    "bcm4377-kunit", dev_id),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bcm4377_kunit_free_irq, ki),
+			0);
+	return irq;
+}
+
+/*
+ * If another thread marks own_reset_task while an external PCI reset is
+ * between reset_prepare() and reset_done(), reset_done() must still re-enable
+ * the IRQ and queue rebind instead of leaking disable_irq().
+ */
+static void bcm4377_reset_prepare_done_foreign_own_reset_leak_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct task_struct *foreign_task = (struct task_struct *)0x1UL;
+	struct irq_data *irqd;
+	int irq;
+
+	bcm4377_test_attach_pci(test, bcm4377);
+	bcm4377->dma_window_base = 1;
+	irq = bcm4377_test_alloc_dummy_irq(test, bcm4377);
+	ctx->pdev->irq = irq;
+	irqd = irq_get_irq_data(irq);
+	KUNIT_ASSERT_NOT_NULL(test, irqd);
+
+	bcm4377_reset_prepare(ctx->pdev);
+	KUNIT_EXPECT_TRUE(test, bcm4377->reset_irq_disabled);
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(irqd));
+
+	/* Concurrent driver thread enters bcm4377_reset_function(). */
+	WRITE_ONCE(bcm4377->own_reset_task, foreign_task);
+
+	bcm4377_reset_done(ctx->pdev);
+	KUNIT_EXPECT_FALSE(test, bcm4377->reset_irq_disabled);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irqd));
+	KUNIT_EXPECT_TRUE(test, test_bit(0, &bcm4377->reboot_reported));
+
+	WRITE_ONCE(bcm4377->own_reset_task, NULL);
+}
+
+/*
+ * If another thread has own_reset_task set when an external PCI reset enters
+ * reset_prepare() and clears it before reset_done(), reset_prepare() must
+ * still disable the IRQ so reset_done() never triggers an unbalanced
+ * enable_irq() warning.
+ */
+static void bcm4377_reset_prepare_done_foreign_own_reset_warn_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct task_struct *foreign_task = (struct task_struct *)0x1UL;
+	struct irq_data *irqd;
+	int irq;
+
+	bcm4377_test_attach_pci(test, bcm4377);
+	bcm4377->dma_window_base = 1;
+	irq = bcm4377_test_alloc_dummy_irq(test, bcm4377);
+	ctx->pdev->irq = irq;
+	irqd = irq_get_irq_data(irq);
+	KUNIT_ASSERT_NOT_NULL(test, irqd);
+
+	WRITE_ONCE(bcm4377->own_reset_task, foreign_task);
+	bcm4377_reset_prepare(ctx->pdev);
+	KUNIT_EXPECT_TRUE(test, bcm4377->reset_irq_disabled);
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(irqd));
+
+	/* Concurrent driver thread exits bcm4377_reset_function() with -EAGAIN. */
+	WRITE_ONCE(bcm4377->own_reset_task, NULL);
+
+	bcm4377_reset_done(ctx->pdev);
+	KUNIT_EXPECT_FALSE(test, bcm4377->reset_irq_disabled);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irqd));
+	KUNIT_EXPECT_TRUE(test, test_bit(0, &bcm4377->reboot_reported));
+
+	/* A reset_done() without a prior IRQ disable must not call enable_irq(). */
+	bcm4377_reset_done(ctx->pdev);
+	KUNIT_EXPECT_FALSE(test, bcm4377->reset_irq_disabled);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irqd));
+}
+
+/*
+ * When the current task itself owns the PCI function reset, reset_prepare()
+ * and reset_done() must skip IRQ toggling and rebind queueing.
+ */
+static void bcm4377_reset_prepare_done_own_task_skips_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct irq_data *irqd;
+	int irq;
+
+	bcm4377_test_attach_pci(test, bcm4377);
+	bcm4377->dma_window_base = 1;
+	irq = bcm4377_test_alloc_dummy_irq(test, bcm4377);
+	ctx->pdev->irq = irq;
+	irqd = irq_get_irq_data(irq);
+	KUNIT_ASSERT_NOT_NULL(test, irqd);
+
+	WRITE_ONCE(bcm4377->own_reset_task, current);
+	bcm4377_reset_prepare(ctx->pdev);
+	KUNIT_EXPECT_FALSE(test, bcm4377->reset_irq_disabled);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irqd));
+
+	bcm4377_reset_done(ctx->pdev);
+	KUNIT_EXPECT_FALSE(test, bcm4377->reset_irq_disabled);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irqd));
+	KUNIT_EXPECT_FALSE(test, test_bit(0, &bcm4377->reboot_reported));
+	WRITE_ONCE(bcm4377->own_reset_task, NULL);
 }
 
 static struct hci_dev *bcm4377_test_init_resume_recovery(struct kunit *test,
@@ -2339,6 +2493,9 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_power_lost_serializes_open_test),
 	KUNIT_CASE(bcm4377_open_reset_lock_contention_test),
 	KUNIT_CASE(bcm4377_open_reset_removing_test),
+	KUNIT_CASE(bcm4377_reset_prepare_done_foreign_own_reset_leak_test),
+	KUNIT_CASE(bcm4377_reset_prepare_done_foreign_own_reset_warn_test),
+	KUNIT_CASE(bcm4377_reset_prepare_done_own_task_skips_test),
 	KUNIT_CASE(bcm4377_resume_power_lost_unblocks_timeout_test),
 	KUNIT_CASE(bcm4377_resume_recovery_unblock_and_sleep_finish_test),
 	KUNIT_CASE(bcm4377_create_transfer_ring_resets_msgids_test),
