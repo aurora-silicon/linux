@@ -885,6 +885,43 @@ static bool apple_nvme_has_stale(struct apple_nvme *anv)
 	return iter.found;
 }
 
+static bool apple_nvme_req_has_dma(struct apple_nvme *anv, struct request *req)
+{
+	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
+
+	return apple_nvme_tcb_stale_held(anv, iod) ||
+	       blk_rq_nr_phys_segments(req) ||
+	       iod->cmd.common.dptr.prp1 || iod->tcb_aes;
+}
+
+static bool apple_nvme_mark_stale_dma(struct request *req, void *data)
+{
+	struct apple_nvme *anv = data;
+	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
+
+	if (blk_mq_request_started(req) && !blk_mq_request_completed(req) &&
+	    !apple_nvme_tcb_stale_held(anv, iod) &&
+	    apple_nvme_req_has_dma(anv, req)) {
+		iod->tcb_stale = true;
+		iod->tcb_stale_stops = atomic_read(&anv->stops);
+	}
+	return true;
+}
+
+static void apple_nvme_mark_tagsets_stale_dma(struct apple_nvme *anv)
+{
+	struct blk_mq_tag_set *sets[] = {
+		anv->ctrl.tagset, anv->ctrl.admin_tagset,
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(sets); i++) {
+		if (!sets[i])
+			continue;
+		blk_mq_tagset_busy_iter(sets[i], apple_nvme_mark_stale_dma, anv);
+	}
+}
+
 /*
  * The linear submission queue has a TCB and a queue entry per tag, so filling
  * them needs no lock. The command is issued by apple_nvme_ring_locked().
@@ -1944,7 +1981,9 @@ static int apple_nvme_init_request(struct blk_mq_tag_set *set,
  * The end of a disable: the last chance to complete requests, then the
  * cancel. A stop is counted only after the last poll, so that a TCB that
  * fails to invalidate in it is fenced by this stop: the controller has
- * already stopped. Without a stop, such a request stays in flight.
+ * already stopped. Without a stop, any remaining started DMA-bearing
+ * request is also marked stale at the current stop count so it stays
+ * pinned until ANS resets or the controller is quarantined.
  */
 static void apple_nvme_reap_and_cancel(struct apple_nvme *anv, bool stopped)
 {
@@ -1952,6 +1991,8 @@ static void apple_nvme_reap_and_cancel(struct apple_nvme *anv, bool stopped)
 	apple_nvme_handle_cq(&anv->adminq, true);
 	if (stopped)
 		apple_nvme_count_stop(anv);
+	else
+		apple_nvme_mark_tagsets_stale_dma(anv);
 	apple_nvme_cancel_tagsets(anv);
 }
 
@@ -1974,7 +2015,8 @@ static void apple_nvme_start_freeze(struct apple_nvme *anv)
 {
 	enum nvme_ctrl_state state = nvme_ctrl_state(&anv->ctrl);
 
-	if ((state == NVME_CTRL_LIVE || state == NVME_CTRL_RESETTING) &&
+	if ((state == NVME_CTRL_LIVE || state == NVME_CTRL_RESETTING ||
+	     (state == NVME_CTRL_DELETING && READ_ONCE(anv->removing))) &&
 	    !test_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags))
 		nvme_start_freeze(&anv->ctrl);
 }
@@ -2296,6 +2338,8 @@ static int apple_nvme_disable_legacy_locked(struct apple_nvme *anv,
 	if (apple_nvme_m5_retained(anv))
 		return -EIO;
 
+	WRITE_ONCE(anv->legacy_disabling, true);
+
 	if (apple_nvme_shn_crashed(anv))
 		dead = true;
 	if (!(csts & NVME_CSTS_RDY))
@@ -2368,6 +2412,7 @@ static int apple_nvme_disable_legacy_locked(struct apple_nvme *anv,
 	 */
 	if (shutdown && apple_nvme_has_stale(anv)) {
 		apple_nvme_quarantine(anv, -EIO);
+		WRITE_ONCE(anv->legacy_disabling, false);
 		return -EIO;
 	}
 
@@ -2380,6 +2425,7 @@ static int apple_nvme_disable_legacy_locked(struct apple_nvme *anv,
 		nvme_unquiesce_io_queues(&anv->ctrl);
 		nvme_unquiesce_admin_queue(&anv->ctrl);
 	}
+	WRITE_ONCE(anv->legacy_disabling, false);
 	return 0;
 }
 
@@ -2534,6 +2580,9 @@ static enum blk_eh_timer_return apple_nvme_timeout(struct request *req)
 	}
 
 	if (state != NVME_CTRL_LIVE) {
+		bool disabling = state == NVME_CTRL_RESETTING ||
+				 READ_ONCE(anv->legacy_disabling);
+
 		dev_warn(anv->dev,
 			 "I/O %d(aq:%d) timeout in state %d CC=0x%08x CSTS=0x%08x CQ=%u/%u status=0x%04x cid=%u\n",
 			 req->tag, q->is_adminq, state, cc, csts,
@@ -2542,46 +2591,46 @@ static enum blk_eh_timer_return apple_nvme_timeout(struct request *req)
 			 le16_to_cpu(READ_ONCE(cqe->status)),
 			 READ_ONCE(cqe->command_id));
 		/*
-		 * In RESETTING, recovery_work, suspend(), or reset_work already
-		 * owns stopping the controller and cancelling I/O requests.
-		 * Only an admin command (such as Delete SQ/CQ in remove_ioq())
-		 * can block the disable path itself from reaching stop_ctrl().
+		 * While RESETTING or inside apple_nvme_disable_legacy_locked(),
+		 * the owning disable path already stops the controller and
+		 * fences I/O requests under disable_lock. Only an admin command
+		 * (such as Delete SQ/CQ in apple_nvme_remove_ioq()) can block
+		 * that disable path itself from reaching apple_nvme_stop_ctrl().
 		 */
-		if (state == NVME_CTRL_RESETTING && !q->is_adminq)
+		if (disabling && !q->is_adminq)
 			return BLK_EH_RESET_TIMER;
 		if (blk_mq_request_started(req) &&
 		    !blk_mq_request_completed(req)) {
 			unsigned long flags;
 			bool need_stop = (cc & NVME_CC_ENABLE) ||
 					 (csts & NVME_CSTS_RDY) ||
-					 iod->tcb_stale;
-			bool has_dma = iod->tcb_stale ||
-				       blk_rq_nr_phys_segments(req) ||
-				       iod->cmd.common.dptr.prp1;
+					 apple_nvme_tcb_stale_held(anv, iod);
+			bool has_dma = apple_nvme_req_has_dma(anv, req);
 
 			/*
 			 * Never unmap or complete a timed-out request while
 			 * CC.EN/CSTS.RDY is still active or its TCB is stale.
 			 * Stop the controller first; if it refuses to stop,
-			 * retain any DMA-bearing request until ANS resets.
+			 * retain any DMA-bearing request until ANS resets and
+			 * avoid taking disable_lock while a legacy disable is
+			 * already in progress.
 			 */
 			if (need_stop) {
 				if (!apple_nvme_stop_ctrl(anv)) {
 					apple_nvme_count_stop(anv);
-				} else if (has_dma ||
-					   state != NVME_CTRL_RESETTING) {
+				} else if (has_dma || !disabling) {
 					if (!iod->tcb_stale) {
 						iod->tcb_stale = true;
 						iod->tcb_stale_stops =
 							atomic_read(&anv->stops);
 					}
-					if (state != NVME_CTRL_RESETTING)
+					if (!disabling)
 						apple_nvme_quarantine_legacy(anv);
 					return BLK_EH_RESET_TIMER;
 				}
 			}
 			if (apple_nvme_tcb_stale_held(anv, iod)) {
-				if (state != NVME_CTRL_RESETTING)
+				if (!disabling)
 					apple_nvme_quarantine_legacy(anv);
 				return BLK_EH_RESET_TIMER;
 			}
@@ -4209,6 +4258,7 @@ static void apple_nvme_shutdown(struct platform_device *pdev)
 	}
 	WRITE_ONCE(anv->final_shutdown_start, ktime_get());
 	apple_nvme_set_reset_ready(anv, false);
+	nvme_change_ctrl_state(&anv->ctrl, NVME_CTRL_DELETING);
 	flush_delayed_work(&anv->flush_dwork);
 	if (apple_nvme_disable(anv, true))
 		return;
