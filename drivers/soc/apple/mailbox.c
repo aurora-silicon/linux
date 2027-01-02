@@ -18,12 +18,14 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
+#include <linux/list.h>
 #include <linux/module.h>
 #include <linux/ktime.h>
 #include <linux/of.h>
@@ -261,15 +263,55 @@ struct apple_mbox_hw {
  */
 struct apple_mbox_priv {
 	struct apple_mbox mbox;
+	/* Serialized by apple_mbox_providers_lock for consumer phandle lookup. */
+	struct list_head node;
 	/* ASCWrap v8 only: the provider's PMGR2 PSD service block (read-only). */
 	void __iomem *psd_regs;
 	/* rx_lock: an unpowered-PSD receive skip was logged this activation. */
 	bool rx_psd_skip_logged;
 };
 
+static DEFINE_MUTEX(apple_mbox_providers_lock);
+static LIST_HEAD(apple_mbox_providers);
+
 static struct apple_mbox_priv *apple_mbox_to_priv(struct apple_mbox *mbox)
 {
 	return container_of(mbox, struct apple_mbox_priv, mbox);
+}
+
+static void apple_mbox_unregister_provider(void *data)
+{
+	struct apple_mbox_priv *priv = data;
+
+	guard(mutex)(&apple_mbox_providers_lock);
+	list_del_init(&priv->node);
+}
+
+static int apple_mbox_register_provider(struct apple_mbox_priv *priv)
+{
+	int ret;
+
+	INIT_LIST_HEAD(&priv->node);
+	ret = devm_add_action(priv->mbox.dev, apple_mbox_unregister_provider, priv);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&apple_mbox_providers_lock);
+	list_add_tail(&priv->node, &apple_mbox_providers);
+	return 0;
+}
+
+static struct apple_mbox_priv *
+apple_mbox_find_provider_locked(struct device *dev)
+{
+	struct apple_mbox_priv *priv;
+
+	lockdep_assert_held(&apple_mbox_providers_lock);
+	list_for_each_entry(priv, &apple_mbox_providers, node) {
+		if (priv->mbox.dev == dev)
+			return priv;
+	}
+	return NULL;
 }
 
 /* Both ASCWrap generations share the consumer lifecycle API below. */
@@ -737,6 +779,11 @@ int apple_mbox_recv_nowait(struct apple_mbox *mbox, struct apple_mbox_msg *msg)
 }
 EXPORT_SYMBOL_GPL(apple_mbox_recv_nowait);
 
+static bool apple_mbox_tx_stopped(const struct apple_mbox *mbox)
+{
+	return unlikely(READ_ONCE(mbox->removing) || !READ_ONCE(mbox->active));
+}
+
 int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 		    bool atomic)
 {
@@ -746,7 +793,7 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 	u32 mbox_ctrl;
 
 	spin_lock_irqsave(&mbox->tx_lock, flags);
-	if (unlikely(READ_ONCE(mbox->removing))) {
+	if (apple_mbox_tx_stopped(mbox)) {
 		spin_unlock_irqrestore(&mbox->tx_lock, flags);
 		return -ENODEV;
 	}
@@ -771,12 +818,12 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 		if (apple_mbox_is_g17(mbox) && !atomic && mbox->irq_send_empty < 0) {
 			/* The GPU has no send-empty IRQ. Do not busy wait with IRQs
 			 * off while dead firmware keeps its FIFO full. Recheck both
-			 * the removal fence and the one absolute deadline on retry.
+			 * the stop/removal fences and the absolute deadline on retry.
 			 */
 			spin_unlock_irqrestore(&mbox->tx_lock, flags);
 			usleep_range(1000, 2000);
 			spin_lock_irqsave(&mbox->tx_lock, flags);
-			if (unlikely(READ_ONCE(mbox->removing))) {
+			if (apple_mbox_tx_stopped(mbox)) {
 				spin_unlock_irqrestore(&mbox->tx_lock, flags);
 				return -ENODEV;
 			}
@@ -823,7 +870,7 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 		 * wait; the deadline above ends the loop. Other senders may be
 		 * waiting on the same interrupt: a sender that gives up leaves
 		 * it unmasked for them. The handler masks it when it fires,
-		 * and removal masks it otherwise.
+		 * and stop/removal masks it otherwise.
 		 */
 		/*
 		 * Wait uninterruptibly even on fatal signals: callers such as
@@ -836,7 +883,7 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 						msecs_to_jiffies(APPLE_MBOX_TX_RECHECK_MS)));
 
 		spin_lock_irqsave(&mbox->tx_lock, flags);
-		if (unlikely(READ_ONCE(mbox->removing))) {
+		if (apple_mbox_tx_stopped(mbox)) {
 			spin_unlock_irqrestore(&mbox->tx_lock, flags);
 			return -ENODEV;
 		}
@@ -1351,9 +1398,15 @@ int apple_mbox_start(struct apple_mbox *mbox)
 		spin_unlock_irqrestore(&mbox->rx_lock, flags);
 	}
 
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&mbox->tx_lock, flags);
+		WRITE_ONCE(mbox->active, true);
+		spin_unlock_irqrestore(&mbox->tx_lock, flags);
+	}
 	if (mbox->irq_recv_not_empty >= 0)
 		enable_irq(mbox->irq_recv_not_empty);
-	WRITE_ONCE(mbox->active, true);
 
 out_unlock:
 	mutex_unlock(&mbox->lifecycle_lock);
@@ -1361,12 +1414,35 @@ out_unlock:
 }
 EXPORT_SYMBOL(apple_mbox_start);
 
+static void apple_mbox_mask_tx_irq(struct apple_mbox *mbox, bool deactivate)
+{
+	unsigned long flags;
+
+	/*
+	 * Clear active (when stopping) and mask the TX-empty IRQ under the
+	 * same tx_lock section so no concurrent apple_mbox_send() can re-arm
+	 * irq_send_empty after stop or quiesce masks it.
+	 */
+	spin_lock_irqsave(&mbox->tx_lock, flags);
+	if (deactivate)
+		WRITE_ONCE(mbox->active, false);
+	if (mbox->irq_send_empty >= 0 && mbox->tx_irq_unmasked) {
+		disable_irq_nosync(mbox->irq_send_empty);
+		mbox->tx_irq_unmasked = false;
+	}
+	spin_unlock_irqrestore(&mbox->tx_lock, flags);
+	/* The handler takes tx_lock, so drain it after releasing the lock. */
+	if (mbox->irq_send_empty >= 0)
+		synchronize_irq(mbox->irq_send_empty);
+	complete_all(&mbox->tx_empty);
+}
+
 static void apple_mbox_stop_locked(struct apple_mbox *mbox)
 {
 	if (!mbox->active)
 		return;
 
-	WRITE_ONCE(mbox->active, false);
+	apple_mbox_mask_tx_irq(mbox, true);
 	if (mbox->irq_recv_not_empty >= 0)
 		disable_irq(mbox->irq_recv_not_empty);
 	if (mbox->rx_threaded) {
@@ -1518,19 +1594,17 @@ static void apple_mbox_quiesce(void *data)
 	}
 	apple_mbox_ascwrap_v6_stop_cpu_locked(mbox);
 
-	/* Serialize the removal fence with every MMIO send critical section. */
-	spin_lock_irqsave(&mbox->tx_lock, flags);
-	WRITE_ONCE(mbox->removing, true);
-	spin_unlock_irqrestore(&mbox->tx_lock, flags);
-
 	/*
-	 * Publish the inactive state under the lifecycle lock, then drop it
-	 * before disable_irq() waits for a callback. A callback is allowed to
-	 * finish a send or stop request without an rx_lock -> lifecycle_lock
-	 * inversion. The removal fence prevents any matching restart.
+	 * Publish the removal and inactive fences under tx_lock before
+	 * dropping lifecycle_lock so no MMIO send can observe a stale active
+	 * state and disable_irq() can wait for callbacks without an
+	 * rx_lock -> lifecycle_lock inversion.
 	 */
 	was_active = mbox->active;
+	spin_lock_irqsave(&mbox->tx_lock, flags);
+	WRITE_ONCE(mbox->removing, true);
 	WRITE_ONCE(mbox->active, false);
+	spin_unlock_irqrestore(&mbox->tx_lock, flags);
 	mutex_unlock(&mbox->lifecycle_lock);
 	if (was_active) {
 		if (mbox->irq_recv_not_empty >= 0)
@@ -1539,17 +1613,7 @@ static void apple_mbox_quiesce(void *data)
 		pm_runtime_put_autosuspend(mbox->dev);
 	}
 
-	/* Serialize once-only masking with the IRQ and send-error paths. */
-	spin_lock_irqsave(&mbox->tx_lock, flags);
-	if (mbox->tx_irq_unmasked) {
-		disable_irq_nosync(mbox->irq_send_empty);
-		mbox->tx_irq_unmasked = false;
-	}
-	spin_unlock_irqrestore(&mbox->tx_lock, flags);
-	/* The handler takes tx_lock, so drain it after releasing the lock. */
-	if (mbox->irq_send_empty >= 0)
-		synchronize_irq(mbox->irq_send_empty);
-	complete_all(&mbox->tx_empty);
+	apple_mbox_mask_tx_irq(mbox, false);
 	if (mbox->irq_recv_not_empty >= 0)
 		synchronize_irq(mbox->irq_recv_not_empty);
 
@@ -1576,6 +1640,27 @@ static void apple_mbox_quiesce(void *data)
 	pm_runtime_barrier(mbox->dev);
 }
 
+static struct apple_mbox *apple_mbox_get_from_pdev(struct device *dev,
+						   struct platform_device *pdev)
+{
+	struct apple_mbox_priv *priv;
+	struct device_link *link;
+
+	if (dev == &pdev->dev)
+		return ERR_PTR(-EINVAL);
+
+	guard(mutex)(&apple_mbox_providers_lock);
+	priv = apple_mbox_find_provider_locked(&pdev->dev);
+	if (!priv)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	link = device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
+	if (!link)
+		return ERR_PTR(-ENODEV);
+
+	return &priv->mbox;
+}
+
 struct apple_mbox *apple_mbox_get_prop(struct device *dev, const char *prop, int index)
 {
 	struct of_phandle_args args;
@@ -1594,18 +1679,7 @@ struct apple_mbox *apple_mbox_get_prop(struct device *dev, const char *prop, int
 	if (!pdev)
 		return ERR_PTR(-EPROBE_DEFER);
 
-	mbox = platform_get_drvdata(pdev);
-	if (!mbox) {
-		mbox = ERR_PTR(-EPROBE_DEFER);
-		goto out_put_pdev;
-	}
-
-	if (!device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
-		mbox = ERR_PTR(-ENODEV);
-		goto out_put_pdev;
-	}
-
-out_put_pdev:
+	mbox = apple_mbox_get_from_pdev(dev, pdev);
 	put_device(&pdev->dev);
 
 	return mbox;
@@ -1924,16 +1998,7 @@ static int apple_mbox_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, mbox);
 	device_enable_async_suspend(dev);
-	return 0;
-}
-
-static void apple_mbox_remove(struct platform_device *pdev)
-{
-	struct apple_mbox *mbox = platform_get_drvdata(pdev);
-
-	/* Block new phandle lookups before quiescing the provider. */
-	platform_set_drvdata(pdev, NULL);
-	apple_mbox_quiesce(mbox);
+	return apple_mbox_register_provider(priv);
 }
 
 static const struct apple_mbox_hw apple_mbox_t8015_hw = {
@@ -2242,14 +2307,20 @@ static const struct dev_pm_ops apple_mbox_pm_ops = {
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_mbox_suspend_noirq, apple_mbox_resume_noirq)
 };
 
+/*
+ * On-SoC Apple mailboxes are permanent infrastructure providers; keeping the
+ * driver non-removable (suppress_bind_attrs, no .remove, no module_exit)
+ * prevents runtime supplier unbind from racing concurrent consumer
+ * apple_mbox_get_from_pdev() lookups during DL_DEV_UNBINDING.
+ */
 static struct platform_driver apple_mbox_driver = {
 	.driver = {
 		.name = "apple-mailbox",
 		.of_match_table = apple_mbox_of_match,
 		.pm = pm_sleep_ptr(&apple_mbox_pm_ops),
+		.suppress_bind_attrs = true,
 	},
 	.probe = apple_mbox_probe,
-	.remove = apple_mbox_remove,
 };
 
 static int __init apple_mbox_driver_init(void)
@@ -2257,12 +2328,6 @@ static int __init apple_mbox_driver_init(void)
 	return platform_driver_register(&apple_mbox_driver);
 }
 fs_initcall(apple_mbox_driver_init);
-
-static void __exit apple_mbox_driver_exit(void)
-{
-	platform_driver_unregister(&apple_mbox_driver);
-}
-module_exit(apple_mbox_driver_exit);
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("Sven Peter <sven@svenpeter.dev>");
