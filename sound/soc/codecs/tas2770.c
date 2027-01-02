@@ -679,9 +679,8 @@ static const struct snd_soc_dai_ops tas2770_dai_ops = {
 		SNDRV_PCM_FMTBIT_S24_LE | SNDRV_PCM_FMTBIT_S32_LE)
 
 #define TAS2770_RATES (SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000 |\
-					   SNDRV_PCM_RATE_96000 |\
-					    SNDRV_PCM_RATE_192000\
-					  )
+		       SNDRV_PCM_RATE_88200 | SNDRV_PCM_RATE_96000 |\
+		       SNDRV_PCM_RATE_176400 | SNDRV_PCM_RATE_192000)
 
 static struct snd_soc_dai_driver tas2770_dai_driver[] = {
 	{
