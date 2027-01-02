@@ -39,7 +39,8 @@ pub(crate) struct Events {
     pub(crate) last_error: Option<ErrorEvent>,
     /// Channel errors seen.
     pub(crate) channel_errors: u32,
-    /// Last firing time per stage bit (TA, FS, compute), ns.
+    /// Firings per stage bit (TA, FS, compute), and the time of the last one, ns.
+    pub(crate) fired: [u32; 3],
     pub(crate) event_ns: [u64; 3],
     /// PB growth requests, oldest first; at most [`GROW_QUEUE`].
     pub(crate) grow: KVec<[u32; 14]>,
@@ -56,6 +57,7 @@ impl Events {
             faults: 0,
             last_error: None,
             channel_errors: 0,
+            fired: [0; 3],
             event_ns: [0; 3],
             grow: KVec::new(),
             grow_lost: 0,
@@ -94,6 +96,7 @@ impl Events {
             if kind == event::STAGE {
                 for b in 0..3 {
                     if flags & (1 << b) != 0 {
+                        self.fired[b] = self.fired[b].wrapping_add(1);
                         self.event_ns[b] = now;
                     }
                 }

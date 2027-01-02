@@ -7,10 +7,11 @@
 //! progress deadline), with up to four trailing 5 us polls after an EP 0x20 event; answer PB
 //! growth ([`Firmware::answer_growth`]); check hangs and recover ([`Firmware::check_hangs`],
 //! which calls [`Firmware::progress`]); publish ([`Firmware::publish`]). Then drop the lock
-//! and complete the retired jobs ([`super::job::complete_all`]). Wakeups: the EP 0x20 event
-//! kick, then an hrtimer re-poll every `g15_resnap_us` (100) while anything is published, or
-//! `g15_repoll_us` (15) while a ready prefix waits for record consumption, with a 1-jiffy
-//! delayed-work backup.
+//! and complete the retired jobs ([`super::job::complete_all`]). Wakeups ([`Check`]): the
+//! EP 0x20 event kick, which alone announces the end of a prefix that still executes;
+//! otherwise an hrtimer re-poll every `g15_resnap_us` (100) while anything is published, or
+//! `g15_repoll_us` (15) while a ready prefix waits for record consumption or an event overtook
+//! its stamp; always with a 1-jiffy delayed-work backup.
 
 use core::sync::atomic::Ordering;
 
@@ -73,6 +74,17 @@ fn pstate_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result 
     }
 }
 
+/// When the published prefixes are looked at again.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Check {
+    /// After `g15_repoll_us`: something is about to change without an event.
+    Soon,
+    /// After `g15_resnap_us`.
+    Interval,
+    /// At the firmware's next event; the 1-jiffy backup still runs.
+    Event,
+}
+
 impl Shared {
     /// One poll pass (the poll work item).
     pub(crate) fn run_poll(self: Arc<Self>) {
@@ -84,8 +96,9 @@ impl Shared {
                     firmware.engine.shared = Some(self.clone());
                 }
                 let evented = self.evented.swap(false, Ordering::AcqRel);
+                firmware.engine.reclaim_armed = false;
                 match firmware.poll(evented, &mut done) {
-                    Ok(true) => self.rearm(firmware.engine.chan_wait),
+                    Ok(true) => self.rearm(firmware.next_check(!evented)),
                     // Idle: nothing polls until new work arrives, so a PB reclaim that comes
                     // due with more idle time gets one more pass then. A job's arrival brings
                     // the poll work forward (the `resnap` timer's `poll_now`), which replaces
@@ -93,6 +106,7 @@ impl Shared {
                     Ok(false) => {
                         if let Some(ns) = firmware.reclaim_delay_ns() {
                             let ms = ns.div_ceil(1_000_000).min(u32::MAX as u64) as u32;
+                            firmware.engine.reclaim_armed = true;
                             self.mod_poll(msecs_to_jiffies(ms) + 1);
                         }
                     }
@@ -120,7 +134,7 @@ impl Shared {
                     self.fail_stop(error);
                 }
                 if !firmware.engine.flights.is_empty() || firmware.engine.slot_wait {
-                    self.rearm(firmware.engine.chan_wait);
+                    self.rearm(firmware.next_check(false));
                 }
             }
             accepted
@@ -153,23 +167,27 @@ impl Shared {
         };
     }
 
-    /// Re-checks a published command soon: hrtimer, with a one-jiffy backup; sooner while a
-    /// ready prefix waits for a channel record's consumption. The backup leaves a poll that is
-    /// already queued alone, so one a `kick` queued to run now is not pushed out a jiffy.
-    pub(crate) fn rearm(self: &Arc<Self>, chan_wait: bool) {
-        let mut us = params::resnap_us();
-        if chan_wait && module_parameters::g15_repoll_us.value() != 0 {
-            us = params::repoll_us();
-        }
+    /// Re-checks a published command as `check` says: hrtimer, or the firmware's event alone,
+    /// with a one-jiffy backup. The backup leaves a poll that is already queued alone, so one a
+    /// `kick` queued to run now is not pushed out a jiffy.
+    pub(crate) fn rearm(self: &Arc<Self>, check: Check) {
+        let us = match check {
+            Check::Soon if module_parameters::g15_repoll_us.value() != 0 => {
+                Some(params::repoll_us())
+            }
+            Check::Soon | Check::Interval => Some(params::resnap_us()),
+            Check::Event => None,
+        };
         {
             let mut handle = self.resnap_handle.lock();
             // Dropping the previous handle cancels a still pending expiry before the timer
             // is started again.
             drop(handle.take());
-            *handle = Some(self.clone().start(Delta::from_micros(us as i64)));
+            *handle = us.map(|us| self.clone().start(Delta::from_micros(us as i64)));
         }
         // Already queued if this fails. One queued to run now needs no backup, and a later one
-        // (the idle PB reclaim) is brought forward by the timer above.
+        // (the idle PB reclaim) is brought forward by the timer above: `next_check` never drops
+        // the timer then.
         let _ =
             workqueue::system_highpri().enqueue_delayed::<Arc<Self>, POLL_WORK>(self.clone(), 1);
     }
@@ -227,7 +245,13 @@ impl Firmware {
         }
         let mut lap = Lap::start();
         let start = lap.on().then(now_ns);
+        let waiting = core::mem::take(&mut self.engine.waiting) && !evented;
+        let before = self.engine.flights.len();
         self.retire(evented, done)?;
+        if waiting && self.engine.flights.len() < before {
+            // The backup found an end that no event announced.
+            self.engine.stats.unannounced += 1;
+        }
         lap.lap(&mut self.engine.prof.retire_ns);
         self.answer_growth()?;
         self.check_hangs(done)?;
@@ -252,9 +276,65 @@ impl Firmware {
             || self.engine.frozen)
     }
 
+    /// The newest stamps the firmware wrote for the TA, FS and compute stages.
+    fn stage_stamps(&self) -> Result<[u32; 3]> {
+        let (g, r) = (&self.graph.compute, &self.graph.render);
+        Ok([
+            Self::r32(&r.fw_stamp[0], 0)?,
+            Self::r32(&r.fw_stamp[1], 0)?,
+            Self::r32(&g.fw_stamp, 0)?,
+        ])
+    }
+
+    /// Whether a stage of the oldest prefix has not ended yet, by the firmware's stamps: its
+    /// end comes with an event, so nothing has to look for it.
+    fn executing(&self) -> bool {
+        let (Some(f), Ok([ta, fs, ct])) = (self.engine.oldest(), self.stage_stamps()) else {
+            return false;
+        };
+        let e = &self.engine;
+        (f.renders != 0
+            && (!stamp_reached(ta, f.ta_target, e.ta_target)
+                || !stamp_reached(fs, f.fs_target, e.fs_target)))
+            || (f.computes != 0 && !stamp_reached(ct, f.target, e.target))
+    }
+
+    /// When to look at the published prefixes again. `repolled`: after a pass that no event
+    /// started, which settles the early re-poll asked for before; a submit or the pass of another
+    /// event only puts it off.
+    pub(crate) fn next_check(&mut self, repolled: bool) -> Check {
+        // A stage that fired more often than its stamp stepped (by 0x100 per command): an event
+        // has overtaken its stamp.
+        let mut early = !repolled && self.engine.early;
+        let fired = self.events.fired;
+        let stamps = self.stage_stamps().unwrap_or(self.engine.stamps_seen);
+        for stage in 0..3 {
+            let ended = stamps[stage].wrapping_sub(self.engine.stamps_seen[stage]) / 0x100;
+            early |= fired[stage].wrapping_sub(self.engine.fired_seen[stage]) > ended;
+        }
+        self.engine.fired_seen = fired;
+        self.engine.stamps_seen = stamps;
+        self.engine.early = early;
+        let check = if self.engine.chan_wait || early {
+            Check::Soon
+        } else if !self.engine.slot_wait
+            && !self.engine.frozen
+            && !self.engine.reclaim_armed
+            && !self.recovery.needs_repoll()
+            && self.executing()
+        {
+            Check::Event
+        } else {
+            Check::Interval
+        };
+        self.engine.stats.checks[check as usize] += 1;
+        self.engine.waiting = check == Check::Event;
+        check
+    }
+
     /// Drains the rings and retires finished flights, with up to four trailing 5 us polls
-    /// after an event. A receipt fault is left in `Recovery::receipt_fault` for the hang
-    /// checks.
+    /// after an event, unless the oldest one still executes. A receipt fault is left in
+    /// `Recovery::receipt_fault` for the hang checks.
     pub(crate) fn retire(&mut self, evented: bool, done: &mut Completions) -> Result {
         // After an event, a few short trailing polls catch the final receipts.
         let mut tail = if evented { 4 } else { 0 };
@@ -271,7 +351,7 @@ impl Firmware {
                 self.retire_oldest(outcome, done);
                 ret = self.retired();
             }
-            if ret.is_err() || tail == 0 || self.engine.flights.is_empty() {
+            if ret.is_err() || tail == 0 || self.engine.flights.is_empty() || self.executing() {
                 break;
             }
             tail -= 1;
@@ -813,6 +893,15 @@ impl Firmware {
             f,
             "share: flights {} capped {} hz_budget {} hold_vm {}",
             s.share_flights, s.share_capped, s.hz_stop[4], s.hold[3]
+        )?;
+        // Re-checks of the published prefixes by kind, and ends no event announced.
+        writeln!(
+            f,
+            "checks: soon {} interval {} event {} unannounced {}",
+            s.checks[Check::Soon as usize],
+            s.checks[Check::Interval as usize],
+            s.checks[Check::Event as usize],
+            s.unannounced
         )
     }
 }

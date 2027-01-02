@@ -315,6 +315,10 @@ pub(crate) struct Stats {
     /// cut short.
     pub(crate) share_flights: u64,
     pub(crate) share_capped: u64,
+    /// Re-checks by kind ([`super::poll::Check`]), and prefixes whose end the backup found
+    /// while only the event was waited for.
+    pub(crate) checks: [u64; 3],
+    pub(crate) unannounced: u64,
 }
 
 /// Host-side phase timers of publication and polling, on with `debug_flags` bit 49
@@ -450,6 +454,15 @@ pub(crate) struct Engine {
     pub(crate) slot_wait: bool,
     /// Busy/idle edge tracking reported to the PMP CPU memory-floor governor.
     pub(crate) pmp_floor: super::power::PmpFloorBusy,
+    /// The stage firings and stamps (TA, FS, compute) at the last re-check decision, and whether
+    /// a firing was ahead of its stamp and no re-poll has looked since.
+    pub(crate) fired_seen: [u32; 3],
+    pub(crate) stamps_seen: [u32; 3],
+    pub(crate) early: bool,
+    /// The last re-check decision was to wait for the event.
+    pub(crate) waiting: bool,
+    /// The poll work is queued for the idle PB reclaim, too late to serve as the backup.
+    pub(crate) reclaim_armed: bool,
     /// Progress tracking of the oldest prefix.
     pub(crate) progress_flight: u64,
     pub(crate) progress: [Option<u32>; 3],
@@ -497,6 +510,11 @@ impl Engine {
             chan_wait: false,
             slot_wait: false,
             pmp_floor: super::power::PmpFloorBusy::new(),
+            fired_seen: [0; 3],
+            stamps_seen: [0; 3],
+            early: false,
+            waiting: false,
+            reclaim_armed: false,
             progress_flight: 0,
             progress: [None; 3],
             stats: Stats::default(),
