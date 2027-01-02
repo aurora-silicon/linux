@@ -24,6 +24,7 @@
 
 /* For supporting multiple interfaces */
 #define BRCMF_MAX_IFS	16
+#define BRCMF_BSSIDX_INVALID	-1
 
 /* Small, medium and maximum buffer size for dcmd
  */
