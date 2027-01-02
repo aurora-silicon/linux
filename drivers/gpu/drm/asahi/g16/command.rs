@@ -192,6 +192,8 @@ pub(crate) struct RenderCommand {
     /// Explicit hardware attachments in effect for each render engine.
     pub(crate) vertex_attachments: KVec<uapi::drm_asahi_attachment>,
     pub(crate) fragment_attachments: KVec<uapi::drm_asahi_attachment>,
+    /// The pass slot storage its geometry needs.
+    pub(crate) storage: hw::client::PassStorage,
 }
 
 impl RenderCommand {
@@ -574,13 +576,23 @@ fn check_render_helpers(cmd: &uapi::drm_asahi_cmd_render) -> Result {
 
 /// Reject geometry which cannot fit any retained pass before a submission is accepted.
 /// The encoder owns the sizing formula; admission and publication use the same calculation.
+/// Returns the pass storage it needs.
 fn check_geometry(
     cmd: &uapi::drm_asahi_cmd_render,
     num_clusters: u32,
     gpu_generation: u32,
-) -> Result {
-    super::encode::Geometry::new_for(cmd, 0, num_clusters, gpu_generation)
-        .validate_capacity(hw::client::TPC_SIZE, hw::client::TILEMAP_SIZE)
+) -> Result<hw::client::PassStorage> {
+    use hw::client::PassStorage::{Full, Slot};
+
+    let geometry = super::encode::Geometry::new_for(cmd, 0, num_clusters, gpu_generation);
+    if geometry
+        .validate_capacity(Slot.tpc_size(), Slot.tilemap_size())
+        .is_ok()
+    {
+        return Ok(Slot);
+    }
+    geometry.validate_capacity(Full.tpc_size(), Full.tilemap_size())?;
+    Ok(Full)
 }
 
 fn render_allowed_flags(cfg: &hw::Config) -> u32 {
@@ -637,6 +649,7 @@ fn validate_render_entry(
     uapi::drm_asahi_cmd_render,
     Option<uapi::drm_asahi_render_stage_prefixes>,
     [super::rt::RayQueryStage; 2],
+    hw::client::PassStorage,
 )> {
     let (packet, prefixes) = render_payload(entry.payload)?;
     let cmd = &packet;
@@ -667,7 +680,7 @@ fn validate_render_entry(
     {
         return Err(EINVAL);
     }
-    check_geometry(cmd, cfg.num_clusters, cfg.gpu_generation)?;
+    let storage = check_geometry(cmd, cfg.num_clusters, cfg.gpu_generation)?;
     // Timestamp copies are reserved for another runtime. No copy
     // feature is advertised, and zero handles do not waive MBZ offsets.
     if cmd
@@ -689,7 +702,7 @@ fn validate_render_entry(
     {
         return Err(EINVAL);
     }
-    Ok((packet, prefixes, ray_query))
+    Ok((packet, prefixes, ray_query, storage))
 }
 
 fn validate_compute_entry(
@@ -1562,7 +1575,8 @@ pub(crate) fn parse_stream(bytes: &[u8], cfg: &hw::Config) -> Result<ParsedStrea
         let next_idx = commands.len();
         match entry.kind {
             CMD_RENDER => {
-                let (packet, prefixes, ray_query) = validate_render_entry(&entry, counts, cfg)?;
+                let (packet, prefixes, ray_query, storage) =
+                    validate_render_entry(&entry, counts, cfg)?;
                 counts[RENDER] += 1;
                 if counts[RENDER] + counts[COMPUTE] > MAX_COMMANDS {
                     return Err(EINVAL);
@@ -1600,6 +1614,7 @@ pub(crate) fn parse_stream(bytes: &[u8], cfg: &hw::Config) -> Result<ParsedStrea
                         timestamp_outputs: crate::timestamp::Destinations::empty(),
                         vertex_attachments,
                         fragment_attachments,
+                        storage,
                     },
                     GFP_KERNEL,
                 )?))?;
@@ -1834,5 +1849,76 @@ impl Prepared {
             commands,
             orders,
         })
+    }
+}
+
+#[cfg(CONFIG_KUNIT)]
+#[kernel::macros::kunit_tests(asahi_g16_pass_storage)]
+mod pass_storage_tests {
+    use super::{hw::client, hw::client::PassStorage, hw::sizes, *};
+
+    fn storage(size: [u16; 2], layers: u16, utile: u8, clusters: u32) -> Result<PassStorage> {
+        // SAFETY: The command is plain integers, for which all zeroes are valid.
+        let mut cmd: uapi::drm_asahi_cmd_render = unsafe { core::mem::zeroed() };
+        [cmd.width_px, cmd.height_px] = size;
+        cmd.layers = layers;
+        cmd.samples = 1;
+        cmd.utile_width_px = utile;
+        cmd.utile_height_px = utile;
+        check_geometry(&cmd, clusters, 16)
+    }
+
+    #[test]
+    fn only_large_geometry_needs_full_storage() {
+        use PassStorage::{Full, Slot};
+        for clusters in [1, 2, 4] {
+            for utile in [16, 32] {
+                assert_eq!(storage([1, 1], 1, utile, clusters), Ok(Slot));
+                assert_eq!(storage([3840, 2160], 1, utile, clusters), Ok(Slot));
+                assert_eq!(storage([5120, 2880], 1, utile, clusters), Ok(Slot));
+            }
+        }
+        // 2 MiB of TPC and 1.25 MiB of tilemap: the tilemap alone does not fit a slot.
+        assert_eq!(storage([4096, 4096], 4, 16, 1), Ok(Full));
+        // 2.625 MiB of TPC and 420 KiB of tilemap: the TPC alone does not.
+        assert_eq!(storage([6016, 3384], 1, 16, 4), Ok(Full));
+        // The admission limit stays the full size: 16 MiB of TPC, then twice that.
+        assert_eq!(storage([16384, 16384], 1, 16, 2), Ok(Full));
+        assert_eq!(storage([16384, 16384], 1, 16, 4), Err(E2BIG));
+    }
+
+    /// The client ranges of pass slot `i`'s objects in `storage`: lowest metadata object to the
+    /// end of the highest, TPC, tilemap.
+    fn ranges(storage: PassStorage, i: u64) -> [Range<u64>; 3] {
+        let meta = storage.meta_off(i);
+        [
+            client::PRE0_PAGE + meta..client::CT_META + client::CT_META_MAX_SIZE + meta,
+            storage.tpc(i)..storage.tpc(i) + storage.tpc_size(),
+            storage.tilemap(i)..storage.tilemap(i) + storage.tilemap_size(),
+        ]
+    }
+
+    #[test]
+    fn slot_and_full_storage_map_side_by_side() {
+        let mut end = client::FS_WORK_PAGE;
+        for i in 0..sizes::RENDER_SLOTS as u64 {
+            let interval = client::pass_base(i)..client::pass_base(i + 1);
+            assert_eq!(interval.start, end);
+            end = interval.end;
+            let [a, b, c] = ranges(PassStorage::Slot, i);
+            let [d, e, f] = if i < sizes::BASE_RENDER_SLOTS as u64 {
+                ranges(PassStorage::Full, i)
+            } else {
+                [const { 0..0 }; 3]
+            };
+            let all = [a, b, c, d, e, f];
+            for (n, a) in all.iter().enumerate() {
+                assert!(a.is_empty() || (interval.start <= a.start && a.end <= interval.end));
+                for b in &all[n + 1..] {
+                    assert!(a.end <= b.start || b.end <= a.start || b.is_empty());
+                }
+            }
+        }
+        assert!(end <= client::DYNAMIC.start);
     }
 }
