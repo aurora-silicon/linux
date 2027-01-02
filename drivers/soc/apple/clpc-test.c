@@ -3563,6 +3563,34 @@ static void apple_clpc_thermal_demand_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX),
 			FREQ_QOS_MAX_DEFAULT_VALUE);
 
+	/* The last CPU of a limited cluster goes off: cpufreq keeps the policy and its requests. */
+	apple_clpc_test_thermal_demand(clpc);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX), 1308000);
+	cpumask_clear(pol->cpus);
+	cpumask_clear(clpc->clusters[0].cpus);
+	clpc->power_next = jiffies;
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX), 1308000);
+
+	/* A CPU may be back before cpufreq uses the policy again. */
+	cpumask_set_cpu(0, clpc->clusters[0].cpus);
+	KUNIT_EXPECT_EQ(test, apple_clpc_cpu_online(0, &clpc->cpuhp_node), 0);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX), 1308000);
+	KUNIT_EXPECT_EQ(test, atomic_read(&clpc->policy_recreated), 1);
+	cpumask_set_cpu(0, pol->cpus);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX), 1308000);
+
+	/* If the hold ends while the cluster is off, the limit goes as well. */
+	cpumask_clear(pol->cpus);
+	cpumask_clear(clpc->clusters[0].cpus);
+	apple_clpc_test_thermal_expire(clpc);
+	apple_clpc_profile_limit(clpc);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&pol->constraints, FREQ_QOS_MAX),
+			FREQ_QOS_MAX_DEFAULT_VALUE);
+
 	if (clpc->thermal_nb_added)
 		KUNIT_EXPECT_EQ(test, apple_smc_unregister_thermal_notifier(&clpc->thermal_nb), 0);
 	WRITE_ONCE(clpc->stopped, true);

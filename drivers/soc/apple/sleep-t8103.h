@@ -411,6 +411,10 @@ static const u32 t8103_commit_off[] = {
  * back as the commit found them, pmp first.
  */
 #define T8103_COMMIT_OFF_GFX		0
+#define T8103_COMMIT_OFF_ATC1_PCIE	5
+#define T8103_COMMIT_OFF_ATC1_COMMON	6
+#define T8103_COMMIT_OFF_ATC0_PCIE	7
+#define T8103_COMMIT_OFF_ATC0_COMMON	8
 #define T8103_COMMIT_OFF_PMP		10
 #define T8103_COMMIT_OFF_RMX		9
 
@@ -1528,6 +1532,35 @@ static void t8103_restore_apcie_gpio(struct apple_sleep *s, struct t8103_sleep *
 	}
 }
 
+static int t8103_ps_restore(void __iomem *reg, u32 saved)
+{
+	KUNIT_STATIC_STUB_REDIRECT(t8103_ps_restore, reg, saved);
+	return sleep_ps_restore(reg, saved);
+}
+
+static void t8103_restore_atc(struct apple_sleep *s, struct t8103_sleep *t)
+{
+	unsigned int i;
+
+	/*
+	 * Restore lowered ATC common/PCIe domains parents-first (atc0_common
+	 * before atc0_pcie, atc1_common before atc1_pcie) before
+	 * t8103_restore_aon() raises their child ps_atc0_usb / ps_atc1_usb
+	 * domains.
+	 */
+	for (i = T8103_COMMIT_OFF_ATC0_COMMON + 1;
+	     i > T8103_COMMIT_OFF_ATC1_PCIE; i--) {
+		unsigned int idx = i - 1;
+
+		if ((t->commit_lowered & BIT(idx)) &&
+		    FIELD_GET(PS_TARGET, t->commit_saved[idx]))
+			t8103_ps_restore(s->ps + t8103_commit_off[idx],
+					 t->commit_saved[idx]);
+	}
+	t->commit_lowered &= ~GENMASK(T8103_COMMIT_OFF_ATC0_COMMON,
+				      T8103_COMMIT_OFF_ATC1_PCIE);
+}
+
 static void t8103_restore_aon(struct apple_sleep *s, struct t8103_sleep *t)
 {
 	unsigned int i;
@@ -1542,9 +1575,16 @@ static void t8103_restore_aon(struct apple_sleep *s, struct t8103_sleep *t)
 		unsigned int idx = i - 1;
 
 		if (t->aon_lowered & BIT(idx))
-			sleep_ps_restore(s->ps_aon + t8103_aon_commit_off[idx], t->aon_saved[idx]);
+			t8103_ps_restore(s->ps_aon + t8103_aon_commit_off[idx],
+					 t->aon_saved[idx]);
 	}
 	t->aon_lowered = 0;
+}
+
+static void t8103_restore_atc_aon(struct apple_sleep *s, struct t8103_sleep *t)
+{
+	t8103_restore_atc(s, t);
+	t8103_restore_aon(s, t);
 }
 
 static void t8103_pre_smc_down(struct apple_sleep *s);
@@ -2508,9 +2548,9 @@ static void t8103_sleep_wake(struct apple_sleep *s)
 				gc->wake_err = gfx_ret;
 		}
 	}
-	t->commit_lowered = 0;
 	t8103_restore_ans_fabric(s, t);
-	t8103_restore_aon(s, t);
+	t8103_restore_atc_aon(s, t);
+	t->commit_lowered = 0;
 	/*
 	 * The sleep reset every AP pin with the gpio domain, and the pin controller's driver
 	 * puts back only the ones it configured: all of them back now, before any device

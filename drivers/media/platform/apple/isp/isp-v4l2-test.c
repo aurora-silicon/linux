@@ -24,6 +24,7 @@ static struct apple_isp *isp_test_alloc(struct kunit *test)
 	mutex_init(&isp->video_lock);
 	spin_lock_init(&isp->buf_lock);
 	INIT_LIST_HEAD(&isp->bufs_returned);
+	INIT_LIST_HEAD(&isp->bufs_held);
 	isp_get_current_format(isp)->total_size = ISP_TEST_FRAME_SIZE;
 
 	return isp;
@@ -659,6 +660,57 @@ static void isp_test_t8103_meta_exposure(struct kunit *test)
 	v4l2_ctrl_handler_free(&isp->ctrl_handler);
 }
 
+static void isp_test_t6031_meta_exposure(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {
+		.gen = ISP_GEN_T6031,
+		.fw_abi = ISP_FW_ABI_LEGACY,
+		.meta_size = ISP_META_SIZE_T6031,
+		.meta_exposure = true,
+	};
+	const u32 tail = ISP_META_SIZE_T6031 - ISP_META_EXPOSURE_SIZE;
+	struct apple_isp *isp = isp_test_alloc(test);
+	struct isp_surf meta = { .size = ISP_META_SIZE_T6031 };
+	u8 *virt = kunit_kzalloc(test, ISP_META_SIZE_T6031, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, virt);
+	meta.virt = virt;
+	isp->hw = &hw;
+	v4l2_ctrl_handler_init(&isp->ctrl_handler, 3);
+	isp_init_exposure_ctrls(isp);
+	KUNIT_ASSERT_EQ(test, isp->ctrl_handler.error, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->gain);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->exposure);
+
+	/* T6031 27.2 section 3 in 0x4a40 metadata: 50 Hz snapped 20 ms + gain */
+	put_unaligned_le32(0x1740, virt + 0x1c);
+	put_unaligned_le32(19982, virt + 0x1740);
+	put_unaligned_le16(1536, virt + 0x1746);
+	isp_meta_read_exposure(isp, &meta);
+	KUNIT_EXPECT_EQ(test, isp->frame_exposure_us, 19982U);
+	KUNIT_EXPECT_EQ(test, isp->frame_gain, 1536U);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(isp->exposure), 200);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(isp->gain), 1536);
+
+	/* Last valid 8-byte record inside ISP_META_SIZE_T6031 succeeds. */
+	put_unaligned_le32(tail, virt + 0x1c);
+	put_unaligned_le32(9991, virt + tail);
+	put_unaligned_le16(512, virt + tail + ISP_META_EXPOSURE_GAIN);
+	isp_meta_read_exposure(isp, &meta);
+	KUNIT_EXPECT_EQ(test, isp->frame_exposure_us, 9991U);
+	KUNIT_EXPECT_EQ(test, isp->frame_gain, 512U);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(isp->exposure), 100);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(isp->gain), 512);
+
+	/* One byte past the 0x4a40 tail is rejected without overwriting. */
+	put_unaligned_le32(tail + 1, virt + 0x1c);
+	isp_meta_read_exposure(isp, &meta);
+	KUNIT_EXPECT_EQ(test, isp->frame_exposure_us, 9991U);
+	KUNIT_EXPECT_EQ(test, isp->frame_gain, 512U);
+
+	v4l2_ctrl_handler_free(&isp->ctrl_handler);
+}
+
 /* Returned suspended buffers remain queued, but no longer outstanding. */
 static void isp_test_suspended_return(struct kunit *test)
 {
@@ -1232,6 +1284,59 @@ static void isp_test_revoke_during_start(struct kunit *test)
 	WRITE_ONCE(isp->ipc_error, -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, isp_stream_set_running(isp), -ETIMEDOUT);
 	KUNIT_EXPECT_FALSE(test, test_bit(ISP_STATE_STREAMING, &isp->state));
+}
+
+/* A frame that comes back while the stream starts belongs to that start. */
+static void isp_test_return_during_start(struct kunit *test)
+{
+	for (unsigned int fail = 0; fail < 2; fail++) {
+		struct apple_isp *isp = isp_test_alloc(test);
+		struct isp_surf surface = { .iova = 0x1000 };
+		struct isp_channel chan = {
+			.req.arg2 = ISP_IPC_BUFEXC_FLAG_RENDER,
+		};
+		struct isp_buflist *bl;
+		struct isp_buffer *buf;
+
+		isp_get_current_format(isp)->pixelformat = V4L2_PIX_FMT_NV12;
+		isp->hw = &isp_test_t6040;
+		isp->fw_iova_mask = U64_MAX;
+		isp_test_init_mock_vbq(isp, &isp->vbq);
+		isp->active_vbq = &isp->vbq;
+		isp->capture_indicator_asserted = true;
+		buf = isp_test_init_active_buf(test, isp, &isp->vbq);
+		list_add_tail(&buf->link, &isp->bufs_submitted);
+
+		surface.size = sizeof(*bl) + sizeof(bl->buffers[0]);
+		bl = kunit_kzalloc(test, surface.size, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, bl);
+		bl->num_buffers = 1;
+		bl->buffers[0].iovas[0] = buf->surfs[0].iova;
+		bl->buffers[0].pool_type = CISP_POOL_TYPE_RENDERED;
+		surface.virt = bl;
+		isp->bt_surf = &surface;
+		chan.req.arg0 = surface.iova;
+		chan.req.arg1 = surface.size;
+
+		KUNIT_ASSERT_EQ(test, ipc_bt_handle(isp, &chan), 0);
+		ipc_bt_complete(isp);
+		KUNIT_EXPECT_EQ(test, buf->vb.vb2_buf.state, VB2_BUF_STATE_ACTIVE);
+		KUNIT_EXPECT_TRUE(test, list_empty(&isp->vbq.done_list));
+
+		if (fail) {
+			WRITE_ONCE(isp->privacy_revoked, true);
+			KUNIT_EXPECT_EQ(test, isp_stream_set_running(isp), -EIO);
+			isp_vb2_release_buffers(isp, VB2_BUF_STATE_QUEUED);
+			KUNIT_EXPECT_EQ(test, buf->vb.vb2_buf.state, VB2_BUF_STATE_QUEUED);
+			KUNIT_EXPECT_TRUE(test, list_empty(&isp->vbq.done_list));
+		} else {
+			KUNIT_EXPECT_EQ(test, isp_stream_set_running(isp), 0);
+			KUNIT_EXPECT_EQ(test, buf->vb.vb2_buf.state, VB2_BUF_STATE_DONE);
+			KUNIT_EXPECT_TRUE(test, list_is_singular(&isp->vbq.done_list));
+		}
+		KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_held));
+		KUNIT_EXPECT_EQ(test, atomic_read(&isp->vbq.owned_by_drv_count), 0);
+	}
 }
 
 /* Without a reserve too, a revoked stream sends no buffer and keeps it for STREAMOFF. */
@@ -1996,6 +2101,7 @@ static void isp_test_wb_and_3a_lock_v4l2(struct kunit *test)
 
 static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_revoke_during_start),
+	KUNIT_CASE(isp_test_return_during_start),
 	KUNIT_CASE(isp_test_buf_queue_revoked),
 	KUNIT_CASE(isp_test_nv12_starvation),
 	KUNIT_CASE(isp_test_stop_streaming_releases_returned_buffers),
@@ -2008,6 +2114,7 @@ static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_card_name),
 	KUNIT_CASE(isp_test_meta_exposure),
 	KUNIT_CASE(isp_test_t8103_meta_exposure),
+	KUNIT_CASE(isp_test_t6031_meta_exposure),
 	KUNIT_CASE(isp_test_exposure_control_gate),
 	KUNIT_CASE(isp_test_live_ctrls_dispatch_and_grab),
 	KUNIT_CASE(isp_test_wb_and_3a_lock_v4l2),

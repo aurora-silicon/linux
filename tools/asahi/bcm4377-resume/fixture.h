@@ -76,12 +76,18 @@ struct pci_dev {
 	struct device dev;
 	void *data;
 };
+
+struct task_struct { int dummy; };
+static struct task_struct fake_current;
+#define current (&fake_current)
 struct bcm4377_hw { unsigned int id; int (*send_calibration)(struct bcm4377_data*); int (*send_ptb)(struct bcm4377_data*,const struct firmware*); };
 struct bcm4377_data {
  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
 	bool wake_armed, quiesced, hci_quiesced, unquiesce_pending, dark_held, needs_reset, cal_needed, cal_loaded;
 	bool running, rpm_enabled, rpm_suspended, hci_rpm_held;
-	bool irq_blocked, own_reset, rom_ready, windows_reset, reset_with_pci_lock, power_lost_booting, removing;
+	struct task_struct *own_reset_task;
+	bool irq_blocked, reset_irq_disabled, rom_ready, windows_reset;
+	bool reset_with_pci_lock, power_lost_booting, removing;
 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
 	struct delayed_work setup_retry_work;
 	bdaddr_t bdaddr;
@@ -329,7 +335,7 @@ static int pcibios_err_to_errno(int err) { return -EIO; }
 static void bcm4377_disable_aspm(struct bcm4377_data *b) {}
 static int pci_reset_function_locked(struct pci_dev *p)
 {
-	assert(p == active->pdev && active->own_reset && active->irq_blocked);
+	assert(p == active->pdev && active->own_reset_task == current && active->irq_blocked);
 	assert(irq_disable_count == irq_enable_count + 1);
 	flr_count++;
 	if (flr_error)

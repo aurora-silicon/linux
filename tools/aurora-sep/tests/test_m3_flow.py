@@ -822,6 +822,43 @@ class M3FlowTest(M3FlowBase):
         self.assertIn(conf, self.update_conf.read_text())
         self.assertFalse(self.kept_copy().exists())
 
+    def test_neo_uninstalled_twice_keeps_its_own_m1n1(self):
+        conf = self.neo()
+        self.install()
+        for run in (1, 2):
+            with self.subTest(run=run):
+                self.uninstall()
+                self.assertEqual(self.update_conf.read_text(), conf)
+                self.assertTrue(self.boot.read_bytes().startswith(b"M1N1:neo-own\n"))
+
+    def test_uninstall_without_an_install_keeps_the_owners_settings(self):
+        conf = self.neo()
+        self.uninstall()
+        self.assertEqual(self.update_conf.read_text(), conf)
+        self.assertTrue(self.boot.read_bytes().startswith(b"M1N1:neo-own\n"))
+
+    def test_uninstall_without_a_record_takes_out_only_its_own_block(self):
+        conf = self.neo()
+        self.install()
+        self.assertNotEqual(self.update_conf.read_text(), conf)
+        (self.state / "update-m1n1.default.saved").unlink()
+        self.uninstall()
+        self.assertEqual(self.update_conf.read_text(), conf)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read every directory")
+    def test_uninstall_stops_when_it_cannot_read_its_records(self):
+        self.neo()
+        self.install()
+        before = (self.update_conf.read_text(), self.boot.read_bytes())
+        self.state.chmod(0)
+        try:
+            proc = self.run_sh("uninstall_all", check=False)
+        finally:
+            self.state.chmod(0o755)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Nothing was", proc.stderr)
+        self.assertEqual((self.update_conf.read_text(), self.boot.read_bytes()), before)
+
     def test_neo_on_the_one_m1n1_with_the_switch(self):
         conf = self.neo()
         proc = self.install(env="NEO_AURORA_M1N1=1")

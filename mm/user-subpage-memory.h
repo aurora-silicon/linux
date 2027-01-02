@@ -168,8 +168,8 @@ static inline pte_t pte_swp_copy_subpage_offset(pte_t pte, pte_t from)
 /* Zap and unmap. */
 int zap_present_anon_subpages(struct mmu_gather *tlb, struct vm_area_struct *vma,
 		struct folio *folio, pte_t *pte, pte_t ptent, unsigned int max_nr,
-		unsigned long addr, int *rss, bool *force_flush, bool *force_break,
-		bool *any_skipped);
+		unsigned long addr, struct zap_details *details, int *rss,
+		bool *force_flush, bool *force_break, bool *any_skipped);
 void unmap_mapping_granule_range(struct vm_area_struct *vma, pgoff_t first_index,
 		pgoff_t last_index, unsigned long *startp, unsigned long *sizep);
 
@@ -269,8 +269,9 @@ static inline pte_t pte_swp_copy_subpage_offset(pte_t pte, pte_t from)
 
 static inline int zap_present_anon_subpages(struct mmu_gather *tlb,
 		struct vm_area_struct *vma, struct folio *folio, pte_t *pte,
-		pte_t ptent, unsigned int max_nr, unsigned long addr, int *rss,
-		bool *force_flush, bool *force_break, bool *any_skipped)
+		pte_t ptent, unsigned int max_nr, unsigned long addr,
+		struct zap_details *details, int *rss, bool *force_flush,
+		bool *force_break, bool *any_skipped)
 {
 	return 1;
 }

@@ -27,8 +27,10 @@ void shmem_uffd_swap_abort(struct address_space *mapping, struct folio *folio);
 void shmem_uffd_partial_hole(struct folio *folio, loff_t start, uoff_t end);
 int __shmem_uffd_fault_swap(struct inode *inode, pgoff_t index, void *folio,
 			    struct vm_fault *vmf, vm_fault_t *fault_type);
-bool __shmem_uffd_fault_folio(struct folio *folio, pgoff_t index,
-			      struct vm_fault *vmf, vm_fault_t *fault_type);
+int __shmem_uffd_fault_folio(struct folio *folio, pgoff_t index,
+			     struct vm_fault *vmf, vm_fault_t *fault_type);
+bool __shmem_uffd_fault_hole(struct inode *inode, struct vm_fault *vmf,
+			     vm_fault_t *fault_type);
 
 static inline void shmem_uffd_inode_init(struct shmem_inode_info *info)
 {
@@ -57,14 +59,23 @@ static inline int shmem_uffd_fault_swap(struct inode *inode, pgoff_t index,
 	return 0;
 }
 
-static inline bool shmem_uffd_fault_folio(struct inode *inode, pgoff_t index,
-					  struct folio *folio,
-					  struct vm_fault *vmf,
-					  vm_fault_t *fault_type)
+static inline int shmem_uffd_fault_folio(struct inode *inode, pgoff_t index,
+					 struct folio *folio,
+					 struct vm_fault *vmf,
+					 vm_fault_t *fault_type)
 {
 	if (unlikely(vmf && vmf->vma && userfaultfd_armed(vmf->vma) &&
 		     shmem_uffd_subpage_active(inode)))
 		return __shmem_uffd_fault_folio(folio, index, vmf, fault_type);
+	return 0;
+}
+
+static inline bool shmem_uffd_fault_hole(struct inode *inode,
+					 struct vm_fault *vmf,
+					 vm_fault_t *fault_type)
+{
+	if (unlikely(vmf && vmf->vma && userfaultfd_armed(vmf->vma)))
+		return __shmem_uffd_fault_hole(inode, vmf, fault_type);
 	return false;
 }
 #else
@@ -89,11 +100,23 @@ static inline int shmem_uffd_fault_swap(struct inode *inode, pgoff_t index,
 {
 	return 0;
 }
-static inline bool shmem_uffd_fault_folio(struct inode *inode, pgoff_t index,
-					  struct folio *folio,
-					  struct vm_fault *vmf,
-					  vm_fault_t *fault_type)
+
+static inline int shmem_uffd_fault_folio(struct inode *inode, pgoff_t index,
+					 struct folio *folio,
+					 struct vm_fault *vmf,
+					 vm_fault_t *fault_type)
 {
+	return 0;
+}
+
+static inline bool shmem_uffd_fault_hole(struct inode *inode,
+					 struct vm_fault *vmf,
+					 vm_fault_t *fault_type)
+{
+	if (vmf && vmf->vma && userfaultfd_missing(vmf->vma)) {
+		*fault_type = handle_userfault(vmf, VM_UFFD_MISSING);
+		return true;
+	}
 	return false;
 }
 #endif

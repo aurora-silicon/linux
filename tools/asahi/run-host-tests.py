@@ -891,6 +891,9 @@ ASAHI_TESTS = {
     # The old revision wraps the PP kick count of 256 and more tiles.
     'avd-pp-count-tests.py': [([], PASS),
                               (['--ref', '255761f1d55f8dcf3e2c24d17095439237ad6f72'], KILL)],
+    # RFCOMM failed TTY registration must close DLC and purge pending data.
+    'rfcomm-tty-registration-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-close', 'drop-purge'), out()),
     # Every built-in V4L2 ENUM_FMT description must fit its UAPI buffer.
     'v4l2-fmtdesc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('overlong-description',), out()),
@@ -988,9 +991,14 @@ ASAHI_TESTS = {
                                    'd3-timeout-refuse', 'd3-timeout-wowl',
                                    'd3-timeout-dma', 'd3-timeout-hot',
                                    'd3-timeout-reset', 'd3-timeout-irq',
+                                   'd0-fail-dma', 'leave-d3-passive',
+                                   'leave-d3-srpwr-release',
                                    'lost-link-prepare', 'lost-link-enter',
                                    'lost-link-leave', 'lost-link-reset',
                                    'bus-down-suspend'), out()),
+    'brcmf-wowl-events-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('renewal-wakes', 'roam-forgotten', 'join-forgotten',
+                                   'link-loss-forgotten'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
@@ -1087,8 +1095,26 @@ ASAHI_TESTS = {
     'dcp-sleep-phy-hold-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-route', 'no-own-phy', 'class-device', 'no-err-check'), []),
     # An HDMI display kept through a sleep but unplugged during it is released on resume.
-    'dcp-hdmi-standby-hold-tests.py': [([], PASS)]
-        + mutations('--mutation', ('mod-delayed-work', 'no-replug-cancel', 'error-is-high'), []),
+    'dcp-hdmi-held-unplug-tests.py': [([], PASS)]
+        + mutations('--mutation', ('hold-outside-lock', 'plug-outside-lock', 'crtc-outside-lock',
+                                     'look-outside-lock', 'start-is-standby', 'plug-leaves-unknown',
+                                     'lit-leaves-unknown', 'loaders-picture-stays', 'low-needs-no-time',
+                                     'standby-as-short-as-lit',
+                                     'standby-as-lit', 'edge-ignored', 'low-from-before', 'unknown-is-low',
+                                     'unknown-is-not-looked-at-again', 'no-look-after-edge', 'hpd-tells-at-once',
+                                     'low-outlasts-end', 'power-on-gives-no-time', 'power-on-starts-anew',
+                                     'repeated-unplug-starts-anew', 'sleep-gives-no-time', 'restart-gives-no-time',
+                                     'on-known-too-late', 'off-known-too-late', 'power-on-gives-up',
+                                     'plug-keeps-hold', 'disconnect-keeps-hold', 'link-work-waits-on',
+                                     'lost-link-not-held', 'link-work-holds-nothing',
+                                     'leave-after-the-take', 'leave-before-the-link', 'leave-without-report',
+                                     'connects-meanwhile', 'connects-after-the-release', 'connects-never-again',
+                                     'ends-a-larger-move', 'power-off-asks-nothing', 'power-off-asks-for-the-move',
+                                     'power-off-asks-for-the-route', 'power-off-outside-lock', 'offered-once',
+                                     'plug-outlives-disconnect',
+                                     'unbind-leaves-work', 'unbind-does-not-wait', 'unbind-goes-on-holding',
+                                     'connector-only', 'hold-only', 'asks-one-by-one', 'begin-ignores-hold',
+                                     'plug-stays-silent'), []),
     'dcp-hdmi-sleep-release-tests.py': [([], PASS)]
         + mutations('--mutation', ('ignore-route', 'ignore-connected', 'no-mark-on-error', 'no-release-on-refusal',
                                      'no-fabric-lock', 'no-reconnect', 'no-reinit',
@@ -1101,7 +1127,8 @@ ASAHI_TESTS = {
                                      'no-resume-check', 'release-without-fw',
                                      'no-release-after-restart', 'ignore-fw-start',
                                      'no-suspend-check',
-                                     'no-stale-dptx-release'), []),
+                                     'no-stale-dptx-release',
+                                     'no-irq-disable'), []),
     # Non-retained firmware-27 s2r_ext link withdrawal before deep sleep.
     'dcp-s2r-ext-disconnect-tests.py': [([], PASS)]
         + mutations('--mutation', ('always-external', 'short-timeout', 'abort-on-hpd-err',
@@ -1929,6 +1956,7 @@ ASAHI_TESTS = {
                                    'drop-port-words'), []),
     't8132-display-gate-tests.py': [([], PASS)],
     't8132-sleep-refuse-tests.py': [([], PASS)],
+    'sleep-match-tests.py': [([], PASS)] + mutations('--mutation', ('resample',), []),
     'sleep-s2idle-fallback-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-fallback', 'drop-no-platform',
                                    'fallback-any-error', 'drop-precheck-priority',

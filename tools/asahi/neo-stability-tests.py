@@ -90,7 +90,7 @@ enum dwc3_apple_state {DWC3_APPLE_PROBE_PENDING,DWC3_APPLE_NO_CABLE,DWC3_APPLE_H
   (!(_ip##_VERSIONTYPE_##_to) || (dwc)->version_type <= _ip##_VERSIONTYPE_##_to))
 enum usb_device_speed {USB_SPEED_UNKNOWN,USB_SPEED_LOW,USB_SPEED_FULL,USB_SPEED_HIGH,USB_SPEED_WIRELESS,USB_SPEED_SUPER,USB_SPEED_SUPER_PLUS};
 struct dwc3 {int num_usb3_ports,num_usb2_ports;int usb3_generic_phy[2],usb2_generic_phy[2],usb3_phy,usb2_phy;int current_dr_role;unsigned int ip,revision,version_type;bool dis_u3_susphy_quirk,dis_u2_susphy_quirk,gadget_suspended,usb2_gadget_lpm_disable,int_ep_as_bulk_quirk;enum usb_device_speed maximum_speed;};
-struct dwc3_apple {struct device*dev;struct dwc3 dwc;int lock,reset;enum dwc3_apple_state state;bool fixed_hub,host_only,rpm_held,core_active,core_exit_pending,reset_pending,dt_dis_u3_susphy,dt_dis_u2_susphy,sleep_ddr,sleep_gadget_off,sleep_dead;unsigned usb3_power_off_pending,usb2_power_off_pending;int usb2_phy;
+struct dwc3_apple {struct device*dev;struct dwc3 dwc;int lock,reset;enum dwc3_apple_state state;bool fixed_hub,host_only,idle_rpm,pre_core_rpm,rpm_held,core_active,core_exit_pending,reset_pending,dt_dis_u3_susphy,dt_dis_u2_susphy,sleep_ddr,sleep_gadget_off,sleep_dead;unsigned usb3_power_off_pending,usb2_power_off_pending;int usb2_phy;
  int sleep_pm_lock;enum dwc3_apple_sleep_phase sleep_phase;bool sleep_syscore;enum usb_device_speed maximum_speed;};
 static void apple_sleep_usb_slp_ddr(bool on){(void)on;}
 static int core_error,host_error,gadget_error,reset_error,role_error,start_role;
@@ -98,6 +98,10 @@ static unsigned rpm_puts;
 /* A started core holds the glue runtime PM reference until core_stop drops it. */
 static int dwc3_apple_core_start(struct dwc3_apple*a,enum dwc3_apple_state s){start_role=a->dwc.current_dr_role;if(core_error)return core_error;a->core_active=true;a->reset_pending=true;a->rpm_held=true;return 0;}
 static int dwc3_apple_set_role(struct dwc3_apple*a,enum dwc3_apple_state s){assert(a->core_active);return role_error;}
+static bool pm_runtime_status_suspended(struct device*d){(void)d;return false;}
+static int pm_runtime_set_active(struct device*d){(void)d;return 0;}
+static void pm_runtime_enable(struct device*d){(void)d;}
+static int pm_runtime_idle(struct device*d){(void)d;return 0;}
 static void pm_runtime_mark_last_busy(struct device*d){}
 static void pm_runtime_put_autosuspend(struct device*d){rpm_puts++;}
 static int dwc3_host_init(struct dwc3*d){return host_error;}
@@ -307,8 +311,11 @@ def main():
     files = {
         'drivers/soc/apple/dockchannel.c': ['dockchannel_init_wakeup'],
         'drivers/soc/apple/pm_shim.c': ['sep_pm_release_domains', 'sep_pm_keep_domains'],
-        # dwc3_apple_syscore() first: the three after it call it.
-        'drivers/usb/dwc3/dwc3-apple.c': ['dwc3_apple_syscore', 'dwc3_apple_core_stop', 'dwc3_apple_init', 'dwc3_apple_exit'],
+        # dwc3_apple_syscore() and KUnit helpers first: the functions after call them.
+        'drivers/usb/dwc3/dwc3-apple.c': ['dwc3_apple_syscore', 'dwc3_apple_reset_assert',
+                                          'dwc3_apple_pm_runtime_set_active',
+                                          'dwc3_apple_restore_pre_core_rpm',
+                                          'dwc3_apple_core_stop', 'dwc3_apple_init', 'dwc3_apple_exit'],
         'drivers/net/wireless/mediatek/mt7932/six.h': ['mt7932_6g_class'],
         'drivers/net/wireless/mediatek/mt7932/startup.c': ['mt_channel', 'mt_policy_disable', 'mt_regulatory_notify'],
     }
@@ -318,7 +325,10 @@ def main():
         for name in names:
             text = source
             # The old USB control takes only init and exit from the old revision, which has no syscore helper.
-            if (args.old_usb and path.endswith('dwc3-apple.c') and name not in ('dwc3_apple_core_stop', 'dwc3_apple_syscore')
+            if (args.old_usb and path.endswith('dwc3-apple.c') and name not in ('dwc3_apple_core_stop', 'dwc3_apple_syscore',
+                                                                                'dwc3_apple_reset_assert',
+                                                                                'dwc3_apple_pm_runtime_set_active',
+                                                                                'dwc3_apple_restore_pre_core_rpm')
                     or args.old_regulatory and name == 'mt_regulatory_notify'):
                 text = subprocess.check_output(['git', 'show', '990a45b609dd:'+path], cwd=ROOT, text=True)
             bodies[name] = function(text, name)

@@ -2712,6 +2712,114 @@ static void isp_test_post_start_3a_setup(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace->opcode[0], (u32)CISP_CMD_CH_START);
 }
 
+static void isp_test_t6031_power_line_and_controls(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_t6031 = {
+		.gen = ISP_GEN_T6031,
+		.fw_abi = ISP_FW_ABI_LEGACY,
+		.scl1 = true,
+		.lpdp = false,
+		.meta_size = ISP_META_SIZE_T6031,
+		.meta_exposure = true,
+		.power_line_freq = true,
+		.sharpness_ctrl = true,
+		.ae_bias_ctrl = true,
+		.live_ctrls = true,
+	};
+	static const u32 sharp_run[][2] = {
+		{ CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE, 0x10 },
+		{ CISP_CMD_CH_SHARPNESS_SET, 0x14 },
+		{ CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE, 0x10 },
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX558_1921_01);
+	struct isp_test_nv12_trace *trace;
+	int i, cfg_idx;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+	isp->hw = &hw_t6031;
+
+	isp->power_line_frequency =
+		v4l2_ctrl_new_std_menu(&isp->ctrl_handler, NULL,
+				       V4L2_CID_POWER_LINE_FREQUENCY,
+				       V4L2_CID_POWER_LINE_FREQUENCY_60HZ,
+				       BIT(V4L2_CID_POWER_LINE_FREQUENCY_DISABLED),
+				       V4L2_CID_POWER_LINE_FREQUENCY_50HZ);
+	isp->sharpness = v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
+					   V4L2_CID_SHARPNESS, 0, 255, 1, 0x80);
+	isp->ae_bias = v4l2_ctrl_new_int_menu(&isp->ctrl_handler, NULL,
+					      V4L2_CID_AUTO_EXPOSURE_BIAS,
+					      ISP_AE_BIAS_NUM - 1,
+					      ISP_AE_BIAS_DEFAULT,
+					      isp_ae_bias_qmenu);
+	KUNIT_ASSERT_NOT_NULL(test, isp->power_line_frequency);
+	KUNIT_ASSERT_NOT_NULL(test, isp->sharpness);
+	KUNIT_ASSERT_NOT_NULL(test, isp->ae_bias);
+
+	/* T6031 default 50 Hz mains (0x8212, 50 << 16) + SCL1 + IMX558 TNR off. */
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	cfg_idx = isp_test_find(trace, CISP_CMD_CH_CAMERA_CONFIG_SELECT);
+	KUNIT_ASSERT_GE(test, cfg_idx, 0);
+	i = isp_test_find(trace,
+			  CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_LT(test, i, cfg_idx);
+	KUNIT_EXPECT_EQ(test, trace->size[i], 0x10U);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 50U << 16);
+	KUNIT_EXPECT_LT(test,
+			isp_test_find(trace,
+				      CISP_CMD_CH_LPDP_HS_RECEIVER_TUNING_SET),
+			0);
+	KUNIT_EXPECT_GE(test, isp_test_find(trace, CISP_CMD_CH_CROP_SCL1_SET),
+			0);
+	KUNIT_EXPECT_GE(test,
+			isp_test_find(trace,
+				      CISP_CMD_CH_OUTPUT_CONFIG_SCL1_SET), 0);
+	isp_test_expect_run(test, trace, sharp_run, ARRAY_SIZE(sharp_run));
+	i = isp_test_find(trace, CISP_CMD_CH_AE_BIAS_EXPOSURE_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], ISP_H17_AE_BIAS_NEUTRAL);
+
+	/* Switching to 60 Hz emits 0x8212 with 60 << 16 both at start and live. */
+	KUNIT_ASSERT_EQ(test,
+			v4l2_ctrl_s_ctrl(isp->power_line_frequency,
+					 V4L2_CID_POWER_LINE_FREQUENCY_60HZ),
+			0);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->sharpness, 0xb0), 0);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->ae_bias, 8), 0);
+
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	i = isp_test_find(trace,
+			  CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 60U << 16);
+	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0xb0U);
+	i = isp_test_find(trace, CISP_CMD_CH_AE_BIAS_EXPOSURE_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], isp_ae_bias_from_index(8));
+
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test,
+			apple_isp_set_power_line(isp,
+						 V4L2_CID_POWER_LINE_FREQUENCY_50HZ),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			apple_isp_set_power_line(isp,
+						 V4L2_CID_POWER_LINE_FREQUENCY_60HZ),
+			0);
+	KUNIT_ASSERT_EQ(test, trace->count, 2U);
+	KUNIT_EXPECT_EQ(test, trace->opcode[0],
+			(u32)CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET);
+	KUNIT_EXPECT_EQ(test, trace->word[0][0], 50U << 16);
+	KUNIT_EXPECT_EQ(test, trace->opcode[1],
+			(u32)CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET);
+	KUNIT_EXPECT_EQ(test, trace->word[1][0], 60U << 16);
+}
+
 static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_call_crop),
 	KUNIT_CASE(isp_test_call_crop_bounds),
@@ -2745,6 +2853,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_live_ctrl_helpers),
 	KUNIT_CASE(isp_test_wb_and_3a_lock_helpers),
 	KUNIT_CASE(isp_test_post_start_3a_setup),
+	KUNIT_CASE(isp_test_t6031_power_line_and_controls),
 	KUNIT_CASE(isp_test_snf_radial),
 	KUNIT_CASE(isp_test_setfile_platform_select),
 	KUNIT_CASE(isp_test_indicator_refusal_keeps_channel_stopped),

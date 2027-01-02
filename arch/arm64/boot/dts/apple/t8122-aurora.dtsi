@@ -226,6 +226,17 @@
 	};
 
 	/*
+	 * The USB controllers' suspend clock. The ADT does not give its rate.
+	 * T6031, T8142 and T8152 have 13 of its periods in a 16 kHz period.
+	 */
+	clk_usb_suspend: clock-usb-suspend {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <200000>;
+		clock-output-names = "clk_usb_suspend";
+	};
+
+	/*
 	 * This is a fabulated representation of the input clock
 	 * to NCO since we don't know the true clock tree.
 	 */
@@ -1364,6 +1375,8 @@
 			reg-names = "dwc3-core", "dwc3-apple";
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 972 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clk_usb_suspend>;
+			clock-names = "suspend";
 			dr_mode = "otg";
 			usb-role-switch;
 			role-switch-default-mode = "host";
@@ -1545,6 +1558,8 @@
 			reg-names = "dwc3-core", "dwc3-apple";
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1030 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clk_usb_suspend>;
+			clock-names = "suspend";
 			dr_mode = "otg";
 			usb-role-switch;
 			role-switch-default-mode = "host";

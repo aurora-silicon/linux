@@ -605,6 +605,8 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 		cancel_delayed_work(&dcp->iomfb.timeout);
 		if (transaction->brightness_only)
 			dcp->iomfb.backlight_queued = false;
+		else if (transaction->backlight_frame && transaction->completed)
+			WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
 		/* A new level requested during a successful present stays pending. */
 		if (dcp_backlight_pending(dcp)) {
 			if (transaction->completed) {
@@ -4612,11 +4614,14 @@ static bool dcp_hotplug_mark_bad(struct apple_dcp *dcp, struct apple_connector *
 	 * and a spurious BAD here would be inherited by the next atomic commit.
 	 * Check the CRTC state and update link status under the modeset locks,
 	 * since a modeset may have completed while the hotplug worker waited.
+	 * Nor is there a link to lose without a display that the firmware has
+	 * plugged in: its plug runs this work again.
 	 */
 	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
 	crtc = conn->state ? conn->state->crtc : NULL;
 	retrain = crtc && crtc->state && crtc->state->active &&
-		  !READ_ONCE(dcp->mode_state.valid) && !READ_ONCE(dcp->mode_state.changing);
+		  !READ_ONCE(dcp->mode_state.valid) && !READ_ONCE(dcp->mode_state.changing) &&
+		  !dcp_mode_await_plug(&dcp->mode_state, &connector->connected);
 	if (retrain)
 		conn->state->link_status = DRM_LINK_STATUS_BAD;
 	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
@@ -5411,6 +5416,8 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 	/* RX lifetime is drained before connector cleanup; work rechecks ownership. */
 	if (ready)
 		dcp_queue_hotplug(ready);
+	if (!ret && nr_modes)
+		dcp_typec_display_described(dcp);
 	return ret;
 }
 
@@ -8407,10 +8414,12 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 	 * before that fails in the firmware ("setmode failed", the pipe not
 	 * enabled) after a 200 ms wait. Leave the mode unset instead: the
 	 * hotplug that connects the display finds the mode invalid with the
-	 * CRTC active, and sets it again (dcp_hotplug()).
+	 * CRTC active, and sets it again (dcp_hotplug()). That goes for an
+	 * unplug that is held, too, such as the one on the way into a deep
+	 * sleep (dcp_hdmi_hold_unplug()).
 	 */
 	if (dcp->hdmi_hpd && !dcp_is_typec_output(dcp) && dcp->connector &&
-	    !READ_ONCE(dcp->connector->connected)) {
+	    dcp_mode_await_plug(&dcp->mode_state, &dcp->connector->connected)) {
 		dev_dbg(dcp->dev, "HDMI display not plugged in yet: mode set deferred to its hotplug\n");
 		dcp_mode_set_valid(&dcp->mode_state, false);
 		return -EAGAIN;
@@ -9575,8 +9584,11 @@ static int iomfb_prepare_backlight(struct apple_dcp *dcp, bool have_surface,
 	int ret = dcp_backlight_prepare(dcp, have_surface, present);
 
 	if (have_surface && (!ret || ret == -EALREADY) &&
-	    !iomfb_present_brightness_only_h17p(dcp))
+	    !iomfb_present_brightness_only_h17p(dcp)) {
+		if (dcp->iomfb.active)
+			dcp->iomfb.active->backlight_frame = true;
 		WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
+	}
 	return ret;
 }
 

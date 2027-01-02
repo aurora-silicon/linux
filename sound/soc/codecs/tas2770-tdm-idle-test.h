@@ -14,6 +14,7 @@ struct tas2770_test_regs {
 	unsigned int writes;
 	unsigned int fail_write_at;
 	int write_err;
+	bool active_with_reset_gain;
 };
 
 struct tas2770_test_ctx {
@@ -49,6 +50,10 @@ static int tas2770_test_reg_write(void *context, unsigned int reg,
 		return regs->write_err;
 
 	regs->val[reg] = val;
+	if (reg == TAS2770_PWR_CTRL &&
+	    (val & TAS2770_PWR_CTRL_MASK) == TAS2770_PWR_CTRL_ACTIVE &&
+	    regs->val[TAS2770_PLAY_CFG_REG0] == 0x10)
+		regs->active_with_reset_gain = true;
 	if (reg == TAS2770_SW_RST && (val & TAS2770_RST))
 		regs->val[TAS2770_TDM_CFG_REG4] = TAS2770_TEST_REG4_RESET;
 	return 0;
@@ -388,10 +393,23 @@ static void tas2770_failed_restore(struct kunit *test)
 	ctx->regs->write_err = -EIO;
 	KUNIT_EXPECT_EQ(test, tas2770_codec_resume(ctx->component), -EIO);
 	ctx->regs->write_err = 0;
-	/* No new stream, and none that was open during the sleep. */
+	/* No new stream, no open stream prepare, and no unmute after failed restore. */
 	KUNIT_EXPECT_EQ(test, tas2770_dai_ops.startup(NULL, ctx->dai), -EIO);
 	KUNIT_EXPECT_EQ(test, tas2770_dai_ops.prepare(NULL, ctx->dai), -EIO);
+	KUNIT_EXPECT_EQ(test, tas2770_dai_ops.mute_stream(ctx->dai, 0,
+							  SNDRV_PCM_STREAM_PLAYBACK),
+			-EIO);
+	KUNIT_EXPECT_FALSE(test, tas2770->unmuted);
+	/* Muting remains allowed so closing a stream clears unmuted cleanly. */
+	KUNIT_EXPECT_EQ(test, tas2770_dai_ops.mute_stream(ctx->dai, 1,
+							  SNDRV_PCM_STREAM_PLAYBACK),
+			0);
 
+	/*
+	 * DAPM power-up while restore_failed is latched must keep PWR_CTRL in
+	 * shutdown in the cache so the recovery regcache_sync() restores gain
+	 * (reg 0x03) before tas2770_apply_pwr_ctrl() activates the amp (reg 0x02).
+	 */
 	tas2770->dac_powered = true;
 	tas2770->unmuted = true;
 	tas2770_update_pwr_ctrl(tas2770);
@@ -399,11 +417,15 @@ static void tas2770_failed_restore(struct kunit *test)
 			TAS2770_PWR_CTRL_SHUTDOWN);
 
 	KUNIT_EXPECT_EQ(test, tas2770_codec_resume(ctx->component), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->regs->active_with_reset_gain);
 	KUNIT_EXPECT_EQ(test, ctx->regs->val[TAS2770_PLAY_CFG_REG0], 0x02);
 	KUNIT_EXPECT_EQ(test, ctx->regs->val[TAS2770_PWR_CTRL] & TAS2770_PWR_CTRL_MASK,
 			TAS2770_PWR_CTRL_ACTIVE);
 	KUNIT_EXPECT_EQ(test, tas2770_dai_ops.startup(NULL, ctx->dai), 0);
 	KUNIT_EXPECT_EQ(test, tas2770_dai_ops.prepare(NULL, ctx->dai), 0);
+	KUNIT_EXPECT_EQ(test, tas2770_dai_ops.mute_stream(ctx->dai, 0,
+							  SNDRV_PCM_STREAM_PLAYBACK),
+			0);
 
 	/* The write before a sleep fails: the resume restores the amp even so. */
 	ctx->regs->write_err = -EIO;
@@ -411,7 +433,97 @@ static void tas2770_failed_restore(struct kunit *test)
 	ctx->regs->write_err = 0;
 	ctx->regs->val[TAS2770_PLAY_CFG_REG0] = 0x10;
 	KUNIT_EXPECT_EQ(test, tas2770_codec_resume(ctx->component), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->regs->active_with_reset_gain);
 	KUNIT_EXPECT_EQ(test, ctx->regs->val[TAS2770_PLAY_CFG_REG0], 0x02);
+}
+
+struct tas2770_reg_test_state {
+	int enable_ret;
+	int balance;
+	unsigned int enables;
+	unsigned int disables;
+};
+
+static int tas2770_test_reg_enable(struct regulator *reg)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct tas2770_reg_test_state *st = test->priv;
+
+	if (st->enable_ret)
+		return st->enable_ret;
+	st->enables++;
+	st->balance++;
+	return 0;
+}
+
+static void tas2770_test_reg_disable(struct regulator *reg)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct tas2770_reg_test_state *st = test->priv;
+
+	st->disables++;
+	st->balance--;
+}
+
+static void tas2770_failed_restore_sdz_reg_balance(struct kunit *test)
+{
+	struct tas2770_test_ctx *ctx = tas2770_test_ctx_alloc(test);
+	struct tas2770_priv *tas2770 = ctx->tas2770;
+	struct tas2770_reg_test_state st = {};
+	struct regmap *map;
+
+	map = devm_regmap_init(tas2770->dev, NULL, ctx->regs, &tas2770_test_cached_config);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(map));
+	tas2770->regmap = map;
+	ctx->component->regmap = map;
+	/* Non-NULL sentinel passed only to the KUnit-stubbed regulator wrappers. */
+	tas2770->sdz_reg = (struct regulator *)tas2770;
+
+	test->priv = &st;
+	kunit_activate_static_stub(test, tas2770_regulator_enable,
+				   tas2770_test_reg_enable);
+	kunit_activate_static_stub(test, tas2770_regulator_disable,
+				   tas2770_test_reg_disable);
+
+	/* Simulate probe enable followed by normal suspend disable. */
+	KUNIT_ASSERT_EQ(test, tas2770_sdz_reg_enable(tas2770), 0);
+	KUNIT_EXPECT_EQ(test, st.balance, 1);
+	KUNIT_ASSERT_EQ(test, tas2770_codec_suspend(ctx->component), 0);
+	KUNIT_EXPECT_EQ(test, st.balance, 0);
+	KUNIT_EXPECT_FALSE(test, tas2770->sdz_reg_enabled);
+
+	/* Resume failing in regulator_enable() must not underflow on next suspend. */
+	st.enable_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, tas2770_codec_resume(ctx->component), -EIO);
+	KUNIT_EXPECT_TRUE(test, tas2770->restore_failed);
+	KUNIT_EXPECT_EQ(test, st.balance, 0);
+	KUNIT_EXPECT_EQ(test, tas2770_codec_suspend(ctx->component), 0);
+	KUNIT_EXPECT_EQ(test, st.balance, 0);
+
+	/* Resume failing in regcache_sync() must disable sdz_reg and not leak or underflow. */
+	st.enable_ret = 0;
+	ctx->regs->val[TAS2770_PLAY_CFG_REG0] = 0x10;
+	KUNIT_ASSERT_EQ(test, regmap_write(map, TAS2770_PLAY_CFG_REG0, 0x02), 0);
+	ctx->regs->write_err = -EIO;
+	KUNIT_EXPECT_EQ(test, tas2770_codec_resume(ctx->component), -EIO);
+	KUNIT_EXPECT_TRUE(test, tas2770->restore_failed);
+	KUNIT_EXPECT_FALSE(test, tas2770->sdz_reg_enabled);
+	KUNIT_EXPECT_EQ(test, st.balance, 0);
+
+	/* Subsequent suspend without a successful resume must not underflow. */
+	ctx->regs->write_err = 0;
+	KUNIT_EXPECT_EQ(test, tas2770_codec_suspend(ctx->component), 0);
+	KUNIT_EXPECT_EQ(test, st.balance, 0);
+
+	/* Recovery resume re-enables cleanly once, and remove balances to zero. */
+	KUNIT_EXPECT_EQ(test, tas2770_codec_resume(ctx->component), 0);
+	KUNIT_EXPECT_FALSE(test, tas2770->restore_failed);
+	KUNIT_EXPECT_TRUE(test, tas2770->sdz_reg_enabled);
+	KUNIT_EXPECT_EQ(test, st.balance, 1);
+
+	tas2770_codec_remove(ctx->component);
+	KUNIT_EXPECT_FALSE(test, tas2770->sdz_reg_enabled);
+	KUNIT_EXPECT_EQ(test, st.balance, 0);
 }
 #endif
 
@@ -427,6 +539,7 @@ static struct kunit_case tas2770_tdm_idle_test_cases[] = {
 #ifdef CONFIG_PM
 	KUNIT_CASE(tas2770_suspend_returns_zero),
 	KUNIT_CASE(tas2770_failed_restore),
+	KUNIT_CASE(tas2770_failed_restore_sdz_reg_balance),
 #endif
 	{}
 };

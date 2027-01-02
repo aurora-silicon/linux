@@ -650,8 +650,10 @@ struct bcm4377_data {
 	bool windows_reset;
 	/* A failed system resume blocks interrupt MMIO until rebind. */
 	bool irq_blocked;
-	/* Set while this driver initiates the PCI function reset. */
-	bool own_reset;
+	/* Task currently running this driver's own PCI function reset. */
+	struct task_struct *own_reset_task;
+	/* Set under device_lock by reset_prepare() when it disabled the IRQ. */
+	bool reset_irq_disabled;
 	/* Set under the HCI request lock while a PM callback holds the PCI lock. */
 	bool reset_with_pci_lock;
 	bool cal_needed;
@@ -1977,9 +1979,9 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 			ret = -EIO;
 			goto out_irq;
 		}
-		WRITE_ONCE(bcm4377->own_reset, true);
+		WRITE_ONCE(bcm4377->own_reset_task, current);
 		ret = bcm4377_reset_function(bcm4377, bcm4377->reset_with_pci_lock);
-		WRITE_ONCE(bcm4377->own_reset, false);
+		WRITE_ONCE(bcm4377->own_reset_task, NULL);
 		if (ret) {
 			dev_err(&bcm4377->pdev->dev,
 				"function level reset failed: %d\n", ret);
@@ -3621,11 +3623,13 @@ static void bcm4377_reset_prepare(struct pci_dev *pdev)
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
 	int irq;
 
-	if (!bcm4377 || READ_ONCE(bcm4377->own_reset))
+	if (!bcm4377 || READ_ONCE(bcm4377->own_reset_task) == current)
 		return;
 	irq = pci_irq_vector(pdev, 0);
-	if (irq > 0)
+	if (irq > 0) {
 		disable_irq(irq);
+		bcm4377->reset_irq_disabled = true;
+	}
 }
 
 static void bcm4377_reset_done(struct pci_dev *pdev)
@@ -3633,11 +3637,14 @@ static void bcm4377_reset_done(struct pci_dev *pdev)
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
 	int irq;
 
-	if (!bcm4377 || READ_ONCE(bcm4377->own_reset))
+	if (!bcm4377 || READ_ONCE(bcm4377->own_reset_task) == current)
 		return;
-	irq = pci_irq_vector(pdev, 0);
-	if (irq > 0)
-		enable_irq(irq);
+	if (bcm4377->reset_irq_disabled) {
+		bcm4377->reset_irq_disabled = false;
+		irq = pci_irq_vector(pdev, 0);
+		if (irq > 0)
+			enable_irq(irq);
+	}
 	bcm4377_queue_rebind(bcm4377, "function reset", true);
 }
 
@@ -4282,9 +4289,9 @@ static int bcm4377_prepare_sleep_boot(struct bcm4377_data *bcm4377, bool pci_loc
 
 	if (bcm4377->hw->disable_aspm)
 		bcm4377_disable_aspm(bcm4377);
-	WRITE_ONCE(bcm4377->own_reset, true);
+	WRITE_ONCE(bcm4377->own_reset_task, current);
 	ret = bcm4377_reset_function(bcm4377, pci_locked);
-	WRITE_ONCE(bcm4377->own_reset, false);
+	WRITE_ONCE(bcm4377->own_reset_task, NULL);
 	if (ret)
 		goto out;
 

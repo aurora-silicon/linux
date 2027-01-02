@@ -751,10 +751,10 @@ static int queue_folios_pte_range(pmd_t *pmd, unsigned long addr,
 		if (!folio || folio_is_zone_device(folio))
 			continue;
 #ifdef CONFIG_MM_SUBPAGE
-		if (page_shift < PAGE_SHIFT)
+		if (page_shift != PAGE_SHIFT)
 			nr = folio_subpage_pte_batch(vma, folio, pte, ptent, max_nr, 0);
 #endif
-		if (page_shift >= PAGE_SHIFT && folio_test_large(folio) && max_nr != 1)
+		if (page_shift == PAGE_SHIFT && folio_test_large(folio) && max_nr != 1)
 			nr = folio_pte_batch(folio, pte, ptent, max_nr);
 		/*
 		 * vm_normal_folio() filters out zero pages, but there might
@@ -4009,3 +4009,7 @@ err_kobj:
 
 late_initcall(mempolicy_sysfs_init);
 #endif /* CONFIG_SYSFS */
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST)
+#include "user-subpage-mempolicy-test.c"
+#endif

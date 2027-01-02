@@ -20,6 +20,7 @@
 #include <linux/usb/typec.h>
 #include <linux/usb/typec_altmode.h>
 #include <linux/usb/typec_mux.h>
+#include <linux/usb/typec_retimer.h>
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
 #include <linux/firmware.h>
@@ -467,11 +468,35 @@ int tipd_cmd_write_busy(struct tps6598x *tps, const char *cmd)
 }
 EXPORT_SYMBOL_GPL(tipd_cmd_write_busy);
 
-VISIBLE_IF_KUNIT int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role)
+int tps6598x_dr_swap_cmd_locked(struct tps6598x *tps, enum typec_data_role role)
 {
 	const char *cmd = (role == TYPEC_DEVICE) ? "SWUF" : "SWDF";
-	struct tps6598x *tps = typec_get_drvdata(port);
 	u32 status;
+	int ret;
+
+	lockdep_assert_held(&tps->lock);
+
+	if (tps->removing)
+		return -ENODEV;
+
+	ret = tps6598x_exec_cmd(tps, cmd, 0, NULL, 0, NULL);
+	if (ret)
+		return ret;
+
+	ret = tps6598x_read32(tps, TPS_REG_STATUS, &status);
+	if (ret)
+		return ret;
+
+	if (!(status & TPS_STATUS_PLUG_PRESENT) ||
+	    role != TPS_STATUS_TO_TYPEC_DATAROLE(status))
+		return -EPROTO;
+
+	return 0;
+}
+
+VISIBLE_IF_KUNIT int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role)
+{
+	struct tps6598x *tps = typec_get_drvdata(port);
 	int ret;
 
 	/*
@@ -481,59 +506,34 @@ VISIBLE_IF_KUNIT int tps6598x_dr_set(struct typec_port *port, enum typec_data_ro
 	if (device_property_read_bool(tps->dev, "apple,no-data-role-swap"))
 		return -EOPNOTSUPP;
 
-	mutex_lock(&tps->lock);
+	guard(mutex)(&tps->lock);
 
-	ret = tps6598x_exec_cmd(tps, cmd, 0, NULL, 0, NULL);
+	ret = tps6598x_dr_swap_cmd_locked(tps, role);
 	if (ret)
-		goto out_unlock;
+		return ret;
 
-	ret = tps6598x_read32(tps, TPS_REG_STATUS, &status);
-	if (ret)
-		goto out_unlock;
-
-	if (!(status & TPS_STATUS_PLUG_PRESENT) || role != TPS_STATUS_TO_TYPEC_DATAROLE(status)) {
-		ret = -EPROTO;
-		goto out_unlock;
-	}
-
-	ret = tps6598x_set_data_role(tps, role, true);
-
-out_unlock:
-	mutex_unlock(&tps->lock);
-
-	return ret;
+	return tps6598x_set_data_role(tps, role, true);
 }
 EXPORT_SYMBOL_IF_KUNIT(tps6598x_dr_set);
 
-/*
- * After a PR_Swap is accepted, the initial sink waits up to tPSSourceOff
- * (920 ms) for the initial source's PS_RDY, and the initial source then
- * waits up to tPSSourceOn (480 ms) for the new source's PS_RDY (USB Power
- * Delivery, PR_Swap timers). Give the swap command enough time to cover the
- * full transition, and if it still times out, keep polling STATUS for the
- * requested role before reporting -ETIMEDOUT.
- */
-#define TPS_PR_SWAP_CMD_TIMEOUT_MS	2000
-#define TPS_PR_SWAP_TIMEOUT_US		(1400 * USEC_PER_MSEC)
-#define TPS_PR_SWAP_POLL_US		(10 * USEC_PER_MSEC)
-
-VISIBLE_IF_KUNIT int tps6598x_pr_swap(struct tps6598x *tps, enum typec_role role,
-				      u32 cmd_timeout_ms, u32 settle_timeout_us,
-				      u32 poll_us)
+int tps6598x_pr_swap_locked(struct tps6598x *tps, enum typec_role role,
+			    u32 cmd_timeout_ms, u32 settle_timeout_us,
+			    u32 poll_us)
 {
 	const char *cmd = (role == TYPEC_SINK) ? "SWSk" : "SWSr";
 	bool cmd_timed_out = false;
 	u32 status;
 	int cmd_ret, ret, err;
 
-	mutex_lock(&tps->lock);
+	lockdep_assert_held(&tps->lock);
+
+	if (tps->removing)
+		return -ENODEV;
 
 	cmd_ret = __tps6598x_exec_cmd_gap(tps, cmd, 0, NULL, 0, NULL,
 					  cmd_timeout_ms, 0, 0, &cmd_timed_out);
-	if (cmd_ret && !cmd_timed_out) {
-		ret = cmd_ret;
-		goto out_unlock;
-	}
+	if (cmd_ret && !cmd_timed_out)
+		return cmd_ret;
 
 	/*
 	 * The task completes once the swap has been accepted (or may time out
@@ -548,19 +548,24 @@ VISIBLE_IF_KUNIT int tps6598x_pr_swap(struct tps6598x *tps, enum typec_role role
 				poll_us, settle_timeout_us, false,
 				tps, TPS_REG_STATUS, &status);
 	if (ret)
-		goto out_unlock;
-	if (err) {
-		ret = cmd_ret ? cmd_ret : -EPROTO;
-		goto out_unlock;
-	}
+		return ret;
+	if (err)
+		return cmd_ret ? cmd_ret : -EPROTO;
 
 	if (tps->port)
 		typec_set_pwr_role(tps->port, role);
 
-out_unlock:
-	mutex_unlock(&tps->lock);
+	return 0;
+}
 
-	return ret;
+VISIBLE_IF_KUNIT int tps6598x_pr_swap(struct tps6598x *tps, enum typec_role role,
+				      u32 cmd_timeout_ms, u32 settle_timeout_us,
+				      u32 poll_us)
+{
+	guard(mutex)(&tps->lock);
+
+	return tps6598x_pr_swap_locked(tps, role, cmd_timeout_ms,
+				       settle_timeout_us, poll_us);
 }
 EXPORT_SYMBOL_IF_KUNIT(tps6598x_pr_swap);
 
@@ -960,7 +965,7 @@ tps6598x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 	typec_cap.pd_revision = 0x200;
 	typec_cap.prefer_role = TYPEC_NO_PREFERRED_ROLE;
 	typec_cap.driver_data = tps;
-	typec_cap.ops = &tps6598x_ops;
+	typec_cap.ops = tps->data->port_ops ?: &tps6598x_ops;
 	typec_cap.fwnode = fwnode;
 	typec_cap.contaminant_detection = !!tps->contaminant_ops;
 	typec_cap.no_mode_control = tps->data->no_mode_control;
@@ -1375,7 +1380,7 @@ tps25750_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 	typec_cap.pd_revision = 0x300;
 	typec_cap.orientation_aware = true;
 	typec_cap.driver_data = tps;
-	typec_cap.ops = &tps6598x_ops;
+	typec_cap.ops = tps->data->port_ops ?: &tps6598x_ops;
 	typec_cap.fwnode = fwnode;
 	typec_cap.prefer_role = TYPEC_NO_PREFERRED_ROLE;
 
@@ -1422,40 +1427,59 @@ static int tipd_read_plug_state(struct tps6598x *tps)
 }
 
 /*
- * Defer before touching the controller or registering anything while a
- * supplier of the connector is still missing. With asynchronous probing both
- * controllers of a Mac can wait here at the same time for the DCP Type-C
- * routes, and a deferral that had already registered the power supply and
- * the port sent a burst of uevents each time and kept the async domain busy.
+ * Check that all connector suppliers are available before touching the
+ * controller or registering anything, returning 0 when ready or the first
+ * negative lookup error (-EPROBE_DEFER or a hard error). With asynchronous
+ * probing both controllers of a Mac can wait here at the same time for the
+ * DCP Type-C routes, and a deferral that had already registered the power
+ * supply and the port sent a burst of uevents each time and kept the async
+ * domain busy.
  */
-static int tipd_suppliers_ready(struct tps6598x *tps)
+int tipd_suppliers_ready(struct device *dev)
 {
 	struct fwnode_handle *fwnode;
 	struct usb_role_switch *role_sw;
+	struct typec_switch *sw;
 	struct typec_mux *mux;
+	struct typec_retimer *retimer;
 	int ret = 0;
 
-	fwnode = device_get_named_child_node(tps->dev, "connector");
+	fwnode = device_get_named_child_node(dev, "connector");
 	if (!fwnode)
 		return 0;
 
 	role_sw = fwnode_usb_role_switch_get(fwnode);
 	if (IS_ERR(role_sw)) {
-		ret = PTR_ERR(role_sw) == -EPROBE_DEFER ? -EPROBE_DEFER : 0;
+		ret = PTR_ERR(role_sw);
 		goto out;
 	}
 	usb_role_switch_put(role_sw);
 
+	sw = fwnode_typec_switch_get(fwnode);
+	if (IS_ERR(sw)) {
+		ret = PTR_ERR(sw);
+		goto out;
+	}
+	typec_switch_put(sw);
+
 	mux = fwnode_typec_mux_get(fwnode);
 	if (IS_ERR(mux)) {
-		ret = PTR_ERR(mux) == -EPROBE_DEFER ? -EPROBE_DEFER : 0;
+		ret = PTR_ERR(mux);
 		goto out;
 	}
 	typec_mux_put(mux);
+
+	retimer = fwnode_typec_retimer_get(fwnode);
+	if (IS_ERR(retimer)) {
+		ret = PTR_ERR(retimer);
+		goto out;
+	}
+	typec_retimer_put(retimer);
 out:
 	fwnode_handle_put(fwnode);
 	return ret;
 }
+EXPORT_SYMBOL_GPL(tipd_suppliers_ready);
 
 int tipd_init(struct tps6598x *tps)
 {
@@ -1472,7 +1496,7 @@ int tipd_init(struct tps6598x *tps)
 
 	dev_dbg(tps->dev, "Type-C probe start\n");
 
-	ret = tipd_suppliers_ready(tps);
+	ret = tipd_suppliers_ready(tps->dev);
 	if (ret)
 		return ret;
 
@@ -1695,6 +1719,9 @@ void tipd_remove(struct tps6598x *tps)
 	if (tps->contaminant_ops)
 		tps->contaminant_ops->stop(tps);
 
+	scoped_guard(mutex, &tps->lock)
+		tps->removing = true;
+
 	if (tps->data->remove)
 		ret = tps->data->remove(tps);
 
@@ -1742,8 +1769,10 @@ void tipd_shutdown(struct tps6598x *tps)
 	if (tps->data->shutdown)
 		tps->data->shutdown(tps);
 
-	scoped_guard(mutex, &tps->lock)
+	scoped_guard(mutex, &tps->lock) {
+		tps->removing = true;
 		ret = tipd_cmd_wait_idle(tps, TPS_CMD_MAX_MS, &busy);
+	}
 	if (ret == -ETIMEDOUT)
 		dev_warn(tps->dev, "command %.4s still running at shutdown\n", (char *)&busy);
 	else if (ret)

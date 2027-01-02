@@ -76,6 +76,8 @@ FUNCTIONS = [
     "sio_can_runtime_suspend",
     "sio_remove",
     "sio_chan_busy",
+    "sio_mailbox_off",
+    "sio_rtkit_power_cycled_return",
     "sio_halt_cpu",
     "sio_suspend",
     "sio_resume",

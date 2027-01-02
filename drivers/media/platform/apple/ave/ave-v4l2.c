@@ -806,23 +806,44 @@ static int ave_init_ctrls(struct ave_ctx *ctx)
 
 /* Queues */
 
+/* DART window of one plane: the DMA layer maps it at the next power of two. */
+static unsigned long ave_plane_window(unsigned long size)
+{
+	return roundup_pow_of_two(PAGE_ALIGN(size));
+}
+
+/* DART window of the buffers a queue has, which may be larger than its format. */
+static unsigned long ave_queue_window(struct vb2_queue *vq)
+{
+	unsigned long window = 0;
+
+	for (unsigned int i = 0; i < vq->max_num_buffers; i++) {
+		struct vb2_buffer *vb = vb2_get_buffer(vq, i);
+
+		for (unsigned int p = 0; vb && p < vb->num_planes; p++)
+			window += ave_plane_window(vb->planes[p].min_length);
+	}
+	return window;
+}
+
 static int ave_queue_setup(struct vb2_queue *vq, unsigned int *nbufs, unsigned int *nplanes,
 			   unsigned int sizes[], struct device *alloc_devs[])
 {
 	struct ave_ctx *ctx = vb2_get_drv_priv(vq);
 	const struct v4l2_pix_format_mplane *f =
 		V4L2_TYPE_IS_OUTPUT(vq->type) ? &ctx->src_fmt : &ctx->dst_fmt;
+	unsigned long budget = V4L2_TYPE_IS_OUTPUT(vq->type) ? AVE_OUTPUT_BUDGET :
+							       AVE_CAPTURE_BUDGET;
 	unsigned int have = vb2_get_num_buffers(vq);
-	unsigned long slot = 0;
+	unsigned long slot = 0, used;
 	unsigned int max;
 
 	for (unsigned int i = 0; i < f->num_planes; i++)
-		slot += roundup_pow_of_two(PAGE_ALIGN(f->plane_fmt[i].sizeimage));
-	max = (V4L2_TYPE_IS_OUTPUT(vq->type) ? AVE_OUTPUT_BUDGET :
-					       AVE_CAPTURE_BUDGET) / slot;
-
+		slot += ave_plane_window(f->plane_fmt[i].sizeimage);
+	max = budget / slot;
 	max = clamp(max, V4L2_TYPE_IS_OUTPUT(vq->type) ? AVE_MAX_SLOTS + 1U : 2U,
 		    AVE_MAX_QUEUE_BUFS);
+	budget = max(budget, max * slot);
 
 	/* Frames stay with the firmware until encoded; keep one spare. */
 	if (V4L2_TYPE_IS_OUTPUT(vq->type) && have + *nbufs < AVE_MAX_SLOTS + 1)
@@ -840,9 +861,28 @@ static int ave_queue_setup(struct vb2_queue *vq, unsigned int *nbufs, unsigned i
 	if (*nplanes) {
 		if (*nplanes != f->num_planes)
 			return -EINVAL;
-		for (unsigned int i = 0; i < f->num_planes; i++)
-			if (sizes[i] < f->plane_fmt[i].sizeimage)
+		slot = 0;
+		for (unsigned int i = 0; i < f->num_planes; i++) {
+			unsigned long plane;
+
+			if (sizes[i] < f->plane_fmt[i].sizeimage || sizes[i] > budget)
 				return -EINVAL;
+			plane = ave_plane_window(sizes[i]);
+			if (plane > budget - slot)
+				return -ENOMEM;
+			slot += plane;
+		}
+		/*
+		 * VIDIOC_CREATE_BUFS may ask for more than the format needs.
+		 * Count every buffer at its own size, and give no OUTPUT queue
+		 * that is too short to keep the firmware fed.
+		 */
+		used = ave_queue_window(vq);
+		if (used >= budget || slot > budget - used)
+			return -ENOMEM;
+		*nbufs = min(*nbufs, (budget - used) / slot);
+		if (V4L2_TYPE_IS_OUTPUT(vq->type) && have + *nbufs < AVE_MAX_SLOTS + 1)
+			return -ENOMEM;
 		return 0;
 	}
 	*nplanes = f->num_planes;
@@ -1130,7 +1170,7 @@ static int ave_session_cycled(struct ave_ctx *ctx, int (*step)(struct ave_ctx *c
 		mutex_unlock(&ave->hw_lock);
 	}
 	if (ret == -EAGAIN)
-		dev_err(ave->dev, "coprocessor did not power down; cannot restart it\n");
+		dev_err(ave->dev, "coprocessor did not power down\n");
 	return ret;
 }
 
@@ -1533,7 +1573,7 @@ static int ave_encode_one(struct ave_ctx *ctx)
 	ret = ave_sess_input(ctx, slot, src, &input_y, &input_uv);
 	if (!ret)
 		ret = ave_cmd_process(ctx, slot, src, input_y, input_uv,
-				      READ_ONCE(ctx->bitrate),
+				      ave_sess_frame_bitrate(ctx),
 				      xchg(&ctx->force_key_frame, false), last);
 	if (ret) {
 		v4l2_m2m_buf_done(src, VB2_BUF_STATE_ERROR);
@@ -2402,6 +2442,25 @@ static void ave_fmt_reqbufs(struct kunit *test, enum v4l2_buf_type type, u32 cou
 	KUNIT_ASSERT_EQ(test, vb2_is_busy(vq), !!count);
 }
 
+/* The number of buffers VIDIOC_CREATE_BUFS gave for one-plane buffers of @size, or an error. */
+static int ave_fmt_create_bufs(struct kunit *test, enum v4l2_buf_type type, u32 count, u32 size)
+{
+	struct ave_fmt_test *t = test->priv;
+	const struct v4l2_pix_format_mplane *f =
+		V4L2_TYPE_IS_OUTPUT(type) ? &t->ctx.src_fmt : &t->ctx.dst_fmt;
+	struct v4l2_create_buffers create = {
+		.count = count,
+		.memory = V4L2_MEMORY_DMABUF,
+		.format = { .type = type, .fmt.pix_mp = *f },
+	};
+	int ret;
+
+	create.format.fmt.pix_mp.plane_fmt[0].sizeimage = size;
+	scoped_guard(mutex, &t->ave.vdev_lock)
+		ret = v4l2_m2m_ioctl_create_bufs(&t->file, &t->ctx.fh, &create);
+	return ret ?: create.count;
+}
+
 static struct v4l2_format ave_fmt_request(u32 fourcc, u32 width, u32 height)
 {
 	struct v4l2_format f = {
@@ -2756,6 +2815,73 @@ static void ave_fmt_8k_stride_test(struct kunit *test)
 	}
 }
 
+/* Buffers larger than the format count at their own size, whatever the order. */
+static void ave_fmt_create_bufs_test(struct kunit *test)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_format cap = ave_fmt_request(V4L2_PIX_FMT_HEVC, 0, 0);
+	struct v4l2_format out = ave_fmt_request(V4L2_PIX_FMT_NV12, 1920, 1080);
+	struct vb2_queue *vq = v4l2_m2m_get_vq(t->ctx.fh.m2m_ctx, out.type);
+	u32 size;
+
+	ave_fmt_negotiate(test, &cap, 0);
+	ave_fmt_negotiate(test, &out, 0);
+	size = t->ctx.src_fmt.plane_fmt[0].sizeimage;
+	KUNIT_ASSERT_EQ(test, ave_plane_window(size), SZ_4M);
+
+	/* The size is the client's: too small, too large, and one that wraps. */
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 8, size - 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 8, AVE_OUTPUT_BUDGET + 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 8, U32_MAX), -EINVAL);
+	/* Fits the budget, but not as the eight frames a stream needs. */
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 8, SZ_128M), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, vb2_get_num_buffers(vq), 0);
+
+	/* The largest that do fit take all of it, also for smaller ones after them. */
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 16, SZ_64M), 8);
+	KUNIT_EXPECT_EQ(test, ave_queue_window(vq), AVE_OUTPUT_BUDGET);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 1, size), -ENOMEM);
+	ave_fmt_reqbufs(test, out.type, 0);
+
+	/* The format's own size first: larger ones get what is left. */
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 8, size), 8);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 1, 2 * size), 1);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 7, SZ_128M), 3);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 1, SZ_128M), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, out.type, 16, size), 4);
+	KUNIT_EXPECT_LE(test, ave_queue_window(vq), AVE_OUTPUT_BUDGET);
+	ave_fmt_reqbufs(test, out.type, 0);
+
+	/* CAPTURE has its own budget and needs no minimum. */
+	vq = v4l2_m2m_get_vq(t->ctx.fh.m2m_ctx, cap.type);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, cap.type, 1, U32_MAX), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, cap.type, 4, SZ_64M), 2);
+	KUNIT_EXPECT_EQ(test, ave_fmt_create_bufs(test, cap.type, 1,
+						  t->ctx.dst_fmt.plane_fmt[0].sizeimage), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, ave_queue_window(vq), AVE_CAPTURE_BUDGET);
+}
+
+static void ave_fmt_create_bufs_window_overflow_test(struct kunit *test)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_format cap = ave_fmt_request(V4L2_PIX_FMT_HEVC, 0, 0);
+	struct v4l2_format out = ave_fmt_request(V4L2_PIX_FMT_P010M, 8192, 4352);
+	struct vb2_queue *vq = v4l2_m2m_get_vq(t->ctx.fh.m2m_ctx, out.type);
+	unsigned int count = 8, planes = 2;
+	unsigned int sizes[VIDEO_MAX_PLANES] = { SZ_1G + 1, SZ_1G + 1 };
+
+	t->ave.variant = &ave_t8142;
+	KUNIT_ASSERT_TRUE(test, ave_main10_supported(&t->ave));
+	ave_fmt_negotiate(test, &cap, 0);
+	ave_fmt_negotiate(test, &out, 0);
+	KUNIT_ASSERT_EQ(test, out.fmt.pix_mp.num_planes, 2);
+	/* Both requested plane windows round to 2 GiB: never wrap the slot. */
+	KUNIT_EXPECT_EQ(test, ave_queue_setup(vq, &count, &planes, sizes, NULL),
+			-ENOMEM);
+	KUNIT_EXPECT_EQ(test, vb2_get_num_buffers(vq), 0);
+}
+
 /* A client can ask for CAPTURE buffers that hold the largest frame of its session. */
 static void ave_fmt_coded_room_test(struct kunit *test)
 {
@@ -2916,6 +3042,8 @@ static struct kunit_case ave_fmt_cases[] = {
 	KUNIT_CASE(ave_fmt_hevc_8k_t8142_test),
 	KUNIT_CASE(ave_fmt_8k_buffers_test),
 	KUNIT_CASE(ave_fmt_8k_stride_test),
+	KUNIT_CASE(ave_fmt_create_bufs_test),
+	KUNIT_CASE(ave_fmt_create_bufs_window_overflow_test),
 	KUNIT_CASE(ave_fmt_coded_room_test),
 	KUNIT_CASE(ave_fmt_codec_limit_test),
 	KUNIT_CASE(ave_fmt_colorimetry_test),

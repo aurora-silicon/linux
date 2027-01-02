@@ -166,7 +166,7 @@ life = (ROOT/'drivers/gpu/drm/apple/dcpext26-lifecycle.h').read_text().replace('
 # Put the pure state before the mock control container.
 pre = pre.replace('struct ext26_control { struct dcpext26_exchange',life+'\nstruct ext26_control { struct dcpext26_exchange')
 code = pre + '\n' + '\n'.join([
- body('drivers/gpu/drm/apple/afk.c','afk_host_idle'),
+ body('drivers/gpu/drm/apple/afk.c','afk_rings_idle'),body('drivers/gpu/drm/apple/afk.c','afk_host_idle'),
  body('drivers/gpu/drm/apple/iomfb.c','iomfb_ext26_backing_fresh'),
  body('drivers/gpu/drm/apple/iomfb_ext26.inc','ext26_control_signal'),
  body('drivers/gpu/drm/apple/iomfb_ext26.inc','iomfb_ext26_control_complete'),

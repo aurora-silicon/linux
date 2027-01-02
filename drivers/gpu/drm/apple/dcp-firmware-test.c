@@ -858,6 +858,51 @@ static void dcp_typec_routes_available_children(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_has_available_typec_routes(&parent));
 }
 
+static struct apple_dcp *dcp_fixed_phy_dcp(struct kunit *test, const char *name, const char *path)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct device_node *np = of_find_node_by_path(path);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	of_node_put_kunit(test, np);
+	dcp->dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp->dev);
+	dcp->dev->of_node = np;
+	dcp->fixed_connector_type = dcp_connector_type_from_dt(np);
+	dcp->connector_type = dcp->fixed_connector_type;
+	KUNIT_ASSERT_EQ(test, dcp->fixed_connector_type, DRM_MODE_CONNECTOR_HDMIA);
+	return dcp;
+}
+
+/*
+ * A boot loader that does not hand the HDMI output over leaves its PHY
+ * disabled. A processor that also has Type-C routes goes on without that
+ * output instead of deferring its probe; one with nothing else still waits.
+ * An enabled PHY whose driver is late is waited for, or a slow boot would
+ * lose HDMI.
+ */
+static void dcp_fixed_phy_disabled_probe(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+
+	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, dcp_fixed_phy_test), 0);
+
+	dcp = dcp_fixed_phy_dcp(test, "dcp-hybrid", "/dcp-fixed-phy-test/hybrid");
+	KUNIT_EXPECT_EQ(test, dcp_fixed_phy_get(dcp), 0);
+	KUNIT_EXPECT_NULL(test, dcp->phy);
+	KUNIT_EXPECT_EQ(test, dcp->fixed_connector_type, DRM_MODE_CONNECTOR_USB);
+	KUNIT_EXPECT_EQ(test, dcp->connector_type, DRM_MODE_CONNECTOR_USB);
+
+	dcp = dcp_fixed_phy_dcp(test, "dcp-fixed", "/dcp-fixed-phy-test/fixed-only");
+	KUNIT_EXPECT_EQ(test, dcp_fixed_phy_get(dcp), -EPROBE_DEFER);
+	KUNIT_EXPECT_EQ(test, dcp->fixed_connector_type, DRM_MODE_CONNECTOR_HDMIA);
+
+	dcp = dcp_fixed_phy_dcp(test, "dcp-late", "/dcp-fixed-phy-test/hybrid-late");
+	KUNIT_EXPECT_EQ(test, dcp_fixed_phy_get(dcp), -EPROBE_DEFER);
+	KUNIT_EXPECT_EQ(test, dcp->fixed_connector_type, DRM_MODE_CONNECTOR_HDMIA);
+}
+
 static void dcp_test_ext_idle_cleanup(void *data)
 {
 	struct apple_dcp *dcp = data;
@@ -2146,6 +2191,40 @@ static void dcp_ext272_dark_wake_keeps_stopped(struct kunit *test)
 	dcp_ext272_unbind_native(dcp);
 	KUNIT_EXPECT_FALSE(test, x->dark_held);
 }
+
+/*
+ * Through suspend-to-idle the firmware keeps running and keeps driving the PHY
+ * of its output, so the PHY's device goes on the wakeup path with the DCP's.
+ */
+static void dcp_ext272_s2idle_holds_phy(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_ext272 *x = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+	struct device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	struct device *provider = kunit_kzalloc(test, sizeof(*provider), GFP_KERNEL);
+	struct phy *phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+	unsigned long dummy_rtk = 1;
+	u32 dummy_reg = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, provider);
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	phy->dev.parent = provider;
+	dcp->dev = dev;
+	dcp->phy = phy;
+	dcp->ext272 = x;
+	dcp->rtk = (struct apple_rtkit *)&dummy_rtk;
+	dcp->coproc_reg = (void __iomem *)&dummy_reg;
+	x->running = true;
+
+	pm_suspend_clear_flags();
+	KUNIT_EXPECT_EQ(test, dcp_ext272_suspend(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, x->stopped);
+	KUNIT_EXPECT_TRUE(test, dev->power.wakeup_path);
+	KUNIT_EXPECT_TRUE(test, provider->power.wakeup_path);
+}
 #endif
 
 /*
@@ -2521,8 +2600,95 @@ static void dcp_ext_idle_fixed_phy_balance(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
 }
 
+static void dcp_firmware_j313_brightness_cap(struct kunit *test)
+{
+	static const char j313_compat[] = "apple,panel-j313\0apple,panel";
+	static const char j293_compat[] = "apple,panel-j293\0apple,panel";
+	struct property j313_prop = {
+		.name = "compatible",
+		.length = sizeof(j313_compat),
+		.value = (void *)j313_compat,
+	};
+	struct property j293_prop = {
+		.name = "compatible",
+		.length = sizeof(j293_compat),
+		.value = (void *)j293_compat,
+	};
+	struct device_node j313_np = { .properties = &j313_prop };
+	struct device_node j293_np = { .properties = &j293_prop };
+	struct device dev = { .init_name = "dcp-j313-cap-test" };
+	struct dcp_panel_identity *identity =
+		kunit_kzalloc(test, sizeof(*identity), GFP_KERNEL);
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	static const enum dcp_firmware_version capped_fws[] = {
+		DCP_FIRMWARE_V_12_3,
+		DCP_FIRMWARE_V_13_5,
+		DCP_FIRMWARE_V_14_7_TEMPLATE,
+	};
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, identity);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+
+	/* Pre-27 firmware retains the 394-nit cap on J313. */
+	for (i = 0; i < ARRAY_SIZE(capped_fws); i++) {
+		dcp->fw_compat = capped_fws[i];
+		dcp->panel_identity = NULL;
+		dcp->brightness.maximum = 420;
+		dcp->brightness.nits = 410;
+		dcp_panel_apply_j313_cap(dcp, &j313_np);
+		KUNIT_EXPECT_EQ(test, dcp->brightness.maximum, DCP_J313_MAX_NITS);
+		KUNIT_EXPECT_EQ(test, dcp->brightness.nits, (int)DCP_J313_MAX_NITS);
+	}
+
+	/* Firmware 27.x preserves the DT 420-nit maximum on J313. */
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->panel_identity = NULL;
+	dcp->brightness.maximum = 420;
+	dcp->brightness.nits = 410;
+	dcp_panel_apply_j313_cap(dcp, &j313_np);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.maximum, 420U);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.nits, 410);
+
+	/* Panel identity match obeys the same firmware gate. */
+	strscpy(identity->metadata.name, "J313", sizeof(identity->metadata.name));
+	dcp->panel_identity = identity;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->brightness.maximum = 420;
+	dcp->brightness.nits = 420;
+	dcp_panel_apply_j313_cap(dcp, NULL);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.maximum, DCP_J313_MAX_NITS);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.nits, (int)DCP_J313_MAX_NITS);
+
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->brightness.maximum = 420;
+	dcp->brightness.nits = 420;
+	dcp_panel_apply_j313_cap(dcp, NULL);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.maximum, 420U);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.nits, 420);
+
+	/* Other panels keep their DT maximum on all firmware versions. */
+	dcp->panel_identity = NULL;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->brightness.maximum = 525;
+	dcp->brightness.nits = 500;
+	dcp_panel_apply_j313_cap(dcp, &j293_np);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.maximum, 525U);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.nits, 500);
+
+	/* A J313 panel already at or below 394 nits is left untouched. */
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->brightness.maximum = 300;
+	dcp->brightness.nits = 250;
+	dcp_panel_apply_j313_cap(dcp, &j313_np);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.maximum, 300U);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.nits, 250);
+}
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
+	KUNIT_CASE(dcp_firmware_j313_brightness_cap),
 	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
 	KUNIT_CASE(dcp_firmware_27_method_admission),
 	KUNIT_CASE(dcp_firmware_27_empty_clock_table),
@@ -2539,6 +2705,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_t6034_ext_admission),
 	KUNIT_CASE(dcp_main_processor_without_panel),
 	KUNIT_CASE(dcp_typec_routes_available_children),
+	KUNIT_CASE(dcp_fixed_phy_disabled_probe),
 	KUNIT_CASE(dcp_h17p_external_refusal_disables_routes),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
 	KUNIT_CASE(dcp_ext_idle_hdmi_busy_guards),
@@ -2553,6 +2720,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
 	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),
+	KUNIT_CASE(dcp_ext272_s2idle_holds_phy),
 #endif
 	{}
 };

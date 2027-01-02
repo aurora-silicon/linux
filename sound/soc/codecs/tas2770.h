@@ -161,6 +161,7 @@ struct tas2770_priv {
 	int pdm_slot;
 	bool dac_powered;
 	bool unmuted;
+	bool sdz_reg_enabled;
 	/* The last resume did not restore the amp: no stream until one does */
 	bool restore_failed;
 	int idle_tx_mode;

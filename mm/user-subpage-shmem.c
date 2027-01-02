@@ -87,12 +87,31 @@ bool shmem_uffd_range_missing(struct folio *folio, pgoff_t index,
 			      unsigned int offset, unsigned long length)
 {
 	struct address_space *mapping = folio_mapping(folio);
-	unsigned long mask;
 
-	if (!mapping || !shmem_mapping(mapping))
+	if (!mapping || !shmem_mapping(mapping) || !length)
 		return false;
-	mask = shmem_uffd_mask(offset, length);
-	return (shmem_uffd_missing_mask(folio, index) & mask) == mask;
+	index += offset >> PAGE_SHIFT;
+	offset &= ~PAGE_MASK;
+	while (length) {
+		unsigned long size = min(length, PAGE_SIZE - offset);
+		unsigned long mask = shmem_uffd_mask(offset, size);
+
+		if (!folio_contains(folio, index) ||
+		    (shmem_uffd_missing_mask(folio, index) & mask) != mask)
+			return false;
+		index++;
+		offset = 0;
+		length -= size;
+	}
+	return true;
+}
+
+static unsigned long shmem_uffd_reason_for_missing(struct vm_area_struct *vma,
+						   bool all_missing)
+{
+	if (all_missing)
+		return userfaultfd_missing(vma) ? VM_UFFD_MISSING : 0;
+	return userfaultfd_minor(vma) ? VM_UFFD_MINOR : 0;
 }
 
 /* A coarse alias with any populated units preserves them and exposes zero holes. */
@@ -102,9 +121,105 @@ static unsigned long shmem_uffd_reason(struct vm_fault *vmf, unsigned long missi
 	struct vm_page_offset pos = vma_page_offset_at(vma, vmf->address);
 	unsigned long mask = shmem_uffd_mask(pos.offset, mm_page_size(vma->vm_mm));
 
-	if ((missing & mask) == mask)
-		return userfaultfd_missing(vma) ? VM_UFFD_MISSING : 0;
-	return userfaultfd_minor(vma) ? VM_UFFD_MINOR : 0;
+	return shmem_uffd_reason_for_missing(vma, (missing & mask) == mask);
+}
+
+/*
+ * Check whether every native index in [base, base + nr) is completely missing.
+ * Resident sibling folios are always inspected under their folio lock so
+ * subext->shmem_missing never races with shmem_uffd_prepare_folio(),
+ * shmem_uffd_mark_present(), or shmem_uffd_partial_hole(). When @locked_folio
+ * is already locked, use folio_trylock() on siblings and return -EAGAIN (with
+ * an optional referenced *@wait_folio) instead of nesting folio locks.
+ */
+static int shmem_uffd_coarse_all_missing(struct inode *inode,
+					 pgoff_t base,
+					 unsigned int nr,
+					 struct folio *locked_folio,
+					 bool *all_missing,
+					 struct folio **wait_folio)
+{
+	struct address_space *mapping = inode->i_mapping;
+	struct xarray *uffd_xa = &SHMEM_I(inode)->uffd_missing;
+	unsigned int i = 0;
+
+	if (wait_folio)
+		*wait_folio = NULL;
+	while (i < nr) {
+		pgoff_t idx = base + i;
+		struct folio *other;
+		void *entry;
+
+		if (locked_folio && folio_contains(locked_folio, idx)) {
+			if (shmem_uffd_missing_mask(locked_folio, idx) !=
+			    SHMEM_UFFD_ALL_UNITS) {
+				*all_missing = false;
+				return 0;
+			}
+			i++;
+			continue;
+		}
+
+		xa_lock_irq(&mapping->i_pages);
+		entry = xa_load(&mapping->i_pages, idx);
+		if (!entry || xa_is_internal(entry)) {
+			xa_unlock_irq(&mapping->i_pages);
+			i++;
+			continue;
+		}
+		if (xa_is_value(entry)) {
+			void *partial = xa_load(uffd_xa, idx);
+
+			xa_unlock_irq(&mapping->i_pages);
+			if (!partial ||
+			    xa_to_value(partial) != SHMEM_UFFD_ALL_UNITS) {
+				*all_missing = false;
+				return 0;
+			}
+			i++;
+			continue;
+		}
+		other = entry;
+		if (!folio_try_get(other)) {
+			xa_unlock_irq(&mapping->i_pages);
+			continue;
+		}
+		xa_unlock_irq(&mapping->i_pages);
+
+		if (locked_folio) {
+			if (!folio_trylock(other)) {
+				if (wait_folio)
+					*wait_folio = other;
+				else
+					folio_put(other);
+				return -EAGAIN;
+			}
+		} else {
+			folio_lock(other);
+		}
+
+		if (unlikely(folio_mapping(other) != mapping ||
+			     !folio_contains(other, idx))) {
+			folio_unlock(other);
+			folio_put(other);
+			continue;
+		}
+
+		while (i < nr && folio_contains(other, base + i)) {
+			if (shmem_uffd_missing_mask(other, base + i) !=
+			    SHMEM_UFFD_ALL_UNITS) {
+				folio_unlock(other);
+				folio_put(other);
+				*all_missing = false;
+				return 0;
+			}
+			i++;
+		}
+		folio_unlock(other);
+		folio_put(other);
+	}
+	*all_missing = true;
+	return 0;
 }
 
 void shmem_uffd_mark_present(struct folio *folio, pgoff_t index,
@@ -286,21 +401,60 @@ void shmem_uffd_partial_hole(struct folio *folio, loff_t start, uoff_t end)
 	}
 }
 
-int __shmem_uffd_fault_swap(struct inode *inode, pgoff_t index, void *folio,
-			    struct vm_fault *vmf, vm_fault_t *fault_type)
+static int shmem_uffd_swap_reason(struct inode *inode, pgoff_t index,
+				  void *expected, struct vm_fault *vmf,
+				  unsigned long *reason)
 {
-	unsigned long reason;
+	struct address_space *mapping = inode->i_mapping;
+	struct vm_area_struct *vma = vmf->vma;
+	struct mm_struct *mm = vma->vm_mm;
+	struct vm_page_offset pos;
+	unsigned int nr;
+	bool all_missing = false;
 	void *partial;
 
 	/* Cache identity and its persisted mask must describe the same entry. */
-	xa_lock_irq(&inode->i_mapping->i_pages);
-	if (xa_load(&inode->i_mapping->i_pages, index) != folio) {
-		xa_unlock_irq(&inode->i_mapping->i_pages);
+	xa_lock_irq(&mapping->i_pages);
+	if (xa_load(&mapping->i_pages, index) != expected) {
+		xa_unlock_irq(&mapping->i_pages);
 		return -EAGAIN;
 	}
-	partial = xa_load(&SHMEM_I(inode)->uffd_missing, index);
-	reason = shmem_uffd_reason(vmf, partial ? xa_to_value(partial) : 0);
-	xa_unlock_irq(&inode->i_mapping->i_pages);
+	if (mm_page_size(mm) <= PAGE_SIZE) {
+		partial = xa_load(&SHMEM_I(inode)->uffd_missing, index);
+		*reason = shmem_uffd_reason(vmf, partial ? xa_to_value(partial) : 0);
+		xa_unlock_irq(&mapping->i_pages);
+		return 0;
+	}
+	xa_unlock_irq(&mapping->i_pages);
+
+	pos = vma_page_offset_at(vma, vmf->address);
+	nr = mm_pte_native_pages(mm);
+	if (pos.offset || !IS_ALIGNED(pos.index, nr)) {
+		*reason = 0;
+		return 0;
+	}
+	shmem_uffd_coarse_all_missing(inode, pos.index, nr, NULL,
+				      &all_missing, NULL);
+	/* Re-verify the faulting swap entry did not change while scanning siblings. */
+	xa_lock_irq(&mapping->i_pages);
+	if (xa_load(&mapping->i_pages, index) != expected) {
+		xa_unlock_irq(&mapping->i_pages);
+		return -EAGAIN;
+	}
+	xa_unlock_irq(&mapping->i_pages);
+	*reason = shmem_uffd_reason_for_missing(vma, all_missing);
+	return 0;
+}
+
+int __shmem_uffd_fault_swap(struct inode *inode, pgoff_t index, void *folio,
+			    struct vm_fault *vmf, vm_fault_t *fault_type)
+{
+	unsigned long reason = 0;
+	int err;
+
+	err = shmem_uffd_swap_reason(inode, index, folio, vmf, &reason);
+	if (err)
+		return err;
 	if (reason) {
 		*fault_type = handle_userfault(vmf, reason);
 		return 1;
@@ -308,15 +462,103 @@ int __shmem_uffd_fault_swap(struct inode *inode, pgoff_t index, void *folio,
 	return 0;
 }
 
-bool __shmem_uffd_fault_folio(struct folio *folio, pgoff_t index,
-			      struct vm_fault *vmf, vm_fault_t *fault_type)
+static int shmem_uffd_folio_reason(struct folio *folio, pgoff_t index,
+				   struct vm_fault *vmf, unsigned long *reason,
+				   struct folio **wait_folio)
 {
-	unsigned long reason = shmem_uffd_reason(vmf,
-					shmem_uffd_missing_mask(folio, index));
+	struct vm_area_struct *vma = vmf->vma;
+	struct mm_struct *mm = vma->vm_mm;
 
+	if (wait_folio)
+		*wait_folio = NULL;
+	if (mm_page_size(mm) > PAGE_SIZE) {
+		struct vm_page_offset pos = vma_page_offset_at(vma, vmf->address);
+		unsigned int nr = mm_pte_native_pages(mm);
+		bool all_missing;
+
+		if (pos.offset || !IS_ALIGNED(pos.index, nr)) {
+			*reason = 0;
+			return 0;
+		}
+		if (folio_contains(folio, pos.index) &&
+		    folio_contains(folio, pos.index + nr - 1)) {
+			all_missing = shmem_uffd_range_missing(folio, pos.index,
+							       0,
+							       mm_page_size(mm));
+		} else {
+			struct address_space *mapping = folio_mapping(folio);
+			int err;
+
+			if (!mapping || !shmem_mapping(mapping)) {
+				*reason = 0;
+				return 0;
+			}
+			err = shmem_uffd_coarse_all_missing(mapping->host,
+							    pos.index, nr,
+							    folio, &all_missing,
+							    wait_folio);
+			if (err)
+				return err;
+		}
+		*reason = shmem_uffd_reason_for_missing(vma, all_missing);
+		return 0;
+	}
+	*reason = shmem_uffd_reason(vmf, shmem_uffd_missing_mask(folio, index));
+	return 0;
+}
+
+int __shmem_uffd_fault_folio(struct folio *folio, pgoff_t index,
+			     struct vm_fault *vmf, vm_fault_t *fault_type)
+{
+	struct folio *wait_folio = NULL;
+	unsigned long reason = 0;
+	int err;
+
+	err = shmem_uffd_folio_reason(folio, index, vmf, &reason, &wait_folio);
+	if (err) {
+		folio_unlock(folio);
+		folio_put(folio);
+		if (wait_folio) {
+			folio_wait_locked(wait_folio);
+			folio_put(wait_folio);
+		}
+		return err;
+	}
 	if (reason) {
 		folio_unlock(folio);
 		folio_put(folio);
+		*fault_type = handle_userfault(vmf, reason);
+		return 1;
+	}
+	return 0;
+}
+
+static unsigned long shmem_uffd_hole_reason(struct inode *inode,
+					    struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct mm_struct *mm = vma->vm_mm;
+
+	if (mm_page_size(mm) > PAGE_SIZE) {
+		struct vm_page_offset pos = vma_page_offset_at(vma, vmf->address);
+		unsigned int nr = mm_pte_native_pages(mm);
+		bool all_missing = false;
+
+		if (pos.offset || !IS_ALIGNED(pos.index, nr))
+			return 0;
+		shmem_uffd_coarse_all_missing(inode, pos.index, nr, NULL,
+					      &all_missing, NULL);
+		return shmem_uffd_reason_for_missing(vma, all_missing);
+	}
+	return userfaultfd_missing(vma) ? VM_UFFD_MISSING : 0;
+}
+
+bool __shmem_uffd_fault_hole(struct inode *inode, struct vm_fault *vmf,
+			     vm_fault_t *fault_type)
+{
+	unsigned long reason = shmem_uffd_hole_reason(inode, vmf);
+
+	if (reason) {
 		*fault_type = handle_userfault(vmf, reason);
 		return true;
 	}
@@ -501,3 +743,7 @@ vm_fault_t shmem_subpage_fault(struct vm_fault *vmf)
 		return ret | VM_FAULT_LOCKED;
 	}
 }
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST) && IS_ENABLED(CONFIG_USERFAULTFD)
+#include "user-subpage-shmem-test.c"
+#endif

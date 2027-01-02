@@ -885,6 +885,43 @@ static bool apple_nvme_has_stale(struct apple_nvme *anv)
 	return iter.found;
 }
 
+static bool apple_nvme_req_has_dma(struct apple_nvme *anv, struct request *req)
+{
+	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
+
+	return apple_nvme_tcb_stale_held(anv, iod) ||
+	       blk_rq_nr_phys_segments(req) ||
+	       iod->cmd.common.dptr.prp1 || iod->tcb_aes;
+}
+
+static bool apple_nvme_mark_stale_dma(struct request *req, void *data)
+{
+	struct apple_nvme *anv = data;
+	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
+
+	if (blk_mq_request_started(req) && !blk_mq_request_completed(req) &&
+	    !apple_nvme_tcb_stale_held(anv, iod) &&
+	    apple_nvme_req_has_dma(anv, req)) {
+		iod->tcb_stale = true;
+		iod->tcb_stale_stops = atomic_read(&anv->stops);
+	}
+	return true;
+}
+
+static void apple_nvme_mark_tagsets_stale_dma(struct apple_nvme *anv)
+{
+	struct blk_mq_tag_set *sets[] = {
+		anv->ctrl.tagset, anv->ctrl.admin_tagset,
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(sets); i++) {
+		if (!sets[i])
+			continue;
+		blk_mq_tagset_busy_iter(sets[i], apple_nvme_mark_stale_dma, anv);
+	}
+}
+
 /*
  * The linear submission queue has a TCB and a queue entry per tag, so filling
  * them needs no lock. The command is issued by apple_nvme_ring_locked().
@@ -1944,7 +1981,9 @@ static int apple_nvme_init_request(struct blk_mq_tag_set *set,
  * The end of a disable: the last chance to complete requests, then the
  * cancel. A stop is counted only after the last poll, so that a TCB that
  * fails to invalidate in it is fenced by this stop: the controller has
- * already stopped. Without a stop, such a request stays in flight.
+ * already stopped. Without a stop, any remaining started DMA-bearing
+ * request is also marked stale at the current stop count so it stays
+ * pinned until ANS resets or the controller is quarantined.
  */
 static void apple_nvme_reap_and_cancel(struct apple_nvme *anv, bool stopped)
 {
@@ -1952,6 +1991,8 @@ static void apple_nvme_reap_and_cancel(struct apple_nvme *anv, bool stopped)
 	apple_nvme_handle_cq(&anv->adminq, true);
 	if (stopped)
 		apple_nvme_count_stop(anv);
+	else
+		apple_nvme_mark_tagsets_stale_dma(anv);
 	apple_nvme_cancel_tagsets(anv);
 }
 
@@ -1974,86 +2015,18 @@ static void apple_nvme_start_freeze(struct apple_nvme *anv)
 {
 	enum nvme_ctrl_state state = nvme_ctrl_state(&anv->ctrl);
 
-	if ((state == NVME_CTRL_LIVE || state == NVME_CTRL_RESETTING) &&
+	if ((state == NVME_CTRL_LIVE || state == NVME_CTRL_RESETTING ||
+	     (state == NVME_CTRL_DELETING &&
+	      READ_ONCE(anv->final_shutdown_start))) &&
 	    !test_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags))
 		nvme_start_freeze(&anv->ctrl);
-}
-
-static void apple_nvme_disable_legacy(struct apple_nvme *anv, bool shutdown)
-{
-	u32 csts = readl(anv->mmio_nvme + NVME_REG_CSTS);
-	bool dead = false, stopped = false;
-	unsigned long flags;
-
-	if (apple_rtkit_is_crashed(anv->rtk))
-		dead = true;
-	if (!(csts & NVME_CSTS_RDY))
-		dead = true;
-	if (csts & NVME_CSTS_CFS)
-		dead = true;
-
-	apple_nvme_start_freeze(anv);
-
-	/*
-	 * Give the controller a chance to complete all entered requests if
-	 * doing a safe shutdown.
-	 */
-	if (!dead && shutdown && test_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags))
-		nvme_wait_freeze_timeout(&anv->ctrl);
-
-	nvme_quiesce_io_queues(&anv->ctrl);
-
-	if (!dead) {
-		if (apple_nvme_queue_enabled(&anv->ioq))
-			apple_nvme_remove_ioq(anv, shutdown);
-
-		/*
-		 * Always disable the NVMe controller after shutdown.
-		 * We need to do this to bring it back up later anyway, and we
-		 * can't do it while the firmware is not running (e.g. in the
-		 * resume reset path before RTKit is initialized), so for Apple
-		 * controllers it makes sense to unconditionally do it here.
-		 * Additionally, this sequence of events is reliable, while
-		 * others (like disabling after bringing back the firmware on
-		 * resume) seem to run into trouble under some circumstances.
-		 *
-		 * Both U-Boot and m1n1 also use this convention (i.e. an ANS
-		 * NVMe controller is handed off with firmware shut down, in an
-		 * NVMe disabled state, after a clean shutdown).
-		 */
-		if (shutdown)
-			nvme_disable_ctrl(&anv->ctrl, shutdown);
-		stopped = !nvme_disable_ctrl(&anv->ctrl, false);
-	}
-
-	apple_nvme_disable_queue(&anv->ioq);
-	apple_nvme_disable_queue(&anv->adminq);
-	mb(); /* ensure that nvme_queue_rq() sees that enabled is cleared */
-	nvme_quiesce_admin_queue(&anv->ctrl);
-
-	apple_nvme_reap_and_cancel(anv, stopped);
-
-	spin_lock_irqsave(&anv->lock, flags);
-	WRITE_ONCE(anv->irq_inflight, 0);
-	WRITE_ONCE(anv->admin_inflight, 0);
-	WRITE_ONCE(anv->polled_cqes, false);
-	spin_unlock_irqrestore(&anv->lock, flags);
-	hrtimer_cancel(&anv->late_cqe_timer);
-
-	/*
-	 * The driver will not be starting up queues again if shutting down so
-	 * must flush all entered requests to their failed completion to avoid
-	 * deadlocking blk-mq hot-cpu notifier.
-	 */
-	if (shutdown) {
-		nvme_unquiesce_io_queues(&anv->ctrl);
-		nvme_unquiesce_admin_queue(&anv->ctrl);
-	}
 }
 
 void apple_nvme_quarantine(struct apple_nvme *anv, int error)
 {
 	int i;
+
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_quarantine, anv, error);
 
 	/* Called under disable_lock after both dispatch queues are quiesced. */
 	WRITE_ONCE(anv->quarantined, true);
@@ -2354,18 +2327,116 @@ static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 	return 0;
 }
 
+static int apple_nvme_disable_legacy_locked(struct apple_nvme *anv,
+					    bool shutdown)
+{
+	u32 cc = readl(anv->mmio_nvme + NVME_REG_CC);
+	u32 csts = readl(anv->mmio_nvme + NVME_REG_CSTS);
+	bool dead = false, stopped = false;
+	unsigned long flags;
+
+	lockdep_assert_held(&anv->disable_lock);
+	if (apple_nvme_m5_retained(anv))
+		return -EIO;
+
+	WRITE_ONCE(anv->legacy_disabling, true);
+
+	if (apple_nvme_shn_crashed(anv))
+		dead = true;
+	if (!(csts & NVME_CSTS_RDY))
+		dead = true;
+	if (csts & NVME_CSTS_CFS)
+		dead = true;
+
+	apple_nvme_start_freeze(anv);
+
+	/*
+	 * Give the controller a chance to complete all entered requests if
+	 * doing a safe shutdown.
+	 */
+	if (!dead && shutdown && test_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags))
+		nvme_wait_freeze_timeout(&anv->ctrl);
+
+	nvme_quiesce_io_queues(&anv->ctrl);
+
+	if (!dead) {
+		if (apple_nvme_queue_enabled(&anv->ioq))
+			apple_nvme_remove_ioq(anv, false);
+
+		/*
+		 * Always disable the NVMe controller after shutdown.
+		 * We need to do this to bring it back up later anyway, and we
+		 * can't do it while the firmware is not running (e.g. in the
+		 * resume reset path before RTKit is initialized), so for Apple
+		 * controllers it makes sense to unconditionally do it here.
+		 * Additionally, this sequence of events is reliable, while
+		 * others (like disabling after bringing back the firmware on
+		 * resume) seem to run into trouble under some circumstances.
+		 *
+		 * Both U-Boot and m1n1 also use this convention (i.e. an ANS
+		 * NVMe controller is handed off with firmware shut down, in an
+		 * NVMe disabled state, after a clean shutdown).
+		 */
+		if (shutdown)
+			nvme_disable_ctrl(&anv->ctrl, shutdown);
+		stopped = !apple_nvme_stop_ctrl(anv);
+	} else if (!(cc & NVME_CC_ENABLE) && !(csts & NVME_CSTS_RDY)) {
+		stopped = true;
+	} else {
+		/*
+		 * CFS and firmware crashes are not DMA fences: still clear
+		 * CC.EN and check CSTS.RDY before deciding whether in-flight
+		 * stale TCBs are fenced.
+		 */
+		stopped = !apple_nvme_stop_ctrl(anv);
+	}
+
+	apple_nvme_disable_queue(&anv->ioq);
+	apple_nvme_disable_queue(&anv->adminq);
+	mb(); /* ensure that nvme_queue_rq() sees that enabled is cleared */
+	nvme_quiesce_admin_queue(&anv->ctrl);
+
+	apple_nvme_reap_and_cancel(anv, stopped);
+
+	spin_lock_irqsave(&anv->lock, flags);
+	WRITE_ONCE(anv->irq_inflight, 0);
+	WRITE_ONCE(anv->admin_inflight, 0);
+	WRITE_ONCE(anv->polled_cqes, false);
+	spin_unlock_irqrestore(&anv->lock, flags);
+	hrtimer_cancel(&anv->late_cqe_timer);
+
+	/*
+	 * A shutdown/remove/suspend disable has no ANS reset coming to fence
+	 * requests whose TCB failed to invalidate while the controller refused
+	 * to stop. Quarantine them instead of unquiescing and destroying the
+	 * queues under live DMA.
+	 */
+	if (shutdown && apple_nvme_has_stale(anv)) {
+		apple_nvme_quarantine(anv, -EIO);
+		WRITE_ONCE(anv->legacy_disabling, false);
+		return -EIO;
+	}
+
+	/*
+	 * The driver will not be starting up queues again if shutting down so
+	 * must flush all entered requests to their failed completion to avoid
+	 * deadlocking blk-mq hot-cpu notifier.
+	 */
+	if (shutdown) {
+		nvme_unquiesce_io_queues(&anv->ctrl);
+		nvme_unquiesce_admin_queue(&anv->ctrl);
+	}
+	WRITE_ONCE(anv->legacy_disabling, false);
+	return 0;
+}
+
 static int apple_nvme_disable(struct apple_nvme *anv, bool shutdown)
 {
 	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_disable, anv, shutdown);
 
-	if (!anv->hw->needs_ioq_registers) {
-		/* A quarantined controller keeps everything, as post-M4. */
-		if (apple_nvme_m5_retained(anv))
-			return -EIO;
-		apple_nvme_disable_legacy(anv, shutdown);
-		return 0;
-	}
 	guard(mutex)(&anv->disable_lock);
+	if (!anv->hw->needs_ioq_registers)
+		return apple_nvme_disable_legacy_locked(anv, shutdown);
 	return apple_nvme_disable_locked(anv, shutdown);
 }
 
@@ -2409,7 +2480,10 @@ static void apple_nvme_recovery_work(struct work_struct *work)
 	    apple_nvme_m5_fenced(anv))
 		goto done;
 	mutex_lock(&anv->disable_lock);
-	ret = apple_nvme_disable_locked(anv, false);
+	if (anv->hw->needs_ioq_registers)
+		ret = apple_nvme_disable_locked(anv, false);
+	else
+		ret = apple_nvme_disable_legacy_locked(anv, false);
 	/*
 	 * Without restart, this stop aborts an initialization, and no reset
 	 * follows. The requests it cancelled have been requeued; let them
@@ -2453,7 +2527,7 @@ static enum blk_eh_timer_return apple_nvme_timeout(struct request *req)
 	 * completion queue before applying the non-live fast-fail rule so a lost
 	 * interrupt cannot turn a completed initialization command into a reset.
 	 */
-	if (!apple_rtkit_is_crashed(anv->rtk) && !(csts & NVME_CSTS_CFS)) {
+	if (!apple_nvme_shn_crashed(anv) && !(csts & NVME_CSTS_CFS)) {
 		apple_nvme_handle_cq(q, false);
 		if (blk_mq_request_completed(req)) {
 			dev_warn(anv->dev,
@@ -2507,20 +2581,9 @@ static enum blk_eh_timer_return apple_nvme_timeout(struct request *req)
 	}
 
 	if (state != NVME_CTRL_LIVE) {
-		/*
-		 * From rdma.c:
-		 * If we are resetting, connecting or deleting we should
-		 * complete immediately because we may block controller
-		 * teardown or setup sequence
-		 * - ctrl disable/shutdown fabrics requests
-		 * - connect requests
-		 * - initialization admin requests
-		 * - I/O requests that entered after unquiescing and
-		 *   the controller stopped responding
-		 *
-		 * All other requests should be cancelled by the error
-		 * recovery work, so it's fine that we fail it here.
-		 */
+		bool disabling = state == NVME_CTRL_RESETTING ||
+				 READ_ONCE(anv->legacy_disabling);
+
 		dev_warn(anv->dev,
 			 "I/O %d(aq:%d) timeout in state %d CC=0x%08x CSTS=0x%08x CQ=%u/%u status=0x%04x cid=%u\n",
 			 req->tag, q->is_adminq, state, cc, csts,
@@ -2528,19 +2591,48 @@ static enum blk_eh_timer_return apple_nvme_timeout(struct request *req)
 			 apple_nvme_cq_phase(cq_state),
 			 le16_to_cpu(READ_ONCE(cqe->status)),
 			 READ_ONCE(cqe->command_id));
+		/*
+		 * While RESETTING or inside apple_nvme_disable_legacy_locked(),
+		 * the owning disable path already stops the controller and
+		 * fences I/O requests under disable_lock. Only an admin command
+		 * (such as Delete SQ/CQ in apple_nvme_remove_ioq()) can block
+		 * that disable path itself from reaching apple_nvme_stop_ctrl().
+		 */
+		if (disabling && !q->is_adminq)
+			return BLK_EH_RESET_TIMER;
 		if (blk_mq_request_started(req) &&
 		    !blk_mq_request_completed(req)) {
 			unsigned long flags;
+			bool need_stop = (cc & NVME_CC_ENABLE) ||
+					 (csts & NVME_CSTS_RDY) ||
+					 apple_nvme_tcb_stale_held(anv, iod);
+			bool has_dma = apple_nvme_req_has_dma(anv, req);
 
 			/*
-			 * A request with a stale TCB is released only after a
-			 * stop. Try one; without it, keep the request and the
-			 * controller.
+			 * Never unmap or complete a timed-out request while
+			 * CC.EN/CSTS.RDY is still active or its TCB is stale.
+			 * Stop the controller first; if it refuses to stop,
+			 * retain any DMA-bearing request until ANS resets and
+			 * avoid taking disable_lock while a legacy disable is
+			 * already in progress.
 			 */
-			if (iod->tcb_stale && !nvme_disable_ctrl(&anv->ctrl, false))
-				apple_nvme_count_stop(anv);
+			if (need_stop) {
+				if (!apple_nvme_stop_ctrl(anv)) {
+					apple_nvme_count_stop(anv);
+				} else if (has_dma || !disabling) {
+					if (!iod->tcb_stale) {
+						iod->tcb_stale = true;
+						iod->tcb_stale_stops =
+							atomic_read(&anv->stops);
+					}
+					if (!disabling)
+						apple_nvme_quarantine_legacy(anv);
+					return BLK_EH_RESET_TIMER;
+				}
+			}
 			if (apple_nvme_tcb_stale_held(anv, iod)) {
-				apple_nvme_quarantine_legacy(anv);
+				if (!disabling)
+					apple_nvme_quarantine_legacy(anv);
 				return BLK_EH_RESET_TIMER;
 			}
 			spin_lock_irqsave(&anv->lock, flags);
@@ -2554,8 +2646,10 @@ static enum blk_eh_timer_return apple_nvme_timeout(struct request *req)
 	}
 
 	/*
-	 * aborting commands isn't supported which leaves a full reset as our
-	 * only option here
+	 * Aborting commands isn't supported, so transition to RESETTING and
+	 * hand the disable + reset to recovery_work so concurrent timeouts or
+	 * suspend cannot race apple_nvme_disable_legacy_locked() and
+	 * cancellation does not run inline inside the timeout callback.
 	 */
 	dev_warn(anv->dev,
 		 "I/O %d(aq:%d) timeout: resetting controller CC=0x%08x CSTS=0x%08x CQ=%u/%u status=0x%04x cid=%u\n",
@@ -2563,10 +2657,18 @@ static enum blk_eh_timer_return apple_nvme_timeout(struct request *req)
 		 apple_nvme_cq_phase(cq_state),
 		 le16_to_cpu(READ_ONCE(cqe->status)),
 		 READ_ONCE(cqe->command_id));
-	nvme_req(req)->flags |= NVME_REQ_CANCELLED;
-	apple_nvme_disable(anv, false);
-	nvme_reset_ctrl(&anv->ctrl);
-	return BLK_EH_DONE;
+	if (!READ_ONCE(anv->removing) &&
+	    !test_and_set_bit(APPLE_NVME_RECOVERY_PENDING, &anv->recovery_flags)) {
+		anv->recover_to_live =
+			nvme_change_ctrl_state(&anv->ctrl, NVME_CTRL_RESETTING);
+		if (!anv->recover_to_live) {
+			clear_bit(APPLE_NVME_RECOVERY_PENDING,
+				  &anv->recovery_flags);
+			return BLK_EH_RESET_TIMER;
+		}
+		queue_work(system_dfl_wq, &anv->recovery_work);
+	}
+	return BLK_EH_RESET_TIMER;
 }
 
 static int apple_nvme_poll(struct blk_mq_hw_ctx *hctx,
@@ -2824,8 +2926,11 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 			goto rtkit_ready;
 		}
 		/* reset the controller if it is enabled */
-		if (anv->ctrl.ctrl_config & NVME_CC_ENABLE)
-			apple_nvme_disable_legacy(anv, false);
+		if (anv->ctrl.ctrl_config & NVME_CC_ENABLE) {
+			ret = apple_nvme_disable(anv, false);
+			if (ret)
+				goto out;
+		}
 		dev_dbg(anv->dev, "Trying to shut down RTKit before reset.");
 		ret = apple_nvme_rtkit_shutdown(anv);
 		if (ret)
@@ -4154,6 +4259,7 @@ static void apple_nvme_shutdown(struct platform_device *pdev)
 	}
 	WRITE_ONCE(anv->final_shutdown_start, ktime_get());
 	apple_nvme_set_reset_ready(anv, false);
+	nvme_change_ctrl_state(&anv->ctrl, NVME_CTRL_DELETING);
 	flush_delayed_work(&anv->flush_dwork);
 	if (apple_nvme_disable(anv, true))
 		return;
@@ -4376,7 +4482,8 @@ static int apple_nvme_resume(struct device *dev)
 			WRITE_ONCE(anv->fw_sleep_restart, true);
 		anv->fw_sleep_idled = false;
 	}
-	return nvme_reset_ctrl(&anv->ctrl);
+	WRITE_ONCE(anv->suspended, false);
+	return nvme_try_sched_reset(&anv->ctrl);
 }
 
 /*
@@ -4496,7 +4603,8 @@ static void apple_nvme_restart_refused(struct apple_nvme *anv, bool idled)
 			WRITE_ONCE(anv->t8122_warm_refused, true);
 		WRITE_ONCE(anv->fw_sleep_restart, true);
 	}
-	nvme_reset_ctrl(&anv->ctrl);
+	WRITE_ONCE(anv->suspended, false);
+	nvme_try_sched_reset(&anv->ctrl);
 }
 
 static int apple_nvme_suspend(struct device *dev)
@@ -4545,14 +4653,22 @@ static int apple_nvme_suspend(struct device *dev)
 			return -EBUSY;
 		}
 		WRITE_ONCE(anv->suspended, true);
+	} else {
+		if (!nvme_change_ctrl_state(&anv->ctrl, NVME_CTRL_RESETTING))
+			return -EBUSY;
+		WRITE_ONCE(anv->suspended, true);
 	}
 	if (do_shn) {
 		anv->sleep_failed = apple_nvme_sleep_quiesce(anv);
 	} else {
 		ret = apple_nvme_disable(anv, true);
-		if (ret)
+		if (ret) {
+			WRITE_ONCE(anv->suspended, false);
 			return ret;
+		}
 	}
+	if (!anv->hw->needs_ioq_registers)
+		cancel_work_sync(&anv->recovery_work);
 	/*
 	 * Only the NVMe controller was disabled. Its owned RTKit session stays
 	 * live, so resume rebuilds queues without clearing CPU_CONTROL.RUN.

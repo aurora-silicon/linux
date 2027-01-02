@@ -814,6 +814,96 @@ static void avd_hevc_dblk_inst_test(struct kunit *test)
 	}
 }
 
+static void avd_hevc_monochrome_done_test(struct kunit *test)
+{
+	size_t grey_offset = 0;
+	bool grey_10bit = true, busy = true, mono = true;
+
+	/* 8-bit 4:0:0 DONE schedules neutral NV12 chroma fill and clears bank. */
+	KUNIT_ASSERT_EQ(test,
+			avd_hevc_kunit_monochrome_done(true,
+						       AVD_IMG_FMT_420_8BIT,
+						       192, 128,
+						       VB2_BUF_STATE_DONE,
+						       &grey_offset,
+						       &grey_10bit,
+						       &busy, &mono),
+			0);
+	KUNIT_EXPECT_EQ(test, grey_offset, (size_t)192 * 128);
+	KUNIT_EXPECT_FALSE(test, grey_10bit);
+	KUNIT_EXPECT_FALSE(test, busy);
+	KUNIT_EXPECT_FALSE(test, mono);
+
+	/* 10-bit 4:0:0 DONE schedules neutral P010 chroma fill. */
+	KUNIT_ASSERT_EQ(test,
+			avd_hevc_kunit_monochrome_done(true,
+						       AVD_IMG_FMT_420_10BIT,
+						       384, 128,
+						       VB2_BUF_STATE_DONE,
+						       &grey_offset,
+						       &grey_10bit,
+						       &busy, &mono),
+			0);
+	KUNIT_EXPECT_EQ(test, grey_offset, (size_t)384 * 128);
+	KUNIT_EXPECT_TRUE(test, grey_10bit);
+	KUNIT_EXPECT_FALSE(test, busy);
+	KUNIT_EXPECT_FALSE(test, mono);
+
+	/* Failed 4:0:0 picture must clear pre-seeded grey chroma state. */
+	grey_offset = (size_t)384 * 128;
+	grey_10bit = true;
+	KUNIT_ASSERT_EQ(test,
+			avd_hevc_kunit_monochrome_done(true,
+						       AVD_IMG_FMT_420_10BIT,
+						       384, 128,
+						       VB2_BUF_STATE_ERROR,
+						       &grey_offset,
+						       &grey_10bit,
+						       &busy, &mono),
+			0);
+	KUNIT_EXPECT_EQ(test, grey_offset, (size_t)0);
+	KUNIT_EXPECT_FALSE(test, grey_10bit);
+	KUNIT_EXPECT_FALSE(test, busy);
+	KUNIT_EXPECT_FALSE(test, mono);
+
+	/*
+	 * Non-monochrome 4:2:0 DONE on a held CAPTURE buffer must clear stale
+	 * grey chroma fill state left by a prior 4:0:0 slice.
+	 */
+	grey_offset = (size_t)384 * 128;
+	grey_10bit = true;
+	KUNIT_ASSERT_EQ(test,
+			avd_hevc_kunit_monochrome_done(false,
+						       AVD_IMG_FMT_420_8BIT,
+						       192, 128,
+						       VB2_BUF_STATE_DONE,
+						       &grey_offset,
+						       &grey_10bit,
+						       &busy, &mono),
+			0);
+	KUNIT_EXPECT_EQ(test, grey_offset, (size_t)0);
+	KUNIT_EXPECT_FALSE(test, grey_10bit);
+	KUNIT_EXPECT_FALSE(test, busy);
+	KUNIT_EXPECT_FALSE(test, mono);
+
+	/* Non-monochrome 4:2:0 ERROR must also clear pre-seeded grey state. */
+	grey_offset = (size_t)192 * 128;
+	grey_10bit = true;
+	KUNIT_ASSERT_EQ(test,
+			avd_hevc_kunit_monochrome_done(false,
+						       AVD_IMG_FMT_420_8BIT,
+						       192, 128,
+						       VB2_BUF_STATE_ERROR,
+						       &grey_offset,
+						       &grey_10bit,
+						       &busy, &mono),
+			0);
+	KUNIT_EXPECT_EQ(test, grey_offset, (size_t)0);
+	KUNIT_EXPECT_FALSE(test, grey_10bit);
+	KUNIT_EXPECT_FALSE(test, busy);
+	KUNIT_EXPECT_FALSE(test, mono);
+}
+
 static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE_PARAM(avd_hevc_geometry_test, avd_hevc_geometry_gen_params),
 	KUNIT_CASE(avd_hevc_sps_fmt_init_test),
@@ -830,6 +920,7 @@ static struct kunit_case avd_hevc_test_cases[] = {
 			 avd_hevc_tile_slices_gen_params),
 	KUNIT_CASE(avd_hevc_preamble_error_completes_request_test),
 	KUNIT_CASE(avd_hevc_dblk_inst_test),
+	KUNIT_CASE(avd_hevc_monochrome_done_test),
 	{}
 };
 

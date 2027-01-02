@@ -31,6 +31,7 @@
 #include "afk.h"
 #include "dcp.h"
 #include "dcp-edr.h"
+#include "dcp-hdmi.h"
 #include "dcp-internal.h"
 #include "dcp-lifecycle.h"
 #include "iomfb-properties.h"
@@ -680,6 +681,8 @@ void dcp_v14_external_hotplug(struct apple_dcp *dcp, bool connected)
 	if (!connector)
 		return;
 	apple_connector_edid_set_live(connector, connected);
+	if (connected)
+		dcp_hdmi_replugged(dcp);
 	action = dcp_mode_hotplug(&dcp->mode_state, connected, &connector->connected);
 	if (connected && !READ_ONCE(dcp->mode_state.valid) &&
 	    !READ_ONCE(dcp->mode_state.changing))

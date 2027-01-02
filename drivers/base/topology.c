@@ -171,13 +171,32 @@ static struct attribute *default_attrs[] = {
 static umode_t topology_is_visible(struct kobject *kobj,
 				   struct attribute *attr, int unused)
 {
+#ifdef CONFIG_GENERIC_ARCH_TOPOLOGY
+	if (attr == &dev_attr_die_id.attr && topology_die_id(kobj_to_dev(kobj)->id) < 0)
+		return 0;
+#endif
 	if (attr == &dev_attr_ppin.attr && !topology_ppin(kobj_to_dev(kobj)->id))
 		return 0;
 
 	return attr->mode;
 }
 
+#ifdef CONFIG_GENERIC_ARCH_TOPOLOGY
+static umode_t topology_bin_is_visible(struct kobject *kobj,
+				       const struct bin_attribute *attr, int unused)
+{
+	if ((attr == &bin_attr_die_cpus || attr == &bin_attr_die_cpus_list) &&
+	    topology_die_id(kobj_to_dev(kobj)->id) < 0)
+		return 0;
+
+	return attr->attr.mode;
+}
+#endif
+
 static const struct attribute_group topology_attr_group = {
+#ifdef CONFIG_GENERIC_ARCH_TOPOLOGY
+	.is_bin_visible = topology_bin_is_visible,
+#endif
 	.attrs = default_attrs,
 	.bin_attrs = bin_attrs,
 	.is_visible = topology_is_visible,

@@ -29,6 +29,7 @@
 #include <linux/irqchip/irq-msi-lib.h>
 #include <linux/irqdomain.h>
 #include <linux/list.h>
+#include <linux/log2.h>
 #include <linux/module.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/msi.h>
@@ -36,6 +37,7 @@
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
+#include <linux/overflow.h>
 #include <linux/pci-apple.h>
 #include <linux/soc/apple/pci-apple-piodma.h>
 #include <linux/pci-ecam.h>
@@ -599,6 +601,22 @@ static struct irq_chip apple_msi_bottom_chip = {
 	.irq_compose_msi_msg	= apple_msi_compose_msg,
 };
 
+static int apple_msi_validate_config(const struct irq_fwspec *fwspec, u32 nvecs)
+{
+	u32 last_irq;
+
+	if (!nvecs || nvecs >= PORT_MSIMAP_ENABLE)
+		return -EINVAL;
+	if (fwspec->param_count < 2 ||
+	    fwspec->param_count > IRQ_DOMAIN_IRQ_SPEC_PARAMS)
+		return -EINVAL;
+	if (check_add_overflow(fwspec->param[fwspec->param_count - 2],
+			       nvecs - 1, &last_irq))
+		return -EINVAL;
+
+	return 0;
+}
+
 static int apple_msi_domain_alloc(struct irq_domain *domain, unsigned int virq,
 				  unsigned int nr_irqs, void *args)
 {
@@ -606,6 +624,12 @@ static int apple_msi_domain_alloc(struct irq_domain *domain, unsigned int virq,
 	struct irq_fwspec fwspec = pcie->fwspec;
 	unsigned int i;
 	int ret, hwirq;
+
+	if (!nr_irqs || !is_power_of_2(nr_irqs))
+		return -EINVAL;
+	if (fwspec.param_count < 2 ||
+	    fwspec.param_count > IRQ_DOMAIN_IRQ_SPEC_PARAMS)
+		return -EINVAL;
 
 	mutex_lock(&pcie->lock);
 	if (apple_radio_writer_closed(pcie)) {
@@ -654,13 +678,17 @@ static void apple_msi_domain_free(struct irq_domain *domain, unsigned int virq,
 	struct irq_data *d = irq_domain_get_irq_data(domain, virq);
 	struct apple_pcie *pcie = domain->host_data;
 
-	mutex_lock(&pcie->lock);
-	if (apple_radio_writer_closed(pcie))
-		apple_pcie_radio_terminal();
+	if (d && nr_irqs) {
+		mutex_lock(&pcie->lock);
+		if (apple_radio_writer_closed(pcie))
+			apple_pcie_radio_terminal();
 
-	bitmap_release_region(pcie->bitmap, d->hwirq, order_base_2(nr_irqs));
+		bitmap_release_region(pcie->bitmap, d->hwirq,
+				      order_base_2(nr_irqs));
+		mutex_unlock(&pcie->lock);
+	}
 
-	mutex_unlock(&pcie->lock);
+	irq_domain_free_irqs_common(domain, virq, nr_irqs);
 }
 
 static const struct irq_domain_ops apple_msi_domain_ops = {
@@ -4591,6 +4619,11 @@ static int apple_msi_init(struct apple_pcie *pcie)
 	of_phandle_args_to_fwspec(args.np, args.args, args.args_count,
 				  &pcie->fwspec);
 	of_node_put(args.np);
+
+	ret = apple_msi_validate_config(&pcie->fwspec, pcie->nvecs);
+	if (ret)
+		return dev_err_probe(pcie->dev, ret,
+				     "invalid MSI configuration\n");
 
 	pcie->bitmap = devm_bitmap_zalloc(pcie->dev, pcie->nvecs, GFP_KERNEL);
 	if (!pcie->bitmap)

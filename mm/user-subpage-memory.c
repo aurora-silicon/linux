@@ -316,8 +316,8 @@ out:
 
 static void zap_present_subpage(struct mmu_gather *tlb,
 		struct vm_area_struct *vma, pte_t *pte, pte_t ptent,
-		unsigned long addr, int *rss, bool *force_flush,
-		bool *force_break, bool *any_skipped)
+		unsigned long addr, struct zap_details *details, int *rss,
+		bool *force_flush, bool *force_break, bool *any_skipped)
 {
 	struct mm_subpage *slot = mm_subpage_get_from_phys(pte_phys_mm(tlb->mm, ptent));
 
@@ -329,6 +329,10 @@ static void zap_present_subpage(struct mmu_gather *tlb,
 	ptep_get_and_clear_full(tlb->mm, addr, pte, tlb->fullmm);
 	arch_check_zapped_pte(vma, ptent);
 	tlb_remove_tlb_entry(tlb, pte, addr);
+	if (unlikely(userfaultfd_pte_wp(vma, ptent)) &&
+	    (!details || !(details->zap_flags & ZAP_FLAG_DROP_MARKER)) &&
+	    cond_install_uffd_wp_ptes(vma, addr, pte, ptent, 1))
+		*any_skipped = true;
 	mm_subpage_remove_anon_rmap(slot, vma);
 	rss[MM_ANONPAGES]--;
 	/* Drop the lookup ref, then transfer the PTE ref to the TLB batch. */
@@ -341,8 +345,9 @@ static void zap_present_subpage(struct mmu_gather *tlb,
 
 static int zap_present_subpage_batch(struct mmu_gather *tlb,
 		struct vm_area_struct *vma, struct folio *folio, pte_t *pte,
-		pte_t ptent, unsigned int max_nr, unsigned long addr, int *rss,
-		bool *force_flush, bool *force_break, bool *any_skipped)
+		pte_t ptent, unsigned int max_nr, unsigned long addr,
+		struct zap_details *details, int *rss, bool *force_flush,
+		bool *force_break, bool *any_skipped)
 {
 	struct mm_subpage *slots[SUBPAGE_PTE_BATCH_MAX];
 	struct mm_struct *mm = tlb->mm;
@@ -354,7 +359,7 @@ static int zap_present_subpage_batch(struct mmu_gather *tlb,
 	nr = folio_subpage_pte_batch(vma, folio, pte, ptent, batch_max, 0);
 	nr = tlb_subpage_room(tlb, nr);
 	if (nr <= 1) {
-		zap_present_subpage(tlb, vma, pte, ptent, addr, rss,
+		zap_present_subpage(tlb, vma, pte, ptent, addr, details, rss,
 				    force_flush, force_break, any_skipped);
 		return 1;
 	}
@@ -364,8 +369,9 @@ static int zap_present_subpage_batch(struct mmu_gather *tlb,
 		if (WARN_ON_ONCE(!slots[i])) {
 			while (i--)
 				mm_subpage_put(slots[i]);
-			zap_present_subpage(tlb, vma, pte, ptent, addr, rss,
-					    force_flush, force_break, any_skipped);
+			zap_present_subpage(tlb, vma, pte, ptent, addr,
+					    details, rss, force_flush,
+					    force_break, any_skipped);
 			return 1;
 		}
 	}
@@ -389,16 +395,17 @@ static int zap_present_subpage_batch(struct mmu_gather *tlb,
 
 int zap_present_anon_subpages(struct mmu_gather *tlb, struct vm_area_struct *vma,
 		struct folio *folio, pte_t *pte, pte_t ptent, unsigned int max_nr,
-		unsigned long addr, int *rss, bool *force_flush, bool *force_break,
-		bool *any_skipped)
+		unsigned long addr, struct zap_details *details, int *rss,
+		bool *force_flush, bool *force_break, bool *any_skipped)
 {
 	if (unlikely(folio_test_large(folio) && max_nr > 1 &&
 		     !userfaultfd_pte_wp(vma, ptent)))
 		return zap_present_subpage_batch(tlb, vma, folio, pte, ptent,
-						 max_nr, addr, rss, force_flush,
-						 force_break, any_skipped);
-	zap_present_subpage(tlb, vma, pte, ptent, addr, rss, force_flush,
-			    force_break, any_skipped);
+						 max_nr, addr, details, rss,
+						 force_flush, force_break,
+						 any_skipped);
+	zap_present_subpage(tlb, vma, pte, ptent, addr, details, rss,
+			    force_flush, force_break, any_skipped);
 	return 1;
 }
 
@@ -2014,6 +2021,8 @@ vm_fault_t finish_user_page_fault(struct vm_fault *vmf)
 		update_mmu_cache_range(vmf, vma, vmf->address, vmf->pte, 1);
 		inc_mm_counter(mm, MM_ANONPAGES);
 		ret = 0;
+	} else if (unlikely(folio_ref_count_over_limit(folio))) {
+		ret = VM_FAULT_SIGBUS;
 	} else {
 		if (vma->vm_file && folio_mapping(folio) == vma->vm_file->f_mapping)
 			ret = map_file_user_pages(vmf, folio, folio->index,
@@ -2204,3 +2213,7 @@ struct page *get_user_fragment_page_remote(struct mm_struct *mm, unsigned long a
 	return got > 0 ? folio_page(fragment->folio, fragment->offset >> PAGE_SHIFT) :
 		ERR_PTR(got ?: -EFAULT);
 }
+
+#if IS_ENABLED(CONFIG_ARM64_USER4K_KUNIT_TEST) && IS_ENABLED(CONFIG_USERFAULTFD)
+#include "user-subpage-zap-test.c"
+#endif

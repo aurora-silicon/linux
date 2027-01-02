@@ -3001,6 +3001,7 @@ F:	net/bluetooth/brcm.c
 F:	net/bluetooth/brcm.h
 F:	tools/asahi/apple-dart-dcp-dtb-tests.py
 F:	tools/asahi/dart-sleep-*-tests.*
+F:	tools/asahi/sleep-match-tests.*
 F:	tools/asahi/sleep_test_utils.py
 F:	tools/testing/selftests/drivers/apple/
 

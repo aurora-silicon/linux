@@ -632,6 +632,7 @@ VISIBLE_IF_KUNIT void afk_recv_handle_compact_init(struct apple_dcp_afkep *ep,
 	service->defer_start = ops->defer_start;
 	WRITE_ONCE(service->started, false);
 	service->torndown = false;
+	service->fw_closed = false;
 	/* Publish only once admission and compact start succeed. */
 	service->enabled = false;
 	spin_unlock_irqrestore(&service->lock, flags);
